@@ -135,29 +135,18 @@
                  (mant64 (u64-shl mant (fx- 52 mb))))
              (bits->f64 (u64-or sign64 (u64-or (u64-shl exp64 52) mant64)))))))))
 
-  ;; Internal helper encoding f64 (rounded to IEEE f32) into binary32 bits.
-  (def- f32-to-bits-raw ((x f64)) -> i64
-    (encode-ieee-rne x 8 23 ""))
-
   ;; Encodes an f64 (rounded to IEEE f32) into unsigned 32-bit binary32 bits; canonical NaN is 0x7fc00000.
   (def f32-to-bits ((x f64)) -> i64
-    (f32-to-bits-raw x))
-
-  ;; Internal helper encoding an already-rounded f32 into binary32 bits.
-  (def- f32-rounded-to-bits-raw ((r f64)) -> i64
-    (encode-ieee-rne r 8 23 ""))
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
 
   ;; Encodes an already-rounded f32 value widened to f64 without narrowing a second time.
   (def f32-rounded-to-bits ((r f64)) -> i64
-    (f32-rounded-to-bits-raw r))
+    (if (f64= r r) (f64->f32-bits r) 2143289344))
 
-  ;; Internal helper decoding unsigned 32-bit binary32 bits into an exact f64.
-  (def- bits-to-f32-raw ((u i64)) -> f64
-    (decode-ieee-word u 32 8 23 ""))
-
-  ;; Decodes unsigned 32-bit IEEE-754 binary32 bits into an exact f64 value.
+  ;; Decodes unsigned 32-bit IEEE-754 binary32 bits into an exact f64 (NaN payloads collapse to canonical +qNaN).
   (def bits-to-f32 ((u i64)) -> f64
-    (bits-to-f32-raw u))
+    (let ((v (f32-bits->f64 u)))
+      (if (f64= v v) v (bits->f64 9221120237041090560))))
 
   ;; Encodes an f64 directly into IEEE-754 binary16 bits (u16) with exact RNE; canonical NaN is 0x7e00.
   (def f16-to-bits ((x f64)) -> i64
@@ -205,8 +194,8 @@
 
   ;; Returns exact f32 ULP distance via f32-to-bits, 0 for matching Inf, or -1 for NaN/mismatch.
   (def f32-ulp-diff ((a f64) (b f64)) -> i64
-    (let* ((ba (f32-to-bits-raw a))
-           (bb (f32-to-bits-raw b))
+    (let* ((ba (f32-to-bits a))
+           (bb (f32-to-bits b))
            (am (fxand ba 2147483647))
            (bm (fxand bb 2147483647)))
       (cond
@@ -246,16 +235,16 @@
 
   ;; Computes exact single-rounded IEEE fmaf(a, b, c) via TwoSum and Boldo-Melquiond round-to-odd.
   (def f32-fma ((a f64) (b f64) (c f64)) -> f64
-    (let* ((fa (bits-to-f32-raw (f32-to-bits-raw a)))
-           (fb (bits-to-f32-raw (f32-to-bits-raw b)))
-           (fc (bits-to-f32-raw (f32-to-bits-raw c))))
+    (let* ((fa (bits-to-f32 (f32-to-bits a)))
+           (fb (bits-to-f32 (f32-to-bits b)))
+           (fc (bits-to-f32 (f32-to-bits c))))
       (if (or (not (f64= fa fa)) (not (f64= fb fb)) (not (f64= fc fc)))
         (num/f64-nan)
         (let ((p (f64* fa fb)))
           (cond
             ((not (f64= p p)) (num/f64-nan))
             ((or (not (f64= (f64- p p) 0.0)) (not (f64= (f64- fc fc) 0.0)))
-             (bits-to-f32-raw (f32-to-bits-raw (f64+ p fc))))
+             (bits-to-f32 (f32-to-bits (f64+ p fc))))
             ((and (f64= p 0.0) (f64= fc 0.0))
              (if (and (f64< (f64/ 1.0 p) 0.0) (f64< (f64/ 1.0 fc) 0.0))
                (num/f64-neg-zero)
@@ -265,7 +254,7 @@
                     (bp (f64- s p))
                     (e (f64+ (f64- p (f64- s bp)) (f64- fc bp)))
                     (s-rto (round-to-odd-step s e)))
-               (bits-to-f32-raw (f32-to-bits-raw s-rto)))))))))
+               (bits-to-f32 (f32-to-bits s-rto)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Little-endian u32, u64, f32-vec, and f64-vec binary codecs
@@ -311,7 +300,7 @@
   (def- pack-f32-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       out
-      (let (((out1 !u8-vec) (put-u32-le out (fxshl i 2) (f32-rounded-to-bits-raw (f32-vec-ref fv i)))))
+      (let (((out1 !u8-vec) (put-u32-le out (fxshl i 2) (f32-rounded-to-bits (f32-vec-ref fv i)))))
         (pack-f32-loop fv out1 (fx+ i 1) n))))
 
   ;; Packs an f32-vec into a little-endian u8-vec of length 4 * len.
@@ -324,7 +313,7 @@
   (def- unpack-f32-loop ((buf u8-vec) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
     (if (fx>= i n)
       out
-      (let (((out1 !f32-vec) (put out i (bits-to-f32-raw (unpack-u32-le-raw buf (fxshl i 2))))))
+      (let (((out1 !f32-vec) (put out i (bits-to-f32 (unpack-u32-le-raw buf (fxshl i 2))))))
         (unpack-f32-loop buf out1 (fx+ i 1) n))))
 
   ;; Unpacks a little-endian u8-vec (length divisible by 4) into an f32-vec.
