@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (`--strict-types --caps none`). One check per review finding (C1-C3, H1-H7, M1-M6); each reproduces the
 ;;; reported input and asserts the corrected outcome, and each one fails (or raises) on the reviewed revision.
-;;; `main` returns "SCICOMP_REGRESS_OK checks=80 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; `main` returns "SCICOMP_REGRESS_OK checks=94 ALL_TESTS_PASSED" or the names of the failing checks; every check
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
@@ -51,10 +51,42 @@
     ((res/Ok s)
      (and (fx= (sp/solveresult-status s) 0) (lanes-near (sp/solveresult-x s) want tol 0)))))
 
-;; |a - b| <= tol * |b| (purely relative, for answers of any magnitude).
+;; Exact 2^k as arbitrary-precision int (k >= 0) by binary squaring.
+(def- pow2-int ((k i64)) -> int
+  (if (fx<= k 0)
+    1
+    (let* ((h (pow2-int (fxshr k 1))) (sq (* h h)))
+      (if (fx= (fxand k 1) 0) sq (* 2 sq)))))
+
+;; Decomposes finite f64 x into exact (mantissa . exp2) such that x = mantissa * 2^exp2.
+(def- f64-exact-me ((x f64)) -> (pair int i64)
+  (let* ((bits (f64->bits x))
+         (neg (u64= (u64-shr bits (u64 63)) (u64 1)))
+         (eb (u64->i64 (u64-and (u64-shr bits (u64 52)) (u64 2047))))
+         (frac (u64->i64 (u64-and bits (u64 4503599627370495))))
+         (e (if (= eb 0) -1074 (let ((ei (- eb 1075))) (if (fixnump ei) ei 0))))
+         (mag (if (= eb 0) frac (+ 4503599627370496 frac))))
+    (cons (if neg (- 0 mag) mag) e)))
+
+;; |a - b| <= tol * |b| (100% mathematically exact via arbitrary-precision int; finite-only for a, b, tol >= 0).
 (def- near-rel ((a f64) (b f64) (tol f64)) -> bool
-  (let ((d (if (f64< a b) (f64- b a) (f64- a b))))
-    (not (f64> d (f64* tol (if (f64< b 0.0) (f64- 0.0 b) b))))))
+  (cond
+    ((not (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (f64= (f64- tol tol) 0.0) (not (f64< tol 0.0)))) nil)
+    ((f64= a b) t)
+    ((or (f64= b 0.0) (f64= tol 0.0)) nil)
+    (t
+     (let* ((pa (f64-exact-me a)) (pb (f64-exact-me b)) (pt (f64-exact-me tol))
+            (ma (car pa)) (ea (cdr pa))
+            (mb (car pb)) (eb (cdr pb))
+            (mt (car pt)) (et (cdr pt))
+            (etb (fx+ et eb))
+            (emin0 (if (fx< ea eb) ea eb))
+            (emin (if (fx< etb emin0) etb emin0))
+            (diff (- (* ma (pow2-int (fx- ea emin))) (* mb (pow2-int (fx- eb emin)))))
+            (lhs (if (< diff 0) (- 0 diff) diff))
+            (amb (if (< mb 0) (- 0 mb) mb))
+            (rhs (* (* mt amb) (pow2-int (fx- etb emin)))))
+       (<= lhs rhs)))))
 
 ;; True iff every lane of v is within relative tolerance tol of want.
 (def- lanes-near ((v f64-vec) (want f64) (tol f64) (i i64)) -> bool
@@ -1003,7 +1035,7 @@
   (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
 
 ;; Verifies forged Grid2D and SplineAxis structs fail closed without OOB or rescale-loop hangs.
-(def- reg-forged-grid-axis () -> bool
+(def reg-forged-grid-axis () -> bool
   (let* ((xs (f64-vec-from-list (list 0.0 1.0)))
          (ys (f64-vec-from-list (list 0.0 1.0)))
          (zs (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
@@ -2469,6 +2501,619 @@
          (err-eq (sp/csr-get m-lp 0 0) "sparse: indptr length must be dim + 1")
          (err-eq (sp/csr-get m-li 0 0) "sparse: indices and data lengths differ"))))
 
+;; Builds an 8192 x 8192 CSR matrix with strip nnz counts [5120, 2048, 4096, 4096, 4096, 4096, 4096, 5120]
+;; (row degrees 5, 2, 4, 4, 4, 4, 4, 5 per 1024-row block) to test per-strip uniform8 balance rejection.
+(def- skew8-row-deg ((r i64)) -> i64
+  (let ((b (fxshr r 10)))
+    (cond ((or (fx= b 0) (fx= b 7)) 5) ((fx= b 1) 2) (t 4))))
+
+;; Fills indptr for the 8192-row [5120, 2048, 4096, 4096, 4096, 4096, 4096, 5120] CSR matrix.
+(def- skew8-fill-ap ((r i64) (k i64) (ap !i32-vec)) -> !i32-vec
+  (if (fx>= r 8192)
+    (i32-vec-set ap 8192 k)
+    (skew8-fill-ap (fx+ r 1) (fx+ k (skew8-row-deg r)) (i32-vec-set ap r k))))
+
+;; Fills indices for the 8192-row [5120, 2048, 4096, 4096, 4096, 4096, 4096, 5120] CSR matrix.
+(def- skew8-fill-ai ((r i64) (k i64) (j i64) (ai !i32-vec)) -> !i32-vec
+  (if (fx>= r 8192)
+    ai
+    (let ((deg (skew8-row-deg r)))
+      (if (fx>= j deg)
+        (skew8-fill-ai (fx+ r 1) (fx+ k deg) 0 ai)
+        (skew8-fill-ai r k (fx+ j 1) (i32-vec-set ai (fx+ k j) (fxmod (fx+ r j) 8192)))))))
+
+;; Fills data values for the 8192-row [5120, 2048, 4096, 4096, 4096, 4096, 4096, 5120] CSR matrix.
+(def- skew8-fill-ad ((r i64) (k i64) (j i64) (ad !f64-vec)) -> !f64-vec
+  (if (fx>= r 8192)
+    ad
+    (let ((deg (skew8-row-deg r)))
+      (if (fx>= j deg)
+        (skew8-fill-ad (fx+ r 1) (fx+ k deg) 0 ad)
+        (skew8-fill-ad r k (fx+ j 1) (f64-vec-set ad (fx+ k j) (f64+ 1.0 (f64* 0.1 (f64 j)))))))))
+
+;; Verifies two same-length f64-vecs are bit-identical lane by lane.
+(def- f64-vec-bits-eq? ((a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((equal (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (f64-vec-bits-eq? a b (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies per-strip uniform8 balance rejection on [5120, 2048, 4096, ..., 5120] and bit-exact parallel SpMV parity.
+(def reg-spmv-uniform8-balance () -> bool
+  (match (sp/csr-poisson-2d 90 90)
+    ((res/Err _) nil)
+    ((res/Ok a)
+     (let* ((n (sp/csrmatrix-nrows a))
+            (x (f64-vec-make n 1.5))
+            (ref (match (sp/csr-spmv a x) ((res/Ok v) v) (_ (f64-vec-make 0 0.0))))
+            (p-in (sp/csr-spmv-par-into a x (f64-vec-make n 0.0)))
+            (p-al (match (sp/csr-spmv-par a x) ((res/Ok v) v) (_ (f64-vec-make 0 0.0))))
+            (ap-s (skew8-fill-ap 0 0 (i32-vec-make 8193 0)))
+            (ai-s (skew8-fill-ai 0 0 0 (i32-vec-make 32768 0)))
+            (ad-s (skew8-fill-ad 0 0 0 (f64-vec-make 32768 0.0)))
+            (skew (sp/make-csrmatrix 8192 8192 ap-s ai-s ad-s))
+            (xs (f64-vec-make 8192 1.25))
+            (ref-s (match (sp/csr-spmv skew xs) ((res/Ok v) v) (_ (f64-vec-make 0 0.0))))
+            (ps-in (sp/csr-spmv-par-into skew xs (f64-vec-make 8192 0.0)))
+            (ps-al (match (sp/csr-spmv-par skew xs) ((res/Ok v) v) (_ (f64-vec-make 0 0.0))))
+            (bad-ap (i32-vec-set (i32-vec-add (sp/csrmatrix-indptr a) (i32-vec-make (fx+ n 1) 0)) 100 0))
+            (m-mono (sp/make-csrmatrix n n bad-ap (sp/csrmatrix-indices a) (sp/csrmatrix-data a)))
+            (bad-bap (i32-vec-set (i32-vec-add (sp/csrmatrix-indptr a) (i32-vec-make (fx+ n 1) 0)) (fxshr n 3) 0))
+            (m-bmono (sp/make-csrmatrix n n bad-bap (sp/csrmatrix-indices a) (sp/csrmatrix-data a)))
+            (bad-ai (i32-vec-set (i32-vec-add (sp/csrmatrix-indices a) (i32-vec-make (sp/csr-nnz a) 0)) 100 999999))
+            (m-oob (sp/make-csrmatrix n n (sp/csrmatrix-indptr a) bad-ai (sp/csrmatrix-data a)))
+            (bad-ad (f64-vec-set (f64-vec-add (sp/csrmatrix-data a) (f64-vec-make (sp/csr-nnz a) 0.0)) 500 (f64/ 0.0 0.0)))
+            (m-nan (sp/make-csrmatrix n n (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a) bad-ad))
+            (x-inf (f64-vec-set (f64-vec-make n 1.0) 10 (f64/ 1.0 0.0)))
+            (m-negc (sp/make-csrmatrix n -1 (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a) (sp/csrmatrix-data a)))
+            (m-short-ai (sp/make-csrmatrix n n (sp/csrmatrix-indptr a) (i32-vec-make 10 0) (sp/csrmatrix-data a)))
+            ;; Boundary check: 8 strips of 64-row matrix where strip 0 has 3840 entries and total nnz = 32768 (exact -6.25%,
+            ;; accepted) vs nnz = 32769 (3840 / (32769/8) = 93.747% < 93.75%, rejected by exact |128*cnt - 16*nnz| <= nnz).
+            (ap-b0 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                     (i32-vec-set (i32-vec-make 65 0) 8 3840) 16 7936) 24 12032) 32 16128) 40 20224) 48 24320) 56 28416) 64 32768))
+            (ap-b1 (i32-vec-set ap-b0 64 32769))
+            (m-b0 (sp/make-csrmatrix 64 64 ap-b0 (i32-vec-make 32768 0) (f64-vec-make 32768 1.0)))
+            (m-b1 (sp/make-csrmatrix 64 64 ap-b1 (i32-vec-make 32769 0) (f64-vec-make 32769 1.0))))
+       (and (sp/csr-uniform8-balanced-p a)
+            (not (sp/csr-uniform8-balanced-p skew))
+            (not (sp/csr-uniform8-balanced-p m-bmono))
+            (not (sp/csr-uniform8-balanced-p m-negc))
+            (not (sp/csr-uniform8-balanced-p m-short-ai))
+            (sp/csr-uniform8-balanced-p m-b0)
+            (not (sp/csr-uniform8-balanced-p m-b1))
+            (fx= (f64-vec-len p-in) n)
+            (f64-vec-bits-eq? p-in ref 0 n)
+            (f64-vec-bits-eq? p-al ref 0 n)
+            (fx= (f64-vec-len ps-in) 8192)
+            (f64-vec-bits-eq? ps-in ref-s 0 8192)
+            (f64-vec-bits-eq? ps-al ref-s 0 8192)
+            (res/err-p (sp/csr-spmv-par m-oob x))
+            (res/err-p (sp/csr-spmv-par m-mono x))
+            (res/err-p (sp/csr-spmv-par m-nan x))
+            (res/err-p (sp/csr-spmv-par a x-inf)))))))
+
+;; 3D RHS returning NaN ONLY at stage 6 (k5 has t = 1.0 and x5 > 2.8, while k6 has t = 1.0 and yn = 2.718... < 2.8).
+(ode/define-rk45-3d reg-k6-iso-3d (tt a b c)
+  ((if (and (f64> tt 0.999) (f64< a 2.8)) (f64/ 0.0 0.0) a) 0.0 0.0))
+
+;; 3D RHS with zero derivative to test finite states near 1e307 (hot path) and 1.1e308 (ext-loop overflow fallback).
+(ode/define-rk45-3d reg-sum-ovf-3d (tt a b c) (0.0 0.0 0.0))
+
+;; Verifies define-rk45-3d k6-only NaN isolation (nfev=7 on 1-step cap), y0=1e307 hot parity, and 1.1e308 fallback.
+(def reg-ode-3d-k6-nan-sum-ovf () -> bool
+  (let* ((f-k6 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                 (let ((a (f64-vec-ref y 0)))
+                   (f64-vec-set (f64-vec-make 3 0.0) 0 (if (and (f64> tt 0.999) (f64< a 2.8)) (f64/ 0.0 0.0) a)))))
+         (y0 (f64-vec-from-list '(1.0 0.0 0.0)))
+         (te (f64-vec-from-list '(1.0)))
+         (o1 (ode/ode-opts-full 1.0e-6 1.0e-9 1 (inf) 1.0 0.0))
+         (o20 (ode/ode-opts-full 1.0e-6 1.0e-9 20 (inf) 1.0 0.0))
+         (rg1 (ode/ode-rk45 f-k6 0.0 1.0 y0 te o1))
+         (rs1 (reg-k6-iso-3d 0.0 1.0 y0 te o1))
+         (rg20 (ode/ode-rk45 f-k6 0.0 1.0 y0 te o20))
+         (rs20 (reg-k6-iso-3d 0.0 1.0 y0 te o20))
+         (f-z (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 3 0.0)))
+         (y307 (f64-vec-from-list '(1.0e307 1.0e307 1.0e307)))
+         (y308 (f64-vec-from-list '(1.1e308 1.1e308 1.1e308)))
+         (ob (ode/ode-opts-full 1.0e-6 1.0e300 100 (inf) 1.0 0.0))
+         (r7g (ode/ode-rk45 f-z 0.0 1.0 y307 te ob))
+         (r7s (reg-sum-ovf-3d 0.0 1.0 y307 te ob))
+         (r8g (ode/ode-rk45 f-z 0.0 1.0 y308 te ob))
+         (r8s (reg-sum-ovf-3d 0.0 1.0 y308 te ob)))
+    (and (match rs1
+           ((res/Ok os)
+            (match rg1
+              ((res/Ok og)
+               (and (fx= (ode/oderesult-nreject os) 1)
+                    (fx= (ode/oderesult-nfev os) 7)
+                    (fx= (ode/oderesult-nfev os) (ode/oderesult-nfev og))
+                    (fx= (ode/oderesult-status os) (ode/oderesult-status og))))
+              (_ nil)))
+           (_ nil))
+         (match rg20
+           ((res/Ok og)
+            (match rs20
+              ((res/Ok os)
+               (and (fx= (ode/oderesult-status og) (ode/oderesult-status os))
+                    (fx= (ode/oderesult-naccept og) (ode/oderesult-naccept os))
+                    (fx= (ode/oderesult-nreject og) (ode/oderesult-nreject os))
+                    (fx= (ode/oderesult-nfev og) (ode/oderesult-nfev os))))
+              (_ nil)))
+           (_ nil))
+         (match r7g
+           ((res/Ok og)
+            (match r7s
+              ((res/Ok os)
+               (and (fx= (ode/oderesult-status os) 0)
+                    (fx= (ode/oderesult-status og) 0)
+                    (equal (f64->bits (f64-vec-ref (ode/oderesult-y os) 0)) (f64->bits (f64-vec-ref (ode/oderesult-y og) 0)))
+                    (equal (f64->bits (f64-vec-ref (ode/oderesult-y os) 2)) (f64->bits (f64-vec-ref (ode/oderesult-y og) 2)))))
+              (_ nil)))
+           (_ nil))
+         (match r8g
+           ((res/Ok og)
+            (match r8s
+              ((res/Ok os)
+               (and (fx= (ode/oderesult-status os) 0)
+                    (fx= (ode/oderesult-status og) 0)
+                    (f64= (f64-vec-ref (ode/oderesult-y os) 0) 1.1e308)
+                    (f64= (f64-vec-ref (ode/oderesult-y os) 2) 1.1e308)))
+              (_ nil)))
+           (_ nil)))))
+
+;; Large-magnitude singular integrand exercising define-quad-avx dual-panel eval-hi where val + err could overflow DBL_MAX.
+(ip/define-quad-avx reg-q-big reg-q-big-into! reg-qb-lo reg-qb-hi reg-qb-ad sc x
+  (f64* sc (f64sqrt x)))
+
+;; Verifies define-quad-avx dual-panel eval-hi + unboxed gk-err handles large finite values (~1e307) without false status 3.
+(def reg-quad-avx-large-finite () -> bool
+  (match (reg-q-big 1.0e307 0.0 1.0 1.0e297 1.0e-10 200)
+    ((res/Err _) nil)
+    ((res/Ok r)
+     (let ((exact (f64* (f64/ 2.0 3.0) 1.0e307)))
+       (and (fx= (ip/quadresult-status r) 0)
+            (near (ip/quadresult-value r) exact 1.0e298))))))
+
+;; Constant integrand for subnormal interval [0, bits->f64(1)] and extreme-value 1e308 on [0, 0.001].
+(ip/define-quad-avx reg-q-cst2 reg-q-cst2-into! reg-qc2-lo reg-qc2-hi reg-qc2-ad c x c)
+
+;; Verifies subnormal interval [0, bits->f64(1)] with 1e307 (strict relative tol) and 1e308 on [0, 0.001].
+(def reg-quad-avx-subnormal-overflow () -> bool
+  (let* ((tiny (bits->f64 1))
+         (ex1 (f64* 1.0e307 tiny))
+         (r1a (reg-q-cst2 1.0e307 0.0 tiny 1.0e-60 1.0e-10 200))
+         (r1q (ip/quad (lambda ((x f64)) -> f64 1.0e307) 0.0 tiny 1.0e-60 1.0e-10 200))
+         (r2a (reg-q-cst2 1.0e308 0.0 0.001 1.0e-10 1.0e-10 200))
+         (r2q (ip/quad (lambda ((x f64)) -> f64 1.0e308) 0.0 0.001 1.0e-10 1.0e-10 200)))
+    (and (match r1a
+           ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) ex1 1.0e-12) (f64> (ip/quadresult-abserr r) 0.0)))
+           (_ nil))
+         (match r1q
+           ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) ex1 1.0e-12) (f64> (ip/quadresult-abserr r) 0.0)))
+           (_ nil))
+         (match r2a
+           ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) 1.0e305 1.0e-12)))
+           (_ nil))
+         (match r2q
+           ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) 1.0e305 1.0e-12)))
+           (_ nil)))))
+
+;; Quadratic integrand x^2 for authenticating the GK15 abscissa table passed to into-name.
+(ip/define-quad-avx reg-q-sq reg-q-sq-into! reg-qsq-lo reg-qsq-hi reg-qsq-ad c x (f64* c (f64* x x)))
+
+;; Verifies define-quad-avx into-name rejects zero, corrupted, and lane-0 -0.0 abscissa tables with sentinel -3.0.
+(def reg-quad-avx-forged-tab () -> bool
+  (let* ((good-tab (ip/gk15-nodes16))
+         (zero-tab (f64-vec-make 16 0.0))
+         (bad-tab (f64-vec-set (f64-vec-add good-tab (f64-vec-make 16 0.0)) 3 0.0))
+         (neg0-tab (f64-vec-set (f64-vec-add good-tab (f64-vec-make 16 0.0)) 0 -0.0))
+         (h-zero (reg-q-sq-into! 1.0 zero-tab 0.0 1.0 1.0e-12 1.0e-12 64 (f64-vec-make 264 0.0)))
+         (h-bad (reg-q-sq-into! 1.0 bad-tab 0.0 1.0 1.0e-12 1.0e-12 64 (f64-vec-make 264 0.0)))
+         (h-neg0 (reg-q-sq-into! 1.0 neg0-tab 0.0 1.0 1.0e-12 1.0e-12 64 (f64-vec-make 264 0.0)))
+         (h-ok (reg-q-sq-into! 1.0 good-tab 0.0 1.0 1.0e-12 1.0e-12 64 (f64-vec-make 264 0.0))))
+    (and (iq/gk15-nodes16-ok? good-tab)
+         (not (iq/gk15-nodes16-ok? zero-tab))
+         (not (iq/gk15-nodes16-ok? bad-tab))
+         (not (iq/gk15-nodes16-ok? neg0-tab))
+         (fx= (f64-vec-len h-zero) 8) (f64= (f64-vec-ref h-zero 7) -3.0)
+         (fx= (f64-vec-len h-bad) 8) (f64= (f64-vec-ref h-bad 7) -3.0)
+         (fx= (f64-vec-len h-neg0) 8) (f64= (f64-vec-ref h-neg0 7) -3.0)
+         (f64= (f64-vec-ref h-ok 7) 0.0)
+         (near (f64-vec-ref h-ok 4) (f64/ 1.0 3.0) 1.0e-13))))
+
+;; Adversarial integrand equal to x^3 at exact powers of two and 0 elsewhere, forcing dominant-error splits at every step.
+(ip/define-quad-avx reg-q-pow2 reg-q-pow2-into! reg-qp2-lo reg-qp2-hi reg-qp2-ad c x
+  (if (and (f64> x 0.0) (u64= (u64-and (f64->bits x) (u64 4503599627370495)) (u64 0))) (f64* c (f64* (f64* x x) x)) 0.0))
+
+;; Constant-1 spike at exact powers of two so dominant-error splits continue past n=1000 without converging early.
+(ip/define-quad-avx reg-q-pow2c reg-q-pow2c-into! reg-qp2c-lo reg-qp2c-hi reg-qp2c-ad c x
+  (if (and (f64> x 0.0) (u64= (u64-and (f64->bits x) (u64 4503599627370495)) (u64 0))) c 0.0))
+
+;; Verifies O(n log n) subtree-sum tree mode on power-of-two adversarial splits up to limit=1000 and st-build parity.
+(def reg-quad-non-quadratic () -> bool
+  (let* ((f-p2 (lambda ((x f64)) -> f64
+                 (if (and (f64> x 0.0) (u64= (u64-and (f64->bits x) (u64 4503599627370495)) (u64 0))) (f64* (f64* x x) x) 0.0)))
+         (r50 (reg-q-pow2 1.0 0.0 1.0 1.0e-300 0.0 50))
+         (r100 (reg-q-pow2 1.0 0.0 1.0 1.0e-300 0.0 100))
+         (r200 (reg-q-pow2 1.0 0.0 1.0 1.0e-300 0.0 200))
+         (r1000 (reg-q-pow2c 1.0 0.0 1.0 1.0e-305 0.0 1000))
+         (rq200 (ip/quad f-p2 0.0 1.0 1.0e-300 0.0 200))
+         (h0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+               (f64-vec-set (f64-vec-set (f64-vec-make 24 0.0) 10 1.25) 11 0.5) 14 2.5) 15 0.25) 18 3.75) 19 0.125))
+         ((st0 !f64-vec) (iq/quad-hdr-st-build! (f64-vec-make 8 0.0) h0 3))
+         (h1 (f64-vec-set (f64-vec-set h0 18 4.0) 19 0.75))
+         (st1 (iq/quad-hdr-st-fixup! st0 h1 2 3))
+         (h-big (reg-q-pow2c-into! 1.0 (ip/gk15-nodes16) 0.0 1.0 1.0e-305 0.0 16 (f64-vec-make 200000 0.0))))
+    (and (match r50 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (fx= (ip/quadresult-nsub r) 50))) (_ nil))
+         (match r100 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (fx= (ip/quadresult-nsub r) 100))) (_ nil))
+         (match r200 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (fx= (ip/quadresult-nsub r) 200))) (_ nil))
+         (match r1000 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (fx= (ip/quadresult-nsub r) 1000)
+                                       (f64= (f64- (ip/quadresult-value r) (ip/quadresult-value r)) 0.0))) (_ nil))
+         (match rq200 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (fx= (ip/quadresult-nsub r) 200))) (_ nil))
+         (f64= (f64-vec-ref h-big 7) 1.0) (f64= (f64-vec-ref h-big 6) 16.0)
+         (near (f64-vec-ref st1 0) (iq/quad-hdr-resum-val h1 0 3 0.0) 1.0e-15)
+         (near (f64-vec-ref st1 1) (iq/quad-hdr-resum-err h1 0 3 0.0) 1.0e-15))))
+
+;; Verifies subnormal constant bits->f64(14) on [-1e308, 1e308] keeps full 53-bit precision across all quad paths.
+(def reg-quad-subnormal-huge-interval () -> bool
+  (let* ((c14 (bits->f64 14))
+         (exact 1.3833838083554903e-14)
+         (ra (reg-q-cst2 c14 -1.0e308 1.0e308 1.0e-30 1.0e-10 2))
+         (rq (ip/quad (lambda ((x f64)) -> f64 c14) -1.0e308 1.0e308 1.0e-30 1.0e-10 2))
+         (rqv (ip/quad-vec (lambda ((xs f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len xs) c14))
+                           -1.0e308 1.0e308 1.0e-30 1.0e-10 2))
+         (rg (iq/gk15 (lambda ((x f64)) -> f64 c14) -1.0e308 1.0e308))
+         (rgv (iq/gk15-vec (lambda ((xs f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len xs) c14)) -1.0e308 1.0e308)))
+    (and (match ra ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) exact 1.0e-14))) (_ nil))
+         (match rq ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) exact 1.0e-14))) (_ nil))
+         (match rqv ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) exact 1.0e-14))) (_ nil))
+         (near-rel (car rg) exact 1.0e-14)
+         (near-rel (car rgv) exact 1.0e-14))))
+
+;; Cancelling ~1e308 integrand whose 3-panel heap has lv + rv = +Inf while exact panel sum = ~1.56e308 is finite.
+(def- reg-f-cancel ((x f64)) -> f64
+  (let ((base (f64* 0.65e308 (f64- x 0.4))))
+    (cond
+      ((and (f64> x -0.05) (f64< x 0.05)) (f64+ base 1.0e306))
+      ((and (f64> x 1.999) (f64< x 2.001)) -1.5e308)
+      (t base))))
+
+;; Batch evaluator for reg-f-cancel.
+(def- reg-f-cancel-v ((xs &f64-vec) (i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (reg-f-cancel-v xs (fx+ i 1) n (f64-vec-set v i (reg-f-cancel (f64-vec-ref xs i))))))
+
+;; Specialized AVX integrand for cancelling ~1e308 panel-sum tree rescaling regression.
+(ip/define-quad-avx reg-q-cancel reg-q-cancel-into! reg-qcn-lo reg-qcn-hi reg-qcn-ad c x
+  (let ((base (f64* c (f64- x 0.4))))
+    (cond
+      ((and (f64> x -0.05) (f64< x 0.05)) (f64+ base 1.0e306))
+      ((and (f64> x 1.999) (f64< x 2.001)) -1.5e308)
+      (t base))))
+
+;; Verifies pairwise sum tree automatically rescales by 2^-16 on finite cancelling ~1e308 panel sums (no false status 3).
+(def reg-quad-cancelling-tree-overflow () -> bool
+  (let* ((q3 (ip/quad reg-f-cancel -1.0 3.0 1.0e290 0.0 3))
+         (a3 (reg-q-cancel 0.65e308 -1.0 3.0 1.0e290 0.0 3))
+         (qv3 (ip/quad-vec (lambda ((xs f64-vec)) -> f64-vec
+                             (reg-f-cancel-v xs 0 (f64-vec-len xs) (f64-vec-make (f64-vec-len xs) 0.0)))
+                           -1.0 3.0 1.0e290 0.0 3))
+         (q20 (ip/quad reg-f-cancel -1.0 3.0 1.0e290 0.0 20))
+         (a20 (reg-q-cancel 0.65e308 -1.0 3.0 1.0e290 0.0 20))
+         (hc (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 24 0.0) 10 -7.162071435661088e307) 14 1.0e308) 18 1.0e308))
+         (ss (iq/quad-hdr-safe-sum-val hc 3))
+         (ka (iq/quad-hdr-kulisch-build hc 3)))
+    (and (match q3 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) 1.5620948214108476e308 1.0e-12))) (_ nil))
+         (match a3 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) 1.5620948214108476e308 1.0e-12))) (_ nil))
+         (match qv3 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) 1.5620948214108476e308 1.0e-12))) (_ nil))
+         (match q20 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) 1.5610026769263801e308 1.0e-12))) (_ nil))
+         (match a20 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) 1.5610026769263801e308 1.0e-12))) (_ nil))
+         (near-rel ss 1.2837928564338912e308 1.0e-14)
+         (near-rel (iq/quad-hdr-kulisch-val ka) 1.2837928564338912e308 1.0e-14))))
+
+;; Specialized AVX integrand returning c inside [2u, 3u] (u = bits->f64(1)) and NaN strictly outside.
+(ip/define-quad-avx reg-q-sub23 reg-q-sub23-into! reg-qs23-lo reg-qs23-hi reg-qs23-ad c x
+  (let ((u (bits->f64 1)))
+    (if (and (not (f64< x (f64* 2.0 u))) (not (f64> x (f64* 3.0 u)))) c (f64/ 0.0 0.0))))
+
+;; Batch evaluator returning 1e307 on [lo, hi] and NaN outside.
+(def- reg-f-in-ab-v ((xs &f64-vec) (lo f64) (hi f64) (i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((x (f64-vec-ref xs i)))
+      (reg-f-in-ab-v xs lo hi (fx+ i 1) n
+                     (f64-vec-set v i (if (and (not (f64< x lo)) (not (f64> x hi))) 1.0e307 (f64/ 0.0 0.0)))))))
+
+;; Verifies subnormal intervals [2u, 3u] and [2u, 5u] never sample outside [a, b] across define-quad-avx, quad, quad-vec, and gk15.
+(def reg-quad-subnormal-sample-clamp () -> bool
+  (let* ((u (bits->f64 1))
+         (lo (f64* 2.0 u)) (hi3 (f64* 3.0 u)) (hi5 (f64* 5.0 u))
+         (ex1 (f64* 1.0e307 u)) (ex3 (f64* 1.0e307 (f64* 3.0 u)))
+         (f23 (lambda ((x f64)) -> f64 (if (and (not (f64< x lo)) (not (f64> x hi3))) 1.0e307 (f64/ 0.0 0.0))))
+         (f25 (lambda ((x f64)) -> f64 (if (and (not (f64< x lo)) (not (f64> x hi5))) 1.0e307 (f64/ 0.0 0.0))))
+         (ra (reg-q-sub23 1.0e307 lo hi3 1.0e-60 1.0e-10 20))
+         (rq (ip/quad f23 lo hi3 1.0e-60 1.0e-10 20))
+         (rqv (ip/quad-vec (lambda ((xs f64-vec)) -> f64-vec
+                             (reg-f-in-ab-v xs lo hi3 0 (f64-vec-len xs) (f64-vec-make (f64-vec-len xs) 0.0)))
+                           lo hi3 1.0e-60 1.0e-10 20))
+         (rq5 (ip/quad f25 lo hi5 1.0e-60 1.0e-10 20))
+         (rg (iq/gk15 f23 lo hi3))
+         (rgv (iq/gk15-vec (lambda ((xs f64-vec)) -> f64-vec
+                             (reg-f-in-ab-v xs lo hi3 0 (f64-vec-len xs) (f64-vec-make (f64-vec-len xs) 0.0)))
+                           lo hi3)))
+    (and (match ra ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) ex1 1.0e-12))) (_ nil))
+         (match rq ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) ex1 1.0e-12))) (_ nil))
+         (match rqv ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) ex1 1.0e-12))) (_ nil))
+         (match rq5 ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (near-rel (ip/quadresult-value r) ex3 1.0e-12))) (_ nil))
+         (near-rel (car rg) ex1 1.0e-12)
+         (near-rel (car rgv) ex1 1.0e-12))))
+
+;; Linear odd integrand c * x for extreme-magnitude error floor testing (8e307 * x on [-2, 2]).
+(ip/define-quad-avx reg-q-lin reg-q-lin-into! reg-qlin-lo reg-qlin-hi reg-qlin-ad c x (f64* c x))
+
+;; Verifies cold error floor does not overflow on f(x) = 8e307 * x on [-2, 2] and gk15-panel-safe-at! guards huge slots.
+(def reg-quad-extreme-error-floor () -> bool
+  (let* ((f-lin (lambda ((x f64)) -> f64 (f64* 8.0e307 x)))
+         (ra (reg-q-lin 8.0e307 -2.0 2.0 1.0e296 0.0 50))
+         (rq (ip/quad f-lin -2.0 2.0 1.0e296 0.0 50))
+         (rqv (ip/quad-vec (lambda ((xs f64-vec)) -> f64-vec (f64-vec-scale xs 8.0e307)) -2.0 2.0 1.0e296 0.0 50))
+         (rg (iq/gk15 f-lin -2.0 2.0))
+         (rgv (iq/gk15-vec (lambda ((xs f64-vec)) -> f64-vec (f64-vec-scale xs 8.0e307)) -2.0 2.0))
+         (big-slot (fx- (fxshl 1 60) 2))
+         (h-ovf (iq/gk15-panel-safe-at! (f64-vec-make 16 1.25) big-slot (f64-vec-make 16 1.0) 0 0.0 1.0)))
+    (and (match ra ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (f64= (ip/quadresult-value r) 0.0)
+                                    (f64> (ip/quadresult-abserr r) 1.0e294) (f64< (ip/quadresult-abserr r) 1.0e296))) (_ nil))
+         (match rq ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (f64= (ip/quadresult-value r) 0.0)
+                                    (f64> (ip/quadresult-abserr r) 1.0e294) (f64< (ip/quadresult-abserr r) 1.0e296))) (_ nil))
+         (match rqv ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (f64= (ip/quadresult-value r) 0.0)
+                                     (f64> (ip/quadresult-abserr r) 1.0e294) (f64< (ip/quadresult-abserr r) 1.0e296))) (_ nil))
+         (f64= (car rg) 0.0) (f64> (cdr rg) 1.0e294) (f64< (cdr rg) 1.0e296)
+         (f64= (car rgv) 0.0) (f64> (cdr rgv) 1.0e294) (f64< (cdr rgv) 1.0e296)
+         (f64= (f64-vec-ref h-ovf 0) 1.25) (f64= (f64-vec-ref h-ovf 15) 1.25))))
+
+;; Specialized step subnormal integrand: bits->f64(1) for x > c, else 0.0 (w_k * f_i underflows to 0.0).
+(ip/define-quad-avx reg-q-subz reg-q-subz-into! reg-qsubz-lo reg-qsubz-hi reg-qsubz-ad c x
+  (if (f64> x c) (bits->f64 (u64 1)) 0.0))
+
+;; Vectorized evaluator for reg-quad-subnormal-underflow-zero.
+(def- reg-fv-subz-loop ((xs &f64-vec) (ys !f64-vec) (c f64) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) ys
+    (reg-fv-subz-loop xs (f64-vec-set ys i (if (f64> (f64-vec-ref xs i) c) (bits->f64 (u64 1)) 0.0)) c (fx+ i 1) n)))
+
+;; Verifies subnormal samples whose weighted sum underflows to 0.0 still route to 2^+512 safe scaling across all 5 APIs.
+(def reg-quad-subnormal-underflow-zero () -> bool
+  (let* ((u1 (bits->f64 (u64 1)))
+         (u2 (bits->f64 (u64 2)))
+         (f1 (lambda ((x f64)) -> f64 (if (f64> x 9.8e99) u1 0.0)))
+         (fv1 (lambda ((xs f64-vec)) -> f64-vec (reg-fv-subz-loop xs (f64-vec-make (f64-vec-len xs) 0.0) 9.8e99 0 (f64-vec-len xs))))
+         (f2 (lambda ((x f64)) -> f64 (if (f64> x -1.0) u1 0.0)))
+         (fv2 (lambda ((xs f64-vec)) -> f64-vec (reg-fv-subz-loop xs (f64-vec-make (f64-vec-len xs) 0.0) -1.0 0 (f64-vec-len xs))))
+         (ex 9.881312916824931e-226)
+         (g1 (iq/gk15 f1 -1.0e100 1.0e100))
+         (g1v (iq/gk15-vec fv1 -1.0e100 1.0e100))
+         (r1s (ip/quad f1 -1.0e100 1.0e100 1.0e-240 0.0 64))
+         (r1v (ip/quad-vec fv1 -1.0e100 1.0e100 1.0e-240 0.0 64))
+         (r1a (reg-q-subz 9.8e99 -1.0e100 1.0e100 1.0e-240 0.0 64))
+         (g2 (iq/gk15 f2 0.0 2.0))
+         (g2v (iq/gk15-vec fv2 0.0 2.0))
+         (r2a (reg-q-subz -1.0 0.0 2.0 1.0e-323 0.0 4)))
+    (and (f64> (car g1) 1.0e-225) (f64= (car g1) (car g1v)) (f64> (cdr g1) 1.0e-225)
+         (match r1s ((res/Ok r) (and (fx<= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) ex 1.0e-12))) (_ nil))
+         (match r1v ((res/Ok r) (and (fx<= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) ex 1.0e-12))) (_ nil))
+         (match r1a ((res/Ok r) (and (fx<= (ip/quadresult-status r) 1) (near-rel (ip/quadresult-value r) ex 1.0e-12))) (_ nil))
+         (f64= (car g2) u2) (f64= (car g2v) u2)
+         (match r2a ((res/Ok r) (and (fx= (ip/quadresult-status r) 0) (f64= (ip/quadresult-value r) u2))) (_ nil)))))
+
+;; Specialized integrand reproducing 3-panel DBL_MAX boundary cancellation on [-1, 3].
+(ip/define-quad-avx reg-q-dmax reg-q-dmax-into! reg-qdmax-lo reg-qdmax-hi reg-qdmax-ad _c x
+  (cond
+    ((f64= x 0.0) 0.0)
+    ((f64= x 1.0) 4.428507332619979e307)
+    ((f64= x 2.0) -1.1235582092889514e307)
+    ((f64< x 1.0) -1.2550092183605733e307)
+    ((f64< x 2.0) 1.0112023883600529e308)
+    (t 1.011202388360053e308)))
+
+;; Scalar helper for the 3-panel DBL_MAX boundary counterexample.
+(def- reg-f-dmax ((x f64)) -> f64
+  (cond
+    ((f64= x 0.0) 0.0)
+    ((f64= x 1.0) 4.428507332619979e307)
+    ((f64= x 2.0) -1.1235582092889514e307)
+    ((f64< x 1.0) -1.2550092183605733e307)
+    ((f64< x 2.0) 1.0112023883600529e308)
+    (t 1.011202388360053e308)))
+
+;; Vectorized helper for the 3-panel DBL_MAX boundary counterexample.
+(def- reg-fv-dmax-loop ((xs &f64-vec) (ys !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) ys (reg-fv-dmax-loop xs (f64-vec-set ys i (reg-f-dmax (f64-vec-ref xs i))) (fx+ i 1) n)))
+
+;; Tests whether x equals any of the 15 GK15 nodes of [c - hw, c + hw].
+(def- reg-is-gk-node ((x f64) (c f64) (hw f64) (tab (f64-vec 16)) (i i64)) -> bool
+  (cond
+    ((fx>= i 15) nil)
+    ((f64= x (f64+ c (f64* hw (f64-vec-ref tab i)))) t)
+    (t (reg-is-gk-node x c hw tab (fx+ i 1)))))
+
+;; Integrand on [-1, 3] producing exact panel sums [-1.0, DBL_MAX, 2^970] (exact sum = DBL_MAX + 0.5 ulp - 1 -> DBL_MAX).
+(def- reg-f-dmax-wide ((x f64)) -> f64
+  (let ((tab (iq/gk15-nodes16))
+        (dmax (bits->f64 (u64 9218868437227405311)))
+        (p970 (bits->f64 (u64-shl (u64 1993) (u64 52)))))
+    (cond
+      ((f64< x 1.0) -0.5)
+      ((f64= x 1.0) 1.0)
+      ((not (f64< x 2.0)) p970)
+      ((or (reg-is-gk-node x 1.0 2.0 tab 0) (reg-is-gk-node x 2.0 1.0 tab 0)) 0.0)
+      (t dmax))))
+
+;; Vectorized helper for reg-f-dmax-wide.
+(def- reg-fv-dmax-wide-loop ((xs &f64-vec) (ys !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) ys (reg-fv-dmax-wide-loop xs (f64-vec-set ys i (reg-f-dmax-wide (f64-vec-ref xs i))) (fx+ i 1) n)))
+
+;; Specialized AVX integrand for exact wide-exponent [-1.0, DBL_MAX, 2^970] DBL_MAX boundary test.
+(ip/define-quad-avx reg-q-dmaxw reg-q-dmaxw-into! reg-qdmaxw-lo reg-qdmaxw-hi reg-qdmaxw-ad _c x
+  (reg-f-dmax-wide x))
+
+;; Verifies exact Kulisch IEEE-754 boundary rounding at +-DBL_MAX (even across 2^-1074..2^1024) and quad-restore-2p16.
+(def reg-quad-dblmax-tree-boundary () -> bool
+  (let* ((dmax (bits->f64 (u64 9218868437227405311)))
+         (u1 (bits->f64 (u64 1)))
+         (p970 (bits->f64 (u64-shl (u64 1993) (u64 52))))
+         (p1007 (bits->f64 (u64-shl (u64 2030) (u64 52))))
+         (p1008 (bits->f64 (u64-shl (u64 2031) (u64 52))))
+         (p1023 (bits->f64 (u64-shl (u64 2046) (u64 52))))
+         (p954 (bits->f64 (u64-shl (u64 1977) (u64 52))))
+         (fv (lambda ((xs f64-vec)) -> f64-vec (reg-fv-dmax-loop xs (f64-vec-make (f64-vec-len xs) 0.0) 0 (f64-vec-len xs))))
+         (fvw (lambda ((xs f64-vec)) -> f64-vec (reg-fv-dmax-wide-loop xs (f64-vec-make (f64-vec-len xs) 0.0) 0 (f64-vec-len xs))))
+         (rq (ip/quad reg-f-dmax -1.0 3.0 1.0e-290 0.0 3))
+         (rqv (ip/quad-vec fv -1.0 3.0 1.0e-290 0.0 3))
+         (ra3 (reg-q-dmax 0.0 -1.0 3.0 1.0e-290 0.0 3))
+         (ra20 (reg-q-dmax 0.0 -1.0 3.0 1.0e-290 0.0 20))
+         (rqw (ip/quad reg-f-dmax-wide -1.0 3.0 1.0e-290 0.0 3))
+         (rqvw (ip/quad-vec fvw -1.0 3.0 1.0e-290 0.0 3))
+         (raw3 (reg-q-dmaxw 0.0 -1.0 3.0 1.0e-290 0.0 3))
+         (raw20 (reg-q-dmaxw 0.0 -1.0 3.0 1.0e-290 0.0 20))
+         (rovf (ip/quad (lambda ((_x f64)) -> f64 1.0e308) 0.0 3.0 1.0e290 0.0 4))
+         (h0 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 -1.0) 14 dmax) 18 p970))
+         (hu (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 (f64- 0.0 u1)) 14 dmax) 18 p970))
+         (ht (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 0.0) 14 dmax) 18 p970))
+         (hc (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 1.0e308) 14 -1.0e308) 18 u1))
+         (ka1 (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build h0 3) -1.0 0.0 (f64- 0.0 u1)))
+         (v-just-ok (iq/quad-restore-2p16 p1008 (f64* -1.001 p954)))
+         (v-just-ov (iq/quad-restore-2p16 p1008 (f64- 0.0 p954)))
+         (v-neg-ok (iq/quad-restore-2p16 (f64- 0.0 p1008) (f64* 1.001 p954)))
+         (v-neg-ov (iq/quad-restore-2p16 (f64- 0.0 p1008) p954))
+         (v-r1 (iq/quad-restore-2p16 (f64- 0.0 p1007) p1008))
+         (v-r2 (iq/quad-restore-2p16 1.7e303 -2.8e303))
+         (v-r3 (iq/quad-restore-2p16 1.0e308 -1.0e308))
+         (v-r4 (iq/quad-restore-2p16 1.0e308 1.0e308))
+         (ninf (f64- 0.0 (inf)))
+         (v-nf1 (iq/quad-restore-2p16 ninf dmax))
+         (v-nf2 (iq/quad-restore-2p16 (inf) (f64- 0.0 dmax)))
+         (v-nf3 (iq/quad-restore-2p16 dmax ninf))
+         (v-nf4 (iq/quad-restore-2p16 (f64- 0.0 dmax) (inf)))
+         (v-nf5 (iq/quad-restore-2p16 (inf) ninf))
+         (v-nf6 (iq/quad-restore-2p16 (f64/ 0.0 0.0) 1.0))
+         (hinf (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 (inf)) 14 2.0) 18 3.0))
+         ((kinf0 iq/QuadKulisch) (iq/quad-hdr-kulisch-build hinf 3))
+         (kinf-before (iq/quad-hdr-kulisch-val kinf0))
+         ((kinf1 iq/QuadKulisch) (iq/quad-hdr-kulisch-step! kinf0 (inf) 1.0 1.0))
+         (kinf-after (iq/quad-hdr-kulisch-val kinf1))
+         (hninf (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 ninf) 14 2.0) 18 3.0))
+         ((kninf1 iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build hninf 3) ninf 1.0 1.0))
+         (hnan (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 (f64/ 0.0 0.0)) 14 2.0) 18 3.0))
+         ((knan1 iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build hnan 3) (f64/ 0.0 0.0) 1.0 1.0))
+         ((kbad iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build hc 3) (inf) 0.0 0.0))
+         ((koob iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build hc 0) (f64/ 0.0 0.0) 1.0 2.0))
+         (h123 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 20 0.0) 10 1.0) 14 2.0) 18 3.0))
+         ((kp1 iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build h123 3) (inf) (inf) 1.0))
+         (kp1-v (iq/quad-hdr-kulisch-val kp1))
+         ((kp1b iq/QuadKulisch) (iq/quad-hdr-kulisch-step! kp1 1.0 2.0 3.0))
+         ((kp2 iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build h123 3) ninf ninf 1.0))
+         (kp2-v (iq/quad-hdr-kulisch-val kp2))
+         ((kp2b iq/QuadKulisch) (iq/quad-hdr-kulisch-step! kp2 1.0 2.0 3.0))
+         ((kp3 iq/QuadKulisch) (iq/quad-hdr-kulisch-step! (iq/quad-hdr-kulisch-build h123 3) (f64/ 0.0 0.0) (f64/ 0.0 0.0) 1.0))
+         (kp3-v (iq/quad-hdr-kulisch-val kp3))
+         ((kp3b iq/QuadKulisch) (iq/quad-hdr-kulisch-step! kp3 1.0 2.0 3.0)))
+    (and (match rq ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match rqv ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match ra3 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match ra20 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (f64- (ip/quadresult-value r) (ip/quadresult-value r)) 0.0))) (_ nil))
+         (match rqw ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match rqvw ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match raw3 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match raw20 ((res/Ok r) (and (fx= (ip/quadresult-status r) 1) (f64= (ip/quadresult-value r) dmax))) (_ nil))
+         (match rovf ((res/Ok r) (fx= (ip/quadresult-status r) 3)) (_ nil))
+         (f64= (iq/quad-hdr-safe-sum-val h0 3) dmax)
+         (f64= (iq/quad-hdr-safe-sum-val hu 3) dmax)
+         (f64= (iq/quad-hdr-safe-sum-val ht 3) (inf))
+         (f64= (iq/quad-hdr-safe-sum-val hc 3) u1)
+         (f64= (iq/quad-hdr-kulisch-val ka1) dmax)
+         (f64= kinf-before (inf)) (f64= kinf-after 7.0)
+         (f64= (iq/quad-hdr-kulisch-val kninf1) 7.0)
+         (f64= (iq/quad-hdr-kulisch-val knan1) 7.0)
+         (not (f64= (iq/quad-hdr-kulisch-val kbad) (iq/quad-hdr-kulisch-val kbad)))
+         (not (f64= (iq/quad-hdr-kulisch-val koob) (iq/quad-hdr-kulisch-val koob)))
+         (not (f64= kp1-v kp1-v)) (not (f64= (iq/quad-hdr-kulisch-val kp1b) (iq/quad-hdr-kulisch-val kp1b)))
+         (not (f64= kp2-v kp2-v)) (not (f64= (iq/quad-hdr-kulisch-val kp2b) (iq/quad-hdr-kulisch-val kp2b)))
+         (not (f64= kp3-v kp3-v)) (not (f64= (iq/quad-hdr-kulisch-val kp3b) (iq/quad-hdr-kulisch-val kp3b)))
+         (f64= v-just-ok dmax) (f64= v-just-ov (inf))
+         (f64= v-neg-ok (f64- 0.0 dmax)) (f64= v-neg-ov ninf)
+         (f64= v-r1 p1023) (near-rel v-r2 -7.20896e307 1.0e-14)
+         (f64= v-r3 0.0) (f64= v-r4 (inf))
+         (f64= v-nf1 ninf) (f64= v-nf2 (inf)) (f64= v-nf3 ninf) (f64= v-nf4 (inf))
+         (not (f64= v-nf5 v-nf5)) (not (f64= v-nf6 v-nf6)))))
+
+;; Self-check that exact BigInt near-rel rejects NaN, Inf, negative tolerances, subnormal rounding, and 1-ULP overflow.
+(def reg-near-rel-nan-guard () -> bool
+  (let ((nan (f64/ 0.0 0.0))
+        (u1 (bits->f64 (u64 1)))
+        (next-1e308 (bits->f64 (u64+ (f64->bits 1.0e308) (u64 1)))))
+    (and (not (near-rel 0.0 nan 1.0e-12))
+         (not (near-rel nan 0.0 1.0e-12))
+         (not (near-rel 0.0 1.0 nan))
+         (not (near-rel 0.0 1.0 -1.0e-12))
+         (not (near-rel (inf) (inf) 1.0e-12))
+         (not (near-rel 1.0 1.0 (inf)))
+         (not (near-rel 0.0 u1 0.75))
+         (near-rel 0.0 u1 1.0)
+         (not (near-rel (f64- 0.0 next-1e308) 1.0e308 2.0))
+         (not (near-rel -1.0e308 1.0e308 1.9))
+         (near-rel -1.0e308 1.0e308 2.0)
+         (near-rel -1.0e308 1.0e308 1.0e100)
+         (not (near-rel -1.0e308 1.0e-308 1.0))
+         (near-rel 1.0 1.0 0.0)
+         (near-rel 4.9406564584124654e-17 4.9406564584124654e-17 1.0e-12))))
+
+;; Mixed tiny-center + huge cancelling outer-pair integrand on [-1, 1] for gk15 / define-quad-avx scaling check.
+(def- reg-f-mixc ((x f64)) -> f64
+  (cond
+    ((f64= x 0.0) 1.0e-250)
+    ((f64= x -0.991455371120812639206854697526329) 1.0e308)
+    ((f64= x 0.991455371120812639206854697526329) -1.0e308)
+    (t 0.0)))
+
+;; Specialized AVX integrand for mixed tiny-center + huge cancelling outer pair.
+(ip/define-quad-avx reg-q-mixc reg-q-mixc-into! reg-qmixc-lo reg-qmixc-hi reg-qmixc-ad _c x
+  (reg-f-mixc x))
+
+;; Specialized AVX constant 1e308 integrand on tiny intervals (same-sign huge values require scaled value).
+(ip/define-quad-avx reg-q-hugec reg-q-hugec-into! reg-qhugec-lo reg-qhugec-hi reg-qhugec-ad _c _x
+  1.0e308)
+
+;; Verifies gk15-panel-safe / gk15-vec / define-quad-avx preserve exact small values alongside cancelling +-1e308
+;; pairs while still downscaling same-sign huge panels on tiny intervals without overflowing to +Inf.
+(def reg-quad-mixed-cancel-scale () -> bool
+  (let* ((u1 (bits->f64 (u64 1)))
+         (fv-mix (lambda ((xs f64-vec)) -> f64-vec
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make (f64-vec-len xs) 0.0) 0 1.0e-250) 1 1.0e308) 2 -1.0e308)))
+         (fv-sub (lambda ((xs f64-vec)) -> f64-vec
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make (f64-vec-len xs) 0.0) 0 u1) 1 1.0e200) 2 -1.0e200)))
+         (fv-same (lambda ((xs f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len xs) 1.0e308)))
+         (p-vec (ip/quad-gk15-vec fv-mix -1.0 1.0))
+         (p-sc (ip/quad-gk15 reg-f-mixc -1.0 1.0))
+         (r-avx (reg-q-mixc 0.0 -1.0 1.0 1.0e300 0.0 1))
+         (p-sub (ip/quad-gk15-vec fv-sub -1.0e100 1.0e100))
+         (p-same (ip/quad-gk15-vec fv-same 0.0 1.0e-10))
+         (r-same (reg-q-hugec 0.0 0.0 1.0e-10 1.0e290 1.0e-12 4))
+         (want 2.0948214108472783e-251))
+    (and (f64= (car p-vec) want) (f64= (f64- (cdr p-vec) (cdr p-vec)) 0.0) (f64> (cdr p-vec) 0.0)
+         (f64= (car p-sc) want) (f64= (f64- (cdr p-sc) (cdr p-sc)) 0.0)
+         (match r-avx
+           ((res/Ok r) (and (fx= (ip/quadresult-status r) 0)
+                            (f64= (ip/quadresult-value r) want)
+                            (f64= (f64- (ip/quadresult-abserr r) (ip/quadresult-abserr r)) 0.0)))
+           (_ nil))
+         (near-rel (car p-sub) 1.0349792932723318e-224 1.0e-14)
+         (f64= (f64- (cdr p-sub) (cdr p-sub)) 0.0)
+         (near-rel (car p-same) 1.0e298 1.0e-14)
+         (f64= (f64- (cdr p-same) (cdr p-same)) 0.0)
+         (match r-same
+           ((res/Ok r) (and (fx= (ip/quadresult-status r) 0)
+                            (near-rel (ip/quadresult-value r) 1.0e298 1.0e-14)
+                            (f64= (f64- (ip/quadresult-abserr r) (ip/quadresult-abserr r)) 0.0)))
+           (_ nil)))))
+
+;; Runs all 94 scicomp adversarial regression checks and returns the summary status string.
 (def main () -> str
   (let ((fails (->> nil
                     (tally "c1" (reg-c1))
@@ -2550,7 +3195,21 @@
                     (tally "interp-spline-interior-knots" (reg-interp-spline-interior-knots))
                     (tally "interp-grid-caps-shapes" (reg-interp-grid-caps-shapes))
                     (tally "interp-nd-caps-shapes" (reg-interp-nd-caps-shapes))
-                    (tally "sparse-csr-get-caps-shapes" (reg-sparse-csr-get-caps-shapes)))))
+                    (tally "sparse-csr-get-caps-shapes" (reg-sparse-csr-get-caps-shapes))
+                    (tally "spmv-uniform8-balance" (reg-spmv-uniform8-balance))
+                    (tally "ode-3d-k6-nan-sum-ovf" (reg-ode-3d-k6-nan-sum-ovf))
+                    (tally "quad-avx-large-finite" (reg-quad-avx-large-finite))
+                    (tally "quad-avx-subnormal-overflow" (reg-quad-avx-subnormal-overflow))
+                    (tally "quad-avx-forged-tab" (reg-quad-avx-forged-tab))
+                    (tally "quad-non-quadratic" (reg-quad-non-quadratic))
+                    (tally "quad-subnormal-huge-interval" (reg-quad-subnormal-huge-interval))
+                    (tally "quad-cancelling-tree-overflow" (reg-quad-cancelling-tree-overflow))
+                    (tally "quad-subnormal-sample-clamp" (reg-quad-subnormal-sample-clamp))
+                    (tally "quad-extreme-error-floor" (reg-quad-extreme-error-floor))
+                    (tally "quad-subnormal-underflow-zero" (reg-quad-subnormal-underflow-zero))
+                    (tally "quad-dblmax-tree-boundary" (reg-quad-dblmax-tree-boundary))
+                    (tally "near-rel-nan-guard" (reg-near-rel-nan-guard))
+                    (tally "quad-mixed-cancel-scale" (reg-quad-mixed-cancel-scale)))))
     (if (null fails)
-      "SCICOMP_REGRESS_OK checks=80 ALL_TESTS_PASSED"
+      "SCICOMP_REGRESS_OK checks=94 ALL_TESTS_PASSED"
       (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
