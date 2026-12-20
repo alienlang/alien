@@ -153,7 +153,7 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln
 
 # 2. Run all Node v24 E2E suites (including Attack Lab & lazy V16 bridge) + headless Chromium gate
-node tests/web/desktop_e2e_test.mjs
+./build/alien-run --lib-dir lib tests/web/desktop_e2e_test.aln
 
 # 3. Verify the live-captured showcase GIF (GIF89a magic, dimensions, frames, size cap)
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check
