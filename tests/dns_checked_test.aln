@@ -1,0 +1,498 @@
+;;; tests/dns_checked_test.aln -- Pure conformance, hostile-wire rejection, Wasm32 stack safety,
+;;; and differential parity suite for lib/dns_checked.aln against lib/dns.aln
+;;; (`--caps none --strict-types`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import dns_checked :as dc)
+(import dns :as dns)
+
+;; Convert an Alien byte string to a `u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; Build a `u8-vec` from a list of byte integers.
+(def- u8-from-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-from-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+(def- u8-from-list ((xs (list i64))) -> u8-vec
+  (u8-from-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+;; Encode big-endian u16 / u32 byte strings for wire test vectors.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+(def- u32-be ((v i64)) -> str
+  (cat (u16-be (fxand (fxshr v 16) 65535)) (u16-be (fxand v 65535))))
+
+(def- mk-hdr ((id i64) (flags i64) (qd i64) (an i64) (ns i64) (ar i64)) -> str
+  (cat (u16-be id) (u16-be flags) (u16-be qd) (u16-be an) (u16-be ns) (u16-be ar)))
+
+;; Repeat byte `b` `n` times into a string.
+(def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Differential check: `dns_checked/dns-validate-message-default` agrees with `dns/dns-decode`.
+(def- diff-default? ((wire str) (want-ok bool)) -> bool
+  (let* ((r-ref (dns/dns-decode wire))
+         (r-chk (dc/dns-validate-message-default (str->u8 wire)))
+         (ok-ref (res/ok-p r-ref))
+         (ok-chk (fx= (dc/dnsmsgscanres-err r-chk) 0)))
+    (and (eq ok-ref want-ok) (eq ok-chk want-ok)
+         (or (not want-ok) (fx= (dc/dnsmsgscanres-next r-chk) (len wire))))))
+
+;; Differential check under explicit `DnsOpts` flags.
+(def- diff-opts? ((wire str) (afwd bool) (atrail bool) (strict-z bool) (mhops i64) (maxnb i64) (want-ok bool)) -> bool
+  (let* ((o0 (dns/dns-default-opts))
+         (o1 (dns/dnsopts-with-allow-forward-pointers? o0 afwd))
+         (o2 (dns/dnsopts-with-allow-trailing-bytes? o1 atrail))
+         (o3 (dns/dnsopts-with-strict-z? o2 strict-z))
+         (o4 (dns/dnsopts-with-max-pointer-hops o3 mhops))
+         (o5 (dns/dnsopts-with-max-name-bytes o4 maxnb))
+         (r-ref (dns/dns-decode-opts wire o5))
+         (r-chk (dc/dns-validate-message (str->u8 wire) 65535 64 512 mhops maxnb afwd atrail strict-z))
+         (ok-ref (res/ok-p r-ref))
+         (ok-chk (fx= (dc/dnsmsgscanres-err r-chk) 0)))
+    (and (eq ok-ref want-ok) (eq ok-chk want-ok))))
+
+;; Test 1: 12-byte header, question, and RR header encode-decode roundtrips & outside-byte preservation.
+(def- test-roundtrips () -> bool
+  (let* ((buf0 (dc/dns-write-header (u8-vec-make 16 170) 2 4660 33152 1 2 3 4))
+         (hr (dc/dns-read-header buf0 2 16))
+         (em-ok (dc/dns-emit-header-checked 65535 0 1 0 0 1))
+         (em-bad (dc/dns-emit-header-checked 65536 0 0 0 0 0))
+         (nm (str->u8 (cat (bytes-byte 3) "www" (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0))))
+         (qbuf (dc/dns-write-question (u8-vec-make 32 90) 4 nm 0 (u8-vec-len nm) 28 1))
+         (qr (dc/dns-read-question qbuf 4 32 32 16 nil))
+         (rbuf (dc/dns-write-rr-hdr (u8-vec-make 48 51) 3 nm 0 (u8-vec-len nm) 1 1 300 4))
+         (rr (dc/dns-read-rr-hdr rbuf 3 48 48 16 nil))
+         (rr-over (dc/dns-read-rr-hdr rbuf 3 32 32 16 nil)))
+    (and (fx= (u8-vec-ref buf0 0) 170) (fx= (u8-vec-ref buf0 1) 170)
+         (fx= (u8-vec-ref buf0 14) 170) (fx= (u8-vec-ref buf0 15) 170)
+         (fx= (dc/dnshdrres-id hr) 4660) (fx= (dc/dnshdrres-flags hr) 33152)
+         (fx= (dc/dnshdrres-qdcount hr) 1) (fx= (dc/dnshdrres-ancount hr) 2)
+         (fx= (dc/dnshdrres-nscount hr) 3) (fx= (dc/dnshdrres-arcount hr) 4)
+         (fx= (dc/dnshdrres-next hr) 14)
+         (res/ok-p em-ok) (res/err-p em-bad)
+         (dc/dns-uncomp-name-valid? nm 0 (u8-vec-len nm))
+         (fx= (u8-vec-ref qbuf 3) 90) (fx= (u8-vec-ref qbuf 25) 90)
+         (fx= (dc/dnsquestionres-err qr) 0) (fx= (dc/dnsquestionres-name-len qr) 17)
+         (fx= (dc/dnsquestionres-qtype qr) 28) (fx= (dc/dnsquestionres-qclass qr) 1)
+         (fx= (dc/dnsquestionres-next qr) 25)
+         (fx= (u8-vec-ref rbuf 2) 51) (fx= (u8-vec-ref rbuf 30) 51)
+         (fx= (dc/dnsrrhdrres-err rr) 0) (fx= (dc/dnsrrhdrres-name-len rr) 17)
+         (fx= (dc/dnsrrhdrres-rtype rr) 1) (fx= (dc/dnsrrhdrres-rclass rr) 1)
+         (fx= (dc/dnsrrhdrres-ttl rr) 300) (fx= (dc/dnsrrhdrres-rdlen rr) 4)
+         (fx= (dc/dnsrrhdrres-rdata-pos rr) 30) (fx= (dc/dnsrrhdrres-next rr) 34)
+         (fx= (dc/dnsrrhdrres-err rr-over) -8))))
+
+;; Sweep all 128 reserved label tag bytes 0x40..0xBF and verify exact rejection with `err = -2`.
+(def- sweep-reserved-tags ((b i64)) -> bool
+  (if (fx> b 191)
+    t
+    (let* ((pkt (str->u8 (cat (mk-hdr 1 256 1 0 0 0) (bytes-byte b) "a" (bytes-byte 0) (u16-be 1) (u16-be 1))))
+           (nr (dc/dns-read-name pkt 12 (u8-vec-len pkt) (u8-vec-len pkt) 16 t nil))
+           (mr (dc/dns-validate-message-default pkt)))
+      (if (and (fx= (dc/dnsnameres-err nr) -2) (fx= (dc/dnsmsgscanres-err mr) -2))
+        (sweep-reserved-tags (fx+ b 1))
+        nil))))
+
+;; Test 2: Valid RFC 1035/3596/3597/6891/4034/8659 packets (uncompressed + compressed) parity vs `lib/dns.aln`.
+(def- test-valid-packets () -> bool
+  (let* ((q1 (res/ok-val (dns/dns-make-query 4660 "www.example.com" (dns/dns-type-a) (dns/dns-class-in))))
+         (q1-w (res/ok-val (dns/dns-encode q1)))
+         (qedns (res/ok-val (dns/dns-make-query-edns 77 "api.example.org" (dns/dns-type-aaaa) (dns/dns-class-in) 4096 t)))
+         (qedns-w (res/ok-val (dns/dns-encode-compressed qedns)))
+         (rr-a (res/ok-val (dns/dns-rr "www.example.com" 1 1 300 (res/ok-val (dns/dns-rdata-a "93.184.216.34")))))
+         (rr-aaaa (res/ok-val (dns/dns-rr "www.example.com" 28 1 300 (res/ok-val (dns/dns-rdata-aaaa "2001:db8::1")))))
+         (rr-cname (res/ok-val (dns/dns-rr "www.example.com" 5 1 120 (res/ok-val (dns/dns-rdata-cname "cdn.example.com")))))
+         (rr-mx (res/ok-val (dns/dns-rr "example.com" 15 1 600 (res/ok-val (dns/dns-rdata-mx 10 "mail.example.com")))))
+         (rr-txt (res/ok-val (dns/dns-rr "example.com" 16 1 60 (res/ok-val (dns/dns-rdata-txt (list "v=spf1" "include:example.com"))))))
+         (rr-srv (res/ok-val (dns/dns-rr "_https._tcp.example.com" 33 1 60 (res/ok-val (dns/dns-rdata-srv 10 20 443 "web.example.com")))))
+         (rr-soa (res/ok-val (dns/dns-rr "example.com" 6 1 3600 (res/ok-val (dns/dns-rdata-soa "ns1.example.com" "admin.example.com" 1 2 3 4 5)))))
+         (rr-caa (res/ok-val (dns/dns-rr "example.com" 257 1 300 (res/ok-val (dns/dns-rdata-caa 0 "issue" "letsencrypt.org")))))
+         (rr-raw (res/ok-val (dns/dns-rr "example.com" 99 1 60 (res/ok-val (dns/dns-rdata-raw 99 "opaque")))))
+         (opt-tlv (res/ok-val (dns/dns-opt-option 10 "12345678")))
+         (rr-opt (res/ok-val (dns/dns-opt-rr-full 4096 0 0 t 0 (list opt-tlv))))
+         (resp (res/ok-val (dns/dns-make-response q1 0 t
+                 (list rr-a rr-aaaa rr-cname rr-mx rr-txt rr-srv)
+                 (list rr-soa)
+                 (list rr-caa rr-raw rr-opt))))
+         (resp-plain (res/ok-val (dns/dns-encode resp)))
+         (resp-comp (res/ok-val (dns/dns-encode-compressed resp)))
+         (s-comp (dc/dns-validate-message-default (str->u8 resp-comp))))
+    (and (diff-default? q1-w t)
+         (diff-default? qedns-w t)
+         (diff-default? resp-plain t)
+         (diff-default? resp-comp t)
+         (fx= (dc/dnsmsgscanres-qd s-comp) 1)
+         (fx= (dc/dnsmsgscanres-an s-comp) 6)
+         (fx= (dc/dnsmsgscanres-ns s-comp) 1)
+         (fx= (dc/dnsmsgscanres-ar s-comp) 3)
+         (fx= (dc/dnsmsgscanres-opt-count s-comp) 1))))
+
+;; Test 3: Hostile RFC 1035 + EDNS0 attack vectors matching `lib/dns.aln` 100%.
+(def- test-hostile-vectors () -> bool
+  (let* ((self-loop (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49164) (u16-be 1) (u16-be 1)))
+         (two-cycle (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49166) (u16-be 49164) (u16-be 1) (u16-be 1)))
+         (three-cycle (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49166) (u16-be 49168) (u16-be 49164) (u16-be 1) (u16-be 1)))
+         (back-overlap (cat (mk-hdr 1 256 1 0 0 0) (bytes-byte 2) (bytes-byte 1) "a" (u16-be 49165) (u16-be 1) (u16-be 1)))
+         (fwd-valid (cat (mk-hdr 7 256 1 0 0 0) (u16-be 49170) (u16-be 1) (u16-be 1) (bytes-byte 3) "foo" (bytes-byte 0)))
+         (hdr-ptr (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49152) (u16-be 1) (u16-be 1)))
+         (oob-ptr (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49252) (u16-be 1) (u16-be 1)))
+         (trunc-ptr (cat (mk-hdr 1 256 1 0 0 0) (bytes-byte 192)))
+         (valid-q (cat (mk-hdr 9 256 1 0 0 0) (bytes-byte 3) "foo" (bytes-byte 0) (u16-be 1) (u16-be 1)))
+         (z-pkt (mk-hdr 9 64 0 0 0 0))
+         (opt-rr-wire (cat (bytes-byte 0) (u16-be 41) (u16-be 4096) (u32-be 0) (u16-be 0)))
+         (opt-trunc-tlv (cat (mk-hdr 1 33152 0 0 0 1) (bytes-byte 0) (u16-be 41) (u16-be 4096) (u32-be 0) (u16-be 3) "abc"))
+         (opt-over-tlv (cat (mk-hdr 1 33152 0 0 0 1) (bytes-byte 0) (u16-be 41) (u16-be 4096) (u32-be 0) (u16-be 5) (u16-be 10) (u16-be 4) "x"))
+         (l63 (cat (bytes-byte 63) (rep-byte 97 63 (strbuf-new 63))))
+         (l61 (cat (bytes-byte 61) (rep-byte 98 61 (strbuf-new 61))))
+         (l62 (cat (bytes-byte 62) (rep-byte 99 62 (strbuf-new 62))))
+         (nm255-pkt (cat (mk-hdr 1 256 1 0 0 0) l63 l63 l63 l61 (bytes-byte 0) (u16-be 1) (u16-be 1)))
+         (nm256-pkt (cat (mk-hdr 1 256 1 0 0 0) l63 l63 l63 l62 (bytes-byte 0) (u16-be 1) (u16-be 1)))
+         (rrsig-comp (cat (mk-hdr 1 33152 1 1 0 0)
+                          (bytes-byte 3) "foo" (bytes-byte 0) (u16-be 46) (u16-be 1)
+                          (u16-be 49164) (u16-be 46) (u16-be 1) (u32-be 60) (u16-be 22)
+                          (u16-be 1) (bytes-byte 13) (bytes-byte 1) (u32-be 60) (u32-be 1000) (u32-be 500)
+                          (u16-be 1234) (u16-be 49164) (bytes-byte 1) (bytes-byte 2)))
+         (bad-a (cat (mk-hdr 1 33152 0 1 0 0) (bytes-byte 0) (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 3) "abc"))
+         (bad-aaaa (cat (mk-hdr 1 33152 0 1 0 0) (bytes-byte 0) (u16-be 28) (u16-be 1) (u32-be 60) (u16-be 4) "abcd"))
+         (bad-txt (cat (mk-hdr 1 33152 0 1 0 0) (bytes-byte 0) (u16-be 16) (u16-be 1) (u32-be 60) (u16-be 0)))
+         (bad-ns-trail (cat (mk-hdr 1 33152 0 1 0 0) (bytes-byte 0) (u16-be 2) (u16-be 1) (u32-be 60) (u16-be 2) (bytes-byte 0) "X"))
+         ;; RFC 6891 §6.1.2 compressed OPT owner (c0 0c), RFC 2782 compressed SRV target (c0 0c),
+         ;; RFC 1035 §4.1.4 mid-label compression pointer target (c0 0d into Q0 label data).
+         (opt-comp-owner (cat (mk-hdr 1 33152 1 0 0 1) (bytes-byte 0) (u16-be 1) (u16-be 1)
+                              (u16-be 49164) (u16-be 41) (u16-be 4096) (u32-be 0) (u16-be 0)))
+         (srv-comp-tgt (cat (mk-hdr 1 33152 1 1 0 0) (bytes-byte 0) (u16-be 33) (u16-be 1)
+                            (u16-be 49164) (u16-be 33) (u16-be 1) (u32-be 60) (u16-be 8)
+                            (u16-be 10) (u16-be 20) (u16-be 443) (u16-be 49164)))
+         (mid-lbl-ptr (cat (mk-hdr 1 33152 2 0 0 0)
+                           (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (u16-be 1) (u16-be 1)
+                           (u16-be 49165) (u16-be 1) (u16-be 1)))
+         (four-cycle (cat (mk-hdr 1 256 1 0 0 0) (u16-be 49166) (u16-be 49168) (u16-be 49170) (u16-be 49164) (u16-be 1) (u16-be 1))))
+    (and (sweep-reserved-tags 64)
+         (diff-default? "" nil)
+         (diff-default? "12345678901" nil)
+         (diff-default? (mk-hdr 1 0 50 0 0 0) nil)
+         (diff-default? self-loop nil)
+         (diff-opts? self-loop t nil nil 16 32768 nil)
+         (diff-default? two-cycle nil)
+         (diff-opts? two-cycle t nil nil 16 32768 nil)
+         (diff-opts? three-cycle t nil nil 16 32768 nil)
+         (diff-opts? four-cycle t nil nil 16 32768 nil)
+         (diff-default? back-overlap nil)
+         (diff-default? fwd-valid nil)
+         (diff-opts? fwd-valid t t nil 16 32768 t)
+         (diff-default? hdr-ptr nil)
+         (diff-default? oob-ptr nil)
+         (diff-default? trunc-ptr nil)
+         (diff-default? (cat valid-q "X") nil)
+         (diff-opts? (cat valid-q "X") nil t nil 16 32768 t)
+         (diff-default? z-pkt t)
+         (diff-opts? z-pkt nil nil t 16 32768 nil)
+         (diff-default? nm255-pkt t)
+         (diff-default? nm256-pkt nil)
+         (diff-default? rrsig-comp nil)
+         (diff-default? (cat (mk-hdr 1 33152 0 1 0 0) opt-rr-wire) nil)
+         (diff-default? (cat (mk-hdr 1 33152 0 0 0 2) opt-rr-wire opt-rr-wire) nil)
+         (diff-default? (cat (mk-hdr 1 33152 0 0 0 1) (bytes-byte 1) "a" (bytes-byte 0) (u16-be 41) (u16-be 4096) (u32-be 0) (u16-be 0)) nil)
+         (diff-default? opt-trunc-tlv nil)
+         (diff-default? opt-over-tlv nil)
+         (diff-default? bad-a nil)
+         (diff-default? bad-aaaa nil)
+         (diff-default? bad-txt nil)
+         (diff-default? bad-ns-trail nil)
+         ;; Strict RFC 6891 / RFC 2782 / RFC 1035 §4.1.4 wire rejections enforced by dns_checked:
+         (fx= (dc/dnsoptres-err (dc/dns-validate-opt-rr (u8-vec-make 65600 0) 1 4096 0 0 65536 t nil)) -8)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 opt-comp-owner))) -12)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 srv-comp-tgt))) -3)
+         (fx= (dc/dns-validate-rdata (str->u8 srv-comp-tgt) 33 29 37 37 16 nil) -3)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 mid-lbl-ptr))) -5)
+         ;; Fail-closed > 2^31 - 1 budget guard in dns-validate-message:
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message (str->u8 valid-q) 2147483648 64 512 16 32768 nil nil nil)) -1)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message (str->u8 valid-q) 65535 64 512 16 2147483648 nil nil nil)) -1))))
+
+;; Helper: build an uncompressed wire RR `(owner || rtype || class=IN || ttl=60 || rdlen || rdata)`.
+(def- mk-rr ((owner str) (rt i64) (rdata str)) -> str
+  (cat owner (u16-be rt) (u16-be 1) (u32-be 60) (u16-be (len rdata)) rdata))
+
+;; Helper: encode a 2-byte RFC 1035 compression pointer to `off`.
+(def- mk-ptr ((off i64)) -> str
+  (u16-be (fxor 49152 off)))
+
+;; Test 3b: RFC 1035 §4.1.4 compression pointer targets across all domain-name-bearing RR types,
+;; plus negative tests for pointers into opaque/A RDATA `0x00` and compressed post-RFC-1035 targets.
+(def- test-rr-ptr-targets () -> bool
+  (let* ((nm-svc (cat (bytes-byte 4) "_sip" (bytes-byte 4) "_tcp" (bytes-byte 7) "example" (bytes-byte 3) "com" (bytes-byte 0)))
+         (nm-t1 (cat (bytes-byte 4) "host" (bytes-byte 3) "net" (bytes-byte 0)))
+         (nm-t2 (cat (bytes-byte 3) "dst" (bytes-byte 3) "org" (bytes-byte 0)))
+         (a-rd (cat (bytes-byte 10) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         ;; 1. Opus H1 Trigger 1: SRV(33) in Answer + Additional A pointing to SRV target label.
+         (srv-hdr (cat (mk-hdr 1 33152 0 1 0 1) nm-svc (u16-be 33) (u16-be 1) (u32-be 60) (u16-be (fx+ 6 (len nm-t1)))
+                       (u16-be 10) (u16-be 20) (u16-be 5060)))
+         (srv-tgt-off (len srv-hdr))
+         (pkt-srv (cat srv-hdr nm-t1 (mk-rr (mk-ptr srv-tgt-off) 1 a-rd)))
+         ;; 2. Opus H1 Trigger 2: DNAME(39) in Answer + synthesized CNAME(5) pointing to DNAME target.
+         (dname-pre (cat (mk-hdr 2 33152 0 2 0 0) nm-svc (u16-be 39) (u16-be 1) (u32-be 60) (u16-be (len nm-t1))))
+         (dname-tgt-off (len dname-pre))
+         (pkt-dname (cat dname-pre nm-t1 (mk-rr (mk-ptr 12) 5 (cat (bytes-byte 1) "x" (mk-ptr dname-tgt-off)))))
+         ;; 3. Sol M1: MB(7) in Answer + second Answer pointing to MB MADNAME.
+         (mb-pre (cat (mk-hdr 3 33152 0 2 0 0) (bytes-byte 0) (u16-be 7) (u16-be 1) (u32-be 60) (u16-be (len nm-t1))))
+         (mb-off (len mb-pre))
+         (pkt-mb (cat mb-pre nm-t1 (mk-rr (mk-ptr mb-off) 1 a-rd)))
+         ;; 4. MINFO(14): two compressible names + Answer pointing to EMAILBX (2nd name).
+         (minfo-pre (cat (mk-hdr 4 33152 0 2 0 0) (bytes-byte 0) (u16-be 14) (u16-be 1) (u32-be 60)
+                         (u16-be (fx+ (len nm-t1) (len nm-t2))) nm-t1))
+         (minfo-eb-off (len minfo-pre))
+         (pkt-minfo (cat minfo-pre nm-t2 (mk-rr (mk-ptr minfo-eb-off) 1 a-rd)))
+         ;; 5. NSEC(47): uncompressed Next Domain Name + type bitmap + Answer pointing to Next Domain Name.
+         (nsec-pre (cat (mk-hdr 5 33152 0 2 0 0) (bytes-byte 0) (u16-be 47) (u16-be 1) (u32-be 60)
+                        (u16-be (fx+ (len nm-t1) 3))))
+         (nsec-off (len nsec-pre))
+         (pkt-nsec (cat nsec-pre nm-t1 (bytes-byte 0) (bytes-byte 1) (bytes-byte 64)
+                        (mk-rr (mk-ptr nsec-off) 1 a-rd)))
+         ;; 6. RRSIG(46): 18B fixed + uncompressed Signer's Name + signature + Answer pointing to Signer's Name.
+         (rrsig-fixed (cat (u16-be 1) (bytes-byte 13) (bytes-byte 2) (u32-be 60) (u32-be 2000) (u32-be 1000) (u16-be 42)))
+         (rrsig-pre (cat (mk-hdr 6 33152 0 2 0 0) (bytes-byte 0) (u16-be 46) (u16-be 1) (u32-be 60)
+                         (u16-be (fx+ (fx+ 18 (len nm-t1)) 4)) rrsig-fixed))
+         (rrsig-off (len rrsig-pre))
+         (pkt-rrsig (cat rrsig-pre nm-t1 "SIG!" (mk-rr (mk-ptr rrsig-off) 1 a-rd)))
+         ;; 7. NAPTR(35): 4B order/pref + 3 char-strings + uncompressed Replacement + Answer pointing to Replacement.
+         (naptr-cs (cat (bytes-byte 1) "S" (bytes-byte 7) "SIP+D2U" (bytes-byte 0)))
+         (naptr-pre (cat (mk-hdr 7 33152 0 2 0 0) (bytes-byte 0) (u16-be 35) (u16-be 1) (u32-be 60)
+                         (u16-be (fx+ (fx+ 4 (len naptr-cs)) (len nm-t1)))
+                         (u16-be 100) (u16-be 10) naptr-cs))
+         (naptr-off (len naptr-pre))
+         (pkt-naptr (cat naptr-pre nm-t1 (mk-rr (mk-ptr naptr-off) 1 a-rd)))
+         ;; 8. Classic + RFC 1183/2163/2230 RRs: AFSDB(18), RP(17), PX(26), KX(36) marking labels.
+         (afsdb-pre (cat (mk-hdr 8 33152 0 2 0 0) (bytes-byte 0) (u16-be 18) (u16-be 1) (u32-be 60)
+                         (u16-be (fx+ 2 (len nm-t1))) (u16-be 1)))
+         (pkt-afsdb (cat afsdb-pre nm-t1 (mk-rr (mk-ptr (len afsdb-pre)) 1 a-rd)))
+         (rp-pre (cat (mk-hdr 9 33152 0 2 0 0) (bytes-byte 0) (u16-be 17) (u16-be 1) (u32-be 60)
+                      (u16-be (fx+ (len nm-t1) (len nm-t2))) nm-t1))
+         (pkt-rp (cat rp-pre nm-t2 (mk-rr (mk-ptr (len rp-pre)) 1 a-rd)))
+         (px-pre (cat (mk-hdr 10 33152 0 2 0 0) (bytes-byte 0) (u16-be 26) (u16-be 1) (u32-be 60)
+                      (u16-be (fx+ 2 (fx+ (len nm-t1) (len nm-t2)))) (u16-be 10) nm-t1))
+         (pkt-px (cat px-pre nm-t2 (mk-rr (mk-ptr (len px-pre)) 1 a-rd)))
+         (kx-pre (cat (mk-hdr 11 33152 0 2 0 0) (bytes-byte 0) (u16-be 36) (u16-be 1) (u32-be 60)
+                      (u16-be (fx+ 2 (len nm-t1))) (u16-be 10)))
+         (pkt-kx (cat kx-pre nm-t1 (mk-rr (mk-ptr (len kx-pre)) 1 a-rd)))
+         ;; Negative 1: Pointer into `A` RDATA `0x00` byte MUST be rejected with `-5`.
+         (a-pre (cat (mk-hdr 12 33152 0 2 0 0) (bytes-byte 0) (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)))
+         (a-zero-off (fx+ (len a-pre) 1))
+         (pkt-ptr-in-a (cat a-pre a-rd (mk-rr (mk-ptr a-zero-off) 1 a-rd)))
+         ;; Negative 2: Compressed DNAME / NSEC / NAPTR targets MUST be rejected with `-3`.
+         (bad-dname-comp (cat (mk-hdr 13 33152 0 1 0 0) (bytes-byte 0) (u16-be 39) (u16-be 1) (u32-be 60) (u16-be 2) (mk-ptr 12)))
+         (bad-nsec-comp (cat (mk-hdr 14 33152 0 1 0 0) (bytes-byte 0) (u16-be 47) (u16-be 1) (u32-be 60) (u16-be 3) (mk-ptr 12) (bytes-byte 0)))
+         (bad-naptr-comp (cat (mk-hdr 15 33152 0 1 0 0) (bytes-byte 0) (u16-be 35) (u16-be 1) (u32-be 60)
+                              (u16-be (fx+ 6 (len naptr-cs))) (u16-be 10) (u16-be 20) naptr-cs (mk-ptr 12))))
+    (and (diff-default? pkt-srv t)
+         (diff-default? pkt-dname t)
+         (diff-default? pkt-mb t)
+         (diff-default? pkt-minfo t)
+         (diff-default? pkt-nsec t)
+         (diff-default? pkt-rrsig t)
+         (diff-default? pkt-naptr t)
+         (diff-default? pkt-afsdb t)
+         (diff-default? pkt-rp t)
+         (diff-default? pkt-px t)
+         (diff-default? pkt-kx t)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 pkt-ptr-in-a))) -5)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-dname-comp))) -3)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-nsec-comp))) -3)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-naptr-comp))) -3))))
+
+;; Test 3c: RFC 4034 §4.1.2 NSEC Type Bit Maps framing and RFC 9460 SVCB(64)/HTTPS(65) uncompressed TargetName marking.
+(def- test-nsec-and-svcb () -> bool
+  (let* ((nm-t1 (cat (bytes-byte 4) "host" (bytes-byte 3) "net" (bytes-byte 0)))
+         (a-rd (cat (bytes-byte 10) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         ;; Valid NSEC bitmaps: A+RRSIG+NSEC single window, and 2-window ascending bitmap.
+         (bm-a-rrsig-nsec (cat (bytes-byte 0) (bytes-byte 6) (bytes-byte 64) (bytes-byte 0)
+                               (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 3)))
+         (bm-two-win (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 64)
+                          (bytes-byte 1) (bytes-byte 1) (bytes-byte 128)))
+         ;; Positive NSEC + Additional A compressed to NSEC Next Domain Name (valid non-empty bitmap).
+         (nsec-ok-pre (cat (mk-hdr 20 33152 0 1 0 1) (bytes-byte 0) (u16-be 47) (u16-be 1) (u32-be 60)
+                           (u16-be (fx+ (len nm-t1) (len bm-a-rrsig-nsec)))))
+         (nsec-ok-pkt (cat nsec-ok-pre nm-t1 bm-a-rrsig-nsec (mk-rr (mk-ptr (len nsec-ok-pre)) 1 a-rd)))
+         (nsec-2w-pkt (cat (mk-hdr 21 33152 0 1 0 0) (mk-rr (bytes-byte 0) 47 (cat nm-t1 bm-two-win))))
+         ;; Negative NSEC bitmaps: missing/empty (including Sol's exact NSEC+A pointer packet), zero-len,
+         ;; truncated block, 1-byte truncated header, out-of-order windows, duplicate window, blen=33, trailing zero.
+         (nsec-empty-pre (cat (mk-hdr 22 33152 0 1 0 1) (bytes-byte 0) (u16-be 47) (u16-be 1) (u32-be 60)
+                              (u16-be (len nm-t1))))
+         (nsec-empty-ptr (cat nsec-empty-pre nm-t1 (mk-rr (mk-ptr (len nsec-empty-pre)) 1 a-rd)))
+         (nsec-empty-rd (str->u8 nm-t1))
+         (nsec-zlen-rd (str->u8 (cat nm-t1 (bytes-byte 0) (bytes-byte 0))))
+         (nsec-trunc-rd (str->u8 (cat nm-t1 (bytes-byte 0) (bytes-byte 4) (bytes-byte 64))))
+         (nsec-1b-rd (str->u8 (cat nm-t1 (bytes-byte 0))))
+         (nsec-ooo-rd (str->u8 (cat nm-t1 (bytes-byte 2) (bytes-byte 1) (bytes-byte 64)
+                                    (bytes-byte 1) (bytes-byte 1) (bytes-byte 64))))
+         (nsec-dup-rd (str->u8 (cat nm-t1 (bytes-byte 0) (bytes-byte 1) (bytes-byte 64)
+                                    (bytes-byte 0) (bytes-byte 1) (bytes-byte 64))))
+         (nsec-bl33-rd (str->u8 (cat nm-t1 (bytes-byte 0) (bytes-byte 33) (rep-byte 1 33 (strbuf-new 33)))))
+         (nsec-tzero-rd (str->u8 (cat nm-t1 (bytes-byte 0) (bytes-byte 2) (bytes-byte 64) (bytes-byte 0))))
+         (nsec-allz-rd (str->u8 (cat nm-t1 (bytes-byte 0) (bytes-byte 1) (bytes-byte 0))))
+         (mk-nsec-pkt (lambda ((rd u8-vec))
+                        (str->u8 (cat (mk-hdr 23 33152 0 1 0 0)
+                                      (mk-rr (bytes-byte 0) 47 (bytes-from-tvec rd 0 (u8-vec-len rd)))))))
+         ;; Positive HTTPS(65) with literal TargetName host.net. + opaque SvcParams + Additional A pointers to host.net. and net.
+         (svc-params (cat (u16-be 1) (u16-be 3) (bytes-byte 2) "h2" (u16-be 65000) (u16-be 2) (bytes-byte 0) (bytes-byte 7)))
+         (https-pre (cat (mk-hdr 30 33152 0 1 0 2) (bytes-byte 0) (u16-be 65) (u16-be 1) (u32-be 60)
+                         (u16-be (fx+ (fx+ 2 (len nm-t1)) (len svc-params))) (u16-be 1)))
+         (https-tgt-off (len https-pre))
+         (https-net-off (fx+ https-tgt-off 5))
+         (pkt-https-ok (cat https-pre nm-t1 svc-params
+                            (mk-rr (mk-ptr https-tgt-off) 1 a-rd)
+                            (mk-rr (mk-ptr https-net-off) 1 a-rd)))
+         ;; Positive SVCB(64) with literal TargetName + Additional A compressed to it.
+         (svcb-pre (cat (mk-hdr 31 33152 0 1 0 1) (bytes-byte 0) (u16-be 64) (u16-be 1) (u32-be 60)
+                        (u16-be (fx+ 2 (len nm-t1))) (u16-be 1)))
+         (pkt-svcb-ok (cat svcb-pre nm-t1 (mk-rr (mk-ptr (len svcb-pre)) 1 a-rd)))
+         ;; Positive HTTPS(65) with root `.` TargetName (0x00) + opaque SvcParams tail.
+         (pkt-https-root (cat (mk-hdr 32 33152 0 1 0 0)
+                              (mk-rr (bytes-byte 0) 65 (cat (u16-be 0) (bytes-byte 0) svc-params))))
+         ;; Negative HTTPS(65)/SVCB(64): compressed TargetName -> -3, rdlen < 3 -> -15,
+         ;; pointer into SvcPriority (0x00) or SvcParams tail (0x00) -> -5.
+         (bad-https-comp (cat (mk-hdr 33 33152 0 1 0 0) (mk-rr (bytes-byte 0) 65 (cat (u16-be 1) (mk-ptr 12)))))
+         (bad-svcb-comp (cat (mk-hdr 34 33152 0 1 0 0) (mk-rr (bytes-byte 0) 64 (cat (u16-be 1) (mk-ptr 12)))))
+         (bad-https-trunc (cat (mk-hdr 35 33152 0 1 0 0) (mk-rr (bytes-byte 0) 65 (u16-be 1))))
+         (bad-svcb-trunc (cat (mk-hdr 36 33152 0 1 0 0) (mk-rr (bytes-byte 0) 64 (u16-be 1))))
+         (prio-zero-off (fx- https-tgt-off 2))
+         (param-zero-off (fx+ (fx+ https-tgt-off (len nm-t1)) 11))
+         (https-bad-pre (cat (mk-hdr 37 33152 0 1 0 1) (bytes-byte 0) (u16-be 65) (u16-be 1) (u32-be 60)
+                             (u16-be (fx+ (fx+ 2 (len nm-t1)) (len svc-params))) (u16-be 1) nm-t1 svc-params))
+         (bad-https-ptr-prio (cat https-bad-pre (mk-rr (mk-ptr prio-zero-off) 1 a-rd)))
+         (bad-https-ptr-param (cat https-bad-pre (mk-rr (mk-ptr param-zero-off) 1 a-rd))))
+    (and (diff-default? nsec-ok-pkt t)
+         (diff-default? nsec-2w-pkt t)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 nsec-empty-ptr))) -15)
+         (fx= (dc/dns-validate-rdata nsec-empty-rd 47 0 (u8-vec-len nsec-empty-rd) (u8-vec-len nsec-empty-rd) 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-zlen-rd))) -15)
+         (fx= (dc/dns-validate-rdata nsec-zlen-rd 47 0 (u8-vec-len nsec-zlen-rd) (u8-vec-len nsec-zlen-rd) 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-trunc-rd))) -15)
+         (fx= (dc/dns-validate-rdata nsec-trunc-rd 47 0 (u8-vec-len nsec-trunc-rd) (u8-vec-len nsec-trunc-rd) 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-1b-rd))) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-ooo-rd))) -15)
+         (fx= (dc/dns-validate-rdata nsec-ooo-rd 47 0 (u8-vec-len nsec-ooo-rd) (u8-vec-len nsec-ooo-rd) 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-dup-rd))) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-bl33-rd))) -15)
+         (fx= (dc/dns-validate-rdata nsec-bl33-rd 47 0 (u8-vec-len nsec-bl33-rd) (u8-vec-len nsec-bl33-rd) 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-tzero-rd))) -15)
+         (fx= (dc/dns-validate-rdata nsec-tzero-rd 47 0 (u8-vec-len nsec-tzero-rd) (u8-vec-len nsec-tzero-rd) 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (mk-nsec-pkt nsec-allz-rd))) -15)
+         (diff-default? pkt-https-ok t)
+         (diff-default? pkt-svcb-ok t)
+         (diff-default? pkt-https-root t)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-https-comp))) -3)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-svcb-comp))) -3)
+         (fx= (dc/dns-validate-rdata (str->u8 (cat (u16-be 1) (mk-ptr 12))) 65 0 4 4 16 nil) -3)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-https-trunc))) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-svcb-trunc))) -15)
+         (fx= (dc/dns-validate-rdata (str->u8 (u16-be 1)) 65 0 2 2 16 nil) -15)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-https-ptr-prio))) -5)
+         (fx= (dc/dnsmsgscanres-err (dc/dns-validate-message-default (str->u8 bad-https-ptr-param))) -5))))
+
+;; Build a 127-label (255-byte) domain name to verify O(1) stack on Wasm32 `--wasm-no-tail-call`.
+(def- build-127-labels ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 127)
+    (strbuf-to-str (strbuf-push-byte! sb 0))
+    (build-127-labels (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb 1) (fx+ 97 (fxmod i 26))))))
+
+;; Build a backward `k`-hop compression chain ending in root `.` at offset 12.
+(def- build-hop-chain ((step i64) (limit i64) (prev-off i64) (acc str)) -> str
+  (if (fx> step limit)
+    acc
+    (let ((my-off (fx+ 12 (len acc))))
+      (build-hop-chain (fx+ step 1) limit my-off
+        (cat acc (bytes-byte 1) "a" (u16-be (fxor 49152 prev-off)) (u16-be 1) (u16-be 1))))))
+
+;; Test 4: Deep label chain (127 labels = 255 B) and exact 16-hop vs 17-hop compression boundary.
+(def- test-deep-chains () -> bool
+  (let* ((nm127 (build-127-labels 0 (strbuf-new 255)))
+         (pkt127 (cat (mk-hdr 1 256 1 0 0 0) nm127 (u16-be 1) (u16-be 1)))
+         (q0 (cat (bytes-byte 1) "z" (bytes-byte 0) (u16-be 1) (u16-be 1)))
+         (p16 (cat (mk-hdr 1 256 17 0 0 0) (build-hop-chain 1 16 12 q0)))
+         (p17 (cat (mk-hdr 1 256 18 0 0 0) (build-hop-chain 1 17 12 q0))))
+    (and (fx= (len nm127) 255)
+         (diff-default? pkt127 t)
+         (diff-default? p16 t)
+         (diff-default? p17 nil))))
+
+;; True when `rrs` contains an RR whose RTYPE is validated as a domain-name RR by `dns_checked`
+;; but treated as opaque `DnsRaw` by `lib/dns.aln` (MD/MF/MB/MG/MR/MINFO/RP/AFSDB/RT/PX/NAPTR/KX/DNAME/NSEC/SVCB/HTTPS).
+(def- has-extra-checked-rtype? ((rrs (list dns/DnsRR))) -> bool
+  (if (null rrs)
+    nil
+    (let ((rt (dns/dnsrr-rtype (car rrs))))
+      (if (or (fx= rt 3) (fx= rt 4) (fx= rt 7) (fx= rt 8) (fx= rt 9) (fx= rt 14) (fx= rt 17)
+              (fx= rt 18) (fx= rt 21) (fx= rt 26) (fx= rt 35) (fx= rt 36) (fx= rt 39) (fx= rt 47)
+              (fx= rt 64) (fx= rt 65))
+        t
+        (has-extra-checked-rtype? (cdr rrs))))))
+
+;; Deterministic 1,500-case mutation fuzz differential check vs `lib/dns.aln` (all 4 modes executed via high bits;
+;; zero unsafe accepts, zero raises, zero blanket `-5` waiver). Disagreement is permitted ONLY when `lib/dns.aln`
+;; decoded an RR of an extra domain-name RTYPE as opaque `DnsRaw` that `dns_checked` strictly validates.
+(def- fuzz-diff-loop ((base u8-vec) (i i64) (st i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> bool
+  (if (fx>= i 1500)
+    (and (fx> m0 200) (fx> m1 200) (fx> m2 200) (fx> m3 200))
+    (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (st2 (fxand (fx+ (fx* st1 1103515245) 12345) 2147483647))
+           (n (u8-vec-len base))
+           (mode (fxand (fxshr st1 16) 3))
+           (v (cond
+                ((fx= mode 0)
+                 (let* ((idx (fxmod (fxshr st2 8) n))
+                        (val (fxand st2 255))
+                        (cp (u8-vec-copy (u8-vec-make n 0) 0 base 0 n)))
+                   (u8-vec-set cp idx val)))
+                ((fx= mode 1)
+                 (let ((cut (fxmod (fxshr st2 8) n)))
+                   (u8-vec-copy (u8-vec-make cut 0) 0 base 0 cut)))
+                ((fx= mode 2)
+                 (let* ((idx1 (fxmod (fxshr st1 8) n))
+                        (idx2 (fxmod (fxshr st2 8) n))
+                        (cp (u8-vec-copy (u8-vec-make n 0) 0 base 0 n)))
+                   (u8-vec-set (u8-vec-set cp idx1 (fxand st2 255)) idx2 (fxand st1 255))))
+                (t
+                 (let ((cp (u8-vec-copy (u8-vec-make (fx+ n 1) 0) 0 base 0 n)))
+                   (u8-vec-set cp n (fxand st2 255))))))
+           (w (bytes-from-tvec v 0 (u8-vec-len v)))
+           (r-ref (dns/dns-decode w))
+           (ok-ref (res/ok-p r-ref))
+           (r-chk (dc/dns-validate-message-default v))
+           (ok-chk (fx= (dc/dnsmsgscanres-err r-chk) 0))
+           (extra-rr-rej
+             (and ok-ref (not ok-chk)
+                  (let ((msg (res/ok-val r-ref)))
+                    (or (has-extra-checked-rtype? (dns/dnsmessage-answers msg))
+                        (has-extra-checked-rtype? (dns/dnsmessage-authorities msg))
+                        (has-extra-checked-rtype? (dns/dnsmessage-additionals msg)))))))
+      (if (or (eq ok-ref ok-chk) extra-rr-rej)
+        (fuzz-diff-loop base (fx+ i 1) st2
+          (if (fx= mode 0) (fx+ m0 1) m0)
+          (if (fx= mode 1) (fx+ m1 1) m1)
+          (if (fx= mode 2) (fx+ m2 1) m2)
+          (if (fx= mode 3) (fx+ m3 1) m3))
+        nil))))
+
+(def- test-fuzz-parity () -> bool
+  (let* ((q (res/ok-val (dns/dns-make-query 4660 "www.example.com" (dns/dns-type-a) (dns/dns-class-in))))
+         (rr-a (res/ok-val (dns/dns-rr "www.example.com" 1 1 300 (res/ok-val (dns/dns-rdata-a "93.184.216.34")))))
+         (rr-opt (res/ok-val (dns/dns-opt-rr-full 4096 0 0 t 0 (list (res/ok-val (dns/dns-opt-option 10 "abcd"))))))
+         (resp (res/ok-val (dns/dns-make-response q 0 t (list rr-a) nil (list rr-opt))))
+         (w (res/ok-val (dns/dns-encode-compressed resp))))
+    (fuzz-diff-loop (str->u8 w) 0 424242 0 0 0 0)))
+
+(def main () -> str
+  (cond
+    ((not (test-roundtrips)) (error "dns_checked_test: roundtrips failed"))
+    ((not (test-valid-packets)) (error "dns_checked_test: valid packets failed"))
+    ((not (test-hostile-vectors)) (error "dns_checked_test: hostile vectors failed"))
+    ((not (test-rr-ptr-targets)) (error "dns_checked_test: RR pointer targets failed"))
+    ((not (test-nsec-and-svcb)) (error "dns_checked_test: NSEC bitmaps & SVCB/HTTPS failed"))
+    ((not (test-deep-chains)) (error "dns_checked_test: deep chains failed"))
+    ((not (test-fuzz-parity)) (error "dns_checked_test: fuzz differential parity failed"))
+    (t "DNS_CHECKED_OK ALL_TESTS_PASSED")))

@@ -1,0 +1,402 @@
+;;; Pure, zero-GC, checked RFC 6455 WebSocket frame header, close-code, and XOR payload-masking
+;;; codec (`--caps none --strict-types`).
+;;; Reuses `lib/codec_emit.aln` overflow-free bounded-slice validation (`check-lit-span`) and
+;;; operates on `u8-vec` / affine `!u8-vec` with strictly self-tail-recursive loops (O(1) stack on
+;;; Wasm32 `--wasm-no-tail-call`) while matching `lib/websocket.aln` and `lib/acr_ws_wire.aln` on
+;;; all valid and hostile RFC 6455 + IANA close-code vectors.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module ws_checked
+  (export WsHdrRes wshdrres-p wshdrres-fin wshdrres-rsv wshdrres-opcode wshdrres-masked
+          wshdrres-payload-len wshdrres-mask-off wshdrres-hdr-len wshdrres-next wshdrres-err
+          WsCloseRes wscloseres-p wscloseres-code wscloseres-reason-pos wscloseres-reason-len
+          wscloseres-err
+          ws-opcode-valid? ws-control-opcode? ws-rsv-valid? ws-close-code-valid?
+          ws-utf8-valid?
+          ws-hdr-wire-size ws-write-frame-hdr ws-emit-frame-hdr-checked
+          ws-read-frame-hdr ws-validate-close-payload ws-validate-frame
+          ws-xor-mask-u8 ws-mask-bytes)
+  (import result :as res)
+  (import codec_emit :as ce)
+
+  ;; Decoded RFC 6455 WebSocket frame header (`err = 0` valid; `err != 0` invalid:
+  ;; internal codes -1..-10 = -1 NeedMore/oob, -2 RSV, -3 opcode, -4 fragmented ctrl,
+  ;; -5 ctrl >125, -6 mask policy, -7 non-minimal len, -8 64-bit MSB=1, -9 >max-payload,
+  ;; -10 invalid close payload/code; RFC 6455 close code 1007 = invalid UTF-8 close reason).
+  (data WsHdrRes
+    (WsHdrRes (fin bool) (rsv i64) (opcode i64) (masked bool) (payload-len i64)
+              (mask-off i64) (hdr-len i64) (next i64) (err i64)))
+
+  ;; Validated RFC 6455 CLOSE payload (`err = 0` ok with code 1005 when empty; `err = 1002` on len=1 or bad code;
+  ;; `err = 1007` on invalid UTF-8 close reason).
+  (data WsCloseRes
+    (WsCloseRes (code i64) (reason-pos i64) (reason-len i64) (err i64)))
+
+  ;; ==========================================================================
+  ;; 1. Bounded Big-Endian Wire Primitives (reusing codec_emit/check-lit-span)
+  ;; ==========================================================================
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe big-endian u16 load from `buf[pos..pos+2)`.
+  (def- get-u16be ((buf u8-vec) (pos i64)) -> i64
+    (if (ce/check-lit-span (u8-vec-len buf) pos 2)
+      (+ (* (get-u8 buf pos) 256) (get-u8 buf (+ pos 1)))
+      0))
+
+  ;; Safe big-endian u16 store into affine `!u8-vec` at `wp..wp+2`.
+  (def- put-u16be ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (and (>= v 0) (<= v 65535) (ce/check-lit-span (u8-vec-len out) wp 2))
+      (put-u8 (put-u8 out wp (/ v 256)) (+ wp 1) (mod v 256))
+      out))
+
+  ;; Safe big-endian u32 load from `buf[pos..pos+4)`.
+  (def- get-u32be ((buf u8-vec) (pos i64)) -> i64
+    (if (ce/check-lit-span (u8-vec-len buf) pos 4)
+      (+ (+ (+ (* (get-u8 buf pos) 16777216)
+               (* (get-u8 buf (+ pos 1)) 65536))
+            (* (get-u8 buf (+ pos 2)) 256))
+         (get-u8 buf (+ pos 3)))
+      0))
+
+  ;; Safe big-endian u32 store into affine `!u8-vec` at `wp..wp+4`.
+  (def- put-u32be ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (and (>= v 0) (<= v 4294967295) (ce/check-lit-span (u8-vec-len out) wp 4))
+      (let* (((o0 !u8-vec) (put-u8 out wp (/ v 16777216)))
+             ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ v 65536) 256)))
+             ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ v 256) 256))))
+        (put-u8 o2 (+ wp 3) (mod v 256)))
+      out))
+
+  ;; ==========================================================================
+  ;; 2. RFC 6455 Opcode, RSV, Close-Code & Header Wire-Length Predicates
+  ;; ==========================================================================
+
+  ;; True when `op` is a valid RFC 6455 Section 5.2 opcode (`0, 1, 2, 8, 9, 10`; rejects `3..7` and `11..15`).
+  (def ws-opcode-valid? ((op i64)) -> bool
+    (or (= op 0) (= op 1) (= op 2) (= op 8) (= op 9) (= op 10)))
+
+  ;; True when `op` is a valid RFC 6455 control-frame opcode (`8` CLOSE, `9` PING, `10` PONG).
+  (def ws-control-opcode? ((op i64)) -> bool
+    (or (= op 8) (= op 9) (= op 10)))
+
+  ;; True when 3-bit `rsv` sets only bits permitted by negotiated `allowed-rsv` (both in `0..7`).
+  (def ws-rsv-valid? ((rsv i64) (allowed-rsv i64)) -> bool
+    (and (>= rsv 0) (<= rsv 7)
+         (>= allowed-rsv 0) (<= allowed-rsv 7)
+         (or (= (mod (/ rsv 4) 2) 0) (= (mod (/ allowed-rsv 4) 2) 1))
+         (or (= (mod (/ rsv 2) 2) 0) (= (mod (/ allowed-rsv 2) 2) 1))
+         (or (= (mod rsv 2) 0) (= (mod allowed-rsv 2) 1))))
+
+  ;; True when `code` is legal on the wire per RFC 6455 Section 7.4 + IANA registry
+  ;; (`1000..1003`, `1007..1014`, `3000..4999`; rejects `<1000`, `1004..1006`, `1015..2999`, `>=5000`).
+  ;; Matches `lib/websocket.aln/ws-close-code-valid` and `lib/acr_ws_wire.aln/ws-valid-close-code-p`.
+  (def ws-close-code-valid? ((code i64)) -> bool
+    (or (and (>= code 1000) (<= code 1003))
+        (and (>= code 1007) (<= code 1014))
+        (and (>= code 3000) (<= code 4999))))
+
+  ;; Exact canonical minimal RFC 6455 frame header byte length (`2,4,6,8,10,14`), or `0` outside `[0, 2^32 - 1]`.
+  (def ws-hdr-wire-size ((plen i64) (masked bool)) -> i64
+    (let ((m (if masked 4 0)))
+      (cond
+        ((or (< plen 0) (> plen 4294967295)) 0)
+        ((< plen 126) (+ 2 m))
+        ((< plen 65536) (+ 4 m))
+        (t (+ 10 m)))))
+
+  ;; ==========================================================================
+  ;; 3. RFC 6455 Canonical Frame Header Encoder & Fail-Closed Decoder
+  ;; ==========================================================================
+
+  ;; Write the optional 4-byte masking key `k0..k3` into affine `!u8-vec` at `wp` when `masked` is true.
+  (def- write-mask-key ((out !u8-vec) (wp i64) (masked bool)
+                        (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> !u8-vec
+    (if (not masked)
+      out
+      (let* (((o0 !u8-vec) (put-u8 out wp k0))
+             ((o1 !u8-vec) (put-u8 o0 (+ wp 1) k1))
+             ((o2 !u8-vec) (put-u8 o1 (+ wp 2) k2)))
+        (put-u8 o2 (+ wp 3) k3))))
+
+  ;; Encode a canonical minimal RFC 6455 frame header in-place into affine `!u8-vec` at `wp`.
+  ;; Rejects invalid opcodes, RSV out of `0..7`, fragmented/oversized control frames, and bad mask bytes.
+  (def ws-write-frame-hdr ((out !u8-vec) (wp i64) (fin bool) (rsv i64) (opcode i64)
+                           (masked bool) (plen i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> !u8-vec
+    (let ((hlen (ws-hdr-wire-size plen masked)))
+      (if (or (= hlen 0)
+              (not (ws-opcode-valid? opcode))
+              (< rsv 0) (> rsv 7)
+              (and (>= opcode 8) (or (not fin) (> plen 125)))
+              (and masked (or (< k0 0) (> k0 255) (< k1 0) (> k1 255)
+                              (< k2 0) (> k2 255) (< k3 0) (> k3 255)))
+              (not (ce/check-lit-span (u8-vec-len out) wp hlen)))
+        out
+        (let* ((b0 (+ (+ (if fin 128 0) (* rsv 16)) opcode))
+               (mbit (if masked 128 0))
+               ((o0 !u8-vec) (put-u8 out wp b0)))
+          (cond
+            ((< plen 126)
+             (write-mask-key (put-u8 o0 (+ wp 1) (+ mbit plen)) (+ wp 2) masked k0 k1 k2 k3))
+            ((< plen 65536)
+             (let* (((o1 !u8-vec) (put-u8 o0 (+ wp 1) (+ mbit 126)))
+                    ((o2 !u8-vec) (put-u16be o1 (+ wp 2) plen)))
+               (write-mask-key o2 (+ wp 4) masked k0 k1 k2 k3)))
+            (t
+             (let* (((o1 !u8-vec) (put-u8 o0 (+ wp 1) (+ mbit 127)))
+                    ((o2 !u8-vec) (put-u32be o1 (+ wp 2) 0))
+                    ((o3 !u8-vec) (put-u32be o2 (+ wp 6) plen)))
+               (write-mask-key o3 (+ wp 10) masked k0 k1 k2 k3))))))))
+
+  ;; Public Result-returning canonical RFC 6455 frame header emitter failing closed on illegal header fields.
+  (def ws-emit-frame-hdr-checked ((fin bool) (rsv i64) (opcode i64) (masked bool) (plen i64)
+                                  (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> (res/Result u8-vec str)
+    (let ((hlen (ws-hdr-wire-size plen masked)))
+      (if (or (< hlen 2) (> hlen 14)
+              (not (ws-opcode-valid? opcode))
+              (< rsv 0) (> rsv 7)
+              (and (>= opcode 8) (or (not fin) (> plen 125)))
+              (and masked (or (< k0 0) (> k0 255) (< k1 0) (> k1 255)
+                              (< k2 0) (> k2 255) (< k3 0) (> k3 255))))
+        (res/Err "ws_checked: invalid RFC 6455 frame header fields")
+        (res/Ok (ws-write-frame-hdr (u8-vec-make hlen 0) 0 fin rsv opcode masked plen k0 k1 k2 k3)))))
+
+  ;; Decode and strictly validate an RFC 6455 frame header at `buf[pos..end)`.
+  ;; Enforces RSV policy, opcode allowlist, control-frame FIN=1 & len<=125, mask policy, canonical minimal
+  ;; 7/16/64-bit length, 64-bit MSB=0 (< 2^63), and `max-payload` cap (`<= 2^32 - 1`).
+  (def ws-read-frame-hdr ((buf u8-vec) (pos i64) (end i64) (require-mask bool) (reject-mask bool)
+                          (allowed-rsv i64) (max-payload i64)) -> WsHdrRes
+    (let ((n (u8-vec-len buf)))
+      (cond
+        ((or (< max-payload 0) (> max-payload 4294967295))
+         (WsHdrRes nil 0 0 nil 0 -1 0 -1 -9))
+        ((or (< pos 0) (< end 0) (> pos end) (> end n))
+         (WsHdrRes nil 0 0 nil 0 -1 0 -1 -1))
+        ((< (- end pos) 2)
+         (WsHdrRes nil 0 0 nil 0 -1 0 -1 -1))
+        (t
+         (let* ((b0 (get-u8 buf pos))
+                (b1 (get-u8 buf (+ pos 1)))
+                (fin (>= b0 128))
+                (rsv (mod (/ b0 16) 8))
+                (op (mod b0 16))
+                (masked (>= b1 128))
+                (len7 (mod b1 128))
+                (ext (cond ((= len7 126) 2) ((= len7 127) 8) (t 0)))
+                (hlen (+ (+ 2 ext) (if masked 4 0))))
+           (cond
+             ((not (ws-rsv-valid? rsv allowed-rsv))
+              (WsHdrRes fin rsv op masked 0 -1 0 -1 -2))
+             ((not (ws-opcode-valid? op))
+              (WsHdrRes fin rsv op masked 0 -1 0 -1 -3))
+             ((and (>= op 8) (not fin))
+              (WsHdrRes fin rsv op masked 0 -1 0 -1 -4))
+             ((and (>= op 8) (> len7 125))
+              (WsHdrRes fin rsv op masked 0 -1 0 -1 -5))
+             ((or (and require-mask (not masked)) (and reject-mask masked))
+              (WsHdrRes fin rsv op masked 0 -1 0 -1 -6))
+             ((< (- end pos) hlen)
+              (WsHdrRes fin rsv op masked 0 -1 hlen -1 -1))
+             (t
+              (let ((moff (if masked (+ pos (+ 2 ext)) -1)))
+                (cond
+                  ((< len7 126)
+                   (if (> len7 max-payload)
+                     (WsHdrRes fin rsv op masked len7 moff hlen -1 -9)
+                     (WsHdrRes fin rsv op masked len7 moff hlen (+ pos hlen) 0)))
+                  ((= len7 126)
+                   (let ((v (get-u16be buf (+ pos 2))))
+                     (cond
+                       ((< v 126) (WsHdrRes fin rsv op masked v moff hlen -1 -7))
+                       ((> v max-payload) (WsHdrRes fin rsv op masked v moff hlen -1 -9))
+                       (t (WsHdrRes fin rsv op masked v moff hlen (+ pos hlen) 0)))))
+                  (t
+                   (let ((hi (get-u32be buf (+ pos 2)))
+                         (lo (get-u32be buf (+ pos 6))))
+                     (cond
+                       ((>= hi 2147483648) (WsHdrRes fin rsv op masked 0 moff hlen -1 -8))
+                       ((and (= hi 0) (< lo 65536)) (WsHdrRes fin rsv op masked lo moff hlen -1 -7))
+                       ((or (> hi 0) (> lo max-payload)) (WsHdrRes fin rsv op masked lo moff hlen -1 -9))
+                       (t (WsHdrRes fin rsv op masked lo moff hlen (+ pos hlen) 0))))))))))))))
+
+  ;; ==========================================================================
+  ;; 4. RFC 3629 UTF-8 Validator, Close Payload Validator, Full Frame Validator & XOR Masker
+  ;; ==========================================================================
+
+  ;; Select the RFC 6455 masking key byte at payload index `idx` (`idx mod 4`).
+  (def- ws-mask-key-byte ((idx i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> i64
+    (let ((ph (mod idx 4)))
+      (cond ((= ph 0) k0) ((= ph 1) k1) ((= ph 2) k2) (t k3))))
+
+  ;; True when byte `b` is a valid RFC 3629 UTF-8 continuation byte (`0x80..0xBF`).
+  (def- ws-utf8-cont? ((b i64)) -> bool
+    (and (>= b 128) (<= b 191)))
+
+  ;; Read payload byte at `buf[pos]`, XORing on-the-fly with `(k0..k3)` at payload phase `idx mod 4` when `masked`.
+  (def- ws-payload-byte ((buf u8-vec) (pos i64) (idx i64) (masked bool)
+                         (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> i64
+    (let ((raw (get-u8 buf pos)))
+      (if masked (fxxor raw (ws-mask-key-byte idx k0 k1 k2 k3)) raw)))
+
+  ;; Validate one RFC 3629 UTF-8 code point at `buf[pos..end)` (unmasking at `idx` when `masked`),
+  ;; returning its byte width (`1..4`) on success or `0` on invalid/overlong/surrogate/out-of-range/truncated input.
+  (def- ws-utf8-step ((buf u8-vec) (pos i64) (end i64) (idx i64) (masked bool)
+                      (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> i64
+    (let ((b0 (ws-payload-byte buf pos idx masked k0 k1 k2 k3)))
+      (cond
+        ((and (>= b0 0) (<= b0 127)) 1)
+        ((and (>= b0 194) (<= b0 223))
+         (if (and (<= (+ pos 2) end)
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3)))
+           2 0))
+        ((= b0 224)
+         (if (and (<= (+ pos 3) end)
+                  (let ((b1 (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3)))
+                    (and (>= b1 160) (<= b1 191)))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 2) (+ idx 2) masked k0 k1 k2 k3)))
+           3 0))
+        ((or (and (>= b0 225) (<= b0 236)) (and (>= b0 238) (<= b0 239)))
+         (if (and (<= (+ pos 3) end)
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 2) (+ idx 2) masked k0 k1 k2 k3)))
+           3 0))
+        ((= b0 237)
+         (if (and (<= (+ pos 3) end)
+                  (let ((b1 (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3)))
+                    (and (>= b1 128) (<= b1 159)))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 2) (+ idx 2) masked k0 k1 k2 k3)))
+           3 0))
+        ((= b0 240)
+         (if (and (<= (+ pos 4) end)
+                  (let ((b1 (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3)))
+                    (and (>= b1 144) (<= b1 191)))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 2) (+ idx 2) masked k0 k1 k2 k3))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 3) (+ idx 3) masked k0 k1 k2 k3)))
+           4 0))
+        ((and (>= b0 241) (<= b0 243))
+         (if (and (<= (+ pos 4) end)
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 2) (+ idx 2) masked k0 k1 k2 k3))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 3) (+ idx 3) masked k0 k1 k2 k3)))
+           4 0))
+        ((= b0 244)
+         (if (and (<= (+ pos 4) end)
+                  (let ((b1 (ws-payload-byte buf (+ pos 1) (+ idx 1) masked k0 k1 k2 k3)))
+                    (and (>= b1 128) (<= b1 143)))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 2) (+ idx 2) masked k0 k1 k2 k3))
+                  (ws-utf8-cont? (ws-payload-byte buf (+ pos 3) (+ idx 3) masked k0 k1 k2 k3)))
+           4 0))
+        (t 0))))
+
+  ;; Strictly validate `buf[pos..end)` as RFC 3629 UTF-8 (optionally unmasking on-the-fly at payload index `idx`).
+  (def- ws-utf8-valid-loop ((buf u8-vec) (pos i64) (end i64) (idx i64) (masked bool)
+                            (k0 i64) (k1 i64) (k2 i64) (k3 i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= pos end) t)
+      ((<= rem 0) nil)
+      ((or (< pos 0) (> pos end) (>= pos (u8-vec-len buf))) nil)
+      (t
+       (let ((step (ws-utf8-step buf pos end idx masked k0 k1 k2 k3)))
+         (if (<= step 0)
+           nil
+           (ws-utf8-valid-loop buf (+ pos step) end (+ idx step) masked k0 k1 k2 k3 (- rem 1)))))))
+
+  ;; True when `buf[pos..pos+n)` is a valid RFC 3629 UTF-8 byte sequence within bounds.
+  (def ws-utf8-valid? ((buf u8-vec) (pos i64) (n i64)) -> bool
+    (if (not (ce/check-lit-span (u8-vec-len buf) pos n))
+      nil
+      (ws-utf8-valid-loop buf pos (+ pos n) 0 nil 0 0 0 0 n)))
+
+  ;; Validate an unmasked CLOSE frame payload `buf[pos..pos+plen)` (`0 <= plen <= 125`).
+  ;; Accepts empty (code 1005); rejects len=1 or bad codes with `err = 1002`, and invalid UTF-8 reason with `err = 1007`.
+  (def ws-validate-close-payload ((buf u8-vec) (pos i64) (plen i64)) -> WsCloseRes
+    (cond
+      ((or (< plen 0) (> plen 125) (not (ce/check-lit-span (u8-vec-len buf) pos plen)))
+       (WsCloseRes 0 -1 0 1002))
+      ((= plen 0)
+       (WsCloseRes 1005 pos 0 0))
+      ((= plen 1)
+       (WsCloseRes 0 -1 0 1002))
+      (t
+       (let ((code (get-u16be buf pos)))
+         (cond
+           ((not (ws-close-code-valid? code))
+            (WsCloseRes code -1 0 1002))
+           ((not (ws-utf8-valid-loop buf (+ pos 2) (+ pos plen) 2 nil 0 0 0 0 (- plen 2)))
+            (WsCloseRes code -1 0 1007))
+           (t (WsCloseRes code (+ pos 2) (- plen 2) 0)))))))
+
+  ;; Validate a complete RFC 6455 frame (header + full payload availability + CLOSE status code & UTF-8 reason, even masked).
+  (def ws-validate-frame ((buf u8-vec) (pos i64) (end i64) (require-mask bool) (reject-mask bool)
+                          (allowed-rsv i64) (max-payload i64)) -> WsHdrRes
+    (match (ws-read-frame-hdr buf pos end require-mask reject-mask allowed-rsv max-payload)
+      ((WsHdrRes fin0 rsv0 op0 masked0 plen0 moff0 hlen0 hnext0 err0)
+       (let ((rsv (+ rsv0 0)) (op (+ op0 0)) (plen (+ plen0 0))
+             (moff (+ moff0 0)) (hlen (+ hlen0 0)) (hnext (+ hnext0 0)) (err (+ err0 0)))
+         (cond
+           ((not (= err 0)) (WsHdrRes fin0 rsv op masked0 plen moff hlen hnext err))
+           ((not (ce/check-lit-span end hnext plen))
+            (WsHdrRes fin0 rsv op masked0 plen moff hlen -1 -1))
+           ((= op 8)
+            (cond
+              ((= plen 0) (WsHdrRes fin0 rsv op masked0 0 moff hlen hnext 0))
+              ((< plen 2) (WsHdrRes fin0 rsv op masked0 plen moff hlen -1 -10))
+              (t
+               (let* ((k0 (if masked0 (get-u8 buf moff) 0))
+                      (k1 (if masked0 (get-u8 buf (+ moff 1)) 0))
+                      (k2 (if masked0 (get-u8 buf (+ moff 2)) 0))
+                      (k3 (if masked0 (get-u8 buf (+ moff 3)) 0))
+                      (b0 (get-u8 buf hnext))
+                      (b1 (get-u8 buf (+ hnext 1)))
+                      (c0 (if masked0 (fxxor b0 k0) b0))
+                      (c1 (if masked0 (fxxor b1 k1) b1))
+                      (code (+ (* c0 256) c1)))
+                 (cond
+                   ((not (ws-close-code-valid? code))
+                    (WsHdrRes fin0 rsv op masked0 plen moff hlen -1 -10))
+                   ((not (ws-utf8-valid-loop buf (+ hnext 2) (+ hnext plen) 2 masked0 k0 k1 k2 k3 (- plen 2)))
+                    (WsHdrRes fin0 rsv op masked0 plen moff hlen -1 1007))
+                   (t (WsHdrRes fin0 rsv op masked0 plen moff hlen (+ hnext plen) 0)))))))
+           (t (WsHdrRes fin0 rsv op masked0 plen moff hlen (+ hnext plen) 0)))))))
+
+  ;; Strictly self-tail-recursive XOR masking loop copying `src[sp..sp+rem)` into `out[wp..wp+rem)`.
+  (def- ws-xor-mask-loop ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (idx i64) (rem i64)
+                          (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (let* ((kb (ws-mask-key-byte idx k0 k1 k2 k3))
+              (xb (fxxor (get-u8 src sp) kb)))
+         (ws-xor-mask-loop (put-u8 out wp xb) (+ wp 1) src (+ sp 1) (+ idx 1) (- rem 1) k0 k1 k2 k3)))
+      (t out)))
+
+  ;; XOR-mask (or unmask) `src[sp..sp+n)` with 4-byte key `(k0, k1, k2, k3)` directly into affine `out[wp..wp+n)`.
+  (def ws-xor-mask-u8 ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (n i64)
+                       (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> !u8-vec
+    (if (and (ce/check-lit-span (u8-vec-len src) sp n)
+             (ce/check-lit-span (u8-vec-len out) wp n)
+             (>= k0 0) (<= k0 255) (>= k1 0) (<= k1 255)
+             (>= k2 0) (<= k2 255) (>= k3 0) (<= k3 255))
+      (ws-xor-mask-loop out wp src sp 0 n k0 k1 k2 k3)
+      out))
+
+  ;; Convenience single-allocation RFC 6455 XOR masker over an entire `u8-vec` (self-inverse involution).
+  (def ws-mask-bytes ((src u8-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64)) -> !u8-vec
+    (let ((n (u8-vec-len src)))
+      (if (and (>= n 0) (<= n 67108864)
+               (>= k0 0) (<= k0 255) (>= k1 0) (<= k1 255)
+               (>= k2 0) (<= k2 255) (>= k3 0) (<= k3 255))
+        (ws-xor-mask-u8 (u8-vec-make n 0) 0 src 0 n k0 k1 k2 k3)
+        (u8-vec-make 0 0)))))

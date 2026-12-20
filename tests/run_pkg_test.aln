@@ -750,7 +750,23 @@
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
             "--file" "tests/wire_checked_test.aln")
       nil nil)
-    (run-pure-a64 repo-dir alien tmp-dir "wire_checked" "tests/wire_checked_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "wire_checked" "tests/wire_checked_test.aln")
+    (run-modes repo-dir alien "dns_checked --strict-types --caps none" "tests/dns_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "DNS_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "dns_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/dns_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "dns_checked" "tests/dns_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "dns_checked" "tests/dns_checked_test.aln")
+    (run-modes repo-dir alien "ws_checked --strict-types --caps none" "tests/ws_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "WS_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "ws_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/ws_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "ws_checked" "tests/ws_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "ws_checked" "tests/ws_checked_test.aln")))
 
 ;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
 (def run-lsp (repo-dir alien tally) (!io !exec)

@@ -305,67 +305,110 @@
   ;; 6. RFC 6455 Wire Frame Encoding & Decoding (Masking, 7/16/64-bit Lengths)
   ;; ---------------------------------------------------------------------------
 
-  ;; Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
-  (def- xor-mask-tail ((data str) (base i64) (end i64) (stop i64) (mask-u32 i64) (acc (list str))) -> (list str)
-    (if (fx= end stop)
-      acc
-      (let* ((i (fx- end 1))
-             (k (fxand (fxshr mask-u32 (fxshl (fxand i 3) 3)) 255)))
-        (xor-mask-tail data base i stop mask-u32
-          (cons (bytes-byte (fxxor (byte data (fx+ base i)) k)) acc)))))
+  ;; Mask the trailing 0..3 bytes of data[p..end) starting at key phase ph (0..3) directly into affine !strbuf.
+  (def- xor-mask-tail-bytes ((data str) (p i64) (end i64) (ph i64) (k32 i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= p end)
+      sb
+      (xor-mask-tail-bytes data (fx+ p 1) end (fxand (fx+ ph 1) 3) k32
+        (strbuf-push-byte! sb (fxxor (byte data p) (fxand (fxshr k32 (fxshl ph 3)) 255))))))
 
-  ;; XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
-  ;; without a reversal; returns the chunk list.
-  (def- xor-mask-words ((data str) (base i64) (end i64) (mask-u32 i64) (acc (list str))) -> (list str)
-    (if (fx= end 0)
-      acc
-      (let* ((i (fx- end 8))
-             (lo (bytes-u32 (fxxor (bytes-u32-at data (fx+ base i)) mask-u32)))
-             (hi (bytes-u32 (fxxor (bytes-u32-at data (fx+ base (fx+ i 4))) mask-u32))))
-        (xor-mask-words data base i mask-u32 (cons lo (cons hi acc))))))
+  ;; Mask the tail data[p..end) starting at key phase 0: 8-byte u64 SWAR words, 4-byte word, then 1..3 tail bytes.
+  ;; Note: k64 stays local (not an `int` parameter) so -O2 unboxed-u64 + LICM keeps it in a raw 64-bit register with zero bigint boxing.
+  (def- xor-mask-tail ((data str) (p i64) (end i64) (k32 i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx<= (fx+ p 8) end)
+       (let ((k64 (u64-or k32 (u64-shl k32 32))))
+         (xor-mask-tail data (fx+ p 8) end k32
+           (strbuf-push-u64! sb (u64-xor (bytes-u64-at data p) k64)))))
+      ((fx<= (fx+ p 4) end)
+       (xor-mask-tail-bytes data (fx+ p 4) end 0 k32
+         (strbuf-push-u32! sb (fxxor (bytes-u32-at data p) k32))))
+      (t (xor-mask-tail-bytes data p end 0 k32 sb))))
 
-  ;; RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
-  ;; list (masking is relative to the payload start, so base only selects where the payload lies).
+  ;; Zero-alloc 8-byte SWAR body: XORs 64 payload bytes/iter (8 x u64 with replicated k64 = k32 | (k32 << 32)) into !strbuf.
+  ;; Note: keeping k64 local (not an `int` parameter) avoids boxing a 64-bit key across the call boundary; -O2 LICM hoists it.
+  (def- xor-mask-words ((data str) (p i64) (lim i64) (k32 i64) (sb !strbuf)) -> !strbuf
+    (if (fx> p lim)
+      (xor-mask-tail data p (fx+ lim 64) k32 sb)
+      (let* ((k64 (u64-or k32 (u64-shl k32 32)))
+             ((s1 !strbuf) (strbuf-push-u64! sb (u64-xor (bytes-u64-at data p) k64)))
+             ((s2 !strbuf) (strbuf-push-u64! s1 (u64-xor (bytes-u64-at data (fx+ p 8)) k64)))
+             ((s3 !strbuf) (strbuf-push-u64! s2 (u64-xor (bytes-u64-at data (fx+ p 16)) k64)))
+             ((s4 !strbuf) (strbuf-push-u64! s3 (u64-xor (bytes-u64-at data (fx+ p 24)) k64)))
+             ((s5 !strbuf) (strbuf-push-u64! s4 (u64-xor (bytes-u64-at data (fx+ p 32)) k64)))
+             ((s6 !strbuf) (strbuf-push-u64! s5 (u64-xor (bytes-u64-at data (fx+ p 40)) k64)))
+             ((s7 !strbuf) (strbuf-push-u64! s6 (u64-xor (bytes-u64-at data (fx+ p 48)) k64))))
+        (xor-mask-words data (fx+ p 64) lim k32
+          (strbuf-push-u64! s7 (u64-xor (bytes-u64-at data (fx+ p 56)) k64))))))
+
+  ;; Append data[base..base+n) XORed with 32-bit little-endian mask k32 directly into affine !strbuf sb.
+  ;; Kept standalone in this zero-import ACR leaf so acr_ws does not pull full lib/websocket.aln.
+  (def- push-xor-masked ((sb !strbuf) (data str) (base i64) (n i64) (k32 i64)) -> !strbuf
+    (cond
+      ((fx<= n 0) sb)
+      ((fx= k32 0) (strbuf-push-slice! sb data base (fx+ base n)))
+      ((fx>= n 64) (xor-mask-words data base (fx- (fx+ base n) 64) k32 sb))
+      (t (xor-mask-tail data base (fx+ base n) k32 sb))))
+
+  ;; RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, coalesced into a
+  ;; single-chunk wire-order list (avoiding per-word list/string allocation; callers flatten via bytes-concat).
   (def ws-xor-mask-chunks ((data str) (base i64) (n i64) (mask-u32 i64)) -> (list str)
     (let ((dlen (len data)))
       (if (or (fx<= n 0) (fx< base 0) (fx> base dlen) (fx> n (fx- dlen base)))
         nil
-        (let ((aligned (fxand n -8)))
-          (xor-mask-words data base aligned mask-u32
-            (xor-mask-tail data base n aligned mask-u32 nil))))))
+        (let ((k32 (fxand mask-u32 4294967295)))
+          (if (and (fx= k32 0) (fx= base 0) (fx= n dlen))
+            (cons data nil)
+            (cons (strbuf-to-str (push-xor-masked (strbuf-new n) data base n k32)) nil))))))
 
-  ;; Unmask the payload directly from its enclosing buffer, with the key at mask-off.
+  ;; Unmask the payload directly from its enclosing buffer with the 4-byte key at mask-off (zero intermediate chunks).
   (def ws-unmask ((buf str) (base i64) (n i64) (mask-off i64)) -> str
     (let ((blen (len buf)))
       (if (or (fx<= n 0) (fx< base 0) (fx> base blen) (fx> n (fx- blen base))
               (fx< mask-off 0) (fx> mask-off (fx- blen 4)))
         ""
-        (bytes-concat (ws-xor-mask-chunks buf base n (bytes-u32-at buf mask-off))))))
+        (let ((k32 (bytes-u32-at buf mask-off)))
+          (if (fx= k32 0)
+            (if (and (fx= base 0) (fx= n blen)) buf (sub buf base (fx+ base n)))
+            (strbuf-to-str (push-xor-masked (strbuf-new n) buf base n k32)))))))
 
-  ;; Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
-  (def- ws-len-hdr ((plen i64) (mbit i64)) -> str
+  ;; Byte-swap an unsigned 32-bit word for writing big-endian length fields via strbuf-push-u32!.
+  (def- bswap-u32 ((w i64)) -> i64
+    (fxor (fxor (fxand (fxshr w 24) 255) (fxshl (fxand (fxshr w 16) 255) 8))
+          (fxor (fxshl (fxand (fxshr w 8) 255) 16) (fxshl (fxand w 255) 24))))
+
+  ;; Append the RFC 6455 first byte b0 and minimal 7/16/64-bit payload length header directly into !strbuf sb.
+  (def- push-ws-hdr ((sb !strbuf) (b0 i64) (plen i64) (mbit i64)) -> !strbuf
     (cond
       ((fx<= plen 125)
-       (bytes-byte (fxor mbit plen)))
+       (strbuf-push-u16! sb (fxor b0 (fxshl (fxor mbit plen) 8))))
       ((fx<= plen 65535)
-       (cat (bytes-byte (fxor mbit 126)) (bytes-u16-be plen)))
+       (strbuf-push-u32! sb (fxor (fxor b0 (fxshl (fxor mbit 126) 8))
+                                  (fxor (fxshl (fxand (fxshr plen 8) 255) 16)
+                                        (fxshl (fxand plen 255) 24)))))
       (t
-       (cat (bytes-byte (fxor mbit 127))
-            (bytes-u32-be (fxshr plen 32))
-            (bytes-u32-be (fxand plen 4294967295))))))
+       (let* (((s1 !strbuf) (strbuf-push-u16! sb (fxor b0 (fxshl (fxor mbit 127) 8))))
+              ((s2 !strbuf) (strbuf-push-u32! s1 (bswap-u32 (fxshr plen 32)))))
+         (strbuf-push-u32! s2 (bswap-u32 (fxand plen 4294967295)))))))
 
-  ;; Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
-  ;; assembled in one concatenation of the header and the masked payload chunks.
+  ;; Encode one complete RFC 6455 frame directly into a single exact-sized affine !strbuf (zero intermediate chunks).
+  ;; Enforces Alien's 64 MiB (67,108,864-byte) string length limit before allocation.
   (def encode-ws-frame ((opcode i64) (fin bool) (masked-p bool) (mask4 str) (payload str)) -> str
     (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
-           (plen (len payload)))
-      (if masked-p
-        (let ((m4 (cond ((fx= (len mask4) 4) mask4) ((fx> (len mask4) 4) (sub mask4 0 4)) (t (bytes-u32 0)))))
-          (bytes-concat
-            (cons (bytes-byte b0)
-              (cons (ws-len-hdr plen 128)
-                (cons m4 (ws-xor-mask-chunks payload 0 plen (bytes-u32-at m4 0)))))))
-        (cat (bytes-byte b0) (ws-len-hdr plen 0) payload))))
+           (plen (len payload))
+           (hlen (fx+ (cond ((fx<= plen 125) 2) ((fx<= plen 65535) 4) (t 10))
+                      (if masked-p 4 0)))
+           (total (fx+ hlen plen)))
+      (if (fx> total 67108864)
+        (error "String length limit exceeded (limit 67108864 bytes)")
+        (let (((s0 !strbuf) (strbuf-new total)))
+          (if masked-p
+            (let* ((k32 (if (fx>= (len mask4) 4) (bytes-u32-at mask4 0) 0))
+                   ((s1 !strbuf) (push-ws-hdr s0 b0 plen 128))
+                   ((s2 !strbuf) (strbuf-push-u32! s1 k32)))
+              (strbuf-to-str (push-xor-masked s2 payload 0 plen k32)))
+            (let (((s1 !strbuf) (push-ws-hdr s0 b0 plen 0)))
+              (strbuf-to-str (if (fx= plen 0) s1 (strbuf-push-slice! s1 payload 0 plen)))))))))
 
   ;; Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
   (def- utf8-cont-p ((b i64)) -> bool
