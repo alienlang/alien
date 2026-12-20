@@ -1,0 +1,101 @@
+;;; tests/game/ag_render_fixture_s.aln -- Freestanding Typed Alien-S AGDL v1 test fixture encoder
+;;; (`x86-64-none` & `aarch64-none`, zero GC/libc/TLS). Encodes the deterministic 6-command base
+;;; frame (clear + point light + 3 Z32/alpha/additive tris + SFX id 7) plus `extra` additive tris
+;;; with exact IEEE-754 X coordinates varying by `(i & 63)`.
+
+;; Exact integer-to-IEEE-754 binary32 bits for positive integers 1 <= n <= 255.
+(def ag_pos_i64_to_f32 ((n i64)) -> i64
+  (let ((e i64 0) (v i64 n))
+    (while (> v 1)
+      (set! v (shr v 1))
+      (set! e (+ e 1)))
+    (let ((base i64 (shl 1 e)))
+      (return (bit-or (shl (+ 127 e) 23) (shl (- n base) (- 23 e)))))))
+
+;; Zero-fill out[0..need) in 4-byte steps.
+(def ag_zero_u32 ((out (slice u8 mut)) (need i64)) -> i64
+  (let ((zi i64 0))
+    (while (< zi need)
+      (put-u32! out zi 0)
+      (set! zi (+ zi 4))))
+  (return 0))
+
+;; Write the 6 base AGDL v1 commands at out[40..192).
+(def ag_put_base_cmds ((out (slice u8 mut))) -> i64
+  (if (< (len out) 192) (return -2))
+  (put-u32! out 40 1)
+  (put-u32! out 44 84482303)
+  (put-u32! out 48 8)
+  (put-u32! out 52 1127481344)
+  (put-u32! out 56 1131413504)
+  (put-u32! out 60 1098907648)
+  (put-u32! out 64 1130102784)
+  (put-u32! out 68 951974143)
+  (put-u32! out 72 1069547520)
+  (put-u32! out 76 786432005)
+  (put-u32! out 80 1120403456)
+  (put-u32! out 84 1123024896)
+  (put-u32! out 88 1132593152)
+  (put-u32! out 92 1123024896)
+  (put-u32! out 96 1127481344)
+  (put-u32! out 100 1133903872)
+  (put-u32! out 104 886282751)
+  (put-u32! out 108 5)
+  (put-u32! out 112 1117782016)
+  (put-u32! out 116 1125515264)
+  (put-u32! out 120 1130102784)
+  (put-u32! out 124 1125515264)
+  (put-u32! out 128 1125515264)
+  (put-u32! out 132 1133248512)
+  (put-u32! out 136 4097793689)
+  (put-u32! out 140 261)
+  (put-u32! out 144 1123024896)
+  (put-u32! out 148 1119092736)
+  (put-u32! out 152 1131413504)
+  (put-u32! out 156 1119092736)
+  (put-u32! out 160 1127481344)
+  (put-u32! out 164 1129447424)
+  (put-u32! out 168 951974092)
+  (put-u32! out 172 1802)
+  (return 192))
+
+;; Write `extra` 32-byte additive triangle commands starting at out[192..) with X += (i & 63).
+(def ag_put_extra_tris ((out (slice u8 mut)) (extra i64)) -> i64
+  (let ((o i64 192) (i i64 0))
+    (while (< i extra)
+      (let* ((k i64 (bit-and i 63))
+             (x0 i64 (call-leaf ag_pos_i64_to_f32 (+ 10 k)))
+             (x1 i64 (call-leaf ag_pos_i64_to_f32 (+ 40 k)))
+             (x2 i64 (call-leaf ag_pos_i64_to_f32 (+ 25 k))))
+        (put-u32! out o 261)
+        (put-u32! out (+ o 4) x0)
+        (put-u32! out (+ o 8) 1101004800)
+        (put-u32! out (+ o 12) x1)
+        (put-u32! out (+ o 16) 1101004800)
+        (put-u32! out (+ o 20) x2)
+        (put-u32! out (+ o 24) 1112014848)
+        (put-u32! out (+ o 28) 2824206250)
+        (set! o (+ o 32))
+        (set! i (+ i 1))))
+    (return o)))
+
+;; Zero-fill out[0..need) and encode a valid AGDL v1 binary display list.
+;; Returns written byte count (`192 + extra * 32`) on success, or `-2` (AG_ERR_BUF_TOO_SMALL) if cap < need.
+(def ag_render_fixture_s ((out (slice u8 mut)) (step i64) (ovr i64) (extra i64)) -> i64
+  (if (or (< extra 0) (> extra 4090)) (return -1))
+  (let ((need i64 (+ 192 (* extra 32))))
+    (if (< (len out) need) (return -2))
+    (let ((_z i64 (call-leaf ag_zero_u32 out need)))
+      (put-u32! out 0 1279543105)
+      (put-u32! out 4 1)
+      (put-u32! out 8 (+ 6 extra))
+      (put-u32! out 12 need)
+      (put-u32! out 16 360)
+      (put-u32! out 20 560)
+      (put-u32! out 24 65536)
+      (put-u32! out 28 step)
+      (put-u32! out 36 ovr)
+      (let* ((_b i64 (call-leaf ag_put_base_cmds out))
+             (o i64 (call-leaf ag_put_extra_tris out extra)))
+        (if (!= o need) (return -1))
+        (return o)))))

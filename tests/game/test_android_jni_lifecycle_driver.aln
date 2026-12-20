@@ -1,0 +1,145 @@
+;;; tests/game/test_android_jni_lifecycle_driver.aln -- Pure-Alien full-lifecycle test driver
+;;; exercising Android JNI (alien_game_jni.c), GLES3 host (alien_game_gles3.c), and freestanding
+;;; Typed Alien-S AGDL v1 validator/scanner (ext/game/native/ag_agdl_s.aln).
+;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
+
+(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-jni-env "jni_mock_env" () -> c-ptr)
+(extern-c c-jni-free-all "jni_mock_free_all" () -> void)
+(extern-c c-arr-len "jni_arr_len" ((a c-ptr)) -> i32)
+(extern-c c-arr-data "jni_arr_data" ((a c-ptr)) -> c-ptr)
+(extern-c c-stub-get "jni_stub_get" ((f i32)) -> i32)
+(extern-c c-stub-large "jni_stub_set_large" ((on i32)) -> void)
+
+(extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+(extern-c c-agdl-scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
+(extern-c c-agdl-cmd-bytes "ag_agdl_cmd_bytes" ((hdr i64)) -> i64)
+
+(extern-c jni-boot "Java_org_alienlang_games_AlienGameBridge_nativeBoot"
+          ((env c-ptr) (cls c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
+(extern-c jni-gl-init "Java_org_alienlang_games_AlienGameBridge_nativeGlInit"
+          ((env c-ptr) (cls c-ptr)) -> i64)
+(extern-c jni-gl-draw "Java_org_alienlang_games_AlienGameBridge_nativeGlDrawAgdl"
+          ((env c-ptr) (cls c-ptr) (h i64) (arr c-ptr) (vw i32) (vh i32)) -> void)
+(extern-c jni-gl-destroy "Java_org_alienlang_games_AlienGameBridge_nativeGlDestroy"
+          ((env c-ptr) (cls c-ptr) (h i64)) -> void)
+(extern-c jni-step "Java_org_alienlang_games_AlienGameBridge_nativeStepAndRender"
+          ((env c-ptr) (cls c-ptr) (agin c-ptr) (dt i32)) -> c-ptr)
+(extern-c jni-step-ovr "Java_org_alienlang_games_AlienGameBridge_nativeStepWithOvr"
+          ((env c-ptr) (cls c-ptr) (agin c-ptr) (agov c-ptr) (dt i32)) -> c-ptr)
+(extern-c jni-sfx "Java_org_alienlang_games_AlienGameBridge_nativeSynthSfxPcm"
+          ((env c-ptr) (cls c-ptr) (id i32) (sr i32) (pcm c-ptr)) -> void)
+
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_android_jni_lifecycle: " msg)) 1)))
+
+;; Build MockByteArray/MockShortArray struct (16 B: int32 len at +0, ptr data at +8).
+(def- mk-mock-arr ((n i64) (buf int)) -> int !ffi
+  (if (and (fx> n 0) (= buf 0))
+    0
+    (let ((a (c-calloc 1 16)))
+      (if (= a 0) 0 (progn (ffi-write-i32 a 0 n) (ffi-write-ptr a 8 buf) a)))))
+
+;; Scan n signed 16-bit PCM samples at buf and return peak absolute amplitude.
+(def- pcm-peak-loop ((buf int) (i i64) (n i64) (best i64)) -> i64 !ffi
+  (if (fx>= i n)
+    best
+    (let* ((u (ffi-read-u16 buf (fx* i 2)))
+           (s (if (fx>= u 32768) (fx- u 65536) u))
+           (a (if (fx< s 0) (fx- 0 s) s)))
+      (pcm-peak-loop buf (fx+ i 1) n (if (fx> a best) a best)))))
+
+;; Entry point verifying all 7 JNI symbols, Typed Alien-S AGDL leaves, >8KiB retry, corrupt reject, and FM SFX.
+(def main () -> i64 (!io !ffi)
+  (let* ((nilp (ffi-null-ptr))
+         (env (c-jni-env))
+         (agin-raw (c-calloc 64 1)) (agin (mk-mock-arr 64 agin-raw))
+         (agov-raw (c-calloc 32 1)) (agov (mk-mock-arr 32 agov-raw))
+         (bad-raw (c-calloc 40 1)) (bad (mk-mock-arr 40 bad-raw))
+         (badv-raw (c-calloc 40 1)) (badv (mk-mock-arr 40 badv-raw))
+         (trunc-raw (c-calloc 16 1)) (trunc (mk-mock-arr 16 trunc-raw))
+         (pcm-raw (c-calloc 512 2)) (pcm (mk-mock-arr 512 pcm-raw))
+         (alloc-ok (and (not (= agin 0)) (not (= agov 0)) (not (= bad 0))
+                        (not (= badv 0)) (not (= trunc 0)) (not (= pcm 0)))))
+    (if (not alloc-ok)
+      (progn
+        (c-free pcm) (c-free pcm-raw) (c-free trunc) (c-free trunc-raw)
+        (c-free badv) (c-free badv-raw) (c-free bad) (c-free bad-raw)
+        (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw)
+        (chk (fx= 1 0) "fixture alloc"))
+      (let* (;; 1. Boot + GL init
+             (e1 (chk (and (fx= (jni-boot nilp nilp 1337 360 560) -1)
+                           (fx= (jni-boot env nilp 1337 360 560) 0)
+                           (fx= (c-stub-get 0) 1)) "nativeBoot"))
+             (glh (jni-gl-init env nilp))
+             (e2 (chk (not (= glh 0)) "nativeGlInit"))
+             ;; 2. Normal AGIN step + render + GLES3 parse + Typed Alien-S SFX scan & cmd_bytes checks
+             (f1 (jni-step env nilp agin 16667))
+             (f1-len (if (= f1 0) 0 (c-arr-len f1)))
+             (f1-dat (if (= f1 0) 0 (c-arr-data f1)))
+             (f1-ok (and (not (= glh 0)) (not (= f1 0)) (not (= f1-dat 0)) (fx>= f1-len 40)))
+             (v1 (if f1-ok (c-parse-agdl glh f1-dat f1-len) -99))
+             (sfx1 (if f1-ok (c-agdl-scan-sfx f1-dat f1-len) -99))
+             (_ (if f1-ok (jni-gl-draw env nilp glh f1 360 560) nil))
+             (e3 (chk (and f1-ok (fx= v1 51) (fx= sfx1 7)
+                           (fx= (c-agdl-cmd-bytes 1) 8) (fx= (c-agdl-cmd-bytes 5) 32)
+                           (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl 5 16))) 32)
+                           (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl 129 16))) 0)
+                           (fx= (c-agdl-cmd-bytes 99) 0)) "frame1 51 verts + Typed Alien-S AGDL"))
+             ;; 3. Hot-reload override (AGOV) + >8KiB heap-resize retry
+             (_ (c-stub-large 1))
+             (f2 (jni-step-ovr env nilp agin agov 16667))
+             (f2-len (if (= f2 0) 0 (c-arr-len f2)))
+             (f2-dat (if (= f2 0) 0 (c-arr-data f2)))
+             (f2-ok (and (not (= glh 0)) (not (= f2 0)) (not (= f2-dat 0)) (fx> f2-len 8192)))
+             (v2 (if f2-ok (c-parse-agdl glh f2-dat f2-len) -99))
+             (sfx2 (if f2-ok (c-agdl-scan-sfx f2-dat f2-len) -99))
+             ;; Pin representative extra-triangle X0/X1/X2 IEEE-754 float bits on both sides of the 64-triangle wrap:
+             ;; i=0 (off=192: 10.0/40.0/25.0), i=63 (off=2208: 73.0/103.0/88.0), i=64 (off=2240: 10.0/40.0/25.0), i=65 (off=2272: 11.0/41.0/26.0)
+             (wrap-ok (and f2-ok
+                           (= (ffi-read-u32 f2-dat 196) 1092616192) (= (ffi-read-u32 f2-dat 204) 1109393408) (= (ffi-read-u32 f2-dat 212) 1103626240)
+                           (= (ffi-read-u32 f2-dat 2212) 1116864512) (= (ffi-read-u32 f2-dat 2220) 1120796672) (= (ffi-read-u32 f2-dat 2228) 1118830592)
+                           (= (ffi-read-u32 f2-dat 2244) 1092616192) (= (ffi-read-u32 f2-dat 2252) 1109393408) (= (ffi-read-u32 f2-dat 2260) 1103626240)
+                           (= (ffi-read-u32 f2-dat 2276) 1093664768) (= (ffi-read-u32 f2-dat 2284) 1109655552) (= (ffi-read-u32 f2-dat 2292) 1104150528)))
+             (_ (if f2-ok (jni-gl-draw env nilp glh f2 360 560) nil))
+             (e4 (chk (and f2-ok wrap-ok (fx= (c-stub-get 1) 1)
+                           (fx= v2 (fx+ 51 (fx* 260 3))) (fx= sfx2 7)) "frame2 >8KiB resize + AGOV + 64-tri wrap"))
+             ;; 4. Corrupt AGDL magic, bad version, and truncated (<40B) buffers rejected cleanly
+             (_ (ffi-write-i32 badv-raw 0 1279543105))
+             (_ (ffi-write-i32 badv-raw 4 2))
+             (_ (ffi-write-i32 badv-raw 12 40))
+             (_ (ffi-write-i32 trunc-raw 0 1279543105))
+             (_ (ffi-write-i32 trunc-raw 4 1))
+             (vmag (if (= glh 0) 0 (c-parse-agdl glh bad-raw 40)))
+             (smag (c-agdl-scan-sfx bad-raw 40))
+             (vver (if (= glh 0) 0 (c-parse-agdl glh badv-raw 40)))
+             (sver (c-agdl-scan-sfx badv-raw 40))
+             (vtrn (if (= glh 0) 0 (c-parse-agdl glh trunc-raw 16)))
+             (strn (c-agdl-scan-sfx trunc-raw 16))
+             (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh bad 360 560) nil))
+             (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh badv 360 560) nil))
+             (_ (if (not (= glh 0)) (jni-gl-draw env nilp glh trunc 360 560) nil))
+             (_ (if f1-ok (jni-gl-draw env nilp 0 f1 360 560) nil))
+             (e5 (chk (and (fx< vmag 0) (fx= smag -2)
+                           (fx< vver 0) (fx= sver -2)
+                           (fx< vtrn 0) (fx= strn -1)) "corrupt magic + bad version + truncated AGDL reject"))
+             ;; 5. Deterministic FM SFX PCM synthesis & clamp checks
+             (_ (jni-sfx env nilp 7 44100 pcm))
+             (peak (pcm-peak-loop pcm-raw 0 512 0))
+             (_ (jni-sfx env nilp 999 44100 pcm))
+             (e6 (chk (and (fx> peak 100) (fx<= peak 32767)) "FM SFX PCM peak"))
+             ;; 6. Clean GLES3 teardown + zero-handle idempotency
+             (_ (if (not (= glh 0)) (jni-gl-destroy env nilp glh) nil))
+             (_ (jni-gl-destroy env nilp 0))
+             (_ (c-jni-free-all))
+             (fails (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ e5 e6))))
+        (c-free pcm) (c-free pcm-raw) (c-free trunc) (c-free trunc-raw)
+        (c-free badv) (c-free badv-raw) (c-free bad) (c-free bad-raw)
+        (c-free agov) (c-free agov-raw) (c-free agin) (c-free agin-raw)
+        (if (fx= fails 0)
+          (progn
+            (print (cat "[PASS] test_android_jni_lifecycle: 7 JNI symbols, Typed Alien-S AGDL, Z32+PointLight+Alpha+Add+SFX, >8KiB resize retry, corrupt magic/ver/trunc reject, FM PCM peak="
+                        (str peak) " (-Wall -Wextra -Werror)"))
+            0)
+          1)))))

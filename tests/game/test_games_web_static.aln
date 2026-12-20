@@ -188,8 +188,18 @@
     (chk (fx= (len fns) 7) (cat "expected 7 Android native JNI methods, got " (str (len fns))))
     (check-jni-symbols fns jni-src)))
 
+;; Return the first existing `<root>/build/cmake/android.toolchain.cmake` from candidate NDK roots, or "".
+(def- find-ndk-toolchain ((cands (list str))) -> str !fs-ro
+  (if (null cands)
+    ""
+    (let ((root (s/trim (car cands))))
+      (if (equal root "")
+        (find-ndk-toolchain (cdr cands))
+        (let ((tc (sh/path-join root "build/cmake/android.toolchain.cmake")))
+          (if (sh/file-p tc) tc (find-ndk-toolchain (cdr cands))))))))
+
 ;; Verify native cross-target object emission for iOS arm64 Mach-O (0xfeedfacf LE) and Android arm64 ELF (\x7fELF).
-(def- check-mobile-cross-objs () -> bool (!fs !fs-ro !exec)
+(def- check-mobile-cross-objs () -> bool (!io !fs !fs-ro !exec)
   (let* ((_ (sh/mkdir-p "build/games/native"))
          (ios-o "build/games/native/saucer_breaker_ios_arm64.o")
          (and-o "build/games/native/saucer_breaker_android_arm64.o")
@@ -198,17 +208,107 @@
                                 "--out-obj" ios-o) ""))
          (r2 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-linux-android" "-O2" "--lib" "--strict-types"
                                 "--lib-dir" "lib" "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
-                                "--out-obj" and-o) "")))
+                                "--out-obj" and-o) ""))
+         (ag-x64 "build/games/native/ag_agdl_s_x64.o")
+         (ag-a64 "build/games/native/ag_agdl_s_a64.o")
+         (r3 (sh/exec-cmd (list "./build/alien" "--target" "x86-64-none" "-O2" "--verify-ir"
+                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-x64) ""))
+         (r4 (sh/exec-cmd (list "./build/alien" "--target" "aarch64-none" "-O2" "--verify-ir"
+                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-a64) "")))
     (chk (fx= (at r1 0) 0) (cat "iOS arm64 cross-compile failed: " (at r1 2)))
     (chk (fx= (at r2 0) 0) (cat "Android arm64 cross-compile failed: " (at r2 2)))
+    (chk (fx= (at r3 0) 0) (cat "Typed Alien-S x86-64-none ag_agdl_s failed: " (at r3 2)))
+    (chk (fx= (at r4 0) 0) (cat "Typed Alien-S aarch64-none ag_agdl_s failed: " (at r4 2)))
     (let ((ib (read-file ios-o))
-          (ab (read-file and-o)))
+          (ab (read-file and-o))
+          (gx (read-file ag-x64))
+          (ga (read-file ag-a64))
+          (cm (read-file "ext/game/android/CMakeLists.txt")))
       (chk (and (fx>= (len ib) 4)
                 (fx= (byte ib 0) 207) (fx= (byte ib 1) 250) (fx= (byte ib 2) 237) (fx= (byte ib 3) 254))
            "iOS object must carry 64-bit Mach-O LE magic 0xfeedfacf")
       (chk (and (fx>= (len ab) 4)
                 (fx= (byte ab 0) 127) (fx= (byte ab 1) 69) (fx= (byte ab 2) 76) (fx= (byte ab 3) 70))
-           "Android object must carry 64-bit ELF magic \\x7fELF"))))
+           "Android object must carry 64-bit ELF magic \\x7fELF")
+      (chk (and (fx>= (len gx) 4)
+                (fx= (byte gx 0) 127) (fx= (byte gx 1) 69) (fx= (byte gx 2) 76) (fx= (byte gx 3) 70)
+                (fx>= (len ga) 4)
+                (fx= (byte ga 0) 127) (fx= (byte ga 1) 69) (fx= (byte ga 2) 76) (fx= (byte ga 3) 70))
+           "Typed Alien-S ag_agdl_s objects must carry 64-bit ELF magic \\x7fELF")
+      (chk (and (s/contains cm "ag_agdl_s.aln") (s/contains cm "ag_agdl_s.o")
+                (s/contains cm "add_library(alien_game_jni SHARED jni/alien_game_jni.c jni/alien_game_gles3.c \"${AG_AGDL_OBJ}\")"))
+           "Android CMakeLists.txt must compile and link Typed Alien-S ag_agdl_s.o into alien_game_jni")
+      (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+             (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+             (host-obj (if (equal arch "aarch64") ag-a64 ag-x64))
+             (gles-o "build/games/native/alien_game_gles3_chk.o")
+             (gles-so "build/games/native/libalien_game_gles3_chk.so"))
+        (if (equal os "Linux")
+          (let* ((rc (sh/exec-cmd (list "cc" "-std=c11" "-fPIC" "-c" "-Itests/game/mock_jni" "-Iext/game/native"
+                                        "ext/game/android/jni/alien_game_gles3.c" "-o" gles-o) ""))
+                 (rl (if (fx= (at rc 0) 0)
+                       (sh/exec-cmd (list "cc" "-shared" "-Wl,--no-undefined" gles-o host-obj "-lm" "-o" gles-so) "")
+                       rc)))
+            (chk (fx= (at rl 0) 0) (cat "alien_game_gles3.o + ag_agdl_s.o shared link failed: " (at rl 2))))
+          t)
+        (let ((cm-bin (or (sh/which "cmake") ""))
+              (cm-dir "build/games/native/cmake_chk")
+              (cm-a64 "build/games/native/cmake_chk_a64")
+              (cwd (or (sh/cwd) ".")))
+          (if (equal cm-bin "")
+            (print "[SKIP] test_games_web_static (CMake configure): cmake not found")
+            (let* ((_ (sh/exec-cmd (list "rm" "-rf" cm-dir cm-a64) ""))
+                   (rcm (sh/exec-cmd (list cm-bin "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" cm-dir
+                                           "-DANDROID_ABI=x86_64"
+                                           (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))
+                                           (cat "-DALIEN_GAME_OBJ=" (sh/path-join cwd and-o))) ""))
+                   (rcm-a (sh/exec-cmd (list cm-bin "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" cm-a64
+                                             "-DANDROID_ABI=arm64-v8a"
+                                             (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))
+                                             (cat "-DALIEN_GAME_OBJ=" (sh/path-join cwd and-o))) ""))
+                   (ltxt-p (sh/path-join cm-dir "CMakeFiles/alien_game_jni.dir/link.txt"))
+                   (bmk-x (sh/path-join cm-dir "CMakeFiles/alien_game_jni.dir/build.make"))
+                   (bmk-a (sh/path-join cm-a64 "CMakeFiles/alien_game_jni.dir/build.make")))
+              (chk (and (fx= (at rcm 0) 0) (fx= (at rcm-a 0) 0))
+                   (cat "CMake configure ext/game/android failed: " (at rcm 2) (at rcm-a 2)))
+              (chk (and (sh/file-p ltxt-p)
+                        (s/contains (read-file ltxt-p) "ag_agdl_s.o")
+                        (s/contains (read-file ltxt-p) "saucer_breaker_android_arm64.o")
+                        (sh/file-p bmk-x) (s/contains (read-file bmk-x) "--target x86-64-none")
+                        (sh/file-p bmk-a) (s/contains (read-file bmk-a) "--target aarch64-none"))
+                   "CMake alien_game_jni rules must dispatch x86-64-none/aarch64-none and link ag_agdl_s.o + game obj"))))
+        (let* ((ndk-cc (or (sh/which "aarch64-linux-android29-clang") ""))
+               (cm-bin (or (sh/which "cmake") ""))
+               (cwd (or (sh/cwd) "."))
+               (ndk-cc-real
+                 (if (equal ndk-cc "")
+                   ""
+                   (let ((rl (sh/exec-cmd (list "readlink" "-f" ndk-cc) "")))
+                     (if (and (fx= (at rl 0) 0) (not (equal (s/trim (at rl 1)) ""))) (s/trim (at rl 1)) ndk-cc))))
+               (cc-root
+                 (if (equal ndk-cc-real "")
+                   ""
+                   (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname ndk-cc-real))))))))
+               (tc-file
+                 (find-ndk-toolchain
+                   (list (or (sh/getenv "ANDROID_NDK_HOME") "")
+                         (or (sh/getenv "ANDROID_NDK_ROOT") "")
+                         (or (sh/getenv "NDK_HOME") "")
+                         cc-root))))
+          (if (or (equal cm-bin "") (equal tc-file ""))
+            (progn (print "[SKIP] test_games_web_static (Android NDK CMake alien_game_jni build): Android NDK toolchain or cmake not found") t)
+            (let* ((ndk-dir "build/games/native/cmake_ndk_a64")
+                   (_ (sh/exec-cmd (list "rm" "-rf" ndk-dir) ""))
+                   (rc (sh/exec-cmd (list cm-bin "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" ndk-dir
+                                          (cat "-DCMAKE_TOOLCHAIN_FILE=" tc-file)
+                                          "-DANDROID_ABI=arm64-v8a" "-DANDROID_PLATFORM=android-29"
+                                          "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,--no-undefined"
+                                          (cat "-DALIEN_COMPILER=" (sh/path-join cwd "build/alien"))
+                                          (cat "-DALIEN_GAME_OBJ=" (sh/path-join cwd and-o))) ""))
+                   (rb (if (fx= (at rc 0) 0)
+                         (sh/exec-cmd (list cm-bin "--build" ndk-dir "--target" "alien_game_jni") "")
+                         rc)))
+              (chk (fx= (at rb 0) 0) (cat "Android NDK CMake build of alien_game_jni failed: " (at rb 2))))))))))
 
 ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
 (def- check-signed-mutator-cli () -> bool !exec
