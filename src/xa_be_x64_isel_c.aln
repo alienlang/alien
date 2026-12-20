@@ -631,16 +631,19 @@
   (if (equal opstr "l.zext")
     (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
            (src-op (if has-ty (nth 1 args) (car args)))
-           (sty (str (xa-air-v-op-type src-op valtbl)))
-           (r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11))
-           (st1 (xa-be-x64-load-op-gpr src-op r-d loc-map vmap fr nil data-map st)))
-      (->>
-        (cond
-          ((not (equal sty "b1")) (xa-be-x64-wrap-reg-width r-d sty nil st1))
-          ((xa-air-opt-l-cmp-result-p src-op valtbl) st1)
-          (t (xa-be-x64-emit (list 31 r-d 1) st1)))
-        (xa-be-x64-wrap-reg-width r-d (str d0-ty) t)
-        (xa-be-x64-store-gpr d0-xloc r-d)))
+           (zm (at ctx 18)))
+      (if (and (not (null zm)) (eq (xa-air-v-op-tag src-op) 'var) (has zm (xa-air-v-op-arg1 src-op)))
+        (xa-be-x64-move-op-to-xloc d0-xloc src-op loc-map vmap fr nil data-map st)
+        (let* ((sty (str (xa-air-v-op-type src-op valtbl)))
+               (r-d (if (fx>= (xa-be-x64-op-gpr-id d0-xloc) 0) (xa-be-x64-op-gpr-id d0-xloc) 11))
+               (st1 (xa-be-x64-load-op-gpr src-op r-d loc-map vmap fr nil data-map st)))
+          (->>
+            (cond
+              ((not (equal sty "b1")) (xa-be-x64-wrap-reg-width r-d sty nil st1))
+              ((xa-air-opt-l-cmp-result-p src-op valtbl) st1)
+              (t (xa-be-x64-emit (list 31 r-d 1) st1)))
+            (xa-be-x64-wrap-reg-width r-d (str d0-ty) t)
+            (xa-be-x64-store-gpr d0-xloc r-d)))))
     (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))
 )
 
@@ -904,19 +907,21 @@
 
 ;; `l.l*` dispatch arm extracted from `xa-be-x64-lower-inst-op` so each sub-helper fits the 150-LOC fn cap.
 (def- xa-be-x64-lower-inst-op-ll (ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)
-  (cond
-    ((or (equal opstr "l.load") (equal opstr "l.load.imm"))
-     (xa-be-x64-emit-load d0-xloc args d0-ty nil loc-map vmap fr data-map st))
-    ((equal opstr "l.loadx") (xa-be-x64-emit-loadx d0-xloc args d0-ty loc-map vmap fr data-map st))
-    ((equal opstr "l.lt")
-     (xa-be-x64-emit-cmp-b1 "l" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
-    ((equal opstr "l.le")
-     (xa-be-x64-emit-cmp-b1 "le" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
-    ((or (equal opstr "l.load.vol") (equal opstr "l.load.acq") (equal opstr "l.load.sc"))
-     (xa-be-x64-emit-load d0-xloc args d0-ty
-       (or (equal opstr "l.load.acq") (equal opstr "l.load.sc"))
-       loc-map vmap fr data-map st))
-    (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr))))
+  (let* ((zm (at ctx 18))
+         (zp (and has-d0 (not (null zm)) (has zm (xa-air-v-dst-name d0)))))
+    (cond
+      ((or (equal opstr "l.load") (equal opstr "l.load.imm"))
+       (xa-be-x64-emit-load-ex d0-xloc args d0-ty nil zp loc-map vmap fr data-map st))
+      ((equal opstr "l.loadx") (xa-be-x64-emit-loadx-ex d0-xloc args d0-ty zp loc-map vmap fr data-map st))
+      ((equal opstr "l.lt")
+       (xa-be-x64-emit-cmp-b1 "l" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
+      ((equal opstr "l.le")
+       (xa-be-x64-emit-cmp-b1 "le" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
+      ((or (equal opstr "l.load.vol") (equal opstr "l.load.acq") (equal opstr "l.load.sc"))
+       (xa-be-x64-emit-load-ex d0-xloc args d0-ty
+         (or (equal opstr "l.load.acq") (equal opstr "l.load.sc")) zp
+         loc-map vmap fr data-map st))
+      (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
 )
 
 ;; `v` dispatch arm extracted from `xa-be-x64-lower-inst-op` to keep the main dispatcher under the 150-LOC fn cap.
