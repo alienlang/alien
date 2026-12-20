@@ -6,83 +6,15 @@
 
 (module ml.ptx_emit
   (import ml.num :as num)
-  (import ml.bin_codec :as bc)
   (import ml.gpu_ir :as ir)
-  (export ptx-ident sanitize-kernel-name emit-ptx emit-ptx-launch-abi)
+  (import ml.ptx_emit_sm80 :as sm80)
+  (export ptx-ident sanitize-kernel-name emit-ptx emit-ptx-launch-abi emit-ptx-v2)
 
-  ;; --- Identifier sanitization and numeric literal formatting ---
+  ;; Exposes the shared identifier sanitizer for users of the legacy emitter.
+  (def ptx-ident ((s str)) -> str (sm80/ptx-ident s))
 
-  ;; Returns t iff ASCII code c is an alphanumeric character or underscore.
-  (def- ident-char-p ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
-
-  ;; Sanitizes characters of s from index i into reversed character chunks.
-  (def- ptx-ident-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (string-join (reverse acc) "")
-      (let* ((c (byte s i))
-             (out (if (ident-char-p c) (string-ref s i) "_")))
-        (ptx-ident-loop s (fx+ i 1) n (cons out acc)))))
-
-  ;; Converts an Alien-S-GPU identifier into a valid PTX identifier (replacing '-' with '_').
-  (def ptx-ident ((s str)) -> str (ptx-ident-loop s 0 (len s) nil))
-
-  ;; Returns t iff s is a reserved PTX keyword or bare underscore that cannot be an entry name.
-  (def- ptx-keyword-p ((s str)) -> bool
-    (or (equal s "add") (equal s "sub") (equal s "mul") (equal s "div") (equal s "rem")
-        (equal s "mov") (equal s "ret") (equal s "bra") (equal s "ld") (equal s "st")
-        (equal s "cvt") (equal s "setp") (equal s "selp") (equal s "and") (equal s "or")
-        (equal s "xor") (equal s "not") (equal s "shl") (equal s "shr") (equal s "abs")
-        (equal s "neg") (equal s "min") (equal s "max") (equal s "bar") (equal s "shfl")
-        (equal s "atom") (equal s "red") (equal s "fma") (equal s "cp") (equal s "mma") (equal s "_")))
-
-  ;; Sanitizes a kernel entry name so it is never empty, digit-leading, or a PTX keyword.
-  ;; Exported so runtime.aln asks cuModuleGetFunction for exactly the emitted .entry name.
-  (def sanitize-kernel-name ((name str)) -> str
-    (let ((san (ptx-ident name)))
-      (if (or (fx= (len san) 0) (let ((c0 (byte san 0))) (and (fx>= c0 48) (fx<= c0 57))) (ptx-keyword-p san))
-        (cat "k_" san)
-        san)))
-
-  ;; Returns the uppercase hexadecimal digit string for a 4-bit nibble in [0, 15].
-  (def- hex-nibble ((v i64)) -> str (string-ref "0123456789ABCDEF" v))
-
-  ;; Formats an unsigned 32-bit integer as an 8-character uppercase hex string.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (cat (hex-nibble (fxand (fxshr u 28) 15)) (hex-nibble (fxand (fxshr u 24) 15))
-           (hex-nibble (fxand (fxshr u 20) 15)) (hex-nibble (fxand (fxshr u 16) 15))
-           (hex-nibble (fxand (fxshr u 12) 15)) (hex-nibble (fxand (fxshr u 8) 15))
-           (hex-nibble (fxand (fxshr u 4) 15)) (hex-nibble (fxand u 15)))))
-
-  ;; Formats an f64 value as a PTX 0fXXXXXXXX single-precision IEEE hex literal.
-  (def- fmt-f32-hex ((x f64)) -> str (cat "0f" (u32-to-hex8 (bc/f32-to-bits x))))
-
-  ;; Formats an f64 value as a PTX 0dXXXXXXXXXXXXXXXX double-precision IEEE hex literal.
-  (def- fmt-f64-hex ((x f64)) -> str
-    (let ((bits (bc/f64-to-bits x))) (cat "0d" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))
-
-  ;; Formats a non-zero U64 pair into a decimal digit string using u64-divmod.
-  (def- u64-dec-loop ((u (pair i64 i64)) (acc (list str))) -> str
-    (if (num/u64-eq u (cons 0 0)) (string-join acc "")
-      (let* ((qr (num/u64-divmod u (cons 10 0)))
-             (d (car (cdr qr))))
-        (u64-dec-loop (car qr) (cons (str d) acc)))))
-
-  ;; Formats an unsigned 64-bit limb pair as a decimal integer string.
-  (def- u64-to-dec ((u (pair i64 i64))) -> str (if (num/u64-eq u (cons 0 0)) "0" (u64-dec-loop u nil)))
-
-  ;; Formats a signed 64-bit limb pair as a decimal integer string.
-  (def- i64-to-dec ((u (pair i64 i64))) -> str
-    (cond
-      ((and (fx= (car u) 0) (fx= (cdr u) 2147483648)) "-9223372036854775808")
-      ((fx>= (cdr u) 2147483648) (cat "-" (u64-to-dec (num/u64-neg u)))) (t (u64-to-dec u))))
-
-  ;; Normalizes a raw integer or U64 limb pair into a canonical U64 limb pair.
-  (def- to-u64-val ((v any)) -> (pair i64 i64)
-    (if (pairp v) (num/u64-make (car v) (cdr v)) (num/u64-from-fixnum v)))
-
-  ;; Converts an integer or float literal value to f64.
-  (def- to-f64-val ((v any)) -> f64 (if (f64p v) v (f64 v)))
+  ;; Keeps the runtime lookup name consistent with both emitters' entry names.
+  (def sanitize-kernel-name ((name str)) -> str (sm80/sanitize-kernel-name name))
 
   ;; --- PTX type mapping helpers ---
 
@@ -172,9 +104,9 @@
   ;; Returns the PTX immediate token string for a non-bool literal value, or nil if unsupported.
   (def- lit-ptx-imm ((ty sym) (val any)) -> (? str)
     (cond
-      ((eq ty 'f32) (fmt-f32-hex (to-f64-val val))) ((eq ty 'f64) (fmt-f64-hex (to-f64-val val)))
+      ((eq ty 'f32) (sm80/fmt-f32-hex (sm80/to-f64-val val))) ((eq ty 'f64) (sm80/fmt-f64-hex (sm80/to-f64-val val)))
       ((eq ty 'i32) (str (num/u32-to-i32 val))) ((eq ty 'u32) (str (num/u32-mask val)))
-      ((eq ty 'i64) (i64-to-dec (to-u64-val val))) ((eq ty 'u64) (u64-to-dec (to-u64-val val))) (t nil)))
+      ((eq ty 'i64) (sm80/i64-to-dec (sm80/to-u64-val val))) ((eq ty 'u64) (sm80/u64-to-dec (sm80/to-u64-val val))) (t nil)))
 
   ;; Returns the PTX immediate string if expr e is a non-bool e-lit, else nil.
   (def- expr-imm-opt ((e any)) -> (? str)
@@ -206,22 +138,22 @@
           ((eq ty 'i32) (let ((s (num/u32-to-i32 v))) (and (not (fx= s 0)) (not (fx= s -1)))))
           ((eq ty 'u32) (not (fx= (num/u32-mask v) 0)))
           ((eq ty 'i64)
-           (let ((u (to-u64-val v)))
+           (let ((u (sm80/to-u64-val v)))
              (and (not (and (fx= (car u) 0) (fx= (cdr u) 0)))
                   (not (and (fx= (car u) 4294967295) (fx= (cdr u) 4294967295))))))
-          ((eq ty 'u64) (let ((u (to-u64-val v))) (not (and (fx= (car u) 0) (fx= (cdr u) 0))))) (t nil)))))
+          ((eq ty 'u64) (let ((u (sm80/to-u64-val v))) (not (and (fx= (car u) 0) (fx= (cdr u) 0))))) (t nil)))))
 
   ;; Returns the bit-width-masked shift amount [0, 31] or [0, 63] if e is an int literal, else -1.
   (def- lit-shift-amt ((e any) (ty sym)) -> i64
     (if (not (eq (ir/expr-tag e) 'e-lit)) -1
       (let ((v (nth 2 e)))
-        (if (or (eq ty 'i32) (eq ty 'u32)) (fxand (num/u32-mask v) 31) (fxand (num/u64-lo (to-u64-val v)) 63)))))
+        (if (or (eq ty 'i32) (eq ty 'u32)) (fxand (num/u32-mask v) 31) (fxand (num/u64-lo (sm80/to-u64-val v)) 63)))))
 
   ;; Formats the unsigned power-of-2 remainder mask (2^k - 1) as a PTX immediate for k in [1, 63].
   (def- pow2-mask-imm ((k i64) (is-64 bool)) -> str
     (cond
       ((not is-64) (str (fx- (fxshl 1 k) 1))) ((fx< k 32) (str (fx- (fxshl 1 k) 1)))
-      (t (u64-to-dec (num/u64-make 4294967295 (fx- (fxshl 1 (fx- k 32)) 1))))))
+      (t (sm80/u64-to-dec (num/u64-make 4294967295 (fx- (fxshl 1 (fx- k 32)) 1))))))
 
   ;; Allocates a fresh PTX register matching GIR scalar type ty.
   (def- alloc-ty ((st EmitState) (ty sym)) -> (pair str EmitState) (alloc-reg st (gir-to-reg-cls ty)))
@@ -257,26 +189,17 @@
                     ((eq val t) t) ((null val) nil) ((numberp val) (not (= val 0))) (t t))))
            (cons 'ok (cons dst (emit-bool-const st1 dst b)))))
         ((eq ty 'f32)
-         (cons 'ok (cons dst (emit-line st1 (cat "mov.f32 " dst ", " (fmt-f32-hex (to-f64-val val)) ";")))))
+         (cons 'ok (cons dst (emit-line st1 (cat "mov.f32 " dst ", " (sm80/fmt-f32-hex (sm80/to-f64-val val)) ";")))))
         ((eq ty 'f64)
-         (cons 'ok (cons dst (emit-line st1 (cat "mov.f64 " dst ", " (fmt-f64-hex (to-f64-val val)) ";")))))
+         (cons 'ok (cons dst (emit-line st1 (cat "mov.f64 " dst ", " (sm80/fmt-f64-hex (sm80/to-f64-val val)) ";")))))
         ((eq ty 'i32)
          (cons 'ok (cons dst (emit-line st1 (cat "mov.s32 " dst ", " (str (num/u32-to-i32 val)) ";")))))
         ((eq ty 'u32) (cons 'ok (cons dst (emit-line st1 (cat "mov.u32 " dst ", " (str (num/u32-mask val)) ";")))))
         ((eq ty 'i64)
-         (cons 'ok (cons dst (emit-line st1 (cat "mov.s64 " dst ", " (i64-to-dec (to-u64-val val)) ";")))))
+         (cons 'ok (cons dst (emit-line st1 (cat "mov.s64 " dst ", " (sm80/i64-to-dec (sm80/to-u64-val val)) ";")))))
         ((eq ty 'u64)
-         (cons 'ok (cons dst (emit-line st1 (cat "mov.u64 " dst ", " (u64-to-dec (to-u64-val val)) ";")))))
+         (cons 'ok (cons dst (emit-line st1 (cat "mov.u64 " dst ", " (sm80/u64-to-dec (sm80/to-u64-val val)) ";")))))
         (t (cons 'err (cat "unsupported literal type: " (str ty)))))))
-
-  ;; Maps a non-warp-id SIMT coordinate symbol to its PTX special register name, or "".
-  (def- coord-sreg ((which sym)) -> str
-    (cond
-      ((eq which 'tid-x) "%tid.x") ((eq which 'tid-y) "%tid.y") ((eq which 'tid-z) "%tid.z")
-      ((eq which 'bid-x) "%ctaid.x") ((eq which 'bid-y) "%ctaid.y") ((eq which 'bid-z) "%ctaid.z")
-      ((eq which 'bdim-x) "%ntid.x") ((eq which 'bdim-y) "%ntid.y") ((eq which 'bdim-z) "%ntid.z")
-      ((eq which 'gdim-x) "%nctaid.x") ((eq which 'gdim-y) "%nctaid.y") ((eq which 'gdim-z) "%nctaid.z")
-      ((eq which 'lane-id) "%laneid") (t "")))
 
   ;; Emits PTX for a SIMT coordinate expression e-coord (result type i32).
   ;; Always computes full 3D linear thread ID for warp-id because .maxntid only caps total threads.
@@ -296,7 +219,7 @@
              (s8 (emit-line s7 (cat "shr.u32 " (car r7) ", " (car r6) ", 5;")))
              (s9 (emit-line s8 (cat "cvt.s32.u32 " (car rd) ", " (car r7) ";"))))
         (cons 'ok (cons (car rd) s9)))
-      (let ((sreg (coord-sreg which)))
+      (let ((sreg (sm80/coord-sreg which)))
         (if (equal sreg "") (cons 'err (cat "unknown coordinate: " (str which)))
           (let* ((ru (alloc-reg st 'ru))
                  (rd (alloc-reg (cdr ru) 'r)) (s1 (emit-line (cdr rd) (cat "mov.u32 " (car ru) ", " sreg ";")))
@@ -563,8 +486,8 @@
                (hi-val (cond
                          ((eq dst-ty 'i32) 2147483648.0) ((eq dst-ty 'u32) 4294967296.0)
                          ((eq dst-ty 'i64) (f64* 2147483648.0 4294967296.0)) (t (f64* 4294967296.0 4294967296.0))))
-               (lo-hex (if (eq src-ty 'f32) (fmt-f32-hex lo-val) (fmt-f64-hex lo-val)))
-               (hi-hex (if (eq src-ty 'f32) (fmt-f32-hex hi-val) (fmt-f64-hex hi-val)))
+               (lo-hex (if (eq src-ty 'f32) (sm80/fmt-f32-hex lo-val) (sm80/fmt-f64-hex lo-val)))
+               (hi-hex (if (eq src-ty 'f32) (sm80/fmt-f32-hex hi-val) (sm80/fmt-f64-hex hi-val)))
                (min-int (cond ((eq dst-ty 'i32) "-2147483648") ((eq dst-ty 'i64) "-9223372036854775808") (t "0")))
                (max-int (cond
                           ((eq dst-ty 'i32) "2147483647") ((eq dst-ty 'u32) "4294967295")
@@ -888,7 +811,7 @@
                                 (eq (ir/expr-tag (nth 3 src-e)) 'e-coord) (not (eq (nth 2 (nth 3 src-e)) 'warp-id)))
                            (nth 2 (nth 3 src-e)))
                           (t nil)))
-           (sreg (if (null inner-coord) "" (coord-sreg inner-coord))))
+           (sreg (if (null inner-coord) "" (sm80/coord-sreg inner-coord))))
       (cond
         ((and (not (equal sreg "")) (eq dst-ty 'u32))
          (let* ((rd (alloc-reg st 'ru))
@@ -1429,9 +1352,24 @@
                                                (append smem-lines (append reg-lines (cons "" body-lines))))))
                           (cons 'ok (string-join sections "\n"))))))))))))))
 
-  ;; Emits PTX using the legacy unsigned length declaration.
-  (def emit-ptx ((k ir/GirKernel) (target sym)) -> (pair sym any) (emit-ptx-with-abi k target nil))
+  ;; Returns t iff target is supported by the legacy checked/v1 PTX emitter.
+  (def- legacy-v1-target-p ((target sym)) -> bool
+    (or (eq target 'sm_80) (eq target 'sm_86) (eq target 'sm_89) (eq target 'sm_90) (eq target 'sm_100)))
 
-  ;; Emits PTX 7.8 with pointer/signed-numel pairs for the native launcher.
-  (def emit-ptx-launch-abi ((k ir/GirKernel) (target sym)) -> (pair sym any)
-    (emit-ptx-with-abi k target t)))
+  ;; Routes GIR v2 kernels and v2-only targets through sm80/emit-ptx-sm80-module; keeps v1 kernels on legacy targets in emit-ptx-with-abi.
+  (def- emit-ptx-dispatch ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
+    (cond
+      ((not (ir/target-arch-p target)) (cons 'err (cat "unsupported PTX target: " (str target))))
+      ((or (sm80/kernel-uses-v2-p k) (not (legacy-v1-target-p target)))
+       (sm80/emit-ptx-sm80-module k target launch-abi))
+      (t (emit-ptx-with-abi k target launch-abi))))
+
+  ;; Emits PTX using the legacy unsigned length declaration across all 11 sm_80+ targets.
+  (def emit-ptx ((k ir/GirKernel) (target sym)) -> (pair sym any) (emit-ptx-dispatch k target nil))
+
+  ;; Emits PTX with pointer/signed-numel pairs for the native launcher across all 11 sm_80+ targets.
+  (def emit-ptx-launch-abi ((k ir/GirKernel) (target sym)) -> (pair sym any) (emit-ptx-dispatch k target t))
+
+  ;; Emits a GIR v2 sm_80+ PTX module with exact minimum .version and zero .local backing.
+  (def emit-ptx-v2 ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
+    (sm80/emit-ptx-sm80-module k target launch-abi)))
