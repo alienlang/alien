@@ -525,6 +525,39 @@
           (if has-eq (sub q (fx+ eq0 1) end) "")
           (query-scan q (fx+ end 1) n key)))))
 
+  ;; Verify q[i..kn) equals key[i..kn) while proving key contains neither '=' (61) nor '&' (38).
+  (def- qkey-eq-clean-loop ((q str) (key str) (i i64) (kn i64)) -> bool
+    (if (fx>= i kn)
+      t
+      (let ((bk (byte key i)))
+        (if (and (fx= (byte q i) bk) (not (fx= bk 61)) (not (fx= bk 38)))
+          (qkey-eq-clean-loop q key (fx+ i 1) kn)
+          nil))))
+
+  ;; Fast check that q[0..kn) matches key and key contains no '=' or '&' (inline for 0..4 B keys).
+  (def- qkey-eq-clean-p ((q str) (key str) (kn i64)) -> bool
+    (case kn
+      (0 t)
+      (1 (let ((b0 (byte key 0))) (and (fx= (byte q 0) b0) (not (fx= b0 61)) (not (fx= b0 38)))))
+      (2
+       (let ((b0 (byte key 0)) (b1 (byte key 1)))
+         (and (fx= (byte q 0) b0) (fx= (byte q 1) b1)
+              (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38)))))
+      (3
+       (let ((b0 (byte key 0)) (b1 (byte key 1)) (b2 (byte key 2)))
+         (and (fx= (byte q 0) b0) (fx= (byte q 1) b1) (fx= (byte q 2) b2)
+              (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
+              (not (fx= b2 61)) (not (fx= b2 38)))))
+      (4
+       (let ((b0 (byte key 0)) (b1 (byte key 1)) (b2 (byte key 2)) (b3 (byte key 3)))
+         (and (fx= (byte q 0) b0) (fx= (byte q 1) b1) (fx= (byte q 2) b2) (fx= (byte q 3) b3)
+              (not (fx= b0 61)) (not (fx= b0 38)) (not (fx= b1 61)) (not (fx= b1 38))
+              (not (fx= b2 61)) (not (fx= b2 38)) (not (fx= b3 61)) (not (fx= b3 38)))))
+      (else
+       (if (fx<= kn 12)
+         (qkey-eq-clean-loop q key 0 kn)
+         (and (string-eq-at q 0 key) (fx< (bytes-find-byte key 0 61) 0) (fx< (bytes-find-byte key 0 38) 0))))))
+
   ;; Lookup the first matching raw query parameter value on req (zero map allocation).
   ;; Fast-paths the common first-parameter "key=val" shape when key itself contains neither '=' nor '&'.
   (def req-query-get ((req WebReq) (key str)) -> (? str)
@@ -533,10 +566,12 @@
            (kn (len key)))
       (cond
         ((fx= n 0) nil)
-        ((and (fx> n kn) (fx= (byte q kn) 61) (string-eq-at q 0 key)
-              (fx< (bytes-find-byte key 0 61) 0) (fx< (bytes-find-byte key 0 38) 0))
-         (let ((amp (bytes-find-byte q (fx+ kn 1) 38)))
-           (sub q (fx+ kn 1) (if (fx< amp 0) n amp))))
+        ((and (fx> n kn) (fx= (byte q kn) 61) (qkey-eq-clean-p q key kn))
+         (let ((vs (fx+ kn 1)))
+           (if (fx>= vs n)
+             ""
+             (let ((amp (bytes-find-byte q vs 38)))
+               (sub q vs (if (fx< amp 0) n amp))))))
         (t (query-scan q 0 n key)))))
 
   ;; Build an empty-body response (e.g. 204, 304, 405).
@@ -682,10 +717,32 @@
   ;; Parse a strict non-negative ASCII decimal integer (for Content-Length and typed route params).
   (def parse-nonneg-i64-strict ((s str)) -> (? i64)
     (let ((n (len s)))
-      (cond
-        ((or (fx= n 0) (fx> n 18)) nil)
-        ((fx<= n 16) (parse-digits-short s 0 n 0))
-        (t (parse-digits-loop s 0 n 0)))))
+      (case n
+        (1
+         (let ((d0 (fx- (byte s 0) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9)) d0 nil)))
+        (2
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+             (fx+ (fx* d0 10) d1)
+             nil)))
+        (3
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)) (d2 (fx- (byte s 2) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))
+             (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2)
+             nil)))
+        (4
+         (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48))
+               (d2 (fx- (byte s 2) 48)) (d3 (fx- (byte s 3) 48)))
+           (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9)
+                    (fx>= d2 0) (fx<= d2 9) (fx>= d3 0) (fx<= d3 9))
+             (fx+ (fx* (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2) 10) d3)
+             nil)))
+        (else
+         (cond
+           ((or (fx= n 0) (fx> n 18)) nil)
+           ((fx<= n 16) (parse-digits-short s 0 n 0))
+           (t (parse-digits-loop s 0 n 0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 9110 8.6 HEAD Framing & RFC 8297 103 Early Hints

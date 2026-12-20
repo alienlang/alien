@@ -262,10 +262,17 @@
         ((fx= v key) (rd-fx st (fx+ b (fx+ (fx* h 2) 1))))
         (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
 
-  ;; Look pid up in the directory, returning its frame index (or -1) directly in a register.
+  ;; Look pid up in the directory, returning its frame index (or -1) directly in a register (checks home slot inline first).
   (def dir-find-ix ((st &i64-vec) (pid i64)) -> i64
-    (let ((mask (rd-fx st (hx mask))) (b (rd-fx st (hx dirb))))
-      (dir-find-loop st b mask (dir-home pid mask) (fx+ pid 1))))
+    (if (fx< pid 0)
+      -1
+      (let* ((mask (rd-fx st (hx mask))) (b (rd-fx st (hx dirb)))
+             (h (dir-home pid mask)) (key (fx+ pid 1))
+             (v (rd st (fx+ b (fx* h 2)))))
+        (cond
+          ((fx= v 0) -1)
+          ((fx= v key) (rd-fx st (fx+ b (fx+ (fx* h 2) 1))))
+          (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key))))))
 
   ;; Look pid up in the directory, leaving its frame (or -1) in r2.
   (def dir-find ((st !i64-vec) (pid i64)) -> !i64-vec
