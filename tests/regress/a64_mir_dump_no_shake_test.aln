@@ -14,20 +14,41 @@
 (def- file-has-p ((path str) (needle str)) -> bool !fs-ro
   (fx>= (string-find (read-file path) needle 0) 0))
 
-;; Synthetic library bundle with CT-annotated exports unreachable from `main`.
+;; Synthetic library bundle with CT-annotated exports unreachable from `main` (includes a tail-recursive loop so
+;; `-O2` loop-opt / Tier-1 single-caller private `def-` inlining runs and must retain `mylib/priv-step` in MIR dumps).
 (def- bundle-src () -> str
   (cat
     "(module mylib\n"
     "  (export ct-mix dead-tag)\n"
-    "  ;; Private helper called only by ct-mix.\n"
+    "  ;; CT-annotated single-caller private helper must survive AArch64 -O2 MIR dumps (not shaken by Tier-1 inlining).\n"
+    "  ;; ct-check: 0x,1x\n"
     "  (def- priv-step ((a i64) (b i64)) -> i64 (fxxor (fx+ a b) (fxand a b)))\n"
+    "  ;; Tail-recursive loop exercising `-O2` loop-opt so Tier-1 private inlining runs.\n"
+    "  (def- mix-loop ((i i64) (acc i64) (b i64)) -> i64\n"
+    "    (if (fx>= i 16) acc (mix-loop (fx+ i 1) (priv-step acc b) b)))\n"
     "  ;; Constant-time export unreachable from main.\n"
     "  ;; ct-check: 0x,1x\n"
-    "  (def ct-mix ((a i64) (b i64)) -> i64 (priv-step a b))\n"
+    "  (def ct-mix ((a i64) (b i64)) -> i64 (mix-loop 0 a b))\n"
     "  ;; Dead export carrying a sentinel string for executable tree-shaking check.\n"
     "  (def dead-tag () -> str \"A64_MIR_DUMP_DEAD_SENTINEL_7741\"))\n"
     "(import mylib :as m)\n"
     "(def main () -> i64 0)\n"))
+
+;; Negative CT fixture: single-caller private helper with secret division inside a loop-enabled module must still be
+;; audited and rejected at `[a64-O2]` (not shaken out before CT auditing).
+(def- priv-leak-src () -> str
+  (cat
+    "(module pleak\n"
+    "  (export entry)\n"
+    "  ;; Single-caller private helper with secret division.\n"
+    "  ;; ct-check: 0x\n"
+    "  (def- leak-step ((s i64)) -> i64 (fx/ 100 (fxor s 1)))\n"
+    "  ;; Tail-recursive loop exercising `-O2` loop-opt so Tier-1 private inlining runs.\n"
+    "  (def- leak-loop ((i i64) (acc i64)) -> i64\n"
+    "    (if (fx>= i 8) acc (leak-loop (fx+ i 1) (leak-step acc))))\n"
+    "  (def entry ((x i64)) -> i64 (leak-loop 0 x)))\n"
+    "(import pleak :as p)\n"
+    "(def main () -> i64 (p/entry 7))\n"))
 
 ;; Negative CT fixture: leaky `probe/list-head-or` alongside a `pvec` call (verifies unreferenced stdlib `list-head-or` is not rooted).
 (def- shadow-src () -> str
@@ -64,6 +85,7 @@
          (src (cat dir "/bundle.aln"))
          (shd (cat dir "/shadow.aln"))
          (col (cat dir "/priv_coll.aln"))
+         (plk (cat dir "/priv_leak.aln"))
          (m1 (cat dir "/a64_o1.mir"))
          (m2 (cat dir "/a64_o2.mir"))
          (bin64 (cat dir "/bundle_x64"))
@@ -71,6 +93,7 @@
          (_w1 (write-file src (bundle-src)))
          (_w2 (write-file shd (shadow-src)))
          (_w3 (write-file col (priv-coll-src)))
+         (_w4 (write-file plk (priv-leak-src)))
          (r1 (sys-exec (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" m1) ""))
          (r2 (sys-exec (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" src "--arg" m2) ""))
          (o1-ok (and (fx= (car r1) 0)
@@ -84,7 +107,11 @@
                      (file-has-p m2 "(func mylib/dead-tag ")
                      (file-has-p m2 "(func main ")))
          (rct (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" src "--ct-check-all") ""))
-         (ct-ok (and (fx= (car rct) 0) (fx>= (string-find (nth 1 rct) "mylib/ct-mix" 0) 0)))
+         (ct-out (cat (nth 1 rct) (nth 2 rct)))
+         (ct-ok (and (fx= (car rct) 0)
+                     (fx>= (string-find ct-out "mylib/ct-mix" 0) 0)
+                     (fx>= (string-find ct-out "mylib/priv-step" 0) 0)
+                     (fx< (string-find ct-out "function not found" 0) 0)))
          (rsh (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" shd "--ct-check-all") ""))
          (shd-out (cat (nth 1 rsh) (nth 2 rsh)))
          (shd-ok (and (not (fx= (car rsh) 0))
@@ -92,11 +119,20 @@
                       (fx>= (string-find shd-out "secret div" 0) 0)))
          (rcol (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" col "--ct-check-all") ""))
          (col-ok (not (fx= (car rcol) 0)))
+         (rplk (sys-exec (list irv "--compiler" comp "--arch" "aarch64" "--file" plk "--ct-check-all") ""))
+         (plk-out (cat (nth 1 rplk) (nth 2 rplk)))
+         (plk-o2-pos (string-find plk-out "[a64-O2]" 0))
+         (plk-o2-tail (if (fx>= plk-o2-pos 0) (sub plk-out plk-o2-pos (len plk-out)) ""))
+         (plk-ok (and (not (fx= (car rplk) 0))
+                      (fx< (string-find plk-out "function not found" 0) 0)
+                      (fx>= plk-o2-pos 0)
+                      (fx>= (string-find plk-o2-tail "pleak/leak-step" 0) 0)
+                      (fx>= (string-find plk-o2-tail "secret div" 0) 0)))
          (rb1 (sys-exec (list alien "-O2" "--file" src "--bin" bin64) ""))
          (rb2 (sys-exec (list alien "-O2" "--target" "aarch64-linux" "--file" src "--bin" bina64) ""))
          (shake-ok (and (fx= (car rb1) 0) (not (file-has-p bin64 "A64_MIR_DUMP_DEAD_SENTINEL_7741"))
                         (fx= (car rb2) 0) (not (file-has-p bina64 "A64_MIR_DUMP_DEAD_SENTINEL_7741")))))
-    (list o1-ok o2-ok ct-ok shd-ok col-ok shake-ok)))
+    (list o1-ok o2-ok ct-ok shd-ok col-ok plk-ok shake-ok)))
 
 ;; Create an isolated temp dir, run all assertions, and clean up unconditionally.
 (def main () -> (list bool) (!exec !fs !fs-ro !try)
