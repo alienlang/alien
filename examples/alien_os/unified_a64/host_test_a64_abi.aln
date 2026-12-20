@@ -67,16 +67,13 @@
   (extern-c c-files-req "a64_files_handle_req"
     ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
 
-  (extern-c c-ht-topo "ht_setup_topology" ((shifted u32)) -> void)
+  (extern-c c-ht-inst-vio "ht_install_virtio_mock" ((nslots u32)) -> void)
+  (extern-c c-ht-inst-bi "ht_install_boot_info" () -> void)
   (extern-c c-ht-rel-disk "ht_set_rel_disk" ((ptr c-ptr) (sz u64)) -> void)
-  (extern-c c-ht-flr-ptr "ht_floor_disk_ptr" () -> u64)
-  (extern-c c-ht-bi "ht_set_boot_info" ((ksha c-ptr)) -> void)
   (extern-c c-ht-blk-rep "ht_set_blk_reply" ((sec c-ptr) (err u32)) -> void)
   (extern-c c-ht-ctrl "ht_set_mock_ctrl" ((which u32) (val i64)) -> void)
   (extern-c c-ht-svc-gen "ht_call_svc_gen_ex"
     ((slot u32) (gen u64) (nr u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (ox12 c-ptr)) -> i64)
-  (extern-c c-ht-svc-ex "ht_call_svc_ex"
-    ((slot u32) (nr u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (ox12 c-ptr)) -> i64)
   (extern-c c-ht-flr-read "ht_floor_read_dual" ((out4 c-ptr)) -> i32)
   (extern-c c-ht-dom-get "ht_dom_get" ((slot u32) (field u32) (idx u32)) -> u64)
   (extern-c c-ht-dom-set "ht_dom_set" ((slot u32) (field u32) (val u64)) -> void)
@@ -88,15 +85,8 @@
   (extern-c c-ht-fat-flt "ht_fatal_fault_reentrant"
     ((e0 u64) (f0 u64) (r0 u64) (e2 u64) (f2 u64) (r2 u64)) -> void)
   (extern-c c-ht-snap "ht_get_snapshot" ((dom u32) (opair c-ptr)) -> i32)
-  (extern-c c-ht-pq-ptr "ht_pq_scratch_ptr" () -> u64)
-  (extern-c c-ht-pq-sz "ht_pq_scratch_sz" () -> u64)
-  (extern-c c-ht-ml-pk "ht_ml_pk_ptr" () -> u64)
-  (extern-c c-ht-plat-id "ht_plat_key_id_ptr" () -> u64)
   (extern-c c-ht-sig-ord "ht_sigblk_next_ordinal" ((sb c-ptr) (idx u32) (prev u64)) -> u64)
   (extern-c c-ht-pa-kva "ht_pa_to_kva" ((pa u64)) -> u64)
-  (extern-c c-ht-bi-gpa "ht_boot_info_gpa" () -> u64)
-  (extern-c c-ht-ram-base "ht_ram_pa_base" () -> u64)
-  (extern-c c-ht-dma-base "ht_dma_pa_base" () -> u64)
 
   ;; Narrow an exact integer known to fit in a 61-bit fixnum to i64.
   (def as-i64 ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
@@ -213,11 +203,11 @@
   (def reset-and-boot-prep ((disk-ptr int) (disk-sz i64) (ksha int) (shifted i64)) -> bool !ffi
     (c-k-reset)
     (c-ht-rel-disk disk-ptr disk-sz)
-    (let ((flr (c-ht-flr-ptr)))
+    (let ((flr (ht-floor-disk-ptr)))
       (ffi-memset flr 0 8192)
       (make-floor-sector flr 1 1))
-    (c-ht-bi ksha)
-    (c-ht-topo shifted)
+    (ht-set-boot-info ksha)
+    (ht-setup-topology shifted)
     t)
 
   ;; Reset kernel host-test globals.
@@ -300,27 +290,68 @@
   (def files-handle-req ((src i64) (gen int) (msg int) (sec int) (slen i64) (orep int) (osinks int)) -> i64 !ffi
     (c-files-req src gen msg sec slen orep osinks))
 
-  ;; Install normal (0) or shifted (1) mock VirtIO-MMIO topology.
-  (def ht-setup-topology ((shifted i64)) -> bool !ffi (c-ht-topo shifted) t)
+  ;; Write VirtIO-MMIO v2 identification registers (magic, version=2, dev_id) into slot idx of g_mmio.
+  (def- write-mmio-slot ((mmio int) (slot i64) (dev-id i64)) -> bool !ffi
+    (let ((base (fx* slot 512)))
+      (wr32 mmio base 1953655158)
+      (wr32 mmio (fx+ base 4) 2)
+      (wr32 mmio (fx+ base 8) dev-id)))
+
+  ;; Count non-free domain slots across g_doms[0..16) in Pure Alien.
+  (def- count-active-doms ((s i64) (acc i64)) -> i64 !ffi
+    (if (fx>= s 16)
+      acc
+      (let ((used (c-ht-dom-get s 0 0))
+            (st (c-ht-dom-get s 1 0)))
+        (count-active-doms (fx+ s 1) (if (or (not (= used 0)) (not (= st 0))) (fx+ acc 1) acc)))))
+
+  ;; Populate g_mmio in Pure Alien and install normal (0) or shifted (1) mock VirtIO-MMIO topology.
+  (def ht-setup-topology ((shifted i64)) -> bool !ffi
+    (let ((mmio (c-ht-glob 27)))
+      (ffi-memset mmio 0 2048)
+      (if (fx= shifted 0)
+        (progn
+          (write-mmio-slot mmio 0 2)
+          (write-mmio-slot mmio 1 1)
+          (write-mmio-slot mmio 2 2)
+          (c-ht-inst-vio 3))
+        (progn
+          (write-mmio-slot mmio 1 1)
+          (write-mmio-slot mmio 2 2)
+          (write-mmio-slot mmio 3 2)
+          (c-ht-inst-vio 4)))
+      t))
   ;; Bind mock release disk buffer and byte length.
   (def ht-set-rel-disk ((ptr int) (sz i64)) -> bool !ffi (c-ht-rel-disk ptr sz) t)
   ;; Return address of 8 KiB mock floor disk buffer.
-  (def ht-floor-disk-ptr () -> int !ffi (c-ht-flr-ptr))
-  ;; Install AOSBI1 boot info carrying the 32-byte kernel SHA-256.
-  (def ht-set-boot-info ((ksha int)) -> bool !ffi (c-ht-bi ksha) t)
+  (def ht-floor-disk-ptr () -> int !ffi (c-ht-glob 26))
+  ;; Populate AOSBI1 boot info in Pure Alien with the 32-byte kernel SHA-256 and install it.
+  (def ht-set-boot-info ((ksha int)) -> bool !ffi
+    (let ((bi (c-ht-glob 28)))
+      (ffi-memset bi 0 56)
+      (ffi-write-bytes bi 6 "AOSBI1")
+      (wr32 bi 8 1)
+      (wr64 bi 16 1)
+      (ffi-memcpy (ffi-ptr-add bi 24) ksha 32)
+      (c-ht-inst-bi)
+      t))
   ;; Configure mock blk_drv reply sector and error code for a64_unit_svc_hook.
   (def ht-set-blk-reply ((sec int) (err i64)) -> bool !ffi (c-ht-blk-rep sec err) t)
   ;; Set one mock counter, fault injector, or hook selector.
   (def ht-set-mock-ctrl ((which i64) (val int)) -> bool !ffi (c-ht-ctrl which val) t)
   ;; Invoke EL0 SVC syscall discarding x1/x2 outputs.
   (def ht-call-svc ((slot i64) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int)) -> int !ffi
-    (c-ht-svc-ex slot nr a0 a1 a2 a3 0))
+    (ht-call-svc-ex slot nr a0 a1 a2 a3 0))
   ;; Invoke EL0 SVC syscall writing x1 into out16[0] and x2 into out16[1].
   (def ht-call-svc-x1 ((slot i64) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
-    (c-ht-svc-ex slot nr a0 a1 a2 a3 out16))
-  ;; Invoke EL0 SVC syscall returning x0 and writing x1/x2 into out16.
+    (ht-call-svc-ex slot nr a0 a1 a2 a3 out16))
+  ;; Transition RUNNABLE slot to RUNNING on CPU 0 and invoke EL0 SVC syscall via loaded_gen.
   (def ht-call-svc-ex ((slot i64) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
-    (c-ht-svc-ex slot nr a0 a1 a2 a3 out16))
+    (let ((lgen (if (and (fx>= slot 0) (fx< slot 16)) (c-ht-dom-get slot 3 0) 0)))
+      (if (and (fx>= slot 0) (fx< slot 16) (= (c-ht-dom-get slot 1 0) 1))
+        (progn (c-ht-dom-set slot 1 2) (c-ht-dom-set slot 7 1))
+        nil)
+      (c-ht-svc-gen slot lgen nr a0 a1 a2 a3 out16)))
   ;; Invoke EL0 SVC syscall with explicit per-CPU loaded_gen.
   (def ht-call-svc-gen ((slot i64) (gen int) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
     (c-ht-svc-gen slot gen nr a0 a1 a2 a3 out16))
@@ -330,8 +361,9 @@
   (def ht-dom-get ((slot i64) (field i64) (idx i64)) -> int !ffi (c-ht-dom-get slot field idx))
   ;; Write one field on g_doms[slot] (field 6 zeroes the slot).
   (def ht-dom-set ((slot i64) (field i64) (val int)) -> bool !ffi (c-ht-dom-set slot field val) t)
-  ;; Read one kernel or host-mock global counter/state value.
-  (def ht-global-get ((which i64)) -> int !ffi (c-ht-glob which))
+  ;; Read one kernel or host-mock global counter/state value (14 counts active domains in Pure Alien).
+  (def ht-global-get ((which i64)) -> int !ffi
+    (if (fx= which 14) (count-active-doms 0 0) (c-ht-glob which)))
   ;; Check seeded capability permission on g_doms[slot].
   (def ht-cap-permit ((slot i64) (ch int) (obj i64) (perm i64)) -> i64 !ffi (c-ht-cap-perm slot ch obj perm))
   ;; Classify L3 PTE state for VA in g_doms[slot].
@@ -346,20 +378,20 @@
   ;; Retrieve Stage-1 verified EL0 snapshot (ptr, len) into out16 for dom_id.
   (def ht-get-snapshot ((dom i64) (out16 int)) -> i64 !ffi (c-ht-snap dom out16))
   ;; Return address of kernel a64_pq_scratch buffer.
-  (def ht-pq-scratch-ptr () -> int !ffi (c-ht-pq-ptr))
+  (def ht-pq-scratch-ptr () -> int !ffi (c-ht-glob 29))
   ;; Return byte size of kernel a64_pq_scratch buffer.
-  (def ht-pq-scratch-sz () -> i64 !ffi (as-i64 (c-ht-pq-sz)))
+  (def ht-pq-scratch-sz () -> i64 !ffi (as-i64 (c-ht-glob 30)))
   ;; Return address of pinned ML-DSA-65 release public key.
-  (def ht-ml-pk-ptr () -> int !ffi (c-ht-ml-pk))
+  (def ht-ml-pk-ptr () -> int !ffi (c-ht-glob 31))
   ;; Return address of pinned platform role key_id.
-  (def ht-plat-key-id-ptr () -> int !ffi (c-ht-plat-id))
+  (def ht-plat-key-id-ptr () -> int !ffi (c-ht-glob 32))
   ;; Compute next SigBlock key_id ordinal via capstone_a64_sigblk.h.
   (def ht-sigblk-next-ordinal ((sb int) (idx i64) (prev int)) -> int !ffi (c-ht-sig-ord sb idx prev))
   ;; Convert physical address to host-test KVA.
   (def ht-pa-to-kva ((pa int)) -> int !ffi (c-ht-pa-kva pa))
   ;; Return live A64_BOOT_INFO_GPA macro value from unified_a64.h.
-  (def ht-boot-info-gpa () -> int !ffi (c-ht-bi-gpa))
+  (def ht-boot-info-gpa () -> int !ffi (c-ht-glob 33))
   ;; Return live A64_RAM_PA_BASE macro value from unified_a64.h.
-  (def ht-ram-pa-base () -> int !ffi (c-ht-ram-base))
+  (def ht-ram-pa-base () -> int !ffi (c-ht-glob 34))
   ;; Return live A64_DMA_PA_BASE macro value from unified_a64.h.
-  (def ht-dma-pa-base () -> int !ffi (c-ht-dma-base)))
+  (def ht-dma-pa-base () -> int !ffi (c-ht-glob 35)))

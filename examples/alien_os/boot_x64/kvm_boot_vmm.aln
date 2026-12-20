@@ -1,0 +1,318 @@
+;;; Pure-Alien KVM VM orchestration for kvm_boot: PVH start_info writer, vCPU run loop,
+;;; cold-boot benchmark arm, user-ELF benchmark arm, and interactive/script guest runner.
+
+(module kvm_boot_vmm
+  (export
+    write-pvh-start-info vm-run-until boot-bench-one user-bench-run run-guest)
+
+  (import kvm_boot_com1 :as com1)
+
+  (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
+  (extern-c c-stop-signal "kb_stop_signal" () -> i32)
+  (extern-c c-guest-ram-size "kb_guest_ram_size" () -> u64)
+  (extern-c c-vm-alloc "kb_vm_alloc" () -> c-ptr)
+  (extern-c c-vm-free "kb_vm_free" ((vm c-ptr)) -> void)
+  (extern-c c-vm-create "kb_vm_create_mode"
+    ((vm c-ptr) (kern c-str) (disk c-str) (blk-slot i32) (legacy-used i32) (blk-stall i32)
+     (no-start-info i32) (mask-smap i32) (mask-umip i32) (ro i32) (hybrid i32)
+     (packed-tx i32)) -> i32)
+  (extern-c c-vm-destroy "kb_vm_destroy" ((vm c-ptr)) -> void)
+  (extern-c c-vm-ram "kb_vm_ram" ((vm c-ptr)) -> c-ptr)
+  (extern-c c-vm-disk-size "kb_vm_disk_size" ((vm c-ptr)) -> u64)
+  (extern-c c-vm-mark-dirty "kb_vm_mark_host_dirty" ((vm c-ptr) (addr u64) (len u64)) -> void)
+  (extern-c c-vblk-live "kb_vblk_is_live" ((vm c-ptr)) -> i32)
+  (extern-c c-vblk-shutdown "kb_vblk_shutdown_state" ((vm c-ptr)) -> i32)
+  (extern-c c-vcpu-step "kb_vcpu_step" ((vm c-ptr) (out6 c-ptr)) -> i32)
+  (extern-c c-dump-regs "kb_vm_get_dump_regs" ((vm c-ptr) (out7 c-ptr)) -> void)
+  (extern-c c-read-reg-file "kb_read_reg_file" ((path c-str) (out-len c-ptr)) -> c-ptr)
+  (extern-c c-free-ptr "kb_free_ptr" ((p c-ptr)) -> void)
+  (extern-c c-arm-watchdog "kb_arm_watchdog" ((secs u32)) -> i32)
+  (extern-c c-clear-alarm "kb_clear_alarm" () -> void)
+  (extern-c c-tty-enter "kb_tty_enter" () -> i32)
+  (extern-c c-tty-restore "kb_tty_restore" ((saved i32)) -> void)
+
+  ;; Convert int to fixnum i64 safely.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Format an unsigned 64-bit integer as fixed-width 16-digit lowercase 0x hex for crash diagnostics.
+  (def- hex-u64-loop ((v int) (rem i64) (acc (list str))) -> str
+    (if (fx<= rem 0)
+      (cat "0x" (bytes-concat acc))
+      (let* ((d (as-fx (mod v 16)))
+             (ch (sub "0123456789abcdef" d (fx+ d 1))))
+        (hex-u64-loop (/ v 16) (fx- rem 1) (cons ch acc)))))
+
+  ;; Format and print guest vCPU register snapshot to stderr.
+  (def- dump-vcpu-state ((vm int) (reason str)) -> bool (!io !ffi)
+    (let ((buf (ffi-alloc-buf 56)))
+      (if (= buf 0)
+        (progn (print-err (cat "kvm_boot: " reason)) nil)
+        (progn
+          (c-dump-regs vm buf)
+          (let ((rip (ffi-read-u64 buf 0))
+                (rsp (ffi-read-u64 buf 8))
+                (rax (ffi-read-u64 buf 16))
+                (cr0 (ffi-read-u64 buf 24))
+                (cr2 (ffi-read-u64 buf 32))
+                (cr3 (ffi-read-u64 buf 40))
+                (efer (ffi-read-u64 buf 48)))
+            (ffi-free-buf buf 56)
+            (print-err (cat "kvm_boot: " reason
+                            " (rip=" (hex-u64-loop rip 16 nil)
+                            " rsp=" (hex-u64-loop rsp 16 nil)
+                            " rax=" (hex-u64-loop rax 16 nil)
+                            " cr0=" (hex-u64-loop cr0 16 nil)
+                            " cr2=" (hex-u64-loop cr2 16 nil)
+                            " cr3=" (hex-u64-loop cr3 16 nil)
+                            " efer=" (hex-u64-loop efer 16 nil) ")"))
+            t)))))
+
+  ;; Write Xen PVH v1 hvm_start_info, 2-entry E820 memmap, and optional cmdline into guest RAM.
+  ;; Marks [0x6000, 0x7000) host-dirty for hybrid warm-reset tracking.
+  (def write-pvh-start-info ((vm int) (cmdline str)) -> bool !ffi
+    (let* ((ram (c-vm-ram vm))
+           (ram-sz (c-guest-ram-size))
+           (has-cmd (fx> (len cmdline) 0))
+           (p-info (ffi-ptr-add ram 24576))
+           (p-map (ffi-ptr-add ram 24640))
+           (p-cmd (ffi-ptr-add ram 24704)))
+      (c-vm-mark-dirty vm 24576 4096)
+      (ffi-memset p-info 0 56)
+      (ffi-memset p-map 0 48)
+      (ffi-write-u64 p-map 0 0)
+      (ffi-write-u64 p-map 8 ram-sz)
+      (ffi-write-i32 p-map 16 1)
+      (ffi-write-u64 p-map 24 4272947200)
+      (ffi-write-u64 p-map 32 4096)
+      (ffi-write-i32 p-map 40 2)
+      (ffi-write-i32 p-info 0 862897528)
+      (ffi-write-i32 p-info 4 1)
+      (ffi-write-u64 p-info 24 (if has-cmd 24704 0))
+      (ffi-write-u64 p-info 40 24640)
+      (ffi-write-i32 p-info 48 2)
+      (if has-cmd
+        (progn
+          (ffi-write-bytes p-cmd (len cmdline) cmdline)
+          (ffi-write-u8 p-cmd (len cmdline) 0))
+        nil)
+      t))
+
+  ;; Evaluate whether stop-mode (0=halt 1=pre-banner 2=banner 3=ps 4=exchange) is satisfied after COM1 I/O.
+  (def- stop-reached-p ((vm int) (u com1/Com1) (stop i64) (port i64) (dir i64)) -> bool !ffi
+    (cond
+      ((fx= stop 1)
+       (and (= (com1/Com1-t-banner u) 0)
+            (fx= (com1/Com1-cap-len u) 0)
+            (fx= (com1/Com1-stage u) 0)
+            (fx= port 1021)
+            (fx= dir 0)
+            (not (fx= (c-vblk-live vm) 0))))
+      ((fx= stop 2) (not (= (com1/Com1-t-banner u) 0)))
+      ((fx= stop 3) (not (= (com1/Com1-t-ps u) 0)))
+      ((fx= stop 4) (com1/com1-cur-ex-done-p u))
+      (t nil)))
+
+  ;; Handle an ACPI PM1a shutdown write (port 0x604); returns 0 on clean shutdown or 1 on error.
+  (def- handle-acpi-shutdown ((vm int) (u com1/Com1) (stop i64) (data int)) -> i64 (!io !ffi)
+    (cond
+      ((not (fx= (ffi-read-u16 data 0) 8192))
+       (print-err "kvm_boot: invalid ACPI shutdown word") 1)
+      ((or (not (fx= stop 0))
+           (and (fx= (com1/Com1-mode u) 2) (not (fx= (com1/Com1-stage u) 2))))
+       (print-err (cat "kvm_boot: guest halted before completing bench stage "
+                       (str (com1/Com1-stage u))))
+       1)
+      (t
+       (let ((st (c-vblk-shutdown vm)))
+         (cond
+           ((fx< st 0) (print-err "kvm_boot: guest shut down without resetting a stalled request") 1)
+           ((fx> st 0)
+            (print-err (cat "kvm_boot: blk-stall: " (str (fx- st 1)) " stalled request(s) reset by the guest"))
+            0)
+           (t 0))))))
+
+  ;; Tail-recursive vCPU execution loop driving kb_vcpu_step and Pure-Alien COM1 until stop or error.
+  (def- run-until-loop ((vm int) (u com1/Com1) (stop i64) (sample-buf int)
+                        (evt int) (poll-buf int)) -> (pair i64 com1/Com1) (!io !ffi)
+    (let ((rc (c-vcpu-step vm evt)))
+      (cond
+        ((fx= rc 0)
+         (let* ((port (as-fx (ffi-read-u64 evt 0)))
+                (dir (as-fx (ffi-read-u64 evt 8)))
+                (sz (as-fx (ffi-read-u64 evt 16)))
+                (cnt (as-fx (ffi-read-u64 evt 24)))
+                (data (ffi-read-u64 evt 32))
+                (mmio-seen (not (= (ffi-read-u64 evt 40) 0)))
+                (u0 (if mmio-seen (com1/com1-reset-lsr-polls u) u)))
+           (if (fx= port 1540)
+             (cons (handle-acpi-shutdown vm u0 stop data) u0)
+             (let* ((cr (com1/com1-handle-io vm u0 port dir sz cnt data sample-buf poll-buf))
+                    (crc (car cr))
+                    (u1 (cdr cr)))
+               (cond
+                 ((fx= crc 0)
+                  (if (stop-reached-p vm u1 stop port dir)
+                    (cons 0 u1)
+                    (run-until-loop vm u1 stop sample-buf evt poll-buf)))
+                 ((fx= crc 1) (print-err "kvm_boot: EOF on input before guest halt") (cons 1 u1))
+                 ((fx= crc 2) (print-err (cat "kvm_boot: bench mismatch: " (com1/Com1-bench-err u1))) (cons 1 u1))
+                 ((fx= crc 4) (cons (fx+ 128 (c-stop-signal)) u1))
+                 (t (print-err "kvm_boot: COM1 host I/O error") (cons 1 u1)))))))
+        ((fx>= rc 128) (cons rc u))
+        ((fx= rc 1) (cons 1 u))
+        ((fx= rc 2) (dump-vcpu-state vm "unexpected guest HLT without ACPI 0x604 shutdown") (cons 1 u))
+        ((fx= rc 3) (dump-vcpu-state vm "guest triple-fault / shutdown") (cons 1 u))
+        ((fx= rc 4)
+         (print-err (cat "kvm_boot: KVM internal error suberror=" (str (ffi-read-u64 evt 0))))
+         (dump-vcpu-state vm "KVM internal error")
+         (cons 1 u))
+        ((fx= rc 5)
+         (print-err (cat "kvm_boot: unhandled KVM exit reason " (str (ffi-read-u64 evt 0))))
+         (dump-vcpu-state vm "unhandled exit")
+         (cons 1 u))
+        (t
+         (dump-vcpu-state vm (if (= (ffi-read-u64 evt 0) 0) "unmapped MMIO" "invalid virtio-mmio access"))
+         (cons 1 u)))))
+
+  ;; Run vCPU until stop condition (0=halt 1=pre-banner 2=banner 3=ps 4=exchange).
+  (def vm-run-until ((vm int) (u com1/Com1) (stop i64) (sample-buf int)) -> (pair i64 com1/Com1) (!io !ffi)
+    (let* ((need-poll (fx= (com1/Com1-mode u) 0))
+           (sz (if need-poll 4160 64))
+           (buf (ffi-alloc-buf sz)))
+      (if (= buf 0)
+        (cons 1 u)
+        (let* ((poll-buf (if need-poll (ffi-ptr-add buf 64) 0))
+               (res (run-until-loop vm u stop sample-buf buf poll-buf)))
+          (ffi-free-buf buf sz)
+          res))))
+
+  ;; Boot one fresh VM from before open(/dev/kvm) through banner, ps, and halt; writes 4 u64s to out4.
+  (def boot-bench-one ((kern str) (disk str) (ro i64) (out4 int)) -> i64 (!io !ffi)
+    (let ((vm (c-vm-alloc)))
+      (if (= vm 0)
+        1
+        (let* ((t0 (c-now-ns))
+               (rc0 (c-vm-create vm kern disk 0 0 0 0 0 0 ro 0 1)))
+          (if (not (fx= rc0 0))
+            (progn (c-vm-free vm) rc0)
+            (let* ((_ (write-pvh-start-info vm "alienfs.defer alienos.packed-com1"))
+                   (u0 (com1/com1-init 2 "" t nil))
+                   (_ (com1/com1-sync-c-flags vm u0))
+                   (res (vm-run-until vm u0 0 0))
+                   (rc1 (car res))
+                   (u1 (cdr res))
+                   (dbytes (c-vm-disk-size vm)))
+              (c-vm-destroy vm)
+              (c-vm-free vm)
+              (if (not (fx= rc1 0))
+                rc1
+                (let ((tb (com1/Com1-t-banner u1))
+                      (tp (com1/Com1-t-ps u1)))
+                  (if (or (< tb t0) (< tp tb))
+                    (progn (print-err "kvm_boot: invalid bench timestamps") 1)
+                    (progn
+                      (ffi-write-u64 out4 0 (- tb t0))
+                      (ffi-write-u64 out4 8 (- tp t0))
+                      (ffi-write-u64 out4 16 (- tp tb))
+                      (ffi-write-u64 out4 24 dbytes)
+                      0))))))))))
+
+  ;; Build one ExchangeStep for user-ELF arm a (0=elf-bench-sys, 1=elf-bench-move).
+  (def- user-arm-step ((arm i64) (timed bool) (round i64)) -> com1/ExchangeStep
+    (if (fx= arm 0)
+      (com1/make-ExchangeStep "elf-bench-sys" "elf-bench-sys\n" t "elf-bench-sys ok\nos> " timed 0 round)
+      (com1/make-ExchangeStep "elf-bench-move" "elf-bench-move\n" t "elf-bench-move ok\nos> " timed 1 round)))
+
+  ;; Append rounds 0..30 plus halt and shutdown sentinel onto the user-ELF exchange vector in O(n).
+  (def- fill-user-rounds ((v (!vec com1/ExchangeStep)) (r i64)) -> (vec com1/ExchangeStep)
+    (if (fx>= r 31)
+      (let* (((v1 (!vec com1/ExchangeStep))
+              (vec-push v (com1/make-ExchangeStep "halt" "halt\n" t "halt\n" nil 0 0))))
+        (vec-push v1 (com1/make-ExchangeStep "shutdown" "" nil "" nil 0 0)))
+      (let* ((a0 (mod r 2))
+             (a1 (mod (fx+ r 1) 2))
+             ((v1 (!vec com1/ExchangeStep)) (vec-push v (user-arm-step a0 t r)))
+             ((v2 (!vec com1/ExchangeStep)) (vec-push v1 (user-arm-step a1 t r))))
+        (fill-user-rounds v2 (fx+ r 1)))))
+
+  ;; Build the 67-step user-ELF benchmark exchange vector (banner + 2 warmup + 62 rotated timed + halt + end).
+  (def- build-user-steps () -> (vec com1/ExchangeStep)
+    (let* (((v0 (!vec com1/ExchangeStep))
+            (vec (com1/make-ExchangeStep "banner" "" nil "AlienOS x86-64 blk=ok\nos> " nil 0 0)
+                 (user-arm-step 0 nil 0)
+                 (user-arm-step 1 nil 0))))
+      (fill-user-rounds v0 0)))
+
+  ;; Run the single-VM user-ELF benchmark (elf-bench-sys and elf-bench-move, 1 warmup + 31 rotated rounds).
+  (def user-bench-run ((kern str) (disk str) (sys-mov-buf int) (dsk-out int)) -> i64 (!io !ffi)
+    (let ((vm (c-vm-alloc)))
+      (if (= vm 0)
+        1
+        (let ((rc0 (c-vm-create vm kern disk 0 0 0 0 0 0 1 0 0)))
+          (if (not (fx= rc0 0))
+            (progn (c-vm-free vm) rc0)
+            (let* ((_ (write-pvh-start-info vm "alienfs.defer"))
+                   (steps (build-user-steps))
+                   (u0 (com1/com1-init 2 "" nil nil))
+                   (_ (com1/com1-sync-c-flags vm u0))
+                   (u1 (cdr (com1/com1-with-exchanges u0 steps nil)))
+                   (res (vm-run-until vm u1 0 sys-mov-buf))
+                   (dbytes (c-vm-disk-size vm)))
+              (ffi-write-u64 dsk-out 0 dbytes)
+              (c-vm-destroy vm)
+              (c-vm-free vm)
+              (car res)))))))
+
+  ;; Load script snapshot if requested, returning (ok . script-str).
+  (def- load-script-snapshot ((path str)) -> (pair bool str) !ffi
+    (let ((lbuf (ffi-alloc-buf 8)))
+      (if (= lbuf 0)
+        (cons nil "")
+        (let ((p (c-read-reg-file path lbuf)))
+          (if (= p 0)
+            (progn (ffi-free-buf lbuf 8) (cons nil ""))
+            (let* ((n (as-fx (ffi-read-u64 lbuf 0)))
+                   (s (if (fx> n 0) (ffi-read-str p n) "")))
+              (ffi-free-buf lbuf 8)
+              (c-free-ptr p)
+              (cons t s)))))))
+
+  ;; Execute an interactive or scripted guest run with watchdog and raw-TTY teardown.
+  (def run-guest ((kern str) (disk str) (script-path str) (has-script bool)
+                  (blk-slot i64) (legacy-used i64) (blk-stall i64)
+                  (no-start-info i64) (mask-smap i64) (mask-umip i64)
+                  (timeout-sec i64)) -> i64 (!io !ffi)
+    (let* ((sr (if has-script (load-script-snapshot script-path) (cons t "")))
+           (eff-to (if (fx< timeout-sec 0) 120 timeout-sec)))
+      (cond
+        ((not (car sr)) 1)
+        ((and has-script (not (fx= (c-arm-watchdog eff-to) 0))) 1)
+        (t
+         (let ((tty-st (if has-script 0 (c-tty-enter))))
+           (if (fx< tty-st 0)
+             1
+             (let ((vm (c-vm-alloc)))
+               (if (= vm 0)
+                 (progn (if has-script (c-clear-alarm) nil) (c-tty-restore tty-st) 1)
+                 (let* ((rc0 (c-vm-create vm kern disk blk-slot legacy-used blk-stall
+                               no-start-info mask-smap mask-umip 0 0 0))
+                        (rc1
+                          (if (not (fx= rc0 0))
+                            rc0
+                            (let* ((cmd (if (not (fx= blk-stall 0)) "alienfs.defer" ""))
+                                   (_ (if (fx= no-start-info 0) (write-pvh-start-info vm cmd) nil))
+                                   (u0 (com1/com1-init (if has-script 1 0) (cdr sr) nil nil))
+                                   (_ (com1/com1-sync-c-flags vm u0))
+                                   (rr (vm-run-until vm u0 0 0)))
+                              (c-vm-destroy vm)
+                              (car rr)))))
+                   (c-vm-free vm)
+                   (if has-script (c-clear-alarm) nil)
+                   (let ((rc2 (if (and (fx= (c-stop-signal) 14) (not (fx= rc1 0)))
+                                (progn
+                                  (print-err (cat "kvm_boot: watchdog: guest did not shut down within "
+                                                  (str eff-to) " s"))
+                                  1)
+                                rc1)))
+                     (c-tty-restore tty-st)
+                     rc2)))))))))))
