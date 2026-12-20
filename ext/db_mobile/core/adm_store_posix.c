@@ -2608,7 +2608,8 @@ AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name) {
         for (size_t i = 0; i < ed_cnt; i++) {
             if (!need_cls[i]) continue;
             const AdmEdClass *ed = &classes[i];
-            if (ed->state != ADM_ED_DESTROYING && !ed->slot0_unreadable && !ed->slot1_unreadable &&
+            if (adp_cls > req_cls[i] && ed->state != ADM_ED_DESTROYING &&
+                !ed->slot0_unreadable && !ed->slot1_unreadable &&
                 !ed->slot0_valid && !ed->slot1_valid) req_cls[i] = adp_cls;
             if (adp_cls < req_cls[i]) { st = ADM_ERR_DURABILITY_UNAVAILABLE; goto out; }
         }

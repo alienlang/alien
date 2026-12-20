@@ -20,7 +20,9 @@ export const WASM_EXCHANGE_MAX_BYTES = 64 * 1024 * 1024;
 const U32_MAX = 0xffffffff;
 const U60_MAX = (1n << 60n) - 1n;
 const textDecoder = new TextDecoder('utf-8');
-const u8ByteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
+const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
+const u8ByteLength = Object.getOwnPropertyDescriptor(typedProto, 'byteLength').get;
+const u8Tag = Object.getOwnPropertyDescriptor(typedProto, Symbol.toStringTag).get;
 
 export const RUNTIME_EXPORTS = Object.freeze([
   'memory', 'alien_wasm_alloc', 'alien_wasm_free', 'alien_wasm_reset', 'alien_abi_version',
@@ -53,8 +55,7 @@ export class AlienMediaError extends Error {
 const fail = (code, msg) => { throw new AlienMediaError(code, msg); };
 
 function u8Len(data, label) {
-  let n = 0;
-  if (data instanceof Uint8Array) try { n = u8ByteLength.call(data); } catch { /* non-TypedArray */ }
+  const n = u8Tag.call(data) === 'Uint8Array' ? u8ByteLength.call(data) : 0;
   if (!n) fail(AMM_ERR_INVALID_ARG, `amm: ${label} must be non-empty Uint8Array`);
   return n;
 }
@@ -114,6 +115,10 @@ function matchesExports(exps, target) {
 }
 
 function verifyExactExports(mod, expectedProfile) {
+  if (expectedProfile !== undefined && expectedProfile !== 0 && expectedProfile !== 1) {
+    const got = typeof expectedProfile === 'number' ? expectedProfile : typeof expectedProfile;
+    fail(AMM_ERR_INVALID_ARG, `amm: expectedProfile must be 0 or 1 (got ${got})`);
+  }
   const exps = WebAssembly.Module.exports(mod);
   const isDec = matchesExports(exps, DECODE_SET), isFull = matchesExports(exps, FULL_SET) || matchesExports(exps, FULL_W12_SET);
   if (expectedProfile !== 1 && isDec) return 0;
@@ -283,7 +288,10 @@ export class AlienMediaWasm {
       if (rc !== 1) this._poison(`amm: ${label} returned unexpected status ${rc}`);
       return extractFn(usePtr, useCap);
     } finally {
-      if (tmpPtr && this._exports && !this._trapped) this._exports.alien_wasm_free(tmpPtr, tmpCap);
+      if (tmpPtr && this._exports && !this._trapped) {
+        try { this._exports.alien_wasm_free(tmpPtr, tmpCap); }
+        catch (err) { this._poison(`amm: alien_wasm_free threw ${err?.name ?? 'Error'}: ${err?.message ?? String(err)}`); }
+      }
     }
   }
 
