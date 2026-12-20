@@ -450,7 +450,102 @@
 (def- has-flag ((xs (list str)) (f str)) -> bool
   (cond ((null xs) nil) ((equal (car xs) f) t) (t (has-flag (cdr xs) f))))
 
-;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 34 suites.
+;; Probe Wave 5B 3-LLM review regression invariants via Node ESM (zero non-.aln files added).
+(def- run-w5b-regress-probe ((js-bin str) (root str) (wasm-dir str) (disable-codec bool)) -> bool (!fs-ro !exec)
+  (let* ((wdir-url (cat "file://" root "/ext/db_mobile/web/"))
+         (code (cat
+                 "import fs from 'node:fs';\n"
+                 "import * as C from '" wdir-url "admp_codec.mjs';\n"
+                 "import { AlienDBMobile } from '" wdir-url "index.mjs';\n"
+                 "import { OpfsAdapter, OpfsDbSession, classifyEditionValues, ED_STATE } from '" wdir-url "opfs_adapter.mjs';\n"
+                 "import { WasmSealBridge } from '" wdir-url "wasm_bridge.mjs';\n"
+                 "import { AlienDBWorkerHost } from '" wdir-url "worker.mjs';\n"
+                 "const wd = process.argv[1], noCodec = process.argv[2] === '1';\n"
+                 "if (!noCodec) C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm')));\n"
+                 "const sealBytes = new Uint8Array(fs.readFileSync(wd + '/profile_seal.wasm'));\n"
+                 "const coreBytes = new Uint8Array(fs.readFileSync(wd + '/profile_core.wasm'));\n"
+                 "const minWasm = new Uint8Array([0,97,115,109,1,0,0,0]);\n"
+                 "const chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
+                 ;; 1. Sol H1: openPrepare releases lock if .stable decode throws
+                 "const locks = new Set(); let lockRel = 0;\n"
+                 "const mockLocks = { request(n, o, cb) { if (locks.has(n)) return cb(null); locks.add(n); return Promise.resolve(cb({ name: n })).finally(() => { locks.delete(n); lockRel++; }); } };\n"
+                 "const ad = new OpfsAdapter({ locks: mockLocks, storage: { getDirectory: async () => ({ getDirectoryHandle: async () => ({}) }) } });\n"
+                 "ad._getRootDir = async () => ({}); ad._getNameDir = async () => ({});\n"
+                 "ad._readFileVal = async () => ({ kind: 'absent' });\n"
+                 "ad.classifyNameDir = async () => [{ edId: '0000000000000001', edDir: {}, state: ED_STATE.UNSTABLE, rec: { mode: 1, cls: 1, heapBudget: 65536n, edId: '0000000000000001', encName: 'd' }, stbRv: { kind: 'ok', get bytes() { throw new Error('boom'); } }, slot0Rv: { kind: 'absent' }, slot1Rv: { kind: 'absent' } }];\n"
+                 "let threw = false; try { await ad.openPrepare('d'); } catch { threw = true; }\n"
+                 "chk(threw && lockRel === 1 && locks.size === 0, 'H1: lock leaked on openPrepare throw');\n"
+                 ;; 2. Neon H1 + Opus M1 + Sol M3: all host ops return rejected Promise & { host } subscribe on closed db yields closed event
+                 "const host = new AlienDBWorkerHost({ adapter: ad, storage: { getDirectory: async () => ({}) }, locks: mockLocks });\n"
+                 "const pGet = host.get('db-missing', 1n, 1n); chk(pGet instanceof Promise, 'H1: host.get not Promise');\n"
+                 "await pGet.then(() => chk(false, 'H1: expected reject'), (e) => chk(e.code === 'handle-poisoned', 'H1: bad code'));\n"
+                 "const pBad = host.write('db-missing', [{ kind: 'bad-op' }]); chk(pBad instanceof Promise, 'H1: host.write not Promise');\n"
+                 "await pBad.then(() => chk(false, 'H1: write expected reject'), () => {});\n"
+                 "const pSub = host.subscribe('db-missing', { targetTableIds: [1n], query: { kind: 'scan', tableId: 1n } }, { emit() {}, end() {} });\n"
+                 "chk(pSub instanceof Promise, 'H1: host.subscribe not Promise');\n"
+                 "await pSub.then(() => chk(false, 'H1: sub expected reject'), (e) => chk(e.code === 'handle-poisoned', 'H1: sub code'));\n"
+                 "const fakeDb = new AlienDBMobile({ call: (c, a) => host[c](a.dbId), subscribeStream: (id, sp, ob) => host.subscribe(id, sp, ob) }, { dbId: 'db-missing', name: 'x', profile: 'core' });\n"
+                 "const evs = []; for await (const ev of fakeDb.subscribe({ targetTableIds: [1n], query: { kind: 'scan', tableId: 1n } })) evs.push(ev);\n"
+                 "chk(evs.length === 1 && evs[0].type === 'closed' && evs[0].reason === 'closed', 'H1: closed subscribe stream');\n"
+                 ;; 3. Sol M1: bad seal wasm URL not cached
+                 "let fetchN = 0; const origFetch = globalThis.fetch;\n"
+                 "globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => (++fetchN === 1 ? minWasm : sealBytes).buffer });\n"
+                 "try {\n"
+                 "  let badOk = false; try { await host._resolveSealBridge(null, 'https://t.invalid/seal.wasm'); } catch (e) { badOk = e.code === 'unsupported-profile'; }\n"
+                 "  chk(badOk && !host._compiledModules.has('seal:https://t.invalid/seal.wasm'), 'M1: bad seal cached');\n"
+                 "  const sbGood = await host._resolveSealBridge(null, 'https://t.invalid/seal.wasm');\n"
+                 "  chk(host._compiledModules.has('seal:https://t.invalid/seal.wasm'), 'M1: valid seal not cached'); sbGood.dispose();\n"
+                 ;; 4. Opus L1: explicit codecWasmUrl:'' returns false without calling fetch
+                 "  C.initWebCodec(null); const preN = fetchN; const rcEmpty = await host._ensureWebCodec(null, '', null);\n"
+                 "  chk(rcEmpty === false && fetchN === preN, 'L1: empty codecWasmUrl called fetch');\n"
+                 "} finally { globalThis.fetch = origFetch; if (!noCodec) C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm'))); }\n"
+                 ;; 5. Sol M4: onLogFlushed preserves `this` receiver & ignores non-function
+                 "let gotThis = null, gotFn = null, closedOld = 0;\n"
+                 "const sess = new OpfsDbSession(ad, { name: 'd', encName: 'd', edId: '0000000000000001', edDirHandle: {}, lockLease: { release: async () => {} }, durMode: 1, durClass: 1, heapBudget: 65536n });\n"
+                 "sess._openSyncHandle = async () => ({ handle: { flush() {}, close() { closedOld++; } }, dirty: true, size: 0 });\n"
+                 "sess.onLogFlushed = function(f) { gotThis = this; gotFn = f; };\n"
+                 "await sess.setActiveLog('log-1.adml', true); await sess.setActiveLog('log-2.adml', true);\n"
+                 "chk(gotThis === sess && gotFn === 'log-1.adml' && closedOld === 1, 'M4: onLogFlushed receiver');\n"
+                 "sess.onLogFlushed = 'not-a-fn'; await sess.setActiveLog('log-3.adml', true);\n"
+                 "chk(!sess.poisoned && closedOld === 2, 'M4: non-fn onLogFlushed poisoned');\n"
+                 ;; 6. Sol M5: post-publication pin failure closes local session handles
+                 "let m5Closed = 0, m5ManWrote = 0; ad.runCreationBarrierAndStabilize = async () => {};\n"
+                 "const m5Sess = { writeFile: async () => {}, flushFile: async () => {}, writeManifestSlot: async () => { m5ManWrote++; }, pinFile: async () => { throw new Error('pin-fail'); }, setActiveLog: async () => {}, closeHandles() { m5Closed++; } };\n"
+                 "const m5Bridge = { exec: () => ({ status: 0, body: [[]] }) };\n"
+                 "let m5Threw = false; try { await host._publishWritableOpen(m5Bridge, { createSession: () => m5Sess, isUnstable: false }, { selGen: 1n, endBody: [true, false, 0n, new Uint8Array(64), 'log-2.adml', new Uint8Array(16), []] }, null, 1, 1, 65536n, true, async () => {}); } catch (e) { m5Threw = e.message === 'pin-fail'; }\n"
+                 "chk(m5Threw && m5ManWrote === 1 && m5Closed === 1, 'M5: post-pub pin fail leaked handles');\n"
+                 ;; 7. Sol M6: O(1) pendingCancelTokens map cancels & cleans up
+                 "const fakeRec = { trapped: false, draining: false, closed: false, closing: false, running: true, pendingQueue: [], pendingHead: 0, pendingCancelTokens: new Map(), activeCancelToken: null, activeCancelObserved: false };\n"
+                 "host._openDbs.set('db-m6', fakeRec);\n"
+                 "const pM6 = host._enqueue('db-m6', async () => 1, { cancelToken: 'tok-1' });\n"
+                 "chk(fakeRec.pendingCancelTokens.size === 1 && host.cancelCheckpoint('db-m6', 'tok-1') === true && fakeRec.pendingCancelTokens.size === 0, 'M6: O(1) cancel map');\n"
+                 "fakeRec.running = false; host._pumpQueue(fakeRec);\n"
+                 "await pM6.then(() => chk(false, 'M6: expected abort'), (e) => chk(e.code === 'aborted', 'M6: abort code'));\n"
+                 "host._openDbs.delete('db-m6');\n"
+                 ;; 8. Sol M7: _deleteObsoleteFiles uses _statFileVal, never _readFileVal
+                 "let readCalled = 0, statCalled = 0;\n"
+                 "const m7Ad = { _readFileVal: async () => { readCalled++; return { kind: 'absent' }; }, _statFileVal: async () => { statCalled++; return { kind: 'size', size: 1234 }; } };\n"
+                 "const m7Host = new AlienDBWorkerHost({ adapter: m7Ad });\n"
+                 "const delB = await m7Host._deleteObsoleteFiles({ edDir: {}, deleteFile: async () => {} }, 'log-2.adml', ['log-1.adml']);\n"
+                 "chk(delB === 1234n && statCalled === 1 && readCalled === 0, 'M7: obsolete delete read file');\n"
+                 ;; 9. Sol L1: disposed WasmSealBridge.isSealedMagic throws handle-poisoned even on detached buffer
+                 "const sb = new WasmSealBridge(new WebAssembly.Module(sealBytes)); sb.dispose();\n"
+                 "const ab = new ArrayBuffer(8); const u8 = new Uint8Array(ab); structuredClone(ab, { transfer: [ab] });\n"
+                 "let l1Code = ''; try { sb.isSealedMagic(u8); } catch (e) { l1Code = e.code || e.name; }\n"
+                 "chk(l1Code === 'handle-poisoned', 'L1: expected handle-poisoned got ' + l1Code);\n"
+                 ;; 10. Neon L1: classifyEditionValues works without double admdDecode
+                 "let destReads = 0;\n"
+                 "const destRv = { kind: 'ok', get bytes() { destReads++; return new Uint8Array(8); } };\n"
+                 "const abs = { kind: 'absent' };\n"
+                 "const cv = classifyEditionValues('0000000000000001', 'd', { destRv, creRv: abs, stbRv: abs, slot0Rv: abs, slot1Rv: abs, log1Stat: abs, filesLv: { kind: 'ok', files: [] } });\n"
+                 "chk(cv.state === ED_STATE.GARBAGE && destReads === 1, 'Neon L1: redundant destRv read ' + destReads);\n"
+                 "console.log('W5B_OK');\n"))
+         (res (sh/exec-cmd (list js-bin "--input-type=module" "-e" code wasm-dir (if disable-codec "1" "0")) "")))
+    (if (and (fx= (at res 0) 0) (s/contains (at res 1) "W5B_OK"))
+      t
+      (error (cat "Suite 35 Wave 5B regression probe failed (rc=" (str (at res 0)) "): " (at res 2))))))
+
+;; CLI entrypoint: verify Wasm binaries, drive web_sdk_shim.mjs, assert all 35 suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (_ (if (null args) (progn (print-err "Usage: web_sdk_suite.aln <wasm-dir> [--no-codec]") (error "missing wasm-dir")) t))
@@ -459,6 +554,7 @@
          (script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root-opt (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
          (root (if (null root-opt) (error "[FAIL] run from Alien checkout") root-opt))
+         (js-bin (resolve-js-bin))
          (_ (check-wasm-zero-imports (sh/path-join wasm-dir "web_codec.wasm") "web_codec.wasm"))
          (_ (check-wasm-zero-imports (sh/path-join wasm-dir "profile_core.wasm") "profile_core.wasm"))
          (_ (check-wasm-zero-imports (sh/path-join wasm-dir "profile_search.wasm") "profile_search.wasm"))
@@ -475,7 +571,7 @@
                                (put (map) "op" "seal_e2e")
                                (put (map) "op" "r2_sdk"))))
          (shim (sh/path-join root "tests/db_mobile/web_sdk_shim.mjs"))
-         (argv (if disable-codec (list (resolve-js-bin) shim wasm-dir "--no-codec") (list (resolve-js-bin) shim wasm-dir)))
+         (argv (if disable-codec (list js-bin shim wasm-dir "--no-codec") (list js-bin shim wasm-dir)))
          (res (sh/exec-cmd argv batch))
          (_ (if (not (fx= (at res 0) 0))
               (error (cat "web_sdk_shim.mjs failed (rc=" (str (at res 0)) "): " (at res 2)))
@@ -490,6 +586,8 @@
          (p4 (verify-suites-12-to-17 (at out 3) (at out 0) p3))
          (p5 (verify-suites-18-to-22 (at out 3) p4))
          (p6 (verify-suites-23-to-30 (at out 4) (at out 5) p5))
-         (p7 (verify-suites-31-to-34 (at out 6) (at out 0) disable-codec p6)))
-    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p7) " test suites passed"))
+         (p7 (verify-suites-31-to-34 (at out 6) (at out 0) disable-codec p6))
+         (_ (run-w5b-regress-probe js-bin root wasm-dir disable-codec))
+         (p8 (pass-suite p7 "Wave 5B 3-LLM review regression invariants (lock, async host, seal cache, O(1) cancel, stat-delete, L1)")))
+    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p8) " test suites passed"))
     0))
