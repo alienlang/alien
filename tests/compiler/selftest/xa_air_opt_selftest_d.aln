@@ -2713,6 +2713,110 @@
                    (fx< (string-find psw "(l.ge j1 ee)" 0) 0))))
     (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
 
+;; Regression pin (Wave 49): `xa-air-opt-split-and-br-fn` skips `lv-wdisp` blocks (keeping `br` revocable for ACR
+;; after `xa-air-opt-no-sb2-fn`), `xa-air-opt-no-sb2-fn` never turns an `lv-wdisp` `br` into `jump`, and non-`lv-wdisp`
+;; 2-term `and`-branches still split into `and2_` while preserving `cold` attributes.
+(def- xa-air-r49-wdisp-sab-ok-p () -> bool
+  (let* ((mk-fn
+           (lambda ((nm str) (dattr str) (fattr str) (two-p bool))
+             (let* ((body (if two-p
+                            (cat "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
+                                 "      (= (c1 b1) (l.ne sb (i 2)))\n"
+                                 "      (= (vb i64) (l.val.bits v))\n"
+                                 "      (= (ob i64) (l.sub vb (i 5)))\n"
+                                 "      (= (wr i64) (call.rt (sym rt_w1d_vec_writable) ob))\n"
+                                 "      (= (c2 b1) (l.ne wr (i 0)))\n"
+                                 "      (= (z1 i64) (l.zext (type i64) c1))\n"
+                                 "      (= (z2 i64) (l.zext (type i64) c2))\n"
+                                 "      (= (a0 i64) (l.and z1 z2))\n"
+                                 "      (= (ok b1) (l.ne a0 (i 0)))\n"
+                                 "      (br ok fast slow))\n")
+                            (cat "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
+                                 "      (= (c1 b1) (l.ne sb (i 2)))\n"
+                                 "      (br c1 fast slow))\n")))
+                    (src (cat "(air-module m\n"
+                              "  (func " nm " ((v val)) -> (val)\n"
+                              "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt acr-preempt)\n"
+                              "    (block disp ((v val))\n"
+                              (if (equal dattr "") "" (cat "      (attrs " dattr ")\n"))
+                              body
+                              "    (block fast ()\n"
+                              (if (equal fattr "") "" (cat "      (attrs " fattr ")\n"))
+                              "      (ret v))\n"
+                              "    (block slow ()\n"
+                              "      (attrs loop-header)\n"
+                              "      (ret v))))\n")))
+               (car (xa-air-mod-funcs (cdr (xa-air-parse-str src)))))))
+         (fw0 (funcall mk-fn "wdisp_2t" "lv-wdisp" "lv-wfh loop-header" t))
+         (fw1 (car (xa-air-opt-l-inline-vsdot-fast-fns (list fw0))))
+         (fw2 (xa-air-opt-no-sb2-fn fw1))
+         (fw3 (xa-air-opt-loop-unforce-fn fw2))
+         (pw1 (xa-air-print-fn fw1))
+         (pw3 (xa-air-print-fn fw3))
+         (f1t0 (funcall mk-fn "wdisp_1t" "lv-wdisp" "lv-wfh loop-header" nil))
+         (f1t1 (xa-air-opt-no-sb2-fn f1t0))
+         (f1t2 (xa-air-opt-loop-unforce-fn f1t1))
+         (p1t1 (xa-air-print-fn f1t1))
+         (p1t2 (xa-air-print-fn f1t2))
+         (fc0 (funcall mk-fn "non_wdisp_cold" "cold" "loop-header" t))
+         (fc1 (car (xa-air-opt-l-inline-vsdot-fast-fns (list fc0))))
+         (pc1 (xa-air-print-fn fc1))
+         (and-pos (string-find pc1 "and2_" 0))
+         (and-def (if (fx< and-pos 0) -1 (string-find pc1 "and2_" (fx+ and-pos 1))))
+         ;; Mixed-function mutation killer: ordinary `entry` opens `xa-air-sab-has-cand-p` so `xa-air-sab-blks` must skip `disp`.
+         (fm-src (cat "(air-module m\n"
+                      "  (func mixed_wdisp ((v val) (x i64)) -> (val)\n"
+                      "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt acr-preempt)\n"
+                      "    (block entry ((v val) (x i64))\n"
+                      "      (= (c0a b1) (l.ge x (i 0)))\n"
+                      "      (= (c0b b1) (l.lt x (i 10)))\n"
+                      "      (= (z0a i64) (l.zext (type i64) c0a))\n"
+                      "      (= (z0b i64) (l.zext (type i64) c0b))\n"
+                      "      (= (a00 i64) (l.and z0a z0b))\n"
+                      "      (= (ok0 b1) (l.ne a00 (i 0)))\n"
+                      "      (br ok0 disp exit))\n"
+                      "    (block disp ()\n"
+                      "      (attrs lv-wdisp)\n"
+                      "      (= (sb i64) (l.tc.load (type i64) (sym sandbox)))\n"
+                      "      (= (c1 b1) (l.ne sb (i 2)))\n"
+                      "      (= (vb i64) (l.val.bits v))\n"
+                      "      (= (ob i64) (l.sub vb (i 5)))\n"
+                      "      (= (wr i64) (call.rt (sym rt_w1d_vec_writable) ob))\n"
+                      "      (= (c2 b1) (l.ne wr (i 0)))\n"
+                      "      (= (z1 i64) (l.zext (type i64) c1))\n"
+                      "      (= (z2 i64) (l.zext (type i64) c2))\n"
+                      "      (= (a0 i64) (l.and z1 z2))\n"
+                      "      (= (ok b1) (l.ne a0 (i 0)))\n"
+                      "      (br ok fast slow))\n"
+                      "    (block fast () (attrs lv-wfh loop-header) (ret v))\n"
+                      "    (block slow () (attrs loop-header) (ret v))\n"
+                      "    (block exit () (ret v))))\n"))
+         (fm0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str fm-src)))))
+         (fm1 (car (xa-air-opt-l-inline-vsdot-fast-fns (list fm0))))
+         (fm2 (xa-air-opt-no-sb2-fn fm1))
+         (fm3 (xa-air-opt-loop-unforce-fn fm2))
+         (pm1 (xa-air-print-fn fm1))
+         (pm3 (xa-air-print-fn fm3)))
+    (and (fx< (string-find pw1 "and2_" 0) 0)
+         (car (xa-air-verify-mod (xa-air-mk-mod "tw2" nil (list fw3) nil)))
+         (fx< (string-find pw3 "lv-wfh" 0) 0)
+         (fx< (string-find pw3 "lv-wdisp" 0) 0)
+         (fx< (string-find pw3 "rt_w1d_vec_writable" 0) 0)
+         (not (fx< (string-find p1t1 "(br c1 fast slow)" 0) 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "tw1" nil (list f1t2) nil)))
+         (fx< (string-find p1t2 "lv-wfh" 0) 0)
+         (car (xa-air-verify-mod (xa-air-mk-mod "twc" nil (list fc1) nil)))
+         (not (fx< and-def 0))
+         (not (fx< (string-find pc1 "(attrs cold)" and-def) 0))
+         (not (fx< (string-find pm1 "and2_0" 0) 0))
+         (fx< (string-find pm1 "and2_1" 0) 0)
+         (not (fx< (string-find pm1 "(br ok fast slow)" 0) 0))
+         (car (xa-air-verify-mod (xa-air-mk-mod "twm" nil (list fm3) nil)))
+         (not (fx< (string-find pm3 "and2_0" 0) 0))
+         (fx< (string-find pm3 "lv-wfh" 0) 0)
+         (fx< (string-find pm3 "lv-wdisp" 0) 0)
+         (fx< (string-find pm3 "rt_w1d_vec_writable" 0) 0))))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -2724,9 +2828,10 @@
                   (cons "crf" (xa-be-x64-vpack-r24-r18rf-selftest))
                   (cons "pwf-ro-callu" (xa-air-r3a-pwf-ro-callu-ok-p))
                   (cons "r4q" (xa-air-r4-queens-ok-p))
-                  (cons "r4h" (xa-air-r4-havlak-ok-p)))))
+                  (cons "r4h" (xa-air-r4-havlak-ok-p))
+                  (cons "wdisp-sab" (xa-air-r49-wdisp-sab-ok-p)))))
     (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t) (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
              (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t) (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
-             (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t))
+             (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t) (eq (cdr (nth 10 rs)) t))
       t rs)))
 
