@@ -182,9 +182,10 @@
        "  assert.equal(1/e.float_check(NaN,-0,0n),-Infinity);\n"
        "  assert(Number.isNaN(e.float_check(NaN,-0,1n)));\n"
        "}\n"
-       "checkSimd(simd); await checkWasi(wasi);\n"
+       "if(simd) checkSimd(simd); await checkWasi(wasi);\n"
        "if(base) benchmark(load(base),b);\n"
-       "console.log('[PASS] native multi-results, live GC64K roots, NaN/-0, WASI _start, names/types and SIMD bounds');\n"))
+       "console.log(simd ? '[PASS] native multi-results, live GC64K roots, NaN/-0, WASI _start, names/types and SIMD bounds'\n"
+       "  : '[PASS] native multi-results, live GC64K roots, NaN/-0, WASI _start and names/types ([N/A] SIMD bounds: Linux-only alien-compiler-selftest fixture)');\n"))
 
 ;; Compile the same library for each mode and return the output path.
 (def- p12-build ((cli str) (dir str) (name str) (src str) (flags (list str))) -> str !exec
@@ -216,10 +217,16 @@
       (print (cat "[SKIP] wasm32 opt wave 2: " engine " not found"))
       (print (cat engine ": " (p12-run (cons exe args)))))))
 
+;; True on a Darwin host (where Linux-only `build/alien-compiler-selftest` is unavailable).
+(def- p12-darwin-host-p () -> bool !exec
+  (let ((r (sys-exec (list "uname" "-s") "")))
+    (and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "Darwin" 0) 0))))
+
 ;; Build the fixtures and run size, ABI, and engine checks.
 (def- p12-suite ((dir str)) -> i64 (!fs !io !exec)
   (let* ((cli "./build/alien") (src (cat dir "/probe.aln")) (js (cat dir "/probe.mjs"))
-         (simd (cat dir "/simd.wasm")) (hello-src "examples/hello_pure.aln")
+         (darwin (p12-darwin-host-p))
+         (simd (if darwin "" (cat dir "/simd.wasm"))) (hello-src "examples/hello_pure.aln")
          (_s (write-file src (p12-source))) (_j (write-file js (p12-js)))
          (o1 (p12-build cli dir "o1" src (list "-O1")))
          (o2 (p12-build cli dir "o2" src (list "-O2")))
@@ -234,9 +241,13 @@
                      ""))
          (compare (fx> (len baseline) 0))
          (base (if compare (list (p12-build baseline dir "base" src (list "-O2"))) nil)))
-    ;; The synthetic post-pass cases pin both local and signature removal independently of the runtime size.
-    (print (p12-run (list (tk/resolve-selftest-compiler) "--call" "xa-obj-wasm-pp-selftest-cli")))
-    (p12-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-simd-selftest-cli" "--" simd))
+    ;; The synthetic post-pass cases pin both local and signature removal independently of the runtime size
+    ;; via Linux-only `build/alien-compiler-selftest` (skipped on Darwin while keeping all Wasm32 runtime checks).
+    (if darwin
+      (print "[SKIP] wasm32 opt wave 2 selftest-compiler checks: alien-compiler-selftest is Linux-only")
+      (progn
+        (print (p12-run (list (tk/resolve-selftest-compiler) "--call" "xa-obj-wasm-pp-selftest-cli")))
+        (p12-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-wasm-simd-selftest-cli" "--" simd))))
     (p12-size (p12-wasi-build cli dir "hello" hello-src)
       (if compare (p12-wasi-build baseline dir "base-hello" hello-src) nil))
     (p12-size (p12-build cli dir "hello-lib" hello-src (list "-O2"))
