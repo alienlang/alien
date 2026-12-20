@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/rt_ffi_common.aln -- Shared exact-size libc heap, POSIX uname/FD, reader callback,
 ;;; and open-opts helpers imported by native FFI test harnesses (rt_runtime_alien.aln, rt_runtime_state.aln,
-;;; rt_hot_alloc.aln, rt_metal_host*.aln) to avoid helper duplication across harnesses.
+;;; rt_hot_alloc.aln, rt_metal_host*.aln, rt_jni_test.aln) to avoid helper duplication across harnesses.
 
 (module rt_ffi_common
   (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy access-r fd-open fd-close fclose-fp
