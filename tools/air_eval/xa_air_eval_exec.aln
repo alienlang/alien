@@ -1179,6 +1179,27 @@
 (def xaire-simd-take (xs n acc)
   (if (or (<= n 0) (null xs)) (reverse acc) (xaire-simd-take (cdr xs) (- n 1) (cons (car xs) acc))))
 
+;; Lane-wise select `(v.select mask v_true v_false)`: enforces canonical all-0s or all-1s per mask lane, returning
+;; `(values t lanes)` on success or `(values nil nil)` when any lane is non-canonical.
+(def xaire-simd-select-loop ((mety str) (ms xaae-any-list) (ts xaae-any-list) (fs xaae-any-list) (acc xaae-any-list)) -> (values bool xaae-any-list)
+  (if (or (null ms) (null ts) (null fs))
+    (values t (reverse acc))
+    (let* ((el (car ms))
+           (cls
+             (cond
+               ((equal mety "f64")
+                (let ((u (xaire-uwrap el 64)))
+                  (cond ((= u 0) 0) ((= u 18446744073709551615) 1) (t -1))))
+               ((equal mety "f32")
+                (let ((u (xaire-uwrap el 32)))
+                  (cond ((= u 0) 0) ((= u 4294967295) 1) (t -1))))
+               (t
+                (let ((s (xaire-int-wrap el (xaire-type-bits mety))))
+                  (cond ((= s 0) 0) ((= s -1) 1) (t -1)))))))
+      (if (< cls 0)
+        (values nil nil)
+        (xaire-simd-select-loop mety (cdr ms) (cdr ts) (cdr fs) (cons (if (= cls 1) (car ts) (car fs)) acc))))))
+
 ;; Applies `xaire-simd-lane-fma` element-wise across three SIMD lane lists for `v.fma`.
 (def xaire-simd-map3 ((ety str) (xs xaae-any-list) (ys xaae-any-list) (zs xaae-any-list) (acc xaae-any-list)) -> xaae-any-list
   (if (or (null xs) (null ys) (null zs))
@@ -1800,6 +1821,24 @@
       (("v.umulhs" "v.shr" "v.shl" "v.sar")
        (xaire-ok* ((v (xaire-eval-v-i32-ext op args env mdata vt)))
          (xaire-finish1 st dsts v facts)))
+
+      ("v.select"
+       (if (not (= (xaire-list-len args) 3))
+         (xaire-trap "arity" "v.select expects 3 vectors")
+         (xaire-ok* ((vals (xaire-eval-ops args env mdata vt)))
+           (let ((vm (nth 0 vals)) (vt0 (nth 1 vals)) (vf0 (nth 2 vals)))
+             (if (or (not (xaire-tag-head-p vm 'xaire-vec))
+                     (not (xaire-tag-head-p vt0 'xaire-vec))
+                     (not (xaire-tag-head-p vf0 'xaire-vec))
+                     (not (equal (nth 1 vt0) (nth 1 vf0)))
+                     (not (= (xaire-type-bits (nth 1 vm)) (xaire-type-bits (nth 1 vt0))))
+                     (not (= (xaire-list-len (nth 2 vm)) (xaire-list-len (nth 2 vt0))))
+                     (not (= (xaire-list-len (nth 2 vt0)) (xaire-list-len (nth 2 vf0)))))
+               (xaire-trap "type" "v.select expects matching v_true/v_false and same-shape mask")
+               (bind (ok lanes) (xaire-simd-select-loop (nth 1 vm) (nth 2 vm) (nth 2 vt0) (nth 2 vf0) nil)
+                 (if (null ok)
+                   (xaire-trap "domain" "v.select mask lane must be canonical all-0s or all-1s")
+                   (xaire-finish1 st dsts (xaire-mk-vec (nth 1 vt0) lanes) facts))))))))
 
       ("v.fma"
        (if (< (xaire-list-len args) 3)

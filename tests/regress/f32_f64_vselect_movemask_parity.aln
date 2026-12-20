@@ -1,0 +1,534 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Cross-target regression test for general-purpose f32/f64 v.cmpgt + v.select + v.movemask auto-vectorization.
+;; Covers multi-op f32 DAGs (f32-fma, fmin/fmax, f32-rounded sqrt), conditional masked stores, cross-domain
+;; f32-mask -> i32-vec dual updates, f64 v.select/v.movemask, early-exit any-true, bitmask accumulator, NaN, and tails.
+
+;; Branchless min helper lowering to l.fmin.
+(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+
+;; Branchless max helper lowering to l.fmax.
+(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+;; Multi-op f32 slab intersection + conditional masked update via v.fma + v.cmpgt + v.select.
+(def slab-f32! ((i i64) (n i64) (ix &f32-vec) (iy &f32-vec) (iz &f32-vec)
+                (nx &f32-vec) (ny &f32-vec) (nz &f32-vec) (bt !f32-vec)
+                (x0 f64) (x1 f64) (y0 f64) (y1 f64) (z0 f64) (z1 f64)) -> !f32-vec
+  (if (fx>= i n) bt
+    (let* ((vx (f32-vec-ref ix i)) (onx (f32-vec-ref nx i))
+           (vy (f32-vec-ref iy i)) (ony (f32-vec-ref ny i))
+           (vz (f32-vec-ref iz i)) (onz (f32-vec-ref nz i))
+           (tx0 (f32-fma x0 vx onx)) (tx1 (f32-fma x1 vx onx))
+           (ty0 (f32-fma y0 vy ony)) (ty1 (f32-fma y1 vy ony))
+           (tz0 (f32-fma z0 vz onz)) (tz1 (f32-fma z1 vz onz))
+           (t0 (fmax (fmax (fmin tx0 tx1) (fmin ty0 ty1)) (fmin tz0 tz1)))
+           (te (fmin (fmin (fmax tx0 tx1) (fmax ty0 ty1)) (fmax tz0 tz1)))
+           (old (f32-vec-ref bt i))
+           (hit (and (f64> te (fmax t0 0.0)) (f64< t0 old))))
+      (slab-f32! (fx+ i 1) n ix iy iz nx ny nz (f32-vec-set bt i (if hit t0 old)) x0 x1 y0 y1 z0 z1))))
+
+;; Conditional masked store on f32-vec leaving untouched lanes bit-identical.
+(def cond-store-f32! ((i i64) (n i64) (a &f32-vec) (b &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i))
+           ((d1 !f32-vec) (if (f64> va vb) (f32-vec-set dst i va) dst)))
+      (cond-store-f32! (fx+ i 1) n a b d1))))
+
+;; Cross-domain dual update: one f32 comparison mask selects both f32-vec (t_best) and i32-vec (hit_id).
+(def dual-hit-f32-i32! ((i i64) (n i64) (t0v &f32-vec) (tev &f32-vec) (k i64)
+                        (bt !f32-vec) (hk !i32-vec)) -> (values f32-vec i32-vec)
+  (if (fx>= i n) (values bt hk)
+    (let* ((t0 (f32-vec-ref t0v i)) (te (f32-vec-ref tev i))
+           (old (f32-vec-ref bt i)) (ohk (i32-vec-ref hk i))
+           (hit (and (f64> te (fmax t0 0.0)) (f64< t0 old)))
+           ((bt1 !f32-vec) (f32-vec-set bt i (if hit t0 old)))
+           ((hk1 !i32-vec) (i32-vec-set hk i (if hit k ohk))))
+      (dual-hit-f32-i32! (fx+ i 1) n t0v tev k bt1 hk1))))
+
+;; Multi-op f32 ball intersection DAG with f32-rounded sqrt + 3-way and + dual SoA store.
+(def ball-f32! ((i i64) (n i64) (pk &f32-vec) (out !f32-vec)
+                (cx f64) (cy f64) (cz f64) (r2 f64) (kf f64)) -> !f32-vec
+  (if (fx>= i n)
+    out
+    (let* ((vx (f32-fma -1.0 (f32-vec-ref pk i) cx))
+           (vy (f32-fma -1.0 (f32-vec-ref pk (fx+ i 32)) cy))
+           (vz (f32-fma -1.0 (f32-vec-ref pk (fx+ i 64)) cz))
+           (dx (f32-vec-ref pk (fx+ i 96)))
+           (dy (f32-vec-ref pk (fx+ i 128)))
+           (dz (f32-vec-ref pk (fx+ i 160)))
+           (mid (f32-fma vx dx (f32-fma vy dy (f32-fma vz dz 0.0))))
+           (px (f32-fma dx mid (f64- 0.0 vx)))
+           (py (f32-fma dy mid (f64- 0.0 vy)))
+           (pz (f32-fma dz mid (f64- 0.0 vz)))
+           (sq (f32-fma (f64- 0.0 px) px (f32-fma (f64- 0.0 py) py (f32-fma (f64- 0.0 pz) pz r2))))
+           (half (f32-bits->f64 (f64->f32-bits (f64sqrt (fmax sq 0.0)))))
+           (t0 (f32-fma -1.0 half mid))
+           (te (f32-fma 1.0 half mid))
+           (old (f32-vec-ref out i))
+           (ohk (f32-vec-ref out (fx+ i 32)))
+           (hit
+             (and (f64> sq 8.470329472543003e-22) (f64> te 0.0) (f64< t0 old)))
+           ((o1 !f32-vec) (f32-vec-set out i (if hit t0 old))))
+      (ball-f32! (fx+ i 1) n pk (f32-vec-set o1 (fx+ i 32) (if hit kf ohk)) cx cy cz r2 kf))))
+
+;; Early-exit any-true reduction on f32-vec via v.cmpgt + v.movemask.
+(def any-gt-f32 ((i i64) (n i64) (a &f32-vec) (th f64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((f64> (f32-vec-ref a i) th) t)
+    (t (any-gt-f32 (fx+ i 1) n a th))))
+
+;; Early-exit any-true reduction on f64-vec via v.cmpgt + v.movemask.
+(def any-gt-f64 ((i i64) (n i64) (a &f64-vec) (th f64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((f64> (f64-vec-ref a i) th) t)
+    (t (any-gt-f64 (fx+ i 1) n a th))))
+
+;; Conditional masked update on f64-vec via v.cmpgt + v.select.
+(def cond-upd-f64! ((i i64) (n i64) (a &f64-vec) (b &f64-vec) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let* ((va (f64-vec-ref a i)) (vb (f64-vec-ref b i))
+           ((d1 !f64-vec) (if (f64> va vb) (f64-vec-set dst i va) dst)))
+      (cond-upd-f64! (fx+ i 1) n a b d1))))
+
+;; Bitmask accumulator + store over f32-vec via v.cmpgt + v.movemask.
+(def slab-bitmask-f32! ((i i64) (n i64) (base i64) (t0v &f32-vec) (tev &f32-vec)
+                        (out !f32-vec) (mask i64) (bt f64)) -> !f32-vec
+  (if (fx>= i n) (f32-vec-set out 24 (f64 mask))
+    (let* ((t0 (f32-vec-ref t0v i)) (te (f32-vec-ref tev i))
+           ((o1 !f32-vec) (f32-vec-set out i t0))
+           (hit (and (f64> te (fmax t0 0.0)) (f64< t0 bt)))
+           (m1 (if hit (fxor mask (fxshl 1 (fx- i base))) mask)))
+      (slab-bitmask-f32! (fx+ i 1) n base t0v tev o1 m1 bt))))
+
+;; [Neon C1 / Opus C2 / GPT H3] High-register-pressure spilled v.select across 14 live vector values (n=6 & n=37).
+(def spilled-vselect-f32! ((i i64) (n i64) (pk &f32-vec) (out !f32-vec)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((v0 (f32-vec-ref pk i)) (v1 (f32-vec-ref pk (fx+ i 64)))
+           (v2 (f32-vec-ref pk (fx+ i 128))) (v3 (f32-vec-ref pk (fx+ i 192)))
+           (v4 (f32-vec-ref pk (fx+ i 256))) (v5 (f32-vec-ref pk (fx+ i 320)))
+           (v6 (f32-vec-ref pk (fx+ i 384))) (v7 (f32-vec-ref pk (fx+ i 448)))
+           (v8 (f32-vec-ref pk (fx+ i 512))) (v9 (f32-vec-ref pk (fx+ i 576)))
+           (s0 (f32-fma v0 v1 v2)) (s1 (f32-fma v3 v4 v5)) (s2 (f32-fma v6 v7 v8))
+           (s3 (f32-fma v9 v0 v3)) (s4 (f32-fma v1 v4 v7)) (s5 (f32-fma v2 v5 v8))
+           (s6 (f32-fma s0 s1 v9)) (s7 (f32-fma s2 s3 v6))
+           (m0 (f64> s0 s1)) (m1 (f64> s2 s3)) (m2 (f64> s4 s5)) (m3 (f64> s6 s7))
+           (a0 (if m0 s0 v0)) (a1 (if m1 s1 v1)) (a2 (if m2 s2 v2)) (a3 (if m3 s3 v3))
+           (b0 (if m0 s4 v4)) (b1 (if m1 s5 v5)) (b2 (if m2 s6 v6)) (b3 (if m3 s7 v7))
+           (r0 (f32-fma a0 a1 (f32-fma a2 a3 v8)))
+           (r1 (f32-fma b0 b1 (f32-fma b2 b3 v9)))
+           ((o1 !f32-vec) (f32-vec-set out i r0)))
+      (spilled-vselect-f32! (fx+ i 1) n pk (f32-vec-set o1 (fx+ i 64) r1)))))
+
+;; [Neon C2] Stride-8 val-IV typed-vector loop must never be vectorized as unit-stride.
+(def stride8-f32! ((i i64) (n i64) (a &f32-vec) (b &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i))
+           ((d1 !f32-vec) (f32-vec-set dst i (if (f64> va vb) va vb))))
+      (stride8-f32! (fx+ i 8) n a b d1))))
+
+;; [Neon C3 / Opus C1 / GPT H2] Opus's RAW hazard best!: conditional store to bt[i] followed by read of bt1[i].
+(def raw-best-f32! ((i i64) (n i64) (t0v &f32-vec) (bt !f32-vec) (pub !f32-vec)) -> (values f32-vec f32-vec)
+  (if (fx>= i n) (values bt pub)
+    (let* ((t0 (f32-vec-ref t0v i))
+           (old (f32-vec-ref bt i))
+           ((bt1 !f32-vec) (if (f64< t0 old) (f32-vec-set bt i t0) bt))
+           (cur (f32-vec-ref bt1 i))
+           ((pub1 !f32-vec) (f32-vec-set pub i cur)))
+      (raw-best-f32! (fx+ i 1) n t0v bt1 pub1))))
+
+;; [Neon C3 / GPT H2] Unconditional RAW hazard a[i]=x; b[i]=a[i] on f32-vec.
+(def raw-uncond-f32! ((i i64) (n i64) (src &f32-vec) (a !f32-vec) (b !f32-vec)) -> (values f32-vec f32-vec)
+  (if (fx>= i n) (values a b)
+    (let* ((x (f32-vec-ref src i))
+           ((a1 !f32-vec) (f32-vec-set a i (f32-fma x 2.0 1.0)))
+           (r (f32-vec-ref a1 i))
+           ((b1 !f32-vec) (f32-vec-set b i r)))
+      (raw-uncond-f32! (fx+ i 1) n src a1 b1))))
+
+;; [Neon C3 / GPT H2] Unconditional RAW hazard a[i]=x; b[i]=a[i] on i32-vec.
+(def raw-uncond-i32! ((i i64) (n i64) (src &i32-vec) (a !i32-vec) (b !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i n) (values a b)
+    (let* ((x (i32-vec-ref src i))
+           ((a1 !i32-vec) (i32-vec-set a i (fxxor x 85)))
+           (r (i32-vec-ref a1 i))
+           ((b1 !i32-vec) (i32-vec-set b i r)))
+      (raw-uncond-i32! (fx+ i 1) n src a1 b1))))
+
+;; [Neon C4 / GPT H1] Neon's dead-oob-2!: dead non-affine OOB read must still trap at -O2.
+(def dead-oob-2! ((i i64) (n i64) (a &f32-vec) (shortb &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((_ (f32-vec-ref shortb (fx* i 2)))
+           (va (f32-vec-ref a i))
+           ((d1 !f32-vec) (f32-vec-set dst i (f32-fma va 2.0 1.0))))
+      (dead-oob-2! (fx+ i 1) n a shortb d1))))
+
+;; [Neon C4 / GPT H1] Dead unit-stride OOB read must still trap at -O2.
+(def dead-oob-unit! ((i i64) (n i64) (a &f32-vec) (shortb &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((_ (f32-vec-ref shortb i))
+           (va (f32-vec-ref a i))
+           ((d1 !f32-vec) (f32-vec-set dst i (f32-fma va 2.0 1.0))))
+      (dead-oob-unit! (fx+ i 1) n a shortb d1))))
+
+;; [Neon C5] f32-bits->f64 with unmatched fxshl 3 must never be treated as identity round-trip.
+(def bits-shl3-f32! ((i i64) (n i64) (a &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((va (f32-vec-ref a i))
+           (r (f32-bits->f64 (fxshl (f64->f32-bits va) 3))))
+      (bits-shl3-f32! (fx+ i 1) n a (f32-vec-set dst i r)))))
+
+;; [Neon C5] f32-bits->f64 with unmatched fxshr 3 must never be treated as identity round-trip.
+(def bits-shr3-f32! ((i i64) (n i64) (a &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((va (f32-vec-ref a i))
+           (r (f32-bits->f64 (fxshr (f64->f32-bits va) 3))))
+      (bits-shr3-f32! (fx+ i 1) n a (f32-vec-set dst i r)))))
+
+;; [Neon C6 / GPT H4] Narrowing i32 -> i8 -> i32 sign-extension must preserve 255 -> -1.
+(def cast-i32-i8-i32! ((i i64) (n i64) (src &i32-vec) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst
+    (let* ((x (i32-vec-ref src i))
+           (b (fxand x 255))
+           (s (if (fx>= b 128) (fx- b 256) b)))
+      (cast-i32-i8-i32! (fx+ i 1) n src (i32-vec-set dst i s)))))
+
+;; [Neon H1] Nested i32 bitwise DAG (fxor/fxxor/fxand) with masked f32->i32 v.select exercises xa-lvf-node-ety.
+(def i32-bitops! ((i i64) (n i64) (t0v &f32-vec) (a &i32-vec) (b &i32-vec) (c &i32-vec) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst
+    (let* ((t0 (f32-vec-ref t0v i))
+           (va (i32-vec-ref a i)) (vb (i32-vec-ref b i)) (vc (i32-vec-ref c i))
+           (r0 (fxor (fxxor (fxand va vb) vc) va))
+           ((d1 !i32-vec) (if (f64> t0 0.0) (i32-vec-set dst i r0) dst)))
+      (i32-bitops! (fx+ i 1) n t0v a b c d1))))
+
+;; [Neon H2] 7 chained (if (or ...)) diamonds must compile fast without exponential blowup and match -O1.
+(def diamond-chain-7! ((i i64) (n i64) (a &f32-vec) (b &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((x0 (f32-vec-ref a i)) (y0 (f32-vec-ref b i))
+           (v1 (if (or (f64> x0 0.0) (f64< y0 0.0)) (f32-fma x0 1.5 y0) (f32-fma y0 0.5 x0)))
+           (v2 (if (or (f64> v1 1.0) (f64< x0 -1.0)) (f32-fma v1 0.75 x0) (f32-fma v1 1.25 y0)))
+           (v3 (if (or (f64> v2 2.0) (f64< y0 1.0)) (f32-fma v2 0.5 y0) (f32-fma v2 1.5 x0)))
+           (v4 (if (or (f64> v3 3.0) (f64< v1 0.0)) (f32-fma v3 1.25 v1) (f32-fma v3 0.75 v2)))
+           (v5 (if (or (f64> v4 4.0) (f64< v2 0.0)) (f32-fma v4 0.5 v2) (f32-fma v4 1.0 v3)))
+           (v6 (if (or (f64> v5 5.0) (f64< v3 0.0)) (f32-fma v5 0.75 v3) (f32-fma v5 0.25 v4)))
+           (v7 (if (or (f64> v6 6.0) (f64< v4 0.0)) (f32-fma v6 1.0 v4) (f32-fma v6 0.5 v5))))
+      (diamond-chain-7! (fx+ i 1) n a b (f32-vec-set dst i v7)))))
+
+;; [Neon M3] Early-exit block returning loop-dependent index `i` must not miscompile under vectorization.
+(def early-exit-idx-f32 ((i i64) (n i64) (a &f32-vec) (th f64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((f64> (f32-vec-ref a i) th) i)
+    (t (early-exit-idx-f32 (fx+ i 1) n a th))))
+
+;; [Neon L1] Unconditional f32 copy store (sNaN quieting parity).
+(def copy-f32! ((i i64) (n i64) (src &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (copy-f32! (fx+ i 1) n src (f32-vec-set dst i (f32-vec-ref src i)))))
+
+;; [R3 Opus C1] 3-arm cond merge on f32-vec (nested phi must vectorize via v.select, never misclassified as invariant).
+(def cond3-f32! ((i i64) (n i64) (src &f32-vec) (lo &f32-vec) (hi &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((x (f32-vec-ref src i))
+           (v (cond ((f64< x 1.0) (f32-vec-ref lo i))
+                    ((f64> x 2.0) (f32-vec-ref hi i))
+                    (t x))))
+      (cond3-f32! (fx+ i 1) n src lo hi (f32-vec-set dst i v)))))
+
+;; [R3 Opus C1] 3-arm cond merge on f64-vec (nested phi must vectorize via v.select, never misclassified as invariant).
+(def cond3-f64! ((i i64) (n i64) (src &f64-vec) (lo &f64-vec) (hi &f64-vec) (dst !f64-vec)) -> !f64-vec
+  (if (fx>= i n) dst
+    (let* ((x (f64-vec-ref src i))
+           (v (cond ((f64< x 1.0) (f64-vec-ref lo i))
+                    ((f64> x 2.0) (f64-vec-ref hi i))
+                    (t x))))
+      (cond3-f64! (fx+ i 1) n src lo hi (f64-vec-set dst i v)))))
+
+;; [R3 Neon C1] Conditional store of invariant i64 k into i32-vec (LICM-hoisted l.trunc must still trap on k=3000000000).
+(def i32-cond-inv! ((i i64) (n i64) (a &f32-vec) (k i64) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst
+    (let* ((va (f32-vec-ref a i))
+           ((d1 !i32-vec) (if (f64> va 0.0) (i32-vec-set dst i k) dst)))
+      (i32-cond-inv! (fx+ i 1) n a k d1))))
+
+;; [R3 Neon C1] Select-based store of invariant i64 k into i32-vec (must trap on k=3000000000 when hit).
+(def i32-sel-inv! ((i i64) (n i64) (a &f32-vec) (k i64) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst
+    (let* ((va (f32-vec-ref a i)) (old (i32-vec-ref dst i)))
+      (i32-sel-inv! (fx+ i 1) n a k (i32-vec-set dst i (if (f64> va 0.0) k old))))))
+
+;; [R3 Opus H1/M1] Same-base overlapping store/load at distance dc=1 (< vw=4) must remain scalar and match -O1.
+(def same-off1-f32! ((i i64) (n i64) (a !f32-vec)) -> !f32-vec
+  (if (fx>= i n) a
+    (let ((v (f32-fma (f32-vec-ref a (fx+ i 1)) 2.0 1.0)))
+      (same-off1-f32! (fx+ i 1) n (f32-vec-set a i v)))))
+
+;; [R4 Opus M1] Real store-ahead RAW same-base loop a[i+1] = f(a[i]) on f32-vec (dc=1 < w128=4, must stay scalar).
+(def same-raw1-f32! ((i i64) (n i64) (a !f32-vec)) -> !f32-vec
+  (if (fx>= i n) a
+    (let ((v (f32-fma (f32-vec-ref a i) 1.5 0.25)))
+      (same-raw1-f32! (fx+ i 1) n (f32-vec-set a (fx+ i 1) v)))))
+
+;; [R4 Opus M1] Real store-ahead RAW same-base loop a[i+3] = f(a[i]) on f32-vec (dc=3 < w128=4, must stay scalar).
+(def same-raw3-f32! ((i i64) (n i64) (a !f32-vec)) -> !f32-vec
+  (if (fx>= i n) a
+    (let ((v (f32-fma (f32-vec-ref a i) 1.5 0.25)))
+      (same-raw3-f32! (fx+ i 1) n (f32-vec-set a (fx+ i 3) v)))))
+
+;; [R4 Opus M1] Store-ahead RAW same-base loop a[i+4] = f(a[i]) on f32-vec (dc=4 == w128 < w256=8, 128-bit ONLY).
+(def same-raw4-f32! ((i i64) (n i64) (a !f32-vec)) -> !f32-vec
+  (if (fx>= i n) a
+    (let ((v (f32-fma (f32-vec-ref a i) 1.5 0.25)))
+      (same-raw4-f32! (fx+ i 1) n (f32-vec-set a (fx+ i 4) v)))))
+
+;; [R4 Opus M1] Store-ahead RAW same-base loop a[i+5] = f(a[i]) on f32-vec (dc=5, w128 < 5 < w256=8, 128-bit ONLY).
+(def same-raw5-f32! ((i i64) (n i64) (a !f32-vec)) -> !f32-vec
+  (if (fx>= i n) a
+    (let ((v (f32-fma (f32-vec-ref a i) 1.5 0.25)))
+      (same-raw5-f32! (fx+ i 1) n (f32-vec-set a (fx+ i 5) v)))))
+
+;; [R4 Opus M1] Real store-ahead RAW same-base loop a[i+1] = f(a[i]) on f64-vec (dc=1 < w128=2, must stay scalar).
+(def same-raw1-f64! ((i i64) (n i64) (a !f64-vec)) -> !f64-vec
+  (if (fx>= i n) a
+    (let ((v (f64+ (f64* (f64-vec-ref a i) 1.5) 0.25)))
+      (same-raw1-f64! (fx+ i 1) n (f64-vec-set a (fx+ i 1) v)))))
+
+;; [R4 Opus M1] Store-ahead RAW same-base loop a[i+2] = f(a[i]) on f64-vec (dc=2 == w128 < w256=4, 128-bit ONLY).
+(def same-raw2-f64! ((i i64) (n i64) (a !f64-vec)) -> !f64-vec
+  (if (fx>= i n) a
+    (let ((v (f64+ (f64* (f64-vec-ref a i) 1.5) 0.25)))
+      (same-raw2-f64! (fx+ i 1) n (f64-vec-set a (fx+ i 2) v)))))
+
+;; [R4 GPT H1] 32-bit signed shift round-trip on 0x10000000 (268435456) must sign-extend to -268435456.
+(def i32-shl-sar3-268m! ((i i64) (n i64) (cv &f32-vec) (src &i32-vec) (dst !i32-vec)) -> !i32-vec
+  (if (fx>= i n) dst
+    (let* ((x (i32-vec-ref src i))
+           (s32 (fx- (fxand (fx+ (fxand (fxshl x 3) 4294967295) 2147483648) 4294967295) 2147483648))
+           (y (fxshr s32 3))
+           ((d1 !i32-vec) (if (f64> (f32-vec-ref cv i) 0.0) (i32-vec-set dst i y) dst)))
+      (i32-shl-sar3-268m! (fx+ i 1) n cv src d1))))
+
+;; [R3 Neon H2] Unwrapped l.cvt.f64.f32 invariant from f32-bits->f64 must quiet sNaN (0x7f800001 -> 0x7fc00001).
+;; Note: f32-vec-ref widens f32->f64 (quieting on load) and bytes-from-tvec is compiled-only (not in alien-eval),
+;; so raw stored bytes (0x7fc00001 vs 0x7f800001) and structural v.select + D2 l.cvt.f32.f64 emission are verified
+;; directly in xa-air-opt-selftest (xa-air-opt-lvf-r4-ok-p) and air-m4b-jit-selftest (sec-2g-lvf-snan-raw-bytes).
+(def inv-snan-sel! ((i i64) (n i64) (src &f32-vec) (bits i64) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let ((x (f32-vec-ref src i)) (k (f32-bits->f64 bits)))
+      (inv-snan-sel! (fx+ i 1) n src bits (f32-vec-set dst i (if (f64> x 0.0) k x))))))
+
+;; [R3 GPT H1 / Neon M1] Loads at v[i+k], v[i+(k>>3)], and v[i+(k<<3)] on same vector must never collide in 'ld CSE cache.
+(def ld-cse-tag-f32! ((i i64) (n i64) (k i64) (v &f32-vec) (dst !f32-vec)) -> !f32-vec
+  (if (fx>= i n) dst
+    (let* ((a (f32-vec-ref v (fx+ i k)))
+           (b (f32-vec-ref v (fx+ i (fxshr k 3))))
+           (c (f32-vec-ref v (fx+ i (fxshl k 3))))
+           (s (f32-fma a 1.0 (f32-fma b 1.0 c))))
+      (ld-cse-tag-f32! (fx+ i 1) n k v (f32-vec-set dst i s)))))
+
+;; [R3 GPT H2 / Neon M4] i64-vec (sar (shl x 3) 3) on 2^60 must sign-extend to -2^60 (never strip shl3/sar3 on i64).
+(def i64-shl-sar3! ((i i64) (n i64) (cv &f64-vec) (src &i64-vec) (dst !i64-vec)) -> !i64-vec
+  (if (fx>= i n) dst
+    (let* ((x (i64-vec-ref src i))
+           (y (u64->i64 (u64-sar (u64-shl (u64 x) (u64 3)) (u64 3))))
+           ((d1 !i64-vec) (if (f64> (f64-vec-ref cv i) 0.0) (i64-vec-set dst i y) dst)))
+      (i64-shl-sar3! (fx+ i 1) n cv src d1))))
+
+;; [R3 GPT H3 / Neon M2] 6-arm case early-exit loop returning loop-varying i in a switch arm must reject cleanly.
+(def find-first-case ((i i64) (n i64) (a &f32-vec) (mode i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((f64> (f32-vec-ref a i) 0.0)
+     (case mode (0 10) (1 20) (2 30) (3 40) (4 50) (5 i) (else 99)))
+    (t (find-first-case (fx+ i 1) n a mode))))
+
+;; Fill i32-vec [i..n) with base + k * step.
+(def- fill-i32 ((v !i32-vec) (i i64) (n i64) (base i64) (step i64)) -> !i32-vec
+  (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx+ base (fx* i step))) (fx+ i 1) n base step)))
+
+;; Fill f32-vec [i..n) with base + k * step.
+(def- fill-f32 ((v !f32-vec) (i i64) (n i64) (base f64) (step f64)) -> !f32-vec
+  (if (fx>= i n) v (fill-f32 (f32-vec-set v i (f64+ base (f64* (f64 i) step))) (fx+ i 1) n base step)))
+
+;; Fill f64-vec [i..n) with base + k * step.
+(def- fill-f64 ((v !f64-vec) (i i64) (n i64) (base f64) (step f64)) -> !f64-vec
+  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64+ base (f64* (f64 i) step))) (fx+ i 1) n base step)))
+
+;; Checksum f32-vec bits as deterministic integer hash.
+(def- hash-f32 ((v &f32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (f64->f32-bits (f32-vec-ref v i))))
+      (hash-f32 v (fx+ i 1) n (fxand (fx+ (fx* acc 131) b) 1152921504606846975)))))
+
+;; Checksum i32-vec elements as deterministic integer hash.
+(def- hash-i32 ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (hash-i32 v (fx+ i 1) n (fxand (fx+ (fx* acc 131) (fx+ (i32-vec-ref v i) 1000)) 1152921504606846975))))
+
+;; Checksum f64-vec rounded integer tenths for portable verification.
+(def- sum-f64-10 ((v &f64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (sum-f64-10 v (fx+ i 1) n (fx+ acc (f64->int (f64* 10.0 (f64-vec-ref v i)))))))
+
+;; Execute all Round-3 sealed regression checks and format their deterministic summary suffix.
+(def- run-r3-checks () -> str (!try)
+  (let* ((n 19)
+         (qnan (f32-bits->f64 2143289344))
+         ;; [Opus C1] 3-arm cond on f32-vec and f64-vec (with <1, [1,2], >2, and qNaN)
+         ((sf0 !f32-vec) (fill-f32 (f32-vec-make 32 0.0) 0 n -0.5 0.25))
+         (sf1 (f32-vec-set sf0 6 qnan))
+         (c3f (cond3-f32! 0 n sf1 (fill-f32 (f32-vec-make 32 0.0) 0 n -5.0 0.25)
+                (fill-f32 (f32-vec-make 32 0.0) 0 n 9.0 0.5) (f32-vec-make 32 0.0)))
+         (sd0 (fill-f64 (f64-vec-make 16 0.0) 0 13 -0.5 0.35))
+         (c3d (cond3-f64! 0 13 sd0 (fill-f64 (f64-vec-make 16 0.0) 0 13 -5.0 0.2)
+                (fill-f64 (f64-vec-make 16 0.0) 0 13 9.0 0.4) (f64-vec-make 16 0.0)))
+         ;; [Neon C1 / R4 Opus M1] i32-cond-inv! and i32-sel-inv! mandatory rt_err_i32_rng traps
+         ;; Tested at n=19 (odd tail) AND n=16 / n=8 (exact vector multiples, ZERO scalar tail).
+         (posv (f32-vec-make 32 1.0))
+         (negv (f32-vec-make 32 -1.0))
+         (ic-ok (i32-cond-inv! 0 n posv -2147483648 (i32-vec-make 32 7)))
+         (ic-tr (let ((r (xa-try (lambda () (i32-cond-inv! 0 n posv 3000000000 (i32-vec-make 32 7))))))
+                  (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "i32 element out of range" 0) 0)) 1 0)))
+         (ic-nt (let ((r (xa-try (lambda () (i32-cond-inv! 0 n negv 3000000000 (i32-vec-make 32 7))))))
+                  (if (and (vecp r) (eq (vec-ref r 0) 'ok)) (i32-vec-ref (vec-ref r 1) 0) -999)))
+         (ic-ok16 (i32-cond-inv! 0 16 posv -2147483648 (i32-vec-make 16 7)))
+         (ic-tr16 (let ((r (xa-try (lambda () (i32-cond-inv! 0 16 posv 3000000000 (i32-vec-make 16 7))))))
+                    (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "i32 element out of range" 0) 0)) 1 0)))
+         (ic-nt16 (let ((r (xa-try (lambda () (i32-cond-inv! 0 16 negv 3000000000 (i32-vec-make 16 7))))))
+                    (if (and (vecp r) (eq (vec-ref r 0) 'ok)) (i32-vec-ref (vec-ref r 1) 0) -999)))
+         (ic-ok8 (i32-cond-inv! 0 8 posv -2147483648 (i32-vec-make 8 7)))
+         (ic-tr8 (let ((r (xa-try (lambda () (i32-cond-inv! 0 8 posv 3000000000 (i32-vec-make 8 7))))))
+                   (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "i32 element out of range" 0) 0)) 1 0)))
+         (ic-nt8 (let ((r (xa-try (lambda () (i32-cond-inv! 0 8 negv 3000000000 (i32-vec-make 8 7))))))
+                   (if (and (vecp r) (eq (vec-ref r 0) 'ok)) (i32-vec-ref (vec-ref r 1) 0) -999)))
+         (is-ok (i32-sel-inv! 0 n posv -2147483648 (i32-vec-make 32 7)))
+         (is-tr (let ((r (xa-try (lambda () (i32-sel-inv! 0 n posv 3000000000 (i32-vec-make 32 7))))))
+                  (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "i32 element out of range" 0) 0)) 1 0)))
+         (is-ok16 (i32-sel-inv! 0 16 posv -2147483648 (i32-vec-make 16 7)))
+         (is-tr16 (let ((r (xa-try (lambda () (i32-sel-inv! 0 16 posv 3000000000 (i32-vec-make 16 7))))))
+                    (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "i32 element out of range" 0) 0)) 1 0)))
+         (is-ok8 (i32-sel-inv! 0 8 posv -2147483648 (i32-vec-make 8 7)))
+         (is-tr8 (let ((r (xa-try (lambda () (i32-sel-inv! 0 8 posv 3000000000 (i32-vec-make 8 7))))))
+                   (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "i32 element out of range" 0) 0)) 1 0)))
+         ;; [Opus H1/M1] ball-f32! at n=64 (dc=32 >= vw=8), same-off1-f32!, and real store-ahead RAW loops
+         ((pk0 !f32-vec) (f32-vec-make 256 0.0))
+         ((pk1 !f32-vec) (fill-f32 pk0 0 64 -2.0 0.05))
+         ((pk2 !f32-vec) (fill-f32 pk1 96 160 1.0 0.0))
+         (bl64 (ball-f32! 0 64 pk2 (f32-vec-make 128 50.0) 4.0 0.5 0.0 2.25 13.0))
+         (so1 (same-off1-f32! 0 18 (fill-f32 (f32-vec-make 20 0.0) 0 20 0.5 0.25)))
+         (sr1f (same-raw1-f32! 0 16 (fill-f32 (f32-vec-make 24 0.0) 0 24 0.5 0.25)))
+         (sr3f (same-raw3-f32! 0 16 (fill-f32 (f32-vec-make 24 0.0) 0 24 0.5 0.25)))
+         (sr4f (same-raw4-f32! 0 16 (fill-f32 (f32-vec-make 24 0.0) 0 24 0.5 0.25)))
+         (sr5f (same-raw5-f32! 0 16 (fill-f32 (f32-vec-make 24 0.0) 0 24 0.5 0.25)))
+         (sr1d (same-raw1-f64! 0 16 (fill-f64 (f64-vec-make 24 0.0) 0 24 0.5 0.25)))
+         (sr2d (same-raw2-f64! 0 16 (fill-f64 (f64-vec-make 24 0.0) 0 24 0.5 0.25)))
+         ;; [R4 GPT H1] 32-bit shift round-trip on 0x10000000 (268435456 -> -268435456)
+         (i32s (i32-shl-sar3-268m! 0 16 posv (i32-vec-make 16 268435456) (i32-vec-make 16 0)))
+         ;; [Neon H2] inv-snan-sel! sNaN quieting (0x7f800001 -> 0x7fc00001)
+         (sn (inv-snan-sel! 0 n sf1 2139095041 (f32-vec-make 32 0.0)))
+         ;; [GPT H1 / Neon M1] ld-cse-tag-f32! (i+k, i+(k>>3), i+(k<<3) on same vec)
+         ((lv0 !f32-vec) (fill-f32 (f32-vec-make 96 0.0) 0 96 1.0 0.5))
+         (lc (ld-cse-tag-f32! 0 16 8 lv0 (f32-vec-make 32 0.0)))
+         ;; [GPT H2 / Neon M4] i64-shl-sar3! (2^60 -> -2^60)
+         (o64 (i64-shl-sar3! 0 16 (f64-vec-make 16 1.0) (i64-vec-make 16 1152921504606846976) (i64-vec-make 16 0)))
+         ;; [GPT H3 / Neon M2] 6-arm case early-exit loop
+         (fcv (f32-vec-set (f32-vec-make 24 -1.0) 11 2.0))
+         (fc5 (find-first-case 0 n fcv 5))
+         (fc2 (find-first-case 0 n fcv 2)))
+    (cat " c3f=" (str (hash-f32 c3f 0 n 0))
+         " c3d=" (str (sum-f64-10 c3d 0 13 0))
+         " i32c=" (str (i32-vec-ref ic-ok 0)) "," (str ic-tr) "," (str ic-nt) "," (str (i32-vec-ref is-ok 0)) "," (str is-tr)
+         " i32w=" (str (i32-vec-ref ic-ok16 15)) "," (str ic-tr16) "," (str ic-nt16) "," (str (i32-vec-ref is-ok16 15)) "," (str is-tr16)
+         "," (str (i32-vec-ref ic-ok8 7)) "," (str ic-tr8) "," (str ic-nt8) "," (str (i32-vec-ref is-ok8 7)) "," (str is-tr8)
+         " bl64=" (str (hash-f32 bl64 0 64 0)) "," (str (hash-f32 bl64 32 96 0))
+         " so1=" (str (hash-f32 so1 0 18 0))
+         " sraw=" (str (hash-f32 sr1f 0 17 0)) "," (str (hash-f32 sr3f 0 19 0)) "," (str (hash-f32 sr4f 0 20 0)) "," (str (hash-f32 sr5f 0 21 0))
+         "," (str (sum-f64-10 sr1d 0 17 0)) "," (str (sum-f64-10 sr2d 0 18 0))
+         " i32sh=" (str (i32-vec-ref i32s 0)) "," (str (i32-vec-ref i32s 15))
+         " sn=" (str (hash-f32 sn 0 n 0)) "," (str (f64->f32-bits (f32-vec-ref sn 8)))
+         " lc=" (str (hash-f32 lc 0 16 0))
+         " i64s=" (str (i64-vec-ref o64 0)) "," (str (i64-vec-ref o64 15))
+         " fc=" (str fc5) "," (str fc2))))
+
+;; Entry point verifying all kernels including NaN, odd/tail lengths, and every Round-2 sealed bug regression.
+(def main () -> str (!try)
+  (let* ((n 19)
+         (qnan (f32-bits->f64 2143289344))
+         (v1 (f32-vec-make 32 1.0))
+         (v0 (f32-vec-make 32 0.0))
+         ((nx0 !f32-vec) (fill-f32 (f32-vec-make 32 0.0) 0 n -0.5 0.25))
+         (nx (f32-vec-set nx0 5 qnan))
+         (sb (slab-f32! 0 n v1 v1 v1 nx v0 v0 (f32-vec-make 32 10.0) 2.0 4.0 2.0 4.0 2.0 4.0))
+         ((ca0 !f32-vec) (fill-f32 (f32-vec-make 32 0.0) 0 n -3.0 0.5))
+         (ca (f32-vec-set ca0 7 qnan))
+         (cs (cond-store-f32! 0 n ca v0 (f32-vec-make 32 9.0)))
+         ((t0v0 !f32-vec) (fill-f32 (f32-vec-make 32 0.0) 0 n -1.0 0.5))
+         (t0v (f32-vec-set t0v0 4 qnan))
+         (tev (fill-f32 (f32-vec-make 32 0.0) 0 n 2.0 0.25))
+         ;; Ball SoA packet (32-stride: ox=0, oy=32, oz=64, dx=96, dy=128, dz=160)
+         ((pk0 !f32-vec) (f32-vec-make 192 0.0))
+         ((pk1 !f32-vec) (fill-f32 pk0 0 n -2.0 0.25))
+         ((pk2 !f32-vec) (fill-f32 pk1 96 (fx+ 96 n) 1.0 0.0))
+         (bl (ball-f32! 0 n pk2 (f32-vec-make 64 50.0) 4.0 0.5 0.0 2.25 13.0))
+         ;; f32 any-true across 0, 3, 4, 7, 8, 13, 18 and NaN-only miss
+         ((agv0 !f32-vec) (f32-vec-make 24 0.0))
+         ((agv1 !f32-vec) (f32-vec-set agv0 5 qnan))
+         (ag-miss (any-gt-f32 0 n agv1 0.0))
+         (ag-h0 (any-gt-f32 0 n (f32-vec-set (f32-vec-make 24 0.0) 0 1.0) 0.5))
+         (ag-h7 (any-gt-f32 0 n (f32-vec-set (f32-vec-make 24 0.0) 7 1.0) 0.5))
+         (ag-h18 (any-gt-f32 0 n (f32-vec-set (f32-vec-make 24 0.0) 18 1.0) 0.5))
+         ;; f64 cond-upd + any-gt
+         (fa (fill-f64 (f64-vec-make 16 0.0) 0 13 -2.0 0.5))
+         (fb (f64-vec-make 16 0.0))
+         (fc (cond-upd-f64! 0 13 fa fb (f64-vec-make 16 7.0)))
+         (fag1 (any-gt-f64 0 13 fa 3.5))
+         (fag0 (any-gt-f64 0 13 fa 9.0))
+         ;; Bitmask accumulator (n=19 from base=0 and slice [4..12) from base=4)
+         (bm1 (slab-bitmask-f32! 0 n 0 t0v tev (f32-vec-make 32 0.0) 0 5.0))
+         (bm2 (slab-bitmask-f32! 4 12 4 t0v tev (f32-vec-make 32 0.0) 0 5.0))
+         ;; Round-2 regressions: spilled v.select (n=6 & n=37), stride-8, RAW hazards, dead OOB, bits shift, i8 cast, i32 bitops, 7 diamonds, early-exit idx, copy
+         (spk (fill-f32 (f32-vec-make 640 0.0) 0 640 -2.0 0.0625))
+         (sp6 (spilled-vselect-f32! 0 6 spk (f32-vec-make 128 0.0)))
+         (sp37 (spilled-vselect-f32! 0 37 spk (f32-vec-make 128 0.0)))
+         (st8 (stride8-f32! 0 64 (fill-f32 (f32-vec-make 64 0.0) 0 64 1.0 0.5)
+                (fill-f32 (f32-vec-make 64 0.0) 0 64 10.0 -0.25) (f32-vec-make 64 7.0)))
+         (oob2 (let ((r (xa-try (lambda () (dead-oob-2! 0 16 v1 (f32-vec-make 10 0.0) (f32-vec-make 16 0.0))))))
+                 (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "Index out of bounds" 0) 0)) 1 0)))
+         (oobu (let ((r (xa-try (lambda () (dead-oob-unit! 0 16 v1 (f32-vec-make 10 0.0) (f32-vec-make 16 0.0))))))
+                 (if (and (vecp r) (eq (vec-ref r 0) 'err) (fx>= (string-find (vec-ref r 1) "Index out of bounds" 0) 0)) 1 0)))
+         (bshl (bits-shl3-f32! 0 16 (fill-f32 (f32-vec-make 16 0.0) 0 16 1.0 0.25) (f32-vec-make 16 0.0)))
+         (bshr (bits-shr3-f32! 0 16 (fill-f32 (f32-vec-make 16 0.0) 0 16 1.0 0.25) (f32-vec-make 16 0.0)))
+         ((ci0 !i32-vec) (fill-i32 (i32-vec-make 16 0) 0 16 250 1))
+         (ci1 (cast-i32-i8-i32! 0 16 (i32-vec-set ci0 0 255) (i32-vec-make 16 0)))
+         (ia (fill-i32 (i32-vec-make 19 0) 0 19 100 17))
+         (ib (fill-i32 (i32-vec-make 19 0) 0 19 255 -9))
+         (ic (fill-i32 (i32-vec-make 19 0) 0 19 42 31))
+         (ibo (i32-bitops! 0 19 t0v ia ib ic (i32-vec-make 19 7)))
+         (ibo2 (i32-bitops! 0 15 t0v ia ib ic (i32-vec-make 19 7)))
+         (dc7 (diamond-chain-7! 0 19 t0v tev (f32-vec-make 19 0.0)))
+         (eidx (early-exit-idx-f32 0 n (f32-vec-set (f32-vec-make 24 0.0) 11 2.0) 0.5))
+         (cp1 (copy-f32! 0 n ca (f32-vec-make 32 0.0))))
+    (bind (dbt dhk) (dual-hit-f32-i32! 0 n t0v tev 42 (f32-vec-make 32 4.5) (i32-vec-make 32 -1))
+      (bind (rbt rpub) (raw-best-f32! 0 n t0v (f32-vec-make 32 2.5) (f32-vec-make 32 0.0))
+        (bind (ruf1 ruf2) (raw-uncond-f32! 0 n tev (f32-vec-make 32 9.0) (f32-vec-make 32 0.0))
+          (bind (rui1 rui2) (raw-uncond-i32! 0 19 ia (i32-vec-make 19 7) (i32-vec-make 19 0))
+            (cat "sb=" (str (hash-f32 sb 0 n 0))
+                 " cs=" (str (hash-f32 cs 0 n 0))
+                 " dual=" (str (hash-f32 dbt 0 n 0)) "," (str (hash-i32 dhk 0 n 0))
+                 " ball=" (str (hash-f32 bl 0 n 0)) "," (str (hash-f32 bl 32 (fx+ 32 n) 0))
+                 " ag=" (if ag-miss "1" "0") (if ag-h0 "1" "0") (if ag-h7 "1" "0") (if ag-h18 "1" "0")
+                 " f64=" (str (sum-f64-10 fc 0 13 0)) "," (if fag1 "1" "0") (if fag0 "1" "0")
+                 " bm=" (str (f64->int (f32-vec-ref bm1 24))) "," (str (f64->int (f32-vec-ref bm2 24)))
+                 " sp6=" (str (hash-f32 sp6 0 6 0)) "," (str (hash-f32 sp6 64 70 0))
+                 " sp37=" (str (hash-f32 sp37 0 37 0)) "," (str (hash-f32 sp37 64 101 0))
+                 " st8=" (str (hash-f32 st8 0 64 0))
+                 " raw=" (str (hash-f32 rbt 0 n 0)) "," (str (hash-f32 rpub 0 n 0)) "," (str (hash-f32 ruf1 0 n 0)) "," (str (hash-f32 ruf2 0 n 0)) "," (str (hash-i32 rui1 0 19 0)) "," (str (hash-i32 rui2 0 19 0))
+                 " oob=" (str oob2) "," (str oobu)
+                 " sh=" (str (hash-f32 bshl 0 16 0)) "," (str (hash-f32 bshr 0 16 0))
+                 " i8=" (str (i32-vec-ref ci1 0)) "," (str (hash-i32 ci1 0 16 0))
+                 " ibo=" (str (hash-i32 ibo 0 19 0)) "," (str (hash-i32 ibo2 0 15 0))
+                 " dc7=" (str (hash-f32 dc7 0 19 0))
+                 " eidx=" (str eidx)
+                 " cp=" (str (hash-f32 cp1 0 n 0))
+                 (run-r3-checks))))))))

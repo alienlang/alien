@@ -330,8 +330,10 @@
                                   (xa-be-x64-emit (list 14 7 5 eff-off))
                                   (xa-be-x64-emit (list 9 rt-name))
                                   (xa-be-x64-emit (list 1 11 0))
+                                  (xa-be-x64-emit (list 163 0 0))
                                   (xa-be-x64-emit-csp-restores-in nil saves fr)
-                                  (xa-be-x64-fpx-emit-vload-r11 dl-xloc tb fr))))
+                                  (xa-be-x64-fpx-emit-vload-r11 dl-xloc tb fr)
+                                  (xa-be-x64-emit (list 163 11 11)))))
                       (cons (fx- (fx+ ci 3) i) st3))))))))))))
 
 ;; Fuse `call.rt <vec-scratch> -> q; l.i64.to.ptr q -> qp; v.load vty qp 0 -> dst` so the returned frame buffer address
@@ -377,8 +379,10 @@
                           (xa-be-x64-emit-fixed-args-setup (cdr a0) nil valtbl loc-map vmap fr data-map)
                           (xa-be-x64-emit (list 9 rt-name))
                           (xa-be-x64-emit (list 1 11 0))
+                          (xa-be-x64-emit (list 163 0 0))
                           (xa-be-x64-emit-csp-restores-in nil saves fr)
-                          (xa-be-x64-fpx-emit-vload-r11 d2-xloc tb fr))))
+                          (xa-be-x64-fpx-emit-vload-r11 d2-xloc tb fr)
+                          (xa-be-x64-emit (list 163 11 11)))))
               (cons 3 st1))))))))
 
 ;; Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.

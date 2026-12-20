@@ -94,8 +94,11 @@
     ((107 122 128) (fx+ 4 (xa-mem-tail-len (nth 1 ins) (nth 2 ins))))
     ((291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351 352 353 354 355 356 357 358 359 360 361 366 367 368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383) (xa-evex-zmm-size ins))
     ((108 109 110 113 123 124 125 129 130 131 132 133 161 162) 5)
-    ((112 253 254 255 257 258 264 270 274 275 276 278) 6)
-    (265 7)
+    ((112 253 254 255 257 258 264 270 274 275 276 278 394 395 401 402 403 404) 6)
+    (393 (if (fx< (nth 3 ins) 8) 5 6))
+    ((265 398 399 400) 7)
+    (396 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
+    (397 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (120 (fx+ 2 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
     (140 (if (fx>= (nth 2 ins) 4) 4 3))
     (141 (if (fx>= (nth 1 ins) 4) 4 3))
@@ -389,16 +392,17 @@
     (cond ((fx< op 80) (xa-enc-inst-raw-low ins vaddr lbls acc))
           ((fx< op 130) (xa-enc-inst-raw-mid ins vaddr lbls acc))
           ((or (and (fx>= op 291) (fx<= op 318)) (and (fx>= op 321) (fx<= op 361)) (and (fx>= op 366) (fx<= op 383))) (xa-enc-evex-zmm-raw op ins acc))
-          ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278)) (fx= op 387)) (xa-enc-avx2-int-raw op ins acc))
+          ((or (and (fx>= op 249) (fx<= op 260)) (fx= op 264) (fx= op 265) (and (fx>= op 268) (fx<= op 278)) (fx= op 387) (and (fx>= op 393) (fx<= op 404))) (xa-enc-avx2-int-raw op ins acc))
           (t (xa-enc-inst-raw-high ins vaddr lbls acc)))))
 ;; Validate a 1-bit AVX2 128-bit lane selector immediate (0 or 1).
 (def- xa-chk-u1 (n what)
   (if (and (numberp n) (not (f64p n)) (or (fx= n 0) (fx= n 1)))
     n
     (error (cat "Invalid 0..1 lane immediate in " what ": " (str n)))))
-;; Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278.
+;; Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ, VEX.128 vmovq, and SSE/AVX-512 cmp/blend/movemask opcodes.
 (def xa-enc-avx2-int-raw (op ins acc)
-  (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int")) (s (xa-chk-reg16 (nth 2 ins) "avx2-int")))
+  (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int"))
+        (s (if (and (fx>= op 401) (fx<= op 404)) 0 (xa-chk-reg16 (nth 2 ins) "avx2-int"))))
     (case op
       ((249 250 251 252 268 269 273)
        (xa-enc-vex-yyy-pp-raw 1 1 0
@@ -435,10 +439,35 @@
       (387 (xa-enc-vex-yyy-pp-raw 2 1 0 0 d s (xa-chk-reg16 (nth 3 ins) "vpshufb") acc))
       (278 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpblendvb")) (m (xa-chk-reg16 (nth 4 ins) "vpblendvb")))
              (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) 76 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (fxshl m 4)) acc)))
+      (393 (let* ((s2 (xa-chk-reg16 (nth 3 ins) "vcmpps")) (ib (nth 4 ins)))
+             (cond
+               ((not (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31)))
+                (error (cat "vcmpps: predicate imm8 out of range 0..31: " (str ib))))
+               ((fx< s2 8)
+                (cons (xa-pk5 197 (fxor (fxshl (fx- 1 (xa-reg-hi d)) 7) (fxor (fxshl (fx- 15 s) 3) 4)) 194
+                        (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc))
+               (t (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 1) (xa-vex-b2-pp 0 s 1 0) 194
+                          (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) ib) acc)))))
+      ((394 395) (let ((s2 (xa-chk-reg16 (nth 3 ins) "vblendvp")) (m (xa-chk-reg16 (nth 4 ins) "vblendvp")))
+                   (cons (xa-pk6 196 (xa-vex-b1 (xa-reg-hi d) (xa-reg-hi s2) 3) (xa-vex-b2-pp 0 s 1 1) (if (fx= op 394) 74 75)
+                           (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2)) (fxshl m 4)) acc)))
+      (396 (let ((dh (xa-reg-hi d)) (sh (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+             (if (or (fx= dh 1) (fx= sh 1)) (cons (xa-pk4 (xa-rex 0 dh 0 sh) 15 80 mrm) acc) (cons (xa-pk3 15 80 mrm) acc))))
+      (397 (let ((dh (xa-reg-hi d)) (sh (xa-reg-hi s)) (mrm (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s))))
+             (if (or (fx= dh 1) (fx= sh 1)) (cons (xa-pk5 102 (xa-rex 0 dh 0 sh) 15 80 mrm) acc) (cons (xa-pk4 102 15 80 mrm) acc))))
+      (398 (let ((s2 (xa-chk-reg16 (nth 3 ins) "vpternlogd")) (ib (xa-chk-u8 (nth 4 ins) "vpternlogd")))
+             (cons (xa-pk1 ib) (cons (xa-pk6 98 (xa-evex-p0 3 d 0 s2) (fxor 5 (fxshl (fx- 15 s) 3)) 72 37 (xa-modrm 3 (xa-reg-lo d) (xa-reg-lo s2))) acc))))
+      ((399 400) (let ((ib (nth 3 ins)))
+                   (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+                     (cons (xa-pk1 ib) (cons (xa-pk6 98 (xa-evex-p0 1 1 0 s) (fxor (if (fx= op 399) 4 133) (fxshl (fx- 15 d) 3)) 72 194 (xa-modrm 3 1 (xa-reg-lo s))) acc))
+                     (error (cat "vcmp512: predicate imm8 out of range 0..31: " (str ib))))))
+      ((401 402) (cons (xa-pk6 98 (xa-evex-p0 2 d 0 1) (if (fx= op 401) 126 254) 72 56 (xa-modrm 3 (xa-reg-lo d) 1)) acc))
+      ((403 404) (cons (xa-pk6 98 (xa-evex-p0 2 1 0 d) (if (fx= op 403) 126 254) 72 57 (xa-modrm 3 1 (xa-reg-lo d))) acc))
       (else (xa-x64-mir-unknown-err op)))))
-;; Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278 in Intel-syntax GAS.
+;; Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ, VEX.128 vmovq, and SSE/AVX-512 cmp/blend/movemask opcodes in GAS.
 (def xa-gas-avx2-int (op ins)
-  (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int")) (s (xa-chk-reg16 (nth 2 ins) "avx2-int")))
+  (let ((d (xa-chk-reg16 (nth 1 ins) "avx2-int"))
+        (s (if (and (fx>= op 401) (fx<= op 404)) 0 (xa-chk-reg16 (nth 2 ins) "avx2-int"))))
     (case op
       ((249 250 251 252 264 268 269 273 277 387)
        (xa-gas-yyy (case op (249 "  vpsubq ") (250 "  vpand ") (251 "  vpmuludq ") (264 "  vpmullq ")
@@ -463,6 +492,21 @@
              (xa-cat5 ", " (xa-ymm-name (xa-chk-reg16 (nth 3 ins) "vpblendd")) ", " (str (xa-chk-u8 (nth 4 ins) "vpblendd")) "\n")))
       (278 (xa-cat5 "  vpblendvb " (xa-ymm-name d) ", " (xa-ymm-name s)
              (xa-cat5 ", " (xa-ymm-name (xa-chk-reg16 (nth 3 ins) "vpblendvb")) ", " (xa-ymm-name (xa-chk-reg16 (nth 4 ins) "vpblendvb")) "\n")))
+      (393 (let ((ib (nth 4 ins)))
+             (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+               (xa-cat5 "  vcmpps " (xa-ymm-name d) ", " (xa-ymm-name s) (xa-cat5 ", " (xa-ymm-name (xa-chk-reg16 (nth 3 ins) "vcmpps")) ", " (str ib) "\n"))
+               (error (cat "vcmpps: predicate imm8 out of range 0..31: " (str ib))))))
+      ((394 395) (xa-cat5 (if (fx= op 394) "  vblendvps " "  vblendvpd ") (xa-ymm-name d) ", " (xa-ymm-name s)
+                   (xa-cat5 ", " (xa-ymm-name (xa-chk-reg16 (nth 3 ins) "vblendvp")) ", " (xa-ymm-name (xa-chk-reg16 (nth 4 ins) "vblendvp")) "\n")))
+      ((396 397) (xa-cat5 (if (fx= op 396) "  movmskps " "  movmskpd ") (xa-reg32-name d) ", " (xa-xmm-name s) "\n"))
+      (398 (xa-cat5 "  vpternlogd " (xa-zmm-name d) ", " (xa-zmm-name s)
+             (xa-cat5 ", " (xa-zmm-name (xa-chk-reg16 (nth 3 ins) "vpternlogd")) ", " (str (xa-chk-u8 (nth 4 ins) "vpternlogd")) "\n")))
+      ((399 400) (let ((ib (nth 3 ins)))
+                   (if (and (numberp ib) (not (f64p ib)) (fx>= ib 0) (fx<= ib 31))
+                     (xa-cat5 (if (fx= op 399) "  vcmpps k1, " "  vcmppd k1, ") (xa-zmm-name d) ", " (xa-cat3 (xa-zmm-name s) ", " (str ib)) "\n")
+                     (error (cat "vcmp512: predicate imm8 out of range 0..31: " (str ib))))))
+      ((401 402) (xa-cat3 (if (fx= op 401) "  vpmovm2d " "  vpmovm2q ") (xa-zmm-name d) ", k1\n"))
+      ((403 404) (xa-cat3 (if (fx= op 403) "  vpmovd2m k1, " "  vpmovq2m k1, ") (xa-zmm-name d) "\n"))
       (else (xa-x64-mir-unknown-err op)))))
 ;; Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
 (def- xa-enc-gsbase-raw (ext r acc)
@@ -2558,7 +2602,7 @@
     (case op
       ((19) nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187 245 246 247 52 56 57 58 61 62 63 64 65 66 238 67 69
-        70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288 384 385 386 391 392)
+        70 77 78 189 80 84 93 120 132 135 137 138 207 139 141 143 145 148 163 183 260 261 266 271 272 279 280 281 282 283 284 285 286 287 288 384 385 386 391 392 396 397)
        (let ((d (nth 1 ins))) (not (or (equal d 4) (equal d 5)))))
       ((76) (let ((d (nth 2 ins))) (not (or (equal d 4) (equal d 5)))))
       (else t))))

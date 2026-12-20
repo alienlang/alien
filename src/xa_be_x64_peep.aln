@@ -1237,7 +1237,7 @@
      (xa-be-x64-peep-arm-11-12 ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (143
      (xa-be-x64-peep-arm-143 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
-    ((16 38 40 42 44 187 245 246 247 56 70 80 84 93 120 132 135 141 261 271 272)
+    ((16 38 40 42 44 187 245 246 247 56 70 80 84 93 120 132 135 141 261 271 272 396 397)
      (let* ((d (cadr ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
             (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))

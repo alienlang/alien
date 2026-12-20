@@ -2729,6 +2729,43 @@
     (xaire-st-check "75.bitcast_snan_vs_f32_round_quiet" m75 "xa_main" nil 500 nil 'done
       "(values 2139095041 2143289345 2143289345)" acc)))
 
+;; Wave-4B v.select canonical all-0s/all-1s lane-mask contract (positive blend + non-canonical 0x80000000 trap).
+(def xaire-tests-31-vselect ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let* ((m-ok "(air-module t_vsel_ok
+                  (func xa_main () -> (i64)
+                    (block entry ()
+                      (= (a (v f32 4)) (v.broadcast (type (v f32 4)) (f 3.0)))
+                      (= (b (v f32 4)) (v.broadcast (type (v f32 4)) (f 1.0)))
+                      (= (m (v f32 4)) (v.cmpgt a b))
+                      (= (vt (v i32 4)) (v.broadcast (type (v i32 4)) (i 77)))
+                      (= (vf (v i32 4)) (v.broadcast (type (v i32 4)) (i 11)))
+                      (= (r (v i32 4)) (v.select m vt vf))
+                      (= (e0 i32) (v.extract (type i32) r (i 0)))
+                      (= (res i64) (l.sext (type i64) e0))
+                      (ret res))))")
+         (acc (xaire-st-check "76.vselect_canon_ok" m-ok "xa_main" nil 1000 nil 'done "77" acc))
+         (m-bad "(air-module t_vsel_bad
+                   (func xa_main () -> (i64)
+                     (block entry ()
+                       (= (m (v i32 4)) (v.broadcast (type (v i32 4)) (i 2147483648)))
+                       (= (vt (v i32 4)) (v.broadcast (type (v i32 4)) (i 77)))
+                       (= (vf (v i32 4)) (v.broadcast (type (v i32 4)) (i 11)))
+                       (= (r (v i32 4)) (v.select m vt vf))
+                       (= (e0 i32) (v.extract (type i32) r (i 0)))
+                       (= (res i64) (l.sext (type i64) e0))
+                       (ret res))))")
+         (acc (xaire-st-check "77.vselect_noncanon_trap" m-bad "xa_main" nil 1000 nil 'trap "domain" acc))
+         (m-i32s "(air-module t_i32_shl_sar3
+                    (func xa_main () -> (i64)
+                      (block entry ()
+                        (= (x i32) (l.trunc (type i32) (i 268435456)))
+                        (= (s i32) (l.shl x (i 3)))
+                        (= (r i32) (l.sar s (i 3)))
+                        (= (res i64) (l.sext (type i64) r))
+                        (ret res))))")
+         (acc (xaire-st-check "78.i32_shl3_sar3_268m" m-i32s "xa_main" nil 1000 nil 'done "-268435456" acc)))
+    acc))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2767,6 +2804,7 @@
     (xaire-tests-29d-host-load-pins)
     (xaire-tests-29e-host-load-traps)
     (xaire-tests-30-f32-snan)
+    (xaire-tests-31-vselect)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
