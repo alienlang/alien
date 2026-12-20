@@ -1006,12 +1006,108 @@
          (check-sub-33x29 (fx-dri-440-33) h440-2 h440-4 h440-8)
          (check-sub-33x29 (fx-dri-411-33) h411-2 h411-4 h411-8))))
 
+;; Builds a 16-bit big-endian 2-byte string.
+(def- u16be-s ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Builds a baseline 3-component DC-ramp JPEG (640x480, hv0 in {0x21, 0x41, 0x12}, q=255) that enters blk32 and overflows i32 if unclamped.
+;; DC table: cat=11 -> 1b '0' (plus 11b 0x7FF = +2047 => 12 bits 0x7FF); cat=0 -> 2b '10'. AC table: EOB -> 1b '0'; rs=0x01 -> 2b '10' (+1b '1' => +1).
+;; One Y block (DC +2047, AC[1]=+1, EOB) = 16 bits = 0x7F 0xFD (no 0xFF!). One C block (DC 0, EOB) = 3 bits '100'.
+(def- mk-dc-ramp-jpeg ((hv0 i64) (ny i64) (mcus i64)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-s (unhex "ff") 64)))
+         (sof (cat (unhex "ffc0001108") (u16be-s 480) (u16be-s 640) (unhex "0301") (bytes-byte hv0) (unhex "00021100031100")))
+         (dht-dc (unhex "ffc4001500010100000000000000000000000000000b00"))
+         (dht-ac (unhex "ffc4001510010100000000000000000000000000000001"))
+         (sos (unhex "ffda000c03010002000300003f00"))
+         ;; One block (DC +2047 = 0 + 11x'1', AC[1]=+1 = 10 + '1', EOB = '0') = 0111_1111_1111_1010 = 0x7F 0xFA (no 0xFF!).
+         (mcu-bytes (rep-s (unhex "7ffa") (fx+ ny 2))))
+    (cat (unhex "ffd8") dqt sof dht-dc dht-ac sos (rep-s mcu-bytes mcus) (unhex "ffd9"))))
+
+;; Builds a valid 64x32 Baseline 4:2:0 JPEG with optional row-aligned DRI (dri=0 or dri=4) using trivial 1-bit DC=0/AC=EOB tables.
+;; With DC=0 -> '0', AC=EOB -> '0': 1 4:2:0 MCU = 6 blocks * 2 bits = 12 bits; 4 MCUs (1 row) = 48 bits = 6 bytes of 0x00!
+(def- mk-base420-dri-jpeg ((dri i64)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-s (unhex "08") 64)))
+         (sof (cat (unhex "ffc0001108") (u16be-s 32) (u16be-s 64) (unhex "03012200021100031100")))
+         (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (dri-seg (if (fx> dri 0) (cat (unhex "ffdd0004") (u16be-s dri)) ""))
+         (sos (unhex "ffda000c03010002000300003f00"))
+         (row6 (rep-s (unhex "00") 6))
+         (scan (if (fx> dri 0) (cat row6 (unhex "ffd0") row6) (cat row6 row6))))
+    (cat (unhex "ffd8") dqt sof dht-dc dht-ac dri-seg sos scan (unhex "ffd9"))))
+
+;; Builds a valid 32x32 Progressive 4:2:0 JPEG with optional DRI=2, optional DC tables td=2/3, and optional bad RST marker.
+(def- mk-prog420-dri-jpeg ((dri i64) (td-hi bool) (bad-rst bool)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-s (unhex "08") 64)))
+         (sof (cat (unhex "ffc2001108") (u16be-s 32) (u16be-s 32) (unhex "03012200021100031100")))
+         (td0 (if td-hi 2 0)) (td1 (if td-hi 3 0))
+         (dht-dc0 (cat (unhex "ffc40014") (bytes-byte td0) (unhex "0100000000000000000000000000000000")))
+         (dht-dc1 (if td-hi (cat (unhex "ffc40014") (bytes-byte td1) (unhex "0100000000000000000000000000000000")) ""))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (dri-seg (if (fx> dri 0) (cat (unhex "ffdd0004") (u16be-s dri)) ""))
+         (sos-dc (cat (unhex "ffda000c0301") (bytes-byte (fxshl td0 4)) (unhex "02") (bytes-byte (fxshl td1 4))
+                      (unhex "03") (bytes-byte (fxshl td1 4)) (unhex "000000")))
+         ;; 2x2 MCUs = 4 MCUs; 6 blocks/MCU * 1 bit ('0') = 6 bits/MCU -> 2 MCUs = 12 bits (2 bytes 0x00, pad 1s -> 0x00 0x0F).
+         (dc-body (if (fx> dri 0) (cat (unhex "000f") (unhex "ffd0") (unhex "000f")) (unhex "000000")))
+         ;; AC scan on Y (16 blocks, 1-bit EOB='0'): with dri=2 => 8 intervals of 2 bits (1 byte 0x3F each) separated by RST0..RST6!
+         (sos-y (unhex "ffda0008010100013f00"))
+         (y-ac (if (fx> dri 0)
+                 (cat (unhex "3fffd03fffd13fffd23f") (if bad-rst (unhex "ffd7") (unhex "ffd3"))
+                      (unhex "3fffd43fffd53fffd63f"))
+                 (unhex "0000")))
+         (sos-cb (unhex "ffda0008010200013f00"))
+         (sos-cr (unhex "ffda0008010300013f00"))
+         (c-ac (if (fx> dri 0) (unhex "3fffd03f") (unhex "0f"))))
+    (cat (unhex "ffd8") dqt sof dht-dc0 dht-dc1 dht-ac dri-seg sos-dc dc-body sos-y y-ac sos-cb c-ac sos-cr c-ac (unhex "ffd9"))))
+
+;; Regressions for swing375: DC-ramp i32 overflow seal, row-aligned baseline 4:2:0 DRI, progressive DRI+td2/3+1/8 bad-RST.
+(def- test-swing375-arm64-media-regressions () -> bool
+  (let* ((lim (img/image-default-limits))
+         (sh (lambda ((im img/Image)) -> str
+               (let ((bv (img/image-bytes im)))
+                 (hex32-loop (sha256 (bytes-from-tvec bv 0 (u8-vec-len bv))) 0 (strbuf-new 64)))))
+         ;; 1. DC-ramp overflow seal across 4:2:2 (640x480=2400 MCUs), 4:1:1 (1200 MCUs), 4:4:0 (2400 MCUs) at 1/2, 1/4, 1/8.
+         (r422 (mk-dc-ramp-jpeg 33 2 2400))
+         (r411 (mk-dc-ramp-jpeg 65 4 1200))
+         (r440 (mk-dc-ramp-jpeg 18 2 2400))
+         (ramp-ok
+           (and (match (jth/jpeg-decode-scaled r422 2 lim) ((res/Ok im) (fx= (img/image-width im) 320)) ((res/Err _) nil))
+                (match (jth/jpeg-decode-scaled r422 4 lim) ((res/Ok im) (fx= (img/image-width im) 160)) ((res/Err _) nil))
+                (match (jth/jpeg-decode-scaled r422 8 lim) ((res/Ok im) (fx= (img/image-width im) 80)) ((res/Err _) nil))
+                (match (jth/jpeg-decode-scaled r411 2 lim) ((res/Ok im) (fx= (img/image-width im) 320)) ((res/Err _) nil))
+                (match (jth/jpeg-decode-scaled r411 4 lim) ((res/Ok im) (fx= (img/image-width im) 160)) ((res/Err _) nil))
+                (match (jth/jpeg-decode-scaled r440 2 lim) ((res/Ok im) (fx= (img/image-width im) 320)) ((res/Err _) nil))
+                (match (jth/jpeg-decode-scaled r440 4 lim) ((res/Ok im) (fx= (img/image-width im) 160)) ((res/Err _) nil))))
+         ;; 2. Baseline 4:2:0 row-aligned DRI=4 matches DRI=0 bit-for-bit.
+         (b0 (ok-img (jpeg/jpeg-decode-image (mk-base420-dri-jpeg 0)) "b420 dri0"))
+         (b4 (ok-img (jpeg/jpeg-decode-image (mk-base420-dri-jpeg 4)) "b420 dri4"))
+         (base-dri-ok (equal (funcall sh b0) (funcall sh b4)))
+         ;; 3. Progressive 4:2:0 DRI=2 + td=2/3 matches DRI=0 at 1/1, 1/2, 1/4, 1/8; misplaced RST fails closed at ALL scales.
+         (p0 (mk-prog420-dri-jpeg 0 nil nil))
+         (p2 (mk-prog420-dri-jpeg 2 t nil))
+         (pbad (mk-prog420-dri-jpeg 2 nil t))
+         (prog-dri-ok
+           (and (equal (funcall sh (ok-img (jpeg/jpeg-decode-image p0) "p0"))
+                       (funcall sh (ok-img (jpeg/jpeg-decode-image p2) "p2")))
+                (equal (funcall sh (ok-img (jth/jpeg-decode-scaled p0 2 lim) "p0 s2"))
+                       (funcall sh (ok-img (jth/jpeg-decode-scaled p2 2 lim) "p2 s2")))
+                (equal (funcall sh (ok-img (jth/jpeg-decode-scaled p0 4 lim) "p0 s4"))
+                       (funcall sh (ok-img (jth/jpeg-decode-scaled p2 4 lim) "p2 s4")))
+                (equal (funcall sh (ok-img (jth/jpeg-decode-scaled p0 8 lim) "p0 s8"))
+                       (funcall sh (ok-img (jth/jpeg-decode-scaled p2 8 lim) "p2 s8")))
+                (match (jpeg/jpeg-decode-image pbad) ((res/Err _) t) ((res/Ok _) nil))
+                (match (jth/jpeg-decode-scaled pbad 2 lim) ((res/Err _) t) ((res/Ok _) nil))
+                (match (jth/jpeg-decode-scaled pbad 4 lim) ((res/Err _) t) ((res/Ok _) nil))
+                (match (jth/jpeg-decode-scaled pbad 8 lim) ((res/Err _) t) ((res/Ok _) nil)))))
+    (and ramp-ok base-dri-ok prog-dri-ok)))
+
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
     ((not (test-valid-jpegs)) "FAIL: test-valid-jpegs")
     ((not (test-cmyk-app14-inversion)) "FAIL: test-cmyk-app14-inversion")
     ((not (test-subsampled-422-440-411)) "FAIL: test-subsampled-422-440-411")
+    ((not (test-swing375-arm64-media-regressions)) "FAIL: test-swing375-arm64-media-regressions")
     ((not (test-security-rejections)) "FAIL: test-security-rejections")
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
     ((not (test-w10-hardening)) "FAIL: test-w10-hardening")
