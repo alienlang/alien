@@ -191,12 +191,15 @@
     (and (fx= cost 0) (fx>= (job-len j) 8) (fx= (bytes-u32-at (job-src j) (job-pos j)) 4294967295)))
 
   ;; O(1) estimated work weight of a decompression job (cls: 0 compressed, 1 raw-blocks, -1 unsplit mixed).
+  ;; For ZSTD compressed buffers, Huffman+FSE work scales with uncompressed size plus expansion work (cost + max(0, cost-n)),
+  ;; placing high-ratio multi-MiB string columns ahead of lower-ratio numeric columns for optimal LPT load balance.
   (def- job-weight ((j Job) (cls i64)) -> i64
     (let ((cost (job-cost j)) (n (job-len j)))
       (cond
         ((fx= cls 1) cost)
         ((fx= (job-codec j) 0) (if (fx= cls 0) (fx+ cost (fxshr cost 1)) cost))
-        (t (if (fx= cls 0) (fxshl n 3) n)))))
+        (t (let ((w (fx+ cost (if (fx> cost n) (fx- cost n) 0))))
+             (if (fx= cls 0) (fxshl w 2) w))))))
 
   ;; Insertion-sorts (idx . job) pairs descending by O(1) work weight (only called when len <= 512).
   (def- insert-lpt ((item (pair i64 Job)) (wt i64) (cls i64) (xs (list (pair i64 Job))) (acc (list (pair i64 Job))))
