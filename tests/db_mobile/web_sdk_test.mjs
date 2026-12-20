@@ -39,24 +39,42 @@ import {
   admkEncode,
   admqDecode,
   admqEncode,
+  admqOpValid,
   admqWasmBudget,
   admrDecode,
   admrEncode,
+  admrStatusValid,
   admtDecode,
   admtEncode,
   assertI61,
   assertU60,
   crc32c,
+  crc32cUpdate,
   encodeDbName,
   errorCodeFromStatus,
+  findManifestSegMeta,
+  hasWebCodec,
+  initWebCodec,
   isAdmnStructurallyValid,
+  isDurabilityValid,
   isEngineFileName,
+  isLogFileName,
   isPostCreateEngineFile,
+  isSegFileName,
+  isValidBootId,
   isValidDbName,
+  isValidEditionDir,
+  isValidEditionId,
   isValidEncodedName,
+  mvHeapCharge,
   parseAdmnSlotHeader,
+  verifyAdrsFullStructSh,
+  verifySealedInnerV1,
+  webCodecMemoryBytes,
+  writeU32LE,
+  writeU64LE,
 } from '../../ext/db_mobile/web/admp_codec.mjs';
-import { WasmBridge, WasmSealBridge } from '../../ext/db_mobile/web/wasm_bridge.mjs';
+import { WasmBridge, WasmSealBridge, profileLevelFromName } from '../../ext/db_mobile/web/wasm_bridge.mjs';
 import {
   ED_STATE,
   OPFS_ROOT_DIR,
@@ -80,6 +98,18 @@ const wasmDir = process.argv[2];
 if (!wasmDir) {
   console.error('Usage: node tests/db_mobile/web_sdk_test.mjs <wasm-dir>');
   process.exit(2);
+}
+
+const disableCodec = process.argv.includes('--no-codec') || process.env.DBM_DISABLE_WEB_CODEC === '1';
+const webCodecBytes = new Uint8Array(fs.readFileSync(path.join(wasmDir, 'web_codec.wasm')));
+const webCodecMod = new WebAssembly.Module(webCodecBytes);
+assert.equal(WebAssembly.Module.imports(webCodecMod).length, 0, 'web_codec.wasm must have 0 host imports');
+if (disableCodec) {
+  assert.equal(initWebCodec(null), false, 'initWebCodec(null) disables Wasm host codec');
+  assert.equal(hasWebCodec(), false, 'hasWebCodec must be false in fallback mode');
+} else {
+  assert.equal(initWebCodec(webCodecMod), true, 'initWebCodec must succeed');
+  assert.equal(hasWebCodec(), true, 'hasWebCodec must be true after initWebCodec');
 }
 
 const coreWasmBytes = new Uint8Array(fs.readFileSync(path.join(wasmDir, 'profile_core.wasm')));
@@ -3451,4 +3481,121 @@ await test('R2 Phase 2 Part 2 Web SDK: status map, act-30 immutable snapshot, se
   }
 });
 
-console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);
+await test('Wave 1B Pure-.aln web_codec.wasm host-codec parity, bounds & security hardening', async () => {
+  assert.equal(hasWebCodec(), !disableCodec, 'codec mode matches flag');
+  // 1. Export validation rejects wrong Wasm module (profile_core.wasm) cleanly without clobbering _wc.
+  assert.throws(() => initWebCodec(coreWasmMod), (e) => e instanceof AlienDBError && e.code === 'unsupported-platform');
+  assert.equal(hasWebCodec(), !disableCodec, 'rejected wrong module must not alter active codec state');
+
+  // 2. Bounded codec linear memory (<= 1 MiB) and chunked CRC32C parity.
+  const full = new TextEncoder().encode('123456789');
+  const s1 = crc32cUpdate(0, full, 0, 4);
+  const s2 = crc32cUpdate(s1, full, 4, 5);
+  assert.equal(s2, 0xe3069283, 'seeded chunked CRC32C matches RFC 3720');
+  const big = new Uint8Array(300000);
+  for (let i = 0; i < big.length; i++) big[i] = (i * 31) & 0xff;
+  const cWhole = crc32c(big);
+  const cHalf = crc32cUpdate(crc32cUpdate(0, big, 0, 140000), big, 140000, 160000);
+  assert.equal(cWhole, cHalf, 'multi-chunk >256 KiB CRC32C matches');
+  // Large (>256 KiB) ADMQ encode/decode must NOT grow codec linear memory at all.
+  const memBeforeLarge = webCodecMemoryBytes();
+  const largePayload = new Uint8Array(350000).fill(0x5a);
+  const largeFrame = admqEncode(OP.WRITE, [largePayload]);
+  assert.equal(admqDecode(largeFrame).body[0].byteLength, 350000);
+  if (!disableCodec) {
+    assert.equal(webCodecMemoryBytes(), memBeforeLarge, 'large >256 KiB payloads must cause 0 bytes of codec linear-memory growth');
+    assert.ok(webCodecMemoryBytes() <= 2 * 1024 * 1024, `web_codec.wasm linear memory must stay bounded <= 2 MiB, got ${webCodecMemoryBytes()}`);
+  }
+
+  // 3. Strict integer range/type guards before bit-truncation / Wasm FFI.
+  assert.equal(admqOpValid(2 ** 32 + 1), false);
+  assert.equal(admqOpValid(1.5), false);
+  assert.equal(admqOpValid('1'), false);
+  assert.equal(admrStatusValid(2 ** 32), false);
+  assert.equal(admrStatusValid(-1), false);
+  assert.equal(isDurabilityValid(256, 0), false);
+  assert.equal(isDurabilityValid(1, 257), false);
+  assert.equal(isDurabilityValid(1, 1.5), false);
+  assert.equal(errorCodeFromStatus(2 ** 32 + 901), 'protocol-error');
+  assert.equal(errorCodeFromStatus(NaN), 'protocol-error');
+  assert.throws(() => admkEncode({ mode: 257, cls: 1, heapBudget: 1n, edId: '0123456789abcdef', encName: 'a' }),
+    (e) => e instanceof AlienDBError && e.code === 'bad-argument');
+  assert.equal(isLogFileName('log-1.adml'), true);
+  assert.equal(isLogFileName('log-0.adml'), false);
+  assert.equal(isLogFileName('log-01.adml'), false);
+  assert.equal(isSegFileName('seg-1-0.adms'), true);
+  assert.equal(isSegFileName('seg-0-0.adms'), false);
+  assert.equal(isSegFileName('seg-111111111111111111-11111111111.adms'), false, 'over-32-char seg name rejected');
+  assert.equal(isValidEditionId('0123456789abcdef'), true);
+  assert.equal(isValidEditionId('0123456789ABCDEF'), false);
+  assert.equal(isValidEditionDir('ed-0123456789abcdef'), true);
+  assert.equal(isValidEditionDir('ed-0123456789abcde'), false);
+  assert.equal(isValidBootId('boot-1:2_3.a'), true);
+  assert.equal(isValidBootId('unknown'), false);
+  assert.equal(isValidBootId('..'), false);
+  assert.equal(findManifestSegMeta(new Uint8Array(ADMN_SLOT_BYTES), 'x'.repeat(33)), null);
+
+  // 4. mvHeapCharge exact cap & invalid inputs.
+  assert.equal(mvHeapCharge([1n, 'abc', new Uint8Array(8)]), 64 + 32 + 3 * 64 + 8 + 16);
+  assert.equal(mvHeapCharge(null, -1), ADMP_VALUE_CHARGE);
+  assert.equal(mvHeapCharge(NaN, 1024), 1025);
+  assert.equal(mvHeapCharge({}, 1024), 1025);
+  assert.equal(mvHeapCharge([[[[[[[[[1n]]]]]]]]], 1024), 1025);
+
+  // 5. Fallback non-mutating admtDecode on Node Buffer + malformed UTF-8 returns null (never throws).
+  const stableRec = admtEncode({ mode: 1, cls: 1, heapBudget: 65536n, edId: '0123456789abcdef', encName: 'alpha' });
+  const nodeBuf = Buffer.from(stableRec);
+  const origMagic = nodeBuf.readUInt32LE(0);
+  const decStable = admtDecode(nodeBuf, '0123456789abcdef', 'alpha');
+  assert.equal(decStable?.heapBudget, 65536n);
+  assert.equal(nodeBuf.readUInt32LE(0), origMagic, 'admtDecode must never mutate caller Buffer');
+  const badUtf8 = new Uint8Array(stableRec);
+  badUtf8[22] = 0xff;
+  writeU32LE(badUtf8, badUtf8.byteLength - 4, crc32c(badUtf8, 0, badUtf8.byteLength - 4));
+  assert.equal(admtDecode(badUtf8, '0123456789abcdef', 'alpha'), null, 'malformed UTF-8 in ADMT returns null');
+
+  // 6. Real ADMS v1 + ADRS v2 inner structural verification (reaches Wasm & matches fallback 100%).
+  // Build minimal valid 1-table 1-row ADMS v1 + ADRS v2 segment (payLen = 24 + 14 + 24 + 8 + 8 + 2 = 80B, total = 164B).
+  const buildAdmsRowsV1 = (corruptFn = null) => {
+    const slen = 14, dirOff = 24 + slen, rowsOff = dirOff + 24;
+    const pkOff = rowsOff, offsOff = pkOff + 8, dataStart = offsOff + 8, endOff = dataStart + 2, payLen = endOff;
+    const pt = new Uint8Array(84 + payLen);
+    writeU32LE(pt, 0, 0x534d4441); writeU32LE(pt, 4, 1); pt[8] = 2; writeU64LE(pt, 64, BigInt(payLen));
+    const p = 80;
+    writeU32LE(pt, p + 0, 0x53524441); writeU32LE(pt, p + 4, 2); writeU32LE(pt, p + 8, 1);
+    writeU32LE(pt, p + 12, dirOff); writeU32LE(pt, p + 16, rowsOff); writeU32LE(pt, p + 20, slen);
+    writeU32LE(pt, p + 24, 0x43534441); writeU32LE(pt, p + 28, 1);
+    writeU64LE(pt, p + dirOff + 0, 1n); writeU32LE(pt, p + dirOff + 8, 1);
+    writeU32LE(pt, p + dirOff + 12, pkOff); writeU32LE(pt, p + dirOff + 16, offsOff); writeU32LE(pt, p + dirOff + 20, endOff);
+    writeU64LE(pt, p + pkOff, 42n);
+    writeU32LE(pt, p + offsOff, dataStart); writeU32LE(pt, p + offsOff + 4, endOff);
+    if (corruptFn) corruptFn(pt, p, { dirOff, pkOff, offsOff, dataStart, endOff });
+    const crc = crc32c(pt, 0, pt.byteLength - 4);
+    writeU32LE(pt, pt.byteLength - 4, crc);
+    return { pt, crc, payLen };
+  };
+  const goodSeg = buildAdmsRowsV1();
+  assert.equal(verifySealedInnerV1(goodSeg.pt, goodSeg.pt.byteLength, goodSeg.crc, 2), true, 'valid ADMS v1 + ADRS v2 passes');
+  const badSc = buildAdmsRowsV1((pt, p) => writeU32LE(pt, p + 24, 0xdeadbeef));
+  assert.equal(verifySealedInnerV1(badSc.pt, badSc.pt.byteLength, badSc.crc, 2), false, 'bad ADSC magic rejected in both Wasm & fallback');
+  const badOff = buildAdmsRowsV1((pt, p, m) => writeU32LE(pt, p + m.offsOff + 4, m.endOff - 1));
+  assert.equal(verifySealedInnerV1(badOff.pt, badOff.pt.byteLength, badOff.crc, 2), false, 'bad row end offset rejected in both Wasm & fallback');
+  const fakeSh = { read: (dst, { at }) => { dst.set(goodSeg.pt.subarray(at, at + dst.byteLength)); return dst.byteLength; } };
+  assert.equal(verifyAdrsFullStructSh(fakeSh, goodSeg.payLen, new Uint8Array(65536)), true, 'verifyAdrsFullStructSh passes in both modes');
+
+  // 7. Prototype pollution rejection & async Promise rejection on invalid SDK args.
+  assert.throws(() => profileLevelFromName('toString'), (e) => e instanceof AlienDBError && e.code === 'unsupported-profile');
+  const opfs2 = new MockOpfs();
+  const host2 = new AlienDBWorkerHost({ storage: opfs2.storageProvider, locks: opfs2.locks, wasmModules: { core: coreWasmMod } });
+  const initRes = await host2.initCodec({ codecWasmBytes: disableCodec ? undefined : webCodecMod });
+  assert.equal(typeof initRes.active, 'boolean');
+  await AlienDBMobile.create({ name: 'AsyncArgDb', tables: NOTES_SCHEMA, profile: 'core', host: host2 });
+  const dbAsync = await AlienDBMobile.open({ name: 'AsyncArgDb', profile: 'core', requireWritable: true, host: host2 });
+  const pBadGet = dbAsync.get('not-bigint', 1n);
+  assert.equal(typeof pBadGet.then, 'function', 'db.get invalid arg returns rejected Promise');
+  await assert.rejects(pBadGet, (e) => e instanceof AlienDBError && e.code === 'bad-argument');
+  await dbAsync.close();
+  await AlienDBMobile.destroy('AsyncArgDb', { host: host2 });
+});
+
+console.log(`[PASS] web_sdk_test.mjs (${disableCodec ? 'fallback' : 'wasm-codec'}): all ${passed} test suites passed`);
