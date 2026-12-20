@@ -13,7 +13,14 @@
 (extern-c c-vm-ram "s1_vm_ram" ((ctx c-ptr)) -> c-ptr)
 (extern-c c-vm-free "s1_vm_free" ((ctx c-ptr)) -> void)
 (extern-c c-vm-run-free "s1_vm_run_and_free"
-  ((ctx c-ptr) (kvm-fd i32) (entry u64) (ser c-ptr) (ser-cap u32) (meta c-ptr) (us c-ptr)) -> i32)
+  ((ctx c-ptr) (kvm-fd i32) (entry u64) (ser c-ptr) (ser-cap u32) (crb c-ptr) (meta c-ptr) (us c-ptr)) -> i32)
+
+;; Verify all bytes in CRB data buffer [128..4096) are zero (SPINE-9 (n)).
+(def- crb-data-zero-p ((crb int) (off i64)) -> bool !ffi
+  (cond
+    ((fx>= off 4096) t)
+    ((not (fx= (ffi-read-u32 crb off) 0)) nil)
+    (t (crb-data-zero-p crb (fx+ off 4)))))
 
 ;; Result of a single /dev/kvm + libtpms Stage 1 guest boot.
 (struct RunRes (ok bool) (guest-exec-us f64) (peak-mem i64) (crb-zero bool) (serial str))
@@ -98,23 +105,26 @@
                                 ram tamper-ma tamper-both tamper-conflict tamper-rb tamper-ho
                                 tamper-dup-sec m5-mode custom-ma custom-mb rel-svn))
                          (sbuf (ffi-alloc-buf 512))
+                         (crbbuf (ffi-alloc-buf 4096))
                          (meta (ffi-alloc-buf 16))
                          (usbuf (ffi-alloc-buf 8)))
-                    (if (or (= sbuf 0) (= meta 0) (= usbuf 0))
+                    (if (or (= sbuf 0) (= crbbuf 0) (= meta 0) (= usbuf 0))
                       (progn
                         (if (not (= sbuf 0)) (ffi-free-buf sbuf 512) nil)
+                        (if (not (= crbbuf 0)) (ffi-free-buf crbbuf 4096) nil)
                         (if (not (= meta 0)) (ffi-free-buf meta 16) nil)
                         (if (not (= usbuf 0)) (ffi-free-buf usbuf 8) nil)
                         (c-vm-free vm-ctx)
                         (tpm/tpm-terminate)
                         fail-res)
-                      (let* ((_rc (c-vm-run-free vm-ctx kvm-fd entry sbuf 511 meta usbuf))
+                      (let* ((_rc (c-vm-run-free vm-ctx kvm-fd entry sbuf 511 crbbuf meta usbuf))
                              (ok0 (not (fx= (ffi-read-u32 meta 0) 0)))
-                             (crb-z (not (fx= (ffi-read-u32 meta 4) 0)))
-                             (slen (ffi-read-u32 meta 8))
+                             (crb-z (if ok0 (crb-data-zero-p crbbuf 128) nil))
+                             (slen (ffi-read-u32 meta 4))
                              (us (ffi-read-f64 usbuf 0))
                              (ser (if (fx> slen 0) (ffi-read-str sbuf slen) ""))
                              (_f1 (ffi-free-buf sbuf 512))
+                             (_f1b (ffi-free-buf crbbuf 4096))
                              (_f2 (ffi-free-buf meta 16))
                              (_f3 (ffi-free-buf usbuf 8))
                              (ok1 (if clean-shutdown

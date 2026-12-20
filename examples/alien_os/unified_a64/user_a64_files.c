@@ -1,31 +1,41 @@
-/* examples/alien_os/unified_a64/user_a64_files.c -- Freestanding EM_AARCH64 EL0 files service (DOM_FILES=3).
- * Thin syscall/IPC transport shell delegating AlienFS path/space/caller admission (AOSP1),
- * Section 2.2 per-domain IFC & store-fence state machine, AOSKBLK1 encrypted sector validation,
- * and AOSN1-A64 connected-UDP export policy to MIR-verified Typed Alien-S leaves (a64_os_user_leaves.aln). */
+/* examples/alien_os/unified_a64/user_a64_files.c -- Razor-thin freestanding EM_AARCH64 EL0 SVC #0
+ * shell shared by all 4 Capstone EL0 services (init=0, blk=1, files=2, nic=3 via A64_EL0_SVC_ID).
+ * All AOSP1/IFC/AOSKBLK1/AOSN1-A64/IPC/supervision state machines live in a64_os_user_leaves.aln. */
 #include "user_a64_rt.h"
 
-/* Compiled MIR-verified --strict-unpriv Typed Alien-S EL0 Files leaves (a64_os_user_leaves.aln). */
 extern int64_t aos_a64_files_state_init(uint8_t *st, uint64_t slen);
-extern int64_t aos_a64_files_handle_ctl(uint8_t *st, uint64_t slen,
-                                        const uint8_t *sec, uint64_t seclen,
+extern int64_t aos_a64_files_handle_ctl(uint8_t *st, uint64_t slen, const uint8_t *sec, uint64_t seclen,
                                         int64_t hdr, int64_t arg);
-extern int64_t aos_a64_files_req_pre(uint8_t *st, uint64_t slen,
-                                     int64_t src_dom, int64_t src_gen, int64_t msg);
-extern int64_t aos_a64_files_req_post(uint8_t *st, uint64_t slen,
-                                      uint8_t *io_sec, uint64_t iolen,
-                                      int64_t src_dom, int64_t io_ok);
-extern int64_t aos_a64_files_check_blk_rep(int64_t src_word, int64_t rep, int64_t want_op,
-                                           int64_t use_move, int64_t va_eq);
+extern int64_t aos_a64_el0_files_req_step(uint8_t *st, uint64_t slen, uint8_t *io_sec, uint64_t ilen,
+                                          uint8_t *cmd, uint64_t clen);
+#ifndef A64_USER_UNIT_TEST
+extern int64_t aos_a64_el0_init_step(uint8_t *cmd, uint64_t clen);
+extern int64_t aos_a64_el0_blk_step(uint8_t *work, uint64_t wlen, uint8_t *cmd, uint64_t clen);
+extern int64_t aos_a64_el0_nic_step(uint8_t *txf, uint64_t tlen, uint8_t *plan, uint64_t plen,
+                                    uint8_t *cmd, uint64_t clen);
+extern int64_t aos_a64_el0_files_main_step(uint8_t *st, uint64_t slen, uint8_t *io_sec, uint64_t ilen,
+                                           uint8_t *cmd, uint64_t clen);
+#endif
 
-typedef struct {
-  uint32_t valid;
-  uint32_t space_id;
-  uint32_t conf_cls;
-  uint32_t sinks_mask;
-  uint32_t lba;
-  uint32_t is_fresh_ptr;
-} a64_files_obj_meta_t;
+#ifndef A64_EL0_SVC_ID
+#define A64_EL0_SVC_ID 2
+#endif
 
+static void el0_exec_cmd(uint64_t cmd[16]) {
+  if (cmd[0] == 1ULL) {
+    uint64_t x1 = 0ULL;
+    uint64_t x2 = 0ULL;
+    cmd[6] = (uint64_t)a64_svc6_x2(cmd[1], cmd[2], cmd[3], cmd[4], cmd[5], 0ULL, 0ULL, &x1, &x2);
+    cmd[7] = x1;
+    cmd[8] = x2;
+  } else if (cmd[0] == 2ULL) {
+    u_cpu_yield();
+  } else if (cmd[0] == 3ULL && cmd[1] != 0ULL) {
+    u_memset((uint8_t *)(uintptr_t)cmd[1], 0, A64_AOSKBLK1_SECTOR_BYTES);
+  }
+}
+
+#if defined(A64_USER_UNIT_TEST) || A64_EL0_SVC_ID == 2
 typedef struct {
   uint64_t req_ok;
   uint64_t req_deny;
@@ -35,50 +45,24 @@ typedef struct {
   uint32_t store_fenced;
   uint32_t io_sec_mapped;
   uint32_t last_out_sinks;
-  uint32_t plan_op;
-  uint32_t plan_aux;
-  uint32_t plan_arg;
-  uint32_t plan_lba;
-  uint32_t plan_next_hwm;
-  uint32_t plan_resolved_sinks;
-  uint32_t plan_is_fresh;
-  uint32_t _pad;
-  uint64_t aosk_tmp[5];
-  a64_files_obj_meta_t objs[A64_FILES_MAX_OBJS];
-  uint32_t dom_hwm[A64_FILES_MAX_DOMS];
-  uint64_t dom_gen[A64_FILES_MAX_DOMS];
-  uint32_t dom_sinks_ceil[A64_FILES_MAX_DOMS];
-  uint32_t dom_eff_sinks[A64_FILES_MAX_DOMS];
-  uint32_t dom_last_sinks[A64_FILES_MAX_DOMS];
+  uint8_t  body[2376];
 } a64_files_state_t;
 
-_Static_assert(sizeof(a64_files_obj_meta_t) == 24U && sizeof(a64_files_state_t) == 2424U &&
+_Static_assert(sizeof(a64_files_state_t) == 2424U &&
+                 offsetof(a64_files_state_t, last_rep) == 24U &&
                  offsetof(a64_files_state_t, mounted) == 32U &&
                  offsetof(a64_files_state_t, store_fenced) == 36U &&
                  offsetof(a64_files_state_t, io_sec_mapped) == 40U &&
-                 offsetof(a64_files_state_t, plan_op) == 48U &&
-                 offsetof(a64_files_state_t, aosk_tmp) == 80U &&
-                 offsetof(a64_files_state_t, objs) == 120U &&
-                 offsetof(a64_files_state_t, dom_hwm) == 888U &&
-                 offsetof(a64_files_state_t, dom_gen) == 1144U &&
-                 offsetof(a64_files_state_t, dom_sinks_ceil) == 1656U &&
-                 offsetof(a64_files_state_t, dom_eff_sinks) == 1912U &&
-                 offsetof(a64_files_state_t, dom_last_sinks) == 2168U,
-               "a64_files_state_t layout must match a64_os_user_leaves.aln");
+                 offsetof(a64_files_state_t, last_out_sinks) == 44U,
+               "a64_files_state_t header ABI must match a64_os_user_leaves.aln");
 
-/* Fail-closed pre-init defaults: store_fenced=1 and io_sec_mapped=1 even before state_init. */
 static a64_files_state_t g_fs __attribute__((used)) = { .store_fenced = 1U, .io_sec_mapped = 1U };
 
 #ifdef A64_USER_UNIT_TEST
 static uint8_t g_fs_io_sec_backing[A64_AOSKBLK1_SECTOR_BYTES] __attribute__((aligned(4096)));
-static inline uint8_t *files_io_sec_ptr(void) {
-  return g_fs_io_sec_backing;
-}
+static inline uint8_t *files_io_sec_ptr(void) { return g_fs_io_sec_backing; }
 #else
-/* On bare-metal EL0, the 4 KiB sector I/O page lives in [A64_U_HEAP_LO, A64_U_HEAP_HI). */
-static inline uint8_t *files_io_sec_ptr(void) {
-  return (uint8_t *)(uintptr_t)A64_U_HEAP_LO;
-}
+static inline uint8_t *files_io_sec_ptr(void) { return (uint8_t *)(uintptr_t)A64_U_HEAP_LO; }
 #endif
 
 void a64_files_state_init(void) {
@@ -86,103 +70,37 @@ void a64_files_state_init(void) {
   u_memset(files_io_sec_ptr(), 0, A64_AOSKBLK1_SECTOR_BYTES);
 }
 
-uint8_t *a64_files_state_ptr(void) {
-  return (uint8_t *)&g_fs;
-}
+uint8_t *a64_files_state_ptr(void) { return (uint8_t *)&g_fs; }
+uint8_t *a64_files_io_sec_buf(void) { return files_io_sec_ptr(); }
 
-uint8_t *a64_files_io_sec_buf(void) {
-  return files_io_sec_ptr();
-}
-
-static int files_blk_roundtrip_sec(uint16_t blk_op, uint32_t lba, uint8_t *io_buf, uint32_t io_len) {
-  uint64_t win_va = 0ULL;
-  uint64_t send_flags = 0ULL;
-  int use_page_move = (blk_op == OP_BLK_READ_4K && io_buf != NULL &&
-                       io_len == A64_AOSKBLK1_SECTOR_BYTES) ? 1 : 0;
-  if (use_page_move) {
-    if (g_fs.io_sec_mapped == 0U) {
-      return -1;
-    }
-    u_memset(io_buf, 0, io_len);
-    win_va = (uint64_t)(uintptr_t)io_buf;
-    send_flags = A64_IPC_F_MOVE_PAGE;
-  }
-  if (u_sys_ipc_send_move(A64_DOM_BLK, a64_ipc_pack_req(blk_op, 0U, lba), win_va, send_flags) != A64_OK) {
-    return -1;
-  }
-  if (use_page_move) {
-    g_fs.io_sec_mapped = 0U;
-  }
-  uint64_t src_word = 0ULL;
-  uint64_t rx_page_va = 0ULL;
-  int64_t rep = A64_EBUSY;
-  for (uint32_t tries = 0U; tries < 1024U; tries++) {
-    src_word = 0ULL;
-    rx_page_va = 0ULL;
-    rep = u_sys_ipc_wait_reply(A64_DOM_BLK, win_va, &src_word, &rx_page_va);
-    if (rep != A64_EBUSY) {
-      break;
-    }
-    u_cpu_yield();
-  }
-  if (rep < 0LL) {
-    return -1;
-  }
-  if (use_page_move && rx_page_va == win_va) {
-    g_fs.io_sec_mapped = 1U;
-  } else if (rx_page_va != 0ULL) {
-    (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
-  }
-  return (aos_a64_files_check_blk_rep((int64_t)src_word, rep, (int64_t)blk_op,
-                                      (int64_t)use_page_move,
-                                      (int64_t)(rx_page_va == win_va)) == 1LL) ? 0 : -1;
-}
-
-/* Live Files IPC request dispatcher: pure policy, IFC, and AOSKBLK1 transitions run in
- * Typed Alien-S leaves; C performs only EL0 syscall I/O (SpaceEpoch, blk_drv, nic_drv). */
 uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
                               const uint8_t *sec_opt, uint32_t sec_len,
                               uint64_t *out_rep, uint32_t *out_sinks) {
-  if (out_sinks != NULL) {
-    *out_sinks = 0U;
-  }
-  /* Delegate Section 2.2 IFC + L-4 sink intersection (FILES_SINK_NET_EXP intersection prevents
-   * taint laundering across domains; effective sinks are enforced on every write) to the verified leaf. */
-  int64_t act = aos_a64_files_req_pre((uint8_t *)&g_fs, sizeof(g_fs),
-                                      (int64_t)src_dom, (int64_t)src_gen, (int64_t)msg);
-  uint32_t err = CAP_ERR_OK;
-  if (act == 0LL) {
-    err = a64_ipc_rep_err(g_fs.last_rep);
-  } else if (act == 4LL) {
-    static const uint8_t empty_sec[1] = {0U};
-    int64_t hdr = (int64_t)src_dom | ((int64_t)g_fs.plan_op << 16) | ((int64_t)g_fs.plan_aux << 32);
-    int64_t ctl_arg = (g_fs.plan_op == OP_FS_CTL_MOUNT_SEAL && sec_opt == NULL)
-                        ? -1LL : (int64_t)g_fs.plan_arg;
-    err = (uint32_t)aos_a64_files_handle_ctl((uint8_t *)&g_fs, sizeof(g_fs),
-                                             sec_opt != NULL ? sec_opt : empty_sec,
-                                             sec_opt != NULL ? (uint64_t)sec_len : 0ULL,
-                                             hdr, ctl_arg);
-  } else {
-    int io_ok = 0;
-    uint8_t *io_sec = files_io_sec_ptr();
-    if (act == 1LL) {
-      io_ok = (u_sys_ipc_send_move(A64_DOM_NIC,
-                                   a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND,
-                                                    (uint16_t)g_fs.plan_aux, g_fs.plan_arg),
-                                   0ULL, 0ULL) == A64_OK) ? 1 : 0;
-    } else if (act == 2LL) {
-      io_ok = (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_BEGIN, (uint64_t)g_fs.plan_aux, 0ULL) == A64_OK &&
-               files_blk_roundtrip_sec(OP_BLK_WRITE_4K, g_fs.plan_lba, NULL, 0U) == 0 &&
-               files_blk_roundtrip_sec(OP_BLK_FLUSH, 0U, NULL, 0U) == 0 &&
-               u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_END, (uint64_t)g_fs.plan_aux, 0ULL) == A64_OK)
-              ? 1 : 0;
-    } else if (act == 3LL) {
-      io_ok = (files_blk_roundtrip_sec(OP_BLK_READ_4K, g_fs.plan_lba,
-                                       io_sec, A64_AOSKBLK1_SECTOR_BYTES) == 0) ? 1 : 0;
+  static const uint8_t empty_sec[1] = {0U};
+  uint8_t *io_sec = files_io_sec_ptr();
+  uint64_t cmd[24] = {
+    [10] = (sec_opt != NULL) ? 1ULL : 0ULL,
+    [11] = (uint64_t)(uintptr_t)io_sec,
+    [12] = (uint64_t)src_dom,
+    [13] = src_gen,
+    [14] = msg
+  };
+  uint32_t err = 0U;
+  for (;;) {
+    (void)aos_a64_el0_files_req_step((uint8_t *)&g_fs, sizeof(g_fs), io_sec,
+                                     A64_AOSKBLK1_SECTOR_BYTES, (uint8_t *)cmd, sizeof(cmd));
+    if (cmd[0] == 0ULL) {
+      err = (uint32_t)cmd[1];
+      break;
     }
-    err = (uint32_t)aos_a64_files_req_post((uint8_t *)&g_fs, sizeof(g_fs),
-                                           io_sec, A64_AOSKBLK1_SECTOR_BYTES,
-                                           (int64_t)src_dom, (int64_t)io_ok);
+    if (cmd[0] == 5ULL) {
+      err = (uint32_t)aos_a64_files_handle_ctl((uint8_t *)&g_fs, sizeof(g_fs),
+                                               sec_opt != NULL ? sec_opt : empty_sec,
+                                               sec_opt != NULL ? (uint64_t)sec_len : 0ULL,
+                                               (int64_t)cmd[1], (int64_t)cmd[2]);
+      break;
+    }
+    el0_exec_cmd(cmd);
   }
   if (out_rep != NULL) {
     *out_rep = g_fs.last_rep;
@@ -192,53 +110,49 @@ uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
   }
   return err;
 }
+#endif
 
 #ifndef A64_USER_UNIT_TEST
+#if A64_EL0_SVC_ID == 3
+static uint8_t g_tx_frame[1536] __attribute__((used));
+#endif
+#if A64_EL0_SVC_ID != 2
+static uint64_t g_el0_work[8] __attribute__((used));
+#endif
+
 int main(void) {
-  if (u_sys_dom_ident() != (int64_t)A64_DOM_FILES) {
-    return 10;
-  }
-  a64_files_state_init();
+  uint64_t cmd[24] = {0};
+#if A64_EL0_SVC_ID == 2
   uint8_t *io_sec = files_io_sec_ptr();
-  if (files_blk_roundtrip_sec(OP_BLK_PING, 1U, NULL, 0U) != 0 ||
-      files_blk_roundtrip_sec(OP_BLK_READ_4K, A64_REGION3_MIN_LBA,
-                              io_sec, A64_AOSKBLK1_SECTOR_BYTES) != 0 ||
-      files_blk_roundtrip_sec(OP_BLK_READ_4K, A64_REGION3_MIN_LBA + 1U,
-                              io_sec, A64_AOSKBLK1_SECTOR_BYTES) != 0) {
-    return 11;
-  }
-  if (u_sys_cap32_op(0ULL, A64_CAP32_EPOCH_READ, 0ULL, 0ULL) != A64_OK) {
-    return 12;
-  }
-  if (u_sys_svc_ready() <= 0LL) {
-    return 13;
-  }
+  cmd[11] = (uint64_t)(uintptr_t)io_sec;
+#endif
   for (;;) {
-    uint64_t src_word = 0ULL;
-    uint64_t rx_page_va = 0ULL;
-    int64_t raw = u_sys_ipc_wait_ex(&src_word, &rx_page_va);
-    if (raw < 0LL) {
-      continue;
+#if A64_EL0_SVC_ID == 0
+    (void)aos_a64_el0_init_step((uint8_t *)cmd, sizeof(cmd));
+#elif A64_EL0_SVC_ID == 1
+    (void)aos_a64_el0_blk_step((uint8_t *)g_el0_work, sizeof(g_el0_work), (uint8_t *)cmd, sizeof(cmd));
+#elif A64_EL0_SVC_ID == 3
+    (void)aos_a64_el0_nic_step(g_tx_frame, sizeof(g_tx_frame),
+                               (uint8_t *)g_el0_work, sizeof(g_el0_work), (uint8_t *)cmd, sizeof(cmd));
+#else
+    (void)aos_a64_el0_files_main_step((uint8_t *)&g_fs, sizeof(g_fs), io_sec,
+                                      A64_AOSKBLK1_SECTOR_BYTES, (uint8_t *)cmd, sizeof(cmd));
+#endif
+    if (cmd[0] == 0ULL) {
+      return (int)cmd[1];
     }
-    uint64_t msg = (uint64_t)raw;
-    uint32_t src_dom = A64_IPC_SRC_DOM(src_word);
-    uint64_t src_gen = A64_IPC_SRC_GEN(src_word);
-    if ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom == 0U || src_gen == 0ULL) {
-      if (rx_page_va != 0ULL) {
-        (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
-      }
-      continue;
+#if A64_EL0_SVC_ID == 2
+    if (cmd[0] == 4ULL) {
+      const uint8_t *csec = (cmd[4] != 0ULL) ? (const uint8_t *)(uintptr_t)cmd[4] : files_io_sec_ptr();
+      uint64_t rep = 0ULL;
+      (void)a64_files_handle_req((uint32_t)cmd[1], cmd[2], cmd[3], csec,
+                                 A64_AOSKBLK1_SECTOR_BYTES, &rep, NULL);
+      cmd[6] = rep;
+    } else
+#endif
+    {
+      el0_exec_cmd(cmd);
     }
-    const uint8_t *ctl_sec = (rx_page_va != 0ULL) ? (const uint8_t *)(uintptr_t)rx_page_va : io_sec;
-    uint64_t rep_msg = 0ULL;
-    uint32_t resolved_sinks = 0U;
-    (void)a64_files_handle_req(src_dom, src_gen, msg, ctl_sec, A64_AOSKBLK1_SECTOR_BYTES,
-                               &rep_msg, &resolved_sinks);
-    if (rx_page_va != 0ULL && rx_page_va != (uint64_t)(uintptr_t)io_sec) {
-      u_memset((uint8_t *)(uintptr_t)rx_page_va, 0, A64_AOSKBLK1_SECTOR_BYTES);
-      (void)u_sys_ipc_send_move(0ULL, 0ULL, rx_page_va, A64_IPC_F_MOVE_PAGE);
-    }
-    (void)u_sys_ipc_send_move((uint64_t)src_dom, rep_msg, 0ULL, A64_IPC_F_REPLY);
   }
 }
 #endif
