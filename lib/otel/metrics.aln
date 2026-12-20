@@ -227,11 +227,15 @@
            (values (fx<= need rem) need)))
         ((pw/OVBool _b) (values (fx<= 3 rem) 3))
         ((pw/OVInt64 u)
-         (let ((need (fx+ 3 (fx+ (dec-digits (pw/otelu64-hi32 u)) (dec-digits (pw/otelu64-lo32 u))))))
-           (values (fx<= need rem) need)))
+         (let ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
+               (lo (fxand (pw/otelu64-lo32 u) 4294967295)))
+           (let ((need (fx+ 3 (fx+ (dec-digits hi) (dec-digits lo)))))
+             (values (fx<= need rem) need))))
         ((pw/OVDoubleBits u)
-         (let ((need (fx+ 3 (fx+ (dec-digits (pw/otelu64-hi32 u)) (dec-digits (pw/otelu64-lo32 u))))))
-           (values (fx<= need rem) need)))
+         (let ((hi (fxand (pw/otelu64-hi32 u) 4294967295))
+               (lo (fxand (pw/otelu64-lo32 u) 4294967295)))
+           (let ((need (fx+ 3 (fx+ (dec-digits hi) (dec-digits lo)))))
+             (values (fx<= need rem) need))))
         ((pw/OVBytes b)
          (let ((need (fx+ (fx+ 3 (dec-digits (len b))) (len b))))
            (values (fx<= need rem) need)))
@@ -289,12 +293,14 @@
       ((pw/OVBool b) (strbuf-push-str! sb (if b "b1;" "b0;")))
       ((pw/OVInt64 u)
        (strbuf-push-byte!
-         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 105) (pw/otelu64-hi32 u)) 58)
-           (pw/otelu64-lo32 u)) 59))
+         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 105)
+           (fxand (pw/otelu64-hi32 u) 4294967295)) 58)
+           (fxand (pw/otelu64-lo32 u) 4294967295)) 59))
       ((pw/OVDoubleBits u)
        (strbuf-push-byte!
-         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 100) (pw/otelu64-hi32 u)) 58)
-           (pw/otelu64-lo32 u)) 59))
+         (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 100)
+           (fxand (pw/otelu64-hi32 u) 4294967295)) 58)
+           (fxand (pw/otelu64-lo32 u) 4294967295)) 59))
       ((pw/OVBytes b)
        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 120) (len b)) 58) b) 59))
       ((pw/OVArray xs)
@@ -389,7 +395,7 @@
           (or (explicithiststate-has-neg h) (f64< v 0.0)) t mn mx))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. ExponentialHistogram (<= 160 buckets/sign, 53-bit ln, O(1) pvec, scale >= -11)
+  ;; 3. ExponentialHistogram (<= 160 buckets/sign, ~58-bit split ln, O(1) pvec, scale >= -11)
   ;; ---------------------------------------------------------------------------
 
   ;; Pure floor(x) as signed i64 for finite f64 values within integer range (clamped at +-2^52).
@@ -402,27 +408,55 @@
                 (q (if (fixnump t0) t0 0)))
            (if (and (f64< x 0.0) (not (f64= (f64 q) x))) (fx- q 1) q)))))
 
-  ;; Full 53-bit (< 1e-16) ln(m) for range-reduced m in [sqrt(2)/2, sqrt(2)] via 9-term atanh series.
-  (def- ln-reduced ((m f64)) -> f64
-    (let* ((t1 (f64/ (f64- m 1.0) (f64+ m 1.0)))
-           (t2 (f64* t1 t1))
-           (t3 (f64* t1 t2))
-           (t5 (f64* t3 t2))
-           (t7 (f64* t5 t2))
-           (t9 (f64* t7 t2))
-           (t11 (f64* t9 t2))
-           (t13 (f64* t11 t2))
-           (t15 (f64* t13 t2))
-           (t17 (f64* t15 t2)))
-      (f64* 2.0
-        (f64+ t1
-          (f64+ (f64/ t3 3.0)
-            (f64+ (f64/ t5 5.0)
-              (f64+ (f64/ t7 7.0)
-                (f64+ (f64/ t9 9.0)
-                  (f64+ (f64/ t11 11.0)
-                    (f64+ (f64/ t13 13.0)
-                      (f64+ (f64/ t15 15.0) (f64/ t17 17.0))))))))))))
+  ;; Error-free Dekker TwoProd (a * b = p_hi + p_lo) for bounded magnitudes (|a|, |b| < 1e100, zero FMA required).
+  (def- f64-two-prod ((a f64) (b f64)) -> (values f64 f64)
+    (let* ((p-hi (f64* a b))
+           (c1 (f64* 134217729.0 a))
+           (a-hi (f64- c1 (f64- c1 a)))
+           (a-lo (f64- a a-hi))
+           (c2 (f64* 134217729.0 b))
+           (b-hi (f64- c2 (f64- c2 b)))
+           (b-lo (f64- b b-hi))
+           (p-lo (f64+ (f64+ (f64+ (f64- (f64* a-hi b-hi) p-hi) (f64* a-hi b-lo)) (f64* a-lo b-hi))
+                   (f64* a-lo b-lo))))
+      (values p-hi p-lo)))
+
+  ;; Split (~58-bit, max abs err 1.41e-18 < 1.5e-18) ln(m) = (ln_hi, ln_lo) for m in [sqrt(2)/2, sqrt(2)] via 12-term Horner atanh series.
+  (def- ln-reduced-dd ((m f64)) -> (values f64 f64)
+    (let* ((u (f64- m 1.0))
+           (v-hi (f64+ 1.0 m))
+           (v-lo (if (not (f64> m 1.0)) (f64- m (f64- v-hi 1.0)) (f64- 1.0 (f64- v-hi m))))
+           (t1-hi (f64/ u v-hi)))
+      (bind ((p-hi f64) (p-lo f64)) (f64-two-prod t1-hi v-hi)
+        (let* ((t1-lo (f64/ (f64- (f64- (f64- u p-hi) p-lo) (f64* t1-hi v-lo)) v-hi))
+               (t2 (f64* t1-hi t1-hi))
+               (tail
+                 (f64* t2
+                   (f64+ 0.3333333333333333
+                     (f64* t2
+                       (f64+ 0.2
+                         (f64* t2
+                           (f64+ 0.14285714285714285
+                             (f64* t2
+                               (f64+ 0.1111111111111111
+                                 (f64* t2
+                                   (f64+ 0.09090909090909091
+                                     (f64* t2
+                                       (f64+ 0.07692307692307693
+                                         (f64* t2
+                                           (f64+ 0.06666666666666667
+                                             (f64* t2
+                                               (f64+ 0.058823529411764705
+                                                 (f64* t2
+                                                   (f64+ 0.05263157894736842
+                                                     (f64* t2
+                                                       (f64+ 0.047619047619047616
+                                                         (f64* t2 0.043478260869565216))))))))))))))))))))))
+               (s-hi (f64* 2.0 t1-hi))
+               (s-lo (f64+ (f64+ (f64* 2.0 t1-lo) (f64* s-hi tail)) (f64* (f64* 2.0 t2) t1-lo)))
+               (ln-hi (f64+ s-hi s-lo))
+               (ln-lo (f64- s-lo (f64- ln-hi s-hi))))
+          (values ln-hi ln-lo)))))
 
   ;; Extract exact IEEE-754 unbiased binary exponent e and mantissa m in [1, 2) with ZERO BigInt allocation.
   (def- f64-frexp-bin ((v f64)) -> (values i64 f64 bool)
@@ -440,7 +474,7 @@
           (values (fx- (fx- (fxand (fxshr sh 20) 2047) 1023) 54)
             (u32s-to-f64 (fxor 1072693248 smhi) sl) (and (fx= smhi 0) (fx= sl 0)))))))
 
-  ;; Map positive finite v > 0 to its OTel ExponentialHistogram bucket index at scale using range-reduced log2.
+  ;; Map positive finite v > 0 to its OTel ExponentialHistogram bucket index at scale using ~58-bit split log2 (OTel <= 1-bucket error bound).
   (def- exp-map-index ((v f64) (scale i64)) -> i64
     (bind ((e i64) (m f64) (exact-p2 bool)) (f64-frexp-bin v)
       (cond
@@ -451,9 +485,16 @@
          (let* ((hi-m (not (f64< m 1.4142135623730951)))
                 (mr (if hi-m (f64* m 0.5) m))
                 (er (if hi-m (fx+ e 1) e))
-                (sf (f64 (fxshl 1 scale)))
-                (log2m (f64* (ln-reduced mr) 1.4426950408889634)))
-           (fx+ (fxshl er scale) (f64-floor-i64 (f64* log2m sf))))))))
+                (sf (f64 (fxshl 1 scale))))
+           (bind ((ln-hi f64) (ln-lo f64)) (ln-reduced-dd mr)
+             (bind ((p-hi f64) (p-lo f64)) (f64-two-prod ln-hi 1.4426950408889634)
+               (let* ((q-lo (f64+ (f64+ p-lo (f64* ln-hi 2.0355273740931033e-17))
+                              (f64* ln-lo 1.4426950408889634)))
+                      (a (f64* p-hi sf))
+                      (b (f64* q-lo sf))
+                      (ai (f64-floor-i64 a))
+                      (fi (f64-floor-i64 (f64+ (f64- a (f64 ai)) b))))
+                 (fx+ (fxshl er scale) (fx+ ai fi))))))))))
 
   ;; Construct a validated ExponentialHistogram (max-buckets in [2, 160], scale in [-11, 20]).
   (def otel-exp-hist-new ((max-buckets i64) (scale i64) (zero-threshold f64)) -> (res/Result ExpHistState str)
