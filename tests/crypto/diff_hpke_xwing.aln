@@ -1,0 +1,579 @@
+;;; tests/crypto/diff_hpke_xwing.aln -- Pure-Alien RFC 9180 HPKE / X-Wing differential oracle vs OpenSSL 3.5+.
+;;; Flags: [--require] (--jobs is retired: in-process libcrypto FFI runs all 485 checks in ~2s).
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_hpke_xwing.aln --link-exe /tmp/diff_hpke --link-lib crypto && /tmp/diff_hpke
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; Curve25519 field prime p = 2^255 - 19 (RFC 9180 KEM_X25519=0x0020, KEM_XWING=0x647A).
+(def- p25519 () -> int 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+
+;; X-Wing domain-separation label ("\.//^\").
+(def- xwing-label () -> str (u/hex-decode "5c2e2f2f5e5c"))
+
+;; NIST FIPS 203 ML-KEM-768 DER OID bytes (2.16.840.1.101.3.4.4.2).
+(def- mlkem768-oid () -> str (u/hex-decode "0609608648016503040402"))
+
+;; Positive residue x mod p.
+(def- pmod ((x int) (p int)) -> int (let ((r (mod x p))) (if (< r 0) (+ r p) r)))
+
+;; Independent RFC 7748 Montgomery ladder X25519(k, u) over exact BigInt.
+(def- x25519-ladder ((k int) (x1 int) (t i64) (x2 int) (z2 int) (x3 int) (z3 int) (swap i64)) -> str
+  (let ((p (p25519)))
+    (if (fx< t 0)
+      (let ((rx (if (fx= swap 1) x3 x2)) (rz (if (fx= swap 1) z3 z2)))
+        (u/int-to-le (pmod (* rx (u/mod-inv rz p)) p) 32))
+      (let* ((bit (to-bit (mod (/ k (pow2-int t)) 2)))
+             (sw (fxxor swap bit))
+             (ax2 (if (fx= sw 1) x3 x2)) (az2 (if (fx= sw 1) z3 z2))
+             (ax3 (if (fx= sw 1) x2 x3)) (az3 (if (fx= sw 1) z2 z3))
+             (a (pmod (+ ax2 az2) p)) (b (pmod (- ax2 az2) p))
+             (c (pmod (+ ax3 az3) p)) (d (pmod (- ax3 az3) p))
+             (aa (pmod (* a a) p)) (bb (pmod (* b b) p))
+             (da (pmod (* d a) p)) (cb (pmod (* c b) p))
+             (e (pmod (- aa bb) p))
+             (s1 (pmod (+ da cb) p)) (s2 (pmod (- da cb) p))
+             (nx3 (pmod (* s1 s1) p))
+             (nz3 (pmod (* x1 (pmod (* s2 s2) p)) p))
+             (nx2 (pmod (* aa bb) p))
+             (nz2 (pmod (* e (pmod (+ aa (* 121665 e)) p)) p)))
+        (x25519-ladder k x1 (fx- t 1) nx2 nz2 nx3 nz3 bit)))))
+
+;; Narrow bit 0/1 exact int to i64.
+(def- to-bit ((b int)) -> i64 (if (= b 1) 1 0))
+
+;; Compute 2^n as exact BigInt via repeated squaring.
+(def- pow2-loop ((b int) (e i64) (acc int)) -> int
+  (if (fx<= e 0) acc (pow2-loop (* b b) (fxshr e 1) (if (fx= (fxand e 1) 1) (* acc b) acc))))
+
+;; Exact integer power 2^n.
+(def- pow2-int ((n i64)) -> int (pow2-loop 2 n 1))
+
+;; Reference X25519(sk, u), cross-checked against live OpenSSL libcrypto EVP X25519 on every call.
+(def- x25519-checked ((sk str) (u-in str)) -> str (!ffi !actors)
+  (let* ((p (p25519))
+         (b0 (fxand (byte sk 0) 248))
+         (b31 (fxor (fxand (byte sk 31) 127) 64))
+         (k (u/int-from-le (cat (u/bytes-from-list (list b0)) (sub sk 1 31) (u/bytes-from-list (list b31)))))
+         (u-masked (cat (sub u-in 0 31) (u/bytes-from-list (list (fxand (byte u-in 31) 127)))))
+         (x1 (pmod (u/int-from-le u-masked) p))
+         (ref (x25519-ladder k x1 254 1 0 x1 1 0))
+         (ossl (o/ossl-x25519 sk u-in))
+         (ok (or (equal ossl ref) (and (null ossl) (equal ref (u/bytes-fill 32 0))))))
+    (u/check! ok "X25519 ladder disagrees with OpenSSL")
+    ref))
+
+;; Basepoint u = 9 (32-byte little-endian).
+(def- x25519-base9 () -> str (cat (u/bytes-from-list (list 9)) (u/bytes-fill 31 0)))
+
+;; OpenSSL AEAD algorithm name for RFC 9180 AEAD IDs 1, 2, 3.
+(def- aead-alg ((id i64)) -> str
+  (cond ((fx= id 1) "aes-128-gcm") ((fx= id 2) "aes-256-gcm") (t "chacha20-poly1305")))
+
+;; Symmetric key length in bytes for RFC 9180 AEAD IDs 1, 2, 3.
+(def- aead-nk ((id i64)) -> i64 (if (fx= id 1) 16 32))
+
+;; Human-readable AEAD display name for RFC 9180 AEAD IDs 1, 2, 3.
+(def- aead-label ((id i64)) -> str
+  (cond ((fx= id 1) "AES-128-GCM") ((fx= id 2) "AES-256-GCM") (t "ChaCha20-Poly1305")))
+
+;; Human-readable HPKE mode display name for mode IDs 0..3.
+(def- mode-label ((m i64)) -> str
+  (cond ((fx= m 0) "Base") ((fx= m 1) "PSK") ((fx= m 2) "Auth") (t "AuthPSK")))
+
+;; RFC 9180 LabeledExtract over OpenSSL HMAC-SHA256.
+(def- labeled-extract ((sid str) (salt str) (label str) (ikm str)) -> str (!ffi !actors)
+  (o/ossl-hmac "SHA256" (if (fx= (len salt) 0) (u/bytes-fill 32 0) salt) (cat "HPKE-v1" sid label ikm)))
+
+;; Tail-recursive HKDF-Expand block loop for RFC 9180 LabeledExpand.
+(def- expand-loop ((prk str) (info str) (n i64) (i i64) (prev str) (sb !strbuf) (got i64)) -> str (!ffi !actors)
+  (if (fx>= got n)
+    (sub (strbuf-to-str sb) 0 n)
+    (let ((t-blk (o/ossl-hmac "SHA256" prk (cat prev info (u/bytes-from-list (list i))))))
+      (expand-loop prk info n (fx+ i 1) t-blk (strbuf-push-str! sb t-blk) (fx+ got 32)))))
+
+;; RFC 9180 LabeledExpand over OpenSSL HMAC-SHA256.
+(def- labeled-expand ((sid str) (prk str) (label str) (info str) (n i64)) -> str (!ffi !actors)
+  (expand-loop prk (cat (u/i2osp n 2) "HPKE-v1" sid label info) n 1 "" (strbuf-new (fx+ n 32)) 0))
+
+;; KEM suite ID: "KEM" || I2OSP(kem_id, 2).
+(def- kem-sid ((kem i64)) -> str (cat "KEM" (u/i2osp kem 2)))
+
+;; DHKEM(X25519, HKDF-SHA256) DeriveKeyPair -> (cons sk pk).
+(def- dh-derive ((ikm str)) -> (pair str str) (!ffi !actors)
+  (let* ((sid (kem-sid 32))
+         (sk (labeled-expand sid (labeled-extract sid "" "dkp_prk" ikm) "sk" "" 32)))
+    (cons sk (x25519-checked sk (x25519-base9)))))
+
+;; DHKEM(X25519, HKDF-SHA256) ExtractAndExpand.
+(def- dh-ss ((dh str) (kc str)) -> str (!ffi !actors)
+  (let ((sid (kem-sid 32)))
+    (labeled-expand sid (labeled-extract sid "" "eae_prk" dh) "shared_secret" kc 32)))
+
+;; Cached ML-KEM-768 keygen via pinned OpenSSL CLI -> (cons (cons pem-path ek) updated-cache).
+(def- mlkem-keygen ((ossl (pair str i64)) (td str) (dz str) (cache (map str (pair str str)))) -> (pair (pair str str) (map str (pair str str))) (!fs !ffi !actors)
+  (let ((hx (u/hex-encode dz)))
+    (if (has cache hx)
+      (cons (get cache hx) cache)
+      (let* ((tag (sub (u/hex-encode (o/ossl-digest "sha256" dz)) 0 16))
+             (pem (sh/path-join td (cat "k_" tag ".pem")))
+             (pub (sh/path-join td (cat "p_" tag ".der")))
+             (_g (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" "ML-KEM-768" "-pkeyopt" (cat "hexseed:" hx) "-out" pem) "" "mlkem768 genpkey"))
+             (_p (o/ossl-must-exec-exe ossl (list "pkey" "-in" pem "-pubout" "-outform" "DER" "-out" pub) "" "mlkem768 pubout"))
+             (der (read-file pub))
+             (ek (sub der (fx- (len der) 1184) (len der)))
+             (ent (cons pem ek)))
+        (cons ent (put cache hx ent))))))
+
+;; ML-KEM-768 Encaps_internal(ek, m) via pinned OpenSSL CLI -> (cons ct ss).
+(def- mlkem-encap ((ossl (pair str i64)) (td str) (ek str) (m str)) -> (pair str str) (!fs !ffi !actors)
+  (let* ((tag (sub (u/hex-encode (o/ossl-digest "sha256" (cat ek m))) 0 16))
+         (pub (sh/path-join td (cat "ep_" tag ".der")))
+         (ct-f (sh/path-join td (cat "ect_" tag)))
+         (ss-f (sh/path-join td (cat "ess_" tag)))
+         (_w (write-file pub (u/der-tlv 48 (cat (u/der-tlv 48 (mlkem768-oid)) (u/der-tlv 3 (cat (u/bytes-fill 1 0) ek))))))
+         (_e (o/ossl-must-exec-exe ossl (list "pkeyutl" "-encap" "-inkey" pub "-keyform" "DER" "-pubin"
+                                              "-out" ct-f "-secret" ss-f "-pkeyopt" (cat "hexikme:" (u/hex-encode m))) "" "mlkem768 encap")))
+    (cons (read-file ct-f) (read-file ss-f))))
+
+;; ML-KEM-768 Decaps(pem, ct) via pinned OpenSSL CLI -> ss (with FO implicit rejection).
+(def- mlkem-decap ((ossl (pair str i64)) (td str) (pem str) (ct str)) -> str (!fs !ffi !actors)
+  (let* ((tag (sub (u/hex-encode (o/ossl-digest "sha256" (cat pem ct))) 0 16))
+         (ct-f (sh/path-join td (cat "dct_" tag)))
+         (ss-f (sh/path-join td (cat "dss_" tag)))
+         (_w (write-file ct-f ct))
+         (_d (o/ossl-must-exec-exe ossl (list "pkeyutl" "-decap" "-inkey" pem "-in" ct-f "-out" ss-f) "" "mlkem768 decap")))
+    (read-file ss-f)))
+
+;; X-Wing GenerateKeyPairDerand(seed) -> (tuple seed pk pem sk-x updated-cache).
+(def- xw-keygen ((ossl (pair str i64)) (td str) (seed str) (cache (map str (pair str str)))) -> (tuple str str str str (map str (pair str str))) (!fs !ffi !actors)
+  (let* ((e (o/ossl-xof "shake256" seed 96))
+         (kg (mlkem-keygen ossl td (sub e 0 64) cache))
+         (pem (car (car kg))) (ek (cdr (car kg)))
+         (sk-x (sub e 64 96))
+         (pk-x (x25519-checked sk-x (x25519-base9))))
+    (vec seed (cat ek pk-x) pem sk-x (cdr kg))))
+
+;; X-Wing combiner SHA3-256(ss_M || ss_X || ct_X || pk_X || label).
+(def- xw-combine ((ss-m str) (ss-x str) (ct-x str) (pk-x str)) -> str (!ffi !actors)
+  (o/ossl-digest "sha3-256" (cat ss-m ss-x ct-x pk-x (xwing-label))))
+
+;; DeriveKeyPair for X25519 or X-Wing -> (tuple sk pk updated-cache).
+(def- derive-kp ((ossl (pair str i64)) (td str) (kem i64) (ikm str) (cache (map str (pair str str)))) -> (tuple str str (map str (pair str str))) (!fs !ffi !actors)
+  (if (fx= kem 32)
+    (let ((p (dh-derive ikm))) (vec (car p) (cdr p) cache))
+    (let ((x (xw-keygen ossl td (o/ossl-xof "shake256" ikm 32) cache)))
+      (vec (at x 0) (at x 1) (at x 4)))))
+
+;; RFC 9180 HPKE encryption context.
+(struct HpkeCtx (aead i64) (key str) (nonce str) (exp str) (sid str) (seq i64))
+
+;; Full scenario descriptor.
+(struct Scen (mode i64) (kem i64) (aead i64) (sk-r str) (pk-r str) (sk-s str) (pk-s str)
+             (psk str) (psk-id str) (info str) (ikm-e str)
+             (aads (list str)) (pts (list str)) (ectx (list str)) (elen i64))
+
+;; KeySchedule -> HpkeCtx.
+(def- key-schedule ((kem i64) (aead i64) (mode i64) (ss str) (info str) (psk str) (psk-id str)) -> HpkeCtx (!ffi !actors)
+  (let* ((sid (cat "HPKE" (u/i2osp kem 2) (u/i2osp 1 2) (u/i2osp aead 2)))
+         (kc (cat (u/bytes-from-list (list mode))
+                  (labeled-extract sid "" "psk_id_hash" psk-id)
+                  (labeled-extract sid "" "info_hash" info)))
+         (secret (labeled-extract sid ss "secret" psk))
+         (key (labeled-expand sid secret "key" kc (aead-nk aead)))
+         (nonce (labeled-expand sid secret "base_nonce" kc 12))
+         (exp (labeled-expand sid secret "exp" kc 32)))
+    (make-hpkectx aead key nonce exp sid 0)))
+
+;; Seal one message with sequence nonce, returning (cons ct next-ctx).
+(def- ctx-seal ((hc HpkeCtx) (aad str) (pt str)) -> (pair str HpkeCtx) (!ffi !actors)
+  (let* ((n (u/bytes-xor (hpkectx-nonce hc) (u/i2osp (hpkectx-seq hc) 12)))
+         (ct (o/ossl-aead-seal (aead-alg (hpkectx-aead hc)) (hpkectx-key hc) n aad pt))
+         (_ (u/check! (not (null ct)) "HPKE oracle seal failed")))
+    (cons (if (null ct) "" ct)
+          (make-hpkectx (hpkectx-aead hc) (hpkectx-key hc) (hpkectx-nonce hc) (hpkectx-exp hc) (hpkectx-sid hc) (fx+ (hpkectx-seq hc) 1)))))
+
+;; Open one message (sequence advances only on success), returning (cons (? pt) next-ctx).
+(def- ctx-open ((hc HpkeCtx) (aad str) (ct str)) -> (pair (? str) HpkeCtx) (!ffi !actors)
+  (let* ((n (u/bytes-xor (hpkectx-nonce hc) (u/i2osp (hpkectx-seq hc) 12)))
+         (pt (o/ossl-aead-open (aead-alg (hpkectx-aead hc)) (hpkectx-key hc) n aad ct)))
+    (if (null pt)
+      (cons nil hc)
+      (cons pt (make-hpkectx (hpkectx-aead hc) (hpkectx-key hc) (hpkectx-nonce hc) (hpkectx-exp hc) (hpkectx-sid hc) (fx+ (hpkectx-seq hc) 1))))))
+
+;; Export secret from context.
+(def- ctx-export ((hc HpkeCtx) (ectx str) (n i64)) -> str (!ffi !actors)
+  (labeled-expand (hpkectx-sid hc) (hpkectx-exp hc) "sec" ectx n))
+
+;; Seal a list of (aad, pt) messages.
+(def- seal-all ((hc HpkeCtx) (aads (list str)) (pts (list str)) (acc (list str))) -> (list str) (!ffi !actors)
+  (if (null aads)
+    (reverse acc)
+    (let ((p (ctx-seal hc (car aads) (car pts))))
+      (seal-all (cdr p) (cdr aads) (cdr pts) (cons (car p) acc)))))
+
+;; Open a list of (aad, ct) messages.
+(def- open-all ((hc HpkeCtx) (aads (list str)) (cts (list str)) (acc (list (? str)))) -> (list (? str)) (!ffi !actors)
+  (if (null aads)
+    (reverse acc)
+    (let ((p (ctx-open hc (car aads) (car cts))))
+      (open-all (cdr p) (cdr aads) (cdr cts) (cons (car p) acc)))))
+
+;; Export a list of contexts.
+(def- export-all ((hc HpkeCtx) (es (list str)) (elen i64)) -> (list str) (!ffi !actors)
+  (if (null es) nil (cons (ctx-export hc (car es) elen) (export-all hc (cdr es) elen))))
+
+;; Reference sender setup: Encap/AuthEncap + KeySchedule -> (cons enc HpkeCtx).
+(def- ref-setup-s ((ossl (pair str i64)) (td str) (sc Scen)) -> (pair str HpkeCtx) (!fs !ffi !actors)
+  (let* ((kem (scen-kem sc)) (mode (scen-mode sc)) (pk-r (scen-pk-r sc)) (sk-s (scen-sk-s sc)) (ikm-e (scen-ikm-e sc))
+         (p (if (fx= kem 32)
+              (let* ((ekp (dh-derive ikm-e)) (sk-e (car ekp)) (pk-e (cdr ekp))
+                     (dh0 (x25519-checked sk-e pk-r))
+                     (kc0 (cat pk-e pk-r))
+                     (dh1 (if (or (fx= mode 2) (fx= mode 3)) (cat dh0 (x25519-checked sk-s pk-r)) dh0))
+                     (kc1 (if (or (fx= mode 2) (fx= mode 3)) (cat kc0 (x25519-checked sk-s (x25519-base9))) kc0)))
+                (cons (dh-ss dh1 kc1) pk-e))
+              (let* ((mc (mlkem-encap ossl td (sub pk-r 0 1184) (sub ikm-e 0 32)))
+                     (pk-x (sub pk-r 1184 (len pk-r)))
+                     (sk-xe (sub ikm-e 32 64))
+                     (ct-x (x25519-checked sk-xe (x25519-base9)))
+                     (ss-x (x25519-checked sk-xe pk-x)))
+                (cons (xw-combine (cdr mc) ss-x ct-x pk-x) (cat (car mc) ct-x))))))
+    (cons (cdr p) (key-schedule kem (scen-aead sc) mode (car p) (scen-info sc) (scen-psk sc) (scen-psk-id sc)))))
+
+;; Reference receiver setup: Decap/AuthDecap + KeySchedule -> (cons HpkeCtx updated-cache).
+(def- ref-setup-r ((ossl (pair str i64)) (td str) (sc Scen) (enc str) (cache (map str (pair str str)))) -> (pair HpkeCtx (map str (pair str str))) (!fs !ffi !actors)
+  (let ((kem (scen-kem sc)) (mode (scen-mode sc)) (sk-r (scen-sk-r sc)) (pk-s (scen-pk-s sc)))
+    (if (fx= kem 32)
+      (let* ((pk-r (x25519-checked sk-r (x25519-base9)))
+             (dh0 (x25519-checked sk-r enc))
+             (kc0 (cat enc pk-r))
+             (dh1 (if (or (fx= mode 2) (fx= mode 3)) (cat dh0 (x25519-checked sk-r pk-s)) dh0))
+             (kc1 (if (or (fx= mode 2) (fx= mode 3)) (cat kc0 pk-s) kc0))
+             (ss (dh-ss dh1 kc1)))
+        (cons (key-schedule kem (scen-aead sc) mode ss (scen-info sc) (scen-psk sc) (scen-psk-id sc)) cache))
+      (let* ((xw (xw-keygen ossl td sk-r cache))
+             (pk (at xw 1)) (pem (at xw 2)) (sk-x (at xw 3)) (c1 (at xw 4))
+             (ss-m (mlkem-decap ossl td pem (sub enc 0 1088)))
+             (ct-x (sub enc 1088 (len enc)))
+             (ss (xw-combine ss-m (x25519-checked sk-x ct-x) ct-x (sub pk 1184 (len pk)))))
+        (cons (key-schedule kem (scen-aead sc) mode ss (scen-info sc) (scen-psk sc) (scen-psk-id sc)) c1)))))
+
+;; Call diff_hpke_xwing_driver.aln RPC entry point under a 120s deadline; raises on timeout/crash/non-zero exit.
+(def- rpc ((bin str) (fields (list str))) -> str (!fs-ro !ffi !exec !actors)
+  (let* ((req (u/join-sep fields " "))
+         (r (u/exec-timeout 120 nil (list bin "--call" "rpc" "--arg" req) ""))
+         (out (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx>= (len out) 2) (fx= (byte out 0) 34) (fx= (byte out (fx- (len out) 1)) 34))
+      (sub out 1 (fx- (len out) 1))
+      (error (cat "diff_hpke_xwing: rpc failed (rc=" (str (at r 0)) "): " (at r 2) " out=" out)))))
+
+;; Encode a list of byte strings as comma-separated hex tokens ("-" when empty).
+(def- hexl ((xs (list str))) -> str
+  (if (null xs) "-" (u/join-sep (hexl-map xs) ",")))
+
+;; Map u/hex-tok over a list of byte strings.
+(def- hexl-map ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (u/hex-tok (car xs)) (hexl-map (cdr xs)))))
+
+;; Decode comma-separated driver tokens ("ERR" -> nil, else raw bytes).
+(def- parse-toks ((field str)) -> (list (? str))
+  (if (equal field "") nil (parse-toks-loop (u/split-char field ","))))
+
+;; Decode a list of hex/ERR tokens into optional byte strings.
+(def- parse-toks-loop ((xs (list str))) -> (list (? str))
+  (if (null xs) nil (cons (if (equal (car xs) "ERR") nil (u/unhex-tok (car xs))) (parse-toks-loop (cdr xs)))))
+
+;; Invoke Alien sender RPC -> nil on ERR, else #(enc key nonce exp cts exports).
+(def- alien-seal ((bin str) (sc Scen)) -> (? (tuple str str str str (list (? str)) (list (? str)))) (!fs-ro !ffi !exec !actors)
+  (let ((out (rpc bin (list "seal" (str (scen-mode sc)) (str (scen-kem sc)) (str (scen-aead sc))
+                            (u/hex-tok (scen-pk-r sc)) (u/hex-tok (scen-info sc))
+                            (u/hex-tok (scen-psk sc)) (u/hex-tok (scen-psk-id sc))
+                            (u/hex-tok (scen-sk-s sc)) (u/hex-tok (scen-ikm-e sc))
+                            (hexl (scen-aads sc)) (hexl (scen-pts sc))
+                            (hexl (scen-ectx sc)) (str (scen-elen sc))))))
+    (if (s/starts-with out "ERR")
+      nil
+      (let ((ps (u/split-char out ":")))
+        (vec (u/hex-decode (nth 0 ps)) (u/hex-decode (nth 1 ps)) (u/hex-decode (nth 2 ps))
+             (u/hex-decode (nth 3 ps)) (parse-toks (nth 4 ps)) (parse-toks (nth 5 ps)))))))
+
+;; Invoke Alien receiver RPC -> nil on ERR, else #(key nonce exp pts exports).
+(def- alien-open ((bin str) (sc Scen) (enc str) (aads (list str)) (cts (list str)))
+                 -> (? (tuple str str str (list (? str)) (list (? str)))) (!fs-ro !ffi !exec !actors)
+  (let ((out (rpc bin (list "open" (str (scen-mode sc)) (str (scen-kem sc)) (str (scen-aead sc))
+                            (u/hex-tok enc) (u/hex-tok (scen-sk-r sc)) (u/hex-tok (scen-info sc))
+                            (u/hex-tok (scen-psk sc)) (u/hex-tok (scen-psk-id sc))
+                            (u/hex-tok (scen-pk-s sc)) (hexl aads) (hexl cts)
+                            (hexl (scen-ectx sc)) (str (scen-elen sc))))))
+    (if (s/starts-with out "ERR")
+      nil
+      (let ((ps (u/split-char out ":")))
+        (vec (u/hex-decode (nth 0 ps)) (u/hex-decode (nth 1 ps)) (u/hex-decode (nth 2 ps))
+             (parse-toks (nth 3 ps)) (parse-toks (nth 4 ps)))))))
+
+;; Unwrap a list of (? str) into (list str) (asserting none are nil).
+(def- unwrap-strs ((xs (list (? str)))) -> (list str)
+  (if (null xs)
+    nil
+    (let ((v (car xs)))
+      (u/check! (not (null v)) "unexpected ERR token")
+      (cons (if (null v) "" v) (unwrap-strs (cdr xs))))))
+
+;; Wrap a list of str into (list (? str)) for direct equality comparison.
+(def- wrap-strs ((xs (list str))) -> (list (? str))
+  (if (null xs) nil (cons (car xs) (wrap-strs (cdr xs)))))
+
+;; Verify Alien and oracle open results match identically (returns (cons checks-added cache)).
+(def- cmp-opens ((ossl (pair str i64)) (td str) (bin str) (lbl str) (sc Scen) (enc str) (aads (list str)) (cts (list str))
+                 (cache (map str (pair str str)))) -> (pair i64 (map str (pair str str))) (!fs !ffi !exec !actors)
+  (let* ((rp (ref-setup-r ossl td sc enc cache))
+         (want (open-all (car rp) aads cts nil))
+         (got (alien-open bin sc enc aads cts))
+         (ok (and (not (null got)) (equal (at got 3) want))))
+    (u/check! ok lbl)
+    (cons 1 (cdr rp))))
+
+;; Run all tamper rejection checks for one scenario.
+(def- run-tamper ((ossl (pair str i64)) (td str) (bin str) (tag str) (sc Scen) (enc str) (cts (list str))
+                  (cache (map str (pair str str)))) -> (pair i64 (map str (pair str str))) (!fs !ffi !exec !actors)
+  (let* ((aads (scen-aads sc)) (c0 (nth 0 cts)) (c1 (nth 1 cts)) (c2 (nth 2 cts))
+         (a0 (nth 0 aads)) (a1 (nth 1 aads)) (a2 (nth 2 aads))
+         (p1 (cmp-opens ossl td bin (cat tag ": tag flip seq 1") sc enc aads (list c0 (u/bytes-flip-byte c1 (fx- (len c1) 1) 1) c2) cache))
+         (p2 (cmp-opens ossl td bin (cat tag ": ct flip seq 0") sc enc aads (list (u/bytes-flip-byte c0 0 1) c1 c2) (cdr p1)))
+         (p3 (cmp-opens ossl td bin (cat tag ": mod AAD seq 2") sc enc (list a0 a1 (cat a2 "!")) cts (cdr p2)))
+         (p4 (cmp-opens ossl td bin (cat tag ": reorder") sc enc aads (list c1 c0 c2) (cdr p3)))
+         (p5 (cmp-opens ossl td bin (cat tag ": trunc tag") sc enc aads (list (sub c0 0 (fx- (len c0) 1)) c1 c2) (cdr p4)))
+         (sc-info (make-scen (scen-mode sc) (scen-kem sc) (scen-aead sc) (scen-sk-r sc) (scen-pk-r sc)
+                             (scen-sk-s sc) (scen-pk-s sc) (scen-psk sc) (scen-psk-id sc) (cat (scen-info sc) "x")
+                             (scen-ikm-e sc) aads (scen-pts sc) (scen-ectx sc) (scen-elen sc)))
+         (p6 (cmp-opens ossl td bin (cat tag ": wrong info") sc-info enc aads cts (cdr p5)))
+         (p7 (if (fx> (len (scen-psk sc)) 0)
+               (let ((sc-psk (make-scen (scen-mode sc) (scen-kem sc) (scen-aead sc) (scen-sk-r sc) (scen-pk-r sc)
+                                        (scen-sk-s sc) (scen-pk-s sc) (u/bytes-flip-byte (scen-psk sc) 0 1) (scen-psk-id sc)
+                                        (scen-info sc) (scen-ikm-e sc) aads (scen-pts sc) (scen-ectx sc) (scen-elen sc))))
+                 (cmp-opens ossl td bin (cat tag ": wrong PSK") sc-psk enc aads cts (cdr p6)))
+               (cons 0 (cdr p6))))
+         (p8 (if (or (fx= (scen-mode sc) 2) (fx= (scen-mode sc) 3))
+               (let* ((other (cdr (dh-derive (u/pat-167 32 99))))
+                      (sc-pks (make-scen (scen-mode sc) (scen-kem sc) (scen-aead sc) (scen-sk-r sc) (scen-pk-r sc)
+                                         (scen-sk-s sc) other (scen-psk sc) (scen-psk-id sc)
+                                         (scen-info sc) (scen-ikm-e sc) aads (scen-pts sc) (scen-ectx sc) (scen-elen sc))))
+                 (cmp-opens ossl td bin (cat tag ": wrong pkS") sc-pks enc aads cts (cdr p7)))
+               (cons 0 (cdr p7)))))
+    (cons (fx+ 6 (fx+ (car p7) (car p8))) (cdr p8))))
+
+;; Run full bidirectional comparison for one scenario, returning (cons checks-count updated-cache).
+(def- run-scenario ((ossl (pair str i64)) (td str) (bin str) (sc Scen) (cache (map str (pair str str)))) -> (pair i64 (map str (pair str str))) (!fs !ffi !exec !actors)
+  (let* ((tag (cat (mode-label (scen-mode sc)) " " (if (fx= (scen-kem sc) 25722) "X-Wing" "X25519") " " (aead-label (scen-aead sc))))
+         (sp (ref-setup-s ossl td sc)) (enc (car sp)) (hc (cdr sp))
+         (ref-cts (seal-all hc (scen-aads sc) (scen-pts sc) nil))
+         (ref-exp (export-all hc (scen-ectx sc) (scen-elen sc)))
+         (got-s (alien-seal bin sc)))
+    (if (null got-s)
+      (error (cat tag ": Alien sender setup failed"))
+      (let* ((a-enc (at got-s 0)) (a-key (at got-s 1)) (a-nonce (at got-s 2)) (a-exp (at got-s 3))
+             (a-cts-o (at got-s 4)) (a-exp-o (at got-s 5))
+             (_1 (u/check! (equal a-enc enc) (cat tag ": enc")))
+             (_2 (u/check! (equal a-key (hpkectx-key hc)) (cat tag ": key")))
+             (_3 (u/check! (equal a-nonce (hpkectx-nonce hc)) (cat tag ": base_nonce")))
+             (_4 (u/check! (equal a-exp (hpkectx-exp hc)) (cat tag ": exporter_secret")))
+             (_5 (u/check! (equal a-cts-o (wrap-strs ref-cts)) (cat tag ": Seal seqs")))
+             (_6 (u/check! (equal a-exp-o (wrap-strs ref-exp)) (cat tag ": Export")))
+             (rp (ref-setup-r ossl td sc a-enc cache))
+             (o-pts (open-all (car rp) (scen-aads sc) (unwrap-strs a-cts-o) nil))
+             (_7 (u/check! (equal o-pts (wrap-strs (scen-pts sc))) (cat tag ": oracle opens Alien")))
+             (got-r (alien-open bin sc enc (scen-aads sc) ref-cts)))
+        (if (null got-r)
+          (error (cat tag ": Alien receiver setup failed"))
+          (let* ((_8 (u/check! (and (equal (at got-r 0) (hpkectx-key hc))
+                                    (equal (at got-r 1) (hpkectx-nonce hc))
+                                    (equal (at got-r 2) (hpkectx-exp hc))) (cat tag ": receiver key schedule")))
+                 (_9 (u/check! (equal (at got-r 3) (wrap-strs (scen-pts sc))) (cat tag ": Alien opens oracle")))
+                 (_10 (u/check! (equal (at got-r 4) (wrap-strs ref-exp)) (cat tag ": receiver Export")))
+                 (tp (run-tamper ossl td bin tag sc enc ref-cts (cdr rp))))
+            (cons (fx+ 18 (car tp)) (cdr tp))))))))
+
+;; Construct one scenario for (mode, kem, aead, salt).
+(def- make-scen-for ((ossl (pair str i64)) (td str) (mode i64) (kem i64) (aead i64) (salt i64)
+                     (cache (map str (pair str str)))) -> (pair Scen (map str (pair str str))) (!fs !ffi !exec !actors)
+  (let* ((kr (derive-kp ossl td kem (u/pat-167 32 (fx+ 40 salt)) cache))
+         (ks (if (or (fx= mode 2) (fx= mode 3)) (dh-derive (u/pat-167 32 (fx+ 60 salt))) (cons "" "")))
+         (psk (if (or (fx= mode 1) (fx= mode 3)) (u/pat-167 32 (fx+ 80 salt)) ""))
+         (psk-id (if (or (fx= mode 1) (fx= mode 3)) (cat "psk-id-" (str salt)) ""))
+         (sc (make-scen mode kem aead (at kr 0) (at kr 1) (car ks) (cdr ks) psk psk-id
+                        (cat "Alien HPKE diff " (u/bytes-from-list (list salt)))
+                        (u/pat-167 (if (fx= kem 25722) 64 32) (fx+ 20 salt))
+                        (list "" (u/pat-167 13 salt) (u/pat-167 64 (fx+ salt 1)))
+                        (list (u/pat-167 1 salt) "" (u/pat-167 257 (fx+ salt 2)))
+                        (list "" "TestContext" (u/pat-167 40 salt))
+                        (fx+ 32 salt))))
+    (cons sc (at kr 2))))
+
+;; Validate the oracle against RFC 9180 A.1.1 (AES-128-GCM) & A.2.1 (ChaCha20-Poly1305) vectors.
+(def- check-rfc-vectors ((ossl (pair str i64)) (td str)) -> i64 (!fs !ffi !actors)
+  (let* ((info (u/hex-decode "4f6465206f6e2061204772656369616e2055726e"))
+         (pt (u/hex-decode "4265617574792069732074727574682c20747275746820626561757479"))
+         (aad0 (u/hex-decode "436f756e742d30"))
+         (k1 (dh-derive (u/hex-decode "6db9df30aa07dd42ee5e8181afdb977e538f5e1fec8a06223f33f7013e525037")))
+         (s1 (make-scen 0 32 1 (car k1) (cdr k1) "" "" "" "" info
+                        (u/hex-decode "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234") nil nil nil 32))
+         (hc1 (cdr (ref-setup-s ossl td s1)))
+         (_1 (u/check! (equal (u/hex-encode (hpkectx-key hc1)) "4531685d41d65f03dc48f6b8302c05b0") "RFC 9180 A.1.1 key"))
+         (_2 (u/check! (equal (u/hex-encode (car (ctx-seal hc1 aad0 pt)))
+                              "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a") "RFC 9180 A.1.1 ct0"))
+         (k2 (dh-derive (u/hex-decode "b2f9909b798c5b6e840c02b922666e11653598f6d247f18b5f9e026e2704e0f0")))
+         (s2 (make-scen 0 32 3 (car k2) (cdr k2) "" "" "" "" info
+                        (u/hex-decode "700b69593b89a31932e8d769b61a1e044d3808729d8d4a969f8c268548375074") nil nil nil 32))
+         (hc2 (cdr (ref-setup-s ossl td s2)))
+         (_3 (u/check! (equal (u/hex-encode (car (ctx-seal hc2 aad0 pt)))
+                              "739cc0e885fc0d4eece5db1cf1829fb264445faa62d0c4ba3a1b8b25e7489e39dd18a3f97ff6038ed5f76d708b") "RFC 9180 A.2.1 ct0")))
+    3))
+
+;; Check DeriveKeyPair (X25519 + X-Wing) and X-Wing GenerateKeyPairDerand (13 checks).
+(def- check-keypairs ((ossl (pair str i64)) (td str) (bin str) (cache (map str (pair str str)))) -> (pair i64 (map str (pair str str))) (!fs !ffi !exec !actors)
+  (let* ((dh-ikms (list (u/pat-167 32 1) (u/pat-167 32 2) (u/pat-167 64 3) (u/bytes-fill 32 0) (u/bytes-fill 48 255)))
+         (_d (check-dh-kps bin dh-ikms 0))
+         (xw-seeds (list (u/bytes-fill 32 0) (u/bytes-fill 32 255) (u/pat-167 32 5) (u/pat-167 32 6)))
+         (c1 (check-xw-seeds ossl td bin xw-seeds 0 cache))
+         (xw-ikms (list (u/pat-167 32 7) (u/pat-167 48 8)))
+         (c2 (check-xw-ikms ossl td bin xw-ikms 0 c1))
+         (_r1 (u/check! (s/starts-with (rpc bin (list "kp" "32" (u/hex-encode (u/pat-167 31 1)))) "ERR") "X25519 31B ikm"))
+         (_r2 (u/check! (s/starts-with (rpc bin (list "xwkg" (u/hex-encode (u/pat-167 31 1)))) "ERR") "X-Wing 31B seed")))
+    (cons 13 c2)))
+
+;; Verify DHKEM(X25519) DeriveKeyPair against Alien driver across test IKMs.
+(def- check-dh-kps ((bin str) (xs (list str)) (i i64)) -> nil (!fs-ro !ffi !exec !actors)
+  (if (null xs) nil
+    (let ((p (dh-derive (car xs))))
+      (u/check! (equal (rpc bin (list "kp" "32" (u/hex-encode (car xs)))) (cat (u/hex-encode (car p)) ":" (u/hex-encode (cdr p))))
+                (cat "DHKEM DeriveKeyPair #" (str i)))
+      (check-dh-kps bin (cdr xs) (fx+ i 1)))))
+
+;; Verify X-Wing GenerateKeyPairDerand against Alien driver across test seeds.
+(def- check-xw-seeds ((ossl (pair str i64)) (td str) (bin str) (xs (list str)) (i i64) (cache (map str (pair str str)))) -> (map str (pair str str)) (!fs !ffi !exec !actors)
+  (if (null xs) cache
+    (let ((r (xw-keygen ossl td (car xs) cache)))
+      (u/check! (equal (rpc bin (list "xwkg" (u/hex-encode (car xs)))) (cat (u/hex-encode (at r 0)) ":" (u/hex-encode (at r 1))))
+                (cat "X-Wing GenerateKeyPairDerand #" (str i)))
+      (check-xw-seeds ossl td bin (cdr xs) (fx+ i 1) (at r 4)))))
+
+;; Verify X-Wing DeriveKeyPair against Alien driver across test IKMs.
+(def- check-xw-ikms ((ossl (pair str i64)) (td str) (bin str) (xs (list str)) (i i64) (cache (map str (pair str str)))) -> (map str (pair str str)) (!fs !ffi !exec !actors)
+  (if (null xs) cache
+    (let ((r (derive-kp ossl td 25722 (car xs) cache)))
+      (u/check! (equal (rpc bin (list "kp" "25722" (u/hex-encode (car xs)))) (cat (u/hex-encode (at r 0)) ":" (u/hex-encode (at r 1))))
+                (cat "X-Wing DeriveKeyPair #" (str i)))
+      (check-xw-ikms ossl td bin (cdr xs) (fx+ i 1) (at r 2)))))
+
+;; Run X-Wing FO implicit rejection at positions (0, 544, 1087) + tampered ct_X for one AEAD.
+(def- xwing-fo-aead ((ossl (pair str i64)) (td str) (bin str) (aead i64) (cache (map str (pair str str)))) -> (pair i64 (map str (pair str str))) (!fs !ffi !exec !actors)
+  (let* ((mp (make-scen-for ossl td 0 25722 aead 9 cache)) (sc (car mp)) (c1 (cdr mp))
+         (sp (ref-setup-s ossl td sc)) (enc (car sp)) (hc (cdr sp))
+         (cts (seal-all hc (scen-aads sc) (scen-pts sc) nil))
+         (c2 (xwing-fo-pos ossl td bin sc hc enc cts (list 0 544 1087) c1))
+         (badx (u/bytes-flip-byte enc 1093 16))
+         (rx (ref-setup-r ossl td sc badx c2))
+         (gotx (alien-open bin sc badx (scen-aads sc) cts))
+         (_x (u/check! (and (not (null gotx))
+                            (equal (at gotx 0) (hpkectx-key (car rx)))
+                            (equal (at gotx 1) (hpkectx-nonce (car rx)))
+                            (equal (at gotx 2) (hpkectx-exp (car rx)))
+                            (equal (at gotx 3) (list nil nil nil)))
+                       "X-Wing tampered ct_X")))
+    (cons 10 (cdr rx))))
+
+;; Verify X-Wing FO implicit rejection at each tampered ciphertext byte position in ps.
+(def- xwing-fo-pos ((ossl (pair str i64)) (td str) (bin str) (sc Scen) (hc HpkeCtx) (enc str) (cts (list str))
+                    (ps (list i64)) (cache (map str (pair str str)))) -> (map str (pair str str)) (!fs !ffi !exec !actors)
+  (if (null ps) cache
+    (let* ((bad (u/bytes-flip-byte enc (car ps) 1))
+           (rp (ref-setup-r ossl td sc bad cache)) (rc (car rp))
+           (got (alien-open bin sc bad (scen-aads sc) cts))
+           (ok (and (not (null got))
+                    (equal (at got 0) (hpkectx-key rc)) (equal (at got 1) (hpkectx-nonce rc)) (equal (at got 2) (hpkectx-exp rc))
+                    (not (equal (at got 0) (hpkectx-key hc)))
+                    (equal (at got 3) (list nil nil nil)))))
+      (u/check! ok (cat "X-Wing FO implicit rejection pos " (str (car ps))))
+      (xwing-fo-pos ossl td bin sc hc enc cts (cdr ps) (cdr rp)))))
+
+;; Run all X-Wing adversarial + policy checks (25 checks).
+(def- xwing-adversarial ((ossl (pair str i64)) (td str) (bin str) (cache (map str (pair str str)))) -> i64 (!fs !ffi !exec !actors)
+  (let* ((p1 (xwing-fo-aead ossl td bin 1 cache))
+         (p2 (xwing-fo-aead ossl td bin 3 (cdr p1)))
+         (mp (make-scen-for ossl td 0 25722 1 9 (cdr p2))) (sc (car mp)) (c3 (cdr mp))
+         (enc (car (ref-setup-s ossl td sc)))
+         (_1 (u/check! (null (alien-open bin sc (cat (sub enc 0 1088) (u/bytes-fill 32 0)) (list "") (list (u/bytes-fill 16 120)))) "X-Wing low-order ct_X"))
+         (_2 (u/check! (null (alien-open bin sc (sub enc 0 1119) (list "") (list (u/bytes-fill 16 120)))) "X-Wing 1119B enc"))
+         (m2 (make-scen-for ossl td 2 25722 1 9 c3))
+         (_3 (u/check! (null (alien-seal bin (car m2))) "X-Wing Auth fails closed"))
+         (m3 (make-scen-for ossl td 3 25722 1 9 (cdr m2)))
+         (_4 (u/check! (null (alien-seal bin (car m3))) "X-Wing AuthPSK fails closed"))
+         (sc63 (make-scen 0 25722 1 (scen-sk-r sc) (scen-pk-r sc) "" "" "" "" (scen-info sc) (u/pat-167 63 1)
+                          (scen-aads sc) (scen-pts sc) (scen-ectx sc) (scen-elen sc)))
+         (_5 (u/check! (null (alien-seal bin sc63)) "X-Wing 63B ikmE rejected")))
+    (fx+ 5 (fx+ (car p1) (car p2)))))
+
+;; Run a list of (mode, kem, aead, salt) scenario specs sequentially sharing the ML-KEM key cache.
+(def- run-spec-list ((ossl (pair str i64)) (td str) (bin str) (specs (list (tuple i64 i64 i64 i64)))
+                     (cache (map str (pair str str))) (acc i64)) -> (pair i64 (map str (pair str str))) (!fs !ffi !exec !actors)
+  (if (null specs)
+    (cons acc cache)
+    (let* ((sp (car specs))
+           (mp (make-scen-for ossl td (at sp 0) (at sp 1) (at sp 2) (at sp 3) cache))
+           (rp (run-scenario ossl td bin (car mp) (cdr mp))))
+      (run-spec-list ossl td bin (cdr specs) (cdr rp) (fx+ acc (car rp))))))
+
+;; Parse standalone CLI flags (--require); rejects unknown or retired flags (incl. --jobs).
+(def- parse-args ((args (list str)) (req bool)) -> bool
+  (cond
+    ((null args) req)
+    ((equal (car args) "--require") (parse-args (cdr args) t))
+    (t (error (cat "diff_hpke_xwing: unknown argument: " (car args))))))
+
+;; Entry point: verify RFC 9180 HPKE (X25519 + X-Wing) across all modes and AEADs vs OpenSSL 3.5+.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((req (parse-args (cdr (sys-argv)) nil))
+         (root (sh/cwd))
+         (alien (sh/path-join root "build/alien"))
+         (ossl (o/ossl-open-openssl)))
+    (cond
+      ((null ossl)
+       (if req
+         (progn (print "[FAIL] diff_hpke_xwing: --require set and openssl not found") 1)
+         (progn (print "[SKIP] diff_hpke_xwing: openssl not found") 0)))
+      ((not (sh/exec-p alien))
+       (o/ossl-close-exe ossl)
+       (if req
+         (progn (print "[FAIL] diff_hpke_xwing: --require set and build/alien not found") 1)
+         (progn (print "[SKIP] diff_hpke_xwing: build/alien not found") 0)))
+      ((not (o/ossl-exe-has-kems ossl (list "ML-KEM-768") "diff_hpke_xwing"))
+       (o/ossl-close-exe ossl)
+       (if req
+         (progn (print "[FAIL] diff_hpke_xwing: --require set and openssl lacks ML-KEM-768") 1)
+         (progn (print "[SKIP] diff_hpke_xwing: openssl without ML-KEM-768 (need OpenSSL 3.5+)") 0)))
+      (t
+       (sh/with-temp-dir "alien_hpke"
+         (lambda (td)
+           (let* ((bin (sh/path-join td "hpke_rpc"))
+                  (_c (u/must-exec (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                         "--file" "tests/crypto/diff_hpke_xwing_driver.aln" "--bin" bin) "" "compile hpke_rpc"))
+                  (oc (check-rfc-vectors ossl td))
+                  (kp (check-keypairs ossl td bin (make-map)))
+                  (specs (list
+                           (vec 0 32 1 1) (vec 0 32 2 2) (vec 0 32 3 3)
+                           (vec 1 32 1 4) (vec 1 32 2 5) (vec 1 32 3 6)
+                           (vec 2 32 1 7) (vec 2 32 2 8) (vec 2 32 3 9)
+                           (vec 3 32 1 10) (vec 3 32 2 11) (vec 3 32 3 12)
+                           (vec 0 25722 1 21) (vec 0 25722 2 22) (vec 0 25722 3 23)
+                           (vec 1 25722 1 24) (vec 1 25722 2 25) (vec 1 25722 3 26)))
+                  (sr (run-spec-list ossl td bin specs (cdr kp) (car kp)))
+                  (ac (xwing-adversarial ossl td bin (cdr sr)))
+                  (total (fx+ (car sr) ac)))
+             (o/ossl-close-exe ossl)
+             (print (cat "HPKE / X-Wing differential: " (str total) " Alien-vs-oracle checks, " (str oc) "+ oracle self-checks, 0 mismatches"))
+             (u/check! (fx>= total 150) "expected >= 150 checks")
+             (print "ALL_HPKE_XWING_DIFF_OK")
+             0)))))))

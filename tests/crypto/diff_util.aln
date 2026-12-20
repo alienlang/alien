@@ -1,0 +1,611 @@
+;;; tests/crypto/diff_util.aln -- Pure-Alien utilities for OpenSSL 3.5+ differential test drivers.
+;;; Provides hex, deterministic SplitMix64 PRNG, byte/BigInt/DER/Base64url codecs, and subprocess helpers
+;;; without importing any Alien lib/crypto*.aln module under test (strict oracle isolation).
+
+(module diff_util
+  (export hex-encode hex-decode hex-tok unhex-tok
+          bytes-fill bytes-from-list bytes-flip-byte bytes-xor
+          u32-le-bytes u32-be-bytes u64-le-bytes u64-be-bytes u32-le-at
+          i2osp int-from-be int-to-be int-from-le int-to-le mod-pow mod-inv
+          Rng rng-new rng-step rng-sub rng-range rng-randint rng-bytes rng-choice rng-flip-bit
+          pat-gcm pat-167 det-bytes
+          der-tlv der-oid der-uint der-ecdsa-to-p1363 p1363-to-der-ecdsa
+          b64u-encode b64u-decode b64-std-encode uint-b64u
+          split-char join-sep strip-alien-quotes quote-alien-str parse-int-dec parse-i64-dec
+          inherited-env exec-timeout must-exec must-exec-env must-exec-timeout must-exec-env-timeout
+          check! noncanonical-ek)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  (extern-c c-getenv-u "getenv" ((name c-str)) -> c-ptr)
+
+  (type Rng int)
+
+  ;; Narrow an exact integer proven within fixnum range to i64.
+  (def- to-i64 ((x int)) -> i64
+    (if (fixnump x) x (error "diff_util: expected fixnum")))
+
+  ;; Lowercase hex alphabet for 4-bit nibble lookup.
+  (def- hex-ch ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Decode one ASCII hex digit into 0..15 or error.
+  (def- hex-nib ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t (error (cat "diff_util: bad hex byte " (str c))))))
+
+  ;; Tail-recursive lowercase hex encoder into an affine !strbuf.
+  (def- hex-enc-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte src i))
+             ((sb !strbuf) (strbuf-push-byte! sb (hex-ch (fxshr b 4))))
+             ((sb !strbuf) (strbuf-push-byte! sb (hex-ch (fxand b 15)))))
+        (hex-enc-loop src (fx+ i 1) n sb))))
+
+  ;; Encode raw bytes string to lowercase hexadecimal.
+  (def hex-encode ((src str)) -> str
+    (hex-enc-loop src 0 (len src) (strbuf-new (fx* 2 (len src)))))
+
+  ;; Tail-recursive hex decoder into an affine !strbuf.
+  (def- hex-dec-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((hi (hex-nib (byte h i)))
+            (lo (hex-nib (byte h (fx+ i 1)))))
+        (hex-dec-loop h (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo))))))
+
+  ;; Decode even-length hexadecimal string into raw bytes.
+  (def hex-decode ((h str)) -> str
+    (let ((n (len h)))
+      (if (not (fx= (fxand n 1) 0))
+        (error (cat "diff_util: odd hex length " (str n)))
+        (hex-dec-loop h 0 n (strbuf-new (fxshr n 1))))))
+
+  ;; Encode raw bytes as hex or "-" when empty (matching RPC protocol).
+  (def hex-tok ((b str)) -> str
+    (if (fx= (len b) 0) "-" (hex-encode b)))
+
+  ;; Decode RPC hex token ("-" -> empty string).
+  (def unhex-tok ((h str)) -> str
+    (if (or (equal h "-") (equal h "")) "" (hex-decode h)))
+
+  ;; Tail-recursive fill loop.
+  (def- fill-loop ((i i64) (n i64) (v i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (fill-loop (fx+ i 1) n v (strbuf-push-byte! sb v))))
+
+  ;; Construct an n-byte string filled with byte v (0..255).
+  (def bytes-fill ((n i64) (v i64)) -> str
+    (fill-loop 0 n (fxand v 255) (strbuf-new n)))
+
+  ;; Tail-recursive byte-list to string encoder.
+  (def- list-bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (list-bytes-loop (cdr xs) (strbuf-push-byte! sb (fxand (car xs) 255)))))
+
+  ;; Construct a raw byte string from a list of byte values.
+  (def bytes-from-list ((xs (list i64))) -> str
+    (list-bytes-loop xs (strbuf-new (len xs))))
+
+  ;; Flip byte at index pos by XORing with mask.
+  (def bytes-flip-byte ((src str) (pos i64) (mask i64)) -> str
+    (let* ((n (len src))
+           (b (fxxor (byte src pos) (fxand mask 255)))
+           ((sb !strbuf) (strbuf-new n))
+           ((sb !strbuf) (if (fx> pos 0) (strbuf-push-str! sb (sub src 0 pos)) sb))
+           ((sb !strbuf) (strbuf-push-byte! sb b))
+           ((sb !strbuf) (if (fx< (fx+ pos 1) n) (strbuf-push-str! sb (sub src (fx+ pos 1) n)) sb)))
+      (strbuf-to-str sb)))
+
+  ;; Tail-recursive bytewise XOR loop.
+  (def- xor-loop ((a str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (xor-loop a b (fx+ i 1) n (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
+
+  ;; Bytewise XOR of two equal-length byte strings.
+  (def bytes-xor ((a str) (b str)) -> str
+    (let ((n (if (fx< (len a) (len b)) (len a) (len b))))
+      (xor-loop a b 0 n (strbuf-new n))))
+
+  ;; Encode unsigned 32-bit integer as 4 little-endian bytes.
+  (def u32-le-bytes ((v int)) -> str
+    (let* (((sb !strbuf) (strbuf-new 4))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and v 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr v 8) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr v 16) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr v 24) 255)))))
+      (strbuf-to-str sb)))
+
+  ;; Encode unsigned 32-bit integer as 4 big-endian bytes.
+  (def u32-be-bytes ((v int)) -> str
+    (let* (((sb !strbuf) (strbuf-new 4))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr v 24) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr v 16) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and (u64-shr v 8) 255))))
+           ((sb !strbuf) (strbuf-push-byte! sb (to-i64 (u64-and v 255)))))
+      (strbuf-to-str sb)))
+
+  ;; Encode unsigned 64-bit integer as 8 little-endian bytes.
+  (def u64-le-bytes ((v int)) -> str
+    (int-to-le v 8))
+
+  ;; Encode unsigned 64-bit integer as 8 big-endian bytes.
+  (def u64-be-bytes ((v int)) -> str
+    (int-to-be v 8))
+
+  ;; Read unsigned 32-bit little-endian integer at byte offset off.
+  (def u32-le-at ((src str) (off i64)) -> i64
+    (fxor (byte src off)
+      (fxor (fxshl (byte src (fx+ off 1)) 8)
+        (fxor (fxshl (byte src (fx+ off 2)) 16)
+              (fxshl (byte src (fx+ off 3)) 24)))))
+
+  ;; Big-endian fixed-width unsigned integer encoding (RFC 9180 I2OSP).
+  (def i2osp ((v int) (w i64)) -> str
+    (int-to-be v w))
+
+  ;; Tail-recursive big-endian byte string to non-negative BigInt decoder.
+  (def- be-loop ((src str) (i i64) (n i64) (acc int)) -> int
+    (if (fx>= i n)
+      acc
+      (be-loop src (fx+ i 1) n (+ (* acc 256) (byte src i)))))
+
+  ;; Decode big-endian unsigned bytes to exact integer.
+  (def int-from-be ((src str)) -> int
+    (be-loop src 0 (len src) 0))
+
+  ;; Tail-recursive big-endian byte collector (extracts lowest byte per step, prepends to list).
+  (def- to-be-rev ((v int) (rem i64) (acc (list i64))) -> (list i64)
+    (if (fx<= rem 0)
+      acc
+      (to-be-rev (/ v 256) (fx- rem 1) (cons (to-i64 (mod v 256)) acc))))
+
+  ;; Encode non-negative exact integer into exactly w big-endian bytes.
+  (def int-to-be ((v int) (w i64)) -> str
+    (bytes-from-list (to-be-rev v w nil)))
+
+  ;; Tail-recursive little-endian byte string to non-negative BigInt decoder.
+  (def- le-loop ((src str) (i i64) (acc int)) -> int
+    (if (fx< i 0)
+      acc
+      (le-loop src (fx- i 1) (+ (* acc 256) (byte src i)))))
+
+  ;; Decode little-endian unsigned bytes to exact integer.
+  (def int-from-le ((src str)) -> int
+    (le-loop src (fx- (len src) 1) 0))
+
+  ;; Tail-recursive little-endian byte emitter.
+  (def- to-le-loop ((v int) (i i64) (w i64) (sb !strbuf)) -> str
+    (if (fx>= i w)
+      (strbuf-to-str sb)
+      (to-le-loop (/ v 256) (fx+ i 1) w (strbuf-push-byte! sb (to-i64 (mod v 256))))))
+
+  ;; Encode non-negative exact integer into exactly w little-endian bytes.
+  (def int-to-le ((v int) (w i64)) -> str
+    (to-le-loop v 0 w (strbuf-new w)))
+
+  ;; Tail-recursive binary modular exponentiation over exact BigInt.
+  (def- mod-pow-loop ((b int) (e int) (m int) (acc int)) -> int
+    (if (= e 0)
+      acc
+      (let ((acc1 (if (= (mod e 2) 1) (mod (* acc b) m) acc)))
+        (mod-pow-loop (mod (* b b) m) (/ e 2) m acc1))))
+
+  ;; Compute (base^exp) mod m using exact BigInt arithmetic.
+  (def mod-pow ((base int) (exp int) (m int)) -> int
+    (mod-pow-loop (mod base m) exp m 1))
+
+  ;; Compute multiplicative inverse a^(p-2) mod p for prime modulus p.
+  (def mod-inv ((a int) (p int)) -> int
+    (mod-pow (mod (+ (mod a p) p) p) (- p 2) p))
+
+  ;; Create a new deterministic SplitMix64 PRNG state seeded with an integer.
+  (def rng-new ((seed int)) -> Rng
+    (u64 seed))
+
+  ;; Mix a SplitMix64 state word into an unsigned 64-bit output word.
+  (def- sm64-mix ((st int)) -> int
+    (let* ((z1 (u64* (u64-xor st (u64-shr st 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))
+      (u64-xor z2 (u64-shr z2 31))))
+
+  ;; Advance SplitMix64 state and return (cons u64-word next-rng).
+  (def rng-step ((r Rng)) -> (pair int Rng)
+    (let ((st (u64+ r 11400714819323198485)))
+      (cons (sm64-mix st) st)))
+
+  ;; Derive an independent deterministic child Rng from parent r and integer tag.
+  (def rng-sub ((r Rng) (tag int)) -> Rng
+    (sm64-mix (u64+ r (u64* (u64+ tag 1) 11400714819323198485))))
+
+  ;; Return (cons val-in-0..hi-1 next-rng).
+  (def rng-range ((r Rng) (hi i64)) -> (pair i64 Rng)
+    (let ((p (rng-step r)))
+      (cons (if (fx<= hi 1) 0 (to-i64 (u64-rem (car p) hi))) (cdr p))))
+
+  ;; Return (cons val-in-lo..hi-inclusive next-rng).
+  (def rng-randint ((r Rng) (lo i64) (hi i64)) -> (pair i64 Rng)
+    (let ((p (rng-range r (fx+ (fx- hi lo) 1))))
+      (cons (fx+ lo (car p)) (cdr p))))
+
+  ;; Push the lowest k bytes (little-endian) of w into sb and return updated !strbuf.
+  (def- push-u64-k ((w int) (i i64) (k i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i k)
+      sb
+      (push-u64-k (u64-shr w 8) (fx+ i 1) k (strbuf-push-byte! sb (to-i64 (u64-and w 255))))))
+
+  ;; Tail-recursive SplitMix64 byte-buffer generator returning (cons bytes next-rng).
+  (def- rng-bytes-loop ((r Rng) (rem i64) (sb !strbuf)) -> (pair str Rng)
+    (if (fx<= rem 0)
+      (cons (strbuf-to-str sb) r)
+      (let* ((p (rng-step r))
+             (k (if (fx< rem 8) rem 8)))
+        (rng-bytes-loop (cdr p) (fx- rem k) (push-u64-k (car p) 0 k sb)))))
+
+  ;; Generate n deterministic pseudorandom bytes, returning (cons bytes next-rng).
+  (def rng-bytes ((r Rng) (n i64)) -> (pair str Rng)
+    (if (fx<= n 0) (cons "" r) (rng-bytes-loop r n (strbuf-new n))))
+
+  ;; Choose one element uniformly from a non-empty list, returning (cons elem next-rng).
+  (def (rng-choice a) ((r Rng) (xs (list a))) -> (pair a Rng)
+    (let ((p (rng-range r (len xs))))
+      (cons (nth (car p) xs) (cdr p))))
+
+  ;; Flip one random bit in non-empty byte string b (or return "\x01" if empty), returning (cons flipped next-rng).
+  (def rng-flip-bit ((r Rng) (b str)) -> (pair str Rng)
+    (if (fx= (len b) 0)
+      (cons (bytes-fill 1 1) r)
+      (let* ((p1 (rng-range r (len b)))
+             (p2 (rng-range (cdr p1) 8)))
+        (cons (bytes-flip-byte b (car p1) (fxshl 1 (car p2))) (cdr p2)))))
+
+  ;; Tail-recursive pattern loop for NIST SP 800-38D any-IV GCM test.
+  (def- pat-gcm-loop ((i i64) (n i64) (seed i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pat-gcm-loop (fx+ i 1) n seed
+        (strbuf-push-byte! sb (fxand (fx+ (fx+ (fx* i 13) seed) (fxshr i 8)) 255)))))
+
+  ;; Deterministic byte pattern matching aes_gcm_any_iv_test.aln pat(n, seed).
+  (def pat-gcm ((n i64) (seed i64)) -> str
+    (pat-gcm-loop 0 n seed (strbuf-new n)))
+
+  ;; Tail-recursive pattern loop for (i*167 + seed) & 255.
+  (def- pat-167-loop ((i i64) (n i64) (seed i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pat-167-loop (fx+ i 1) n seed (strbuf-push-byte! sb (fxand (fx+ (fx* i 167) seed) 255)))))
+
+  ;; Deterministic byte pattern ((i * 167 + seed) & 255).
+  (def pat-167 ((n i64) (seed i64)) -> str
+    (pat-167-loop 0 n seed (strbuf-new n)))
+
+  ;; Tail-recursive deterministic arithmetic byte progression.
+  (def- det-bytes-loop ((i i64) (n i64) (seed i64) (step i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (det-bytes-loop (fx+ i 1) n seed step (strbuf-push-byte! sb (fxand (fx+ seed (fx* i step)) 255)))))
+
+  ;; Deterministic byte progression ((seed + i * step) & 255).
+  (def det-bytes ((n i64) (seed i64) (step i64)) -> str
+    (det-bytes-loop 0 n seed step (strbuf-new n)))
+
+  ;; Minimum number of big-endian bytes required to represent positive integer v.
+  (def- min-be-len ((v int) (acc i64)) -> i64
+    (if (<= v 255) (fx+ acc 1) (min-be-len (/ v 256) (fx+ acc 1))))
+
+  ;; Encode DER length field for non-negative byte length n.
+  (def- der-len ((n i64)) -> str
+    (if (fx< n 128)
+      (bytes-from-list (list n))
+      (let ((k (min-be-len n 0)))
+        (cat (bytes-from-list (list (fxor 128 k))) (int-to-be n k)))))
+
+  ;; Encode a DER tag-length-value wrapper.
+  (def der-tlv ((tag i64) (body str)) -> str
+    (cat (bytes-from-list (list tag)) (der-len (len body)) body))
+
+  ;; Encode one OID base-128 component into big-endian byte list.
+  (def- oid-comp ((v i64) (acc (list i64))) -> (list i64)
+    (let ((next (fxshr v 7))
+          (b (fxand v 127)))
+      (if (fx= next 0)
+        (cons (if (null acc) b (fxor 128 b)) acc)
+        (oid-comp next (cons (if (null acc) b (fxor 128 b)) acc)))))
+
+  ;; Append all OID components starting from index 2.
+  (def- oid-rest ((ps (list i64)) (sb !strbuf)) -> str
+    (if (null ps)
+      (strbuf-to-str sb)
+      (oid-rest (cdr ps) (strbuf-push-str! sb (bytes-from-list (oid-comp (car ps) nil))))))
+
+  ;; Encode a numeric OID component list (e.g. (list 2 16 840 ...)) as a DER OID TLV.
+  (def der-oid ((parts (list i64))) -> str
+    (let (((sb !strbuf) (strbuf-push-byte! (strbuf-new 16) (fx+ (fx* 40 (car parts)) (cadr parts)))))
+      (der-tlv 6 (oid-rest (cdr (cdr parts)) sb))))
+
+  ;; Encode a non-negative integer as a minimal DER INTEGER TLV.
+  (def der-uint ((val int)) -> str
+    (let* ((k (if (= val 0) 1 (min-be-len val 0)))
+           (raw (int-to-be val k))
+           (padded (if (fx>= (byte raw 0) 128) (cat (bytes-fill 1 0) raw) raw)))
+      (der-tlv 2 padded)))
+
+  ;; Parse a DER length at offset off, returning (cons length next-offset).
+  (def- parse-der-len ((buf str) (off i64)) -> (pair i64 i64)
+    (let ((b (byte buf off)))
+      (if (fx< b 128)
+        (cons b (fx+ off 1))
+        (let ((n (fxand b 127)))
+          (cons (to-i64 (int-from-be (sub buf (fx+ off 1) (fx+ (fx+ off 1) n)))) (fx+ (fx+ off 1) n))))))
+
+  ;; Convert a DER-encoded ECDSA signature SEQUENCE{r, s} to fixed-width IEEE P1363 r||s.
+  (def der-ecdsa-to-p1363 ((der str) (coord-len i64)) -> str
+    (let* ((_ (check! (fx= (byte der 0) 48) "der-ecdsa: expected SEQUENCE"))
+           (p1 (parse-der-len der 1))
+           (o1 (cdr p1))
+           (_2 (check! (fx= (byte der o1) 2) "der-ecdsa: expected INTEGER r"))
+           (pr (parse-der-len der (fx+ o1 1)))
+           (rl (car pr))
+           (ro (cdr pr))
+           (r (int-from-be (sub der ro (fx+ ro rl))))
+           (o2 (fx+ ro rl))
+           (_3 (check! (fx= (byte der o2) 2) "der-ecdsa: expected INTEGER s"))
+           (ps (parse-der-len der (fx+ o2 1)))
+           (sl (car ps))
+           (so (cdr ps))
+           (s-val (int-from-be (sub der so (fx+ so sl)))))
+      (cat (int-to-be r coord-len) (int-to-be s-val coord-len))))
+
+  ;; Convert a 64-byte IEEE P1363 P-256 signature r||s to a DER SEQUENCE{r, s}.
+  (def p1363-to-der-ecdsa ((sig64 str)) -> str
+    (let* ((_ (check! (fx= (len sig64) 64) "p1363-to-der: expected 64B"))
+           (r (int-from-be (sub sig64 0 32)))
+           (s-val (int-from-be (sub sig64 32 64))))
+      (der-tlv 48 (cat (der-uint r) (der-uint s-val)))))
+
+  ;; Base64 / Base64url alphabet encoder loop.
+  (def- b64-enc-loop ((src str) (i i64) (n i64) (alpha str) (pad bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- n i))
+             (b0 (byte src i))
+             (b1 (if (fx> rem 1) (byte src (fx+ i 1)) 0))
+             (b2 (if (fx> rem 2) (byte src (fx+ i 2)) 0))
+             (tri (fxor (fxshl b0 16) (fxor (fxshl b1 8) b2)))
+             ((sb !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr tri 18) 63))))
+             ((sb !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr tri 12) 63))))
+             ((sb !strbuf) (cond
+                             ((fx> rem 2)
+                              (strbuf-push-byte! (strbuf-push-byte! sb (byte alpha (fxand (fxshr tri 6) 63)))
+                                (byte alpha (fxand tri 63))))
+                             ((fx= rem 2)
+                              (let (((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr tri 6) 63)))))
+                                (if pad (strbuf-push-byte! s1 61) s1)))
+                             (pad (strbuf-push-byte! (strbuf-push-byte! sb 61) 61))
+                             (t sb))))
+        (b64-enc-loop src (fx+ i 3) n alpha pad sb))))
+
+  ;; Encode raw bytes to unpadded RFC 4648 Base64url.
+  (def b64u-encode ((src str)) -> str
+    (b64-enc-loop src 0 (len src) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" nil (strbuf-new (fx* 2 (len src)))))
+
+  ;; Encode raw bytes to standard padded Base64 (for PEM).
+  (def b64-std-encode ((src str)) -> str
+    (b64-enc-loop src 0 (len src) "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" t (strbuf-new (fx* 2 (len src)))))
+
+  ;; Decode one Base64url character to 0..63.
+  (def- b64u-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
+      ((fx= c 45) 62)
+      ((fx= c 95) 63)
+      (t (error (cat "diff_util: bad b64u byte " (str c))))))
+
+  ;; Tail-recursive Base64url decoder.
+  (def- b64u-dec-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- n i))
+             (v0 (b64u-val (byte src i)))
+             (v1 (b64u-val (byte src (fx+ i 1))))
+             (v2 (if (fx> rem 2) (b64u-val (byte src (fx+ i 2))) 0))
+             (v3 (if (fx> rem 3) (b64u-val (byte src (fx+ i 3))) 0))
+             (tri (fxor (fxshl v0 18) (fxor (fxshl v1 12) (fxor (fxshl v2 6) v3))))
+             ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr tri 16) 255)))
+             ((sb !strbuf) (if (fx> rem 2) (strbuf-push-byte! sb (fxand (fxshr tri 8) 255)) sb))
+             ((sb !strbuf) (if (fx> rem 3) (strbuf-push-byte! sb (fxand tri 255)) sb)))
+        (b64u-dec-loop src (fx+ i 4) n sb))))
+
+  ;; Decode unpadded RFC 4648 Base64url string to raw bytes.
+  (def b64u-decode ((src str)) -> str
+    (b64u-dec-loop src 0 (len src) (strbuf-new (len src))))
+
+  ;; Encode a positive exact integer as minimal big-endian Base64url (for JWK RSA n/e).
+  (def uint-b64u ((val int)) -> str
+    (b64u-encode (int-to-be val (if (= val 0) 1 (min-be-len val 0)))))
+
+  ;; Tail-recursive single-character splitter preserving empty fields.
+  (def- split-ch-loop ((src str) (sep str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (let ((idx (string-find src sep pos)))
+      (if (fx< idx 0)
+        (reverse (cons (sub src pos n) acc))
+        (split-ch-loop src sep (fx+ idx (len sep)) n (cons (sub src pos idx) acc)))))
+
+  ;; Split src on exact separator sep, preserving empty fields.
+  (def split-char ((src str) (sep str)) -> (list str)
+    (split-ch-loop src sep 0 (len src) nil))
+
+  ;; Tail-recursive string joiner into an affine !strbuf.
+  (def- join-loop ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* (((sb !strbuf) (if first sb (strbuf-push-str! sb sep)))
+             ((sb !strbuf) (strbuf-push-str! sb (car xs))))
+        (join-loop (cdr xs) sep nil sb))))
+
+  ;; Join strings xs with separator sep.
+  (def join-sep ((xs (list str)) (sep str)) -> str
+    (join-loop xs sep t (strbuf-new 64)))
+
+  ;; Unescape Alien printed string escapes (\n, \", \\) inside a stripped string.
+  (def- unesc-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (if (and (fx= c 92) (fx< (fx+ i 1) n))
+          (let* ((nx (byte src (fx+ i 1)))
+                 (b (cond ((fx= nx 110) 10) ((fx= nx 114) 13) ((fx= nx 116) 9) (t nx))))
+            (unesc-loop src (fx+ i 2) n (strbuf-push-byte! sb b)))
+          (unesc-loop src (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+  ;; Trim and unwrap Alien's printed quoted string (e.g. "\"foo\\nbar\"\n" -> "foo\nbar").
+  (def strip-alien-quotes ((raw str)) -> str
+    (let* ((t0 (s/trim raw))
+           (n (len t0)))
+      (if (and (fx>= n 2) (fx= (byte t0 0) 34) (fx= (byte t0 (fx- n 1)) 34))
+        (unesc-loop t0 1 (fx- n 1) (strbuf-new n))
+        t0)))
+
+  ;; Escape a string as an Alien/JSON double-quoted literal.
+  (def- quote-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let* ((c (byte src i))
+             ((sb !strbuf) (cond
+                             ((fx= c 92) (strbuf-push-str! sb "\\\\"))
+                             ((fx= c 34) (strbuf-push-str! sb "\\\""))
+                             ((fx= c 10) (strbuf-push-str! sb "\\n"))
+                             (t (strbuf-push-byte! sb c)))))
+        (quote-loop src (fx+ i 1) n sb))))
+
+  ;; Wrap src in double quotes with backslash/quote/newline escapes.
+  (def quote-alien-str ((src str)) -> str
+    (quote-loop src 0 (len src) (strbuf-push-byte! (strbuf-new (fx+ (len src) 4)) 34)))
+
+  ;; Parse a non-negative ASCII decimal integer string (returns exact int).
+  (def- parse-dec-loop ((src str) (i i64) (n i64) (acc int)) -> int
+    (if (fx>= i n)
+      acc
+      (let ((c (byte src i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-dec-loop src (fx+ i 1) n (+ (* acc 10) (fx- c 48)))
+          (error (cat "diff_util: bad decimal: " src))))))
+
+  ;; Parse an optional-sign decimal integer string.
+  (def parse-int-dec ((src str)) -> int
+    (let ((t0 (s/trim src)))
+      (if (and (fx> (len t0) 0) (fx= (byte t0 0) 45))
+        (- 0 (parse-dec-loop t0 1 (len t0) 0))
+        (parse-dec-loop t0 0 (len t0) 0))))
+
+  ;; Parse unsigned decimal digits into a non-negative Alien i64 fixnum (max 2^60 - 1 = 1152921504606846975) with overflow detection.
+  (def- parse-i64-loop ((src str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte src i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (let ((d (fx- c 48)))
+            (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+              (error (cat "diff_util: i64 decimal overflow: " src))
+              (parse-i64-loop src (fx+ i 1) n (fx+ (fx* acc 10) d))))
+          (error (cat "diff_util: bad i64 decimal: " src))))))
+
+  ;; Strip leading ASCII '0' digits while keeping at least one digit for canonical fixnum-min comparison.
+  (def- strip-lead-zeros ((s str) (i i64) (n i64)) -> str
+    (if (and (fx< (fx+ i 1) n) (fx= (byte s i) 48))
+      (strip-lead-zeros s (fx+ i 1) n)
+      (sub s i n)))
+
+  ;; Parse an optional-sign decimal integer string directly into an Alien i64 fixnum with strict overflow rejection.
+  (def parse-i64-dec ((src str)) -> i64
+    (let ((t0 (s/trim src)))
+      (cond
+        ((fx= (len t0) 0) (error "diff_util: empty i64 decimal"))
+        ((fx= (byte t0 0) 45)
+         (if (fx<= (len t0) 1)
+           (error (cat "diff_util: bad i64 decimal: " src))
+           (let ((mag (strip-lead-zeros t0 1 (len t0))))
+             (if (equal mag "1152921504606846976")
+               (fx- -1152921504606846975 1)
+               (fx- 0 (parse-i64-loop t0 1 (len t0) 0))))))
+        (t (parse-i64-loop t0 0 (len t0) 0)))))
+
+  ;; Collect set environment variables via libc getenv so --link-exe subprocesses preserve OpenSSL/loader/PATH config.
+  (def- collect-env ((names (list str)) (acc (list (pair str (? str))))) -> (list (pair str (? str))) !ffi
+    (if (null names)
+      (reverse acc)
+      (let ((p (c-getenv-u (car names))))
+        (if (ffi-ptr-null? p)
+          (collect-env (cdr names) acc)
+          (collect-env (cdr names) (cons (cons (car names) (ffi-read-cstr p 65536)) acc))))))
+
+  ;; Inherited caller env pairs propagated to subprocesses launched from --link-exe drivers.
+  (def inherited-env () -> (list (pair str (? str))) !ffi
+    (collect-env (list "OPENSSL_CONF" "OPENSSL_MODULES" "OPENSSL_CONF_INCLUDE" "OPENSSL_ENGINES"
+                       "LD_LIBRARY_PATH" "PATH" "HOME" "TMPDIR")
+                 nil))
+
+  ;; Run argv with inherited caller env + optional env overrides under a wall-clock timeout in seconds.
+  (def exec-timeout ((secs i64) (env (list (pair str (? str)))) (argv (list (? str))) (stdin str))
+    -> (tuple i64 str str) (!fs-ro !ffi !exec)
+    (sh/exec-timeout secs (append (inherited-env) env) argv stdin))
+
+  ;; Run argv with stdin and a hard wall-clock timeout in seconds; error if rc != 0; return stdout.
+  (def must-exec-timeout ((secs i64) (argv (list (? str))) (stdin str) (label str)) -> str (!fs-ro !ffi !exec)
+    (let ((r (exec-timeout secs nil argv stdin)))
+      (if (fx= (at r 0) 0)
+        (at r 1)
+        (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 2))))))
+
+  ;; Run argv with env overrides, stdin, and a hard wall-clock timeout in seconds; error if rc != 0.
+  (def must-exec-env-timeout ((secs i64) (argv (list (? str))) (env (list (pair str (? str)))) (stdin str) (label str))
+    -> str (!fs-ro !ffi !exec)
+    (let ((r (exec-timeout secs env argv stdin)))
+      (if (fx= (at r 0) 0)
+        (at r 1)
+        (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 2))))))
+
+  ;; Run argv with stdin under a default 300s deadline; error with stderr preview if rc != 0; return stdout.
+  (def must-exec ((argv (list (? str))) (stdin str) (label str)) -> str (!fs-ro !ffi !exec)
+    (must-exec-timeout 300 argv stdin label))
+
+  ;; Run argv with env overrides and stdin under a default 300s deadline; error if rc != 0; return stdout.
+  (def must-exec-env ((argv (list (? str))) (env (list (pair str (? str)))) (stdin str) (label str)) -> str (!fs-ro !ffi !exec)
+    (must-exec-env-timeout 300 argv env stdin label))
+
+  ;; Assert cond or raise descriptive failure.
+  (def check! ((cond bool) (label str)) -> bool
+    (if cond t (error (cat "FAIL: " label))))
+
+  ;; Overwrite one random 12-bit coefficient of ML-KEM encapsulation key ek with a value in [3329, 4095].
+  ;; Returns (cons mutated-ek next-rng).
+  (def noncanonical-ek ((r Rng) (ek str) (k i64)) -> (pair str Rng)
+    (let* ((p1 (rng-range r (fx* 256 k)))
+           (idx (car p1))
+           (p2 (rng-randint (cdr p1) 3329 4095))
+           (val (car p2))
+           (off (fx* (fxshr idx 1) 3))
+           (n (len ek))
+           ((sb !strbuf) (strbuf-new n))
+           ((sb !strbuf) (if (fx> off 0) (strbuf-push-str! sb (sub ek 0 off)) sb))
+           ((sb !strbuf)
+            (if (fx= (fxand idx 1) 0)
+              (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand val 255)))
+                     ((sb !strbuf) (strbuf-push-byte! sb (fxor (fxand (byte ek (fx+ off 1)) 240) (fxshr val 8)))))
+                (if (fx< (fx+ off 2) n) (strbuf-push-str! sb (sub ek (fx+ off 2) n)) sb))
+              (let* (((sb !strbuf) (strbuf-push-byte! sb (byte ek off)))
+                     ((sb !strbuf) (strbuf-push-byte! sb (fxor (fxand (byte ek (fx+ off 1)) 15) (fxshl (fxand val 15) 4))))
+                     ((sb !strbuf) (strbuf-push-byte! sb (fxshr val 4))))
+                (if (fx< (fx+ off 3) n) (strbuf-push-str! sb (sub ek (fx+ off 3) n)) sb)))))
+      (cons (strbuf-to-str sb) (cdr p2)))))

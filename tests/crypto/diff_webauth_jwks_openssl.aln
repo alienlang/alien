@@ -1,0 +1,242 @@
+;;; tests/crypto/diff_webauth_jwks_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for webauth / JWKS.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_webauth_jwks_openssl.aln --link-exe /tmp/diff_jwks --link-lib crypto && /tmp/diff_jwks
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; A single JWT verification case: (alg, compact-token, expect-ok).
+(struct JwtCase (alg str) (tok str) (ok bool))
+
+;; Extract RSA modulus (as exact BigInt) from a PEM key via pinned OpenSSL handle.
+(def- ossl-rsa-mod ((ossl (pair str i64)) (pem str)) -> int (!ffi !actors)
+  (let* ((out (s/trim (o/ossl-must-exec-exe ossl (list "rsa" "-in" pem "-modulus" "-noout") "" "rsa modulus")))
+         (eq (string-find out "=" 0))
+         (hx (sub out (fx+ eq 1) (len out))))
+    (u/int-from-be (u/hex-decode hx))))
+
+;; Extract uncompressed EC (x, y) coordinates from a PEM key via pinned OpenSSL handle,
+;; verifying the uncompressed SEC1 point marker (0x04) and exact 2*clen coordinate width.
+(def- ossl-ec-xy ((ossl (pair str i64)) (pem str) (clen i64)) -> (pair str str) (!ffi !actors)
+  (let* ((der (o/ossl-must-exec-exe ossl (list "ec" "-in" pem "-pubout" "-outform" "DER") "" "ec pubout"))
+         (n (len der))
+         (need (fx+ 1 (fx* 2 clen)))
+         (_1 (u/check! (fx>= n need) (cat "EC SPKI too short: " (str n))))
+         (pt (sub der (fx- n need) n))
+         (_2 (u/check! (fx= (byte pt 0) 4) (cat "EC SPKI missing 0x04 uncompressed point prefix, got " (str (byte pt 0))))))
+    (cons (sub pt 1 (fx+ 1 clen)) (sub pt (fx+ 1 clen) need))))
+
+;; Extract raw 32-byte Ed25519 public key from PEM via pinned OpenSSL handle.
+(def- ossl-ed-pub ((ossl (pair str i64)) (pem str)) -> str (!ffi !actors)
+  (let* ((der (o/ossl-must-exec-exe ossl (list "pkey" "-in" pem "-pubout" "-outform" "DER") "" "ed pubout"))
+         (n (len der)))
+    (sub der (fx- n 32) n)))
+
+;; Sign with RSA PKCS#1 v1.5 via pinned OpenSSL handle.
+(def- sign-rsa-pkcs1 ((ossl (pair str i64)) (pem str) (sha str) (inp str)) -> str (!ffi !actors)
+  (o/ossl-must-exec-exe ossl (list "dgst" (cat "-" sha) "-sign" pem) inp (cat "rsa pkcs1 " sha)))
+
+;; Sign with RSA-PSS via pinned OpenSSL handle.
+(def- sign-rsa-pss ((ossl (pair str i64)) (pem str) (sha str) (slen i64) (inp str)) -> str (!ffi !actors)
+  (o/ossl-must-exec-exe ossl (list "dgst" (cat "-" sha)
+                                   "-sigopt" "rsa_padding_mode:pss"
+                                   "-sigopt" (cat "rsa_pss_saltlen:" (str slen))
+                                   "-sigopt" (cat "rsa_mgf1_md:" sha)
+                                   "-sign" pem) inp (cat "rsa pss " sha)))
+
+;; Sign with ECDSA via pinned OpenSSL handle, converting DER to IEEE P1363.
+(def- sign-ec-p1363 ((ossl (pair str i64)) (pem str) (sha str) (clen i64) (inp str)) -> str (!ffi !actors)
+  (u/der-ecdsa-to-p1363 (o/ossl-must-exec-exe ossl (list "dgst" (cat "-" sha) "-sign" pem) inp (cat "ecdsa " sha)) clen))
+
+;; Sign with Ed25519 via pinned OpenSSL handle.
+(def- sign-ed25519 ((ossl (pair str i64)) (pem str) (tmp str) (inp str)) -> str (!fs !ffi !actors)
+  (let ((p (sh/path-join tmp "ed_in.bin")))
+    (write-file p inp)
+    (o/ossl-must-exec-exe ossl (list "pkeyutl" "-sign" "-inkey" pem "-rawin" "-in" p) "" "ed25519 sign")))
+
+;; Assemble a compact JWT from header JSON, payload JSON, and raw signature bytes.
+(def- make-jwt ((hdr-json str) (pay-json str) (sig str)) -> str
+  (cat (u/b64u-encode hdr-json) "." (u/b64u-encode pay-json) "." (u/b64u-encode sig)))
+
+;; Return signing input `b64u(hdr).b64u(pay)` for a JWT.
+(def- jwt-input ((hdr-json str) (pay-json str)) -> str
+  (cat (u/b64u-encode hdr-json) "." (u/b64u-encode pay-json)))
+
+;; Flip the second-to-last character of a compact JWT signature.
+(def- flip-sig ((tok str)) -> str
+  (let* ((n (len tok))
+         (rep (if (fx= (byte tok (fx- n 2)) 65) "B" "A")))
+    (cat (sub tok 0 (fx- n 2)) rep (sub tok (fx- n 1) n))))
+
+;; Build RFC 5480 PEM SPKI for an uncompressed 65-byte P-256 public point.
+(def- build-p256-spki-pem ((pub65 str)) -> str
+  (let* ((_ (u/check! (and (fx= (len pub65) 65) (fx= (byte pub65 0) 4)) "invalid P-256 SEC1 pub"))
+         (der (cat (u/hex-decode "3059301306072a8648ce3d020106082a8648ce3d030107034200") pub65)))
+    (cat "-----BEGIN PUBLIC KEY-----\n" (u/b64-std-encode der) "\n-----END PUBLIC KEY-----\n")))
+
+;; Build `(check-one ks ...)` expressions for every JWT case.
+(def- case-exprs-loop ((cs (list JwtCase)) (idx i64) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let* ((c (car cs))
+           (ex (cat "(check-one ks " (u/quote-alien-str (jwtcase-alg c)) " "
+                    (u/quote-alien-str (jwtcase-tok c)) " " (if (jwtcase-ok c) "t" "nil") " " (str idx) ")")))
+      (case-exprs-loop (cdr cs) (fx+ idx 1) (cons ex acc)))))
+
+;; Build tampered negative cases from positive cases.
+(def- make-tampered ((cs (list JwtCase))) -> (list JwtCase)
+  (if (null cs)
+    nil
+    (cons (make-jwtcase (jwtcase-alg (car cs)) (flip-sig (jwtcase-tok (car cs))) nil)
+          (make-tampered (cdr cs)))))
+
+;; Find first line starting with prefix and return its second whitespace-separated token.
+(def- find-tagged ((lns (list str)) (pfx str)) -> str
+  (cond
+    ((null lns) (error (cat "missing line with prefix " pfx)))
+    ((s/starts-with (car lns) pfx) (s/trim (sub (car lns) (len pfx) (len (car lns)))))
+    (t (find-tagged (cdr lns) pfx))))
+
+;; Run one compiled build mode and verify both directions (OpenSSL->Alien and Alien ES256->OpenSSL).
+(def- run-mode ((ossl (pair str i64)) (alien str) (qemu (? (pair str i64))) (tmp str) (drv str) (payload str)
+                (ncases i64) (name str) (flags (list str)) (run-args (list str)) (a64 bool)) -> i64 (!io !fs !ffi !exec !actors)
+  (let* ((bpath (sh/path-join tmp (cat "drv_" (s/replace-all name " " "_"))))
+         (ccmd (append (list alien "--caps" "io" "--strict-types" "--lib-dir" "lib")
+                       (append flags (list "--file" drv "--bin" bpath))))
+         (_c (u/must-exec ccmd "" (cat "compile " name)))
+         (rargs (append (list bpath) (append run-args (list "--call" "main"))))
+         (out (if (and a64 (not (null qemu)))
+                (o/ossl-must-exec-exe qemu rargs "" (cat "run " name))
+                (u/must-exec rargs "" (cat "run " name))))
+         (_ok (u/check! (s/contains out "DIFF_WEBAUTH_JWKS_OK") (cat "failed in " name ": " out)))
+         (lns (s/split-lines out))
+         (pub-hex (find-tagged lns "ALIEN_ES256_PUB "))
+         (tok (find-tagged lns "ALIEN_ES256_TOK "))
+         (parts (u/split-char tok "."))
+         (_p3 (u/check! (fx= (len parts) 3) (cat "bad ES256 JWT parts in " name)))
+         (hb (car parts)) (pb (cadr parts)) (sb (nth 2 parts))
+         (_h (u/check! (equal (u/b64u-decode hb) "{\"alg\":\"ES256\",\"typ\":\"JWT\"}") "ES256 header mismatch"))
+         (_p (u/check! (equal (u/b64u-decode pb) payload) "ES256 payload mismatch"))
+         (sig-der (u/p1363-to-der-ecdsa (u/b64u-decode sb)))
+         (pub-pem (sh/path-join tmp "alien_es256_pub.pem"))
+         (sig-f (sh/path-join tmp "alien_es256.sig"))
+         (msg-f (sh/path-join tmp "alien_es256.msg"))
+         (_w1 (write-file pub-pem (build-p256-spki-pem (u/hex-decode pub-hex))))
+         (_w2 (write-file sig-f sig-der))
+         (_w3 (write-file msg-f (cat hb "." pb)))
+         (ver (o/ossl-must-exec-exe ossl (list "dgst" "-sha256" "-verify" pub-pem "-signature" sig-f msg-f) "" "openssl verify ES256"))
+         (_v (u/check! (s/contains ver "Verified OK") (cat "OpenSSL rejected Alien ES256 JWT: " ver)))
+         (mc (fx+ ncases 1)))
+    (print (cat "[PASS] " name ": " (str mc) "/" (str mc) " checks (OpenSSL<->Alien JWKS 10 algs + ES256 sign)"))
+    mc))
+
+;; Parse optional --seed N flag for ES256 signing key; rejects unknown flags.
+(def- parse-seed ((args (list str)) (default-seed i64)) -> i64
+  (cond
+    ((null args) default-seed)
+    ((and (equal (car args) "--seed") (not (null (cdr args))) (null (cddr args)))
+     (u/parse-i64-dec (cadr args)))
+    (t (error (cat "diff_webauth_jwks_openssl: unknown argument: " (car args))))))
+
+;; Entry point: generate fresh keys via OpenSSL, test all 10 JWS algs + 13 negatives + ES256 sign.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((es-seed (parse-seed (cdr (sys-argv)) (fxor (sys-time-ns) 75172026)))
+         (ossl (o/ossl-open-openssl))
+         (alien (sh/path-join (sh/cwd) "build/alien")))
+    (cond
+      ((not (sh/exec-p alien)) (o/ossl-close-exe ossl) (print (cat "[FAIL] missing " alien)) 1)
+      ((null ossl) (print "[SKIP] openssl not found") 0)
+      (t
+       (sh/with-temp-dir "alien_jwks_diff"
+         (lambda (td)
+           (let* ((rsa2k (sh/path-join td "rsa2k.pem")) (rsa3k (sh/path-join td "rsa3k.pem"))
+                  (p256 (sh/path-join td "p256.pem")) (p384 (sh/path-join td "p384.pem"))
+                  (p521 (sh/path-join td "p521.pem")) (ed (sh/path-join td "ed.pem"))
+                  (_g1 (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" "RSA" "-pkeyopt" "rsa_keygen_bits:2048" "-out" rsa2k) "" "rsa2k"))
+                  (_g2 (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" "RSA" "-pkeyopt" "rsa_keygen_bits:3072" "-out" rsa3k) "" "rsa3k"))
+                  (_g3 (o/ossl-must-exec-exe ossl (list "ecparam" "-name" "prime256v1" "-genkey" "-noout" "-out" p256) "" "p256"))
+                  (_g4 (o/ossl-must-exec-exe ossl (list "ecparam" "-name" "secp384r1" "-genkey" "-noout" "-out" p384) "" "p384"))
+                  (_g5 (o/ossl-must-exec-exe ossl (list "ecparam" "-name" "secp521r1" "-genkey" "-noout" "-out" p521) "" "p521"))
+                  (_g6 (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" "ED25519" "-out" ed) "" "ed25519"))
+                  (n2 (u/uint-b64u (ossl-rsa-mod ossl rsa2k)))
+                  (n3 (u/uint-b64u (ossl-rsa-mod ossl rsa3k)))
+                  (e65 (u/uint-b64u 65537))
+                  (xy256 (ossl-ec-xy ossl p256 32))
+                  (xy384 (ossl-ec-xy ossl p384 48))
+                  (xy521 (ossl-ec-xy ossl p521 66))
+                  (ed-pub (ossl-ed-pub ossl ed))
+                  (jwks (cat "{\"keys\":["
+                             "{\"kty\":\"RSA\",\"kid\":\"r2-rs\",\"use\":\"sig\",\"alg\":\"RS256\",\"n\":\"" n2 "\",\"e\":\"" e65 "\"},"
+                             "{\"kty\":\"RSA\",\"kid\":\"r2-ps\",\"use\":\"sig\",\"alg\":\"PS256\",\"n\":\"" n2 "\",\"e\":\"" e65 "\"},"
+                             "{\"kty\":\"RSA\",\"kid\":\"r3-any\",\"use\":\"sig\",\"n\":\"" n3 "\",\"e\":\"" e65 "\"},"
+                             "{\"kty\":\"EC\",\"kid\":\"e256\",\"use\":\"sig\",\"alg\":\"ES256\",\"crv\":\"P-256\",\"x\":\"" (u/b64u-encode (car xy256)) "\",\"y\":\"" (u/b64u-encode (cdr xy256)) "\"},"
+                             "{\"kty\":\"EC\",\"kid\":\"e384\",\"use\":\"sig\",\"alg\":\"ES384\",\"crv\":\"P-384\",\"x\":\"" (u/b64u-encode (car xy384)) "\",\"y\":\"" (u/b64u-encode (cdr xy384)) "\"},"
+                             "{\"kty\":\"EC\",\"kid\":\"e521\",\"use\":\"sig\",\"alg\":\"ES512\",\"crv\":\"P-521\",\"x\":\"" (u/b64u-encode (car xy521)) "\",\"y\":\"" (u/b64u-encode (cdr xy521)) "\"},"
+                             "{\"kty\":\"OKP\",\"kid\":\"ed1\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"crv\":\"Ed25519\",\"x\":\"" (u/b64u-encode ed-pub) "\"}"
+                             "]}"))
+                  (pay "{\"iss\":\"https://diff.example\",\"sub\":\"u1\",\"aud\":\"c1\",\"iat\":1000,\"exp\":9999}")
+                  (h-rs256 "{\"alg\":\"RS256\",\"kid\":\"r2-rs\",\"typ\":\"JWT\"}")
+                  (h-rs384 "{\"alg\":\"RS384\",\"kid\":\"r3-any\",\"typ\":\"JWT\"}")
+                  (h-rs512 "{\"alg\":\"RS512\",\"kid\":\"r3-any\",\"typ\":\"JWT\"}")
+                  (h-ps256 "{\"alg\":\"PS256\",\"kid\":\"r2-ps\",\"typ\":\"JWT\"}")
+                  (h-ps384 "{\"alg\":\"PS384\",\"kid\":\"r3-any\",\"typ\":\"JWT\"}")
+                  (h-ps512 "{\"alg\":\"PS512\",\"kid\":\"r3-any\",\"typ\":\"JWT\"}")
+                  (h-es256 "{\"alg\":\"ES256\",\"kid\":\"e256\",\"typ\":\"JWT\"}")
+                  (h-es384 "{\"alg\":\"ES384\",\"kid\":\"e384\",\"typ\":\"JWT\"}")
+                  (h-es512 "{\"alg\":\"ES512\",\"kid\":\"e521\",\"typ\":\"JWT\"}")
+                  (h-eddsa "{\"alg\":\"EdDSA\",\"kid\":\"ed1\",\"typ\":\"JWT\"}")
+                  (pos (list
+                         (make-jwtcase "RS256" (make-jwt h-rs256 pay (sign-rsa-pkcs1 ossl rsa2k "sha256" (jwt-input h-rs256 pay))) t)
+                         (make-jwtcase "RS384" (make-jwt h-rs384 pay (sign-rsa-pkcs1 ossl rsa3k "sha384" (jwt-input h-rs384 pay))) t)
+                         (make-jwtcase "RS512" (make-jwt h-rs512 pay (sign-rsa-pkcs1 ossl rsa3k "sha512" (jwt-input h-rs512 pay))) t)
+                         (make-jwtcase "PS256" (make-jwt h-ps256 pay (sign-rsa-pss ossl rsa2k "sha256" 32 (jwt-input h-ps256 pay))) t)
+                         (make-jwtcase "PS384" (make-jwt h-ps384 pay (sign-rsa-pss ossl rsa3k "sha384" 48 (jwt-input h-ps384 pay))) t)
+                         (make-jwtcase "PS512" (make-jwt h-ps512 pay (sign-rsa-pss ossl rsa3k "sha512" 64 (jwt-input h-ps512 pay))) t)
+                         (make-jwtcase "ES256" (make-jwt h-es256 pay (sign-ec-p1363 ossl p256 "sha256" 32 (jwt-input h-es256 pay))) t)
+                         (make-jwtcase "ES384" (make-jwt h-es384 pay (sign-ec-p1363 ossl p384 "sha384" 48 (jwt-input h-es384 pay))) t)
+                         (make-jwtcase "ES512" (make-jwt h-es512 pay (sign-ec-p1363 ossl p521 "sha512" 66 (jwt-input h-es512 pay))) t)
+                         (make-jwtcase "EdDSA" (make-jwt h-eddsa pay (sign-ed25519 ossl ed td (jwt-input h-eddsa pay))) t)))
+                  (h-xalg "{\"alg\":\"PS256\",\"kid\":\"r2-rs\",\"typ\":\"JWT\"}")
+                  (extra-neg (list
+                               (make-jwtcase "PS256" (make-jwt h-xalg pay (sign-rsa-pss ossl rsa2k "sha256" 32 (jwt-input h-xalg pay))) nil)
+                               (make-jwtcase "PS256" (make-jwt h-ps256 pay (sign-rsa-pss ossl rsa2k "sha256" 20 (jwt-input h-ps256 pay))) nil)
+                               (make-jwtcase "ES256" (make-jwt h-es256 pay (o/ossl-must-exec-exe ossl (list "dgst" "-sha256" "-sign" p256) (jwt-input h-es256 pay) "der ec")) nil)))
+                  (all-cs (append pos (append (make-tampered pos) extra-neg)))
+                  (_sp (print (cat "[INFO] diff_webauth_jwks_openssl: ES256 seed=" (str es-seed))))
+                  (priv-hex (u/hex-encode (car (u/rng-bytes (u/rng-new es-seed) 32))))
+                  (drv-src (cat
+                             "(import webauth :as w)\n(import crypto :as c)\n(import x509_crypto :as xc)\n(import result :as r)\n"
+                             "(def- jwks-doc () -> str " (u/quote-alien-str jwks) ")\n"
+                             "(def- want-pay () -> str " (u/quote-alien-str pay) ")\n"
+                             "(def- opts () -> w/JwtVerifyOpts (w/make-jwtverifyopts 2000 30 \"https://diff.example\" \"u1\" \"c1\" 3600 65536))\n"
+                             "(def- check-one ((ks w/Jwks) (alg str) (tok str) (expect-ok bool) (idx i64)) -> bool\n"
+                             "  (match (w/jwt-verify-jwks ks (list alg) tok (opts))\n"
+                             "    ((r/Ok p) (if (and expect-ok (equal p (want-pay))) t (error (cat \"UNEXPECTED_OK #\" (str idx) \" \" alg))))\n"
+                             "    ((r/Err e) (if (not expect-ok) t (error (cat \"UNEXPECTED_ERR #\" (str idx) \" \" alg \": \" e))))))\n"
+                             "(def main () -> i64 !io\n"
+                             "  (match (w/jwks-parse (jwks-doc)) ((r/Err e) (error (cat \"PARSE_ERR: \" e)))\n"
+                             "    ((r/Ok ks)\n"
+                             "     (let ((ok (and " (u/join-sep (case-exprs-loop all-cs 0 nil) " ") ")))\n"
+                             "       (if (not ok) 1\n"
+                             "         (let* ((priv (match (c/hex-decode \"" priv-hex "\") ((r/Ok b) b) ((r/Err e) (error e))))\n"
+                             "                (pub (match (xc/p256-public-key priv) ((r/Ok b) b) ((r/Err e) (error e))))\n"
+                             "                (tok (match (w/jwt-sign-es256 priv (want-pay)) ((r/Ok s) s) ((r/Err e) (error e)))))\n"
+                             "           (print (cat \"ALIEN_ES256_PUB \" (c/hex-encode pub)))\n"
+                             "           (print (cat \"ALIEN_ES256_TOK \" tok))\n"
+                             "           (print \"DIFF_WEBAUTH_JWKS_OK\")\n"
+                             "           0))))))\n"))
+                  (drv (sh/path-join td "driver.aln"))
+                  (_wd (write-file drv drv-src))
+                  (qemu (o/ossl-open-qemu))
+                  (nc (len all-cs))
+                  (t1 (run-mode ossl alien qemu td drv pay nc "x86-64 -O1" (list "-O1") nil nil))
+                  (t2 (run-mode ossl alien qemu td drv pay nc "x86-64 -O2" (list "-O2") nil nil))
+                  (t3 (run-mode ossl alien qemu td drv pay nc "x86-64 -O2 GC64K" (list "-O2") (list "--gc-size" "65536") nil))
+                  (t4 (if (null qemu)
+                        (progn (print "[SKIP] diff_webauth_jwks_openssl: qemu-aarch64 not found (skipping aarch64 arm)") 0)
+                        (run-mode ossl alien qemu td drv pay nc "aarch64 -O2" (list "-O2" "--target" "aarch64-linux") nil t))))
+             (o/ossl-close-exe qemu)
+             (o/ossl-close-exe ossl)
+             (print (cat "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK (" (str (fx+ (fx+ t1 t2) (fx+ t3 t4))) " checks, 0 mismatches)"))
+             0)))))))
