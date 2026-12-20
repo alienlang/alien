@@ -1,0 +1,289 @@
+;;; tests/crypto/diff_slhdsa_openssl.aln -- Pure-Alien OpenSSL 3.5.9 differential oracle for FIPS 205 SLH-DSA.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_slhdsa_openssl.aln --link-exe /tmp/diff_slhdsa --link-lib crypto && /tmp/diff_slhdsa [--full]
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; FIPS 205 parameter set descriptor.
+(struct SlhParam (name str) (n i64) (sig-len i64) (oid-tail i64) (fast bool))
+
+;; All 12 FIPS 205 SLH-DSA parameter sets.
+(def- all-sets () -> (list SlhParam)
+  (list (make-slhparam "SLH-DSA-SHA2-128s" 16 7856 20 t)
+        (make-slhparam "SLH-DSA-SHA2-128f" 16 17088 21 t)
+        (make-slhparam "SLH-DSA-SHA2-192s" 24 16224 22 nil)
+        (make-slhparam "SLH-DSA-SHA2-192f" 24 35664 23 t)
+        (make-slhparam "SLH-DSA-SHA2-256s" 32 29792 24 nil)
+        (make-slhparam "SLH-DSA-SHA2-256f" 32 49856 25 t)
+        (make-slhparam "SLH-DSA-SHAKE-128s" 16 7856 26 nil)
+        (make-slhparam "SLH-DSA-SHAKE-128f" 16 17088 27 t)
+        (make-slhparam "SLH-DSA-SHAKE-192s" 24 16224 28 nil)
+        (make-slhparam "SLH-DSA-SHAKE-192f" 24 35664 29 t)
+        (make-slhparam "SLH-DSA-SHAKE-256s" 32 29792 30 nil)
+        (make-slhparam "SLH-DSA-SHAKE-256f" 32 49856 31 t)))
+
+;; Pure-Alien SLH-DSA RPC oracle source compiled with --strict-types -O2 for standalone verification.
+(def- oracle-src () -> str
+  (cat
+    "(import crypto :as c)\n"
+    "(import crypto_slhdsa :as slh)\n"
+    "(import crypto_slhdsa_hash :as h)\n"
+    "(import crypto_slhdsa_internal :as core)\n"
+    "(import result :as res)\n"
+    "(def- parse-p ((name str)) -> slh/ParamSet\n"
+    "  (match (slh/slhdsa-param-from-name name) ((res/Ok p) p) ((res/Err e) (error e))))\n"
+    "(def- parse-ph ((name str)) -> slh/PreHash\n"
+    "  (cond ((equal name \"SHA2-256\") (slh/PhSha256)) ((equal name \"SHA2-384\") (slh/PhSha384))\n"
+    "        ((equal name \"SHA2-512\") (slh/PhSha512)) ((equal name \"SHA3-256\") (slh/PhSha3_256))\n"
+    "        ((equal name \"SHA3-512\") (slh/PhSha3_512)) (t (error \"unknown ph\"))))\n"
+    "(def- unhex ((s str)) -> str\n"
+    "  (match (c/hex-decode s) ((res/Ok b) b) ((res/Err e) (error e))))\n"
+    "(def oracle-keygen ((name str) (seed-hex str)) -> str\n"
+    "  (let ((p (parse-p name)) (seed (unhex seed-hex)))\n"
+    "    (match (slh/slhdsa-keygen-from-seed p seed)\n"
+    "      ((res/Err e) (cat \"ERR:\" e))\n"
+    "      ((res/Ok kp) (cat (c/hex-encode (slh/slhdsa-export-pk (slh/slhdsa-keypair-vk kp))) \":\"\n"
+    "                        (c/hex-encode (slh/slhdsa-export-sk (slh/slhdsa-keypair-sk kp))))))))\n"
+    "(def oracle-sign-det ((name str) (sk-hex str) (msg-hex str) (ctx-hex str)) -> str\n"
+    "  (let ((p (parse-p name)) (sk (unhex sk-hex)) (msg (unhex msg-hex)) (ctx (unhex ctx-hex)))\n"
+    "    (match (slh/slhdsa-expand-sk-unchecked p sk) ((res/Err e) (cat \"ERR:\" e))\n"
+    "      ((res/Ok esk) (match (slh/slhdsa-sign-expanded-deterministic esk msg ctx)\n"
+    "        ((res/Err e) (cat \"ERR:\" e)) ((res/Ok sig) (c/hex-encode sig)))))))\n"
+    "(def oracle-sign-rnd ((name str) (sk-hex str) (msg-hex str) (ctx-hex str) (rnd-hex str)) -> str\n"
+    "  (let ((p (parse-p name)) (sk (unhex sk-hex)) (msg (unhex msg-hex)) (ctx (unhex ctx-hex)) (rnd (unhex rnd-hex)))\n"
+    "    (match (slh/slhdsa-expand-sk-unchecked p sk) ((res/Err e) (cat \"ERR:\" e))\n"
+    "      ((res/Ok esk) (match (slh/slhdsa-sign-expanded esk msg ctx rnd)\n"
+    "        ((res/Err e) (cat \"ERR:\" e)) ((res/Ok sig) (c/hex-encode sig)))))))\n"
+    "(def oracle-verify ((name str) (pk-hex str) (msg-hex str) (ctx-hex str) (sig-hex str)) -> i64\n"
+    "  (if (slh/slhdsa-verify (parse-p name) (unhex pk-hex) (unhex msg-hex) (unhex ctx-hex) (unhex sig-hex)) 1 0))\n"
+    "(def oracle-hash-sign-det ((name str) (ph-name str) (sk-hex str) (msg-hex str) (ctx-hex str)) -> str\n"
+    "  (let ((p (parse-p name)) (ph (parse-ph ph-name)) (sk (unhex sk-hex)) (msg (unhex msg-hex)) (ctx (unhex ctx-hex)))\n"
+    "    (match (slh/slhdsa-expand-sk-unchecked p sk) ((res/Err e) (cat \"ERR:\" e))\n"
+    "      ((res/Ok esk) (match (slh/slhdsa-hash-sign-expanded-deterministic esk ph msg ctx)\n"
+    "        ((res/Err e) (cat \"ERR:\" e)) ((res/Ok sig) (c/hex-encode sig)))))))\n"
+    "(def oracle-hash-verify ((name str) (ph-name str) (pk-hex str) (msg-hex str) (ctx-hex str) (sig-hex str)) -> i64\n"
+    "  (if (slh/slhdsa-hash-verify (parse-p name) (parse-ph ph-name) (unhex pk-hex) (unhex msg-hex) (unhex ctx-hex) (unhex sig-hex)) 1 0))\n"
+    "(def main () -> str \"SLHDSA_ORACLE_READY\")\n"))
+
+;; Quote a list of string arguments for --args.
+(def- qlist ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (u/quote-alien-str (car xs)) (qlist (cdr xs)))))
+
+;; Call an oracle binary entry point with string arguments.
+(def- rpc ((bin str) (entry str) (args (list str))) -> str (!fs-ro !ffi !exec !actors)
+  (let ((argv (if (null args)
+                (list bin "--call" entry)
+                (list bin "--call" entry "--args" (cat "(" (u/join-sep (qlist args) " ") ")")))))
+    (u/strip-alien-quotes (u/must-exec argv "" (cat "slhdsa rpc " entry)))))
+
+;; Build DER SPKI for an SLH-DSA public key.
+(def- spki-der ((oid-tail i64) (pk str)) -> str
+  (let* ((oid (cat (u/hex-decode "6086480165030403") (u/bytes-from-list (list oid-tail))))
+         (alg (u/der-tlv 48 (u/der-tlv 6 oid))))
+    (u/der-tlv 48 (cat alg (u/der-tlv 3 (cat (u/bytes-fill 1 0) pk))))))
+
+;; Verify every non-empty stderr line from OpenSSL pkeyutl -verify is the exact structured OpenSSL 0x030000EA record.
+(def- verify-err-lines-ok? ((lns (list str))) -> bool
+  (if (null lns)
+    t
+    (let ((t0 (s/trim (car lns))))
+      (cond
+        ((equal t0 "") (verify-err-lines-ok? (cdr lns)))
+        ((and (s/contains t0 ":error:030000EA:digital envelope routines:EVP_DigestVerify:provider signature failure:")
+              (not (s/contains t0 "malloc"))
+              (not (s/contains t0 "memory"))
+              (not (s/contains t0 "internal error")))
+         (verify-err-lines-ok? (cdr lns)))
+        (t nil)))))
+
+;; Run openssl pkeyutl -verify on pinned fd under a 120s deadline, expecting exact Signature Verification Failure.
+(def- must-reject ((ossl (pair str i64)) (args (list str)) (label str)) -> nil (!ffi !actors)
+  (let* ((r (o/ossl-exec-exe-timeout ossl args "" nil 120000))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (sig-rej (and (fx= rc 1)
+                       (equal (s/trim out) "Signature Verification Failure")
+                       (verify-err-lines-ok? (s/split-lines err)))))
+    (u/check! sig-rej (cat "expected OpenSSL Signature Verification Failure for " label
+                           " (rc=" (str rc) "): out=" out " err=" err))
+    nil))
+
+;; Verify all 4 bad-signature mutations are rejected by both OpenSSL and Alien.
+(def- check-bad-sigs ((ossl (pair str i64)) (bin str) (name str) (pub-der str) (msg-f str) (sig-f str)
+                      (ctx-opts (list str)) (pk str) (msg str) (ctx str)
+                      (bads (list (pair str str)))) -> i64 (!fs !ffi !exec !actors)
+  (if (null bads)
+    0
+    (let* ((lbl (car (car bads)))
+           (bad (cdr (car bads)))
+           (_w (write-file sig-f bad))
+           (_o (must-reject ossl (append (list "pkeyutl" "-verify" "-pubin" "-keyform" "DER" "-inkey" pub-der
+                                               "-in" msg-f "-sigfile" sig-f) ctx-opts) (cat name " " lbl)))
+           (a (rpc bin "oracle-verify" (list name (u/hex-encode pk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode bad))))
+           (_a (u/check! (equal a "0") (cat name ": Alien accepted " lbl))))
+      (fx+ 2 (check-bad-sigs ossl bin name pub-der msg-f sig-f ctx-opts pk msg ctx (cdr bads))))))
+
+;; Test one context string for an SLH-DSA parameter set.
+(def- test-one-ctx ((ossl (pair str i64)) (bin str) (work str) (p SlhParam) (priv-pem str) (pub-der str)
+                    (pk str) (sk str) (ctx str) (idx i64) (r u/Rng)) -> (pair i64 u/Rng) (!fs !ffi !exec !actors)
+  (let* ((name (slhparam-name p)) (n (slhparam-n p)) (sig-len (slhparam-sig-len p))
+         (msg-f (sh/path-join work (cat name ".msg")))
+         (sig-f (sh/path-join work (cat name ".sig")))
+         (mlens (list 1 37 257))
+         (pm (u/rng-bytes r (nth (fxmod idx 3) mlens))) (msg (car pm)) (r1 (cdr pm))
+         (_wm (write-file msg-f msg))
+         (ctx-opts (if (fx> (len ctx) 0) (list "-pkeyopt" (cat "hexcontext-string:" (u/hex-encode ctx))) nil))
+         (ossl-det (o/ossl-must-exec-exe ossl (append (list "pkeyutl" "-sign" "-inkey" priv-pem "-in" msg-f
+                                                            "-pkeyopt" "deterministic:1") ctx-opts) "" (cat name " sign-det")))
+         (alien-det (u/hex-decode (rpc bin "oracle-sign-det" (list name (u/hex-encode sk) (u/hex-encode msg) (u/hex-encode ctx)))))
+         (_c1 (u/check! (fx= (len alien-det) sig-len) (cat name ": sig length")))
+         (_c2 (u/check! (equal alien-det ossl-det) (cat name ": det sig mismatch")))
+         (_ws (write-file sig-f alien-det))
+         (_ov (o/ossl-must-exec-exe ossl (append (list "pkeyutl" "-verify" "-pubin" "-keyform" "DER" "-inkey" pub-der
+                                                       "-in" msg-f "-sigfile" sig-f) ctx-opts) "" (cat name " verify-det")))
+         (_av (u/check! (equal (rpc bin "oracle-verify"
+                                 (list name (u/hex-encode pk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode ossl-det))) "1")
+                        (cat name ": Alien rejected det sig"))))
+    (if (not (fx= idx 0))
+      (cons 4 r1)
+      (let* ((pr (u/rng-bytes r1 n)) (rnd1 (car pr)) (r2 (cdr pr))
+             (rnd2 (u/bytes-flip-byte rnd1 0 255))
+             (or1 (o/ossl-must-exec-exe ossl (append (list "pkeyutl" "-sign" "-inkey" priv-pem "-in" msg-f
+                                                           "-pkeyopt" (cat "hextest-entropy:" (u/hex-encode rnd1))) ctx-opts) "" "sign-r1"))
+             (or2 (o/ossl-must-exec-exe ossl (append (list "pkeyutl" "-sign" "-inkey" priv-pem "-in" msg-f
+                                                           "-pkeyopt" (cat "hextest-entropy:" (u/hex-encode rnd2))) ctx-opts) "" "sign-r2"))
+             (_ec (u/check! (not (equal (sub or1 0 n) (sub or2 0 n))) (cat name ": test-entropy control failed")))
+             (ar1 (u/hex-decode (rpc bin "oracle-sign-rnd" (list name (u/hex-encode sk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode rnd1)))))
+             (_hr (u/check! (equal ar1 or1) (cat name ": hedged sig mismatch")))
+             (_hv (u/check! (equal (rpc bin "oracle-verify"
+                                     (list name (u/hex-encode pk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode or1))) "1")
+                            (cat name ": Alien rejected hedged sig")))
+             (odbg (o/ossl-must-exec-exe ossl (append (list "pkeyutl" "-sign" "-inkey" priv-pem "-in" msg-f) ctx-opts) "" "sign-drbg"))
+             (_dv (u/check! (equal (rpc bin "oracle-verify"
+                                     (list name (u/hex-encode pk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode odbg))) "1")
+                            (cat name ": Alien rejected DRBG sig")))
+             (oid-sha512 (u/hex-decode "0609608648016503040203"))
+             (ph-dig (o/ossl-digest "sha512" msg))
+             (mp (cat (u/bytes-from-list (list 1 (len ctx))) ctx oid-sha512 ph-dig))
+             (mp-f (sh/path-join work (cat name ".mprime")))
+             (_wmp (write-file mp-f mp))
+             (oph (o/ossl-must-exec-exe ossl (list "pkeyutl" "-sign" "-inkey" priv-pem "-in" mp-f
+                                                   "-pkeyopt" "deterministic:1" "-pkeyopt" "message-encoding:0") "" "sign-ph"))
+             (aph (u/hex-decode (rpc bin "oracle-hash-sign-det"
+                                  (list name "SHA2-512" (u/hex-encode sk) (u/hex-encode msg) (u/hex-encode ctx)))))
+             (_p1 (u/check! (equal aph oph) (cat name ": HashSLH-DSA SHA2-512 mismatch")))
+             (_p2 (u/check! (not (equal aph alien-det)) (cat name ": HashSLH-DSA matched Pure sig")))
+             (_p3 (u/check! (equal (rpc bin "oracle-hash-verify"
+                                     (list name "SHA2-512" (u/hex-encode pk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode oph))) "1")
+                            (cat name ": Alien rejected HashSLH-DSA sig")))
+             (bads (list (cons "flip R" (u/bytes-flip-byte alien-det 0 1))
+                         (cons "flip SIG_FORS" (u/bytes-flip-byte alien-det n 1))
+                         (cons "flip SIG_HT" (u/bytes-flip-byte alien-det (fx- sig-len 1) 1))
+                         (cons "truncated" (sub alien-det 0 (fx- sig-len 1)))))
+             (bc (check-bad-sigs ossl bin name pub-der msg-f sig-f ctx-opts pk msg ctx bads))
+             (bad-pk (u/bytes-flip-byte pk (fx- (len pk) 1) 1))
+             (_bp (u/check! (equal (rpc bin "oracle-verify"
+                                     (list name (u/hex-encode bad-pk) (u/hex-encode msg) (u/hex-encode ctx) (u/hex-encode alien-det))) "0")
+                            (cat name ": Alien accepted flipped PK.root")))
+             (_bm (u/check! (equal (rpc bin "oracle-verify"
+                                     (list name (u/hex-encode pk) (u/hex-encode (cat msg (u/bytes-fill 1 0))) (u/hex-encode ctx) (u/hex-encode alien-det))) "0")
+                            (cat name ": Alien accepted modified msg")))
+             (_bc (u/check! (equal (rpc bin "oracle-verify"
+                                     (list name (u/hex-encode pk) (u/hex-encode msg) (u/hex-encode (cat ctx "x")) (u/hex-encode alien-det))) "0")
+                            (cat name ": Alien accepted modified ctx"))))
+        (cons (fx+ 14 bc) r2)))))
+
+;; Iterate contexts for one parameter set.
+(def- test-ctxs-loop ((ossl (pair str i64)) (bin str) (work str) (p SlhParam) (priv-pem str) (pub-der str)
+                      (pk str) (sk str) (ctxs (list str)) (idx i64) (r u/Rng) (acc i64)) -> (pair i64 u/Rng) (!fs !ffi !exec !actors)
+  (if (null ctxs)
+    (cons acc r)
+    (let ((res (test-one-ctx ossl bin work p priv-pem pub-der pk sk (car ctxs) idx r)))
+      (test-ctxs-loop ossl bin work p priv-pem pub-der pk sk (cdr ctxs) (fx+ idx 1) (cdr res) (fx+ acc (car res))))))
+
+;; Build ascending 255-byte context [0, 1, ..., 254].
+(def- ctx-255 ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 255) (strbuf-to-str sb) (ctx-255 (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Test one SLH-DSA parameter set end-to-end against OpenSSL 3.5.9 CLI.
+(def- test-param-set ((ossl (pair str i64)) (bin str) (work str) (p SlhParam) (r u/Rng)) -> (pair i64 u/Rng) (!io !fs !ffi !exec !actors)
+  (let* ((name (slhparam-name p)) (n (slhparam-n p))
+         (priv-pem (sh/path-join work (cat name ".pem")))
+         (pub-der (sh/path-join work (cat name ".pub.der")))
+         (ps (u/rng-bytes r (fx* 3 n))) (seed (car ps)) (r1 (cdr ps))
+         (_gk (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" name "-pkeyopt" (cat "hexseed:" (u/hex-encode seed)) "-out" priv-pem) "" "genpkey"))
+         (ossl-spki (o/ossl-must-exec-exe ossl (list "pkey" "-in" priv-pem "-pubout" "-outform" "DER") "" "pubout"))
+         (kp (u/split-char (rpc bin "oracle-keygen" (list name (u/hex-encode seed))) ":"))
+         (pk (u/hex-decode (car kp))) (sk (u/hex-decode (cadr kp)))
+         (_k1 (u/check! (and (fx= (len pk) (fx* 2 n)) (fx= (len sk) (fx* 4 n))) (cat name ": key sizes")))
+         (_k2 (u/check! (equal ossl-spki (spki-der (slhparam-oid-tail p) pk)) (cat name ": SPKI mismatch")))
+         (_wp (write-file pub-der ossl-spki))
+         (pc (u/rng-bytes r1 17)) (ctx17 (car pc)) (r2 (cdr pc))
+         (ctxs (if (or (equal name "SLH-DSA-SHA2-128f") (equal name "SLH-DSA-SHAKE-128f"))
+                 (list "" ctx17 (ctx-255 0 (strbuf-new 255)))
+                 (list "" ctx17)))
+         (res (test-ctxs-loop ossl bin work p priv-pem pub-der pk sk ctxs 0 r2 2)))
+    (print (cat "[PASS] " name ": " (str (car res)) " OpenSSL 3.5.9 bit-exact differential checks"))
+    res))
+
+;; Filter parameter sets for default fast subset or full 12 sets.
+(def- select-sets ((xs (list SlhParam)) (full bool)) -> (list SlhParam)
+  (cond
+    ((null xs) nil)
+    ((or full (slhparam-fast (car xs))) (cons (car xs) (select-sets (cdr xs) full)))
+    (t (select-sets (cdr xs) full))))
+
+;; Run all selected SLH-DSA parameter sets, returning total checks.
+(def- run-all-sets ((ossl (pair str i64)) (bin str) (work str) (sets (list SlhParam)) (r u/Rng) (acc i64)) -> i64 (!io !fs !ffi !exec !actors)
+  (if (null sets)
+    acc
+    (let ((res (test-param-set ossl bin work (car sets) r)))
+      (run-all-sets ossl bin work (cdr sets) (cdr res) (fx+ acc (car res))))))
+
+;; Parse standalone CLI flags (--full, --seed N, --require); rejects unknown flags.
+(def- parse-args ((args (list str)) (full bool) (seed i64) (req bool)) -> (tuple bool i64 bool)
+  (cond
+    ((null args) (vec full seed req))
+    ((equal (car args) "--full") (parse-args (cdr args) t seed req))
+    ((and (equal (car args) "--seed") (not (null (cdr args))))
+     (parse-args (cddr args) full (u/parse-i64-dec (cadr args)) req))
+    ((equal (car args) "--require") (parse-args (cdr args) full seed t))
+    (t (error (cat "diff_slhdsa_openssl: unknown argument: " (car args))))))
+
+;; Entry point: verify SLH-DSA parameter sets against OpenSSL 3.5+.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((cfg (parse-args (cdr (sys-argv)) nil 2052026 nil))
+         (full (at cfg 0))
+         (seed (at cfg 1))
+         (req (at cfg 2))
+         (ossl (o/ossl-open-openssl))
+         (alien (sh/path-join (sh/cwd) "build/alien")))
+    (cond
+      ((null ossl)
+       (if req
+         (progn (print "[FAIL] diff_slhdsa_openssl: --require set and openssl not found") 1)
+         (progn (print "[SKIP] diff_slhdsa_openssl: openssl not found") 0)))
+      ((not (sh/exec-p alien)) (o/ossl-close-exe ossl) (print "[FAIL] build/alien not found") 1)
+      (t
+       (let ((ver (s/trim (o/ossl-must-exec-exe ossl (list "version") "" "openssl version"))))
+         (if (not (or (s/contains ver "OpenSSL 3.5") (s/contains ver "OpenSSL 3.6") (s/contains ver "OpenSSL 4.")))
+           (progn
+             (o/ossl-close-exe ossl)
+             (if req
+               (progn (print (cat "[FAIL] diff_slhdsa_openssl: --require set and OpenSSL >= 3.5 required (found " ver ")")) 1)
+               (progn (print (cat "[SKIP] diff_slhdsa_openssl: OpenSSL >= 3.5 required (found " ver ")")) 0)))
+           (sh/with-temp-dir "slhdsa-diff"
+             (lambda (td)
+               (let* ((src (sh/path-join td "oracle.aln"))
+                      (bin (sh/path-join td "oracle"))
+                      (_w (write-file src (oracle-src)))
+                      (_c (u/must-exec (list alien "--strict-types" "-O2" "--lib-dir" "lib" "--file" src "--bin" bin) "" "compile oracle"))
+                      (_s (u/check! (equal (rpc bin "main" nil) "SLHDSA_ORACLE_READY") "oracle sanity failed"))
+                      (sets (select-sets (all-sets) full))
+                      (total (run-all-sets ossl bin td sets (u/rng-new seed) 0)))
+                 (o/ossl-close-exe ossl)
+                 (print (cat "ALL_SLHDSA_OPENSSL_DIFF_OK (" (str (len sets)) " sets, " (str total) " checks vs " ver ")"))
+                 0)))))))))

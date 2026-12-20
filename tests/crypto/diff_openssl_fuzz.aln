@@ -1,0 +1,1581 @@
+;;; tests/crypto/diff_openssl_fuzz.aln -- Pure-Alien 7,020-case OpenSSL 3.5.9 differential fuzzer for crypto + acr_tls.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_openssl_fuzz.aln --link-exe /tmp/diff_fuzz --link-lib crypto && /tmp/diff_fuzz
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-close-fd "close" ((fd i32)) -> i32)
+(extern-c c-syscall2-fd "syscall" ((nr i64) (a1 i64) (a2 i64)) -> i64)
+(extern-c c-errno-fd "__errno_location" () -> c-ptr)
+(extern-c c-poll-fd "poll" ((fds c-ptr) (nfds u64) (timeout i32)) -> i32)
+(extern-c c-pthread-exit "pthread_exit" ((retval i64)) -> void)
+(extern-c c-write-fd "write" ((fd i32) (buf c-ptr) (cnt u64)) -> i64)
+(extern-c c-read-fd "read" ((fd i32) (buf c-ptr) (cnt u64)) -> i64)
+(extern-c c-pipe-fd "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-fork-fd "fork" () -> i32)
+(extern-c c-getpid-fd "getpid" () -> i32)
+(extern-c c-getppid-fd "getppid" () -> i32)
+(extern-c c-waitpid-fd "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-ptrace-fd "ptrace" ((req i32) (pid i32) (addr i64) (data i64)) -> i64)
+(extern-c c-prctl-fd "prctl" ((opt i32) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i32)
+(extern-c c-setsid-fd "setsid" () -> i32)
+(extern-c c-exit-raw-fd "_exit" ((code i32)) -> void)
+
+;; Expected verification entry: exact string match (p256=nil) or live OpenSSL P-256 signature verify (p256=t).
+(struct Exp (exact str) (p256 bool) (pub str) (msg str))
+
+;; Corpus builder accumulator: reversed request lines, reversed expected specs, and PRNG state.
+(struct Corp (lines (list str)) (exps (list Exp)) (rng u/Rng))
+
+;; One RSA-2048 OpenSSL fixture: modulus, exponent, 6 PSS sigs, 6 PKCS1 sigs.
+(struct RsaFix (modb str) (exp str) (pss (list (pair str str))) (pk1 (list (pair str str))))
+
+;; Boundary lengths exercised across every hash, MAC, stream, and AEAD primitive.
+(def- boundary-lens () -> (list i64)
+  (list 0 1 15 16 17 31 32 33 55 56 63 64 65 111 112 127 128 129 256 1024 4096))
+
+;; Curve25519 field prime p = 2^255 - 19.
+(def- c25519-p () -> int 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+
+;; Ed25519 prime subgroup order l.
+(def- ed25519-l () -> int 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+
+;; NIST P-256 field prime p.
+(def- p256-p () -> int 115792089210356248762697446949407573530086143415290314195533631308867097853951)
+
+;; NIST P-256 curve parameter a = p - 3.
+(def- p256-a () -> int 115792089210356248762697446949407573530086143415290314195533631308867097853948)
+
+;; NIST P-256 base-point group order n.
+(def- p256-n () -> int 115792089210356248762697446949407573529996955224135760342422259061068512044369)
+
+;; NIST P-256 generator G x-coordinate.
+(def- p256-gx () -> int 48439561293906451759052585252797914202762949526041747995844080717082404635286)
+
+;; NIST P-256 generator G y-coordinate.
+(def- p256-gy () -> int 36134250956749795798585127919587881956611106672985015071877198253568414405109)
+
+;; Positive residue x mod m.
+(def- pmod ((x int) (m int)) -> int (let ((r (mod x m))) (if (< r 0) (+ r m) r)))
+
+;; Independent BigInt P-256 affine point addition (nil = point at infinity).
+(def- p256-add ((a (? (pair int int))) (b (? (pair int int)))) -> (? (pair int int))
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t
+     (let ((p (p256-p)) (x1 (car a)) (y1 (cdr a)) (x2 (car b)) (y2 (cdr b)))
+       (if (= x1 x2)
+         (if (= (pmod (+ y1 y2) p) 0)
+           nil
+           (let* ((lam (pmod (* (+ (* 3 (pmod (* x1 x1) p)) (p256-a)) (u/mod-inv (pmod (* 2 y1) p) p)) p))
+                  (x3 (pmod (- (pmod (* lam lam) p) (+ x1 x2)) p))
+                  (y3 (pmod (- (* lam (- x1 x3)) y1) p)))
+             (cons x3 y3)))
+         (let* ((lam (pmod (* (- y2 y1) (u/mod-inv (pmod (- x2 x1) p) p)) p))
+                (x3 (pmod (- (pmod (* lam lam) p) (+ x1 x2)) p))
+                (y3 (pmod (- (* lam (- x1 x3)) y1) p)))
+           (cons x3 y3)))))))
+
+;; Independent BigInt P-256 scalar multiplication k*G.
+(def- p256-mul-loop ((k int) (res (? (pair int int))) (add (? (pair int int)))) -> (? (pair int int))
+  (if (= k 0)
+    res
+    (p256-mul-loop (/ k 2) (if (= (mod k 2) 1) (p256-add res add) res) (p256-add add add))))
+
+;; Derive uncompressed 65-byte P-256 public key from 32-byte big-endian private scalar.
+(def- p256-pub ((priv str)) -> str
+  (let ((pt (p256-mul-loop (u/int-from-be priv) nil (cons (p256-gx) (p256-gy)))))
+    (if (null pt) (error "p256 infinity")
+      (cat (u/bytes-from-list (list 4)) (u/int-to-be (car pt) 32) (u/int-to-be (cdr pt) 32)))))
+
+;; Independent RFC 5869 HKDF-SHA256 backed by OpenSSL HMAC-SHA256.
+(def- hkdf-expand-loop ((prk str) (info str) (n i64) (ctr i64) (prev str) (sb !strbuf) (got i64)) -> str !ffi
+  (if (fx>= got n)
+    (sub (strbuf-to-str sb) 0 n)
+    (let ((tb (o/ossl-hmac "SHA256" prk (cat prev info (u/bytes-from-list (list ctr))))))
+      (hkdf-expand-loop prk info n (fx+ ctr 1) tb (strbuf-push-str! sb tb) (fx+ got 32)))))
+
+;; Compute RFC 5869 HKDF-SHA256 over OpenSSL HMAC-SHA256.
+(def- hkdf-sha256-ref ((salt str) (ikm str) (info str) (n i64)) -> str !ffi
+  (let ((prk (o/ossl-hmac "SHA256" (if (fx= (len salt) 0) (u/bytes-fill 32 0) salt) ikm)))
+    (if (fx= n 0) "" (hkdf-expand-loop prk info n 1 "" (strbuf-new (fx+ n 32)) 0))))
+
+;; Independent GCTR inc32 keystream loop built from OpenSSL AES-ECB blocks.
+(def- aes-ctr32-loop ((key str) (nonce str) (ctr int) (data str) (off i64) (n i64) (sb !strbuf)) -> str !ffi
+  (if (fx>= off n)
+    (strbuf-to-str sb)
+    (let* ((ks (o/ossl-aes-ecb key (cat nonce (u/u32-be-bytes ctr))))
+           (end (let ((e (fx+ off 16))) (if (fx> e n) n e)))
+           (chunk (sub data off end))
+           (xored (u/bytes-xor chunk (sub ks 0 (len chunk)))))
+      (aes-ctr32-loop key nonce (u64-and (u64+ ctr 1) 4294967295) data end n (strbuf-push-str! sb xored)))))
+
+;; Encrypt/decrypt data with independent GCTR inc32 keystream backed by OpenSSL AES-ECB.
+(def- ossl-aes-ctr32 ((key str) (nonce str) (ctr int) (data str)) -> str !ffi
+  (aes-ctr32-loop key nonce ctr data 0 (len data) (strbuf-new (len data))))
+
+;; Append one exact-match case to corpus.
+(def- add-ex ((c Corp) (op str) (toks (list str)) (want str) (r u/Rng)) -> Corp
+  (make-corp (cons (u/join-sep (cons op toks) " ") (corp-lines c))
+             (cons (make-exp want nil "" "") (corp-exps c))
+             r))
+
+;; Append one live OpenSSL P-256 verify case to corpus.
+(def- add-p256-ver ((c Corp) (toks (list str)) (pub str) (msg str) (r u/Rng)) -> Corp
+  (make-corp (cons (u/join-sep (cons "ecdsa_p256_sign" toks) " ") (corp-lines c))
+             (cons (make-exp "" t pub msg) (corp-exps c))
+             r))
+
+;; Add 3 boundary patterns (0x00, 0xff, rand) for one digest op across BOUNDARY_LENS, then k random cases.
+(def- add-hash-bounds ((c Corp) (op str) (alg str) (lens (list i64))) -> Corp !ffi
+  (if (null lens)
+    c
+    (let* ((n (car lens))
+           (p (u/rng-bytes (corp-rng c) n))
+           (c1 (add-ex c op (list (u/hex-tok (u/bytes-fill n 0))) (cat "OK " (u/hex-encode (o/ossl-digest alg (u/bytes-fill n 0)))) (cdr p)))
+           (c2 (add-ex c1 op (list (u/hex-tok (u/bytes-fill n 255))) (cat "OK " (u/hex-encode (o/ossl-digest alg (u/bytes-fill n 255)))) (cdr p)))
+           (c3 (add-ex c2 op (list (u/hex-tok (car p))) (cat "OK " (u/hex-encode (o/ossl-digest alg (car p)))) (cdr p))))
+      (add-hash-bounds c3 op alg (cdr lens)))))
+
+;; Append k random hash cases to corpus.
+(def- add-hash-rands ((c Corp) (op str) (alg str) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-randint (corp-rng c) 0 300))
+           (p2 (u/rng-bytes (cdr p1) (car p1))))
+      (add-hash-rands (add-ex c op (list (u/hex-tok (car p2))) (cat "OK " (u/hex-encode (o/ossl-digest alg (car p2)))) (cdr p2))
+                      op alg (fx- k 1)))))
+
+;; Add HMAC boundary grid cases across key lengths kls and message lengths mls.
+(def- add-hmac-grid ((c Corp) (op str) (dig str) (kls (list i64)) (mls (list i64))) -> Corp !ffi
+  (if (null kls) c
+    (add-hmac-grid (add-hmac-row c op dig (car kls) mls) op dig (cdr kls) mls)))
+
+;; Add one HMAC boundary row for key length kl over message lengths mls.
+(def- add-hmac-row ((c Corp) (op str) (dig str) (kl i64) (mls (list i64))) -> Corp !ffi
+  (if (null mls) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) kl))
+           (p2 (u/rng-bytes (cdr p1) (car mls))))
+      (add-hmac-row (add-ex c op (list (u/hex-tok (car p1)) (u/hex-tok (car p2)))
+                            (cat "OK " (u/hex-encode (o/ossl-hmac dig (car p1) (car p2)))) (cdr p2))
+                    op dig kl (cdr mls)))))
+
+;; Append k random HMAC cases with key lengths in [0, max-k].
+(def- add-hmac-rands ((c Corp) (op str) (dig str) (max-k i64) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-randint (corp-rng c) 0 max-k))
+           (p2 (u/rng-bytes (cdr p1) (car p1)))
+           (p3 (u/rng-randint (cdr p2) 0 256))
+           (p4 (u/rng-bytes (cdr p3) (car p3))))
+      (add-hmac-rands (add-ex c op (list (u/hex-tok (car p2)) (u/hex-tok (car p4)))
+                              (cat "OK " (u/hex-encode (o/ossl-hmac dig (car p2) (car p4)))) (cdr p4))
+                      op dig max-k (fx- k 1)))))
+
+;; Add HKDF-SHA256 boundary grid cases across output lengths ols and salt lengths sls.
+(def- add-hkdf-grid ((c Corp) (ols (list i64)) (sls (list i64))) -> Corp !ffi
+  (if (null ols) c (add-hkdf-grid (add-hkdf-row c (car ols) sls) (cdr ols) sls)))
+
+;; Add one HKDF-SHA256 boundary row for output length ol over salt lengths sls.
+(def- add-hkdf-row ((c Corp) (ol i64) (sls (list i64))) -> Corp !ffi
+  (if (null sls) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) (car sls)))
+           (p2 (u/rng-choice (cdr p1) (list 0 16 32 64)))
+           (p3 (u/rng-bytes (cdr p2) (car p2)))
+           (p4 (u/rng-choice (cdr p3) (list 0 1 32 100)))
+           (p5 (u/rng-bytes (cdr p4) (car p4)))
+           (ref (hkdf-sha256-ref (car p1) (car p3) (car p5) ol)))
+      (add-hkdf-row (add-ex c "hkdf_sha256" (list (u/hex-tok (car p1)) (u/hex-tok (car p3)) (u/hex-tok (car p5)) (str ol))
+                            (cat "OK " (u/hex-tok ref)) (cdr p5)) ol (cdr sls)))))
+
+;; Append k random HKDF-SHA256 cases plus negative/zero-length boundary rejections.
+(def- add-hkdf-rands ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0)
+    (let* ((c1 (add-ex c "hkdf_sha256" (list "73" "69" "78" "-1") "ERR" (corp-rng c)))
+           (c2 (add-ex c1 "hkdf_sha256" (list "73" "69" "78" "8161") "ERR" (corp-rng c1)))
+           (c3 (add-ex c2 "hkdf_sha256" (list "73" "69" "78" "10000") "ERR" (corp-rng c2))))
+      (add-ex c3 "hkdf_sha256" (list "-" "-" "-" "0") "OK -" (corp-rng c3)))
+    (let* ((p1 (u/rng-randint (corp-rng c) 0 64)) (p2 (u/rng-bytes (cdr p1) (car p1)))
+           (p3 (u/rng-randint (cdr p2) 0 64)) (p4 (u/rng-bytes (cdr p3) (car p3)))
+           (p5 (u/rng-randint (cdr p4) 0 64)) (p6 (u/rng-bytes (cdr p5) (car p5)))
+           (p7 (u/rng-randint (cdr p6) 0 160)) (ol (car p7))
+           (ref (hkdf-sha256-ref (car p2) (car p4) (car p6) ol)))
+      (add-hkdf-rands (add-ex c "hkdf_sha256" (list (u/hex-tok (car p2)) (u/hex-tok (car p4)) (u/hex-tok (car p6)) (str ol))
+                              (cat "OK " (u/hex-tok ref)) (cdr p7)) (fx- k 1)))))
+
+;; Add PBKDF2-SHA256 boundary grid cases across iteration counts its and key lengths dks.
+(def- add-pbkdf2-grid ((c Corp) (its (list i64)) (dks (list i64))) -> Corp !ffi
+  (if (null its) c (add-pbkdf2-grid (add-pbkdf2-row c (car its) dks) (cdr its) dks)))
+
+;; Add one PBKDF2-SHA256 boundary row for iteration count it over derived key lengths dks.
+(def- add-pbkdf2-row ((c Corp) (it i64) (dks (list i64))) -> Corp !ffi
+  (if (null dks) c
+    (let* ((p1 (u/rng-choice (corp-rng c) (list 0 1 16 64 80))) (p2 (u/rng-bytes (cdr p1) (car p1)))
+           (p3 (u/rng-choice (cdr p2) (list 0 1 16 32 64))) (p4 (u/rng-bytes (cdr p3) (car p3)))
+           (dk (o/ossl-pbkdf2-sha256 (car p2) (car p4) it (car dks))))
+      (add-pbkdf2-row (add-ex c "pbkdf2_sha256" (list (u/hex-tok (car p2)) (u/hex-tok (car p4)) (str it) (str (car dks)))
+                              (cat "OK " (u/hex-encode dk)) (cdr p4)) it (cdr dks)))))
+
+;; Append k random PBKDF2-SHA256 cases plus non-positive parameter rejections.
+(def- add-pbkdf2-rands ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0)
+    (let* ((c1 (add-ex c "pbkdf2_sha256" (list "61" "62" "0" "32") "ERR" (corp-rng c)))
+           (c2 (add-ex c1 "pbkdf2_sha256" (list "61" "62" "-1" "32") "ERR" (corp-rng c1)))
+           (c3 (add-ex c2 "pbkdf2_sha256" (list "61" "62" "1" "0") "ERR" (corp-rng c2))))
+      (add-ex c3 "pbkdf2_sha256" (list "61" "62" "1" "-5") "ERR" (corp-rng c3)))
+    (let* ((p1 (u/rng-randint (corp-rng c) 0 80)) (p2 (u/rng-bytes (cdr p1) (car p1)))
+           (p3 (u/rng-randint (cdr p2) 0 64)) (p4 (u/rng-bytes (cdr p3) (car p3)))
+           (p5 (u/rng-randint (cdr p4) 1 25)) (p6 (u/rng-randint (cdr p5) 1 64))
+           (dk (o/ossl-pbkdf2-sha256 (car p2) (car p4) (car p5) (car p6))))
+      (add-pbkdf2-rands (add-ex c "pbkdf2_sha256" (list (u/hex-tok (car p2)) (u/hex-tok (car p4)) (str (car p5)) (str (car p6)))
+                                (cat "OK " (u/hex-encode dk)) (cdr p6)) (fx- k 1)))))
+
+;; Add ChaCha20 XOR cases (400 total).
+(def- add-cc20-bounds ((c Corp) (lens (list i64))) -> Corp !ffi
+  (if (null lens) c
+    (let* ((n (car lens))
+           (c1 (add-cc20-one c (u/bytes-fill n 0)))
+           (c2 (add-cc20-one c1 (u/bytes-fill n 255)))
+           (p (u/rng-bytes (corp-rng c2) n)))
+      (add-cc20-bounds (add-cc20-one (make-corp (corp-lines c2) (corp-exps c2) (cdr p)) (car p)) (cdr lens)))))
+
+;; Append one ChaCha20 XOR case with boundary counter selection and overflow check.
+(def- add-cc20-one ((c Corp) (data str)) -> Corp !ffi
+  (let* ((p1 (u/rng-bytes (corp-rng c) 32)) (p2 (u/rng-bytes (cdr p1) 12))
+         (p3 (u/rng-choice (cdr p2) (list 0 1 2 42 4294967280)))
+         (ctr (car p3))
+         (avail (* (- 4294967296 ctr) 64))
+         (want (if (<= (len data) avail)
+                 (cat "OK " (u/hex-tok (o/ossl-chacha20-xor (car p1) ctr (car p2) data)))
+                 "ERR")))
+    (add-ex c "chacha20_xor" (list (u/hex-tok (car p1)) (str ctr) (u/hex-tok (car p2)) (u/hex-tok data))
+            want (cdr p3))))
+
+;; Append k random ChaCha20 XOR cases.
+(def- add-cc20-rands ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) 32)) (p2 (u/rng-bytes (cdr p1) 12))
+           (p3 (u/rng-randint (cdr p2) 0 100000))
+           (p4 (u/rng-randint (cdr p3) 0 300)) (p5 (u/rng-bytes (cdr p4) (car p4)))
+           (out (o/ossl-chacha20-xor (car p1) (car p3) (car p2) (car p5))))
+      (add-cc20-rands (add-ex c "chacha20_xor" (list (u/hex-tok (car p1)) (str (car p3)) (u/hex-tok (car p2)) (u/hex-tok (car p5)))
+                              (cat "OK " (u/hex-tok out)) (cdr p5)) (fx- k 1)))))
+
+;; Add Poly1305 cases (400 total).
+(def- add-poly-bounds ((c Corp) (lens (list i64))) -> Corp !ffi
+  (if (null lens) c
+    (let* ((n (car lens))
+           (p1 (u/rng-bytes (corp-rng c) 32))
+           (c1 (add-ex c "poly1305" (list (u/hex-tok (car p1)) (u/hex-tok (u/bytes-fill n 0)))
+                       (cat "OK " (u/hex-encode (o/ossl-poly1305 (car p1) (u/bytes-fill n 0)))) (cdr p1)))
+           (p2 (u/rng-bytes (corp-rng c1) 32))
+           (c2 (add-ex c1 "poly1305" (list (u/hex-tok (car p2)) (u/hex-tok (u/bytes-fill n 255)))
+                       (cat "OK " (u/hex-encode (o/ossl-poly1305 (car p2) (u/bytes-fill n 255)))) (cdr p2)))
+           (p3 (u/rng-bytes (corp-rng c2) 32)) (p4 (u/rng-bytes (cdr p3) n))
+           (c3 (add-ex c2 "poly1305" (list (u/hex-tok (car p3)) (u/hex-tok (car p4)))
+                       (cat "OK " (u/hex-encode (o/ossl-poly1305 (car p3) (car p4)))) (cdr p4))))
+      (add-poly-bounds c3 (cdr lens)))))
+
+;; Append k random Poly1305 cases (incl. all-zero and all-0xFF keys).
+(def- add-poly-rands ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-range (corp-rng c) 3))
+           (p2 (cond ((fx= (car p1) 0) (cons (u/bytes-fill 32 0) (cdr p1)))
+                     ((fx= (car p1) 1) (cons (u/bytes-fill 32 255) (cdr p1)))
+                     (t (u/rng-bytes (cdr p1) 32))))
+           (p3 (u/rng-randint (cdr p2) 0 300)) (p4 (u/rng-bytes (cdr p3) (car p3))))
+      (add-poly-rands (add-ex c "poly1305" (list (u/hex-tok (car p2)) (u/hex-tok (car p4)))
+                              (cat "OK " (u/hex-encode (o/ossl-poly1305 (car p2) (car p4)))) (cdr p4)) (fx- k 1)))))
+
+;; Add AEAD seal (400) + open (500: 400 valid + 100 tampered) cases for ChaCha20-Poly1305 or AES-128-GCM.
+(def- add-aead-bounds ((c Corp) (alg str) (klen i64) (s-op str) (o-op str) (lens (list i64))) -> Corp !ffi
+  (if (null lens) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) klen)) (p2 (u/rng-bytes (cdr p1) 12))
+           (p3 (u/rng-choice (cdr p2) (list 0 1 15 16 17 64))) (p4 (u/rng-bytes (cdr p3) (car p3)))
+           (p5 (u/rng-bytes (cdr p4) (car lens)))
+           (ct0 (o/ossl-aead-seal alg (car p1) (car p2) (car p4) (car p5)))
+           (ct (if (null ct0) (error "aead seal failed") ct0))
+           (c1 (add-ex c s-op (list (u/hex-tok (car p1)) (u/hex-tok (car p2)) (u/hex-tok (car p4)) (u/hex-tok (car p5)))
+                       (cat "OK " (u/hex-encode ct)) (cdr p5)))
+           (c2 (add-ex c1 o-op (list (u/hex-tok (car p1)) (u/hex-tok (car p2)) (u/hex-tok (car p4)) (u/hex-tok ct))
+                       (cat "OK " (u/hex-tok (car p5))) (cdr p5))))
+      (add-aead-bounds c2 alg klen s-op o-op (cdr lens)))))
+
+;; Append k random AEAD seal and open pairs.
+(def- add-aead-rands ((c Corp) (alg str) (klen i64) (s-op str) (o-op str) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) klen)) (p2 (u/rng-bytes (cdr p1) 12))
+           (p3 (u/rng-randint (cdr p2) 0 100)) (p4 (u/rng-bytes (cdr p3) (car p3)))
+           (p5 (u/rng-randint (cdr p4) 0 260)) (p6 (u/rng-bytes (cdr p5) (car p5)))
+           (ct0 (o/ossl-aead-seal alg (car p1) (car p2) (car p4) (car p6)))
+           (ct (if (null ct0) (error "aead seal failed") ct0))
+           (c1 (add-ex c s-op (list (u/hex-tok (car p1)) (u/hex-tok (car p2)) (u/hex-tok (car p4)) (u/hex-tok (car p6)))
+                       (cat "OK " (u/hex-encode ct)) (cdr p6)))
+           (c2 (add-ex c1 o-op (list (u/hex-tok (car p1)) (u/hex-tok (car p2)) (u/hex-tok (car p4)) (u/hex-tok ct))
+                       (cat "OK " (u/hex-tok (car p6))) (cdr p6))))
+      (add-aead-rands c2 alg klen s-op o-op (fx- k 1)))))
+
+;; Append 100 tampered AEAD open rejection cases (bit flips in ct, tag, aad, nonce, key, and truncation).
+(def- add-aead-tampers ((c Corp) (alg str) (klen i64) (o-op str) (i i64)) -> Corp !ffi
+  (if (fx>= i 100) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) klen)) (key (car p1))
+           (p2 (u/rng-bytes (cdr p1) 12)) (nonce (car p2))
+           (p3 (u/rng-randint (cdr p2) 1 64)) (p4 (u/rng-bytes (cdr p3) (car p3))) (aad (car p4))
+           (p5 (u/rng-randint (cdr p4) 1 128)) (p6 (u/rng-bytes (cdr p5) (car p5))) (pt (car p6))
+           (ct0 (o/ossl-aead-seal alg key nonce aad pt))
+           (ct (if (null ct0) (error "aead seal") ct0))
+           (clen (fx- (len ct) 16))
+           (m (fxmod i 5))
+           (r0 (cdr p6))
+           (res (cond
+                  ((fx= m 0) (let ((fp (u/rng-flip-bit r0 (sub ct clen (len ct))))) (vec nonce aad (cat (sub ct 0 clen) (car fp)) (cdr fp))))
+                  ((fx= m 1) (let ((fp (u/rng-flip-bit r0 (sub ct 0 clen)))) (vec nonce aad (cat (car fp) (sub ct clen (len ct))) (cdr fp))))
+                  ((fx= m 2) (let ((fp (u/rng-flip-bit r0 aad))) (vec nonce (car fp) ct (cdr fp))))
+                  ((fx= m 3) (let ((fp (u/rng-flip-bit r0 nonce))) (vec (car fp) aad ct (cdr fp))))
+                  (t (let ((tp (u/rng-randint r0 0 15))) (vec nonce aad (sub ct 0 (car tp)) (cdr tp))))))
+           (_chk (u/check! (null (o/ossl-aead-open alg key (at res 0) (at res 1) (at res 2))) "OpenSSL accepted tampered AEAD")))
+      (add-aead-tampers (add-ex c o-op (list (u/hex-tok key) (u/hex-tok (at res 0)) (u/hex-tok (at res 1)) (u/hex-tok (at res 2)))
+                                "ERR" (at res 3)) alg klen o-op (fx+ i 1)))))
+
+;; X25519 stress u-coordinates (boundary + RFC 7748 small-order points).
+(def- stress-u-list () -> (list str)
+  (let ((p (c25519-p)) (l (ed25519-l)))
+    (list (u/bytes-fill 32 0) (u/bytes-fill 32 255)
+          (u/int-to-le (- p 1) 32) (u/int-to-le p 32) (u/int-to-le (+ p 1) 32)
+          (u/int-to-le (- l 1) 32) (u/int-to-le l 32) (u/int-to-le (+ l 1) 32)
+          (u/bytes-fill 32 0) (cat (u/bytes-fill 1 1) (u/bytes-fill 31 0))
+          (u/hex-decode "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+          (u/hex-decode "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")
+          (u/hex-decode "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+          (u/hex-decode "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+          (u/hex-decode "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))))
+
+;; Format expected driver output for an optional X25519 shared secret (rejecting all-zero output).
+(def- x25519-want ((ss (? str))) -> str
+  (if (or (null ss) (equal ss (u/bytes-fill 32 0))) "ERR" (cat "OK " (u/hex-encode ss))))
+
+;; Add X25519 low-order and non-canonical u-coordinate stress cases.
+(def- add-x25519-stress ((c Corp) (us (list str))) -> Corp !ffi
+  (if (null us) c
+    (let* ((u-pt (car us))
+           (p (u/rng-bytes (corp-rng c) 32))
+           (c1 (add-ex c "x25519" (list (u/hex-tok (u/bytes-fill 32 0)) (u/hex-tok u-pt)) (x25519-want (o/ossl-x25519 (u/bytes-fill 32 0) u-pt)) (cdr p)))
+           (c2 (add-ex c1 "x25519" (list (u/hex-tok (u/bytes-fill 32 255)) (u/hex-tok u-pt)) (x25519-want (o/ossl-x25519 (u/bytes-fill 32 255) u-pt)) (cdr p)))
+           (c3 (add-ex c2 "x25519" (list (u/hex-tok (car p)) (u/hex-tok u-pt)) (x25519-want (o/ossl-x25519 (car p) u-pt)) (cdr p))))
+      (add-x25519-stress c3 (cdr us)))))
+
+;; Append k random X25519 scalar-multiplication cases.
+(def- add-x25519-rands ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) 32)) (p2 (u/rng-bytes (cdr p1) 32)))
+      (add-x25519-rands (add-ex c "x25519" (list (u/hex-tok (car p1)) (u/hex-tok (car p2)))
+                                (x25519-want (o/ossl-x25519 (car p1) (car p2))) (cdr p2)) (fx- k 1)))))
+
+;; Append up to n X25519 base-point cases from list xs.
+(def- add-x25519-base-list ((c Corp) (xs (list str)) (n i64)) -> Corp !ffi
+  (if (or (null xs) (fx<= n 0)) c
+    (add-x25519-base-list (add-ex c "x25519_base" (list (u/hex-tok (car xs)))
+                                  (cat "OK " (u/hex-encode (o/ossl-x25519-pub (car xs)))) (corp-rng c))
+                          (cdr xs) (fx- n 1))))
+
+;; Append k random X25519 base-point cases.
+(def- add-x25519-base-rands ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let ((p (u/rng-bytes (corp-rng c) 32)))
+      (add-x25519-base-rands (add-ex c "x25519_base" (list (u/hex-tok (car p)))
+                                     (cat "OK " (u/hex-encode (o/ossl-x25519-pub (car p)))) (cdr p)) (fx- k 1)))))
+
+;; Ed25519 stress seeds (0, 0xFF, l-1, l, l+1).
+(def- stress-seeds () -> (list str)
+  (let ((l (ed25519-l)))
+    (list (u/bytes-fill 32 0) (u/bytes-fill 32 255)
+          (u/int-to-le (- l 1) 32) (u/int-to-le l 32) (u/int-to-le (+ l 1) 32))))
+
+;; Ed25519 small-order torsion public key encodings.
+(def- ed25519-torsions () -> (list str)
+  (list (u/hex-decode "0100000000000000000000000000000000000000000000000000000000000000")
+        (u/hex-decode "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        (u/hex-decode "0000000000000000000000000000000000000000000000000000000000000000")
+        (u/hex-decode "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")))
+
+;; Add Ed25519 pub (150), sign (150), verify positive (150).
+(def- add-ed-pos ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 150) c
+    (let* ((ss (stress-seeds)) (bl (boundary-lens))
+           (ps (if (fx< i (len ss)) (cons (nth i ss) (corp-rng c)) (u/rng-bytes (corp-rng c) 32)))
+           (seed (car ps))
+           (pm (if (fx< i 21) (cons (nth i bl) (cdr ps)) (u/rng-randint (cdr ps) 0 200)))
+           (pb (u/rng-bytes (cdr pm) (car pm))) (msg (car pb))
+           (pub (o/ossl-ed25519-pub seed))
+           (sig (o/ossl-ed25519-sign seed msg))
+           (c1 (add-ex c "ed25519_pub" (list (u/hex-tok seed)) (cat "OK " (u/hex-encode pub)) (cdr pb)))
+           (c2 (add-ex c1 "ed25519_sign" (list (u/hex-tok seed) (u/hex-tok msg)) (cat "OK " (u/hex-encode sig)) (cdr pb)))
+           (c3 (add-ex c2 "ed25519_verify" (list (u/hex-tok pub) (u/hex-tok msg) (u/hex-tok sig)) "BOOL 1" (cdr pb))))
+      (add-ed-pos c3 (fx+ i 1)))))
+
+;; Add 60 negative Ed25519 verify cases (flipped msg/sig/pub, non-canonical S >= L).
+(def- add-ed-neg60 ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 60) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) 32)) (seed (car p1))
+           (p2 (u/rng-randint (cdr p1) 1 100)) (p3 (u/rng-bytes (cdr p2) (car p2))) (msg (car p3))
+           (pub (o/ossl-ed25519-pub seed)) (sig (o/ossl-ed25519-sign seed msg))
+           (m (fxmod i 4)) (r0 (cdr p3))
+           (res (cond
+                  ((fx= m 0) (let ((fp (u/rng-flip-bit r0 msg))) (vec pub (car fp) sig (cdr fp))))
+                  ((fx= m 1) (let ((fp (u/rng-flip-bit r0 sig))) (vec pub msg (car fp) (cdr fp))))
+                  ((fx= m 2) (let ((fp (u/rng-flip-bit r0 pub))) (vec (car fp) msg sig (cdr fp))))
+                  (t (let* ((l (ed25519-l)) (sv (+ (u/int-from-le (sub sig 32 64)) l))
+                            (sv2 (if (>= sv (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 4294967296)))))))) l sv)))
+                       (vec pub msg (cat (sub sig 0 32) (u/int-to-le sv2 32)) r0)))))
+           (_chk (u/check! (not (o/ossl-ed25519-verify (at res 0) (at res 1) (at res 2))) "OpenSSL accepted bad Ed25519")))
+      (add-ed-neg60 (add-ex c "ed25519_verify" (list (u/hex-tok (at res 0)) (u/hex-tok (at res 1)) (u/hex-tok (at res 2))) "BOOL 0" (at res 3))
+                    (fx+ i 1)))))
+
+;; Add 24 torsion + 16 truncated Ed25519 verify negatives (total 250 Ed25519 verify cases).
+(def- add-ed-torsion ((c Corp) (ts (list str))) -> Corp !ffi
+  (if (null ts) c
+    (let* ((tp (car ts)) (l (ed25519-l))
+           (c1 (add-ex c "ed25519_verify" (list (u/hex-tok tp) "-" (u/hex-tok (cat tp (u/bytes-fill 32 0)))) "BOOL 0" (corp-rng c)))
+           (c2 (add-ex c1 "ed25519_verify" (list (u/hex-tok tp) "-" (u/hex-tok (cat tp (u/int-to-le l 32)))) "BOOL 0" (corp-rng c1)))
+           (c3 (add-ex c2 "ed25519_verify" (list (u/hex-tok tp) "-" (u/hex-tok (cat tp (u/int-to-le (+ l 1) 32)))) "BOOL 0" (corp-rng c2)))
+           (c4 (add-ex c3 "ed25519_verify" (list (u/hex-tok tp) "-" (u/hex-tok (cat tp (u/bytes-fill 32 255)))) "BOOL 0" (corp-rng c3)))
+           (p (u/rng-bytes (corp-rng c4) 32)) (pok (o/ossl-ed25519-pub (car p)))
+           (c5 (add-ex c4 "ed25519_verify" (list (u/hex-tok pok) (u/hex-tok "test") (u/hex-tok (cat tp (u/bytes-fill 32 0)))) "BOOL 0" (cdr p)))
+           (c6 (add-ex c5 "ed25519_verify" (list (u/hex-tok tp) (u/hex-tok "test") (u/hex-tok (cat pok (u/bytes-fill 32 0)))) "BOOL 0" (cdr p))))
+      (add-ed-torsion c6 (cdr ts)))))
+
+;; Append k truncated-signature Ed25519 negative verification cases.
+(def- add-ed-trunc16 ((c Corp) (k i64)) -> Corp !ffi
+  (if (fx<= k 0) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) 32)) (p2 (u/rng-randint (cdr p1) 0 64)) (p3 (u/rng-bytes (cdr p2) (car p2)))
+           (pub (o/ossl-ed25519-pub (car p1))) (sig (o/ossl-ed25519-sign (car p1) (car p3))))
+      (add-ed-trunc16 (add-ex c "ed25519_verify" (list (u/hex-tok pub) (u/hex-tok (car p3)) (u/hex-tok (sub sig 0 63))) "BOOL 0" (cdr p3))
+                      (fx- k 1)))))
+
+;; Random non-zero P-256 scalar d in [1, n-1].
+(def- rand-p256-d ((r u/Rng)) -> (pair int u/Rng)
+  (let* ((p (u/rng-bytes r 32))
+         (d (+ 1 (mod (u/int-from-be (car p)) (- (p256-n) 1)))))
+    (cons d (cdr p))))
+
+;; Add P-256 pub (60), sign (40), verify (100).
+(def- add-p256-bad ((c Corp) (bps (list str))) -> Corp
+  (if (null bps) c
+    (let* ((c1 (add-ex c "ecdsa_p256_pub" (list (u/hex-tok (car bps))) "ERR" (corp-rng c)))
+           (c2 (add-ex c1 "ecdsa_p256_sign" (list (u/hex-tok (car bps)) (u/hex-tok "hello")) "ERR" (corp-rng c1))))
+      (add-p256-bad c2 (cdr bps)))))
+
+;; Append 55 positive P-256 pub/sign/verify cases (incl. scalar boundaries 1 and n-1).
+(def- add-p256-pos ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 55) c
+    (let* ((pd (cond ((fx= i 0) (cons 1 (corp-rng c)))
+                     ((fx= i 1) (cons (- (p256-n) 1) (corp-rng c)))
+                     (t (rand-p256-d (corp-rng c)))))
+           (priv (u/int-to-be (car pd) 32)) (pub (p256-pub priv))
+           (c1 (add-ex c "ecdsa_p256_pub" (list (u/hex-tok priv)) (cat "OK " (u/hex-encode pub)) (cdr pd)))
+           (c2 (if (fx< i 35)
+                 (let* ((p1 (u/rng-choice (corp-rng c1) (list 0 1 32 64 128))) (p2 (u/rng-bytes (cdr p1) (car p1))))
+                   (add-p256-ver c1 (list (u/hex-tok priv) (u/hex-tok (car p2))) pub (car p2) (cdr p2)))
+                 c1))
+           (c3 (if (fx< i 50)
+                 (let* ((p1 (u/rng-choice (corp-rng c2) (list 0 1 32 64 128))) (p2 (u/rng-bytes (cdr p1) (car p1)))
+                        (sig (o/ossl-p256-sign priv pub (car p2))))
+                   (add-ex c2 "ecdsa_p256_verify" (list (u/hex-tok pub) (u/hex-tok (car p2)) (u/hex-tok sig)) "BOOL 1" (cdr p2)))
+                 c2)))
+      (add-p256-pos c3 (fx+ i 1)))))
+
+;; Append 50 negative P-256 verification cases across 7 tamper mutation classes.
+(def- add-p256-neg50 ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 50) c
+    (let* ((pd (rand-p256-d (corp-rng c))) (priv (u/int-to-be (car pd) 32)) (pub (p256-pub priv))
+           (p1 (u/rng-randint (cdr pd) 1 64)) (p2 (u/rng-bytes (cdr p1) (car p1))) (msg (car p2))
+           (sig (o/ossl-p256-sign priv pub msg))
+           (m (fxmod i 7)) (r0 (cdr p2))
+           (res (cond
+                  ((fx= m 0) (let ((fp (u/rng-flip-bit r0 msg))) (vec (car fp) sig (cdr fp))))
+                  ((fx= m 1) (let ((fp (u/rng-flip-bit r0 sig))) (vec msg (car fp) (cdr fp))))
+                  ((fx= m 2) (vec msg (cat sig (u/bytes-fill 1 0)) r0))
+                  ((fx= m 3) (vec msg (sub sig 0 (fx- (len sig) 2)) r0))
+                  ((fx= m 4) (vec msg (u/hex-decode "3006020100020101") r0))
+                  ((fx= m 5) (vec msg (u/hex-decode "3006020180020101") r0))
+                  (t (vec msg (u/hex-decode "308106020101020101") r0)))))
+      (add-p256-neg50 (add-ex c "ecdsa_p256_verify" (list (u/hex-tok pub) (u/hex-tok (at res 0)) (u/hex-tok (at res 1))) "BOOL 0" (at res 2))
+                      (fx+ i 1)))))
+
+;; Generate 2 real RSA-2048 OpenSSL fixtures (6 PSS + 6 PKCS1 sigs each = 120 verify cases).
+(def- gen-rsa-sigs ((ossl (pair str i64)) (td str) (pem str) (idx i64) (mi i64) (r u/Rng)
+                    (pss (list (pair str str))) (pk1 (list (pair str str)))) -> (tuple (list (pair str str)) (list (pair str str)) u/Rng) (!fs !ffi !actors)
+  (if (fx>= mi 6)
+    (vec (reverse pss) (reverse pk1) r)
+    (let* ((mlens (list 0 1 32 64 128 500))
+           (pm (u/rng-bytes r (nth mi mlens))) (msg (car pm))
+           (mp (sh/path-join td (cat "msg_" (str idx) "_" (str mi) ".bin")))
+           (sp (sh/path-join td (cat "pss_" (str idx) "_" (str mi) ".bin")))
+           (sk (sh/path-join td (cat "pk1_" (str idx) "_" (str mi) ".bin")))
+           (_wm (write-file mp msg))
+           (_s1 (o/ossl-must-exec-exe ossl (list "dgst" "-sha256" "-sign" pem "-sigopt" "rsa_padding_mode:pss"
+                                                 "-sigopt" "rsa_pss_saltlen:32" "-out" sp mp) "" "rsa pss sign"))
+           (_s2 (o/ossl-must-exec-exe ossl (list "dgst" "-sha256" "-sign" pem "-out" sk mp) "" "rsa pkcs1 sign")))
+      (gen-rsa-sigs ossl td pem idx (fx+ mi 1) (cdr pm) (cons (cons msg (read-file sp)) pss) (cons (cons msg (read-file sk)) pk1)))))
+
+;; Generate one 2048-bit RSA key fixture with PSS and PKCS#1 v1.5 signatures via pinned OpenSSL handle.
+(def- gen-one-rsa ((ossl (pair str i64)) (td str) (idx i64) (r u/Rng)) -> (pair RsaFix u/Rng) (!fs !ffi !actors)
+  (let* ((pem (sh/path-join td (cat "rsa_" (str idx) ".pem")))
+         (_g (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" "RSA" "-pkeyopt" "rsa_keygen_bits:2048" "-out" pem) "" "rsa genpkey"))
+         (mout (s/trim (o/ossl-must-exec-exe ossl (list "rsa" "-in" pem "-modulus" "-noout") "" "rsa modulus")))
+         (eq (string-find mout "=" 0))
+         (modb (u/hex-decode (sub mout (fx+ eq 1) (len mout))))
+         (modb2 (if (and (fx> (len modb) 0) (fx= (byte modb 0) 0)) (sub modb 1 (len modb)) modb))
+         (sr (gen-rsa-sigs ossl td pem idx 0 r nil nil)))
+    (cons (make-rsafix modb2 "65537" (at sr 0) (at sr 1)) (at sr 2))))
+
+;; Append positive and 4 negative RSA verification cases for each (msg, sig) pair.
+(def- add-rsa-sig-list ((c Corp) (op str) (modb str) (exp str) (sigs (list (pair str str)))) -> Corp
+  (if (null sigs) c
+    (let* ((msg (car (car sigs))) (sig (cdr (car sigs)))
+           (mh (u/hex-tok modb))
+           (f1 (u/rng-flip-bit (corp-rng c) msg))
+           (f2 (u/rng-flip-bit (cdr f1) sig))
+           (c1 (add-ex c op (list mh exp (u/hex-tok msg) (u/hex-tok sig)) "BOOL 1" (cdr f2)))
+           (c2 (add-ex c1 op (list mh exp (u/hex-tok (car f1)) (u/hex-tok sig)) "BOOL 0" (cdr f2)))
+           (c3 (add-ex c2 op (list mh exp (u/hex-tok msg) (u/hex-tok (car f2))) "BOOL 0" (cdr f2)))
+           (c4 (add-ex c3 op (list mh exp (u/hex-tok msg) (u/hex-tok (sub sig 0 (fx- (len sig) 1)))) "BOOL 0" (cdr f2)))
+           (c5 (add-ex c4 op (list mh "3" (u/hex-tok msg) (u/hex-tok sig)) "BOOL 0" (cdr f2))))
+      (add-rsa-sig-list c5 op modb exp (cdr sigs)))))
+
+;; Add ops 23..26: aes_ct_ecb (400), aes_ct_ctr (200), tls_ed25519_sign (150), tls_ed25519_verify (200).
+(def- add-aes-ct-ecb ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 400) c
+    (let* ((p1 (u/rng-bytes (corp-rng c) (if (fx= (fxand i 1) 0) 16 32)))
+           (p2 (if (fx< i 8)
+                 (let ((ch (u/rng-range (cdr p1) 2))) (cons (u/bytes-fill 16 (if (fx= (car ch) 0) 0 255)) (cdr ch)))
+                 (u/rng-bytes (cdr p1) 16))))
+      (add-aes-ct-ecb (add-ex c "aes_ct_ecb" (list (u/hex-tok (car p1)) (u/hex-tok (car p2)))
+                              (cat "OK " (u/hex-encode (o/ossl-aes-ecb (car p1) (car p2)))) (cdr p2)) (fx+ i 1)))))
+
+;; Append 200 aes_ct_ctr cases (incl. 32-bit counter wraparound and boundary lengths).
+(def- add-aes-ct-ctr ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 200) c
+    (let* ((bl (boundary-lens))
+           (p1 (u/rng-bytes (corp-rng c) (if (fx= (fxand i 1) 0) 16 32)))
+           (p2 (u/rng-bytes (cdr p1) 12))
+           (p3 (if (fx= (fxand i 3) 3)
+                 (u/rng-choice (cdr p2) (list 0 1 2 4294967294 4294967295))
+                 (u/rng-randint (cdr p2) 0 1048576)))
+           (p4 (if (fx< i 42) (cons (nth (fxmod i (len bl)) bl) (cdr p3)) (u/rng-randint (cdr p3) 0 300)))
+           (p5 (u/rng-bytes (cdr p4) (car p4)))
+           (out (ossl-aes-ctr32 (car p1) (car p2) (car p3) (car p5))))
+      (add-aes-ct-ctr (add-ex c "aes_ct_ctr" (list (u/hex-tok (car p1)) (u/hex-tok (car p2)) (str (car p3)) (u/hex-tok (car p5)))
+                              (cat "OK " (u/hex-tok out)) (cdr p5)) (fx+ i 1)))))
+
+;; Append 150 tls_ed25519_sign + 200 tls_ed25519_verify cases.
+(def- add-tls-ed ((c Corp) (i i64)) -> Corp !ffi
+  (if (fx>= i 150) c
+    (let* ((ss (stress-seeds)) (bl (boundary-lens))
+           (p1 (if (fx< i (len ss)) (cons (nth i ss) (corp-rng c)) (u/rng-bytes (corp-rng c) 32))) (seed (car p1))
+           (p2 (if (fx< i 21) (cons (nth i bl) (cdr p1)) (u/rng-randint (cdr p1) 0 200)))
+           (p3 (u/rng-bytes (cdr p2) (car p2))) (msg (car p3))
+           (sig (o/ossl-ed25519-sign seed msg)) (pub (o/ossl-ed25519-pub seed))
+           (c1 (add-ex c "tls_ed25519_sign" (list (u/hex-tok seed) (u/hex-tok msg)) (cat "OK " (u/hex-encode sig)) (cdr p3)))
+           (c2 (add-ex c1 "tls_ed25519_verify" (list (u/hex-tok pub) (u/hex-tok msg) (u/hex-tok sig)) "BOOL 1" (cdr p3)))
+           (c3 (if (fx= (fxmod i 3) 0)
+                 (let* ((l (ed25519-l)) (sv (+ (u/int-from-le (sub sig 32 64)) l))
+                        (sv2 (if (>= sv (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 (* 4294967296 4294967296)))))))) l sv))
+                        (bad (cat (sub sig 0 32) (u/int-to-le sv2 32))))
+                   (add-ex c2 "tls_ed25519_verify" (list (u/hex-tok pub) (u/hex-tok msg) (u/hex-tok bad)) "BOOL 0" (cdr p3)))
+                 c2)))
+      (add-tls-ed c3 (fx+ i 1)))))
+
+;; Build the full 7,020-case deterministic corpus across all 26 operations.
+(def- build-corpus ((ossl (pair str i64)) (td str)) -> (pair (list str) (list Exp)) (!fs !ffi !actors)
+  (let* ((bl (boundary-lens))
+         (c0 (make-corp nil nil (u/rng-new 692000383014)))
+         (c1 (add-hash-rands (add-hash-bounds c0 "sha256" "sha256" bl) "sha256" "sha256" 387))
+         (c2 (add-hash-rands (add-hash-bounds c1 "sha512" "sha512" bl) "sha512" "sha512" 387))
+         (c3 (add-hmac-rands (add-hmac-grid c2 "hmac_sha256" "SHA256" (list 0 1 16 31 32 33 63 64 65 128 200) (list 0 1 32 55 64 128))
+                             "hmac_sha256" "SHA256" 140 334))
+         (c4 (add-hmac-rands (add-hmac-grid c3 "hmac_sha512" "SHA512" (list 0 1 32 64 127 128 129 256) (list 0 1 64 111 128 256))
+                             "hmac_sha512" "SHA512" 200 352))
+         (c5 (add-hkdf-rands (add-hkdf-grid c4 (list 0 1 16 31 32 33 64 128 255) (list 0 16 32 65)) 260))
+         (c6 (add-pbkdf2-rands (add-pbkdf2-grid c5 (list 1 2 5 16 50) (list 1 16 31 32 33 64)) 116))
+         (c7 (add-cc20-rands (add-cc20-bounds c6 bl) 337))
+         (c8 (add-poly-rands (add-poly-bounds c7 bl) 337))
+         (c9 (add-aead-tampers (add-aead-rands (add-aead-bounds c8 "chacha20-poly1305" 32 "chacha20_poly1305_seal" "chacha20_poly1305_open" bl)
+                                               "chacha20-poly1305" 32 "chacha20_poly1305_seal" "chacha20_poly1305_open" 379)
+                               "chacha20-poly1305" 32 "chacha20_poly1305_open" 0))
+         (c10 (add-aead-tampers (add-aead-rands (add-aead-bounds c9 "aes-128-gcm" 16 "aes128_gcm_encrypt" "aes128_gcm_decrypt" bl)
+                                                "aes-128-gcm" 16 "aes128_gcm_encrypt" "aes128_gcm_decrypt" 379)
+                                "aes-128-gcm" 16 "aes128_gcm_decrypt" 0))
+         (su (stress-u-list))
+         (c11 (add-x25519-base-rands (add-x25519-base-list (add-x25519-rands (add-x25519-stress c10 su) (fx- 300 (fx* (len su) 3))) su 10) 140))
+         (c12 (add-ed-trunc16 (add-ed-torsion (add-ed-neg60 (add-ed-pos c11 0) 0) (ed25519-torsions)) 16))
+         (bad-p256 (list (u/bytes-fill 32 0) (u/int-to-be (p256-n) 32) (u/int-to-be (+ (p256-n) 1) 32) (u/bytes-fill 32 255) (u/bytes-fill 31 1)))
+         (c13 (add-p256-neg50 (add-p256-pos (add-p256-bad c12 bad-p256) 0) 0))
+         (rf0 (gen-one-rsa ossl td 0 (corp-rng c13)))
+         (rf1 (gen-one-rsa ossl td 1 (cdr rf0)))
+         (f0 (car rf0)) (f1 (car rf1))
+         (c14 (add-rsa-sig-list (add-rsa-sig-list (make-corp (corp-lines c13) (corp-exps c13) (cdr rf1))
+                                                  "rsa_pss_verify" (rsafix-modb f0) (rsafix-exp f0) (rsafix-pss f0))
+                                "rsa_pkcs1_verify" (rsafix-modb f0) (rsafix-exp f0) (rsafix-pk1 f0)))
+         (c15 (add-rsa-sig-list (add-rsa-sig-list c14 "rsa_pss_verify" (rsafix-modb f1) (rsafix-exp f1) (rsafix-pss f1))
+                                "rsa_pkcs1_verify" (rsafix-modb f1) (rsafix-exp f1) (rsafix-pk1 f1)))
+         (c16 (add-tls-ed (add-aes-ct-ctr (add-aes-ct-ecb (make-corp (corp-lines c15) (corp-exps c15) (u/rng-new 714183)) 0) 0) 0)))
+    (cons (reverse (corp-lines c16)) (reverse (corp-exps c16)))))
+
+;; Build the 2,217-case runtime AEAD matrix + ChaCha20 32-bit counter wraparound corpus.
+(def- rt-edges () -> (list i64)
+  (list 0 1 15 16 17 31 32 33 47 48 63 64 65 127 128 129 1024 16384 65536))
+
+;; Append one runtime AEAD seal/open/tamper triple for (aad-len=a, pt-len=p).
+(def- add-rt-one ((c Corp) (pfx str) (alg str) (klen i64) (a i64) (p i64)) -> Corp !ffi
+  (let* ((p1 (u/rng-bytes (corp-rng c) klen)) (key (car p1))
+         (p2 (u/rng-bytes (cdr p1) 12)) (nonce (car p2))
+         (p3 (u/rng-bytes (cdr p2) a)) (aad (car p3))
+         (p4 (u/rng-bytes (cdr p3) p)) (pt (car p4))
+         (ct0 (o/ossl-aead-seal alg key nonce aad pt))
+         (ct (if (null ct0) (error "rt aead seal") ct0))
+         (tamp (u/bytes-flip-byte ct (fx- (len ct) 1) 1))
+         (_chk (u/check! (null (o/ossl-aead-open alg key nonce aad tamp)) "rt OpenSSL accepted tampered"))
+         (c1 (add-ex c (cat pfx "_seal") (list (u/hex-tok key) (u/hex-tok nonce) (u/hex-tok aad) (u/hex-tok pt)) (cat "OK " (u/hex-encode ct)) (cdr p4)))
+         (c2 (add-ex c1 (cat pfx "_open") (list (u/hex-tok key) (u/hex-tok nonce) (u/hex-tok aad) (u/hex-tok ct)) (cat "OK " (u/hex-tok pt)) (cdr p4))))
+    (add-ex c2 (cat pfx "_open") (list (u/hex-tok key) (u/hex-tok nonce) (u/hex-tok aad) (u/hex-tok tamp)) "ERR" (cdr p4))))
+
+;; Append one runtime AEAD row for AAD length a over plaintext lengths ps.
+(def- add-rt-row ((c Corp) (pfx str) (alg str) (klen i64) (a i64) (ps (list i64))) -> Corp !ffi
+  (if (null ps) c (add-rt-row (add-rt-one c pfx alg klen a (car ps)) pfx alg klen a (cdr ps))))
+
+;; Append runtime AEAD 2D boundary grid over AAD lengths as and plaintext lengths ps.
+(def- add-rt-grid ((c Corp) (pfx str) (alg str) (klen i64) (as (list i64)) (ps (list i64))) -> Corp !ffi
+  (if (null as) c (add-rt-grid (add-rt-row c pfx alg klen (car as) ps) pfx alg klen (cdr as) ps)))
+
+;; Append ChaCha20 32-bit counter-wraparound cases for one counter over byte lengths ns.
+(def- add-cc-wrap-ns ((c Corp) (key str) (nonce str) (ctr int) (avail i64) (ns (list i64))) -> Corp !ffi
+  (if (null ns) c
+    (let* ((n (car ns))
+           (pm (u/rng-bytes (corp-rng c) n))
+           (want (if (fx<= n avail) (cat "OK " (u/hex-tok (o/ossl-chacha20-xor key ctr nonce (car pm)))) "ERR")))
+      (add-cc-wrap-ns (add-ex c "chacha20_xor" (list (u/hex-tok key) (str ctr) (u/hex-tok nonce) (u/hex-tok (car pm))) want (cdr pm))
+                      key nonce ctr avail (cdr ns)))))
+
+;; Append ChaCha20 32-bit counter-wraparound cases across high counter values ctrs.
+(def- add-cc-wrap ((c Corp) (key str) (nonce str) (ctrs (list int))) -> Corp !ffi
+  (if (null ctrs) c
+    (let* ((ctr (car ctrs))
+           (avail (fx* (fx- 4294967296 (if (fixnump ctr) ctr 0)) 64)))
+      (add-cc-wrap (add-cc-wrap-ns c key nonce ctr avail (list 0 (fx- avail 1) avail (fx+ avail 1) 256)) key nonce (cdr ctrs)))))
+
+;; Build the 2,217-case runtime AEAD + ChaCha20 32-bit counter-wraparound corpus.
+(def- build-rt-corpus () -> (pair (list str) (list Exp)) !ffi
+  (let* ((es (rt-edges))
+         (tails (list 255 256 257 511 512 513))
+         (c0 (make-corp nil nil (u/rng-new 267)))
+         (c1 (add-rt-row (add-rt-grid c0 "rt_aes" "aes-128-gcm" 16 es es) "rt_aes" "aes-128-gcm" 16 17 tails))
+         (c2 (add-rt-row (add-rt-grid c1 "rt_chacha" "chacha20-poly1305" 32 es es) "rt_chacha" "chacha20-poly1305" 32 17 tails))
+         (pk (u/rng-bytes (corp-rng c2) 32)) (pn (u/rng-bytes (cdr pk) 12))
+         (c3 (add-cc-wrap (make-corp (corp-lines c2) (corp-exps c2) (cdr pn)) (car pk) (car pn)
+                          (list 4294967293 4294967294 4294967295))))
+    (cons (reverse (corp-lines c3)) (reverse (corp-exps c3)))))
+
+;; Verify all output lines against expected specs (including live OpenSSL P-256 verification).
+(def- verify-outputs-loop ((mode str) (exps (list Exp)) (gots (list str)) (idx i64) (mm i64)) -> i64 (!io !ffi)
+  (cond
+    ((and (null exps) (null gots)) mm)
+    ((or (null exps) (null gots))
+     (print (cat "FAIL [" mode "]: line count mismatch"))
+     (fx+ mm 1))
+    (t
+     (let* ((ex (car exps)) (got (car gots))
+            (ok (if (exp-p256 ex)
+                  (and (s/starts-with got "OK ")
+                       (o/ossl-p256-verify (exp-pub ex) (exp-msg ex) (u/hex-decode (sub got 3 (len got)))))
+                  (equal got (exp-exact ex))))
+            (mm1 (if ok mm (fx+ mm 1))))
+       (if (and (not ok) (fx<= mm1 10))
+         (print (cat "MISMATCH [" mode "] case #" (str idx) ": want " (exp-exact ex) " got " got))
+         nil)
+       (verify-outputs-loop mode (cdr exps) (cdr gots) (fx+ idx 1) mm1)))))
+
+;; Count parity mismatches between two modes.
+(def- count-parity ((a (list str)) (b (list str)) (acc i64)) -> i64
+  (cond
+    ((and (null a) (null b)) acc)
+    ((or (null a) (null b)) (fx+ acc 1))
+    ((equal (car a) (car b)) (count-parity (cdr a) (cdr b) acc))
+    (t (count-parity (cdr a) (cdr b) (fx+ acc 1)))))
+
+;; Execute diff_crypto_driver binary on manifest -> output file (via pinned QEMU handle when exe is non-nil).
+(def- run-driver ((exe (? (pair str i64))) (cmd-pfx (list str)) (in-p str) (out-p str)
+                  (env (list (pair str (? str))))) -> (list str) (!fs !ffi !exec !actors)
+  (let ((argv (append cmd-pfx (list "--call" "run-io" "--args" (cat "(\"" in-p "\" \"" out-p "\")")))))
+    (cond
+      ((not (null exe))
+       (let* ((r (o/ossl-exec-exe exe argv "" env))
+              (rc (at r 0)))
+         (if (fx= rc 0) nil (error (cat "FAIL: run-io (exit=" (str rc) ") stderr=" (at r 2))))))
+      ((null env) (u/must-exec argv "" "run-io"))
+      (t (u/must-exec-env argv env "" "run-io")))
+    (s/split-lines (s/trim (read-file out-p)))))
+
+;; Mode descriptor: (label, optional pinned emulator handle, arg-prefix).
+(struct Mode (name str) (exe (? (pair str i64))) (cmd (list str)))
+
+;; Run all modes on the main 7,020-case corpus with cross-mode parity check.
+(def- run-main-modes ((modes (list Mode)) (exps (list Exp)) (in-p str) (td str) (idx i64)
+                      (base (? (list str))) (mm i64)) -> i64 (!io !fs !ffi !exec !actors)
+  (if (null modes)
+    mm
+    (let* ((m (car modes)) (out-p (sh/path-join td (cat "out_" (str idx) ".txt")))
+           (t0 (sys-time-ns))
+           (got (run-driver (mode-exe m) (mode-cmd m) in-p out-p nil))
+           (dt (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (om (verify-outputs-loop (mode-name m) exps got 0 0))
+           (pm (if (null base) 0 (count-parity base got 0))))
+      (print (cat "  [" (mode-name m) "] " (str (len exps)) " cases in " (str dt) " ms | oracle_mismatches=" (str om) " | parity_mismatches=" (str pm)))
+      (run-main-modes (cdr modes) exps in-p td (fx+ idx 1) (if (null base) got base) (fx+ mm (fx+ om pm))))))
+
+;; Run all modes (plus narrow HW =2 and forced portable =1) on the runtime AEAD corpus.
+(def- run-rt-modes ((modes (list (pair Mode (list (pair str (? str)))))) (exps (list Exp)) (in-p str) (out-p str) (mm i64)) -> i64 (!io !fs !ffi !exec !actors)
+  (if (null modes)
+    mm
+    (let* ((ent (car modes)) (m (car ent)) (env (cdr ent))
+           (got (run-driver (mode-exe m) (mode-cmd m) in-p out-p env))
+           (om (verify-outputs-loop (mode-name m) exps got 0 0)))
+      (print (cat "  [runtime AEAD: " (mode-name m) "] " (str (len exps)) " cases, " (str om) " mismatches"))
+      (run-rt-modes (cdr modes) exps in-p out-p (fx+ mm om)))))
+
+;; Wrap base modes with ALIEN_NO_HW_AEAD=0 for runtime AEAD verification.
+(def- wrap-rt-modes ((ms (list Mode))) -> (list (pair Mode (list (pair str (? str)))))
+  (if (null ms) nil (cons (cons (car ms) (list (cons "ALIEN_NO_HW_AEAD" "0"))) (wrap-rt-modes (cdr ms)))))
+
+;; Advance chacha_leaf_probe.c xorshift64 PRNG one step (matching rnd() in fixtures/chacha_leaf_probe.c).
+(def- leaf-xorshift ((st int)) -> int
+  (let* ((m 18446744073709551615)
+         (s1 (u64-and (u64-xor st (u64-and (u64-shl st 13) m)) m))
+         (s2 (u64-and (u64-xor s1 (u64-shr s1 7)) m)))
+    (u64-and (u64-xor s2 (u64-and (u64-shl s2 17) m)) m)))
+
+;; Generate n bytes matching chacha_leaf_probe.c rnd() stream.
+(def- leaf-rnd-bytes ((st int) (n i64) (sb !strbuf)) -> (pair str int)
+  (if (fx<= n 0)
+    (cons (strbuf-to-str sb) st)
+    (let* ((ns (leaf-xorshift st))
+           (b3 (byte (u/int-to-le ns 8) 3)))
+      (leaf-rnd-bytes ns (fx- n 1) (strbuf-push-byte! sb b3)))))
+
+;; Verify every OSSL_CHK line emitted by chacha_leaf_probe --dump-tags (full ciphertext + tag) against live OpenSSL.
+;; Returns #(ok-calls run-levels ossl-checks skip-count).
+(def- verify-leaf-lines ((lns (list str)) (st int) (ok-calls i64) (runs i64) (chks i64) (skips i64))
+                        -> (tuple i64 i64 i64 i64) (!io !ffi)
+  (if (null lns)
+    (vec ok-calls runs chks skips)
+    (let ((ln (s/trim (car lns))))
+      (cond
+        ((s/starts-with ln "OSSL_CHK ")
+         (let* ((ps (u/split-char ln " "))
+                (_p (u/check! (fx= (len ps) 7) (cat "malformed OSSL_CHK line: " ln)))
+                (n (u/parse-i64-dec (nth 3 ps)))
+                (al (u/parse-i64-dec (nth 4 ps)))
+                (got-ct (if (equal (nth 5 ps) "-") "" (nth 5 ps)))
+                (got-tag (nth 6 ps))
+                (p1 (leaf-rnd-bytes st 32 (strbuf-new 32))) (key (car p1))
+                (p2 (leaf-rnd-bytes (cdr p1) 12 (strbuf-new 12))) (nonce (car p2))
+                (p3 (leaf-rnd-bytes (cdr p2) al (strbuf-new al))) (aad (car p3))
+                (p4 (leaf-rnd-bytes (cdr p3) n (strbuf-new n))) (pt (car p4))
+                (want (o/ossl-aead-seal "chacha20-poly1305" key nonce aad pt))
+                (_w (u/check! (and (not (null want)) (fx= (len want) (fx+ n 16))) (cat "OpenSSL ChaCha20-Poly1305 failed for n=" (str n))))
+                (wstr (if (null want) "" want))
+                (want-ct (u/hex-encode (sub wstr 0 n)))
+                (want-tag (u/hex-encode (sub wstr n (fx+ n 16)))))
+           (u/check! (equal got-ct want-ct) (cat "direct ChaCha leaf OpenSSL ciphertext mismatch: n=" (str n) " alen=" (str al)))
+           (u/check! (equal got-tag want-tag) (cat "direct ChaCha leaf OpenSSL tag mismatch: n=" (str n) " want=" want-tag))
+           (verify-leaf-lines (cdr lns) (cdr p4) ok-calls runs (fx+ chks 1) skips)))
+        ((s/starts-with ln "RUN ")
+         (print (cat "  [direct ChaCha20-Poly1305 leaf] " ln))
+         (verify-leaf-lines (cdr lns) st ok-calls (fx+ runs 1) chks skips))
+        ((s/starts-with ln "[SKIP] ")
+         (print ln)
+         (verify-leaf-lines (cdr lns) st ok-calls runs chks (fx+ skips 1)))
+        ((s/starts-with ln "PROBE_OK ")
+         (let ((c (u/parse-i64-dec (sub ln 9 (len ln)))))
+           (print (cat "  [direct ChaCha20-Poly1305 leaf] " ln))
+           (verify-leaf-lines (cdr lns) st c runs chks skips)))
+        (t (verify-leaf-lines (cdr lns) st ok-calls runs chks skips))))))
+
+;; Verify fused ChaCha20-Poly1305 machine-code leaves directly via freestanding fixtures/chacha_leaf_probe.c,
+;; cross-checking full ciphertext + Poly1305 tag (35 lengths incl. 4095/4096/4097 B) against live OpenSSL.
+(def- verify-chacha-leaf ((alien str) (td str)) -> nil (!io !fs !ffi !exec !actors !try)
+  (let ((cc (let ((c1 (o/ossl-open-tool "clang"))) (if (null c1) (o/ossl-open-tool "cc") c1))))
+    (if (null cc)
+      (progn (print "[SKIP] direct ChaCha20-Poly1305 leaf gate: cc/clang not found") nil)
+      (let* ((drv-g (sh/path-join td "driver-with-symbols"))
+             (probe (sh/path-join td "chacha_leaf_probe"))
+             (_c1 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib"
+                                     "--strict-types" "-O2" "-g" "--bin" drv-g) "" "compile driver -g"))
+             (_c2 (o/ossl-must-exec-exe cc (list "-O2" "-nostdlib" "-static" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
+                                                 "-o" probe "tests/crypto/fixtures/chacha_leaf_probe.c") "" "compile chacha_leaf_probe"))
+             (_cl (o/ossl-close-exe cc))
+             (out (u/must-exec (list probe drv-g "--dump-tags") "" "run chacha_leaf_probe"))
+             (st0 11400714819323198485)
+             (res (verify-leaf-lines (s/split-lines out) st0 -1 0 0 0))
+             (ok-calls (at res 0)) (runs (at res 1)) (chks (at res 2)) (skips (at res 3)))
+        (u/check! (fx>= ok-calls 0) (cat "chacha_leaf_probe missing PROBE_OK completion record: " out))
+        (if (and (fx= runs 0) (fx> skips 0) (fx= ok-calls 0))
+          (progn
+            (print "[SKIP] direct ChaCha20-Poly1305 leaf gate: host CPU lacks required SIMD ISA")
+            nil)
+          (progn
+            (u/check! (fx> ok-calls 0) (cat "chacha_leaf_probe executed 0 calls: " out))
+            (u/check! (fx> runs 0) "chacha_leaf_probe ran 0 leaf variants with 0 hardware skips")
+            (u/check! (fx= chks (fx* runs 35))
+                      (cat "chacha_leaf_probe expected " (str (fx* runs 35)) " OpenSSL ct+tag checks, got " (str chks)))
+            (print (cat "  [direct ChaCha20-Poly1305 leaf] " (str chks)
+                        " live OpenSSL full ct+tag checks across " (str runs)
+                        " ISA variant(s) (incl. 4095/4096/4097 B), 0 mismatches"))
+            nil))))))
+
+;; Probe subcommand for executable-lookup & pinned-exec trust regressions (`--test-resolver tool|openssl|qemu|closed-fd0 ...`).
+(def- run-resolver-probe ((args (list str))) -> i64 (!io !fs-ro !ffi !exec !actors !try)
+  (let* ((kind (if (null args) "" (car args)))
+         (res (cond
+                ((and (equal kind "tool") (not (null (cdr args))) (null (cddr args)))
+                 (o/ossl-find-tool (cadr args)))
+                ((and (equal kind "openssl") (null (cdr args))) (o/ossl-find-openssl))
+                ((and (equal kind "qemu") (null (cdr args))) (o/ossl-find-qemu))
+                ((and (equal kind "closed-fd0") (not (null (cdr args))) (null (cddr args)))
+                 (progn
+                   (c-close-fd 0)
+                   (let ((h (o/ossl-open-exe-path (cadr args))))
+                     (if (null h)
+                       nil
+                       (let* ((r (o/ossl-exec-exe h nil "CLOSED_FD0_STDIN_OK\n" nil))
+                              (_cl (o/ossl-close-exe h)))
+                         (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "ERR:" (str (at r 0)) ":" (at r 2))))))))
+                (t (error (cat "diff_openssl_fuzz: bad --test-resolver args: " kind))))))
+    (print (if (null res) "NIL" (cat "FOUND:" res)))
+    0))
+
+;; Create a minimal executable fixture file with explicit POSIX mode inside the temporary test tree.
+(def- mk-fake-exe ((path str) (mode str)) -> nil (!fs !exec)
+  (write-file path "#!/bin/sh\nexit 0\n")
+  (u/check! (sh/chmod mode path) (cat "chmod " mode " failed for " path))
+  nil)
+
+;; Run one isolated `--test-resolver` subprocess with explicit cwd & env and assert expected trust outcome.
+(def- check-resolver-case ((self-exe str) (dir str) (env (list (pair str (? str))))
+                           (subargs (list str)) (want-ok bool) (want-out str) (label str)) -> nil (!fs-ro !exec)
+  (let* ((r (sh/exec-in-dir dir env (cons self-exe (cons "--test-resolver" subargs)) ""))
+         (rc (at r 0))
+         (out (s/trim (at r 1)))
+         (err (at r 2)))
+    (if want-ok
+      (progn
+        (u/check! (fx= rc 0) (cat "resolver regression [" label "]: expected rc=0, got " (str rc) " err=" err))
+        (u/check! (equal out want-out) (cat "resolver regression [" label "]: expected '" want-out "', got '" out "'")))
+      (progn
+        (u/check! (not (fx= rc 0)) (cat "resolver regression [" label "]: expected fail-closed error, got rc=0 out=" out))
+        (u/check! (or (s/contains err "not a safe executable") (s/contains out "not a safe executable"))
+                  (cat "resolver regression [" label "]: missing safety diagnostic: err=" err " out=" out))))
+    nil))
+
+;; Build an explicit isolated env-pair list for one resolver-trust test case.
+(def- mk-resolver-env ((path-v str) (home-v str) (ossl-v (? str)) (qemu-v (? str))) -> (list (pair str (? str)))
+  (list (cons "PATH" path-v) (cons "HOME" home-v) (cons "OPENSSL_BIN" ossl-v) (cons "QEMU_AARCH64" qemu-v)))
+
+;; Rewrite walked entry tuples so every entry is root-owned (uid 0) except target-path which has bad-uid.
+(def- rewrite-entry-uids ((entries (list (tuple str i64 i64 i64 bool bool))) (target-path str) (bad-uid i64)
+                          (acc (list (tuple str i64 i64 i64 bool bool))))
+  -> (list (tuple str i64 i64 i64 bool bool))
+  (if (null entries)
+    (reverse acc)
+    (let* ((e (car entries))
+           (p (at e 0))
+           (u (if (equal p target-path) bad-uid 0)))
+      (rewrite-entry-uids (cdr entries) target-path bad-uid
+                          (cons (vec p (at e 1) (at e 2) u (at e 4) (at e 5)) acc)))))
+
+;; True when walked entry list contains an entry for target-path.
+(def- entries-has-path-p ((entries (list (tuple str i64 i64 i64 bool bool))) (target-path str)) -> bool
+  (cond
+    ((null entries) nil)
+    ((equal (at (car entries) 0) target-path) t)
+    (t (entries-has-path-p (cdr entries) target-path))))
+
+;; Build a deep nested path of n "p" segments under base in O(n).
+(def- mk-deep-path ((base str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (cat base "/" (u/join-sep acc "/"))
+    (mk-deep-path base (fx- n 1) (cons "p" acc))))
+
+;; Assert that a walked path passes when all entries are uid 0, and fails when ONLY bad-path is foreign-owned (99999).
+(def- check-isolated-foreign-owner ((path str) (bad-path str) (my-uid i64) (label str)) -> nil !ffi
+  (let ((entries (o/ossl-walk-entries path my-uid nil)))
+    (u/check! (not (null entries)) (cat "walk failed for " label ": " path))
+    (if (null entries)
+      nil
+      (let ((all-root (rewrite-entry-uids entries "" 0 nil))
+            (one-bad (rewrite-entry-uids entries bad-path 99999 nil)))
+        (u/check! (entries-has-path-p entries bad-path) (cat "expected " bad-path " in walked entries for " label))
+        (u/check! (o/ossl-check-entries all-root my-uid) (cat "all-root positive control failed for " label))
+        (u/check! (not (o/ossl-check-entries one-bad my-uid)) (cat "isolated foreign owner must be rejected for " label))
+        nil))))
+
+;; Find index of last '/' in p, or -1 if absent.
+(def- last-slash ((p str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (char-code-at p i) 47) i)
+    (t (last-slash p (fx- i 1)))))
+
+;; Return parent directory of an absolute POSIX path.
+(def- path-parent ((p str)) -> str
+  (let ((k (last-slash p (fx- (len p) 1))))
+    (cond ((fx<= k 0) "/") (t (sub p 0 k)))))
+
+;; Return final component of a POSIX path.
+(def- path-base ((p str)) -> str
+  (let ((k (last-slash p (fx- (len p) 1))))
+    (if (fx< k 0) p (sub p (fx+ k 1) (len p)))))
+
+;; Read thread-local 4-byte libc errno via __errno_location.
+(def- fuzz-errno () -> i64 !ffi
+  (let ((b (ffi-read-str (c-errno-fd) 4)))
+    (fxor (char-code-at b 0)
+          (fxor (fxshl (char-code-at b 1) 8)
+                (fxor (fxshl (char-code-at b 2) 16) (fxshl (char-code-at b 3) 24))))))
+
+;; Inspect full thread-group termination via Linux pidfd_open(434) + poll(POLLIN, 0) -- independent of reaping.
+;; Returns t iff proven terminated (pidfd POLLIN ready -- even as a deferred-reaper zombie -- or pidfd_open ESRCH=3);
+;; returns nil if any thread in the group is still running; fails hard on EACCES/EPERM/poll errors.
+(def- pid-terminated-p ((pid i64)) -> bool !ffi
+  (let ((pfd (c-syscall2-fd 434 pid 0)))
+    (if (fx< pfd 0)
+      (let ((e (fuzz-errno)))
+        (if (fx= e 3)
+          t
+          (error (cat "cannot inspect pid " (str pid) " via pidfd_open: errno=" (str e)))))
+      (let ((pf (ffi-alloc-buf 8)))
+        (ffi-write-i64 pf 0 (fxor (fxand pfd 4294967295) (fxshl 1 32)))
+        (let* ((pr (c-poll-fd pf 1 0))
+               (pe (if (fx< pr 0) (fuzz-errno) 0))
+               (pb (if (fx> pr 0) (ffi-read-str pf 8) ""))
+               (rev (if (fx> pr 0) (fxor (char-code-at pb 6) (fxshl (char-code-at pb 7) 8)) 0)))
+          (c-close-fd pfd)
+          (ffi-free-buf pf 8)
+          (cond
+            ((fx< pr 0) (error (cat "cannot poll pidfd for pid " (str pid) ": errno=" (str pe))))
+            ((fx= pr 0) nil)
+            ((not (fx= (fxand rev 1) 0)) t)
+            (t (error (cat "unexpected pidfd revents for pid " (str pid) ": " (str rev))))))))))
+
+;; Wait up to tries*10ms for pid's thread group to terminate (independent of reaping); returns t iff proven dead/zombie/reaped.
+(def- wait-pid-dead ((pid i64) (tries i64)) -> bool !ffi
+  (cond
+    ((pid-terminated-p pid) t)
+    ((fx<= tries 0) nil)
+    (t (progn (c-poll-fd 0 0 10) (wait-pid-dead pid (fx- tries 1))))))
+
+;; Write a short ASCII string to raw fd via libc write(2).
+(def- write-str-fd ((fd i64) (s str)) -> nil !ffi
+  (let* ((n (len s))
+         (b (ffi-alloc-buf (fx+ n 1))))
+    (ffi-write-bytes b (fx+ n 1) s)
+    (c-write-fd fd b n)
+    (ffi-free-buf b (fx+ n 1))
+    nil))
+
+;; Pure-Alien OS-thread worker sleeping 5s after the main thread exits via pthread_exit.
+(def- mt-zombie-worker () -> nil !ffi
+  (c-poll-fd 0 0 5000)
+  nil)
+
+;; Pure-Alien --test-mt-zombie fixture: spawns an Alien OS-thread actor, prints MT_READY, closes stdout/stderr,
+;; and exits only the main thread via pthread_exit(0) so /proc/<pid>/stat shows 'Z' while the worker stays alive.
+(def- run-mt-zombie-fixture () -> i64 (!ffi !actors)
+  (let ((_w (spawn mt-zombie-worker nil)))
+    (c-poll-fd 0 0 30)
+    (write-str-fd 1 "MT_READY\n")
+    (c-close-fd 1)
+    (c-close-fd 2)
+    (c-pthread-exit 0)
+    0))
+
+;; Read little-endian i32 from raw 8-byte pipe buffer at offset off.
+(def- pipe-fd-at ((pb str) (off i64)) -> i64
+  (fxor (char-code-at pb off)
+        (fxor (fxshl (char-code-at pb (fx+ off 1)) 8)
+              (fxor (fxshl (char-code-at pb (fx+ off 2)) 16) (fxshl (char-code-at pb (fx+ off 3)) 24)))))
+
+;; Pure-Alien --test-ptrace-zombie / --test-ptrace-ext-zombie fixture with explicit two-pipe PR_SET_PTRACER handshake
+;; (zero sleeps): parent grants PR_SET_PTRACER and writes "G" before tracer calls PTRACE_ATTACH; tracer then holds
+;; the child's zombie exit status (exit 7) for hold-ms (in child pgrp if ext-pgrp=nil, or new session via setsid if ext-pgrp=t).
+(def- run-ptrace-zombie-fixture ((ext-pgrp bool) (hold-ms i64)) -> i64 !ffi
+  (let* ((pgo (ffi-alloc-buf 8))
+         (pack (ffi-alloc-buf 8))
+         (st (ffi-alloc-buf 8))
+         (ch (ffi-alloc-buf 8))
+         (r0 (c-pipe-fd pgo))
+         (r1 (if (fx= r0 0) (c-pipe-fd pack) -1)))
+    (if (or (not (fx= r0 0)) (not (fx= r1 0)))
+      (c-exit-raw-fd 2)
+      (let* ((gb (ffi-read-str pgo 8))
+             (ab (ffi-read-str pack 8))
+             (go-r (pipe-fd-at gb 0)) (go-w (pipe-fd-at gb 4))
+             (ak-r (pipe-fd-at ab 0)) (ak-w (pipe-fd-at ab 4))
+             (_pa0 (c-prctl-fd 1499557217 -1 0 0 0))
+             (tr (c-fork-fd)))
+        (cond
+          ((fx< tr 0) (c-exit-raw-fd 2))
+          ((fx= tr 0)
+           (c-close-fd go-w)
+           (c-close-fd ak-r)
+           (c-close-fd 1)
+           (c-close-fd 2)
+           (if ext-pgrp (c-setsid-fd) 0)
+           (let ((gn (c-read-fd go-r ch 1))
+                 (pp (c-getppid-fd)))
+             (c-close-fd go-r)
+             (if (or (not (fx= gn 1)) (fx< (c-ptrace-fd 16 pp 0 0) 0))
+               (progn (write-str-fd ak-w "E") (c-close-fd ak-w) (c-exit-raw-fd 0))
+               (progn
+                 (c-waitpid-fd pp st 0)
+                 (c-ptrace-fd 7 pp 0 0)
+                 (write-str-fd ak-w "O")
+                 (c-close-fd ak-w)
+                 (c-poll-fd 0 0 hold-ms)
+                 (c-waitpid-fd pp st 0)
+                 (c-exit-raw-fd 0)))))
+          (t
+           (c-close-fd go-r)
+           (c-close-fd ak-w)
+           (c-prctl-fd 1499557217 tr 0 0 0)
+           (write-str-fd go-w "G")
+           (c-close-fd go-w)
+           (let ((n (c-read-fd ak-r ch 1)))
+             (c-close-fd ak-r)
+             (if (and (fx= n 1) (fx= (char-code-at (ffi-read-str ch 1) 0) 79))
+               (progn
+                 (write-str-fd 1 (if ext-pgrp (cat "PT_READY:" (str (c-getpid-fd)) "\n") "PT_READY\n"))
+                 (c-close-fd 1)
+                 (c-close-fd 2)
+                 (c-exit-raw-fd 7))
+               (progn
+                 (write-str-fd 1 "PT_SKIP\n")
+                 (c-close-fd 1)
+                 (c-close-fd 2)
+                 (c-exit-raw-fd 0))))))))
+    0))
+
+;; True iff pid has been fully reaped from the process table (pidfd_open(434) fails with ESRCH=3).
+;; Unlike pid-terminated-p, returns nil while pid remains an unreaped zombie; fails hard on non-ESRCH errors.
+(def- pid-reaped-p ((pid i64)) -> bool !ffi
+  (let ((pfd (c-syscall2-fd 434 pid 0)))
+    (if (fx>= pfd 0)
+      (progn (c-close-fd pfd) nil)
+      (let ((e (fuzz-errno)))
+        (if (fx= e 3)
+          t
+          (error (cat "cannot inspect reap status for pid " (str pid) " via pidfd_open: errno=" (str e))))))))
+
+;; Wait up to tries*10ms for pid to be fully reaped (no longer even a zombie) while this process is still alive.
+(def- wait-pid-reaped ((pid i64) (tries i64)) -> bool !ffi
+  (cond
+    ((pid-reaped-p pid) t)
+    ((fx<= tries 0) nil)
+    (t (progn (c-poll-fd 0 0 10) (wait-pid-reaped pid (fx- tries 1))))))
+
+;; Parse child pid from "PT_READY:<pid>" stdout marker.
+(def- parse-pt-ready-pid ((out str) (label str)) -> i64
+  (u/check! (s/starts-with out "PT_READY:") (cat label ": unexpected out=" out))
+  (let ((pid (u/parse-i64-dec (sub out 9 (len out)))))
+    (u/check! (fx> pid 1) (cat label ": bad child pid in out=" out))
+    pid))
+
+;; Verify external-pgrp ptracer timeout returns 124 promptly AND the detached background actor actually reaps
+;; the child zombie after tracer release while this launcher process is still alive (both primary & fallback paths).
+(def- check-ext-ptrace-reaped-both-modes ((h (pair str i64))) -> nil (!io !ffi !actors)
+  (let* ((t0 (sys-time-ns))
+         (r0 (o/ossl-exec-exe-timeout h (list "--test-ptrace-ext-zombie") "" nil 350))
+         (dt0 (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (o0 (s/trim (at r0 1))))
+    (if (equal o0 "PT_SKIP")
+      (print "  [SKIP] ptrace-ext-pgrp-zombie: ptrace_attach denied by host policy")
+      (let* ((pid0 (parse-pt-ready-pid o0 "ptrace-ext-pgrp-zombie (primary)"))
+             (_c0 (u/check! (fx= (at r0 0) 124) (cat "ptrace-ext-pgrp-zombie (primary): expected rc=124, got " (str (at r0 0)))))
+             (_c1 (u/check! (fx< dt0 1200) (cat "ptrace-ext-pgrp-zombie (primary): blocked past deadline (" (str dt0) " ms >= 1200 ms)")))
+             (t1 (sys-time-ns))
+             (r1 (o/ossl-exec-exe-timeout-fallback h (list "--test-ptrace-ext-zombie") "" nil 350))
+             (dt1 (fx/ (fx- (sys-time-ns) t1) 1000000))
+             (o1 (s/trim (at r1 1)))
+             (pid1 (parse-pt-ready-pid o1 "ptrace-ext-pgrp-zombie (fallback)")))
+        (u/check! (fx= (at r1 0) 124) (cat "ptrace-ext-pgrp-zombie (fallback): expected rc=124, got " (str (at r1 0))))
+        (u/check! (fx< dt1 1200) (cat "ptrace-ext-pgrp-zombie (fallback): blocked past deadline (" (str dt1) " ms >= 1200 ms)"))
+        (u/check! (wait-pid-reaped pid0 300)
+                  (cat "ptrace-ext-pgrp-zombie (primary): deferred reaper did not reap child pid " (str pid0)))
+        (u/check! (wait-pid-reaped pid1 300)
+                  (cat "ptrace-ext-pgrp-zombie (fallback): deferred reaper did not reap child pid " (str pid1)))))
+    nil))
+
+;; Run one Pure-Alien self-exec timeout check on both primary waitid and deterministic waitid-fallback paths.
+(def- check-timeout-both-modes ((h (pair str i64)) (flag str) (tmo-ms i64) (max-ms i64)
+                                (want-out str) (skip-out str) (label str)) -> nil (!io !ffi !actors)
+  (let* ((t0 (sys-time-ns))
+         (r0 (o/ossl-exec-exe-timeout h (list flag) "" nil tmo-ms))
+         (dt0 (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (o0 (s/trim (at r0 1))))
+    (if (and (not (equal skip-out "")) (equal o0 skip-out))
+      (print (cat "  [SKIP] " label ": ptrace_attach denied by host policy"))
+      (progn
+        (u/check! (equal o0 want-out) (cat label " (primary): unexpected out=" o0))
+        (u/check! (fx= (at r0 0) 124) (cat label " (primary): expected rc=124, got " (str (at r0 0))))
+        (u/check! (fx< dt0 max-ms) (cat label " (primary): blocked past deadline (" (str dt0) " ms >= " (str max-ms) " ms)"))
+        (let* ((t1 (sys-time-ns))
+               (r1 (o/ossl-exec-exe-timeout-fallback h (list flag) "" nil tmo-ms))
+               (dt1 (fx/ (fx- (sys-time-ns) t1) 1000000))
+               (o1 (s/trim (at r1 1))))
+          (u/check! (equal o1 want-out) (cat label " (fallback): unexpected out=" o1))
+          (u/check! (fx= (at r1 0) 124) (cat label " (fallback): expected rc=124, got " (str (at r1 0))))
+          (u/check! (fx< dt1 max-ms) (cat label " (fallback): blocked past deadline (" (str dt1) " ms >= " (str max-ms) " ms)")))))
+    nil))
+
+;; Verify Pure-Alien multithreaded zombie-leader, in-pgrp & external-pgrp ptracer-held zombies, and early-EOF
+;; timeout/clean-exit on BOTH primary waitid(WNOWAIT) and deterministic waitid-fallback (pidfd + WNOHANG) paths.
+(def- verify-deadline-fallback-suite ((self-exe str) (safe-dir str) (rtd str)
+                                      (eof-ft str) (eof-ok-ft str)) -> nil (!io !fs !ffi !exec !actors !try)
+  (let* ((mt-bin (sh/path-join safe-dir "mt_self"))
+         (fb-pid-f (sh/path-join rtd "desc_fb.pid"))
+         (fb-done-f (sh/path-join rtd "desc_fb.done"))
+         (_cp (write-file mt-bin (read-file self-exe)))
+         (_m (u/check! (sh/chmod "0700" mt-bin) "chmod mt_self"))
+         (mt-h (o/ossl-open-exe-path mt-bin)))
+    (u/check! (not (null mt-h)) "ossl-open-exe-path failed on mt_self")
+    (if (not (null mt-h))
+      (progn
+        (check-timeout-both-modes mt-h "--test-mt-zombie" 350 2500 "MT_READY" "" "mt-zombie-leader")
+        (check-timeout-both-modes mt-h "--test-ptrace-zombie" 350 2000 "PT_READY" "PT_SKIP" "ptrace-held-zombie")
+        (check-ext-ptrace-reaped-both-modes mt-h)
+        (o/ossl-close-exe mt-h))
+      nil)
+    ;; Deterministic waitid-fallback early-EOF timeout + descendant pgrp kill (fresh pid/done files) + clean exit 7.
+    (let ((eof-h (o/ossl-open-exe-path eof-ft)))
+      (u/check! (not (null eof-h)) "ossl-open-exe-path failed on early-eof fallback fixture")
+      (if (not (null eof-h))
+        (let* ((t0 (sys-time-ns))
+               (er (o/ossl-exec-exe-timeout-fallback eof-h (list fb-pid-f fb-done-f) "" nil 350))
+               (dt (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (o/ossl-close-exe eof-h)
+          (u/check! (equal (s/trim (at er 1)) "READY") (cat "fallback early-EOF out=" (at er 1)))
+          (u/check! (fx= (at er 0) 124) (cat "fallback early-EOF expected rc=124, got " (str (at er 0))))
+          (u/check! (fx< dt 2500) (cat "fallback early-EOF blocked (" (str dt) " ms)"))
+          (let ((dpid (u/parse-i64-dec (s/trim (read-file fb-pid-f)))))
+            (u/check! (wait-pid-dead dpid 25) (cat "fallback descendant pid " (str dpid) " survived timeout"))
+            (u/check! (not (sh/exists-p fb-done-f)) "fallback descendant completed despite timeout")))
+        nil))
+    (let ((eok-h (o/ossl-open-exe-path eof-ok-ft)))
+      (u/check! (not (null eok-h)) "ossl-open-exe-path failed on early-eof-ok fallback fixture")
+      (if (not (null eok-h))
+        (let ((ok-r (o/ossl-exec-exe-timeout-fallback eok-h nil "" nil 2000)))
+          (o/ossl-close-exe eok-h)
+          (u/check! (and (fx= (at ok-r 0) 7) (equal (s/trim (at ok-r 1)) "DONE"))
+                    (cat "fallback early-EOF clean exit failed: rc=" (str (at ok-r 0)) " out=" (at ok-r 1))))
+        nil))
+    nil))
+
+;; Verify magic-link rejection, pinned-fd TOCTOU swap, early-EOF timeout + descendant pgrp cleanup,
+;; early-EOF >64KiB stdin delivery, & closed-fd-0 launcher remapping. Returns subprocess probes ran.
+(def- verify-resolver-exec-hardening ((self-exe str) (cwd-dir str) (empty-home str)
+                                      (rtd str) (safe-dir str) (ln-bin str) (my-uid i64)) -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((sym-magic (sh/path-join safe-dir "sym_magic"))
+         (swap-ft (sh/path-join safe-dir "swap_tool"))
+         (eof-ft (sh/path-join safe-dir "early_eof_tool"))
+         (eof-ok-ft (sh/path-join safe-dir "early_eof_ok_tool"))
+         (eof-pid-f (sh/path-join rtd "desc.pid"))
+         (eof-done-f (sh/path-join rtd "desc.done"))
+         (bigin-ft (sh/path-join safe-dir "bigin_tool"))
+         (bigin-cnt-f (sh/path-join rtd "bigin.cnt"))
+         (cat-bin (sh/sys-which "cat"))
+         (_chk-cat (u/check! (not (null cat-bin)) "verify-resolver-exec-hardening: cat not found"))
+         (cat-path (if (null cat-bin) "" cat-bin))
+         (_f0 (write-file swap-ft "#!/bin/sh\necho ORIGINAL_PINNED_INODE\n"))
+         (_m0 (u/check! (sh/chmod "0700" swap-ft) "chmod swap-ft"))
+         ;; Close stdout/stderr in BOTH descendant and leader so poll-child-io hits immediate EOF and exercises wait-child-deadline.
+         (_f1 (write-file eof-ft "#!/bin/sh\nsleep 5 >/dev/null 2>&1 &\ndpid=$!\nprintf '%s\\n' \"$dpid\" > \"$1\"\nprintf 'READY\\n'\nexec >&- 2>&-\nwait \"$dpid\"\nprintf 'SURVIVED\\n' > \"$2\"\n"))
+         (_m1 (u/check! (sh/chmod "0700" eof-ft) "chmod eof-ft"))
+         (_f1b (write-file eof-ok-ft "#!/bin/sh\nprintf 'DONE\\n'\nexec >&- 2>&-\nsleep 0.03\nexit 7\n"))
+         (_m1b (u/check! (sh/chmod "0700" eof-ok-ft) "chmod eof-ok-ft"))
+         (_f2 (write-file bigin-ft "#!/bin/sh\nexec >&- 2>&-\nwc -c > \"$1\"\n"))
+         (_m2 (u/check! (sh/chmod "0700" bigin-ft) "chmod bigin-ft"))
+         (_l1 (u/must-exec (list ln-bin "-s" "/proc/self/exe" sym-magic) "" "symlink to Linux magic link")))
+    ;; Linux magic-link rejection (/proc/self/exe direct + symlink + via PATH).
+    (u/check! (not (o/ossl-safe-exe-for-uid-p "/proc/self/exe" my-uid)) "Linux magic link /proc/self/exe must be rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p sym-magic my-uid)) "symlink to /proc/self/exe magic link must be rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "tool" "sym_magic") t "NIL" "symlink to magic link rejected via PATH")
+    ;; Pinned-fd execveat TOCTOU immunity: swap file on disk AFTER ossl-open-exe-path; launch must run original inode.
+    (let ((sh-h (o/ossl-open-exe-path swap-ft)))
+      (u/check! (not (null sh-h)) "ossl-open-exe-path failed on safe swap-ft")
+      (if (not (null sh-h))
+        (progn
+          (u/must-exec (list "/bin/sh" "-c" "rm -f -- \"$1\"" "_" swap-ft) "" "unlink swap-ft")
+          (write-file swap-ft "#!/bin/sh\necho SWAPPED_ATTACKER_FILE\n")
+          (u/check! (sh/chmod "0700" swap-ft) "chmod swapped swap-ft")
+          (let ((out (s/trim (o/ossl-must-exec-exe sh-h nil "" "pinned exec after disk swap"))))
+            (o/ossl-close-exe sh-h)
+            (u/check! (equal out "ORIGINAL_PINNED_INODE")
+                      (cat "pinned exec ran wrong inode after swap: got " out))))
+        nil))
+    ;; Early-EOF timeout + separate descendant process-group cleanup: asserts rc=124, <2s, AND descendant pid dead.
+    (let ((eof-h (o/ossl-open-exe-path eof-ft)))
+      (u/check! (not (null eof-h)) "ossl-open-exe-path failed on early-eof fixture")
+      (if (not (null eof-h))
+        (let* ((t0 (sys-time-ns))
+               (er (o/ossl-exec-exe-timeout eof-h (list eof-pid-f eof-done-f) "" nil 350))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (o/ossl-close-exe eof-h)
+          (u/check! (equal (s/trim (at er 1)) "READY") (cat "early-EOF fixture did not spawn descendant: out=" (at er 1)))
+          (u/check! (fx= (at er 0) 124) (cat "early-EOF child must time out with rc=124, got " (str (at er 0))))
+          (u/check! (fx< dt-ms 2500) (cat "early-EOF timeout took too long (" (str dt-ms) " ms)"))
+          (let ((dpid (u/parse-i64-dec (s/trim (read-file eof-pid-f)))))
+            (u/check! (fx> dpid 1) (cat "bad descendant pid: " (str dpid)))
+            (u/check! (wait-pid-dead dpid 25) (cat "descendant pid " (str dpid) " survived timeout (pgrp kill failed)"))
+            (u/check! (not (sh/exists-p eof-done-f)) "descendant completed despite timeout")))
+        nil))
+    ;; Early-EOF clean completion before deadline: exercises wait-child-deadline non-timeout reap path (exact exit code 7).
+    (let ((eok-h (o/ossl-open-exe-path eof-ok-ft)))
+      (u/check! (not (null eok-h)) "ossl-open-exe-path failed on early-eof-ok fixture")
+      (if (not (null eok-h))
+        (let ((ok-r (o/ossl-exec-exe-timeout eok-h nil "" nil 2000)))
+          (o/ossl-close-exe eok-h)
+          (u/check! (and (fx= (at ok-r 0) 7) (equal (s/trim (at ok-r 1)) "DONE"))
+                    (cat "early-EOF clean exit failed: rc=" (str (at ok-r 0)) " out=" (at ok-r 1))))
+        nil))
+    ;; Early-EOF large stdin (>64 KiB pipe buffer): closing stdout/stderr must NOT truncate stdin delivery.
+    (let ((bi-h (o/ossl-open-exe-path bigin-ft)))
+      (u/check! (not (null bi-h)) "ossl-open-exe-path failed on bigin fixture")
+      (if (not (null bi-h))
+        (let ((br (o/ossl-exec-exe bi-h (list bigin-cnt-f) (u/bytes-fill 131072 65) nil)))
+          (o/ossl-close-exe bi-h)
+          (u/check! (fx= (at br 0) 0) (cat "early-EOF large stdin failed: rc=" (str (at br 0)) " err=" (at br 2)))
+          (u/check! (equal (s/trim (read-file bigin-cnt-f)) "131072")
+                    (cat "early-EOF stdin truncated: got " (s/trim (read-file bigin-cnt-f)) " expected 131072")))
+        nil))
+    ;; Deterministic primary + fallback regressions: Pure-Alien mt zombie-leader, ptracer-held zombies, & early-EOF fallback.
+    (verify-deadline-fallback-suite self-exe safe-dir rtd eof-ft eof-ok-ft)
+    ;; Closed-fd-0 launcher regression: caller closes stdin fd 0 before open+exec; child must still receive stdin cleanly.
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "closed-fd0" cat-path) t "FOUND:CLOSED_FD0_STDIN_OK" "pinned exec delivers stdin when caller fd 0 is closed")
+    2))
+
+;; Verify effective-exec (0001/0010), group-writable (0775/1775), unconditional canonical $HOME aliases, & 1,500-deep paths.
+;; Returns (cons probes-ran probes-skipped).
+(def- verify-resolver-deep-and-home ((self-exe str) (cwd-dir str) (empty-home str)
+                                     (rtd str) (safe-dir str) (ln-bin str) (my-uid i64) (other-uid i64) (root-exe str))
+  -> (pair i64 i64) (!io !fs !ffi !exec !actors !try)
+  (let* ((eh-ran (verify-resolver-exec-hardening self-exe cwd-dir empty-home rtd safe-dir ln-bin my-uid))
+         (bad0001 (sh/path-join safe-dir "bad0001"))
+         (bad0010 (sh/path-join safe-dir "bad0010"))
+         (gw-dir (sh/path-join rtd "gw_dir"))
+         (gw-dir-ft (sh/path-join gw-dir "faketool"))
+         (gw-sticky (sh/path-join rtd "gw_sticky"))
+         (gw-sticky-sub (sh/path-join gw-sticky "sub"))
+         (gw-sticky-ft (sh/path-join gw-sticky-sub "faketool"))
+         (gw-file (sh/path-join safe-dir "gw_file"))
+         (root-dir (path-parent root-exe))
+         (root-par (path-parent root-dir))
+         (root-base (path-base root-dir))
+         (sym-rpar (sh/path-join rtd "sym_rpar"))
+         (deep1500-dir (mk-deep-path (sh/path-join rtd "deep1500") 1500 nil))
+         (deep1500-ft (sh/path-join deep1500-dir "rtool"))
+         (_d0 (sh/mkdir-p gw-dir))
+         (_d1 (sh/mkdir-p gw-sticky-sub))
+         (_d2 (u/must-exec (list "/bin/sh" "-c" "umask 077 && mkdir -p -- \"$1\"" "_" deep1500-dir) "" "mkdir 1500 deep"))
+         (_m0 (u/check! (sh/chmod "0775" gw-dir) "chmod gw-dir"))
+         (_m1 (u/check! (sh/chmod "1775" gw-sticky) "chmod gw-sticky"))
+         (_m2 (u/check! (sh/chmod "0700" gw-sticky-sub) "chmod gw-sticky-sub"))
+         (_f0 (mk-fake-exe bad0001 "0001"))
+         (_f1 (mk-fake-exe bad0010 "0010"))
+         (_f2 (mk-fake-exe gw-dir-ft "0755"))
+         (_f3 (mk-fake-exe gw-sticky-ft "0700"))
+         (_f4 (mk-fake-exe gw-file "0775"))
+         (_f5 (mk-fake-exe deep1500-ft "0700"))
+         (_l0 (u/must-exec (list ln-bin "-s" root-par sym-rpar) "" "symlink to root-par for canonical HOME check")))
+    ;; Effective execute permission (POSIX AT_EACCESS: user-owned 0001/0010 lacks owner +x).
+    (u/check! (not (o/ossl-safe-exe-for-uid-p bad0001 my-uid)) "user-owned 0001 file must be rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p bad0010 my-uid)) "user-owned 0010 file must be rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "tool" "bad0001") t "NIL" "user-owned 0001 file rejected via PATH")
+    ;; Group-writable (0020) fail-closed on non-sticky dirs, sticky 1775 dirs, and regular files.
+    (u/check! (not (o/ossl-safe-exe-for-uid-p gw-dir-ft my-uid)) "group-writable 0775 dir must be rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p gw-sticky-ft my-uid)) "group-writable 1775 dir must be rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p gw-file my-uid)) "group-writable 0775 file must be rejected")
+    ;; 1,500-level nested path (~3 KB): zero forks, zero E2BIG, O(depth) openat/statx walk.
+    (u/check! (o/ossl-safe-exe-for-uid-p deep1500-ft my-uid) "1500-level nested path accepted without E2BIG")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env deep1500-dir empty-home nil nil)
+      (list "tool" "rtool") t (cat "FOUND:" deep1500-ft) "1500-level PATH resolved via directory-relative walk")
+    ;; Canonical $HOME equivalence on unconditional root-owned fixture (direct + subprocess; explicit [SKIP] only if euid==0).
+    (let* ((sym-rdir (cat sym-rpar "/" root-base))
+           (dbl-rdir (cat "/" root-dir))
+           (dot-rdir (cat root-dir "/../" root-base))
+           (chk-uid (if (fx= my-uid 0) other-uid my-uid)))
+      (u/check! (not (o/ossl-safe-exe-for-uid-home-p root-exe chk-uid root-dir))
+                "HOME=<root-dir> rejects root-owned executable")
+      (u/check! (not (o/ossl-safe-exe-for-uid-home-p root-exe chk-uid dbl-rdir))
+                "HOME=//<root-dir> rejects root-owned executable")
+      (u/check! (not (o/ossl-safe-exe-for-uid-home-p root-exe chk-uid sym-rdir))
+                "ancestor-symlink HOME alias rejects root-owned executable")
+      (u/check! (not (o/ossl-safe-exe-for-uid-home-p root-exe chk-uid dot-rdir))
+                "dotdot HOME alias rejects root-owned executable")
+      (if (not (fx= my-uid 0))
+        (progn
+          (check-resolver-case self-exe cwd-dir (mk-resolver-env "" dbl-rdir root-exe nil)
+            (list "openssl") nil "" "subprocess HOME=//<root-dir> rejects root-owned executable")
+          (check-resolver-case self-exe cwd-dir (mk-resolver-env "" sym-rdir root-exe nil)
+            (list "openssl") nil "" "subprocess ancestor-symlink HOME rejects root-owned executable")
+          (cons (fx+ eh-ran 4) 0))
+        (progn
+          (print "[SKIP] resolver HOME-reject-root subprocess probes: running as uid 0")
+          (cons (fx+ eh-ran 2) 2))))))
+
+;; Verify foreign-owner rejection (isolated beneath root ancestors + live statx), trusted-target newline symlinks, & sticky parents.
+(def- verify-resolver-ownership ((self-exe str) (cwd-dir str) (empty-home str)
+                                 (rtd str) (safe-dir str) (ln-bin str)) -> (pair i64 i64) (!io !fs !ffi !exec !actors !try)
+  (let* ((my-uid (o/ossl-euid))
+         (id-bin (sh/sys-which "id"))
+         (_chk-id (u/check! (not (null id-bin)) "verify-resolver-ownership: id not found"))
+         (id-path (if (null id-bin) "" id-bin))
+         (id-s (s/trim (u/must-exec (list id-path "-u") "" "id -u")))
+         (_chk-uid (u/check! (equal (str my-uid) id-s) (cat "ossl-euid mismatch: got " (str my-uid) " vs id -u " id-s)))
+         (other-uid (if (fx= my-uid 65534) 65533 65534))
+         (root-exe (if (o/ossl-safe-exe-for-uid-home-p "/usr/bin/openssl" other-uid empty-home) "/usr/bin/openssl" id-path))
+         (_chk-re (u/check! (o/ossl-safe-exe-for-uid-home-p root-exe other-uid empty-home)
+                            (cat "expected root-owned safe executable fixture: " root-exe)))
+         (pub-dir (sh/path-join rtd "pub_dir"))
+         (pub-ft (sh/path-join pub-dir "faketool"))
+         (sym-tgt (sh/path-join safe-dir "sym_pub_tgt"))
+         (sym-root (sh/path-join pub-dir "sym_root"))
+         (nl-ft (cat (sh/path-join safe-dir "faketool") "\n"))
+         (nl-mid-ft (sh/path-join safe-dir "fake\ntool"))
+         (sym-nl (sh/path-join safe-dir "sym_nl"))
+         (sym-nl-mid (sh/path-join safe-dir "sym_nl_mid"))
+         (loop-a (sh/path-join safe-dir "loop_a"))
+         (loop-b (sh/path-join safe-dir "loop_b"))
+         (sticky-dir (sh/path-join rtd "sticky_dir"))
+         (sticky-sub (sh/path-join sticky-dir "sub_0700"))
+         (sticky-ok (sh/path-join sticky-sub "faketool"))
+         (sticky-bad (sh/path-join sticky-dir "direct_exe"))
+         (sticky-sym (sh/path-join sticky-dir "direct_sym"))
+         (sticky-rep1 (sh/path-join sticky-dir "rep_sym1"))
+         (sticky-rep2 (sh/path-join sticky-dir "rep_sym2"))
+         (_d0 (sh/mkdir-p pub-dir))
+         (_d1 (sh/mkdir-p sticky-sub))
+         (_m0 (u/check! (sh/chmod "0755" pub-dir) "chmod pub-dir"))
+         (_m1 (u/check! (sh/chmod "1777" sticky-dir) "chmod sticky-dir"))
+         (_m2 (u/check! (sh/chmod "0700" sticky-sub) "chmod sticky-sub"))
+         (_f0 (mk-fake-exe pub-ft "0755"))
+         ;; Use otherwise-trusted 0700 user-owned executables so rejection strictly isolates newline validation.
+         (_f1 (mk-fake-exe nl-ft "0700"))
+         (_f1b (mk-fake-exe nl-mid-ft "0700"))
+         (_f2 (mk-fake-exe sticky-ok "0700"))
+         (_f3 (mk-fake-exe sticky-bad "0700"))
+         (_l0 (u/must-exec (list ln-bin "-s" pub-ft sym-tgt) "" "symlink to 0755 target"))
+         (_l1 (u/must-exec (list ln-bin "-s" "faketool\n" sym-nl) "" "symlink with trailing newline target"))
+         (_l1b (u/must-exec (list ln-bin "-s" "fake\ntool" sym-nl-mid) "" "symlink with embedded newline target"))
+         (_l2 (u/must-exec (list ln-bin "-s" "loop_b" loop-a) "" "symlink loop a"))
+         (_l3 (u/must-exec (list ln-bin "-s" "loop_a" loop-b) "" "symlink loop b"))
+         (_l4 (u/must-exec (list ln-bin "-s" root-exe sym-root) "" "symlink to root-owned fixture"))
+         (_l5 (u/must-exec (list ln-bin "-s" root-exe sticky-sym) "" "sticky symlink"))
+         (_l6 (u/must-exec (list ln-bin "-s" "rep_sym2" sticky-rep1) "" "repeated sticky parent link 1"))
+         (_l7 (u/must-exec (list ln-bin "-s" sticky-ok sticky-rep2) "" "repeated sticky parent link 2")))
+    ;; Trailing & embedded newline symlink regressions on otherwise-trusted 0700 targets.
+    (u/check! (not (o/ossl-safe-exe-for-uid-p sym-nl my-uid)) "symlink with trailing newline to 0700 target must be rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p sym-nl-mid my-uid)) "symlink with embedded newline to 0700 target must be rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p loop-a my-uid)) "symlink loop must be rejected")
+    ;; Sticky 1777 ancestor allowed above safe subdir; rejected as immediate parent (single or repeated revisit).
+    (u/check! (o/ossl-safe-exe-for-uid-p sticky-ok my-uid) "sticky 1777 ancestor above safe 0700 subdir accepted")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p sticky-bad my-uid)) "file directly inside sticky 1777 dir rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p sticky-rep1 my-uid)) "repeated sticky parent symlink chain rejected")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p sticky-sym my-uid)) "symlink inside sticky 1777 dir rejected")
+    ;; Isolated foreign-owner checks beneath 100% root-owned (uid 0) ancestors (leaf, symlink, target, target dir).
+    (check-isolated-foreign-owner pub-ft pub-ft my-uid "isolated foreign leaf beneath root ancestors")
+    (check-isolated-foreign-owner sym-tgt sym-tgt my-uid "isolated foreign symlink beneath root ancestors")
+    (check-isolated-foreign-owner sym-tgt pub-ft my-uid "isolated foreign symlink target beneath root ancestors")
+    (check-isolated-foreign-owner sym-tgt pub-dir my-uid "isolated foreign target parent beneath root ancestors")
+    (check-isolated-foreign-owner sym-root sym-root my-uid "isolated foreign symlink to root executable")
+    ;; End-to-end live statx ownership checks.
+    (u/check! (o/ossl-safe-exe-for-uid-p pub-ft my-uid) "own 0755 exe outside $HOME accepted for real euid")
+    (u/check! (not (o/ossl-safe-exe-for-uid-p pub-ft -1)) "negative uid rejected fail-closed")
+    (if (not (fx= my-uid 0))
+      (progn
+        (u/check! (not (o/ossl-safe-exe-for-uid-p pub-ft other-uid))
+                  "foreign-owned 0755 exe outside $HOME must be rejected")
+        (u/check! (not (o/ossl-safe-exe-for-uid-p sym-tgt other-uid))
+                  "symlink to foreign-owned 0755 target must be rejected")
+        (u/check! (o/ossl-safe-exe-for-uid-p sym-root my-uid)
+                  "own symlink to root-owned executable accepted for real euid")
+        (u/check! (not (o/ossl-safe-exe-for-uid-p sym-root other-uid))
+                  "foreign-owned symlink/dir to root-owned executable must be rejected")
+        (u/check! (o/ossl-safe-exe-for-uid-home-p root-exe other-uid empty-home)
+                  "root-owned executable remains trusted for any uid"))
+      nil)
+    (verify-resolver-deep-and-home self-exe cwd-dir empty-home rtd safe-dir ln-bin my-uid other-uid root-exe)))
+
+;; Verify ossl_ffi executable lookup honors single-pass O(depth) mode, symlink, and root-or-euid ownership boundaries.
+(def- verify-resolver-trust ((td str)) -> nil (!io !fs !ffi !exec !actors !try)
+  (let* ((a0 (car (sys-argv)))
+         (self-exe
+           (cond
+             ((s/starts-with a0 "/") a0)
+             ((s/contains a0 "/") (sh/path-join (sh/cwd) a0))
+             (t (let ((f (o/ossl-find-tool a0))) (if (null f) (sh/path-join (sh/cwd) a0) f)))))
+         (rtd (sh/path-join td "resolver_trust"))
+         (empty-home (sh/path-join rtd "empty_home"))
+         (good-home (sh/path-join rtd "good_home"))
+         (good-hbin (sh/path-join good-home "bin"))
+         (bad-home (sh/path-join rtd "bad_home"))
+         (bad-hbin (sh/path-join bad-home "bin"))
+         (safe-dir (sh/path-join rtd "safe_dir"))
+         (ww-dir (sh/path-join rtd "ww_dir"))
+         (cwd-dir (sh/path-join rtd "cwd_dir"))
+         (rel-bin (sh/path-join cwd-dir "relbin"))
+         (safe-ft (sh/path-join safe-dir "faketool"))
+         (ww-ft (sh/path-join ww-dir "faketool"))
+         (good-ht (sh/path-join good-hbin "hometool"))
+         (sym-ft (sh/path-join safe-dir "symtool"))
+         (_d0 (sh/mkdir-p empty-home))
+         (_d1 (sh/mkdir-p good-hbin))
+         (_d2 (sh/mkdir-p bad-hbin))
+         (_d3 (sh/mkdir-p safe-dir))
+         (_d4 (sh/mkdir-p ww-dir))
+         (_d5 (sh/mkdir-p rel-bin))
+         (_m0 (u/check! (sh/chmod "0700" rtd) "chmod rtd"))
+         (_m1 (u/check! (sh/chmod "0700" empty-home) "chmod empty-home"))
+         (_m2 (u/check! (sh/chmod "0700" good-home) "chmod good-home"))
+         (_m3 (u/check! (sh/chmod "0700" good-hbin) "chmod good-hbin"))
+         (_m4 (u/check! (sh/chmod "0700" bad-home) "chmod bad-home"))
+         (_m5 (u/check! (sh/chmod "0777" bad-hbin) "chmod bad-hbin"))
+         (_m6 (u/check! (sh/chmod "0700" safe-dir) "chmod safe-dir"))
+         (_m7 (u/check! (sh/chmod "0777" ww-dir) "chmod ww-dir"))
+         (_m8 (u/check! (sh/chmod "0700" cwd-dir) "chmod cwd-dir"))
+         (_m9 (u/check! (sh/chmod "0700" rel-bin) "chmod rel-bin"))
+         (_f0 (mk-fake-exe safe-ft "0700"))
+         (_f1 (mk-fake-exe (sh/path-join safe-dir "wwtool") "0777"))
+         (_f2 (mk-fake-exe ww-ft "0755"))
+         (_f3 (mk-fake-exe good-ht "0700"))
+         (_f4 (mk-fake-exe (sh/path-join bad-hbin "hometool") "0755"))
+         (_f5 (mk-fake-exe (sh/path-join rel-bin "faketool") "0700"))
+         (_f6 (mk-fake-exe (sh/path-join cwd-dir "faketool") "0700"))
+         (ln-bin (sh/sys-which "ln"))
+         (_chk-ln (u/check! (not (null ln-bin)) "verify-resolver-trust: ln not found"))
+         (ln-path (if (null ln-bin) "" ln-bin))
+         (_ln (u/must-exec (list ln-path "-s" ww-ft sym-ft) "" "symlink to world-writable target"))
+         (slash-home (cat good-home (u/bytes-fill 32768 47))))
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "relbin:.:./relbin:" empty-home nil nil)
+      (list "tool" "faketool") t "NIL" "relative and empty PATH ignored")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env (cat safe-dir "/../safe_dir") empty-home nil nil)
+      (list "tool" "faketool") t "NIL" "traversal PATH ignored")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env ww-dir empty-home nil nil)
+      (list "tool" "faketool") t "NIL" "world-writable PATH dir rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "tool" "wwtool") t "NIL" "world-writable executable rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "tool" "symtool") t "NIL" "symlink to world-writable dir rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "tool" "faketool") t (cat "FOUND:" safe-ft) "safe absolute PATH dir accepted")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" bad-home nil nil)
+      (list "tool" "hometool") t "NIL" "world-writable HOME/bin rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" good-home nil nil)
+      (list "tool" "hometool") t (cat "FOUND:" good-ht) "safe user-owned HOME/bin accepted")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" slash-home nil nil)
+      (list "tool" "hometool") t (cat "FOUND:" good-ht) "linear-time trailing-slash HOME accepted")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" "////" nil nil)
+      (list "tool" "hometool") t "NIL" "all-slash root HOME ignored")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" empty-home "faketool" nil)
+      (list "openssl") nil "" "bare OPENSSL_BIN never resolves cwd")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home "faketool" nil)
+      (list "openssl") t (cat "FOUND:" safe-ft) "bare OPENSSL_BIN resolves vetted PATH over cwd")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" empty-home "./faketool" nil)
+      (list "openssl") t (cat "FOUND:" (sh/path-join cwd-dir "./faketool")) "explicit local relative OPENSSL_BIN accepted when safe")
+    (check-resolver-case self-exe ww-dir (mk-resolver-env "" empty-home "./faketool" nil)
+      (list "openssl") nil "" "explicit local relative OPENSSL_BIN rejected in world-writable dir")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" empty-home nil ww-ft)
+      (list "qemu") nil "" "unsafe absolute QEMU_AARCH64 rejected")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env "" empty-home nil safe-ft)
+      (list "qemu") t (cat "FOUND:" safe-ft) "safe absolute QEMU_AARCH64 accepted")
+    (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+      (list "tool" "../safe_dir/faketool") t "NIL" "path-bearing bare tool name rejected")
+    (let ((sub-cnt (verify-resolver-ownership self-exe cwd-dir empty-home rtd safe-dir ln-path)))
+      (check-resolver-case self-exe cwd-dir (mk-resolver-env safe-dir empty-home nil nil)
+        (list "tool" "sym_nl") t "NIL" "symlink with trailing newline to 0700 target rejected via PATH")
+      (let ((ran (fx+ 18 (car sub-cnt)))
+            (skp (cdr sub-cnt)))
+        (print (cat "  [resolver trust] " (str ran) " subprocess probes passed (" (str skp)
+                    " skipped) + isolated ownership/magic-link/pinned-swap/early-EOF/closed-fd0/0700-newline/0001/gw/HOME/1500-deep checks (0 forks, O(depth))"))))
+    nil))
+
+;; Entry point: generate 7,020 cases + 2,217 runtime AEAD cases + direct ChaCha leaf probe vs OpenSSL 3.5.9.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (not (null args)) (equal (car args) "--test-resolver"))
+       (run-resolver-probe (cdr args)))
+      ((and (not (null args)) (equal (car args) "--test-mt-zombie"))
+       (run-mt-zombie-fixture))
+      ((and (not (null args)) (equal (car args) "--test-ptrace-zombie"))
+       (run-ptrace-zombie-fixture nil 3000))
+      ((and (not (null args)) (equal (car args) "--test-ptrace-ext-zombie"))
+       (run-ptrace-zombie-fixture t 1600))
+      ((not (null args))
+       (error (cat "diff_openssl_fuzz: unknown argument: " (car args))))
+      (t
+       (let* ((root (sh/cwd))
+              (alien (sh/path-join root "build/alien"))
+              (ossl (o/ossl-open-openssl)))
+         (cond
+           ((not (sh/exec-p alien)) (o/ossl-close-exe ossl) (print "[FAIL] diff_openssl_fuzz: build/alien not found") 1)
+           ((null ossl) (print "[SKIP] diff_openssl_fuzz: openssl not found") 0)
+           (t
+            (sh/with-temp-dir "alien_crypto_diff"
+              (lambda (td)
+                (let* ((t0 (sys-time-ns))
+                       (_rt0 (verify-resolver-trust td))
+                       (_m0 (print "Generating 7,020 deterministic OpenSSL 3.5.9 differential test cases..."))
+                       (cp (build-corpus ossl td))
+                       (_clo (o/ossl-close-exe ossl))
+                       (lines (car cp)) (exps (cdr cp)) (total (len lines))
+                       (_a0 (u/check! (fx>= total 5000) (cat "Expected >= 5000 cases, got " (str total))))
+                       (_m1 (print (cat "Generated " (str total) " test cases across 26 operations in "
+                                        (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms")))
+                       (man-p (sh/path-join td "manifest.txt"))
+                       (_wm (write-file man-p (cat (u/join-sep lines "\n") "\n")))
+                       (bin-o1 (sh/path-join td "drv_o1"))
+                       (bin-o2 (sh/path-join td "drv_o2"))
+                       (bin-a64 (sh/path-join td "drv_a64"))
+                       (_m2 (print "Compiling diff_crypto_driver.aln (-O1, -O2, aarch64-linux)..."))
+                       (_c1 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O1" "--bin" bin-o1) "" "compile -O1"))
+                       (_c2 (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O2" "--bin" bin-o2) "" "compile -O2"))
+                       (qemu (o/ossl-open-qemu))
+                       (base-modes (list (make-mode "-O1" nil (list bin-o1))
+                                         (make-mode "-O2" nil (list bin-o2))
+                                         (make-mode "-O2 --gc-size 65536" nil (list bin-o2 "--gc-size" "65536"))))
+                       (modes (if (null qemu)
+                                (progn (print "[SKIP] aarch64 differential run: qemu-aarch64 not found") base-modes)
+                                (progn
+                                  (u/must-exec (list alien "--file" "tests/crypto/diff_crypto_driver.aln" "--lib-dir" "lib" "--strict-types" "-O2" "--target" "aarch64-linux" "--bin" bin-a64) "" "compile a64")
+                                  (append base-modes (list (make-mode "aarch64 (qemu-aarch64)" qemu (list bin-a64)))))))
+                       (mm1 (run-main-modes modes exps man-p td 0 nil 0))
+                       (_ck1 (u/check! (fx= mm1 0) (cat "FAILED main corpus: " (str mm1) " mismatches")))
+                       (rt (build-rt-corpus))
+                       (rt-man (sh/path-join td "hw-aead-cases.txt"))
+                       (rt-out (sh/path-join td "hw-aead-out.txt"))
+                       (_wr (write-file rt-man (cat (u/join-sep (car rt) "\n") "\n")))
+                       (rt-modes (append (wrap-rt-modes modes)
+                                         (list (cons (make-mode "-O2 narrow HW (4-block AES-NI, AVX2)" nil (list bin-o2)) (list (cons "ALIEN_NO_HW_AEAD" "2")))
+                                               (cons (make-mode "-O2 forced portable" nil (list bin-o2)) (list (cons "ALIEN_NO_HW_AEAD" "1"))))))
+                       (mm2 (run-rt-modes rt-modes (cdr rt) rt-man rt-out 0))
+                       (_clq (o/ossl-close-exe qemu))
+                       (_ck2 (u/check! (fx= mm2 0) (cat "FAILED runtime AEAD: " (str mm2) " mismatches")))
+                       (_lf (verify-chacha-leaf alien td))
+                       (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                  (print (cat "ALL_DIFF_FUZZ_PASSED: " (str total) " cases x " (str (len modes)) " modes = "
+                              (str (fx* total (len modes))) " executions, 0 mismatches! (" (str dt-ms) " ms)"))
+                  0))))))))))

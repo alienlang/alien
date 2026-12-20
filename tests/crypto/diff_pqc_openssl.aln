@@ -1,0 +1,424 @@
+;;; tests/crypto/diff_pqc_openssl.aln -- Pure-Alien OpenSSL 3.5+ differential oracle for SHA-3/SHAKE/ML-KEM/X25519MLKEM768.
+;;; Flags: [--trials N] [--seed N] [--no-bench] [--require] (--jobs is retired: in-process FFI runs serially in ~5s).
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_pqc_openssl.aln --link-exe /tmp/diff_pqc --link-lib crypto && /tmp/diff_pqc [--no-bench]
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; Call pqc_mlkem_test.aln RPC entry point under a 120s deadline; raises on timeout/crash/non-zero exit.
+(def- rpc ((bin str) (req str)) -> str (!fs-ro !ffi !exec !actors)
+  (let* ((r (u/exec-timeout 120 nil (list bin "--call" "rpc" "--arg" req) ""))
+         (out (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx>= (len out) 2) (fx= (byte out 0) 34) (fx= (byte out (fx- (len out) 1)) 34))
+      (sub out 1 (fx- (len out) 1))
+      (error (cat "diff_pqc_openssl: rpc failed (rc=" (str (at r 0)) "): " (at r 2) " out=" out)))))
+
+;; OpenSSL hash/XOF oracle for SHA-3 / SHAKE verification.
+(def- ossl-hash-hex ((alg str) (msg str) (outlen i64)) -> str (!ffi !actors)
+  (if (s/starts-with alg "shake")
+    (u/hex-encode (o/ossl-xof alg msg outlen))
+    (u/hex-encode (o/ossl-digest alg msg))))
+
+;; Compare one prefix-sweep slice [lo..hi] against OpenSSL SHA-3 / SHAKE.
+(def- check-sweep-elems ((alg str) (msg str) (outlen i64) (lo i64) (hi i64) (got (list str))) -> i64 (!ffi !actors)
+  (if (fx> lo hi)
+    0
+    (let ((want (ossl-hash-hex alg (sub msg 0 lo) outlen)))
+      (u/check! (equal (car got) want) (cat alg " sweep mismatch at len=" (str lo)))
+      (fx+ 1 (check-sweep-elems alg msg outlen (fx+ lo 1) hi (cdr got))))))
+
+;; Run all 500-element sweep windows for one algorithm over [0..max-len].
+(def- sweep-alg ((bin str) (alg str) (msg str) (lo i64) (max-len i64) (outlen i64) (acc i64)) -> i64 (!fs-ro !ffi !exec !actors)
+  (if (fx> lo max-len)
+    acc
+    (let* ((hi (let ((h (fx+ lo 499))) (if (fx> h max-len) max-len h)))
+           (raw (rpc bin (cat "sweep " alg " " (str lo) " " (str hi) " " (str outlen))))
+           (got (u/split-char raw " "))
+           (_ (u/check! (fx= (len got) (fx+ (fx- hi lo) 1)) (cat alg " sweep count mismatch")))
+           (c (check-sweep-elems alg msg outlen lo hi got)))
+      (sweep-alg bin alg msg (fx+ lo 500) max-len outlen (fx+ acc c)))))
+
+;; Check SHAKE output-length sweep across block boundaries.
+(def- check-shake-outlens ((bin str) (alg str) (ols (list i64)) (r u/Rng) (acc i64)) -> (pair i64 u/Rng) (!fs-ro !ffi !exec !actors)
+  (if (null ols)
+    (cons acc r)
+    (let* ((ol (car ols))
+           (p1 (u/rng-range r 400))
+           (p2 (u/rng-range (cdr p1) 256))
+           (m (u/pat-167 (car p1) (car p2)))
+           (got (rpc bin (cat "hash " alg " " (str ol) " " (u/hex-encode m))))
+           (want (ossl-hash-hex alg m ol)))
+      (u/check! (equal got want) (cat alg " outlen=" (str ol) " msglen=" (str (len m))))
+      (check-shake-outlens bin alg (cdr ols) (cdr p2) (fx+ acc 1)))))
+
+;; Check 24 random SHA-3 / SHAKE messages.
+(def- check-rand-sha3 ((bin str) (k i64) (r u/Rng) (acc i64)) -> (pair i64 u/Rng) (!fs-ro !ffi !exec !actors)
+  (if (fx<= k 0)
+    (cons acc r)
+    (let* ((algs (list "sha3-224" "sha3-256" "sha3-384" "sha3-512" "shake128" "shake256"))
+           (p1 (u/rng-choice r algs)) (alg (car p1))
+           (p2 (u/rng-range (cdr p1) 3000))
+           (p3 (u/rng-randint (cdr p2) 1 299)) (ol (car p3))
+           (p4 (u/rng-bytes (cdr p3) (car p2))) (m (car p4))
+           (got (rpc bin (cat "hash " alg " " (str ol) " " (u/hex-encode m))))
+           (want (ossl-hash-hex alg m ol)))
+      (u/check! (equal got want) (cat "rand " alg " msglen=" (str (len m))))
+      (check-rand-sha3 bin (fx- k 1) (cdr p4) (fx+ acc 1)))))
+
+;; Full SHA-3 / SHAKE differential sweep (42,006 + 44 + 24 = 42,074 checks).
+(def- diff-sha3 ((bin str) (r u/Rng)) -> (pair i64 u/Rng) (!io !fs-ro !ffi !exec !actors)
+  (let* ((msg (u/pat-167 10000 11))
+         (c1 (sweep-alg bin "sha3-256" msg 0 10000 0 0))
+         (c2 (sweep-alg bin "sha3-512" msg 0 10000 0 c1))
+         (c3 (sweep-alg bin "shake128" msg 0 10000 200 c2))
+         (c4 (sweep-alg bin "shake256" msg 0 10000 300 c3))
+         (c5 (sweep-alg bin "sha3-224" msg 0 1000 0 c4))
+         (c6 (sweep-alg bin "sha3-384" msg 0 1000 0 c5))
+         (_i (print "[INFO] SHA-3 / SHAKE sweep covered rate boundaries [71, 72, 73, 103, 104, 105, 135, 136, 137, 143, 144, 145, 167, 168, 169]"))
+         (ols (list 0 1 31 32 33 135 136 137 167 168 169 271 272 273 335 336 337 503 504 505 1000 4097))
+         (p1 (check-shake-outlens bin "shake128" ols r c6))
+         (p2 (check-shake-outlens bin "shake256" ols (cdr p1) (car p1))))
+    (check-rand-sha3 bin 24 (cdr p2) (car p2))))
+
+;; ML-KEM module rank k by security level (512 -> 2, 768 -> 3, 1024 -> 4).
+(def- kem-k ((lvl i64)) -> i64 (cond ((fx= lvl 512) 2) ((fx= lvl 768) 3) (t 4)))
+
+;; ML-KEM encapsulation key length in bytes by security level.
+(def- kem-ek-len ((lvl i64)) -> i64 (cond ((fx= lvl 512) 800) ((fx= lvl 768) 1184) (t 1568)))
+
+;; ML-KEM decapsulation key length in bytes by security level.
+(def- kem-dk-len ((lvl i64)) -> i64 (cond ((fx= lvl 512) 1632) ((fx= lvl 768) 2400) (t 3168)))
+
+;; NIST FIPS 203 DER OID for ML-KEM-512/768/1024.
+(def- kem-oid ((lvl i64)) -> str
+  (u/der-oid (list 2 16 840 1 101 3 4 4 (cond ((fx= lvl 512) 1) ((fx= lvl 768) 2) (t 3)))))
+
+;; Build DER SubjectPublicKeyInfo for an ML-KEM encapsulation key.
+(def- mlkem-spki ((lvl i64) (ek str)) -> str
+  (u/der-tlv 48 (cat (u/der-tlv 48 (kem-oid lvl)) (u/der-tlv 3 (cat (u/bytes-fill 1 0) ek)))))
+
+;; Build DER PKCS#8 expandedKey PrivateKeyInfo for an ML-KEM decapsulation key.
+(def- mlkem-pkcs8-exp ((lvl i64) (dk str)) -> str
+  (u/der-tlv 48 (cat (u/der-tlv 2 (u/bytes-fill 1 0)) (u/der-tlv 48 (kem-oid lvl)) (u/der-tlv 4 (u/der-tlv 4 dk)))))
+
+;; Extract ek and dk from OpenSSL ML-KEM key PEM using DER pubout + provparam bare-priv (pinned fd).
+(def- ossl-kem-keygen ((ossl (pair str i64)) (td str) (lvl i64) (seed (? str)) (tag str)) -> (tuple str str str) (!fs !ffi !actors)
+  (let* ((pem (sh/path-join td (cat "k_" tag ".pem")))
+         (pub (sh/path-join td (cat "p_" tag ".der")))
+         (prv (sh/path-join td (cat "d_" tag ".der")))
+         (gargs (if (null seed)
+                  (list "genpkey" "-algorithm" (cat "ML-KEM-" (str lvl)) "-out" pem)
+                  (list "genpkey" "-algorithm" (cat "ML-KEM-" (str lvl)) "-pkeyopt" (cat "hexseed:" (u/hex-encode seed)) "-out" pem)))
+         (_g (o/ossl-must-exec-exe ossl gargs "" "mlkem genpkey"))
+         (_p (o/ossl-must-exec-exe ossl (list "pkey" "-in" pem "-pubout" "-outform" "DER" "-out" pub) "" "mlkem pub"))
+         (_d (o/ossl-must-exec-exe ossl (list "pkey" "-in" pem "-outform" "DER" "-provparam" "ml-kem.output_formats=bare-priv" "-out" prv) "" "mlkem priv"))
+         (pder (read-file pub)) (dder (read-file prv))
+         (ekl (kem-ek-len lvl)) (dkl (kem-dk-len lvl)))
+    (vec pem (sub pder (fx- (len pder) ekl) (len pder)) (sub dder (fx- (len dder) dkl) (len dder)))))
+
+;; True when an OpenSSL stderr line is the specific structured key/KEM rejection error record.
+(def- specific-kem-rej-record? ((ln str)) -> bool
+  (or (s/contains ln ":error:1608010C:STORE routines:ossl_store_handle_load_result:unsupported:")
+      (s/contains ln ":error:1C80009E:Provider routines::invalid key")
+      (s/contains ln ":error:1C8000A4:Provider routines::failed during derivation")))
+
+;; True when one OpenSSL stderr line is an allowed accompaniment to an expected ML-KEM key/DER rejection.
+(def- expected-kem-err-line? ((ln str)) -> bool
+  (and (not (s/contains ln "malloc"))
+       (not (s/contains ln "out of memory"))
+       (not (s/contains ln "internal error"))
+       (not (s/contains ln "provider configuration"))
+       (not (s/contains ln "invalid provider"))
+       (not (s/contains ln "configuration file"))
+       (not (s/contains ln "Can't open"))
+       (not (s/contains ln "Permission denied"))
+       (not (s/contains ln "I/O error"))
+       (or (specific-kem-rej-record? ln)
+           (s/starts-with ln "Could not find private key of public key")
+           (equal ln "pkeyutl: Error loading key"))))
+
+;; Verify every non-empty stderr line is expected AND at least one structured OpenSSL key/KEM rejection record appeared.
+(def- kem-err-lines-ok? ((lns (list str)) (seen-specific bool)) -> bool
+  (if (null lns)
+    seen-specific
+    (let ((t0 (s/trim (car lns))))
+      (cond
+        ((equal t0 "") (kem-err-lines-ok? (cdr lns) seen-specific))
+        ((expected-kem-err-line? t0) (kem-err-lines-ok? (cdr lns) (or seen-specific (specific-kem-rej-record? t0))))
+        (t nil)))))
+
+;; Verify an OpenSSL CLI non-zero exit is strictly a genuine key/KEM rejection with a structured OpenSSL error record.
+(def- guard-ossl-infra! ((rc i64) (err str) (label str)) -> nil
+  (if (and (fx= rc 1) (kem-err-lines-ok? (s/split-lines err) nil))
+    nil
+    (error (cat label " OpenSSL infra/unexpected failure (rc=" (str rc) "): " err))))
+
+;; OpenSSL ML-KEM encapsulation -> (cons ct ss) or nil on expected key rejection (pinned fd, 60s timeout).
+(def- ossl-kem-encaps ((ossl (pair str i64)) (td str) (lvl i64) (ek str) (m (? str)) (tag str)) -> (? (pair str str)) (!fs !ffi !actors)
+  (let* ((pub (sh/path-join td (cat "ep_" tag ".der")))
+         (ct-f (sh/path-join td (cat "ect_" tag)))
+         (ss-f (sh/path-join td (cat "ess_" tag)))
+         (_w (write-file pub (mlkem-spki lvl ek)))
+         (base (list "pkeyutl" "-encap" "-inkey" pub "-keyform" "DER" "-pubin" "-out" ct-f "-secret" ss-f))
+         (args (if (null m) base (append base (list "-pkeyopt" (cat "hexikme:" (u/hex-encode m))))))
+         (r (o/ossl-exec-exe-timeout ossl args "" nil 60000)))
+    (if (fx= (at r 0) 0)
+      (cons (read-file ct-f) (read-file ss-f))
+      (progn (guard-ossl-infra! (at r 0) (at r 2) (cat "ossl-kem-encaps " tag)) nil))))
+
+;; OpenSSL ML-KEM decapsulation -> ss or nil on rejection (pinned fd, 60s timeout).
+(def- ossl-kem-decaps ((ossl (pair str i64)) (td str) (key str) (keyform str) (ct str) (tag str)) -> (? str) (!fs !ffi !actors)
+  (let* ((ct-f (sh/path-join td (cat "dct_" tag)))
+         (ss-f (sh/path-join td (cat "dss_" tag)))
+         (_w (write-file ct-f ct))
+         (r (o/ossl-exec-exe-timeout ossl (list "pkeyutl" "-decap" "-inkey" key "-keyform" keyform "-in" ct-f "-out" ss-f) "" nil 60000)))
+    (if (fx= (at r 0) 0)
+      (read-file ss-f)
+      (progn (guard-ossl-infra! (at r 0) (at r 2) (cat "ossl-kem-decaps " tag)) nil))))
+
+;; Run 3 random-bit FO implicit rejection checks for one ML-KEM trial.
+(def- kem-tamper-loop ((ossl (pair str i64)) (td str) (bin str) (pem str) (lvl i64) (adk str) (oct str) (oss str)
+                       (t-i i64) (r u/Rng) (tag str)) -> u/Rng (!fs !ffi !exec !actors)
+  (if (fx>= t-i 3)
+    r
+    (let* ((p1 (u/rng-flip-bit r oct)) (bad (car p1))
+           (orej (ossl-kem-decaps ossl td pem "PEM" bad (cat tag "_t" (str t-i))))
+           (arej (rpc bin (cat "dec" (str lvl) " " (u/hex-encode adk) " " (u/hex-encode bad))))
+           (ok (and (not (null orej)) (equal arej (u/hex-encode (if (null orej) "" orej))) (not (equal orej oss)))))
+      (u/check! ok (cat tag " implicit rejection tamper " (str t-i)))
+      (kem-tamper-loop ossl td bin pem lvl adk oct oss (fx+ t-i 1) (cdr p1) tag))))
+
+;; One ML-KEM cross-implementation trial (12 checks) + OpenSSL-keygen trial (1 check) = 13 checks.
+(def- mlkem-trial ((ossl (pair str i64)) (td str) (bin str) (lvl i64) (i i64) (r u/Rng)) -> (pair i64 u/Rng) (!fs !ffi !exec !actors)
+  (let* ((tag (cat "MLKEM" (str lvl) "_" (str i)))
+         (p1 (u/rng-bytes r 64)) (seed (car p1))
+         (p2 (u/rng-bytes (cdr p1) 32)) (m (car p2))
+         (okg (ossl-kem-keygen ossl td lvl seed tag)) (pem (at okg 0)) (oek (at okg 1)) (odk (at okg 2))
+         (akg (u/split-char (rpc bin (cat "kg" (str lvl) " " (u/hex-encode seed))) " "))
+         (aek (u/hex-decode (car akg))) (adk (u/hex-decode (cadr akg)))
+         (_1 (u/check! (equal aek oek) (cat tag " keygen ek")))
+         (_2 (u/check! (equal adk odk) (cat tag " keygen dk")))
+         (oenc (ossl-kem-encaps ossl td lvl aek m tag))
+         (aenc (u/split-char (rpc bin (cat "enc" (str lvl) " " (u/hex-encode aek) " " (u/hex-encode m))) " "))
+         (_3 (u/check! (and (not (null oenc)) (fx= (len aenc) 2)) (cat tag " encaps")))
+         (oct (if (null oenc) "" (car oenc))) (oss (if (null oenc) "" (cdr oenc)))
+         (_4 (u/check! (equal (u/hex-decode (car aenc)) oct) (cat tag " encaps ct")))
+         (_5 (u/check! (equal (u/hex-decode (cadr aenc)) oss) (cat tag " encaps ss")))
+         (_6 (u/check! (equal (rpc bin (cat "dec" (str lvl) " " (u/hex-encode adk) " " (u/hex-encode oct))) (u/hex-encode oss))
+                       (cat tag " alien decaps")))
+         (_7 (u/check! (equal (rpc bin (cat "decseed" (str lvl) " " (u/hex-encode seed) " " (u/hex-encode oct))) (u/hex-encode oss))
+                       (cat tag " alien seed decaps")))
+         (dk-f (sh/path-join td (cat "dk_" tag ".der")))
+         (_wd (write-file dk-f (mlkem-pkcs8-exp lvl adk)))
+         (_8 (u/check! (equal (ossl-kem-decaps ossl td dk-f "DER" oct (cat tag "_exp")) oss)
+                       (cat tag " openssl decaps with alien expanded dk")))
+         (r1 (kem-tamper-loop ossl td bin pem lvl adk oct oss 0 (cdr p2) tag))
+         (np (u/noncanonical-ek r1 aek (kem-k lvl))) (nek (car np))
+         (_9 (u/check! (s/starts-with (rpc bin (cat "enc" (str lvl) " " (u/hex-encode nek) " " (u/hex-encode m))) "ERR:")
+                       (cat tag " alien rejects ek >= q")))
+         (_10 (u/check! (null (ossl-kem-encaps ossl td lvl nek m (cat tag "_bad"))) (cat tag " openssl rejects ek >= q")))
+         ;; OpenSSL random keygen -> Alien encaps -> OpenSSL decaps
+         (okg2 (ossl-kem-keygen ossl td lvl nil (cat tag "_rnd")))
+         (p3 (u/rng-bytes (cdr np) 32)) (m2 (car p3))
+         (aenc2 (u/split-char (rpc bin (cat "enc" (str lvl) " " (u/hex-encode (at okg2 1)) " " (u/hex-encode m2))) " "))
+         (_11 (u/check! (fx= (len aenc2) 2) (cat tag " ossl-keygen alien encaps")))
+         (oss2 (ossl-kem-decaps ossl td (at okg2 0) "PEM" (u/hex-decode (car aenc2)) (cat tag "_rnd")))
+         (_12 (u/check! (and (not (null oss2)) (equal (u/hex-encode (if (null oss2) "" oss2)) (cadr aenc2)))
+                        (cat tag " ossl-keygen decaps"))))
+    (cons 13 (cdr p3))))
+
+;; Run n trials for one ML-KEM level.
+(def- mlkem-level-loop ((ossl (pair str i64)) (td str) (bin str) (lvl i64) (i i64) (n i64) (r u/Rng) (acc i64)) -> (pair i64 u/Rng) (!fs !ffi !exec !actors)
+  (if (fx>= i n)
+    (cons acc r)
+    (let ((res (mlkem-trial ossl td bin lvl i r)))
+      (mlkem-level-loop ossl td bin lvl (fx+ i 1) n (cdr res) (fx+ acc (car res))))))
+
+;; Run ML-KEM-512/768/1024 differential checks.
+(def- diff-mlkem ((ossl (pair str i64)) (td str) (bin str) (trials i64) (r u/Rng)) -> (pair i64 u/Rng) (!io !fs !ffi !exec !actors)
+  (print (cat "[INFO] " (s/trim (o/ossl-must-exec-exe ossl (list "version") "" "openssl version"))))
+  (let* ((p1 (mlkem-level-loop ossl td bin 512 0 trials r 0))
+         (p2 (mlkem-level-loop ossl td bin 768 0 trials (cdr p1) (car p1)))
+         (p3 (mlkem-level-loop ossl td bin 1024 0 trials (cdr p2) (car p2))))
+    (print (cat "[INFO] ML-KEM: " (str trials) " trials per parameter set"))
+    p3))
+
+;; One X25519MLKEM768 hybrid KEM + SSH mlkem768x25519-sha256 trial (11 checks).
+(def- hybrid-trial ((ossl (pair str i64)) (td str) (bin str) (i i64) (r u/Rng)) -> (pair i64 u/Rng) (!fs !ffi !exec !actors !try)
+  (let* ((tag (cat "HYB_" (str i)))
+         (p1 (u/rng-bytes r 64)) (seed (car p1))
+         (p2 (u/rng-bytes (cdr p1) 32)) (csk (car p2))
+         (p3 (u/rng-bytes (cdr p2) 32)) (ssk (car p3))
+         (p4 (u/rng-bytes (cdr p3) 32)) (m (car p4))
+         (share (u/hex-decode (rpc bin (cat "hyb-client " (u/hex-encode seed) " " (u/hex-encode csk)))))
+         (okg (ossl-kem-keygen ossl td 768 seed tag)) (oek (at okg 1))
+         (_1 (u/check! (equal share (cat oek (o/ossl-x25519-pub csk))) (cat tag " client share")))
+         ;; OpenSSL server encapsulates to Alien client
+         (enc (o/ossl-hy-encaps share))
+         (_2 (u/check! (and (not (null enc)) (fx= (len (car enc)) 1120) (fx= (len (cdr enc)) 64)
+                            (equal (rpc bin (cat "hyb-decaps " (u/hex-encode seed) " " (u/hex-encode csk) " " (u/hex-encode (car enc))))
+                                   (u/hex-encode (cdr enc))))
+                       (cat tag " openssl server -> alien client")))
+         ;; OpenSSL client key -> Alien server -> OpenSSL client decaps (free EVP_PKEY even on throw)
+         (hkp (o/ossl-hy-keygen)) (hpk (car hkp)) (oshare (cdr hkp))
+         (tr (xa-try (lambda ()
+                       (let* ((asrv (u/split-char (rpc bin (cat "hyb-server " (u/hex-encode oshare) " " (u/hex-encode m) " " (u/hex-encode ssk))) " "))
+                              (osec (if (fx= (len asrv) 2) (o/ossl-hy-decaps hpk (u/hex-decode (car asrv))) nil)))
+                         (u/check! (and (not (null osec)) (equal (u/hex-encode (if (null osec) "" osec)) (cadr asrv)))
+                                   (cat tag " alien server -> openssl client"))))))
+         (_hf (o/ossl-pkey-free hpk))
+         (_3 (if (eq (at tr 0) 'ok) t (error (at tr 1))))
+         ;; Non-canonical share rejected by both
+         (np (u/noncanonical-ek (cdr p4) (sub share 0 1184) 3))
+         (bad (cat (car np) (sub share 1184 1216)))
+         (_4 (u/check! (null (o/ossl-hy-encaps bad)) (cat tag " openssl rejects non-canonical share")))
+         (_5 (u/check! (s/starts-with (rpc bin (cat "hyb-server " (u/hex-encode bad) " " (u/hex-encode m) " " (u/hex-encode ssk))) "ERR:")
+                       (cat tag " alien rejects non-canonical share")))
+         ;; Component parity: ML-KEM encaps + X25519 derive
+         (srv (u/split-char (rpc bin (cat "hyb-server " (u/hex-encode share) " " (u/hex-encode m) " " (u/hex-encode ssk))) " "))
+         (oenc (ossl-kem-encaps ossl td 768 oek m (cat tag "_comp")))
+         (xss (o/ossl-x25519 ssk (sub share 1184 1216)))
+         (_cx (u/check! (and (not (null oenc)) (not (null xss))) (cat tag " component oracle")))
+         (want-share (cat (if (null oenc) "" (car oenc)) (o/ossl-x25519-pub ssk)))
+         (want-ss (cat (if (null oenc) "" (cdr oenc)) (if (null xss) "" xss)))
+         (_6 (u/check! (and (fx= (len srv) 2) (equal (car srv) (u/hex-encode want-share))) (cat tag " server share")))
+         (_7 (u/check! (and (fx= (len srv) 2) (equal (cadr srv) (u/hex-encode want-ss))) (cat tag " server secret")))
+         (_8 (u/check! (equal (rpc bin (cat "hyb-decaps " (u/hex-encode seed) " " (u/hex-encode csk) " " (u/hex-encode want-share)))
+                              (u/hex-encode want-ss)) (cat tag " client secret")))
+         ;; SSH mlkem768x25519-sha256: K = SHA-256(K_PQ || K_CL)
+         (want-k (u/hex-encode (o/ossl-digest "sha256" want-ss)))
+         (ssh (u/split-char (rpc bin (cat "ssh-server " (u/hex-encode share) " " (u/hex-encode m) " " (u/hex-encode ssk))) " "))
+         (_9 (u/check! (and (fx= (len ssh) 2) (equal (cadr ssh) want-k)) (cat tag " ssh K")))
+         (_10 (u/check! (equal (rpc bin (cat "ssh-decaps " (u/hex-encode seed) " " (u/hex-encode csk) " " (u/hex-encode want-share))) want-k)
+                        (cat tag " ssh client K")))
+         ;; Low-order all-zero X25519 rejected
+         (zshare (cat (sub share 0 1184) (u/bytes-fill 32 0)))
+         (_11 (u/check! (s/starts-with (rpc bin (cat "hyb-server " (u/hex-encode zshare) " " (u/hex-encode m) " " (u/hex-encode ssk))) "ERR:")
+                        (cat tag " rejects all-zero x25519"))))
+    (cons 11 (cdr np))))
+
+;; Run hybrid trials loop.
+(def- hybrid-loop ((ossl (pair str i64)) (td str) (bin str) (i i64) (n i64) (r u/Rng) (acc i64)) -> i64 (!fs !ffi !exec !actors !try)
+  (if (fx>= i n)
+    acc
+    (let ((res (hybrid-trial ossl td bin i r)))
+      (hybrid-loop ossl td bin (fx+ i 1) n (cdr res) (fx+ acc (car res))))))
+
+;; Parse standalone CLI flags (--trials N >= 1, --seed N, --no-bench, --require); rejects unknown/retired flags.
+(def- parse-args ((args (list str)) (trials i64) (seed i64) (no-bench bool) (req bool)) -> (tuple i64 i64 bool bool)
+  (cond
+    ((null args) (vec trials seed no-bench req))
+    ((and (equal (car args) "--trials") (not (null (cdr args))))
+     (let ((tval (u/parse-i64-dec (cadr args))))
+       (if (fx> tval 0)
+         (parse-args (cddr args) tval seed no-bench req)
+         (error "diff_pqc_openssl: --trials must be >= 1"))))
+    ((and (equal (car args) "--seed") (not (null (cdr args))))
+     (parse-args (cddr args) trials (u/parse-i64-dec (cadr args)) no-bench req))
+    ((equal (car args) "--no-bench")
+     (parse-args (cdr args) trials seed t req))
+    ((equal (car args) "--require")
+     (parse-args (cdr args) trials seed no-bench t))
+    (t (error (cat "diff_pqc_openssl: unknown argument: " (car args))))))
+
+;; Measure best of k runs (in ns) for one benchop RPC command; fails closed on ERR:* responses.
+(def- time-rpc-best ((bin str) (req str) (k i64) (best i64)) -> i64 (!io !fs-ro !ffi !exec !actors)
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (resp (rpc bin req))
+           (_ok (u/check! (not (s/starts-with resp "ERR:")) (cat "benchop failed for " req ": " resp)))
+           (dt (fx- (sys-time-ns) t0))
+           (nb (if (or (fx<= best 0) (fx< dt best)) dt best)))
+      (time-rpc-best bin req (fx- k 1) nb))))
+
+;; Extract the ML-KEM-768 summary line from `openssl speed -seconds 1 -kem-algorithms ML-KEM-768`, or "".
+(def- find-speed-line ((lns (list str))) -> str
+  (cond
+    ((null lns) "")
+    ((s/starts-with (s/trim (car lns)) "ML-KEM-768") (s/trim (car lns)))
+    (t (find-speed-line (cdr lns)))))
+
+;; Measure Alien ML-KEM-768 keygen/encaps/decaps ops/s via benchop alongside OpenSSL `speed` when available.
+(def- run-bench-info ((bin str) (ossl (? (pair str i64))) (has-kem bool)) -> nil (!io !fs-ro !ffi !exec !actors)
+  (let* ((ops (list "keygen" "encaps" "decaps"))
+         (_h (print "\nML-KEM-768 throughput (Alien -O2 pure via benchop vs OpenSSL speed):"))
+         (_a (bench-ops-loop bin ops)))
+    (if (and (not (null ossl)) has-kem)
+      (let* ((r (o/ossl-exec-exe-timeout ossl (list "speed" "-seconds" "1" "-kem-algorithms" "ML-KEM-768") "" nil 60000))
+             (ln (if (fx= (at r 0) 0) (find-speed-line (s/split-lines (at r 1))) "")))
+        (if (not (equal ln ""))
+          (print (cat "  openssl speed: " ln))
+          (print "  [INFO] openssl speed ML-KEM-768 unavailable")))
+      nil)
+    nil))
+
+;; Print Alien ops/s for each ML-KEM-768 operation using benchop <op> 0 baseline subtraction.
+(def- bench-ops-loop ((bin str) (ops (list str))) -> nil (!io !fs-ro !ffi !exec !actors)
+  (if (null ops)
+    nil
+    (let* ((op (car ops))
+           (base (time-rpc-best bin (cat "benchop " op " 0") 3 0))
+           (full (time-rpc-best bin (cat "benchop " op " 200") 3 0))
+           (net (let ((d (fx- full base))) (if (fx> d 1) d 1)))
+           (ops-s (fx/ (fx* 200 1000000000) net)))
+      (print (cat "  alien " op ": " (str ops-s) " ops/s"))
+      (bench-ops-loop bin (cdr ops)))))
+
+;; Verify openssl CLI provider health and check ML-KEM-512/768/1024 support via pinned-fd probe.
+(def- probe-cli-mlkem ((ossl (? (pair str i64)))) -> bool (!ffi !actors)
+  (if (null ossl)
+    nil
+    (o/ossl-exe-has-kems ossl (list "ML-KEM-512" "ML-KEM-768" "ML-KEM-1024") "diff_pqc_openssl")))
+
+;; Entry point: verify SHA-3/SHAKE (via libcrypto) + ML-KEM-512/768/1024 + X25519MLKEM768 (when OpenSSL 3.5+ available).
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((cfg (parse-args (cdr (sys-argv)) 12 20261206 nil nil))
+         (trials (at cfg 0))
+         (seed (at cfg 1))
+         (no-bench (at cfg 2))
+         (req (at cfg 3))
+         (root (sh/cwd))
+         (alien (sh/path-join root "build/alien"))
+         (ossl (o/ossl-open-openssl)))
+    (if (not (sh/exec-p alien))
+      (progn
+        (o/ossl-close-exe ossl)
+        (if req
+          (progn (print "[FAIL] diff_pqc_openssl: --require set and build/alien not found") 1)
+          (progn (print "[SKIP] all: build/alien not found") 0)))
+      (sh/with-temp-dir "alien_pqc"
+        (lambda (td)
+          (let* ((t0 (sys-time-ns))
+                 (bin (sh/path-join td "pqc_rpc"))
+                 (_c (u/must-exec (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                        "--file" "tests/crypto/pqc_mlkem_test.aln" "--bin" bin) "" "compile pqc_mlkem_test"))
+                 (p1 (diff-sha3 bin (u/rng-new seed)))
+                 (has-cli-kem (probe-cli-mlkem ossl))
+                 (has-hyb (and has-cli-kem (o/ossl-has-pkey-alg "X25519MLKEM768")))
+                 (p2 (if (and has-cli-kem (not (null ossl)))
+                       (diff-mlkem ossl td bin trials (cdr p1))
+                       (if req
+                         (error "diff_pqc_openssl: --require set and openssl CLI lacks ML-KEM-512/768/1024")
+                         (progn
+                           (print "[SKIP] ML-KEM OpenSSL checks: openssl CLI with ML-KEM-512/768/1024 not found (requires OpenSSL 3.5+)")
+                           (cons 0 (cdr p1))))))
+                 (hy-n (if (fx> (fxshr trials 1) 0) (fxshr trials 1) 1))
+                 (c3 (if (and has-hyb (not (null ossl)))
+                       (let ((h (hybrid-loop ossl td bin 0 hy-n (cdr p2) (fx+ (car p1) (car p2)))))
+                         (print (cat "[INFO] X25519MLKEM768 / mlkem768x25519-sha256: " (str hy-n) " trials"))
+                         h)
+                       (if req
+                         (error "diff_pqc_openssl: --require set and OpenSSL lacks X25519MLKEM768")
+                         (progn
+                           (print "[SKIP] X25519MLKEM768 OpenSSL checks: OpenSSL provider/CLI lacks X25519MLKEM768 (requires OpenSSL 3.5+)")
+                           (fx+ (car p1) (car p2))))))
+                 (skips (fx+ (if has-cli-kem 0 1) (if has-hyb 0 1)))
+                 (_bn (if no-bench nil (run-bench-info bin ossl has-cli-kem)))
+                 (_clo (o/ossl-close-exe ossl))
+                 (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+            (print (cat "\n" (str c3) " checks, 0 mismatches, " (str skips) " skips (" (str dt-ms) " ms)"))
+            (print "PQC_DIFF_OK")
+            0))))))

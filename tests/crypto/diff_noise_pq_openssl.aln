@@ -1,0 +1,323 @@
+;;; tests/crypto/diff_noise_pq_openssl.aln -- Pure-Alien OpenSSL 3.5.9 differential oracle for lib/noise_pq.aln.
+;;; Build & run: build/alien -O2 --lib-dir lib --file tests/crypto/diff_noise_pq_openssl.aln --link-exe /tmp/diff_noise_pq --link-lib crypto && /tmp/diff_noise_pq
+
+(import diff_util :as u)
+(import ossl_ffi :as o)
+(import sh :as sh)
+(import str :as s)
+
+;; Independent Noise CipherState backed by live OpenSSL libcrypto EVP AEAD.
+(struct Cs (cipher str) (key (? str)) (n int))
+
+;; Independent Noise SymmetricState backed by live OpenSSL libcrypto SHA-256 / BLAKE2b + HMAC.
+(struct Ss (cipher str) (hname str) (hlen i64) (h str) (ck str) (cs Cs))
+
+;; Cached OpenSSL ML-KEM keypair: (ek, priv-pem, pub-der).
+(struct KemKey (ek str) (priv-pem str) (pub-der str))
+
+;; One PQ Noise trial's inputs (all 14 byte buffers).
+(struct TrialIn (prol str) (si str) (sr str) (sr-pq str) (ei str) (er str) (pqe str)
+                (skem-c str) (ekem-c str) (p0 str) (p1 str) (p2 str) (tp-i str) (tp-r str))
+
+;; Format 12-byte Noise nonce (big-endian for AESGCM, little-endian for ChaChaPoly).
+(def- cs-nonce ((cipher str) (n int)) -> str
+  (cat (u/bytes-fill 4 0) (if (equal cipher "AESGCM") (u/u64-be-bytes n) (u/u64-le-bytes n))))
+
+;; Encrypt with OpenSSL EVP AEAD for CipherState, advancing nonce n by 1.
+(def- cs-enc ((cs Cs) (ad str) (pt str)) -> (pair str Cs) (!ffi !actors)
+  (let ((k (cs-key cs)))
+    (if (null k)
+      (cons pt cs)
+      (let* ((alg (if (equal (cs-cipher cs) "AESGCM") "aes-256-gcm" "chacha20-poly1305"))
+             (ct (o/ossl-aead-seal alg k (cs-nonce (cs-cipher cs) (cs-n cs)) ad pt))
+             (_ (u/check! (not (null ct)) "Noise oracle AEAD seal failed")))
+        (cons (if (null ct) "" ct) (make-cs (cs-cipher cs) k (+ (cs-n cs) 1)))))))
+
+;; Rekey CipherState per Noise rev 34 (nonce 2^64 - 1, 32 zero bytes).
+(def- cs-rekey ((cs Cs)) -> Cs (!ffi !actors)
+  (let* ((k (cs-key cs))
+         (alg (if (equal (cs-cipher cs) "AESGCM") "aes-256-gcm" "chacha20-poly1305"))
+         (ct (o/ossl-aead-seal alg (if (null k) "" k) (cs-nonce (cs-cipher cs) 18446744073709551615) "" (u/bytes-fill 32 0)))
+         (_ (u/check! (not (null ct)) "Noise oracle rekey failed")))
+    (make-cs (cs-cipher cs) (sub (if (null ct) "" ct) 0 32) (cs-n cs))))
+
+;; Hash under SHA256 or BLAKE2b via OpenSSL libcrypto.
+(def- ss-hash ((hname str) (data str)) -> str (!ffi !actors)
+  (o/ossl-digest (if (equal hname "BLAKE2b") "blake2b512" "sha256") data))
+
+;; HMAC under SHA256 or BLAKE2b via OpenSSL libcrypto.
+(def- ss-hmac ((hname str) (key str) (data str)) -> str (!ffi !actors)
+  (o/ossl-hmac (if (equal hname "BLAKE2b") "BLAKE2B512" "SHA256") key data))
+
+;; Noise HKDF-2 producing (cons o1 o2).
+(def- ss-hkdf2 ((hname str) (ck str) (ikm str)) -> (pair str str) (!ffi !actors)
+  (let* ((tk (ss-hmac hname ck ikm))
+         (o1 (ss-hmac hname tk (u/bytes-fill 1 1)))
+         (o2 (ss-hmac hname tk (cat o1 (u/bytes-fill 1 2)))))
+    (cons o1 o2)))
+
+;; Initialize SymmetricState for protocol name, cipher, and hash.
+(def- ss-init ((proto str) (cip str) (hname str)) -> Ss (!ffi !actors)
+  (let* ((hlen (if (equal hname "BLAKE2b") 64 32))
+         (h (if (fx<= (len proto) hlen) (cat proto (u/bytes-fill (fx- hlen (len proto)) 0)) (ss-hash hname proto))))
+    (make-ss cip hname hlen h h (make-cs cip nil 0))))
+
+;; MixHash(data).
+(def- ss-mix-hash ((st Ss) (data str)) -> Ss (!ffi !actors)
+  (make-ss (ss-cipher st) (ss-hname st) (ss-hlen st) (ss-hash (ss-hname st) (cat (ss-h st) data)) (ss-ck st) (ss-cs st)))
+
+;; MixKey(ikm).
+(def- ss-mix-key ((st Ss) (ikm str)) -> Ss (!ffi !actors)
+  (let ((hk (ss-hkdf2 (ss-hname st) (ss-ck st) ikm)))
+    (make-ss (ss-cipher st) (ss-hname st) (ss-hlen st) (ss-h st) (car hk) (make-cs (ss-cipher st) (sub (cdr hk) 0 32) 0))))
+
+;; EncryptAndHash(pt), returning (cons ct next-ss).
+(def- ss-enc-hash ((st Ss) (pt str)) -> (pair str Ss) (!ffi !actors)
+  (let* ((p (cs-enc (ss-cs st) (ss-h st) pt))
+         (st1 (make-ss (ss-cipher st) (ss-hname st) (ss-hlen st) (ss-h st) (ss-ck st) (cdr p))))
+    (cons (car p) (ss-mix-hash st1 (car p)))))
+
+;; Split() -> (cons cs-i2r cs-r2i).
+(def- ss-split ((st Ss)) -> (pair Cs Cs) (!ffi !actors)
+  (let ((hk (ss-hkdf2 (ss-hname st) (ss-ck st) "")))
+    (cons (make-cs (ss-cipher st) (sub (car hk) 0 32) 0)
+          (make-cs (ss-cipher st) (sub (cdr hk) 0 32) 0))))
+
+;; OpenSSL CLI ML-KEM-{512,768,1024} keygen from 64-byte hexseed with caching map (pinned fd).
+(def- mlkem-keygen ((ossl (pair str i64)) (lvl i64) (seed str) (td str) (cache (map str KemKey))) -> (pair KemKey (map str KemKey)) (!fs !ffi !actors)
+  (let ((ckey (cat (str lvl) ":" (u/hex-encode seed))))
+    (if (has cache ckey)
+      (cons (get cache ckey) cache)
+      (let* ((tag (sub (u/hex-encode (o/ossl-digest "sha256" seed)) 0 12))
+             (priv (sh/path-join td (cat "priv_" (str lvl) "_" tag ".pem")))
+             (pub (sh/path-join td (cat "pub_" (str lvl) "_" tag ".der")))
+             (_g (o/ossl-must-exec-exe ossl (list "genpkey" "-algorithm" (cat "ML-KEM-" (str lvl))
+                                                  "-pkeyopt" (cat "hexseed:" (u/hex-encode seed)) "-out" priv) "" "mlkem genpkey"))
+             (_p (o/ossl-must-exec-exe ossl (list "pkey" "-in" priv "-pubout" "-outform" "DER" "-out" pub) "" "mlkem pubout"))
+             (der (read-file pub))
+             (eklen (cond ((fx= lvl 512) 800) ((fx= lvl 768) 1184) (t 1568)))
+             (kk (make-kemkey (sub der (fx- (len der) eklen) (len der)) priv pub)))
+        (cons kk (put cache ckey kk))))))
+
+;; OpenSSL CLI deterministic ML-KEM encaps via hexikme + decaps verification, with caching map (pinned fd).
+(def- mlkem-encaps ((ossl (pair str i64)) (lvl i64) (kk KemKey) (coin str) (td str)
+                    (cache (map str (pair str str)))) -> (pair (pair str str) (map str (pair str str))) (!fs !ffi !actors)
+  (let ((ckey (cat (str lvl) ":" (kemkey-pub-der kk) ":" (u/hex-encode coin))))
+    (if (has cache ckey)
+      (cons (get cache ckey) cache)
+      (let* ((tag (sub (u/hex-encode (o/ossl-digest "sha256" (cat (kemkey-pub-der kk) coin))) 0 12))
+             (ct-f (sh/path-join td (cat "ct_" (str lvl) "_" tag ".bin")))
+             (ss-f (sh/path-join td (cat "ss_" (str lvl) "_" tag ".bin")))
+             (ds-f (sh/path-join td (cat "ds_" (str lvl) "_" tag ".bin")))
+             (_e (o/ossl-must-exec-exe ossl (list "pkeyutl" "-encap" "-pubin" "-inkey" (kemkey-pub-der kk) "-keyform" "DER"
+                                                  "-pkeyopt" (cat "hexikme:" (u/hex-encode coin)) "-out" ct-f "-secret" ss-f) "" "mlkem encap"))
+             (_d (o/ossl-must-exec-exe ossl (list "pkeyutl" "-decap" "-inkey" (kemkey-priv-pem kk) "-in" ct-f "-out" ds-f) "" "mlkem decap"))
+             (ct (read-file ct-f))
+             (ss (read-file ss-f))
+             (ds (read-file ds-f))
+             (_ok (u/check! (equal ds ss) "OpenSSL ML-KEM decap != encap"))
+             (res (cons ct ss)))
+        (cons res (put cache ckey res))))))
+
+;; Safe X25519 helper asserting non-nil OpenSSL derive result.
+(def- dh ((priv str) (pub str)) -> str (!ffi !actors)
+  (let ((ss (o/ossl-x25519 priv pub)))
+    (if (null ss) (error "OpenSSL X25519 derive failed") ss)))
+
+;; Run full OpenSSL-backed reference Noise PQ schedule for one suite + trial, returning 8 hex fields + updated caches.
+(def- run-oracle ((ossl (pair str i64)) (proto str) (pat str) (lvl i64) (cip str) (hsh str) (ti TrialIn) (td str)
+                  (kcache (map str KemKey)) (ecache (map str (pair str str))))
+                 -> (tuple (list str) (map str KemKey) (map str (pair str str))) (!fs !ffi !actors)
+  (let* ((si-pub (o/ossl-x25519-pub (trialin-si ti)))
+         (sr-pub (o/ossl-x25519-pub (trialin-sr ti)))
+         (ei-pub (o/ossl-x25519-pub (trialin-ei ti)))
+         (er-pub (o/ossl-x25519-pub (trialin-er ti)))
+         (rk1 (mlkem-keygen ossl lvl (trialin-sr-pq ti) td kcache)) (sr-k (car rk1)) (kc1 (cdr rk1))
+         (rk2 (mlkem-keygen ossl lvl (trialin-pqe ti) td kc1)) (pqe-k (car rk2)) (kc2 (cdr rk2))
+         (s0 (ss-mix-hash (ss-init proto cip hsh) (trialin-prol ti)))
+         (s1 (if (or (equal pat "IK") (equal pat "NK"))
+               (ss-mix-hash (ss-mix-hash s0 sr-pub) (kemkey-ek sr-k))
+               s0)))
+    (if (equal pat "XX")
+      (let* ((s2 (ss-mix-hash s1 ei-pub))
+             (epqe (ss-enc-hash s2 (kemkey-ek pqe-k)))
+             (ep0 (ss-enc-hash (cdr epqe) (trialin-p0 ti)))
+             (m0 (cat ei-pub (car epqe) (car ep0)))
+             (s3 (ss-mix-key (ss-mix-hash (cdr ep0) er-pub) (dh (trialin-er ti) ei-pub)))
+             (re (mlkem-encaps ossl lvl pqe-k (trialin-ekem-c ti) td ecache)) (ce (car re)) (ec1 (cdr re))
+             (eek (ss-enc-hash s3 (car ce)))
+             (s4 (ss-mix-key (cdr eek) (cdr ce)))
+             (ers (ss-enc-hash s4 sr-pub))
+             (s5 (ss-mix-key (cdr ers) (dh (trialin-sr ti) ei-pub)))
+             (ep1 (ss-enc-hash s5 (trialin-p1 ti)))
+             (m1 (cat er-pub (car eek) (car ers) (car ep1)))
+             (eis (ss-enc-hash (cdr ep1) si-pub))
+             (s6 (ss-mix-key (cdr eis) (dh (trialin-si ti) er-pub)))
+             (ep2 (ss-enc-hash s6 (trialin-p2 ti)))
+             (m2 (cat (car eis) (car ep2))))
+        (finish-oracle m0 m1 m2 (cdr ep2) ti kc2 ec1))
+      (let* ((s2 (ss-mix-key (ss-mix-hash s1 ei-pub) (dh (trialin-ei ti) sr-pub)))
+             (rs (mlkem-encaps ossl lvl sr-k (trialin-skem-c ti) td ecache)) (cs-p (car rs)) (ec1 (cdr rs))
+             (esk (ss-enc-hash s2 (car cs-p)))
+             (s3 (ss-mix-key (cdr esk) (cdr cs-p)))
+             (epqe (ss-enc-hash s3 (kemkey-ek pqe-k)))
+             (ik-p (if (equal pat "IK")
+                     (let* ((eis (ss-enc-hash (cdr epqe) si-pub))
+                            (s4 (ss-mix-key (cdr eis) (dh (trialin-si ti) sr-pub))))
+                       (cons (car eis) s4))
+                     (cons "" (cdr epqe))))
+             (ep0 (ss-enc-hash (cdr ik-p) (trialin-p0 ti)))
+             (m0 (cat ei-pub (car esk) (car epqe) (car ik-p) (car ep0)))
+             (s5 (ss-mix-key (ss-mix-hash (cdr ep0) er-pub) (dh (trialin-er ti) ei-pub)))
+             (s6 (if (equal pat "IK") (ss-mix-key s5 (dh (trialin-er ti) si-pub)) s5))
+             (re (mlkem-encaps ossl lvl pqe-k (trialin-ekem-c ti) td ec1)) (ce (car re)) (ec2 (cdr re))
+             (eek (ss-enc-hash s6 (car ce)))
+             (s7 (ss-mix-key (cdr eek) (cdr ce)))
+             (ep1 (ss-enc-hash s7 (trialin-p1 ti)))
+             (m1 (cat er-pub (car eek) (car ep1))))
+        (finish-oracle m0 m1 "" (cdr ep1) ti kc2 ec2)))))
+
+;; Complete transport + bidirectional rekey phase of the Noise PQ oracle.
+(def- finish-oracle ((m0 str) (m1 str) (m2 str) (st Ss) (ti TrialIn)
+                     (kc (map str KemKey)) (ec (map str (pair str str))))
+                    -> (tuple (list str) (map str KemKey) (map str (pair str str))) (!ffi !actors)
+  (let* ((sp (ss-split st))
+         (p1 (cs-enc (car sp) "" (trialin-tp-i ti)))
+         (p2 (cs-enc (cdr sp) "" (trialin-tp-r ti)))
+         (p3 (cs-enc (cs-rekey (cdr p1)) "" (trialin-tp-i ti)))
+         (p4 (cs-enc (cs-rekey (cdr p2)) "" (trialin-tp-r ti))))
+    (vec (list (u/hex-encode m0) (u/hex-encode m1) (u/hex-encode m2) (u/hex-encode (ss-h st))
+               (u/hex-encode (car p1)) (u/hex-encode (car p2)) (u/hex-encode (car p3)) (u/hex-encode (car p4)))
+         kc ec)))
+
+;; Compare 8 hex fields of Alien RPC reply against OpenSSL oracle.
+(def- cmp-fields ((t-idx i64) (name str) (flds (list str)) (got (list str)) (want (list str)) (acc i64)) -> i64
+  (if (null flds)
+    acc
+    (progn
+      (u/check! (equal (car got) (car want))
+                (cat "MISMATCH trial=" (str t-idx) " " name " " (car flds) ": got=" (car got) " want=" (car want)))
+      (cmp-fields t-idx name (cdr flds) (cdr got) (cdr want) (fx+ acc 1)))))
+
+;; Build the 3 trials (1 deterministic KAT + 2 seeded random).
+(def- build-trials () -> (list TrialIn)
+  (let* ((t0 (make-trialin "alien-pq-noise-v1"
+               (u/det-bytes 32 11 13) (u/det-bytes 32 22 13) (u/det-bytes 64 33 17)
+               (u/det-bytes 32 44 19) (u/det-bytes 32 55 23) (u/det-bytes 64 66 29)
+               (u/det-bytes 32 77 31) (u/det-bytes 32 88 37)
+               "hello-pq-0" "reply-pq-1" "final-pq-2"
+               "transport-initiator-to-responder" "transport-responder-to-initiator"))
+         (r (u/rng-new 20261218))
+         (a1 (u/rng-bytes r 32)) (a2 (u/rng-bytes (cdr a1) 32)) (a3 (u/rng-bytes (cdr a2) 64))
+         (a4 (u/rng-bytes (cdr a3) 32)) (a5 (u/rng-bytes (cdr a4) 32)) (a6 (u/rng-bytes (cdr a5) 64))
+         (a7 (u/rng-bytes (cdr a6) 32)) (a8 (u/rng-bytes (cdr a7) 32)) (a9 (u/rng-bytes (cdr a8) 17))
+         (t1 (make-trialin "" (car a1) (car a2) (car a3) (car a4) (car a5) (car a6) (car a7) (car a8)
+               "" "" "" "" (car a9)))
+         (b0 (u/rng-bytes (cdr a9) 97))
+         (b1 (u/rng-bytes (cdr b0) 32)) (b2 (u/rng-bytes (cdr b1) 32)) (b3 (u/rng-bytes (cdr b2) 64))
+         (b4 (u/rng-bytes (cdr b3) 32)) (b5 (u/rng-bytes (cdr b4) 32)) (b6 (u/rng-bytes (cdr b5) 64))
+         (b7 (u/rng-bytes (cdr b6) 32)) (b8 (u/rng-bytes (cdr b7) 32))
+         (b9 (u/rng-bytes (cdr b8) 257)) (b10 (u/rng-bytes (cdr b9) 63)) (b11 (u/rng-bytes (cdr b10) 129))
+         (b12 (u/rng-bytes (cdr b11) 513)) (b13 (u/rng-bytes (cdr b12) 384))
+         (t2 (make-trialin (car b0) (car b1) (car b2) (car b3) (car b4) (car b5) (car b6) (car b7) (car b8)
+               (car b9) (car b10) (car b11) (car b12) (car b13))))
+    (list t0 t1 t2)))
+
+;; Concatenate hex-decoded strings in xs for KAT digest reporting.
+(def- cat-hex-list ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (cat-hex-list (cdr xs) (strbuf-push-str! sb (u/hex-decode (car xs))))))
+
+;; Build all 36 (pat, lvl, cip, hsh) suite tuples.
+(def- all-suites () -> (list (tuple str i64 str str))
+  (let* ((pats (list "XX" "IK" "NK"))
+         (lvls (list 512 768 1024))
+         (cips (list "AESGCM" "ChaChaPoly"))
+         (hshs (list "SHA256" "BLAKE2b")))
+    (build-suites-p pats lvls cips hshs nil)))
+
+;; Nested tail-free builder over patterns.
+(def- build-suites-p ((ps (list str)) (ls (list i64)) (cs (list str)) (hs (list str))
+                      (acc (list (tuple str i64 str str)))) -> (list (tuple str i64 str str))
+  (if (null ps) (reverse acc) (build-suites-p (cdr ps) ls cs hs (build-suites-l (car ps) ls cs hs acc))))
+
+;; Builder over ML-KEM levels.
+(def- build-suites-l ((p str) (ls (list i64)) (cs (list str)) (hs (list str))
+                      (acc (list (tuple str i64 str str)))) -> (list (tuple str i64 str str))
+  (if (null ls) acc (build-suites-l p (cdr ls) cs hs (build-suites-c p (car ls) cs hs acc))))
+
+;; Builder over ciphers.
+(def- build-suites-c ((p str) (l i64) (cs (list str)) (hs (list str))
+                      (acc (list (tuple str i64 str str)))) -> (list (tuple str i64 str str))
+  (if (null cs) acc (build-suites-c p l (cdr cs) hs (build-suites-h p l (car cs) hs acc))))
+
+;; Builder over hash functions.
+(def- build-suites-h ((p str) (l i64) (c str) (hs (list str))
+                      (acc (list (tuple str i64 str str)))) -> (list (tuple str i64 str str))
+  (if (null hs) acc (build-suites-h p l c (cdr hs) (cons (vec p l c (car hs)) acc))))
+
+;; Run all 36 suites for one trial, updating caches and check count.
+(def- run-trial-suites ((ossl (pair str i64)) (bin str) (td str) (t-idx i64) (ti TrialIn)
+                        (suites (list (tuple str i64 str str)))
+                        (kc (map str KemKey)) (ec (map str (pair str str))) (acc i64))
+                       -> (tuple i64 (map str KemKey) (map str (pair str str))) (!io !fs !ffi !exec !actors)
+  (if (null suites)
+    (vec acc kc ec)
+    (let* ((su (car suites)) (pat (at su 0)) (lvl (at su 1)) (cip (at su 2)) (hsh (at su 3))
+           (name (cat "Noise_" pat "_25519+MLKEM" (str lvl) "_" cip "_" hsh))
+           (or-res (run-oracle ossl name pat lvl cip hsh ti td kc ec))
+           (want (at or-res 0)) (kc1 (at or-res 1)) (ec1 (at or-res 2))
+           (req (u/join-sep (list name pat (str lvl) (u/hex-encode (trialin-prol ti))
+                                  (u/hex-encode (trialin-si ti)) (u/hex-encode (trialin-sr ti)) (u/hex-encode (trialin-sr-pq ti))
+                                  (u/hex-encode (trialin-ei ti)) (u/hex-encode (trialin-er ti)) (u/hex-encode (trialin-pqe ti))
+                                  (u/hex-encode (trialin-skem-c ti)) (u/hex-encode (trialin-ekem-c ti))
+                                  (u/hex-encode (trialin-p0 ti)) (u/hex-encode (trialin-p1 ti)) (u/hex-encode (trialin-p2 ti))
+                                  (u/hex-encode (trialin-tp-i ti)) (u/hex-encode (trialin-tp-r ti))) "|"))
+           (raw (u/must-exec (list bin "--call" "rpc" "--args" (cat "(" (u/quote-alien-str req) ")")) "" name))
+           (got (u/split-char (u/strip-alien-quotes raw) "|"))
+           (_ (u/check! (fx= (len got) 8) (cat name ": bad rpc reply len")))
+           (c (cmp-fields t-idx name (list "m0" "m1" "m2" "h" "ct_i2r" "ct_r2i" "ct_i2r_rk" "ct_r2i_rk") got want 0))
+           (_k (if (and (fx= t-idx 0) (equal cip "AESGCM") (equal hsh "SHA256"))
+                 (print (cat "[KAT] " pat "-" (str lvl) ": " (u/hex-encode (o/ossl-digest "sha256" (cat-hex-list want (strbuf-new 2048))))))
+                 nil)))
+      (run-trial-suites ossl bin td t-idx ti (cdr suites) kc1 ec1 (fx+ acc c)))))
+
+;; Run all trials across all 36 suites.
+(def- run-trials ((ossl (pair str i64)) (bin str) (td str) (idx i64) (ts (list TrialIn))
+                  (suites (list (tuple str i64 str str)))
+                  (kc (map str KemKey)) (ec (map str (pair str str))) (acc i64)) -> i64 (!io !fs !ffi !exec !actors)
+  (if (null ts)
+    acc
+    (let ((res (run-trial-suites ossl bin td idx (car ts) suites kc ec acc)))
+      (run-trials ossl bin td (fx+ idx 1) (cdr ts) suites (at res 1) (at res 2) (at res 0)))))
+
+;; Verify openssl CLI provider health and check ML-KEM-512 support via pinned-fd probe.
+(def- probe-mlkem-512 ((ossl (pair str i64))) -> bool (!ffi !actors)
+  (o/ossl-exe-has-kems ossl (list "ML-KEM-512") "diff_noise_pq_openssl"))
+
+;; Entry point: verify 864 PQ Noise checks across 36 suites x 3 trials against OpenSSL 3.5+.
+(def xa-cli-main () -> i64 (!io !fs !ffi !exec !actors !try)
+  (let* ((_noargs (if (null (cdr (sys-argv))) t (error (cat "diff_noise_pq_openssl: unknown argument: " (cadr (sys-argv))))))
+         (root (sh/cwd))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "tests/crypto/noise_pq_test.aln"))
+         (ossl (o/ossl-open-openssl)))
+    (cond
+      ((not (sh/exec-p alien)) (o/ossl-close-exe ossl) (print (cat "[SKIP] diff_noise_pq_openssl: " alien " not found")) 0)
+      ((null ossl) (print "[SKIP] diff_noise_pq_openssl: openssl CLI not found") 0)
+      ((not (probe-mlkem-512 ossl))
+       (o/ossl-close-exe ossl)
+       (print "[SKIP] diff_noise_pq_openssl: openssl lacks ML-KEM-512 (requires OpenSSL 3.5+)")
+       0)
+      (t
+       (sh/with-temp-dir "diff_noise_pq"
+         (lambda (td)
+           (let* ((bin (sh/path-join td "noise_pq_bin"))
+                  (_c (u/must-exec (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                                         "--file" src "--bin" bin) "" "compile noise_pq_test"))
+                  (_v (print (cat "[INFO] " (s/trim (o/ossl-must-exec-exe ossl (list "version") "" "openssl version")))))
+                  (trials (build-trials))
+                  (checks (run-trials ossl bin td 0 trials (all-suites) (make-map) (make-map) 0)))
+             (o/ossl-close-exe ossl)
+             (print (cat "\n" (str checks) " checks across 36 suites x " (str (len trials)) " trials, 0 mismatches, 0 skips"))
+             (print "NOISE_PQ_DIFF_OK")
+             0)))))))
