@@ -80,7 +80,7 @@ Every level is demonstrated live in progressive, layered files under [`examples/
   - **Storage & Isolation:** `AM-CAP-STORAGE` + `SyncCursor` / `SyncOutbox`
 - **Native Desktop:**
   - **Entry Point in `examples/alienpic/mvc/`:** `desktop_app.aln`
-  - **View Layer:** `defui-view` -> `browser.paint` / C11 `ext/touch/desktop/`
+  - **View Layer:** `defui-view` -> `browser.paint` / pure Alien `touch.desktop_host` (`lib/touch/desktop_host.aln`)
   - **Storage & Isolation:** Single `DiskDb` (`mvc.desktop`, sync table `65500`)
 - **AlienOS:**
   - **Entry Point in `examples/alienpic/mvc/`:** `alienos_app.aln`
