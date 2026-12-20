@@ -1,4 +1,4 @@
-;;; tools/ir_verify/xa_irv_tests_validators.aln -- Native H2 Validator Test Suite
+;;; tests/ir_verify/xa_irv_tests_validators.aln -- Native H2 Validator Test Suite
 ;;;   - 36/36 atomic H2-A `check-alloc` mutants (AM1..AM22) with positive partners & forged witnesses
 ;;;   - 24/24 atomic H2-B `check-reshape` mutants (RM1..RM20b) with positive partners & forged witnesses
 ;;;   - Big-O scaling smoke sweeps (wide M_slots, wide edges, 30-deep doubling chain, 120-block CFG)
