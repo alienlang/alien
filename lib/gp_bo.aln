@@ -72,14 +72,14 @@
       (if (finite? d) (math/log d)
         (f64+ 0.6931471805599453 (math/log (f64- (f64* 0.5 mu) (f64* 0.5 best)))))))
 
-  ;; Compile-time 128-entry table of exact IEEE-754 powers 2^0, 2^-1, ..., 2^-127.
+  ;; Compile-time 64-entry table of exact IEEE-754 powers 2^0, 2^-1, ..., 2^-63 (covers |z| <= 8 where log-pdf >= -33).
   (defmacro bo-pow2-neg-tab ()
     (let ((gen (lambda (self k acc)
-                 (if (= k 128) (bytes-concat (reverse acc))
+                 (if (= k 64) (bytes-concat (reverse acc))
                    (self self (+ k 1) (cons (bytes-u64 (* (- 1023 k) 4503599627370496)) acc))))))
       (gen gen 0 nil)))
 
-  ;; Fast inline exp(x) for x in [-80, 0] (used for Gaussian PDF in the central region |z| <= 8, branch-free rounding).
+  ;; Fast inline exp(x) for x in [-40, 0] (used for Gaussian PDF in the central region |z| <= 8, branch-free rounding).
   (def- exp-pdf ((x f64)) -> f64
     (let* ((ks (f64+ (f64* x 2.4254852662802088e-285) 1.774578279250162e-271))
            (bi (f64->bits ks))
@@ -91,7 +91,7 @@
                 (f64* r (f64+ 0.041666666666666664 (f64* r 0.008333333333333333)))))))))
            (tv (bytes-f64-at (mt/exp64-tab) (fxshl (fxand ki 63) 3)))
            (e (fxshr ki 6)))
-      (f64* (f64* p tv) (bytes-f64-at (bo-pow2-neg-tab) (fxshl (fxand (fx- 0 e) 127) 3)))))
+      (f64* (f64* p tv) (bytes-f64-at (bo-pow2-neg-tab) (fxshl (fxand (fx- 0 e) 63) 3)))))
 
   ;; Evaluates log-ei-core(mu, sd, best), skipping Mills CF + log when mathematically guaranteed <= finite cur.
   ;; For x = -z > 3, R(x) < x/(x^2+1) implies ratio = sd*(1 - x*R(x)) < sd/(x^2+1). Three sound guards return cur:
@@ -189,9 +189,13 @@
       ((prime? p 2) (prime-bases (i32-vec-set out j p) d (fx+ j 1) (fx+ p 1)))
       (t (prime-bases out d j (fx+ p 1)))))
 
-  ;; Computes the radical inverse used for deterministic dispersed starting points (pf = (f64 p) hoisted).
-  (def- halton ((i i64) (p i64) (pf f64) (w f64) (acc f64)) -> f64
-    (if (fx= i 0) acc (halton (fx/ i p) p pf (f64/ w pf) (f64+ acc (f64* w (f64 (fxmod i p)))))))
+  ;; Fast base-2 radical inverse (zero hardware division).
+  (def- halton2 ((i i64) (w f64) (acc f64)) -> f64
+    (if (fx= i 0) acc (halton2 (fxshr i 1) (f64* w 0.5) (if (fx= (fxand i 1) 0) acc (f64+ acc w)))))
+
+  ;; Computes the radical inverse using pre-inverted invp = 1/p (zero inner divsd).
+  (def- halton ((i i64) (p i64) (invp f64) (w f64) (acc f64)) -> f64
+    (if (fx= i 0) acc (halton (fx/ i p) p invp (f64* w invp) (f64+ acc (f64* w (f64 (fxmod i p)))))))
 
   ;; Holds exact endpoints even when the rounded interval width loses the small bound.
   (def- box-value ((lo f64) (hi f64) (u f64)) -> f64
@@ -199,12 +203,18 @@
       (t (let ((q (f64+ lo (f64* u (f64- hi lo)))))
            (cond ((f64< q lo) lo) ((f64> q hi) hi) (t q))))))
 
-  ;; Maps the Halton point into its box, respecting both bounds (i32-vec bases keep (f64 p) inline cvtsi2sd).
+  ;; Maps the Halton point into its box at offset off of dst (zero throwaway allocations).
+  (def- start-point-at ((out !f64-vec) (off i64) (d i64) (bases i32-vec) (lo f64-vec) (hi f64-vec) (i i64) (j i64)) -> !f64-vec
+    (if (fx>= j d) out
+      (let* ((p (i32-vec-ref bases j))
+             (u (if (fx= p 2) (halton2 i 0.5 0.0)
+                  (let ((invp (f64/ 1.0 (f64 p)))) (halton i p invp invp 0.0))))
+             (v (box-value (f64-vec-ref lo j) (f64-vec-ref hi j) u)))
+        (start-point-at (f64-vec-set out (fx+ off j) v) off d bases lo hi i (fx+ j 1)))))
+
+  ;; Maps the Halton point into its box, respecting both bounds.
   (def- start-point ((out !f64-vec) (bases i32-vec) (lo f64-vec) (hi f64-vec) (i i64) (j i64)) -> f64-vec
-    (if (fx= j (f64-vec-len out)) out
-      (let* ((p (i32-vec-ref bases j)) (pf (f64 p)) (u (halton i p pf (f64/ 1.0 pf) 0.0))
-             (l (f64-vec-ref lo j)) (v (box-value l (f64-vec-ref hi j) u)))
-        (start-point (f64-vec-set out j v) bases lo hi i (fx+ j 1)))))
+    (let ((d (f64-vec-len out))) (start-point-at out 0 d bases lo hi i j)))
 
   ;; Single-exit #505-BCE 2D exact-repeat scan (eliminates inner bounds checks on data[2*j] and data[2*j+1]).
   (def- repeated-2d-scan ((hit i64) (x0 f64) (x1 f64) (data f64-vec) (j i64) (n i64)) -> bool
@@ -250,15 +260,32 @@
   (def- slice-pt ((dst !f64-vec) (src f64-vec) (off i64) (j i64) (d i64)) -> f64-vec
     (if (fx>= j d) dst (slice-pt (f64-vec-set dst j (f64-vec-ref src (fx+ off j))) src off (fx+ j 1) d)))
 
-  ;; Collects non-repeated Halton starting points in [i..end) into one flat batch matrix.
+  ;; Collects non-repeated Halton starting points in [i..end) directly into flat batch matrix buf (zero per-point allocs).
   (def- gather-starts ((buf !f64-vec) (s GpSearch) (i i64) (end i64) (d i64) (cnt i64)) -> (values f64-vec i64)
     (if (fx>= i end) (values buf cnt)
-      (let* ((lo (gpsearch-lo s))
-             (x (start-point (f64-vec-make d 0.0) (gpsearch-bases s) lo (gpsearch-hi s) i 0))
-             (data (gp/gpmodel-x (gpsearch-model s))))
-        (if (repeated? x data 0 (f64-vec-len data) d)
-          (gather-starts buf s (fx+ i 1) end d cnt)
-          (gather-starts (copy-pt buf x 0 d (fx* cnt d)) s (fx+ i 1) end d (fx+ cnt 1))))))
+      (let* ((lo (gpsearch-lo s)) (hi (gpsearch-hi s)) (data (gp/gpmodel-x (gpsearch-model s))) (dl (f64-vec-len data)))
+        (if (fx= d 2)
+          (let* ((x0 (box-value (f64-vec-ref lo 0) (f64-vec-ref hi 0) (halton2 i 0.5 0.0)))
+                 (x1 (box-value (f64-vec-ref lo 1) (f64-vec-ref hi 1) (halton i 3 0.3333333333333333 0.3333333333333333 0.0))))
+            (if (repeated-2d? x0 x1 data 0 dl)
+              (gather-starts buf s (fx+ i 1) end d cnt)
+              (let ((off (fxshl cnt 1)))
+                (gather-starts (f64-vec-set (f64-vec-set buf off x0) (fx+ off 1) x1) s (fx+ i 1) end d (fx+ cnt 1)))))
+          (let* ((off (fx* cnt d))
+                 ((b1 !f64-vec) (start-point-at buf off d (gpsearch-bases s) lo hi i 0))
+                 (rep (repeated-at? b1 off data 0 dl d)))
+            (gather-starts b1 s (fx+ i 1) end d (if rep cnt (fx+ cnt 1))))))))
+
+  ;; Scans previous observations against point stored at buf[off..off+d) without allocating a slice.
+  (def- same-row-at? ((buf &f64-vec) (off i64) (data f64-vec) (base i64) (j i64) (d i64)) -> bool
+    (or (fx>= j d)
+        (and (f64= (f64-vec-ref buf (fx+ off j)) (f64-vec-ref data (fx+ base j)))
+             (same-row-at? buf off data base (fx+ j 1) d))))
+
+  ;; Scans previous observations against point stored at buf[off..off+d).
+  (def- repeated-at? ((buf &f64-vec) (off i64) (data f64-vec) (i i64) (end i64) (d i64)) -> bool
+    (and (fx< i end)
+         (or (same-row-at? buf off data i 0 d) (repeated-at? buf off data (fx+ i d) end d))))
 
   ;; Picks the highest Log-EI candidate from a batched gp-predict result (strictly breaking ties by earliest index).
   (def- pick-batch ((s GpSearch) (pts f64-vec) (mu f64-vec) (var f64-vec) (d i64) (r i64) (cnt i64)
@@ -433,53 +460,38 @@
 
   ;; Scores all starts [start..end) across all groups in one batch gp-predict call, then refines each group's best seed.
   (def- refine-groups ((s GpSearch) (pts f64-vec) (mu f64-vec) (vr f64-vec) (d i64)
-                       (off i64) (cnt i64) (width i64) (sweeps i64) (best GpCandidate)
-                       (in-arena? bool)) -> GpCandidate
+                       (off i64) (cnt i64) (width i64) (sweeps i64) (best GpCandidate)) -> GpCandidate
     (if (fx>= off cnt) best
       (let* ((j (fx+ off width)) (stop (if (fx< j cnt) j cnt))
-             (n (f64-vec-len (gp/gpmodel-y (gpsearch-model s))))
              (seed (pick-batch s pts mu vr d off stop (make-gpcandidate (gpsearch-lo s) (negative-infinity))))
-             (p (if (and (not in-arena?) (fx<= n 64))
-                  (with-arena (refine s seed 0.125 sweeps))
-                  (refine s seed 0.125 sweeps))))
+             (p (refine s seed 0.125 sweeps)))
         (refine-groups s pts mu vr d stop cnt width sweeps
-          (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best) in-arena?))))
+          (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best)))))
 
   ;; Retains the best from up to four independently seeded, bounded local searches.
-  (def- groups ((s GpSearch) (i i64) (end i64) (width i64) (sweeps i64) (best GpCandidate)
-                (in-arena? bool)) -> GpCandidate
+  (def- groups ((s GpSearch) (i i64) (end i64) (width i64) (sweeps i64) (best GpCandidate)) -> GpCandidate
     (if (fx>= i end) best
       (let* ((j (fx+ i width)) (stop (if (fx< j end) j end))
-             (n (f64-vec-len (gp/gpmodel-y (gpsearch-model s))))
              (seed (make-gpcandidate (gpsearch-lo s) (negative-infinity)))
-             (p (if (and (not in-arena?) (fx<= n 64))
-                  (with-arena (refine s (screen s i stop seed) 0.125 sweeps))
-                  (refine s (screen s i stop seed) 0.125 sweeps))))
-        (groups s stop end width sweeps (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best) in-arena?))))
-
-  ;; Inner acquisition search body, eligible for arena scratch rewind when batch buffers stay young under GC64K.
-  (def- suggest-body ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
-                      (opt GpBoOptions) (bases i32-vec) (n i64) (d i64) (starts i64) (in-arena? bool)) -> (r/Result f64-vec str)
-    (let* ((i (fx+ 1 (fx* 17 n))) (width (fx/ (fx+ starts 3) 4)) (sweeps (narrow (gpbooptions-sweeps opt)))
-           (s (make-gpsearch lim model lo hi best bases))
-           (init (make-gpcandidate lo (negative-infinity)))
-           (p (bind ((raw f64-vec) (cnt i64)) (gather-starts (f64-vec-make (fx* starts d) 0.0) s i (fx+ i starts) d 0)
-                (if (fx= cnt starts)
-                  (match (gp/gp-predict lim model cnt raw nil)
-                    ((r/Err _) (groups s i (fx+ i starts) width sweeps init in-arena?))
-                    ((r/Ok pr) (refine-groups s raw (gp/gpprediction-mean pr) (gp/gpprediction-variance pr)
-                                 d 0 cnt width sweeps init in-arena?)))
-                  (groups s i (fx+ i starts) width sweeps init in-arena?)))))
-      (if (k/gp-finite? (gpcandidate-score p)) (r/Ok (gpcandidate-x p)) (r/Err "gp: no usable acquisition candidate"))))
+             (p (refine s (screen s i stop seed) 0.125 sweeps)))
+        (groups s stop end width sweeps (if (f64> (gpcandidate-score p) (gpcandidate-score best)) p best)))))
 
   ;; Runs an acquisition search with prevalidated dimensions, bounds and incumbent.
   ;; Batches all starting points across the four groups into one gp-predict call when no repeats are skipped.
   (def- suggest ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
                    (opt GpBoOptions) (bases i32-vec)) -> (r/Result f64-vec str)
-    (let ((n (f64-vec-len (gp/gpmodel-y model))) (d (f64-vec-len lo)) (starts (narrow (gpbooptions-starts opt))))
-      (if (fx<= (fx* starts (fx+ d n)) 2048)
-        (with-arena (suggest-body lim model lo hi best opt bases n d starts t))
-        (suggest-body lim model lo hi best opt bases n d starts nil))))
+    (let* ((n (f64-vec-len (gp/gpmodel-y model))) (d (f64-vec-len lo)) (starts (narrow (gpbooptions-starts opt)))
+           (i (fx+ 1 (fx* 17 n))) (width (fx/ (fx+ starts 3) 4)) (sweeps (narrow (gpbooptions-sweeps opt)))
+           (s (make-gpsearch lim model lo hi best bases))
+           (init (make-gpcandidate lo (negative-infinity)))
+           (p (bind ((raw f64-vec) (cnt i64)) (gather-starts (f64-vec-make (fx* starts d) 0.0) s i (fx+ i starts) d 0)
+                (if (fx= cnt starts)
+                  (match (gp/gp-predict lim model cnt raw nil)
+                    ((r/Err _) (groups s i (fx+ i starts) width sweeps init))
+                    ((r/Ok pr) (refine-groups s raw (gp/gpprediction-mean pr) (gp/gpprediction-variance pr)
+                                 d 0 cnt width sweeps init)))
+                  (groups s i (fx+ i starts) width sweeps init)))))
+      (if (k/gp-finite? (gpcandidate-score p)) (r/Ok (gpcandidate-x p)) (r/Err "gp: no usable acquisition candidate"))))
 
   ;; Returns one feasible Log-EI suggestion for a minimization problem (the ask half of ask-tell).
   (def gp-bo-suggest ((lim k/GpLimits) (model gp/GpModel) (lo f64-vec) (hi f64-vec) (best f64)
