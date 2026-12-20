@@ -15,7 +15,7 @@
           mcurowstate-rst-next mcurowstate-scan-done
           McuRowOut mcurowout-state mcurowout-planes
           consume-rst-blk!
-          scan-err-msg decode-baseline-scan decode-baseline-1comp-inplace
+          scan-err-msg huff-slow decode-baseline-scan decode-baseline-1comp-inplace
           decode-base-mcu-row!
           decode-prog-dc-flat decode-prog-ac-inplace decode-prog-ac-u8 decode-prog-ac-u8-scalar ac-u8-span-ok? assemble-prog-image)
 
@@ -151,7 +151,7 @@
     (if (fx< v (fxshl 1 (fx- k 1))) (fx+ v (fx+ (fxshl -1 k) 1)) v))
 
   ;; Canonical lengths 11..16 Huffman fallback over register bit buffer (bb, bc); returns (sym << 5) | len or -1.
-  (def- huff-slow ((tab i64-vec) (bb i64) (bc i64) (l i64)) -> i64
+  (def huff-slow ((tab i64-vec) (bb i64) (bc i64) (l i64)) -> i64
     (if (or (fx> l 16) (fx> l bc))
       -1
       (let* ((cd (fxand (fxshr bb (fx- bc l)) (fx- (fxshl 1 l) 1)))
@@ -269,6 +269,7 @@
   (def- emit-blk-i32 ((dst !i32-vec) (base4 i64) (stride4 i64) (st &i64-vec)) -> !i32-vec
     (cond
       ((fx< (i32-vec-len dst) 0) (emit-blk-i32 dst base4 stride4 st))
+      ((not (fx= (i64-vec-ref st 5) 0)) dst)
       ((fx= (i64-vec-ref st 12) 0)
        (idct/idct-dc-only-i32 dst base4 stride4 (i64-vec-ref st 16)))
       (t (idct/idct-full-8x8-i32-base! st dst base4 stride4))))
@@ -421,7 +422,8 @@
 
   ;; Decodes one baseline 8x8 block within byte limit end using hoisted BlkDec.
   (def- base-decode-blk-lim ((bd BlkDec) (end i64) (ci i64) (st !i64-vec)) -> !i64-vec
-    (let* ((data (blkdec-data bd))
+    (if (not (fx= (i64-vec-ref st 5) 0)) st
+      (let* ((data (blkdec-data bd))
            (dc-tab (blkdec-dc-tab bd))
            (ac-fast (blkdec-ac-fast bd))
            (qzz (blkdec-qzz bd))
@@ -451,11 +453,7 @@
                   (let ((l2 (fxand e2 31)))
                     (if (fx> l2 c1)
                       (save-bits-err st0 p1 b1 c1 m1 1)
-                      (base-dc-cat data end bd ac-fast qzz ci (fxshr e2 5) p1 b1 (fx- c1 l2) m1 st0)))))))))))
-
-  ;; Decodes one baseline 8x8 block using hoisted BlkDec's scan end.
-  (def- base-decode-blk ((bd BlkDec) (ci i64) (st !i64-vec)) -> !i64-vec
-    (base-decode-blk-lim bd (blkdec-end bd) ci st))
+                      (base-dc-cat data end bd ac-fast qzz ci (fxshr e2 5) p1 b1 (fx- c1 l2) m1 st0))))))))))))
 
   ;; Exported restart marker consumer for external shards sharing the 208-slot scan state st.
   (def consume-rst-blk! ((data str) (end i64) (rst-idx i64) (st !i64-vec)) -> !i64-vec
@@ -478,51 +476,36 @@
                            (rst-idx i64) (todo i64) (st !i64-vec)
                            (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
     (let* ((end (blkdec-end bd0))
-           (bx0 (fxshl mx 1))
-           (by0 (fxshl my 1))
-           (ybase0 (fx+ (fx* (fxshl by0 3) s0) (fxshl bx0 1)))
-           ((st1 !i64-vec) (base-decode-blk-lim bd0 end 0 st)))
-      (if (not (fx= (i64-vec-ref st1 5) 0))
-        (res/Err (scan-st-err (blkdec-data bd0) end st1))
-        (let* (((q0a !i32-vec) (emit-blk-i32 p0 ybase0 s0 st1))
-               ((st2 !i64-vec) (base-decode-blk-lim bd0 end 0 st1)))
-          (if (not (fx= (i64-vec-ref st2 5) 0))
-            (res/Err (scan-st-err (blkdec-data bd0) end st2))
-            (let* (((q0b !i32-vec) (emit-blk-i32 q0a (fx+ ybase0 2) s0 st2))
-                   ((st3 !i64-vec) (base-decode-blk-lim bd0 end 0 st2)))
-              (if (not (fx= (i64-vec-ref st3 5) 0))
-                (res/Err (scan-st-err (blkdec-data bd0) end st3))
-                (let* ((ybase1 (fx+ ybase0 (fxshl s0 3)))
-                       ((q0c !i32-vec) (emit-blk-i32 q0b ybase1 s0 st3))
-                       ((st4 !i64-vec) (base-decode-blk-lim bd0 end 0 st3)))
-                  (if (not (fx= (i64-vec-ref st4 5) 0))
-                    (res/Err (scan-st-err (blkdec-data bd0) end st4))
-                    (let* (((q0d !i32-vec) (emit-blk-i32 q0c (fx+ ybase1 2) s0 st4))
-                           ((st5 !i64-vec) (base-decode-blk-lim bd1 end 1 st4)))
-                      (if (not (fx= (i64-vec-ref st5 5) 0))
-                        (res/Err (scan-st-err (blkdec-data bd0) end st5))
-                        (let* ((cbbase (fx+ (fx* (fxshl my 3) s1) (fxshl mx 1)))
-                               ((q1 !i32-vec) (emit-blk-i32 p1 cbbase s1 st5))
-                               ((st6 !i64-vec) (base-decode-blk-lim bd2 end 2 st5)))
-                          (if (not (fx= (i64-vec-ref st6 5) 0))
-                            (res/Err (scan-st-err (blkdec-data bd0) end st6))
-                            (let* ((crbase (fx+ (fx* (fxshl my 3) s2) (fxshl mx 1)))
-                                   ((q2 !i32-vec) (emit-blk-i32 p2 crbase s2 st6))
-                                   (nmcu (fx+ mcu 1)))
-                              (if (fx>= nmcu tot-mcu)
-                                (res/Ok (make-basescanout (i64-vec-ref st6 0) (i64-vec-ref st6 3)
-                                                          (vec (freeze-i32 q0d) (freeze-i32 q1)
-                                                               (freeze-i32 q2) (freeze-i32 p3))))
-                                (let* ((nmx (if (fx< (fx+ mx 1) mc) (fx+ mx 1) 0))
-                                       (nmy (if (fx= nmx 0) (fx+ my 1) my)))
-                                  (if (and (fx> dri 0) (fx= todo 1))
-                                    (let (((st7 !i64-vec) (consume-rst-st (blkdec-data bd0) end rst-idx st6)))
-                                      (if (not (fx= (i64-vec-ref st7 5) 0))
-                                        (res/Err (scan-err-msg (i64-vec-ref st7 5)))
-                                        (base-mcu-420-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
-                                                           (fxand (fx+ rst-idx 1) 7) dri st7 q0d q1 q2 p3)))
-                                    (base-mcu-420-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
-                                                       rst-idx (if (fx> dri 0) (fx- todo 1) 0) st6 q0d q1 q2 p3))))))))))))))))))
+           (ybase0 (fx+ (fx* (fxshl my 4) s0) (fxshl mx 2)))
+           (ybase1 (fx+ ybase0 (fxshl s0 3)))
+           ((st1 !i64-vec) (base-decode-blk-lim bd0 end 0 st))
+           ((q0a !i32-vec) (emit-blk-i32 p0 ybase0 s0 st1))
+           ((st2 !i64-vec) (base-decode-blk-lim bd0 end 0 st1))
+           ((q0b !i32-vec) (emit-blk-i32 q0a (fx+ ybase0 2) s0 st2))
+           ((st3 !i64-vec) (base-decode-blk-lim bd0 end 0 st2))
+           ((q0c !i32-vec) (emit-blk-i32 q0b ybase1 s0 st3))
+           ((st4 !i64-vec) (base-decode-blk-lim bd0 end 0 st3))
+           ((q0d !i32-vec) (emit-blk-i32 q0c (fx+ ybase1 2) s0 st4))
+           ((st5 !i64-vec) (base-decode-blk-lim bd1 end 1 st4))
+           ((q1 !i32-vec) (emit-blk-i32 p1 (fx+ (fx* (fxshl my 3) s1) (fxshl mx 1)) s1 st5))
+           ((st6 !i64-vec) (base-decode-blk-lim bd2 end 2 st5))
+           ((q2 !i32-vec) (emit-blk-i32 p2 (fx+ (fx* (fxshl my 3) s2) (fxshl mx 1)) s2 st6)))
+      (if (not (fx= (i64-vec-ref st6 5) 0))
+        (res/Err (scan-st-err (blkdec-data bd0) end st6))
+        (let ((nmcu (fx+ mcu 1)))
+          (if (fx>= nmcu tot-mcu)
+            (res/Ok (make-basescanout (i64-vec-ref st6 0) (i64-vec-ref st6 3)
+                                      (vec (freeze-i32 q0d) (freeze-i32 q1) (freeze-i32 q2) (freeze-i32 p3))))
+            (let* ((nmx (if (fx< (fx+ mx 1) mc) (fx+ mx 1) 0))
+                   (nmy (if (fx= nmx 0) (fx+ my 1) my)))
+              (if (and (fx> dri 0) (fx= todo 1))
+                (let (((st7 !i64-vec) (consume-rst-st (blkdec-data bd0) end rst-idx st6)))
+                  (if (not (fx= (i64-vec-ref st7 5) 0))
+                    (res/Err (scan-err-msg (i64-vec-ref st7 5)))
+                    (base-mcu-420-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
+                                       (fxand (fx+ rst-idx 1) 7) dri st7 q0d q1 q2 p3)))
+                (base-mcu-420-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
+                                   rst-idx (if (fx> dri 0) (fx- todo 1) 0) st6 q0d q1 q2 p3))))))))
 
   ;; Specialized 4:4:4 baseline MCU loop (3 components, 1x1 sampling, hoisted BlkDecs, zero ScanCtx loads).
   (def- base-mcu-444-loop ((bd0 BlkDec) (bd1 BlkDec) (bd2 BlkDec)
@@ -530,36 +513,29 @@
                            (mx i64) (my i64) (mcu i64) (tot-mcu i64)
                            (rst-idx i64) (todo i64) (st !i64-vec)
                            (p0 !i32-vec) (p1 !i32-vec) (p2 !i32-vec) (p3 !i32-vec)) -> (res/Result BaseScanOut str)
-    (let* ((end (blkdec-end bd0))
-           (ry (fxshl my 3))
-           (bx2 (fxshl mx 1))
-           ((st1 !i64-vec) (base-decode-blk-lim bd0 end 0 st)))
-      (if (not (fx= (i64-vec-ref st1 5) 0))
-        (res/Err (scan-st-err (blkdec-data bd0) end st1))
-        (let* (((q0 !i32-vec) (emit-blk-i32 p0 (fx+ (fx* ry s0) bx2) s0 st1))
-               ((st2 !i64-vec) (base-decode-blk-lim bd1 end 1 st1)))
-          (if (not (fx= (i64-vec-ref st2 5) 0))
-            (res/Err (scan-st-err (blkdec-data bd0) end st2))
-            (let* (((q1 !i32-vec) (emit-blk-i32 p1 (fx+ (fx* ry s1) bx2) s1 st2))
-                   ((st3 !i64-vec) (base-decode-blk-lim bd2 end 2 st2)))
-              (if (not (fx= (i64-vec-ref st3 5) 0))
-                (res/Err (scan-st-err (blkdec-data bd0) end st3))
-                (let* (((q2 !i32-vec) (emit-blk-i32 p2 (fx+ (fx* ry s2) bx2) s2 st3))
-                       (nmcu (fx+ mcu 1)))
-                  (if (fx>= nmcu tot-mcu)
-                    (res/Ok (make-basescanout (i64-vec-ref st3 0) (i64-vec-ref st3 3)
-                                              (vec (freeze-i32 q0) (freeze-i32 q1)
-                                                   (freeze-i32 q2) (freeze-i32 p3))))
-                    (let* ((nmx (if (fx< (fx+ mx 1) mc) (fx+ mx 1) 0))
-                           (nmy (if (fx= nmx 0) (fx+ my 1) my)))
-                      (if (and (fx> dri 0) (fx= todo 1))
-                        (let (((st4 !i64-vec) (consume-rst-st (blkdec-data bd0) end rst-idx st3)))
-                          (if (not (fx= (i64-vec-ref st4 5) 0))
-                            (res/Err (scan-err-msg (i64-vec-ref st4 5)))
-                            (base-mcu-444-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
-                                               (fxand (fx+ rst-idx 1) 7) dri st4 q0 q1 q2 p3)))
-                        (base-mcu-444-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
-                                           rst-idx (if (fx> dri 0) (fx- todo 1) 0) st3 q0 q1 q2 p3))))))))))))
+    (let* ((end (blkdec-end bd0)) (ry (fxshl my 3)) (bx2 (fxshl mx 1))
+           ((st1 !i64-vec) (base-decode-blk-lim bd0 end 0 st))
+           ((q0 !i32-vec) (emit-blk-i32 p0 (fx+ (fx* ry s0) bx2) s0 st1))
+           ((st2 !i64-vec) (base-decode-blk-lim bd1 end 1 st1))
+           ((q1 !i32-vec) (emit-blk-i32 p1 (fx+ (fx* ry s1) bx2) s1 st2))
+           ((st3 !i64-vec) (base-decode-blk-lim bd2 end 2 st2))
+           ((q2 !i32-vec) (emit-blk-i32 p2 (fx+ (fx* ry s2) bx2) s2 st3)))
+      (if (not (fx= (i64-vec-ref st3 5) 0))
+        (res/Err (scan-st-err (blkdec-data bd0) end st3))
+        (let ((nmcu (fx+ mcu 1)))
+          (if (fx>= nmcu tot-mcu)
+            (res/Ok (make-basescanout (i64-vec-ref st3 0) (i64-vec-ref st3 3)
+                                      (vec (freeze-i32 q0) (freeze-i32 q1) (freeze-i32 q2) (freeze-i32 p3))))
+            (let* ((nmx (if (fx< (fx+ mx 1) mc) (fx+ mx 1) 0))
+                   (nmy (if (fx= nmx 0) (fx+ my 1) my)))
+              (if (and (fx> dri 0) (fx= todo 1))
+                (let (((st4 !i64-vec) (consume-rst-st (blkdec-data bd0) end rst-idx st3)))
+                  (if (not (fx= (i64-vec-ref st4 5) 0))
+                    (res/Err (scan-err-msg (i64-vec-ref st4 5)))
+                    (base-mcu-444-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
+                                       (fxand (fx+ rst-idx 1) 7) dri st4 q0 q1 q2 p3)))
+                (base-mcu-444-loop bd0 bd1 bd2 s0 s1 s2 mc dri nmx nmy nmcu tot-mcu
+                                   rst-idx (if (fx> dri 0) (fx- todo 1) 0) st3 q0 q1 q2 p3))))))))
 
   ;; True iff ctx is a standard 3-component interleaved baseline scan in component order (0, 1, 2) with luma sampling (h0, v0) and 1x1 chroma.
   (def- is-std-3comp? ((ctx ScanCtx) (h0 i64) (v0 i64)) -> bool
@@ -571,25 +547,19 @@
          (fx= (i64-vec-ref (scanctx-comp-h ctx) 1) 1) (fx= (i64-vec-ref (scanctx-comp-v ctx) 1) 1)
          (fx= (i64-vec-ref (scanctx-comp-h ctx) 2) 1) (fx= (i64-vec-ref (scanctx-comp-v ctx) 2) 1)))
 
-  ;; Builds one hoisted BlkDec for component index i in standard 3-component 4:2:0 / 4:4:4 baseline scans.
-  (def- mk-scan-bd ((ctx ScanCtx) (zz i64-vec) (i i64)) -> BlkDec
-    (mk-blkdec (scanctx-data ctx) (scanctx-end ctx)
-               (vec-ref (scanctx-dc-tabs ctx) (i64-vec-ref (scanctx-sc-td ctx) i))
-               (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) i))
-               (make-qzz (vec-ref (scanctx-qts ctx) (i64-vec-ref (scanctx-comp-qt ctx) i)) zz)))
+  ;; Builds one hoisted BlkDec for SOS component slot sj.
+  (def- mk-scan-bd ((ctx ScanCtx) (zz i64-vec) (sj i64)) -> BlkDec
+    (let ((ci (i64-vec-ref (scanctx-sc-idx ctx) sj)))
+      (mk-blkdec (scanctx-data ctx) (scanctx-end ctx)
+                 (vec-ref (scanctx-dc-tabs ctx) (i64-vec-ref (scanctx-sc-td ctx) sj))
+                 (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) sj))
+                 (make-qzz (vec-ref (scanctx-qts ctx) (i64-vec-ref (scanctx-comp-qt ctx) ci)) zz))))
 
   ;; Pre-builds one BlkDec per SOS component so the generic baseline MCU loop allocates zero per-MCU tables.
   (def- build-scan-bds ((ctx ScanCtx) (zz i64-vec) (sj i64) (acc (list BlkDec))) -> (vec BlkDec)
     (if (fx>= sj (scanctx-ns ctx))
       (apply vec (reverse acc))
-      (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) sj))
-             (td (i64-vec-ref (scanctx-sc-td ctx) sj))
-             (ta (i64-vec-ref (scanctx-sc-ta ctx) sj))
-             (bd (mk-blkdec (scanctx-data ctx) (scanctx-end ctx)
-                            (vec-ref (scanctx-dc-tabs ctx) td)
-                            (vec-ref (scanctx-ac-tabs ctx) ta)
-                            (make-qzz (vec-ref (scanctx-qts ctx) (i64-vec-ref (scanctx-comp-qt ctx) ci)) zz))))
-        (build-scan-bds ctx zz (fx+ sj 1) (cons bd acc)))))
+      (build-scan-bds ctx zz (fx+ sj 1) (cons (mk-scan-bd ctx zz sj) acc))))
 
   ;; Strictly self-tail-recursive generic MCU loop for baseline scans (O(1) stack under --wasm-no-tail-call).
   ;; Handles all baseline sampling factors (4:2:0, 4:4:4, 4:2:2, CMYK, general) with hoisted BlkDecs.
@@ -607,7 +577,8 @@
             ((fx>= bx hi)
              (base-mcu-comps ctx bds mx my mcu tot-mcu rst-idx todo sj 0 (fx+ by 1) st p0 p1 p2 p3))
             (t
-             (let (((s1 !i64-vec) (base-decode-blk (vec-ref bds sj) ci st)))
+             (let* ((bd (vec-ref bds sj))
+                    ((s1 !i64-vec) (base-decode-blk-lim bd (blkdec-end bd) ci st)))
                (if (not (fx= (i64-vec-ref s1 5) 0))
                  (res/Err (scan-st-err (scanctx-data ctx) (scanctx-end ctx) s1))
                  (let* ((stride4 (fxshl (i64-vec-ref (scanctx-comp-bw ctx) ci) 1))
@@ -694,7 +665,7 @@
   (def- base-1comp-loop ((bd BlkDec) (ci i64) (stride4 i64) (cbw i64) (dri i64)
                          (by-off i64) (bx i64) (by i64) (blk i64) (tot i64)
                          (rst-idx i64) (todo i64) (st !i64-vec) (p !i32-vec)) -> !i32-vec
-    (let (((s1 !i64-vec) (base-decode-blk bd ci st)))
+    (let (((s1 !i64-vec) (base-decode-blk-lim bd (blkdec-end bd) ci st)))
       (if (not (fx= (i64-vec-ref s1 5) 0))
         (i32-finish p (i64-vec-ref s1 0) (i64-vec-ref s1 3) (i64-vec-ref s1 5))
         (let* ((base4 (fx+ (fx* (fxshl (fx- by by-off) 3) stride4) (fxshl bx 1)))
@@ -1117,7 +1088,7 @@
            (idx (scanctx-sc-idx ctx)) (ta (scanctx-sc-ta ctx)))
       (and (fx>= so 0) (fx= (fxand so 3) 0) (fx<= (fxshr so 2) 134217720)
            (ac-u8-span-ok? pos end dn)
-           (fx= (scanctx-ns ctx) 1) (fx= (scanctx-dri ctx) 0)
+           (fx= (scanctx-ns ctx) 1) (fx>= (scanctx-dri ctx) 0)
            (fx>= (len idx) 1) (fx>= (len ta) 1)
            (fx>= ss 1) (fx<= se 63) (fx<= ss se)
            (fx>= ah 0) (fx<= ah 13) (fx>= al 0) (fx<= al 13)
@@ -1138,13 +1109,13 @@
       (if (fx< n 64) coef
         (u8-vec-set-u32 (u8-vec-set-u32 coef (fx- n 8) 0) (fx- n 4) 0))))
 
-  ;; Retains the existing native AC ABI for checked contexts and unbounded scan inputs.
+  ;; Dispatches validated progressive AC scans (DRI>=0) to the R5 flt=19 native decoder.
   (def- ac-u8-native! ((ctx ScanCtx) (pos i64) (coef !u8-vec)) -> !u8-vec
     (let* ((ci (i64-vec-ref (scanctx-sc-idx ctx) 0)) (cw (i64-vec-ref (scanctx-comp-cbw ctx) ci))
            (data (scanctx-data ctx)))
       (jcol/prog-ac-r5-scan data (len data) pos
         (vec-ref (scanctx-ac-tabs ctx) (i64-vec-ref (scanctx-sc-ta ctx) 0))
-        (scanctx-ss ctx) (scanctx-se ctx) (scanctx-ah ctx) (scanctx-al ctx)
+        (scanctx-ss ctx) (scanctx-se ctx) (scanctx-ah ctx) (scanctx-al ctx) (scanctx-dri ctx)
         (i64-vec-ref (scanctx-comp-bw ctx) ci) cw
         (fx* cw (i64-vec-ref (scanctx-comp-cbh ctx) ci)) (fx- (len coef) 64) coef)))
 
@@ -1169,7 +1140,7 @@
           (u8-vec-set-u32 v3 (fx+ so 60) 0)))))
 
   ;; Checks AC geometry; scale-8 uses bounded scalar decoding or a transactional native attempt with exact scalar retry.
-  ;; Footer status is 1 for success, 5 for bounded EOF, and 0 for invalid input; other scales retain the native path.
+  ;; Footer status is 1 for success, 5 for bounded EOF, 0 for guard/DRI-sync failure, and non-zero/negative on native scan errors.
   (def decode-prog-ac-u8 ((ctx ScanCtx) (pos i64) (coef !u8-vec) (bounded bool)) -> !u8-vec
     (cond ((not (ac-u8-valid? ctx pos coef)) (ac-u8-invalid! coef))
       ((and (not bounded) (fx= (scanctx-end ctx) (len (scanctx-data ctx)))) (ac-u8-native! ctx pos coef))
