@@ -1,0 +1,1669 @@
+;;; lib/ml/gpu_verify_v2.aln -- Pure-Alien GPU v2 static verifier for T1..T6 invariants & Oracle 2 PTX checks.
+;;;
+;;; 100% pure (--caps none). Implements live static verification for GIR v2 ISA forms, PAG-1a zero-.local
+;;; reg-arrays, computed CTA uniformity (caller uniform-p flags are checked, never trusted), warp-collective
+;;; convergence, no-shadowing scopes, exact typed memory access (element, index, and value types), proven
+;;; cp.async alignment and SMEM spans, T2_sm80 cp.async group draining with branch joins and widened loop
+;;; fixpoints, v1 slice/SMEM safety,
+;;; T3_core 4-subpartition occupancy & setmaxnreg bounds, T5 suffix-aware offline ptxas matrix / route gate /
+;;; L2 cache framing, T6 vector-clock non-aliasing / coordinate recycle / in-place-safe / physical-alias checks,
+;;; and Oracle 2 lowered-PTX validation (always including the full ml.ptx_parse parse).
+
+(module ml.gpu_verify_v2
+  (import ml.gpu_ir :as ir)
+  (import ml.ptx_verify_o2 :as o2)
+  (export verify-mma-form-p verify-cp-async-v2-p verify-redux-form-p verify-sm89-fp8-version-p
+          verify-no-local-reg-array-p verify-cp-async-seq-drain-p verify-kernel-v2 target-ptx-floor
+          static-reg-idx v2-static-smem-layout-bytes v2-required-extern-smem-bytes
+          smem-optin-ok-p subpartition-regs-per-warp subpartition-ctas-per-sm
+          verify-subpartition-occupancy-p ptxas-target-admits-code-p route-gate-admits-p
+          cache-record-valid-p cache-record-auth-valid-p vc-strict-happens-before-p arena-reuse-safe-p
+          lazy-proj-col verify-coord-recycle-p verify-coord-recycle-matrix-p verify-in-place-safe-kernel-p
+          phys-intervals-disjoint-p verify-phys-alias-p verify-phys-views-p verify-lowered-ptx-structure)
+
+  ;; Returns t iff x is a proper nil-terminated list.
+  (def- plist-p ((x any)) -> bool (cond ((null x) t) ((pairp x) (plist-p (cdr x))) (t nil)))
+  ;; Returns t iff x is an exact non-float integer.
+  (def- int-p ((x any)) -> bool (and (numberp x) (not (f64p x))))
+  ;; Returns t iff x is eq to some element of xs (symbol set membership).
+  (def- mem-sym-p ((x any) (xs (list any))) -> bool (cond ((null xs) nil) ((eq x (car xs)) t) (t (mem-sym-p x (cdr xs)))))
+  ;; Returns t iff every element of the proper list xs is a string.
+  (def- all-str-p ((xs any)) -> bool (cond ((null xs) t) ((and (pairp xs) (stringp (car xs))) (all-str-p (cdr xs))) (t nil)))
+  ;; Returns t iff e is a well-formed expression node (proper list headed by a symbol).
+  (def- node-p ((e any)) -> bool (and (pairp e) (symbolp (car e)) (plist-p e)))
+  ;; Returns the integer value of literal node e, or nil.
+  (def- lit-val ((e any)) -> any (if (and (plist-p e) (fx= (length e) 3) (eq (car e) 'e-lit) (int-p (nth 2 e))) (nth 2 e) nil))
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Largest signed 64-bit value: physical byte extents must stay at or below it.
+  (def- i64-max () -> any 9223372036854775807)
+  ;; Returns t iff ty is an integer type accepted for memory indexing.
+  (def- idx-ty-p ((ty any)) -> bool (mem-sym-p ty '(i32 u32 i64 u64)))
+  ;; Static result type of expression node e (its second slot), or nil when e is malformed.
+  (def- ety ((e any)) -> any (if (and (pairp e) (pairp (cdr e))) (car (cdr e)) nil))
+  ;; Adds every key of ks to set map m.
+  (def- keys-into ((ks (list any)) (m any)) -> any (if (null ks) m (keys-into (cdr ks) (put m (car ks) t))))
+  ;; Small-to-large union of two key-set maps: O(1) when identical, else O(min(|x|, |y|)) puts.
+  (def- set-union ((x any) (y any)) -> any
+    (cond ((eq x y) x) ((fx< (len x) (len y)) (keys-into (map-keys x) y)) (t (keys-into (map-keys y) x))))
+  ;; Collects keys from ks that are present in map other into accumulator map acc.
+  (def- set-inter-go ((ks (list any)) (other any) (acc any)) -> any
+    (if (null ks) acc (set-inter-go (cdr ks) other (if (has other (car ks)) (put acc (car ks) t) acc))))
+  ;; Small-to-large intersection of two key-set maps: costs O(min(|x|, |y|)) lookups.
+  (def- set-inter ((x any) (y any)) -> any
+    (cond ((or (fx= (len x) 0) (fx= (len y) 0)) (map))
+          ((fx< (len x) (len y)) (set-inter-go (map-keys x) y (map)))
+          (t (set-inter-go (map-keys y) x (map)))))
+  ;; Returns the value of key k in association list al, or nil.
+  (def- sym-assoc ((k any) (al (list any))) -> any (cond ((null al) nil) ((eq k (car (car al))) (cdr (car al))) (t (sym-assoc k (cdr al)))))
+  ;; Delegates target info lookup to ml.ptx_verify_o2 (single authoritative 11-target table).
+  (def- target-info ((target any)) -> any (o2/target-info target))
+  ;; Returns the minimum PTX ISA version code (x10) for target t, or 0 for an unrecognized target.
+  (def target-ptx-floor ((t sym)) -> i64
+    (let ((ti (target-info t))) (if (null ti) 0 (car ti))))
+  ;; Collects the expression-node elements of a node tail, skipping symbols, strings, and absent (nil) operands.
+  (def- sub-exprs ((xs any) (acc (list any))) -> (list any)
+    (cond ((not (pairp xs)) (reverse acc)) ((node-p (car xs)) (sub-exprs (cdr xs) (cons (car xs) acc))) (t (sub-exprs (cdr xs) acc))))
+  ;; Collects destination names of a node tail: direct strings and every string inside a string list.
+  (def- sub-dests ((xs any) (acc (list any))) -> (list any)
+    (cond ((not (pairp xs)) acc) ((stringp (car xs)) (sub-dests (cdr xs) (cons (car xs) acc)))
+          ((and (pairp (car xs)) (all-str-p (car xs))) (sub-dests (cdr xs) (append (car xs) acc))) (t (sub-dests (cdr xs) acc))))
+  ;; Returns immediate child expressions of a GIR v1/v2 expression node (required operand slots kept intact
+  ;; so nil fails closed; only e-cvt-fp8x2 slot 4 is optional).
+  (def- expr-kids ((e any)) -> (list any)
+    (let ((tag (car e)) (n (length e)))
+      (cond ((mem-sym-p tag '(e-lit e-var e-coord e-slice-len)) nil)
+            ((mem-sym-p tag '(e-unop e-cast e-load-global e-load-shared)) (if (fx>= n 4) (list (nth 3 e)) nil))
+            ((eq tag 'e-reg-array-get) (if (and (fx>= n 4) (node-p (nth 3 e))) (list (nth 3 e)) nil))
+            ((mem-sym-p tag '(e-binop e-atomic-add e-vote-sync e-redux-sync)) (if (fx>= n 5) (list (nth 3 e) (nth 4 e)) nil))
+            ((mem-sym-p tag '(e-fma e-select)) (if (fx>= n 5) (list (nth 2 e) (nth 3 e) (nth 4 e)) nil))
+            ((mem-sym-p tag '(e-shfl-down e-shfl-xor)) (if (fx>= n 4) (list (nth 2 e) (nth 3 e)) nil))
+            ((eq tag 'e-shfl-sync) (if (fx>= n 7) (list (nth 3 e) (nth 4 e) (nth 5 e) (nth 6 e)) nil))
+            ((eq tag 'e-cvt-fp8x2) (if (fx>= n 5) (if (null (nth 4 e)) (list (nth 3 e)) (list (nth 3 e) (nth 4 e))) nil))
+            ((mem-sym-p tag '(e-e2m1-decode4 e-e2m1-decode4-lane)) (if (fx>= n 3) (list (nth 2 e)) nil))
+            ((eq tag 'e-ld-mem) (if (fx>= n 6) (list (nth 5 e)) nil))
+            ((eq tag 'e-atom-mem) (if (fx>= n 8) (list (nth 6 e) (nth 7 e)) nil))
+            (t (sub-exprs (cdr (cdr e)) nil)))))
+
+  ;; --- T1: GIR v2 ISA & version matrix + PAG-1a zero-.local + T2_sm80 pipeline ---
+
+  ;; Validates an mma.sync / mma.sp.sync shape, operand/accumulator types, sparsity, and target (no sparse FP8).
+  (def verify-mma-form-p ((shape sym) (a-ty sym) (b-ty sym) (c-ty sym) (d-ty sym) (sparse-p bool) (target sym)) -> bool
+    (let* ((ti (target-info target)) (f32-acc (and (eq c-ty 'f32) (eq d-ty 'f32)))
+           (f16-bf (or (and (eq a-ty 'f16) (eq b-ty 'f16) (or f32-acc (and (eq c-ty 'f16) (eq d-ty 'f16))))
+                       (and (eq a-ty 'bf16) (eq b-ty 'bf16) f32-acc)))
+           (i8-ok (and (mem-sym-p a-ty '(s8 u8)) (mem-sym-p b-ty '(s8 u8)) (mem-sym-p c-ty '(s32 i32)) (eq c-ty d-ty)))
+           (fp8-ok (and (not (null ti)) (fx>= (nth 2 ti) 89) (mem-sym-p a-ty '(e4m3 e5m2)) (mem-sym-p b-ty '(e4m3 e5m2)) f32-acc)))
+      (cond ((null ti) nil)
+            (sparse-p (and (eq shape 'm16n8k32) (or f16-bf i8-ok)))
+            ((eq shape 'm16n8k16) f16-bf)
+            ((eq shape 'm16n8k8) (and (eq a-ty 'tf32) (eq b-ty 'tf32) f32-acc))
+            ((eq shape 'm16n8k32) (or i8-ok fp8-ok))
+            (t nil))))
+  ;; Validates cp.async cache operator and byte width (cg requires 16 B only; ca allows 4, 8, 16 B).
+  (def verify-cp-async-v2-p ((cache-op sym) (byte-width i64)) -> bool
+    (cond ((eq cache-op 'cg) (fx= byte-width 16))
+          ((eq cache-op 'ca) (or (fx= byte-width 4) (fx= byte-width 8) (fx= byte-width 16))) (t nil)))
+  ;; Validates redux.sync legal (op, type) pairs ({add,min,max} with {i32,s32,u32}; {and,or,xor} with b32).
+  (def verify-redux-form-p ((op sym) (ty sym)) -> bool
+    (cond ((mem-sym-p op '(add min max)) (mem-sym-p ty '(i32 s32 u32))) ((mem-sym-p op '(and or xor)) (eq ty 'b32)) (t nil)))
+  ;; Validates sm_89 PTX ISA floors exactly like Lean sm89Fp8VersionAdmits (78 base, 81 FP8 cvt, 84 FP8 MMA).
+  (def verify-sm89-fp8-version-p ((has-fp8-cvt bool) (has-fp8-mma bool) (max-ptx-isa i64)) -> bool
+    (fx>= max-ptx-isa (cond (has-fp8-mma 84) (has-fp8-cvt 81) (t 78))))
+  ;; Verifies exact cp.async commit-group drain: uncommitted == 0 and seq <= committed - wait-n.
+  (def verify-cp-async-seq-drain-p ((seq i64) (committed i64) (wait-n i64) (uncommitted i64)) -> bool
+    (and (fx>= seq 0) (fx>= committed 0) (fx>= wait-n 0) (fx= uncommitted 0) (fx<= seq (fx- committed wait-n))))
+  ;; Returns t iff memory scope and ordering symbols are legal for operation kind ('ld, 'st, 'fence, 'atom).
+  (def- mem-qual-ok-p ((kind sym) (sc any) (ord any)) -> bool
+    (and (mem-sym-p sc '(cta gpu sys))
+         (cond ((eq kind 'ld) (mem-sym-p ord '(relaxed acquire))) ((eq kind 'st) (mem-sym-p ord '(relaxed release)))
+               ((eq kind 'fence) (mem-sym-p ord '(acq-rel sc))) (t (mem-sym-p ord '(relaxed acquire release acq-rel))))))
+  ;; Keeps exact integer v only when it fits within integer GIR type ty without overflow; else nil.
+  (def- int-fit ((ty any) (v any)) -> any
+    (cond ((or (null v) (not (int-p v))) nil)
+          ((mem-sym-p ty '(i32 s32)) (if (and (>= v -2147483648) (<= v 2147483647)) v nil))
+          ((mem-sym-p ty '(u32 b32)) (if (and (>= v 0) (<= v 4294967295)) v nil))
+          ((eq ty 'i64) (if (and (>= v -9223372036854775808) (<= v 9223372036854775807)) v nil))
+          ((mem-sym-p ty '(u64 b64)) (if (and (>= v 0) (<= v 18446744073709551615)) v nil))
+          (t nil)))
+  ;; Decodes a canonical GIR integer literal (fixnum/BigInt or (lo . hi) 32-bit limb pair for 64-bit types)
+  ;; matching ptx_emit_sm80:to-u64-val; returns (ok . exact-int) or (bad . nil) for invalid/out-of-range values.
+  (def- decode-int-lit ((ty any) (raw any)) -> (pair sym any)
+    (cond
+      ((and (mem-sym-p ty '(i64 u64 b64)) (pairp raw))
+       (let ((lo (car raw)) (hi (cdr raw)))
+         (if (and (int-p lo) (int-p hi) (>= lo 0) (<= lo 4294967295) (>= hi 0) (<= hi 4294967295))
+           (let ((u (+ lo (* hi 4294967296))))
+             (cons 'ok (if (and (eq ty 'i64) (>= hi 2147483648)) (- u 18446744073709551616) u)))
+           (cons 'bad nil))))
+      (t (let ((v (int-fit ty raw))) (if (null v) (cons 'bad nil) (cons 'ok v))))))
+  ;; Decodes a static non-negative reg-array index from a raw fixnum or typed integer e-lit; returns -1 otherwise.
+  (def static-reg-idx ((x any)) -> i64
+    (cond
+      ((and (fixnump x) (fx>= x 0)) x)
+      ((and (plist-p x) (fx= (length x) 3) (eq (car x) 'e-lit) (mem-sym-p (nth 1 x) '(i32 u32 i64 u64)))
+       (let ((r (decode-int-lit (nth 1 x) (nth 2 x))))
+         (if (and (eq (car r) 'ok) (fixnump (cdr r)) (fx>= (cdr r) 0)) (cdr r) -1)))
+      (t -1)))
+  ;; Validates a static reg-array access (name, element type, and static index via static-reg-idx) against ra.
+  (def- rarray-acc-err ((ra any) (name any) (acc-ty any) (idx any) (who str)) -> any
+    (let ((info (if (stringp name) (get-or ra name nil) nil)) (ci (static-reg-idx idx)))
+      (cond ((not (stringp name)) (cat who ": reg-array name must be string"))
+            ((null info) (cat who ": undeclared reg-array " name))
+            ((not (eq acc-ty (car info))) (cat who ": reg-array element type mismatch on " name))
+            ((fx< ci 0) (cat "PAG-1a: dynamic or invalid reg-array index in " who " on " name))
+            ((fx>= ci (cdr info)) (cat who ": reg-array index out of bounds on " name))
+            (t nil))))
+
+  ;; --- Computed CTA uniformity ---
+
+  ;; Returns t iff SIMT coordinate w is identical for every thread of a CTA (block/grid ids and dims).
+  (def- coord-uniform-p ((w any)) -> bool
+    (mem-sym-p w '(bid-x bid-y bid-z bdim-x bdim-y bdim-z gdim-x gdim-y gdim-z ntid-x ntid-y ntid-z nctaid-x nctaid-y nctaid-z)))
+  ;; Returns t iff e depends only on literals, CTA/grid coordinates, and uniform variables via pure ops.
+  (def- expr-uniform-p ((e any) (uv any)) -> bool
+    (and (node-p e)
+         (cond ((mem-sym-p (car e) '(e-lit e-slice-len)) t) ((eq (car e) 'e-coord) (coord-uniform-p (nth 2 e)))
+               ((eq (car e) 'e-var) (eq (get-or uv (nth 2 e) nil) t))
+               ((mem-sym-p (car e) '(e-unop e-cast e-binop e-fma e-select e-cvt-fp8x2 e-e2m1-decode4 e-e2m1-decode4-lane))
+                (all-uniform-p (expr-kids e) uv))
+               (t nil))))
+  ;; Returns t iff every expression in es is CTA-uniform.
+  (def- all-uniform-p ((es (list any)) (uv any)) -> bool
+    (cond ((null es) t) ((expr-uniform-p (car es) uv) (all-uniform-p (cdr es) uv)) (t nil)))
+
+  ;; Immutable per-kernel context: target SM number, PTX ISA, target symbol, params, warp alignment,
+  ;; O(I)-precomputed per-loop fixpoint fuel ceiling, CTA block dims (bx, by, bz, warps), and remaining dyn SMEM budget.
+  (struct V2Ctx (sm i64) (isa i64) (target sym) (pmap any) (warp-ok bool) (max-fuel i64)
+                (bx i64) (by i64) (bz i64) (warps i64) (max-dyn-smem i64))
+  ;; Threaded walk state: reg-arrays, SMEM (name -> (elem-ty elem-bytes count)), emitted SMEM PTX symbols,
+  ;; FP8 use, cp.async abstraction (saturated uncommitted 0/1, in-flight groups capped at 17, min empty
+  ;; commits since last copy, CTA-wide pending source slices, uncommitted & per-group destination byte spans,
+  ;; max verified extern SMEM byte extent), divergence, uniformity + small-to-large branch join tracking
+  ;; (unif, ucap, ucap0, wset, amod, blocs), scoped declaration types, fixpoint budget, and const/align/iv maps.
+  (struct V2State
+    (rarrays any) (smap any) (smem-syms any) (has-fp8-cvt bool) (has-fp8-mma bool) (check-t2 bool)
+    (cp-u i64) (cp-in i64) (cp-tail i64) (cp-srcs any) (cp-udsts any) (cp-gdsts any) (ext-smem-req i64)
+    (div-depth i64) (saw-div-ret bool)
+    (unif any) (ucap any) (ucap0 any) (wset any) (amod any) (blocs (list any))
+    (decl any) (fp-rem i64) (cmap any) (amap any) (imap any))
+  ;; Smaller of two exact integers (supports BigInt without fixnum wrap).
+  (def- min-e ((a any) (b any)) -> any (if (< a b) a b))
+  ;; Larger of two exact integers (supports BigInt without fixnum wrap).
+  (def- max-e ((a any) (b any)) -> any (if (> a b) a b))
+  ;; Returns t iff st is inside divergent control flow or after a divergent early return.
+  (def- v2-in-div-p ((st V2State)) -> bool (or (fx> (v2state-div-depth st) 0) (v2state-saw-div-ret st)))
+  ;; Returns t iff no cp.async copy is uncommitted and no committed data group can still be in flight.
+  (def- v2-drained-p ((st V2State)) -> bool (and (fx= (v2state-cp-u st) 0) (fx= (v2state-cp-in st) 0)))
+  ;; Normalizes the empty-commit tail: it only matters while data groups are in flight, and >= 16 drains any wait.
+  (def- norm-tail ((in i64) (tl i64)) -> i64 (if (or (fx= in 0) (fx> tl 16)) 16 tl))
+  ;; Returns t iff byte span [lo, hi] overlaps any interval in sorted disjoint list ivs.
+  (def- iv-ov-p ((lo any) (hi any) (ivs (list any))) -> bool
+    (cond ((null ivs) nil)
+          ((let ((iv (car ivs))) (and (<= lo (cdr iv)) (<= (car iv) hi))) t)
+          (t (iv-ov-p lo hi (cdr ivs)))))
+  ;; Returns t iff byte span [lo, hi] for SMEM array nm overlaps any span in per-array map sps.
+  (def- span-ov-p ((nm str) (lo any) (hi any) (sps any)) -> bool (iv-ov-p lo hi (get-or sps nm nil)))
+  ;; Returns t iff byte span [lo, hi] for SMEM array nm overlaps any span in any in-flight committed group gs.
+  (def- groups-ov-p ((nm str) (lo any) (hi any) (gs (list any))) -> bool
+    (cond ((null gs) nil) ((span-ov-p nm lo hi (car gs)) t) (t (groups-ov-p nm lo hi (cdr gs)))))
+  ;; Collapses interval list ivs into a single bounding interval ((lo . hi)).
+  (def- collapse-ivs ((lo any) (hi any) (ivs (list any))) -> (list any)
+    (if (null ivs) (list (cons lo hi))
+      (let ((iv (car ivs))) (collapse-ivs (min-e lo (car iv)) (max-e hi (cdr iv)) (cdr ivs)))))
+  ;; Inserts [lo, hi] into sorted disjoint interval list ivs, merging overlaps and capping length <= 16.
+  (def- merge-iv ((lo any) (hi any) (ivs (list any)) (acc (list any))) -> (list any)
+    (cond
+      ((null ivs)
+       (let ((res (reverse (cons (cons lo hi) acc))))
+         (if (fx> (length res) 16) (collapse-ivs lo hi res) res)))
+      (t (let ((iv (car ivs)))
+           (cond
+             ((and (<= lo (cdr iv)) (<= (car iv) hi))
+              (merge-iv (min-e lo (car iv)) (max-e hi (cdr iv)) (cdr ivs) acc))
+             ((< hi (car iv))
+              (let ((res (append (reverse acc) (cons (cons lo hi) ivs))))
+                (if (fx> (length res) 16) (collapse-ivs lo hi res) res)))
+             (t (merge-iv lo hi (cdr ivs) (cons iv acc))))))))
+  ;; Merges all intervals in xs into canonical interval list ys.
+  (def- union-ivs ((xs (list any)) (ys (list any))) -> (list any)
+    (if (null xs) ys (union-ivs (cdr xs) (merge-iv (car (car xs)) (cdr (car xs)) ys nil))))
+  ;; Inserts [lo, hi] for SMEM array nm into per-array span map sps in O(log A).
+  (def- merge-span ((nm str) (lo any) (hi any) (sps any)) -> any
+    (put sps nm (merge-iv lo hi (get-or sps nm nil) nil)))
+  ;; Small-to-large union of keys ks from smaller span map src into larger span map dst.
+  (def- union-spans-go ((ks (list any)) (src any) (dst any)) -> any
+    (if (null ks) dst
+      (let* ((k (car ks)) (iv1 (get src k)) (iv2 (get-or dst k nil)))
+        (union-spans-go (cdr ks) src (put dst k (if (null iv2) iv1 (union-ivs iv1 iv2)))))))
+  ;; Small-to-large union of two per-array span maps a and b: O(1) when identical, else O(min(|a|, |b|) log A).
+  (def- union-spans ((a any) (b any)) -> any
+    (cond ((eq a b) a) ((fx= (len a) 0) b) ((fx= (len b) 0) a)
+          ((fx< (len a) (len b)) (union-spans-go (map-keys a) a b))
+          (t (union-spans-go (map-keys b) b a))))
+  ;; Keeps at most the first n elements of xs.
+  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Joins two in-flight committed group span lists pointwise up to 17 groups.
+  (def- join-groups ((ga (list any)) (gb (list any)) (lim i64) (acc (list any))) -> (list any)
+    (cond ((or (fx<= lim 0) (and (null ga) (null gb))) (reverse acc))
+          ((null ga) (join-groups nil (cdr gb) (fx- lim 1) (cons (car gb) acc)))
+          ((null gb) (join-groups (cdr ga) nil (fx- lim 1) (cons (car ga) acc)))
+          (t (join-groups (cdr ga) (cdr gb) (fx- lim 1) (cons (union-spans (car ga) (car gb)) acc)))))
+  ;; Unions all group span maps gs into per-array span map acc in O(min) per merge.
+  (def- flatten-groups ((acc any) (gs (list any))) -> any
+    (if (null gs) acc (flatten-groups (union-spans (car gs) acc) (cdr gs))))
+  ;; Wraps non-empty per-array span map as a single CTA-pending group list (or nil when empty).
+  (def- cta-gdsts ((ud any) (gd (list any))) -> (list any)
+    (let ((all (flatten-groups ud gd))) (if (fx= (len all) 0) nil (list all))))
+  ;; Returns t iff all keys ks map to equal canonical interval lists in span maps a and b.
+  (def- span-map-eq-go ((ks (list any)) (a any) (b any)) -> bool
+    (cond ((null ks) t)
+          ((and (has b (car ks)) (equal (get a (car ks)) (get b (car ks)))) (span-map-eq-go (cdr ks) a b))
+          (t nil)))
+  ;; Returns t iff per-array span maps a and b are equal (O(1) on pointer identity).
+  (def- span-map-eq-p ((a any) (b any)) -> bool
+    (or (eq a b) (and (fx= (len a) (len b)) (span-map-eq-go (map-keys a) a b))))
+  ;; Returns t iff committed group span-map lists ga and gb are pointwise equal.
+  (def- groups-eq-p ((ga (list any)) (gb (list any))) -> bool
+    (cond ((and (null ga) (null gb)) t)
+          ((or (null ga) (null gb)) nil)
+          ((span-map-eq-p (car ga) (car gb)) (groups-eq-p (cdr ga) (cdr gb)))
+          (t nil)))
+  ;; Replaces the cp.async abstraction of st (keeping CTA-wide cp-srcs until s-sync on multi-thread CTAs).
+  (def- cp-set ((st V2State) (u i64) (in i64) (tl i64) (udsts any) (gdsts any) (single-thr bool)) -> V2State
+    (let* ((u1 (if (fx> u 0) 1 0)) (in1 (if (fx> in 16) 17 in))
+           (s1 (v2state-with-cp-gdsts
+                 (v2state-with-cp-udsts
+                   (v2state-with-cp-tail (v2state-with-cp-in (v2state-with-cp-u st u1) in1) (norm-tail in1 tl))
+                   udsts)
+                 gdsts)))
+      (if (and single-thr (fx= u1 0) (fx= in1 0)) (v2state-with-cp-srcs s1 (map)) s1)))
+  ;; Updates scoped const/alignment maps for name from single-pass evaluation result ev.
+  (def- v2-set-ca ((st V2State) (name any) (ev (pair sym any))) -> V2State
+    (let* ((cm (v2state-cmap st)) (am (v2state-amap st)) (tg (car ev))
+           (cm1 (cond ((eq tg 'const) (put cm name (car (cdr ev))))
+                      ((eq tg 'bad) (put cm name 'bad))
+                      (t (map-del cm name))))
+           (am1 (cond ((eq tg 'const) (if (fx> (cdr (cdr ev)) 1) (put am name (cdr (cdr ev))) (map-del am name)))
+                      ((and (eq tg 'dyn) (fx> (cdr ev) 1)) (put am name (cdr ev)))
+                      (t (map-del am name)))))
+      (v2state-with-amap (v2state-with-cmap st cm1) am1)))
+  ;; Updates scoped interval map for name to iv ((lo . hi) or nil to clear).
+  (def- v2-set-iv ((st V2State) (name any) (iv any)) -> V2State
+    (v2state-with-imap st (if (null iv) (map-del (v2state-imap st) name) (put (v2state-imap st) name iv))))
+  ;; Updates required extern SMEM byte extent when sname is an extern shared array accessed at bounded idx.
+  (def- v2-bump-ext ((st V2State) (sname any) (idx any) (bw i64) (cx V2Ctx)) -> V2State
+    (if (not (fx= (smem-len st sname) 0)) st
+      (let ((iv (v2-eval-iv idx cx (v2state-imap st))))
+        (if (null iv) st
+          (let ((end (+ (cdr iv) bw)))
+            (if (> end (v2state-ext-smem-req st)) (v2state-with-ext-smem-req st end) st))))))
+  ;; Records a write to local name: fresh s-let pushes onto blocs (deleted on branch exit) without polluting wset/amod;
+  ;; existing-var writes cap uniformity by ucap0 and mark wset & amod. Invalidates prior const/alignment/interval facts.
+  (def- v2-def-var ((st V2State) (name any) (u bool) (fresh-p bool)) -> V2State
+    (let* ((u1 (and u (not (v2-in-div-p st)))) (c0 (v2state-ucap0 st))
+           (cap (if fresh-p u1 (and u1 (or (null c0) (eq (get-or c0 name nil) t)))))
+           (ws (if fresh-p (v2state-wset st) (put (v2state-wset st) name t)))
+           (am (if fresh-p (v2state-amod st) (put (v2state-amod st) name t)))
+           (bl (if fresh-p (cons name (v2state-blocs st)) (v2state-blocs st)))
+           (s1 (v2state-with-blocs
+                 (v2state-with-amod
+                   (v2state-with-wset (v2state-with-ucap (v2state-with-unif st (put (v2state-unif st) name u1))
+                                                         (put (v2state-ucap st) name cap))
+                                      ws)
+                   am)
+                 bl)))
+      (v2-set-iv (v2-set-ca s1 name (cons 'dyn 1)) name nil)))
+  ;; Records per-lane (never uniform) writes to every existing local in names, invalidating const/alignment/interval facts.
+  (def- v2-def-vars ((st V2State) (names (list any))) -> V2State
+    (if (null names) st (v2-def-vars (v2-def-var st (car names) nil nil) (cdr names))))
+  ;; Deletes branch-local s-let names ks from all scoped maps in O(|ks|), preventing local leaks without scanning outer maps.
+  (def- pop-locals-go ((ks (list any)) (u any) (cm any) (am any) (im any) (ws any) (md any)) -> (list any)
+    (if (null ks) (list u cm am im ws md)
+      (let ((k (car ks)))
+        (pop-locals-go (cdr ks) (map-del u k) (map-del cm k) (map-del am k) (map-del im k) (map-del ws k) (map-del md k)))))
+  ;; Strips all branch-local s-let bindings declared inside st's current block.
+  (def- v2-pop-locals ((st V2State)) -> V2State
+    (let ((bl (v2state-blocs st)))
+      (if (null bl) st
+        (let ((r (pop-locals-go bl (v2state-ucap st) (v2state-cmap st) (v2state-amap st)
+                                (v2state-imap st) (v2state-wset st) (v2state-amod st))))
+          (v2state-with-imap
+            (v2state-with-amap
+              (v2state-with-cmap
+                (v2state-with-blocs
+                  (v2state-with-amod (v2state-with-wset (v2state-with-ucap st (nth 0 r)) (nth 4 r)) (nth 5 r))
+                  nil)
+                (nth 1 r))
+              (nth 2 r))
+            (nth 3 r))))))
+  ;; Joins outer keys ks from branches a and b into accumulator maps (u, cm, am, im).
+  (def- v2-join-keys ((ks (list any)) (decl0 any) (a V2State) (b V2State)
+                      (u any) (cm any) (am any) (im any)) -> (list any)
+    (if (null ks) (list u cm am im)
+      (let ((k (car ks)))
+        (if (not (has decl0 k))
+          (v2-join-keys (cdr ks) decl0 a b u cm am im)
+          (let* ((ca (v2state-cmap a)) (cb (v2state-cmap b))
+                 (aa (v2state-amap a)) (ab (v2state-amap b))
+                 (ia (v2state-imap a)) (ib (v2state-imap b))
+                 (u1 (put u k (and (eq (get-or (v2state-ucap a) k nil) t) (eq (get-or (v2state-ucap b) k nil) t))))
+                 (cm1 (if (and (has ca k) (has cb k) (not (eq (get ca k) 'bad)) (equal (get ca k) (get cb k)))
+                        (put cm k (get ca k)) (map-del cm k)))
+                 (al (imin (get-or aa k 1) (get-or ab k 1)))
+                 (am1 (if (fx> al 1) (put am k al) (map-del am k)))
+                 (im1 (if (and (has ia k) (has ib k))
+                        (let ((pa (get ia k)) (pb (get ib k)))
+                          (put im k (cons (min-e (car pa) (car pb)) (max-e (cdr pa) (cdr pb)))))
+                        (map-del im k))))
+            (v2-join-keys (cdr ks) decl0 a b u1 cm1 am1 im1))))))
+  ;; Small-to-large O(W log V) / O(d) branch join: strips branch locals in O(#s-let), starts from the larger
+  ;; branch's maps, and joins ONLY wset(big) and amod(small), retaining wset(base) U (wset(a) ^ wset(b)) so
+  ;; outer joins always see variables overwritten on both inner paths.
+  (def- v2-join ((a0 V2State) (b0 V2State) (base V2State)) -> V2State
+    (let* ((a (v2-pop-locals a0)) (b (v2-pop-locals b0)) (d0 (v2state-decl base))
+           (a-big (fx>= (len (v2state-amod a)) (len (v2state-amod b))))
+           (big (if a-big a b)) (small (if a-big b a))
+           (m1 (v2-join-keys (map-keys (v2state-wset big)) d0 a b (v2state-ucap big)
+                             (v2state-cmap big) (v2state-amap big) (v2state-imap big)))
+           (m2 (v2-join-keys (map-keys (v2state-amod small)) d0 a b (nth 0 m1)
+                             (nth 1 m1) (nth 2 m1) (nth 3 m1)))
+           (ws-out (set-union (v2state-wset base) (set-inter (v2state-wset a) (v2state-wset b))))
+           (am-out (set-union (v2state-amod base) (set-union (v2state-amod big) (v2state-amod small)))))
+      (make-v2state (v2state-rarrays base) (v2state-smap base) (v2state-smem-syms base)
+                    (or (v2state-has-fp8-cvt a) (v2state-has-fp8-cvt b))
+                    (or (v2state-has-fp8-mma a) (v2state-has-fp8-mma b)) (v2state-check-t2 base)
+                    (imax (v2state-cp-u a) (v2state-cp-u b)) (imax (v2state-cp-in a) (v2state-cp-in b))
+                    (imin (v2state-cp-tail a) (v2state-cp-tail b))
+                    (set-union (v2state-cp-srcs a) (v2state-cp-srcs b))
+                    (union-spans (v2state-cp-udsts a) (v2state-cp-udsts b))
+                    (join-groups (v2state-cp-gdsts a) (v2state-cp-gdsts b) 17 nil)
+                    (imax (v2state-ext-smem-req a) (v2state-ext-smem-req b))
+                    (v2state-div-depth base)
+                    (or (v2state-saw-div-ret a) (v2state-saw-div-ret b)) (nth 0 m2) (nth 0 m2) (v2state-ucap0 base)
+                    ws-out am-out (v2state-blocs base)
+                    d0 (imin (v2state-fp-rem a) (v2state-fp-rem b))
+                    (nth 1 m2) (nth 2 m2) (nth 3 m2))))
+
+  ;; Returns the (kind . elem-ty) of declared slice parameter name, or nil for scalars and unknown names.
+  (def- slice-of ((cx V2Ctx) (name any)) -> any
+    (let ((p (get-or (v2ctx-pmap cx) name nil))) (if (and (pairp p) (mem-sym-p (car p) '(slice-ro slice-mut))) p nil)))
+  ;; Returns t iff name is a declared writable (slice-mut) slice parameter.
+  (def- mut-slice-p ((cx V2Ctx) (name any)) -> bool (let ((p (slice-of cx name))) (and (not (null p)) (eq (car p) 'slice-mut))))
+  ;; Returns the element byte width of declared shared array name (1 for extern smem), or 0 when undeclared.
+  (def- smem-eb ((st V2State) (name any)) -> i64 (let ((d (get-or (v2state-smap st) name nil))) (if (null d) 0 (nth 1 d))))
+  ;; Returns the declared element type of shared array name ('untyped for extern smem), or nil when undeclared.
+  (def- smem-ty ((st V2State) (name any)) -> any (let ((d (get-or (v2state-smap st) name nil))) (if (null d) nil (nth 0 d))))
+  ;; Returns the static element count of shared array name (0 for extern or undeclared smem).
+  (def- smem-len ((st V2State) (name any)) -> i64 (let ((d (get-or (v2state-smap st) name nil))) (if (null d) 0 (nth 2 d))))
+  ;; Typed access check: access type ty equals the declared element type et ('untyped extern smem admits any
+  ;; sized scalar), the index has an integer type, and a stored/atomic value vl (when present) has type ty.
+  (def- typed-acc-err ((what str) (et any) (ty any) (ix any) (vl any) (has-vl bool)) -> any
+    (cond ((null et) (cat "T1: " what " target has no declared element type"))
+          ((if (eq et 'untyped) (not (and (symbolp ty) (fx> (ir/ty-bytes ty) 0))) (not (eq ty et)))
+           (cat "T1: " what " access type " (str ty) " does not match declared element type " (str et)))
+          ((not (idx-ty-p (ety ix))) (cat "T1: " what " index must have an integer type"))
+          ((and has-vl (not (eq (ety vl) ty))) (cat "T1: " what " value type does not match the element type " (str ty)))
+          (t nil)))
+  ;; Typed slice access check for parameter sname (nil element type when sname is not a slice).
+  (def- slice-acc-err ((cx V2Ctx) (what str) (sname any) (ty any) (ix any) (vl any) (has-vl bool)) -> any
+    (let ((p (slice-of cx sname))) (typed-acc-err what (if (null p) nil (cdr p)) ty ix vl has-vl)))
+  ;; Warp-collective convergence: CTA-uniform control (no divergence or divergent return) and a non-empty
+  ;; warp-aligned block. Returns nil when legal or an error string.
+  (def- warp-conv-err ((cx V2Ctx) (st V2State) (what str)) -> any
+    (cond ((v2-in-div-p st) (cat "T1: " what " inside divergent control flow"))
+          ((not (v2ctx-warp-ok cx)) (cat "T1: " what " requires a non-empty warp-aligned block size")) (t nil)))
+  ;; Exact node lengths for fixed-arity GIR expression tags (nil for the variadic or unknown ones).
+  (def- expr-arity ((tag sym)) -> any
+    (sym-assoc tag '((e-lit . 3) (e-var . 3) (e-coord . 3) (e-slice-len . 3) (e-unop . 4) (e-cast . 4) (e-binop . 5) (e-fma . 5)
+                     (e-select . 5) (e-load-global . 4) (e-load-shared . 4) (e-atomic-add . 5) (e-shfl-down . 4) (e-shfl-xor . 4)
+                     (e-reg-array-get . 4) (e-shfl-sync . 7) (e-vote-sync . 5) (e-redux-sync . 5) (e-cvt-fp8x2 . 5)
+                     (e-e2m1-decode4 . 3) (e-ld-mem . 6) (e-atom-mem . 8))))
+
+  ;; Validates a GIR v2 literal value against its declared type (rejects strings, bad types, and out-of-range ints).
+  (def- lit-err ((ty any) (v any)) -> any
+    (cond
+      ((not (ir/v2-ty-p ty)) (cat "T1: illegal e-lit type " (str ty)))
+      ((eq ty 'bool) (if (or (eq v t) (null v) (and (int-p v) (or (= v 0) (= v 1)))) nil "T1: invalid bool literal"))
+      ((mem-sym-p ty '(f32 f64)) (if (or (f64p v) (numberp v)) nil "T1: float literal must be numeric"))
+      ((mem-sym-p ty '(i32 s32 u32 b32 i64 u64 b64))
+       (if (eq (car (decode-int-lit ty v)) 'ok) nil (cat "T1: out-of-range integer literal for " (str ty))))
+      ((mem-sym-p ty '(f16x2 bf16x2)) (if (and (int-p v) (>= v 0) (<= v 4294967295)) nil "T1: out-of-range packed literal"))
+      ((mem-sym-p ty '(b8 u8)) (if (and (int-p v) (>= v 0) (<= v 255)) nil "T1: out-of-range 8-bit unsigned literal"))
+      ((eq ty 's8) (if (and (int-p v) (>= v -128) (<= v 127)) nil "T1: out-of-range s8 literal"))
+      ((mem-sym-p ty '(b16 u16 f16 bf16 e4m3x2 e5m2x2)) (if (and (int-p v) (>= v 0) (<= v 65535)) nil "T1: out-of-range 16-bit literal"))
+      ((eq ty 's16) (if (and (int-p v) (>= v -32768) (<= v 32767)) nil "T1: out-of-range s16 literal"))
+      (t (cat "T1: unsupported e-lit type " (str ty)))))
+  ;; Validates unary operator name and operand/result types matching ptx_emit_sm80:sm80-unop.
+  (def- unop-err ((ty any) (op any) (a any)) -> any
+    (let ((ta (if (node-p a) (ety a) nil)))
+      (cond
+        ((not (and (symbolp ty) (symbolp op) (not (null ta)))) "T1: malformed e-unop")
+        ((eq op 'not) (if (and (eq ta 'bool) (eq ty 'bool)) nil "T1: unop not requires bool -> bool"))
+        ((mem-sym-p op '(neg abs)) (if (and (eq ta ty) (mem-sym-p ty '(i32 s32 u32 i64 u64 f32 f64))) nil "T1: unop neg/abs type mismatch"))
+        ((eq op 'sqrt) (if (and (eq ta ty) (mem-sym-p ty '(f32 f64))) nil "T1: unop sqrt requires matching f32/f64"))
+        ((eq op 'bit-not) (if (and (eq ta ty) (mem-sym-p ty '(i32 s32 u32 b32 i64 u64 b64))) nil "T1: unop bit-not type mismatch"))
+        ((mem-sym-p op '(rsqrt-approx exp2-approx log2-approx)) (if (and (eq ta 'f32) (eq ty 'f32)) nil "T1: approx unop requires f32 -> f32"))
+        ((mem-sym-p op '(f32-to-bf16-u32 f32-to-f16-u32)) (if (and (eq ta 'f32) (eq ty 'u32)) nil "T1: unop requires f32 -> u32"))
+        ((mem-sym-p op '(bf16-u32-to-f32 f16-u32-to-f32)) (if (and (eq ta 'u32) (eq ty 'f32)) nil "T1: unop requires u32 -> f32"))
+        (t (cat "T1: unknown e-unop " (str op))))))
+  ;; Validates binary operator name and operand/result types matching ptx_emit_sm80:sm80-binop.
+  (def- binop-err ((ty any) (op any) (a any) (b any)) -> any
+    (let ((ta (if (node-p a) (ety a) nil)) (tb (if (node-p b) (ety b) nil)))
+      (cond
+        ((not (and (symbolp ty) (symbolp op) (not (null ta)) (eq ta tb))) "T1: e-binop operand type mismatch")
+        ((mem-sym-p op '(add sub mul div min max)) (if (and (eq ty ta) (mem-sym-p ty '(i32 s32 u32 i64 u64 f32 f64))) nil "T1: binop arith type mismatch"))
+        ((mem-sym-p op '(rem div-ceil)) (if (and (eq ty ta) (mem-sym-p ty '(i32 s32 u32 i64 u64))) nil "T1: binop int type mismatch"))
+        ((mem-sym-p op '(bit-and bit-or bit-xor)) (if (and (eq ty ta) (mem-sym-p ty '(i32 s32 u32 b32 i64 u64 b64 bool))) nil "T1: binop bitwise type mismatch"))
+        ((mem-sym-p op '(shl shr)) (if (and (eq ty ta) (mem-sym-p ty '(i32 s32 u32 b32 i64 u64 b64))) nil "T1: binop shift type mismatch"))
+        ((mem-sym-p op '(eq ne)) (if (and (eq ty 'bool) (mem-sym-p ta '(i32 s32 u32 b32 i64 u64 b64 f32 f64 bool))) nil "T1: binop eq/ne type mismatch"))
+        ((mem-sym-p op '(lt le gt ge)) (if (and (eq ty 'bool) (mem-sym-p ta '(i32 s32 u32 i64 u64 f32 f64))) nil "T1: binop cmp type mismatch"))
+        (t (cat "T1: unknown e-binop " (str op))))))
+  ;; Validates scalar cast dst <- src matching ptx_emit_sm80:sm80-cast (rejects scalar FP8/tf32/e2m1 and cross-width bit casts).
+  (def- cast-err ((dst any) (src any) (a any)) -> any
+    (let ((bit-s (mem-sym-p src '(b8 b16 b32 b64 f16x2 bf16x2 e4m3x2 e5m2x2)))
+          (bit-d (mem-sym-p dst '(b8 b16 b32 b64 f16x2 bf16x2 e4m3x2 e5m2x2)))
+          (num-s (mem-sym-p src '(bool u8 s8 u16 s16 i32 s32 u32 i64 u64 f16 bf16 f32 f64)))
+          (num-d (mem-sym-p dst '(bool u8 s8 u16 s16 i32 s32 u32 i64 u64 f16 bf16 f32 f64))))
+      (cond
+        ((not (and (ir/v2-ty-p dst) (ir/v2-ty-p src) (node-p a) (eq src (ety a)))) "T1: e-cast source type mismatch")
+        ((or (mem-sym-p src '(e4m3 e5m2 tf32 e2m1)) (mem-sym-p dst '(e4m3 e5m2 tf32 e2m1))) "T1: scalar FP8/tf32/e2m1 cast unsupported")
+        ((or (eq dst src) (and (mem-sym-p src '(i32 s32)) (mem-sym-p dst '(i32 s32)))) nil)
+        ((or bit-s bit-d)
+         (if (and (fx= (ir/ty-bytes src) (ir/ty-bytes dst)) (fx> (ir/ty-bytes dst) 0) (not (eq src 'bool)) (not (eq dst 'bool)))
+           nil "T1: illegal bit cast"))
+        ((and num-s num-d) nil)
+        (t "T1: unsupported cast"))))
+  ;; Validates legal e-atom-mem (op, ty) pairs matching ptx_emit_sm80:emit-atom-mem-line.
+  (def- atom-op-ty-ok-p ((op any) (ty any)) -> bool
+    (cond ((eq op 'add) (mem-sym-p ty '(u32 s32 i32 u64 f32 f64)))
+          ((mem-sym-p op '(min max)) (mem-sym-p ty '(u32 s32 i32 u64 i64)))
+          ((mem-sym-p op '(and or xor exch)) (mem-sym-p ty '(b32 b64)))
+          ((mem-sym-p op '(inc dec)) (eq ty 'u32)) (t nil)))
+  ;; Returns error string iff writing to global slice sname violates an active pending cp.async source hazard.
+  (def- cp-src-hazard-err ((st V2State) (sname any)) -> any
+    (if (and (v2state-check-t2 st) (has (v2state-cp-srcs st) sname))
+      (cat "T2_sm80: write to pending cp.async source slice " (str sname)) nil))
+  ;; Node-level checks for GIR v1 expression tags (arity already checked): nil when legal, else an error string.
+  (def- v2-expr-err ((tag sym) (e any) (cx V2Ctx) (st V2State)) -> any
+    (cond
+      ((eq tag 'e-lit) (lit-err (nth 1 e) (nth 2 e)))
+      ((eq tag 'e-var)
+       (cond ((not (and (symbolp (nth 1 e)) (stringp (nth 2 e)))) "malformed e-var")
+             ((not (has (v2state-decl st) (nth 2 e))) (cat "T1: undeclared variable " (nth 2 e)))
+             ((not (eq (nth 1 e) (get (v2state-decl st) (nth 2 e))))
+              (cat "T1: e-var type mismatch for " (nth 2 e)))
+             (t nil)))
+      ((eq tag 'e-coord)
+       (if (and (eq (nth 1 e) 'i32) (symbolp (nth 2 e)) (ir/coord-valid-p (nth 2 e)))
+         nil "T1: e-coord requires i32 result and valid SIMT coordinate"))
+      ((eq tag 'e-slice-len)
+       (cond ((not (eq (nth 1 e) 'i64)) "T1: e-slice-len requires i64 result")
+             ((null (slice-of cx (nth 2 e))) "e-slice-len on undeclared slice")
+             (t nil)))
+      ((eq tag 'e-unop) (unop-err (nth 1 e) (nth 2 e) (nth 3 e)))
+      ((eq tag 'e-binop) (binop-err (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e)))
+      ((eq tag 'e-cast) (cast-err (nth 1 e) (nth 2 e) (nth 3 e)))
+      ((eq tag 'e-fma)
+       (let ((ty (nth 1 e)))
+         (if (and (mem-sym-p ty '(f32 f64)) (node-p (nth 2 e)) (node-p (nth 3 e)) (node-p (nth 4 e))
+                  (eq (ety (nth 2 e)) ty) (eq (ety (nth 3 e)) ty) (eq (ety (nth 4 e)) ty))
+           nil "T1: e-fma requires matching f32/f64 operands and result")))
+      ((eq tag 'e-select)
+       (let ((ty (nth 1 e)))
+         (if (and (ir/v2-ty-p ty) (not (mem-sym-p ty '(e4m3 e5m2 tf32 e2m1)))
+                  (node-p (nth 2 e)) (node-p (nth 3 e)) (node-p (nth 4 e))
+                  (eq (ety (nth 2 e)) 'bool) (eq (ety (nth 3 e)) ty) (eq (ety (nth 4 e)) ty))
+           nil "T1: e-select requires bool condition and matching arm types")))
+      ((eq tag 'e-load-global)
+       (if (null (slice-of cx (nth 2 e))) "e-load-global from undeclared slice" (slice-acc-err cx "e-load-global" (nth 2 e) (nth 1 e) (nth 3 e) nil nil)))
+      ((eq tag 'e-load-shared)
+       (cond ((fx<= (smem-eb st (nth 2 e)) 0) "e-load-shared from undeclared shared array")
+             ((and (v2state-check-t2 st) (not (v2-drained-p st))) "T2_sm80: shared load before cp.async sequence drain")
+             (t (or (typed-acc-err "e-load-shared" (smem-ty st (nth 2 e)) (nth 1 e) (nth 3 e) nil nil)
+                    (smem-idx-bounds-err (nth 2 e) (nth 3 e) (ir/ty-bytes (nth 1 e)) cx st "e-load-shared")))))
+      ((eq tag 'e-atomic-add)
+       (cond ((not (mut-slice-p cx (nth 2 e))) "e-atomic-add on read-only or undeclared slice")
+             ((not (mem-sym-p (nth 1 e) '(u32 s32 i32 u64 i64 f32 f64))) "T1: illegal e-atomic-add type")
+             (t (or (cp-src-hazard-err st (nth 2 e))
+                    (slice-acc-err cx "e-atomic-add" (nth 2 e) (nth 1 e) (nth 3 e) (nth 4 e) t)))))
+      ((mem-sym-p tag '(e-shfl-down e-shfl-xor))
+       (if (not (and (symbolp (nth 1 e)) (fx= (ir/ty-bytes (nth 1 e)) 4)
+                     (node-p (nth 2 e)) (eq (ety (nth 2 e)) (nth 1 e))
+                     (node-p (nth 3 e)) (mem-sym-p (ety (nth 3 e)) '(i32 s32 u32))))
+         (cat "T1: illegal " (str tag) " operand or result type")
+         (warp-conv-err cx st (str tag))))
+      ((eq tag 'e-reg-array-get) (rarray-acc-err (v2state-rarrays st) (nth 2 e) (nth 1 e) (nth 3 e) "e-reg-array-get"))
+      ((eq tag 'e-load-local) "PAG-1a: e-load-local is forbidden")
+      (t (v2-expr-err-v2 tag e cx st))))
+  ;; Returns t iff mask-e is a u32/i32 full-warp literal mask (-1 or 4294967295).
+  (def- full-warp-mask-p ((mask-e any)) -> bool
+    (and (mem-sym-p (ety mask-e) '(u32 i32))
+         (let ((m (lit-val mask-e))) (and (not (null m)) (or (= m -1) (= m 4294967295))))))
+  ;; Validates operand and result types for e-cvt-fp8x2; returns nil when legal or an error string.
+  (def- cvt-fp8x2-err ((e any) (cx V2Ctx)) -> any
+    (let* ((ty (nth 1 e)) (op (nth 2 e)) (ae (nth 3 e)) (be (nth 4 e))
+           (to-fp8 (mem-sym-p op '(f32-to-e4m3x2 f32-to-e5m2x2 e4m3x2-f32 e5m2x2-f32)))
+           (from-fp8 (mem-sym-p op '(e4m3x2-to-f16x2 e5m2x2-to-f16x2 f16x2-e4m3x2 f16x2-e5m2x2))))
+      (cond ((not (or to-fp8 from-fp8)) "T1: illegal e-cvt-fp8x2 op")
+            ((or (fx< (v2ctx-sm cx) 89) (fx< (v2ctx-isa cx) 81) (not (fp8-isa-ok-p (v2ctx-target cx) t nil (v2ctx-isa cx))))
+             "T1: e-cvt-fp8x2 requires sm_89+ and PTX ISA >= 8.1")
+            ((and to-fp8 (not (and (mem-sym-p ty '(e4m3x2 e5m2x2 u16 b16 u32 b32))
+                                   (node-p ae) (eq (ety ae) 'f32) (node-p be) (eq (ety be) 'f32))))
+             "T1: e-cvt-fp8x2 f32->fp8x2 requires two f32 operands and packed fp8/u16/b16/u32/b32 result")
+            ((and from-fp8 (not (and (mem-sym-p ty '(f16x2 u32 b32)) (null be)
+                                     (node-p ae) (mem-sym-p (ety ae) '(e4m3x2 e5m2x2 u16 b16)))))
+             "T1: e-cvt-fp8x2 fp8x2->f16x2 requires one fp8x2/u16/b16 operand, nil second operand, and f16x2/u32/b32 result")
+            (t nil))))
+  ;; Node-level checks for GIR v2 expression tags with strict operand & result type enforcement; unknown tags fail closed.
+  (def- v2-expr-err-v2 ((tag sym) (e any) (cx V2Ctx) (st V2State)) -> any
+    (cond
+      ((mem-sym-p tag '(e-shfl-sync e-vote-sync e-redux-sync))
+       (cond ((not (cond ((eq tag 'e-shfl-sync)
+                          (and (symbolp (nth 1 e)) (fx= (ir/ty-bytes (nth 1 e)) 4) (eq (ety (nth 4 e)) (nth 1 e))
+                               (mem-sym-p (nth 2 e) '(bfly down up idx))
+                               (mem-sym-p (ety (nth 5 e)) '(i32 u32)) (mem-sym-p (ety (nth 6 e)) '(i32 u32))))
+                         ((eq tag 'e-vote-sync)
+                          (and (mem-sym-p (nth 2 e) '(ballot any all)) (eq (ety (nth 4 e)) 'bool)
+                               (if (eq (nth 2 e) 'ballot) (mem-sym-p (nth 1 e) '(u32 b32)) (eq (nth 1 e) 'bool))))
+                         (t (and (symbolp (nth 1 e)) (symbolp (nth 2 e)) (verify-redux-form-p (nth 2 e) (nth 1 e))
+                                 (eq (ety (nth 4 e)) (nth 1 e))))))
+              (cat "T1: illegal " (str tag) " form or operand type"))
+             ((not (full-warp-mask-p (nth 3 e)))
+              (cat "T1: " (str tag) " requires a u32/i32 literal full-warp mask"))
+             (t (warp-conv-err cx st (str tag)))))
+      ((eq tag 'e-cvt-fp8x2) (cvt-fp8x2-err e cx))
+      ((eq tag 'e-e2m1-decode4)
+       (if (and (eq (nth 1 e) 'f32) (node-p (nth 2 e)) (mem-sym-p (ety (nth 2 e)) '(u32 b32))) nil
+         "T1: e-e2m1-decode4 requires f32 result and u32/b32 packed source"))
+      ((eq tag 'e-e2m1-decode4-lane)
+       (if (and (fx= (length e) 4) (eq (nth 1 e) 'f32) (node-p (nth 2 e)) (mem-sym-p (ety (nth 2 e)) '(u32 b32))
+                (fixnump (nth 3 e)) (fx>= (nth 3 e) 0) (fx<= (nth 3 e) 3))
+         nil
+         "T1: malformed e-e2m1-decode4-lane (expected f32 result, u32/b32 src, lane 0..3)"))
+      ((eq tag 'e-ld-mem)
+       (cond ((not (mem-qual-ok-p 'ld (nth 3 e) (nth 2 e))) "T1: illegal memory scope or order")
+             ((null (slice-of cx (nth 4 e))) "e-ld-mem from undeclared slice")
+             (t (slice-acc-err cx "e-ld-mem" (nth 4 e) (nth 1 e) (nth 5 e) nil nil))))
+      ((eq tag 'e-atom-mem)
+       (cond ((not (mem-qual-ok-p 'atom (nth 3 e) (nth 2 e))) "T1: illegal memory scope or order")
+             ((not (atom-op-ty-ok-p (nth 4 e) (nth 1 e)))
+              (cat "T1: illegal e-atom-mem op/type " (str (nth 4 e)) " ." (str (nth 1 e))))
+             ((not (mut-slice-p cx (nth 5 e))) "e-atom-mem on read-only or undeclared slice")
+             (t (or (cp-src-hazard-err st (nth 5 e))
+                    (slice-acc-err cx "e-atom-mem" (nth 5 e) (nth 1 e) (nth 6 e) (nth 7 e) t)))))
+      (t (cat "unknown GIR expression tag: " (str tag)))))
+  ;; Validates a list of expressions, threading V2State.
+  (def- v2-check-exprs ((es (list any)) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (if (null es) (cons 'ok st) (let ((r (v2-check-expr (car es) cx st))) (if (eq (car r) 'ok) (v2-check-exprs (cdr es) cx (cdr r)) r))))
+  ;; Validates one GIR v1/v2 expression node (fail closed on malformed nodes, wrong arity, and unknown tags).
+  (def- v2-check-expr ((e any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (if (not (node-p e)) (cons 'err "malformed GIR expression")
+      (let* ((tag (car e)) (ar (expr-arity tag))
+             (er (if (and (not (null ar)) (not (fx= (length e) ar))) (cat "malformed " (str tag)) (v2-expr-err tag e cx st))))
+        (if (not (null er)) (cons 'err er)
+          (let ((s1 (cond ((eq tag 'e-cvt-fp8x2) (v2state-with-has-fp8-cvt st t))
+                          ((eq tag 'e-load-shared) (v2-bump-ext st (nth 2 e) (nth 3 e) (ir/ty-bytes (nth 1 e)) cx))
+                          (t st))))
+            (v2-check-exprs (expr-kids e) cx s1))))))
+
+  ;; Largest power-of-two divisor of exact integer v capped at 16 (0 has alignment 16).
+  (def- align16 ((v any)) -> i64
+    (cond ((= (mod v 16) 0) 16) ((= (mod v 8) 0) 8) ((= (mod v 4) 0) 4) ((= (mod v 2) 0) 2) (t 1)))
+  ;; Exact BigInt power of two 2^k for 0 <= k <= 63.
+  (def- pow2-int ((k i64) (acc any)) -> any (if (fx<= k 0) acc (pow2-int (fx- k 1) (* acc 2))))
+  ;; Combines single-pass bottom-up (bad | const | dyn) results for an integer e-binop in O(1).
+  (def- v2-eval-binop ((ty sym) (op sym) (ra (pair sym any)) (rb (pair sym any))) -> (pair sym any)
+    (let ((ta (car ra)) (tb (car rb)))
+      (if (or (eq ta 'bad) (eq tb 'bad)) (cons 'bad nil)
+        (let ((ma (if (eq ta 'const) (cdr (cdr ra)) (cdr ra)))
+              (mb (if (eq tb 'const) (cdr (cdr rb)) (cdr rb))))
+          (cond
+            ((mem-sym-p op '(add sub))
+             (if (and (eq ta 'const) (eq tb 'const))
+               (let ((v (int-fit ty (if (eq op 'add) (+ (car (cdr ra)) (car (cdr rb))) (- (car (cdr ra)) (car (cdr rb)))))))
+                 (if (null v) (cons 'bad nil) (cons 'const (cons v (align16 v)))))
+               (cons 'dyn (imin ma mb))))
+            ((eq op 'mul)
+             (if (and (eq ta 'const) (eq tb 'const))
+               (let ((v (int-fit ty (* (car (cdr ra)) (car (cdr rb))))))
+                 (if (null v) (cons 'bad nil) (cons 'const (cons v (align16 v)))))
+               (cons 'dyn (imin 16 (fx* ma mb)))))
+            ((eq op 'shl)
+             (if (not (eq tb 'const)) (cons 'dyn 1)
+               (let ((s (car (cdr rb))) (wlim (if (mem-sym-p ty '(i64 u64)) 63 31)))
+                 (cond ((or (< s 0) (> s wlim)) (cons 'bad nil))
+                       ((eq ta 'const)
+                        (let ((v (int-fit ty (* (car (cdr ra)) (pow2-int s 1)))))
+                          (if (null v) (cons 'bad nil) (cons 'const (cons v (align16 v))))))
+                       (t (cons 'dyn (imin 16 (fx* ma (if (>= s 4) 16 (fxshl 1 s))))))))))
+            ((eq op 'bit-and) (cons 'dyn (imax ma mb)))
+            ((mem-sym-p op '(bit-or bit-xor)) (cons 'dyn (imin ma mb)))
+            (t (cons 'dyn 1)))))))
+  ;; Single-pass bottom-up constant & alignment analyzer over integer expressions using scoped (cmap, amap).
+  ;; Returns (bad . nil) for invalid/overflowing constants, (const val . align16) for exact constants,
+  ;; or (dyn . align16) for dynamic expressions with proven divisibility modulus in {1, 2, 4, 8, 16}.
+  (def- v2-eval-int ((e any) (cmap any) (amap any)) -> (pair sym any)
+    (if (not (node-p e)) (cons 'bad nil)
+      (let ((tag (car e)) (n (length e)))
+        (cond
+          ((and (eq tag 'e-lit) (fx= n 3))
+           (if (idx-ty-p (nth 1 e))
+             (let ((r (decode-int-lit (nth 1 e) (nth 2 e))))
+               (if (eq (car r) 'ok) (cons 'const (cons (cdr r) (align16 (cdr r)))) (cons 'bad nil)))
+             (cons 'dyn 1)))
+          ((and (eq tag 'e-var) (fx= n 3) (stringp (nth 2 e)))
+           (let ((nm (nth 2 e)) (ty (nth 1 e)))
+             (if (has cmap nm)
+               (let ((cv (get cmap nm)))
+                 (if (eq cv 'bad) (cons 'bad nil)
+                   (let ((v (int-fit ty cv)))
+                     (if (null v) (cons 'bad nil) (cons 'const (cons v (align16 v)))))))
+               (cons 'dyn (get-or amap nm 1)))))
+          ((and (eq tag 'e-cast) (fx= n 4) (idx-ty-p (nth 1 e)) (idx-ty-p (nth 2 e)) (eq (nth 2 e) (ety (nth 3 e))))
+           (let ((r (v2-eval-int (nth 3 e) cmap amap)))
+             (cond ((eq (car r) 'bad) r)
+                   ((eq (car r) 'const)
+                    (let ((v (int-fit (nth 1 e) (car (cdr r)))))
+                      (if (null v) (cons 'bad nil) (cons 'const (cons v (align16 v))))))
+                   (t r))))
+          ((and (eq tag 'e-binop) (fx= n 5) (idx-ty-p (nth 1 e)) (eq (ety (nth 3 e)) (nth 1 e)) (eq (ety (nth 4 e)) (nth 1 e)))
+           (v2-eval-binop (nth 1 e) (nth 2 e) (v2-eval-int (nth 3 e) cmap amap) (v2-eval-int (nth 4 e) cmap amap)))
+          (t (cons 'dyn 1))))))
+  ;; Keeps exact interval [lo . hi] only when both endpoints fit in integer type ty (prevents modular wraparound).
+  (def- iv-fit ((ty any) (lo any) (hi any)) -> any
+    (if (and (not (null (int-fit ty lo))) (not (null (int-fit ty hi))) (<= lo hi)) (cons lo hi) nil))
+  ;; Combines two known exact intervals ia and ib for integer e-binop op of type ty; nil when unbounded or wrapping.
+  (def- v2-eval-iv-binop ((ty sym) (op sym) (ia any) (ib any)) -> any
+    (cond
+      ((and (eq op 'bit-and) (not (null ib)) (= (car ib) (cdr ib)) (>= (car ib) 0))
+       (let ((c (car ib))) (if (and (not (null ia)) (>= (car ia) 0)) (iv-fit ty 0 (min-e (cdr ia) c)) (iv-fit ty 0 c))))
+      ((or (null ia) (null ib)) nil)
+      (t (let ((l1 (car ia)) (h1 (cdr ia)) (l2 (car ib)) (h2 (cdr ib)))
+           (cond
+             ((eq op 'add) (iv-fit ty (+ l1 l2) (+ h1 h2)))
+             ((eq op 'sub) (iv-fit ty (- l1 h2) (- h1 l2)))
+             ((eq op 'mul)
+              (let ((p1 (* l1 l2)) (p2 (* l1 h2)) (p3 (* h1 l2)) (p4 (* h1 h2)))
+                (iv-fit ty (min-e (min-e p1 p2) (min-e p3 p4)) (max-e (max-e p1 p2) (max-e p3 p4)))))
+             ((and (mem-sym-p op '(shl shr)) (= l2 h2) (>= l2 0) (<= l2 (if (mem-sym-p ty '(i64 u64)) 63 31)))
+              (let ((m (pow2-int l2 1)))
+                (cond ((eq op 'shl) (iv-fit ty (* l1 m) (* h1 m))) ((>= l1 0) (iv-fit ty (/ l1 m) (/ h1 m))) (t nil))))
+             ((and (eq op 'rem) (= l2 h2) (> l2 0) (>= l1 0)) (iv-fit ty 0 (min-e h1 (- l2 1))))
+             ((and (eq op 'div) (= l2 h2) (> l2 0) (>= l1 0)) (iv-fit ty (/ l1 l2) (/ h1 l2)))
+             ((eq op 'min) (iv-fit ty (min-e l1 l2) (min-e h1 h2)))
+             ((eq op 'max) (iv-fit ty (max-e l1 l2) (max-e h1 h2)))
+             (t nil))))))
+  ;; Single-pass bottom-up exact-integer interval evaluator [lo . hi] over CTA bounds, constants, vars, casts, and binops.
+  (def- v2-eval-iv ((e any) (cx V2Ctx) (imap any)) -> any
+    (if (not (node-p e)) nil
+      (let ((tag (car e)) (n (length e)))
+        (cond
+          ((and (eq tag 'e-lit) (fx= n 3) (idx-ty-p (nth 1 e)))
+           (let ((r (decode-int-lit (nth 1 e) (nth 2 e)))) (if (eq (car r) 'ok) (cons (cdr r) (cdr r)) nil)))
+          ((and (eq tag 'e-var) (fx= n 3) (stringp (nth 2 e)) (has imap (nth 2 e)))
+           (let ((p (get imap (nth 2 e)))) (iv-fit (nth 1 e) (car p) (cdr p))))
+          ((and (eq tag 'e-coord) (fx= n 3))
+           (sym-assoc (nth 2 e)
+             (list (cons 'tid-x (cons 0 (fx- (v2ctx-bx cx) 1))) (cons 'tid-y (cons 0 (fx- (v2ctx-by cx) 1)))
+                   (cons 'tid-z (cons 0 (fx- (v2ctx-bz cx) 1))) (cons 'lane-id (cons 0 31))
+                   (cons 'warp-id (cons 0 (fx- (v2ctx-warps cx) 1))) (cons 'bdim-x (cons (v2ctx-bx cx) (v2ctx-bx cx)))
+                   (cons 'ntid-x (cons (v2ctx-bx cx) (v2ctx-bx cx))) (cons 'bdim-y (cons (v2ctx-by cx) (v2ctx-by cx)))
+                   (cons 'ntid-y (cons (v2ctx-by cx) (v2ctx-by cx))) (cons 'bdim-z (cons (v2ctx-bz cx) (v2ctx-bz cx)))
+                   (cons 'ntid-z (cons (v2ctx-bz cx) (v2ctx-bz cx))))))
+          ((and (eq tag 'e-cast) (fx= n 4) (idx-ty-p (nth 1 e)) (idx-ty-p (nth 2 e)) (eq (nth 2 e) (ety (nth 3 e))))
+           (let ((p (v2-eval-iv (nth 3 e) cx imap))) (if (null p) nil (iv-fit (nth 1 e) (car p) (cdr p)))))
+          ((and (eq tag 'e-binop) (fx= n 5) (idx-ty-p (nth 1 e)) (eq (ety (nth 3 e)) (nth 1 e)) (eq (ety (nth 4 e)) (nth 1 e)))
+           (v2-eval-iv-binop (nth 1 e) (nth 2 e) (v2-eval-iv (nth 3 e) cx imap) (v2-eval-iv (nth 4 e) cx imap)))
+          ((and (eq tag 'e-select) (fx= n 5) (idx-ty-p (nth 1 e)))
+           (let ((pa (v2-eval-iv (nth 3 e) cx imap)) (pb (v2-eval-iv (nth 4 e) cx imap)))
+             (if (or (null pa) (null pb)) nil (iv-fit (nth 1 e) (min-e (car pa) (car pb)) (max-e (cdr pa) (cdr pb))))))
+          (t nil)))))
+  ;; Refines variable nm's interval in st using comparison (nm op rhs-iv), recording nm in wset/amod for join restore.
+  (def- iv-refine-st ((nm str) (ty sym) (op sym) (riv any) (st V2State)) -> V2State
+    (let* ((imap (v2state-imap st))
+           (base (cond ((has imap nm) (get imap nm))
+                       ((eq ty 'u32) (cons 0 4294967295))
+                       ((eq ty 'u64) (cons 0 18446744073709551615))
+                       (t nil)))
+           (l0 (if (null base) nil (car base))) (h0 (if (null base) nil (cdr base)))
+           (rl (car riv)) (rh (cdr riv))
+           (l1 (cond ((eq op 'gt) (if (null l0) (+ rl 1) (max-e l0 (+ rl 1))))
+                     ((mem-sym-p op '(ge eq)) (if (null l0) rl (max-e l0 rl)))
+                     (t l0)))
+           (h1 (cond ((eq op 'lt) (if (null h0) (- rh 1) (min-e h0 (- rh 1))))
+                     ((mem-sym-p op '(le eq)) (if (null h0) rh (min-e h0 rh)))
+                     (t h0))))
+      (if (and (not (null l1)) (not (null h1)))
+        (let ((iv (iv-fit ty l1 h1)))
+          (if (null iv) st
+            (v2state-with-amod (v2state-with-wset (v2state-with-imap st (put imap nm iv))
+                                                  (put (v2state-wset st) nm t))
+                               (put (v2state-amod st) nm t))))
+        st)))
+  ;; Flips a relational operator for operand swap or negation.
+  (def- flip-rel ((op sym) (is-neg bool)) -> any
+    (cond
+      (is-neg
+       (cond ((eq op 'lt) 'ge) ((eq op 'le) 'gt) ((eq op 'gt) 'le) ((eq op 'ge) 'lt) (t nil)))
+      ((eq op 'lt) 'gt)
+      ((eq op 'le) 'ge)
+      ((eq op 'gt) 'lt)
+      ((eq op 'ge) 'le)
+      ((eq op 'eq) 'eq)
+      (t nil)))
+  ;; Narrows scoped variable intervals in st from a branch or loop condition ce (with negation flag neg).
+  (def- iv-narrow-st ((ce any) (neg bool) (cx V2Ctx) (st V2State)) -> V2State
+    (if (not (and (node-p ce) (eq (car ce) 'e-binop) (fx= (length ce) 5))) st
+      (let ((op0 (nth 2 ce)) (a (nth 3 ce)) (b (nth 4 ce)))
+        (cond
+          ((and (not neg) (eq op0 'bit-and) (eq (ety ce) 'bool))
+           (iv-narrow-st b nil cx (iv-narrow-st a nil cx st)))
+          ((not (mem-sym-p op0 '(lt le gt ge eq))) st)
+          (t (let ((op (if neg (flip-rel op0 t) op0)))
+               (if (null op) st
+                 (let* ((av (and (node-p a) (eq (car a) 'e-var) (idx-ty-p (nth 1 a))))
+                        (bv (and (node-p b) (eq (car b) 'e-var) (idx-ty-p (nth 1 b))))
+                        (s1 (if av (let ((rb (v2-eval-iv b cx (v2state-imap st))))
+                                     (if (null rb) st (iv-refine-st (nth 2 a) (nth 1 a) op rb st)))
+                              st))
+                        (rop (flip-rel op nil)))
+                   (if (and bv (not (null rop)))
+                     (let ((ra (v2-eval-iv a cx (v2state-imap s1))))
+                       (if (null ra) s1 (iv-refine-st (nth 2 b) (nth 1 b) rop ra s1)))
+                     s1)))))))))
+  ;; Checks SMEM bounds and extern byte-offset natural alignment + capacity for e-load-shared and s-store-shared.
+  (def- smem-idx-bounds-err ((sname any) (idx any) (bw i64) (cx V2Ctx) (st V2State) (who str)) -> any
+    (let* ((slen (smem-len st sname))
+           (r (v2-eval-int idx (v2state-cmap st) (v2state-amap st)))
+           (iv (v2-eval-iv idx cx (v2state-imap st)))
+           (m (cond ((eq (car r) 'const) (cdr (cdr r))) ((eq (car r) 'dyn) (cdr r)) (t 0))))
+      (cond ((eq (car r) 'bad) (cat "T1: " who " index is an invalid or overflowing constant"))
+            ((and (fx<= slen 0) (or (fx<= bw 0) (not (= (mod m bw) 0))))
+             (cat "T1: " who " extern SMEM byte offset not provably naturally aligned"))
+            ((null iv) (cat "T1: " who " SMEM index interval is unbounded"))
+            ((< (car iv) 0) (cat "T1: " who " shared memory index may be negative"))
+            ((and (fx> slen 0) (>= (cdr iv) slen)) (cat "T1: " who " shared memory index out of bounds"))
+            ((and (fx<= slen 0) (> (+ (cdr iv) bw) (v2ctx-max-dyn-smem cx)))
+             (cat "T1: " who " extern SMEM byte span exceeds target dynamic SMEM capacity"))
+            (t nil))))
+  ;; Unified single-pass alignment and exact-interval SMEM (static or extern) byte-span check for cp.async and ldmatrix.
+  (def- idx-check-align-span ((e any) (eb i64) (slen i64) (bw i64) (is-smem bool) (cx V2Ctx) (st V2State) (who str)) -> any
+    (if (fx<= eb 0) (cat "T1: " who " target element width invalid")
+      (let* ((r (v2-eval-int e (v2state-cmap st) (v2state-amap st)))
+             (iv (v2-eval-iv e cx (v2state-imap st)))
+             (m (cond ((eq (car r) 'const) (cdr (cdr r))) ((eq (car r) 'dyn) (cdr r)) (t 0))))
+        (cond
+          ((eq (car r) 'bad) (cat "T1: " who " index is an invalid or overflowing constant"))
+          ((and (eq (car r) 'const) (< (car (cdr r)) 0)) (cat "T1: " who " index must be non-negative"))
+          ((not (= (mod (* m eb) bw) 0)) (cat "T1: " who " offset not provably aligned to copy width"))
+          ((and is-smem (null iv)) (cat "T1: " who " SMEM index interval is unbounded"))
+          ((and (not (null iv)) (< (car iv) 0)) (cat "T1: " who " index may be negative"))
+          ((and is-smem (fx> slen 0) (> (+ (* (cdr iv) eb) bw) (* slen eb))) (cat "T1: " who " byte span out of bounds"))
+          ((and is-smem (fx<= slen 0) (> (+ (* (cdr iv) eb) bw) (v2ctx-max-dyn-smem cx)))
+           (cat "T1: " who " extern SMEM byte span exceeds target dynamic SMEM capacity"))
+          (t nil)))))
+  ;; Checks a v1 s-cp-async or v2 s-cp-async-v2 issue using alignment, exact SMEM bounds, destination span
+  ;; disjointness across all pending copies, and CTA-wide source-slice tracking.
+  (def- v2-check-cp-issue ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((v2 (eq (car s) 's-cp-async-v2)) (op (if v2 (nth 1 s) 'ca)) (bw (if v2 (nth 2 s) 4))
+           (sname (if v2 (nth 3 s) (nth 1 s))) (sidx (if v2 (nth 4 s) (nth 3 s))) (seb (smem-eb st sname))
+           (gname (if v2 (nth 5 s) (nth 4 s))) (gp (slice-of cx gname)) (gidx (if v2 (nth 6 s) (nth 5 s)))
+           (er (cond ((not (fx= (length s) (if v2 7 6))) "malformed cp.async statement")
+                     ((not (and (symbolp op) (int-p bw) (mem-sym-p bw '(4 8 16)) (verify-cp-async-v2-p op bw)))
+                      "T1: illegal cp.async v2 cache-op or byte width")
+                     ((fx<= seb 0) "cp.async SMEM target is not a declared shared array")
+                     ((null gp) "cp.async GMEM source is not a declared slice parameter")
+                     ((not (and (idx-ty-p (ety sidx)) (idx-ty-p (ety gidx)))) "T1: cp.async indices must have an integer type")
+                     (t (or (idx-check-align-span sidx seb (smem-len st sname) bw t cx st "cp.async SMEM")
+                            (idx-check-align-span gidx (ir/ty-bytes (cdr gp)) 0 bw nil cx st "cp.async GMEM")))))
+           (re (if (null er) (v2-check-exprs (list sidx gidx) cx st) (cons 'err er))))
+      (if (not (eq (car re) 'ok)) re
+        (let* ((s0 (cdr re)) (iv (v2-eval-iv sidx cx (v2state-imap s0)))
+               (lo (if (null iv) 0 (* (car iv) seb)))
+               (hi (if (null iv) (- bw 1) (+ (* (cdr iv) seb) (- bw 1)))))
+          (if (and (v2state-check-t2 s0)
+                   (or (span-ov-p sname lo hi (v2state-cp-udsts s0))
+                       (groups-ov-p sname lo hi (v2state-cp-gdsts s0))))
+            (cons 'err (cat "T2_sm80: overlapping pending cp.async destination byte span on " sname))
+            (let* ((ud1 (merge-span sname lo hi (v2state-cp-udsts s0)))
+                   (s1 (cp-set s0 (fx+ (v2state-cp-u s0) 1) (v2state-cp-in s0) 0 ud1 (v2state-cp-gdsts s0) nil))
+                   (s2 (v2state-with-cp-srcs s1 (put (v2state-cp-srcs s1) gname t))))
+              (cons 'ok (v2-bump-ext s2 sname sidx bw cx))))))))
+  ;; Applies commit_group / wait_group N / wait_all: single-thread CTAs drain per-group cp-gdsts on wait N;
+  ;; multi-thread CTAs retain all pending destination spans & cp-srcs until CTA-wide s-sync.
+  (def- v2-check-cp-sync ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((tag (car s)) (n (length s)) (u (v2state-cp-u st)) (in (v2state-cp-in st)) (tl (v2state-cp-tail st))
+           (ud (v2state-cp-udsts st)) (gd (v2state-cp-gdsts st))
+           (single (and (fx= (v2ctx-bx cx) 1) (fx= (v2ctx-by cx) 1) (fx= (v2ctx-bz cx) 1)))
+           (wn (if (fx= (length s) 2) (nth 1 s) -1)))
+      (cond ((and (v2state-check-t2 st) (v2-in-div-p st)) (cons 'err (cat "T2_sm80: divergent " (str tag))))
+            ((and (not (eq tag 's-cp-async-wait)) (not (fx= n 1))) (cons 'err (cat "malformed " (str tag))))
+            ((eq tag 's-cp-async-commit)
+             (cons 'ok (if (fx> u 0)
+                         (cp-set st 0 (fx+ in 1) 0 (map) (if single (take-n (cons ud gd) 17 nil) (cta-gdsts ud gd)) single)
+                         (cp-set st 0 in (fx+ tl 1) (map) gd single))))
+            ((eq tag 's-cp-async-wait-all)
+             (cons 'ok (cp-set st 0 0 0 (map) (if single nil (cta-gdsts ud gd)) single)))
+            ((or (not (int-p wn)) (< wn 0) (> wn 16)) (cons 'err "T2_sm80: wait_group out of [0, 16]"))
+            ((or (fx= wn 0) (fx>= tl wn))
+             (cons 'ok (cp-set st u 0 tl ud (if single nil gd) single)))
+            (t (let ((in1 (imin in (fx- wn tl))))
+                 (cons 'ok (cp-set st u in1 tl ud (if single (take-n gd in1 nil) gd) single)))))))
+  ;; Validates destination variable names recursively: strings, distinct, declared mutable locals in allow-tys.
+  (def- v2-check-dests-go ((cx V2Ctx) (st V2State) (xs any) (allow-tys (list sym)) (seen any) (who str)) -> any
+    (if (null xs) nil
+      (let ((nm (car xs)))
+        (cond ((not (stringp nm)) (cat "T1: " who " destination must be string"))
+              ((has seen nm) (cat "T1: " who " duplicate destination " nm))
+              ((not (has (v2state-decl st) nm)) (cat "T1: " who " undeclared destination " nm))
+              ((has (v2ctx-pmap cx) nm) (cat "T1: " who " cannot write immutable parameter " nm))
+              ((not (mem-sym-p (get (v2state-decl st) nm) allow-tys))
+               (cat "T1: " who " destination type mismatch for " nm))
+              (t (v2-check-dests-go cx st (cdr xs) allow-tys (put seen nm t) who))))))
+  ;; Validates that names is a proper list of exact-n distinct declared non-param local names with types in allow-tys.
+  (def- v2-check-dests ((cx V2Ctx) (st V2State) (names any) (allow-tys (list sym)) (exact-n i64) (who str)) -> any
+    (cond ((not (and (plist-p names) (fx= (length names) exact-n)))
+           (cat "T1: " who " expects " (str exact-n) " destination variables"))
+          (t (v2-check-dests-go cx st names allow-tys (map) who))))
+  ;; Returns t iff every element of proper list es is a node whose static type is in allow-tys.
+  (def- exprs-ty-ok-p ((es (list any)) (allow-tys (list sym))) -> bool
+    (cond ((null es) t)
+          ((and (node-p (car es)) (mem-sym-p (ety (car es)) allow-tys)) (exprs-ty-ok-p (cdr es) allow-tys))
+          (t nil)))
+  ;; Allowed GIR expression types for MMA A/B packed operand registers of element type ty.
+  (def- mma-ab-tys ((ty sym)) -> (list sym)
+    (cond ((eq ty 'f16) '(u32 b32 f16x2))
+          ((eq ty 'bf16) '(u32 b32 bf16x2))
+          ((eq ty 'tf32) '(f32 tf32 u32 b32))
+          ((mem-sym-p ty '(s8 u8)) '(u32 b32 i32 s32))
+          (t '(u32 b32))))
+  ;; Allowed GIR types for MMA C/D accumulator operands and destinations of element type ty.
+  (def- mma-cd-tys ((ty sym)) -> (list sym)
+    (cond ((eq ty 'f16) '(u32 b32 f16x2 bf16x2))
+          ((mem-sym-p ty '(s32 i32)) '(i32 s32))
+          (t (list ty))))
+  ;; Checks exact MMA operand arities, operand expression types, destination scope/types/distinctness, and marks writes.
+  (def- mma-operands ((st V2State) (cx V2Ctx) (a-ty sym) (b-ty sym) (c-ty sym) (d-ty sym) (sp bool)
+                      (a any) (b any) (c any) (meta any) (dvars any) (who str)) -> (pair sym any)
+    (let* ((cd (if (eq c-ty 'f16) 2 4)) (i8p (mem-sym-p a-ty '(s8 u8)))
+           (ac (if (and sp i8p) 2 4)) (bc (if sp (if i8p 2 4) 2))
+           (er (cond ((not (and (plist-p a) (plist-p b) (plist-p c))) (cat "malformed " who " operand lists"))
+                     ((not (and (fx= (length a) ac) (fx= (length b) bc) (fx= (length c) cd)))
+                      (cat "T1: " who " operand arity mismatch"))
+                     ((not (exprs-ty-ok-p a (mma-ab-tys a-ty))) (cat "T1: " who " A operand type mismatch"))
+                     ((not (exprs-ty-ok-p b (mma-ab-tys b-ty))) (cat "T1: " who " B operand type mismatch"))
+                     ((not (exprs-ty-ok-p c (mma-cd-tys c-ty))) (cat "T1: " who " C operand type mismatch"))
+                     ((and sp (not (and (node-p meta) (mem-sym-p (ety meta) '(u32 b32 i32 s32)))))
+                      (cat "T1: " who " sparse metadata must be u32/b32/i32"))
+                     (t (v2-check-dests cx st dvars (mma-cd-tys d-ty) cd who)))))
+      (if (not (null er)) (cons 'err er)
+        (let ((re (v2-check-exprs (append a (append b (append c (if sp (list meta) nil)))) cx st)))
+          (if (eq (car re) 'ok) (cons 'ok (v2-def-vars (cdr re) dvars)) re)))))
+  ;; Checks s-mma-sync / s-mma-m16n8k16: warp convergence, legal form (no sparse FP8), arities, types, destinations.
+  (def- v2-check-mma ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((v1 (eq (car s) 's-mma-m16n8k16)) (wc (warp-conv-err cx st (str (car s)))) (sp (and (not v1) (not (null (nth 10 s))))))
+      (cond ((not (fx= (length s) (if v1 5 12))) (cons 'err (cat "malformed " (str (car s)))))
+            ((not (null wc)) (cons 'err wc))
+            (v1 (mma-operands st cx 'bf16 'bf16 'f32 'f32 nil (nth 1 s) (nth 2 s) (nth 3 s) nil (nth 4 s) "s-mma-m16n8k16"))
+            ((not (and (symbolp (nth 1 s)) (symbolp (nth 2 s)) (symbolp (nth 3 s)) (symbolp (nth 4 s)) (symbolp (nth 5 s))
+                       (verify-mma-form-p (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s) sp (v2ctx-target cx))))
+             (cons 'err "T1: illegal mma.sync form for target"))
+            ((and sp (null (nth 11 s))) (cons 'err "T1: sparse mma.sync requires sp-meta-e"))
+            ((and sp (fx< (v2ctx-isa cx) 71)) (cons 'err "T1: sparse mma.sync requires PTX ISA >= 7.1"))
+            ((not (or (fp8-isa-ok-p (v2ctx-target cx) nil t (v2ctx-isa cx)) (not (or (mem-sym-p (nth 2 s) '(e4m3 e5m2)) (mem-sym-p (nth 3 s) '(e4m3 e5m2))))))
+             (cons 'err "T1: FP8 mma.sync requires PTX ISA >= 8.4"))
+            (t (mma-operands (if (or (mem-sym-p (nth 2 s) '(e4m3 e5m2)) (mem-sym-p (nth 3 s) '(e4m3 e5m2)))
+                               (v2state-with-has-fp8-mma st t) st)
+                             cx (nth 2 s) (nth 3 s) (nth 4 s) (nth 5 s) sp
+                             (nth 6 s) (nth 7 s) (nth 8 s) (if sp (nth 11 s) nil) (nth 9 s) "s-mma-sync")))))
+  ;; Maps an ldmatrix width designator to its matrix count (1, 2, 4), or 0 when illegal.
+  (def- ldm-num ((w any)) -> i64
+    (cond ((mem-sym-p w '(x1 m8n8.x1)) 1) ((mem-sym-p w '(x2 m8n8.x2)) 2) ((mem-sym-p w '(x4 m8n8.x4)) 4)
+          ((and (int-p w) (or (= w 1) (= w 2) (= w 4))) w) (t 0)))
+  ;; Checks s-ldmatrix: warp convergence, distinct declared b32/u32/f16x2/bf16x2 destinations, declared SMEM,
+  ;; unified single-pass 16-byte alignment & span check, and cp.async drain.
+  (def- v2-check-ldmatrix ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((ok-n (fx= (length s) 6)) (wc (warp-conv-err cx st "ldmatrix")) (num (if ok-n (ldm-num (nth 1 s)) 0))
+           (seb (if ok-n (smem-eb st (nth 3 s)) 0))
+           (er (cond ((not ok-n) "malformed s-ldmatrix") ((not (null wc)) wc) ((fx= num 0) "T1: ldmatrix num must be 1, 2, or 4")
+                     ((fx<= seb 0) "ldmatrix from undeclared shared array")
+                     ((not (idx-ty-p (ety (nth 4 s)))) "T1: ldmatrix index must have an integer type")
+                     ((not (v2-drained-p st)) "T2_sm80: ldmatrix before cp.async drain")
+                     (t (or (v2-check-dests cx st (nth 5 s) '(b32 u32 f16x2 bf16x2) num "s-ldmatrix")
+                            (idx-check-align-span (nth 4 s) seb (smem-len st (nth 3 s)) 16 t cx st "ldmatrix SMEM")))))
+           (re (if (null er) (v2-check-expr (nth 4 s) cx st) (cons 'err er))))
+      (if (eq (car re) 'ok) (cons 'ok (v2-bump-ext (v2-def-vars (cdr re) (nth 5 s)) (nth 3 s) (nth 4 s) 16 cx)) re)))
+  ;; Checks global/shared stores and void atomics: declared writable targets, legal qualifiers, exact element,
+  ;; index, and value types, static/extern SMEM bounds & alignment, cp.async source hazards, and the T2 drain.
+  (def- v2-check-store ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((tag (car s)) (n (length s)) (stm (eq tag 's-st-mem)) (w (str tag))
+           (er (cond ((not (fx= n (if stm 7 5))) (cat "malformed " w))
+                     ((and stm (not (mem-qual-ok-p 'st (nth 2 s) (nth 1 s)))) "T1: illegal s-st-mem scope or order")
+                     (stm (if (mut-slice-p cx (nth 4 s))
+                            (or (cp-src-hazard-err st (nth 4 s))
+                                (slice-acc-err cx w (nth 4 s) (nth 3 s) (nth 5 s) (nth 6 s) t))
+                            "s-st-mem to read-only or undeclared slice"))
+                     ((eq tag 's-store-shared)
+                      (cond ((fx<= (smem-eb st (nth 1 s)) 0) "s-store-shared to undeclared shared array")
+                            ((and (v2state-check-t2 st) (not (v2-drained-p st))) "T2_sm80: shared store before cp.async drain")
+                            (t (or (typed-acc-err w (smem-ty st (nth 1 s)) (nth 2 s) (nth 3 s) (nth 4 s) t)
+                                   (smem-idx-bounds-err (nth 1 s) (nth 3 s) (ir/ty-bytes (nth 2 s)) cx st w)))))
+                     ((not (mut-slice-p cx (nth 1 s))) (cat w " to read-only or undeclared slice"))
+                     ((and (eq tag 's-atomic-add-void) (not (mem-sym-p (nth 2 s) '(u32 s32 i32 u64 i64 f32 f64))))
+                      "T1: illegal s-atomic-add-void type")
+                     (t (or (cp-src-hazard-err st (nth 1 s))
+                            (slice-acc-err cx w (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) t))))))
+      (if (not (null er)) (cons 'err er)
+        (let ((re (v2-check-exprs (if stm (list (nth 5 s) (nth 6 s)) (list (nth 3 s) (nth 4 s))) cx st)))
+          (if (and (eq (car re) 'ok) (eq tag 's-store-shared))
+            (cons 'ok (v2-bump-ext (cdr re) (nth 1 s) (nth 3 s) (ir/ty-bytes (nth 2 s)) cx))
+            re)))))
+
+  ;; Derives the actual CTA uniformity of a branch/loop condition, rejecting an over-claimed uniform-p flag.
+  (def- ctrl-unif ((ce any) (flag any) (st V2State)) -> (pair sym any)
+    (let ((cu (and (not (v2-in-div-p st)) (expr-uniform-p ce (v2state-unif st)))))
+      (if (and (not (null flag)) (not cu)) (cons 'err "uniform-p flag disagrees with non-uniform condition") (cons 'ok cu))))
+  ;; Checks a condition (requiring bool type) and derives its uniformity, returning (ok cond-state . body-entry-state):
+  ;; the body starts with empty wset/amod/blocs, the entry capped uniformity as its cap, and a divergence depth bumped
+  ;; unless the condition is computed uniform.
+  (def- ctrl-entry ((ce any) (flag any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((rc (v2-check-expr ce cx st))
+           (rt (cond ((not (eq (car rc) 'ok)) rc)
+                     ((not (eq (ety ce) 'bool)) (cons 'err "T1: branch/loop condition must have type bool"))
+                     (t (ctrl-unif ce flag (cdr rc))))))
+      (if (not (eq (car rt) 'ok)) rt
+        (let* ((s0 (cdr rc)) (b (v2state-with-div-depth s0 (fx+ (v2state-div-depth s0) (if (cdr rt) 0 1)))))
+          (cons 'ok (cons s0 (v2state-with-ucap0
+                               (v2state-with-blocs (v2state-with-amod (v2state-with-wset b (map)) (map)) nil)
+                               (v2state-ucap s0))))))))
+  ;; Checks an s-if: condition, computed uniformity, interval-narrowed branches (sharing fp-rem), and small-to-large join.
+  (def- v2-check-if ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let* ((ok-s (and (fx= (length s) 5) (plist-p (nth 2 s)) (plist-p (nth 3 s))))
+           (re (if ok-s (ctrl-entry (nth 1 s) (nth 4 s) cx st) (cons 'err "malformed s-if")))
+           (b-then (if (eq (car re) 'ok) (iv-narrow-st (nth 1 s) nil cx (cdr (cdr re))) nil))
+           (r1 (if (eq (car re) 'ok) (v2-check-stmts (nth 2 s) cx b-then) re))
+           (r2 (if (eq (car r1) 'ok)
+                 (let* ((be (v2state-with-fp-rem (cdr (cdr re)) (v2state-fp-rem (cdr r1))))
+                        (b-else (iv-narrow-st (nth 1 s) t cx be)))
+                   (v2-check-stmts (nth 3 s) cx b-else))
+                 r1)))
+      (if (eq (car r2) 'ok) (cons 'ok (v2-join (cdr r1) (cdr r2) (car (cdr re)))) r2)))
+  ;; One loop pass from head h: re-validates non-uniform condition under bumped div-depth, narrows loop-body intervals,
+  ;; and returns (ok joined-head . outer-modified-keys) or an error.
+  (def- v2-loop-pass ((s any) (cx V2Ctx) (h V2State)) -> (pair sym any)
+    (let* ((re (ctrl-entry (nth 1 s) (nth 3 s) cx h))
+           (rc2
+             (cond
+               ((and (eq (car re) 'ok) (fx> (v2state-div-depth (cdr (cdr re))) (v2state-div-depth (car (cdr re)))))
+                (v2-check-expr (nth 1 s) cx (cdr (cdr re))))
+               ((eq (car re) 'ok) (cons 'ok (cdr (cdr re))))
+               (t re)))
+           (b-in (if (eq (car rc2) 'ok) (iv-narrow-st (nth 1 s) nil cx (cdr rc2)) nil))
+           (rb (if (eq (car rc2) 'ok) (v2-check-stmts (nth 2 s) cx b-in) rc2)))
+      (if (not (eq (car rb) 'ok)) rb
+        (let* ((s0 (car (cdr re)))
+               (s0e (v2state-with-blocs (v2state-with-amod (v2state-with-wset s0 (map)) (map)) nil))
+               (rbp (v2-pop-locals (cdr rb)))
+               (j (v2-join s0e rbp s0)))
+          (cons 'ok (cons j (v2state-amod rbp)))))))
+  ;; Returns t iff names ks (filtered to outer decl0) have the same uniformity in maps a and b.
+  (def- unif-same-p ((ks (list any)) (d0 any) (a any) (b any)) -> bool
+    (cond ((null ks) t)
+          ((not (has d0 (car ks))) (unif-same-p (cdr ks) d0 a b))
+          ((eq (eq (get-or a (car ks) nil) t) (eq (get-or b (car ks) nil) t)) (unif-same-p (cdr ks) d0 a b))
+          (t nil)))
+  ;; Returns t iff outer keys ks have identical constant, alignment, and interval facts in h and j.
+  (def- ca-same-p ((ks (list any)) (d0 any) (ch any) (cj any) (ah any) (aj any) (ih any) (ij any)) -> bool
+    (cond ((null ks) t)
+          ((not (has d0 (car ks))) (ca-same-p (cdr ks) d0 ch cj ah aj ih ij))
+          ((let ((k (car ks)))
+             (and (eq (has ch k) (has cj k)) (or (not (has ch k)) (equal (get ch k) (get cj k)))
+                  (fx= (get-or ah k 1) (get-or aj k 1))
+                  (eq (has ih k) (has ij k)) (or (not (has ih k)) (equal (get ih k) (get ij k)))))
+           (ca-same-p (cdr ks) d0 ch cj ah aj ih ij))
+          (t nil)))
+  ;; Widens strictly shrinking alignment entries for keys ks to 1 so loop fixpoints always converge quickly.
+  (def- ca-widen-amap ((ks (list any)) (ah any) (aj any)) -> any
+    (if (null ks) aj
+      (let ((k (car ks)))
+        (ca-widen-amap (cdr ks) ah (if (fx< (get-or aj k 1) (get-or ah k 1)) (map-del aj k) aj)))))
+  ;; Extracts (var-name . upper-bound) from simple loop guard (< var C) or (<= var C) for threshold widening.
+  (def- loop-guard-ub ((ce any) (cx V2Ctx) (imap any)) -> any
+    (if (and (node-p ce) (eq (car ce) 'e-binop) (fx= (length ce) 5) (mem-sym-p (nth 2 ce) '(lt le))
+             (node-p (nth 3 ce)) (eq (car (nth 3 ce)) 'e-var) (idx-ty-p (nth 1 (nth 3 ce))))
+      (let ((rb (v2-eval-iv (nth 4 ce) cx imap)))
+        (if (null rb) nil (cons (nth 2 (nth 3 ce)) (if (eq (nth 2 ce) 'lt) (cdr rb) (+ (cdr rb) 1)))))
+      nil))
+  ;; Widens growing intervals for keys ks in ij relative to ih (using loop-guard threshold on iter == 2, else dropping).
+  (def- iv-widen-map ((ks (list any)) (d0 any) (ih any) (ij any) (ub any) (iter i64)) -> any
+    (if (null ks) ij
+      (let ((k (car ks)))
+        (if (or (not (has d0 k)) (not (has ij k)))
+          (iv-widen-map (cdr ks) d0 ih ij ub iter)
+          (let* ((pj (get ij k)) (ph (get-or ih k nil))
+                 (grew (or (null ph) (< (car pj) (car ph)) (> (cdr pj) (cdr ph))))
+                 (ty (get d0 k))
+                 (ij1 (cond ((not grew) ij)
+                            ((and (fx= iter 2) (not (null ub)) (equal k (car ub))
+                                  (not (null ph)) (>= (car pj) (car ph)) (<= (cdr pj) (cdr ub))
+                                  (not (null (iv-fit ty (car pj) (cdr ub)))))
+                             (put ij k (cons (car pj) (cdr ub))))
+                            (t (map-del ij k)))))
+            (iv-widen-map (cdr ks) d0 ih ij1 ub iter))))))
+  ;; Returns t iff joined head j adds nothing to head h (cp.async, cp-srcs/dsts, ext-smem, div-ret, unif, const/align/iv).
+  (def- v2-conv-p ((h V2State) (j V2State) (ks (list any))) -> bool
+    (let ((d0 (v2state-decl h)))
+      (and (fx= (v2state-cp-u h) (v2state-cp-u j)) (fx= (v2state-cp-in h) (v2state-cp-in j))
+           (fx= (v2state-cp-tail h) (v2state-cp-tail j))
+           (fx= (len (v2state-cp-srcs h)) (len (v2state-cp-srcs j)))
+           (span-map-eq-p (v2state-cp-udsts h) (v2state-cp-udsts j))
+           (groups-eq-p (v2state-cp-gdsts h) (v2state-cp-gdsts j))
+           (fx= (v2state-ext-smem-req h) (v2state-ext-smem-req j))
+           (eq (v2state-saw-div-ret h) (v2state-saw-div-ret j))
+           (unif-same-p ks d0 (v2state-unif h) (v2state-unif j))
+           (ca-same-p ks d0 (v2state-cmap h) (v2state-cmap j) (v2state-amap h) (v2state-amap j)
+                      (v2state-imap h) (v2state-imap j)))))
+  ;; Single O(I) pre-pass collecting distinct variable names mutated across a kernel (for loop fixpoint fuel).
+  (def- v2-count-muts ((ss any) (acc any)) -> any
+    (if (not (pairp ss)) acc
+      (let* ((s (car ss)) (tag (if (node-p s) (car s) nil)) (n (if (node-p s) (length s) 0))
+             (a1 (cond ((and (eq tag 's-set) (fx= n 4) (stringp (nth 1 s))) (put acc (nth 1 s) t))
+                       ((and (eq tag 's-mma-m16n8k16) (fx= n 5) (plist-p (nth 4 s))) (keys-into (nth 4 s) acc))
+                       ((and (eq tag 's-mma-sync) (fx= n 12) (plist-p (nth 9 s))) (keys-into (nth 9 s) acc))
+                       ((and (eq tag 's-ldmatrix) (fx= n 6) (plist-p (nth 5 s))) (keys-into (nth 5 s) acc))
+                       ((and (eq tag 's-e2m1-decode4) (fx= n 6)) (keys-into (sub-dests (cdr s) nil) acc))
+                       ((and (eq tag 's-if) (fx= n 5)) (v2-count-muts (nth 3 s) (v2-count-muts (nth 2 s) acc)))
+                       ((and (eq tag 's-while) (fx= n 4)) (v2-count-muts (nth 2 s) acc))
+                       (t acc))))
+        (v2-count-muts (cdr ss) a1))))
+  ;; Re-checks an s-while body from the joined loop head until a fixpoint (widening growing cp-in, shrinking alignment,
+  ;; and growing intervals after 2 passes, while capping total kernel-wide re-iterations via fp-rem).
+  (def- v2-loop-fp ((s any) (cx V2Ctx) (h V2State) (fuel i64) (iter i64)) -> (pair sym any)
+    (let ((r (v2-loop-pass s cx h)))
+      (cond ((not (eq (car r) 'ok)) r)
+            ((v2-conv-p h (car (cdr r)) (map-keys (cdr (cdr r)))) (cons 'ok (car (cdr r))))
+            ((or (fx<= fuel 0) (fx<= (v2state-fp-rem (car (cdr r))) 0))
+             (cons 'err "T2_sm80: s-while state (cp.async groups or uniformity) does not reach a fixpoint"))
+            (t (let* ((j (car (cdr r))) (ks (map-keys (cdr (cdr r))))
+                      (j1 (if (and (fx>= iter 2) (fx> (v2state-cp-in j) (v2state-cp-in h)))
+                            (cp-set j (v2state-cp-u j) 17 0 (v2state-cp-udsts j) (v2state-cp-gdsts j) nil) j))
+                      (j2 (if (fx>= iter 2) (v2state-with-amap j1 (ca-widen-amap ks (v2state-amap h) (v2state-amap j1))) j1))
+                      (ub (if (fx= iter 2) (loop-guard-ub (nth 1 s) cx (v2state-imap h)) nil))
+                      (j3 (if (fx>= iter 2)
+                            (v2state-with-imap j2 (iv-widen-map ks (v2state-decl h) (v2state-imap h) (v2state-imap j2) ub iter))
+                            j2)))
+                 (v2-loop-fp s cx (v2state-with-fp-rem j3 (fx- (v2state-fp-rem j) 1)) (fx- fuel 1) (fx+ iter 1)))))))
+  ;; Tail-recursively sanitizes bytes [i..n) of identifier s into PTX-safe characters [A-Za-z0-9_].
+  (def- v2-ptx-ident-go ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (string-join (reverse acc) "")
+      (let* ((c (byte s i))
+             (ok-c (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                       (and (fx>= c 97) (fx<= c 122)) (fx= c 95))))
+        (v2-ptx-ident-go s (fx+ i 1) n (cons (if ok-c (string-ref s i) "_") acc)))))
+  ;; Converts identifier s into its sanitized PTX identifier matching ptx_emit_sm80:ptx-ident.
+  (def- v2-ptx-ident ((s str)) -> str (v2-ptx-ident-go s 0 (len s) nil))
+  ;; Returns t iff s is a valid non-reserved PTX identifier [A-Za-z_][A-Za-z0-9_]* (matching ptx_emit_sm80).
+  (def- v2-valid-ptx-sym-p ((s any)) -> bool
+    (and (stringp s) (fx> (len s) 0) (equal (v2-ptx-ident s) s)
+         (let ((c0 (byte s 0))) (not (and (fx>= c0 48) (fx<= c0 57))))
+         (not (str-in-p s '("add" "sub" "mul" "div" "rem" "mov" "ret" "bra" "ld" "st" "cvt" "setp" "selp"
+                            "and" "or" "xor" "not" "shl" "shr" "abs" "neg" "min" "max" "bar" "shfl"
+                            "atom" "red" "fma" "cp" "mma" "_")))))
+  ;; Checks s-let / s-set / s-reg-array / s-reg-array-set / s-extern-smem declarations and typed local writes.
+  (def- v2-check-decl ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (let ((tag (car s)) (n (length s)))
+      (cond
+        ((mem-sym-p tag '(s-let s-set))
+         (let* ((nm (if (fx>= n 2) (nth 1 s) nil)) (ty (if (fx>= n 3) (nth 2 s) nil))
+                (re (cond ((not (and (fx= n 4) (stringp nm) (symbolp ty))) (cons 'err (cat "malformed " (str tag))))
+                          ((and (eq tag 's-let) (not (and (ir/v2-ty-p ty) (fx> (ir/ty-bytes ty) 0))))
+                           (cons 'err (cat "T1: illegal s-let type " (str ty))))
+                          ((and (eq tag 's-let) (has (v2state-decl st) nm))
+                           (cons 'err (cat "local shadowing of '" nm "' is forbidden in v2")))
+                          ((and (eq tag 's-set) (not (has (v2state-decl st) nm)))
+                           (cons 'err (cat "T1: s-set target variable is undeclared: " nm)))
+                          ((and (eq tag 's-set) (has (v2ctx-pmap cx) nm))
+                           (cons 'err (cat "T1: cannot assign to immutable parameter: " nm)))
+                          ((and (eq tag 's-set) (not (eq (get (v2state-decl st) nm) ty)))
+                           (cons 'err (cat "T1: s-set declared type mismatch for " nm)))
+                          ((not (eq (ety (nth 3 s)) ty))
+                           (cons 'err (cat "T1: " (str tag) " value type mismatch for " nm)))
+                          (t (v2-check-expr (nth 3 s) cx st)))))
+           (if (not (eq (car re) 'ok)) re
+             (let* ((s0 (cdr re))
+                    (ev (if (idx-ty-p ty) (v2-eval-int (nth 3 s) (v2state-cmap s0) (v2state-amap s0)) (cons 'dyn 1)))
+                    (iv (if (idx-ty-p ty) (v2-eval-iv (nth 3 s) cx (v2state-imap s0)) nil))
+                    (s1 (v2-set-iv (v2-set-ca (v2-def-var s0 nm (expr-uniform-p (nth 3 s) (v2state-unif s0)) (eq tag 's-let))
+                                              nm ev) nm iv)))
+               (cons 'ok (if (eq tag 's-let) (v2state-with-decl s1 (put (v2state-decl s1) nm ty)) s1))))))
+        ((eq tag 's-reg-array)
+         (if (and (fx= n 4) (stringp (nth 1 s)) (not (has (v2state-rarrays st) (nth 1 s)))
+                  (mem-sym-p (nth 2 s) '(f32 f64 i32 s32 u32 i64 u64 b32 b64 b16 u16 bool))
+                  (int-p (nth 3 s)) (> (nth 3 s) 0) (<= (nth 3 s) 256))
+           (cons 'ok (v2state-with-rarrays st (put (v2state-rarrays st) (nth 1 s) (cons (nth 2 s) (nth 3 s)))))
+           (cons 'err "PAG-1a: s-reg-array requires unique string name, valid element type, and count in [1, 256]")))
+        ((eq tag 's-reg-array-set)
+         (let ((er (cond ((not (fx= n 5)) "malformed s-reg-array-set")
+                         ((not (eq (ety (nth 4 s)) (nth 2 s))) "T1: s-reg-array-set value type mismatch")
+                         (t (rarray-acc-err (v2state-rarrays st) (nth 1 s) (nth 2 s) (nth 3 s) "s-reg-array-set")))))
+           (if (null er) (v2-check-expr (nth 4 s) cx st) (cons 'err er))))
+        ((and (fx= n 3) (int-p (nth 1 s)) (stringp (nth 2 s)) (or (= (nth 1 s) 16) (= (nth 1 s) 128) (= (nth 1 s) 1024)))
+         (let ((nm (nth 2 s)))
+           (cond ((not (v2-valid-ptx-sym-p nm)) (cons 'err (cat "T1: invalid extern shared memory identifier: " nm)))
+                 ((or (has (v2state-smap st) nm) (has (v2state-smem-syms st) nm))
+                  (cons 'err (cat "T1: duplicate or colliding shared memory name: " nm)))
+                 (t (cons 'ok (v2state-with-smem-syms (v2state-with-smap st (put (v2state-smap st) nm (list 'untyped 1 0)))
+                                                      (put (v2state-smem-syms st) nm t)))))))
+        (t (cons 'err "T1: .extern .shared .align must be 16, 128, or 1024")))))
+  ;; Validates s-e2m1-decode4: exact arity 6, 4 distinct declared mutable f32 locals, u32/b32 packed source.
+  (def- v2-check-e2m1 ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (if (not (fx= (length s) 6)) (cons 'err "malformed s-e2m1-decode4")
+      (let* ((ds (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s))) (pk (nth 5 s))
+             (er (or (v2-check-dests cx st ds '(f32) 4 "s-e2m1-decode4")
+                     (if (and (node-p pk) (mem-sym-p (ety pk) '(u32 b32))) nil
+                       "T1: s-e2m1-decode4 packed source must have type u32 or b32"))))
+        (if (not (null er)) (cons 'err er)
+          (let ((re (v2-check-expr pk cx st)))
+            (if (eq (car re) 'ok) (cons 'ok (v2-def-vars (cdr re) ds)) re))))))
+  ;; Validates one GIR statement under T1 (PAG-1a, v2 ISA, uniformity, v1 slice safety) and T2_sm80 rules;
+  ;; malformed nodes and unknown statement tags fail closed.
+  (def- v2-check-stmt ((s any) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (if (not (node-p s)) (cons 'err "malformed GIR statement")
+      (let ((tag (car s)) (n (length s)) (t2 (v2state-check-t2 st)))
+        (cond
+          ((mem-sym-p tag '(s-local s-store-local)) (cons 'err "PAG-1a: .local is forbidden"))
+          ((mem-sym-p tag '(s-let s-set s-reg-array s-reg-array-set s-extern-smem)) (v2-check-decl s cx st))
+          ((mem-sym-p tag '(s-cp-async-v2 s-cp-async)) (v2-check-cp-issue s cx st))
+          ((mem-sym-p tag '(s-cp-async-commit s-cp-async-wait s-cp-async-wait-all)) (v2-check-cp-sync s cx st))
+          ((mem-sym-p tag '(s-mma-sync s-mma-m16n8k16)) (v2-check-mma s cx st))
+          ((eq tag 's-ldmatrix) (v2-check-ldmatrix s cx st))
+          ((mem-sym-p tag '(s-store-global s-store-shared s-atomic-add-void s-st-mem)) (v2-check-store s cx st))
+          ((eq tag 's-fence-mem)
+           (if (and (fx= n 3) (mem-qual-ok-p 'fence (nth 2 s) (nth 1 s))) (cons 'ok st)
+             (cons 'err "T1: illegal s-fence-mem scope or order")))
+          ((and (mem-sym-p tag '(s-sync s-return)) (not (fx= n 1))) (cons 'err (cat "malformed " (str tag))))
+          ((and (eq tag 's-sync) t2 (v2-in-div-p st)) (cons 'err "T2_sm80: divergent barrier sync"))
+          ((and (mem-sym-p tag '(s-sync s-return)) t2 (not (v2-drained-p st)))
+           (cons 'err (cat "T2_sm80: undrained cp.async before " (str tag))))
+          ((eq tag 's-sync)
+           (cons 'ok (v2state-with-cp-gdsts (v2state-with-cp-udsts (v2state-with-cp-srcs st (map)) (map)) nil)))
+          ((eq tag 's-return) (cons 'ok (if (fx> (v2state-div-depth st) 0) (v2state-with-saw-div-ret st t) st)))
+          ((eq tag 's-if) (v2-check-if s cx st))
+          ((eq tag 's-while)
+           (if (and (fx= n 4) (plist-p (nth 2 s))) (v2-loop-fp s cx st (v2ctx-max-fuel cx) 0) (cons 'err "malformed s-while")))
+          ((eq tag 's-e2m1-decode4) (v2-check-e2m1 s cx st))
+          (t (cons 'err (cat "unknown GIR statement tag: " (str tag))))))))
+  ;; Validates a statement list, threading V2State.
+  (def- v2-check-stmts ((ss (list any)) (cx V2Ctx) (st V2State)) -> (pair sym any)
+    (if (null ss) (cons 'ok st) (let ((r (v2-check-stmt (car ss) cx st))) (if (eq (car r) 'ok) (v2-check-stmts (cdr ss) cx (cdr r)) r))))
+  ;; Builds (param-map uniform-set decl-map): pmap maps name -> (kind . elem-ty), scalar params are uniform
+  ;; and map to their elem-ty symbol in decl-map (slice params map to (kind . elem-ty) so e-var rejects them
+  ;; while s-let still cannot shadow them); or an error string.
+  (def- v2-params ((ps any) (pm any) (uv any) (dm any)) -> any
+    (cond ((null ps) (list pm uv dm))
+          ((not (and (pairp ps) (ir/girparam-p (car ps)))) "verify-kernel-v2: malformed parameter list")
+          ((has pm (ir/girparam-name (car ps))) (cat "verify-kernel-v2: duplicate parameter " (ir/girparam-name (car ps))))
+          ((not (mem-sym-p (ir/girparam-kind (car ps)) '(scalar slice-ro slice-mut))) "verify-kernel-v2: invalid parameter kind")
+          ((not (and (ir/v2-ty-p (ir/girparam-elem-ty (car ps))) (fx> (ir/ty-bytes (ir/girparam-elem-ty (car ps))) 0)))
+           (cat "T1: invalid parameter element type " (str (ir/girparam-elem-ty (car ps)))))
+          (t (let* ((p (car ps)) (nm (ir/girparam-name p)) (kd (ir/girparam-kind p)) (et (ir/girparam-elem-ty p)))
+               (v2-params (cdr ps) (put pm nm (cons kd et)) (if (eq kd 'scalar) (put uv nm t) uv)
+                          (put dm nm (if (eq kd 'scalar) et (cons kd et))))))))
+  ;; Builds (smap . smem-syms) from static GirSmem list, rejecting malformed, duplicate, or colliding smem_<san> names.
+  (def- v2-smems ((ss any) (acc any) (syms any)) -> any
+    (cond ((null ss) (cons acc syms))
+          ((or (not (pairp ss)) (not (ir/girsmem-p (car ss))) (not (stringp (ir/girsmem-name (car ss))))
+               (fx= (len (v2-ptx-ident (ir/girsmem-name (car ss)))) 0)
+               (not (ir/v2-ty-p (ir/girsmem-elem-ty (car ss))))
+               (fx<= (ir/ty-bytes (ir/girsmem-elem-ty (car ss))) 0)
+               (not (int-p (ir/girsmem-count (car ss)))) (<= (ir/girsmem-count (car ss)) 0))
+           nil)
+          (t (let* ((g (car ss)) (nm (ir/girsmem-name g)) (sn (cat "smem_" (v2-ptx-ident nm))))
+               (if (or (has acc nm) (has syms sn)) nil
+                 (v2-smems (cdr ss) (put acc nm (list (ir/girsmem-elem-ty g) (ir/ty-bytes (ir/girsmem-elem-ty g)) (ir/girsmem-count g)))
+                           (put syms sn t)))))))
+  ;; Pre-checks all s-extern-smem declarations across the whole kernel body for duplicates or static SMEM collisions.
+  (def- v2-prescan-ext ((ss any) (smap any) (seen any)) -> any
+    (if (not (pairp ss)) (cons 'ok seen)
+      (let ((s (car ss)))
+        (cond
+          ((and (node-p s) (eq (car s) 's-extern-smem) (fx= (length s) 3) (stringp (nth 2 s)))
+           (let ((nm (nth 2 s)))
+             (cond ((not (v2-valid-ptx-sym-p nm)) (cons 'err (cat "T1: invalid extern shared memory identifier: " nm)))
+                   ((or (has smap nm) (has seen nm)) (cons 'err (cat "T1: duplicate or colliding shared memory name: " nm)))
+                   (t (v2-prescan-ext (cdr ss) smap (put seen nm t))))))
+          ((and (node-p s) (eq (car s) 's-if) (fx= (length s) 5))
+           (let ((r1 (v2-prescan-ext (nth 2 s) smap seen)))
+             (if (not (eq (car r1) 'ok)) r1
+               (let ((r2 (v2-prescan-ext (nth 3 s) smap (cdr r1))))
+                 (if (not (eq (car r2) 'ok)) r2 (v2-prescan-ext (cdr ss) smap (cdr r2)))))))
+          ((and (node-p s) (eq (car s) 's-while) (fx= (length s) 4))
+           (let ((r1 (v2-prescan-ext (nth 2 s) smap seen)))
+             (if (not (eq (car r1) 'ok)) r1 (v2-prescan-ext (cdr ss) smap (cdr r1)))))
+          (t (v2-prescan-ext (cdr ss) smap seen))))))
+  ;; Runs the combined T1/T2 walk over kernel k for target (info ti) and PTX ISA isa; t2 enables barrier rules.
+  (def- v2-run ((k ir/GirKernel) (target sym) (ti any) (isa i64) (t2 bool)) -> (pair sym any)
+    (let* ((pr (v2-params (ir/girkernel-params k) (map) (map) (map)))
+           (smr (v2-smems (ir/girkernel-smem k) (map) (map)))
+           (bx (ir/girkernel-bx k)) (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k))
+           (bs (* bx (* by bz))))
+      (cond ((stringp pr) (cons 'err pr))
+            ((null smr) (cons 'err "verify-kernel-v2: malformed or duplicate shared memory list"))
+            ((not (null (ir/girkernel-aliases k)))
+             (cons 'err "v2 kernels with declared aliases are not supported; prove disjointness via verify-phys-alias-p/verify-phys-views-p"))
+            ((not (plist-p (ir/girkernel-body k))) (cons 'err "verify-kernel-v2: body must be a proper list"))
+            (t (let ((pe (v2-prescan-ext (ir/girkernel-body k) (car smr) (cdr smr))))
+                 (if (not (eq (car pe) 'ok)) pe
+                   (let* ((mf (imin 64 (fx+ (len (v2-count-muts (ir/girkernel-body k) (map))) 18)))
+                          (warps (if (> bs 0) (fx/ (fx+ bs 31) 32) 1))
+                          (sb0 (v2-static-smem-layout-bytes (ir/girkernel-smem k)))
+                          (max-dyn (imax 0 (fx- (nth 1 ti) (if (fx< sb0 0) 0 sb0)))))
+                     (v2-check-stmts (ir/girkernel-body k)
+                                     (make-v2ctx (nth 2 ti) isa target (nth 0 pr) (and (> bs 0) (= (mod bs 32) 0))
+                                                 mf bx by bz warps max-dyn)
+                                     (make-v2state (map) (car smr) (cdr smr) nil nil t2 0 0 16 (map) (map) nil 0 0 nil
+                                                   (nth 1 pr) (nth 1 pr) nil (map) (map) nil
+                                                   (nth 2 pr) 256 (map) (map) (map))))))))))
+  ;; Verifies PAG-1a zero-.local reg-array indexing, .extern .shared alignment, and v2 forms across kernel k.
+  (def verify-no-local-reg-array-p ((k ir/GirKernel)) -> (pair sym any)
+    (if (not (ir/girkernel-p k)) (cons 'err "verify-no-local-reg-array-p: expected GirKernel")
+      (let ((r (v2-run k 'sm_89 (target-info 'sm_89) 99 nil))) (if (eq (car r) 'ok) (cons 'ok k) r))))
+
+  ;; --- T3_core: SMEM opt-in & exact 4-subpartition occupancy + setmaxnreg bounds ---
+
+  ;; Computes exact aligned static SMEM byte total matching ptx_emit_sm80:sm80-static-smems, or -1 on invalid entry.
+  (def- v2-static-smem-layout-go ((ss any) (off i64)) -> i64
+    (cond ((null ss) off)
+          ((or (not (pairp ss)) (not (ir/girsmem-p (car ss)))) -1)
+          (t (let* ((g (car ss)) (cnt (ir/girsmem-count g)) (esz (ir/ty-bytes (ir/girsmem-elem-ty g))))
+               (cond ((or (not (int-p cnt)) (<= cnt 0) (fx<= esz 0)) -1)
+                     ((or (> cnt 100000000) (fx> off 1000000000)) 1000000000)
+                     (t (let* ((size (fx* cnt esz)) (al (if (fx>= size 128) 128 16))
+                               (end (fx+ (fxand (fx+ off (fx- al 1)) (fx- 0 al)) size)))
+                          (v2-static-smem-layout-go (cdr ss) end))))))))
+  ;; Returns exact aligned static SMEM byte total for GirSmem list smems (matching sm80-static-smems), or -1 if malformed.
+  (def v2-static-smem-layout-bytes ((smems (list any))) -> i64 (v2-static-smem-layout-go smems 0))
+  ;; Verifies shared memory requirement smem-bytes fits within [0, max-smem-optin].
+  (def smem-optin-ok-p ((smem-bytes i64) (max-smem-optin i64)) -> bool
+    (and (fx>= smem-bytes 0) (fx>= max-smem-optin 0) (fx<= smem-bytes max-smem-optin)))
+  ;; Computes exact 256-register-granularity warp register allocation max(256, ceil(r*32 / 256)*256), capped above 512 to prevent overflow.
+  (def subpartition-regs-per-warp ((r-actual i64)) -> i64
+    (cond ((fx<= r-actual 0) 256)
+          ((fx> r-actual 512) 16640)
+          (t (let ((a (fx* (fx/ (fx+ (fx* r-actual 32) 255) 256) 256))) (if (fx< a 256) 256 a)))))
+  ;; Computes exact CTAs/SM residency capped by both 4-subpartition registers and SM limits (<= 32 CTAs, <= 64 warps).
+  (def subpartition-ctas-per-sm ((r-actual i64) (n-threads i64)) -> i64
+    (if (or (fx<= r-actual 0) (fx> r-actual 512) (fx<= n-threads 0) (fx> n-threads 2048)) 0
+      (let* ((warps (fx/ (fx+ n-threads 31) 32))
+             (reg-ctas (fx/ (fx* (fx/ 16384 (subpartition-regs-per-warp r-actual)) 4) warps)))
+        (imin reg-ctas (imin 32 (fx/ 64 warps))))))
+  ;; Checks all 4 Hopper/Ampere 4-subpartition occupancy & setmaxnreg inequalities.
+  (def verify-subpartition-occupancy-p ((r-actual i64) (n-threads i64) (min-ctas i64)
+                                        (r-min-req i64) (max-init-dec i64) (min-init-inc i64)) -> bool
+    (and (fx>= r-actual r-min-req) (fx>= (subpartition-ctas-per-sm r-actual n-threads) (if (fx> min-ctas 1) min-ctas 1))
+         (fx<= max-init-dec r-actual) (fx<= r-actual min-init-inc)))
+  ;; Returns t iff the FP8 PTX ISA floors hold (sm_89 via the Lean-exact rule; FP8 MMA >= 8.4, cvt >= 8.1 elsewhere).
+  (def- fp8-isa-ok-p ((target sym) (cvt bool) (mma bool) (isa i64)) -> bool
+    (if (eq target 'sm_89) (verify-sm89-fp8-version-p cvt mma isa) (and (or (not mma) (fx>= isa 84)) (or (not cvt) (fx>= isa 81)))))
+  ;; Internal full v2 static verification returning (ok . final-V2State) or (err . msg).
+  (def- verify-kernel-v2-state ((k ir/GirKernel) (target sym) (max-ptx-isa i64)) -> (pair sym any)
+    (let ((ti (target-info target)))
+      (cond
+        ((not (ir/girkernel-p k)) (cons 'err "verify-kernel-v2: expected GirKernel"))
+        ((null ti) (cons 'err (cat "verify-kernel-v2: unsupported target " (str target))))
+        ((fx< max-ptx-isa (car ti)) (cons 'err "T1: max-ptx-isa below target floor"))
+        ((let ((bx (ir/girkernel-bx k)) (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k)))
+           (or (fx<= bx 0) (fx<= by 0) (fx<= bz 0) (fx> bx 1024) (fx> by 1024) (fx> bz 64) (fx> (fx* (fx* bx by) bz) 1024)))
+         (cons 'err "T3_core: invalid block dimensions"))
+        (t (let ((sb (v2-static-smem-layout-bytes (ir/girkernel-smem k))))
+             (if (not (and (fx>= sb 0) (smem-optin-ok-p sb (nth 1 ti))))
+               (cons 'err "T3_core: shared memory exceeds opt-in limit")
+               (let ((r (v2-run k target ti max-ptx-isa t)))
+                 (cond ((not (eq (car r) 'ok)) r)
+                       ((not (fp8-isa-ok-p target (v2state-has-fp8-cvt (cdr r)) (v2state-has-fp8-mma (cdr r)) max-ptx-isa))
+                        (cons 'err "T1: FP8 PTX ISA requirement not satisfied"))
+                       ((not (v2-drained-p (cdr r))) (cons 'err "T2_sm80: undrained cp.async at kernel exit"))
+                       ((not (smem-optin-ok-p (fx+ sb (v2state-ext-smem-req (cdr r))) (nth 1 ti)))
+                        (cons 'err "T3_core: static + extern shared memory exceeds opt-in limit"))
+                       (t r)))))))))
+  ;; Runs full v2 static verification on GirKernel k combining T1, T2_sm80, v1 slice safety, and T3_core.
+  (def verify-kernel-v2 ((k ir/GirKernel) (target sym) (max-ptx-isa i64)) -> (pair sym any)
+    (let ((r (verify-kernel-v2-state k target max-ptx-isa))) (if (eq (car r) 'ok) (cons 'ok k) r)))
+  ;; Returns (ok . min-dynamic-smem-bytes) required at launch for all verified extern shared-memory accesses in k.
+  (def v2-required-extern-smem-bytes ((k ir/GirKernel) (target sym) (max-ptx-isa i64)) -> (pair sym any)
+    (let ((r (verify-kernel-v2-state k target max-ptx-isa)))
+      (if (eq (car r) 'ok) (cons 'ok (v2state-ext-smem-req (cdr r))) r)))
+
+  ;; --- T5: Suffix-aware offline ptxas matrix, authoritative route gate, & L2 cache ---
+
+  ;; Evaluates suffix-aware offline ptxas admission over Lean arch/bundle codes 0..10.
+  (def ptxas-target-admits-code-p ((arch-code i64) (bundle-code i64)) -> bool
+    (cond ((or (fx< arch-code 0) (fx> arch-code 9)) nil)
+          ((fx= bundle-code 0) t)
+          ((mem-sym-p bundle-code '(1 2 3 5 7)) (fx>= arch-code bundle-code))
+          ((mem-sym-p bundle-code '(4 6 8 9)) (fx= arch-code bundle-code))
+          ((fx= bundle-code 10) (or (fx= arch-code 6) (fx= arch-code 8)))
+          (t nil)))
+  ;; Evaluates authoritative Step-1 request route gate before L1/L2 cache or PTX/CUBIN load.
+  (def route-gate-admits-p ((backend-cuda bool) (cc-maj i64) (cc-min i64) (max-smem-optin i64)
+                            (req-smem i64) (has-tma bool) (has-launch-ex bool) (needs-launch-ex bool)
+                            (route-kind i64) (has-flash-b128 bool) (env-dis-sm90a bool) (env-dis-fa4 bool)) -> bool
+    (cond
+      ((not (and backend-cuda (smem-optin-ok-p req-smem max-smem-optin) (or (not needs-launch-ex) has-launch-ex))) nil)
+      ((fx= route-kind 0) t)
+      ((fx= route-kind 1) has-flash-b128)
+      ((fx= route-kind 2) (and (fx= cc-maj 9) (fx= cc-min 0) has-tma (not env-dis-sm90a)))
+      ((fx= route-kind 3) (and (fx= cc-maj 10) has-tma (fx>= max-smem-optin 199680) (not env-dis-fa4)))
+      (t nil)))
+  ;; Verifies all 6 authenticated L2 cache record framing and key-equality invariants.
+  (def cache-record-valid-p ((req-key-eq bool) (kind-eq bool) (route-meta-eq bool)
+                             (hash-ok bool) (eof-exact bool) (no-nul-ptx bool)) -> bool
+    (and req-key-eq kind-eq route-meta-eq hash-ok eof-exact no-nul-ptx))
+  ;; Authenticates a cache record against the request: exact key, route, and kind equality (non-empty key)
+  ;; plus a non-empty payload; callers never pass pre-computed equality flags.
+  (def cache-record-auth-valid-p ((rec-key any) (req-key any) (rec-route any) (req-route any)
+                                  (rec-kind any) (req-kind any) (payload-nonempty bool)) -> bool
+    (and (not (null rec-key)) (not (equal rec-key "")) (equal rec-key req-key)
+         (equal rec-route req-route) (equal rec-kind req-kind) (eq payload-nonempty t)))
+
+  ;; --- T6: Vector-clock non-aliasing, 4-phase pins, lazy recycle, in-place, & phys alias ---
+
+  ;; Single-pass check that all a[k] <= b[k] with at least one strict a[k] < b[k].
+  (def- vc-hb-loop ((xs (list i64)) (ys (list i64)) (strict bool)) -> bool
+    (cond ((and (null xs) (null ys)) strict) ((or (null xs) (null ys) (fx> (car xs) (car ys))) nil)
+          (t (vc-hb-loop (cdr xs) (cdr ys) (or strict (fx< (car xs) (car ys)))))))
+  ;; Returns t iff vector clock a strictly happens before b (nil when a == b, proving same-command non-aliasing).
+  (def vc-strict-happens-before-p ((a (list i64)) (b (list i64))) -> bool (vc-hb-loop a b nil))
+  ;; Verifies arena slab reuse safety: strict vector-clock happens-before and all 4 pin counts == 0.
+  (def arena-reuse-safe-p ((last-use-vc (list i64)) (first-write-vc (list i64))
+                           (cap-pin i64) (graph-pin i64) (exec-pin i64) (inflight-pin i64)) -> bool
+    (and (fx= cap-pin 0) (fx= graph-pin 0) (fx= exec-pin 0) (fx= inflight-pin 0) (vc-strict-happens-before-p last-use-vc first-write-vc)))
+  ;; O(1) lazy generation-tagged column projection: returns stamp when entry-gen == cur-gen, else 0.
+  (def lazy-proj-col ((entry-gen i64) (cur-gen i64) (stamp i64)) -> i64 (if (fx= entry-gen cur-gen) stamp 0))
+  ;; Verifies all 7 T6 per-coordinate recycle preconditions (CE_COMPLETED, frozen, drained, non-negative seqs, col+row clear, stream-id).
+  (def verify-coord-recycle-p ((wait-state i64) (draining i64) (active-syncs i64) (drain-seq i64) (reset-seq i64)
+                               (col-k-cleared bool) (row-k-all-zero bool) (stream-id-match bool)) -> bool
+    (and (fx= wait-state 3) (fx= draining 1) (fx= active-syncs 0) (fx>= drain-seq 0) (fx>= reset-seq 0)
+         (fx= drain-seq reset-seq) col-k-cleared row-k-all-zero stream-id-match))
+  ;; Scans one matrix row i from column j: exactly n non-negative integer entries, zero column-k entry when
+  ;; i != k, and all-zero entries when i == k. O(n) per row.
+  (def- vc-row-ok-p ((row any) (i i64) (j i64) (k i64) (n i64)) -> bool
+    (cond ((null row) (fx= j n))
+          ((or (fx>= j n) (not (pairp row)) (not (int-p (car row))) (< (car row) 0)) nil)
+          ((and (not (= (car row) 0)) (or (fx= i k) (fx= j k))) nil)
+          (t (vc-row-ok-p (cdr row) i (fx+ j 1) k n))))
+  ;; Scans the square n x n vector-clock matrix from row i (ragged or short matrices fail). Linear in its size.
+  (def- vc-rows-ok-p ((rows any) (i i64) (k i64) (n i64)) -> bool
+    (cond ((null rows) (fx= i n))
+          ((or (fx>= i n) (not (pairp rows))) nil)
+          (t (and (vc-row-ok-p (car rows) i 0 k n) (vc-rows-ok-p (cdr rows) (fx+ i 1) k n)))))
+  ;; Checks stream-id table sids has length n of non-negative ints and sids[k] == exp-sid.
+  (def- sids-ok-p ((sids any) (i i64) (k i64) (n i64) (exp-sid any) (matched bool)) -> bool
+    (cond ((null sids) (and (fx= i n) matched))
+          ((or (fx>= i n) (not (pairp sids)) (not (int-p (car sids))) (< (car sids) 0)) nil)
+          (t (sids-ok-p (cdr sids) (fx+ i 1) k n exp-sid (or matched (and (fx= i k) (= (car sids) exp-sid)))))))
+  ;; Returns t iff hs is a proper list of (coord gen) 2-element non-negative integer pairs with no live handle
+  ;; matching (k, gen-before).
+  (def- handles-ok-p ((hs any) (k i64) (gen-before any)) -> bool
+    (cond ((null hs) t)
+          ((not (pairp hs)) nil)
+          ((let ((h (car hs)))
+             (and (plist-p h) (fx= (length h) 2) (int-p (nth 0 h)) (int-p (nth 1 h)) (>= (nth 0 h) 0) (>= (nth 1 h) 0)
+                  (not (and (= (nth 0 h) k) (= (nth 1 h) gen-before)))))
+           (handles-ok-p (cdr hs) k gen-before))
+          (t nil)))
+  ;; Structured T6 coordinate recycle (exact 13-arg parity with Lean coordRecycleMatrixValid, all Nat args >= 0).
+  (def verify-coord-recycle-matrix-p ((k any) (n any) (vc-mat any) (stream-ids any) (expected-sid any)
+                                      (wait-state any) (retired-p any) (gen-before any) (gen-after any)
+                                      (live-handles any) (active-syncs any) (drain-seq any)
+                                      (reset-seq any)) -> bool
+    (and (fixnump k) (fixnump n) (> n 0) (>= k 0) (< k n) (int-p expected-sid) (>= expected-sid 0)
+         (int-p wait-state) (= wait-state 3) (eq retired-p t) (int-p gen-before) (int-p gen-after)
+         (>= gen-before 0) (>= gen-after 0) (= gen-after (+ gen-before 1))
+         (int-p active-syncs) (= active-syncs 0) (int-p drain-seq) (int-p reset-seq)
+         (>= drain-seq 0) (>= reset-seq 0) (= drain-seq reset-seq)
+         (vc-rows-ok-p vc-mat 0 k n) (sids-ok-p stream-ids 0 k n expected-sid nil)
+         (handles-ok-p live-handles k gen-before)))
+
+  ;; In-place scan context: input/output slice names, block width bx, and whether the block is 1-D (by = bz = 1).
+  (struct IpCx (in-s str) (out-s str) (bx i64) (oned bool))
+  ;; In-place scan state: SSA versions (and shared version/body-id counter), cur-read (dominating versioned
+  ;; in-slice read index on all paths), any-read (unique versioned in-slice read index across ANY path,
+  ;; propagated across all branches including non-writing and nested s-if), write flags, lin (name -> id of
+  ;; branch/loop body that bound it to a global linear index), open body ids, current body id, and dirty set.
+  (struct IpState
+    (var-ver any) (ver-cnt i64) (cur-read any) (any-read any) (saw-write bool) (matched-rw bool) (unsafe bool)
+    (lin any) (open any) (bid i64) (dirty any))
+  ;; Annotates every variable reference in expression e with its current SSA version ID (all node kinds).
+  (def- ip-ver-expr ((e any) (vv any)) -> any
+    (cond ((not (node-p e)) e)
+          ((and (eq (car e) 'e-var) (fx= (length e) 3)) (list 'e-var (nth 1 e) (nth 2 e) (get-or vv (nth 2 e) 0)))
+          (t (cons (car e) (ip-ver-list (cdr e) vv nil)))))
+  ;; Versions each element of a node tail.
+  (def- ip-ver-list ((xs (list any)) (vv any) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (ip-ver-list (cdr xs) vv (cons (ip-ver-expr (car xs) vv) acc))))
+  ;; Returns t iff e is exactly the SIMT coordinate w.
+  (def- coord-is-p ((e any) (w sym)) -> bool (and (plist-p e) (fx= (length e) 3) (eq (car e) 'e-coord) (eq (nth 2 e) w)))
+  ;; Returns t iff e is an e-binop with operator op.
+  (def- binop-p ((e any) (op sym)) -> bool (and (plist-p e) (fx= (length e) 5) (eq (car e) 'e-binop) (eq (nth 2 e) op)))
+  ;; Returns t iff e is bid-x * width (bdim-x / ntid-x coordinate or the literal bx) in either operand order.
+  (def- bid-stride-p ((e any) (bx i64)) -> bool
+    (and (binop-p e 'mul) (idx-ty-p (nth 1 e))
+         (let ((w (cond ((coord-is-p (nth 3 e) 'bid-x) (nth 4 e)) ((coord-is-p (nth 4 e) 'bid-x) (nth 3 e)) (t nil))))
+           (or (coord-is-p w 'bdim-x) (coord-is-p w 'ntid-x) (let ((v (lit-val w))) (and (not (null v)) (= v bx)))))))
+  ;; Returns t iff literal value v is a translation offset with |v| <= 65536.
+  (def- small-off-p ((v any)) -> bool (and (not (null v)) (<= v 65536) (>= v -65536)))
+  ;; Returns t iff e is a global linear thread index: exactly tid-x + bid-x * width (either order), a variable
+  ;; bound to one in an open body, a translation g + c / c + g / g - c with |c| <= 65536 (a bijection even
+  ;; under i32 wraparound), or a widening i64/u64 cast of one. No scaling arm: k * g, g << s, and masks are
+  ;; never accepted, so wrapping products such as 65536 * g cannot collide.
+  (def- ip-gid-p ((e any) (cx IpCx) (st IpState)) -> bool
+    (cond ((not (node-p e)) nil)
+          ((and (eq (car e) 'e-var) (fx= (length e) 3))
+           (let ((b (get-or (ipstate-lin st) (nth 2 e) nil))) (and (not (null b)) (has (ipstate-open st) b))))
+          ((and (binop-p e 'add) (idx-ty-p (nth 1 e)))
+           (or (and (coord-is-p (nth 3 e) 'tid-x) (bid-stride-p (nth 4 e) (ipcx-bx cx)))
+               (and (coord-is-p (nth 4 e) 'tid-x) (bid-stride-p (nth 3 e) (ipcx-bx cx)))
+               (and (small-off-p (lit-val (nth 4 e))) (ip-gid-p (nth 3 e) cx st))
+               (and (small-off-p (lit-val (nth 3 e))) (ip-gid-p (nth 4 e) cx st))))
+          ((and (binop-p e 'sub) (idx-ty-p (nth 1 e))) (and (small-off-p (lit-val (nth 4 e))) (ip-gid-p (nth 3 e) cx st)))
+          ((and (eq (car e) 'e-cast) (fx= (length e) 4)) (and (mem-sym-p (nth 1 e) '(i64 u64)) (ip-gid-p (nth 3 e) cx st)))
+          (t nil)))
+  ;; Proves ix statically bijective across all threads of all CTAs: a 1-D block and a global linear index
+  ;; (bare tid-x collides across CTAs; constants, scales, shifts, masks, squares, and loads are rejected).
+  (def- ip-index-injective-p ((ix any) (cx IpCx) (st IpState)) -> bool
+    (and (ipcx-oned cx) (node-p ix) (ir/expr-pure-non-trapping-p ix) (ip-gid-p ix cx st)))
+  ;; Scans expressions for in-slice reads and cross-thread ops while tracking IpState.
+  (def- ip-scan-exprs ((es (list any)) (cx IpCx) (st IpState)) -> IpState
+    (if (or (null es) (ipstate-unsafe st)) st (ip-scan-exprs (cdr es) cx (ip-scan-expr (car es) cx st))))
+  ;; Scans one expression: cross-thread ops are unsafe; an in-slice read must use one pure injective index.
+  (def- ip-scan-expr ((e any) (cx IpCx) (st IpState)) -> IpState
+    (let ((tag (if (node-p e) (car e) nil)) (g (and (node-p e) (eq (car e) 'e-load-global))))
+      (cond
+        ((or (ipstate-unsafe st) (null tag)) st)
+        ((mem-sym-p tag '(e-shfl-down e-shfl-xor e-shfl-sync e-vote-sync e-redux-sync e-load-shared e-atomic-add e-atom-mem
+                          e-reg-array-get))
+         (ipstate-with-unsafe st t))
+        ((and (mem-sym-p tag '(e-load-global e-ld-mem)) (not (fx= (length e) (if g 4 6)))) (ipstate-with-unsafe st t))
+        ((mem-sym-p tag '(e-load-global e-ld-mem))
+         (let* ((sn (if g (nth 2 e) (nth 4 e))) (ix (if g (nth 3 e) (nth 5 e))) (s1 (ip-scan-expr ix cx st)))
+           (cond ((equal sn (ipcx-out-s cx)) (ipstate-with-unsafe s1 t))
+                 ((not (equal sn (ipcx-in-s cx))) s1)
+                 ((or (ipstate-unsafe s1) (ipstate-saw-write s1) (not (ip-index-injective-p ix cx s1))) (ipstate-with-unsafe s1 t))
+                 (t (let ((vx (ip-ver-expr ix (ipstate-var-ver s1))) (cr (ipstate-cur-read s1)) (ar (ipstate-any-read s1)))
+                      (if (and (or (null cr) (equal cr vx)) (or (null ar) (equal ar vx)))
+                        (ipstate-with-any-read (ipstate-with-cur-read s1 vx) vx)
+                        (ipstate-with-unsafe s1 t)))))))
+        (t (ip-scan-exprs (expr-kids e) cx st)))))
+  ;; Records local name := init: fresh SSA version, linear binding tagged with the current body id, write set.
+  (def- ip-def ((st IpState) (name any) (init any) (cx IpCx)) -> IpState
+    (let ((vc1 (fx+ (ipstate-ver-cnt st) 1)) (g (and (not (null init)) (ip-gid-p init cx st))))
+      (make-ipstate (put (ipstate-var-ver st) name vc1) vc1 (ipstate-cur-read st) (ipstate-any-read st) (ipstate-saw-write st)
+                    (ipstate-matched-rw st) (ipstate-unsafe st) (put (ipstate-lin st) name (if g (ipstate-bid st) nil))
+                    (ipstate-open st) (ipstate-bid st) (put (ipstate-dirty st) name t))))
+  ;; Records per-lane opaque definitions of names (fresh versions, never linear).
+  (def- ip-defs ((st IpState) (names (list any)) (cx IpCx)) -> IpState
+    (if (null names) st (ip-defs (ip-def st (car names) nil cx) (cdr names) cx)))
+  ;; Scans s-store-global / s-st-mem: an out-slice write must repeat both the dominating read and any-read index.
+  (def- ip-scan-store ((s any) (cx IpCx) (st IpState)) -> IpState
+    (let ((g (eq (car s) 's-store-global)))
+      (if (not (fx= (length s) (if g 5 7))) (ipstate-with-unsafe st t)
+        (let* ((sn (if g (nth 1 s) (nth 4 s))) (ix (if g (nth 3 s) (nth 5 s)))
+               (s1 (ip-scan-expr (if g (nth 4 s) (nth 6 s)) cx (ip-scan-expr ix cx st)))
+               (cr (ipstate-cur-read s1)) (ar (ipstate-any-read s1)) (vx (ip-ver-expr ix (ipstate-var-ver s1))))
+          (cond ((equal sn (ipcx-in-s cx)) (ipstate-with-unsafe s1 t))
+                ((not (equal sn (ipcx-out-s cx))) s1)
+                ((and (not (ipstate-unsafe s1)) (not (null cr)) (not (null ar)) (ip-index-injective-p ix cx s1)
+                      (equal cr vx) (equal ar vx))
+                 (ipstate-with-matched-rw (ipstate-with-saw-write s1 t) t))
+                (t (ipstate-with-unsafe s1 t)))))))
+  ;; Opens a fresh branch/loop body below s0: new body id (shared counter), marked open, empty write set.
+  (def- ip-open-body ((s0 IpState)) -> IpState
+    (let ((id (fx+ (ipstate-ver-cnt s0) 1)))
+      (ipstate-with-dirty (ipstate-with-bid (ipstate-with-open (ipstate-with-ver-cnt s0 id) (put (ipstate-open s0) id t)) id) (map))))
+  ;; Gives every name of ks (the smaller branch's write set) a fresh version and a non-linear binding.
+  (def- ip-join-ver ((ks (list any)) (vv any) (lin any) (vc i64)) -> (list any)
+    (if (null ks) (list vv lin vc) (ip-join-ver (cdr ks) (put vv (car ks) (fx+ vc 1)) (put lin (car ks) nil) (fx+ vc 1))))
+  ;; Scans an s-if: merges any-read across both branches (even non-writing or nested s-if branches) so any
+  ;; kernel-wide index disagreement fails closed, while clearing cur-read whenever only one branch read.
+  (def- ip-scan-if ((s any) (cx IpCx) (st IpState)) -> IpState
+    (let* ((s0 (ip-scan-expr (nth 1 s) cx st)) (bt (ip-scan-stmts (nth 2 s) cx (ip-open-body s0)))
+           (be (ip-scan-stmts (nth 3 s) cx (ip-open-body (ipstate-with-ver-cnt s0 (ipstate-ver-cnt bt)))))
+           (w0 (ipstate-saw-write s0)) (r0 (ipstate-cur-read s0)) (a0 (ipstate-any-read s0))
+           (rt (ipstate-cur-read bt)) (re (ipstate-cur-read be)) (at (ipstate-any-read bt)) (ae (ipstate-any-read be))
+           (am (if (not (null at)) at ae))
+           (wt (and (ipstate-saw-write bt) (not w0))) (we (and (ipstate-saw-write be) (not w0)))
+           (tl (fx>= (len (ipstate-dirty bt)) (len (ipstate-dirty be)))) (lg (if tl bt be)) (sm (if tl be bt))
+           (jv (ip-join-ver (map-keys (ipstate-dirty sm)) (ipstate-var-ver lg) (ipstate-lin lg) (ipstate-ver-cnt be)))
+           (bad-ar (or (and (not (null at)) (not (null ae)) (not (equal at ae)))
+                       (and (not (null a0)) (not (null am)) (not (equal a0 am)))
+                       (and wt we (or (null at) (null ae) (not (equal at ae))))
+                       (and wt (not we) (or (not (equal re r0)) (not (equal ae a0))))
+                       (and we (not wt) (or (not (equal rt r0)) (not (equal at a0)))))))
+      (make-ipstate (nth 0 jv) (nth 2 jv) (if (equal rt re) rt nil) am
+                    (or (ipstate-saw-write bt) (ipstate-saw-write be)) (or (ipstate-matched-rw bt) (ipstate-matched-rw be))
+                    (or (ipstate-unsafe s0) (ipstate-unsafe bt) (ipstate-unsafe be) bad-ar)
+                    (nth 1 jv) (ipstate-open s0) (ipstate-bid s0)
+                    (set-union (ipstate-dirty s0) (set-union (ipstate-dirty bt) (ipstate-dirty be))))))
+  ;; Scans an s-while: neither the condition nor the body may touch either slice; loop-written names keep
+  ;; their unique body versions and are non-linear after the loop because the loop body is closed.
+  (def- ip-scan-while ((s any) (cx IpCx) (st IpState)) -> IpState
+    (let* ((s0 (ip-scan-expr (nth 1 s) cx (ipstate-with-any-read (ipstate-with-cur-read st nil) nil)))
+           (b0 (ip-open-body (make-ipstate (ipstate-var-ver s0) (ipstate-ver-cnt s0) nil nil nil nil nil
+                                           (ipstate-lin s0) (ipstate-open s0) 0 nil)))
+           (pr (ip-scan-stmts (nth 2 s) cx b0)))
+      (if (or (ipstate-unsafe s0) (not (null (ipstate-any-read s0))) (ipstate-unsafe pr) (not (null (ipstate-any-read pr)))
+              (ipstate-saw-write pr))
+        (ipstate-with-unsafe st t)
+        (ipstate-with-dirty (ipstate-with-lin (ipstate-with-var-ver (ipstate-with-ver-cnt st (ipstate-ver-cnt pr)) (ipstate-var-ver pr))
+                                              (ipstate-lin pr))
+                            (set-union (ipstate-dirty st) (ipstate-dirty pr))))))
+  ;; Scans one statement for the :in-place-safe footprint; unknown tags and cross-thread statements fail closed.
+  (def- ip-scan-stmt ((s any) (cx IpCx) (st IpState)) -> IpState
+    (let ((tag (if (node-p s) (car s) nil)) (n (if (node-p s) (length s) 0)))
+      (cond
+        ((mem-sym-p tag '(s-reg-array s-extern-smem s-cp-async-commit s-cp-async-wait s-cp-async-wait-all s-return)) st)
+        ((and (mem-sym-p tag '(s-let s-set)) (fx= n 4) (stringp (nth 1 s))) (ip-def (ip-scan-expr (nth 3 s) cx st) (nth 1 s) (nth 3 s) cx))
+        ((and (eq tag 's-reg-array-set) (fx= n 5)) (ip-scan-exprs (list (nth 3 s) (nth 4 s)) cx st))
+        ((eq tag 's-e2m1-decode4) (ip-defs (ip-scan-exprs (sub-exprs (cdr s) nil) cx st) (sub-dests (cdr s) nil) cx))
+        ((mem-sym-p tag '(s-store-global s-st-mem)) (ip-scan-store s cx st))
+        ((and (eq tag 's-if) (fx= n 5)) (ip-scan-if s cx st))
+        ((and (eq tag 's-while) (fx= n 4)) (ip-scan-while s cx st))
+        (t (ipstate-with-unsafe st t)))))
+  ;; Scans a statement list for the :in-place-safe footprint.
+  (def- ip-scan-stmts ((ss any) (cx IpCx) (st IpState)) -> IpState
+    (cond ((or (null ss) (ipstate-unsafe st)) st) ((not (pairp ss)) (ipstate-with-unsafe st t))
+          (t (ip-scan-stmts (cdr ss) cx (ip-scan-stmt (car ss) cx st)))))
+  ;; Statically verifies per-thread identical injective read/write footprint, read strictly before write,
+  ;; agreeing branches, and zero cross-thread reads (sync, shared memory, atomics, warp ops fail closed).
+  ;; Launch preconditions the caller must enforce: a 1-D grid (gridDim.y == 1 && gridDim.z == 1, since the
+  ;; linear index ignores bid-y/bid-z) and at most 2^31 threads in total when the index is computed in i32;
+  ;; the block itself must be 1-D (by == 1 && bz == 1), which is checked here.
+  (def verify-in-place-safe-kernel-p ((k ir/GirKernel) (in-slice str) (out-slice str)) -> bool
+    (let ((pin (if (ir/girkernel-p k) (ir/gir-find-param k in-slice) nil))
+          (pout (if (ir/girkernel-p k) (ir/gir-find-param k out-slice) nil)))
+      (if (or (null pin) (null pout) (not (mem-sym-p (ir/girparam-kind pin) '(slice-ro slice-mut)))
+              (not (eq (ir/girparam-kind pout) 'slice-mut)) (not (eq (ir/girparam-elem-ty pin) (ir/girparam-elem-ty pout))))
+        nil
+        (let* ((cx (make-ipcx in-slice out-slice (ir/girkernel-bx k) (and (= (ir/girkernel-by k) 1) (= (ir/girkernel-bz k) 1))))
+               (st (ip-scan-stmts (ir/girkernel-body k) cx (make-ipstate (map) 0 nil nil nil nil nil (map) (put (map) 0 t) 0 (map)))))
+          (and (not (ipstate-unsafe st)) (ipstate-matched-rw st))))))
+  ;; Checks Lean-aligned canonical interval disjointness over known backing domains {0, 1} (len > 0, no overflow).
+  (def phys-intervals-disjoint-p ((dom1 i64) (id1 i64) (off1 i64) (len1 i64) (dom2 i64) (id2 i64) (off2 i64) (len2 i64)) -> bool
+    (and (or (fx= dom1 0) (fx= dom1 1)) (or (fx= dom2 0) (fx= dom2 1))
+         (>= off1 0) (>= off2 0) (> len1 0) (> len2 0) (<= (+ off1 len1) (i64-max)) (<= (+ off2 len2) (i64-max))
+         (or (not (fx= dom1 dom2)) (not (= id1 id2)) (<= (+ off1 len1) off2) (<= (+ off2 len2) off1))))
+  ;; Exact strided byte span ((len - 1) * stride + 1) * eb of a view at byte offset off, or nil unless dom is a
+  ;; known domain {0, 1}, id is an integer, off >= 0, len, stride, eb > 0, and off + span <= i64-max. Every
+  ;; product is bounded by a division check before it is formed, so no intermediate ever exceeds i64.
+  (def- view-span ((dom any) (id any) (off any) (len any) (stride any) (eb any)) -> any
+    (if (not (and (int-p dom) (or (= dom 0) (= dom 1)) (int-p id) (int-p off) (int-p len) (int-p stride) (int-p eb)
+                  (>= off 0) (> len 0) (> stride 0) (> eb 0) (<= off (i64-max)) (<= len (i64-max)) (<= stride (i64-max))))
+      nil
+      (let ((a (- len 1)) (m (i64-max)))
+        (if (and (> a 0) (> stride (/ (- m 1) a))) nil
+          (let ((elems (+ (* a stride) 1)))
+            (if (> elems (/ m eb)) nil (let ((span (* elems eb))) (if (> off (- m span)) nil span))))))))
+  ;; Enforces PAG-6 physical aliasing: both views are validated first (known domains, off >= 0, len, stride,
+  ;; eb > 0, overflow-free strided byte spans), then admitted by an explicit staged proof, disjoint strided
+  ;; byte extents, or an exact in-place alias (identical canonical view under in-place-safe).
+  (def verify-phys-alias-p ((dom1 i64) (id1 i64) (off1 i64) (len1 i64) (stride1 i64) (eb1 i64)
+                            (dom2 i64) (id2 i64) (off2 i64) (len2 i64) (stride2 i64) (eb2 i64)
+                            (in-place-safe bool) (staged bool)) -> bool
+    (let ((s1 (view-span dom1 id1 off1 len1 stride1 eb1)) (s2 (view-span dom2 id2 off2 len2 stride2 eb2)))
+      (cond ((or (null s1) (null s2)) nil)
+            (staged t)
+            ((phys-intervals-disjoint-p dom1 id1 off1 s1 dom2 id2 off2 s2) t)
+            (t (and in-place-safe (= dom1 dom2) (= id1 id2) (= off1 off2) (= len1 len2) (= stride1 stride2) (= eb1 eb2))))))
+  ;; Converts VMM backing segments ((dom backing-id byte-off elem-len) ...) into byte extents (dom id start end),
+  ;; or 'bad on a malformed segment, unknown provenance (dom outside {0, 1}), empty length, or i64 overflow.
+  (def- seg-extents ((ss any) (eb any) (acc (list any))) -> any
+    (cond ((null ss) acc)
+          ((let ((g (if (pairp ss) (car ss) nil)))
+             (not (and (plist-p g) (fx= (length g) 4) (int-p (nth 0 g)) (or (= (nth 0 g) 0) (= (nth 0 g) 1)) (int-p (nth 1 g))
+                       (int-p (nth 2 g)) (int-p (nth 3 g)) (int-p eb) (> eb 0) (>= (nth 2 g) 0) (> (nth 3 g) 0)
+                       (<= (+ (nth 2 g) (* (nth 3 g) eb)) (i64-max)))))
+           'bad)
+          (t (let ((g (car ss)))
+               (seg-extents (cdr ss) eb (cons (list (nth 0 g) (nth 1 g) (nth 2 g) (+ (nth 2 g) (* (nth 3 g) eb))) acc))))))
+  ;; Orders extents by (dom, backing-id, start).
+  (def- ext-le-p ((a any) (b any)) -> bool
+    (or (< (nth 0 a) (nth 0 b))
+        (and (= (nth 0 a) (nth 0 b)) (or (< (nth 1 a) (nth 1 b)) (and (= (nth 1 a) (nth 1 b)) (<= (nth 2 a) (nth 2 b)))))))
+  ;; Merges two ext-le-p sorted extent lists.
+  (def- ext-merge ((a (list any)) (b (list any)) (acc (list any))) -> (list any)
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+          ((ext-le-p (car a) (car b)) (ext-merge (cdr a) b (cons (car a) acc))) (t (ext-merge a (cdr b) (cons (car b) acc)))))
+  ;; Splits xs into alternating halves for merge sort.
+  (def- ext-split ((xs (list any)) (l (list any)) (r (list any))) -> (pair (list any) (list any))
+    (if (null xs) (cons l r) (ext-split (cdr xs) r (cons (car xs) l))))
+  ;; O(m log m) merge sort of byte extents.
+  (def- ext-sort ((xs (list any))) -> (list any)
+    (if (or (null xs) (null (cdr xs))) xs (let ((h (ext-split xs nil nil))) (ext-merge (ext-sort (car h)) (ext-sort (cdr h)) nil))))
+  ;; Returns t iff sorted extents are pairwise disjoint (adjacent check suffices after sorting by start).
+  (def- ext-disjoint-p ((xs (list any))) -> bool
+    (cond ((or (null xs) (null (cdr xs))) t)
+          ((let ((a (car xs)) (b (car (cdr xs)))) (and (= (nth 0 a) (nth 0 b)) (= (nth 1 a) (nth 1 b)) (> (nth 3 a) (nth 2 b)))) nil)
+          (t (ext-disjoint-p (cdr xs)))))
+  ;; PAG-6 multi-interval VMM view check: every segment must have known provenance and no overflow; admitted when
+  ;; all segments are pairwise disjoint, as a single-interval exact in-place alias, or with an explicit staged proof.
+  (def verify-phys-views-p ((v1-segs any) (v2-segs any) (v1-eb any) (v2-eb any) (in-place-safe-p any) (staged-proof-p any)) -> bool
+    (let ((x1 (seg-extents v1-segs v1-eb nil)) (x2 (seg-extents v2-segs v2-eb nil)))
+      (cond ((or (eq x1 'bad) (eq x2 'bad) (null x1) (null x2)) nil)
+            ((eq staged-proof-p t) t)
+            ((ext-disjoint-p (ext-sort (append x1 x2))) t)
+            (t (and (eq in-place-safe-p t) (fx= (length x1) 1) (fx= (length x2) 1)
+                    (= v1-eb v2-eb) (equal v1-segs v2-segs))))))
+
+  ;; Returns t iff string s equals some element of xs.
+  (def- str-in-p ((s str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-p s (cdr xs)))))
+
+  ;; --- Oracle 2: delegated to ml.ptx_verify_o2 ---
+
+  ;; Oracle 2 structural PTX checker (re-exported from ml.ptx_verify_o2 for backwards compatibility).
+  (def verify-lowered-ptx-structure ((ptx-text str)) -> (pair sym any)
+    (o2/verify-lowered-ptx-structure ptx-text)))
