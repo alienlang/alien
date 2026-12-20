@@ -1,0 +1,624 @@
+;;; bench/ml_mobile/ampk_bench_driver.aln -- Pure-Alien unified AMPK timing adapter for Linux, macOS,
+;;; iOS, and Android (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 11.2, 11.3, and 11.4).
+;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -Os --caps ffi,io` and linked against
+;;; bench/ml_mobile/ampk_bench_driver.c + libampk.a.
+
+(import ampk_bench_mem :as bm)
+
+;; Platform shim declarations from bench/ml_mobile/ampk_bench_driver.c and public C API from ext/ml_mobile/ampk.h.
+(extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+(extern-c c-sampler-start "ampk_bench_sampler_start" () -> c-ptr)
+(extern-c c-sampler-stop "ampk_bench_sampler_stop" ((h c-ptr) (out-peak c-ptr)) -> i32)
+(extern-c c-mono-ns "ampk_bench_mono_ns" () -> u64)
+(extern-c c-snap-paging "ampk_bench_snap_paging" ((out-ru4 c-ptr) (out-ap5 c-ptr)) -> void)
+(extern-c c-read-p-cap "ampk_bench_read_p_cap" ((path c-ptr)) -> u32)
+(extern-c c-open "ampk_bench_open" ((path c-ptr) (threads u32) (weights u32) (backend u32) (mpol u32)
+                                    (ftier c-ptr) (ceiling u64) (nopin u32) (out-m c-ptr)
+                                    (ebuf c-ptr) (ecap u64)) -> i32)
+(extern-c c-sample-greedy "ampk_bench_sample_greedy" ((m c-ptr) (out-tok c-ptr)) -> i32)
+(extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
+(extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
+(extern-c c-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
+(extern-c c-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
+(extern-c c-metal-profile "ampk_metal_active_profile" ((m c-ptr)) -> u32)
+(extern-c c-close "ampk_close" ((m c-ptr)) -> void)
+
+;; Parsed CLI configuration for one timing trial (ok=nil indicates invalid flags).
+(struct BenchCfg
+  (ok bool) (has-model bool) (model str) (mode str) (weights str) (backend str) (mpol str) (ftier str)
+  (adapter-only i64) (nopin i64) (threads i64) (ceiling int) (gen i64) (eos i64)
+  (prompt (list i64)) (fixed (list i64)))
+
+;; Measured nanosecond intervals for JSON emission.
+(struct TimingNs (open-ns int) (pre-ns int) (ttft-ns int) (br-ns int) (dec-ns int))
+
+;; Five paging snapshot buffers spanning open/prefill/ttft/bridge/decode boundaries.
+(struct PagingSnaps (pg0 int) (pg-pre int) (pg1 int) (pg2 int) (pg3 int))
+
+;; Maximum uint64 value (2^64 - 1) for --ceiling parsing.
+(def- k-u64-max () -> int 18446744073709551615)
+;; Modulus 2^64 for unsigned 64-bit counter wraparound subtraction.
+(def- k-u64-mod () -> int 18446744073709551616)
+;; Maximum signed int32 value (2^31 - 1) for --eos and token ID parsing.
+(def- k-i32-max () -> i64 2147483647)
+;; Default memory ceiling (512 MiB).
+(def- k-default-ceiling () -> int 536870912)
+;; Usage text emitted on invalid CLI arguments (exit code 2).
+(def- usage-msg () -> str
+  (cat "usage: ampk_bench_driver [--adapter-only] --model <path> [--mode cold|warm] "
+       (cat "[--weights copy|map] [--backend auto|cpu|metal|metal-required] "
+            (cat "[--metal-policy any|strict] [--force-tier scalar|neon|dotprod|i8mm|wasm_simd128|wasm_relaxed] "
+                 "[--threads N] [--ceiling bytes] [--prompt csv] [--gen N] [--fixed csv] [--eos id] [--disable-pinning]"))))
+
+;; Sentinel invalid BenchCfg returned on CLI parse errors.
+(def- bad-cfg () -> BenchCfg
+  (make-BenchCfg nil nil "" "" "" "" "" "" 0 0 0 0 0 -1 nil nil))
+
+;; Parse an unsigned base-10 integer strictly within [0, hi] as i64; returns -1 on syntax or overflow error.
+(def- parse-i64-loop ((s str) (i i64) (n i64) (acc i64) (hi i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        -1
+        (let ((nv (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> nv hi) -1 (parse-i64-loop s (fx+ i 1) n nv hi)))))))
+
+;; Parse a strict base-10 non-negative i64 in [lo, hi] (no sign or whitespace); returns -1 on failure.
+(def- parse-i64-strict ((s str) (lo i64) (hi i64)) -> i64
+  (let ((n (len s)))
+    (if (fx<= n 0)
+      -1
+      (let ((v (parse-i64-loop s 0 n 0 hi)))
+        (if (or (fx< v 0) (fx< v lo)) -1 v)))))
+
+;; Parse an unsigned base-10 integer strictly within [0, hi] as arbitrary-precision int; returns -1 on error.
+(def- parse-u64-loop ((s str) (i i64) (n i64) (acc int) (hi int)) -> int
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        -1
+        (let ((nv (+ (* acc 10) (fx- b 48))))
+          (if (> nv hi) -1 (parse-u64-loop s (fx+ i 1) n nv hi)))))))
+
+;; Parse a strict base-10 unsigned integer in [lo, hi] (no sign or whitespace); returns -1 on failure.
+(def- parse-u64-strict ((s str) (lo int) (hi int)) -> int
+  (let ((n (len s)))
+    (if (fx<= n 0)
+      -1
+      (let ((v (parse-u64-loop s 0 n 0 hi)))
+        (if (or (< v 0) (< v lo)) -1 v)))))
+
+;; Parse one non-negative i32 token from s starting at i; returns (val . next-i) or (-1 . -1).
+(def- parse-csv-num ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons acc i)
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (let ((nv (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> nv (k-i32-max)) (cons -1 -1) (parse-csv-num s (fx+ i 1) n nv)))
+        (cons acc i)))))
+
+;; Tail-recursive parser for comma-separated non-negative i32 tokens (1..cap elements); returns reversed list or nil.
+(def- parse-csv-loop ((s str) (i i64) (n i64) (cnt i64) (cap i64) (acc (list i64))) -> (list i64)
+  (if (or (fx>= i n) (fx>= cnt cap))
+    nil
+    (let ((b0 (byte s i)))
+      (if (or (fx< b0 48) (fx> b0 57))
+        nil
+        (let* ((pr (parse-csv-num s i n 0))
+               (v (car pr))
+               (nx (cdr pr)))
+          (cond
+            ((fx< v 0) nil)
+            ((fx= nx n) (cons v acc))
+            ((and (fx= (byte s nx) 44) (fx< (fx+ nx 1) n))
+             (parse-csv-loop s (fx+ nx 1) n (fx+ cnt 1) cap (cons v acc)))
+            (t nil)))))))
+
+;; Reverse a list of i64 values in O(n).
+(def- rev-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (rev-i64 (cdr xs) (cons (car xs) acc))))
+
+;; Parse comma-separated non-negative i32 tokens (1..1024 entries); returns empty list on error.
+(def- parse-csv-i32 ((s str)) -> (list i64)
+  (let ((r (parse-csv-loop s 0 (len s) 0 1024 nil)))
+    (if (null r) nil (rev-i64 r nil))))
+
+;; Map --weights flag to AMPK_WEIGHTS_* enum (or -1 on invalid value).
+(def- parse-weights ((s str)) -> i64
+  (cond ((equal s "copy") 0) ((equal s "map") 1) (t -1)))
+
+;; Map --backend flag to AMPK_BACKEND_* enum (or -1 on invalid value).
+(def- parse-backend ((s str)) -> i64
+  (cond ((equal s "auto") 0) ((equal s "cpu") 1)
+        ((equal s "metal") 2) ((equal s "metal-required") 3) (t -1)))
+
+;; Map --metal-policy flag to AMPK_METAL_POLICY_* enum (or -1 on invalid value).
+(def- parse-mpol ((s str)) -> i64
+  (cond ((equal s "any") 0) ((equal s "strict") 1) (t -1)))
+
+;; True iff s is an allowed --force-tier selector.
+(def- valid-tier-p ((s str)) -> bool
+  (or (equal s "scalar") (equal s "neon") (equal s "dotprod")
+      (equal s "i8mm") (equal s "wasm_simd128") (equal s "wasm_relaxed")))
+
+;; Apply one key/value CLI option to cfg, returning an invalid BenchCfg on rejection.
+(def- apply-kv-flag ((flag str) (val str) (c BenchCfg)) -> BenchCfg
+  (cond
+    ((equal flag "--model") (BenchCfg-with-model (BenchCfg-with-has-model c t) val))
+    ((equal flag "--mode")
+     (if (or (equal val "warm") (equal val "cold")) (BenchCfg-with-mode c val) (bad-cfg)))
+    ((equal flag "--weights")
+     (if (fx>= (parse-weights val) 0) (BenchCfg-with-weights c val) (bad-cfg)))
+    ((equal flag "--backend")
+     (if (fx>= (parse-backend val) 0) (BenchCfg-with-backend c val) (bad-cfg)))
+    ((equal flag "--metal-policy")
+     (if (fx>= (parse-mpol val) 0) (BenchCfg-with-mpol c val) (bad-cfg)))
+    ((equal flag "--force-tier")
+     (if (valid-tier-p val) (BenchCfg-with-ftier c val) (bad-cfg)))
+    ((equal flag "--threads")
+     (let ((u (parse-i64-strict val 1 64)))
+       (if (fx< u 0) (bad-cfg) (BenchCfg-with-threads c u))))
+    ((equal flag "--ceiling")
+     (let ((u (parse-u64-strict val 1 (k-u64-max))))
+       (if (< u 0) (bad-cfg) (BenchCfg-with-ceiling c u))))
+    ((equal flag "--gen")
+     (let ((u (parse-i64-strict val 3 1024)))
+       (if (fx< u 0) (bad-cfg) (BenchCfg-with-gen c u))))
+    ((equal flag "--eos")
+     (let ((u (parse-i64-strict val 0 (k-i32-max))))
+       (if (fx< u 0) (bad-cfg) (BenchCfg-with-eos c u))))
+    ((equal flag "--prompt")
+     (let ((ps (parse-csv-i32 val)))
+       (if (null ps) (bad-cfg) (BenchCfg-with-prompt c ps))))
+    ((equal flag "--fixed")
+     (let ((fs (parse-csv-i32 val)))
+       (if (null fs) (bad-cfg) (BenchCfg-with-fixed c fs))))
+    (t (bad-cfg))))
+
+;; Parse CLI arguments into a BenchCfg, stopping immediately on the first invalid option.
+(def- parse-args-loop ((av (list str)) (c BenchCfg)) -> BenchCfg
+  (if (or (null av) (not (BenchCfg-ok c)))
+    c
+    (let ((flag (car av))
+          (rest (cdr av)))
+      (cond
+        ((equal flag "--adapter-only") (parse-args-loop rest (BenchCfg-with-adapter-only c 1)))
+        ((equal flag "--disable-pinning") (parse-args-loop rest (BenchCfg-with-nopin c 1)))
+        ((null rest) (bad-cfg))
+        (t (parse-args-loop (cdr rest) (apply-kv-flag flag (car rest) c)))))))
+
+;; Parse argv[1..] and enforce cross-flag constraints (--model required unless --adapter-only; --fixed >= --gen).
+(def- parse-args ((av (list str))) -> BenchCfg
+  (let* ((init (make-BenchCfg t nil "" "warm" "copy" "auto" "any" "" 0 0 2 (k-default-ceiling) 8 -1 nil nil))
+         (c (parse-args-loop av init)))
+    (cond
+      ((not (BenchCfg-ok c)) c)
+      ((fx= (BenchCfg-adapter-only c) 1) c)
+      (t
+       (let* ((pr (BenchCfg-prompt c))
+              (pr2 (if (null pr) (list 1 2 3) pr))
+              (fx (BenchCfg-fixed c))
+              (gn (BenchCfg-gen c)))
+         (if (or (not (BenchCfg-has-model c)) (and (not (null fx)) (fx< (len fx) gn)))
+           (bad-cfg)
+           (BenchCfg-with-prompt c pr2)))))))
+
+;; Write a list of i64 tokens into a native int32_t buffer starting at index i.
+(def- write-i32-list ((p int) (i i64) (xs (list i64))) -> i64 (!ffi)
+  (if (null xs)
+    i
+    (progn
+      (ffi-write-i32 p (fx* i 4) (car xs))
+      (write-i32-list p (fx+ i 1) (cdr xs)))))
+
+;; Read the fixed-schedule token at step from native int32 buffer fbuf when has-fx is true, else sampled tok.
+(def- deliver-tok ((fbuf int) (has-fx bool) (step i64) (tok i64)) -> i64 (!ffi)
+  (if has-fx (ffi-read-i32 fbuf (fx* step 4)) tok))
+
+;; Saturating unsigned duration difference (end - start, clamped at 0).
+(def- ns-diff ((a int) (b int)) -> int
+  (if (>= b a) (- b a) 0))
+
+;; Unsigned 64-bit modular wraparound difference (b - a mod 2^64) matching C uint64_t subtraction.
+(def- u64-wrap-diff ((a int) (b int)) -> int
+  (if (>= b a) (- b a) (+ (- b a) (k-u64-mod))))
+
+;; Format a token rate (count * 1e9 / ns) rounded half-to-even to 2 decimal places ("X.YY") matching C %.2f.
+(def- rate-2dec ((cnt i64) (ns int)) -> str
+  (if (<= ns 0)
+    "0.00"
+    (let* ((num (* cnt 100000000000))
+           (q (/ num ns))
+           (r (mod num ns))
+           (r2 (* r 2))
+           (centi (cond
+                    ((> r2 ns) (+ q 1))
+                    ((< r2 ns) q)
+                    ((= (mod q 2) 1) (+ q 1))
+                    (t q)))
+           (whole (/ centi 100))
+           (frac (mod centi 100))
+           (fstr (if (< frac 10) (cat "0" (str frac)) (str frac))))
+      (cat (str whole) (cat "." fstr)))))
+
+;; Reverse a list of strings in O(n).
+(def- rev-str ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (rev-str (cdr xs) (cons (car xs) acc))))
+
+;; Collect compact JSON array chunks from field-off (+0=sampled, +4=delivered, +8=appended) of rec[0..n-1] in O(n).
+(def- rec-i32-chunks ((rec int) (i i64) (n i64) (foff i64) (acc (list str))) -> (list str) (!ffi)
+  (if (fx>= i n)
+    acc
+    (let ((v (ffi-read-i32 rec (fx+ (fx* i 32) foff))))
+      (rec-i32-chunks rec (fx+ i 1) n foff (cons (str v) (if (fx= i 0) acc (cons "," acc)))))))
+
+;; Render rec[0..n-1] field at foff as a JSON integer array "[a,b,...]" after measurement ends.
+(def- rec-i32-json ((rec int) (n i64) (foff i64)) -> str (!ffi)
+  (bytes-concat (cons "[" (rev-str (cons "]" (rec-i32-chunks rec 0 n foff nil)) nil))))
+
+;; Collect formatted pass JSON objects from rec[0..n-1] timestamps after measurement ends in O(n).
+(def- rec-passes-chunks ((rec int) (i i64) (n i64) (acc (list str))) -> (list str) (!ffi)
+  (if (fx>= i n)
+    acc
+    (let* ((base (fx* i 32))
+           (iv (cond ((fx= i 0) "ttft") ((fx= i 1) "bridge") (t "decode")))
+           (st (ffi-read-u64 rec (fx+ base 16)))
+           (en (ffi-read-u64 rec (fx+ base 24)))
+           (pj (bytes-concat (list "{\"pos\":" (str (fx+ i 1)) ",\"interval\":\"" iv
+                                   "\",\"start_ns\":" (str st) ",\"end_ns\":" (str en) "}"))))
+      (rec-passes-chunks rec (fx+ i 1) n (cons pj (if (fx= i 0) acc (cons "," acc)))))))
+
+;; Render rec[0..n-1] pass records as a JSON array "[...]" after measurement ends.
+(def- rec-passes-json ((rec int) (n i64)) -> str (!ffi)
+  (bytes-concat (cons "[" (rev-str (cons "]" (rec-passes-chunks rec 0 n nil)) nil))))
+
+;; Capture a paging snapshot in-place into the 72-byte slot at ptr (zero heap allocation inside timed windows).
+(def- snap-paging-at ((slot int)) -> i64 (!ffi)
+  (progn (c-snap-paging slot (ffi-ptr-add slot 32)) 0))
+
+;; Format one paging delta interval ("prefill", "ttft", "bridge", or "decode") between two snap-paging buffers.
+(def- interval-pg-json ((name str) (a int) (b int) (comma bool)) -> str (!ffi)
+  (let ((hdr (cat (if comma "," "") (cat "\"" (cat name "\":"))))
+        (ra (ffi-read-i64 a 0))
+        (rb (ffi-read-i64 b 0)))
+    (if (or (= ra 0) (= rb 0))
+      (cat hdr "null")
+      (let* ((dmin (- (ffi-read-i64 b 8) (ffi-read-i64 a 8)))
+             (dmaj (- (ffi-read-i64 b 16) (ffi-read-i64 a 16)))
+             (dinb (- (ffi-read-i64 b 24) (ffi-read-i64 a 24)))
+             (aa (ffi-read-u64 a 32))
+             (ab (ffi-read-u64 b 32))
+             (ap-tail (if (and (not (= aa 0)) (not (= ab 0)))
+                        (bytes-concat
+                          (list ",\"apple_pageins\":" (str (u64-wrap-diff (ffi-read-u64 a 40) (ffi-read-u64 b 40)))
+                                ",\"apple_faults\":" (str (u64-wrap-diff (ffi-read-u64 a 48) (ffi-read-u64 b 48)))
+                                ",\"apple_decomp\":" (str (u64-wrap-diff (ffi-read-u64 a 56) (ffi-read-u64 b 56)))
+                                ",\"apple_comp_delta\":" (str (- (ffi-read-u64 b 64) (ffi-read-u64 a 64))) "}"))
+                        ",\"apple_pageins\":null,\"apple_faults\":null,\"apple_decomp\":null,\"apple_comp_delta\":null}")))
+        (bytes-concat (list hdr "{\"minflt\":" (str dmin) ",\"majflt\":" (str dmaj) ",\"inblock\":" (str dinb) ap-tail))))))
+
+;; Map AMPK_MTL_PROF_* enum to its Section 11.2 JSON string or null.
+(def- metal-profile-json ((prof i64)) -> str
+  (cond ((fx= prof 1) "\"metal-strict-v1\"")
+        ((fx= prof 2) "\"metal-ftz-v1\"")
+        (t "null")))
+
+;; Verify empty-cache reset(0) parity before a warm timed trial: prefill+sample+logits -> reset(0) -> null logits -> repeat.
+(def- verify-warm-reset ((m int) (pbuf int) (np i64) (tmp int) (err int)) -> bool (!ffi)
+  (let* ((t1p tmp)
+         (t2p (ffi-ptr-add tmp 4))
+         (v1p (ffi-ptr-add tmp 8))
+         (v2p (ffi-ptr-add tmp 12))
+         (v0p (ffi-ptr-add tmp 16)))
+    (ffi-write-i32 t1p 0 -1)
+    (ffi-write-i32 t2p 0 -1)
+    (ffi-write-i32 v1p 0 0)
+    (ffi-write-i32 v2p 0 0)
+    (ffi-write-i32 v0p 0 99)
+    (if (or (not (fx= (c-prefill m pbuf np err) 0))
+            (not (fx= (c-sample-greedy m t1p) 0)))
+      nil
+      (let* ((l1 (c-logits m v1p))
+             (v1 (ffi-read-i32 v1p 0)))
+        (if (or (= l1 0) (fx<= v1 0) (fx> v1 67108864))
+          nil
+          (let* ((nb (fx* v1 4))
+                 (h1a (ffi-crc32 l1 nb 0))
+                 (h1b (ffi-crc32c l1 nb)))
+            (if (or (not (fx= (c-reset m 0 err) 0))
+                    (not (= (c-logits m v0p) 0))
+                    (not (fx= (ffi-read-i32 v0p 0) 0))
+                    (not (fx= (c-prefill m pbuf np err) 0))
+                    (not (fx= (c-sample-greedy m t2p) 0)))
+              nil
+              (let* ((l2 (c-logits m v2p))
+                     (v2 (ffi-read-i32 v2p 0)))
+                (and (not (= l2 0)) (fx= v2 v1)
+                     (fx= (ffi-read-i32 t2p 0) (ffi-read-i32 t1p 0))
+                     (fx= (ffi-crc32 l2 nb 0) h1a)
+                     (fx= (ffi-crc32c l2 nb) h1b)
+                     (fx= (c-reset m 0 err) 0))))))))))
+
+;; Run timed decode steps 2..gen-1 storing raw tokens & timestamps in pre-allocated rec (zero GC alloc, zero string fmt).
+;; Returns consumed decode pass count on success or -1 on append/sample error.
+(def- decode-loop ((m int) (step i64) (gen i64) (prev-del i64) (fbuf int) (has-fx bool) (tokp int)
+                   (err int) (rec int) (dec-n i64)) -> i64 (!ffi)
+  (if (fx>= step gen)
+    dec-n
+    (let* ((ps (c-mono-ns))
+           (_st (ffi-write-i32 tokp 0 -1))
+           (ok (and (fx= (c-append m prev-del err) 0) (fx= (c-sample-greedy m tokp) 0))))
+      (if (not ok)
+        -1
+        (let* ((st (ffi-read-i32 tokp 0))
+               (dl (deliver-tok fbuf has-fx step st))
+               (pe (c-mono-ns))
+               (base (fx* step 32)))
+          (ffi-write-i32 rec (fx+ (fx* (fx- step 1) 32) 8) prev-del)
+          (ffi-write-i32 rec base st)
+          (ffi-write-i32 rec (fx+ base 4) dl)
+          (ffi-write-u64 rec (fx+ base 16) ps)
+          (ffi-write-u64 rec (fx+ base 24) pe)
+          (decode-loop m (fx+ step 1) gen dl fbuf has-fx tokp err rec (fx+ dec-n 1)))))))
+
+;; Locate first occurrence of eos-id in rec[0..gn-1] sampled field (+0); returns index >= 0 or -1 when absent.
+(def- find-eos-rec ((rec int) (i i64) (gn i64) (eos i64)) -> i64 (!ffi)
+  (cond ((or (fx< eos 0) (fx>= i gn)) -1)
+        ((fx= (ffi-read-i32 rec (fx* i 32)) eos) i)
+        (t (find-eos-rec rec (fx+ i 1) gn eos))))
+
+;; Confirm every appended token in rec[0..n-1] (+8) matches fbuf[0..n-1] when --fixed schedule is active.
+(def- verify-fixed-rec ((rec int) (fbuf int) (i i64) (n i64)) -> bool (!ffi)
+  (if (fx>= i n)
+    t
+    (and (fx= (ffi-read-i32 rec (fx+ (fx* i 32) 8)) (ffi-read-i32 fbuf (fx* i 4)))
+         (verify-fixed-rec rec fbuf (fx+ i 1) n))))
+
+;; Emit the complete Section 11.2 measured timing JSON document to stdout strictly after all snapshots and close.
+(def- emit-measured-json ((c BenchCfg) (warm bool) (rv i64) (mprof i64) (pchunks i64) (decp i64)
+                          (eos-pos i64) (ns TimingNs) (pg PagingSnaps) (ms int) (anon-src str) (rec int))
+  -> i64 (!io !ffi)
+  (let* ((ftier (BenchCfg-ftier c))
+         (ft-json (if (fx= (len ftier) 0) "null" (cat "\"" (cat ftier "\""))))
+         (gn (BenchCfg-gen c))
+         (np (len (BenchCfg-prompt c)))
+         (has-fx (not (null (BenchCfg-fixed c)))))
+    (print
+      (bytes-concat
+        (list "{\"adapter\":\"ampk\",\"mode\":\"" (BenchCfg-mode c)
+              "\",\"schedule\":" (if has-fx "\"fixed\"" "\"free\"")
+              ",\"weights\":\"" (BenchCfg-weights c)
+              "\",\"req_backend\":\"" (BenchCfg-backend c)
+              "\",\"req_metal_policy\":\"" (BenchCfg-mpol c)
+              "\",\"req_force_tier\":" ft-json
+              ",\"metal_profile\":" (metal-profile-json mprof)
+              ",\"requested_threads\":" (str (BenchCfg-threads c))
+              ",\"disable_pinning\":" (str (BenchCfg-nopin c))
+              ",\"reset_verified\":" (str rv)
+              ",\"prompt_tokens\":" (str np)
+              ",\"logical_prefill_calls\":1,\"prefill_chunks\":" (str pchunks)
+              ",\"logits_projected\":" (str gn) ",\"logits_consumed\":" (str gn)
+              ",\"gen_tokens\":" (str gn) ",\"consumed_decode_passes\":" (str decp)
+              ",\"displaced_work_ns\":0,\"uncertainty\":0.0,\"open_ns\":" (str (TimingNs-open-ns ns))
+              ",\"prefill_ns\":" (str (TimingNs-pre-ns ns)) ",\"ttft_ns\":" (str (TimingNs-ttft-ns ns))
+              ",\"bridge_ns\":" (str (TimingNs-br-ns ns)) ",\"decode_ns\":" (str (TimingNs-dec-ns ns))
+              ",\"prefill_tok_s\":" (if warm (rate-2dec np (TimingNs-pre-ns ns)) "null")
+              ",\"decode_tok_s\":" (rate-2dec decp (TimingNs-dec-ns ns))
+              ",\"eos_sampled\":" (if (fx>= eos-pos 0) "true" "false")
+              ",\"first_eos_pos\":" (str eos-pos) ",\"paging\":{"
+              (interval-pg-json "prefill" (PagingSnaps-pg0 pg) (PagingSnaps-pg-pre pg) nil)
+              (interval-pg-json "ttft" (PagingSnaps-pg0 pg) (PagingSnaps-pg1 pg) t)
+              (interval-pg-json "bridge" (PagingSnaps-pg1 pg) (PagingSnaps-pg2 pg) t)
+              (interval-pg-json "decode" (PagingSnaps-pg2 pg) (PagingSnaps-pg3 pg) t)
+              "},\"mem\":" (bm/mem-json-str ms anon-src)
+              ",\"sampled\":" (rec-i32-json rec gn 0)
+              ",\"delivered\":" (rec-i32-json rec gn 4)
+              ",\"appended\":" (rec-i32-json rec (fx- gn 1) 8)
+              ",\"passes\":" (rec-passes-json rec gn) "}")))
+    0))
+
+;; Merge the 10 ms Linux background sampler peak into the final mem snapshot buffer when available.
+(def- apply-sampler-peak ((ms int) (sok i64) (spk int)) -> str (!ffi)
+  (if (fx= sok 0)
+    "\"point_sample_end\""
+    (let ((cur-ok (ffi-read-u64 ms 8))
+          (cur-v (ffi-read-u64 ms 48)))
+      (if (or (= cur-ok 0) (> spk cur-v)) (ffi-write-u64 ms 48 spk) 0)
+      (ffi-write-u64 ms 8 1)
+      "\"sampled_10ms\"")))
+
+;; Allocate and pre-touch a NUL-terminated native C string buffer outside timed intervals (0 on OOM).
+(def- alloc-cstr ((s str)) -> int (!ffi)
+  (let* ((n (len s))
+         (p (bm/xalloc (fx+ n 1))))
+    (if (= p 0)
+      0
+      (progn
+        (if (fx> n 0) (ffi-write-bytes p n s) 0)
+        (ffi-write-u8 p n 0)
+        p))))
+
+;; Run timed prefill, bridge, and decode writing raw tokens/timestamps into pre-touched rec with zero GC allocation
+;; or string formatting before pg3, snap-mem-into, sampler stop, and model close.
+;; Returns 0 on success (teardown complete), 1 on post-teardown error, or 2 on pre-teardown error.
+(def- run-timed-body ((c BenchCfg) (m int) (warm bool) (rv i64) (pchunks i64) (pbuf int) (np i64)
+                      (fbuf int) (has-fx bool) (tmp int) (err int) (pgs-buf int) (ms int) (rec int)
+                      (t-open0 int) (t-open1 int) (smpl int) (spk-p int)) -> i64 (!io !ffi)
+  (let* ((pg-open pgs-buf)
+         (pg0-w (ffi-ptr-add pgs-buf 72))
+         (pg-pre (ffi-ptr-add pgs-buf 144))
+         (pg1 (ffi-ptr-add pgs-buf 216))
+         (pg2 (ffi-ptr-add pgs-buf 288))
+         (pg3 (ffi-ptr-add pgs-buf 360))
+         (pg0 (if warm (progn (snap-paging-at pg0-w) pg0-w) pg-open))
+         (gn (BenchCfg-gen c))
+         (t-pre0 (c-mono-ns))
+         (t-ttft0 (if warm t-pre0 t-open0))
+         (ok-pre (fx= (c-prefill m pbuf np err) 0))
+         (t-pre1 (c-mono-ns)))
+    (if (not ok-pre)
+      2
+      (progn
+        (snap-paging-at pg-pre)
+        (ffi-write-i32 tmp 0 -1)
+        (if (not (fx= (c-sample-greedy m tmp) 0))
+          2
+          (let* ((tok0 (ffi-read-i32 tmp 0))
+                 (del0 (deliver-tok fbuf has-fx 0 tok0))
+                 (t-ttft1 (c-mono-ns)))
+            (snap-paging-at pg1)
+            (ffi-write-i32 rec 0 tok0)
+            (ffi-write-i32 rec 4 del0)
+            (ffi-write-i32 rec 8 del0)
+            (ffi-write-u64 rec 16 t-ttft0)
+            (ffi-write-u64 rec 24 t-ttft1)
+            (ffi-write-i32 tmp 0 -1)
+            (if (or (not (fx= (c-append m del0 err) 0)) (not (fx= (c-sample-greedy m tmp) 0)))
+              2
+              (let* ((tok1 (ffi-read-i32 tmp 0))
+                     (del1 (deliver-tok fbuf has-fx 1 tok1))
+                     (t-br1 (c-mono-ns)))
+                (snap-paging-at pg2)
+                (ffi-write-i32 rec 32 tok1)
+                (ffi-write-i32 rec 36 del1)
+                (ffi-write-u64 rec 48 t-ttft1)
+                (ffi-write-u64 rec 56 t-br1)
+                (let ((decp (decode-loop m 2 gn del1 fbuf has-fx tmp err rec 0)))
+                  (if (fx< decp 0)
+                    2
+                    (let* ((_p3 (snap-paging-at pg3))
+                           (_ms (bm/snap-mem-into ms))
+                           (sok (if (= smpl 0) 0 (c-sampler-stop smpl spk-p)))
+                           (spk (ffi-read-u64 spk-p 0))
+                           (mprof (c-metal-profile m)))
+                      (c-close m)
+                      (if (or (not (fx= decp (fx- gn 2)))
+                              (and has-fx (not (verify-fixed-rec rec fbuf 0 (fx- gn 1)))))
+                        1
+                        (let* ((t-dec1 (ffi-read-u64 rec (fx+ (fx* (fx- gn 1) 32) 24)))
+                               (asrc (apply-sampler-peak ms sok spk))
+                               (ns (make-TimingNs (ns-diff t-open0 t-open1) (ns-diff t-pre0 t-pre1)
+                                                  (ns-diff t-ttft0 t-ttft1) (ns-diff t-ttft1 t-br1)
+                                                  (ns-diff t-br1 t-dec1)))
+                               (pgs (make-PagingSnaps pg0 pg-pre pg1 pg2 pg3)))
+                          (emit-measured-json c warm rv mprof pchunks decp
+                                              (find-eos-rec rec 0 gn (BenchCfg-eos c)) ns pgs ms asrc rec))))))))))))))
+
+;; Execute a full cold or warm timed trial with pre-touched native buffers/cstrs and guaranteed teardown.
+(def- run-measured ((c BenchCfg)) -> i64 (!io !ffi)
+  (let* ((warm (equal (BenchCfg-mode c) "warm"))
+         (plist (BenchCfg-prompt c))
+         (np (len plist))
+         (gn (BenchCfg-gen c))
+         (rec-bytes (fx* gn 32))
+         (flist (BenchCfg-fixed c))
+         (has-fx (not (null flist)))
+         (mp-buf (alloc-cstr (BenchCfg-model c)))
+         (ft-buf (alloc-cstr (BenchCfg-ftier c)))
+         (fbuf (if has-fx (bm/xalloc (fx* (len flist) 4)) 0))
+         (pbuf (bm/xalloc (fx* np 4)))
+         (out-m (bm/xalloc 8))
+         (ebuf (bm/xalloc 256))
+         (tmp (bm/xalloc 32))
+         (err (bm/xalloc 32))
+         (spk-p (bm/xalloc 8))
+         (pgs-buf (bm/xalloc 432))
+         (ms (bm/xalloc 80))
+         (rec (bm/xalloc rec-bytes))
+         (ret
+           (if (or (= mp-buf 0) (= ft-buf 0) (and has-fx (= fbuf 0)) (= pbuf 0) (= out-m 0)
+                   (= ebuf 0) (= tmp 0) (= err 0) (= spk-p 0) (= pgs-buf 0) (= ms 0) (= rec 0))
+             (progn (print-err "[FAIL] ampk_bench_driver: out of memory") 1)
+             (progn
+               (if has-fx (write-i32-list fbuf 0 flist) 0)
+               (write-i32-list pbuf 0 plist)
+               (bm/touch-zero pgs-buf 432)
+               (bm/touch-zero ms 80)
+               (bm/touch-zero rec rec-bytes)
+               (let* ((wmode (parse-weights (BenchCfg-weights c)))
+                      (bmode (parse-backend (BenchCfg-backend c)))
+                      (mpmode (parse-mpol (BenchCfg-mpol c)))
+                      (smpl (c-sampler-start))
+                      (_po (snap-paging-at pgs-buf))
+                      (t-open0 (c-mono-ns))
+                      (orc (c-open mp-buf (BenchCfg-threads c) wmode bmode mpmode
+                                   ft-buf (BenchCfg-ceiling c) (BenchCfg-nopin c) out-m ebuf 256))
+                      (t-open1 (c-mono-ns))
+                      (m (ffi-read-ptr out-m 0))
+                      (st
+                        (if (not (fx= orc 0))
+                          3
+                          (let* ((pcap (c-read-p-cap mp-buf))
+                                 (pchunks (if (fx> pcap 0) (fx/ (fx+ np (fx- pcap 1)) pcap) 1))
+                                 (rv (if (and warm (verify-warm-reset m pbuf np tmp err)) 1 0)))
+                            (if (and warm (fx= rv 0))
+                              4
+                              (run-timed-body c m warm rv pchunks pbuf np fbuf has-fx tmp err pgs-buf ms rec
+                                              t-open0 t-open1 smpl spk-p))))))
+                 (if (fx>= st 2)
+                   (progn
+                     (if (not (= smpl 0)) (c-sampler-stop smpl spk-p) 0)
+                     (if (not (= m 0)) (c-close m) 0)
+                     (cond
+                       ((fx= st 3)
+                        (let ((es (ffi-read-cstr ebuf 256)))
+                          (print-err (cat "[FAIL] ampk_bench_driver open: " (if (null es) "unknown" es)))))
+                       ((fx= st 4)
+                        (print-err "[FAIL] warm-trial reset parity failed"))
+                       (t 0))
+                     1)
+                   st))))))
+    (bm/xfree rec)
+    (bm/xfree ms)
+    (bm/xfree pgs-buf)
+    (bm/xfree spk-p)
+    (bm/xfree err)
+    (bm/xfree tmp)
+    (bm/xfree ebuf)
+    (bm/xfree out-m)
+    (bm/xfree pbuf)
+    (bm/xfree fbuf)
+    (bm/xfree ft-buf)
+    (bm/xfree mp-buf)
+    ret))
+
+;; Dispatch one parsed argument list (argv[1..]) shared by native main and the iOS C-ABI entrypoint.
+(def- run-driver-list ((av (list str))) -> i64 (!io !ffi)
+  (let ((c (parse-args av)))
+    (cond
+      ((not (BenchCfg-ok c)) (print-err (usage-msg)) 2)
+      ((fx= (BenchCfg-adapter-only c) 1)
+       (let ((ms (bm/snap-mem)))
+         (if (= ms 0)
+           1
+           (let ((mj (bm/mem-json-str ms "\"point_sample_end\"")))
+             (bm/xfree ms)
+             (print (bytes-concat (list "{\"adapter\":\"ampk\",\"mode\":\"adapter_only\",\"engine_linked\":true,\"mem\":" mj "}")))
+             0))))
+      (t (run-measured c)))))
+
+;; Read C argv[i..argc-1] pointers of arbitrary length into a list of Alien strings in O(argc + total-bytes).
+(def- read-c-argv ((argv int) (i i64) (argc i64) (acc (list str))) -> (list str) (!ffi)
+  (if (fx>= i argc)
+    (rev-str acc nil)
+    (let* ((sp (ffi-read-ptr argv (fx* i 8)))
+           (n (if (= sp 0) 0 (c-strlen sp)))
+           (s (if (= n 0) "" (ffi-read-str sp n))))
+      (read-c-argv argv (fx+ i 1) argc (cons s acc)))))
+
+;; C-ABI entrypoint for iOS library-mode hosts (aarch64-apple-ios / aarch64-apple-ios-sim).
+(def run-driver-cargv ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (if (or (fx<= argc 1) (= argv 0))
+    (run-driver-list nil)
+    (run-driver-list (read-c-argv argv 1 argc nil))))
+
+;; Export C-ABI entrypoint so iOS library-mode objects link with main() or embedded XCTest/UIKit hosts.
+(export-c "ampk_bench_driver_run" run-driver-cargv ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
+
+;; Native executable entrypoint on Linux, Android, and macOS.
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (run-driver-list (if (null av) nil (cdr av)))))
