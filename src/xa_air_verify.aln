@@ -708,7 +708,7 @@
 
 ;; Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 (def- xa-air-v-known-sys-p (sname)
-  (xa-air-v-tok-in-p sname "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|"))
+  (xa-air-v-tok-in-p sname "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|sched_getaffinity|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|"))
 
 ;; Checks whether an operand refers to static imm-data or an immutable SSA value.
 (def- xa-air-v-op-immutable-p (op valtbl blocks)

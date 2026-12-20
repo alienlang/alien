@@ -2780,7 +2780,7 @@
                         (q14 (xa-air-kd-post-seed-fn-lp (xa-air-opt-r2-post-dom-fn q13) lpres))
                         (q15 (xa-air-opt-r1-sink-br-fn q14))
                         (q16 (if (and (eq q15 q6) (fx= (fxand qm 16) 0)) q15 (xa-air-opt-r1-load2-win-fn q15)))
-                        (q17a (xa-air-opt-kb-lo32-fn (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16))))
+                        (q17a (xa-air-opt-kb-sms-fn (xa-air-opt-kb-lo32-fn (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16)))))
                         (q17 (xa-air-opt-q17-bundle-fn q17a))
                         (q17b (let ((fa (xa-air-fn-attrs q17)))
                                 (if (or (not cyc) (xa-air-v-has-attr-p fa "tgt-wasm") (xa-air-v-has-attr-p fa "opt-size"))

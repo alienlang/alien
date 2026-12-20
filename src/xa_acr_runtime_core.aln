@@ -889,7 +889,7 @@ ret first_act)))"))
 let((tg i64(and vw 7)))($x14(or(== tg 0)(== vw 7))vw)(let*((obj i64(- vw tg))(in_src b1(or(and(!= ns 0)(
 u>= obj ns)(u< obj hp))(and(!= os 0)(u>= obj os)(u< obj ob)))))(if(not in_src)(progn($x14(and(== tg 5)(==(
 and($x6 obj 0)248)40))-1)(if(or(== tg 2)(== tg 5))(let((hdr i64($x6 obj 0)))(if(or(!=(and hdr 4)0)(==(and
-hdr 248)144))($x14(==(call\"rt_w2p_sbin_register_tc\"dst_tc(- obj 16))0)-3))))(if(and(== tg 5)(==(and($x6
+hdr 248)144))($x14(==(call\"rt_w2p_sbin_register_tc\"dst_tc(and obj -4096))0)-3))))(if(and(== tg 5)(==(and($x6
 obj 0)248)176))(let((pend i64(load-acq i64(i64->ptr obj)16)))(if(and(!= pend 0)(!= pend 1)(!= pend 2))(
 $x48(+ pend 64)0 1))))(ret vw)))($x9(idx(and(xor(shr obj 3)(shr obj 10))63))(while(== 1 1)($x9(k($x6(+ tab
 (shl idx 4))0))(if(== k 0)(break))($x14(== k obj)($x6(+ tab(shl idx 4))8))(set! idx(and(+ idx 1)63))))($x8
