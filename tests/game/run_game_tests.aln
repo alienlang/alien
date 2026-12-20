@@ -113,7 +113,7 @@
            (r5 (run-aln-script alien-run "tests/game/test_games_web_static.aln"))
            (r6 (run-aln-script alien-run "tests/game/test_games_agmp_auditor.aln"))
            (r7 (run-aln-script alien-run "tests/game/test_games_wasm_e2e.aln"))
-           (r15 (run-node-suite node-bin "tests/web/games_v10_wasm_simd_test.mjs" t))
+           (r15 (run-aln-script alien-run "tests/game/test_games_v10_wasm_simd.aln"))
            (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))

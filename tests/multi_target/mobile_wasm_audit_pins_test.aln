@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/mobile_wasm_audit_pins_test.aln -- The audited Wasm engine's recursion pins match their sources.
 ;;;   ext/touch/web/build_wasm.aln refuses to build `alien_touch_vm.wasm` (and so the AlienPic Web/PWA bundle and
-;;;   tests/web/slice_w_wasm_test.mjs) when a reviewed engine source no longer hashes to its `bound-sources` pin
+;;;   tests/web/slice_w_wasm_test.aln) when a reviewed engine source no longer hashes to its `bound-sources` pin
 ;;;   ("wasm audit: re-audit recursion after changing <file>"). Only those Node/clang-driven builds ever read the pins, so
 ;;;   a core change once left them stale on main unnoticed; this check needs neither and fails on the drift itself.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/mobile_wasm_audit_pins_test.aln
