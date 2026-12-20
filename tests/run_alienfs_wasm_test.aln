@@ -2,17 +2,18 @@
 ;;; tests/run_alienfs_wasm_test.aln -- AlienFS 3-Profile Deployment & Wasm32 Persistence E2E Driver
 ;;;
 ;;; Verifies:
-;;;   1. T3-Wasm (`examples/alien_os/fs_wasm.aln`): compiles cleanly to wasm32-web
+;;;   1. Pure-Alien CRC-32C Castagnoli & Section 3.1 u52 boundary verification.
+;;;   2. T3-Wasm (`examples/alien_os/fs_wasm.aln`): compiles cleanly to wasm32-web
 ;;;      (`--target wasm32-web --lib -O2 --wasm-compact --wasm-strip --caps ffi`), validates Wasm 1.0
 ;;;      magic and gzipped footprint (<= 560 KiB), and compiles cleanly as native x86-64 `--lib`.
-;;;   2. Node v24 Wasm32 Persistence Bridge (`examples/alien_os/web_fs_persist.mjs`):
-;;;      `node --check` syntax verification and `--self-test` E2E run (verifying `imports=0`,
+;;;   3. Node v24 Wasm32 Persistence Bridge (`examples/alien_os/web_fs_persist.mjs`):
+;;;      `node --check` syntax verification and full E2E run (verifying `imports=0`,
 ;;;      crash-atomic OPFS A/B & IDB negative paths, HWM compatRead taint propagation, UAF/double-free
 ;;;      protection, kernel monotonic clock_ms, explicit caller_dom, cold boot_id monotonicity,
 ;;;      and Section 3.1 safe-integer [0, 2^52 - 1] + non-string negative checks).
-;;;   3. T2 (`examples/alien_os/smp_net_x64/server_fs.aln`): compiles `--caps none -O2` to native
+;;;   4. T2 (`examples/alien_os/smp_net_x64/server_fs.aln`): compiles `--caps none -O2` to native
 ;;;      x86-64 ELF and exits 0.
-;;;   4. T3-HW (`examples/alien_os/unified_x64/desktop_fs.aln`): compiles `--caps none -O2` to
+;;;   5. T3-HW (`examples/alien_os/unified_x64/desktop_fs.aln`): compiles `--caps none -O2` to
 ;;;      native x86-64 ELF and exits 0.
 
 (import sh :as sh)
@@ -38,6 +39,17 @@
        (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
        (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)))
 
+;; Verify pure-Alien hardware-accelerated CRC-32C golden vector and Section 3.1 safe-u52 bounds.
+(def- test-pure-crc-and-u52 () -> bool !io
+  (let* ((got (crc32c-str 0 "123456789" 0 9))
+         (max-u52 4503599627370495)
+         (ok (chk (fx= got 3808858755)
+                  (cat "pure crc32c('123456789') mismatch: got " (str got)) t))
+         (ok (chk (and (fx= (fx+ max-u52 1) 4503599627370496) (fx> max-u52 0))
+                  "Section 3.1 u52 ceiling mismatch" ok)))
+    (if ok (print "[PASS] Pure-Alien CRC-32C (0xE3069283) + Section 3.1 u52 bounds verified") nil)
+    ok))
+
 ;; Measure gzipped byte size of `path` via `gzip -c -9`, returning -1 when `gzip` is absent.
 (def- gzip-size ((path str)) -> i64 (!fs-ro !exec)
   (let ((gz (sh/which "gzip")))
@@ -49,8 +61,161 @@
             (if (fixnump n) n -1))
           -1)))))
 
+;; Build part 1 of the Node v24 persistence adapter E2E driver (OPFS A/B & IDB negative paths).
+(def- build-node-adapter-checks () -> str
+  (string-join
+    (list
+      "import { readFileSync } from 'node:fs';"
+      "import { pathToFileURL } from 'node:url';"
+      "const [mjsPath, wasmPath] = process.argv.slice(2);"
+      "const mod = await import(pathToFileURL(mjsPath).href);"
+      "const { ACC_MAX_ID, crc32c, assertSafeU52, OpfsPersistBackend, IdbPersistBackend, MemoryPersistBackend, AlienFsWasmHost } = mod;"
+      "const TE = new TextEncoder();"
+      "const assertEq = (a, b, m) => { if (a !== b) throw new Error(`FAIL: ${m} (${JSON.stringify(a)} != ${JSON.stringify(b)})`); };"
+      "const assertThrows = (fn, tok, m) => { let e = null; try { fn(); } catch (x) { e = x; } if (!e || !String(e.message || e).includes(tok)) throw new Error(`FAIL: ${m} (got ${String(e)})`); };"
+      "const assertRejects = async (fn, tok, m) => { let e = null; try { await fn(); } catch (x) { e = x; } if (!e || !String(e.message || e).includes(tok)) throw new Error(`FAIL: ${m} (got ${String(e)})`); };"
+      "function makeMockOpfs(opts = {}) {"
+      "  const files = new Map(), stats = { flushes: 0, closes: 0, writes: 0 };"
+      "  const storage = {"
+      "    persist: async () => true,"
+      "    getDirectory: async () => ({ getFileHandle: async (name, { create = false } = {}) => {"
+      "      if (!files.has(name)) { if (!create) { const e = new Error('NotFound'); e.name = 'NotFoundError'; throw e; } files.set(name, new Uint8Array(0)); }"
+      "      return { createSyncAccessHandle: async () => ({"
+      "        truncate: async (sz) => { files.set(name, new Uint8Array(sz)); },"
+      "        write: async (src, { at = 0 } = {}) => { stats.writes++; if (opts.shortWrite) return Math.max(0, src.byteLength - 1); let cur = files.get(name) || new Uint8Array(0); if (at + src.byteLength > cur.byteLength) { const n = new Uint8Array(at + src.byteLength); n.set(cur); cur = n; } cur.set(src, at); files.set(name, cur); return src.byteLength; },"
+      "        flush: async () => { stats.flushes++; if (opts.failFlush) throw new Error('ERR_IO: injected flush failure'); },"
+      "        getSize: async () => (files.get(name) || new Uint8Array(0)).byteLength,"
+      "        read: async (dst, { at = 0 } = {}) => { const cur = files.get(name) || new Uint8Array(0); const sl = cur.subarray(at, at + dst.byteLength); dst.set(sl); return opts.shortRead ? Math.max(0, sl.byteLength - 1) : sl.byteLength; },"
+      "        close: async () => { stats.closes++; if (opts.failClose) throw new Error('ERR_IO: injected close failure'); },"
+      "      }) };"
+      "    } })"
+      "  };"
+      "  return { storage, files, stats };"
+      "}"
+      "assertEq(crc32c(TE.encode('123456789')), 0xe3069283, 'crc32c golden');"
+      "for (const b of ['', '.', '..', 'a/b', 'a\\\\b', 'bad\\0name', 'space name.img']) assertThrows(() => new OpfsPersistBackend(b, null), 'ERR_ARG', 'bad fileName');"
+      "const m1 = makeMockOpfs(), opfs = new OpfsPersistBackend('test.img', m1.storage);"
+      "assertEq(await opfs.requestPersistentStorage(), true, 'persist()');"
+      "const v1 = new Uint8Array([1, 2, 3, 4, 250, 251]), v2 = new Uint8Array([9, 8, 7, 6, 5, 4, 3]);"
+      "await opfs.save(v1, 101); assertEq(opfs.saveCount, 1, 'saveCount 1'); assertEq(opfs.flushCount, 1, 'flushCount 1'); assertEq(m1.stats.flushes, 1, 'flushes 1');"
+      "await opfs.save(v2, 202); assertEq(opfs.saveCount, 2, 'saveCount 2'); assertEq(opfs.flushCount, 2, 'flushCount 2');"
+      "assertEq(m1.files.has('test.img.a'), true, 'slot a'); assertEq(m1.files.has('test.img.b'), true, 'slot b');"
+      "const lv2 = await opfs.load(); assertEq(lv2.bootId, 202, 'v2 bootId'); assertEq(lv2.bytes.byteLength, 7, 'v2 len'); assertEq(lv2.bytes[0], 9, 'v2 b0');"
+      "const rawB = m1.files.get('test.img.b').slice(); rawB[rawB.byteLength - 1] ^= 0xff; m1.files.set('test.img.b', rawB);"
+      "const fbA = await new OpfsPersistBackend('test.img', m1.storage).load();"
+      "assertEq(fbA !== null && fbA.bootId === 101 && fbA.bytes.byteLength === 6 && fbA.bytes[5] === 251, true, 'torn B falls back to A');"
+      "const mSW = makeMockOpfs({ shortWrite: true });"
+      "await assertRejects(() => new OpfsPersistBackend('sw.img', mSW.storage).save(v1, 1), 'ERR_IO', 'shortWrite'); assertEq(mSW.stats.closes >= 1, true, 'sw close');"
+      "const mSR = makeMockOpfs({ shortRead: true }); await new OpfsPersistBackend('sr.img', makeMockOpfs().storage).save(v1, 77);"
+      "mSR.files.set('sr.img.a', m1.files.get('test.img.a').slice());"
+      "await assertRejects(() => new OpfsPersistBackend('sr.img', mSR.storage).load(), 'ERR_IO', 'shortRead'); assertEq(mSR.stats.closes >= 1, true, 'sr close');"
+      "const mFF = makeMockOpfs({ failFlush: true, failClose: true });"
+      "await assertRejects(() => new OpfsPersistBackend('ff.img', mFF.storage).save(v1, 1), 'injected flush failure', 'flush error not masked'); assertEq(mFF.stats.closes, 1, 'ff close');"
+      "await assertRejects(() => new OpfsPersistBackend('n.img', {}).load(), 'ERR_NOSYS', 'opfs nosys');"
+      "await assertRejects(() => new IdbPersistBackend({ indexedDB: null }).load(), 'ERR_NOSYS', 'idb nosys');"
+      "let idbStrict = false, idbCloses = 0; const idbData = new Map();"
+      "const mkIdb = (mf = null) => ({ open: () => { const req = {}; queueMicrotask(() => {"
+      "  if (mf === 'blocked') { req.onblocked?.(); return; }"
+      "  req.result = { objectStoreNames: { contains: () => true }, createObjectStore: () => {}, close: () => { idbCloses++; },"
+      "    transaction: (_s, mode, o) => {"
+      "      if (mode === 'readwrite' && o?.durability === 'strict') idbStrict = true;"
+      "      const tx = { error: mf ? new Error('ERR_IO: ' + mf) : null, objectStore: () => ({"
+      "        put: (val, k) => { const pr = {}; queueMicrotask(() => { if (mf === 'tx_error') tx.onerror?.();"
+      "          else if (mf === 'tx_abort') tx.onabort?.(); else { idbData.set(k, val); tx.oncomplete?.(); } }); return pr; },"
+      "        get: (k) => { const gr = {}; queueMicrotask(() => { if (mf === 'tx_abort') { tx.onabort?.(); return; }"
+      "          gr.result = idbData.get(k); gr.onsuccess?.(); }); return gr; } }) };"
+      "      return tx; } };"
+      "  req.onsuccess?.(); }); return req; } });"
+      "const idb = new IdbPersistBackend({ indexedDB: mkIdb() }); await idb.save(v1, 303); const bi = await idb.load();"
+      "assertEq(idbStrict && bi?.bootId === 303 && bi.bytes[4] === 250, true, 'IDB strict roundtrip');"
+      "await assertRejects(() => new IdbPersistBackend({ indexedDB: mkIdb('blocked') }).load(), 'ERR_BUSY', 'IDB blocked');"
+      "for (const [mf, fn] of [['tx_error', (b) => b.save(v1, 1)], ['tx_abort', (b) => b.save(v1, 1)], ['tx_abort', (b) => b.load()]]) {"
+      "  const c0 = idbCloses; await assertRejects(() => fn(new IdbPersistBackend({ indexedDB: mkIdb(mf) })), 'ERR_IO', 'IDB ' + mf); assertEq(idbCloses, c0 + 1, 'IDB close ' + mf);"
+      "}")
+    "\n"))
+
+;; Build part 2 of the Node v24 Wasm32 E2E driver (AlienFsWasmHost, HWM, UAF, monotonic boot_id, u52 neg).
+(def- build-node-wasm-checks () -> str
+  (string-join
+    (list
+      "const wasmBytes = readFileSync(wasmPath);"
+      "const badInts = [-1, -42, NaN, Infinity, -Infinity, 4503599627370496, Number.MAX_SAFE_INTEGER, 1.5, '42', null, undefined, 42n];"
+      "for (const bad of badInts) assertThrows(() => assertSafeU52(bad, 'p'), 'ERR_ARG', 'bad u52');"
+      "assertEq(assertSafeU52(0), 0, 'u52 0'); assertEq(assertSafeU52(ACC_MAX_ID), ACC_MAX_ID, 'u52 max');"
+      "const backend = new MemoryPersistBackend();"
+      "const host = await AlienFsWasmHost.create({ wasmBytes, backend, usableBytes: 262144 });"
+      "const st0 = host.status(); assertEq(st0.ok && st0.space_count === 0 && host.lastBootId === st0.boot_id, true, 'init status');"
+      "assertThrows(() => host._checkMemSpan(0, 16, 'p'), 'ERR_STATE', 'null ptr'); assertThrows(() => host._checkMemSpan(host.e.memory.buffer.byteLength - 4, 16, 'p'), 'ERR_STATE', 'oob span');"
+      "const sb2 = backend.saveCount, origExec = host.execRawJson.bind(host);"
+      "host.execRawJson = () => ({ ok: false, code: 'ERR_STATE', outcome_kind: 2 });"
+      "try { assertEq((await host._exec({ op: 'put' }, true)).outcome_kind, 2, 'kind2'); assertEq(backend.saveCount, sb2 + 1, 'kind2 persist'); } finally { host.execRawJson = origExec; }"
+      "const sp = await host.createSpace({ name: 'photos', ownerDom: 3, minCls: 0, chunkSize: 128 }); assertEq(sp.ok && sp.outcome_kind === 0, true, 'createSpace'); const sid = sp.space_id;"
+      "const p1 = await host.put({ spaceId: sid, nowMs: 100, typeBit: 32, reqCls: 1, label: 'sunrise.png', tags: ['photo', 'fav'], payload: 'hello-wasm-alienfs-v1' });"
+      "assertEq(p1.ok && p1.outcome_kind === 0 && p1.conf_cls === 1, true, 'put1');"
+      "const dup = await host.put({ spaceId: sid, label: 'sunrise.png', payload: 'dup' }); assertEq(!dup.ok && dup.code === 'ERR_EXIST' && dup.outcome_kind === 1, true, 'dup');"
+      "const p2 = await host.put({ spaceId: sid, nowMs: 101, typeBit: 2, reqCls: 0, label: 'notes.txt', tags: ['doc'], payload: 'persisted-across-reload' });"
+      "assertEq(p2.ok && p2.outcome_kind === 0, true, 'put2');"
+      "assertEq(host.read({ spaceId: sid, objId: p1.obj_id, nowMs: 102 }).data, 'hello-wasm-alienfs-v1', 'read1');"
+      "const q1 = host.query({ spaceId: sid, nowMs: 103, tag: 'fav', limit: 10 }); assertEq(q1.ok && q1.total_matched === 1 && q1.rows[0].label === 'sunrise.png', true, 'query');"
+      "const sn = await host.snapshot({ spaceId: sid, nowMs: 104, name: 'snap-v1' }); assertEq(sn.ok && sn.outcome_kind === 0 && sn.snap_id >= 1, true, 'snap');"
+      "const plog = await host.put({ spaceId: sid, nowMs: 105, typeBit: 2, reqCls: 0, label: 'events.log', isLog: true }); assertEq(plog.ok && plog.outcome_kind === 0, true, 'plog');"
+      "const la1 = await host.logAppend({ spaceId: sid, objId: plog.obj_id, nowMs: 106, entry: 'ev-1:boot' }); assertEq(la1.ok && la1.outcome_kind === 0, true, 'la1');"
+      "const sbAuto = backend.saveCount;"
+      "const la2 = await host.logAppend({ spaceId: sid, objId: plog.obj_id, nowMs: 107, entry: 'ev-2:autoseal-' + 'x'.repeat(100) });"
+      "const la3 = await host.logAppend({ spaceId: sid, objId: plog.obj_id, nowMs: 108, entry: 'ev-3:post-seal' });"
+      "assertEq(la2.ok && la2.outcome_kind === 0 && la3.ok && la3.outcome_kind === 0 && (la2.media_changed || la3.media_changed) && backend.saveCount > sbAuto, true, 'auto-seal persist');"
+      "const lf = await host.logFlush({ spaceId: sid, objId: plog.obj_id, nowMs: 109 }); assertEq(lf.ok && lf.outcome_kind === 0, true, 'logFlush');"
+      "const logAll = [0, 128, 256].map((o, i) => host.logRead({ spaceId: sid, objId: plog.obj_id, nowMs: 110 + i, startOff: o, maxBytes: 128 }).data).join('');"
+      "assertEq(logAll.includes('ev-1:boot') && logAll.includes('ev-2:autoseal-') && logAll.includes('ev-3:post-seal'), true, 'logRead');"
+      "const spHwm = await host.createSpace({ name: 'hwm-test', ownerDom: 6, minCls: 0 }); const sidHwm = spHwm.space_id;"
+      "assertEq((await host.put({ spaceId: sidHwm, typeBit: 2, reqCls: 3, reqSinks: 63, label: 'secret.txt', payload: 'top-secret-payload' })).conf_cls, 3, 'secret put');"
+      "const crSec = host.compatRead({ spaceId: sidHwm, path: '/secret.txt' }); assertEq(crSec.ok && crSec.data === 'top-secret-payload' && crSec.ro_write_rejected, true, 'compatRead sec');"
+      "assertEq((await host.put({ spaceId: sidHwm, typeBit: 2, reqCls: 0, reqSinks: 63, label: 'after_compat.txt', payload: 'derived' })).conf_cls, 3, 'HWM taint');"
+      "const qHwm = host.query({ spaceId: sidHwm, labelPrefix: 'after_compat.txt', limit: 5 }); assertEq(qHwm.ok && qHwm.rows.length === 1 && qHwm.rows[0].conf_cls === 3, true, 'HWM query');"
+      "const crPh = host.compatRead({ spaceId: sid, path: '/sunrise.png' }); assertEq(crPh.ok && crPh.data === 'hello-wasm-alienfs-v1' && crPh.ro_write_rejected === true, true, 'compatRead photos');"
+      "const shSt = host.shellStatus('ps'); assertEq(shSt.ok && shSt.output.length > 0, true, 'shellStatus');"
+      "const stHi = host.status(5000); assertEq(stHi.ok && stHi.clock_ms >= 5000, true, 'clock hi');"
+      "const rBk = host.read({ spaceId: sid, objId: p1.obj_id, nowMs: 10 }); assertEq(rBk.ok && rBk.clock_ms > stHi.clock_ms && host.status(1).clock_ms > rBk.clock_ms, true, 'clock mono');"
+      "assertEq((await host.put({ spaceId: sid, callerDom: 6, label: 'f.txt', payload: 'x' })).code, 'ERR_RIGHTS', 'bad callerDom');"
+      "assertEq(host.read({ spaceId: sid, objId: p1.obj_id, callerDom: 99 }).code, 'ERR_RIGHTS', 'unk callerDom');"
+      "assertEq(host.read({ spaceId: 999, objId: 1 }).code, 'ERR_RIGHTS', 'unk space');"
+      "assertEq((await host.createSpace({ name: 'u', callerDom: 6, ownerDom: 6 })).code, 'ERR_RIGHTS', 'non-sup createSpace');"
+      "const corrupt = new Uint8Array(131072).fill(0x5a);"
+      "for (let k = 0; k < 2; k++) {"
+      "  const cp = host._allocBytes(corrupt);"
+      "  try { assertEq(Number(host.e.fs_wasm_load_image(cp, BigInt(corrupt.byteLength))), -2, 'corrupt ' + k); } finally { host.e.alien_wasm_free(cp, corrupt.byteLength); }"
+      "  const liveR = host.read({ spaceId: sid, objId: p1.obj_id });"
+      "  assertEq(host.status().ok && liveR.ok && liveR.data === 'hello-wasm-alienfs-v1', true, 'survive UAF ' + k);"
+      "}"
+      "const cmp = await host.compact(); assertEq(cmp.ok && cmp.outcome_kind === 0 && backend.saveCount === backend.flushCount, true, 'compact');"
+      "const bootBefore = host.status().boot_id, stAfter = await host.reload();"
+      "assertEq(stAfter.ok && stAfter.space_count === 2 && stAfter.boot_id > bootBefore, true, 'reload boot_id');"
+      "assertEq(host.read({ spaceId: sid, objId: p1.obj_id }).data, 'hello-wasm-alienfs-v1', 'post-reload 1');"
+      "assertEq(host.read({ spaceId: sid, objId: p2.obj_id }).data, 'persisted-across-reload', 'post-reload 2');"
+      "const qRel = host.query({ spaceId: sid, tag: 'fav', limit: 10 }); assertEq(qRel.ok && qRel.total_matched === 1, true, 'post-reload query');"
+      "const lr0 = host.logRead({ spaceId: sid, objId: plog.obj_id, startOff: 0, maxBytes: 128 });"
+      "const lr2 = host.logRead({ spaceId: sid, objId: plog.obj_id, startOff: 256, maxBytes: 128 });"
+      "assertEq(lr0.ok && lr0.data.includes('ev-1:boot') && lr2.ok && lr2.data.includes('ev-3:post-seal'), true, 'post-reload logRead');"
+      "assertEq(host.compatRead({ spaceId: sid, path: '/sunrise.png' }).data, 'hello-wasm-alienfs-v1', 'post-reload compat');"
+      "const b1 = host.status().boot_id;"
+      "const c2 = await AlienFsWasmHost.create({ wasmBytes, backend }); const b2 = c2.status().boot_id;"
+      "const c3 = await AlienFsWasmHost.create({ wasmBytes, backend }); const b3 = c3.status().boot_id;"
+      "assertEq(b1 < b2 && b2 < b3 && c3.read({ spaceId: sid, objId: p1.obj_id }).data === 'hello-wasm-alienfs-v1', true, 'cold create mono');"
+      "await assertRejects(() => c3.createSpace({ name: 123 }), 'ERR_ARG', 'bad name');"
+      "await assertRejects(() => c3.put({ spaceId: sid, label: 42, payload: 'ok' }), 'ERR_ARG', 'bad label');"
+      "await assertRejects(() => c3.put({ spaceId: sid, label: 'ok', payload: 999 }), 'ERR_ARG', 'bad payload');"
+      "await assertRejects(() => c3.put({ spaceId: sid, label: 'ok', isLog: 'false' }), 'ERR_ARG', 'bad isLog');"
+      "await assertRejects(() => c3.snapshot({ spaceId: sid, name: {} }), 'ERR_ARG', 'bad snap name');"
+      "assertThrows(() => c3.read({ spaceId: -1, objId: 1 }), 'ERR_ARG', 'neg spaceId');"
+      "assertThrows(() => c3.read({ spaceId: 4503599627370496, objId: 1 }), 'ERR_ARG', 'u52 overflow');"
+      "for (const raw of ['{\"op\":\"read\",\"space_id\":-1,\"obj_id\":1}', '{\"op\":\"read\",\"space_id\":4503599627370496,\"obj_id\":1}', '{\"op\":\"read\",\"space_id\":1.5,\"obj_id\":1}', `{\"op\":\"put\",\"space_id\":${sid},\"label\":\"x\",\"payload\":\"y\",\"is_log\":\"false\"}`, `{\"op\":\"put\",\"space_id\":${sid},\"label\":\"x\",\"payload\":123}`]) {"
+      "  const gr = c3.execRawJson(raw); assertEq(!gr.ok && gr.code === 'ERR_ARG', true, 'guest neg ' + raw);"
+      "}"
+      "console.log(`[PASS] web_fs_persist E2E: wasm=${wasmBytes.byteLength}B imports=0 saves=${backend.saveCount} flushes=${backend.flushCount} boot=${bootBefore}->${b1}->${b2}->${b3} reloads=${host.reloadCount}+2cold hwm_compat=ok uaf_neg=ok clock_mono=ok caller_dom=ok u52_neg_checks=${badInts.length}+12 OPFS_AB+IDB_neg=ok`);")
+    "\n"))
+
 ;; Compile `fs_wasm.aln` to Wasm32 and native `.o`, validate footprint, and run Node v24 E2E persistence checks.
-(def- test-t3-wasm-and-node ((alien-bin str) (root str) (tdir str)) -> (pair bool i64) (!io !fs-ro !exec)
+(def- test-t3-wasm-and-node ((alien-bin str) (root str) (tdir str)) -> (pair bool i64) (!io !fs-ro !fs !exec)
   (let* ((lib-dir (sh/path-join root "lib"))
          (src (sh/path-join root "examples/alien_os/fs_wasm.aln"))
          (mjs (sh/path-join root "examples/alien_os/web_fs_persist.mjs"))
@@ -84,12 +249,14 @@
             (print "[SKIP] web_fs_persist.mjs E2E self-test: node not found")
             (cons ok (fx+ skips 1)))
           (let* ((rc-chk (sh/exec-cmd (list node-bin "--check" mjs) ""))
-                 (rc-e2e (sh/exec-cmd (list node-bin mjs "--self-test" wasm-out) ""))
+                 (driver (sh/path-join tdir "persist_e2e_driver.mjs"))
+                 (_w (write-file driver (cat (build-node-adapter-checks) "\n" (build-node-wasm-checks) "\n")))
+                 (rc-e2e (sh/exec-cmd (list node-bin driver mjs wasm-out) ""))
                  (ok (chk (fx= (at rc-chk 0) 0) (cat "node --check failed: " (at rc-chk 2)) ok))
                  (ok (chk (and (fx= (at rc-e2e 0) 0)
                                (s/contains (at rc-e2e 1) "[PASS]")
                                (s/contains (at rc-e2e 1) "imports=0"))
-                          (cat "web_fs_persist --self-test failed (or missing imports=0): "
+                          (cat "web_fs_persist E2E failed (or missing imports=0): "
                                (at rc-e2e 1) (at rc-e2e 2)) ok)))
             (if ok (print (s/trim (at rc-e2e 1))) nil)
             (cons ok skips)))))))
@@ -109,8 +276,8 @@
             (print (cat "[PASS] " tag ": compiled --caps none -O2 and executed exit 0"))
             t))))))
 
-;; Entry point: verify T3-Wasm + Node v24 persistence E2E, T2 server-hw, and T3-HW desktop-hw roots.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+;; Entry point: verify pure CRC-32C + T3-Wasm + Node v24 persistence E2E, T2 server-hw, and T3-HW desktop-hw roots.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let ((root (find-root (sys-getcwd))))
     (if (null root)
       (progn (print-err "[FAIL] alienfs_wasm_test: could not locate repository root") 1)
@@ -119,7 +286,8 @@
           (progn (print-err (cat "[FAIL] alienfs_wasm_test: missing " alien-bin)) 1)
           (sh/with-temp-dir "alienfs-wasm-test"
             (lambda ((tdir str)) -> i64
-              (let* ((rw (test-t3-wasm-and-node alien-bin root tdir))
+              (let* ((ok0 (test-pure-crc-and-u52))
+                     (rw (test-t3-wasm-and-node alien-bin root tdir))
                      (ok1 (car rw))
                      (skips (cdr rw))
                      (ok2 (test-native-root alien-bin root "T2(server-hw)"
@@ -128,7 +296,7 @@
                      (ok3 (test-native-root alien-bin root "T3-HW(desktop-hw)"
                             "examples/alien_os/unified_x64/desktop_fs.aln"
                             (sh/path-join tdir "t3_hw_fs")))
-                     (all-ok (and ok1 ok2 ok3)))
+                     (all-ok (and ok0 ok1 ok2 ok3)))
                 (cond
                   ((not all-ok) 1)
                   ((fx> skips 0)

@@ -77,7 +77,7 @@ export function qualifyView(view) {
   const dprExact = Number.isFinite(backingW) && Number.isFinite(backingH) && backingW > 0 && backingH > 0 &&
     Number.isFinite(cssW) && Number.isFinite(cssH) && cssW > 0 && cssH > 0 &&
     Math.round(cssW * dpr) === backingW && Math.round(cssH * dpr) === backingH;
-  return Boolean(view.visible && view.top && !view.opener && view.inViewport && view.inStage !== false && view.identityTransform && dprExact);
+  return Boolean(view.visible && view.top && !view.opener && view.inViewport && view.inStage !== false && view.identityTransform && view.panelOccluded !== true && dprExact);
 }
 
 // Clamp window content geometry strictly into [0, min(viewW, 1280)) x [68, min(viewH, 800)) so title_y >= 40.
@@ -186,7 +186,7 @@ export class InputNormalizer {
   measureView(view) {
     const bw = view.backingW !== undefined ? view.backingW : view.w, bh = view.backingH !== undefined ? view.backingH : view.h;
     const cw = view.cssW !== undefined ? view.cssW : bw, ch = view.cssH !== undefined ? view.cssH : bh;
-    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}`;
+    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}|${view.panelOccluded ? 1 : 0}`;
     if (this.lastViewSig && sig !== this.lastViewSig) this.viewEpoch++;
     this.lastViewSig = sig;
     return { viewEpoch: this.viewEpoch, sig, qualified: qualifyView(view) };
