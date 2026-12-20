@@ -435,26 +435,45 @@
 ;; `oc-s` on `acc`: an unshifted `xstr_* + 2` (tag 2) can never take an `(r & 7) == 0` edge. Skips FP (256), TC (512),
 ;; and lazy `[x28 + 216]` mv-count (2048) provenance bits (`2816`). On an `(r & 7) != 0` edge, marks `r` as `nt0`.
 (def xav-a64-sa-tag0-oc ((sv vec) (acc vec) (fctx vec) (s i64) (i0 i64) (taken bool)) -> (values vec vec)
-  (let ((rnt (xav-a64-sa-nt0-edge-reg (at fctx 0) s i0 taken)))
-    (cond
-      ((fx>= rnt 0) (values (xav-a64-sa-mark-nt0 sv rnt) acc))
-      ((or (not (fx= (fxand (at fctx 9) 4) 0)) (fx= (map-len (at fctx 8)) 0))
-       (values sv acc))
-      (t
-       (let ((r (xav-a64-sa-tag0-edge-reg (at fctx 0) s i0 taken)))
-         (if (fx< r 0)
-           (values sv acc)
-           (let* ((v0 (xav-a64-p-get r (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) (at sv 5)))
-                  (so (at sv 15))
-                  (bc (if (null so) 0 (get-or so (fx+ 300 r) 0))))
-             (if (or (fx= v0 0) (not (fx= (fxand v0 2816) 0)) (xav-a64-sa-reg-shifted-p so r)
-                     (and (not (fx= (fxand v0 1024) 0)) (not (xav-a64-sa-str-base-mark-p bc))))
-               (values sv acc)
-               (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r 0 (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) (at sv 5))
-                 (let ((p (fxand v0 1023)))
-                   (values (vec q0 q1 q2 q3 q4 q5 (at sv 6) (at sv 7) (at sv 8) (at sv 9) (at sv 10)
-                             (at sv 11) (at sv 12) (at sv 13) (at sv 14) so (at sv 16))
-                           (if (fx= p 0) acc (put acc 8 (fxor (at acc 8) p))))))))))))))
+  (if (not (fx= (fxand (at fctx 9) 8) 0))
+    (let ((ins0 (at (at fctx 0) i0)))
+      (if (not (and (eq (car ins0) 'bcond) (equal (xav-i1 ins0) (if taken "eq" "ne"))))
+        (values sv acc)
+        (let* ((sv1 (xav-a64-sa-eq-small-clear sv (at fctx 0) s i0 t))
+               (so (at sv1 15))
+               (tr (if (and (not (null so)) (has so 299))
+                     (get so 299)
+                     (bind (tr0 tk0) (xav-a64-tag-test-info (at fctx 0) s i0)
+                       (if (and (or (fx= tk0 1) (fx= tk0 5)) (fx>= tr0 0) (fx< tr0 29)) tr0 -1)))))
+          (if (or (fx< tr 0) (fx>= tr 29))
+            (values sv1 acc)
+            (let ((v0 (xav-a64-p-get tr (at sv1 0) (at sv1 1) (at sv1 2) (at sv1 3) (at sv1 4) (at sv1 5))))
+              (if (or (fx= v0 0) (not (fx= (fxand v0 3840) 0)) (xav-a64-sa-reg-shifted-p so tr))
+                (values sv1 acc)
+                (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set tr 0 (at sv1 0) (at sv1 1) (at sv1 2) (at sv1 3) (at sv1 4) (at sv1 5))
+                  (values (vec q0 q1 q2 q3 q4 q5 (at sv1 6) (at sv1 7) (at sv1 8) (at sv1 9) (at sv1 10)
+                            (at sv1 11) (at sv1 12) (at sv1 13) (at sv1 14) so (at sv1 16))
+                          acc))))))))
+    (let ((rnt (xav-a64-sa-nt0-edge-reg (at fctx 0) s i0 taken)))
+      (cond
+        ((fx>= rnt 0) (values (xav-a64-sa-mark-nt0 sv rnt) acc))
+        ((or (not (fx= (fxand (at fctx 9) 4) 0)) (fx= (map-len (at fctx 8)) 0))
+         (values sv acc))
+        (t
+         (let ((r (xav-a64-sa-tag0-edge-reg (at fctx 0) s i0 taken)))
+           (if (fx< r 0)
+             (values sv acc)
+             (let* ((v0 (xav-a64-p-get r (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) (at sv 5)))
+                    (so (at sv 15))
+                    (bc (if (null so) 0 (get-or so (fx+ 300 r) 0))))
+               (if (or (fx= v0 0) (not (fx= (fxand v0 2816) 0)) (xav-a64-sa-reg-shifted-p so r)
+                       (and (not (fx= (fxand v0 1024) 0)) (not (xav-a64-sa-str-base-mark-p bc))))
+                 (values sv acc)
+                 (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r 0 (at sv 0) (at sv 1) (at sv 2) (at sv 3) (at sv 4) (at sv 5))
+                   (let ((p (fxand v0 1023)))
+                     (values (vec q0 q1 q2 q3 q4 q5 (at sv 6) (at sv 7) (at sv 8) (at sv 9) (at sv 10)
+                               (at sv 11) (at sv 12) (at sv 13) (at sv 14) so (at sv 16))
+                             (if (fx= p 0) acc (put acc 8 (fxor (at acc 8) p)))))))))))))))
 
 ;; Fold remaining predecessors `qs` of a shared ownerless prologue bridge, stopping on the first mismatch or empty chain.
 (def- xav-a64-csp-edge-ch-fold ((cfg vec) (ov vec) (ax vec) (qs list) (bid i64) tw (k i64) (acc list) (memo map))
@@ -656,8 +675,9 @@
                            (if (fx= (fxand r7 1023) 0) 0 128)))))))))
          (fm (if (fx= (fxand (fxor d0 (fxor d1 (fxor d2 (fxor d3 (fxor d4 (fxor d5 (fxor d6 (fxor d7 fhi-p)))))))) 1023) 0)
                0 8589934592))
-         (tm (if (fx= (fxand tcv 1023) 0) 0 1073741824)))
-    (values t0 t1 tfp0 tfp1 tfph ttc (fxor gm (fxor fm tm)))))
+         (tm (if (fx= (fxand tcv 1023) 0) 0 1073741824))
+         (gn (if (fx= (fxand r0 1024) 0) 0 17179869184)))
+    (values t0 t1 tfp0 tfp1 tfph ttc (fxor gm (fxor fm (fxor tm gn))))))
 
 ;; Update bit `b` (0..33) of `so[396]` (`clo-oc`-induced provenance: GPRs `0..29`, TC `30`, unk-stack `31`, slot-flag `32`, FP `33`).
 (def- xav-a64-sa-ic-set (so (b i64) (flag bool))
@@ -826,7 +846,7 @@
 ;; Apply call-returned `icm` bits onto post-call `so1[396]` (keeping callee-saved/stack/TC bits `19..33`).
 (def xav-a64-sa-ic-apply-call (so1 (icm i64))
   (let* ((cur (if (null so1) 0 (get-or so1 396 0)))
-         (nv (fxor (fxand cur 17179344896) icm)))
+         (nv (fxor (fxand cur 17179344896) (fxand icm 17179869183))))
     (cond
       ((fx= nv cur) so1)
       ((fx= nv 0) (let ((m (del so1 396))) (if (fx= (map-len m) 0) nil m)))
@@ -852,15 +872,23 @@
 ;; Fold `ret` summary outputs (normal return lanes + optional slot-11 `ic-rno` lanes from `sp-off[396]`) into `acc`.
 (def xav-a64-sa-ret-step ((fctx vec) (fn-fl i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64)
                           (spm i64) (tcm i64) tc sp-off (x0k i64) (acc vec)) -> vec
-  (let* ((acc1a0 (xav-a64-sa-acc-ret p0 p1 fp0 fp1 fph tc (xav-a64-sa-ret-errk x0k sp-off)
-                   (or (not (fx= (fxand spm 8796093022208) 0)) (xav-a64-tcm-nt5-p tcm 0))
-                   (or (not (fx= (fxand spm 17592186044416) 0)) (xav-a64-tcm-nt5-p tcm 1)) (at fctx 4)
+  (let* ((x0-nt5 (or (not (fx= (fxand spm 8796093022208) 0)) (xav-a64-tcm-nt5-p tcm 0)))
+         (x1-nt5 (or (not (fx= (fxand spm 17592186044416) 0)) (xav-a64-tcm-nt5-p tcm 1)))
+         (acc1a0 (xav-a64-sa-acc-ret p0 p1 fp0 fp1 fph tc (xav-a64-sa-ret-errk x0k sp-off) x0-nt5 x1-nt5 (at fctx 4)
                    (xav-a64-sa-acc-sh acc (xav-a64-sa-ret-sh-bits p0 p1 tc sp-off (at fctx 4)))))
-         (acc1a (if (and (not (fx= (fxand (at fctx 4) 1) 0)) (not (fx= (fxand p0 1023) 0))
-                         (fx= (fxand (if (null sp-off) 0 (get-or sp-off 397 0)) 1) 0))
-                  (put acc1a0 0 (fxor (at acc1a0 0) 17592186044416)) acc1a0)))
+         (u0-m (if (and (not (fx= (fxand (at fctx 4) 1) 0)) (not (fx= (fxand p0 1023) 0))
+                        (fx= (fxand (if (null sp-off) 0 (get-or sp-off 397 0)) 1) 0))
+                 17592186044416 0))
+         (xt0 (if (and x0-nt5 (not (fx= (fxand (at fctx 4) 1) 0)) (not (fx= (fxand p0 1024) 0))
+                       (xav-a64-sa-xtry-p sp-off 0))
+                8796093022208 0))
+         (xt1 (if (and x1-nt5 (not (fx= (fxand (at fctx 4) 2) 0)) (not (fx= (fxand (fxshr p0 12) 1024) 0))
+                       (xav-a64-sa-xtry-p sp-off 1))
+                70368744177664 0))
+         (xtm (fxor u0-m (fxor xt0 xt1)))
+         (acc1b (if (fx= xtm 0) acc1a0 (put acc1a0 0 (fxor (at acc1a0 0) xtm)))))
     (if (and (fx= (at fctx 6) 0) (fx= (fxand fn-fl 4) 0) (not (null sp-off)) (has sp-off 396))
-      (xav-a64-sa-acc-ic-ret (get sp-off 396) p0 p1 fp0 fp1 fph tc (at fctx 4) acc1a) acc1a)))
+      (xav-a64-sa-acc-ic-ret (get sp-off 396) p0 p1 fp0 fp1 fph tc (at fctx 4) acc1b) acc1b)))
 
 ;; Set bit 46 (`70368744177664`) on slot-11 `ic-rno` of `res` when `res[8]` bit 52 or `clo-oc` bit 46 is set.
 (def xav-a64-sa-finalize-ic-rno ((res vec) (clo-oc (? vec))) -> vec
@@ -917,8 +945,9 @@
              (atc (if (fx= (fxand in-m 512) 0) 0 (xav-a64-sa-tc-out tc)))
              (sh0 (if (null sp-off) 0 (get-or sp-off 395 0))))
         (bind (mp0 mp1) (xav-a64-sa-mask-p01 p0 p1 am1)
-          (bind (_t0 _t1 _tf0 _tf1 _tfh _ttc icm-w) (xav-a64-sa-apply-rno-ic wdr mp0 mp1 afp atc 0 0 0 0 0 nil)
-            (let* ((sh-hit (and (not (fx= icm-w 0))
+          (bind (_t0 _t1 _tf0 _tf1 _tfh _ttc icm-w0) (xav-a64-sa-apply-rno-ic wdr mp0 mp1 afp atc 0 0 0 0 0 nil)
+            (let* ((icm-w (fxand icm-w0 17179869183))
+                   (sh-hit (and (not (fx= icm-w 0))
                                 (or (not allow-nt0)
                                     (not (fx= (fxand sh0 (fxor (fxand am1 in-m) (if (fx= (fxand in-m 512) 0) 0 1073741824))) 0)))))
                    (acc1 (if sh-hit (put acc 8 (fxor (at acc 8) 4503599627370496)) acc)))
@@ -964,14 +993,15 @@
   -> (values i64 i64 i64 bool)
   (let* ((is-cc (equal tgt "rt_call_clo"))
          (is-fc (equal tgt "rt_b_funcall"))
+         (is-ap (equal tgt "rt_b_apply"))
          (creg (if is-cc 1 0))
          (areg (if is-cc 2 1))
          (skip (if is-cc 0 1))
          (lim (if (fx> (fx- i 8) s) (fx- i 8) s))
-         (k (if (or is-cc is-fc) (xav-a64-sa-find-movz imap (fx- i 1) lim creg) -1))
+         (k (if (or is-cc is-fc is-ap) (xav-a64-sa-find-movz imap (fx- i 1) lim creg) -1))
          (sh0 (if (null sp-off) 0 (get-or sp-off 395 0))))
     (cond
-      ((and (or is-cc is-fc) (fx= k skip))
+      ((and (or is-cc is-fc is-ap) (fx>= k 0) (fx<= k skip))
        (values 0 0 0 (and (not (fx= (fxand in-m 512) 0)) (not (fx= (fxand sh0 1073741824) 0)))))
       ((and (or is-cc is-fc) (fx> k skip) (fx<= k 32) (not (null sp-off)) (has sp-off areg))
        (bind (gp0 gp1 atc sh-w)
@@ -979,6 +1009,14 @@
          (values gp0 gp1 atc
            (or sh-w (not (fx= (fxand sh0 2147483648) 0))
                (and (not (fx= (fxand in-m 512) 0)) (not (fx= (fxand sh0 1073741824) 0)))))))
+      ((and is-ap (fx> k skip) (fx<= k 32) (not (null sp-off)) (has sp-off areg))
+       (let* ((ag (xav-a64-sa-staged-loop sp-sa sp-unk (get sp-off areg) skip 0 (fx- k skip) 767 0))
+              (sh-fb (not (fx= (fxand sh0 7516192768) 0))))
+         (if (fx= ag 0)
+           (values 0 0 0 sh-fb)
+           (values (fxor ag (fxor (fxshl ag 12) (fxor (fxshl ag 24) (fxor (fxshl ag 36) (fxshl ag 48)))))
+                   (fxor ag (fxor (fxshl ag 12) (fxshl ag 24)))
+                   ag sh-fb))))
       (t
        (let ((ag (xav-a64-sa-stk-all sp-sa sp-unk))
              (sh-fb (not (fx= (fxand sh0 7516192768) 0))))
@@ -1012,28 +1050,9 @@
           (bind (t0 t1 tf0 tf1 tfh ttc icm) (xav-a64-sa-apply-rno-ic dr gp0 gp1 afp (fxor atc0 atc-ex) np0 np1 nfp0 nfp1 nfph ntc)
             (values t0 t1 tf0 tf1 tfh ttc acc1 icm)))))))
 
-;; Dispatch per-lane indirect `clo-oc` effect at a direct/indirect call or tail branch (`is-bl`, `tgt`, `ins`),
-;; resolving `rt_tail_guard` target/arity and passing `am` / staged-arg mode to `xav-a64-sa-ind-oc-effect`.
-(def xav-a64-sa-ind-oc-dispatch ((fctx vec) (is-bl bool) tgt (ins list) (st-p bool) (s i64) (i i64)
-                                 (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc sp-sa (sp-unk i64) sp-off
-                                 (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (nfph i64) ntc (acc vec))
-  -> (values i64 i64 i64 i64 i64 (? (pair xai-int-int-map i64)) vec i64)
-  (let* ((imap (at fctx 0))
-         (tg-s (if (and is-bl (equal tgt "rt_tail_guard") (fx> i 0))
-                 (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) nil))
-         (eff-tgt (if (stringp tg-s) tg-s tgt))
-         (eff-st (or st-p (equal eff-tgt "rt_call_clo") (equal eff-tgt "rt_b_funcall") (equal eff-tgt "rt_b_apply")))
-         (am (cond
-               (eff-st 255)
-               ((and is-bl (equal tgt "rt_tail_guard")) (xav-env-a-clo-use imap (fx- i 1) 32 10 t))
-               ((and (not is-bl) (fixnump (xav-i1 ins))) (xav-env-a-clo-use imap (fx- i 1) 32 (xav-i1 ins) t))
-               (t 255))))
-    (xav-a64-sa-ind-oc-effect (at fctx 14) eff-st am eff-tgt imap s i p0 p1 fp0 fp1 fph tc sp-sa sp-unk sp-off
-      np0 np1 nfp0 nfp1 nfph ntc acc)))
-
-;; Fold an updated address-taken function summary `nv` into module-wide per-lane indirect `clo-oc` (folding `tag0-oc`
-;; return contracts in slot 10 and `clo-oc`-induced wrapper return contracts in slot 11, while keeping `ldur-x +6`/`+3`
-;; bit 51 on `clo-gen`).
+;; Fold an updated address-taken function summary `nv` into module-wide per-lane indirect `clo-rno` (folding `tag0-oc`
+;; return contracts in slot 10 and `clo-rno`-induced wrapper return contracts in slot 11, while keeping `ldur-x +6`/`+3`
+;; bit 51 on arity-scoped `clo-oc`).
 (def xav-a64-sa-clo-oc-step ((coc (? vec)) (nv vec) (is-at bool)) -> (? vec)
   (if (not is-at)
     coc
@@ -1042,15 +1061,6 @@
                    (at nv 10) nil))
            (ic-r (if (and (fx>= (vec-len nv) 12) (vecp (at nv 11))) (at nv 11) nil)))
       (xav-a64-sa-rno-or coc (xav-a64-sa-rno-or oc-r ic-r)))))
-
-;; Additional indirect-call `clo-gen` bits for load-cleansing (`oc` bit 51) functions whose `oc` params reach a return.
-(def xav-a64-sa-oc-ld-ataken-gen ((nv vec)) -> i64
-  (let* ((oc (if (fx>= (vec-len nv) 9) (at nv 8) 0))
-         (oc-ret (fxand (fxshr oc 30) 1023)))
-    (if (or (fx= oc-ret 0) (fx= (fxand oc 2251799813685248) 0))
-      0
-      (fxor 255 (fxor (if (fx= (fxand oc 562949953421312) 0) 0 (fxshl 4294902015 8))
-                  (if (fx= (fxand oc 1125899906842624) 0) 0 1099511627776))))))
 
 ;; Filter out clean unshifted `xstr_* + 2` registers (`xav-a64-sa-str-base-mark-p`) from 8-bit `sa8` when `allow-str`.
 (def- xav-a64-sa-filter-str-gpr ((k i64) (sa8 i64) (consts xai-int-int-map) (acc i64)) -> i64
@@ -1074,56 +1084,6 @@
                         (xav-a64-sa-str-base-mark-p (get-or consts (fx+ 4000 xo) 0)))))
       (xav-a64-sa-ind-staged-mask es consts fr-ok fpo boff skip (fx+ j 1) narg allow-str
         (if (and hit (not str-ok)) (fxor acc (if (fx< j 8) (xav-bit j) 512)) acc)))))
-
-;; Input-gated per-lane indirect `clo-oc` return taint in main pass (`xav-a64-call-sa-pack`).
-(def xav-a64-sa-ind-oc-pack ((sa-info vec) (st vec) tgt (pack i64)) -> i64
-  (if (or (fx< (vec-len sa-info) 13) (not (vecp (at sa-info 12))))
-    pack
-    (let* ((dr (at sa-info 12))
-           (allow-str (fx= (fxand (at dr 4) 70368744177664) 0))
-           (sa-raw (at st 25))
-           (sa8-0 (fxand (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)) 255))
-           (fin (if (fx= (at st 28) 0) 0 256))
-           (tcin (if (xav-a64-tcf-has-sa-p (at st 24)) 512 0))
-           (consts (at st 13))
-           (in10 (if (null tgt)
-                   (let ((sa8f (if (and allow-str (not (fx= sa8-0 0)))
-                                 (xav-a64-sa-filter-str-gpr 0 sa8-0 consts 0) sa8-0)))
-                     (fxor sa8f (fxor fin tcin)))
-                   (let* ((is-cc (equal tgt "rt_call_clo"))
-                          (is-fc (equal tgt "rt_b_funcall"))
-                          (creg (if is-cc 1 0))
-                          (areg (if is-cc 2 1))
-                          (skip (if is-cc 0 1))
-                          (has-k (and (or is-cc is-fc) (has consts creg) (fx>= (get consts creg) skip)))
-                          (narg (if has-k (fx- (get consts creg) skip) -1)))
-                     (cond
-                       ((and has-k (fx= narg 0)) (fxor fin tcin))
-                       ((and has-k (fx<= narg 32) (has (at st 15) areg))
-                        (let ((gm (xav-a64-sa-ind-staged-mask (at st 23) consts (at st 1) (at st 3)
-                                    (get (at st 15) areg) skip 0 narg allow-str 0)))
-                          (fxor gm (fxor fin tcin))))
-                       (t
-                        (let* ((fpo (at st 3))
-                               (fr-ok (at st 1))
-                               (es-sa (map-fold (lambda ((a bool) (k i64) (v i64)) -> bool
-                                                  (if (or a (fx= (fxand v 18) 0))
-                                                    a
-                                                    (let ((xo (fx- k fpo)))
-                                                      (not (and allow-str fr-ok (fx< xo 0) (fx>= xo -1000)
-                                                                (xav-a64-sa-str-base-mark-p (get-or consts (fx+ 4000 xo) 0)))))))
-                                        nil (at st 23)))
-                               (sa8f (if (and allow-str (not (fx= sa8-0 0)))
-                                       (xav-a64-sa-filter-str-gpr 0 sa8-0 consts 0) sa8-0))
-                               (gin (if (or (not (fx= sa8f 0)) es-sa) 255 0))
-                               (tin (if (or (not (fx= tcin 0)) es-sa) 512 0)))
-                          (fxor gin (fxor fin tin)))))))))
-      (if (fx= in10 0)
-        pack
-        (let ((ex (xav-a64-sa-eval-sum (vec 0 (at dr 0) (at dr 1) (at dr 2) (at dr 3) (at dr 4)) in10)))
-          (if (fx= ex 0)
-            pack
-            (fxor pack (fxor ex (if (fx= (fxand ex 255) 0) 0 2199023255552)))))))))
 
 ;; Probe candidate keys `k` in `[k, hi)` in `x29`-slot map `sp-sa` (bounded `w + 7` lookups, strictly O(1) per access).
 (def xav-a64-sa-stk-probe (sp-sa (k i64) (hi i64) (acc i64)) -> i64
@@ -1316,15 +1276,16 @@
     0
     (let* ((is-cc (equal tgt "rt_call_clo"))
            (is-fc (equal tgt "rt_b_funcall"))
+           (is-ap (equal tgt "rt_b_apply"))
            (creg (if is-cc 1 0))
            (areg (if is-cc 2 1))
            (skip (if is-cc 0 1))
            (lim (if (fx> (fx- i 8) s) (fx- i 8) s))
-           (k (if (or is-cc is-fc) (xav-a64-sa-find-movz imap (fx- i 1) lim creg) -1)))
+           (k (if (or is-cc is-fc is-ap) (xav-a64-sa-find-movz imap (fx- i 1) lim creg) -1)))
       (cond
-        ((and (or is-cc is-fc) (fx= k skip)) 0)
-        ((and (or is-cc is-fc) (fx> k skip) (fx<= k 32) (not (null sp-off)) (has sp-off areg))
-         (xav-a64-sa-staged-loop-raw sp-sa sp-unk (get sp-off areg) skip 0 (fx- k skip) m10 0))
+        ((and (or is-cc is-fc is-ap) (fx>= k 0) (fx<= k skip)) 0)
+        ((and (or is-cc is-fc is-ap) (fx> k skip) (fx<= k 32) (not (null sp-off)) (has sp-off areg))
+         (xav-a64-sa-staged-loop-raw sp-sa sp-unk (get sp-off areg) skip 0 (fx- k skip) (if is-ap 767 m10) 0))
         (t (xav-a64-sa-stk-all-raw sp-sa sp-unk))))))
 
 ;; Compute 12-bit staged-argument provenance hitting `m10` at `rt_call_clo` / `rt_b_funcall` / `rt_b_apply`.
@@ -1336,14 +1297,20 @@
 ;;; ============================================================================
 
 ;; Check whether any staged argument `j` in `0..narg-1` at `[boff + (skip + j)*8]` carries static-label taint (`eslots`
-;; bit 2) into `cstin` (arg `j < 8` checked against bit `j`, extra arg `j >= 8` against TC bit 9).
-(def xav-a64-sa-staged-hit-p ((es xai-int-int-map) (boff i64) (skip i64) (j i64) (narg i64) (cstin i64)) -> bool
-  (cond
-    ((fx>= j narg) nil)
-    ((and (if (fx< j 8) (not (fx= (fxand cstin (xav-bit j)) 0)) (not (fx= (fxand cstin 512) 0)))
-          (xav-a64-word-bit-overlap-p es (fx+ boff (fx* (fx+ skip j) 8)) (fx+ boff (fx* (fx+ (fx+ skip j) 1) 8)) 18))
-     t)
-    (t (xav-a64-sa-staged-hit-p es boff skip (fx+ j 1) narg cstin))))
+;; bit 2, or bit 16 when `cstin-n` or `xtry` bit 32 hits) into `cstin`.
+(def xav-a64-sa-staged-hit-p ((es xai-int-int-map) (boff i64) (skip i64) (j i64) (narg i64) (cstin i64) (cstin-n i64)) -> bool
+  (if (fx>= j narg)
+    nil
+    (let* ((kb (if (fx< j 8) (xav-bit j) 512))
+           (wlo (fx+ boff (fx* (fx+ skip j) 8)))
+           (whi (fx+ wlo 8)))
+      (if (and (not (fx= (fxand cstin kb) 0))
+               (or (xav-a64-word-bit-overlap-p es wlo whi 2)
+                   (and (xav-a64-word-bit-overlap-p es wlo whi 16)
+                        (or (not (fx= (fxand cstin-n kb) 0))
+                            (xav-a64-word-bit-overlap-p es wlo whi 32)))))
+        t
+        (xav-a64-sa-staged-hit-p es boff skip (fx+ j 1) narg cstin cstin-n)))))
 
 ;; Scan `imap[lim..j]` backward up to 8 instructions for a constant `(movz r imm 0)` setting register `r`, stopping at
 ;; any `lbl` or write to `r`, or `-1`.
@@ -1459,7 +1426,7 @@
                                (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) (tcm i64) tc sp-sa (sp-unk i64) sp-off
                                (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (nfph i64) ntc)
   -> (values i64 i64 i64 i64 i64 (? (pair xai-int-int-map i64)) i64 i64)
-  (let* ((clo-oc (xav-a64-sa-cstin-for clo-oc0 clo-aoc (xav-a64-sa-ind-oc-ar tgt imap s i)))
+  (let* ((clo-oc (xav-a64-sa-amap-for clo-oc0 clo-aoc (xav-a64-sa-ind-oc-ar tgt imap s i)))
          (g0m (fxand clo-oc 1023))
          (flm (fxand (fxshr clo-oc 10) 1023))
          (fhm (fxand (fxshr clo-oc 20) 1023))
@@ -1523,7 +1490,7 @@
                       (has-k (and (has (at st 13) creg) (fx>= (get (at st 13) creg) 0)))
                       (narg (if has-k (fx- (get (at st 13) creg) skip) -1)))
                  (if (and has-k (fx>= narg 0) (fx<= narg 32))
-                   (xav-a64-sa-staged-hit-p (at st 23) boff skip 0 narg m)
+                   (xav-a64-sa-staged-hit-p (at st 23) boff skip 0 narg m m)
                    (fx> (map-len (at st 23)) 0)))))))
         (t
          (let* ((sa-raw (at st 25))
@@ -1544,8 +1511,13 @@
              ((and (eq op 'blr) (vecp (at ctx 3)))
               (xav-a64-sa-ind-call-arity (at ctx 3) (fx- idx 1) (if (fx> (fx- idx 16) 0) (fx- idx 16) 0)))
              (t -1)))
-         (pack (xav-a64-sa-cs-pack-word clo-cs st (fxand (xav-a64-sa-cstin-for clo-gen0 clo-agen ar) (fxxor 17592186044416 -1))))
-         (clo-oc (if (fx= clo-oc0 0) 0 (xav-a64-sa-cstin-for clo-oc0 clo-aoc ar))))
+         (cg-ar (xav-a64-sa-amap-for clo-gen0 clo-agen ar))
+         (ind-g (fxor (fxand cg-ar 8796093022207)
+                      (if (and (not (fx= (fxand cg-ar 8796093022208) 0))
+                               (fx= (fxand cg-ar 2199023255552) 0))
+                        17592186044416 0)))
+         (pack (xav-a64-sa-cs-pack-ind clo-cs st ind-g))
+         (clo-oc (if (fx= clo-oc0 0) 0 (xav-a64-sa-amap-for clo-oc0 clo-aoc ar))))
     (if (fx= clo-oc 0)
       pack
       (let* ((g0m (fxand clo-oc 1023))
@@ -2566,8 +2538,11 @@
                                  512 0)))) ((bl b bcond cbz cbnz tbz tbnz)
                      (let ((tgt (xav-a64-pub-xfer-tgt ins)))
                        (if (and (stringp tgt) (fx> (len tgt) 0) (not (fx= (byte tgt 0) 46)))
-                         (let* ((m0 (if (or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall")
-                                            (equal tgt "rt_b_apply") (equal tgt "rt_tail_guard")) (fxor m 2) m))
+                         (let* ((m0 (cond
+                                      ((or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall")
+                                           (equal tgt "rt_b_apply") (equal tgt "rt_tail_guard")) (fxor m 2))
+                                      ((xav-a64-sa-hof-rt-p tgt) (fxor m 2048))
+                                      (t m)))
                                 (m2 (if (equal tgt nm) (fxor m0 16) m0)) (m3 (fxor m2 (xav-a64-sa-xfer-fwd-bits tgt cfgm))))
                            (if (and (eq op 'bl) (equal tgt "rt_w1d_vec_writable")) (fxor m3 32) m3)) m))) (else
                      (let* ((m0 (if (and (fx= (fxand m 4) 0)
