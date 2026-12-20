@@ -726,8 +726,10 @@
          (ps-rep (j/jget-str meta "ps_reply" ""))
          (base-rep (j/jget-str meta "baseline_reply" "")))
     (cond
-      ((fx= (len kern) 0) (r/Err "meta.kernel missing or empty"))
-      ((fx= (len cpu) 0) (r/Err "meta.cpu_model missing or empty"))
+      ((or (fx= (len kern) 0) (not (s/starts-with kern "Linux ")))
+       (r/Err (cat "meta.kernel must start with 'Linux ', got: " kern)))
+      ((or (fx= (len cpu) 0) (equal cpu "unknown"))
+       (r/Err (cat "meta.cpu_model missing or unknown: " cpu)))
       ((not pinned) (r/Err "meta.pinned must be JSON true (unpinned runs must exit 77 without JSON)"))
       ((not (null cpu-err)) (r/Err cpu-err))
       ((not (j/json-null-p pin-skip)) (r/Err "meta.pin_skip_reason must be null when pinned"))
@@ -1593,7 +1595,8 @@
       (progn (print-err "FAIL: warm fault controls require the boot build's cc") nil)
       (let ((build (sh/exec-timeout 60 nil
                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                           "examples/alien_os/boot_x64/kvm_boot.c" "-o" vmm) "")))
+                           (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
+                           "-lm" "-o" vmm) "")))
         (if (not (fx= (at build 0) 0))
           (progn (print-err (cat "FAIL: build warm fault controls: " (at build 2))) nil)
           (and (warm-fault-rejected-p vmm elf-path disk report "slot1" "leaked a slot 1 guest canary" 1)
@@ -1673,7 +1676,9 @@
                (not (eq (j/json-true-p (get-or m "cpu_set_fallback" nil)) fallback))
                (not (j/json-true-p (get-or m "pinned" nil)))
                (not (j/json-true-p (get-or m "disk_read_only" nil)))
-               (equal (j/jget-str m "kernel" "") "") (equal (j/jget-str m "cpu_model" "") "")
+               (not (s/starts-with (j/jget-str m "kernel" "") "Linux "))
+               (equal (j/jget-str m "cpu_model" "") "")
+               (equal (j/jget-str m "cpu_model" "") "unknown")
                (not (equal (j/jget-str m "affinity_policy" "")
                            (if fallback "prefer 12-15; otherwise lowest four allowed" "exact inherited mask; no repinning")))
                (not (equal (j/jget-str m "sys_reply" "") "elf-bench-sys ok\nos> "))
@@ -2341,7 +2346,8 @@
     (if (null cc) (progn (print-err "FAIL: filesystem fault control requires cc") nil)
       (let ((build (sh/exec-timeout 30 nil
                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                       "examples/alien_os/boot_x64/kvm_boot.c" "-o" vmm) "")))
+                       (cat work "/kvm_boot_aln.o") "examples/alien_os/boot_x64/kvm_boot.c"
+                       "-lm" "-o" vmm) "")))
         (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
           (and (fs-post-replay-stall-p work vmm elf-path "append"
                  (list (cons "fs-status" "fs ready\n")

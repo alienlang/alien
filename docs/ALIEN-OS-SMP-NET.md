@@ -31,7 +31,7 @@ Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `build/alien-ir-verify` 
 - **`net_c.c`:** Bare-metal C twin of all 21 exported leaves (`gcc -O3 -mgeneral-regs-only`) with identical layouts, S1 capability rules (retired objects never resurrect, epochs saturate to `-1`, non-positive epochs never authorize), and modulo-2^64 cursors; failed checks trap with `ud2`.
 - **`smp_entry.S`:** Xen PVH 32-bit entry, kernel page tables and long mode, real-mode AP trampoline at `0x8000`, uniform 22-quadword trap frame stubs with `SWAPGS`, and Ring-3 domain code.
 - **`smp_kernel.c`:** Freestanding glue for per-CPU GDT, TSS, and IST stacks, `IA32_GS_BASE`, xAPIC setup, AP bring-up, per-domain page tables, scheduler/shootdown orchestration, and the serial shell.
-- **`kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.aln`:** Rootless VMM with 64 MiB RAM, 1..4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI poweroff, VirtIO 1.2 network device (`vmm_vnet.h` + `vnet_unit_test.aln`), and scripted wire client.
+- **`kvm_smp_net_{main,cli,frames,wire}.aln`, `kvm_smp_net.c`, `vmm_vnet.h`, `wire_frames.h`, `vnet_unit_test.aln`:** Rootless VMM combining Pure-Alien strict CLI parsing and the 405-check scripted wire client (`kvm_smp_net_{main,cli,frames,wire}.aln`) with thin C multi-vCPU KVM/VirtIO-Net shims (`kvm_smp_net.c`, 64 MiB RAM, 1..4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI poweroff, and VirtIO 1.2 network device `vmm_vnet.h` + `vnet_unit_test.aln`).
 - **`net_linux.c`, `leaf_bench.c`, `leaf_security_test.aln`:** Linux socket baselines, direct-call leaf benchmark, and Pure-Alien negative security parity probe across both twins (with a thin C blob/trap shim [`leaf_security_shim.c`](../examples/alien_os/smp_net_x64/leaf_security_shim.c)).
 
 The guest links the exact same entry stubs and glue twice, once against the Alien-S blob (`smpnet-aos.elf`) and once against the C twin (`smpnet-c.elf`).
@@ -107,7 +107,7 @@ The guest links the exact same entry stubs and glue twice, once against the Alie
   - **Port 9000 (framed RPC):** big-endian header (`ARPC`, op, id, two 64-bit args) supporting add, FNV-1a of trailing bytes, received frame count, echo, and loop stop.
 - **Revocation:** `netcap revoke 80` bumps port 80's object epoch so HTTP datagrams drop while echo and RPC keep running; `netcap grant 80` mints a new capability at the updated epoch.
 
-The wire client (`vmm_wire.h`) computes independent big-endian checksums, verifies every reply field, and follows each expected drop with a witness echo.
+The Pure-Alien wire client (`kvm_smp_net_{frames,wire}.aln`) computes independent big-endian checksums, verifies every reply field, and follows each expected drop with a witness echo.
 
 Its three-phase suite validates ARP edge cases, nine echo sizes (up to 1,472 B), zero checksum, IPv4 options, bad checksums, fragments, reserved flag `0x8000`, foreign/multicast/broadcast MACs, malformed IPv4/UDP headers, unbound ports, IPv6, a 48-frame burst, 300 ring-wrapping echoes, nine HTTP cases, seven RPC cases, and port-80 revoke/re-grant phases.
 
