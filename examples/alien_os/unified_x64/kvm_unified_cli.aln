@@ -1,0 +1,362 @@
+;;; Pure-Alien strict CLI parser, option validator, and Capstone test ID table for kvm_unified.
+
+(module kvm_unified_cli
+  (export UniCfg make-UniCfg
+          UniCfg-ok UniCfg-kernel UniCfg-cpus UniCfg-pin0 UniCfg-pin1 UniCfg-pin2 UniCfg-pin3
+          UniCfg-disk UniCfg-has-disk UniCfg-net-echo UniCfg-script-path UniCfg-has-script-path
+          UniCfg-script-text UniCfg-has-script-text UniCfg-timeout UniCfg-quiet
+          UniCfg-blk-delay-ms UniCfg-mask-smap UniCfg-mask-umip UniCfg-scanout-ppm
+          UniCfg-has-scanout-ppm UniCfg-kvm-dev UniCfg-capstone UniCfg-floor-file
+          UniCfg-has-floor-file UniCfg-capstone-test UniCfg-has-capstone-test
+          UniCfg-capstone-test-id UniCfg-inject-blk-stall-ms UniCfg-inject-stale-blk-worker
+          UniCfg-input-delay-ms UniCfg-tab-delay-ms UniCfg-inject-gpu-stall-ms
+          UniCfg-inject-inp-overflow UniCfg-net-udp-peer UniCfg-udp-peer-ip
+          UniCfg-udp-peer-port UniCfg-net-peer-silent UniCfg-inject-net-tx-hold
+          UniCfg-tpm-file UniCfg-has-tpm-file UniCfg-tpm-seed-raw UniCfg-has-tpm-seed
+          UniCfg-inject-tpm-timeout UniCfg-inject-tpm-tamper UniCfg-inject-tpm-dirsync-fail
+          UniCfg-inject-tpm-stall-ms UniCfg-afs-sector-model UniCfg-inp-evs
+          capstone-test-id parse-unified-args print-usage)
+
+  ;; Validated configuration parsed from kvm_unified argv.
+  (struct UniCfg
+    (ok bool) (kernel str) (cpus i64)
+    (pin0 i64) (pin1 i64) (pin2 i64) (pin3 i64)
+    (disk str) (has-disk bool) (net-echo bool)
+    (script-path str) (has-script-path bool)
+    (script-text str) (has-script-text bool)
+    (timeout i64) (quiet bool) (blk-delay-ms i64)
+    (mask-smap bool) (mask-umip bool)
+    (scanout-ppm str) (has-scanout-ppm bool)
+    (kvm-dev str) (capstone bool)
+    (floor-file str) (has-floor-file bool)
+    (capstone-test str) (has-capstone-test bool) (capstone-test-id i64)
+    (inject-blk-stall-ms i64) (inject-stale-blk-worker bool)
+    (input-delay-ms i64) (tab-delay-ms i64)
+    (inject-gpu-stall-ms i64) (inject-inp-overflow bool)
+    (net-udp-peer bool) (udp-peer-ip str) (udp-peer-port i64)
+    (net-peer-silent bool) (inject-net-tx-hold bool)
+    (tpm-file str) (has-tpm-file bool)
+    (tpm-seed-raw str) (has-tpm-seed bool)
+    (inject-tpm-timeout bool) (inject-tpm-tamper bool)
+    (inject-tpm-dirsync-fail bool) (inject-tpm-stall-ms i64)
+    (afs-sector-model bool) (inp-evs (list (vec i64))))
+
+  ;; Print strict CLI usage synopsis to stderr (matching kvm_unified exit 2 contract).
+  (def print-usage () -> bool !io
+    (print-err
+      (cat "Usage: kvm_unified --kernel ELF [--cpus 1..4] [--disk FILE] [--net-echo] [--pin C0,C1,..]\n"
+           "       [--script FILE | --script-text TEXT] [--timeout SEC] [--blk-delay-ms MS]\n"
+           "       [--scanout-ppm FILE] [--input-event T:C:V] [--input-delay-ms MS] [--tab-delay-ms MS] [--quiet] [--kvm-dev PATH]\n"
+           "       [--nosmap] [--noumip] [--capstone] [--floor-file PATH] [--capstone-test NAME]\n"
+           "       [--net-udp-peer IP:PORT] [--net-peer-silent] [--inject-net-tx-hold]\n"
+           "       [--inject-blk-stall-ms MS] [--inject-stale-blk-worker]\n"
+           "       [--inject-gpu-stall-ms MS] [--inject-inp-overflow]\n"
+           "       [--tpm-file PATH] [--tpm-seed HEX64] [--inject-tpm-timeout] [--inject-tpm-tamper]\n"
+           "       [--inject-tpm-dirsync-fail] [--inject-tpm-stall-ms MS] [--afs-sector-model]"))
+    t)
+
+  ;; Map a named Capstone test mode to its numeric boot_info_cap test_mode ID, or 0 if unknown.
+  (def capstone-test-id ((name str)) -> i64
+    (let ((tbl (map
+                 "pos" 1 "wave1-pos" 1
+                 "v21_w2_100" 2100 "v21_w2_101" 2101 "v21_w2_102" 2102 "v21_w2_103" 2103
+                 "v21_w2_104" 2104 "v21_w2_105" 2105 "v21_pq_reject" 2106 "v21_b4_ring3" 2107
+                 "neg1" 101 "neg2" 102 "neg3" 103 "neg3b_lock" 132 "neg3c" 133 "neg3c_w2" 134
+                 "neg4" 104 "neg4_gpu" 141 "neg4_gpu_stall" 142
+                 "neg5" 105 "neg5_cap32" 151 "neg5_consent" 152 "neg5_nogesture" 153 "neg5c_net" 154
+                 "neg6" 106 "neg6_ssrf" 161 "neg6_cls2" 162
+                 "neg7" 107 "neg7d" 174 "neg7d_ipc" 175 "neg7d_mc" 176
+                 "neg7_net" 177 "neg7_silent" 178 "neg7_txhold" 179
+                 "neg8" 108 "neg8_blk" 181 "neg8_stale" 182 "neg8_stall" 183 "neg8_nic" 184
+                 "neg9" 109 "neg9_smp" 191 "bench_b3" 192
+                 "afs_ops" 193 "afs_cut" 194 "afs_compact" 195 "afs_reboot" 196
+                 "afs_sector" 197 "afs_sector2" 198 "afs_auth" 199 "afs_picker" 200
+                 "afs_picker_live" 207 "afs_pcut_a" 208 "afs_pcut_b" 209
+                 "afs_pcut_rec" 210 "afs_pcut_verify" 211 "afs_cut1_smp" 212
+                 "neg10a_spike" 201 "neg10a_crb" 202 "neg10a_pcr12" 203
+                 "neg10a_pcr13" 204 "neg10a_lattice" 205 "neg10a_wire26" 206)))
+      (get-or tbl name 0)))
+
+  ;; Construct a rejected UniCfg sentinel.
+  (def- bad-cfg () -> UniCfg
+    (make-UniCfg nil "" 1 -1 -1 -1 -1 "" nil nil "" nil "" nil 120 nil 0 nil nil "" nil
+                 "/dev/kvm" nil "" nil "" nil 0 0 nil 0 -1 0 nil nil "" 0 nil nil "" nil
+                 "" nil nil nil nil 0 nil nil))
+
+  ;; Construct a default UniCfg before parsing flags.
+  (def- default-cfg () -> UniCfg
+    (make-UniCfg t "" 1 -1 -1 -1 -1 "" nil nil "" nil "" nil 120 nil 0 nil nil "" nil
+                 "/dev/kvm" nil "" nil "" nil 0 0 nil 0 -1 0 nil nil "" 0 nil nil "" nil
+                 "" nil nil nil nil 0 nil nil))
+
+  ;; Reject empty paths, PATH_MAX overflows (>= 4096 bytes), or option-like values starting with "--".
+  (def- valid-path-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx< n 4096)
+           (not (and (fx>= n 2) (fx= (byte s 0) 45) (fx= (byte s 1) 45))))))
+
+  ;; Accumulate ASCII decimal digits in s[i..hi) with overflow cap hi-val; returns -1 on error.
+  (def- parse-dec-loop ((s str) (i i64) (hi i64) (acc i64) (hi-val i64)) -> i64
+    (if (fx>= i hi) acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57)) -1
+          (let ((d (fx- c 48)))
+            (if (or (fx> d hi-val) (fx> acc (fx/ (fx- hi-val d) 10))) -1
+              (parse-dec-loop s (fx+ i 1) hi (fx+ (fx* acc 10) d) hi-val)))))))
+
+  ;; Parse strict unsigned decimal integer in [lo, hi] (no sign, space, or leading zero); -1 on error.
+  (def- parse-u64-range ((s str) (lo i64) (hi i64)) -> i64
+    (let ((n (len s)))
+      (if (or (fx= n 0)
+              (fx< (byte s 0) 48) (fx> (byte s 0) 57)
+              (and (fx= (byte s 0) 48) (fx> n 1)))
+        -1
+        (let ((v (parse-dec-loop s 0 n 0 hi)))
+          (if (or (fx< v lo) (fx> v hi)) -1 v)))))
+
+  ;; Find first index of byte ch in s starting at i, or -1 if absent.
+  (def- find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) ch) i)
+      (t (find-byte s ch (fx+ i 1) n))))
+
+  ;; Parse comma-separated CPU pin IDs (1..4 entries in [0, cpu-max], len < 64) into #(p0 p1 p2 p3) or nil.
+  (def- parse-pins-loop ((s str) (i i64) (n i64) (cpu-max i64) (acc (list i64))) -> (? (vec i64))
+    (let* ((sep (find-byte s 44 i n))
+           (end (if (fx< sep 0) n sep))
+           (tok (sub s i end))
+           (v (parse-u64-range tok 0 cpu-max)))
+      (cond
+        ((or (fx< v 0) (fx>= (length acc) 4)) nil)
+        ((fx< sep 0)
+         (let* ((xs (reverse (cons v acc)))
+                (k (length xs)))
+           (vec (nth 0 xs)
+                (if (fx> k 1) (nth 1 xs) -1)
+                (if (fx> k 2) (nth 2 xs) -1)
+                (if (fx> k 3) (nth 3 xs) -1))))
+        ((fx= (fx+ sep 1) n) nil)
+        (t (parse-pins-loop s (fx+ sep 1) n cpu-max (cons v acc))))))
+
+  ;; Validate overall --pin string bounds and invoke comma parser.
+  (def- parse-pins ((s str) (cpu-max i64)) -> (? (vec i64))
+    (let ((n (len s)))
+      (if (or (fx= n 0) (fx>= n 64) (fx= (byte s 0) 44) (fx= (byte s (fx- n 1)) 44))
+        nil
+        (parse-pins-loop s 0 n cpu-max nil))))
+
+  ;; Parse one --input-event T:C:V into #(type code val), or nil on syntax/range error.
+  (def- parse-input-event ((s str)) -> (? (vec i64))
+    (let* ((n (len s))
+           (c1 (find-byte s 58 0 n))
+           (c2 (if (fx> c1 0) (find-byte s 58 (fx+ c1 1) n) -1))
+           (c3 (if (fx> c2 0) (find-byte s 58 (fx+ c2 1) n) -1)))
+      (if (or (fx<= c1 0) (fx<= c2 (fx+ c1 1)) (fx>= c3 0)
+              (fx>= c1 16) (fx>= (fx- c2 (fx+ c1 1)) 16))
+        nil
+        (let ((t0 (parse-u64-range (sub s 0 c1) 0 65535))
+              (t1 (parse-u64-range (sub s (fx+ c1 1) c2) 0 65535))
+              (t2 (parse-u64-range (sub s (fx+ c2 1) n) 0 4294967295)))
+          (if (or (fx< t0 0) (fx< t1 0) (fx< t2 0)) nil (vec t0 t1 t2))))))
+
+  ;; Parse --net-udp-peer A.B.C.D:PORT into (cons ip4-bytes port) or nil.
+  (def- parse-udp-peer ((s str)) -> (? (pair str i64))
+    (let* ((n (len s))
+           (d1 (find-byte s 46 0 n))
+           (d2 (if (fx> d1 0) (find-byte s 46 (fx+ d1 1) n) -1))
+           (d3 (if (fx> d2 0) (find-byte s 46 (fx+ d2 1) n) -1))
+           (co (if (fx> d3 0) (find-byte s 58 (fx+ d3 1) n) -1)))
+      (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx<= d3 (fx+ d2 1)) (fx<= co (fx+ d3 1)))
+        nil
+        (let ((o0 (parse-u64-range (sub s 0 d1) 0 255))
+              (o1 (parse-u64-range (sub s (fx+ d1 1) d2) 0 255))
+              (o2 (parse-u64-range (sub s (fx+ d2 1) d3) 0 255))
+              (o3 (parse-u64-range (sub s (fx+ d3 1) co) 0 255))
+              (pt (parse-u64-range (sub s (fx+ co 1) n) 1 65535)))
+          (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0) (fx< o3 0) (fx< pt 0))
+            nil
+            (cons (cat (bytes-byte o0) (bytes-byte o1) (bytes-byte o2) (bytes-byte o3)) pt))))))
+
+  ;; Decode one ASCII hex nibble (0-9, a-f, A-F) or return -1.
+  (def- hex-nib ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+      (t -1)))
+
+  ;; Decode 64 hex chars into a 32-byte raw string, or nil on invalid input.
+  (def- parse-hex32-loop ((s str) (i i64) (acc (list str))) -> (? str)
+    (if (fx>= i 32) (bytes-concat (reverse acc))
+      (let ((hi (hex-nib (byte s (fxshl i 1))))
+            (lo (hex-nib (byte s (fx+ (fxshl i 1) 1)))))
+        (if (or (fx< hi 0) (fx< lo 0)) nil
+          (parse-hex32-loop s (fx+ i 1) (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
+
+  ;; Parse a 64-character hex seed into 32 raw bytes, or nil.
+  (def- parse-hex32 ((s str)) -> (? str)
+    (if (fx= (len s) 64) (parse-hex32-loop s 0 nil) nil))
+
+  ;; Check that every character of --capstone-test is lowercase ASCII [a-z0-9_-].
+  (def- valid-captest-chars ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57))
+                (fx= c 95) (fx= c 45))
+          (valid-captest-chars s (fx+ i 1) n)
+          nil))))
+
+  ;; Apply a single boolean flag; returns nil if flag is unknown or repeated.
+  (def- apply-bool-flag ((a str) (c UniCfg)) -> (? UniCfg)
+    (cond
+      ((equal a "--net-echo")
+       (if (UniCfg-net-echo c) nil (UniCfg-with-net-echo c t)))
+      ((equal a "--quiet")
+       (if (UniCfg-quiet c) nil (UniCfg-with-quiet c t)))
+      ((equal a "--nosmap")
+       (if (UniCfg-mask-smap c) nil (UniCfg-with-mask-smap c t)))
+      ((equal a "--noumip")
+       (if (UniCfg-mask-umip c) nil (UniCfg-with-mask-umip c t)))
+      ((equal a "--capstone")
+       (if (UniCfg-capstone c) nil (UniCfg-with-capstone c t)))
+      ((equal a "--inject-stale-blk-worker")
+       (if (UniCfg-inject-stale-blk-worker c) nil (UniCfg-with-inject-stale-blk-worker c t)))
+      ((equal a "--inject-inp-overflow")
+       (if (UniCfg-inject-inp-overflow c) nil (UniCfg-with-inject-inp-overflow c t)))
+      ((equal a "--net-peer-silent")
+       (if (UniCfg-net-peer-silent c) nil (UniCfg-with-net-peer-silent c t)))
+      ((equal a "--inject-net-tx-hold")
+       (if (UniCfg-inject-net-tx-hold c) nil (UniCfg-with-inject-net-tx-hold c t)))
+      ((equal a "--inject-tpm-timeout")
+       (if (UniCfg-inject-tpm-timeout c) nil (UniCfg-with-inject-tpm-timeout c t)))
+      ((equal a "--inject-pq-reject")
+       (UniCfg-with-has-capstone-test (UniCfg-with-capstone-test c "v21_pq_reject") t))
+      ((equal a "--inject-tpm-tamper")
+       (if (UniCfg-inject-tpm-tamper c) nil (UniCfg-with-inject-tpm-tamper c t)))
+      ((equal a "--inject-tpm-dirsync-fail")
+       (if (UniCfg-inject-tpm-dirsync-fail c) nil (UniCfg-with-inject-tpm-dirsync-fail c t)))
+      ((equal a "--afs-sector-model")
+       (if (UniCfg-afs-sector-model c) nil (UniCfg-with-afs-sector-model c t)))
+      (t nil)))
+
+  ;; Map a value-taking option name to its dedup slot index (0..20, slot 8 = repeatable --input-event), or -1.
+  (def- val-slot ((a str)) -> i64
+    (let ((tbl (map "--kernel" 0 "--cpus" 1 "--disk" 2 "--script" 3 "--script-text" 4
+                    "--timeout" 5 "--blk-delay-ms" 6 "--scanout-ppm" 7 "--input-event" 8
+                    "--input-delay-ms" 9 "--tab-delay-ms" 10 "--pin" 11 "--kvm-dev" 12
+                    "--floor-file" 13 "--capstone-test" 14 "--inject-blk-stall-ms" 15
+                    "--inject-gpu-stall-ms" 16 "--net-udp-peer" 17 "--tpm-file" 18
+                    "--tpm-seed" 19 "--inject-tpm-stall-ms" 20)))
+      (get-or tbl a -1)))
+
+  ;; Apply slots 0..10 (core VMM + serial + input options) to UniCfg, returning nil on invalid value.
+  (def- apply-val-lo ((slot i64) (v str) (c UniCfg)) -> (? UniCfg)
+    (cond
+      ((fx= slot 0) (if (valid-path-p v) (UniCfg-with-kernel c v) nil))
+      ((fx= slot 1) (let ((n (parse-u64-range v 1 4))) (if (fx< n 0) nil (UniCfg-with-cpus c n))))
+      ((fx= slot 2) (if (valid-path-p v) (UniCfg-with-has-disk (UniCfg-with-disk c v) t) nil))
+      ((fx= slot 3) (if (valid-path-p v) (UniCfg-with-has-script-path (UniCfg-with-script-path c v) t) nil))
+      ((fx= slot 4) (UniCfg-with-has-script-text (UniCfg-with-script-text c v) t))
+      ((fx= slot 5) (let ((n (parse-u64-range v 1 3600))) (if (fx< n 0) nil (UniCfg-with-timeout c n))))
+      ((fx= slot 6) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-blk-delay-ms c n))))
+      ((fx= slot 7) (if (valid-path-p v) (UniCfg-with-has-scanout-ppm (UniCfg-with-scanout-ppm c v) t) nil))
+      ((fx= slot 8)
+       (if (fx>= (length (UniCfg-inp-evs c)) 32) nil
+         (let ((ev (parse-input-event v)))
+           (if (null ev) nil (UniCfg-with-inp-evs c (cons ev (UniCfg-inp-evs c)))))))
+      ((fx= slot 9) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-input-delay-ms c n))))
+      ((fx= slot 10) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-tab-delay-ms c n))))
+      (t nil)))
+
+  ;; Apply slots 11..20 (pinning, KVM dev, Capstone, UDP peer, vTPM options) to UniCfg.
+  (def- apply-val-hi ((slot i64) (v str) (c UniCfg) (cpu-max i64)) -> (? UniCfg)
+    (cond
+      ((fx= slot 11)
+       (let ((p (parse-pins v cpu-max)))
+         (if (null p) nil
+           (UniCfg-with-pin3
+             (UniCfg-with-pin2 (UniCfg-with-pin1 (UniCfg-with-pin0 c (at p 0)) (at p 1)) (at p 2))
+             (at p 3)))))
+      ((fx= slot 12) (if (valid-path-p v) (UniCfg-with-kvm-dev c v) nil))
+      ((fx= slot 13) (if (valid-path-p v) (UniCfg-with-has-floor-file (UniCfg-with-floor-file c v) t) nil))
+      ((fx= slot 14) (if (valid-path-p v) (UniCfg-with-has-capstone-test (UniCfg-with-capstone-test c v) t) nil))
+      ((fx= slot 15) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-inject-blk-stall-ms c n))))
+      ((fx= slot 16) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-inject-gpu-stall-ms c n))))
+      ((fx= slot 17)
+       (let ((p (parse-udp-peer v)))
+         (if (null p) nil
+           (UniCfg-with-udp-peer-port
+             (UniCfg-with-udp-peer-ip (UniCfg-with-net-udp-peer c t) (car p))
+             (cdr p)))))
+      ((fx= slot 18) (if (valid-path-p v) (UniCfg-with-has-tpm-file (UniCfg-with-tpm-file c v) t) nil))
+      ((fx= slot 19) (UniCfg-with-has-tpm-seed (UniCfg-with-tpm-seed-raw c v) t))
+      ((fx= slot 20) (let ((n (parse-u64-range v 0 5000))) (if (fx< n 0) nil (UniCfg-with-inject-tpm-stall-ms c n))))
+      (t nil)))
+
+  ;; Test whether bit slot is set in seen bitmask.
+  (def- bit-set-p ((seen i64) (slot i64)) -> bool
+    (not (fx= (fxand seen (fxshl 1 slot)) 0)))
+
+  ;; Check cross-flag invariants, Capstone gating, TPM seed hex64, and capstone-test name validity.
+  (def- finalize-cfg ((c0 UniCfg) (seen i64)) -> UniCfg
+    (let* ((c (UniCfg-with-inp-evs c0 (reverse (UniCfg-inp-evs c0))))
+           (cap (UniCfg-capstone c))
+           (cap-only-used
+             (or (bit-set-p seen 15) (UniCfg-inject-stale-blk-worker c) (UniCfg-has-capstone-test c)
+                 (bit-set-p seen 9) (bit-set-p seen 10) (bit-set-p seen 16)
+                 (UniCfg-inject-inp-overflow c) (fx> (length (UniCfg-inp-evs c)) 1)
+                 (bit-set-p seen 17) (UniCfg-net-peer-silent c) (UniCfg-inject-net-tx-hold c)
+                 (bit-set-p seen 18) (bit-set-p seen 19) (UniCfg-inject-tpm-timeout c)
+                 (UniCfg-inject-tpm-tamper c) (UniCfg-inject-tpm-dirsync-fail c)
+                 (bit-set-p seen 20))))
+      (cond
+        ((or (not (bit-set-p seen 0))
+             (and (bit-set-p seen 3) (bit-set-p seen 4))
+             (and (UniCfg-net-echo c) (UniCfg-net-udp-peer c)))
+         (bad-cfg))
+        ((and (not cap) cap-only-used) (bad-cfg))
+        ((and (UniCfg-afs-sector-model c) (not (UniCfg-has-capstone-test c))) (bad-cfg))
+        (t
+         (let* ((seed-ok (if (UniCfg-has-tpm-seed c)
+                           (and (UniCfg-has-tpm-file c) (not (null (parse-hex32 (UniCfg-tpm-seed-raw c)))))
+                           t))
+                (seed-raw (if (and seed-ok (UniCfg-has-tpm-seed c))
+                            (or (parse-hex32 (UniCfg-tpm-seed-raw c)) "")
+                            ""))
+                (ct (UniCfg-capstone-test c))
+                (ct-id (if (UniCfg-has-capstone-test c) (capstone-test-id ct) 0))
+                (ct-ok (if (UniCfg-has-capstone-test c)
+                         (and (fx> (len ct) 0) (fx< (len ct) 64)
+                              (valid-captest-chars ct 0 (len ct))
+                              (not (fx= ct-id 0)))
+                         t)))
+           (if (and seed-ok ct-ok)
+             (UniCfg-with-capstone-test-id (UniCfg-with-tpm-seed-raw c seed-raw) ct-id)
+             (bad-cfg)))))))
+
+  ;; Tail-recursive CLI argv walker enforcing duplicate rejection and strict option syntax.
+  (def- parse-loop ((args (list str)) (c UniCfg) (seen i64) (cpu-max i64)) -> UniCfg
+    (if (null args)
+      (finalize-cfg c seen)
+      (let* ((a (car args))
+             (rest (cdr args))
+             (bc (apply-bool-flag a c)))
+        (if (not (null bc))
+          (parse-loop rest bc seen cpu-max)
+          (let ((slot (val-slot a)))
+            (if (or (fx< slot 0) (null rest)
+                    (and (not (fx= slot 8)) (bit-set-p seen slot)))
+              (bad-cfg)
+              (let ((nc (if (fx<= slot 10)
+                          (apply-val-lo slot (car rest) c)
+                          (apply-val-hi slot (car rest) c cpu-max))))
+                (if (null nc) (bad-cfg)
+                  (parse-loop (cdr rest) nc
+                              (if (fx= slot 8) seen (fxor seen (fxshl 1 slot)))
+                              cpu-max)))))))))
+
+  ;; Parse kvm_unified CLI arguments (excluding argv[0]) given host CPU_SETSIZE - 1.
+  (def parse-unified-args ((args (list str)) (cpu-max i64)) -> UniCfg
+    (parse-loop args (default-cfg) 0 cpu-max)))

@@ -1722,6 +1722,18 @@
              ".section .note.GNU-stack,\"\",@progbits\n")))
     "ok"))
 
-;; Dumps the same expanded Capstone leaf module through the AArch64 Typed Alien-S MIR path for alien-ir-verify.
+;; Dumps the same expanded and 64-inst inlined Capstone leaf module through the AArch64 Typed Alien-S MIR path.
 (def xa-capstone-emit-a64-dump (out) (!fs-rw !jit !io !try)
-  (xa-dump-air-a64-s-mir-to (xa-capstone-mod-src) out))
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-capstone-mod-src)))
+         (m0 (xa-os-il-mod (xa-air-rt-lower-mod "alien_s_a64" routines "aarch64") 64))
+         (opt (xa-air-opt-l-mod m0))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (vr (xa-air-verify-mod-opts lmod t))
+         (_chk (if (null (car vr)) (error (xa-air-drv-join-errs (nth 1 vr) "")) t))
+         (lfuncs (xa-air-mod-funcs lmod))
+         (fn-lbl-map (xa-dump-air-a64-s-lbls routines (map)))
+         (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil
+                                         (cons "(\n" nil)))
+         (src (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) smir ")\n"))
+         (_ (write-file out src)))
+    "OK"))
