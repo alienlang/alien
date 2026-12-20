@@ -2,11 +2,12 @@
 (module graphql_lex
   (import result :as res)
   (import common_util :as _cu)
+  (import json_scan :as scan)
   (import graphql_limits :only (sat-cap imin))
-  (export hex4-str peek-at cont? clip Px fail fail-limit name-start? digit? name-end skip-ignored st-pos peek
-    adv nodes+ alias+ tok-desc expected expect open kw? expect-kw scan-string scan-block scan-number p-name
-    op-kind p-delimited opt-byte p-locations ext-check type-system-kw? make-px parser-source parser-length
-    parser-directive-limit)
+  (export hex4-str peek-at cont? clip Px fail fail-limit name-start? digit? name-end digit-run line-col line-end
+    comment-end block-scan skip-ignored st-pos peek adv nodes+ alias+ tok-desc expected expect open kw? expect-kw
+    scan-string scan-block scan-number p-name op-kind p-delimited opt-byte p-locations ext-check type-system-kw?
+    make-px parser-source parser-length parser-directive-limit)
 
   ;; Clips attacker-controlled text to 64 bytes plus "..." without splitting a UTF-8 sequence.
   (def- clip ((s str)) -> str
@@ -18,16 +19,30 @@
       (bytes-byte (_cu/hex-digit-2 (fxand (fxshr v 4) 15))) (bytes-byte (_cu/hex-digit-2 (fxand v 15)))))
 
   ;; 1-based line and column (in Unicode scalar values) of byte offset pos; CR, LF and CRLF each end a line.
+  ;; Uses strictly bounded 8-byte u64 SWAR to skip clean ASCII non-newline chunks in O(1) stack.
   (def- line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
-    (if (fx>= i pos)
-      (values line col)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 10) (line-col s (fx+ i 1) pos (fx+ line 1) 1))
-          ((fx= b 13)
-           (line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) pos (fx+ line 1) 1))
-          ((fx= (fxand b 192) 128) (line-col s (fx+ i 1) pos line col))
-          (t (line-col s (fx+ i 1) pos line (fx+ col 1)))))))
+    (cond
+      ((fx<= (fx+ i 8) pos)
+       (let* ((w (bytes-u64-at s i))
+              (spec (u64-and (u64-or w (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))) (scan/swar8-u64 128))))
+         (if (u64= spec (u64 0))
+           (line-col s (fx+ i 8) pos line (fx+ col 8))
+           (let* ((k (scan/swar8-hit spec)) (j (fx+ i k)) (b (byte s j)))
+             (cond
+               ((fx= b 10) (line-col s (fx+ j 1) pos (fx+ line 1) 1))
+               ((fx= b 13)
+                (line-col s (if (and (fx< (fx+ j 1) pos) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1))
+                  pos (fx+ line 1) 1))
+               ((fx= (fxand b 192) 128) (line-col s (fx+ j 1) pos line (fx+ col k)))
+               (t (line-col s (fx+ j 1) pos line (fx+ (fx+ col k) 1))))))))
+      ((fx>= i pos) (values line col))
+      (t (let ((b (byte s i)))
+           (cond
+             ((fx= b 10) (line-col s (fx+ i 1) pos (fx+ line 1) 1))
+             ((fx= b 13)
+              (line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) pos (fx+ line 1) 1))
+             ((fx= (fxand b 192) 128) (line-col s (fx+ i 1) pos line col))
+             (t (line-col s (fx+ i 1) pos line (fx+ col 1))))))))
 
   ;; Read-only parser state: source, length, and the token, depth, node, alias and directive limits.
   (struct Px (s str) (n i64) (tokens i64) (depth i64) (nodes i64) (aliases i64) (dirs i64))
@@ -71,14 +86,22 @@
   (def- name-char? ((b i64)) -> bool
     (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
 
-  ;; End offset of the name continuation starting at i (inlined ASCII check).
+  ;; End offset of the name continuation starting at i using strictly bounded 8-byte u64 SWAR over [A-Za-z0-9_].
+  ;; Borrow/carry-free across all 256 byte values; strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
   (def- name-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (if (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
-          (name-end s (fx+ i 1) n)
-          i))))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (wl (u64-or w (scan/swar8-u64 32)))
+              (alpha (u64-and (scan/swar8-range wl 97 122) (u64-not w)))
+              (ok (u64-or alpha (u64-or (scan/swar8-range w 48 57) (scan/swar8-eq w 95))))
+              (bad (u64-xor ok (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0)) (name-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit bad)))))
+      ((fx>= i n) i)
+      (t (let ((b (byte s i)))
+           (if (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
+             (name-end s (fx+ i 1) n)
+             i)))))
 
   ;; True when byte i exists and lies in lo..hi.
   (def- cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
@@ -99,16 +122,32 @@
         ((fx= b 244) (if (and (cont? s c1 n 128 143) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
         (t 0))))
 
+  ;; Offset of the line break or EOF that ends a comment body using strictly bounded 8-byte u64 SWAR;
+  ;; returns (-1 - pos) on malformed UTF-8 (pure, O(1) stack under --wasm-no-tail-call).
+  (def- comment-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (spec (u64-and (u64-or w (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))) (scan/swar8-u64 128))))
+         (if (u64= spec (u64 0))
+           (comment-end s (fx+ i 8) n)
+           (let* ((j (fx+ i (scan/swar8-hit spec))) (b (byte s j)))
+             (if (or (fx= b 10) (fx= b 13))
+               j
+               (let ((k (utf8-size s j n b)))
+                 (if (fx= k 0) (fx- -1 j) (comment-end s (fx+ j k) n))))))))
+      ((fx>= i n) i)
+      (t (let ((b (byte s i)))
+           (cond
+             ((or (fx= b 10) (fx= b 13)) i)
+             ((fx< b 128) (comment-end s (fx+ i 1) n))
+             (t (let ((k (utf8-size s i n b)))
+                  (if (fx= k 0) (fx- -1 i) (comment-end s (fx+ i k) n)))))))))
+
   ;; Offset of the line break or EOF that ends a comment body; malformed UTF-8 fails.
   (def- skip-comment ((c Px) (s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 10) (fx= b 13)) i)
-          ((fx< b 128) (skip-comment c s (fx+ i 1) n))
-          (t (let ((k (utf8-size s i n b)))
-               (if (fx= k 0) (fail c i "Invalid UTF-8 in comment") (skip-comment c s (fx+ i k) n))))))))
+    (let ((e (comment-end s i n)))
+      (if (fx< e 0) (fail c (fx- -1 e) "Invalid UTF-8 in comment") e)))
 
   ;; Skips Ignored text (space, tab, line breaks, commas, comments, U+FEFF) using SIMD bytes-skip-ws for whitespace runs.
   (def- skip-ignored ((c Px) (s str) (i i64) (n i64)) -> i64
@@ -285,32 +324,60 @@
         (str-escaped c s n i j (strbuf-new (fx+ (fx- j i) 16))))))
 
   ;; Pass 1 locates the closing quotes, common indent after line one, and first/last non-blank lines (-1 if none).
-  ;; It also records escaped quotes and line breaks for the emission pass.
-  (def- block-scan ((c Px) (s str) (n i64) (k i64) (li i64) (ind i64) (content bool) (cmin i64) (first i64)
+  ;; Pure 8-byte u64 SWAR scanner returning end = -1 on unterminated or (-2 - pos) on invalid UTF-8 (O(1) stack).
+  (def- block-scan ((s str) (n i64) (k i64) (li i64) (ind i64) (content bool) (cmin i64) (first i64)
                     (last i64) (esc bool) (multi bool)) -> (values i64 i64 i64 i64 bool bool)
-    (if (fx>= k n)
-      (fail c k "Unterminated string")
-      (let ((b (byte s k)))
-        (cond
-          ((and (fx= b 34) (string-eq-at s k "\"\"\""))
-           (values k (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
-             (if content li last) esc multi))
-          ((and (fx= b 92) (string-eq-at s (fx+ k 1) "\"\"\""))
-           (block-scan c s n (fx+ k 4) li ind t cmin first last t multi))
-          ((or (fx= b 10) (fx= b 13))
-           (block-scan c s n (if (and (fx= b 13) (fx= (peek-at s (fx+ k 1) n) 10)) (fx+ k 2) (fx+ k 1)) (fx+ li 1) 0 nil
-             (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
-             (if content li last) esc t))
-          ((or (fx= b 32) (fx= b 9)) (block-scan c s n (fx+ k 1) li (if content ind (fx+ ind 1)) content cmin first last esc multi))
-          ((fx< b 128) (block-scan c s n (fx+ k 1) li ind t cmin first last esc multi))
-          (t (let ((sz (utf8-size s k n b)))
-               (if (fx= sz 0)
-                 (fail c k "Invalid UTF-8 within String")
-                 (block-scan c s n (fx+ k sz) li ind t cmin first last esc multi))))))))
+    (cond
+      ((and content (fx<= (fx+ k 8) n))
+       (let* ((w (bytes-u64-at s k))
+              (spec (u64-and (u64-or w (u64-or (u64-or (scan/swar8-eq w 34) (scan/swar8-eq w 92))
+                                               (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))))
+                             (scan/swar8-u64 128))))
+         (if (u64= spec (u64 0))
+           (block-scan s n (fx+ k 8) li ind t cmin first last esc multi)
+           (let* ((j (fx+ k (scan/swar8-hit spec))) (b (byte s j)))
+             (cond
+               ((and (fx= b 34) (string-eq-at s j "\"\"\""))
+                (values j (if (and (fx> li 0) (fx< ind cmin)) ind cmin) (if (fx< first 0) li first) li esc multi))
+               ((and (fx= b 92) (string-eq-at s (fx+ j 1) "\"\"\""))
+                (block-scan s n (fx+ j 4) li ind t cmin first last t multi))
+               ((or (fx= b 10) (fx= b 13))
+                (block-scan s n (if (and (fx= b 13) (fx= (peek-at s (fx+ j 1) n) 10)) (fx+ j 2) (fx+ j 1))
+                  (fx+ li 1) 0 nil (if (and (fx> li 0) (fx< ind cmin)) ind cmin) (if (fx< first 0) li first) li esc t))
+               ((fx< b 128) (block-scan s n (fx+ j 1) li ind t cmin first last esc multi))
+               (t (let ((sz (utf8-size s j n b)))
+                    (if (fx= sz 0) (values (fx- -2 j) 0 -1 -1 nil nil)
+                      (block-scan s n (fx+ j sz) li ind t cmin first last esc multi)))))))))
+      ((and (not content) (fx<= (fx+ k 8) n) (u64= (bytes-u64-at s k) (scan/swar8-u64 32)))
+       (block-scan s n (fx+ k 8) li (fx+ ind 8) nil cmin first last esc multi))
+      ((fx>= k n) (values -1 0 -1 -1 nil nil))
+      (t (let ((b (byte s k)))
+           (cond
+             ((and (fx= b 34) (string-eq-at s k "\"\"\""))
+              (values k (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
+                (if content li last) esc multi))
+             ((and (fx= b 92) (string-eq-at s (fx+ k 1) "\"\"\""))
+              (block-scan s n (fx+ k 4) li ind t cmin first last t multi))
+             ((or (fx= b 10) (fx= b 13))
+              (block-scan s n (if (and (fx= b 13) (fx= (peek-at s (fx+ k 1) n) 10)) (fx+ k 2) (fx+ k 1)) (fx+ li 1) 0 nil
+                (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
+                (if content li last) esc t))
+             ((or (fx= b 32) (fx= b 9)) (block-scan s n (fx+ k 1) li (if content ind (fx+ ind 1)) content cmin first last esc multi))
+             ((fx< b 128) (block-scan s n (fx+ k 1) li ind t cmin first last esc multi))
+             (t (let ((sz (utf8-size s k n b)))
+                  (if (fx= sz 0)
+                    (values (fx- -2 k) 0 -1 -1 nil nil)
+                    (block-scan s n (fx+ k sz) li ind t cmin first last esc multi)))))))))
 
-  ;; Offset of the next line break at or after k, or end.
+  ;; Offset of the next line break at or after k, or end, using strictly bounded 8-byte u64 SWAR (O(1) stack).
   (def- line-end ((s str) (k i64) (end i64)) -> i64
-    (if (or (fx>= k end) (let ((b (byte s k))) (or (fx= b 10) (fx= b 13)))) k (line-end s (fx+ k 1) end)))
+    (cond
+      ((fx<= (fx+ k 8) end)
+       (let* ((w (bytes-u64-at s k))
+              (spec (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))))
+         (if (u64= spec (u64 0)) (line-end s (fx+ k 8) end) (fx+ k (scan/swar8-hit spec)))))
+      ((or (fx>= k end) (let ((b (byte s k))) (or (fx= b 10) (fx= b 13)))) k)
+      (t (line-end s (fx+ k 1) end))))
 
   ;; Skips at most m spaces or tabs from k before le.
   (def- skip-ws-upto ((s str) (k i64) (le i64) (m i64)) -> i64
@@ -355,17 +422,25 @@
   (def- scan-block ((c Px) (i i64)) -> (values str i64)
     (let ((s (px-s c)) (n (px-n c)))
       (bind (end cmin first last esc multi)
-            (if (fx< (string-find s "\"\"\"" i) 0) (fail c n "Unterminated string") (block-scan c s n i 0 0 nil (sat-cap) -1 -1 nil nil))
-        (values
-          (cond
-            ((fx< first 0) "")
-            ((and (not esc) (not multi)) (sub s i end))
-            (t (strbuf-to-str (block-emit s i end 0 first last cmin (if esc (next-esc s i) -1) (strbuf-new (fx+ (fx- end i) 1))))))
-          (fx+ end 3)))))
+            (if (fx< (string-find s "\"\"\"" i) 0) (fail c n "Unterminated string") (block-scan s n i 0 0 nil (sat-cap) -1 -1 nil nil))
+        (cond
+          ((fx= end -1) (fail c n "Unterminated string"))
+          ((fx< end -1) (fail c (fx- -2 end) "Invalid UTF-8 within String"))
+          (t (values
+               (cond
+                 ((fx< first 0) "")
+                 ((and (not esc) (not multi)) (sub s i end))
+                 (t (strbuf-to-str (block-emit s i end 0 first last cmin (if esc (next-esc s i) -1) (strbuf-new (fx+ (fx- end i) 1))))))
+               (fx+ end 3)))))))
 
-  ;; End of a digit run starting at i.
+  ;; End of a digit run starting at i using strictly bounded 8-byte u64 SWAR over [0-9] (O(1) stack).
   (def- digit-run ((s str) (n i64) (i i64)) -> i64
-    (if (digit? (peek-at s i n)) (digit-run s n (fx+ i 1)) i))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((bad (u64-xor (scan/swar8-range (bytes-u64-at s i) 48 57) (scan/swar8-u64 128))))
+         (if (u64= bad (u64 0)) (digit-run s n (fx+ i 8)) (fx+ i (scan/swar8-hit bad)))))
+      ((digit? (peek-at s i n)) (digit-run s n (fx+ i 1)))
+      (t i)))
 
   ;; End of a non-empty digit run at i; fails when i is not a digit.
   (def- digits-end ((c Px) (s str) (n i64) (i i64)) -> i64
