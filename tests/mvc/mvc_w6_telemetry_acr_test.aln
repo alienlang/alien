@@ -516,6 +516,50 @@
       (chk "POST /mvc/_dev -> 405" (fx= (wt/webresp-status r-dev-post) 405))
       (chk "dev handle stopped cleanly" (and stopped (tel/telemetry-stopped-p hd))))))
 
+;; Typed reply payload for the cap-64 saturated ScrapeGate teardown regression driver.
+(data Cap64Rep (Cap64Done (acc i64) (saw-full bool) (stop-ok bool) (dead-p bool)))
+
+;; Flood ScrapeGate from a green actor until its mailbox saturates at cap 64, returning (accepted . saw-full).
+(def- flood-scrape-release ((h tel/TelemetryHandle) (i i64) (limit i64) (acc i64)) -> (pair i64 bool) (!actors !try)
+  (cond
+    ((fx>= i limit) (cons acc nil))
+    ((tel/telemetry-release-scrape! h)
+     (flood-scrape-release h (fx+ i 1) limit (fx+ acc 1)))
+    (t (cons acc t))))
+
+;; Verify telemetry-stop-deadline returns #(ok t) and stops all 6 actors when ScrapeGate is saturated at cap 64.
+(def- test-saturated-scrape-gate-stop-cap64 () -> bool (!io !actors !try !fs-ro !fs)
+  (let* (((me (pid Cap64Rep)) (self))
+         (_drv (spawn
+                 (lambda () -> bool
+                   (let* ((cfg (tc/telemetry-default-cfg "cap64-svc" (tc/MetricsAuthLoopbackOnly)))
+                          (routes (sample-routes))
+                          (tp (proxy/trusted-proxy-empty-cfg))
+                          (h (ok-tel "start cap64" (tel/telemetry-start cfg routes nil nil
+                                                     "http://127.0.0.1:3000" "127.0.0.1:3000" "" t tp t))))
+                     (recv-match ((:after 100) nil))
+                     (let* ((fl (flood-scrape-release h 0 2000 0))
+                            (acc (car fl))
+                            (saw-full (cdr fl))
+                            (r (xa-try (lambda () -> bool
+                                         (tel/telemetry-stop-deadline h (fx+ (net/acr-monotonic-ns) 1500000000)))))
+                            (stop-ok (and (vecp r) (eq (at r 0) 'ok) (not (null (at r 1)))))
+                            (dead-p (tel/telemetry-stopped-p h)))
+                       (send me (Cap64Done acc saw-full stop-ok dead-p))
+                       t)))
+                 nil)))
+    (recv-match
+      ((Cap64Done acc saw-full stop-ok dead-p)
+       (and (chk "cap64 flood accepted >= 64" (fx>= acc 64))
+            (chk "cap64 ScrapeGate mailbox saturated" saw-full)
+            (chk "cap64 telemetry-stop-deadline returned #(ok t)" stop-ok)
+            (chk "cap64 all telemetry actors stopped cleanly" dead-p)))
+      ((:after 5000) (chk "cap64 saturated stop timed out" nil)))))
+
+;; Run cap-64 saturated ScrapeGate teardown regression (invoke with ALIEN_ACR_MAX_MBOX=64 ALIEN_ACR_WORKERS=1).
+(def main-cap64 () -> i64 (!io !actors !try !fs-ro !fs)
+  (if (test-saturated-scrape-gate-stop-cap64) 42 1))
+
 ;; Run all Wave 6 Battery 2 ACR telemetry tests and return 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (if (and (test-mbox-and-boot)

@@ -1,0 +1,1734 @@
+;;; tests/acr/t75_acr_mbox_lifecycle_signals.aln -- Guaranteed lifecycle signal delivery under ALIEN_ACR_MAX_MBOX
+;;; Regression test for GitHub Issue #7 (reported by @nshkrdotcom):
+;;;   1. Trapped runtime EXIT (linked crash, linked normal exit, dead-pid link noproc) is never dropped at cap,
+;;;      while user-initiated exit-actor obeys ALIEN_ACR_MAX_MBOX (raising mailbox capacity exceeded at cap; 'kill kills).
+;;;   2. Local monitor DOWN (normal, error, dead-pid noproc, native main, separate accounting) is never dropped at cap.
+;;;   3. Remote monitor DOWN (unconnected :noconnection + live 2-node normal/error/disconnect) is never dropped at cap.
+;;;   4. Ordinary user data sends (including immediate pairs) strictly obey ALIEN_ACR_MAX_MBOX (down to cap=1),
+;;;      plain (recv) and shared mixed immediate-page batches keep act+168 / act+224 exact, and causal FIFO holds.
+;;;   5. Parked receiver wakeups, selective recv-match, concurrent multi-sender flood, forwarded --gc-size 65536
+;;;      GC stress, and actor termination cleanup with unread signals all succeed cleanly.
+
+(import acr_supervisor :as sup)
+
+;; Return a single NUL byte string for /proc/self/environ scanning.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+;; Return the value of env var name in /proc/self/environ, or "" if unset.
+(def- env-get ((name str)) -> str !fs-ro
+  (let* ((env (read-file "/proc/self/environ"))
+         (pfx (cat name "="))
+         (k (string-find env (cat (nul-str) pfx) 0))
+         (p (cond ((string-eq-at env 0 pfx) 0) ((fx< k 0) -1) (t (fx+ k 1)))))
+    (if (fx< p 0)
+      ""
+      (let* ((s (fx+ p (len pfx)))
+             (e (string-find env (nul-str) s)))
+        (sub env s (if (fx< e 0) (len env) e))))))
+
+;; Assert that ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) ok) -> bool
+  (if ok t (error (cat "t75 FAIL: " label))))
+
+;; Parse a non-negative decimal integer string into an i64.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Parse positive integer environment variable or return fallback when unset.
+(def- env-i64 ((key str) (fallback i64)) -> i64 !fs-ro
+  (let ((v (env-get key)))
+    (if (fx= (len v) 0)
+      fallback
+      (let ((n (parse-dec-loop v 0 (len v) 0)))
+        (if (fx> n 0) n fallback)))))
+
+;; Return t if needle occurs in haystack.
+(def- has-sub ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Extract runtime --gc-size <val> pair from argv (stopping at --) so child re-execs inherit GC64K.
+(def- extract-gc-size-args ((av (list str))) -> (list str)
+  (cond
+    ((or (null av) (equal (car av) "--")) nil)
+    ((and (equal (car av) "--gc-size") (pairp (cdr av)))
+     (list "--gc-size" (car (cdr av))))
+    (t (extract-gc-size-args (cdr av)))))
+
+;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 for AArch64 ELFs on x86-64).
+(def- self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183)))
+         (qenv (if is-a64 (env-get "QEMU_AARCH64") "")))
+    (if is-a64
+      (list (cond
+              ((fx> (len qenv) 0) qenv)
+              ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
+              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
+              ((not (null (sys-stat "/usr/bin/qemu-aarch64-static"))) "/usr/bin/qemu-aarch64-static")
+              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64-static"))) "/usr/local/bin/qemu-aarch64-static")
+              (t "qemu-aarch64"))
+        exe)
+      (list exe))))
+
+;; Listen as node nid on a pseudo-random port in [base, base + 2048), retrying on bind collisions.
+(def- listen-any-port ((nid i64) (base i64) (tries i64)) -> i64 (!io !net !try)
+  (let* ((p (fx+ base (fxand (fx+ (fxshr (sys-time-ns) 8) (fx* tries 977)) 2047)))
+         (r (xa-try (lambda () (node-listen nid p)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) p)
+      ((fx<= tries 1) (error (cat "t75 FAIL node-listen " (str nid) ": " (str r))))
+      (t (listen-any-port nid base (fx- tries 1))))))
+
+;; Wait until monotonic clock reaches target-ns without reading the caller's mailbox.
+(def- spin-until ((target-ns i64)) -> bool !io
+  (if (>= (sys-time-ns) target-ns)
+    t
+    (spin-until target-ns)))
+
+;; Hook stub rewritten by xa_acr_pass.aln to rt_acr_pid_alive for lock-free liveness polling without touching mailbox.
+(def- __acr_rt_pid_alive ((p pid)) -> bool !actors
+  (let ((_s (self)))
+    (if (eq p _s) t (pidp p))))
+
+;; Test-only hook stub rewritten by xa_acr_pass.aln to rt_acr_mbox_guard_selftest.
+;; Normal actor binaries never call this hook, so tree-shaking drops the self-test to 0 bytes.
+(def- __acr_rt_mbox_guard_selftest () -> bool !actors
+  (self)
+  nil)
+
+;; Poll until target actor p has exited without reading caller's mailbox (function call per step allows preemption).
+(def- poll-dead-no-recv ((p pid) (dl-ns i64)) -> bool (!io !actors)
+  (if (or (not (__acr_rt_pid_alive p)) (>= (sys-time-ns) dl-ns))
+    (not (__acr_rt_pid_alive p))
+    (progn
+      (spin-until (+ (sys-time-ns) 500000))
+      (poll-dead-no-recv p dl-ns))))
+
+;; Poll until target actor p actually exits (fail-closed on deadline) without reading caller's mailbox,
+;; then settle briefly so rt_acr_reap_actor finishes queuing EXIT/DOWN after clearing act+88.
+(def- wait-dead-no-recv ((p pid) (dl-ns i64)) -> bool (!io !actors)
+  (assert-ok "wait-dead-no-recv-timeout" (poll-dead-no-recv p dl-ns))
+  (spin-until (+ (sys-time-ns) 10000000)))
+
+;; Verify that sending msg to target fails with mailbox capacity exceeded.
+(def- assert-send-full ((label str) (target pid) msg) -> bool (!actors !try)
+  (let ((r (xa-try (lambda () (send target msg)))))
+    (assert-ok (cat label "-is-err") (and (vecp r) (eq (at r 0) 'err)))
+    (assert-ok (cat label "-mbox-msg") (has-sub (str (at r 1)) "mailbox capacity"))))
+
+;; Verify that user-initiated exit-actor to a saturated trap-exit actor fails with mailbox capacity exceeded.
+(def- assert-exit-full ((label str) (target pid) reason) -> bool (!actors !try)
+  (let ((r (xa-try (lambda () (sup/exit-actor target reason)))))
+    (assert-ok (cat label "-is-err") (and (vecp r) (eq (at r 0) 'err)))
+    (assert-ok (cat label "-mbox-msg") (has-sub (str (at r 1)) "mailbox capacity"))))
+
+;; Fill target's ordinary mailbox with n integer tokens base..base+n-1.
+(def- fill-ints ((target pid) (base i64) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (progn
+      (send target (fx+ base i))
+      (fill-ints target base (fx+ i 1) n))))
+
+;; Drain n integer tokens base..base+n-1 from current mailbox in exact FIFO order.
+(def- drain-ints ((label str) (base i64) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (let ((r (recv-timeout 5000)))
+      (assert-ok (cat label "-got-" (str i)) (pairp r))
+      (assert-ok (cat label "-val-" (str i)) (equal (cdr r) (fx+ base i)))
+      (drain-ints label base (fx+ i 1) n))))
+
+;; Wait for next message or fail immediately on timeout.
+(def- await-msg ((label str) (ms i64)) !actors
+  (let ((r (recv-timeout ms)))
+    (assert-ok (cat label "-timeout") (pairp r))
+    (cdr r)))
+
+;; Build an n-byte string via repeated doubling to pressure GC and wire buffers.
+(def- dbl-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dbl-str (cat s s) (fx- k 1))))
+
+;; Allocate temporary heap garbage to force minor/major GC cycles under --gc-size 65536.
+(def- gc-churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((tmp (list n (cat "gc-churn-" (str n)) (vec n (fx+ n 1) (fx+ n 2)))))
+      (gc-churn (fx- n 1) (fx+ acc (car tmp))))))
+
+;; Skip horizontal whitespace (space/tab) starting at index i in s.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+;; Return index immediately past the decimal digits starting at i in s.
+(def- scan-dec-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (scan-dec-end s (fx+ i 1) n)
+    i))
+
+;; Pick up to 2 allowed CPU IDs from /proc/self/status Cpus_allowed_list for taskset -c.
+(def- pick-two-allowed-cpus () -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))))
+      "0,1"
+      (let* ((st (at r 1))
+             (k (string-find st "Cpus_allowed_list:" 0)))
+        (if (fx< k 0)
+          "0,1"
+          (let* ((p0 (skip-ws st (fx+ k 18) (len st)))
+                 (nl (string-find st "\n" p0))
+                 (line (sub st p0 (if (fx< nl 0) (len st) nl)))
+                 (ln (len line))
+                 (e1 (scan-dec-end line 0 ln)))
+            (if (fx= e1 0)
+              "0,1"
+              (let ((a (parse-dec-loop line 0 e1 0)))
+                (cond
+                  ((and (fx< e1 ln) (fx= (byte line e1) 45))
+                   (let* ((e2 (scan-dec-end line (fx+ e1 1) ln))
+                          (b (parse-dec-loop line (fx+ e1 1) e2 0)))
+                     (cond
+                       ((fx> b a) (cat (str a) "," (str (fx+ a 1))))
+                       ((and (fx< e2 ln) (fx= (byte line e2) 44))
+                        (let* ((e3 (scan-dec-end line (fx+ e2 1) ln))
+                               (c (parse-dec-loop line (fx+ e2 1) e3 0)))
+                          (if (fx> e3 (fx+ e2 1)) (cat (str a) "," (str c)) (str a))))
+                       (t (str a)))))
+                  ((and (fx< e1 ln) (fx= (byte line e1) 44))
+                   (let* ((e2 (scan-dec-end line (fx+ e1 1) ln))
+                          (b (parse-dec-loop line (fx+ e1 1) e2 0)))
+                     (if (fx> e2 (fx+ e1 1)) (cat (str a) "," (str b)) (str a))))
+                  (t (str a)))))))))))
+
+;; Worker waiting for 'go, then crashing or exiting normally.
+(def- exit-worker ((should-crash bool)) !actors
+  (recv)
+  (if should-crash
+    (error "t75-intentional-crash")
+    'normal-bye))
+
+;; Helper actor that waits for 'go and sends a custom trapped exit-signal to target.
+(def- exit-signaler ((target pid) reason) !actors
+  (recv)
+  (sup/exit-actor target reason)
+  'sent)
+
+;; Worker that sends a final payload to parent and immediately exits (causal ordering check).
+(def- causal-worker ((parent pid) (tag sym)) !actors
+  (recv)
+  (send parent tag)
+  'done)
+
+;; Collect the 2 linked trapped EXIT signals (crash, normal) in any arrival order.
+(def- collect-t1-exits ((rem i64) (c-crash pid) (c-norm pid) (got-crash bool) (got-norm bool)) -> bool !actors
+  (if (fx<= rem 0)
+    (progn
+      (assert-ok "t1-got-crash-exit" got-crash)
+      (assert-ok "t1-got-norm-exit" got-norm))
+    (let ((m (await-msg (cat "t1-exit-" (str rem)) 3000)))
+      (cond
+        ((and (pairp m) (eq (nth 0 m) 'exit) (equal (nth 1 m) c-crash) (eq (nth 2 m) 'error))
+         (collect-t1-exits (fx- rem 1) c-crash c-norm t got-norm))
+        ((and (pairp m) (eq (nth 0 m) 'exit) (equal (nth 1 m) c-norm) (eq (nth 2 m) 'normal))
+         (collect-t1-exits (fx- rem 1) c-crash c-norm got-crash t))
+        (t (error (cat "t75 FAIL t1 unexpected msg: " (format-sexp m))))))))
+
+;; Receiver actor verifying linked trapped EXIT (crash, normal, dead-pid noproc) at cap, and bounded exit-actor.
+(def- trapped-exit-receiver ((parent pid) (cap i64) (dead-pid pid)) (!io !actors !try)
+  (sup/trap-exit t)
+  (let* ((me (self))
+         (c-crash (spawn exit-worker (list t)))
+         (c-norm (spawn exit-worker (list nil))))
+    (sup/link c-crash)
+    (sup/link c-norm)
+    ;; Saturate own ordinary mailbox to exact cap WITHOUT draining anything!
+    (fill-ints me 100 0 cap)
+    (assert-send-full "t1-cap-enforced" me 777)
+    ;; User-initiated exit-actor to saturated trap-exit actor MUST raise mailbox capacity exceeded (no cap bypass).
+    (assert-exit-full "t1-exit-actor-sym-bounded" me 'custom-shutdown)
+    ;; Trigger both linked EXIT deliveries while mailbox is 100% saturated at cap!
+    (send c-crash 'go)
+    (send c-norm 'go)
+    (let ((dl (+ (sys-time-ns) 5000000000)))
+      (wait-dead-no-recv c-crash dl)
+      (wait-dead-no-recv c-norm dl))
+    ;; Ordinary data send MUST STILL be rejected while cap data + 2 EXIT signals sit queued!
+    (assert-send-full "t1-still-full-with-signals" me 888)
+    ;; Now drain cap ordinary data messages in FIFO order, then verify both linked EXIT signals arrived!
+    (drain-ints "t1-data" 100 0 cap)
+    (collect-t1-exits 2 c-crash c-norm nil nil)
+    ;; Below cap: user-initiated exit-actor delivers normally and consumes 1 ordinary data slot.
+    (let ((sig-sender (spawn exit-signaler (list me 'custom-shutdown))))
+      (monitor sig-sender)
+      (send sig-sender 'go)
+      (wait-dead-no-recv sig-sender (+ (sys-time-ns) 5000000000))
+      (if (fx> cap 1) (fill-ints me 150 0 (fx- cap 1)) t)
+      (assert-send-full "t1-exit-actor-counts-as-data" me 889)
+      (let ((ce (await-msg "t1-custom-exit" 3000))
+            (sd (await-msg "t1-sig-sender-down" 3000)))
+        (assert-ok "t1-custom-exit-shape"
+          (and (pairp ce) (eq (nth 0 ce) 'exit) (equal (nth 1 ce) sig-sender) (eq (nth 2 ce) 'custom-shutdown)))
+        (assert-ok "t1-sig-sender-down-ok" (and (pairp sd) (eq (nth 0 sd) 'down) (equal (nth 1 sd) sig-sender))))
+      (if (fx> cap 1) (drain-ints "t1-after-custom" 150 0 (fx- cap 1)) t))
+    ;; Saturate own mailbox to cap and link already-dead pid -> noproc EXIT must arrive.
+    (fill-ints me 500 0 cap)
+    (assert-send-full "t1-self-full" me 999)
+    (sup/link dead-pid)
+    (drain-ints "t1-self-data" 500 0 cap)
+    (let ((np (await-msg "t1-noproc-exit" 3000)))
+      (assert-ok "t1-noproc-shape"
+        (and (pairp np) (eq (nth 0 np) 'exit) (equal (nth 1 np) dead-pid) (eq (nth 2 np) 'noproc))))
+    (assert-ok "t1-empty" (null (recv-timeout 0)))
+    (send parent 't1-pass)))
+
+;; Test 1: Trapped EXIT (linked crash, normal exit, exit-actor, dead-pid link noproc) under full mailbox.
+(def- test-trapped-exit-under-cap ((cap i64)) -> bool (!io !actors !try)
+  (let* ((me (self))
+         (dead (spawn (lambda () 'gone) nil)))
+    (monitor dead)
+    (let ((d (await-msg "t1-dead-wait" 5000)))
+      (assert-ok "t1-dead-down" (and (pairp d) (eq (nth 0 d) 'down) (equal (nth 1 d) dead))))
+    (let ((rx (spawn trapped-exit-receiver (list me cap dead))))
+      (monitor rx)
+      (let ((res (await-msg "t1-result" 10000)))
+        (assert-ok (cat "t1-pass-got-" (format-sexp res)) (eq res 't1-pass))
+        (await-msg "t1-rx-down" 5000)
+        t))))
+
+;; Collect the 4 local DOWN signals (c1 normal, c2 error, c3 error, dead-pid noproc) in any order.
+(def- collect-t2-downs ((rem i64) (c1 pid) (c2 pid) (c3 pid) (dead-pid pid)
+                        (g1 bool) (g2 bool) (g3 bool) (gnp bool)) -> bool !actors
+  (if (fx<= rem 0)
+    (progn
+      (assert-ok "t2-got-c1-down" g1)
+      (assert-ok "t2-got-c2-down" g2)
+      (assert-ok "t2-got-c3-down" g3)
+      (assert-ok "t2-got-noproc-down" gnp))
+    (let ((m (await-msg (cat "t2-down-" (str rem)) 3000)))
+      (cond
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) c1) (eq (nth 2 m) 'normal))
+         (collect-t2-downs (fx- rem 1) c1 c2 c3 dead-pid t g2 g3 gnp))
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) c2) (eq (nth 2 m) 'error))
+         (collect-t2-downs (fx- rem 1) c1 c2 c3 dead-pid g1 t g3 gnp))
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) c3) (eq (nth 2 m) 'error))
+         (collect-t2-downs (fx- rem 1) c1 c2 c3 dead-pid g1 g2 t gnp))
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) dead-pid) (eq (nth 2 m) 'noproc))
+         (collect-t2-downs (fx- rem 1) c1 c2 c3 dead-pid g1 g2 g3 t))
+        (t (error (cat "t75 FAIL t2 unexpected msg: " (format-sexp m))))))))
+
+;; Collect native main's 2 signals (trapped EXIT from mc + local DOWN from md) in any order.
+(def- collect-main-sigs ((rem i64) (mc pid) (md pid) (got-mc bool) (got-md bool)) -> bool !actors
+  (if (fx<= rem 0)
+    (progn
+      (assert-ok "t2-main-got-exit" got-mc)
+      (assert-ok "t2-main-got-down" got-md))
+    (let ((m (await-msg (cat "t2-main-sig-" (str rem)) 3000)))
+      (cond
+        ((and (pairp m) (eq (nth 0 m) 'exit) (equal (nth 1 m) mc) (eq (nth 2 m) 'error))
+         (collect-main-sigs (fx- rem 1) mc md t got-md))
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) md) (eq (nth 2 m) 'normal))
+         (collect-main-sigs (fx- rem 1) mc md got-mc t))
+        (t (error (cat "t75 FAIL t2-main unexpected: " (format-sexp m))))))))
+
+;; Receiver actor verifying local monitor DOWN under cap, causal ordering, and exact separate data vs signal count.
+(def- local-down-receiver ((parent pid) (cap i64) (dead-pid pid)) (!io !actors !try)
+  (let ((me (self)))
+    ;; Phase A: causal ordering (child sends payload then exits -> payload MUST arrive before DOWN).
+    (let ((cw (spawn causal-worker (list me 'causal-first))))
+      (monitor cw)
+      (send cw 'go)
+      (wait-dead-no-recv cw (+ (sys-time-ns) 5000000000))
+      (let ((m1 (await-msg "t2-causal-1" 3000))
+            (m2 (await-msg "t2-causal-2" 3000)))
+        (assert-ok "t2-causal-data-first" (eq m1 'causal-first))
+        (assert-ok "t2-causal-down-second"
+          (and (pairp m2) (eq (nth 0 m2) 'down) (equal (nth 1 m2) cw) (eq (nth 2 m2) 'normal)))))
+    ;; Phase B: 3 live local DOWNs (normal + 2 errors, signal imm-page coalescing) + 1 noproc DOWN under cap.
+    (let ((c1 (spawn exit-worker (list nil)))
+          (c2 (spawn exit-worker (list t)))
+          (c3 (spawn exit-worker (list t))))
+      (monitor c1)
+      (monitor c2)
+      (monitor c3)
+      (fill-ints me 200 0 cap)
+      (assert-send-full "t2-full-before-downs" me 111)
+      (send c1 'go)
+      (send c2 'go)
+      (send c3 'go)
+      (monitor dead-pid)
+      (let ((dl (+ (sys-time-ns) 5000000000)))
+        (wait-dead-no-recv c1 dl)
+        (wait-dead-no-recv c2 dl)
+        (wait-dead-no-recv c3 dl))
+      (assert-send-full "t2-still-full-after-downs" me 112)
+      (drain-ints "t2-data" 200 0 cap)
+      (collect-t2-downs 4 c1 c2 c3 dead-pid nil nil nil nil))
+    ;; Phase C: Exact separate data vs signal accounting directly on the live mailbox (no root-stash).
+    (fill-ints me 250 0 cap)
+    (monitor dead-pid)
+    (monitor dead-pid)
+    (assert-send-full "t2-sep-full-1" me 9991)
+    (let ((first-d (await-msg "t2-sep-pop-1" 3000)))
+      (assert-ok "t2-sep-pop-1-val" (equal first-d 250)))
+    (send me 9999)
+    (assert-send-full "t2-sep-full-2" me 9992)
+    (drain-ints "t2-sep-rest" 251 0 (fx- cap 1))
+    (let ((np1 (await-msg "t2-sep-np1" 3000))
+          (np2 (await-msg "t2-sep-np2" 3000))
+          (tail (await-msg "t2-sep-tail" 3000)))
+      (assert-ok "t2-sep-np1-ok" (and (pairp np1) (eq (nth 0 np1) 'down) (eq (nth 2 np1) 'noproc)))
+      (assert-ok "t2-sep-np2-ok" (and (pairp np2) (eq (nth 0 np2) 'down) (eq (nth 2 np2) 'noproc)))
+      (assert-ok "t2-sep-tail-ok" (equal tail 9999)))
+    ;; Phase D: Signal first on empty mailbox (wire noproc DOWN, sig_cnt=1, data_cnt=0), then all cap data MUST fit!
+    (monitor dead-pid)
+    (fill-ints me 280 0 cap)
+    (assert-send-full "t2-sig-first-cap" me 9993)
+    (let ((np0 (await-msg "t2-sig-first-np" 3000)))
+      (assert-ok "t2-sig-first-ok" (and (pairp np0) (eq (nth 0 np0) 'down) (eq (nth 2 np0) 'noproc))))
+    (drain-ints "t2-sig-first-data" 280 0 cap)
+    ;; Phase E1: Live packed local_down on empty mailbox popped via plain (recv) (rt_acr_recv act+200 tag-2 path);
+    ;; mailbox must stay at exact cap after popping the signal (catches subtracting 1 instead of 1<<32).
+    (let ((c-imm1 (spawn exit-worker (list nil))))
+      (monitor c-imm1)
+      (send c-imm1 'go)
+      (wait-dead-no-recv c-imm1 (+ (sys-time-ns) 5000000000))
+      (fill-ints me 290 0 cap)
+      (let ((d-imm1 (recv)))
+        (assert-ok "t2-imm-sig-recv-ok"
+          (and (pairp d-imm1) (eq (nth 0 d-imm1) 'down) (equal (nth 1 d-imm1) c-imm1) (eq (nth 2 d-imm1) 'normal))))
+      (assert-send-full "t2-imm-sig-recv-still-full" me 9994)
+      (drain-ints "t2-imm-sig-recv-data" 290 0 cap))
+    ;; Phase E2: Same check via recv-timeout (rt_acr_recv_mbox_impl act+200 tag-2 path).
+    (let ((c-imm2 (spawn exit-worker (list t))))
+      (monitor c-imm2)
+      (send c-imm2 'go)
+      (wait-dead-no-recv c-imm2 (+ (sys-time-ns) 5000000000))
+      (fill-ints me 295 0 cap)
+      (let ((d-imm2 (await-msg "t2-imm-sig-tmo-dn" 3000)))
+        (assert-ok "t2-imm-sig-tmo-ok"
+          (and (pairp d-imm2) (eq (nth 0 d-imm2) 'down) (equal (nth 1 d-imm2) c-imm2) (eq (nth 2 d-imm2) 'error))))
+      (assert-send-full "t2-imm-sig-tmo-still-full" me 9995)
+      (drain-ints "t2-imm-sig-tmo-data" 295 0 cap))
+    ;; Phase E3: Signal immediate page disjointness against BOTH imm=1 (fixnum) AND imm=2 (immediate pair):
+    ;; 1) Data imm page at act+80 followed by 2 live packed local_downs, then drain + verify exact cap remains!
+    ;; 2) Signal imm page at act+80 followed by an imm=2 immediate pair (cons 10 20), then drain + verify exact cap!
+    (if (fx>= cap 4)
+      (progn
+        (let ((d1 (spawn exit-worker (list nil)))
+              (d2 (spawn exit-worker (list t))))
+          (monitor d1)
+          (monitor d2)
+          (fill-ints me 320 0 3)
+          (send d1 'go)
+          (send d2 'go)
+          (let ((dl (+ (sys-time-ns) 5000000000)))
+            (wait-dead-no-recv d1 dl)
+            (wait-dead-no-recv d2 dl))
+          (drain-ints "t2-e3a-data" 320 0 3)
+          (await-k "t2-e3a-downs" 2 nil)
+          (fill-ints me 330 0 cap)
+          (assert-send-full "t2-e3a-cap-exact" me 9996)
+          (drain-ints "t2-e3a-drain" 330 0 cap))
+        (let ((s1 (spawn exit-worker (list nil)))
+              (s2 (spawn exit-worker (list t))))
+          (monitor s1)
+          (monitor s2)
+          (send me 1)
+          (send s1 'go)
+          (send s2 'go)
+          (let ((dl (+ (sys-time-ns) 5000000000)))
+            (wait-dead-no-recv s1 dl)
+            (wait-dead-no-recv s2 dl))
+          (send me (cons 10 20))
+          (assert-ok "t2-e3b-seed" (equal (await-msg "t2-e3b-seed" 3000) 1))
+          (await-k "t2-e3b-downs" 2 nil)
+          (assert-ok "t2-e3b-pair" (equal (await-msg "t2-e3b-pair" 3000) (cons 10 20)))
+          (fill-ints me 340 0 cap)
+          (assert-send-full "t2-e3b-cap-exact" me 9997)
+          (drain-ints "t2-e3b-drain" 340 0 cap)))
+      t)
+    ;; Phase F: Selective recv-match extracts DOWN from behind cap ordinary messages, preserving stashed FIFO order.
+    (let ((c-sel (spawn exit-worker (list t))))
+      (monitor c-sel)
+      (fill-ints me 310 0 cap)
+      (send c-sel 'go)
+      (let ((sm (recv-match
+                  ((list 'down p reason) :when (equal p c-sel) reason)
+                  ((:after 5000) 'timeout))))
+        (assert-ok "t2-recv-match-down" (eq sm 'error)))
+      (drain-ints "t2-recv-match-stashed" 310 0 cap))
+    (assert-ok "t2-empty" (null (recv-timeout 0)))
+    (send parent 't2-pass)))
+
+;; Test 2: Local monitor DOWN on both green actors and native main under ALIEN_ACR_MAX_MBOX saturation.
+(def- test-local-down-under-cap ((cap i64)) -> bool (!io !actors !try)
+  (let* ((me (self))
+         (dead (spawn (lambda () 'gone) nil)))
+    (monitor dead)
+    (await-msg "t2-dead" 5000)
+    (let ((rx (spawn local-down-receiver (list me cap dead))))
+      (monitor rx)
+      (let ((res (await-msg "t2-res" 10000)))
+        (assert-ok (cat "t2-green-pass-got-" (format-sexp res)) (eq res 't2-pass))
+        (await-msg "t2-rx-down" 5000)))
+    ;; Native main with saturated mailbox receiving local DOWN + trapped EXIT!
+    (sup/trap-exit t)
+    (let ((mc (spawn exit-worker (list t)))
+          (md (spawn exit-worker (list nil))))
+      (sup/link mc)
+      (monitor md)
+      (fill-ints me 300 0 cap)
+      (assert-send-full "t2-main-full" me 444)
+      (send mc 'go)
+      (send md 'go)
+      (let ((dl (+ (sys-time-ns) 5000000000)))
+        (wait-dead-no-recv mc dl)
+        (wait-dead-no-recv md dl))
+      (assert-send-full "t2-main-still-full" me 445)
+      (drain-ints "t2-main-data" 300 0 cap)
+      (collect-main-sigs 2 mc md nil nil)
+      (sup/trap-exit nil)
+      (assert-ok "t2-main-empty" (null (recv-timeout 0))))))
+
+;; Test 3a: Remote monitor DOWN for unconnected remote node (:noconnection) under full mailbox.
+(def- test-rmon-unconnected-under-cap ((cap i64)) -> bool (!io !net !actors !try)
+  (let ((me (self))
+        (fake-remote (make-pid 999 42)))
+    (fill-ints me 400 0 cap)
+    (assert-send-full "t3a-full" me 555)
+    (let ((ref (monitor fake-remote)))
+      (assert-ok "t3a-ref-pos" (and (fixnump ref) (fx> ref 0)))
+      (assert-send-full "t3a-still-full" me 556)
+      (drain-ints "t3a-data" 400 0 cap)
+      (let ((m (await-msg "t3a-rmon-down" 3000)))
+        (assert-ok "t3a-rmon-shape"
+          (and (pairp m) (eq (nth 0 m) ':down) (equal (nth 1 m) ref)
+               (equal (nth 2 m) fake-remote) (eq (nth 3 m) ':noconnection))))
+      (assert-ok "t3a-empty" (null (recv-timeout 0))))))
+
+;; Child Node 2 mode for Test 3b: spawns normal, crashing, and persistent workers and waits on stdin.
+(def- run-node2 ((p1 i64)) -> i64 (!io !net !actors !try)
+  (let* ((p2 (listen-any-port 2 29400 32))
+         (w-norm (spawn exit-worker (list nil)))
+         (w-err (spawn exit-worker (list t)))
+         (w-stay (spawn (lambda () (recv) 'bye) nil)))
+    (node-connect 1 "127.0.0.1" p1)
+    (send (make-pid 1 1) (list 'n2-ready p2 w-norm w-err w-stay))
+    (read-line)
+    0))
+
+;; Test 3b: Real 2-node live remote monitor DOWN (normal, error, disconnect :noconnection) + node_id!=0 local DOWN under cap.
+(def- test-rmon-live-under-cap ((cap i64) (exe str) (gc-args (list str))) -> bool (!io !fs-ro !net !exec !actors !try)
+  (let* ((me (self))
+         (p1 (listen-any-port 1 29300 32))
+         (argv (append (self-exec-prefix exe) (append gc-args (list "--" "node2" (str p1)))))
+         (h (proc-spawn argv))
+         (msg (await-msg "t3b-n2-ready" 15000))
+         (_chk (assert-ok "t3b-ready-tag" (and (pairp msg) (eq (nth 0 msg) 'n2-ready))))
+         (p2 (nth 1 msg))
+         (w-norm (nth 2 msg))
+         (w-err (nth 3 msg))
+         (w-stay (nth 4 msg)))
+    (node-connect 2 "127.0.0.1" p2)
+    (let ((ref-norm (monitor w-norm))
+          (ref-err (monitor w-err))
+          (ref-stay (monitor w-stay)))
+      (fill-ints me 600 0 cap)
+      (assert-send-full "t3b-full" me 666)
+      (send w-norm 'go)
+      (send w-err 'go)
+      ;; Let Node 2 reap both workers and deliver both remote MON_DOWN frames while main stays saturated at cap!
+      (spin-until (+ (sys-time-ns) 150000000))
+      (assert-send-full "t3b-still-full" me 667)
+      (drain-ints "t3b-data" 600 0 cap)
+      (let ((r1 (recv-match
+                  ((list ':down r p reason) :when (and (equal r ref-norm) (equal p w-norm) (eq reason 'normal)) 'ok)
+                  ((:after 10000) 'timeout)))
+            (r2 (recv-match
+                  ((list ':down r p reason) :when (and (equal r ref-err) (equal p w-err) (eq reason 'error)) 'ok)
+                  ((:after 10000) 'timeout))))
+        (assert-ok "t3b-rmon-normal" (eq r1 'ok))
+        (assert-ok "t3b-rmon-error" (eq r2 'ok)))
+      (fill-ints me 700 0 cap)
+      (assert-send-full "t3b-full-2" me 777)
+      (proc-write h "bye\n")
+      (proc-wait h)
+      (spin-until (+ (sys-time-ns) 100000000))
+      (assert-send-full "t3b-still-full-2" me 778)
+      (drain-ints "t3b-data-2" 700 0 cap)
+      (let ((r3 (recv-match
+                  ((list ':down r p reason) :when (and (equal r ref-stay) (equal p w-stay) (eq reason ':noconnection)) 'ok)
+                  ((:after 10000) 'timeout))))
+        (assert-ok "t3b-rmon-noconnection" (eq r3 'ok)))
+      ;; Local monitor DOWN when rt_node_id != 0 (wire-encoded local DOWN path in rt_acr_deliver_local_down)!
+      (let ((loc-c (spawn exit-worker (list t))))
+        (monitor loc-c)
+        (fill-ints me 750 0 cap)
+        (assert-send-full "t3b-loc-nodeid-full" me 779)
+        (send loc-c 'go)
+        (wait-dead-no-recv loc-c (+ (sys-time-ns) 5000000000))
+        (assert-send-full "t3b-loc-nodeid-still-full" me 780)
+        (drain-ints "t3b-loc-nodeid-data" 750 0 cap)
+        (let ((rloc (await-msg "t3b-loc-nodeid-down" 3000)))
+          (assert-ok "t3b-loc-nodeid-shape"
+            (and (pairp rloc) (eq (nth 0 rloc) 'down) (equal (nth 1 rloc) loc-c) (eq (nth 2 rloc) 'error)))))
+      (assert-ok "t3b-empty" (null (recv-timeout 0))))))
+
+;; Test 4: Parked receiver wakeups (green actor & native main) by local DOWN and trapped EXIT.
+(def- test-parked-wakeups () -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda ()
+             (let ((c (spawn (lambda () (recv) 'bye) nil)))
+               (monitor c)
+               (send me (list 'g1-c c))
+               (let ((m (recv)))
+                 (send me (list 'g1-got (and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) c)))))))
+           nil)
+    (let* ((r (await-msg "t4-g1-c" 5000))
+           (c (nth 1 r)))
+      (recv-timeout 20)
+      (send c 'go)
+      (let ((res (await-msg "t4-g1-got" 5000)))
+        (assert-ok "t4-g1-woke" (and (pairp res) (eq (nth 0 res) 'g1-got) (eq (nth 1 res) t)))))
+    (spawn (lambda ()
+             (sup/trap-exit t)
+             (let ((c (spawn (lambda () (recv) (error "wake-boom")) nil)))
+               (sup/link c)
+               (send me (list 'g2-c c))
+               (let ((r (recv-timeout 5000)))
+                 (send me (list 'g2-got (and (pairp r) (pairp (cdr r)) (eq (nth 0 (cdr r)) 'exit)
+                                             (equal (nth 1 (cdr r)) c)))))))
+           nil)
+    (let* ((r (await-msg "t4-g2-c" 5000))
+           (c (nth 1 r)))
+      (recv-timeout 20)
+      (send c 'go)
+      (let ((res (await-msg "t4-g2-got" 5000)))
+        (assert-ok "t4-g2-woke" (and (pairp res) (eq (nth 0 res) 'g2-got) (eq (nth 1 res) t)))))
+    (let ((cm (spawn (lambda () (recv-timeout 25) 'main-wake) nil)))
+      (monitor cm)
+      (let ((rm (await-msg "t4-main-woke" 5000)))
+        (assert-ok "t4-main-down" (and (pairp rm) (eq (nth 0 rm) 'down) (equal (nth 1 rm) cm)))))))
+
+;; Flood sender loop hammering target with ordinary messages (ignoring expected mailbox-full errors).
+(def- flood-loop ((target pid) (i i64) (rounds i64)) -> bool (!actors !try)
+  (if (fx>= i rounds)
+    t
+    (progn
+      (xa-try (lambda () (send target (fx+ 10000 i))))
+      (flood-loop target (fx+ i 1) rounds))))
+
+;; Flood sender actor hammering target with ordinary messages until rounds complete, then exiting cleanly.
+(def- flood-sender ((target pid) (rounds i64)) (!actors !try)
+  (flood-loop target 0 rounds)
+  'flood-done)
+
+;; Spawn n monitored/linked children for Test 5, returning their PID list.
+(def- spawn-t5-kids ((i i64) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx>= i n)
+    acc
+    (let ((k (spawn exit-worker (list (fx= (fxand i 1) 1)))))
+      (if (fx< i 8) (monitor k) (sup/link k))
+      (spawn-t5-kids (fx+ i 1) n (cons k acc)))))
+
+;; Drain Test 5 receiver mailbox until empty, counting child DOWN/EXIT signals and checking big-reason EXIT.
+(def- drain-t5-sigs ((big-reason str) (sig-cnt i64) (got-big bool)) -> (pair i64 bool) !actors
+  (let ((r (recv-timeout 200)))
+    (if (null r)
+      (cons sig-cnt got-big)
+      (let ((m (cdr r)))
+        (cond
+          ((and (pairp m) (eq (nth 0 m) 'down))
+           (drain-t5-sigs big-reason (fx+ sig-cnt 1) got-big))
+          ((and (pairp m) (eq (nth 0 m) 'exit) (equal (nth 2 m) big-reason))
+           (drain-t5-sigs big-reason sig-cnt t))
+          ((and (pairp m) (eq (nth 0 m) 'exit))
+           (drain-t5-sigs big-reason (fx+ sig-cnt 1) got-big))
+          (t
+           (gc-churn 4 0)
+           (drain-t5-sigs big-reason sig-cnt got-big)))))))
+
+;; Spawn k monitored flood senders targeting rx (uses cap-exempt DOWN so ALIEN_ACR_MAX_MBOX=1 never overflows me).
+(def- spawn-flooders ((k i64) (rx pid)) -> bool (!actors !try)
+  (if (fx<= k 0)
+    t
+    (progn
+      (monitor (spawn flood-sender (list rx 200)))
+      (spawn-flooders (fx- k 1) rx))))
+
+;; Send msg to every PID in xs.
+(def- send-all ((xs (list pid)) msg) -> bool !actors
+  (if (null xs)
+    t
+    (progn
+      (send (car xs) msg)
+      (send-all (cdr xs) msg))))
+
+;; Monitor every PID in xs.
+(def- monitor-all ((xs (list pid))) -> bool !actors
+  (if (null xs)
+    t
+    (progn
+      (monitor (car xs))
+      (monitor-all (cdr xs)))))
+
+;; Wait for k messages matching expected tag (or any DOWN when expected-tag is nil).
+(def- await-k ((label str) (k i64) expected-tag) -> bool !actors
+  (if (fx<= k 0)
+    t
+    (let ((m (await-msg label 10000)))
+      (if (null expected-tag)
+        (assert-ok label (and (pairp m) (eq (nth 0 m) 'down)))
+        (assert-ok label (eq m expected-tag)))
+      (await-k label (fx- k 1) expected-tag))))
+
+;; Spin-wait without touching own mailbox until killed by exit-actor 'kill (so queued signals remain unread at reap).
+(def- hold-until-killed ((dl-ns i64)) -> bool !io
+  (if (>= (sys-time-ns) dl-ns)
+    t
+    (hold-until-killed dl-ns)))
+
+;; Spawn n victims whose mailboxes are saturated with data + unread DOWN/EXIT signals.
+(def- spawn-reap-victims ((n i64) (cap i64) (me pid) (acc (list pid))) -> (list pid) (!io !actors)
+  (if (fx<= n 0)
+    acc
+    (progn
+      (spawn (lambda ()
+               (sup/trap-exit t)
+               (let ((ch (spawn exit-worker (list t))))
+                 (monitor ch)
+                 (sup/link ch)
+                 (send me (list 't5-v (self) ch))
+                 (hold-until-killed (+ (sys-time-ns) 10000000000))))
+             nil)
+      (let* ((rv (await-msg "t5-v" 5000))
+             (v (nth 1 rv))
+             (ch (nth 2 rv)))
+        (fill-ints v 800 0 cap)
+        (send ch 'go)
+        (monitor v)
+        (spawn-reap-victims (fx- n 1) cap me (cons v acc))))))
+
+;; Send 'kill to every PID in xs.
+(def- kill-all ((xs (list pid))) -> bool !actors
+  (if (null xs)
+    t
+    (progn
+      (sup/exit-actor (car xs) 'kill)
+      (kill-all (cdr xs)))))
+
+;; Test 5: Concurrent multi-sender flood + GC churn + 16 monitored/linked exits + termination cleanup with unread signals.
+(def- test-concurrent-gc-and-reap ((cap i64)) -> bool (!io !actors !try)
+  (let* ((me (self))
+         (n-kids 16)
+         (rx (spawn (lambda ()
+                      (sup/trap-exit t)
+                      (let ((kids (spawn-t5-kids 0 n-kids nil))
+                            (gate (spawn (lambda () (recv) 'go) nil)))
+                        (monitor gate)
+                        (send me (list 't5-kids (self) kids gate))
+                        (gc-churn 400 0)
+                        (let ((gok (recv-match
+                                     ((list 'down p _) :when (equal p gate) 'ok)
+                                     ((:after 10000) 'timeout))))
+                          (assert-ok "t5-gate" (eq gok 'ok)))
+                        (gc-churn 400 0)
+                        (let ((res (drain-t5-sigs "" 0 t)))
+                          (send me (list 't5-done (car res))))))
+                    nil)))
+    (let* ((rk (await-msg "t5-kids" 5000))
+           (kids (nth 2 rk))
+           (gate (nth 3 rk)))
+      (spawn-flooders 4 rx)
+      (send-all kids 'go)
+      (await-k "t5-flood-done" 4 nil)
+      (monitor-all kids)
+      (await-k "t5-kid-reap" n-kids nil)
+      (send gate 'go)
+      (let ((res (await-msg "t5-done" 10000)))
+        (assert-ok "t5-all-16-sigs" (and (pairp res) (eq (nth 0 res) 't5-done) (fx= (nth 1 res) n-kids)))))
+    ;; Termination cleanup: 48 actors die with saturated mailboxes + unread DOWN/EXIT signals.
+    (let ((victims (spawn-reap-victims 48 cap me nil)))
+      (kill-all victims)
+      (await-k "t5-victim-reaped" 48 nil)
+      (gc-churn 300 0)
+      t)))
+
+;; Drain n integers without per-item timeout overhead (for large cap=65536 accounting verification).
+(def- drain-ints-fast ((label str) (base i64) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (let ((v (recv)))
+      (assert-ok (cat label "-val-" (str i)) (equal v (fx+ base i)))
+      (drain-ints-fast label base (fx+ i 1) n))))
+
+;; Test 6 (cap = 65536): native main mlane spill after a signal immediate page at act+80 must keep data and signal
+;; pages disjoint (verifies exact 65536 remaining data capacity after draining, catching any data/sig count corruption).
+(def- test-mlane-spill-after-sig-page () -> bool (!io !actors !try)
+  (let* ((me (self))
+         (c1 (spawn exit-worker (list nil)))
+         (c2 (spawn exit-worker (list t)))
+         (c3 (spawn exit-worker (list nil))))
+    (monitor c1)
+    (monitor c2)
+    (monitor c3)
+    ;; Seed act+200 with 1 ordinary int, then let c1/c2/c3 exit so a signal immediate page sits at act+80.
+    (send me 1)
+    (send c1 'go)
+    (send c2 'go)
+    (send c3 'go)
+    (let ((dl (+ (sys-time-ns) 5000000000)))
+      (wait-dead-no-recv c1 dl)
+      (wait-dead-no-recv c2 dl)
+      (wait-dead-no-recv c3 dl))
+    ;; Worker pushes 32 immediate fixnums into native main's mlane, then sends a wire list forcing mlane_spill_locked!
+    (let ((pusher (spawn (lambda ()
+                           (fill-ints me 1000 0 32)
+                           (send me (list 'spill-trigger 42))
+                           'done)
+                         nil)))
+      (monitor pusher)
+      (wait-dead-no-recv pusher (+ (sys-time-ns) 5000000000))
+      (assert-ok "t6-seed" (equal (await-msg "t6-seed" 3000) 1))
+      (await-k "t6-three-downs" 3 nil)
+      (drain-ints "t6-mlane-ints" 1000 0 32)
+      (let ((sp (await-msg "t6-spill" 3000))
+            (pd (await-msg "t6-pusher-down" 3000)))
+        (assert-ok "t6-spill-val" (equal sp (list 'spill-trigger 42)))
+        (assert-ok "t6-pusher-down-val" (and (pairp pd) (eq (nth 0 pd) 'down) (equal (nth 1 pd) pusher))))
+      (assert-ok "t6-empty" (null (recv-timeout 0)))
+      ;; Exact data_cnt == 0 check: all 65536 ordinary messages must fit and the 65537th must fail.
+      (fill-ints me 2000 0 65536)
+      (assert-send-full "t6-cap-65536-exact" me 99999)
+      (drain-ints-fast "t6-drain-65536" 2000 0 65536)
+      (assert-ok "t6-final-empty" (null (recv-timeout 0))))))
+
+;; Test 7 (W=1, cap=1): unconsumed tag-2 local_down in directSlot (btc+122960) must NOT steal the single ordinary
+;; mailbox slot when another actor sends an ordinary message before the woken receiver runs.
+;; rx registers as ch's inline monitor (delivered first -> pushed to Chase-Lev first), while sender registers as ch's
+;; list monitor (delivered second -> pushed on top of Chase-Lev, popped first LIFO on W=1 while rx's btc+122960 is live).
+(def- test-direct-slot-down-cap1 () -> bool (!io !actors !try)
+  (let* ((me (self))
+         (ch (spawn (lambda () (recv) 'child-bye) nil))
+         (rx (spawn (lambda ()
+                      (monitor ch)
+                      (send me 'rx-mon)
+                      (let ((m1 (recv))
+                            (m2 (recv)))
+                        (send me (list 't7-ok
+                                       (and (pairp m1) (eq (nth 0 m1) 'down) (equal (nth 1 m1) ch))
+                                       (equal m2 42)))))
+                    nil)))
+    (assert-ok "t7-rx-mon" (eq (await-msg "t7-rx-mon" 5000) 'rx-mon))
+    (let ((sender (spawn (lambda ()
+                           (monitor ch)
+                           (send me 'snd-mon)
+                           (recv)
+                           (send rx 42)
+                           'sent)
+                         nil)))
+      (assert-ok "t7-snd-mon" (eq (await-msg "t7-snd-mon" 5000) 'snd-mon))
+      ;; Wait briefly so both rx and sender are parked untimed in (recv), then release ch.
+      (recv-timeout 20)
+      (monitor rx)
+      (monitor sender)
+      (send ch 'go)
+      (let ((sd (recv-match
+                  ((list 'down p reason) :when (equal p sender) reason)
+                  ((:after 5000) 'timeout)))
+            (r (recv-match
+                 ((list 't7-ok a b) (list 't7-ok a b))
+                 ((:after 5000) 'timeout)))
+            (rd (recv-match
+                  ((list 'down p reason) :when (equal p rx) reason)
+                  ((:after 5000) 'timeout))))
+        (assert-ok "t7-sender-normal" (eq sd 'normal))
+        (assert-ok (cat "t7-direct-slot-down-got-" (format-sexp r))
+          (and (pairp r) (eq (nth 0 r) 't7-ok) (eq (nth 1 r) t) (eq (nth 2 r) t)))
+        (assert-ok "t7-rx-normal" (eq rd 'normal))
+        t))))
+
+;; Fill target with n immediate pairs (cons base+i base+i+100).
+(def- fill-pairs ((target pid) (base i64) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (progn
+      (send target (cons (fx+ base i) (fx+ base (fx+ i 100))))
+      (fill-pairs target base (fx+ i 1) n))))
+
+;; Drain n immediate pairs (cons base+i base+i+100) in exact FIFO order.
+(def- drain-pairs ((label str) (base i64) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (let ((m (await-msg (cat label "-" (str i)) 3000)))
+      (assert-ok (cat label "-val-" (str i)) (equal m (cons (fx+ base i) (fx+ base (fx+ i 100)))))
+      (drain-pairs label base (fx+ i 1) n))))
+
+;; Assert exact empty data count: cap self-sends succeed, cap+1 fails, then drain all cap.
+(def- assert-exact-cap ((label str) (me pid) (cap i64) (base i64)) -> bool (!actors !try)
+  (fill-ints me base 0 cap)
+  (assert-send-full (cat label "-full") me 99999)
+  (drain-ints (cat label "-drain") base 0 cap)
+  (assert-ok (cat label "-empty") (null (recv-timeout 0))))
+
+;; Pin plain (recv) act+200 decrements for fixnum, symbol, nil, t, and tag-2 local_down plus immediate pair caps.
+(def- plain-recv-and-pair-pin-actor ((parent pid) (cap i64)) (!io !actors !try)
+  (let ((me (self)))
+    ;; Fixnum via plain (recv)
+    (send me 42)
+    (assert-ok "pin-fixnum" (equal (recv) 42))
+    (assert-exact-cap "pin-after-fixnum" me cap 1000)
+    ;; Symbol via plain (recv)
+    (send me 'pin-sym)
+    (assert-ok "pin-sym" (eq (recv) 'pin-sym))
+    (assert-exact-cap "pin-after-sym" me cap 1100)
+    ;; nil via plain (recv)
+    (send me nil)
+    (assert-ok "pin-nil" (null (recv)))
+    (assert-exact-cap "pin-after-nil" me cap 1200)
+    ;; true via plain (recv)
+    (send me t)
+    (assert-ok "pin-true" (eq (recv) t))
+    (assert-exact-cap "pin-after-true" me cap 1300)
+    ;; Packed tag-2 local_down via plain (recv)
+    (let ((c (spawn exit-worker (list nil))))
+      (monitor c)
+      (send c 'go)
+      (wait-dead-no-recv c (+ (sys-time-ns) 5000000000))
+      (let ((d (recv)))
+        (assert-ok "pin-down" (and (pairp d) (eq (nth 0 d) 'down) (equal (nth 1 d) c))))
+      (assert-exact-cap "pin-after-down" me cap 1400))
+    ;; Immediate pairs strictly obey ALIEN_ACR_MAX_MBOX (both pair-filled and fixnum-filled).
+    (fill-pairs me 2000 0 cap)
+    (assert-send-full "pin-pair-cap-exceed" me (cons 1 2))
+    (drain-pairs "pin-pair-drain" 2000 0 cap)
+    (fill-ints me 2100 0 cap)
+    (assert-send-full "pin-pair-into-fixnum-full" me (cons 3 4))
+    (drain-ints "pin-fixnum-drain" 2100 0 cap)
+    (send parent 'pin-a-pass)))
+
+;; Pin shared single-page mixed immediate batch detachment (act+224 data-only count & tag-2 non-decrement).
+(def- mixed-batch-pin-actor ((parent pid) (cap i64)) (!io !actors !try)
+  (let ((me (self)))
+    ;; Case 1: Mixed page [101, sig1, 102, (cons 7 8), sig2] behind act+200 seed 100.
+    (let ((c1 (spawn exit-worker (list nil)))
+          (c2 (spawn exit-worker (list t))))
+      (monitor c1)
+      (monitor c2)
+      (send me 100)
+      (send me 101)
+      (send c1 'go)
+      (wait-dead-no-recv c1 (+ (sys-time-ns) 5000000000))
+      (send me 102)
+      (send me (cons 7 8))
+      (send c2 'go)
+      (wait-dead-no-recv c2 (+ (sys-time-ns) 5000000000))
+      (assert-ok "mb1-seed" (equal (await-msg "mb1-seed" 3000) 100))
+      ;; Popping 101 detaches [sig1, 102, (cons 7 8), sig2] -> act+224 = 2 (data only!).
+      (assert-ok "mb1-d1" (equal (await-msg "mb1-d1" 3000) 101))
+      (fill-ints me 3000 0 (fx- cap 2))
+      (assert-send-full "mb1-cap-at-detach" me 9901)
+      ;; Popping sig1 from act+232 MUST NOT decrement act+224 (still full!).
+      (let ((s1 (await-msg "mb1-sig1" 3000)))
+        (assert-ok "mb1-sig1-ok" (and (pairp s1) (eq (nth 0 s1) 'down) (equal (nth 1 s1) c1))))
+      (assert-send-full "mb1-still-full-after-batch-sig" me 9902)
+      ;; Popping 102 from act+232 decrements act+224 from 2 -> 1 (1 slot opens!).
+      (assert-ok "mb1-d2" (equal (await-msg "mb1-d2" 3000) 102))
+      (send me (fx+ 3000 (fx- cap 2)))
+      (assert-send-full "mb1-full-after-d2" me 9903)
+      ;; Popping (cons 7 8) decrements act+224 from 1 -> 0 (1 slot opens!).
+      (assert-ok "mb1-pair" (equal (await-msg "mb1-pair" 3000) (cons 7 8)))
+      (send me (fx+ 3000 (fx- cap 1)))
+      (assert-send-full "mb1-full-after-pair" me 9904)
+      ;; Popping last item sig2 clears act+232 cleanly while cap data remain queued.
+      (let ((s2 (await-msg "mb1-sig2" 3000)))
+        (assert-ok "mb1-sig2-ok" (and (pairp s2) (eq (nth 0 s2) 'down) (equal (nth 1 s2) c2))))
+      (assert-send-full "mb1-full-after-sig2" me 9905)
+      (drain-ints "mb1-rest" 3000 0 cap)
+      (assert-exact-cap "mb1-exact-end" me cap 3100))
+    ;; Case 2: Signal-only remainder [301, sig1, sig2] -> act+224 = 0, pop sig1 must NOT underflow act+224!
+    (let ((s1 (spawn exit-worker (list nil)))
+          (s2 (spawn exit-worker (list t))))
+      (monitor s1)
+      (monitor s2)
+      (send me 300)
+      (send me 301)
+      (send s1 'go)
+      (send s2 'go)
+      (let ((dl (+ (sys-time-ns) 5000000000)))
+        (wait-dead-no-recv s1 dl)
+        (wait-dead-no-recv s2 dl))
+      (assert-ok "mb2-seed" (equal (await-msg "mb2-seed" 3000) 300))
+      (assert-ok "mb2-d1" (equal (await-msg "mb2-d1" 3000) 301))
+      (fill-ints me 3200 0 cap)
+      (assert-send-full "mb2-full-zero-bdata" me 9906)
+      (await-k "mb2-sig1" 1 nil)
+      (assert-send-full "mb2-no-underflow" me 9907)
+      (await-k "mb2-sig2" 1 nil)
+      (assert-send-full "mb2-still-full-2" me 9908)
+      (drain-ints "mb2-rest" 3200 0 cap)
+      (assert-exact-cap "mb2-exact-end" me cap 3300))
+    ;; Case 3: Signal-first mixed page [sig3, 501, sig4] + single-item signal page [sig5].
+    (let ((s3 (spawn exit-worker (list nil)))
+          (s4 (spawn exit-worker (list t)))
+          (s5 (spawn exit-worker (list nil))))
+      (monitor s3)
+      (monitor s4)
+      (monitor s5)
+      (send me 500)
+      (send s3 'go)
+      (wait-dead-no-recv s3 (+ (sys-time-ns) 5000000000))
+      (send me 501)
+      (send s4 'go)
+      (wait-dead-no-recv s4 (+ (sys-time-ns) 5000000000))
+      (assert-ok "mb3-seed" (equal (await-msg "mb3-seed" 3000) 500))
+      (let ((d3 (await-msg "mb3-sig3" 3000)))
+        (assert-ok "mb3-sig3-ok" (and (pairp d3) (eq (nth 0 d3) 'down) (equal (nth 1 d3) s3))))
+      (fill-ints me 3400 0 (fx- cap 1))
+      (assert-send-full "mb3-full-bdata1" me 9909)
+      (assert-ok "mb3-d1" (equal (await-msg "mb3-d1" 3000) 501))
+      (send me (fx+ 3400 (fx- cap 1)))
+      (assert-send-full "mb3-full-after-d1" me 9910)
+      (let ((d4 (await-msg "mb3-sig4" 3000)))
+        (assert-ok "mb3-sig4-ok" (and (pairp d4) (eq (nth 0 d4) 'down) (equal (nth 1 d4) s4))))
+      (assert-send-full "mb3-full-after-sig4" me 9911)
+      (drain-ints "mb3-rest" 3400 0 cap)
+      ;; Single-item signal immediate page [sig5] (next_i == end).
+      (send me 600)
+      (send s5 'go)
+      (wait-dead-no-recv s5 (+ (sys-time-ns) 5000000000))
+      (assert-ok "mb3-seed2" (equal (await-msg "mb3-seed2" 3000) 600))
+      (let ((d5 (await-msg "mb3-sig5" 3000)))
+        (assert-ok "mb3-sig5-ok" (and (pairp d5) (eq (nth 0 d5) 'down) (equal (nth 1 d5) s5))))
+      (assert-exact-cap "mb3-exact-end" me cap 3500))
+    (send parent 'pin-b-pass)))
+
+;; Wait until pid p exits (or deadline passes) without reading the caller's mailbox.
+(def- wait-gate-dead ((p pid) (dl-ns i64)) -> bool (!io !actors)
+  (if (or (not (__acr_rt_pid_alive p)) (>= (sys-time-ns) dl-ns))
+    t
+    (wait-gate-dead p dl-ns)))
+
+;; Fill target's trap-exit mailbox with n user-initiated exit-actor signals.
+(def- fill-exits ((target pid) reason (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (progn
+      (sup/exit-actor target reason)
+      (fill-exits target reason (fx+ i 1) n))))
+
+;; Attempt n large exit-actor calls against a cap-saturated trap-exit target; all must fail with mailbox capacity exceeded.
+(def- assert-exit-flood-rejected ((target pid) (big-str str) (i i64) (n i64)) -> bool (!actors !try)
+  (if (fx>= i n)
+    t
+    (progn
+      (assert-exit-full (cat "m3-flood-" (str i)) target big-str)
+      (assert-exit-flood-rejected target big-str (fx+ i 1) n))))
+
+;; Drain exactly n trapped EXIT messages from mailbox and ensure empty afterward.
+(def- drain-n-exits ((n i64)) -> bool !actors
+  (if (fx<= n 0)
+    (assert-ok "m3-no-extra-exits" (null (recv-timeout 0)))
+    (let ((m (await-msg (cat "m3-exit-" (str n)) 5000)))
+      (assert-ok "m3-exit-shape" (and (pairp m) (eq (nth 0 m) 'exit)))
+      (drain-n-exits (fx- n 1)))))
+
+;; Test 8: User-initiated exit-signal cannot bypass ALIEN_ACR_MAX_MBOX with 64 KiB or symbol payloads; 'kill still kills.
+(def- test-exit-signal-bounded ((cap i64)) -> bool (!io !actors !try)
+  (let* ((me (self))
+         (big64k (dbl-str "0123456789abcdef" 12))
+         (gate (spawn (lambda () (recv) 'go) nil))
+         (victim (spawn (lambda ()
+                          (sup/trap-exit t)
+                          (send me (list 'm3-ready (self)))
+                          ;; Wait until gate exits (after caller finishes filling cap + 64 rejected floods) without reading mailbox.
+                          (wait-gate-dead gate (+ (sys-time-ns) 15000000000))
+                          (drain-n-exits cap)
+                          (send me 'm3-drain-ok))
+                        nil)))
+    (let ((rdy (await-msg "m3-ready" 5000)))
+      (assert-ok "m3-ready-ok" (and (pairp rdy) (eq (nth 0 rdy) 'm3-ready) (equal (nth 1 rdy) victim))))
+    ;; Fill victim's mailbox to exact cap with 64 KiB exit-signal reasons.
+    (fill-exits victim big64k 0 cap)
+    ;; Next 64 x 64 KiB exit-signal attempts MUST ALL fail with mailbox capacity exceeded!
+    (assert-exit-flood-rejected victim big64k 0 64)
+    (assert-exit-full "m3-sym-also-bounded" victim 'shutdown)
+    (send gate 'go)
+    (assert-ok "m3-drain-pass" (eq (await-msg "m3-drain-ok" 15000) 'm3-drain-ok))
+    ;; Verify 'kill still immediately terminates a cap-saturated trapping actor!
+    (let ((kv (spawn (lambda ()
+                       (sup/trap-exit t)
+                       (send me (list 'm3-kv (self)))
+                       (hold-until-killed (+ (sys-time-ns) 10000000000)))
+                     nil)))
+      (monitor kv)
+      (await-msg "m3-kv" 5000)
+      (fill-ints kv 9000 0 cap)
+      (assert-send-full "m3-kv-full" kv 9999)
+      (sup/exit-actor kv 'kill)
+      (let ((kd (await-msg "m3-kv-down" 5000)))
+        (assert-ok "m3-kv-killed" (and (pairp kd) (eq (nth 0 kd) 'down) (equal (nth 1 kd) kv) (eq (nth 2 kd) 'error)))))))
+
+;; Test 7b (W=1, cap=2): unconsumed ordinary fixnum in directSlot (btc+122960) MUST count as dlen=1
+;; so a sender cannot enqueue 3 ordinary messages into a cap=2 mailbox before the woken receiver runs.
+(def- test-direct-slot-data-cap2 () -> bool (!io !actors !try)
+  (let* ((me (self))
+         (rx (spawn (lambda ()
+                      (send me 'rx-ready)
+                      (let ((m1 (recv))
+                            (m2 (recv)))
+                        (send me (list 't7b-ok (equal m1 11) (equal m2 22)))))
+                    nil)))
+    (assert-ok "t7b-rx-ready" (eq (await-msg "t7b-rx-ready" 5000) 'rx-ready))
+    (let ((sender (spawn (lambda ()
+                           (recv)
+                           ;; W=1: rx is parked untimed in (recv). First send lands in rx's btc+122960 (directSlot);
+                           ;; second fills act+200 (tot=1); third MUST see dlen=1 -> tot+dlen=2 >= cap=2 and fail!
+                           (send rx 11)
+                           (send rx 22)
+                           (assert-send-full "t7b-direct-slot-counts-data" rx 33)
+                           'sent)
+                         nil)))
+      (recv-timeout 20)
+      (monitor rx)
+      (monitor sender)
+      (send sender 'go)
+      (let ((sd (recv-match
+                  ((list 'down p reason) :when (equal p sender) reason)
+                  ((:after 5000) 'timeout)))
+            (r (recv-match
+                 ((list 't7b-ok a b) (list 't7b-ok a b))
+                 ((:after 5000) 'timeout)))
+            (rd (recv-match
+                  ((list 'down p reason) :when (equal p rx) reason)
+                  ((:after 5000) 'timeout))))
+        (assert-ok "t7b-sender-normal" (eq sd 'normal))
+        (assert-ok (cat "t7b-direct-slot-data-got-" (format-sexp r))
+          (and (pairp r) (eq (nth 0 r) 't7b-ok) (eq (nth 1 r) t) (eq (nth 2 r) t)))
+        (assert-ok "t7b-rx-normal" (eq rd 'normal))
+        t))))
+
+;; Test 9: Plain (recv) act+200 pins, immediate pair cap pins, mixed immediate-page private batch pins,
+;; and native-main sig_cnt zeroing (futex_wake) pin after popping tag-2 signals from immediate pages.
+(def- test-recv-and-mixed-batch-pins ((cap i64)) -> bool (!io !actors !try)
+  (if (fx< cap 4)
+    t
+    (let* ((me (self))
+           (pa (spawn plain-recv-and-pair-pin-actor (list me cap))))
+      (monitor pa)
+      (assert-ok "pin-a-ok" (eq (await-msg "pin-a" 10000) 'pin-a-pass))
+      (await-msg "pin-a-down" 5000)
+      (let ((pb (spawn mixed-batch-pin-actor (list me cap))))
+        (monitor pb)
+        (assert-ok "pin-b-ok" (eq (await-msg "pin-b" 10000) 'pin-b-pass))
+        (await-msg "pin-b-down" 5000)
+        ;; Pin native main sig_cnt zeroing on BOTH signal-first immediate page [sig1] AND mixed detach [101, sig2]:
+        ;; if sig_cnt leaks in act+168, rt_acr_deliver_msg sees mlen_raw!=0 and omits futex_wake on empty main!
+        (let ((s1 (spawn exit-worker (list nil)))
+              (s2 (spawn exit-worker (list t))))
+          (monitor s1)
+          (monitor s2)
+          ;; Signal-first immediate page on native main: act+200=700, page=[sig1]
+          (send me 700)
+          (send s1 'go)
+          (wait-dead-no-recv s1 (+ (sys-time-ns) 5000000000))
+          (assert-ok "pin-main-s1-seed" (equal (await-msg "pin-main-s1-seed" 3000) 700))
+          (await-k "pin-main-s1-down" 1 nil)
+          (let ((w1 (spawn (lambda () (recv-timeout 25) (send me 'w1-ok)) nil)))
+            (monitor w1)
+            (assert-ok "pin-main-w1-futex-wake" (eq (await-msg "pin-main-w1" 1500) 'w1-ok))
+            (await-k "pin-main-w1-down" 1 nil))
+          ;; Remainder-signal immediate page detach on native main: act+200=701, page=[702, sig2]
+          (send me 701)
+          (send me 702)
+          (send s2 'go)
+          (wait-dead-no-recv s2 (+ (sys-time-ns) 5000000000))
+          (assert-ok "pin-main-s2-seed" (equal (await-msg "pin-main-s2-seed" 3000) 701))
+          (assert-ok "pin-main-s2-d1" (equal (await-msg "pin-main-s2-d1" 3000) 702))
+          (await-k "pin-main-s2-down" 1 nil)
+          (let ((w2 (spawn (lambda () (recv-timeout 25) (send me 'w2-ok)) nil)))
+            (monitor w2)
+            (assert-ok "pin-main-w2-futex-wake" (eq (await-msg "pin-main-w2" 1500) 'w2-ok))
+            (await-k "pin-main-w2-down" 1 nil))
+          t)))))
+
+;; Test 9b (ALIEN_ACR_TC_CACHE=0 ALIEN_ACR_WAKE_STATS=1): verify act+168 returns to exact 0 after popping a tag-2
+;; signal from a shared immediate page (either as first item when rem-p is nil, or detached remainder when rem-p is t),
+;; allowing clean TC detachment and restore (emitting ACR-WAKE-STAT) on the subsequent (recv) park.
+(def- test-sig-page-zero-act168 ((rem-p bool)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda ()
+             (let ((me2 (self)))
+               (send me2 700)
+               (if rem-p (send me2 701) t)
+               (let ((c (spawn (lambda () 'bye) nil)))
+                 (monitor c)
+                 (wait-dead-no-recv c (+ (sys-time-ns) 5000000000))
+                 (assert-ok "sd-seed" (equal (await-msg "sd-seed" 3000) 700))
+                 (if rem-p (assert-ok "sd-d1" (equal (await-msg "sd-d1" 3000) 701)) t)
+                 (let ((d (await-msg "sd-down" 3000)))
+                   (assert-ok "sd-down-ok" (and (pairp d) (eq (nth 0 d) 'down) (equal (nth 1 d) c))))
+                 (send me (list 'sd-ready me2))
+                 (let ((w (recv)))
+                   (assert-ok "sd-woke" (eq w 'wake))
+                   (send me 'sd-done)))))
+           nil)
+    (let* ((rdy (await-msg "sd-ready" 5000))
+           (rx (nth 1 rdy)))
+      (recv-timeout 35)
+      (send rx 'wake)
+      (assert-ok "sd-done-ok" (eq (await-msg "sd-done" 5000) 'sd-done)))))
+
+;; Helper: flood target with n immediate fixnums via send, counting accepted sends and mailbox-full rejections.
+(def- flood-counted-loop ((target pid) (base i64) (i i64) (n i64) (ok i64) (full i64)) -> (pair i64 i64) (!actors !try)
+  (if (fx>= i n)
+    (cons ok full)
+    (let ((r (xa-try (lambda () (send target (fx+ base i))))))
+      (if (and (vecp r) (eq (at r 0) 'ok))
+        (flood-counted-loop target base (fx+ i 1) n (fx+ ok 1) full)
+        (progn
+          (assert-ok "lane-cap-err-msg" (has-sub (str (at r 1)) "mailbox capacity"))
+          (flood-counted-loop target base (fx+ i 1) n ok (fx+ full 1)))))))
+
+;; Drain all currently queued messages without blocking, returning total drained count.
+(def- drain-all-count ((n i64)) -> i64 !actors
+  (if (pairp (recv-timeout 0))
+    (drain-all-count (fx+ n 1))
+    n))
+
+;; Persistent holder storing per-round (ok-sum, full-sum) totals from a completed tally actor.
+(def- lane-race-holder ((ok-v i64) (full-v i64)) -> bool !actors
+  (let ((m (await-msg "race-holder" 30000)))
+    (cond
+      ((eq m 'stop) t)
+      ((and (pairp m) (eq (car m) 'store))
+       (lane-race-holder (nth 1 m) (nth 2 m)))
+      ((and (pairp m) (eq (car m) 'get))
+       (send (nth 1 m) (list 'tally ok-v full-v))
+       (lane-race-holder ok-v full-v))
+      (t (lane-race-holder ok-v full-v)))))
+
+;; Per-round tally worker: sums n-senders reports, stores them in holder, then exits so main detects completion via pid-alive.
+(def- lane-race-tally ((rem i64) (ok-sum i64) (full-sum i64) (holder pid)) -> bool !actors
+  (if (fx> rem 0)
+    (let ((m (await-msg "race-tally" 30000)))
+      (lane-race-tally (fx- rem 1) (fx+ ok-sum (nth 1 m)) (fx+ full-sum (nth 2 m)) holder))
+    (progn
+      (send holder (list 'store ok-sum full-sum))
+      t)))
+
+;; Run n rounds of 8-sender x 12,000 mlane contention into native main at cap 65,536 (kills CAS-retry frozen-check removal).
+(def- run-mlane-race-rounds ((me pid) (holder pid) (round i64) (total i64)) -> bool (!io !actors !try)
+  (if (fx>= round total)
+    t
+    (let ((tally (spawn lane-race-tally (list 8 0 0 holder))))
+      (spawn-lane-flooders me tally 0 8 12000)
+      (assert-ok (cat "mlane-race-tally-dead-" (str round))
+        (poll-dead-no-recv tally (+ (sys-time-ns) 25000000000)))
+      (let ((got (drain-all-count 0)))
+        (send holder (list 'get me))
+        (let* ((tr (await-msg (cat "mlane-race-rep-" (str round)) 10000))
+               (ok-sum (nth 1 tr))
+               (full-sum (nth 2 tr)))
+          (assert-ok (cat "mlane-race-le-cap-r" (str round) "-got=" (str got)) (fx<= got 65536))
+          (assert-ok (cat "mlane-race-eq-ok-r" (str round) "-got=" (str got) "-ok=" (str ok-sum))
+            (fx= got ok-sum))
+          (assert-ok (cat "mlane-race-filled-r" (str round) "-got=" (str got)) (fx= got 65536))
+          (assert-ok (cat "mlane-race-saw-full-r" (str round)) (fx> full-sum 0))
+          (run-mlane-race-rounds me holder (fx+ round 1) total))))))
+
+;; Run n rounds of 8-sender x 12,000 glane contention into a pre-armed green actor at cap 65,536.
+(def- run-glane-race-rounds ((me pid) (holder pid) (round i64) (total i64)) -> bool (!io !actors !try)
+  (if (fx>= round total)
+    t
+    (let* ((tally (spawn lane-race-tally (list 8 0 0 holder)))
+           (rx (spawn (lambda ()
+                        (send me (list 'grx-ready (self)))
+                        (assert-ok "glane-race-tally-dead"
+                          (poll-dead-no-recv tally (+ (sys-time-ns) 25000000000)))
+                        (let ((got (drain-all-count 0)))
+                          (send me (list 'grx-got got))))
+                      nil))
+           (_rdy (await-msg (cat "glane-race-rdy-" (str round)) 10000)))
+      ;; Pre-seed 200 immediates so glane arms before concurrent saturation.
+      (fill-ints rx 1000 0 200)
+      (spawn-lane-flooders rx tally 0 8 12000)
+      (let* ((dr (await-msg (cat "glane-race-got-" (str round)) 30000))
+             (got (nth 1 dr)))
+        (send holder (list 'get me))
+        (let* ((tr (await-msg (cat "glane-race-rep-" (str round)) 10000))
+               (ok-sum (fx+ 200 (nth 1 tr)))
+               (full-sum (nth 2 tr)))
+          (assert-ok (cat "glane-race-le-cap-r" (str round) "-got=" (str got)) (fx<= got 65536))
+          (assert-ok (cat "glane-race-eq-ok-r" (str round) "-got=" (str got) "-ok=" (str ok-sum))
+            (fx= got ok-sum))
+          (assert-ok (cat "glane-race-filled-r" (str round) "-got=" (str got)) (fx= got 65536))
+          (assert-ok (cat "glane-race-saw-full-r" (str round)) (fx> full-sum 0))
+          (run-glane-race-rounds me holder (fx+ round 1) total))))))
+
+;; Test 11 (2-CPU pinned, W=8, cap=65536): 100 rounds mlane + 20 rounds glane contention race stress.
+(def- test-lane-race-65536 () -> bool (!io !fs-ro !actors !try)
+  (let* ((me (self))
+         (rounds (env-i64 "T75_RACE_ROUNDS" 100))
+         (g-rounds (if (fx> rounds 20) 20 rounds))
+         (holder (spawn lane-race-holder (list 0 0))))
+    (run-mlane-race-rounds me holder 0 rounds)
+    (run-glane-race-rounds me holder 0 g-rounds)
+    (send holder 'stop)
+    t))
+
+;; Drain all messages currently queued in caller's mailbox, counting ordinary integer data vs cap-exempt DOWN for target.
+(def- drain-data-and-down ((down-pid pid) (data-n i64) (saw-down bool)) -> (pair i64 bool) !actors
+  (let ((r (recv-timeout 0)))
+    (if (not (pairp r))
+      (cons data-n saw-down)
+      (let ((m (cdr r)))
+        (if (and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) down-pid))
+          (drain-data-and-down down-pid data-n t)
+          (drain-data-and-down down-pid (fx+ data-n 1) saw-down))))))
+
+;; Tally worker collecting (ok . full) counts from n senders, signaling done-sig when all finish, then answering 'get.
+(def- lane-tally-actor ((rem i64) (ok-sum i64) (full-sum i64) (done-sig pid)) -> bool !actors
+  (if (fx> rem 0)
+    (let ((m (await-msg "lane-tally" 20000)))
+      (lane-tally-actor (fx- rem 1) (fx+ ok-sum (nth 1 m)) (fx+ full-sum (nth 2 m)) done-sig))
+    (progn
+      (send done-sig 'go)
+      (let ((req (await-msg "lane-tally-get" 15000)))
+        (send (nth 1 req) (list 'tally ok-sum full-sum))
+        t))))
+
+;; Spawn k..n-1 concurrent green flooders sending per-sender immediate fixnums into target and reporting to tally.
+(def- spawn-lane-flooders ((target pid) (tally pid) (k i64) (n i64) (per-sender i64)) -> bool (!actors !try)
+  (if (fx>= k n)
+    t
+    (progn
+      (spawn (lambda ()
+               (let ((res (flood-counted-loop target (fx* k 100000) 0 per-sender 0 0)))
+                 (send tally (list 'sender-done (car res) (cdr res)))))
+             nil)
+      (spawn-lane-flooders target tally (fx+ k 1) n per-sender))))
+
+;; Verify green-actor glane detach publishes act+224 (499 remaining words) under mlk so subsequent sends obey cap 65,536.
+(def- test-glane-detach-cap-65536 () -> bool (!io !actors !try)
+  (let* ((me (self))
+         (cap 65536)
+         (arm-gate (spawn (lambda () (await-msg "gd-arm-g" 15000) 'bye) nil))
+         (p500-gate (spawn (lambda () (await-msg "gd-p500-g" 15000) 'bye) nil))
+         (rel (spawn (lambda () (await-msg "gd-rel" 15000) 'bye) nil))
+         (p500 (spawn (lambda ()
+                        (let ((target (await-msg "gd-p500-t" 15000)))
+                          (fill-ints target 5000 0 500)
+                          'done))
+                      nil))
+         (rx (spawn (lambda ()
+                      (send me (list 'gd-rdy (self)))
+                      ;; Stay unparked while me fills 200 fixnums (>= 128 arms glane at act+152=2).
+                      (assert-ok "gd-arm-g" (poll-dead-no-recv arm-gate (+ (sys-time-ns) 15000000000)))
+                      (drain-ints-fast "gd-arm" 100 0 200)
+                      (send me 'gd-armed)
+                      ;; Stay unparked while p500 pushes 500 fixnums directly into armed glane (act+152).
+                      (assert-ok "gd-p500-dead" (poll-dead-no-recv p500 (+ (sys-time-ns) 15000000000)))
+                      (assert-ok "gd-p500-g" (poll-dead-no-recv p500-gate (+ (sys-time-ns) 15000000000)))
+                      ;; Pop 1 via recv-timeout -> hits glane detach in rt_acr_recv_mbox_impl, publishing act+224=499 under mlk.
+                      (let ((first (await-msg "gd-first" 10000)))
+                        (assert-ok "gd-first-val" (equal first 5000))
+                        (send me 'gd-detached)
+                        (assert-ok "gd-rel-dead" (poll-dead-no-recv rel (+ (sys-time-ns) 15000000000)))
+                        (let ((rem (drain-all-count 0)))
+                          (send me (list 'gd-rem rem)))))
+                    nil))
+         (_rdy (await-msg "gd-rdy" 5000)))
+    (fill-ints rx 100 0 200)
+    (send arm-gate 'go)
+    (assert-ok "gd-armed" (eq (await-msg "gd-armed" 10000) 'gd-armed))
+    (send p500 rx)
+    (send p500-gate 'go)
+    (assert-ok "gd-detached" (eq (await-msg "gd-detached" 10000) 'gd-detached))
+    ;; rx holds 499 unread messages in its detached glane private batch (act+224 = 499):
+    ;; exactly cap - 499 = 65037 more ordinary messages must fit, and the 65038th MUST fail!
+    (fill-ints rx 10000 0 (fx- cap 499))
+    (assert-send-full "gd-cap-exact-with-act224" rx 999999)
+    (send rel 'go)
+    (let ((rep (await-msg "gd-rem" 15000)))
+      (assert-ok "gd-rem-exact" (and (pairp rep) (eq (car rep) 'gd-rem) (fx= (nth 1 rep) cap))))))
+
+;; Test 10 (ALIEN_ACR_MAX_MBOX=65536): verify strict <= 65536 occupancy across concurrent green -> native-main
+;; (mlane) and green -> green (glane) fan-in pushes plus trapped user exit-actor at cap, and clean unfreeze after drain.
+(def- test-lane-strict-cap-65536 () -> bool (!io !actors !try)
+  (let* ((me (self))
+         (cap 65536)
+         (n-senders 4)
+         (per-sender 18000)
+         (done-sig (spawn (lambda () (await-msg "mlane-done-sig" 20000) 'bye) nil))
+         (tally (spawn (lambda () (lane-tally-actor n-senders 0 0 done-sig)) nil)))
+    (sup/trap-exit t)
+    (monitor done-sig)
+    ;; Spawn 4 concurrent green senders flooding native main past 65536 via mlane + locked fallback.
+    (spawn-lane-flooders me tally 0 n-senders per-sender)
+    ;; Wait without reading mailbox until all 4 senders finish and done-sig exits (delivering cap-exempt DOWN).
+    (assert-ok "mlane-cap65536-done-sig-dead" (poll-dead-no-recv done-sig (+ (sys-time-ns) 25000000000)))
+    (spin-until (+ (sys-time-ns) 20000000))
+    ;; At cap 65536, trapped user exit-actor MUST raise mailbox capacity exceeded (never +1 over cap).
+    (assert-exit-full "mlane-cap65536-exit-bounded" me 'shutdown)
+    ;; Drain all queued messages and verify exact occupancy <= 65536, zero loss, and cap-exempt DOWN received.
+    (let* ((dr (drain-data-and-down done-sig 0 nil))
+           (got (car dr))
+           (saw-dn (cdr dr)))
+      (send tally (list 'get me))
+      (let* ((tr (await-msg "mlane-tally-rep" 10000))
+             (ok-sum (nth 1 tr))
+             (full-sum (nth 2 tr)))
+        (assert-ok "mlane-cap65536-strict-le" (fx<= got cap))
+        (assert-ok "mlane-cap65536-exact-eq" (fx= got ok-sum))
+        (assert-ok "mlane-cap65536-filled-cap" (fx= got cap))
+        (assert-ok "mlane-cap65536-saw-full" (fx> full-sum 0))
+        (assert-ok "mlane-cap65536-saw-down" saw-dn)))
+    ;; After draining to empty, native main's mlane must unfreeze and admit fresh messages + DOWN cleanly.
+    (let ((probe (spawn (lambda () (send me 999001) 'bye) nil)))
+      (monitor probe)
+      (assert-ok "mlane-unfreeze-msg" (equal (await-msg "mlane-unfreeze-msg" 5000) 999001))
+      (let ((dn (await-msg "mlane-unfreeze-down" 5000)))
+        (assert-ok "mlane-unfreeze-down" (and (pairp dn) (eq (nth 0 dn) 'down) (equal (nth 1 dn) probe)))))
+    ;; Also verify green-actor fan-in (glane) never overshoots cap 65536 under concurrent senders + exit-actor.
+    (let* ((gdone (spawn (lambda () (await-msg "glane-gdone" 20000) 'bye) nil))
+           (grel (spawn (lambda () (await-msg "glane-grel" 20000) 'bye) nil))
+           (gtally (spawn (lambda () (lane-tally-actor n-senders 0 0 gdone)) nil))
+           (rx (spawn (lambda ()
+                        (sup/trap-exit t)
+                        (monitor gdone)
+                        (send me (list 'rx-ready (self)))
+                        ;; Do not read mailbox until me releases grel after verifying full-mailbox exit-actor.
+                        (assert-ok "glane-rx-rel" (poll-dead-no-recv grel (+ (sys-time-ns) 25000000000)))
+                        (let ((dr (drain-data-and-down gdone 0 nil)))
+                          (send me (list 'rx-drained (car dr) (cdr dr)))
+                          ;; Confirm post-drain reuse works cleanly.
+                          (assert-ok "glane-rx-post" (equal (await-msg "glane-rx-post" 5000) 777001))
+                          (send me 'rx-post-ok)))
+                      nil))
+           (rdy (await-msg "glane-rx-rdy" 5000)))
+      (assert-ok "glane-rx-ready" (and (pairp rdy) (eq (car rdy) 'rx-ready)))
+      ;; Pre-seed 200 immediates so glane arms before concurrent saturation.
+      (fill-ints rx 1000 0 200)
+      (spawn-lane-flooders rx gtally 0 n-senders per-sender)
+      (assert-ok "glane-cap65536-gdone-dead" (poll-dead-no-recv gdone (+ (sys-time-ns) 25000000000)))
+      (spin-until (+ (sys-time-ns) 20000000))
+      (assert-exit-full "glane-cap65536-exit-bounded" rx 'shutdown)
+      (send grel 'go)
+      (send gtally (list 'get me))
+      (let* ((m1 (await-msg "glane-rep1" 15000))
+             (m2 (await-msg "glane-rep2" 15000))
+             (tr (if (eq (car m1) 'tally) m1 m2))
+             (dr (if (eq (car m1) 'rx-drained) m1 m2))
+             (ok-sum (fx+ 200 (nth 1 tr)))
+             (full-sum (nth 2 tr))
+             (got (nth 1 dr))
+             (saw-dn (nth 2 dr)))
+        (assert-ok "glane-cap65536-strict-le" (fx<= got cap))
+        (assert-ok "glane-cap65536-exact-eq" (fx= got ok-sum))
+        (assert-ok "glane-cap65536-filled-cap" (fx= got cap))
+        (assert-ok "glane-cap65536-saw-full" (fx> full-sum 0))
+        (assert-ok "glane-cap65536-saw-down" saw-dn)
+        (send rx 777001)
+        (assert-ok "glane-rx-post-ok" (eq (await-msg "glane-rx-post-ok" 5000) 'rx-post-ok))))
+    (test-glane-detach-cap-65536)
+    t))
+
+;; Verify that rt_acr_mbox_guard_selftest refuses to run once any actor or scheduler exists.
+(def- assert-guard-refused ((label str)) -> bool (!actors !try)
+  (let ((r (xa-try (lambda () (__acr_rt_mbox_guard_selftest)))))
+    (assert-ok (cat label "-is-err") (and (vecp r) (eq (at r 0) 'err)))
+    (assert-ok (cat label "-live-msg") (has-sub (str (at r 1)) "no live actors"))))
+
+;; Run the test-only guard self-test before any actor exists, then verify fail-closed refusal after main and spawn.
+(def- test-guard-selftest-and-refusal () -> bool (!io !actors !try)
+  (assert-ok "guard-selftest-fresh-ok" (__acr_rt_mbox_guard_selftest))
+  ;; Creating native main alone (before any spawn) must cause the self-test hook to refuse.
+  (let ((_me (self)))
+    (assert-guard-refused "guard-refused-after-main"))
+  ;; Spawning a live green actor must also refuse, and refusal must persist after the child exits.
+  (let ((w (spawn (lambda () (await-msg "guard-ref-wait" 5000) 'bye) nil)))
+    (assert-guard-refused "guard-refused-live-green")
+    (send w 'go)
+    (wait-dead-no-recv w (+ (sys-time-ns) 5000000000))
+    (assert-guard-refused "guard-refused-after-sched"))
+  t)
+
+;; Collect the 4 exempt runtime signals (child crash EXIT/DOWN + dead-pid noproc EXIT/DOWN) in any order.
+(def- collect-prespawn-signals ((rem i64) (c pid) (dead-pid pid) (got-ce bool) (got-cd bool) (got-ne bool) (got-nd bool)) -> bool !actors
+  (if (fx<= rem 0)
+    (progn
+      (assert-ok "prespawn-sig-child-exit" got-ce)
+      (assert-ok "prespawn-sig-child-down" got-cd)
+      (assert-ok "prespawn-sig-noproc-exit" got-ne)
+      (assert-ok "prespawn-sig-noproc-down" got-nd))
+    (let ((m (await-msg "prespawn-sig-await" 5000)))
+      (cond
+        ((and (pairp m) (eq (nth 0 m) 'exit) (equal (nth 1 m) c) (eq (nth 2 m) 'error))
+         (collect-prespawn-signals (fx- rem 1) c dead-pid t got-cd got-ne got-nd))
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) c) (eq (nth 2 m) 'error))
+         (collect-prespawn-signals (fx- rem 1) c dead-pid got-ce t got-ne got-nd))
+        ((and (pairp m) (eq (nth 0 m) 'exit) (equal (nth 1 m) dead-pid) (eq (nth 2 m) 'noproc))
+         (collect-prespawn-signals (fx- rem 1) c dead-pid got-ce got-cd t got-nd))
+        ((and (pairp m) (eq (nth 0 m) 'down) (equal (nth 1 m) dead-pid) (eq (nth 2 m) 'noproc))
+         (collect-prespawn-signals (fx- rem 1) c dead-pid got-ce got-cd got-ne t))
+        (t (error (cat "t75 FAIL prespawn unexpected signal: " (format-sexp m))))))))
+
+;; Verify ALIEN_ACR_MAX_MBOX is enforced on native main BEFORE the first spawn (caps 1 and 65536),
+;; that spawning leaves only the original data drained in exact FIFO order, and that runtime EXIT/DOWN stay exempt.
+(def- test-prespawn-main-cap ((cap i64)) -> bool (!io !net !actors !try)
+  (sup/trap-exit t)
+  (let ((me (self)))
+    (fill-ints me 0 0 cap)
+    (assert-send-full "prespawn-excess-send" me 999999)
+    (assert-exit-full "prespawn-trapped-exit" me 'shutdown)
+    (assert-send-full "prespawn-excess-send-2" me 999998)
+    (let ((w (spawn (lambda () (await-msg "prespawn-wait" 15000) 'bye) nil)))
+      (assert-send-full "postspawn-excess-send" me 999997)
+      (assert-exit-full "postspawn-trapped-exit" me 'shutdown)
+      (drain-ints "prespawn-drain" 0 0 cap)
+      (assert-ok "prespawn-drain-empty" (null (recv-timeout 50)))
+      (send w 'go)
+      (wait-dead-no-recv w (+ (sys-time-ns) 5000000000)))
+    ;; Confirm runtime-generated EXIT and DOWN notices stay exempt when main is refilled to exact cap.
+    (let* ((dead-pid (make-pid 0 999999))
+           (c (spawn (lambda () (await-msg "prespawn-c-go" 5000) (error "prespawn-c-crash")) nil)))
+      (sup/link c)
+      (monitor c)
+      (fill-ints me 0 0 cap)
+      (assert-send-full "prespawn-sig-data-full" me 888888)
+      (assert-exit-full "prespawn-sig-user-exit-full" me 'shutdown)
+      (sup/link dead-pid)
+      (monitor dead-pid)
+      (send c 'go)
+      (wait-dead-no-recv c (+ (sys-time-ns) 5000000000))
+      (drain-ints "prespawn-sig-drain" 0 0 cap)
+      (collect-prespawn-signals 4 c dead-pid nil nil nil nil)
+      (assert-ok "prespawn-sig-empty" (null (recv-timeout 50)))))
+  t)
+
+;; Verify pre-spawn runtime-generated noproc EXIT and DOWN notices bypass cap 1 with zero spawns ever started.
+(def- test-prespawn-sig-exempt () -> bool (!io !net !actors !try)
+  (sup/trap-exit t)
+  (let ((me (self))
+        (dead-pid (make-pid 0 999999)))
+    (send me 42)
+    (assert-send-full "prespawn-nosched-send" me 43)
+    (assert-exit-full "prespawn-nosched-exit" me 'shutdown)
+    (sup/link dead-pid)
+    (monitor dead-pid)
+    (assert-ok "prespawn-nosched-data" (equal (await-msg "prespawn-nosched-data" 2000) 42))
+    (let ((e1 (await-msg "prespawn-nosched-noproc-exit" 2000))
+          (d1 (await-msg "prespawn-nosched-noproc-down" 2000)))
+      (assert-ok "prespawn-nosched-noproc-exit-shape"
+        (and (pairp e1) (eq (nth 0 e1) 'exit) (equal (nth 1 e1) dead-pid) (eq (nth 2 e1) 'noproc)))
+      (assert-ok "prespawn-nosched-noproc-down-shape"
+        (and (pairp d1) (eq (nth 0 d1) 'down) (equal (nth 1 d1) dead-pid) (eq (nth 2 d1) 'noproc))))
+    (assert-ok "prespawn-nosched-empty" (null (recv-timeout 50))))
+  t)
+
+;; Run one self-exec guard self-test subcase verifying all 7 non-tag-2 mode-5 remainders, modes 6/7,
+;; sig_cnt boundaries, all 48 armed-lane -2 immutability cases, threshold-crossing freeze, and live-actor refusal.
+(def- run-subcase-guard ((exe str) (gc-args (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((env-pfx (list "/usr/bin/env" "ALIEN_ACR_MAX_MBOX=65536" "T75_SKIP_LIVE_RMON=1"))
+         (cmd (append env-pfx (append (self-exec-prefix exe) (append gc-args (list "--" "guard_selftest")))))
+         (r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert-ok (cat "subcase-guard-rc=" (str rc) " out=" out " err=" err)
+      (and (fx= rc 0) (has-sub out "PASS t75_acr_mbox_lifecycle_signals")
+           (has-sub err "ACR-MBOX-GUARD-TEST PASS")))))
+
+;; Run one cold-start pre-spawn subcase via CLI args (before any read-file/env-get touches native main).
+(def- run-subcase-prespawn ((exe str) (gc-args (list str)) (cap-s str) (mode str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((env-pfx (list "/usr/bin/env" (cat "ALIEN_ACR_MAX_MBOX=" cap-s) "T75_SKIP_LIVE_RMON=1"))
+         (cli-tail (if (equal mode "prespawn_main_cap")
+                     (list "--" mode cap-s)
+                     (list "--" mode)))
+         (cmd (append env-pfx (append (self-exec-prefix exe) (append gc-args cli-tail))))
+         (r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert-ok (cat "subcase-" mode "-cap-" cap-s "-rc=" (str rc) " out=" out " err=" err)
+      (and (fx= rc 0) (has-sub out "PASS t75_acr_mbox_lifecycle_signals")))))
+
+;; Run 2-CPU-pinned 8-worker contention race stress pinning the rt_acr_mlane_push CAS-retry frozen check.
+;; Emits [SKIP] only when taskset is unavailable on the host.
+(def- run-subcase-race ((exe str) (gc-args (list str))) -> bool (!io !fs-ro !exec !try)
+  (let ((ts-bin (cond
+                  ((not (null (sys-stat "/usr/bin/taskset"))) "/usr/bin/taskset")
+                  ((not (null (sys-stat "/bin/taskset"))) "/bin/taskset")
+                  (t ""))))
+    (if (fx= (len ts-bin) 0)
+      (progn
+        (print "[SKIP] t75 lane_race_65536: taskset unavailable")
+        t)
+      (let* ((pfx (self-exec-prefix exe))
+             (is-qemu (fx> (len pfx) 1))
+             (cpus (pick-two-allowed-cpus))
+             (rounds-s (if is-qemu "10" "100"))
+             (cmd (append (list ts-bin "-c" cpus "/usr/bin/env"
+                                "ALIEN_ACR_MAX_MBOX=65536" "ALIEN_ACR_WORKERS=8"
+                                "T75_PHASE=lane_race_65536" "T75_SKIP_LIVE_RMON=1"
+                                (cat "T75_RACE_ROUNDS=" rounds-s))
+                          (append pfx gc-args)))
+             (r (sys-exec cmd ""))
+             (rc (at r 0))
+             (out (at r 1))
+             (err (at r 2)))
+        (assert-ok (cat "subcase-race-rc=" (str rc) " out=" out " err=" err)
+          (and (fx= rc 0) (has-sub out "PASS t75_acr_mbox_lifecycle_signals")))))))
+
+;; Run one self-exec TC-detach subcase verifying act+168 == 0 permits clean TC detach (ACR-WAKE-STAT emitted on stderr).
+(def- run-subcase-detach ((exe str) (gc-args (list str)) (phase str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((env-pfx (list "/usr/bin/env" "ALIEN_ACR_MAX_MBOX=8" "ALIEN_ACR_TC_CACHE=0"
+                        "ALIEN_ACR_WAKE_STATS=1" (cat "T75_PHASE=" phase) "T75_SKIP_LIVE_RMON=1"))
+         (cmd (append env-pfx (append (self-exec-prefix exe) gc-args)))
+         (r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert-ok (cat "subcase-detach-" phase "-rc=" (str rc) " out=" out " err=" err)
+      (and (fx= rc 0) (has-sub out "PASS t75_acr_mbox_lifecycle_signals") (has-sub err "ACR-WAKE-STAT")))))
+
+;; Run one self-exec sub-case with explicit ALIEN_ACR_MAX_MBOX, optional workers override, ALIEN_NODE_COOKIE, and --gc-size.
+(def- run-subcase ((exe str) (gc-args (list str)) (cap-s str) (live-rmon bool) (phase str) (w-override str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((base-env (list "/usr/bin/env" (cat "ALIEN_ACR_MAX_MBOX=" cap-s) (cat "T75_PHASE=" phase)))
+         (env1 (if (fx> (len w-override) 0)
+                 (append base-env (list (cat "ALIEN_ACR_WORKERS=" w-override)))
+                 base-env))
+         (env-pfx (if live-rmon
+                    (append env1 (list "ALIEN_NODE_COOKIE=acr_t75_gh7_cookie_0123456789abcdef"))
+                    (append env1 (list "T75_SKIP_LIVE_RMON=1"))))
+         (cmd (append env-pfx (append (self-exec-prefix exe) gc-args)))
+         (r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert-ok (cat "subcase-cap-" cap-s "-phase-" phase "-rc=" (str rc) " out=" out " err=" err)
+      (and (fx= rc 0) (has-sub out "PASS t75_acr_mbox_lifecycle_signals")))))
+
+;; Ensure ACR scheduler (and ALIEN_ACR_MAX_MBOX env parse) is initialized before testing native main directly.
+(def- ensure-sched-init () -> bool !actors
+  (let ((a (spawn (lambda () 'init) nil)))
+    (monitor a)
+    (await-msg "init-sched" 5000)
+    t))
+
+;; Entry point: dispatches child node2 helper, self-wraps when ALIEN_ACR_MAX_MBOX is unset, or runs all phases.
+(def xa-cli-main () (!io !fs-ro !net !exec !actors !try)
+  (let* ((args (cli-args))
+         (argv (sys-argv))
+         (exe (car argv))
+         (gc-args (extract-gc-size-args (cdr argv))))
+    (cond
+      ((and (pairp args) (equal (car args) "node2"))
+       (run-node2 (parse-dec-loop (nth 1 args) 0 (len (nth 1 args)) 0)))
+      ((and (pairp args) (equal (car args) "guard_selftest"))
+       (test-guard-selftest-and-refusal)
+       (print "PASS t75_acr_mbox_lifecycle_signals: cap=65536 phase=guard_selftest")
+       0)
+      ((and (pairp args) (equal (car args) "prespawn_main_cap"))
+       (let ((cap (parse-dec-loop (nth 1 args) 0 (len (nth 1 args)) 0)))
+         (test-prespawn-main-cap cap)
+         (print (cat "PASS t75_acr_mbox_lifecycle_signals: cap=" (str cap) " phase=prespawn_main_cap"))
+         0))
+      ((and (pairp args) (equal (car args) "prespawn_sig_exempt"))
+       (test-prespawn-sig-exempt)
+       (print "PASS t75_acr_mbox_lifecycle_signals: cap=1 phase=prespawn_sig_exempt")
+       0)
+      ((fx= (len (env-get "ALIEN_ACR_MAX_MBOX")) 0)
+       (run-subcase exe gc-args "8" t "all" "")
+       (run-subcase exe gc-args "1" nil "all" "")
+       (run-subcase-prespawn exe gc-args "1" "prespawn_main_cap")
+       (run-subcase-prespawn exe gc-args "65536" "prespawn_main_cap")
+       (run-subcase-prespawn exe gc-args "1" "prespawn_sig_exempt")
+       (run-subcase exe gc-args "1" nil "direct_slot" "1")
+       (run-subcase exe gc-args "2" nil "direct_slot_data" "1")
+       (run-subcase exe gc-args "65536" nil "mlane_sig" "")
+       (run-subcase exe gc-args "65536" nil "lane_cap_65536" "")
+       (run-subcase-race exe gc-args)
+       (run-subcase-guard exe gc-args)
+       (run-subcase-detach exe gc-args "sig_detach_first")
+       (run-subcase-detach exe gc-args "sig_detach_rem")
+       (print "PASS t75_acr_mbox_lifecycle_signals: cap8_live_rmon=ok cap1=ok prespawn=ok direct_slot=ok cap65536_mlane=ok race=ok guard=ok")
+       0)
+      (t
+       (let* ((cap (env-i64 "ALIEN_ACR_MAX_MBOX" 8))
+              (phase-raw (env-get "T75_PHASE"))
+              (phase (if (fx= (len phase-raw) 0) "all" phase-raw))
+              (skip-live (fx> (len (env-get "T75_SKIP_LIVE_RMON")) 0)))
+         (cond
+           ((equal phase "guard_selftest")
+            (test-guard-selftest-and-refusal)
+            (print (cat "PASS t75_acr_mbox_lifecycle_signals: cap=" (str cap) " phase=" phase))
+            0)
+           ((equal phase "prespawn_main_cap")
+            (test-prespawn-main-cap cap)
+            (print (cat "PASS t75_acr_mbox_lifecycle_signals: cap=" (str cap) " phase=" phase))
+            0)
+           ((equal phase "prespawn_sig_exempt")
+            (test-prespawn-sig-exempt)
+            (print (cat "PASS t75_acr_mbox_lifecycle_signals: cap=" (str cap) " phase=" phase))
+            0)
+           (t
+            (ensure-sched-init)
+            (if (or (equal phase "all") (equal phase "exit"))
+              (progn
+                (test-trapped-exit-under-cap cap)
+                (test-exit-signal-bounded cap))
+              t)
+            (if (or (equal phase "all") (equal phase "local_down"))
+              (test-local-down-under-cap cap)
+              t)
+            ;; Run packed tag-2 local_down / mixed-batch pins BEFORE node-listen sets rt_node_id != 0!
+            (if (equal phase "all")
+              (test-recv-and-mixed-batch-pins cap)
+              t)
+            (if (or (equal phase "all") (equal phase "rmon_down"))
+              (progn
+                (test-rmon-unconnected-under-cap cap)
+                (if (not skip-live) (test-rmon-live-under-cap cap exe gc-args) t))
+              t)
+            (if (equal phase "rmon_live")
+              (test-rmon-live-under-cap cap exe gc-args)
+              t)
+            (if (equal phase "mlane_sig")
+              (test-mlane-spill-after-sig-page)
+              t)
+            (if (equal phase "lane_cap_65536")
+              (test-lane-strict-cap-65536)
+              t)
+            (if (equal phase "lane_race_65536")
+              (test-lane-race-65536)
+              t)
+            (if (equal phase "direct_slot")
+              (test-direct-slot-down-cap1)
+              t)
+            (if (equal phase "direct_slot_data")
+              (test-direct-slot-data-cap2)
+              t)
+            (if (equal phase "sig_detach_first")
+              (test-sig-page-zero-act168 nil)
+              t)
+            (if (equal phase "sig_detach_rem")
+              (test-sig-page-zero-act168 t)
+              t)
+            (if (equal phase "all")
+              (progn
+                (test-parked-wakeups)
+                (test-concurrent-gc-and-reap cap))
+              t)
+            (print (cat "PASS t75_acr_mbox_lifecycle_signals: cap=" (str cap) " phase=" phase))
+            0)))))))

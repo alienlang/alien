@@ -563,16 +563,90 @@ end DekkerRunnext
     ========================================================================= -/
 namespace DirectSlot
 
-/-- Mailbox payload: either an immediate word (fixnum/boolean/local-down sentinel)
-    or a heap/wire message requiring GC/wire handling. -/
+/-- Mailbox payload: either an ordinary immediate word (fixnum/boolean/symbol, tag != 2),
+    a packed immediate lifecycle signal (`local_down`, tag 2), an ordinary
+    wire/heap message (including cap-bounded user `exit-signal`), or a wire-encoded
+    runtime lifecycle signal (linked trapped `EXIT`, remote `DOWN`, dead-pid `noproc`,
+    `node_id != 0` local `DOWN`, `msg+16` bit 56). -/
 inductive Msg where
   | immediate (tag : Nat)
+  | signalImm (tag : Nat)
   | heapPtr (addr : Nat)
+  | signalWire (addr : Nat)
   deriving DecidableEq, Repr
 
 def Msg.isImmediate : Msg → Bool
   | .immediate _ => true
+  | .signalImm _ => true
   | .heapPtr _ => false
+  | .signalWire _ => false
+
+def Msg.isSignal : Msg → Bool
+  | .immediate _ => false
+  | .signalImm _ => true
+  | .heapPtr _ => false
+  | .signalWire _ => true
+
+/-- Runtime tag/flag encoding invariant enforced by `rt_acr_send` and `rt_acr_deliver_msg`:
+    ordinary immediate words carry low 3-bit tags in `{0, 3, 6, 7}` (never `2`),
+    packed `local_down` immediate signals carry tag `2`, and signal wire nodes set bit 56. -/
+def Msg.validRuntimeEncoding : Msg → Bool
+  | .immediate tag => decide (tag % 8 ≠ 2)
+  | .signalImm tag => decide (tag % 8 = 2)
+  | .heapPtr _ => true
+  | .signalWire _ => true
+
+/-- Receiver-side classification in `rt_acr_recv` and `rt_acr_recv_mbox_impl`:
+    immediate words (`directSlot`, `act+200`, shared immediate pages) are classified by tag `2`;
+    wire nodes are classified by `msg+16` bit 56. -/
+def Msg.recvIsSignal : Msg → Bool
+  | .immediate tag => decide (tag % 8 = 2)
+  | .signalImm tag => decide (tag % 8 = 2)
+  | .heapPtr _ => false
+  | .signalWire _ => true
+
+/-- Fail-closed delivery mode-5 guard in `rt_acr_deliver_msg`:
+    whenever `is_sig != 0` (`(mode / 4) % 2 != 0`) and `imm != 0` (`mode % 4 != 0`),
+    only mode 5 (`imm = 1`) with a tag-2 `local_down` word is admitted. -/
+def deliverModeValid (mode wordTag : Nat) : Bool :=
+  if (mode / 4) % 2 ≠ 0 ∧ mode % 4 ≠ 0 then
+    decide (mode % 4 = 1 ∧ wordTag % 8 = 2)
+  else true
+
+/-- Count of ordinary (cap-bounded) application data messages in a list. -/
+def dataCount (xs : List Msg) : Nat :=
+  (xs.filter (fun m => !m.isSignal)).length
+
+/-- Count of cap-exempt lifecycle signal messages (`EXIT`/`DOWN`) in a list. -/
+def sigCount (xs : List Msg) : Nat :=
+  (xs.filter Msg.isSignal).length
+
+private theorem dataCount_cons (m : Msg) (xs : List Msg) :
+    dataCount (m :: xs) = (if m.isSignal then 0 else 1) + dataCount xs := by
+  cases hm : m.isSignal <;> simp [dataCount, hm] <;> omega
+
+private theorem dataCount_append (xs ys : List Msg) :
+    dataCount (xs ++ ys) = dataCount xs + dataCount ys := by
+  simp [dataCount, List.filter_append]
+
+private theorem sigCount_append (xs ys : List Msg) :
+    sigCount (xs ++ ys) = sigCount xs + sigCount ys := by
+  simp [sigCount, List.filter_append]
+
+private theorem dataCount_singleton (m : Msg) :
+    dataCount [m] = if m.isSignal then 0 else 1 := by
+  cases m <;> rfl
+
+private theorem sigCount_singleton (m : Msg) :
+    sigCount [m] = if m.isSignal then 1 else 0 := by
+  cases m <;> rfl
+
+private theorem length_eq_data_plus_sig (xs : List Msg) :
+    xs.length = dataCount xs + sigCount xs := by
+  induction xs with
+  | nil => rfl
+  | cons m rest ih =>
+    cases hm : m.isSignal <;> simp [dataCount, sigCount, hm] at ih ⊢ <;> omega
 
 /-- Actor mailbox state matching `rt_acr_deliver_msg` and `rt_acr_recv`. -/
 structure State where
@@ -589,24 +663,29 @@ def toList (s : State) : List Msg :=
    | some m => [m]
    | none => []) ++ s.queue
 
-/-- Lazy `MAX_MBOX` occupancy check from `src/xa_acr_runtime.aln:2327-2336`:
-    only loads `btc+122960` when `tot + 1 >= cap`. -/
+/-- Lazy `MAX_MBOX` occupancy check from `src/xa_acr_runtime_sched.aln`:
+    counts only ordinary data messages (`act+168 & 0xFFFFFFFF`), and only loads
+    `btc+122960` when `tot + 1 >= cap`, ignoring tag-2 `local_down` signals. -/
 def runtimeHasRoom (s : State) : Bool :=
-  let tot := s.queue.length
+  let tot := dataCount s.queue
   if tot + 1 < s.cap then true
   else
-    let dlen := if s.directSlot.isSome then 1 else 0
+    let dlen := match s.directSlot with
+      | some m => if m.isSignal then 0 else 1
+      | none => 0
     decide (tot + dlen < s.cap)
 
-/-- Exact equivalence between the lazy runtime check and `(toList s).length < s.cap`. -/
+/-- Exact equivalence between the lazy runtime check and `dataCount (toList s) < s.cap`. -/
 theorem runtimeHasRoom_iff_exact (s : State) :
-    runtimeHasRoom s = true ↔ (toList s).length < s.cap := by
+    runtimeHasRoom s = true ↔ dataCount (toList s) < s.cap := by
   cases hd : s.directSlot with
   | none =>
     simp [runtimeHasRoom, toList, hd]
     omega
   | some m =>
-    simp [runtimeHasRoom, toList, hd]
+    cases hs : m.isSignal <;>
+      simp [runtimeHasRoom, toList, hd, dataCount_cons, hs] <;>
+      omega
 
 /-- Labeled mailbox transitions for enqueue, dequeue, and actor scheduling flags. -/
 inductive Label where
@@ -616,24 +695,28 @@ inductive Label where
   deriving DecidableEq, Repr
 
 inductive Step : State → Label → State → Prop where
-  /-- Direct immediate fast path into `TC+122960` (`rt_acr_deliver_msg:2352-2381`). -/
+  /-- Direct immediate fast path into `TC+122960` (`rt_acr_deliver_msg`):
+      ordinary immediates require `runtimeHasRoom s = true`; lifecycle immediate
+      signals (`m.isSignal = true`) are cap-exempt. -/
   | deliverDirect (s : State) (m : Msg)
       (himm : m.isImmediate = true)
       (hdir : s.directSlot = none)
       (hq : s.queue = [])
       (htc : s.tcAttached = true)
       (hpk : s.parkedUntimed = true)
-      (hroom : runtimeHasRoom s = true) :
+      (hroom : m.isSignal = true ∨ runtimeHasRoom s = true) :
       Step s (.enq m) { s with directSlot := some m, parkedUntimed := false }
-  /-- Normal queue push into `act+200` / `act+72` (`rt_acr_deliver_msg:2382+`). -/
+  /-- Normal queue push into `act+200` / `act+72` (`rt_acr_deliver_msg`):
+      ordinary data requires `runtimeHasRoom s = true`; lifecycle signals
+      (`m.isSignal = true`) bypass `ALIEN_ACR_MAX_MBOX`. -/
   | deliverQueue (s : State) (m : Msg)
-      (hroom : runtimeHasRoom s = true) :
+      (hroom : m.isSignal = true ∨ runtimeHasRoom s = true) :
       Step s (.enq m) { s with queue := s.queue ++ [m], parkedUntimed := false }
-  /-- Lock-free dequeue of `TC+122960` before checking `queue` (`rt_acr_recv:5047-5053`). -/
+  /-- Lock-free dequeue of `TC+122960` before checking `queue` (`rt_acr_recv`). -/
   | recvDirect (s : State) (m : Msg)
       (hdir : s.directSlot = some m) :
       Step s (.deq m) { s with directSlot := none }
-  /-- Queue dequeue when `TC+122960` is empty (`rt_acr_recv:5064+`). -/
+  /-- Queue dequeue when `TC+122960` is empty (`rt_acr_recv`). -/
   | recvQueue (s : State) (m : Msg) (rest : List Msg)
       (hdir : s.directSlot = none)
       (hq : s.queue = m :: rest) :
@@ -656,45 +739,53 @@ inductive Reachable (cap : Nat) : State → Prop where
 structure Inv (cap : Nat) (s : State) : Prop where
   capEq : s.cap = cap
   gcSafe : ∀ m, s.directSlot = some m → m.isImmediate = true
-  bounded : (toList s).length ≤ cap
+  bounded : dataCount (toList s) ≤ cap
 
 theorem init_inv {cap : Nat} {s : State} (h : Init cap s) : Inv cap s := by
   obtain ⟨hd, hq, hc⟩ := h
   refine ⟨hc, ?_, ?_⟩
   · intro m hm; rw [hd] at hm; cases hm
-  · simp [toList, hd, hq]
+  · simp [toList, hd, hq, dataCount]
 
 theorem step_inv {cap : Nat} {s s' : State} {l : Label} (hi : Inv cap s) (hst : Step s l s') :
     Inv cap s' := by
   have hcap := hi.capEq
+  have hb := hi.bounded
   cases hst with
   | deliverDirect m himm hdir hq htc hpk hroom =>
-    have hlt : (toList s).length < s.cap := (runtimeHasRoom_iff_exact s).mp hroom
     refine ⟨hcap, ?_, ?_⟩
     · intro m' hm'; injection hm' with heq; subst heq; exact himm
-    · simp [toList, hdir, hq] at hlt ⊢
-      omega
+    · rcases hroom with hsig | hr
+      · simp [toList, hq, hsig, dataCount]
+      · have hlt : dataCount (toList s) < s.cap := (runtimeHasRoom_iff_exact s).mp hr
+        cases hs : m.isSignal <;>
+          simp [toList, hdir, hq, hs, dataCount] at hlt ⊢ <;>
+          omega
   | deliverQueue m hroom =>
-    have hlt : (toList s).length < s.cap := (runtimeHasRoom_iff_exact s).mp hroom
     refine ⟨hcap, hi.gcSafe, ?_⟩
-    cases hd : s.directSlot with
-    | none =>
-      simp [toList, hd] at hlt ⊢
-      omega
-    | some d =>
-      simp [toList, hd] at hlt ⊢
-      omega
+    have hq : dataCount (toList { s with queue := s.queue ++ [m], parkedUntimed := false }) =
+        dataCount (toList s) + if m.isSignal then 0 else 1 := by
+      cases hd : s.directSlot with
+      | none =>
+        simp [toList, hd, dataCount_append, dataCount_singleton]
+      | some d =>
+        have h0 : dataCount [] = 0 := rfl
+        simp [toList, hd, dataCount_cons, dataCount_append, h0]
+        omega
+    rw [hq]
+    rcases hroom with hsig | hr
+    · simp [hsig]; exact hb
+    · have hlt : dataCount (toList s) < s.cap := (runtimeHasRoom_iff_exact s).mp hr
+      cases hs : m.isSignal <;> simp <;> omega
   | recvDirect m hdir =>
     refine ⟨hcap, ?_, ?_⟩
     · intro m' hm'; cases hm'
-    · have hb := hi.bounded
-      simp [toList, hdir] at hb ⊢
+    · simp [toList, hdir, dataCount_cons] at hb ⊢
       omega
   | recvQueue m rest hdir hq =>
     refine ⟨hcap, ?_, ?_⟩
     · intro m' hm'; rw [hdir] at hm'; cases hm'
-    · have hb := hi.bounded
-      simp [toList, hdir, hq] at hb ⊢
+    · simp [toList, hdir, hq, dataCount_cons] at hb ⊢
       omega
   | parkUntimed hdir hq =>
     exact ⟨hcap, hi.gcSafe, hi.bounded⟩
@@ -769,11 +860,80 @@ theorem direct_slot_gc_safe {cap : Nat} {s : State} (hr : Reachable cap s)
     {m : Msg} (hm : s.directSlot = some m) : m.isImmediate = true :=
   (reachable_inv hr).gcSafe m hm
 
-/-- Pillar 2 Theorem 3: accounting for an occupied `directSlot` maintains the
-    exact `(toList s).length <= cap` bound across all transitions (never `cap + 1`). -/
+/-- Pillar 2 Theorem 3: accounting for an occupied data `directSlot` maintains the
+    exact `dataCount (toList s) <= cap` bound across all transitions (never `cap + 1`),
+    even when arbitrarily many cap-exempt lifecycle signals are queued alongside data. -/
 theorem direct_slot_exact_mbox_bound {cap : Nat} {s : State} (hr : Reachable cap s) :
-    (toList s).length ≤ cap :=
+    dataCount (toList s) ≤ cap :=
   (reachable_inv hr).bounded
+
+/-- Pillar 2 Theorem 4 (GH #7, abstract transition model): in this queue model
+    (below the runtime `2^31 - 1` `sig_cnt` ceiling and excluding host OOM),
+    runtime lifecycle signals (`EXIT`/`DOWN`) are admitted even when the ordinary
+    data mailbox is 100% saturated at `cap`; enqueue wakes any parked receiver,
+    preserves `dataCount <= cap`, and increments `sigCount` by 1. -/
+theorem direct_slot_signal_never_dropped_at_cap {cap : Nat} {s : State}
+    (hr : Reachable cap s) (m : Msg) (hsig : m.isSignal = true) :
+    ∃ s', Step s (.enq m) s' ∧
+      s'.parkedUntimed = false ∧
+      dataCount (toList s') = dataCount (toList s) ∧
+      dataCount (toList s') ≤ cap ∧
+      sigCount (toList s') = sigCount (toList s) + 1 := by
+  let s' : State := { s with queue := s.queue ++ [m], parkedUntimed := false }
+  have hst : Step s (.enq m) s' := Step.deliverQueue s m (Or.inl hsig)
+  have hfifo := direct_slot_fifo_equivalence hst
+  have hb := (reachable_inv hr).bounded
+  refine ⟨s', hst, rfl, ?_, ?_, ?_⟩
+  · rw [hfifo, dataCount_append, dataCount_singleton, hsig]; simp
+  · rw [hfifo, dataCount_append, dataCount_singleton, hsig]; simpa using hb
+  · rw [hfifo, sigCount_append, sigCount_singleton, hsig]; simp
+
+/-- Pillar 2 Theorem 5 (GH #7): when ordinary data occupancy reaches `cap`,
+    `runtimeHasRoom s = false` so no ordinary data message (`isSignal = false`)
+    can enter via `deliverDirect` or `deliverQueue`. -/
+theorem direct_slot_data_rejected_at_cap {s : State} (hfull : dataCount (toList s) ≥ s.cap) :
+    runtimeHasRoom s = false := by
+  cases hr : runtimeHasRoom s with
+  | false => rfl
+  | true =>
+    have hlt := (runtimeHasRoom_iff_exact s).mp hr
+    omega
+
+/-- Pillar 2 Theorem 6 (GH #7): total mailbox occupancy is the exact sum of ordinary
+    data count and lifecycle signal count, so empty iff both counts are zero
+    (justifying the single-word `act+168 == 0` empty check). -/
+theorem direct_slot_packed_len_conservation (s : State) :
+    (toList s).length = dataCount (toList s) + sigCount (toList s) ∧
+    (toList s = [] ↔ dataCount (toList s) = 0 ∧ sigCount (toList s) = 0) := by
+  have hlen := length_eq_data_plus_sig (toList s)
+  refine ⟨hlen, ?_⟩
+  constructor
+  · intro heq; simp [heq, dataCount, sigCount]
+  · intro ⟨hd, hs⟩
+    have h0 : (toList s).length = 0 := by omega
+    exact List.eq_nil_of_length_eq_zero h0
+
+/-- Pillar 2 Theorem 7 (GH #7, tag-2 / bit-56 recv classification and mode-5 guard):
+    every message with a valid runtime encoding is classified identically by the
+    receiver (`recvIsSignal`) and delivery (`isSignal`), and `deliverModeValid` admits
+    an immediate signal iff `mode % 4 = 1` (mode 5) and `wordTag % 8 = 2`. -/
+theorem direct_slot_recv_classify_and_mode5_sound :
+    (∀ m : Msg, m.validRuntimeEncoding = true → m.recvIsSignal = m.isSignal) ∧
+    (∀ mode wordTag : Nat, (mode / 4) % 2 ≠ 0 → mode % 4 ≠ 0 →
+      (deliverModeValid mode wordTag = true ↔ mode % 4 = 1 ∧ wordTag % 8 = 2)) := by
+  constructor
+  · intro m hv
+    cases m with
+    | immediate tag =>
+      simp only [Msg.validRuntimeEncoding, decide_eq_true_eq] at hv
+      simp [Msg.recvIsSignal, Msg.isSignal, hv]
+    | signalImm tag =>
+      simp only [Msg.validRuntimeEncoding, decide_eq_true_eq] at hv
+      simp [Msg.recvIsSignal, Msg.isSignal, hv]
+    | heapPtr _ => rfl
+    | signalWire _ => rfl
+  · intro mode wordTag hsig himm
+    simp [deliverModeValid, hsig, himm]
 
 end DirectSlot
 
@@ -2168,6 +2328,10 @@ end ReactorUring
 #print axioms DirectSlot.direct_slot_trace_fifo
 #print axioms DirectSlot.direct_slot_gc_safe
 #print axioms DirectSlot.direct_slot_exact_mbox_bound
+#print axioms DirectSlot.direct_slot_signal_never_dropped_at_cap
+#print axioms DirectSlot.direct_slot_data_rejected_at_cap
+#print axioms DirectSlot.direct_slot_packed_len_conservation
+#print axioms DirectSlot.direct_slot_recv_classify_and_mode5_sound
 #print axioms KillAndDestCache.kill_reachable_inv
 #print axioms KillAndDestCache.kill_under_mlk_no_lost_kill
 #print axioms KillAndDestCache.kill_both_interleavings_reachable

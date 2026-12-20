@@ -604,6 +604,9 @@
                      (u4 (run-acr-matrix-cell (car u1) name "O2 uring" bin-o2 4 nil verbose (cdr u1)))
                      (ur (run-acr-matrix-cell (car u4) name "O2 uring retire" bin-o2 4 nil verbose (cdr u4))))
                 (car (run-acr-matrix-cell (car ur) name "O2 uring" bin-o2 8 nil verbose (cdr ur)))))
+             ;; t75: cap-exempt lifecycle signal delivery (trapped EXIT, local DOWN, remote DOWN) under ALIEN_ACR_MAX_MBOX.
+             ((equal name "t75_acr_mbox_lifecycle_signals")
+              (car (run-acr-matrix-cell (car r) name "O2 GC64K" bin-o2 4 nil verbose (cdr r))))
              (t (car r))))
          (record-fail t1 (cat "compile " name " [" tier2 "]")
            (cat "rc=" (str (at c2 0)) " " (short-diag (at c2 1) (at c2 2)))))))))
@@ -1029,6 +1032,7 @@
                                  "t72_acr_chaselev_steal_stress"
                                  "t73_acr_scale_500k_256w"
                                  "t74_acr_uring_rtt_slab_hyst"
+                                 "t75_acr_mbox_lifecycle_signals"
                                  "t_w11c_uring_p3_udp_sendzc"
                                  "t19_acr_bugs_regress"
                                  "t_bug_m4_acr_concurrency"
