@@ -7,46 +7,38 @@ const RELAXED_PROBE = new Uint8Array([0,97,115,109,1,0,0,0,1,8,1,96,3,123,123,12
 
 let boundMediaWasm = null;
 export const setReaderAiMediaWasm = (mw) => { boundMediaWasm = mw || null; };
-
 const needWasm = (mw, fn) => {
   const w = mw || boundMediaWasm;
   if (!w?.e || typeof w.e[fn] !== "function") throw new Error(`ERR_NOSYS: ${fn} requires alien_browser_media.wasm`);
   return w;
 };
+const toU8 = (b) => (b instanceof Uint8Array ? b : new Uint8Array(b));
 
 export const detectAmpkWasmTier = () =>
   typeof WebAssembly !== "object" || typeof WebAssembly.validate !== "function" ? "none"
-    : WebAssembly.validate(RELAXED_PROBE) ? "relaxed"
-    : WebAssembly.validate(SIMD_PROBE) ? "simd128" : "none";
+    : WebAssembly.validate(RELAXED_PROBE) ? "relaxed" : WebAssembly.validate(SIMD_PROBE) ? "simd128" : "none";
 
 export function defaultAmpkCeilingBytes(nav) {
-  const n = nav !== undefined ? nav : (typeof navigator !== "undefined" ? navigator : null);
-  const dm = typeof n?.deviceMemory === "number" ? n.deviceMemory : NaN;
-  return Number.isFinite(dm) && dm > 0 ? Math.min(Math.floor((dm / 2) * GIB), 4 * GIB) : GIB;
+  const dm = (nav !== undefined ? nav : (typeof navigator !== "undefined" ? navigator : null))?.deviceMemory;
+  return typeof dm === "number" && Number.isFinite(dm) && dm > 0 ? Math.min(Math.floor((dm / 2) * GIB), 4 * GIB) : GIB;
 }
-
 const withTierMeta = (res) => ({ ...res, wasmTier: detectAmpkWasmTier(), ceilingBytes: defaultAmpkCeilingBytes() });
 
 export function parseWasmInitialMemoryBytes(bytes, mw = null) {
-  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  const w = needWasm(mw, "browser_media_wasm_init_mem_bytes");
-  const rc = w.withStrings([u], ([p, len]) => Number(w.e.browser_media_wasm_init_mem_bytes(p.v, len)));
+  const rc = needWasm(mw, "browser_media_wasm_init_mem_bytes").callStrRc("browser_media_wasm_init_mem_bytes", [toU8(bytes)]);
   if (rc < 0) throw new Error("ERR_FORMAT: invalid wasm v1 memory section");
   return rc;
 }
 
 export function inspectAmpkPrefix(bytes, mw = null) {
-  const u = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  const w = needWasm(mw, "browser_media_inspect_ampk_json");
-  const res = w.withStrings([u], (b) => w.callJson("browser_media_inspect_ampk_json", b));
+  const res = needWasm(mw, "browser_media_inspect_ampk_json").callStrJson("browser_media_inspect_ampk_json", [toU8(bytes)]);
   return res?.ok ? withTierMeta(res) : (res || { ok: false, error: "ERR_FORMAT: invalid AMPK prefix" });
 }
 
 export function summarizeReaderText(rawText, { maxBullets = 3, title = "", wasm = null } = {}) {
   const w = needWasm(wasm, "browser_media_summarize_reader_json");
   const k = Number.isFinite(maxBullets) ? Math.floor(maxBullets) : 3;
-  const res = w.withStrings([String(rawText || "").slice(0, 131072), String(title || "").slice(0, 4096)], (r, t) =>
-    w.callJson("browser_media_summarize_reader_json", [...r, ...t, BigInt(k)]));
+  const res = w.callStrJson("browser_media_summarize_reader_json", [String(rawText || "").slice(0, 131072), String(title || "").slice(0, 4096)], [BigInt(k)]);
   if (!res?.ok) throw new Error("ERR_IO: reader summary failed");
   return withTierMeta(res);
 }

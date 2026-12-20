@@ -35,35 +35,18 @@ function colorBounds(buf, w, h, r, g, b) {
 }
 
 async function runProxyAndShellGuards() {
-  const s1 = scripted(["raw", "jina"]), shown1 = [];
-  const p1 = demo.raceProxyAttempts(s1.attempts, s1.start, (i) => shown1.push(i.via), null);
-  s1.ctl.raw.partial("<p>raw"); s1.ctl.jina.partial("reader"); s1.ctl.jina.ok({ html: "r", via: "jina" });
-  await tick(); s1.ctl.raw.ok({ html: "<p>raw</p>", via: "raw" });
-  const r1 = await p1;
-
-  const s2 = scripted(["raw", "jina"]);
+  const [s1, s2, s3, s4, s5a, s5b] = [scripted(["raw", "jina"]), scripted(["raw", "jina"]), scripted(["raw", "jina"]), scripted(["raw", "jina"]), scripted(["raw", "jina"]), scripted(["raw", "jina"])];
+  const shown1 = [], p1 = demo.raceProxyAttempts(s1.attempts, s1.start, (i) => shown1.push(i.via), null);
+  s1.ctl.raw.partial("<p>raw"); s1.ctl.jina.partial("reader"); s1.ctl.jina.ok({ html: "r", via: "jina" }); await tick(); s1.ctl.raw.ok({ html: "<p>raw</p>", via: "raw" }); const r1 = await p1;
   const p2 = demo.raceProxyAttempts(s2.attempts, s2.start, () => {}, null);
-  s2.ctl.raw.partial("<p>p"); s2.ctl.jina.ok({ html: "r", via: "jina" }); await tick(); s2.ctl.raw.fail(new Error("stream reset"));
-  const r2 = await p2;
-
-  const s3 = scripted(["raw", "jina"]), shown3 = [];
-  const p3 = demo.raceProxyAttempts(s3.attempts, s3.start, (i) => shown3.push(i.via), null);
-  s3.ctl.raw.partial("<p>p"); s3.ctl.raw.fail(new Error("stream reset")); await tick();
-  s3.ctl.jina.partial("rp"); s3.ctl.jina.ok({ html: "r", via: "jina" });
-  const r3 = await p3;
-
-  const s4 = scripted(["raw", "jina"]);
+  s2.ctl.raw.partial("<p>p"); s2.ctl.jina.ok({ html: "r", via: "jina" }); await tick(); s2.ctl.raw.fail(new Error("stream reset")); const r2 = await p2;
+  const shown3 = [], p3 = demo.raceProxyAttempts(s3.attempts, s3.start, (i) => shown3.push(i.via), null);
+  s3.ctl.raw.partial("<p>p"); s3.ctl.raw.fail(new Error("stream reset")); await tick(); s3.ctl.jina.partial("rp"); s3.ctl.jina.ok({ html: "r", via: "jina" }); const r3 = await p3;
   const p4 = demo.raceProxyAttempts(s4.attempts, s4.start, () => {}, null);
-  s4.ctl.jina.ok({ via: "jina" }); s4.ctl.raw.ok({ via: "raw" });
-  const r4 = await p4;
-
-  const s5a = scripted(["raw", "jina"]);
+  s4.ctl.jina.ok({ via: "jina" }); s4.ctl.raw.ok({ via: "raw" }); const r4 = await p4;
   const p5a = demo.raceProxyAttempts(s5a.attempts, s5a.start, () => {}, null, new Error("direct blocked"));
-  s5a.ctl.raw.fail(new Error("raw 429")); s5a.ctl.jina.fail(new Error("reader timeout"));
-  const r5a = await tryAsync(() => p5a);
-  const s5b = scripted(["raw", "jina"]), ac = new AbortController();
-  const p5b = demo.raceProxyAttempts(s5b.attempts, s5b.start, () => {}, ac.signal); ac.abort();
-  const r5b = await tryAsync(() => p5b);
+  s5a.ctl.raw.fail(new Error("raw 429")); s5a.ctl.jina.fail(new Error("reader timeout")); const r5a = await tryAsync(() => p5a);
+  const ac = new AbortController(), p5b = demo.raceProxyAttempts(s5b.attempts, s5b.start, () => {}, ac.signal); ac.abort(); const r5b = await tryAsync(() => p5b);
 
   const u8 = (n, v = 1) => new Uint8Array(n).fill(v);
   const mkResp = (chunks, { inf = false, cb = 65536 } = {}) => {
@@ -592,12 +575,14 @@ async function runWave2aMediaShellChecks(mw, wav, pmod) {
   const dtIn = { kind: "html", os: { version: "18.0", wasm_tier: "4-tier-lazy" }, imgdec_on: true, js_on: false, media_on: true, last_frame_ms: 4.5, frames: [2, 10, 4, 8, 6], meta: { boxes: 12, content_h: 480, console_logs: ["ok"] } };
   const dtEq = isDeepStrictEqual(demo.buildDevtoolsReportWithWasm(null, dtIn), demo.buildDevtoolsReportWithWasm(mw, dtIn));
   const errOk = [mw, null].every((h) => { const ep = demo.errorPageWithWasm(h, "https://example.com/<q>", "Err & <1>", "Details", "E_42"); return ep.includes("Try again") && ep.includes("&lt;q&gt;") && ep.includes("E_42") && !demo.errorPageWithWasm(h, "javascript:alert(1)", "Blocked", "No", "").includes("Try again"); });
-  const badLibOk = mw.withStrings(["{bad", "", ""], (s, i, d) => mw.callJson("browser_media_library_apply_json", [...s, ...i, ...d, 256n, 262112n])).ok === false;
-  const dtEmptyOk = mw.withStrings(["{}"], (p) => mw.callJson("browser_media_devtools_report_json", p)).ok === true;
-  const omniOk = mw.withStrings([JSON.stringify({ bookmarks: [["https://alien.test", "Alien Docs"]], history: [], tabs: [] }), "webassembly"], (st, q) => mw.callJson("browser_media_omnibox_query_json", [...st, ...q])).some((h) => h.url.includes("WebAssembly"));
-  const f32P = mw.withStrings([wav], (b) => mw.callRawBytes("browser_media_decode_audio_f32_planar", b, mw.pcm, 26460 * 4, 4 * 1024 * 1024));
-  const s16P = mw.withStrings([wav], (b) => mw.callRawBytes("browser_media_decode_audio_pcm", b, mw.pcm, 26460 * 2, 4 * 1024 * 1024));
-  const pcmF32Ok = f32P.length === 26460 * 4 && Math.abs(new Float32Array(f32P.buffer, 0, 1)[0] - new DataView(s16P.buffer).getInt16(0, true) / 32768) < 1e-6;
+  const badLibOk = mw.callStrJson("browser_media_library_apply_json", ["{bad", "", ""], [256n, 262112n]).ok === false;
+  const dtEmptyOk = mw.callStrJson("browser_media_devtools_report_json", ["{}"]).ok === true;
+  const omniOk = mw.callStrJson("browser_media_omnibox_query_json", [JSON.stringify({ bookmarks: [["https://alien.test", "Alien Docs"]], history: [], tabs: [] }), "webassembly"]).some((h) => h.url.includes("WebAssembly"));
+  const f32P = mw.callStrRaw("browser_media_decode_audio_f32_planar", [wav], [], mw.pcm, 26460 * 4, 4 * 1024 * 1024);
+  const s16P = mw.callStrRaw("browser_media_decode_audio_pcm", [wav], [], mw.pcm, 26460 * 2, 4 * 1024 * 1024);
+  const audInfo = typeof mw.e.browser_media_decode_audio_json === "function" ? mw.callStrJson("browser_media_decode_audio_json", [wav]) : null;
+  const rdrInfo = typeof mw.e.browser_media_reader_mode_json === "function" ? mw.callStrJson("browser_media_reader_mode_json", ["<article><h1>Hello</h1><p>Alien browser reader mode test paragraph.</p></article>", "Hello"], [800n, 0n]) : null;
+  const pcmF32Ok = f32P.length === 26460 * 4 && Math.abs(new Float32Array(f32P.buffer, 0, 1)[0] - new DataView(s16P.buffer).getInt16(0, true) / 32768) < 1e-6 && audInfo?.dur_text === "0:01" && String(audInfo?.spec_text || "").includes(" Hz \u00b7 ") && rdrInfo?.ok === true && String(rdrInfo?.hud_text || "").startsWith("Reader Mode \u00b7 ");
   const origFetch = globalThis.fetch; let mediaCalls = 0, fetchOk = false;
   try {
     globalThis.fetch = async () => new Response("<!doctype html><title>Hi</title><p>ok</p>", { status: 200, headers: { "content-type": "text/html" } });
@@ -605,7 +590,7 @@ async function runWave2aMediaShellChecks(mw, wav, pmod) {
     fetchOk = mediaCalls === 0 && f.html.includes("Hi");
   } finally { globalThis.fetch = origFetch; }
   const demoSrc = fs.readFileSync(path.resolve("examples/alien_browser/web/browser_demo.mjs"), "utf8");
-  const srcOk = /function errDoc\(/.test(demoSrc) && !/async function errDoc\(/.test(demoSrc) && /function updateDevtools\(/.test(demoSrc) && !/async function updateDevtools\(/.test(demoSrc) && demoSrc.includes("browser_omnibox_search_json");
+  const srcOk = /function errDoc\(/.test(demoSrc) && !/async function errDoc\(/.test(demoSrc) && /function updateDevtools\(/.test(demoSrc) && !/async function updateDevtools\(/.test(demoSrc) && demoSrc.includes("browser_omnibox_search_json") && demoSrc.includes("localStorage.setItem(WAL_STORAGE_KEY");
   const fa = pmod.encodeOpfsFrame(5, 1, TE.encode("A"), mw), fb = pmod.encodeOpfsFrame(5, 1, TE.encode("B"), mw), badB = new Uint8Array(40);
   const opfsAbOk = pmod.selectAbSlot(fa, fb, mw)?.slot === "b" && pmod.selectAbSlot(fa, badB, mw)?.slot === "a" && pmod.selectAbSlot(badB, fb, mw)?.slot === "b" && pmod.selectAbSlot(badB, badB, mw) === null;
   const urlBarEq = [["AML:///Home", "builtin", ""], ["aml://HOM\u00c9", "builtin", ""], ["localhost:8080/a", "direct", "Local"], ["localhost", "", ""], ["hello world", "loading", ""], ["node.js\u3000tutorial", "", ""], ["example.com\u00a0", "", ""], ["\ufeffexample.com", "", ""], ["\x01example.com", "", ""], ["https://example.com/", "direct", ""], ["https://example.com/", "proxy:allorigins", "Ex"], ["http://info.cern.ch/", "direct", ""], ["about:pdf", "builtin", "PDF"], ["file://doc.pdf", "local-pdf", ""], ["  ", "error", ""], ["javascript:alert(1)", "blocked", ""]].every((a) => isDeepStrictEqual(demo.urlBarWithWasm(null, ...a), demo.urlBarWithWasm(mw, ...a)));
