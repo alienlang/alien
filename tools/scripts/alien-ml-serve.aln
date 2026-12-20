@@ -28,17 +28,21 @@
 (def- usage () -> str
   (cat "usage: alien-ml-serve.aln --model <dir> [--vram-gb N] [--port P] [--plan-only] [--json]\n"
        "                          [--max-seqs N] [--max-ctx N] [--nblocks N] [--tmax N] [--rt-bin PATH]\n"
+       "                          [--itl-target-ms F] [--itl-ratio F] [--init-mix-budget N]\n"
+       "                          [--wave-thresh N] [--max-wave-steps N] [--itl-min-conc N] [--no-itl-guard]\n"
        "                          [--ready-file PATH] [--stop-file PATH] [--alien-bin PATH] [--help]\n"))
 
 ;; Flags that take a value, with their default value strings.
 (def- value-flags () -> (list (pair str str))
   (list (cons "--model" "") (cons "--vram-gb" "80") (cons "--port" "8080") (cons "--max-seqs" "64")
         (cons "--max-ctx" "4096") (cons "--nblocks" "2048") (cons "--tmax" "2048") (cons "--rt-bin" "build/alien-ml-rt")
+        (cons "--itl-target-ms" "0") (cons "--itl-ratio" "1.55") (cons "--init-mix-budget" "64")
+        (cons "--wave-thresh" "-1") (cons "--max-wave-steps" "4") (cons "--itl-min-conc" "16")
         (cons "--ready-file" "") (cons "--stop-file" "") (cons "--alien-bin" "build/alien")))
 
 ;; True when flag is one of the boolean switches.
 (def- switch-p ((flag str)) -> bool
-  (or (equal flag "--plan-only") (equal flag "--json") (equal flag "--help")))
+  (or (equal flag "--plan-only") (equal flag "--json") (equal flag "--no-itl-guard") (equal flag "--help")))
 
 ;; True when flag takes a value.
 (def- value-flag-p ((flag str) (fs (list (pair str str)))) -> bool
@@ -68,20 +72,38 @@
   (let ((v (s/parse-int-strict (opt-str m flag))))
     (if (and (not (null v)) (fixnump v) (fx>= v lo) (fx<= v hi)) v -1)))
 
-;; Validates integer options: nil when valid, else the error message.
+;; Non-negative finite float option, or -1.0 when malformed or negative.
+(def- opt-f64 ((m any) (flag str)) -> f64
+  (let ((pr (sj/decode (opt-str m flag))))
+    (cond
+      ((not (eq (car pr) 'ok)) -1.0)
+      ((fixnump (cdr pr)) (let ((x (f64 (cdr pr)))) (if (not (f64< x 0.0)) x -1.0)))
+      ((f64p (cdr pr)) (let ((x (cdr pr))) (if (and (f64= (f64- x x) 0.0) (not (f64< x 0.0))) x -1.0)))
+      (t -1.0))))
+
+;; Validates integer and float options: nil when valid, else the error message.
 (def- int-opts-err ((m any)) -> any
-  (cond
-    ((fx< (opt-int m "--vram-gb" 1 1048576) 0) "--vram-gb must be an integer in [1, 1048576]")
-    ((fx< (opt-int m "--port" 1 65535) 0) "--port must be an integer in [1, 65535]")
-    ((fx< (opt-int m "--max-seqs" 1 256) 0) "--max-seqs must be an integer in [1, 256]")
-    ((fx< (opt-int m "--max-ctx" 2 131072) 0) "--max-ctx must be an integer in [2, 131072]")
-    ((fx< (opt-int m "--nblocks" 1 1048576) 0) "--nblocks must be an integer in [1, 1048576]")
-    ((fx< (opt-int m "--tmax" 1 2048) 0) "--tmax must be a supported token bucket in [1, 2048]")
-    ((not (fx= (tp4/tp4-ceil-bucket (opt-int m "--tmax" 1 2048)) (opt-int m "--tmax" 1 2048)))
-     "--tmax must be a supported token bucket (1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)")
-    ((fx= (len (opt-str m "--rt-bin")) 0) "--rt-bin must be a non-empty path")
-    ((fx= (len (opt-str m "--alien-bin")) 0) "--alien-bin must be a non-empty path")
-    (t nil)))
+  (let ((tgt (opt-f64 m "--itl-target-ms"))
+        (rat (opt-f64 m "--itl-ratio")))
+    (cond
+      ((fx< (opt-int m "--vram-gb" 1 1048576) 0) "--vram-gb must be an integer in [1, 1048576]")
+      ((fx< (opt-int m "--port" 1 65535) 0) "--port must be an integer in [1, 65535]")
+      ((fx< (opt-int m "--max-seqs" 1 256) 0) "--max-seqs must be an integer in [1, 256]")
+      ((fx< (opt-int m "--max-ctx" 2 131072) 0) "--max-ctx must be an integer in [2, 131072]")
+      ((fx< (opt-int m "--nblocks" 1 1048576) 0) "--nblocks must be an integer in [1, 1048576]")
+      ((fx< (opt-int m "--tmax" 1 2048) 0) "--tmax must be a supported token bucket in [1, 2048]")
+      ((not (fx= (tp4/tp4-ceil-bucket (opt-int m "--tmax" 1 2048)) (opt-int m "--tmax" 1 2048)))
+       "--tmax must be a supported token bucket (1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)")
+      ((f64< tgt 0.0) "--itl-target-ms must be a finite number >= 0")
+      ((or (f64< rat 0.0) (and (f64> rat 0.0) (f64< rat 1.0))) "--itl-ratio must be 0 or a finite number >= 1.0")
+      ((fx< (opt-int m "--init-mix-budget" 0 2048) 0) "--init-mix-budget must be an integer in [0, 2048]")
+      ((and (has m "--wave-thresh") (fx< (opt-int m "--wave-thresh" 0 1048576) 0))
+       "--wave-thresh must be an integer in [0, 1048576]")
+      ((fx< (opt-int m "--max-wave-steps" 0 64) 0) "--max-wave-steps must be an integer in [0, 64]")
+      ((fx< (opt-int m "--itl-min-conc" 1 256) 0) "--itl-min-conc must be an integer in [1, 256]")
+      ((fx= (len (opt-str m "--rt-bin")) 0) "--rt-bin must be a non-empty path")
+      ((fx= (len (opt-str m "--alien-bin")) 0) "--alien-bin must be a non-empty path")
+      (t nil))))
 
 ;; True for the native 4-GPU TP4 engines that this CLI launches live.
 (def- tp4-engine-p ((engine str)) -> bool
@@ -131,7 +153,10 @@
                        (cons "tools/scripts/alien-ml-serve.aln"
                              (flag-args m (list "--model" "--vram-gb" "--port" "--max-seqs" "--max-ctx" "--nblocks" "--tmax"
                                                 "--rt-bin" "--ready-file" "--stop-file") t
-                                        (flag-args m (list "--alien-bin") nil nil))))
+                                        (flag-args m (list "--itl-target-ms" "--itl-ratio" "--init-mix-budget"
+                                                           "--wave-thresh" "--max-wave-steps" "--itl-min-conc"
+                                                           "--alien-bin") nil
+                                                   (if (has m "--no-itl-guard") (list "--no-itl-guard") nil)))))
                nil))
     ((equal engine "llama3-serve")
      (cat "make alien-serve && "
@@ -179,16 +204,34 @@
   (print (cat "  launch:      " (if (fx> (len (get pm "launch")) 0) (get pm "launch") "(none: no launcher wired for this engine)")))
   t)
 
+;; Conditionally adds an explicit CLI override to server opts (omitted flags defer to ALIEN_TP4_* env vars).
+(def- maybe-opt ((opts any) (m any) (flag str) (key sym) (val any)) -> any
+  (if (has m flag) (put opts key val) opts))
+
 ;; Runs the native OpenAI HTTP/SSE server for a TP4 engine in this (ACR-compiled) process until its stop file appears.
+;; Precedence: explicit CLI flags (--no-itl-guard, --itl-*) > ALIEN_TP4_* env vars > built-in defaults.
 (def- run-server! ((m any) (engine str)) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
-  (let ((pol (policy-of engine)) (tmax (opt-int m "--tmax" 1 2048)))
-    (srv/tp4-oai-run-main!
-      (map 'ckpt-dir (opt-str m "--model") 'rt-bin (opt-str m "--rt-bin") 'model-name (opt-str m "--model")
-           'port (opt-int m "--port" 1 65535) 'max-seqs (opt-int m "--max-seqs" 1 256)
-           'max-ctx (opt-int m "--max-ctx" 2 131072) 'nblocks (opt-int m "--nblocks" 1 1048576)
-           'tmax tmax 'chunk tmax 'mix-budget (cdr pol) 'pf-mode (srv/tp4-parse-pf-mode (car pol)) 'pf-win 12
-           'backend (if (equal engine "tp4-qwen3") 'qwen3-moe 'awq)
-           'ready-file (opt-str m "--ready-file") 'stop-file (opt-str m "--stop-file")))))
+  (let* ((pol (policy-of engine))
+         (tmax (opt-int m "--tmax" 1 2048))
+         (no-g (has m "--no-itl-guard"))
+         (base (map 'ckpt-dir (opt-str m "--model") 'rt-bin (opt-str m "--rt-bin") 'model-name (opt-str m "--model")
+                    'port (opt-int m "--port" 1 65535) 'max-seqs (opt-int m "--max-seqs" 1 256)
+                    'max-ctx (opt-int m "--max-ctx" 2 131072) 'nblocks (opt-int m "--nblocks" 1 1048576)
+                    'tmax tmax 'chunk tmax 'mix-budget (cdr pol) 'pf-mode (srv/tp4-parse-pf-mode (car pol)) 'pf-win 12
+                    'backend (if (equal engine "tp4-qwen3") 'qwen3-moe 'awq)
+                    'ready-file (opt-str m "--ready-file") 'stop-file (opt-str m "--stop-file")))
+         (opts (if no-g
+                 (put (put (put (put (put (put base 'itl-target-ms 0.0) 'itl-ratio 0.0) 'init-mix-budget 0)
+                                'wave-thresh 0)
+                           'max-wave-steps 0)
+                      'itl-min-conc 16)
+                 (let* ((o1 (maybe-opt base m "--itl-target-ms" 'itl-target-ms (opt-f64 m "--itl-target-ms")))
+                        (o2 (maybe-opt o1 m "--itl-ratio" 'itl-ratio (opt-f64 m "--itl-ratio")))
+                        (o3 (maybe-opt o2 m "--init-mix-budget" 'init-mix-budget (opt-int m "--init-mix-budget" 0 2048)))
+                        (o4 (maybe-opt o3 m "--wave-thresh" 'wave-thresh (opt-int m "--wave-thresh" 0 1048576)))
+                        (o5 (maybe-opt o4 m "--max-wave-steps" 'max-wave-steps (opt-int m "--max-wave-steps" 0 64))))
+                   (maybe-opt o5 m "--itl-min-conc" 'itl-min-conc (opt-int m "--itl-min-conc" 1 256))))))
+    (srv/tp4-oai-run-main! opts)))
 
 ;; Forwards the child's stdout lines until EOF.
 (def- forward-lines! ((ph i64)) -> bool (!io !exec)
