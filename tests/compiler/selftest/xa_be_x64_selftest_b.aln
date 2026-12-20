@@ -2451,10 +2451,113 @@
                      (equal (get ds-c "ub3|pn") (cons "lv" 8)) (equal (get ds-c "lo50|pn") t)))
          ;; W15 `uiv2` worklist direct unit + linear cascade test: 300-slot hot chain `1->0, 2->1, ..., 299->298`.
          ;; Positive (slot 0 alive): 0 killed; Negative (slot 0 dead): all 299 dependent slots cascade-killed in O(P).
-         (u-r (xa-be-x64-w15-uiv2-wl-chain-test 300)))
-    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r)
+         (u-r (xa-be-x64-w15-uiv2-wl-chain-test 300))
+         ;; RA backward 2-address ALU chain same-loop guard (preheader, nested inverted-ID, sibling, cold, param, nil/short dv).
+         (ra-c (xa-air-ra-wv-chain-selftest)))
+    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r ra-c)
       t
-      (error (cat "x64 w15 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r)))))))
+      (error (cat "x64 w15 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r ra-c)))))))
+
+;; Direct unit helpers for `xa-air-ra-wv-chain-selftest`.
+(def- xa-air-ra-wvc-mi (op u0 u1 d0)
+  (let ((us (if (fx< u1 0) (list (vec 'use u0 nil)) (list (vec 'use u0 nil) (vec 'use u1 nil)))))
+    (xa-air-ra-mk-minst op us (list (vec 'def d0 'normal)) nil 0)))
+(def- xa-air-ra-wvc-blk ((bid i64) (nm str) cold-p ps mis succs)
+  (xa-air-ra-mk-mblk-hc bid nm cold-p nil ps mis succs nil nil))
+(def- xa-air-ra-wvc-iv (xs) -> !i64-vec
+  (xa-air-ra-wvc-iv-fill xs 0 (i64-vec-make (xa-list-len xs) 0)))
+(def- xa-air-ra-wvc-iv-fill (xs (i i64) (v !i64-vec)) -> !i64-vec
+  (if (null xs) v (xa-air-ra-wvc-iv-fill (cdr xs) (fx+ i 1) (i64-vec-set v i (car xs)))))
+
+;; Unit tests for `xa-air-ra-loop-depths` RPO innermost-header tags and `xa-air-ra-wv-chain-blks` same-loop gating:
+;; (1) preheader live-in not boosted while same-loop chain is, (2) nested loops with inner block ID < outer block ID
+;; keep outer live-in unboosted and stamp inner header in `dv[nb + b]`, (3) sibling loop L1 def not boosted in L2,
+;; (4) cold-block def inside loop not boosted, (5) hot non-header same-loop merge param IS boosted, (6) nil & short `dv`.
+(def xa-air-ra-wv-chain-selftest () -> bool
+  (let* (;; (1) Preheader live-in `v0` (d=0) vs same-loop chain `v2 -> v3 -> v4` (d=1).
+         (b1-0 (xa-air-ra-wvc-blk 0 "b0" nil nil (list (xa-air-ra-wvc-mi "l.val.bits" 5 -1 0)) '(1)))
+         (b1-1 (xa-air-ra-wvc-blk 1 "b1" nil '(1) nil '(2)))
+         (b1-2 (xa-air-ra-wvc-blk 2 "b2" nil nil
+                 (list (xa-air-ra-wvc-mi "l.add" 0 1 2)
+                       (xa-air-ra-wvc-mi "l.sar" 2 -1 3)
+                       (xa-air-ra-wvc-mi "l.add" 3 1 4))
+                 '(1 3)))
+         (b1-3 (xa-air-ra-wvc-blk 3 "b3" nil nil nil nil))
+         (blks1 (vec b1-0 b1-1 b1-2 b1-3))
+         (ord1 '(0 1 2 3))
+         (dv1 (xa-air-ra-loop-depths ord1 blks1))
+         (sp1 (xa-air-ra-loop-spine ord1 blks1))
+         (w1 (xa-air-ra-wv-chain-blks ord1 blks1 dv1 sp1 (xa-air-ra-wvc-iv '(210 1000 400 400 2000 10))))
+         (t1 (and (fx= (i64-vec-ref w1 0) 210)
+                  (fx= (i64-vec-ref w1 2) 2400)
+                  (fx= (i64-vec-ref w1 3) 2400)))
+         ;; (2) Nested loops with inverted numeric IDs (`b3` outer RPO=1, `b1` inner RPO=2, `b2` shared latch).
+         (b2-0 (xa-air-ra-wvc-blk 0 "b0" nil nil nil '(3)))
+         (b2-1 (xa-air-ra-wvc-blk 1 "b1" nil '(2) nil '(2)))
+         (b2-2 (xa-air-ra-wvc-blk 2 "b2" nil nil
+                 (list (xa-air-ra-wvc-mi "l.add" 0 2 1)
+                       (xa-air-ra-wvc-mi "l.sar" 1 -1 3)
+                       (xa-air-ra-wvc-mi "l.add" 3 2 4))
+                 '(1 3)))
+         (b2-3 (xa-air-ra-wvc-blk 3 "b3" nil nil (list (xa-air-ra-wvc-mi "l.add" 5 -1 0)) '(1 4)))
+         (b2-4 (xa-air-ra-wvc-blk 4 "b4" nil nil nil nil))
+         (blks2 (vec b2-0 b2-1 b2-2 b2-3 b2-4))
+         (ord2 '(0 3 1 2 4))
+         (dv2 (xa-air-ra-loop-depths ord2 blks2))
+         (sp2 (xa-air-ra-loop-spine ord2 blks2))
+         (w2 (xa-air-ra-wv-chain-blks ord2 blks2 dv2 sp2 (xa-air-ra-wvc-iv '(2200 4000 10000 4000 20000 10))))
+         (t2 (and (fx= (i64-vec-ref dv2 3) 1) (fx= (i64-vec-ref dv2 1) 2) (fx= (i64-vec-ref dv2 2) 2)
+                  (fx= (i64-vec-ref dv2 8) 4) (fx= (i64-vec-ref dv2 6) 2) (fx= (i64-vec-ref dv2 7) 2)
+                  (fx= (i64-vec-ref w2 0) 2200)
+                  (fx= (i64-vec-ref w2 1) 24000)
+                  (fx= (i64-vec-ref w2 3) 24000)))
+         ;; (3) Sibling loops at equal depth 1 (`b1` defines `v0`, `b2` uses `v0` as loop-invariant live-in).
+         (b3-0 (xa-air-ra-wvc-blk 0 "b0" nil nil nil '(1)))
+         (b3-1 (xa-air-ra-wvc-blk 1 "b1" nil nil (list (xa-air-ra-wvc-mi "l.add" 5 -1 0)) '(1 2)))
+         (b3-2 (xa-air-ra-wvc-blk 2 "b2" nil '(2)
+                 (list (xa-air-ra-wvc-mi "l.add" 0 2 1)
+                       (xa-air-ra-wvc-mi "l.sar" 1 -1 3)
+                       (xa-air-ra-wvc-mi "l.add" 3 2 4))
+                 '(2 3)))
+         (b3-3 (xa-air-ra-wvc-blk 3 "b3" nil nil nil nil))
+         (blks3 (vec b3-0 b3-1 b3-2 b3-3))
+         (ord3 '(0 1 2 3))
+         (dv3 (xa-air-ra-loop-depths ord3 blks3))
+         (sp3 (xa-air-ra-loop-spine ord3 blks3))
+         (w3 (xa-air-ra-wv-chain-blks ord3 blks3 dv3 sp3 (xa-air-ra-wvc-iv '(400 400 1000 400 2000 10))))
+         (t3 (and (fx= (i64-vec-ref dv3 1) 1) (fx= (i64-vec-ref dv3 2) 1)
+                  (fx= (i64-vec-ref dv3 5) 2) (fx= (i64-vec-ref dv3 6) 3)
+                  (fx= (i64-vec-ref w3 0) 400)
+                  (fx= (i64-vec-ref w3 1) 2400)
+                  (fx= (i64-vec-ref w3 3) 2400)))
+         ;; (4) Cold-block def inside loop (`b2` cold -> `bw = 1 < 100`, not boosted) vs hot same-loop chain.
+         (b4-0 (xa-air-ra-wvc-blk 0 "b0" nil nil nil '(1)))
+         (b4-1 (xa-air-ra-wvc-blk 1 "b1" nil '(2) nil '(2 3)))
+         (b4-2 (xa-air-ra-wvc-blk 2 "b2" t nil (list (xa-air-ra-wvc-mi "l.add" 2 -1 0)) '(3)))
+         (b4-3 (xa-air-ra-wvc-blk 3 "b3" nil nil
+                 (list (xa-air-ra-wvc-mi "l.add" 0 2 1) (xa-air-ra-wvc-mi "l.add" 1 2 3)) '(1 4)))
+         (b4-4 (xa-air-ra-wvc-blk 4 "b4" nil nil nil nil))
+         (blks4 (vec b4-0 b4-1 b4-2 b4-3 b4-4))
+         (ord4 '(0 1 2 3 4))
+         (dv4 (xa-air-ra-loop-depths ord4 blks4))
+         (sp4 (xa-air-ra-loop-spine ord4 blks4))
+         (w4 (xa-air-ra-wv-chain-blks ord4 blks4 dv4 sp4 (xa-air-ra-wvc-iv '(201 400 1000 2000))))
+         (t4 (and (fx= (i64-vec-ref w4 0) 201) (fx= (i64-vec-ref w4 1) 2400)))
+         ;; (5) Hot non-header merge-block param inside same loop (`b2` hot non-spine -> `bw = 100`, `v0` boosted).
+         (b5-2 (xa-air-ra-wvc-blk 2 "b2" nil '(0) nil '(3)))
+         (blks5 (vec b4-0 b4-1 b5-2 b4-3 b4-4))
+         (w5 (xa-air-ra-wv-chain-blks ord4 blks5 dv4 sp4 (xa-air-ra-wvc-iv '(600 400 1000 2000))))
+         (t5 (and (fx= (i64-vec-ref w5 0) 2400) (fx= (i64-vec-ref w5 1) 2400)))
+         ;; (6) `dv = nil` safe no-op & synthetic `nb`-element `dv` fallback still blocks preheader `d = 0` and outer `d = 1 < 2`.
+         (w6a (xa-air-ra-wv-chain-blks ord1 blks1 nil sp1 (xa-air-ra-wvc-iv '(210 1000 400 400 2000 10))))
+         (w6b (xa-air-ra-wv-chain-blks ord1 blks1 (xa-air-ra-wvc-iv '(0 1 1 0)) sp1 (xa-air-ra-wvc-iv '(210 1000 400 400 2000 10))))
+         (w6c (xa-air-ra-wv-chain-blks ord2 blks2 (xa-air-ra-wvc-iv '(0 2 2 1 0)) sp2 (xa-air-ra-wvc-iv '(2200 4000 10000 4000 20000 10))))
+         (t6 (and (fx= (i64-vec-ref w6a 0) 210) (fx= (i64-vec-ref w6a 2) 400)
+                  (fx= (i64-vec-ref w6b 0) 210) (fx= (i64-vec-ref w6b 2) 2400)
+                  (fx= (i64-vec-ref w6c 0) 2200) (fx= (i64-vec-ref w6c 1) 24000))))
+    (if (and t1 t2 t3 t4 t5 t6)
+      t
+      (error (cat "xa-air-ra-wv-chain-selftest failed: " (str (list t1 t2 t3 t4 t5 t6)))))))
 
 ;; Direct O(P + |deps|) unit test on `xa-air-uiv2-wl-build` + `xa-air-uiv2-wl-run` over a `k`-slot hot-partner chain.
 (def- xa-be-x64-w15-uiv2-wl-chain-fill ((i i64) (k i64) js alive pnm dep)
