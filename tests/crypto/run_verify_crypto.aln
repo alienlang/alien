@@ -19,11 +19,12 @@
 ;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
 ;;;      plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 11 OpenSSL 3.5+ / reference differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_crypto_stream_openssl.py`,
-;;;      `diff_crypto_xeddsa_blake3.py`, `diff_openssl_fuzz.py`, `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`,
-;;;      `diff_slhdsa_openssl.py`, `diff_noise_pq_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452 AES-256-GCM-SIV oracle
-;;;      `diff_gcm_siv_openssl.py`, and the RFC 9180 HPKE / X-Wing reference oracle `diff_hpke_xwing.py`) under
-;;;      python3; fails closed if any required driver is missing, [SKIP] without python3.
+;;;   5. All 11 Pure-Alien OpenSSL 3.5+ / reference differential drivers (`diff_aes_gcm_any_iv_openssl.aln`,
+;;;      `diff_crypto_stream_openssl.aln`, `diff_crypto_xeddsa_blake3.aln`, `diff_openssl_fuzz.aln`,
+;;;      `diff_pqc_openssl.aln`, `diff_mldsa_openssl.aln`, `diff_slhdsa_openssl.aln`, `diff_noise_pq_openssl.aln`,
+;;;      `diff_webauth_jwks_openssl.aln`, the RFC 8452 AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.aln`, and the
+;;;      RFC 9180 HPKE / X-Wing reference oracle `diff_hpke_xwing.aln`) compiled via `--link-exe --link-lib crypto`;
+;;;      fails closed if any required driver is missing, [SKIP] without `cc` or `libcrypto.so.3`.
 ;;;   6. Two-level constant-time taint verification (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`)
 ;;;      and the machine-code audit of every hand-emitted leaf (`alien-ir-verify --ct-leaf` via
 ;;;      `tests/crypto/ct_leaf_audit_test.aln`), both fail-closed.
@@ -82,11 +83,15 @@
         "bench/verify/crypto/TlsSansIoExtracted.lean"
         "bench/verify/crypto/TlsSansIoExtractedProof.lean"))
 
-;; All 11 required OpenSSL / reference differential drivers under tests/crypto/.
+;; All 11 required Pure-Alien OpenSSL / reference differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
-  (list "diff_aes_gcm_any_iv_openssl.py" "diff_crypto_stream_openssl.py" "diff_crypto_xeddsa_blake3.py"
-        "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_noise_pq_openssl.py"
-        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
+  (list "diff_aes_gcm_any_iv_openssl.aln" "diff_crypto_stream_openssl.aln" "diff_crypto_xeddsa_blake3.aln"
+        "diff_gcm_siv_openssl.aln" "diff_hpke_xwing.aln" "diff_mldsa_openssl.aln" "diff_noise_pq_openssl.aln"
+        "diff_openssl_fuzz.aln" "diff_pqc_openssl.aln" "diff_slhdsa_openssl.aln" "diff_webauth_jwks_openssl.aln"))
+
+;; Shared diff helper/target modules under tests/crypto/ that match `diff_*.aln` but are not standalone drivers.
+(def- fuzzer-helpers () -> (list str)
+  (list "diff_crypto_driver.aln" "diff_hpke_xwing_driver.aln" "diff_util.aln"))
 
 ;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
@@ -156,6 +161,56 @@
        (skip g2 (cat "[SKIP] " label ": skipped by the driver (see its [SKIP] lines)")))
       (rc0 (verdict g2 nil (cat label " (missing " marker ")")))
       (t (verdict g2 nil (cat label " (exit " (str (run-rc r)) ")"))))))
+
+;; Return the last non-empty trimmed line of lines, or "" if none.
+(def- last-nonempty-line ((lines (list str)) (last str)) -> str
+  (if (null lines)
+    last
+    (let ((t0 (s/trim (car lines))))
+      (last-nonempty-line (cdr lines) (if (equal t0 "") last t0)))))
+
+;; True when line is an exact terminal marker record (exact match, or marker followed by space or colon).
+(def- terminal-marker-p ((line str) (marker str)) -> bool
+  (or (equal line marker)
+      (s/starts-with line (cat marker " "))
+      (s/starts-with line (cat marker ":"))))
+
+;; True when every non-empty line is a [SKIP] prerequisite record and at least one exists.
+(def- pure-skip-lines-p ((lines (list str)) (seen bool)) -> bool
+  (if (null lines)
+    seen
+    (let ((t0 (s/trim (car lines))))
+      (cond
+        ((equal t0 "") (pure-skip-lines-p (cdr lines) seen))
+        ((s/starts-with t0 "[SKIP]") (pure-skip-lines-p (cdr lines) t))
+        (t nil)))))
+
+;; Step-5-only strict runner: enforces a 600s deadline via sh/exec-timeout, captures both stdout and stderr,
+;; rejects any [FAIL] on stdout OR stderr, accounts for [SKIP] on both streams, requires the final non-empty stdout
+;; line to be the exact terminal marker, and accepts an omitted marker ONLY when stdout is skip-only AND stderr is clean.
+(def- step-fuzz-one ((g Gate) (label str) (argv (list str)) (marker str)) -> Gate (!io !fs-ro !exec)
+  (let* ((_ (print (cat "[verify-crypto] " label)))
+         (r (sh/exec-timeout 600 nil argv ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (lines (s/split-lines out))
+         (err-lines (if (equal err "") nil (s/split-lines err)))
+         (_p1 (if (not (equal out "")) (print (s/rstrip-nl out)) nil))
+         (_p2 (if (not (equal err "")) (print (s/rstrip-nl err)) nil))
+         (last (last-nonempty-line lines ""))
+         (rc0 (fx= rc 0))
+         (has-fail (or (has-marker lines "[FAIL]") (has-marker err-lines "[FAIL]")))
+         (err-clean (or (equal (s/trim err) "") (pure-skip-lines-p err-lines nil)))
+         (g2 (add-skips (add-skips g lines) err-lines)))
+    (cond
+      ((and rc0 has-fail)
+       (verdict g2 nil (cat label " (reported [FAIL] on stdout or stderr)")))
+      ((and rc0 (terminal-marker-p last marker)) (verdict g2 t label))
+      ((and rc0 (pure-skip-lines-p lines nil) err-clean)
+       (skip g2 (cat "[SKIP] " label ": skipped by the driver (see its [SKIP] lines)")))
+      (rc0 (verdict g2 nil (cat label " (final line missing terminal marker " marker "; got: " last ")")))
+      (t (verdict g2 nil (cat label " (exit " (str rc) ")"))))))
 
 ;; step with the gate last, for ->> threading.
 (def- step-into ((label str) (argv (list str)) (marker str) (g Gate)) -> Gate (!io !exec)
@@ -395,53 +450,130 @@
           "--run" "main")
     "DUDECT_SANITY_OK"))
 
-;; Success marker printed by each known differential driver, or "" (exit 0 only) for a newly landed one.
-(def- fuzz-marker ((name str)) -> str
+;; Terminal completion marker for each registered differential driver, or nil for an unregistered file (fail-closed).
+(def- fuzz-marker ((name str)) -> (? str)
   (cond
-    ((equal name "diff_openssl_fuzz.py") "ALL_DIFF_FUZZ_PASSED")
-    ((equal name "diff_pqc_openssl.py") "PQC_DIFF_OK")
-    ((equal name "diff_mldsa_openssl.py") "ML-DSA-87: 63 OpenSSL")
-    ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
-    ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
-    ((equal name "diff_aes_gcm_any_iv_openssl.py") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
-    ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
-    ((equal name "diff_slhdsa_openssl.py") "ALL_SLHDSA_OPENSSL_DIFF_OK")
-    ((equal name "diff_noise_pq_openssl.py") "NOISE_PQ_DIFF_OK")
-    ((equal name "diff_crypto_stream_openssl.py") "CRYPTO_STREAM_DIFF_OK")
-    ((equal name "diff_crypto_xeddsa_blake3.py") "CRYPTO_XEDDSA_BLAKE3_DIFF_OK")
-    (t "")))
+    ((equal name "diff_openssl_fuzz.aln") "ALL_DIFF_FUZZ_PASSED")
+    ((equal name "diff_pqc_openssl.aln") "PQC_DIFF_OK")
+    ((equal name "diff_mldsa_openssl.aln") "ALL_MLDSA_OPENSSL_DIFF_OK")
+    ((equal name "diff_webauth_jwks_openssl.aln") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
+    ((equal name "diff_hpke_xwing.aln") "ALL_HPKE_XWING_DIFF_OK")
+    ((equal name "diff_aes_gcm_any_iv_openssl.aln") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
+    ((equal name "diff_gcm_siv_openssl.aln") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
+    ((equal name "diff_slhdsa_openssl.aln") "ALL_SLHDSA_OPENSSL_DIFF_OK")
+    ((equal name "diff_noise_pq_openssl.aln") "NOISE_PQ_DIFF_OK")
+    ((equal name "diff_crypto_stream_openssl.aln") "CRYPTO_STREAM_DIFF_OK")
+    ((equal name "diff_crypto_xeddsa_blake3.aln") "CRYPTO_XEDDSA_BLAKE3_DIFF_OK")
+    (t nil)))
 
-;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
-(def- find-python () -> (? str) (!fs-ro !exec)
-  (let ((e (sh/getenv "PYTHON3")))
-    (cond
-      ((and (not (null e)) (fx> (len e) 0) (sh/exec-p e)) e)
-      ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
-      (t nil))))
+;; Discover the exact host `cc` binary required by Alien's Linux `--link-exe` linker path.
+(def- find-cc () -> (? str) (!fs-ro !exec)
+  (sh/which "cc"))
+
+;; Filter out helper/target modules from discovered tests/crypto/diff_*.aln files.
+(def- filter-fuzzers ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((member (car xs) (fuzzer-helpers)) (filter-fuzzers (cdr xs)))
+    (t (cons (car xs) (filter-fuzzers (cdr xs))))))
+
+;; Return first discovered diff_*.aln file not registered in fuzz-marker, or nil when all are registered.
+(def- first-unregistered ((names (list str))) -> (? str)
+  (cond
+    ((null names) nil)
+    ((null (fuzz-marker (car names))) (car names))
+    (t (first-unregistered (cdr names)))))
+
+;; Distinguish missing -lcrypto / OpenSSL < 3.0 (prerequisite skip) from broken C toolchain / infra / Alien failures.
+;; Returns (cons 'ok ""), (cons 'skip reason), or (cons 'fail detail).
+(def- probe-libcrypto ((cc str) (alien str) (td str)) -> (pair sym str) (!fs !exec)
+  (let* ((pbin (sh/path-join td "probe_cc_plain"))
+         (pcr (sh/exec-timeout 60 nil (list cc "-x" "c" "-" "-o" pbin) "int main(void){return 0;}\n")))
+    (if (not (fx= (at pcr 0) 0))
+      (cons 'fail (cat "C toolchain sanity compile failed (exit " (str (at pcr 0)) "): " (at pcr 2)))
+      (let* ((cbin (sh/path-join td "probe_cc"))
+             (csrc "unsigned long OpenSSL_version_num(void);\nint main(void){return OpenSSL_version_num()>=0x30000000UL?0:2;}\n")
+             (ccr (sh/exec-timeout 60 nil (list cc "-x" "c" "-" "-lcrypto" "-o" cbin) csrc))
+             (crc (at ccr 0)))
+        (cond
+          ((or (fx>= crc 124) (fx< crc 0))
+           (cons 'fail (cat "cc -lcrypto probe infrastructure/crash failure (exit " (str crc) "): " (at ccr 2))))
+          ((not (fx= crc 0))
+           (let ((cerr (at ccr 2)))
+             (if (and (or (s/contains cerr "cannot find -lcrypto")
+                          (s/contains cerr "library not found for -lcrypto")
+                          (s/contains cerr "unable to find library -lcrypto"))
+                      (not (s/contains cerr "skipping incompatible"))
+                      (not (s/contains cerr "incompatible"))
+                      (not (s/contains cerr "wrong architecture")))
+               (cons 'skip "[SKIP] OpenSSL differential fuzzers: -lcrypto dev library (libcrypto.so) not linkable with cc")
+               (cons 'fail (cat "cc -lcrypto probe failed unexpectedly (exit " (str crc) "): " cerr)))))
+          (t
+           (let* ((crun (sh/exec-timeout 30 nil (list cbin) ""))
+                  (rrc (at crun 0)))
+             (cond
+               ((fx= rrc 2)
+                (cons 'skip "[SKIP] OpenSSL differential fuzzers: OpenSSL >= 3.0 required for differential fuzzers"))
+               ((not (fx= rrc 0))
+                (cons 'fail (cat "libcrypto version probe failed unexpectedly (exit " (str rrc) "): " (at crun 2))))
+               (t
+                (let* ((src (sh/path-join td "probe_crypto.aln"))
+                       (bin (sh/path-join td "probe_crypto"))
+                       (_w (write-file src "(extern-c ossl-v \"OpenSSL_version_num\" () -> u64)\n(def xa-cli-main () -> i64 !ffi (if (>= (ossl-v) 805306368) 0 1))\n"))
+                       (cr (sh/exec-timeout 180 nil (list alien "-O2" "--file" src "--link-exe" bin "--link-lib" "crypto") "")))
+                  (if (not (fx= (at cr 0) 0))
+                    (cons 'fail (cat "Alien --link-exe --link-lib crypto failed despite working cc -lcrypto (exit "
+                                     (str (at cr 0)) "): " (at cr 1) (at cr 2)))
+                    (let ((arun (sh/exec-timeout 30 nil (list bin) "")))
+                      (if (fx= (at arun 0) 0)
+                        (cons 'ok "")
+                        (cons 'fail (cat "Alien libcrypto probe binary failed (exit "
+                                         (str (at arun 0)) "): " (at arun 1) (at arun 2))))))))))))))))
 
 ;; Extra driver flags: the PQC driver's throughput table is informational, so the gate skips it.
 (def- fuzz-args ((name str)) -> (list str)
-  (if (equal name "diff_pqc_openssl.py") (list "--no-bench") nil))
+  (if (equal name "diff_pqc_openssl.aln") (list "--no-bench") nil))
 
-;; Runs each differential driver (unbuffered so its output streams).
-(def- run-fuzzers ((g Gate) (py str) (names (list str))) -> Gate (!io !exec)
+;; Compiles each Pure-Alien differential driver via `--link-exe --link-lib crypto` and runs it under strict markers.
+(def- run-fuzzers ((g Gate) (alien str) (td str) (names (list str))) -> Gate (!io !fs !exec)
   (if (null names)
     g
-    (let ((f (cat "tests/crypto/" (car names))))
-      (run-fuzzers
-        (step g (cat "OpenSSL differential " f) (append (list py "-u" f) (fuzz-args (car names)))
-          (fuzz-marker (car names)))
-        py (cdr names)))))
+    (let* ((name (car names))
+           (marker (fuzz-marker name))
+           (f (cat "tests/crypto/" name))
+           (stem (sub name 0 (fx- (len name) 4)))
+           (bin (sh/path-join td stem))
+           (label (cat "OpenSSL differential " f)))
+      (if (null marker)
+        (run-fuzzers (verdict g nil (cat "OpenSSL differential fuzzers: unregistered driver " name))
+                     alien td (cdr names))
+        (let ((cr (sh/exec-timeout 300 nil (list alien "-O2" "--lib-dir" "lib" "--file" f "--link-exe" bin "--link-lib" "crypto") "")))
+          (if (not (fx= (at cr 0) 0))
+            (progn
+              (print (cat "  [compile fail] " (at cr 1) (at cr 2)))
+              (run-fuzzers (verdict g nil (cat label " (compile exit " (str (at cr 0)) ")")) alien td (cdr names)))
+            (run-fuzzers
+              (step-fuzz-one g label (cons bin (fuzz-args name)) marker)
+              alien td (cdr names))))))))
 
-;; Step 5: OpenSSL differential fuzzers; fails closed when any required driver is missing, [SKIP] without python3.
-(def- step-fuzz ((g Gate)) -> Gate (!io !fs-ro !exec)
-  (let* ((py (find-python))
-         (names (dir-files "tests/crypto" ".py" "diff_"))
-         (miss (missing-from (required-fuzzers) names)))
+;; Step 5: Pure-Alien OpenSSL differential fuzzers; validates required & registered drivers before dependency skips.
+(def- step-fuzz ((g Gate) (alien str)) -> Gate (!io !fs !exec !try)
+  (let* ((cc (find-cc))
+         (names (filter-fuzzers (dir-files "tests/crypto" ".aln" "diff_")))
+         (miss (missing-from (required-fuzzers) names))
+         (unreg (first-unregistered names)))
     (cond
       ((not (null miss)) (verdict g nil (cat "OpenSSL differential fuzzers: required driver missing: " miss)))
-      ((null py) (skip g "[SKIP] OpenSSL differential fuzzers: python3 not found"))
-      (t (run-fuzzers g py names)))))
+      ((not (null unreg)) (verdict g nil (cat "OpenSSL differential fuzzers: unregistered driver: " unreg)))
+      ((null cc) (skip g "[SKIP] OpenSSL differential fuzzers: cc not found"))
+      (t
+       (sh/with-temp-dir "verify-crypto-diff"
+         (lambda (td)
+           (let ((pr (probe-libcrypto cc alien td)))
+             (cond
+               ((eq (car pr) 'ok) (run-fuzzers g alien td names))
+               ((eq (car pr) 'skip) (skip g (cdr pr)))
+               (t (verdict g nil (cat "OpenSSL differential fuzzers: " (cdr pr))))))))))))
 
 ;; Step 6: two-level constant-time taint suite (`alien-ir-verify --ct-check`) and the machine-code leaf audit
 ;; (`alien-ir-verify --ct-leaf`), fail-closed.
@@ -540,7 +672,7 @@
             (step-extra-into runner alien
               (cons "adversarial_cve_suite.aln" (dir-files "tests/crypto" "_test.aln" "")))
             (step-dudect-into alien)
-            (step-fuzz)
+            (step-fuzz-into alien)
             (step-ct-into alien irv)
             (step-acr-pq-into alien)
             (step-into "repository crypto footgun audit"
@@ -554,6 +686,9 @@
 
 ;; Gate-last wrapper for step-dudect.
 (def- step-dudect-into ((alien str) (g Gate)) -> Gate (!io !exec) (step-dudect g alien))
+
+;; Gate-last wrapper for step-fuzz.
+(def- step-fuzz-into ((alien str) (g Gate)) -> Gate (!io !fs !exec !try) (step-fuzz g alien))
 
 ;; Gate-last wrapper for step-ct.
 (def- step-ct-into ((alien str) (irv str) (g Gate)) -> Gate (!io !fs-ro !exec) (step-ct g alien irv))
