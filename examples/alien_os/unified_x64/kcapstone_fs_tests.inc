@@ -641,7 +641,12 @@ static void afs_wait_files_dead(void) {
     while (rdtsc() - t0 < lim) {
         while (capstone_reaper_step()) {
         }
-        if (find_live_slot_by_dom_id(DOM_FILES) < 0) return;
+        u64 rf = spin_lock_irqsave(&sched_lock);
+        i64 dying = kcore_leaf_dom_table_op((u8 *)doms, sizeof doms, st, ST_LEN, 4, 0);
+        spin_unlock_irqrestore(&sched_lock, rf);
+        if (find_live_slot_by_dom_id(DOM_FILES) < 0 &&
+            __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) < 0 && !dying)
+            return;
         __asm__ volatile("sti; hlt; cli" ::: "memory");
     }
     test_fail("afs_cut_not_dead", 0);

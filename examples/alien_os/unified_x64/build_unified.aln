@@ -668,10 +668,14 @@
         "capstone-boot-leaves.x64.airdump" "capstone-boot-leaves.a64.airdump" "capstone-boot-leaves.o"
         "capstone-kcore-leaves.elf" "capstone-kcore-leaves.elf.map" "capstone-kcore-leaves.S"
         "capstone-kcore-leaves.x64.airdump" "capstone-kcore-leaves.a64.airdump" "capstone-kcore-leaves.o"
+        "capstone-kcap-leaves.elf" "capstone-kcap-leaves.elf.map" "capstone-kcap-leaves.S"
+        "capstone-kcap-leaves.x64.airdump" "capstone-kcap-leaves.a64.airdump" "capstone-kcap-leaves.o"
         "capstone-disp-leaves.elf" "capstone-disp-leaves.elf.map" "capstone-disp-leaves.S"
         "capstone-disp-leaves.x64.airdump" "capstone-disp-leaves.a64.airdump" "capstone-disp-leaves.o"
         "capstone-uapp-leaves.elf" "capstone-uapp-leaves.elf.map" "capstone-uapp-leaves.S"
         "capstone-uapp-leaves.x64.airdump" "capstone-uapp-leaves.a64.airdump" "capstone-uapp-leaves.o"
+        "kvm-vmm-leaves.elf" "kvm-vmm-leaves.elf.map" "kvm-vmm-leaves.S"
+        "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.a64.airdump" "kvm-vmm-leaves.o"
         "k_knetbroker_c.o" "k_knetbroker_c_test.o" "k_ktpm_c.o" "k_ktpm_c_test.o"
         "k_ktpm_c_pq.o" "k_ktpm_c_pq_test.o" "k_kkeystore_c.o" "k_kkeystore_c_test.o"
         "k_kdomain_c.o"))
@@ -685,8 +689,10 @@
                       (read-file (src "capstone_nb_test_leaves.aln")) "\n"
                       (read-file (src "capstone_boot_leaves.aln")) "\n"
                       (read-file (src "capstone_kcore_leaves.aln")) "\n"
+                      (read-file (src "capstone_kcap_leaves.aln")) "\n"
                       (read-file (src "capstone_disp_leaves.aln")) "\n"
-                      (read-file (src "capstone_uapp_leaves.aln")) "\n")))
+                      (read-file (src "capstone_uapp_leaves.aln")) "\n"
+                      (read-file (src "kvm_unified_vmm_leaves.aln")) "\n")))
 
 ;; Emits all auxiliary leaf blobs (x86-64 ELF, .S wrapper, .map, x64 + AArch64 MIR dumps).
 (def- emit-aux-leaves ((exe str) (work str)) -> bool (!fs-ro !exec !io)
@@ -715,14 +721,21 @@
                                             (cat work "/capstone-kcore-leaves.S")
                                             (cat work "/capstone-kcore-leaves.x64.airdump")))
        (emit-call exe "xa-kcore-emit-a64-dump" (list (cat work "/capstone-kcore-leaves.a64.airdump")))
+       (emit-call exe "xa-kcap-emit" (list (cat work "/capstone-kcap-leaves.elf")
+                                           (cat work "/capstone-kcap-leaves.S")
+                                           (cat work "/capstone-kcap-leaves.x64.airdump")))
+       (emit-call exe "xa-kcap-emit-a64-dump" (list (cat work "/capstone-kcap-leaves.a64.airdump")))
        (emit-call exe "xa-disp-emit" (list (cat work "/capstone-disp-leaves.elf") (cat work "/capstone-disp-leaves.S")
                                            (cat work "/capstone-disp-leaves.x64.airdump")))
        (emit-call exe "xa-disp-emit-a64-dump" (list (cat work "/capstone-disp-leaves.a64.airdump")))
        (emit-call exe "xa-uapp-emit" (list (cat work "/capstone-uapp-leaves.elf") (cat work "/capstone-uapp-leaves.S")
                                            (cat work "/capstone-uapp-leaves.x64.airdump")))
-       (emit-call exe "xa-uapp-emit-a64-dump" (list (cat work "/capstone-uapp-leaves.a64.airdump")))))
+       (emit-call exe "xa-uapp-emit-a64-dump" (list (cat work "/capstone-uapp-leaves.a64.airdump")))
+       (emit-call exe "xa-vmm-emit" (list (cat work "/kvm-vmm-leaves.elf") (cat work "/kvm-vmm-leaves.S")
+                                          (cat work "/kvm-vmm-leaves.x64.airdump")))
+       (emit-call exe "xa-vmm-emit-a64-dump" (list (cat work "/kvm-vmm-leaves.a64.airdump")))))
 
-;; Exact 41 Ring-0 TPM 2.0 leaf exports emitted by xa-tpm-mod-src in capstone_tpm_leaves.aln.
+;; Exact 52 Ring-0 TPM 2.0 leaf exports emitted by xa-tpm-mod-src in capstone_tpm_leaves.aln.
 (def- expected-tpm-exports () -> (list str)
   (list "tpm_sha256_init_k0" "tpm_sha256_init_k1" "tpm_sha256_init" "tpm_sha256_compress"
         "tpm_sha256_update" "tpm_sha256_final" "ktpm_leaf_ct_eq" "tpm_ct_eq_self" "ktpm_leaf_is_zero"
@@ -732,25 +745,33 @@
         "ktpm_leaf_policies_and_pubs" "ktpm_leaf_pcr_expected"
         "ktpm_leaf_build_cmd_hmac" "ktpm_leaf_verify_rsp_hmac"
         "ktpm_leaf_build_cmd" "ktpm_leaf_build_pol_pcr" "ktpm_leaf_build_nv_define"
-        "ktpm_leaf_parse_pub" "ktpm_leaf_pcr_sel_parse" "ktpm_leaf_validate_stage1_handles"
+        "ktpm_leaf_parse_pub" "ktpm_leaf_pcr_sel_parse" "ktpm_leaf_validate_s1_direct"
         "ktpm_leaf_build_create_seed" "ktpm_leaf_parse_create_rsp"
-        "ktpm_leaf_check_marker" "ktpm_leaf_pack_create_primary" "ktpm_leaf_pack_hmac_req"
+        "ktpm_leaf_check_marker" "ktpm_leaf_pack_create_primary" "ktpm_leaf_sess_pack_hmac"
         "ktpm_leaf_pack_nv_cmd" "ktpm_leaf_check_nv_read_rsp"
-        "ktpm_leaf_unseal_rc_map" "ktpm_leaf_stage1_classify"))
+        "ktpm_leaf_unseal_rc_map" "ktpm_leaf_stage1_classify"
+        "ktpm_leaf_build_obj_name" "ktpm_leaf_check_pcr12_13" "ktpm_leaf_check_fresh_rb"
+        "ktpm_leaf_is_transient_rc" "ktpm_leaf_unseal_build_step" "ktpm_leaf_crb_rsp_len"
+        "ktpm_leaf_qword_pack" "ktpm_leaf_qword_unpack" "ktpm_leaf_check_getrand"
+        "ktpm_leaf_build_marker_buf" "ktpm_leaf_build_pcr12_13"))
 
-;; Exact 34 Ring-0 Keystore & AOSK leaf exports emitted by xa-ks-mod-src in capstone_ks_leaves.aln.
+;; Exact 47 Ring-0 Keystore & AOSK leaf exports emitted by xa-ks-mod-src in capstone_ks_leaves.aln.
 (def- expected-ks-exports () -> (list str)
   (list "ks_leaf_ct_eq" "ks_leaf_is_zero" "ks_range_zero_p" "ks_zero_range" "ks_copy_range"
         "ks_leaf_anchor_wellformed" "ks_leaf_encode_reconcile" "ks_leaf_anchor_step"
         "ks_leaf_seal_prep" "ks_leaf_unseal_prep" "ks_leaf_parse_manifest" "ks_leaf_serialize_man2"
         "ks_leaf_rebuild_bitmap" "ks_leaf_alloc_free_lba" "ks_leaf_check_unseal_member" "ks_leaf_cap_tree"
-        "ks_leaf_tx_seal_log_has" "ks_leaf_r3_on_blk_write" "ks_leaf_r3_on_blk_flush"
+        "ks_leaf_r3_on_blk_write" "ks_leaf_r3_on_blk_flush"
         "ks_leaf_manifest_lba_span" "ks_leaf_stage_check_retained" "ks_leaf_stage_check_writes"
-        "ks_leaf_apply_tx_to_manifest" "ks_leaf_cap_slot_op" "ks_leaf_build_admit_args"
-        "ks_leaf_pack_unseal_rsp" "ks_leaf_pack_sig_args"
-        "ks_leaf_check_reserve_req" "ks_leaf_check_seal_req" "ks_leaf_check_stage_req"
-        "ks_leaf_check_mint_req" "ks_leaf_check_tx_op" "ks_leaf_pack_c8_args"
-        "ks_leaf_check_stage_sb"))
+        "ks_leaf_check_preloaded_blk" "ks_leaf_apply_tx_to_manifest"
+        "ks_leaf_cap_auth" "ks_leaf_cap_init_root" "ks_leaf_cap_mint_direct" "ks_leaf_cap_revoke_op"
+        "ks_leaf_build_admit_args" "ks_leaf_pack_sig_args"
+        "ks_leaf_tx_reset" "ks_leaf_check_counter_adv" "ks_leaf_check_reserve_req"
+        "ks_leaf_tx_reserve_commit" "ks_leaf_tx_seal_check" "ks_leaf_tx_seal_record"
+        "ks_leaf_tx_stage_check" "ks_leaf_check_mint_req" "ks_leaf_tx_check_owner"
+        "ks_leaf_check_anchor_op" "ks_leaf_pack_c8_args" "ks_leaf_check_stage_sb"
+        "ks_leaf_r3_write_admit" "ks_leaf_aead_prep" "ks_leaf_op_spec"
+        "ks_leaf_check_user_range" "ks_leaf_preload_hdr_ok" "ks_leaf_tx_stage_anchor"))
 
 ;; Exact 21 Ring-0 AES-256-GCM-SIV + POLYVAL leaf exports emitted by xa-ks-aead-mod-src.
 (def- expected-ks-aead-exports () -> (list str)
@@ -760,21 +781,36 @@
         "ks_clmul64_5bit" "ks_pv5_mul_acc" "ks_pv5_reduce" "ks_pv5_mul" "ks_pv5_update"
         "ks_aead_init" "ks_aead_eval_tag" "ks_aead_ctr_run" "ks_aead_open_verify"))
 
-;; Exact 18 Ring-0 NetBroker release leaf exports emitted by xa-nb-mod-src in capstone_nb_leaves.aln.
+;; Exact 45 Ring-0 NetBroker release leaf exports emitted by xa-nb-mod-src in capstone_nb_leaves.aln.
 (def- expected-nb-exports () -> (list str)
   (list "knb_csum_fold" "knb_ipv4_csum_at" "knb_udp_csum_at"
-        "knb_leaf_build_udp_tx" "knb_leaf_verify_udp_rx" "knb_leaf_check_consent_bind"
+        "knb_leaf_build_udp_tx" "knb_leaf_verify_udp_rx"
         "knb_leaf_parse_user_req" "knb_leaf_parse_files_reply"
         "knb_leaf_slot_ops" "knb_leaf_desc_map_op" "knb_leaf_check_net_idx_slot"
-        "knb_leaf_build_ipc_env" "knb_leaf_build_egress_args" "knb_leaf_build_dial_tx_args"
+        "knb_leaf_build_ipc_env" "knb_leaf_build_egress_args"
         "knb_leaf_build_rx_args" "knb_leaf_arm_slot" "knb_leaf_step_a_check"
-        "knb_leaf_irq_complete_used"))
+        "knb_leaf_irq_complete_used" "knb_leaf_find_grant" "knb_leaf_tx_init_all"
+        "knb_leaf_dom_tx_active" "knb_leaf_timer_check" "knb_leaf_tx_finalize_drained"
+        "knb_leaf_tx_detach" "knb_leaf_free_fetch_ticket" "knb_leaf_drain_slots"
+        "knb_leaf_scan_tickets" "knb_leaf_reserve_tx" "knb_leaf_init_ticket"
+        "knb_leaf_prep_reply_hdr" "knb_leaf_check_reply_ticket" "knb_leaf_find_free_move"
+        "knb_leaf_check_files_reply" "knb_leaf_apply_files_fout" "knb_leaf_prop_ticket_prov"
+        "knb_leaf_export_args_a" "knb_leaf_export_args_b" "knb_leaf_prep_rx_meta"
+        "knb_leaf_build_fetch_env" "knb_leaf_build_nic_ctrl_desc" "knb_leaf_rx_take_slot"
+        "knb_leaf_check_wait_files" "knb_leaf_bind_tx_fields" "knb_leaf_check_consent_direct"
+        "knb_leaf_commit_admitted_tx" "knb_leaf_build_reply_egress" "knb_leaf_build_dial_tx_direct"))
 
-;; Exact 2 test-only NetBroker leaf exports linked STRICTLY into *_test.elf (never release unified.elf).
+;; Exact 21 test-only NetBroker leaf exports linked STRICTLY into *_test.elf (never release unified.elf).
 (def- expected-nb-test-exports () -> (list str)
-  (list "knb_test_leaf_count_free" "knb_test_leaf_build_forged_rx"))
+  (list "knb_test_leaf_count_free" "knb_test_leaf_saturate_pool" "knb_test_leaf_saturate_inflight"
+        "knb_test_leaf_tx_hold_stats" "knb_test_leaf_find_draining_dl" "knb_test_leaf_any_slot_armed"
+        "knb_test_leaf_build_forged_files_pg" "knb_test_leaf_rx_overflow_setup" "knb_test_leaf_sat_tickets"
+        "knb_test_leaf_fill_consent_tx" "knb_test_leaf_fill_forged_rx_tx" "knb_test_leaf_setup_cut1"
+        "knb_test_leaf_set_slot" "knb_test_leaf_fill_fake_reply_tx" "knb_test_leaf_setup_drain_txs"
+        "knb_test_leaf_setup_drain_tickets" "knb_test_leaf_init_tx" "knb_test_leaf_setup_r14"
+        "knb_test_leaf_deferred_reuse" "knb_test_leaf_setup_teardown2" "knb_test_leaf_setup_respawn"))
 
-;; Exact 19 Ring-0 Stage-1 Boot & Cap32 leaf exports emitted by xa-cap-boot-mod-src.
+;; Exact 29 Ring-0 Stage-1 Boot & Cap32 leaf exports emitted by xa-cap-boot-mod-src.
 (def- expected-boot-exports () -> (list str)
   (list "kcap_leaf_cticket_req_ok" "kcap_leaf_cticket_alloc" "kcap_leaf_cticket_fill"
         "kcap_leaf_cap32_find_free" "kcap_leaf_fill_consent_bind" "kcap_leaf_fill_egress_snap"
@@ -782,9 +818,13 @@
         "kcap_leaf_parse_aosu1_hdr" "kcap_leaf_precheck_bundles"
         "kcap_leaf_build_ba_args" "kcap_leaf_match_policy_mode"
         "kcap_leaf_check_boot_info" "kcap_leaf_check_gpu_commit" "kcap_leaf_calc_b1_us"
-        "kcap_leaf_slot_prefetch_plan" "kcap_leaf_sig_classify" "kcap_leaf_next_bundle_row"))
+        "kcap_leaf_slot_prefetch_plan" "kcap_leaf_sig_classify" "kcap_leaf_next_bundle_row"
+        "kcap_leaf_ct_mem_eq" "kcap_leaf_slot_read_step" "kcap_leaf_elf_budget_pages"
+        "kcap_leaf_boot_bundle_parse" "kcap_leaf_cticket_find" "kcap_leaf_cticket_create_check"
+        "kcap_leaf_mint_err_classify" "kcap_leaf_cap32_revoke_check" "kcap_leaf_slot_sig_plan"
+        "kcap_leaf_sig_step_pack"))
 
-;; Exact 20 Ring-0 Kernel Core leaf exports emitted by xa-kcore-mod-src in capstone_kcore_leaves.aln.
+;; Exact 61 Ring-0 Kernel Core leaf exports emitted by xa-kcore-mod-src in capstone_kcore_leaves.aln.
 (def- expected-kcore-exports () -> (list str)
   (list "kcore_leaf_gpu_build_cmd" "kcore_leaf_gpu_paint" "kcore_leaf_elf_plan_check"
         "kcore_leaf_sort_u64" "kcore_leaf_parse_u64_dec" "kcore_leaf_str_eq"
@@ -793,27 +833,73 @@
         "kcore_leaf_check_kmaps_pd" "kcore_leaf_sysret_ok" "kcore_leaf_sysret_selftest"
         "kcore_leaf_cmdline_u64" "kcore_leaf_fmt_u64" "kcore_leaf_gdt_fill"
         "kcore_leaf_ctx_reset" "kcore_leaf_blk_check_io" "kcore_leaf_irq_gate_check"
-        "kcore_leaf_blk_prep_flush"))
+        "kcore_leaf_blk_prep_flush" "kcore_leaf_shell_parse_line" "kcore_leaf_sched_summarize"
+        "kcore_leaf_witness_check" "kcore_leaf_shoot_check" "kcore_leaf_idt_fill"
+        "kcore_leaf_tss_fill" "kcore_leaf_fill_kmaps" "kcore_leaf_cpuid_prot_bits"
+        "kcore_leaf_cpu_prot_ok" "kcore_leaf_ist_ok" "kcore_leaf_kern_util"
+        "kcore_leaf_fmt_kv" "kcore_leaf_tsc_probe_step" "kcore_leaf_pool_op"
+        "kcore_leaf_mem_check" "kcore_leaf_pt_detach_pool" "kcore_leaf_owner_detach_batch"
+        "kcore_leaf_capstone_blk_init" "kcore_leaf_gpu_seq_cmd" "kcore_leaf_net_io_check"
+        "kcore_leaf_dev_irq_classify" "kcore_leaf_upt_range_ok" "kcore_leaf_dom_publish_st"
+        "kcore_leaf_ipc_send_plan" "kcore_leaf_fpu_detect" "kcore_leaf_parse_boot"
+        "kcore_leaf_stats_u64" "kcore_leaf_shoot_cpu_mask" "kcore_leaf_sys_check"
+        "kcore_leaf_as_wire_pt" "kcore_leaf_dom_caps_plan" "kcore_leaf_uart_char"
+        "kcore_leaf_dom_table_op" "kcore_leaf_wait_stopped_cpu" "kcore_leaf_shell_check_args"
+        "kcore_leaf_cpu_report_row" "kcore_leaf_prot_summary" "kcore_leaf_elf_seg_info"
+        "kcore_leaf_dom_init_legacy" "kcore_leaf_move_transfer" "kcore_leaf_cap_op_plan"))
 
-;; Exact 9 Ring-3 Trusted Display leaf exports emitted by xa-disp-mod-src in capstone_disp_leaves.aln.
+;; Exact 39 Ring-0 Capstone Kernel leaf exports emitted by xa-kcap-mod-src in capstone_kcap_leaves.aln.
+(def- expected-kcap-exports () -> (list str)
+  (list "kcap_leaf_ticket_ttl_ns" "kcap_leaf_ipc_send_precheck" "kcap_leaf_ticket_find_reply"
+        "kcap_leaf_ticket_quota_alloc" "kcap_leaf_ipc_reserve_dst" "kcap_leaf_build_egress_args"
+        "kcap_leaf_ticket_init" "kcap_leaf_ipc_commit_desc" "kcap_leaf_ticket_take_expired"
+        "kcap_leaf_ipc_fill_recv_regs" "kcap_leaf_reaper_q_op" "kcap_leaf_timer_scan_tickets"
+        "kcap_leaf_reaper_expire_callee" "kcap_leaf_reaper_revoke_consent"
+        "kcap_leaf_reaper_retire_moves" "kcap_leaf_reaper_detach_own_moves"
+        "kcap_leaf_slot_on_cpu_mask" "kcap_leaf_dep_bfs_apply" "kcap_leaf_transitive_ready"
+        "kcap_leaf_dom_ident_pack" "kcap_leaf_svc_ready_check" "kcap_leaf_dom_init_spawn"
+        "kcap_leaf_spawn_abort_caps" "kcap_leaf_cap32_mint_pre" "kcap_leaf_spawn_cap_plan"
+        "kcap_leaf_blk_cap_check" "kcap_leaf_blk_probe_patch" "kcap_leaf_mem_cap_check"
+        "kcap_leaf_dom_elf_seg_plan" "kcap_leaf_floor_inp_check" "kcap_leaf_ipc_release_resv"
+        "kcap_leaf_pool_trans" "kcap_leaf_inp_expired_mask" "kcap_leaf_spawn_mint_plan"
+        "kcap_leaf_blk_dma_owned" "kcap_leaf_snap_find" "kcap_leaf_policy_lookup"
+        "kcap_leaf_prov_merge" "kcap_leaf_cut1_begin"))
+
+;; Exact 13 Ring-3 Trusted Display leaf exports emitted by xa-disp-mod-src in capstone_disp_leaves.aln.
 (def- expected-disp-exports () -> (list str)
   (list "udisp_glyph_bits" "udisp_draw_char" "udisp_leaf_paint_overlay" "udisp_leaf_composite_dl"
         "udisp_put_u16_dec" "udisp_leaf_format_disclosure" "udisp_label_ok_at"
-        "udisp_leaf_picker_page_ok" "udisp_leaf_process_inp"))
+        "udisp_leaf_picker_page_ok" "udisp_leaf_process_inp" "udisp_leaf_focus_ops"
+        "udisp_leaf_pack_tp" "udisp_leaf_picker_step" "udisp_leaf_check_poll_req"))
 
-;; Exact 26 Ring-3 Service Utility leaf exports emitted by xa-uapp-mod-src in capstone_uapp_leaves.aln.
+;; Exact 27 Ring-3 Service Utility leaf exports emitted by xa-uapp-mod-src in capstone_uapp_leaves.aln.
 (def- expected-uapp-exports () -> (list str)
   (list "uapp_leaf_build_ipc_env" "uapp_leaf_ident_check" "uapp_leaf_build_ks_mint_r3"
         "uapp_leaf_build_fs_name_req" "uapp_leaf_check_fs_read_rep" "uapp_leaf_build_pic_dl"
         "uapp_leaf_build_pic_consent_req" "uapp_leaf_build_pic_net_req" "uapp_leaf_check_pic_rcpt"
-        "uapp_leaf_build_pic_export_req" "uapp_leaf_files_enc_commit" "uapp_leaf_files_parse_sb"
+        "uapp_leaf_build_pic_export_req" "uapp_leaf_files_enc_commit_sp" "uapp_leaf_files_parse_sb"
         "uapp_leaf_disp_build_ticket" "uapp_leaf_disp_gesture_valid"
         "uapp_leaf_init_build_create_req" "uapp_leaf_files_replay_check"
         "uapp_leaf_files_eff_policy" "uapp_leaf_disp_step_consent"
         "uapp_leaf_files_check_policy_hdr" "uapp_leaf_files_pack_mut_plan"
-        "uapp_leaf_disp_check_consent" "uapp_leaf_disp_extract_pick"
-        "uapp_leaf_init_parse_stat_rep" "uapp_leaf_files_check_sealed"
-        "uapp_leaf_files_check_space" "uapp_leaf_disp_check_env"))
+        "uapp_leaf_disp_check_consent" "uapp_leaf_init_parse_stat_rep"
+        "uapp_leaf_files_check_sealed" "uapp_leaf_files_verify_core"
+        "uapp_leaf_fill_svc_obs" "uapp_leaf_pic_parse_consent" "uapp_leaf_disp_check_env"))
+
+;; Exact 46 Host VMM leaf exports emitted by xa-vmm-mod-src in kvm_unified_vmm_leaves.aln.
+(def- expected-vmm-exports () -> (list str)
+  (list "vmm_vd_gpa_ok" "vmm_vd_queue_ok" "vmm_vd_live" "vmm_vd_pop_validate"
+        "vmm_vd_desc_read" "vmm_vd_push_used_write" "vmm_vd_mmio_read" "vmm_vd_mmio_write"
+        "vmm_vd_lifecycle" "vmm_vtpm_mmio_ctrl" "vmm_vtpm_mmio_data" "vmm_vtpm_take_state"
+        "vmm_vtpm_finish_state" "vmm_gpu_exec_cmd" "vmm_gpu_blit_2d" "vmm_gpu_pack_ppm_rgb"
+        "vmm_gpu_flush_op" "vmm_blk_parse_chain" "vmm_blk_peek_inline" "vmm_blk_xfer_ram"
+        "vmm_blk_io_plan" "vmm_blk_complete" "vmm_afs_cut_op" "vmm_afs_cut_apply"
+        "vmm_net_rx_prep" "vmm_net_tx_parse" "vmm_net_ctrl" "vmm_inp_build_groups"
+        "vmm_inp_ctrl" "vmm_inp_pack_event" "vmm_crc32c" "vmm_floor_parse"
+        "vmm_floor_encode" "vmm_floor_mmio_op" "vmm_floor_mmio_read" "vmm_put_dec"
+        "vmm_build_pvh_start_info" "vmm_com1_read_reg" "vmm_com1_write_byte" "vmm_io_bounds_ok"
+        "vmm_io_classify" "vmm_mmio_route" "vmm_cpuid_patch" "vmm_bsp_sregs_init"
+        "vmm_timer_op" "vmm_elf_copy"))
 
 ;; Canonical wrapper text for an auxiliary `.section <sec>` Typed Alien-S leaf blob.
 (def- canonical-aux-wrapper ((stem str) (sym str) (sec str) (blob any) (lmap (list pair))) -> (? str)
@@ -913,10 +999,11 @@
                 (list elf "capstone-ks-aead-leaves" "capstone_ks_aead_leaves" nil)
                 (list elf "capstone-nb-leaves" "capstone_nb_leaves" nil)
                 (list elf "capstone-boot-leaves" "capstone_boot_leaves" nil)
-                (list elf "capstone-kcore-leaves" "capstone_kcore_leaves" nil))
+                (list elf "capstone-kcore-leaves" "capstone_kcore_leaves" nil)
+                (list elf "capstone-kcap-leaves" "capstone_kcap_leaves" nil))
           (if is-test (list (list elf "capstone-nb-test-leaves" "capstone_nb_test_leaves" nil)) nil)))
 
-;; Runs all linked auxiliary RX-byte audits across unified*.elf and the 4 Ring-3 ELFs plus release anti-leak checks.
+;; Runs all linked auxiliary RX-byte audits across unified*.elf, 4 Ring-3 ELFs, and kvm_unified plus anti-leak checks.
 (def- aux-linked-all ((work str)) -> str !fs-ro
   (let* ((items (append (kernel-aux-linked-items "unified.elf" nil)
                         (kernel-aux-linked-items "unified_test.elf" t)
@@ -926,7 +1013,8 @@
                               (list "cap_display.elf" "capstone-uapp-leaves" "capstone_uapp_leaves" t)
                               (list "cap_init.elf" "capstone-uapp-leaves" "capstone_uapp_leaves" t)
                               (list "cap_alienpic.elf" "capstone-uapp-leaves" "capstone_uapp_leaves" t)
-                              (list "cap_files.elf" "capstone-uapp-leaves" "capstone_uapp_leaves" t))))
+                              (list "cap_files.elf" "capstone-uapp-leaves" "capstone_uapp_leaves" t)
+                              (list "kvm_unified" "kvm-vmm-leaves" "kvm_vmm_leaves" nil))))
          (e1 (aux-linked-audit-list work items))
          (e2 (if (fx= (len e1) 0) (aux-linked-sym-absent work "unified.elf" "capstone_nb_test_leaves") e1)))
     (if (fx= (len e2) 0) (aux-linked-sym-absent work "unified_pq.elf" "capstone_nb_test_leaves") e2)))
@@ -959,21 +1047,29 @@
                 (aux-mir-gate work verifier "capstone-kcore-leaves" "capstone_kcore_leaves" ".alien.kern"
                               (expected-kcore-exports) "Capstone KCore")
                 w3b))
-         (w4 (if (fx= (len w3c) 0)
+         (w3d (if (fx= (len w3c) 0)
+                (aux-mir-gate work verifier "capstone-kcap-leaves" "capstone_kcap_leaves" ".alien.kern"
+                              (expected-kcap-exports) "Capstone KCap")
+                w3c))
+         (w4 (if (fx= (len w3d) 0)
                (aux-mir-gate work verifier "capstone-disp-leaves" "capstone_disp_leaves" ".text.alien_disp"
                              (expected-disp-exports) "Capstone Display")
-               w3c))
+               w3d))
          (w4u (if (fx= (len w4) 0)
                 (aux-mir-gate work verifier "capstone-uapp-leaves" "capstone_uapp_leaves" ".text.alien_uapp"
                               (expected-uapp-exports) "Capstone UApp")
-                w4)))
-    (if (fx= (len w4u) 0) (aux-linked-all work) w4u)))
+                w4))
+         (w5 (if (fx= (len w4u) 0)
+               (aux-mir-gate work verifier "kvm-vmm-leaves" "kvm_vmm_leaves" ".text.alien_vmm"
+                             (expected-vmm-exports) "Host VMM")
+               w4u)))
+    (if (fx= (len w5) 0) (aux-linked-all work) w5)))
 
-;; Audits exact linked RX bytes for all auxiliary blobs across unified*.elf and the 4 Ring-3 ELFs after linking.
+;; Audits exact linked RX bytes for all auxiliary blobs across unified*.elf, 4 Ring-3 ELFs, and kvm_unified.
 (def- check-aux-linked ((work str)) -> bool (!fs-ro !io)
   (let ((err (aux-linked-all work)))
     (if (fx= (len err) 0)
-      (progn (print "CAPSTONE-AUX-LINK PASS unified*.elf+4-ring3-elfs rx-bytes=9/9 release-zero-test-leaves=ok") t)
+      (progn (print "CAPSTONE-AUX-LINK PASS unified*.elf+4-ring3-elfs+kvm_unified rx-bytes=11/11 release-zero-test-leaves=ok") t)
       (progn (print-err (cat "FAIL: linked auxiliary leaf audit: " err)) nil))))
 
 ;; Summary line printed when all auxiliary leaf MIR gates pass.
@@ -985,8 +1081,10 @@
        " nb_test=" (str (length (expected-nb-test-exports))) "/" (str (length (expected-nb-test-exports)))
        " boot=" (str (length (expected-boot-exports))) "/" (str (length (expected-boot-exports)))
        " kcore=" (str (length (expected-kcore-exports))) "/" (str (length (expected-kcore-exports)))
+       " kcap=" (str (length (expected-kcap-exports))) "/" (str (length (expected-kcap-exports)))
        " disp=" (str (length (expected-disp-exports))) "/" (str (length (expected-disp-exports)))
        " uapp=" (str (length (expected-uapp-exports))) "/" (str (length (expected-uapp-exports)))
+       " vmm=" (str (length (expected-vmm-exports))) "/" (str (length (expected-vmm-exports)))
        " x64+a64 strict-unpriv parity=ok"))
 
 ;; Compiles the kernel C units with the kernel flags (including WORKDIR for generated capstone_policy_tables.h).
@@ -1039,8 +1137,10 @@
                  120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-boot-leaves.o") (cat work "/capstone-boot-leaves.S")) 120)
          (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-kcore-leaves.o") (cat work "/capstone-kcore-leaves.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-kcap-leaves.o") (cat work "/capstone-kcap-leaves.S")) 120)
          (build-unit-with-leaves work cc ld "kdomain" "k_kdomain_c.o"
-                                 (list "capstone-kcore-leaves.o" "capstone-boot-leaves.o") "k_kdomain.o" nil)
+                                 (list "capstone-kcore-leaves.o" "capstone-boot-leaves.o" "capstone-kcap-leaves.o")
+                                 "k_kdomain.o" nil)
          (build-unit-with-leaf work cc ld "knetbroker" "k_knetbroker_c.o" "capstone-nb-leaves.o" "k_knetbroker.o" nil)
          (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c.o" "capstone-tpm-leaves.o" "k_ktpm.o" nil)
          (build-unit-with-leaves work cc ld "kkeystore" "k_kkeystore_c.o"
@@ -1599,13 +1699,16 @@
         (write-file (cat work "/disk.map") (cat (string-join (cdr placed) "\n") "\n"))
         t))))
 
-;; Host programs: Pure-Alien VMM linked with thin KVM/VirtIO/CRB C shims, and Linux baseline.
-(def- build-host ((work str) (cc str)) -> bool (!fs-ro !io !exec)
-  (let ((aln-o (cat work "/kvm_unified_aln.o")))
-    (and (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/unified_x64"
+;; Host programs: Pure-Alien VMM + verified freestanding VMM leaves linked with thin KVM/CRB C shims, and Linux baseline.
+(def- build-host ((work str) (cc str) (as str) (req-simd bool)) -> bool (!fs-ro !io !exec)
+  (let ((aln-o (cat work "/kvm_unified_aln.o"))
+        (vmm-o (cat work "/kvm-vmm-leaves.o")))
+    (and (run-ok (list as "--64" "-I" work "-o" vmm-o (cat work "/kvm-vmm-leaves.S")) 120)
+         (check-zero-simd-target vmm-o "" "vmm.leaf" t req-simd)
+         (run-ok (list "build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/unified_x64"
                        "--out-obj" aln-o "--file" (src "kvm_unified_main.aln"))
                  120)
-         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" aln-o vmm-o
                        (src "kvm_unified.c") "-lm" "-o" (cat work "/kvm_unified"))
                  120)
          (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
@@ -1667,9 +1770,9 @@
                 (progn (print "CAPSTONE-FS-LINK PASS cap_files.elf rx-bytes=24/24 sized=24/24 no-wx pages<=64 file<=256KiB") t)
                 (progn (print-err (cat "FAIL: linked storage leaf audit: " why)) nil)))
             (build-kernel work cc as ld)
-            (check-aux-linked work)
             (if pq-stage1 (build-pq-kernel work cc as ld req-simd) t)
-            (build-host work cc)
+            (build-host work cc as req-simd)
+            (check-aux-linked work)
             (build-disk work))
        0)
       (t (rm-stale work (append (outputs) (aux-outputs)) t) (rm-pq-leaf work) 1))))

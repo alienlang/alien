@@ -46,8 +46,13 @@ struct hvm_start_info {
     u64 modlist_paddr, cmdline_paddr, rsdp_paddr, memmap_paddr;
     u32 memmap_entries, reserved;
 };
-_Static_assert(sizeof(struct tss64) == 104, "x86 TSS layout");
-_Static_assert(sizeof(struct gate64) == 16, "x86 IDT gate layout");
+_Static_assert(sizeof(struct tss64) == 104 && offsetof(struct tss64, rsp) == 4 &&
+                   offsetof(struct tss64, ist) == 36 && offsetof(struct tss64, iomap) == 102,
+               "x86 TSS layout ABI mismatch with capstone_kcore_leaves.aln");
+_Static_assert(sizeof(struct gate64) == 16 && offsetof(struct gate64, selector) == 2 &&
+                   offsetof(struct gate64, ist) == 4 && offsetof(struct gate64, type) == 5 &&
+                   offsetof(struct gate64, mid) == 6 && offsetof(struct gate64, hi) == 8,
+               "x86 IDT gate layout ABI mismatch with capstone_kcore_leaves.aln");
 _Static_assert(offsetof(struct percpu, kstack) == 16 && offsetof(struct percpu, uscratch) == 24, "SYSCALL GS layout");
 
 struct percpu percpu[MAX_CPUS];
@@ -194,39 +199,28 @@ void hex(u64 v) {
     if (n > 0) uart_write((const char *)d, (size_t)n);
 }
 void kv(const char *k, u64 v) {
-    char buf[96];
-    u8 d[24];
+    u8 buf[96];
     size_t kl = 0;
     while (k[kl]) ++kl;
-    i64 dl_i = kcore_leaf_fmt_u64(d, sizeof d, (i64)v, 10);
-    size_t dl = dl_i > 0 ? (size_t)dl_i : 0;
-    if (kl + dl + 2 <= sizeof buf) {
-        buf[0] = ' ';
-        memcpy(buf + 1, k, kl);
-        buf[1 + kl] = '=';
-        memcpy(buf + 2 + kl, d, dl);
-        uart_write(buf, 2 + kl + dl);
-    } else {
+    i64 n = kcore_leaf_fmt_kv(buf, sizeof buf, (const u8 *)k, (i64)kl + 1, (i64)v);
+    if (n > 0) uart_write((const char *)buf, (size_t)n);
+    else {
         print(" ");
         uart_write(k, kl);
         print("=");
-        uart_write((const char *)d, dl);
+        num(v);
     }
 }
 int uart_readline(char *line, size_t cap) {
-    size_t n = 0;
+    i64 n = 0;
     int over = 0;
     for (;;) {
         while (!(in8(0x3fd) & 1)) pause();
-        u8 ch = in8(0x3f8);
-        if (ch == '\n' || ch == '\r') break;
-        if (ch >= ' ' && ch <= '~') {
-            if (n + 1 < cap) line[n++] = (char)ch;
-            else over = 1;
-        }
+        i64 r = kcore_leaf_uart_char((u8 *)line, (i64)cap, n, in8(0x3f8));
+        if (r == -1) return !over;
+        if (r == -2) over = 1;
+        else n = r;
     }
-    line[n] = 0;
-    return !over;
 }
 _Noreturn void poweroff(int failure) {
     while (!(in8(0x3fd) & 0x40)) pause();
@@ -248,11 +242,7 @@ void delay_us(u64 us) {
 
 /* ---- Per-domain FPU/SIMD state: XSAVE (XCR0 = x87|SSE[|AVX]) or the FXSAVE fallback ---- */
 void fpu_scrub(unsigned d) {
-    u8 *a = fpu_area[d];
-    memset(a, 0, sizeof fpu_area[d]); /* XSTATE_BV = 0: every component restores to its init state */
-    a[0] = 0x7f;                      /* FCW = 0x037f */
-    a[1] = 0x03;
-    p32(a, 24, 0x1f80);               /* MXCSR default; XRSTOR/FXRSTOR load it from memory */
+    (void)kcore_leaf_kern_util(fpu_area[d], sizeof fpu_area[d], 0, 0);
 }
 /* Called under sched_lock after the leaf chose `next`, so no other CPU can resume `prev` before its registers
  * are saved and no domain ever observes another domain's vector registers. */
@@ -262,18 +252,14 @@ void fpu_switch(i64 prev, i64 next) {
     if (next >= 0) fpu_restore_area(fpu_area[next], (int)xsave_mode);
 }
 static void fpu_detect(void) {
-    u32 r[4];
+    u32 r[4], d[4] = {0, 0, 0, 0};
+    u64 out[3];
     cpuid(1, 0, r);
-    if (!(r[3] & (1u << 24)) || !(r[3] & (1u << 25))) panic("CPU lacks FXSR/SSE");
-    xsave_mode = (r[2] >> 26) & 1;
-    int avx = (r[2] >> 28) & 1;
-    xcr0_val = 0;
-    fpu_size = 512;
-    if (xsave_mode) {
-        u32 d[4];
-        cpuid(0xd, 0, d);
-        xcr0_val = 3 | ((avx && (d[0] & 4)) ? 4 : 0);
-    }
+    if ((r[2] >> 26) & 1) cpuid(0xd, 0, d);
+    if (kcore_leaf_fpu_detect(r[2], r[3], d[0], (u8 *)out, sizeof out) != 0) panic("CPU lacks FXSR/SSE");
+    xsave_mode = out[0];
+    xcr0_val = out[1];
+    fpu_size = out[2];
 }
 static void fpu_enable(void) {
     u64 cr4;
@@ -290,29 +276,16 @@ static void fpu_enable(void) {
 }
 
 /* ---- Descriptor tables, kernel W^X page tables and per-CPU state ---- */
-static void set_gate(unsigned v, void (*isr)(void), u8 ist) {
-    u64 a = (u64)(uintptr_t)isr;
-    idt[v] = (struct gate64){(u16)a, KSEL_CODE, ist, 0x8e, (u16)(a >> 16), (u32)(a >> 32), 0};
-}
+_Static_assert(VEC_TIMER == 48 && VEC_SHOOT == 64 && VEC_KICK == 65 && VEC_BLK == 80 && VEC_NET == 81 &&
+                   VEC_GPU == 82 && VEC_INP == 83 && VEC_SPURIOUS == 255,
+               "IDT vectors ABI mismatch with capstone_kcore_leaves.aln");
 static void idt_init(void) {
-    static void (*const exc[22])(void) = {isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,
-                                          isr_8,  isr_9,  isr_10, isr_11, isr_12, isr_13, isr_14, isr_15,
-                                          isr_16, isr_17, isr_18, isr_19, isr_20, isr_21};
-    for (unsigned v = 0; v < 256; ++v) set_gate(v, isr_other, 0);
-    for (unsigned v = 0; v < 22; ++v) set_gate(v, exc[v], 0);
-    set_gate(8, isr_8, 1);   /* #DF */
-    set_gate(2, isr_2, 2);   /* NMI */
-    set_gate(18, isr_18, 3); /* #MC */
-    set_gate(1, isr_1, 4);   /* #DB */
-    set_gate(14, isr_14, 5); /* #PF */
-    set_gate(VEC_TIMER, isr_48, 0);
-    set_gate(VEC_SHOOT, isr_64, 0);
-    set_gate(VEC_KICK, isr_65, 0);
-    set_gate(VEC_BLK, isr_80, 0);
-    set_gate(VEC_NET, isr_81, 0);
-    set_gate(VEC_GPU, isr_82, 0);
-    set_gate(VEC_INP, isr_83, 0);
-    set_gate(VEC_SPURIOUS, isr_255, 0);
+    void (*const addrs[31])(void) = {
+        isr_other, isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,  isr_6,  isr_7,  isr_8,  isr_9,
+        isr_10,    isr_11, isr_12, isr_13, isr_14, isr_15, isr_16, isr_17, isr_18, isr_19, isr_20,
+        isr_21,    isr_48, isr_64, isr_65, isr_80, isr_81, isr_82, isr_83, isr_255,
+    };
+    if (kcore_leaf_idt_fill((u8 *)idt, sizeof idt, (const u8 *)addrs, sizeof addrs) != 0) panic("idt_fill");
 }
 /* Expected 4 KiB kernel PTE (address | flags) for physical page `pa` below 6 MiB. */
 _Static_assert(G_PVH_INFO == 0x6000ull && G_AP_TRAMP == 0x8000ull && NX_BIT == (1ull << 63),
@@ -328,54 +301,47 @@ static void kernel_pte_bounds(u64 b[6]) {
 /* Demote the bootstrap huge pages over the kernel image (0..6 MiB) to 4 KiB W^X pages, leave page 0
  * unmapped and mark every other supervisor RAM and MMIO mapping non-executable. */
 static void protect_kernel(void) {
-    u64 b[6];
-    kernel_pte_bounds(b);
-    for (u64 i = 0; i < 3 * 512; ++i)
-        kernel_pt[i / 512][i % 512] = (u64)kcore_leaf_kernel_pte_want((i64)(i * PG), (const u8 *)b, sizeof b);
-    for (unsigned i = 0; i < 3; ++i) kernel_pd[i] = (u64)(uintptr_t)kernel_pt[i] | 3ull;
-    for (unsigned i = 3; i < 512; ++i) kernel_pd[i] |= NX_BIT;
-    for (unsigned i = 0; i < 512; ++i) kernel_pd_mmio[i] |= NX_BIT;
+    u64 meta[9];
+    kernel_pte_bounds(meta);
+    meta[6] = (u64)(uintptr_t)kernel_pt[0];
+    meta[7] = (u64)(uintptr_t)kernel_pt[1];
+    meta[8] = (u64)(uintptr_t)kernel_pt[2];
+    if (kcore_leaf_fill_kmaps((u8 *)kernel_pt, sizeof kernel_pt, (u8 *)kernel_pd, sizeof kernel_pd,
+                              (const u8 *)meta, sizeof meta) != 0 ||
+        kcore_leaf_kern_util((u8 *)kernel_pd_mmio, sizeof kernel_pd_mmio, 4, 0) != 0)
+        panic("protect_kernel");
     u64 cr4;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 & ~0x80ull) : "memory");
     __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     write_cr3((u64)(uintptr_t)kernel_pml4);
-    u32 r[4];
-    cpuid(0, 0, r);
-    u32 maxleaf = r[0];
-    cpuid(1, 0, r);
-    cr4_prot_bits = (r[2] & (1u << 17)) ? (1ull << 17) : 0; /* PCIDE */
-    if (maxleaf >= 7) {
-        cpuid(7, 0, r);
-        if (r[1] & (1u << 7)) cr4_prot_bits |= (1ull << 20);  /* SMEP */
-        if (r[1] & (1u << 20)) cr4_prot_bits |= (1ull << 21); /* SMAP */
-        if (r[2] & (1u << 2)) cr4_prot_bits |= (1ull << 11);  /* UMIP: Ring-3 SGDT/SIDT/SLDT/SMSW/STR fault */
-    }
+    u32 r0[4], r1[4], r7[4] = {0, 0, 0, 0}, r81[4];
+    cpuid(0, 0, r0);
+    cpuid(1, 0, r1);
+    if (r0[0] >= 7) cpuid(7, 0, r7);
+    cpuid(0x80000001u, 0, r81);
+    i64 bits = kcore_leaf_cpuid_prot_bits(r1[2], r7[1], r7[2], r81[3], r0[0] >= 7);
+    if (bits < 0) panic("CPU lacks NX or SYSCALL");
+    cr4_prot_bits = (u64)bits;
     pcid_on = (cr4_prot_bits >> 17) & 1;
-    cpuid(0x80000001u, 0, r);
-    if ((r[3] & ((1u << 20) | (1u << 11))) != ((1u << 20) | (1u << 11))) panic("CPU lacks NX or SYSCALL");
 }
 static void syscall_msrs(void) {
-    wrmsr(0xc0000080u, rdmsr(0xc0000080u) | 0x801ull); /* EFER.SCE | NXE */
-    wrmsr(0xc0000081u, STAR_VAL);
-    wrmsr(0xc0000082u, (u64)(uintptr_t)syscall_entry);
-    wrmsr(0xc0000083u, 0); /* CSTAR: no compatibility-mode user code segment exists */
-    wrmsr(0xc0000084u, FMASK_VAL);
+    const struct { u32 m; u64 v; } ms[5] = {
+        {0xc0000080u, rdmsr(0xc0000080u) | 0x801ull}, {0xc0000081u, STAR_VAL},
+        {0xc0000082u, (u64)(uintptr_t)syscall_entry}, {0xc0000083u, 0}, {0xc0000084u, FMASK_VAL},
+    };
+    for (unsigned i = 0; i < 5; ++i) wrmsr(ms[i].m, ms[i].v);
     u32 r[4];
     cpuid(1, 0, r);
-    if (r[3] & (1u << 11)) { /* never inherit a SYSENTER entry point */
-        wrmsr(0x174, 0);
-        wrmsr(0x175, 0);
-        wrmsr(0x176, 0);
-    }
+    if (r[3] & (1u << 11)) /* never inherit a SYSENTER entry point */
+        for (u32 m = 0x174; m <= 0x176; ++m) wrmsr(m, 0);
 }
 static void gdt_tss_load(unsigned c) {
     struct tss64 *t = &tss[c];
     u64 base = (u64)(uintptr_t)t;
-    memset(t, 0, sizeof *t);
-    t->rsp[0] = (u64)(uintptr_t)(rsp0_stacks[c] + sizeof rsp0_stacks[c]);
-    for (unsigned k = 0; k < 5; ++k) t->ist[k] = (u64)(uintptr_t)(ist_stacks[c][k] + sizeof ist_stacks[c][k]);
-    t->iomap = sizeof *t;
+    u64 rsp0 = (u64)(uintptr_t)(rsp0_stacks[c] + sizeof rsp0_stacks[c]);
+    if (kcore_leaf_tss_fill((u8 *)t, sizeof *t, (i64)rsp0, (i64)(uintptr_t)ist_stacks[c], sizeof ist_stacks[c][0]) != 0)
+        panic("tss_fill");
     u64 *g = gdt[c];
     if (kcore_leaf_gdt_fill((u8 *)g, sizeof gdt[c], (i64)base, (i64)(sizeof *t - 1)) != 0) panic("gdt_fill");
     const struct table_ptr gdtr = {sizeof gdt[c] - 1, (u64)(uintptr_t)g};
@@ -409,16 +375,13 @@ static void cpu_init(unsigned c) {
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | cr4_prot_bits) : "memory");
     syscall_msrs();
-    wrmsr(0xc0000100u, 0);                  /* FS_BASE */
-    wrmsr(0xc0000101u, (u64)(uintptr_t)p);  /* GS_BASE (kernel) */
-    wrmsr(0xc0000102u, 0);                  /* KERNEL_GS_BASE: the Ring-3 GS base */
+    const struct { u32 m; u64 v; } gs_msrs[3] = {{0xc0000100u, 0}, {0xc0000101u, (u64)(uintptr_t)p}, {0xc0000102u, 0}};
+    for (unsigned i = 0; i < 3; ++i) wrmsr(gs_msrs[i].m, gs_msrs[i].v);
     u64 self, idx;
     __asm__ volatile("mov %%gs:0, %0; mov %%gs:8, %1" : "=r"(self), "=r"(idx));
     p->gs_ok = self == (u64)(uintptr_t)p && idx == c;
-    lapic_write(0x80, 0);
-    lapic_write(0xf0, 0x100 | VEC_SPURIOUS);
-    lapic_write(0x350, LVT_MASKED);
-    lapic_write(0x360, LVT_MASKED);
+    const struct { u32 off, v; } lap[4] = {{0x80, 0}, {0xf0, 0x100 | VEC_SPURIOUS}, {0x350, LVT_MASKED}, {0x360, LVT_MASKED}};
+    for (unsigned i = 0; i < 4; ++i) lapic_write(lap[i].off, lap[i].v);
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
 }
 /* Read back live control registers, MSRs and XCR0 and publish this CPU's protection snapshot. */
@@ -432,37 +395,39 @@ static void record_cpu_prot(struct percpu *p) {
         __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0u));
         xcr0 = ((u64)hi << 32) | lo;
     }
+    u64 ms[4];
+    static const u32 mid[4] = {0xc0000080u, 0xc0000082u, 0xc0000081u, 0xc0000084u};
+    for (unsigned i = 0; i < 4; ++i) ms[i] = rdmsr(mid[i]);
     p->cr0 = cr0;
     p->cr4 = cr4;
-    p->efer = rdmsr(0xc0000080u);
+    p->efer = ms[0];
     p->xcr0 = xcr0;
-    p->lstar = rdmsr(0xc0000082u);
-    p->star = rdmsr(0xc0000081u);
-    p->fmask = rdmsr(0xc0000084u);
-    u64 cr4_want = CR4_BASE | cr4_prot_bits | (xsave_mode ? CR4_OSXSAVE : 0);
-    p->prot_ok = (cr0 & (CR0_WANT | CR0_FPU_TRAP)) == CR0_WANT && (cr4 & cr4_want) == cr4_want &&
-                 (p->efer & EFER_WANT) == EFER_WANT && p->lstar == (u64)(uintptr_t)syscall_entry &&
-                 p->star == STAR_VAL && p->fmask == FMASK_VAL && xcr0 == xcr0_val && kernel_pt[0][0] == 0 &&
-                 rdmsr(0xc0000102u) == 0;
+    p->lstar = ms[1];
+    p->star = ms[2];
+    p->fmask = ms[3];
+    u64 snap[13] = {cr0, cr4, ms[0], xcr0, ms[1], ms[2], ms[3], rdmsr(0xc0000102u),
+                    xsave_mode, cr4_prot_bits, (u64)(uintptr_t)syscall_entry, xcr0_val, kernel_pt[0][0]};
+    p->prot_ok = (u64)(kcore_leaf_cpu_prot_ok((const u8 *)snap, sizeof snap) == 1);
     __atomic_store_n(&p->prot_gen, gen, __ATOMIC_RELEASE);
 }
 
 /* ---- Boot parameters, LAPIC calibration and AP bring-up ---- */
-static u64 cmdline_value(const char *s, const char *key) {
-    i64 sl = 0, kl = 0;
-    while (s[sl]) ++sl;
-    while (key[kl]) ++kl;
-    return (u64)kcore_leaf_cmdline_u64((const u8 *)s, sl + 1, (const u8 *)key, kl + 1);
-}
+_Static_assert(sizeof(struct hvm_start_info) == 56 && offsetof(struct hvm_start_info, cmdline_paddr) == 24 &&
+                   G_PVH_END == 28672,
+               "hvm_start_info ABI mismatch with capstone_kcore_leaves.aln");
 static void parse_boot(void) {
-    const struct hvm_start_info *si = (const void *)(uintptr_t)boot_info;
-    if (si->magic != 0x336ec578u || si->cmdline_paddr == 0 || si->cmdline_paddr >= G_PVH_END)
-        panic("PVH start_info without a command line");
-    const char *cmd = (const char *)(uintptr_t)si->cmdline_paddr;
-    tsc_khz = cmdline_value(cmd, "tsc_khz");
-    ncpu_req = cmdline_value(cmd, "cpus");
-    capstone_mode = cmdline_value(cmd, "capstone");
-    if (tsc_khz < 100000 || ncpu_req < 1 || ncpu_req > MAX_CPUS) panic("bad cpus= or tsc_khz= boot parameter");
+    const u8 *si = (const u8 *)(uintptr_t)boot_info;
+    u64 out[3];
+    i64 cp = kcore_leaf_parse_boot(si, sizeof(struct hvm_start_info), 0, 0, (u8 *)out, sizeof out);
+    if (cp < 0) panic("PVH start_info without a command line");
+    const u8 *cmd = (const u8 *)(uintptr_t)(u64)cp;
+    i64 clen = 0;
+    while (cmd[clen]) ++clen;
+    if (kcore_leaf_parse_boot(si, sizeof(struct hvm_start_info), cmd, clen + 1, (u8 *)out, sizeof out) != 0)
+        panic("bad cpus= or tsc_khz= boot parameter");
+    tsc_khz = out[0];
+    ncpu_req = out[1];
+    capstone_mode = out[2];
 }
 static void lapic_calibrate(void) {
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0xffffffff);
@@ -509,10 +474,8 @@ static void smp_boot(void) {
     }
     /* Multi-round minimum-RTT Cristian/NTP probe per AP: isolates true vCPU TSC skew from host
      * preemption noise and calibrates g_ap_tsc_offset_cyc[c] = (ap_tsc - bsp_mid) at min-RTT. */
-    u64 max_skew_cyc = 0, max_rtt_cyc = 0;
+    u64 tp[5] = {~0ull, 0, 0, 0, 0};
     for (unsigned c = 1; c < ncpu; ++c) {
-        u64 best_rtt = ~0ull, best_diff = 0;
-        i64 best_off = 0;
         for (unsigned r = 1; r <= TSC_PROBE_ROUNDS; ++r) {
             u64 tok = ((u64)c << 8) | (u64)r;
             u64 bsp_before = rdtsc_ser();
@@ -520,20 +483,13 @@ static void smp_boot(void) {
             while (__atomic_load_n(&g_tsc_probe_done, __ATOMIC_ACQUIRE) != tok) pause();
             u64 bsp_after = rdtsc_ser();
             u64 ap_tsc = __atomic_load_n(&g_tsc_probe_ap_tsc, __ATOMIC_ACQUIRE);
-            u64 rtt = bsp_after >= bsp_before ? (bsp_after - bsp_before) : 0ull;
-            if (r == 1 || rtt < best_rtt) {
-                best_rtt = rtt;
-                u64 bsp_mid = bsp_before + rtt / 2ull;
-                best_off = (i64)(ap_tsc - bsp_mid);
-                best_diff = ap_tsc >= bsp_mid ? (ap_tsc - bsp_mid) : (bsp_mid - ap_tsc);
-            }
+            (void)kcore_leaf_tsc_probe_step((u8 *)tp, sizeof tp, (i64)bsp_before, (i64)bsp_after, (i64)ap_tsc, (i64)r);
         }
-        g_ap_tsc_offset_cyc[c] = best_off;
-        if (best_diff > max_skew_cyc) max_skew_cyc = best_diff;
-        if (best_rtt > max_rtt_cyc) max_rtt_cyc = best_rtt;
+        g_ap_tsc_offset_cyc[c] = (i64)tp[2];
+        (void)kcore_leaf_tsc_probe_step((u8 *)tp, sizeof tp, 0, 0, 0, 0);
     }
-    g_max_vcpu_tsc_skew_us = tsc_khz ? (max_skew_cyc * 1000ull) / tsc_khz : 0ull;
-    g_max_vcpu_tsc_rtt_us = tsc_khz ? (max_rtt_cyc * 1000ull) / tsc_khz : 0ull;
+    g_max_vcpu_tsc_skew_us = tsc_khz ? (tp[3] * 1000ull) / tsc_khz : 0ull;
+    g_max_vcpu_tsc_rtt_us = tsc_khz ? (tp[4] * 1000ull) / tsc_khz : 0ull;
 }
 void kick_cpu(unsigned c) {
     if (c < ncpu && c != cpu_id()) ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK);
@@ -561,13 +517,7 @@ void resched_locked(u64 *f, unsigned c) {
     if (next < -1) panic("sched_tick rejected the scheduler table");
     finish_switch(c, prev, next);
 }
-static int live_domains(void) {
-    for (unsigned d = 0; d < ST_ND; ++d) {
-        u32 s = g32(st, ST_DOM(d) + D_STATE);
-        if (s == DS_RUNNABLE || s == DS_RUNNING || s == DS_BLOCKED) return 1;
-    }
-    return 0;
-}
+static int live_domains(void) { return kcore_leaf_kern_util(st, ST_LEN, 2, 0) == 1; }
 /* Mask the timer before EOI and publish `stopped` only after CR3 and accounting are final. */
 static int begin_stop_if_idle(struct percpu *p, i64 next) {
     if (next == -1 && __atomic_load_n((const u64 *)(st + ST_STOP), __ATOMIC_ACQUIRE) != 0 &&
@@ -722,16 +672,14 @@ _Noreturn void ap_main(u64 apic) {
     }
     ap_idle(&percpu[apic]);
 }
+_Static_assert(sizeof(struct percpu) == 256 && offsetof(struct percpu, tick_cycles) == 168 &&
+                   offsetof(struct percpu, syscalls) == 208 && offsetof(struct percpu, dirty_faults) == 232,
+               "percpu stats ABI mismatch with capstone_kcore_leaves.aln");
 void st_reset(void) {
-    memset(st, 0, sizeof st);
-    for (unsigned c = 0; c < MAX_CPUS; ++c) {
-        p64(st, ST_CPU(c) + P_CUR, (u64)-1);
-        p64(st, ST_CPU(c) + P_LAST, (u64)-1);
-        percpu[c].ticks = percpu[c].tick_cycles = percpu[c].faults = percpu[c].shoot_ipis = 0;
-        percpu[c].syscalls = percpu[c].sysret_fast = percpu[c].sysret_slow = percpu[c].dirty_faults = 0;
-    }
+    (void)kcore_leaf_kern_util(st, ST_LEN, 1, 0);
+    (void)kcore_leaf_kern_util((u8 *)percpu, sizeof percpu, 3, 0);
 }
-static void start_aps(u32 mask, u64 count) {
+void sched_start_aps(u32 mask, u64 count) {
     if (!count || count > 0xffffffffull) panic("AP timer count out of range");
     for (unsigned c = 1; c < ncpu; ++c)
         if (mask & (1u << c)) __atomic_store_n(&percpu[c].stopped, 0, __ATOMIC_RELAXED);
@@ -740,25 +688,23 @@ static void start_aps(u32 mask, u64 count) {
     for (unsigned c = 1; c < ncpu; ++c)
         if ((mask & (1u << c)) && ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK) != 0) panic("scheduler start IPI");
 }
+_Static_assert(offsetof(struct percpu, stopped) == 64 && offsetof(struct percpu, timer_on) == 56 &&
+                   offsetof(struct percpu, seen_cmd) == 88,
+               "percpu stop-wait ABI mismatch with capstone_kcore_leaves.aln");
 static int wait_stopped(u32 mask, u64 ms) {
-    u64 t0 = rdtsc();
-    u64 want_cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE);
-    for (unsigned c = 0; c < ncpu; ++c) {
-        if (!(mask & (1u << c))) continue;
-        while (!__atomic_load_n(&percpu[c].stopped, __ATOMIC_ACQUIRE) ||
-               __atomic_load_n(&percpu[c].timer_on, __ATOMIC_ACQUIRE) ||
-               (c > 0 && __atomic_load_n(&percpu[c].seen_cmd, __ATOMIC_ACQUIRE) != want_cmd)) {
-            if (c && ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK) != 0) return 0;
-            /* CPU 0's timer is off: open an interrupt window so a device completion routed here (VEC_BLK) can
-             * wake an AP sleeping in blk_kernel_read inside a syscall, letting it return and stop. */
-            if (c) __asm__ volatile("sti; pause; cli" ::: "memory");
-            delay_us(50);
-            if (rdtsc() - t0 > ms * tsc_khz) return 0;
-        }
+    u64 t0 = rdtsc(), wp[3] = {ncpu, mask, __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE)};
+    for (;;) {
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        i64 c = kcore_leaf_wait_stopped_cpu((const u8 *)percpu, sizeof percpu, (const u8 *)wp, sizeof wp);
+        if (c < 0) return 1;
+        if (c && ipi_send(LAPIC, LAPIC_LEN, c, 0x4000 | VEC_KICK) != 0) return 0;
+        /* CPU 0's timer is off: open an interrupt window so a device completion routed here (VEC_BLK) can
+         * wake an AP sleeping in blk_kernel_read inside a syscall, letting it return and stop. */
+        if (c) __asm__ volatile("sti; pause; cli" ::: "memory");
+        delay_us(50);
+        if (rdtsc() - t0 > ms * tsc_khz) return 0;
     }
-    return 1;
 }
-void sched_start_aps(u32 mask, u64 count) { start_aps(mask, count); }
 int sched_stop_aps(u32 mask) {
     spin_lock(&sched_lock);
     __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
@@ -772,7 +718,7 @@ int run_domains(u64 ms, u64 quantum_us, u64 *elapsed_us) {
     p64(st, ST_STOP, 0);
     run_timed_out = 0;
     sched_deadline = t0 + ms * tsc_khz;
-    start_aps(all & ~1u, count);
+    sched_start_aps(all & ~1u, count);
     start_timer(&percpu[0], count);
     while (!__atomic_load_n(&percpu[0].stopped, __ATOMIC_ACQUIRE)) __asm__ volatile("sti; hlt; cli" ::: "memory");
     *elapsed_us = (rdtsc() - t0) * 1000 / tsc_khz;
@@ -816,14 +762,11 @@ static int kernel_maps_ok(void) {
            kcore_leaf_check_kmaps_pd((const u8 *)kernel_pd, sizeof kernel_pd, (const u8 *)kernel_pd_mmio,
                                      sizeof kernel_pd_mmio, (const u8 *)meta, sizeof meta) == 1;
 }
+_Static_assert(sizeof(tss) == MAX_CPUS * 104 && sizeof(ist_stacks[0]) == 40960,
+               "TSS/IST array strides ABI mismatch with capstone_kcore_leaves.aln");
 static int ist_ok(void) {
-    static const u8 want[5][2] = {{8, 1}, {2, 2}, {18, 3}, {1, 4}, {14, 5}};
-    int ok = 1;
-    for (unsigned k = 0; k < 5; ++k) ok &= idt[want[k][0]].ist == want[k][1];
-    for (unsigned c = 0; c < ncpu; ++c)
-        for (unsigned k = 0; k < 5; ++k)
-            ok &= tss[c].ist[k] == (u64)(uintptr_t)(ist_stacks[c][k] + sizeof ist_stacks[c][k]);
-    return ok;
+    return kcore_leaf_ist_ok((const u8 *)idt, sizeof idt, (const u8 *)tss, sizeof tss,
+                             (i64)(uintptr_t)ist_stacks, (i64)ncpu) == 1;
 }
 void cmd_prot(void) {
     u64 want_gen = __atomic_add_fetch(&prot_req_gen, 1, __ATOMIC_RELEASE);
@@ -839,34 +782,24 @@ void cmd_prot(void) {
             }
             pause();
         }
-    int all = synced, smep = (cr4_prot_bits >> 20) & 1, smap = (cr4_prot_bits >> 21) & 1;
-    u64 umip_cpuid = umip_cpuid_bit();
-    int umip = (int)((percpu[0].cr4 >> 11) & 1);
-    u64 leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
-    for (unsigned c = 0; synced && c < ncpu; ++c) all &= (int)percpu[c].prot_ok;
+    u64 umip_cpuid = umip_cpuid_bit(), leaks = __atomic_load_n(&flag_leaks, __ATOMIC_RELAXED);
     int wx = kernel_maps_ok(), ist = ist_ok(), guard = sysret_guard_selftest(), page0 = kernel_pt[0][0] == 0;
-    print(all && wx && ist && guard && page0 && leaks == 0 && umip == (int)umip_cpuid ? "prot ok" : "prot fail");
+    u64 meta[8] = {(u64)synced, ncpu, cr4_prot_bits, umip_cpuid, leaks, (u64)wx, (u64)ist, (u64)guard | ((u64)page0 << 1)};
+    u64 out[11];
+    i64 pr = kcore_leaf_prot_summary((const u8 *)percpu, sizeof percpu, (const u8 *)meta, sizeof meta, (u8 *)out, sizeof out);
+    static const char *const k0[5] = {"cr0_em", "cr0_ts", "cr0_mp", "osfxsr", "osxsave"};
+    print((pr & 1) ? "prot ok" : "prot fail");
     kv("cpus", ncpu);
-    kv("cr0_em", (percpu[0].cr0 >> 2) & 1);
-    kv("cr0_ts", (percpu[0].cr0 >> 3) & 1);
-    kv("cr0_mp", (percpu[0].cr0 >> 1) & 1);
-    kv("osfxsr", (percpu[0].cr4 >> 9) & 1);
-    kv("osxsave", (percpu[0].cr4 >> 18) & 1);
+    for (unsigned k = 0; k < 5; ++k) kv(k0[k], out[k]);
     print(" xcr0=");
     hex(xcr0_val);
     print(xsave_mode ? " fpu=xsave" : " fpu=fxsave");
     kv("fpu_bytes", fpu_size);
-    kv("smep", (u64)smep);
-    kv("smap", (u64)smap);
-    kv("umip_cpuid", umip_cpuid);
-    kv("umip", (u64)umip);
-    kv("flag_leaks", leaks);
-    kv("pcid", pcid_on);
-    kv("sce", percpu[0].efer & 1);
-    kv("wx", (u64)wx);
-    kv("ist", ist ? 5 : 0);
-    kv("sysret_guard", (u64)guard);
-    kv("all_cpus", (u64)all);
+    static const char *const k1[10] = {"smep", "smap", "umip_cpuid", "umip", "flag_leaks",
+                                       "pcid", "sce",  "wx",         "ist",  "sysret_guard"};
+    u64 v1[10] = {out[5], out[6], umip_cpuid, out[7], leaks, pcid_on, out[8], (u64)wx, out[9], (u64)guard};
+    for (unsigned k = 0; k < 10; ++k) kv(k1[k], v1[k]);
+    kv("all_cpus", out[10]);
     print(page0 ? " page0=unmapped\n" : " page0=mapped\n");
 }
 
@@ -879,8 +812,7 @@ _Noreturn void kernel_main(void) {
     idt_init();
     protect_kernel();
     fpu_detect();
-    u64 apic_base = rdmsr(0x1bu);
-    if ((apic_base & (0x000ffffffffff000ull | 0xc00ull)) != (G_LAPIC | 0x800ull) || (lapic_read(0x20) >> 24) != 0)
+    if (!kcore_leaf_sys_check(3, (i64)rdmsr(0x1bu), (i64)(lapic_read(0x20) >> 24), 0, 0))
         panic("unexpected BSP xAPIC configuration");
     cpu_init(0);
     percpu[0].online = 1;
@@ -891,9 +823,9 @@ _Noreturn void kernel_main(void) {
     dev_boot();
     if (capstone_mode) capstone_boot_stage1();
     print("AlienOS unified x86-64");
-    kv("cpus", ncpu);
-    kv("tsc_khz", tsc_khz);
-    kv("lapic_khz", lapic_khz);
+    static const char *const bk[3] = {"cpus", "tsc_khz", "lapic_khz"};
+    u64 bv[3] = {ncpu, tsc_khz, lapic_khz};
+    for (unsigned i = 0; i < 3; ++i) kv(bk[i], bv[i]);
     print(xsave_mode ? " fpu=xsave" : " fpu=fxsave");
     print(pcid_on ? " pcid=on" : " pcid=off");
     print(dev_blk_ok() ? " blk=ok" : " blk=none");

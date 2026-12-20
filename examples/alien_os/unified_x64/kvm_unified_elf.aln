@@ -6,10 +6,7 @@
   (extern-c c-read-reg "ku_read_reg_file"
     ((path c-str) (min-sz u64) (max-sz u64) (out-ptr c-ptr) (out-len c-ptr)) -> i32)
   (extern-c c-free-buf "ku_free_buf" ((p c-ptr)) -> void)
-  (extern-c c-kimg-reset "ku_kimg_reset" () -> void)
-  (extern-c c-kimg-set "ku_kimg_set" ((img c-ptr) (size u64) (entry u64)) -> void)
-  (extern-c c-kimg-add-span "ku_kimg_add_span" ((lo u64) (file-hi u64) (off u64)) -> void)
-  (extern-c c-kimg-set-sha "ku_kimg_set_sha256" ((sha c-ptr)) -> void)
+  (extern-c c-kimg-stage "ku_kimg_stage" ((img c-ptr) (plan c-ptr) (plen u64)) -> void)
 
   ;; Validated PT_LOAD segment span for overlap, W^X page-sharing, and PVH entry checks.
   (struct ElfSpan (lo i64) (hi i64) (file-hi i64) (pg-lo i64) (pg-hi i64) (off i64) (flags i64))
@@ -215,12 +212,27 @@
               (ElfAcc-with-err acc "PVH entry not executable"))
              (t (ElfAcc-with-spans acc (reverse (ElfAcc-spans acc))))))))))
 
-  ;; Push validated PT_LOAD file-backed spans into C kimg table for vm_prep_thread copy.
-  (def- push-spans ((spans (list ElfSpan))) -> bool !ffi
-    (if (null spans) t
+  ;; Encode one 64-bit integer as 8 little-endian bytes.
+  (def- wr-u64 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 24) 255))
+         (bytes-byte (fxand (fxshr v 32) 255))
+         (bytes-byte (fxand (fxshr v 40) 255))
+         (bytes-byte (fxand (fxshr v 48) 255))
+         (bytes-byte (fxand (fxshr v 56) 255))))
+
+  ;; Encode validated PT_LOAD file-backed spans into raw little-endian bytes (24 B/span) in O(n).
+  (def- pack-spans-loop ((spans (list ElfSpan)) (acc (list str))) -> str
+    (if (null spans) (string-join (reverse acc) "")
       (let ((s (car spans)))
-        (c-kimg-add-span (ElfSpan-lo s) (ElfSpan-file-hi s) (ElfSpan-off s))
-        (push-spans (cdr spans)))))
+        (pack-spans-loop (cdr spans)
+          (cons (cat (wr-u64 (ElfSpan-lo s)) (wr-u64 (ElfSpan-file-hi s)) (wr-u64 (ElfSpan-off s))) acc)))))
+
+  ;; Encode validated PT_LOAD file-backed spans into raw little-endian bytes (24 B/span).
+  (def- pack-spans ((spans (list ElfSpan)) (acc str)) -> str
+    (cat acc (pack-spans-loop spans nil)))
 
   ;; Print pre-KVM ELF error messages matching kvm_unified contract and return nil.
   (def- fail-elf ((path str) (bad str)) -> bool !io
@@ -230,7 +242,7 @@
 
   ;; Read, validate, and stage the Xen PVH ELF64 kernel image before /dev/kvm opens.
   (def prepare-kernel-elf ((path str) (want-sha bool)) -> bool (!io !ffi)
-    (c-kimg-reset)
+    (c-kimg-stage 0 0 0)
     (let ((meta (ffi-alloc-buf 16)))
       (if (= meta 0)
         (fail-elf path "out of memory allocating ELF metadata buffer")
@@ -247,16 +259,17 @@
                     (acc (validate-elf img sz-fx)))
                (if (fx> (len (ElfAcc-err acc)) 0)
                  (progn (c-free-buf img) (fail-elf path (ElfAcc-err acc)))
-                 (progn
-                   (c-kimg-set img sz-fx (ElfAcc-entry acc))
-                   (push-spans (ElfAcc-spans acc))
-                   (if want-sha
-                     (let ((sbuf (ffi-alloc-buf 32)))
-                       (if (= sbuf 0)
-                         (progn (c-kimg-reset) (fail-elf path "out of memory allocating SHA-256 buffer"))
-                         (let ((dig (sha256 (ffi-read-str img sz-fx))))
-                           (ffi-write-bytes sbuf 32 dig)
-                           (c-kimg-set-sha sbuf)
-                           (ffi-free-buf sbuf 32)
-                           t)))
-                     t)))))))))))
+                 (let* ((spans (ElfAcc-spans acc))
+                        (sha (if want-sha (sha256 (ffi-read-str img sz-fx))
+                               (cat (wr-u64 0) (wr-u64 0) (wr-u64 0) (wr-u64 0))))
+                        (plan (cat (wr-u64 (ElfAcc-entry acc)) (wr-u64 sz-fx) (wr-u64 (length spans))
+                                   sha (pack-spans spans "")))
+                        (plen (len plan))
+                        (pbuf (ffi-alloc-buf plen)))
+                   (if (= pbuf 0)
+                     (progn (c-free-buf img) (fail-elf path "out of memory allocating ELF plan buffer"))
+                     (progn
+                       (ffi-write-bytes pbuf plen plan)
+                       (c-kimg-stage img pbuf plen)
+                       (ffi-free-buf pbuf plen)
+                       t))))))))))))
