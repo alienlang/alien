@@ -20,10 +20,9 @@
 #define A64_U_HEAP_HI              0x00000000005ff000ULL
 #endif
 
-/* ---- Region-3 AlienFS LBA bounds (8 MiB disk = 2048 x 4 KiB blocks; Region 3 = LBA 1026..2047) ---- */
+/* ---- Region-3 AlienFS LBA base (8 MiB disk = 2048 x 4 KiB blocks; Region 3 = LBA 1026..2047) ---- */
 #ifndef A64_REGION3_MIN_LBA
 #define A64_REGION3_MIN_LBA        1026U
-#define A64_REGION3_MAX_LBA        2048U
 #endif
 
 #ifndef A64_IPC_ABI_ONLY
@@ -33,123 +32,57 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* ---- Syscall numbers (exact parity with unified_a64.h) ---- */
-#define A64_SYS_EXIT               0ULL
+/* ---- Active EL0 syscall numbers (exact parity with unified_a64.h) ---- */
 #define A64_SYS_IPC_SEND_MOVE      6ULL
-#define A64_SYS_IPC_RECV           7ULL
 #define A64_SYS_IPC_WAIT           8ULL
-#define A64_SYS_DOMAIN_SPAWN       9ULL   /* disabled in CAPSTONE-A64-V1 -> AOS_ENOSYS */
-#define A64_SYS_DOMAIN_SPAWN_ELF   18ULL  /* disabled in CAPSTONE-A64-V1 -> AOS_ENOSYS */
 #define A64_SYS_BLK_IO             19ULL  /* BLK_OP_* (1..5) + NET_OP_TX_IDX(7)/RX_IDX(8) */
 #define A64_SYS_CAP32_OP           20ULL  /* SpaceEpoch subops (0..2) for files(3) only */
-#define A64_SYS_GPU_COMMIT         21ULL  /* deferred -> AOS_ENOSYS */
-#define A64_SYS_INP_RECV           22ULL  /* deferred -> AOS_ENOSYS */
 #define A64_SYS_DOM_IDENT          23ULL
 #define A64_SYS_FLOOR_OP           24ULL
 #define A64_SYS_DOMAIN_SPAWN_CERT  25ULL
 #define A64_SYS_SVC_READY          26ULL
 
 /* ---- Signed AOSI1-A64 domain IDs ---- */
-#define A64_DOM_KERNEL             1U
 #define A64_DOM_INIT               2U
 #define A64_DOM_FILES              3U
 #define A64_DOM_BLK                40U
 #define A64_DOM_NIC                46U
 
-/* ---- Seeded init(2) capability slots & floor ops ---- */
+/* ---- Seeded init(2) capability slots, floor ops & IPC flags ---- */
 #define A64_CAP_FLOOR_SLOT         0ULL
 #define A64_CAP_SPAWN_SLOT         1ULL
 #define A64_FLOOR_OP_READ          0ULL
 #define A64_FLOOR_OP_ADVANCE       1ULL
 #define A64_OUTCOME_CLEAN_NONE     0ULL
 #define A64_OUTCOME_COMMITTED      1ULL
-#define A64_OUTCOME_INDETERMINATE  3ULL
-
-/* ---- IPC send flags & SYS_BLK_IO subops ---- */
 #define A64_IPC_F_MOVE_PAGE        1ULL
 #define A64_IPC_F_REPLY            2ULL
-
 #define A64_BLK_OP_INIT            1ULL
 #define A64_BLK_OP_READ            2ULL
-#define A64_BLK_OP_WRITE           3ULL
-#define A64_BLK_OP_FLUSH           4ULL
 #define A64_BLK_OP_STATUS          5ULL
-#define A64_NET_OP_TX_IDX          7ULL
-#define A64_NET_OP_RX_IDX          8ULL
-
-/* ---- SpaceEpoch subops (SYS_CAP32_OP for files=3) ---- */
 #define A64_CAP32_EPOCH_READ       0ULL
 #define A64_CAP32_EPOCH_BEGIN      1ULL
 #define A64_CAP32_EPOCH_END        2ULL
 
-/* ---- Kernel errno codes (unified_a64.h) ---- */
+/* ---- Kernel errno & Capstone wire codes used by C SVC shells (full policy in a64_os_user_leaves.aln) ---- */
 #define A64_OK                     0LL
-#define A64_EPERM                  (-1LL)
-#define A64_ENOMEM                 (-12LL)
-#define A64_EFAULT                 (-14LL)
 #define A64_EBUSY                  (-16LL)
-#define A64_EEXIST                 (-17LL)
 #define A64_EINVAL                 (-22LL)
-#define A64_ENOSYS                 (-38LL)
-#define A64_ESTALE                 (-116LL)
-
-/* ---- Canonical Capstone wire error codes ---- */
 #define CAP_ERR_OK                 0U
-#define CAP_ERR_ARG                1U
-#define CAP_ERR_PATH               2U
-#define CAP_ERR_RIGHTS             3U
-#define CAP_ERR_STALE              5U
-#define CAP_ERR_STATE              7U
-#define CAP_ERR_PERM               9U
-#define CAP_ERR_ENOENT             10U
-#define CAP_ERR_EXIST              11U
-#define CAP_ERR_RO                 14U
-#define CAP_ERR_SIZE               17U
-#define CAP_ERR_LIMIT              18U
-#define CAP_ERR_NOSYS              19U
-#define CAP_ERR_CORRUPT            21U
-#define CAP_ERR_DEV_FAULT          24U
 #define CAP_ERR_NET_PROTO          28U
-#define CAP_ERR_AOSK_STALE         31U
-#define CAP_ERR_PQ_SIG             32U
-#define CAP_ERR_THR                33U
 
-/* ---- Section 2.2 IFC & AOSKBLK1 encrypted sector framing constants ---- */
-#define A64_IFC_MAX_CLS              3U
-#define A64_IFC_MAX_SINKS            63U
-#define A64_FILES_MAX_DOMS           64U
-#define A64_FILES_MAX_OBJS           32U
-#define A64_AOSKBLK1_SECTOR_BYTES    4096U
-#define A64_AOSKBLK1_HDR_BYTES       64U
-#define A64_AOSKBLK1_VERSION         0x0001U
-#define A64_AOSKBLK1_FLAG_SUPERBLOCK 0x0001U
-#define A64_AOSKBLK1_FLAGS_MASK      0x0001U
-#define A64_AOSKBLK1_MAX_PLEN        4032U
-#define A64_AOSKBLK1_MAX_FGEN        (1ULL << 48)
-#define A64_AOSKBLK1_MAX_BSEQ        (1U << 24)
-#define A64_AOSKBLK1_MAX_WCTR        (1U << 24)
+/* ---- Files state & AOSKBLK1 buffer sizing (framing/IFC policy in a64_os_user_leaves.aln) ---- */
+#define A64_FILES_MAX_DOMS         64U
+#define A64_FILES_MAX_OBJS         32U
+#define A64_AOSKBLK1_SECTOR_BYTES  4096U
 
-/* ---- Closed Capstone IPC opcodes ---- */
+/* ---- IPC opcodes used by C SVC shells (dispatch policy in a64_os_user_leaves.aln) ---- */
 #define OP_BLK_PING                0x00ffU
-#define OP_FS_STAT                 0x0100U
-#define OP_FS_READ                 0x0101U
-#define OP_FS_CREATE               0x0102U
-#define OP_FS_WRITE                0x0103U
-#define OP_FS_LIST                 0x0104U
-#define OP_FS_CTL_SET_OBJ_META     0x0110U
-#define OP_FS_CTL_SET_DOM_POLICY   0x0111U
-#define OP_FS_CTL_STORE_FENCE      0x0112U
 #define OP_FS_CTL_MOUNT_SEAL       0x0113U
 #define OP_NET_UDP_DIAL_SEND       0x0300U
-#define OP_NET_RECV                0x0302U
 #define OP_BLK_READ_4K             0x0400U
 #define OP_BLK_WRITE_4K            0x0401U
 #define OP_BLK_FLUSH               0x0402U
-#define OP_NIC_TX_RX_CTRL          0x0403U
-#define OP_INIT_SHUTDOWN           0x0500U
-#define OP_INIT_CHILD_FAULT        0x0501U
-
-/* Region-3 LBA bounds are defined in the shared A64_IPC_ABI_ONLY section above. */
 
 /* ---- IPC message word packing ---- */
 
@@ -166,24 +99,8 @@ static inline uint16_t a64_ipc_msg_op(uint64_t msg) {
   return (uint16_t)(msg & 0xffffU);
 }
 
-static inline uint16_t a64_ipc_msg_aux16(uint64_t msg) {
-  return (uint16_t)((msg >> 16) & 0xffffU);
-}
-
-static inline uint32_t a64_ipc_msg_arg30(uint64_t msg) {
-  return (uint32_t)((msg >> 32) & 0x3fffffffU);
-}
-
 static inline uint16_t a64_ipc_rep_err(uint64_t rep) {
   return (uint16_t)((rep >> 16) & 0xffffU);
-}
-
-static inline uint32_t a64_ipc_rep_outcome(uint64_t rep) {
-  return (uint32_t)((rep >> 32) & 0xfU);
-}
-
-static inline uint32_t a64_ipc_rep_val24(uint64_t rep) {
-  return (uint32_t)((rep >> 36) & 0xffffffU);
 }
 
 /* ---- Freestanding zero-FP/zero-libc byte helpers ---- */
@@ -248,21 +165,9 @@ static inline int64_t a64_svc6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a
   return a64_svc6_x2(nr, a0, a1, a2, a3, a4, a5, out_x1, NULL);
 }
 
-/* ---- Typed EL0 syscall wrappers (0..26) ---- */
-static inline void u_sys_exit(uint64_t code) {
-  (void)a64_svc6(A64_SYS_EXIT, code, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
-}
-
+/* ---- Typed EL0 syscall wrappers ---- */
 static inline int64_t u_sys_ipc_send_move(uint64_t dst_dom, uint64_t msg, uint64_t page_va, uint64_t flags) {
   return a64_svc6(A64_SYS_IPC_SEND_MOVE, dst_dom, msg, page_va, flags, 0ULL, 0ULL, NULL);
-}
-
-static inline int64_t u_sys_ipc_recv(uint64_t *out_src_word) {
-  return a64_svc6_x2(A64_SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_word, NULL);
-}
-
-static inline int64_t u_sys_ipc_wait(uint64_t *out_src_word) {
-  return a64_svc6_x2(A64_SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_word, NULL);
 }
 
 static inline int64_t u_sys_ipc_wait_ex(uint64_t *out_src_word, uint64_t *out_page_va) {

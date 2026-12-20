@@ -93,7 +93,8 @@
                      (entry (elf/load-guest-elf img ram)))
                 (if (fx< entry 0)
                   (progn (c-vm-free vm-ctx) (tpm/tpm-terminate) fail-res)
-                  (let* ((_bm (elf/populate-boot-media
+                  (let* ((_pt (elf/init-long-mode-pt ram))
+                         (_bm (elf/populate-boot-media
                                 ram tamper-ma tamper-both tamper-conflict tamper-rb tamper-ho
                                 tamper-dup-sec m5-mode custom-ma custom-mb rel-svn))
                          (sbuf (ffi-alloc-buf 512))
