@@ -25,6 +25,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "adm_test_helpers.h"
+
 extern int __real_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags);
 extern struct dirent *__real_readdir(DIR *dirp);
 extern ssize_t __real_pread(int fd, void *buf, size_t count, off_t offset);
@@ -33,17 +35,7 @@ int __wrap_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int fl
 struct dirent *__wrap_readdir(DIR *dirp);
 ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset);
 
-static int g_checks = 0;
-static int g_fails = 0;
-
-#define CHECK(cond, msg)                                                                           \
-    do {                                                                                           \
-        g_checks++;                                                                                \
-        if (!(cond)) {                                                                             \
-            g_fails++;                                                                             \
-            fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));                      \
-        }                                                                                          \
-    } while (0)
+#define count_open_fds adm_test_count_open_fds
 
 /* ---- Link-time fstatat hook ---- */
 static const char *g_fstatat_target = NULL;
@@ -111,304 +103,147 @@ ssize_t __wrap_pread(int fd, void *buf, size_t count, off_t offset) {
 }
 
 static void make_create_files(uint8_t *slot0, uint8_t *gen_buf, uint8_t *log_buf, AdmCreateFiles *cf) {
-    memset(slot0, 0, ADM_ADMN_SLOT_BYTES);
-    memcpy(slot0, "ADMN", 4u);
-    adm_put_le32(slot0 + 4, ADM_ADMN_VERSION);
-    adm_put_le64(slot0 + 8, 1u);
-    slot0[16] = ADM_DUR_MODE_NONE;
-    slot0[17] = ADM_DUR_CLASS_NONE;
-    adm_put_le64(slot0 + 20, 4194304u);
-    uint32_t crc = adm_crc32c(slot0, ADM_ADMN_SLOT_BYTES - 4u);
-    adm_put_le32(slot0 + ADM_ADMN_SLOT_BYTES - 4u, crc);
-
-    memset(gen_buf, 0xA5, 64u);
-    memset(log_buf, 0x5A, ADM_ADML_HEADER_BYTES);
-
-    memset(cf, 0, sizeof(*cf));
-    cf->manifest0 = slot0;
-    cf->manifest0_len = ADM_ADMN_SLOT_BYTES;
-    cf->genesis = gen_buf;
-    cf->genesis_len = 64u;
-    cf->log1_hdr = log_buf;
-    cf->log1_hdr_len = ADM_ADML_HEADER_BYTES;
-}
-
-static int count_open_fds(void) {
-    int n = 0;
-    for (int fd = 0; fd < 1024; fd++) {
-        if (fcntl(fd, F_GETFD) >= 0) {
-            n++;
-        }
-    }
-    return n;
+    adm_test_make_create_files(slot0, gen_buf, log_buf, ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf);
 }
 
 static void rm_rf_dir(const char *path) {
     DIR *d = opendir(path);
-    if (d == NULL) {
-        (void)unlink(path);
-        return;
-    }
+    if (d == NULL) { (void)unlink(path); return; }
     struct dirent *de;
     while ((de = __real_readdir(d)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-            continue;
-        }
-        char sub[1536];
-        snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char sub[1536]; snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
         struct stat st;
-        if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) {
-            rm_rf_dir(sub);
-        } else {
-            (void)unlink(sub);
-        }
+        if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) rm_rf_dir(sub); else (void)unlink(sub);
     }
-    closedir(d);
-    (void)rmdir(path);
+    closedir(d); (void)rmdir(path);
 }
 
 static void create_empty_file(const char *path) {
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     CHECK(fd >= 0, "create_empty_file");
-    if (fd >= 0) {
-        close(fd);
-    }
+    if (fd >= 0) close(fd);
+}
+
+static void set_fstatat_hook(const char *tgt, int err, int once, int max_hits) {
+    g_fstatat_target = tgt; g_fstatat_errno = err; g_fstatat_once = once; g_fstatat_hits = 0; g_fstatat_max_hits = max_hits;
 }
 
 static void test_wrapped_fstatat_enoent_and_eio(const char *tmpdir, AdmCreateFiles *cf) {
-    char root[512];
+    char root[512], eid[32], gp[1024], dp[1024], sp[1024];
     snprintf(root, sizeof(root), "%s/wrap_fstatat", tmpdir);
     CHECK(mkdir(root, 0700) == 0, "wrap: mkdir wrap_fstatat");
+    AdmStore st; CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap: init wrap_fstatat");
 
-    AdmStore st;
-    CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap: init wrap_fstatat");
-
-    /* 1. Persistent real fstatat ENOENT fails closed without spinning, both initially and on repeat. */
-    char eid[32];
-    CHECK(adm_store_create_edition(&st, "wghost", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
-                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
-          "wrap: create wghost");
-    char gp[1024], dp[1024];
+    CHECK(adm_store_create_edition(&st, "wghost", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf, eid, sizeof(eid)) == ADM_OK, "wrap: create wghost");
     snprintf(gp, sizeof(gp), "%s/wghost/ed-%s/ghost_wrap.tmp", root, eid);
     snprintf(dp, sizeof(dp), "%s/wghost/ed-%s/.destroying", root, eid);
+    snprintf(sp, sizeof(sp), "%s/wghost/ed-%s/sibling_wrap.tmp", root, eid);
     create_empty_file(gp);
 
-    g_fstatat_target = "ghost_wrap.tmp";
-    g_fstatat_errno = ENOENT;
-    g_fstatat_once = 0;
+    set_fstatat_hook("ghost_wrap.tmp", ENOENT, 0, 8);
+    CHECK(adm_store_destroy_name(&st, "wghost") == ADM_ERR_PERSIST_FAILED, "wrap: persistent real fstatat ENOENT returns PERSIST_FAILED");
+    CHECK(g_fstatat_hits >= 1 && g_fstatat_hits <= 3, "wrap: persistent real fstatat ENOENT does not spin");
+    CHECK(access(dp, F_OK) == 0, "wrap: .destroying marker stays intact after zero-progress delete failure");
     g_fstatat_hits = 0;
-    g_fstatat_max_hits = 8;
-    CHECK(adm_store_destroy_name(&st, "wghost") == ADM_ERR_PERSIST_FAILED,
-          "wrap: persistent real fstatat ENOENT returns PERSIST_FAILED");
-    CHECK(g_fstatat_hits >= 1 && g_fstatat_hits <= 3,
-          "wrap: persistent real fstatat ENOENT does not spin");
-    CHECK(access(dp, F_OK) == 0,
-          "wrap: .destroying marker stays intact after zero-progress delete failure");
-
-    /* Repeat destroy when only ghost_wrap.tmp remains: must stop in 1 pass (exactly 1 hit). */
-    g_fstatat_hits = 0;
-    CHECK(adm_store_destroy_name(&st, "wghost") == ADM_ERR_PERSIST_FAILED,
-          "wrap: repeat persistent real fstatat ENOENT returns PERSIST_FAILED");
+    CHECK(adm_store_destroy_name(&st, "wghost") == ADM_ERR_PERSIST_FAILED, "wrap: repeat persistent real fstatat ENOENT returns PERSIST_FAILED");
     CHECK(g_fstatat_hits == 1, "wrap: repeat persistent ENOENT stops after exactly 1 fstatat hit");
 
-    /* 2. Transient real fstatat ENOENT with a sibling entry makes progress and completes OK. */
-    char sp[1024];
-    snprintf(sp, sizeof(sp), "%s/wghost/ed-%s/sibling_wrap.tmp", root, eid);
     create_empty_file(sp);
-    g_fstatat_target = "ghost_wrap.tmp";
-    g_fstatat_errno = ENOENT;
-    g_fstatat_once = 1;
-    g_fstatat_hits = 0;
-    g_fstatat_max_hits = 8;
-    CHECK(adm_store_destroy_name(&st, "wghost") == ADM_OK,
-          "wrap: transient real fstatat ENOENT with sibling completes OK");
+    set_fstatat_hook("ghost_wrap.tmp", ENOENT, 1, 8);
+    CHECK(adm_store_destroy_name(&st, "wghost") == ADM_OK, "wrap: transient real fstatat ENOENT with sibling completes OK");
     CHECK(g_fstatat_hits == 1, "wrap: transient ENOENT fired once");
 
-    /* 3. Persistent real fstatat ENOENT alongside 70 real files fails closed without spinning. */
-    CHECK(adm_store_create_edition(&st, "wbatch", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
-                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
-          "wrap: create wbatch");
-    snprintf(gp, sizeof(gp), "%s/wbatch/ed-%s/ghost_batch.tmp", root, eid);
-    create_empty_file(gp);
+    CHECK(adm_store_create_edition(&st, "wbatch", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf, eid, sizeof(eid)) == ADM_OK, "wrap: create wbatch");
+    snprintf(gp, sizeof(gp), "%s/wbatch/ed-%s/ghost_batch.tmp", root, eid); create_empty_file(gp);
     for (int i = 0; i < 70; i++) {
-        char fp[1024];
-        snprintf(fp, sizeof(fp), "%s/wbatch/ed-%s/f%03d.tmp", root, eid, i);
-        int fd = open(fp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-        if (fd >= 0) close(fd);
+        char fp[1024]; snprintf(fp, sizeof(fp), "%s/wbatch/ed-%s/f%03d.tmp", root, eid, i);
+        int fd = open(fp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600); if (fd >= 0) close(fd);
     }
-    g_fstatat_target = "ghost_batch.tmp";
-    g_fstatat_errno = ENOENT;
-    g_fstatat_once = 0;
-    g_fstatat_hits = 0;
-    g_fstatat_max_hits = 10;
-    CHECK(adm_store_destroy_name(&st, "wbatch") == ADM_ERR_PERSIST_FAILED,
-          "wrap: 70 real files + persistent ENOENT returns PERSIST_FAILED");
-    CHECK(g_fstatat_hits >= 1 && g_fstatat_hits <= 4,
-          "wrap: 70 real files + persistent ENOENT terminates without spinning");
+    set_fstatat_hook("ghost_batch.tmp", ENOENT, 0, 10);
+    CHECK(adm_store_destroy_name(&st, "wbatch") == ADM_ERR_PERSIST_FAILED, "wrap: 70 real files + persistent ENOENT returns PERSIST_FAILED");
+    CHECK(g_fstatat_hits >= 1 && g_fstatat_hits <= 4, "wrap: 70 real files + persistent ENOENT terminates without spinning");
     g_fstatat_target = NULL;
-    CHECK(adm_store_destroy_name(&st, "wbatch") == ADM_OK,
-          "wrap: wbatch cleans up OK after clearing ENOENT hook");
+    CHECK(adm_store_destroy_name(&st, "wbatch") == ADM_OK, "wrap: wbatch cleans up OK after clearing ENOENT hook");
 
-    /* 4. Real fstatat EIO returns PERSIST_FAILED cleanly. */
-    CHECK(adm_store_create_edition(&st, "weio", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
-                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
-          "wrap: create weio");
-    snprintf(gp, sizeof(gp), "%s/weio/ed-%s/eio_wrap.tmp", root, eid);
-    create_empty_file(gp);
-    g_fstatat_target = "eio_wrap.tmp";
-    g_fstatat_errno = EIO;
-    g_fstatat_once = 1;
-    g_fstatat_hits = 0;
-    g_fstatat_max_hits = 8;
-    CHECK(adm_store_destroy_name(&st, "weio") == ADM_ERR_PERSIST_FAILED,
-          "wrap: real fstatat EIO returns PERSIST_FAILED");
+    CHECK(adm_store_create_edition(&st, "weio", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf, eid, sizeof(eid)) == ADM_OK, "wrap: create weio");
+    snprintf(gp, sizeof(gp), "%s/weio/ed-%s/eio_wrap.tmp", root, eid); create_empty_file(gp);
+    set_fstatat_hook("eio_wrap.tmp", EIO, 1, 8);
+    CHECK(adm_store_destroy_name(&st, "weio") == ADM_ERR_PERSIST_FAILED, "wrap: real fstatat EIO returns PERSIST_FAILED");
     CHECK(g_fstatat_hits == 1, "wrap: real fstatat EIO fired once");
-    CHECK(adm_store_destroy_name(&st, "weio") == ADM_OK,
-          "wrap: weio cleans up OK on retry");
-
-    g_fstatat_target = NULL;
-    adm_store_destroy(&st);
+    CHECK(adm_store_destroy_name(&st, "weio") == ADM_OK, "wrap: weio cleans up OK on retry");
+    g_fstatat_target = NULL; adm_store_destroy(&st);
 }
 
 static void test_wrapped_readdir_long_names(const char *tmpdir, AdmCreateFiles *cf) {
-    char root[512];
+    char root[512], eid[32], tp[1024], vp[1024], vtp[1200];
     snprintf(root, sizeof(root), "%s/wrap_readdir", tmpdir);
     CHECK(mkdir(root, 0700) == 0, "wrap: mkdir wrap_readdir");
+    AdmStore st; CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap: init wrap_readdir");
 
-    AdmStore st;
-    CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap: init wrap_readdir");
-
-    /* 1. Overlong d_name (256 and 1023 bytes) in edition root returns ADM_ERR_CORRUPT. */
-    char eid[32];
-    CHECK(adm_store_create_edition(&st, "wlong", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
-                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
-          "wrap: create wlong");
-    char tp[1024];
-    snprintf(tp, sizeof(tp), "%s/wlong/ed-%s/long_trigger.tmp", root, eid);
-    create_empty_file(tp);
-
-    g_readdir_trigger = "long_trigger.tmp";
-    g_readdir_long_len = 256u;
-    g_readdir_hits = 0;
-    CHECK(adm_store_destroy_name(&st, "wlong") == ADM_ERR_CORRUPT,
-          "wrap: 256-byte d_name in edition root returns CORRUPT");
+    CHECK(adm_store_create_edition(&st, "wlong", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf, eid, sizeof(eid)) == ADM_OK, "wrap: create wlong");
+    snprintf(tp, sizeof(tp), "%s/wlong/ed-%s/long_trigger.tmp", root, eid); create_empty_file(tp);
+    g_readdir_trigger = "long_trigger.tmp"; g_readdir_long_len = 256u; g_readdir_hits = 0;
+    CHECK(adm_store_destroy_name(&st, "wlong") == ADM_ERR_CORRUPT, "wrap: 256-byte d_name in edition root returns CORRUPT");
     CHECK(g_readdir_hits >= 1 && g_readdir_hits <= 2, "wrap: 256-byte readdir hook fired");
-
-    g_readdir_long_len = 1023u;
-    g_readdir_hits = 0;
-    CHECK(adm_store_destroy_name(&st, "wlong") == ADM_ERR_CORRUPT,
-          "wrap: 1023-byte d_name in edition root returns CORRUPT");
+    g_readdir_long_len = 1023u; g_readdir_hits = 0;
+    CHECK(adm_store_destroy_name(&st, "wlong") == ADM_ERR_CORRUPT, "wrap: 1023-byte d_name in edition root returns CORRUPT");
     CHECK(g_readdir_hits == 1, "wrap: 1023-byte readdir hook fired");
+    g_readdir_trigger = NULL; g_readdir_long_len = 0u;
+    CHECK(adm_store_destroy_name(&st, "wlong") == ADM_OK, "wrap: wlong destroys OK after clearing readdir hook");
 
-    g_readdir_trigger = NULL;
-    g_readdir_long_len = 0u;
-    CHECK(adm_store_destroy_name(&st, "wlong") == ADM_OK,
-          "wrap: wlong destroys OK after clearing readdir hook");
-
-    /* 2. Overlong d_name (256 bytes) inside vec_staging returns ADM_ERR_CORRUPT. */
-    CHECK(adm_store_create_edition(&st, "wlong_vs", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
-                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
-          "wrap: create wlong_vs");
-    char vp[1024], vtp[1200];
+    CHECK(adm_store_create_edition(&st, "wlong_vs", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf, eid, sizeof(eid)) == ADM_OK, "wrap: create wlong_vs");
     snprintf(vp, sizeof(vp), "%s/wlong_vs/ed-%s/vec_staging", root, eid);
     CHECK(mkdir(vp, 0700) == 0, "wrap: mkdir vec_staging");
-    snprintf(vtp, sizeof(vtp), "%s/vs_long_trigger.tmp", vp);
-    create_empty_file(vtp);
-
-    g_readdir_trigger = "vs_long_trigger.tmp";
-    g_readdir_long_len = 256u;
-    g_readdir_hits = 0;
-    CHECK(adm_store_destroy_name(&st, "wlong_vs") == ADM_ERR_CORRUPT,
-          "wrap: 256-byte d_name in vec_staging returns CORRUPT");
+    snprintf(vtp, sizeof(vtp), "%s/vs_long_trigger.tmp", vp); create_empty_file(vtp);
+    g_readdir_trigger = "vs_long_trigger.tmp"; g_readdir_long_len = 256u; g_readdir_hits = 0;
+    CHECK(adm_store_destroy_name(&st, "wlong_vs") == ADM_ERR_CORRUPT, "wrap: 256-byte d_name in vec_staging returns CORRUPT");
     CHECK(g_readdir_hits == 1, "wrap: vec_staging readdir hook fired");
-
-    g_readdir_trigger = NULL;
-    g_readdir_long_len = 0u;
-    CHECK(adm_store_destroy_name(&st, "wlong_vs") == ADM_OK,
-          "wrap: wlong_vs destroys OK after clearing readdir hook");
-
+    g_readdir_trigger = NULL; g_readdir_long_len = 0u;
+    CHECK(adm_store_destroy_name(&st, "wlong_vs") == ADM_OK, "wrap: wlong_vs destroys OK after clearing readdir hook");
     adm_store_destroy(&st);
 }
 
-/* Short-pread regression: 36B short WAL pread and 8B short .destroying pread MUST loop to true EOF! */
 static void test_wrapped_short_pread(const char *tmpdir, AdmCreateFiles *cf) {
-    char root[512];
+    char root[512], eid[ADM_EDITION_ID_BYTES + 1u], logp[1024], dp[1024], ndir[1024], ed_dir[64];
     snprintf(root, sizeof(root), "%s/wrap_pread", tmpdir);
     CHECK(mkdir(root, 0700) == 0, "wrap-pread: mkdir wrap_pread");
+    AdmStore st; CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap-pread: init");
+    CHECK(adm_store_create_edition(&st, "wsp", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE, 4194304u, cf, eid, sizeof(eid)) == ADM_OK, "wrap-pread: create wsp");
 
-    AdmStore st;
-    CHECK(adm_store_init(&st, root, tmpdir) == ADM_OK, "wrap-pread: init");
-    char eid[ADM_EDITION_ID_BYTES + 1u];
-    CHECK(adm_store_create_edition(&st, "wsp", ADM_DUR_MODE_NONE, ADM_DUR_CLASS_NONE,
-                                   4194304u, cf, eid, sizeof(eid)) == ADM_OK,
-          "wrap-pread: create wsp");
-
-    /* 1. Append 100B WAL frame payload after the 36B header (136B total), cap pread to 36B! */
-    char logp[1024];
     snprintf(logp, sizeof(logp), "%s/wsp/ed-%s/log-1.adml", root, eid);
-    uint8_t expected[136];
+    uint8_t expected[136], rbuf[4096], dbuf[256];
     memset(expected, 0x5A, 36u);
     for (size_t i = 0u; i < 100u; i++) expected[36u + i] = (uint8_t)(0x10u + (i & 0x7Fu));
-    int lfd = open(logp, O_WRONLY | O_TRUNC | O_CLOEXEC);
-    CHECK(lfd >= 0 && write(lfd, expected, sizeof(expected)) == (ssize_t)sizeof(expected),
+    CHECK(adm_test_write_file_flags(logp, O_WRONLY | O_CLOEXEC, expected, sizeof(expected)),
           "wrap-pread: write 136B log-1.adml fixture");
-    if (lfd >= 0) close(lfd);
 
-    AdmStoreOpenOpts oo;
-    memset(&oo, 0, sizeof(oo));
-    AdmStoreHandle h;
+    AdmStoreOpenOpts oo = {0}; AdmStoreHandle h; uint64_t out_sz = 0u; size_t out_rd = 0u, dlen = 0u;
     CHECK(adm_store_open_edition(&st, "wsp", &oo, &h) == ADM_OK, "wrap-pread: open wsp");
-
-    uint8_t rbuf[4096];
-    uint64_t out_sz = 0u;
-    size_t out_rd = 0u;
-    g_pread_max_chunk = 36u;
-    g_pread_short_hits = 0;
+    g_pread_max_chunk = 36u; g_pread_short_hits = 0;
     AdmStatus rst = adm_store_handle_read_small_ro(&h, "log-1.adml", 65536u, rbuf, sizeof(rbuf), &out_sz, &out_rd);
     g_pread_max_chunk = 0u;
-    CHECK(rst == ADM_OK && out_sz == 136u && out_rd == 136u && memcmp(rbuf, expected, 136u) == 0 &&
-              g_pread_short_hits >= 4,
+    CHECK(rst == ADM_OK && out_sz == 136u && out_rd == 136u && memcmp(rbuf, expected, 136u) == 0 && g_pread_short_hits >= 4,
           "wrap-pread: 36B short WAL pread reads all 136B to true EOF with 0 frame loss");
     adm_store_handle_close(&h);
 
-    /* 2. Write valid ADMD .destroying record (~70B), cap pread to 8B! */
-    AdmDestroyRec drec;
-    memset(&drec, 0, sizeof(drec));
-    drec.mode = ADM_DUR_MODE_NONE;
-    drec.cls = ADM_DUR_CLASS_NONE;
-    snprintf(drec.ed_id, sizeof(drec.ed_id), "%s", eid);
-    snprintf(drec.enc_name, sizeof(drec.enc_name), "%s", "wsp");
-    uint8_t dbuf[256];
-    size_t dlen = 0u;
-    CHECK(adm_admd_encode(&drec, dbuf, sizeof(dbuf), &dlen) == ADM_OK && dlen > 32u,
-          "wrap-pread: encode valid ADMD .destroying record");
-    char dp[1024];
+    AdmDestroyRec drec = { .mode = ADM_DUR_MODE_NONE, .cls = ADM_DUR_CLASS_NONE };
+    snprintf(drec.ed_id, sizeof(drec.ed_id), "%s", eid); snprintf(drec.enc_name, sizeof(drec.enc_name), "%s", "wsp");
+    CHECK(adm_admd_encode(&drec, dbuf, sizeof(dbuf), &dlen) == ADM_OK && dlen > 32u, "wrap-pread: encode valid ADMD .destroying record");
     snprintf(dp, sizeof(dp), "%s/wsp/ed-%s/.destroying", root, eid);
-    int dfd = open(dp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    CHECK(dfd >= 0 && write(dfd, dbuf, dlen) == (ssize_t)dlen, "wrap-pread: write .destroying");
-    if (dfd >= 0) close(dfd);
+    CHECK(adm_test_write_file_flags(dp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, dbuf, dlen),
+          "wrap-pread: write .destroying");
 
-    char ndir[1024], ed_dir[64];
-    snprintf(ndir, sizeof(ndir), "%s/wsp", root);
-    snprintf(ed_dir, sizeof(ed_dir), "ed-%s", eid);
-    int nfd = open(ndir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    CHECK(nfd >= 0, "wrap-pread: open name dir");
-    AdmEdClass cls;
-    g_pread_max_chunk = 8u;
-    g_pread_short_hits = 0;
+    snprintf(ndir, sizeof(ndir), "%s/wsp", root); snprintf(ed_dir, sizeof(ed_dir), "ed-%s", eid);
+    int nfd = open(ndir, O_RDONLY | O_DIRECTORY | O_CLOEXEC); CHECK(nfd >= 0, "wrap-pread: open name dir");
+    AdmEdClass cls; g_pread_max_chunk = 8u; g_pread_short_hits = 0;
     AdmStatus cst = adm_store_classify_edition(&st, nfd, "wsp", ed_dir, &cls);
-    g_pread_max_chunk = 0u;
-    if (nfd >= 0) close(nfd);
+    g_pread_max_chunk = 0u; if (nfd >= 0) close(nfd);
     CHECK(cst == ADM_OK && cls.state == ADM_ED_DESTROYING && cls.has_destroying && g_pread_short_hits >= 4,
           "wrap-pread: 8B short .destroying pread classifies ADM_ED_DESTROYING cleanly");
-
-    /* Open under 8B short pread MUST honor .destroying (finishes destruction -> NOT_FOUND, never resurrects!). */
-    g_pread_max_chunk = 8u;
-    g_pread_short_hits = 0;
-    AdmStatus ost = adm_store_open_edition(&st, "wsp", &oo, &h);
-    g_pread_max_chunk = 0u;
-    CHECK(ost == ADM_ERR_NOT_FOUND && g_pread_short_hits >= 4,
-          "wrap-pread: 8B short .destroying pread rejects open with ADM_ERR_NOT_FOUND (no resurrection)");
+    g_pread_max_chunk = 8u; g_pread_short_hits = 0;
+    AdmStatus ost = adm_store_open_edition(&st, "wsp", &oo, &h); g_pread_max_chunk = 0u;
+    CHECK(ost == ADM_ERR_NOT_FOUND && g_pread_short_hits >= 4, "wrap-pread: 8B short .destroying pread rejects open with ADM_ERR_NOT_FOUND (no resurrection)");
     adm_store_destroy(&st);
 }
 
