@@ -792,6 +792,61 @@
     (print "[OK] cr19_w21_delimiter_and_stack (pipe-safe refs/operands + 100k O(1) stack + O(N+M_vis) HAMT)")
     t))
 
+;; Builds an n-entry pointer-identical done list repeating entry d.
+(def- repeat-done-ptr ((n i64) (d (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (fx<= n 0) acc (repeat-done-ptr (fx- n 1) d (cons d acc))))
+
+;; Regression gate: singleton need-lines skips consecutive pointer-duplicate done entries in O(M + K)
+;; and preserves exact matching for head-of-done, nil-head, structural-copy, adjacent-dup, and repeated-nil cases.
+(def- gate-singleton-done-bigo! () -> bool !io
+  (let* ((miss-exp '("  cvt.u64.u32 %rd28, %r0;" "  cvt.u64.u32 %rd29, %r1;"
+                     "  mul.lo.u64 %rd28, %rd28, %rd29;" "  setp.gt.u64 %p29, %rd28, 4294967295;"
+                     "  or.pred %p28, %p28, %p29;" "  setp.lt.u64 %p29, %rd10, %rd28;"
+                     "  or.pred %p28, %p28, %p29;"))
+         (dup-exp (append miss-exp '("  setp.lt.u64 %p29, %rd11, %rd28;"
+                                     "  or.pred %p28, %p28, %p29;")))
+         (p3999 (repeat-tail-1 3999 nil))
+         (f-need (append p3999 '("%r1")))
+         (f-peer (append p3999 '("%r2")))
+         (d-miss (append p3999 '("%r9")))
+         (d-run (cons '("%r8") (repeat-done-ptr 25000 d-miss nil)))
+         (n-one (list (cons "%rd10" f-need)))
+         (n-two (list (cons "%rd10" f-need) (cons "%rd11" f-peer)))
+         (t0 (sys-time-ns))
+         (r-two (mp/need-lines n-two d-run))
+         (t1 (sys-time-ns))
+         (r-one (mp/need-lines n-one d-run))
+         (t2 (sys-time-ns))
+         (two-us (fx/ (fx- t1 t0) 1000))
+         (one-us (fx/ (fx- t2 t1) 1000))
+         (lim-us (let ((s (fx* two-us 8))) (if (fx> s 25000) s 25000))))
+    (check "singleton nil need matched by nil at head of done"
+           (null (mp/need-lines (list (cons "%rd19" nil)) '(nil))))
+    (check "singleton need matched only at head of 2-entry done emits nothing"
+           (null (mp/need-lines (list (cons "%rd10" (list "%r0" "%r1")))
+                                (list (list "%r0" "%r1") '("%r9" "1")))))
+    (check "singleton need matched by non-eq structural copy after miss in done"
+           (null (mp/need-lines (list (cons "%rd10" (list "%r0" "%r1")))
+                                (list '("%r9" "1") (list "%r0" "%r1")))))
+    (check "two adjacent structurally-equal needs with nil done emit one product and both compares"
+           (equal (mp/need-lines (list (cons "%rd10" (list "%r0" "%r1"))
+                                       (cons "%rd11" (list "%r0" "%r1")))
+                                 nil)
+                  dup-exp))
+    (check "singleton need skips repeated nil entries in done and finds later match"
+           (null (mp/need-lines (list (cons "%rd10" '("%r0" "%r1")))
+                                (list nil nil '("%r0" "%r1")))))
+    (check "singleton need returns exact PTX on repeated miss done"
+           (equal (mp/need-lines (list (cons "%rd10" '("%r0" "%r1")))
+                                 '(("%r9" "1") ("%r9" "1")))
+                  miss-exp))
+    (check "singleton need-lines O(M + K) consecutive pointer-dup skip matches 2-need trie scaling"
+           (and (fx= (length r-two) 24002)
+                (fx= (length r-one) 12001)
+                (fx< one-us lim-us)))
+    (print (cat "[OK] cr19_w21_singleton_done_bigo (one=" (str one-us) "us two=" (str two-us) "us lim=" (str lim-us) "us)"))
+    t))
+
 ;; Entry point: runs Gate 1 (CPU), Gate 2a/3 (GPU driver + sanitizers), Gate 2b (CUDA-Graph A/B/A).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir "cr19_w21_ple_"
@@ -799,6 +854,7 @@
       (gate-caps! dir)
       (gate-contracts-and-fd!)
       (gate-delimiter-and-stack!)
+      (gate-singleton-done-bigo!)
       (gate-ptxas! dir)
       (if (not (cuda-enabled-p))
         (if (cuda-required-p) (error "m13_cr19_ple_multilevel_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
