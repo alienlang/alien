@@ -299,12 +299,6 @@ static int32_t amoe_forward_impl(
     if (!pre_routed && logits_is_bf16 != 0 && logits_is_bf16 != 1) return AMOE_ERR_INVALID_ARG;
 
     const AlienMoeConfig &c = eng->cfg;
-    if (num_tokens == 0) {
-        if (x_bytes > 0 && !x_bf16) return AMOE_ERR_INVALID_ARG;
-        if (y_out_bytes > 0 && !y_out_bf16) return AMOE_ERR_INVALID_ARG;
-        return AMOE_OK;
-    }
-
     size_t req_x = (size_t)num_tokens * (size_t)c.hidden_dim * 2u;
     size_t req_y = req_x;
     AmoeSpan sp_x{}, sp_y{}, sp_a{}, sp_b{};
@@ -326,6 +320,7 @@ static int32_t amoe_forward_impl(
     if (amoe_spans_overlap(sp_y, sp_x) || amoe_spans_overlap(sp_y, sp_a) ||
         amoe_spans_overlap(sp_y, sp_b) || amoe_overlaps_bound_weights(eng, sp_y))
         return AMOE_ERR_INVALID_ARG;
+    if (num_tokens == 0) return AMOE_OK;
 
     int capturing = 0;
     if (!amoe_stream_capturing(stream, &capturing)) return AMOE_ERR_CUDA;
@@ -458,25 +453,6 @@ int32_t alien_moe_gate_dispatch(
     } else if (out_aux_loss_bytes != 0) {
         return AMOE_ERR_INVALID_ARG;
     }
-
-    AmoeSpan arena_sp{(uintptr_t)eng->arena, eng->arena_bytes};
-    AmoeSpan bias_sp{(uintptr_t)eng->w.router_bias, eng->w.router_bias_bytes};
-    for (int i : {2, 3, 7}) {
-        if (amoe_spans_overlap(arena_sp, sp_out[i]) ||
-            amoe_spans_overlap(bias_sp, sp_out[i]) ||
-            (eng->weights_bound && amoe_overlaps_bound_weights(eng, sp_out[i])))
-            return AMOE_ERR_INVALID_ARG;
-    }
-    if (num_tokens == 0) {
-        if (amoe_spans_overlap(sp_out[2], sp_out[3]) || amoe_spans_overlap(sp_out[2], sp_out[7]) ||
-            amoe_spans_overlap(sp_out[3], sp_out[7])) return AMOE_ERR_INVALID_ARG;
-        if (cudaMemsetAsync(out_counts, 0, E * 4u, stream) != cudaSuccess ||
-            cudaMemsetAsync(out_offsets, 0, (E + 1u) * 4u, stream) != cudaSuccess ||
-            (out_aux_loss && cudaMemsetAsync(out_aux_loss, 0, 4u, stream) != cudaSuccess))
-            return AMOE_ERR_CUDA;
-        return AMOE_OK;
-    }
-
     if ((st = amoe_require_span(x_bf16, x_bytes, (size_t)num_tokens * D * 2u, 16u, &sp_in[0])) != AMOE_OK) return st;
     if ((st = amoe_require_span(router_logits, logits_bytes, (size_t)num_tokens * E * (logits_is_bf16 ? 2u : 4u), 16u, &sp_in[1])) != AMOE_OK) return st;
     if ((st = amoe_require_span(out_topk_idx, out_topk_idx_bytes, M * 4u, 16u, &sp_out[0])) != AMOE_OK) return st;
@@ -485,15 +461,23 @@ int32_t alien_moe_gate_dispatch(
     if ((st = amoe_require_span(out_w_perm, out_w_perm_bytes, M * 4u, 16u, &sp_out[5])) != AMOE_OK) return st;
     if ((st = amoe_require_span(out_x_perm, out_x_perm_bytes, M * D * 2u, 16u, &sp_out[6])) != AMOE_OK) return st;
 
+    AmoeSpan arena_sp{(uintptr_t)eng->arena, eng->arena_bytes};
     if (amoe_spans_overlap(arena_sp, sp_in[0]) || amoe_spans_overlap(arena_sp, sp_in[1]))
         return AMOE_ERR_INVALID_ARG;
     for (int i = 0; i < 8; ++i) {
-        if (amoe_spans_overlap(arena_sp, sp_out[i]) || amoe_spans_overlap(bias_sp, sp_out[i]) ||
-            (eng->weights_bound && amoe_overlaps_bound_weights(eng, sp_out[i])) ||
+        if (amoe_spans_overlap(arena_sp, sp_out[i]) ||
+            amoe_overlaps_bound_weights(eng, sp_out[i]) ||
             amoe_spans_overlap(sp_in[0], sp_out[i]) || amoe_spans_overlap(sp_in[1], sp_out[i]))
             return AMOE_ERR_INVALID_ARG;
         for (int j = i + 1; j < 8; ++j)
             if (amoe_spans_overlap(sp_out[i], sp_out[j])) return AMOE_ERR_INVALID_ARG;
+    }
+    if (num_tokens == 0) {
+        if (cudaMemsetAsync(out_counts, 0, E * 4u, stream) != cudaSuccess ||
+            cudaMemsetAsync(out_offsets, 0, (E + 1u) * 4u, stream) != cudaSuccess ||
+            (out_aux_loss && cudaMemsetAsync(out_aux_loss, 0, 4u, stream) != cudaSuccess))
+            return AMOE_ERR_CUDA;
+        return AMOE_OK;
     }
 
     int32_t g = (num_tokens + AMOE_ROUTER_WARPS_PER_CTA - 1) / AMOE_ROUTER_WARPS_PER_CTA;
