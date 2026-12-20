@@ -617,7 +617,7 @@
                     (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                     (xa-air-term-src tm) (xa-air-term-attrs tm)))))
       (xa-air-r3ul-clone (cdr bids) blocks vren bset-n sfx x k
-        (cons (xa-air-mk-blk -1 bn nps nis ntm (xa-air-blk-attrs blk)) acc)))))
+        (cons (xa-air-mk-blk -1 bn nps nis ntm (xa-air-r2u-ren-battrs (xa-air-blk-attrs blk) bset-n sfx nil)) acc)))))
 (def- xa-air-r3ul-scan ((blocks vec) (b i64) (nb i64) bi pred-cnt def-m)
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)))
@@ -2186,7 +2186,7 @@
            (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil) (xa-air-term-src tm) (xa-air-term-attrs tm))))
            (nat (if (fx= b b0) (cons "r3wg-done" (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil)) (xa-air-blk-attrs blk))))
       (xa-air-r3wg-clone-blks (cdr bids) b0 sp blocks vren bset-n sfx base lk kmin kmax def-m len-m
-        (cons (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm nat) acc)))))
+        (cons (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm (xa-air-r2u-ren-battrs nat bset-n sfx nil)) acc)))))
 (def- xa-air-r3wg-mark-cold ((blocks vec) (b i64) (nb i64) (b0 i64) (hb i64) h-is dset nb0 acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (let* ((blk (vec-ref blocks b))
@@ -2457,7 +2457,7 @@
            (iv1 (if (and (not (null sp)) (has body b)) (xa-air-r3mb-fold-is iv0 0 (vec-len iv0) b sp idom nb def-m nil) iv0))
            (nis (xa-air-r2u-ren-insts iv1 0 (vec-len iv1) vren bset-n "" "" sfx nil)) (nps (xa-air-r2u-ren-dsts (xa-air-blk-params blk) vren nil))
            (tm (xa-air-blk-term blk)) (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil) (xa-air-term-src tm) (xa-air-term-attrs tm))))
-           (nat (if (fx= b h) (cons flag (xa-air-blk-attrs blk)) (xa-air-blk-attrs blk))))
+           (nat (xa-air-r2u-ren-battrs (if (fx= b h) (cons flag (xa-air-blk-attrs blk)) (xa-air-blk-attrs blk)) bset-n sfx nil)))
       (xa-air-r3ml-clone (cdr bids) h flag blocks vren bset-n sfx sp body idom nb def-m (cons (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) nps nis ntm nat) acc)))))
 ;; Drop block params whose non-self incoming edges all carry the same dominating operand (O(B+E*P) via `inc-m` + Euler intervals).
 (def- xa-air-r3ss-elim-inv (fn (rem i64))

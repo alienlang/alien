@@ -436,7 +436,7 @@
            (targs1 (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil) pmap nil))
            (tm1 (xa-air-mk-term (xa-air-term-op tm) targs1 (xa-air-term-src tm) (xa-air-term-attrs tm))))
       (xa-air-r4d2-clone-base (cdr bbids) blocks vren bset-n sfx pmap
-        (cons (xa-air-mk-blk -1 bnm ps1 iv1 tm1 (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil)) acc)))))
+        (cons (xa-air-mk-blk -1 bnm ps1 iv1 tm1 (xa-air-r2u-ren-battrs (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil) bset-n sfx nil)) acc)))))
 
 ;; Dispatch `sl_blk` in original `F`: `lsub == K+step -> F__r4d2`, `lsub == K+2*step -> F__r4d3`, else `F`!
 (def- xa-air-r4d2-patch-orig (fn spec d2nm d3nm)
@@ -1630,7 +1630,7 @@
                   (xa-air-mk-jmp (xa-air-bref cont-nm targs1))
                   (xa-air-mk-term top targs1 (xa-air-term-src tm) (xa-air-term-attrs tm)))))
       (xa-air-r4ml-clone-blks (cdr bbids) blocks vren bset-n sfx pmap cont-nm
-        (cons (xa-air-mk-blk -1 bnm ps1 iv1 tm1 (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil)) acc)))))
+        (cons (xa-air-mk-blk -1 bnm ps1 iv1 tm1 (xa-air-r2u-ren-battrs (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil) bset-n sfx nil)) acc)))))
 
 (def xa-air-r4ml-ren-params (ps vren acc)
   (if (null ps) (reverse acc)
@@ -2132,7 +2132,7 @@
                   (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                   (xa-air-term-src tm) (xa-air-term-attrs tm))))
       (xa-air-r4en-ren-blks blks (fx+ b 1) nb vren bset-n sfx
-        (cons (xa-air-mk-blk -1 bnm ps1 iv1 tm1 (xa-air-blk-attrs blk)) acc)))))
+        (cons (xa-air-mk-blk -1 bnm ps1 iv1 tm1 (xa-air-r2u-ren-battrs (xa-air-blk-attrs blk) bset-n sfx nil)) acc)))))
 
 (def- xa-air-r4en-call-free-p ((blks vec) (b i64) (nb i64))
   (if (fx>= b nb) t

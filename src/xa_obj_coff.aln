@@ -1011,7 +1011,9 @@
     (cond
       ((not name-ok) nil)
       (has-f64
-       (let* ((u (xa-be-leaf-unbox-air-tags (car hit) params ret-ty))
+       (let* ((u (xa-be-leaf-unbox-air-tags-mod (car hit)
+                   (if (xa-be-leaf-fn-has-calls-p (car hit)) (xa-be-leaf-idx-fn-map idx) nil)
+                   params ret-ty))
               (cl (if (or (null u) (xa-be-leaf-fn-has-bail-p (car u))) nil
                     (xa-be-x64-leaf-compile-clone-tags (car u) flbl c-sym params (cdr u) win64-p td))))
          (if (null cl) nil (cons cl (cdr u)))))
@@ -1042,7 +1044,7 @@
 (def- xa-be-x64-leaf-compile-clone-tags (lfn flbl c-sym params tags win64-p td)
   (let* ((ra-tgt (if win64-p (xa-be-x64-leaf-ra-tgt-win64) (xa-be-x64-leaf-ra-tgt-sysv)))
          (fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
-         (cr (xa-be-x64-compile-fn-ra-sv-td-nhr lfn fm (map) (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
+         (cr (xa-be-x64-compile-fn-ra-sv-td-nhr lfn fm (xa-be-leaf-ctx-data-map c-sym nil) (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
     (if (or (xa-air-err-p cr) (not (null (xa-cmod-xcmdata (nth 1 (cdr cr))))))
       nil
       (xa-be-x64-leaf-clone-ir-opts (nth 0 (cdr cr)) flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
@@ -1155,7 +1157,8 @@
 ;; Compile a unified AArch64 AIR-L clone with `ret-conv = nil` and tag-derived tagged-argument registers.
 (def xa-be-a64-leaf-compile-clone-tags (lfn flbl c-sym ps tags)
   (let* ((fm (put (map) (xa-air-fn-name lfn) (list flbl "")))
-         (cr (xa-be-a64-compile-fn-with-tgt-sv-nhr lfn fm (map) (xa-cmod-new) nil t (xa-be-a64-leaf-ra-tgt) (map) nil))
+         (dm (put (xa-be-leaf-ctx-data-map c-sym nil) 'xa-fs-no-rodata t))
+         (cr (xa-be-a64-compile-fn-with-tgt-sv-nhr lfn fm dm (xa-cmod-new) nil t (xa-be-a64-leaf-ra-tgt) (map) nil))
          (rc (xa-be-leaf-count-regs ps 0 0)))
     (if (or (xa-air-err-p cr) (not (null (xa-cmod-xcmdata (nth 1 (cdr cr))))))
       nil

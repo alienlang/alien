@@ -1969,7 +1969,9 @@
       (xa-air-r4d3-clone-sub blks (fx+ b 1) nb vren bset-n sfx pmap cont-nm strip-lh
         (cons
           (xa-air-mk-blk -1 (cat (str (xa-air-blk-name blk)) sfx) ps1 iv1 tm1
-            (if strip-lh (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil) (xa-air-blk-attrs blk)))
+            (xa-air-r2u-ren-battrs
+              (if strip-lh (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil) (xa-air-blk-attrs blk))
+              bset-n sfx nil))
           acc)))))
 ;; Find the unique direct call to `d2nm` inside instruction vector `iv`, or return a negative sentinel.
 (def- xa-air-r4d3-find-call-iv ((iv vec) (i i64) (n i64) d2nm hit)

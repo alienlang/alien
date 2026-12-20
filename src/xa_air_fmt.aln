@@ -1811,13 +1811,36 @@
     (let* ((d (car ds)) (nm (xa-air-v-dst-name d)) (nv (get vren nm)))
       (xa-air-r2u-ren-dsts (cdr ds) vren (cons (if (null nv) d (cons nv (cdr d))) acc)))))
 
+;; Remap an `"ffi-fast-<old-blk>"` site token by appending `sfx` when `<old-blk>` is cloned in `lset-n`.
+(def- xa-air-r2u-ren-ffi-tok (tok lset-n sfx)
+  (if (and (stringp tok) (fx> (len tok) 9) (string-eq-at tok 0 "ffi-fast-")
+           (has lset-n (sub tok 9 (len tok))))
+    (cat tok sfx)
+    tok))
+
+;; Remap any `(ffi-cold "ffi-fast-<old-blk>")` attribute in `iattrs` when `<old-blk>` is cloned in `lset-n`.
+(def- xa-air-r2u-ren-iattrs (iattrs lset-n sfx acc)
+  (if (null iattrs) (reverse acc)
+    (let* ((a (car iattrs))
+           (na (if (and (pairp a) (equal (car a) "ffi-cold") (pairp (cdr a)))
+                 (list "ffi-cold" (xa-air-r2u-ren-ffi-tok (nth 1 a) lset-n sfx)) a)))
+      (xa-air-r2u-ren-iattrs (cdr iattrs) lset-n sfx (cons na acc)))))
+
+;; Remap any `"ffi-fast-<old-blk>"` block attribute in `battrs` when `<old-blk>` is cloned in `lset-n`.
+(def xa-air-r2u-ren-battrs (battrs lset-n sfx acc)
+  (if (null battrs) (reverse acc)
+    (xa-air-r2u-ren-battrs (cdr battrs) lset-n sfx (cons (xa-air-r2u-ren-ffi-tok (car battrs) lset-n sfx) acc))))
+
 (def xa-air-r2u-ren-insts ((insts vec) (i i64) (n i64) vren lset-n hname nxt-h sfx acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (let ((ins (vec-ref insts i)))
+    (let* ((ins (vec-ref insts i))
+           (ia0 (xa-air-inst-attrs ins))
+           (ia1 (if (and (pairp ia0) (equal (str (xa-air-inst-op ins)) "call.rt"))
+                  (xa-air-r2u-ren-iattrs ia0 lset-n sfx nil) ia0)))
       (xa-air-r2u-ren-insts insts (fx+ i 1) n vren lset-n hname nxt-h sfx
         (cons (xa-air-mk-inst (xa-air-r2u-ren-dsts (xa-air-inst-dsts ins) vren nil)
                 (xa-air-inst-op ins) (xa-air-r2u-ren-ops (xa-air-inst-args ins) vren lset-n hname nxt-h sfx nil)
-                (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
+                (xa-air-inst-facts ins) (xa-air-inst-src ins) ia1) acc)))))
 
 (def xa-air-r2u-strip-lh (at acc)
   (if (null at) (reverse acc)
@@ -1851,7 +1874,8 @@
                   (t (xa-air-mk-term (xa-air-term-op tm)
                        (xa-air-r2u-ren-ops (xa-air-term-args tm) vren lset-n hname nxt-h sfx nil)
                        (xa-air-term-src tm) (xa-air-term-attrs tm)))))
-           (nat (if (fx= b hbid) (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil) (xa-air-blk-attrs blk))))
+           (nat0 (if (fx= b hbid) (xa-air-r2u-strip-lh (xa-air-blk-attrs blk) nil) (xa-air-blk-attrs blk)))
+           (nat (if (null nat0) nil (xa-air-r2u-ren-battrs nat0 lset-n sfx nil))))
       (xa-air-r2u-clone-copy (cdr lbids) hbid blocks hname nxt-h lset-n sfx vren exit-on-true ivb-nm vk pin-p
         (cons (xa-air-mk-blk -1 bn nps nis ntm nat) acc)))))
 
@@ -1945,9 +1969,10 @@
          (vren-t (xa-air-r2u-build-vren defkeys tsfx (map)))
          (ht-tas (xa-air-r2u-ren-ops (xa-air-term-args (xa-air-blk-term hblk)) vren-t lset-n hname ht-nm tsfx nil))
          (ht-ntm (xa-air-mkt1 "jump" (if exit-on-true (nth 1 ht-tas) (nth 2 ht-tas)) (xa-air-term-src (xa-air-blk-term hblk)) nil))
+         (ht-at0 (xa-air-r2u-strip-lh (xa-air-blk-attrs hblk) nil))
          (ht-blk (xa-air-mk-blk -1 ht-nm (xa-air-r2u-ren-dsts (xa-air-blk-params hblk) vren-t nil)
                    (xa-air-r2u-ren-insts (xa-air-blk-insts hblk) 0 (vec-len (xa-air-blk-insts hblk)) vren-t lset-n hname ht-nm tsfx nil)
-                   ht-ntm (xa-air-r2u-strip-lh (xa-air-blk-attrs hblk) nil)))
+                   ht-ntm ht-at0))
          (he-cl (if (not he-clone-p) nil
                   (let* ((he-is (xa-air-r2u-ren-he-insts (xa-air-blk-insts he-blk) 0 (vec-len (xa-air-blk-insts he-blk)) vren-t nil))
                          (he-tm (xa-air-blk-term he-blk))
@@ -2183,7 +2208,8 @@
   (cond ((null tat) t)
         ((let ((s (str (if (pairp (car tat)) (car (car tat)) (car tat)))))
            (or (equal s "r3wg-done") (equal s "lv-bce-fh") (and cur-cold (equal s "cold"))
-               (and (not has-wdisp) (equal s "lv-wfh"))))
+               (and (not has-wdisp) (equal s "lv-wfh"))
+               (and (fx> (len s) 9) (string-eq-at s 0 "ffi-fast-"))))
          (xa-air-r2j-attrs-ok-p (cdr tat) cur-cold has-wdisp))
         (t nil)))
 
@@ -2564,8 +2590,10 @@
                   (xa-air-mk-term (xa-air-term-op tm)
                     (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (xa-air-term-args tm) vren bset-n "" "" sfx nil)
                       (put (map) v (list 'imm-i k)) nil)
-                    (xa-air-term-src tm) (xa-air-term-attrs tm)))))
-      (xa-air-r2eq-clone (cdr bids) blocks vren bset-n sfx v k (cons (xa-air-mk-blk -1 bn nps nis ntm (xa-air-blk-attrs blk)) acc)))))
+                    (xa-air-term-src tm) (xa-air-term-attrs tm))))
+           (bat (xa-air-blk-attrs blk))
+           (nat (if (null bat) nil (xa-air-r2u-ren-battrs bat bset-n sfx nil))))
+      (xa-air-r2eq-clone (cdr bids) blocks vren bset-n sfx v k (cons (xa-air-mk-blk -1 bn nps nis ntm nat) acc)))))
 
 (def xa-air-opt-r2-split-dom-eq-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (at (xa-air-fn-attrs fn)))

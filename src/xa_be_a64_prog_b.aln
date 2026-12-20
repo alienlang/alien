@@ -2635,7 +2635,9 @@
     (cond
       ((not ok-hdr) nil)
       (has-f64
-       (let* ((u (xa-be-leaf-unbox-air-tags (car hit) ps rt))
+       (let* ((u (xa-be-leaf-unbox-air-tags-mod (car hit)
+                   (if (xa-be-leaf-fn-has-calls-p (car hit)) (xa-be-leaf-idx-fn-map idx) nil)
+                   ps rt))
               (cl (if (or (null u) (xa-be-leaf-fn-has-bail-p (car u))) nil
                     (xa-be-a64-leaf-compile-clone-tags (car u) flbl c-sym ps (cdr u)))))
          (if (null cl) nil (cons cl (cdr u)))))
