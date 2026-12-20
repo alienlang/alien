@@ -1012,7 +1012,8 @@
               (t162 (run-a64-t73 t161 acr-comp alien-cli qemu work-dir verbose))
               (t163 (run-a64-t74 t162 acr-comp alien-cli qemu verbose))
               (t164 (run-a64-t74-uring t163 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t164 acr-comp alien-cli qemu verbose)))
+              (t165 (run-a64-t75 t164 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t165 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary"
                      (if (fx> sn 1) (cat " [shard " (str si) "/" (str sn) ", total-slots=" (str (at final 3)) "]") "")
                      ": PASS=" (str (at final 0)) " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
@@ -1195,6 +1196,16 @@
            (o2 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 240 verbose (list "-O2") env " O2 W=4")))
       (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " O2 W=8"))
     (record-skip tly "t74_acr_uring_rtt_slab_hyst [aarch64]: build/alien CLI not found")))
+
+;; Verify cap-exempt lifecycle signal delivery (trapped EXIT, local DOWN, remote DOWN) under ALIEN_ACR_MAX_MBOX on AArch64.
+(def- run-a64-t75 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t75_acr_mbox_lifecycle_signals")
+           (o2 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 180 verbose
+                 (list "-O2") nil " O2 W=4")))
+      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 180 verbose
+        (list "-O2" "--gc-size" "65536") nil " O2 W=4 GC64K"))
+    (record-skip tly "t75_acr_mbox_lifecycle_signals [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **285** Lean 4 proof files prove **12,190 public / 16,375 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **285** Lean 4 proof files prove **12,203 public / 16,397 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked Wire/DNS/WebSocket/ASN.1/QUIC Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`, `make verify-ws-checked`, `make verify-asn1-checked`, `make verify-quic-checked`, `make verify-tv-x86`, `make verify-tv-validators`
@@ -535,8 +535,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (18 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 18
-  - **Public Theorems:** 1,722
-  - **Total Theorems:** 1,888
+  - **Public Theorems:** 1,735
+  - **Total Theorems:** 1,910
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including [`ChaseLevDequeSafety.lean`](../bench/verify/acr/ChaseLevDequeSafety.lean) with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsaProofs`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -838,8 +838,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **285**
-  - **Public Theorems:** **12,190**
-  - **Total Theorems:** **16,375**
+  - **Public Theorems:** **12,203**
+  - **Total Theorems:** **16,397**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

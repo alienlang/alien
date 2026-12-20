@@ -56,7 +56,7 @@ w)))(if(!= marked 0)(call-void\"rt_acr_reactor_cancel_actor\"target))))))(routin
 kind 3)(progn(store i32 p 22(trunc i32 6))($x4 p 26 110)($x4 p 27 111)($x4 p 28 112)($x4 p 29 114)($x4 p
 30 111)($x4 p 31 99)($x4 p 32 0)(set! plen 33))(progn(store i32 p 22(trunc i32 5))($x4 p 26 101)($x4 p 27
 114)($x4 p 28 114)($x4 p 29 111)($x4 p 30 114)($x4 p 31 0)(set! plen 32))))($x45 enc 16 plen)(if(<=(call
-\"rt_acr_deliver_msg\"dst_act enc 0)0)(call-void\"rt_w2p_msg_free\"enc)))))"))
+\"rt_acr_deliver_msg\"dst_act enc 4)0)(call-void\"rt_w2p_msg_free\"enc)))))"))
 
 ;; Collect local link, unlink, liveness and trap-exit entry points.
 (def- xa-acr-links-link-api ()
@@ -131,7 +131,8 @@ delivered(call\"rt_acr_deliver_msg\"dst enc 0))($x13 is_norm(if(and(== dst self_
 i64->ptr dst)8)0))(progn(call-void\"rt_w2p_msg_free\"enc)(set! enc 0)(call-void\"rt_acr_desc_release\"dst)
 (call-void\"rt_fatal_str\"(data\"acr_d_msg_killed\"))(ret(true)))(call-void\"rt_acr_otp_force_exit\"dst)))
 )(call-void\"rt_acr_desc_release\"dst)))(if(and(!= enc 0)(<= delivered 0))(call-void\"rt_w2p_msg_free\"enc
-))))(ret(true))))))))(routine\"rt_acr_propagate_links\"(($x7 dying_act is_err))->()(attrs noguard)($x9(mlk
+))(if(== delivered -2)(progn(call-void\"rt_gc_oom\")(ret(nil))))(if(< delivered 0)(progn(call-void
+\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil))))))(ret(true))))))))(routine\"rt_acr_propagate_links\"(($x7 dying_act is_err))->()(attrs noguard)($x9(mlk
 (+ dying_act 64)links 0)(call-void\"rt_spin_lock\"mlk)(set! links($x6 dying_act 176))($x45 dying_act 176 0
 )(call-void\"rt_spin_unlock\"mlk)($x13 links(ret))($x8(nid(load-acq i64(i64->ptr(sym-addr\"rt_node_id\"))0
 )lid(and($x6 dying_act 0)4294967295)raw_pid(or(shl nid 32)lid)cur links)(while(!= cur 0)($x9(peer(and($x6
@@ -185,7 +186,7 @@ set! plen 43))(if(== reason_code 2)(progn(store i32 p 33(trunc i32 6))($x4 p 37 
 39 112)($x4 p 40 114)($x4 p 41 111)($x4 p 42 99)($x4 p 43 0)(set! plen 44))(progn(store i32 p 33(trunc i32
 13))($x4 p 37 58)($x4 p 38 110)($x4 p 39 111)($x4 p 40 99)($x4 p 41 111)($x4 p 42 110)($x4 p 43 110)($x4 p
 44 101)($x4 p 45 99)($x4 p 46 116)($x4 p 47 105)($x4 p 48 111)($x4 p 49 110)($x4 p 50 0)(set! plen 51)))))
-($x45 enc 16 plen)(if(<=(call\"rt_acr_deliver_msg\"dst_act enc 0)0)(call-void\"rt_w2p_msg_free\"enc)))))(
+($x45 enc 16 plen)(if(<=(call\"rt_acr_deliver_msg\"dst_act enc 4)0)(call-void\"rt_w2p_msg_free\"enc)))))(
 routine\"rt_acr_rmon_handle_down\"(($x7 peer_node conn_gen ref remote_pid reason_code))->()(attrs noguard)
 (if(or(< reason_code 0)(> reason_code 3)(!=(shr remote_pid 32)peer_node))(ret))($x9(lk(sym-addr
 \"acr_rmon_lock\")hd(sym-addr\"acr_rmon_head\")wl 0 node 0)(call-void\"rt_spin_lock\"lk)($x9(cur($x6 hd 0)
@@ -356,12 +357,12 @@ old i64(load-acq i64(i64->ptr fp)0)))($x45 last 0 old)(let-mv((_seen i64)(ok b1)
 old first)($x15 ok done 1))))))(routine\"rt_acr_mlane_push\"((act i64)(word i64))->(i64)(attrs noguard)(
 impl(acr-lib(ret 0)))($x14(!=(load-acq i64(i64->ptr(sym-addr\"acr_sim_seed\"))0)0)0)(let*((mcap i64(
 load-acq i64(i64->ptr(sym-addr\"acr_max_mbox\"))0))(hp i64(sym-addr\"acr_mlane_head\"))(h i64(load-acq i64
-(i64->ptr hp)0)))($x14(or(< mcap 65536)(>=(+(+(+(shr h 48)(load-acq i64(i64->ptr act)168))(load-acq i64(
+(i64->ptr hp)0)))($x14(or(!=(and h 1)0)(< mcap 65536)(>=(+(+(+(shr h 48)(and(load-acq i64(i64->ptr act)168)4294967295))(load-acq i64(
 i64->ptr act)224))8192)mcap))0)(if(>=(shr h 48)64)(let((mlk i64(+ act 64)))(if(==(xchg i64(i64->ptr mlk)0
 1)0)(let((sr i64(call\"rt_acr_mlane_spill_locked\"act)))($x48 mlk 0 0)($x14(< sr 0)0)(set! h(load-acq i64(
-i64->ptr hp)0))))))($x14(>=(shr h 48)4096)0)(let((n i64(call\"rt_acr_mlane_node\"))(done i64 0))($x14(== n
-0)0)($x45 n 8 word)(while(== done 0)($x45 n 0(and h 281474976710655))(let-mv((seen i64)(ok b1))(cas i64(
-i64->ptr hp)0 h(or n(shl(+(shr h 48)1)48)))(if ok(set! done 1)(progn(set! h seen)(if(>=(shr h 48)4096)(let
+i64->ptr hp)0))))))($x14(or(!=(and h 1)0)(>=(shr h 48)4096))0)(let((n i64(call\"rt_acr_mlane_node\"))(done i64 0))($x14(== n
+0)0)($x45 n 8 word)(while(== done 0)($x45 n 0(and h 281474976710652))(let-mv((seen i64)(ok b1))(cas i64(
+i64->ptr hp)0 h(or n(shl(+(shr h 48)1)48)))(if ok(set! done 1)(progn(set! h seen)(if(or(!=(and h 1)0)(>=(shr h 48)4096))(let
 ((slot i64(call\"rt_acr_mag_slot\"127696)))($x45 n 0($x6 slot 0))($x45 slot 0 n)(ret 0)))))))(if(and(== h
 0)(!=(load-acq i64(i64->ptr act)120)0))(progn(xadd i64(i64->ptr act)152 1)(sys-void futex(+ act 152)129 1
 0 0 0)))(if(!=($x6(sym-addr\"acr_wake_stats\")0)1)(call-void\"rt_acr_wake_stat_k\"6))(ret 1))))"))
@@ -392,7 +393,7 @@ call-void\"rt_acr_timer_remove_locked\"w act))($x3(i64->ptr act)16 0 128 0)(call
 0))(call-void\"rt_acr_wake_sleeping_peer\"w))))(routine\"rt_acr_glane_push\"(($x7 act word))i64(impl(
 acr-lib(ret 0)))($x8(mcap(load-acq i64(i64->ptr(sym-addr\"acr_max_mbox\"))0)hp(+ act 152)h(load-acq i64(
 i64->ptr hp)0))($x12(and h 1)(ret -3))($x14(or(==(and h 2)0)(< mcap 65536)(>=(shr h 48)4096))0)($x9(dm(+(
-shr h 48)(load-acq i64(i64->ptr act)168)))(if(>=(+ dm 12288)mcap)($x9(plen($x13(load-acq i64(i64->ptr act)
+shr h 48)(and(load-acq i64(i64->ptr act)168)4294967295)))(if(>=(+ dm 12288)mcap)($x9(plen($x13(load-acq i64(i64->ptr act)
 112)(load-acq i64(i64->ptr act)224)0))($x14(>=($x40 dm plen 8192)mcap)0))))($x8(mw($x6(+(tc-load base)
 122896)0)slot(if(!= mw 0)(+($x6 mw 48)127696)0)n(if(!= slot 0)($x6 slot 0)0)done 0)(if(!= n 0)($x45 slot 0
 ($x6 n 0))(set! n(call\"rt_acr_mlane_node\")))($x14(== n 0)0)($x45 n 8 word)(while(== done 0)($x11(!=(and
@@ -400,10 +401,16 @@ h 3)2)($x45 n 0($x6 slot 0))($x45 slot 0 n)(ret($x12(and h 1)-3 0)))($x11(>=(shr
 slot 0))($x45 slot 0 n)(ret 0))($x45 n 0(and h 281474976710652))(let-mv((seen i64)(ok b1))(cas i64(
 i64->ptr hp)0 h($x20(or n 2)(+(shr h 48)1)48))(if ok(set! done 1)(progn(spin-hint)(set! h seen)))))(if(==(
 load-acq i64(i64->ptr act)16)4)(call-void\"rt_acr_glane_wake\"act))(ret 1))))(routine
-\"rt_acr_glane_spill_locked\"((act i64))i64($x8(hp(+ act 152)h0(load-acq i64(i64->ptr hp)0))($x14(or(==(
-shr h0 48)0)(!=(and h0 1)0))0)($x9(c(xchg i64(i64->ptr hp)0 2))($x13(shr c 48)(ret 0))($x9(rem(call
-\"rt_acr_mlane_append_chain\"act(call\"rt_acr_mlane_reverse\"(and c 281474976710652))))($x11(!= rem 0)(
-call-void\"rt_acr_mlane_free_list\"rem)(ret -2))(ret 0)))))"))
+\"rt_acr_glane_spill_locked\"((act i64))i64($x8(hp(+ act 152)h0(load-acq i64(i64->ptr hp)0))($x14(!=(and
+h0 1)0)0)($x8(mcap(load-acq i64(i64->ptr(sym-addr\"acr_max_mbox\"))0)dlen(and($x6 act 168)4294967295)plen
+($x13(load-acq i64(i64->ptr act)112)(load-acq i64(i64->ptr act)224)0)nh(if(and(>= mcap 65536)(>=($x40(+
+dlen plen)(shr h0 48)8192)mcap))0 2))($x14(and(==(shr h0 48)0)(or(== nh 2)(==(and h0 2)0)))0)($x9(c(xchg
+i64(i64->ptr hp)0 nh))($x13(shr c 48)(ret 0))($x9(rem(call\"rt_acr_mlane_append_chain\"act(call
+\"rt_acr_mlane_reverse\"(and c 281474976710652))))($x11(!= rem 0)(call-void\"rt_acr_mlane_free_list\"rem)(
+ret -2))(if(and(== nh 2)(>= mcap 65536)(>=($x40(and($x6 act 168)4294967295)plen 8192)mcap))($x9(c2(xchg
+i64(i64->ptr hp)0 0))($x12(shr c2 48)($x9(rem2(call\"rt_acr_mlane_append_chain\"act(call
+\"rt_acr_mlane_reverse\"(and c2 281474976710652))))($x11(!= rem2 0)(call-void\"rt_acr_mlane_free_list\"
+rem2)(ret -2))))))(ret 0))))))"))
 
 ;; Emit batched worker local ID allocation and worker send-target cache helpers.
 (def- xa-acr-links-fast-helpers ()
@@ -579,10 +586,14 @@ as i64(tc-load old-alt-start))(ae i64(tc-load old-alt-end)))(if(and(!= rb 0)(u> 
 re))(sys-void madvise rb(- re rb)15)(if(and(!= ns 0)(u> ne ns))(sys-void madvise ns(- ne ns)15)))(if(!=(
 and as 1)0)(let*((sb i64(and as -2))(rr i64(- ae sb)))(if(and(!= os 0)(u> rr 0))(sys-void madvise os rr 15
 ))(if(and(!= sb 0)(u> rr 0))(sys-void madvise sb rr 15)))(if(and(!= os 0)(u> oe os))(sys-void madvise os(-
-oe os)15))))))(portable(ret))))(routine\"rt_acr_ensure_main\"()->(i64)(attrs noguard)(let*((mp i64(
+oe os)15))))))(portable(ret))))(routine\"rt_acr_ensure_max_mbox\"()->(i64)(attrs noguard)(if(!=(load-acq
+i64(i64->ptr(sym-addr\"acr_max_mbox_inited\"))0)0)(ret(load-acq i64(i64->ptr(sym-addr\"acr_max_mbox\"))0)
+))(let((m i64(call\"rt_acr_parse_env_u64\"(val->i64(data\"acr_d_env_max_mbox\"))19 1000000 1 100000000)))
+($x48(sym-addr\"acr_max_mbox\")0 m)($x48(sym-addr\"acr_max_mbox_inited\")0 1)(ret m)))(routine
+\"rt_acr_ensure_main\"()->(i64)(attrs noguard)(let*((mp i64(
 sym-addr\"acr_main_act\"))(cur i64(load-acq i64(i64->ptr mp)0)))($x14(!= cur 0)cur)(let((lk i64(sym-addr
 \"acr_main_lock\")))(call-void\"rt_spin_lock\"lk)(set! cur(load-acq i64(i64->ptr mp)0))(if(!= cur 0)(progn
-(call-void\"rt_spin_unlock\"lk)(ret cur)))(let((act i64(call\"rt_acr_desc_alloc\")))(if(== act 0)(progn(
+(call-void\"rt_spin_unlock\"lk)(ret cur)))(call\"rt_acr_ensure_max_mbox\")(let((act i64(call\"rt_acr_desc_alloc\")))(if(== act 0)(progn(
 call-void\"rt_spin_unlock\"lk)(call-void\"rt_gc_oom\")(ret 0)))(let((ap ptr(i64->ptr act)))(store i64 ap 0
 1)(store i64 ap 8 -1)(store i64 ap 16 7)(store i64 ap 32 0)(store-rel i64 ap 88 1)(store val ap 104(nil)))
 (let((tk i64(tc-load thread-kind)))(if(==(and tk 4294967295)0)(let((nid i64(load-acq i64(i64->ptr(sym-addr
@@ -979,6 +990,203 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                          (or (<= ql 4) (== (and ql 15) 0)))))
             (call-void "rt_acr_wake_sleeping_peer" w)))))))
 
+;; Return the armed-lane (-2 immutability, 48 cases) and threshold-crossing spill-freeze forms for the self-test.
+(def- xa-acr-links-mbox-guard-armed-form ()
+  '(let ((mcap i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_mbox")) 0)))
+     (if (>= mcap 65536)
+       (let* ((edge i64 (- mcap 8192))
+              (old_ga i64 (load-acq i64 (i64->ptr (sym-addr "acr_glane_any")) 0))
+              (p_raw i64 (call "rt_perm_alloc_try" 48))
+              (lnode i64 (if (!= p_raw 0) (and (+ p_raw 15) -16) 0))
+              (lnode2 i64 (if (!= lnode 0) (+ lnode 16) 0))
+              (aenc i64 (call "rt_acr_msg_alloc")))
+         (if (or (== lnode 0) (== aenc 0))
+           (set! ok 0)
+           (progn
+             ;; 6. All 48 armed-lane -2 negative cases: 2 lanes (main, green) x 2 data levels (0, mcap-8192) x
+             ;;    12 invalid calls (all 7 non-tag-2 mode-5 tags, modes 6/7, sig_cnt=2^31-1 mode 5 & 4, sig_cnt=2^31).
+             ;;    Every call must return -2 leaving lane header, mailbox head/tail/inline, wake_seq, ovf, and
+             ;;    packed act+168 byte-identical (no spill, no freeze, no disarm).
+             (store i64 (i64->ptr lnode) 0 0) (store i64 (i64->ptr lnode) 8 336)
+             (let ((d_idx i64 0))
+               (while (< d_idx 2)
+                 (let ((base_d i64 (if (== d_idx 0) 0 edge))
+                       (lane i64 0))
+                   (while (< lane 2)
+                     (let* ((hp i64 (if (== lane 0) (sym-addr "acr_mlane_head") (+ act 152)))
+                            (armed_h i64 (or (if (== lane 0) lnode (or lnode 2)) (shl 1 48)))
+                            (c_idx i64 0))
+                       (store i64 (i64->ptr act) 8 (if (== lane 0) -1 0))
+                       (store-rel i64 (i64->ptr (sym-addr "acr_glane_any")) 0 (if (== lane 0) old_ga 1))
+                       (while (< c_idx 12)
+                         (let* ((sig i64 (if (< c_idx 9) 0 (if (< c_idx 11) 2147483647 2147483648)))
+                                (packed i64 (+ (shl sig 32) base_d))
+                                (md i64 (if (< c_idx 7) 5 (if (== c_idx 7) 6 (if (== c_idx 8) 7 (if (== c_idx 10) 4 5)))))
+                                (w i64 (if (< c_idx 2) c_idx (if (< c_idx 7) (+ c_idx 1)
+                                         (if (< c_idx 9) 2 (if (== c_idx 10) aenc 18))))))
+                           (store i64 (i64->ptr lnode) 0 0) (store i64 (i64->ptr lnode) 8 336)
+                           (store i64 (i64->ptr aenc) 0 0) (store i64 (i64->ptr aenc) 16 32)
+                           (store i64 (i64->ptr act) 168 packed) (store i64 (i64->ptr act) 72 0)
+                           (store i64 (i64->ptr act) 80 0) (store i64 (i64->ptr act) 200 0)
+                           (if (== lane 0)
+                             (progn (store i64 (i64->ptr act) 152 0) (store-rel i64 (i64->ptr hp) 0 armed_h))
+                             (store-rel i64 (i64->ptr hp) 0 armed_h))
+                           (let ((ra i64 (call "rt_acr_deliver_msg" act w md)))
+                             (if (or (!= ra -2)
+                                     (!= (load-acq i64 (i64->ptr hp) 0) armed_h)
+                                     (!= (load i64 (i64->ptr act) 168) packed)
+                                     (!= (load i64 (i64->ptr act) 72) 0)
+                                     (!= (load i64 (i64->ptr act) 80) 0)
+                                     (!= (load i64 (i64->ptr act) 200) 0)
+                                     (and (== lane 0) (or (!= (load i64 (i64->ptr act) 152) 0)
+                                                          (!= (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0)))
+                                     (and (== c_idx 10) (or (!= (load i64 (i64->ptr aenc) 16) 32)
+                                                            (!= (load i64 (i64->ptr aenc) 0) 0))))
+                               (set! ok 0))))
+                         (set! c_idx (+ c_idx 1)))
+                       (if (== lane 0) (store-rel i64 (i64->ptr hp) 0 0) (store-rel i64 (i64->ptr hp) 0 0)))
+                     (set! lane (+ lane 1))))
+                 (set! d_idx (+ d_idx 1))))
+             ;; 7. Threshold-crossing spill (edge - 1 + 1 queued lane word) must spill AND freeze/disarm in one pass.
+             (store i64 (i64->ptr lnode) 0 0) (store i64 (i64->ptr lnode) 8 336)
+             (store i64 (i64->ptr act) 8 0) (store i64 (i64->ptr act) 168 (- edge 1))
+             (store i64 (i64->ptr act) 72 0) (store i64 (i64->ptr act) 80 0) (store i64 (i64->ptr act) 200 0)
+             (store-rel i64 (i64->ptr (sym-addr "acr_glane_any")) 0 1)
+             (store-rel i64 (i64->ptr act) 152 (or (or lnode 2) (shl 1 48)))
+             (let ((rg1 i64 (call "rt_acr_deliver_msg" act 8 1))
+                   (gp1 i64 (call "rt_acr_glane_push" act 0))
+                   (hg1 i64 (load i64 (i64->ptr act) 72)))
+               (if (or (!= rg1 1) (!= (load i64 (i64->ptr act) 152) 0) (!= gp1 0)
+                       (!= (load i64 (i64->ptr act) 168) (+ edge 1)))
+                 (set! ok 0))
+               (if (!= hg1 0) (call-void "rt_acr_msg_free" hg1)))
+             (store i64 (i64->ptr lnode2) 0 0) (store i64 (i64->ptr lnode2) 8 336)
+             (store-rel i64 (i64->ptr (sym-addr "acr_glane_any")) 0 old_ga)
+             (store i64 (i64->ptr act) 8 -1) (store i64 (i64->ptr act) 152 0) (store i64 (i64->ptr act) 168 (- edge 1))
+             (store i64 (i64->ptr act) 72 0) (store i64 (i64->ptr act) 80 0) (store i64 (i64->ptr act) 200 0)
+             (store-rel i64 (i64->ptr (sym-addr "acr_mlane_head")) 0 (or lnode2 (shl 1 48)))
+             (let ((rm1 i64 (call "rt_acr_deliver_msg" act 8 1))
+                   (mh0 i64 (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0))
+                   (mp1 i64 (call "rt_acr_mlane_push" act 0))
+                   (hm1 i64 (load i64 (i64->ptr act) 72)))
+               (if (or (!= rm1 1) (!= mh0 1) (!= mp1 0) (!= (load i64 (i64->ptr act) 168) (+ edge 1)))
+                 (set! ok 0))
+               (if (!= hm1 0) (call-void "rt_acr_msg_free" hm1)))
+             (store-rel i64 (i64->ptr (sym-addr "acr_mlane_head")) 0 0)
+             (call-void "rt_acr_msg_free" aenc)))
+         ;; 8. Empty-lane near-cap delivery (edge + 0) freezes mlane (bit 0), disarms glane, and take_locked unfreezes.
+         (store i64 (i64->ptr act) 8 0) (store i64 (i64->ptr act) 152 2) (store i64 (i64->ptr act) 168 edge)
+         (store i64 (i64->ptr act) 72 0) (store i64 (i64->ptr act) 80 0) (store i64 (i64->ptr act) 200 0)
+         (store-rel i64 (i64->ptr (sym-addr "acr_glane_any")) 0 1)
+         (let ((rg i64 (call "rt_acr_deliver_msg" act 0 1))
+               (gp i64 (call "rt_acr_glane_push" act 0))
+               (hg i64 (load i64 (i64->ptr act) 72)))
+           (if (or (!= rg 1) (!= (load i64 (i64->ptr act) 152) 0) (!= gp 0)) (set! ok 0))
+           (if (!= hg 0) (call-void "rt_acr_msg_free" hg)))
+         (store-rel i64 (i64->ptr (sym-addr "acr_glane_any")) 0 old_ga)
+         (store i64 (i64->ptr act) 8 -1) (store i64 (i64->ptr act) 152 0) (store i64 (i64->ptr act) 168 edge)
+         (store i64 (i64->ptr act) 72 0) (store i64 (i64->ptr act) 80 0) (store i64 (i64->ptr act) 200 0)
+         (let ((rm i64 (call "rt_acr_deliver_msg" act 0 1))
+               (mh1 i64 (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0))
+               (mp i64 (call "rt_acr_mlane_push" act 0))
+               (hm i64 (load i64 (i64->ptr act) 72)))
+           (if (or (!= rm 1) (!= mh1 1) (!= mp 0)) (set! ok 0))
+           (if (!= hm 0) (call-void "rt_acr_msg_free" hm)))
+         (store i64 (i64->ptr act) 72 0) (store i64 (i64->ptr act) 80 0)
+         (store i64 (i64->ptr act) 200 0) (store i64 (i64->ptr act) 168 0)
+         (let ((tk i64 (call "rt_acr_mlane_take_locked" act))
+               (mh2 i64 (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0)))
+           (if (or (!= tk 0) (!= mh2 0)) (set! ok 0)))))))
+
+;; Emit the test-only guard self-test hook routine (tree-shaken out of all normal actor binaries).
+(def- xa-acr-links-mbox-guard-selftest ()
+  `(
+    ;; Trusted test-only hook (__acr_rt_mbox_guard_selftest) on an isolated stack AcrActor: refuses to run
+    ;; once any actor or scheduler exists (since it rewrites global lane state), then verifies fail-closed
+    ;; mode-5 tag-2 (all 7 non-tag-2 remainders) and mode-6/7 rejection, sig_cnt boundaries (2^31 - 2,
+    ;; 2^31 - 1, 2^31 unsigned) with no wire-node ownership transfer, all 48 armed-lane -2 immutability
+    ;; cases, and threshold-crossing near-cap mlane/glane freeze.
+    (routine "rt_acr_mbox_guard_selftest" () -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (let ((slk i64 (sym-addr "acr_sched_lock"))
+            (mlk_g i64 (sym-addr "acr_main_lock")))
+        (call-void "rt_spin_lock" slk)
+        (call-void "rt_spin_lock" mlk_g)
+        (if (or (!= (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0)
+                (!= (load-acq i64 (i64->ptr (sym-addr "acr_main_act")) 0) 0)
+                (!= (load-acq i64 (i64->ptr (sym-addr "acr_live_actors")) 0) 0)
+                (!= (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                (!= (load-acq i64 (i64->ptr (sym-addr "acr_glane_any")) 0) 0))
+          (progn
+            (call-void "rt_spin_unlock" mlk_g)
+            (call-void "rt_spin_unlock" slk)
+            (let ((s val (call "rt_str_alloc" 52)))
+              (memcpy (i64->ptr (+ (- (val->i64 s) 2) 16)) (i64->ptr (val->i64 (data "acr_d_msg_guard_live"))) 52)
+              (call-void "rt_fatal_str" s))
+            (ret (nil))))
+        (call "rt_acr_ensure_max_mbox")
+        (let* ((act i64 (ptr->i64 (alloca 256)))
+               (ok i64 1))
+          (memset (i64->ptr act) (trunc i8 0) 256)
+          (store i64 (i64->ptr act) 8 0) (store i64 (i64->ptr act) 16 1) (store i64 (i64->ptr act) 88 1)
+          ;; 1. Mode 5 with all 7 non-tag-2 remainders (0, 1, 3, 4, 5, 6, 7) and modes 6, 7 must fail closed (-2).
+          (let ((i i64 0))
+            (while (< i 9)
+              (let* ((w i64 (if (< i 2) i (if (< i 7) (+ i 1) 2)))
+                     (md i64 (if (< i 7) 5 (if (== i 7) 6 7)))
+                     (r i64 (call "rt_acr_deliver_msg" act w md)))
+                (if (or (!= r -2) (!= (load i64 (i64->ptr act) 168) 0) (!= (load i64 (i64->ptr act) 72) 0)
+                        (!= (load i64 (i64->ptr act) 80) 0) (!= (load i64 (i64->ptr act) 200) 0))
+                  (set! ok 0)))
+              (set! i (+ i 1))))
+          ;; 2. Last valid signal count (2^31 - 2) must admit valid tag-2 mode-5 signal (1) and advance to 2^31 - 1.
+          (let* ((pre i64 (+ (shl 2147483646 32) 4))
+                 (ceil i64 (+ (shl 2147483647 32) 4)))
+            (store i64 (i64->ptr act) 168 pre)
+            (let ((r1 i64 (call "rt_acr_deliver_msg" act 18 5))
+                  (hd1 i64 (load i64 (i64->ptr act) 72)))
+              (if (or (!= r1 1) (!= (load i64 (i64->ptr act) 168) ceil) (== hd1 0)
+                      (!= (load i64 (i64->ptr act) 80) hd1) (!= (load i64 (i64->ptr act) 200) 0))
+                (set! ok 0))
+              (if (!= hd1 0) (call-void "rt_acr_msg_free" hd1))
+              (store i64 (i64->ptr act) 72 0) (store i64 (i64->ptr act) 80 0) (store i64 (i64->ptr act) 200 0))
+            ;; 3. First rejected signal count (2^31 - 1): mode-5 immediate must return -2 leaving state untouched.
+            (store i64 (i64->ptr act) 168 ceil)
+            (let ((r2 i64 (call "rt_acr_deliver_msg" act 18 5)))
+              (if (or (!= r2 -2) (!= (load i64 (i64->ptr act) 168) ceil) (!= (load i64 (i64->ptr act) 72) 0)
+                      (!= (load i64 (i64->ptr act) 80) 0) (!= (load i64 (i64->ptr act) 200) 0))
+                (set! ok 0)))
+            ;; 4. Mode-4 wire node at 2^31 - 1 must return -2 leaving state AND caller-owned node untouched.
+            (let ((enc i64 (call "rt_acr_msg_alloc")))
+              (if (== enc 0)
+                (set! ok 0)
+                (progn
+                  (store i64 (i64->ptr enc) 0 0) (store i64 (i64->ptr enc) 16 32)
+                  (let ((r3 i64 (call "rt_acr_deliver_msg" act enc 4)))
+                    (if (or (!= r3 -2) (!= (load i64 (i64->ptr act) 168) ceil) (!= (load i64 (i64->ptr act) 72) 0)
+                            (!= (load i64 (i64->ptr act) 80) 0) (!= (load i64 (i64->ptr act) 200) 0)
+                            (!= (load i64 (i64->ptr enc) 16) 32) (!= (load i64 (i64->ptr enc) 0) 0))
+                      (set! ok 0)))
+                  (call-void "rt_acr_msg_free" enc))))
+            ;; 5. Unsigned bit-63 ceiling check (sig_cnt = 2^31) must also fail closed (-2).
+            (let ((hi i64 (shl 2147483648 32)))
+              (store i64 (i64->ptr act) 168 hi)
+              (let ((r4 i64 (call "rt_acr_deliver_msg" act 18 5)))
+                (if (or (!= r4 -2) (!= (load i64 (i64->ptr act) 168) hi) (!= (load i64 (i64->ptr act) 72) 0)
+                        (!= (load i64 (i64->ptr act) 80) 0) (!= (load i64 (i64->ptr act) 200) 0))
+                  (set! ok 0)))))
+          ,(xa-acr-links-mbox-guard-armed-form)
+          (call-void "rt_spin_unlock" mlk_g)
+          (call-void "rt_spin_unlock" slk)
+          (if (== ok 0)
+            (progn
+              (let ((s val (call "rt_str_alloc" 35)))
+                (memcpy (i64->ptr (+ (- (val->i64 s) 2) 16)) (i64->ptr (val->i64 (data "acr_d_msg_guard_fail"))) 35)
+                (call-void "rt_fatal_str" s))
+              (ret (nil))))
+          (sys-void write 2 (val->i64 (data "acr_d_mbox_guard_pass")) 25)
+          (ret (true)))))))
+
 ;; Return the lock-free glane private-batch pop form (odd-tagged act+232 chain); mv_p selects (ret v 1) vs (ret v).
 (def xa-acr-links-recv-pbatch-form (mv_p)
   `(let ((sp_r i64 (load i64 (i64->ptr act) 232)))
@@ -1070,7 +1278,7 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
              (if (and (!= ma 0)
                       (or (== (load-acq i64 (i64->ptr ma) 120) 0)
                           (!= (load-acq i64 (i64->ptr ma) 168) 0)
-                          (!= (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)))
+                          (!= (shr (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 48) 0)))
                (set! spin_ok 0)))))
        (if (!= spin_ok 0)
          (let ((sp i64 0)
@@ -1132,9 +1340,10 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                                 (xa-append-fast (xa-acr-links-nur-pool-maint)
                                   (xa-append-fast (xa-acr-links-slab-hyst)
                                     (xa-append-fast (xa-acr-links-inbox-core)
-                                      (xa-acr-links-inbox-ops))))))))))))))))))
+                                      (xa-append-fast (xa-acr-links-inbox-ops)
+                                        (xa-acr-links-mbox-guard-selftest)))))))))))))))))))
     nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
 (def xa-acr-links-expected-sigs ()
-  (xa-acr-parse-sigs "rt_acr_otp_link_has_locked:ii:i rt_acr_otp_link_remove_locked:ii:i rt_acr_otp_link_remove_lid_locked:ii:i rt_acr_otp_link_mark_locked:ii:i rt_acr_otp_link_unmark_locked:ii:i rt_acr_otp_force_exit:i: rt_acr_otp_deliver_exit_sym:iii: rt_acr_link:v:v rt_acr_unlink:v:v rt_acr_pid_alive:v:v rt_acr_trap_exit:v:v rt_acr_exit_signal:vv:v rt_acr_propagate_links:ii: rt_acr_conn_alloc::i rt_acr_conn_release:i: rt_acr_conn_close:i: rt_acr_rmon_alloc::i rt_acr_rmon_free:i: rt_acr_rmon_add:iiiiii:i rt_acr_rmon_take_node:ii:i rt_acr_deliver_rmon_down:iiii: rt_acr_rmon_handle_down:iiiii: rt_acr_rmon_flush_node_gen:ii: rt_acr_rmon_purge_watcher:i: rt_acr_rwatch_alloc::i rt_acr_rwatch_free:i: rt_acr_rwatch_attach:iiiiii:i rt_acr_rwatch_remove:iiiii: rt_acr_rwatch_purge_conn:i: rt_acr_rwatch_on_exit:ii: rt_acr_demonitor:v:v rt_acr_mlane_ret_one:i: rt_acr_mlane_free_list:i: rt_acr_glane_wake:i: rt_acr_glane_push:ii:i rt_acr_glane_spill_locked:i:i rt_acr_alloc_lid::i rt_acr_wsc_set:iii: rt_acr_wsc_clear:i: rt_acr_nursery_direct_p:iii:i rt_acr_park_evac_direct:ii:i rt_acr_deliver_imm_wake:iii:i rt_acr_deliver_imm_fast:iii:i rt_acr_recv_stash_take::v rt_acr_recv_stash_put:v:v rt_acr_pool_lock:i: rt_acr_nur_bucket:i:i rt_acr_nur_pool_cap::i rt_acr_nur_pool_reserve:ii:i rt_acr_nur_alloc:i:i rt_acr_nur_free:ii: rt_acr_nur_keep_floor::i rt_acr_nur_bkt_idle:ii:i rt_acr_nur_trim_due::i rt_acr_nur_pool_trim_idle:iiii: rt_acr_nur_pool_drain:: rt_acr_slab_trim_ready::i rt_acr_slab_trim_due::i rt_acr_cap_trim_ready::i rt_acr_cap_trim_due::i rt_acr_all_trim_due::i rt_acr_inbox_push:iii:i rt_acr_inbox_wake:ii: rt_acr_inbox_drain:ii:i rt_acr_inbox_steal:iiiii:i rt_acr_deliver_remote_lf:iiiiiiii:i rt_acr_spawn_enqueue:iii:"))
+  (xa-acr-parse-sigs "rt_acr_otp_link_has_locked:ii:i rt_acr_otp_link_remove_locked:ii:i rt_acr_otp_link_remove_lid_locked:ii:i rt_acr_otp_link_mark_locked:ii:i rt_acr_otp_link_unmark_locked:ii:i rt_acr_otp_force_exit:i: rt_acr_otp_deliver_exit_sym:iii: rt_acr_link:v:v rt_acr_unlink:v:v rt_acr_pid_alive:v:v rt_acr_trap_exit:v:v rt_acr_exit_signal:vv:v rt_acr_propagate_links:ii: rt_acr_conn_alloc::i rt_acr_conn_release:i: rt_acr_conn_close:i: rt_acr_rmon_alloc::i rt_acr_rmon_free:i: rt_acr_rmon_add:iiiiii:i rt_acr_rmon_take_node:ii:i rt_acr_deliver_rmon_down:iiii: rt_acr_rmon_handle_down:iiiii: rt_acr_rmon_flush_node_gen:ii: rt_acr_rmon_purge_watcher:i: rt_acr_rwatch_alloc::i rt_acr_rwatch_free:i: rt_acr_rwatch_attach:iiiiii:i rt_acr_rwatch_remove:iiiii: rt_acr_rwatch_purge_conn:i: rt_acr_rwatch_on_exit:ii: rt_acr_demonitor:v:v rt_acr_mlane_ret_one:i: rt_acr_mlane_free_list:i: rt_acr_glane_wake:i: rt_acr_glane_push:ii:i rt_acr_glane_spill_locked:i:i rt_acr_alloc_lid::i rt_acr_wsc_set:iii: rt_acr_wsc_clear:i: rt_acr_nursery_direct_p:iii:i rt_acr_park_evac_direct:ii:i rt_acr_deliver_imm_wake:iii:i rt_acr_deliver_imm_fast:iii:i rt_acr_recv_stash_take::v rt_acr_recv_stash_put:v:v rt_acr_pool_lock:i: rt_acr_nur_bucket:i:i rt_acr_nur_pool_cap::i rt_acr_nur_pool_reserve:ii:i rt_acr_nur_alloc:i:i rt_acr_nur_free:ii: rt_acr_nur_keep_floor::i rt_acr_nur_bkt_idle:ii:i rt_acr_nur_trim_due::i rt_acr_nur_pool_trim_idle:iiii: rt_acr_nur_pool_drain:: rt_acr_slab_trim_ready::i rt_acr_slab_trim_due::i rt_acr_cap_trim_ready::i rt_acr_cap_trim_due::i rt_acr_all_trim_due::i rt_acr_inbox_push:iii:i rt_acr_inbox_wake:ii: rt_acr_inbox_drain:ii:i rt_acr_inbox_steal:iiiii:i rt_acr_deliver_remote_lf:iiiiiiii:i rt_acr_spawn_enqueue:iii: rt_acr_mbox_guard_selftest::v"))

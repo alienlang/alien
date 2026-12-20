@@ -8,7 +8,8 @@
 ;;;   - Full M:N preemptive green-actor scheduler & ABI in trusted Alien-S v2
 ;;;   - Checked runtime manifest exports and live-lowering AIR verification test
 ;;;
-;;; AcrActor (256 B): mailbox lock +64 protects queue, length +168, inline word +200, and inline monitor +240; +152 is
+;;; AcrActor (256 B): mailbox lock +64 protects queue, packed length +168 ((sig_cnt<<32)|data_cnt; runtime lifecycle
+;;; signals are cap-exempt via msg+16 bit 56 on wire nodes / tag-2 local_down in shared immediate pages), inline word +200, and inline monitor +240; +152 is
 ;;; native main's futex wake_seq or a green actor's lock-free immediate fan-in lane (depth<<48 | head, bit 0 = closed).
 ;;; Inline spawn args (0-2 immediates/PIDs) use +112 tag 1..15 with payloads in +224/+232; once the actor starts,
 ;;; +232 holds its private mailbox batch (4 KiB immediate page, or odd-tagged reversed glane chain) and +224 its count.
@@ -74,7 +75,7 @@
   (xa-acr-emit-qspecs
     '("acr_inited" "acr_sched_lock" "acr_nworkers" "acr_allowed_cpus" ("acr_slice_budget" . 2000)
       ("acr_stack_bytes" . 262144) "acr_max_frame" ("acr_guard_bytes" . 36864) ("acr_max_live" . 100000)
-      ("acr_max_mbox" . 1000000) "acr_workers_ptr" "acr_tbl_lock" "acr_tbl_ptr" "acr_desc_lock"
+      ("acr_max_mbox" . 1000000) "acr_max_mbox_inited" "acr_workers_ptr" "acr_tbl_lock" "acr_tbl_ptr" "acr_desc_lock"
       "acr_desc_ptr" "acr_desc_end" "acr_desc_free" "acr_rr_seed" "acr_lib_thr_lock" "acr_lib_thr_tab"
       "acr_lib_thr_n" "acr_lib_map_tab" 3 "acr_main_lock" "acr_main_act" "acr_use_fsgsbase"
       "acr_tc_pgsz" ("acr_pool_cap" . 64) ("acr_steal_enabled" . 1) ("acr_slab_enabled" . 1)
@@ -134,7 +135,7 @@
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
   (xa-append-fast (xa-acr-links-data-labels)
-    (xa-std-parse-lisp "\"acr_inited\" \"acr_sched_lock\" \"acr_nworkers\" \"acr_allowed_cpus\" \"acr_w_asleep\" \"acr_main_spin_ns\" \"acr_main_spin_streak\" \"acr_slice_budget\" \"acr_stack_bytes\" \"acr_max_frame\" \"acr_guard_bytes\" \"acr_max_live\" \"acr_max_mbox\" \"acr_workers_ptr\" \"acr_tbl_lock\" \"acr_tbl_ptr\" \"acr_desc_lock\" \"acr_desc_ptr\" \"acr_desc_end\" \"acr_desc_free\" \"acr_live_actors\" \"acr_rr_seed\" \"acr_main_lock\" \"acr_main_act\" \"acr_lib_thr_lock\" \"acr_lib_thr_tab\" \"acr_lib_thr_n\" \"acr_lib_map_tab\" \"acr_lib_stopping\" \"acr_use_fsgsbase\" \"acr_tc_pgsz\" \"acr_pool_cap\" \"acr_steal_enabled\" \"acr_slab_enabled\" \"acr_nursery_bytes\" \"acr_nursery_max\" \"acr_slab_free\" \"acr_slab_lock\" \"acr_slab_cur\" \"acr_slab_end\" \"acr_slab_cold_pages\" \"acr_slab_warm_count\" \"acr_reactor_wshards\" \"acr_reactor_nwshards\" \"acr_sarg_lock\" \"acr_sarg_free\" \"acr_sarg_ptr\" \"acr_sarg_end\" \"acr_desc_batches\" \"acr_sarg_batches\" \"acr_slab_batches\" \"acr_tcp_lock\" \"acr_tcp_free\" \"acr_tcp_cur\" \"acr_tcp_batches\" \"acr_tc_attached\" \"acr_tc_cache\" \"acr_tc_eff_cap\" \"acr_glane_any\" \"acr_cblk_lock\" \"acr_cblk_ptr\" \"acr_cblk_end\" \"acr_cblk_free\" \"acr_cblk_batches\" \"acr_msg_lock\" \"acr_msg_head\" \"acr_msg_cnt\" \"acr_msg_cap\" \"acr_msg_batches\" \"acr_msg_gact\" \"acr_msg_trim_act\" \"acr_msg_trim_ns\" \"acr_sim_seed\" \"acr_sim_rng\" \"acr_sim_started\" \"acr_sim_tc_oom\" \"acr_idle_sleepers\" \"acr_idle_nappers\" \"acr_sleep_bits\" \"acr_idle_spinner\" \"acr_rmon_lock\" \"acr_rmon_head\" \"acr_rmon_next_ref\" \"acr_next_ref\" \"acr_rmon_fl_lock\" \"acr_rmon_fl_head\" \"acr_rwatch_lock\" \"acr_rwatch_head\" \"acr_rwatch_cnt\" \"acr_rwatch_fl_lock\" \"acr_rwatch_fl_head\" \"acr_conn_fl_lock\" \"acr_conn_fl_head\" \"acr_sym_ok\" \"acr_sym_down\" \"acr_sym_normal\" \"acr_sym_error\" \"acr_mv_pin_budget\" \"acr_cap_lock\" \"acr_cap_free\" \"acr_cap_cnt\" \"acr_old_pool_lock\" \"acr_old_pool_free\" \"acr_old_pool_cnt\" \"acr_old_pool_cap\" \"acr_old_pool_bytes\" \"acr_old_pool_hits\" \"acr_old_pool_misses\" \"acr_old_pool_dnz\" \"acr_old_bkt_act\" \"acr_old_bkt_seen\" \"acr_old_bkt_ns\" \"acr_nur_grown\" \"acr_nur_budget\" \"acr_wake_stats\" \"acr_vdso_clock_fn\" \"acr_vdso_clock_clo\" \"acr_stpl_lock\" \"acr_stpl_ptr\" \"acr_stpl_end\" \"acr_stpl_bytes\" \"acr_dimg_hints\" \"acr_mlane_head\" \"acr_mlane_free\" \"acr_mlane_ovf\" \"acr_mlane_pfirst\" \"acr_mlane_pcur\" \"acr_apply_list_clo\" \"rt_acr_clo_self\" \"rt_acr_clo_spawn\" \"rt_acr_clo_send\" \"rt_acr_clo_recv\" \"rt_acr_clo_recv_timeout\" \"rt_acr_clo_recv_mbox_raw\" \"rt_acr_clo_monitor\"")))
+    (xa-std-parse-lisp "\"acr_inited\" \"acr_sched_lock\" \"acr_nworkers\" \"acr_allowed_cpus\" \"acr_w_asleep\" \"acr_main_spin_ns\" \"acr_main_spin_streak\" \"acr_slice_budget\" \"acr_stack_bytes\" \"acr_max_frame\" \"acr_guard_bytes\" \"acr_max_live\" \"acr_max_mbox\" \"acr_max_mbox_inited\" \"acr_workers_ptr\" \"acr_tbl_lock\" \"acr_tbl_ptr\" \"acr_desc_lock\" \"acr_desc_ptr\" \"acr_desc_end\" \"acr_desc_free\" \"acr_live_actors\" \"acr_rr_seed\" \"acr_main_lock\" \"acr_main_act\" \"acr_lib_thr_lock\" \"acr_lib_thr_tab\" \"acr_lib_thr_n\" \"acr_lib_map_tab\" \"acr_lib_stopping\" \"acr_use_fsgsbase\" \"acr_tc_pgsz\" \"acr_pool_cap\" \"acr_steal_enabled\" \"acr_slab_enabled\" \"acr_nursery_bytes\" \"acr_nursery_max\" \"acr_slab_free\" \"acr_slab_lock\" \"acr_slab_cur\" \"acr_slab_end\" \"acr_slab_cold_pages\" \"acr_slab_warm_count\" \"acr_reactor_wshards\" \"acr_reactor_nwshards\" \"acr_sarg_lock\" \"acr_sarg_free\" \"acr_sarg_ptr\" \"acr_sarg_end\" \"acr_desc_batches\" \"acr_sarg_batches\" \"acr_slab_batches\" \"acr_tcp_lock\" \"acr_tcp_free\" \"acr_tcp_cur\" \"acr_tcp_batches\" \"acr_tc_attached\" \"acr_tc_cache\" \"acr_tc_eff_cap\" \"acr_glane_any\" \"acr_cblk_lock\" \"acr_cblk_ptr\" \"acr_cblk_end\" \"acr_cblk_free\" \"acr_cblk_batches\" \"acr_msg_lock\" \"acr_msg_head\" \"acr_msg_cnt\" \"acr_msg_cap\" \"acr_msg_batches\" \"acr_msg_gact\" \"acr_msg_trim_act\" \"acr_msg_trim_ns\" \"acr_sim_seed\" \"acr_sim_rng\" \"acr_sim_started\" \"acr_sim_tc_oom\" \"acr_idle_sleepers\" \"acr_idle_nappers\" \"acr_sleep_bits\" \"acr_idle_spinner\" \"acr_rmon_lock\" \"acr_rmon_head\" \"acr_rmon_next_ref\" \"acr_next_ref\" \"acr_rmon_fl_lock\" \"acr_rmon_fl_head\" \"acr_rwatch_lock\" \"acr_rwatch_head\" \"acr_rwatch_cnt\" \"acr_rwatch_fl_lock\" \"acr_rwatch_fl_head\" \"acr_conn_fl_lock\" \"acr_conn_fl_head\" \"acr_sym_ok\" \"acr_sym_down\" \"acr_sym_normal\" \"acr_sym_error\" \"acr_mv_pin_budget\" \"acr_cap_lock\" \"acr_cap_free\" \"acr_cap_cnt\" \"acr_old_pool_lock\" \"acr_old_pool_free\" \"acr_old_pool_cnt\" \"acr_old_pool_cap\" \"acr_old_pool_bytes\" \"acr_old_pool_hits\" \"acr_old_pool_misses\" \"acr_old_pool_dnz\" \"acr_old_bkt_act\" \"acr_old_bkt_seen\" \"acr_old_bkt_ns\" \"acr_nur_grown\" \"acr_nur_budget\" \"acr_wake_stats\" \"acr_vdso_clock_fn\" \"acr_vdso_clock_clo\" \"acr_stpl_lock\" \"acr_stpl_ptr\" \"acr_stpl_end\" \"acr_stpl_bytes\" \"acr_dimg_hints\" \"acr_mlane_head\" \"acr_mlane_free\" \"acr_mlane_ovf\" \"acr_mlane_pfirst\" \"acr_mlane_pcur\" \"acr_apply_list_clo\" \"rt_acr_clo_self\" \"rt_acr_clo_spawn\" \"rt_acr_clo_send\" \"rt_acr_clo_recv\" \"rt_acr_clo_recv_timeout\" \"rt_acr_clo_recv_mbox_raw\" \"rt_acr_clo_monitor\"")))
 
 ;; Return the exact quad-label relocation targets referenced by xa-acr-rt-data-ir.
 (def xa-acr-rt-reloc-targets ()
@@ -269,6 +270,9 @@
     (data "acr_d_env_msg_pool_cap" "raw" "ALIEN_ACR_MSG_POOL_CAP=")
     (data "acr_d_env_old_pool_cap" "raw" "ALIEN_ACR_OLD_POOL_CAP=")
     (data "acr_d_env_no_vdso" "raw" "ALIEN_ACR_NO_VDSO=") (data "acr_d_env_wake_stats" "raw" "ALIEN_ACR_WAKE_STATS=")
+    (data "acr_d_mbox_guard_pass" "raw" "ACR-MBOX-GUARD-TEST PASS\n")
+    (data "acr_d_msg_guard_fail" "raw" "ACR mailbox guard self-test failed\n")
+    (data "acr_d_msg_guard_live" "raw" "ACR mailbox guard self-test requires no live actors\n")
     (data "acr_d_wake_stat_names" "raw"
       ,(cat "ACR-WAKE-STAT direct_ok  \nACR-WAKE-STAT direct_pair\nACR-WAKE-STAT direct_root\nACR-WAKE-STAT fallback_gc\n"
            "ACR-WAKE-STAT delta_img  \nACR-WAKE-STAT delta_wake \nACR-WAKE-STAT lane_push  \n"))
@@ -554,7 +558,7 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
                           0
                           (if (>= streak 8) 4096 128)))))
                 (while (and (< sp spin_lim) (== (load-acq i64 (i64->ptr act) 168) 0)
-                            (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                            (== (shr (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 48) 0)
                             (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
                   (if (and (!= chk_os 0) (== (and sp 255) 255)
                            (>= (- nw_m (load-acq i64 (i64->ptr (sym-addr "acr_w_asleep")) 0)) acpu))
@@ -569,7 +573,7 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
                         (call-void "rt_acr_old_pool_trim_idle" 0 0 0 -1)))
                     (xchg i64 (i64->ptr act) 120 1)
                     ;; A lane push before the flag was visible did not wake us: recheck the lane after the xchg.
-                    (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 0)
+                    (if (and (== (shr (load-acq i64 (i64->ptr (sym-addr "acr_mlane_head")) 0) 48) 0)
                              (== (load-acq i64 (i64->ptr (sym-addr "acr_mlane_ovf")) 0) 0))
                       (if (> dl_ns 0)
                         (let* ((rem i64 (- dl_ns now))
@@ -604,7 +608,8 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
            (if (< next_i (load i64 (i64->ptr sp) 32))
              (progn
                (store i64 (i64->ptr sp) 24 next_i)
-               (store-rel i64 (i64->ptr act) 224 (- (load i64 (i64->ptr act) 224) 1)))
+               (if (!= (and word 7) 2)
+                 (store-rel i64 (i64->ptr act) 224 (- (load i64 (i64->ptr act) 224) 1))))
              (progn
                (store-rel i64 (i64->ptr act) 224 0) (store i64 (i64->ptr act) 232 0)
                (call-void "rt_acr_msg_free" sp)))
@@ -676,19 +681,24 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                     (if (!= inline_word 0)
                       (let ((word i64 (xor inline_word 3)))
                         (store i64 (i64->ptr act) 200 0)
-                        (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
+                        (if (== (and word 7) 0)
+                          (progn
+                            (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
+                            (store-rel i64 (i64->ptr mlk) 0 0)
+                            (ret (i64->val word) 1)))
+                        (store i64 (i64->ptr act) 168
+                          (- (load i64 (i64->ptr act) 168) (if (== (and word 7) 2) 4294967296 1)))
                         (store-rel i64 (i64->ptr mlk) 0 0)
-                        (if (== (and word 7) 0) (ret (i64->val word) 1))
                         (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
                         (ret (if (== word 6) (true) (i64->val word)) 1))))
                   (set! m (load i64 (i64->ptr act) 72))
                   (if (!= m 0)
-                    (let ((detach i64 1)
-                          (immediate i64 (and (load i64 (i64->ptr m) 16) (shl 1 59)))
-                          (word i64 0)
-                          (p_car i64 0)
-                          (p_cdr i64 0))
-                      (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
+                    (let* ((detach i64 1)
+                           (fl_m i64 (load i64 (i64->ptr m) 16))
+                           (immediate i64 (and fl_m (shl 1 59)))
+                           (word i64 0)
+                           (p_car i64 0)
+                           (p_cdr i64 0))
                       (if (!= immediate 0)
                         (let* ((ri i64 (load i64 (i64->ptr m) 24)) (next_i i64 (+ ri 1)))
                           (set! word (loadx i64 (i64->ptr m) ri 8 40))
@@ -697,18 +707,32 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                               (set! p_car (loadx i64 (i64->ptr m) (+ ri 1) 8 40))
                               (set! p_cdr (loadx i64 (i64->ptr m) (+ ri 2) 8 40))
                               (set! next_i (+ ri 3))))
-                          (if (< next_i (load i64 (i64->ptr m) 32))
-                            (let ((end i64 (load i64 (i64->ptr m) 32)) (j i64 next_i) (k i64 0))
-                              (while (< j end)
-                                (set! j (+ j (if (== (loadx i64 (i64->ptr m) j 8 40) 4) 3 1)))
-                                (set! k (+ k 1)))
-                              (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) k))
-                              (store-rel i64 (i64->ptr act) 224 k) (store i64 (i64->ptr m) 24 next_i)
-                              (set! detach 2)))))
-                      (if (!= detach 0)
-                        (let ((nxt i64 (load i64 (i64->ptr m) 0)))
-                          (store i64 (i64->ptr act) 72 nxt)
-                          (if (== nxt 0) (store i64 (i64->ptr act) 80 0))))
+                          (let ((end i64 (load i64 (i64->ptr m) 32))
+                                (k_data i64 (if (== (and word 7) 2) 0 1))
+                                (k_sig i64 (if (== (and word 7) 2) 1 0)))
+                            (if (< next_i end)
+                              (let ((j i64 next_i) (b_data i64 0))
+                                (while (< j end)
+                                  (let ((wj i64 (loadx i64 (i64->ptr m) j 8 40)))
+                                    (if (== wj 4)
+                                      (progn (set! j (+ j 3)) (set! b_data (+ b_data 1)))
+                                      (progn
+                                        (set! j (+ j 1))
+                                        (if (== (and wj 7) 2)
+                                          (set! k_sig (+ k_sig 1))
+                                          (set! b_data (+ b_data 1)))))))
+                                (set! k_data (+ k_data b_data))
+                                (store-rel i64 (i64->ptr act) 224 b_data)
+                                (store i64 (i64->ptr m) 24 next_i)
+                                (set! detach 2)))
+                            (store i64 (i64->ptr act) 168
+                              (- (load i64 (i64->ptr act) 168) (+ k_data (shl k_sig 32))))))
+                        (store i64 (i64->ptr act) 168
+                          (- (load i64 (i64->ptr act) 168)
+                             (if (!= (and fl_m (shl 1 56)) 0) 4294967296 1))))
+                      (let ((nxt i64 (load i64 (i64->ptr m) 0)))
+                        (store i64 (i64->ptr act) 72 nxt)
+                        (if (== nxt 0) (store i64 (i64->ptr act) 80 0)))
                       (if (!= immediate 0)
                         (progn
                           (store-rel i64 (i64->ptr mlk) 0 0)
@@ -723,21 +747,24 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                     (if (!= is_green 0)
                       (let ((gh i64 (load-acq i64 (i64->ptr act) 152)))
                         (if (and (!= (shr gh 48) 0) (== (and gh 1) 0))
-                          (let ((c i64 (xchg i64 (i64->ptr act) 152 2)))
+                          (let* ((c i64 (xchg i64 (i64->ptr act) 152 2))
+                                 (cnt i64 (shr c 48)))
+                            ;; Publish remaining private batch count under mlk before unlocking so concurrent senders
+                            ;; cannot observe a zero-count gap between detaching glane and storing act+224.
+                            (if (> cnt 1) (store-rel i64 (i64->ptr act) 224 (- cnt 1)))
                             (store-rel i64 (i64->ptr mlk) 0 0)
-                            (let ((cnt i64 (shr c 48))
-                                  (f i64 (call "rt_acr_mlane_reverse" (and c 281474976710652))))
+                            (let ((f i64 (call "rt_acr_mlane_reverse" (and c 281474976710652))))
                               (if (!= f 0)
                                 (let ((word i64 (load i64 (i64->ptr f) 8))
                                       (nx i64 (load i64 (i64->ptr f) 0)))
                                   (if (!= nx 0)
-                                    (progn
-                                      (store-rel i64 (i64->ptr act) 224 (- cnt 1))
-                                      (store i64 (i64->ptr act) 232 (or nx 1))))
+                                    (store i64 (i64->ptr act) 232 (or nx 1))
+                                    (if (> cnt 1) (store-rel i64 (i64->ptr act) 224 0)))
                                   (call-void "rt_acr_mlane_ret_one" f)
                                   (if (== (and word 7) 0) (ret (i64->val word) 1))
                                   (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
                                   (ret (if (== word 6) (true) (i64->val word)) 1)))
+                              (if (> cnt 1) (store-rel i64 (i64->ptr act) 224 0))
                               (continue)))))
                       (set! mseq (load i64 (i64->ptr act) 152))))))
               ,(xa-acr-rt-abi-mailbox-empty)
@@ -1175,9 +1202,14 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                     (if (!= iw 0)
                       (let ((word i64 (xor iw 3)))
                         (store i64 (i64->ptr act) 200 0)
-                        (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
+                        (if (== (and word 7) 0)
+                          (progn
+                            (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
+                            (store-rel i64 (i64->ptr mlk) 0 0)
+                            (ret (i64->val word))))
+                        (store i64 (i64->ptr act) 168
+                          (- (load i64 (i64->ptr act) 168) (if (== (and word 7) 2) 4294967296 1)))
                         (store-rel i64 (i64->ptr mlk) 0 0)
-                        (if (== (and word 7) 0) (ret (i64->val word)))
                         (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word)))
                         (ret (if (== word 6) (true) (i64->val word))))))
                   ;; Armed glane actors decline the 1:1 direct handoff and handle Dekker park/drain in rt_acr_recv_slow.
@@ -1274,7 +1306,7 @@ cache_hit)(call-void\"rt_acr_desc_release\"target))(ret(true))))(call-void\"rt_s
 pid)(np val(call\"rt_b_string_to_symbol\"(data\"acr_d_sym_noproc\")))(dn val(call\"rt_b_string_to_symbol\"
 (data\"acr_d_sym_down\")))(tail1 val(call\"rt_b_cons\"np(nil)))(tail2 val(call\"rt_b_cons\"pid_keep tail1)
 )(msg_val val(call\"rt_b_cons\"dn tail2))(enc i64(call\"rt_acr_wire_encode\"msg_val 0)))(if(<=(call
-\"rt_acr_deliver_msg\"self_act enc 0)0)(call-void\"rt_acr_msg_free\"enc))(ret(true))))($x9(ref(xadd i64(
+\"rt_acr_deliver_msg\"self_act enc 4)0)(call-void\"rt_acr_msg_free\"enc))(ret(true))))($x9(ref(xadd i64(
 i64->ptr(sym-addr\"acr_rmon_next_ref\"))0 1))(impl(acr-no-node(call-void\"rt_acr_deliver_rmon_down\"
 self_act ref raw_pid 3))(portable($x8(my_lid(and($x6 self_act 0)4294967295)peer(call\"rt_w2p_peer_lookup\"
 dst_node))($x11(or(== peer 0)(<(load-acq i64(i64->ptr peer)8)0))(call-void\"rt_acr_deliver_rmon_down\"
@@ -1367,7 +1399,7 @@ ret(fix-word(shl ref 3)))))))"))
   (xa-append-fast
     (xa-append-fast
       (xa-append-fast (xa-acr-rt-expected-sigs-w9b) (xa-acr-rt-expected-sigs-wake))
-      (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i: rt_acr_slab_cold_pop_locked::i rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked:i:i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
+      (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i: rt_acr_slab_cold_pop_locked::i rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked:i:i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_max_mbox::i rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================
