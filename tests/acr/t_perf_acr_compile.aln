@@ -48,8 +48,10 @@
     (assert-ok (cat "ELF field at " (str off) " inside file") (fx<= (fx+ off n) (len s)))
     (le-uint-loop s off (fx- n 1) 0)))
 
-;; Check the 2-PT_LOAD AArch64 ELF layout: the RW segment follows the code in the file without zero padding up to
-;; a 64 KiB boundary, keeps p_offset congruent to p_vaddr modulo p_align, and starts past the code's last page.
+;; Check the 2-PT_LOAD AArch64 ELF layout: the RW segment follows the code at the exact `xa-be-a64-data-seg-layout-pg`
+;; file offset (16-byte aligned, or promoted by < 4 KiB to the next 4 KiB boundary strictly when eliminating a straddling
+;; writable RAM page at <= 0.78% image-size cost, never padded to 64 KiB), keeps p_offset congruent to p_vaddr modulo
+;; p_align, and starts past the code's last 64 KiB page.
 (def- check-a64-elf-layout ((label str) (path str)) -> bool (!fs-ro)
   (let* ((img (read-file path))
          (phoff (le-uint img 32 8))
@@ -61,9 +63,18 @@
          (data-off (le-uint img (fx+ d0 8) 8))
          (data-va (le-uint img (fx+ d0 16) 8))
          (data-sz (le-uint img (fx+ d0 32) 8))
-         (align (le-uint img (fx+ d0 48) 8)))
+         (data-memsz (le-uint img (fx+ d0 40) 8))
+         (align (le-uint img (fx+ d0 48) 8))
+         (off0 (fx* (fx/ (fx+ code-sz 15) 16) 16))
+         (r (fxand off0 4095))
+         (pad (if (fx= r 0) 0 (fx- 4096 r)))
+         (align-p (and (fx> data-memsz 0) (fx> pad 0)
+                       (fx>= (fx+ r (fxand (fx- data-memsz 1) 4095)) 4096)
+                       (fx<= pad (fxshr (fx+ code-sz data-memsz) 7))))
+         (want-off (if align-p (fx+ off0 pad) off0)))
     (assert-ok (cat label " has 2 PT_LOAD headers") (and (fx= phnum 2) (fx= (le-uint img c0 4) 1) (fx= (le-uint img d0 4) 1)))
-    (assert-ok (cat label " data segment is unpadded") (and (fx>= data-off code-sz) (fx< (fx- data-off code-sz) 16)))
+    (assert-ok (cat label " data segment matches page-aware unpadded layout (off=" (str data-off) " want=" (str want-off) " code=" (str code-sz) ")")
+      (and (fx= data-off want-off) (fx>= data-off code-sz) (fx< (fx- data-off code-sz) 4096)))
     (assert-ok (cat label " data p_offset == p_vaddr mod p_align") (and (fx= align 65536) (fx= (mod (fx- data-va data-off) align) 0)))
     (assert-ok (cat label " data starts past the code pages") (fx>= data-va (fx+ code-va (fx* (fx/ (fx+ code-sz 65535) 65536) 65536))))
     (assert-ok (cat label " file ends with the data segment") (fx= (len img) (fx+ data-off data-sz)))))
