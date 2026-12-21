@@ -1267,8 +1267,11 @@
 
   ;; Builds compact i32-vec reverse per-tag index for known HTML tags 1..159 from document-order vector ord[0..ok).
   (def fp-build-tidx ((ord i64-vec) (ok i64)) -> i32-vec
-    (let ((n (fx/ ok 3)))
+    (let* ((olen (len ord))
+           (ok1 (if (fx> ok olen) olen ok))
+           (n (fx/ ok1 3)))
       (if (fx<= n 0) (i32-vec-make 0 0)
-        (let* ((k4 (fx* (fxand n -4) 3))
+        (let* ((end3 (fx* n 3))
+               (k4 (fx* (fxand n -4) 3))
                ((t0 !i32-vec) (build-tidx-4x (i32-vec-make (fx+ 160 n) 0) ord 0 (fx- k4 12) 0)))
-          (build-tidx-tail t0 ord k4 ok (fxand n -4)))))))
+          (build-tidx-tail t0 ord k4 end3 (fxand n -4)))))))

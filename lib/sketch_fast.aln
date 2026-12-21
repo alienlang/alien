@@ -1083,9 +1083,10 @@
 
   ;; Entrypoint validating and packing w Bloom u32 words into 64-bit-word !i64-vec (sentinel at index sent).
   (def bloom-to-i64 ((dst !i64-vec) (src i64-vec) (w i64) (sent i64)) -> !i64-vec
-    (let* ((lim (fxand w -4))
-           ((d0 !i64-vec) (bloom-to-i64-4x dst src 0 lim sent)))
-      (if (or (fx>= lim w) (not (fx= (i64-vec-ref d0 sent) 0))) d0 (bloom-to-i64-tail d0 src lim w sent))))
+    (if (fx<= w 0) dst
+      (let* ((lim (fxand w -4))
+             ((d0 !i64-vec) (bloom-to-i64-4x dst src 0 lim sent)))
+        (if (or (fx>= lim w) (not (fx= (i64-vec-ref d0 sent) 0))) d0 (bloom-to-i64-tail d0 src lim w sent)))))
 
   ;; Single-backedge tail unpack for remaining 0..3 Bloom u32 words from 64-bit-word i64-vec.
   (def- bloom-from-i64-tail ((dst !i64-vec) (src i64-vec) (j i64) (w i64)) -> !i64-vec
@@ -1112,9 +1113,10 @@
 
   ;; Entrypoint unpacking w Bloom u32 words from 64-bit-word i64-vec back into owned i64-vec storage.
   (def bloom-from-i64 ((dst !i64-vec) (src i64-vec) (w i64)) -> !i64-vec
-    (let* ((lim (fxand w -4))
-           ((d0 !i64-vec) (bloom-from-i64-4x dst src 0 lim)))
-      (if (fx< lim w) (bloom-from-i64-tail d0 src lim w) d0)))
+    (if (fx<= w 0) dst
+      (let* ((lim (fxand w -4))
+             ((d0 !i64-vec) (bloom-from-i64-4x dst src 0 lim)))
+        (if (fx< lim w) (bloom-from-i64-tail d0 src lim w) d0))))
 
   ;; Entrypoint for 8-wide ZMM Bloom validation and bitwise-OR union; lane 0 becomes 0 if any word exceeds u32 range.
   (def bloom-union ((out !i64-vec) (left i64-vec) (right i64-vec) (n i64)) -> !i64-vec

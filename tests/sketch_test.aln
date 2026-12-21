@@ -1,5 +1,6 @@
 ;;; Strict zero-capability contract tests for the six sketch families.
 (import sketch :as sk)
+(import sketch_fast :as sf)
 (import result :as r)
 
 ;; A failing assertion supplies the specific contract rather than a false success marker.
@@ -793,6 +794,56 @@
                 (r/err-p (sk/bloom-count-range bad-b -500 65543)))
       "ZMM fused range, CMS w=511 packed 3-row tails, HLL 8x/pigeon tails, and Bloom columnar ZMM/2-buf tails")))
 
+;; True when every lane of v[i..n) equals want.
+(def- all-i64-eq? ((v i64-vec) (i i64) (n i64) (want i64)) -> bool
+  (cond ((fx>= i n) t) ((not (fx= (i64-vec-ref v i) want)) nil) (t (all-i64-eq? v (fx+ i 1) n want))))
+
+;; Verifies bloom-to-i64 and bloom-from-i64 round-trip exact u32 words for w in 1..4 with packed lane and trailing-zero pins.
+(def- bloom-i64-rt-ok? ((src i64-vec) (w i64)) -> bool
+  (let* ((pk (sf/bloom-to-i64 (i64-vec-make 5 0) src w 4))
+         (up (sf/bloom-from-i64 (i64-vec-make 10 0) pk w))
+         (want0 (if (fx= w 1) (u64 17) (u64-or (u64 17) (u64-shl (u64 29) 32))))
+         (want1 (cond ((fx< w 3) (u64 0)) ((fx= w 3) (u64 43)) (t (u64-or (u64 43) (u64-shl (u64 61) 32))))))
+    (and (fx= (i64-vec-ref pk 4) 0)
+         (u64= (u64 (i64-vec-ref pk 0)) want0)
+         (u64= (u64 (i64-vec-ref pk 1)) want1)
+         (all-i64-eq? up 0 5 0)
+         (fx= (i64-vec-ref up 5) 17)
+         (fx= (i64-vec-ref up 6) (if (fx>= w 2) 29 0))
+         (fx= (i64-vec-ref up 7) (if (fx>= w 3) 43 0))
+         (fx= (i64-vec-ref up 8) (if (fx>= w 4) 61 0))
+         (fx= (i64-vec-ref up 9) 0))))
+
+;; Verifies bloom-to-i64 and bloom-from-i64 leave dst untouched for w <= 0 and round-trip exact u32 words for w = 1..5.
+(def- bloom-i64-nonpos-w-checks () -> bool
+  (let* ((s10 (i64-vec-make 10 77))
+         (f-m1 (sf/bloom-from-i64 (i64-vec-make 10 99) s10 -1))
+         (f-m2 (sf/bloom-from-i64 (i64-vec-make 10 99) s10 -2))
+         (f-m3 (sf/bloom-from-i64 (i64-vec-make 10 99) s10 -3))
+         (f-m5 (sf/bloom-from-i64 (i64-vec-make 10 99) s10 -5))
+         (f-0 (sf/bloom-from-i64 (i64-vec-make 10 99) s10 0))
+         (t-m1 (sf/bloom-to-i64 (put (i64-vec-make 10 99) 5 0) s10 -1 5))
+         (t-m2 (sf/bloom-to-i64 (put (i64-vec-make 10 99) 5 0) s10 -2 5))
+         (t-m3 (sf/bloom-to-i64 (put (i64-vec-make 10 99) 5 0) s10 -3 5))
+         (t-m5 (sf/bloom-to-i64 (put (i64-vec-make 10 99) 5 0) s10 -5 5))
+         (t-0 (sf/bloom-to-i64 (put (i64-vec-make 10 99) 5 0) s10 0 5))
+         (src5 (put (put (put (put (put (i64-vec-make 10 0) 5 17) 6 29) 7 43) 8 61) 9 83))
+         (pk5 (sf/bloom-to-i64 (i64-vec-make 5 0) src5 5 4))
+         (up5 (sf/bloom-from-i64 (i64-vec-make 10 0) pk5 5)))
+    (check (and (all-i64-eq? f-m1 0 10 99) (all-i64-eq? f-m2 0 10 99) (all-i64-eq? f-m3 0 10 99)
+                (all-i64-eq? f-m5 0 10 99) (all-i64-eq? f-0 0 10 99)
+                (all-i64-eq? t-m1 0 5 99) (all-i64-eq? t-m1 6 10 99) (fx= (i64-vec-ref t-m1 5) 0)
+                (all-i64-eq? t-m2 0 5 99) (all-i64-eq? t-m2 6 10 99) (fx= (i64-vec-ref t-m2 5) 0)
+                (all-i64-eq? t-m3 0 5 99) (all-i64-eq? t-m3 6 10 99) (fx= (i64-vec-ref t-m3 5) 0)
+                (all-i64-eq? t-m5 0 5 99) (all-i64-eq? t-m5 6 10 99) (fx= (i64-vec-ref t-m5 5) 0)
+                (all-i64-eq? t-0 0 5 99) (all-i64-eq? t-0 6 10 99) (fx= (i64-vec-ref t-0 5) 0)
+                (bloom-i64-rt-ok? src5 1) (bloom-i64-rt-ok? src5 2)
+                (bloom-i64-rt-ok? src5 3) (bloom-i64-rt-ok? src5 4)
+                (fx= (i64-vec-ref pk5 4) 0)
+                (fx= (i64-vec-ref up5 5) 17) (fx= (i64-vec-ref up5 6) 29) (fx= (i64-vec-ref up5 7) 43)
+                (fx= (i64-vec-ref up5 8) 61) (fx= (i64-vec-ref up5 9) 83))
+      "bloom-to-i64 and bloom-from-i64 guard w <= 0 without negative-index corruption")))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
@@ -803,5 +854,5 @@
            (hll-fast-path-checks) (cms-fast-path-checks) (bloom-fast-path-checks) (hll-dup-batch-size-checks)
            (adversarial-fast-checks) (bloom-i64-and-unroll-checks)
            (hll-kernel-exact-checks) (unrolled-lane-validation-checks)
-           (arena-and-max-bloom-checks) (zmm-chunk-tail-checks))
+           (arena-and-max-bloom-checks) (zmm-chunk-tail-checks) (bloom-i64-nonpos-w-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
