@@ -3629,9 +3629,10 @@
 ;; Regression test for ALIEN_MAX_HEAP clamping in rt_w1s_nursery_soft0 and rt_w1s_nursery_unsoft:
 ;; (1) ALIEN_MAX_HEAP in (1 MiB, nursery-size) keeps the 1 MiB soft nursery (matching unlimited MINOR) instead of
 ;;     expanding to mcap, while ALIEN_MAX_HEAP=512 KiB clamps below 1 MiB (x86-64 -O1/-O2 and AArch64 parity);
-;; (2) Tier-1 xa-jit-sandbox entry (rt_w1s_nursery_unsoft) stays clamped by ALIEN_MAX_HEAP so a 28.1 MiB live
-;;     sandbox allocation (> 12 MiB clamped nursery + 12 MiB old-gen = 24 MiB, < 32 MiB sandbox budget)
-;;     deterministically OOMs under a 12 MiB cap while pre- and post-OOM small sandbox calls still succeed.
+;; (2) Tier-1 xa-jit-sandbox entry (rt_w1s_nursery_unsoft) stays clamped by ALIEN_MAX_HEAP so a 34.4 MiB live
+;;     sandbox allocation (> 16 MiB clamped nursery + 16 MiB old-gen = 32 MiB, < 48 MiB sandbox budget and
+;;     < 32 MiB unclamped nursery + 16 MiB old-gen = 48 MiB) deterministically OOMs under a 16 MiB cap while
+;;     pre- and post-OOM small sandbox calls still succeed with headroom for compiler JIT init tables.
 (def- run-soft-nursery-max-heap-regress-tests ((work string)) -> i64 (!io !fs !exec)
   (let* ((f-ch (cat work "/nursery_mh_churn.aln"))
          (b-c1 (cat work "/nursery_mh_churn_o1"))
@@ -3648,9 +3649,9 @@
          (sb-src (cat
                    "(def main () !jit\n"
                    "  (let* ((c1 \"(defun sq (x) (fx* x x))\")\n"
-                   "         (c2 \"(defun mk (i acc) (if (fx>= i 450) (length acc) (mk (fx+ i 1) (cons (u8-vec-make 65536 1) acc)))) (defun big () (mk 0 nil))\")\n"
+                   "         (c2 \"(defun mk (i acc) (if (fx>= i 550) (length acc) (mk (fx+ i 1) (cons (u8-vec-make 65536 1) acc)))) (defun big () (mk 0 nil))\")\n"
                    "         (r1 (xa-jit-sandbox (parse-lisp c1) \"sq\" (list 12) \"none\" 1048576 100000))\n"
-                   "         (r2 (xa-jit-sandbox (parse-lisp c2) \"big\" nil \"none\" 33554432 10000000))\n"
+                   "         (r2 (xa-jit-sandbox (parse-lisp c2) \"big\" nil \"none\" 50331648 10000000))\n"
                    "         (r3 (xa-jit-sandbox (parse-lisp c1) \"sq\" (list 9) \"none\" 1048576 100000)))\n"
                    "    (list r1 r2 r3)))\n"))
          (_ (write-file f-ch ch-src)) (_ (write-file f-sb sb-src))
@@ -3666,12 +3667,15 @@
          (x-a16 (if (and a64-ran (fx= (at ca 0) 0))
                   (sh/exec-cmd (list "env" "ALIEN_MAX_HEAP=2097152" "ALIEN_GC_STATS=1" qa64 b-ca) "")
                   (list 0 "42936" "MINOR=26")))
-         (x-sb (sh/exec-cmd (list "env" "ALIEN_MAX_HEAP=12582912" "build/alien-compiler" "--jit-aln" f-sb "--call" "main") ""))
+         (x-sb-ctrl (sh/exec-cmd (list "env" "-u" "ALIEN_MAX_HEAP" "build/alien-compiler" "--jit-aln" f-sb "--call" "main") ""))
+         (x-sb (sh/exec-cmd (list "env" "ALIEN_MAX_HEAP=16777216" "build/alien-compiler" "--jit-aln" f-sb "--call" "main") ""))
          (m-u (parse-gc-stat (at x-u 2) "MINOR=")) (m-1 (parse-gc-stat (at x-1 2) "MINOR="))
          (m-16 (parse-gc-stat (at x-16 2) "MINOR=")) (m-31 (parse-gc-stat (at x-31 2) "MINOR="))
          (m-512 (parse-gc-stat (at x-512 2) "MINOR=")) (m-a16 (parse-gc-stat (at x-a16 2) "MINOR="))
+         (sb-ctrl-out (s/trim (at x-sb-ctrl 1)))
          (sb-out (s/trim (at x-sb 1)))
-         (sb-ok (and (fx= (at x-sb 0) 0)
+         (sb-ok (and (fx= (at x-sb-ctrl 0) 0) (equal sb-ctrl-out "(#(ok 144) #(ok 550) #(ok 81))")
+                     (fx= (at x-sb 0) 0)
                      (fx>= (string-find sb-out "#(ok 144)" 0) 0)
                      (fx>= (string-find sb-out "#(err \"Out of memory:" 0) 0)
                      (fx>= (string-find sb-out "#(ok 81)" 0) 0)))
