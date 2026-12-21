@@ -76,6 +76,53 @@
         76)
       70)))
 
+;; Computes x^(2^k) via k repeated squarings for exact BigInt boundary fixture generation.
+(def- test-pow2-sq ((x any) (k i64)) -> any
+  (if (fx<= k 0) x (test-pow2-sq (* x x) (fx- k 1))))
+
+;; Builds a raw byte string from byte values (0..255) so test source stays pure ASCII.
+(def- bytes-str-loop ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (bytes-str-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Returns a raw byte string from a list of byte values.
+(def- bytes-str ((bs (list i64))) -> str
+  (bytes-str-loop bs (strbuf-new (length bs))))
+
+;; Writes one file into a fresh clean fixture under base/name and returns (cons dir mf).
+(def- make-case-fixture ((base str) (name str) (rel str) (content str)) -> (pair str str) (!fs !fs-ro !try)
+  (let* ((d (sh/path-join base name))
+         (mf (make-clean-fixture d)))
+    (sh/write-atomic (sh/path-join d rel) content 420)
+    (cons d mf)))
+
+;; Verifies a single-file synthetic case fails with expected tag.
+(def- assert-case-fails! ((base str) (name str) (rel str) (content str) (lbl str) (tag str))
+  -> bool (!fs !fs-ro !exec !try)
+  (let ((dm (make-case-fixture base name rel content)))
+    (assert-fails-with! lbl (car dm) (cdr dm) tag)))
+
+;; Verifies a single-file synthetic case passes cleanly.
+(def- assert-case-passes! ((base str) (name str) (rel str) (content str) (lbl str))
+  -> bool (!fs !fs-ro !exec !try)
+  (let ((dm (make-case-fixture base name rel content)))
+    (assert-passes! lbl (car dm) (cdr dm))))
+
+;; Runs a list of #(name rel content lbl tag) negative fixtures.
+(def- run-fail-cases! ((base str) (cases (list (vec str)))) -> bool (!fs !fs-ro !exec !try)
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (assert-case-fails! base (at c 0) (at c 1) (at c 2) (at c 3) (at c 4))
+      (run-fail-cases! base (cdr cases)))))
+
+;; Runs a list of #(name rel content lbl) positive fixtures.
+(def- run-pass-cases! ((base str) (cases (list (vec str)))) -> bool (!fs !fs-ro !exec !try)
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (assert-case-passes! base (at c 0) (at c 1) (at c 2) (at c 3))
+      (run-pass-cases! base (cdr cases)))))
+
 ;; Tests core clean fixture and original 8 negative regression cases.
 (def- test-core-fixtures! ((base str)) -> bool (!fs !fs-ro !exec !try)
   (let* ((d1 (sh/path-join base "f1_clean"))
@@ -481,6 +528,840 @@
               (fx= (at r-ok 0) 0))))
   t)
 
+;; Tests >64-bit BigInt smuggling, single-element APTXZ1, and all real Alien collection/byte-packer forms.
+(def- test-bigint-and-byte-packer-smuggling! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (run-fail-cases! base
+    (list
+      (vec "f43a_bi_bare" "ext/ml/kernels/a.aln" "(def- b () 21756157235808681994645143552)\n" "bare wide BigInt ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f43b_bi_vec" "ext/ml/kernels/a.aln" "(def- b () -> any #(21756157235808681994645143552))\n" "vec wide BigInt ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f43c_bi_neg" "ext/ml/kernels/a.aln" "(def- b () -> any (list -21560071316230945328204873727))\n" "neg wide BigInt fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f43d_bi_cap" "ext/ml/kernels/a.aln" (cat "(def- h () " (repeat-str "9" 10000) ")\n") "bare >4096 B BigInt" "[PURE-GPU-SMUGGLE-ENC]")
+      (vec "f43e_bi_vpair" "ext/ml/kernels/a.aln" (cat "(def- p () -> any #(" (repeat-str "9" 6100) " " (repeat-str "9" 6100) "))\n") "vec 2x2.5KB BigInt" "[PURE-GPU-SMUGGLE-ENC]")
+      (vec "f43f_bi_lpair" "ext/ml/kernels/a.aln" (cat "(def- p () -> any (list " (repeat-str "9" 6100) " " (repeat-str "9" 6100) "))\n") "list 2x2.5KB BigInt" "[PURE-GPU-SMUGGLE-ENC]")
+      (vec "f44a_aptxz_le" "ext/ml/kernels/a.aln" "(def- b () -> any (i64-vec 734467549656269183))\n" "i64-vec LE APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44b_aptxz_be" "ext/ml/kernels/a.aln" "(def- b () 9169698639492821258)\n" "bare BE APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44c_c_aptxz" "ext/ml/rt_single_aptxz.h" "static const unsigned long long M[] = { 0x0a315a585450417fULL };\n" "C single u64 APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44d_vec" "ext/ml/kernels/a.aln" "(def- b () -> any (vec 1179403647))\n" "coll vec ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44e_list" "ext/ml/kernels/a.aln" "(def- b () -> any (list 1179403647))\n" "coll list ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44f_u8v" "ext/ml/kernels/a.aln" "(def- b () -> any (u8-vec 1179403647))\n" "coll u8-vec ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44g_i32v" "ext/ml/kernels/a.aln" "(def- b () -> any (i32-vec 1179403647))\n" "coll i32-vec ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44h_i64v" "ext/ml/kernels/a.aln" "(def- b () -> any (i64-vec 1179403647))\n" "coll i64-vec ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44i_f32v" "ext/ml/kernels/a.aln" "(def- b () -> any (f32-vec 1179403647))\n" "coll f32-vec ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44j_f64v" "ext/ml/kernels/a.aln" "(def- b () -> any (f64-vec 1179403647))\n" "coll f64-vec ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44k_quote" "ext/ml/kernels/a.aln" "(def- b () -> any (quote 1179403647))\n" "coll quote ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44l_bu32" "ext/ml/kernels/a.aln" "(def- b () -> any (bytes-u32 1179403647))\n" "bytes-u32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44m_bu64" "ext/ml/kernels/a.aln" "(def- b () -> any (bytes-u64 5065500092648128512))\n" "bytes-u64 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44n_bpu32" "ext/ml/kernels/a.aln" "(def- b (s i) -> any (bytes-patch-u32 s i 1179403647))\n" "bytes-patch-u32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44o_mbu32" "ext/ml/kernels/a.aln" "(def- b (s i) -> any (mut-bytes-set-u32! s i 1179403647))\n" "mut-bytes-set-u32! ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44p_mbi64" "ext/ml/kernels/a.aln" "(def- b (s i) -> any (mut-bytes-set-i64! s i 5065500092648128512))\n" "mut-bytes-set-i64! ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44q_u8s32" "ext/ml/kernels/a.aln" "(def- b (v i) -> any (u8-vec-set-u32 v i 1179403647))\n" "u8-vec-set-u32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44r_u8s56" "ext/ml/kernels/a.aln" "(def- b (v i) -> any (u8-vec-set-u56 v i 5065500092648128512))\n" "u8-vec-set-u56 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44r2_u8s64" "ext/ml/kernels/a.aln" "(def- b (v i) -> any (u8-vec-set-u64 v i 5065500092648128512))\n" "u8-vec-set-u64 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44s_i32s" "ext/ml/kernels/a.aln" "(def- b (v i) -> any (i32-vec-set v i 1179403647))\n" "i32-vec-set ELF" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f44t_i64s" "ext/ml/kernels/a.aln" "(def- b (v i) -> any (i64-vec-set v i 5065500092648128512))\n" "i64-vec-set ELF" "[PURE-GPU-SMUGGLE-BIN]")))
+  (run-pass-cases! base
+    (list
+      (vec "f43g_bi_128ok" "ext/ml/kernels/a.aln" "(def- ok () 1267650600228229401496826662165)\n" "benign 128-bit BigInt passes")
+      (vec "f44u_noncoll" "ext/ml/kernels/a.aln" "(def- ok () -> i64 (my-helper 1179403647))\n" "single u32 in non-coll passes")))
+  t)
+
+;; Tests wide BigInt exact 4096 B / 2048 B / 128 B / 64-bit boundaries, LE+BE magic, negative termination, and dotted tails.
+(def- test-bigint-boundaries-and-order! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((p32768 (test-pow2-sq 2 15))
+         (p16384 (test-pow2-sq 2 14))
+         (n32767 (- 0 (/ p32768 2)))
+         (p1024 (test-pow2-sq 2 10))
+         (b127 (- (/ p1024 256) 1))
+         (b128 (/ p1024 2))
+         (elf-at-2048 (+ (* p16384 1179403647) 1))
+         (s4096 (str (- p32768 1)))
+         (s4097 (str p32768))
+         (sn4096 (str n32767))
+         (sn4097 (str (- n32767 1)))
+         (sn32768 (str (- 0 p32768)))
+         (s127 (str b127))
+         (s128 (str b128))
+         (sn128 (str (- 0 b128)))
+         (s3000 (str p16384)))
+    (run-pass-cases! base
+      (list
+        (vec "f51a_neg_ok" "ext/ml/kernels/a.aln" "(def- ok () -340282366920938463463374607431768211456)\n" "neg -(2^128) passes")
+        (vec "f51b_pos4096" "ext/ml/kernels/a.aln" (cat "(def- ok () " s4096 ")\n") "exact 4096 B pos BigInt passes")
+        (vec "f51d_neg4096" "ext/ml/kernels/a.aln" (cat "(def- ok () " sn4096 ")\n") "exact 4096 B neg BigInt passes")
+        (vec "f51e2_n128x32" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any #(" (repeat-str (cat sn128 " ") 32) "))\n") "32x(-2^1023) exact 4096 B passes")
+        (vec "f51f_zreset" "ext/ml/kernels/a.aln" "(def- ok () 6123721475109208588486894443063411392643072)\n" "zero-chunk separates ELF halves")
+        (vec "f52a_u64m" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any #(" (repeat-str "18446744073709551615 " 512) "))\n") "512x(2^64-1) 4096 B passes")
+        (vec "f52c_i64m" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any #(" (repeat-str "-9223372036854775808 " 512) "))\n") "512x(-2^63) 4096 B passes")
+        (vec "f52e_550x128" "ext/ml/kernels/a.aln" (repeat-str "(def- c () 1267650600228229401496826662165)\n" 550) "550x128b constants pass")
+        (vec "f52f_65x127" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- c () " s127 ")\n") 65) "65x127 B BigInts pass")
+        (vec "f53e_dot127" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- ok () -> any '(1 . " s127 "))\n") 65) "dotted 65x127 B BigInts pass")))
+    (run-fail-cases! base
+      (list
+        (vec "f51c_pos4097" "ext/ml/kernels/a.aln" (cat "(def- b () " s4097 ")\n") "2^32768 (4097 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f51e_neg4097" "ext/ml/kernels/a.aln" (cat "(def- b () " sn4097 ")\n") "-2^32767-1 (4097 B) rejected" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f51e1_n32768" "ext/ml/kernels/a.aln" (cat "(def- b () " sn32768 ")\n") "-2^32768 early-exit rejected" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f51e3_leaflo" "ext/ml/kernels/a.aln" "(def- b () 18446744074888955263)\n" "wide BigInt low-4B ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51e4_2048sp" "ext/ml/kernels/a.aln" (cat "(def- b () " (str elf-at-2048) ")\n") "ELF at 2048-B split boundary" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51g_mle" "ext/ml/kernels/a.aln" "(def- b () 5569576252367022590629156749312)\n" "misaligned LE ELF BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51h_abe" "ext/ml/kernels/a.aln" "(def- b () 39388372319989016393806774272)\n" "aligned BE ELF BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51i_mbe" "ext/ml/kernels/a.aln" "(def- b () 660827230303299438118893515928764416)\n" "misaligned BE ELF BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51j_mba" "ext/ml/kernels/a.aln" "(def- b () 660746422014713823261787736085169671)\n" "misaligned BE APTXZ1 BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51k_mla" "ext/ml/kernels/a.aln" "(def- b () 52923964527163122561049188523902471)\n" "misaligned LE APTXZ1 BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51l_lwc" "ext/ml/kernels/a.aln" "(def- b () -> any (list 127 69 76 18446744073709551686))\n" "list window into BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f51m_vwc" "ext/ml/kernels/a.aln" "(def- b () -> any #(127 69 76 18446744073709551686))\n" "vec window into BigInt" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f52a2_u64w" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(18446744073709551615" (repeat-str " 1" 512) "))\n") "u64 max widens run >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f52b_u64o" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(" (repeat-str "18446744073709551616 " 512) "))\n") "512x2^64 wide BigInt >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f52c2_i64w" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(-9223372036854775808" (repeat-str " 1" 512) "))\n") "i64 min widens run >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f52d_i64u" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(" (repeat-str "-9223372036854775809 " 512) "))\n") "512x(-2^63-1) wide BigInt" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f52g_65x128" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- c () " s128 ")\n") 65) "65x128 B >8192 B aggregate" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f53a_delf" "ext/ml/kernels/a.aln" "(def- b () -> any '(1 . 21756157235808681994645143552))\n" "dotted wide BigInt ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f53b_dcap" "ext/ml/kernels/a.aln" (cat "(def- b () -> any '(1 . " s4097 "))\n") "dotted >4096 B BigInt" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f53c_dagg" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- b () -> any '(1 . " s3000 "))\n") 5) "dotted aggregate >8192 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f53d_daptxz" "ext/ml/kernels/a.aln" "(def- b () -> any '(1 . 734467549656269183))\n" "dotted 64-bit APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f53f_dot128" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- b () -> any '(1 . " s128 "))\n") 65) "dotted 65x128 B >8192 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f53g_topbi" "ext/ml/kernels/a.aln" "21756157235808681994645143552\n" "top-level wide BigInt ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f53h_topap" "ext/ml/kernels/a.aln" "9169698639492821258\n" "top-level BE APTXZ1" "[PURE-GPU-SMUGGLE-BIN]"))))
+  t)
+
+;; Tests C/C++ unary signs, negation widths, deep casts/parens, qualified/ref/$ casts, and raw-string guards.
+(def- test-c-unary-cast-and-parens! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((ptx "\n.version 8.0\n.target sm_80\n.entry k() { ret; }\n"))
+    (run-fail-cases! base
+      (list
+        (vec "f45a_plus_elf" "ext/ml/a.h" "static const unsigned char E[] = { +0x7f, +0x45, +0x4c, +0x46 };\n" "unary + ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f45b_plus_5k" "ext/ml/a.h" (cat "static const unsigned char B[] = { +1" (repeat-str ", +2" 4500) " };\n") "unary + >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f46a_neg_sp" "ext/ml/a.h" "static const int F[] = { - /* c */ 1168773808, 0 };\n" "neg with comment fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f46b_stack_s" "ext/ml/a.h" "static const int F[] = { + - (1168773808), 0 };\n" "stacked unary +/- paren" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f46c_neg_pw" "ext/ml/a.h" (cat "static const short W[] = { -(255)" (repeat-str ", -(255)" 2500) " };\n") "neg paren 16b >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f48a_cast_elf" "ext/ml/a.h" "static const unsigned char E[] = { (unsigned char)0x7f, (const unsigned char)0x45, (0x4c), (unsigned char)(+0x46) };\n" "C cast + paren ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f48b_cast_str" "ext/ml/a.h" "static const char *P = (const char *)\".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n" "cast before PTX str" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f48c_paren_r" "ext/ml/a.h" "static const char *P = (R\"d(\".version 8.0\\n.target sm_80\\n.entry k() { ret; }\")d\");\n" "paren raw PTX str" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f48e_ptr_cast" "ext/ml/a.h" "static const void *A[] = { (const void *)0x464c457f, (void *)0 };\n" "ptr cast ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f54a_thr_h" "ext/ml/w.h" (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n") "throw R raw PTX (.h)" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54b_thr_cc" "ext/ml/w.cc" (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n") "throw R raw PTX (.cc)" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54c_thr_cpp" "ext/ml/w.cpp" (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n") "throw R raw PTX (.cpp)" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54d_thr_cu" "ext/ml/w.cu" (cat "int g(int c) { return c ? c : (throw R\"x(" ptx ")x\"); }\n") "throw R raw PTX (.cu)" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54e_thr_u8R" "ext/ml/w.cpp" (cat "int g(int c) { return c ? c : (throw u8R\"x(" ptx ")x\"); }\n") "throw u8R raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54f_thr_LR" "ext/ml/w.cpp" (cat "int g(int c) { return c ? c : (throw LR\"x(" ptx ")x\"); }\n") "throw LR raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54g_thr_uR" "ext/ml/w.cpp" (cat "int g(int c) { return c ? c : (throw uR\"x(" ptx ")x\"); }\n") "throw uR raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54h_thr_UR" "ext/ml/w.cpp" (cat "int g(int c) { return c ? c : (throw UR\"x(" ptx ")x\"); }\n") "throw UR raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54i_mac_R" "ext/ml/w.cpp" (cat "#define EMPTY\nconst char *p = (EMPTY R\"x(" ptx ")x\");\n") "empty macro before R raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54j_or_R" "ext/ml/w.cpp" (cat "const char *g(bool q) { return (q or R\"x(" ptx ")x\") ? \"a\" : \"b\"; }\n") "or before R raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54k_dp_u8R" "ext/ml/w.cpp" (cat "int g(int c) { return c ? c : ((throw u8R\"d(" ptx ")d\")); }\n") "double-paren u8R raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f54l_empty_b64" "ext/ml/w.cpp" (cat "#define EMPTY\nconst char *p = (EMPTY \"" (repeat-str "deadbeef" 520) "\");\n") "empty macro before b64 str" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f54n_cast_comma" "ext/ml/w.cpp" "static const unsigned char E[] = { (a, 0x7f, 0x45, 0x4c, 0x46) };\n" "cast scanner rejects comma and catches inner ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f54m_and_R" "ext/ml/w.cpp" (cat "const char *g(int a, int b) { return (a && R\"x(" ptx ")x\") ? \"a\" : \"b\"; }\n") "&& before R raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f55a_u8t" "ext/ml/c.h" "static const uint8_t E[] = { (uint8_t)0x7f, (T)0x45, (const T)0x4c, ((T)0x46) };\n" "uint8_t + single-letter + paren cast ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f55b_id_az" "ext/ml/c.h" "static const unsigned char E[] = { (_u8)0x7f, (A_t)0x45, (Z_t)0x4c, (a_t)(z_t)0x46 };\n" "cast ident bounds _/A/Z/a/z" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f55c_ns_cast" "ext/ml/c.cpp" "static const unsigned char E[] = { (std::uint8_t)0x7f, (::std::uint8_t)0x45, 0x4c, 0x46 };\n" "qualified std:: and ::std:: cast ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f55d_ref_cast" "ext/ml/c.cpp" "static const unsigned char E[] = { (const unsigned char &)0x7f, (unsigned char &&)0x45, 0x4c, 0x46 };\n" "lvalue/rvalue ref cast ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f55e_dol_cast" "ext/ml/c.cpp" "static const unsigned char E[] = { (u$8)0x7f, ($u8)0x45, 0x4c, 0x46 };\n" "dollar-identifier cast ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f55f_neg129" "ext/ml/n.h" (cat "static const short A[] = { -(129)" (repeat-str ", -(129)" 2999) " };\n") "-(129) width 2 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f55h_neg32769" "ext/ml/n.h" (cat "static const int A[] = { -(32769)" (repeat-str ", -(32769)" 1499) " };\n") "-(32769) width 4 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f55j_neg2g1" "ext/ml/n.h" (cat "static const long long A[] = { -(2147483649)" (repeat-str ", -(2147483649)" 799) " };\n") "-(2^31+1) width 8 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f55k_borrow" "ext/ml/n.h" "static const unsigned long long A[] = { -(0xB9B3BA8100000000ULL), 0 };\n" "neg u64 borrow hi32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f55l_neg0w" "ext/ml/n.h" (cat "static const short A[] = { -(0x0000)" (repeat-str ", -(0x0000)" 2499) " };\n") "-(0x0000) preserves min-w 2 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f55m_neg1w" "ext/ml/n.h" (cat "static const short A[] = { -(0x0001)" (repeat-str ", -(0x0001)" 2499) " };\n") "-(0x0001) preserves min-w 2 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f56a_comma" "ext/ml/g.h" "static const unsigned char C[] = { (0x7f, 0x45, 0x4c, 0x46), (((0x7f, 0x45, 0x4c, 0x46))), ('\\x7f', 'E', 'L', 'F') };\n" "parenthesized literal comma list fails closed" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_sp" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned char E[] = ARR (0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0);\n" "macro arg paren with space ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_cm" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned char E[] = ARR /* c */ (0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0);\n" "macro arg paren with comment ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_nl" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned char E[] = ARR\n(0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0);\n" "macro arg paren with newline ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_call" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\n#define CALL(f, a) f a\nconst unsigned char E[] = CALL(ARR, (0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0));\n" "CALL indirection macro arg paren ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_args" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\n#define CALL(f, a) f a\n#define ARGS (0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0)\nconst unsigned char E[] = CALL(ARR, ARGS);\n" "ARGS macro paren list ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_fb" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned int F[] = ARR (0xba55ed50u, 0u);\n" "macro arg paren u32 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_cst" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned char E[] = ARR ((unsigned char)0x7f, 0x45, 0x4c, 0x46);\n" "macro arg paren with leading cast ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_pls" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned char E[] = ARR (+0x7f, 0x45, 0x4c, 0x46);\n" "macro arg paren with leading unary + ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_neg" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst int F[] = ARR (-1168773808, 0);\n" "macro arg paren with leading unary - fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_chr" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst char E[] = ARR ('\\x7f', 'E', 'L', 'F');\n" "macro arg paren with char literals ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_in" "ext/ml/g.c" "#define CALL(a, b) { a, b }\nconst unsigned char E[] = CALL(0, (0x7f, 0x45, 0x4c, 0x46));\n" "macro arg paren after comma in run ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56a_mac_enc" "ext/ml/g.c" (cat "#define ARR(...) { __VA_ARGS__ }\nconst unsigned char B[] = ARR (1" (repeat-str ", 2" 4096) ");\n") "macro arg paren 4097-elem >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f56a3_uncl" "ext/ml/g.h" "static const char *p = ((0 + \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\"));\n" "unclosed paren before PTX str" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f58a_par10" "ext/ml/p.h" "static const unsigned char E[] = { ((((((((((0x7f)))))))))), ((((((((((0x45)))))))))), ((((((((((0x4c)))))))))), ((((((((((0x46)))))))))) };\n" "10-deep parens ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f58b_cst10" "ext/ml/p.h" (cat "static const unsigned char E[] = { 0x7f, " (repeat-str "(unsigned char)" 10) "0x45, 0x4c, 0x46 };\n") "10-deep casts ELF" "[PURE-GPU-SMUGGLE-BIN]"))))
+  (run-pass-cases! base
+    (list
+      (vec "f48d_benign" "ext/ml/a.h" "static const unsigned char L[4] = { (unsigned char)+1, (unsigned char)-2, (3), L'a' };\nstatic const char *S = (const char *)\"hello\";\n" "benign casts/parens pass")
+      (vec "f55e_neg128" "ext/ml/n.h" (cat "static const signed char A[] = { -(128)" (repeat-str ", -(128)" 2999) " };\n") "-(128) width 1 B passes")
+      (vec "f55g_neg32k" "ext/ml/n.h" (cat "static const short A[] = { -(32768)" (repeat-str ", -(32768)" 1499) " };\n") "-(32768) width 2 B passes")
+      (vec "f55i_neg2g" "ext/ml/n.h" (cat "static const int A[] = { -(2147483648)" (repeat-str ", -(2147483648)" 799) " };\n") "-(2^31) width 4 B passes")
+      (vec "f56b_iddig" "ext/ml/g.h" "static const int a[] = { abc0x7f, 0x45, 0x4c, 0x46 };\nstatic const int b[] = { 0x7f, (a & b) + 0x45, 0x4c, 0x46 };\nstatic const int c[] = { 0x7f, (a && b) + 0x45, 0x4c, 0x46 };\nstatic const int d[] = { 0x7f, (a ? b : c) + 0x45, 0x4c, 0x46 };\n" "ident-digit and bitand/ternary FP guards pass")))
+  t)
+
+;; Tests C/C++ escapes, raw UTF-8 wide chars, wide/UTF string transcoding, surrogates, and adjacent wide concat.
+(def- test-c-escapes-and-wide-literals! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((c457f (bytes-str (list 228 149 191)))
+        (c464c (bytes-str (list 228 153 140)))
+        (c24000 (bytes-str (list 240 164 128 128)))
+        (c00ba (bytes-str (list 194 186)))
+        (b4200 (repeat-str "A" 4200)))
+    (run-fail-cases! base
+      (list
+        (vec "f47a_wc_elf" "ext/ml/a.h" "static const int E[] = { L'\\x7f', u'E', U'L', u8'F' };\n" "mixed wide char ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47b_neg_c" "ext/ml/a.h" "static const unsigned char E[] = { -'\\x81', +'E', +'L', +'F' };\n" "negated + unary+ char ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47c_pwide" "ext/ml/a.h" "static const int E[] = { (L'\\x7f'), (u'E'), (U'L'), (u8'F') };\n" "paren wide char ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47d_hibit" "ext/ml/a.h" "static const unsigned char F[] = { '\\xba', '\\x55', '\\xed', '\\x50' };\n" "char high-bit fatbin BE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47e_esc_n" "ext/ml/a.h" "static const char A[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\n' };\n" "char \\n completes APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47f_esc_tr" "ext/ml/a.h" "static const char *P = \".version\\t8.0\\r.entry\\rk() { ret; }\";\n" "string \\t and \\r PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f47g_oct_s" "ext/ml/a.h" "static const char S[] = \"\\177APTXZ\\061\\012\";\n" "string octal \\177 \\061 \\012 APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47h_oct_m" "ext/ml/a.h" "static const char S[] = \"\\577ELF\";\n" "string octal \\577 masked to 0x7f" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f47i_badq" "ext/ml/a.h" "const char x = '\\nA'; const char *p = \".version 8.0\\n.entry k() { ret; }\";\n" "bad closing quote after esc does not blind PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f47j_badq2" "ext/ml/a.h" "const char x = '\\n\"'; const char *p = \".version 8.0\\n.entry k() { ret; }\";\n" "quote after esc does not swallow PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f57a_c32" "ext/ml/w.cpp" "static const char32_t E[] = { U'\\x464c457f', U'\\x00010102' };\n" "char32_t hex ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57a2_c32s" "ext/ml/w.cpp" "static const char32_t E[] = { U'\\x457f0000', U'\\x0000464c' };\n" "char32_t straddle ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57b_wc" "ext/ml/w.cpp" "static const wchar_t E[] = { L'\\x464c457f', L'\\x00010102' };\n" "wchar_t hex ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57c_c16" "ext/ml/w.cpp" "static const char16_t E[] = { u'\\x457f', u'\\x464c' };\n" "char16_t hex ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57d_u16u" "ext/ml/w.cpp" "static const char16_t E[] = { u'\\u457f', u'\\u464c' };\n" "char16_t UCN \\u ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57e_u32u" "ext/ml/w.cpp" "static const char32_t E[] = { U'\\U0000457f', U'\\U0000464c' };\n" "char32_t UCN \\U ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57f_nc16" "ext/ml/w.cpp" "static const char16_t E[] = { -u'\\xba81', -u'\\xb9b4' };\n" "negated char16_t ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57g_nc32" "ext/ml/w.cpp" "static const char32_t E[] = { -U'\\xb9b3ba81', U'\\x00010102' };\n" "negated char32_t ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57i_c16_4k" "ext/ml/w.cpp" (cat "static const char16_t B[] = { u'a'" (repeat-str ", u'b'" 2099) " };\n") "char16_t 4200 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f57k_c32_4k" "ext/ml/w.cpp" (cat "static const char32_t B[] = { U'a'" (repeat-str ", U'b'" 1099) " };\n") "char32_t 4400 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f57l_wc_4k" "ext/ml/w.cpp" (cat "static const wchar_t B[] = { L'a'" (repeat-str ", L'b'" 1099) " };\n") "wchar_t 4400 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f57m_u8_4k" "ext/ml/w.cpp" (cat "static const char B[] = { u8'a'" (repeat-str ", u8'b'" 4499) " };\n") "u8 char 4500 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f57o_baducn" "ext/ml/w.cpp" "static const char16_t x = u'\\u12'; const char *p = \".version 8.0\\n.entry k() { ret; }\";\n" "malformed UCN does not blind PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f57q_rawcjk" "ext/ml/w.cpp" (cat "static const char16_t E[] = { u'" c457f "', u'" c464c "' };\n") "raw UTF-8 CJK char16_t ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57r_raw2b" "ext/ml/w.cpp" (cat "static const char16_t E[] = { u'\\xed50', u'\\x0055', u'" c00ba "' };\nstatic const char16_t F[] = u\"\\x5500\\x50ed\" u\"" c00ba "\";\nstatic const char16_t G[] = u\"\\xed50\" u\"\\x0055\";\nstatic const char H[] = u8\"" c00ba "\\x55\\xed\\x50\";\n") "raw 2-byte UTF-8 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57s_u16str" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"" c457f c464c "\";\n") "raw CJK u16 string ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57t_u16hex" "ext/ml/w.cpp" "static const char16_t E[] = u\"\\x457f\\x464c\";\n" "u16 hex-escape string ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57u_u16ucn" "ext/ml/w.cpp" "static const char16_t E[] = u\"\\u457f\\u464c\";\n" "u16 UCN string ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57v_u16fb" "ext/ml/w.cpp" "static const char16_t E[] = u\"\\ued50\\uba55\";\n" "u16 UCN fatbin LE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57w_U32hex" "ext/ml/w.cpp" "static const char32_t E[] = U\"\\x464c457f\\x00010102\";\n" "U32 hex string ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57x_Lhex" "ext/ml/w.cpp" "static const wchar_t E[] = L\"\\x464c457f\\x00010102\";\n" "L wide hex string ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57y_uRraw" "ext/ml/w.cpp" (cat "static const char16_t E[] = uR\"(" c457f c464c ")\";\n") "uR raw wide string ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z_u8ucn1" "ext/ml/w.cpp" "static const char E[] = u8\"\\u007fELF\";\n" "u8 1B UCN ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z2_u8ucn2" "ext/ml/w.cpp" "static const char E[] = u8\"\\u00ba\\x55\\xed\\x50\";\n" "u8 2B UCN fatbin BE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z3_u8ucn3" "ext/ml/w.cpp" "static const char E[] = u8\"\\u083a\\x55\\xed\\x50\";\n" "u8 3B UCN fatbin BE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z4_u8ucn4" "ext/ml/w.cpp" "static const char E[] = u8\"\\U0001003a\\x55\\xed\\x50\";\n" "u8 4B UCN fatbin BE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z5_u8mo" "ext/ml/w.cpp" "static const char E[] = u8\"\\xfe\\xed\\xfa\\u03c0\";\n" "u8 2B lead UCN Mach-O BE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z6_suru" "ext/ml/w.cpp" "static const char16_t E[] = u\"\\xba00\\xed55\\U00024000\";\n" "u16 UCN surrogate fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z7_surr" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\xba00\\xed55" c24000 "\";\n") "u16 raw 4B UTF-8 surrogate fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z8_adjnw" "ext/ml/w.cpp" "static const char16_t E[] = \"\\x457f\" u\"\\x464c\";\n" "narrow + u16 adjacent concat ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z9_adjwn" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"" c457f "\" \"" c464c "\";\n") "u16 + narrow adjacent concat ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f57z10_u16b64" "ext/ml/w.cpp" (cat "static const char16_t B[] = u\"" (repeat-str "deadbeef" 280) "\";\n") "u16 base64 width-scaled >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f57z11_s_rn" "ext/ml/w.cpp" (cat "static const char S[] = \"" b4200 "\\r\";\n") "string \\r is ws in dense b64" "[PURE-GPU-SMUGGLE-ENC]")))
+    (run-pass-cases! base
+      (list
+        (vec "f47k_esc_nofp" "ext/ml/a.h"
+             (cat "static const char A[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\r' };\n"
+                  "static const char B[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\t' };\n"
+                  "static const char C[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\a' };\n"
+                  "static const char D[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\b' };\n"
+                  "static const char E[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\f' };\n"
+                  "static const char F[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\v' };\n"
+                  "static const unsigned char G[] = { 0xce, -'\\a', 0xed, 0xfe };\n"
+                  "static const char *H = \".entry\\vk() .entry\\fk() .entry\\ak() .entry\\bk()\";\n"
+                  "static const char *S1 = \"" b4200 "\\a\";\n"
+                  "static const char *S2 = \"" b4200 "\\b\";\n"
+                  "static const char *S3 = \"" b4200 "\\f\";\n"
+                  "static const char *S4 = \"" b4200 "\\v\";\n")
+             "simple escapes \\r\\t\\a\\b\\f\\v value and non-b64 guards pass")
+        (vec "f57h_c16ok" "ext/ml/w.cpp" (cat "static const char16_t B[] = { u'a'" (repeat-str ", u'b'" 1999) " };\n") "char16_t 4000 B passes")
+        (vec "f57j_c32ok" "ext/ml/w.cpp" (cat "static const char32_t B[] = { U'a'" (repeat-str ", U'b'" 999) " };\n") "char32_t 4000 B passes")
+        (vec "f57m_u8ok" "ext/ml/w.cpp" (cat "static const char B[] = { u8'a'" (repeat-str ", u8'b'" 2499) " };\n") "u8 char 2500 B passes")
+        (vec "f57n_woctok" "ext/ml/w.cpp" "static const char16_t B[] = { u'\\577', u'E', u'L', u'F' };\nstatic const char16_t S[] = u\"\\x7f\\x45\\x4c\\x46\";\n" "wide octal \\577 and u16 NUL-padded ASCII pass")
+        (vec "f57p_baducn" "ext/ml/w.cpp" (cat "static const char16_t B[] = { u'\\u12'" (repeat-str ", u'\\u12'" 2099) " };\n") "malformed UCNs do not accumulate run"))))
+  t)
+
+;; Tests C++14/C23 digit separators, C11/C17 dual-mode regression cases, 64-bit radixes, and run accounting.
+(def- test-c-digit-seps-and-runs! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((ptx "\".version 8.0\\n.target sm_80\\n.entry k() { ret; }\"")
+        (ptx-raw "R\"x(\n.version 8.0\n.target sm_80\n.entry k() { ret; }\n)x\""))
+    (run-fail-cases! base
+      (list
+        ;; C++14/C23 digit separators (Pass 1)
+        (vec "f59a_hex_s" "ext/ml/d.cpp" "static const unsigned int E[] = { 0x4'64c'457f, 0x0001'0102 };\n" "hex digit-sep ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f59b_bin_s" "ext/ml/d.cpp" "static const unsigned int E[] = { 0b01000110'01001100'01000101'01111111, 0b1'0 };\n" "bin digit-sep ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f59c_oct_s" "ext/ml/d.cpp" "static const unsigned char E[] = { 01'77, 01'05, 011'4, 0'106 };\n" "oct digit-sep ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f59d_dec_s" "ext/ml/d.cpp" "static const unsigned int E[] = { 1'179'403'647, 1'0 };\n" "dec digit-sep ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f59e_dec_p" "ext/ml/d.cpp" (cat "static const int k = 1'0; const char *p = " ptx ";\n") "dec digit-sep before PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f59f_dec_r" "ext/ml/d.cpp" (cat "static const int k = 1'0; const char *p = " ptx-raw ";\n") "dec digit-sep before raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f59g_flt_p" "ext/ml/d.cpp" (cat "static const double x = 1.0'5; const char *p = " ptx ";\n") "float digit-sep before PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f59h_dot_p" "ext/ml/d.cpp" (cat "static const double x = .5'0; const char *p = " ptx ";\n") "leading-dot float digit-sep PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f59i_octf_p" "ext/ml/d.cpp" (cat "static const double x = 0'9.5; const char *p = " ptx ";\n") "0'9.5 float digit-sep PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f59j_hexf_p" "ext/ml/d.cpp" (cat "static const double x = 0x1.0'fp+1'0; const char *p = " ptx ";\n") "hex-float digit-sep PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        ;; C11/C17 digit-separator dual-mode regression cases (Pass 2, .c and .h)
+        (vec "f60a_c11_c" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(1'0'); const char *p = " ptx ";\n") "C11 STR(1'0') PTX (.c)" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60b_c11_h" "ext/ml/w.h" (cat "#define STR(x) #x\nconst char *v = STR(1'0'); const char *p = " ptx ";\n") "C11 STR(1'0') PTX (.h)" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60c_c11_hex" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(0x1'0'); const char *p = " ptx ";\n") "C11 STR(0x1'0') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60d_c11_oct" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(01'0'); const char *p = " ptx ";\n") "C11 STR(01'0') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60e_c11_o0" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(0'9'); const char *p = " ptx ";\n") "C11 STR(0'9') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60f_c11_bin" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(0b1'0'); const char *p = " ptx ";\n") "C11 STR(0b1'0') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60g_c11_flt" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(1.0'5'); const char *p = " ptx ";\n") "C11 STR(1.0'5') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60h_c11_exp" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(1e1'0'); const char *p = " ptx ";\n") "C11 STR(1e1'0') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60i_c11_dot" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(.5'0'); const char *p = " ptx ";\n") "C11 STR(.5'0') PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60j_c11_3a" "ext/ml/w.c" (cat "#define D(a,b,c)\nD(1'0', 2, 3); const char *p = " ptx ";\n") "C11 3-arg macro PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60k_c11_raw" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(1'0'); const char *p = " ptx-raw ";\n") "C11 STR(1'0') raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f60l_c11_elf" "ext/ml/w.c" "#define STR(x) #x\nconst char *v = STR(1'0'); const unsigned char E[] = { 0x7f, 0x45, 0x4c, 0x46 };\n" "C11 STR(1'0') ELF array" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f60m_c11_enc" "ext/ml/w.c" (cat "#define STR(x) #x\nconst char *v = STR(1'0'); const unsigned char B[] = { 1" (repeat-str ", 2" 4200) " };\n") "C11 STR(1'0') >4096 B array" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f60n_cpp_enc" "ext/ml/w.cpp" (cat "int k = 1'0; const unsigned char B[] = { 1" (repeat-str ", 2" 4200) " };\n") "C++14 1'0 >4096 B array" "[PURE-GPU-SMUGGLE-ENC]")
+        ;; 64-bit hi-word arithmetic across dec/oct/bin + run accounting edge cases
+        (vec "f61a_dec64" "ext/ml/r.h" "static const unsigned long long E[] = { 5065500092648128512ULL, 0ULL };\n" "64-bit dec hi32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f61b_oct64" "ext/ml/r.h" "static const unsigned long long E[] = { 0431142127740000000000ULL, 0ULL };\n" "64-bit oct hi32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f61c_bin64" "ext/ml/r.h" "static const unsigned long long E[] = { 0b0100011001001100010001010111111100000000000000000000000000000000ULL, 0ULL };\n" "64-bit bin hi32 ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f61d_eof_c" "ext/ml/r.inc" "0x464c457fu, 1u," "EOF trailing comma ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f61e_id_end" "ext/ml/r.h" "static const unsigned int E[] = { 0x464c457fu, 1u, foo };\n" "2-elem ELF before ident" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56c_ap_id" "ext/ml/g.h" "static const unsigned long long M[] = { 0x0a315a585450417fULL, foo };\n" "single APTXZ1 before ident" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56d_ap_2" "ext/ml/g.h" "static const unsigned long long M[] = { 1, 0x0a315a585450417fULL, foo };\n" "2nd-elem APTXZ1 before ident" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56e_ap_eof" "ext/ml/g.h" "static const unsigned long long M[] = { 0x0a315a585450417fULL, " "single APTXZ1 trailing comma EOF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56f2_codbe" "ext/ml/rt_ptx_codec.h" "static const unsigned long long M[] = { 0x7f415054585a310aULL, 0 };\n" "rt_ptx_codec.h 2-elem BE APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f56g_be1st" "ext/ml/g.h" "static const unsigned int E[] = { 0x7f454c46, 0 };\n" "first-elem BE ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f61f_octw2" "ext/ml/w.h" (cat "static const short A[] = { 00001" (repeat-str ", 00001" 2499) " };\n") "oct 5-digit min-width 2 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f61g_binw2" "ext/ml/w.h" (cat "static const short A[] = { 0b000000001" (repeat-str ", 0b000000001" 2499) " };\n") "bin 9-digit min-width 2 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f61h_hexw4" "ext/ml/w.h" (cat "static const int A[] = { 0x00001" (repeat-str ", 0x00001" 1099) " };\n") "hex 5-digit min-width 4 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")))
+    (run-pass-cases! base
+      (list
+        (vec "f59a2_hcnt" "ext/ml/d.cpp" (cat "static const unsigned char A[] = { 0x1'2" (repeat-str ", 0x1'2" 2999) " };\n") "hex sep does not inflate width")
+        (vec "f59b2_bcnt" "ext/ml/d.cpp" (cat "static const unsigned char A[] = { 0b1'0'1'0'1'0'1'0" (repeat-str ", 0b1'0'1'0'1'0'1'0" 2999) " };\n") "bin sep does not inflate width")
+        (vec "f59k_opsep" "ext/ml/d.cpp" "#define STR(x) #x\nstatic const unsigned int A[] = { 1179&403647, 1179, 403647 };\nstatic const char *S = STR(0, 0x'464c457f');\nstatic const double F[] = { 127, 69, 76, 70.5 };\nstatic const int G[] = { 0x464c457fu, foo };\nstatic const unsigned int ELF_MAGIC = 0x7f454c46;\n" "operator-sep, 0x', float-end, and single-u32 FP guards pass")
+        (vec "f56f_codok" "ext/ml/rt_ptx_codec.h" "static const unsigned long long RT_PTXZ_U64 = 0x0a315a585450417fULL;\n" "rt_ptx_codec.h single APTXZ1 allowed"))))
+  t)
+
+;; Tests all C-family extensions, banned blob extensions, case-insensitivity, non-C guards, and --emit-manifest.
+(def- test-ext-case-and-manifest! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((ptx "static const char *P = \".version 8.0\\n.target sm_80\\n.entry k() { ret; }\";\n"))
+    (run-fail-cases! base
+      (list
+        (vec "f49_hh" "ext/ml/s.hh" ptx "PTX in .hh" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_hpp" "ext/ml/s.hpp" ptx "PTX in .hpp" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_hxx" "ext/ml/s.hxx" ptx "PTX in .hxx" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_inl" "ext/ml/s.inl" ptx "PTX in .inl" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_inc" "ext/ml/s.inc" ptx "PTX in .inc" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_c" "ext/ml/s.c" ptx "PTX in .c" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_cxx" "ext/ml/s.cxx" ptx "PTX in .cxx" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_m" "ext/ml/s.m" ptx "PTX in .m" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_mm" "ext/ml/s.mm" ptx "PTX in .mm" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_cuh_p" "ext/ml/s.cuh" ptx "PTX in .cuh" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f49_cuh_b" "ext/ml/k.cuh" "__device__ void k() {}\n" "new .cuh budget" "[PURE-GPU-NO-NEW-CU]")
+        (vec "f50_up_hpp" "ext/ml/S.HPP" ptx "uppercase .HPP PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_up_ptx" "ext/ml/b.PTX" ".version 8.0\n" "uppercase .PTX blob" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_cubin" "ext/ml/b.cubin" "x" ".cubin blob" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_fatbin" "ext/ml/b.fatbin" "x" ".fatbin blob" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_obj" "ext/ml/b.o" "x" ".o blob" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_so" "ext/ml/b.so" "x" ".so blob" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_ar" "ext/ml/b.a" "x" ".a blob" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f50_up_cu" "ext/ml/K.CU" "__global__ void k() {}\n" "uppercase .CU budget" "[PURE-GPU-NO-NEW-CU]")
+        (vec "f50_up_pym" "ext/ml/G.PY" "print(1)\n" "uppercase ext/ml .PY" "[PURE-GPU-NO-PY-GEN]")
+        (vec "f50_up_pyt" "tools/G.PY" "print(1)\n" "uppercase tools .PY" "[PURE-GPU-NO-PY-GEN]")
+        (vec "f50_up_aln" "ext/ml/kernels/B.ALN" "(def- b () 21756157235808681994645143552)\n" "uppercase .ALN BigInt" "[PURE-GPU-SMUGGLE-BIN]")))
+    (run-pass-cases! base
+      (list
+        (vec "f50_txt_ok" "ext/ml/notes.txt" ptx ".txt under ext/ml not C-family")
+        (vec "f50_tl_h_ok" "tools/sample.h" ptx ".h under tools/ not ext/ml C-family"))))
+  ;; Uppercase .ALN in manifest + --emit-manifest exact counter pins
+  (let* ((d50i (sh/path-join base "f50i_emit_mf"))
+         (mf50i (make-clean-fixture d50i)))
+    (let ((em0 (run-lint (list "--root" d50i "--emit-manifest"))))
+      (check! (cat "--emit-manifest clean exact zero budgets (out=" (at em0 1) ")")
+              (and (fx= (at em0 0) 0)
+                   (s/contains (at em0 1) "(cu-budget 0 0)")
+                   (s/contains (at em0 1) "(py-budget 0 0)")
+                   (s/contains (at em0 1) "(aln-ptx-budget 0 0)"))))
+    (sh/write-atomic (sh/path-join d50i "ext/ml/kernels/BIG.ALN")
+                     (cat "(def ptx-lines () -> (list str)\n  (list\n"
+                          (repeat-str "    \"  add.u32 %r1, %r2, %r3; ld.global.u32 %r4, [%rd0];\"\n" 340)
+                          "  ))\n")
+                     420)
+    (sh/write-atomic mf50i
+      (cat "(cu-budget 0 0)\n(py-budget 0 0)\n(aln-ptx-budget 100000 10)\n"
+           "(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n"
+           "(aln-ptx-entry \"ext/ml/kernels/BIG.ALN\" 20000)\n")
+      420)
+    (assert-passes! "manifest aln-ptx-entry uppercase .ALN passes" d50i mf50i)
+    (sh/write-atomic (sh/path-join d50i "ext/ml/GEN.PY") "print('hi')\n" 420)
+    (sh/write-atomic (sh/path-join d50i "ext/ml/k.cu") "__global__ void k() {}\n// line2\n" 420)
+    (let ((em (run-lint (list "--root" d50i "--emit-manifest"))))
+      (check! (cat "--emit-manifest exact non-zero budgets (out=" (at em 1) ")")
+              (and (fx= (at em 0) 0)
+                   (s/contains (at em 1) "(cu-budget 1 2)")
+                   (s/contains (at em 1) "(py-budget 1 0)")
+                   (s/contains (at em 1) "(aln-ptx-budget 17340 1)")
+                   (s/contains (at em 1) "(aln-ptx-entry \"ext/ml/kernels/BIG.ALN\" 17340)")))))
+  t)
+
+;; Tests magic near-misses, 64-bit word straddles, radix/value width edges, suffixes, and AST run resets.
+(def- test-boundary-and-width-pins! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((b2500 (repeat-str "9" 6100))
+         (p64 (* 4294967296 4294967296))
+         (p96 (* p64 4294967296))
+         (be-leaf-lo (+ p64 2135247942))
+         (be-leaf-hi (+ p96 (+ (* 2135247942 4294967296) 4294967295)))
+         (nm-bi-lo (+ p64 9097641045454893322))
+         (nm-bi-lo2 (+ p64 9241756233530749194))
+         (nm-bi-hi (+ p64 9169698639476044042))
+         (nm-bi-hi2 (+ p64 9169698639509598474)))
+    (run-fail-cases! base
+      (list
+        (vec "f62a_u64_be_hi" "ext/ml/a.h" "static const unsigned long long E[] = { 0x7f454c4600000000ULL, 0 };\n" "u64 BE ELF in hi32" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62b_u64_be_lo" "ext/ml/a.h" "static const unsigned long long E[] = { 0x000000017f454c46ULL, 0 };\n" "u64 BE ELF in lo32" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62c_u64_strad1" "ext/ml/a.h" "static const unsigned long long E[] = { 0x457f000000000000ULL, 0x000000000000464cULL };\n" "u64 ELF straddling two elems" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62d_u64_strad2" "ext/ml/a.h" "static const unsigned long long E[] = { 0x0000464c457f0000ULL, 0 };\n" "u64 ELF straddling lo32..hi32" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62e_id_at" "ext/ml/a.h" "static const char *P = \"@.version 8.0\\n\";\n" "@ before .version not ident" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f62f_id_lb" "ext/ml/a.h" "static const char *P = \"[.version 8.0\\n\";\n" "[ before .version not ident" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f62g_id_bt" "ext/ml/a.h" "static const char *P = \"`.version 8.0\\n\";\n" "backtick before .version not ident" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f62h_hex_w2" "ext/ml/w.h" (cat "static const short A[] = { 0x001" (repeat-str ", 0x001" 2099) " };\n") "hex 3-digit width 2 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62i_hex_w8" "ext/ml/w.h" (cat "static const long long A[] = { 0x000000001" (repeat-str ", 0x000000001" 599) " };\n") "hex 9-digit width 8 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62j_bin_w4" "ext/ml/w.h" (cat "static const int A[] = { 0b00000000000000001" (repeat-str ", 0b00000000000000001" 1099) " };\n") "bin 17-digit width 4 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62k_bin_w8" "ext/ml/w.h" (cat "static const long long A[] = { 0b000000000000000000000000000000001" (repeat-str ", 0b000000000000000000000000000000001" 599) " };\n") "bin 33-digit width 8 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62l_oct_w4" "ext/ml/w.h" (cat "static const int A[] = { 00000001" (repeat-str ", 00000001" 1099) " };\n") "oct 8-digit width 4 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62m_oct_w8" "ext/ml/w.h" (cat "static const long long A[] = { 0000000000001" (repeat-str ", 0000000000001" 599) " };\n") "oct 13-digit width 8 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62n_pos_256" "ext/ml/w.h" (cat "static const short A[] = { 256" (repeat-str ", 256" 2099) " };\n") "pos 256 width 2 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62o_pos_65k" "ext/ml/w.h" (cat "static const int A[] = { 65536" (repeat-str ", 65536" 1099) " };\n") "pos 65536 width 4 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62p_pos_4g" "ext/ml/w.h" (cat "static const long long A[] = { 4294967296ULL" (repeat-str ", 4294967296ULL" 599) " };\n") "pos 2^32 width 8 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62q_neg_4g" "ext/ml/w.h" (cat "static const long long A[] = { -4294967296LL" (repeat-str ", -4294967296LL" 599) " };\n") "neg -2^32 width 8 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62r_uc_0X" "ext/ml/w.h" "static const unsigned int E[] = { 0X464c457fll, 0 };\n" "uppercase 0X + lowercase ll suffix ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62s_uc_0B" "ext/ml/w.h" "static const unsigned int E[] = { 0B01000110010011000100010101111111, 0 };\n" "uppercase 0B binary ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62t_op_cast" "ext/ml/w.h" "static const unsigned char E[] = { ((T)0x7f), 0x45, 0x4c, 0x46 };\n" "open-p preserved after cast" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62u_op_plus" "ext/ml/w.h" "static const unsigned char E[] = { (+0x7f), 0x45, 0x4c, 0x46 };\n" "open-p preserved after unary +" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62v_op_neg" "ext/ml/w.h" "static const int F[] = { (-1168773808), 0 };\n" "open-p preserved after unary -" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62w_ew_2nd" "ext/ml/w.cpp" (cat "static const char16_t B[] = { 1" (repeat-str ", u'a'" 2099) " };\n") "ew widens max-w on 2nd+ char16 elem" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62x_ew_1st" "ext/ml/w.cpp" (cat "static const char16_t B[] = { u'a'" (repeat-str ", 1" 2099) " };\n") "ew sets initial max-w on 1st char16 elem" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62y_bi_be_lo" "ext/ml/kernels/a.aln" (cat "(def- b () " (str be-leaf-lo) ")\n") "BigInt fixed leaf lo BE ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62z_bi_be_hi" "ext/ml/kernels/a.aln" (cat "(def- b () " (str be-leaf-hi) ")\n") "BigInt fixed leaf hi BE ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62aa_run32" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- v () -> any #(" (repeat-str "1 " 32) "))\n") 260) "260x32B Alien runs >8192 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62ab_run2" "ext/ml/kernels/a.aln" "(def- b () -> i64 (my-helper 1179403647 0))\n" "2-elem non-coll ELF rejected" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62ac_wb_fx" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(" b2500 " " b2500 " 1))\n") "wide-b preserved across fixnum" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62ad_wb_vn" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(" b2500 " " b2500 " \"x\"))\n") "wide-b flushed on vec non-int" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62ae_wb_ln" "ext/ml/kernels/a.aln" (cat "(def- b () -> any (list " b2500 " " b2500 " \"x\"))\n") "wide-b flushed on list non-int" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f62af_v_coll" "ext/ml/kernels/a.aln" "(def- b () -> any #(1179403647 \"x\"))\n" "vec non-int flush keeps coll-p" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f62ag_v_aft" "ext/ml/kernels/a.aln" "(def- b () -> any #(\"x\" 127 69 76 70))\n" "vec ELF after non-int caught" "[PURE-GPU-SMUGGLE-BIN]")))
+    (run-pass-cases! base
+      (list
+        (vec "f62ah_nm_aptx" "ext/ml/a.h"
+             (cat "static const unsigned long long A[] = { 0x000000005450417fULL, 0x0a315a5800000000ULL, 0x7f41505400000000ULL, 0x00000000585a310aULL };\n"
+                  "static const unsigned long long B[] = { 0x0a315a585450417eULL, 0x0a315a5854504180ULL, 0x0a315a575450417fULL, 0x0a315a595450417fULL };\n"
+                  "static const unsigned long long C[] = { 0x7f415053585a310aULL, 0x7f415055585a310aULL, 0x7f415054585a3109ULL, 0x7f415054585a310bULL };\n"
+                  "static const unsigned char D[] = { 0x7f, 0x41, 0x50, 0x53, 0x58, 0x5a, 0x31, 0x0a, 0x7f, 0x41, 0x50, 0x55, 0x58, 0x5a, 0x31, 0x0a };\n"
+                  "static const unsigned char R[] = { 0x46, 0x4c, 0x45, 0x7f };\n"
+                  "static const int S[] = { 127, 69, 76, 70uu };\nstatic const int T[] = { 127, 69, 76, 70lll };\n"
+                  "static const int U[] = { 0x7f, (*p) + 0x45, 0x4c, 0x46 };\nstatic const int V[] = { 0x7f, (&x) + 0x45, 0x4c, 0x46 };\n")
+             "APTXZ1 near-miss, reversed ELF, bad suffixes, and deref/addr-of FP guards pass")
+        (vec "f62ai_w_ok" "ext/ml/w.h"
+             (cat "static const unsigned char H2[] = { 0x01" (repeat-str ", 0x01" 2999) " };\n"
+                  "static const short H4[] = { 0x0001" (repeat-str ", 0x0001" 1499) " };\n")
+             "hex 2/4-digit exact width bounds pass")
+        (vec "f62aj_w_ok2" "ext/ml/w.h"
+             (cat "static const int H8[] = { 0x00000001" (repeat-str ", 0x00000001" 799) " };\n"
+                  "static const unsigned char B8[] = { 0b00000001" (repeat-str ", 0b00000001" 2999) " };\n")
+             "hex 8-digit + bin 8-digit exact width bounds pass")
+        (vec "f62ak_w_ok3" "ext/ml/w.h"
+             (cat "static const short B16[] = { 0b0000000000000001" (repeat-str ", 0b0000000000000001" 1499) " };\n"
+                  "static const int B32[] = { 0b00000000000000000000000000000001" (repeat-str ", 0b00000000000000000000000000000001" 799) " };\n")
+             "bin 16/32-digit exact width bounds pass")
+        (vec "f62al_w_ok4" "ext/ml/w.h"
+             (cat "static const unsigned char O4[] = { 0001" (repeat-str ", 0001" 2999) " };\n"
+                  "static const short O7[] = { 0000001" (repeat-str ", 0000001" 1499) " };\n")
+             "oct 4/7-digit exact width bounds pass")
+        (vec "f62am_w_ok5" "ext/ml/w.h"
+             (cat "static const int O12[] = { 000000000001" (repeat-str ", 000000000001" 799) " };\n"
+                  "static const unsigned char P255[] = { 255" (repeat-str ", 255" 2999) " };\n")
+             "oct 12-digit + pos 255 exact width bounds pass")
+        (vec "f62an_w_ok6" "ext/ml/w.h"
+             (cat "static const short P65K[] = { 65535" (repeat-str ", 65535" 1499) " };\n"
+                  "static const int P4G[] = { 4294967295U" (repeat-str ", 4294967295U" 799) " };\n")
+             "pos 65535 + 2^32-1 exact width bounds pass")
+        (vec "f62ao_aln_ok" "ext/ml/kernels/a.aln"
+             (cat "(def- a () " (str nm-bi-lo) ")\n(def- a2 () " (str nm-bi-lo2) ")\n"
+                  "(def- b () " (str nm-bi-hi) ")\n(def- b2 () " (str nm-bi-hi2) ")\n"
+                  "(def- c () -> any #(127 69 \"x\" 76 70))\n"
+                  "(def- d () -> any #(4294967297 \"x\"" (repeat-str " 1" 512) "))\n"
+                  (repeat-str (cat "(def- e () -> any #(" (repeat-str "1 " 31) "))\n") 270))
+             "BigInt BE near-miss, vec non-int resets, and 31-elem Alien runs pass"))))
+  t)
+
+;; Tests UTF-8 boundary decoding, isolated escape values, raw-string splices, and dual-pass merge counters.
+(def- test-utf8-escape-and-merge-pins! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((c00ba (bytes-str (list 194 186)))
+        (c07cf (bytes-str (list 223 143)))
+        (cf0ba (bytes-str (list 239 130 186)))
+        (ce4000 (bytes-str (list 243 164 128 128)))
+        (c103800 (bytes-str (list 244 131 160 128)))
+        (c457f (bytes-str (list 228 149 191)))
+        (c464c (bytes-str (list 228 153 140)))
+        (lone-e4 (bytes-str (list 228)))
+        (lone-80 (bytes-str (list 128)))
+        (b-e4-spl (bytes-str (list 228 92 10 149 191))))
+    (run-fail-cases! base
+      (list
+        (vec "f63a_u2b_194" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\x5000\\x55ed" c00ba "\";\n") "UTF-8 2B b0=194 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63b_u2b_223" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\xfe00\\xfaed" c07cf "\";\n") "UTF-8 2B b0=223 Mach-O" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63c_u3b_239" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\x5000\\x55ed" cf0ba "\";\n") "UTF-8 3B b0=239 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63d_u4b_243" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\xba00\\xed55" ce4000 "\";\n") "UTF-8 4B b0=243 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63e_u4b_244" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\xfe00\\xfaed" c103800 "\";\n") "UTF-8 4B b0=244 Mach-O" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63f_bad_u8a" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"" lone-e4 "\" \"" c457f c464c "\";\n") "invalid UTF-8 lead falls back cleanly" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63g_bad_u8b" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"" lone-80 c457f c464c "\";\n") "invalid UTF-8 0x80 falls back cleanly" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63h_esc_t" "ext/ml/w.h" "static const char *P = \".version\\t8.0\\n\";\n" "isolated \\t PTX version" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f63i_esc_r" "ext/ml/w.h" "static const char *P = \".entry\\rk() { ret; }\";\n" "isolated \\r PTX entry" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f63j_oct_7" "ext/ml/w.h" "static const char S[] = \"\\77\\177ELF\";\n" "octal starting with 7 (55) + ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63k_oct_0" "ext/ml/w.h" "static const char S[] = \"\\0\\177ELF\";\n" "octal starting with 0 (48) + ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63l_spl_u8" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"" b-e4-spl c464c "\";\n") "quoted wide str splices inside UTF-8" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f63m_spl_c" "ext/ml/w.cpp" (cat "static const char16_t E[] = { u'" b-e4-spl "', u'" c464c "' };\n") "wide char splices inside UTF-8" "[PURE-GPU-SMUGGLE-BIN]")))
+    (run-pass-cases! base
+      (list
+        (vec "f63n_raw_nspl" "ext/ml/w.cpp" (cat "static const char16_t E[] = uR\"(" b-e4-spl c464c ")\";\n") "raw wide str does not splice inside UTF-8")
+        (vec "f63o_oct_3d" "ext/ml/w.h" "static const char S[] = \"\\0177ELF\";\nstatic const char T[] = \"\\8\\/\";\nstatic const char32_t U[] = U\"\\xba00\\xed55\\U00024000\";\n" "octal stops at 3 digits, non-octal, and U32 no-surrogate pass")
+        (vec "f63p_2x3k" "ext/ml/w.cpp"
+             (cat "static const unsigned char A[] = { 1" (repeat-str ", 2" 2999) " };\n"
+                  "static const unsigned char B[] = { 1" (repeat-str ", 2" 2999) " };\n")
+             "two 3000 B arrays (enc-b=6000, max-enc=3000) pass 4096 B per-file cap"))))
+  ;; Dual-pass merge-c-scan pins: exact +1 B growth, 2-entry growth, 2x3KB aggregate enc-b, exact raw PTX, and py-budget 1
+  (let* ((d64a (sh/path-join base "f64a_merge_ptx_cpp"))
+         (mf64a (make-clean-fixture d64a)))
+    (sh/write-atomic (sh/path-join d64a "ext/ml/rt_sample.h")
+                     "int k = 1'0; static const char P[] = \".version 7.0\\n.visible .entry k0() {  ret; }\\n\";\n" 420)
+    (assert-fails-with! "C++14 pass preserves +1 B PTX byte growth" d64a mf64a "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d64b (sh/path-join base "f64b_merge_ptx_c11"))
+         (mf64b (make-clean-fixture d64b)))
+    (sh/write-atomic (sh/path-join d64b "ext/ml/rt_sample.h")
+                     "#define STR(x) #x\nconst char *v = STR(1'0'); static const char P[] = \".version 7.0\\n.visible .entry k0() {  ret; }\\n\";\n" 420)
+    (assert-fails-with! "C11 pass preserves +1 B PTX byte growth" d64b mf64b "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d64c (sh/path-join base "f64c_merge_agg_cpp"))
+         (mf64c (make-clean-fixture d64c))
+         (a3k (cat "static const unsigned char A[] = { 1" (repeat-str ", 2" 2999) " };\n"))
+         (b3k (cat "static const unsigned char B[] = { 1" (repeat-str ", 2" 2999) " };\n")))
+    (sh/write-atomic (sh/path-join d64c "ext/ml/a.cpp") (cat "int k = 1'0; " a3k "\n" b3k) 420)
+    (sh/write-atomic (sh/path-join d64c "ext/ml/b.cpp") (cat "int k = 1'0; " a3k) 420)
+    (assert-fails-with! "C++14 pass preserves aggregate enc-b >8192 B vs max-enc" d64c mf64c "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d64d (sh/path-join base "f64d_merge_agg_c11"))
+         (mf64d (make-clean-fixture d64d))
+         (a3k (cat "static const unsigned char A[] = { 1" (repeat-str ", 2" 2999) " };\n"))
+         (b3k (cat "static const unsigned char B[] = { 1" (repeat-str ", 2" 2999) " };\n")))
+    (sh/write-atomic (sh/path-join d64d "ext/ml/a.c") (cat "#define STR(x) #x\nconst char *v = STR(1'0'); " a3k "\n" b3k) 420)
+    (sh/write-atomic (sh/path-join d64d "ext/ml/b.c") (cat "#define STR(x) #x\nconst char *v = STR(1'0'); " a3k) 420)
+    (assert-fails-with! "C11 pass preserves aggregate enc-b >8192 B vs max-enc" d64d mf64d "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d64e (sh/path-join base "f64e_py_budget_1"))
+         (mf64e (make-clean-fixture d64e)))
+    (sh/write-atomic (sh/path-join d64e "ext/ml/one.py") "print(1)\n" 420)
+    (sh/write-atomic mf64e
+      "(cu-budget 0 0)\n(py-budget 1 0)\n(aln-ptx-budget 100000 10)\n(ptx-entry \"ext/ml/rt_sample.h\" \"class_c_handwritten\" 43 1 \"P2-W3\")\n"
+      420)
+    (assert-passes! "exact py-budget 1 with one ext/ml .py passes" d64e mf64e))
+  (let* ((d64f (sh/path-join base "f64f_clean_summary"))
+         (mf64f (make-clean-fixture d64f))
+         (r (run-lint (list "--root" d64f "--manifest" mf64f "--check"))))
+    (check! (cat "clean PASS summary reports exact 0 B enc (out=" (at r 1) ")")
+            (and (fx= (at r 0) 0) (s/contains (at r 1) "0 B enc"))))
+  (let* ((d64g (sh/path-join base "f64g_2entries"))
+         (mf64g (make-clean-fixture d64g)))
+    (sh/write-atomic (sh/path-join d64g "ext/ml/rt_sample.h")
+                     "static const char P[] = \".entry a()\\n.entry b()\\n\";\n" 420)
+    (assert-fails-with! "PTX entry count growth (2 > 1) rejected" d64g mf64g "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d64h (sh/path-join base "f64h_c_str_agg"))
+         (mf64h (make-clean-fixture d64h))
+         (s3k (cat "static const char *S = \"" (repeat-str "A" 3000) "\";\n")))
+    (sh/write-atomic (sh/path-join d64h "ext/ml/a.h") s3k 420)
+    (sh/write-atomic (sh/path-join d64h "ext/ml/b.h") s3k 420)
+    (sh/write-atomic (sh/path-join d64h "ext/ml/c.h") s3k 420)
+    (assert-fails-with! "3x3000 B C base64 strings >8192 B aggregate rejected" d64h mf64h "[PURE-GPU-SMUGGLE-ENC]"))
+  (let* ((d64i (sh/path-join base "f64i_raw_exact"))
+         (mf64i (make-clean-fixture d64i)))
+    (sh/write-atomic (sh/path-join d64i "ext/ml/rt_sample.h")
+                     "static const char P[] = R\"x(.version 7.0\n.visible .entry k0() { ret; }\n)x\";\n" 420)
+    (assert-passes! "exact 43 B raw PTX string passes ceiling" d64i mf64i)
+    (sh/write-atomic (sh/path-join d64i "ext/ml/rt_sample.h")
+                     "static const char P[] = R\"x(.version 7.0\n.visible .entry k0() { ret; }\n" 420)
+    (assert-passes! "unterminated exact 43 B raw PTX string passes ceiling" d64i mf64i)
+    (sh/write-atomic (sh/path-join d64i "ext/ml/rt_sample.h")
+                     (cat "static const char16_t P[] = u\".version 7.0\\n.visible .entry k0() {  "
+                          (bytes-str (list 239 191 191)) " }\\n\";\n") 420)
+    (assert-passes! "exact 43 B u16 PTX string with U+FFFF (3B UTF-8) passes" d64i mf64i)
+    (sh/write-atomic (sh/path-join d64i "ext/ml/rt_sample.h")
+                     (cat "static const char16_t P[] = u\".version 7.0\\n.visible .entry k0() {   "
+                          (bytes-str (list 239 191 191)) " }\\n\";\n") 420)
+    (assert-fails-with! "44 B u16 PTX string with U+FFFF rejected" d64i mf64i "[PURE-GPU-NO-PTX-DUMP]")
+    (sh/write-atomic (sh/path-join d64i "ext/ml/rt_sample.h")
+                     (cat "static const char16_t P[] = u\".version 7.0\\n.visible .entry k0() {  "
+                          (bytes-str (list 240 144 128 128)) " }\\n\";\n") 420)
+    (assert-fails-with! "44 B u16 PTX string with U+10000 (4B UTF-8) rejected" d64i mf64i "[PURE-GPU-NO-PTX-DUMP]"))
+  (let* ((d64j (sh/path-join base "f64j_ents_cpp_c11"))
+         (mf64j (make-clean-fixture d64j)))
+    (sh/write-atomic (sh/path-join d64j "ext/ml/rt_sample.h")
+                     "int k = 1'0; static const char P[] = \".entry a()\\n.entry b()\\n\";\n" 420)
+    (assert-fails-with! "C++14 pass preserves 2-entry growth" d64j mf64j "[PURE-GPU-NO-PTX-DUMP]")
+    (sh/write-atomic (sh/path-join d64j "ext/ml/rt_sample.h")
+                     "#define STR(x) #x\nconst char *v = STR(1'0'); static const char P[] = \".entry a()\\n.entry b()\\n\";\n" 420)
+    (assert-fails-with! "C11 pass preserves 2-entry growth" d64j mf64j "[PURE-GPU-NO-PTX-DUMP]"))
+  t)
+
+;; Tests EOF boundaries, prev-id transitions, raw concat, octal/cast edges, and Alien list/vec initializers.
+(def- test-lexer-and-ast-edge-pins! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((c08ba (bytes-str (list 224 162 186)))
+         (c55ed (bytes-str (list 229 151 173)))
+         (b4200 (repeat-str "A" 4200))
+         (p128 (test-pow2-sq 2 7))
+         (bi-be-ap (+ p128 9169698639492821258))
+         (raw-ptx "R\"x(\n.version 8.0\n.entry k() { ret; }\n)x\""))
+    (run-fail-cases! base
+      (list
+        (vec "f65a_raw_adj1" "ext/ml/w.cpp" "static const char16_t S[] = R\"(a)\" u\"\\x457f\\x464c\";\n" "raw + u16 adjacent concat ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65b_raw_adj2" "ext/ml/w.cpp" "static const char16_t S[] = uR\"(a)\" \"\\x457f\\x464c\";\n" "uR + narrow adjacent concat ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65c_nl_str" "ext/ml/w.h" "\"abc\n\".version 8.0\\n\"\n" "unterminated string stops at LF before PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65d_emp_q" "ext/ml/w.h" "'' \".version 8.0\\n\"\n" "empty char literal does not swallow PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65e_nl_q" "ext/ml/w.h" "'\n\".version 8.0\\n\"\n" "unterminated char stops at LF before PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65f_ptx_v0" "ext/ml/w.h" "static const char *P = \".version 8.0\";\n" ".version at index 0 ending with digit caught" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65g_ptx_e0" "ext/ml/w.h" "static const char *P = \".entry k\";\n" ".entry at index 0 ending with ident caught" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65h_cm_ln" "ext/ml/w.cpp" (cat "a// hi\n" raw-ptx "\n") "line comment resets prev-id before raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65i_cm_bk" "ext/ml/w.cpp" (cat "a/* hi */" raw-ptx "\n") "block comment resets prev-id before raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65j_cm_dv" "ext/ml/w.cpp" "a/0x7f, 0x45, 0x4c, 0x46;\n" "slash resets prev-id before ELF array" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65k_cm_dt" "ext/ml/w.cpp" (cat "a." raw-ptx "\n") "dot resets prev-id before raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65l_R_chr" "ext/ml/w.cpp" "R'a', 0x7f, 0x45, 0x4c, 0x46;\n" "non-prefix R before char does not skip quote" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65m_str_r" "ext/ml/w.cpp" "const char *p = \"a\" /* c */ 0x7f, 0x45, 0x4c, 0x46;\n" "string literal resets prev-id before ELF array" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65n_chr_r" "ext/ml/w.cpp" (cat "u'a' " raw-ptx "\n") "wide char resets prev-id before raw PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65o_b0_cpp" "ext/ml/w.cpp" "1'0; const char *p = \".version 8.0\\n.entry k() { ret; }\";\n" "C++14 digit sep at byte 0 caught" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65p_u8_224" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\x5000\\x55ed" c08ba "\";\n") "UTF-8 b0=224 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65q_u8_e5" "ext/ml/w.cpp" (cat "static const char16_t E[] = u\"\\x5000" c55ed "\\x00ba\";\n") "UTF-8 b0=0xe5 mask bit0 fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65q2_nar_hi" "ext/ml/w.cpp" (cat "static const char E[] = \"\\x50\\xed\\x55" (bytes-str (list 186)) "\";\n") "narrow string preserves lone high byte 0xba fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65r_oct_776" "ext/ml/w.h" "static const char S[] = \"\\xce\\xfa\\xed\\776\";\n" "octal \\776 (starts with '7') Mach-O" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65s_esc_sl" "ext/ml/w.h" (cat "static const char *S = \"" b4200 "\\/\";\n") "escaped '/' stays b64 char >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f65t_esc_8" "ext/ml/w.h" (cat "static const char *S = \"" b4200 "\\8\";\n") "escaped '8' stays b64 char >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f65u_exp_q" "ext/ml/w.c" "#define STR(x) #x\nSTR(1e+'0'); const char *p = \".version 8.0\\n\";\n" "C11 1e+'0' does not skip opening quote" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65v_dot_c" "ext/ml/w.h" "static const double A[] = {1.,0x7f,0x45,0x4c,0x46};\n" "1. float does not jump comma into 0x7f" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65w_u8_ns" "ext/ml/w.cpp" "static const unsigned char E[] = { 0x7f, (u8)0x45, (::T)0x4c, 0x46 };\n" "2-char cast and ::T cast on 2nd+ elem ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65w2_uU_str" "ext/ml/w.cpp" "#define uU\nconst char *p = uU\".version 8.0\\n\";\n" "uU prefix before string not treated as raw" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65w3_nar_u8" "ext/ml/w.cpp" "const char *p = \".version 8.0\\n\" u8\"ok\";\n" "narrow + u8 adjacent concat preserves PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65w4_flt_or" "ext/ml/w.cpp" (cat "int k = 1'0; const char *p = (1.0 or " raw-ptx ") ? \"a\" : \"b\";\n") "C++14 float does not swallow space+or+R" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65w5_flt_c" "ext/ml/w.cpp" "const double A[] = { 1.0'0,0x7f,0x45,0x4c,0x46 };\n" "C++14 float sep does not jump comma into 0x7f" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65w6_sep_q" "ext/ml/w.cpp" "#define STR(x) #x\nconst char *s = STR(1'0'\\t'); const char *p = \".version 8.0\\n\";\n" "C++14 int sep requires valid digit after quote" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f65w7_oct2d" "ext/ml/w.h" "static const char S[] = \"\\177APTXZ\\61\\12\";\n" "2-digit octal \\61 \\12 completes APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65w8_cod9" "ext/ml/rt_ptx_codec.h" "static const char M[] = \"\\177APTXZ1\\nX\";\n" "rt_ptx_codec.h 9-byte APTXZ1 rejected" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65w9_cod_e" "ext/ml/rt_ptx_codec.h" "static const char M[] = \"\\177ELF____\";\n" "rt_ptx_codec.h 8-byte ELF rejected" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65x_bi_ap" "ext/ml/kernels/a.aln" (cat "(def- b () " (str bi-be-ap) ")\n") "BigInt fixed leaf BE APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65y_run33" "ext/ml/kernels/a.aln" (repeat-str (cat "(def- v () -> any #(" (repeat-str "1 " 33) "))\n") 250) "250x33B Alien runs >8192 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f65z_run3" "ext/ml/kernels/a.aln" "(def- b () -> i64 (my-helper 1179403647 0 0))\n" "3-elem non-coll ELF rejected" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f65aa_l4097" "ext/ml/kernels/a.aln" (cat "(def- b () -> any '(" (repeat-str "1 " 4097) "))\n") "4097-byte quoted Alien list >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f65ab_vn4097" "ext/ml/kernels/a.aln" (cat "(def- b () -> any #(\"x\"" (repeat-str " 1" 4097) "))\n") "4097-byte Alien vec after non-int >4096 B" "[PURE-GPU-SMUGGLE-ENC]")))
+    (run-pass-cases! base
+      (list
+        (vec "f66a_eof_emp" "ext/ml/e.h" "" "empty C file passes")
+        (vec "f66b_eof_u" "ext/ml/e.h" "u" "EOF after u passes")
+        (vec "f66c_eof_L" "ext/ml/e.h" "L" "EOF after L passes")
+        (vec "f66d_eof_R" "ext/ml/e.h" "R" "EOF after R passes")
+        (vec "f66e_eof_s" "ext/ml/e.h" "\"abc" "EOF inside string passes")
+        (vec "f66f_eof_sb" "ext/ml/e.h" "\"abc\\" "EOF after string backslash passes")
+        (vec "f66g_eof_fs" "ext/ml/e.h" "1.0'" "EOF after float sep passes")
+        (vec "f66h_eof_q" "ext/ml/e.h" "'" "EOF after opening quote passes")
+        (vec "f66i_eof_qb" "ext/ml/e.h" "'\\" "EOF after char backslash passes")
+        (vec "f66j_eof_qa" "ext/ml/e.h" "'a" "EOF inside char literal passes")
+        (vec "f66k_eof_xs" "ext/ml/e.h" "0x1'" "EOF after hex sep passes")
+        (vec "f66l_eof_ds" "ext/ml/e.h" "1'" "EOF after dec sep passes")
+        (vec "f66m_eof_ci" "ext/ml/e.h" "(int" "EOF inside cast ident passes")
+        (vec "f66n_eof_co" "ext/ml/e.h" "(" "EOF after open paren passes")
+        (vec "f66o_eof_r1" "ext/ml/e.h" "(int &" "EOF after & in cast passes")
+        (vec "f66p_eof_r2" "ext/ml/e.h" "(int &&" "EOF after && in cast passes")
+        (vec "f66q_eof_cl" "ext/ml/e.h" "(std:" "EOF after : in cast passes")
+        (vec "f66r_eof_pn" "ext/ml/e.h" "(0x7f" "EOF after paren int passes")
+        (vec "f66r2_eof_0" "ext/ml/e.h" "0" "EOF after single 0 passes")
+        (vec "f66r3_cod_0" "ext/ml/rt_ptx_codec.h" "static const char *S = \"\";\n" "empty string in rt_ptx_codec.h passes")
+        (vec "f66r4_b0_Lu" "ext/ml/e.cpp" (cat "Lu\"" (bytes-str (list 228 149 191 228 153 140)) "\"\n") "Lu prefix at byte 0 stays narrow string")
+        (vec "f66r5_inv_u8" "ext/ml/e.cpp" (cat "static const char16_t OK[] = u\"\\x5000\\x55ed" (bytes-str (list 130 186)) "\";\n") "invalid UTF-8 lead 0x82 does not decode as 2-byte char")
+        (vec "f66s_guards" "ext/ml/g.cpp"
+             (cat "#define STR(x) #x\n"
+                  "static const char C[] = { 0x7f, 0x45, 0x4c, '\\x46 ' };\n"
+                  "static const char *P = \"a.version 8.0\\n a.version 8.0\\n a.entry k()\\n\";\n"
+                  "static const int A[] = { u0x7f, 0x45, 0x4c, 0x46 };\n"
+                  "static const unsigned long long R1[] = { 0x454c460000000000ULL, 0x000000010000007fULL };\n"
+                  "static const unsigned long long R2[] = { 0x00007f454c460000ULL, 0 };\n"
+                  "static const char *S1 = STR(0x7f, 0x45, 0x4c, 086);\n"
+                  "static const char *S2 = STR(0x7f, 7_, 0x4c, 0x46);\n"
+                  "static const int B[] = { 0x7f, () + 0x45, 0x4c, 0x46 };\n"
+                  "static const int D[] = { 0x7f, (int &&&) + 0x45, 0x4c, 0x46 };\n"
+                  "static const int E[] = { 0x7f, (a : b) + 0x45, 0x4c, 0x46 };\n"
+                  "static const int F[] = { 0x7f, 0x45, 0x4c, (0x46 & 1) };\n"
+                  "static const int G[] = { 0x7f, 0x45, 0x4c, (0x46 + 1) };\n")
+             "char-space, ok-prev, u0x7f, reversed u64, radix-digit-val, close-paren, and cast guards pass")
+        (vec "f66t_neg_in" "ext/ml/n.h"
+             (cat "static const signed char A[] = { -(100)" (repeat-str ", -(100)" 2999) " };\n"
+                  "static const short B[] = { -(1000)" (repeat-str ", -(1000)" 1499) " };\n")
+             "neg interior 1B/2B widths pass")
+        (vec "f66u_neg_i4" "ext/ml/n.h"
+             (cat "static const int C[] = { -(100000)" (repeat-str ", -(100000)" 799) " };\n")
+             "neg interior 4B width passes")
+        (vec "f66v_l4096" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any '(" (repeat-str "18446744073709551615 " 512) "))\n") "exact 4096 B quoted Alien list passes")
+        (vec "f66v2_l3000" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any '(" (repeat-str "1 " 3000) "))\n") "3000 B quoted 1B Alien list passes")
+        (vec "f66v3_ls3k" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any (list" (repeat-str " 1" 3000) "))\n") "3000 B non-int-prefixed 1B Alien list passes")
+        (vec "f66w_v3000" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any #(" (repeat-str " 1" 3000) "))\n") "3000-byte 1B Alien vec passes")
+        (vec "f66w2_vn4k" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any #(\"x\"" (repeat-str " 18446744073709551615" 512) "))\n") "exact 4096 B Alien vec after non-int passes")
+        (vec "f66w3_vn3k" "ext/ml/kernels/a.aln" (cat "(def- ok () -> any #(\"x\"" (repeat-str " 1" 3000) "))\n") "3000 B 1B Alien vec after non-int passes"))))
+  t)
+
+;; Tests fail-open boundary regressions, exact width-weighted enc totals, and UCN/UTF-8 PTX byte counts.
+(def- test-mutation-fail-open-pins! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((ptx "\".version 8.0\\n.target sm_80\\n.entry k() { ret; }\"")
+         (b4200 (repeat-str "A" 4200))
+         (p40k (* (test-pow2-sq 2 15) 1))
+         (p40kb (* p40k 256))
+         (s40k (str p40kb))
+         (sn40k (str (- 0 p40kb))))
+    (run-fail-cases! base
+      (list
+        (vec "f67a_dig_sl" "ext/ml/a.c" "const unsigned char E[] = { 0x7f, 0x45, 0x4c, 0x46/1, 2, 1, 1, 0 };\n" "slash after hex byte does not blind ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67b_dig_cl" "ext/ml/a.c" "const unsigned char E[] = { 0 ? 0:0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0 };\n" "colon before hex byte does not blind ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67c_L_eq1" "ext/ml/a.c" (cat "static const int L = 1; static const char *p = " ptx ";\n") "L = 1 before PTX does not swallow quote" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f67d_L_q" "ext/ml/a.c" (cat "static const int q = L'\"'; static const char *p = " ptx ";\n") "L'\"' before PTX does not swallow raw marker" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f67e_hex1d" "ext/ml/a.c" "const char A[] = { '\\x7f', 'A', 'P', 'T', 'X', 'Z', '1', '\\xa' };\n" "1-digit \\xa completes APTXZ1" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67f_hex0d" "ext/ml/a.c" (cat "const char *S = \"" b4200 "\\x\";\n") "empty \\x decodes to 'x' in dense b64" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67g_esc_hi" "ext/ml/a.c" (cat "const char S[] = \"\\x50\\xed\\x55\\" (bytes-str (list 186)) "\";\n") "backslash before raw 0xba preserves byte fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67h_bin64a" "ext/ml/a.c" "const unsigned long long M[] = { 0b0000101000110001010110100101100001010100010100000100000101111111ULL };\n" "64-digit binary APTXZ1 u64" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67i_oct64a" "ext/ml/a.c" "const unsigned long long M[] = { 0000000000000000000000000000000000000000000050612645412424040577ULL };\n" "64-digit octal APTXZ1 u64" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67j_neg_mo" "ext/ml/a.c" "const signed char M[] = { -50, -6, -19, -2 };\n" "signed char negative Mach-O LE" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67k_br_par" "ext/ml/a.c" "const unsigned char E[] = {(0x7f), (0x45), (0x4c), (0x46)};\n" "brace directly before paren ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67l_sl_nl" "ext/ml/a.c" (cat "//\nstatic const char *P = " ptx ";\n") "empty // comment before PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f67m_blk_em" "ext/ml/a.c" (cat "/**/ static const char *P = " ptx ";\n") "empty /**/ comment before PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f67n_dot_m" "ext/ml/a.c" "static const double x = .5-1168773808, 0;\n" "leading-dot float before negative fatbin" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67o_badu_s" "ext/ml/a.cpp" "static const char *P = \"\\u12.version 8.0\\n.entry k() { ret; }\";\n" "malformed UCN inside string keeps PTX" "[PURE-GPU-NO-PTX-DUMP]")
+        (vec "f67p_c_sp" "ext/ml/a.c" (cat "static const char A[] = { ' '" (repeat-str ", ' '" 4199) " };\n") "space char literal run >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67q_c_tab" "ext/ml/a.c" (cat "static const char A[] = { '\t'" (repeat-str ", '\t'" 4199) " };\n") "tab char literal run >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67r_neg0x" "ext/ml/a.c" (cat "static const int A[] = { -0x0" (repeat-str ", -0x0" 4199) " };\n") "-0x0 run min-width 1 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67s_neg0b" "ext/ml/a.c" (cat "static const int A[] = { -0b0" (repeat-str ", -0b0" 4199) " };\n") "-0b0 run min-width 1 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67t_neg0o" "ext/ml/a.c" (cat "static const int A[] = { -0" (repeat-str ", -0" 4199) " };\n") "-0 run min-width 1 B >4096 B" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67u_end_m" "ext/ml/a.cpp" "#define END }\nint k = 1'0; const unsigned char E[] = { 0x7f, 0x45, 0x4c, 0x46 END;\n" "space+ident after hex byte in C++14 mode does not drop ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67v_sep_q" "ext/ml/a.cpp" "int k = 1'0; const unsigned char E[] = { 0x7f, 0x45, 0x4c, 0x46' };\n" "trailing quote after hex byte in C++14 mode ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67w_flt_u" "ext/ml/a.cpp" "int k = 1'0; const char *s = STR(1.0'\\\\') U\"\\x464c457f\";\n" "float sep before backslash does not swallow U prefix" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67x_flt_e" "ext/ml/a.cpp" "static const double A[] = { 1.0'e-50, -6, -19, -2 };\n" "float quote before e-50 exposes signed Mach-O" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67y_ufffe" "ext/ml/a.cpp" "static const char16_t M[] = u\"\\xce00\\xedfa\\ufffe\";\n" "U+FFFE stays BMP non-surrogate Mach-O" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67z_qlist" "ext/ml/kernels/a.aln" "(def- b () -> any '(127 69 76 70))\n" "quoted Alien list ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67aa_dotl" "ext/ml/kernels/a.aln" "(def- b () -> any '(1 . 18446744074888955263))\n" "dotted-tail wide BigInt low ELF" "[PURE-GPU-SMUGGLE-BIN]")
+        (vec "f67ab_mc_c" "ext/ml/a.c" (cat "const char *A = \"" (repeat-str "A" 5000) "\";\nconst char *B = \"" (repeat-str "B" 200) "\";\n") "5000 B C string followed by 200 B keeps max-enc" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67ac_mc_a" "ext/ml/kernels/a.aln" (cat "(def- a () -> any #(" (repeat-str "1 " 5000) "))\n(def- b () -> any #(" (repeat-str "2 " 200) "))\n") "5000 B Alien vec followed by 200 B keeps max-enc" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67ad_mc_b" "ext/ml/kernels/a.aln" (cat "(def- a () -> any '(1 . " s40k "))\n(def- b () -> any '(1 . " (str (test-pow2-sq 2 11)) "))\n") "5000 B dotted BigInt followed by 256 B keeps max-enc" "[PURE-GPU-SMUGGLE-ENC]")
+        (vec "f67ak_br0" "ext/ml/a.c" "const unsigned int E[] = { 0x464c457f, 0};\n" "0 immediately before } does not enter hex mode" "[PURE-GPU-SMUGGLE-BIN]")))
+    ;; Exact BigInt >4096 B early-exit cap pin (4097 B) for both positive and negative >2^32768
+    (let* ((dp (make-case-fixture base "f67ae_pos40k" "ext/ml/kernels/p.aln" (cat "(def- p () " s40k ")\n")))
+           (rp (run-lint (list "--root" (car dp) "--manifest" (cdr dp) "--check")))
+           (dn (make-case-fixture base "f67af_neg40k" "ext/ml/kernels/n.aln" (cat "(def- n () " sn40k ")\n")))
+           (rn (run-lint (list "--root" (car dn) "--manifest" (cdr dn) "--check"))))
+      (check! (cat "positive >2^32768 reports exact 4097 B cap: " (at rp 2))
+              (and (not (fx= (at rp 0) 0)) (s/contains (at rp 2) "(4097 B)")))
+      (check! (cat "negative <-2^32768 reports exact 4097 B cap: " (at rn 2))
+              (and (not (fx= (at rn 0) 0)) (s/contains (at rn 2) "(4097 B)"))))
+    ;; Exact width-weighted 3600 B enc summary across all radixes, widths, negs, and C++14 sep
+    (let* ((enc-src
+            (cat "int k = 1'0; const unsigned long long A[] = { 0x1" (repeat-str ", 0x1" 39) " };\n"
+                 "const unsigned long long B[] = { 0x001" (repeat-str ", 0x001" 39) " };\n"
+                 "const unsigned long long C[] = { 0x00001" (repeat-str ", 0x00001" 39) " };\n"
+                 "const unsigned long long D[] = { 0x000000001" (repeat-str ", 0x000000001" 39) " };\n"
+                 "const unsigned long long E[] = { 0b1" (repeat-str ", 0b1" 39) " };\n"
+                 "const unsigned long long F[] = { 0b000000001" (repeat-str ", 0b000000001" 39) " };\n"
+                 "const unsigned long long G[] = { 0b00000000000000001" (repeat-str ", 0b00000000000000001" 39) " };\n"
+                 "const unsigned long long H[] = { 0b000000000000000000000000000000001" (repeat-str ", 0b000000000000000000000000000000001" 39) " };\n"
+                 "const unsigned long long I[] = { 01" (repeat-str ", 01" 39) " };\n"
+                 "const unsigned long long J[] = { 00001" (repeat-str ", 00001" 39) " };\n"
+                 "const unsigned long long K[] = { 00000001" (repeat-str ", 00000001" 39) " };\n"
+                 "const unsigned long long L[] = { 0000000000001" (repeat-str ", 0000000000001" 39) " };\n"
+                 "const unsigned long long M[] = { 255" (repeat-str ", 255" 39) " };\n"
+                 "const unsigned long long N[] = { 256" (repeat-str ", 256" 39) " };\n"
+                 "const unsigned long long O[] = { 65536" (repeat-str ", 65536" 39) " };\n"
+                 "const unsigned long long P[] = { 4294967296ULL" (repeat-str ", 4294967296ULL" 39) " };\n"
+                 "const long long Q[] = { -0" (repeat-str ", -0" 39) "};\n"
+                 "const long long R[] = { -128" (repeat-str ", -128" 39) " };\n"
+                 "const long long S[] = { -129" (repeat-str ", -129" 39) " };\n"
+                 "const long long T[] = { -32768" (repeat-str ", -32768" 39) " };\n"
+                 "const long long U[] = { -32769" (repeat-str ", -32769" 39) " };\n"
+                 "const long long V[] = { -2147483648LL" (repeat-str ", -2147483648LL" 39) " };\n"
+                 "const long long W[] = { -2147483649LL" (repeat-str ", -2147483649LL" 39) " };\n"
+                 "const long long X[] = { -4294967296LL" (repeat-str ", -4294967296LL" 39) " };\n"))
+           (de (make-case-fixture base "f67ag_enc3600" "ext/ml/enc_w.cpp" enc-src))
+           (re (run-lint (list "--root" (car de) "--manifest" (cdr de) "--check"))))
+      (check! (cat "exact width-weighted 3600 B enc summary (out=" (at re 1) ", err=" (at re 2) ")")
+              (and (fx= (at re 0) 0) (s/contains (at re 1) "3600 B enc"))))
+    ;; Exact UCN + raw UTF-8 PTX byte count (82 B) via --emit-manifest
+    (let* ((ucn-src
+            (cat "static const char16_t UCN[] = u\".version 8.0\\n.entry k() { /* "
+                 "\\u007f\\u0080\\u07ff\\u0800\\uffff\\U00010000\\U0010ffff "
+                 (bytes-str (list 241 128 128 128 32 228 88 32 193 191 32 245 128 128 128))
+                 " */ ret; }\\n\";\n"))
+           (du (make-case-fixture base "f67ah_ucn82" "ext/ml/rt_ucn_ptx.cpp" ucn-src))
+           (ru (run-lint (list "--root" (car du) "--emit-manifest"))))
+      (check! (cat "exact UCN/UTF-8 PTX byte count 82 via --emit-manifest (out=" (at ru 1) ")")
+              (and (fx= (at ru 0) 0)
+                   (s/contains (at ru 1) "(ptx-entry \"ext/ml/rt_ucn_ptx.cpp\" \"class_c_handwritten\" 82 1 \"P2-W3\")"))))
+    ;; Manifest aln-ptx-entry path validation pins (non-.aln and non-ext/ml/)
+    (let* ((dm1 (sh/path-join base "f67ai_mf_h"))
+           (mf1 (make-clean-fixture dm1))
+           (dm2 (sh/path-join base "f67aj_mf_tl"))
+           (mf2 (make-clean-fixture dm2)))
+      (sh/write-atomic mf1 "(cu-budget 0 0)\n(py-budget 0 0)\n(aln-ptx-budget 100 1)\n(aln-ptx-entry \"ext/ml/rt_sample.h\" 100)\n" 420)
+      (assert-fails-with! "aln-ptx-entry rejects non-.aln path" dm1 mf1 "[PURE-GPU-MANIFEST]")
+      (sh/write-atomic mf2 "(cu-budget 0 0)\n(py-budget 0 0)\n(aln-ptx-budget 100 1)\n(aln-ptx-entry \"tools/foo.aln\" 100)\n" 420)
+      (assert-fails-with! "aln-ptx-entry rejects non-ext/ml/ path" dm2 mf2 "[PURE-GPU-MANIFEST]")))
+  t)
+
+;; Tests false-positive guards, crash immunity on empty wide raw strings / truncated UTF-8, and cast/UTF-8 edges.
+(def- test-mutation-fp-and-crash-pins! ((base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((b4200 (repeat-str "A" 4200)))
+    (run-pass-cases! base
+      (list
+        (vec "f68a_empty_raw" "ext/ml/a.cpp" "const wchar_t *a = LR\"()\";\nconst char16_t *b = uR\"()\";\nconst char32_t *c = UR\"()\";\nconst char *d = u8R\"()\";\nconst char *e = R\"()\";\n" "empty wide/UTF raw strings do not crash")
+        (vec "f68b_trunc_u8" "ext/ml/a.cpp" (cat "const char32_t *s = U\"" (bytes-str (list 240 144 128))) "truncated UTF-8 at EOF does not crash")
+        (vec "f68c_ua000_fp" "ext/ml/a.cpp" "const char *S = \"\\x7f\" \"APTXZ1\\uA000\";\nconst char *T = \"\\xce\\xfa\\xed\\uf000\";\nconst char *U = \"\\xce\\xfa\\xed\\u08fe\";\nconst char *V = \"\\xce\\xfa\\xed\\U00240000\";\n" "UTF-8 lead/shift FP guards pass")
+        (vec "f68d_utf8_inv" "ext/ml/a.cpp" (cat "const char16_t A[] = u\"" (bytes-str (list 228 213 255 228 153 140)) "\";\nconst char16_t B[] = { u'" (bytes-str (list 193 191)) "', u'E', u'L', u'F' };\nconst char32_t C[] = U\"\\x7f000000\\x58545041" (bytes-str (list 243 163 133 154)) "\";\n") "invalid continuation, overlong 0xc1, and 4B mask FP guards pass")
+        (vec "f68e_surr_fp" "ext/ml/a.cpp" "const char32_t A[] = U\"\\xed55ba00\\U00024000\";\nconst char16_t B[] = u\"\\xba00\\xed55\\U00023fff\";\nconst char16_t C[] = u\"\\x457f\\U00023046\";\nconst char16_t D[] = u\"\\U0001007f\\x4c45\\x0046\";\n" "UTF-16/32 surrogate boundary and width FP guards pass")
+        (vec "f68f_esc_fp" "ext/ml/a.cpp" (cat "const char *A = \"\\x7f\" \"APTXZ1\\y0a\";\nconst char *B = \"" b4200 "\\1\";\nconst char *C = \"\\x7f\" \"APTXZ1\\u0a\";\n") "non-hex \\y, 1-digit octal \\1, and bad \\u0a FP guards pass")
+        (vec "f68g_pfx_fp" "ext/ml/a.cpp" "const char *A = \"\\x464c457f\" x\"\";\nconst char *B = \"\\x7fE\" L8\"LF\";\n" "non-prefix x and L8 adjacent string FP guards pass")
+        (vec "f68h_eof_L" "ext/ml/rt_sample.h" "static const char P[] = \".version 7.0\\n.visible .entry k0() { ret; }\\n\" L" "trailing L at EOF does not inflate PTX bytes")
+        (vec "f68i_flt_neg" "ext/ml/a.c" "static const double A[] = { 1.0e-50, -6, -19, -2 };\n" "float signed exp does not expose negative Mach-O")
+        (vec "f68j_chr_fp" "ext/ml/a.c" (cat "const int A[] = { ''" (repeat-str ", ''" 4199) " };\nconst unsigned char F[] = { '" (bytes-str (list 194 186)) "', 'U', '\\xed', 'P' };\n") "empty char and narrow 2-byte UTF-8 char FP guards pass")
+        (vec "f68k_eof_qb" "ext/ml/a.c" "const unsigned int A[] = { 0x7f454c46, '\\" "EOF after char backslash does not turn u32 into 2-elem run")
+        (vec "f68l_sfx_fp" "ext/ml/a.c" (cat "#define STR(x) #x\nconst char *A = STR(0x7f, 0x45, 0x4c, 0x46z);\nconst char *B = STR(0x7f454c46, 0x);\nconst double D[] = { 1.0" (repeat-str ", 1.0" 4199) " };\n") "bad suffix z, empty 0x, and 4200 floats FP guards pass")
+        (vec "f68m_cst_fp" "ext/ml/a.cpp" "const int A[] = { 0x7f, (T !) 0x45, 0x4c, 0x46 };\nconst int B[] = { 0x7f, (T & !) 0x45, 0x4c, 0x46 };\nconst int C[] = { 0x7f, 0x45, 0x4c, (a & (0x46)) };\nconst int D[] = { 0x7f, (a :b) 0x45, 0x4c, 0x46 };\nconst unsigned int E[] = { 0x7f454c46, (a + b) };\nconst unsigned int F[] = { 0x7f454c46, (0 + 1) };\n" "cast ref/colon/paren non-elem FP guards pass")
+        (vec "f68n_eof_pl" "ext/ml/a.c" "const unsigned int A[] = { 0x7f454c46, +" "EOF after unary + does not turn u32 into 2-elem run")
+        (vec "f68o_bra_ok" "ext/ml/a.c" (cat "static const char *S = \"bra " b4200 "\";\n") "bra PTX opcode string is not counted as enc")
+        (vec "f68p_cm_dol" "ext/ml/a.c" "/*/ static const char *P = \".version 8.0\\n.entry k() { ret; }\"; */\nstatic const int A[] = { $0x7f, 0x45, 0x4c, 0x46 };\n" "/*/ comment and $0x7f ident FP guards pass")
+        (vec "f68q_b0_raw" "ext/ml/a.cpp" "R\"(abc)\" \".version 8.0\\n\"\n" "byte-0 R\"(abc)\" + .version stays non-PTX across both passes")
+        (vec "f68r_dot_u32" "ext/ml/kernels/a.aln" "(def- ok () -> any '(1 . 1179403647))\n" "dotted non-wide 32-bit ELF int passes"))))
+  t)
+
+;; Tests cast/unary resume-position pins, exact C11 8193 B aggregate cap, NUL-sep FP guard, and O(N) unclosed-paren linearity.
+(def- test-resume-and-c11-cap-pins! ((base str)) -> bool (!io !fs !fs-ro !exec !try)
+  (run-fail-cases! base
+    (list
+      (vec "f56b_neg_cast" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned int E[] = ARR (-(unsigned)0xb9b3ba81u, 0u);\n" "macro arg paren neg+cast resumes at leading minus" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f56b_neg_plus" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst unsigned int E[] = ARR (-(unsigned)+0xb9b3ba81u, 0u);\n" "macro arg paren neg+cast+plus resumes at leading minus" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f56b_dbl_neg" "ext/ml/g.c" "#define ARR(...) { __VA_ARGS__ }\nconst int E[] = ARR (-(int)-0x464c457f, 0);\n" "macro arg paren double negation resumes at outer minus" "[PURE-GPU-SMUGGLE-BIN]")
+      (vec "f56b_call_in" "ext/ml/g.c" "#define UNPACK(...) __VA_ARGS__\n#define CALL(a, b) { a, UNPACK b }\nconst unsigned int E[] = CALL(0u, (-(unsigned)+0xb9b3ba81u, 0u));\n" "run-loop call neg+cast+plus resumes at leading minus" "[PURE-GPU-SMUGGLE-BIN]")))
+  (run-pass-cases! base
+    (list
+      (vec "f68s_nul_sep" "ext/ml/g.c"
+           (cat "const unsigned char E[] = { 0x7f, 0x45, 0x4c, 0x4" (bytes-str (list 0)) "6, 2, 1, 1, 0 };\n"
+                "const unsigned char F[] = { 0x7f, 0x45, 0x4c, 0x4" (bytes-str (list 1)) "6, 2, 1, 1, 0 };\n")
+           "C11 pass does not treat NUL or SOH byte as digit separator")
+      (vec "f68t_nested_fp" "ext/ml/g.c"
+           "int sink2(int a, int b);\nint sink4(int a, int b, int c, int d);\nint f(void) { return sink2 ((0x464c457f), 0) + sink4 ((0x7f), 0x45, 0x4c, 0x46); }\n"
+           "nested-paren call arguments do not false-positive as ELF array")))
+  ;; Exact 2-file C11-dominant aggregate cap pins: 8193 B (> 8192 B) fails; exact 8192 B passes
+  (let* ((a-src (cat "#define STR(x) #x\nconst char *v = STR(1'0'); const char *s1 = \""
+                     (repeat-str "A" 2100) "\"; const char *s2 = \"" (repeat-str "B" 2100) "\";\n"))
+         (d8193 (sh/path-join base "f64k_c11_8193"))
+         (mf8193 (make-clean-fixture d8193))
+         (d8192 (sh/path-join base "f64l_c11_8192"))
+         (mf8192 (make-clean-fixture d8192)))
+    (sh/write-atomic (sh/path-join d8193 "ext/ml/a.c") a-src 420)
+    (sh/write-atomic (sh/path-join d8193 "ext/ml/b.c") (cat "const char *s3 = \"" (repeat-str "C" 3993) "\";\n") 420)
+    (let ((r1 (run-lint (list "--root" d8193 "--manifest" mf8193 "--check"))))
+      (check! (cat "C11-dominant 2-file 8193 B aggregate >8192 B cap rejected (exit=" (str (at r1 0)) ", err=" (at r1 2) ")")
+              (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "[PURE-GPU-SMUGGLE-ENC]")
+                   (s/contains (at r1 2) "8193 B > 8192 B"))))
+    (sh/write-atomic (sh/path-join d8192 "ext/ml/a.c") a-src 420)
+    (sh/write-atomic (sh/path-join d8192 "ext/ml/b.c") (cat "const char *s3 = \"" (repeat-str "C" 3992) "\";\n") 420)
+    (let ((r2 (run-lint (list "--root" d8192 "--manifest" mf8192 "--check"))))
+      (check! (cat "C11-dominant 2-file exact 8192 B aggregate passes (exit=" (str (at r2 0)) ", out=" (at r2 1) ", err=" (at r2 2) ")")
+              (and (fx= (at r2 0) 0) (s/contains (at r2 1) "8192 B enc")))))
+  ;; Bounded-runtime O(N) linearity pin on deep unclosed parens (rejects quadratic resume regressions)
+  (let* ((dsm (make-case-fixture base "f68u_unclosed_sm" "ext/ml/s.c" (cat "int x = " (repeat-str "(" 500) "0;\n")))
+         (dbg (make-case-fixture base "f68u_unclosed_bg" "ext/ml/b.c" (cat "int x = " (repeat-str "(" 30000) "0;\n")))
+         (t0 (sys-time-ns))
+         (rsm (run-lint (list "--root" (car dsm) "--manifest" (cdr dsm) "--check")))
+         (t1 (sys-time-ns))
+         (rbg (run-lint (list "--root" (car dbg) "--manifest" (cdr dbg) "--check")))
+         (t2 (sys-time-ns))
+         (dt-sm (fx/ (fx- t1 t0) 1000000))
+         (dt-bg (fx/ (fx- t2 t1) 1000000))
+         (delta-ms (fx- dt-bg dt-sm)))
+    (check! (cat "500 unclosed parens passes (exit=" (str (at rsm 0)) ")") (fx= (at rsm 0) 0))
+    (check! (cat "30000 unclosed parens passes (exit=" (str (at rbg 0)) ")") (fx= (at rbg 0) 0))
+    (check! (cat "30000 unclosed parens stays O(N) (delta=" (str delta-ms) " ms, bg=" (str dt-bg) " ms, sm=" (str dt-sm) " ms)")
+            (fx< delta-ms 5000)))
+  t)
+
 ;; Runs all positive and negative fixture suites in an isolated temp directory.
 (def- test-synthetic-fixtures! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((base (sh/mktemp-dir "m31_pure_gpu_lint"))
@@ -493,6 +1374,18 @@
               (test-base-manifest-freeze! base)
               (test-c-binary-and-byte-array-smuggling! base)
               (test-round3-smuggling-and-hardening! base)
+              (test-bigint-and-byte-packer-smuggling! base)
+              (test-bigint-boundaries-and-order! base)
+              (test-c-unary-cast-and-parens! base)
+              (test-c-escapes-and-wide-literals! base)
+              (test-c-digit-seps-and-runs! base)
+              (test-ext-case-and-manifest! base)
+              (test-boundary-and-width-pins! base)
+              (test-utf8-escape-and-merge-pins! base)
+              (test-lexer-and-ast-edge-pins! base)
+              (test-mutation-fail-open-pins! base)
+              (test-mutation-fp-and-crash-pins! base)
+              (test-resume-and-c11-cap-pins! base)
               t))))
     (sh/rm-rf base)
     (if (eq (at ok 0) 'ok) (at ok 1) (error (str (at ok 1))))))
@@ -521,7 +1414,7 @@
           (not (null (sys-lstat "tools/py/alien_torch_backend/test_ptx_sm90a_wgmma.py"))))
   t)
 
-;; Entrypoint: tests real repo manifest and all 42 positive/negative fixtures.
+;; Entrypoint: tests real repo manifest, live --emit-manifest parity, and 475 synthetic fixtures (501 checks).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((r (run-lint (list "--base-manifest" "tools/scripts/ptx_retirement_manifest.sexp" "--check"))))
     (check! (cat "live repo passes check-pure-aln-gpu vs base-manifest: " (at r 2))
@@ -533,9 +1426,13 @@
                (run-lint (list "--check" "--allow-missing-base-manifest")))))
     (check! (cat "live repo passes check-pure-aln-gpu against origin/main: " (at r2 2))
             (and (fx= (at r2 0) 0) (s/contains (at r2 1) "[PASS] check-pure-aln-gpu"))))
+  (let* ((em (run-lint (list "--emit-manifest")))
+         (checked-mf (read-file "tools/scripts/ptx_retirement_manifest.sexp")))
+    (check! (cat "live --emit-manifest matches checked-in manifest (exit=" (str (at em 0)) ", err=" (at em 2) ")")
+            (and (fx= (at em 0) 0) (equal (at em 1) checked-mf))))
   (test-synthetic-fixtures!)
   (test-runtime-build-empty-out-dir!)
   (test-wave1c-py-emitters-retired!)
-  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 42 positive/negative fixtures)")
+  (print "[PASS] m31_pure_aln_gpu_lint_test (live repo + 475 positive/negative fixtures, 501 checks)")
   (print "M31_PURE_ALN_GPU_LINT_OK")
   0)
