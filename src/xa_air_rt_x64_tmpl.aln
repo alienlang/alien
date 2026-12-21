@@ -60,15 +60,16 @@
     (xa-air-m4b-tmpl-lut (fx- c 1) (cons (bytes-byte (xa-air-m4b-tmpl-b64-val c)) acc))))
 
 ;; Look up the 6-bit value of the table character at offset i; a non-table byte means the table is corrupt.
-(def- xa-air-m4b-tmpl-ch (lut s i)
+(def- xa-air-m4b-tmpl-ch ((lut str) (s str) (i i64)) -> i64
   (let ((v (char-code-at lut (char-code-at s i)))) (if (fx> v 63) (xa-air-m4b-tmpl-corrupt) v)))
 
-;; Read the two-character little-endian dictionary or pool index at offset i.
+;; Read the two-character little-endian dictionary or pool index at offset i with a single fused range check.
 (def xa-air-m4b-tmpl-idx (lut s i)
-  (fxor (xa-air-m4b-tmpl-ch lut s i) (fxshl (xa-air-m4b-tmpl-ch lut s (fx+ i 1)) 6)))
+  (let ((a (char-code-at lut (char-code-at s i))) (b (char-code-at lut (char-code-at s (fx+ i 1)))))
+    (if (fx> (fxor a b) 63) (xa-air-m4b-tmpl-corrupt) (fxor a (fxshl b 6)))))
 
 ;; Accumulate the decimal digits of [i, j); a non-digit byte means the table is corrupt.
-(def- xa-air-m4b-tmpl-num-loop (s i j acc)
+(def- xa-air-m4b-tmpl-num-loop ((s str) (i i64) (j i64) (acc i64)) -> i64
   (if (fx>= i j)
     acc
     (let ((d (fx- (char-code-at s i) 48)))
@@ -116,11 +117,17 @@
           (fxor (fxshl v2 12)
             (fxor (fxshl v3 18) (fxor (fxshl v4 24) (fxor (fxshl v5 30) (fxor (fxshl v6 36) (fxshl v7 42)))))))))))
 
-;; Accumulate the characters of a final partial group [i, j) little-endian, starting at bit `shift`.
-(def xa-air-m4b-tmpl-wpart (lut s i j shift acc)
+;; Unboxed inner loop accumulating characters of a final partial group [i, j) little-endian starting at `shift`.
+(def- xa-air-m4b-tmpl-wpart-u ((lut str) (s str) (i i64) (j i64) (shift i64) (acc i64)) -> i64
   (if (fx>= i j)
     acc
-    (xa-air-m4b-tmpl-wpart lut s (fx+ i 1) j (fx+ shift 6) (fxor acc (fxshl (xa-air-m4b-tmpl-ch lut s i) shift)))))
+    (let ((v (char-code-at lut (char-code-at s i))))
+      (if (fx> v 63)
+        (xa-air-m4b-tmpl-corrupt)
+        (xa-air-m4b-tmpl-wpart-u lut s (fx+ i 1) j (fx+ shift 6) (fxor acc (fxshl v shift)))))))
+
+;; Accumulate the characters of a final partial group [i, j) little-endian, starting at bit `shift`.
+(def xa-air-m4b-tmpl-wpart (lut s i j shift acc) (xa-air-m4b-tmpl-wpart-u lut s i j shift acc))
 
 ;; Return the number of bytes held by the code run [i, j).
 (def xa-air-m4b-tmpl-run-len (i j) (fxshr (fx* (fx- j i) 3) 2))
@@ -384,17 +391,20 @@
 
 ;; Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
 ;; scanning the rest of a long record line.
-(def- xa-air-m4b-tmpl-tok-end-nl (s i)
+(def- xa-air-m4b-tmpl-tok-end-nl ((s str) (i i64)) -> i64
   (let ((c (char-code-at s i)))
     (if (or (fx= c 32) (fx= c 10)) i (xa-air-m4b-tmpl-tok-end-nl s (fx+ i 1)))))
 
 ;; Prepend decoded dependencies to the link worklist; all tokens are compiler-generated label indices.
-(def- xa-air-m4b-tmpl-push-deps (lut dict s i end wl)
+(def- xa-air-m4b-tmpl-push-deps ((lut str) dict (s str) (i i64) (end i64) wl)
   (cond
     ((fx= i end) wl)
     ((fx> (fx+ i 2) end) (xa-air-m4b-tmpl-corrupt))
-    (t (xa-air-m4b-tmpl-push-deps lut dict s (fx+ i 2) end
-         (cons (at dict (xa-air-m4b-tmpl-idx lut s i)) wl)))))
+    (t
+     (let ((a (char-code-at lut (char-code-at s i))) (b (char-code-at lut (char-code-at s (fx+ i 1)))))
+       (if (fx> (fxor a b) 63)
+         (xa-air-m4b-tmpl-corrupt)
+         (xa-air-m4b-tmpl-push-deps lut dict s (fx+ i 2) end (cons (at dict (fxor a (fxshl b 6))) wl)))))))
 
 ;; Read a routine's target-specific dependency prefix without decoding code, data, or events.
 ;; A missing record/prefix (live bootstrap or an older table) requires the raw-body scanner.
@@ -476,32 +486,62 @@
           (cons nm acc)
           acc)))))
 
-;; Raw runtime reachability from template dependency prefixes alone, reaching the same set as
-;; xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
-;; its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
-;; other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
-(def xa-air-m4b-tmpl-reach (wl visited recs als bclo-tbl index)
+;; In-place `!map` fast path for `xa-air-m4b-tmpl-reach` when starting from an empty visited set.
+(def- xa-air-m4b-tmpl-reach-u (wl (visited !map) recs als bclo-tbl index)
+  (if (null wl)
+    visited
+    (let ((sym (car wl)) (rest (cdr wl)))
+      (if (or (not (stringp sym)) (has visited sym))
+        (xa-air-m4b-tmpl-reach-u rest visited recs als bclo-tbl index)
+        (let* ((start0 (xa-sb-get-val sym recs))
+               (canon (if (null start0) (xa-sb-get-val sym als) nil))
+               (key (if (null canon) sym canon))
+               (start (if (null canon) start0 (xa-sb-get-val canon recs))))
+          (cond
+            ((and (not (null canon)) (has visited key))
+             (xa-air-m4b-tmpl-reach-u rest visited recs als bclo-tbl index))
+            ((null start)
+             (let* ((clo (if (string-eq-at key 0 "rt_clo_") (xa-sb-get-val key bclo-tbl) nil))
+                    (rest1 (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
+               (xa-air-m4b-tmpl-reach-u rest1 (put visited key t) recs als bclo-tbl index)))
+            (t
+             (let ((deps (xa-air-m4b-tmpl-start-deps index start rest)))
+               (if (null deps)
+                 nil
+                 (xa-air-m4b-tmpl-reach-u (cdr deps) (put visited key t) recs als bclo-tbl index))))))))))
+
+;; Non-empty seed fallback for `xa-air-m4b-tmpl-reach`.
+(def- xa-air-m4b-tmpl-reach-seed (wl visited recs als bclo-tbl index)
   (if (null wl)
     visited
     (let ((sym (car wl)) (rest (cdr wl)))
       (if (or (not (stringp sym)) (xa-sb-has-p sym visited))
-        (xa-air-m4b-tmpl-reach rest visited recs als bclo-tbl index)
+        (xa-air-m4b-tmpl-reach-seed rest visited recs als bclo-tbl index)
         (let* ((start0 (xa-sb-get-val sym recs))
                (canon (if (null start0) (xa-sb-get-val sym als) nil))
                (key (if (null canon) sym canon))
                (start (if (null canon) start0 (xa-sb-get-val canon recs))))
           (cond
             ((and (not (null canon)) (xa-sb-has-p key visited))
-             (xa-air-m4b-tmpl-reach rest visited recs als bclo-tbl index))
+             (xa-air-m4b-tmpl-reach-seed rest visited recs als bclo-tbl index))
             ((null start)
              (let* ((clo (if (string-eq-at key 0 "rt_clo_") (xa-sb-get-val key bclo-tbl) nil))
                     (rest1 (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
-               (xa-air-m4b-tmpl-reach rest1 (xa-sb-put key t visited) recs als bclo-tbl index)))
+               (xa-air-m4b-tmpl-reach-seed rest1 (xa-sb-put key t visited) recs als bclo-tbl index)))
             (t
              (let ((deps (xa-air-m4b-tmpl-start-deps index start rest)))
                (if (null deps)
                  nil
-                 (xa-air-m4b-tmpl-reach (cdr deps) (xa-sb-put key t visited) recs als bclo-tbl index))))))))))
+                 (xa-air-m4b-tmpl-reach-seed (cdr deps) (xa-sb-put key t visited) recs als bclo-tbl index))))))))))
+
+;; Raw runtime reachability from template dependency prefixes alone, reaching the same set as
+;; xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for
+;; its routine, and an rt_clo_* label reaches its builtin's target. Returns the visited set (routine names plus the
+;; other labels they reference, for static-data liveness), or nil when a reached routine has no dependency prefix.
+(def xa-air-m4b-tmpl-reach (wl visited recs als bclo-tbl index)
+  (if (and (mapp visited) (fx= (map-len visited) 0))
+    (xa-air-m4b-tmpl-reach-u wl (map) recs als bclo-tbl index)
+    (xa-air-m4b-tmpl-reach-seed wl visited recs als bclo-tbl index)))
 
 ;; Keep the reached routines of the reversed merged-order name list in forward merged order. Returns nil when a reached
 ;; routine has no -O1 record, so it would have to be lowered live from its raw form.
