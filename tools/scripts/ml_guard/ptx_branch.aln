@@ -5,448 +5,255 @@
 (module ml_guard.ptx_branch
   (export clean-frontier frontier-clean-p frontier-overflow-p frontier-merge frontier-step frontier-step-src
           filter-frontier-tag mk-pnode conj-pnodes pnode-eq-p bmap-to-vtag mk-vtag vtag-pnodes bmap-compat-p bmap-exact-p
-          bmap-bind-tag bmap-bind-pnode union-vtags remap-vtag kpred-mk kpred-vtag kpred-kills kpred-empty-p
+           bmap-bind-pnode union-vtags remap-vtag kpred-mk
           kpred-conj-two kpred-conj-tag kpred-compat-p kpred-bind-pnode kpred-to-tag kpred-eq-p kills-union tag-vmap tag-kills
-          mk-undef-var var-undef-p var-vtag var-kills var-set-pred var-compat-pn-p filter-variants-pn
+          mk-undef-var var-undef-p var-vtag var-kills var-set-pred var-compat-pn-p
           filter-variants-kpred kills-compat-bmap-p remap-cbids merge-cbids prune-cbids-for-hm kpred-simplify-closed
           define-in-variants undef-in-variants kill-all-variants count-def-variants macro-uncond-def-p union-variants
-          remap-variants-bids merge-contrib-max pick-largest-arm merge-small-arms-ex merge-fork-arms-ex
+          remap-variants-bids merge-contrib-max pick-largest-arm merge-small-arms-ex
           expand-alt-kpred expand-inc-alt toks-have-alt-p split-leading-alt split-last-tok pop-trailing-alt-rev drop-k9-toks)
-
   ;; Fast deterministic 60-bit mix for one integer arm ID `aid` (used for O(1) XOR set hashing of `aids`).
-  (def- aid-hash ((aid i64)) -> i64
-    (fxand (fx* (fx+ aid 1) 2654435761) 1152921504606846975))
-
+  (def- aid-hash ((aid i64)) -> i64 (fxand (fx* (fx+ aid 1) 2654435761) 1152921504606846975))
   ;; Small-to-large union of two raw `(map i64 bool)` sets with XOR hash `(pair map hash)`.
   (def- mh-union ((a (pair (map i64 bool) i64)) (b (pair (map i64 bool) i64))) -> (pair (map i64 bool) i64)
-    (let* ((ma (car a))
-           (mb (car b))
-           (sm (if (fx<= (map-len ma) (map-len mb)) ma mb))
+    (let* ((ma (car a)) (mb (car b)) (sm (if (fx<= (map-len ma) (map-len mb)) ma mb))
            (lg (if (fx<= (map-len ma) (map-len mb)) b a)))
       (map-fold (lambda ((acc (pair (map i64 bool) i64)) (k i64) (_v bool)) -> (pair (map i64 bool) i64)
                   (if (has (car acc) k) acc (cons (put (car acc) k t) (fxxor (cdr acc) (aid-hash k)))))
                 lg sm)))
-
   ;; Intersection of two raw `(map i64 bool)` sets returning `(pair map hash)` in O(min(|a|, |b|)).
   (def- mh-inter ((ma (map i64 bool)) (mb (map i64 bool))) -> (pair (map i64 bool) i64)
-    (let ((sm (if (fx<= (map-len ma) (map-len mb)) ma mb))
-          (bg (if (fx<= (map-len ma) (map-len mb)) mb ma)))
+    (let ((sm (if (fx<= (map-len ma) (map-len mb)) ma mb)) (bg (if (fx<= (map-len ma) (map-len mb)) mb ma)))
       (map-fold (lambda ((acc (pair (map i64 bool) i64)) (k i64) (_v bool)) -> (pair (map i64 bool) i64)
                   (if (has bg k) (cons (put (car acc) k t) (fxxor (cdr acc) (aid-hash k))) acc))
                 (cons (make-map) 0) sm)))
-
   ;; Difference `ma \ mb` returning `(pair map hash)` in O(|ma|).
   (def- mh-diff ((ma (map i64 bool)) (mb (map i64 bool))) -> (pair (map i64 bool) i64)
     (map-fold (lambda ((acc (pair (map i64 bool) i64)) (k i64) (_v bool)) -> (pair (map i64 bool) i64)
                 (if (has mb k) acc (cons (put (car acc) k t) (fxxor (cdr acc) (aid-hash k)))))
               (cons (make-map) 0) ma))
-
   ;; True when raw sets `ma` and `mb` share at least one key (O(min(|a|, |b|))).
   (def- mh-overlap-p ((ma (map i64 bool)) (mb (map i64 bool))) -> bool
-    (let ((sm (if (fx<= (map-len ma) (map-len mb)) ma mb))
-          (bg (if (fx<= (map-len ma) (map-len mb)) mb ma)))
+    (let ((sm (if (fx<= (map-len ma) (map-len mb)) ma mb)) (bg (if (fx<= (map-len ma) (map-len mb)) mb ma)))
       (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (if ok t (has bg k))) nil sm)))
-
   ;; True when every key of `sub` appears in `sup` (O(|sub|)).
-  (def- mh-subset-p ((sub (map i64 bool)) (sup (map i64 bool))) -> bool
-    (and (fx<= (map-len sub) (map-len sup))
+  (def- mh-subset-p ((sub (map i64 bool)) (sup (map i64 bool))) -> bool (and (fx<= (map-len sub) (map-len sup))
          (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (and ok (has sup k))) t sub)))
-
   ;; Counts `|ma & mb|` in O(min(|a|, |b|)) without allocating a map.
   (def- mh-inter-len ((ma (map i64 bool)) (mb (map i64 bool))) -> i64
-    (let ((sm (if (fx<= (map-len ma) (map-len mb)) ma mb))
-          (bg (if (fx<= (map-len ma) (map-len mb)) mb ma)))
+    (let ((sm (if (fx<= (map-len ma) (map-len mb)) ma mb)) (bg (if (fx<= (map-len ma) (map-len mb)) mb ma)))
       (map-fold (lambda ((n i64) (k i64) (_v bool)) -> i64 (if (has bg k) (fx+ n 1) n)) 0 sm)))
-
-  ;; Constructs a singleton positive `aids` set `(list map hash univ)` (`univ == 0` => positive; `univ > 0` => complement).
-  (def- aids-single ((aid i64)) -> (list any)
-    (list (put (make-map) aid t) (aid-hash aid) 0))
-
+  ;; Constructs a singleton positive `aids` set `(list map hash univ)`.
+  (def- aids-single ((aid i64)) -> (list any) (list (put (make-map) aid t) (aid-hash aid) 0))
   ;; Constructs a complement `aids` set `{0 .. univ - 1} \ excl` in O(1), canonicalizing 0- and 1-element survivors.
-  (def- aids-compl ((excl (map i64 bool)) (eh i64) (univ i64)) -> (list any)
-    (let ((el (map-len excl)))
-      (cond
+  (def- aids-compl ((excl (map i64 bool)) (eh i64) (univ i64)) -> (list any) (let ((el (map-len excl))) (cond
         ((fx>= el univ) (list (make-map) 0 0))
         ((and (fx= univ 2) (fx= el 1)) (aids-single (if (has excl 0) 1 0)))
         (t (list excl eh univ)))))
-
   ;; True when `aids` set `a` is empty.
-  (def- aids-empty-p ((a (list any))) -> bool
-    (let ((u (nth 2 a)))
+  (def- aids-empty-p ((a (list any))) -> bool (let ((u (nth 2 a)))
       (if (fx= u 0) (fx= (map-len (nth 0 a)) 0) (fx>= (map-len (nth 0 a)) u))))
-
   ;; True when `aids` set `a` is a canonical positive singleton `{aid}`.
-  (def- aids-is-single-p ((a (list any))) -> bool
-    (and (fx= (nth 2 a) 0) (fx= (map-len (nth 0 a)) 1)))
-
+  (def- aids-is-single-p ((a (list any))) -> bool (and (fx= (nth 2 a) 0) (fx= (map-len (nth 0 a)) 1)))
   ;; True when `aid` is a member of `aids` set `(list map hash univ)`.
-  (def- aids-has-p ((a (list any)) (aid i64)) -> bool
-    (let ((u (nth 2 a)))
+  (def- aids-has-p ((a (list any)) (aid i64)) -> bool (let ((u (nth 2 a)))
       (if (fx= u 0) (has (nth 0 a) aid) (and (fx>= aid 0) (fx< aid u) (not (has (nth 0 a) aid))))))
-
   ;; Cardinality of positive `aids` set `a` (`univ == 0`).
   (def- aids-pos-len ((a (list any))) -> i64
     (if (fx= (nth 2 a) 0) (map-len (nth 0 a)) (fx- (nth 2 a) (map-len (nth 0 a)))))
-
   ;; Small-to-large union of two `aids` sets `(list map hash univ)` in O(min(|a|, |b|)), with O(1) `(eq a b)` path.
-  (def- aids-union ((a (list any)) (b (list any))) -> (list any)
-    (if (eq a b)
-      a
-      (let ((ma (nth 0 a))
-            (mb (nth 0 b))
+  (def- aids-union ((a (list any)) (b (list any))) -> (list any) (if (eq a b) a (let ((ma (nth 0 a)) (mb (nth 0 b))
             (ua (nth 2 a))
             (ub (nth 2 b)))
-        (cond
-          ((and (fx= ua 0) (fx= ub 0))
-           (let ((r (mh-union (cons ma (nth 1 a)) (cons mb (nth 1 b)))))
+        (cond ((and (fx= ua 0) (fx= ub 0)) (let ((r (mh-union (cons ma (nth 1 a)) (cons mb (nth 1 b)))))
              (list (car r) (cdr r) 0)))
-          ((and (fx> ua 0) (fx> ub 0))
-           (let ((r (mh-inter ma mb)))
-             (aids-compl (car r) (cdr r) ua)))
-          ((fx> ub 0)
-           (let ((r (mh-diff mb ma)))
-             (aids-compl (car r) (cdr r) ub)))
-          (t
-           (let ((r (mh-diff ma mb)))
-             (aids-compl (car r) (cdr r) ua)))))))
-
+          ((and (fx> ua 0) (fx> ub 0)) (let ((r (mh-inter ma mb))) (aids-compl (car r) (cdr r) ua)))
+          ((fx> ub 0) (let ((r (mh-diff mb ma))) (aids-compl (car r) (cdr r) ub)))
+          (t (let ((r (mh-diff ma mb))) (aids-compl (car r) (cdr r) ua)))))))
   ;; Intersection of two `aids` sets `(list map hash univ)` in O(min(|a|, |b|)), with O(1) `(eq a b)` path.
-  (def- aids-inter ((a (list any)) (b (list any))) -> (list any)
-    (if (eq a b)
-      a
-      (let ((ma (nth 0 a))
-            (mb (nth 0 b))
+  (def- aids-inter ((a (list any)) (b (list any))) -> (list any) (if (eq a b) a (let ((ma (nth 0 a)) (mb (nth 0 b))
             (ua (nth 2 a))
             (ub (nth 2 b)))
-        (cond
-          ((and (fx= ua 0) (fx= ub 0))
-           (let ((r (mh-inter ma mb)))
-             (list (car r) (cdr r) 0)))
-          ((and (fx> ua 0) (fx> ub 0))
-           (let ((r (mh-union (cons ma (nth 1 a)) (cons mb (nth 1 b)))))
+        (cond ((and (fx= ua 0) (fx= ub 0)) (let ((r (mh-inter ma mb))) (list (car r) (cdr r) 0)))
+          ((and (fx> ua 0) (fx> ub 0)) (let ((r (mh-union (cons ma (nth 1 a)) (cons mb (nth 1 b)))))
              (aids-compl (car r) (cdr r) ua)))
-          ((fx> ub 0)
-           (let ((r (mh-diff ma mb)))
-             (list (car r) (cdr r) 0)))
-          (t
-           (let ((r (mh-diff mb ma)))
-             (list (car r) (cdr r) 0)))))))
-
+          ((fx> ub 0) (let ((r (mh-diff ma mb))) (list (car r) (cdr r) 0)))
+          (t (let ((r (mh-diff mb ma))) (list (car r) (cdr r) 0)))))))
   ;; True when `aids` sets `a` and `b` share at least one arm ID (O(1) pointer fast path + O(min(|a|, |b|))).
-  (def- aids-overlap-p ((a (list any)) (b (list any))) -> bool
-    (if (eq a b)
-      (not (aids-empty-p a))
-      (let ((ma (nth 0 a))
-            (mb (nth 0 b))
-            (ua (nth 2 a))
-            (ub (nth 2 b)))
-        (cond
+  (def- aids-overlap-p ((a (list any)) (b (list any))) -> bool (if (eq a b) (not (aids-empty-p a))
+      (let ((ma (nth 0 a)) (mb (nth 0 b)) (ua (nth 2 a)) (ub (nth 2 b))) (cond
           ((and (fx= ua 0) (fx= ub 0)) (mh-overlap-p ma mb))
-          ((and (fx> ua 0) (fx> ub 0))
-           (let ((la (map-len ma))
-                 (lb (map-len mb)))
+          ((and (fx> ua 0) (fx> ub 0)) (let ((la (map-len ma)) (lb (map-len mb)))
              (if (fx< (fx+ la lb) ua) t (fx< (fx- (fx+ la lb) (mh-inter-len ma mb)) ua))))
-          ((fx> ub 0)
-           (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (if ok t (not (has mb k)))) nil ma))
-          (t
-           (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (if ok t (not (has ma k)))) nil mb))))))
-
+          ((fx> ub 0) (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (if ok t (not (has mb k)))) nil ma))
+          (t (map-fold (lambda ((ok bool) (k i64) (_v bool)) -> bool (if ok t (not (has ma k)))) nil mb))))))
   ;; True when `sub` is a subset of `sup` (O(1) pointer fast path + O(min(|sub|, |sup|))).
-  (def- aids-subset-p ((sub (list any)) (sup (list any))) -> bool
-    (if (eq sub sup)
-      t
-      (let ((ma (nth 0 sub))
+  (def- aids-subset-p ((sub (list any)) (sup (list any))) -> bool (if (eq sub sup) t (let ((ma (nth 0 sub))
             (mb (nth 0 sup))
             (ua (nth 2 sub))
             (ub (nth 2 sup)))
-        (cond
-          ((and (fx= ua 0) (fx= ub 0)) (mh-subset-p ma mb))
-          ((and (fx> ua 0) (fx> ub 0)) (mh-subset-p mb ma))
+        (cond ((and (fx= ua 0) (fx= ub 0)) (mh-subset-p ma mb)) ((and (fx> ua 0) (fx> ub 0)) (mh-subset-p mb ma))
           ((fx> ub 0) (not (mh-overlap-p ma mb)))
-          (t
-           (let ((la (map-len ma))
-                 (lb (map-len mb)))
+          (t (let ((la (map-len ma)) (lb (map-len mb)))
              (and (fx>= (fx+ la lb) ua) (fx>= (fx- (fx+ la lb) (mh-inter-len ma mb)) ua))))))))
-
   ;; Exact equality of two `aids` sets (O(1) pointer fast path + XOR hash/cardinality reject).
-  (def- aids-eq-p ((a (list any)) (b (list any))) -> bool
-    (cond
-      ((eq a b) t)
-      ((fx= (nth 2 a) (nth 2 b))
+  (def- aids-eq-p ((a (list any)) (b (list any))) -> bool (cond ((eq a b) t) ((fx= (nth 2 a) (nth 2 b))
        (and (fx= (nth 1 a) (nth 1 b)) (fx= (map-len (nth 0 a)) (map-len (nth 0 b)))
             (mh-subset-p (nth 0 a) (nth 0 b))))
-      ((fx> (nth 2 b) 0)
-       (and (fx= (fx+ (map-len (nth 0 a)) (map-len (nth 0 b))) (nth 2 b))
+      ((fx> (nth 2 b) 0) (and (fx= (fx+ (map-len (nth 0 a)) (map-len (nth 0 b))) (nth 2 b))
             (not (mh-overlap-p (nth 0 a) (nth 0 b)))))
-      (t
-       (and (fx= (fx+ (map-len (nth 0 a)) (map-len (nth 0 b))) (nth 2 a))
+      (t (and (fx= (fx+ (map-len (nth 0 a)) (map-len (nth 0 b))) (nth 2 a))
             (not (mh-overlap-p (nth 0 a) (nth 0 b)))))))
-
   ;; Computes O(1) 60-bit structural signature of a `pnode` `(bid, aids, parent)` for collision-checked memo sharing.
-  (def- pnode-sig ((bid i64) (aids (list any)) (parent any)) -> i64
-    (let ((ps (if (null parent) 1 (nth 4 parent)))
+  (def- pnode-sig ((bid i64) (aids (list any)) (parent any)) -> i64 (let ((ps (if (null parent) 1 (nth 4 parent)))
           (ah (fxxor (nth 1 aids) (fx* (nth 2 aids) 1099511628))))
       (fxand (fxxor (fx* ps 1315423911) (fx+ (fx* bid 2654435761) ah)) 1152921504606846975)))
-
   ;; Builds a `pnode = (list bid aids parent depth sig amap lex-p)` in O(1) from prebuilt `aids` and `parent`.
   (def- make-pnode-aids-ex ((bid i64) (aids (list any)) (parent any) (lex-ok bool)) -> (list any)
     (let ((amap (put (if (null parent) (make-map) (nth 5 parent)) bid aids))
           (lp (and lex-ok (if (null parent) t (nth 6 parent)) (aids-is-single-p aids))))
       (list bid aids parent (if (null parent) 1 (fx+ (nth 3 parent) 1)) (pnode-sig bid aids parent) amap lp)))
-
   ;; Constructs a parent-linked conjunction predicate node `(list bid aids parent depth sig amap lex-p)` in O(1).
-  (def mk-pnode ((bid i64) (aid i64) (parent any)) -> (list any)
-    (make-pnode-aids-ex bid (aids-single aid) parent t))
-
+  (def mk-pnode ((bid i64) (aid i64) (parent any)) -> (list any) (make-pnode-aids-ex bid (aids-single aid) parent t))
   ;; Intersects two persistent `amap`s into `(cons ok-p merged-amap)`, returning `(cons nil emp)` when unsatisfiable.
-  (def- amap-conj-two ((a (map i64 (list any))) (b (map i64 (list any))))
-    -> (pair bool (map i64 (list any)))
-    (cond
+  (def- amap-conj-two ((a (map i64 (list any))) (b (map i64 (list any)))) -> (pair bool (map i64 (list any))) (cond
       ((eq a b) (cons t a))
       ((fx= (map-len a) 0) (cons t b))
       ((fx= (map-len b) 0) (cons t a))
-      (t
-       (let ((sm (if (fx<= (map-len a) (map-len b)) a b))
-             (lg (if (fx<= (map-len a) (map-len b)) b a)))
+      (t (let ((sm (if (fx<= (map-len a) (map-len b)) a b)) (lg (if (fx<= (map-len a) (map-len b)) b a)))
          (map-fold (lambda ((st (pair bool (map i64 (list any)))) (k i64) (v (list any)))
                      -> (pair bool (map i64 (list any)))
-                     (if (not (car st))
-                       st
-                       (let ((acc (cdr st)))
-                         (if (has acc k)
+                     (if (not (car st)) st (let ((acc (cdr st))) (if (has acc k)
                            (let ((iv (aids-inter (get acc k) v)))
                              (if (aids-empty-p iv) (cons nil acc) (cons t (put acc k iv))))
                            (cons t (put acc k v))))))
                    (cons t lg) sm)))))
-
   ;; Materializes a non-lexical (`lex-p = nil`) conjunction `pnode` chain from `amap`.
   (def- amap-to-pnode ((amap (map i64 (list any)))) -> any
-    (map-fold (lambda ((cur any) (bid i64) (aids (list any))) -> any
-                (make-pnode-aids-ex bid aids cur nil))
-              nil amap))
-
+    (map-fold (lambda ((cur any) (bid i64) (aids (list any))) -> any (make-pnode-aids-ex bid aids cur nil)) nil amap))
   ;; Converts branch assumption map `bmap` to a nullable `vtag` (`nil` when `bmap` is empty).
   (def bmap-to-vtag ((bmap (map i64 (list any)))) -> any
     (if (fx= (map-len bmap) 0) nil (mk-vtag (amap-to-pnode bmap))))
-
   ;; Tail-recursive `amap` fold helper for `conj-pnodes`.
-  (def- conj-pnodes-loop ((pns (list any)) (amap (map i64 (list any)))) -> any
-    (if (null pns)
-      (amap-to-pnode amap)
-      (let ((p (car pns)))
-        (if (null p)
-          (conj-pnodes-loop (cdr pns) amap)
-          (let ((mr (amap-conj-two amap (nth 5 p))))
+  (def- conj-pnodes-loop ((pns (list any)) (amap (map i64 (list any)))) -> any (if (null pns) (amap-to-pnode amap)
+      (let ((p (car pns))) (if (null p) (conj-pnodes-loop (cdr pns) amap) (let ((mr (amap-conj-two amap (nth 5 p))))
             (if (not (car mr)) nil (conj-pnodes-loop (cdr pns) (cdr mr))))))))
-
   ;; Folds a list of `pnode`s `pns` into one conjunction `pnode` (`nil` if unsatisfiable).
-  (def conj-pnodes ((pns (list any))) -> any
-    (cond
-      ((null pns) nil)
-      ((null (cdr pns)) (car pns))
+  (def conj-pnodes ((pns (list any))) -> any (cond ((null pns) nil) ((null (cdr pns)) (car pns))
       (t (conj-pnodes-loop (cdr pns) (if (null (car pns)) (make-map) (nth 5 (car pns)))))))
-
   ;; Exact structural equality of two `pnode`s (O(1) pointer identity + O(1) signature/bid/depth fast reject).
-  (def pnode-eq-p ((a any) (b any)) -> bool
-    (cond
-      ((eq a b) t)
-      ((or (null a) (null b)) nil)
+  (def pnode-eq-p ((a any) (b any)) -> bool (cond ((eq a b) t) ((or (null a) (null b)) nil)
       ((not (and (fx= (nth 4 a) (nth 4 b)) (fx= (nth 0 a) (nth 0 b)) (fx= (nth 3 a) (nth 3 b)))) nil)
       ((not (aids-eq-p (nth 1 a) (nth 1 b))) nil)
       (t (pnode-eq-p (nth 2 a) (nth 2 b)))))
-
   ;; Wraps a nullable `pnode` into a branch-indexed variant tag `vtag` (`nil` = unconditional).
-  (def mk-vtag ((pnode any)) -> any
-    (if (null pnode) nil (put (make-map) (nth 0 pnode) (list pnode))))
-
+  (def mk-vtag ((pnode any)) -> any (if (null pnode) nil (put (make-map) (nth 0 pnode) (list pnode))))
   ;; Returns all `pnode` disjuncts in `vtag` as a flat list (`nil` when `vtag` is `nil`).
-  (def vtag-pnodes ((vtag any)) -> (list any)
-    (if (null vtag)
-      nil
+  (def vtag-pnodes ((vtag any)) -> (list any) (if (null vtag) nil
       (map-fold (lambda ((acc (list any)) (_k i64) (nds (list any))) -> (list any) (append nds acc)) nil vtag)))
-
   ;; True when lexical singleton `node`'s deepest `(bid, aids)` is already identically bound in `bmap`.
-  (def- pnode-bound-singleton-p ((bmap (map i64 (list any))) (node any)) -> bool
-    (and (not (null node))
-         (nth 6 node)
-         (let ((bid (nth 0 node))
-               (aids (nth 1 node)))
+  (def- pnode-bound-singleton-p ((bmap (map i64 (list any))) (node any)) -> bool (and (not (null node)) (nth 6 node)
+         (let ((bid (nth 0 node)) (aids (nth 1 node)))
            (and (has bmap bid) (aids-is-single-p aids) (aids-eq-p (get bmap bid) aids)))))
-
   ;; True when parent-linked conjunction `pnode` is compatible with `bmap` (O(1) fast paths + O(min(|bmap|, |amap|))).
-  (def- pnode-compat-p ((bmap (map i64 (list any))) (node any)) -> bool
-    (if (or (null node) (fx= (map-len bmap) 0))
-      t
-      (let ((amap (nth 5 node))
-            (bid (nth 0 node)))
-        (cond
-          ((eq bmap amap) t)
-          ((pnode-bound-singleton-p bmap node) t)
+  (def- pnode-compat-p ((bmap (map i64 (list any))) (node any)) -> bool (if (or (null node) (fx= (map-len bmap) 0)) t
+      (let ((amap (nth 5 node)) (bid (nth 0 node))) (cond ((eq bmap amap) t) ((pnode-bound-singleton-p bmap node) t)
           ((pnode-bound-singleton-p bmap (nth 2 node))
            (or (not (has bmap bid)) (aids-overlap-p (get bmap bid) (nth 1 node))))
-          ((fx<= (map-len bmap) (map-len amap))
-           (map-fold (lambda ((ok bool) (k i64) (baids (list any))) -> bool
+          ((fx<= (map-len bmap) (map-len amap)) (map-fold (lambda ((ok bool) (k i64) (baids (list any))) -> bool
                        (and ok (or (not (has amap k)) (aids-overlap-p baids (get amap k)))))
                      t bmap))
-          (t
-           (map-fold (lambda ((ok bool) (k i64) (naids (list any))) -> bool
+          (t (map-fold (lambda ((ok bool) (k i64) (naids (list any))) -> bool
                        (and ok (or (not (has bmap k)) (aids-overlap-p (get bmap k) naids))))
                      t amap))))))
-
   ;; True when any `pnode` in bucket list `nodes` is compatible with `bmap`.
-  (def- bucket-compat-p ((bmap (map i64 (list any))) (nodes (list any))) -> bool
-    (cond
-      ((null nodes) nil)
+  (def- bucket-compat-p ((bmap (map i64 (list any))) (nodes (list any))) -> bool (cond ((null nodes) nil)
       ((pnode-compat-p bmap (car nodes)) t)
       (t (bucket-compat-p bmap (cdr nodes)))))
-
   ;; True when branch assumption map `bmap` is compatible with `vtag` (`nil` = unconditional).
-  (def bmap-compat-p ((bmap (map i64 (list any))) (vtag any)) -> bool
-    (cond
-      ((null vtag) t)
-      ((fx= (map-len bmap) 0) t)
-      (t
-       (map-fold (lambda ((ok bool) (_k i64) (nds (list any))) -> bool (if ok t (bucket-compat-p bmap nds)))
+  (def bmap-compat-p ((bmap (map i64 (list any))) (vtag any)) -> bool (cond ((null vtag) t) ((fx= (map-len bmap) 0) t)
+      (t (map-fold (lambda ((ok bool) (_k i64) (nds (list any))) -> bool (if ok t (bucket-compat-p bmap nds)))
                  nil vtag))))
-
   ;; True when EVERY `(bid, aids)` along `pnode`'s parent chain is explicitly implied by `bmap`.
-  (def- pnode-exact-loop ((bmap (map i64 (list any))) (node any)) -> bool
-    (cond
-      ((null node) t)
+  (def- pnode-exact-loop ((bmap (map i64 (list any))) (node any)) -> bool (cond ((null node) t)
       ((or (eq bmap (nth 5 node)) (pnode-bound-singleton-p bmap node)) t)
       ((and (has bmap (nth 0 node)) (aids-subset-p (get bmap (nth 0 node)) (nth 1 node)))
        (pnode-exact-loop bmap (nth 2 node)))
       (t nil)))
-
   ;; Wrapper for `pnode-exact-loop` with O(1) identity, lexical singleton-bound, and depth fast paths.
-  (def- pnode-exact-p ((bmap (map i64 (list any))) (node any)) -> bool
-    (cond
-      ((null node) t)
+  (def- pnode-exact-p ((bmap (map i64 (list any))) (node any)) -> bool (cond ((null node) t)
       ((or (eq bmap (nth 5 node)) (pnode-bound-singleton-p bmap node)) t)
       ((fx> (nth 3 node) (map-len bmap)) nil)
       (t (pnode-exact-loop bmap node))))
-
   ;; True when any non-null `pnode` in bucket `nodes` is completely implied by `bmap`.
-  (def- bucket-exact-p ((bmap (map i64 (list any))) (nodes (list any))) -> bool
-    (cond
-      ((null nodes) nil)
+  (def- bucket-exact-p ((bmap (map i64 (list any))) (nodes (list any))) -> bool (cond ((null nodes) nil)
       ((and (not (null (car nodes))) (pnode-exact-p bmap (car nodes))) t)
       (t (bucket-exact-p bmap (cdr nodes)))))
-
   ;; True when non-null `vtag` has a disjunct whose entire enclosing predicate is explicitly matched in `bmap`.
-  (def bmap-exact-p ((bmap (map i64 (list any))) (vtag any)) -> bool
-    (if (null vtag)
-      nil
+  (def bmap-exact-p ((bmap (map i64 (list any))) (vtag any)) -> bool (if (null vtag) nil
       (map-fold (lambda ((ok bool) (_k i64) (nds (list any))) -> bool (if ok t (bucket-exact-p bmap nds))) nil vtag)))
-
   ;; True when two branch assumption maps `a` and `b` have non-empty intersection on every shared `bid`.
-  (def- bmap-overlap-p ((a (map i64 (list any))) (b (map i64 (list any)))) -> bool
-    (cond
+  (def- bmap-overlap-p ((a (map i64 (list any))) (b (map i64 (list any)))) -> bool (cond
       ((or (eq a b) (fx= (map-len a) 0) (fx= (map-len b) 0)) t)
-      ((fx<= (map-len a) (map-len b))
-       (map-fold (lambda ((ok bool) (k i64) (va (list any))) -> bool
+      ((fx<= (map-len a) (map-len b)) (map-fold (lambda ((ok bool) (k i64) (va (list any))) -> bool
                    (and ok (or (not (has b k)) (aids-overlap-p va (get b k))))) t a))
-      (t
-       (map-fold (lambda ((ok bool) (k i64) (vb (list any))) -> bool
+      (t (map-fold (lambda ((ok bool) (k i64) (vb (list any))) -> bool
                    (and ok (or (not (has a k)) (aids-overlap-p vb (get a k))))) t b))))
-
   ;; Small-to-Large exact merge of two branch assumption maps `a` and `b` in O(min(|a|, |b|)).
-  (def- bmap-merge-s2l ((a (map i64 (list any))) (b (map i64 (list any))))
-    -> (map i64 (list any))
-    (cond
-      ((eq a b) a)
+  (def- bmap-merge-s2l ((a (map i64 (list any))) (b (map i64 (list any)))) -> (map i64 (list any)) (cond ((eq a b) a)
       ((fx= (map-len a) 0) b)
       ((fx= (map-len b) 0) a)
-      ((fx<= (map-len a) (map-len b))
-       (map-fold (lambda ((acc (map i64 (list any))) (k i64) (va (list any)))
+      ((fx<= (map-len a) (map-len b)) (map-fold (lambda ((acc (map i64 (list any))) (k i64) (va (list any)))
                    -> (map i64 (list any))
                    (put acc k (if (has acc k) (aids-inter (get acc k) va) va)))
                  b a))
-      (t
-       (map-fold (lambda ((acc (map i64 (list any))) (k i64) (vb (list any)))
-                   -> (map i64 (list any))
+      (t (map-fold (lambda ((acc (map i64 (list any))) (k i64) (vb (list any))) -> (map i64 (list any))
                    (put acc k (if (has acc k) (aids-inter (get acc k) vb) vb)))
                  a b))))
-
   ;; Walks at most `steps` ancestors of `node` binding into `bmap`, stopping in O(1) on `(eq bmap amap)` or lexical hit.
-  (def- bmap-bind-chain ((bmap (map i64 (list any))) (node any) (steps i64))
-    -> (map i64 (list any))
-    (cond
+  (def- bmap-bind-chain ((bmap (map i64 (list any))) (node any) (steps i64)) -> (map i64 (list any)) (cond
       ((null node) bmap)
       ((eq bmap (nth 5 node)) bmap)
       ((pnode-bound-singleton-p bmap node) bmap)
       ((fx<= steps 0) (bmap-merge-s2l bmap (nth 5 node)))
-      (t
-       (let* ((bid (nth 0 node))
-              (aids (nth 1 node))
+      (t (let* ((bid (nth 0 node)) (aids (nth 1 node))
               (nbm (put bmap bid (if (has bmap bid) (aids-inter (get bmap bid) aids) aids))))
          (bmap-bind-chain nbm (nth 2 node) (fx- steps 1))))))
-
   ;; Binds `pnode`'s FULL `(bid, aids)` ancestor chain into `bmap` with zero dropped outer bindings.
-  (def bmap-bind-pnode ((bmap (map i64 (list any))) (node any)) -> (map i64 (list any))
-    (cond
-      ((null node) bmap)
+  (def bmap-bind-pnode ((bmap (map i64 (list any))) (node any)) -> (map i64 (list any)) (cond ((null node) bmap)
       ((fx= (map-len bmap) 0) (nth 5 node))
       ((eq bmap (nth 5 node)) bmap)
       (t (bmap-bind-chain bmap node 8))))
-
-  ;; Binds single-disjunct `vtag` into `bmap`; leaves multi-disjunct `vtag` unchanged.
-  (def bmap-bind-tag ((bmap (map i64 (list any))) (vtag any)) -> (map i64 (list any))
-    (if (and (not (null vtag)) (fx= (map-len vtag) 1))
-      (let ((nds (vtag-pnodes vtag)))
-        (if (and (pairp nds) (null (cdr nds))) (bmap-bind-pnode bmap (car nds)) bmap))
-      bmap))
-
   ;; True when any ancestor node of `desc` already appears in `ancs` and subsumes `desc`.
-  (def- bucket-subsumes-node-p ((ancs (list any)) (desc any)) -> bool
-    (cond
-      ((null ancs) nil)
+  (def- bucket-subsumes-node-p ((ancs (list any)) (desc any)) -> bool (cond ((null ancs) nil)
       ((and (aids-subset-p (nth 1 desc) (nth 1 (car ancs))) (pnode-eq-p (nth 2 (car ancs)) (nth 2 desc))) t)
       (t (bucket-subsumes-node-p (cdr ancs) desc))))
-
   ;; True when any ancestor `pnode` of `anc` within `hops` parent steps is already present in `vmap` and subsumes it.
-  (def- ancestor-in-vmap-p ((vmap (map i64 (list any))) (anc any) (hops i64)) -> bool
-    (cond
+  (def- ancestor-in-vmap-p ((vmap (map i64 (list any))) (anc any) (hops i64)) -> bool (cond
       ((or (null anc) (fx<= hops 0)) nil)
       ((and (has vmap (nth 0 anc)) (bucket-subsumes-node-p (get vmap (nth 0 anc)) anc)) t)
       (t (ancestor-in-vmap-p vmap (nth 2 anc) (fx- hops 1)))))
-
   ;; Merges one `pnode` into bucket list `bkt` for the SAME `bid`.
-  (def- merge-into-bucket ((nd (list any)) (bkt (list any)) (rev (list any))) -> (list any)
-    (cond
+  (def- merge-into-bucket ((nd (list any)) (bkt (list any)) (rev (list any))) -> (list any) (cond
       ((null bkt) (reverse (cons nd rev)))
-      ((pnode-eq-p (nth 2 nd) (nth 2 (car bkt)))
-       (let* ((h (car bkt))
+      ((pnode-eq-p (nth 2 nd) (nth 2 (car bkt))) (let* ((h (car bkt))
               (merged (make-pnode-aids-ex (nth 0 h) (aids-union (nth 1 nd) (nth 1 h)) (nth 2 h)
                                           (and (nth 6 nd) (nth 6 h)))))
          (append (reverse (cons merged rev)) (cdr bkt))))
       (t (merge-into-bucket nd (cdr bkt) (cons (car bkt) rev)))))
-
   ;; Inserts one `pnode` into branch-indexed map `vmap` in O(log |vmap|) (with O(1) ancestor absorption).
   (def- insert-pnode-vmap ((nd (list any)) (vmap (map i64 (list any)))) -> (map i64 (list any))
-    (if (ancestor-in-vmap-p vmap (nth 2 nd) 4)
-      vmap
-      (let ((bid (nth 0 nd)))
-        (if (has vmap bid)
+    (if (ancestor-in-vmap-p vmap (nth 2 nd) 4) vmap (let ((bid (nth 0 nd))) (if (has vmap bid)
           (put vmap bid (merge-into-bucket nd (get vmap bid) nil))
           (put vmap bid (list nd))))))
-
   ;; Inserts all `pnode`s from bucket `nds` into `vmap`.
   (def- insert-bucket-vmap ((nds (list any)) (vmap (map i64 (list any)))) -> (map i64 (list any))
     (if (null nds) vmap (insert-bucket-vmap (cdr nds) (insert-pnode-vmap (car nds) vmap))))
-
   ;; True when any bucket in `vmap` exceeds 16 disjunct `pnode`s (soundly widened to `nil` top so diamonds stay O(1)).
-  (def- vmap-oversize-p ((vmap (map i64 (list any)))) -> bool
-    (if (fx> (map-len vmap) 64)
-      t
+  (def- vmap-oversize-p ((vmap (map i64 (list any)))) -> bool (if (fx> (map-len vmap) 64) t
       (map-fold (lambda ((bad bool) (_k i64) (nds (list any))) -> bool (or bad (fx> (len nds) 16))) nil vmap)))
-
   ;; Small-to-Large union of two branch-indexed variant tags `t1` and `t2`.
-  (def union-vtags ((t1 any) (t2 any)) -> any
-    (cond
-      ((or (null t1) (null t2)) nil)
-      ((eq t1 t2) t1)
-      (t
+  (def union-vtags ((t1 any) (t2 any)) -> any (cond ((or (null t1) (null t2)) nil) ((eq t1 t2) t1) (t
        (let ((u (if (fx<= (map-len t1) (map-len t2))
                   (map-fold (lambda ((acc (map i64 (list any))) (_k i64) (nds (list any))) -> (map i64 (list any))
                               (insert-bucket-vmap nds acc))
@@ -455,63 +262,40 @@
                               (insert-bucket-vmap nds acc))
                             t1 t2))))
          (if (vmap-oversize-p u) nil u)))))
-
   ;; Looks up exact `node` inside a `sig`-indexed remap memo bucket `(list (pair orig remapped))`.
-  (def- memo-find-pnode ((node any) (bkt (list (pair any any)))) -> any
-    (cond
-      ((null bkt) nil)
+  (def- memo-find-pnode ((node any) (bkt (list (pair any any)))) -> any (cond ((null bkt) nil)
       ((pnode-eq-p node (car (car bkt))) (cdr (car bkt)))
       (t (memo-find-pnode node (cdr bkt)))))
-
   ;; Tail-recursively collects uncached ancestor chain of `node` (outermost first) until `nil` or a `memo` cache hit.
   (def- collect-pnode-anc ((node any) (memo (map i64 (list (pair any any)))) (chain (list any))) -> (pair any (list any))
-    (if (null node)
-      (cons nil chain)
-      (let* ((sig (nth 4 node))
+    (if (null node) (cons nil chain) (let* ((sig (nth 4 node))
              (hit (if (has memo sig) (memo-find-pnode node (get memo sig)) nil)))
-        (if (not (null hit))
-          (cons hit chain)
-          (collect-pnode-anc (nth 2 node) memo (cons node chain))))))
-
+        (if (not (null hit)) (cons hit chain) (collect-pnode-anc (nth 2 node) memo (cons node chain))))))
   ;; Tail-recursively rebuilds `chain` (outermost -> innermost) onto `cur-parent`, shifting `bid` by `+ shift`.
   (def- rebuild-pnode-chain ((chain (list any)) (cur-parent any) (shift i64)
                              (memo (map i64 (list (pair any any))))) -> (pair any (map i64 (list (pair any any))))
-    (if (null chain)
-      (cons cur-parent memo)
-      (let* ((nd (car chain))
-             (sig (nth 4 nd))
+    (if (null chain) (cons cur-parent memo) (let* ((nd (car chain)) (sig (nth 4 nd))
              (nnd (make-pnode-aids-ex (fx+ (nth 0 nd) shift) (nth 1 nd) cur-parent (nth 6 nd)))
              (old-b (if (has memo sig) (get memo sig) nil)))
         (rebuild-pnode-chain (cdr chain) nnd shift (put memo sig (cons (cons nd nnd) old-b))))))
-
   ;; Shifts every `bid` along `pnode`'s parent chain by `+ shift` AND re-parents root onto `base-pn` in O(1) stack!
   (def- remap-pnode ((node any) (shift i64) (base-pn any) (memo (map i64 (list (pair any any)))))
     -> (pair any (map i64 (list (pair any any))))
-    (cond
-      ((null node) (cons base-pn memo))
-      ((and (fx= shift 0) (null base-pn)) (cons node memo))
-      (t
-       (let* ((cr (collect-pnode-anc node memo nil))
-              (start-p (if (null (car cr)) base-pn (car cr))))
+    (cond ((null node) (cons base-pn memo)) ((and (fx= shift 0) (null base-pn)) (cons node memo)) (t
+       (let* ((cr (collect-pnode-anc node memo nil)) (start-p (if (null (car cr)) base-pn (car cr))))
          (rebuild-pnode-chain (cdr cr) start-p shift memo)))))
-
   ;; Shifts every `pnode` in bucket `nodes` by `+ shift` and re-parents onto `base-pn`.
   (def- remap-bucket-loop ((nodes (list any)) (shift i64) (base-pn any)
                            (memo (map i64 (list (pair any any)))) (acc (list any)))
     -> (pair (list any) (map i64 (list (pair any any))))
-    (if (null nodes)
-      (cons (reverse acc) memo)
-      (let ((r (remap-pnode (car nodes) shift base-pn memo)))
+    (if (null nodes) (cons (reverse acc) memo) (let ((r (remap-pnode (car nodes) shift base-pn memo)))
         (remap-bucket-loop (cdr nodes) shift base-pn (cdr r) (cons (car r) acc)))))
-
   ;; Shifts all branch IDs in branch-indexed `vtag` by `+ shift` AND grafts onto caller `base-pn`.
   (def remap-vtag ((vtag any) (shift i64) (base-pn any) (memo (map i64 (list (pair any any)))))
     -> (pair any (map i64 (list (pair any any))))
-    (cond
-      ((null vtag) (cons (if (null base-pn) nil (mk-vtag base-pn)) memo))
+    (cond ((null vtag) (cons (if (null base-pn) nil (mk-vtag base-pn)) memo))
       ((and (fx= shift 0) (null base-pn)) (cons vtag memo))
-      (t
-       (map-fold (lambda ((st (pair (map i64 (list any)) (map i64 (list (pair any any)))))
+      (t (map-fold (lambda ((st (pair (map i64 (list any)) (map i64 (list (pair any any)))))
                           (bid i64) (nds (list any)))
                    -> (pair (map i64 (list any)) (map i64 (list (pair any any))))
                    (let ((rr (remap-bucket-loop nds shift base-pn (cdr st) nil)))
@@ -520,61 +304,31 @@
 
   ;; ---- Kill-set algebra (`kills`: `nil` or `(map i64 any)` mapping `bid >= 0` -> `(list aids parent-pn)` and
   ;; `-1` -> `(list non-lex-pnode)`). Solves nested partial-write survival (H1) and O(D+K) nested closes (M1)! ----
-
   ;; True when `pnode` `kp` already appears in non-lexical kill list `xs`.
   (def- pnode-mem-p ((kp any) (xs (list any))) -> bool
     (cond ((null xs) nil) ((pnode-eq-p kp (car xs)) t) (t (pnode-mem-p kp (cdr xs)))))
-
   ;; Appends non-lexical `pnode`s from `src` onto `dst` without duplicates.
-  (def- pnode-list-union ((src (list any)) (dst (list any))) -> (list any)
-    (cond
-      ((null src) dst)
+  (def- pnode-list-union ((src (list any)) (dst (list any))) -> (list any) (cond ((null src) dst)
       ((pnode-mem-p (car src) dst) (pnode-list-union (cdr src) dst))
       (t (pnode-list-union (cdr src) (cons (car src) dst)))))
-
   ;; Adds one kill `pnode` `kp` to kill-map `km` (`nil` = empty map).
-  (def- kills-add-pn ((km any) (kp any)) -> any
-    (if (null kp)
-      km
-      (let ((m (if (null km) (make-map) km)))
-        (if (nth 6 kp)
-          (let ((bid (nth 0 kp))
-                (aids (nth 1 kp))
-                (ppn (nth 2 kp)))
-            (if (has m bid)
-              (let ((old (get m bid)))
-                (put m bid (list (aids-union (nth 0 old) aids) (nth 1 old))))
+  (def- kills-add-pn ((km any) (kp any)) -> any (if (null kp) km (let ((m (if (null km) (make-map) km)))
+        (if (nth 6 kp) (let ((bid (nth 0 kp)) (aids (nth 1 kp)) (ppn (nth 2 kp))) (if (has m bid)
+              (let ((old (get m bid))) (put m bid (list (aids-union (nth 0 old) aids) (nth 1 old))))
               (put m bid (list aids ppn))))
-          (let ((prev (if (has m -1) (get m -1) nil)))
-            (if (pnode-mem-p kp prev) m (put m -1 (cons kp prev))))))))
-
+          (let ((prev (if (has m -1) (get m -1) nil))) (if (pnode-mem-p kp prev) m (put m -1 (cons kp prev))))))))
   ;; Small-to-Large union of two kill-maps `a` and `b` (`nil` = empty).
-  (def kills-union ((a any) (b any)) -> any
-    (cond
-      ((null a) b)
-      ((null b) a)
-      ((eq a b) a)
-      (t
-       (let ((sm (if (fx<= (map-len a) (map-len b)) a b))
-             (lg (if (fx<= (map-len a) (map-len b)) b a)))
-         (map-fold
-           (lambda ((acc (map i64 any)) (k i64) (v any)) -> (map i64 any)
-             (cond
-               ((not (has acc k)) (put acc k v))
+  (def kills-union ((a any) (b any)) -> any (cond ((null a) b) ((null b) a) ((eq a b) a) (t
+       (let ((sm (if (fx<= (map-len a) (map-len b)) a b)) (lg (if (fx<= (map-len a) (map-len b)) b a))) (map-fold
+           (lambda ((acc (map i64 any)) (k i64) (v any)) -> (map i64 any) (cond ((not (has acc k)) (put acc k v))
                ((fx< k 0) (put acc k (pnode-list-union v (get acc k))))
-               (t
-                (let ((ov (get acc k)))
-                  (put acc k (list (aids-union (nth 0 ov) (nth 0 v)) (nth 1 ov)))))))
+               (t (let ((ov (get acc k))) (put acc k (list (aids-union (nth 0 ov) (nth 0 v)) (nth 1 ov)))))))
            lg
            sm)))))
-
   ;; True when ANY non-lexical kill `pnode` in `kps` is completely implied by `bmap`.
-  (def- any-pnode-exact-p ((bmap (map i64 (list any))) (kps (list any))) -> bool
-    (cond
-      ((null kps) nil)
+  (def- any-pnode-exact-p ((bmap (map i64 (list any))) (kps (list any))) -> bool (cond ((null kps) nil)
       ((pnode-exact-p bmap (car kps)) t)
       (t (any-pnode-exact-p bmap (cdr kps)))))
-
   ;; Finds the first closed `bid` in kill-map `km` whose killed arm count (>= 2!) exhausts `(nth 0 (get cbids bid))`.
   (def- find-exhausted-cbid ((km (map i64 any)) (cbids (map i64 (list any)))) -> (pair i64 any)
     (map-fold (lambda ((found (pair i64 any)) (bid i64) (kv any)) -> (pair i64 any)
@@ -583,80 +337,44 @@
                   (let ((cb (get cbids bid)))
                     (if (fx>= (aids-pos-len (nth 0 kv)) (nth 0 cb)) (cons bid (nth 1 cb)) found))))
               (cons -1 nil) km))
-
-  ;; Tail-recursively propagates exhausted closed `#if/#else` kills upward to parent predicates; returns `(sat-p . km)`.
+  ;; Tail-recursively propagates exhausted closed `#if/#else` kills upward to parent predicates.
   (def- kills-close-sat ((km any) (cbids any)) -> (pair bool any)
-    (if (or (null km) (null cbids) (fx= (map-len cbids) 0))
-      (cons t km)
-      (let ((ex (find-exhausted-cbid km cbids)))
-        (cond
-          ((fx< (car ex) 0) (cons t km))
-          ((null (cdr ex)) (cons nil km))
-          (t
-           (let* ((km1 (del km (car ex)))
+    (if (or (null km) (null cbids) (fx= (map-len cbids) 0)) (cons t km) (let ((ex (find-exhausted-cbid km cbids)))
+        (cond ((fx< (car ex) 0) (cons t km)) ((null (cdr ex)) (cons nil km)) (t (let* ((km1 (del km (car ex)))
                   (km2 (kills-add-pn (if (fx= (map-len km1) 0) nil km1) (cdr ex))))
              (kills-close-sat km2 cbids)))))))
-
   ;; Finds the highest `fork-bid` (`arm-preds` non-null in `cbids`) referenced in map `m`, seeded with `best`.
-  (def- max-fork-bid-map ((m any) (cbids (map i64 (list any))) (best i64)) -> i64
-    (if (null m)
-      best
+  (def- max-fork-bid-map ((m any) (cbids (map i64 (list any))) (best i64)) -> i64 (if (null m) best
       (map-fold (lambda ((cur i64) (bid i64) (_v any)) -> i64
                   (if (and (fx> bid cur) (fx>= bid 0) (has cbids bid) (pairp (nth 2 (get cbids bid)))) bid cur))
                 best m)))
-
-  ;; True when `(bmap, km1)` has at least one compatible unkilled allowed arm of computed-include `fork-bid` `fb`
-  ;; (Sol R50 M1: carries exact positive + negative arm predicates of open & closed computed includes into kill checks!).
+  ;; True when `(bmap, km1)` has at least one compatible unkilled allowed arm of computed-include `fork-bid` `fb`.
   (def- fork-arms-sat-p ((arms (list (pair i64 (pair (map i64 (list any)) any)))) (k-aids any) (b-aids any)
                          (bm-wo (map i64 (list any))) (km-wo any) (cbids (map i64 (list any)))) -> bool
-    (if (null arms)
-      nil
-      (let* ((ap (car arms))
-             (aid (car ap))
-             (akp (cdr ap)))
+    (if (null arms) nil (let* ((ap (car arms)) (aid (car ap)) (akp (cdr ap)))
         (if (or (and (not (null k-aids)) (aids-has-p k-aids aid))
                 (and (not (null b-aids)) (not (aids-has-p b-aids aid))))
           (fork-arms-sat-p (cdr arms) k-aids b-aids bm-wo km-wo cbids)
-          (let ((abm (car akp))
-                (akm (cdr akp)))
-            (if (and (bmap-overlap-p bm-wo abm)
+          (let ((abm (car akp)) (akm (cdr akp))) (if (and (bmap-overlap-p bm-wo abm)
                      (kills-compat-bmap-p (bmap-merge-s2l bm-wo abm) (kills-union km-wo akm) cbids))
               t
               (fork-arms-sat-p (cdr arms) k-aids b-aids bm-wo km-wo cbids)))))))
-
   ;; Basic `bmap` vs `km1` non-contradiction check (after `kills-close-sat`).
-  (def- bmap-kills-no-hit-p ((bmap (map i64 (list any))) (km1 any)) -> bool
-    (cond
+  (def- bmap-kills-no-hit-p ((bmap (map i64 (list any))) (km1 any)) -> bool (cond
       ((or (null km1) (fx= (map-len bmap) 0)) t)
       ((and (has km1 -1) (any-pnode-exact-p bmap (get km1 -1))) nil)
-      ((fx<= (map-len bmap) (map-len km1))
-       (map-fold (lambda ((ok bool) (bid i64) (baids (list any))) -> bool
-                   (and ok (or (not (has km1 bid))
-                               (not (aids-subset-p baids (nth 0 (get km1 bid)))))))
+      ((fx<= (map-len bmap) (map-len km1)) (map-fold (lambda ((ok bool) (bid i64) (baids (list any))) -> bool
+                   (and ok (or (not (has km1 bid)) (not (aids-subset-p baids (nth 0 (get km1 bid)))))))
                  t bmap))
-      (t
-       (map-fold (lambda ((ok bool) (bid i64) (kv any)) -> bool
-                   (and ok (or (fx< bid 0) (not (has bmap bid))
+      (t (map-fold (lambda ((ok bool) (bid i64) (kv any)) -> bool (and ok (or (fx< bid 0) (not (has bmap bid))
                                (not (aids-subset-p (get bmap bid) (nth 0 kv))))))
                  t km1))))
-
-  ;; True when `bmap` does NOT satisfy any kill in kill-map `km` (honoring closed `#if/#else` domain exhaustion AND
-  ;; computed-include `fork-bid` arm predicates in `cbids`, with O(1) `(has cbids -1)` guard when no forks exist!).
+  ;; True when `bmap` does NOT satisfy any kill in kill-map `km`.
   (def kills-compat-bmap-p ((bmap (map i64 (list any))) (km any) (cbids any)) -> bool
-    (let ((has-fb (and (not (null cbids)) (has cbids -1))))
-      (if (and (null km) (not has-fb))
-        t
-        (let ((cr (if (null km) (cons t nil) (kills-close-sat km cbids))))
-          (if (not (car cr))
-            nil
-            (let ((km1 (cdr cr)))
-              (cond
-                ((not (bmap-kills-no-hit-p bmap km1)) nil)
-                ((not has-fb) t)
-                (t
-                 (let ((fb (max-fork-bid-map bmap cbids (max-fork-bid-map km1 cbids -1))))
-                   (if (fx< fb 0)
-                     t
+    (let ((has-fb (and (not (null cbids)) (has cbids -1)))) (if (and (null km) (not has-fb)) t
+        (let ((cr (if (null km) (cons t nil) (kills-close-sat km cbids)))) (if (not (car cr)) nil
+            (let ((km1 (cdr cr))) (cond ((not (bmap-kills-no-hit-p bmap km1)) nil) ((not has-fb) t) (t
+                 (let ((fb (max-fork-bid-map bmap cbids (max-fork-bid-map km1 cbids -1)))) (if (fx< fb 0) t
                      (let* ((k-aids (if (and (not (null km1)) (has km1 fb)) (nth 0 (get km1 fb)) nil))
                             (b-aids (if (has bmap fb) (get bmap fb) nil))
                             (bm-wo (if (has bmap fb) (del bmap fb) bmap))
@@ -664,427 +382,243 @@
                                      (let ((m (del km1 fb))) (if (fx= (map-len m) 0) nil m))
                                      km1)))
                        (fork-arms-sat-p (nth 2 (get cbids fb)) k-aids b-aids bm-wo km-wo cbids))))))))))))
-
-  ;; Shifts all `bid` keys in positive `bmap` by `+ shift` and binds `base-pn` (if non-null) for cached `arm-preds` replay.
+  ;; Shifts all `bid` keys in positive `bmap` by `+ shift` and binds `base-pn`.
   (def- remap-bmap ((bm (map i64 (list any))) (shift i64) (base-pn any)) -> (map i64 (list any))
-    (let* ((b0 (if (null base-pn) (make-map) (nth 5 base-pn)))
-           (b1 (if (fx= (map-len bm) 0)
-                 b0
+    (let* ((b0 (if (null base-pn) (make-map) (nth 5 base-pn))) (b1 (if (fx= (map-len bm) 0) b0
                  (map-fold (lambda ((acc (map i64 (list any))) (k i64) (v (list any))) -> (map i64 (list any))
                              (put acc (fx+ k shift) v))
                            b0 bm))))
       b1))
-
   ;; Remaps `arm-preds` list `((aid . (bmap . kills)) ...)` by `+ shift` and `base-pn`.
   (def- remap-arm-preds ((aps (list (pair i64 (pair (map i64 (list any)) any)))) (shift i64) (base-pn any)
                          (memo (map i64 (list (pair any any)))) (acc (list (pair i64 (pair (map i64 (list any)) any)))))
     -> (pair (list (pair i64 (pair (map i64 (list any)) any))) (map i64 (list (pair any any))))
-    (if (null aps)
-      (cons (reverse acc) memo)
-      (let* ((ap (car aps))
-             (akp (cdr ap))
+    (if (null aps) (cons (reverse acc) memo) (let* ((ap (car aps)) (akp (cdr ap))
              (nbm (remap-bmap (car akp) shift base-pn))
              (kr (remap-kills (cdr akp) shift base-pn memo)))
         (remap-arm-preds (cdr aps) shift base-pn (cdr kr) (cons (cons (car ap) (cons nbm (car kr))) acc)))))
-
   ;; Remaps closed-branch map `cbids` (`bid -> (list univ ppn arm-preds)`, `-1` sentinel) by `+ shift` onto `base-pn`.
   (def remap-cbids ((cbids (map i64 (list any))) (shift i64) (base-pn any)
                     (memo (map i64 (list (pair any any))))) -> (pair (map i64 (list any)) (map i64 (list (pair any any))))
-    (if (or (fx= (map-len cbids) 0) (and (fx= shift 0) (null base-pn)))
-      (cons cbids memo)
-      (map-fold (lambda ((st (pair (map i64 (list any)) (map i64 (list (pair any any)))))
-                         (bid i64) (cv (list any)))
+    (if (or (fx= (map-len cbids) 0) (and (fx= shift 0) (null base-pn))) (cons cbids memo)
+      (map-fold (lambda ((st (pair (map i64 (list any)) (map i64 (list (pair any any))))) (bid i64) (cv (list any)))
                   -> (pair (map i64 (list any)) (map i64 (list (pair any any))))
-                  (if (fx< bid 0)
-                    (cons (put (car st) -1 cv) (cdr st))
+                  (if (fx< bid 0) (cons (put (car st) -1 cv) (cdr st))
                     (let* ((pr (remap-pnode (nth 1 cv) shift base-pn (cdr st)))
                            (ar (if (null (nth 2 cv)) (cons nil (cdr pr))
                                  (remap-arm-preds (nth 2 cv) shift base-pn (cdr pr) nil))))
                       (cons (put (car st) (fx+ bid shift) (list (nth 0 cv) (car pr) (car ar))) (cdr ar)))))
                 (cons (make-map) memo) cbids)))
-
   ;; Small-to-large merge of two closed-branch maps `a` and `b`.
-  (def merge-cbids ((a (map i64 (list any))) (b (map i64 (list any)))) -> (map i64 (list any))
-    (cond
+  (def merge-cbids ((a (map i64 (list any))) (b (map i64 (list any)))) -> (map i64 (list any)) (cond
       ((fx= (map-len a) 0) b)
       ((fx= (map-len b) 0) a)
       ((fx<= (map-len a) (map-len b))
        (map-fold (lambda ((acc (map i64 (list any))) (k i64) (v (list any))) -> (map i64 (list any))
                    (put acc k v)) b a))
-      (t
-       (map-fold (lambda ((acc (map i64 (list any))) (k i64) (v (list any))) -> (map i64 (list any))
+      (t (map-fold (lambda ((acc (map i64 (list any))) (k i64) (v (list any))) -> (map i64 (list any))
                    (put acc k v)) a b))))
-
   ;; Collects closed `bid`s referenced inside `arm-preds` of a kept `fork-bid` into `dst`.
   (def- keep-cbids-arm-preds ((aps (list (pair i64 (pair (map i64 (list any)) any))))
                               (cbids (map i64 (list any))) (dst (map i64 (list any)))) -> (map i64 (list any))
-    (if (null aps)
-      dst
-      (let* ((akp (cdr (car aps)))
+    (if (null aps) dst (let* ((akp (cdr (car aps)))
              (d1 (map-fold (lambda ((acc (map i64 (list any))) (bid i64) (_v any)) -> (map i64 (list any))
                              (keep-cbid-chain bid cbids acc))
                            dst (car akp)))
-             (d2 (if (null (cdr akp))
-                   d1
+             (d2 (if (null (cdr akp)) d1
                    (map-fold (lambda ((acc (map i64 (list any))) (bid i64) (_v any)) -> (map i64 (list any))
                                (keep-cbid-chain bid cbids acc))
                              d1 (cdr akp)))))
         (keep-cbids-arm-preds (cdr aps) cbids d2))))
-
   ;; Copies `bid` and any closed ancestor `bid`s along `ppn` (and `arm-preds`) from `cbids` into `dst`.
-  (def- keep-cbid-chain ((bid i64) (cbids (map i64 (list any))) (dst (map i64 (list any))))
-    -> (map i64 (list any))
-    (if (or (fx< bid 0) (has dst bid) (not (has cbids bid)))
-      dst
-      (let* ((cv (get cbids bid))
-             (d0 (put dst bid cv))
+  (def- keep-cbid-chain ((bid i64) (cbids (map i64 (list any))) (dst (map i64 (list any)))) -> (map i64 (list any))
+    (if (or (fx< bid 0) (has dst bid) (not (has cbids bid))) dst (let* ((cv (get cbids bid)) (d0 (put dst bid cv))
              (d1 (if (pairp (nth 2 cv)) (put (keep-cbids-arm-preds (nth 2 cv) cbids d0) -1 (list 1 nil nil)) d0))
              (ppn (nth 1 cv)))
         (if (null ppn) d1 (keep-cbid-chain (nth 0 ppn) cbids d1)))))
-
   ;; Collects closed `bid`s referenced by any `vtag` or `kills` map in variant list `vs` into `dst`.
   (def- keep-cbids-vs ((vs (list any)) (cbids (map i64 (list any))) (dst (map i64 (list any))))
     -> (map i64 (list any))
-    (if (null vs)
-      dst
-      (let* ((v (car vs))
-             (vt (var-vtag v))
-             (d0 (if (null vt)
-                   dst
+    (if (null vs) dst (let* ((v (car vs)) (vt (var-vtag v)) (d0 (if (null vt) dst
                    (map-fold (lambda ((acc (map i64 (list any))) (bid i64) (_nds any)) -> (map i64 (list any))
                                (keep-cbid-chain bid cbids acc))
                              dst vt)))
              (km (var-kills v))
-             (d1 (if (null km)
-                   d0
+             (d1 (if (null km) d0
                    (map-fold (lambda ((acc (map i64 (list any))) (bid i64) (_kv any)) -> (map i64 (list any))
                                (keep-cbid-chain bid cbids acc))
                              d0 km))))
         (keep-cbids-vs (cdr vs) cbids d1))))
-
-  ;; Prunes `cbids` before caching a header summary to ONLY closed `bid`s referenced by exported `vtag`/`kills` in `hm`
-  ;; (plus their ancestor chains and `arm-preds`), preventing exponential `2^D` dead-`cbids` growth across diamonds!
+  ;; Prunes `cbids` before caching a header summary to ONLY closed `bid`s referenced by exported `vtag`/`kills` in `hm` (plus their ancestor chains and `arm-preds`), preventing exponential `2^D` dead-`cbids` growth across diamonds!
   (def prune-cbids-for-hm ((hm (map str any)) (cbids (map i64 (list any)))) -> (map i64 (list any))
-    (if (or (fx= (map-len cbids) 0) (fx= (map-len hm) 0))
-      (make-map)
+    (if (or (fx= (map-len cbids) 0) (fx= (map-len hm) 0)) (make-map)
       (map-fold (lambda ((acc (map i64 (list any))) (_k str) (v any)) -> (map i64 (list any))
                   (if (pairp v) (keep-cbids-vs v cbids acc) acc))
                 (make-map) hm)))
-
-  ;; Simplifies a computed-include fork's `(kpred . pns)` against closed-branch map `cbids`: any top-level (or already
-  ;; implied-parent) closed `bid` killed on `S` converts to positive `pnode` `(bid, {0..univ-1}\S, ppn)` and drops from kills!
+  ;; Simplifies a computed-include fork's `(kpred . pns)` against closed-branch map `cbids` by complementing closed kills.
   (def kpred-simplify-closed ((kp (pair (map i64 (list any)) any)) (pns (list any)) (cbids any))
     -> (pair (pair (map i64 (list any)) any) (list any))
-    (let ((bm (car kp))
-          (km (cdr kp)))
-      (if (or (null km) (null cbids) (fx= (map-len cbids) 0))
-        (cons kp pns)
-        (let ((st (map-fold
-                    (lambda ((acc (list any)) (bid i64) (kv any)) -> (list any)
-                      (let ((nbm (nth 0 acc))
+    (let ((bm (car kp)) (km (cdr kp))) (if (or (null km) (null cbids) (fx= (map-len cbids) 0)) (cons kp pns)
+        (let ((st (map-fold (lambda ((acc (list any)) (bid i64) (kv any)) -> (list any) (let ((nbm (nth 0 acc))
                             (nkm (nth 1 acc))
                             (npns (nth 2 acc)))
-                        (if (or (fx< bid 0) (not (has cbids bid)))
-                          (list nbm (put nkm bid kv) npns)
-                          (let* ((cb (get cbids bid))
-                                 (univ (nth 0 cb))
-                                 (ppn (nth 1 cb)))
-                            (if (or (null ppn) (pnode-exact-p nbm ppn))
-                              (let* ((ka (nth 0 kv))
+                        (if (or (fx< bid 0) (not (has cbids bid))) (list nbm (put nkm bid kv) npns)
+                          (let* ((cb (get cbids bid)) (univ (nth 0 cb)) (ppn (nth 1 cb)))
+                            (if (or (null ppn) (pnode-exact-p nbm ppn)) (let* ((ka (nth 0 kv))
                                      (comp (aids-compl (nth 0 ka) (nth 1 ka) univ)))
-                                (if (aids-empty-p comp)
-                                  (list nbm (put nkm bid kv) npns)
+                                (if (aids-empty-p comp) (list nbm (put nkm bid kv) npns)
                                   (let ((pn (make-pnode-aids-ex bid comp ppn t)))
                                     (list (bmap-bind-pnode nbm pn) nkm (cons pn npns)))))
                               (list nbm (put nkm bid kv) npns))))))
                     (list bm (make-map) pns) km)))
           (cons (cons (nth 0 st) (if (fx= (map-len (nth 1 st)) 0) nil (nth 1 st))) (nth 2 st))))))
-
   ;; True when every `pnode` in `xs` appears in `ys`.
   (def- all-pnodes-in-p ((xs (list any)) (ys (list any))) -> bool
     (cond ((null xs) t) ((pnode-mem-p (car xs) ys) (all-pnodes-in-p (cdr xs) ys)) (t nil)))
-
   ;; Exact structural equality of two kill-maps `a` and `b` (`nil` = empty).
-  (def- kills-eq-p ((a any) (b any)) -> bool
-    (cond
-      ((eq a b) t)
-      ((or (null a) (null b)) nil)
+  (def- kills-eq-p ((a any) (b any)) -> bool (cond ((eq a b) t) ((or (null a) (null b)) nil)
       ((not (fx= (map-len a) (map-len b))) nil)
-      (t
-       (map-fold (lambda ((ok bool) (k i64) (va any)) -> bool
-                   (and ok (has b k)
-                        (if (fx< k 0)
+      (t (map-fold (lambda ((ok bool) (k i64) (va any)) -> bool (and ok (has b k) (if (fx< k 0)
                           (let ((vb (get b k))) (and (fx= (len va) (len vb)) (all-pnodes-in-p va vb)))
                           (aids-eq-p (nth 0 va) (nth 0 (get b k))))))
                  t a))))
-
   ;; Tail-recursive intersection of two non-lexical `pnode` lists `src` and `dst`.
-  (def- pnode-list-inter ((src (list any)) (dst (list any)) (acc (list any))) -> (list any)
-    (cond
+  (def- pnode-list-inter ((src (list any)) (dst (list any)) (acc (list any))) -> (list any) (cond
       ((null src) (reverse acc))
       ((pnode-mem-p (car src) dst) (pnode-list-inter (cdr src) dst (cons (car src) acc)))
       (t (pnode-list-inter (cdr src) dst acc))))
-
   ;; Exact intersection of two kill-maps `a` and `b` (`nil` = empty), used when compacting >8 identical-body disjuncts.
-  (def- kills-inter ((a any) (b any)) -> any
-    (cond
-      ((or (null a) (null b)) nil)
-      ((eq a b) a)
-      (t
-       (let* ((sm (if (fx<= (map-len a) (map-len b)) a b))
-              (lg (if (fx<= (map-len a) (map-len b)) b a))
-              (res
-                (map-fold
-                  (lambda ((acc (map i64 any)) (k i64) (v any)) -> (map i64 any)
-                    (cond
-                      ((not (has lg k)) acc)
-                      ((fx< k 0)
-                       (let ((cm (pnode-list-inter v (get lg k) nil)))
-                         (if (null cm) acc (put acc k cm))))
-                      (t
-                       (let ((ia (aids-inter (nth 0 v) (nth 0 (get lg k)))))
+  (def- kills-inter ((a any) (b any)) -> any (cond ((or (null a) (null b)) nil) ((eq a b) a) (t
+       (let* ((sm (if (fx<= (map-len a) (map-len b)) a b)) (lg (if (fx<= (map-len a) (map-len b)) b a)) (res (map-fold
+                  (lambda ((acc (map i64 any)) (k i64) (v any)) -> (map i64 any) (cond ((not (has lg k)) acc)
+                      ((fx< k 0) (let ((cm (pnode-list-inter v (get lg k) nil))) (if (null cm) acc (put acc k cm))))
+                      (t (let ((ia (aids-inter (nth 0 v) (nth 0 (get lg k)))))
                          (if (aids-empty-p ia) acc (put acc k (list ia (nth 1 v))))))))
                   (make-map)
                   sm)))
          (if (fx= (map-len res) 0) nil res)))))
-
   ;; Shifts all branch IDs in kill-map `km` by `+ shift` and grafts onto `base-pn`.
   (def- remap-kills ((km any) (shift i64) (base-pn any) (memo (map i64 (list (pair any any)))))
     -> (pair any (map i64 (list (pair any any))))
-    (if (or (null km) (and (fx= shift 0) (null base-pn)))
-      (cons km memo)
+    (if (or (null km) (and (fx= shift 0) (null base-pn))) (cons km memo)
       (map-fold (lambda ((st (pair (map i64 any) (map i64 (list (pair any any))))) (k i64) (v any))
                   -> (pair (map i64 any) (map i64 (list (pair any any))))
-                  (if (fx< k 0)
-                    (let ((rr (remap-bucket-loop v shift base-pn (cdr st) nil)))
+                  (if (fx< k 0) (let ((rr (remap-bucket-loop v shift base-pn (cdr st) nil)))
                       (cons (put (car st) -1 (car rr)) (cdr rr)))
                     (let ((pr (remap-pnode (nth 1 v) shift base-pn (cdr st))))
                       (cons (put (car st) (fx+ k shift) (list (nth 0 v) (car pr))) (cdr pr)))))
                 (cons (make-map) memo) km)))
 
   ;; ---- Composite predicate `kpred = (cons bmap kills)` for token paths, `##` pasting, and callable rescans ----
-
   ;; Constructs a `kpred = (cons bmap kills)` pair.
-  (def kpred-mk ((bmap (map i64 (list any))) (kills any)) -> (pair (map i64 (list any)) any)
-    (cons bmap kills))
-
-  ;; Returns positive `bmap` of `kpred`.
-  (def kpred-vtag ((kp (pair (map i64 (list any)) any))) -> (map i64 (list any)) (car kp))
-
-  ;; Returns kill-map `kills` of `kpred`.
-  (def kpred-kills ((kp (pair (map i64 (list any)) any))) -> any (cdr kp))
-
-  ;; True when `kpred` carries neither positive bindings nor kills.
-  (def kpred-empty-p ((kp (pair (map i64 (list any)) any))) -> bool
-    (and (fx= (map-len (car kp)) 0) (null (cdr kp))))
-
+  (def kpred-mk ((bmap (map i64 (list any))) (kills any)) -> (pair (map i64 (list any)) any) (cons bmap kills))
   ;; Extracts positive `vmap` from a `(11)/(12)` marker tag (`nil`, raw `vmap`, or `(cons vmap kills)`).
-  (def tag-vmap ((tag any)) -> any
-    (cond ((null tag) nil) ((pairp tag) (car tag)) (t tag)))
-
+  (def tag-vmap ((tag any)) -> any (cond ((null tag) nil) ((pairp tag) (car tag)) (t tag)))
   ;; Extracts kill-map `kills` from a `(11)/(12)` marker tag (`nil` when none).
-  (def tag-kills ((tag any)) -> any
-    (if (pairp tag) (cdr tag) nil))
-
+  (def tag-kills ((tag any)) -> any (if (pairp tag) (cdr tag) nil))
   ;; Encodes a `kpred` `(bmap . kills)` into a `(11)/(12)` marker tag (`nil` when unconstrained).
-  (def kpred-to-tag ((kp (pair (map i64 (list any)) any))) -> any
-    (let ((vt (bmap-to-vtag (car kp)))
-          (km (cdr kp)))
-      (cond
-        ((and (null vt) (null km)) nil)
-        ((null km) vt)
-        (t (cons vt km)))))
-
+  (def kpred-to-tag ((kp (pair (map i64 (list any)) any))) -> any (let ((vt (bmap-to-vtag (car kp))) (km (cdr kp)))
+      (cond ((and (null vt) (null km)) nil) ((null km) vt) (t (cons vt km)))))
   ;; True when `kpred` `(bmap . kills)` is compatible with `(node, v-kills)` under closed-branch map `cbids`.
   (def kpred-compat-p ((kp (pair (map i64 (list any)) any)) (node any) (vk any) (cbids any)) -> bool
-    (let ((bm (car kp))
-          (sk (cdr kp)))
-      (if (not (pnode-compat-p bm node))
-        nil
-        (let ((nbm (bmap-bind-pnode bm node))
+    (let ((bm (car kp)) (sk (cdr kp))) (if (not (pnode-compat-p bm node)) nil (let ((nbm (bmap-bind-pnode bm node))
               (nk (kills-union sk vk)))
           (kills-compat-bmap-p nbm nk cbids)))))
-
   ;; Conjoins `kpred` with `(node, v-kills)` under `cbids`, returning `(cons ok-p new-kpred)`.
   (def kpred-bind-pnode ((kp (pair (map i64 (list any)) any)) (node any) (vk any) (cbids any))
     -> (pair bool (pair (map i64 (list any)) any))
-    (let ((bm (car kp))
-          (sk (cdr kp)))
-      (if (not (pnode-compat-p bm node))
-        (cons nil kp)
-        (let ((nbm (bmap-bind-pnode bm node))
-              (nk (kills-union sk vk)))
+    (let ((bm (car kp)) (sk (cdr kp))) (if (not (pnode-compat-p bm node)) (cons nil kp)
+        (let ((nbm (bmap-bind-pnode bm node)) (nk (kills-union sk vk)))
           (if (kills-compat-bmap-p nbm nk cbids) (cons t (cons nbm nk)) (cons nil kp))))))
-
   ;; True when any disjunct `pnode` in `nodes` is compatible with `(kp, vk, cbids)`.
   (def- any-node-kpred-compat-p ((kp (pair (map i64 (list any)) any)) (nodes (list any)) (vk any) (cbids any)) -> bool
-    (cond
-      ((null nodes) nil)
-      ((kpred-compat-p kp (car nodes) vk cbids) t)
+    (cond ((null nodes) nil) ((kpred-compat-p kp (car nodes) vk cbids) t)
       (t (any-node-kpred-compat-p kp (cdr nodes) vk cbids))))
-
   ;; Conjoins `kpred` with a `(11)/(12)` marker `tag` under `cbids`, returning `(ok . new-kp)`.
   (def kpred-conj-tag ((kp (pair (map i64 (list any)) any)) (tag any) (cbids any))
     -> (pair bool (pair (map i64 (list any)) any))
-    (if (null tag)
-      (cons t kp)
-      (let* ((vm (tag-vmap tag))
-             (vk (tag-kills tag))
-             (nk (kills-union (cdr kp) vk)))
-        (if (null vm)
-          (if (kills-compat-bmap-p (car kp) nk cbids) (cons t (cons (car kp) nk)) (cons nil kp))
-          (let ((nds (vtag-pnodes vm)))
-            (cond
-              ((and (pairp nds) (null (cdr nds)))
+    (if (null tag) (cons t kp) (let* ((vm (tag-vmap tag)) (vk (tag-kills tag)) (nk (kills-union (cdr kp) vk)))
+        (if (null vm) (if (kills-compat-bmap-p (car kp) nk cbids) (cons t (cons (car kp) nk)) (cons nil kp))
+          (let ((nds (vtag-pnodes vm))) (cond ((and (pairp nds) (null (cdr nds)))
                (kpred-bind-pnode kp (car nds) vk cbids))
-              ((any-node-kpred-compat-p kp nds vk cbids)
-               (cons t (cons (car kp) nk)))
+              ((any-node-kpred-compat-p kp nds vk cbids) (cons t (cons (car kp) nk)))
               (t (cons nil kp))))))))
-
   ;; True when variant `v` is compatible with active `kpred` `kp = (bmap . kills)` under `cbids`.
-  (def- var-compat-kpred-p ((v any) (kp (pair (map i64 (list any)) any)) (cbids any)) -> bool
-    (let ((vt (var-vtag v))
+  (def- var-compat-kpred-p ((v any) (kp (pair (map i64 (list any)) any)) (cbids any)) -> bool (let ((vt (var-vtag v))
           (vk (var-kills v)))
-      (if (null vt)
-        (kills-compat-bmap-p (car kp) (kills-union (cdr kp) vk) cbids)
+      (if (null vt) (kills-compat-bmap-p (car kp) (kills-union (cdr kp) vk) cbids)
         (any-node-kpred-compat-p kp (vtag-pnodes vt) vk cbids))))
-
   ;; Filters variant list `vs` to variants compatible with active `kpred` `kp` under `cbids` tail-recursively.
   (def filter-variants-kpred ((vs (list any)) (kp (pair (map i64 (list any)) any)) (cbids any) (acc (list any)))
     -> (list any)
-    (if (null vs)
-      (reverse acc)
-      (filter-variants-kpred (cdr vs) kp cbids
+    (if (null vs) (reverse acc) (filter-variants-kpred (cdr vs) kp cbids
                              (if (var-compat-kpred-p (car vs) kp cbids) (cons (car vs) acc) acc))))
-
-  ;; Conjoins two `kpred`s `a` and `b` under `cbids`, returning `(cons ok-p merged-kpred)` (used by conditional `##` paste!).
+  ;; Conjoins two `kpred`s `a` and `b` under `cbids`, returning `(cons ok-p merged-kpred)`.
   (def kpred-conj-two ((a (pair (map i64 (list any)) any)) (b (pair (map i64 (list any)) any)) (cbids any))
     -> (pair bool (pair (map i64 (list any)) any))
-    (let ((mr (amap-conj-two (car a) (car b))))
-      (if (not (car mr))
-        (cons nil a)
+    (let ((mr (amap-conj-two (car a) (car b)))) (if (not (car mr)) (cons nil a)
         (let ((nk (kills-union (cdr a) (cdr b))))
           (if (kills-compat-bmap-p (cdr mr) nk cbids) (cons t (cons (cdr mr) nk)) (cons nil a))))))
 
   ;; ---- PTX Carry Frontier (`st = (list carry ptx-st pend bmap srcs kills)`) with fail-closed overflow propagation ----
-
   ;; Exact equality of two branch-assumption maps `a` and `b`.
-  (def- bmap-eq-p ((a (map i64 (list any))) (b (map i64 (list any)))) -> bool
-    (cond
-      ((eq a b) t)
-      (t
-       (let ((la (map-len a)))
-         (cond
-           ((not (fx= la (map-len b))) nil)
-           ((fx= la 0) t)
-           (t (map-fold (lambda ((ok bool) (k i64) (v (list any))) -> bool
-                          (and ok (has b k) (aids-eq-p v (get b k))))
+  (def- bmap-eq-p ((a (map i64 (list any))) (b (map i64 (list any)))) -> bool (cond ((eq a b) t) (t
+       (let ((la (map-len a))) (cond ((not (fx= la (map-len b))) nil) ((fx= la 0) t)
+           (t (map-fold (lambda ((ok bool) (k i64) (v (list any))) -> bool (and ok (has b k) (aids-eq-p v (get b k))))
                         t a)))))))
-
   ;; Exact structural equality of two `kpred`s `(bmap . kills)`.
   (def kpred-eq-p ((a (pair (map i64 (list any)) any)) (b (pair (map i64 (list any)) any))) -> bool
     (and (bmap-eq-p (car a) (car b)) (kills-eq-p (cdr a) (cdr b))))
-
   ;; Records origin file `rel` with synthesized byte charge `syn-b` into origin map `srcs`.
-  (def- add-src-syn ((rel str) (syn-b i64) (srcs (map str i64))) -> (map str i64)
-    (if (fx= (len rel) 0)
-      srcs
-      (let ((old (if (has srcs rel) (get srcs rel) 0)))
-        (put srcs rel (fx+ old syn-b)))))
-
-  ;; Merges origin-charge maps `a` and `b` using small-to-large `map-fold` (taking `max` per origin across parallel paths).
-  (def- merge-srcs-max ((a (map str i64)) (b (map str i64))) -> (map str i64)
-    (let ((la (map-len a))
-          (lb (map-len b)))
-      (cond
-        ((fx= la 0) b)
-        ((fx= lb 0) a)
-        ((fx<= la lb)
+  (def- add-src-syn ((rel str) (syn-b i64) (srcs (map str i64))) -> (map str i64) (if (fx= (len rel) 0) srcs
+      (let ((old (if (has srcs rel) (get srcs rel) 0))) (put srcs rel (fx+ old syn-b)))))
+  ;; Merges origin-charge maps `a` and `b` using small-to-large `map-fold`.
+  (def- merge-srcs-max ((a (map str i64)) (b (map str i64))) -> (map str i64) (let ((la (map-len a)) (lb (map-len b)))
+      (cond ((fx= la 0) b) ((fx= lb 0) a) ((fx<= la lb)
          (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
-                     (let ((o (if (has acc k) (get acc k) -1)))
-                       (if (fx> v o) (put acc k v) acc)))
+                     (let ((o (if (has acc k) (get acc k) -1))) (if (fx> v o) (put acc k v) acc)))
                    b a))
-        (t
-         (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
-                     (let ((o (if (has acc k) (get acc k) -1)))
-                       (if (fx> v o) (put acc k v) acc)))
+        (t (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
+                     (let ((o (if (has acc k) (get acc k) -1))) (if (fx> v o) (put acc k v) acc)))
                    a b)))))
-
   ;; Accumulates origin-charge map `srcs` into TU contributor map `contrib`.
   (def- put-srcs-contrib ((srcs (map str i64)) (contrib (map str i64))) -> (map str i64)
     (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
-                (let ((old (if (has acc k) (get acc k) 0)))
-                  (put acc k (fx+ old v))))
+                (let ((old (if (has acc k) (get acc k) 0))) (put acc k (fx+ old v))))
               contrib srcs))
-
   ;; Merges two TU contributor maps taking `max` per origin file across distinct translation units.
-  (def merge-contrib-max ((a (map str i64)) (b (map str i64))) -> (map str i64)
-    (merge-srcs-max a b))
-
+  (def merge-contrib-max ((a (map str i64)) (b (map str i64))) -> (map str i64) (merge-srcs-max a b))
   ;; Clean initial PTX frontier state: `[(carry="" ptx-st=0 pend=0 bmap={} srcs={} kills=nil)]`.
-  (def clean-frontier () -> (list (list any))
-    (list (list "" 0 0 (make-map) (make-map) nil)))
-
+  (def clean-frontier () -> (list (list any)) (list (list "" 0 0 (make-map) (make-map) nil)))
   ;; True when `fs` is the exact default clean frontier `[("" 0 0 {} {} nil)]`.
-  (def frontier-clean-p ((fs (list (list any)))) -> bool
-    (and (not (null fs)) (null (cdr fs))
-         (let ((st (car fs)))
+  (def frontier-clean-p ((fs (list (list any)))) -> bool (and (not (null fs)) (null (cdr fs)) (let ((st (car fs)))
            (and (equal (nth 0 st) "") (fx= (nth 1 st) 0) (fx= (nth 2 st) 0)
                 (fx= (map-len (nth 3 st)) 0) (fx= (map-len (nth 4 st)) 0) (null (nth 5 st))))))
-
   ;; True when frontier `fs` carries the fail-closed overflow sentinel (`ptx-st < 0`, never silently reset to clean!).
-  (def frontier-overflow-p ((fs (list (list any)))) -> bool
-    (and (not (null fs)) (fx< (nth 1 (car fs)) 0)))
-
-  ;; Exact single-bid union of `bmap`s `a` and `b`: returns `(cons kind merged-bmap)` where `kind = 0` (no match),
-  ;; `1` (identical `bmap`), or `2` (same key set differing in exactly 1 `bid`, unioning that `bid`'s `aids`!).
-  ;; Collapses multi-axis dispatch products (`10x6x5`, `4^4x2`, `3^5x2`) to 1 exact state without losing branch precision.
-  (def- bmap-merge-1diff ((a (map i64 (list any))) (b (map i64 (list any)))) -> (pair i64 (map i64 (list any)))
-    (cond
+  (def frontier-overflow-p ((fs (list (list any)))) -> bool (and (not (null fs)) (fx< (nth 1 (car fs)) 0)))
+  ;; Exact single-bid union of `bmap`s `a` and `b`: returns `(cons kind merged-bmap)` (`0`=no merge, `1`=equal, `2`=1-diff).
+  (def- bmap-merge-1diff ((a (map i64 (list any))) (b (map i64 (list any)))) -> (pair i64 (map i64 (list any))) (cond
       ((eq a b) (cons 1 a))
-      (t
-       (let ((la (map-len a)))
-         (cond
-           ((not (fx= la (map-len b))) (cons 0 a))
-           ((fx= la 0) (cons 1 a))
-           (t
-            (let ((st (map-fold
-                        (lambda ((acc (pair i64 i64)) (k i64) (va (list any))) -> (pair i64 i64)
-                          (let ((dc (car acc)))
-                            (cond
-                              ((fx> dc 1) acc)
-                              ((not (has b k)) (cons 2 -1))
+      (t (let ((la (map-len a))) (cond ((not (fx= la (map-len b))) (cons 0 a)) ((fx= la 0) (cons 1 a)) (t
+            (let ((st (map-fold (lambda ((acc (pair i64 i64)) (k i64) (va (list any))) -> (pair i64 i64)
+                          (let ((dc (car acc))) (cond ((fx> dc 1) acc) ((not (has b k)) (cons 2 -1))
                               ((aids-eq-p va (get b k)) acc)
                               ((fx= dc 0) (cons 1 k))
                               (t (cons 2 -1)))))
                         (cons 0 -1) a)))
-              (cond
-                ((fx= (car st) 0) (cons 1 a))
-                ((fx= (car st) 1)
-                 (let ((dk (cdr st)))
+              (cond ((fx= (car st) 0) (cons 1 a)) ((fx= (car st) 1) (let ((dk (cdr st)))
                    (cons 2 (put a dk (aids-union (get a dk) (get b dk))))))
                 (t (cons 0 a))))))))))
-
-  ;; Exact equality of two frontier contributor provenance maps `a` and `b` (Sol R50 M2: prevents 1-bid frontier
-  ;; union from attributing one branch's header bytes to an unrelated branch's PTX completion!).
-  (def- srcs-eq-p ((a (map str i64)) (b (map str i64))) -> bool
-    (cond
-      ((eq a b) t)
+  ;; Exact equality of two frontier contributor provenance maps `a` and `b`.
+  (def- srcs-eq-p ((a (map str i64)) (b (map str i64))) -> bool (cond ((eq a b) t)
       ((not (fx= (map-len a) (map-len b))) nil)
-      (t
-       (map-fold (lambda ((ok bool) (k str) (v i64)) -> bool (and ok (has b k) (fx= v (get b k)))) t a))))
-
-  ;; Merges `cst` into deduplicated frontier `fs` (`bmap-merge-1diff` on equal `(carry,st,pend,kills)` AND equal
-  ;; contributor provenance maps for widening!), returning `(list merged-kind merged-st rest-or-fs)`.
+      (t (map-fold (lambda ((ok bool) (k str) (v i64)) -> bool (and ok (has b k) (fx= v (get b k)))) t a))))
+  ;; Merges `cst` into deduplicated frontier `fs`.
   (def- frontier-insert-loop ((cst (list any)) (fs (list (list any))) (rev (list (list any)))) -> (list any)
-    (if (null fs)
-      (list 0 cst (reverse rev))
-      (let ((h (car fs)))
+    (if (null fs) (list 0 cst (reverse rev)) (let ((h (car fs)))
         (if (and (fx= (nth 1 cst) (nth 1 h)) (fx= (nth 2 cst) (nth 2 h))
                  (equal (nth 0 cst) (nth 0 h)) (kills-eq-p (nth 5 cst) (nth 5 h)))
-          (let ((bm (bmap-merge-1diff (nth 3 cst) (nth 3 h))))
-            (cond
-              ((fx= (car bm) 1)
+          (let ((bm (bmap-merge-1diff (nth 3 cst) (nth 3 h)))) (cond ((fx= (car bm) 1)
                (let ((nh (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (merge-srcs-max (nth 4 cst) (nth 4 h)) (nth 5 h))))
                  (list 1 nh (append (reverse (cons nh rev)) (cdr fs)))))
               ((and (fx= (car bm) 2) (srcs-eq-p (nth 4 cst) (nth 4 h)))
@@ -1092,74 +626,44 @@
                  (list 2 nh (append (reverse rev) (cdr fs)))))
               (t (frontier-insert-loop cst (cdr fs) (cons h rev)))))
           (frontier-insert-loop cst (cdr fs) (cons h rev))))))
-
-  ;; Adds already-canonicalized state `cst` to deduplicated frontier `fs` with order-independent hypercube cascade-merge;
-  ;; sticky fail-closed sentinel on `> 256` states!
-  (def- frontier-add-canon ((cst (list any)) (fs (list (list any)))) -> (list (list any))
-    (cond
+  ;; Adds already-canonicalized state `cst` to deduplicated frontier `fs` with order-independent hypercube cascade-merge; sticky fail-closed sentinel on `> 256` states!
+  (def- frontier-add-canon ((cst (list any)) (fs (list (list any)))) -> (list (list any)) (cond
       ((fx< (nth 1 cst) 0) (list (list "" -1 -1 (make-map) (nth 4 cst) nil)))
       ((and (not (null fs)) (fx< (nth 1 (car fs)) 0)) fs)
-      (t
-       (let ((ir (frontier-insert-loop cst fs nil)))
-         (cond
-           ((fx= (nth 0 ir) 1) (nth 2 ir))
+      (t (let ((ir (frontier-insert-loop cst fs nil))) (cond ((fx= (nth 0 ir) 1) (nth 2 ir))
            ((fx= (nth 0 ir) 2) (frontier-add-canon (nth 1 ir) (nth 2 ir)))
            ((fx>= (len fs) 256) (list (list "" -1 -1 (make-map) (nth 4 cst) nil)))
            (t (cons cst fs)))))))
-
   ;; Merges all states from `src` into `dst` (deduplicated; sticky fail-closed on overflow).
   (def frontier-merge ((src (list (list any))) (dst (list (list any)))) -> (list (list any))
     (if (null src) dst (frontier-merge (cdr src) (frontier-add-canon (car src) dst))))
-
   ;; Branches one frontier state `st` across compatible `pnode` disjuncts in `nodes` with kill-map `vk` under `cbids`.
   (def- filter-state-pnodes ((st (list any)) (nodes (list any)) (vk any) (cbids any) (acc (list (list any))))
     -> (list (list any))
-    (if (null nodes)
-      acc
-      (let* ((nd (car nodes))
-             (kr (kpred-bind-pnode (cons (nth 3 st) (nth 5 st)) nd vk cbids)))
-        (if (car kr)
-          (filter-state-pnodes st (cdr nodes) vk cbids
+    (if (null nodes) acc (let* ((nd (car nodes)) (kr (kpred-bind-pnode (cons (nth 3 st) (nth 5 st)) nd vk cbids)))
+        (if (car kr) (filter-state-pnodes st (cdr nodes) vk cbids
                                (frontier-add-canon (list (nth 0 st) (nth 1 st) (nth 2 st)
                                                          (car (cdr kr)) (nth 4 st) (cdr (cdr kr)))
                                                    acc))
           (filter-state-pnodes st (cdr nodes) vk cbids acc)))))
-
   ;; Filters frontier `fs` to states compatible with `(nodes, vk)` under `cbids`.
   (def- filter-frontier-loop ((fs (list (list any))) (has-vmap bool) (nodes (list any)) (vk any) (cbids any)
                               (acc (list (list any)))) -> (list (list any))
-    (if (null fs)
-      acc
-      (let ((st (car fs)))
-        (cond
-          ((fx< (nth 1 st) 0) (list st))
-          (has-vmap
+    (if (null fs) acc (let ((st (car fs))) (cond ((fx< (nth 1 st) 0) (list st)) (has-vmap
            (filter-frontier-loop (cdr fs) has-vmap nodes vk cbids (filter-state-pnodes st nodes vk cbids acc)))
-          (t
-           (let ((nk (kills-union (nth 5 st) vk)))
-             (if (kills-compat-bmap-p (nth 3 st) nk cbids)
+          (t (let ((nk (kills-union (nth 5 st) vk))) (if (kills-compat-bmap-p (nth 3 st) nk cbids)
                (filter-frontier-loop (cdr fs) nil nil vk cbids
                                      (frontier-add-canon (list (nth 0 st) (nth 1 st) (nth 2 st)
                                                                (nth 3 st) (nth 4 st) nk)
                                                          acc))
                (filter-frontier-loop (cdr fs) nil nil vk cbids acc))))))))
-
-  ;; Filters frontier `fs` by marker `tag` under `cbids`, preserving sticky overflow with O(1) fast paths when
-  ;; single-state `fs` is clean or already carries the exact `(bmap, kills)` of a single-`pnode` lexical `tag`!
-  (def filter-frontier-tag ((fs (list (list any))) (tag any) (cbids any)) -> (list (list any))
-    (cond
+  ;; Filters frontier `fs` by marker `tag` under `cbids`, preserving sticky overflow with O(1) fast paths when single-state `fs` is clean or already carries the exact `(bmap, kills)` of a single-`pnode` lexical `tag`!
+  (def filter-frontier-tag ((fs (list (list any))) (tag any) (cbids any)) -> (list (list any)) (cond
       ((or (null tag) (null fs)) fs)
       ((frontier-overflow-p fs) fs)
-      (t
-       (let ((vm (tag-vmap tag))
-             (vk (tag-kills tag)))
-         (cond
-           ((and (null (cdr fs)) (not (null vm)) (fx= (map-len vm) 1))
-            (let* ((st (car fs))
-                   (nds (vtag-pnodes vm)))
-              (if (and (pairp nds) (null (cdr nds)))
-                (let ((nd (car nds)))
-                  (cond
+      (t (let ((vm (tag-vmap tag)) (vk (tag-kills tag))) (cond
+           ((and (null (cdr fs)) (not (null vm)) (fx= (map-len vm) 1)) (let* ((st (car fs)) (nds (vtag-pnodes vm)))
+              (if (and (pairp nds) (null (cdr nds))) (let ((nd (car nds))) (cond
                     ((and (eq (nth 3 st) (nth 5 nd)) (kills-eq-p (nth 5 st) vk) (kills-compat-bmap-p (nth 3 st) vk cbids))
                      fs)
                     ((and (fx= (map-len (nth 3 st)) 0) (null (nth 5 st)))
@@ -1168,788 +672,446 @@
                        nil))
                     (t (filter-frontier-loop fs t nds vk cbids nil))))
                 (filter-frontier-loop fs t nds vk cbids nil))))
-           ((null vm)
-            (cond
-              ((null vk) fs)
+           ((null vm) (cond ((null vk) fs)
               ((and (null (cdr fs)) (fx= (map-len (nth 3 (car fs))) 0) (null (nth 5 (car fs))))
-               (if (kills-compat-bmap-p (nth 3 (car fs)) vk cbids)
-                 (let ((st (car fs)))
+               (if (kills-compat-bmap-p (nth 3 (car fs)) vk cbids) (let ((st (car fs)))
                    (list (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) vk)))
                  nil))
               (t (filter-frontier-loop fs nil nil vk cbids nil))))
            (t (filter-frontier-loop fs t (vtag-pnodes vm) vk cbids nil)))))))
-
   ;; Inner loop for `frontier-step-src`: preserves sticky overflow sentinel (NEVER resetting to clean!).
   (def- frontier-step-src-loop ((body str) (src-rel str) (syn-b i64) (fs (list (list any))) (has-ptx bool)
                                 (step-con (map str i64)) (acc (list (list any))) (feed-fn any) (norm-fn any))
     -> (list any)
-    (cond
-      ((null fs) (list has-ptx step-con acc))
-      ((fx< (nth 1 (car fs)) 0)
+    (cond ((null fs) (list has-ptx step-con acc)) ((fx< (nth 1 (car fs)) 0)
        (list t (merge-srcs-max (add-src-syn src-rel syn-b (nth 4 (car fs))) step-con) (list (car fs))))
-      ((fx= (nth 2 (car fs)) 3)
-       (let* ((st (car fs))
+      ((fx= (nth 2 (car fs)) 3) (let* ((st (car fs))
               (s1 (if (fx> (len src-rel) 0) (put (make-map) src-rel syn-b) (make-map)))
               (nsc (merge-srcs-max s1 step-con)))
          (frontier-step-src-loop body src-rel syn-b (cdr fs) t nsc (frontier-add-canon st acc) feed-fn norm-fn)))
-      (t
-       (let* ((st (car fs))
-              (nsrcs (add-src-syn src-rel syn-b (nth 4 st)))
+      (t (let* ((st (car fs)) (nsrcs (add-src-syn src-rel syn-b (nth 4 st)))
               (fr (feed-fn body nil (nth 0 st) (nth 1 st) (nth 2 st)))
               (found (nth 0 fr))
               (nptx (or has-ptx found))
               (nsc (if found (merge-srcs-max nsrcs step-con) step-con))
-              (nst (if found
-                     (list "" 0 3 (nth 3 st) (make-map) (nth 5 st))
+              (nst (if found (list "" 0 3 (nth 3 st) (make-map) (nth 5 st))
                      (list (norm-fn (nth 1 fr)) (nth 2 fr) (nth 3 fr) (nth 3 st) nsrcs (nth 5 st)))))
          (frontier-step-src-loop body src-rel syn-b (cdr fs) nptx nsc (frontier-add-canon nst acc) feed-fn norm-fn)))))
-
   ;; Advances every state in frontier `fs` by literal chunk `body` from origin file `src-rel` using `feed-fn`/`norm-fn`.
   (def frontier-step-src ((body str) (src-rel str) (syn-b i64) (fs (list (list any))) (has-ptx bool)
                           (contrib (map str i64)) (acc (list (list any))) (feed-fn any) (norm-fn any)) -> (list any)
     (let ((r (frontier-step-src-loop body src-rel syn-b fs has-ptx (make-map) acc feed-fn norm-fn)))
       (list (nth 0 r) (put-srcs-contrib (nth 1 r) contrib) (nth 2 r))))
-
   ;; Backwards-compatible wrapper for `frontier-step-src` without origin-file tracking.
   (def frontier-step ((body str) (fs (list (list any))) (has-ptx bool) (acc (list (list any)))
                       (feed-fn any) (norm-fn any)) -> (pair bool (list (list any)))
-    (let ((r (frontier-step-src body "" 0 fs has-ptx (make-map) acc feed-fn norm-fn)))
-      (cons (nth 0 r) (nth 2 r))))
+    (let ((r (frontier-step-src body "" 0 fs has-ptx (make-map) acc feed-fn norm-fn))) (cons (nth 0 r) (nth 2 r))))
 
   ;; ---- Macro variants with `(vtag, kills)` + O(N log N) kill-preserving S2L branch join ----
-
   ;; Constructs an explicit `'undef` variant `(list 'undef vtag kills klog)` (never bare atom so kills stay exact!).
   (def mk-undef-var ((vtag any) (kills any)) -> (list any)
     (list 'undef vtag kills (if (null kills) (cons t nil) nil)))
-
   ;; Constructs an explicit `'undef` variant with tracked persistent kill-log `klog`.
-  (def- mk-undef-var-log ((vtag any) (kills any) (klog any)) -> (list any)
-    (list 'undef vtag kills klog))
-
+  (def- mk-undef-var-log ((vtag any) (kills any) (klog any)) -> (list any) (list 'undef vtag kills klog))
   ;; True when variant `v` is an `'undef` variant (either bare `'undef` or `(list 'undef vtag kills ...)`).
-  (def var-undef-p ((v any)) -> bool
-    (or (eq v 'undef) (and (pairp v) (eq (car v) 'undef))))
-
+  (def var-undef-p ((v any)) -> bool (or (eq v 'undef) (and (pairp v) (eq (car v) 'undef))))
   ;; Returns positive `vtag` of variant `v` (defined tuple or `'undef` tuple).
-  (def var-vtag ((v any)) -> any
-    (cond
-      ((eq v 'undef) nil)
-      ((and (pairp v) (eq (car v) 'undef)) (nth 1 v))
+  (def var-vtag ((v any)) -> any (cond ((eq v 'undef) nil) ((and (pairp v) (eq (car v) 'undef)) (nth 1 v))
       (t (nth 7 v))))
-
   ;; Returns kill-map `kills` of variant `v` (`nil` if none).
-  (def var-kills ((v any)) -> any
-    (cond
-      ((eq v 'undef) nil)
-      ((and (pairp v) (eq (car v) 'undef)) (nth 2 v))
+  (def var-kills ((v any)) -> any (cond ((eq v 'undef) nil) ((and (pairp v) (eq (car v) 'undef)) (nth 2 v))
       ((and (pairp v) (pairp (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr v)))))))))) (nth 8 v))
       (t nil)))
-
   ;; Returns persistent kill-log `klog = (cons t ((stamp . kp) ...))` of variant `v` (`nil` when untracked).
-  (def- var-klog ((v any)) -> any
-    (cond
-      ((eq v 'undef) (cons t nil))
-      ((and (pairp v) (eq (car v) 'undef))
-       (cond
+  (def- var-klog ((v any)) -> any (cond ((eq v 'undef) (cons t nil)) ((and (pairp v) (eq (car v) 'undef)) (cond
          ((pairp (cdr (cdr (cdr v)))) (nth 3 v))
          ((null (nth 2 v)) (cons t nil))
          (t nil)))
       ((and (pairp v) (pairp (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr v))))))))))) (nth 9 v))
       ((null (var-kills v)) (cons t nil))
       (t nil)))
-
   ;; Rebuilds variant `v` with updated `(vtag, kills, klog)`.
-  (def- var-set-pred-log ((v any) (vt any) (km any) (kl any)) -> any
-    (if (var-undef-p v)
-      (list 'undef vt km kl)
+  (def- var-set-pred-log ((v any) (vt any) (km any) (kl any)) -> any (if (var-undef-p v) (list 'undef vt km kl)
       (list (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v) vt km kl)))
-
-  ;; Rebuilds variant `v` with updated `(vtag, kills)` (empty kills stay delta-tracked; non-empty resets `klog` to `nil`).
-  (def var-set-pred ((v any) (vt any) (km any)) -> any
-    (var-set-pred-log v vt km (if (null km) (cons t nil) nil)))
-
+  ;; Rebuilds variant `v` with updated `(vtag, kills)`.
+  (def var-set-pred ((v any) (vt any) (km any)) -> any (var-set-pred-log v vt km (if (null km) (cons t nil) nil)))
   ;; Pushes one kill `(stamp . kp)` onto persistent kill-log `kl` in O(1) (`nil` stays untracked).
   (def- klog-push ((kl any) (stamp i64) (kp any)) -> any
     (if (or (null kl) (null kp)) kl (cons t (cons (cons stamp kp) (cdr kl)))))
-
   ;; Splits non-increasing kill-log list `xs` at `bid` into `(cons rev-prefix-ge-bid tail-lt-bid)` in O(|delta|).
   (def- klog-split-ge ((xs (list (pair i64 any))) (bid i64) (acc (list (pair i64 any))))
     -> (pair (list (pair i64 any)) (list (pair i64 any)))
-    (if (or (null xs) (fx< (car (car xs)) bid))
-      (cons acc xs)
-      (klog-split-ge (cdr xs) bid (cons (car xs) acc))))
-
+    (if (or (null xs) (fx< (car (car xs)) bid)) (cons acc xs) (klog-split-ge (cdr xs) bid (cons (car xs) acc))))
   ;; Replays delta entries `rev-pref` onto `(km . kl)` using `kills-add-pn`, preserving `stamp = bid` monotonicity.
   (def- klog-apply-prefix ((km any) (rev-pref (list (pair i64 any))) (kl (list (pair i64 any))) (stamp i64))
     -> (pair any (list (pair i64 any)))
-    (if (null rev-pref)
-      (cons km kl)
-      (let ((kp (cdr (car rev-pref))))
+    (if (null rev-pref) (cons km kl) (let ((kp (cdr (car rev-pref))))
         (klog-apply-prefix (kills-add-pn km kp) (cdr rev-pref) (cons (cons stamp kp) kl) stamp))))
-
   ;; Drops entries targeting collapsed `bid` from `rev-pref` and prepends onto `tail` (with optional `ppn` push).
   (def- klog-rebuild-collapsed ((rev-pref (list (pair i64 any))) (bid i64) (tail (list (pair i64 any))))
     -> (list (pair i64 any))
-    (if (null rev-pref)
-      tail
-      (let* ((e (car rev-pref))
-             (kp (cdr e)))
-        (if (and (nth 6 kp) (fx= (nth 0 kp) bid))
+    (if (null rev-pref) tail (let* ((e (car rev-pref)) (kp (cdr e))) (if (and (nth 6 kp) (fx= (nth 0 kp) bid))
           (klog-rebuild-collapsed (cdr rev-pref) bid tail)
           (klog-rebuild-collapsed (cdr rev-pref) bid (cons e tail))))))
-
-  ;; Joins kill-maps of same-`vtag` variants `v` and `d` at `#endif` of `bid` in strict O(|delta|) whenever their
-  ;; persistent kill-logs share the exact pre-`bid` history tail (`(eq tail-v tail-d)`), closing Sol R50 M3!
-  (def- merge-variant-kills ((v any) (d any) (bid i64)) -> (pair any any)
-    (let ((kv (var-kills v))
-          (kd (var-kills d))
+  ;; Joins kill-maps of same-`vtag` variants `v` and `d` at `#endif` of `bid` in strict O(|delta|) whenever their persistent kill-logs share the exact pre-`bid` history tail (`(eq tail-v tail-d)`), closing Sol R50 M3!
+  (def- merge-variant-kills ((v any) (d any) (bid i64)) -> (pair any any) (let ((kv (var-kills v)) (kd (var-kills d))
           (lv (var-klog v))
           (ld (var-klog d)))
-      (cond
-        ((eq kv kd) (cons kd (if (pairp ld) ld lv)))
-        ((and (fx>= bid 0) (pairp lv) (pairp ld))
-         (let* ((sv (klog-split-ge (cdr lv) bid nil))
-                (sd (klog-split-ge (cdr ld) bid nil)))
-           (if (eq (cdr sv) (cdr sd))
-             (cond
-               ((null (car sv)) (cons kd ld))
-               ((null (car sd)) (cons kv lv))
-               (t
-                (let* ((nv (len (car sv)))
-                       (nd (len (car sd))))
-                  (if (fx<= nv nd)
-                    (let ((ap (klog-apply-prefix kd (car sv) (cdr ld) bid)))
-                      (cons (car ap) (cons t (cdr ap))))
-                    (let ((ap (klog-apply-prefix kv (car sd) (cdr lv) bid)))
-                      (cons (car ap) (cons t (cdr ap))))))))
+      (cond ((eq kv kd) (cons kd (if (pairp ld) ld lv))) ((and (fx>= bid 0) (pairp lv) (pairp ld))
+         (let* ((sv (klog-split-ge (cdr lv) bid nil)) (sd (klog-split-ge (cdr ld) bid nil)))
+           (if (eq (cdr sv) (cdr sd)) (cond ((null (car sv)) (cons kd ld)) ((null (car sd)) (cons kv lv)) (t
+                (let* ((nv (len (car sv))) (nd (len (car sd)))) (if (fx<= nv nd)
+                    (let ((ap (klog-apply-prefix kd (car sv) (cdr ld) bid))) (cons (car ap) (cons t (cdr ap))))
+                    (let ((ap (klog-apply-prefix kv (car sd) (cdr lv) bid))) (cons (car ap) (cons t (cdr ap))))))))
              (cons (kills-union kv kd) nil))))
         (t (cons (kills-union kv kd) nil)))))
-
   ;; Structural equality of two macro variants ignoring `(vtag, kills)`.
-  (def- variant-eq-p ((a any) (b any)) -> bool
-    (cond
-      ((and (var-undef-p a) (var-undef-p b)) t)
+  (def- variant-eq-p ((a any) (b any)) -> bool (cond ((and (var-undef-p a) (var-undef-p b)) t)
       ((or (var-undef-p a) (var-undef-p b)) nil)
       (t (and (equal (nth 0 a) (nth 0 b)) (equal (nth 2 a) (nth 2 b))
               (equal (nth 3 a) (nth 3 b)) (equal (nth 1 a) (nth 1 b))))))
-
   ;; Exact equality of two `vtag`s (`nil` or branch-indexed `vmap`).
-  (def- vtag-eq-p ((a any) (b any)) -> bool
-    (cond
-      ((eq a b) t)
-      ((or (null a) (null b)) nil)
+  (def- vtag-eq-p ((a any) (b any)) -> bool (cond ((eq a b) t) ((or (null a) (null b)) nil)
       ((not (fx= (map-len a) (map-len b))) nil)
-      (t
-       (map-fold (lambda ((ok bool) (k i64) (nds (list any))) -> bool
-                   (and ok (has b k)
+      (t (map-fold (lambda ((ok bool) (k i64) (nds (list any))) -> bool (and ok (has b k)
                         (let ((bnds (get b k))) (and (fx= (len nds) (len bnds)) (all-pnodes-in-p nds bnds)))))
                  t a))))
-
   ;; True when `pn` subsumes every `pnode` in `nds`.
-  (def- pn-subsumes-nodes-p ((pn any) (pbid i64) (paids (list any)) (plex bool) (nds (list any))) -> bool
-    (cond
+  (def- pn-subsumes-nodes-p ((pn any) (pbid i64) (paids (list any)) (plex bool) (nds (list any))) -> bool (cond
       ((null nds) t)
-      ((let ((nd (car nds)))
-         (if plex
-           (and (has (nth 5 nd) pbid) (aids-subset-p (get (nth 5 nd) pbid) paids))
+      ((let ((nd (car nds))) (if plex (and (has (nth 5 nd) pbid) (aids-subset-p (get (nth 5 nd) pbid) paids))
            (pnode-exact-p (nth 5 nd) pn)))
        (pn-subsumes-nodes-p pn pbid paids plex (cdr nds)))
       (t nil)))
-
   ;; True when `pn` is an ancestor/superset of EVERY disjunct `pnode` in `vt` (meaning `pn` completely kills `vt`!).
-  (def- pn-subsumes-vtag-p ((pn any) (vt any)) -> bool
-    (cond
-      ((null pn) t)
-      ((null vt) nil)
-      (t
-       (let ((pbid (nth 0 pn))
+  (def- pn-subsumes-vtag-p ((pn any) (vt any)) -> bool (cond ((null pn) t) ((null vt) nil) (t (let ((pbid (nth 0 pn))
              (paids (nth 1 pn))
              (plex (nth 6 pn)))
          (map-fold (lambda ((ok bool) (_k i64) (nds (list any))) -> bool
                      (and ok (pn-subsumes-nodes-p pn pbid paids plex nds)))
                    t vt)))))
-
   ;; True when variant `v` is compatible with enclosing predicate `pn` (`nil` = always compatible).
-  (def var-compat-pn-p ((v any) (pn any)) -> bool
-    (if (null pn)
-      t
-      (let ((bm (nth 5 pn)))
-        (and (bmap-compat-p bm (var-vtag v))
-             (kills-compat-bmap-p bm (var-kills v) nil)))))
-
-  ;; Filters variant list `vs` to variants compatible with enclosing predicate `pn` (`nil` = O(1) pass-through).
-  (def- filter-variants-pn-loop ((vs (list any)) (pn any) (acc (list any))) -> (list any)
-    (if (null vs)
-      (reverse acc)
-      (filter-variants-pn-loop (cdr vs) pn (if (var-compat-pn-p (car vs) pn) (cons (car vs) acc) acc))))
-
-  ;; Public wrapper filtering `vs` against enclosing `cstack` / fork predicate `pn`.
-  (def filter-variants-pn ((vs (list any)) (pn any)) -> (list any)
-    (if (null pn) vs (filter-variants-pn-loop vs pn nil)))
-
+  (def var-compat-pn-p ((v any) (pn any)) -> bool (if (null pn) t (let ((bm (nth 5 pn)))
+        (and (bmap-compat-p bm (var-vtag v)) (kills-compat-bmap-p bm (var-kills v) nil)))))
   ;; True when `vs` already contains an unconditional, unkilled variant structurally identical to `defn`.
-  (def- uncond-identical-p ((defn any) (vs (list any))) -> bool
-    (cond
-      ((null vs) nil)
+  (def- uncond-identical-p ((defn any) (vs (list any))) -> bool (cond ((null vs) nil)
       ((and (variant-eq-p defn (car vs)) (null (var-vtag (car vs))) (null (var-kills (car vs)))) t)
       (t (uncond-identical-p defn (cdr vs)))))
-
   ;; Counts how many variants in `vs` share the exact same macro body as `v`.
-  (def- count-same-body ((v any) (vs (list any)) (acc i64)) -> i64
-    (cond
-      ((null vs) acc)
+  (def- count-same-body ((v any) (vs (list any)) (acc i64)) -> i64 (cond ((null vs) acc)
       ((variant-eq-p v (car vs)) (count-same-body v (cdr vs) (fx+ acc 1)))
       (t (count-same-body v (cdr vs) acc))))
-
   ;; Compacts the first same-body variant in `vs` with `v` via sound `(union-vtags, kills-inter)` (never losing paths).
-  (def- compact-same-body ((v any) (vs (list any)) (rev (list any))) -> (list any)
-    (if (null vs)
+  (def- compact-same-body ((v any) (vs (list any)) (rev (list any))) -> (list any) (if (null vs)
       (reverse (cons v rev))
-      (let ((d (car vs)))
-        (if (variant-eq-p v d)
+      (let ((d (car vs))) (if (variant-eq-p v d)
           (let ((nv (var-set-pred d (union-vtags (var-vtag v) (var-vtag d)) (kills-inter (var-kills v) (var-kills d)))))
             (append (reverse (cons nv rev)) (cdr vs)))
           (compact-same-body v (cdr vs) (cons d rev))))))
-
-  ;; Kills variants in `vs` with a DIFFERENT body from `same-v` on `pn` (and optional secondary kill `pn2` when a
-  ;; computed-include fork's exact positive predicate is also known), while folding `pn` directly into any existing
-  ;; same-body variant carrying equal `kills` (`merged-p` = t when folded, avoiding duplicate same-body entries!).
+  ;; Kills variants in `vs` with a DIFFERENT body from `same-v` on `pn`.
   (def- define-kill-loop ((vs (list any)) (pn any) (pn2 any) (same-v any) (same-k any) (merged-p bool) (acc (list any)))
     -> (pair bool (list any))
-    (if (null vs)
-      (cons merged-p (reverse acc))
-      (let ((v (car vs)))
-        (cond
-          ((variant-eq-p same-v v)
+    (if (null vs) (cons merged-p (reverse acc)) (let ((v (car vs))) (cond ((variant-eq-p same-v v)
            (if (and (not merged-p) (kills-eq-p (var-kills v) same-k))
              (let ((nv (var-set-pred-log v (union-vtags (var-vtag v) (mk-vtag pn)) same-k (var-klog v))))
                (define-kill-loop (cdr vs) pn pn2 same-v same-k t (cons nv acc)))
              (define-kill-loop (cdr vs) pn pn2 same-v same-k merged-p (cons v acc))))
           ((and (null same-k) (pn-subsumes-vtag-p pn (var-vtag v)))
            (define-kill-loop (cdr vs) pn pn2 same-v same-k merged-p acc))
-          ((not (var-compat-pn-p v pn))
-           (define-kill-loop (cdr vs) pn pn2 same-v same-k merged-p (cons v acc)))
-          (t
-           (let* ((st (if (null pn) 0 (nth 0 pn)))
-                  (k1 (kills-add-pn (var-kills v) pn))
+          ((not (var-compat-pn-p v pn)) (define-kill-loop (cdr vs) pn pn2 same-v same-k merged-p (cons v acc)))
+          (t (let* ((st (if (null pn) 0 (nth 0 pn))) (k1 (kills-add-pn (var-kills v) pn))
                   (l1 (klog-push (var-klog v) st pn))
                   (k2 (if (null pn2) k1 (kills-add-pn k1 pn2)))
                   (l2 (if (null pn2) l1 (klog-push l1 st pn2))))
              (define-kill-loop (cdr vs) pn pn2 same-v same-k merged-p
                                (cons (var-set-pred-log v (var-vtag v) k2 l2) acc))))))))
-
   ;; Kills EVERY variant in `vs` (including `'undef`) on `pn` (and optional `pn2`), used by `merge-inc-must-variants`.
-  (def kill-all-variants ((vs (list any)) (pn any) (pn2 any) (acc (list any))) -> (list any)
-    (if (null vs)
+  (def kill-all-variants ((vs (list any)) (pn any) (pn2 any) (acc (list any))) -> (list any) (if (null vs)
       (reverse acc)
-      (let ((v (car vs)))
-        (cond
-          ((pn-subsumes-vtag-p pn (var-vtag v)) (kill-all-variants (cdr vs) pn pn2 acc))
+      (let ((v (car vs))) (cond ((pn-subsumes-vtag-p pn (var-vtag v)) (kill-all-variants (cdr vs) pn pn2 acc))
           ((not (var-compat-pn-p v pn)) (kill-all-variants (cdr vs) pn pn2 (cons v acc)))
-          (t
-           (let* ((st (if (null pn) 0 (nth 0 pn)))
-                  (k1 (kills-add-pn (var-kills v) pn))
+          (t (let* ((st (if (null pn) 0 (nth 0 pn))) (k1 (kills-add-pn (var-kills v) pn))
                   (l1 (klog-push (var-klog v) st pn))
                   (k2 (if (null pn2) k1 (kills-add-pn k1 pn2)))
                   (l2 (if (null pn2) l1 (klog-push l1 st pn2))))
              (kill-all-variants (cdr vs) pn pn2 (cons (var-set-pred-log v (var-vtag v) k2 l2) acc))))))))
-
-  ;; Executes `#define` of `defn` (already carrying `vtag = mk-vtag cur-pn`, `kills = fk`) on `cur-vs` under `(cur-pn, pn2, fk)`!
-  ;; Enforces the 64-definition cap right at `#define` time (preventing 1-arm sequential quadratic blowup, Sol R49 M4!),
-  ;; returning `(cons ok-p new-vs)`.
-  (def define-in-variants ((defn any) (cur-vs any) (cur-pn any) (pn2 any) (fk any)) -> (pair bool (list any))
-    (cond
+  ;; Executes `#define` of `defn`.
+  (def define-in-variants ((defn any) (cur-vs any) (cur-pn any) (pn2 any) (fk any)) -> (pair bool (list any)) (cond
       ((and (null cur-pn) (null fk)) (cons t (list defn)))
-      ((null cur-vs)
-       (let* ((st (if (null cur-pn) 0 (nth 0 cur-pn)))
-              (k1 (kills-add-pn nil cur-pn))
+      ((null cur-vs) (let* ((st (if (null cur-pn) 0 (nth 0 cur-pn))) (k1 (kills-add-pn nil cur-pn))
               (l1 (klog-push (cons t nil) st cur-pn))
               (k2 (if (null pn2) k1 (kills-add-pn k1 pn2)))
               (l2 (if (null pn2) l1 (klog-push l1 st pn2))))
          (cons t (list defn (mk-undef-var-log nil k2 l2)))))
       ((and (pairp cur-vs) (uncond-identical-p defn cur-vs)) (cons t cur-vs))
-      (t
-       (let* ((base (if (pairp cur-vs) cur-vs (list (mk-undef-var nil nil))))
+      (t (let* ((base (if (pairp cur-vs) cur-vs (list (mk-undef-var nil nil))))
               (kr (define-kill-loop base cur-pn pn2 defn fk nil nil))
               (killed (cdr kr))
-              (res
-                (cond
-                  ((car kr) killed)
+              (res (cond ((car kr) killed)
                   ((fx>= (count-same-body defn killed 0) 8) (compact-same-body defn killed nil))
                   (t (cons defn killed)))))
-         (if (fx> (count-def-variants res 0) 64)
-           (cons nil cur-vs)
-           (cons t res))))))
-
+         (if (fx> (count-def-variants res 0) 64) (cons nil cur-vs) (cons t res))))))
   ;; Executes `#undef` on `cur-vs` under `(cur-pn, pn2, fk)`: kills defined variants and folds `cur-pn` into `'undef`.
-  (def undef-in-variants ((cur-vs any) (cur-pn any) (pn2 any) (fk any)) -> any
-    (cond
+  (def undef-in-variants ((cur-vs any) (cur-pn any) (pn2 any) (fk any)) -> any (cond
       ((and (null cur-pn) (null fk)) nil)
       ((not (pairp cur-vs)) nil)
-      (t
-       (let* ((u (mk-undef-var (mk-vtag cur-pn) fk))
-              (kr (define-kill-loop cur-vs cur-pn pn2 u fk nil nil))
+      (t (let* ((u (mk-undef-var (mk-vtag cur-pn) fk)) (kr (define-kill-loop cur-vs cur-pn pn2 u fk nil nil))
               (killed (cdr kr)))
-         (cond
-           ((car kr) killed)
-           ((fx>= (count-same-body u killed 0) 8) (compact-same-body u killed nil))
+         (cond ((car kr) killed) ((fx>= (count-same-body u killed 0) 8) (compact-same-body u killed nil))
            (t (cons u killed)))))))
-
-  ;; Collapses exhaustive kills on `#if` block `bid` (`he == t` and `|killed-aids| == univ`): promotes kill to `ppn`
-  ;; and updates persistent kill-log `kl` in O(|delta|) so outer `#endif` joins keep O(1) shared-tail identity!
+  ;; Collapses exhaustive kills on `#if` block `bid`.
   (def- collapse-bid-kill ((vt any) (km any) (kl any) (bid i64) (univ i64) (he bool) (ppn any)) -> (list any)
-    (if (or (not he) (null km) (not (has km bid)))
-      (list nil km kl)
-      (let* ((kv (get km bid))
-             (ka (nth 0 kv)))
-        (if (fx< (aids-pos-len ka) univ)
-          (list nil km kl)
-          (let* ((km1 (del km bid))
+    (if (or (not he) (null km) (not (has km bid))) (list nil km kl) (let* ((kv (get km bid)) (ka (nth 0 kv)))
+        (if (fx< (aids-pos-len ka) univ) (list nil km kl) (let* ((km1 (del km bid))
                  (km2 (if (fx= (map-len km1) 0) nil km1)))
-            (if (pn-subsumes-vtag-p ppn vt)
-              (list t nil nil)
-              (let* ((nkm (kills-add-pn km2 ppn))
-                     (nkl (if (not (pairp kl))
-                            nil
-                            (let* ((sp (klog-split-ge (cdr kl) bid nil))
+            (if (pn-subsumes-vtag-p ppn vt) (list t nil nil) (let* ((nkm (kills-add-pn km2 ppn))
+                     (nkl (if (not (pairp kl)) nil (let* ((sp (klog-split-ge (cdr kl) bid nil))
                                    (rb (klog-rebuild-collapsed (car sp) bid (cdr sp)))
                                    (fin (if (null ppn) rb (cons (cons (if (nth 6 ppn) (nth 0 ppn) 0) ppn) rb))))
                               (cons t fin)))))
                 (list nil nkm nkl))))))))
-
-  ;; Collapses exhaustive identical-body `vtag` on `bid` (`he == t` and `|aids| == univ` at parent `ppn`) back to `ppn`!
+  ;; Collapses exhaustive identical-body `vtag` on `bid`.
   (def- collapse-bid-vtag ((vt any) (bid i64) (univ i64) (he bool) (ppn any)) -> any
-    (if (or (not he) (null vt) (not (has vt bid)))
-      vt
-      (let ((nds (get vt bid)))
+    (if (or (not he) (null vt) (not (has vt bid))) vt (let ((nds (get vt bid)))
         (if (and (pairp nds) (null (cdr nds)) (pnode-eq-p (nth 2 (car nds)) ppn)
                  (fx>= (aids-pos-len (nth 1 (car nds))) univ))
           (if (null ppn) nil (mk-vtag ppn))
           vt))))
-
   ;; Counts ONLY defined (non-`'undef`) variants in `vs` so the 64-definition cap excludes `'undef`.
-  (def count-def-variants ((vs (list any)) (acc i64)) -> i64
-    (cond
-      ((null vs) acc)
+  (def count-def-variants ((vs (list any)) (acc i64)) -> i64 (cond ((null vs) acc)
       ((var-undef-p (car vs)) (count-def-variants (cdr vs) acc))
       (t (count-def-variants (cdr vs) (fx+ acc 1)))))
-
-  ;; True when macro `g` is unconditionally defined in `macros` (single defined variant with `vtag == nil`, `kills == nil`).
-  (def macro-uncond-def-p ((macros (map str any)) (g str)) -> bool
-    (and (has macros g)
-         (let ((vs (get macros g)))
+  ;; True when macro `g` is unconditionally defined in `macros`.
+  (def macro-uncond-def-p ((macros (map str any)) (g str)) -> bool (and (has macros g) (let ((vs (get macros g)))
            (and (pairp vs) (null (cdr vs)) (not (var-undef-p (car vs)))
                 (null (var-vtag (car vs))) (null (var-kills (car vs)))))))
-
-  ;; Merges one variant `v` into existing variant list `vs` during `#endif` join (`bid`, `univ`, `he`, `ppn`):
-  ;; - Same body AND same birth `vtag`: exact `kills-union` + exhaustive `bid` kill collapse.
-  ;; - Same body AND equal `kills`: exact `union-vtags` + exhaustive `bid` `vtag` collapse.
-  ;; - Same body with >= 8 existing distinct disjuncts: sound `(union-vtags, kills-inter)` compaction.
+  ;; Merges one variant `v` into existing variant list `vs` during `#endif` join.
   (def- merge-one-variant ((v any) (vs (list any)) (bid i64) (univ i64) (he bool) (ppn any) (same-n i64) (rev (list any)))
     -> (pair i64 (list any))
-    (if (null vs)
-      (if (fx>= same-n 8)
-        (cons 0 (compact-same-body v (reverse rev) nil))
+    (if (null vs) (if (fx>= same-n 8) (cons 0 (compact-same-body v (reverse rev) nil))
         (cons (if (var-undef-p v) 0 1) (reverse (cons v rev))))
-      (let ((d (car vs)))
-        (cond
-          ((not (variant-eq-p v d))
+      (let ((d (car vs))) (cond ((not (variant-eq-p v d))
            (merge-one-variant v (cdr vs) bid univ he ppn same-n (cons d rev)))
-          ((vtag-eq-p (var-vtag v) (var-vtag d))
-           (let* ((mk (merge-variant-kills v d bid))
-                  (cr (if (fx>= bid 0)
+          ((vtag-eq-p (var-vtag v) (var-vtag d)) (let* ((mk (merge-variant-kills v d bid)) (cr (if (fx>= bid 0)
                         (collapse-bid-kill (var-vtag d) (car mk) (cdr mk) bid univ he ppn)
                         (list nil (car mk) (cdr mk)))))
-             (if (nth 0 cr)
-               (cons (if (var-undef-p d) 0 -1) (append (reverse rev) (cdr vs)))
+             (if (nth 0 cr) (cons (if (var-undef-p d) 0 -1) (append (reverse rev) (cdr vs)))
                (cons 0 (append (reverse (cons (var-set-pred-log d (var-vtag d) (nth 1 cr) (nth 2 cr)) rev)) (cdr vs))))))
-          ((kills-eq-p (var-kills v) (var-kills d))
-           (let* ((ut (union-vtags (var-vtag v) (var-vtag d)))
+          ((kills-eq-p (var-kills v) (var-kills d)) (let* ((ut (union-vtags (var-vtag v) (var-vtag d)))
                   (ct (if (fx>= bid 0) (collapse-bid-vtag ut bid univ he ppn) ut)))
              (cons 0 (append (reverse (cons (var-set-pred-log d ct (var-kills d) (var-klog d)) rev)) (cdr vs)))))
           (t (merge-one-variant v (cdr vs) bid univ he ppn (fx+ same-n 1) (cons d rev)))))))
-
   ;; Unions variant lists `add` onto `base` with exact `(vtag, kills)` merging and 64-definition cap.
   (def- union-variants-ex ((add (list any)) (base (list any)) (cnt i64) (bid i64) (univ i64) (he bool) (ppn any))
     -> (pair bool (list any))
-    (cond
-      ((fx> cnt 64) (cons nil base))
-      ((null add) (cons t base))
-      (t
-       (let* ((mr (merge-one-variant (car add) base bid univ he ppn 0 nil))
-              (nc (fx+ cnt (car mr))))
-         (if (fx> nc 64)
+    (cond ((fx> cnt 64) (cons nil base)) ((null add) (cons t base)) (t
+       (let* ((mr (merge-one-variant (car add) base bid univ he ppn 0 nil)) (nc (fx+ cnt (car mr)))) (if (fx> nc 64)
            (cons nil (cdr mr))
            (union-variants-ex (cdr add) (cdr mr) nc bid univ he ppn))))))
-
   ;; Backwards-compatible wrapper for `union-variants-ex` without `#endif` exhaustive collapse.
   (def union-variants ((add (list any)) (base (list any)) (cnt i64)) -> (pair bool (list any))
     (union-variants-ex add base cnt -1 0 nil nil))
-
-  ;; Shifts branch IDs in variant list `vs` (`vtag` AND `kills`!) by `+ shift`, grafts onto caller `base-pn`, and unions
-  ;; enclosing fork kill-map `base-fk` onto every remapped variant's `kills` (Neon R49 M1 / Sol R49 M2!).
+  ;; Shifts branch IDs in variant list `vs`.
   (def remap-variants-bids ((vs (list any)) (shift i64) (base-pn any) (base-fk any)
                             (memo (map i64 (list (pair any any)))) (acc (list any)))
     -> (pair (list any) (map i64 (list (pair any any))))
-    (if (null vs)
-      (cons (reverse acc) memo)
-      (let* ((v (car vs))
-             (vt (var-vtag v))
-             (km (var-kills v)))
+    (if (null vs) (cons (reverse acc) memo) (let* ((v (car vs)) (vt (var-vtag v)) (km (var-kills v)))
         (if (and (null vt) (null km) (null base-pn) (null base-fk))
           (remap-variants-bids (cdr vs) shift base-pn base-fk memo (cons v acc))
-          (let* ((r1 (remap-vtag vt shift base-pn memo))
-                 (r2 (remap-kills km shift base-pn (cdr r1)))
+          (let* ((r1 (remap-vtag vt shift base-pn memo)) (r2 (remap-kills km shift base-pn (cdr r1)))
                  (nk (kills-union (car r2) base-fk))
                  (nv (var-set-pred v (car r1) nk)))
             (remap-variants-bids (cdr vs) shift base-pn base-fk (cdr r2) (cons nv acc)))))))
-
   ;; Unordered O(|m|) key list via `map-fold` (avoids sorting so S2L branch joins stay true O(N log N)).
   (def- map-keys-unsorted-br ((m (map str bool))) -> (list str)
     (map-fold (lambda ((acc (list str)) (k str) (_v bool)) -> (list str) (cons k acc)) nil m))
-
   ;; Picks the arm `(list arm-macros arm-keys ...)` with the largest `(map-len arm-keys)` from `arms`.
   (def pick-largest-arm ((arms (list (list any))) (best (list any)) (best-sz i64) (others (list (list any))))
     -> (pair (list any) (list (list any)))
-    (if (null arms)
-      (cons best others)
-      (let* ((a (car arms))
-             (sz (map-len (nth 1 a))))
-        (if (fx> sz best-sz)
+    (if (null arms) (cons best others) (let* ((a (car arms)) (sz (map-len (nth 1 a)))) (if (fx> sz best-sz)
           (pick-largest-arm (cdr arms) a sz (cons best others))
           (pick-largest-arm (cdr arms) best best-sz (cons a others))))))
-
-  ;; Merges one smaller arm's delta keys `ks` from `am` into `(big-m, big-ks)` in strict O(|ks|): keys untouched in
-  ;; `big` take `am`'s already-predicated variant list directly in O(1) (closing Sol R50 M3!), while keys touched in
-  ;; both arms merge in O(|delta|) via `merge-variant-kills`!
+  ;; Merges one smaller arm's delta keys `ks` from `am` into `(big-m, big-ks)` in strict O(|ks|).
   (def- merge-small-arm-keys-ex ((ks (list str)) (am (map str any)) (big-m (map str any)) (big-ks (map str bool))
                                  (em (map str any)) (bid i64) (univ i64) (he bool) (ppn any)) -> (list any)
-    (if (null ks)
-      (list t big-m big-ks)
-      (let* ((k (car ks))
+    (if (null ks) (list t big-m big-ks) (let* ((k (car ks))
              (av (if (and (has am k) (pairp (get am k))) (get am k) (list (mk-undef-var nil nil)))))
-        (if (not (has big-ks k))
-          (let ((nm (if (and (null ppn) (pairp av) (null (cdr av)) (var-undef-p (car av))
+        (if (not (has big-ks k)) (let ((nm (if (and (null ppn) (pairp av) (null (cdr av)) (var-undef-p (car av))
                              (null (var-vtag (car av))) (null (var-kills (car av))))
                       (del big-m k)
                       (put big-m k av))))
             (merge-small-arm-keys-ex (cdr ks) am nm (put big-ks k t) em bid univ he ppn))
           (let* ((bv0 (if (and (has big-m k) (pairp (get big-m k))) (get big-m k) (list (mk-undef-var nil nil))))
                  (ur (union-variants-ex av bv0 (count-def-variants bv0 0) bid univ he ppn)))
-            (if (not (car ur))
-              (list nil big-m big-ks)
-              (let* ((res-vs (cdr ur))
+            (if (not (car ur)) (list nil big-m big-ks) (let* ((res-vs (cdr ur))
                      (nm (if (and (null ppn) (pairp res-vs) (null (cdr res-vs)) (var-undef-p (car res-vs))
                                   (null (var-vtag (car res-vs))) (null (var-kills (car res-vs))))
                            (del big-m k)
                            (put big-m k res-vs))))
                 (merge-small-arm-keys-ex (cdr ks) am nm (put big-ks k t) em bid univ he ppn))))))))
-
   ;; Merges all smaller arms `others` into `(big-m, big-ks)` at `#endif` (`bid`, `univ`, `he`, `ppn`) in O(N log N)!
   (def merge-small-arms-ex ((others (list (list any))) (big-m (map str any)) (big-ks (map str bool)) (em (map str any))
                             (bid i64) (univ i64) (he bool) (ppn any)) -> (list any)
-    (if (null others)
-      (list t big-m big-ks)
-      (let* ((a (car others))
+    (if (null others) (list t big-m big-ks) (let* ((a (car others))
              (mr (merge-small-arm-keys-ex (map-keys-unsorted-br (nth 1 a)) (nth 0 a) big-m big-ks em bid univ he ppn)))
-        (if (not (nth 0 mr))
-          mr
-          (merge-small-arms-ex (cdr others) (nth 1 mr) (nth 2 mr) em bid univ he ppn)))))
-
-  ;; Merges computed `#include` fork arms `others` into `(big-m, big-ks)` (fork arms already tagged & killed via `pn`!).
-  (def merge-fork-arms-ex ((others (list (list any))) (big-m (map str any)) (big-ks (map str bool)) (em (map str any)))
-    -> (list any)
-    (merge-small-arms-ex others big-m big-ks em -1 0 nil nil))
+        (if (not (nth 0 mr)) mr (merge-small-arms-ex (cdr others) (nth 1 mr) (nth 2 mr) em bid univ he ppn)))))
 
   ;; ---- Conditional `(11/12/13)` token-stream `kpred` expander (shared by `#param`, `##` paste, and callable rescan) ----
-
   ;; Conses token `tk` onto every `(kpred . rev-toks)` path in `paths` tail-recursively.
   (def- cons-all-kpaths ((tk (pair i64 any)) (paths (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
                          (acc (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))))
     -> (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))
-    (if (null paths)
-      (reverse acc)
-      (let ((p (car paths)))
+    (if (null paths) (reverse acc) (let ((p (car paths)))
         (cons-all-kpaths tk (cdr paths) (cons (cons (car p) (cons tk (cdr p))) acc)))))
-
-  ;; Branches one `(kpred . rev-toks)` path across compatible `pnode` disjuncts in `nodes` with kill-map `vk` under `cbids`,
-  ;; failing closed (`(list nil cnt acc)`) the instant a 65th compatible path is produced (Sol R49 M3!).
+  ;; Branches one `(kpred . rev-toks)` path across compatible `pnode` disjuncts in `nodes` with kill-map `vk` under `cbids`, failing closed (`(list nil cnt acc)`) the instant a 65th compatible path is produced (Sol R49 M3!).
   (def- filter-one-kpath ((kp (pair (map i64 (list any)) any)) (rtoks (list (pair i64 any))) (nodes (list any))
                           (vk any) (cbids any) (cnt i64)
                           (acc (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))) -> (list any)
-    (if (null nodes)
-      (list t cnt acc)
-      (let ((kr (kpred-bind-pnode kp (car nodes) vk cbids)))
-        (if (car kr)
-          (if (fx>= cnt 64)
-            (list nil cnt acc)
+    (if (null nodes) (list t cnt acc) (let ((kr (kpred-bind-pnode kp (car nodes) vk cbids))) (if (car kr)
+          (if (fx>= cnt 64) (list nil cnt acc)
             (filter-one-kpath kp rtoks (cdr nodes) vk cbids (fx+ cnt 1) (cons (cons (cdr kr) rtoks) acc)))
           (filter-one-kpath kp rtoks (cdr nodes) vk cbids cnt acc)))))
-
   ;; Filters `(kpred . rev-toks)` paths against `(has-vmap, nodes, vk)` under `cbids`, failing closed on `> 64` paths!
   (def- filter-kpaths-nodes ((paths (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
                              (has-vm bool) (nodes (list any)) (vk any) (cbids any) (cnt i64)
                              (acc (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))))
     -> (pair bool (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
-    (if (null paths)
-      (cons t (reverse acc))
-      (let ((p (car paths)))
-        (if has-vm
-          (let ((fr (filter-one-kpath (car p) (cdr p) nodes vk cbids cnt acc)))
-            (if (not (nth 0 fr))
-              (cons nil nil)
+    (if (null paths) (cons t (reverse acc)) (let ((p (car paths))) (if has-vm
+          (let ((fr (filter-one-kpath (car p) (cdr p) nodes vk cbids cnt acc))) (if (not (nth 0 fr)) (cons nil nil)
               (filter-kpaths-nodes (cdr paths) t nodes vk cbids (nth 1 fr) (nth 2 fr))))
-          (let ((kr (kpred-bind-pnode (car p) nil vk cbids)))
-            (if (car kr)
-              (if (fx>= cnt 64)
-                (cons nil nil)
+          (let ((kr (kpred-bind-pnode (car p) nil vk cbids))) (if (car kr) (if (fx>= cnt 64) (cons nil nil)
                 (filter-kpaths-nodes (cdr paths) nil nil vk cbids (fx+ cnt 1) (cons (cons (cdr kr) (cdr p)) acc)))
               (filter-kpaths-nodes (cdr paths) nil nil vk cbids cnt acc)))))))
-
-  ;; Fast-path wrapper filtering `(kpred . rev-toks)` paths against `(11)/(12)` marker `tag` under `cbids` (`(ok . paths)`).
+  ;; Fast-path wrapper filtering `(kpred . rev-toks)` paths against `(11)/(12)` marker `tag` under `cbids`.
   (def- filter-kpaths ((paths (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))) (tag any) (cbids any))
     -> (pair bool (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
-    (if (null tag)
-      (cons t paths)
-      (let ((vm (tag-vmap tag))
-            (vk (tag-kills tag)))
-        (if (null vm)
+    (if (null tag) (cons t paths) (let ((vm (tag-vmap tag)) (vk (tag-kills tag))) (if (null vm)
           (if (null vk) (cons t paths) (filter-kpaths-nodes paths nil nil vk cbids 0 nil))
           (filter-kpaths-nodes paths t (vtag-pnodes vm) vk cbids 0 nil)))))
-
   ;; Prepends elements of `xs` onto `ys` up to `cap` (returns `(ok . combined)`).
   (def- merge-kpaths-capped ((xs (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
                              (ys (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))) (cnt i64) (cap i64))
     -> (pair bool (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
-    (cond
-      ((fx> cnt cap) (cons nil nil))
-      ((null xs) (cons t ys))
+    (cond ((fx> cnt cap) (cons nil nil)) ((null xs) (cons t ys))
       (t (merge-kpaths-capped (cdr xs) (cons (car xs) ys) (fx+ cnt 1) cap))))
-
   ;; Reverses token lists in `(kpred . rev-toks)` arms while preserving each arm's exact `kpred` predicate.
   (def- finalize-kpaths ((paths (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
                          (acc (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))))
     -> (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))
-    (if (null paths)
-      (reverse acc)
-      (let ((p (car paths)))
+    (if (null paths) (reverse acc) (let ((p (car paths)))
         (finalize-kpaths (cdr paths) (cons (cons (car p) (reverse (cdr p))) acc)))))
-
   ;; Tail-recursive O(1)-stack expander turning `(11/12/13)` conditional blocks into <=64 compatible `(kpred . rev-toks)` arms.
   (def- expand-kpred-loop ((toks (list (pair i64 any)))
                            (cur (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))
                            (stk (list (pair (list (pair (pair (map i64 (list any)) any) (list (pair i64 any))))
                                             (list (pair (pair (map i64 (list any)) any) (list (pair i64 any)))))))
                            (cbids any) (budget i64)) -> (list any)
-    (cond
-      ((fx< budget 0) (list nil -1 t))
-      ((null toks)
-       (if (null stk)
-         (list cur budget nil)
-         (let* ((top (car stk))
+    (cond ((fx< budget 0) (list nil -1 t)) ((null toks) (if (null stk) (list cur budget nil) (let* ((top (car stk))
                 (mg (merge-kpaths-capped cur (cdr top) (len (cdr top)) 64)))
            (if (not (car mg)) (list nil -1 t) (expand-kpred-loop nil (cdr mg) (cdr stk) cbids (fx- budget 1))))))
-      (t
-       (let* ((tk (car toks))
-              (k (fxand (car tk) 15))
-              (rest (cdr toks)))
-         (cond
-           ((fx= k 11)
-            (let ((fr (filter-kpaths cur (cdr tk) cbids)))
-              (if (not (car fr))
-                (list nil -1 t)
+      (t (let* ((tk (car toks)) (k (fxand (car tk) 15)) (rest (cdr toks))) (cond ((fx= k 11)
+            (let ((fr (filter-kpaths cur (cdr tk) cbids))) (if (not (car fr)) (list nil -1 t)
                 (expand-kpred-loop rest (cdr fr) (cons (cons cur nil) stk) cbids (fx- budget 1)))))
-           ((fx= k 12)
-            (if (null stk)
-              (let ((fr (filter-kpaths cur (cdr tk) cbids)))
-                (if (not (car fr))
+           ((fx= k 12) (if (null stk) (let ((fr (filter-kpaths cur (cdr tk) cbids))) (if (not (car fr))
                   (list nil -1 t)
                   (expand-kpred-loop rest (cdr fr) nil cbids (fx- budget 1))))
-              (let* ((top (car stk))
-                     (mg (merge-kpaths-capped cur (cdr top) (len (cdr top)) 64)))
-                (if (not (car mg))
+              (let* ((top (car stk)) (mg (merge-kpaths-capped cur (cdr top) (len (cdr top)) 64))) (if (not (car mg))
                   (list nil -1 t)
-                  (let ((fr (filter-kpaths (car top) (cdr tk) cbids)))
-                    (if (not (car fr))
-                      (list nil -1 t)
+                  (let ((fr (filter-kpaths (car top) (cdr tk) cbids))) (if (not (car fr)) (list nil -1 t)
                       (expand-kpred-loop rest (cdr fr)
                                          (cons (cons (car top) (cdr mg)) (cdr stk)) cbids (fx- budget 1))))))))
-           ((fx= k 13)
-            (if (null stk)
-              (expand-kpred-loop rest cur nil cbids (fx- budget 1))
-              (let* ((top (car stk))
+           ((fx= k 13) (if (null stk) (expand-kpred-loop rest cur nil cbids (fx- budget 1)) (let* ((top (car stk))
                      (mg (merge-kpaths-capped cur (cdr top) (len (cdr top)) 64)))
                 (if (not (car mg)) (list nil -1 t) (expand-kpred-loop rest (cdr mg) (cdr stk) cbids (fx- budget 1))))))
-           (t
-            (let ((nc (cons-all-kpaths tk cur nil)))
+           (t (let ((nc (cons-all-kpaths tk cur nil)))
               (expand-kpred-loop rest nc stk cbids (fx- budget (if (fx> (len nc) 0) (len nc) 1))))))))))
-
   ;; Public entry expanding `(11/12/13)` conditional blocks into forward `(kpred . toks)` arms `(list arms rem-budget ovf)`.
   (def expand-alt-kpred ((toks (list (pair i64 any))) (cbids any) (budget i64)) -> (list any)
     (let ((r (expand-kpred-loop toks (list (cons (kpred-mk (make-map) nil) nil)) nil cbids budget)))
       (if (nth 2 r) r (list (finalize-kpaths (nth 0 r) nil) (nth 1 r) nil))))
-
   ;; Conses flat token `tk` onto every `(list kpred pnodes rev-toks)` include-expansion path.
   (def- cons-inc-paths ((tk (pair i64 any)) (paths (list (list any))) (acc (list (list any)))) -> (list (list any))
-    (if (null paths)
-      (reverse acc)
-      (let ((p (car paths)))
+    (if (null paths) (reverse acc) (let ((p (car paths)))
         (cons-inc-paths tk (cdr paths) (cons (list (nth 0 p) (nth 1 p) (cons tk (nth 2 p))) acc)))))
-
-  ;; Branches one `(list kpred pnodes rev-toks)` path across compatible `pnode` disjuncts in `nodes`, failing closed
-  ;; (`(list nil cnt acc)`) the instant a 65th compatible path is produced (Sol R49 M3!).
+  ;; Branches one `(list kpred pnodes rev-toks)` path across compatible `pnode` disjuncts in `nodes`, failing closed.
   (def- filter-one-inc-path ((kp (pair (map i64 (list any)) any)) (pns (list any)) (rtoks (list (pair i64 any)))
                              (nodes (list any)) (vk any) (cbids any) (cnt i64) (acc (list (list any)))) -> (list any)
-    (if (null nodes)
-      (list t cnt acc)
-      (let ((kr (kpred-bind-pnode kp (car nodes) vk cbids)))
-        (if (car kr)
-          (if (fx>= cnt 64)
-            (list nil cnt acc)
-            (filter-one-inc-path kp pns rtoks (cdr nodes) vk cbids (fx+ cnt 1)
+    (if (null nodes) (list t cnt acc) (let ((kr (kpred-bind-pnode kp (car nodes) vk cbids))) (if (car kr)
+          (if (fx>= cnt 64) (list nil cnt acc) (filter-one-inc-path kp pns rtoks (cdr nodes) vk cbids (fx+ cnt 1)
                                  (cons (list (cdr kr) (cons (car nodes) pns) rtoks) acc)))
           (filter-one-inc-path kp pns rtoks (cdr nodes) vk cbids cnt acc)))))
-
   ;; Filters `(list kpred pnodes rev-toks)` paths against `(has-vmap, nodes, vk)` under `cbids`, failing closed on `> 64`!
   (def- filter-inc-paths-nodes ((paths (list (list any))) (has-vm bool) (nodes (list any)) (vk any) (cbids any)
                                 (cnt i64) (acc (list (list any)))) -> (pair bool (list (list any)))
-    (if (null paths)
-      (cons t (reverse acc))
-      (let ((p (car paths)))
-        (if has-vm
-          (let ((fr (filter-one-inc-path (nth 0 p) (nth 1 p) (nth 2 p) nodes vk cbids cnt acc)))
-            (if (not (nth 0 fr))
+    (if (null paths) (cons t (reverse acc)) (let ((p (car paths))) (if has-vm
+          (let ((fr (filter-one-inc-path (nth 0 p) (nth 1 p) (nth 2 p) nodes vk cbids cnt acc))) (if (not (nth 0 fr))
               (cons nil nil)
               (filter-inc-paths-nodes (cdr paths) t nodes vk cbids (nth 1 fr) (nth 2 fr))))
-          (let ((kr (kpred-bind-pnode (nth 0 p) nil vk cbids)))
-            (if (car kr)
-              (if (fx>= cnt 64)
-                (cons nil nil)
+          (let ((kr (kpred-bind-pnode (nth 0 p) nil vk cbids))) (if (car kr) (if (fx>= cnt 64) (cons nil nil)
                 (filter-inc-paths-nodes (cdr paths) nil nil vk cbids (fx+ cnt 1)
                                         (cons (list (cdr kr) (nth 1 p) (nth 2 p)) acc)))
               (filter-inc-paths-nodes (cdr paths) nil nil vk cbids cnt acc)))))))
-
   ;; Filters include-expansion paths against nullable marker `tag` under `cbids`, returning `(ok . paths)`.
   (def- filter-inc-paths ((paths (list (list any))) (tag any) (cbids any)) -> (pair bool (list (list any)))
-    (if (null tag)
-      (cons t paths)
-      (let ((vm (tag-vmap tag))
-            (vk (tag-kills tag)))
-        (if (null vm)
+    (if (null tag) (cons t paths) (let ((vm (tag-vmap tag)) (vk (tag-kills tag))) (if (null vm)
           (if (null vk) (cons t paths) (filter-inc-paths-nodes paths nil nil vk cbids 0 nil))
           (filter-inc-paths-nodes paths t (vtag-pnodes vm) vk cbids 0 nil)))))
-
   ;; Prepends include-expansion paths `xs` onto `ys` up to `cap` (returns `(ok . combined)`).
   (def- merge-inc-paths-capped ((xs (list (list any))) (ys (list (list any))) (cnt i64) (cap i64))
     -> (pair bool (list (list any)))
-    (cond
-      ((fx> cnt cap) (cons nil nil))
-      ((null xs) (cons t ys))
+    (cond ((fx> cnt cap) (cons nil nil)) ((null xs) (cons t ys))
       (t (merge-inc-paths-capped (cdr xs) (cons (car xs) ys) (fx+ cnt 1) cap))))
-
-  ;; Expands `(11/12/13)` conditional blocks in an expanded `#include` directive into at most 64 alt-free compatible arms
-  ;; `(list kpred pnodes rev-toks)`, failing closed (`ovf = t`) on budget or 64-arm overflow at every point of insertion!
+  ;; Expands `(11/12/13)` conditional blocks in an expanded `#include` directive into at most 64 alt-free compatible arms `(list kpred pnodes rev-toks)`, failing closed (`ovf = t`) on budget or 64-arm overflow at every point of insertion!
   (def- expand-inc-alt-loop ((toks (list (pair i64 any))) (cur (list (list any)))
                              (stk (list (pair (list (list any)) (list (list any))))) (cbids any) (budget i64)) -> (list any)
-    (cond
-      ((fx< budget 0) (list nil t))
-      ((null toks)
-       (if (null stk)
-         (list cur nil)
-         (let* ((top (car stk))
+    (cond ((fx< budget 0) (list nil t)) ((null toks) (if (null stk) (list cur nil) (let* ((top (car stk))
                 (mg (merge-inc-paths-capped cur (cdr top) (len (cdr top)) 64)))
-           (if (not (car mg))
-             (list nil t)
-             (expand-inc-alt-loop nil (cdr mg) (cdr stk) cbids (fx- budget 1))))))
-      (t
-       (let* ((tk (car toks))
-              (k (fxand (car tk) 15))
-              (rest (cdr toks)))
-         (cond
-           ((fx= k 11)
-            (let ((fr (filter-inc-paths cur (cdr tk) cbids)))
-              (if (not (car fr))
-                (list nil t)
+           (if (not (car mg)) (list nil t) (expand-inc-alt-loop nil (cdr mg) (cdr stk) cbids (fx- budget 1))))))
+      (t (let* ((tk (car toks)) (k (fxand (car tk) 15)) (rest (cdr toks))) (cond ((fx= k 11)
+            (let ((fr (filter-inc-paths cur (cdr tk) cbids))) (if (not (car fr)) (list nil t)
                 (expand-inc-alt-loop rest (cdr fr) (cons (cons cur nil) stk) cbids (fx- budget 1)))))
-           ((fx= k 12)
-            (if (null stk)
-              (let ((fr (filter-inc-paths cur (cdr tk) cbids)))
+           ((fx= k 12) (if (null stk) (let ((fr (filter-inc-paths cur (cdr tk) cbids)))
                 (if (not (car fr)) (list nil t) (expand-inc-alt-loop rest (cdr fr) nil cbids (fx- budget 1))))
-              (let* ((top (car stk))
-                     (mg (merge-inc-paths-capped cur (cdr top) (len (cdr top)) 64)))
-                (if (not (car mg))
-                  (list nil t)
-                  (let ((fr (filter-inc-paths (car top) (cdr tk) cbids)))
-                    (if (not (car fr))
-                      (list nil t)
-                      (expand-inc-alt-loop rest (cdr fr)
+              (let* ((top (car stk)) (mg (merge-inc-paths-capped cur (cdr top) (len (cdr top)) 64)))
+                (if (not (car mg)) (list nil t) (let ((fr (filter-inc-paths (car top) (cdr tk) cbids)))
+                    (if (not (car fr)) (list nil t) (expand-inc-alt-loop rest (cdr fr)
                                            (cons (cons (car top) (cdr mg)) (cdr stk)) cbids (fx- budget 1))))))))
-           ((fx= k 13)
-            (if (null stk)
-              (expand-inc-alt-loop rest cur nil cbids (fx- budget 1))
-              (let* ((top (car stk))
+           ((fx= k 13) (if (null stk) (expand-inc-alt-loop rest cur nil cbids (fx- budget 1)) (let* ((top (car stk))
                      (mg (merge-inc-paths-capped cur (cdr top) (len (cdr top)) 64)))
-                (if (not (car mg))
-                  (list nil t)
-                  (expand-inc-alt-loop rest (cdr mg) (cdr stk) cbids (fx- budget 1))))))
+                (if (not (car mg)) (list nil t) (expand-inc-alt-loop rest (cdr mg) (cdr stk) cbids (fx- budget 1))))))
            (t (expand-inc-alt-loop rest (cons-inc-paths tk cur nil) stk cbids (fx- budget 1))))))))
-
   ;; Public entry expanding `(11/12/13)` conditional blocks inside `#include` directives into `<= 64` compatible paths.
   (def expand-inc-alt ((toks (list (pair i64 any))) (kp0 (pair (map i64 (list any)) any)) (cbids any) (budget i64))
     -> (list any)
     (expand-inc-alt-loop toks (list (list kp0 nil nil)) nil cbids budget))
-
   ;; True when `toks` contains any NFA alternative marker (`11`, `12`, `13`).
-  (def toks-have-alt-p ((toks (list (pair i64 any)))) -> bool
-    (cond
-      ((null toks) nil)
+  (def toks-have-alt-p ((toks (list (pair i64 any)))) -> bool (cond ((null toks) nil)
       ((let ((k (fxand (car (car toks)) 15))) (or (fx= k 11) (fx= k 12) (fx= k 13))) t)
       (t (toks-have-alt-p (cdr toks)))))
-
   ;; Splits a leading balanced `(11) ... (13)` block from `toks` into `(alt-blk . remainder)` (tail-recursive).
   (def split-leading-alt ((toks (list (pair i64 any))) (depth i64) (acc-rev (list (pair i64 any))))
     -> (pair (list (pair i64 any)) (list (pair i64 any)))
-    (if (null toks)
-      (cons (reverse acc-rev) nil)
-      (let* ((tk (car toks))
-             (k (fxand (car tk) 15))
-             (rest (cdr toks))
+    (if (null toks) (cons (reverse acc-rev) nil) (let* ((tk (car toks)) (k (fxand (car tk) 15)) (rest (cdr toks))
              (na (cons tk acc-rev)))
-        (cond
-          ((fx= k 11) (split-leading-alt rest (fx+ depth 1) na))
-          ((fx= k 13)
-           (if (fx= depth 1)
+        (cond ((fx= k 11) (split-leading-alt rest (fx+ depth 1) na)) ((fx= k 13) (if (fx= depth 1)
              (cons (reverse na) rest)
              (split-leading-alt rest (fx- depth 1) na)))
           (t (split-leading-alt rest depth na))))))
-
   ;; Splits `toks` into `(init-toks . last-tok)` tail-recursively.
   (def split-last-tok ((toks (list (pair i64 any))) (rev-init (list (pair i64 any))))
     -> (pair (list (pair i64 any)) (pair i64 any))
-    (if (null (cdr toks))
-      (cons (reverse rev-init) (car toks))
+    (if (null (cdr toks)) (cons (reverse rev-init) (car toks))
       (split-last-tok (cdr toks) (cons (car toks) rev-init))))
-
-  ;; Splits reversed token stream `rev` ending in `(13)` into `(remaining-rev . trailing-11-to-13-block)` (tail-recursive).
+  ;; Splits reversed token stream `rev` ending in `(13)` into `(remaining-rev . trailing-11-to-13-block)`.
   (def pop-trailing-alt-rev ((rev (list (pair i64 any))) (depth i64) (alt-acc (list (pair i64 any))))
     -> (pair (list (pair i64 any)) (list (pair i64 any)))
-    (if (null rev)
-      (cons nil alt-acc)
-      (let* ((tk (car rev))
-             (k (fxand (car tk) 15))
-             (rest (cdr rev))
+    (if (null rev) (cons nil alt-acc) (let* ((tk (car rev)) (k (fxand (car tk) 15)) (rest (cdr rev))
              (na (cons tk alt-acc)))
-        (cond
-          ((fx= k 13) (pop-trailing-alt-rev rest (fx+ depth 1) na))
-          ((fx= k 11)
-           (if (fx= depth 1)
-             (cons rest na)
+        (cond ((fx= k 13) (pop-trailing-alt-rev rest (fx+ depth 1) na)) ((fx= k 11) (if (fx= depth 1) (cons rest na)
              (pop-trailing-alt-rev rest (fx- depth 1) na)))
           (t (pop-trailing-alt-rev rest depth na))))))
-
   ;; Strips empty-expansion whitespace placemarkers (`k == 9`) from a token list tail-recursively.
-  (def drop-k9-toks ((toks (list (pair i64 any))) (rev (list (pair i64 any)))) -> (list (pair i64 any))
-    (cond
+  (def drop-k9-toks ((toks (list (pair i64 any))) (rev (list (pair i64 any)))) -> (list (pair i64 any)) (cond
       ((null toks) (reverse rev))
       ((fx= (fxand (car (car toks)) 15) 9) (drop-k9-toks (cdr toks) rev))
       (t (drop-k9-toks (cdr toks) (cons (car toks) rev))))))
