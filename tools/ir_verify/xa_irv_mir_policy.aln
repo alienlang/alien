@@ -414,7 +414,7 @@
                (equal lbl "rt_ffi_handle_take") (equal lbl "rt_ffi_handle_put") (equal lbl "rt_ffi_handle_poison")
                (equal lbl "rt_ffi_handle_free") (equal lbl "rt_ffi_handle_valid_p")))
       (105 (equal lbl "rt_ffi_i64_to_val"))
-      (109 (or (equal lbl "rt_ffi_memcpy") (equal lbl "rt_ffi_memeq") (equal lbl "rt_ffi_memset")))
+      (109 (or (equal lbl "rt_ffi_memcpy") (equal lbl "rt_ffi_memeq") (equal lbl "rt_ffi_memmove") (equal lbl "rt_ffi_memset")))
       (110 (equal lbl "rt_ffi_null_ptr"))
       (112 (or (equal lbl "rt_ffi_parse_f64_to") (equal lbl "rt_ffi_parse_i64_to") (equal lbl "rt_ffi_ptr_add")
                (equal lbl "rt_ffi_ptr_null_p")))
@@ -978,7 +978,7 @@
       (105 (if (equal nm "rt_ffi_i64_to_val") 1 -1))
       (108 (if (or (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")) 5 -1))
       (109 (cond
-             ((or (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memset")) 3)
+             ((or (equal nm "rt_ffi_memcpy") (equal nm "rt_ffi_memmove") (equal nm "rt_ffi_memset")) 3)
              ((equal nm "rt_ffi_memeq") 5)
              (t -1)))
       (110 (if (equal nm "rt_ffi_null_ptr") 0 -1))

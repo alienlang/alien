@@ -47,26 +47,27 @@
     ((null attrs) (reverse acc))
     ((let ((a (car attrs)))
        (or (equal a "entry") (equal a "ffi-export") (equal a "sv-nomv") (equal a "sv-nomv-a64")
-           (equal a "raw-mv") (equal a "raw-f64-v2") (equal a "closed-world")
+           (equal a "raw-mv") (equal a "raw-f64-v2") (equal a "fs-stack") (equal a "closed-world")
            (and (symbolp a)
                 (let ((s (symbol-to-string a)))
-                  (or (equal s "raw-mv") (equal s "raw-f64-v2") (equal s "closed-world")
+                  (or (equal s "raw-mv") (equal s "raw-f64-v2") (equal s "fs-stack") (equal s "closed-world")
                       (equal s "sv-nomv") (equal s "sv-nomv-a64"))))
            (and (pairp a)
                 (let ((k (str (car a))))
                   (or (equal k "entry") (equal k "ffi-export") (equal k "ipa-owner")
                       (equal k "sv-nomv") (equal k "sv-nomv-a64")
-                      (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world"))))))
+                      (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "fs-stack") (equal k "closed-world"))))))
      (xa-air-ipa-strip-clone-attrs (cdr attrs) acc))
     (t (xa-air-ipa-strip-clone-attrs (cdr attrs) (cons (car attrs) acc)))))
 ;; Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
-;; flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+;; flags (`raw-mv`, `raw-f64-v2`, `fs-stack`, `closed-world`), since a twin has the same parameters and reps and its redirected call
 ;; sites keep their `(attr abi ...)` clause.
 (def xa-air-ipa-twin-attrs (attrs)
   (let* ((a0 (xa-air-ipa-strip-clone-attrs attrs nil))
          (a1 (if (xa-air-v-has-attr-p attrs "closed-world") (cons "closed-world" a0) a0))
-         (a2 (if (xa-air-v-has-attr-p attrs "raw-mv") (cons "raw-mv" a1) a1)))
-    (if (xa-air-v-has-attr-p attrs "raw-f64-v2") (cons "raw-f64-v2" a2) a2)))
+         (a2 (if (xa-air-v-has-attr-p attrs "raw-mv") (cons "raw-mv" a1) a1))
+         (a3 (if (xa-air-v-has-attr-p attrs "fs-stack") (cons "fs-stack" a2) a2)))
+    (if (xa-air-v-has-attr-p attrs "raw-f64-v2") (cons "raw-f64-v2" a3) a3)))
 ;; Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
 ;; strips `entry`/`ffi-export`, copies `loop-opt`/`no-loop-vec`/`acr-preempt` from `caller-attrs`, and attaches `ipa-owner`.
 (def xa-air-ipa-clone-attrs (attrs caller-attrs own)

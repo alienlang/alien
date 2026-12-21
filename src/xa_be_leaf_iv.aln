@@ -1143,7 +1143,7 @@
                    ((xa-set-has sym " rt_ffi_find_byte rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_write_leb128 rt_ffi_write_zigzag ")
                     (xa-be-leaf-iv-sv t -8 2147483648 t))
                    ((or (equal sym "rt_ffi_crc32") (equal sym "rt_ffi_crc32c") (equal sym "rt_ffi_crc32c_update")) (xa-be-leaf-iv-sv t 0 34359738360 t))
-                   ((xa-set-has sym " rt_ffi_memset rt_ffi_memcpy rt_ffi_copy_at rt_ffi_skip_json_ws rt_ffi_find_json_special ")
+                   ((xa-set-has sym " rt_ffi_memset rt_ffi_memcpy rt_ffi_memmove rt_ffi_copy_at rt_ffi_skip_json_ws rt_ffi_find_json_special ")
                     (xa-be-leaf-iv-sv t 0 2147483648 t)) (t (xa-be-leaf-iv-top)))))))
       ((and (equal op "l.select") (not (or (equal dty "i64") (equal dty "val")))) (list (list 'av d0 (xa-be-leaf-iv-top))))
       ((equal op "l.select") (let ((c (xa-be-leaf-iv-b1-of st oa)))

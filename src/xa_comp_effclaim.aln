@@ -615,7 +615,7 @@
         (and (fx>= n 7) (equal (sub hn 0 7) "strbuf-"))
         (and (fx>= n 10) (equal (sub hn 0 10) "ffi-write-"))
         (and (fx>= n 11) (equal (sub hn 0 11) "ffi-handle-"))
-        (xa-str-in hn "ffi-memcpy" "ffi-memset" "ffi-copy-at" "ffi-state-set" "ffi-alloc-buf" "ffi-free-buf"))))
+        (xa-str-in hn "ffi-memcpy" "ffi-memmove" "ffi-memset" "ffi-copy-at" "ffi-state-set" "ffi-alloc-buf" "ffi-free-buf"))))
 ;; Push expression list `xs` tagged with `(bnd cdepth)` onto the purity/call-graph scanner stack.
 (def- xa-otel-pg-push (xs bnd cd stk)
   (if (null (pairp xs)) stk (xa-otel-pg-push (cdr xs) bnd cd (cons (list (car xs) bnd cd) stk))))
