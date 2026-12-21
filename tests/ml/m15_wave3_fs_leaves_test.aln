@@ -1,0 +1,344 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_wave3_fs_leaves_test.aln
+;;; Direct Pure-Alien boundary, host-integration & adversarial unit suite for all Wave 3
+;;; freestanding Typed Alien-S leaves (--strict-unpriv --verify-ir, 0 undefs, 0 relocs):
+;;;   - Vulkan runtime leaves (ext/ml/kernels/vulkan_spirv_leaves.aln) + unaligned PTX-only host fallback
+;;;   - AlienServe FSM leaves (ext/ml/serve/as_fsm_leaves.aln) + host as_fsm.h 472/473 DFA work-cap parity
+
+(import sh :as sh)
+(import str :as s)
+
+;; Finds a repo-local tool binary under build/ or on PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (if (sh/exec-p local) local (or (sh/which name) name))))
+
+;; Pure-Alien driver preamble + Vulkan freestanding leaf boundary checks.
+(def- vk-driver-src () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c c-vk-rank \"spv_as_vk_type_rank\" ((dt i64)) -> i64)"
+      "(extern-c c-vk-ids \"spv_as_vk_embed_ids_ok\" ((p c-ptr) (n i64) (t i64) (v i64) (k i64)) -> i64)"
+      "(extern-c c-vk-sdpa \"spv_as_vk_sdpa_shape\" ((a c-ptr) (an i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-vk-c3d \"spv_as_vk_copy3d_check\" ((p c-ptr) (pn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-fsm-hash \"as_fsm_hash_u64s\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c c-fsm-eps \"as_fsm_eps_closure\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (m c-ptr) (mn i64)) -> i64)"
+      "(extern-c c-fsm-step \"as_fsm_step_bytes\" ((c c-ptr) (cn i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-fsm-ptl \"as_fsm_prune_tok_live\" ((h c-ptr) (hn i64) (w c-ptr) (wn i64) (m c-ptr) (mn i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- pu32! ((p i64) (o i64) (u i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))"
+      "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) t)"
+      "(def- pu16! ((p i64) (o i64) (u i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255)) t)"
+      "(def- fill-chain! ((hn i64) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (pu16! hn (fx* i 2) (if (fx= i (fx- n 1)) 65534 (fx+ i 1))) (fill-chain! hn (fx+ i 1) n))))"
+      "(def- fill-u32-const! ((p i64) (off i64) (i i64) (n i64) (v i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (pu32! p (fx+ off (fx* i 4)) v) (fill-u32-const! p off (fx+ i 1) n v))))"
+      "(def- test-vk-leaves! () -> bool (!io !ffi)"
+      "  (chk! \"rank discrete\" (fx= (c-vk-rank 2) 5))"
+      "  (chk! \"rank integrated\" (fx= (c-vk-rank 1) 4))"
+      "  (chk! \"rank virtual\" (fx= (c-vk-rank 3) 3))"
+      "  (chk! \"rank cpu\" (fx= (c-vk-rank 4) 2))"
+      "  (chk! \"rank other\" (and (fx= (c-vk-rank 0) 1) (fx= (c-vk-rank 99) 1)))"
+      "  (let ((b (c-calloc 4 8)))"
+      "    (chk! \"ids T=0 ok\" (fx= (c-vk-ids b 0 0 10 0) 1))"
+      "    (pu32! b 0 0) (pu32! b 4 9) (chk! \"u32 valid\" (fx= (c-vk-ids b 8 2 10 0) 1))"
+      "    (pu32! b 4 10) (chk! \"u32 == V reject\" (fx= (c-vk-ids b 8 2 10 0) 0))"
+      "    (pu32! b 0 1) (pu32! b 4 4294967295)"
+      "    (chk! \"i32 -1 reject even when V > 2^31\" (fx= (c-vk-ids b 8 2 3000000000 1) 0))"
+      "    (chk! \"u32 0xFFFFFFFF reject for V=3e9\" (fx= (c-vk-ids b 8 2 3000000000 0) 0))"
+      "    (pu32! b 4 2147483648)"
+      "    (chk! \"i32 INT32_MIN reject\" (fx= (c-vk-ids b 8 2 3000000000 1) 0))"
+      "    (chk! \"u32 2^31 ok for V=3e9\" (fx= (c-vk-ids b 8 2 3000000000 0) 1))"
+      "    (ffi-write-i64 b 0 0) (ffi-write-i64 b 8 99)"
+      "    (chk! \"i64 valid\" (fx= (c-vk-ids b 16 2 100 2) 1))"
+      "    (chk! \"i64 T=2^61 on 8B slice rejects without trap\" (fx= (c-vk-ids b 8 2305843009213693952 100 2) 0))"
+      "    (chk! \"u32 T=2^62 on 4B slice rejects without trap\" (fx= (c-vk-ids b 4 4611686018427387904 100 0) 0))"
+      "    (ffi-write-i64 b 8 -1) (chk! \"i64 negative reject\" (fx= (c-vk-ids b 16 2 100 2) 0))"
+      "    (ffi-write-i64 b 8 100) (chk! \"i64 == V reject\" (fx= (c-vk-ids b 16 2 100 2) 0))"
+      "    (chk! \"short slice reject\" (fx= (c-vk-ids b 12 2 200 2) 0)) (c-free b))"
+      "  (let ((a (c-calloc 7 4)) (o (c-calloc 3 8)))"
+      "    (pu32! a 0 2) (pu32! a 4 8) (pu32! a 8 2) (pu32! a 12 16) (pu32! a 16 32) (pu32! a 20 64) (pu32! a 24 128)"
+      "    (chk! \"sdpa valid\" (fx= (c-vk-sdpa a 28 o 24) 0))"
+      "    (chk! \"sdpa rows=256\" (fx= (ffi-read-i64 o 0) 256))"
+      "    (chk! \"sdpa qe=32768\" (fx= (ffi-read-i64 o 8) 32768))"
+      "    (chk! \"sdpa kve=32768\" (fx= (ffi-read-i64 o 16) 32768))"
+      "    (pu32! a 8 0) (chk! \"sdpa H_kv=0 -> -2\" (fx= (c-vk-sdpa a 28 o 24) -2))"
+      "    (pu32! a 8 3) (chk! \"sdpa H%H_kv!=0 -> -2\" (fx= (c-vk-sdpa a 28 o 24) -2))"
+      "    (pu32! a 8 2) (pu32! a 16 65) (chk! \"sdpa Sk>Sk_cap -> -2\" (fx= (c-vk-sdpa a 28 o 24) -2))"
+      "    (pu32! a 16 32) (pu32! a 0 65536) (pu32! a 4 65536)"
+      "    (chk! \"sdpa B*H overflow -> -7\" (fx= (c-vk-sdpa a 28 o 24) -7)) (c-free a) (c-free o))"
+      "  (let ((p (c-calloc 11 8)) (o (c-calloc 1 8)))"
+      "    (ffi-write-i64 p 0 2) (ffi-write-i64 p 8 3) (ffi-write-i64 p 16 4)"
+      "    (ffi-write-i64 p 24 0) (ffi-write-i64 p 32 12) (ffi-write-i64 p 40 4)"
+      "    (ffi-write-i64 p 48 0) (ffi-write-i64 p 56 12) (ffi-write-i64 p 64 4)"
+      "    (ffi-write-i64 p 72 24) (ffi-write-i64 p 80 24)"
+      "    (chk! \"c3d valid\" (and (fx= (c-vk-c3d p 88 o 8) 0) (fx= (ffi-read-i64 o 0) 24)))"
+      "    (ffi-write-i64 p 64 3) (chk! \"c3d dst_s1<n2 -> -2\" (fx= (c-vk-c3d p 88 o 8) -2))"
+      "    (ffi-write-i64 p 64 4) (ffi-write-i64 p 56 11) (chk! \"c3d dst_s0<plane -> -2\" (fx= (c-vk-c3d p 88 o 8) -2))"
+      "    (ffi-write-i64 p 56 12) (ffi-write-i64 p 72 23) (chk! \"c3d oob src -> -2\" (fx= (c-vk-c3d p 88 o 8) -2))"
+      "    (ffi-write-i64 p 72 24) (ffi-write-i64 p 0 1) (ffi-write-i64 p 8 1) (ffi-write-i64 p 16 4)"
+      "    (pu32! p 32 4294967295) (pu32! p 36 4294967295) (pu32! p 64 4294967295) (pu32! p 68 4294967295)"
+      "    (chk! \"c3d unused UINT64_MAX stride ok\" (and (fx= (c-vk-c3d p 88 o 8) 0) (fx= (ffi-read-i64 o 0) 4)))"
+      "    (ffi-write-i64 p 0 2) (chk! \"c3d used UINT64_MAX stride -> -7\" (fx= (c-vk-c3d p 88 o 8) -7))"
+      "    (ffi-write-i64 p 0 0) (chk! \"c3d n0=0 ok\" (and (fx= (c-vk-c3d p 88 o 8) 0) (fx= (ffi-read-i64 o 0) 0)))"
+      "    (c-free p) (c-free o))"
+      "  (print \"[PASS] Vulkan freestanding Typed Alien-S boundary checks (rank, embed_ids, sdpa, copy3d)\") t)")
+    "\n"))
+
+;; AlienServe FSM freestanding leaf boundary checks + entrypoint.
+(def- fsm-driver-src () -> str
+  (string-join
+    (list
+      "(def- test-fsm-leaves! () -> bool (!io !ffi)"
+      "  (let ((hbuf (c-calloc 2 8)))"
+      "    (ffi-write-i64 hbuf 0 7) (ffi-write-i64 hbuf 8 42)"
+      "    (let ((h1 (c-fsm-hash hbuf 16)))"
+      "      (ffi-write-i64 hbuf 8 43) (chk! \"fnv1a differs on change\" (not (= h1 (c-fsm-hash hbuf 16)))))"
+      "    (c-free hbuf))"
+      "  (let ((csr (c-calloc 8 4)) (bs (c-calloc 1 8)) (ms (c-calloc 28 1)))"
+      "    (pu32! csr 0 3) (pu32! csr 4 2) (pu32! csr 8 0) (pu32! csr 12 1) (pu32! csr 16 2) (pu32! csr 20 2)"
+      "    (pu32! csr 24 1) (pu32! csr 28 2)"
+      "    (ffi-write-i64 bs 0 0) (ffi-write-i64 ms 0 -1) (ffi-write-i64 ms 8 0)"
+      "    (chk! \"eps zero-work UINT64_MAX > max_work=0 fails closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 -1) (ffi-write-i64 ms 8 0)"
+      "    (chk! \"eps UINT64_MAX work with max_work=0 fails closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 0) (ffi-write-i64 ms 8 1)"
+      "    (chk! \"eps work-cap=1 fails closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 0) (ffi-write-i64 ms 8 10)"
+      "    (chk! \"eps work-cap=10 ok\" (and (fx= (c-fsm-eps csr 32 bs 8 ms 28) 1) (fx= (ffi-read-i64 bs 0) 7)))"
+      "    (pu32! csr 12 9) (ffi-write-i64 bs 0 1) (ffi-write-i64 ms 0 0)"
+      "    (chk! \"eps bad csr offsets fail closed\" (fx= (c-fsm-eps csr 32 bs 8 ms 28) 0))"
+      "    (c-free csr) (c-free bs) (c-free ms))"
+      "  (let ((csr (c-calloc 75 4)) (bs (c-calloc 2 8)) (ms (c-calloc (fx+ 16 (fx* 70 4)) 1)))"
+      "    (pu32! csr 0 70) (pu32! csr 4 2)"
+      "    (fill-u32-const! csr 8 0 64 0) (pu32! csr (fx+ 8 (fx* 64 4)) 1) (fill-u32-const! csr 8 65 71 2)"
+      "    (pu32! csr (fx+ 8 (fx* 71 4)) 64) (pu32! csr (fx+ 8 (fx* 72 4)) 69)"
+      "    (ffi-write-u8 bs 7 128) (ffi-write-i64 ms 0 0) (ffi-write-i64 ms 8 10)"
+      "    (chk! \"eps bit63->64->69 ok\" (fx= (c-fsm-eps csr 300 bs 16 ms (fx+ 16 (fx* 70 4))) 1))"
+      "    (chk! \"eps word1 has bits 0 and 5 (33)\" (fx= (ffi-read-i64 bs 8) 33))"
+      "    (c-free csr) (c-free bs) (c-free ms))"
+      "  (let ((csr (c-calloc 11 4)) (bs (c-calloc 1 8)) (ob (c-calloc (fx+ 528 (fx* 256 8)) 1)))"
+      "    (pu32! csr 0 3) (pu32! csr 4 2) (pu32! csr 8 0) (pu32! csr 12 2) (pu32! csr 16 2) (pu32! csr 20 2)"
+      "    (pu32! csr 24 3) (pu32! csr 28 0) (pu32! csr 32 0)"
+      "    (pu32! csr 36 (fxor (fxshl 97 24) 1)) (pu32! csr 40 (fxor (fxshl 98 24) 2))"
+      "    (ffi-write-i64 bs 0 0) (ffi-write-i64 ob 0 -1) (ffi-write-i64 ob 8 0)"
+      "    (chk! \"step zero-work UINT64_MAX > max_work=0 fails closed\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (ffi-write-i64 bs 0 1) (ffi-write-i64 ob 0 -1) (ffi-write-i64 ob 8 0)"
+      "    (chk! \"step UINT64_MAX work with max_work=0 fails closed\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 4)"
+      "    (chk! \"step eps_deg+sym_deg=5 rejects at max_work=4\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (chk! \"step work-cap cleared flag 'a'\" (fx= (ffi-read-u8 ob (fx+ 16 97)) 0))"
+      "    (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 5)"
+      "    (let ((na (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8)))))"
+      "      (chk! \"step n_act==2 at exact max_work=5\" (fx= na 2))"
+      "      (chk! \"step work==5\" (fx= (ffi-read-i64 ob 0) 5))"
+      "      (chk! \"step active[0]=='a'\" (fx= (ffi-read-u8 ob 272) 97))"
+      "      (chk! \"step active[1]=='b'\" (fx= (ffi-read-u8 ob 273) 98))"
+      "      (chk! \"step next['a']==bit1\" (fx= (ffi-read-i64 ob (fx+ 528 (fx* 97 8))) 2))"
+      "      (chk! \"step next['b']==bit2\" (fx= (ffi-read-i64 ob (fx+ 528 (fx* 98 8))) 4))"
+      "      (chk! \"step cleared active_flag['a']\" (fx= (ffi-read-u8 ob (fx+ 16 97)) 0))"
+      "      (chk! \"step cleared active_flag['b']\" (fx= (ffi-read-u8 ob (fx+ 16 98)) 0)))"
+      "    (ffi-write-i64 bs 0 3) (pu32! csr 16 1) (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 20)"
+      "    (chk! \"step bad CSR on state 1 fails closed\" (fx= (c-fsm-step csr 44 bs 8 ob (fx+ 528 (fx* 256 8))) -1))"
+      "    (chk! \"step bad CSR cleaned flag 'a'\" (fx= (ffi-read-u8 ob (fx+ 16 97)) 0))"
+      "    (chk! \"step bad CSR cleaned flag 'b'\" (fx= (ffi-read-u8 ob (fx+ 16 98)) 0))"
+      "    (c-free csr) (c-free bs) (c-free ob))"
+      "  (let ((csr (c-calloc 144 4)) (bs (c-calloc 2 8)) (ob (c-calloc (fx+ 528 (fx* 256 16)) 1)))"
+      "    (pu32! csr 0 70) (pu32! csr 4 1)"
+      "    (fill-u32-const! csr 8 0 64 0) (fill-u32-const! csr 8 64 71 1)"
+      "    (pu32! csr (fx+ 8 (fx* 141 4)) (fxor (fxshl 122 24) 64))"
+      "    (ffi-write-u8 bs 7 128) (ffi-write-i64 ob 0 0) (ffi-write-i64 ob 8 10)"
+      "    (let ((na (c-fsm-step csr 576 bs 16 ob (fx+ 528 (fx* 256 16)))))"
+      "      (chk! \"step bit63->64 n_act==1\" (fx= na 1))"
+      "      (chk! \"step bit63->64 byte=='z'\" (fx= (ffi-read-u8 ob 272) 122))"
+      "      (chk! \"step bit63->64 word0==0\" (fx= (ffi-read-i64 ob (fx+ 528 (fx* 122 16))) 0))"
+      "      (chk! \"step bit63->64 word1==1\" (fx= (ffi-read-i64 ob (fx+ (fx+ 528 (fx* 122 16)) 8)) 1)))"
+      "    (c-free csr) (c-free bs) (c-free ob))"
+      "  (let ((hn (c-calloc 6 2)) (wk (c-calloc 128 1)) (mr (c-calloc 18 1)))"
+      "    (pu16! hn 0 1) (pu16! hn 2 65535) (pu16! hn 4 65534) (pu16! hn 6 65535) (pu16! hn 8 65535) (pu16! hn 10 65535)"
+      "    (pu32! mr 0 3) (pu32! mr 4 2)"
+      "    (let ((ls (c-fsm-ptl hn 12 wk 128 mr 18)))"
+      "      (chk! \"prune_tok_live sparse live_S==2\" (fx= ls 2))"
+      "      (chk! \"remap[0]==0\" (fx= (ffi-read-u16 mr 12) 0))"
+      "      (chk! \"remap[1]==1\" (fx= (ffi-read-u16 mr 14) 1))"
+      "      (chk! \"remap[2]==DEAD(0xFFFF)\" (fx= (ffi-read-u16 mr 16) 65535)))"
+      "    (pu16! hn 4 65535) (chk! \"prune_tok_live sparse all dead -> 0\" (fx= (c-fsm-ptl hn 12 wk 128 mr 18) 0))"
+      "    (c-free hn) (c-free wk) (c-free mr))"
+      "  (let ((hn (c-calloc 70 2)) (wk (c-calloc 1200 1)) (mr (c-calloc 152 1)))"
+      "    (fill-chain! hn 0 70) (pu32! mr 0 70) (pu32! mr 4 1)"
+      "    (let ((ls (c-fsm-ptl hn 140 wk 1200 mr 152)))"
+      "      (chk! \"prune_tok_live sparse S=70 V=1 chain live_S==70\" (fx= ls 70))"
+      "      (chk! \"chain remap[0]==0\" (fx= (ffi-read-u16 mr 12) 0))"
+      "      (chk! \"chain remap[69]==69\" (fx= (ffi-read-u16 mr (fx+ 12 (fx* 69 2))) 69)))"
+      "    (c-free hn) (c-free wk) (c-free mr))"
+      "  (let ((hn (c-calloc 15 2)) (wk (c-calloc 128 1)) (mr (c-calloc 18 1)))"
+      "    (pu16! hn 0 65535) (pu16! hn 2 1) (pu16! hn 4 65535) (pu16! hn 6 65535) (pu16! hn 8 65535)"
+      "    (pu16! hn 10 65535) (pu16! hn 12 65535) (pu16! hn 14 65534) (pu16! hn 16 65535) (pu16! hn 18 65535)"
+      "    (pu16! hn 20 65535) (pu16! hn 22 65535) (pu16! hn 24 65535) (pu16! hn 26 65535) (pu16! hn 28 65535)"
+      "    (pu32! mr 0 3) (pu32! mr 4 5)"
+      "    (let ((ls (c-fsm-ptl hn 30 wk 128 mr 18)))"
+      "      (chk! \"prune_tok_live dense S=3 V=5 live_S==2\" (fx= ls 2))"
+      "      (chk! \"dense remap[0]==0\" (fx= (ffi-read-u16 mr 12) 0))"
+      "      (chk! \"dense remap[1]==1\" (fx= (ffi-read-u16 mr 14) 1))"
+      "      (chk! \"dense remap[2]==DEAD\" (fx= (ffi-read-u16 mr 16) 65535)))"
+      "    (c-free hn) (c-free wk) (c-free mr))"
+      "  (print \"[PASS] AlienServe FSM freestanding Typed Alien-S boundary checks (hash, eps, step, tok_live)\") t)"
+      "(def main () -> i64 (!io !ffi) (test-vk-leaves!) (test-fsm-leaves!) 0)"
+      "")
+    "\n"))
+
+;; Minimal C11 probe verifying PTX-only (no-SPIR-V) rt_vulkan_embed_ids_ok handles unaligned +1B buffers safely.
+(def- vk-nospv-probe-src () -> str
+  (string-join
+    (list
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include \"ext/ml/rt_vulkan_ops.h\""
+      "int main(void) {"
+      "  _Alignas(8) uint8_t raw[32]; memset(raw, 0, sizeof(raw));"
+      "  int64_t v64 = 7; memcpy(raw + 1, &v64, 8);"
+      "  if (!rt_vulkan_embed_ids_ok(raw + 1, 1, 8, RT_VULKAN_ID_I64)) return 1;"
+      "  if (rt_vulkan_embed_ids_ok(raw + 1, 1, 7, RT_VULKAN_ID_I64)) return 2;"
+      "  int32_t v32 = -1; memcpy(raw + 1, &v32, 4);"
+      "  if (rt_vulkan_embed_ids_ok(raw + 1, 1, 3000000000u, RT_VULKAN_ID_I32)) return 3;"
+      "  uint32_t u32 = 0; memcpy(raw + 1, &u32, 4);"
+      "  if (!rt_vulkan_embed_ids_ok(raw + 1, 1, 1, RT_VULKAN_ID_U32)) return 4;"
+      "  return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Minimal C++17 host probe verifying as_fsm.h build_dfa accepts 472 and rejects 473 anyOf number alternatives.
+(def- fsm-host-probe-src () -> str
+  (string-join
+    (list
+      "#include <cstdio>"
+      "#include <string>"
+      "#include \"ext/ml/serve/as_fsm.h\""
+      "static bool run_anyof(int k) {"
+      "  std::string sch = \"{\\\"anyOf\\\":[\";"
+      "  for (int i = 0; i < k; ++i) { if (i) sch += ','; sch += \"{\\\"type\\\":\\\"number\\\"}\"; }"
+      "  sch += \"]}\";"
+      "  as_fsm::JVal jv; as_fsm::JParser jp{sch.c_str(), sch.c_str() + sch.size(), 0};"
+      "  if (!jp.parse_val(jv)) return false;"
+      "  as_fsm::NfaBuilder nb; int s = nb.new_state(), a = nb.new_state();"
+      "  as_fsm::ByteDfa dfa;"
+      "  return nb.compile_schema_node(jv, s, a, 0) && nb.build_dfa(s, a, dfa);"
+      "}"
+      "int main() { return (run_anyof(472) && !run_anyof(473)) ? 0 : 1; }"
+      "")
+    "\n"))
+
+;; Minimal stub cuda_runtime.h for host-only as_fsm.h NfaBuilder::build_dfa compilation.
+(def- cuda-stub-h () -> str
+  (string-join
+    (list
+      "#pragma once"
+      "#include <cstdlib>"
+      "#include <cstring>"
+      "typedef int cudaError_t; typedef void* cudaStream_t;"
+      "#define cudaSuccess 0"
+      "template <typename T> static inline cudaError_t cudaMalloc(T** p, size_t n) { *p = (T*)malloc(n); return 0; }"
+      "static inline cudaError_t cudaFree(void* p) { free(p); return 0; }"
+      "static inline cudaError_t cudaMemset(void* p, int v, size_t n) { memset(p, v, n); return 0; }"
+      "static inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, int k) { (void)k; memcpy(d,s,n); return 0; }"
+      "static inline cudaError_t cudaStreamSynchronize(cudaStream_t s) { (void)s; return 0; }"
+      "#define cudaMemcpyHostToDevice 1"
+      "")
+    "\n"))
+
+;; Probes whether `cc` supports an alignment UBSan trap flag on a minimal stub program.
+;; Returns the supported trap flag string, or "" if neither trap flag is supported.
+(def- probe-align-trap-flag! ((cc str) (tmp str)) -> str (!io !fs !exec)
+  (let* ((stub (sh/path-join tmp "ubsan_flag_probe.c"))
+         (exe (sh/path-join tmp "ubsan_flag_probe"))
+         (_w (write-file stub "int main(void){return 0;}\n"))
+         (f1 "-fsanitize-undefined-trap-on-error")
+         (r1 (sh/exec-cmd (list cc "-std=c11" "-fsanitize=alignment" f1 stub "-o" exe) "")))
+    (if (fx= (at r1 0) 0)
+      f1
+      (let* ((f2 "-fsanitize-trap=alignment")
+             (r2 (sh/exec-cmd (list cc "-std=c11" "-fsanitize=alignment" f2 stub "-o" exe) "")))
+        (if (fx= (at r2 0) 0) f2 "")))))
+
+;; Runs the PTX-only (no-SPIR-V) unaligned embed-id host probe under trapping alignment UBSan.
+;; Checks flag support on a minimal stub first so real C build errors fail closed instead of skipping.
+(def- run-vk-nospv-probe! ((cc str) (tmp str)) -> bool (!io !fs !exec)
+  (let ((trap-flag (probe-align-trap-flag! cc tmp)))
+    (if (fx= (len trap-flag) 0)
+      (progn (print "[SKIP] PTX-only rt_vulkan_embed_ids_ok alignment UBSan check: compiler lacks alignment trap flags") t)
+      (let* ((src (sh/path-join tmp "vk_nospv.c"))
+             (exe (sh/path-join tmp "vk_nospv"))
+             (_w (write-file src (vk-nospv-probe-src)))
+             (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-fsanitize=alignment" trap-flag
+                                    "-I." src "ext/ml/rt_vulkan_ops.c" "-o" exe "-ldl" "-lm") "")))
+        (if (not (fx= (at rc 0) 0))
+          (progn (print-err (cat "[FAIL] PTX-only rt_vulkan_embed_ids_ok build failed: " (at rc 2))) nil)
+          (let ((rr (sh/exec-cmd (list exe) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[PASS] PTX-only (no-SPIR-V) rt_vulkan_embed_ids_ok unaligned +1B trapping alignment UBSan check") t)
+              (progn (print-err (cat "[FAIL] PTX-only rt_vulkan_embed_ids_ok alignment probe: " (at rr 2))) nil))))))))
+
+;; Runs the host-level as_fsm.h 472-accept / 473-reject anyOf DFA work-cap regression when a C++ compiler exists.
+(def- run-fsm-host-probe! ((tmp str) (fsm-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++"))))
+    (if (null cxx)
+      (progn (print "[SKIP] host as_fsm.h 472/473 anyOf probe: no C++ compiler found") t)
+      (let* ((sdir (sh/path-join tmp "stub"))
+             (src (sh/path-join tmp "fsm_host.cpp"))
+             (exe (sh/path-join tmp "fsm_host"))
+             (_m (sh/mkdir-p sdir))
+             (_h (write-file (sh/path-join sdir "cuda_runtime.h") (cuda-stub-h)))
+             (_c (write-file src (fsm-host-probe-src)))
+             (rc (sh/exec-cmd (list (str cxx) "-std=c++17" "-O2" (cat "-I" sdir) "-I."
+                                    src fsm-o "-o" exe "-pthread") ""))
+             (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc)))
+        (if (fx= (at rr 0) 0)
+          (progn (print "[PASS] Host as_fsm.h anyOf 472-accept / 473-reject DFA work-cap parity") t)
+          (progn (print-err (cat "[FAIL] Host as_fsm.h 472/473 probe: " (at rr 2))) nil))))))
+
+;; Entrypoint: builds freestanding leaf objects, runs Pure-Alien boundary checks & host probes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((al (find-tool "alien"))
+        (ar (find-tool "alien-run"))
+        (vf (find-tool "alien-ir-verify"))
+        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] m15_wave3_fs_leaves_test: no C compiler found") 0)
+      (sh/with-temp-dir
+        "m15_w3_fs_leaves"
+        (lambda (tmp)
+          (let* ((vk-o (sh/path-join tmp "vulkan_spirv_leaves.o"))
+                 (fsm-o (sh/path-join tmp "as_fsm_leaves.o"))
+                 (drv-aln (sh/path-join tmp "drv.aln"))
+                 (drv-o (sh/path-join tmp "drv.o"))
+                 (drv-exe (sh/path-join tmp "drv"))
+                 (r1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                        "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"
+                                        "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                                        "--out" vk-o "--alien" al "--verifier" vf) ""))
+                 (r2 (if (fx= (at r1 0) 0)
+                       (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                          "--src" "ext/ml/serve/as_fsm_leaves.aln"
+                                          "--quoted-def" "xa-as-fsm-leaves-src"
+                                          "--out" fsm-o "--alien" al "--verifier" vf) "")
+                       r1))
+                 (_w (if (fx= (at r2 0) 0) (write-file drv-aln (cat (vk-driver-src) "\n" (fsm-driver-src))) nil))
+                 (r3 (if (fx= (at r2 0) 0)
+                       (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) "")
+                       r2))
+                 (r4 (if (fx= (at r3 0) 0)
+                       (sh/exec-cmd (list (str cc) drv-o vk-o fsm-o "-o" drv-exe "-lm" "-lpthread") "")
+                       r3))
+                 (r5 (if (fx= (at r4 0) 0) (sh/exec-cmd (list drv-exe) "") r4)))
+            (if (fx> (len (at r5 1)) 0) (print (s/trim-right (at r5 1))) nil)
+            (if (not (fx= (at r5 0) 0))
+              (progn (print-err (cat "[FAIL] m15_wave3_fs_leaves_test: " (at r5 2))) 1)
+              (if (and (run-vk-nospv-probe! (str cc) tmp) (run-fsm-host-probe! tmp fsm-o))
+                (progn (print "M15_WAVE3_FS_LEAVES_PASSED") 0)
+                1))))))))

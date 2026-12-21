@@ -1,0 +1,730 @@
+;;; tests/ml/m15_bmm_ex_ffi_test.aln
+;;; Pure-Alien FFI C-ABI verification suite for generic BMM_EX RPC and compiled plan op (POP_BMM_EX)
+;;; (replaces ext/ml/test_rt_bmm_ex.c with 100% parity across all CPU, 12-dtype x 4-transpose,
+;;; BATCH_INLINE, PLAN_RUN, 1T==4T multi-thread, validation, Mock CUDA/cuBLAS log, CUDA Graph
+;;; capture/recapture/replay, alpha==0 NaN short-circuit, 20-graph, and hw-guard checks).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.bin_codec :as bc)
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (libalien_ml_rt.so + libmock_cublas.so + POSIX helpers)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+
+(extern-c c-mock-cublas-probe "mock_cublas_probe_bmm_ex_dtypes" ((at i32) (bt i32) (ct i32)) -> i32)
+
+(extern-c c-ffi-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+(extern-c c-ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c c-ffi-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c c-ffi-rpc "alien_ml_ffi_rpc"
+          ((st c-ptr) (cmd c-ptr) (cmd-len u64) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32)
+(extern-c c-ffi-upload "alien_ml_ffi_upload"
+          ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+(extern-c c-ffi-download "alien_ml_ffi_download"
+          ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-ffi-download-f32 "alien_ml_ffi_download_f32"
+          ((st c-ptr) (h i64) (dst c-ptr) (dst-numel i64) (out-n c-ptr)) -> i32)
+(extern-c c-ffi-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h i64) (out c-ptr)) -> i32)
+(extern-c c-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+(extern-c c-ffi-stats "alien_ml_ffi_stats"
+          ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+(extern-c c-ffi-plan-run "alien_ml_ffi_plan_run"
+          ((st c-ptr) (pid i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32)
+           (outs c-ptr) (out-cap i32) (out-n c-ptr)) -> i32)
+(extern-c c-ffi-cg-launch-ex "alien_ml_ffi_cgraph_launch_ex"
+          ((st c-ptr) (gid i32) (do-sync i32) (repeat i32)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Constants, IEEE-754 FP16 / BF16 / FP32 reference helpers
+;; ---------------------------------------------------------------------------
+
+(def- rt-ok () -> i64 0)
+(def- dt-f32 () -> i64 0)
+(def- dt-i32 () -> i64 2)
+(def- dt-f16 () -> i64 7)
+(def- dt-bf16 () -> i64 8)
+
+(def- dt-name ((dt i64)) -> str
+  (cond ((fx= dt 0) "f32") ((fx= dt 8) "bf16") ((fx= dt 7) "f16") (t "unknown")))
+
+(def- dt-size ((dt i64)) -> i64 (if (fx= dt 0) 4 2))
+
+(def- last-err () -> str !ffi
+  (let ((p (c-ffi-last-error)))
+    (if (fx= p 0) "" (let ((m (ffi-read-cstr p 4096))) (if (null m) "" m)))))
+
+(def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
+  (if ok t (error (cat "FAIL: " msg " (last_error=" (last-err) ")"))))
+
+(def- has? ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
+  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
+  t)
+
+(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  t)
+
+(def- f16-subnorm-loop ((mant i64) (e i64)) -> (pair i64 i64)
+  (if (not (fx= (fxand mant 1024) 0))
+    (cons (fxand mant 1023) e)
+    (f16-subnorm-loop (fxshl mant 1) (fx- e 1))))
+
+(def- ref-f16-to-f32 ((h i64)) -> f64
+  (let* ((sign (fxshl (fxand h 32768) 16))
+         (ex (fxand (fxshr h 10) 31))
+         (mant (fxand h 1023)))
+    (cond
+      ((fx= ex 31)
+       (bc/bits-to-f32 (if (fx= mant 0) (fxor sign 2139095040) (fxor sign (fxor 2143289344 (fxshl mant 13))))))
+      ((fx= ex 0)
+       (if (fx= mant 0)
+         (bc/bits-to-f32 sign)
+         (let ((sn (f16-subnorm-loop mant 113)))
+           (bc/bits-to-f32 (fxor sign (fxor (fxshl (cdr sn) 23) (fxshl (car sn) 13)))))))
+      (t (bc/bits-to-f32 (fxor sign (fxor (fxshl (fx+ ex 112) 23) (fxshl mant 13))))))))
+
+(def- ref-f32-to-f16 ((f f64)) -> i64
+  (let* ((u (bc/f32-to-bits f))
+         (sign16 (fxand (fxshr u 16) 32768))
+         (exp32 (fxand (fxshr u 23) 255))
+         (mant23 (fxand u 8388607)))
+    (cond
+      ((fx= exp32 255)
+       (if (fx= mant23 0) (fxor sign16 31744) (fxor sign16 (fxor 32256 (fxshr mant23 13)))))
+      ((fx= exp32 0) sign16)
+      (t
+       (let ((e (fx- exp32 127)))
+         (cond
+           ((fx> e 15) (fxor sign16 31744))
+           ((fx< e -25) sign16)
+           ((fx>= e -14)
+            (let* ((sig24 (fxor 8388608 mant23))
+                   (q0 (fxshr sig24 13))
+                   (rem (fxand sig24 8191))
+                   (q (if (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (if (fx= q 2048)
+                (let ((e2 (fx+ e 1)))
+                  (if (fx> e2 15) (fxor sign16 31744) (fxor sign16 (fxshl (fx+ e2 15) 10))))
+                (fxor sign16 (fxor (fxshl (fx+ e 15) 10) (fxand q 1023))))))
+           (t
+            (let* ((sig24 (fxor 8388608 mant23))
+                   (sh (fx- -1 e))
+                   (q0 (fxshr sig24 sh))
+                   (half (fxshl 1 (fx- sh 1)))
+                   (rem (fxand sig24 (fx- (fxshl 1 sh) 1)))
+                   (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0)))) (fx+ q0 1) q0)))
+              (fxor sign16 q)))))))))
+
+(def- ref-bf16-to-f32 ((b i64)) -> f64
+  (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
+
+(def- ref-f32-to-bf16 ((f f64)) -> i64
+  (let ((u (bc/f32-to-bits f)))
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxand (fxor (fxshr u 16) 64) 65535)
+      (fxand (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16) 65535))))
+
+(def- f32-round ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+(def- ref-load16 ((p i64) (dt i64) (idx i64)) -> f64 !ffi
+  (let ((w (ffi-read-u16 p (fx* idx 2))))
+    (if (fx= dt (dt-bf16)) (ref-bf16-to-f32 w) (ref-f16-to-f32 w))))
+
+(def- ref-encode16 ((x f64) (dt i64)) -> i64
+  (if (fx= dt (dt-bf16)) (ref-f32-to-bf16 x) (ref-f32-to-f16 x)))
+
+;; Exact FP32-accumulated reference BMM_EX matching ref_bmm_ex in C bit-for-bit.
+(def- ref-bmm-k ((ap i64) (adt i64) (bp i64) (bdt i64) (m i64) (n i64) (k i64)
+                 (ta i64) (tb i64) (i i64) (j i64) (p i64) (acc f64)) -> f64 !ffi
+  (if (fx>= p k)
+    acc
+    (let* ((ai (if (not (fx= ta 0)) (fx+ (fx* p m) i) (fx+ (fx* i k) p)))
+           (bi (if (not (fx= tb 0)) (fx+ (fx* j k) p) (fx+ (fx* p n) j)))
+           (av (ref-load16 ap adt ai))
+           (bv (ref-load16 bp bdt bi))
+           (prod (f32-round (f64* av bv)))
+           (acc2 (f32-round (f64+ acc prod))))
+      (ref-bmm-k ap adt bp bdt m n k ta tb i j (fx+ p 1) acc2))))
+
+(def- ref-bmm-cols! ((ap i64) (adt i64) (bp i64) (bdt i64) (c-buf i64) (odt i64)
+                     (c-base i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (alpha f64)
+                     (i i64) (j i64)) -> bool !ffi
+  (if (fx>= j n)
+    t
+    (let* ((acc (ref-bmm-k ap adt bp bdt m n k ta tb i j 0 0.0))
+           (val (f32-round (f64* alpha acc)))
+           (idx (fx+ c-base (fx+ (fx* i n) j))))
+      (cond
+        ((fx= odt (dt-f32)) (put-u32-le! c-buf (fx* idx 4) (bc/f32-to-bits val)))
+        ((fx= odt (dt-bf16)) (put-u16-le! c-buf (fx* idx 2) (ref-f32-to-bf16 val)))
+        (t (put-u16-le! c-buf (fx* idx 2) (ref-f32-to-f16 val))))
+      (ref-bmm-cols! ap adt bp bdt c-buf odt c-base m n k ta tb alpha i (fx+ j 1)))))
+
+(def- ref-bmm-rows! ((ap i64) (adt i64) (bp i64) (bdt i64) (c-buf i64) (odt i64)
+                     (c-base i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (alpha f64)
+                     (i i64)) -> bool !ffi
+  (if (fx>= i m)
+    t
+    (progn
+      (ref-bmm-cols! ap adt bp bdt c-buf odt c-base m n k ta tb alpha i 0)
+      (ref-bmm-rows! ap adt bp bdt c-buf odt c-base m n k ta tb alpha (fx+ i 1)))))
+
+(def- ref-bmm-batches! ((a i64) (adt i64) (b i64) (bdt i64) (c-buf i64) (odt i64)
+                        (batch i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (alpha f64)
+                        (bi i64)) -> bool !ffi
+  (if (fx>= bi batch)
+    t
+    (let ((mk (fx* m k)) (kn (fx* k n)) (mn (fx* m n)))
+      (ref-bmm-rows! (fx+ a (fx* (fx* bi mk) 2)) adt (fx+ b (fx* (fx* bi kn) 2)) bdt
+                     c-buf odt (fx* bi mn) m n k ta tb alpha 0)
+      (ref-bmm-batches! a adt b bdt c-buf odt batch m n k ta tb alpha (fx+ bi 1)))))
+
+(def- ref-bmm-ex! ((a i64) (adt i64) (b i64) (bdt i64) (c-buf i64) (odt i64)
+                   (batch i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (alpha f64)) -> bool !ffi
+  (let ((total (fx* batch (fx* m n))))
+    (cond
+      ((fx= total 0) t)
+      ((or (fx= k 0) (f64= alpha 0.0)) (progn (c-memset c-buf 0 (fx* total (dt-size odt))) t))
+      (t (ref-bmm-batches! a adt b bdt c-buf odt batch m n k ta tb (f32-round alpha) 0)))))
+
+(def- fill-pattern16-loop! ((dst i64) (i i64) (n i64) (dt i64) (seed i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((v (fx- (fxmod (fx+ (fx* i 17) (fx* seed 31)) 19) 9))
+           (f (f32-round (f64+ (f32-round (f64* (f64 v) 0.125))
+                               (f32-round (f64* (f64 (fxmod (fx+ i seed) 5)) 0.0625))))))
+      (put-u16-le! dst (fx* i 2) (ref-encode16 f dt))
+      (fill-pattern16-loop! dst (fx+ i 1) n dt seed))))
+
+(def- fill-u16-range! ((dst i64) (i i64) (n i64) (val i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (put-u16-le! dst (fx* i 2) val) (fill-u16-range! dst (fx+ i 1) n val))))
+
+(def- u32-hex8 ((u i64)) -> str
+  (s/bytes-to-hex (cat (bytes-byte (fxand (fxshr u 24) 255))
+                       (bytes-byte (fxand (fxshr u 16) 255))
+                       (bytes-byte (fxand (fxshr u 8) 255))
+                       (bytes-byte (fxand u 255)))))
+
+;; ---------------------------------------------------------------------------
+;; RPC / upload / download / stats helpers
+;; ---------------------------------------------------------------------------
+
+(def- rpc-raw ((st i64) (cmd str) (cap i64)) -> str (!io !ffi)
+  (let* ((clen (len cmd))
+         (cbuf (c-calloc (fx+ clen 1) 1))
+         (obuf (c-calloc cap 1))
+         (on (c-calloc 1 8))
+         (_w (ffi-write-bytes cbuf clen cmd))
+         (rc (c-ffi-rpc st cbuf clen obuf (fx- cap 1) on))
+         (got (ffi-read-i64 on 0))
+         (resp (if (fx> got 0) (ffi-read-str obuf got) "")))
+    (c-free cbuf)
+    (c-free obuf)
+    (c-free on)
+    (check! (cat "rpc_raw rc: " cmd) (fx= rc (rt-ok)))
+    resp))
+
+(def- rpc-ok-u64 ((st i64) (cmd str)) -> i64 (!io !ffi)
+  (let ((out (rpc-raw st cmd 512)))
+    (check! (cat "RPC failed: " cmd " -> " out) (s/starts-with out "OK "))
+    (let* ((toks (s/split-ws (s/trim out)))
+           (v (if (fx>= (len toks) 3) (s/parse-int-strict (nth 2 toks)) nil)))
+      (check! (cat "RPC u64 parse: " out) (not (null v)))
+      v)))
+
+(def- rpc-expect-err! ((st i64) (cmd str) (substr str)) -> bool (!io !ffi)
+  (let ((out (rpc-raw st cmd 512)))
+    (check! (cat "Expected ERR(" substr ") for '" cmd "', got: " out)
+            (and (s/starts-with out "ERR ") (has? out substr)))))
+
+(def- check-zero-handles! ((st i64)) -> bool (!io !ffi)
+  (let* ((cell (c-calloc 1 8))
+         (rc (c-ffi-stats st cell 0 0))
+         (active (ffi-read-i64 cell 0)))
+    (c-free cell)
+    (check! "active handles == 0" (and (fx= rc (rt-ok)) (fx= active 0)))))
+
+(def- upload-buf! ((st i64) (dt i64) (buf i64) (numel i64)) -> i64 (!io !ffi)
+  (let* ((cell (c-calloc 1 8))
+         (rc (c-ffi-upload st dt buf numel cell))
+         (h (ffi-read-i64 cell 0)))
+    (c-free cell)
+    (check! "alien_ml_ffi_upload" (fx= rc (rt-ok)))
+    h))
+
+(def- download-buf! ((st i64) (h i64) (dst i64) (cap i64) (exp-bytes i64)) -> bool (!io !ffi)
+  (let* ((cell (c-calloc 1 8))
+         (rc (c-ffi-download st h dst cap cell))
+         (got (ffi-read-i64 cell 0)))
+    (c-free cell)
+    (check! "alien_ml_ffi_download" (and (fx= rc (rt-ok)) (fx= got exp-bytes)))))
+
+(def- download-f32! ((st i64) (h i64) (dst i64) (n i64)) -> bool (!io !ffi)
+  (let* ((cell (c-calloc 1 8))
+         (rc (c-ffi-download-f32 st h dst n cell))
+         (got (ffi-read-i64 cell 0)))
+    (c-free cell)
+    (check! "alien_ml_ffi_download_f32" (and (fx= rc (rt-ok)) (fx= got n)))))
+
+(def- free-list! ((st i64) (hs (list i64))) -> bool (!io !ffi)
+  (if (null hs)
+    t
+    (progn (check! "alien_ml_ffi_free" (fx= (c-ffi-free st (car hs)) (rt-ok))) (free-list! st (cdr hs)))))
+
+(def- write-i64-list! ((buf i64) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs)
+    t
+    (progn (ffi-write-i64 buf (fx* i 8) (car xs)) (write-i64-list! buf (cdr xs) (fx+ i 1)))))
+
+(def- plan-run-1! ((st i64) (pid i64) (in-hs (list i64))) -> i64 (!io !ffi)
+  (let* ((nin (len in-hs))
+         (ins (c-calloc nin 8))
+         (outs (c-calloc 1 8))
+         (nout (c-calloc 1 4)))
+    (write-i64-list! ins in-hs 0)
+    (let ((rc (c-ffi-plan-run st pid ins nin 0 0 outs 1 nout))
+          (oh (ffi-read-i64 outs 0))
+          (no (ffi-read-u32 nout 0)))
+      (c-free ins)
+      (c-free outs)
+      (c-free nout)
+      (check! "alien_ml_ffi_plan_run" (and (fx= rc (rt-ok)) (fx= no 1)))
+      oh)))
+
+;; Parses "<key>=<int>" from an INFO/PLAN_INFO reply.
+(def- parse-info-int ((info str) (key str)) -> i64 (!io !ffi)
+  (let* ((pat (cat key "="))
+         (pos (string-find info pat 0))
+         (_c1 (check! (cat "info key present: " key) (fx>= pos 0)))
+         (rest (sub info (fx+ pos (len pat)) (len info)))
+         (tok (car (s/split-ws rest)))
+         (v (s/parse-int-strict tok)))
+    (check! (cat "info int parse: " key) (not (null v)))
+    v))
+
+;; ---------------------------------------------------------------------------
+;; Single BMM_EX verification (CPU or Mock CUDA)
+;; ---------------------------------------------------------------------------
+
+(def- verify-one-bmm-ex! ((st i64) (adt i64) (bdt i64) (odt i64)
+                          (b i64) (m i64) (n i64) (k i64)
+                          (ta i64) (tb i64) (alpha f64) (seed i64)
+                          (extra-tail i64) (use-hex-alpha bool)) -> bool (!io !ffi)
+  (let* ((bmk (fx* b (fx* m k)))
+         (bkn (fx* b (fx* k n)))
+         (bmn (fx* b (fx* m n)))
+         (na (fx+ bmk extra-tail))
+         (nb (fx+ bkn extra-tail))
+         (a-buf (c-calloc (if (fx> na 0) na 1) 2))
+         (b-buf (c-calloc (if (fx> nb 0) nb 1) 2))
+         (a-nan (if (fx= adt (dt-bf16)) 32705 32257))
+         (b-nan (if (fx= bdt (dt-bf16)) 32705 32257)))
+    (fill-pattern16-loop! a-buf 0 bmk adt seed)
+    (fill-pattern16-loop! b-buf 0 bkn bdt (fx+ seed 13))
+    (fill-u16-range! a-buf bmk na a-nan)
+    (fill-u16-range! b-buf bkn nb b-nan)
+    (if (and (f64= alpha 0.0) (fx> bmk 0) (fx> bkn 0))
+      (progn (put-u16-le! a-buf 0 a-nan) (put-u16-le! b-buf 0 b-nan))
+      nil)
+    (let* ((ha (upload-buf! st adt a-buf na))
+           (hb (upload-buf! st bdt b-buf nb))
+           (atok (if use-hex-alpha (cat "0x" (u32-hex8 (bc/f32-to-bits alpha))) (str alpha)))
+           (cmd (cat "V1 1 BMM_EX " (str ha) " " (str hb) " " (str b) " " (str m) " " (str n) " "
+                     (str k) " " (str ta) " " (str tb) " " (dt-name odt) " " atok))
+           (hc (rpc-ok-u64 st cmd))
+           (view (c-calloc 1 64))
+           (vrc (c-ffi-tensor-view st hc view))
+           (v-numel (ffi-read-i64 view 24))
+           (v-dtype (ffi-read-u32 view 40)))
+      (c-free view)
+      (check! "tensor_view dtype & numel" (and (fx= vrc (rt-ok)) (fx= v-dtype odt) (fx= v-numel bmn)))
+      (let* ((out-bytes (fx* bmn (dt-size odt)))
+             (alloc-sz (if (fx> out-bytes 0) out-bytes 1))
+             (got (c-calloc alloc-sz 1))
+             (ref (c-calloc alloc-sz 1)))
+        (download-buf! st hc got alloc-sz out-bytes)
+        (ref-bmm-ex! a-buf adt b-buf bdt ref odt b m n k ta tb alpha)
+        (if (fx> out-bytes 0)
+          (check! (cat "BMM_EX bit-exact mismatch a=" (dt-name adt) " b=" (dt-name bdt)
+                       " out=" (dt-name odt) " ta=" (str ta) " tb=" (str tb))
+                  (fx= (c-memcmp got ref out-bytes) 0))
+          t)
+        (c-free got)
+        (c-free ref))
+      (free-list! st (list hc hb ha)))
+    (c-free a-buf)
+    (c-free b-buf)
+    t))
+
+;; Sweeps all 12 (A_dt, B_dt, out_dt) x 4 (ta, tb) = 48 combos.
+(def- sweep-48-loop! ((st i64) (alphas (vec f64)) (tail i64) (idx i64) (seed i64)) -> bool (!io !ffi)
+  (if (fx>= idx 48)
+    t
+    (let* ((ai (fx/ idx 24))
+           (r1 (fxmod idx 24))
+           (bi (fx/ r1 12))
+           (r2 (fxmod r1 12))
+           (oi (fx/ r2 4))
+           (r3 (fxmod r2 4))
+           (ta (fx/ r3 2))
+           (tb (fxmod r3 2))
+           (adt (if (fx= ai 0) (dt-bf16) (dt-f16)))
+           (bdt (if (fx= bi 0) (dt-bf16) (dt-f16)))
+           (odt (cond ((fx= oi 0) (dt-f32)) ((fx= oi 1) (dt-bf16)) (t (dt-f16))))
+           (alpha (at alphas (fxmod seed 4))))
+      (verify-one-bmm-ex! st adt bdt odt 3 5 7 4 ta tb alpha seed tail (not (fx= (fxand seed 1) 0)))
+      (sweep-48-loop! st alphas tail (fx+ idx 1) (fx+ seed 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Validation & empty geometry checks (shared by CPU and Mock CUDA)
+;; ---------------------------------------------------------------------------
+
+(def- empty-outs-loop! ((st i64) (oi i64)) -> bool (!io !ffi)
+  (if (fx>= oi 3)
+    t
+    (let ((odt (cond ((fx= oi 0) (dt-f32)) ((fx= oi 1) (dt-bf16)) (t (dt-f16)))))
+      (verify-one-bmm-ex! st (dt-bf16) (dt-f16) odt 0 3 4 5 0 0 1.0 1 0 nil)
+      (verify-one-bmm-ex! st (dt-f16) (dt-bf16) odt 2 0 4 5 1 0 0.5 2 0 nil)
+      (verify-one-bmm-ex! st (dt-bf16) (dt-bf16) odt 2 3 0 5 0 1 -1.0 3 0 nil)
+      (verify-one-bmm-ex! st (dt-f16) (dt-f16) odt 2 3 4 0 1 1 2.0 4 0 nil)
+      (empty-outs-loop! st (fx+ oi 1)))))
+
+(def- check-short-forms! ((st i64) (hx i64) (hy i64) (forms (list (pair str f64)))) -> bool (!io !ffi)
+  (if (null forms)
+    t
+    (let* ((f (car forms))
+           (h (rpc-ok-u64 st (cat "V1 1 BMM_EX " (str hx) " " (str hy) " 1 1 1 1 " (car f))))
+           (vbuf (c-calloc 1 4)))
+      (download-buf! st h vbuf 4 4)
+      (let ((got (bc/bits-to-f32 (ffi-read-u32 vbuf 0))))
+        (c-free vbuf)
+        (check! (cat "short form " (car f)) (f64= got (cdr f))))
+      (free-list! st (list h))
+      (check-short-forms! st hx hy (cdr forms)))))
+
+(def- test-validation-and-empty! ((st i64)) -> bool (!io !ffi)
+  (empty-outs-loop! st 0)
+  (let* ((z32 (c-calloc 8 4))
+         (hbf (upload-buf! st (dt-bf16) z32 8))
+         (hf16 (upload-buf! st (dt-f16) z32 8))
+         (hf32 (upload-buf! st (dt-f32) z32 8))
+         (hi32 (upload-buf! st (dt-i32) z32 8))
+         (b2 (c-calloc 1 2))
+         (b3 (c-calloc 1 2))
+         (_w2 (put-u16-le! b2 0 16384))
+         (_w3 (put-u16-le! b3 0 16896))
+         (hx (upload-buf! st (dt-bf16) b2 1))
+         (hy (upload-buf! st (dt-f16) b3 1)))
+    (c-free z32)
+    (c-free b2)
+    (c-free b3)
+    (check-short-forms! st hx hy (list (cons "f32" 6.0) (cons "f32 0.5" 3.0) (cons "0 0 f32" 6.0)))
+    (let* ((pid (rpc-ok-u64 st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 1 1 1 f32"))
+           (oh (plan-run-1! st pid (list hx hy)))
+           (vbuf (c-calloc 1 4)))
+      (download-buf! st oh vbuf 4 4)
+      (check! "short form plan == 6.0" (f64= (bc/bits-to-f32 (ffi-read-u32 vbuf 0)) 6.0))
+      (c-free vbuf)
+      (free-list! st (list oh))
+      (check! "plan free short" (s/starts-with (rpc-raw st (cat "V1 2 PLAN_FREE " (str pid)) 256) "OK ")))
+    (free-list! st (list hx hy))
+    (let ((sbf (str hbf)) (sf16 (str hf16)) (sf32 (str hf32)) (si32 (str hi32)))
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2") "ERR_PARSE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 f32 1.0 extra") "ERR_PARSE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sf32 " " sf16 " 1 2 2 2 0 0 f32 1.0") "BAD_DTYPE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " si32 " 1 2 2 2 0 0 f32 1.0") "BAD_DTYPE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 f64 1.0") "BAD_DTYPE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 i32 1.0") "BAD_DTYPE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 bogus 1.0") "ERR_PARSE")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 2 0 f32 1.0") "ERR_INVALID_ARG")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 -1 f32 1.0") "ERR_INVALID_ARG")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 f32 0x7fc00000") "ERR_INVALID_ARG")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 f32 0x7f800000") "ERR_INVALID_ARG")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 f32 nan") "ERR_INVALID_ARG")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2 2 2 0 0 f32 inf") "ERR_INVALID_ARG")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " -1 2 2 2 0 0 f32 1.0") "SHAPE_MISMATCH")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1 2147483648 1 1 0 0 f32 1.0") "SHAPE_MISMATCH")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 1000000 1000000 1000000 1 0 0 f32 1.0") "SHAPE_MISMATCH")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX " sbf " " sf16 " 2 3 2 2 0 0 f32 1.0") "SHAPE_MISMATCH")
+      (rpc-expect-err! st (cat "V1 1 BMM_EX 99999999 " sf16 " 1 2 2 2 0 0 f32 1.0") "ERR_STALE_HANDLE"))
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2" "ERR_PARSE")
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 2 0 f32 1.0" "ERR_PARSE")
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 0 0 i32 1.0" "ERR_PARSE")
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2 2 2 0 0 f32 0x7fc00000" "ERR_PARSE")
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 -1 2 2 2 0 0 f32 1.0" "ERR_PARSE")
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1 2147483648 2 2 0 0 f32 1.0" "ERR_PARSE")
+    (rpc-expect-err! st "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 1000000 1000000 1000000 1 0 0 f32 1.0" "ERR_PARSE")
+    (free-list! st (list hi32 hf32 hf16 hbf))
+    (check-zero-handles! st)))
+
+;; ---------------------------------------------------------------------------
+;; CPU Suite
+;; ---------------------------------------------------------------------------
+
+(def- run-plan-3iters! ((st i64) (pid i64) (ins (list i64)) (ref2 i64) (iter i64)) -> bool (!io !ffi)
+  (if (fx>= iter 3)
+    t
+    (let ((oh (plan-run-1! st pid ins))
+          (got2 (c-calloc 18 4)))
+      (download-f32! st oh got2 18)
+      (check! "cpu plan chained bit-exact" (fx= (c-memcmp got2 ref2 72) 0))
+      (c-free got2)
+      (free-list! st (list oh))
+      (run-plan-3iters! st pid ins ref2 (fx+ iter 1)))))
+
+(def- run-mt-one! ((threads i64) (a i64) (bm i64) (dst i64) (b i64) (m i64) (n i64) (k i64)) -> bool (!io !ffi)
+  (let* ((bmk (fx* b (fx* m k)))
+         (bkn (fx* b (fx* k n)))
+         (bmn (fx* b (fx* m n)))
+         (ts (c-ffi-create "cpu" threads))
+         (_c (check! "mt cpu create" (not (fx= ts 0))))
+         (tha (upload-buf! ts (dt-bf16) a bmk))
+         (thb (upload-buf! ts (dt-f16) bm bkn))
+         (cmd (cat "V1 1 BMM_EX " (str tha) " " (str thb) " " (str b) " " (str m) " "
+                   (str n) " " (str k) " 0 1 f32 0.25"))
+         (thc (rpc-ok-u64 ts cmd)))
+    (download-f32! ts thc dst bmn)
+    (free-list! ts (list thc thb tha))
+    (check-zero-handles! ts)
+    (check! "mt cpu destroy" (fx= (c-ffi-destroy ts) (rt-ok)))))
+
+(def- run-mt-shape! ((b i64) (m i64) (n i64) (k i64) (si i64)) -> bool (!io !ffi)
+  (let* ((bmk (fx* b (fx* m k)))
+         (bkn (fx* b (fx* k n)))
+         (bmn (fx* b (fx* m n)))
+         (a (c-calloc bmk 2))
+         (bm (c-calloc bkn 2))
+         (o1 (c-calloc bmn 4))
+         (o4 (c-calloc bmn 4)))
+    (fill-pattern16-loop! a 0 bmk (dt-bf16) (fx+ 200 si))
+    (fill-pattern16-loop! bm 0 bkn (dt-f16) (fx+ 300 si))
+    (run-mt-one! 1 a bm o1 b m n k)
+    (run-mt-one! 4 a bm o4 b m n k)
+    (check! "1T == 4T bit-exact" (fx= (c-memcmp o1 o4 (fx* bmn 4)) 0))
+    (c-free a) (c-free bm) (c-free o1) (c-free o4)
+    t))
+
+(def- test-cpu-suite! () -> bool (!io !ffi)
+  (let ((st (c-ffi-create "cpu" 2)))
+    (check! "cpu create" (not (fx= st 0)))
+    (sweep-48-loop! st (vec 1.0 0.125 -0.75 0.0) 5 0 1)
+    ;; Chained BATCH_INLINE with DONATE and r:0 -> second BMM_EX
+    (let* ((a0 (c-calloc 24 2)) (b0 (c-calloc 40 2)) (c0 (c-calloc 30 2))
+           (mid (c-calloc 30 2)) (ref2 (c-calloc 18 4)) (got2 (c-calloc 18 4)))
+      (fill-pattern16-loop! a0 0 24 (dt-bf16) 101)
+      (fill-pattern16-loop! b0 0 40 (dt-f16) 102)
+      (fill-pattern16-loop! c0 0 30 (dt-bf16) 103)
+      (ref-bmm-ex! a0 (dt-bf16) b0 (dt-f16) mid (dt-f16) 2 3 5 4 0 0 0.5)
+      (ref-bmm-ex! mid (dt-f16) c0 (dt-bf16) ref2 (dt-f32) 2 3 3 5 0 0 -0.25)
+      (let* ((ha (upload-buf! st (dt-bf16) a0 24))
+             (hb (upload-buf! st (dt-f16) b0 40))
+             (hc (upload-buf! st (dt-bf16) c0 30))
+             (bcmd (cat "V1 7 BATCH_INLINE DONATE 3 " (str ha) " " (str hb) " " (str hc)
+                        ";OUTPUTS 1 1;NOPS 2;BMM_EX h:" (str ha) " h:" (str hb)
+                        " 2 3 5 4 0 0 f16 0.5;BMM_EX r:0 h:" (str hc) " 2 3 3 5 0 0 f32 -0.25"))
+             (hout (rpc-ok-u64 st bcmd)))
+        (download-f32! st hout got2 18)
+        (check! "batch donate bit-exact" (fx= (c-memcmp got2 ref2 72) 0))
+        (free-list! st (list hout))
+        (check-zero-handles! st))
+      ;; Compiled CPU plan with 2 chained BMM_EX ops (3 runs)
+      (let* ((pid (rpc-ok-u64 st
+                              "V1 8 PLAN_CREATE_INLINE INPUTS 3;OUTPUTS 1 1;NOPS 2;BMM_EX p:0 p:1 2 3 5 4 0 0 f16 0.5;BMM_EX r:0 p:2 2 3 3 5 0 0 f32 -0.25"))
+             (ha (upload-buf! st (dt-bf16) a0 24))
+             (hb (upload-buf! st (dt-f16) b0 40))
+             (hc (upload-buf! st (dt-bf16) c0 30)))
+        (run-plan-3iters! st pid (list ha hb hc) ref2 0)
+        (check! "cpu plan free" (s/starts-with (rpc-raw st (cat "V1 9 PLAN_FREE " (str pid)) 256) "OK "))
+        (free-list! st (list ha hb hc)))
+      (c-free a0) (c-free b0) (c-free c0) (c-free mid) (c-free ref2) (c-free got2))
+    (test-validation-and-empty! st)
+    (check! "cpu destroy" (fx= (c-ffi-destroy st) (rt-ok))))
+  (run-mt-shape! 8 64 64 128 0)
+  (run-mt-shape! 1 128 128 256 1)
+  (print "[PASS] BMM_EX CPU suite (all 12 dtypes x 4 transposes, plans, batch, 1T==4T, validation)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Mock CUDA / cuBLAS Suite
+;; ---------------------------------------------------------------------------
+
+(def- run-cg-phase! ((st i64) (pid i64) (phase i64) (iter i64)) -> bool (!io !ffi)
+  (if (fx>= iter 3)
+    t
+    (let* ((bdt (if (fx= phase 0) (dt-bf16) (dt-f16)))
+           (a (c-calloc 60 2)) (b (c-calloc 84 2))
+           (got16 (c-calloc 105 2)) (ref16 (c-calloc 105 2)))
+      (fill-pattern16-loop! a 0 60 (dt-bf16) (fx+ (fx+ 400 (fx* phase 50)) iter))
+      (fill-pattern16-loop! b 0 84 bdt (fx+ (fx+ 500 (fx* phase 50)) iter))
+      (let* ((ha (upload-buf! st (dt-bf16) a 60))
+             (hb (upload-buf! st bdt b 84))
+             (oh (plan-run-1! st pid (list ha hb))))
+        (download-buf! st oh got16 210 210)
+        (ref-bmm-ex! a (dt-bf16) b bdt ref16 (dt-bf16) 3 5 7 4 0 1 -0.25)
+        (check! "cg phase bit-exact" (fx= (c-memcmp got16 ref16 210) 0))
+        (free-list! st (list oh hb ha)))
+      (c-free a) (c-free b) (c-free got16) (c-free ref16)
+      (run-cg-phase! st pid phase (fx+ iter 1)))))
+
+(def- run-cg-chain! ((st i64) (pid2 i64) (iter i64)) -> bool (!io !ffi)
+  (if (fx>= iter 3)
+    t
+    (let* ((a2 (c-calloc 24 2)) (b2 (c-calloc 40 2)) (c2 (c-calloc 40 2))
+           (mid2 (c-calloc 30 2)) (got-c2 (c-calloc 24 2)) (ref-c2 (c-calloc 24 2)))
+      (fill-pattern16-loop! a2 0 24 (dt-bf16) (fx+ 700 iter))
+      (fill-pattern16-loop! b2 0 40 (dt-f16) (fx+ 750 iter))
+      (fill-pattern16-loop! c2 0 40 (dt-bf16) (fx+ 800 iter))
+      (let* ((h0 (upload-buf! st (dt-bf16) a2 24))
+             (h1 (upload-buf! st (dt-f16) b2 40))
+             (h2 (upload-buf! st (dt-bf16) c2 40))
+             (oh (plan-run-1! st pid2 (list h0 h1 h2))))
+        (download-buf! st oh got-c2 48 48)
+        (ref-bmm-ex! a2 (dt-bf16) b2 (dt-f16) mid2 (dt-bf16) 2 3 5 4 1 0 0.5)
+        (ref-bmm-ex! mid2 (dt-bf16) c2 (dt-bf16) ref-c2 (dt-f16) 2 3 4 5 0 1 -0.75)
+        (check! "cg chain bit-exact" (fx= (c-memcmp got-c2 ref-c2 48) 0))
+        (free-list! st (list oh h2 h1 h0)))
+      (c-free a2) (c-free b2) (c-free c2) (c-free mid2) (c-free got-c2) (c-free ref-c2)
+      (run-cg-chain! st pid2 (fx+ iter 1)))))
+
+(def- check-zero-u16-loop ((p i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t) ((not (fx= (ffi-read-u16 p (fx* i 2)) 0)) nil) (t (check-zero-u16-loop p (fx+ i 1) n))))
+
+(def- make-20-graphs! ((st i64) (ha i64) (hb i64) (hc i64) (g i64) (acc (list i64))) -> (list i64) (!io !ffi)
+  (if (fx>= g 20)
+    (reverse acc)
+    (progn
+      (check! "cgraph begin" (s/starts-with (rpc-raw st "V1 30 CGRAPH_BEGIN" 256) "OK "))
+      (check! "gemm_into"
+              (s/starts-with (rpc-raw st (cat "V1 31 GEMM_INTO " (str ha) " " (str hb) " " (str hc) " 2 2 2 1 0") 256) "OK "))
+      (let ((gid (rpc-ok-u64 st "V1 32 CGRAPH_END")))
+        (check! "gid > 0" (fx> gid 0))
+        (make-20-graphs! st ha hb hc (fx+ g 1) (cons gid acc))))))
+
+(def- launch-graphs! ((st i64) (gids (list i64))) -> bool (!io !ffi)
+  (if (null gids)
+    t
+    (progn
+      (check! "cgraph launch" (fx= (c-ffi-cg-launch-ex st (car gids) 1 1) (rt-ok)))
+      (launch-graphs! st (cdr gids)))))
+
+(def- free-graphs! ((st i64) (gids (list i64))) -> bool (!io !ffi)
+  (if (null gids)
+    t
+    (progn
+      (check! "cgraph free" (s/starts-with (rpc-raw st (cat "V1 34 CGRAPH_FREE " (str (car gids))) 256) "OK "))
+      (free-graphs! st (cdr gids)))))
+
+(def- test-mock-cuda-suite! ((mock-cuda str) (mock-cublas str) (log-path str)) -> bool (!io !fs !fs-ro !ffi)
+  (write-file log-path "")
+  (check! "setenv ALLOW_MOCK" (fx= (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1) 0))
+  (check! "setenv CUDA_LIB" (fx= (c-setenv "ALIEN_ML_CUDA_LIB" mock-cuda 1) 0))
+  (check! "setenv CUBLAS_LIB" (fx= (c-setenv "ALIEN_ML_CUBLAS_LIB" mock-cublas 1) 0))
+  (check! "setenv CUBLAS_LOG" (fx= (c-setenv "ALIEN_ML_MOCK_CUBLAS_LOG" log-path 1) 0))
+  (check! "setenv PLAN_CGRAPH" (fx= (c-setenv "ALIEN_ML_PLAN_CGRAPH" "1" 1) 0))
+  (let ((st (c-ffi-create "cuda" 0)))
+    (check! "cuda create" (not (fx= st 0)))
+    (let ((info (rpc-raw st "V1 1 INFO" 4096)))
+      (check! "backend=cuda" (has? info "backend=cuda"))
+      (check! "cublas=1" (has? info "cublas=1"))
+      (check! "cublas_gemm_ex=1" (has? info "cublas_gemm_ex=1")))
+    (sweep-48-loop! st (vec 1.0 -0.375 0.25 0.0) 6 0 10)
+    ;; Inspect mock cuBLAS call log
+    (let ((log-txt (read-file log-path)))
+      (check! "log bf16->bf16" (has? log-txt "cublasGemmStridedBatchedEx m=7 n=5 k=4 batch=3 atype=14 btype=14 ctype=14"))
+      (check! "log bf16->f32" (has? log-txt "cublasGemmStridedBatchedEx m=7 n=5 k=4 batch=3 atype=14 btype=14 ctype=0"))
+      (check! "log f16->f16" (has? log-txt "cublasGemmStridedBatchedEx m=7 n=5 k=4 batch=3 atype=2 btype=2 ctype=2"))
+      (check! "log f16->f32" (has? log-txt "cublasGemmStridedBatchedEx m=7 n=5 k=4 batch=3 atype=2 btype=2 ctype=0"))
+      (check! "log f32->f32" (has? log-txt "cublasGemmStridedBatchedEx m=7 n=5 k=4 batch=3 atype=0 btype=0 ctype=0"))
+      (check! "no mixed 14,2" (not (has? log-txt "atype=14 btype=2")))
+      (check! "no mixed 2,14" (not (has? log-txt "atype=2 btype=14")))
+      (check! "no cross 14,14->2" (not (has? log-txt "atype=14 btype=14 ctype=2")))
+      (check! "no cross 2,2->14" (not (has? log-txt "atype=2 btype=2 ctype=14"))))
+    ;; CUDA Graph plan test 1: dtype change triggers recapture (2 captures, 4 replays)
+    (let ((pid (rpc-ok-u64 st
+                           "V1 20 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 3 5 7 4 0 1 bf16 -0.25")))
+      (run-cg-phase! st pid 0 0)
+      (run-cg-phase! st pid 1 0)
+      (let ((pinfo (rpc-raw st (cat "V1 21 PLAN_INFO " (str pid)) 512)))
+        (check! "pinfo OK" (s/starts-with pinfo "OK "))
+        (check! "pinfo captures==2" (fx= (parse-info-int pinfo "captures") 2))
+        (check! "pinfo replays==4" (fx= (parse-info-int pinfo "replays") 4)))
+      ;; CUDA Graph plan test 2: 2-step chained plan (1 capture, 2 replays)
+      (let ((pid2 (rpc-ok-u64 st
+                              "V1 22 PLAN_CREATE_INLINE INPUTS 3;OUTPUTS 1 1;NOPS 2;BMM_EX p:0 p:1 2 3 5 4 1 0 bf16 0.5;BMM_EX r:0 p:2 2 3 4 5 0 1 f16 -0.75")))
+        (run-cg-chain! st pid2 0)
+        (let ((pinfo2 (rpc-raw st (cat "V1 23 PLAN_INFO " (str pid2)) 512)))
+          (check! "pinfo2 captures==1" (fx= (parse-info-int pinfo2 "captures") 1))
+          (check! "pinfo2 replays==2" (fx= (parse-info-int pinfo2 "replays") 2)))
+        (check! "free pid" (s/starts-with (rpc-raw st (cat "V1 24 PLAN_FREE " (str pid)) 256) "OK "))
+        (check! "free pid2" (s/starts-with (rpc-raw st (cat "V1 25 PLAN_FREE " (str pid2)) 256) "OK "))))
+    (test-validation-and-empty! st)
+    ;; Regression: alpha == 0.0 / -0.0 short-circuits without calling cuBLAS
+    (write-file log-path "")
+    (let ((an (c-calloc 8 2)) (bn (c-calloc 8 2)) (gz (c-calloc 8 2)))
+      (fill-u16-range! an 0 8 32705)
+      (fill-u16-range! bn 0 8 32257)
+      (let ((ha (upload-buf! st (dt-bf16) an 8))
+            (hb (upload-buf! st (dt-f16) bn 8)))
+        (let ((hz1 (rpc-ok-u64 st (cat "V1 26 BMM_EX " (str ha) " " (str hb) " 2 2 2 2 0 0 f16 0.0"))))
+          (c-memset gz 85 16)
+          (download-buf! st hz1 gz 16 16)
+          (check! "alpha=0.0 exact zeros" (check-zero-u16-loop gz 0 8))
+          (free-list! st (list hz1)))
+        (let ((hz2 (rpc-ok-u64 st (cat "V1 26 BMM_EX " (str ha) " " (str hb) " 2 2 2 2 0 0 f16 -0.0"))))
+          (c-memset gz 85 16)
+          (download-buf! st hz2 gz 16 16)
+          (check! "alpha=-0.0 exact zeros" (check-zero-u16-loop gz 0 8))
+          (free-list! st (list hz2)))
+        (check! "alpha=0 never calls cuBLAS" (not (has? (read-file log-path) "cublasGemmStridedBatchedEx")))
+        (free-list! st (list ha hb)))
+      (c-free an) (c-free bn) (c-free gz))
+    ;; 20 simultaneously live mock-CUDA GEMM CUDA Graphs
+    (let ((ma (c-calloc 4 4)) (mb (c-calloc 4 4)) (mc (c-calloc 4 4)))
+      (put-u32-le! ma 0 (bc/f32-to-bits 1.0)) (put-u32-le! ma 4 (bc/f32-to-bits 3.0))
+      (put-u32-le! ma 8 (bc/f32-to-bits 2.0)) (put-u32-le! ma 12 (bc/f32-to-bits 4.0))
+      (put-u32-le! mb 0 (bc/f32-to-bits 5.0)) (put-u32-le! mb 4 (bc/f32-to-bits 6.0))
+      (put-u32-le! mb 8 (bc/f32-to-bits 7.0)) (put-u32-le! mb 12 (bc/f32-to-bits 8.0))
+      (put-u32-le! mc 0 (bc/f32-to-bits 19.0)) (put-u32-le! mc 4 (bc/f32-to-bits 22.0))
+      (put-u32-le! mc 8 (bc/f32-to-bits 43.0)) (put-u32-le! mc 12 (bc/f32-to-bits 50.0))
+      (let* ((ha (upload-buf! st (dt-f32) ma 4))
+             (hb (upload-buf! st (dt-f32) mb 4))
+             (hc (upload-buf! st (dt-f32) mc 4))
+             (gids (make-20-graphs! st ha hb hc 0 nil)))
+        (launch-graphs! st gids)
+        (free-graphs! st gids)
+        (free-list! st (list ha hb hc)))
+      (c-free ma) (c-free mb) (c-free mc))
+    (check! "cuda destroy" (fx= (c-ffi-destroy st) (rt-ok))))
+  ;; Mock cuBLAS hardware dtype guard: CUDA_R_16BF=14, CUDA_R_16F=2, CUDA_R_32F=0 -> NOT_SUPPORTED(15)
+  (check! "hw guard mixed 16BF/16F -> 15" (fx= (c-mock-cublas-probe 14 2 0) 15))
+  (check! "hw guard cross 16BF/16BF->16F -> 15" (fx= (c-mock-cublas-probe 14 14 2) 15))
+  (check! "hw guard cross 16F/16F->16BF -> 15" (fx= (c-mock-cublas-probe 2 2 14) 15))
+  (print "[PASS] BMM_EX mock CUDA/cuBLAS suite (12 dtypes x 4 transposes, cuBLAS log, CUDA Graph capture/replay, hw guard)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av)))
+         (n (len args)))
+    (test-cpu-suite!)
+    (cond
+      ((fx= n 3) (progn (test-mock-cuda-suite! (nth 0 args) (nth 1 args) (nth 2 args)) 0))
+      ((fx= n 0) 0)
+      (t (progn (print-err "Usage: m15_bmm_ex_ffi_test [mock_libcuda.so libmock_cublas.so cublas.log]") 2)))))

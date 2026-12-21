@@ -688,8 +688,8 @@
     )
     "\n"))
 
-;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, mock libcublasLt.so.12, and test_rt_fp8_lt.
-(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, mock libcublasLt.so.12, and Pure-Alien m18_fp8_lt_cabi_test.
+(def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
   (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
          (env-lib (if (stringp raw-lib) raw-lib ""))
          (reuse-lib (and (fx> (len env-lib) 0)
@@ -703,7 +703,7 @@
          (mock-lt-src (sh/path-join mock-dir "mock_libcublaslt.c"))
          (mock-lt (sh/path-join mock-dir "libcublasLt.so.12"))
          (_wlt (write-file mock-lt-src (mock-cublaslt-source)))
-         (test-bin (sh/path-join tmp "test_rt_fp8_lt"))
+         (test-bin (sh/path-join tmp "m18_fp8_lt_cabi_test"))
          (probe-src (sh/path-join tmp "live_fp8_gpu_probe.c"))
          (probe-bin (sh/path-join tmp "live_fp8_gpu_probe"))
          (_wpr (write-file probe-src (live-gpu-probe-source)))
@@ -734,13 +734,12 @@
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" mock-lt-src "-o" mock-lt)
                          nil nil))
-         (ok4 (run-step! "build test_rt_fp8_lt"
-                         (append (list cc "-O2")
-                                 (append (c-flags)
-                                         (append (list "-Iext/ml" "ext/ml/test_rt_fp8_lt.c"
-                                                       "-L" lib-dir "-lalien_ml_rt"
-                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
-                                                 (c-libs))))
+         (ok4 (run-step! "build Pure-Alien m18_fp8_lt_cabi_test"
+                         (list alien-bin "-O2" "--lib-dir" "lib"
+                               "--file" "tests/ml/m18_fp8_lt_cabi_test.aln"
+                               "--link-exe" test-bin
+                               "--link-lib" "alien_ml_rt"
+                               "--link-dir" lib-dir)
                          nil nil))
          (ok5 (and ok-ptx
                    (run-step! "build live_fp8_gpu_probe"
@@ -2691,7 +2690,7 @@
        (sh/with-temp-dir
          "m18_fp8_lt_ffi"
          (lambda (tmp)
-           (let* ((built (build-c-artifacts! cc tmp))
+           (let* ((built (build-c-artifacts! cc alien-bin tmp))
                   (ok-build (car built))
                   (paths (cdr built))
                   (lib-dir (at paths 0))
@@ -2703,13 +2702,13 @@
                   (ld-lib (prepend-ld lib-dir))
                   (ld-both (prepend-ld (cat mock-dir ":" lib-dir)))
                   (ok-c (and ok-build
-                             (run-step! "run test_rt_fp8_lt (CPU + Mock CUDA sm_80/sm_90 + capture)"
+                             (run-step! "run Pure-Alien m18_fp8_lt_cabi_test (CPU + Mock CUDA sm_80/sm_90 + capture)"
                                         (list test-bin mock-cu tmp)
                                         (list (cons "LD_LIBRARY_PATH" ld-both)
                                               (cons "ALIEN_ML_CUBLASLT_LIB" mock-lt))
                                         t)))
                   (ok-mlt (and ok-c
-                               (run-step! "run test_rt_fp8_lt --missing-lt (missing libcublasLt guard)"
+                               (run-step! "run Pure-Alien m18_fp8_lt_cabi_test --missing-lt (missing libcublasLt guard)"
                                           (list test-bin "--missing-lt" mock-cu)
                                           (list (cons "LD_LIBRARY_PATH" ld-lib))
                                           t)))

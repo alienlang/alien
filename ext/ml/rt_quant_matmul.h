@@ -215,45 +215,29 @@ static RtQuantMatmulState *rt_qm_ensure_cuda(RtState *st, char *errcode, char *e
     if (st->cu.qm_state) return (RtQuantMatmulState *)st->cu.qm_state;
     if (!st->is_cuda || !st->cu.loaded || !st->cu.cuModuleLoadDataEx ||
         !st->cu.cuModuleGetFunction || !st->cu.cuLaunchKernel) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "QUANT_MATMUL CUDA driver symbols unavailable");
-        return NULL;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "QUANT_MATMUL CUDA driver symbols unavailable"); return NULL;
     }
     if (!st->cu.is_mock && st->cu.cuDeviceGetAttribute) {
         int major = 0;
         if (st->cu.cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
                                         st->cu.dev) != CUDA_SUCCESS || major < 8) {
-            strcpy(errcode, "ERR_UNSUPPORTED");
-            snprintf(errbuf, errsz, "QUANT_MATMUL CUDA path requires sm_80 or later (got sm_%d0)", major);
-            return NULL;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "QUANT_MATMUL CUDA path requires sm_80 or later (got sm_%d0)", major); return NULL;
         }
     }
-    if (rt_qm_stream_is_capturing(st)) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "QUANT_MATMUL PTX module is cold during CUDA Graph capture");
-        return NULL;
-    }
+    if (rt_qm_stream_is_capturing(st)) { rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "QUANT_MATMUL PTX module is cold during CUDA Graph capture"); return NULL; }
     RtQuantMatmulState *qs = (RtQuantMatmulState *)calloc(1, sizeof(*qs));
-    if (!qs) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "QUANT_MATMUL failed to allocate CUDA state");
-        return NULL;
-    }
+    if (!qs) { rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "QUANT_MATMUL failed to allocate CUDA state"); return NULL; }
     CUresult r = st->cu.cuModuleLoadDataEx(&qs->mod, rt_quant_matmul_ptx, 0, NULL, NULL);
     if (r != CUDA_SUCCESS) {
         free(qs);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "QUANT_MATMUL PTX load failed: %d", (int)r);
-        return NULL;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL PTX load failed: %d", (int)r); return NULL;
     }
     for (int i = 0; i < RT_QM_FN_COUNT; ++i) {
         r = st->cu.cuModuleGetFunction(&qs->fn[i], qs->mod, RT_QM_FN_NAMES[i]);
         if (r != CUDA_SUCCESS) {
             if (st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(qs->mod);
             free(qs);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "QUANT_MATMUL resolve '%s' failed: %d", RT_QM_FN_NAMES[i], (int)r);
-            return NULL;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL resolve '%s' failed: %d", RT_QM_FN_NAMES[i], (int)r); return NULL;
         }
     }
     st->cu.qm_state = qs;
@@ -300,21 +284,13 @@ static bool rt_qm_ensure_buf(RtState *st, CUdeviceptr *buf, size_t *cap, size_t 
                              const char *label, char *errcode, char *errbuf, size_t errsz) {
     if (need == 0) return true;
     if (*cap >= need && *buf != 0) return true;
-    if (rt_qm_stream_is_capturing(st)) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "QUANT_MATMUL %s scratch cannot grow during CUDA Graph capture", label);
-        return false;
-    }
+    if (rt_qm_stream_is_capturing(st)) return rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "QUANT_MATMUL %s scratch cannot grow during CUDA Graph capture", label);
     size_t alloc_b = (need + 255u) & ~(size_t)255u;
     if (alloc_b < need) alloc_b = need;
     CUdeviceptr p = 0;
     CUresult r = rt_cuda_mem_alloc_cap_safe(st, &p, alloc_b);
     r = rt_cuda_retry_oom(st, &p, alloc_b, r);
-    if (r != CUDA_SUCCESS || !p) {
-        strcpy(errcode, r == RT_CUDA_ERROR_OUT_OF_MEMORY ? "ERR_OOM" : "ERR_CUDA");
-        snprintf(errbuf, errsz, "QUANT_MATMUL %s scratch alloc (%zu bytes) failed: %d", label, alloc_b, (int)r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS || !p) return rt_op_errf(errcode, errbuf, errsz, r == RT_CUDA_ERROR_OUT_OF_MEMORY ? "ERR_OOM" : "ERR_CUDA", "QUANT_MATMUL %s scratch alloc (%zu bytes) failed: %d", label, alloc_b, (int)r);
     if (*buf) (void)rt_cuda_free_quiesced(st, *buf);
     *buf = p;
     *cap = alloc_b;
@@ -422,19 +398,11 @@ static int rt_qm_try_cublaslt_w8a8(RtState *st, RtQuantMatmulState *qs,
 
     uint32_t um = (uint32_t)m, un = (uint32_t)n;
     uint64_t gx64 = (mn + 255u) / 256u;
-    if (gx64 == 0u || gx64 > 0x7fffffffULL) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL dequant grid overflow");
-        return -1;
-    }
+    if (gx64 == 0u || gx64 > 0x7fffffffULL) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL dequant grid overflow"); return -1; }
     void *params[] = { &sw->i32_buf, &as_ptr, &ws_ptr, &bias_ptr, &out_ptr, &um, &un, &as_len, &out_dt };
     CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_DEQUANT], (unsigned)gx64, 1u, 1u, 256u, 1u, 1u, 0u,
                                        st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "QUANT_MATMUL dequant launch failed: %d", (int)r);
-        return -1;
-    }
+    if (r != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL dequant launch failed: %d", (int)r); return -1; }
     st->cuda_launches++;
     return 1;
 }
@@ -522,9 +490,7 @@ static bool rt_qm_exec_cpu(uint32_t mode, const RtSlot *sa, const RtSlot *sw,
         if (!dyn_aq || !dyn_as) {
             free(dyn_aq);
             free(dyn_as);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "QUANT_MATMUL CPU dynamic quantization OOM");
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "QUANT_MATMUL CPU dynamic quantization OOM");
         }
         rt_qm_dyn_quant_cpu(sa, dyn_aq, dyn_as, m, k);
         a_i8 = dyn_aq;
@@ -570,11 +536,7 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
         void *params[] = { &pa, &pw, &pws, &bias_ptr, &pout, &um, &un, &uk, &a_dt, &out_dt };
         CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_W8A16], gx, gy, 1u, 16u, 16u, 1u, 0u,
                                            st->cu.stream, params, NULL);
-        if (r != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a16 launch failed: %d", (int)r);
-            return false;
-        }
+        if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL w8a16 launch failed: %d", (int)r);
         st->cuda_launches++;
         return true;
     }
@@ -592,11 +554,7 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
         void *dq_params[] = { &pa, &sw_ws->aq_buf, &sw_ws->as_buf, &um, &uk, &a_dt };
         CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_DYN_QUANT], um, 1u, 1u, 256u, 1u, 1u, 0u,
                                            st->cu.stream, dq_params, NULL);
-        if (r != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "QUANT_MATMUL dyn_quant launch failed: %d", (int)r);
-            return false;
-        }
+        if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL dyn_quant launch failed: %d", (int)r);
         st->cuda_launches++;
         aq_ptr = sw_ws->aq_buf;
         as_ptr = sw_ws->as_buf;
@@ -612,11 +570,7 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
     void *params[] = { &aq_ptr, &pw, &as_ptr, &pws, &bias_ptr, &pout, &um, &un, &uk, &as_len, &out_dt };
     CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_W8A8_DP4A], gx, gy, 1u, 16u, 16u, 1u, 0u,
                                        st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "QUANT_MATMUL w8a8 dp4a launch failed: %d", (int)r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL w8a8 dp4a launch failed: %d", (int)r);
     st->cuda_launches++;
     return true;
 }
@@ -625,16 +579,8 @@ static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *s
 static bool rt_qm_check_slot(const RtState *st, const RtSlot *s, const char *name,
                              char *errcode, char *errbuf, size_t errsz) {
     if (!s) return true;
-    if (s->is_mmap || s->is_kv_pool || s->is_metal) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL %s cannot be mmap, kv_pool, or Metal tensor", name);
-        return false;
-    }
-    if (s->is_cuda != st->is_cuda) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL %s backend mismatch", name);
-        return false;
-    }
+    if (s->is_mmap || s->is_kv_pool || s->is_metal) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL %s cannot be mmap, kv_pool, or Metal tensor", name);
+    if (s->is_cuda != st->is_cuda) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL %s backend mismatch", name);
     return true;
 }
 
@@ -649,64 +595,20 @@ static bool rt_qm_validate_operands(uint32_t mode, const RtSlot *sa, const RtSlo
                  nk, (int)sw->dtype, sw->numel);
         return false;
     }
-    if (sws->dtype != DT_F32 || sws->numel != n) {
-        strcpy(errcode, "ERR_SHAPE");
-        snprintf(errbuf, errsz, "QUANT_MATMUL w_scale must be f32[N]");
-        return false;
-    }
-    if (sbias && (sbias->dtype != DT_F32 || sbias->numel != n)) {
-        strcpy(errcode, "ERR_SHAPE");
-        snprintf(errbuf, errsz, "QUANT_MATMUL bias must be f32[N]");
-        return false;
-    }
+    if (sws->dtype != DT_F32 || sws->numel != n) return rt_op_errf(errcode, errbuf, errsz, "ERR_SHAPE", "QUANT_MATMUL w_scale must be f32[N]");
+    if (sbias && (sbias->dtype != DT_F32 || sbias->numel != n)) return rt_op_errf(errcode, errbuf, errsz, "ERR_SHAPE", "QUANT_MATMUL bias must be f32[N]");
     if (mode == RT_QM_MODE_W8A16) {
-        if ((sa->dtype != DT_F32 && sa->dtype != DT_F16 && sa->dtype != DT_BF16) || sa->numel != mk) {
-            strcpy(errcode, "ERR_DTYPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a16 A must be f32/f16/bf16[M*K]");
-            return false;
-        }
-        if (sas != NULL) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a16 does not accept a_scale");
-            return false;
-        }
-        if (out_dtype != DT_F32 && out_dtype != DT_F16 && out_dtype != DT_BF16) {
-            strcpy(errcode, "ERR_DTYPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a16 out_dtype must be f32, f16, or bf16");
-            return false;
-        }
+        if ((sa->dtype != DT_F32 && sa->dtype != DT_F16 && sa->dtype != DT_BF16) || sa->numel != mk) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a16 A must be f32/f16/bf16[M*K]");
+        if (sas != NULL) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL w8a16 does not accept a_scale");
+        if (out_dtype != DT_F32 && out_dtype != DT_F16 && out_dtype != DT_BF16) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a16 out_dtype must be f32, f16, or bf16");
     } else if (mode == RT_QM_MODE_W8A8_STATIC) {
-        if (sa->dtype != DT_U8 || sa->numel != mk) {
-            strcpy(errcode, "ERR_DTYPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8 A must be u8[M*K]");
-            return false;
-        }
-        if (!sas || sas->dtype != DT_F32 || (sas->numel != m && sas->numel != 1)) {
-            strcpy(errcode, "ERR_SHAPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8 a_scale must be f32[M] or f32[1]");
-            return false;
-        }
-        if (out_dtype != DT_F32 && out_dtype != DT_BF16) {
-            strcpy(errcode, "ERR_DTYPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8 out_dtype must be f32 or bf16");
-            return false;
-        }
+        if (sa->dtype != DT_U8 || sa->numel != mk) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8 A must be u8[M*K]");
+        if (!sas || sas->dtype != DT_F32 || (sas->numel != m && sas->numel != 1)) return rt_op_errf(errcode, errbuf, errsz, "ERR_SHAPE", "QUANT_MATMUL w8a8 a_scale must be f32[M] or f32[1]");
+        if (out_dtype != DT_F32 && out_dtype != DT_BF16) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8 out_dtype must be f32 or bf16");
     } else {
-        if ((sa->dtype != DT_F32 && sa->dtype != DT_F16 && sa->dtype != DT_BF16) || sa->numel != mk) {
-            strcpy(errcode, "ERR_DTYPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8_dyn A must be f32/f16/bf16[M*K]");
-            return false;
-        }
-        if (sas != NULL) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8_dyn does not accept a_scale");
-            return false;
-        }
-        if (out_dtype != DT_F32 && out_dtype != DT_BF16) {
-            strcpy(errcode, "ERR_DTYPE");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8_dyn out_dtype must be f32 or bf16");
-            return false;
-        }
+        if ((sa->dtype != DT_F32 && sa->dtype != DT_F16 && sa->dtype != DT_BF16) || sa->numel != mk) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8_dyn A must be f32/f16/bf16[M*K]");
+        if (sas != NULL) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL w8a8_dyn does not accept a_scale");
+        if (out_dtype != DT_F32 && out_dtype != DT_BF16) return rt_op_errf(errcode, errbuf, errsz, "ERR_DTYPE", "QUANT_MATMUL w8a8_dyn out_dtype must be f32 or bf16");
     }
     return true;
 }
@@ -717,17 +619,9 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
                                RtSlot *sas, RtSlot *sbias,
                                int64_t m, int64_t n, int64_t k, RtDtype out_dtype,
                                uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (!st || !out_h) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL invalid state or output pointer");
-        return false;
-    }
+    if (!st || !out_h) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL invalid state or output pointer");
     *out_h = 0;
-    if (mode > RT_QM_MODE_W8A8_DYNAMIC) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL unknown mode %u", mode);
-        return false;
-    }
+    if (mode > RT_QM_MODE_W8A8_DYNAMIC) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL unknown mode %u", mode);
     int64_t k_max = (mode == RT_QM_MODE_W8A16) ? RT_QM_MAX_K : RT_QM_MAX_K_S8;
     if (m <= 0 || n <= 0 || k <= 0 || m > RT_QM_MAX_MN || n > RT_QM_MAX_MN || k > k_max) {
         strcpy(errcode, "ERR_INVALID_ARG");
@@ -735,16 +629,8 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
         return false;
     }
     int64_t mk = 0, nk = 0, mn = 0;
-    if (!rt_qm_mul_i64(m, k, &mk) || !rt_qm_mul_i64(n, k, &nk) || !rt_qm_mul_i64(m, n, &mn)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "QUANT_MATMUL dimension product overflow");
-        return false;
-    }
-    if (!sa || !sw || !sws) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "QUANT_MATMUL missing required input handle");
-        return false;
-    }
+    if (!rt_qm_mul_i64(m, k, &mk) || !rt_qm_mul_i64(n, k, &nk) || !rt_qm_mul_i64(m, n, &mn)) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL dimension product overflow");
+    if (!sa || !sw || !sws) return rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "QUANT_MATMUL missing required input handle");
     if (!rt_qm_check_slot(st, sa, "A", errcode, errbuf, errsz) ||
         !rt_qm_check_slot(st, sw, "W", errcode, errbuf, errsz) ||
         !rt_qm_check_slot(st, sws, "w_scale", errcode, errbuf, errsz) ||
@@ -763,9 +649,7 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
         int cap_st = rt_cuda_capture_state(st);
         if (cap_st < 0) {
             st->poisoned = true;
-            strcpy(errcode, "ERR_SESSION_POISONED");
-            snprintf(errbuf, errsz, "CUDA stream fault detected before QUANT_MATMUL");
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA stream fault detected before QUANT_MATMUL");
         }
         if (cap_st > 0 && (!st->cu.is_capturing || mode == RT_QM_MODE_W8A8_DYNAMIC)) {
             strcpy(errcode, "ERR_CAPTURE");
@@ -775,11 +659,7 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
                          : "QUANT_MATMUL w8a8_dyn is not allowed during CUDA Graph capture");
             return false;
         }
-        if (mode == RT_QM_MODE_W8A8_DYNAMIC && rt_qm_is_per_thread_stream(st)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "QUANT_MATMUL w8a8_dyn requires an explicit CUDA stream, not CU_STREAM_PER_THREAD");
-            return false;
-        }
+        if (mode == RT_QM_MODE_W8A8_DYNAMIC && rt_qm_is_per_thread_stream(st)) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL w8a8_dyn requires an explicit CUDA stream, not CU_STREAM_PER_THREAD");
         qs = rt_qm_ensure_cuda(st, errcode, errbuf, errsz);
         if (!qs) return false;
         if (mode == RT_QM_MODE_W8A8_DYNAMIC) {
