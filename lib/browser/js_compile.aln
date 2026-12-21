@@ -232,8 +232,11 @@
            (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
              (if (or (fx> va 67108863) (fx< va -67108863) (fx> vb 67108863) (fx< vb -67108863))
                (res/Err "BAIL")
-               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (fx* va vb)) (fx+ pc 1) (fx- fuel 1) fuel-start
-                 dom muts max-muts heap max-heap realm))))
+               (let ((v (fx* va vb)))
+                 (if (and (fx= v 0) (fx< (fxor va vb) 0))
+                   (res/Err "BAIL")
+                   (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
+                     dom muts max-muts heap max-heap realm))))))
           ((and (fx>= op (je/OP-LT)) (fx<= op (je/OP-NE)))
            (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
              (if (or (fx= va (je/UNDEF-SENTINEL)) (fx= vb (je/UNDEF-SENTINEL)))
