@@ -887,8 +887,8 @@
        "(block trap () (ret (i -1))) "
        "(block done () (ret (i 1)))))"))
 
-;; Build a minimal AIR-L mixed-bound LUT fixture (`u = 32767, 32768, 32769`): Mode-3C must clone at `u = 32768`,
-;; fold the `32767`/`32768` sites in the fast clone, and RETAIN the oversized `32769` check.
+;; Build a minimal AIR-L mixed-bound LUT fixture (`u = 65535, 65536, 65537`): Mode-3C must clone at `u = 65536`,
+;; fold the `65535`/`65536` sites in the fast clone, and RETAIN the oversized `65537` check.
 (def- mode3c-mixed-lut-air-fixture () -> str
   (cat "(air-module m (func f ((v val (kind i32-vec)) (n i64)) -> (i64) "
        "(attrs (effects read trap div) loop-opt) "
@@ -897,7 +897,7 @@
        "(block hdr ((i i64) (acc i64)) (attrs loop-header) "
        "(= (c b1) (l.lt i n)) (br c body (done acc))) "
        "(block body () "
-       "(= (k0 i64) (l.and i (i 32767))) "
+       "(= (k0 i64) (l.and i (i 65535))) "
        "(= (k1 i64) (l.add k0 (i 1))) "
        "(= (k2 i64) (l.add k0 (i 2))) "
        "(= (u0 b1) (l.ult k0 len)) (br u0 b1 trap)) "
@@ -925,7 +925,7 @@
        "(= (c2 b1) (l.lt ky ny)) (br c2 lt_blk gt_blk))))"))
 
 ;; Direct AIR-L unit checks for Mode-3A dominating-arena BCE (with calls + narrow-i8 & non-dom negative controls),
-;; Mode-3C LUT cap (oversized, small, and mixed 32767/32768/32769), and `r3sd` trap-preserving no-loadx-sink,
+;; Mode-3C LUT cap (oversized, small, and mixed 65535/65536/65537), and `r3sd` trap-preserving no-loadx-sink,
 ;; plus Wasm32-WASI parity for `air_r3_dom_arena_lut_and_ro_sink.aln`.
 (def- check-r3-dom-arena-and-lut ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
   (let* ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
@@ -950,7 +950,7 @@
                    (ok-big (and (fx= (at r-big 0) 0) (not (s/contains obig "r3lut-done")) (not (s/contains obig "_mbc_0"))))
                    (ok-sm (and (fx= (at r-sm 0) 0) (s/contains osm "r3lut-done")))
                    (ok-mix (and (fx= (at r-mix 0) 0) (s/contains omix "r3lut-done")
-                                (s/contains omix "(l.ult (i 32768) len)")
+                                (s/contains omix "(l.ult (i 65536) len)")
                                 (not (s/contains omix "(l.ult k0_r3l0_ len)"))
                                 (not (s/contains omix "(l.ult k1_r3l0_ len)"))
                                 (s/contains omix "(l.ult k2_r3l0_ len)")))
@@ -962,8 +962,8 @@
                         (fx+ (ck ok-nd "AIR-L Mode-3A keeps non-dominated (l.ult (i 2) len)" (cat ond (at r-nd 2)))
                              (ck ok-i8 "AIR-L Mode-3A rejects narrow i8 wrapping arithmetic idx" (cat oi8 (at r-i8 2)))))
                    (fx+ (fx+ (ck ok-big "AIR-L Mode-3C skips oversized u=262152 LUT (no cold-marking clone)" (cat obig (at r-big 2)))
-                             (ck ok-sm "AIR-L Mode-3C still fires on small u<=32768 LUT" (cat osm (at r-sm 2))))
-                        (fx+ (ck ok-mix "AIR-L Mode-3C mixed 32767/32768/32769 clones at 32768 and retains 32769 check" (cat omix (at r-mix 2)))
+                             (ck ok-sm "AIR-L Mode-3C still fires on small u<=65536 LUT" (cat osm (at r-sm 2))))
+                        (fx+ (ck ok-mix "AIR-L Mode-3C mixed 65535/65536/65537 clones at 65536 and retains 65537 check" (cat omix (at r-mix 2)))
                              (ck ok-ro "AIR-L r3sd keeps potentially-trapping l.loadx in entry (no trap suppression)" (cat oro (at r-ro 2)))))))))
          (node (find-tool "node"))
          (reg-p "tests/regress/air_r3_dom_arena_lut_and_ro_sink.aln")
