@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression: x86-64 -O2 MIR verifier must classify `[str + 6]` string-length loads as raw
+;; (`vk = 2`) so `sub r, 1` / `lea d, [r - 1]` does not set the untagged-header-pointer bit
+;; and block `shl r, 3` fixnum re-tagging before `rt_b_substring` / `rt_b_char_code_at`.
+
+;; Convert a dynamic value to string (prevents constant folding across `path-dir`).
+(def to-str (v)
+  (str v))
+
+;; Strip trailing ASCII '/' bytes from `s` down to length >= 1.
+(def- strip-slash-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 47))
+    (strip-slash-end s (fx- n 1))
+    n))
+
+;; Scan backward for the last ASCII '/' byte in `s[0..i]`.
+(def- last-slash-idx ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) 47) i)
+    (t (last-slash-idx s (fx- i 1)))))
+
+;; Compute POSIX dirname of `path` (reproduces `sh/dirname` `[str + 6]` + `lea -1` + `shl 3`).
+(def (path-dir p) ((path p)) -> str
+  (if (and (stringp path) (fx> (len path) 0))
+    (let* ((s (to-str path))
+           (end (strip-slash-end s (len s)))
+           (sl (last-slash-idx s (fx- end 1))))
+      (cond
+        ((fx< sl 0) ".")
+        ((fx= sl 0) "/")
+        (t (sub s 0 (strip-slash-end s sl)))))
+    "."))
+
+;; Entry point returning 0 on exact match.
+(def main () -> i64
+  (if (and (equal (path-dir "/a/b/c///") "/a/b")
+           (equal (path-dir "///") "/")
+           (equal (path-dir "foo") "."))
+    0
+    1))
