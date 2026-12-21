@@ -2062,11 +2062,42 @@
           (and (>= r 1) (only-ws-at? ln (+ pos r) n)))
         nil))))
 
+;; Drop the final element of container stack `stk` in O(len).
+(def drop-last-frame (stk acc)
+  (if (or (null stk) (null (cdr stk)))
+    (reverse acc)
+    (drop-last-frame (cdr stk) (cons (car stk) acc))))
+
+;; Return true if container stack `stk` ends with a list-item frame (`kind == 2`).
+(def stk-ends-list? (stk)
+  (cond
+    ((null stk) nil)
+    ((null (cdr stk)) (= (at (car stk) 0) 2))
+    (t (stk-ends-list? (cdr stk)))))
+
+;; Return true if blank/container-only line `ln` reaches the innermost list item's
+;; content column in `stk` (matching cmark-gfm `parse_node_item_prefix`).
+(def blank-reaches-inner-item? (ln i col base-col n stk)
+  (if (null stk)
+    t
+    (let* ((f (car stk))
+           (ws (scan-ws-at ln i col n))
+           (wi (at ws 0))
+           (wc (at ws 1)))
+      (if (= (at f 0) 1)
+        (let ((adv (advance-past-bq ln wi wc n)))
+          (blank-reaches-inner-item? ln (at adv 0) (at adv 1) (at adv 2) n (cdr stk)))
+        (let ((req-col (+ base-col (at f 1))))
+          (if (< wc req-col)
+            nil
+            (blank-reaches-inner-item? ln wi wc req-col n (cdr stk))))))))
+
 ;; Tail-recursive CommonMark container-stack + HTML-block + paragraph-aware Markdown scanner.
-;; Tracks exact outer-to-inner nesting of blockquotes + list items (`active-stk`/`open-stk`)
-;; plus cached last blockquote index (`active-lbq`/`open-lbq`, -1 if none) so both bare blank lines
-;; and quoted blank lines (`>`) match trailing list suffixes in O(1) without O(D^2) re-walking.
-(def scan-md-blob-tables (xs fence-ch fence-len in-html-cmt html-blk in-para in-table tbl-visited active-stk active-lbq open-stk open-lbq prev-tr prev-content blk-buf acc)
+;; `empty-item` is true when the innermost list item began blank (closes on next blank line,
+;; CommonMark 5.2 Example 278).
+(def scan-md-blob-tables
+  (xs fence-ch fence-len empty-item html-blk in-para in-table tbl-visited
+      active-stk active-lbq open-stk open-lbq prev-tr prev-content blk-buf acc)
   (if (null xs)
     (if (> html-blk 0) (flush-raw-buf blk-buf acc) (flush-para-buf blk-buf acc))
     (let* ((ln (car xs))
@@ -2074,20 +2105,7 @@
            (blank-line (only-ws-at? ln 0 n))
            (tr (if blank-line "" (str/trim ln))))
       (cond
-        ;; Inside multi-line HTML comment (Type 2): verify EVERY enclosing container in exact nesting order!
-        (in-html-cmt
-         (if (and blank-line (< active-lbq 0))
-           (scan-md-blob-tables (cdr xs) 0 0 t 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)
-           (let ((m (match-containers ln 0 0 0 n active-stk active-stk 0 active-lbq nil -1)))
-             (if (not (at m 0))
-               (scan-md-blob-tables xs 0 0 nil 0 nil nil nil nil -1 (at m 1) (at m 5) "" "" nil acc)
-               (let* ((pos (at m 2))
-                      (end-idx (find-html-comment-end ln pos n)))
-                 (if (< end-idx 0)
-                   (scan-md-blob-tables (cdr xs) 0 0 t 0 nil nil nil active-stk active-lbq active-stk active-lbq "" "" nil acc)
-                   (let ((acc1 (if (has-raw-html-table? (sub ln (+ end-idx 3) n)) (cons tr acc) acc)))
-                     (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 active-stk active-lbq "" "" nil acc1))))))))
-        ;; Inside non-comment HTML block (Types 1, 3, 4, 5, 6, 7): accumulate lines and scan on close.
+        ;; Inside HTML block (Types 1..7): accumulate lines and scan on close.
         ((> html-blk 0)
          (if (and blank-line (< active-lbq 0))
            (if (>= html-blk 6)
@@ -2109,8 +2127,13 @@
         ;; Outside fenced code block and HTML block:
         ((= fence-ch 0)
          (if (and blank-line (< open-lbq 0))
-           (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 open-stk open-lbq "" "" nil
-                                (if in-para (flush-para-buf blk-buf acc) acc))
+           (let* ((keep-empty (and empty-item
+                                   (blank-reaches-inner-item? ln 0 0 0 n open-stk)))
+                  (nstk (if (and empty-item (not keep-empty))
+                          (drop-last-frame open-stk nil)
+                          open-stk)))
+             (scan-md-blob-tables (cdr xs) 0 0 keep-empty 0 nil nil nil nil -1 nstk open-lbq
+                                  "" "" nil (if in-para (flush-para-buf blk-buf acc) acc)))
            (let* ((m (match-containers ln 0 0 0 n open-stk open-stk 0 open-lbq nil -1))
                   (all-matched (at m 0))
                   (matched-stk (at m 1))
@@ -2145,7 +2168,17 @@
                       (acc0 (if (and (not eff-in-para) (not (null blk-buf))) (flush-para-buf blk-buf acc) acc))
                       (pbuf0 (if eff-in-para blk-buf nil)))
                  (if (>= cpos n)
-                   (scan-md-blob-tables (cdr xs) 0 0 nil 0 nil nil nil nil -1 eff-stk eff-lbq "" "" nil (flush-para-buf pbuf0 acc0))
+                   (let* ((cont-empty (and empty-item all-matched (not opened-new)))
+                          (keep-empty (and cont-empty
+                                           (blank-reaches-inner-item? ln 0 0 0 n eff-stk)))
+                          (nstk (if (and cont-empty (not keep-empty))
+                                  (drop-last-frame eff-stk nil)
+                                  eff-stk))
+                          (next-empty (or keep-empty
+                                          (and opened-new (stk-ends-list? eff-stk)))))
+                     (scan-md-blob-tables (cdr xs) 0 0 next-empty 0 nil nil nil nil -1
+                                          nstk eff-lbq "" "" nil
+                                          (flush-para-buf pbuf0 acc0)))
                    (scan-md-nonblank-outside xs ln tr n cpos ccol base-col eff-stk eff-lbq
                                              eff-in-para eff-in-table eff-tbl-visited prev-tr prev-content pbuf0 acc0 hr-info)))))))
         ;; Inside fenced code block: verify EVERY enclosing container in exact nesting order!
@@ -2729,6 +2762,9 @@
             (run-gfm-golden-case "> x\n2. y | z\n   -|-\n" 1)
             (if (= (len (extract-raw-html-tables (cat (str/repeat "<div></div>" 4000) "<table><tr><td>v</td></tr></table>"))) 1) 0 1)
             (run-gfm-golden-case (cat "Inline <table" (str/hex-to-bytes "0c") "border=\"1\"><tr><td>x</td></tr></table> here.") 1)
+            (if (and (stk-ends-list? (list (list 1 0) (list 2 2)))
+                     (not (stk-ends-list? (list (list 2 2) (list 1 0))))
+                     (not (stk-ends-list? nil))) 0 1)
             (run-gfm-golden-case (cat "<table" (str/hex-to-bytes "0c") ">\n<tr><td>y</td></tr>\n</table>") 1)))
 
 ;; Deterministic unit check: custom tag `<form#N>` never satisfies exact `html5-form-key` lookup.
@@ -2755,7 +2791,7 @@
 (def run-gfm-selftest () (!io)
   (let ((fails (+ (+ (run-gfm-selftest-part1) (run-gfm-selftest-part2)) (run-gfm-selftest-part3))))
     (if (= fails 0)
-      (progn (print "[PASS] check-oss-hygiene.aln GFM golden selftest (241/241)") 0)
+      (progn (print "[PASS] check-oss-hygiene.aln GFM golden selftest (242/242)") 0)
       (progn (print (cat "[FAIL] check-oss-hygiene.aln GFM golden selftest fails=" (str fails))) 1))))
 
 ;; Entry point: verify git range (default origin/main...HEAD) for pure-OSS hygiene, or `--selftest`.
