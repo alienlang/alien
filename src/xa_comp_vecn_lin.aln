@@ -2155,7 +2155,8 @@
   (if (null ps) (reverse acc)
     (let* ((pid (car (car ps))) (pst (get st-m pid)))
       (if (null pst) nil
-        (let* ((tm (xa-air-blk-term (vec-ref blks pid)))
+        (let* ((pblk (vec-ref blks pid))
+               (tm (xa-air-blk-term pblk))
                (esp (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br")
                              (fx= (xa-list-len (xa-air-term-args tm)) 3) (eq (xa-air-v-op-tag (car (xa-air-term-args tm))) 'var))
                       (let* ((tas (xa-air-term-args tm)) (cv (xa-air-v-op-arg1 (car tas)))
@@ -2164,7 +2165,8 @@
                         (cond
                           ((and (equal tn bn) (not (equal fn bn)))
                            (car (xa-air-dsb-edge cv t def-m len-m fit-m (car pst) (cdr pst) vt)))
-                          ((and (equal fn bn) (not (equal tn bn)))
+                          ((and (equal fn bn) (not (equal tn bn))
+                                (let ((ba (vec-ref pblk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))))
                            (car (xa-air-dsb-edge cv nil def-m len-m fit-m (car pst) (cdr pst) vt)))
                           (t (car pst))))
                       (car pst))))
@@ -2262,8 +2264,9 @@
                       (fx= (xa-list-len (xa-air-term-args tm)) 3) (eq (xa-air-v-op-tag (car (xa-air-term-args tm))) 'var)))
            (ft-br (and br-p (has ft-m (xa-air-v-op-arg1 (car (xa-air-term-args tm))))))
            (ntm (if ft-br (xa-air-mk-term "jump" (list (nth 1 (xa-air-term-args tm))) (xa-air-term-src tm) (xa-air-term-attrs tm)) tm))
+           (nat (if ft-br (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)) (xa-air-blk-attrs blk)))
            (ed1 (if (or (nth 1 rw) ft-br)
-                  (put ed b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 rw) ntm (xa-air-blk-attrs blk))) ed))
+                  (put ed b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 rw) ntm nat)) ed))
            (em1 (if br-p
                   (let* ((tas (xa-air-term-args tm)) (cv (xa-air-v-op-arg1 (car tas)))
                          (tbn (if (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (str (xa-air-v-op-arg1 (nth 1 tas))) nil))
@@ -2271,7 +2274,8 @@
                          (tbi (if (null tbn) nil (get blkidx tbn))) (fbi (if (null fbn) nil (get blkidx fbn)))
                          (diff-arm (not (equal tbi fbi)))
                          (e1 (if (and diff-arm (not (null tbi)) (equal (get pc tbi) 1)) (put em tbi (xa-air-dsb-edge cv t def-m len-m fit-m sp1 sb0 vt)) em)))
-                    (if (and (not ft-br) diff-arm (not (null fbi)) (equal (get pc fbi) 1))
+                    (if (and (not ft-br) diff-arm (not (null fbi)) (equal (get pc fbi) 1)
+                             (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))))
                       (put e1 fbi (xa-air-dsb-edge cv nil def-m len-m fit-m sp1 sb0 vt)) e1)) em)))
       (xa-air-dsb-rpo (cdr rpo) blks blkidx preds-m idom pc def-m len-m fit-m vt t0-m vb-m (put st-m b inh) em1 ed1))))
 

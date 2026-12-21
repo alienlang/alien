@@ -2220,13 +2220,14 @@
                (xa-air-opt-l-dp-vfy-walk (cdr rpo) tid params cand-m body-set nest-m cfg (car r) cm1 (cdr r) depth)))
             ((and (equal top "br") (pairp targs) (pairp (cdr targs)) (pairp (cdr (cdr targs)))
                   (eq (xa-air-v-op-tag (car targs)) 'var))
-             (let* ((ci (get cm1 (xa-air-v-op-arg1 (car targs))))
+             (let* ((ci (get cm1 (xa-air-v-op-arg1 (car targs)))) (is-disp (let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))
                     (ev (if (pairp ci) (xa-air-opt-l-dp-eval-srng-cmp (car ci) (nth 1 ci) (nth 2 ci) sb1) nil))
                     (srt (if (pairp ci) (xa-air-opt-l-dp-srng-edge ci t valtbl sb1) sb1))
-                    (srf (if (pairp ci) (xa-air-opt-l-dp-srng-edge ci nil valtbl sb1) sb1))
+                    (srf (if (and (pairp ci) (not is-disp))
+                           (xa-air-opt-l-dp-srng-edge ci nil valtbl sb1) sb1))
                     (r1 (if (eq ev 'false) (cons in-m ok-m)
                           (xa-air-opt-l-dp-vfy-edge (nth 1 targs) srt tid params cand-m body-set nest-m cfg in-m ok-m)))
-                    (r2 (if (eq ev 'true) r1
+                    (r2 (if (and (eq ev 'true) (not is-disp)) r1
                           (xa-air-opt-l-dp-vfy-edge (nth 2 targs) srf tid params cand-m body-set nest-m cfg (car r1) (cdr r1)))))
                (xa-air-opt-l-dp-vfy-walk (cdr rpo) tid params cand-m body-set nest-m cfg (car r2) cm1 (cdr r2) depth)))
             (t (xa-air-opt-l-dp-vfy-walk (cdr rpo) tid params cand-m body-set nest-m cfg in-m cm1 ok-m depth))))))))

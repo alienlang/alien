@@ -2076,7 +2076,7 @@
 
 ;; Over-approximate the user functions an expression calls in tail position (`fn-sigs` names, shadowing ignored):
 ;; walks `if` branches, `cond`/`case` clause bodies, the last form of `let`/`let*`/`progn`/`bind`/`mv-let`/`and`/`or`/
-;; `__xa_uniq`/`with-arena`/`catch-return` and the last `->>` step. Returns the name set.
+;; `__xa_uniq` and the last `->>` step (`with-arena`/`catch-return` evaluate bodies with `in-tail = nil`). Returns the name set.
 (def xa-air-l-rcc-tails (stk fn-sigs acc)
   (if (null stk)
     acc
@@ -2096,8 +2096,7 @@
                 fn-sigs acc))
              ((or (eq hd 'let) (eq hd 'let*) (eq hd 'bind) (eq hd 'mv-let))
               (xa-air-l-rcc-tails (if (pairp args) (xa-air-l-rcc-push-last (cdr args) rem) rem) fn-sigs acc))
-             ((or (eq hd 'progn) (eq hd 'and) (eq hd 'or) (eq hd 'with-arena) (equal (str hd) "__xa_otel_end") (eq hd 'catch-return)
-                  (eq hd '__xa_uniq))
+             ((or (eq hd 'progn) (eq hd 'and) (eq hd 'or) (equal (str hd) "__xa_otel_end") (eq hd '__xa_uniq))
               (xa-air-l-rcc-tails (xa-air-l-rcc-push-last args rem) fn-sigs acc))
              ((eq hd '->>)
               (let* ((ls (if (and (pairp args) (pairp (cdr args))) (car (reverse args)) nil))
@@ -2270,7 +2269,7 @@
             (and (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
          (t
           (xa-set-has hn
-            " f64-fma f32-fma f32-round f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at ")))))))
+            " f64-fma f32-fma f32-round f16-bits->f32 f32-bits->f64 bits->f64 f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at ")))))))
 
 ;; Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
 (def- xa-air-l-rcc-push-body (forms ctx shad stk)

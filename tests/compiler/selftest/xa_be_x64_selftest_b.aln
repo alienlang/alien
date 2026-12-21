@@ -2399,11 +2399,18 @@
          (rm2 (xa-air-ipa-ub-remap-drop '(("ipa-ub" "10:11:64:0") loop-opt) 10 nil))
          (h5-ok (and (equal rm1 '(("ipa-ub" "6:0:8:3;10:11:32:0") loop-opt))
                      (equal rm2 '(loop-opt))))
-         ;; W15 `dec-ctz` direct unit selftest on `xa-air-dsb-lh-seed`:
-         ;;   (a) `ub3|a0` WITHOUT `lo50|a0` + `l.ge` latch -> stamps `ub3|pn`, MUST NOT stamp `lo50|pn`;
-         ;;   (b) `ub3|a0` WITHOUT `lo50|a0` + `l.sub`-sign-only latch -> stamps NEITHER `ub3|pn` NOR `lo50|pn`;
-         ;;   (c) `ub3|a0` WITH `lo50|a0` + `l.ge` latch -> stamps BOTH `ub3|pn` AND `lo50|pn`.
-         (d-b0 (xa-air-mk-blk 0 "pre" nil (vec) (xa-air-mk-term "jump" '((blk-ref "lh" ((var "a0")))) nil nil) nil))
+         ;; W15 `dec-ctz` direct unit selftest on `xa-air-dsb-lh-seed`.
+         (h6-ok (xa-be-x64-w15-dec-ctz-selftest))
+         ;; W15 `uiv2` worklist direct unit + linear cascade test: 300-slot hot chain `1->0, 2->1, ..., 299->298`.
+         ;; Positive (slot 0 alive): 0 killed; Negative (slot 0 dead): all 299 dependent slots cascade-killed in O(P).
+         (u-r (xa-be-x64-w15-uiv2-wl-chain-test 300)))
+    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r)
+      t
+      (error (cat "x64 w15 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r)))))))
+
+;; W15 `dec-ctz` direct unit selftest on `xa-air-dsb-lh-seed`: verifies `ub3`/`lo50` gating across `l.ge` vs `l.sub`-sign latches.
+(def- xa-be-x64-w15-dec-ctz-selftest ()
+  (let* ((d-b0 (xa-air-mk-blk 0 "pre" nil (vec) (xa-air-mk-term "jump" '((blk-ref "lh" ((var "a0")))) nil nil) nil))
          (d-b1 (xa-air-mk-blk 1 "lh" '(("pn" "val" nil))
                  (vec (xa-air-mk-inst '(("vb" "i64" nil)) "l.val.bits" '((var "pn")) nil nil nil)
                       (xa-air-mk-inst '(("vu" "i64" nil)) "l.sar" '((var "vb") (imm-i 3)) nil nil nil)
@@ -2452,16 +2459,10 @@
          (d-sp1 (put d-sp0 "lo50|a0" t))
          (ds-a (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1 d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb d-sp0))
          (ds-b (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1s d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb d-sp0))
-         (ds-c (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1 d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb d-sp1))
-         (h6-ok (and (equal (get ds-a "ub3|pn") (cons "lv" 8)) (null (get ds-a "lo50|pn"))
-                     (null (get ds-b "ub3|pn")) (null (get ds-b "lo50|pn"))
-                     (equal (get ds-c "ub3|pn") (cons "lv" 8)) (equal (get ds-c "lo50|pn") t)))
-         ;; W15 `uiv2` worklist direct unit + linear cascade test: 300-slot hot chain `1->0, 2->1, ..., 299->298`.
-         ;; Positive (slot 0 alive): 0 killed; Negative (slot 0 dead): all 299 dependent slots cascade-killed in O(P).
-         (u-r (xa-be-x64-w15-uiv2-wl-chain-test 300)))
-    (if (and h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r)
-      t
-      (error (cat "x64 w15 soundness selftest failed: " (str (list h1-ok h2-ok h3-ok h4-ok h5-ok h6-ok u-r)))))))
+         (ds-c (xa-air-dsb-lh-seed 1 0 (vec d-b0 d-b1 d-b2 d-b3) d-pm d-id d-pc d-def2 (map) d-vb d-sp1)))
+    (and (equal (get ds-a "ub3|pn") (cons "lv" 8)) (null (get ds-a "lo50|pn"))
+         (null (get ds-b "ub3|pn")) (null (get ds-b "lo50|pn"))
+         (equal (get ds-c "ub3|pn") (cons "lv" 8)) (equal (get ds-c "lo50|pn") t))))
 
 ;; Direct O(P + |deps|) unit test on `xa-air-uiv2-wl-build` + `xa-air-uiv2-wl-run` over a `k`-slot hot-partner chain.
 (def- xa-be-x64-w15-uiv2-wl-chain-fill ((i i64) (k i64) js alive pnm dep)
@@ -2481,3 +2482,109 @@
     (and (fx= (map-len d-pos) 0) (fx= (map-len d-neg) (fx- k 1)))))
 (def- xa-be-x64-w15-drop0 (js acc)
   (if (null js) acc (xa-be-x64-w15-drop0 (cdr js) (if (fx= (car js) 0) acc (cons (car js) acc)))))
+
+;; Build `data-id -> (kind payload)` map from AIR module data list `ds` for pass-level IPA CLI tests.
+(def- xa-be-x64-st-dmap (ds acc)
+  (if (null ds) acc (xa-be-x64-st-dmap (cdr ds) (put acc (str (nth 0 (car ds))) (cdr (car ds))))))
+
+;; Apply `xa-air-fp-fold-lv-bce-fn` to every function in `fns`.
+(def- xa-be-x64-st-lvb-fns (fns acc)
+  (if (null fns) (reverse acc) (xa-be-x64-st-lvb-fns (cdr fns) (cons (xa-air-fp-fold-lv-bce-fn (car fns)) acc))))
+
+;; Apply `xa-air-opt-l-fn-core` then `xa-be-x64-fpx-hoist-fn` to every function in `fns`.
+(def- xa-be-x64-st-opt-fpx-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((f1 (xa-air-opt-l-fn-core (car fns)))
+           (hr (xa-be-x64-fpx-hoist-fn f1)))
+      (xa-be-x64-st-opt-fpx-fns (cdr fns) (cons (nth 0 hr) acc)))))
+
+;; Apply `xa-air-opt-r18-range-fold-fn` then `xa-be-x64-fpx-hoist-fn` to every function in `fns`.
+(def- xa-be-x64-st-r18-fpx-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((f1 (xa-air-opt-r18-range-fold-fn (car fns)))
+           (hr (xa-be-x64-fpx-hoist-fn f1)))
+      (xa-be-x64-st-r18-fpx-fns (cdr fns) (cons (nth 0 hr) acc)))))
+
+;; Apply `xa-air-opt-r5-sat-sub-fn` then `xa-be-x64-fpx-hoist-fn` to every function in `fns`.
+(def- xa-be-x64-st-r5ss-fpx-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((f1 (xa-air-opt-r5-sat-sub-fn (car fns)))
+           (hr (xa-be-x64-fpx-hoist-fn f1)))
+      (xa-be-x64-st-r5ss-fpx-fns (cdr fns) (cons (nth 0 hr) acc)))))
+
+;; Apply `xa-air-opt-r1-sar3-fn` then `xa-be-x64-fpx-hoist-fn` to every function in `fns`.
+(def- xa-be-x64-st-r1s3-fpx-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((f1 (xa-air-opt-r1-sar3-fn (car fns)))
+           (hr (xa-be-x64-fpx-hoist-fn f1)))
+      (xa-be-x64-st-r1s3-fpx-fns (cdr fns) (cons (nth 0 hr) acc)))))
+
+;; Direct pass-level AIR-L CLI driver (`-- <mode> <in.air> <out.air>`) for `lvb`, `opt-fpx`, `r18-fpx`, `ipalr-fpx`, `r5ss-fpx`, `r1s3-fpx`, `r8hl-sx`, `hoist`, and `ipa-f64`.
+(def xa-fpx-lvb-pass-cli () (!io !fs-ro !fs)
+  (let* ((rv (reverse (sys-argv)))
+         (out-p (nth 0 rv)) (in-p (nth 1 rv)) (mode (nth 2 rv))
+         (pr (xa-air-parse-str (read-file in-p))))
+    (if (null (car pr))
+      (error (cat "parse failed: " (str (cdr pr))))
+      (let* ((m0 (cdr pr)) (nm (xa-air-mod-name m0)) (ds (xa-air-mod-data m0))
+             (fns (xa-air-mod-funcs m0)) (at (xa-air-mod-attrs m0))
+             (priv (xa-air-v-has-attr-p at "privileged"))
+             (t0 (sys-time-ns))
+             (res
+               (cond
+                 ((equal mode "lvb")
+                  (cons (xa-air-mk-mod nm ds (xa-be-x64-st-lvb-fns fns nil) at) "lvb"))
+                 ((equal mode "opt-fpx")
+                  (cons (xa-air-mk-mod nm ds (xa-be-x64-st-opt-fpx-fns fns nil) at) "opt-fpx"))
+                 ((equal mode "r18-fpx")
+                  (cons (xa-air-mk-mod nm ds (xa-be-x64-st-r18-fpx-fns fns nil) at) "r18-fpx"))
+                 ((equal mode "r5ss-fpx")
+                  (cons (xa-air-mk-mod nm ds (xa-be-x64-st-r5ss-fpx-fns fns nil) at) "r5ss-fpx"))
+                 ((equal mode "r1s3-fpx")
+                  (cons (xa-air-mk-mod nm ds (xa-be-x64-st-r1s3-fpx-fns fns nil) at) "r1s3-fpx"))
+                 ((equal mode "r8hl-sx")
+                  (let* ((f0 (car fns)) (bs (xa-air-fn-blocks f0))
+                         (ok (xa-air-r8hl-sx-ok-p f0 bs (vec-len bs))))
+                    (cons m0 (cat "r8hl-sx:" (if ok "true" "false")))))
+                 ((equal mode "ipalr-fpx")
+                  (let ((fns1 (xa-air-ipa-len-range-l-mod fns ds)))
+                    (cons (xa-air-mk-mod nm ds (xa-be-x64-st-r18-fpx-fns fns1 nil) at) "ipalr-fpx")))
+                 ((equal mode "hoist")
+                  (let* ((hr (xa-be-x64-fpx-hoist-fn (car fns)))
+                         (fn1 (nth 0 hr)) (p1 (nth 1 hr)) (sw (nth 2 hr)))
+                    (cons (xa-air-mk-mod nm ds (cons fn1 (cdr fns)) at)
+                      (cat "hoist:sw=" (cat (str (if (mapp sw) (map-len sw) 0))
+                                         (cat ":f16c=" (str (map-len (vec-ref p1 1)))))))))
+                 ((equal mode "ipa-f64")
+                  (cons (xa-lrt-unbox-ret-mod-cbs m0 nil nil (xa-be-x64-st-dmap ds (map)) nil) "ipa-f64"))
+                 ((equal mode "ur-pred")
+                  (let ((ok (and (not (xa-lrt-ur-safe-nonhof-rt-p "rt_alloc"))
+                                 (not (xa-lrt-ur-safe-nonhof-rt-p "rt_alloc_slow"))
+                                 (not (xa-lrt-ur-safe-nonhof-rt-p "rt_gc_copy"))
+                                 (xa-lrt-ur-raw-heap-op-p "l.sym.addr")
+                                 (xa-lrt-ur-raw-heap-op-p "l.alloca")
+                                 (xa-lrt-ur-raw-heap-op-p "l.icache.flush")
+                                 (xa-lrt-ur-any-mem-op-p "l.tc.load")
+                                 (xa-lrt-ur-any-mem-op-p "l.tc.store")
+                                 (xa-lrt-ur-ffi-sym-p "rt_b_xa_jit" nil)
+                                 (xa-lrt-ur-ffi-sym-p "rt_b_secret_slot_from_ffi" nil)
+                                 (xa-lrt-ur-ffi-sym-p "rt_aot_jit_compile" nil)
+                                 (xa-lrt-ur-ffi-sym-p "rt_ext_bytes_pin" nil)
+                                 (xa-lrt-ur-ffi-sym-p "rt_b_ext_bytes_len" nil)
+                                 (xa-lrt-ur-ffi-sym-p "rt_fbip_ext_bytes_set" nil))))
+                    (cons m0 (cat "ur-pred:" (if ok "true" "false")))))
+                 (t (error (cat "unknown mode: " mode)))))
+             (dt (- (sys-time-ns) t0))
+             (m1 (car res))
+             (vr (xa-air-verify-mod-opts m1 priv)))
+        (if (null (car vr))
+          (error (cat "verify failed: " (str (cdr vr))))
+          (progn
+            (write-file out-p (xa-air-print-mod m1))
+            (print (cat "PASS_OK:" (cdr res)))
+            (print (cat "PASS_NS:" (str dt)))
+            0))))))

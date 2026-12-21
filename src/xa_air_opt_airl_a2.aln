@@ -511,7 +511,7 @@
            (nblk (if (null bchg)
                    blk
                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk)
-                     (xa-air-blk-params blk) (car ir) (car tr) (xa-air-blk-attrs blk)))))
+                     (xa-air-blk-params blk) (car ir) (car tr) (let ((ba (vec-ref blk 6))) (if (and (cdr tr) (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))))))
       (xa-air-opt-l-thread-blks-opt blocks (fx+ b 1) nb pt-m cbr-m scan-insts-p (cons nblk acc) (or chg bchg)))))
 ;; Orchestrates AIR-L passthrough and boolean-select conditional jump threading (`'no-eq`/`'hcase-no-eq` disable `eq-imm`).
 (def xa-air-opt-l-jump-thread-core-opt (blocks scan-insts-p)
@@ -852,10 +852,15 @@
             (xa-air-opt-l-sbpos-with-edge-params st bparams (xa-air-v-op-arg2 bref)) fix-only)
           t fix-only)
         (xa-air-opt-l-sbpos-meet-sw-edges (cdr sargs) st blkidx dst-b bparams acc hit-p fix-only)))))
-;; Meets every outgoing CFG edge from one predecessor `term` targeting `dst-b`, refining branch guards before
+;; Cold helper for `xa-air-opt-l-sbpos-*`: true iff block `bp` carries `(lv-bce-disp ...)`.
+(def- xa-air-opt-l-sbpos-disp-p (bp) -> bool
+  (let ((ba (vec-ref bp 6)))
+    (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))
+;; Meets every outgoing CFG edge from one predecessor block `bp` targeting `dst-b`, refining branch guards before
 ;; binding `bparams` from each edge's argument list (handling multi-edge `br`/`switch` joins soundly).
-(def- xa-air-opt-l-sbpos-meet-pred-edges (out-pair term blkidx info dst-b bparams acc fix-only)
+(def- xa-air-opt-l-sbpos-meet-pred-edges (out-pair bp blkidx info dst-b bparams acc fix-only)
   (let* ((st (car out-pair))
+         (term (vec-ref bp 5))
          (top0 (if (null term) "" (vec-ref term 1)))
          (top (if (stringp top0) top0 (str top0)))
          (targs (if (null term) nil (vec-ref term 2))))
@@ -879,10 +884,11 @@
                           bparams (nth 2 bt-op)) fix-only)
                       acc))
               (acc2 (if hit-f
-                      (xa-air-opt-l-sbpos-meet acc1
-                        (xa-air-opt-l-sbpos-with-edge-params
-                          (xa-air-opt-l-sbpos-br-arm-state out-pair c-op nil bt bf info)
-                          bparams (nth 2 bf-op)) fix-only)
+                      (let ((sf (xa-air-opt-l-sbpos-br-arm-state out-pair c-op nil bt bf info)))
+                        (xa-air-opt-l-sbpos-meet acc1
+                          (xa-air-opt-l-sbpos-with-edge-params
+                            (if (or (eq sf st) (not (xa-air-opt-l-sbpos-disp-p bp))) sf st)
+                            bparams (nth 2 bf-op)) fix-only))
                       acc1)))
          (if (or hit-t hit-f) acc2
            (xa-air-opt-l-sbpos-meet acc (xa-air-opt-l-sbpos-clear-edge-params st bparams) fix-only))))
@@ -924,7 +930,7 @@
          (let (((bp vec) (vec-ref blocks p)))
            (xa-air-opt-l-sbpos-fix-u iter max-iter full-rpo rpo blocks preds blkidx info
              init-bot fix-only use-v in-v out-v in-mp out-mp chg (cdr ps-cur)
-             (xa-air-opt-l-sbpos-meet-pred-edges op (vec-ref bp 5) blkidx info b bparams macc fix-only) mmiss)))))
+             (xa-air-opt-l-sbpos-meet-pred-edges op bp blkidx info b bparams macc fix-only) mmiss)))))
     ((null rpo)
      (cond
        ((not chg) (if use-v (cons in-v out-v) (cons in-mp out-mp)))
@@ -1067,7 +1073,7 @@
            (bm1 (if (or ichg tchg)
                   (put blks-m b
                     (xa-air-mk-blk (vec-ref blk 1) (vec-ref blk 2) (vec-ref blk 3)
-                      ninsts nterm (vec-ref blk 6)))
+                      ninsts nterm (let ((ba (vec-ref blk 6))) (if (and tchg (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))))
                   blks-m)))
       (xa-air-opt-l-sbpos-rw-rpo (cdr rpo) blocks in-m info fb1 bm1))))
 ;; Copies `blocks[0..nb)` into a list with `extra` appended.
@@ -1176,7 +1182,7 @@
                 (ht (equal bt dst-b))
                 (hf (equal bf dst-b))
                 (sbt (if ht (vec-ref (xa-air-opt-l-sbpos-br-arm-state op c-op t bt bf info) 0) nil))
-                (sbf (if hf (vec-ref (xa-air-opt-l-sbpos-br-arm-state op c-op nil bt bf info) 0) nil)))
+                (sbf (if hf (vec-ref (if (let ((ba (vec-ref (vec-ref blocks p) 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))) (car op) (xa-air-opt-l-sbpos-br-arm-state op c-op nil bt bf info)) 0) nil)))
            (if (not (or ht hf))
              nil
              (xa-air-opt-l-sbpos-pred-sb-mix (cdr ps) dst-b blocks out-m blkidx info
@@ -1220,7 +1226,7 @@
                        (rt (and (equal bt dst-b)
                                 (not (vec-ref (xa-air-opt-l-sbpos-br-arm-state op c-op t bt bf info) 0))))
                        (rf (and (equal bf dst-b)
-                                (not (vec-ref (xa-air-opt-l-sbpos-br-arm-state op c-op nil bt bf info) 0)))))
+                                (not (vec-ref (if (let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))) (car op) (xa-air-opt-l-sbpos-br-arm-state op c-op nil bt bf info)) 0)))))
                   (if (or rt rf)
                     (xa-air-mk-term "br"
                       (list c-op
@@ -1234,7 +1240,7 @@
           blks-m
           (put blks-m p
             (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-              (xa-air-blk-insts blk) nterm (xa-air-blk-attrs blk))))))))
+              (xa-air-blk-insts blk) nterm (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))))))
 ;; Finds the first loop-header sandbox-check block with mixed `sb == nil` (entry) and `sb == t` (back-edge)
 ;; predecessors and peels a pre-check block on entry edges so back-edges skip `tc.load sandbox` (W12C).
 (def- xa-air-opt-l-sbpos-try-split-loop (rpo blocks preds in-m out-m blkidx info nb)
@@ -2267,7 +2273,8 @@
         ((and (equal top "br") (pairp targs) (pairp (cdr targs)) (pairp (cddr targs)))
          (let* ((cop (car targs)) (ci (if (and (fx> (map-len cm1) 0) (pairp cop) (eq (car cop) 'var)) (get cm1 (cadr cop)) nil))
                 (pt (if (null ci) nil (xa-air-ipa-lr-sync-vrm ci (xa-air-ipa-lr-edge-rm ci t rm1 ak1) vb1 vrm1)))
-                (pf (if (null ci) nil (xa-air-ipa-lr-sync-vrm ci (xa-air-ipa-lr-edge-rm ci nil rm1 ak1) vb1 vrm1)))
+                (pf (if (or (null ci) (let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) nil
+                      (xa-air-ipa-lr-sync-vrm ci (xa-air-ipa-lr-edge-rm ci nil rm1 ak1) vb1 vrm1)))
                 (vrm-t (if (null pt) vrm1 (cdr pt))) (vrm-f (if (null pf) vrm1 (cdr pf)))
                 (e1 (xa-air-ipa-lr-edge-merge nm (cadr targs) blkidx blks lm1 vrm-t np1 npr1 nblen nbrng widen-p ch1))
                 (e2 (xa-air-ipa-lr-edge-merge nm (car (cddr targs)) blkidx blks lm1 vrm-f

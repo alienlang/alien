@@ -2566,7 +2566,8 @@
                    (tst (xa-air-mk-inst (list (list (car r) "b1")) "l.ne" (list (list 'var (car g)) '(imm-i 0)) nil nil nil))
                    (tm (xa-air-mk-term "br" (list (list 'var (car r)) (list 'blk-ref (car h) nil) (list 'blk-ref (car c) nil)) src nil))
                    (entry (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk)
-                            (xa-air-list-to-vec (reverse (cons tst (cons rd rev)))) tm attrs))
+                            (xa-air-list-to-vec (reverse (cons tst (cons rd rev)))) tm
+                            (xa-air-drop-attr-key attrs "lv-bce-disp" nil)))
                    (hj (xa-air-mk-term "jump" (list (list 'blk-ref (car j) (xa-be-x64-fpxc-jargs lps hmap nil))) nil nil))
                    (cj (xa-air-mk-term "jump" (list (list 'blk-ref (car j) (xa-be-x64-fpxc-jargs lps cmap nil))) nil nil))
                    (hot (xa-air-mk-blk -1 (car h) nil (xa-air-list-to-vec (at built 3)) hj nil))
