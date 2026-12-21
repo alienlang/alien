@@ -480,19 +480,19 @@ The protocol is precise **without stack maps**, and the GC walker is tiny:
 - **R1:** at a safepoint, every live `val` is in a GC slot or a **root register**, never in scratch.
 - **R2:** GC slots and root registers always hold GC-safe words.
 - **R3:** after a safepoint, `val`s are reloaded from their slots, since objects move.
-- **R4 (root-register save rule):** a frame that writes a root register saves the caller's value into one of its **GC slots** and restores it from that slot in the epilogue, so a GC updates it (x86-64 uses slots 1–3 for `rbx/r14/r15`; AArch64 uses 4 slots for `x19–x22` and never saves roots with an AAPCS `stp` into the raw area). Routines that call `rt_gc` save every root register this way. Frameless functions never write root registers.
+- **R4 (root-register save rule):** a frame that writes a root register saves the caller's value into one of its **GC slots** and restores it from that slot in the epilogue, so a GC updates it (x86-64 uses slots 1-3 for `rbx/r14/r15`; AArch64 uses 4 slots for `x19-x22` and never saves roots with an AAPCS `stp` into the raw area). Routines that call `rt_gc` save every root register this way. Frameless functions never write root registers.
 - Raw values live across a safepoint go to the raw area or to `rawsave`/`fpsave` registers, never GC slots.
 - A function with no safepoint gets no counted frame (derived `noalloc` and leaf frames). Such a frame may save root registers in its raw area, since no GC can run while it is live. Every frame that links `fp` has a valid `N`.
 - At `-O2`, the x86-64 kit turns `[fp-8]` into a running slot count (`xa-gcd-run` in [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln)): instead of nil-filling every slot in the prologue, it raises the count before each safepoint whose live slots need it, nil-filling only slots that may not yet hold a GC-safe value.
 
-The register allocator and frame builder implement R1–R4; the front end never thinks about them.
+The register allocator and frame builder implement R1-R4; the front end never thinks about them.
 
 ### 6.3 Allocation
 
 - `(= p (l.alloc N HDR))` bumps `hp` by `N`, compares against the pinned `hl` (never a TC slot: the sandbox lowers `hl`), takes a cold slow path (`rt_alloc_slow`, a safepoint) on overflow, writes the header, and returns a `ptr`.
 - The object is initialised by plain stores and tagged with `l.tag` **before the next safepoint** (P1), and every `val` field holds a GC-safe word by then (otherwise use `l.alloc.fill`); the verifier checks both. The initialising stores may skip the barrier only if `p` is `young` (constant `N` at most `YOUNG_MAX`); a large or variable-size allocation may come from the old generation, so it uses `l.alloc.fill` and `l.store.wb` for `val` fields.
 - `l.alloc.fill N HDR v`: `v` is stored into the new object *after* the allocation slow path, so the backend keeps `v` rooted across that safepoint and reloads it before the fill loop.
-- `hp`/`hl` are pinned registers on every target (x86-64 `r12`/`r13`, AArch64 `x27`/`x26`), so the fast path is 3–5 instructions.
+- `hp`/`hl` are pinned registers on every target (x86-64 `r12`/`r13`, AArch64 `x27`/`x26`), so the fast path is 3-5 instructions.
 - **Cold-safepoint `l.alloc` (x86-64 & AArch64):** plain `l.alloc` carries MIR flag `256` (cold safepoint). Its inline bump fast path clobbers only `rax`/`rcx` (`r11` stays reserved) on x86-64 and `x0`/`x16`/`x17` on AArch64, so other caller-saved registers stay live across allocations on the hot path. The out-of-line [`rt_alloc`](../src/xa_air_rt_core.aln#L298) slow path saves every caller-saved register live across the safepoint into RA-planned save slots ([`xa-air-ra-res-save-plan`](../src/xa_air_ra_alloc.aln#L342): counted GC slots for `val`, raw slots otherwise), calls `rt_alloc`, reloads those registers, and resets the GC save slots to `nil` (`7`).
 - **Cold-block calls (x86-64 & AArch64):** a `call`, `call.u`, `call.rt` (and `call.clo` on x86-64) inside a `cold` block (a slow path) is a cold safepoint too (MIR flag `256`, no clobber set) in any function without a catch region or arena (and outside sandbox/ISR/ACR compiles on AArch64); in an x86-64 no-heap-regs function only a nogc call is (a GC-capable one stays an ordinary call). Only a cold safepoint that may GC (MIR flag `257`) counts the frame and saves a `val` into a GC slot; a nogc one (flag `256` alone) saves into raw slots, so a no-heap-regs function keeps its uncounted frame and its `r12`/`r13` unlock. Values live across it keep their caller-saved registers on the hot path; the call itself stores the live caller-saved registers into the RA save slots before its argument setup, and reloads them and resets the GC save slots to `nil` after receiving its results. An `f64` loop variable that a cold slow path (such as a packed setter's FBIP fallback) crosses therefore stays in an XMM or D register instead of being spilled for its whole lifetime. Before allocation, the x86-64 RA also marks loop-exit call blocks `cold` ([`xa-air-ra-xc-mark-exit-calls`](../src/xa_air_ra.aln#L1808)): a call block that no loop contains, that every path from the entry reaches through a loop (so it runs at most once per invocation), and that reads a raw (`f64` or raw integer) value from outside the exit region after its first call has its calls turned into cold safepoints when such blocks hold at most two calls in all (blocks ending in `trap` or `unreachable` aside). A loop value used after such a call (a loop result consumed after a runtime call) then keeps its register through the hot loop instead of a stack slot reloaded and stored on every iteration; a `val` is left alone, since it already has callee-saved root registers.
 - **No-heap-regs save slots (x86-64):** a no-heap-regs function that borrows `r12`/`r13` runs in an uncounted frame whose `[rbp-8]` header `0x5A5A5A00 | (q12 << 4) | q13` names their `[rbp-8q]` save slots, and on every error trap `rt_restore_heap_regs` walks the `rbp` chain and reloads `hp`/`hl` from each such slot. Those slots are read even when the body never reloads them (the forward peephole drops the epilogue reload of a never-written `r12`), so dead-slot-store elimination keeps their saves ([`xa-be-x64-dss-nhr-mark`](../src/xa_be_x64_opts_a2.aln#L303)); `alien-ir-verify` rejects a call or trap before a declared save (R4), a `0x5A5A5A__` header `push-i` in any function its no-heap-regs analysis does not prove (an invalid sentinel is refused too, never read as a slot count, and so is a prologue count of 65536 or more, whose frame the GC skips), and in a no-heap-regs function any load that may read a live save slot other than its exact restore, or its saved `rbp` (R4). `pop`, `add rsp` and `mov rsp, rbp` leave the bytes they free in place (a popped save slot, a torn-down frame, a dead callee's frame, any of which may hold a caller's `r12`/`r13`), so no function may read stack bytes it has not written since `sub rsp` allocated them, by any load, `pop` or `lock xadd`/`xchg`/`cmpxchg` and on any path, load through a SIB or unknown-offset frame address, or load its caller's frame above the return address outside its verified Tier-2 incoming stack-argument window (R4). The only exception is the integer-lane load of [`xa-be-x64-emit-v-extract-mem`](../src/xa_be_x64_isel_b.aln#L2488), whose 8-byte load of a high lane runs past the end of the staged 16-byte vector: its next instruction must be a `shl` that discards every such byte, and an ALU instruction must rewrite the flags (whose `CF`, and the `OF` a multi-bit shift leaves undefined, may hold such a bit) before anything reads them or control leaves the block. Its no-heap-regs callee proof accepts a header prologue wherever the function pushes it (behind the entry stack and fuel guards that guard sinking leaves in front of the frame push, after a shrink-wrapped prefix of argument checks and early-exit branches, or on a cold-call bridge): the header binds only when it is pushed in prologue position, the path-sensitive checks refuse every heap-register use outside its frame (a flags-only `cmp` or `test` of `r12`/`r13` included), and a trap before the frame unwinds with the caller's heap registers. Because the walk acts on whatever `[rbp-8]` word each frame on the chain holds, no trap may be reached while `rbp` names a frame whose `[rbp-8]` lies below `rsp` (R4): between `mov rbp, rsp` and the prologue `push-i` only the `call` of a trap frame may run (its return address fills the word), and between `mov rsp, rbp` and `pop rbp` no call or trap may.
@@ -517,7 +517,7 @@ The register allocator and frame builder implement R1–R4; the front end never 
 
 ### 7.1 Abstract calling convention
 
-- **Results:** up to 8, parameterized by `MV_REG_COUNT`: x86-64 uses `MV_REG_COUNT = 4` (`rax rdx rcx r8`) plus TC `mv-roots` (val only); AArch64 uses `MV_REG_COUNT = 8` (`x0–x7`, no TC `mv-roots` needed). Raw results past the register count are boxed. `h.mv.call` keeps the dynamic protocol; its marker is "the caller's `sp` after return" (x86-64 `rsp+8`, AArch64 `sp`).
+- **Results:** up to 8, parameterized by `MV_REG_COUNT`: x86-64 uses `MV_REG_COUNT = 4` (`rax rdx rcx r8`) plus TC `mv-roots` (val only); AArch64 uses `MV_REG_COUNT = 8` (`x0-x7`, no TC `mv-roots` needed). Raw results past the register count are boxed. `h.mv.call` keeps the dynamic protocol; its marker is "the caller's `sp` after return" (x86-64 `rsp+8`, AArch64 `sp`).
 - **Extra arguments** past the register limit go to the TC extra-argument area (`[tc+512+8i]`, count in `extra-argc`), which is GC-scanned and portable. Their stores are part of the call op, emitted after every argument is evaluated, so no nested call can overwrite them. The callee copies them into GC slots and zeroes the count in its prologue, before any call. **Every target uses this TC area** (no stack arguments), which keeps guaranteed tail calls with extra arguments simple. Raw extra arguments are always boxed (the area is scanned).
 - **Closures, variadics (`&rest`) and [`apply`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15):** the closure is a hidden first argument (x86-64 `r10`, code `r11`; AArch64 `x9`/`x10`).
   - For variadic calls (`arity == -1`), indirect slow-path [`rt_call_clo`](../src/xa_be_a64_prog_a.aln#L316), and `apply`, the caller stages evaluated arguments in a contiguous counted-GC-slot array (or TC `extra-args`) and passes `(argc, argv_ptr)` in arg0/arg1; the dispatch stub is `nogc` until it jumps to the target.
@@ -581,27 +581,27 @@ x86-64:
 - **tc:** `gs:` base
 - **root:** rbx r14 r15
 - **fp link:** rbp
-- **scratch:** rax rcx rdx rsi rdi r8–r10
+- **scratch:** rax rcx rdx rsi rdi r8-r10
 - **reserved:** r11, xmm15 (FP lowering scratch)
-- **fp args:** xmm0–7
-- **fp loop:** xmm8–14 (caller-saved)
+- **fp args:** xmm0-7
+- **fp loop:** xmm8-14 (caller-saved)
 
 AArch64:
 
-- **args/results:** x0–x7
+- **args/results:** x0-x7
 - **syscall nr / scratch:** x8
 - **closure / code:** x9 / x10
-- **scratch:** x11–x15
+- **scratch:** x11-x15
 - **veneer:** x16 x17 (never live)
 - **platform:** x18 (unused)
-- **root:** x19–x22
-- **rawsave:** x23–x25
+- **root:** x19-x22
+- **rawsave:** x23-x25
 - **hl / hp:** x26 / x27
 - **tc:** x28
 - **fp link / lr:** x29 / x30
-- **fp args:** d0–d7
-- **fp scratch:** d16–d29 (and d0–d7)
-- **fpsave:** d8–d15 (low 64)
+- **fp args:** d0-d7
+- **fp scratch:** d16-d29 (and d0-d7)
+- **fpsave:** d8-d15 (low 64)
 
 - AArch64 frames keep `sp` 16-byte aligned. Frame record `[fp]=prev fp, [fp+8]=lr`; `N` at `[fp-8]`; GC slots below (4 of them hold the root registers, per R4).
 - AArch64 has more callee-saved registers, so float loop state survives calls.
@@ -685,7 +685,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
 The whole runtime (GC, allocator, numerics, collections, strings, SIMD kernels, I/O, actors, pools, sandbox, JIT) is written in **Alien-S v2**, a privileged dialect compiled by [`src/xa_air_rt.aln`](../src/xa_air_rt.aln) straight to AIR-L:
 
 - Locals are typed virtual registers, for example `(let ((has_avx i64 (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0))) ...)`. Routines never name machine registers.
-- GC-ness is computed, not declared: the allocator spills `val`s around safepoints (R1–R4) and rejects live `ptr`s across them (P1).
+- GC-ness is computed, not declared: the allocator spills `val`s around safepoints (R1-R4) and rejects live `ptr`s across them (P1).
 - Heap bumps, TC slots and the pinned registers are AIR-L ops (`l.alloc`, `l.tc.load`/`l.tc.store`, `l.hp.get`/`l.hl.set`).
 - System calls are `(sys NAME args...)`, mapped through the target table (§9.1).
 - Tail calls between routines are explicit (`(tailcall "rt_w1x_f64_add_sse" dp pa pb n)`).
@@ -714,6 +714,8 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
 ---
 
 ## 10. Passes
+
+- **Inline Optimization-Bailout Observation ([`src/xa_opt_notes.aln`](../src/xa_opt_notes.aln)):** When `--opt-notes` or `--fail-on-opt-fallback` is active, the eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) record deterministic per-function bailout notes inline during the real compile with `0 B` emitted binary overhead (see [`docs/ALIEN-OPT-NOTES-DESIGN.md`](ALIEN-OPT-NOTES-DESIGN.md)).
 
 - **AST (`-O2`):**
   - **Module:** [`src/xa_comp_o2.aln`](../src/xa_comp_o2.aln)
@@ -796,7 +798,7 @@ A target supplies:
 
 - **MIR opcode set + encoder:** machine instructions and their bytes
 - **instruction selection:** AIR-L to MIR with operand constraints
-- **register file + ABI:** classes, pinned registers, runtime descriptors (§7.4–7.5)
+- **register file + ABI:** classes, pinned registers, runtime descriptors (§7.4-7.5)
 - **frame / prologue / tail calls:** counted frames, R4 saves, guaranteed tail calls
 - **branch range:** far-branch forms or relaxation
 - **object formats:** ELF64, `XAO7` relocations, W^X JIT
@@ -821,7 +823,7 @@ A target supplies:
   - call-vs-callee `(attr abi ...)` consistency across direct calls and tail calls ([`xa-air-w13b-verify-abi-mod`](../src/xa_air_lower_dual.aln), invoked by [`xa-air-verify-mod`](../src/xa_air_verify.aln)), rejecting mismatched `raw-f64-v2`/`raw-mv` signatures or unexpected `(abi ...)` clauses on legacy callees;
   - privileged `l.isa` kind, arity, `i64` operand/destination typing, and AArch64 system-register allowlist and direction checks ([`xa-air-v-check-isa-inst`](../src/xa_air.aln));
   - atomics aligned with legal orderings.
-- **Post-RA and post-emission checks** (per target, enabled together when checking is on): ABI, frame balance, R1–R4 after allocation, arena-exit scrubbing (§6.1), flag-liveness preservation and reserved-temp discipline (§7.3), pinned registers never written, a valid `N` for every linked frame. `alien-ir-verify --file`/`--air-file` checks AIR-H, AIR-L and MIR CFGs offline (SSA dominance, the op table and privilege across all blocks including unreachable ones, the AIR verifier's per-op operand and result typing, closure and arena-exit value typing, pointer provenance, P1, R1-R4, and MIR frame-address provenance: a copy of `rbp` or `rsp` keeps its provenance through every copy, arithmetic step and join, every frame check resolves its base through it, and it never leaves the register file but for the prologue `push rbp`, the `h.catch.enter` save into the free catch record and the multi-value marker; thread-context pointers are tracked the same way, with every store through one and every direct `gs:` store checked at its exact offset against the few public TC words unprivileged code may write (only values into the GC-scanned mv-roots and extra-args), every TC load outside an allowlist of plain-data words treated as a frame and TC pointer of unknown offset, no `rdgsbase`/`wrgsbase`, and the catch records a function installs kept as a stack: a record is installed only once its four fields are written and its saved `rsp` matches its handler's, the stack is empty again at every `ret` and tail jump, a handler is entered from every call and trap jump inside its record in the state there, never from above the record's saved `rsp`, and a catch-return never delivers a frame or TC pointer, a code label or a raw word; local code labels (catch handlers, jump-table words, code words of the thread context, and any arithmetic on a rip-relative label address) never reach memory, a catch-return or an indirect call or jump outside a verified jump-table dispatch, every label of a dump is defined once and only in the user code namespaces, a rip-relative `lea` takes only the address of a local label, a function entry, a jump table, a static data object (a raw address until its tag) or a ret-guarded tail-call dispatcher, no load or store goes through such an address, no direct call or jump targets a runtime data word or an internal runtime routine, rip-relative loads read only value slots, feature flags and profiling counters, and rip-relative stores write only profiling counters), with a corpus of negative faults. It accepts unprivileged modules only (as `xa-air-verify-str` does), so no `nogc` promise is honored, and it admits no raw `ptr` through memory, the TC block, a closure, a function signature or a call with unchecked result types: the P1 dataflow sees every derived pointer. The one exception to the privileged-op table is the C calls `call.ext`/`call.ext.raw`, typed as the compiler's verifier types them (C callee trusted, no `ptr` result); the FFI thread-context slots stay privileged. Memory contents, `call.rt` arguments and the compiler's value promises (`tag0`, facts) stay trusted, as in `xa-air-verify-str` ([Known Issues](internals.md#known-issues--open-work)).
+- **Post-RA and post-emission checks** (per target, enabled together when checking is on): ABI, frame balance, R1-R4 after allocation, arena-exit scrubbing (§6.1), flag-liveness preservation and reserved-temp discipline (§7.3), pinned registers never written, a valid `N` for every linked frame. `alien-ir-verify --file`/`--air-file` checks AIR-H, AIR-L and MIR CFGs offline (SSA dominance, the op table and privilege across all blocks including unreachable ones, the AIR verifier's per-op operand and result typing, closure and arena-exit value typing, pointer provenance, P1, R1-R4, and MIR frame-address provenance: a copy of `rbp` or `rsp` keeps its provenance through every copy, arithmetic step and join, every frame check resolves its base through it, and it never leaves the register file but for the prologue `push rbp`, the `h.catch.enter` save into the free catch record and the multi-value marker; thread-context pointers are tracked the same way, with every store through one and every direct `gs:` store checked at its exact offset against the few public TC words unprivileged code may write (only values into the GC-scanned mv-roots and extra-args), every TC load outside an allowlist of plain-data words treated as a frame and TC pointer of unknown offset, no `rdgsbase`/`wrgsbase`, and the catch records a function installs kept as a stack: a record is installed only once its four fields are written and its saved `rsp` matches its handler's, the stack is empty again at every `ret` and tail jump, a handler is entered from every call and trap jump inside its record in the state there, never from above the record's saved `rsp`, and a catch-return never delivers a frame or TC pointer, a code label or a raw word; local code labels (catch handlers, jump-table words, code words of the thread context, and any arithmetic on a rip-relative label address) never reach memory, a catch-return or an indirect call or jump outside a verified jump-table dispatch, every label of a dump is defined once and only in the user code namespaces, a rip-relative `lea` takes only the address of a local label, a function entry, a jump table, a static data object (a raw address until its tag) or a ret-guarded tail-call dispatcher, no load or store goes through such an address, no direct call or jump targets a runtime data word or an internal runtime routine, rip-relative loads read only value slots, feature flags and profiling counters, and rip-relative stores write only profiling counters), with a corpus of negative faults. It accepts unprivileged modules only (as `xa-air-verify-str` does), so no `nogc` promise is honored, and it admits no raw `ptr` through memory, the TC block, a closure, a function signature or a call with unchecked result types: the P1 dataflow sees every derived pointer. The one exception to the privileged-op table is the C calls `call.ext`/`call.ext.raw`, typed as the compiler's verifier types them (C callee trusted, no `ptr` result); the FFI thread-context slots stay privileged. Memory contents, `call.rt` arguments and the compiler's value promises (`tag0`, facts) stay trusted, as in `xa-air-verify-str` ([Known Issues](internals.md#known-issues--open-work)).
 - **AArch64 versioned `-v2` MIR dumps and strict-by-default `csp-v1` producer-ownership verification** ([`tools/ir_verify/xa_irv_a64_csp.aln`](../tools/ir_verify/xa_irv_a64_csp.aln), [`tools/ir_verify/xa_irv_a64_csp_bind.aln`](../tools/ir_verify/xa_irv_a64_csp_bind.aln)): `alien-ir-verify` requires `xa-air-a64-mir-dump-v2` roots by default (historical `-v1` roots require `--legacy-dump`), where every MIR entry carries `(ev 1 (csp-v1 ...))` evidence treated as an untrusted claim. Every binding inconsistency is fatal by default (`--strict-binding` is retained for CLI compatibility): the verifier independently checks counted-frame footprints and `x29`-derived stores, contiguous `imap` tiling of hot/cold/duplicate ranges and `def` anchors against the bound AIR-L function, bijection of `(air ...)` and `(rt ...)` call inventories with recomputed `nogc`/NHR safepoint bits, abstract value-token liveness across every cold safepoint site, save/reload/nil-scrub match, and caller-saved plus `x16`/`x17` scratch discipline.
 - **Extended `f64` Tier-2 and `raw-mv` MIR verification** ([`tools/ir_verify/xa_irv_a64_tier2.aln`](../tools/ir_verify/xa_irv_a64_tier2.aln)): validates `(tier2-v1 ...)` evidence on both x86-64 and AArch64 with fail-closed AIR-L-to-MIR binding, untrusted evidence rejection, independent layout recomputation from bound AIR-L headers, derived Tier-2 call and entry-copy inventories, value-token dataflow for outgoing stack-slot stores and incoming `copy-def` loads, verified `raw-mv` `mvmin` tail-edge fixpoints, and TC `216..263` isolation.
 - **x86-64 and AArch64 nursery headroom proofs** ([`tools/ir_verify/xa_irv_dataflow.aln`](../tools/ir_verify/xa_irv_dataflow.aln), [`tools/ir_verify/xa_irv_a64_frame.aln`](../tools/ir_verify/xa_irv_a64_frame.aln)): every unsaved bump of the pinned nursery pointer (`r12` on x86-64, `x27` on AArch64) must be 8-byte aligned, positive, and backed by proven headroom below `r13` / `x26` from either a dominating compare-and-branch or an immediately preceding `rt_alloc` call whose constant request satisfies `0 < k <= 32768` bytes (requests above 32,768 bytes route to old-gen and leave `hp` unchanged, granting zero nursery headroom).
@@ -878,14 +880,14 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/xa_air.aln` 
 - **`extra-argc`:** 200
 - **`catch-top`:** 208
 - **`mv-count/marker`:** 216/224
-- **`mv-roots` *:** 232–263
-- **`jit-roots` *:** 280–295
-- **`sandbox`:** 320–399
+- **`mv-roots` *:** 232-263
+- **`jit-roots` *:** 280-295
+- **`sandbox`:** 320-399
 - **`jit-chain` *:** 400
 - **`caps-mask`:** 496
 - **`stack-limit`:** 504
-- **`extra-args` *:** 512–8703
-- **`catch-records`:** 8704–
+- **`extra-args` *:** 512-8703
+- **`catch-records`:** 8704-
 - **`arena-stack`:** 63424
 - **`sb-stack-limit`:** 65472
 - **`root-stash` *:** 65480

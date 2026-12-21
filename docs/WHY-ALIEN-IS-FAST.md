@@ -427,6 +427,8 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 
 Architecture sets the performance ceiling; **development methodology determines whether you actually reach it**. Alien's speed is built and protected by five engineering methodologies woven directly into the repository.
 
+- **Structured `-O2` Bailout Diagnostics (`--opt-notes` & `--fail-on-opt-fallback`):** Before dumping AIR or disassembly on a slow kernel, developers run `build/alien --lib-dir lib --file <entry.aln> -O2 --check-only --opt-notes --json --opt-notes-fn <fn>` to inspect deterministic per-function bailout reasons across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) at `0 B` emitted binary overhead, then pin hot functions with `;; @opt-hot` and `--fail-on-opt-fallback` in CI ([Design](ALIEN-OPT-NOTES-DESIGN.md)).
+
 ### 1. Frontier AI Low-Level Compiler Optimization and Bottleneck Hunting
 
 A decisive force behind Alien's speed is pairing its compact, self-hosted S-expression compiler architecture with frontier AI models that excel at low-level compiler optimization and systems bottleneck hunting:

@@ -131,7 +131,7 @@ Alien spans the full latency-vs-assurance spectrum in **one language and runtime
   - **Checking & Safety:** [`--strict-types`](cli-and-tooling.md#--strict-types-reference--compatibility) requires explicit annotations on all user defs (forbidding implicit/explicit `any` and bare containers); `-O2` adds AST rewrites (CSE, SRA, BCE, inlining), FBIP in-place reuse & known-closure specialization
 - **5. Proof-carrying & verified:**
   - **Mode / Flags:** [`--opt`](verification-and-security.md#4-proof-carrying-parallel-e-graph-optimizer---opt--alien-opt) + `--check-contracts` / [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) / [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) *(composable with `--strict-types`)*
-  - **Typical Latency:** `~4–6 ms` extract + prover
+  - **Typical Latency:** `~4-6 ms` extract + prover
   - **Checking & Safety:** Always statically checked (rejects `--no-typecheck`); E-graph laws + machine-checked Lean 4 proofs
 
 Measured compile and run times live in the auto-updated [benchmark tables](benchmarks.md).
@@ -2516,6 +2516,8 @@ This holds across x86-64/AArch64 (AOT and JIT), `alien-eval`, and `alien-air-eva
 
 These guidelines reflect the conventions enforced across Alien's standard library, native tools, and scripts.
 
+- **Hot-Kernel Optimization Annotation (`;; @opt-hot`):** Place `;; @opt-hot` above a top-level `def`, `def-`, `defun`, or `defun-local` (or inside the direct body of a single-level `(module <m> ...)`) to target that function automatically under `-O2 --opt-notes` and `--fail-on-opt-fallback` (`0 B` binary overhead; ignored in ordinary builds). The scanner skips blank lines and intervening `;` comments to bind the next definition (keeping the marker adjacent is recommended style); nested `(module ...)`/`(impl ...)` targets or a dangling `;; @opt-hot` fail closed with exit code `1` (see [`docs/cli-and-tooling.md`](cli-and-tooling.md) and [`docs/ALIEN-OPT-NOTES-DESIGN.md`](ALIEN-OPT-NOTES-DESIGN.md)).
+
 - **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
 - **Use Gradual Static Typing & Parameterized Containers**:
   - Annotate function parameters, return types (`-> T`), `struct` and `data` fields, and typed collections (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(fn (A ...) R)`), along with `(type ...)` aliases and [`newtype`](#nominal-newtype), to catch mismatches at compile time and unlock unboxed native storage (`RAW_I64_STRUCT`, `RAW_F64_STRUCT`, unboxed `f64`).
@@ -2529,7 +2531,7 @@ These guidelines reflect the conventions enforced across Alien's standard librar
   - Wrap short-lived intermediate allocations in [`(with-arena ...)`](#scoped-pure-bump-arenas-with-arena), use [`slice`](api-reference.md#zero-copy-slices-slice), [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations), [`string-eq-at`](api-reference.md#zero-allocation-string-helpers), and [`string-find`](api-reference.md#zero-allocation-string-helpers) for zero-allocation scanning, and use pure `par-let`/`pmap-vec`/`pfold` for deterministic multicore work.
 - **Inline Contracts & Verification**: Attach `requires`/`ensures`/`decreases` clauses or inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` to core pure invariants and prove them with [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) or [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) (zero runtime overhead by default unless `--check-contracts` is enabled).
 - **Documentation, Formatting & Alien-First Scripting**:
-  - Place a concise 1–2 line `;;` docblock directly above every top-level definition explaining **why** it exists and **what** it guarantees (never repeating basic parameter/return signatures, avoiding prose em dashes, and leaving no blank line before `def`/`def-` so [`alien-render`](cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) preserves it).
+  - Place a concise 1-2 line `;;` docblock directly above every top-level definition explaining **why** it exists and **what** it guarantees (never repeating basic parameter/return signatures, avoiding prose em dashes, and leaving no blank line before `def`/`def-` so [`alien-render`](cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) preserves it).
   - Format code with [`alien-fmt --check`](cli-and-tooling.md#8-formatting--automatic-macro-discovery-alien-fmt), and author repo scripts and tooling as executable `.aln` programs (`#!/usr/bin/env alien-run`, reusing `lib/*`; see [`lib/SCRIPTING.md`](../lib/SCRIPTING.md)) instead of shell or Python unless there is a strong reason to stay outside Alien.
 
 ### Idiomatic Example: Functional Core, Imperative Shell
@@ -2690,7 +2692,7 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 - **`11`:**
   - **Kind:** `f64-vec`
   - **Within-Kind Ordering:** By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality)
-- **`12–14`:**
+- **`12-14`:**
   - **Kind:** Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`)
   - **Within-Kind Ordering:** Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L972) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically)
 
