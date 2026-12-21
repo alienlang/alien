@@ -11,11 +11,12 @@
           files-get-dom-hwm files-get-dom-eff-sinks files-get-dom-last-sinks
           files-io-sec-buf files-get-io-sec-mapped files-get-store-fenced
           files-get-mounted files-handle-req
-          nic-admit-ipc nic-ipv4-checksum nic-build-udp-frame nic-build-tag-udp
+          nic-admit-ipc nic-ipv4-checksum nic-ipv4-checksum-at nic-build-udp-frame nic-build-tag-udp
           el0-init-step el0-blk-step el0-nic-step el0-files-main-step
           mldsa65-verify
-          sigblk-check sigblk-next-ord sigblk-build-stmt sigblk-build-pq
-          sigblk-classify sigblk-finalize
+          sigblk-check sigblk-next-ord sigblk-next-ord-n sigblk-build-stmt sigblk-build-pq
+          sigblk-classify sigblk-finalize sigblk-pack-row sigblk-eq32-at sigblk-lt32-at
+          files-aoskblk1-at
           shim-set-blk-reply shim-set-ebusy shim-get-ebusy-left
           shim-set-bad-reply shim-get-svc-calls
           shim-scratch-ptr shim-fix-ptr shim-fix-len shim-exit)
@@ -33,6 +34,8 @@
     ((args c-ptr) (alen u64) (out c-ptr) (olen u64)) -> i64)
   (extern-c c-files-aosk "aos_a64_files_aoskblk1_check"
     ((sec c-ptr) (slen u64) (fgen i64) (exact i64) (out c-ptr) (olen u64)) -> i64)
+  (extern-c c-files-aosk-at "aos_a64_files_aoskblk1_at"
+    ((sec c-ptr) (slen u64) (fgen i64) (pflags i64) (out c-ptr) (olen u64)) -> i64)
   (extern-c c-files-init "a64_files_state_init" () -> void)
   (extern-c c-files-state "a64_files_state_ptr" () -> u64)
   (extern-c c-files-sec "a64_files_io_sec_buf" () -> u64)
@@ -40,6 +43,7 @@
     ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
   (extern-c c-nic-admit "aos_a64_nic_admit_ipc" ((src-dom i64) (op i64)) -> i64)
   (extern-c c-nic-cksum "aos_a64_nic_ipv4_checksum" ((hdr c-ptr) (hlen u64)) -> i64)
+  (extern-c c-nic-cksum-at "aos_a64_nic_ipv4_checksum_at" ((buf c-ptr) (blen u64) (off i64) (n i64)) -> i64)
   (extern-c c-nic-udp "aos_a64_nic_build_udp_frame"
     ((out c-ptr) (cap u64) (pay c-ptr) (plen u64) (ips i64) (ports i64)) -> i64)
   (extern-c c-nic-tag-udp "aos_a64_nic_build_tag_udp"
@@ -61,6 +65,10 @@
   (extern-c c-sb-cls "aos_a64_sigblk_classify_key"
     ((e c-ptr) (el u64) (rk c-ptr) (rl u64) (pk c-ptr) (pl u64)) -> i64)
   (extern-c c-sb-fin "aos_a64_sigblk_finalize_rc" ((admit i64) (pqf i64) (edf i64)) -> i64)
+  (extern-c c-sb-pack "aos_a64_sigblk_pack_row"
+    ((ha c-ptr) (hl u64) (idx i64) (ord i64) (fl i64)) -> i64)
+  (extern-c c-sb-eq32 "aos_a64_sigblk_eq32_at" ((sb c-ptr) (n u64) (oa i64) (ob i64)) -> i64)
+  (extern-c c-sb-lt32 "aos_a64_sigblk_lt32_at" ((sb c-ptr) (n u64) (oa i64) (ob i64)) -> i64)
   (extern-c c-shim-info "u_shim_info" ((id i32)) -> u64)
   (extern-c c-shim-exit "u_shim_exit" ((code i32)) -> void)
 
@@ -231,6 +239,12 @@
   ;; Compute RFC 791 IPv4 header checksum leaf directly.
   (def nic-ipv4-checksum ((hdr int) (hlen i64)) -> i64 !ffi
     (if (= hdr 0) 65535 (fxand (c-nic-cksum hdr hlen) 65535)))
+  ;; Compute RFC 791 IPv4 header checksum over buf[off..+n) directly via leaf.
+  (def nic-ipv4-checksum-at ((buf int) (blen i64) (off int) (n i64)) -> i64 !ffi
+    (c-nic-cksum-at buf blen off n))
+  ;; Validate AOSKBLK1 header via aos_a64_files_aoskblk1_at with explicit packed_flags.
+  (def files-aoskblk1-at ((sec int) (slen i64) (fgen int) (pflags i64) (out int) (olen i64)) -> i64 !ffi
+    (c-files-aosk-at sec slen fgen pflags out olen))
   ;; Encode an AOSN1-A64 Ethernet/IPv4/UDP frame into out via leaf directly.
   (def nic-build-udp-frame ((out int) (cap i64) (sip i64) (dip i64)
                             (sport i64) (dport i64) (pay int) (plen i64)) -> i64 !ffi
@@ -259,6 +273,9 @@
   ;; Call compiled SigBlock monotonic ordinal mapper leaf directly.
   (def sigblk-next-ord ((sb int) (i i64) (prev i64)) -> i64 !ffi
     (if (= sb 0) 0 (c-sb-ord sb (fx+ 1 (fx* (fx+ i 1) 3405)) i prev)))
+  ;; Call compiled SigBlock monotonic ordinal mapper leaf with explicit buffer length.
+  (def sigblk-next-ord-n ((sb int) (n i64) (i int) (prev i64)) -> i64 !ffi
+    (if (= sb 0) 0 (c-sb-ord sb n i prev)))
   ;; Call compiled Section 2.5 statement builder leaf directly.
   (def sigblk-build-stmt ((h int) (out int)) -> bool !ffi (c-sb-stmt h 32 out 40) t)
   ;; Call compiled Section 2.5 ML-DSA-65 input builder leaf directly.
@@ -269,6 +286,13 @@
   ;; Call compiled SigBlock final return-code mapper leaf directly.
   (def sigblk-finalize ((admit i64) (pqf i64) (edf i64)) -> i64 !ffi
     (c-sb-fin admit (if (fx= pqf 0) 0 1) (if (fx= edf 0) 0 1)))
+  ;; Call compiled SigBlock row packer leaf directly.
+  (def sigblk-pack-row ((ha int) (hl i64) (idx int) (ord int) (fl i64)) -> i64 !ffi
+    (c-sb-pack ha hl idx ord fl))
+  ;; Call compiled SigBlock 32-byte equality leaf at explicit offsets.
+  (def sigblk-eq32-at ((sb int) (n i64) (oa int) (ob int)) -> i64 !ffi (c-sb-eq32 sb n oa ob))
+  ;; Call compiled SigBlock 32-byte less-than leaf at explicit offsets.
+  (def sigblk-lt32-at ((sb int) (n i64) (oa int) (ob int)) -> i64 !ffi (c-sb-lt32 sb n oa ob))
 
   ;; Configure mock blk_drv reply sector pointer and status code in g_ctl.
   (def shim-set-blk-reply ((sec int) (err i64)) -> bool !ffi

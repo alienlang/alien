@@ -2266,17 +2266,13 @@
     (if (null cc)
       (progn (print-err "FAIL: VMM policy check requires the boot build's cc") nil)
       (let* ((b-pol (sh/exec-timeout 30 nil
-                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-x" "c"
+                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                         "-DALIEN_OS_KVM_BOOT_POLICY_EXPORT"
-                        "-include" "linux/kvm.h" "-include" "stddef.h" "-include" "stdint.h"
-                        "-include" "string.h" "-include" "sys/mman.h"
-                        "-include" "examples/alien_os/boot_x64/boot_bench_protocol.h"
-                        "-DGUEST_RAM_SIZE=8388608ULL" "-DGUEST_PAGE_SIZE=4096ULL"
-                        "-DCOM1_BASE=0x3f8u" "-DCOM1_END=0x3ffu" "-DACPI_PORT=0x604u"
-                        "-c" "examples/alien_os/boot_x64/kvm_boot_policy.h" "-o" pol-o) ""))
+                        "-c" "examples/alien_os/boot_x64/kvm_boot.c" "-o" pol-o) ""))
              (b-aln (if (= (at b-pol 0) 0)
                       (sh/exec-timeout 60 nil
-                        (list "./build/alien" "--strict-types" "--out-obj" aln-o
+                        (list "./build/alien" "--strict-types" "--lib-dir" "examples/alien_os/boot_x64"
+                          "--out-obj" aln-o
                           "--file" "examples/alien_os/boot_x64/vmm_policy_test.aln") "")
                       b-pol))
              (build (if (= (at b-aln 0) 0)
