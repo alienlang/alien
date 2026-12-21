@@ -2169,6 +2169,61 @@
                    (xa-air-r1-sar3-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
         (xa-air-print-mod m1)))))
 
+;; Direct AIR-L text wrapper applying `xa-air-opt-r2-and-zext-fn` with input & output verification.
+(def- xa-air-r2-and-zext-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-r2-and-zext-map (cdr fns) (cons (xa-air-opt-r2-and-zext-fn (car fns)) acc))))
+
+(def xa-air-opt-r2-and-zext-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-r2-and-zext-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+
+;; Direct AIR-L text wrapper applying `xa-air-opt-r2-sched-lu-fn` with input & output verification.
+(def- xa-air-r2-sched-lu-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-r2-sched-lu-map (cdr fns) (cons (xa-air-opt-r2-sched-lu-fn (car fns)) acc))))
+
+(def xa-air-opt-r2-sched-lu-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-r2-sched-lu-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+
+;; Build a synthetic `n`-join-block + 1 loop-header AIR-L module string to verify O(B) `xa-air-opt-uiv2-fn-ex` scaling.
+(def- xa-air-uiv2-scale-blks ((i i64) (n i64) sb) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (cat " (block j" (cat (str i) (cat " ((p" (cat (str i) (cat " val)) (= (c" (cat (str i)
+              (cat " b1) (l.eq fl (i 0))) (br c" (cat (str i) (cat " (j" (cat (str (fx+ i 1))
+              (cat " p" (cat (str i) (cat ") (j" (cat (str (fx+ i 1)) (cat " x)))\n")))))))))))))))))
+      (xa-air-uiv2-scale-blks (fx+ i 1) n (strbuf-push-str! sb b)))))
+(def xa-air-uiv2-scale-ms ((n i64)) -> i64 (!io)
+  (let* ((src (cat "(air-module uiv2_sc (func f ((x val (fix)) (fl i64)) -> (val) (attrs loop-opt) "
+                   "(block entry ((x val (fix)) (fl i64)) (jump lh x)) "
+                   "(block lh ((k val (fix))) (attrs loop-header) (= (kb i64) (l.val.bits k)) "
+                   "(= (ck b1) (l.gt kb (i 0))) (br ck lb (j0 x))) "
+                   "(block lb () (= (k2 i64) (l.sub kb (i 8))) (= (kv val) (l.fix.word k2)) (jump lh kv)) "
+                   (cat (xa-air-uiv2-scale-blks 0 n (strbuf-new 32768))
+                        (cat "(block j" (cat (str n) (cat " ((pn val)) (ret pn))))"))))))
+         (pr (xa-air-parse-str src))
+         (f0 (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (cdr pr))))
+         (t0 (sys-time-ns))
+         (_ (xa-air-opt-uiv2-fn-ex f0)))
+    (fx/ (fx- (sys-time-ns) t0) 1000000)))
+
 ;; Tag every function in `fns` other than `"main"` with `"mod-local"` for closed-world AIR-H unit tests.
 (def- xa-air-cwclo-tag-nonmain (fns acc)
   (if (null fns) (reverse acc)
