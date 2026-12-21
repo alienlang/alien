@@ -21,7 +21,8 @@
   (list (cons "harness" (list "tests/ml_mobile/metal_host_test.c"))
         (cons "rt-metal" (list "tests/ml_mobile/rt_metal_host.aln"))
         (cons "rt-metal-abi" (list "tests/ml_mobile/rt_metal_host_abi.aln"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -294,7 +295,7 @@
     (if (equal tgt "")
       (cons (tc/skip "metal host pure-Alien harness: unsupported host target") "")
       (let* ((obj (cat dir "/rt_metal_host.o"))
-             (r0 (tc/build-open-native-pair (input-of "open-native") tgt dir))
+             (r0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") tgt dir))
              (r (if (fx= (at r0 0) 0)
                   (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir"
                                      "--caps" "ffi,io,fs-ro" "--target" tgt
@@ -400,7 +401,10 @@
                            "--errors-for-leak-kinds=all" "--error-exitcode=99"))
               (ra (sh/exec-cmd (append vargs (list bin-al pq pf16 pf32 pvad)) "")))
          (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
-           (progn (print "[PASS] metal host valgrind: rt_metal_host (all 11 suites incl. white-box) passed Memcheck (0 errors, 0 bytes leaked)") 0)
+           (progn
+             (print (cat "[PASS] metal host valgrind: rt_metal_host (all 12 suites incl. white-box & "
+                         "leaf boundaries) passed Memcheck (0 errors, 0 bytes leaked)"))
+             0)
            (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
 
 ;; Compile and run unified rt_metal_host (all 11 suites incl. white-box bridge) with one compiler/flag config.
@@ -451,6 +455,44 @@
           (if (and (fx= (at ra 0) 0) (s/contains (at ra 1) "[PASS]") (not (s/contains (at ra 1) "[FAIL]")))
             (progn (print (cat "[PASS] " (cat label (cat ": " (s/trim (at ra 1)))))) 0)
             (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat (at ra 1) (at ra 2)))))) 1)))))))
+
+;; Verify -ffreestanding (with system headers visible, NO -nostdlibinc and NO -DAMPK_FREESTANDING)
+;; compiles ampk_metal_meta.c and links ampk_metal_qual_table_valid + metal_meta_native.o with -nostdlib
+;; (zero malloc/free/pthread references).
+(def- run-freestanding-nolibc-canary ((cc (? str)) (dir str) (is-mac bool)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    (is-mac (tc/skip "metal host freestanding no-libc canary: ELF static -nostdlib skipped on Darwin"))
+    ((null cc) (tc/skip "metal host freestanding no-libc canary: clang not found"))
+    (t (let* ((fdir (cat dir "/fs_nolibc"))
+              (_ (sh/mkdir-p fdir))
+              (stub-c (cat fdir "/stub.c"))
+              (_ (write-file stub-c
+                             (cat "#include \"ampk_metal.h\"\n"
+                                  "void _start(void) { "
+                                  "(void)ampk_metal_qual_table_valid((const ampk_metal_qual_entry *)0, 0u); }\n")))
+              (meta-o (cat fdir "/meta.o"))
+              (stub-o (cat fdir "/stub.o"))
+              (leaf-o (cat fdir "/metal_meta_native.o"))
+              (bin (cat fdir "/fs_nolibc_bin"))
+              (fl (list "-std=c11" "-Os" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
+                        "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"))
+              (c1 (sh/exec-cmd (cons cc (append fl (list "-c" "ext/ml_mobile/ampk_metal_meta.c" "-o" meta-o))) ""))
+              (c2 (if (fx= (at c1 0) 0)
+                    (sh/exec-cmd (cons cc (append fl (list "-c" stub-c "-o" stub-o))) "")
+                    c1))
+              (c3 (if (fx= (at c2 0) 0)
+                    (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) leaf-o)
+                    c2))
+              (c4 (if (fx= (at c3 0) 0)
+                    (sh/exec-cmd (list cc "-nostdlib" "-static" "-Wl,--gc-sections" "-Wl,-e,_start"
+                                       stub-o meta-o leaf-o "-o" bin) "")
+                    c3)))
+         (if (fx= (at c4 0) 0)
+           (progn
+             (print (cat "[PASS] metal host freestanding no-libc canary: -ffreestanding (system headers "
+                         "visible) linked ampk_metal_qual_table_valid + metal_meta_native.o with -nostdlib"))
+             0)
+           (progn (print-err (cat "[FAIL] metal host freestanding no-libc canary: " (at c4 2))) 1))))))
 
 ;; Parse CLI args: [--fast|--full] SCRATCH_DIR -> #(ok tier scratch).
 (def- parse-args ((args (list str)) (tier str) (scratch (? str))) -> (vec any)
@@ -518,7 +560,8 @@
                    ((or (not ao-ok) (not (fx= (tc/fails-of r1) 0)) (null cl))
                     (tc/skip "metal host valgrind: clang build unavailable"))
                    (t (run-valgrind-check dir rt-obj pq pf16 pf32 pvad))))
-             (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) r5))))
+             (r6 (run-freestanding-nolibc-canary cl dir is-mac))
+             (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) (fx+ r5 r6)))))
              (fails (tc/fails-of tot))
              (skips (tc/skips-of tot)))
         (cond

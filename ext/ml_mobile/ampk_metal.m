@@ -896,15 +896,11 @@ static int mtl_check_buffer_limits(const ampk_model *m, id<MTLDevice> dev) {
     uint64_t max_buf = (uint64_t)[dev maxBufferLength];
     uint64_t hook_max = ampk_metal_test_get_max_buf_hook();
     if (hook_max > 0u && hook_max < max_buf) max_buf = hook_max;
-    if (m->lay.r5_off == 0u || m->lay.r5_off > max_buf) return 0;
-    uint32_t nt = ampk_le32(m->tensors_sec);
-    uint32_t ns = ampk_le32(m->tensors_sec + 4u);
-    const uint8_t *sp = m->tensors_sec + AMPK_TENSORS_HEADER + 64ull * nt;
-    for (uint32_t i = 0u; i < ns; i++) {
-        uint64_t ssz = ampk_le64(sp + 16ull * i + 8u);
-        if (ssz == 0u || ssz > max_buf) return 0;
-    }
-    return 1;
+    if (max_buf == 0u) return 0;
+    int tidx = m->pi.idx[AMPK_SEC_TENSORS];
+    int64_t ten_sz = ((unsigned)tidx < AMPK_SLOTS) ? (int64_t)m->pi.sec[tidx].size : 0;
+    return ampk_mtl_init_check_bufs(m->tensors_sec, ten_sz, NULL, 0,
+                                    (int64_t)m->lay.r5_off, (int64_t)max_buf) == 0;
 }
 
 /* Create pipelines and no-copy slab + weight-span buffers inside ctx. Returns 1 on success. */

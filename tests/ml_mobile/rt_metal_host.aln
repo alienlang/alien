@@ -701,7 +701,297 @@
               (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree oe)
               (if ok-all 0 (ma/fail-msg "t11 direct init/span-maxbuf")))))))))
 
-;; Run all 11 Metal host suites sequentially, short-circuiting on first failure.
+;; Direct leaf boundary checks: string matchers, str_copy, O(1) entry_valid, and ftz_valid.
+(def- check-leaf-str-and-entry () -> bool (!ffi)
+  (let* ((sa (fc/xalloc-cstr "A,"))
+         (sa1 (fc/xalloc-cstr "A,1"))
+         (sa1c (fc/xalloc-cstr "A,1,"))
+         (sa0 (fc/xalloc-cstr "A"))
+         (sc (fc/xalloc-cstr ","))
+         (se (fc/xalloc-cstr ""))
+         (dst (fc/xalloc 8))
+         (e (fc/xalloc 120))
+         (ftz (fc/xalloc 8))
+         (nul (ffi-null-ptr)))
+    (if (or (= sa 0) (= sa1 0) (= sa1c 0) (= sa0 0) (= sc 0) (= se 0) (= dst 0) (= e 0) (= ftz 0))
+      (progn (fc/xfree ftz) (fc/xfree e) (fc/xfree dst) (fc/xfree se) (fc/xfree sc)
+             (fc/xfree sa0) (fc/xfree sa1c) (fc/xfree sa1) (fc/xfree sa) nil)
+      (progn
+        (ffi-memset e 0 120)
+        (ffi-write-i32 e 48 1)
+        (ffi-write-i32 e 52 1001)
+        (ffi-memset ftz 0 8)
+        (ffi-write-u8 ftz 4 1)
+        (let* ((s-ok (and (fx= (ma/leaf-str-op nul 0 sa 3 0) 0)
+                          (fx= (ma/leaf-str-op sa 3 sa 3 0) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa1 4 0) 0)
+                          (fx= (ma/leaf-str-op sa 3 sa1 4 1) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa 3 1) 0)
+                          (fx= (ma/leaf-str-op sc 2 sa1 4 1) 0)
+                          (fx= (ma/leaf-str-op sc 2 sc 2 2) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa 3 2) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa1c 5 2) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa1 4 2) 1)
+                          (fx= (ma/leaf-str-op sa 3 sa0 2 2) 0)
+                          (fx= (ma/leaf-str-op sa 3 sc 2 2) 0)
+                          (fx= (ma/leaf-str-copy nul 0 sa1c 5) 0)
+                          (fx= (ma/leaf-str-copy dst 4 sa1c 5) 3)
+                          (fx= (ffi-read-u8 dst 0) 65)
+                          (fx= (ffi-read-u8 dst 2) 49)
+                          (fx= (ffi-read-u8 dst 3) 0)
+                          (fx= (ma/leaf-str-copy dst 4 nul 0) 0)
+                          (fx= (ffi-read-u8 dst 0) 0)))
+               (e-ok (and s-ok
+                          (fx= (ma/leaf-entry-valid se 1 e 120 7) 0)
+                          (fx= (ma/leaf-entry-valid sc 2 e 120 7) 0)
+                          (fx= (ma/leaf-entry-valid sa 3 e 120 7) 1)
+                          (fx= (ma/leaf-entry-valid sa1c 5 e 120 7) 1)
+                          (fx= (ma/leaf-entry-valid sa 3 e 119 7) 0)
+                          (fx= (ma/leaf-entry-valid sa 3 e 120 6) 0)
+                          (fx= (ma/leaf-ftz-valid ftz 7) 0)
+                          (fx= (ma/leaf-ftz-valid ftz 8) 1)))
+               (_ (ffi-write-u8 ftz 3 1))
+               (f-ok (and e-ok (fx= (ma/leaf-ftz-valid ftz 8) 0)))
+               ;; lookup_op direct edges: short slice -> 3, dev/os/msl/valid/allow/policy priority,
+               ;; strict > ftz, dup -> 29.
+               (lst (fc/xalloc 32))
+               (l-ok (if (= lst 0) nil
+                       (progn
+                         (ffi-memset lst 0 32)
+                         (ffi-write-i64 lst 0 -1) (ffi-write-i64 lst 8 -1)
+                         (let* ((k0 (and (fx= (ma/leaf-lookup-op lst 31 0 1 128) 3)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 128) 3)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 1) 0)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 128) 4)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 3) 0)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 128) 5)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 7) 0)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 1 128) 29)))
+                                (_ (ffi-memset lst 0 32)) (_ (ffi-write-i64 lst 0 -1)) (_ (ffi-write-i64 lst 8 -1))
+                                (k1 (and k0
+                                         (fx= (ma/leaf-lookup-op lst 32 2 2 47) 0)
+                                         (fx= (ffi-read-i64 lst 8) 2)
+                                         (fx= (ma/leaf-lookup-op lst 32 5 1 63) 0)
+                                         (fx= (ffi-read-i64 lst 8) 5)
+                                         (fx= (ma/leaf-lookup-op lst 32 7 1 63) 29)))
+                                (_ (ffi-memset lst 0 32)) (_ (ffi-write-i64 lst 0 -1)) (_ (ffi-write-i64 lst 8 -1))
+                                (k2 (and k1
+                                         (fx= (ma/leaf-lookup-op lst 32 1 2 111) 0)
+                                         (fx= (ma/leaf-lookup-op lst 32 0 0 128) 28))))
+                           (fc/xfree lst) k2)))))
+          (fc/xfree ftz) (fc/xfree e) (fc/xfree dst) (fc/xfree se) (fc/xfree sc)
+          (fc/xfree sa0) (fc/xfree sa1c) (fc/xfree sa1) (fc/xfree sa)
+          (and f-ok l-ok))))))
+
+;; Direct leaf boundary checks: 2^48 budget arithmetic, umulh margin, plan_scan/env/init_check_bufs edges.
+(def- check-leaf-budget-plan-bufs () -> bool (!ffi)
+  (let* ((bi (fc/xalloc 88)) (obi (fc/xalloc 88)) (pr (fc/xalloc 24))
+         (io (fc/xalloc 96)) (env (fc/xalloc 48)) (dem (fc/xalloc 48))
+         (plan (fc/xalloc 128)) (tens (fc/xalloc 128)) (lio (fc/xalloc 16))
+         (cap48 281474976710656) (nul (ffi-null-ptr)))
+    (if (or (= bi 0) (= obi 0) (= pr 0) (= io 0) (= env 0) (= dem 0) (= plan 0) (= tens 0) (= lio 0))
+      (progn (fc/xfree lio) (fc/xfree tens) (fc/xfree plan) (fc/xfree dem) (fc/xfree env)
+             (fc/xfree io) (fc/xfree pr) (fc/xfree obi) (fc/xfree bi) nil)
+      (progn
+        (ffi-memset bi 0 88) (ffi-memset pr 0 24)
+        (ffi-write-u64 bi 0 900000000) (ffi-write-u64 bi 16 1000) (ffi-write-u64 pr 0 100000000)
+        (let* ((b1 (and (fx= (ma/leaf-prefix-budget bi 87 obi 88 pr 24) 0)
+                        (fx= (ma/leaf-prefix-budget bi 88 nul 0 pr 24) 1)
+                        (fx= (ma/leaf-prefix-budget bi 88 obi 88 pr 24) 1)
+                        (= (ffi-read-u64 obi 0) 1000000000)
+                        (= (ffi-read-u64 obi 32) 50000000)))
+               (_ (ffi-write-u64 bi 0 (- cap48 1))) (_ (ffi-write-u64 pr 0 0))
+               (b2 (and b1 (fx= (ma/leaf-prefix-budget bi 88 obi 88 pr 24) 1)))
+               (_ (ffi-write-u64 pr 0 1))
+               (b3 (and b2 (fx= (ma/leaf-prefix-budget bi 88 obi 88 pr 24) 0)))
+               (_ (ffi-write-i32 pr 0 -1)) (_ (ffi-write-i32 pr 4 -1))
+               (b4 (and b3 (fx= (ma/leaf-prefix-budget bi 88 obi 88 pr 24) 0)))
+               ;; plan_meta/scan/env fail-closed edges: short slices, bad opcode 16 -> 8,
+               ;; max_gx > u32 -> 14, r5+w >= 2^48 -> 17.
+               (_ (ffi-memset io 0 96)) (_ (ffi-memset env 0 48))
+               (_ (ffi-memset plan 0 128)) (_ (ffi-memset tens 0 128))
+               (_ (ffi-write-i32 plan 4 1)) (_ (ffi-write-i32 io 8 1))
+               (_ (ffi-write-u16 plan 16 16))
+               (p1 (and b4
+                        (fx= (ma/leaf-plan-meta plan 128 io 96) 1)
+                        (fx= (ma/leaf-plan-scan plan 15 tens 16 io 96) 1)
+                        (fx= (ma/leaf-plan-scan plan 80 tens 16 io 96) 8)))
+               (_ (ffi-write-u16 plan 16 4)) (_ (ffi-write-i32 io 40 65536))
+               (_ (ffi-write-i32 plan 48 65536))
+               (p2 (and p1 (fx= (ma/leaf-plan-scan plan 80 tens 16 io 96) 0)
+                        (fx= (ma/leaf-plan-env env 48 io 96 dem 48) 14)
+                        (fx= (ffi-read-u32 dem 12) 4294967295)))
+               (_ (ffi-write-u64 io 24 (- cap48 1))) (_ (ffi-write-u64 io 32 1))
+               (p3 (and p2 (fx= (ma/leaf-plan-scan plan 80 tens 16 io 96) 17)))
+               ;; init_check_bufs: short tens -> 21, r5=0/r5>max -> 21, short/oversize span -> -21,
+               ;; Apple lio=NULL -> 0, 2^48 -> 27.
+               (_ (ffi-memset tens 0 128)) (_ (ffi-write-i32 tens 4 1)) (_ (ffi-write-u64 tens 24 64))
+               (_ (ffi-write-u64 lio 0 (- cap48 1))) (_ (ffi-write-u64 lio 8 1))
+               (u0 (and p3
+                        (fx= (ma/leaf-init-check-bufs tens 15 nul 0 64 1024) 21)
+                        (fx= (ma/leaf-init-check-bufs tens 32 nul 0 0 1024) 21)
+                        (fx= (ma/leaf-init-check-bufs tens 32 nul 0 64 32) 21)
+                        (fx= (ma/leaf-init-check-bufs tens 31 nul 0 64 1024) -21)
+                        (fx= (ma/leaf-init-check-bufs tens 32 nul 0 64 64) 0)
+                        (fx= (ma/leaf-init-check-bufs tens 32 lio 16 64 64) 27)))
+               (_ (ffi-write-u64 tens 24 128))
+               (u1 (and u0 (fx= (ma/leaf-init-check-bufs tens 32 nul 0 32 64) -21))))
+          (fc/xfree lio) (fc/xfree tens) (fc/xfree plan) (fc/xfree dem) (fc/xfree env)
+          (fc/xfree io) (fc/xfree pr) (fc/xfree obi) (fc/xfree bi)
+          u1)))))
+
+;; Regressions: (1) 63-char vs 64-char mock host IDs truncate identically to baseline/Apple 64B buffer;
+;; (2) non-Apple ampk_metal_init reads max_buf AFTER create_cb so limits installed in create_cb reject with 21.
+(def- check-hook-regressions ((q-path str) (sp (vec int)) (cbox int)) -> bool (!ffi)
+  (let* ((a63 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+         (a64 (cat a63 "X"))
+         (s63 (fc/xalloc-cstr a63)) (s64 (fc/xalloc-cstr a64))
+         (o63 (fc/xalloc-cstr "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"))
+         (o64 (fc/xalloc-cstr "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBY"))
+         (tab (fc/xalloc 120)) (te (fc/xalloc 192)) (opts (fc/xalloc 64))
+         (out-m (fc/xalloc 8)) (err (fc/xalloc 16)) (st (fc/xalloc 104)))
+    (if (or (= s63 0) (= s64 0) (= o63 0) (= o64 0) (= tab 0) (= te 0) (= opts 0) (= out-m 0) (= err 0) (= st 0))
+      (progn (fc/xfree st) (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree te)
+             (fc/xfree tab) (fc/xfree o64) (fc/xfree o63) (fc/xfree s64) (fc/xfree s63) nil)
+      (progn
+        (ma/reset-all-hooks cbox)
+        (ma/write-qual-entry tab 0 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11 (ma/default-metal-allow))
+        (ffi-write-ptr tab 0 s63) (ffi-write-ptr tab 16 o63)
+        (ffi-memset te 0 192) (ffi-write-i32 te 0 1) (ffi-write-ptr te 8 s64) (ffi-write-ptr te 16 o64)
+        (ffi-write-i32 te 32 1) (ffi-write-ptr te 176 tab) (ffi-write-u64 te 184 1)
+        (ma/set-env-hook te)
+        (ma/write-open-opts-mtl opts (ma/k-w-copy) 2 (ma/k-be-mtl-pref) 268435456 1 (ma/k-pol-any))
+        (let* ((rc1 (ma/open-path q-path opts out-m err))
+               (m1 (ffi-read-ptr out-m 0))
+               (ok1 (and (fx= rc1 (ma/k-ok)) (not (= m1 0))
+                         (fx= (ma/metal-open-stats-get m1 st) (ma/k-ok))
+                         (fx= (ffi-read-u32 st 12) 1)))
+               (_ (fc/close-if-open out-m))
+               ;; 64-char table model cannot match truncated 63-char host model -> UNQUALIFIED_DEVICE (3).
+               (_ (ffi-write-ptr tab 0 s64))
+               (rc2 (ma/open-path q-path opts out-m err))
+               (m2 (ffi-read-ptr out-m 0))
+               (ok2 (and ok1 (fx= rc2 (ma/k-ok)) (not (= m2 0))
+                         (fx= (ma/metal-open-stats-get m2 st) (ma/k-ok))
+                         (fx= (ffi-read-u32 st 12) 0)
+                         (fx= (ffi-read-u32 st 8) (ma/k-rej-unqual-dev))))
+               (_ (fc/close-if-open out-m))
+               ;; 63-char model + 64-char table os_build -> UNQUALIFIED_OS (4).
+               (_ (ffi-write-ptr tab 0 s63)) (_ (ffi-write-ptr tab 16 o64))
+               (rc3 (ma/open-path q-path opts out-m err))
+               (m3 (ffi-read-ptr out-m 0))
+               (ok3 (and ok2 (fx= rc3 (ma/k-ok)) (not (= m3 0))
+                         (fx= (ma/metal-open-stats-get m3 st) (ma/k-ok))
+                         (fx= (ffi-read-u32 st 12) 0)
+                         (fx= (ffi-read-u32 st 8) (ma/k-rej-unqual-os))))
+               (_ (fc/close-if-open out-m))
+               ;; Regression 2: create_cb installs max_buf=1 -> must reject with AMPK_MTL_REJ_MAX_BUF_LEN (21).
+               (_ (ma/reset-all-hooks cbox))
+               (_ (ma/write-override-env te sp (ma/default-metal-allow)))
+               (_ (ma/set-env-hook te))
+               (_ (ma/set-create-cb-maxbuf cbox))
+               (rc4 (ma/open-path q-path opts out-m err))
+               (m4 (ffi-read-ptr out-m 0))
+               (ok4 (and ok3 (fx= rc4 (ma/k-ok)) (not (= m4 0))
+                         (fx= (ma/metal-open-stats-get m4 st) (ma/k-ok))
+                         (fx= (ffi-read-u32 st 0) 0)
+                         (fx= (ffi-read-u32 st 12) 1)
+                         (fx= (ffi-read-u32 st 8) (ma/k-rej-max-buf))
+                         (fx= (ma/get-create-calls cbox) 1)))
+               (_ (fc/close-if-open out-m))
+               (_ (ma/reset-all-hooks cbox))
+               (ok-all (and ok4 (ma/check-ledger-eq 0 0))))
+          (fc/xfree st) (fc/xfree err) (fc/xfree out-m) (fc/xfree opts) (fc/xfree te)
+          (fc/xfree tab) (fc/xfree o64) (fc/xfree o63) (fc/xfree s64) (fc/xfree s63)
+          ok-all)))))
+
+;; O(n log n) qualification-table validator checks: heap path (cnt=140 > 64) with compatible STRICT/FTZ
+;; pairs, 3-entry duplicate rejection, unsorted non-adjacent prefix conflict, pair+prefix conflict, and
+;; disjoint exact-vs-comma ("DevX,2" vs "DevX,2,") acceptance.
+(def- alloc-dev-strs ((sbuf int) (i i64) (n i64)) -> bool (!ffi)
+  (if (fx>= i n) t
+    (let ((p (fc/xalloc-cstr (cat "Dev" (cat (str i) ",1")))))
+      (if (= p 0) nil
+        (progn (ffi-write-ptr sbuf (fx* i 8) p) (alloc-dev-strs sbuf (fx+ i 1) n))))))
+
+(def- free-dev-strs ((sbuf int) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0
+    (progn (fc/xfree (ffi-read-ptr sbuf (fx* i 8))) (free-dev-strs sbuf (fx+ i 1) n))))
+
+(def- fill-nlogn-qual-rows ((tab int) (sbuf int) (sp (vec int)) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n) 0
+    (let* ((k (fx/ i 2))
+           (prof (if (fx= (fxmod i 2) 0) (ma/k-prof-strict) (ma/k-prof-ftz)))
+           (idx (fx- (fx- n 1) i)))
+      (ma/write-qual-entry tab (fx* idx 120) sp 0 prof (ma/k-fam-a9) 11 (ma/default-metal-allow))
+      (ffi-write-ptr tab (fx* idx 120) (ffi-read-ptr sbuf (fx* k 8)))
+      (fill-nlogn-qual-rows tab sbuf sp (fx+ i 1) n))))
+
+(def- check-qual-table-nlogn ((sp (vec int))) -> bool (!ffi)
+  (let* ((n-pairs 70) (cnt 140)
+         (tab (fc/xalloc (fx* cnt 120)))
+         (sbuf (fc/xalloc (fx* n-pairs 8)))
+         (spfx (fc/xalloc-cstr "Dev0,"))
+         (s2 (fc/xalloc-cstr "DevX,2"))
+         (s2c (fc/xalloc-cstr "DevX,2,")))
+    (if (or (= tab 0) (= sbuf 0) (= spfx 0) (= s2 0) (= s2c 0))
+      (progn (fc/xfree s2c) (fc/xfree s2) (fc/xfree spfx) (fc/xfree sbuf) (fc/xfree tab) nil)
+      (progn
+        (ffi-memset sbuf 0 (fx* n-pairs 8))
+        (let* ((res
+                (if (not (alloc-dev-strs sbuf 0 n-pairs)) nil
+                  (progn
+                    (fill-nlogn-qual-rows tab sbuf sp 0 cnt)
+                    ;; 1) 140 valid entries (70 compatible STRICT/FTZ pairs, reversed order, heap path > 64).
+                    (let* ((ok1 (fx= (ma/metal-qual-table-valid tab cnt) 1))
+                           ;; 2) Unsorted non-adjacent strict comma-prefix conflict ("Dev0," vs "Dev0,1").
+                           (_ (ffi-write-ptr tab 0 spfx))
+                           (ok2 (and ok1 (fx= (ma/metal-qual-table-valid tab cnt) 0)))
+                           ;; 3) 3-entry duplicate run (STRICT + FTZ + STRICT -> reject).
+                           (last-s (ffi-read-ptr sbuf (fx* (fx- n-pairs 1) 8)))
+                           (_ (ffi-write-ptr tab 0 last-s)) (_ (ffi-write-ptr tab 240 last-s))
+                           (ok3 (and ok2 (fx= (ma/metal-qual-table-valid tab cnt) 0)))
+                           ;; 4) 3-entry duplicate runs in all 3 permutations of {STRICT, STRICT, FTZ}
+                           ;;    so heapsort produces STRICT, FTZ, STRICT and directly exercises ++run > 2u.
+                           (_ (ma/write-qual-entry tab 0 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ma/write-qual-entry tab 120 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ma/write-qual-entry tab 240 sp 0 (ma/k-prof-ftz) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ffi-write-ptr tab 0 spfx)) (_ (ffi-write-ptr tab 120 spfx))
+                           (_ (ffi-write-ptr tab 240 spfx))
+                           (ok3a (and ok3 (fx= (ma/metal-qual-table-valid tab 3) 0)))
+                           (_ (ma/write-qual-entry tab 120 sp 0 (ma/k-prof-ftz) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ma/write-qual-entry tab 240 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ffi-write-ptr tab 120 spfx)) (_ (ffi-write-ptr tab 240 spfx))
+                           (ok3b (and ok3a (fx= (ma/metal-qual-table-valid tab 3) 0)))
+                           (_ (ma/write-qual-entry tab 0 sp 0 (ma/k-prof-ftz) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ma/write-qual-entry tab 120 sp 0 (ma/k-prof-strict) (ma/k-fam-a9) 11
+                                                   (ma/default-metal-allow)))
+                           (_ (ffi-write-ptr tab 0 spfx)) (_ (ffi-write-ptr tab 120 spfx))
+                           (ok3c (and ok3b (fx= (ma/metal-qual-table-valid tab 3) 0)))
+                           ;; 5) Compatible pair ("Dev0," FTZ+STRICT) + strict prefix "Dev0,1" -> reject.
+                           (_ (ffi-write-ptr tab 240 (ffi-read-ptr sbuf 0)))
+                           (ok4 (and ok3c (fx= (ma/metal-qual-table-valid tab 3) 0)))
+                           ;; 6) Exact vs trailing comma ("DevX,2" vs "DevX,2,") are disjoint -> accept.
+                           (_ (ffi-write-ptr tab 0 s2)) (_ (ffi-write-ptr tab 120 s2c))
+                           (ok5 (and ok4 (fx= (ma/metal-qual-table-valid tab 2) 1))))
+                      ok5)))))
+          (free-dev-strs sbuf 0 n-pairs)
+          (fc/xfree s2c) (fc/xfree s2) (fc/xfree spfx) (fc/xfree sbuf) (fc/xfree tab)
+          res)))))
+
+;; Test 12: Direct freestanding metal_native.aln leaf boundaries & 63/64-char + create_cb max_buf regressions.
+(def- test-leaf-boundaries-and-regressions ((q-path str) (sp (vec int)) (cbox int)) -> i64 (!io !ffi)
+  (let ((ok (and (check-leaf-str-and-entry) (check-leaf-budget-plan-bufs)
+                 (check-qual-table-nlogn sp) (check-hook-regressions q-path sp cbox))))
+    (if ok 0 (ma/fail-msg "t12 leaf boundaries and hook regressions"))))
+
+;; Run all 12 Metal host suites sequentially, short-circuiting on first failure.
 (def- run-all-suites ((qp str) (f16p str) (f32p str) (vadp str) (sp (vec int)) (cbox int)) -> i64 (!io !fs-ro !ffi)
   (let* ((f1 (mt/test-prefix-qualification qp sp cbox))
          (f2 (if (fx= f1 0) (mt/test-budget-and-step4 qp sp cbox) f1))
@@ -713,8 +1003,9 @@
          (f8 (if (fx= f7 0) (test-policy-and-step9 qp sp cbox) f7))
          (f9 (if (fx= f8 0) (test-speech-metal-options vadp sp cbox) f8))
          (f10 (if (fx= f9 0) (test-direct-plan-mut qp cbox) f9))
-         (f11 (if (fx= f10 0) (test-direct-init-and-span-maxbuf qp sp cbox) f10)))
-    f11))
+         (f11 (if (fx= f10 0) (test-direct-init-and-span-maxbuf qp sp cbox) f10))
+         (f12 (if (fx= f11 0) (test-leaf-boundaries-and-regressions qp sp cbox) f11)))
+    f12))
 
 ;; CLI entry point: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>.
 (def xa-cli-main () -> i64 (!io !fs-ro !ffi)
@@ -732,7 +1023,10 @@
         (if (fx= rc 0)
           (progn
             (print (if has-msl
-                     "[PASS] rt_metal_host: all 11 Step 4/9/10 qualification, profile policy, cross-profile, device-binding, speech-non-text, 9-term envelope, maxBufferLength, footprint, cmd-err & white-box plan/init suites passed"
-                     "[PASS] rt_metal_host: 10 suites passed (t11 skipped: no MSL source)"))
+                     (cat "[PASS] rt_metal_host: all 12 Step 4/9/10 qualification, profile policy, "
+                          (cat "cross-profile, device-binding, speech-non-text, 9-term envelope, "
+                               (cat "maxBufferLength, footprint, cmd-err, white-box plan/init & "
+                                    "freestanding leaf boundary suites passed")))
+                     "[PASS] rt_metal_host: 11 suites passed (t11 skipped: no MSL source)"))
             0)
           1)))))

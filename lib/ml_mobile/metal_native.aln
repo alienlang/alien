@@ -1,0 +1,332 @@
+;;; lib/ml_mobile/metal_native.aln -- Freestanding Typed Alien-S leaves for Step 4/9/10 Metal metadata.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with --strict-unpriv --verify-ir --visibility hidden
+;;; into metal_meta_native.o: 0 call-leaf frames, 0 OOB traps, 0 relocs, 0 UND, 0 data/rodata/bss,
+;;; 0 FP/SIMD/SVE instructions across all 7 native targets.
+;;; C-ABI invariants (every offset, width, enum, and reason code pinned by _Static_assert in ampk_metal_meta.c):
+;;;   - C-string inputs carry a valid NUL-terminated buffer with slice len >= strlen + 1 (or 0 when NULL);
+;;;     every string loop terminates immediately at the first NUL byte and never reads past it.
+;;;   - Optional out-slices (out_metal_bi, out_demand, lio on Apple) may be passed with len == 0.
+
+;; Struct layouts matching LP64 C ABI structs pinned in ext/ml_mobile/ampk_metal_meta.c.
+(def- xa-mlm-metal-layouts-src ()
+  '(;; ext/ml_mobile/ampk.h ampk_budget_info (88 B).
+    (struct-layout MtlBudgetInfo
+      (total_bytes u64) (owned_bytes u64) (measured_bytes u64) (cgroup_bytes u64)
+      (margin_bytes u64) (slab_bytes u64) (worker_stack_bytes u64) (mapped_weights_bytes u64)
+      (eff_ctx u32) (eff_threads u32) (wasm_initial_extent u64) (wasm_retained_bytes u64))
+    ;; ext/ml_mobile/ampk_metal_meta.c mtl_budget_params (24 B) & ampk_metal.h ampk_metal_ftz_params (8 B).
+    (struct-layout MtlBudgetParams (allowance u64) (map_w u64) (opt_margin u64))
+    (struct-layout MtlFtzParams
+      (input_daz u8) (tininess_rule u8) (compare_daz u8) (daz_sign u8) (ftz_sign u8) (p0 u8) (p1 u8) (p2 u8))
+    ;; ext/ml_mobile/ampk_metal.h ampk_metal_qual_entry (120 B, LP64).
+    (struct-layout MtlQualEntry
+      (device_model_prefix u64) (gpu_family u64) (os_build u64) (msl_hash u64) (compile_opts_tag u64)
+      (allowance_bytes u64) (profile u32) (highest_apple_gpu_family u32) (mtl_device_name u64)
+      (ftz_input_daz u8) (ftz_tininess_rule u8) (ftz_compare_daz u8) (ftz_daz_sign u8) (ftz_ftz_sign u8)
+      (fp0 u8) (fp1 u8) (fp2 u8) (e0 u64) (e1 u64) (e2 u64) (e3 u64) (e4 u64) (e5 u64))
+    ;; ext/ml_mobile/ampk_metal_meta.c mtl_lookup_st (32 B) & mtl_plan_io (96 B).
+    (struct-layout MtlLookupSt
+      (first_idx i64) (best_idx i64) (best_prof u32) (match_cnt u32) (seen_bits u32) (pad u32))
+    (struct-layout MtlPlanIo
+      (eff_ctx u32) (step_first_op u32) (step_op_count u32) (hd u32)
+      (r4_size u64) (r5_off u64) (weights_size u64) (p_cap u32) (heads u32) (kvh u32) (vocab u32)
+      (dispatches u64) (bindings u64) (max_gx u64) (wrapped u64) (nspans u32) (pad2 u32))
+    ;; ext/ml_mobile/ampk_metal.h ampk_metal_envelope/plan_demand (48 B) & mtl_lim_io (16 B).
+    (struct-layout MtlEnvelope
+      (max_P u32) (max_dispatches u32) (max_bindings_per_cmd u32) (max_grid_x u32)
+      (max_scratch_bytes u64) (max_spans u32) (pad u32) (max_wrapped_bytes u64)
+      (max_pipelines u32) (max_vocab u32))
+    (struct-layout MtlLimIo (allowance u64) (map_w u64))))
+
+;; Step 4 string/FTZ/entry validation leaves.
+(def- xa-mlm-metal-qual-src ()
+  '(;; C-string matcher ops (0 call-leaf frames, 0 OOB traps; stops at first NUL):
+    ;; mode 0 = exact ASCII equality, mode 1 = exact or comma prefix, mode 2 = matcher intersection.
+    (def ampk_mtl_str_op ((a (slice u8)) (b (slice u8)) (mode i64)) -> i64
+      (let ((na i64 (len a)) (nb i64 (len b)) (i i64 0))
+        (if (or (<= na 0) (<= nb 0)) (return 0))
+        (if (= mode 0) (progn
+            (while (and (< i na) (< i nb))
+              (let ((ca i64 (at a i)) (cb i64 (at b i)))
+                (if (!= ca cb) (return 0)) (if (= ca 0) (return 1)))
+              (set! i (+ i 1)))
+            (return 0)))
+        (if (or (= (at a 0) 0) (= (at b 0) 0)) (return 0))
+        (let ((la i64 0) (lb i64 0) (ac i64 0) (bc i64 0))
+          (while (< la na) (let ((c i64 (at a la))) (if (= c 0) (break)) (set! ac c) (set! la (+ la 1))))
+          (if (= mode 1)
+            (let ((ap i64 (if (and (>= la 2) (= ac 44)) 1 0)))
+              (if (and (= la 1) (= ac 44)) (return 0))
+              (while (< i la) (if (or (>= i nb) (!= (at a i) (at b i))) (return 0)) (set! i (+ i 1)))
+              (if (= ap 1)
+                (return (if (and (< la nb) (!= (at b la) 0)) 1 0))
+                (return (if (and (< la nb) (= (at b la) 0)) 1 0)))))
+          (while (< lb nb) (let ((c i64 (at b lb))) (if (= c 0) (break)) (set! bc c) (set! lb (+ lb 1))))
+          (let ((ap i64 (if (and (>= la 2) (= ac 44)) 1 0)) (bp i64 (if (and (>= lb 2) (= bc 44)) 1 0)))
+            (if (and (= ap 0) (= bp 0))
+              (progn (if (!= la lb) (return 0))
+                (while (< i la) (if (or (>= i nb) (!= (at a i) (at b i))) (return 0)) (set! i (+ i 1)))
+                (return 1)))
+            (if (and (= ap 1) (= bp 0))
+              (progn (if (<= lb la) (return 0))
+                (while (< i la) (if (or (>= i nb) (!= (at a i) (at b i))) (return 0)) (set! i (+ i 1)))
+                (return 1)))
+            (if (and (= ap 0) (= bp 1))
+              (progn (if (<= la lb) (return 0))
+                (while (< i lb) (if (or (>= i na) (!= (at a i) (at b i))) (return 0)) (set! i (+ i 1)))
+                (return 1)))
+            (let ((ml i64 (if (< la lb) la lb)))
+              (while (< i ml) (if (or (>= i na) (>= i nb) (!= (at a i) (at b i))) (return 0)) (set! i (+ i 1)))
+              (return 1))))))
+
+    ;; Bounded NUL-terminated C-string copy into dst[0..cap) (dst may be empty; stops at first NUL in src).
+    (def ampk_mtl_str_copy ((dst (slice u8 mut)) (src (slice u8))) -> i64
+      (let ((cap i64 (len dst)) (sn i64 (len src)) (i i64 0))
+        (if (<= cap 0) (return 0))
+        (while (and (< (+ i 1) cap) (< i sn))
+          (let ((c i64 (at src i))) (if (= c 0) (break)) (put! dst i c) (set! i (+ i 1))))
+        (put! dst i 0) (return i)))
+
+    ;; Validate hardware 5-tuple arithmetic flags for metal-ftz-v1 (ampk_metal_ftz_params, 8 B).
+    (def ampk_mtl_ftz_valid ((p (slice u8))) -> i64
+      (if (< (len p) 8) (return 0))
+      (let ((idaz i64 (field-get MtlFtzParams input_daz p 0)) (tiny i64 (field-get MtlFtzParams tininess_rule p 0))
+            (cdaz i64 (field-get MtlFtzParams compare_daz p 0)) (dsgn i64 (field-get MtlFtzParams daz_sign p 0))
+            (fsgn i64 (field-get MtlFtzParams ftz_sign p 0)))
+        (if (or (> idaz 1) (> tiny 2) (> cdaz 1)) (return 0))
+        (if (= idaz 0) (if (!= dsgn 0) (return 0)) (if (and (!= dsgn 1) (!= dsgn 2)) (return 0)))
+        (if (and (!= fsgn 1) (!= fsgn 2)) (return 0))
+        (return 1)))
+
+    ;; Validate one ampk_metal_qual_entry (120 B, LP64) + non-empty string flags (mask == 7).
+    ;; O(1) prefix check rejects empty dmp or lone comma "," in at most 2 byte reads (stops at NUL).
+    (def ampk_mtl_entry_valid ((dmp (slice u8)) (e (slice u8)) (mask i64)) -> i64
+      (if (or (< (len e) 120) (<= (len dmp) 0) (!= mask 7)) (return 0))
+      (let ((c0 i64 (at dmp 0)))
+        (if (or (= c0 0) (< (field-get MtlQualEntry highest_apple_gpu_family e 0) 1001)) (return 0))
+        (if (= c0 44) (if (or (<= (len dmp) 1) (= (at dmp 1) 0)) (return 0))))
+      (let ((prof i64 (field-get MtlQualEntry profile e 0)))
+        (if (= prof 1) (return 1))
+        (if (!= prof 2) (return 0))
+        (let ((idaz i64 (field-get MtlQualEntry ftz_input_daz e 0))
+              (tiny i64 (field-get MtlQualEntry ftz_tininess_rule e 0))
+              (cdaz i64 (field-get MtlQualEntry ftz_compare_daz e 0))
+              (dsgn i64 (field-get MtlQualEntry ftz_daz_sign e 0))
+              (fsgn i64 (field-get MtlQualEntry ftz_ftz_sign e 0)))
+          (if (or (> idaz 1) (> tiny 2) (> cdaz 1)) (return 0))
+          (if (= idaz 0) (if (!= dsgn 0) (return 0)) (if (and (!= dsgn 1) (!= dsgn 2)) (return 0)))
+          (if (and (!= fsgn 1) (!= fsgn 2)) (return 0)) (return 1))))))
+
+;; Step 4 qualification lookup state + Metal budget leaves.
+(def- xa-mlm-metal-step4-src ()
+  '(;; Step 4 qualification lookup state update (flags bit 7 == 0) and priority finalization (bit 7 != 0).
+    ;; flags: 1=dev, 2=os, 4=msl, 8=valid, 16=pair_compat, 32=allow_nz, 64=strict_only, 128=finalize.
+    ;; seen_bits: 1=dev, 2=hash_err, 4=no_allow, 8=bad_prof, 16=policy.
+    (def ampk_mtl_lookup_op ((st (slice u8 mut)) (idx i64) (prof i64) (flags i64)) -> i64
+      (if (< (len st) 32) (return 3))
+      (let ((seen i64 (field-get MtlLookupSt seen_bits st 0)))
+        (if (!= (bit-and flags 128) 0)
+          (progn
+            (if (!= (bit-and seen 16) 0) (return 28)) (if (!= (bit-and seen 8) 0) (return 29))
+            (if (!= (bit-and seen 4) 0) (return 6)) (if (!= (bit-and seen 2) 0) (return 5))
+            (if (!= (bit-and seen 1) 0) (return 4)) (return 3)))
+        (if (= (bit-and flags 1) 0) (return 0))
+        (set! seen (bit-or seen 1))
+        (if (= (bit-and flags 2) 0)
+          (progn (field-put! MtlLookupSt seen_bits st 0 (bit-and seen 4294967295)) (return 0)))
+        (if (= (bit-and flags 4) 0)
+          (progn (field-put! MtlLookupSt seen_bits st 0 (bit-and (bit-or seen 2) 4294967295)) (return 0)))
+        (if (= (bit-and flags 8) 0)
+          (progn (field-put! MtlLookupSt seen_bits st 0 (bit-and (bit-or seen 8) 4294967295)) (return 0)))
+        (let ((mc i64 (field-get MtlLookupSt match_cnt st 0)))
+          (if (or (>= mc 2) (and (= mc 1) (= (bit-and flags 16) 0))) (return 29))
+          (if (= mc 0) (field-put! MtlLookupSt first_idx st 0 idx))
+          (field-put! MtlLookupSt match_cnt st 0 (bit-and (+ mc 1) 4294967295)))
+        (if (= (bit-and flags 32) 0)
+          (progn (field-put! MtlLookupSt seen_bits st 0 (bit-and (bit-or seen 4) 4294967295)) (return 0)))
+        (if (and (!= (bit-and flags 64) 0) (!= prof 1))
+          (progn (field-put! MtlLookupSt seen_bits st 0 (bit-and (bit-or seen 16) 4294967295)) (return 0)))
+        (field-put! MtlLookupSt seen_bits st 0 (bit-and seen 4294967295))
+        (let ((bidx i64 (field-get MtlLookupSt best_idx st 0)) (bprof i64 (field-get MtlLookupSt best_prof st 0)))
+          (if (or (< bidx 0) (and (= prof 1) (!= bprof 1)))
+            (progn (field-put! MtlLookupSt best_idx st 0 idx)
+              (field-put! MtlLookupSt best_prof st 0 (bit-and prof 4294967295)))))
+        (return 0)))
+
+    ;; Step 4 Metal budget (B_metal) 48-bit overflow-checked computation (returns 1 ok, 0 overflow).
+    (def ampk_mtl_prefix_budget ((cpu-bi (slice u8)) (out-bi (slice u8 mut)) (pr (slice u8))) -> i64
+      (if (or (< (len cpu-bi) 88) (< (len pr) 24)) (return 0))
+      (let* ((tot i64 (field-get MtlBudgetInfo total_bytes cpu-bi 0))
+             (meas i64 (field-get MtlBudgetInfo measured_bytes cpu-bi 0))
+             (allow i64 (field-get MtlBudgetParams allowance pr 0))
+             (map-w i64 (field-get MtlBudgetParams map_w pr 0))
+             (opt-m i64 (field-get MtlBudgetParams opt_margin pr 0)) (cap48 i64 281474976710656))
+        (if (or (u>= allow cap48) (u>= map-w cap48)) (return 0))
+        (let ((extra i64 (+ allow map-w)))
+          (if (or (u>= extra cap48) (u>= meas cap48) (u>= tot cap48)) (return 0))
+          (let ((m-meas i64 (+ meas extra)) (m-tot i64 (+ tot extra)))
+            (if (or (u>= m-meas cap48) (u>= m-tot cap48)) (return 0))
+            (if (>= (len out-bi) 88)
+              (let* (;; Exact floor(m-tot / 20) over all uint64_t via umulh(m-tot, ceil(2^68 / 20)) >> 4.
+                     (q20 i64 (shr (umulh m-tot -3689348814741910323) 4))
+                     (m0 i64 (if (u< q20 33554432) 33554432 q20))
+                     (mrg i64 (if (u> opt-m m0) opt-m m0)))
+                (field-put! MtlBudgetInfo total_bytes out-bi 0 m-tot)
+                (field-put! MtlBudgetInfo owned_bytes out-bi 0 (field-get MtlBudgetInfo owned_bytes cpu-bi 0))
+                (field-put! MtlBudgetInfo measured_bytes out-bi 0 m-meas)
+                (field-put! MtlBudgetInfo cgroup_bytes out-bi 0 m-tot)
+                (field-put! MtlBudgetInfo margin_bytes out-bi 0 mrg)
+                (field-put! MtlBudgetInfo slab_bytes out-bi 0 (field-get MtlBudgetInfo slab_bytes cpu-bi 0))
+                (field-put! MtlBudgetInfo worker_stack_bytes out-bi 0
+                            (field-get MtlBudgetInfo worker_stack_bytes cpu-bi 0))
+                (field-put! MtlBudgetInfo mapped_weights_bytes out-bi 0
+                            (field-get MtlBudgetInfo mapped_weights_bytes cpu-bi 0))
+                (put-u64! out-bi 64 (load-u64 cpu-bi 64))
+                (field-put! MtlBudgetInfo wasm_initial_extent out-bi 0
+                            (field-get MtlBudgetInfo wasm_initial_extent cpu-bi 0))
+                (field-put! MtlBudgetInfo wasm_retained_bytes out-bi 0
+                            (field-get MtlBudgetInfo wasm_retained_bytes cpu-bi 0))))
+            (return 1)))))))
+
+;; Step 9 full-plan op scan leaf.
+(def- xa-mlm-metal-scan-src ()
+  '(;; Step 9 full-plan op scan (0 call-leaf frames, 0 OOB traps). Returns 0 or reason (1,8,9,10,17).
+    (def ampk_mtl_plan_scan ((plan (slice u8)) (tens (slice u8)) (io (slice u8 mut))) -> i64
+      (if (or (< (len io) 96) (< (len plan) 16) (< (len tens) 16)) (return 1))
+      (let* ((np i64 (load-u32 plan 0)) (nops i64 (load-u32 plan 4)) (nv i64 (load-u32 plan 8))
+             (nt i64 (load-u32 tens 0)) (ns i64 (load-u32 tens 4))
+             (eff i64 (field-get MtlPlanIo eff_ctx io 0)) (s0 i64 (field-get MtlPlanIo step_first_op io 0))
+             (sc i64 (field-get MtlPlanIo step_op_count io 0)) (hd i64 (field-get MtlPlanIo hd io 0))
+             (pcap i64 (field-get MtlPlanIo p_cap io 0)) (heads i64 (field-get MtlPlanIo heads io 0))
+             (kvh i64 (field-get MtlPlanIo kvh io 0)) (voc i64 (field-get MtlPlanIo vocab io 0))
+             (vbase i64 (+ 16 (shl np 4))) (obase i64 (+ vbase (shl nv 5)))
+             (disp i64 0) (bind i64 0) (mgx i64 1) (idx i64 0))
+        (if (or (> (+ s0 sc) nops) (< (len plan) (+ obase (shl nops 6))) (< (len tens) (+ 16 (shl nt 6))))
+          (return 1))
+        (while (< idx sc)
+          (let ((o i64 (+ obase (shl (+ s0 idx) 6))))
+            (if (or (< o 0) (> (+ o 40) (len plan))) (return 1))
+            (let* ((op i64 (load-u16 plan o)) (fl i64 (load-u16 plan (+ o 2)))
+                   (i0 i64 (load-u32 plan (+ o 32))) (i1 i64 (load-u32 plan (+ o 36))) (gx i64 1))
+              (if (or (= op 1) (= op 17))
+                (progn (set! disp (+ disp 1)) (set! bind (+ bind 3)) (set! gx pcap))
+                (if (or (= op 2) (= op 3))
+                  (progn (if (> i0 1048576) (return 10)) (set! disp (+ disp 1))
+                    (set! bind (+ bind (if (and (= op 3) (!= (bit-and fl 4) 0)) 4 3))) (set! gx pcap))
+                  (if (= op 4)
+                    (progn (if (> hd 1048576) (return 10)) (set! disp (+ disp 1))
+                      (set! bind (+ bind 3)) (set! gx (* pcap i0)))
+                    (if (= op 5)
+                      (progn (if (> i0 1048576) (return 10)) (set! disp (+ disp 1))
+                        (set! bind (+ bind 2)) (set! gx pcap))
+                      (if (or (= op 6) (= op 21))
+                        (let* ((vid i64 (if (= op 6) (load-u32 plan (+ o 8)) (load-u32 plan (+ o 12))))
+                               (vo i64 (+ vbase (shl vid 5))))
+                          (if (or (>= vid nv) (< vo 0) (> (+ vo 28) (len plan))) (return 1))
+                          (let* ((tid i64 (bit-and (load-u32 plan vo) 2147483647)) (to i64 (+ 16 (shl tid 6))))
+                            (if (or (>= tid nt) (< to 0) (> (+ to 20) (len tens))) (return 1))
+                            (let ((dt i64 (load-u16 tens (+ to 4))) (k i64 (load-u32 tens (+ to 16))))
+                              (if (or (> dt 31) (= (bit-and 20740 (shl 1 dt)) 0)) (return 9))
+                              (if (> k 1048576) (return 10)))
+                            (if (= op 6)
+                              (progn (set! disp (+ disp 1))
+                                (set! bind (+ bind (if (!= (bit-and fl 4) 0) 4 3)))
+                                (set! gx (shr (+ (load-u32 plan (+ vo 24)) 15) 4)))
+                              (progn (set! disp (+ disp 2)) (set! bind (+ bind 5)) (set! gx (shr (+ voc 15) 4))))))
+                        (if (and (>= op 7) (<= op 11))
+                          (progn (set! disp (+ disp 1)) (set! bind (+ bind 2)) (set! gx pcap))
+                          (if (= op 18) (progn (set! disp (+ disp 1)) (set! bind (+ bind 4)) (set! gx pcap))
+                            (if (= op 19)
+                              (progn (set! disp (+ disp 1))
+                                (set! bind (+ bind (if (!= (bit-and fl 8) 0) 4 2))) (set! gx (* pcap kvh)))
+                              (if (= op 20)
+                                (progn (if (!= i1 0) (return 8))
+                                  (if (or (> hd 1048576) (> eff 1048576)) (return 10))
+                                  (set! disp (+ disp 1)) (set! bind (+ bind 2)) (set! gx (* pcap heads)))
+                                (return 8))))))))))
+              (if (u> gx mgx) (set! mgx gx))))
+          (set! idx (+ idx 1)))
+        (let ((r5 i64 (field-get MtlPlanIo r5_off io 0)) (wsz i64 (field-get MtlPlanIo weights_size io 0))
+              (cap48 i64 281474976710656))
+          (if (or (u>= r5 cap48) (u>= wsz cap48) (u>= (+ r5 wsz) cap48)) (return 17))
+          (field-put! MtlPlanIo dispatches io 0 disp) (field-put! MtlPlanIo bindings io 0 bind)
+          (field-put! MtlPlanIo max_gx io 0 mgx) (field-put! MtlPlanIo wrapped io 0 (+ r5 wsz))
+          (field-put! MtlPlanIo nspans io 0 (bit-and ns 4294967295)) (return 0))))))
+
+;; Step 9 META validation, 9-term envelope check, and init buffer-length/allowance leaves.
+(def- xa-mlm-metal-env-src ()
+  '(;; Step 9 META prefix validation & geometry extraction into io (0 call-leaf frames, 0 OOB traps).
+    (def ampk_mtl_plan_meta ((meta (slice u8)) (io (slice u8 mut))) -> i64
+      (if (or (< (len meta) 512) (< (len io) 96)) (return 1))
+      (let ((kind i64 (load-u32 meta 0)) (emb i64 (load-u32 meta 44)) (heads i64 (load-u32 meta 52))
+            (kvh i64 (load-u32 meta 56)) (hd i64 (load-u32 meta 60)) (voc i64 (load-u32 meta 64))
+            (pcap i64 (load-u32 meta 72)) (kvf i64 (load-u32 meta 76))
+            (eff i64 (field-get MtlPlanIo eff_ctx io 0)) (sc i64 (field-get MtlPlanIo step_op_count io 0)))
+        (if (or (!= kind 1) (= sc 0)) (return 1))
+        (if (or (> emb 1048576) (= hd 0) (> hd 256) (!= (bit-and hd 15) 0)
+                (and (= kvf 8) (!= (bit-and hd 31) 0)) (> eff 1048576))
+          (return 10))
+        (field-put! MtlPlanIo hd io 0 (bit-and hd 4294967295))
+        (field-put! MtlPlanIo p_cap io 0 (bit-and pcap 4294967295))
+        (field-put! MtlPlanIo heads io 0 (bit-and heads 4294967295))
+        (field-put! MtlPlanIo kvh io 0 (bit-and kvh 4294967295))
+        (field-put! MtlPlanIo vocab io 0 (bit-and voc 4294967295)) (return 0)))
+
+    ;; Step 9 9-term envelope check + optional demand export (0 call-leaf frames, 0 OOB traps).
+    (def ampk_mtl_plan_env ((env (slice u8)) (io (slice u8)) (dem (slice u8 mut))) -> i64
+      (if (or (< (len env) 48) (< (len io) 96)) (return 1))
+      (let* ((pcap i64 (field-get MtlPlanIo p_cap io 0)) (disp i64 (field-get MtlPlanIo dispatches io 0))
+             (bind i64 (field-get MtlPlanIo bindings io 0)) (mgx i64 (field-get MtlPlanIo max_gx io 0))
+             (r4 i64 (field-get MtlPlanIo r4_size io 0)) (wrapped i64 (field-get MtlPlanIo wrapped io 0))
+             (nspans i64 (field-get MtlPlanIo nspans io 0)) (voc i64 (field-get MtlPlanIo vocab io 0))
+             (u32m i64 4294967295) (d32 i64 (if (u> disp u32m) u32m disp))
+             (b32 i64 (if (u> bind u32m) u32m bind)) (g32 i64 (if (u> mgx u32m) u32m mgx))
+             (sp1 i64 (+ nspans 1)) (sp32 i64 (bit-and sp1 u32m)))
+        (if (>= (len dem) 48)
+          (progn
+            (field-put! MtlEnvelope max_P dem 0 (bit-and pcap u32m))
+            (field-put! MtlEnvelope max_dispatches dem 0 (bit-and d32 u32m))
+            (field-put! MtlEnvelope max_bindings_per_cmd dem 0 (bit-and b32 u32m))
+            (field-put! MtlEnvelope max_grid_x dem 0 (bit-and g32 u32m))
+            (field-put! MtlEnvelope max_scratch_bytes dem 0 r4)
+            (field-put! MtlEnvelope max_spans dem 0 sp32) (field-put! MtlEnvelope pad dem 0 0)
+            (field-put! MtlEnvelope max_wrapped_bytes dem 0 wrapped)
+            (field-put! MtlEnvelope max_pipelines dem 0 12)
+            (field-put! MtlEnvelope max_vocab dem 0 (bit-and voc u32m))))
+        (if (u> disp u32m) (return 12)) (if (u> bind u32m) (return 13)) (if (u> mgx u32m) (return 14))
+        (if (> pcap (field-get MtlEnvelope max_P env 0)) (return 11))
+        (if (> d32 (field-get MtlEnvelope max_dispatches env 0)) (return 12))
+        (if (> b32 (field-get MtlEnvelope max_bindings_per_cmd env 0)) (return 13))
+        (if (> g32 (field-get MtlEnvelope max_grid_x env 0)) (return 14))
+        (if (u> r4 (field-get MtlEnvelope max_scratch_bytes env 0)) (return 15))
+        (if (or (u> sp1 u32m) (> sp32 (field-get MtlEnvelope max_spans env 0))) (return 16))
+        (if (u> wrapped (field-get MtlEnvelope max_wrapped_bytes env 0)) (return 17))
+        (if (> 12 (field-get MtlEnvelope max_pipelines env 0)) (return 18))
+        (if (> voc (field-get MtlEnvelope max_vocab env 0)) (return 19)) (return 0)))
+
+    ;; Step 9 buffer-length & optional allowance-overflow check (shared by Apple + non-Apple init).
+    ;; lio len >= 16 checks 48-bit allowance + map_w overflow and writes sum to lio.allowance;
+    ;; lio len == 0 skips allowance (Apple mtl_check_buffer_limits).
+    ;; Returns 0=ok, 21=slab maxBufferLength, -21=span maxBufferLength, 27=allowance overflow.
+    (def ampk_mtl_init_check_bufs ((tens (slice u8)) (lio (slice u8 mut)) (r5 i64) (max-buf i64)) -> i64
+      (if (< (len tens) 16) (return 21))
+      (if (or (= r5 0) (and (!= max-buf 0) (u> r5 max-buf))) (return 21))
+      (let* ((nt i64 (load-u32 tens 0)) (ns i64 (load-u32 tens 4)) (sp i64 (+ 16 (shl nt 6))) (i i64 0))
+        (if (< (len tens) (+ sp (shl ns 4))) (return -21))
+        (while (< i ns)
+          (let ((so i64 (+ (+ sp (shl i 4)) 8)))
+            (if (or (< so 0) (> (+ so 8) (len tens))) (return -21))
+            (let ((ssz i64 (load-u64 tens so)))
+              (if (or (= ssz 0) (and (!= max-buf 0) (u> ssz max-buf))) (return -21))))
+          (set! i (+ i 1))))
+      (if (>= (len lio) 16)
+        (let ((allow i64 (field-get MtlLimIo allowance lio 0))
+              (map-w i64 (field-get MtlLimIo map_w lio 0)) (cap48 i64 281474976710656))
+          (if (or (u>= allow cap48) (u>= map-w cap48) (u>= (+ allow map-w) cap48)) (return 27))
+          (field-put! MtlLimIo allowance lio 0 (+ allow map-w))))
+      (return 0))))
+
+;; Returns the combined freestanding Typed Alien-S module for Step 4/9/10 Metal metadata & eligibility.
+(def xa-mlm-metal-meta-src ()
+  (append (xa-mlm-metal-layouts-src) (xa-mlm-metal-qual-src) (xa-mlm-metal-step4-src)
+          (xa-mlm-metal-scan-src) (xa-mlm-metal-env-src)))

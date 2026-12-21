@@ -184,12 +184,12 @@
         1)))
 
   ;; Build pure-Alien rt_speech_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
-  (def build-rt-speech-obj ((rt-sp str) (open-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  (def build-rt-speech-obj ((rt-sp str) (open-aln str) (metal-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
     (let ((tgt (tc/host-alien-target)))
       (if (equal tgt "")
         (cons (tc/skip "speech Whisper E2E parity: unsupported host target for Alien native object link") "")
         (let* ((obj (cat dir "/rt_speech_e2e.o"))
-               (r0 (tc/build-open-native-pair open-aln tgt dir))
+               (r0 (tc/build-open-native-pair open-aln metal-aln tgt dir))
                (r (if (fx= (at r0 0) 0)
                     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
                                        "--caps" "ffi,io" "--target" tgt

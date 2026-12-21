@@ -1,6 +1,7 @@
 /* AMPK Metal metadata, Section 8.4 qualification table, Step 4 prefix eligibility, Step 9 plan &
  * 9-term envelope validator, test hooks, and portable non-Apple Step 9/10 runtime hook layer
  * (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.3, 7.3, 7.4, 7.11 and 8.4). Cold (-Os).
+ * Pure scalar-int validators/scanners live in Freestanding Typed Alien-S (lib/ml_mobile/metal_native.aln).
  * Freestanding C11-clean (zero OS headers in freestanding builds, zero embedded MSL storage, and
  * empty translation unit on WebAssembly). */
 #if defined(__wasm__)
@@ -13,14 +14,18 @@ typedef int ampk_metal_meta_wasm_unused;
 #pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 #endif
 
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING)
 #if defined(__has_include)
-#if __has_include(<pthread.h>) && !defined(AMPK_FREESTANDING)
+#if __has_include(<pthread.h>) && __has_include(<stdlib.h>)
 #define AMPK_MTL_HOSTED 1
 #include <pthread.h>
+#include <stdlib.h>
 #endif
-#elif defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING)
+#else
 #define AMPK_MTL_HOSTED 1
 #include <pthread.h>
+#include <stdlib.h>
+#endif
 #endif
 
 #if defined(__APPLE__)
@@ -32,15 +37,140 @@ typedef int ampk_metal_meta_wasm_unused;
 int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MTL_NOINLINE static __attribute__((noinline))
+#else
+#define MTL_NOINLINE static
+#endif
+
 #if defined(AMPK_MTL_HOSTED)
 static pthread_mutex_t g_mtl_open_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_mtl_hook_mu = PTHREAD_MUTEX_INITIALIZER;
-#define MTL_HOOK_LOCK() pthread_mutex_lock(&g_mtl_hook_mu)
-#define MTL_HOOK_UNLOCK() pthread_mutex_unlock(&g_mtl_hook_mu)
+MTL_NOINLINE void mtl_hlock(void) { pthread_mutex_lock(&g_mtl_hook_mu); }
+MTL_NOINLINE void mtl_hunlock(void) { pthread_mutex_unlock(&g_mtl_hook_mu); }
+#define MTL_HOOK_LOCK() mtl_hlock()
+#define MTL_HOOK_UNLOCK() mtl_hunlock()
 #else
 #define MTL_HOOK_LOCK() ((void)0)
 #define MTL_HOOK_UNLOCK() ((void)0)
 #endif
+
+typedef struct { uint64_t allowance, map_w, opt_margin; } mtl_budget_params;
+typedef struct { int64_t first_idx, best_idx; uint32_t best_prof, match_cnt, seen_bits, pad; } mtl_lookup_st;
+typedef struct {
+    uint32_t eff_ctx, step_first_op, step_op_count, hd;
+    uint64_t r4_size, r5_off, weights_size;
+    uint32_t p_cap, heads, kvh, vocab;
+    uint64_t dispatches, bindings, max_gx, wrapped;
+    uint32_t nspans, pad2;
+} mtl_plan_io;
+typedef struct { uint64_t allowance, map_w; } mtl_lim_io;
+
+/* Named flag bits passed to ampk_mtl_lookup_op (mirrored in lib/ml_mobile/metal_native.aln). */
+enum {
+    MTL_LK_DEV = 1, MTL_LK_OS = 2, MTL_LK_MSL = 4, MTL_LK_VALID = 8,
+    MTL_LK_PAIR_COMPAT = 16, MTL_LK_ALLOW_NZ = 32, MTL_LK_STRICT_ONLY = 64, MTL_LK_FINALIZE = 128
+};
+
+/* Compile-time LP64 ABI & constant pins for Freestanding Typed Alien-S leaves in lib/ml_mobile/metal_native.aln. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "metal_native.aln assumes little-endian");
+#endif
+#define MTL_PIN(T, f, off, sz) (offsetof(T, f) == (off) && sizeof(((const T *)0)->f) == (sz))
+_Static_assert(
+    sizeof(void *) == 8u && sizeof(ampk_budget_info) == 88u && sizeof(mtl_budget_params) == 24u &&
+    sizeof(ampk_metal_ftz_params) == 8u && sizeof(ampk_metal_qual_entry) == 120u &&
+    sizeof(ampk_metal_envelope) == 48u && sizeof(ampk_metal_plan_demand) == 48u &&
+    sizeof(ampk_metal_open_stats) == 104u && sizeof(mtl_lookup_st) == 32u &&
+    sizeof(mtl_plan_io) == 96u && sizeof(mtl_lim_io) == 16u &&
+    MTL_PIN(ampk_budget_info, total_bytes, 0u, 8u) && MTL_PIN(ampk_budget_info, owned_bytes, 8u, 8u) &&
+    MTL_PIN(ampk_budget_info, measured_bytes, 16u, 8u) && MTL_PIN(ampk_budget_info, cgroup_bytes, 24u, 8u) &&
+    MTL_PIN(ampk_budget_info, margin_bytes, 32u, 8u) && MTL_PIN(ampk_budget_info, slab_bytes, 40u, 8u) &&
+    MTL_PIN(ampk_budget_info, worker_stack_bytes, 48u, 8u) &&
+    MTL_PIN(ampk_budget_info, mapped_weights_bytes, 56u, 8u) &&
+    MTL_PIN(ampk_budget_info, eff_ctx, 64u, 4u) && MTL_PIN(ampk_budget_info, eff_threads, 68u, 4u) &&
+    MTL_PIN(ampk_budget_info, wasm_initial_extent, 72u, 8u) &&
+    MTL_PIN(ampk_budget_info, wasm_retained_bytes, 80u, 8u) &&
+    MTL_PIN(mtl_budget_params, allowance, 0u, 8u) && MTL_PIN(mtl_budget_params, map_w, 8u, 8u) &&
+    MTL_PIN(mtl_budget_params, opt_margin, 16u, 8u) &&
+    MTL_PIN(ampk_metal_ftz_params, input_daz, 0u, 1u) && MTL_PIN(ampk_metal_ftz_params, tininess_rule, 1u, 1u) &&
+    MTL_PIN(ampk_metal_ftz_params, compare_daz, 2u, 1u) && MTL_PIN(ampk_metal_ftz_params, daz_sign, 3u, 1u) &&
+    MTL_PIN(ampk_metal_ftz_params, ftz_sign, 4u, 1u) &&
+    MTL_PIN(ampk_metal_qual_entry, profile, 48u, 4u) &&
+    MTL_PIN(ampk_metal_qual_entry, highest_apple_gpu_family, 52u, 4u) &&
+    MTL_PIN(ampk_metal_qual_entry, ftz, 64u, 8u) && MTL_PIN(ampk_metal_qual_entry, env, 72u, 48u) &&
+    MTL_PIN(ampk_metal_envelope, max_P, 0u, 4u) && MTL_PIN(ampk_metal_envelope, max_dispatches, 4u, 4u) &&
+    MTL_PIN(ampk_metal_envelope, max_bindings_per_cmd, 8u, 4u) && MTL_PIN(ampk_metal_envelope, max_grid_x, 12u, 4u) &&
+    MTL_PIN(ampk_metal_envelope, max_scratch_bytes, 16u, 8u) && MTL_PIN(ampk_metal_envelope, max_spans, 24u, 4u) &&
+    MTL_PIN(ampk_metal_envelope, max_wrapped_bytes, 32u, 8u) && MTL_PIN(ampk_metal_envelope, max_pipelines, 40u, 4u) &&
+    MTL_PIN(ampk_metal_envelope, max_vocab, 44u, 4u) &&
+    MTL_PIN(ampk_metal_plan_demand, P, 0u, 4u) && MTL_PIN(ampk_metal_plan_demand, dispatches, 4u, 4u) &&
+    MTL_PIN(ampk_metal_plan_demand, bindings_per_cmd, 8u, 4u) && MTL_PIN(ampk_metal_plan_demand, max_grid_x, 12u, 4u) &&
+    MTL_PIN(ampk_metal_plan_demand, scratch_bytes, 16u, 8u) && MTL_PIN(ampk_metal_plan_demand, spans, 24u, 4u) &&
+    MTL_PIN(ampk_metal_plan_demand, wrapped_bytes, 32u, 8u) && MTL_PIN(ampk_metal_plan_demand, pipelines, 40u, 4u) &&
+    MTL_PIN(ampk_metal_plan_demand, vocab, 44u, 4u) &&
+    MTL_PIN(mtl_lookup_st, first_idx, 0u, 8u) && MTL_PIN(mtl_lookup_st, best_idx, 8u, 8u) &&
+    MTL_PIN(mtl_lookup_st, best_prof, 16u, 4u) && MTL_PIN(mtl_lookup_st, match_cnt, 20u, 4u) &&
+    MTL_PIN(mtl_lookup_st, seen_bits, 24u, 4u) &&
+    MTL_PIN(mtl_plan_io, eff_ctx, 0u, 4u) && MTL_PIN(mtl_plan_io, step_first_op, 4u, 4u) &&
+    MTL_PIN(mtl_plan_io, step_op_count, 8u, 4u) && MTL_PIN(mtl_plan_io, hd, 12u, 4u) &&
+    MTL_PIN(mtl_plan_io, r4_size, 16u, 8u) && MTL_PIN(mtl_plan_io, r5_off, 24u, 8u) &&
+    MTL_PIN(mtl_plan_io, weights_size, 32u, 8u) && MTL_PIN(mtl_plan_io, p_cap, 40u, 4u) &&
+    MTL_PIN(mtl_plan_io, heads, 44u, 4u) && MTL_PIN(mtl_plan_io, kvh, 48u, 4u) &&
+    MTL_PIN(mtl_plan_io, vocab, 52u, 4u) && MTL_PIN(mtl_plan_io, dispatches, 56u, 8u) &&
+    MTL_PIN(mtl_plan_io, bindings, 64u, 8u) && MTL_PIN(mtl_plan_io, max_gx, 72u, 8u) &&
+    MTL_PIN(mtl_plan_io, wrapped, 80u, 8u) && MTL_PIN(mtl_plan_io, nspans, 88u, 4u) &&
+    MTL_PIN(mtl_lim_io, allowance, 0u, 8u) && MTL_PIN(mtl_lim_io, map_w, 8u, 8u),
+    "metal_native.aln LP64 struct layout & field-width pin");
+#undef MTL_PIN
+
+_Static_assert(
+    AMPK_META_PREFIX_BYTES == 512u && AMPK_TENSORS_HEADER == 16u && AMPK_TENSOR_ENTRY == 64u &&
+    AMPK_SPAN_ENTRY == 16u && AMPK_PLAN_HEADER == 16u && AMPK_PROGRAM_ENTRY == 16u &&
+    AMPK_VIEW_ENTRY == 32u && AMPK_OP_ENTRY == 64u &&
+    AMPK_KIND_TEXT == 1 && AMPK_M_MODEL_KIND == 0u && AMPK_M_EMBED == 44u && AMPK_M_HEADS == 52u &&
+    AMPK_M_KV_HEADS == 56u && AMPK_M_HEAD_DIM == 60u && AMPK_M_VOCAB == 64u && AMPK_M_P == 72u &&
+    AMPK_M_KV_FORMAT == 76u && AMPK_P_PROGRAMS == 0u && AMPK_P_OPS == 4u && AMPK_P_VIEWS == 8u &&
+    AMPK_V_TARGET == 0u && AMPK_V_ROWS == 24u && AMPK_VIEW_TENSOR == 0x80000000u &&
+    AMPK_O_OPCODE == 0u && AMPK_O_FLAGS == 2u && AMPK_O_VIEWS == 8u && AMPK_O_INTS == 32u &&
+    AMPK_OPF_BIAS == 4u && AMPK_OPF_FUSED_ROPE == 8u &&
+    AMPK_OP_EMBED == 1 && AMPK_OP_RMSNORM == 2 && AMPK_OP_LAYERNORM == 3 && AMPK_OP_HEAD_RMSNORM == 4 &&
+    AMPK_OP_QUANT_A8 == 5 && AMPK_OP_MATMUL == 6 && AMPK_OP_ADD == 7 && AMPK_OP_MUL == 8 &&
+    AMPK_OP_SILU == 9 && AMPK_OP_SWIGLU == 10 && AMPK_OP_GELU == 11 && AMPK_OP_POS_EMBED == 17 &&
+    AMPK_OP_ROPE == 18 && AMPK_OP_KV_WRITE == 19 && AMPK_OP_ATTN == 20 && AMPK_OP_LOGITS == 21 &&
+    AMPK_DT_Q4_0 == 2 && AMPK_DT_Q8_0 == 8 && AMPK_DT_Q4_K == 12 && AMPK_DT_Q6_K == 14 &&
+    ((1u << AMPK_DT_Q4_0) | (1u << AMPK_DT_Q8_0) | (1u << AMPK_DT_Q4_K) | (1u << AMPK_DT_Q6_K)) == 20740u &&
+    AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT == 2 && AMPK_FTZ_SIGN_NA == 0 &&
+    AMPK_FTZ_SIGN_SIGNED == 1 && AMPK_FTZ_SIGN_PLUS_ZERO == 2 &&
+    AMPK_MTL_FAMILY_APPLE1 == 1001 && AMPK_MTL_PROF_STRICT == 1 && AMPK_MTL_PROF_FTZ_V1 == 2 &&
+    AMPK_MTL_MAX_REDUCTION == 1048576u && AMPK_MTL_MAX_HEAD_DIM == 256u && AMPK_MTL_PIPELINE_COUNT == 12u &&
+    AMPK_VALUE_LIMIT == 281474976710656ull && AMPK_MARGIN_FLOOR == 33554432ull &&
+    MTL_LK_DEV == 1 && MTL_LK_OS == 2 && MTL_LK_MSL == 4 && MTL_LK_VALID == 8 &&
+    MTL_LK_PAIR_COMPAT == 16 && MTL_LK_ALLOW_NZ == 32 && MTL_LK_STRICT_ONLY == 64 &&
+    MTL_LK_FINALIZE == 128 &&
+    AMPK_MTL_OK == 0 && AMPK_MTL_REJ_NOT_TEXT == 1 && AMPK_MTL_REJ_UNQUALIFIED_DEVICE == 3 &&
+    AMPK_MTL_REJ_UNQUALIFIED_OS == 4 && AMPK_MTL_REJ_MSL_HASH == 5 && AMPK_MTL_REJ_NO_ALLOWANCE == 6 &&
+    AMPK_MTL_REJ_UNSUPPORTED_OP == 8 && AMPK_MTL_REJ_MATRIX_DTYPE == 9 &&
+    AMPK_MTL_REJ_REDUCTION_LEN == 10 && AMPK_MTL_REJ_ENV_P == 11 && AMPK_MTL_REJ_ENV_DISPATCHES == 12 &&
+    AMPK_MTL_REJ_ENV_BINDINGS == 13 && AMPK_MTL_REJ_ENV_GRID == 14 && AMPK_MTL_REJ_ENV_SCRATCH == 15 &&
+    AMPK_MTL_REJ_ENV_SPANS == 16 && AMPK_MTL_REJ_ENV_WRAPPED == 17 && AMPK_MTL_REJ_ENV_PIPELINES == 18 &&
+    AMPK_MTL_REJ_ENV_VOCAB == 19 && AMPK_MTL_REJ_MAX_BUF_LEN == 21 && AMPK_MTL_REJ_FOOTPRINT == 27 &&
+    AMPK_MTL_REJ_POLICY == 28 && AMPK_MTL_REJ_BAD_PROFILE == 29,
+    "metal_native.aln format/enum/reason constant pin");
+
+/* Freestanding Typed Alien-S leaves (metal_meta_native.o; ampk_mtl_init_check_bufs in ampk_metal.h). */
+AMPK_INTERNAL int64_t ampk_mtl_str_op(const void *a, int64_t alen, const void *b, int64_t blen, int64_t mode);
+AMPK_INTERNAL int64_t ampk_mtl_str_copy(void *dst, int64_t cap, const void *src, int64_t slen);
+AMPK_INTERNAL int64_t ampk_mtl_ftz_valid(const void *p, int64_t plen);
+AMPK_INTERNAL int64_t ampk_mtl_entry_valid(const void *dmp, int64_t dlen, const void *e, int64_t elen, int64_t mask);
+AMPK_INTERNAL int64_t ampk_mtl_lookup_op(void *st, int64_t slen, int64_t idx, int64_t prof, int64_t flags);
+AMPK_INTERNAL int64_t ampk_mtl_prefix_budget(const void *cpu_bi, int64_t clen, void *out_bi, int64_t olen,
+                                             const void *params, int64_t plen);
+AMPK_INTERNAL int64_t ampk_mtl_plan_meta(const void *meta, int64_t mlen, void *io, int64_t ilen);
+AMPK_INTERNAL int64_t ampk_mtl_plan_scan(const void *plan, int64_t plen, const void *tens, int64_t tlen,
+                                         void *io, int64_t ilen);
+AMPK_INTERNAL int64_t ampk_mtl_plan_env(const void *env, int64_t elen, const void *io, int64_t ilen,
+                                        void *dem, int64_t dlen);
 
 /* Built-in Section 8.4 qualification table: entries are added only after bare-metal physical GPU
  * conformance and footprint qualification pass on the target (device_model_prefix, os_build, msl_hash). */
@@ -59,147 +189,123 @@ static void *g_test_create_ctx = NULL;
 static ampk_metal_footprint_hook_fn g_test_fp_hook = NULL;
 static void *g_test_fp_ctx = NULL;
 
-static size_t mtl_str_len(const char *s) {
-    size_t n = 0u;
-    if (!s) return 0u;
-    while (s[n]) n++;
-    return n;
+MTL_NOINLINE int mtl_sop(const char *a, const char *b, int mode) {
+    return (int)ampk_mtl_str_op(a, a ? 2147483647 : 0, b, b ? 2147483647 : 0, mode);
 }
 
-static int mtl_str_eq(const char *a, const char *b) {
-    if (!a || !b) return 0;
-    while (*a && *b) {
-        if (*a != *b) return 0;
-        a++;
-        b++;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static int mtl_str_prefix(const char *pfx, const char *s) {
-    if (!pfx || !s || !pfx[0]) return 0;
-    while (*pfx) {
-        if (*s != *pfx) return 0;
-        pfx++;
-        s++;
-    }
-    return 1;
-}
-
-/* Exact model string ("Mac16,1" != "Mac16,10") or comma-terminated family prefix ("Mac16,"). */
-static int mtl_model_match(const char *pat, const char *dev) {
-    if (!pat || !dev || !pat[0] || !dev[0]) return 0;
-    size_t plen = mtl_str_len(pat);
-    if (pat[plen - 1u] == ',') {
-        if (plen < 2u) return 0;
-        return mtl_str_prefix(pat, dev) && dev[plen] != '\0';
-    }
-    return mtl_str_eq(pat, dev);
-}
-
-/* True iff some valid non-empty host model string can match both pat_a and pat_b. */
-static int mtl_matchers_intersect(const char *a, const char *b) {
-    if (!a || !b || !a[0] || !b[0]) return 0;
-    size_t al = mtl_str_len(a), bl = mtl_str_len(b);
-    int ap = (al >= 2u && a[al - 1u] == ',');
-    int bp = (bl >= 2u && b[bl - 1u] == ',');
-    if (!ap && !bp) return mtl_str_eq(a, b);
-    if (ap && !bp) return mtl_model_match(a, b);
-    if (!ap && bp) return mtl_model_match(b, a);
-    return mtl_str_prefix(a, b) || mtl_str_prefix(b, a);
+MTL_NOINLINE void mtl_str_copy(char *dst, size_t cap, const char *src) {
+    (void)ampk_mtl_str_copy(dst, dst ? (int64_t)cap : 0, src, src ? 2147483647 : 0);
 }
 
 int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p) {
-    if (!p) return 0;
-    if (p->input_daz > 1u || p->tininess_rule > AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT ||
-        p->compare_daz > 1u) return 0;
-    if (p->input_daz == 0u) {
-        if (p->daz_sign != AMPK_FTZ_SIGN_NA) return 0;
-    } else if (p->daz_sign != AMPK_FTZ_SIGN_SIGNED && p->daz_sign != AMPK_FTZ_SIGN_PLUS_ZERO) {
-        return 0;
-    }
-    if (p->ftz_sign != AMPK_FTZ_SIGN_SIGNED && p->ftz_sign != AMPK_FTZ_SIGN_PLUS_ZERO) return 0;
-    return 1;
+    return p ? (int)ampk_mtl_ftz_valid(p, (int64_t)sizeof(*p)) : 0;
 }
 
 int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e) {
-    if (!e || !e->device_model_prefix || !e->device_model_prefix[0]) return 0;
-    size_t plen = mtl_str_len(e->device_model_prefix);
-    if (e->device_model_prefix[plen - 1u] == ',' && plen < 2u) return 0;
-    if (!e->os_build || !e->os_build[0] || !e->compile_opts_tag || !e->compile_opts_tag[0]) return 0;
-    if (e->highest_apple_gpu_family < AMPK_MTL_FAMILY_APPLE1) return 0;
-    if (!e->mtl_device_name || !e->mtl_device_name[0]) return 0;
-    if (e->profile == AMPK_MTL_PROF_STRICT) return 1;
-    if (e->profile == AMPK_MTL_PROF_FTZ_V1) return ampk_metal_ftz_params_valid(&e->ftz);
-    return 0;
+    if (!e) return 0;
+    int64_t m = ((e->os_build && e->os_build[0]) ? 1 : 0) |
+                ((e->compile_opts_tag && e->compile_opts_tag[0]) ? 2 : 0) |
+                ((e->mtl_device_name && e->mtl_device_name[0]) ? 4 : 0);
+    return (int)ampk_mtl_entry_valid(e->device_model_prefix, e->device_model_prefix ? 2147483647 : 0,
+                                     e, (int64_t)sizeof(*e), m);
 }
 
 static int mtl_pair_compatible(const ampk_metal_qual_entry *a, const ampk_metal_qual_entry *b) {
-    return mtl_str_eq(a->device_model_prefix, b->device_model_prefix) &&
-           a->highest_apple_gpu_family == b->highest_apple_gpu_family &&
-           mtl_str_eq(a->mtl_device_name, b->mtl_device_name) &&
-           a->profile != b->profile;
+    return a->highest_apple_gpu_family == b->highest_apple_gpu_family && a->profile != b->profile &&
+           mtl_sop(a->device_model_prefix, b->device_model_prefix, 0) &&
+           mtl_sop(a->mtl_device_name, b->mtl_device_name, 0);
 }
 
+static int mtl_strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int mtl_qual_cmp(const ampk_metal_qual_entry *a, const ampk_metal_qual_entry *b) {
+    if (a->msl_hash != b->msl_hash) return (a->msl_hash < b->msl_hash) ? -1 : 1;
+    int c = mtl_strcmp(a->os_build, b->os_build);
+    if (c != 0) return c;
+    c = mtl_strcmp(a->compile_opts_tag, b->compile_opts_tag);
+    return (c != 0) ? c : mtl_strcmp(a->device_model_prefix, b->device_model_prefix);
+}
+
+static void mtl_qual_sift(const ampk_metal_qual_entry **ord, size_t root, size_t end) {
+    while (2u * root + 1u < end) {
+        size_t ch = 2u * root + 1u;
+        if (ch + 1u < end && mtl_qual_cmp(ord[ch], ord[ch + 1u]) < 0) ch++;
+        if (mtl_qual_cmp(ord[root], ord[ch]) >= 0) break;
+        const ampk_metal_qual_entry *tmp = ord[root];
+        ord[root] = ord[ch];
+        ord[ch] = tmp;
+        root = ch;
+    }
+}
+
+/* O(n log n) qualification-table validator: sorts by (msl_hash, os_build, compile_opts_tag,
+ * device_model_prefix) via iterative heapsort, then scans adjacent pairs in O(n) to catch
+ * duplicate runs (> 2 or incompatible STRICT/FTZ pair) and strict comma-prefix conflicts. */
 int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt) {
     if (cnt == 0u) return 1;
     if (!tab) return 0;
-    for (size_t i = 0u; i < cnt; i++) {
-        if (!ampk_metal_qual_entry_valid(&tab[i])) return 0;
+    for (size_t i = 0u; i < cnt; i++) if (!ampk_metal_qual_entry_valid(&tab[i])) return 0;
+    if (cnt < 2u) return 1;
+    const ampk_metal_qual_entry *stk[64];
+    const ampk_metal_qual_entry **ord = stk;
+    if (cnt > 64u) {
+#if defined(AMPK_MTL_HOSTED)
+        if (cnt > SIZE_MAX / sizeof(*ord)) return 0;
+        ord = (const ampk_metal_qual_entry **)malloc(cnt * sizeof(*ord));
+        if (!ord) return 0;
+#else
+        return 0;
+#endif
     }
-    for (size_t i = 0u; i < cnt; i++) {
-        for (size_t j = i + 1u; j < cnt; j++) {
-            const ampk_metal_qual_entry *a = &tab[i], *b = &tab[j];
-            if (!mtl_str_eq(a->os_build, b->os_build) || a->msl_hash != b->msl_hash ||
-                !mtl_str_eq(a->compile_opts_tag, b->compile_opts_tag)) continue;
-            if (mtl_matchers_intersect(a->device_model_prefix, b->device_model_prefix) &&
-                !mtl_pair_compatible(a, b)) return 0;
+    for (size_t i = 0u; i < cnt; i++) ord[i] = &tab[i];
+    for (size_t k = cnt / 2u; k > 0u; k--) mtl_qual_sift(ord, k - 1u, cnt);
+    for (size_t end = cnt - 1u; end > 0u; end--) {
+        const ampk_metal_qual_entry *tmp = ord[0];
+        ord[0] = ord[end];
+        ord[end] = tmp;
+        mtl_qual_sift(ord, 0u, end);
+    }
+    int ok = 1;
+    size_t run = 1u;
+    for (size_t i = 1u; i < cnt; i++) {
+        const ampk_metal_qual_entry *p = ord[i - 1u], *c = ord[i];
+        if (p->msl_hash != c->msl_hash || !mtl_sop(p->os_build, c->os_build, 0) ||
+            !mtl_sop(p->compile_opts_tag, c->compile_opts_tag, 0)) {
+            run = 1u;
+            continue;
+        }
+        if (mtl_sop(p->device_model_prefix, c->device_model_prefix, 0)) {
+            if (++run > 2u || !mtl_pair_compatible(p, c)) { ok = 0; break; }
+        } else {
+            run = 1u;
+            if (mtl_sop(p->device_model_prefix, c->device_model_prefix, 2)) { ok = 0; break; }
         }
     }
-    return 1;
+#if defined(AMPK_MTL_HOSTED)
+    if (ord != stk) free(ord);
+#endif
+    return ok;
 }
 
-static void mtl_str_copy(char *dst, size_t cap, const char *src) {
-    if (!dst || cap == 0u) return;
-    size_t i = 0u;
-    if (src) {
-        while (src[i] && i + 1u < cap) {
-            dst[i] = src[i];
-            i++;
-        }
-    }
-    dst[i] = '\0';
-}
-
+#if defined(__APPLE__)
 static void mtl_probe_host_ids(char *model_out, size_t model_cap, char *os_out, size_t os_cap) {
     model_out[0] = '\0';
     os_out[0] = '\0';
-#if defined(__APPLE__)
-    size_t mlen = model_cap - 1u;
+    size_t mlen = model_cap - 1u, olen = os_cap - 1u;
 #if (defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
-    if (sysctlbyname("hw.machine", model_out, &mlen, NULL, 0u) == 0 && mlen < model_cap) {
-        model_out[mlen] = '\0';
-    } else {
-        model_out[0] = '\0';
-    }
+    const char *mkey = "hw.machine";
 #else
-    if (sysctlbyname("hw.model", model_out, &mlen, NULL, 0u) == 0 && mlen < model_cap) {
-        model_out[mlen] = '\0';
-    } else {
-        model_out[0] = '\0';
-    }
+    const char *mkey = "hw.model";
 #endif
-    size_t olen = os_cap - 1u;
-    if (sysctlbyname("kern.osversion", os_out, &olen, NULL, 0u) == 0 && olen < os_cap) {
-        os_out[olen] = '\0';
-    } else {
-        os_out[0] = '\0';
-    }
-#else
-    (void)model_cap;
-    (void)os_cap;
-#endif
+    if (sysctlbyname(mkey, model_out, &mlen, NULL, 0u) == 0 && mlen < model_cap) model_out[mlen] = '\0';
+    else model_out[0] = '\0';
+    if (sysctlbyname("kern.osversion", os_out, &olen, NULL, 0u) == 0 && olen < os_cap) os_out[olen] = '\0';
+    else os_out[0] = '\0';
 }
+#endif
 
 const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count) {
     if (out_count) *out_count = 0u;
@@ -226,37 +332,23 @@ void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env) {
 }
 
 void ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes) {
-    MTL_HOOK_LOCK();
-    g_test_max_buf = max_buf_bytes;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); g_test_max_buf = max_buf_bytes; MTL_HOOK_UNLOCK();
 }
 
 void ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot) {
-    MTL_HOOK_LOCK();
-    g_test_cmd_err_mask = target_mask;
-    g_test_cmd_err_oneshot = one_shot;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); g_test_cmd_err_mask = target_mask; g_test_cmd_err_oneshot = one_shot; MTL_HOOK_UNLOCK();
 }
 
 void ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx) {
-    MTL_HOOK_LOCK();
-    g_test_create_cb = cb;
-    g_test_create_ctx = ctx;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); g_test_create_cb = cb; g_test_create_ctx = ctx; MTL_HOOK_UNLOCK();
 }
 
 void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx) {
-    MTL_HOOK_LOCK();
-    g_test_fp_hook = fn;
-    g_test_fp_ctx = ctx;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); g_test_fp_hook = fn; g_test_fp_ctx = ctx; MTL_HOOK_UNLOCK();
 }
 
 uint64_t ampk_metal_test_get_max_buf_hook(void) {
-    MTL_HOOK_LOCK();
-    uint64_t v = g_test_max_buf;
-    MTL_HOOK_UNLOCK();
-    return v;
+    MTL_HOOK_LOCK(); uint64_t v = g_test_max_buf; MTL_HOOK_UNLOCK(); return v;
 }
 
 int ampk_metal_test_consume_cmd_err(uint32_t target) {
@@ -276,10 +368,7 @@ void ampk_metal_test_notify_create(void) {
 }
 
 int ampk_metal_test_has_footprint_hook(void) {
-    MTL_HOOK_LOCK();
-    int has = g_test_fp_hook != NULL;
-    MTL_HOOK_UNLOCK();
-    return has;
+    MTL_HOOK_LOCK(); int has = g_test_fp_hook != NULL; MTL_HOOK_UNLOCK(); return has;
 }
 
 int ampk_metal_test_measure_footprint(uint64_t *out_bytes) {
@@ -287,15 +376,11 @@ int ampk_metal_test_measure_footprint(uint64_t *out_bytes) {
     ampk_metal_footprint_hook_fn fn = g_test_fp_hook;
     void *ctx = g_test_fp_ctx;
     MTL_HOOK_UNLOCK();
-    if (!fn || !out_bytes) return 0;
-    return fn(ctx, out_bytes);
+    return (fn && out_bytes) ? fn(ctx, out_bytes) : 0;
 }
 
 int ampk_metal_test_skip_msl_hash(void) {
-    MTL_HOOK_LOCK();
-    int sk = g_test_env.active ? g_test_env.skip_msl_hash_check : 0;
-    MTL_HOOK_UNLOCK();
-    return sk;
+    MTL_HOOK_LOCK(); int sk = g_test_env.active ? g_test_env.skip_msl_hash_check : 0; MTL_HOOK_UNLOCK(); return sk;
 }
 
 int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name) {
@@ -331,58 +416,35 @@ int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out) {
     return AMPK_OK;
 }
 
-/* Search qualification table for (dev_model, os_build, AMPK_METAL_MSL_XXH64) under policy.
- * Prefers STRICT over FTZ_V1 under AMPK_METAL_POLICY_ANY; enforces cross-profile compatibility. */
-static int lookup_qual_table(const ampk_metal_qual_entry *tab, size_t cnt, const char *dev,
-                             const char *os_b, int skip_hash, uint32_t policy,
-                             ampk_metal_qual_entry *out_qe, uint32_t *out_reason) {
-    int seen_dev = 0, seen_hash_err = 0, seen_no_allow = 0, seen_bad_prof = 0, seen_policy = 0;
-    int match_count = 0;
-    const ampk_metal_qual_entry *first_match = NULL, *best = NULL;
+/* Search qualification table (or single override entry when is_override != 0) for
+ * (dev_model, os_build, AMPK_METAL_MSL_XXH64) under policy, preferring STRICT over FTZ_V1. */
+static const ampk_metal_qual_entry *lookup_qual_table(const ampk_metal_qual_entry *tab, size_t cnt, const char *dev,
+                                                      const char *os_b, int skip_hash, uint32_t policy,
+                                                      int is_override, uint32_t *out_reason) {
+    mtl_lookup_st st = {-1, -1, 0u, 0u, 0u, 0u};
+    int64_t pol_bit = (policy == AMPK_METAL_POLICY_STRICT_ONLY) ? MTL_LK_STRICT_ONLY : 0;
     for (size_t i = 0u; i < cnt; i++) {
         const ampk_metal_qual_entry *e = &tab[i];
-        if (!e->device_model_prefix || !mtl_model_match(e->device_model_prefix, dev)) continue;
-        seen_dev = 1;
-        if (!e->os_build || !mtl_str_eq(e->os_build, os_b)) continue;
-        if (!skip_hash && (e->msl_hash != AMPK_METAL_MSL_XXH64 ||
-                           !e->compile_opts_tag || !mtl_str_eq(e->compile_opts_tag, AMPK_MTL_COMPILE_TAG))) {
-            seen_hash_err = 1;
-            continue;
+        if (!is_override && !mtl_sop(e->device_model_prefix, dev, 1)) continue;
+        int64_t fl = MTL_LK_DEV | pol_bit | (e->allowance_bytes ? MTL_LK_ALLOW_NZ : 0);
+        if (is_override || mtl_sop(e->os_build, os_b, 0)) {
+            fl |= MTL_LK_OS;
+            if (skip_hash || (e->msl_hash == AMPK_METAL_MSL_XXH64 &&
+                              ((is_override && !e->compile_opts_tag) ||
+                               mtl_sop(e->compile_opts_tag, AMPK_MTL_COMPILE_TAG, 0)))) {
+                fl |= MTL_LK_MSL;
+                if (ampk_metal_qual_entry_valid(e)) {
+                    fl |= MTL_LK_VALID;
+                    if (st.first_idx >= 0 && mtl_pair_compatible(&tab[st.first_idx], e)) fl |= MTL_LK_PAIR_COMPAT;
+                }
+            }
         }
-        if (!ampk_metal_qual_entry_valid(e)) {
-            seen_bad_prof = 1;
-            continue;
-        }
-        if (match_count >= 2 || (match_count == 1 && !mtl_pair_compatible(first_match, e))) {
-            *out_reason = AMPK_MTL_REJ_BAD_PROFILE;
-            return 0;
-        }
-        if (match_count == 0) first_match = e;
-        match_count++;
-        if (e->allowance_bytes == 0u) {
-            seen_no_allow = 1;
-            continue;
-        }
-        if (policy == AMPK_METAL_POLICY_STRICT_ONLY && e->profile != AMPK_MTL_PROF_STRICT) {
-            seen_policy = 1;
-            continue;
-        }
-        if (!best || (e->profile == AMPK_MTL_PROF_STRICT && best->profile != AMPK_MTL_PROF_STRICT)) {
-            best = e;
-        }
+        int64_t rc = ampk_mtl_lookup_op(&st, (int64_t)sizeof(st), (int64_t)i, (int64_t)e->profile, fl);
+        if (rc != 0) { *out_reason = (uint32_t)rc; return NULL; }
     }
-    if (best) {
-        *out_qe = *best;
-        *out_reason = AMPK_MTL_OK;
-        return 1;
-    }
-    if (seen_policy) *out_reason = AMPK_MTL_REJ_POLICY;
-    else if (seen_bad_prof) *out_reason = AMPK_MTL_REJ_BAD_PROFILE;
-    else if (seen_no_allow) *out_reason = AMPK_MTL_REJ_NO_ALLOWANCE;
-    else if (seen_hash_err) *out_reason = AMPK_MTL_REJ_MSL_HASH;
-    else if (seen_dev) *out_reason = AMPK_MTL_REJ_UNQUALIFIED_OS;
-    else *out_reason = AMPK_MTL_REJ_UNQUALIFIED_DEVICE;
-    return 0;
+    if (st.best_idx >= 0) { *out_reason = AMPK_MTL_OK; return &tab[st.best_idx]; }
+    *out_reason = (uint32_t)ampk_mtl_lookup_op(&st, (int64_t)sizeof(st), 0, 0, MTL_LK_FINALIZE);
+    return NULL;
 }
 
 /* Step 4 prefix-level eligibility and Metal budget computation (ZERO Metal framework calls). */
@@ -390,285 +452,85 @@ int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int i
                                const ampk_budget_info *cpu_bi, const ampk_open_opts *opts,
                                ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi,
                                uint32_t *out_reason) {
-    uint32_t reason = AMPK_MTL_OK;
-    if (!pi || !pi->meta || !cpu_bi || !out_qe) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_NOT_TEXT;
-        return 0;
-    }
+    uint32_t reason = AMPK_MTL_REJ_NOT_TEXT;
+    if (!pi || !pi->meta || !cpu_bi || !out_qe) goto rej;
     uint32_t policy = opts ? opts->metal_profile_policy : AMPK_METAL_POLICY_ANY;
-    if (policy > AMPK_METAL_POLICY_STRICT_ONLY) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_POLICY;
-        return 0;
-    }
-    if (ampk_meta32(pi, AMPK_M_MODEL_KIND) != AMPK_KIND_TEXT) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_NOT_TEXT;
-        return 0;
-    }
+    if (policy > AMPK_METAL_POLICY_STRICT_ONLY) { reason = AMPK_MTL_REJ_POLICY; goto rej; }
+    if (ampk_meta32(pi, AMPK_M_MODEL_KIND) != AMPK_KIND_TEXT) goto rej;
     ampk_metal_test_env tenv;
-    MTL_HOOK_LOCK();
-    tenv = g_test_env;
-    MTL_HOOK_UNLOCK();
+    MTL_HOOK_LOCK(); tenv = g_test_env; MTL_HOOK_UNLOCK();
+    if (is_ios_on_mac || (tenv.active && tenv.is_ios_on_mac)) { reason = AMPK_MTL_REJ_IOS_ON_MAC; goto rej; }
 
-    int eff_ios_on_mac = is_ios_on_mac || (tenv.active && tenv.is_ios_on_mac);
-    if (eff_ios_on_mac) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_IOS_ON_MAC;
-        return 0;
-    }
-
-    ampk_metal_qual_entry qe;
-    AMPK_MEMSET(&qe, 0, sizeof(qe));
+    const ampk_metal_qual_entry *picked = NULL;
     if (tenv.active && tenv.has_override_entry) {
-        qe = tenv.override_entry;
-        if (!tenv.skip_msl_hash_check &&
-            (qe.msl_hash != AMPK_METAL_MSL_XXH64 ||
-             (qe.compile_opts_tag && !mtl_str_eq(qe.compile_opts_tag, AMPK_MTL_COMPILE_TAG)))) {
-            if (out_reason) *out_reason = AMPK_MTL_REJ_MSL_HASH;
-            return 0;
-        }
-        if (!ampk_metal_qual_entry_valid(&qe)) {
-            if (out_reason) *out_reason = AMPK_MTL_REJ_BAD_PROFILE;
-            return 0;
-        }
-        if (qe.allowance_bytes == 0u) {
-            if (out_reason) *out_reason = AMPK_MTL_REJ_NO_ALLOWANCE;
-            return 0;
-        }
-        if (policy == AMPK_METAL_POLICY_STRICT_ONLY && qe.profile != AMPK_MTL_PROF_STRICT) {
-            if (out_reason) *out_reason = AMPK_MTL_REJ_POLICY;
-            return 0;
-        }
+        picked = lookup_qual_table(&tenv.override_entry, 1u, NULL, NULL, tenv.skip_msl_hash_check, policy, 1, &reason);
     } else {
         char dev[64], osb[64];
+        dev[0] = '\0';
+        osb[0] = '\0';
         if (tenv.active && (tenv.device_model || tenv.os_build)) {
             mtl_str_copy(dev, sizeof(dev), tenv.device_model);
             mtl_str_copy(osb, sizeof(osb), tenv.os_build);
-        } else {
+        }
+#if defined(__APPLE__)
+        else {
             mtl_probe_host_ids(dev, sizeof(dev), osb, sizeof(osb));
         }
+#endif
         size_t tcnt = 0u;
         const ampk_metal_qual_entry *tab = (tenv.active && tenv.custom_table)
                                                ? tenv.custom_table : ampk_metal_qual_table(&tcnt);
         if (tenv.active && tenv.custom_table) tcnt = tenv.custom_table_count;
-        if (!lookup_qual_table(tab, tcnt, dev, osb, tenv.active && tenv.skip_msl_hash_check,
-                               policy, &qe, &reason)) {
-            if (out_reason) *out_reason = reason;
-            return 0;
-        }
+        picked = lookup_qual_table(tab, tcnt, dev, osb, tenv.active && tenv.skip_msl_hash_check, policy, 0, &reason);
     }
+    if (!picked) goto rej;
 
-    /* Compute B_metal = B_cpu + allowance_bytes + (map_mode ? weights_size : 0), and
-     * B_metal_cg = B_metal (no double-counting of mapped weights, Section 7.3 step 4). */
-    uint64_t map_w = (wmode == AMPK_WEIGHTS_MAP) ? cpu_bi->mapped_weights_bytes : 0u;
-    uint64_t mtl_extra = 0u, mtl_meas = 0u, mtl_tot = 0u;
-    if (!ampk_add48(qe.allowance_bytes, map_w, &mtl_extra) ||
-        !ampk_add48(cpu_bi->measured_bytes, mtl_extra, &mtl_meas) ||
-        !ampk_add48(cpu_bi->total_bytes, mtl_extra, &mtl_tot)) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_BUDGET;
-        return 0;
+    mtl_budget_params bp = {picked->allowance_bytes, (wmode == AMPK_WEIGHTS_MAP) ? cpu_bi->mapped_weights_bytes : 0u,
+                            opts ? opts->margin_bytes : 0u};
+    if (!ampk_mtl_prefix_budget(cpu_bi, (int64_t)sizeof(*cpu_bi),
+                                out_metal_bi, out_metal_bi ? (int64_t)sizeof(*out_metal_bi) : 0,
+                                &bp, (int64_t)sizeof(bp))) {
+        reason = AMPK_MTL_REJ_BUDGET;
+        goto rej;
     }
-    *out_qe = qe;
-    if (out_metal_bi) {
-        *out_metal_bi = *cpu_bi;
-        out_metal_bi->measured_bytes = mtl_meas;
-        out_metal_bi->total_bytes = mtl_tot;
-        out_metal_bi->cgroup_bytes = mtl_tot;
-        uint64_t mrg = mtl_tot / 20u;
-        if (mrg < AMPK_MARGIN_FLOOR) mrg = AMPK_MARGIN_FLOOR;
-        if (opts && opts->margin_bytes > mrg) mrg = opts->margin_bytes;
-        out_metal_bi->margin_bytes = mrg;
-    }
+    *out_qe = *picked;
     if (out_reason) *out_reason = AMPK_MTL_OK;
     return 1;
-}
-
-static int is_quant_matrix_dt(uint32_t dt) {
-    return dt == AMPK_DT_Q4_0 || dt == AMPK_DT_Q8_0 || dt == AMPK_DT_Q4_K || dt == AMPK_DT_Q6_K;
-}
-
-/* Inspect one STEP op for Metal support, matrix dtype, reduction length and resource demand. */
-static int plan_op_demand(const ampk_model *m, const uint8_t *o, const uint8_t *views, uint32_t p_cap,
-                          uint64_t *dispatches, uint64_t *bindings, uint64_t *max_gx,
-                          uint32_t *pipe_mask, uint32_t *out_reason) {
-    uint32_t op = ampk_le16(o + AMPK_O_OPCODE);
-    uint32_t fl = ampk_le16(o + AMPK_O_FLAGS);
-    uint32_t i0 = ampk_le32(o + AMPK_O_INTS);
-    uint32_t i1 = ampk_le32(o + AMPK_O_INTS + 4u);
-    uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
-    uint32_t heads = ampk_meta32(&m->pi, AMPK_M_HEADS);
-    uint32_t kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS);
-    uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
-    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    uint64_t gx = 1u;
-
-    switch (op) {
-        case AMPK_OP_EMBED:
-            *dispatches += 1u; *bindings += 3u; gx = p_cap;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_EMBED);
-            break;
-        case AMPK_OP_RMSNORM:
-        case AMPK_OP_LAYERNORM:
-            if (i0 > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
-            *dispatches += 1u;
-            *bindings += (op == AMPK_OP_LAYERNORM && (fl & AMPK_OPF_BIAS)) ? 4u : 3u;
-            gx = p_cap;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_NORM);
-            break;
-        case AMPK_OP_HEAD_RMSNORM:
-            if (hd > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
-            *dispatches += 1u; *bindings += 3u; gx = (uint64_t)p_cap * i0;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_HEAD_RMSNORM);
-            break;
-        case AMPK_OP_QUANT_A8:
-            if (i0 > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
-            *dispatches += 1u; *bindings += 2u; gx = p_cap;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_QUANT_A8);
-            break;
-        case AMPK_OP_MATMUL: {
-            uint32_t vid = ampk_le32(o + AMPK_O_VIEWS);
-            const uint8_t *v = views + 32ull * vid;
-            uint32_t tid = ampk_le32(v + AMPK_V_TARGET) & ~AMPK_VIEW_TENSOR;
-            const uint8_t *te = m->tensors_sec + AMPK_TENSORS_HEADER + 64ull * tid;
-            uint32_t dt = ampk_le16(te + 4u);
-            uint32_t k = ampk_le32(te + 16u);
-            uint32_t rows = ampk_le32(v + AMPK_V_ROWS);
-            if (!is_quant_matrix_dt(dt)) { *out_reason = AMPK_MTL_REJ_MATRIX_DTYPE; return 0; }
-            if (k > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
-            *dispatches += 1u;
-            *bindings += (fl & AMPK_OPF_BIAS) ? 4u : 3u;
-            gx = ((uint64_t)rows + 15u) / 16u;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_MATMUL_DECODE);
-            if (p_cap > 1u) *pipe_mask |= (1u << AMPK_MTL_PIPE_MATMUL_PREFILL);
-            break;
-        }
-        case AMPK_OP_ADD:
-        case AMPK_OP_MUL:
-        case AMPK_OP_SILU:
-        case AMPK_OP_GELU:
-        case AMPK_OP_SWIGLU:
-            *dispatches += 1u; *bindings += 2u; gx = p_cap;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_ELEM);
-            break;
-        case AMPK_OP_POS_EMBED:
-            (void)emb;
-            *dispatches += 1u; *bindings += 3u; gx = p_cap;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_ELEM);
-            break;
-        case AMPK_OP_ROPE:
-            *dispatches += 1u; *bindings += 4u; gx = p_cap;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_ROPE);
-            break;
-        case AMPK_OP_KV_WRITE:
-            *dispatches += 1u; *bindings += (fl & AMPK_OPF_FUSED_ROPE) ? 4u : 2u;
-            gx = (uint64_t)p_cap * kvh;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_KV_WRITE);
-            break;
-        case AMPK_OP_ATTN:
-            if (i1 != 0u) { *out_reason = AMPK_MTL_REJ_UNSUPPORTED_OP; return 0; }
-            if (hd > AMPK_MTL_MAX_REDUCTION || m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
-                *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0;
-            }
-            *dispatches += 1u; *bindings += 2u; gx = (uint64_t)p_cap * heads;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_ATTN);
-            break;
-        case AMPK_OP_LOGITS: {
-            uint32_t vid = ampk_le32(o + AMPK_O_VIEWS + 4u);
-            const uint8_t *v = views + 32ull * vid;
-            uint32_t tid = ampk_le32(v + AMPK_V_TARGET) & ~AMPK_VIEW_TENSOR;
-            const uint8_t *te = m->tensors_sec + AMPK_TENSORS_HEADER + 64ull * tid;
-            uint32_t dt = ampk_le16(te + 4u);
-            uint32_t k = ampk_le32(te + 16u);
-            if (!is_quant_matrix_dt(dt)) { *out_reason = AMPK_MTL_REJ_MATRIX_DTYPE; return 0; }
-            if (k > AMPK_MTL_MAX_REDUCTION) { *out_reason = AMPK_MTL_REJ_REDUCTION_LEN; return 0; }
-            *dispatches += 2u; *bindings += 5u;
-            gx = ((uint64_t)vocab + 15u) / 16u;
-            *pipe_mask |= (1u << AMPK_MTL_PIPE_QUANT_A8) | (1u << AMPK_MTL_PIPE_MATMUL_DECODE);
-            break;
-        }
-        default:
-            *out_reason = AMPK_MTL_REJ_UNSUPPORTED_OP;
-            return 0;
-    }
-    if (gx > *max_gx) *max_gx = gx;
-    return 1;
-}
-
-static uint32_t check_envelope_terms(const ampk_metal_plan_demand *d, const ampk_metal_envelope *env) {
-    if (d->P > env->max_P) return AMPK_MTL_REJ_ENV_P;
-    if (d->dispatches > env->max_dispatches) return AMPK_MTL_REJ_ENV_DISPATCHES;
-    if (d->bindings_per_cmd > env->max_bindings_per_cmd) return AMPK_MTL_REJ_ENV_BINDINGS;
-    if (d->max_grid_x > env->max_grid_x) return AMPK_MTL_REJ_ENV_GRID;
-    if (d->scratch_bytes > env->max_scratch_bytes) return AMPK_MTL_REJ_ENV_SCRATCH;
-    if (d->spans > env->max_spans) return AMPK_MTL_REJ_ENV_SPANS;
-    if (d->wrapped_bytes > env->max_wrapped_bytes) return AMPK_MTL_REJ_ENV_WRAPPED;
-    if (d->pipelines > env->max_pipelines) return AMPK_MTL_REJ_ENV_PIPELINES;
-    if (d->vocab > env->max_vocab) return AMPK_MTL_REJ_ENV_VOCAB;
-    return AMPK_MTL_OK;
+rej:
+    if (out_reason) *out_reason = reason;
+    return 0;
 }
 
 /* Step 9 full-plan eligibility & 9-term envelope validator (ZERO Metal object creation). */
 int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env,
                              ampk_metal_plan_demand *out_demand, uint32_t *out_reason) {
-    uint32_t reason = AMPK_MTL_OK;
     if (out_demand) AMPK_MEMSET(out_demand, 0, sizeof(*out_demand));
     if (!m || !env || !m->pi.meta || !m->tensors_sec || !m->plan_sec || !m->memplan_sec ||
-        ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_TEXT || m->step_op_count == 0u) {
+        (unsigned)m->pi.idx[AMPK_SEC_PLAN] >= AMPK_SLOTS ||
+        (unsigned)m->pi.idx[AMPK_SEC_TENSORS] >= AMPK_SLOTS) {
         if (out_reason) *out_reason = AMPK_MTL_REJ_NOT_TEXT;
         return 0;
     }
-    uint32_t p_cap = ampk_meta32(&m->pi, AMPK_M_P);
-    uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
-    uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
-    uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    uint32_t kv_fmt = ampk_meta32(&m->pi, AMPK_M_KV_FORMAT);
-    if (emb > AMPK_MTL_MAX_REDUCTION || hd == 0u || hd > AMPK_MTL_MAX_HEAD_DIM ||
-        (hd & 15u) != 0u || (kv_fmt == AMPK_DT_Q8_0 && (hd & 31u) != 0u) ||
-        m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_REDUCTION_LEN;
-        return 0;
+    mtl_plan_io io;
+    AMPK_MEMSET(&io, 0, sizeof(io));
+    io.eff_ctx = m->eff_ctx;
+    io.step_first_op = m->step_first_op;
+    io.step_op_count = m->step_op_count;
+    io.r4_size = m->lay.r4_size;
+    io.r5_off = m->lay.r5_off;
+    io.weights_size = m->weights_size;
+    int64_t r = ampk_mtl_plan_meta(m->pi.meta, AMPK_META_PREFIX_BYTES, &io, (int64_t)sizeof(io));
+    if (r == 0) {
+        r = ampk_mtl_plan_scan(m->plan_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size,
+                               m->tensors_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size,
+                               &io, (int64_t)sizeof(io));
     }
-
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
-    uint32_t nv = ampk_le32(m->plan_sec + AMPK_P_VIEWS);
-    const uint8_t *views = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np;
-    const uint8_t *ops = views + 32ull * nv;
-    uint64_t dispatches = 0u, bindings = 0u, max_gx = 1u;
-    uint32_t pipe_mask = (1u << AMPK_MTL_PIPE_ARGMAX) | (1u << AMPK_MTL_PIPE_PROBE_MATH);
-
-    for (uint32_t idx = 0u; idx < m->step_op_count; idx++) {
-        const uint8_t *o = ops + 64ull * (m->step_first_op + idx);
-        if (!plan_op_demand(m, o, views, p_cap, &dispatches, &bindings, &max_gx, &pipe_mask, &reason)) {
-            if (out_reason) *out_reason = reason;
-            return 0;
-        }
+    if (r == 0) {
+        r = ampk_mtl_plan_env(env, (int64_t)sizeof(*env), &io, (int64_t)sizeof(io),
+                              out_demand, out_demand ? (int64_t)sizeof(*out_demand) : 0);
     }
-
-    uint32_t nspans = ampk_le32(m->tensors_sec + 4u);
-    uint64_t wrapped = 0u;
-    if (!ampk_add48(m->lay.r5_off, m->weights_size, &wrapped)) {
-        if (out_reason) *out_reason = AMPK_MTL_REJ_ENV_WRAPPED;
-        return 0;
-    }
-    ampk_metal_plan_demand dem;
-    dem.P = p_cap;
-    dem.dispatches = (dispatches > UINT32_MAX) ? UINT32_MAX : (uint32_t)dispatches;
-    dem.bindings_per_cmd = (bindings > UINT32_MAX) ? UINT32_MAX : (uint32_t)bindings;
-    dem.max_grid_x = (max_gx > UINT32_MAX) ? UINT32_MAX : (uint32_t)max_gx;
-    dem.scratch_bytes = m->lay.r4_size;
-    dem.spans = nspans + 1u;
-    dem.wrapped_bytes = wrapped;
-    (void)pipe_mask;
-    /* Step 9 unconditionally creates and probes all AMPK_MTL_PIPELINE_COUNT pipelines (Section 7.4). */
-    dem.pipelines = AMPK_MTL_PIPELINE_COUNT;
-    dem.vocab = vocab;
-    if (out_demand) *out_demand = dem;
-
-    if (dispatches > UINT32_MAX) reason = AMPK_MTL_REJ_ENV_DISPATCHES;
-    else if (bindings > UINT32_MAX) reason = AMPK_MTL_REJ_ENV_BINDINGS;
-    else if (max_gx > UINT32_MAX) reason = AMPK_MTL_REJ_ENV_GRID;
-    else reason = check_envelope_terms(&dem, env);
-
-    if (out_reason) *out_reason = reason;
-    return reason == AMPK_MTL_OK;
+    if (out_reason) *out_reason = (uint32_t)r;
+    return r == AMPK_MTL_OK;
 }
 
 #if !defined(__APPLE__)
@@ -683,30 +545,23 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     int rc = AMPK_ERR_UNSUPPORTED;
     const char *msg = "Metal initialization failed";
     uint64_t fp_before = 0u, limit = 0u;
-    uint64_t map_w = (m->weights_mode == AMPK_WEIGHTS_MAP) ? m->weights_size : 0u;
-    int check_fp = ampk_metal_test_has_footprint_hook();
+    MTL_HOOK_LOCK();
+    int check_fp = g_test_fp_hook != NULL;
+    int skip_hash = g_test_env.active ? g_test_env.skip_msl_hash_check : 0;
+    MTL_HOOK_UNLOCK();
 
     if (!ampk_metal_qual_entry_valid(qe)) {
-        reason = AMPK_MTL_REJ_BAD_PROFILE;
-        msg = "invalid Metal qualification profile or binding";
-        goto fail;
+        reason = AMPK_MTL_REJ_BAD_PROFILE; msg = "invalid Metal qualification profile or binding"; goto fail;
     }
     if (!ampk_metal_plan_eligible(m, &qe->env, NULL, &reason)) {
-        msg = "plan outside Metal eligibility or envelope";
-        goto fail;
+        msg = "plan outside Metal eligibility or envelope"; goto fail;
     }
-    if (!ampk_metal_test_skip_msl_hash() &&
-        (qe->msl_hash != AMPK_METAL_MSL_XXH64 ||
-         !qe->compile_opts_tag || !mtl_str_eq(qe->compile_opts_tag, AMPK_MTL_COMPILE_TAG))) {
-        reason = AMPK_MTL_REJ_MSL_HASH;
-        msg = "Metal MSL hash or compile options tag mismatch";
-        goto fail;
+    if (!skip_hash &&
+        (qe->msl_hash != AMPK_METAL_MSL_XXH64 || !mtl_sop(qe->compile_opts_tag, AMPK_MTL_COMPILE_TAG, 0))) {
+        reason = AMPK_MTL_REJ_MSL_HASH; msg = "Metal MSL hash or compile options tag mismatch"; goto fail;
     }
     if (check_fp && !ampk_metal_test_measure_footprint(&fp_before)) {
-        reason = AMPK_MTL_REJ_FOOTPRINT;
-        rc = AMPK_ERR_MEMORY;
-        msg = "Metal init footprint query failed";
-        goto fail;
+        reason = AMPK_MTL_REJ_FOOTPRINT; rc = AMPK_ERR_MEMORY; msg = "Metal init footprint query failed"; goto fail;
     }
 
     created = 1u;
@@ -715,49 +570,37 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
 
     uint32_t live_fam = 0u;
     const char *live_name = NULL;
-    if (ampk_metal_test_get_live_device_mock(&live_fam, &live_name)) {
-        if (live_fam != qe->highest_apple_gpu_family || !mtl_str_eq(live_name, qe->mtl_device_name)) {
-            reason = AMPK_MTL_REJ_DEVICE_BIND;
-            msg = "live Metal device family or name mismatch";
-            goto fail;
-        }
+    if (ampk_metal_test_get_live_device_mock(&live_fam, &live_name) &&
+        (live_fam != qe->highest_apple_gpu_family || !mtl_sop(live_name, qe->mtl_device_name, 0))) {
+        reason = AMPK_MTL_REJ_DEVICE_BIND; msg = "live Metal device family or name mismatch"; goto fail;
     }
 
     uint64_t max_buf = ampk_metal_test_get_max_buf_hook();
-    if (m->lay.r5_off == 0u || (max_buf > 0u && m->lay.r5_off > max_buf)) {
-        reason = AMPK_MTL_REJ_MAX_BUF_LEN;
-        msg = "slab exceeds Metal maxBufferLength";
-        goto fail;
-    }
-    uint32_t nt = ampk_le32(m->tensors_sec);
-    uint32_t ns = ampk_le32(m->tensors_sec + 4u);
-    const uint8_t *sp = m->tensors_sec + AMPK_TENSORS_HEADER + 64ull * nt;
-    for (uint32_t i = 0u; i < ns; i++) {
-        uint64_t ssz = ampk_le64(sp + 16ull * i + 8u);
-        if (ssz == 0u || (max_buf > 0u && ssz > max_buf)) {
+    mtl_lim_io lio = {qe->allowance_bytes, (m->weights_mode == AMPK_WEIGHTS_MAP) ? m->weights_size : 0u};
+    int tidx = m->pi.idx[AMPK_SEC_TENSORS];
+    int64_t ten_sz = ((unsigned)tidx < AMPK_SLOTS) ? (int64_t)m->pi.sec[tidx].size : 0;
+    int64_t brc = ampk_mtl_init_check_bufs(m->tensors_sec, ten_sz, &lio, (int64_t)sizeof(lio),
+                                           (int64_t)m->lay.r5_off, (int64_t)max_buf);
+    if (brc != 0) {
+        if (brc == AMPK_MTL_REJ_FOOTPRINT) {
+            reason = AMPK_MTL_REJ_FOOTPRINT; rc = AMPK_ERR_MEMORY; msg = "Metal init footprint allowance overflow";
+        } else {
             reason = AMPK_MTL_REJ_MAX_BUF_LEN;
-            msg = "weight span exceeds Metal maxBufferLength";
-            goto fail;
+            msg = (brc < 0) ? "weight span exceeds Metal maxBufferLength" : "slab exceeds Metal maxBufferLength";
         }
-    }
-    if (!ampk_add48(qe->allowance_bytes, map_w, &limit)) {
-        reason = AMPK_MTL_REJ_FOOTPRINT;
-        rc = AMPK_ERR_MEMORY;
-        msg = "Metal init footprint allowance overflow";
         goto fail;
     }
+    limit = lio.allowance;
     if (check_fp) {
-        uint64_t fp_after = 0u;
-        int ok1 = ampk_metal_test_measure_footprint(&fp_after);
-        if (!ok1 || (fp_after > fp_before && (fp_after - fp_before) > limit)) {
-            /* Repeat footprint measurement once before deciding; fail closed on query failure (Section 7.3 step 9). */
-            int ok2 = ampk_metal_test_measure_footprint(&fp_after);
-            if (!ok2 || (fp_after > fp_before && (fp_after - fp_before) > limit)) {
-                reason = AMPK_MTL_REJ_FOOTPRINT;
-                rc = AMPK_ERR_MEMORY;
-                msg = "Metal init footprint exceeded allowance";
-                goto fail;
-            }
+        int fp_ok = 0;
+        for (int tries = 0; tries < 2 && !fp_ok; tries++) {
+            uint64_t fp_after = 0u;
+            if (ampk_metal_test_measure_footprint(&fp_after) &&
+                !(fp_after > fp_before && (fp_after - fp_before) > limit)) fp_ok = 1;
+        }
+        if (!fp_ok) {
+            reason = AMPK_MTL_REJ_FOOTPRINT; rc = AMPK_ERR_MEMORY;
+            msg = "Metal init footprint exceeded allowance"; goto fail;
         }
     }
 
@@ -772,19 +615,21 @@ fail:
     return ampk_set_err(e, rc, msg);
 }
 
-int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
-    if (!m || !m->metal_ctx) return AMPK_ERR_BACKEND;
+static ampk_mtl_gpu_ctrl *mtl_begin_cmd(ampk_model *m, uint32_t target) {
+    if (!m || !m->metal_ctx) return NULL;
     ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
     AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
-    if (ampk_metal_test_consume_cmd_err(AMPK_MTL_CMD_ERR_STEP)) return AMPK_ERR_BACKEND;
+    return ampk_metal_test_consume_cmd_err(target) ? NULL : ctrl;
+}
+
+int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
+    if (!mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_STEP)) return AMPK_ERR_BACKEND;
     return ampk_exec_step(m, pos, n, run_terminal);
 }
 
 int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
-    if (!m || !m->metal_ctx || !out_token) return AMPK_ERR_BACKEND;
-    ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)(m->slab_base + m->lay.r0_gpu_off);
-    AMPK_MEMSET(ctrl, 0, sizeof(*ctrl));
-    if (ampk_metal_test_consume_cmd_err(AMPK_MTL_CMD_ERR_SAMPLE)) return AMPK_ERR_BACKEND;
+    ampk_mtl_gpu_ctrl *ctrl = out_token ? mtl_begin_cmd(m, AMPK_MTL_CMD_ERR_SAMPLE) : NULL;
+    if (!ctrl) return AMPK_ERR_BACKEND;
     const float *logits = (const float *)(const void *)m->role_ptr[AMPK_ROLE_LOGITS_OUT];
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
     if (!logits || vocab == 0u) return AMPK_ERR_BACKEND;
@@ -794,10 +639,7 @@ int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
     for (uint32_t i = 1u; i < vocab; i++) {
         float v = logits[i];
         if (!ampk_is_finite(v)) return AMPK_ERR_NONFINITE;
-        if (v > best_v) {
-            best_v = v;
-            best_i = i;
-        }
+        if (v > best_v) { best_v = v; best_i = i; }
     }
     ctrl->argmax_idx = best_i;
     ctrl->argmax_val = best_v;
@@ -823,22 +665,19 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
 }
 __attribute__((weak))
 int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
-    (void)m; (void)pos; (void)n; (void)run_terminal;
-    return AMPK_ERR_BACKEND;
+    (void)m; (void)pos; (void)n; (void)run_terminal; return AMPK_ERR_BACKEND;
 }
 __attribute__((weak))
 int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
-    (void)m; (void)out_token;
-    return AMPK_ERR_BACKEND;
+    (void)m; (void)out_token; return AMPK_ERR_BACKEND;
 }
 __attribute__((weak))
 void ampk_metal_close(ampk_model *m) {
-    if (m) {
-        m->metal_ctx = NULL;
-        m->metal_active = 0u;
-        m->metal_stats.active = 0u;
-        m->metal_stats.profile = AMPK_MTL_PROF_NONE;
-    }
+    if (!m) return;
+    m->metal_ctx = NULL;
+    m->metal_active = 0u;
+    m->metal_stats.active = 0u;
+    m->metal_stats.profile = AMPK_MTL_PROF_NONE;
 }
 #endif /* !defined(__APPLE__) */
 
