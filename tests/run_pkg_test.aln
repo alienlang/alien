@@ -7195,6 +7195,20 @@
       (run-reject-check repo-dir alien tmp-dir "fdtd-opaque-ac.aln" "fdtd_acoustic state constructor is private"
         "(import fdtd_acoustic :as a)\n(def main () (a/make-acoustic2d 4 4 1.0 1.0 0.5 'free 'free 0 0 0.0 nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil))\n" "not exported")
       (run-modes repo-dir alien "fdtd exact cavity, CPML, Fresnel, div(H), and 8c oracles" suite args marker (all-modes))
+      (run-modes repo-dir alien "fdtd parallel wavefront, causal-cone, and load-balance regressions"
+        "tests/em_fdtd_regress_test.aln" args "EM_FDTD_REGRESS_OK ALL_TESTS_PASSED" (all-modes))
+      (run-marker-check repo-dir "fdtd hot kernels -O2 --opt-notes --fail-on-opt-fallback"
+        (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+              "--opt-notes-fn" "fdtd_maxwell2d/hx-flat-yee" "--opt-notes-fn" "fdtd_maxwell2d/hy-flat-yee"
+              "--opt-notes-fn" "fdtd_maxwell2d/ez-flat-lossless-unit" "--opt-notes-fn" "fdtd_maxwell2d/ez-flat-const"
+              "--opt-notes-fn" "fdtd_maxwell3d/hx-flat" "--opt-notes-fn" "fdtd_maxwell3d/hy-flat"
+              "--opt-notes-fn" "fdtd_maxwell3d/hz-flat" "--opt-notes-fn" "fdtd_maxwell3d/ex-flat"
+              "--opt-notes-fn" "fdtd_maxwell3d/ex-flat-unit" "--opt-notes-fn" "fdtd_maxwell3d/ey-flat"
+              "--opt-notes-fn" "fdtd_maxwell3d/ey-flat-unit" "--opt-notes-fn" "fdtd_maxwell3d/ez-flat"
+              "--opt-notes-fn" "fdtd_maxwell3d/ez-flat-unit" "--opt-notes-fn" "fdtd_acoustic/vx-flat-lay3"
+              "--opt-notes-fn" "fdtd_acoustic/vy-flat-lay2" "--opt-notes-fn" "fdtd_acoustic/p-flat-unit"
+              "--lib-dir" "lib" "--file" "tests/em_fdtd_regress_test.aln")
+        nil nil)
       (transcript-parity repo-dir alien tmp-dir "fdtd" suite)
       (run-fdtd-cores repo-dir alien tmp-dir)
       (run-peak-live-cases-rt repo-dir alien tmp-dir "fdtd 56,000 edge, forged-struct, and wide-int trials"
