@@ -1044,8 +1044,8 @@
 ;; Removes duplicate integer IDs from a list while preserving order.
 (def- xa-air-v-dedup-ints (xs) (xa-air-v-dedup-ints-loop xs nil nil))
 ;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
-(def- xa-air-v-has-tag-p ((items list) (key str) (klen i64)) -> bool
-  (if (null items)
+(def- xa-air-v-has-tag-p (items (key str) (klen i64)) -> bool
+  (if (not (pairp items))
     nil
     (let* ((it (car items)) (p (pairp it)) (h (if p (car it) it)))
       (if (or (if (stringp h) (and (fx= (len h) klen) (equal h key)) (equal (str h) key))
@@ -1055,8 +1055,8 @@
         t
         (xa-air-v-has-tag-p (cdr items) key klen)))))
 ;; Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
-(def- xa-air-v-get-tag-val ((items list) (key str) (klen i64))
-  (if (null items)
+(def- xa-air-v-get-tag-val (items (key str) (klen i64))
+  (if (not (pairp items))
     nil
     (let* ((it (car items)) (tail (if (pairp it) (cdr it) nil)))
       (if (and (pairp tail)
@@ -1073,17 +1073,17 @@
         (xa-air-v-count-tag (cdr items) key (fx+ acc 1))
         (xa-air-v-count-tag (cdr items) key acc)))))
 ;; Tests whether an attribute list contains a given attribute key.
-(def xa-air-v-has-attr-p ((attrs list) (key str)) -> bool
-  (if (null attrs) nil (xa-air-v-has-tag-p attrs key (len key))))
+(def xa-air-v-has-attr-p (attrs (key str)) -> bool
+  (if (not (pairp attrs)) nil (xa-air-v-has-tag-p attrs key (len key))))
 ;; Retrieves the value associated with a key in an attribute list as (t . val) or nil.
-(def xa-air-v-get-attr ((attrs list) (key str))
-  (if (null attrs) nil (xa-air-v-get-tag-val attrs key (len key))))
+(def xa-air-v-get-attr (attrs (key str))
+  (if (not (pairp attrs)) nil (xa-air-v-get-tag-val attrs key (len key))))
 ;; Tests whether a refinement fact list contains a given fact name.
-(def xa-air-v-has-fact-p ((facts list) (fname str)) -> bool
-  (if (null facts) nil (xa-air-v-has-tag-p facts fname (len fname))))
+(def xa-air-v-has-fact-p (facts (fname str)) -> bool
+  (if (not (pairp facts)) nil (xa-air-v-has-tag-p facts fname (len fname))))
 ;; Retrieves the payload of a structured refinement fact as (t . val) or nil.
-(def xa-air-v-get-fact ((facts list) (fname str))
-  (if (null facts) nil (xa-air-v-get-tag-val facts fname (len fname))))
+(def xa-air-v-get-fact (facts (fname str))
+  (if (not (pairp facts)) nil (xa-air-v-get-tag-val facts fname (len fname))))
 ;; Removes a key from a map-backed verifier set, treating nil as the empty set.
 (def xa-air-v-set-del (k m) (if (null m) nil (del m k)))
 ;; Removes all block parameter SSA names from a map set (killing block-entry definitions).
@@ -1567,15 +1567,20 @@
     (if (null ve)
       nil
       (let ((def-op (str (nth 5 ve))) (def-blk (nth 3 ve)) (def-idx (nth 4 ve)))
-        (if (and (equal def-op "h.refine") (fx>= def-blk 0) (fx>= def-idx 0))
-          (let* ((blk (xa-air-v-blk-at blocks def-blk))
-                 (inst (xa-air-v-inst-at (xa-air-blk-insts blk) def-idx))
-                 (args (xa-air-inst-args inst))
-                 (p-op (if (pairp args) (car args) nil))
-                 (f-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
-                 (pname (if (eq (xa-air-v-op-tag p-op) 'var) (xa-air-v-op-arg1 p-op) nil))
-                 (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact) (xa-air-v-op-arg1 f-op) nil)))
-            (cons pname rfact))
+        (if (and (equal def-op "h.refine") (numberp def-blk) (numberp def-idx)
+                 (fx>= def-blk 0) (fx< def-blk (xa-air-v-nblks blocks)))
+          (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks def-blk))))
+            (if (and (fx>= def-idx 0) (fx< def-idx (xa-air-v-ninsts insts)))
+              (let* ((inst (xa-air-v-inst-at insts def-idx))
+                     (args (xa-air-inst-args inst))
+                     (p-op (if (pairp args) (car args) nil))
+                     (f-op (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+                     (pname (if (eq (xa-air-v-op-tag p-op) 'var)
+                              (xa-air-v-op-arg1 p-op) nil))
+                     (rfact (if (eq (xa-air-v-op-tag f-op) 'imm-fact)
+                              (xa-air-v-op-arg1 f-op) nil)))
+                (cons pname rfact))
+              nil))
           nil)))))
 ;; Walks an SSA value's h.refine chain (up to 64 steps, cycle-guarded) to fetch a structured fact by key.
 (def xa-air-v-chain-get-fact-loop (vname key valtbl blocks visited steps)
