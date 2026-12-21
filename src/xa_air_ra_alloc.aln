@@ -990,9 +990,36 @@
 
 ;; Target-aware spill weights (adds x86-64 cheap pure-immediate `l.add` constant decay on x86-64).
 (def xa-air-ra-compute-weights-tgt (order blks vregs target) (xa-air-ra-compute-weights-impl-dv order blks vregs target nil))
-;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs,
-;; and prioritize `simd` vector vregs (`16x` weight) over scalar `f64` params so 256-bit AVX2 loops never spill YMMs.
-(def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec)) -> !i64-vec
+;; Fast check: does `vregs[i..n)` contain any `"simd"` virtual register?
+(def- xa-air-ra-has-simd-vregs ((vregs vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (vec-ref (vec-ref vregs i) 2) "simd") t)
+    (t (xa-air-ra-has-simd-vregs vregs (fx+ i 1) n))))
+
+;; Fast check: does MIR instruction vector `ms[i..n)` contain `"v.zeroupper"`?
+(def- xa-air-ra-has-vzu-ms ((ms vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (vec-ref (vec-ref ms i) 0) "v.zeroupper") t)
+    (t (xa-air-ra-has-vzu-ms ms (fx+ i 1) n))))
+
+;; Fast check: does any MIR block in `blks[b..nb)` contain `"v.zeroupper"` (256/512-bit AVX2/AVX-512 region)?
+(def- xa-air-ra-has-vzu-blks ((blks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let ((ms (vec-ref (vec-ref blks b) 4)))
+      (if (xa-air-ra-has-vzu-ms ms 0 (vec-len ms)) t (xa-air-ra-has-vzu-blks blks (fx+ b 1) nb)))))
+
+;; True only for x86-64 functions carrying both `"simd"` vregs and `"v.zeroupper"` (wide 256/512-bit AVX2/AVX-512).
+(def xa-air-ra-wide-x64-p (x64-p (vregs vec) (blks vec)) -> bool
+  (and x64-p (xa-air-ra-has-simd-vregs vregs 0 (vec-len vregs)) (xa-air-ra-has-vzu-blks blks 0 (vec-len blks))))
+
+;; Downweight 1-bit `pwf_` writability flags (`bw/8`, min 1) so cold-guard flags spill before hot arithmetic / LUTs.
+;; Prioritize `simd` vector vregs: keep exact 16x priority on non-wide functions (AArch64 NEON, Wasm32 SIMD128, and
+;; 128-bit x86-64 SSE2), and raise to 1024x with a strictly monotone clamp at `2^35` ONLY on wide x86-64 AVX2/AVX-512
+;; functions (`wide-p = t`) so high-use unhoisted broadcast scalars spill to free `vbroadcastss disp(%rbp), %ymm`
+;; instead of evicting wide YMM/ZMM vregs.
+(def xa-air-ra-wv-depri-pwf (vregs (i i64) (n i64) (wm !i64-vec) (wide-p bool)) -> !i64-vec
   (if (fx>= i n)
     wm
     (let* ((vr (vec-ref vregs i))
@@ -1009,8 +1036,19 @@
              (i64-vec-set wm vid (cond ((fx> cur 8) (fxshr cur 3)) ((fx> cur 0) 1) (t 0)))))
           ((and in-rng (equal rep "simd"))
            (let ((cur (i64-vec-ref wm vid)))
-             (if (and (fx> cur 0) (fx< cur 67108864)) (i64-vec-set wm vid (fxshl cur 4)) wm)))
-          (t wm))))))
+             (cond
+               ((fx<= cur 0) wm)
+               (wide-p
+                (i64-vec-set wm
+                  vid
+                  (cond
+                    ((fx< cur 33554432) (fxshl cur 10))
+                    ((fx> cur 34359738368) cur)
+                    (t 34359738368))))
+               ((fx< cur 67108864) (i64-vec-set wm vid (fxshl cur 4)))
+               (t wm))))
+          (t wm))
+        wide-p))))
 
 ;; Reads the accumulated spill weight for `vid` from a dense weight vector or map, defaulting to 0 when no weight
 ;; table is active.
