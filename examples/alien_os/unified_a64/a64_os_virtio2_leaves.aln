@@ -2,9 +2,9 @@
 ;;; VirtIO-MMIO EL1 orchestration state machines: probe_all, bind_all_roles, bind_owner,
 ;;; stage1_handoff_blk, blk_xfer, and EL1-mediated SYS_BLK_IO bounce/pinning.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
-;;; Layout of stack vio_io[256]:
-;;;   0..64:sub_io[8] (shared directly with aos_a64_vio_ops / sys_admit_pre / sys_pre / sys_post)
-;;;   64:op 72:res 80..120:act_args[0..4] 120:fsm 128:is_host 136..256:saved[15].
+;;; Layout of stack vio_io[320]:
+;;;   0..64:sub_io[8] (shared with aos_a64_vio_ops / sys_* / bare-metal pring@0 & meta@32)
+;;;   64:op 72:res 80..120:act_args[0..4] 120:fsm 128:is_host 136..256:saved[15] 256..320:xfer[8].
 
 ;; Writes action arguments into vio_io[80..112] and returns action code act (>0).
 (def aos_a64_v_act ((io (slice u8 mut)) (act i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
@@ -19,6 +19,99 @@
   (if (< (len io) 256) (return 0))
   (put-u64! io 72 rc)
   (return 0))
+
+;; Finalizes active block transfer sub-FSM, saving mode-0 sector magic and restoring caller fsm.
+(def aos_a64_v_xfer_done ((io (slice u8 mut)) (vio (slice u8 mut)) (rc i64)) -> i64
+  (if (= (load-u64 io 272) 0)
+    (let ((i i64 0))
+      (put-u64! io 160 (load-u64 vio 0))
+      (while (< i 512) (put-u64! vio i 0) (set! i (+ i 8)))))
+  (put-u64! io 256 0)
+  (put-u64! io 120 (load-u64 io 264))
+  (put-u64! io 72 rc)
+  (return 0))
+
+;; Emits bare-metal aos_a64_vio_v2_io_buf action (is_post=0 pre-copy, 1 post-copy) via act=6 sub=1.
+(def aos_a64_v_xfer_iobuf ((io (slice u8 mut)) (vio (slice u8 mut)) (is_post i64)) -> i64
+  (let* ((mode i64 (load-u64 io 272))
+         (si i64 (load-u64 io 280))
+         (xtype i64 (load-u64 io 288))
+         (xsec i64 (load-u64 io 296))
+         (xlen i64 (load-u64 io 304))
+         (dma i64 (if (= mode 0) 1143996416
+                    (if (= mode 1) (load-u64 vio (+ 4256 (* si 24)))
+                      (load-u64 vio (+ 4128 (* si 48)))))))
+    (put-u64! io 32 (bit-or (shl xtype 32) is_post))
+    (put-u64! io 40 xlen)
+    (put-u64! io 48 xsec)
+    (put-u64! io 56 dma)
+    (put-u64! io 256 (if (= is_post 0) 6 8))
+    (put-u64! io 104 xlen)
+    (return (call-leaf aos_a64_v_act io 6 1 dma (if (= mode 1) 1 0)))))
+
+;; Drives VirtIO-Blk v2 parameter unpacking and host/bare-metal transfer orchestration (is_init=1 starts).
+(def aos_a64_v_xfer_step ((io (slice u8 mut)) (vio (slice u8 mut)) (is_init i64)) -> i64
+  (let* ((mode i64 (load-u64 io 272))
+         (si i64 (load-u64 io 280))
+         (xtype i64 (load-u64 io 288))
+         (xsec i64 (load-u64 io 296))
+         (xlen i64 (load-u64 io 304))
+         (base i64 (load-u64 io 312)))
+    (if (!= is_init 0)
+      (progn
+        (if (= mode 0)
+          (let ((i i64 0))
+            (while (< i 512) (put-u64! vio i 0) (set! i (+ i 8)))
+            (set! si (if (= base 167773184) 2 0))
+            (set! xtype 0) (set! xsec 0) (set! xlen 512)
+            (put-u64! io 280 si) (put-u64! io 288 0) (put-u64! io 296 0) (put-u64! io 304 512))
+          (progn
+            (set! base (load-u64 vio (+ 4096 (* si 48))))
+            (put-u64! io 312 base)))
+        (if (!= (load-u64 io 128) 0)
+          (progn
+            (put-u64! io 256 1) (put-u64! io 104 xsec) (put-u64! io 112 xlen)
+            (return (call-leaf aos_a64_v_act io 6 mode (if (= mode 2) 0 si) xtype))))
+        (let* ((ridx i64 (if (= mode 0) 3 (if (= mode 1) si 0)))
+               (rdy i64 (if (= mode 0) 0 (load-u32 vio (+ 4240 (* ridx 24))))))
+          (if (= mode 0)
+            (progn (put-u64! io 0 0) (put-u64! io 8 0) (put-u64! io 16 1143996416)))
+          (if (= rdy 0)
+            (progn (put-u64! io 256 2) (return (call-leaf aos_a64_v_act io 1 base 0 0))))
+          (return (call-leaf aos_a64_v_xfer_iobuf io vio 0)))))
+    (let* ((xf i64 (load-u64 io 256))
+           (res i64 (load-u64 io 72))
+           (ridx i64 (if (= mode 0) 3 (if (= mode 1) si 0)))
+           (dma i64 (if (= mode 0) 1143996416
+                      (if (= mode 1) (load-u64 vio (+ 4256 (* si 24)))
+                        (load-u64 vio (+ 4128 (* si 48)))))))
+      (if (= xf 1) (return (call-leaf aos_a64_v_xfer_done io vio res)))
+      (if (= xf 2)
+        (if (!= res 2) (return (call-leaf aos_a64_v_xfer_done io vio -1))
+          (progn (put-u64! io 256 3) (return (call-leaf aos_a64_v_act io 3 base 0 0)))))
+      (if (= xf 3)
+        (if (!= res 0) (return (call-leaf aos_a64_v_xfer_done io vio -2))
+          (progn
+            (if (= ridx 3) (put-u64! io 16 dma) (put-u64! vio (+ 4256 (* ridx 24)) dma))
+            (put-u64! io 256 4) (put-u64! io 104 ridx)
+            (return (call-leaf aos_a64_v_act io 6 0 base dma)))))
+      (if (= xf 4)
+        (if (!= res 0)
+          (progn (put-u64! io 312 res) (put-u64! io 256 5)
+                 (return (call-leaf aos_a64_v_act io 3 base 0 0)))
+          (return (call-leaf aos_a64_v_xfer_iobuf io vio 0))))
+      (if (= xf 5) (return (call-leaf aos_a64_v_xfer_done io vio (load-u64 io 312))))
+      (if (= xf 6)
+        (if (!= res 0) (return (call-leaf aos_a64_v_xfer_done io vio res))
+          (progn (put-u64! io 256 7) (put-u64! io 104 ridx)
+                 (return (call-leaf aos_a64_v_act io 6 0 base dma)))))
+      (if (= xf 7)
+        (progn
+          (if (!= res 0) (return (call-leaf aos_a64_v_xfer_done io vio res)))
+          (if (and (= xtype 0) (> xlen 0))
+            (return (call-leaf aos_a64_v_xfer_iobuf io vio 1)))
+          (return (call-leaf aos_a64_v_xfer_done io vio 0))))
+      (return (call-leaf aos_a64_v_xfer_done io vio res)))))
 
 ;; Orchestrates a64_virtio_probe_all (op=1) across 32 MMIO slots (0x0a000000 + k*0x200).
 (def aos_a64_v_probe_step ((io (slice u8 mut)) (ks (slice u8 mut)) (vio (slice u8 mut))) -> i64
@@ -91,15 +184,17 @@
             (return (call-leaf aos_a64_v_done io -5))))
         (let ((base i64 (load-u64 vio (+ 4312 (* i 16)))))
           (put-u64! io 144 base)
-          (put-u64! io 120 2)
-          (return (call-leaf aos_a64_v_act io 6 0 base 0)))))
+          (if (< (len io) 320) (return (call-leaf aos_a64_v_act io 6 base 0 0)))
+          (put-u64! io 264 2)
+          (put-u64! io 272 0)
+          (put-u64! io 312 base)
+          (return (call-leaf aos_a64_v_xfer_step io vio 1)))))
     (if (= fsm 2)
       (progn
         (if (= res -99)
           (let ((_c i64 (call-leaf aos_a64_vio_ctl ks vio 0 0)))
             (return (call-leaf aos_a64_v_done io -2))))
         (put-u64! io 152 res)
-        (put-u64! io 160 (load-u64 io 80))
         (put-u64! io 120 3)
         (return (call-leaf aos_a64_v_act io 3 (load-u64 io 144) 0 0))))
     (if (= fsm 3)
@@ -158,8 +253,11 @@
           (return (call-leaf aos_a64_v_done io -5))))
       (let ((base i64 (load-u64 vio (+ 4312 (* i 16)))))
         (put-u64! io 144 base)
-        (put-u64! io 120 2)
-        (return (call-leaf aos_a64_v_act io 6 0 base 0))))))
+        (if (< (len io) 320) (return (call-leaf aos_a64_v_act io 6 base 0 0)))
+        (put-u64! io 264 2)
+        (put-u64! io 272 0)
+        (put-u64! io 312 base)
+        (return (call-leaf aos_a64_v_xfer_step io vio 1))))))
 
 ;; Orchestrates bind_owner (op=3), stage1_handoff_blk (op=4), and blk_xfer (op=5).
 (def aos_a64_v_misc_step ((io (slice u8 mut)) (ks (slice u8 mut)) (vio (slice u8 mut))) -> i64
@@ -199,7 +297,7 @@
                 (put-u64! ks 144 (+ (load-u64 ks 144) 1))
                 (return (call-leaf aos_a64_v_done io (call-leaf aos_a64_vio_ctl ks vio 7 0)))))
             (put-u64! io 120 2)
-            (return (call-leaf aos_a64_v_act io 6 3 0 0))))
+            (return (call-leaf aos_a64_v_act io 6 2 1143996416 12288))))
         (if (= fsm 2)
           (return (call-leaf aos_a64_v_done io (call-leaf aos_a64_vio_ctl ks vio 7 0))))
         (let ((_q i64 (call-leaf aos_a64_vio_ctl ks vio 5 0)))
@@ -213,10 +311,13 @@
         (put-u64! io 24 (load-u64 io 160))
         (let ((adm i64 (call-leaf aos_a64_vio_ops ks vio io)))
           (if (!= adm 0) (return (call-leaf aos_a64_v_done io adm)))
-          (put-u64! io 120 1)
-          (put-u64! io 104 (load-u64 io 152))
-          (put-u64! io 112 (load-u64 io 160))
-          (return (call-leaf aos_a64_v_act io 6 1 (load-u64 io 136) (load-u64 io 144))))))
+          (put-u64! io 264 1)
+          (put-u64! io 272 1)
+          (put-u64! io 280 (load-u64 io 136))
+          (put-u64! io 288 (load-u64 io 144))
+          (put-u64! io 296 (load-u64 io 152))
+          (put-u64! io 304 (load-u64 io 160))
+          (return (call-leaf aos_a64_v_xfer_step io vio 1)))))
     (if (= fsm 1)
       (progn
         (if (= res -3)
@@ -296,8 +397,13 @@
           (put-u64! io 240 -2)
           (if (= erc 0)
             (progn
-              (put-u64! io 120 4)
-              (return (call-leaf aos_a64_v_act io 6 2 (load-u64 io 184) (load-u64 io 168)))))
+              (put-u64! io 264 4)
+              (put-u64! io 272 2)
+              (put-u64! io 280 (load-u64 io 184))
+              (put-u64! io 288 0)
+              (put-u64! io 296 (load-u64 io 168))
+              (put-u64! io 304 4096)
+              (return (call-leaf aos_a64_v_xfer_step io vio 1))))
           (put-u64! io 120 6)
           (set! fsm 6))))
     (if (= fsm 4)
@@ -336,15 +442,49 @@
           (put-u64! io 56 (load-u64 io 232))
           (put-u64! io 120 7)
           (return (call-leaf aos_a64_v_act io 7 2 cslot (load-u64 io 240))))))
+    (if (= fsm 7)
+      (if (= res 1)
+        (progn
+          (put-u64! io 120 8)
+          (return (call-leaf aos_a64_v_act io 7 3 0 (load-u64 io 240))))
+        (let ((_u i64 (call-leaf aos_a64_kstate_op ks 4 0 16)))
+          (if (!= (load-u64 io 224) 0)
+            (let ((_b i64 (call-leaf aos_a64_vio_ctl ks vio 10 0)))
+              (return (call-leaf aos_a64_v_done io -116))))
+          (return (call-leaf aos_a64_v_done io -116)))))
     (let ((_u i64 (call-leaf aos_a64_kstate_op ks 4 0 16)))
       (if (!= (load-u64 io 224) 0)
         (let ((_b i64 (call-leaf aos_a64_vio_ctl ks vio 10 0)))
           (return (call-leaf aos_a64_v_done io res))))
       (return (call-leaf aos_a64_v_done io res)))))
 
+;; Executes VirtIO-Blk v2 queue init (when ring.ready==0) or synchronous xfer via hardened leaves.
+(def aos_a64_vio_v2_hw_step ((mmio (slice u8 mut)) (dma (slice u8 mut)) (ring (slice u8 mut))) -> i64
+  (if (or (< (len mmio) 512) (< (len dma) 12288) (< (len ring) 24)) (return -1))
+  (if (= (load-u32 ring 0) 0)
+    (return (call-leaf aos_a64_vio_v2_queue_init mmio dma ring)))
+  (return (call-leaf aos_a64_vio_v2_xfer mmio dma ring)))
+
+;; Unified 3-slice VirtIO leaf dispatcher keyed by c length (0, 24, 32, 320) and io.arg[0].
+(def aos_a64_vio_leaf3 ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+  (let ((cl i64 (len c)))
+    (if (= cl 0) (return (call-leaf aos_a64_memzero_u64 a)))
+    (if (= cl 24) (return (call-leaf aos_a64_vio_v2_hw_step a b c)))
+    (if (= cl 32) (return (call-leaf aos_a64_vio_v2_io_buf a b c)))
+    (if (< cl 320) (return -116))
+    (let ((sub i64 (load-u64 c 80)))
+      (if (= sub 0) (return (call-leaf aos_a64_vio_sys_admit_pre a b c)))
+      (if (= sub 1)
+        (if (< (len b) 4096) (return -116) (return (call-leaf aos_a64_vio_sys_pre a b c))))
+      (if (= sub 2) (return (call-leaf aos_a64_vio_sys_post a b c)))
+      (return (call-leaf aos_a64_vio_finish_bounce a b (load-u64 c 96))))))
+
 ;; Top-level VirtIO-MMIO orchestrator entrypoint called by a64_vio_run in virtio_mmio_a64.c.
 (def aos_a64_vio_orch_step ((io (slice u8 mut)) (ks (slice u8 mut)) (vio (slice u8 mut))) -> i64
-  (if (or (< (len io) 256) (< (len ks) 208) (< (len vio) 4376)) (return 0))
+  (if (or (< (len io) 320) (< (len ks) 208) (< (len vio) 4376)) (return 0))
+  (if (!= (load-u64 io 256) 0)
+    (let ((xact i64 (call-leaf aos_a64_v_xfer_step io vio 0)))
+      (if (> xact 0) (return xact))))
   (let ((op i64 (load-u64 io 64)))
     (if (= op 1) (return (call-leaf aos_a64_v_probe_step io ks vio)))
     (if (= op 2) (return (call-leaf aos_a64_v_bind_step io ks vio)))

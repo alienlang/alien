@@ -6,7 +6,6 @@
 #include "capstone_ipc.h"
 
 typedef uint16_t u16;
-#define sys5(n, a, b, c, d, e) sys6((n), (a), (b), (c), (d), (e))
 
 extern i64 uapp2_mem_op(u8 *a, i64 al, const u8 *b, i64 bl, i64 op_arg);
 static inline void u_memset(void *d, u8 v, size_t n) { (void)uapp2_mem_op((u8 *)d, (i64)n, 0, 0, (i64)((u64)v << 8)); }
@@ -57,37 +56,11 @@ static inline i64 cap_sys_recv(int wait, u64 *out_rdx, u64 *out_page, u64 *out_s
     return ret;
 }
 
-/* V2.1 SYS_KEYSTORE_OP (27) opcodes, flags, outcomes & init->files attach IPC opcode. */
-#define KS_OP_COUNTER_READ      1u
-#define KS_OP_COUNTER_ADVANCE   2u
-#define KS_OP_CAP_MINT          3u
-#define KS_OP_CAP_REVOKE        4u
-#define KS_OP_AOSK_RECONCILE    5u
-#define KS_OP_AOSK_RESERVE      6u
-#define KS_OP_AOSK_SEAL_BLOCK   7u
-#define KS_OP_AOSK_UNSEAL_BLOCK 8u
-#define KS_OP_AOSK_STAGE_ROOT   9u
-#define KS_OP_AOSK_COMMIT       10u
-#define KS_OP_AOSK_ABORT        11u
-#define KS_OP_AOSK_GENESIS      12u
-#define KS_OP_AOSK_ATTACH_READ  13u
-
-#define KS_OP_MASK_R3 ((1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | \
-                       (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13))
-
-#define BOOT_OK               0u
-#define BOOT_ERR_CLEAN        1u
-#define BOOT_ERR_INDET        2u
-#define BOOT_COMMITTED_REPAIR 3u
-
-static inline i64 cap_sys_floor(u64 cap, u64 op, u64 *out_outcome) {
-    return cap_sys_rdx((i64)SYS_FLOOR_OP, cap, op, 0, 0, 0, 0, out_outcome);
-}
 static inline i64 cap_sys_keystore(u64 ks_cap, u64 op, u64 buf_va, u64 buf_len, u64 *out_outcome) {
     return cap_sys_rdx((i64)SYS_KEYSTORE_OP, ks_cap, op, 0, 0, buf_va, buf_len, out_outcome);
 }
 
-/* Freestanding Typed Alien-S Ring-3 service utility leaves (capstone_uapp_leaves.aln). */
+/* Freestanding Typed Alien-S Ring-3 service ABI locks (capstone_uapp/usvc/disp_leaves.aln + x64_el0_emit.aln). */
 _Static_assert(sizeof(struct cap_ipc_env) == 72 && sizeof(struct dom_ident_out) == 136 &&
                    offsetof(struct dom_ident_out, dep_count) == 32 && offsetof(struct dom_ident_out, deps) == 40 &&
                    sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8 &&
@@ -102,35 +75,5 @@ _Static_assert(sizeof(struct cap_ipc_env) == 72 && sizeof(struct dom_ident_out) 
                    DOM_PROBE == 9u && DOM_ALIEN_AI == 13u && DOM_DISPLAY == 14u &&
                    DOM_BLK_DRV == 40u && DOM_NIC_DRV == 46u,
                "Ring-3 ABI constants mismatch with capstone_uapp/usvc/disp_leaves.aln");
-typedef i64 (*uapp_step_fn)(u8 *st, i64 sl, u8 *io, i64 il, u8 *mem, i64 ml);
-extern i64 uapp2_rt_guard(u8 *io, i64 il, u8 *meta, i64 ml);
-
-/* Shared Ring-3 effect-handler trampoline driving MIR-verified Typed Alien-S service state machines
- * with fail-closed pointer/rx_mask validation in Typed Alien-S (capstone_uapp2_leaves.aln). */
-static inline i64 uapp_run_machine(uapp_step_fn step, u8 *st, i64 sl, u64 a0, u64 a1, u64 a2) {
-    u64 io[16] = {a0, a1, a2}, meta[4] = {(u64)(uintptr_t)st, sl > 0 ? (u64)sl : 0, 0, 0};
-    for (;;) {
-        meta[3] = 0;
-        if (!uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta)) return AOS_EFAULT;
-        i64 act = step(st, sl, (u8 *)io, sizeof io, io[11] ? (u8 *)(uintptr_t)io[11] : st, io[11] ? (i64)io[12] : 0);
-        if (act == 0) return (i64)io[0];
-        if (act == 1) {
-            io[6] = (u64)sys6((i64)io[0], io[1], io[2], io[3], io[4], io[5]);
-            meta[3] = 1; (void)uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta);
-        } else if (act == 2) io[6] = (u64)cap_sys_send(io[0], io[1], io[2], io[3], &io[7]);
-        else if (act == 3) {
-            io[6] = (u64)cap_sys_recv((int)io[0], &io[7], &io[8], &io[9], &io[10]);
-            meta[3] = 3; (void)uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta);
-        } else if (act == 4) io[6] = (u64)cap_sys_floor(io[0], io[1], &io[7]);
-        else if (act == 5) io[6] = (u64)cap_sys_keystore(io[0], io[1], io[2], io[3], &io[7]);
-        else if (act == 6) { for (int p = 0; p < 512; ++p) __asm__ volatile("pause"); (void)sys0(SYS_YIELD); }
-        else if (act == 7 || act == 8) {
-            meta[3] = (u64)act;
-            if (!uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta)) return AOS_EFAULT;
-            if (act == 7) u_memcpy((void *)(uintptr_t)io[0], (const void *)(uintptr_t)io[1], (size_t)io[2]);
-            else u_memset((void *)(uintptr_t)io[0], (u8)io[1], (size_t)io[2]);
-        } else if (act != 9) return AOS_EINVAL;
-    }
-}
 
 #endif

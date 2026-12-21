@@ -225,46 +225,47 @@
 
 ;; Freestanding Ring-3 Typed Alien-S kv-svc and mover-worker unified step drivers.
 (def xa-boot-user-extra-c-src ()
-  '(;; Unified kv-svc Ring-3 state machine (req[320], out[48]={act,arg,saved,phase,role,_}).
-    ;; act: 0=call(arg,0,0,0), 1=write_hello, 2=user_key(arg), 3=call(arg,0,&req,0), 4=exit(arg).
+  '(;; Unified kv-svc Ring-3 state machine (req[320], out[64]={act,a0,a1,a2,role,req_ptr,phase,saved}).
+    ;; act: 0=call(a0,0,a1,a2), 1=write_hello, 2=user_key(a0), 4=exit(a0).
     (def uex_kv_step ((req (slice u8 mut)) (out (slice u8 mut)) (prev_rc i64)) -> i64
-      (if (or (< (len req) 320) (< (len out) 48)) (return -1))
-      (let* ((ph i64 (load-u64 out 24))
-             (role i64 (load-u64 out 32)))
+      (if (or (< (len req) 320) (< (len out) 64)) (return -1))
+      (let* ((ph i64 (load-u64 out 48))
+             (role i64 (load-u64 out 32))
+             (rptr i64 (load-u64 out 40)))
         (if (= ph 0)
           (progn
             (if (= role 14)
               (progn
-                (put-u64! out 24 10) (put-u64! out 16 0)
-                (put-u64! out 0 0) (put-u64! out 8 10) (return 0)))
+                (put-u64! out 48 10) (put-u64! out 56 0)
+                (put-u64! out 0 0) (put-u64! out 8 10) (put-u64! out 16 0) (put-u64! out 24 0) (return 0)))
             (if (= (call-leaf uex_kv_req_zero req) 0)
               (progn (put-u64! out 0 4) (put-u64! out 8 9) (return 0)))
-            (put-u64! out 24 1) (put-u64! out 0 1) (return 0)))
+            (put-u64! out 48 1) (put-u64! out 0 1) (return 0)))
         (if (= ph 1)
           (if (!= prev_rc 14)
             (progn (put-u64! out 0 4) (put-u64! out 8 1) (return 0))
-            (progn (put-u64! out 24 2) (put-u64! out 0 0) (put-u64! out 8 3) (return 0))))
+            (progn (put-u64! out 48 2) (put-u64! out 0 0) (put-u64! out 8 3) (put-u64! out 16 0) (put-u64! out 24 0) (return 0))))
         (if (= ph 2)
           (progn
             (if (< prev_rc 0)
               (progn (put-u64! out 0 4) (put-u64! out 8 2) (return 0)))
-            (put-u64! out 16 prev_rc)
+            (put-u64! out 56 prev_rc)
             (if (= prev_rc 9)
-              (progn (put-u64! out 24 4) (put-u64! out 0 3) (put-u64! out 8 9) (return 0)))
+              (progn (put-u64! out 48 4) (put-u64! out 0 0) (put-u64! out 8 9) (put-u64! out 16 rptr) (put-u64! out 24 0) (return 0)))
             (let* ((klen i64 (load-u64 req 0)))
               (if (u> klen 32)
-                (progn (put-u64! req 24 -22) (put-u64! out 0 0) (put-u64! out 8 3) (return 0)))
-              (put-u64! out 24 3) (put-u64! out 0 2) (put-u64! out 8 klen) (return 0))))
+                (progn (put-u64! req 24 -22) (put-u64! out 0 0) (put-u64! out 8 3) (put-u64! out 16 0) (put-u64! out 24 0) (return 0)))
+              (put-u64! out 48 3) (put-u64! out 0 2) (put-u64! out 8 klen) (return 0))))
         (if (= ph 3)
           (if (= prev_rc 0)
-            (progn (put-u64! req 24 -22) (put-u64! out 24 2) (put-u64! out 0 0) (put-u64! out 8 3) (return 0))
-            (progn (put-u64! out 24 4) (put-u64! out 0 3) (put-u64! out 8 (load-u64 out 16)) (return 0))))
+            (progn (put-u64! req 24 -22) (put-u64! out 48 2) (put-u64! out 0 0) (put-u64! out 8 3) (put-u64! out 16 0) (put-u64! out 24 0) (return 0))
+            (progn (put-u64! out 48 4) (put-u64! out 0 0) (put-u64! out 8 (load-u64 out 56)) (put-u64! out 16 rptr) (put-u64! out 24 0) (return 0))))
         (if (= ph 4)
-          (progn (put-u64! req 24 prev_rc) (put-u64! out 24 2) (put-u64! out 0 0) (put-u64! out 8 3) (return 0)))
-        (let* ((i i64 (+ (load-u64 out 16) 1)))
+          (progn (put-u64! req 24 prev_rc) (put-u64! out 48 2) (put-u64! out 0 0) (put-u64! out 8 3) (put-u64! out 16 0) (put-u64! out 24 0) (return 0)))
+        (let* ((i i64 (+ (load-u64 out 56) 1)))
           (if (> i 264)
             (progn (put-u64! out 0 4) (put-u64! out 8 10) (return 0)))
-          (put-u64! out 16 i) (put-u64! out 0 0) (put-u64! out 8 10) (return 0))))
+          (put-u64! out 56 i) (put-u64! out 0 0) (put-u64! out 8 10) (put-u64! out 16 0) (put-u64! out 24 0) (return 0))))
 
     ;; Unified mover-worker Ring-3 state machine for SEGMENT_*, DEMO_*, and BENCH_* roles.
     ;; out[80]: {act(0=syscall 1=pattern 2=word 3=exit 4=load_segs 5=read_segs), a0..a4, saved0, saved1, step, token}.

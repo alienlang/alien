@@ -191,3 +191,22 @@ int a64_mmu_init_dom_tables(uint32_t slot, uint64_t *out_l0_pa, uint64_t **out_l
   *out_l3_pt = g_dom_pt[slot][3];
   return 0;
 }
+
+void a64_mmu_clear_dom_tables(uint32_t slot, int do_tlbi) {
+  (void)a64_mmu_init_dom_tables(slot, NULL, NULL);
+  if (do_tlbi != 0) {
+    a64_tlbi_asid(slot);
+  }
+}
+
+void a64_el1_yield(void) {
+#ifndef A64_HOST_TEST
+  __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+void a64_el1_sev(void) {
+#ifndef A64_HOST_TEST
+  __asm__ volatile("sev" ::: "memory");
+#endif
+}

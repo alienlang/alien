@@ -35,22 +35,25 @@
        (let* ((st i64 (load-u64 procs (+ (* pid 480) 440))))
          (return (if (or (= st 1) (= st 2)) 1 0))))
 
-    ;; Emit a LOAD action (act=1) with next_ph and spec = pid | (rights << 8) | (role << 16).
-    ;; Computes ELF image index (act[5]) and sets act[6]=1 if proc[pid] is alive or generation saturated.
+    ;; Helper: emit unified UD_ACT_BUF (act=1) with pack = i1 | (i2<<8) | (i3<<16) | (op<<24).
+    '(def ud5_emit_buf ((ctx (slice u8 mut)) (next_ph i64) (pack i64)) -> i64
+       (put-u64! ctx 1152 next_ph)
+       (put-u64! ctx 176 (bit-and pack 255))
+       (put-u64! ctx 184 (bit-and (shr pack 8) 255))
+       (put-u64! ctx 192 (bit-and (shr pack 16) 255))
+       (put-u64! ctx 200 (shr pack 24))
+       (return 1))
+
+    ;; Start the multi-step ELF loader sub-FSM (phases 600..608) with next_ph and spec = pid|(rights<<8)|(role<<16).
     '(def ud5_act_load ((procs (slice u8)) (ctx (slice u8 mut)) (next_ph i64) (spec i64)) -> i64
        (let* ((pid i64 (bit-and spec 255))
-              (rights i64 (bit-and (shr spec 8) 255))
-              (role i64 (shr spec 16))
               (gen i64 (load-u64 procs (+ (* pid 480) 400)))
-              (im i64 (if (= pid 0) 0 (if (< pid 3) 1 2)))
-              (bad i64 (if (or (!= (call-leaf ud5_alive procs pid) 0) (= gen -1)) 1 0)))
-         (put-u64! ctx 1152 next_ph)
-         (put-u64! ctx 176 pid)
-         (put-u64! ctx 184 rights)
-         (put-u64! ctx 192 role)
-         (put-u64! ctx 200 im)
-         (put-u64! ctx 208 bad)
-         (return 1)))
+              (im i64 (if (= pid 0) 0 (if (< pid 3) 1 2))))
+         (if (or (!= (call-leaf ud5_alive procs pid) 0) (= gen -1))
+           (progn (put-u64! ctx 1152 next_ph) (put-u64! ctx 168 0) (return -1)))
+         (put-u64! ctx 1200 spec)
+         (put-u64! ctx 1208 next_ph)
+         (return (call-leaf ud5_emit_buf ctx 600 (bit-or im 17829888)))))
 
     ;; Emit a DROP/RELEASE action (act=3): marks alive proc[pid] EXITED and requests release_pages.
     '(def ud5_act_drop ((procs (slice u8 mut)) (ctx (slice u8 mut)) (next_ph i64) (pid i64)) -> i64
@@ -95,22 +98,22 @@
        (put-u64! ctx 1152 500)
        (return -1))
 
-    ;; Emit a PT/TBL op action (act=4), packing the 56B ud_aln_{pt,tbl}_op args into ctx.req (offset 512).
-    ;; sub: 1=alloc_page(pid=1), 2=service_clean(pid=0), 3=verify_rx_guards(pid=3), 4=verify_move_bounds(tbl).
+    ;; Emit a PT/TBL op via UD_ACT_BUF (act=1), packing the 56B ud_aln_{pt,tbl}_op args into ctx.req (offset 512).
+    ;; sub: 1=alloc_page(pid=1)+zero, 2=service_clean(pid=0), 3=verify_rx_guards(pid=3), 4=verify_move_bounds(tbl).
     '(def ud5_act_pt ((ctx (slice u8 mut)) (next_ph i64) (pid i64) (sub i64)) -> i64
        (let* ((pva i64 (load-u64 ctx 1264))
-              (wnx i64 (bit-or 2 (shl 1 63))))
-         (put-u64! ctx 1152 next_ph)
-         (put-u64! ctx 176 pid)
-         (put-u64! ctx 184 sub)
+              (wnx i64 (bit-or 2 (shl 1 63)))
+              (b1 i64 (if (= sub 4) 11 (+ 7 pid)))
+              (op i64 (if (= sub 4) 11 10))
+              (nph i64 (if (= sub 1) 610 next_ph)))
+         (if (= sub 1) (put-u64! ctx 1208 next_ph))
          (put-u64! ctx 512 (if (= sub 1) 1073807360 (if (>= sub 3) pva 0)))
          (put-u64! ctx 520 (if (= sub 1) wnx (if (= sub 3) 4 0)))
          (put-u64! ctx 528 (if (= sub 1) pva 0))
          (put-u64! ctx 536 (if (= sub 1) 2 0))
          (put-u64! ctx 544 0)
          (put-u64! ctx 552 (if (= sub 4) 1 sub))
-         (put-u64! ctx 560 (if (= sub 4) 11 10))
-         (return 4)))))
+         (return (call-leaf ud5_emit_buf ctx nph (bit-or b1 (bit-or 1182976 (shl op 24)))))))))
 
 ;; User-domain command init, KV service, and kv-bounds state-machine phases (1..29, 60..61).
 (def xa-boot-ud5-b-src ()
@@ -147,8 +150,8 @@
                  (progn (put-u64! ctx 1272 1) (return (call-leaf ud5_act_load procs ctx 10 9472)))))
              (if (= idc 3) (return (call-leaf ud5_finish_cmd ctx (if (= (load-u64 procs 440) 2) 1 0))))
              (if (= idc 4) (return (call-leaf ud5_finish_cmd ctx (load-u64 ctx 1216))))
-             (if (= idc 5) (progn (put-u64! ctx 1152 40) (put-u64! ctx 176 0) (return 6)))
-             (if (= idc 6) (progn (put-u64! ctx 1152 45) (put-u64! ctx 176 1) (return 6)))
+             (if (= idc 5) (return (call-leaf ud5_emit_buf ctx 40 235933954)))
+             (if (= idc 6) (return (call-leaf ud5_emit_buf ctx 45 252711168)))
              (if (= idc 7)
                (if (!= (load-u64 procs 440) 2)
                  (return (call-leaf ud5_finish_cmd ctx 0))
@@ -247,7 +250,7 @@
         '(if (= ph 41)
            (if (= rc 0)
              (return (call-leaf ud5_finish_cmd ctx 0))
-             (progn (put-u64! ctx 1152 42) (return 7))))
+             (return (call-leaf ud5_emit_buf ctx 42 152243722))))
         '(if (= ph 42)
            (progn
              (put-u64! ctx 1192 (if (> rc 0) 1 0))
@@ -371,6 +374,11 @@
         '(if (= ph 87)
            (let* ((fok i64 (load-u64 ctx 1176))
                   (uok i64 (load-u64 ctx 1184)))
+             (put-u64! ctx (+ 224 64) 0)
+             (put-u64! ctx (+ 224 72) 0)
+             (put-u64! ctx (+ 224 80) 0)
+             (put-u64! ctx (+ 224 88) 0)
+             (put-u64! ctx (+ 224 96) 0)
              (put-u64! ctx (+ 224 120) (load-u64 ctx 1224))
              (put-u64! ctx (+ 224 208) (load-u64 ctx 1232))
              (put-u64! ctx (+ 224 216) (load-u64 ctx 1248))
@@ -379,8 +387,9 @@
              (put-u64! ctx (+ 224 264) fok)
              (put-u64! ctx (+ 224 272) uok)
              (put-u64! ctx (+ 224 280) (if (and (!= fok 0) (!= uok 0)) 1 0))
-             (put-u64! ctx 1152 90)
+             (put-u64! ctx 1152 871)
              (return 9)))
+        '(if (= ph 871) (return (call-leaf ud5_emit_buf ctx 90 85136398)))
         '(if (= ph 88) (return (call-leaf ud5_act_drop procs ctx 89 2)))
         (list 'if '(= ph 89) (xa-s-ud-msg 'ctx "error: invalid ELF arch state\n"))
         '(if (= ph 90) (progn (put-u64! ctx 168 (if (> rc 0) rc 0)) (put-u64! ctx 176 1) (return 0)))
@@ -453,6 +462,40 @@
            (if (< (len b2) 40) (return -1)
              (return (call-leaf ud_aln_proc_op b1 b2
                        (bit-or 3 (shl (load-u64 b2 32) 8))))))
+         (if (= op 13)
+           (if (< (len b2) 176) (return -1)
+             (let* ((idx i64 (load-u64 b2 168)))
+               (if (and (>= idx 0) (< idx 64) (>= (len b1) 262144))
+                 (let* ((off i64 (* idx 4096)) (end i64 (+ off 4096)))
+                   (while (< off end) (put-u64! b1 off 0) (set! off (+ off 8)))))
+               (return 0))))
+         (if (or (= op 14) (= op 15))
+           (if (< (len b3) 1) (return -1)
+             (progn (put! b3 0 (if (= op 15) 1 0)) (return (call-leaf ud_aln_elf_neg_test b1 b2 b3)))))
+         (if (or (= op 16) (= op 17))
+           (if (or (< (len b1) 64) (< (len b2) 1208) (< (len b3) 1024)) (return -1)
+             (let* ((spec i64 (load-u64 b2 1200))
+                    (pid i64 (bit-and spec 255))
+                    (rights i64 (bit-and (shr spec 8) 255))
+                    (role i64 (shr spec 16))
+                    (im i64 (if (= pid 0) 0 (if (< pid 3) 1 2))))
+               (if (u>= pid 4) (return -1))
+               (if (= op 16)
+                 (progn
+                   (put-u64! b3 960 (load-u64 b1 0))
+                   (put-u64! b3 968 (+ pid 1))
+                   (put-u64! b3 976 0)
+                   (put-u64! b3 984 0)
+                   (put-u64! b3 992 (+ (load-u64 b1 8) (* pid 16384)))
+                   (put-u64! b3 1000 (load-u64 b1 16))
+                   (put-u64! b3 1008 (load-u64 b1 24)))
+                 (progn
+                   (put-u64! b3 0 (+ (load-u64 b1 32) (* (+ pid 1) 8192)))
+                   (put-u64! b3 8 rights)
+                   (put-u64! b3 16 role)
+                   (put-u64! b3 24 (load-u64 b1 (+ 40 (* im 8))))
+                   (put-u64! b3 32 pid)))
+               (return 0))))
          (return -1)))
 
     ;; Combined Ring-3 syscall perform + state-save helper (meta = pid | (op << 8) | (phase << 16) | (bad_ret << 24)):
@@ -477,8 +520,11 @@
            (let* ((i i64 0))
              (while (< i 128) (put-u64! procs (+ (+ pbase 16) i) (load-u64 regs i)) (set! i (+ i 8)))
              (return (if (= ph 0) 10 1))))
-         (return 0)))
+         (return 0)))))
 
+;; Flag-tracking, command init/dispatch, and multi-step ELF loader/page-zero sub-FSM leaves.
+(def xa-boot-ud5-f-src ()
+  (list
     ;; Classify elf-* command and optional rogue argument into ctx; returns 1 if handled, 0 if unknown.
     '(def ud5_cmd_init ((cmd (slice u8)) (args (slice u8)) (ctx (slice u8 mut))) -> i64
        (if (< (len ctx) 1280) (return 0))
@@ -500,21 +546,72 @@
          (let* ((ph i64 (load-u64 ctx 1152))
                 (act i64 (if (= ph 500)
                            (call-leaf ud5_sched_step procs ctx)
-                           (if (or (< ph 30) (= ph 60) (= ph 61))
-                             (call-leaf ud5_step_entry procs owners ctx)
-                             (if (or (< ph 70) (and (>= ph 420) (<= ph 425)))
-                               (call-leaf ud5_step_mid procs owners ctx)
-                               (call-leaf ud5_step_hi procs owners ctx))))))
+                           (if (and (>= ph 600) (<= ph 620))
+                             (call-leaf ud5_load_step ctx)
+                             (if (or (< ph 30) (= ph 60) (= ph 61))
+                               (call-leaf ud5_step_entry procs owners ctx)
+                               (if (or (< ph 70) (and (>= ph 420) (<= ph 425)))
+                                 (call-leaf ud5_step_mid procs owners ctx)
+                                 (call-leaf ud5_step_hi procs owners ctx)))))))
            (if (>= act 0) (return act))))
-       (return 0))))
+       (return 0))
+
+    ;; Record Ring-0 entry flag leaks (is_leak!=0) or Ring-3 AC/DF dirty traps (is_leak==0) in ctx.
+    '(def ud5_note_flags ((ctx (slice u8 mut)) (saved_rflags i64) (is_leak i64)) -> i64
+       (if (< (len ctx) 1280) (return -1))
+       (if (!= is_leak 0)
+         (put-u64! ctx 1248 (+ (load-u64 ctx 1248) 1))
+         (let* ((bits i64 (bit-and saved_rflags 263168)))
+           (if (!= bits 0)
+             (progn
+               (put-u64! ctx 1232 (+ (load-u64 ctx 1232) 1))
+               (put-u64! ctx 1240 (bit-or (load-u64 ctx 1240) bits))))))
+       (return 0))
+
+    ;; Multi-step ELF loader & page-zero sub-FSM (phases 600..611).
+    '(def ud5_load_step ((ctx (slice u8 mut))) -> i64
+       (let* ((ph i64 (load-u64 ctx 1152))
+              (rc i64 (load-u64 ctx 168))
+              (spec i64 (load-u64 ctx 1200))
+              (nph i64 (load-u64 ctx 1208))
+              (pid i64 (bit-and spec 255))
+              (im i64 (if (= pid 0) 0 (if (< pid 3) 1 2))))
+         (if (= ph 600)
+           (if (!= rc 0)
+             (progn (put-u64! ctx 1152 nph) (put-u64! ctx 168 0) (return -1))
+             (return (call-leaf ud5_emit_buf ctx 601 269489685))))
+         (if (= ph 601) (return (call-leaf ud5_emit_buf ctx 602 (bit-or (+ 3 pid) 34606336))))
+         (if (= ph 602)
+           (if (< rc 0)
+             (progn (put-u64! ctx 1152 606) (put-u64! ctx 176 pid) (put-u64! ctx 184 1) (return 3))
+             (return (call-leaf ud5_emit_buf ctx 603 (bit-or 51380236 (shl im 8))))))
+         (if (= ph 603)
+           (if (!= rc 0)
+             (progn (put-u64! ctx 1152 606) (put-u64! ctx 176 pid) (put-u64! ctx 184 1) (return 3))
+             (return (call-leaf ud5_emit_buf ctx 604 (bit-or (+ 7 pid) 118492672)))))
+         (if (= ph 604)
+           (if (< rc 0)
+             (progn (put-u64! ctx 1152 606) (put-u64! ctx 176 pid) (put-u64! ctx 184 1) (return 3))
+             (progn (put-u64! ctx 1152 605) (put-u64! ctx 176 rc) (return 4))))
+         (if (= ph 605) (return (call-leaf ud5_emit_buf ctx 607 286266901)))
+         (if (= ph 606) (progn (put-u64! ctx 1152 nph) (put-u64! ctx 168 0) (return -1)))
+         (if (= ph 607) (return (call-leaf ud5_emit_buf ctx 608 202379279)))
+         (if (= ph 608) (progn (put-u64! ctx 1152 nph) (put-u64! ctx 168 1) (return -1)))
+         (if (= ph 610)
+           (if (and (>= rc 0) (< rc 64))
+             (progn (put-u64! ctx 1200 rc) (return (call-leaf ud5_emit_buf ctx 611 219158028)))
+             (progn (put-u64! ctx 1152 nph) (return -1))))
+         (if (= ph 611) (progn (put-u64! ctx 168 spec) (put-u64! ctx 1152 nph) (return -1)))
+         (return 0)))))
 
 ;; Combined extra5 leaf source list.
 (def xa-boot-extra5-src ()
   (append (xa-boot-ud5-a-src)
           (append (xa-boot-ud5-b-src)
                   (append (xa-boot-ud5-c-src)
-                          (append (xa-boot-ud5-d-src) (xa-boot-ud5-e-src))))))
+                          (append (xa-boot-ud5-d-src)
+                                  (append (xa-boot-ud5-e-src) (xa-boot-ud5-f-src)))))))
 
 ;; Public exported ABI symbols contributed by boot_extra_leaves_5.aln.
 (def xa-boot-extra5-exports ()
-  '("ud5_buf_op" "ud5_fs_copy" "ud5_syscall_step" "ud5_cmd_init" "ud5_cmd_step"))
+  '("ud5_buf_op" "ud5_note_flags" "ud5_fs_copy" "ud5_syscall_step" "ud5_cmd_init" "ud5_cmd_step"))
