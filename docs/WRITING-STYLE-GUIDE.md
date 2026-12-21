@@ -46,7 +46,7 @@ Every documentation agent must follow these rules and **update this guide whenev
   - **Extreme scale gaps:** When one baseline is orders of magnitude slower than the rest, describe it verbally rather than distorting a linear chart.
   - **Macro caching:** Keep a crisp 1-line note explaining that compile times are measured post-expansion (cached by content hash so benchmarks never reward bloated hand-unrolled code) and that comparison baselines do not define custom macros.
   - **Disclose trailing rows honestly (Active WIP vs. proven ceilings):** Never hide benchmark rows where Alien currently trails a baseline, and never frame active in-progress gaps as permanent "Honest tradeoffs" or ceilings. Tag any trailing row that a workstream is still actively closing as **`Active WIP (optimization in progress)`**, reserving permanent tradeoff or ceiling phrasing strictly for disassembly- or counter-proven language-design or hardware/OS ceilings (for example, whole-file mmap without WAL, or hardware AES-NI vs. pure bitsliced crypto).
-  - **Freshness:** Re-run the owning benchmark suite in a quiet window and update `bench/**/results*.json`, SVGs, `README.md`, and `docs/benchmarks.md` whenever performance wins land (`AGENTS.md` Rule 13).
+  - **Freshness:** Re-run the owning benchmark suite in a quiet window and update `bench/**/results*.json`, SVGs, `README.md`, and `docs/benchmarks.md` whenever performance wins land ([`docs/agents/perf.md`](agents/perf.md#6-rigorous-benchmark-fairness--mandatory-same-commit-refresh)).
 
 ## 3. Formatting, Scannability & Mobile-First Markdown
 
@@ -90,7 +90,7 @@ Every documentation agent must follow these rules and **update this guide whenev
 Every pillar section in `README.md` follows the exact same order with **zero repeated speed bullet blocks**:
 
 1. **Full Light/Dark horizontal banner (`width="440"`) + Section Heading (`## N. ...`).**
-2. **Intro paragraph:** 1–2 crisp sentences explaining what the pillar is and its mission.
+2. **Intro paragraph:** 1-2 crisp sentences explaining what the pillar is and its mission.
 3. **Single concise bullet group:** What it does paired with its headline big-picture numbers (broken onto clean sub-bullets; no second speed list later in the section).
    - In **§6 AlienDB**, place **Built for anything from mobile apps to web-scale services** as the final bullet right above the charts.
 4. **Visual showcase immediately following the bullets:**
@@ -128,7 +128,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
   - Every interactive project or live Wasm/UI demo (**AlienTouch/AlienPic**, **AlienGames**, **AlienOS Desktop**, **AlienBrowser**, or any new live UI/Wasm showcase) MUST maintain a real live-captured GIF under `docs/assets/`, built by a reproducible pure-Alien generator (`render_showcase_gif.aln` using `lib/gif_encode` + `lib/png`) with a fail-closed `--check` gate verifying GIF89a magic, dimensions, frame count, and size cap.
   - Standard single-panel capture spec: **`640x400`** (or clean `640x360`-`800x500` UI aspect ratio), infinite loop, **`<= 1.5 MiB`** (`1,572,864 B` default cap), visually inspected via extracted keyframes for crisp text, real interactive state transitions, and zero UI overlap or clipping.
   - Embed every showcase GIF in BOTH `README.md` (linked from its `<!-- README-ICON-TABLE -->` row AND embedded in its pillar section with a 1-line italicized caption) AND the owning Pillar User Guide (`docs/*-GUIDE.md` / `docs/TOUCH.md`).
-- **Stacked GIF line break:** Keep a visible horizontal line break (`--gap 28`) between stacked iOS and Android captures in `docs/assets/touch-iteration-combined.gif`.
+- **Stacked GIF line break:** Keep a visible horizontal line break (`--gap 16` default) between stacked iOS and Android captures in `docs/assets/touch-iteration-combined.gif`.
 
 ## 6. Hygiene, Verification & Living Maintenance
 
@@ -153,9 +153,9 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 ## `README.md` Single-Owner & Anti-Bloat Policy
 
-- **Single owner:** Route all `README.md` content edits and new sections through the documentation owner (`alien docs`) so `README.md` maintains one cohesive voice and tight visual budget (excluding mechanical `update-bench-docs` `<!-- BENCH:* -->` marker refreshes).
+- **Single owner:** Route all `README.md` content edits and new sections through the documentation maintainer so `README.md` maintains one cohesive voice and tight visual budget (excluding mechanical `update-bench-docs` `<!-- BENCH:* -->` marker refreshes).
 - **1-bullet cap per new addition:** Every new benchmark suite, language comparison, or feature highlight earns at most **1 concise bullet** in `README.md`, linking to `docs/benchmarks.md`, `bench/<suite>/README.md`, or the owning pillar guide for full details.
 - **Summarize by range and link out to details (no micro-benchmark walls):** Keep `README.md` benchmark sections scannable using concise high-level ranges (for example, `1.9x-4.0x faster prefill than llama.cpp` or `1.1x-4.3x faster Llama-3 on A100 than PyTorch`) and link to `docs/benchmarks.md`, `bench/<suite>/`, or the owning pillar guide for per-workload rows, thread sweeps, and hardware counters. Do not list long chains of individual micro-benchmark sub-bullets under a single `README.md` heading.
 - **Actively trim as you add:** Whenever adding a new highlight to `README.md`, condense older verbose bullets so overall length stays tight and scannable.
 
-- **No internal shorthand or jargon in public docs or charts:** Keep internal acronyms such as `soc` (`sweep-or-ceiling`) or `P0-SOC` out of public Markdown docs, changelogs, and SVG labels; use plain English (for example, `sweep-or-ceiling policy` or `Active WIP (optimization in progress)`). Hardware silicon `SoC` (System-on-Chip) is fine where applicable.
+- **No internal shorthand or jargon in public docs or charts:** Keep internal shorthand and sprint/campaign abbreviations (such as sweep-or-ceiling shorthand or internal milestone codes) out of public Markdown docs, changelogs, and SVG labels; write plain English (for example, `sweep-or-ceiling policy` or `Active WIP (optimization in progress)`). Hardware silicon `SoC` (System-on-Chip) is fine where applicable.
