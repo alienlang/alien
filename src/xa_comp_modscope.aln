@@ -1019,7 +1019,8 @@
     (t (xa-obj-fs-x64-has-chk64-p (cdr ps)))))
 
 ;; Scan AIR-L instructions `i..n-1` of a freestanding pure-scalar helper; returns `(cons ok callees)`.
-(def- xa-obj-fs-air-insts-callees (insts i n fn-lbl-map acc)
+;; Each callee entry is `(list clbl nil arg-fix-mask)`.
+(def- xa-obj-fs-air-insts-callees (insts i n fn-lbl-map vt fset acc)
   (if (fx>= i n)
     (cons t acc)
     (let* ((ins (vec-ref insts i))
@@ -1029,24 +1030,26 @@
       (cond
         ((or (equal op "call") (equal op "call.u"))
          (let* ((cnm (xa-air-v-callee-name args))
-                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil)))
+                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil))
+                (cfm (if (stringp clbl) (xa-obj-fs-call-args-mask (cdr args) vt fset 0 0) 0)))
            (if (stringp clbl)
-             (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map (cons (cons clbl nil) acc))
+             (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map vt fset (xa-cl3 clbl nil cfm acc))
              (cons nil nil))))
         ((not (xa-be-x64-leaf-air-op-ok-p op)) (cons nil nil))
         ((and (equal op "h.const")
               (let ((a0 (if (pairp args) (car args) nil)))
                 (not (and (pairp a0) (or (eq (car a0) 'imm-i) (eq (car a0) 'imm-nil) (eq (car a0) 'imm-t))))))
          (cons nil nil))
-        (t (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map acc))))))
+        (t (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map vt fset acc))))))
 
-;; Scan AIR-L blocks `b..nb-1` of a freestanding pure-scalar helper; propagates `req-fix` along tailcall edges.
-(def- xa-obj-fs-air-blks-callees (blks b nb fn-lbl-map vt req-fix acc)
+;; Scan AIR-L blocks `b..nb-1` of a freestanding pure-scalar helper; propagates `req-fix` and proven-fixnum param masks,
+;; admitting provably-dead entry `(trap (sym i64) param)` guard blocks in O(V+E) while rejecting all other traps fail-closed.
+(def- xa-obj-fs-air-blks-callees (blks b nb fn-lbl-map vt fset req-fix edge-m acc)
   (if (fx>= b nb)
     (cons t acc)
     (let* ((blk (vec-ref blks b))
            (insts (xa-air-blk-insts blk))
-           (ir (xa-obj-fs-air-insts-callees insts 0 (vec-len insts) fn-lbl-map acc))
+           (ir (xa-obj-fs-air-insts-callees insts 0 (vec-len insts) fn-lbl-map vt fset acc))
            (tm (xa-air-blk-term blk))
            (top0 (if (null tm) "" (xa-air-term-op tm)))
            (top (if (stringp top0) top0 (str top0)))
@@ -1054,38 +1057,45 @@
       (cond
         ((null (car ir)) (cons nil nil))
         ((and (equal top "ret") (pairp targs) (null (cdr targs)))
-         (let* ((rv (car targs))
-                (rv-ok (or (null req-fix)
-                           (and (eq (xa-air-v-op-tag rv) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 rv)))
-                           (and (eq (xa-air-v-op-tag rv) 'var)
-                                (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 rv) vt) "fix")))))
-           (if rv-ok (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)) (cons nil nil))))
+         (let ((rv-ok (or (null req-fix) (xa-obj-fs-op-fix-p (car targs) vt fset))))
+           (if rv-ok (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix edge-m (cdr ir)) (cons nil nil))))
         ((or (equal top "jump") (equal top "br"))
-         (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)))
+         (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix edge-m (cdr ir)))
+        ((equal top "trap")
+         (let ((td (xa-obj-fs-trap-blk-dead-p blk blks nb targs vt fset edge-m)))
+           (if (car td)
+             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix (cdr td) (cdr ir))
+             (cons nil nil))))
         ((or (equal top "tailcall") (equal top "tailcall.u"))
          (let* ((cnm (xa-air-v-callee-name targs))
-                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil)))
+                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil))
+                (cfm (if (stringp clbl) (xa-obj-fs-call-args-mask (cdr targs) vt fset 0 0) 0)))
            (if (stringp clbl)
-             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cons (cons clbl req-fix) (cdr ir)))
+             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix edge-m (xa-cl3 clbl req-fix cfm (cdr ir)))
              (cons nil nil))))
         (t (cons nil nil))))))
 
-;; Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl . req-fix)` pairs.
+;; Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl req-fix fix-mask)` triples,
+;; and `vis` maps `lbl -> (req-fix . intersected-fix-mask)`.
 (def- xa-obj-fs-air-closure (todo idx fn-lbl-map vis)
   (if (null todo)
     vis
-    (let* ((item (car todo)) (lbl (car item)) (rfx (cdr item)) (prev (get vis lbl)))
-      (if (or (eq prev 'fix) (and (not (null prev)) (null rfx)))
+    (let* ((item (car todo)) (lbl (nth 0 item)) (rfx (nth 1 item)) (fm (nth 2 item))
+           (prev (get vis lbl))
+           (nrfx (if (null prev) rfx (or (car prev) rfx)))
+           (nfm (if (null prev) fm (fxand (cdr prev) fm))))
+      (if (and (not (null prev)) (eq nrfx (car prev)) (fx= nfm (cdr prev)))
         (xa-obj-fs-air-closure (cdr todo) idx fn-lbl-map vis)
         (let ((hit (get idx lbl)))
           (if (or (null hit) (not (fx= (xa-list-len (xa-air-fn-rets (car hit))) 1)))
             nil
             (let* ((fn (car hit)) (blks (xa-air-fn-blocks fn))
-                   (r (xa-obj-fs-air-blks-callees blks 0 (vec-len blks) fn-lbl-map (xa-air-fn-valtbl fn) rfx nil)))
+                   (fset (xa-obj-fs-fn-fix-vset (xa-air-fn-params fn) nfm 0 (map)))
+                   (r (xa-obj-fs-air-blks-callees blks 0 (vec-len blks) fn-lbl-map (xa-air-fn-valtbl fn) fset nrfx nil nil)))
               (if (null (car r))
                 nil
                 (xa-obj-fs-air-closure (xa-append-fast (cdr r) (cdr todo)) idx fn-lbl-map
-                  (put vis lbl (if rfx 'fix t)))))))))))
+                  (put vis lbl (cons nrfx nfm)))))))))))
 
 (def- xa-obj-fs-call-sig-ok-p (params ret-ty)
   (and (xa-be-x64-leaf-sig-ok-td-p params ret-ty nil 0 0) (not (xa-be-leaf-has-f64-p params))
@@ -1125,7 +1135,7 @@
       ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 16) (fx= op 23)
            (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 29) (fx= op 30) (fx= op 31) (fx= op 32) (fx= op 33)
            (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38) (fx= op 56) (fx= op 57) (fx= op 58) (fx= op 61)
-           (fx= op 62) (fx= op 63) (fx= op 64) (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137)
+           (fx= op 62) (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137)
            (fx= op 138) (fx= op 139) (fx= op 141) (fx= op 143) (fx= op 148) (fx= op 163) (fx= op 183) (fx= op 189)
            (fx= op 207) (fx= op 261) (fx= op 266) (and (fx>= op 279) (fx<= op 288)))
        (nth 1 ins))
@@ -1141,7 +1151,8 @@
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
         ((and (not sub-seen) (fx= op 20) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
-         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
+         (let ((so1 (if (or (fx= push-off -8) (not (equal (nth 1 ins) 7))) (cons push-off s-offs) s-offs)))
+           (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m so1 (fx- push-off 8) nil (fx+ foff 8))))
         ((and (not sub-seen) (fx= op 18) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 1 ins) push-off)
            (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
@@ -1167,52 +1178,20 @@
           (xa-obj-fs-x64-collect-restores (cdr rev-prev) (if (has m r) m (put m r (nth 3 ins)))))
         m))))
 
-(def- xa-obj-fs-slots-match-p (ks slot-m rest-m)
-  (cond
-    ((null ks) t)
-    ((equal (get rest-m (car ks)) (get slot-m (car ks))) (xa-obj-fs-slots-match-p (cdr ks) slot-m rest-m))
-    (t nil)))
-
-;; Check overlap of an 8-byte slot `[off, off+8)` against accumulated saved slot offsets `offs`.
-(def- xa-obj-fs-off-hits-slot-p (off offs)
-  (cond
-    ((null offs) nil)
-    ((and (fx< off (fx+ (car offs) 8)) (fx> (fx+ off 8) (car offs))) t)
-    (t (xa-obj-fs-off-hits-slot-p off (cdr offs)))))
-
-;; Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
-;; so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
-(def- xa-obj-fs-trim-block (xs is-a64 acc)
+;; 2-state CFG frame proof for x86-64 helpers (`'pre` vs `'framed`, `call` restricted to `need`, immutable saved slots,
+;; and sound single-predecessor dead entry fixnum tag-check folding via `fix-rm`).
+(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs (foff i64) fix-rm flbl indeg code-ok need prev out-rev succs)
   (if (null xs)
-    (reverse acc)
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))
-           (term-p (if is-a64 (or (eq op 'ret) (eq op 'b))
-                     (and (numberp op) (or (fx= op 21) (fx= op 7) (fx= op 8))))))
-      (if term-p (reverse (cons ins acc)) (xa-obj-fs-trim-block (cdr xs) is-a64 (cons ins acc))))))
-
-;; Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
-(def- xa-obj-fs-keep-seen-blks (blks seen is-a64 acc)
-  (if (null blks)
-    (xa-obj-flatten-irs-rev (reverse acc) nil)
-    (let* ((b (car blks)) (lbl (car b)))
-      (if (has seen lbl)
-        (let ((hdr (if is-a64 (list 'lbl lbl) (list 0 lbl))))
-          (xa-obj-fs-keep-seen-blks (cdr blks) seen is-a64
-            (cons (cons hdr (xa-obj-fs-trim-block (cdr b) is-a64 nil)) acc)))
-        (xa-obj-fs-keep-seen-blks (cdr blks) seen is-a64 acc)))))
-
-;; 2-state CFG frame proof for x86-64 helpers: every reachable block has a unique frame state (`'pre` or `'framed`).
-;; Pre-frame blocks may not write callee-saved GPRs or call; entering canonical prologue transitions `'pre -> 'framed`;
-;; framed blocks preserve `rbp` and saved `[rbp+off]` slots immutably, allow `call` only to `need`, and restore exact slots on exit.
-(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs (foff i64) code-ok need prev succs)
-  (if (null xs)
-    (list t st slot-m s-offs succs foff)
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
+    (list t st slot-m s-offs succs foff (reverse out-rev) fix-rm)
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) -1)))
       (if (and (eq st 'pre) (equal ins (list 18 5)))
         (let ((pr (xa-obj-fs-x64-parse-prol xs)))
           (if (null pr)
             (list nil "non-canonical x86-64 prologue")
-            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) (nth 3 pr) code-ok need nil succs)))
+            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) (nth 3 pr)
+              (fxand fix-rm (fxxor 65535 48)) flbl indeg code-ok need nil
+              (xa-obj-fs-push-prefix xs (nth 2 pr) out-rev) succs)))
         (let* ((ctl (xa-obj-fs-x64-ctl-target ins))
                (dat (xa-obj-fs-x64-data-target ins))
                (dst (xa-obj-fs-x64-dst-reg ins))
@@ -1222,8 +1201,6 @@
                (is-tail (and is-jmp (stringp ctl) (has need ctl)))
                (is-exit (or (fx= op 21) is-tail))
                (is-store (or (fx= op 3) (fx= op 39) (fx= op 142) (fx= op 144)))
-               ;; Pure-scalar helpers may ONLY store to local `[rbp+off]` (`off <= -8`) or fixed-rsp `[rsp+disp]`
-               ;; (`0 <= disp`, resolved to `[rbp + disp - foff] <= -8`) spill slots disjoint from `s-offs`.
                (eff-off (if (and is-store (eq st 'framed) (numberp (nth 2 ins)))
                           (cond
                             ((equal (nth 1 ins) 5) (nth 2 ins))
@@ -1243,6 +1220,12 @@
                                (equal (car prev) (list 19 5)) (equal (nth 1 prev) (list 1 4 5))
                                (xa-obj-fs-slots-match-p (map-keys slot-m) slot-m
                                  (xa-obj-fs-x64-collect-restores (cdr (cdr prev)) (map))))))
+               (dead-chk (and (fx= op 13) (equal (nth 2 ins) 7) (numberp (nth 1 ins))
+                              (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 16)
+                              (not (fx= (fxand fix-rm (fxshl 1 (nth 1 ins))) 0))
+                              (pairp (cdr xs)) (pairp (cadr xs))
+                              (or (fx= (car (cadr xs)) 5) (fx= (car (cadr xs)) 6))
+                              (or (equal (nth 1 (cadr xs)) "ne") (equal (nth 1 (cadr xs)) "e"))))
                (err (cond
                       ((not (xa-obj-fs-x64-op-ok-p op)) (cat "disallowed opcode " (str op)))
                       ((and is-call (or (not (stringp ctl)) (not (has need ctl)))) "call target outside audited helpers")
@@ -1259,40 +1242,61 @@
                       ((and (eq st 'framed) (xa-obj-fs-x64-csave-p dst) (not (has slot-m dst)))
                        (cat "unsaved csave reg " (str dst)))
                       ((not epil-ok) "missing/mismatched epilogue restore")
-                      (t nil))))
+                      (t nil)))
+               (fix1 (xa-obj-fs-x64-upd-fix ins dst fix-rm)))
           (cond
             ((not (null err)) (list nil (cat err " in " (str ins))))
-            (is-exit (list t st slot-m s-offs succs foff))
-            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (xa-cl5 ctl st slot-m s-offs foff succs) foff))
+            (dead-chk
+             (let* ((nx (cadr xs))
+                    (cc (nth 1 nx))
+                    (tl (nth 2 nx)))
+               (cond
+                 ((equal cc "ne")
+                  (xa-obj-fs-x64-blk-step (cddr xs) st slot-m s-offs foff fix1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))
+                 ((and (stringp tl) (not (has code-ok tl)))
+                  (list nil (cat "disallowed ctl target " tl)))
+                 (t
+                  (list t st slot-m s-offs
+                    (cons (list tl st slot-m s-offs foff (xa-obj-fs-succ-fix tl flbl indeg fix1)) succs)
+                    foff (reverse (cons (list 7 tl) (cons ins out-rev))) fix1)))))
+            (is-exit (list t st slot-m s-offs succs foff (reverse (cons ins out-rev)) fix1))
+            ((and is-jmp (not (null ctl)))
+             (list t st slot-m s-offs
+               (cons (list ctl st slot-m s-offs foff (xa-obj-fs-succ-fix ctl flbl indeg fix1)) succs)
+               foff (reverse (cons ins out-rev)) fix1))
             ((and is-jcc (not (null ctl)))
-             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev)
-               (xa-cl5 ctl st slot-m s-offs foff succs)))
-            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev) succs))))))))
+             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff fix1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev)
+               (cons (list ctl st slot-m s-offs foff (xa-obj-fs-succ-fix ctl flbl indeg fix1)) succs)))
+            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff fix1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))))))))
 
-(def- xa-obj-fs-x64-cfg-audit (wl bmap nmap code-ok need seen)
+(def- xa-obj-fs-x64-cfg-audit (wl flbl indeg bmap nmap code-ok need seen rw-m)
   (if (null wl)
-    (cons t seen)
-    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fo (nth 4 it))
+    (list t seen rw-m)
+    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fo (nth 4 it)) (fm (nth 5 it))
            (prev (get seen lbl)))
       (cond
         ((not (null prev))
          (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so) (fx= (nth 3 prev) fo))
-           (xa-obj-fs-x64-cfg-audit (cdr wl) bmap nmap code-ok need seen)
-           (cons nil (cat "frame-state conflict at block " (str lbl)))))
-        ((not (has bmap lbl)) (cons nil (cat "missing local block " (str lbl))))
+           (xa-obj-fs-x64-cfg-audit (cdr wl) flbl indeg bmap nmap code-ok need seen rw-m)
+           (list nil (cat "frame-state conflict at block " (str lbl)))))
+        ((not (has bmap lbl)) (list nil (cat "missing local block " (str lbl))))
         (t
          (let* ((ins (get bmap lbl))
-                (r (xa-obj-fs-x64-blk-step ins st sm so fo code-ok need nil nil)))
+                (r (xa-obj-fs-x64-blk-step ins st sm so fo fm flbl indeg code-ok need nil nil nil)))
            (if (null (car r))
-             (cons nil (nth 1 r))
-             (let* ((ft-p (let ((rv (reverse ins)))
+             (list nil (nth 1 r))
+             (let* ((rw-ins (nth 6 r))
+                    (ft-p (let ((rv (reverse rw-ins)))
                             (or (null rv)
                                 (let ((op (if (pairp (car rv)) (car (car rv)) -1)))
                                   (and (not (fx= op 21)) (not (fx= op 7)) (not (fx= op 8)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (xa-cl5 nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r) (cdr wl)))))
-               (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
-                 (put seen lbl (list st sm so fo)))))))))))
+                    (wl1 (if (null nxt) (cdr wl)
+                           (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r)
+                                       (xa-obj-fs-succ-fix nxt flbl indeg (nth 7 r)))
+                                 (cdr wl)))))
+               (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) flbl indeg bmap nmap code-ok need
+                 (put seen lbl (list st sm so fo)) (put rw-m lbl rw-ins))))))))))
 
 (def- xa-obj-fs-x64-strip-loop (xs acc)
   (cond
@@ -1301,22 +1305,25 @@
     ((equal (car xs) (list 150 224 0)) (xa-obj-fs-x64-strip-loop (cdr xs) acc))
     (t (xa-obj-fs-x64-strip-loop (cdr xs) (cons (car xs) acc)))))
 
-(def- xa-obj-fs-x64-strip-fn (ir need)
+(def xa-obj-fs-x64-strip-fn (ir need fmask)
   (if (or (null ir) (not (pairp (car ir))) (not (equal (car (car ir)) 0)))
     (cons nil "missing entry label")
-    (let* ((hdr (car ir)) (flbl (nth 1 hdr))
+    (let* ((need-m (if (mapp need) need (map)))
+           (hdr (car ir)) (flbl (nth 1 hdr))
            (b0 (xa-be-x64-leaf-strip-dbg (cdr ir) nil))
            (b1 (xa-obj-fs-x64-strip-loop b0 nil))
-           (code-ok (xa-obj-fs-x64-local-defs ir need))
+           (code-ok (xa-obj-fs-x64-local-defs ir need-m))
            (blks (xa-be-x64-leaf-split b1 flbl nil nil))
            (bmap (xa-be-x64-leaf-blk-map blks (map)))
            (nmap (xa-be-x64-leaf-next-map blks (map)))
-           (ar (if (null b1) (cons nil "empty body")
-                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil 0)) bmap nmap code-ok need (map)))))
-      (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (cdr ar) nil nil)) ar))))
+           (indeg (xa-obj-fs-blks-indeg blks nmap nil (map)))
+           (init-fm (if (has indeg flbl) 0 (xa-obj-fs-x64-arg-fix-bits fmask 0 '(7 6 2 1 8 9) 0)))
+           (ar (if (null b1) (list nil "empty body")
+                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil 0 init-fm)) flbl indeg bmap nmap code-ok need-m (map) (map)))))
+      (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (nth 1 ar) (nth 2 ar) nil nil)) (cons nil (nth 1 ar))))))
 
 ;; Public entry point for freestanding helper CFG/store audit tests on synthetic x86-64 MIR.
-(def xa-obj-fs-x64-audit-ir (ir) (car (xa-obj-fs-x64-strip-fn ir (map))))
+(def xa-obj-fs-x64-audit-ir (ir) (car (xa-obj-fs-x64-strip-fn ir (map) 0)))
 
 (def- xa-obj-fs-x64-ext-refs (insts def-m acc)
   (if (null insts)
@@ -1390,12 +1397,13 @@
              ((not (xa-obj-fs-call-sig-ok-p params ret-ty)) nil)
              (t
               (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
-                     (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map))))
+                     (fm0 (xa-obj-fs-params-fix-mask params 0 0))
+                     (cl (xa-obj-fs-air-closure (list (list flbl req-fx fm0)) idx fn-lbl-map (map))))
                 (if (null cl)
                   nil
                   (cons (xa-append-fast (list (list 18 5) (list 9 flbl) (list 19 5))
                           (xa-append-fast (xa-be-x64-leaf-ret-conv ret-ty) (list (list 21))))
-                    (xa-obj-x64-str-set (map-keys cl) need))))))))
+                    (xa-obj-fs-merge-need (map-keys cl) cl need))))))))
     (if (null cl-res)
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body0 (car cl-res))
@@ -1476,7 +1484,7 @@
     (let* ((ir (car u-irs))
            (lbl (if (and (pairp ir) (pairp (car ir)) (equal (car (car ir)) 0)) (nth 1 (car ir)) nil)))
       (if (and (stringp lbl) (has need lbl))
-        (let ((st (xa-obj-fs-x64-strip-fn ir need)))
+        (let ((st (xa-obj-fs-x64-strip-fn ir need (get need lbl))))
           (if (null (car st))
             (error (cat "--freestanding rejected non-freestanding x86-64 helper " (cat lbl (cat ": " (cdr st)))))
             (xa-obj-fs-x64-emit-helpers (cdr u-irs) need (cons (cdr st) acc))))
@@ -1679,16 +1687,21 @@
            (xa-obj-fs-a64-collect-restores (cdr rev-prev) (if (has m r) m (put m r (nth 3 ins))))))
         (t m)))))
 
-;; 2-state CFG frame proof for AArch64 helpers (`'pre` vs `'framed`, `bl` restricted to `need`, immutable saved slots, reachable-only emit).
-(def- xa-obj-fs-a64-blk-step (xs st slot-m s-offs code-ok need prev succs)
+;; 2-state CFG frame proof for AArch64 helpers (`'pre` vs `'framed`, `bl` restricted to `need`, immutable saved slots,
+;; and sound single-predecessor dead entry fixnum tag-check folding via `(fix-rm . zero-rm)`).
+(def- xa-obj-fs-a64-blk-step (xs st slot-m s-offs fz flbl indeg code-ok need prev out-rev succs)
   (if (null xs)
-    (list t st slot-m s-offs succs)
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
+    (list t st slot-m s-offs succs (reverse out-rev) (car fz))
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
       (if (and (eq st 'pre) (equal ins '(stp-pre 29 30 31 -2)))
         (let ((pr (xa-obj-fs-a64-parse-prol xs)))
           (if (null pr)
-            (list nil nil nil nil nil)
-            (xa-obj-fs-a64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) code-ok need nil succs)))
+            (list nil nil nil nil nil nil 0)
+            (let ((fz-p (cons (fxand (car fz) (fxxor 2147483647 65536))
+                              (fxand (cdr fz) (fxxor 2147483647 65536)))))
+              (xa-obj-fs-a64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) fz-p flbl indeg code-ok need nil
+                (xa-obj-fs-push-prefix xs (nth 2 pr) out-rev) succs))))
         (let* ((ctl (xa-obj-fs-a64-ctl-target ins))
                (dat (xa-obj-fs-a64-data-target ins))
                (wr1 (if (eq op 'ldp-off) (nth 1 ins) (xa-obj-fs-a64-wr-reg ins)))
@@ -1702,7 +1715,6 @@
                (is-stp (eq op 'stp-off))
                (is-str (or (eq op 'stur-x) (eq op 'str-x) (eq op 'stur-w) (eq op 'str-w)
                            (eq op 'stur-b) (eq op 'str-b)))
-               ;; Pure-scalar helpers may ONLY store to local `[x29 + off]` spill slots strictly below saved `x29`/`x30` (`off <= -8`) and disjoint from `s-offs`.
                (bad-store (or (and is-stp
                                    (or (not (eq st 'framed)) (not (equal (nth 3 ins) 29))
                                        (not (numberp (nth 4 ins))) (fx> (fx* (nth 4 ins) 8) -16)
@@ -1733,40 +1745,78 @@
                         (or (null dat) (and (eq op 'adr-ldr-x) (equal dat "rt_val_t")))
                         (or (eq st 'framed) (and (not is-bl) (not (eq op 'stp-pre)) (not (eq op 'ldp-post))))
                         (or (eq st 'pre) (and (not (eq op 'stp-pre)) (or (not (eq op 'ldp-post)) is-epil-ldp)))
-                        (not bad-store) wr-ok epil-ok)))
+                        (not bad-store) wr-ok epil-ok))
+               (fm (car fz))
+               (zm (cdr fz))
+               (dead-tst (and (eq op 'tst-bm) (equal (nth 2 ins) 0) (equal (nth 3 ins) 2)
+                              (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 31)
+                              (not (fx= (fxand fm (fxshl 1 (nth 1 ins))) 0))
+                              (pairp (cdr xs)) (pairp (cadr xs))
+                              (or (eq (car (cadr xs)) 'bcond) (eq (car (cadr xs)) 'bcond-far))
+                              (or (equal (nth 1 (cadr xs)) "ne") (equal (nth 1 (cadr xs)) "eq"))))
+               (dead-cbz (and (or (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far))
+                              (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 31)
+                              (not (fx= (fxand zm (fxshl 1 (nth 1 ins))) 0))))
+               (fz1 (xa-obj-fs-a64-upd-fix ins wr1 wr2 fz)))
           (cond
-            ((not ok) (list nil nil nil nil nil))
-            (is-exit (list t st slot-m s-offs succs))
-            ((and is-b (not (null ctl))) (list t st slot-m s-offs (xa-cl4 ctl st slot-m s-offs succs)))
+            ((not ok) (list nil nil nil nil nil nil 0))
+            (dead-tst
+             (let* ((nx (cadr xs))
+                    (cc (nth 1 nx))
+                    (tl (nth 2 nx)))
+               (cond
+                 ((equal cc "ne")
+                  (xa-obj-fs-a64-blk-step (cddr xs) st slot-m s-offs fz1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))
+                 ((and (stringp tl) (not (has code-ok tl)))
+                  (list nil nil nil nil nil nil 0))
+                 (t
+                  (list t st slot-m s-offs
+                    (cons (list tl st slot-m s-offs (xa-obj-fs-succ-fix tl flbl indeg (car fz1))) succs)
+                    (reverse (cons (list 'b tl) (cons ins out-rev))) (car fz1))))))
+            (dead-cbz
+             (if (or (eq op 'cbnz) (eq op 'cbnz-far))
+               (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs fz1 flbl indeg code-ok need prev out-rev succs)
+               (list t st slot-m s-offs
+                 (cons (list ctl st slot-m s-offs (xa-obj-fs-succ-fix ctl flbl indeg (car fz1))) succs)
+                 (reverse (cons (list 'b ctl) out-rev)) (car fz1))))
+            (is-exit (list t st slot-m s-offs succs (reverse (cons ins out-rev)) (car fz1)))
+            ((and is-b (not (null ctl)))
+             (list t st slot-m s-offs
+               (cons (list ctl st slot-m s-offs (xa-obj-fs-succ-fix ctl flbl indeg (car fz1))) succs)
+               (reverse (cons ins out-rev)) (car fz1)))
             ((and is-cond (not (null ctl)))
-             (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev)
-               (xa-cl4 ctl st slot-m s-offs succs)))
-            (t (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev) succs))))))))
+             (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs fz1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev)
+               (cons (list ctl st slot-m s-offs (xa-obj-fs-succ-fix ctl flbl indeg (car fz1))) succs)))
+            (t (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs fz1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))))))))
 
-(def- xa-obj-fs-a64-cfg-audit (wl bmap nmap code-ok need seen)
+(def- xa-obj-fs-a64-cfg-audit (wl flbl indeg bmap nmap code-ok need seen rw-m)
   (if (null wl)
-    seen
-    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it))
+    (cons seen rw-m)
+    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fm (nth 4 it))
            (prev (get seen lbl)))
       (cond
         ((not (null prev))
          (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so))
-           (xa-obj-fs-a64-cfg-audit (cdr wl) bmap nmap code-ok need seen)
+           (xa-obj-fs-a64-cfg-audit (cdr wl) flbl indeg bmap nmap code-ok need seen rw-m)
            nil))
         ((not (has bmap lbl)) nil)
         (t
          (let* ((ins (get bmap lbl))
-                (r (xa-obj-fs-a64-blk-step ins st sm so code-ok need nil nil)))
+                (r (xa-obj-fs-a64-blk-step ins st sm so (cons fm 0) flbl indeg code-ok need nil nil nil)))
            (if (null (car r))
              nil
-             (let* ((ft-p (let ((rv (reverse ins)))
+             (let* ((rw-ins (nth 5 r))
+                    (ft-p (let ((rv (reverse rw-ins)))
                             (or (null rv)
                                 (let ((op (if (pairp (car rv)) (car (car rv)) nil)))
                                   (and (not (eq op 'ret)) (not (eq op 'b)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (xa-cl4 nxt (nth 1 r) (nth 2 r) (nth 3 r) (cdr wl)))))
-               (xa-obj-fs-a64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
-                 (put seen lbl (list st sm so)))))))))))
+                    (wl1 (if (null nxt) (cdr wl)
+                           (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r)
+                                       (xa-obj-fs-succ-fix nxt flbl indeg (nth 6 r)))
+                                 (cdr wl)))))
+               (xa-obj-fs-a64-cfg-audit (xa-append-fast (nth 4 r) wl1) flbl indeg bmap nmap code-ok need
+                 (put seen lbl (list st sm so)) (put rw-m lbl rw-ins))))))))))
 
 (def- xa-obj-fs-a64-strip-loop (xs acc)
   (cond
@@ -1777,18 +1827,21 @@
     ((equal (car xs) '(str-x 31 28 224)) (xa-obj-fs-a64-strip-loop (cdr xs) acc))
     (t (xa-obj-fs-a64-strip-loop (cdr xs) (cons (car xs) acc)))))
 
-(def- xa-obj-fs-a64-strip-fn (ir need)
+(def xa-obj-fs-a64-strip-fn (ir need fmask)
   (if (or (null ir) (not (pairp (car ir))) (not (eq (car (car ir)) 'lbl)))
     nil
-    (let* ((flbl (nth 1 (car ir)))
+    (let* ((need-m (if (mapp need) need (map)))
+           (flbl (nth 1 (car ir)))
            (body (xa-obj-fs-a64-strip-loop (cdr ir) nil))
-           (code-ok (xa-obj-a64-label-set ir need))
+           (code-ok (xa-obj-a64-label-set ir need-m))
            (blks (xa-obj-fs-a64-split-blks body flbl nil nil))
            (bmap (xa-be-x64-leaf-blk-map blks (map)))
            (nmap (xa-be-x64-leaf-next-map blks (map)))
-           (seen (if (null body) nil
-                   (xa-obj-fs-a64-cfg-audit (list (list flbl 'pre (map) nil)) bmap nmap code-ok need (map)))))
-      (if (null seen) nil (xa-obj-fs-keep-seen-blks blks seen t nil)))))
+           (indeg (xa-obj-fs-blks-indeg blks nmap t (map)))
+           (init-fm (if (has indeg flbl) 0 (fxand fmask 63)))
+           (res (if (null body) nil
+                  (xa-obj-fs-a64-cfg-audit (list (list flbl 'pre (map) nil init-fm)) flbl indeg bmap nmap code-ok need-m (map) (map)))))
+      (if (null res) nil (xa-obj-fs-keep-seen-blks blks (car res) (cdr res) t nil)))))
 
 ;; Emit one AArch64 freestanding export trampoline: single acquire load fast path + linearizable single-word LL/SC CAS slow path.
 (def- xa-obj-fs-a64-tramp (d flbl idx fn-lbl-map need)
@@ -1810,7 +1863,8 @@
              ((not (xa-obj-fs-call-sig-ok-p params ret-ty)) nil)
              (t
               (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
-                     (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map)))
+                     (fm0 (xa-obj-fs-params-fix-mask params 0 0))
+                     (cl (xa-obj-fs-air-closure (list (list flbl req-fx fm0)) idx fn-lbl-map (map)))
                      (rc (cond
                            ((or (equal ret-ty "i64") (equal ret-ty "int")) '((sbfm 0 0 3 63) (ret)))
                            ((equal ret-ty "bool") '((cmp-i 0 7) (cset 0 "ne") (ret)))
@@ -1818,7 +1872,7 @@
                 (if (null cl)
                   nil
                   (cons (xa-append-fast (list '(stp-pre 29 30 31 -2) (list 'bl flbl) '(ldp-post 29 30 31 2)) rc)
-                    (xa-obj-x64-str-set (map-keys cl) need))))))))
+                    (xa-obj-fs-merge-need (map-keys cl) cl need))))))))
     (if (null cl-res)
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body (car cl-res))
@@ -1862,7 +1916,7 @@
     (let* ((ir (car u-irs))
            (lbl (if (and (pairp ir) (pairp (car ir)) (eq (car (car ir)) 'lbl)) (nth 1 (car ir)) nil)))
       (if (and (stringp lbl) (has need lbl))
-        (let ((st (xa-obj-fs-a64-strip-fn ir need)))
+        (let ((st (xa-obj-fs-a64-strip-fn ir need (get need lbl))))
           (if (null st)
             (error (cat "--freestanding rejected non-freestanding AArch64 helper " lbl))
             (xa-obj-fs-a64-emit-helpers (cdr u-irs) need (cons st acc))))

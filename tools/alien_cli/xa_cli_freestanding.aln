@@ -19,8 +19,8 @@
 (def xac-print-help-freestanding () -> i64 !io
   (progn
     (print "")
-    (print "Freestanding Typed Alien-S (--target x86-64-none / aarch64-none) & --lean --alien-s:")
-    (print "  --alien-s                 Explicit Typed Alien-S mode (implied on *-none; selects Alien-S in --lean)")
+    (print "Freestanding / Native Typed Alien-S (--target *-none or --alien-s --out-obj) & --lean --alien-s:")
+    (print "  --alien-s                 Typed Alien-S mode (implied on *-none; enables native .o on Apple/Android/Linux; selects Alien-S in --lean)")
     (print "  --quoted-def <d1,d2,...>  Extract Typed Alien-S forms from 0-arg quoted defs in --file (repeatable)")
     (print "  --out-bin <path>          Emit flat position-independent machine code bytes")
     (print "  --emit-symmap <path>      Emit deterministic symbol/layout/reloc/SHA-256 manifest (.json for JSON)")
@@ -71,7 +71,17 @@
     ((equal k "freestanding") "--freestanding")
     (t (xac-flag-for-key opts k))))
 
-;; Strict positive allowlist of CLI option keys permitted on freestanding (*-none) compile targets.
+;; True when CLI options select Typed Alien-S native compilation (`*-none` target or `--alien-s` without `--lean`).
+(def xac-alien-s-compile-p ((opts xac-Opts)) -> bool
+  (and (not (get opts "lean"))
+       (or (xac-freestanding-target-p opts) (not (null (get opts "alien-s"))))))
+
+;; True when `tgt` is an Apple Mach-O AArch64 target (`aarch64-apple-{none,darwin,ios,ios-sim}`).
+(def- xac-fs-apple-tgt-p ((tgt str)) -> bool
+  (or (equal tgt "aarch64-apple-none") (equal tgt "aarch64-apple-darwin")
+      (equal tgt "aarch64-apple-ios") (equal tgt "aarch64-apple-ios-sim")))
+
+;; Strict positive allowlist of CLI option keys permitted on freestanding (*-none) / --alien-s compile targets.
 (def xac-fs-allowed-key-p ((k str)) -> bool
   (or (equal k "target") (equal k "target-set")
       (equal k "alien-s") (equal k "file") (equal k "orig-file")
@@ -82,6 +92,7 @@
       (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd")
+      (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
 ;; Find the first active option key from keys and return its user-facing flag spelling, or nil.
@@ -112,14 +123,14 @@
        (cons "cli" (cat ln-f " requires --lean --alien-s")))
       (t nil))))
 
-;; Validate --leaf-align (1|4|16|32|64; 1 forbidden on aarch64-none).
+;; Validate --leaf-align (1|4|16|32|64; 1 forbidden on all AArch64 targets).
 (def- xac-fs-leaf-align-err ((opts xac-Opts)) -> any
   (let ((la (get opts "leaf-align"))
         (tgt (xac-target-name opts)))
     (cond
       ((null la) nil)
-      ((and (equal la "1") (equal tgt "aarch64-none"))
-       "--leaf-align 1 is not supported on aarch64-none (minimum alignment is 4)")
+      ((and (equal la "1") (xac-any-a64-target-p opts))
+       (cat "--leaf-align 1 is not supported on " tgt " (minimum alignment is 4)"))
       ((or (equal la "1") (equal la "4") (equal la "16") (equal la "32") (equal la "64")) nil)
       (t (cat "invalid --leaf-align value: " la " (expected 1, 4, 16, 32, or 64)")))))
 
@@ -147,30 +158,45 @@
         (cat "invalid " (xac-fs-flag-name opts k) " value (empty or contains control characters)")
         (xac-fs-check-str-opts opts (cdr keys))))))
 
-;; Validate all freestanding compile options against the Section 2.2 positive allowlist and flag dependencies.
+;; Validate all freestanding / --alien-s compile options against the positive allowlist and flag dependencies.
 (def xac-fs-validate-opts ((opts xac-Opts)) -> any
   (let* ((tgt (xac-target-name opts))
+         (fs-none-p (xac-freestanding-target-p opts))
+         (apple-p (xac-fs-apple-tgt-p tgt))
+         (android-p (xac-android-target-p opts))
          (badk (xac-find-bad-opt-key (map-keys opts) opts xac-fs-allowed-key-p))
          (caps (get opts "caps"))
-         (has-primary (or (not (null (get opts "out-obj")))
-                          (not (null (get opts "bin")))
-                          (not (null (get opts "out-bin")))))
-         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section"))))
+         (has-obj (not (null (get opts "out-obj"))))
+         (has-elf (not (null (get opts "bin"))))
+         (has-bin (not (null (get opts "out-bin"))))
+         (has-primary (or has-obj has-elf has-bin))
+         (serr (xac-fs-check-str-opts opts (list "base-addr" "phys-addr" "entry" "section" "minos" "sdk-version" "android-api"))))
     (cond
       ((get opts "otel")
        "--otel is unsupported on freestanding or compact-tc targets")
+      ((or (xac-wasm-target-p opts) (xac-windows-target-p opts))
+       (cat "--alien-s is not supported on target " tgt))
       ((not (null badk))
        (cat "freestanding target " tgt " does not support " (xac-fs-flag-name opts badk)))
       ((and (not (null caps)) (not (equal caps "none")))
        (cat "freestanding target " tgt " only supports --caps none (got --caps " caps ")"))
       ((null (get opts "file")) "freestanding compilation requires --file <path>")
       ((or (fx= (len (get opts "file")) 0) (xac-has-bad-path-ctrl-p (get opts "file"))) "invalid --file path")
+      ((and has-elf (or apple-p (not fs-none-p)))
+       (cat "--out-elf is not supported on " tgt " in Typed Alien-S mode (use --out-obj)"))
+      ((and has-bin (not fs-none-p))
+       (cat "--out-bin requires a *-none freestanding target (use --out-obj on " tgt ")"))
       ((not has-primary)
        "freestanding compilation requires at least one primary output (--out-obj, --out-elf, or --out-bin)")
-      ((and (not (null (get opts "base-addr"))) (null (get opts "bin"))) "--base-addr requires --out-elf")
-      ((and (not (null (get opts "phys-addr"))) (null (get opts "bin"))) "--phys-addr requires --out-elf")
-      ((and (not (null (get opts "entry"))) (null (get opts "bin"))) "--entry requires --out-elf")
-      ((and (not (null (get opts "section"))) (null (get opts "out-obj"))) "--section requires --out-obj")
+      ((and (not (null (get opts "base-addr"))) (not has-elf)) "--base-addr requires --out-elf")
+      ((and (not (null (get opts "phys-addr"))) (not has-elf)) "--phys-addr requires --out-elf")
+      ((and (not (null (get opts "entry"))) (not has-elf)) "--entry requires --out-elf")
+      ((and (not (null (get opts "section"))) (not has-obj)) "--section requires --out-obj")
+      ((and apple-p (not (null (get opts "section")))) "--section is only supported on ELF64 targets")
+      ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
+      ((and (not apple-p) (not (null (get opts "minos")))) "--minos requires an Apple AArch64 target")
+      ((and (not apple-p) (not (null (get opts "sdk-version")))) "--sdk-version requires an Apple AArch64 target")
+      ((and (not android-p) (not (null (get opts "android-api")))) "--android-api requires an Android target")
       ((and (not (null (get opts "ir-verify-bin"))) (not (get opts "verify-ir")))
        "--ir-verify-bin requires --verify-ir")
       ((not (null (xac-fs-leaf-align-err opts))) (xac-fs-leaf-align-err opts))
@@ -373,7 +399,8 @@
         (list (cons "base-addr" "--base-addr") (cons "phys-addr" "--phys-addr")
               (cons "entry" "--entry") (cons "section" "--section")
               (cons "sym-prefix" "--sym-prefix") (cons "leaf-align" "--leaf-align")
-              (cons "trap-mode" "--trap-mode")))
+              (cons "trap-mode" "--trap-mode") (cons "minos" "--minos")
+              (cons "sdk-version" "--sdk-version") (cons "android-api" "--android-api")))
       (xac-fs-push-flags opts
         (list (cons "allow-priv-isa" "--allow-priv-isa")
               (cons "allow-fp-simd" "--allow-fp-simd")
@@ -401,7 +428,9 @@
   (if (not (xac-regular-file-p mir-path))
     (cons nil (xac-err-opts opts "verify-ir" "compiler produced no MIR dump for --verify-ir" 1 t0))
     (let* ((r0 (reverse (list irv-bin "--target" (xac-target-name opts) "--air-file" mir-path "--strict-unpriv")))
-           (ex (sys-exec (reverse (xac-push-opt-flag r0 "--allow-priv-isa" (get opts "allow-priv-isa"))) ""))
+           (r1 (xac-push-opt-kv r0 "--minos" (get opts "minos")))
+           (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
+           (ex (sys-exec (reverse (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa"))) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))
@@ -505,8 +534,8 @@
        (cat "--lean --alien-s does not support hosted --target " tgt " (use x86-64-none or aarch64-none)"))
       ((and (equal tgt "x86-64-none") (equal oracle "aarch64"))
        "--target x86-64-none conflicts with --isa-oracle aarch64")
-      ((and (equal tgt "aarch64-none") (equal oracle "x86-64"))
-       "--target aarch64-none conflicts with --isa-oracle x86-64")
+      ((and (or (equal tgt "aarch64-none") (equal tgt "aarch64-apple-none")) (equal oracle "x86-64"))
+       (cat "--target " tgt " conflicts with --isa-oracle x86-64"))
       (t nil))))
 
 ;; Find the last index `<= i` of byte `b` in string `s`, or `-1` when absent.
@@ -576,7 +605,7 @@
          (tgt (get opts "target"))
          (oracle (or (get opts "isa-oracle")
                      (cond ((equal tgt "x86-64-none") "x86-64")
-                           ((equal tgt "aarch64-none") "aarch64")
+                           ((or (equal tgt "aarch64-none") (equal tgt "aarch64-apple-none")) "aarch64")
                            (t nil))))
          (opts2 (if (null oracle) opts (put opts "isa-oracle" oracle))))
     (->> nil
