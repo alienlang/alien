@@ -1100,9 +1100,42 @@
           "value of unproven type passed to rt_val_to_raw_i64")
     (list "air-box-unproven-fc"
           "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (y val) (call.rt (sym rt_i64_to_val) k)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-sar3-add-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 3))) (= (s i64) (l.add a a)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-lsr4-add-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.shr k (i 4))) (= (s i64) (l.add a a)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-chain3-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (s i64) (l.add a a)) (= (u i64) (l.add s a)) (= (y val) (call.rt (sym rt_i64_to_val) u)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-lsr-neg-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (n i64) (l.sar k (i 63))) (= (u i64) (l.shr n (i 4))) (= (a i64) (l.sar k (i 4))) (= (d i64) (l.sub u a)) (= (y val) (call.rt (sym rt_i64_to_val) d)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-or-mix-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (b i64) (l.sar k (i 3))) (= (o i64) (l.or a b)) (= (s i64) (l.add o a)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-xor-mix-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (b i64) (l.sar k (i 3))) (= (x i64) (l.xor a b)) (= (s i64) (l.add x x)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-not-sar3-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (b i64) (l.sar k (i 3))) (= (n i64) (l.not b)) (= (s i64) (l.add n n)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-and-mix-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (b i64) (l.sar k (i 3))) (= (x i64) (l.and b a)) (= (s i64) (l.add x x)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-const-lo-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (s i64) (l.add a (i -576460752303423489))) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-const-hi-fc"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (d i64) (l.sub (i 576460752303423488) a)) (= (y val) (call.rt (sym rt_i64_to_val) d)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "air-box-f60-join-mix-fc"
+          "(air-module m (func f ((k i64) (p i64)) -> (i64) (block entry ((k i64) (p i64)) (= (c b1) (l.ne p (i 0))) (br c (b1) (b2))) (block b1 () (= (a i64) (l.sar k (i 4))) (jump m a)) (block b2 () (= (b i64) (l.sar k (i 3))) (jump m b)) (block m ((v i64)) (= (s i64) (l.add v v)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
           "raw value of unproven fixnum range passed to rt_i64_to_val")))
 
-;; Range-proven boxing stays constant-time and keeps the secret taint of the boxed value.
+;; Range-proven boxing stays constant-time and keeps the secret taint of the boxed value (including signed 60-bit f60 arithmetic boundaries).
 (def- box-air-auto-cases () -> (list (list str))
   (list
     (list "air-box-ranged-ok"
@@ -1110,18 +1143,38 @@
           "")
     (list "air-box-ranged-branch"
           "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (m i64) (l.and k (i 1023))) (= (y val) (call.rt (sym rt_i64_to_val) m)) (= (z i64) (l.val.bits y)) (= (c b1) (l.eq z (i 8))) (br c t1 f1)) (block t1 () (ret (i 1))) (block f1 () (ret (i 0)))))"
-          "secret branch condition")))
+          "secret branch condition")
+    (list "air-box-f60-sar4-sub-ok"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (b i64) (l.sar k (i 63))) (= (d i64) (l.sub a b)) (= (r i64) (l.and d b)) (= (y val) (call.rt (sym rt_i64_to_val) r)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "")
+    (list "air-box-f60-sar4-add-ok"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (b i64) (l.sar k (i 4))) (= (s i64) (l.add a b)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "")
+    (list "air-box-f60-lsr5-sub-ok"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.shr k (i 5))) (= (b i64) (l.shr k (i 5))) (= (d i64) (l.sub a b)) (= (y val) (call.rt (sym rt_i64_to_val) d)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "")
+    (list "air-box-f60-not-sar4-ok"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (n i64) (l.not a)) (= (s i64) (l.add n a)) (= (y val) (call.rt (sym rt_i64_to_val) s)) (= (z i64) (l.val.bits y)) (ret z))))"
+          "")
+    (list "air-box-f60-const-bounds-ok"
+          "(air-module m (func f ((k i64)) -> (i64) (block entry ((k i64)) (= (a i64) (l.sar k (i 4))) (= (lo i64) (l.add a (i -576460752303423488))) (= (hi i64) (l.sub (i 576460752303423487) a)) (= (y1 val) (call.rt (sym rt_i64_to_val) lo)) (= (y2 val) (call.rt (sym rt_i64_to_val) hi)) (= (z i64) (l.val.bits y1)) (= (w i64) (l.val.bits y2)) (= (r i64) (l.xor z w)) (ret r))))"
+          "")))
 
 ;; Level B raw-i64 boxing helpers on both ISAs: off-fast-path calls fail closed with or without secrets.
 (def- box-mir-fc-cases () -> (list (list str))
   (list
     (list "x64-unbox-unproven-fc" (mir-dump "(9 \"rt_val_to_raw_i64\") (21)") "value of unproven type passed to rt_val_to_raw_i64")
     (list "x64-box-unproven-fc" (mir-dump "(9 \"rt_i64_to_val\") (21)") "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "x64-box-f60-sar3-add-fc" (mir-dump "(1 6 7) (36 7 3) (36 6 3) (23 7 6) (9 \"rt_i64_to_val\") (21)")
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
     (list "a64-unbox-unproven-fc"
           (a64-dump "(stp-pre 29 30 31 -16) (bl \"rt_val_to_raw_i64\") (ldp-post 29 30 31 16) (ret)")
           "value of unproven type passed to rt_val_to_raw_i64")
     (list "a64-box-unproven-fc"
           (a64-dump "(stp-pre 29 30 31 -16) (bl \"rt_i64_to_val\") (ldp-post 29 30 31 16) (ret)")
+          "raw value of unproven fixnum range passed to rt_i64_to_val")
+    (list "a64-box-f60-sar3-add-fc"
+          (a64-dump "(sbfm 1 0 3 63) (sbfm 0 0 3 63) (add-r 0 0 1) (stp-pre 29 30 31 -16) (bl \"rt_i64_to_val\") (ldp-post 29 30 31 16) (ret)")
           "raw value of unproven fixnum range passed to rt_i64_to_val")))
 
 ;; Level B range-proven boxing on both ISAs passes and keeps taint (a branch on the boxed secret is rejected).
@@ -1132,6 +1185,9 @@
           "jcc e on secret RFLAGS")
     (list "a64-box-ranged-ok"
           (a64-dump "(and-bm 0 0 0 9) (stp-pre 29 30 31 -16) (bl \"rt_i64_to_val\") (ldp-post 29 30 31 16) (ret)") "")
+    (list "x64-box-f60-sar4-sub-ok" (mir-dump "(1 6 7) (36 7 4) (36 6 63) (24 7 6) (9 \"rt_i64_to_val\") (21)") "")
+    (list "a64-box-f60-sar4-sub-ok"
+          (a64-dump "(sbfm 1 0 63 63) (sbfm 0 0 4 63) (sub-r 0 0 1) (stp-pre 29 30 31 -16) (bl \"rt_i64_to_val\") (ldp-post 29 30 31 16) (ret)") "")
     (list "a64-box-ranged-branch"
           (a64-dump "(and-bm 0 0 0 9) (stp-pre 29 30 31 -16) (bl \"rt_i64_to_val\") (ldp-post 29 30 31 16) (cbz 0 1) (lbl 1) (ret)")
           "cbz on secret register x0")))
