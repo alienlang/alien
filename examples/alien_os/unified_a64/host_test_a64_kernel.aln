@@ -7,6 +7,25 @@
 (import host_test_a64_part2 :as p2)
 (import host_test_a64_part3 :as p3)
 
+(export-c "a64_el1_psci_system_off" cb-psci-off () -> void)
+(export-c "a64_el1_wfe_halt" cb-wfe-halt () -> void)
+(export-c "a64_host_blk_xfer" cb-host-blk-xfer
+  ((mode u32) (slot u32) (op u32) (sec u64) (buf c-ptr) (len u32)) -> i64)
+(export-c "a64_host_event" cb-host-event ((ev u32)) -> c-ptr)
+
+;; C-ABI host callback for a64_el1_psci_system_off.
+(def cb-psci-off () -> i64 !ffi (a/host-psci-off))
+
+;; C-ABI host callback for a64_el1_wfe_halt.
+(def cb-wfe-halt () -> i64 !ffi (a/host-wfe-halt))
+
+;; C-ABI host callback for a64_host_blk_xfer.
+(def cb-host-blk-xfer ((mode i64) (slot i64) (op i64) (sec int) (buf int) (blen i64)) -> i64 !ffi
+  (a/host-blk-xfer mode slot op sec buf blen))
+
+;; C-ABI host callback for a64_host_event.
+(def cb-host-event ((ev i64)) -> int !ffi (a/host-event ev))
+
 ;; Populate a valid 4 KiB AOSKBLK1 sector header in sec with given flags, plen, fgen, bgen.
 (def- init-aosk-sec ((sec int) (flags i64) (plen i64) (fgen int) (bgen int)) -> bool !ffi
   (ffi-memset sec 0 4096)

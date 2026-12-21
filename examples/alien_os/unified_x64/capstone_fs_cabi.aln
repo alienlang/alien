@@ -1,0 +1,227 @@
+;;; examples/alien_os/unified_x64/capstone_fs_cabi.aln -- Batch 1 --lib --freestanding -Os C-ABI
+;;; multi-arg (>6 GPR up to 16 args), unboxed 64-bit ffi-read-ptr/ffi-write-ptr, and ffi-memmove
+;;; helpers linked into unified.elf / unified_test.elf (via k_kdomain.o) and cap_files.elf.
+;;; Audited for 0 UND symbols and 0 SIMD/x87 instructions.
+
+;; Write 8 full 64-bit u64 words into buffer p[0..64).
+(def fs-pack-u64-8 ((p int) (a0 int) (a1 int) (a2 int) (a3 int)
+                    (a4 int) (a5 int) (a6 int) (a7 int)) -> i64 !ffi
+  (ffi-write-u64 p 0 a0)
+  (ffi-write-u64 p 8 a1)
+  (ffi-write-u64 p 16 a2)
+  (ffi-write-u64 p 24 a3)
+  (ffi-write-u64 p 32 a4)
+  (ffi-write-u64 p 40 a5)
+  (ffi-write-u64 p 48 a6)
+  (ffi-write-u64 p 56 a7)
+  0)
+
+;; Write 12 full 64-bit u64 words into buffer p[0..96).
+(def fs-pack-u64-12 ((p int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)
+                     (a6 int) (a7 int) (a8 int) (a9 int) (a10 int) (a11 int)) -> i64 !ffi
+  (ffi-write-u64 p 0 a0)
+  (ffi-write-u64 p 8 a1)
+  (ffi-write-u64 p 16 a2)
+  (ffi-write-u64 p 24 a3)
+  (ffi-write-u64 p 32 a4)
+  (ffi-write-u64 p 40 a5)
+  (ffi-write-u64 p 48 a6)
+  (ffi-write-u64 p 56 a7)
+  (ffi-write-u64 p 64 a8)
+  (ffi-write-u64 p 72 a9)
+  (ffi-write-u64 p 80 a10)
+  (ffi-write-u64 p 88 a11)
+  0)
+
+;; Write 14 full 64-bit u64 words into buffer p[0..112).
+(def fs-pack-u64-14 ((p int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int)
+                     (a7 int) (a8 int) (a9 int) (a10 int) (a11 int) (a12 int) (a13 int)) -> i64 !ffi
+  (ffi-write-u64 p 0 a0)
+  (ffi-write-u64 p 8 a1)
+  (ffi-write-u64 p 16 a2)
+  (ffi-write-u64 p 24 a3)
+  (ffi-write-u64 p 32 a4)
+  (ffi-write-u64 p 40 a5)
+  (ffi-write-u64 p 48 a6)
+  (ffi-write-u64 p 56 a7)
+  (ffi-write-u64 p 64 a8)
+  (ffi-write-u64 p 72 a9)
+  (ffi-write-u64 p 80 a10)
+  (ffi-write-u64 p 88 a11)
+  (ffi-write-u64 p 96 a12)
+  (ffi-write-u64 p 104 a13)
+  0)
+
+;; Copy 15 32-byte key/digest slices into contiguous dst[0..480) for Stage-1 verification.
+(def fs-copy-ptrs15-32 ((dst int) (p0 int) (p1 int) (p2 int) (p3 int) (p4 int) (p5 int) (p6 int)
+                        (p7 int) (p8 int) (p9 int) (p10 int) (p11 int) (p12 int) (p13 int) (p14 int)) -> i64 !ffi
+  (ffi-memmove dst p0 32)
+  (ffi-memmove (ffi-ptr-add dst 32) p1 32)
+  (ffi-memmove (ffi-ptr-add dst 64) p2 32)
+  (ffi-memmove (ffi-ptr-add dst 96) p3 32)
+  (ffi-memmove (ffi-ptr-add dst 128) p4 32)
+  (ffi-memmove (ffi-ptr-add dst 160) p5 32)
+  (ffi-memmove (ffi-ptr-add dst 192) p6 32)
+  (ffi-memmove (ffi-ptr-add dst 224) p7 32)
+  (ffi-memmove (ffi-ptr-add dst 256) p8 32)
+  (ffi-memmove (ffi-ptr-add dst 288) p9 32)
+  (ffi-memmove (ffi-ptr-add dst 320) p10 32)
+  (ffi-memmove (ffi-ptr-add dst 352) p11 32)
+  (ffi-memmove (ffi-ptr-add dst 384) p12 32)
+  (ffi-memmove (ffi-ptr-add dst 416) p13 32)
+  (ffi-memmove (ffi-ptr-add dst 448) p14 32)
+  0)
+
+;; Tail-recursive frame copy helper copying nframes 4 KiB pages into dst[0..total_len).
+(def- snap-copy-loop ((dst int) (frames int) (i i64) (nframes i64) (total i64)) -> i64 !ffi
+  (if (fx>= i nframes)
+    0
+    (let* ((off (fx* i 4096))
+           (rem (fx- total off))
+           (n (if (fx< rem 4096) rem 4096))
+           (pa (ffi-read-ptr frames (fx* i 8))))
+      (if (fx> n 0)
+        (ffi-memmove (ffi-ptr-add dst off) pa n)
+        0)
+      (snap-copy-loop dst frames (fx+ i 1) nframes total))))
+
+;; Copy nframes snapshot pages listed at frames[0..nframes) into contiguous dst[0..total_len).
+(def fs-snap-copy-frames ((dst int) (frames int) (nframes i64) (total i64)) -> i64 !ffi
+  (snap-copy-loop dst frames 0 nframes total))
+
+;; Tail-recursive helper unpacking 7 u64 superblock pointers from st[512..568).
+(def- unpack-sb64-loop ((st int) (ptrs int) (i i64)) -> i64 !ffi
+  (if (fx>= i 7)
+    0
+    (let ((dp (ffi-read-ptr ptrs (fx* i 8))))
+      (ffi-memmove dp (ffi-ptr-add st (fx+ 512 (fx* i 8))) 8)
+      (unpack-sb64-loop st ptrs (fx+ i 1)))))
+
+;; Tail-recursive helper unpacking 5 u32 superblock pointers from st[568..608).
+(def- unpack-sb32-loop ((st int) (ptrs int) (i i64)) -> i64 !ffi
+  (if (fx>= i 5)
+    0
+    (let ((dp (ffi-read-ptr ptrs (fx* i 8))))
+      (ffi-memmove dp (ffi-ptr-add st (fx+ 568 (fx* i 8))) 4)
+      (unpack-sb32-loop st ptrs (fx+ i 1)))))
+
+;; Unpack V1 superblock fields from boot_st[512..624) into sb64[7], sb32[5], and uuid[16].
+(def fs-unpack-sb ((st int) (sb64 int) (sb32 int) (uuid int)) -> i64 !ffi
+  (unpack-sb64-loop st sb64 0)
+  (unpack-sb32-loop st sb32 0)
+  (ffi-memmove uuid (ffi-ptr-add st 608) 16)
+  0)
+
+;; Initialize kern_exec ctx[168] header slots and kernel table pointers in one 16-arg call.
+(def fs-kern-init-ctx ((ctx int) (mode int) (a0 int) (a1 int) (sh i64) (f-pres i64) (cap int)
+                       (p-pml4 int) (p-sys int) (pt0 int) (p-pt0 int) (p-pdmmio int)
+                       (pml4-0 int) (pdpt-3 int) (p-tss int) (p-pc int)) -> i64 !ffi
+  (ffi-write-u64 ctx 0 (if (not (fx= sh 0)) 0 mode))
+  (ffi-write-u64 ctx 104 a0)
+  (ffi-write-u64 ctx 112 a1)
+  (ffi-write-u64 ctx 488 p-pml4)
+  (ffi-write-u64 ctx 496 p-sys)
+  (ffi-write-u64 ctx 504 pt0)
+  (ffi-write-u64 ctx 1064 p-pt0)
+  (ffi-write-u64 ctx 1096 p-pdmmio)
+  (ffi-write-u64 ctx 1104 pml4-0)
+  (ffi-write-u64 ctx 1112 pdpt-3)
+  (ffi-write-u64 ctx 1136 p-tss)
+  (ffi-write-u64 ctx 1144 sh)
+  (ffi-write-u64 ctx 1152 (if (fx> f-pres 0) 176 0))
+  (ffi-write-u64 ctx 1160 cap)
+  (ffi-write-u64 ctx 1280 p-pc)
+  0)
+
+;; Populate kern_exec ctx[128..141] kernel physical addresses and ctx[50..60] kglob snapshot.
+(def fs-kern-init-kpa ((ctx int) (kglob int) (p0 int) (p1 int) (p2 int) (p3 int)
+                       (p4 int) (p5 int) (p6 int) (p7 int)) -> i64 !ffi
+  (ffi-write-u64 ctx 1024 p0)
+  (ffi-write-u64 ctx 1032 p1)
+  (ffi-write-u64 ctx 1040 p2)
+  (ffi-write-u64 ctx 1048 p3)
+  (ffi-write-u64 ctx 1056 p4)
+  (ffi-write-u64 ctx 1088 p5)
+  (ffi-write-u64 ctx 1120 p6)
+  (ffi-write-u64 ctx 1128 p7)
+  (ffi-memmove (ffi-ptr-add ctx 400) kglob 88)
+  0)
+
+;; Copy 1 or 2 user physical pages to/from Ring-0 keystore bounce buffer kb via ffi-memmove.
+(def fs-copy-2page ((kb int) (p0 int) (off0 i64) (n0 i64) (p1 int) (n1 i64) (to-u i64)) -> i64 !ffi
+  (let ((u0 (ffi-ptr-add p0 off0)))
+    (if (fx> n0 0)
+      (if (not (fx= to-u 0)) (ffi-memmove u0 kb n0) (ffi-memmove kb u0 n0))
+      0)
+    (if (fx> n1 0)
+      (let ((kb1 (ffi-ptr-add kb n0)))
+        (if (not (fx= to-u 0)) (ffi-memmove p1 kb1 n1) (ffi-memmove kb1 p1 n1)))
+      0)
+    1))
+
+;; Tail-recursive bounded NUL scan returning length <= max-len.
+(def- cstr-len-loop ((s int) (i i64) (mx i64)) -> i64 !ffi
+  (if (or (fx>= i mx) (fx= (ffi-read-u8 s i) 0))
+    i
+    (cstr-len-loop s (fx+ i 1) mx)))
+
+;; Initialize AlienFS heap pointers S, B, G_CKPT, G_FRAME, G_PAD, g_commit_pl from AFS_HEAP_BASE.
+(def fs-files-init-heap ((base int) (out-ptrs int)) -> i64 !ffi
+  (ffi-write-ptr out-ptrs 0 base)
+  (ffi-write-ptr out-ptrs 8 (ffi-ptr-add base 156936))
+  (ffi-write-ptr out-ptrs 16 (ffi-ptr-add base 313872))
+  (ffi-write-ptr out-ptrs 24 (ffi-ptr-add base 346640))
+  (ffi-write-ptr out-ptrs 32 (ffi-ptr-add base 363056))
+  (ffi-write-ptr out-ptrs 40 (ffi-ptr-add base 380928))
+  0)
+
+;; Pack AlienFS verify_policy_view dh[132] header and sio buffer using ffi-memmove.
+(def fs-files-prep-pol ((dh int) (glen int) (d1 int) (d2 int) (sio int) (slen int)
+                        (sp int) (spsz i64) (sl int) (slsz i64)) -> i64 !ffi
+  (ffi-write-u64 dh 0 glen)
+  (ffi-memmove (ffi-ptr-add dh 4) d1 32)
+  (ffi-memmove (ffi-ptr-add dh 36) d2 32)
+  (ffi-write-u64 sio 0 slen)
+  (ffi-write-u64 sio 8 0)
+  (ffi-write-u64 sio 16 0)
+  (ffi-write-u64 sio 24 11)
+  (ffi-memmove (ffi-ptr-add sio 32) sp spsz)
+  (ffi-memmove (ffi-ptr-add sio (fx+ 32 spsz)) sl slsz)
+  0)
+
+;; Return length of NUL-terminated string s capped at max-len bytes.
+(def fs-cstr-len ((s int) (mx i64)) -> i64 !ffi
+  (cstr-len-loop s 0 mx))
+
+(export-c "fs_pack_u64_8" fs-pack-u64-8
+  ((p c-ptr) (a0 u64) (a1 u64) (a2 u64) (a3 u64)
+   (a4 u64) (a5 u64) (a6 u64) (a7 u64)) -> i64)
+(export-c "fs_pack_u64_12" fs-pack-u64-12
+  ((p c-ptr) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64)
+   (a6 u64) (a7 u64) (a8 u64) (a9 u64) (a10 u64) (a11 u64)) -> i64)
+(export-c "fs_pack_u64_14" fs-pack-u64-14
+  ((p c-ptr) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64)
+   (a7 u64) (a8 u64) (a9 u64) (a10 u64) (a11 u64) (a12 u64) (a13 u64)) -> i64)
+(export-c "fs_copy_ptrs15_32" fs-copy-ptrs15-32
+  ((dst c-ptr) (p0 c-ptr) (p1 c-ptr) (p2 c-ptr) (p3 c-ptr) (p4 c-ptr) (p5 c-ptr) (p6 c-ptr)
+   (p7 c-ptr) (p8 c-ptr) (p9 c-ptr) (p10 c-ptr) (p11 c-ptr) (p12 c-ptr) (p13 c-ptr) (p14 c-ptr)) -> i64)
+(export-c "fs_snap_copy_frames" fs-snap-copy-frames
+  ((dst c-ptr) (frames c-ptr) (nframes i64) (total i64)) -> i64)
+(export-c "fs_unpack_sb" fs-unpack-sb
+  ((st c-ptr) (sb64 c-ptr) (sb32 c-ptr) (uuid c-ptr)) -> i64)
+(export-c "fs_kern_init_ctx" fs-kern-init-ctx
+  ((ctx c-ptr) (mode u64) (a0 u64) (a1 u64) (sh i64) (f_pres i64) (cap u64)
+   (p_pml4 u64) (p_sys u64) (pt0 u64) (p_pt0 u64) (p_pdmmio u64)
+   (pml4_0 u64) (pdpt_3 u64) (p_tss u64) (p_pc u64)) -> i64)
+(export-c "fs_kern_init_kpa" fs-kern-init-kpa
+  ((ctx c-ptr) (kglob c-ptr) (p0 u64) (p1 u64) (p2 u64) (p3 u64)
+   (p4 u64) (p5 u64) (p6 u64) (p7 u64)) -> i64)
+(export-c "fs_copy_2page" fs-copy-2page
+  ((kb c-ptr) (p0 c-ptr) (off0 i64) (n0 i64) (p1 c-ptr) (n1 i64) (to_u i64)) -> i64)
+(export-c "fs_files_init_heap" fs-files-init-heap
+  ((base c-ptr) (out_ptrs c-ptr)) -> i64)
+(export-c "fs_files_prep_pol" fs-files-prep-pol
+  ((dh c-ptr) (glen u64) (d1 c-ptr) (d2 c-ptr) (sio c-ptr) (slen u64)
+   (sp c-ptr) (spsz i64) (sl c-ptr) (slsz i64)) -> i64)
+(export-c "fs_cstr_len" fs-cstr-len
+  ((s c-ptr) (mx i64)) -> i64)

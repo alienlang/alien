@@ -1,19 +1,16 @@
 /* AlienOS unified x86-64 kernel: freestanding platform trampoline. Per-CPU GDT/TSS/IST/GS_BASE,
  * XSAVE/FXSAVE switching, SYSCALL MSRs, SMEP/SMAP/PCID, 4 KiB W^X kernel mappings, SMP bring-up,
  * AP loop, protection audit, and LAPIC-timer scheduler live in MIR-verified Typed Alien-S leaves
- * (kernel_emit.aln + capstone_kcore{,2,3,4,5,6}_leaves.aln). */
+ * (kernel_emit.aln + capstone_kcore{,2,3,4,5,6,7}_leaves.aln). */
 #include "kernel.h"
 
 extern void isr_0(void), isr_1(void), isr_2(void), isr_3(void), isr_4(void), isr_5(void),
-    isr_6(void);
-extern void isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void),
-    isr_13(void);
-extern void isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void), isr_19(void),
-    isr_20(void);
-extern void isr_21(void), isr_48(void), isr_64(void), isr_65(void), isr_80(void), isr_81(void),
-    isr_82(void), isr_83(void), isr_255(void);
-extern void isr_other(void), syscall_entry(void);
-extern void fpu_save_area(void *area, int xsave), fpu_restore_area(void *area, int xsave);
+    isr_6(void), isr_7(void), isr_8(void), isr_9(void), isr_10(void), isr_11(void), isr_12(void),
+    isr_13(void), isr_14(void), isr_15(void), isr_16(void), isr_17(void), isr_18(void),
+    isr_19(void), isr_20(void), isr_21(void), isr_48(void), isr_64(void), isr_65(void),
+    isr_80(void), isr_81(void), isr_82(void), isr_83(void), isr_255(void), isr_other(void),
+    syscall_entry(void), fpu_save_area(void *area, int xsave),
+    fpu_restore_area(void *area, int xsave);
 extern u8 __kernel_text_start[], __kernel_text_end[], __kernel_ro_end[], __alien_leaves_vma[],
     __alien_leaves_end[];
 extern u64 kernel_pd[512], kernel_pd_mmio[512];
@@ -60,77 +57,16 @@ static _Alignas(4096) u64 kernel_pt[3][512];
 static _Alignas(16) u64 gdt[MAX_CPUS][9];
 static _Alignas(16) u8 tss[MAX_CPUS][104], idt[256][16], rsp0_stacks[MAX_CPUS][16384],
     ist_stacks[MAX_CPUS][5][8192];
-static _Alignas(64) u8 fpu_area[ST_ND][4096];
+_Alignas(64) u8 fpu_area[ST_ND][4096];
 _Static_assert(sizeof(tss) == MAX_CPUS * 104 && sizeof(idt) == 4096 &&
                    sizeof(rsp0_stacks[0]) == 16384 && sizeof(ist_stacks[0]) == 40960,
                "TSS/IDT/stack stride ABI mismatch with capstone_kcore6_leaves.aln");
-static void (*volatile g_s1_par_fn)(unsigned cpu, void *ctx);
-static void *volatile g_s1_par_ctx;
+void (*volatile g_s1_par_fn)(unsigned cpu, void *ctx);
+void *volatile g_s1_par_ctx;
 
 static i64 kc6_op(void *a, i64 al, void *b, i64 bl, u64 w0, u64 w1, u64 op) {
   u64 w[3] = {w0, w1, op};
   return kc6_leaf_call((u8 *)a, al, (u8 *)b, bl, (u8 *)w, sizeof w);
-}
-
-/* ---- Core freestanding hardware primitives ---- */
-void *memset(void *dst, int byte, size_t len) {
-  void *d = dst;
-  __asm__ volatile("rep stosb" : "+D"(d), "+c"(len) : "a"((u8)byte) : "memory");
-  return dst;
-}
-void *memcpy(void *dst, const void *src, size_t len) {
-  void *d = dst;
-  __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(len) : : "memory");
-  return dst;
-}
-unsigned cpu_id(void) {
-  u64 c;
-  __asm__ volatile("mov %%gs:8, %0" : "=r"(c));
-  return (unsigned)c;
-}
-void spin_lock(volatile u32 *l) {
-  while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE))
-    while (*l)
-      __asm__ volatile("pause" ::: "memory");
-}
-u64 spin_lock_irqsave(volatile u32 *l) {
-  u64 rf;
-  __asm__ volatile("pushfq; popq %0; cli" : "=r"(rf)::"memory");
-  spin_lock(l);
-  return rf;
-}
-void spin_unlock_irqrestore(volatile u32 *l, u64 rf) {
-  spin_unlock(l);
-  if (rf & 0x200ull)
-    __asm__ volatile("sti" ::: "memory");
-}
-u64 clock_ns(void) {
-  u64 w[5] = {rdtsc(), boot_tsc, tsc_khz, 0, 15};
-  return (u64)kc6_leaf_call(0, 0, 0, 0, (u8 *)w, sizeof w);
-}
-void fpu_scrub(unsigned d) { (void)kc6_op(fpu_area[d], sizeof fpu_area[0], 0, 0, 0, 0, 105); }
-void check_entry_flags(void) {
-  u64 f;
-  __asm__ volatile("pushfq; pop %0" : "=r"(f));
-  if (f & ((1ull << 10) | (1ull << 18))) {
-    __atomic_add_fetch(&flag_leaks, 1, __ATOMIC_RELAXED);
-    __asm__ volatile("cld\n\tpushfq\n\tandq $~0x40000, (%%rsp)\n\tpopfq" ::: "cc", "memory");
-  }
-}
-void uart_write(const char *s, size_t n) {
-  while (n) {
-    size_t c = n > 256 ? 256 : n;
-    n -= c;
-    while (!(uk_in8(0x3fd) & 0x20))
-      __asm__ volatile("pause" ::: "memory");
-    __asm__ volatile("rep outsb" : "+S"(s), "+c"(c) : "d"((u16)0x3f8) : "memory");
-  }
-}
-void print(const char *s) {
-  size_t n = 0;
-  while (s[n])
-    ++n;
-  uart_write(s, n);
 }
 void emit_fmt(i64 kind, const void *a, i64 alen, const void *b, i64 blen, const void *hdr,
               size_t hlen) {
@@ -143,62 +79,20 @@ void emit_fmt(i64 kind, const void *a, i64 alen, const void *b, i64 blen, const 
   if (n > 0)
     uart_write((const char *)buf, (size_t)n);
 }
-void num(u64 v) {
-  i64 a[2] = {(i64)v, 0};
-  emit_fmt(9, a, 0, a, sizeof a, 0, 0);
-}
-void kv(const char *k, u64 v) {
-  u8 buf[96];
-  size_t kl = 0;
-  while (k[kl])
-    ++kl;
-  i64 n = kc6_op(buf, sizeof buf, (void *)k, (i64)kl + 1, v, 0, 120);
-  if (n > 0)
-    uart_write((const char *)buf, (size_t)n);
-}
-_Noreturn void poweroff(int failure) {
-  while (!(uk_in8(0x3fd) & 0x40))
-    __asm__ volatile("pause" ::: "memory");
-  (void)uk_out16(G_SHUTDOWN_PORT, failure ? 0x2001 : 0x2000);
-  for (;;)
-    __asm__ volatile("cli; hlt");
-}
-_Noreturn void panic(const char *why) {
-  __asm__ volatile("cli");
-  spin_lock(&print_lock);
-  print("kernel panic: ");
-  print(why);
-  print("\n");
-  poweroff(1);
-}
 
 /* ---- Unified HW/ISA trampoline driving MIR-verified kc7_kern_step / kc7_shell_kern ---- */
 i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out_extra) {
-  static const void *const kpa[8] = {__kernel_text_start, __kernel_text_end,  __kernel_ro_end,
-                                     __alien_leaves_vma,  __alien_leaves_end, kernel_pdpt,
-                                     ist_stacks,          rsp0_stacks};
   int sh = mode == 18;
-  u64 ctx[168] = {sh ? 0 : mode,
-                  [13] = a0,
-                  [14] = a1,
-                  [61] = (u64)(uintptr_t)kernel_pml4,
-                  [62] = (u64)(uintptr_t)syscall_entry,
-                  [63] = kernel_pt[0][0],
-                  [133] = (u64)(uintptr_t)kernel_pt[0],
-                  [137] = (u64)(uintptr_t)kernel_pd_mmio,
-                  [138] = kernel_pml4[0],
-                  [139] = kernel_pdpt[3],
-                  [142] = (u64)(uintptr_t)tss,
-                  [143] = (u64)sh,
-                  [144] = f ? 176 : 0,
-                  [145] = cap,
-                  [160] = (u64)(uintptr_t)percpu};
-  for (unsigned i = 0; i < 5; ++i)
-    ctx[128 + i] = (u64)(uintptr_t)kpa[i];
-  ctx[136] = (u64)(uintptr_t)kpa[5];
-  ctx[140] = (u64)(uintptr_t)kpa[6];
-  ctx[141] = (u64)(uintptr_t)kpa[7];
-  memcpy(ctx + 50, kglob, 11 * 8);
+  u64 ctx[168] = {0};
+  fs_kern_init_ctx(ctx, mode, a0, a1, sh, f != 0, cap, (u64)(uintptr_t)kernel_pml4,
+                   (u64)(uintptr_t)syscall_entry, kernel_pt[0][0], (u64)(uintptr_t)kernel_pt[0],
+                   (u64)(uintptr_t)kernel_pd_mmio, kernel_pml4[0], kernel_pdpt[3],
+                   (u64)(uintptr_t)tss, (u64)(uintptr_t)percpu);
+  fs_kern_init_kpa(ctx, kglob, (u64)(uintptr_t)__kernel_text_start,
+                   (u64)(uintptr_t)__kernel_text_end, (u64)(uintptr_t)__kernel_ro_end,
+                   (u64)(uintptr_t)__alien_leaves_vma, (u64)(uintptr_t)__alien_leaves_end,
+                   (u64)(uintptr_t)kernel_pdpt, (u64)(uintptr_t)ist_stacks,
+                   (u64)(uintptr_t)rsp0_stacks);
   u8 *const base[19] = {(u8 *)&kctl,
                         st,
                         mbox,
@@ -324,11 +218,8 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
                          : kc6_leaf_call(pa, (i64)ctx[150], pb, (i64)ctx[153], pc, (i64)ctx[156]));
       } else if (c[0] == 0) {
         u8 *cmd = c[1] ? (u8 *)(uintptr_t)c[1] : 0;
-        i64 cl = 0;
-        while (cmd && cmd[cl])
-          ++cl;
-        *rvp = (u64)kc6_leaf_call((u8 *)(uintptr_t)boot_info, 56, cmd, cmd ? cl + 1 : 0,
-                                  (u8 *)(ctx + 32), 32);
+        *rvp = (u64)kc6_leaf_call((u8 *)(uintptr_t)boot_info, 56, cmd,
+                                  cmd ? fs_cstr_len(cmd, 4096) + 1 : 0, (u8 *)(ctx + 32), 32);
       } else if (c[0] == 1) {
         void (*const addrs[31])(void) = {isr_other, isr_0,  isr_1,  isr_2,  isr_3,  isr_4,  isr_5,
                                          isr_6,     isr_7,  isr_8,  isr_9,  isr_10, isr_11, isr_12,
@@ -421,25 +312,4 @@ i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out
       emit_fmt((i64)c[0], base[ctx[148]] + ctx[149], (i64)ctx[150], base[ctx[151]] + ctx[152],
                (i64)ctx[153], ctx[156] ? (base[ctx[154]] + ctx[155]) : 0, (size_t)ctx[156]);
   }
-}
-
-void stage1_par_run(void (*fn)(unsigned cpu, void *ctx), void *ctx) {
-  __atomic_store_n(&g_s1_par_fn, fn, __ATOMIC_RELEASE);
-  __atomic_store_n(&g_s1_par_ctx, ctx, __ATOMIC_RELEASE);
-  (void)kern_exec(11, 0, 0, 0, 0, 0, 0);
-  __atomic_store_n(&g_s1_par_fn, 0, __ATOMIC_RELEASE);
-}
-void trap_dispatch(u64 *f) {
-  check_entry_flags();
-  (void)kern_exec(2, cpu_id(), 0, f, 0, 0, 0);
-}
-_Noreturn void ap_main(u64 apic) {
-  (void)kern_exec(1, apic, 0, 0, 0, 0, 0);
-  for (;;)
-    __asm__ volatile("cli; hlt");
-}
-_Noreturn void kernel_main(void) {
-  (void)kern_exec(0, 0, 0, 0, 0, 0, 0);
-  for (;;)
-    __asm__ volatile("cli; hlt");
 }
