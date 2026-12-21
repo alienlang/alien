@@ -5400,197 +5400,512 @@
       (let ((v (rv-parse-nat-auto (sub str i ed))))
         (if (null v) nil (cons v ed))))))
 
-;; Scan a double-quoted string literal starting right after the opening '"' at pos, skipping \" escapes.
-;; Returns the byte index right after the closing '"', or n if unterminated.
-(def rv-bpf-scan-str (text pos n)
-  (cond
-    ((fx>= pos n) n)
-    ((fx= (byte text pos) 92) (rv-bpf-scan-str text (fx+ pos 2) n))
-    ((fx= (byte text pos) 34) (fx+ pos 1))
-    (t (rv-bpf-scan-str text (fx+ pos 1) n))))
+;; True when `x` is a Lisp symbol whose name equals `name`.
+(def rv-sexp-sym-eq-p (x name)
+  (and (symbolp x) (equal (str x) name)))
 
-;; Single-pass O(n) string-escape decoder (`\\`, `\"`, `\n`, `\t`, `\r`) for compacted `(parse-s ...)` payloads.
-(def rv-unescape-str-loop (s span pos n acc)
+;; True when `xs` is a proper list of exact length `k` in O(k) time.
+(def rv-list-len-is-p (xs k)
   (cond
-    ((fx>= pos n)
-     (bytes-concat (reverse (if (fx> pos span) (cons (sub s span pos) acc) acc))))
-    ((not (fx= (byte s pos) 92))
-     (rv-unescape-str-loop s span (fx+ pos 1) n acc))
+    ((fx= k 0) (null xs))
+    ((not (pairp xs)) nil)
+    (t (rv-list-len-is-p (cdr xs) (fx- k 1)))))
+
+;; True when `xs` has at least `k` leading cons cells in O(k) time.
+(def rv-list-len-ge-p (xs k)
+  (cond
+    ((fx<= k 0) t)
+    ((not (pairp xs)) nil)
+    (t (rv-list-len-ge-p (cdr xs) (fx- k 1)))))
+
+;; True when `x` is a non-negative integer (Alien's `numberp` excludes `f64`).
+(def rv-nonneg-int-p (x)
+  (and (numberp x) (>= x 0)))
+
+;; Reverse list `xs` onto `acc` (prepending any non-nil improper tail) in O(|xs|).
+(def rv-ast-rev-onto (xs acc)
+  (cond
+    ((null xs) acc)
+    ((pairp xs) (rv-ast-rev-onto (cdr xs) (cons (car xs) acc)))
+    (t (cons xs acc))))
+
+;; Push elements of list `xs` onto worklist `rest` in left-to-right order in O(|xs|).
+(def rv-push-elems (xs rest)
+  (rv-ast-rev-onto (rv-ast-rev-onto xs nil) rest))
+
+;; True when `x` is a symbol or case-insensitive string matching Alien-S keyword `name`.
+(def rv-rt-kw-eq-p (x name)
+  (or (rv-sexp-sym-eq-p x name)
+      (and (stringp x) (equal (string-downcase x) name))))
+
+;; True when `x` is a string or symbol matching exact runtime label `name`.
+(def rv-rt-lbl-eq-p (x name)
+  (or (equal x name) (rv-sexp-sym-eq-p x name)))
+
+;; True when `x` is a `(routine "rt_build_seccomp_bpf" ...)` form (matching
+;; `xa-air-rt-routine-name`, including string heads and symbol labels).
+(def rv-bpf-routine-node-p (x)
+  (and (pairp x)
+       (pairp (cdr x))
+       (rv-rt-kw-eq-p (car x) "routine")
+       (rv-rt-lbl-eq-p (nth 1 x) "rt_build_seccomp_bpf")))
+
+;; True when list `xs` contains a string or symbol matching exact runtime label `name`.
+(def rv-bpf-list-has-lbl-p (xs name)
+  (cond
+    ((not (pairp xs)) nil)
+    ((rv-rt-lbl-eq-p (car xs) name) t)
+    (t (rv-bpf-list-has-lbl-p (cdr xs) name))))
+
+;; True when `x` is an `(entry ... "rt_build_seccomp_bpf" ...)` routine alias attribute.
+(def rv-bpf-entry-alias-p (x)
+  (and (pairp x)
+       (rv-rt-kw-eq-p (car x) "entry")
+       (rv-bpf-list-has-lbl-p (cdr x) "rt_build_seccomp_bpf")))
+
+;; Skip leading ASCII whitespace and `;` Lisp line comments in `s` from `i` to `n`.
+(def rv-skip-lisp-ws-cmt (s i n)
+  (let ((p (rv-skip-ws s i n)))
+    (cond
+      ((fx>= p n) p)
+      ((fx= (byte s p) 59)
+       (let ((nl (bytes-find-byte s p 10)))
+         (if (fx< nl 0) n (rv-skip-lisp-ws-cmt s (fx+ nl 1) n))))
+      (t p))))
+
+;; True when string `s` parses via `try-parse-lisp` to a first form defining or aliasing
+;; `rt_build_seccomp_bpf` (matching `xa-air-rt-parse-s-eval`).
+(def rv-str-bpf-routine-p (s)
+  (let ((p (rv-skip-lisp-ws-cmt s 0 (len s))))
+    (if (not (and (fx< p (len s)) (fx= (byte s p) 40)))
+      nil
+      (let ((pr (try-parse-lisp s)))
+        (and (eq (at pr 0) 'ok)
+             (pairp (at pr 1))
+             (or (rv-bpf-routine-node-p (car (at pr 1)))
+                 (rv-ast-any-p (list (car (at pr 1))) rv-bpf-entry-alias-p)))))))
+
+;; Validate exact 6-element `(parse-s "rt_build_seccomp_bpf" ps rets attrs src)` shape,
+;; parse runtime slot 5 (`xa-air-rt-parse-s-eval`), and return its inner routine or nil.
+(def rv-parse-s-bpf-routine (form)
+  (if (not (and (rv-list-len-is-p form 6)
+                (rv-sexp-sym-eq-p (nth 0 form) "parse-s")
+                (equal (nth 1 form) "rt_build_seccomp_bpf")
+                (or (null (nth 2 form)) (pairp (nth 2 form)))
+                (or (null (nth 3 form)) (pairp (nth 3 form)))
+                (or (null (nth 4 form))
+                    (and (pairp (nth 4 form))
+                         (rv-sexp-sym-eq-p (car (nth 4 form)) "attrs")))
+                (stringp (nth 5 form))))
+    nil
+    (let ((p (try-parse-lisp (nth 5 form))))
+      (if (and (eq (at p 0) 'ok) (rv-list-len-is-p (at p 1) 1))
+        (let ((inner (car (at p 1))))
+          (if (and (rv-list-len-ge-p inner 5)
+                   (rv-sexp-sym-eq-p (car inner) "routine")
+                   (equal (nth 1 inner) "rt_build_seccomp_bpf"))
+            inner
+            nil))
+        nil))))
+
+;; Extract the direct entry list from `(def[-]? <name> () (quote (<entries>)))`, or nil.
+(def rv-bpf-table-entries (def-form)
+  (if (and (rv-list-len-is-p def-form 4) (null (nth 2 def-form)))
+    (let ((body (nth 3 def-form)))
+      (if (and (rv-list-len-is-p body 2)
+               (rv-sexp-sym-eq-p (car body) "quote")
+               (pairp (nth 1 body)))
+        (nth 1 body)
+        nil))
+    nil))
+
+;; Scan direct elements of `entries` for a unique valid `rt_build_seccomp_bpf` routine or
+;; `parse-s` entry (checking both slot-1 labels and slot-5 payloads), returning
+;; `(ok . routine)` or `(err . msg)`.
+(def rv-find-bpf-in-entries (entries found)
+  (cond
+    ((null entries)
+     (if (null found)
+       (cons 'err (cat "Live seccomp-bpf parity gate: missing rt_build_seccomp_bpf "
+                       "in xa-air-rt-w2s-iso-g-1!"))
+       (cons 'ok found)))
+    ((not (pairp entries))
+     (cons 'err (cat "Live seccomp-bpf parity gate: improper routine table in "
+                     "xa-air-rt-w2s-iso-g-1!")))
     (t
-     (let ((acc1 (if (fx> pos span) (cons (sub s span pos) acc) acc)))
-       (if (fx>= (fx+ pos 1) n)
-         (bytes-concat (reverse (cons "\\" acc1)))
-         (let* ((nx (byte s (fx+ pos 1)))
-                (ch (cond
-                      ((fx= nx 92) "\\")
-                      ((fx= nx 34) "\"")
-                      ((fx= nx 110) "\n")
-                      ((fx= nx 116) "\t")
-                      ((fx= nx 114) "\r")
-                      (t (sub s (fx+ pos 1) (fx+ pos 2))))))
-           (rv-unescape-str-loop s (fx+ pos 2) (fx+ pos 2) n (cons ch acc1))))))))
-
-;; Decode Lisp string escapes in s in a single pass.
-(def rv-unescape-str (s)
-  (rv-unescape-str-loop s 0 0 (len s) nil))
-
-;; Return the comment-stripped source of the portable runtime's `rt_build_seccomp_bpf` routine (either plain
-;; `(routine "rt_build_seccomp_bpf" ...)` or compacted `(parse-s ... "(routine\"rt_build_seccomp_bpf\"...")`), or nil.
-(def rv-rt-bpf-routine-text (code)
-  (let ((st (string-find code "(routine \"rt_build_seccomp_bpf\"" 0)))
-    (if (fx>= st 0)
-      (let ((nx (string-find code "(routine " (fx+ st 9))))
-        (sub code st (if (fx< nx 0) (len code) nx)))
-      (let ((ps (string-find code "(routine\\\"rt_build_seccomp_bpf\\\"" 0)))
-        (if (fx< ps 0)
-          nil
-          (let* ((n (len code))
-                 (ed (rv-bpf-scan-str code ps n))
-                 (raw-end (if (and (fx> ed ps) (fx= (byte code (fx- ed 1)) 34)) (fx- ed 1) ed)))
-            (rv-unescape-str (sub code ps raw-end))))))))
-
-;; Scan one bare BPF token starting at pos up to whitespace, '(', ')', or '"'.
-(def rv-bpf-scan-word (text pos n)
-  (if (fx>= pos n)
-    n
-    (let ((c (byte text pos)))
-      (if (or (rv-ws-p c) (fx= c 40) (fx= c 41) (fx= c 34))
-        pos
-        (rv-bpf-scan-word text (fx+ pos 1) n)))))
-
-;; Single-pass tokenizer for BPF routine text that keeps "..." string literals intact as single tokens.
-(def rv-bpf-tok-scan (text pos n acc)
-  (let ((p (rv-skip-ws text pos n)))
-    (if (fx>= p n)
-      (reverse acc)
-      (let ((c (byte text p)))
-        (cond
-          ((fx= c 40) (rv-bpf-tok-scan text (fx+ p 1) n (cons "(" acc)))
-          ((fx= c 41) (rv-bpf-tok-scan text (fx+ p 1) n (cons ")" acc)))
-          ((fx= c 34)
-           (let ((ed (rv-bpf-scan-str text (fx+ p 1) n)))
-             (rv-bpf-tok-scan text ed n (cons (sub text p ed) acc))))
-          (t
-           (let ((ed (rv-bpf-scan-word text p n)))
-             (rv-bpf-tok-scan text ed n (cons (sub text p ed) acc)))))))))
-
-;; Split routine text into paren, intact quoted-string, and word tokens.
-(def rv-bpf-tokens (text)
-  (rv-bpf-tok-scan text 0 (len text) nil))
-
-;; Drop up to n tokens from the front of toks.
-(def rv-bpf-drop-toks (toks n)
-  (if (or (fx<= n 0) (null toks)) toks (rv-bpf-drop-toks (cdr toks) (fx- n 1))))
-
-;; Skip one balanced parenthesized token sequence starting at "(" and return the tokens right after its matching ")".
-(def rv-bpf-skip-sexp (toks depth)
-  (cond
-    ((null toks) nil)
-    ((equal (car toks) "(") (rv-bpf-skip-sexp (cdr toks) (fx+ depth 1)))
-    ((equal (car toks) ")")
-     (if (fx<= depth 1) (cdr toks) (rv-bpf-skip-sexp (cdr toks) (fx- depth 1))))
-    (t (rv-bpf-skip-sexp (cdr toks) depth))))
-
-;; Scan inside a compacted `($x2 NAME (if a64 A64 X64) ...)` binding form up to its closing ")".
-;; Returns `(cons env rest-toks)`.
-(def rv-bpf-x64-scan-x2 (toks env)
-  (cond
-    ((null toks) (cons env nil))
-    ((equal (car toks) ")") (cons env (cdr toks)))
-    ((equal (car toks) "(") (rv-bpf-x64-scan-x2 (rv-bpf-skip-sexp toks 0) env))
-    ((and (equal (nth 1 toks) "(") (equal (nth 2 toks) "if")
-          (equal (nth 3 toks) "a64") (equal (nth 6 toks) ")"))
-     (let ((v (rv-parse-nat-auto (nth 5 toks))))
-       (rv-bpf-x64-scan-x2 (rv-bpf-drop-toks toks 7) (if (null v) env (put env (car toks) v)))))
-    (t (rv-bpf-x64-scan-x2 (cdr toks) env))))
-
-;; Scan inside a `(let (...) ...)` or `(let* (...) ...)` binding list up to its closing ")".
-;; Returns `(cons env rest-toks)`.
-(def rv-bpf-x64-scan-let-list (toks env)
-  (cond
-    ((null toks) (cons env nil))
-    ((equal (car toks) ")") (cons env (cdr toks)))
-    ((equal (car toks) "(")
-     (cond
-       ((equal (nth 1 toks) "$x2")
-        (let ((r (rv-bpf-x64-scan-x2 (cddr toks) env)))
-          (rv-bpf-x64-scan-let-list (cdr r) (car r))))
-       ((and (not (equal (nth 1 toks) "(")) (not (equal (nth 1 toks) ")"))
-             (equal (nth 2 toks) "i64") (equal (nth 3 toks) "(") (equal (nth 4 toks) "if")
-             (equal (nth 5 toks) "a64") (equal (nth 8 toks) ")") (equal (nth 9 toks) ")"))
-        (let ((v (rv-parse-nat-auto (nth 7 toks))))
-          (rv-bpf-x64-scan-let-list (rv-bpf-skip-sexp toks 0)
-            (if (null v) env (put env (nth 1 toks) v)))))
-       (t (rv-bpf-x64-scan-let-list (rv-bpf-skip-sexp toks 0) env))))
-    (t (rv-bpf-x64-scan-let-list (cdr toks) env))))
-
-;; Collect the x86-64 arm of `(NAME i64 (if a64 A64 X64))` and `($x2 ... NAME (if a64 A64 X64) ...)` bindings
-;; strictly inside `let` / `let*` binding lists (never from expression bodies).
-(def rv-bpf-x64-bindings (toks env)
-  (cond
-    ((null toks) env)
-    ((and (equal (car toks) "(")
-          (or (equal (nth 1 toks) "let") (equal (nth 1 toks) "let*"))
-          (equal (nth 2 toks) "("))
-     (let ((r (rv-bpf-x64-scan-let-list (cdr (cddr toks)) env)))
-       (rv-bpf-x64-bindings (cdr r) (car r))))
-    (t (rv-bpf-x64-bindings (cdr toks) env))))
-
-;; Resolve one emitted BPF operand: a numeric literal or an x86-64-bound variable (nil when unresolvable).
-(def rv-bpf-operand (tok env)
-  (if (has env tok) (get env tok) (rv-parse-nat-auto tok)))
-
-;; Extract every `(call-void "rt_w2s_emit_bpf_ins" bi IDX CODE JT JF K)` as #(code jt jf k) for the x86-64 filter,
-;; requiring the emitted indices to run 0, 1, 2, ... in order; returns ('ok . insns) or ('err . msg).
-(def rv-extract-rt-bpf-loop (toks env idx acc)
-  (cond
-    ((null toks) (cons 'ok (reverse acc)))
-    ((and (equal (car toks) "(") (pairp (cdr toks)) (equal (nth 1 toks) "call-void")
-          (equal (nth 2 toks) "\"rt_w2s_emit_bpf_ins\""))
-     (let* ((i (rv-parse-nat-auto (nth 4 toks)))
-            (c (rv-bpf-operand (nth 5 toks) env))
-            (jt (rv-bpf-operand (nth 6 toks) env))
-            (jf (rv-bpf-operand (nth 7 toks) env))
-            (k (rv-bpf-operand (nth 8 toks) env)))
+     (let ((e (car entries)) (rest (cdr entries)))
        (cond
-         ((or (null i) (null c) (null jt) (null jf) (null k) (not (equal (nth 9 toks) ")")))
-          (cons 'err (cat "Live seccomp-bpf parity gate: unresolvable rt_w2s_emit_bpf_ins operands at index " (str idx))))
-         ((not (fx= i idx))
-          (cons 'err (cat "Live seccomp-bpf parity gate: rt_w2s_emit_bpf_ins index " (str i) " out of order (expected "
-                          (str idx) ")")))
-         (t (rv-extract-rt-bpf-loop (cdr toks) env (fx+ idx 1) (cons (vec c jt jf k) acc))))))
-    (t (rv-extract-rt-bpf-loop (cdr toks) env idx acc))))
+         ((rv-bpf-routine-node-p e)
+          (cond
+            ((not (null found))
+             (cons 'err (cat "Live seccomp-bpf parity gate: duplicate "
+                             "rt_build_seccomp_bpf in xa-air-rt-w2s-iso-g-1!")))
+            ((not (and (rv-sexp-sym-eq-p (car e) "routine")
+                       (equal (nth 1 e) "rt_build_seccomp_bpf")
+                       (rv-list-len-ge-p e 5)))
+             (cons 'err (cat "Live seccomp-bpf parity gate: malformed routine "
+                             "rt_build_seccomp_bpf!")))
+            (t (rv-find-bpf-in-entries rest e))))
+         ((and (pairp e)
+               (rv-sexp-sym-eq-p (car e) "parse-s")
+               (or (rv-rt-lbl-eq-p (nth 1 e) "rt_build_seccomp_bpf")
+                   (and (stringp (nth 5 e))
+                        (rv-str-bpf-routine-p (nth 5 e)))))
+          (let ((r (rv-parse-s-bpf-routine e)))
+            (cond
+              ((not (null found))
+               (cons 'err (cat "Live seccomp-bpf parity gate: duplicate "
+                               "rt_build_seccomp_bpf in xa-air-rt-w2s-iso-g-1!")))
+              ((null r)
+               (cons 'err (cat "Live seccomp-bpf parity gate: malformed parse-s "
+                               "rt_build_seccomp_bpf!")))
+              (t (rv-find-bpf-in-entries rest r)))))
+         (t (rv-find-bpf-in-entries rest found)))))))
 
-;; Parse `abbrev <Name> : Nat := <val>` constants from stripped alien_security_invariants.lean lines.
+;; True when AST node `x` is the exact zero-argument call `(<name>)`.
+(def rv-zero-arg-call-p (x name)
+  (and (rv-list-len-is-p x 1) (rv-sexp-sym-eq-p (car x) name)))
+
+;; True when unique top-level def `caller` in `dm` has an evaluated call `(<callee>)`.
+(def rv-def-calls-p (dm caller callee)
+  (let ((f (rv-unique-def dm caller)))
+    (and (not (null f))
+         (rv-ast-any-p (cdr (cdr (cdr f)))
+           (lambda (x) (rv-zero-arg-call-p x callee))))))
+
+;; Single-pass O(N) head-only count of all `rt_build_seccomp_bpf` routine definitions,
+;; `parse-s` entries (by slot-1 label or slot-5 inner routine name), bare routine strings,
+;; and `(entry ...)` aliases across `wl` (including quoted forms).
+(def rv-count-rt-bpf-nodes (wl cnt)
+  (if (null wl)
+    cnt
+    (let ((x (car wl)) (rest (cdr wl)))
+      (cond
+        ((stringp x)
+         (rv-count-rt-bpf-nodes rest (if (rv-str-bpf-routine-p x) (fx+ cnt 1) cnt)))
+        ((not (pairp x))
+         (rv-count-rt-bpf-nodes rest cnt))
+        ((or (rv-bpf-routine-node-p x) (rv-bpf-entry-alias-p x))
+         (rv-count-rt-bpf-nodes (rv-push-elems (cdr x) rest) (fx+ cnt 1)))
+        ((and (rv-sexp-sym-eq-p (car x) "parse-s")
+              (rv-rt-lbl-eq-p (nth 1 x) "rt_build_seccomp_bpf"))
+         (let ((s5-bpf (and (stringp (nth 5 x)) (rv-str-bpf-routine-p (nth 5 x)))))
+           (rv-count-rt-bpf-nodes (rv-push-elems (cdr x) rest)
+             (if s5-bpf cnt (fx+ cnt 1)))))
+        (t (rv-count-rt-bpf-nodes (rv-push-elems x rest) cnt))))))
+
+;; Parse `code` and bind strictly to the unique live `xa-air-rt-w2s-iso-g-1` definition
+;; wired into both eager and lazy Wave-2 sandbox routine exports, rejecting duplicates,
+;; shadowed defs, and quoted/quasiquoted decoys.
+(def rv-find-rt-bpf-form (code)
+  (let ((p (try-parse-lisp code)))
+    (if (not (eq (at p 0) 'ok))
+      (cons 'err "Live seccomp-bpf parity gate: failed to parse src/xa_air_rt_w2_sb.aln!")
+      (let* ((forms (at p 1))
+             (dm (rv-index-top-defs forms (map)))
+             (g1 (rv-unique-def dm "xa-air-rt-w2s-iso-g-1"))
+             (entries (if (null g1) nil (rv-bpf-table-entries g1))))
+        (cond
+          ((null g1)
+           (cons 'err (cat "Live seccomp-bpf parity gate: missing or duplicate "
+                           "xa-air-rt-w2s-iso-g-1 in src/xa_air_rt_w2_sb.aln!")))
+          ((not (and (rv-def-calls-p dm "xa-air-rt-w2s-iso-raw" "xa-air-rt-w2s-iso-g-1")
+                     (rv-def-calls-p dm "xa-air-rt-w2s-iso-routines"
+                       "xa-air-rt-w2s-iso-raw")
+                     (rv-def-calls-p dm "xa-air-rt-w2s-routines"
+                       "xa-air-rt-w2s-iso-routines")
+                     (rv-def-calls-p dm "xa-air-rt-w2s-routines-lazy"
+                       "xa-air-rt-w2s-iso-raw")))
+           (cons 'err (cat "Live seccomp-bpf parity gate: xa-air-rt-w2s-iso-g-1 is not "
+                           "uniquely wired into live Wave-2 sandbox routine exports!")))
+          ((null entries)
+           (cons 'err (cat "Live seccomp-bpf parity gate: xa-air-rt-w2s-iso-g-1 must be "
+                           "a 0-arg def returning a quoted routine list!")))
+          ((fx> (rv-count-rt-bpf-nodes forms 0) 1)
+           (cons 'err (cat "Live seccomp-bpf parity gate: duplicate or decoy "
+                           "rt_build_seccomp_bpf form in src/xa_air_rt_w2_sb.aln!")))
+          (t (rv-find-bpf-in-entries entries nil)))))))
+
+;; Extract non-negative integer x86-64 arm from `(if a64 A64_INT X64_INT)`, or nil.
+(def rv-bpf-x64-if-val (expr)
+  (if (and (rv-list-len-is-p expr 4)
+           (rv-sexp-sym-eq-p (nth 0 expr) "if")
+           (rv-sexp-sym-eq-p (nth 1 expr) "a64")
+           (rv-nonneg-int-p (nth 2 expr))
+           (rv-nonneg-int-p (nth 3 expr)))
+    (nth 3 expr)
+    nil))
+
+;; Reverse proper list `xs` pairing each element with lexical `env` onto `acc`,
+;; returning `(ok . rev)` or `(err . msg)` on improper lists.
+(def rv-bpf-rev-scoped-strict (xs env acc)
+  (cond
+    ((null xs) (cons 'ok acc))
+    ((pairp xs) (rv-bpf-rev-scoped-strict (cdr xs) env (cons (cons env (car xs)) acc)))
+    (t (cons 'err "Live seccomp-bpf parity gate: improper form list"))))
+
+;; Push proper list `xs` paired with `env` onto `rest` in left-to-right order in O(|xs|).
+(def rv-bpf-push-scoped-strict (xs env rest)
+  (let ((r (rv-bpf-rev-scoped-strict xs env nil)))
+    (if (not (eq (car r) 'ok))
+      r
+      (cons 'ok (rv-ast-rev-onto (cdr r) rest)))))
+
+;; Update lexical `env` for binding `(nm ty init)`, rejecting rebinding of `is_a64`/`buf`
+;; or non-canonical rebinding of `a64`/`bi`, and removing shadowed outer bindings when
+;; `ty` is not `i64` or `init` is not `(if a64 A64_INT X64_INT)`.
+(def rv-bpf-bind-sym (env nm ty init)
+  (let ((k (str nm)))
+    (cond
+      ((or (equal k "is_a64") (equal k "buf"))
+       (cons 'err (cat "Live seccomp-bpf parity gate: cannot rebind " k)))
+      ((equal k "a64")
+       (if (and (rv-sexp-sym-eq-p ty "b1") (equal init '(!= is_a64 0)))
+         (cons 'ok env)
+         (cons 'err "Live seccomp-bpf parity gate: invalid rebinding of a64")))
+      ((equal k "bi")
+       (if (and (rv-sexp-sym-eq-p ty "i64") (equal init '(ptr->i64 buf)))
+         (cons 'ok env)
+         (cons 'err "Live seccomp-bpf parity gate: invalid rebinding of bi")))
+      (t
+       (let ((v (if (rv-sexp-sym-eq-p ty "i64") (rv-bpf-x64-if-val init) nil)))
+         (cons 'ok (if (null v) (del env k) (put env k v))))))))
+
+;; Advance one `let`/`let*` binding frame `#('lb seq-p bs base-env cur-env body)` in O(1),
+;; pushing one initializer at a time so prior env snapshots die immediately.
+(def rv-bpf-step-lb (frame rest)
+  (let ((seq-p (at frame 1))
+        (bs (at frame 2))
+        (base-env (at frame 3))
+        (cur-env (at frame 4))
+        (body (at frame 5)))
+    (cond
+      ((null bs) (rv-bpf-push-scoped-strict body cur-env rest))
+      ((not (pairp bs))
+       (cons 'err "Live seccomp-bpf parity gate: malformed let binding list"))
+      (t
+       (let ((b (car bs)) (bs1 (cdr bs)))
+         (cond
+           ((not (pairp b))
+            (cons 'err "Live seccomp-bpf parity gate: malformed let binding entry"))
+           ((rv-sexp-sym-eq-p (car b) "$x2")
+            (cons 'ok (cons (vec 'x2 seq-p (cdr b) base-env cur-env bs1 body) rest)))
+           ((and (symbolp (car b)) (rv-list-len-is-p b 3) (symbolp (nth 1 b)))
+            (let ((nr (rv-bpf-bind-sym cur-env (car b) (nth 1 b) (nth 2 b))))
+              (if (not (eq (car nr) 'ok))
+                nr
+                (cons 'ok
+                  (cons (cons (if seq-p cur-env base-env) (nth 2 b))
+                    (cons (vec 'lb seq-p bs1 base-env (cdr nr) body) rest))))))
+           (t (cons 'err "Live seccomp-bpf parity gate: malformed let binding entry"))))))))
+
+;; Advance one `$x2`/`$x8`/`$x9` binding frame `#('x2 seq-p ps base-env cur-env bs1 body)`
+;; in O(1) so sequential chains run in O(N) time with O(1) live env snapshots.
+(def rv-bpf-step-x2 (frame rest)
+  (let ((seq-p (at frame 1))
+        (ps (at frame 2))
+        (base-env (at frame 3))
+        (cur-env (at frame 4))
+        (bs1 (at frame 5))
+        (body (at frame 6)))
+    (cond
+      ((null ps)
+       (cons 'ok (cons (vec 'lb seq-p bs1 base-env cur-env body) rest)))
+      ((not (and (pairp ps) (pairp (cdr ps)) (symbolp (car ps))))
+       (cons 'err "Live seccomp-bpf parity gate: malformed $x2 binding list"))
+      (t
+       (let ((nr (rv-bpf-bind-sym cur-env (car ps) 'i64 (nth 1 ps))))
+         (if (not (eq (car nr) 'ok))
+           nr
+           (cons 'ok
+             (cons (cons (if seq-p cur-env base-env) (nth 1 ps))
+               (cons (vec 'x2 seq-p (cdr (cdr ps)) base-env (cdr nr) bs1 body) rest)))))))))
+
+;; Resolve one emitted BPF AST operand: non-negative integer or in-scope bound symbol.
+(def rv-bpf-ast-operand (x env)
+  (cond
+    ((rv-nonneg-int-p x) x)
+    ((symbolp x) (get env (str x)))
+    (t nil)))
+
+;; Validate one `(call-void "rt_w2s_emit_bpf_ins" bi idx c jt jf k)` form under `env`.
+(def rv-bpf-emit-ins (x env idx)
+  (if (not (and (rv-list-len-is-p x 8) (rv-sexp-sym-eq-p (nth 2 x) "bi")))
+    (cons 'err (cat "Live seccomp-bpf parity gate: unresolvable "
+                    "rt_w2s_emit_bpf_ins operands at index " (str idx)))
+    (let* ((raw-i (nth 3 x))
+           (i (if (rv-nonneg-int-p raw-i) raw-i nil))
+           (c (rv-bpf-ast-operand (nth 4 x) env))
+           (jt (rv-bpf-ast-operand (nth 5 x) env))
+           (jf (rv-bpf-ast-operand (nth 6 x) env))
+           (k (rv-bpf-ast-operand (nth 7 x) env)))
+      (cond
+        ((or (null i) (null c) (null jt) (null jf) (null k))
+         (cons 'err (cat "Live seccomp-bpf parity gate: unresolvable "
+                         "rt_w2s_emit_bpf_ins operands at index " (str idx))))
+        ((not (= i idx))
+         (cons 'err (cat "Live seccomp-bpf parity gate: rt_w2s_emit_bpf_ins "
+                         "index " (str i) " out of order (expected "
+                         (str idx) ")")))
+        (t (cons 'ok (vec c jt jf k)))))))
+
+;; True when `x` is one of the pure side-effect-free scalar expressions modeled inside
+;; `rt_build_seccomp_bpf`: `(if a64 INT INT)`, `(ptr->i64 SYM)`, or `(!= SYM INT)`.
+(def rv-bpf-pure-expr-p (x)
+  (or (not (null (rv-bpf-x64-if-val x)))
+      (and (rv-list-len-is-p x 2)
+           (rv-sexp-sym-eq-p (car x) "ptr->i64")
+           (symbolp (nth 1 x)))
+      (and (rv-list-len-is-p x 3)
+           (rv-sexp-sym-eq-p (car x) "!=")
+           (symbolp (nth 1 x))
+           (rv-nonneg-int-p (nth 2 x)))))
+
+;; Extract body statement list from a parsed `(routine ...)` form (compact or full
+;; `-> (rets) [(attrs ...)]` header), or nil if malformed.
+(def rv-bpf-routine-body (form)
+  (if (not (rv-list-len-ge-p form 5))
+    nil
+    (let ((r3 (cdr (cdr (cdr form)))))
+      (cond
+        ((rv-sexp-sym-eq-p (car r3) "->")
+         (let ((a (cdr (cdr r3))))
+           (if (and (pairp a) (pairp (car a))
+                    (rv-sexp-sym-eq-p (car (car a)) "attrs"))
+             (cdr a)
+             a)))
+        ((symbolp (car r3)) (cdr r3))
+        (t nil)))))
+
+;; Single-pass O(N) closed-world lexically-scoped extractor over worklist `wl`.
+;; Accepts ONLY explicitly modeled forms (`let`, `let*`, `$x8`, `$x9`, `progn`,
+;; `call-void "rt_w2s_emit_bpf_ins"`, terminal `(ret idx)`, and pure scalar inits);
+;; rejects any unmodeled form fail-closed.
+(def rv-extract-rt-bpf-ast-wl (wl idx acc)
+  (if (null wl)
+    (cons 'ok (reverse acc))
+    (let ((item (car wl)) (rest (cdr wl)))
+      (if (vecp item)
+        (let ((sr (if (eq (at item 0) 'lb)
+                    (rv-bpf-step-lb item rest)
+                    (rv-bpf-step-x2 item rest))))
+          (if (not (eq (car sr) 'ok))
+            sr
+            (rv-extract-rt-bpf-ast-wl (cdr sr) idx acc)))
+        (let ((env (car item)) (x (cdr item)))
+          (cond
+            ((not (pairp x)) (rv-extract-rt-bpf-ast-wl rest idx acc))
+            ((or (rv-sexp-sym-eq-p (car x) "let")
+                 (rv-sexp-sym-eq-p (car x) "let*"))
+             (if (not (rv-list-len-ge-p x 3))
+               (cons 'err "Live seccomp-bpf parity gate: malformed let/let* form")
+               (rv-extract-rt-bpf-ast-wl
+                 (cons (vec 'lb (rv-sexp-sym-eq-p (car x) "let*")
+                         (nth 1 x) env env (cdr (cdr x))) rest)
+                 idx acc)))
+            ((or (rv-sexp-sym-eq-p (car x) "$x8")
+                 (rv-sexp-sym-eq-p (car x) "$x9"))
+             (if (not (rv-list-len-ge-p x 3))
+               (cons 'err "Live seccomp-bpf parity gate: malformed $x8/$x9 form")
+               (rv-extract-rt-bpf-ast-wl
+                 (cons (vec 'x2 (rv-sexp-sym-eq-p (car x) "$x8")
+                         (nth 1 x) env env nil (cdr (cdr x))) rest)
+                 idx acc)))
+            ((rv-sexp-sym-eq-p (car x) "progn")
+             (let ((pr (rv-bpf-push-scoped-strict (cdr x) env rest)))
+               (if (not (eq (car pr) 'ok))
+                 pr
+                 (rv-extract-rt-bpf-ast-wl (cdr pr) idx acc))))
+            ((and (rv-sexp-sym-eq-p (car x) "call-void")
+                  (pairp (cdr x))
+                  (equal (nth 1 x) "rt_w2s_emit_bpf_ins"))
+             (let ((er (rv-bpf-emit-ins x env idx)))
+               (if (not (eq (car er) 'ok))
+                 er
+                 (rv-extract-rt-bpf-ast-wl rest (fx+ idx 1) (cons (cdr er) acc)))))
+            ((and (rv-sexp-sym-eq-p (car x) "ret")
+                  (rv-list-len-is-p x 2)
+                  (rv-nonneg-int-p (nth 1 x))
+                  (null rest)
+                  (= (nth 1 x) idx))
+             (rv-extract-rt-bpf-ast-wl rest idx acc))
+            ((rv-bpf-pure-expr-p x)
+             (rv-extract-rt-bpf-ast-wl rest idx acc))
+            (t
+             (cons 'err (cat "Live seccomp-bpf parity gate: unmodeled form in "
+                             "rt_build_seccomp_bpf: " (format-sexp (car x)))))))))))
+
+;; Extract x86-64 seccomp-BPF instructions from one parsed `(routine ...)` AST form.
+(def rv-extract-rt-bpf-from-routine (form)
+  (let ((body (rv-bpf-routine-body form)))
+    (if (null body)
+      (cons 'err "Live seccomp-bpf parity gate: malformed routine header")
+      (let ((pr (rv-bpf-push-scoped-strict body (map) nil)))
+        (if (not (eq (car pr) 'ok))
+          pr
+          (rv-extract-rt-bpf-ast-wl (cdr pr) 0 nil))))))
+
+;; Extract x86-64 seccomp-BPF instructions from Alien source `code`.
+(def rv-extract-rt-bpf-from-code (code)
+  (let ((fr (rv-find-rt-bpf-form code)))
+    (if (not (eq (car fr) 'ok))
+      fr
+      (rv-extract-rt-bpf-from-routine (cdr fr)))))
+
+;; True when the next non-blank stripped Lean line continues an `abbrev` RHS rather than
+;; starting a new top-level command (at `<= base-indent` with `@[` or a command keyword).
+(def rv-lean-rhs-cont-p (lines base-indent)
+  (if (null lines)
+    nil
+    (let* ((ln (car lines))
+           (n (len ln))
+           (p (rv-skip-ws ln 0 n)))
+      (cond
+        ((fx>= p n) (rv-lean-rhs-cont-p (cdr lines) base-indent))
+        ((fx> p base-indent) t)
+        ((string-eq-at ln p "@[") nil)
+        (t
+         (let ((ed (rv-scan-word ln p n)))
+           (not (and (or (fx>= ed n) (rv-ws-p (byte ln ed)))
+                     (rv-contract-def-stop-kw-p (sub ln p ed))))))))))
+
+;; Parse standalone `abbrev <Name> : Nat := <val>` constants from stripped Lean lines,
+;; rejecting compound RHS expressions (same-line tokens, indented or col-0 continuations)
+;; and marking duplicate or malformed names `'bad` so lookups fail closed.
 (def rv-extract-lean-nat-consts (lines cmap)
   (if (null lines)
     cmap
-    (let* ((tr (s/trim (car lines)))
-           (n (len tr)))
-      (if (and (s/starts-with tr "abbrev ") (fx> n 7))
+    (let* ((ln (car lines))
+           (indent (rv-skip-ws ln 0 (len ln)))
+           (tr (s/trim ln))
+           (n (len tr))
+           (rest (cdr lines)))
+      (if (s/starts-with tr "abbrev ")
         (let* ((ns (rv-skip-ws tr 7 n))
                (ne (rv-scan-word tr ns n))
-               (cname (sub tr ns ne))
-               (p1 (rv-skip-ws tr ne n)))
-          (if (and (fx> ne ns) (fx< p1 n) (fx= (byte tr p1) 58))
-            (let ((p2 (rv-skip-ws tr (fx+ p1 1) n)))
-              (if (and (fx<= (fx+ p2 3) n) (string-eq-at tr p2 "Nat"))
-                (let ((p3 (rv-skip-ws tr (fx+ p2 3) n)))
-                  (if (and (fx<= (fx+ p3 2) n) (string-eq-at tr p3 ":="))
-                    (let* ((p4 (rv-skip-ws tr (fx+ p3 2) n))
-                           (rv (rv-read-nat-tok tr p4 n)))
-                      (if (not (null rv))
-                        (rv-extract-lean-nat-consts (cdr lines) (put cmap cname (car rv)))
-                        (rv-extract-lean-nat-consts (cdr lines) cmap)))
-                    (rv-extract-lean-nat-consts (cdr lines) cmap)))
-                (rv-extract-lean-nat-consts (cdr lines) cmap)))
-            (rv-extract-lean-nat-consts (cdr lines) cmap)))
-        (rv-extract-lean-nat-consts (cdr lines) cmap)))))
+               (p1 (rv-skip-ws tr ne n))
+               (p2 (rv-skip-ws tr (fx+ p1 1) n))
+               (p3 (rv-skip-ws tr (fx+ p2 3) n)))
+          (if (and (fx> ne ns)
+                   (string-eq-at tr p1 ":")
+                   (string-eq-at tr p2 "Nat")
+                   (string-eq-at tr p3 ":="))
+            (let* ((cname (sub tr ns ne))
+                   (p4 (rv-skip-ws tr (fx+ p3 2) n))
+                   (rv (rv-read-nat-tok tr p4 n))
+                   (ok-rhs (and (not (null rv))
+                                (fx= (cdr rv) n)
+                                (not (rv-lean-rhs-cont-p rest indent)))))
+              (rv-extract-lean-nat-consts rest
+                (put cmap cname
+                  (if (and ok-rhs (not (has cmap cname))) (car rv) 'bad))))
+            (rv-extract-lean-nat-consts rest cmap)))
+        (rv-extract-lean-nat-consts rest cmap)))))
 
 ;; Resolve a Lean Nat token either from lean-nat-consts or as a numeric literal.
 (def rv-resolve-lean-nat (tok cmap)
   (if (has cmap tok)
-    (get cmap tok)
+    (let ((v (get cmap tok))) (if (rv-nonneg-int-p v) v nil))
     (rv-parse-nat-auto tok)))
 
 ;; Match `\bdef\s+alienSeccompBpf\s*:\s*List\s+BpfInsn\s*:=\s*\[` starting from pos in stripped Lean code, returning bracket body or nil.
@@ -5677,37 +5992,77 @@
           acc
           (cons (cat "  [" (str idx) "] runtime=" (format-sexp r) " != lean=" (format-sexp l)) acc))))))
 
-;; Run the automated seccomp-bpf bytecode parity gate between the x86-64 arm of the portable runtime's
-;; `rt_build_seccomp_bpf` (src/xa_air_rt_w2_sb.aln) and alien_security_invariants.lean.
+;; Safely list non-empty entries in directory `dir`, returning `(t . entries)` or
+;; `(nil . err)` (failing closed when `sys-readdir` returns `nil` on error/missing dir).
+(def rv-try-readdir (dir) (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-readdir dir)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (cons t (at r 1))
+      (cons nil "unreadable or empty directory"))))
+
+;; Verify no other `src/xa_air_rt*.aln` runtime file defines or aliases
+;; `rt_build_seccomp_bpf`, returning `(ok . t)` or `(err . msg)`.
+(def rv-check-other-rt-bpf-files (src-dir files) (!fs-ro !try)
+  (if (null files)
+    (cons 'ok t)
+    (let ((f (car files)) (rest (cdr files)))
+      (if (or (equal f "xa_air_rt_w2_sb.aln")
+              (not (and (s/starts-with f "xa_air_rt") (s/ends-with f ".aln"))))
+        (rv-check-other-rt-bpf-files src-dir rest)
+        (let ((rd (rv-try-read-file (sh/path-join src-dir f))))
+          (if (not (car rd))
+            (cons 'err (cat "Live seccomp-bpf parity gate: cannot read src/" f
+                            ": " (cdr rd)))
+            (let ((p (try-parse-lisp (cdr rd))))
+              (cond
+                ((not (eq (at p 0) 'ok))
+                 (cons 'err (cat "Live seccomp-bpf parity gate: failed to parse src/"
+                                 f "!")))
+                ((fx> (rv-count-rt-bpf-nodes (at p 1) 0) 0)
+                 (cons 'err (cat "Live seccomp-bpf parity gate: duplicate "
+                                 "rt_build_seccomp_bpf definition in src/" f "!")))
+                (t (rv-check-other-rt-bpf-files src-dir rest))))))))))
+
+;; Run the automated seccomp-bpf bytecode parity gate between the x86-64 arm of the
+;; portable runtime's `rt_build_seccomp_bpf` (src/xa_air_rt_w2_sb.aln, checking uniqueness
+;; across all `src/xa_air_rt*.aln` files) and alien_security_invariants.lean.
 (def rv-check-seccomp-bpf-parity (root sec-inv-stripped) (!fs-ro !try)
-  (let ((rt-rd (rv-try-read-file (sh/path-join root "src/xa_air_rt_w2_sb.aln"))))
+  (let* ((src-dir (sh/path-join root "src"))
+         (rt-rd (rv-try-read-file (sh/path-join src-dir "xa_air_rt_w2_sb.aln"))))
     (if (not (car rt-rd))
-      (cons 'err (cat "Live seccomp-bpf parity gate: cannot read src/xa_air_rt_w2_sb.aln: " (cdr rt-rd)))
-      (let* ((rt-text (rv-rt-bpf-routine-text (rv-strip-lisp-line-comments (cdr rt-rd))))
-             (toks (if (null rt-text) nil (rv-bpf-tokens rt-text)))
-             (rt-r (if (null rt-text)
-                     (cons 'err "Live seccomp-bpf parity gate: missing rt_build_seccomp_bpf in src/xa_air_rt_w2_sb.aln!")
-                     (rv-extract-rt-bpf-loop toks (rv-bpf-x64-bindings toks (map)) 0 nil)))
+      (cons 'err (cat "Live seccomp-bpf parity gate: cannot read src/xa_air_rt_w2_sb.aln: "
+                      (cdr rt-rd)))
+      (let* ((rt-r (rv-extract-rt-bpf-from-code (cdr rt-rd)))
+             (ls-rd (rv-try-readdir src-dir))
+             (other-r (if (car ls-rd)
+                        (rv-check-other-rt-bpf-files src-dir (cdr ls-rd))
+                        (cons 'err (cat "Live seccomp-bpf parity gate: cannot list src/: "
+                                        (cdr ls-rd)))))
              (rt-bpf (if (eq (car rt-r) 'ok) (cdr rt-r) nil))
              (cmap (rv-extract-lean-nat-consts (s/split-lines sec-inv-stripped) (map)))
              (body (rv-extract-lean-bpf-body sec-inv-stripped)))
         (cond
           ((not (eq (car rt-r) 'ok)) rt-r)
+          ((not (eq (car other-r) 'ok)) other-r)
           ((null body)
-           (cons 'err "Live seccomp-bpf parity gate: missing alienSeccompBpf definition in alien_security_invariants.lean!"))
+           (cons 'err (cat "Live seccomp-bpf parity gate: missing alienSeccompBpf "
+                           "definition in alien_security_invariants.lean!")))
           (t
-          (let ((pr (rv-parse-lean-bpf-entries (s/split-char body ",") cmap nil)))
-            (if (not (eq (car pr) 'ok))
-              pr
-              (let ((lean-bpf (cdr pr)))
-                (cond
-                  ((or (not (fx= (length rt-bpf) 35)) (not (fx= (length lean-bpf) 35)))
-                   (cons 'err (cat "Live seccomp-bpf parity gate: expected 35 instructions in both runtime and Lean, got runtime="
-                                   (str (length rt-bpf)) ", lean=" (str (length lean-bpf)))))
-                  ((not (equal rt-bpf lean-bpf))
-                   (cons 'err (cat "Live seccomp-bpf parity gate MISMATCH:\n"
-                                   (string-join (rv-diff-bpf-lists rt-bpf lean-bpf 0 nil) "\n"))))
-                  (t (cons 'ok (cons (length lean-bpf) (length rt-bpf))))))))))))))
+           (let ((pr (rv-parse-lean-bpf-entries (s/split-char body ",") cmap nil)))
+             (if (not (eq (car pr) 'ok))
+               pr
+               (let ((lean-bpf (cdr pr)))
+                 (cond
+                   ((or (not (fx= (length rt-bpf) 35)) (not (fx= (length lean-bpf) 35)))
+                    (cons 'err (cat "Live seccomp-bpf parity gate: expected 35 "
+                                    "instructions in both runtime and Lean, got runtime="
+                                    (str (length rt-bpf)) ", lean="
+                                    (str (length lean-bpf)))))
+                   ((not (equal rt-bpf lean-bpf))
+                    (cons 'err (cat "Live seccomp-bpf parity gate MISMATCH:\n"
+                                    (string-join (rv-diff-bpf-lists rt-bpf lean-bpf 0 nil)
+                                      "\n"))))
+                   (t (cons 'ok (cons (length lean-bpf) (length rt-bpf))))))))))))))
 
 ;; Find `(def <fn-name><ws>` starting at or after pos, requiring whitespace after fn-name so prefix names never shadow.
 (def rv-find-def-header (code pos n needle nl)
@@ -5777,12 +6132,161 @@
       (let ((ed (rv-scan-balanced-sexp-end code (fx+ st 1) (len code) 1 0 t)))
         (if (fx< ed 0) nil (sub code st ed))))))
 
-;; Verify that every required substring in reqs occurs inside code, returning nil on success or first missing token.
-(def rv-first-missing-substr (code reqs)
+;; Index top-level `(def <sym> ...)` and `(def- <sym> ...)` forms into a map from name to
+;; AST form, marking duplicate names as `'dup` so lookups fail closed.
+(def rv-index-top-defs (forms dm)
+  (if (not (pairp forms))
+    dm
+    (let ((f (car forms)))
+      (if (and (rv-list-len-ge-p f 4)
+               (or (rv-sexp-sym-eq-p (car f) "def")
+                   (rv-sexp-sym-eq-p (car f) "def-"))
+               (symbolp (nth 1 f)))
+        (let ((nm (str (nth 1 f))))
+          (rv-index-top-defs (cdr forms)
+            (put dm nm (if (has dm nm) 'dup f))))
+        (rv-index-top-defs (cdr forms) dm)))))
+
+;; Look up a unique top-level def named `nm` in `dm`, returning its AST form or nil.
+(def rv-unique-def (dm nm)
+  (let ((f (get dm nm)))
+    (if (pairp f) f nil)))
+
+;; Return the first name in `names` lacking a unique top-level def in `dm`, else nil.
+(def rv-first-missing-top-def (dm names)
+  (cond
+    ((null names) nil)
+    ((null (rv-unique-def dm (car names))) (cat "(def " (car names)))
+    (t (rv-first-missing-top-def dm (cdr names)))))
+
+;; Extract the single literal source string from `(def xa-umac-walker-src () <str>)`.
+(def rv-walker-src-str (f)
+  (if (and (rv-list-len-is-p f 4) (null (nth 2 f)) (stringp (nth 3 f)))
+    (nth 3 f)
+    nil))
+
+;; Push vector `v` elements onto quasiquote worklist `qstk` at depth `d` in O(|v|).
+(def rv-qq-push-vec (v i d qstk)
+  (if (fx< i 0)
+    qstk
+    (rv-qq-push-vec v (fx- i 1) d (cons (cons (at v i) d) qstk))))
+
+;; Push depth-0 `unquote`/`unquote-splicing` code subexpressions from quasiquote worklist
+;; `qstk` (`(node . depth)` pairs, descending into both pairs and `#(...)` vectors) onto
+;; `rest` in O(N) time.
+(def rv-qq-push-code (qstk rest)
+  (if (null qstk)
+    rest
+    (let* ((top (car qstk))
+           (q (car top))
+           (d (cdr top))
+           (rem (cdr qstk)))
+      (cond
+        ((vecp q)
+         (rv-qq-push-code (rv-qq-push-vec q (fx- (len q) 1) d rem) rest))
+        ((not (pairp q))
+         (rv-qq-push-code rem rest))
+        (t
+         (let ((hd (car q)) (tl (cdr q)))
+           (cond
+             ((and (or (rv-sexp-sym-eq-p hd "unquote")
+                       (rv-sexp-sym-eq-p hd "unquote-splicing"))
+                   (rv-list-len-is-p tl 1))
+              (if (fx= d 0)
+                (rv-qq-push-code rem (cons (car tl) rest))
+                (rv-qq-push-code (cons (cons (car tl) (fx- d 1)) rem) rest)))
+             ((and (rv-sexp-sym-eq-p hd "quasiquote")
+                   (rv-list-len-is-p tl 1))
+              (rv-qq-push-code (cons (cons (car tl) (fx+ d 1)) rem) rest))
+             (t
+              (rv-qq-push-code
+                (cons (cons hd d) (cons (cons tl d) rem)) rest)))))))))
+
+;; Single-pass O(N) head-only AST search returning t iff any evaluated code node in `wl`
+;; satisfies `pred` (skipping `quote`/`__xa_vec_lit` data and descending only into depth-0
+;; `unquote`/`unquote-splicing` inside `quasiquote` lists and vectors).
+(def rv-ast-any-p (wl pred)
+  (if (null wl)
+    nil
+    (let ((x (car wl)) (rest (cdr wl)))
+      (cond
+        ((and (pairp x)
+              (or (rv-sexp-sym-eq-p (car x) "quote")
+                  (rv-sexp-sym-eq-p (car x) "__xa_vec_lit")))
+         (rv-ast-any-p rest pred))
+        ((and (pairp x) (rv-sexp-sym-eq-p (car x) "quasiquote"))
+         (rv-ast-any-p
+           (if (rv-list-len-is-p x 2)
+             (rv-qq-push-code (list (cons (nth 1 x) 0)) rest)
+             rest)
+           pred))
+        ((pred x) t)
+        ((pairp x) (rv-ast-any-p (rv-push-elems x rest) pred))
+        (t (rv-ast-any-p rest pred))))))
+
+;; True when AST node `x` is the exact 3-element `(OP SYM INT)` comparison.
+(def rv-ast-cmp-sym-int-p (x op-name var-name want)
+  (and (rv-list-len-is-p x 3)
+       (rv-sexp-sym-eq-p (nth 0 x) op-name)
+       (rv-sexp-sym-eq-p (nth 1 x) var-name)
+       (equal (nth 2 x) want)))
+
+;; True when AST node `x` is the exact sandbox cap check `(fx>= (car tot) 200000)`.
+(def rv-xam-exp-cap-expr-p (x)
+  (and (rv-list-len-is-p x 3)
+       (rv-sexp-sym-eq-p (nth 0 x) "fx>=")
+       (let ((lhs (nth 1 x)))
+         (and (rv-list-len-is-p lhs 2)
+              (rv-sexp-sym-eq-p (nth 0 lhs) "car")
+              (rv-sexp-sym-eq-p (nth 1 lhs) "tot")))
+       (equal (nth 2 x) 200000)))
+
+;; True when AST node `x` is the exact unary call `(vecp <arg-name>)`.
+(def rv-vecp-call-p (x arg-name)
+  (and (rv-list-len-is-p x 2)
+       (rv-sexp-sym-eq-p (nth 0 x) "vecp")
+       (rv-sexp-sym-eq-p (nth 1 x) arg-name)))
+
+;; Collect all evaluated-code string literals from `wl` into a map set in O(N), skipping
+;; `quote`/`__xa_vec_lit` data and descending into depth-0 `unquote`/`unquote-splicing`
+;; inside `quasiquote` lists and vectors.
+(def rv-ast-str-set (wl acc)
+  (if (null wl)
+    acc
+    (let ((x (car wl)) (rest (cdr wl)))
+      (cond
+        ((and (pairp x)
+              (or (rv-sexp-sym-eq-p (car x) "quote")
+                  (rv-sexp-sym-eq-p (car x) "__xa_vec_lit")))
+         (rv-ast-str-set rest acc))
+        ((and (pairp x) (rv-sexp-sym-eq-p (car x) "quasiquote"))
+         (rv-ast-str-set
+           (if (rv-list-len-is-p x 2)
+             (rv-qq-push-code (list (cons (nth 1 x) 0)) rest)
+             rest)
+           acc))
+        ((stringp x) (rv-ast-str-set rest (put acc x t)))
+        ((pairp x) (rv-ast-str-set (rv-push-elems x rest) acc))
+        (t (rv-ast-str-set rest acc))))))
+
+;; Return the first live macro wave-driver name in `names` lacking a unique top-level def
+;; whose evaluated body checks `(>= pass-num 16)`, else nil.
+(def rv-first-missing-wave-cap (dm names)
+  (if (null names)
+    nil
+    (let ((f (rv-unique-def dm (car names))))
+      (if (and (not (null f))
+               (rv-ast-any-p (cdr (cdr (cdr f)))
+                 (lambda (x) (rv-ast-cmp-sym-int-p x ">=" "pass-num" 16))))
+        (rv-first-missing-wave-cap dm (cdr names))
+        (car names)))))
+
+;; Return the first string in `reqs` absent from string-literal set `sset`, else nil.
+(def rv-first-missing-str-lit (sset reqs)
   (cond
     ((null reqs) nil)
-    ((not (s/contains code (car reqs))) (car reqs))
-    (t (rv-first-missing-substr code (cdr reqs)))))
+    ((not (has sset (car reqs))) (car reqs))
+    (t (rv-first-missing-str-lit sset (cdr reqs)))))
 
 ;; Ordered shards of the compiler module driver (src/xa_comp_mod.aln and its shards) read as one source text.
 (def rv-comp-mod-shards ()
@@ -5806,7 +6310,86 @@
         (rv-try-read-files root (cdr rels) (cons "\n" (cons (cdr rd) acc)))
         (cons nil (cat (car rels) ": " (cdr rd)))))))
 
-;; Verify the static macro and XAO cache parity invariants in the compiler, linker shards and Lean model.
+;; Verify parsed sandbox walker defs (`__xam_ev`, `__xam_exp_top_mac`, `__xam_chk_out_l`).
+(def rv-check-macro-walker-defs (pre-defs)
+  (let* ((xam-ev (rv-unique-def pre-defs "__xam_ev"))
+         (xam-top (rv-unique-def pre-defs "__xam_exp_top_mac"))
+         (chk-out (rv-unique-def pre-defs "__xam_chk_out_l")))
+    (cond
+      ((or (null xam-ev)
+           (not (rv-ast-any-p (cdr (cdr (cdr xam-ev))) rv-xam-exp-cap-expr-p))
+           (null xam-top)
+           (not (rv-ast-any-p (cdr (cdr (cdr xam-top))) rv-xam-exp-cap-expr-p)))
+       (cons 'err (cat "Live macro parity gate: sandbox walker missing "
+                       "(fx>= (car tot) 200000) expansion cap in src/xa_comp_mod*.aln!")))
+      ((or (null chk-out)
+           (not (rv-ast-any-p (cdr (cdr (cdr chk-out)))
+                  (lambda (x) (rv-vecp-call-p x "x"))))
+           (not (rv-ast-any-p (cdr (cdr (cdr chk-out)))
+                  (lambda (x) (rv-sexp-sym-eq-p x "__xam_push_vec")))))
+       (cons 'err (cat "Live macro parity gate: __xam_chk_out_l missing "
+                       "(vecp x) / __xam_push_vec scanning!")))
+      (t (cons 'ok t)))))
+
+;; Verify compiler-module AST defs, caps, walker prelude, and Part 5 invariants.
+(def rv-check-macro-cm-defs (cm-forms comp-mod-code)
+  (let* ((cm-defs (rv-index-top-defs cm-forms (map)))
+         (miss-wave (rv-first-missing-wave-cap cm-defs
+                      (list "xa-umac-run-pass-core-gm-ords"
+                            "xa-umac-run-pass-try-mpm"
+                            "xa-xao-run-base-waves")))
+         (fw-invoke (rv-unique-def cm-defs "xa-umac-fw-invoke"))
+         (walker-str (rv-walker-src-str (rv-unique-def cm-defs "xa-umac-walker-src")))
+         (pre-p (if (null walker-str) (vec 'err "") (try-parse-lisp walker-str)))
+         (parse-mg (rv-unique-def cm-defs "xa-umac-parse-mg-id-loop"))
+         (max-mg (rv-unique-def cm-defs "xa-umac-max-mg-loop"))
+         (max-mg-sp (rv-unique-def cm-defs "xa-umac-max-mg-spine"))
+         (miss-cm (rv-first-missing-top-def cm-defs
+                    (list "xa-umac-xam-pre-digits-p"
+                          "xa-xao-macro-prelude-srcs"
+                          "xa-umac-def-has-spec-p"
+                          "xa-xao-collect-mg-pub-syms"
+                          "xa-xao-collect-mg-priv-syms"))))
+    (cond
+      ((not (null miss-wave))
+       (cons 'err (cat "Live macro parity gate: " miss-wave
+                       " missing (>= pass-num 16) wave cap in src/xa_comp_mod*.aln!")))
+      ((or (null fw-invoke)
+           (not (rv-ast-any-p (cdr (cdr (cdr fw-invoke)))
+                  (lambda (x) (rv-ast-cmp-sym-int-p x "fx>=" "tot" 200000)))))
+       (cons 'err (cat "Live macro parity gate: xa-umac-fw-invoke missing "
+                       "(fx>= tot 200000) expansion cap in src/xa_comp_mod*.aln!")))
+      ((not (eq (at pre-p 0) 'ok))
+       (cons 'err (cat "Live macro parity gate: missing or unparseable "
+                       "xa-umac-walker-src prelude in src/xa_comp_mod*.aln!")))
+      ((or (null parse-mg)
+           (rv-ast-any-p (cdr (cdr (cdr parse-mg)))
+             (lambda (x) (and (numberp x) (>= x 100000000000000)))))
+       (cons 'err (cat "Live macro parity gate: xa-umac-parse-mg-id-loop still has "
+                       "10^14 cutoff (diverges from Lean unbounded Nat)!")))
+      ((or (null max-mg)
+           (not (or (rv-ast-any-p (cdr (cdr (cdr max-mg)))
+                      (lambda (x) (rv-vecp-call-p x "x")))
+                    (and (rv-ast-any-p (cdr (cdr (cdr max-mg)))
+                           (lambda (x) (rv-sexp-sym-eq-p x "xa-umac-max-mg-spine")))
+                         (not (null max-mg-sp))
+                         (rv-ast-any-p (cdr (cdr (cdr max-mg-sp)))
+                           (lambda (x) (rv-vecp-call-p x "x")))
+                         (rv-ast-any-p (cdr (cdr (cdr max-mg-sp)))
+                           (lambda (x) (rv-vecp-call-p x "a")))))))
+       (cons 'err "Live macro parity gate: xa-umac-max-mg-loop missing (vecp x) scanning!"))
+      ((not (null miss-cm))
+       (cons 'err (cat "Live macro parity gate (Part 5): missing " (s/trim miss-cm)
+                       " in src/xa_comp_mod*.aln!")))
+      ((s/contains comp-mod-code "\"$t:\"")
+       (cons 'err (cat "Live macro parity gate (Part 5): forbidden \"$t:\" "
+                       "namespace prefix hack found in src/xa_comp_mod*.aln!")))
+      ((s/contains comp-mod-code "raw-hmap")
+       (cons 'err (cat "Live macro parity gate (Part 5): forbidden unified "
+                       "raw-hmap found in src/xa_comp_mod*.aln!")))
+      (t (rv-check-macro-walker-defs (rv-index-top-defs (at pre-p 1) (map)))))))
+
+;; Verify static macro and XAO cache parity invariants using Alien's S-expression reader.
 (def rv-check-macro-static-parity (root macro-proofs-stripped) (!fs-ro !try)
   (let* ((cm-rd (rv-try-read-files root (rv-comp-mod-shards) nil))
          (lk-rd (rv-try-read-files root (rv-xao-linker-shards) nil)))
@@ -5816,55 +6399,41 @@
       ((not (car lk-rd))
        (cons 'err (cat "Live macro parity gate: cannot read " (cdr lk-rd))))
       (t
-       (let* ((comp-mod-code (rv-strip-lisp-line-comments (cdr cm-rd)))
-              (linker-code (rv-strip-lisp-line-comments (cdr lk-rd)))
-              (cmap (rv-extract-lean-nat-consts (s/split-lines macro-proofs-stripped) (map)))
-              (parse-mg (rv-extract-def-block comp-mod-code "xa-umac-parse-mg-id-loop"))
-              (max-mg (rv-extract-def-block comp-mod-code "xa-umac-max-mg-loop"))
-              (max-mg-spine (rv-extract-def-block comp-mod-code "xa-umac-max-mg-spine"))
-              (chk-out (rv-extract-def-block comp-mod-code "__xam_chk_out_l"))
-              (miss-cm (rv-first-missing-substr comp-mod-code
-                         (list "(def xa-umac-xam-pre-digits-p "
-                               "(def xa-xao-macro-prelude-srcs "
-                               "(def xa-umac-def-has-spec-p "
-                               "(def xa-xao-collect-mg-pub-syms "
-                               "(def xa-xao-collect-mg-priv-syms ")))
-              ;; `xme6` is the signed per-unit expansion-cache key version carrying XAO literal-alias & type-export metadata.
-              (miss-lk (rv-first-missing-substr linker-code
-                         (list "(def xal-sha256-multi-hex "
-                               "\"alien-xao-cache-v1\\n\""
-                               "\"xmac2\""
-                               "\"xme6\""))))
+       (let* ((comp-mod-raw (cdr cm-rd))
+              (comp-mod-code (rv-strip-lisp-line-comments comp-mod-raw))
+              (cm-p (try-parse-lisp comp-mod-raw))
+              (lk-p (try-parse-lisp (cdr lk-rd)))
+              (cmap (rv-extract-lean-nat-consts
+                      (s/split-lines macro-proofs-stripped) (map))))
          (cond
-           ((not (and (has cmap "MAX_MACRO_WAVES") (= (get cmap "MAX_MACRO_WAVES") 16)))
-            (cons 'err "Live macro parity gate: MAX_MACRO_WAVES != 16 in alien_macro_proofs.lean!"))
-           ((not (and (has cmap "MAX_MACRO_EXPANSIONS") (= (get cmap "MAX_MACRO_EXPANSIONS") 200000)))
-            (cons 'err "Live macro parity gate: MAX_MACRO_EXPANSIONS != 200000 in alien_macro_proofs.lean!"))
-           ((not (s/contains comp-mod-code "(>= pass-num 16)"))
-            (cons 'err "Live macro parity gate: missing (>= pass-num 16) wave cap in src/xa_comp_mod*.aln!"))
-           ((not (or (s/contains comp-mod-code "(fx>= tot 200000)")
-                     (s/contains comp-mod-code "(fx>= (car tot) 200000)")))
-            (cons 'err "Live macro parity gate: missing (fx>= (car tot) 200000) expansion cap in src/xa_comp_mod*.aln!"))
-           ((or (null parse-mg) (s/contains parse-mg "100000000000000"))
-            (cons 'err "Live macro parity gate: xa-umac-parse-mg-id-loop still has 10^14 cutoff (diverges from Lean unbounded Nat)!"))
-           ((or (null max-mg)
-                (not (or (s/contains max-mg "(vecp x)")
-                         (and (s/contains max-mg "xa-umac-max-mg-spine")
-                              (not (null max-mg-spine))
-                              (s/contains max-mg-spine "(vecp x)")
-                              (s/contains max-mg-spine "(vecp a)")))))
-            (cons 'err "Live macro parity gate: xa-umac-max-mg-loop missing (vecp x) scanning!"))
-           ((or (null chk-out) (not (s/contains chk-out "(vecp x)")) (not (s/contains chk-out "__xam_push_vec")))
-            (cons 'err "Live macro parity gate: __xam_chk_out_l missing (vecp x) / __xam_push_vec scanning!"))
-           ((not (null miss-cm))
-            (cons 'err (cat "Live macro parity gate (Part 5): missing " (s/trim miss-cm) " in src/xa_comp_mod*.aln!")))
-           ((s/contains comp-mod-code "\"$t:\"")
-            (cons 'err "Live macro parity gate (Part 5): forbidden \"$t:\" namespace prefix hack found in src/xa_comp_mod*.aln!"))
-           ((s/contains comp-mod-code "raw-hmap")
-            (cons 'err "Live macro parity gate (Part 5): forbidden unified raw-hmap found in src/xa_comp_mod*.aln!"))
-           ((not (null miss-lk))
-            (cons 'err (cat "Live macro parity gate (Part 5): missing " miss-lk " in the XAO linker shards!")))
-           (t (cons 'ok t))))))))
+           ((not (equal (get cmap "MAX_MACRO_WAVES") 16))
+            (cons 'err (cat "Live macro parity gate: MAX_MACRO_WAVES != 16 "
+                            "in alien_macro_proofs.lean!")))
+           ((not (equal (get cmap "MAX_MACRO_EXPANSIONS") 200000))
+            (cons 'err (cat "Live macro parity gate: MAX_MACRO_EXPANSIONS != 200000 "
+                            "in alien_macro_proofs.lean!")))
+           ((not (eq (at cm-p 0) 'ok))
+            (cons 'err "Live macro parity gate: failed to parse src/xa_comp_mod*.aln!"))
+           ((not (eq (at lk-p 0) 'ok))
+            (cons 'err "Live macro parity gate: failed to parse XAO linker shards!"))
+           (t
+            (let ((cm-r (rv-check-macro-cm-defs (at cm-p 1) comp-mod-code)))
+              (if (not (eq (car cm-r) 'ok))
+                cm-r
+                (let* ((lk-forms (at lk-p 1))
+                       (lk-defs (rv-index-top-defs lk-forms (map)))
+                       (miss-lk-def (rv-first-missing-top-def lk-defs
+                                      (list "xal-sha256-multi-hex")))
+                       ;; `xme6` is the signed per-unit expansion-cache key version.
+                       (miss-lk (if (not (null miss-lk-def))
+                                  miss-lk-def
+                                  (rv-first-missing-str-lit
+                                    (rv-ast-str-set lk-forms (map))
+                                    (list "alien-xao-cache-v1\n" "xmac2" "xme6")))))
+                  (if (not (null miss-lk))
+                    (cons 'err (cat "Live macro parity gate (Part 5): missing "
+                                    miss-lk " in the XAO linker shards!"))
+                    (cons 'ok t))))))))))))
 
 ;; Stage all 11 live macro/XAO parity probe source files safely in tmp-dir; returns (ok . specs) or (err . msg).
 (def rv-prepare-macro-probe-specs (tmp-dir compiler timeout-s) (!fs !try)
@@ -6771,29 +7340,1261 @@
                "static gate must reject _root_._ContractCheck.* declarations")))
     ok))
 
+;; Build a flat list of `n` repeated `'x` symbols for O(N) BPF AST-walker scaling checks.
+(def rv-st-build-sym-list (n acc)
+  (if (fx<= n 0) acc (rv-st-build-sym-list (fx- n 1) (cons 'x acc))))
+
+;; Canonical live Wave-2 sandbox routine wiring chain for BPF parity unit tests.
+(def rv-st-bpf-wire ()
+  (cat "(def- xa-air-rt-w2s-iso-raw () (xa-air-rt-w2s-iso-g-1))\n"
+       "(def- xa-air-rt-w2s-iso-routines () (xa-air-rt-w2s-iso-raw))\n"
+       "(def xa-air-rt-w2s-routines () (xa-air-rt-w2s-iso-routines))\n"
+       "(def xa-air-rt-w2s-routines-lazy () (xa-air-rt-w2s-iso-raw))\n"))
+
+;; Wrap quoted routine-table entries `entries-src` in live `xa-air-rt-w2s-iso-g-1` + wiring.
+(def rv-st-bpf-mod (entries-src)
+  (cat "(def- xa-air-rt-w2s-iso-g-1 () '(" entries-src "))\n" (rv-st-bpf-wire)))
+
+;; Build a `let*` binding list of `n` distinct `(k_i i64 (if a64 1 2))` bindings for scaling.
+(def rv-st-build-letstar-bs (n acc)
+  (if (fx<= n 0)
+    acc
+    (rv-st-build-letstar-bs (fx- n 1)
+      (cons (list (sym (cat "k" (str n))) 'i64 '(if a64 1 2)) acc))))
+
+;; Unit tests for shared AST primitives, keyword/label matchers, and expression/header checks.
+(def rv-st-check-bpf-ast-core (ok) (!io)
+  (let* ((ok (rv-st-check ok
+               (and (rv-list-len-is-p nil 0)
+                    (not (rv-list-len-is-p '(a) 0))
+                    (rv-list-len-is-p '(a b c) 3)
+                    (not (rv-list-len-is-p '(a b) 3))
+                    (not (rv-list-len-is-p '(a b c d) 3))
+                    (not (rv-list-len-is-p (cons 'a (cons 'b (cons 'c 'd))) 3))
+                    (not (rv-list-len-is-p 42 1))
+                    (rv-list-len-ge-p nil 0)
+                    (rv-list-len-ge-p 42 0)
+                    (not (rv-list-len-ge-p nil 1))
+                    (not (rv-list-len-ge-p '(a b c) 4))
+                    (rv-list-len-ge-p '(a b c d) 4)
+                    (rv-list-len-ge-p '(a b c d e) 4)
+                    (not (rv-list-len-ge-p (cons 'a (cons 'b (cons 'c 'd))) 4)))
+               "rv-list-len-is-p and rv-list-len-ge-p must enforce cons-shape arity"))
+         (e0 (map))
+         (ent-s (cat "(routine \"other\" () -> (i64) "
+                     "(attrs (entry \"rt_build_seccomp_bpf\")) (ret 0))"))
+         (ok (rv-st-check ok
+               (and (rv-nonneg-int-p 0)
+                    (rv-nonneg-int-p 32)
+                    (not (rv-nonneg-int-p -1))
+                    (not (rv-nonneg-int-p 1.5))
+                    (not (rv-nonneg-int-p "0"))
+                    (not (rv-nonneg-int-p 'a))
+                    (not (rv-nonneg-int-p nil))
+                    (equal (rv-push-elems nil '(c)) '(c))
+                    (equal (rv-push-elems '(a b) '(c)) '(a b c))
+                    (equal (rv-push-elems (cons 'a 'b) '(c)) '(a b c))
+                    (equal (rv-bpf-push-scoped-strict '(a b) e0 (list (cons e0 'c)))
+                           (cons 'ok (list (cons e0 'a) (cons e0 'b) (cons e0 'c))))
+                    (eq (car (rv-bpf-push-scoped-strict (cons 'a 'b) e0 nil)) 'err)
+                    (rv-sexp-sym-eq-p 'routine "routine")
+                    (not (rv-sexp-sym-eq-p "routine" "routine"))
+                    (not (rv-sexp-sym-eq-p 'other "routine"))
+                    (rv-rt-kw-eq-p 'routine "routine")
+                    (rv-rt-kw-eq-p "ROUTINE" "routine")
+                    (not (rv-rt-kw-eq-p "other" "routine"))
+                    (not (rv-rt-kw-eq-p 42 "routine"))
+                    (rv-rt-lbl-eq-p "rt_build_seccomp_bpf" "rt_build_seccomp_bpf")
+                    (rv-rt-lbl-eq-p 'rt_build_seccomp_bpf "rt_build_seccomp_bpf")
+                    (not (rv-rt-lbl-eq-p "other" "rt_build_seccomp_bpf"))
+                    (not (rv-bpf-routine-node-p 42))
+                    (not (rv-bpf-routine-node-p '(routine)))
+                    (not (rv-bpf-routine-node-p (cons 'routine "rt_build_seccomp_bpf")))
+                    (rv-bpf-routine-node-p '("ROUTINE" rt_build_seccomp_bpf))
+                    (rv-bpf-entry-alias-p '(entry "other" rt_build_seccomp_bpf))
+                    (not (rv-bpf-entry-alias-p '(entry "other")))
+                    (not (rv-bpf-entry-alias-p (cons 'entry "rt_build_seccomp_bpf")))
+                    (fx= (rv-skip-lisp-ws-cmt "; eof" 0 5) 5)
+                    (fx= (rv-skip-lisp-ws-cmt "a\n(" 0 3) 0)
+                    (rv-str-bpf-routine-p
+                      ";\n(routine \"rt_build_seccomp_bpf\" () i64 (ret 0))")
+                    (rv-str-bpf-routine-p
+                      "\n; cmt\n(routine \"rt_build_seccomp_bpf\" () i64 (ret 0))")
+                    (not (rv-str-bpf-routine-p
+                           "a\n(routine \"rt_build_seccomp_bpf\" () i64 (ret 0))"))
+                    (rv-str-bpf-routine-p ent-s)
+                    (not (rv-str-bpf-routine-p "(routine \"other\" () i64 (ret 0))"))
+                    (not (rv-str-bpf-routine-p "plain text")))
+               "AST atom/list/keyword/routine primitives must enforce exact shapes"))
+         (ok (rv-st-check ok
+               (and (equal (rv-bpf-x64-if-val '(if a64 11 22)) 22)
+                    (equal (rv-bpf-x64-if-val '(if a64 11 0)) 0)
+                    (null (rv-bpf-x64-if-val '(if b64 222 9)))
+                    (null (rv-bpf-x64-if-val '(if "a64" 11 22)))
+                    (null (rv-bpf-x64-if-val '(when a64 11 22)))
+                    (null (rv-bpf-x64-if-val '(if a64 11)))
+                    (null (rv-bpf-x64-if-val '(if a64 11 22 33)))
+                    (null (rv-bpf-x64-if-val '(if a64 -1 22)))
+                    (null (rv-bpf-x64-if-val '(if a64 foo 22)))
+                    (null (rv-bpf-x64-if-val '(if a64 11 -5)))
+                    (null (rv-bpf-x64-if-val '(if a64 11 1.5)))
+                    (null (rv-bpf-x64-if-val '(if a64 11 "9")))
+                    (null (rv-bpf-x64-if-val '(if a64 11 foo)))
+                    (null (rv-bpf-x64-if-val 42))
+                    (rv-bpf-pure-expr-p '(ptr->i64 buf))
+                    (not (rv-bpf-pure-expr-p '(ptr->i64 1)))
+                    (not (rv-bpf-pure-expr-p '(ptr->i64 buf extra)))
+                    (rv-bpf-pure-expr-p '(!= is_a64 0))
+                    (not (rv-bpf-pure-expr-p '(!= 1 0)))
+                    (not (rv-bpf-pure-expr-p '(!= is_a64 -1)))
+                    (not (rv-bpf-pure-expr-p '(!= is_a64 0 extra)))
+                    (equal (rv-bpf-routine-body
+                             '(routine "rt_build_seccomp_bpf" nil -> (i64)
+                                       (attrs noguard) (ret 0)))
+                           '((ret 0)))
+                    (equal (rv-bpf-routine-body
+                             '(routine "rt_build_seccomp_bpf" nil -> (i64) (ret 0)))
+                           '((ret 0)))
+                    (equal (rv-bpf-routine-body
+                             '(routine "rt_build_seccomp_bpf" nil -> (i64) 0))
+                           '(0))
+                    (null (rv-bpf-routine-body '(routine "rt_build_seccomp_bpf" nil ->)))
+                    (null (rv-bpf-routine-body '(routine "rt_build_seccomp_bpf" nil -> (i64))))
+                    (null (rv-bpf-routine-body
+                            '(routine "rt_build_seccomp_bpf" nil -> (i64) (attrs noguard))))
+                    (null (rv-bpf-routine-body
+                            '(routine "rt_build_seccomp_bpf" nil 42 (ret 0))))
+                    (null (rv-bpf-routine-body
+                            (cons 'routine (cons "rt_build_seccomp_bpf"
+                              (cons nil (cons 'i64 'bad))))))
+                    (null (rv-bpf-routine-body '(routine "rt_build_seccomp_bpf" nil i64))))
+               "rv-bpf-x64-if-val, pure-expr, and routine-body must enforce exact forms")))
+    (rv-st-check-bpf-ast-table ok)))
+
+;; Unit tests for `parse-s` shape/slot-5 checks, table helpers, and linear scaling.
+(def rv-st-check-bpf-ast-table (ok) (!io)
+  (let* ((e0 (map))
+         (b11 "(routine \"rt_build_seccomp_bpf\" () i64 (ret 11))")
+         (b22 "(routine \"rt_build_seccomp_bpf\" () i64 (ret 22))")
+         (ok (rv-st-check ok
+               (and (equal (rv-parse-s-bpf-routine
+                             (list 'parse-s "rt_build_seccomp_bpf" '((buf ptr))
+                                   '(i64) '(attrs noguard) b11))
+                           '(routine "rt_build_seccomp_bpf" nil i64 (ret 11)))
+                    (equal (rv-parse-s-bpf-routine
+                             (list 'parse-s "rt_build_seccomp_bpf" nil nil nil b11))
+                           '(routine "rt_build_seccomp_bpf" nil i64 (ret 11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil b11 b22)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'other "rt_build_seccomp_bpf" nil '(i64) nil b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "other" nil '(i64) nil b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" 42 '(i64) nil b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil 42 nil b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) 42 b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) '(bad noguard)
+                                  b11)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil 123)))
+                    (null (rv-parse-s-bpf-routine
+                            (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil
+                                  "(routine \"rt_build_seccomp_bpf\" () i64)"))))
+               "rv-parse-s-bpf-routine must enforce 6-slot shape and read slot 5"))
+         (r0 '(routine "rt_build_seccomp_bpf" nil i64 (ret 0)))
+         (p0 (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil b11))
+         (p-aux (list 'parse-s "rt_w2s_iso_bpf_aux" nil '(i64) nil b22))
+         (p-bad1 (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil 123))
+         (p-bad2 (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil
+                       "(routine \"other\" () i64 (ret 0))"))
+         (p-sh (list 'parse-s "rt_build_seccomp_bpf" nil '(i64) nil))
+         (b-del (rv-bpf-bind-sym (put e0 "k" 11) 'k 'i64 99))
+         (ok (rv-st-check ok
+               (and (equal (rv-bpf-table-entries '(def- g () (quote (a)))) '(a))
+                    (null (rv-bpf-table-entries '(def- g (x) (quote (a)))))
+                    (null (rv-bpf-table-entries '(def- g () (quote (a)) extra)))
+                    (null (rv-bpf-table-entries '(def- g () (quasiquote (a)))))
+                    (null (rv-bpf-table-entries '(def- g () (quote 42))))
+                    (null (rv-bpf-table-entries '(def- g () (quote (a) extra))))
+                    (eq (car (rv-find-bpf-in-entries nil nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries
+                               '((routine "other" nil i64 (ret 0))) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (cons r0 'bad) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (list r0 r0) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (list p0 p0) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (list r0 p0) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (list p0 p-aux) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (list p-aux p0) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries (list p-bad1 p0) nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries
+                               (list 42 '(parse-s)
+                                     '(parse-s "other" nil (i64) nil 123)
+                                     '(other "rt_build_seccomp_bpf" nil (i64) nil "x")
+                                     p0) nil)) 'ok)
+                    (eq (car (rv-find-bpf-in-entries
+                               (list '("routine" "rt_build_seccomp_bpf" nil i64 (ret 0)))
+                               nil)) 'err)
+                    (eq (car (rv-find-bpf-in-entries
+                               (list '(routine rt_build_seccomp_bpf nil i64 (ret 0))) nil))
+                        'err)
+                    (eq (car (rv-find-bpf-in-entries
+                               (list '(routine "rt_build_seccomp_bpf" nil i64)) nil)) 'err)
+                    (rv-zero-arg-call-p '(f) "f")
+                    (not (rv-zero-arg-call-p '(f 1) "f"))
+                    (not (rv-zero-arg-call-p '(g) "f"))
+                    (eq (car b-del) 'ok) (not (has (cdr b-del) "k"))
+                    (fx= (rv-count-rt-bpf-nodes (list 42 r0 p0 p-aux) 0) 3)
+                    (fx= (rv-count-rt-bpf-nodes (list p-bad1) 0) 1)
+                    (fx= (rv-count-rt-bpf-nodes (list p-bad2) 0) 1)
+                    (fx= (rv-count-rt-bpf-nodes (list p-sh) 0) 1)
+                    (fx= (rv-count-rt-bpf-nodes
+                           (list '(parse-s) '(other "rt_build_seccomp_bpf" nil (i64) nil "x"))
+                           0) 0))
+               "BPF table/entry/count helpers must reject duplicates and aux payloads"))
+         (big-p (rv-extract-rt-bpf-from-routine
+                  (list 'routine "rt_build_seccomp_bpf" nil 'i64
+                        (cons 'progn (rv-st-build-sym-list 500 nil)))))
+         (big-l (rv-extract-rt-bpf-from-routine
+                  (list 'routine "rt_build_seccomp_bpf" nil 'i64
+                        (list 'let* (rv-st-build-letstar-bs 500 nil) '(ret 0)))))
+         (imp-b (rv-extract-rt-bpf-from-routine
+                  (cons 'routine (cons "rt_build_seccomp_bpf"
+                    (cons nil (cons 'i64 (cons '(ret 0) 'bad)))))))
+         (imp-p (rv-extract-rt-bpf-from-routine
+                  (list 'routine "rt_build_seccomp_bpf" nil 'i64
+                        (cons 'progn (cons 0 'bad)))))
+         (imp-cv (rv-extract-rt-bpf-from-routine
+                   (list 'routine "rt_build_seccomp_bpf" nil 'i64
+                         (cons 'call-void "rt_w2s_emit_bpf_ins"))))
+         (ok (rv-st-check ok
+               (and (eq (car big-p) 'ok) (null (cdr big-p))
+                    (eq (car big-l) 'ok) (null (cdr big-l))
+                    (eq (car imp-b) 'err) (eq (car imp-p) 'err) (eq (car imp-cv) 'err))
+               "closed-world BPF extractor must scale linearly and reject improper lists")))
+    ok))
+
+;; Wrap each routine string in `xs` inside a live Wave-2 sandbox module.
+(def rv-st-wrap-bpf-negs (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (rv-st-wrap-bpf-negs (cdr xs) (cons (rv-st-bpf-mod (car xs)) acc))))
+
+;; Lexical-scoping regression suite for `rv-extract-rt-bpf-from-routine`.
+(def rv-st-check-bpf-scope (ok) (!io)
+  (let* ((em "(call-void \"rt_w2s_emit_bpf_ins\" bi ")
+         (hd "(routine \"rt_build_seccomp_bpf\" () i64 ")
+         (run-r (lambda (src)
+                  (let ((p (try-parse-lisp src)))
+                    (if (and (eq (at p 0) 'ok) (pairp (at p 1)))
+                      (rv-extract-rt-bpf-from-routine (car (at p 1)))
+                      (cons 'err "parse")))))
+         (r-nest-ls (run-r (cat hd "(let* ((k i64 (if a64 1 11))) "
+                                em "0 32 0 0 k) "
+                                "(let* ((k i64 (if a64 2 22))) " em "1 32 0 0 k)) "
+                                em "2 32 0 0 k)))")))
+         (r-nest-lt (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                                em "0 32 0 0 k) "
+                                "(let ((k i64 (if a64 2 22))) " em "1 32 0 0 k)) "
+                                em "2 32 0 0 k)))")))
+         (r-nest-x8 (run-r (cat hd "($x8 (k (if a64 1 11)) "
+                                em "0 32 0 0 k) "
+                                "($x8 (k (if a64 2 22)) " em "1 32 0 0 k)) "
+                                em "2 32 0 0 k)))")))
+         (r-nest-x9 (run-r (cat hd "($x9 (k (if a64 1 11)) "
+                                em "0 32 0 0 k) "
+                                "($x9 (k (if a64 2 22)) " em "1 32 0 0 k)) "
+                                em "2 32 0 0 k)))")))
+         (want3 (list (vec 32 0 0 11) (vec 32 0 0 22) (vec 32 0 0 11)))
+         (r-par-let (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                                "(let ((k i64 (if a64 2 22)) "
+                                "(u i64 (progn " em "0 32 0 0 k) 0))) "
+                                em "1 32 0 0 k))))")))
+         (r-seq-lst (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                                "(let* ((k i64 (if a64 2 22)) "
+                                "(u i64 (progn " em "0 32 0 0 k) 0))) "
+                                em "1 32 0 0 k))))")))
+         (r-par-x2 (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                               "(let (($x2 k (if a64 2 22) u (progn " em "0 32 0 0 k) 0))) "
+                               em "1 32 0 0 k))))")))
+         (r-seq-x2 (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                               "(let* (($x2 k (if a64 2 22) u (progn " em "0 32 0 0 k) 0))) "
+                               em "1 32 0 0 k))))")))
+         (r-par-ax2 (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                                "(let (($x2 k (if a64 2 22)) "
+                                "(u i64 (progn " em "0 32 0 0 k) 0))) "
+                                em "1 32 0 0 k))))")))
+         (r-seq-ax2 (run-r (cat hd "(let ((k i64 (if a64 1 11))) "
+                                "(let* (($x2 k (if a64 2 22)) "
+                                "(u i64 (progn " em "0 32 0 0 k) 0))) "
+                                em "1 32 0 0 k))))")))
+         (r-par-x9 (run-r (cat hd "($x9 (k (if a64 1 11)) "
+                               "($x9 (k (if a64 2 22) u (progn " em "0 32 0 0 k) 0)) "
+                               em "1 32 0 0 k))))")))
+         (r-seq-x8 (run-r (cat hd "($x8 (k (if a64 1 11)) "
+                               "($x8 (k (if a64 2 22) u (progn " em "0 32 0 0 k) 0)) "
+                               em "1 32 0 0 k))))")))
+         (w-par (list (vec 32 0 0 11) (vec 32 0 0 22)))
+         (w-seq (list (vec 32 0 0 22) (vec 32 0 0 22)))
+         (ok (rv-st-check ok
+               (and (eq (car r-nest-ls) 'ok) (equal (cdr r-nest-ls) want3)
+                    (eq (car r-nest-lt) 'ok) (equal (cdr r-nest-lt) want3)
+                    (eq (car r-nest-x8) 'ok) (equal (cdr r-nest-x8) want3)
+                    (eq (car r-nest-x9) 'ok) (equal (cdr r-nest-x9) want3)
+                    (eq (car r-par-let) 'ok) (equal (cdr r-par-let) w-par)
+                    (eq (car r-seq-lst) 'ok) (equal (cdr r-seq-lst) w-seq)
+                    (eq (car r-par-x2) 'ok) (equal (cdr r-par-x2) w-par)
+                    (eq (car r-seq-x2) 'ok) (equal (cdr r-seq-x2) w-seq)
+                    (eq (car r-par-ax2) 'ok) (equal (cdr r-par-ax2) w-par)
+                    (eq (car r-seq-ax2) 'ok) (equal (cdr r-seq-ax2) w-seq)
+                    (eq (car r-par-x9) 'ok) (equal (cdr r-par-x9) w-par)
+                    (eq (car r-seq-x8) 'ok) (equal (cdr r-seq-x8) w-seq))
+               "BPF extractor must preserve exact lexical scope across let/let*/$x8/$x9"))
+         (negs (list
+                 (cat hd "(progn (let ((k i64 (if a64 1 11))) 0) " em "0 32 0 0 k)))")
+                 (cat hd "(let ((u i64 (let ((k i64 (if a64 1 11))) k))) "
+                      em "0 32 0 0 k)))")
+                 (cat hd "(let* ((k i64 (if a64 1 11))) "
+                      "(let ((k i64 99)) " em "0 32 0 0 k))))")
+                 (cat hd "(let* ((k i64 (if a64 1 11))) "
+                      "(let ((k i32 (if a64 2 22))) " em "0 32 0 0 k))))")
+                 (cat hd "(let* ((k i64 (if a64 1 11))) "
+                      "(let (($x2 k 99)) " em "0 32 0 0 k))))")
+                 (cat hd "(let ((k i64 (if a64 1 11))) (set! k 22) " em "0 32 0 0 k)))")
+                 (cat hd "(let ((k i64 (if a64 1 11))) ($x10 k 22) " em "0 32 0 0 k)))")
+                 (cat hd "(let))")
+                 (cat hd "(let ((k i64 1))))")
+                 (cat hd "($x8))")
+                 (cat hd "($x8 (k 1)))")
+                 (cat hd "(let 42 0))")
+                 (cat hd "(let (42) 0))")
+                 (cat hd "(let ((k i64 1 extra)) 0))")
+                 (cat hd "(let ((\"s\" i64 (if a64 1 2))) 0))")
+                 (cat hd "(let (($x2 a 1 stray)) 0))")
+                 (cat hd "(let (($x2 \"s\" (if a64 1 2))) 0))")
+                 (cat hd "($x9 (a 1 stray) 0))")))
+         (ok (rv-st-check-bpf-neg-loop (rv-st-wrap-bpf-negs negs nil) 200 ok)))
+    ok))
+
+;; Positive and head-only regression cases for `rv-extract-rt-bpf-from-code`.
+(def rv-st-check-bpf-ast-pos (ok) (!io)
+  (let* ((em "call-void \"rt_w2s_emit_bpf_ins\" bi ")
+         (sp (rv-st-bpf-mod
+               (cat "(routine \"other\" () i64 (ret 0)) "
+                    "(foo routine \"rt_build_seccomp_bpf\" () i64 (ret 0)) "
+                    "(routine \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) -> (i64) "
+                    "(attrs noguard) (let* ((bi i64 (ptr->i64 buf)) (a64 b1 (!= is_a64 0)) "
+                    "(arch_c i64 (if a64 11 22))) "
+                    "(progn (" em "0 32 0 0 arch_c) (" em "1 6 0 0 99)) (ret 2)))")))
+         (cp (rv-st-bpf-mod
+               (cat "(parse-s \"rt_build_seccomp_bpf\" ((buf ptr)) (i64) (attrs noguard) "
+                    "\"(routine\\\"rt_build_seccomp_bpf\\\"((buf ptr))i64"
+                    "(let*(($x2 arch_c(if a64 11 22)))"
+                    "(call-void\\\"rt_w2s_emit_bpf_ins\\\"bi 0 32 0 0 arch_c)"
+                    "(call-void\\\"rt_w2s_emit_bpf_ins\\\"bi 1 6 0 0 99)(ret 2)))\")")))
+         (ps-sp (rv-st-bpf-mod
+                  (cat "(parse-s \"rt_build_seccomp_bpf\" () (i64) nil "
+                       "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                       "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 4))\")")))
+         (x2-sh (rv-st-bpf-mod
+                  (cat "(routine \"rt_build_seccomp_bpf\" () i64 "
+                       "(let ((nr i64 (if a64 9 9))) "
+                       "(let* (($x2 a (if a64 1 2)) (nr i64 (if a64 5 5))) "
+                       "(" em "0 32 0 0 nr))))")))
+         (r-sp (rv-extract-rt-bpf-from-code sp))
+         (r-cp (rv-extract-rt-bpf-from-code cp))
+         (r-ps-sp (rv-extract-rt-bpf-from-code ps-sp))
+         (r-x2-sh (rv-extract-rt-bpf-from-code x2-sh))
+         (ok (rv-st-check ok
+               (and (eq (car r-sp) 'ok)
+                    (equal (cdr r-sp) (list (vec 32 0 0 22) (vec 6 0 0 99))))
+               "BPF AST extractor must match live modeled forms and preserve order"))
+         (ok (rv-st-check ok
+               (and (eq (car r-cp) 'ok) (equal (cdr r-cp) (cdr r-sp)))
+               "BPF AST extractor must parse compacted parse-s/$x2 identically"))
+         (ok (rv-st-check ok
+               (and (eq (car r-ps-sp) 'ok)
+                    (equal (cdr r-ps-sp) (list (vec 32 0 0 4))))
+               "BPF AST extractor must parse spaced routine inside parse-s"))
+         (ok (rv-st-check ok
+               (and (eq (car r-x2-sh) 'ok)
+                    (equal (cdr r-x2-sh) (list (vec 32 0 0 5))))
+               "binding after $x2 in same let* must shadow stale outer binding")))
+    ok))
+
+;; Closed-world walker and same-file inner-name decoy regressions (MED-1A + MED-2).
+(def rv-st-check-bpf-closed-world (ok) (!io)
+  (let* ((hd "(routine \"rt_build_seccomp_bpf\" () i64 ")
+         (em "(call-void \"rt_w2s_emit_bpf_ins\" bi ")
+         (ok-r (cat hd em "0 32 0 0 4))"))
+         (ok-ps (cat "(parse-s \"rt_build_seccomp_bpf\" () (i64) nil "
+                     "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                     "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 4))\")"))
+         (aux-ps (cat "(parse-s \"rt_w2s_iso_bpf_aux\" () (i64) nil "
+                      "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                      "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 59))\")"))
+         (esc-ps (cat "(parse-s \"rt_w2s_iso_bpf_aux\" () (i64) nil "
+                      "\"(routine \\\"rt_\\\\build_seccomp_bpf\\\" () i64 (ret 0))\")"))
+         (ent-ps (cat "(parse-s \"rt_other\" () (i64) nil "
+                      "\"(routine \\\"rt_other\\\" () -> (i64) "
+                      "(attrs (entry \\\"rt_build_seccomp_bpf\\\")) (ret 0))\")"))
+         (body-negs
+           (list
+             (cat hd "(let* ((nr_ex i64 (if a64 93 60))) ($x24 nr_ex 1) "
+                  em "0 21 24 0 nr_ex)))")
+             (cat hd "(let* ((nr_ex i64 (if a64 93 60))) ($x23 nr_ex -1) "
+                  em "0 21 24 0 nr_ex)))")
+             (cat hd "(let* ((nr_ex i64 (if a64 93 60))) ($x15 (!= bi 0) nr_ex 59) "
+                  em "0 21 24 0 nr_ex)))")
+             (cat hd "(\"let*\" ((nr_ex i64 59)) " em "0 21 24 0 nr_ex)))")
+             (cat hd "(\"LET*\" ((nr_ex i64 59)) " em "0 21 24 0 nr_ex)))")
+             (cat hd "(\"call-void\" \"rt_w2s_emit_bpf_ins\" bi 0 32 0 0 4))")
+             (cat hd "(let-mv ((nr_ex i64) (ov i64)) (add-ovf 59 0) "
+                  em "0 21 24 0 nr_ex)))")
+             (cat hd "(123 nr_ex 59) " em "0 32 0 0 4))")
+             (cat hd "(call \"rt_w2s_emit_bpf_ins\" bi 0 32 0 0 1))")
+             (cat hd "(call-void rt_w2s_emit_bpf_ins bi 0 32 0 0 1))")
+             (cat hd "(call-void \"other\" bi 0 32 0 0 1))")
+             (cat hd "(call-void))")
+             (cat hd "(call-void \"rt_w2s_emit_bpf_ins\" other_buf 0 32 0 0 4))")
+             (cat hd "(foo nr_rd (if a64 99 88)) " em "0 32 0 0 4))")
+             (cat hd "(store i64 buf 0 59) " em "0 32 0 0 4))")
+             (cat hd "(if (!= is_a64 0) " em "0 32 0 0 4)))")
+             (cat hd "'(" em "0 32 0 0 4))")
+             (cat hd "`(" em "0 32 0 0 4))")
+             (cat hd "(let ((a64 b1 (!= is_a64 1))) " em "0 32 0 0 4)))")
+             (cat hd "(let ((a64 i64 (!= is_a64 0))) " em "0 32 0 0 4)))")
+             (cat hd "($x8 (a64 (if a64 1 1)) " em "0 32 0 0 4)))")
+             (cat hd "(let ((is_a64 i64 1)) " em "0 32 0 0 4)))")
+             (cat hd "(let ((buf ptr buf)) " em "0 32 0 0 4)))")
+             (cat hd "(let ((bi i64 0)) " em "0 32 0 0 4)))")
+             (cat hd "(let ((bi ptr (ptr->i64 buf))) " em "0 32 0 0 4)))")
+             (cat hd "(let ((k 42 (if a64 1 2))) " em "0 32 0 0 4)))")
+             (cat hd "(let (($x2 a (if a64 1 2)) . bad) 0))")
+             (cat hd "(ret 0) " em "0 32 0 0 4))")
+             (cat hd em "0 32 0 0 4) (ret 0))")
+             (cat hd em "0 32 0 0 4) (ret 9))")
+             (cat hd em "0 32 0 0 4) (foo 1))")
+             (cat hd em "0 32 0 0 4) (ret x))")
+             (cat hd em "0 32 0 0 4) (ret 1 2))")
+             "(routine \"rt_build_seccomp_bpf\" () 42 (ret 0))"))
+         (mod-negs
+           (list
+             (rv-st-bpf-mod (cat ok-ps " " aux-ps))
+             (rv-st-bpf-mod aux-ps)
+             (rv-st-bpf-mod (cat ok-ps " " esc-ps))
+             (rv-st-bpf-mod (cat ok-ps " " ent-ps))
+             (rv-st-bpf-mod
+               (cat ok-r " \"(routine \\\"rt_build_seccomp_bpf\\\" () i64 (ret 0))\""))
+             (rv-st-bpf-mod
+               (cat ok-r " (\"ROUTINE\" \"rt_build_seccomp_bpf\" () i64 (ret 0))"))
+             (rv-st-bpf-mod (cat ok-r " (routine rt_build_seccomp_bpf () i64 (ret 0))"))
+             (rv-st-bpf-mod (cat ok-r " (routine \"other\" () -> (i64) "
+                                 "(attrs (entry \"rt_build_seccomp_bpf\")) (ret 0))"))))
+         (ok (rv-st-check-bpf-neg-loop (rv-st-wrap-bpf-negs body-negs nil) 300 ok)))
+    (rv-st-check-bpf-neg-loop mod-negs 350 ok)))
+
+;; Build `n` matching runtime emit statements and Lean `.ldW` entries for fake-root BPF tests.
+(def rv-st-build-bpf-35-rt (i n acc)
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (rv-st-build-bpf-35-rt (fx+ i 1) n
+      (cons (cat "(call-void \"rt_w2s_emit_bpf_ins\" bi " (str i) " 32 0 0 0)") acc))))
+
+(def rv-st-build-bpf-35-lean (i n acc)
+  (if (fx>= i n)
+    (string-join (reverse acc) ", ")
+    (rv-st-build-bpf-35-lean (fx+ i 1) n (cons ".ldW 0" acc))))
+
+;; Multi-file runtime scan regressions for `rv-check-seccomp-bpf-parity` (MED-1B).
+(def rv-st-check-bpf-multifile (ok) (!io !fs !exec !try)
+  (let ((bdir (sh/mktemp-dir "verify-bpf-mf")))
+    (if (null bdir)
+      (rv-st-check ok nil "failed to create temp dir for multi-file BPF parity tests")
+      (let* ((sdir (sh/path-join bdir "src"))
+             (_mk (sh/mkdir-p sdir))
+             (sb-src (rv-st-bpf-mod
+                       (cat "(routine \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) i64 "
+                            "(let* ((bi i64 (ptr->i64 buf)) (a64 b1 (!= is_a64 0))) "
+                            (rv-st-build-bpf-35-rt 0 35 nil) " (ret 35)))")))
+             (lean-src (cat "def alienSeccompBpf : List BpfInsn := ["
+                            (rv-st-build-bpf-35-lean 0 35 nil) "]\n"))
+             (_w0 (rv-try-write-file (sh/path-join sdir "xa_air_rt_w2_sb.aln") sb-src))
+             (_w1 (rv-try-write-file (sh/path-join sdir "xa_air_rt_w2_par.aln")
+                    (cat "(def- xa-air-rt-w2p-g () '((parse-s \"rt_other\" () (i64) nil "
+                         "\"(routine \\\"rt_other\\\" () i64 (ret 0))\")))\n")))
+             (_w2 (rv-try-write-file (sh/path-join sdir "other.aln")
+                    "(def x () '(routine \"rt_build_seccomp_bpf\" () i64 (ret 0)))\n"))
+             (_w3 (rv-try-write-file (sh/path-join sdir "xa_air_rt_notes.txt")
+                    "(routine \"rt_build_seccomp_bpf\" () i64 (ret 0))\n"))
+             (r-ok (rv-check-seccomp-bpf-parity bdir lean-src))
+             (ok (rv-st-check ok (and (eq (car r-ok) 'ok) (equal (cdr r-ok) (cons 35 35)))
+                   (cat "clean multi-file root must pass 35/35, got " (format-sexp r-ok))))
+             (par-p (sh/path-join sdir "xa_air_rt_w2_par.aln"))
+             (rb "(routine \\\"rt_build_seccomp_bpf\\\" () i64 (ret 0))")
+             (re (cat "(routine \\\"rt_evil\\\" () -> (i64) "
+                      "(attrs (entry \\\"rt_build_seccomp_bpf\\\")) (ret 0))"))
+             (bad-pars
+               (list
+                 (cat "(def- g () '((parse-s \"rt_build_seccomp_bpf\" () (i64) nil \""
+                      rb "\")))\n")
+                 (cat "(def- g () '((parse-s \"rt_w2p_bpf_aux\" () (i64) nil \"" rb "\")))\n")
+                 "(def- g () '((routine \"rt_build_seccomp_bpf\" () i64 (ret 0))))\n"
+                 "(def- g () '((\"ROUTINE\" \"rt_build_seccomp_bpf\" () i64 (ret 0))))\n"
+                 "(def- g () '((routine rt_build_seccomp_bpf () i64 (ret 0))))\n"
+                 (cat "(def- g () '(\"" rb "\"))\n")
+                 (cat "(def- g () '(\"; cmt\\n" rb "\"))\n")
+                 (cat "(def- g () '((routine \"rt_evil\" () -> (i64) "
+                      "(attrs (entry \"rt_build_seccomp_bpf\")) (ret 0))))\n")
+                 (cat "(def- g () '((parse-s \"rt_evil\" () (i64) nil \"" re "\")))\n")
+                 "(def broken (\n"))
+             (ok (rv-st-check-bpf-mf-loop bdir par-p lean-src bad-pars 0 ok))
+             (_wr (rv-try-write-file par-p "(def- g () nil)\n"))
+             (ok (rv-st-check-bpf-parity-errs bdir sdir sb-src lean-src ok))
+             (_md (sh/mkdir-p (sh/path-join sdir "xa_air_rt_bad.aln")))
+             (r-dir (rv-check-seccomp-bpf-parity bdir lean-src))
+             (_rmd (sh/rm-rf (sh/path-join sdir "xa_air_rt_bad.aln")))
+             (_ch0 (sh/chmod "0111" sdir))
+             (r-nols (rv-check-seccomp-bpf-parity bdir lean-src))
+             (_ch1 (sh/chmod "0700" sdir))
+             (r-no (rv-try-readdir (sh/path-join bdir "no-such-dir")))
+             (ok (rv-st-check ok
+                   (and (eq (car r-dir) 'err) (eq (car r-nols) 'err) (not (car r-no)))
+                   "multi-file BPF scan must fail closed on unreadable rt file or dir"))
+             (_rm (sh/rm-rf bdir)))
+        ok))))
+
+;; Verify error paths of `rv-check-seccomp-bpf-parity` (I/O, parse, length, mismatch).
+(def rv-st-check-bpf-parity-errs (bdir sdir sb-src lean-src ok) (!io !fs !exec !try)
+  (let* ((sb-p (sh/path-join sdir "xa_air_rt_w2_sb.aln"))
+         (r-nob (rv-check-seccomp-bpf-parity bdir "def other := 0\n"))
+         (r-bop (rv-check-seccomp-bpf-parity bdir
+                  "def alienSeccompBpf : List BpfInsn := [.badOp 0]\n"))
+         (ln34 (cat "def alienSeccompBpf : List BpfInsn := ["
+                    (rv-st-build-bpf-35-lean 0 34 nil) "]\n"))
+         (ln36 (cat "def alienSeccompBpf : List BpfInsn := ["
+                    (rv-st-build-bpf-35-lean 0 36 nil) "]\n"))
+         (r-l34 (rv-check-seccomp-bpf-parity bdir ln34))
+         (r-l36 (rv-check-seccomp-bpf-parity bdir ln36))
+         (r-mis (rv-check-seccomp-bpf-parity bdir
+                  (cat "def alienSeccompBpf : List BpfInsn := [.ldW 4, "
+                       (rv-st-build-bpf-35-lean 1 35 nil) "]\n")))
+         (mk-rt (lambda (k)
+                  (rv-st-bpf-mod
+                    (cat "(routine \"rt_build_seccomp_bpf\" () i64 "
+                         (rv-st-build-bpf-35-rt 0 k nil) " (ret " (str k) "))"))))
+         (_w34 (rv-try-write-file sb-p (mk-rt 34)))
+         (r-r34 (rv-check-seccomp-bpf-parity bdir lean-src))
+         (r-b34 (rv-check-seccomp-bpf-parity bdir ln34))
+         (_w36 (rv-try-write-file sb-p (mk-rt 36)))
+         (r-r36 (rv-check-seccomp-bpf-parity bdir lean-src))
+         (r-b36 (rv-check-seccomp-bpf-parity bdir ln36))
+         (_wbd (rv-try-write-file sb-p "(def broken ("))
+         (r-rbd (rv-check-seccomp-bpf-parity bdir lean-src))
+         (_wrs (rv-try-write-file sb-p sb-src))
+         (r-nofile (rv-check-seccomp-bpf-parity (sh/path-join bdir "missing") lean-src)))
+    (rv-st-check ok
+      (and (eq (car r-nob) 'err) (s/contains (cdr r-nob) "missing alienSeccompBpf")
+           (eq (car r-bop) 'err) (s/contains (cdr r-bop) "unrecognized BpfInsn")
+           (eq (car r-l34) 'err) (s/contains (cdr r-l34) "expected 35")
+           (eq (car r-l36) 'err) (s/contains (cdr r-l36) "expected 35")
+           (eq (car r-mis) 'err) (s/contains (cdr r-mis) "MISMATCH")
+           (eq (car r-r34) 'err) (s/contains (cdr r-r34) "expected 35")
+           (eq (car r-b34) 'err) (s/contains (cdr r-b34) "expected 35")
+           (eq (car r-r36) 'err) (s/contains (cdr r-r36) "expected 35")
+           (eq (car r-b36) 'err) (s/contains (cdr r-b36) "expected 35")
+           (eq (car r-rbd) 'err) (s/contains (cdr r-rbd) "failed to parse")
+           (eq (car r-nofile) 'err) (s/contains (cdr r-nofile) "cannot read"))
+      "seccomp-bpf parity gate must fail closed on I/O, parse, length, and mismatch")))
+
+;; Verify each second-file runtime payload in `cases` makes `rv-check-seccomp-bpf-parity` fail.
+(def rv-st-check-bpf-mf-loop (bdir par-p lean-src cases idx ok) (!io !fs !try)
+  (if (null cases)
+    ok
+    (let* ((_w (rv-try-write-file par-p (car cases)))
+           (r (rv-check-seccomp-bpf-parity bdir lean-src)))
+      (rv-st-check-bpf-mf-loop bdir par-p lean-src (cdr cases) (fx+ idx 1)
+        (rv-st-check ok (eq (car r) 'err)
+          (cat "multi-file BPF negative #" (str idx) " must fail closed, got "
+               (format-sexp r)))))))
+
+;; Negative fail-closed cases for `rv-extract-rt-bpf-from-code`.
+(def rv-st-check-bpf-ast-extract (ok) (!io)
+  (let* ((ok (rv-st-check-bpf-ast-pos ok))
+         (ok (rv-st-check-bpf-scope ok))
+         (hd "(routine \"rt_build_seccomp_bpf\" () i64 ")
+         (em "(call-void \"rt_w2s_emit_bpf_ins\" bi ")
+         (ok-r (cat hd em "0 32 0 0 4))"))
+         (ok-m (rv-st-bpf-mod ok-r))
+         (ps "(parse-s \"rt_build_seccomp_bpf\" () (i64) nil ")
+         (negs (list
+                 ""
+                 "(def ("
+                 (cat "(def f () '(" ok-r "))")
+                 (cat "(def- xa-air-rt-w2s-iso-g-1 () '(" ok-r "))\n"
+                      "(def- xa-air-rt-w2s-iso-g-1 () '())\n" (rv-st-bpf-wire))
+                 (cat "(def- xa-air-rt-w2s-iso-g-1 () `(" ok-r "))\n" (rv-st-bpf-wire))
+                 (cat "'(" ok-r ")\n" ok-m)
+                 (cat "`(" ok-r ")\n" ok-m)
+                 (cat "(def decoy () '(" ok-r "))\n" ok-m)
+                 (cat "(def decoy () '(" ok-r "))\n"
+                      (rv-st-bpf-mod "(routine \"other\" () i64 (ret 0))"))
+                 (s/replace-all ok-m "(xa-air-rt-w2s-iso-g-1)" "'(xa-air-rt-w2s-iso-g-1)")
+                 (s/replace-all ok-m
+                   "(def- xa-air-rt-w2s-iso-routines () (xa-air-rt-w2s-iso-raw))"
+                   "(def- xa-air-rt-w2s-iso-routines () nil)")
+                 (s/replace-all ok-m "(xa-air-rt-w2s-iso-routines)" "(other)")
+                 (s/replace-all ok-m
+                   "(def xa-air-rt-w2s-routines-lazy () (xa-air-rt-w2s-iso-raw))"
+                   "(def xa-air-rt-w2s-routines-lazy () nil)")
+                 (cat "(def- xa-air-rt-w2s-iso-raw () nil)\n" ok-m)
+                 (rv-st-bpf-mod "(routine \"other\" () i64 (ret 0))")
+                 (rv-st-bpf-mod (cat "(quote " ok-r ")"))
+                 (rv-st-bpf-mod (cat ok-r " " ok-r))
+                 (rv-st-bpf-mod
+                   (cat ps "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                        "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 11))\" "
+                        "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                        "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 22))\")"))
+                 (rv-st-bpf-mod
+                   (cat "(parse-s \"rt_build_seccomp_bpf\" () (i64) "
+                        "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                        "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 4))\")"))
+                 (rv-st-bpf-mod
+                   (cat ps "\"(routine \\\"other\\\" () i64 "
+                        "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 4))\")"))
+                 (rv-st-bpf-mod (cat ps "123)"))
+                 (rv-st-bpf-mod (cat ps "\"(routine\")"))
+                 (rv-st-bpf-mod (cat ps "\"\")"))
+                 (rv-st-bpf-mod
+                   (cat ps "\"(routine \\\"rt_build_seccomp_bpf\\\" () i64 "
+                        "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 4)) (x)\")"))
+                 (rv-st-bpf-mod (cat ps "\"42\")"))
+                 (rv-st-bpf-mod
+                   (cat ps "\"(other \\\"rt_build_seccomp_bpf\\\" () i64 "
+                        "(call-void \\\"rt_w2s_emit_bpf_ins\\\" bi 0 32 0 0 4))\")"))
+                 (rv-st-bpf-mod (cat ps "\"(routine)\")"))
+                 (rv-st-bpf-mod (cat ps "\"(routine rt_build_seccomp_bpf () i64)\")"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 0))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 0 4 9))"))
+                 (rv-st-bpf-mod (cat hd "(let* ((arch_c i64 (if a64 11 22))) "
+                                     em "0 32 0 0 \"arch_c\")))"))
+                 (rv-st-bpf-mod (cat hd em "0 bad_c 0 0 4))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 bad_jt 0 4))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 bad_jf 4))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 0 bad_k))"))
+                 (rv-st-bpf-mod (cat hd em "-1 32 0 0 4))"))
+                 (rv-st-bpf-mod (cat hd em "0.0 32 0 0 4))"))
+                 (rv-st-bpf-mod (cat hd em "\"0\" 32 0 0 4))"))
+                 (rv-st-bpf-mod (cat hd em "1 32 0 0 4))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 0 4) " em "0 6 0 0 9))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 0 -1))"))
+                 (rv-st-bpf-mod (cat hd em "0 32 0 0 1.5))"))))
+         (r-ooo (rv-extract-rt-bpf-from-code (rv-st-bpf-mod (cat hd em "1 32 0 0 4))"))))
+         (r-prs (rv-extract-rt-bpf-from-code "(def ("))
+         (ok (rv-st-check ok
+               (and (eq (car r-ooo) 'err) (s/contains (cdr r-ooo) "(expected 0)")
+                    (eq (car r-prs) 'err) (s/contains (cdr r-prs) "failed to parse"))
+               "BPF AST extractor diagnostics must report parse and index errors"))
+         (ok (rv-st-check-bpf-neg-loop negs 0 ok)))
+    ok))
+
+;; Verify every negative BPF extraction fixture in `cases` returns `('err . msg)`.
+(def rv-st-check-bpf-neg-loop (cases idx ok) (!io)
+  (if (null cases)
+    ok
+    (let ((r (rv-extract-rt-bpf-from-code (car cases))))
+      (rv-st-check-bpf-neg-loop (cdr cases) (fx+ idx 1)
+        (rv-st-check ok (eq (car r) 'err)
+          (cat "BPF AST negative #" (str idx) " must fail closed, got "
+               (format-sexp r)))))))
+
+;; Write `first-txt` to `(car rels)` under `dir` and empty strings to remaining shards.
+(def rv-st-write-shards (dir rels first-txt) (!fs !try)
+  (if (null rels)
+    t
+    (let ((_w (rv-try-write-file (sh/path-join dir (car rels)) first-txt)))
+      (rv-st-write-shards dir (cdr rels) ""))))
+
+;; Populate fake repo root `dir` with `cm-txt` and `lk-txt` and run macro static parity.
+(def rv-st-fake-macro-check-lean (dir cm-txt lk-txt lean-txt) (!fs !exec !try)
+  (let* ((_d1 (sh/mkdir-p (sh/path-join dir "src")))
+         (_d2 (sh/mkdir-p (sh/path-join dir "tools/xao_linker")))
+         (_w1 (rv-st-write-shards dir (rv-comp-mod-shards) cm-txt))
+         (_w2 (rv-st-write-shards dir (rv-xao-linker-shards) lk-txt)))
+    (rv-check-macro-static-parity dir lean-txt)))
+
+;; Populate fake repo root `dir` with default Lean constants (16 waves / 200000 cap).
+(def rv-st-fake-macro-check (dir cm-txt lk-txt) (!fs !exec !try)
+  (rv-st-fake-macro-check-lean dir cm-txt lk-txt
+    (cat "abbrev MAX_MACRO_WAVES : Nat := 16\n"
+         "abbrev MAX_MACRO_EXPANSIONS : Nat := 200000\n")))
+
+;; Unit tests for AST def indexing, structural cap/vecp/string matchers, and scanner spill.
+(def rv-st-check-macro-ast-units (ok) (!io)
+  (let* ((sp-str (rv-extract-def-block
+                   "(def foo (x) (bar \"(\" x))(def bar (y) (vecp y))" "foo"))
+         (sp-e1 (rv-extract-def-block
+                  "\"(def foo(x)(bar \\\"\\\" x))(def bar(y)(vecp y))\"" "foo"))
+         (sp-e2 (rv-extract-def-block
+                  "\"(def foo(x)(bar \\\"a\\\"))(def bar(y)(vecp y))\"" "foo"))
+         (sp-e3 (rv-extract-def-block
+                  "\"(def foo(x)(bar \\\"a\\\\\\\\b\\\"))(def bar(y)(vecp y))\"" "foo"))
+         (dm (rv-index-top-defs
+               (list 42 '(other a () 1) '(def a () 1) '(def- b (x) x)
+                     '(def dup () 1) '(def- dup () 2)
+                     '(def "str" () 1) '(def short ())
+                     (cons 'def 'imp)) (map)))
+         (ok (rv-st-check ok
+               (and (not (null (rv-unique-def dm "a")))
+                    (not (null (rv-unique-def dm "b")))
+                    (null (rv-unique-def dm "dup"))
+                    (null (rv-unique-def dm "str"))
+                    (null (rv-unique-def dm "other"))
+                    (null (rv-unique-def dm "short"))
+                    (null (rv-unique-def dm "missing"))
+                    (null (rv-first-missing-top-def dm (list "a" "b")))
+                    (equal (rv-first-missing-top-def dm (list "a" "dup")) "(def dup")
+                    (equal (rv-first-missing-top-def dm (list "a" "c")) "(def c"))
+               "rv-index-top-defs must index unique def/def- forms and reject dups/short"))
+         (ok (rv-st-check ok
+               (and (equal (rv-walker-src-str '(def xa-umac-walker-src () "hi")) "hi")
+                    (null (rv-walker-src-str '(def xa-umac-walker-src (x) "hi")))
+                    (null (rv-walker-src-str '(def xa-umac-walker-src () 123)))
+                    (null (rv-walker-src-str '(def xa-umac-walker-src () "a" "b")))
+                    (null (rv-walker-src-str nil)))
+               "rv-walker-src-str must require exact 0-arg single-string def shape"))
+         (ok (rv-st-check ok
+               (and (rv-ast-cmp-sym-int-p '(fx>= tot 200000) "fx>=" "tot" 200000)
+                    (not (rv-ast-cmp-sym-int-p '(fx>= tot 2000000) "fx>=" "tot" 200000))
+                    (not (rv-ast-cmp-sym-int-p '(fx>= tot 200000.0) "fx>=" "tot" 200000))
+                    (not (rv-ast-cmp-sym-int-p '(fx>= x 200000) "fx>=" "tot" 200000))
+                    (not (rv-ast-cmp-sym-int-p '(fx> tot 200000) "fx>=" "tot" 200000))
+                    (not (rv-ast-cmp-sym-int-p '(fx>= tot 200000 1) "fx>=" "tot" 200000))
+                    (rv-xam-exp-cap-expr-p '(fx>= (car tot) 200000))
+                    (not (rv-xam-exp-cap-expr-p '(fx>= (car tot) 2000000)))
+                    (not (rv-xam-exp-cap-expr-p '(fx>= (cdr tot) 200000)))
+                    (not (rv-xam-exp-cap-expr-p '(fx>= (car x) 200000)))
+                    (not (rv-xam-exp-cap-expr-p '(fx>= (car tot 1) 200000)))
+                    (not (rv-xam-exp-cap-expr-p '(fx> (car tot) 200000)))
+                    (not (rv-xam-exp-cap-expr-p '(fx>= (car tot) 200000 1)))
+                    (rv-vecp-call-p '(vecp x) "x")
+                    (not (rv-vecp-call-p '(vecp y) "x"))
+                    (not (rv-vecp-call-p '(pairp x) "x"))
+                    (not (rv-vecp-call-p '(vecp x y) "x")))
+               "structural AST cap and vecp matchers must enforce exact shape/values"))
+         (ss (rv-ast-str-set
+               '(42 (f "a" '("q") (quasiquote ("qq" (unquote "uq")
+                       (unquote-splicing ("sp"))
+                       (quasiquote ("n1" (unquote "n2") (unquote (unquote "n3"))))))
+                       (quasiquote ((unquote "bad")) extra)
+                       (seq quote "b") (seq quasiquote "c")))
+               (map)))
+         (big-p (lambda (x) (and (numberp x) (>= x 100000000000000))))
+         (ok (rv-st-check ok
+               (and (not (rv-ast-any-p '((f '(fx>= tot 200000) "(fx>= tot 200000)"))
+                           (lambda (x) (rv-ast-cmp-sym-int-p x "fx>=" "tot" 200000))))
+                    (not (rv-ast-any-p '((f (quasiquote (fx>= tot 200000))))
+                           (lambda (x) (rv-ast-cmp-sym-int-p x "fx>=" "tot" 200000))))
+                    (not (rv-ast-any-p '((foo fx>= tot 200000))
+                           (lambda (x) (rv-ast-cmp-sym-int-p x "fx>=" "tot" 200000))))
+                    (rv-ast-any-p '((seq quote (fx>= tot 200000)))
+                      (lambda (x) (rv-ast-cmp-sym-int-p x "fx>=" "tot" 200000)))
+                    (rv-ast-any-p '((seq quasiquote (fx>= tot 200000)))
+                      (lambda (x) (rv-ast-cmp-sym-int-p x "fx>=" "tot" 200000)))
+                    (not (rv-ast-any-p '((quasiquote ((>= s 100000000000000)))) big-p))
+                    (rv-ast-any-p '((quasiquote ((unquote (>= s 100000000000000))))) big-p)
+                    (rv-ast-any-p '((quasiquote ((unquote-splicing (list 100000000000000)))))
+                      big-p)
+                    (rv-ast-any-p '((quasiquote (a unquote 100000000000000))) big-p)
+                    (not (rv-ast-any-p
+                           '((quasiquote ((quasiquote ((unquote 100000000000000)))))) big-p))
+                    (rv-ast-any-p
+                      '((quasiquote ((quasiquote ((unquote (unquote 100000000000000)))))))
+                      big-p)
+                    (not (rv-ast-any-p
+                           '((quasiquote ((quasiquote ((quasiquote
+                               ((unquote (unquote 100000000000000))))))))) big-p))
+                    (rv-ast-any-p
+                      '((quasiquote ((quasiquote ((quasiquote
+                          ((unquote (unquote (unquote 100000000000000)))))))))) big-p)
+                    (not (rv-ast-any-p '((quasiquote ((unquote (quote 100000000000000)))))
+                           big-p))
+                    (rv-ast-any-p
+                      '((quasiquote ((unquote (quasiquote ((unquote 100000000000000)))))))
+                      big-p)
+                    (not (rv-ast-any-p '((quasiquote ((unquote 100000000000000 extra))))
+                           big-p))
+                    (not (rv-ast-any-p '((quasiquote ((unquote 100000000000000)) extra))
+                           big-p))
+                    (rv-ast-any-p
+                      '((quasiquote ((quasiquote ((unquote 100000000000000)) extra)))) big-p)
+                    (has ss "a") (has ss "b") (has ss "c")
+                    (has ss "uq") (has ss "sp") (has ss "n3")
+                    (not (has ss "q")) (not (has ss "qq"))
+                    (not (has ss "n1")) (not (has ss "n2")) (not (has ss "bad"))
+                    (null (rv-first-missing-str-lit (put (map) nil t) nil))
+                    (null (rv-first-missing-str-lit ss (list "a" "b")))
+                    (equal (rv-first-missing-str-lit ss (list "a" "q")) "q")
+                    (null (rv-resolve-lean-nat "X" (put (map) "X" 'bad)))
+                    (equal (rv-resolve-lean-nat "X" (put (map) "X" 16)) 16)
+                    (equal (rv-resolve-lean-nat "16" (map)) 16)
+                    (fx= (map-len (rv-extract-lean-nat-consts
+                                    (list "abbrev : Nat := 16") (map))) 0)
+                    (not (null sp-str)) (not (s/contains sp-str "(vecp y)"))
+                    (not (null sp-e1)) (not (s/contains sp-e1 "(vecp y)"))
+                    (not (null sp-e2)) (not (s/contains sp-e2 "(vecp y)"))
+                    (not (null sp-e3)) (not (s/contains sp-e3 "(vecp y)")))
+               "AST walkers must descend depth-0 unquote/splicing and scanner no spill")))
+    ok))
+
+;; Verify every negative macro-parity fake-root pair `(cm . lk)` fails closed with `'err`.
+(def rv-st-check-macro-neg-loop (mdir cases idx ok) (!io !fs !exec !try)
+  (if (null cases)
+    ok
+    (let* ((c (car cases))
+           (r (rv-st-fake-macro-check mdir (car c) (cdr c))))
+      (rv-st-check-macro-neg-loop mdir (cdr cases) (fx+ idx 1)
+        (rv-st-check ok (eq (car r) 'err)
+          (cat "macro parity negative #" (str idx) " must fail closed, got "
+               (format-sexp r)))))))
+
+;; Build the canonical valid fake-root compiler-module source used by parity unit tests.
+(def rv-st-macro-cm-base ()
+  (cat "(def- xa-umac-run-pass-core-gm-ords (pass-num) (>= pass-num 16))\n"
+       "(def xa-umac-run-pass-try-mpm (pass-num) (>= pass-num 16))\n"
+       "(def- xa-xao-run-base-waves (pass-num) (>= pass-num 16))\n"
+       "(def- xa-umac-fw-invoke (tot) (if (fx>= tot 200000) nil t))\n"
+       "(def xa-umac-walker-src ()\n"
+       "  \"(def __xam_ev(tot)((fx>=(car tot)200000)(error \\\"cap\\\")))"
+       "(def __xam_exp_top_mac(tot)((fx>=(car tot)200000)(error \\\"cap\\\")))"
+       "(def __xam_chk_out_l(x)(if(vecp x)(__xam_push_vec x)x))\")\n"
+       "(def xa-umac-parse-mg-id-loop (s) s)\n"
+       "(def- xa-umac-max-mg-spine (x a) (if (vecp a) (vecp x) 0))\n"
+       "(def xa-umac-max-mg-loop (x) (xa-umac-max-mg-spine x x))\n"
+       "(def xa-umac-xam-pre-digits-p(s) s)\n"
+       "(def xa-xao-macro-prelude-srcs (s) s)\n"
+       "(def- xa-umac-def-has-spec-p (f) f)\n"
+       "(def xa-xao-collect-mg-pub-syms (s) s)\n"
+       "(def xa-xao-collect-mg-priv-syms (s) s)\n"))
+
+;; Unit tests for vector quasiquotes (`#(,X)`) and `__xa_vec_lit` data decoys (LOW-2/LOW-3).
+(def rv-st-check-qq-vec-units (ok) (!io)
+  (let* ((big-p (lambda (x) (and (numberp x) (>= x 100000000000000))))
+         (cap-p (lambda (x) (rv-ast-cmp-sym-int-p x ">=" "pass-num" 16)))
+         (p-ok (lambda (s) (at (try-parse-lisp s) 1)))
+         (ss (rv-ast-str-set
+               (p-ok (cat "((__xa_vec_lit \"vl\") (seq __xa_vec_lit \"ok1\") "
+                          "`#(\"vqq\" ,\"vuq\" ,@(list \"vsp\") #(\"v2\" ,\"vu2\")))"))
+               (map)))
+         (ok (rv-st-check ok
+               (and (not (rv-ast-any-p (p-ok "(`#((>= s 100000000000000)))") big-p))
+                    (not (rv-ast-any-p (p-ok "(`#())") big-p))
+                    (rv-ast-any-p (p-ok "(`#(,(>= s 100000000000000)))") big-p)
+                    (rv-ast-any-p (p-ok "(`#(1 ,(>= s 100000000000000)))") big-p)
+                    (rv-ast-any-p (p-ok "(`#(,@(list 100000000000000)))") big-p)
+                    (rv-ast-any-p (p-ok "(`#(#(,(>= s 100000000000000))))") big-p)
+                    (not (rv-ast-any-p (p-ok "(``#(,(>= s 100000000000000)))") big-p))
+                    (rv-ast-any-p (p-ok "(``#(,,(>= s 100000000000000)))") big-p)
+                    (rv-ast-any-p (p-ok "(`(__xa_vec_lit ,(>= s 100000000000000)))") big-p)
+                    (not (rv-ast-any-p (p-ok "((__xa_vec_lit (>= pass-num 16)))") cap-p))
+                    (rv-ast-any-p (p-ok "((seq __xa_vec_lit (>= pass-num 16)))") cap-p)
+                    (has ss "ok1") (has ss "vuq") (has ss "vsp") (has ss "vu2")
+                    (not (has ss "vl")) (not (has ss "vqq")) (not (has ss "v2")))
+               "AST walkers must inspect #(,X) vector unquotes and skip __xa_vec_lit data")))
+    ok))
+
+;; Fake-root checks for Lean literal Nat extraction (bounds, compound RHS, conts, dups).
+(def rv-st-check-macro-lean-consts (mdir cm-base lk-base ok) (!io !fs !exec !try)
+  (let* ((w16 "abbrev MAX_MACRO_WAVES : Nat := 16\n")
+         (e200 "abbrev MAX_MACRO_EXPANSIONS : Nat := 200000\n")
+         (ok (rv-st-check ok
+               (and (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "  " w16 "  " e200))) 'ok)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES:Nat:=16\n"
+                                    "abbrev MAX_MACRO_EXPANSIONS:Nat:=200000\n"))) 'ok)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (rv-strip-lean-comments-and-strings
+                                 (cat "abbrev MAX_MACRO_WAVES : Nat := 16 -- ok\n" e200))))
+                        'ok)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "@[simp] def ok1 : Nat := 1\n" e200 "end\n"))) 'ok)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "\ndef ok2 : Nat := 1\n" e200 "inductive T where\n")))
+                        'ok))
+               "Lean Nat reader must accept standalone compact/indented/commented Nat"))
+         (ok (rv-st-check ok
+               (and (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base e200)) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev : Nat := 16\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "xabbrev MAX_MACRO_WAVES : Nat := 16\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES = Nat := 16\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Int := 16\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Nat = 16\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Nat := 15\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Nat := 17\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base w16)) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "abbrev MAX_MACRO_EXPANSIONS : Nat := 199999\n")))
+                        'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "abbrev MAX_MACRO_EXPANSIONS : Nat := 300000\n")))
+                        'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Nat := 16 + 1\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Nat := 16 * 2\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "abbrev MAX_MACRO_EXPANSIONS : Nat := 200000 + 1\n")))
+                        'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 " + 1\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "\n  + 1\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 " abbrev EXTRA : Nat := 1\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat "abbrev MAX_MACRO_WAVES : Nat := foo\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "+ 1\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 e200 "* 10\n"))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "|>.succ\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "foo\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "def+1\n" e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 w16 e200))) 'err)
+                    (eq (car (rv-st-fake-macro-check-lean mdir cm-base lk-base
+                               (cat w16 "abbrev MAX_MACRO_WAVES : Nat := 16 + 1\n" e200)))
+                        'err))
+               "Lean Nat reader must reject missing, wrong, compound, continued, or dup RHS")))
+    ok))
+
+;; Fake-root negative checks for Lean constants, I/O, parse errors, per-driver wave caps,
+;; quasiquote/unquote cutoffs, and Part 5 invariants.
+(def rv-st-check-macro-parity-edge (mdir cm-base lk-base ok) (!io !fs !exec !try)
+  (let* ((edir (sh/mktemp-dir "verify-mac-empty"))
+         (r-nocm (if (null edir) (cons 'err "mktemp")
+                   (rv-check-macro-static-parity edir
+                     "abbrev MAX_MACRO_WAVES : Nat := 16\n")))
+         (_dsrc (if (null edir) nil (sh/mkdir-p (sh/path-join edir "src"))))
+         (_wcm (if (null edir) nil
+                 (rv-st-write-shards edir (rv-comp-mod-shards) cm-base)))
+         (r-nolk (if (null edir) (cons 'err "mktemp")
+                   (rv-check-macro-static-parity edir
+                     "abbrev MAX_MACRO_WAVES : Nat := 16\n")))
+         (_rm0 (if (null edir) nil (sh/rm-rf edir)))
+         (ok (rv-st-check ok
+               (and (eq (car r-nocm) 'err)
+                    (s/contains (cdr r-nocm) "cannot read src/xa_comp_mod")
+                    (eq (car r-nolk) 'err)
+                    (s/contains (cdr r-nolk) "cannot read tools/xao_linker"))
+               "macro parity gate must report cannot read when cm or lk shards fail"))
+         (r-badlk (rv-st-fake-macro-check mdir cm-base "(def broken ("))
+         (r-nowlk (rv-st-fake-macro-check mdir
+                    (s/replace-all cm-base "xa-umac-walker-src" "xa-walker-o") lk-base))
+         (r-bdwlk (rv-st-fake-macro-check mdir
+                    (s/replace-all cm-base "(def __xam_ev" "(def broken (") lk-base))
+         (ok (rv-st-check ok
+               (and (eq (car r-badlk) 'err)
+                    (s/contains (cdr r-badlk) "failed to parse XAO linker")
+                    (eq (car r-nowlk) 'err)
+                    (s/contains (cdr r-nowlk) "xa-umac-walker-src")
+                    (eq (car r-bdwlk) 'err)
+                    (s/contains (cdr r-bdwlk) "xa-umac-walker-src"))
+               "macro parity gate must report parse/prelude diagnostics fail-closed"))
+         (ok (rv-st-check-macro-lean-consts mdir cm-base lk-base ok))
+         (w1 "(def- xa-umac-run-pass-core-gm-ords (pass-num) (>= pass-num 16))")
+         (w2 "(def xa-umac-run-pass-try-mpm (pass-num) (>= pass-num 16))")
+         (w3 "(def- xa-xao-run-base-waves (pass-num) (>= pass-num 16))")
+         (pm "(def xa-umac-parse-mg-id-loop (s) s)")
+         (cm-qq-data (s/replace-all cm-base pm
+                       "(def xa-umac-parse-mg-id-loop (s) `(>= s 100000000000000))"))
+         (ok (rv-st-check ok (eq (car (rv-st-fake-macro-check mdir cm-qq-data lk-base)) 'ok)
+               "macro parity gate must allow non-unquoted quasiquote data in parse-mg"))
+         (negs (list
+                 (cons "(def broken (" lk-base)
+                 (cons cm-base "(def broken (")
+                 (cons (s/replace-all cm-base w1
+                         "(def- xa-umac-run-pass-core-gm-ords (pass-num) (>= pass-num 17))")
+                       lk-base)
+                 (cons (s/replace-all cm-base w1
+                         "(def- xa-umac-run-pass-core-gm-ords (pass-num) (>= pass-num 15))")
+                       lk-base)
+                 (cons (s/replace-all cm-base w1
+                         (cat "(def- xa-umac-run-pass-core-gm-ords (pass-num) "
+                              "\"(>= pass-num 16)\")"))
+                       lk-base)
+                 (cons (s/replace-all cm-base w1
+                         "(def- xa-umac-run-pass-core-gm-ords (pass-num) '(>= pass-num 16))")
+                       lk-base)
+                 (cons (s/replace-all cm-base w1
+                         "(def- xa-umac-run-pass-core-gm-ords (pass-num) `(>= pass-num 16))")
+                       lk-base)
+                 (cons (s/replace-all cm-base w1
+                         (cat "(def- xa-umac-run-pass-core-gm-ords (pass-num) "
+                              "(__xa_vec_lit (>= pass-num 16)))"))
+                       lk-base)
+                 (cons (s/replace-all cm-base w1 "") lk-base)
+                 (cons (cat w1 "\n" cm-base) lk-base)
+                 (cons (s/replace-all cm-base w2
+                         "(def xa-umac-run-pass-try-mpm (pass-num) (>= pass-num 17))") lk-base)
+                 (cons (s/replace-all cm-base w2 "") lk-base)
+                 (cons (s/replace-all cm-base w3
+                         "(def- xa-xao-run-base-waves (pass-num) (>= pass-num 17))") lk-base)
+                 (cons (s/replace-all cm-base w3 "") lk-base)
+                 (cons (s/replace-all cm-base "xa-umac-parse-mg-id-loop" "xa-mg-o") lk-base)
+                 (cons (s/replace-all cm-base pm
+                         "(def xa-umac-parse-mg-id-loop (s) (>= s 100000000000000))") lk-base)
+                 (cons (s/replace-all cm-base pm
+                         "(def xa-umac-parse-mg-id-loop (s) (>= s 1000000000000000))") lk-base)
+                 (cons (s/replace-all cm-base pm
+                         "(def xa-umac-parse-mg-id-loop (s) (>= s 1000000000000000000))")
+                       lk-base)
+                 (cons (s/replace-all cm-base pm
+                         "(def xa-umac-parse-mg-id-loop (s) (car `(,(>= s 100000000000000))))")
+                       lk-base)
+                 (cons (s/replace-all cm-base pm
+                         (cat "(def xa-umac-parse-mg-id-loop (s) "
+                              "`(,@(list (>= s 100000000000000))))"))
+                       lk-base)
+                 (cons (s/replace-all cm-base pm
+                         "(def xa-umac-parse-mg-id-loop (s) ``(,,(>= s 100000000000000)))")
+                       lk-base)
+                 (cons (s/replace-all cm-base pm
+                         (cat "(def xa-umac-parse-mg-id-loop (s) "
+                              "(vec-ref `#(,(>= s 100000000000000)) 0))"))
+                       lk-base)
+                 (cons (cat pm "\n" cm-base) lk-base)
+                 (cons (s/replace-all cm-base "(vecp x)" "(pairp x)") lk-base)
+                 (cons (s/replace-all cm-base "(vecp a)" "(pairp a)") lk-base)
+                 (cons (s/replace-all cm-base
+                         "(def- xa-umac-max-mg-spine (x a) (if (vecp a) (vecp x) 0))"
+                         "(def- xa-umac-max-mg-spine (x a) (if (vecp a) (pairp x) 0))")
+                       lk-base)
+                 (cons (s/replace-all cm-base
+                         "(def xa-umac-max-mg-loop (x) (xa-umac-max-mg-spine x x))"
+                         "(def xa-umac-max-mg-loop (x) x)") lk-base)
+                 (cons (cat "(def xa-umac-max-mg-loop (x) (vecp x))\n" cm-base) lk-base)
+                 (cons (cat "(def- xa-umac-max-mg-spine (x a) (vecp a))\n" cm-base) lk-base)
+                 (cons (s/replace-all cm-base "xa-umac-max-mg-spine" "xa-umac-other") lk-base)
+                 (cons (s/replace-all cm-base "xa-umac-max-mg-loop" "xa-umac-o-loop") lk-base)
+                 (cons (s/replace-all cm-base "xa-umac-def-has-spec-p" "xa-other-1") lk-base)
+                 (cons (s/replace-all cm-base "xa-umac-xam-pre-digits-p" "xa-other-2") lk-base)
+                 (cons (s/replace-all cm-base "xa-xao-macro-prelude-srcs" "xa-o-3") lk-base)
+                 (cons (s/replace-all cm-base "xa-xao-collect-mg-pub-syms" "xa-o-4") lk-base)
+                 (cons (s/replace-all cm-base "xa-xao-collect-mg-priv-syms" "xa-o-5") lk-base)
+                 (cons (cat cm-base "(def bad1 () \"$t:\")\n") lk-base)
+                 (cons (cat cm-base "(def bad2 () raw-hmap)\n") lk-base)
+                 (cons cm-base (s/replace-all lk-base "xal-sha256-multi-hex" "xal-other"))
+                 (cons cm-base
+                       (cat "(def d () \"(def xal-sha256-multi-hex (xs) xs)\")\n"
+                            (s/replace-all lk-base "xal-sha256-multi-hex" "xal-other")))
+                 (cons cm-base
+                       (s/replace-all lk-base "alien-xao-cache-v1" "alien-xao-cache-v0"))
+                 (cons cm-base (s/replace-all lk-base "\"xmac2\"" "\"xmac1\""))
+                 (cons cm-base (s/replace-all lk-base "\"xme6\"" "\"xme5\""))
+                 (cons cm-base (s/replace-all lk-base "\"xme6\"" "'(\"xme6\")"))
+                 (cons cm-base (s/replace-all lk-base "\"xme6\"" "`(\"xme6\")"))
+                 (cons cm-base (s/replace-all lk-base "\"xme6\"" "(__xa_vec_lit \"xme6\")")))))
+    (rv-st-check-macro-neg-loop mdir negs 100 ok)))
+
+;; Fake-root positive and cap/decoy/walker witness matrix for `rv-check-macro-static-parity`.
+(def rv-st-check-macro-parity-units (ok) (!io !fs !exec !try)
+  (let ((mdir (sh/mktemp-dir "verify-mac-st")))
+    (if (null mdir)
+      (rv-st-check ok nil "failed to create temp dir for macro parity unit tests")
+      (let* ((cm-base (rv-st-macro-cm-base))
+             (lk-base (cat "(def xal-sha256-multi-hex (xs) "
+                           "\"alien-xao-cache-v1\\n\" \"xmac2\" \"xme6\")\n"))
+             (cm-dir (s/replace-all cm-base
+                       "(def xa-umac-max-mg-loop (x) (xa-umac-max-mg-spine x x))"
+                       "(def xa-umac-max-mg-loop (x) (vecp x))"))
+             (cm-dir (s/replace-all cm-dir
+                       "(def- xa-umac-max-mg-spine (x a) (if (vecp a) (vecp x) 0))" ""))
+             (cm-spc (s/replace-all cm-base "(fx>=(car tot)200000)"
+                       "(fx>= (car tot) 200000)"))
+             (lk-priv (s/replace-all lk-base "(def xal-sha256-multi-hex "
+                        "(def- xal-sha256-multi-hex "))
+             (cm-cmt (cat "; comment noting \"$t:\" and raw-hmap are forbidden\n"
+                          (s/replace-all cm-base
+                            "(def xa-umac-parse-mg-id-loop (s) s)"
+                            "(def xa-umac-parse-mg-id-loop (s) (+ s 99999999999999))")))
+             (ok (rv-st-check ok (eq (car (rv-st-fake-macro-check mdir cm-base lk-base)) 'ok)
+                   "macro parity gate must accept valid fake root with compact caps"))
+             (ok (rv-st-check ok (eq (car (rv-st-fake-macro-check mdir cm-dir lk-base)) 'ok)
+                   "macro parity gate must accept direct (vecp x) in xa-umac-max-mg-loop"))
+             (ok (rv-st-check ok (eq (car (rv-st-fake-macro-check mdir cm-spc lk-priv)) 'ok)
+                   "macro parity gate must accept spaced walker caps and def- linker"))
+             (ok (rv-st-check ok (eq (car (rv-st-fake-macro-check mdir cm-cmt lk-base)) 'ok)
+                   "macro parity gate must strip comments and allow ints below 10^14"))
+             (cm-fw3 (s/replace-all cm-base "(fx>= tot 200000)" "(fx>= tot 300000)"))
+             (cm-fw10 (s/replace-all cm-base "(fx>= tot 200000)" "(fx>= tot 2000000)"))
+             (cm-ev3 (s/replace-all cm-base "(def __xam_ev(tot)((fx>=(car tot)200000)"
+                       "(def __xam_ev(tot)((fx>=(car tot)300000)"))
+             (cm-ev10 (s/replace-all cm-base "(def __xam_ev(tot)((fx>=(car tot)200000)"
+                        "(def __xam_ev(tot)((fx>=(car tot)2000000)"))
+             (cm-evs10 (s/replace-all cm-spc "(def __xam_ev(tot)((fx>= (car tot) 200000)"
+                         "(def __xam_ev(tot)((fx>= (car tot) 2000000)"))
+             (cm-tp3 (s/replace-all cm-base "(def __xam_exp_top_mac(tot)((fx>=(car tot)200000)"
+                       "(def __xam_exp_top_mac(tot)((fx>=(car tot)300000)"))
+             (cm-tp10 (s/replace-all cm-base
+                        "(def __xam_exp_top_mac(tot)((fx>=(car tot)200000)"
+                        "(def __xam_exp_top_mac(tot)((fx>=(car tot)2000000)"))
+             (cm-fw-qdef (cat "(def decoy () \"(def xa-umac-fw-invoke (tot) "
+                              "(fx>= tot 200000))\")\n" cm-fw3))
+             (cm-fw-cdef (cat "; (def xa-umac-fw-invoke (tot) (fx>= tot 200000))\n" cm-fw3))
+             (cm-fw-ddef (cat "(def xa-umac-fw-invoke (tot) (fx>= tot 200000))\n" cm-fw3))
+             (cm-fw-qstr (s/replace-all cm-fw3 "(if (fx>= tot 300000) nil t)"
+                           "(if (fx>= tot 300000) \"(fx>= tot 200000)\" t)"))
+             (cm-fw-qast (s/replace-all cm-fw3 "(if (fx>= tot 300000) nil t)"
+                           "(if (fx>= tot 300000) '(fx>= tot 200000) t)"))
+             (cm-fw-qq (s/replace-all cm-fw3 "(if (fx>= tot 300000) nil t)"
+                         "(if (fx>= tot 300000) `(fx>= tot 200000) t)"))
+             (cm-ev-qdef (cat "(def decoy () \"(def- __xam_ev (tot) "
+                              "(fx>= (car tot) 200000))\")\n" cm-ev3))
+             (cm-ev-istr (s/replace-all cm-ev3 "(def __xam_ev(tot)"
+                           (cat "(def d()\\\"(def- __xam_ev(tot)(fx>=(car tot)200000))\\\")"
+                                "(def __xam_ev(tot)")))
+             (cm-ev-dup (s/replace-all cm-ev3 "(def __xam_ev(tot)"
+                          "(def- __xam_ev(tot)(fx>=(car tot)200000))(def __xam_ev(tot)"))
+             (cm-ev-bstr (s/replace-all cm-ev3 "(error \\\"cap\\\")"
+                           "(error \\\"(fx>= (car tot) 200000)\\\")"))
+             (cm-ev-bq (s/replace-all cm-ev3 "(error \\\"cap\\\")"
+                         "'(fx>= (car tot) 200000)"))
+             (cm-ev-qq (s/replace-all cm-ev3 "(error \\\"cap\\\")"
+                         "`(fx>= (car tot) 200000)"))
+             (cm-tp-qdef (cat "(def decoy () \"(def- __xam_exp_top_mac (tot) "
+                              "(fx>= (car tot) 200000))\")\n" cm-tp3))
+             (cm-tp-dup (s/replace-all cm-base "(def __xam_exp_top_mac(tot)"
+                          (cat "(def- __xam_exp_top_mac(tot)(fx>=(car tot)200000))"
+                               "(def __xam_exp_top_mac(tot)")))
+             (cm-w-dup (cat "(def xa-umac-walker-src () \"\")\n" cm-base))
+             (cm-chk-p (s/replace-all cm-base
+                         "(def __xam_chk_out_l(x)(if(vecp x)(__xam_push_vec x)x))"
+                         "(def __xam_chk_out_l(x)(if(pairp x)(__xam_push_vec x)x))"))
+             (cm-chk-dup (s/replace-all cm-base "(def __xam_chk_out_l(x)"
+                           (cat "(def- __xam_chk_out_l(x)(if(vecp x)(__xam_push_vec x)x))"
+                                "(def __xam_chk_out_l(x)")))
+             (cm-spill (s/replace-all cm-base
+                         "(def __xam_chk_out_l(x)(if(vecp x)(__xam_push_vec x)x))"
+                         (cat "(def __xam_chk_out_l(x)(bar \\\"(\\\" x))"
+                              "(def __xam_nb(x)((vecp x)(__xam_push_vec x)))")))
+             (negs (list
+                     (cons cm-fw3 lk-base)
+                     (cons cm-fw10 lk-base)
+                     (cons cm-fw-qdef lk-base)
+                     (cons cm-fw-cdef lk-base)
+                     (cons cm-fw-ddef lk-base)
+                     (cons cm-fw-qstr lk-base)
+                     (cons cm-fw-qast lk-base)
+                     (cons cm-fw-qq lk-base)
+                     (cons (s/replace-all cm-base "xa-umac-fw-invoke" "xa-fw-other") lk-base)
+                     (cons cm-ev3 lk-base)
+                     (cons cm-ev10 lk-base)
+                     (cons cm-evs10 lk-base)
+                     (cons cm-ev-qdef lk-base)
+                     (cons cm-ev-istr lk-base)
+                     (cons cm-ev-dup lk-base)
+                     (cons cm-ev-bstr lk-base)
+                     (cons cm-ev-bq lk-base)
+                     (cons cm-ev-qq lk-base)
+                     (cons (s/replace-all cm-base "__xam_ev" "__xam_ev_other") lk-base)
+                     (cons cm-tp3 lk-base)
+                     (cons cm-tp10 lk-base)
+                     (cons cm-tp-qdef lk-base)
+                     (cons cm-tp-dup lk-base)
+                     (cons (s/replace-all cm-base "__xam_exp_top_mac" "__xam_top_o") lk-base)
+                     (cons (s/replace-all cm-base "xa-umac-walker-src" "xa-walker-o") lk-base)
+                     (cons cm-w-dup lk-base)
+                     (cons (s/replace-all cm-base "(def __xam_ev" "(def broken (") lk-base)
+                     (cons (s/replace-all cm-base "__xam_chk_out_l" "__xam_chk_o") lk-base)
+                     (cons (s/replace-all cm-base "__xam_push_vec" "__xam_push_o") lk-base)
+                     (cons cm-chk-p lk-base)
+                     (cons cm-chk-dup lk-base)
+                     (cons cm-spill lk-base)))
+             (ok (rv-st-check-macro-neg-loop mdir negs 0 ok))
+             (ok (rv-st-check-macro-parity-edge mdir cm-base lk-base ok))
+             (_rm (sh/rm-rf mdir)))
+        ok))))
+
+;; Run live seccomp-BPF 35/35 and macro static parity gates against the checkout root,
+;; printing an explicit [SKIP] when executed outside a repository checkout.
+(def rv-st-check-live-parity (ok) (!io !fs-ro !try)
+  (let ((st-root (rv-find-root-up (sys-getcwd) 0)))
+    (if (null st-root)
+      (progn
+        (print (cat "[SKIP] run_verify.aln summary-selftest: live seccomp-bpf and "
+                    "macro static parity checks skipped (repo root not found)"))
+        ok)
+      (let* ((si-rd (rv-try-read-file
+                      (sh/path-join st-root "bench/verify/alien_security_invariants.lean")))
+             (mp-rd (rv-try-read-file
+                      (sh/path-join st-root "bench/verify/alien_macro_proofs.lean")))
+             (bpf-live (if (car si-rd)
+                         (rv-check-seccomp-bpf-parity st-root
+                           (rv-strip-lean-comments-and-strings (cdr si-rd)))
+                         (cons 'err "read")))
+             (mac-live (if (car mp-rd)
+                         (rv-check-macro-static-parity st-root
+                           (rv-strip-lean-comments-and-strings (cdr mp-rd)))
+                         (cons 'err "read")))
+             (ok1 (rv-st-check ok
+                    (and (eq (car bpf-live) 'ok) (equal (cdr bpf-live) (cons 35 35)))
+                    (cat "live seccomp-bpf parity gate must pass 35/35, got "
+                         (format-sexp bpf-live)))))
+        (rv-st-check ok1 (eq (car mac-live) 'ok)
+          (cat "live macro static parity gate must pass, got "
+               (format-sexp mac-live)))))))
+
 ;; Fail-closed parser regressions for BPF binding scope, IR validator suffix validation, and balanced def extraction.
-(def rv-st-check-parser-regressions (ok) (!io)
-  (let* (;; 1. BPF binding-scope: extract let/let*/$x2 bindings only; ignore expression bodies outside binding lists.
-         (bpf-src (cat "(routine \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) i64 "
-                       "(let* ((bi i64 (ptr->i64 buf)) (a64 b1 (!= is_a64 0)) "
-                       "(arch_c i64 (if a64 3221225655 3221225534)) "
-                       "($x2 nr_rd (if a64 63 0) nr_ex (if a64 93 60) x (if a64 1 2))) "
-                       "(foo nr_rd (if a64 99 88)) "
-                       "(bar (nr_wr i64 (if a64 77 66))) "
-                       "(baz \"(let ((x i64 (if a64 1 4))) 0)\")))"))
-         (benv (rv-bpf-x64-bindings (rv-bpf-tokens bpf-src) (map)))
-         (ok (rv-st-check ok (and (equal (get benv "arch_c") 3221225534)
-                                  (equal (get benv "nr_rd") 0)
-                                  (equal (get benv "nr_ex") 60)
-                                  (equal (get benv "x") 2)
-                                  (not (has benv "nr_wr")))
-               "BPF binding parser must extract let*/$x2 bindings and ignore body expressions and quoted strings"))
-         (bpf-ps (cat "(parse-s \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) (i64) nil "
-                      "\"(routine\\\"rt_build_seccomp_bpf\\\"((buf ptr)(is_a64 i64))i64"
-                      "(let*(($x2 x(if a64 1 2)))(baz \\\"a \\\\\\\" (let ((x i64 (if a64 1 4))) 0)\\\")))\")"))
-         (benv-ps (rv-bpf-x64-bindings (rv-bpf-tokens (rv-rt-bpf-routine-text bpf-ps)) (map)))
-         (ok (rv-st-check ok (equal (get benv-ps "x") 2)
-               "compacted parse-s BPF extraction must unescape \\\\\" before tokenizing quoted strings"))
+(def rv-st-check-parser-regressions (ok) (!io !fs !exec !try)
+  (let* (;; 1. BPF binding-scope: resolve let*/$x2 bindings only; reject unmodeled forms.
+         (em "(call-void \"rt_w2s_emit_bpf_ins\" bi ")
+         (bpf-src (rv-st-bpf-mod
+                    (cat "(routine \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) i64 "
+                         "(let* ((bi i64 (ptr->i64 buf)) (a64 b1 (!= is_a64 0)) "
+                         "(arch_c i64 (if a64 3221225655 3221225534)) "
+                         "($x2 nr_rd (if a64 63 0) nr_ex (if a64 93 60) x (if a64 1 2))) "
+                         "(progn \"(let ((x i64 (if a64 1 4))) 0)\" "
+                         em "0 32 0 0 arch_c) " em "1 21 0 0 nr_rd) "
+                         em "2 21 0 0 nr_ex) " em "3 6 0 0 x)) (ret 4)))")))
+         (bpf-r (rv-extract-rt-bpf-from-code bpf-src))
+         (bpf-nr (rv-extract-rt-bpf-from-code
+                   (s/replace-all bpf-src "3 6 0 0 x)" "3 6 0 0 nr_wr)")))
+         (ok (rv-st-check ok
+               (and (eq (car bpf-r) 'ok)
+                    (equal (cdr bpf-r)
+                           (list (vec 32 0 0 3221225534) (vec 21 0 0 0)
+                                 (vec 21 0 0 60) (vec 6 0 0 2)))
+                    (eq (car bpf-nr) 'err))
+               "BPF extractor must resolve let*/$x2 bindings and ignore string atoms"))
+         (bpf-ps (rv-st-bpf-mod
+                   (cat "(parse-s \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) (i64) nil "
+                        "\"(routine\\\"rt_build_seccomp_bpf\\\"((buf ptr)(is_a64 i64))i64"
+                        "(let*(($x2 x(if a64 1 2)))(progn\\\"a \\\\\\\" (let ((x i64 "
+                        "(if a64 1 4))) 0)\\\""
+                        "(call-void\\\"rt_w2s_emit_bpf_ins\\\"bi 0 6 0 0 x))))\")")))
+         (bpf-ps-r (rv-extract-rt-bpf-from-code bpf-ps))
+         (ok (rv-st-check ok
+               (and (eq (car bpf-ps-r) 'ok)
+                    (equal (cdr bpf-ps-r) (list (vec 6 0 0 2))))
+               "compacted parse-s BPF extraction must unescape \\\\\" cleanly"))
          ;; 2. IR verifier '; validators PASS: ...' suffix: accept clean PASS items, reject FAIL/ERROR/chained/empty.
          (ir-base "IR-VERIFY PASS (5 ms): targets=5x2+6xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100% elf_mir_binding=OK")
          (ir-sk "IR-VERIFY PASS (5 ms): targets=5x2+6xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
@@ -6848,7 +8649,15 @@
          (ok (rv-st-check ok (equal blk-mid-bar "(def f () a|b)")
                "balanced def extraction must not treat mid-symbol '|' in a|b as bar-quoted"))
          (ok (rv-st-check ok (null blk-unbal)
-               "unbalanced def block must fail closed returning nil")))
+               "unbalanced def block must fail closed returning nil"))
+         (ok (rv-st-check-bpf-ast-core ok))
+         (ok (rv-st-check-bpf-ast-extract ok))
+         (ok (rv-st-check-bpf-closed-world ok))
+         (ok (rv-st-check-bpf-multifile ok))
+         (ok (rv-st-check-macro-ast-units ok))
+         (ok (rv-st-check-qq-vec-units ok))
+         (ok (rv-st-check-macro-parity-units ok))
+         (ok (rv-st-check-live-parity ok)))
     ok))
 
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
