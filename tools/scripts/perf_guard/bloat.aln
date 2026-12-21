@@ -235,12 +235,12 @@
   ;; ===========================================================================
   ;; ext/ml/alien_ml_rt.c transitive local #include TU byte scanner (O(N), fail-closed)
   ;; ===========================================================================
-  ;; Explicit allowlist of external CUDA SDK headers and Pure-Alien build-time PTX overlay headers (emitted into ext/ml/build/ by ext/ml/kernels/emit_ml_ptx.aln) referenced via quoted `#include` in ext/ml/.
+  ;; Explicit allowlist of external CUDA SDK headers and Pure-Alien build-time PTX/shader overlay headers (emitted into ext/ml/build/ by ext/ml/kernels/emit_ml_ptx.aln) referenced via quoted `#include` in ext/ml/.
   (def- allowed-ext-include-p ((norm str)) -> bool (or (equal norm "crt/host_defines.h") (equal norm "rt_cuda_gemm_sym_ptx.h") (equal norm "rt_cublaslt_fp8_ptx.h")
         (equal norm "rt_cuda_swish_ln_ptx.h") (equal norm "rt_cuda_jagged_bmm_attn_ptx.h") (equal norm "rt_cuda_sm90a_wgmma_ptx.h") (equal norm "rt_nccl_p2p_ptx.h")
         (equal norm "rt_dist_shm_dma_ptx.h") (equal norm "rt_cublaslt_silu_ptx.h") (equal norm "rt_dist_oneshot_mm_ptx.h") (equal norm "rt_cuda_8gpu_scale_ptx.h")
         (equal norm "rt_cuda_kernels_ptx.h") (equal norm "rt_cuda_recsys_v2_ptx.h") (equal norm "rt_cuda_recsys_ptx.h") (equal norm "rt_cuda_lora_ptx.h")
-        (equal norm "rt_cuda_paged_attn_ptx.h") (equal norm "rt_cuda_plan_ops_ptx.h")))
+        (equal norm "rt_cuda_paged_attn_ptx.h") (equal norm "rt_cuda_plan_ops_ptx.h") (equal norm "rt_vulkan_spirv_gen.h") (equal norm "rt_metal_msl_gen.h")))
   ;; Pre-validates the entire ml-dir tree in one O(N) openat/fstatat kernel walk (`find -P`): fails closed immediately on any unreadable subdir (EACCES) or any symlink (dir/file/broken/loop) or special file (FIFO/socket/device).
   (def- verify-ml-tree-clean ((ml-dir str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((darg (pgf/find-dir-arg ml-dir))
            (argv (list "find" "-P" darg "(" "-type" "l" "-o" "(" "-not" "-type" "d" "-not" "-type" "f" ")" ")" "-print0"))
@@ -258,12 +258,13 @@
         (vec 'err (cat "path exceeds PATH_MAX/NAME_MAX: " cand))
         (let ((lr (lstat-checked cand))) (cond ((eq (at lr 0) 'err) lr) ((eq (at lr 0) 'missing) (verify-enoent cand)) ((not (pgf/lstat-reg-p (at lr 1)))
              (vec 'err (cat "ext/ml TU #include target is not a regular file: " cand))) (t (vec 'ok cand)))))))
-  ;; Resolves one normalized include path against cur-dir first, then ml-dir; fails closed on OS errors, ENOTDIR regular-file parents, symlinks, FIFOs, PATH_MAX overflow, or any missing header outside the SDK allowlist.
+  ;; Resolves one normalized include path against cur-dir first, then ml-dir; skips only the generated build/rt_metal_msl_gen.h overlay at ml-dir before probing disk so local files matching other allowlist entries are still counted.
   (def- resolve-one-include ((norm str) (cur-dir str) (ml-dir str)) -> (vec any) (!io !fs-ro !exec !try)
-    (let ((r1 (probe-local-target cur-dir norm))) (cond ((eq (at r1 0) 'ok) r1) ((eq (at r1 0) 'err) r1)
-        ((equal cur-dir ml-dir) (if (allowed-ext-include-p norm) (vec 'skip nil) (vec 'err (cat "ext/ml TU missing local #include: " norm))))
-        (t (let ((r2 (probe-local-target ml-dir norm))) (cond ((eq (at r2 0) 'ok) r2) ((eq (at r2 0) 'err) r2) ((allowed-ext-include-p norm) (vec 'skip nil))
-             (t (vec 'err (cat "ext/ml TU missing local #include: " norm)))))))))
+    (if (and (equal cur-dir ml-dir) (equal norm "build/rt_metal_msl_gen.h")) (vec 'skip nil)
+      (let ((r1 (probe-local-target cur-dir norm))) (cond ((eq (at r1 0) 'ok) r1) ((eq (at r1 0) 'err) r1)
+          ((equal cur-dir ml-dir) (if (allowed-ext-include-p norm) (vec 'skip nil) (vec 'err (cat "ext/ml TU missing local #include: " norm))))
+          (t (let ((r2 (probe-local-target ml-dir norm))) (cond ((eq (at r2 0) 'ok) r2) ((eq (at r2 0) 'err) r2) ((allowed-ext-include-p norm) (vec 'skip nil))
+               (t (vec 'err (cat "ext/ml TU missing local #include: " norm))))))))))
   ;; Enqueues resolved local #include targets; returns #(ok_bool work_list err_msg).
   (def- resolve-includes ((incs (list str)) (cur-dir str) (ml-dir str) (vis any) (work (list str))) -> (vec any) (!io !fs-ro !exec !try)
     (if (null incs) (vec t work "") (let ((raw (car incs))) (if (not (safe-rel-include-p raw)) (vec nil nil (cat "unsafe local #include path in ext/ml TU: " raw))

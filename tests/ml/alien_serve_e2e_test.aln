@@ -963,7 +963,7 @@
       (cat (sub hay 0 p) repl (sub hay (fx+ p (len needle)) (len hay))))))
 
 ;; Compiles and runs the whitebox scheduler probes against verbatim alien_serve.aln + real alien_serve_cuda.cu.
-(def- run-whitebox-probes ((wdir str) (mdir str) (eng-o str) (rt-o str)) -> bool (!io !fs !exec)
+(def- run-whitebox-probes ((wdir str) (mdir str) (eng-o str) (rt-o str) (fsm-o str)) -> bool (!io !fs !exec)
   (let* ((orig (read-file "ext/ml/serve/alien_serve.aln"))
          (s1 (replace-first orig "(def main ()" "(def _orig_main ()"))
          (s2 (replace-first s1 "(http/acr-http-start " "(wb-spy-http-start "))
@@ -975,7 +975,7 @@
     (write-file psrc (cat renamed (whitebox-probe-tail-a) (whitebox-probe-tail-b) (whitebox-probe-tail-c)
                           (whitebox-probe-tail-d) (whitebox-probe-tail-e)))
     (let ((brc (sh-rc (cat "./build/alien --acr --lib-dir lib --file " psrc " -O1 --out-obj " pobj
-                           " && clang++ -O2 " pobj " " eng-o " " rt-o " -lstdc++ -lm -lpthread -o " pbin))))
+                           " && clang++ -O2 " pobj " " eng-o " " rt-o " " fsm-o " -lstdc++ -lm -lpthread -o " pbin))))
       (if (not (fx= brc 0))
         (progn (print "[FAIL] failed to compile whitebox probe") nil)
         (let* ((ok-sf (fx= (sh-rc (cat "timeout 10 env MOCK_FAIL_LAUNCH_AT=1 " pbin " sweep-fence " mdir)) 0))
@@ -1089,13 +1089,17 @@
          (tr (xa-try
                (lambda () -> (pair bool str)
                  (write-synth-model mdir)
-                 (let ((build-rc (sh-rc (cat "./build/alien --acr --lib-dir lib --file ext/ml/serve/alien_serve.aln -O2 --out-obj "
-                                             wdir "/as.o"
-                                             " && clang++ -x cuda --cuda-host-only -nocudainc -nocudalib -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
-                                             " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_e2e_engine.cpp -o " eng-o
-                                             " && clang++ -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
-                                             " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_cudart_mock.cpp -o " rt-o
-                                             " && clang++ -O2 " wdir "/as.o " eng-o " " rt-o " -lstdc++ -lm -lpthread -o " bin))))
+                 (let* ((fsm-o (cat wdir "/as_fsm_leaves.o"))
+                        (build-rc (sh-rc (cat "./build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln"
+                                              " --src ext/ml/serve/as_fsm_leaves.aln --quoted-def xa-as-fsm-leaves-src"
+                                              " --out " fsm-o " --alien build/alien --verifier build/alien-ir-verify"
+                                              " && ./build/alien --acr --lib-dir lib --file ext/ml/serve/alien_serve.aln -O2 --out-obj "
+                                              wdir "/as.o"
+                                              " && clang++ -x cuda --cuda-host-only -nocudainc -nocudalib -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
+                                              " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_e2e_engine.cpp -o " eng-o
+                                              " && clang++ -std=c++17 -O2 -ftrivial-auto-var-init=pattern"
+                                              " -Itests/ml/mock_cuda -Iext/ml/serve -c tests/ml/alien_serve_cudart_mock.cpp -o " rt-o
+                                              " && clang++ -O2 " wdir "/as.o " eng-o " " rt-o " " fsm-o " -lstdc++ -lm -lpthread -o " bin))))
                    (if (not (fx= build-rc 0))
                      (cons nil "failed to compile alien_serve real-engine e2e binary")
                      (let* ((cli-ok (check-cli-validation bin mdir nomod))
@@ -1106,7 +1110,7 @@
                             (lf1-ok (if db-ok (check-launch-fail bin mdir pidf2 1) nil))
                             (lf2-ok (if lf1-ok (check-launch-fail bin mdir pidf3 2) nil))
                             (oob-ok (if lf2-ok (check-oob-vocab-reject bin mdir pidf4 logf2) nil))
-                            (wb-ok (if oob-ok (run-whitebox-probes wdir mdir eng-o rt-o) nil)))
+                            (wb-ok (if oob-ok (run-whitebox-probes wdir mdir eng-o rt-o fsm-o) nil)))
                        (if (and cli-ok ctrl-ok main-ok cfg-ok db-ok lf1-ok lf2-ok oob-ok wb-ok)
                          (cons t "")
                          (cons nil "alien_serve_e2e_test failed")))))))))

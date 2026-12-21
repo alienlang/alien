@@ -509,11 +509,7 @@ static void rt_ackpt_wait_writer_idle(const RtState *live_st, RtAsyncCkptState *
 }
 
 static bool rt_ackpt_alloc_pinned(RtState *st, RtAsyncCkptState *A, size_t bytes, char *errcode, char *errbuf, size_t errsz) {
-    if (bytes > RT_CKPT_MAX_PINNED_BYTES) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_INIT pinned_bytes exceeds limit");
-        return false;
-    }
+    if (bytes > RT_CKPT_MAX_PINNED_BYTES) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_INIT pinned_bytes exceeds limit");
     rt_ackpt_wait_writer_idle(st, A);
     if (A->pinned_buf) {
         if (A->pinned_is_cu && A->cuMemFreeHost) (void)A->cuMemFreeHost(A->pinned_buf);
@@ -532,11 +528,7 @@ static bool rt_ackpt_alloc_pinned(RtState *st, RtAsyncCkptState *A, size_t bytes
     }
     if (!p) {
         p = malloc(bytes);
-        if (!p) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_INIT host allocation failed (%zu bytes)", bytes);
-            return false;
-        }
+        if (!p) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "CKPT_ASYNC_INIT host allocation failed (%zu bytes)", bytes);
     }
     A->pinned_buf = (uint8_t *)p;
     A->pinned_cap = bytes;
@@ -553,11 +545,7 @@ static bool rt_ackpt_ensure_bounce(RtState *st, RtAsyncCkptState *A, char *errco
             if (A->cuMemHostAlloc(&p, RT_CKPT_BOUNCE_BYTES, 0u) == CUDA_SUCCESS && p) is_cu = true;
         }
         if (!p) p = malloc(RT_CKPT_BOUNCE_BYTES);
-        if (!p) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "failed to allocate bounce buffer");
-            return false;
-        }
+        if (!p) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "failed to allocate bounce buffer");
         A->bounce[i] = (uint8_t *)p;
         A->bounce_is_cu[i] = is_cu;
     }
@@ -576,11 +564,7 @@ static void rt_ackpt_close_reader(RtCkptOpenShard *rd) {
 static bool rt_ackpt_start_writer_thread(RtAsyncCkptState *A, char *errcode, char *errbuf, size_t errsz) {
     if (A->thread_started) return true;
     A->thread_stop = false;
-    if (pthread_create(&A->writer_tid, NULL, rt_ackpt_writer_main, A) != 0) {
-        strcpy(errcode, "ERR_INTERNAL");
-        snprintf(errbuf, errsz, "failed to spawn async checkpoint writer thread");
-        return false;
-    }
+    if (pthread_create(&A->writer_tid, NULL, rt_ackpt_writer_main, A) != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INTERNAL", "failed to spawn async checkpoint writer thread");
     A->thread_started = true;
     return true;
 }
@@ -709,54 +693,26 @@ static bool rt_ackpt_stage_add_one(RtState *st, RtCkptStaging *sg, const char *n
                                    uint64_t handle, uint64_t global_numel, uint64_t shard_offset,
                                    char *errcode, char *errbuf, size_t errsz) {
     size_t nlen = strlen(name);
-    if (nlen == 0 || nlen > RT_CKPT_MAX_NAME) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: tensor name must be 1..63 bytes");
-        return false;
-    }
-    if (sg->n_items >= RT_CKPT_MAX_TENSORS) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: tensor limit exceeded");
-        return false;
-    }
+    if (nlen == 0 || nlen > RT_CKPT_MAX_NAME) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: tensor name must be 1..63 bytes");
+    if (sg->n_items >= RT_CKPT_MAX_TENSORS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: tensor limit exceeded");
     RtSlot *slot = rt_lookup_handle(st, handle);
-    if (!slot || slot->numel < 0 || slot->is_mmap || slot->is_kv_pool) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: invalid, mmap, or kv_pool tensor handle");
-        return false;
-    }
+    if (!slot || slot->numel < 0 || slot->is_mmap || slot->is_kv_pool) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: invalid, mmap, or kv_pool tensor handle");
     uint64_t s_numel = (uint64_t)slot->numel;
     if (global_numel == 0) global_numel = s_numel;
     uint64_t end_off = 0;
-    if (__builtin_add_overflow(shard_offset, s_numel, &end_off) || end_off > global_numel) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: shard_offset + shard_numel exceeds global_numel");
-        return false;
-    }
+    if (__builtin_add_overflow(shard_offset, s_numel, &end_off) || end_off > global_numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: shard_offset + shard_numel exceeds global_numel");
     size_t esize = rt_dtype_size(slot->dtype);
     uint64_t nbytes = 0;
-    if (esize == 0 || __builtin_mul_overflow(s_numel, (uint64_t)esize, &nbytes) || nbytes != (uint64_t)slot->nbytes) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: slot byte-size overflow or mismatch");
-        return false;
-    }
+    if (esize == 0 || __builtin_mul_overflow(s_numel, (uint64_t)esize, &nbytes) || nbytes != (uint64_t)slot->nbytes) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: slot byte-size overflow or mismatch");
     uint64_t new_total = 0;
-    if (__builtin_add_overflow(sg->total_data_bytes, nbytes, &new_total) || new_total > RT_CKPT_MAX_STAGE_BYTES) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: checkpoint byte size exceeds limit");
-        return false;
-    }
+    if (__builtin_add_overflow(sg->total_data_bytes, nbytes, &new_total) || new_total > RT_CKPT_MAX_STAGE_BYTES) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: checkpoint byte size exceeds limit");
 
     /* Duplicate-name check via O(1) open-addressed table. */
     uint32_t mask = sg->hash_cap - 1u;
     uint32_t idx = (uint32_t)(rt_ackpt_fnv1a_str(name) & mask);
     while (sg->hash_tab[idx] != 0u) {
         const RtCkptStageItem *ex = &sg->items[sg->hash_tab[idx] - 1u];
-        if (strcmp(ex->desc.name, name) == 0) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: duplicate tensor name '%s'", name);
-            return false;
-        }
+        if (strcmp(ex->desc.name, name) == 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_ADD: duplicate tensor name '%s'", name);
         idx = (idx + 1u) & mask;
     }
 
@@ -764,17 +720,9 @@ static bool rt_ackpt_stage_add_one(RtState *st, RtCkptStaging *sg, const char *n
         uint32_t ncap = sg->cap_items ? sg->cap_items * 2u : 256u;
         if (ncap > RT_CKPT_MAX_TENSORS) ncap = RT_CKPT_MAX_TENSORS;
         size_t alloc_sz = 0;
-        if (__builtin_mul_overflow((size_t)ncap, sizeof(RtCkptStageItem), &alloc_sz)) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: items array overflow");
-            return false;
-        }
+        if (__builtin_mul_overflow((size_t)ncap, sizeof(RtCkptStageItem), &alloc_sz)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "CKPT_ASYNC_ADD: items array overflow");
         RtCkptStageItem *ni = (RtCkptStageItem *)realloc(sg->items, alloc_sz);
-        if (!ni) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_ADD: out of memory");
-            return false;
-        }
+        if (!ni) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "CKPT_ASYNC_ADD: out of memory");
         sg->items = ni;
         sg->cap_items = ncap;
     }
@@ -812,17 +760,9 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
         dst = A->pinned_buf;
         owned = false;
     } else {
-        if (total > (uint64_t)SIZE_MAX) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: host staging size exceeds address space");
-            return false;
-        }
+        if (total > (uint64_t)SIZE_MAX) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "CKPT_ASYNC_COMMIT: host staging size exceeds address space");
         dst = (uint8_t *)malloc((size_t)total);
-        if (!dst) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: host staging malloc failed (%" PRIu64 " bytes)", total);
-            return false;
-        }
+        if (!dst) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "CKPT_ASYNC_COMMIT: host staging malloc failed (%" PRIu64 " bytes)", total);
         owned = true;
     }
 
@@ -836,9 +776,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
         if (st->cu.cuEventRecord(A->ev_compute, st->cu.stream) != CUDA_SUCCESS ||
             st->cu.cuStreamWaitEvent(A->copy_stream, A->ev_compute, 0u) != CUDA_SUCCESS) {
             if (owned) free(dst);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: copy-stream event ordering failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_ASYNC_COMMIT: copy-stream event ordering failed");
         }
     }
 
@@ -850,9 +788,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
             if (!slot || (uint64_t)slot->nbytes != it->desc.nbytes) {
                 if (any_d2h && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(A->copy_stream);
                 if (owned) free(dst);
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
             }
             if (it->desc.nbytes == 0) continue;
             if (slot->is_cuda) {
@@ -861,9 +797,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
                 if (r != CUDA_SUCCESS) {
                     if (any_d2h && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(A->copy_stream);
                     if (owned) free(dst);
-                    strcpy(errcode, "ERR_CUDA");
-                    snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (%d)", (int)r);
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (%d)", (int)r);
                 }
                 any_d2h = true;
             } else {
@@ -873,9 +807,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
         if (st->cu.cuEventRecord(A->ev_d2h, A->copy_stream) != CUDA_SUCCESS ||
             st->cu.cuEventSynchronize(A->ev_d2h) != CUDA_SUCCESS) {
             if (owned) free(dst);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: D2H copy event sync failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_ASYNC_COMMIT: D2H copy event sync failed");
         }
     } else if (use_async_cu) {
         /* Streaming D2H through pinned bounce buffer into host staging (for >pinned_cap checkpoints). */
@@ -888,9 +820,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
             RtSlot *slot = rt_lookup_handle(st, it->handle);
             if (!slot || (uint64_t)slot->nbytes != it->desc.nbytes) {
                 if (owned) free(dst);
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
             }
             if (it->desc.nbytes == 0) continue;
             if (!slot->is_cuda) {
@@ -908,9 +838,7 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
                     st->cu.cuEventRecord(A->ev_d2h, A->copy_stream) != CUDA_SUCCESS ||
                     st->cu.cuEventSynchronize(A->ev_d2h) != CUDA_SUCCESS) {
                     if (owned) free(dst);
-                    strcpy(errcode, "ERR_CUDA");
-                    snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: chunked D2H failed");
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_ASYNC_COMMIT: chunked D2H failed");
                 }
                 memcpy(dst + it->desc.data_offset + off, A->bounce[0], chunk);
                 off += chunk;
@@ -921,26 +849,20 @@ static bool rt_ackpt_snapshot_to_host(RtState *st, RtAsyncCkptState *A, const Rt
         /* Synchronous CUDA / mock / CPU fallback */
         if (st->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
             if (owned) free(dst);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: stream sync failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_ASYNC_COMMIT: stream sync failed");
         }
         for (uint32_t i = 0; i < sg->n_items; ++i) {
             const RtCkptStageItem *it = &sg->items[i];
             RtSlot *slot = rt_lookup_handle(st, it->handle);
             if (!slot || (uint64_t)slot->nbytes != it->desc.nbytes) {
                 if (owned) free(dst);
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_ASYNC_COMMIT: handle changed or freed before commit");
             }
             if (it->desc.nbytes == 0) continue;
             if (slot->is_cuda) {
                 if (rt_cu_dtoh(st, dst + it->desc.data_offset, slot->dev_ptr, (size_t)it->desc.nbytes) != CUDA_SUCCESS) {
                     if (owned) free(dst);
-                    strcpy(errcode, "ERR_CUDA");
-                    snprintf(errbuf, errsz, "CKPT_ASYNC_COMMIT: D2H copy failed");
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_ASYNC_COMMIT: D2H copy failed");
                 }
             } else {
                 memcpy(dst + it->desc.data_offset, slot->host_ptr, (size_t)it->desc.nbytes);
@@ -993,37 +915,18 @@ static bool rt_ackpt_load_slice_one(RtState *st, RtAsyncCkptState *A, const RtCk
                                     uint64_t dst_h, uint64_t dst_eoff, uint64_t src_eoff, uint64_t ecount,
                                     char *errcode, char *errbuf, size_t errsz) {
     const RtCkptTensorDesc *d = rt_ackpt_reader_find(rd, name);
-    if (!d) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: tensor '%s' not found in shard", name);
-        return false;
-    }
+    if (!d) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: tensor '%s' not found in shard", name);
     RtSlot *slot = rt_lookup_handle(st, dst_h);
-    if (!slot || slot->numel < 0 || slot->is_mmap || slot->is_kv_pool) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle");
-        return false;
-    }
-    if ((uint32_t)slot->dtype != d->dtype) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: dtype mismatch for '%s'", name);
-        return false;
-    }
+    if (!slot || slot->numel < 0 || slot->is_mmap || slot->is_kv_pool) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle");
+    if ((uint32_t)slot->dtype != d->dtype) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: dtype mismatch for '%s'", name);
     if (ecount == 0) {
-        if (src_eoff != 0 || dst_eoff != 0 || d->shard_numel != (uint64_t)slot->numel) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: whole-tensor size mismatch for '%s'", name);
-            return false;
-        }
+        if (src_eoff != 0 || dst_eoff != 0 || d->shard_numel != (uint64_t)slot->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: whole-tensor size mismatch for '%s'", name);
         ecount = d->shard_numel;
     }
     uint64_t src_end = 0, dst_end = 0;
     if (__builtin_add_overflow(src_eoff, ecount, &src_end) || src_end > d->shard_numel ||
-        __builtin_add_overflow(dst_eoff, ecount, &dst_end) || dst_end > (uint64_t)slot->numel) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: slice bounds overflow for '%s'", name);
-        return false;
-    }
+        __builtin_add_overflow(dst_eoff, ecount, &dst_end) || dst_end > (uint64_t)slot->numel)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: slice bounds overflow for '%s'", name);
     size_t esize = rt_dtype_size(slot->dtype);
     uint64_t copy_bytes = 0, src_boff = 0, dst_boff = 0, file_pos = 0;
     if (esize == 0 ||
@@ -1032,28 +935,14 @@ static bool rt_ackpt_load_slice_one(RtState *st, RtAsyncCkptState *A, const RtCk
         __builtin_mul_overflow(dst_eoff, (uint64_t)esize, &dst_boff) ||
         __builtin_add_overflow(rd->data_file_offset, d->data_offset, &file_pos) ||
         __builtin_add_overflow(file_pos, src_boff, &file_pos)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: byte offset overflow for '%s'", name);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: byte offset overflow for '%s'", name);
     }
     if (copy_bytes == 0) return true;
-    if (copy_bytes > (uint64_t)SIZE_MAX) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: slice size exceeds address space for '%s'", name);
-        return false;
-    }
+    if (copy_bytes > (uint64_t)SIZE_MAX) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: slice size exceeds address space for '%s'", name);
 
     if (!slot->is_cuda) {
-        if (!slot->host_ptr) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: missing host buffer for '%s'", name);
-            return false;
-        }
-        if (!rt_ackpt_pread_all(rd->fd, (uint8_t *)slot->host_ptr + dst_boff, (size_t)copy_bytes, (off_t)file_pos)) {
-            strcpy(errcode, "ERR_IO");
-            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: pread failed for '%s'", name);
-            return false;
-        }
+        if (!slot->host_ptr) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CKPT_LOAD_SLICE: missing host buffer for '%s'", name);
+        if (!rt_ackpt_pread_all(rd->fd, (uint8_t *)slot->host_ptr + dst_boff, (size_t)copy_bytes, (off_t)file_pos)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_IO", "CKPT_LOAD_SLICE: pread failed for '%s'", name);
         rt_wpack_invalidate_slot(st, dst_h, slot->host_ptr);
         return true;
     }
@@ -1063,25 +952,13 @@ static bool rt_ackpt_load_slice_one(RtState *st, RtAsyncCkptState *A, const RtCk
     size_t rem = (size_t)copy_bytes;
     while (rem > 0) {
         size_t chunk = rem > RT_CKPT_BOUNCE_BYTES ? RT_CKPT_BOUNCE_BYTES : rem;
-        if (!rt_ackpt_pread_all(rd->fd, A->bounce[0], chunk, (off_t)(file_pos + off))) {
-            strcpy(errcode, "ERR_IO");
-            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: pread failed for '%s'", name);
-            return false;
-        }
+        if (!rt_ackpt_pread_all(rd->fd, A->bounce[0], chunk, (off_t)(file_pos + off))) return rt_dist_errf(errcode, errbuf, errsz, "ERR_IO", "CKPT_LOAD_SLICE: pread failed for '%s'", name);
         CUresult r = (st->cu.cuMemcpyHtoDAsync_v2 && !st->cu.is_mock)
                          ? st->cu.cuMemcpyHtoDAsync_v2(slot->dev_ptr + (CUdeviceptr)(dst_boff + off),
                                                        A->bounce[0], chunk, st->cu.stream)
                          : rt_cu_htod(st, slot->dev_ptr + (CUdeviceptr)(dst_boff + off), A->bounce[0], chunk);
-        if (r != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: H2D copy failed (%d)", (int)r);
-            return false;
-        }
-        if (st->cu.cuMemcpyHtoDAsync_v2 && !st->cu.is_mock && rt_cuda_sync(st) != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "CKPT_LOAD_SLICE: stream sync failed");
-            return false;
-        }
+        if (r != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_LOAD_SLICE: H2D copy failed (%d)", (int)r);
+        if (st->cu.cuMemcpyHtoDAsync_v2 && !st->cu.is_mock && rt_cuda_sync(st) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "CKPT_LOAD_SLICE: stream sync failed");
         off += chunk;
         rem -= chunk;
     }
