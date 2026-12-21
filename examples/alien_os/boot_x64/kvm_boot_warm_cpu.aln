@@ -1,0 +1,459 @@
+;;; Pure-Alien architectural vCPU capture, replay, dirty-witness injection, and verification
+;;; for the single-vCPU AlienOS KVM warm-reset runner (regs/sregs/MSRs/XSAVE/XCRs/DRs/events/MP/TSC).
+
+(module kvm_boot_warm_cpu
+  (export
+    WarmCpuSnap empty-cpu-snap warm-faults-on-p
+    warm-msr-discover warm-cpu-valid-p
+    warm-cpu-capture warm-cpu-restore warm-cpu-dirty-witness warm-cpu-verify warm-cpu-free)
+
+  (import kvm_boot_virtio :as vblk)
+
+  (extern-c c-ioctl "kb_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
+  (extern-c c-host-tsc "kb_host_tsc" ((want-inv i32)) -> u64)
+  (extern-c c-warm-faults-on "kb_warm_faults_on" () -> i32)
+
+  ;; Read current thread POSIX errno via kvm_boot_virtio.
+  (def- c-errno () -> i64 !ffi (vblk/errno-val))
+
+  ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds via kvm_boot_virtio.
+  (def- c-now-ns () -> int !ffi (vblk/monotonic-ns))
+
+  ;; True when test warm fault injection was compiled in (-DALIENOS_TEST_WARM_FAULTS).
+  (def warm-faults-on-p () -> bool !ffi (not (fx= (c-warm-faults-on) 0)))
+
+  ;; Captured architectural state for one warm checkpoint slot.
+  ;; buf[17440]: regs@0(144), sregs@144(312), events@456(64), debug@520(128),
+  ;;             xcrs@648(392), mp@1040(8), msrs@1048(8+1024*16=16392).
+  (struct WarmCpuSnap
+    (buf int) (xsave int) (xsave-sz i64) (xsave-get int)
+    (clean-xmm0 i64) (tsc-direct i64) (tsc int) (tsc-khz i64) (nmsrs i64) (tsc-start-ns int))
+
+  ;; Convert int to fixnum i64 safely.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Construct an empty unallocated WarmCpuSnap sentinel.
+  (def empty-cpu-snap () -> WarmCpuSnap
+    (make-WarmCpuSnap 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Unsigned 64-bit wrapping subtraction (a - b) mod 2^64.
+  (def- u64-sub ((a int) (b int)) -> int
+    (let ((d (- a b))) (if (< d 0) (+ d 18446744073709551616) d)))
+
+  ;; Unsigned 64-bit wrapping addition (a + b) mod 2^64.
+  (def- u64-add ((a int) (b int)) -> int
+    (let ((s (+ a b))) (if (>= s 18446744073709551616) (- s 18446744073709551616) s)))
+
+  ;; Mandatory architectural x86-64 MSRs required for warm replay (13 indices).
+  (def- required-msrs () -> (vec i64)
+    (vec 27 372 373 374 416 631 3221225600 3221225601 3221225602 3221225603 3221225604
+         3221225730 3221225731))
+
+  ;; True when WarmCpuSnap holds a valid complete capture ready for KVM replay.
+  (def warm-cpu-valid-p ((cpu WarmCpuSnap)) -> bool !ffi
+    (and (not (= (WarmCpuSnap-buf cpu) 0))
+         (not (= (WarmCpuSnap-xsave cpu) 0))
+         (fx>= (WarmCpuSnap-xsave-sz cpu) 4096)
+         (fx>= (WarmCpuSnap-nmsrs cpu) 13)
+         (fx<= (WarmCpuSnap-nmsrs cpu) 1024)
+         (fx> (WarmCpuSnap-tsc-khz cpu) 0)
+         (fx<= (WarmCpuSnap-tsc-direct cpu) 1)
+         (fx<= (ffi-read-u32 (WarmCpuSnap-buf cpu) 648) 16)))
+
+  ;; Free native buffers owned by a WarmCpuSnap.
+  (def warm-cpu-free ((cpu WarmCpuSnap)) -> bool !ffi
+    (if (not (= (WarmCpuSnap-xsave cpu) 0)) (ffi-free-buf (WarmCpuSnap-xsave cpu) (WarmCpuSnap-xsave-sz cpu)) nil)
+    (if (not (= (WarmCpuSnap-buf cpu) 0)) (ffi-free-buf (WarmCpuSnap-buf cpu) 17440) nil)
+    t)
+
+  ;; Probe one MSR index with KVM_GET_MSRS + KVM_SET_MSRS on a disposable vCPU; returns (new-count . seen).
+  ;; O(n) total MSR de-duplication via O(1) hash-set membership in `seen` (no O(n^2) plan scan).
+  (def- probe-one-msr ((vfd i64) (plan int) (one int) (n i64) (seen (map i64 bool))
+                       (idx i64) (req bool)) -> (pair i64 (map i64 bool)) (!io !ffi)
+    (if (has seen idx)
+      (cons n seen)
+      (progn
+        (ffi-memset one 0 24)
+        (ffi-write-i32 one 0 1)
+        (ffi-write-i32 one 8 idx)
+        (cond
+          ((or (not (fx= (c-ioctl vfd 3221794440 one) 1))
+               (not (fx= (c-ioctl vfd 1074310793 one) 1)))
+           (if req
+             (progn (print-err (cat "kvm_boot: required MSR " (str idx) " is not restorable")) (cons -1 seen))
+             (cons n seen)))
+          ((fx>= n 1024) (cons -1 seen))
+          (t
+           (progn
+             (ffi-write-i32 plan (fx+ 8 (fx* n 16)) idx)
+             (cons (fx+ n 1) (put seen idx t))))))))
+
+  ;; Probe all mandatory MSRs in reqs[i..len), returning (count . seen).
+  (def- probe-req-loop ((vfd i64) (plan int) (one int) (reqs (vec i64)) (i i64)
+                        (n i64) (seen (map i64 bool))) -> (pair i64 (map i64 bool)) (!io !ffi)
+    (if (fx>= i (len reqs))
+      (cons n seen)
+      (let ((r (probe-one-msr vfd plan one n seen (at reqs i) t)))
+        (if (fx< (car r) 0) r (probe-req-loop vfd plan one reqs (fx+ i 1) (car r) (cdr r))))))
+
+  ;; Probe all KVM_GET_MSR_INDEX_LIST indices, skipping TSC (0x10) and PV range [0x40000000..0x4fffffff].
+  (def- probe-list-loop ((vfd i64) (plan int) (one int) (lst int) (i i64) (cnt i64)
+                         (n i64) (seen (map i64 bool))) -> i64 (!io !ffi)
+    (if (fx>= i cnt)
+      n
+      (let ((idx (ffi-read-u32 lst (fx+ 4 (fx* i 4)))))
+        (if (or (fx= idx 16) (and (fx>= idx 1073741824) (fx<= idx 1342177279)))
+          (probe-list-loop vfd plan one lst (fx+ i 1) cnt n seen)
+          (let ((r (probe-one-msr vfd plan one n seen idx nil)))
+            (if (fx< (car r) 0) -1 (probe-list-loop vfd plan one lst (fx+ i 1) cnt (car r) (cdr r))))))))
+
+  ;; Copy discovered MSR indices from plan buffer into an Alien (vec i64).
+  (def- extract-plan-vec ((plan int) (i i64) (n i64) (out (vec i64))) -> (vec i64) !ffi
+    (if (fx>= i n)
+      out
+      (extract-plan-vec plan (fx+ i 1) n (put out i (ffi-read-u32 plan (fx+ 8 (fx* i 16)))))))
+
+  ;; Discover all restorable KVM MSRs on a disposable probe VM; returns empty vec on failure.
+  (def warm-msr-discover ((probe-vm int)) -> (vec i64) (!io !ffi)
+    (let ((kfd (ffi-read-i32 probe-vm 0))
+          (vfd (ffi-read-i32 probe-vm 8))
+          (plan (ffi-alloc-buf 16392))
+          (one (ffi-alloc-buf 24))
+          (hdr (ffi-alloc-buf 8)))
+      (if (or (= plan 0) (= one 0) (= hdr 0))
+        (progn
+          (if (not (= plan 0)) (ffi-free-buf plan 16392) nil)
+          (if (not (= one 0)) (ffi-free-buf one 24) nil)
+          (if (not (= hdr 0)) (ffi-free-buf hdr 8) nil)
+          (vec))
+        (let* ((r0 (probe-req-loop vfd plan one (required-msrs) 0 0 (map)))
+               (n0 (car r0))
+               (seen0 (cdr r0)))
+          (if (fx< n0 0)
+            (progn (ffi-free-buf plan 16392) (ffi-free-buf one 24) (ffi-free-buf hdr 8) (vec))
+            (let* ((rc0 (c-ioctl kfd 3221532162 hdr))
+                   (err0 (c-errno))
+                   (cnt (ffi-read-u32 hdr 0))
+                   (res (if (or (and (fx< rc0 0) (not (fx= err0 7))) (fx= cnt 0) (fx> cnt 1024))
+                          (progn (print-err (cat "kvm_boot: cannot size KVM_GET_MSR_INDEX_LIST (" (str cnt) " indices)")) (vec))
+                          (let* ((lsz (fx+ 4 (fx* cnt 4)))
+                                 (lst (ffi-alloc-buf lsz)))
+                            (if (= lst 0)
+                              (vec)
+                              (progn
+                                (ffi-write-i32 lst 0 cnt)
+                                (let* ((rc1 (c-ioctl kfd 3221532162 lst))
+                                       (lcnt (ffi-read-u32 lst 0))
+                                       (n1 (if (and (fx= rc1 0) (fx<= lcnt cnt))
+                                             (probe-list-loop vfd plan one lst 0 lcnt n0 seen0)
+                                             -1)))
+                                  (ffi-free-buf lst lsz)
+                                  (if (fx< n1 0)
+                                    (progn (print-err "kvm_boot: cannot enumerate restorable KVM MSRs") (vec))
+                                    (extract-plan-vec plan 0 n1 (vec-make n1 0))))))))))
+              (ffi-free-buf plan 16392)
+              (ffi-free-buf one 24)
+              (ffi-free-buf hdr 8)
+              res))))))
+
+  ;; Read or write KVM_VCPU_TSC_CTRL / KVM_VCPU_TSC_OFFSET via tmp[32] (attr@0, val@24).
+  (def- tsc-offset-ioctl ((vfd i64) (req int) (tmp int)) -> i64 !ffi
+    (ffi-memset tmp 0 24)
+    (ffi-write-u64 tmp 16 (ffi-ptr-add tmp 24))
+    (c-ioctl vfd req tmp))
+
+  ;; Read guest MSR_IA32_TSC (0x10) via tmp[24]; returns (cons 0 tsc) or (cons -1 0).
+  (def- read-guest-tsc ((vfd i64) (tmp int)) -> (pair i64 int) !ffi
+    (ffi-memset tmp 0 24)
+    (ffi-write-i32 tmp 0 1)
+    (ffi-write-i32 tmp 8 16)
+    (if (fx= (c-ioctl vfd 3221794440 tmp) 1)
+      (cons 0 (ffi-read-u64 tmp 16))
+      (cons -1 0)))
+
+  ;; Probe whether guest TSC - offset matches host RDTSC within 1M cycles; returns (cons rc tsc).
+  (def- tsc-matches-host ((vfd i64) (offset int) (tmp int)) -> (pair i64 int) !ffi
+    (let* ((h0 (c-host-tsc 0))
+           (gr (read-guest-tsc vfd tmp))
+           (h1 (c-host-tsc 0)))
+      (if (not (fx= (car gr) 0))
+        (cons -1 0)
+        (let* ((g (cdr gr))
+               (implied (u64-sub g offset))
+               (span (- h1 h0))
+               (ok (and (>= h1 h0) (< span 1000000) (<= (u64-sub implied h0) span))))
+          (cons (if ok 1 0) g)))))
+
+  ;; Rewind guest TSC to checkpoint value; returns (cons rc start-ns).
+  (def- rewind-tsc ((vfd i64) (cpu WarmCpuSnap) (flt i64)) -> (pair i64 int) !ffi
+    (let ((start-ns (c-now-ns)))
+      (if (fx= flt 5)
+        (cons 0 start-ns)
+        (let ((tmp (ffi-alloc-buf 64)))
+          (if (= tmp 0)
+            (cons -1 start-ns)
+            (let ((rc
+                    (cond
+                      ((not (fx= (WarmCpuSnap-tsc-direct cpu) 0))
+                       (progn
+                         (ffi-write-u64 tmp 24 (u64-sub (WarmCpuSnap-tsc cpu) (c-host-tsc 0)))
+                         (tsc-offset-ioctl vfd 1075359457 tmp)))
+                      ((not (fx= (tsc-offset-ioctl vfd 1075359458 tmp) 0)) -1)
+                      (t
+                       (let ((gr (read-guest-tsc vfd (ffi-ptr-add tmp 32))))
+                         (if (not (fx= (car gr) 0))
+                           -1
+                           (let ((off2 (u64-add (ffi-read-u64 tmp 24) (u64-sub (WarmCpuSnap-tsc cpu) (cdr gr)))))
+                             (ffi-write-u64 tmp 24 off2)
+                             (tsc-offset-ioctl vfd 1075359457 tmp))))))))
+              (ffi-free-buf tmp 64)
+              (cons rc start-ns)))))))
+
+  ;; Populate plan MSR indices into msrs buffer at buf+1048.
+  (def- fill-msr-plan ((buf int) (plan (vec i64)) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (progn
+        (ffi-write-i32 buf (fx+ 1056 (fx* i 16)) (at plan i))
+        (fill-msr-plan buf plan (fx+ i 1) n))))
+
+  ;; Capture XSAVE/XSAVE2 and legacy FPU XMM0[0]; returns #(ok xsave-ptr xsave-sz xsave-get xmm0).
+  (def- capture-fp ((vm int)) -> (vec int) !ffi
+    (let* ((kfd (ffi-read-i32 vm 0))
+           (vmfd (ffi-read-i32 vm 4))
+           (vfd (ffi-read-i32 vm 8))
+           (sz2 (c-ioctl vmfd 44547 208)))
+      (if (fx< sz2 0)
+        (vec 0 0 0 0 0)
+        (let* ((req (if (fx> sz2 0) 2415963855 2415963812))
+               (have1 (if (fx= sz2 0) (c-ioctl kfd 44547 55) 1))
+               (xsz (if (fx< sz2 4096) 4096 sz2)))
+          (if (fx<= have1 0)
+            (vec 0 0 0 0 0)
+            (let ((xsave (ffi-alloc-buf xsz))
+                  (fpu (ffi-alloc-buf 416)))
+              (if (or (= xsave 0) (= fpu 0))
+                (progn
+                  (if (not (= xsave 0)) (ffi-free-buf xsave xsz) nil)
+                  (if (not (= fpu 0)) (ffi-free-buf fpu 416) nil)
+                  (vec 0 0 0 0 0))
+                (let* ((ok (and (fx= (c-ioctl vfd req xsave) 0)
+                                (fx= (c-ioctl vfd 2174791308 fpu) 0)))
+                       (xmm0 (if ok (ffi-read-u8 fpu 152) 0)))
+                  (ffi-free-buf fpu 416)
+                  (if ok (vec 1 xsave xsz req xmm0)
+                    (progn (ffi-free-buf xsave xsz) (vec 0 0 0 0 0)))))))))))
+
+  ;; Capture complete warm vCPU state via GET ioctls; returns (cons 0 snap) or (cons -1 empty).
+  (def warm-cpu-capture ((vm int) (plan (vec i64)) (allow-tsc-dir bool)) -> (pair i64 WarmCpuSnap) (!io !ffi)
+    (let ((n (len plan))
+          (kfd (ffi-read-i32 vm 0))
+          (vfd (ffi-read-i32 vm 8)))
+      (if (or (fx< n 13) (fx> n 1024)
+              (fx<= (c-ioctl kfd 44547 41) 0) (fx<= (c-ioctl kfd 44547 50) 0)
+              (fx<= (c-ioctl kfd 44547 56) 0) (fx<= (c-ioctl kfd 44547 14) 0))
+        (progn (print-err "kvm_boot: required warm vCPU capability unavailable") (cons -1 (empty-cpu-snap)))
+        (let ((khz (c-ioctl vfd 44707 0))
+              (tmp (ffi-alloc-buf 64))
+              (buf (ffi-alloc-buf 17440)))
+          (if (or (fx<= khz 0) (= tmp 0) (= buf 0) (not (fx= (tsc-offset-ioctl vfd 1075359458 tmp) 0)))
+            (progn
+              (if (not (= tmp 0)) (ffi-free-buf tmp 64) nil)
+              (if (not (= buf 0)) (ffi-free-buf buf 17440) nil)
+              (print-err "kvm_boot: warm reset requires a stable KVM TSC rate and writable vCPU offset")
+              (cons -1 (empty-cpu-snap)))
+            (let* ((offset (ffi-read-u64 tmp 24))
+                   (probe-dir (and allow-tsc-dir (not (= (c-host-tsc 1) 0))))
+                   (tda (if probe-dir (car (tsc-matches-host vfd offset (ffi-ptr-add tmp 32))) 0))
+                   (gok (and (fx>= tda 0)
+                             (fx= (c-ioctl vfd 2156965505 buf) 0)
+                             (fx= (c-ioctl vfd 2167975555 (ffi-ptr-add buf 144)) 0)
+                             (fx= (c-ioctl vfd 2151722655 (ffi-ptr-add buf 456)) 0)
+                             (fx= (c-ioctl vfd 2155916961 (ffi-ptr-add buf 520)) 0)
+                             (fx= (c-ioctl vfd 2173218470 (ffi-ptr-add buf 648)) 0)
+                             (fx= (c-ioctl vfd 2147790488 (ffi-ptr-add buf 1040)) 0)))
+                   (fp (if gok (capture-fp vm) (vec 0 0 0 0 0)))
+                   (tdb (if (= (at fp 0) 1)
+                          (if probe-dir
+                            (tsc-matches-host vfd offset (ffi-ptr-add tmp 32))
+                            (let ((gr (read-guest-tsc vfd (ffi-ptr-add tmp 32))))
+                              (cons (if (fx= (car gr) 0) 0 -1) (cdr gr))))
+                          (cons -1 0)))
+                   (_ (ffi-free-buf tmp 64)))
+              (if (or (not (= (at fp 0) 1)) (fx< (car tdb) 0))
+                (progn
+                  (if (not (= (at fp 1) 0)) (ffi-free-buf (at fp 1) (as-fx (at fp 2))) nil)
+                  (ffi-free-buf buf 17440)
+                  (print-err "kvm_boot: capture warm vCPU state failed")
+                  (cons -1 (empty-cpu-snap)))
+                (progn
+                  (ffi-write-i32 buf 1048 n)
+                  (fill-msr-plan buf plan 0 n)
+                  (let* ((got (c-ioctl vfd 3221794440 (ffi-ptr-add buf 1048)))
+                         (tdir (if (and probe-dir (fx= tda 1) (fx= (car tdb) 1)) 1 0))
+                         (snap (make-WarmCpuSnap buf (at fp 1) (as-fx (at fp 2)) (at fp 3) (as-fx (at fp 4))
+                                                 tdir (cdr tdb) khz n 0)))
+                    (if (and (fx= got n) (warm-cpu-valid-p snap))
+                      (cons 0 snap)
+                      (progn
+                        (warm-cpu-free snap)
+                        (print-err (cat "kvm_boot: KVM_GET_MSRS captured " (str got) "/" (str n)))
+                        (cons -1 (empty-cpu-snap)))))))))))))
+
+  ;; Restore captured vCPU state into vm; returns (cons 0 updated-cpu) or (cons -1 cpu).
+  (def warm-cpu-restore ((vm int) (cpu WarmCpuSnap) (flt i64)) -> (pair i64 WarmCpuSnap) (!io !ffi)
+    (let* ((vfd (ffi-read-i32 vm 8))
+           (buf (WarmCpuSnap-buf cpu))
+           (ok1 (and (fx= (c-ioctl vfd 1094233732 (ffi-ptr-add buf 144)) 0)
+                     (fx= (c-ioctl vfd 1083223682 buf) 0)))
+           (tr (if ok1 (rewind-tsc vfd cpu flt) (cons -1 0))))
+      (if (not (fx= (car tr) 0))
+        (progn (print-err "kvm_boot: restore warm vCPU state failed") (cons -1 cpu))
+        (let* ((n (WarmCpuSnap-nmsrs cpu))
+               (got (c-ioctl vfd 1074310793 (ffi-ptr-add buf 1048))))
+          (if (not (fx= got n))
+            (progn (print-err (cat "kvm_boot: KVM_SET_MSRS restored " (str got) "/" (str n))) (cons -1 cpu))
+            (let ((ok2 (and (fx= (c-ioctl vfd 1077980832 (ffi-ptr-add buf 456)) 0)
+                            (or (fx= flt 4) (fx= (c-ioctl vfd 1082175138 (ffi-ptr-add buf 520)) 0))
+                            (fx= (c-ioctl vfd 1099476647 (ffi-ptr-add buf 648)) 0)
+                            (or (fx= flt 6) (fx= (c-ioctl vfd 1342221989 (WarmCpuSnap-xsave cpu)) 0))
+                            (fx= (c-ioctl vfd 1074048665 (ffi-ptr-add buf 1040)) 0))))
+              (if ok2
+                (cons 0 (make-WarmCpuSnap buf (WarmCpuSnap-xsave cpu) (WarmCpuSnap-xsave-sz cpu)
+                                          (WarmCpuSnap-xsave-get cpu) (WarmCpuSnap-clean-xmm0 cpu)
+                                          (WarmCpuSnap-tsc-direct cpu) (WarmCpuSnap-tsc cpu)
+                                          (WarmCpuSnap-tsc-khz cpu) n (cdr tr)))
+                (progn (print-err "kvm_boot: restore warm vCPU state failed") (cons -1 cpu)))))))))
+
+  ;; Find MSR index in buf+1048[0..n) and return its byte offset inside buf, or -1.
+  (def- find-msr-off ((buf int) (i i64) (n i64) (idx i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (ffi-read-u32 buf (fx+ 1056 (fx* i 16))) idx) (fx+ 1056 (fx* i 16)))
+      (t (find-msr-off buf (fx+ i 1) n idx))))
+
+  ;; Dirty XMM0, DR0, TSC offset, and TSC_AUX before restore to prove replay covers all four.
+  (def warm-cpu-dirty-witness ((vm int) (cpu WarmCpuSnap)) -> i64 !ffi
+    (let ((vfd (ffi-read-i32 vm 8))
+          (buf (WarmCpuSnap-buf cpu))
+          (fpu (ffi-alloc-buf 416))
+          (dbg (ffi-alloc-buf 128))
+          (tmp (ffi-alloc-buf 64)))
+      (if (or (= fpu 0) (= dbg 0) (= tmp 0))
+        (progn
+          (if (not (= fpu 0)) (ffi-free-buf fpu 416) nil)
+          (if (not (= dbg 0)) (ffi-free-buf dbg 128) nil)
+          (if (not (= tmp 0)) (ffi-free-buf tmp 64) nil)
+          -1)
+        (let* ((fok (and (fx= (c-ioctl vfd 2174791308 fpu) 0)
+                         (progn (ffi-write-u8 fpu 152 (fxxor (WarmCpuSnap-clean-xmm0 cpu) 90))
+                                (fx= (c-ioctl vfd 1101049485 fpu) 0))))
+               (dok (and fok (fx= (c-ioctl vfd 2155916961 dbg) 0)
+                         (fx= (tsc-offset-ioctl vfd 1075359458 tmp) 0)))
+               (set-ok (if dok
+                         (progn
+                           (ffi-write-i32 dbg 0 (fxxor (ffi-read-u32 buf 520) 214368))
+                           (ffi-write-i32 dbg 4 (ffi-read-u32 buf 524))
+                           (ffi-write-u64 tmp 24 (u64-add (ffi-read-u64 tmp 24) (* 2000 (WarmCpuSnap-tsc-khz cpu))))
+                           (and (fx= (c-ioctl vfd 1082175138 dbg) 0)
+                                (fx= (tsc-offset-ioctl vfd 1075359457 tmp) 0)))
+                         nil))
+               (moff (if set-ok (find-msr-off buf 0 (WarmCpuSnap-nmsrs cpu) 3221225731) -1))
+               (mok (if (fx>= moff 0)
+                      (progn
+                        (ffi-memset tmp 0 24)
+                        (ffi-write-i32 tmp 0 1)
+                        (ffi-write-i32 tmp 8 3221225731)
+                        (ffi-write-i32 tmp 16 (fxxor (ffi-read-u32 buf (fx+ moff 8)) 214368))
+                        (ffi-write-i32 tmp 20 (ffi-read-u32 buf (fx+ moff 12)))
+                        (fx= (c-ioctl vfd 1074310793 tmp) 1))
+                      nil)))
+          (ffi-free-buf fpu 416)
+          (ffi-free-buf dbg 128)
+          (ffi-free-buf tmp 64)
+          (if mok 0 -1)))))
+
+  ;; Compare n bytes at native pointers a and b; true iff identical.
+  (def- mem-eq-p ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx<= (fx+ i 4) n)
+       (if (fx= (ffi-read-u32 a i) (ffi-read-u32 b i)) (mem-eq-p a b (fx+ i 4) n) nil))
+      ((fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (mem-eq-p a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Poison data words in now-msrs[0..n) with bitwise complement before KVM_GET_MSRS readback.
+  (def- poison-msrs ((now int) (ref int) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((o (fx+ 8 (fx* i 16))))
+        (ffi-write-i32 now o (ffi-read-u32 ref o))
+        (ffi-write-i32 now (fx+ o 8) (fxxor (ffi-read-u32 ref (fx+ o 8)) 4294967295))
+        (ffi-write-i32 now (fx+ o 12) (fxxor (ffi-read-u32 ref (fx+ o 12)) 4294967295))
+        (poison-msrs now ref (fx+ i 1) n))))
+
+  ;; Compare readback MSR data values against captured snapshot.
+  (def- msrs-eq-p ((now int) (ref int) (i i64) (n i64)) -> bool (!io !ffi)
+    (if (fx>= i n)
+      t
+      (let ((o (fx+ 8 (fx* i 16))))
+        (if (and (fx= (ffi-read-u32 now (fx+ o 8)) (ffi-read-u32 ref (fx+ o 8)))
+                 (fx= (ffi-read-u32 now (fx+ o 12)) (ffi-read-u32 ref (fx+ o 12))))
+          (msrs-eq-p now ref (fx+ i 1) n)
+          (progn
+            (print-err (cat "kvm_boot: warm MSR " (str (ffi-read-u32 now o)) " differs from checkpoint"))
+            nil)))))
+
+  ;; Verify extended state (events, XCRs, MP, debug regs, XSAVE) matches captured snapshot.
+  (def- verify-extended-p ((vfd i64) (cpu WarmCpuSnap) (tmp int)) -> bool (!io !ffi)
+    (let* ((buf (WarmCpuSnap-buf cpu))
+           (ev-ok (and (fx= (c-ioctl vfd 2151722655 tmp) 0) (mem-eq-p tmp (ffi-ptr-add buf 456) 0 64)))
+           (xc-ok (and ev-ok (fx= (c-ioctl vfd 2173218470 tmp) 0) (mem-eq-p tmp (ffi-ptr-add buf 648) 0 392)))
+           (mp-ok (and xc-ok (fx= (c-ioctl vfd 2147790488 tmp) 0) (mem-eq-p tmp (ffi-ptr-add buf 1040) 0 4)))
+           (db-ok (and mp-ok (fx= (c-ioctl vfd 2155916961 tmp) 0) (mem-eq-p tmp (ffi-ptr-add buf 520) 0 128))))
+      (cond
+        ((not mp-ok) nil)
+        ((not db-ok) (print-err "kvm_boot: warm debug registers differ from checkpoint") nil)
+        (t
+         (let* ((xsz (WarmCpuSnap-xsave-sz cpu))
+                (xs (ffi-alloc-buf xsz)))
+           (if (= xs 0)
+             nil
+             (let ((xok (and (fx= (c-ioctl vfd (WarmCpuSnap-xsave-get cpu) xs) 0)
+                             (mem-eq-p xs (WarmCpuSnap-xsave cpu) 0 xsz))))
+               (ffi-free-buf xs xsz)
+               (if xok t (progn (print-err "kvm_boot: warm XSAVE state differs from checkpoint") nil)))))))))
+
+  ;; Verify TSC rewind, REGS, SREGS, all MSRs, and extended vCPU state match checkpoint.
+  (def warm-cpu-verify ((vm int) (cpu WarmCpuSnap)) -> i64 (!io !ffi)
+    (let ((vfd (ffi-read-i32 vm 8))
+          (buf (WarmCpuSnap-buf cpu))
+          (tmp (ffi-alloc-buf 16392)))
+      (if (= tmp 0)
+        -1
+        (let* ((tr (read-guest-tsc vfd tmp))
+               (elapsed-us (/ (- (c-now-ns) (WarmCpuSnap-tsc-start-ns cpu)) 1000))
+               (tsc-ok (and (fx= (car tr) 0)
+                            (<= elapsed-us 1000000)
+                            (<= (u64-sub (cdr tr) (WarmCpuSnap-tsc cpu))
+                                (/ (* (+ elapsed-us 100) (WarmCpuSnap-tsc-khz cpu)) 1000)))))
+          (if (not tsc-ok)
+            (progn (ffi-free-buf tmp 16392) (print-err "kvm_boot: warm TSC did not rewind to checkpoint") -1)
+            (let* ((r-ok (and (fx= (c-ioctl vfd 2156965505 tmp) 0) (mem-eq-p tmp buf 0 144)))
+                   (s-ok (and r-ok (fx= (c-ioctl vfd 2167975555 tmp) 0)
+                              (mem-eq-p tmp (ffi-ptr-add buf 144) 0 312)))
+                   (n (WarmCpuSnap-nmsrs cpu)))
+              (if (not s-ok)
+                (progn (ffi-free-buf tmp 16392) (print-err "kvm_boot: warm vCPU register readback differs from checkpoint") -1)
+                (progn
+                  (ffi-memset tmp 0 16392)
+                  (ffi-write-i32 tmp 0 n)
+                  (poison-msrs tmp (ffi-ptr-add buf 1048) 0 n)
+                  (let* ((m-ok (and (fx= (c-ioctl vfd 3221794440 tmp) n)
+                                    (msrs-eq-p tmp (ffi-ptr-add buf 1048) 0 n)))
+                         (e-ok (and m-ok (verify-extended-p vfd cpu tmp))))
+                    (ffi-free-buf tmp 16392)
+                    (if e-ok 0
+                      (progn
+                        (if m-ok (print-err "kvm_boot: extended warm vCPU state differs from checkpoint") nil)
+                        -1))))))))))))

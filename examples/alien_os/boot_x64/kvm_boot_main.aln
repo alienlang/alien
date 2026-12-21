@@ -5,8 +5,7 @@
 (import kvm_boot_bench :as bench)
 (import kvm_boot_sys :as ksys)
 (import kvm_boot_vmm :as vmm)
-
-(extern-c c-warm-fault "kb_warm_fault" ((op i32) (val i32)) -> i32)
+(import kvm_boot_warm_cpu :as wcpu)
 
 ;; Main entry point for kvm_boot.
 (def main () -> i64 (!io !fs-ro !fs !try !ffi)
@@ -15,7 +14,7 @@
     (let* ((argv (sys-argv))
            (prog (if (pairp argv) (car argv) "kvm_boot"))
            (args (if (pairp argv) (cdr argv) nil))
-           (faults-on (not (fx= (c-warm-fault 0 0) 0)))
+           (faults-on (wcpu/warm-faults-on-p))
            (cfg (cli/parse-boot-args args faults-on)))
       (if (not (cli/BootCfg-ok cfg))
         (progn
@@ -23,8 +22,7 @@
             (print-err (cli/BootCfg-err-msg cfg))
             (cli/print-usage prog))
           (cli/BootCfg-err-code cfg))
-        (progn
-          (if faults-on (c-warm-fault 2 (cli/BootCfg-warm-fault cfg)) nil)
+        (let ((wf (if faults-on (cli/BootCfg-warm-fault cfg) 0)))
           (cond
             ((not (fx= (cli/BootCfg-bench-user cfg) 0))
              (bench/run-user-bench (cli/BootCfg-kvm-dev cfg) (cli/BootCfg-kernel cfg)
@@ -32,7 +30,7 @@
             ((or (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg))
              (bench/run-bench-suite (cli/BootCfg-kvm-dev cfg) (cli/BootCfg-kernel cfg)
                (cli/BootCfg-disk cfg) (cli/BootCfg-baseline cfg) (cli/BootCfg-json cfg)
-               (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg)))
+               (cli/BootCfg-bench-boot cfg) (cli/BootCfg-bench-warm cfg) wf))
             (t
              (vmm/run-guest
                (cli/BootCfg-kvm-dev cfg)

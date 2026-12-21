@@ -24,9 +24,9 @@
         "boot-isa.elf" "boot-isa.elf.map" "boot-isa.S" "boot-isa.x64.airdump" "boot-isa.o"
         "boot-hal-isa.elf" "boot-hal-isa.elf.map" "boot-hal-isa.S" "boot-hal-isa.x64.airdump" "boot-hal-isa.o"
         "boot-extra-leaves.elf" "boot-extra-leaves.elf.map" "boot-extra-leaves.S"
-        "boot-extra-leaves.x64.airdump" "boot-extra-leaves.o"
+        "boot-extra-leaves.x64.airdump" "boot-extra-leaves.a64.mir" "boot-extra-leaves.o"
         "user-extra-leaves.elf" "user-extra-leaves.elf.map" "user-extra-leaves.S"
-        "user-extra-leaves.x64.airdump" "user-extra-leaves.o"
+        "user-extra-leaves.x64.airdump" "user-extra-leaves.a64.mir" "user-extra-leaves.o"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "user-domain.o" "alienfs.o" "boot_entry.o"
@@ -286,9 +286,9 @@
          (hargs (str (list (cat work "/boot-hal-isa.elf") (cat work "/boot-hal-isa.S")
                            (cat work "/boot-hal-isa.x64.airdump"))))
          (eargs (str (list (cat work "/boot-extra-leaves.elf") (cat work "/boot-extra-leaves.S")
-                           (cat work "/boot-extra-leaves.x64.airdump"))))
+                           (cat work "/boot-extra-leaves.x64.airdump") (cat work "/boot-extra-leaves.a64.mir"))))
          (uargs (str (list (cat work "/user-extra-leaves.elf") (cat work "/user-extra-leaves.S")
-                           (cat work "/user-extra-leaves.x64.airdump"))))
+                           (cat work "/user-extra-leaves.x64.airdump") (cat work "/user-extra-leaves.a64.mir"))))
          (_ (write-file src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
@@ -298,6 +298,8 @@
                                  (read-file (cat (boot-src) "boot_extra_leaves.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_extra_leaves_2.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_extra_leaves_3.aln")) "\n"
+                                 (read-file (cat (boot-src) "boot_extra_leaves_4.aln")) "\n"
+                                 (read-file (cat (boot-src) "boot_extra_leaves_5.aln")) "\n"
                                  (read-file (cat (boot-src) "boot_user_extra.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                              "--aln-file-arg" src "--out-elf" exe) 600)
@@ -337,7 +339,8 @@
 
 ;; Build all three real freestanding ELF images before the kernel embeds them verbatim.
 (def- build-users ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !io !exec)
-  (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 6 "user-extra x86-64")
+  (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 8 "user-extra x86-64")
+       (verify-dump verifier (cat work "/user-extra-leaves.a64.mir") 8 "user-extra AArch64")
        (boot-command (list cc "-m64" "-c" (cat (boot-src) "user_start.S") "-o" (cat work "/user-start.o")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-extra-leaves.o") (cat work "/user-extra-leaves.S")) 120)
@@ -355,7 +358,8 @@
          (hal (cat work "/boot-hal-isa.o"))
          (extra (cat work "/boot-extra-leaves.o"))
          (out (cat work "/alienos-x64.elf")))
-    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 104 "extra x86-64")
+    (and (verify-dump verifier (cat work "/boot-extra-leaves.x64.airdump") 128 "extra x86-64")
+         (verify-dump verifier (cat work "/boot-extra-leaves.a64.mir") 136 "extra AArch64")
          (verify-dump-opts verifier (cat work "/boot-hal-isa.x64.airdump") nil 7 "HAL ISA x86-64")
          (verify-isa-unpriv-reject verifier (cat work "/boot-hal-isa.x64.airdump"))
          (boot-cc cc "guest.c" guest nil)

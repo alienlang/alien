@@ -1303,14 +1303,6 @@
         (atomic-store-rel-u64! ksync 0 0)
         (return cr3)))
 
-    ;; Check whether CPU c should mask its LAPIC timer and stop (next==-1, ST_STOP!=0, timer_on!=0).
-    (def sk_aln_sched_stop_p ((st (slice u8)) (pcs (slice u8)) (c i64) (next i64)) -> i64
-      (if (or (< (len st) 8192) (< (len pcs) 768) (u>= c 4)) (return 0))
-      (if (and (= next -1) (!= (atomic-load-acq-u64 st 6144) 0)
-               (!= (atomic-load-acq-u64 pcs (+ (* c 192) 40)) 0))
-        (return 1)
-        (return 0)))
-
     ;; Update per-CPU timer_on clear (bit 4), fault/tick counters, and release-store stopped (bit 3).
     (def sk_aln_sched_done ((pcs (slice u8 mut)) (c_flags i64) (dt i64)) -> i64
       (let* ((c i64 (bit-and c_flags 3))
@@ -1374,7 +1366,7 @@
         (if (= op 2) (return (call-leaf sk_aln_prot_gate ksync pcs c arg)))
         (return -1)))))
 
-;; Combined freestanding smp_kernel auxiliary + BSP control-plane leaf source list (69 leaves).
+;; Combined freestanding smp_kernel auxiliary + BSP control-plane leaf source list (68 leaves).
 (def xa-sk-leaves-src ()
   (xa-sk-expand
     (append (xa-sk-fmt-src)
@@ -1397,7 +1389,7 @@
   '("sk_aln_init_idt" "sk_aln_init_cpu_tables" "sk_aln_lapic_op" "sk_aln_record_cpu_prot"
     "sk_aln_trap_classify" "sk_aln_fmt_trap" "sk_aln_ctrl_step"
     "sk_aln_sync_op" "sk_aln_exec_atomic" "sk_aln_sched_pre" "sk_aln_sched_unlock"
-    "sk_aln_sched_stop_p" "sk_aln_sched_done" "sk_aln_shoot_prep"))
+    "sk_aln_sched_done" "sk_aln_shoot_prep"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits smp-kernel-leaves.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-sk (raw wrapper dump) !fs-rw

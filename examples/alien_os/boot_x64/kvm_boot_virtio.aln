@@ -1,0 +1,487 @@
+;;; Pure-Alien VirtIO-MMIO modern v2 block device emulation for kvm_boot:
+;;; regular-file disk opening/sizing, split-virtqueue descriptor & DMA validation,
+;;; 512B/4KiB synchronous pread/pwrite+fdatasync, hybrid dirty tracking, and test quirks.
+
+(module kvm_boot_virtio
+  (export errno-val monotonic-ns vm-mark-host-dirty vblk-open-disk vblk-init vblk-window-access)
+
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-abort "abort" () -> void)
+  (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
+  (extern-c c-open3 "kb_open3" ((path c-str) (flags i32) (mode i32)) -> i32)
+  (extern-c c-fcntl "kb_fcntl" ((fd i32) (cmd i32) (val i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-fdatasync "fdatasync" ((fd i32)) -> i32)
+
+  ;; Read current thread POSIX errno via __errno_location().
+  (def errno-val () -> i64 !ffi (ffi-read-i32 (c-errno-loc) 0))
+
+  ;; Local alias for errno-val.
+  (def- c-errno () -> i64 !ffi (errno-val))
+
+  ;; Read CLOCK_MONOTONIC_RAW (4) timestamp in nanoseconds (aborts on kernel error).
+  (def monotonic-ns () -> int !ffi
+    (let ((ts (ffi-alloc-buf 16)))
+      (if (or (= ts 0) (not (fx= (c-clock-gettime 4 ts) 0)))
+        (progn (if (not (= ts 0)) (ffi-free-buf ts 16) nil) (c-abort) 0)
+        (let ((ns (+ (* (ffi-read-u64 ts 0) 1000000000) (ffi-read-u64 ts 8))))
+          (ffi-free-buf ts 16)
+          ns))))
+
+  ;; Convert int to fixnum i64 safely.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read strerror(errno) as an Alien string.
+  (def- err-str ((e i64)) -> str !ffi
+    (let ((p (c-strerror e)))
+      (if (= p 0) "error" (let ((s (ffi-read-cstr p 256))) (if (stringp s) s "error")))))
+
+  ;; Mark guest RAM pages [first..last] dirty in Vm.host_dirty (Vm+88, 256 B) when hybrid tracking is active.
+  (def- mark-dirty-loop ((vm int) (p i64) (last i64)) -> bool !ffi
+    (if (fx> p last)
+      t
+      (let* ((off (fx+ 88 (fxshl (fxshr p 5) 2)))
+             (old (ffi-read-u32 vm off)))
+        (ffi-write-i32 vm off (fxor old (fxshl 1 (fxand p 31))))
+        (mark-dirty-loop vm (fx+ p 1) last))))
+
+  ;; Mark host-written guest RAM span [addr, addr+n) dirty when hybrid warm reset is active.
+  (def vm-mark-host-dirty ((vm int) (addr int) (n int)) -> bool !ffi
+    (let ((rw-end (ffi-read-u64 vm 56)))
+      (if (and (not (= rw-end 0)) (> n 0) (<= addr 8388608) (<= n (- 8388608 addr)))
+        (mark-dirty-loop vm (fxshr (as-fx addr) 12) (fxshr (as-fx (- (+ addr n) 1)) 12))
+        t)))
+
+  ;; Mark host-written guest RAM range [addr, addr+n) dirty if enabled on VirtioBlk.
+  (def- vblk-mark-dirty ((vb int) (addr int) (n int)) -> bool !ffi
+    (if (not (= (ffi-read-u64 vb 40) 0))
+      (vm-mark-host-dirty (ffi-read-u64 vb 48) addr n)
+      t))
+
+  ;; Check that [addr, addr+len) is a non-empty range inside [0, ram-size].
+  (def- ram-range-ok-p ((ram-sz int) (addr int) (n int)) -> bool
+    (and (> n 0) (>= addr 0) (<= addr ram-sz) (<= n (- ram-sz addr))))
+
+  ;; True when half-open intervals [a0, a0+alen) and [b0, b0+blen) overlap.
+  (def- ranges-overlap-p ((a0 int) (alen int) (b0 int) (blen int)) -> bool
+    (cond
+      ((or (<= alen 0) (<= blen 0)) nil)
+      ((< a0 b0) (< (- b0 a0) alen))
+      (t (< (- a0 b0) blen))))
+
+  ;; True when [addr, addr+n) overlaps any active split-virtqueue ring table.
+  (def- overlaps-ring-p ((vb int) (addr int) (n int)) -> bool !ffi
+    (let* ((qn (ffi-read-u32 vb 84))
+           (da (ffi-read-u64 vb 96)) (aa (ffi-read-u64 vb 104)) (ua (ffi-read-u64 vb 112)))
+      (or (ranges-overlap-p addr n da (* qn 16))
+          (ranges-overlap-p addr n aa (+ 4 (* qn 2)))
+          (ranges-overlap-p addr n ua (+ 4 (* qn 8))))))
+
+  ;; Retry ftruncate on EINTR.
+  (def- ftruncate-all ((fd i64) (sz i64)) -> i64 !ffi
+    (let ((rc (c-ftruncate fd sz)))
+      (if (and (fx< rc 0) (fx= (c-errno) 4)) (ftruncate-all fd sz) rc)))
+
+  ;; Retry fdatasync on EINTR.
+  (def- fdatasync-all ((fd i64)) -> i64 !ffi
+    (let ((rc (c-fdatasync fd)))
+      (cond
+        ((and (fx< rc 0) (fx= (c-errno) 4)) (fdatasync-all fd))
+        ((fx= rc 0) 0)
+        (t -1))))
+
+  ;; Read exact byte count from fd at off into buf, retrying on EINTR.
+  (def- pread-all ((fd i64) (buf int) (n i64) (off int) (done i64)) -> i64 !ffi
+    (if (fx>= done n)
+      0
+      (let ((got (c-pread fd (ffi-ptr-add buf done) (fx- n done) (as-fx (+ off done)))))
+        (cond
+          ((and (fx< got 0) (fx= (c-errno) 4)) (pread-all fd buf n off done))
+          ((fx<= got 0) -1)
+          (t (pread-all fd buf n off (fx+ done got)))))))
+
+  ;; Write exact byte count from buf into fd at off, retrying on EINTR.
+  (def- pwrite-all ((fd i64) (buf int) (n i64) (off int) (done i64)) -> i64 !ffi
+    (if (fx>= done n)
+      0
+      (let ((got (c-pwrite fd (ffi-ptr-add buf done) (fx- n done) (as-fx (+ off done)))))
+        (cond
+          ((and (fx< got 0) (fx= (c-errno) 4)) (pwrite-all fd buf n off done))
+          ((fx<= got 0) -1)
+          (t (pwrite-all fd buf n off (fx+ done got)))))))
+
+  ;; Open, validate (regular file, blocking I/O, 512B sector multiple), and size a disk file into Vm.
+  (def vblk-open-disk ((vm int) (path str) (ro i64)) -> i64 (!io !ffi)
+    (let ((fd (c-open3 path (if (not (fx= ro 0)) 526336 526402) 420)))
+      (if (fx< fd 0)
+        (progn (print-err (cat "kvm_boot: open disk '" path "': " (err-str (c-errno)))) -1)
+        (let ((st (ffi-alloc-buf 144)))
+          (if (= st 0)
+            (progn (c-close fd) -1)
+            (let* ((frc (c-fstat fd st))
+                   (mode (if (fx= frc 0) (ffi-read-u32 st 24) 0))
+                   (raw-sz (if (fx= frc 0) (ffi-read-u64 st 48) 0))
+                   (_ (ffi-free-buf st 144)))
+              (cond
+                ((not (fx= frc 0))
+                 (print-err (cat "kvm_boot: fstat disk '" path "': " (err-str (c-errno)))) (c-close fd) -1)
+                ((not (fx= (fxand mode 61440) 32768))
+                 (print-err (cat "kvm_boot: disk '" path "' is not a regular file")) (c-close fd) -1)
+                (t
+                 (let ((fl (c-fcntl fd 3 0)))
+                   (cond
+                     ((or (fx< fl 0) (not (fx= (c-fcntl fd 4 (fxand fl -2049)) 0)))
+                      (progn (print-err (cat "kvm_boot: fcntl disk '" path "': " (err-str (c-errno)))) (c-close fd) -1))
+                     ((>= raw-sz 9223372036854775808)
+                      (progn (print-err (cat "kvm_boot: disk '" path "' has negative size")) (c-close fd) -1))
+                     (t
+                      (let* ((need-grow (and (= raw-sz 0) (fx= ro 0)))
+                             (grc (if need-grow (ftruncate-all fd 1048576) 0))
+                             (sz (if need-grow 1048576 raw-sz)))
+                        (cond
+                          ((not (fx= grc 0))
+                           (print-err (cat "kvm_boot: ftruncate disk '" path "' to 1 MiB: " (err-str (c-errno))))
+                           (c-close fd) -1)
+                          ((or (< sz 512) (not (= (mod sz 512) 0)))
+                           (print-err (cat "kvm_boot: disk '" path "' size must be a non-zero multiple of 512 bytes"))
+                           (c-close fd) -1)
+                          (t
+                           (ffi-write-i32 vm 12 fd)
+                           (ffi-write-u64 vm 40 sz)
+                           0))))))))))))))
+
+  ;; Zero VirtIO transport state fields (vb+56..124), preserving disk/RAM/ident/quirk fields.
+  (def- vblk-reset ((vb int)) -> bool !ffi
+    (ffi-memset (ffi-ptr-add vb 56) 0 68)
+    t)
+
+  ;; Initialize Vm.vblk (Vm+344, 152B) from open Vm fields.
+  (def vblk-init ((vm int) (ro i64) (hybrid i64)) -> bool !ffi
+    (let* ((vb (ffi-ptr-add vm 344))
+           (fd (ffi-read-i32 vm 12))
+           (dsz (ffi-read-u64 vm 40))
+           (ram (ffi-read-u64 vm 16)))
+      (ffi-memset vb 0 152)
+      (ffi-write-i32 vb 0 fd)
+      (ffi-write-u64 vb 8 dsz)
+      (ffi-write-u64 vb 16 (/ dsz 512))
+      (ffi-write-u64 vb 24 ram)
+      (ffi-write-u64 vb 32 8388608)
+      (ffi-write-u64 vb 40 hybrid)
+      (ffi-write-u64 vb 48 vm)
+      (ffi-write-i32 vb 124 ro)
+      t))
+
+  ;; Validate queue readiness, power-of-two size, alignment, RAM containment, and ring disjointness.
+  (def- validate-queue-p ((vb int)) -> bool !ffi
+    (let* ((st (ffi-read-u32 vb 72))
+           (qn (ffi-read-u32 vb 84))
+           (da (ffi-read-u64 vb 96)) (aa (ffi-read-u64 vb 104)) (ua (ffi-read-u64 vb 112))
+           (rsz (ffi-read-u64 vb 32)))
+      (if (or (not (fx= (fxand st 11) 11)) (not (fx= (fxand st 192) 0))
+              (fx= qn 0) (fx> qn 8) (not (fx= (fxand qn (fx- qn 1)) 0))
+              (not (= (mod da 16) 0)) (not (= (mod aa 2) 0)) (not (= (mod ua 4) 0)))
+        nil
+        (let ((dsz (* qn 16)) (asz (+ 4 (* qn 2))) (usz (+ 4 (* qn 8))))
+          (and (ram-range-ok-p rsz da dsz) (ram-range-ok-p rsz aa asz) (ram-range-ok-p rsz ua usz)
+               (not (ranges-overlap-p da dsz aa asz))
+               (not (ranges-overlap-p da dsz ua usz))
+               (not (ranges-overlap-p aa asz ua usz)))))))
+
+  ;; Push a completed descriptor head and written_len to the VirtIO used ring and raise VRING IRQ.
+  (def- push-used ((vb int) (head i64) (wlen i64)) -> bool !ffi
+    (let* ((ram (ffi-read-u64 vb 24))
+           (ua (ffi-read-u64 vb 112))
+           (qn (ffi-read-u32 vb 84))
+           (uidx (ffi-read-u16 vb 122))
+           (slot (+ (+ ua 4) (* (fxand uidx (fx- qn 1)) 8)))
+           (next-idx (fxand (fx+ uidx 1) 65535))
+           (ulen (if (not (fx= (ffi-read-i32 vb 136) 0)) (fx- wlen 1) wlen)))
+      (vblk-mark-dirty vb slot 8)
+      (vblk-mark-dirty vb (+ ua 2) 2)
+      (ffi-write-i32 ram (as-fx slot) head)
+      (ffi-write-i32 ram (as-fx (+ slot 4)) ulen)
+      (ffi-write-u16 vb 122 next-idx)
+      (ffi-write-u16 ram (as-fx (+ ua 2)) next-idx)
+      (ffi-write-i32 vb 76 (fxor (ffi-read-u32 vb 76) 1))
+      t))
+
+  ;; Walk one split-virtqueue descriptor chain into ch[0..8) vec of #(addr len flags), returning (cons cnt ch).
+  (def- walk-chain ((ram int) (da int) (qn i64) (idx i64) (visited i64) (cnt i64) (ch (vec (vec int))))
+    -> (pair i64 (vec (vec int))) !ffi
+    (if (or (fx< idx 0) (fx>= idx qn) (fx>= cnt qn))
+      (cons -1 ch)
+      (let ((bit (fxshl 1 idx)))
+        (if (not (fx= (fxand visited bit) 0))
+          (cons -1 ch)
+          (let* ((off (as-fx (+ da (* idx 16))))
+                 (addr (ffi-read-u64 ram off))
+                 (dlen (ffi-read-u32 ram (fx+ off 8)))
+                 (fl (ffi-read-u16 ram (fx+ off 12)))
+                 (nxt (ffi-read-u16 ram (fx+ off 14))))
+            (if (not (fx= (fxand fl 4) 0))
+              (cons -1 ch)
+              (let ((ch2 (put ch cnt (vec addr dlen fl))))
+                (if (fx= (fxand fl 1) 0)
+                  (cons (fx+ cnt 1) ch2)
+                  (walk-chain ram da qn nxt (fxor visited bit) (fx+ cnt 1) ch2)))))))))
+
+  ;; Check whether data descriptor i overlaps any earlier data descriptor in chain[1..i).
+  (def- data-overlap-prev-p ((ch (vec (vec int))) (j i64) (i i64) (a int) (n int)) -> bool
+    (cond
+      ((fx>= j i) nil)
+      ((ranges-overlap-p a n (at (at ch j) 0) (at (at ch j) 1)) t)
+      (t (data-overlap-prev-p ch (fx+ j 1) i a n))))
+
+  ;; Validate all data descriptors chain[1..cnt-1) and return total byte count or -1 on error.
+  (def- check-data-descs ((vb int) (ch (vec (vec int))) (i i64) (last i64) (rtype i64)
+                          (haddr int) (saddr int) (tot i64)) -> i64 !ffi
+    (if (fx>= i last)
+      tot
+      (let* ((d (at ch i))
+             (a (at d 0)) (n (at d 1)) (fl (as-fx (at d 2)))
+             (wr (not (fx= (fxand fl 2) 0)))
+             (rsz (ffi-read-u64 vb 32)))
+        (if (or (and (fx= rtype 0) (not wr)) (and (fx= rtype 1) wr)
+                (not (ram-range-ok-p rsz a n)) (overlaps-ring-p vb a n)
+                (ranges-overlap-p a n haddr 16) (ranges-overlap-p a n saddr 1)
+                (data-overlap-prev-p ch 1 i a n) (> n (- 4096 tot)))
+          -1
+          (check-data-descs vb ch (fx+ i 1) last rtype haddr saddr (fx+ tot (as-fx n)))))))
+
+  ;; Execute pread or pwrite across data descriptors chain[1..last); returns 0 on ok, -1 on I/O error.
+  (def- xfer-data-descs ((vb int) (ch (vec (vec int))) (i i64) (last i64)
+                         (is-in bool) (cur int)) -> i64 !ffi
+    (if (fx>= i last)
+      (if is-in 0 (fdatasync-all (ffi-read-i32 vb 0)))
+      (let* ((d (at ch i))
+             (a (at d 0)) (n (as-fx (at d 1)))
+             (ram (ffi-read-u64 vb 24))
+             (fd (ffi-read-i32 vb 0)))
+        (if is-in (vblk-mark-dirty vb a n) nil)
+        (let ((rc (if is-in
+                    (pread-all fd (ffi-ptr-add ram (as-fx a)) n cur 0)
+                    (pwrite-all fd (ffi-ptr-add ram (as-fx a)) n cur 0))))
+          (if (not (fx= rc 0)) -1 (xfer-data-descs vb ch (fx+ i 1) last is-in (+ cur n)))))))
+
+  ;; Validate and execute one VirtIO-blk descriptor chain; returns 0 on handled, -1 on fatal ring fault.
+  (def- exec-chain ((vb int) (head i64)) -> i64 !ffi
+    (let* ((ram (ffi-read-u64 vb 24))
+           (rsz (ffi-read-u64 vb 32))
+           (wr (walk-chain ram (ffi-read-u64 vb 96) (ffi-read-u32 vb 84) head 0 0 (vec-make 8 (vec 0 0 0))))
+           (cnt (car wr))
+           (ch (cdr wr)))
+      (if (fx< cnt 2)
+        -1
+        (let* ((st-d (at ch (fx- cnt 1)))
+               (sa (at st-d 0)) (sn (at st-d 1)) (sfl (as-fx (at st-d 2))))
+          (if (or (fx= (fxand sfl 2) 0) (not (= sn 1))
+                  (not (ram-range-ok-p rsz sa 1)) (overlaps-ring-p vb sa 1))
+            -1
+            (let* ((_ (vblk-mark-dirty vb sa 1))
+                   (hd (at ch 0))
+                   (ha (at hd 0)) (hn (at hd 1)) (hfl (as-fx (at hd 2))))
+              (if (or (not (fx= (fxand hfl 2) 0)) (not (= hn 16))
+                      (not (ram-range-ok-p rsz ha 16)) (overlaps-ring-p vb ha 16)
+                      (ranges-overlap-p ha 16 sa 1))
+                (progn (ffi-write-u8 ram (as-fx sa) 1) (push-used vb head 1) 0)
+                (let* ((rtype (ffi-read-u32 ram (as-fx ha)))
+                       (sector (ffi-read-u64 ram (as-fx (+ ha 8)))))
+                  (cond
+                    ((and (not (fx= rtype 0)) (not (fx= rtype 1)))
+                     (ffi-write-u8 ram (as-fx sa) 2) (push-used vb head 1) 0)
+                    ((fx< cnt 3)
+                     (ffi-write-u8 ram (as-fx sa) 1) (push-used vb head 1) 0)
+                    (t
+                     (let* ((tot (check-data-descs vb ch 1 (fx- cnt 1) rtype ha sa 0))
+                            (cap (ffi-read-u64 vb 16))
+                            (nsecs (if (or (fx= tot 512) (fx= tot 4096)) (fxshr tot 9) -1))
+                            (ok-req (and (fx> nsecs 0) (<= sector cap) (<= nsecs (- cap sector))
+                                         (or (fx= rtype 0) (fx= (ffi-read-i32 vb 124) 0))))
+                            (xrc (if ok-req (xfer-data-descs vb ch 1 (fx- cnt 1) (fx= rtype 0) (* sector 512)) -1))
+                            (rstat (if (fx= xrc 0) 0 1))
+                            (ulen (if (and (fx= xrc 0) (fx= rtype 0)) (fx+ tot 1) 1)))
+                       (ffi-write-u8 ram (as-fx sa) rstat)
+                       (push-used vb head ulen)
+                       0)))))))))))
+
+  ;; Drain all newly available entries in the split virtqueue.
+  (def- drain-avail-loop ((vb int) (avail-idx i64)) -> bool !ffi
+    (let ((last (ffi-read-u16 vb 120)))
+      (if (fx= last avail-idx)
+        t
+        (let* ((ram (ffi-read-u64 vb 24))
+               (aa (ffi-read-u64 vb 104))
+               (qn (ffi-read-u32 vb 84))
+               (head (ffi-read-u16 ram (as-fx (+ (+ aa 4) (* (fxand last (fx- qn 1)) 2))))))
+          (ffi-write-u16 vb 120 (fxand (fx+ last 1) 65535))
+          (if (not (fx= (exec-chain vb head) 0))
+            (progn (ffi-write-i32 vb 72 (fxor (ffi-read-u32 vb 72) 64)) t)
+            (drain-avail-loop vb avail-idx))))))
+
+  ;; Process queue 0 on QueueNotify if the device is live and queue_ready is set.
+  (def- process-queue ((vb int)) -> bool !ffi
+    (let ((qr (ffi-read-u32 vb 88))
+          (qn (ffi-read-u32 vb 84))
+          (st (ffi-read-u32 vb 72)))
+      (if (or (fx= qr 0) (fx= qn 0) (fx> qn 8) (not (fx= (fxand qn (fx- qn 1)) 0))
+              (not (fx= (fxand st 15) 15)) (not (fx= (fxand st 192) 0)))
+        t
+        (let* ((ram (ffi-read-u64 vb 24))
+               (aidx (ffi-read-u16 ram (as-fx (+ (ffi-read-u64 vb 104) 2))))
+               (pend (fxand (fx- aidx (ffi-read-u16 vb 120)) 65535)))
+          (cond
+            ((fx= pend 0) t)
+            ((fx> pend qn) (ffi-write-i32 vb 72 (fxor st 64)) t)
+            (t (drain-avail-loop vb aidx)))))))
+
+  ;; Read one VirtIO-MMIO register or config-space slice into data[0..mlen).
+  (def- mmio-read ((vb int) (off i64) (data int) (mlen i64)) -> i64 !ffi
+    (ffi-memset data 0 8)
+    (cond
+      ((fx>= off 256)
+       (let ((coff (fx- off 256)))
+         (if (or (and (not (fx= mlen 1)) (not (fx= mlen 2)) (not (fx= mlen 4)) (not (fx= mlen 8)))
+                 (not (fx= (fxand coff (fx- mlen 1)) 0)) (fx> coff 64) (fx> mlen (fx- 64 coff)))
+           -1
+           (let ((cfg (ffi-alloc-buf 64)))
+             (if (= cfg 0)
+               -1
+               (progn
+                 (ffi-write-u64 cfg 0 (ffi-read-u64 vb 16))
+                 (ffi-write-i32 cfg 8 4096)
+                 (ffi-write-i32 cfg 12 6)
+                 (ffi-write-i32 cfg 20 512)
+                 (ffi-copy-at data 0 cfg coff mlen)
+                 (ffi-free-buf cfg 64)
+                 0))))))
+      ((or (not (fx= mlen 4)) (not (fx= (fxand off 3) 0))) -1)
+      (t
+       (let ((val (cond
+                    ((fx= off 0) (ffi-write-i32 vb 128 (fxor (ffi-read-u32 vb 128) 1)) 1953655158)
+                    ((fx= off 4) (ffi-write-i32 vb 128 (fxor (ffi-read-u32 vb 128) 2)) 2)
+                    ((fx= off 8) (ffi-write-i32 vb 128 (fxor (ffi-read-u32 vb 128) 4)) 2)
+                    ((fx= off 12) 1095518542)
+                    ((fx= off 16) (if (fx= (ffi-read-u32 vb 56) 1) 1 0))
+                    ((fx= off 52) (if (fx= (ffi-read-u32 vb 80) 0) 8 0))
+                    ((fx= off 68) (if (fx= (ffi-read-u32 vb 80) 0) (ffi-read-u32 vb 88) 0))
+                    ((fx= off 96) (ffi-read-u32 vb 76))
+                    ((fx= off 112) (ffi-read-u32 vb 72))
+                    (t 0))))
+         (ffi-write-i32 data 0 val)
+         0))))
+
+  ;; Apply one VirtIO STATUS register transition with strict monotonic/feature/queue guards.
+  (def- write-status ((vb int) (val i64)) -> bool !ffi
+    (cond
+      ((fx= val 0)
+       (vblk-reset vb)
+       (if (not (fx= (ffi-read-i32 vb 144) 0))
+         (ffi-write-i32 vb 148 (fx+ (ffi-read-u32 vb 148) 1))
+         nil)
+       (ffi-write-i32 vb 144 0) t)
+      ((not (fx= (fxand val -144) 0))
+       (ffi-write-i32 vb 72 (fxor (ffi-read-u32 vb 72) 64)) t)
+      (t
+       (let* ((st (ffi-read-u32 vb 72))
+              (prev (fxand st 143))
+              (sticky (fxand st 64)))
+         (if (not (fx= (fxand val prev) prev))
+           (progn (ffi-write-i32 vb 72 (fxor st 64)) t)
+           (let* ((n0 (fxor val sticky))
+                  (n1 (if (and (fx= (fxand n0 128) 0) (not (fx= (fxand n0 2) 0)) (fx= (fxand n0 1) 0))
+                        (fxor n0 64) n0))
+                  (n2 (if (and (fx= (fxand n1 128) 0) (not (fx= (fxand n1 8) 0))
+                               (or (not (fx= (fxand n1 3) 3))
+                                   (not (fx= (ffi-read-u32 vb 64) 0))
+                                   (not (fx= (ffi-read-u32 vb 68) 1))))
+                        (fxand n1 -9) n1))
+                  (n3 (if (and (fx= (fxand n2 128) 0) (not (fx= (fxand n2 4) 0))
+                               (or (not (fx= (fxand n2 11) 11))
+                                   (fx= (ffi-read-u32 vb 88) 0)
+                                   (not (validate-queue-p vb))))
+                        (fxor (fxand n2 -5) 64) n2)))
+             (ffi-write-i32 vb 72 n3) t))))))
+
+  ;; Update low or high 32-bit half of a 64-bit queue ring GPA at vb+aoff when queue 0 is idle.
+  (def- write-qaddr ((vb int) (aoff i64) (hi bool) (val i64)) -> bool !ffi
+    (if (and (fx= (ffi-read-u32 vb 80) 0) (fx= (ffi-read-u32 vb 88) 0))
+      (ffi-write-i32 vb (if hi (fx+ aoff 4) aoff) val)
+      nil)
+    t)
+
+  ;; Handle one VirtIO-MMIO register write after verifying identification reads.
+  (def- mmio-write ((vb int) (off i64) (data int) (mlen i64)) -> i64 (!io !ffi)
+    (cond
+      ((not (fx= (ffi-read-u32 vb 128) 7))
+       (print-err "kvm_boot: virtio-mmio write before MagicValue/Version/DeviceID reads") -1)
+      ((or (fx>= off 256) (not (fx= mlen 4)) (not (fx= (fxand off 3) 0))) -1)
+      (t
+       (let ((val (ffi-read-u32 data 0)))
+         (cond
+           ((fx= off 20) (ffi-write-i32 vb 56 val))
+           ((fx= off 36) (ffi-write-i32 vb 60 val))
+           ((fx= off 32)
+            (if (fx= (fxand (ffi-read-u32 vb 72) 8) 0)
+              (let ((sel (ffi-read-u32 vb 60)))
+                (cond ((fx= sel 0) (ffi-write-i32 vb 64 val))
+                      ((fx= sel 1) (ffi-write-i32 vb 68 val))
+                      (t nil)))
+              nil))
+           ((fx= off 48) (ffi-write-i32 vb 80 val))
+           ((fx= off 56)
+            (if (and (fx= (ffi-read-u32 vb 80) 0) (fx= (ffi-read-u32 vb 88) 0))
+              (ffi-write-i32 vb 84 val) nil))
+           ((fx= off 68)
+            (if (fx= (ffi-read-u32 vb 80) 0)
+              (cond
+                ((fx= val 0) (ffi-write-i32 vb 88 0) (ffi-write-u16 vb 120 0) (ffi-write-u16 vb 122 0))
+                ((fx= val 1)
+                 (if (validate-queue-p vb)
+                   (progn (ffi-write-i32 vb 88 1) (ffi-write-u16 vb 120 0) (ffi-write-u16 vb 122 0))
+                   (progn (ffi-write-i32 vb 88 0) (ffi-write-i32 vb 72 (fxor (ffi-read-u32 vb 72) 64)))))
+                (t (ffi-write-i32 vb 72 (fxor (ffi-read-u32 vb 72) 64))))
+              nil))
+           ((fx= off 80)
+            (if (fx= val 0)
+              (let ((st (ffi-read-i32 vb 140)))
+                (if (fx= st 1)
+                  (ffi-write-i32 vb 144 1)
+                  (progn
+                    (if (fx> st 1) (ffi-write-i32 vb 140 (fx- st 1)) nil)
+                    (process-queue vb))))
+              nil))
+           ((fx= off 100) (ffi-write-i32 vb 76 (fxand (ffi-read-u32 vb 76) (fxxor val -1))))
+           ((fx= off 112) (write-status vb val))
+           ((fx= off 128) (write-qaddr vb 96 nil val))
+           ((fx= off 132) (write-qaddr vb 96 t val))
+           ((fx= off 144) (write-qaddr vb 104 nil val))
+           ((fx= off 148) (write-qaddr vb 104 t val))
+           ((fx= off 160) (write-qaddr vb 112 nil val))
+           ((fx= off 164) (write-qaddr vb 112 t val))
+           (t nil))
+         0))))
+
+  ;; Route an MMIO access in the 4 KiB aperture to the device slot or an empty/virtio-net decoy slot.
+  (def vblk-window-access ((vm int) (off i64) (is-write i64) (data int) (mlen i64)) -> i64 (!io !ffi)
+    (let* ((vb (ffi-ptr-add vm 344))
+           (slot (fxshr off 9))
+           (soff (fxand off 511)))
+      (cond
+        ((fx= slot (ffi-read-u32 vb 132))
+         (if (not (fx= is-write 0)) (mmio-write vb soff data mlen) (mmio-read vb soff data mlen)))
+        ((not (fx= is-write 0))
+         (print-err (cat "kvm_boot: write to non-block virtio-mmio slot " (str slot))) -1)
+        ((or (not (fx= mlen 4)) (not (fx= (fxand soff 3) 0))) -1)
+        (t
+         (let ((val (if (not (fx= (fxand slot 1) 0))
+                      (cond ((fx= soff 0) 1953655158) ((fx= soff 4) 2) ((fx= soff 8) 1) (t 0))
+                      0)))
+           (ffi-memset data 0 8)
+           (ffi-write-i32 data 0 val)
+           0))))))
