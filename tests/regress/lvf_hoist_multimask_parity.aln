@@ -1,0 +1,338 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-4C cross-target regression test for xa-lvf:
+;;   1. Multi-bitmask accumulators (2-mask packed i64 return + 4-mask !i64-vec exit store, f32 & f64, shared DAG loads),
+;;   2. Preheader v.broadcast hoisting including > 8 invariant scalars RA spill guard and zero-vector deduplication,
+;;   3. Boundary lengths n = 0, 1, 3, 4, 7, 8, 9, 15, 16, 31, 32, 56 (plus n = 58 > 56 fallback),
+;;   4. Non-exact f32 scalar fallback (0.1 vs 0.5), NaN, -0.0, and signed overflow / negative range bounds.
+
+(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+;; 2-mask BVH2-style octant AABB slab bitmask sharing vx,nx,vy,ny,vz,nz,old loads and returning packed i64!
+;; Intentionally places `base` AFTER `m0`/`m1` to test two-pass `hinv` param classification.
+(def dual-aabb-packed ((i i64) (hi i64) (pk &f32-vec) (m0 i64) (m1 i64) (base i64)
+                       (ax0 f64) (ax1 f64) (ay0 f64) (ay1 f64) (az0 f64) (az1 f64)
+                       (bx0 f64) (bx1 f64) (by0 f64) (by1 f64) (bz0 f64) (bz1 f64)) -> i64
+  (if (fx>= i hi) (fxor m0 (fxshl m1 28))
+    (let* ((vx (f32-vec-ref pk i)) (nx (f32-vec-ref pk (fx+ i 64)))
+           (vy (f32-vec-ref pk (fx+ i 128))) (ny (f32-vec-ref pk (fx+ i 192)))
+           (vz (f32-vec-ref pk (fx+ i 256))) (nz (f32-vec-ref pk (fx+ i 320)))
+           (old (f32-vec-ref pk (fx+ i 384)))
+           (at0 (fmax (fmax (f32-fma ax0 vx nx) (f32-fma ay0 vy ny)) (f32-fma az0 vz nz)))
+           (ate (fmin (fmin (f32-fma ax1 vx nx) (f32-fma ay1 vy ny)) (f32-fma az1 vz nz)))
+           (bt0 (fmax (fmax (f32-fma bx0 vx nx) (f32-fma by0 vy ny)) (f32-fma bz0 vz nz)))
+           (bte (fmin (fmin (f32-fma bx1 vx nx) (f32-fma by1 vy ny)) (f32-fma bz1 vz nz)))
+           (h0 (f64< (fmax at0 0.0) (fmin ate old)))
+           (h1 (f64< (fmax bt0 0.0) (fmin bte old)))
+           (bit (fxshl 1 (fx- i base)))
+           (m0a (if h0 (fxor m0 bit) m0))
+           (m1a (if h1 (fxor m1 bit) m1)))
+      (dual-aabb-packed (fx+ i 1) hi pk m0a m1a base ax0 ax1 ay0 ay1 az0 az1 bx0 bx1 by0 by1 bz0 bz1))))
+
+;; 4-mask bitmask accumulator sharing f32-vec loads and writing (m0, m1, m2, m3) into !i64-vec at loop exit!
+(def quad-masks-store! ((i i64) (hi i64) (base i64) (a &f32-vec) (b &f32-vec) (out !i64-vec)
+                        (m0 i64) (m1 i64) (m2 i64) (m3 i64)
+                        (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !i64-vec
+  (if (fx>= i hi)
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 m0) 1 m1) 2 m2) 3 m3)
+    (let* ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i))
+           (s (f32-fma va vb 0.5))
+           (bit (fxshl 1 (fx- i base)))
+           (m0a (if (f64> s t0) (fxor m0 bit) m0))
+           (m1a (if (and (f64> s t1) (f64< va t2)) (fxor m1 bit) m1))
+           (m2a (if (f64< vb t2) (fxor m2 bit) m2))
+           (m3a (if (f64> (fmax va vb) t3) (fxor m3 bit) m3)))
+      (quad-masks-store! (fx+ i 1) hi base a b out m0a m1a m2a m3a t0 t1 t2 t3))))
+
+;; 2-mask f64-vec bitmask accumulator returning packed i64!
+(def dual-f64-masks ((i i64) (hi i64) (base i64) (x &f64-vec) (y &f64-vec)
+                     (m0 i64) (m1 i64) (lo f64) (up f64)) -> i64
+  (if (fx>= i hi) (fxor m0 (fxshl m1 28))
+    (let* ((vx (f64-vec-ref x i)) (vy (f64-vec-ref y i))
+           (sm (f64+ vx vy))
+           (bit (fxshl 1 (fx- i base)))
+           (m0a (if (f64> sm lo) (fxor m0 bit) m0))
+           (m1a (if (and (f64> vx 0.0) (f64< vy up)) (fxor m1 bit) m1)))
+      (dual-f64-masks (fx+ i 1) hi base x y m0a m1a lo up))))
+
+;; 5-mask loop (> 4 cap): must safely stay scalar and agree bit-for-bit with exact reference.
+(def penta-masks-store! ((i i64) (hi i64) (base i64) (a &f32-vec) (out !i64-vec)
+                         (m0 i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64)) -> !i64-vec
+  (if (fx>= i hi)
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 m0) 1 m1) 2 m2) 3 m3) 4 m4)
+    (let* ((v (f32-vec-ref a i)) (bit (fxshl 1 (fx- i base))))
+      (penta-masks-store! (fx+ i 1) hi base a out
+        (if (f64> v -2.0) (fxor m0 bit) m0)
+        (if (f64> v -0.5) (fxor m1 bit) m1)
+        (if (f64> v 0.0)  (fxor m2 bit) m2)
+        (if (f64> v 0.5)  (fxor m3 bit) m3)
+        (if (f64> v 2.0)  (fxor m4 bit) m4)))))
+
+;; > 8 invariant scalars (15 unique invariants + 0.0 + -0.0) exercising hoisted splat cap & RA spill guard!
+(def many-splats-f32! ((i i64) (hi i64) (s !f32-vec)
+                       (r0 f64) (r1 f64) (r2 f64) (r3 f64)
+                       (g0 f64) (g1 f64) (g2 f64) (g3 f64)
+                       (b0 f64) (b1 f64) (b2 f64) (b3 f64)) -> !f32-vec
+  (if (fx>= i hi)
+    s
+    (let* ((hid (f32-vec-ref s i))
+           (bt (f32-vec-ref s (fx+ i 64)))
+           (wr0 (f32-vec-ref s (fx+ i 128)))
+           (wg0 (f32-vec-ref s (fx+ i 192)))
+           (wb0 (f32-vec-ref s (fx+ i 256)))
+           (c4 (f64< hid 4.0))
+           (c12 (f64< hid 12.0))
+           (c8 (f64< hid 8.0))
+           (cm (and (f64> bt 0.0) (f64> hid -0.5) (f64< hid 16.0)))
+           (kr
+             (cond
+               (c8 (if c4 r0 r1))
+               (c12 r2)
+               (t r3)))
+           (kg
+             (cond
+               (c8 (if c4 g0 g1))
+               (c12 g2)
+               (t g3)))
+           (kb
+             (cond
+               (c8 (if c4 b0 b1))
+               (c12 b2)
+               (t b3)))
+           (wr1 (if cm (f32-fma wr0 kr 0.0) wr0))
+           (wg1 (if cm (f32-fma wg0 kg 0.0) wg0))
+           (wb1 (if cm (f32-fma wb0 kb 0.0) wb0))
+           ((p1 !f32-vec) (f32-vec-set s (fx+ i 128) wr1))
+           ((p2 !f32-vec) (f32-vec-set p1 (fx+ i 192) wg1)))
+      (many-splats-f32! (fx+ i 1) hi (f32-vec-set p2 (fx+ i 256) wb1) r0 r1 r2 r3 g0 g1 g2 g3 b0 b1 b2 b3))))
+
+;; Threshold bitmask for non-exact f32 scalar fallback (0.1 vs 0.5) and NaN / -0.0 checks.
+(def thresh-mask-f32 ((i i64) (hi i64) (base i64) (a &f32-vec) (mask i64) (th f64)) -> i64
+  (if (fx>= i hi) mask
+    (let* ((v (f32-vec-ref a i))
+           (m1 (if (f64> v th) (fxor mask (fxshl 1 (fx- i base))) mask)))
+      (thresh-mask-f32 (fx+ i 1) hi base a m1 th))))
+
+;; Literal non-exact 0.1 vs exact 0.5 comparison bitmask.
+(def lit-nonexact-01 ((i i64) (hi i64) (a &f32-vec) (m0 i64) (m1 i64)) -> i64
+  (if (fx>= i hi) (fxor m0 (fxshl m1 28))
+    (let* ((v (f32-vec-ref a i)) (bit (fxshl 1 i))
+           (m0a (if (f64> v 0.1) (fxor m0 bit) m0))
+           (m1a (if (f64> v 0.5) (fxor m1 bit) m1)))
+      (lit-nonexact-01 (fx+ i 1) hi a m0a m1a))))
+
+;; -0.0 sign-preservation + NaN handling with hoisted 0.0 / -0.0 splats.
+(def negzero-nan-f32! ((i i64) (hi i64) (a &f32-vec) (dst !f32-vec) (th f64)) -> !f32-vec
+  (if (fx>= i hi) dst
+    (let* ((v (f32-vec-ref a i))
+           (hit (f64> v th))
+           (res (if hit (fmax v 0.0) v)))
+      (negzero-nan-f32! (fx+ i 1) hi a (f32-vec-set dst i res) th))))
+
+;; High-pressure kernel with 10 distinct f32 invariants + 7 live vector loads: exercises RA spill guard
+;; across x86-64 AVX2, AArch64 NEON, and Wasm32 SIMD128 with zero wide_simd fallbacks.
+(def cap10! ((i i64) (hi i64) (p &f32-vec) (out !f32-vec)
+             (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64)
+             (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f32-vec
+  (if (fx>= i hi) out
+    (let* ((v0 (f32-vec-ref p i))
+           (v1 (f32-vec-ref p (fx+ i 64)))
+           (v2 (f32-vec-ref p (fx+ i 128)))
+           (v3 (f32-vec-ref p (fx+ i 192)))
+           (v4 (f32-vec-ref p (fx+ i 256)))
+           (v5 (f32-vec-ref p (fx+ i 320)))
+           (v6 (f32-vec-ref p (fx+ i 384)))
+           (t0 (f32-fma v0 k0 v1))
+           (t1 (f32-fma v1 k1 v2))
+           (t2 (f32-fma v2 k2 v3))
+           (t3 (f32-fma v3 k3 v4))
+           (t4 (f32-fma v4 k4 v5))
+           (t5 (f32-fma v5 k5 v6))
+           (t6 (f32-fma v6 k6 v0))
+           (u0 (f32-fma t0 k7 t1))
+           (u1 (f32-fma t2 k8 t3))
+           (u2 (f32-fma t4 k9 t5))
+           (u3 (f32-fma u0 k0 u1))
+           (u4 (f32-fma u2 k1 t6))
+           (r0 (f32-fma u3 k2 v0))
+           (r1 (f32-fma u4 k3 v1))
+           (r2 (f32-fma r0 k4 v2))
+           (r3 (f32-fma r1 k5 v3))
+           (r4 (f32-fma r2 k6 v4))
+           (r5 (f32-fma r3 k7 v5))
+           (r6 (f32-fma r4 k8 v6)))
+      (cap10! (fx+ i 1) hi p (f32-vec-set out i (f32-fma r5 k9 r6)) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
+
+;; Untyped (tagged fixnum) bitmask accumulator: exercises tagged `lim=56` guard and `lvf_b3` (`base - 3`) fold.
+(def untyped-mask-f32 (i hi base (a &f32-vec) mask (th f64))
+  (if (fx>= i hi) mask
+    (let ((v (f32-vec-ref a i)))
+      (untyped-mask-f32 (fx+ i 1) hi base a
+        (if (f64> v th) (fxor mask (fxshl 1 (fx- i base))) mask) th))))
+
+;; Same-element read-before-clear + 2-mask accumulator (RAW hazard regression: loads & masks MUST precede v.store!).
+(def read-clear-dual-mask! ((i i64) (n i64) (a !f32-vec) (m0 i64) (m1 i64)) -> i64
+  (if (fx>= i n) (fxor m0 (fxshl m1 28))
+    (let* ((old (f32-vec-ref a i))
+           ((a1 !f32-vec) (f32-vec-set a i 0.0))
+           (bit (fxshl 1 i))
+           (m0a (if (f64> old 0.5) (fxor m0 bit) m0))
+           (m1a (if (f64> old 0.75) (fxor m1 bit) m1)))
+      (read-clear-dual-mask! (fx+ i 1) n a1 m0a m1a))))
+
+;; 16 distinct f32 invariants (14 runtime params + 2 constants) + 6 live vector loads: exercises spill guard & RA.
+(def splat16! ((i i64) (hi i64) (p &f32-vec) (out !f32-vec)
+               (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64)
+               (k7 f64) (k8 f64) (k9 f64) (k10 f64) (k11 f64) (k12 f64) (k13 f64)) -> !f32-vec
+  (if (fx>= i hi) out
+    (let* ((v0 (f32-vec-ref p i)) (v1 (f32-vec-ref p (fx+ i 64))) (v2 (f32-vec-ref p (fx+ i 128)))
+           (v3 (f32-vec-ref p (fx+ i 192))) (v4 (f32-vec-ref p (fx+ i 256))) (v5 (f32-vec-ref p (fx+ i 320)))
+           (t0 (f32-fma v0 k0 v1)) (t1 (f32-fma v1 k1 v2)) (t2 (f32-fma v2 k2 v3))
+           (t3 (f32-fma v3 k3 v4)) (t4 (f32-fma v4 k4 v5)) (t5 (f32-fma v5 k5 v0))
+           (u0 (f32-fma t0 k6 t1)) (u1 (f32-fma t2 k7 t3)) (u2 (f32-fma t4 k8 t5))
+           (r0 (f32-fma u0 k9 v0)) (r1 (f32-fma u1 k10 v1)) (r2 (f32-fma u2 k11 v2))
+           (r3 (f32-fma r0 k12 v3)) (r4 (f32-fma r1 k13 v4))
+           (r5 (f32-fma r2 1.25 v5)) (r6 (f32-fma r3 2.5 r4)))
+      (splat16! (fx+ i 1) hi p (f32-vec-set out i (f32-fma r5 k0 r6))
+                k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13))))
+
+;; 10 runtime f32 invariants + 7 live vector loads where unhoisted k6..k9 each have 15 broadcasts inside the loop:
+;; verifies wide x86-64 `xa-air-ra-wv-depri-pwf` 1024x SIMD priority prevents high-use unhoisted scalars from spilling YMMs.
+(def splat10hi! ((i i64) (hi i64) (p &f32-vec) (out !f32-vec)
+                 (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64)
+                 (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f32-vec
+  (if (fx>= i hi) out
+    (let* ((v0 (f32-vec-ref p i)) (v1 (f32-vec-ref p (fx+ i 64))) (v2 (f32-vec-ref p (fx+ i 128)))
+           (v3 (f32-vec-ref p (fx+ i 192))) (v4 (f32-vec-ref p (fx+ i 256))) (v5 (f32-vec-ref p (fx+ i 320)))
+           (v6 (f32-vec-ref p (fx+ i 384)))
+           (a0 (f32-fma v0 k0 k1)) (a1 (f32-fma a0 k0 k1)) (a2 (f32-fma a1 k0 k1)) (a3 (f32-fma a2 k0 k1))
+           (a4 (f32-fma a3 k0 k1)) (a5 (f32-fma a4 k0 k1)) (a6 (f32-fma a5 k0 k1)) (a7 (f32-fma a6 k0 k1))
+           (a8 (f32-fma a7 k0 k1)) (a9 (f32-fma a8 k0 k1)) (a10 (f32-fma a9 k0 k1)) (a11 (f32-fma a10 k0 k1))
+           (a12 (f32-fma a11 k0 k1)) (a13 (f32-fma a12 k0 k1)) (a14 (f32-fma a13 k0 k1)) (a15 (f32-fma a14 k0 k1))
+           (b0 (f32-fma v1 k2 k3)) (b1 (f32-fma b0 k2 k3)) (b2 (f32-fma b1 k2 k3)) (b3 (f32-fma b2 k2 k3))
+           (b4 (f32-fma b3 k2 k3)) (b5 (f32-fma b4 k2 k3)) (b6 (f32-fma b5 k2 k3)) (b7 (f32-fma b6 k2 k3))
+           (b8 (f32-fma b7 k2 k3)) (b9 (f32-fma b8 k2 k3)) (b10 (f32-fma b9 k2 k3)) (b11 (f32-fma b10 k2 k3))
+           (b12 (f32-fma b11 k2 k3)) (b13 (f32-fma b12 k2 k3)) (b14 (f32-fma b13 k2 k3)) (b15 (f32-fma b14 k2 k3))
+           (c0 (f32-fma v2 k4 k5)) (c1 (f32-fma c0 k4 k5)) (c2 (f32-fma c1 k4 k5)) (c3 (f32-fma c2 k4 k5))
+           (c4 (f32-fma c3 k4 k5)) (c5 (f32-fma c4 k4 k5)) (c6 (f32-fma c5 k4 k5)) (c7 (f32-fma c6 k4 k5))
+           (c8 (f32-fma c7 k4 k5)) (c9 (f32-fma c8 k4 k5)) (c10 (f32-fma c9 k4 k5)) (c11 (f32-fma c10 k4 k5))
+           (c12 (f32-fma c11 k4 k5)) (c13 (f32-fma c12 k4 k5)) (c14 (f32-fma c13 k4 k5)) (c15 (f32-fma c14 k4 k5))
+           (d0 (f32-fma v3 k6 k7)) (d1 (f32-fma d0 k6 k7)) (d2 (f32-fma d1 k6 k7)) (d3 (f32-fma d2 k6 k7))
+           (d4 (f32-fma d3 k6 k7)) (d5 (f32-fma d4 k6 k7)) (d6 (f32-fma d5 k6 k7)) (d7 (f32-fma d6 k6 k7))
+           (d8 (f32-fma d7 k6 k7)) (d9 (f32-fma d8 k6 k7)) (d10 (f32-fma d9 k6 k7)) (d11 (f32-fma d10 k6 k7))
+           (d12 (f32-fma d11 k6 k7)) (d13 (f32-fma d12 k6 k7)) (d14 (f32-fma d13 k6 k7))
+           (e0 (f32-fma v4 k8 k9)) (e1 (f32-fma e0 k8 k9)) (e2 (f32-fma e1 k8 k9)) (e3 (f32-fma e2 k8 k9))
+           (e4 (f32-fma e3 k8 k9)) (e5 (f32-fma e4 k8 k9)) (e6 (f32-fma e5 k8 k9)) (e7 (f32-fma e6 k8 k9))
+           (e8 (f32-fma e7 k8 k9)) (e9 (f32-fma e8 k8 k9)) (e10 (f32-fma e9 k8 k9)) (e11 (f32-fma e10 k8 k9))
+           (e12 (f32-fma e11 k8 k9)) (e13 (f32-fma e12 k8 k9)) (e14 (f32-fma e13 k8 k9))
+           (r0 (f32-fma (f32-fma a15 b15 c15) (f32-fma d14 e14 v5) v6))
+           (r1 (f32-fma (f32-fma v0 v1 v2) (f32-fma v3 v4 r0) 0.5)))
+      (splat10hi! (fx+ i 1) hi p (f32-vec-set out i r1) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))
+
+;; Helpers to initialize deterministic inputs and hash outputs.
+(def fill-f32-seq ((v !f32-vec) (i i64) (start i64) (n i64) (base f64) (step f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (fill-f32-seq (f32-vec-set v i (f64+ base (f64* (f64 (fx- i start)) step))) (fx+ i 1) start n base step)))
+
+(def fill-f64-seq ((v !f64-vec) (i i64) (n i64) (base f64) (step f64)) -> !f64-vec
+  (if (fx>= i n) v
+    (fill-f64-seq (f64-vec-set v i (f64+ base (f64* (f64 i) step))) (fx+ i 1) n base step)))
+
+(def hash-f32-bits ((v &f32-vec) (i i64) (hi i64) (acc i64)) -> i64
+  (if (fx>= i hi) acc
+    (let ((b (f64->f32-bits (f32-vec-ref v i))))
+      (hash-f32-bits v (fx+ i 1) hi (fxand (fx+ (fx* acc 131) b) 1152921504606846975)))))
+
+;; Test boundary lengths n = 0, 1, 3, 4, 7, 8, 9, 15, 16, 31, 32, 56 on 2-mask, 4-mask, and >8 splats.
+(def run-boundary ((n i64) (pk &f32-vec) (fa &f32-vec) (fb &f32-vec) (da &f64-vec) (db &f64-vec)) -> str
+  (let* ((n28 (if (fx> n 28) 28 n))
+         (d2 (dual-aabb-packed 0 n28 pk 0 0 0 -0.5 3.0 -0.5 3.0 -0.5 3.0 0.25 4.0 0.0 2.5 -0.25 3.5))
+         (q4 (quad-masks-store! 0 n 0 fa fb (i64-vec-make 4 0) 0 0 0 0 0.25 -0.5 1.5 1.0))
+         (f2 (dual-f64-masks 0 n28 0 da db 0 0 0.5 2.0))
+         ((ms0 !f32-vec) (fill-f32-seq (f32-vec-make 320 0.0) 0 0 320 -1.0 0.125))
+         (ms1 (many-splats-f32! 0 n ms0 0.5 0.25 0.75 1.0 0.25 0.5 1.0 0.75 0.75 1.0 0.5 0.25)))
+    (cat (str n) ":" (str d2) ","
+         (str (i64-vec-ref q4 0)) "," (str (i64-vec-ref q4 1)) ","
+         (str (i64-vec-ref q4 2)) "," (str (i64-vec-ref q4 3)) ","
+         (str f2) "," (str (hash-f32-bits ms1 128 (fx+ 128 n) 0)) ","
+         (str (hash-f32-bits ms1 192 (fx+ 192 n) 0)) ","
+         (str (hash-f32-bits ms1 256 (fx+ 256 n) 0)))))
+
+(def run-all-bounds (ns (pk &f32-vec) (fa &f32-vec) (fb &f32-vec) (da &f64-vec) (db &f64-vec) (acc str)) -> str
+  (if (null ns) acc
+    (run-all-bounds (cdr ns) pk fa fb da db
+      (cat acc (if (equal acc "") "" " ") (run-boundary (car ns) pk fa fb da db)))))
+
+(def main () -> str (!try)
+  (let* (((pk0 !f32-vec) (fill-f32-seq (f32-vec-make 448 0.0) 0 0 64 0.5 0.03125))
+         ((pk1 !f32-vec) (fill-f32-seq pk0 64 64 128 0.25 -0.0625))
+         ((pk2 !f32-vec) (fill-f32-seq pk1 128 128 192 0.5 0.015625))
+         ((pk3 !f32-vec) (fill-f32-seq pk2 192 192 256 0.125 -0.03125))
+         ((pk4 !f32-vec) (fill-f32-seq pk3 256 256 320 0.75 -0.015625))
+         ((pk5 !f32-vec) (fill-f32-seq pk4 320 320 384 -0.125 0.03125))
+         (pk (fill-f32-seq pk5 384 384 448 2.0 0.125))
+         (fa (fill-f32-seq (f32-vec-make 64 0.0) 0 0 64 -1.5 0.125))
+         (fb (fill-f32-seq (f32-vec-make 64 0.0) 0 0 64 2.5 -0.125))
+         (da (fill-f64-seq (f64-vec-make 64 0.0) 0 64 -1.0 0.125))
+         (db (fill-f64-seq (f64-vec-make 64 0.0) 0 64 3.0 -0.125))
+         ;; All required boundary lengths: 0, 1, 3, 4, 7, 8, 9, 15, 16, 31, 32, 56
+         (b-res (run-all-bounds (list 0 1 3 4 7 8 9 15 16 31 32 56) pk fa fb da db ""))
+         ;; Non-zero base slice [4..28) with base=4 on 2-mask and 4-mask
+         (sl2 (dual-aabb-packed 4 28 pk 0 0 4 -0.5 3.0 -0.5 3.0 -0.5 3.0 0.25 4.0 0.0 2.5 -0.25 3.5))
+         (sl4 (quad-masks-store! 4 28 4 fa fb (i64-vec-make 4 0) 0 0 0 0 0.25 -0.5 1.5 1.0))
+         ;; Positive-length (n=19) non-zero initial masks on 2-mask and 4-mask
+         (nz2 (dual-aabb-packed 0 19 pk 5 11 0 -0.5 3.0 -0.5 3.0 -0.5 3.0 0.25 4.0 0.0 2.5 -0.25 3.5))
+         (nz4 (quad-masks-store! 0 19 0 fa fb (i64-vec-make 4 0) 1 2 4 8 0.25 -0.5 1.5 1.0))
+         ;; High-pressure 10-invariant cap10!, 16-invariant splat16!, and high-use unhoisted splat10hi! kernels
+         (c10 (cap10! 0 32 pk (f32-vec-make 64 0.0) 0.5 0.25 0.75 1.0 1.25 1.5 1.75 2.0 2.25 2.5))
+         (sp16 (splat16! 0 32 pk (f32-vec-make 64 0.0) 0.125 0.25 0.375 0.5 0.625 0.75 0.875 1.0 1.125 1.25 1.375 1.5 1.625 1.75))
+         (sp10 (splat10hi! 0 32 pk (f32-vec-make 64 0.0) 0.125 0.25 0.375 0.5 0.625 0.75 0.875 1.0 1.125 1.25))
+         ;; Same-element read-before-clear + 2-mask RAW hazard checks (n=8 -> 255,255; n=19 -> 524287,524287)
+         ((rc8a !f32-vec) (f32-vec-make 19 1.0))
+         (rc8 (read-clear-dual-mask! 0 8 rc8a 0 0))
+         ((rc19a !f32-vec) (f32-vec-make 19 1.0))
+         (rc19 (read-clear-dual-mask! 0 19 rc19a 0 0))
+         ;; Untyped (tagged fixnum) bitmask accumulator at n=56 (vectorized) and n=57 (scalar fallback)
+         (um56 (untyped-mask-f32 0 56 0 fa 0 0.0))
+         (um56b (untyped-mask-f32 4 60 4 fa 3 0.0))
+         (um57 (untyped-mask-f32 0 57 0 fa 0 0.0))
+         ;; 5-mask (> 4) scalar parity check at n=19
+         (p5 (penta-masks-store! 0 19 0 fa (i64-vec-make 5 0) 0 0 0 0 0))
+         ;; Non-exact f32 scalar fallback: f32(0.1) = 0.10000000149011612 > f64(0.1)!
+         ((ne0 !f32-vec) (f32-vec-make 24 0.1))
+         ((ne1 !f32-vec) (f32-vec-set (f32-vec-set ne0 3 0.5) 11 0.75))
+         (th01 (thresh-mask-f32 0 19 0 ne1 0 0.1))
+         (th05 (thresh-mask-f32 0 19 0 ne1 0 0.5))
+         (lne (lit-nonexact-01 0 19 ne1 0 0))
+         ;; NaN and -0.0 checks
+         (qnan (f32-bits->f64 2143289344))
+         (nz (f32-bits->f64 2147483648))
+         ((nv0 !f32-vec) (fill-f32-seq (f32-vec-make 24 0.0) 0 0 24 -0.5 0.25))
+         ((nv1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set nv0 2 qnan) 5 nz) 13 nz))
+         (mnan-v (thresh-mask-f32 0 19 0 nv1 0 0.0))
+         (mnan-t (thresh-mask-f32 0 19 0 nv1 0 qnan))
+         (nzd (negzero-nan-f32! 0 19 nv1 (f32-vec-make 24 1.0) 0.0))
+         (nz-bits5 (f64->f32-bits (f32-vec-ref nzd 5)))
+         (nz-bits13 (f64->f32-bits (f32-vec-ref nzd 13)))
+         ;; Signed overflow / negative bounds / n=58 (> 56 tagged shift guard) safe fallback
+         (neg-hi (dual-aabb-packed 0 -5 pk 7 3 0 -0.5 3.0 -0.5 3.0 -0.5 3.0 0.25 4.0 0.0 2.5 -0.25 3.5))
+         (gt56 (thresh-mask-f32 0 58 0 fa 0 0.0))
+         (neg-i0-ok (thresh-mask-f32 -1 16 -1 fa 0 0.0))
+         (neg-i0-err (let ((r (xa-try (lambda () (thresh-mask-f32 -100 16 -100 fa 0 0.0)))))
+                       (if (and (vecp r) (eq (vec-ref r 0) 'err)) 1 0)))
+         (huge-hi (let ((r (xa-try (lambda () (thresh-mask-f32 0 1152921504606846970 0 fa 0 0.0)))))
+                    (if (and (vecp r) (eq (vec-ref r 0) 'err)) 1 0))))
+    (cat b-res
+         " | sl2=" (str sl2)
+         " sl4=" (str (i64-vec-ref sl4 0)) "," (str (i64-vec-ref sl4 1)) "," (str (i64-vec-ref sl4 2)) "," (str (i64-vec-ref sl4 3))
+         " nz2=" (str nz2)
+         " nz4=" (str (i64-vec-ref nz4 0)) "," (str (i64-vec-ref nz4 1)) "," (str (i64-vec-ref nz4 2)) "," (str (i64-vec-ref nz4 3))
+         " c10=" (str (hash-f32-bits c10 0 32 0))
+         " sp16=" (str (hash-f32-bits sp16 0 32 0))
+         " sp10=" (str (hash-f32-bits sp10 0 32 0))
+         " rc=" (str (fxand rc8 268435455)) "," (str (fxshr rc8 28)) "," (str (fxand rc19 268435455)) "," (str (fxshr rc19 28))
+         " um=" (str um56) "," (str um56b) "," (str um57)
+         " p5=" (str (i64-vec-ref p5 0)) "," (str (i64-vec-ref p5 1)) "," (str (i64-vec-ref p5 2)) "," (str (i64-vec-ref p5 3)) "," (str (i64-vec-ref p5 4))
+         " ne=" (str th01) "," (str th05) "," (str lne)
+         " nan=" (str mnan-v) "," (str mnan-t) "," (str nz-bits5) "," (str nz-bits13) "," (str (hash-f32-bits nzd 0 19 0))
+         " ovf=" (str neg-hi) "," (str gt56) "," (str neg-i0-ok) "," (str neg-i0-err) "," (str huge-hi))))
