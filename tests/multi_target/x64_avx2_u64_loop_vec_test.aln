@@ -529,6 +529,33 @@
                                                           "IR-unit: exit-live tracks exact 1st backedge in 2-backedge block & fails closed on mismatch"
                                                           (cat (at el-st 1) (at el-st 2)))))))))))))))
 
+;; Tail-recursively verifies Win64 COFF per-function disassembly:
+;;   - tracks owning function (`in-rt`) across local labels (`<.L...>`), counting only generated `<xfn_*>` user entries
+;;     (requiring >= 1 so runtime/label-only disassembly cannot pass vacuously);
+;;   - forbids any 256/512-bit AVX2/AVX-512 loop vectorization opcodes or `%ymm`/`%zmm` inside non-`rt_` functions;
+;;   - forbids Win64 callee-saved `%ymm6..15`/`%zmm6..15` across all functions (including `rt_w1x_fill64`/`rt_w1d_fill64_zmm`,
+;;     which only use volatile `%ymm0`/`%zmm0` + `vzeroupper`).
+(def- win64-coff-fns-ok-p ((fns (list str)) (user-cnt i64) (in-rt bool)) -> bool
+  (if (null fns)
+    (fx> user-cnt 0)
+    (let* ((f (car fns))
+           (nl (string-find f "\n" 0))
+           (hdr (if (fx>= nl 0) (sub f 0 nl) f))
+           (is-fn (s/ends-with hdr ">:"))
+           (is-local (s/contains hdr "<.L"))
+           (is-rt (or (s/contains hdr "<rt_") (s/contains hdr "<_rt_")))
+           (is-user (or (s/contains hdr "<xfn_") (s/contains hdr "<_xfn_")))
+           (eff-rt (if is-local in-rt is-rt))
+           (cs-wide '("%ymm6" "%ymm7" "%ymm8" "%ymm9" "%ymm10" "%ymm11" "%ymm12" "%ymm13" "%ymm14" "%ymm15"
+                      "%zmm6" "%zmm7" "%zmm8" "%zmm9" "%zmm10" "%zmm11" "%zmm12" "%zmm13" "%zmm14" "%zmm15"))
+           (user-bad '("vpmuludq" "vpsrlq" "vpbroadcastq" "vextracti128" "%ymm" "%zmm")))
+      (cond
+        ((not is-fn) (win64-coff-fns-ok-p (cdr fns) user-cnt in-rt))
+        ((not (none-in-str-p f cs-wide)) nil)
+        (eff-rt (win64-coff-fns-ok-p (cdr fns) user-cnt t))
+        ((not (none-in-str-p f user-bad)) nil)
+        (t (win64-coff-fns-ok-p (cdr fns) (if is-user (fx+ user-cnt 1) user-cnt) nil))))))
+
 ;; Checks AArch64 -O2 build, optional qemu-aarch64 parity, Win64 safety, and standalone alien-ir-verify on both targets.
 (def- check-multi-target ((alien str) (comp str) (irv str) (src-p str) (dir str) (want str)) -> i64 (!io !fs-ro !exec)
   (let* ((a64-bin (join-path dir "t_a64"))
@@ -546,11 +573,31 @@
          (od (sh/which "objdump"))
          (fw1 (if (and (fx= fw0 0) (stringp od) (fx> (len od) 0))
                 (let* ((rw (sh/exec-cmd (list od "-d" wobj) ""))
-                       (wasm (if (fx= (at rw 0) 0) (at rw 1) "")))
-                  (ck (and (fx= (at rw 0) 0) (not (s/contains wasm "vpmuludq")) (not (s/contains wasm "vpsrlq"))
-                           (not (s/contains wasm "vpbroadcastq")) (not (s/contains wasm "vextracti128")))
-                      "win64 COFF disassembly confirms zero 256-bit AVX2 loop vectorization (xmm6..15 preserved)"
-                      "unexpected AVX2 loop vectorization found in win64 COFF object"))
+                       (wasm (if (fx= (at rw 0) 0) (at rw 1) ""))
+                       (wfns (split-objdump-fns wasm))
+                       (neg-user-ok
+                         (not (win64-coff-fns-ok-p
+                                (split-objdump-fns "0000000000000000 <xfn_0>:\n  0: vpbroadcastq %rax,%ymm0") 0 nil)))
+                       (neg-cs-ok
+                         (not (win64-coff-fns-ok-p
+                                (split-objdump-fns
+                                  (cat "0000000000000000 <rt_w1d_fill64_zmm>:\n  0: vpbroadcastq %rdx,%zmm6\n"
+                                       "0000000000000010 <xfn_0>:\n  10: ret")) 0 nil)))
+                       (neg-rt-lbl-ok
+                         (not (win64-coff-fns-ok-p
+                                (split-objdump-fns
+                                  (cat "0000000000000000 <rt_w1d_fill64_zmm>:\n  0: vpbroadcastq %rdx,%zmm0\n"
+                                       "0000000000000010 <.Lrt_loop>:\n  10: vmovdqu64 %zmm0,(%rdi)")) 0 nil)))
+                       (pos-rt-lbl-ok
+                         (win64-coff-fns-ok-p
+                           (split-objdump-fns
+                             (cat "0000000000000000 <rt_w1d_fill64_zmm>:\n  0: vpbroadcastq %rdx,%zmm0\n"
+                                  "0000000000000010 <.Lrt_loop>:\n  10: vmovdqu64 %zmm0,(%rdi)\n"
+                                  "0000000000000020 <xfn_1>:\n  20: ret")) 0 nil)))
+                  (ck (and (fx= (at rw 0) 0) neg-user-ok neg-cs-ok neg-rt-lbl-ok pos-rt-lbl-ok
+                           (win64-coff-fns-ok-p wfns 0 nil))
+                      "win64 COFF disassembly confirms zero 256-bit AVX2 loop vectorization in user fns & zero ymm6..15/zmm6..15 clobbers"
+                      "unexpected AVX2 loop vectorization in win64 user fn or callee-saved ymm6..15/zmm6..15 touch"))
                 0))
          (fi0 (if (sh/exec-p irv)
                 (let ((ix (sh/exec-cmd (list irv "--file" src-p) ""))
