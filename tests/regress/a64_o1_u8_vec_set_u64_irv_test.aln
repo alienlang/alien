@@ -1,0 +1,33 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression for AArch64 -O1/-O2 IR verification (`xav-a64-verify-u8-u64-real` in `alien-ir-verify --self-test`)
+;; on `rt_w1d_u64_to_val` -> `rt_fbip_u8_vec_set_u64` (3-arg helper after `rt_w1d_u64_to_val` clobbers `x1..x17`)
+;; and full-width 64-bit little-endian writes.
+
+;; Writes full-width 64-bit words (with bit 63 set, forcing `rt_w1d_u64_to_val` on slow path) into `!u8-vec`.
+(def- write-u64-words! ((v !u8-vec) (off i64) (acc int) (rem i64)) -> !u8-vec
+  (if (fx<= rem 0)
+    v
+    (let* ((w (u64-or (u64-shl (u64 1) 63) (u64-xor acc (u64-shl (u64 rem) 17))))
+           ((v1 !u8-vec) (u8-vec-set-u64 v off w)))
+      (write-u64-words! v1 (fx+ off 8) (u64+ acc (u64 11400714819323198485)) (fx- rem 1)))))
+
+;; Checks low and high bytes of every 8-byte word written by `write-u64-words!`.
+(def- check-u64-words ((v &u8-vec) (off i64) (acc int) (rem i64) (ok bool)) -> bool
+  (if (fx<= rem 0)
+    ok
+    (let* ((w (u64-or (u64-shl (u64 1) 63) (u64-xor acc (u64-shl (u64 rem) 17))))
+           (b0 (u8-vec-ref v off))
+           (b7 (u8-vec-ref v (fx+ off 7))))
+      (check-u64-words v (fx+ off 8) (u64+ acc (u64 11400714819323198485)) (fx- rem 1)
+                       (and ok (u64= (u64 b0) (u64-and w (u64 255)))
+                            (u64= (u64 b7) (u64-and (u64-shr w 56) (u64 255))))))))
+
+;; Exercises both fast-path writable and cold-path shared/boxed `u8-vec-set-u64` calls.
+(def main () -> i64
+  (let* (((v0 !u8-vec) (u8-vec-make 64 0))
+         ((v1 !u8-vec) (write-u64-words! v0 0 (u64 1311768467294899695) 8))
+         (ok1 (check-u64-words v1 0 (u64 1311768467294899695) 8 t))
+         (shared (u8-vec-make 16 0))
+         (v2 (u8-vec-set-u64 shared 0 (u64-or (u64-shl (u64 1) 63) (u64 3735928559))))
+         (ok2 (and (fx= (u8-vec-ref v2 0) 239) (fx= (u8-vec-ref v2 7) 128) (fx= (u8-vec-ref shared 0) 0))))
+    (if (and ok1 ok2) 0 1)))
