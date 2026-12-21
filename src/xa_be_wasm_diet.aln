@@ -2967,5 +2967,31 @@
       (xa-be-wasm-recs-gen-seed (cdr gens) (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st)))))
 
 ;; Count total `i64`/`int` parameters across all `export-c` descriptors in `exps`.
-(def xa-be-wasm-exps-cnt-i64 (exps n)
+(def- xa-be-wasm-exps-cnt-i64 (exps n)
   (if (null exps) n (xa-be-wasm-exps-cnt-i64 (cdr exps) (fx+ n (xa-be-wasm-leaf-cnt-i64 (xa-ffi-exp-params (car exps)) 0)))))
+
+;; True when `blk` is a cold or call-containing diamond arm that should sit in the `else` branch of `inlif2`.
+(def- xa-be-wasm-inlif2-cold-arm-p (blk) -> bool
+  (let ((iv (xa-air-blk-insts blk)))
+    (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (xa-be-x64-scd-has-call-p iv 0 (vec-len iv)))))
+
+;; True when flipping `inv-p` on `c0` in `inlif2` is strictly <= 0 Wasm bytes (0, -1, or -2 bytes).
+(def- xa-be-wasm-inlif2-swap-ok-p (c0 inv-p trees) -> bool
+  (let ((tr (if (and (not (null trees)) (eq (xa-air-v-op-tag c0) 'var)) (get trees (xa-air-v-op-arg1 c0)) nil)))
+    (if (null tr)
+      (not (null inv-p))
+      (let* ((op (str (xa-air-inst-op tr))) (as (xa-air-inst-args tr))
+             (has0 (and (pairp as) (pairp (cdr as))
+                        (or (and (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (= (xa-air-v-op-arg1 (nth 0 as)) 0))
+                            (and (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (= (xa-air-v-op-arg1 (nth 1 as)) 0))))))
+        (and (xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+             (not (and has0 (equal op (if inv-p "l.ne" "l.eq")))))))))
+
+;; True when every instruction in `insts` is already skipped at emission (`kc` or `trees`), so arm has 0 side effects.
+(def- xa-be-wasm-inlif-all-skipped-kt-p (insts i n kc trees)
+  (if (fx>= i n) t
+    (let* ((ins (xa-air-v-inst-at insts i)) (ds (xa-air-inst-dsts ins))
+           (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
+      (if (and (not (null dn))
+               (or (not (null (get kc dn))) (and (not (null trees)) (not (null (get trees dn))))))
+        (xa-be-wasm-inlif-all-skipped-kt-p insts (fx+ i 1) n kc trees) nil))))
