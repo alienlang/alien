@@ -475055,12 +475055,12 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                (t 0))))
       (xa-air-m4b-l-op-mask-insts insts (fx+ i 1) n (fxor m bit)))))
 
-;; Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..2048=opcodes).
+;; Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header/lv-bce-fh, 4..2048=opcodes).
 (def xa-air-m4b-l-scan-mask-loop ((blocks vec) (b i64) (nb i64) (m i64)) -> i64
   (if (or (fx>= b nb) (fx= m 4095)) m
     (let* ((blk (vec-ref blocks b)) (ba (xa-air-blk-attrs blk))
            (m1 (if (or (xa-air-v-has-attr-p ba "cold") (xa-air-v-has-attr-p ba "pwf-cold")) (fxor m 1) m))
-           (m2 (if (xa-air-v-has-attr-p ba "loop-header") (fxor m1 2) m1)) (iv (xa-air-blk-insts blk)))
+           (m2 (if (or (xa-air-v-has-attr-p ba "loop-header") (xa-air-v-has-attr-p ba "lv-bce-fh")) (fxor m1 2) m1)) (iv (xa-air-blk-insts blk)))
       (xa-air-m4b-l-scan-mask-loop blocks (fx+ b 1) nb (xa-air-m4b-l-op-mask-insts iv 0 (vec-len iv) m2)))))
 
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-pre` with optional opt-notes (`on-p`).
@@ -475192,7 +475192,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                         (q17c (if cyc (xa-air-opt-remat-exit-tag-fn (xa-air-hgh-sink-lh-shl-fn (xa-air-opt-licm-hoist-hdr-guard-fn q17b))) q17b))
                         (q17d (if (eq q17c q17b) q17c (xa-air-opt-r1-sink-br-fn q17c)))
                         (q17e (xa-air-opt-r1-sink-cold-fn q17d))
-                        (q18 (if cyc (xa-air-opt-l-sink-single-use-fn q17e) q17e))
+                        (q18 (if (let ((b (xa-air-fn-blocks q17e))) (and (vecp b) (xa-air-r2-has-lh-p b 0 (vec-len b)))) (xa-air-opt-l-sink-single-use-fn q17e) q17e))
                         (q19 (xa-air-opt-l-tailcall-rt-fn (xa-be-wasm-spec-str-fn (if (null (xa-air-wproof-calls-of q18)) q18 (xa-air-wproof-l-check q18)))))
                         (fa19 (xa-air-fn-attrs q19)))
                    (if (or (xa-air-v-has-attr-p fa19 "opt-size") (xa-air-v-has-attr-p fa19 "tgt-wasm"))
