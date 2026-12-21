@@ -632,7 +632,7 @@ static i64 def_files_lclocked(i64 op, u64 *rgen_out) {
     cap_lc_lock();
     i64 r = kcap3_def_files_op((u8 *)&kcs, sizeof kcs, (u8 *)doms, sizeof doms, op);
     if (rgen_out) *rgen_out = __atomic_load_n(&kcs.deferred_files_requeue_gen, __ATOMIC_ACQUIRE);
-    if ((op & 15) == 1 && r >= 0) enqueue_reaper((unsigned)r, *rgen_out);
+    if ((op & 15) == 1 && r >= 0) enqueue_reaper((unsigned)(((u64)op >> 8) & 255u), (u64)r);
     if ((op & 15) == 2 && r >= 0) cap_free_slot_schedlocked((unsigned)r);
     cap_lc_unlock();
     return r;
@@ -642,7 +642,7 @@ static int capstone_try_finish_deferred_files(void) {
     i64 df = def_files_lclocked(0, &rgen);
     if (df >= 0) {
         if (!cap_slot_is_quiescent((unsigned)df, doms[(unsigned)df].cr3, 1)) return 0;
-        return def_files_lclocked(1 | (df << 8), &rgen) >= 0 ? 2 : 0;
+        return def_files_lclocked((i64)(1ull | ((u64)df << 8) | (rgen << 16)), 0) >= 0 ? 2 : 0;
     }
     int ks_did = kkeystore_reap_step();
     if (ks_did == 2) (void)def_files_lclocked(2, 0);
