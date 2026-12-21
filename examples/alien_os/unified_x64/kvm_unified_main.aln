@@ -11,9 +11,18 @@
 (import kvm_unified_tpm_state :as tpmst)
 (import kvm_unified_tpm :as tpm)
 
-(extern-c c-vtpm-take "ku_vtpm_take_req" ((buf c-ptr)) -> i32)
-(extern-c c-vtpm-finish "ku_vtpm_finish_req" ((gen u64) (buf c-ptr) (n u32)) -> void)
-(extern-c c-vm-finish-join "ku_vm_finish_and_join" ((out c-ptr)) -> i32)
+(extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
+(extern-c c-vm-finish-join "ku_vm_finish_and_join" () -> i32)
+(extern-c c-vmm-com1-step "vmm_com1_step"
+  ((cb c-ptr) (cl i64) (d c-ptr) (dl i64) (io c-ptr) (il i64)) -> i64)
+(extern-c c-vmm-vtpm-take "vmm_vtpm_take_state"
+  ((st c-ptr) (sl i64) (rb c-ptr) (rl i64) (dst c-ptr) (dl i64)) -> i64)
+(extern-c c-vmm-vtpm-finish "vmm_vtpm_finish_state"
+  ((st c-ptr) (sl i64) (db c-ptr) (dl i64) (gen i64)) -> i64)
+(extern-c c-vmm2-fill-stats "vmm2_fill_stats"
+  ((ctrl c-ptr) (cl i64) (out c-ptr) (ol i64) (code i64) (gpa i64)) -> i64)
+(extern-c c-vmm-fill-summary "vmm_fill_summary"
+  ((out c-ptr) (ol i64) (gc c-ptr) (gl i64) (nc c-ptr) (nl i64)) -> i64)
 
 ;; Host COM1 serial input buffer and interactive flag prepared before VM launch.
 (struct Com1Host (ok bool) (ptr int) (len i64) (interactive i64))
@@ -217,33 +226,51 @@
                        (make-FloorHost nil nil 0 -1 -1 "" ""))
                 (make-FloorHost t t svn (host/LockRes-lock-fd lk) (host/LockRes-dir-fd lk) fp (cat fp ".tmp"))))))))))
 
-;; Execute one vTPM command and publish its response via ku_vtpm_finish_req, scrubbing the C scratch buffer.
-(def- finish-tpm-cmd ((vh VtpmHost) (dev tpmst/TpmDev) (gen i64) (cmd str) (tbuf int)) -> tpmst/TpmDev !ffi
+;; Execute one vTPM command and publish its response into VmmMem vtpm_bufs@3648 under vtpm mutex 4.
+(def- finish-tpm-cmd ((vh VtpmHost) (dev tpmst/TpmDev) (gen i64) (cmd str) (mem int)) -> tpmst/TpmDev !ffi
   (let* ((r (tpm/tpm-handle-request dev cmd (VtpmHost-path vh) (VtpmHost-tmp-path vh)
                                     (VtpmHost-dir-fd vh) (VtpmHost-inj-dirsync vh)))
          (rsp (tpm/TpmReqRes-rsp r))
          (dev1 (tpm/TpmReqRes-dev r))
-         (rlen (len rsp)))
-    (if (fx> rlen 0) (ffi-write-bytes tbuf rlen rsp) nil)
-    (c-vtpm-finish gen tbuf rlen)
-    (ffi-zeroize! tbuf 3968)
+         (rlen (let ((n (len rsp))) (if (fx> n 3968) 0 n))))
+    (c-sync-op 0 4 0)
+    (let ((act (c-vmm-vtpm-finish (+ mem 2136) 48 (+ mem 3648) 3968 gen)))
+      (if (and (= act 1) (fx> rlen 0)) (ffi-write-bytes (+ mem 3648) rlen rsp) nil)
+      (if (or (= act 1) (= act 2)) (c-sync-op 3 10 0) 0))
+    (c-sync-op 1 4 0)
     dev1))
 
+;; Take one pending vTPM CRB request from VmmMem (vtpm_crb@2136, rbuf@7616) into tbuf under vtpm mutex 4.
+(def- take-tpm-req ((vh VtpmHost) (mem int) (stall-ms i64) (tbuf int)) -> i64 !ffi
+  (if (or (not (VtpmHost-present vh)) (fx= (c-sync-op 2 11 0) 0))
+    0
+    (progn
+      (c-sync-op 0 4 0)
+      (let ((rlen (if (fx= (c-sync-op 2 11 0) 0)
+                    0
+                    (progn
+                      (ffi-write-i32 tbuf 8 stall-ms)
+                      (let ((n (as-fx (c-vmm-vtpm-take (+ mem 2136) 48 (+ mem 7616) 3968 tbuf 4096))))
+                        (c-sync-op 3 11 0)
+                        n)))))
+        (c-sync-op 1 4 0)
+        rlen))))
+
 ;; Service pending or stalled vTPM CRB requests (tbuf[0..16)=meta, tbuf[16..3984)=cmd); returns StepTpmRes.
-(def- step-tpm ((vh VtpmHost) (st LoopSt) (tbuf int)) -> StepTpmRes (!io !ffi)
+(def- step-tpm ((vh VtpmHost) (mem int) (inj-stall i64) (st LoopSt) (tbuf int)) -> StepTpmRes (!io !ffi)
   (let ((dev (LoopSt-tpm-dev st)))
     (cond
       ((null dev) (make-StepTpmRes nil st))
       ((LoopSt-stall-active st)
        (if (>= (sys-time-ns) (LoopSt-stall-dl st))
-         (let ((dev1 (finish-tpm-cmd vh dev (LoopSt-stall-gen st) (LoopSt-stall-cmd st) tbuf)))
+         (let ((dev1 (finish-tpm-cmd vh dev (LoopSt-stall-gen st) (LoopSt-stall-cmd st) mem)))
            (make-StepTpmRes t
              (LoopSt-with-stall-cmd
                (LoopSt-with-stall-active (LoopSt-with-tpm-dev st dev1) nil)
                "")))
          (make-StepTpmRes nil st)))
       (t
-       (let ((rlen (c-vtpm-take tbuf)))
+       (let ((rlen (take-tpm-req vh mem inj-stall tbuf)))
          (if (fx<= rlen 0)
            (make-StepTpmRes nil st)
            (let* ((gen (as-fx (ffi-read-i64 tbuf 0)))
@@ -257,7 +284,7 @@
                      (LoopSt-with-stall-gen (LoopSt-with-stall-active st t) gen)
                      (+ (sys-time-ns) (* stall-ms 1000000)))
                    cmd))
-               (let ((dev1 (finish-tpm-cmd vh dev gen cmd tbuf)))
+               (let ((dev1 (finish-tpm-cmd vh dev gen cmd mem)))
                  (make-StepTpmRes t (LoopSt-with-tpm-dev st dev1)))))))))))
 
 ;; Drain up to rem queued host-end VirtIO-Net frames on hnet-fd so guest traffic cannot starve watchdog or vTPM.
@@ -290,22 +317,41 @@
                      nbuf (fx- rem 1)))))))
 
 ;; Main host event loop servicing vTPM CRB, bounded host VirtIO-Net bursts, and watchdog until guest stops.
-(def- event-loop ((c cli/UniCfg) (vh VtpmHost) (start-ns int) (stop-fd i64) (hnet-fd i64)
+(def- event-loop ((c cli/UniCfg) (vh VtpmHost) (mem int) (start-ns int) (stop-fd i64) (hnet-fd i64)
                   (st LoopSt) (nbuf int) (tbuf int)) -> LoopSt (!io !ffi)
-  (let* ((tr (step-tpm vh st tbuf))
+  (let* ((tr (step-tpm vh mem (cli/UniCfg-inject-tpm-stall-ms c) st tbuf))
          (did-tpm (StepTpmRes-did-work tr))
          (st1 (drain-net c hnet-fd (StepTpmRes-st tr) nbuf 64)))
     (if (host/wait-or-stop start-ns (cli/UniCfg-timeout c) did-tpm stop-fd hnet-fd (VtpmHost-evt-fd vh))
       st1
-      (event-loop c vh start-ns stop-fd hnet-fd st1 nbuf tbuf))))
+      (event-loop c vh mem start-ns stop-fd hnet-fd st1 nbuf tbuf))))
 
-;; Join VM threads, read VmSummary from C, close host fds, print exit telemetry to stderr, and return exit code.
-(def- finish-and-report ((c cli/UniCfg) (vh VtpmHost) (stop-fd i64) (hnet-fd i64) (st LoopSt)) -> i64 (!io !ffi)
-  (let ((sbuf (ffi-alloc-buf 328)))
+;; Flush any remaining buffered COM1 guest output to stdout after all vCPU threads have joined.
+(def- flush-com1-tail ((c cli/UniCfg) (ctrl int)) -> i64 !ffi
+  (if (or (cli/UniCfg-quiet c) (= ctrl 0))
+    0
+    (let ((cio (ffi-alloc-buf 48)))
+      (if (= cio 0)
+        0
+        (progn
+          (ffi-zeroize! cio 48)
+          (ffi-write-i64 cio 0 -2)
+          (c-vmm-com1-step (+ ctrl 1600) 536 (+ ctrl 1600) 1 cio 48)
+          (let ((n (as-fx (ffi-read-i64 cio 40))))
+            (ffi-free-buf cio 48)
+            (if (fx> n 0) (host/host-write-all 1 (+ ctrl 1624) n) 0)))))))
+
+;; Join VM threads, flush COM1 tail, build VmSummary via leaves, free VmmMem, close host fds, and report telemetry.
+(def- finish-and-report ((c cli/UniCfg) (vh VtpmHost) (stop-fd i64) (hnet-fd i64) (mem int) (st LoopSt)) -> i64 (!io !ffi)
+  (let* ((code (c-vm-finish-join))
+         (_ (flush-com1-tail c mem))
+         (sbuf (ffi-alloc-buf 328)))
     (if (= sbuf 0)
-      (let ((code (c-vm-finish-join 0)))
-        (host/host-close stop-fd) (host/host-close hnet-fd) (close-vtpm vh) code)
-      (let* ((code (c-vm-finish-join sbuf))
+      (progn (host/free-buf mem) (host/host-close stop-fd) (host/host-close hnet-fd) (close-vtpm vh) code)
+      (let* ((gpa-in (c-sync-op 2 9 0))
+             (_ (c-vmm2-fill-stats mem 3600 sbuf 328 code gpa-in))
+             (_ (c-vmm-fill-summary sbuf 328 (+ mem 15808) 256320 (+ mem 11584) 4224))
+             (_ (host/free-buf mem))
              (_ (host/host-close stop-fd))
              (_ (host/host-close hnet-fd))
              (_ (close-vtpm vh))
@@ -368,6 +414,7 @@
             (let* ((start-ns (sys-time-ns))
                    (stop-fd (kvm/KvmStartRes-stop-fd kr))
                    (hnet-fd (kvm/KvmStartRes-host-net-fd kr))
+                   (ctrl (kvm/KvmStartRes-ctrl kr))
                    (nbuf (ffi-alloc-buf 2048))
                    (tbuf (ffi-alloc-buf 4096)))
               (if (or (= nbuf 0) (= tbuf 0))
@@ -375,13 +422,14 @@
                   (if (not (= nbuf 0)) (ffi-free-buf nbuf 2048) nil)
                   (if (not (= tbuf 0)) (ffi-free-buf tbuf 4096) nil)
                   (print-err "kvm_unified: out of memory allocating host buffers")
+                  (host/free-buf ctrl)
                   (host/host-close stop-fd) (host/host-close hnet-fd) (close-vtpm vh) 1)
                 (let* ((st0 (make-LoopSt (VtpmHost-dev vh) 0 0 nil 0 0 ""))
-                       (stf (event-loop cfg vh start-ns stop-fd hnet-fd st0 nbuf tbuf)))
+                       (stf (event-loop cfg vh ctrl start-ns stop-fd hnet-fd st0 nbuf tbuf)))
                   (ffi-zeroize! tbuf 4096)
                   (ffi-free-buf nbuf 2048)
                   (ffi-free-buf tbuf 4096)
-                  (finish-and-report cfg vh stop-fd hnet-fd stf))))))))))
+                  (finish-and-report cfg vh stop-fd hnet-fd ctrl stf))))))))))
 
 ;; Entry point for kvm_unified (CPU_SETSIZE=1024 _Static_assert locked in kvm_unified.c).
 (def main () -> i64 (!io !ffi)
