@@ -1,0 +1,621 @@
+;;; tests/browser/test_browser_modcap_data_regress.aln -- Regression guards for the browser 256-module
+;;; cap and slim Wasm32 .data budget: decode-only image imports in browser.decode, consolidated Wave-3
+;;; deflate_enc_ext L1/lazy-2 L6 encoders, and zero-static-.data dispatch in aml_style and aml_ast.
+;;; Compile & run:
+;;;   build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_modcap_data_regress.aln --bin /tmp/tmodcap && /tmp/tmodcap --call main
+
+(import result :as res)
+(import deflate :as z)
+(import deflate_enc :as denc)
+(import deflate_enc_ext :as dext)
+(import deflate_huff :as dh)
+(import browser.limits :as lim)
+(import browser.aml_ast :as ast)
+(import browser.aml_sexp :as sx)
+(import browser.aml_style :as st)
+(import browser.decode :as dec)
+(import browser.paint :as pt)
+
+;; Record a passing check or print the failing check name and poison the running tally.
+(def check ((ok bool) (name str) (passed i64)) -> i64 !io
+  (if ok
+    (fx+ passed 1)
+    (progn
+      (print (cat "[FAIL] " name "\n"))
+      -1000000)))
+
+;; Pack a list of byte integers (0..255) into a binary string.
+(def bytes-of-go ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (bytes-of-go (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Build a binary string from a list of byte values.
+(def bytes-of ((bs (list i64))) -> str
+  (bytes-of-go bs (strbuf-new (len bs))))
+
+;; True when res is an Err whose message contains sub-s.
+(def (err-with? a) ((r (res/Result a str)) (sub-s str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e) (fx>= (string-find e sub-s 0) 0))))
+
+;; --- Group 1 helpers: pure-Alien transitive module import scanner ---
+
+;; Strip any line comment starting at `;` outside string literals on a single line.
+(def strip-line-comment-go ((ln str) (i i64) (n i64) (in-s bool) (esc bool)) -> str
+  (cond
+    ((fx>= i n) ln)
+    (esc (strip-line-comment-go ln (fx+ i 1) n in-s nil))
+    (in-s
+     (let ((b (byte ln i)))
+       (cond
+         ((fx= b 92) (strip-line-comment-go ln (fx+ i 1) n t t))
+         ((fx= b 34) (strip-line-comment-go ln (fx+ i 1) n nil nil))
+         (t (strip-line-comment-go ln (fx+ i 1) n t nil)))))
+    (t
+     (let ((b (byte ln i)))
+       (cond
+         ((fx= b 59) (sub ln 0 i))
+         ((fx= b 34) (strip-line-comment-go ln (fx+ i 1) n t nil))
+         (t (strip-line-comment-go ln (fx+ i 1) n nil nil)))))))
+
+;; Skip ASCII whitespace starting at i in s[0..n).
+(def skip-ws ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte src i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10))
+        (skip-ws src (fx+ i 1) n)
+        i))))
+
+;; Scan until whitespace or `)` / `(` starting at i in s[0..n).
+(def scan-ident-end ((src str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte src i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10) (fx= b 40) (fx= b 41))
+        i
+        (scan-ident-end src (fx+ i 1) n)))))
+
+;; Extract all `(import <mod> ...)` module names from a single comment-stripped line.
+(def line-imports-go ((ln str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (let ((hit (string-find ln "(import " pos)))
+    (if (fx< hit 0)
+      acc
+      (let* ((st0 (skip-ws ln (fx+ hit 8) n))
+             (en0 (scan-ident-end ln st0 n)))
+        (if (fx> en0 st0)
+          (line-imports-go ln en0 n (cons (sub ln st0 en0) acc))
+          (line-imports-go ln (fx+ hit 8) n acc))))))
+
+;; Split source text on ASCII LF (10) into a list of lines.
+(def split-lines-go ((txt str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((p (bytes-find-byte txt i 10)))
+      (if (fx< p 0)
+        (reverse (cons (sub txt i n) acc))
+        (split-lines-go txt (fx+ p 1) n (cons (sub txt i p) acc))))))
+
+;; Split source text into lines.
+(def split-lines ((txt str)) -> (list str)
+  (split-lines-go txt 0 (len txt) nil))
+
+;; Extract all imported module names from source lines.
+(def lines-imports-go ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    acc
+    (let* ((ln (car ls))
+           (clean (strip-line-comment-go ln 0 (len ln) nil nil)))
+      (lines-imports-go (cdr ls) (line-imports-go clean 0 (len clean) acc)))))
+
+;; Replace ASCII '.' (46) with '/' (47) when converting module names to lib/ paths.
+(def dots-to-slashes-go ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (dots-to-slashes-go src (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 46) 47 b))))))
+
+;; Convert dotted module name (e.g. "browser.decode") to a lib/ file path.
+(def mod-to-lib-path ((mname str)) -> str
+  (cat "lib/" (dots-to-slashes-go mname 0 (len mname) (strbuf-new (len mname))) ".aln"))
+
+;; Count lines in source text (newline count, matching wc -l).
+(def count-newlines-go ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((p (bytes-find-byte txt i 10)))
+      (if (fx< p 0) acc (count-newlines-go txt (fx+ p 1) n (fx+ acc 1))))))
+
+;; Enqueue unseen module names onto the DFS worklist.
+(def push-unseen ((imps (list str)) (vis (map str bool)) (stk (list str))) -> (list str)
+  (if (null imps)
+    stk
+    (let ((m (car imps)))
+      (if (has vis m)
+        (push-unseen (cdr imps) vis stk)
+        (push-unseen (cdr imps) vis (cons m stk))))))
+
+;; Compute the transitive lib/ module closure of an entry file via DFS.
+(def resolve-closure-go ((stk (list str)) (vis (map str bool))) -> (map str bool) !fs-ro
+  (if (null stk)
+    vis
+    (let ((m (car stk)) (rest (cdr stk)))
+      (if (has vis m)
+        (resolve-closure-go rest vis)
+        (let ((p (mod-to-lib-path m)))
+          (if (null (sys-stat p))
+            (resolve-closure-go rest vis)
+            (let* ((txt (read-file p))
+                   (imps (lines-imports-go (split-lines txt) nil))
+                   (vis1 (put vis m t)))
+              (resolve-closure-go (push-unseen imps vis1 rest) vis1))))))))
+
+;; Return map of all transitively resolved lib/ module names for entry-path.
+(def resolve-closure ((entry-path str)) -> (map str bool) !fs-ro
+  (let* ((txt (read-file entry-path))
+         (imps (lines-imports-go (split-lines txt) nil)))
+    (resolve-closure-go imps (map))))
+
+;; True when m appears in a list of module names.
+(def str-in? ((xs (list str)) (want str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) want) t)
+    (t (str-in? (cdr xs) want))))
+
+;; Group 1: transitive module-cap headroom, decode-only codec imports, and deflate consolidation.
+(def test-module-cap-and-imports ((p0 i64)) -> i64 (!io !fs-ro)
+  (let* ((reg-cl (resolve-closure "tests/browser/test_browser_regress.aln"))
+         (sec-cl (resolve-closure "tests/browser/test_browser_security.aln"))
+         (fuz-cl (resolve-closure "tests/browser/test_browser_fuzz.aln"))
+         (dec-imps (lines-imports-go (split-lines (read-file "lib/browser/decode.aln")) nil))
+         (denc-imps (lines-imports-go (split-lines (read-file "lib/deflate_enc.aln")) nil))
+         (dext-txt (read-file "lib/deflate_enc_ext.aln"))
+         (dext-loc (count-newlines-go dext-txt 0 (len dext-txt) 0))
+         (p (check (fx<= (map-len reg-cl) 250) "modcap-regress-module-count-le-250" p0))
+         (p (check (fx<= (map-len sec-cl) 252) "modcap-security-module-count-le-252" p))
+         (p (check (fx<= (map-len fuz-cl) 248) "modcap-fuzz-module-count-le-248" p))
+         (p (check (and (str-in? dec-imps "png_decode")
+                        (str-in? dec-imps "gif_decode")
+                        (str-in? dec-imps "webp_lossless_decode")
+                        (str-in? dec-imps "bmp_decode")
+                        (not (str-in? dec-imps "png"))
+                        (not (str-in? dec-imps "gif"))
+                        (not (str-in? dec-imps "webp_lossless"))
+                        (not (str-in? dec-imps "bmp")))
+                   "modcap-decode-imports-decode-only-submodules" p))
+         (p (check (and (not (has reg-cl "gif"))
+                        (not (has reg-cl "gif_encode"))
+                        (not (has reg-cl "gif_quant"))
+                        (not (has reg-cl "webp_lossless"))
+                        (not (has reg-cl "webp_encode"))
+                        (not (has reg-cl "webp_encode_huff"))
+                        (not (has reg-cl "webp_encode_p0"))
+                        (not (has reg-cl "bmp")))
+                   "modcap-regress-excludes-dead-image-encoders" p))
+         (p (check (and (not (has reg-cl "deflate_l1"))
+                        (not (has reg-cl "deflate_dp"))
+                        (not (str-in? denc-imps "deflate_l1"))
+                        (not (str-in? denc-imps "deflate_dp"))
+                        (null (sys-stat "lib/deflate_l1.aln"))
+                        (null (sys-stat "lib/deflate_dp.aln")))
+                   "modcap-deflate-l1-dp-consolidated" p))
+         (p (check (fx<= dext-loc 2000) "modcap-deflate-enc-ext-loc-le-2000" p)))
+    p))
+
+;; True when decode-image-bytes returns a 1x1 red RGBA bitmap (255, 0, 0, 255).
+(def red-1x1-ok? ((r (res/Result pt/BitmapAsset str))) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok bm)
+     (let ((px (pt/bitmapasset-rgba bm)))
+       (and (fx= (pt/bitmapasset-w bm) 1)
+            (fx= (pt/bitmapasset-h bm) 1)
+            (fx= (u8-vec-len px) 4)
+            (fx= (at px 0) 255)
+            (fx= (at px 1) 0)
+            (fx= (at px 2) 0)
+            (fx= (at px 3) 255))))))
+
+;; Group 2: live browser.decode/decode-image-bytes parity across all 4 switched codec imports.
+(def test-decode-codecs ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (png-1x1 (bytes-of (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82
+                                  0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196 137 0 0 0 13
+                                  73 68 65 84 120 156 99 248 207 192 240 31 0 5 0 1
+                                  255 137 153 61 29 0 0 0 0 73 69 78 68 174 66 96 130)))
+         (gif-1x1 (bytes-of (list 71 73 70 56 57 97 1 0 1 0 128 0 0 255 0 0 0 0 0
+                                  44 0 0 0 0 1 0 1 0 0 2 2 68 1 0 59)))
+         (bmp-1x1 (bytes-of (list 66 77 58 0 0 0 0 0 0 0 54 0 0 0 40 0 0 0 1 0 0 0
+                                  1 0 0 0 1 0 24 0 0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0
+                                  0 0 0 0 0 0 0 0 0 0 255 0)))
+         (webp-1x1 (bytes-of (list 82 73 70 70 28 0 0 0 87 69 66 80 86 80 56 76
+                                   15 0 0 0 47 0 0 0 0 7 16 253 143 254 7 34 162 255 1 0)))
+         (p (check (red-1x1-ok? (dec/decode-image-bytes png-1x1 1 "t" 1 0 lims)) "decode-png-1x1" p0))
+         (p (check (red-1x1-ok? (dec/decode-image-bytes gif-1x1 2 "t" 1 0 lims)) "decode-gif-1x1" p))
+         (p (check (red-1x1-ok? (dec/decode-image-bytes bmp-1x1 3 "t" 1 0 lims)) "decode-bmp-1x1" p))
+         (p (check (red-1x1-ok? (dec/decode-image-bytes webp-1x1 4 "t" 1 0 lims)) "decode-webp-1x1" p))
+         (p (check (err-with? (dec/decode-image-bytes (cat (sub png-1x1 0 8) "bad") 5 "t" 1 0 lims) "ERR_DECODE_PNG:")
+                   "decode-png-corrupt" p))
+         (p (check (err-with? (dec/decode-image-bytes "GIF89a!!!" 6 "t" 1 0 lims) "ERR_DECODE_GIF:")
+                   "decode-gif-corrupt" p))
+         (p (check (err-with? (dec/decode-image-bytes "BM!!!" 7 "t" 1 0 lims) "ERR_DECODE_BMP:")
+                   "decode-bmp-corrupt" p))
+         (p (check (err-with? (dec/decode-image-bytes "RIFFxxxxWEBPVP8Lbad" 8 "t" 1 0 lims) "ERR_DECODE_WEBP:")
+                   "decode-webp-corrupt" p)))
+    p))
+
+;; Verify node-kind-from-name roundtrips every canonical kind ID 0..50.
+(def check-all-kinds-go ((k i64)) -> bool
+  (if (fx>= k 51)
+    t
+    (let ((nm (ast/node-kind-name k)))
+      (and (fx> (len nm) 0)
+           (fx= (ast/node-kind-from-name nm) k)
+           (check-all-kinds-go (fx+ k 1))))))
+
+;; Group 3: aml_ast node-kind-from-name parity after folding p/box/h3/span into tbl-u8.
+(def test-aml-ast-kinds ((p0 i64)) -> i64 !io
+  (let* ((p (check (and (fx= (ast/node-kind-from-name "p") 13)
+                        (fx= (ast/node-kind-from-name "box") 40)
+                        (fx= (ast/node-kind-from-name "h3") 9)
+                        (fx= (ast/node-kind-from-name "span") 14)
+                        (check-all-kinds-go 0))
+                   "slim-data-aml-ast-all-51-kinds" p0))
+         (p (check (and (fx= (ast/node-kind-from-name "") -1)
+                        (fx= (ast/node-kind-from-name ";p") -1)
+                        (fx= (ast/node-kind-from-name "p=13") -1)
+                        (fx= (ast/node-kind-from-name "P") -1)
+                        (fx= (ast/node-kind-from-name "box2") -1)
+                        (fx= (ast/node-kind-from-name "unknown") -1))
+                   "slim-data-aml-ast-rejects-invalid-kinds" p)))
+    p))
+
+;; Unwrap an Ok(i64) result or return a sentinel (-999999).
+(def ok-i64 ((r (res/Result i64 str))) -> i64
+  (match r ((res/Ok v) v) ((res/Err _) -999999)))
+
+;; Apply one key/value style property onto st or return nil on error.
+(def apply-kv-opt ((st0 ast/ComputedStyle) (k str) (v sx/SxVal) (env st/StyleEnv)) -> (? ast/ComputedStyle)
+  (match (st/apply-style-kv-pair st0 k v env) ((res/Ok s1) s1) ((res/Err _) nil)))
+
+;; Group 4a: aml_style unit/quota byte-suffix boundary checks.
+(def test-aml-style-units ((p0 i64)) -> i64 !io
+  (let* ((p (check (and (fx= (ok-i64 (st/parse-px-q4 (sx/SxAtom "auto"))) -1)
+                        (fx= (ok-i64 (st/parse-px-q4 (sx/SxAtom "12px"))) 192)
+                        (fx= (ok-i64 (st/parse-px-q4 (sx/SxAtom "-4px"))) -64)
+                        (fx= (ok-i64 (st/parse-px-q4 (sx/SxAtom "2rem"))) 512)
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "px")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "1qx")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "1py")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "rem")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "1sem")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "1rfm")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "1ren")) "ERR_STYLE:")
+                        (err-with? (st/parse-px-q4 (sx/SxAtom "5em")) "ERR_STYLE:"))
+                   "slim-data-aml-style-parse-px-q4" p0))
+         (p (check (and (fx= (ok-i64 (st/parse-byte-quota (sx/SxAtom "4KiB"))) 4096)
+                        (fx= (ok-i64 (st/parse-byte-quota (sx/SxAtom "2MiB"))) 2097152)
+                        (fx= (ok-i64 (st/parse-byte-quota (sx/SxAtom "512B"))) 512)
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "KiB")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1LiB")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1KjB")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1KiC")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "MiB")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1NiB")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1MjB")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1MiC")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "B")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "1C")) "ERR_LIMIT:")
+                        (err-with? (st/parse-byte-quota (sx/SxAtom "3GiB")) "ERR_LIMIT:"))
+                   "slim-data-aml-style-parse-byte-quota" p)))
+    p))
+
+;; Group 4b: aml_style unified tbl-u8 px-slot checks (all 10 dimension/spacing keys + clamps).
+(def test-aml-style-px-slots ((p0 i64)) -> i64 !io
+  (let* ((env0 (st/empty-style-env))
+         (st0 (ast/default-computed-style))
+         (sw (apply-kv-opt st0 "w" (sx/SxAtom "10px") env0))
+         (sh (apply-kv-opt st0 "h" (sx/SxAtom "20px") env0))
+         (smin (apply-kv-opt st0 "min-w" (sx/SxAtom "5px") env0))
+         (smax (apply-kv-opt st0 "max-w" (sx/SxAtom "50px") env0))
+         (spad (apply-kv-opt st0 "pad" (sx/SxAtom "-2px") env0))
+         (smar (apply-kv-opt st0 "margin" (sx/SxAtom "-3px") env0))
+         (smx (apply-kv-opt st0 "margin-x" (sx/SxAtom "4px") env0))
+         (sgap (apply-kv-opt st0 "gap" (sx/SxAtom "-1px") env0))
+         (srad (apply-kv-opt st0 "radius" (sx/SxAtom "6px") env0))
+         (sfs (apply-kv-opt st0 "font-size" (sx/SxAtom "14px") env0))
+         (p (check (and (not (null sw)) (fx= (ast/computedstyle-w-q4 sw) 160)
+                        (not (null sh)) (fx= (ast/computedstyle-h-q4 sh) 320)
+                        (not (null smin)) (fx= (ast/computedstyle-min-w-q4 smin) 80)
+                        (not (null smax)) (fx= (ast/computedstyle-max-w-q4 smax) 800)
+                        (not (null spad)) (fx= (ast/computedstyle-pad-t-q4 spad) 0)
+                        (not (null smar)) (fx= (ast/computedstyle-margin-t-q4 smar) -48)
+                        (not (null smx)) (fx= (ast/computedstyle-margin-l-q4 smx) 64)
+                        (fx= (ast/computedstyle-margin-r-q4 smx) 64)
+                        (fx= (ast/computedstyle-margin-t-q4 smx) 0)
+                        (fx= (ast/computedstyle-margin-b-q4 smx) 0)
+                        (not (null sgap)) (fx= (ast/computedstyle-gap-q4 sgap) 0)
+                        (not (null srad)) (fx= (ast/computedstyle-radius-q4 srad) 96)
+                        (not (null sfs)) (fx= (ast/computedstyle-font-size-q4 sfs) 224))
+                   "slim-data-aml-style-px-slots" p0)))
+    p))
+
+;; Group 4c: aml_style non-px slot dispatch, boolean bit set/clear, cols, and theme/border forms.
+(def test-aml-style-slots-and-theme ((p0 i64)) -> i64 !io
+  (let* ((env0 (st/empty-style-env))
+         (st0 (ast/default-computed-style))
+         (lims (lim/browser-default-limits))
+         (s-bg (apply-kv-opt st0 "bg" (sx/SxAtom "#112233") env0))
+         (s-fg (apply-kv-opt st0 "fg" (sx/SxAtom "#445566") env0))
+         (s-ma1 (apply-kv-opt st0 "margin-auto" (sx/SxAtom "true") env0))
+         (s-ma0 (apply-kv-opt (if (null s-ma1) st0 s-ma1) "margin-auto" (sx/SxAtom "false") env0))
+         (s-op (apply-kv-opt st0 "opacity" (sx/SxInt 128) env0))
+         (s-al (apply-kv-opt st0 "align" (sx/SxAtom "center") env0))
+         (s-ju (apply-kv-opt st0 "justify" (sx/SxAtom "between") env0))
+         (s-ta (apply-kv-opt st0 "text-align" (sx/SxAtom "right") env0))
+         (s-bo (apply-kv-opt st0 "bold" (sx/SxAtom "true") env0))
+         (s-bo0 (apply-kv-opt (if (null s-bo) st0 s-bo) "bold" (sx/SxAtom "false") env0))
+         (s-it (apply-kv-opt st0 "italic" (sx/SxAtom "true") env0))
+         (s-cl (apply-kv-opt st0 "clip" (sx/SxAtom "true") env0))
+         (s-ci (apply-kv-opt st0 "cols" (sx/SxInt 4) env0))
+         (s-af (apply-kv-opt st0 "cols" (sx/SxList (list (sx/SxAtom "auto-fit") (sx/SxAtom "200px"))) env0))
+         (s-rp (apply-kv-opt st0 "cols" (sx/SxList (list (sx/SxAtom "repeat") (sx/SxInt 3) (sx/SxAtom "1fr"))) env0))
+         (p (check (and (not (null s-bg)) (fx= (ast/computedstyle-bg-rgba s-bg) 287454207)
+                        (not (null s-fg)) (fx= (ast/computedstyle-fg-rgba s-fg) 1146447615)
+                        (not (null s-ma1)) (fx= (ast/computedstyle-margin-l-q4 s-ma1) -1)
+                        (fx= (ast/computedstyle-margin-r-q4 s-ma1) -1)
+                        (not (null s-ma0)) (fx= (ast/computedstyle-margin-l-q4 s-ma0) 0)
+                        (not (null s-op)) (fx= (ast/computedstyle-opacity-q8 s-op) 128)
+                        (not (null s-al)) (fx= (fxand (ast/computedstyle-align-justify s-al) 15) 1)
+                        (not (null s-ju)) (fx= (fxshr (ast/computedstyle-align-justify s-ju) 4) 3)
+                        (not (null s-ta)) (fx= (fxand (ast/computedstyle-text-weight-flags s-ta) 3) 2)
+                        (not (null s-bo)) (fx= (ast/computedstyle-text-weight-flags s-bo) 4)
+                        (not (null s-bo0)) (fx= (ast/computedstyle-text-weight-flags s-bo0) 0)
+                        (not (null s-it)) (fx= (ast/computedstyle-text-weight-flags s-it) 8)
+                        (not (null s-cl)) (fx= (ast/computedstyle-text-weight-flags s-cl) 16)
+                        (not (null s-ci)) (fx= (ast/computedstyle-grid-cols s-ci) 4)
+                        (not (null s-af)) (fx= (ast/computedstyle-grid-cols s-af) 0)
+                        (fx= (ast/computedstyle-min-w-q4 s-af) 3200)
+                        (not (null s-rp)) (fx= (ast/computedstyle-grid-cols s-rp) 3))
+                   "slim-data-aml-style-kv-pairs" p0))
+         (p (check (and (err-with? (st/apply-style-kv-pair st0 "opacity" (sx/SxAtom "bad") env0) "ERR_STYLE:")
+                        (err-with? (st/apply-style-kv-pair st0 "align" (sx/SxAtom "between") env0) "ERR_STYLE:")
+                        (err-with? (st/apply-style-kv-pair st0 "justify" (sx/SxAtom "stretch") env0) "ERR_STYLE:")
+                        (err-with? (st/apply-style-kv-pair st0 "text-align" (sx/SxAtom "start") env0) "ERR_STYLE:")
+                        (err-with? (st/apply-style-kv-pair st0 "cols"
+                                     (sx/SxList (list (sx/SxAtom "bad") (sx/SxAtom "200px"))) env0) "ERR_STYLE:")
+                        (err-with? (st/apply-style-kv-pair st0 "cols"
+                                     (sx/SxList (list (sx/SxAtom "repeat") (sx/SxAtom "x") (sx/SxAtom "1fr"))) env0)
+                                   "ERR_STYLE:")
+                        (err-with? (st/apply-style-kv-pair st0 ";w" (sx/SxAtom "1px") env0) "ERR_UNKNOWN_KEY:")
+                        (err-with? (st/apply-style-kv-pair st0 "bg=40" (sx/SxAtom "#000") env0) "ERR_UNKNOWN_KEY:"))
+                   "slim-data-aml-style-error-guards" p))
+         (theme-items
+           (list (sx/SxList (list (sx/SxAtom "token") (sx/SxAtom "primary") (sx/SxAtom "#112233")))
+                 (sx/SxList (list (sx/SxAtom "style") (sx/SxAtom "base")
+                                  (sx/SxList (list (sx/SxAtom "bg") (sx/SxAtom "@primary")))
+                                  (sx/SxList (list (sx/SxAtom "border") (sx/SxAtom "2px") (sx/SxAtom "#abcdef")))))
+                 (sx/SxList (list (sx/SxAtom "style") (sx/SxAtom "child")
+                                  (sx/SxList (list (sx/SxAtom ":extends") (sx/SxAtom "base")))
+                                  (sx/SxList (list (sx/SxAtom "fg") (sx/SxAtom "#ffffff")))))))
+         (p (check (match (st/parse-theme-form theme-items lims)
+                     ((res/Err _) nil)
+                     ((res/Ok env1)
+                      (let* ((ms (st/styleenv-styles env1))
+                             (ch (get-or ms "child" st0)))
+                        (and (has ms "base") (has ms "child")
+                             (fx= (ast/computedstyle-bg-rgba ch) 287454207)
+                             (fx= (ast/computedstyle-border-w-q4 ch) 32)
+                             (fx= (ast/computedstyle-border-rgba ch) 2882400255)
+                             (fx= (ast/computedstyle-fg-rgba ch) 4294967295)))))
+                   "slim-data-aml-style-theme-token-border-extends" p)))
+    p))
+
+;; Build a deterministic compressible payload of length n via repeating structured records.
+(def make-comp-payload-go ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (sub (strbuf-to-str sb) 0 n)
+    (make-comp-payload-go (fx+ i 32) n (strbuf-push-str! sb "alien-browser-deflate-row-012345"))))
+
+;; Build a deterministic sparse LCG payload (l1-repeat-hits < 8) with an out-of-window repeated block.
+(def make-incomp-payload-go ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (sub (strbuf-to-str sb) 0 n))
+    ((and (fx>= i 2048) (fx< i 6144))
+     (make-incomp-payload-go (fx+ i 32) n st (strbuf-push-str! sb "OUT_OF_WINDOW_REPEAT_BLOCK_01234")))
+    (t
+     (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+       (make-incomp-payload-go (fx+ i 1) n nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255)))))))
+
+;; Build a deterministic medium-repeat payload of length n (96 <= repeat-hits < 1536) for enc-dp-l6.
+(def make-med-payload-go ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (sub (strbuf-to-str sb) 0 n))
+    ((fx= (fxand i 63) 0)
+     (make-med-payload-go (fx+ i 16) n st (strbuf-push-str! sb "MATCH_BLOCK_0123")))
+    (t
+     (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+       (make-med-payload-go (fx+ i 1) n nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255)))))))
+
+;; Build a Wave-3 mixed-match-length L1 payload (6B, 11B, 19B, 27B, 40B) separated by LCG bytes.
+(def make-w3-payload-go ((i i64) (n i64) (st i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (sub (strbuf-to-str sb) 0 n)
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (b (fxand (fxshr nx 16) 255))
+           (m (fxmod k 5))
+           (seg (cond
+                  ((fx= m 0) "abcdef")
+                  ((fx= m 1) "0123456789A")
+                  ((fx= m 2) "ghijklmnopqrstuvwxy")
+                  ((fx= m 3) "BCDEFGHIJKLMNOPQRSTUVWXYZ01")
+                  (t "LONG_WAVE3_MATCH_BLOCK_0123456789abcdefg")))
+           ((sb1 !strbuf) (strbuf-push-str! sb seg))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 b)))
+      (make-w3-payload-go (fx+ i (fx+ (len seg) 1)) n nx (fx+ k 1) sb2))))
+
+;; Build a medium-repeat payload exercising 3B, 4B, 5B, and 12B matches in lazy-2 L6.
+(def make-l6-var-go ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (sub (strbuf-to-str sb) 0 n))
+    ((fx= (fxand i 127) 0) (make-l6-var-go (fx+ i 12) n st (strbuf-push-str! sb "ABC123DEF456")))
+    ((fx= (fxand i 127) 32) (make-l6-var-go (fx+ i 5) n st (strbuf-push-str! sb "WXYZ9")))
+    ((fx= (fxand i 127) 64) (make-l6-var-go (fx+ i 4) n st (strbuf-push-str! sb "QWER")))
+    ((fx= (fxand i 127) 96) (make-l6-var-go (fx+ i 3) n st (strbuf-push-str! sb "JKL")))
+    (t (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+         (make-l6-var-go (fx+ i 1) n nx (strbuf-push-byte! sb (fxand (fxshr nx 16) 255)))))))
+
+;; Build a 48K medium-repeat 32-char alphabet payload with dense 3B/4B/5B hash pressure for lazy-2 L6.
+(def make-l6-hash-go ((i i64) (n i64) (st i64) (k i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (sub (strbuf-to-str sb) 0 n))
+    ((fx= (fxand i 63) 0)
+     (let* ((id (fxand k 3))
+            ((s1 !strbuf) (strbuf-push-str! sb "M5H_"))
+            ((s2 !strbuf) (strbuf-push-byte! s1 (fx+ 65 id)))
+            ((s3 !strbuf) (strbuf-push-byte! s2 (fx+ 97 (fxand (fx* id 3) 15))))
+            ((s4 !strbuf) (strbuf-push-byte! s3 (fx+ 48 (fxand id 7))))
+            ((s5 !strbuf) (strbuf-push-byte! s4 (fx+ 65 (fxand (fx+ id 5) 15)))))
+       (make-l6-hash-go (fx+ i 8) n st (fx+ k 1) s5)))
+    (t (let ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+         (make-l6-hash-go (fx+ i 1) n nx k (strbuf-push-byte! sb (fx+ 33 (fxand (fxshr nx 16) 31))))))))
+
+;; Verify raw DEFLATE stream decompresses bit-exact to expected.
+(def inflate-eq? ((comp str) (expected str)) -> bool
+  (match (z/deflate-decompress comp)
+    ((res/Err _) nil)
+    ((res/Ok out) (equal out expected))))
+
+;; Verify zlib stream produced by zlib-compress-into! (including Adler-32 trailer) roundtrips bit-exact.
+(def zlib-into-eq? ((src str) (lv i64)) -> bool
+  (let* (((o !u8-vec) (z/zlib-compress-into! src lv (u8-vec-make 1024 0)))
+         (wr (dh/u8-written o))
+         (zstr (dh/tvec->str o wr)))
+    (match (z/zlib-decompress zstr)
+      ((res/Err _) nil)
+      ((res/Ok out) (equal out src)))))
+
+;; Freeze framed-into! output into a string for direct routing comparisons.
+(def framed-into-str ((src str) (lv i64)) -> str
+  (let* (((o !u8-vec) (denc/deflate-compress-framed-into! src lv "" "" (u8-vec-make 1024 0)))
+         (wr (dh/u8-written o)))
+    (dh/tvec->str o wr)))
+
+;; Freeze direct dext/enc-l1-run-u8! output into a string for routing parity checks.
+(def direct-l1-u8-str ((src str)) -> str
+  (let* (((o !u8-vec) (dext/enc-l1-run-u8! src (u8-vec-make 1024 0) 0 0 0 t ""))
+         (wr (dh/u8-written o)))
+    (dh/tvec->str o wr)))
+
+;; Freeze direct dext/enc-dp-l6-u8! output into a string for routing parity checks.
+(def direct-dp-u8-str ((src str)) -> str
+  (let* (((o !u8-vec) (dext/enc-dp-l6-u8! src (u8-vec-make 1024 0) 0 0 0 t ""))
+         (wr (dh/u8-written o)))
+    (dh/tvec->str o wr)))
+
+;; Group 5a: consolidated deflate_enc routing equality vs dext/enc-{l1,dp} + batch + zlib-into! trailers.
+(def test-deflate-routing-and-trailers ((p0 i64)) -> i64 !io
+  (let* ((comp-70k (make-comp-payload-go 0 70000 (strbuf-new 70032)))
+         (incomp-70k (make-incomp-payload-go 0 70000 1337 (strbuf-new 70000)))
+         (med-40k (make-med-payload-go 0 40000 4242 (strbuf-new 40064)))
+         (mhits (dext/repeat-hits med-40k (len med-40k)))
+         (l1-c (denc/deflate-compress-level comp-70k 1))
+         (l1-r (denc/deflate-compress-level incomp-70k 1))
+         (dp-m (denc/deflate-compress-level med-40k 6))
+         (l1-u8 (framed-into-str comp-70k 1))
+         (l1-ru8 (framed-into-str incomp-70k 1))
+         (dp-u8 (framed-into-str med-40k 6))
+         (p (check (and (fx>= mhits 96) (fx< mhits 1536)) "deflate-med-repeat-hits-band" p0))
+         (p (check (and (equal l1-c (dext/enc-l1-run-str comp-70k "" ""))
+                        (equal l1-r (dext/enc-l1-run-str incomp-70k "" ""))
+                        (fx= (len l1-c) 463) (fx= (len l1-r) 70010)
+                        (inflate-eq? l1-c comp-70k) (inflate-eq? l1-r incomp-70k))
+                   "deflate-l1-str-routing-exact" p))
+         (p (check (and (equal dp-m (dext/enc-dp-l6-str med-40k "" ""))
+                        (inflate-eq? dp-m med-40k))
+                   "deflate-dp-l6-str-routing-exact" p))
+         (p (check (and (equal l1-u8 (direct-l1-u8-str comp-70k))
+                        (equal l1-ru8 (direct-l1-u8-str incomp-70k))
+                        (fx= (len l1-u8) 463) (fx= (len l1-ru8) 70010)
+                        (inflate-eq? l1-u8 comp-70k) (inflate-eq? l1-ru8 incomp-70k))
+                   "deflate-l1-u8-routing-exact" p))
+         (p (check (and (equal dp-u8 (direct-dp-u8-str med-40k))
+                        (inflate-eq? dp-u8 med-40k))
+                   "deflate-dp-l6-u8-routing-exact" p))
+         (p (check (match (denc/deflate-compress-batch (list comp-70k incomp-70k) 1 200000)
+                     ((res/Err _) nil)
+                     ((res/Ok xs) (and (fx= (len xs) 2)
+                                       (equal (car xs) l1-u8)
+                                       (equal (car (cdr xs)) l1-ru8))))
+                   "deflate-l1-batch-routing-exact" p))
+         (p (check (match (denc/deflate-compress-batch (list med-40k) 6 100000)
+                     ((res/Err _) nil)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (car xs) dp-u8))))
+                   "deflate-dp-l6-batch-routing-exact" p))
+         (p (check (and (zlib-into-eq? comp-70k 1)
+                        (zlib-into-eq? incomp-70k 1)
+                        (zlib-into-eq? med-40k 6))
+                   "deflate-zlib-compress-into-adler32-trailers" p)))
+    p))
+
+;; Group 5b: Wave-3 L1 golden lengths, L6 33,013-byte pending-match tail guard, and hash/LUT pins.
+(def test-deflate-wave3-and-tail-pins ((p0 i64)) -> i64 !io
+  (let* ((comp-65k (make-comp-payload-go 0 65536 (strbuf-new 65568)))
+         (comp-70k (make-comp-payload-go 0 70000 (strbuf-new 70032)))
+         (w3-68k (make-w3-payload-go 0 68000 777 0 (strbuf-new 68100)))
+         (med-40k (make-med-payload-go 0 40000 4242 (strbuf-new 40064)))
+         (med-33k (make-med-payload-go 0 33013 4242 (strbuf-new 33088)))
+         (var-36k (make-l6-var-go 0 36000 9001 (strbuf-new 36100)))
+         (lh-48k (make-l6-hash-go 0 48000 31415 0 (strbuf-new 48100)))
+         (c65-l1 (denc/deflate-compress-level comp-65k 1))
+         (c70-l1 (denc/deflate-compress-level comp-70k 1))
+         (w3-l1 (denc/deflate-compress-level w3-68k 1))
+         (m40-l6 (denc/deflate-compress-level med-40k 6))
+         (m33-l6 (denc/deflate-compress-level med-33k 6))
+         (v36-l6 (denc/deflate-compress-level var-36k 6))
+         (lh-l6 (denc/deflate-compress-level lh-48k 6))
+         (p (check (and (fx= (len c65-l1) 435) (inflate-eq? c65-l1 comp-65k)
+                        (fx= (len c70-l1) 463) (inflate-eq? c70-l1 comp-70k))
+                   "deflate-wave3-l1-comp-golden" p0))
+         (p (check (and (fx= (len w3-l1) 8237) (inflate-eq? w3-l1 w3-68k))
+                   "deflate-wave3-l1-inline-med-match-golden" p))
+         (p (check (and (fx= (len m33-l6) 25849) (inflate-eq? m33-l6 med-33k))
+                   "deflate-dp-l6-33013-tail-pending-match" p))
+         (p (check (and (fx= (len m40-l6) 31309) (inflate-eq? m40-l6 med-40k)
+                        (fx= (len v36-l6) 31578) (inflate-eq? v36-l6 var-36k)
+                        (fx= (len lh-l6) 29072) (fx= (z/crc32 lh-l6) 2007987775)
+                        (inflate-eq? lh-l6 lh-48k))
+                   "deflate-dp-l6-hash-heuristic-golden" p)))
+    p))
+
+;; Group 6: static guard preventing .data-materializing local se? wrappers from returning to aml_style or aml_ast.
+(def test-slim-data-static-guards ((p0 i64)) -> i64 (!io !fs-ro)
+  (let* ((as-txt (read-file "lib/browser/aml_style.aln"))
+         (aa-txt (read-file "lib/browser/aml_ast.aln"))
+         (p (check (and (fx< (string-find as-txt "(def- se?" 0) 0)
+                        (fx< (string-find as-txt "(se? " 0) 0))
+                   "slim-data-aml-style-no-local-se" p0))
+         (p (check (and (fx< (string-find aa-txt "(def- se?" 0) 0)
+                        (fx< (string-find aa-txt "(se? " 0) 0))
+                   "slim-data-aml-ast-no-local-se" p)))
+    p))
+
+;; Run all regression groups and exit 0 on full pass.
+(def main () -> i64 (!io !fs-ro)
+  (let* ((p1 (test-module-cap-and-imports 0))
+         (p2 (test-decode-codecs p1))
+         (p3 (test-aml-ast-kinds p2))
+         (p4 (test-aml-style-units p3))
+         (p5 (test-aml-style-px-slots p4))
+         (p6 (test-aml-style-slots-and-theme p5))
+         (p7 (test-deflate-routing-and-trailers p6))
+         (p8 (test-deflate-wave3-and-tail-pins p7))
+         (p9 (test-slim-data-static-guards p8)))
+    (if (fx< p9 0)
+      (error "FAIL: test_browser_modcap_data_regress failed")
+      (progn
+        (print (cat "[PASS] test_browser_modcap_data_regress: " (str p9) "/" (str p9) " regression checks PASSED\n"))
+        0))))
