@@ -1412,6 +1412,7 @@ ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
+	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ "$(MLM_FS_TARGET)" = unsupported ]; then echo "ERROR: ml-mobile-runtime unsupported host arch: $(HOST_ARCH)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
@@ -1425,10 +1426,17 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/metal_native.aln \
 		--quoted-def xa-mlm-metal-meta-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
 		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/metal_meta_native.o
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_metal_native.aln \
+		--quoted-def xa-mlm-metal-e3-meta-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
+		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/metal_e3_native.o
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile_host_native.aln \
+		--quoted-def xa-mlm-host-e3-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
+		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/host_e3_native.o
 	rm -f $@
 	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) \
 		$(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o \
-		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o
+		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
+		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast

@@ -1339,9 +1339,14 @@
                       "ext/db_mobile/web/admp_codec.mjs"))))))
     (+ nat-rc node-rc)))
 
-(def- build-mlm-fs-leaf ((lbl str) (src str) (qdef str) (out str) (minos (list str))) -> i64 (!io !exec !fs-ro)
-  (run lbl (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                         "--src" src "--quoted-def" qdef "--visibility" "hidden" "--out" out) minos)))
+(def- build-mlm-fs-leaves ((specs (list (list str))) (minos (list str))) -> i64 (!io !exec !fs-ro)
+  (if (null specs) 0
+    (let* ((s (car specs))
+           (rc (run (cat "Build ml_mobile " (nth 0 s))
+                 (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" (nth 1 s) "--quoted-def" (nth 2 s) "--visibility" "hidden" "--out" (nth 3 s))
+                         minos))))
+      (if (= rc 0) (build-mlm-fs-leaves (cdr specs) minos) rc))))
 
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((ampk (cat dir "/studio_tagger.ampk"))
@@ -1378,9 +1383,9 @@
       (progn (print "[SKIP] AlienPic Studio ml_mobile+audio_rt E2E host: clang/cc not found") a-ok)
       (let* ((bc (cat dir "/studio_app.ambc"))
              (bin (cat dir "/studio-ml-host"))
-             (op-f (cat dir "/mlm_open_native_fits.o"))
-             (op-p (cat dir "/mlm_open_native_proc.o"))
-             (op-m (cat dir "/mlm_metal_meta_native.o"))
+             (op-f (cat dir "/mlm_open_native_fits.o")) (op-p (cat dir "/mlm_open_native_proc.o"))
+             (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
+             (op-h3 (cat dir "/mlm_host_e3_native.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/emit_bytecode.aln"
@@ -1397,14 +1402,13 @@
                                         "14.0"))))))
                    (list "--platform" "macos" "--minos" v))
                  nil))
-             (op-c1 (build-mlm-fs-leaf "Build freestanding Typed Alien-S ml_mobile open_native_fits.o"
-                      "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" op-f darwin-minos))
-             (op-c2 (if (= op-c1 0)
-                      (build-mlm-fs-leaf "Build freestanding Typed Alien-S ml_mobile open_native_proc.o"
-                        "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" op-p darwin-minos) op-c1))
-             (op-c3 (if (= op-c2 0)
-                      (build-mlm-fs-leaf "Build freestanding Typed Alien-S ml_mobile metal_meta_native.o"
-                        "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" op-m darwin-minos) op-c2))
+             (op-rc (build-mlm-fs-leaves
+                      (list (list "open_fits.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" op-f)
+                            (list "open_proc.o" "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" op-p)
+                            (list "metal_meta.o" "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" op-m)
+                            (list "metal_e3.o" "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" op-m3)
+                            (list "host_e3.o" "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" op-h3))
+                      darwin-minos))
              (srcs (append (core-srcs)
                            (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
                                  "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
@@ -1414,15 +1418,15 @@
                                  "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                  "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                                  "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
-                                 "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m
+                                 "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3
                                  aud-c lim-c bq-c dfb-c agc2-c
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
-             (cmp (if (= op-c3 0)
+             (cmp (if (= op-rc 0)
                     (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
                       (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
-                    op-c3))
+                    op-rc))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
                   (run "AlienPic Studio v11 + ext/ml_mobile 3-family BPE + audio_rt C11 E2E (incl. AGC2 48 kHz)"
                        (list "env" (cat "STUDIO_DFB_HEX_OUT=" dfb-c11-hex)

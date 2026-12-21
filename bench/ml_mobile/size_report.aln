@@ -163,19 +163,21 @@
   (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" out) objs)) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
 
-;; Report each AArch64 component (linking mtl-obj into core-validators-state); returns failure count.
-(def- report-a64-comps ((cl str) (lld str) (cs (list (pair str (list (list str))))) (mtl-obj str) (dir str) (idx i64))
+;; Report each AArch64 component (linking mtl-objs into core-validators-state); returns failure count.
+(def- report-a64-comps ((cl str) (lld str) (cs (list (pair str (list (list str)))))
+                        (mtl-objs (list str)) (dir str) (idx i64))
   -> i64 (!io !fs-ro !exec)
   (if (null cs)
     0
     (let* ((c (car cs)) (objs (compile-a64-units cl (cdr c) dir idx nil))
-           (link-objs (if (and (not (null objs)) (equal (car c) "core-validators-state")) (cons mtl-obj objs) objs))
+           (link-objs (if (and (not (null objs)) (equal (car c) "core-validators-state"))
+                        (append mtl-objs objs) objs))
            (sz (if (null objs) -1 (link-a64-so lld link-objs (cat dir (cat "/a64_" (cat (car c) ".so")))))))
       (if (fx<= sz 0)
         (progn (print-err (cat "[FAIL] size_report a64 component " (car c)))
-               (fx+ 1 (report-a64-comps cl lld (cdr cs) mtl-obj dir (fx+ idx 20))))
+               (fx+ 1 (report-a64-comps cl lld (cdr cs) mtl-objs dir (fx+ idx 20))))
         (progn (print (cat "[INFO] component linux-aarch64 " (cat (car c) (cat ": " (cat (str sz) " bytes (stripped .so)")))))
-               (report-a64-comps cl lld (cdr cs) mtl-obj dir (fx+ idx 20)))))))
+               (report-a64-comps cl lld (cdr cs) mtl-objs dir (fx+ idx 20)))))))
 
 ;; Flatten AArch64 component list.
 (def- flatten-a64 ((cs (list (pair str (list (list str)))))) -> (list (list str))
@@ -202,23 +204,30 @@
                      "--target" tgt "--format" fmt "--visibility" "hidden"
                      "--platform" plat "--minos" minos "--out" out) ""))
 
-;; Build all 3 freestanding Typed Alien-S leaf objects (open fits + open proc + metal_meta); returns (ok-cmd . objs).
+;; Build all 5 portable freestanding Typed Alien-S leaf objects (open + metal + Wave E3 metal/host);
+;; returns (ok-cmd . objs).
 (def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str))
   -> (pair (vec any) (list str)) (!io !fs-ro !exec)
   (let* ((f (cat dir (cat "/open_native_fits_" (cat sfx ".o"))))
          (p (cat dir (cat "/open_native_proc_" (cat sfx ".o"))))
          (m (cat dir (cat "/metal_meta_native_" (cat sfx ".o"))))
+         (m3 (cat dir (cat "/metal_e3_native_" (cat sfx ".o"))))
+         (h3 (cat dir (cat "/host_e3_native_" (cat sfx ".o"))))
          (cf (build-fs-leaf-obj "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "aarch64-none"
                                 fmt plat minos f))
          (cp (if (fx= (at cf 0) 0)
                (build-fs-leaf-obj "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "aarch64-none"
-                                  fmt plat minos p)
-               cf))
+                                  fmt plat minos p) cf))
          (cm (if (fx= (at cp 0) 0)
                (build-fs-leaf-obj "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "aarch64-none"
-                                  fmt plat minos m)
-               cp)))
-    (cons cm (list f p m))))
+                                  fmt plat minos m) cp))
+         (cm3 (if (fx= (at cm 0) 0)
+                (build-fs-leaf-obj "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "aarch64-none"
+                                   fmt plat minos m3) cm))
+         (ch3 (if (fx= (at cm3 0) 0)
+                (build-fs-leaf-obj "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "aarch64-none"
+                                   fmt plat minos h3) cm3)))
+    (cons ch3 (list f p m m3 h3))))
 
 ;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c + ampk_ffi.c (POSIX units without
 ;; freestanding AArch64 sysroot); freestanding open_native.aln is linked directly into AArch64 .so profiles.
@@ -422,12 +431,12 @@
               (cmtl (car fsb))
               (op-ok (fx= (at cmtl 0) 0))
               (op-objs (cdr fsb))
-              (op-mtl (nth 2 op-objs))
+              (mtl-objs (list (nth 2 op-objs) (nth 3 op-objs)))
               (all-comps (append (a64-components)
                                  (list (cons "full-attn" (a64-attn-units))
                                        (cons "speech-ops-whisper" (a64-speech-units))
                                        (cons "vision-ops" (a64-vision-units)))))
-              (f1 (if op-ok (report-a64-comps cl lld all-comps op-mtl dir 0) 1))
+              (f1 (if op-ok (report-a64-comps cl lld all-comps mtl-objs dir 0) 1))
               (hm (measure-hosted-open-pool-ffi cl dir))
               (f2 (if (car hm) 0 1))
               (sk-sz (if (and (car hm) (fx= (cdr hm) 0)) 1 0))
@@ -589,12 +598,16 @@
          (op-min (if (equal tag "ios") "15.0" "14.0"))
          (fsb (build-fs-native-objs "macho64" op-plat op-min dir tag))
          (cop (car fsb))
-         (op-fits (nth 0 (cdr fsb))) (op-proc (nth 1 (cdr fsb))) (op-mtl (nth 2 (cdr fsb)))
-         (ca (if (fx= (at cop 0) 0)
+         (op-objs (cdr fsb))
+         (ap-e3 (cat dir (cat "/metal_apple_e3_" (cat tag ".o"))))
+         (cap (if (fx= (at cop 0) 0)
+                (build-fs-leaf-obj "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" "aarch64-none"
+                                   "macho64" op-plat op-min ap-e3) cop))
+         (ca (if (fx= (at cap 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags
                                              (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
                                                    "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-obj))) "")
-               cop))
+               cap))
          (cm (if (fx= (at ca 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags
                                              (list "-Oz" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
@@ -606,16 +619,16 @@
          (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
          (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
          (ar-t (if (and (not (null t-objs)) (fx= (at cm 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj op-fits op-proc op-mtl) t-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj ap-e3) (append op-objs t-objs))) "")
                  (vec 1 "" "apple text compile fail")))
          (ar-s (if (and (not (null s-objs)) (fx= (at ar-t 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj op-fits op-proc op-mtl) s-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj) (append op-objs s-objs))) "")
                  (vec 1 "" "apple speech compile fail")))
          (ar-v (if (and (not (null v-objs)) (fx= (at ar-s 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj op-fits op-proc op-mtl) v-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj) (append op-objs v-objs))) "")
                  (vec 1 "" "apple vision compile fail")))
          (ar-f (if (and (not (null f-objs)) (fx= (at ar-v 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj op-fits op-proc op-mtl) f-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj ap-e3) (append op-objs f-objs))) "")
                  (vec 1 "" "apple full ar fail")))
          (e-empty (cat dir (cat "/gate_empty_" tag)))
          (l0 (if (fx= (at ar-f 0) 0)

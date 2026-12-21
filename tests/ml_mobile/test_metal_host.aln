@@ -387,7 +387,7 @@
       (progn (print "[PASS] metal host constants: all 51 C-header constants, MSL XXH64 and compile tag match rt_metal_host_abi.aln") 0)
       (progn (print-err "[FAIL] metal host constants: header/Alien constant drift detected") 1))))
 
-;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all 11 suites incl. white-box).
+;; Run Valgrind Memcheck on the unified pure-Alien rt_metal_host binary (all 12 suites incl. white-box).
 (def- run-valgrind-check ((dir str) (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str)) -> i64 (!io !fs-ro !exec)
   (let* ((is-mac (equal (car (tc/host-os-arch)) "Darwin"))
          (vg (sh/which "valgrind"))
@@ -407,7 +407,7 @@
              0)
            (progn (print-err (cat "[FAIL] metal host valgrind: " (at ra 2))) 1)))))))
 
-;; Compile and run unified rt_metal_host (all 11 suites incl. white-box bridge) with one compiler/flag config.
+;; Compile and run unified rt_metal_host (all 12 suites incl. white-box & Wave E3 Apple leaves) with one compiler.
 (def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
                      (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str)) -> i64 (!io !fs-ro !exec)
   (if (fx= (len rt-obj) 0)
@@ -421,8 +421,13 @@
            (wb-o (cat dir (cat "/wb_" (cat tag ".o"))))
            (ap-o (cat dir (cat "/ap_" (cat tag ".o"))))
            (mt-o (cat dir (cat "/mt_" (cat tag ".o"))))
+           (ap-e3-o (cat dir "/metal_apple_e3_native.o"))
            (bin-al (cat dir (cat "/mtl_al_" tag)))
-           (c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) ""))
+           (c0 (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-e3-o))
+           (c1 (if (fx= (at c0 0) 0)
+                 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c"
+                                                          "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) "")
+                 c0))
            (c2 (if (fx= (at c1 0) 0)
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
                                                (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp-o)))))) "")
@@ -445,7 +450,10 @@
                  c4))
            (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
            (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
-           (shared (if (car ro) (append (cdr ro) (append (append (tc/open-native-objs dir) (list wb-o dp-o i8-o fenv-o)) mac-objs)) nil))
+           (shared (if (car ro)
+                     (append (cdr ro)
+                             (append (append (tc/open-native-objs dir) (list ap-e3-o wb-o dp-o i8-o fenv-o)) mac-objs))
+                     nil))
            (l-al (if (car ro)
                    (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")
                    (vec 1 "" (car (cdr ro))))))
@@ -473,6 +481,7 @@
               (meta-o (cat fdir "/meta.o"))
               (stub-o (cat fdir "/stub.o"))
               (leaf-o (cat fdir "/metal_meta_native.o"))
+              (e3-o (cat fdir "/metal_e3_native.o"))
               (bin (cat fdir "/fs_nolibc_bin"))
               (fl (list "-std=c11" "-Os" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
                         "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"))
@@ -483,14 +492,17 @@
               (c3 (if (fx= (at c2 0) 0)
                     (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) leaf-o)
                     c2))
-              (c4 (if (fx= (at c3 0) 0)
+              (c3b (if (fx= (at c3 0) 0)
+                     (tc/build-metal-e3-obj (tc/host-alien-target) e3-o)
+                     c3))
+              (c4 (if (fx= (at c3b 0) 0)
                     (sh/exec-cmd (list cc "-nostdlib" "-static" "-Wl,--gc-sections" "-Wl,-e,_start"
-                                       stub-o meta-o leaf-o "-o" bin) "")
-                    c3)))
+                                       stub-o meta-o leaf-o e3-o "-o" bin) "")
+                    c3b)))
          (if (fx= (at c4 0) 0)
            (progn
              (print (cat "[PASS] metal host freestanding no-libc canary: -ffreestanding (system headers "
-                         "visible) linked ampk_metal_qual_table_valid + metal_meta_native.o with -nostdlib"))
+                         "visible) linked ampk_metal_qual_table_valid + metal_{meta,e3}_native.o with -nostdlib"))
              0)
            (progn (print-err (cat "[FAIL] metal host freestanding no-libc canary: " (at c4 2))) 1))))))
 

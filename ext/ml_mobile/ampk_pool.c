@@ -14,6 +14,10 @@
 
 #include "ampk_rt_internal.h"
 
+#if defined(__clang__) && !defined(__wasm__)
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+#endif
+
 #if defined(AMPK_AUDIT_POSIX_SHIM) && !defined(__wasm__)
 #define AMPK_POSIX_POOL 1
 #elif defined(__has_include)
@@ -59,8 +63,6 @@ int pthread_join(pthread_t, void **);
 #define CPU_SETSIZE 1024
 typedef struct { uint64_t bits[16]; } cpu_set_t;
 static inline void CPU_ZERO(cpu_set_t *s) { AMPK_MEMSET(s, 0, sizeof(*s)); }
-static inline void CPU_SET(int c, cpu_set_t *s) { s->bits[(unsigned)c >> 6] |= 1ull << ((unsigned)c & 63u); }
-static inline int CPU_ISSET(int c, const cpu_set_t *s) { return (int)((s->bits[(unsigned)c >> 6] >> ((unsigned)c & 63u)) & 1ull); }
 typedef long ssize_t;
 extern int ampk_audit_errno(void);
 long syscall(long, ...);
@@ -132,11 +134,8 @@ static uint32_t detect_avail_cpus(void) {
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
         uint32_t limit = (CPU_SETSIZE < 1024) ? (uint32_t)CPU_SETSIZE : 1024u;
-        uint32_t n = 0u;
-        for (uint32_t c = 0u; c < limit; c++) {
-            if (CPU_ISSET((int)c, &allowed)) n++;
-        }
-        if (n > 0u) return n;
+        int64_t n = ampk_pool_e3_collect_cpus(&allowed, (int64_t)sizeof(allowed), NULL, 0, (int64_t)limit, 0);
+        if (n > 0) return (uint32_t)n;
     }
     return 1u;
 #else
@@ -213,18 +212,15 @@ static void futex_wake(_Atomic uint32_t *addr, int count) {
     (void)syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
 }
 
-/* Format `/sys/devices/system/cpu/cpu<id>/<sfx>` without stdio/malloc. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile_host_native.aln assumes little-endian");
+#endif
+
+/* Format `/sys/devices/system/cpu/cpu<id>/<sfx>` via host_e3_native.o (no stdio/malloc). */
 static void fmt_cpu_sysfs_path(uint32_t cpu, const char *sfx, char out[80]) {
-    static const char pfx[] = "/sys/devices/system/cpu/cpu";
-    size_t p = 0u;
-    for (size_t i = 0u; pfx[i]; i++) out[p++] = pfx[i];
-    char dig[12];
-    size_t nd = 0u;
-    uint32_t v = cpu;
-    do { dig[nd++] = (char)('0' + (v % 10u)); v /= 10u; } while (v > 0u);
-    while (nd > 0u) out[p++] = dig[--nd];
-    for (size_t i = 0u; sfx[i] && p < 79u; i++) out[p++] = sfx[i];
-    out[p] = '\0';
+    size_t slen = 0u;
+    if (sfx) { while (sfx[slen] && slen < 79u) slen++; }
+    (void)ampk_pool_e3_fmt_sysfs(out, 80, sfx, (int64_t)slen, (int64_t)cpu);
 }
 
 /* Read unsigned integer metric from sysfs cpu file (0 if unreadable or invalid).
@@ -281,36 +277,19 @@ static int detect_big_cores(uint32_t need_cores, cpu_set_t *out_mask) {
     uint32_t limit = (CPU_SETSIZE < 1024) ? (uint32_t)CPU_SETSIZE : 1024u;
     uint32_t cpus[256];
     uint64_t freqs[256];
-    uint32_t n_avail = 0u;
-    for (uint32_t c = 0u; c < limit; c++) {
-        if (!CPU_ISSET((int)c, &allowed)) continue;
-        if (n_avail >= 256u) return 0; /* >256 allowed CPUs: never truncate mask, leave unpinned */
-        cpus[n_avail++] = c;
-    }
-    if (n_avail <= need_cores) return 0;
+    int64_t na = ampk_pool_e3_collect_cpus(&allowed, (int64_t)sizeof(allowed), cpus, (int64_t)sizeof(cpus),
+                                           (int64_t)limit, 256);
+    if (na <= (int64_t)need_cores) return 0;
+    uint32_t n_avail = (uint32_t)na;
     int found = 0;
     for (int m = 0; m < 3 && !found; m++) {
         found = read_cpu_metric_all(cpus, n_avail, k_metrics[m], freqs);
     }
     if (!found) return 0;
-    CPU_ZERO(out_mask);
-    uint32_t picked = 0u;
-    uint64_t ceil_f = UINT64_MAX;
-    while (picked < need_cores) {
-        uint64_t tier_f = 0u;
-        for (uint32_t i = 0u; i < n_avail; i++) {
-            if (freqs[i] < ceil_f && freqs[i] > tier_f) tier_f = freqs[i];
-        }
-        if (tier_f == 0u) break;
-        for (uint32_t i = 0u; i < n_avail; i++) {
-            if (freqs[i] == tier_f) {
-                CPU_SET((int)cpus[i], out_mask);
-                picked++;
-            }
-        }
-        ceil_f = tier_f;
-    }
-    return picked >= need_cores && picked < n_avail;
+    AMPK_MEMSET(out_mask, 0, sizeof(*out_mask));
+    AMPK_MEMCPY(out_mask, &need_cores, sizeof(need_cores));
+    return (int)ampk_pool_e3_select_big_tiers(cpus, (int64_t)n_avail * 4, freqs, (int64_t)n_avail * 8,
+                                              out_mask, (int64_t)sizeof(*out_mask));
 }
 #endif
 
@@ -357,8 +336,7 @@ static int pool_exec_chunks(ampk_pool *p, uint32_t tid) {
     uint32_t chunk = p->dyn_chunk;
     if (chunk == 0u) {
         uint32_t q = total / nt, rem = total % nt;
-        uint32_t beg = tid * q + (tid < rem ? tid : rem);
-        uint32_t end = beg + q + (tid < rem ? 1u : 0u);
+        uint32_t beg = tid * q + (tid < rem ? tid : rem), end = beg + q + (tid < rem ? 1u : 0u);
         if (beg < end) {
             int rc = p->fn(p->ctx, tid, beg, end);
             if (rc != AMPK_OK) atomic_store_explicit(&p->err_flag, 1u, memory_order_relaxed);
@@ -611,17 +589,12 @@ static int pool_run_impl(void *pool_mem, uint32_t total_items, ampk_par_task_fn 
     p->total_items = total_items;
     uint32_t nt = p->n_threads;
     if (!dynamic || total_items <= nt) {
-        p->static_n = 0u;
-        p->dyn_chunk = 0u;
+        p->static_n = 0u; p->dyn_chunk = 0u;
     } else {
-        uint32_t sn = (total_items / 2u) / nt;
-        uint32_t static_end = sn * nt;
-        uint32_t dyn = total_items - static_end;
+        uint32_t sn = (total_items / 2u) / nt, static_end = sn * nt;
         uint64_t denom = 3ull * (uint64_t)nt;
-        uint32_t dc = (uint32_t)(((uint64_t)dyn + denom - 1ull) / denom);
-        if (dc < 1u) dc = 1u;
-        p->static_n = sn;
-        p->dyn_chunk = dc;
+        uint32_t dc = (uint32_t)(((uint64_t)(total_items - static_end) + denom - 1ull) / denom);
+        p->static_n = sn; p->dyn_chunk = dc < 1u ? 1u : dc;
         atomic_store_explicit(&p->next_item, (uint64_t)static_end, memory_order_relaxed);
     }
     atomic_store_explicit(&p->err_flag, 0u, memory_order_relaxed);
@@ -736,4 +709,8 @@ int ampk_pool_run_dyn(void *pool, uint32_t total_items, ampk_par_task_fn fn, voi
 void ampk_pool_destroy(void *pool) { (void)pool; }
 void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr) { (void)pool; (void)tid; (void)leaf_addr; }
 uint32_t ampk_pool_max_stack_used(const void *pool) { (void)pool; return 0u; }
+#endif
+
+#if defined(__clang__) && !defined(__wasm__)
+#pragma clang attribute pop
 #endif
