@@ -519,11 +519,129 @@
         (put-u64! ent5x (+ o 24) ed) (put-u64! ent5x (+ o 32) pq)
         (return (if (and (!= kn 0) (!= rel 0) (!= ed 0) (or (= pqa 0) (!= pq 0))) 1 0))))))
 
+;; Wave-19C composite Cap32 consent create/mint leaves chaining existing capstone_boot_leaves via call-leaf.
+(def xa-cap-boot-w19-src ()
+  '(;; Validates consent_ticket_req (120 B) + space/epoch/ev_m_gen + allocates/fills slot in ctk[2560].
+    ;; op in ctx[64]: 0=validate+alloc (ctx[0..56): sp_ep, sp_rec, halt|oslot_neg, live_eg, ev_m, r_gen, now_ms) -> slot or -AOS_E*;
+    ;; 1=fill slot ctx[72] from ctx[0..40) (tid, boot_id, o_gen, d_gen, now_ms) -> tid or -22.
+    (def kcap_boot_cap32_create ((ctk (slice u8 mut)) (req (slice u8)) (ctx (slice u8 mut))) -> i64
+      (if (or (< (len ctk) 2560) (< (len req) 120) (< (len ctx) 80)) (return -22))
+      (if (= (load-u64 ctx 64) 1)
+        (let ((si i64 (load-u64 ctx 72)))
+          (if (or (< si 0) (>= si 16)) (return -22))
+          (let ((to i64 (* si 160)))
+            (put! ctk to 1) (put! ctk (+ to 1) 0)
+            (put-u16! ctk (+ to 2) (load-u16 req 68)) (put-u16! ctk (+ to 4) (load-u16 req 70)) (put-u16! ctk (+ to 6) 0)
+            (put-u64! ctk (+ to 8) (load-u64 ctx 0)) (put-u64! ctk (+ to 16) (load-u64 ctx 8))
+            (put-u32! ctk (+ to 24) (load-u32 req 0)) (put-u32! ctk (+ to 28) (load-u32 req 4))
+            (put-u64! ctk (+ to 32) (load-u64 req 8)) (put-u64! ctk (+ to 40) (load-u64 ctx 16))
+            (put-u64! ctk (+ to 48) (load-u64 ctx 24)) (put-u64! ctk (+ to 56) (load-u64 req 16))
+            (put-u64! ctk (+ to 64) (load-u64 req 24)) (put-u64! ctk (+ to 72) (load-u64 req 32))
+            (put-u64! ctk (+ to 80) (load-u64 req 40)) (put-u64! ctk (+ to 88) (load-u64 ctx 32))
+            (put-u64! ctk (+ to 96) (load-u64 req 48)) (put-u64! ctk (+ to 104) (load-u64 req 80))
+            (put-u32! ctk (+ to 112) (load-u32 req 56)) (put-u32! ctk (+ to 116) (load-u32 req 60))
+            (put-u32! ctk (+ to 120) (load-u32 req 64)) (put-u32! ctk (+ to 124) (load-u32 req 72))
+            (let ((j i64 0))
+              (while (< j 32) (put-u64! ctk (+ (+ to 128) j) (load-u64 req (+ 88 j))) (set! j (+ j 8))))
+            (return (load-u64 ctx 0)))))
+      (let ((now i64 (load-u64 ctx 48)))
+        (if (!= (call-leaf kcap_leaf_cticket_req_ok req now) 1) (return -22))
+        (let ((sep i64 (load-u64 ctx 0)) (srec i64 (load-u64 ctx 8))
+              (hlt i64 (load-u64 ctx 16)) (leg i64 (load-u64 ctx 24))
+              (cevg i64 (load-u64 ctx 32)) (rgen i64 (load-u64 ctx 40))
+              (pe i64 (load-u64 req 48)) (ps i64 (load-u64 req 80))
+              (rreq i64 (load-u64 req 8)) (evg i64 (load-u32 req 72)))
+          (if (or (!= (bit-and sep 1) 0) (!= srec 0) (!= (bit-and hlt 1) 0)) (return -11))
+          (if (or (< hlt 0) (= rgen 0) (!= rreq rgen) (!= evg cevg) (!= pe leg) (!= ps sep)) (return -117))
+          (let ((fi i64 (call-leaf kcap_leaf_cticket_alloc ctk now)))
+            (return (if (< fi 0) -12 fi))))))
+
+    ;; Finds free Cap32 slot via kcap_leaf_cap32_find_free, revoking expired bind in-place if needed.
+    ;; Returns slot (0..31) or -12 (AOS_ENOMEM).
+    (def kcap_boot_cap32_alloc_slot ((tbl (slice u8 mut)) (binds (slice u8 mut)) (now_ms i64)) -> i64
+      (if (or (< (len tbl) 1024) (< (len binds) 3584)) (return -12))
+      (let ((r i64 (call-leaf kcap_leaf_cap32_find_free tbl binds now_ms)))
+        (if (< r 0) (return -12))
+        (let ((s i64 (bit-and r 255)))
+          (if (!= (bit-and r 256) 0)
+            (let* ((co i64 (shl s 5)) (se i64 (load-u32 tbl (+ co 20))) (bo i64 (* s 112)) (j i64 0))
+              (put-u16! tbl (+ co 26) 0) (put-u32! tbl (+ co 16) 0)
+              (put-u32! tbl (+ co 20) (if (< se 2147483647) (+ se 1) 2147483647))
+              (while (< j 112) (put-u64! binds (+ bo j) 0) (set! j (+ j 8)))))
+          (return s))))
+
+    ;; Combines kcap_leaf_parse_aosu1_hdr + kcap_leaf_build_ba_args + kcap_leaf_match_policy_mode in one call.
+    ;; Input out[0..56): n1@0 n_valid@8 thr@16 trust_ep@24 floor@32 dev_cls@40 tier@48;
+    ;; Output out[0..144) = ba_args[18], out[144..216) = uh[9] (rel_svn@176 ksz@192 isz@200 app_cnt@208).
+    ;; Returns pmode (>=0) or negative error (-10 hdr, -11 non_rot, -1 kcid, -2 pol, -3 aosi1).
+    (def kcap_boot_s1_ba_all ((aosu1 (slice u8)) (pdigs (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len aosu1) 389) (< (len pdigs) 384) (< (len out) 216)) (return -10))
+      (let* ((n1 i64 (load-u64 out 0)) (nv i64 (load-u64 out 8)) (thr i64 (load-u64 out 16))
+             (te i64 (load-u64 out 24)) (fl i64 (load-u64 out 32)) (dc i64 (load-u64 out 40))
+             (tr i64 (load-u64 out 48)))
+        (let ((hrc i64 (call-leaf kcap_leaf_parse_aosu1_hdr aosu1 n1 out)))
+          (if (< hrc 0) (return (if (= hrc -2) -11 -10))))
+        (let ((j i64 0))
+          (while (< j 72) (put-u64! out (+ 144 j) (load-u64 out j)) (set! j (+ j 8))))
+        (put-u64! out 0 nv) (put-u64! out 8 thr) (put-u64! out 16 0)
+        (put-u64! out 24 0) (put-u64! out 32 0) (put-u64! out 40 (load-u64 out 144))
+        (put-u64! out 48 1) (put-u64! out 56 (load-u64 out 160)) (put-u64! out 64 te)
+        (put-u64! out 72 (load-u64 out 176)) (put-u64! out 80 fl) (put-u64! out 88 4294967295)
+        (put-u64! out 96 (load-u64 out 168)) (put-u64! out 104 dc) (put-u64! out 112 (load-u64 out 152))
+        (put-u64! out 120 tr) (put-u64! out 128 (load-u64 out 184)) (put-u64! out 136 1)
+        (return (call-leaf kcap_leaf_match_policy_mode aosu1 pdigs))))
+
+    ;; Combines Stage-1 AOSSLOT1 prefetch plan (op=0 in aosu1[65564]) and slot copy (op=1) in one leaf.
+    ;; op=0: aosu1[65552..65564) unused; aosu1[65544..65560) holds sp_caps[2], writes sp_out[64] at aosu1[65544..65608);
+    ;; op=1: copies sec0/vbuf into aosu1, validates n2, writes n2@24 want_sig@32 from_pref@40 at 65544 (leaves frame20[0..20) intact).
+    (def kcap_boot_s1_slot_all ((sec0 (slice u8)) (vbuf (slice u8 mut)) (aosu1 (slice u8 mut))) -> i64
+      (if (or (< (len sec0) 512) (< (len vbuf) 4096) (< (len aosu1) 65608)) (return -1))
+      (let ((so i64 65544) (op i64 (load-u32 aosu1 65564)))
+        (if (= op 0)
+          (let ((c0 i64 (load-u64 aosu1 65544)) (c1 i64 (load-u64 aosu1 65552)))
+            (put-u64! vbuf 0 c0) (put-u64! vbuf 8 c1)
+            (let ((rc i64 (call-leaf kcap_leaf_slot_prefetch_plan sec0 vbuf aosu1)))
+              (if (!= rc 0) (return rc))
+              (let ((j i64 0))
+                (while (< j 64) (put-u64! aosu1 (+ so j) (load-u64 aosu1 j)) (set! j (+ j 8))))
+              (put-u32! aosu1 65564 0)
+              (return 0))))
+        (let* ((n1 i64 (load-u64 aosu1 (+ so 24))) (fs0 i64 (load-u64 aosu1 (+ so 32)))
+               (rem1 i64 (load-u64 aosu1 (+ so 40))) (flen i64 (load-u64 aosu1 (+ so 56)))
+               (spref i64 0) (i i64 0))
+          (if (or (< fs0 0) (> (+ 12 fs0) 512) (> (+ fs0 rem1) 65540)) (return -1))
+          (while (< i fs0) (put! aosu1 i (at sec0 (+ 12 i))) (set! i (+ i 1)))
+          (if (> rem1 0)
+            (progn
+              (if (> rem1 (len vbuf)) (return -1))
+              (set! i 0)
+              (while (< i rem1) (put! aosu1 (+ fs0 i) (at vbuf i)) (set! i (+ i 1)))
+              (set! spref (- flen rem1)))
+            (progn
+              (set! spref (- 500 fs0))
+              (set! i 0)
+              (while (< i spref) (put! vbuf i (at sec0 (+ (+ 12 fs0) i))) (set! i (+ i 1)))))
+          (if (or (< n1 0) (> (+ n1 4) 65540)) (return -1))
+          (let ((n2 i64 (load-u32 aosu1 n1)))
+            (put-u32! aosu1 (+ so 12) n2)
+            (if (or (= n2 0) (u> n2 54481)) (return -1))
+            (let* ((ws i64 (+ n2 4)) (fp i64 (if (u< spref ws) spref ws)))
+              (put-u64! aosu1 (+ so 24) n2) (put-u64! aosu1 (+ so 32) ws) (put-u64! aosu1 (+ so 40) fp)
+              (return 0))))))
+
+    ;; Unified Stage-1 bundle/ELF leaf: op=0 next_bundle_row(buf, arg=ap, out),
+    ;; op=1 boot_bundle_parse(buf, arg=raw_len, out), op=2 elf_budget_pages(buf, arg=ph).
+    (def kcap_boot_s1_bundle_op ((buf (slice u8)) (out (slice u8 mut)) (op i64) (arg i64)) -> i64
+      (if (= op 0) (return (call-leaf kcap_leaf_next_bundle_row buf arg out)))
+      (if (= op 1) (return (call-leaf kcap_leaf_boot_bundle_parse buf arg out)))
+      (if (= op 2) (return (call-leaf kcap_leaf_elf_budget_pages buf arg)))
+      (return -1))))
+
 ;; Combined xa-cap-boot-extra-src Typed Alien-S leaf definitions.
 (def xa-cap-boot-extra-src ()
-  (append (xa-cap-boot-extra-src-p1) (xa-cap-boot-extra-src-p2)))
+  (append (xa-cap-boot-extra-src-p1) (xa-cap-boot-extra-src-p2) (xa-cap-boot-w19-src)))
 
-;; Full Ring-0 Stage-1 Boot & Cap32 Typed Alien-S leaf module (29 leaves).
+;; Full Ring-0 Stage-1 Boot & Cap32 Typed Alien-S leaf module (34 leaves).
 (def xa-cap-boot-mod-src ()
   (append (xa-cap-boot-cap32-src) (xa-cap-boot-stage1-src) (xa-cap-boot-policy-src) (xa-cap-boot-extra-src)))
 

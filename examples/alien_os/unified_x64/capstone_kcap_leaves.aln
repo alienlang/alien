@@ -825,13 +825,19 @@
         (put-u32! doms (+ o 80) (bit-and wc 4294967295))
         (put-u32! doms (+ o 84) (shr wc 32))
         (put-u32! st so 6)
-        (return 1)))))
+        (return 1)))
+
+    ;; Unified service-dependency leaf over doms[16] and CAP_SVC_TABLE:
+    ;; live_mask >= 0: transitive_ready(dom_id, live_mask); live_mask < 0: dep_bfs_apply(dying_dom_id).
+    (def kcap_leaf_svc_dep ((doms (slice u8 mut)) (svct (slice u8)) (dom_id i64) (live_mask i64)) -> i64
+      (if (< live_mask 0) (return (call-leaf kcap_leaf_dep_bfs_apply doms svct dom_id)))
+      (return (call-leaf kcap_leaf_transitive_ready doms svct dom_id live_mask)))))
 
 ;; Combined xa-kcap-svc-src Typed Alien-S leaf definitions.
 (def xa-kcap-svc-src ()
   (append (xa-kcap-svc-src-p1) (xa-kcap-svc-src-p2) (xa-kcap-svc-src-p3) (xa-kcap-svc-src-p4)))
 
-;; Full Ring-0 Capstone Kernel Typed Alien-S leaf module (39 leaves).
+;; Full Ring-0 Capstone Kernel Typed Alien-S leaf module (40 leaves).
 (def xa-kcap-mod-src ()
   (append (xa-kcap-ipc-src) (xa-kcap-reaper-src) (xa-kcap-svc-src)))
 

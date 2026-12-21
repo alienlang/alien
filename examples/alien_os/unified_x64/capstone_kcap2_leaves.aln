@@ -833,9 +833,8 @@
                             (put! doms (+ (+ to 1112) k) 0)
                             (if (and (!= pa 0) (u>= pa 16777216) (u< pa 33554432)
                                      (= (at owners (shr (- pa 16777216) 12)) (+ ti 1)))
-                              (progn
+                              (let ((ig i64 (atomic-xadd-u64! doms (+ to 152) -1)))
                                 (put! owners (shr (- pa 16777216) 12) 252)
-                                (put! out (+ 512 ti) (+ (at out (+ 512 ti)) 1))
                                 (put-u64! out (+ 256 (shl np 3)) pa)
                                 (set! np (+ np 1))))))
                         (set! nr (+ nr 1)))))
@@ -1159,7 +1158,22 @@
               (put-u64! ent5x o ord) (put-u64! ent5x (+ o 8) kn) (put-u64! ent5x (+ o 16) rel)
               (put-u64! ent5x (+ o 24) ed) (put-u64! ent5x (+ o 32) pq)
               (return (if (and (!= kn 0) (!= rel 0) (!= ed 0) (or (= pqa 0) (!= pq 0))) 1 0)))))
-        (return -1)))))
+        (return -1)))
+
+    ;; Unified IPC send phase dispatcher over (doms, g_tickets, meta):
+    ;; selects step by (len meta): 56=step1_reserve, 176=step3_prep, 64=step3_ticket.
+    (def kcap2_ipc_send_op ((doms (slice u8 mut)) (tickets (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (let ((ml i64 (len meta)))
+        (if (= ml 56) (return (call-leaf kcap2_ipc_step1_reserve doms tickets meta)))
+        (if (= ml 176) (return (call-leaf kcap2_ipc_step3_prep doms tickets meta)))
+        (if (= ml 64) (return (call-leaf kcap2_ipc_step3_ticket doms tickets meta)))
+        (return -22)))
+
+    ;; Unified expired-ticket wake-mask dispatcher over (g_tickets, doms, meta):
+    ;; selects op by (len meta): 72=timer_apply_expired, 24=reaper_expire_callee_mask.
+    (def kcap2_reaper_timer_op ((tickets (slice u8 mut)) (doms (slice u8)) (meta (slice u8))) -> i64
+      (if (= (len meta) 72) (return (call-leaf kcap2_timer_apply_expired tickets doms meta)))
+      (return (call-leaf kcap2_reaper_expire_callee_mask tickets doms meta)))))
 
 ;; Combined xa-kcap2-ipc-sys-src Typed Alien-S leaf definitions.
 (def xa-kcap2-ipc-sys-src ()

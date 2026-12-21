@@ -386,9 +386,74 @@
             (progn (put-u64! ctx 8 27) (put-u64! ctx 144 (bit-or (load-u64 ctx 80) (shl 1 16))) (return 14))))
         (return 0)))))
 
-;; Full Ring-0 Capstone Kernel TEST-ONLY Typed Alien-S leaf module (11 leaves).
+;; Test-only V2.1 post-FSM state helper and spawn Cut-1 race injection leaves.
+(def xa-kcap-test-src-p4 ()
+  '(;; Test-only V2.1 post-FSM state helper operating directly on kcs[264], doms[20096], fc[168]:
+    ;; op=0: sync fc[12..13] from kcs deferred_files; op=1: act==5 active_syscalls--;
+    ;; op=2: act==10 set deferred_files=(fs,0); op=3: act==11 clear deferred_files + doms[fs].quar/used;
+    ;; op=4: act==7 set kcs.blk_inflight_r3_{write,lba,phys}; op=5: pack fm[0..80) into fc[0..80).
+    (def kcap_test_leaf_v21_post_exec ((kcs (slice u8 mut)) (doms (slice u8 mut)) (fc (slice u8 mut))) -> i64
+      (if (or (< (len kcs) 264) (< (len doms) 20096) (< (len fc) 168)) (return -1))
+      (let ((op i64 (load-u64 fc 160)) (fs i64 (load-u64 fc 16)) (ig i64 0))
+        (if (= op 0)
+          (progn
+            (put-u64! fc 96 (atomic-load-acq-u64 kcs 96))
+            (put-u64! fc 104 (atomic-load-acq-u64 kcs 104))
+            (return 0)))
+        (if (= op 1)
+          (if (and (>= fs 0) (< fs 16))
+            (progn (set! ig (atomic-xadd-u64! doms (+ (* fs 1256) 416) -1)) (return 0))
+            (return -1)))
+        (if (= op 2)
+          (progn (atomic-store-rel-u64! kcs 104 0) (atomic-store-rel-u64! kcs 96 fs) (return 0)))
+        (if (= op 3)
+          (progn
+            (atomic-store-rel-u64! kcs 96 -1)
+            (if (and (>= fs 0) (< fs 16))
+              (let ((o i64 (* fs 1256))) (put-u32! doms (+ o 396) 0) (put-u32! doms (+ o 72) 0)))
+            (return 0)))
+        (if (= op 4)
+          (let ((lba i64 (bit-and (load-u64 fc 144) 65535)))
+            (put-u64! kcs 208 1) (put-u64! kcs 216 lba) (put-u64! kcs 224 33820672)
+            (return 0)))
+        (if (= op 5)
+          (let ((rid i64 (load-u64 fc 0)) (res i64 (load-u64 fc 152)) (ec i64 (load-u64 fc 32))
+                (f6 i64 (load-u64 fc 48)) (f10 i64 (load-u64 fc 80)) (f7 i64 (load-u64 fc 56))
+                (f18 i64 (load-u64 fc 144)) (infl i64 (load-u64 fc 112))
+                (gen i64 (if (and (>= fs 0) (< fs 16)) (load-u64 doms (+ (* fs 1256) 400)) 0))
+                (rdy i64 (if (and (>= fs 0) (< fs 16)) (load-u32 doms (+ (* fs 1256) 392)) 0)))
+            (put-u64! fc 0 rid) (put-u64! fc 8 res) (put-u64! fc 16 ec) (put-u64! fc 24 f6)
+            (put-u64! fc 32 f10) (put-u64! fc 40 f7) (put-u64! fc 48 f18) (put-u64! fc 56 infl)
+            (put-u64! fc 64 gen) (put-u64! fc 72 rdy)
+            (return 0)))
+        (return -1)))
+
+    ;; Test-only Cut-1 race injection helper inside spawn_from_snapshot:
+    ;; op_prev: op(low 8) | (prev_st << 8) | (slot << 16).
+    ;; op=0: saves st[ks].state and sets DS_DYING(6), returns prev_st;
+    ;; op=1: restores st[ks].state to prev_st and returns 1 if files is ready & slot is DS_FREE.
+    (def kcap_test_leaf_spawn_cut1 ((doms (slice u8)) (st (slice u8 mut)) (ks i64) (op_prev i64)) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 4096) (< ks 0) (>= ks 16)) (return 0))
+      (let ((op i64 (bit-and op_prev 255)) (prev i64 (bit-and (shr op_prev 8) 255))
+            (slot i64 (bit-and (shr op_prev 16) 15)))
+        (if (= op 0)
+          (let ((old i64 (load-u32 st (shl ks 8))))
+            (put-u32! st (shl ks 8) 6) (fence-seq) (return old)))
+        (if (= op 1)
+          (let ((saw i64 0) (s i64 0))
+            (while (< s 16)
+              (let ((o i64 (* s 1256)) (ds i64 (load-u32 st (shl s 8))))
+                (if (and (!= (load-u32 doms (+ o 72)) 0) (or (= ds 1) (= ds 2) (= ds 4))
+                         (= (load-u32 doms (+ o 368)) 3) (= (load-u32 doms (+ o 392)) 1)
+                         (= (load-u32 st (shl slot 8)) 0))
+                  (set! saw 1)))
+              (set! s (+ s 1)))
+            (put-u32! st (shl ks 8) prev) (fence-seq) (return saw)))
+        (return 0)))))
+
+;; Full Ring-0 Capstone Kernel TEST-ONLY Typed Alien-S leaf module (13 leaves).
 (def xa-kcap-test-mod-src ()
-  (append (xa-kcap-test-src-p1) (xa-kcap-test-src-p2) (xa-kcap-test-src-p3)))
+  (append (xa-kcap-test-src-p1) (xa-kcap-test-src-p2) (xa-kcap-test-src-p3) (xa-kcap-test-src-p4)))
 
 ;; Emits the Ring-0 Capstone Kernel TEST-ONLY leaf blob (.alien.kern) and x86-64 MIR dump.
 (def xa-kcap-test-emit (raw wrapper dump) !fs-rw

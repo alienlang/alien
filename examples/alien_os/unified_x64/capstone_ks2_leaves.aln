@@ -1,0 +1,671 @@
+;; Freestanding Typed Alien-S Keystore Syscall & AOSK Lifecycle Leaves (Wave 19C shard).
+;; Appended into xa-ks-mod-src (capstone-ks-leaves.elf) so all leaves share anchor/state/tx leaves
+;; via acyclic call-leaf and verify dual-arch --strict-unpriv on x86-64 and AArch64.
+;;
+;; KsSysCtx (1312 B): admit_args[184]@0, cap_snap[56]@184, anc0[112]@240, anc1[112]@352, anc2[112]@464,
+;; gen_root[32]@576, manifest_root[32]@608, got_root[32]@640, sh[32]@672, c8_args[80]@704,
+;; m_meta[72]@784, hdr[104]@856, req64[64]@960, rsp64[64]@1024,
+;; scalars@1088: op@1088 pc@1096 cslot@1104 cdom@1112 cgen@1120 buf_va@1128 buf_len@1136 bm_rdy@1144
+;;   frozen@1152 dead@1160 aosu1@1168 eff_svn@1176 slot@1184 last_rc@1192 req_z@1200 rsp_z@1208
+;;   ret_rc@1216 ret_rdx@1224 a0@1232 a1@1240 a2@1248 a3@1256 outcome@1264 delta@1272 burned@1280
+;;   free_lba@1288 stage_hi@1296 sflags@1304.
+
+;; Offset-aware KsSysCtx anchor, admit, reconcile, and completion helpers.
+(def xa-ks2-util-src ()
+  '(;; Records syscall completion fields in ctx (ret_rc, ret_rdx, req_z, rsp_z) and returns 0 (DONE).
+    (def ks2_done ((ctx (slice u8 mut)) (rc i64) (rdx i64) (rz_pz i64)) -> i64
+      (put-u64! ctx 1216 rc)
+      (put-u64! ctx 1224 rdx)
+      (put-u64! ctx 1200 (shr rz_pz 32))
+      (put-u64! ctx 1208 (bit-and rz_pz 4294967295))
+      (return 0))
+
+    ;; Sets ctx action args (a0..a3), next pc, and returns action code act.
+    (def ks2_act ((ctx (slice u8 mut)) (act_pc i64) (a0 i64) (a1 i64) (a2_a3 i64)) -> i64
+      (put-u64! ctx 1096 (bit-and act_pc 65535))
+      (put-u64! ctx 1232 a0) (put-u64! ctx 1240 a1)
+      (put-u64! ctx 1248 (shr a2_a3 32)) (put-u64! ctx 1256 (bit-and a2_a3 4294967295))
+      (return (shr act_pc 16)))
+
+    ;; Builds next 112-B TPM_H_FRESH anchor inside ctx from coff to noff (cn = (coff<<16)|noff).
+    ;; ka1 = (kind<<32)|a1; matches ks_leaf_anchor_step bit-for-bit.
+    (def ks2_anc_step ((ctx (slice u8 mut)) (cn i64) (ka1 i64) (a0 i64)) -> i64
+      (let ((_ i64 0) (co i64 (shr cn 16)) (no i64 (bit-and cn 65535))
+            (kind i64 (shr ka1 32)) (a1 i64 (bit-and ka1 4294967295)))
+        (if (or (= kind 0) (= kind 2) (= kind 8))
+          (let ((cf i64 (load-u64 ctx (+ co 48))) (pf i64 (load-u64 ctx (+ co 104))))
+            (set! _ (call-leaf ks_self_copy ctx no co 112))
+            (put-u64! ctx (+ no 48) (if (or (= kind 0) (u> pf cf)) pf cf))
+            (put-u64! ctx (+ no 56) 0) (put-u64! ctx (+ no 64) 0)
+            (set! _ (call-leaf ks_zero_range ctx (+ no 72) 32))
+            (put-u64! ctx (+ no 104) 0) (return 0)))
+        (if (or (= kind 1) (= kind 7))
+          (let ((ng i64 (if (= kind 1) (load-u64 ctx (+ co 64)) a0)))
+            (set! _ (call-leaf ks_zero_range ctx no 112))
+            (put! ctx no 1) (put-u64! ctx (+ no 8) ng)
+            (set! _ (call-leaf ks_self_copy ctx (+ no 16) (+ co 72) 32))
+            (put-u64! ctx (+ no 48) (load-u64 ctx (+ co 104))) (return 0)))
+        (if (= kind 3)
+          (let ((of i64 (load-u64 ctx (+ co 48))))
+            (set! _ (call-leaf ks_self_copy ctx no co 112))
+            (put-u64! ctx (+ no 56) 3) (put-u64! ctx (+ no 64) 1)
+            (set! _ (call-leaf ks_zero_range ctx (+ no 72) 32))
+            (put-u64! ctx (+ no 104) (+ of 3)) (return 0)))
+        (if (= kind 4)
+          (let ((of i64 (load-u64 ctx (+ co 48))))
+            (set! _ (call-leaf ks_zero_range ctx no 16))
+            (set! _ (call-leaf ks_zero_range ctx (+ no 48) 64))
+            (put! ctx no 1) (put-u64! ctx (+ no 8) 1) (put-u64! ctx (+ no 48) (+ of 3)) (return 0)))
+        (if (= kind 5)
+          (let ((cf i64 (load-u64 ctx (+ co 48))))
+            (set! _ (call-leaf ks_self_copy ctx no co 112))
+            (put-u64! ctx (+ no 56) 1) (put-u64! ctx (+ no 64) a0)
+            (set! _ (call-leaf ks_zero_range ctx (+ no 72) 32))
+            (put-u64! ctx (+ no 104) (+ cf a1)) (return 0)))
+        (if (= kind 6)
+          (progn
+            (set! _ (call-leaf ks_self_copy ctx no co 72))
+            (put-u64! ctx (+ no 56) 2)
+            (put-u64! ctx (+ no 104) (load-u64 ctx (+ co 104))) (return 0)))
+        (return -1)))
+
+    ;; Encodes 56-B reconcile output into ctx.rsp64[0..56) from st.cur_anchor (from_st=1) or ctx[aoff..] (from_st=0).
+    (def ks2_enc_rec ((ctx (slice u8 mut)) (st (slice u8)) (from_st i64) (aoff i64)) -> i64
+      (let ((_ i64 (call-leaf ks_zero_range ctx 1024 56)))
+        (if (!= from_st 0)
+          (progn
+            (put-u64! ctx 1024 (load-u64 st 120)) (put-u64! ctx 1032 (load-u64 st 160))
+            (set! _ (call-leaf ks_copy_range ctx st (bit-or (shl 1040 24) 128) 32))
+            (put-u32! ctx 1072 (load-u32 st 168)) (put! ctx 1076 (at st 112)))
+          (progn
+            (put-u64! ctx 1024 (load-u64 ctx (+ aoff 8))) (put-u64! ctx 1032 (load-u64 ctx (+ aoff 48)))
+            (set! _ (call-leaf ks_self_copy ctx 1040 (+ aoff 16) 32))
+            (put-u32! ctx 1072 (load-u32 ctx (+ aoff 56))) (put! ctx 1076 (at ctx aoff))))
+        (return 0)))
+
+    ;; Packs 80-B cap_aosk_fresh_admit args at ctx[704..784) from dgen, agen, and flags (b0=rmatch, b1=blk, b2=frozen).
+    (def ks2_pack_c8 ((ctx (slice u8 mut)) (dgen i64) (agen i64) (fl i64)) -> i64
+      (let ((_ i64 (call-leaf ks_zero_range ctx 704 80)))
+        (put-u64! ctx 704 1) (put-u64! ctx 736 dgen) (put-u64! ctx 744 agen)
+        (put-u64! ctx 752 (bit-and fl 1)) (put-u64! ctx 760 (bit-and (shr fl 1) 1))
+        (put-u64! ctx 776 (bit-and (shr fl 2) 1))
+        (return 0)))
+
+    ;; Builds 184-B cap_ks_op_admit args at ctx[0..184) from ctx.cap_snap@184, ctx scalars, and st.tx.tx_token.
+    (def ks2_build_admit ((ctx (slice u8 mut)) (st (slice u8))) -> i64
+      (let* ((_ i64 (call-leaf ks_zero_range ctx 0 184))
+             (op i64 (load-u64 ctx 1088)) (ep i64 (load-u32 ctx 200))
+             (sm i64 (if (or (u<= op 4)
+                             (and (= (load-u64 ctx 212) 5280265307868581697)
+                                  (= (load-u64 ctx 220) 72057594041290319))) 1 0)))
+        (put-u64! ctx 0 op) (put-u64! ctx 8 (load-u64 ctx 1112)) (put-u64! ctx 16 (load-u64 ctx 1120))
+        (put-u64! ctx 24 (at ctx 236)) (put-u64! ctx 32 1)
+        (put-u64! ctx 40 (load-u32 ctx 192)) (put-u64! ctx 48 (load-u32 ctx 196))
+        (put-u64! ctx 56 ep) (put-u64! ctx 64 ep)
+        (put-u64! ctx 72 (load-u32 ctx 228)) (put-u64! ctx 80 (load-u32 ctx 232))
+        (put-u64! ctx 104 sm) (put-u64! ctx 144 (load-u64 ctx 1144))
+        (put-u64! ctx 152 (if (!= (load-u64 st 15096) 0) 1 0))
+        (put-u64! ctx 160 (load-u64 ctx 1152)) (put-u64! ctx 168 (load-u64 ctx 1160))
+        (put-u64! ctx 176 1)
+        (return 0)))))
+
+;; Basic Keystore opcodes: COUNTER_READ (1), COUNTER_ADVANCE (2), CAP_MINT (3), CAP_REVOKE (4), ATTACH_READ (13).
+(def xa-ks2-ops-a-src ()
+  '(;; Drives opcodes 1, 2, 3, 4, and 13 on KsSysCtx + KsR3State.
+    (def ks2_op_basic ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0) (op i64 (load-u64 ctx 1088)) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+        ;; op=1 COUNTER_READ or op=13 ATTACH_READ
+        (if (or (= op 1) (= op 13))
+          (progn
+            (if (= pc 11)
+              (progn
+                (if (= op 1) (put-u64! ctx 1024 (load-u64 ctx 1176))
+                  (set! _ (call-leaf ks2_enc_rec ctx st 1 0)))
+                (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 12) 1 (if (= op 1) 8 56) 0))))
+            (let ((l i64 (if (= op 1) 8 56)))
+              (return (call-leaf ks2_done ctx (if (!= rc 0) 0 -14) (if (!= rc 0) 0 -1) l)))))
+        ;; op=2 COUNTER_ADVANCE
+        (if (= op 2)
+          (progn
+            (if (= pc 11)
+              (let ((tgt i64 (load-u64 ctx 960)) (a1 i64 (load-u64 ctx 1168)) (ef i64 (load-u64 ctx 1176)))
+                (put-u64! ctx 112 tgt) (put-u64! ctx 120 a1) (put-u64! ctx 128 ef)
+                (if (or (!= tgt a1) (u< a1 ef) (u> (- a1 ef) 16))
+                  (return (call-leaf ks2_done ctx -1 -1 (shl 8 32))))
+                (put-u64! ctx 1272 (- a1 ef))
+                (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 12) 0 0 0))))
+            (if (= pc 12)
+              (progn
+                (if (!= rc 1) (return (call-leaf ks2_done ctx -1 -1 (shl 8 32))))
+                (if (= (load-u64 ctx 1272) 0)
+                  (progn (put-u64! ctx 1024 (load-u64 ctx 1176))
+                         (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 16) 1 8 0))))
+                (return (call-leaf ks2_act ctx (bit-or (shl 5 16) 13) 0 0 0))))
+            (if (= pc 13)
+              (progn
+                (if (= rc 0) (return (call-leaf ks2_done ctx -1 -1 (shl 8 32))))
+                (if (!= (bit-and (load-u32 ctx 232) 1) 0)
+                  (progn (put-u64! ctx 1280 1) (return (call-leaf ks2_act ctx (bit-or (shl 5 16) 14) 2 (load-u64 ctx 1184) 0))))
+                (put-u64! ctx 1264 0)
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 15) 2 0 0))))
+            (if (= pc 14)
+              (progn (put-u64! ctx 1264 0) (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 15) 2 0 0))))
+            (if (= pc 15)
+              (progn
+                (if (!= rc 0) (return (call-leaf ks2_act ctx (bit-or (shl 5 16) 17) 1 0 0)))
+                (let ((done i64 (+ (load-u64 ctx 1264) 1)))
+                  (put-u64! ctx 1264 done) (put-u64! ctx 1176 (+ (load-u64 ctx 1176) 1))
+                  (if (< done (load-u64 ctx 1272)) (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 15) 2 0 0)))
+                  (return (call-leaf ks2_act ctx (bit-or (shl 5 16) 18) 1 1 0)))))
+            (if (= pc 17) (return (call-leaf ks2_done ctx -119 2 (shl 8 32))))
+            (if (= pc 18)
+              (progn (put-u64! ctx 1024 (load-u64 ctx 1176)) (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 16) 1 8 0))))
+            (let ((fc i64 (if (or (> (load-u64 ctx 1272) 0) (!= (load-u64 ctx 1280) 0)) 3 -1)))
+              (return (call-leaf ks2_done ctx (if (!= rc 0) 0 -14) (if (!= rc 0) 0 fc) (bit-or (shl 8 32) 8))))))
+        ;; op=3 CAP_MINT
+        (if (= op 3)
+          (progn
+            (if (= pc 11)
+              (let ((tdom i64 (load-u32 ctx 960)) (rmask i64 (load-u32 ctx 964))
+                    (rfl i64 (load-u32 ctx 968)) (rsv i64 (load-u32 ctx 972)))
+                (if (or (!= rsv 0) (u>= tdom 16)) (return (call-leaf ks2_done ctx -22 -1 (shl 32 32))))
+                (let ((sm i64 (if (= (call-leaf ks_range_zero_p ctx 212 16) 1) 1 0)))
+                  (if (= sm 0)
+                    (let ((i i64 0) (d i64 0))
+                      (while (< i 16) (set! d (bit-or d (bit-xor (at ctx (+ 212 i)) (at ctx (+ 976 i))))) (set! i (+ i 1)))
+                      (if (= d 0) (set! sm 1))))
+                  (put-u64! ctx 88 rmask) (put-u64! ctx 96 rfl) (put-u64! ctx 104 sm))
+                (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 12) 0 0 0))))
+            (if (= pc 12)
+              (progn
+                (if (!= rc 1)
+                  (let ((bad i64 (bit-and (load-u32 ctx 968) 4294967294)))
+                    (return (call-leaf ks2_done ctx (if (!= bad 0) -22 -1) -1 (shl 32 32)))))
+                (return (call-leaf ks2_act ctx (bit-or (shl 5 16) 13) 3 (load-u32 ctx 960) 0))))
+            (if (= pc 13)
+              (progn
+                (if (< rc 0) (return (call-leaf ks2_done ctx rc -1 (shl 32 32))))
+                (put-u64! ctx 1264 rc) (put-u64! ctx 1024 rc)
+                (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 14) 1 8 0))))
+            (if (= pc 14)
+              (progn
+                (if (!= rc 0) (return (call-leaf ks2_done ctx 0 0 (bit-or (shl 32 32) 8))))
+                (put-u64! ctx 1096 15) (put-u64! ctx 1232 4) (put-u64! ctx 1240 2)
+                (put-u64! ctx 1248 (load-u64 ctx 1264)) (put-u64! ctx 1256 0) (return 5)))
+            (return (call-leaf ks2_done ctx -14 -1 (bit-or (shl 32 32) 8)))))
+        ;; op=4 CAP_REVOKE
+        (if (= op 4)
+          (progn
+            (if (= pc 11)
+              (let ((anc i64 (bit-or (shl (load-u64 ctx 1184) 32) (load-u32 ctx 200))))
+                (put-u64! ctx 1248 (load-u64 ctx 960)) (put-u64! ctx 1256 anc)
+                (put-u64! ctx 1096 12) (put-u64! ctx 1232 4) (put-u64! ctx 1240 0) (return 5)))
+            (if (= pc 12)
+              (progn
+                (if (< rc 0) (return (call-leaf ks2_done ctx -118 -1 (shl 8 32))))
+                (put-u64! ctx 136 (if (= rc 1) 1 0))
+                (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 13) 0 0 0))))
+            (if (= pc 13)
+              (progn
+                (if (!= rc 1) (return (call-leaf ks2_done ctx -1 -1 (shl 8 32))))
+                (put-u64! ctx 1248 (load-u64 ctx 960)) (put-u64! ctx 1256 0)
+                (put-u64! ctx 1096 14) (put-u64! ctx 1232 4) (put-u64! ctx 1240 1) (return 5)))
+            (return (call-leaf ks2_done ctx 0 0 (shl 8 32)))))
+        (return (call-leaf ks2_done ctx -22 -1 0))))))
+
+;; AOSK RECONCILE (5), GENESIS (12), and RESERVE (6) state machines.
+(def xa-ks2-ops-b-src ()
+  '(;; Drives KS_OP_AOSK_RECONCILE (5) on KsSysCtx + KsR3State.
+    (def ks2_op_reconcile ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+        (if (= pc 11) (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 12) 0 1 0)))
+        (if (= pc 12)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx rc 2 0)))
+            (put-u64! ctx 1264 0)
+            (let ((pst i64 (load-u64 ctx 296)))
+              (if (= (at ctx 240) 0)
+                (progn
+                  (if (= pst 3)
+                    (progn
+                      (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) 0 0))
+                      (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 13) 1 0 0))))
+                  (set! _ (call-leaf ks_copy_range st ctx (bit-or (shl 112 24) 240) 112))
+                  (set! _ (call-leaf ks2_enc_rec ctx st 1 0))
+                  (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 22) 1 56 0))))
+              (if (= pst 2)
+                (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 14) 0 (load-u64 ctx 304) (shl 1 32))))
+              (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 16) 0 (load-u64 ctx 248) 0)))))
+        (if (= pc 13)
+          (progn
+            (if (= rc 0) (return (call-leaf ks2_done ctx -119 2 0)))
+            (set! _ (call-leaf ks_self_copy ctx 240 352 112))
+            (put-u64! ctx 1264 3)
+            (set! _ (call-leaf ks_copy_range st ctx (bit-or (shl 112 24) 240) 112))
+            (set! _ (call-leaf ks2_enc_rec ctx st 1 0))
+            (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 22) 1 56 0))))
+        (if (= pc 14)
+          (progn
+            (if (!= rc 0)
+              (let ((pg i64 (load-u64 ctx 304)))
+                (set! _ (call-leaf ks2_pack_c8 ctx pg pg (bit-or 3 (if (!= (load-u64 ctx 1152) 0) 4 0))))
+                (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 15) 1 0 0))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 16) 0 (load-u64 ctx 248) 0))))
+        (if (= pc 15)
+          (progn
+            (if (= rc 1)
+              (progn
+                (put-u64! ctx 1304 1)
+                (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (shl 1 32) 0))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 19) 1 0 0))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 16) 0 (load-u64 ctx 248) 0))))
+        (if (= pc 16)
+          (progn
+            (if (!= rc 0)
+              (let ((cg i64 (load-u64 ctx 248)))
+                (set! _ (call-leaf ks2_pack_c8 ctx cg cg (bit-or 3 (if (!= (load-u64 ctx 1152) 0) 4 0))))
+                (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 17) 1 0 0))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 18) 10 0 (bit-or (shl 0 32) 2)))))
+        (if (= pc 17)
+          (progn
+            (if (!= rc 1) (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 18) 10 0 (bit-or (shl 0 32) 2))))
+            (let ((pst i64 (load-u64 ctx 296)))
+              (if (or (= pst 1) (= pst 2))
+                (progn
+                  (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (shl 2 32) 0))
+                  (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 19) 1 0 0))))
+              (set! _ (call-leaf ks_copy_range st ctx (bit-or (shl 112 24) 240) 112))
+              (set! _ (call-leaf ks_self_copy st 224 7656 7432))
+              (set! _ (call-leaf ks_zero_range st 7656 7432))
+              (set! _ (call-leaf ks_leaf_r3_state_op st 11 0 0))
+              (let* ((ag i64 (load-u64 ctx 248))
+                     (bm i64 (if (and (>= (load-u64 ctx 1104) 16) (u> ag 1)) 0 1)))
+                (put-u64! ctx 1096 21) (put-u64! ctx 1232 13) (put-u64! ctx 1240 (bit-or bm 8))
+                (put-u64! ctx 1248 ag) (put-u64! ctx 1256 1) (return 4)))))
+        (if (= pc 18) (progn (set! _ (call-leaf ks_zero_range st 7656 7432)) (return (call-leaf ks2_done ctx -121 2 0))))
+        (if (= pc 19)
+          (progn
+            (if (= rc 0) (progn (set! _ (call-leaf ks_zero_range st 7656 7432))
+                                (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 20) 10 0 (bit-or (shl 0 32) 2)))))
+            (set! _ (call-leaf ks_self_copy ctx 240 352 112))
+            (put-u64! ctx 1264 3)
+            (set! _ (call-leaf ks_copy_range st ctx (bit-or (shl 112 24) 240) 112))
+            (set! _ (call-leaf ks_self_copy st 224 7656 7432))
+            (set! _ (call-leaf ks_zero_range st 7656 7432))
+            (set! _ (call-leaf ks_leaf_r3_state_op st 11 0 0))
+            (let* ((ag i64 (load-u64 ctx 248))
+                   (bm i64 (if (and (>= (load-u64 ctx 1104) 16) (u> ag 1)) 0 1)))
+              (put-u64! ctx 1096 21) (put-u64! ctx 1232 13) (put-u64! ctx 1240 (bit-or bm 8))
+              (put-u64! ctx 1248 ag) (put-u64! ctx 1256 1) (return 4))))
+        (if (= pc 20) (return (call-leaf ks2_done ctx -119 2 0)))
+        (if (= pc 21)
+          (progn
+            (set! _ (call-leaf ks2_enc_rec ctx st 1 0))
+            (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 22) 1 56 0))))
+        (let ((oc i64 (load-u64 ctx 1264)))
+          (return (call-leaf ks2_done ctx (if (!= rc 0) 0 -14)
+                             (if (!= rc 0) oc (if (= oc 3) 3 1)) 56)))))))
+
+;; AOSK GENESIS (12) and RESERVE (6) state machine.
+(def xa-ks2-ops-b2-src ()
+  '(;; Drives KS_OP_AOSK_GENESIS (12) and KS_OP_AOSK_RESERVE (6) on KsSysCtx + KsR3State.
+    (def ks2_op_gen_res ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0) (op i64 (load-u64 ctx 1088)) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+        (if (= op 12)
+          (progn
+            (if (= pc 11) (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 12) 0 0 0)))
+            (if (= pc 12)
+              (progn
+                (if (!= rc 0) (return (call-leaf ks2_done ctx -119 2 0)))
+                (if (!= (at ctx 240) 0) (return (call-leaf ks2_done ctx -1 -1 0)))
+                (if (or (!= (load-u64 ctx 296) 0) (u>= (+ (load-u64 ctx 288) 3) 16777216))
+                  (return (call-leaf ks2_done ctx -121 -1 0)))
+                (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (shl 3 32) 0))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 13) 1 0 0))))
+            (if (= pc 13)
+              (progn
+                (if (= rc 0) (return (call-leaf ks2_done ctx -119 2 0)))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 14) 3 0 0))))
+            (if (= pc 14)
+              (progn
+                (set! _ (call-leaf ks_self_copy ctx 480 576 32))
+                (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 464) (shl 4 32) 0))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 15) 1 1 0))))
+            (if (= pc 15)
+              (progn
+                (if (= rc 0) (return (call-leaf ks2_done ctx -119 2 0)))
+                (set! _ (call-leaf ks_copy_range st ctx (bit-or (shl 112 24) 464) 112))
+                (set! _ (call-leaf ks_zero_range st 224 7432))
+                (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 16) 13 9 (bit-or (shl 1 32) 1)))))
+            (if (= pc 16)
+              (progn
+                (set! _ (call-leaf ks2_enc_rec ctx st 0 464))
+                (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 17) 1 48 0))))
+            (return (call-leaf ks2_done ctx (if (!= rc 0) 0 -14) (if (!= rc 0) 0 3) 48))))
+        ;; op=6 RESERVE
+        (if (= pc 11)
+          (let ((bc i64 (load-u32 ctx 968)) (rsv i64 (load-u32 ctx 972)))
+            (if (or (!= rsv 0) (< bc 1) (> bc 64)) (return (call-leaf ks2_done ctx -22 -1 (shl 16 32))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 12) 0 0 0))))
+        (if (= pc 12)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx -119 2 (shl 16 32))))
+            (let ((ng i64 (load-u64 ctx 960)) (bc i64 (load-u32 ctx 968))
+                  (cg i64 (load-u64 ctx 248)) (cf i64 (load-u64 ctx 288)))
+              (if (or (!= (at ctx 240) 1) (!= (load-u64 ctx 296) 0) (!= ng (+ cg 1)) (u>= (+ cf bc) 16777216))
+                (return (call-leaf ks2_done ctx -121 -1 (shl 16 32))))
+              (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (bit-or (shl 5 32) bc) ng))
+              (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 13) 1 0 0)))))
+        (if (= pc 13)
+          (progn
+            (if (= rc 0) (return (call-leaf ks2_done ctx -119 2 (shl 16 32))))
+            (let* ((tok i64 (+ (load-u64 st 15088) 1))
+                   (cfl i64 (load-u64 ctx 400)) (lfl i64 (load-u64 ctx 456)))
+              (set! _ (call-leaf ks_zero_range st 15140 8996))
+              (put-u64! st 15088 tok) (put-u64! st 15096 tok)
+              (put-u64! st 15104 (load-u64 ctx 416)) (put-u64! st 15112 (load-u64 ctx 1120))
+              (put-u32! st 15120 (load-u64 ctx 1112)) (put-u32! st 15124 1)
+              (put-u32! st 15128 cfl) (put-u32! st 15132 lfl) (put-u32! st 15136 cfl)
+              (put-u64! ctx 1024 tok) (put-u64! ctx 1032 cfl) (put-u64! ctx 1040 lfl))
+            (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 14) 1 0 0))))
+        (if (= pc 14) (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 15) 1 24 0)))
+        (if (= pc 15)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx 0 0 (bit-or (shl 16 32) 24))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 16) 4 0 0))))
+        (return (call-leaf ks2_done ctx -14 (if (= rc 0) 1 2) (bit-or (shl 16 32) 24)))))))
+
+;; AOSK SEAL_BLOCK (7), UNSEAL_BLOCK (8), STAGE_ROOT (9), COMMIT (10), and ABORT (11) state machines.
+(def xa-ks2-ops-c-src ()
+  '(;; Drives KS_OP_AOSK_SEAL_BLOCK (7) and KS_OP_AOSK_UNSEAL_BLOCK (8) on KsSysCtx + KsR3State.
+    (def ks2_op_seal_unseal ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0) (op i64 (load-u64 ctx 1088)) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+        (if (= op 7)
+          (progn
+            (if (= pc 11)
+              (let* ((tok i64 (load-u64 ctx 960)) (bseq i64 (load-u32 ctx 968))
+                     (r1 i64 (load-u16 ctx 974)) (pl i64 (load-u32 ctx 976)) (r2 i64 (load-u32 ctx 980)))
+                (if (or (!= r1 0) (!= r2 0) (u> pl 4032) (u>= bseq 256))
+                  (return (call-leaf ks2_done ctx -22 -1 (shl 4056 32))))
+                (let ((nw i64 (load-u32 st 15128)))
+                  (if (or (= tok 0) (!= tok (load-u64 st 15096))
+                          (!= (load-u64 ctx 1112) (load-u32 st 15120)) (!= (load-u64 ctx 1120) (load-u64 st 15112))
+                          (= (load-u32 st 15124) 0) (u>= nw (load-u32 st 15132)) (u>= (load-u32 st 15140) 64))
+                    (return (call-leaf ks2_done ctx -121 -1 (shl 4056 32))))
+                  (let ((mw i64 (load-u64 st (+ 15144 (shl (shr bseq 6) 3)))))
+                    (if (!= (bit-and (shr mw (bit-and bseq 63)) 1) 0)
+                      (return (call-leaf ks2_done ctx -22 -1 (shl 4056 32)))))
+                  (put-u32! st 15128 (+ nw 1))
+                  (put-u64! ctx 1272 nw) (put-u64! ctx 1288 -1)
+                  (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 12) 1 nw 0)))))
+            (if (= pc 12)
+              (progn
+                (if (!= rc 0) (return (call-leaf ks2_done ctx rc -1 (bit-or (shl 4056 32) 4096))))
+                (if (and (>= (load-u64 ctx 1104) 16) (>= (load-u32 ctx 968) 1))
+                  (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 13) 2 (load-u64 ctx 1272) 0)))
+                (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 14) 1 4096 (shl 1 32)))))
+            (if (= pc 13)
+              (progn
+                (if (< rc 0) (return (call-leaf ks2_done ctx -12 -1 (bit-or (shl 4056 32) 4096))))
+                (put-u64! ctx 1288 rc)
+                (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 14) 1 4096 (shl 1 32)))))
+            (if (= pc 14)
+              (let ((fl i64 (load-u64 ctx 1288)))
+                (if (= rc 0)
+                  (progn
+                    (if (>= fl 0) (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 15) 3 fl 0)))
+                    (return (call-leaf ks2_done ctx -14 -1 (bit-or (shl 4056 32) 4096)))))
+                (put-u32! ctx 816 (if (>= fl 0) fl 256))
+                (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 16) 5 0 0))))
+            (if (= pc 15) (return (call-leaf ks2_done ctx -14 -1 (bit-or (shl 4056 32) 4096))))
+            (return (call-leaf ks2_done ctx 0 0 (bit-or (shl 4056 32) 4096)))))
+        ;; op=8 UNSEAL_BLOCK
+        (if (= pc 11) (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 12) 2 0 0)))
+        (if (= pc 12)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx rc -1 (bit-or (shl 4096 32) 4064))))
+            (set! _ (call-leaf ks_self_copy ctx 784 672 24))
+            ;; Verify membership against st.cur_man / st.cur_anchor
+            (let* ((cg i64 (load-u64 st 120)) (fg i64 (load-u64 ctx 784)) (bg i64 (load-u64 ctx 792))
+                   (bs i64 (load-u32 ctx 800)) (wc i64 (load-u32 ctx 804)) (ok i64 0))
+              (if (and (u< bs 256) (u<= fg cg) (u<= bg cg))
+                (if (= bs 0)
+                  (if (and (= fg cg) (= bg cg))
+                    (let ((i i64 0) (d i64 0))
+                      (while (< i 32) (set! d (bit-or d (bit-xor (at ctx (+ 824 i)) (at st (+ 128 i))))) (set! i (+ i 1)))
+                      (if (= d 0) (set! ok 1))))
+                  (let ((mg i64 (load-u64 st (+ 224 (shl bs 3))))
+                        (mw i64 (load-u32 st (+ (+ 224 2304) (shl bs 2)))))
+                    (if (and (!= mg 0) (= fg mg) (= bg mg) (= wc mw))
+                      (let ((i i64 0) (d i64 0) (to i64 (+ (+ 224 3328) (shl bs 4))))
+                        (while (< i 16) (set! d (bit-or d (bit-xor (at ctx (+ 808 i)) (at st (+ to i))))) (set! i (+ i 1)))
+                        (if (= d 0) (set! ok 1)))))))
+              (if (= ok 0) (return (call-leaf ks2_done ctx -121 -1 (bit-or (shl 4096 32) 4064)))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 13) 1 4064 (shl 1 32)))))
+        (return (call-leaf ks2_done ctx (if (!= rc 0) 0 -14) (if (!= rc 0) 0 -1) (bit-or (shl 4096 32) 4064)))))))
+
+;; AOSK STAGE_ROOT (9), COMMIT (10), and ABORT (11) state machines.
+(def xa-ks2-ops-c2-src ()
+  '(;; Drives KS_OP_AOSK_STAGE_ROOT (9) on KsSysCtx + KsR3State.
+    (def ks2_op_stage_root ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+        (if (= pc 11) (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 12) 0 0 3)))
+        (if (= pc 12)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx (if (= rc -1) -22 -121) -1 (shl 56 32))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 13) 0 0 4))))
+        (if (= pc 13)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx rc -1 (shl 56 32))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 14) 0 1 0))))
+        (if (= pc 14)
+          (progn
+            (if (!= rc 0) (return (call-leaf ks2_done ctx rc 2 (shl 56 32))))
+            (let* ((ng i64 (load-u64 ctx 968)) (pst i64 (load-u64 ctx 296)) (pg i64 (load-u64 ctx 304))
+                   (lo i64 (load-u32 st 15136)) (hi i64 (load-u32 st 15132)))
+              (if (or (!= pst 1) (!= pg ng))
+                (progn
+                  (if (and (!= pst 2) (= (load-u64 ctx 1152) 0))
+                    (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 15) 0 0 5)))
+                  (return (call-leaf ks2_done ctx -121 -1 (shl 56 32)))))
+              (if (or (u<= hi lo) (u> (- hi lo) 64))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 16) 4 0 0)))
+              (put-u32! st 15124 0) (put-u32! st 15128 0)
+              (put-u64! ctx 1296 hi)
+              (set! _ (call-leaf ks_zero_range ctx 608 32))
+              (if (>= (load-u64 ctx 1104) 16)
+                (progn
+                  (if (!= (call-leaf ks_leaf_apply_tx_st st (load-u32 ctx 1008)) 0)
+                    (return (call-leaf ks2_done ctx -121 -1 (shl 56 32))))
+                  (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 17) 3 ng (shl (- hi 1) 32)))))
+              (return (call-leaf ks2_act ctx (bit-or (shl 6 16) 17) 4 (if (!= (bit-and ng 1) 0) 0 1) 0)))))
+        (if (= pc 15) (return (call-leaf ks2_done ctx -121 -1 (shl 56 32))))
+        (if (= pc 16) (return (call-leaf ks2_done ctx -22 -1 (shl 56 32))))
+        (if (= pc 17)
+          (progn
+            (put-u32! st 15132 0)
+            (let* ((dgen i64 (load-u64 ctx 1240)) (fl i64 (load-u64 ctx 1248)))
+              (set! _ (call-leaf ks2_pack_c8 ctx dgen (load-u64 ctx 304)
+                                 (bit-or fl (if (!= (load-u64 ctx 1152) 0) 4 0))))
+              (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 18) 1 0 0)))))
+        (if (= pc 18)
+          (progn
+            (if (!= rc 1) (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 19) 4 0 0)))
+            (let* ((ng i64 (load-u64 ctx 968)) (cs i64 (load-u64 ctx 1104))
+                   (vsl i64 (if (< cs 16) (if (!= (bit-and ng 1) 0) 0 1) 2))
+                   (fl i64 (bit-or (bit-or (if (>= cs 16) 0 1) 2) (shl vsl 2))))
+              (put-u64! ctx 1096 20) (put-u64! ctx 1232 13) (put-u64! ctx 1240 fl)
+              (put-u64! ctx 1248 ng) (put-u64! ctx 1256 0) (return 4))))
+        (if (= pc 19) (return (call-leaf ks2_done ctx -121 -1 (shl 56 32))))
+        (if (= pc 20)
+          (progn
+            (set! _ (call-leaf ks_self_copy ctx 424 608 32))
+            (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (shl 6 32) 0))
+            (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 21) 1 0 0))))
+        (if (= rc 0) (return (call-leaf ks2_done ctx -119 2 (shl 56 32))))
+        (return (call-leaf ks2_done ctx 0 0 (shl 56 32)))))
+
+    ;; Drives KS_OP_AOSK_COMMIT (10) and KS_OP_AOSK_ABORT (11) on KsSysCtx + KsR3State.
+    (def ks2_op_commit_abort ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0) (op i64 (load-u64 ctx 1088)) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+        (if (= op 10)
+          (progn
+            (if (= pc 11)
+              (let ((tok i64 (load-u64 ctx 960)) (ng i64 (load-u64 ctx 968)))
+                (if (or (= tok 0) (!= tok (load-u64 st 15096)) (!= ng (load-u64 st 15104))
+                        (!= (load-u64 ctx 1112) (load-u32 st 15120)) (!= (load-u64 ctx 1120) (load-u64 st 15112)))
+                  (return (call-leaf ks2_done ctx -121 -1 (shl 16 32))))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 12) 5 0 0))))
+            (if (= pc 12)
+              (let ((ng i64 (load-u64 ctx 968)))
+                (if (or (!= rc 0) (!= (load-u64 ctx 296) 2) (!= (load-u64 ctx 304) ng))
+                  (return (call-leaf ks2_done ctx -121 -1 (shl 16 32))))
+                (set! _ (call-leaf ks2_anc_step ctx (bit-or (shl 240 16) 352) (shl 7 32) ng))
+                (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 13) 1 0 0))))
+            (if (= pc 13)
+              (progn
+                (if (= rc 0) (return (call-leaf ks2_done ctx -119 2 (shl 16 32))))
+                (set! _ (call-leaf ks_copy_range st ctx (bit-or (shl 112 24) 352) 112))
+                (set! _ (call-leaf ks_leaf_r3_state_op st 9 0 0))
+                (return (call-leaf ks2_act ctx (bit-or (shl 4 16) 14) 4 0 (shl 1 32)))))
+            (return (call-leaf ks2_done ctx 0 0 (shl 16 32)))))
+        ;; op=11 ABORT
+        (if (= pc 11)
+          (let ((tok i64 (load-u64 ctx 960)))
+            (if (or (= tok 0) (!= tok (load-u64 st 15096))
+                    (!= (load-u64 ctx 1112) (load-u32 st 15120)) (!= (load-u64 ctx 1120) (load-u64 st 15112)))
+              (return (call-leaf ks2_done ctx -121 -1 (shl 16 32))))
+            (return (call-leaf ks2_act ctx (bit-or (shl 3 16) 12) 4 0 0))))
+        (return (call-leaf ks2_done ctx rc (if (= rc 0) 0 2) (shl 16 32)))))))
+
+;; Entry leaf ks2_sys_step dispatching common prologue and all 13 SYS_KEYSTORE_OP opcodes.
+(def xa-ks2-entry-src ()
+  '(;; Entry leaf for SYS_KEYSTORE_OP (27) state machine on KsSysCtx + KsR3State. Returns 0 DONE or action 1..6.
+    (def ks2_sys_step ((ctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len ctx) 1312) (< (len st) 44616)) (return (call-leaf ks2_done ctx -22 -1 0)))
+        (let ((op i64 (load-u64 ctx 1088)) (pc i64 (load-u64 ctx 1096)) (rc i64 (load-u64 ctx 1192)))
+          (if (= pc 0)
+            (let* ((_b i64 (call-leaf ks2_build_admit ctx st))
+                   (spec i64 (call-leaf ks_leaf_op_spec op (load-u64 ctx 1144)
+                                        (if (!= (load-u64 st 15096) 0) 1 0)
+                                        (if (!= (load-u64 ctx 1128) 0) 1 0) (load-u64 ctx 1136))))
+              (if (< spec 0) (return (call-leaf ks2_done ctx (if (= spec -1) -22 -16) -1 0)))
+              (put-u64! ctx 1296 spec)
+              (if (!= (bit-and spec 1) 0) (return (call-leaf ks2_act ctx (bit-or (shl 2 16) 1) 0 0 0)))
+              (set! pc 2) (put-u64! ctx 1096 2)))
+          (if (= pc 1)
+            (progn
+              (if (!= rc 1) (return (call-leaf ks2_done ctx -1 -1 0)))
+              (set! pc 2) (put-u64! ctx 1096 2)))
+          (if (= pc 2)
+            (let ((spec i64 (load-u64 ctx 1296)))
+              (if (and (!= (bit-and spec 2) 0) (!= (load-u64 ctx 1144) 1))
+                (return (call-leaf ks2_done ctx -16 -1 0)))
+              (let ((inl i64 (shr spec 16)))
+                (if (> inl 0)
+                  (return (call-leaf ks2_act ctx (bit-or (shl 1 16) 10) 0 inl (shl (if (> inl 64) 1 0) 32))))
+                (set! pc 11) (put-u64! ctx 1096 11))))
+          (if (= pc 10)
+            (progn
+              (if (= rc 0) (return (call-leaf ks2_done ctx -14 -1 0)))
+              (set! pc 11) (put-u64! ctx 1096 11)))
+          (if (or (u<= op 4) (= op 13)) (return (call-leaf ks2_op_basic ctx st)))
+          (if (= op 5) (return (call-leaf ks2_op_reconcile ctx st)))
+          (if (or (= op 6) (= op 12)) (return (call-leaf ks2_op_gen_res ctx st)))
+          (if (or (= op 7) (= op 8)) (return (call-leaf ks2_op_seal_unseal ctx st)))
+          (if (= op 9) (return (call-leaf ks2_op_stage_root ctx st)))
+          (if (or (= op 10) (= op 11)) (return (call-leaf ks2_op_commit_abort ctx st)))
+          (return (call-leaf ks2_done ctx -22 -1 0)))))
+
+    ;; Drives kkeystore_stage1_preload_r3 across 2 manifest slots on pctx[0..7520) + KsR3State st[0..44616).
+    ;; pctx: pc@0 slot@8 s@16 min_lba@24 max_lba@32 batch_ok@40 all_ok@48 rc@56 a0@64 a1@72 sh[32]@80 sm[7432]@112.
+    ;; Returns 0 done, 1 DMA_READ(sec=a0,len=a1), 2 RW4K_SLOT(slot=a0), 3 UNSEAL_SLOT(slot=a0), 4 RW4K_BLK(sec=a0), 5 UNSEAL_BLK(from_dma=a0,off=a1).
+    (def ks2_preload_step ((pctx (slice u8 mut)) (st (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len pctx) 7544) (< (len st) 44616)) (return 0))
+        (let ((pc i64 (load-u64 pctx 0)) (sl i64 (load-u64 pctx 8)) (rc i64 (load-u64 pctx 56)))
+          (if (= pc 0)
+            (progn
+              (set! _ (call-leaf ks_leaf_r3_state_op st 14 0 0))
+              (put-u64! pctx 0 1) (put-u64! pctx 64 8208) (put-u64! pctx 72 8192) (return 1)))
+          (if (= pc 1)
+            (progn
+              (if (= rc 0)
+                (progn
+                  (put! st 96 1) (put! st 97 1) (put! st 98 1) (put! st 99 1)
+                  (put-u64! pctx 8 0) (put-u64! pctx 0 3) (put-u64! pctx 64 0) (return 3)))
+              (put-u64! pctx 8 0) (put-u64! pctx 0 2) (put-u64! pctx 64 0) (return 2)))
+          (if (= pc 2)
+            (progn
+              (if (= rc 0) (progn (put! st (+ 96 sl) 1) (put! st (+ 98 sl) 1)))
+              (if (= sl 0)
+                (progn (put-u64! pctx 8 1) (put-u64! pctx 64 1) (return 2)))
+              (put-u64! pctx 8 0) (put-u64! pctx 0 3) (put-u64! pctx 64 0) (return 3)))
+          (if (= pc 3)
+            (progn
+              (if (or (= (at st (+ 96 sl)) 0) (!= rc 0))
+                (progn
+                  (if (= sl 0)
+                    (progn (put-u64! pctx 8 1) (put-u64! pctx 64 1) (return 3)))
+                  (return 0)))
+              ;; Compute live_cnt, min_lba, max_lba over sm @ pctx[112..]
+              (let ((s i64 1) (lc i64 0) (mn i64 256) (mx i64 0))
+                (while (< s 256)
+                  (if (!= (load-u64 pctx (+ 112 (shl s 3))) 0)
+                    (let ((lba i64 (at pctx (+ (+ 112 2048) s))))
+                      (set! lc (+ lc 1))
+                      (if (< lba mn) (set! mn lba))
+                      (if (> lba mx) (set! mx lba))))
+                  (set! s (+ s 1)))
+                (put-u64! pctx 16 1) (put-u64! pctx 24 mn) (put-u64! pctx 32 mx)
+                (put-u64! pctx 40 0) (put-u64! pctx 48 1)
+                (if (and (> lc 1) (>= mx mn) (<= (shl (+ (- mx mn) 1) 12) 262144))
+                  (progn
+                    (put-u64! pctx 0 4)
+                    (put-u64! pctx 64 (+ 8208 (shl mn 3)))
+                    (put-u64! pctx 72 (shl (+ (- mx mn) 1) 12))
+                    (return 1)))
+                (set! pc 5) (put-u64! pctx 0 5))))
+          (if (= pc 4)
+            (progn
+              (put-u64! pctx 40 (if (= rc 0) 1 0))
+              (set! pc 5) (put-u64! pctx 0 5)))
+          (if (or (= pc 5) (= pc 6) (= pc 7))
+            (progn
+              (if (= pc 6)
+                (if (!= rc 0) (put-u64! pctx 48 0)
+                  (progn (put-u64! pctx 0 7) (put-u64! pctx 64 0) (put-u64! pctx 72 (load-u64 pctx 16)) (return 5))))
+              (if (= pc 7)
+                (progn
+                  (if (!= rc 0) (put-u64! pctx 48 0))
+                  (put-u64! pctx 16 (+ (load-u64 pctx 16) 1))))
+              (let ((s i64 (load-u64 pctx 16)) (ok i64 (load-u64 pctx 48)) (bok i64 (load-u64 pctx 40)))
+                (while (and (!= ok 0) (< s 256) (= (load-u64 pctx (+ 112 (shl s 3))) 0)) (set! s (+ s 1)))
+                (put-u64! pctx 16 s)
+                (if (and (!= ok 0) (< s 256))
+                  (let ((lba i64 (at pctx (+ (+ 112 2048) s))))
+                    (if (!= bok 0)
+                      (progn
+                        (put-u64! pctx 0 7) (put-u64! pctx 64 1)
+                        (put-u64! pctx 72 (bit-or (shl (- lba (load-u64 pctx 24)) 16) s)) (return 5)))
+                    (put-u64! pctx 0 6) (put-u64! pctx 64 (+ 8208 (shl lba 3))) (return 4)))
+                (if (!= ok 0) (put! st (+ 100 sl) 1))
+                (if (= sl 0)
+                  (progn (put-u64! pctx 8 1) (put-u64! pctx 0 3) (put-u64! pctx 64 1) (return 3)))
+                (return 0))))
+          (return 0))))))
+
+;; Combined Wave-19C Keystore syscall & AOSK lifecycle leaves (14 leaves).
+(def xa-ks2-src ()
+  (append (xa-ks2-util-src) (xa-ks2-ops-a-src) (xa-ks2-ops-b-src) (xa-ks2-ops-b2-src)
+          (xa-ks2-ops-c-src) (xa-ks2-ops-c2-src) (xa-ks2-entry-src)))
+
+;; Emits combined Ring-0 Keystore leaf blob (capstone_ks_leaves + capstone_ks2_leaves).
+(def xa-ks-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (append (xa-ks-mod-src) (xa-ks2-src)))
+                        "capstone_ks_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits combined Ring-0 Keystore AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-ks-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (append (xa-ks-mod-src) (xa-ks2-src))) out))

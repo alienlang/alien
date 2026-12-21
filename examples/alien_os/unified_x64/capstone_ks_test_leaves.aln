@@ -645,6 +645,31 @@
         (if (= mode 102) (return (call-leaf ks_test_m102 ctx st pc)))
         (if (= mode 103) (return (call-leaf ks_test_m103 ctx pc)))
         (if (= mode 104) (return (call-leaf ks_test_m104 ctx pc)))
+        (if (= mode 105)
+          (let ((_ i64 0) (rc i64 (load-u64 ctx 16)))
+            (if (= pc 0)
+              (progn
+                (set! _ (call-leaf ks_test_set_tag ctx 7088441935617089891 1751346789 0 0))
+                (put-u64! ctx 8 1) (put-u64! ctx 56 0) (put-u64! ctx 64 0) (return 17)))
+            (if (= pc 1)
+              (progn
+                (if (!= rc 0) (return -1))
+                (put-u64! ctx 96 0) (put-u64! ctx 104 0) (put-u64! ctx 8 2)
+                (put-u64! ctx 56 1) (put-u64! ctx 64 0) (return 17)))
+            (if (and (>= pc 2) (<= pc 55))
+              (let ((k i64 (load-u64 ctx 96)) (it i64 (load-u64 ctx 104)))
+                (if (< rc 0) (return -1))
+                (if (>= it 3) (put-u64! ctx (+ 112 (shl k 3)) (+ (load-u64 ctx (+ 112 (shl k 3))) rc)))
+                (let ((nit i64 (+ it 1)) (nk i64 k))
+                  (if (>= nit 18) (progn (set! nit 0) (set! nk (+ k 1))))
+                  (if (< nk 3)
+                    (progn
+                      (put-u64! ctx 96 nk) (put-u64! ctx 104 nit) (put-u64! ctx 8 (+ pc 1))
+                      (put-u64! ctx 56 (+ nk 1)) (put-u64! ctx 64 nit) (return 17)))
+                  (put-u64! ctx 8 56) (put-u64! ctx 56 4)
+                  (put-u64! ctx 64 (load-u64 ctx 112)) (put-u64! ctx 72 (load-u64 ctx 120))
+                  (put-u64! ctx 80 (load-u64 ctx 128)) (return 17))))
+            (return 0)))
         (if (= mode 106)
           (return (if (< pc 23) (call-leaf ks_test_m106_a ctx st pc)
                     (call-leaf ks_test_m106_b ctx st caps))))
@@ -728,10 +753,41 @@
         (if (= pc 14) (progn (put-u64! tc 104 7809067138498913646) (put-u64! tc 112 111477645407329) (put-u64! tc 120 0) (return 0)))
         (return -1)))
 
-    ;; Drives ktpm_run_w1_test modes 203 (pcr12), 204 (pcr13), 205 (lattice), 206 (wire26).
+    ;; Drives ktpm_run_w1_test modes 201 (spike) and 202 (crb errors) using CRB MMIO actions 12..13.
+    (def ktpm_test_m201_202 ((tc (slice u8 mut)) (mode i64) (pc i64)) -> i64
+      (let ((rc i64 (load-u64 tc 16)))
+        (if (= mode 201)
+          (progn
+            (if (= pc 0) (progn (put-u64! tc 8 1) (put-u64! tc 56 0) (put-u64! tc 64 0) (put-u64! tc 72 0) (put-u64! tc 80 0) (put-u64! tc 88 0) (put-u64! tc 96 256) (return 1)))
+            (if (= pc 1) (progn (if (!= rc 0) (return -1)) (put-u64! tc 8 2) (put-u64! tc 56 0) (return 12)))
+            (if (= pc 2) (progn (if (!= rc 0) (return -1)) (put-u64! tc 8 3) (put-u64! tc 56 4) (return 12)))
+            (if (= pc 3) (progn (put-u64! tc 8 4) (put-u64! tc 56 1) (return 12)))
+            (if (= pc 4) (progn (if (!= rc 0) (return -1)) (put-u64! tc 8 5) (put-u64! tc 56 2) (put-u64! tc 64 0) (put-u64! tc 72 68) (put-u64! tc 80 2) (return 12)))
+            (if (= pc 5) (progn (if (= rc 0) (return -1)) (put-u64! tc 8 6) (put-u64! tc 56 2) (put-u64! tc 64 0) (put-u64! tc 72 128) (put-u64! tc 80 4294967295) (return 12)))
+            (if (= pc 6) (progn (if (!= rc 0) (return -1)) (put-u64! tc 8 7) (put-u64! tc 56 0) (return 12)))
+            (if (= pc 7) (progn (if (!= rc 0) (return -1)) (put-u64! tc 8 8) (put-u64! tc 56 5) (return 12)))
+            (if (= pc 8) (progn (if (= rc 0) (return -1)) (put-u64! tc 8 9) (put-u64! tc 56 6) (return 12)))
+            (if (= pc 9)
+              (progn
+                (if (!= rc 0) (return -1))
+                (put-u64! tc 104 8313470296764409198) (put-u64! tc 112 1701538160) (put-u64! tc 120 0) (return 0)))
+            (return -1)))
+        (if (= pc 0) (progn (put-u64! tc 8 1) (put-u64! tc 56 7) (put-u64! tc 64 0) (put-u64! tc 72 1) (put-u64! tc 80 0) (put-u64! tc 88 0) (return 12)))
+        (if (= pc 1) (progn (if (= rc 0) (return -1)) (put-u64! tc 8 2) (put-u64! tc 56 7) (put-u64! tc 64 1) (put-u64! tc 72 0) (put-u64! tc 80 384) (put-u64! tc 88 2048) (return 12)))
+        (if (= pc 2) (progn (if (= rc 0) (return -1)) (put-u64! tc 8 3) (put-u64! tc 56 7) (put-u64! tc 64 1) (put-u64! tc 72 0) (put-u64! tc 80 384) (put-u64! tc 88 16) (return 12)))
+        (if (= pc 3) (progn (if (= rc 0) (return -1)) (put-u64! tc 8 4) (put-u64! tc 56 7) (put-u64! tc 64 1) (put-u64! tc 72 2) (put-u64! tc 80 0) (put-u64! tc 88 0) (return 12)))
+        (if (= pc 4) (progn (if (= rc 0) (return -1)) (put-u64! tc 8 5) (put-u64! tc 56 7) (put-u64! tc 64 1) (put-u64! tc 72 3) (put-u64! tc 80 0) (put-u64! tc 88 0) (return 12)))
+        (if (= pc 5)
+          (progn
+            (if (= rc 0) (return -1))
+            (put-u64! tc 104 7160548792157562222) (put-u64! tc 112 25202) (put-u64! tc 120 0) (return 0)))
+        (return -1)))
+
+    ;; Drives ktpm_run_w1_test modes 201 (spike), 202 (crb), 203 (pcr12), 204 (pcr13), 205 (lattice), 206 (wire26).
     (def ktpm_test_leaf_step ((tc (slice u8 mut))) -> i64
       (if (< (len tc) 568) (return -1))
       (let ((mode i64 (load-u64 tc 0)) (pc i64 (load-u64 tc 8)) (rc i64 (load-u64 tc 16)))
+        (if (or (= mode 201) (= mode 202)) (return (call-leaf ktpm_test_m201_202 tc mode pc)))
         (if (or (= mode 205) (= mode 206)) (return (call-leaf ktpm_test_m205_206 tc mode pc)))
         (if (= mode 203)
           (progn
