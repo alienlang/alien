@@ -1,0 +1,735 @@
+;;; Pure MessagePack binary framing validator (all 256 format bytes 0x00..0xff), strict
+;;; RFC 3629 UTF-8 span validator, canonical minimal-encoding checker, IEEE-754 NaN filter,
+;;; and 11 canonical checked encoders (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Opt-in Lean-4.36.0-extracted `&u8-vec` / `!u8-vec` / `!i64-vec` primitives with strictly
+;;; self-tail-recursive O(n) single-pass traversal (O(1) native call stack across x86-64,
+;;; AArch64, and Wasm32 `--wasm-no-tail-call`, zero GC allocations on steady-state reuse
+;;; via `msgpack-validate-into` and `msgpack-validate-with-stack`).
+;;;
+;;; Canonical minimal intervals (when `FLAG-CANONICAL = 1` is set):
+;;; - unsigned: pos fixint [0, 127], uint8 [128, 255], uint16 [256, 65535],
+;;;             uint32 [65536, 2^32-1], uint64 [2^32, 2^64-1].
+;;; - signed:   neg fixint [-32, -1], int8 [-128, -33], int16 [-32768, -129],
+;;;             int32 [-2^31, -32769], int64 [-2^63, -2^31-1]; non-negative values use unsigned.
+;;; - str:      fixstr [0, 31], str8 [32, 255], str16 [256, 65535], str32 [65536, 2^32-1].
+;;; - bin:      bin8 [0, 255], bin16 [256, 65535], bin32 [65536, 2^32-1].
+;;; - array/map: fix [0, 15], 16-bit [16, 65535], 32-bit [65536, 2^32-1].
+;;; - ext:      fixext {1, 2, 4, 8, 16}, ext8 ([0, 255] \ {1, 2, 4, 8, 16}),
+;;;             ext16 [256, 65535], ext32 [65536, 2^32-1].
+;;;
+;;; Error codes (-1..-9):
+;;; -1 invalid bounds / limits / flags / undersized stack
+;;; -2 unexpected EOF / truncated header or payload
+;;; -3 forbidden unused format byte 0xc1
+;;; -4 max nesting depth exceeded
+;;; -5 max item budget exceeded
+;;; -6 non-canonical / overlong encoding (under FLAG-CANONICAL)
+;;; -7 invalid RFC 3629 UTF-8 in string payload (under FLAG-UTF8-STRICT)
+;;; -8 forbidden IEEE-754 NaN float32/float64 (under FLAG-NO-NAN)
+;;; -9 trailing bytes after exact root item (msgpack-validate-exact)
+;;; Encoder `-into` contract: call the matching `msgpack-*-size` helper first; on invalid args,
+;;; UTF-8/NaN failure, or undersized buffer, `-into` returns `out` unchanged.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module msgpack_checked
+  (export msgpack-flag-canonical msgpack-flag-no-nan msgpack-flag-utf8-strict msgpack-flag-strict
+          msgpack-f32-nan? msgpack-f64-nan? msgpack-ext8-len-canon? msgpack-utf8-valid-span?
+          msgpack-stack-len msgpack-stack-new msgpack-stack-rc
+          msgpack-validate-into msgpack-validate-with-stack msgpack-validate-value
+          msgpack-validate-exact msgpack-validate-strict msgpack-validate-stream
+          msgpack-valid? msgpack-validate-checked
+          msgpack-uint-size msgpack-sint-size msgpack-str-hdr-size msgpack-bin-hdr-size
+          msgpack-array-hdr-size msgpack-map-hdr-size msgpack-ext-hdr-size
+          msgpack-encode-nil-into msgpack-encode-bool-into msgpack-encode-uint-into
+          msgpack-encode-sint-into msgpack-encode-str-into msgpack-encode-bin-into
+          msgpack-encode-array-hdr-into msgpack-encode-map-hdr-into msgpack-encode-ext-hdr-into
+          msgpack-encode-f32-bits-into msgpack-encode-f64-bits-into)
+  (import result :as res)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Big-Endian Wire Primitives (overflow-free, Lean-extractable)
+  ;; ==========================================================================
+
+  ;; Overflow-free bounded slice check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (>= blen 0) (>= pos 0) (<= pos blen) (>= n 0) (<= n (- blen pos))))
+
+  ;; Safe single-byte load from borrowed `&u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64-vec` load from borrowed `&i64-vec` preserving static bounds for Lean extraction.
+  (def- get-i64 ((stk &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len stk))) (i64-vec-ref stk i) 0))
+
+  ;; Safe `i64-vec` store into affine `!i64-vec` preserving static bounds for Lean extraction.
+  (def- put-i64 ((stk !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len stk))) (i64-vec-set stk i v) stk))
+
+  ;; Big-endian 16-bit unsigned load at `buf[p..p+2)`.
+  (def- read-be16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (* (get-u8 buf p) 256) (get-u8 buf (+ p 1))))
+
+  ;; Big-endian 32-bit unsigned load at `buf[p..p+4)`.
+  (def- read-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+          (* (get-u8 buf (+ p 2)) 256))
+       (get-u8 buf (+ p 3))))
+
+  ;; Big-endian 16-bit store into affine `!u8-vec` at `wp..wp+2`.
+  (def- write-be16 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let (((o0 !u8-vec) (put-u8 out wp (mod (/ v 256) 256))))
+      (put-u8 o0 (+ wp 1) (mod v 256))))
+
+  ;; Big-endian 32-bit store into affine `!u8-vec` at `wp..wp+4`.
+  (def- write-be32 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let* (((o0 !u8-vec) (put-u8 out wp (mod (/ v 16777216) 256)))
+           ((o1 !u8-vec) (put-u8 o0 (+ wp 1) (mod (/ v 65536) 256)))
+           ((o2 !u8-vec) (put-u8 o1 (+ wp 2) (mod (/ v 256) 256))))
+      (put-u8 o2 (+ wp 3) (mod v 256))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)`.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  ;; ==========================================================================
+  ;; 2. Flags Bitmask & IEEE-754 NaN / Canonical Predicates
+  ;; ==========================================================================
+
+  ;; Bit 0: enforce canonical minimal-width encodings across all MessagePack families.
+  (def msgpack-flag-canonical () -> i64 1)
+
+  ;; Bit 1: reject IEEE-754 NaN float32 and float64 payloads.
+  (def msgpack-flag-no-nan () -> i64 2)
+
+  ;; Bit 2: enforce strict RFC 3629 UTF-8 on all string payloads.
+  (def msgpack-flag-utf8-strict () -> i64 4)
+
+  ;; Strict profile bitmask: canonical + no-NaN + strict RFC 3629 UTF-8 (`1 | 2 | 4 = 7`).
+  (def msgpack-flag-strict () -> i64 7)
+
+  ;; True when `flags` only sets known bits `0..2` (`0 <= flags <= 7`).
+  (def- flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 7)))
+
+  ;; Extract `FLAG-CANONICAL` (bit 0) from `flags`.
+  (def- flag-canon? ((flags i64)) -> bool
+    (= (mod flags 2) 1))
+
+  ;; Extract `FLAG-NO-NAN` (bit 1) from `flags`.
+  (def- flag-no-nan? ((flags i64)) -> bool
+    (= (mod (/ flags 2) 2) 1))
+
+  ;; Extract `FLAG-UTF8-STRICT` (bit 2) from `flags`.
+  (def- flag-utf8? ((flags i64)) -> bool
+    (= (mod (/ flags 4) 2) 1))
+
+  ;; True iff 32-bit IEEE-754 big-endian bit pattern `bits` (`0..2^32-1`) is NaN (`exp == 0xff && frac != 0`).
+  (def msgpack-f32-nan? ((bits i64)) -> bool
+    (if (or (< bits 0) (> bits 4294967295))
+      nil
+      (let ((e (mod (/ bits 8388608) 256))
+            (m (mod bits 8388608)))
+        (and (= e 255) (> m 0)))))
+
+  ;; True iff 64-bit IEEE-754 big-endian `(hi, lo)` (`0..2^32-1` each) is NaN (`exp == 0x7ff && frac != 0`).
+  (def msgpack-f64-nan? ((hi i64) (lo i64)) -> bool
+    (if (or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295))
+      nil
+      (let ((e (mod (/ hi 1048576) 2048))
+            (fhi (mod hi 1048576)))
+        (and (= e 2047) (or (> fhi 0) (> lo 0))))))
+
+  ;; True iff `ext8` payload length `n` is canonical (`0..255` excluding `fixext` sizes `{1, 2, 4, 8, 16}`).
+  (def msgpack-ext8-len-canon? ((n i64)) -> bool
+    (and (>= n 0) (<= n 255)
+         (not (= n 1)) (not (= n 2)) (not (= n 4)) (not (= n 8)) (not (= n 16))))
+
+  ;; ==========================================================================
+  ;; 3. Strict RFC 3629 UTF-8 Streaming Validator (Zero-Alloc)
+  ;; ==========================================================================
+
+  ;; True when `buf[i]` is in-bounds of `buf[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)`.
+  (def- utf8-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True when `buf[pos..end)` is well-formed strict RFC 3629 UTF-8 (zero allocations).
+  (def msgpack-utf8-valid-span? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      nil
+      (utf8-loop buf pos end (- end pos))))
+
+  ;; ==========================================================================
+  ;; 4. Exact Format Byte Classification (0x00..0xff) & Scalar/Container Decoders
+  ;; ==========================================================================
+
+  ;; Validate string body `buf[p..p+slen)` against `end` and optional strict RFC 3629 UTF-8.
+  (def- validate-str-body ((buf &u8-vec) (p i64) (end i64) (slen i64) (flags i64)) -> i64
+    (cond
+      ((> slen (- end p)) -2)
+      ((and (flag-utf8? flags) (not (msgpack-utf8-valid-span? buf p (+ p slen)))) -7)
+      (t (+ p slen))))
+
+  ;; Validate non-container format bytes in `0x00..0xcb` (fixint, fixstr, nil, 0xc1, bool, bin, ext, float).
+  (def- validate-scalar-lo ((buf &u8-vec) (pos i64) (end i64) (b i64) (flags i64)) -> i64
+    (let ((rem (- end pos))
+          (canon (flag-canon? flags)))
+      (cond
+        ((<= b 127) (+ pos 1))
+        ((and (>= b 160) (<= b 191)) (validate-str-body buf (+ pos 1) end (- b 160) flags))
+        ((= b 192) (+ pos 1))
+        ((= b 193) -3)
+        ((or (= b 194) (= b 195)) (+ pos 1))
+        ((= b 196)
+         (if (< rem 2) -2
+           (let ((n (get-u8 buf (+ pos 1))))
+             (if (> n (- end (+ pos 2))) -2 (+ (+ pos 2) n)))))
+        ((= b 197)
+         (if (< rem 3) -2
+           (let ((n (read-be16 buf (+ pos 1))))
+             (cond ((and canon (< n 256)) -6) ((> n (- end (+ pos 3))) -2) (t (+ (+ pos 3) n))))))
+        ((= b 198)
+         (if (< rem 5) -2
+           (let ((n (read-be32 buf (+ pos 1))))
+             (cond ((and canon (< n 65536)) -6) ((> n (- end (+ pos 5))) -2) (t (+ (+ pos 5) n))))))
+        ((= b 199)
+         (if (< rem 3) -2
+           (let ((n (get-u8 buf (+ pos 1))))
+             (cond ((and canon (not (msgpack-ext8-len-canon? n))) -6)
+                   ((> n (- end (+ pos 3))) -2)
+                   (t (+ (+ pos 3) n))))))
+        ((= b 200)
+         (if (< rem 4) -2
+           (let ((n (read-be16 buf (+ pos 1))))
+             (cond ((and canon (< n 256)) -6) ((> n (- end (+ pos 4))) -2) (t (+ (+ pos 4) n))))))
+        ((= b 201)
+         (if (< rem 6) -2
+           (let ((n (read-be32 buf (+ pos 1))))
+             (cond ((and canon (< n 65536)) -6) ((> n (- end (+ pos 6))) -2) (t (+ (+ pos 6) n))))))
+        ((= b 202)
+         (cond
+           ((< rem 5) -2)
+           ((and (flag-no-nan? flags) (msgpack-f32-nan? (read-be32 buf (+ pos 1))))
+            -8)
+           (t (+ pos 5))))
+        (t
+         (cond
+           ((< rem 9) -2)
+           ((and (flag-no-nan? flags)
+                 (msgpack-f64-nan? (read-be32 buf (+ pos 1)) (read-be32 buf (+ pos 5))))
+            -8)
+           (t (+ pos 9)))))))
+
+  ;; Validate non-container format bytes in `0xcc..0xff` (uint, int, fixext, str, neg fixint).
+  (def- validate-scalar-hi ((buf &u8-vec) (pos i64) (end i64) (b i64) (flags i64)) -> i64
+    (let ((rem (- end pos))
+          (canon (flag-canon? flags)))
+      (cond
+        ((= b 204)
+         (cond
+           ((< rem 2) -2)
+           ((and canon (< (get-u8 buf (+ pos 1)) 128)) -6)
+           (t (+ pos 2))))
+        ((= b 205)
+         (cond
+           ((< rem 3) -2)
+           ((and canon (< (read-be16 buf (+ pos 1)) 256)) -6)
+           (t (+ pos 3))))
+        ((= b 206)
+         (cond
+           ((< rem 5) -2)
+           ((and canon (< (read-be32 buf (+ pos 1)) 65536)) -6)
+           (t (+ pos 5))))
+        ((= b 207)
+         (cond
+           ((< rem 9) -2)
+           ((and canon (= (read-be32 buf (+ pos 1)) 0)) -6)
+           (t (+ pos 9))))
+        ((= b 208)
+         (if (< rem 2) -2
+           (let ((u (get-u8 buf (+ pos 1))))
+             (if (and canon (or (< u 128) (> u 223))) -6 (+ pos 2)))))
+        ((= b 209)
+         (if (< rem 3) -2
+           (let ((u (read-be16 buf (+ pos 1))))
+             (if (and canon (or (< u 32768) (> u 65407))) -6 (+ pos 3)))))
+        ((= b 210)
+         (if (< rem 5) -2
+           (let ((u (read-be32 buf (+ pos 1))))
+             (if (and canon (or (< u 2147483648) (> u 4294934527))) -6 (+ pos 5)))))
+        ((= b 211)
+         (if (< rem 9) -2
+           (let ((hi (read-be32 buf (+ pos 1)))
+                 (lo (read-be32 buf (+ pos 5))))
+             (if (and canon (or (< hi 2147483648) (and (= hi 4294967295) (>= lo 2147483648))))
+               -6
+               (+ pos 9)))))
+        ((= b 212) (if (< rem 3) -2 (+ pos 3)))
+        ((= b 213) (if (< rem 4) -2 (+ pos 4)))
+        ((= b 214) (if (< rem 6) -2 (+ pos 6)))
+        ((= b 215) (if (< rem 10) -2 (+ pos 10)))
+        ((= b 216) (if (< rem 18) -2 (+ pos 18)))
+        ((= b 217)
+         (if (< rem 2) -2
+           (let ((n (get-u8 buf (+ pos 1))))
+             (if (and canon (< n 32)) -6 (validate-str-body buf (+ pos 2) end n flags)))))
+        ((= b 218)
+         (if (< rem 3) -2
+           (let ((n (read-be16 buf (+ pos 1))))
+             (if (and canon (< n 256)) -6 (validate-str-body buf (+ pos 3) end n flags)))))
+        ((= b 219)
+         (if (< rem 5) -2
+           (let ((n (read-be32 buf (+ pos 1))))
+             (if (and canon (< n 65536)) -6 (validate-str-body buf (+ pos 5) end n flags)))))
+        (t (+ pos 1)))))
+
+  ;; Dispatch scalar/leaf validation for any non-container format byte `b`.
+  (def- validate-scalar ((buf &u8-vec) (pos i64) (end i64) (b i64) (flags i64)) -> i64
+    (if (<= b 203)
+      (validate-scalar-lo buf pos end b flags)
+      (validate-scalar-hi buf pos end b flags)))
+
+  ;; True when format byte `b` starts a container (`fixmap`, `fixarray`, `array16/32`, `map16/32`).
+  (def- container-byte? ((b i64)) -> bool
+    (or (and (>= b 128) (<= b 159)) (and (>= b 220) (<= b 223))))
+
+  ;; Header wire byte width for container format byte `b` (`1`, `3`, or `5`).
+  (def- container-hdr-len ((b i64)) -> i64
+    (cond
+      ((and (>= b 128) (<= b 159)) 1)
+      ((or (= b 220) (= b 222)) 3)
+      (t 5)))
+
+  ;; Decode container child item count (`count` for array, `2 * count` for map), or `-2` EOF / `-6` non-canonical.
+  (def- container-children ((buf &u8-vec) (pos i64) (end i64) (b i64) (flags i64)) -> i64
+    (let ((rem (- end pos))
+          (canon (flag-canon? flags)))
+      (cond
+        ((<= b 143) (* (- b 128) 2))
+        ((<= b 159) (- b 144))
+        ((= b 220)
+         (if (< rem 3) -2 (let ((c (read-be16 buf (+ pos 1)))) (if (and canon (< c 16)) -6 c))))
+        ((= b 221)
+         (if (< rem 5) -2 (let ((c (read-be32 buf (+ pos 1)))) (if (and canon (< c 65536)) -6 c))))
+        ((= b 222)
+         (if (< rem 3) -2 (let ((c (read-be16 buf (+ pos 1)))) (if (and canon (< c 16)) -6 (* c 2)))))
+        (t
+         (if (< rem 5) -2 (let ((c (read-be32 buf (+ pos 1)))) (if (and canon (< c 65536)) -6 (* c 2))))))))
+
+  ;; ==========================================================================
+  ;; 5. Iterative O(1)-Stack Zero-Alloc Validator & Reusable Stack API
+  ;; ==========================================================================
+  ;; Stack layout (`!i64-vec`, length >= max-depth + 1):
+  ;;   stk[0]: return code (`next-pos >= 0` or negative error `-1..-8`) on exit;
+  ;;           temporarily holds `new-sp` after `unwind-stack`.
+  ;;   stk[1..max-depth]: remaining child items at nesting depths `1..sp`;
+  ;;           always restored to `0` on exit (both success and error).
+
+  ;; Exact `!i64-vec` stack length required for `max-depth` (`0..1024`), or `-1` if out of range.
+  (def msgpack-stack-len ((max-depth i64)) -> i64
+    (if (and (>= max-depth 0) (<= max-depth 1024)) (+ max-depth 1) -1))
+
+  ;; Allocate a zeroed reusable `!i64-vec` stack of length `max-depth + 1` (or length `0` if invalid).
+  (def msgpack-stack-new ((max-depth i64)) -> !i64-vec
+    (let ((n (msgpack-stack-len max-depth)))
+      (if (and (>= n 1) (<= n 1025)) (i64-vec-make n 0) (i64-vec-make 0 0))))
+
+  ;; Read result / error code stored in `stk[0]` without consuming `stk` (`-1` if empty).
+  (def msgpack-stack-rc ((stk &i64-vec)) -> i64
+    (if (>= (i64-vec-len stk) 1) (i64-vec-ref stk 0) -1))
+
+  ;; Zero active stack slots `stk[1..sp]` on error exit to preserve cleanliness invariant.
+  (def- clear-stack-top ((stk !i64-vec) (sp i64)) -> !i64-vec
+    (requires (>= sp 0))
+    (decreases sp)
+    (if (<= sp 0)
+      stk
+      (clear-stack-top (put-i64 stk sp 0) (- sp 1))))
+
+  ;; Clean active stack slots `1..sp` and store negative error `code` in `stk[0]`.
+  (def- fail-clean ((stk !i64-vec) (sp i64) (code i64)) -> !i64-vec
+    (put-i64 (clear-stack-top stk (if (> sp 0) sp 0)) 0 code))
+
+  ;; Decrement active container child count at `stk[sp]`, popping and zeroing completed frames; stores `new-sp` in `stk[0]`.
+  (def- unwind-stack ((stk !i64-vec) (sp i64)) -> !i64-vec
+    (requires (>= sp 0))
+    (decreases sp)
+    (if (<= sp 0)
+      (put-i64 stk 0 0)
+      (let ((r (get-i64 stk sp)))
+        (if (> r 1)
+          (put-i64 (put-i64 stk sp (- r 1)) 0 sp)
+          (unwind-stack (put-i64 stk sp 0) (- sp 1))))))
+
+  ;; Validate one item header/scalar at `buf[pos..end)`; returns `npos >= 0` or error `-2..-8`.
+  (def- val-item-next ((buf &u8-vec) (pos i64) (end i64) (sp i64) (max-depth i64)
+                       (budget i64) (flags i64)) -> i64
+    (let ((b (get-u8 buf pos)))
+      (if (container-byte? b)
+        (let ((children (container-children buf pos end b flags)))
+          (cond
+            ((< children 0) children)
+            ((>= sp max-depth) -4)
+            ((> children budget) -5)
+            (t (+ pos (container-hdr-len b)))))
+        (validate-scalar buf pos end b flags))))
+
+  ;; Advance stack for one validated item: pushes `children` at `sp+1` and stores `nsp` in `stk[0]`.
+  (def- val-step-stk ((buf &u8-vec) (pos i64) (end i64) (sp i64) (flags i64) (stk !i64-vec)) -> !i64-vec
+    (let ((b (get-u8 buf pos)))
+      (cond
+        ((container-byte? b)
+         (let ((c (container-children buf pos end b flags)))
+           (cond
+             ((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 1)))
+             ((<= sp 0) (put-i64 stk 0 0))
+             (t (unwind-stack stk sp)))))
+        ((<= sp 0) (put-i64 stk 0 0))
+        (t (unwind-stack stk sp)))))
+
+  ;; Remaining item budget after accepting item at `buf[pos..end)` (subtracts pushed children for containers).
+  (def- val-next-budget ((buf &u8-vec) (pos i64) (end i64) (budget i64) (flags i64)) -> i64
+    (let ((b (get-u8 buf pos)))
+      (if (container-byte? b)
+        (let ((c (container-children buf pos end b flags)))
+          (if (> c 0) (- budget c) budget))
+        budget)))
+
+  ;; Strictly self-tail-recursive single-pass O(n) validator loop (`O(1)` native call stack, 0 allocs).
+  (def- val-loop ((buf &u8-vec) (pos i64) (end i64) (sp i64) (max-depth i64)
+                  (budget i64) (flags i64) (is-stream bool) (stk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= pos end) (fail-clean stk sp -2))
+      ((<= rem 0) (fail-clean stk sp -2))
+      (t
+       (let ((npos (val-item-next buf pos end sp max-depth budget flags)))
+         (if (< npos 0)
+           (fail-clean stk sp npos)
+           (let* (((stk1 !i64-vec) (val-step-stk buf pos end sp flags stk))
+                  (nsp (get-i64 stk1 0)))
+             (cond
+               ((> nsp 0)
+                (val-loop buf npos end nsp max-depth (val-next-budget buf pos end budget flags)
+                          flags is-stream stk1 (- rem 1)))
+               ((not is-stream) (put-i64 stk1 0 npos))
+               ((= npos end) (put-i64 stk1 0 end))
+               ((<= budget 0) (put-i64 stk1 0 -5))
+               (t (val-loop buf npos end 0 max-depth (- budget 1) flags t stk1 (- rem 1))))))))))
+
+  ;; Ownership-preserving zero-alloc single-item validator reusing caller `stk` (`len >= max-depth + 1`);
+  ;; writes `next-pos >= 0` or error `-1..-8` into `stk[0]` and leaves `stk[1..max-depth]` zeroed.
+  (def msgpack-validate-into ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                              (max-items i64) (flags i64) (stk !i64-vec)) -> !i64-vec
+    (let ((blen (u8-vec-len buf))
+          (need (msgpack-stack-len max-depth)))
+      (cond
+        ((or (< pos 0) (< end pos) (> end blen)
+             (< need 1) (< (i64-vec-len stk) need)
+             (<= max-items 0) (not (flags-valid? flags)))
+         (put-i64 stk 0 -1))
+        ((= pos end) (put-i64 stk 0 -2))
+        (t (val-loop buf pos end 0 max-depth (- max-items 1) flags nil stk (- end pos))))))
+
+  ;; Zero-alloc single-item validator consuming caller `stk`; returns `next-pos >= 0` or error `-1..-8`.
+  (def msgpack-validate-with-stack ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                                    (max-items i64) (flags i64) (stk !i64-vec)) -> i64
+    (if (< (i64-vec-len stk) 1)
+      -1
+      (let (((stk1 !i64-vec) (msgpack-validate-into buf pos end max-depth max-items flags stk)))
+        (msgpack-stack-rc stk1))))
+
+  ;; Validate one single MessagePack item starting at `buf[pos..end)`; returns `next-pos >= 0` or error `-1..-8`.
+  (def msgpack-validate-value ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                               (max-items i64) (flags i64)) -> i64
+    (let ((need (msgpack-stack-len max-depth)))
+      (if (< need 1)
+        -1
+        (msgpack-validate-with-stack buf pos end max-depth max-items flags (msgpack-stack-new max-depth)))))
+
+  ;; Validate one exact MessagePack item consuming all of `buf[pos..end)`; returns `end`, `-9` trailing bytes, or `-1..-8`.
+  (def msgpack-validate-exact ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                               (max-items i64) (flags i64)) -> i64
+    (let ((r (msgpack-validate-value buf pos end max-depth max-items flags)))
+      (cond
+        ((< r 0) r)
+        ((not (= r end)) -9)
+        (t end))))
+
+  ;; Strict convenience validator (`FLAG-CANONICAL | FLAG-NO-NAN | FLAG-UTF8-STRICT = 7`) consuming exact `[pos, end)`.
+  (def msgpack-validate-strict ((buf &u8-vec) (pos i64) (end i64) (max-depth i64) (max-items i64)) -> i64
+    (msgpack-validate-exact buf pos end max-depth max-items 7))
+
+  ;; Validate a non-empty stream of 1+ concatenated MessagePack items across `buf[pos..end)` with exact total `max-items`.
+  (def msgpack-validate-stream ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                                (max-items i64) (flags i64)) -> i64
+    (let ((blen (u8-vec-len buf))
+          (need (msgpack-stack-len max-depth)))
+      (cond
+        ((or (< pos 0) (< end pos) (> end blen)
+             (< need 1) (<= max-items 0) (not (flags-valid? flags)))
+         -1)
+        ((= pos end) -2)
+        (t
+         (let (((stk1 !i64-vec)
+                (val-loop buf pos end 0 max-depth (- max-items 1) flags t (msgpack-stack-new max-depth) (- end pos))))
+           (msgpack-stack-rc stk1))))))
+
+  ;; Fail-closed boolean predicate requiring exact consumption of `buf[pos..end)`.
+  (def msgpack-valid? ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                       (max-items i64) (flags i64)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (and (>= pos 0) (>= end pos) (<= end blen)
+           (= (msgpack-validate-exact buf pos end max-depth max-items flags) end))))
+
+  ;; Result-returning wrapper over `msgpack-validate-exact` with human-readable error diagnostics.
+  (def msgpack-validate-checked ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                                 (max-items i64) (flags i64)) -> (res/Result i64 str)
+    (let ((r (msgpack-validate-exact buf pos end max-depth max-items flags)))
+      (if (>= r 0)
+        (res/Ok r)
+        (res/Err
+          (case r
+            (-1 "msgpack_checked: invalid bounds, limits, flags, or stack size")
+            (-2 "msgpack_checked: unexpected EOF or truncated item")
+            (-3 "msgpack_checked: forbidden unused format byte 0xc1")
+            (-4 "msgpack_checked: max nesting depth exceeded")
+            (-5 "msgpack_checked: max item budget exceeded")
+            (-6 "msgpack_checked: non-canonical overlong encoding")
+            (-7 "msgpack_checked: invalid RFC 3629 UTF-8 in string")
+            (-8 "msgpack_checked: forbidden IEEE-754 NaN float")
+            (-9 "msgpack_checked: trailing bytes after root item")
+            (else "msgpack_checked: malformed MessagePack wire input"))))))
+
+  ;; ==========================================================================
+  ;; 6. Canonical Minimal-Width Size Helpers & 11 Checked Encoders (`!u8-vec`)
+  ;; ==========================================================================
+
+  ;; Exact canonical wire byte length (`1, 2, 3, 5, 9`) for unsigned 64-bit `(hi, lo)`, or `0` if out of range.
+  (def msgpack-uint-size ((hi i64) (lo i64)) -> i64
+    (cond
+      ((or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295)) 0)
+      ((> hi 0) 9)
+      ((< lo 128) 1)
+      ((< lo 256) 2)
+      ((< lo 65536) 3)
+      (t 5)))
+
+  ;; Exact canonical wire byte length (`1, 2, 3, 5, 9`) for 61-bit signed `v`, or `0` if outside `[-2^60, 2^60-1]`.
+  (def msgpack-sint-size ((v i64)) -> i64
+    (cond
+      ((or (< v -1152921504606846976) (> v 1152921504606846975)) 0)
+      ((>= v 0) (msgpack-uint-size (/ v 4294967296) (mod v 4294967296)))
+      ((>= v -32) 1)
+      ((>= v -128) 2)
+      ((>= v -32768) 3)
+      ((>= v -2147483648) 5)
+      (t 9)))
+
+  ;; Exact canonical string header byte length (`1, 2, 3, 5`) for `slen` in `0..2^32-1`, or `0` if out of range.
+  (def msgpack-str-hdr-size ((slen i64)) -> i64
+    (cond
+      ((or (< slen 0) (> slen 4294967295)) 0)
+      ((< slen 32) 1)
+      ((< slen 256) 2)
+      ((< slen 65536) 3)
+      (t 5)))
+
+  ;; Exact canonical binary header byte length (`2, 3, 5`) for `blen` in `0..2^32-1`, or `0` if out of range.
+  (def msgpack-bin-hdr-size ((blen i64)) -> i64
+    (cond
+      ((or (< blen 0) (> blen 4294967295)) 0)
+      ((< blen 256) 2)
+      ((< blen 65536) 3)
+      (t 5)))
+
+  ;; Exact canonical array header byte length (`1, 3, 5`) for `cnt` in `0..2^32-1`, or `0` if out of range.
+  (def msgpack-array-hdr-size ((cnt i64)) -> i64
+    (cond
+      ((or (< cnt 0) (> cnt 4294967295)) 0)
+      ((< cnt 16) 1)
+      ((< cnt 65536) 3)
+      (t 5)))
+
+  ;; Exact canonical map header byte length (`1, 3, 5`) for `cnt` in `0..2^32-1`, or `0` if out of range.
+  (def msgpack-map-hdr-size ((cnt i64)) -> i64
+    (msgpack-array-hdr-size cnt))
+
+  ;; Exact canonical ext header byte length (including 1B ext type: `2, 3, 4, 6`) for `elen` in `0..2^32-1`, or `0`.
+  (def msgpack-ext-hdr-size ((elen i64)) -> i64
+    (cond
+      ((or (< elen 0) (> elen 4294967295)) 0)
+      ((or (= elen 1) (= elen 2) (= elen 4) (= elen 8) (= elen 16)) 2)
+      ((< elen 256) 3)
+      ((< elen 65536) 4)
+      (t 6)))
+
+  ;; Encode canonical nil (`0xc0`, 1 byte) into `!u8-vec` at `wp`.
+  (def msgpack-encode-nil-into ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (check-span (u8-vec-len out) wp 1) (put-u8 out wp 192) out))
+
+  ;; Encode canonical bool (`0xc2` false, `0xc3` true, 1 byte) into `!u8-vec` at `wp`.
+  (def msgpack-encode-bool-into ((out !u8-vec) (wp i64) (v bool)) -> !u8-vec
+    (if (check-span (u8-vec-len out) wp 1) (put-u8 out wp (if v 195 194)) out))
+
+  ;; Encode canonical minimal unsigned 64-bit `(hi, lo)` into `!u8-vec` at `wp`.
+  (def msgpack-encode-uint-into ((out !u8-vec) (wp i64) (hi i64) (lo i64)) -> !u8-vec
+    (let ((sz (msgpack-uint-size hi lo)))
+      (cond
+        ((or (= sz 0) (not (check-span (u8-vec-len out) wp sz))) out)
+        ((= sz 1) (put-u8 out wp lo))
+        ((= sz 2) (put-u8 (put-u8 out wp 204) (+ wp 1) lo))
+        ((= sz 3) (write-be16 (put-u8 out wp 205) (+ wp 1) lo))
+        ((= sz 5) (write-be32 (put-u8 out wp 206) (+ wp 1) lo))
+        (t (write-be32 (write-be32 (put-u8 out wp 207) (+ wp 1) hi) (+ wp 5) lo)))))
+
+  ;; Encode canonical minimal signed integer `v` in `[-2^60, 2^60-1]` into `!u8-vec` at `wp`.
+  (def msgpack-encode-sint-into ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let ((sz (msgpack-sint-size v)))
+      (cond
+        ((or (= sz 0) (not (check-span (u8-vec-len out) wp sz))) out)
+        ((>= v 0) (msgpack-encode-uint-into out wp (/ v 4294967296) (mod v 4294967296)))
+        ((= sz 1) (put-u8 out wp (+ 256 v)))
+        ((= sz 2) (put-u8 (put-u8 out wp 208) (+ wp 1) (+ 256 v)))
+        ((= sz 3) (write-be16 (put-u8 out wp 209) (+ wp 1) (+ 65536 v)))
+        ((= sz 5) (write-be32 (put-u8 out wp 210) (+ wp 1) (+ 4294967296 v)))
+        (t
+         (let* ((mag (- -1 v))
+                (hi (- 4294967295 (/ mag 4294967296)))
+                (lo (- 4294967295 (mod mag 4294967296))))
+           (write-be32 (write-be32 (put-u8 out wp 211) (+ wp 1) hi) (+ wp 5) lo))))))
+
+  ;; Encode canonical minimal UTF-8 string `src[sp..sp+slen)` into `!u8-vec` at `wp` (fails closed on invalid UTF-8).
+  (def msgpack-encode-str-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64)) -> !u8-vec
+    (let ((hsz (msgpack-str-hdr-size slen)))
+      (if (or (= hsz 0)
+              (not (check-span (u8-vec-len src) sp slen))
+              (not (check-span (u8-vec-len out) wp (+ hsz slen)))
+              (not (msgpack-utf8-valid-span? src sp (+ sp slen))))
+        out
+        (let (((o1 !u8-vec)
+               (cond
+                 ((= hsz 1) (put-u8 out wp (+ 160 slen)))
+                 ((= hsz 2) (put-u8 (put-u8 out wp 217) (+ wp 1) slen))
+                 ((= hsz 3) (write-be16 (put-u8 out wp 218) (+ wp 1) slen))
+                 (t (write-be32 (put-u8 out wp 219) (+ wp 1) slen)))))
+          (copy-u8-span o1 (+ wp hsz) src sp slen)))))
+
+  ;; Encode canonical minimal binary payload `src[sp..sp+blen)` into `!u8-vec` at `wp`.
+  (def msgpack-encode-bin-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (blen i64)) -> !u8-vec
+    (let ((hsz (msgpack-bin-hdr-size blen)))
+      (if (or (= hsz 0)
+              (not (check-span (u8-vec-len src) sp blen))
+              (not (check-span (u8-vec-len out) wp (+ hsz blen))))
+        out
+        (let (((o1 !u8-vec)
+               (cond
+                 ((= hsz 2) (put-u8 (put-u8 out wp 196) (+ wp 1) blen))
+                 ((= hsz 3) (write-be16 (put-u8 out wp 197) (+ wp 1) blen))
+                 (t (write-be32 (put-u8 out wp 198) (+ wp 1) blen)))))
+          (copy-u8-span o1 (+ wp hsz) src sp blen)))))
+
+  ;; Encode canonical minimal array header for `cnt` items (`0..2^32-1`) into `!u8-vec` at `wp`.
+  (def msgpack-encode-array-hdr-into ((out !u8-vec) (wp i64) (cnt i64)) -> !u8-vec
+    (let ((hsz (msgpack-array-hdr-size cnt)))
+      (cond
+        ((or (= hsz 0) (not (check-span (u8-vec-len out) wp hsz))) out)
+        ((= hsz 1) (put-u8 out wp (+ 144 cnt)))
+        ((= hsz 3) (write-be16 (put-u8 out wp 220) (+ wp 1) cnt))
+        (t (write-be32 (put-u8 out wp 221) (+ wp 1) cnt)))))
+
+  ;; Encode canonical minimal map header for `cnt` key-value pairs (`0..2^32-1`) into `!u8-vec` at `wp`.
+  (def msgpack-encode-map-hdr-into ((out !u8-vec) (wp i64) (cnt i64)) -> !u8-vec
+    (let ((hsz (msgpack-map-hdr-size cnt)))
+      (cond
+        ((or (= hsz 0) (not (check-span (u8-vec-len out) wp hsz))) out)
+        ((= hsz 1) (put-u8 out wp (+ 128 cnt)))
+        ((= hsz 3) (write-be16 (put-u8 out wp 222) (+ wp 1) cnt))
+        (t (write-be32 (put-u8 out wp 223) (+ wp 1) cnt)))))
+
+  ;; Encode canonical minimal ext header (`ext-type in -128..127`, `elen in 0..2^32-1`) into `!u8-vec` at `wp`.
+  (def msgpack-encode-ext-hdr-into ((out !u8-vec) (wp i64) (ext-type i64) (elen i64)) -> !u8-vec
+    (let ((hsz (msgpack-ext-hdr-size elen)))
+      (if (or (= hsz 0) (< ext-type -128) (> ext-type 127) (not (check-span (u8-vec-len out) wp hsz)))
+        out
+        (let ((tb (if (< ext-type 0) (+ ext-type 256) ext-type)))
+          (cond
+            ((= elen 1) (put-u8 (put-u8 out wp 212) (+ wp 1) tb))
+            ((= elen 2) (put-u8 (put-u8 out wp 213) (+ wp 1) tb))
+            ((= elen 4) (put-u8 (put-u8 out wp 214) (+ wp 1) tb))
+            ((= elen 8) (put-u8 (put-u8 out wp 215) (+ wp 1) tb))
+            ((= elen 16) (put-u8 (put-u8 out wp 216) (+ wp 1) tb))
+            ((< elen 256) (put-u8 (put-u8 (put-u8 out wp 199) (+ wp 1) elen) (+ wp 2) tb))
+            ((< elen 65536) (put-u8 (write-be16 (put-u8 out wp 200) (+ wp 1) elen) (+ wp 3) tb))
+            (t (put-u8 (write-be32 (put-u8 out wp 201) (+ wp 1) elen) (+ wp 5) tb)))))))
+
+  ;; Encode float32 (`0xca` + 4B BE `bits`, 5 bytes) into `!u8-vec` at `wp`; fails closed on NaN when `reject-nan = t`.
+  (def msgpack-encode-f32-bits-into ((out !u8-vec) (wp i64) (bits i64) (reject-nan bool)) -> !u8-vec
+    (if (or (< bits 0) (> bits 4294967295)
+            (and reject-nan (msgpack-f32-nan? bits))
+            (not (check-span (u8-vec-len out) wp 5)))
+      out
+      (write-be32 (put-u8 out wp 202) (+ wp 1) bits)))
+
+  ;; Encode float64 (`0xcb` + 8B BE `(hi, lo)`, 9 bytes) into `!u8-vec` at `wp`; fails closed on NaN when `reject-nan = t`.
+  (def msgpack-encode-f64-bits-into ((out !u8-vec) (wp i64) (hi i64) (lo i64) (reject-nan bool)) -> !u8-vec
+    (if (or (< hi 0) (> hi 4294967295) (< lo 0) (> lo 4294967295)
+            (and reject-nan (msgpack-f64-nan? hi lo))
+            (not (check-span (u8-vec-len out) wp 9)))
+      out
+      (write-be32 (write-be32 (put-u8 out wp 203) (+ wp 1) hi) (+ wp 5) lo))))
