@@ -117,7 +117,6 @@
                                     "--out-obj" hc-obj)))
          (_c (must-exec-argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                    (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                   (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                    (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                    (sh/path-join root "bench/db_mobile/bench_w3_durable.c")

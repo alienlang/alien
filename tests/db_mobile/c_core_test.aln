@@ -67,8 +67,7 @@
                    (t nil)))
          (init-fl (probe-cc-flag wd use-cc "-ftrivial-auto-var-init=pattern"))
          (exe (sh/path-join wd name))
-         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      (sh/path-join root "ext/db_mobile/core/adm_core.c")
                      (sh/path-join root src-rel)
                      hc-obj))
@@ -101,8 +100,7 @@
                                  "--lib" "--lib-dir" lib-dir "--file" src-aln "--out-obj" obj) "")))
     (if (not (fx= (at rc1 0) 0))
       (progn (print-err (cat "[FAIL] profile_" prof "_native.o compile: " (at rc1 2))) nil)
-      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
                          obj hc-obj))
@@ -126,8 +124,7 @@
 (def- run-r2-whitebox ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((obj (sh/path-join wd "profile_core_native.o"))
          (exe (sh/path-join wd "r2_mmap_whitebox_test"))
-         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_test.c")
                      obj hc-obj))
          (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
@@ -158,8 +155,7 @@
                                  "--out-obj" seal-obj) "")))
     (if (not (fx= (at rc1 0) 0))
       (progn (print-err (cat "[FAIL] profile_seal_native.o compile: " (at rc1 2))) 1)
-      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/posix_fault_test.c")
                          core-obj seal-obj hc-obj))
@@ -295,8 +291,7 @@
              (p-asan (sp/probe-sanitizer-flags asan-fl nil))
              (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
-             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          drv-obj hc-obj))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -442,8 +437,7 @@
              (p-asan (sp/probe-sanitizer-flags asan-fl nil))
              (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
-             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+             (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          drv-obj core-obj hc-obj))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
@@ -619,8 +613,7 @@
          (p-asan (sp/probe-sanitizer-flags asan-fl nil))
          (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
          (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
-         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+         (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      probe-c full-obj seal-obj hc-obj))
          (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
@@ -680,6 +673,61 @@
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] hc_adrs_step_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
+;; Compile and execute a Pure-Alien C-ABI regression driver verifying adm_crc32c[_update] & adm_hc_crc32c*_hw
+;; across NULL/zero-length guards, RFC 3720, misaligned offsets (1/3/7/15), 0..4096 B spans, and seed chaining.
+(def- run-hc-crc32c-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (drv-aln (sh/path-join wd "hc_crc32c_drv.aln"))
+         (drv-obj (sh/path-join wd "hc_crc32c_drv.o"))
+         (drv-exe (sh/path-join wd "hc_crc32c_drv"))
+         (_w (write-file drv-aln
+               (cat "(extern-c c-upd \"adm_crc32c_update\" ((crc u32) (p c-ptr) (n u64)) -> u32)\n"
+                    "(extern-c c-one \"adm_crc32c\" ((p c-ptr) (n u64)) -> u32)\n"
+                    "(extern-c c-hwu \"adm_hc_crc32c_update_hw\" ((crc u32) (p c-ptr) (n i64)) -> u32)\n"
+                    "(extern-c c-hwo \"adm_hc_crc32c_hw\" ((p c-ptr) (n i64)) -> u32)\n"
+                    "(def- fill-pat ((p int) (i i64) (n i64)) -> i64 !ffi\n"
+                    "  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 131) 37) 255)) (fill-pat p (fx+ i 1) n))))\n"
+                    "(def- fill-rfc ((p int) (i i64)) -> i64 !ffi\n"
+                    "  (if (fx>= i 9) 0 (progn (ffi-write-u8 p i (fx+ 49 i)) (fill-rfc p (fx+ i 1)))))\n"
+                    "(def- chk-span ((buf int) (off i64) (n i64) (seed i64)) -> i64 !ffi\n"
+                    "  (let* ((p (ffi-ptr-add buf off)) (ref (ffi-crc32c-update seed p n)) (ref0 (ffi-crc32c p n))\n"
+                    "         (k (fx/ n 3)) (u1 (c-upd seed p n)) (h1 (c-hwu seed p n))\n"
+                    "         (s1 (c-upd (c-upd seed p k) (ffi-ptr-add p k) (fx- n k)))\n"
+                    "         (s2 (c-hwu (c-hwu seed p k) (ffi-ptr-add p k) (fx- n k)))\n"
+                    "         (o1 (c-one p n)) (o2 (c-hwo p n)))\n"
+                    "    (if (and (fx= u1 ref) (fx= h1 ref) (fx= s1 ref) (fx= s2 ref) (fx= o1 ref0) (fx= o2 ref0)) 0 1)))\n"
+                    "(def- chk-lens ((buf int) (off i64) (ls (list i64)) (idx i64)) -> i64 !ffi\n"
+                    "  (if (null ls) 0\n"
+                    "    (let ((seed (fxand (fx* (fx+ (fx* off 17) (fx+ idx 1)) 2654435761) 4294967295)))\n"
+                    "      (fx+ (chk-span buf off (car ls) seed) (chk-lens buf off (cdr ls) (fx+ idx 1))))))\n"
+                    "(def- chk-offs ((buf int) (offs (list i64)) (ls (list i64))) -> i64 !ffi\n"
+                    "  (if (null offs) 0 (fx+ (chk-lens buf (car offs) ls 0) (chk-offs buf (cdr offs) ls))))\n"
+                    "(def main () -> i64 (!io !ffi)\n"
+                    "  (let* ((buf (ffi-alloc-buf 4200)) (_f (fill-pat buf 0 4200))\n"
+                    "         (rfc (ffi-alloc-buf 16)) (_r (fill-rfc rfc 0))\n"
+                    "         (sd 3405691582)\n"
+                    "         (edge-ok (and (fx= (c-upd sd 0 0) sd) (fx= (c-upd sd 0 16) sd) (fx= (c-upd sd buf 0) sd)\n"
+                    "                       (fx= (c-hwu sd buf 0) sd) (fx= (c-one 0 0) 0) (fx= (c-one 0 32) 0)\n"
+                    "                       (fx= (c-one buf 0) 0) (fx= (c-hwo buf 0) 0)\n"
+                    "                       (fx= (c-one rfc 9) 3808858755) (fx= (c-hwo rfc 9) 3808858755)\n"
+                    "                       (fx= (c-upd 0 rfc 9) 3808858755) (fx= (c-hwu 0 rfc 9) 3808858755)))\n"
+                    "         (fails (fx+ (if edge-ok 0 1)\n"
+                    "                     (chk-offs buf (list 0 1 3 7 15) (list 0 1 7 16 63 64 65 80 127 128 256 4096)))))\n"
+                    "    (ffi-free-buf buf 4200) (ffi-free-buf rfc 16)\n"
+                    "    (if (fx= fails 0) (progn (print \"[PASS] hc_crc32c_drv\") 0)\n"
+                    "      (progn (print-err (cat \"[FAIL] hc_crc32c_drv fails=\" (str fails))) 1))))\n")))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "-O2"
+                                 "--out-obj" drv-obj "--file" drv-aln) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] hc_crc32c_drv compile: " (at rc1 2))) 1)
+      (let ((rc2 (sh/exec-cmd (list cc drv-obj hc-obj "-lm" "-pthread" "-o" drv-exe) "")))
+        (if (not (fx= (at rc2 0) 0))
+          (progn (print-err (cat "[FAIL] hc_crc32c_drv link: " (at rc2 2))) 1)
+          (let ((rr (sh/exec-cmd (list drv-exe) "")))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] hc_crc32c_drv"))
+              (progn (print (s/rstrip-nl (at rr 1))) 0)
+              (progn (print-err (cat "[FAIL] hc_crc32c_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))))
+
 ;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -695,7 +743,8 @@
                  (r3 (if (null hc-obj)
                        1
                        (let* ((r0 (run-hc-adrs-step-check root wd cc hc-obj))
-                              (r0b (if (fx= r0 0) (run-wave5a-store-check root wd cc hc-obj) r0))
+                              (r0a (if (fx= r0 0) (run-hc-crc32c-check root wd cc hc-obj) r0))
+                              (r0b (if (fx= r0a 0) (run-wave5a-store-check root wd cc hc-obj) r0a))
                               (r1 (if (fx= r0b 0)
                                     (run-c-unit root wd cc hc-obj "c_store_conformance_test"
                                                 "tests/db_mobile/c_store_conformance_test.c" nil nil)

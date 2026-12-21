@@ -4,9 +4,8 @@ import PackageDescription
 // Run `./ext/db_mobile/ios/build_xcframework.aln` on macOS first to produce
 // `ios/build/AlienDBMobileCore.xcframework` containing 3 arm64 Mach-O slices
 // (aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-darwin) linking the
-// compiled Alien engine (`profile_*_native.o`), pure-Alien host codec
-// (`host_codec_native.o`), SIMD CRC32C leaf (`adm_crc32c_simd.c`), and C11/ObjC
-// POSIX core with headers `adm_types.h`, `adm_store.h`, `adm_core.h`, and
+// compiled Alien engine (`profile_*_native.o`), pure-Alien host codec & HW
+// CRC32C (`host_codec_native.o`), and C11/ObjC POSIX core with headers `adm_types.h`, `adm_store.h`, `adm_core.h`, and
 // `module.modulemap`.
 let package = Package(
     name: "AlienDBMobile",
