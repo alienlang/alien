@@ -476,6 +476,11 @@ func runBench(mode string, port, clients, reqs int, path string, argv []string) 
 	var srvOut bytes.Buffer
 	cmd.Stdout = &srvOut
 	cmd.WaitDelay = 2 * time.Second
+	// Every server starts with transparent huge pages allowed, whatever this process inherited: the prctl
+	// PR_SET_THP_DISABLE flag (41) is inherited across fork and exec, and some hosts set it for login sessions.
+	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, 41, 0, 0); e != 0 {
+		fatal("bench: prctl(PR_SET_THP_DISABLE, 0): %v\n", e)
+	}
 	t0 := time.Now()
 	if err := cmd.Start(); err != nil {
 		fatal("bench: start: %v\n", err)
@@ -485,6 +490,7 @@ func runBench(mode string, port, clients, reqs int, path string, argv []string) 
 	f200 := waitFirst200(port, path, t0)
 	line := runHTTP(mode, port, clients, reqs, cmd.Process.Pid)
 	hwm := procHWMkb(cmd.Process.Pid)
+	thp := procTHPEnabled(cmd.Process.Pid)
 	// The leader is not reaped yet, so a server that died during the run is still visible as a zombie.
 	if st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid)); err != nil ||
 		strings.HasPrefix(strings.TrimSpace(string(st[bytes.LastIndexByte(st, ')')+1:])), "Z") {
@@ -518,7 +524,23 @@ func runBench(mode string, port, clients, reqs int, path string, argv []string) 
 			fmt.Println(ln)
 		}
 	}
-	fmt.Printf("%s first200_us=%.1f srv_hwm_kb=%d\n", line, f200, hwm)
+	fmt.Printf("%s first200_us=%.1f srv_hwm_kb=%d srv_thp=%d\n", line, f200, hwm, thp)
+}
+
+// procTHPEnabled reports the server's THP_enabled status line (1 = huge pages allowed, 0 = disabled, -1 unknown).
+func procTHPEnabled(pid int) int {
+	st, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return -1
+	}
+	for _, ln := range strings.Split(string(st), "\n") {
+		if f := strings.Fields(ln); len(f) == 2 && f[0] == "THP_enabled:" {
+			if v, err := strconv.Atoi(f[1]); err == nil {
+				return v
+			}
+		}
+	}
+	return -1
 }
 
 func main() {

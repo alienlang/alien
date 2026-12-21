@@ -59,8 +59,21 @@
           (put-u64! q (+ c K-CF-IDX) i)
           (put-u64! q (+ c K-CF-NEXT) (load-u16 q bo))
           (put-u16! q bo (+ i 1))
+          (call-leaf live_set q i 1)
           (cnt! q K-S-OPEN)
           (return c))))
+
+    ;; Sets (`on` = 1) or clears bit `i` of the live-connection bitmap, trapping unless it flips: timers and
+    ;; TX resumption visit only live records.
+    (def live_set ((q (slice u8 mut)) (i i64) (on i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< i 0) (>= i K-NCONN)) (return (at q -1)))
+      (let* ((o i64 (+ K-H-LIVE (shl (shr i 6) 3)))
+             (w i64 (load-u64 q o))
+             (b i64 (shl 1 (bit-and i 63))))
+        (if (!= (if (= (bit-and w b) 0) 0 1) (- 1 on)) (return (at q -1)))
+        (put-u64! q o (bit-xor w b))
+        (return 0)))
 
     ;; Unlinks record `c` from its bucket chain and returns it to the free stack.
     (def conn_free ((q (slice u8 mut)) (c i64)) -> i64
@@ -84,6 +97,7 @@
                 (set! cur nx))
               (set! n (+ n 1)))))
         (put-u64! q (+ c K-CF-ST) K-ST-FREE)
+        (call-leaf live_set q (- idx 1) 0)
         (put-u16! q (+ K-CFREES (shl nfree 1)) (- idx 1))
         (put-u64! q K-H-CFREE (+ nfree 1))
         (cnt! q K-S-CLOSE)
@@ -147,7 +161,7 @@
 
 ;; Output path: response stream segmentation, FIN and pure ACKs.
 (def uk-tcp-out-src () -> list
-  '(;; Sends pending response bytes within min(peer window, cwnd) as MSS segments, then FIN once a close was
+  '(;; Sends pending response bytes within min(peer window, cwnd) as MSS (or TSO) segments, then FIN once a close was
     ;; requested, every byte is sent and the window has room; tracks SND.MAX, times one segment for RTT (Karn) and
     ;; arms the RTO (also the persist timer). Returns the number of segments framed.
     (def tcp_output ((q (slice u8 mut)) (c i64)) -> i64
@@ -171,9 +185,19 @@
         (if (< cw wnd) (set! wnd cw))
         (if (or (< sent 0) (> sent txlen)) (return (at q -1)))
         (while (and (< sent txlen) (< inflight wnd) (= finb 0))
-          (let ((n i64 (- txlen sent)))
-            (if (> n mss) (set! n mss))
+          ;; One segment of at most the MSS, or (HOST_TSO4 with a large slot free) one TSO segment of up to
+          ;; K-TSOMAX bytes (gso_size = MSS: a host that forwards it segments it at the MSS; a local receiver,
+          ;; like the benchmark's client, takes it whole).
+          (let ((n i64 (- txlen sent))
+                (lim i64 (if (and (!= (bit-and (load-u64 q K-H-FEAT) K-F-TSO4) 0) (> (load-u64 q K-H-BIGN) 0))
+                           K-TSOMAX mss)))
+            (if (> n lim) (set! n lim))
             (if (> n (- wnd inflight)) (set! n (- wnd inflight)))
+            ;; Count an MSS-sized send that TSO would have carried had a large slot been free (an attempt: a full
+            ;; TX ring may still defer it, and a later retry may find a slot).
+            (if (and (= lim mss) (!= (bit-and (load-u64 q K-H-FEAT) K-F-TSO4) 0) (> (- txlen sent) mss)
+                     (> (- wnd inflight) mss))
+              (cnt! q K-S-BIGFULL))
             (if (!= (call-leaf tcp_emit q c (bit-or (shl (if (= (+ sent n) txlen) (bit-or K-TF-ACK K-TF-PSH) K-TF-ACK) 32) nxt)
                                sent n)
                     0)
@@ -200,9 +224,10 @@
               (set! segs (+ segs 1)))))
         (put-u64! q (+ c K-CF-SNXT) nxt)
         (if (> (call-leaf sdiff nxt smax) 0) (put-u64! q (+ c K-CF-SMAX) nxt))
-        ;; Leaving persist: the persist backoff is dropped (the loss RTO saved on entry is restored) and a fresh
-        ;; loss timer starts. A new flight after nothing was outstanding also starts a fresh timer, keeping a
-        ;; backed-off RTO (Karn).
+        ;; Persist normally ends in tcp_ack_in when a window update reopens the window (the loss RTO saved on entry
+        ;; is restored there); this branch is a defensive repeat should output ever be framed while still marked
+        ;; persist. A new flight after nothing was outstanding starts a fresh timer, keeping a backed-off RTO
+        ;; (Karn).
         (if (and (> segs 0) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PERSIST) 0))
           (progn
             (put-u64! q (+ c K-CF-FLAGS) (bit-and (load-u64 q (+ c K-CF-FLAGS)) (bit-not K-FL-PERSIST)))
@@ -260,20 +285,24 @@
         (put-u64! q (+ c K-CF-TXLEN) n)
         (return n)))
 
-    ;; After the TX ring filled up (K-H-TXBLK), resumes output on every sending connection of the fixed
-    ;; 256-entry table once at least 32 descriptors are free again; returns the segments framed.
+    ;; After the TX ring filled up (K-H-TXBLK), resumes output on every live sending connection once at least 32
+    ;; descriptors are free again; returns the segments framed.
     (def tcp_resume ((q (slice u8 mut))) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (if (< (call-leaf tx_reclaim q) 32) (return 0))
       (put-u64! q K-H-TXBLK 0)
-      (let ((i i64 0)
+      (let ((wi i64 0)
             (segs i64 0))
-        (while (< i K-NCONN)
-          (let* ((c i64 (+ K-CONN (* i K-CS)))
-                 (st i64 (load-u64 q (+ c K-CF-ST))))
-            (if (or (= st K-ST-ESTAB) (= st K-ST-FINWAIT1) (= st K-ST-CLOSING) (= st K-ST-LASTACK))
-              (set! segs (+ segs (call-leaf tcp_output q c)))))
-          (set! i (+ i 1)))
+        (while (< wi 4)
+          (let ((m i64 (load-u64 q (+ K-H-LIVE (shl wi 3)))))
+            (while (!= m 0)
+              (let* ((i i64 (+ (shl wi 6) (ctz m)))
+                     (c i64 (+ K-CONN (* i K-CS)))
+                     (st i64 (load-u64 q (+ c K-CF-ST))))
+                (set! m (bit-and m (- m 1)))
+                (if (or (= st K-ST-ESTAB) (= st K-ST-FINWAIT1) (= st K-ST-CLOSING) (= st K-ST-LASTACK))
+                  (set! segs (+ segs (call-leaf tcp_output q c)))))))
+          (set! wi (+ wi 1)))
         (return segs)))))
 
 ;; ACK processing and timers.
@@ -299,7 +328,18 @@
               (put-u64! q (+ c K-CF-SWND) wnd)
               (put-u64! q (+ c K-CF-WL1) seq)
               (put-u64! q (+ c K-CF-WL2) ack)
-              (if (> wnd maxw) (put-u64! q (+ c K-CF-MAXWND) wnd)))))
+              (if (> wnd maxw) (put-u64! q (+ c K-CF-MAXWND) wnd))
+              ;; A window update that reopens the window ends persist here, whether or not output can send at
+              ;; once (the TX ring may be full): the probe backoff is dropped, the loss RTO saved on entry is
+              ;; restored, and a running timer restarts from it, so a later loss timeout never inherits the
+              ;; probe backoff.
+              (let ((fl i64 (load-u64 q (+ c K-CF-FLAGS))))
+                (if (and (> wnd 0) (!= (bit-and fl K-FL-PERSIST) 0))
+                  (progn
+                    (put-u64! q (+ c K-CF-FLAGS) (bit-and fl (bit-not K-FL-PERSIST)))
+                    (put-u64! q (+ c K-CF-RTOCYC) (load-u64 q (+ c K-CF-LOSSRTO)))
+                    (if (!= (load-u64 q (+ c K-CF-RTO)) 0)
+                      (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC)))))))))))
         (if (<= d 0) (return 0))
         (return (call-leaf tcp_ack_new q c ack d))))
 
@@ -447,16 +487,21 @@
             (return 1)))
         (return 0)))
 
-    ;; Scans the (fixed, 256-entry) connection table for due timers about every 10 ms; returns timers fired.
+    ;; Runs the timers of every live connection (live-bitmap walk, O(live)) about every 10 ms; returns timers
+    ;; fired. A record freed by its own timer step only clears its own bit, which the walk has already passed.
     (def tcp_timers ((q (slice u8 mut))) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (let ((now i64 (load-u64 q K-H-NOW))
-            (i i64 0)
+            (wi i64 0)
             (fired i64 0))
         (cnt! q K-S-TSCAN)
-        (while (< i K-NCONN)
-          (set! fired (+ fired (call-leaf tcp_timer_one q (+ K-CONN (* i K-CS)) now)))
-          (set! i (+ i 1)))
+        (while (< wi 4)
+          (let ((m i64 (load-u64 q (+ K-H-LIVE (shl wi 3)))))
+            (while (!= m 0)
+              (let ((i i64 (+ (shl wi 6) (ctz m))))
+                (set! m (bit-and m (- m 1)))
+                (set! fired (+ fired (call-leaf tcp_timer_one q (+ K-CONN (* i K-CS)) now))))))
+          (set! wi (+ wi 1)))
         (return fired)))))
 
 ;; Handshake and receive helpers.
@@ -616,7 +661,21 @@
 
 ;; Segment processing of an existing connection and the TCP receive entry.
 (def uk-tcp-conn-src () -> list
-  '(;; Payload and FIN of an acceptable, ACK-processed segment: out-of-order data gets an immediate ACK;
+  '(;; 1 when the received frame at rb (length K-P-FLEN) ends with its IPv4 packet of `tot` bytes, or carries only
+    ;; zero Ethernet padding up to the 60-byte minimum frame (zeros leave a partial checksum unchanged); else 0.
+    (def rx_pad_ok ((q (slice u8)) (rb i64) (tot i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (let ((n i64 (load-u64 q K-P-FLEN))
+            (i i64 (+ 14 tot)))
+        (if (= n i) (return 1))
+        (if (or (< n i) (> n 60) (< tot 20)) (return 0))
+        (while (< i n)
+          (if (!= (at q (+ (+ rb 12) i)) 0) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Payload and FIN of an acceptable, ACK-processed segment: out-of-order data gets an immediate ACK;
     ;; duplicates are trimmed at the left edge and clipped at the right edge of the receive window; after our
     ;; close request (or the peer's FIN) further data is acknowledged and discarded. Returns 1 when an ACK is due.
     (def tcp_data_rx ((q (slice u8 mut)) (c i64)) -> i64
@@ -695,8 +754,23 @@
                (our-ip i64 (load-u64 q K-BP-IP))
                (ph i64 (call-leaf tcp_pseudo our-ip pip tl)))
           (if (or (< doff 20) (> doff tl)) (progn (cnt! q K-S-DTCP) (return 0)))
-          (if (!= (call-leaf csum_fold (call-leaf csum_add q th tl ph)) 65535)
-            (progn (cnt! q K-S-DCSUM) (return 0)))
+          ;; DATA_VALID skips the software checksum. A NEEDS_CSUM frame carries no computed checksum at all, so it
+          ;; is accepted only when its metadata describes exactly this segment (csum_start at the TCP header,
+          ;; csum_offset 16, coverage to the end of the frame equal to the IPv4 total length apart from zero Ethernet
+          ;; padding, and the field holding the folded pseudo-header sum that a partial checksum starts from) and
+          ;; dropped otherwise.
+          ;; Everything else is verified in software.
+          (let ((rk i64 (load-u64 q K-P-RXOK)))
+            (if (= rk 1)
+              (cnt! q K-S-RXOFF)
+              (if (= rk 2)
+                (if (and (= (load-u16 q (+ rb 6)) (+ 14 ihl)) (= (load-u16 q (+ rb 8)) 16)
+                         (= (call-leaf rx_pad_ok q rb tot) 1)
+                         (= (load-u16 q (+ th 16)) (call-leaf csum_fold ph)))
+                  (cnt! q K-S-RXOFF)
+                  (progn (cnt! q K-S-DCSUM) (return 0)))
+                (if (!= (call-leaf csum_fold (call-leaf csum_add q th tl ph)) 65535)
+                  (progn (cnt! q K-S-DCSUM) (return 0))))))
           (let* ((fl i64 (at q (+ th 13)))
                  (plen i64 (- tl doff))
                  (seglen i64 (+ (+ plen (if (= (bit-and fl K-TF-SYN) 0) 0 1)) (if (= (bit-and fl K-TF-FIN) 0) 0 1))))
