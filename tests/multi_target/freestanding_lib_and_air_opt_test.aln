@@ -3628,6 +3628,140 @@
                         " MAJOR=" (str j2)))
         1))))
 
+;; Regression test for par-let 128 KiB soft worker nursery, scale-invariant pre-GC lift + adaptive doubling on
+;; medium-buffer deep-stack churn, serial fallback (ALIEN_POOL_MAX_WORKERS=1), and mutant-killing young-bitmap
+;; (weak-sym-dirty==1) + old-gen (weak-sym-dirty==2) symbol freeze in rt_w2p_enter_multicore.
+(def- run-par-worker-nursery-sym-regress-tests ((work string)) -> i64 (!io !fs !exec)
+  (let* ((f-y (cat work "/par_nursery_young.aln")) (b-y1 (cat work "/par_nursery_young_o1"))
+         (b-y2 (cat work "/par_nursery_young_o2")) (b-ya (cat work "/par_nursery_young_a64"))
+         (f-o (cat work "/par_nursery_old.aln")) (b-o2 (cat work "/par_nursery_old_o2"))
+         (f-m (cat work "/par_nursery_med.aln")) (b-m2 (cat work "/par_nursery_med_o2"))
+         (f-h (cat work "/par_nursery_hi.aln")) (b-h2 (cat work "/par_nursery_hi_o2"))
+         (src-y (cat
+                  "(def- churn ((n i64) (prev f64-vec) (acc f64)) -> f64\n"
+                  "  (if (fx<= n 0) (f64+ acc (f64-vec-ref prev 0))\n"
+                  "    (churn (fx- n 1) (f64-vec-make 8 (f64 n)) (f64+ acc (f64-vec-ref prev 0)))))\n"
+                  "(def- poison-gc ((n i64) (acc i64)) -> i64\n"
+                  "  (if (fx<= n 0) acc (let ((v (u8-vec-make 65536 90))) (poison-gc (fx- n 1) (fx+ acc (u8-vec-ref v 0))))))\n"
+                  "(def xa-cli-main () -> i64 !io\n"
+                  "  (let* ((s1 (sym (cat \"par_y_\" (str 17)))) (s2 (sym (cat \"par_y_\" (str 42))))\n"
+                  "         (ok1 (par-let ((a (and (eq s1 (sym \"par_y_17\")) (f64= (churn 8000 (f64-vec-make 8 0.0) 0.0) 32004000.0)))\n"
+                  "                        (b (and (eq s2 (sym \"par_y_42\")) (f64= (churn 8000 (f64-vec-make 8 0.0) 0.0) 32004000.0)))\n"
+                  "                        (c (fx= (len (u8-vec-make 200000 9)) 200000))\n"
+                  "                        (d (and (eq (sym \"par_y_17\") s1) (f64= (churn 8000 (f64-vec-make 8 0.0) 0.0) 32004000.0))))\n"
+                  "                (and (and a b) (and c d))))\n"
+                  "         (_p (poison-gc 32 0))\n"
+                  "         (ok2 (and (eq s1 (sym (cat \"par_y_\" (str 17)))) (equal (str s1) \"par_y_17\")\n"
+                  "                   (eq s2 (sym (cat \"par_y_\" (str 42)))) (equal (str s2) \"par_y_42\"))))\n"
+                  "    (print (if (and ok1 ok2 (fx> _p 0)) \"PAR_YOUNG_OK\" \"PAR_YOUNG_FAIL\")) 0))\n"))
+         (src-o (cat
+                  "(def- mk-gc ((n i64) (acc i64)) -> i64\n"
+                  "  (if (fx<= n 0) acc (let ((v (u8-vec-make 65536 90))) (mk-gc (fx- n 1) (fx+ acc (u8-vec-ref v 0))))))\n"
+                  "(def- major-churn ((n i64) (acc (list u8-vec))) -> i64\n"
+                  "  (if (fx<= n 0) (len acc)\n"
+                  "    (major-churn (fx- n 1) (cons (u8-vec-make 65536 91) (if (fx= (fxand n 15) 0) nil acc)))))\n"
+                  "(def xa-cli-main () -> i64 !io\n"
+                  "  (let* ((s1 (sym (cat \"par_o_\" (str 88)))) (s2 (sym (cat \"par_o_\" (str 99))))\n"
+                  "         (_g (mk-gc 24 0))\n"
+                  "         (ok1 (par-let ((a (eq s1 (sym \"par_o_88\"))) (b (eq s2 (sym \"par_o_99\")))\n"
+                  "                        (c (eq (sym \"par_o_88\") s1)) (d (eq (sym \"par_o_99\") s2)))\n"
+                  "                (and (and a b) (and c d))))\n"
+                  "         (_m (major-churn 420 nil))\n"
+                  "         (ok2 (and (eq s1 (sym (cat \"par_o_\" (str 88)))) (equal (str s1) \"par_o_88\")\n"
+                  "                   (eq s2 (sym (cat \"par_o_\" (str 99)))) (equal (str s2) \"par_o_99\"))))\n"
+                  "    (print (if (and ok1 ok2 (fx> _g 0) (fx>= _m 0)) \"PAR_OLD_OK\" \"PAR_OLD_FAIL\")) 0))\n"))
+         (src-m (cat
+                  "(def- med-churn ((n i64) (acc i64)) -> i64\n"
+                  "  (if (fx<= n 0) acc (let ((v (u8-vec-make 90000 (fxand n 255)))) (med-churn (fx- n 1) (fx+ acc (u8-vec-ref v 7))))))\n"
+                  "(def- deep ((d i64) (k i64)) -> i64 (if (fx<= d 0) (med-churn 40 k) (fx+ 1 (deep (fx- d 1) k))))\n"
+                  "(def- rep ((i i64) (acc i64)) -> i64\n"
+                  "  (if (fx<= i 0) acc\n"
+                  "    (rep (fx- i 1) (fx+ acc (par-let ((a (deep 400 1)) (b (deep 400 2)) (c (deep 400 3)) (d (deep 400 4)))\n"
+                  "                              (fx+ (fx+ a b) (fx+ c d)))))))\n"
+                  "(def xa-cli-main () -> i64 !io (print (if (fx> (rep 25 0) 0) \"PAR_MED_OK\" \"PAR_MED_FAIL\")) 0)\n"))
+         (src-h (cat
+                  "(def- build-live ((n i64) (acc (list f64-vec))) -> i64\n"
+                  "  (if (fx<= n 0) (len acc) (build-live (fx- n 1) (cons (f64-vec-make 4 (f64 n)) acc))))\n"
+                  "(def- rep-hi ((i i64) (acc i64)) -> i64\n"
+                  "  (if (fx<= i 0) acc\n"
+                  "    (rep-hi (fx- i 1) (fx+ acc (par-let ((a (build-live 14000 nil)) (b (build-live 14000 nil))\n"
+                  "                                         (c (build-live 14000 nil)) (d (build-live 14000 nil)))\n"
+                  "                                 (fx+ (fx+ a b) (fx+ c d)))))))\n"
+                  "(def xa-cli-main () -> i64 !io (print (if (fx= (rep-hi 10 0) 560000) \"PAR_HI_OK\" \"PAR_HI_FAIL\")) 0)\n"))
+         (_ (write-file f-y src-y)) (_ (write-file f-o src-o)) (_ (write-file f-m src-m)) (_ (write-file f-h src-h))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--verify-ir" "--file" f-y "--out-elf" b-y1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-y "--out-elf" b-y2) ""))
+         (ca (sh/exec-cmd (list "build/alien" "-O2" "--target" "aarch64" "--verify-ir" "--file" f-y "--out-elf" b-ya) ""))
+         (co (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-o "--out-elf" b-o2) ""))
+         (cm (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-m "--out-elf" b-m2) ""))
+         (ch (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--file" f-h "--out-elf" b-h2) ""))
+         (ncpu-res (sh/exec-cmd (list "nproc") ""))
+         (ncpu-s (if (fx= (at ncpu-res 0) 0) (s/trim (at ncpu-res 1)) ""))
+         (ncpus (let ((n (parse-gc-stat-dig ncpu-s 0 (len ncpu-s) 0 nil))) (if (fx> n 0) n 1)))
+         (x1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-y1) "") c1))
+         (x2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" "ALIEN_POOL_MAX_WORKERS=4" b-y2) "") c2))
+         (xs (if (fx= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=1" b-y2) "") c2))
+         (x6 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-y2 "--gc-size" "65536") "") c2))
+         (xo (if (fx= (at co 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" "ALIEN_POOL_MAX_WORKERS=4" b-o2) "") co))
+         (xm (if (fx= (at cm 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" "ALIEN_POOL_MAX_WORKERS=4" b-m2) "") cm))
+         (xh (if (fx= (at ch 0) 0) (sh/exec-cmd (list "env" "ALIEN_GC_STATS=1" "ALIEN_POOL_MAX_WORKERS=4" b-h2) "") ch))
+         (qa64 (sh/which "qemu-aarch64"))
+         (a64-ran (not (null qa64)))
+         (_ (if (not a64-ran) (print "[SKIP] par-worker-nursery-sym AArch64 run: qemu-aarch64 not found") nil))
+         (_ (if (fx< ncpus 2) (print "[SKIP] par-worker-nursery-sym parallel MINOR/old-freeze check: <2 CPUs available") nil))
+         (xa (if (and a64-ran (fx= (at ca 0) 0)) (sh/exec-cmd (list qa64 b-ya) "") (list 0 "" "")))
+         (od (sh/which "objdump"))
+         (b-dg (cat work "/par_nursery_dec_g"))
+         (cdg (if (not (null od)) (sh/exec-cmd (list "build/alien" "-O2" "-g" "--file" f-y "--out-elf" b-dg) "") (list 0 "" "")))
+         (dis (if (and (not (null od)) (fx= (at cdg 0) 0))
+                (sh/exec-cmd (list od "-d" "--disassemble=rt_w2p_pool_decode_par" b-dg) "")
+                (list 0 "" "")))
+         (_ (if (null od) (print "[SKIP] par-worker-nursery-sym decode_par 512 KiB cutoff check: objdump not found") nil))
+         (dec-cut-ok
+           (if (null od) t
+             (let* ((dtxt (if (and (fx= (at cdg 0) 0) (fx= (at dis 0) 0)) (at dis 1) ""))
+                    (cpos (string-find dtxt "$0x80000," 0))
+                    (nl1 (if (fx>= cpos 0) (string-find dtxt "\n" cpos) -1))
+                    (nl2 (if (fx>= nl1 0) (string-find dtxt "\n" (fx+ nl1 1)) -1))
+                    (jline (if (fx> nl2 nl1) (sub dtxt (fx+ nl1 1) nl2) ""))
+                    (jpos (string-find jline "\tjb " 0))
+                    (jt0 (if (fx>= jpos 0) (s/trim (sub jline (fx+ jpos 4) (len jline))) ""))
+                    (jsp (string-find jt0 " " 0))
+                    (taddr (if (fx> jsp 0) (sub jt0 0 jsp) jt0))
+                    (tpos (if (fx> (len taddr) 0) (string-find dtxt (cat "\n  " taddr ":\t") 0) -1))
+                    (tnl (if (fx>= tpos 0) (string-find dtxt "\n" (fx+ tpos 1)) -1))
+                    (tline (if (fx> tnl tpos) (sub dtxt (fx+ tpos 1) tnl) "")))
+               (and (fx>= cpos 0) (fx>= jpos 0) (fx>= (string-find tline "xor    %eax,%eax" 0) 0)))))
+         (m2 (parse-gc-stat (at x2 2) "MINOR="))
+         (mo (parse-gc-stat (at xo 2) "MINOR="))
+         (jo (parse-gc-stat (at xo 2) "MAJOR="))
+         (mm (parse-gc-stat (at xm 2) "MINOR="))
+         (mh (parse-gc-stat (at xh 2) "MINOR="))
+         (a64-ok (if a64-ran (and (fx= (at xa 0) 0) (equal (s/trim (at xa 1)) "PAR_YOUNG_OK")) t))
+         (par-gc-ok (if (fx>= ncpus 2)
+                      (and (fx>= m2 4) (fx>= mo 1) (fx>= jo 1) (fx>= mm 0) (fx<= mm 250) (fx>= mh 1) (fx<= mh 2))
+                      (and (fx>= mo 1) (fx>= jo 0) (fx>= mm 0) (fx>= mh 0))))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0) (fx= (at co 0) 0) (fx= (at cm 0) 0) (fx= (at ch 0) 0)
+                  (fx= (at x1 0) 0) (fx= (at x2 0) 0) (fx= (at xs 0) 0) (fx= (at x6 0) 0)
+                  (fx= (at xo 0) 0) (fx= (at xm 0) 0) (fx= (at xh 0) 0)
+                  (equal (s/trim (at x1 1)) "PAR_YOUNG_OK") (equal (s/trim (at x2 1)) "PAR_YOUNG_OK")
+                  (equal (s/trim (at xs 1)) "PAR_YOUNG_OK") (equal (s/trim (at x6 1)) "PAR_YOUNG_OK")
+                  (equal (s/trim (at xo 1)) "PAR_OLD_OK") (equal (s/trim (at xm 1)) "PAR_MED_OK")
+                  (equal (s/trim (at xh 1)) "PAR_HI_OK")
+                  a64-ok dec-cut-ok par-gc-ok)))
+    (if ok
+      (progn
+        (print (cat "[PASS] par-worker 128 KiB soft-nursery & bitmap/old sym-freeze regression: MINOR=" (str m2)
+                    " old=(" (str mo) "," (str jo) ") med_MINOR=" (str mm) " hi_MINOR=" (str mh)
+                    (if a64-ran " (+a64)" " (+a64-build-only)")))
+        0)
+      (progn
+        (print-err (cat "[FAIL] par-worker 128 KiB soft-nursery & sym-freeze regression: y=" (s/trim (at x2 1))
+                        " s=" (s/trim (at xs 1)) " o=" (s/trim (at xo 1)) " m=" (s/trim (at xm 1)) " h=" (s/trim (at xh 1))
+                        " MINOR=" (str m2) " old=(" (str mo) "," (str jo) ") med_MINOR=" (str mm) " hi_MINOR=" (str mh)
+                        " dec=" (if dec-cut-ok "ok" "bad")))
+        1))))
+
 ;; Regression test for ALIEN_MAX_HEAP clamping in rt_w1s_nursery_soft0 and rt_w1s_nursery_unsoft:
 ;; (1) ALIEN_MAX_HEAP in (1 MiB, nursery-size) keeps the 1 MiB soft nursery (matching unlimited MINOR) instead of
 ;;     expanding to mcap, while ALIEN_MAX_HEAP=512 KiB clamps below 1 MiB (x86-64 -O1/-O2 and AArch64 parity);
@@ -7428,6 +7562,7 @@
          (raw27 (run-awfy-r18-soundness-tests work))
          (rsng (run-soft-nursery-growth-regress-tests work))
          (rsns (run-soft-nursery-small-start-regress-tests work))
+         (rpnw (run-par-worker-nursery-sym-regress-tests work))
          (rsmh (run-soft-nursery-max-heap-regress-tests work))
          (raw28 (run-awfy-r19-soundness-tests work))
          (raw29 (run-awfy-r20-soundness-tests work))
@@ -7456,6 +7591,6 @@
          (rr5a (run-r5-audit-air-tests))
          (rr6b (run-r6-backend-tests work))
          (_ (sh/rm-rf work)))
-    (if (and (fx= rr6b 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
+    (if (and (fx= rpnw 0) (fx= rr6b 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
