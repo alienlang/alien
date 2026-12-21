@@ -2532,7 +2532,7 @@
 ;; Apply `xa-air-ipa-hrel-apply-one` and `xa-air-opt-kd-fn-seeded` (plus singleton-fix stamp) to one AIR-L function `fn`.
 ;; Gates unseeded `b0` KD passes on at least one tight interval so unbounded `[0, MAX]` facts never trigger full KD walks.
 (def xa-air-opt-kd-apply-one (fn-in kd-ctx)
-  (let ((fn (xa-air-u8fill-inline-fn fn-in)))
+  (let ((fn (xa-air-u8fbip-inline-fn fn-in)))
   (if (null kd-ctx) fn
     (let* ((nm0 (xa-air-fn-name fn)) (nm (if (stringp nm0) nm0 (str nm0)))
            (esc-m (car kd-ctx)) (seed-m (cdr kd-ctx))
@@ -2562,7 +2562,7 @@
 ;; Module-level pass: propagate closed-world external call-site constant ranges into non-escaping `mod-local` functions.
 (def xa-air-opt-kd-mod-pass (fns data)
   (let ((sr (xa-air-opt-kd-collect-seeds fns data)))
-    (if (fx= (map-len (cdr sr)) 0) (xa-air-u8fill-inline-fns fns nil) (xa-air-opt-kd-apply-mod-fns fns sr nil))))
+    (if (fx= (map-len (cdr sr)) 0) (xa-air-u8fbip-inline-fns fns nil) (xa-air-opt-kd-apply-mod-fns fns sr nil))))
 
 ;; Meet two relational `len-sub` entries `(s_idx . K)` (`nil` = top, `'bot` = conflict).
 (def- xa-air-ipa-lsub-meet (old new)

@@ -507,7 +507,7 @@
         (decode-quad-x2-4p s tab2 meta2 out ap cp dp ep oa oc od oe ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 o4
           (quad4-x2 s tab2 meta2 left se ac64 de64 ap1 cp1 dp1 ep1
                     (fxor oa1 (fxshl oc1 27)) (fxor od1 (fxshl oe1 27)) o4))
-        (quad4-exit out ap cp dp ep oac ode))))
+        (quad4-exit out (fxand ap 1073741823) (fxand cp 1073741823) (fxand dp 1073741823) (fxand ep 1073741823) oac ode))))
 
   ;; Launches leaf quad4-x2 (tab2+meta2, 6-cycle shlx, zero build-meta2, zero BCE) into reusable !u8-vec at lbase.
   (def- quad4-start-u8 ((s str) (a i64) (c i64) (d i64) (e i64) (end i64)
@@ -527,7 +527,7 @@
            (ep57 (fx- ep 57))
            (slim64 (fxshl (fx- (len s) 8) 3))
            ((buf !u8-vec) (ensure-lit-buf buf0 (fx+ end-off 128))))
-      (if (or (fx< lbase 0) (fx< left 10) (fx> left 16777216) (fx< last 10) (fx> last left)
+      (if (or (fx< a 7) (fx< c 7) (fx< d 7) (fx< e 7) (fx< lbase 0) (fx< left 10) (fx> left 16777216) (fx< last 10) (fx> last left)
               (fx< se 0) (fx> se 134217717) (fx> end-off 134217727) (fx>= e 134217720)
               (fx< ap 64) (fx< cp 64) (fx< dp 64) (fx< ep 64)
               (fx< ap57 0) (fx< cp57 0) (fx< dp57 0) (fx< ep57 0)
