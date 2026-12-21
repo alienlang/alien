@@ -212,45 +212,58 @@
     (xa-sba-s "si 12 12 16;cz 12 .Lwf2_dn;mz 14 16 0;sr 14 14 12;sr 2 2 14;sr 17 17 14;al 15 14 14 1;sr 1 1 15;sr 16 16 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf2_t;l .Lwf2_dn;ar 20 20 27;ar 20 20 27;ai 21 21 2;b .Lwf1_r")))
 
 ;; Emit unified AArch64 NEON `flt 10` color kernels: bpp=11/12 (JPEG 4:2:0/4:2:2 RGB24 st3.16b) & bpp=14/15 (VP8/I420 RGBA32 st4.16b).
-;; Uses 2-row paired chroma-shared carry-vsum loop for interior 4:2:0 pairs and 1-row carry-vsum loop for edge/4:2:2 rows!
-(def xa-r5a-color-onto (acc)
-  (->> acc
-    (xa-sba-s "l .Lq11;ci 4 20;bc lo .Lq2;ci 5 11;bc eq .Lwf_ok;ci 5 12;bc eq .Lwf_ok;ci 5 14;bc eq .Lwf_ok;ci 5 15;bc ne .Lq2;l .Lwf_ok;si 31 31 144")
-    (xa-r5a-ldst-x19 'str-x 0 0) (xa-r5a-ldst-d8 'str-d 80 0)
-    (xa-sba-s "ub 23 15 0 2;si 24 4 18;ub 24 24 1 63;ar 24 24 24;ai 24 24 14;mz 19 0 0;tbz 15 3 .Lwf_go;mr 19 1;lx 20 19 0;ub 21 15 4 11;lx 22 19 56;lx 25 19 40;lx 26 19 48;lx 27 19 32;cr 21 22;bc lo .Lwf_go;mz 24 0 0;b .Lwf_dn;l .Lwf_go;ci 5 14;bc eq .Lwf0_i;ci 5 15;bc eq .Lwf0_i")
-    ;; bpp=11/12 JPEG 4:2:0 / 4:2:2 RGB24
-    (xa-r5a-hoist-jpeg-ycc)
-    (xa-sba-s "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 23 3;bc ne .Lwf1_b;movn 14 2040 0;mz 13 1 0;l .Lwf1_b;q3 27 14;q3 24 13;nz 19 .Lwf1_r;ub 8 15 4 27;ci 5 11;bc eq .Lq12;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 23 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 23 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 24;b .Lwf1_s")
-    (xa-sba-s "l .Lwf1_r;cr 21 22;bc hs .Lwf_dn;ci 23 3;bc eq .Lwf1_1_r;tbz 21 0 .Lwf1_1_r;ai 14 21 1;cr 14 22;bc hs .Lwf1_1_r;ci 24 32;bc hs .Lwf2_go")
-    (xa-r5a-wf-row-hdr ".Lwf1_1" 6)
-    (xa-sba-s "l .Lwf1_s;ci 12 32;bc lo .Lwf1_l")
-    (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
-    (xa-sba-s "r3 773898240 8 0 26;r3 773853184 8 8 1")
-    (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
-    (xa-sba-s "r3 773898240 9 0 26;r3 773853184 9 9 1;l .Lwf1_c")
-    (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
-    (xa-sba-s "r3 773898240 12 0 26;r3 773853184 12 12 1")
-    (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
-    (xa-sba-s "r3 773898240 13 0 26;r3 773853184 13 13 1")
-    (xa-r5a-fancy-horiz 8 12 4 5) (xa-r5a-fancy-horiz 9 13 6 7)
-    (xa-r5a-jpeg-rgb16-row 2 1285505072)
-    (xa-sba-s "v-mov 8 12;v-mov 9 13;si 12 12 16;ci 12 32;bc hs .Lwf1_c;si 3 3 8;si 9 9 8;si 10 10 8;si 11 11 8;l .Lwf1_l")
-    (xa-r5a-fancy-ch 3 9 4 5 t) (xa-r5a-fancy-ch 10 11 6 7 t)
-    (xa-r5a-jpeg-rgb16-row 2 1285505072)
-    (xa-sba-s "si 12 12 16;ci 12 16;bc hs .Lwf1_l;cz 12 .Lwf1_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;al 15 14 14 1;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf1_l;l .Lwf1_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf1_r")
-    (xa-r5a-color-jpeg2-onto)
-    ;; bpp=14/15 VP8 / I420 Fancy RGBA32
-    (xa-sba-s "l .Lwf0_i;mz 14 3 0;q8 8 14;q3 9 14;mz 14 19077 0;q3 20 14;mz 14 26149 0;q3 21 14;mz 14 6419 0;q3 22 14;mz 14 13320 0;q3 23 14;mz 14 282 0;q3 24 14;movn 14 14233 0;q3 25 14;mz 14 8708 0;q3 26 14;movn 14 17684 0;q3 2 14;mz 14 8 0;q3 27 14;ru 1325918195;nz 19 .Lwf0_r;ub 8 15 4 27;ci 5 15;bc eq .Lq14;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 23 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 23 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 24;b .Lwf0_l")
-    (xa-r5a-wf-row-hdr ".Lwf0" 8)
-    (xa-sba-s "l .Lwf0_l;ci 23 3;bc eq .Lq1d")
-    (xa-r5a-fancy-ch 3 9 4 5 nil)
-    (xa-r5a-fancy-ch 10 11 6 7 nil)
-    (xa-sba-s "b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0")
-    (xa-r5a-vp8-yuv8-h8 0 4 6 nil)
-    (xa-r5a-vp8-yuv8-h8 1 5 7 t)
-    (xa-sba-s "ru 1285488688;si 12 12 16;ci 12 16;bc hs .Lwf0_l;cz 12 .Lwf0_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;ar 15 14 14;ar 15 15 15;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf0_l;l .Lwf0_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf0_r;l .Lwf_dn;mr 0 24")
-    (xa-r5a-ldst-d8 'ldr-d 80 0) (xa-r5a-ldst-x19 'ldr-x 0 0)
-    (xa-sba-s "ai 31 31 144;b .Lq9")))
+;; Uses 2-row paired chroma-shared carry-vsum loop at `-O2`, and compact 1-row fancy NEON loop under `-Os` (`os-p`).
+(def xa-r5a-color-onto (os-p acc)
+  (let* ((a0 (->> acc
+               (xa-sba-s (if os-p
+                           "l .Lq11;ci 4 20;bc lo .Lq2;ci 5 11;bc eq .Lwf_ok;ci 5 12;bc eq .Lwf_ok;ci 5 14;bc eq .Lwf_ok;ci 5 15;bc ne .Lq2;l .Lwf_ok;si 31 31 96"
+                           "l .Lq11;ci 4 20;bc lo .Lq2;ci 5 11;bc eq .Lwf_ok;ci 5 12;bc eq .Lwf_ok;ci 5 14;bc eq .Lwf_ok;ci 5 15;bc ne .Lq2;l .Lwf_ok;si 31 31 144"))
+               (xa-r5a-ldst-x19 'str-x 0 0)))
+         (a1 (if os-p (xa-sba-s "str-d 8 31 80;str-d 9 31 88" a0) (xa-r5a-ldst-d8 'str-d 80 0 a0)))
+         (a2 (->> a1
+               (xa-sba-s "ub 23 15 0 2;si 24 4 18;ub 24 24 1 63;ar 24 24 24;ai 24 24 14;mz 19 0 0;tbz 15 3 .Lwf_go;mr 19 1;lx 20 19 0;ub 21 15 4 11;lx 22 19 56;lx 25 19 40;lx 26 19 48;lx 27 19 32;cr 21 22;bc lo .Lwf_go;mz 24 0 0;b .Lwf_dn;l .Lwf_go;ci 5 14;bc eq .Lwf0_i;ci 5 15;bc eq .Lwf0_i")
+               ;; bpp=11/12 JPEG 4:2:0 / 4:2:2 RGB24
+               (xa-r5a-hoist-jpeg-ycc)
+               (xa-sba-s (if os-p
+                           "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 23 3;bc ne .Lwf1_b;movn 14 2040 0;mz 13 1 0;l .Lwf1_b;q3 27 14;q3 24 13;nz 19 .Lwf1_r;ub 8 15 4 27;ci 5 11;bc eq .Lq12;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 23 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 23 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 24;b .Lwf1_l"
+                           "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 23 3;bc ne .Lwf1_b;movn 14 2040 0;mz 13 1 0;l .Lwf1_b;q3 27 14;q3 24 13;nz 19 .Lwf1_r;ub 8 15 4 27;ci 5 11;bc eq .Lq12;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 23 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 23 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 24;b .Lwf1_s"))))
+         (a3 (if os-p
+               (->> a2 (xa-r5a-wf-row-hdr ".Lwf1" 6) (xa-sba-s "l .Lwf1_l"))
+               (->> a2
+                 (xa-sba-s "l .Lwf1_r;cr 21 22;bc hs .Lwf_dn;ci 23 3;bc eq .Lwf1_1_r;tbz 21 0 .Lwf1_1_r;ai 14 21 1;cr 14 22;bc hs .Lwf1_1_r;ci 24 32;bc hs .Lwf2_go")
+                 (xa-r5a-wf-row-hdr ".Lwf1_1" 6)
+                 (xa-sba-s "l .Lwf1_s;ci 12 32;bc lo .Lwf1_l")
+                 (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
+                 (xa-sba-s "r3 773898240 8 0 26;r3 773853184 8 8 1")
+                 (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
+                 (xa-sba-s "r3 773898240 9 0 26;r3 773853184 9 9 1;l .Lwf1_c")
+                 (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
+                 (xa-sba-s "r3 773898240 12 0 26;r3 773853184 12 12 1")
+                 (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
+                 (xa-sba-s "r3 773898240 13 0 26;r3 773853184 13 13 1")
+                 (xa-r5a-fancy-horiz 8 12 4 5) (xa-r5a-fancy-horiz 9 13 6 7)
+                 (xa-r5a-jpeg-rgb16-row 2 1285505072)
+                 (xa-sba-s "v-mov 8 12;v-mov 9 13;si 12 12 16;ci 12 32;bc hs .Lwf1_c;si 3 3 8;si 9 9 8;si 10 10 8;si 11 11 8;l .Lwf1_l"))))
+         (a4 (->> a3
+               (xa-r5a-fancy-ch 3 9 4 5 t) (xa-r5a-fancy-ch 10 11 6 7 t)
+               (xa-r5a-jpeg-rgb16-row 2 1285505072)
+               (xa-sba-s "si 12 12 16;ci 12 16;bc hs .Lwf1_l;cz 12 .Lwf1_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;al 15 14 14 1;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf1_l;l .Lwf1_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf1_r")))
+         (a5 (if os-p a4 (xa-r5a-color-jpeg2-onto a4)))
+         (a6 (->> a5
+               ;; bpp=14/15 VP8 / I420 Fancy RGBA32
+               (xa-sba-s "l .Lwf0_i;mz 14 3 0;q8 8 14;q3 9 14;mz 14 19077 0;q3 20 14;mz 14 26149 0;q3 21 14;mz 14 6419 0;q3 22 14;mz 14 13320 0;q3 23 14;mz 14 282 0;q3 24 14;movn 14 14233 0;q3 25 14;mz 14 8708 0;q3 26 14;movn 14 17684 0;q3 2 14;mz 14 8 0;q3 27 14;ru 1325918195;nz 19 .Lwf0_r;ub 8 15 4 27;ci 5 15;bc eq .Lq14;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 23 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 23 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 24;b .Lwf0_l")
+               (xa-r5a-wf-row-hdr ".Lwf0" 8)
+               (xa-sba-s "l .Lwf0_l;ci 23 3;bc eq .Lq1d")
+               (xa-r5a-fancy-ch 3 9 4 5 nil)
+               (xa-r5a-fancy-ch 10 11 6 7 nil)
+               (xa-sba-s "b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0")
+               (xa-r5a-vp8-yuv8-h8 0 4 6 nil)
+               (xa-r5a-vp8-yuv8-h8 1 5 7 t)
+               (xa-sba-s "ru 1285488688;si 12 12 16;ci 12 16;bc hs .Lwf0_l;cz 12 .Lwf0_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;ar 15 14 14;ar 15 15 15;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf0_l;l .Lwf0_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf0_r;l .Lwf_dn;mr 0 24")))
+         (a7 (if os-p (xa-sba-s "ldr-d 8 31 80;ldr-d 9 31 88" a6) (xa-r5a-ldst-d8 'ldr-d 80 0 a6))))
+    (->> a7
+      (xa-r5a-ldst-x19 'ldr-x 0 0)
+      (xa-sba-s (if os-p "ai 31 31 96;b .Lq9" "ai 31 31 144;b .Lq9")))))
 
 ;; Emit inline AArch64 MSB-aligned 48-bit (6-byte) 64-bit-SWAR JPEG refill into (x24=bb_msb, x25=bc) from x22=src (x23=send-8).
 ;; Triggers at `bc < 16` (`bc_new <= 63`); uses hoisted x12=0x0101..01, x13=0x8080..80 and shared `.Lqm`. Clobbers x0, x1, x2, x6.

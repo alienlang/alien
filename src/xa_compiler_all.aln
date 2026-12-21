@@ -287201,8 +287201,10 @@ zI U2 ^ !zI0 xA8w
        (let ((fname (xa-air-fn-name air-l-fn0)))
          (xa-air-ok3 (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
       ((xa-air-v-has-attr-p fattrs "a64-media-hw")
-       (let ((fname (xa-air-fn-name air-l-fn0)))
-         (xa-air-ok3 (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
+       (let ((fname (xa-air-fn-name air-l-fn0))
+             (os-p (or (and (not (null cmod)) (xa-cmod-opt-size-p cmod))
+                       (xa-air-v-has-attr-p fattrs "opt-size"))))
+         (xa-air-ok3 (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map) os-p) cmod (list 0 0 0 'fast))))
       ((and (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "noguard")
             (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani"))
        (xa-air-ok3 (xa-a64-sha1-hw-ir (xa-be-a64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map)) cmod (list 0 0 0 'fast)))
@@ -287220,7 +287222,9 @@ zI U2 ^ !zI0 xA8w
          (xa-air-ok (list ir cmod (list 0 0 0 'fast) (xa-be-a64-mir-dump-ev air-l-fn0 ir) air-l-fn0))))
       ((xa-air-v-has-attr-p fattrs "a64-media-hw")
        (let* ((fname (xa-air-fn-name air-l-fn0))
-              (ir (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map))))
+              (os-p (or (and (not (null cmod)) (xa-cmod-opt-size-p cmod))
+                        (xa-air-v-has-attr-p fattrs "opt-size")))
+              (ir (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map) os-p)))
          (xa-air-ok (list ir cmod (list 0 0 0 'fast) (xa-be-a64-mir-dump-ev air-l-fn0 ir) air-l-fn0))))
       ((and (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "noguard")
             (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani"))
@@ -293732,9 +293736,9 @@ zI U2 ^ !zI0 xA8w
       (->> a2
         (xa-rev-prepend '((ubfm 4 0 0 15) (ubfm 5 0 16 31) (movz 8 65521 0) (lbl ".La_adl_out") (ubfm 6 2 4 63) (cmp-i 6 128) (bcond "ls" ".La_adl_k") (movz 6 128 0) (lbl ".La_adl_k") (movz 7 16 0) (mul 7 6 7) (sub-r 2 2 7) (fmov-dx 0 4) (fmov-dx 1 5) (v-movi0 2) (lbl ".La_adl_in") (ldr-q 3 1 0) (v-add s4 2 2 0) (v-and b16 7 3 4) (v-ushr h8 16 3 8) (v-add h8 17 7 16) (v-saddlp-s4 17 17) (v-add s4 0 0 17) (v-mul h8 18 7 5) (v-mla h8 18 16 6) (v-saddlp-s4 18 18) (v-add s4 1 1 18) (add-i 1 1 16) (sub-i 6 6 1) (cbnz 6 ".La_adl_in") (v-shl-s4 2 2 4) (v-add s4 1 1 2) (v-addv s4 0 0) (v-umov-s 4 0 0) (v-addv s4 1 1) (v-umov-s 5 1 0) (udiv 9 4 8) (msub 4 9 8 4) (udiv 9 5 8) (msub 5 9 8 5) (cbnz 2 ".La_adl_out") (movz 9 1 1) (madd 0 5 9 4) (str-x 31 28 224) (ret)))))))
 
-;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
-(def xa-a64-media-leaf-ir (fname lbl)
-  (let ((r4 (xa-a64-r4-media-leaf-ir fname lbl)))
+;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name (forwards `os-p` for `-Os` size gating).
+(def xa-a64-media-leaf-ir (fname lbl os-p)
+  (let ((r4 (xa-a64-r4-media-leaf-ir fname lbl os-p)))
     (cond
       ((not (null r4)) r4)
       ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
@@ -293949,8 +293953,8 @@ zI U2 ^ !zI0 xA8w
         (add-i 12 12 1) (cmp-i 12 4) (bcond "lo" ".Lr4rv_c") (add-i 11 11 4) (b ".Lr4rv_k") (lbl ".Lr4rv_ok")
         (add-i 31 31 32) (movz 0 0 0) (str-x 31 28 224) (ret))))))
 
-;; Dispatch R4 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R4 leaf).
-(def xa-a64-r4-media-leaf-ir (fname lbl)
+;; Dispatch R4 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R4 leaf; forwards `os-p`).
+(def xa-a64-r4-media-leaf-ir (fname lbl os-p)
   (cond
     ((equal fname "rt_r4_byte_op_hw") (xa-r4a-byte-op-ir lbl))
     ((equal fname "rt_r4_swizzle4_hw") (xa-r4a-swizzle4-ir lbl))
@@ -293960,7 +293964,7 @@ zI U2 ^ !zI0 xA8w
     ((equal fname "rt_r4_nv12_hw") (xa-r4a-nv12-ir lbl))
     ((equal fname "rt_r4_resample_h_hw") (xa-r4a-resample-h-ir lbl))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4a-resample-v16-ir lbl))
-    (t (xa-a64-r5-media-leaf-ir fname lbl))))
+    (t (xa-a64-r5-media-leaf-ir fname lbl os-p))))
 
 ;;; ============================================================================
 ;;; Swing 101 Wave-2 AArch64 Codegen Optimizations (Track B)
@@ -295581,45 +295585,58 @@ zI U2 ^ !zI0 xA8w
     (xa-sba-s "si 12 12 16;cz 12 .Lwf2_dn;mz 14 16 0;sr 14 14 12;sr 2 2 14;sr 17 17 14;al 15 14 14 1;sr 1 1 15;sr 16 16 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf2_t;l .Lwf2_dn;ar 20 20 27;ar 20 20 27;ai 21 21 2;b .Lwf1_r")))
 
 ;; Emit unified AArch64 NEON `flt 10` color kernels: bpp=11/12 (JPEG 4:2:0/4:2:2 RGB24 st3.16b) & bpp=14/15 (VP8/I420 RGBA32 st4.16b).
-;; Uses 2-row paired chroma-shared carry-vsum loop for interior 4:2:0 pairs and 1-row carry-vsum loop for edge/4:2:2 rows!
-(def xa-r5a-color-onto (acc)
-  (->> acc
-    (xa-sba-s "l .Lq11;ci 4 20;bc lo .Lq2;ci 5 11;bc eq .Lwf_ok;ci 5 12;bc eq .Lwf_ok;ci 5 14;bc eq .Lwf_ok;ci 5 15;bc ne .Lq2;l .Lwf_ok;si 31 31 144")
-    (xa-r5a-ldst-x19 'str-x 0 0) (xa-r5a-ldst-d8 'str-d 80 0)
-    (xa-sba-s "ub 23 15 0 2;si 24 4 18;ub 24 24 1 63;ar 24 24 24;ai 24 24 14;mz 19 0 0;tbz 15 3 .Lwf_go;mr 19 1;lx 20 19 0;ub 21 15 4 11;lx 22 19 56;lx 25 19 40;lx 26 19 48;lx 27 19 32;cr 21 22;bc lo .Lwf_go;mz 24 0 0;b .Lwf_dn;l .Lwf_go;ci 5 14;bc eq .Lwf0_i;ci 5 15;bc eq .Lwf0_i")
-    ;; bpp=11/12 JPEG 4:2:0 / 4:2:2 RGB24
-    (xa-r5a-hoist-jpeg-ycc)
-    (xa-sba-s "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 23 3;bc ne .Lwf1_b;movn 14 2040 0;mz 13 1 0;l .Lwf1_b;q3 27 14;q3 24 13;nz 19 .Lwf1_r;ub 8 15 4 27;ci 5 11;bc eq .Lq12;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 23 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 23 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 24;b .Lwf1_s")
-    (xa-sba-s "l .Lwf1_r;cr 21 22;bc hs .Lwf_dn;ci 23 3;bc eq .Lwf1_1_r;tbz 21 0 .Lwf1_1_r;ai 14 21 1;cr 14 22;bc hs .Lwf1_1_r;ci 24 32;bc hs .Lwf2_go")
-    (xa-r5a-wf-row-hdr ".Lwf1_1" 6)
-    (xa-sba-s "l .Lwf1_s;ci 12 32;bc lo .Lwf1_l")
-    (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
-    (xa-sba-s "r3 773898240 8 0 26;r3 773853184 8 8 1")
-    (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
-    (xa-sba-s "r3 773898240 9 0 26;r3 773853184 9 9 1;l .Lwf1_c")
-    (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
-    (xa-sba-s "r3 773898240 12 0 26;r3 773853184 12 12 1")
-    (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
-    (xa-sba-s "r3 773898240 13 0 26;r3 773853184 13 13 1")
-    (xa-r5a-fancy-horiz 8 12 4 5) (xa-r5a-fancy-horiz 9 13 6 7)
-    (xa-r5a-jpeg-rgb16-row 2 1285505072)
-    (xa-sba-s "v-mov 8 12;v-mov 9 13;si 12 12 16;ci 12 32;bc hs .Lwf1_c;si 3 3 8;si 9 9 8;si 10 10 8;si 11 11 8;l .Lwf1_l")
-    (xa-r5a-fancy-ch 3 9 4 5 t) (xa-r5a-fancy-ch 10 11 6 7 t)
-    (xa-r5a-jpeg-rgb16-row 2 1285505072)
-    (xa-sba-s "si 12 12 16;ci 12 16;bc hs .Lwf1_l;cz 12 .Lwf1_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;al 15 14 14 1;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf1_l;l .Lwf1_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf1_r")
-    (xa-r5a-color-jpeg2-onto)
-    ;; bpp=14/15 VP8 / I420 Fancy RGBA32
-    (xa-sba-s "l .Lwf0_i;mz 14 3 0;q8 8 14;q3 9 14;mz 14 19077 0;q3 20 14;mz 14 26149 0;q3 21 14;mz 14 6419 0;q3 22 14;mz 14 13320 0;q3 23 14;mz 14 282 0;q3 24 14;movn 14 14233 0;q3 25 14;mz 14 8708 0;q3 26 14;movn 14 17684 0;q3 2 14;mz 14 8 0;q3 27 14;ru 1325918195;nz 19 .Lwf0_r;ub 8 15 4 27;ci 5 15;bc eq .Lq14;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 23 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 23 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 24;b .Lwf0_l")
-    (xa-r5a-wf-row-hdr ".Lwf0" 8)
-    (xa-sba-s "l .Lwf0_l;ci 23 3;bc eq .Lq1d")
-    (xa-r5a-fancy-ch 3 9 4 5 nil)
-    (xa-r5a-fancy-ch 10 11 6 7 nil)
-    (xa-sba-s "b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0")
-    (xa-r5a-vp8-yuv8-h8 0 4 6 nil)
-    (xa-r5a-vp8-yuv8-h8 1 5 7 t)
-    (xa-sba-s "ru 1285488688;si 12 12 16;ci 12 16;bc hs .Lwf0_l;cz 12 .Lwf0_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;ar 15 14 14;ar 15 15 15;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf0_l;l .Lwf0_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf0_r;l .Lwf_dn;mr 0 24")
-    (xa-r5a-ldst-d8 'ldr-d 80 0) (xa-r5a-ldst-x19 'ldr-x 0 0)
-    (xa-sba-s "ai 31 31 144;b .Lq9")))
+;; Uses 2-row paired chroma-shared carry-vsum loop at `-O2`, and compact 1-row fancy NEON loop under `-Os` (`os-p`).
+(def xa-r5a-color-onto (os-p acc)
+  (let* ((a0 (->> acc
+               (xa-sba-s (if os-p
+                           "l .Lq11;ci 4 20;bc lo .Lq2;ci 5 11;bc eq .Lwf_ok;ci 5 12;bc eq .Lwf_ok;ci 5 14;bc eq .Lwf_ok;ci 5 15;bc ne .Lq2;l .Lwf_ok;si 31 31 96"
+                           "l .Lq11;ci 4 20;bc lo .Lq2;ci 5 11;bc eq .Lwf_ok;ci 5 12;bc eq .Lwf_ok;ci 5 14;bc eq .Lwf_ok;ci 5 15;bc ne .Lq2;l .Lwf_ok;si 31 31 144"))
+               (xa-r5a-ldst-x19 'str-x 0 0)))
+         (a1 (if os-p (xa-sba-s "str-d 8 31 80;str-d 9 31 88" a0) (xa-r5a-ldst-d8 'str-d 80 0 a0)))
+         (a2 (->> a1
+               (xa-sba-s "ub 23 15 0 2;si 24 4 18;ub 24 24 1 63;ar 24 24 24;ai 24 24 14;mz 19 0 0;tbz 15 3 .Lwf_go;mr 19 1;lx 20 19 0;ub 21 15 4 11;lx 22 19 56;lx 25 19 40;lx 26 19 48;lx 27 19 32;cr 21 22;bc lo .Lwf_go;mz 24 0 0;b .Lwf_dn;l .Lwf_go;ci 5 14;bc eq .Lwf0_i;ci 5 15;bc eq .Lwf0_i")
+               ;; bpp=11/12 JPEG 4:2:0 / 4:2:2 RGB24
+               (xa-r5a-hoist-jpeg-ycc)
+               (xa-sba-s (if os-p
+                           "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 23 3;bc ne .Lwf1_b;movn 14 2040 0;mz 13 1 0;l .Lwf1_b;q3 27 14;q3 24 13;nz 19 .Lwf1_r;ub 8 15 4 27;ci 5 11;bc eq .Lq12;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 23 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 23 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 24;b .Lwf1_l"
+                           "mz 14 3 0;q8 26 14;q3 25 14;movn 14 2039 0;movn 13 0 0;ci 23 3;bc ne .Lwf1_b;movn 14 2040 0;mz 13 1 0;l .Lwf1_b;q3 27 14;q3 24 13;nz 19 .Lwf1_r;ub 8 15 4 27;ci 5 11;bc eq .Lq12;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq16;l .Lq12;mr 9 3;ci 23 1;bc ne .Lq17;ar 9 3 8;b .LqQ;l .Lq17;ci 23 2;bc ne .LqQ;sr 9 3 8;l .LqQ;al 10 3 8 3;al 11 9 8 3;l .Lq16;ai 1 1 6;ai 2 2 2;mr 12 24;b .Lwf1_s"))))
+         (a3 (if os-p
+               (->> a2 (xa-r5a-wf-row-hdr ".Lwf1" 6) (xa-sba-s "l .Lwf1_l"))
+               (->> a2
+                 (xa-sba-s "l .Lwf1_r;cr 21 22;bc hs .Lwf_dn;ci 23 3;bc eq .Lwf1_1_r;tbz 21 0 .Lwf1_1_r;ai 14 21 1;cr 14 22;bc hs .Lwf1_1_r;ci 24 32;bc hs .Lwf2_go")
+                 (xa-r5a-wf-row-hdr ".Lwf1_1" 6)
+                 (xa-sba-s "l .Lwf1_s;ci 12 32;bc lo .Lwf1_l")
+                 (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
+                 (xa-sba-s "r3 773898240 8 0 26;r3 773853184 8 8 1")
+                 (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
+                 (xa-sba-s "r3 773898240 9 0 26;r3 773853184 9 9 1;l .Lwf1_c")
+                 (cons (xa-r4a-r2 4232086528 0 3)) (cons (xa-r4a-r2 4232086528 1 9))
+                 (xa-sba-s "r3 773898240 12 0 26;r3 773853184 12 12 1")
+                 (cons (xa-r4a-r2 4232086528 0 10)) (cons (xa-r4a-r2 4232086528 1 11))
+                 (xa-sba-s "r3 773898240 13 0 26;r3 773853184 13 13 1")
+                 (xa-r5a-fancy-horiz 8 12 4 5) (xa-r5a-fancy-horiz 9 13 6 7)
+                 (xa-r5a-jpeg-rgb16-row 2 1285505072)
+                 (xa-sba-s "v-mov 8 12;v-mov 9 13;si 12 12 16;ci 12 32;bc hs .Lwf1_c;si 3 3 8;si 9 9 8;si 10 10 8;si 11 11 8;l .Lwf1_l"))))
+         (a4 (->> a3
+               (xa-r5a-fancy-ch 3 9 4 5 t) (xa-r5a-fancy-ch 10 11 6 7 t)
+               (xa-r5a-jpeg-rgb16-row 2 1285505072)
+               (xa-sba-s "si 12 12 16;ci 12 16;bc hs .Lwf1_l;cz 12 .Lwf1_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;al 15 14 14 1;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf1_l;l .Lwf1_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf1_r")))
+         (a5 (if os-p a4 (xa-r5a-color-jpeg2-onto a4)))
+         (a6 (->> a5
+               ;; bpp=14/15 VP8 / I420 Fancy RGBA32
+               (xa-sba-s "l .Lwf0_i;mz 14 3 0;q8 8 14;q3 9 14;mz 14 19077 0;q3 20 14;mz 14 26149 0;q3 21 14;mz 14 6419 0;q3 22 14;mz 14 13320 0;q3 23 14;mz 14 282 0;q3 24 14;movn 14 14233 0;q3 25 14;mz 14 8708 0;q3 26 14;movn 14 17684 0;q3 2 14;mz 14 8 0;q3 27 14;ru 1325918195;nz 19 .Lwf0_r;ub 8 15 4 27;ci 5 15;bc eq .Lq14;lx 9 3 8;lx 10 3 16;lx 11 3 24;lx 3 3 0;b .Lq1a;l .Lq14;mr 9 3;ci 23 1;bc ne .Lq1b;ar 9 3 8;b .LqR;l .Lq1b;ci 23 2;bc ne .LqR;sr 9 3 8;l .LqR;al 14 8 8 2;ar 14 14 14;ar 10 3 14;ar 11 9 14;l .Lq1a;ai 1 1 8;ai 2 2 2;mr 12 24;b .Lwf0_l")
+               (xa-r5a-wf-row-hdr ".Lwf0" 8)
+               (xa-sba-s "l .Lwf0_l;ci 23 3;bc eq .Lq1d")
+               (xa-r5a-fancy-ch 3 9 4 5 nil)
+               (xa-r5a-fancy-ch 10 11 6 7 nil)
+               (xa-sba-s "b .Lq1e;l .Lq1d;ai 14 3 1;ldr-d 4 14 0;ai 15 10 1;ldr-d 6 15 0;ai 3 3 8;ai 9 9 8;ai 10 10 8;ai 11 11 8;ru 1308899460;ru 1309030598;q5 5 4;q1 4 4;q5 7 6;q1 6 6;l .Lq1e;q7 0 2;q5 1 0;q1 0 0")
+               (xa-r5a-vp8-yuv8-h8 0 4 6 nil)
+               (xa-r5a-vp8-yuv8-h8 1 5 7 t)
+               (xa-sba-s "ru 1285488688;si 12 12 16;ci 12 16;bc hs .Lwf0_l;cz 12 .Lwf0_n;mz 14 16 0;sr 14 14 12;sr 2 2 14;ar 15 14 14;ar 15 15 15;sr 1 1 15;ub 14 14 1 63;sr 3 3 14;sr 9 9 14;sr 10 10 14;sr 11 11 14;mz 12 16 0;b .Lwf0_l;l .Lwf0_n;cz 19 .Lwf_dn;ar 20 20 27;ai 21 21 1;b .Lwf0_r;l .Lwf_dn;mr 0 24")))
+         (a7 (if os-p (xa-sba-s "ldr-d 8 31 80;ldr-d 9 31 88" a6) (xa-r5a-ldst-d8 'ldr-d 80 0 a6))))
+    (->> a7
+      (xa-r5a-ldst-x19 'ldr-x 0 0)
+      (xa-sba-s (if os-p "ai 31 31 96;b .Lq9" "ai 31 31 144;b .Lq9")))))
 
 ;; Emit inline AArch64 MSB-aligned 48-bit (6-byte) 64-bit-SWAR JPEG refill into (x24=bb_msb, x25=bc) from x22=src (x23=send-8).
 ;; Triggers at `bc < 16` (`bc_new <= 63`); uses hoisted x12=0x0101..01, x13=0x8080..80 and shared `.Lqm`. Clobbers x0, x1, x2, x6.
@@ -297762,16 +297779,18 @@ zI U2 ^ !zI0 xA8w
 (def- xa-r5a-j420-idct-p2 (acc)
   (xa-sba-s "mz 10 0 0;lx 9 31 96;ai 8 31 512;l .L420_p2;ai 11 31 48;ldr-rb 17 11 10 0;mr 1 9;ci 10 4;bc hs .L420_dc2;al 0 19 26 4;ub 2 10 0 0;al 0 0 2 3;tbz 10 1 .L420_y0;al 0 0 1 3;l .L420_y0;ai 15 31 256;b .L420_go2;l .L420_dc2;al 0 19 26 3;al 0 0 1 4;ci 10 4;bc eq .L420_cb2;al 0 0 1 2;l .L420_cb2;ub 1 1 1 63;ai 15 31 384;l .L420_go2;nz 17 .L420_ac2;lx 27 8 0;sx 31 8 0;ldr-h 6 15 0;sb 6 6 0 15;mul 6 27 6;ai 6 6 4;sb 6 6 3 63;ai 6 6 128;ci 6 0;bc ge .L420_c0;mz 6 0 0;l .L420_c0;ci 6 255;bc le .L420_c1;mz 6 255 0;l .L420_c1;q8 0 6;mz 7 8 0;l .L420_df;str-d 0 0 0;ar 0 0 1;si 7 7 1;nz 7 .L420_df;b .L420_bnx;l .L420_ac2;v-movi0 16;tst-bm 17 60 2;bc eq .L420_r0;tst-bm 17 63 2;bc eq .L420_r8;tbnz 17 6 .L420_r8;tbnz 17 3 .L420_r4;tst-bm 17 59 1;bc eq .L420_r2;l .L420_r4;ldp-q-off 0 1 8 0;ldp-q-off 2 3 8 2;stp-q-off 16 16 8 0;stp-q-off 16 16 8 2;ldp-q-off 18 19 15 0;ldp-q-off 20 21 15 2;p1 0 0 18;p1 1 1 19;p1 2 2 20;p1 3 3 21;b .L420_goi;l .L420_r2;ldp-q-off 0 1 8 0;stp-q-off 16 16 8 0;ldp-q-off 18 19 15 0;p1 0 0 18;p1 1 1 19;b .L420_goi;l .L420_r0;lq 0 8 0;sq 16 8 0;lq 18 15 0;p1 0 0 18;b .L420_goi;l .L420_r8;ldp-q-off 0 1 8 0;ldp-q-off 2 3 8 2;ldp-q-off 4 5 8 4;ldp-q-off 6 7 8 6;stp-q-off 16 16 8 0;stp-q-off 16 16 8 2;stp-q-off 16 16 8 4;stp-q-off 16 16 8 6;ldp-q-off 18 19 15 0;ldp-q-off 20 21 15 2;p1 0 0 18;p1 1 1 19;p1 2 2 20;p1 3 3 21;ldp-q-off 18 19 15 4;ldp-q-off 20 21 15 6;p1 4 4 18;p1 5 5 19;p1 6 6 20;p1 7 7 21;l .L420_goi;bl .L420_disp;l .L420_bnx;ai 8 8 128;ai 10 10 1;ci 10 6;bc lo .L420_p2;ai 26 26 1;b .L420_mcu;l .L420_disp;tst-bm 17 63 2;bc eq .Lqw_c0_reg;tst-bm 17 60 2;bc eq .Lqw_r0_reg;tbnz 17 3 .L420_d47;tst-bm 17 62 1;bc eq .L420_d2c;tbnz 17 6 .Lqw_l4_reg;tst-bm 17 59 1;bc eq .Lqw2x4_reg;b .Lqw4_reg;l .L420_d2c;tbnz 17 6 .Lqw_l2_reg;tst-bm 17 59 1;bc eq .Lqw2_reg;b .Lqw4x2_reg;l .L420_d47;tbnz 17 6 .Lqw_reg;b .Lqw_t4_reg;l .L420_rb;ldp-off 22 24 31 0;ldp-off 25 3 31 2;ldp-off 4 5 31 4;lx 16 31 120;sx 3 16 592;sx 4 16 600;sx 5 16 608;ai 31 16 0;mz 7 1 0;b .Lq3r;l .L420_ok;lx 16 31 120;sx 3 16 592;sx 4 16 600;sx 5 16 608;ai 31 16 0;b .Lq3c;l .L420_bail;lx 16 31 120;ai 31 16 0;l .L420_fb" acc))
 
-;; Emit AArch64 NEON `flt 16` Baseline JPEG MCU-row decoder (modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled).
-(def- xa-r5a-jdec-row-onto (acc)
-  (let* ((a0 (xa-r5a-jdec-blk-addr (->> acc
+;; Emit AArch64 NEON `flt 16` Baseline JPEG MCU-row decoder (modes 0..3=4:2:0, 4=4:4:4, 5=4:2:2, 6=Gray, 7..9=4:4:4 scaled; omits 16KiB 2-sym 4:2:0 LUT under `-Os`).
+(def- xa-r5a-jdec-row-onto (os-p acc)
+  (let* ((a00 (->> acc
     (xa-sba-s "l .Lq1f;si 31 31 832;sx 27 31 672;sx 19 31 680;sx 20 31 688;sx 21 31 696;sx 22 31 704;sx 23 31 712;sx 24 31 720;sx 25 31 728;sx 26 31 736;sx 30 31 760")
     (xa-r5a-ldst-d8 'str-d 768 0)
     (xa-sba-s "mr 19 1;mr 20 2;mr 21 3;ub 0 15 0 3;sx 0 31 744;ub 0 15 4 27;sx 0 31 512;ub 0 15 28 51;sx 0 31 520;ar 8 19 4;sx 8 31 528;lx 22 8 0;ar 22 20 22;lx 24 8 8;lx 25 8 16;nz 25 .Lq39;mz 24 0 0;b .Lq3a;l .Lq39;neg-r 1 25;lv 24 24 1;l .Lq3a;lx 0 8 24;sx 0 31 592;lx 0 8 32;sx 0 31 600;lx 0 8 40;sx 0 31 608;lx 0 8 56;ar 0 20 0;sx 0 31 536;si 23 0 8;mz 26 0 0")
-    (xa-r5a-hoist-swar-ff64) (xa-r5a-idct8-load-h8)
-    (xa-sba-s "lx 0 31 744;nz 0 .L420_fb")
-    (xa-r5a-j420-prep) (xa-r5a-j420-huff-p1) (xa-r5a-j420-idct-p2)
-    (xa-sba-s "ai 8 31 256;v-movi0 0;ru 2902458624;ru 2902524160;ru 2902589696;ru 2902655232;l .Lq3b;lx 1 31 520;cr 26 1;bc hs .Lq3c;sx 22 31 544;sx 24 31 552;sx 25 31 560;lx 0 31 592;sx 0 31 568;lx 0 31 600;sx 0 31 576;lx 0 31 608;sx 0 31 584;mz 0 0 0;sx 0 31 616"))))
+    (xa-r5a-hoist-swar-ff64) (xa-r5a-idct8-load-h8)))
+         (a01 (if os-p a00
+                (->> a00
+                  (xa-sba-s "lx 0 31 744;nz 0 .L420_fb")
+                  (xa-r5a-j420-prep) (xa-r5a-j420-huff-p1) (xa-r5a-j420-idct-p2))))
+         (a0 (xa-r5a-jdec-blk-addr (xa-sba-s "ai 8 31 256;v-movi0 0;ru 2902458624;ru 2902524160;ru 2902589696;ru 2902655232;l .Lq3b;lx 1 31 520;cr 26 1;bc hs .Lq3c;sx 22 31 544;sx 24 31 552;sx 25 31 560;lx 0 31 592;sx 0 31 568;lx 0 31 600;sx 0 31 576;lx 0 31 608;sx 0 31 584;mz 0 0 0;sx 0 31 616" a01)))
          (a1 (xa-r5a-jdec-huff a0))
          (a2 (xa-sba-s "nz 17 .Lq3d;ai 0 27 4;sb 0 0 3 63;ai 0 0 128;ci 0 0;bc ge .Lq3e;mz 0 0 0;l .Lq3e;ci 0 255;bc le .Lq3f;mz 0 255 0;l .Lq3f;q8 0 0;lx 6 31 632;lx 1 31 640;mr 7 14;ci 7 1;bc ne .Lq3g;str-b 0 6 0;b .Lqd;l .Lq3g;ci 7 8;bc eq .Lq08;orr-r-lsl 0 0 0 8;ci 7 2;bc ne .Lq3h;str-h 0 6 0;ar 6 6 1;str-h 0 6 0;b .Lqd;l .Lq3h;orr-r-lsl 0 0 0 16;sw 0 6 0;ar 6 6 1;sw 0 6 0;ar 6 6 1;sw 0 6 0;ar 6 6 1;sw 0 6 0;b .Lqd;l .Lq08;str-d 0 6 0;ar 6 6 1;si 7 7 1;nz 7 .Lq08;b .Lqd;l .Lq3d;ai 11 27 1024;ci 11 2047;bc hi .Lq1;ci 14 8;bc ne .Lq3i;lx 0 31 632;lx 1 31 640;mr 2 8;bl .Lqb_disp;v-movi0 0;tbnz 17 6 .Lq6z1;tst-bm 17 59 1;bc eq .Lq6z2;ru 2902458624;ru 2902524160;b .Lqd;l .Lq6z2;ru 2902458624;b .Lqd;l .Lq6z1;ru 2902458624;ru 2902524160;ru 2902589696;ru 2902655232;b .Lqd;l .Lqb_disp;tst-bm 17 63 2;bc eq .Lqw_c0;tst-bm 17 60 2;bc eq .Lqw_r0;tbnz 17 3 .Lq6w;tst-bm 17 62 1;bc eq .Lq6_c2;tbnz 17 6 .Lqw_l4;tst-bm 17 59 1;bc eq .Lqw2x4;b .Lqw4;l .Lq6_c2;tbnz 17 6 .Lqw_l2;tst-bm 17 59 1;bc eq .Lqw2;b .Lqw4x2;l .Lq6w;tbnz 17 6 .Lqw;b .Lqw_t4;l .Lq3i;sx 14 31 752;mz 6 7 0;l .Lq3j;al 11 8 6 4;lq 0 11 0;qb 1 0;qc 2 0;al 11 8 6 5;sq 1 11 0;sq 2 11 16;cz 6 .Lq3k;si 6 6 1;b .Lq3j;l .Lq3k;ci 14 2;bc eq .Lq3l" a1))
          (a3 (xa-r5a-idct2-pass-onto (xa-sba-s "b .Lq3m;l .Lq3l" (xa-r5a-idct4-pass-onto a2 ".Lq5P" 32 2048 12)) ".Lq5Q" 32 4096 13))
@@ -297929,13 +297948,13 @@ zI U2 ^ !zI0 xA8w
     (xa-r5a-ldst-x19 'ldr-x 0 0)
     (xa-sba-s "ai 31 31 80;b .Lq9")))
 
-;; Top-level AArch64 NEON color leaf (`rt_r5_color_hw`: flt 9/10/11 row, strip & whole-frame color kernels).
-(def- xa-r5a-color-ir (lbl)
+;; Top-level AArch64 NEON color leaf (`rt_r5_color_hw`: flt 9/10/11 row, strip & whole-frame color kernels; `os-p` selects compact `-Os` loop).
+(def- xa-r5a-color-ir (lbl os-p)
   (reverse (->> (list (list 'lbl lbl))
     (xa-sba-s "ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3")
     (xa-r5a-color-row-onto)
     (xa-r5a-color-rgb420-onto)
-    (xa-r5a-color-onto)
+    (xa-r5a-color-onto os-p)
     (xa-r5a-nv12-onto)
     (xa-sba-s "l .Lq2;mz 0 0 0;l .Lq9;sx 31 28 224;ret"))))
 
@@ -298044,26 +298063,29 @@ zI U2 ^ !zI0 xA8w
       (xa-sba-s "lx 3 14 120;lx 8 14 128;ar 19 19 8")
       (xa-cl3 'cbnz 21 lloop) (xa-cl2 'b ldone))))
 
-;; Emit Progressive AC First (mode=0): fused 10b LUT (blk_rem>=256) + unfused (DRI<256), O(1) bulk EOBRUN skip, 0 per-blk stack traffic!
-(def- xa-r5a-jprog-ac-first-onto (acc)
-  (->> acc
-    (xa-sba-s "l .Lq4g;ai 14 31 0;lx 15 14 176;ci 21 256;bc lo .Lafu_blk;si 31 31 2048;si 31 31 2048;ai 4 31 0")
-    (xa-r5a-jprog-ac-fused-lut)
-    (xa-sba-s "l .Laff_blk;nz 26 .Laff_eb;stp-off 22 24 14 18;stp-off 25 26 14 20;mr 16 5;l .Laff_lp;cr 16 27;bc gt .Laff_nx;ci 25 16;bc lo .Laff_rf;l .Laff_lk;ub 0 24 54 63;ldr-rw 0 4 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Laff_rb;lv 24 24 1;tbz 0 5 .Laff_nf;ub 6 0 6 9;ar 16 16 6;cr 16 27;bc gt .Laff_rb;ub 0 0 16 31;str-rh 0 19 16 1;ai 16 16 1;b .Laff_lp;l .Laff_rf;cr 22 23;bc hi .Laff_rsl;lx 0 22 0;ru 3670019072;and-bm 0 0 48 47;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13;nz 6 .Laff_rsl;lsrv 0 0 25;or 24 24 0;ai 25 25 48;ai 22 22 6;b .Laff_lk;l .Laff_rsl;lx 2 14 104;bl .Lqm;ci 25 10;bc hs .Laff_lk;b .Laff_sl;l .Laff_nf;tbz 0 10 .Laff_uf;ub 26 0 16 31;b .Laff_nx;l .Laff_uf;cz 0 .Laff_sl;ub 0 0 16 31;b .Laff_sym;l .Laff_sl;add-i12 11 20 1;mz 6 1 0;l .Laff_slp;ci 6 16;bc hi .Laff_rb;cr 6 25;bc hi .Laff_rb;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;neg-r 1 6;lsrv 0 24 1;cr 0 9;bc ge .Laff_snx;lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Laff_rb;ci 0 255;bc hi .Laff_rb;ar 0 11 0;lb 0 0 128;b .Laff_sym;l .Laff_snx;ai 6 6 1;b .Laff_slp;l .Laff_sym;ub 9 0 0 3;ub 0 0 4 31;nz 9 .Laff_nz;ci 0 15;bc ne .Laff_eob;ai 16 16 16;ai 6 27 1;cr 16 6;bc gt .Laff_rb;b .Laff_lp;l .Laff_eob;cz 0 .Laff_nx;mr 9 0;cr 9 25;bc ls .Laff_eb2")
-    (xa-r5a-jp-refill-b ".Laff_r2" 14)
-    (xa-sba-s "cr 9 25;bc hi .Laff_rb;l .Laff_eb2;neg-r 1 9;lsrv 6 24 1;lv 24 24 9;sr 25 25 9;mz 26 1 0;lv 26 26 9;ar 26 26 6;si 26 26 1;b .Laff_nx;l .Laff_nz;ci 9 10;bc hi .Laff_rb;ar 16 16 0;cr 16 27;bc gt .Laff_rb;cr 9 25;bc ls .Laff_ex")
-    (xa-r5a-jp-refill-b ".Laff_r3" 14)
-    (xa-sba-s "cr 9 25;bc hi .Laff_rb;l .Laff_ex;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;lv 0 0 15;str-rh 0 19 16 1;ai 16 16 1;b .Laff_lp")
-    (xa-r5a-jprog-acf-step ".Laff" ".Laff_blk" ".Laff_dn")
-    (xa-sba-s "l .Laff_rb;ai 31 14 0;b .Lq7;l .Laff_dn;ai 31 14 0;b .Lq4D;l .Lfl_bail;ai 31 14 0")
-    (xa-sba-s "l .Lafu_blk;nz 26 .Lafu_eb;stp-off 22 24 14 18;stp-off 25 26 14 20;mr 16 5;l .Lafu_lp;cr 16 27;bc gt .Lafu_nx")
-    (xa-r5a-jp-achuff-b ".Lq5W" 14 ".Lq7")
-    (xa-sba-s "ub 9 0 0 3;ub 0 0 4 31;nz 9 .Lq4i;ci 0 15;bc ne .Lq4j;ai 16 16 16;ai 6 27 1;cr 16 6;bc gt .Lq7;b .Lafu_lp;l .Lq4j;cz 0 .Lafu_nx;mr 9 0;cr 9 25;bc ls .Lq4k")
-    (xa-r5a-jp-refill-b ".Lq5X" 14)
-    (xa-sba-s "cr 9 25;bc hi .Lq7;l .Lq4k;neg-r 1 9;lsrv 6 24 1;lv 24 24 9;sr 25 25 9;mz 26 1 0;lv 26 26 9;ar 26 26 6;si 26 26 1;b .Lafu_nx;l .Lq4i;ci 9 10;bc hi .Lq7;ar 16 16 0;cr 16 27;bc gt .Lq7;cr 9 25;bc ls .Lq4l0")
-    (xa-r5a-jp-refill-b ".Lq5Y0" 14)
-    (xa-sba-s "cr 9 25;bc hi .Lq7;l .Lq4l0;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;lv 0 0 15;str-rh 0 19 16 1;ai 16 16 1;b .Lafu_lp")
-    (xa-r5a-jprog-acf-step ".Lafu" ".Lafu_blk" ".Lq4D")))
+;; Emit Progressive AC First (mode=0): fused 10b LUT (blk_rem>=256, omitted under `-Os`) + unfused loop, O(1) bulk EOBRUN skip!
+(def- xa-r5a-jprog-ac-first-onto (os-p acc)
+  (let ((a0 (if os-p
+              (xa-sba-s "l .Lq4g;ai 14 31 0;lx 15 14 176" acc)
+              (->> acc
+                (xa-sba-s "l .Lq4g;ai 14 31 0;lx 15 14 176;ci 21 256;bc lo .Lafu_blk;si 31 31 2048;si 31 31 2048;ai 4 31 0")
+                (xa-r5a-jprog-ac-fused-lut)
+                (xa-sba-s "l .Laff_blk;nz 26 .Laff_eb;stp-off 22 24 14 18;stp-off 25 26 14 20;mr 16 5;l .Laff_lp;cr 16 27;bc gt .Laff_nx;ci 25 16;bc lo .Laff_rf;l .Laff_lk;ub 0 24 54 63;ldr-rw 0 4 0 1;ub 1 0 0 4;subs-r 25 25 1;bc lo .Laff_rb;lv 24 24 1;tbz 0 5 .Laff_nf;ub 6 0 6 9;ar 16 16 6;cr 16 27;bc gt .Laff_rb;ub 0 0 16 31;str-rh 0 19 16 1;ai 16 16 1;b .Laff_lp;l .Laff_rf;cr 22 23;bc hi .Laff_rsl;lx 0 22 0;ru 3670019072;and-bm 0 0 48 47;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13;nz 6 .Laff_rsl;lsrv 0 0 25;or 24 24 0;ai 25 25 48;ai 22 22 6;b .Laff_lk;l .Laff_rsl;lx 2 14 104;bl .Lqm;ci 25 10;bc hs .Laff_lk;b .Laff_sl;l .Laff_nf;tbz 0 10 .Laff_uf;ub 26 0 16 31;b .Laff_nx;l .Laff_uf;cz 0 .Laff_sl;ub 0 0 16 31;b .Laff_sym;l .Laff_sl;add-i12 11 20 1;mz 6 1 0;l .Laff_slp;ci 6 16;bc hi .Laff_rb;cr 6 25;bc hi .Laff_rb;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;neg-r 1 6;lsrv 0 24 1;cr 0 9;bc ge .Laff_snx;lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Laff_rb;ci 0 255;bc hi .Laff_rb;ar 0 11 0;lb 0 0 128;b .Laff_sym;l .Laff_snx;ai 6 6 1;b .Laff_slp;l .Laff_sym;ub 9 0 0 3;ub 0 0 4 31;nz 9 .Laff_nz;ci 0 15;bc ne .Laff_eob;ai 16 16 16;ai 6 27 1;cr 16 6;bc gt .Laff_rb;b .Laff_lp;l .Laff_eob;cz 0 .Laff_nx;mr 9 0;cr 9 25;bc ls .Laff_eb2")
+                (xa-r5a-jp-refill-b ".Laff_r2" 14)
+                (xa-sba-s "cr 9 25;bc hi .Laff_rb;l .Laff_eb2;neg-r 1 9;lsrv 6 24 1;lv 24 24 9;sr 25 25 9;mz 26 1 0;lv 26 26 9;ar 26 26 6;si 26 26 1;b .Laff_nx;l .Laff_nz;ci 9 10;bc hi .Laff_rb;ar 16 16 0;cr 16 27;bc gt .Laff_rb;cr 9 25;bc ls .Laff_ex")
+                (xa-r5a-jp-refill-b ".Laff_r3" 14)
+                (xa-sba-s "cr 9 25;bc hi .Laff_rb;l .Laff_ex;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;lv 0 0 15;str-rh 0 19 16 1;ai 16 16 1;b .Laff_lp")
+                (xa-r5a-jprog-acf-step ".Laff" ".Laff_blk" ".Laff_dn")
+                (xa-sba-s "l .Laff_rb;ai 31 14 0;b .Lq7;l .Laff_dn;ai 31 14 0;b .Lq4D;l .Lfl_bail;ai 31 14 0")))))
+    (->> a0
+      (xa-sba-s "l .Lafu_blk;nz 26 .Lafu_eb;stp-off 22 24 14 18;stp-off 25 26 14 20;mr 16 5;l .Lafu_lp;cr 16 27;bc gt .Lafu_nx")
+      (xa-r5a-jp-achuff-b ".Lq5W" 14 ".Lq7")
+      (xa-sba-s "ub 9 0 0 3;ub 0 0 4 31;nz 9 .Lq4i;ci 0 15;bc ne .Lq4j;ai 16 16 16;ai 6 27 1;cr 16 6;bc gt .Lq7;b .Lafu_lp;l .Lq4j;cz 0 .Lafu_nx;mr 9 0;cr 9 25;bc ls .Lq4k")
+      (xa-r5a-jp-refill-b ".Lq5X" 14)
+      (xa-sba-s "cr 9 25;bc hi .Lq7;l .Lq4k;neg-r 1 9;lsrv 6 24 1;lv 24 24 9;sr 25 25 9;mz 26 1 0;lv 26 26 9;ar 26 26 6;si 26 26 1;b .Lafu_nx;l .Lq4i;ci 9 10;bc hi .Lq7;ar 16 16 0;cr 16 27;bc gt .Lq7;cr 9 25;bc ls .Lq4l0")
+      (xa-r5a-jp-refill-b ".Lq5Y0" 14)
+      (xa-sba-s "cr 9 25;bc hi .Lq7;l .Lq4l0;neg-r 1 9;lsrv 0 24 1;mvn-r 2 24;lsrv 2 2 1;ci 24 0;csneg 0 0 2 \"lt\";lv 24 24 9;sr 25 25 9;lv 0 0 15;str-rh 0 19 16 1;ai 16 16 1;b .Lafu_lp")
+      (xa-r5a-jprog-acf-step ".Lafu" ".Lafu_blk" ".Lq4D"))))
 
 ;; Build 1024-entry fused AC-Refine LUT at [sp] from canonical [x20] and x14=+p1 (fuses sz==1+sign & EOB0..EOB9; bails on hl==0/>10 or sym>255!).
 ;; Entry: 0=slow; bit5=1: fused sz==1 ((+-p1)<<16 | r<<6 | 32 | hl+1); bit10=1: fused EOB (eb<<16 | 1024 | hl+r); bit11=1: unfused.
@@ -298092,37 +298114,40 @@ zI U2 ^ !zI0 xA8w
     (xa-r5a-jp-refill1-b ".Larf_r4" 15)
     (xa-sba-s "cz 25 .Larf_rb;ldrsh-rx 0 19 16 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 16 1;si 25 25 1;nz 8 .Larf_pb;l .Larf_e0;si 26 26 1;l .Larf_nx;si 21 21 1;subs-i 3 3 1;bc eq .Larf_wr;ai 19 19 128;nz 21 .Larf_blk;ai 31 15 0;b .Lq4D;l .Larf_wr;lx 3 15 120;lx 8 15 128;ar 19 19 8;nz 21 .Larf_blk;ai 31 15 0;b .Lq4D;l .Larf_rb;ai 31 15 0;b .Lqb;l .Lrl_bail;ai 31 15 0")))
 
-;; Emit Progressive AC Refine (mode=1): dispatches fused LUT (blk_rem>=256) vs compact unfused (DRI<256), both with in-reg v0..v7!
-(def- xa-r5a-jprog-ac-ref-onto (acc)
-  (->> acc
-    (xa-sba-s "l .Lq4m;mz 0 513 0;movk 0 2052 1;movk 0 8208 2;movk 0 32832 3;r2 1309150208 28 0;movn 4 0 0;mz 1 63 0;sr 1 1 27;lsrv 4 4 1;movn 6 0 0;lv 6 6 5;and-r 4 4 6;ai 15 31 0;ci 21 256;bc lo .Lacr_blk")
-    (xa-r5a-jprog-acr-fused-onto)
-    (xa-sba-s "l .Lacr_blk")
-    (xa-r5a-ldq8 0 19 0 0)
-    (xa-r5a-jp-nzmask)
-    (xa-sba-s "nz 26 .Lq4n;stp-off 22 24 31 18;stp-off 25 26 31 20;mr 16 5;l .Lq4o;cr 16 27;bc gt .Lacr_nx")
-    (xa-r5a-jp-achuff-b ".Lq5Y" 31 ".Lqb")
-    (xa-sba-s "ub 9 0 0 3;ub 0 0 4 31;ci 9 1;bc hi .Lqb;cz 9 .Lq4p;mr 9 0")
-    (xa-r5a-jp-refill1-b ".Lq60a" 31)
-    (xa-sba-s "cz 25 .Lqb;adds-r 24 24 24;csneg 17 14 14 \"cs\";si 25 25 1;mz 10 1 0;b .Lqo;l .Lq4p;ci 0 15;bc ne .Lq4r;mz 9 15 0;mz 10 0 0;b .Lqo;l .Lq4r;nz 0 .Lq4s;mz 26 1 0;b .Lqz;l .Lq4s;mr 9 0;cr 9 25;bc ls .Lq4t")
-    (xa-r5a-jp-refill-b ".Lq5Z" 31)
-    (xa-sba-s "cr 9 25;bc hi .Lqb;l .Lq4t;neg-r 1 9;lsrv 6 24 1;lv 24 24 9;sr 25 25 9;mz 26 1 0;lv 26 26 9;ar 26 26 6;b .Lqz;l .Lqo;cz 8 .Lqo_nz0;rbit 11 8;clz 11 11;sr 7 11 16;cr 9 7;bc lo .Lqo_nz0;sr 9 9 7;si 1 8 1;and-r 8 8 1")
-    (xa-r5a-jp-refill1-b ".Lq60" 31)
-    (xa-sba-s "cz 25 .Lqb;ldrsh-rx 0 19 11 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 11 1;si 25 25 1;ai 16 11 1;b .Lqo;l .Lqo_nz0;ar 16 16 9;cr 16 27;bc gt .Lqb;cz 10 .Lq4y;str-rh 17 19 16 1;l .Lq4y;ai 16 16 1;b .Lq4o;l .Lq4n;cz 8 .Lq0e;stp-off 22 24 31 18;stp-off 25 26 31 20;b .Lqz_go;l .Lqz;cz 8 .Lq0e;l .Lqz_go;fmov-dx 16 8;cnt-8b 16 16;addv-8b 16 16;v-umov-b 11 16 0;cr 25 11;bc hs .Lqz_fg;ci 25 16;bc hs .Lqz_pb")
-    (xa-r5a-jp-refill-b ".Lq61b" 31)
-    (xa-sba-s "cr 25 11;bc lo .Lqz_pb;l .Lqz_fg;sr 25 25 11;l .Lqz_f;rbit 16 8;clz 16 16;si 1 8 1;and-r 8 8 1;ldrsh-rx 0 19 16 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 16 1;nz 8 .Lqz_f;b .Lq0e;l .Lqz_pb;rbit 16 8;clz 16 16;si 1 8 1;and-r 8 8 1")
-    (xa-r5a-jp-refill1-b ".Lq61" 31)
-    (xa-sba-s "cz 25 .Lqb;ldrsh-rx 0 19 16 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 16 1;si 25 25 1;nz 8 .Lqz_pb;l .Lq0e;si 26 26 1;l .Lacr_nx;si 21 21 1;subs-i 3 3 1;bc eq .Lacr_wr;ai 19 19 128;nz 21 .Lacr_blk;b .Lq4D;l .Lacr_wr;lx 3 31 120;lx 8 31 128;ar 19 19 8;nz 21 .Lacr_blk;b .Lq4D;l .Lqb")
-    (xa-r5a-stq8 0 19 0 0) (xa-sba-s "b .Lq7")))
+;; Emit Progressive AC Refine (mode=1): dispatches fused LUT (blk_rem>=256, omitted under `-Os`) vs compact unfused loop, both with in-reg v0..v7!
+(def- xa-r5a-jprog-ac-ref-onto (os-p acc)
+  (let ((a0 (if os-p
+              (xa-sba-s "l .Lq4m;mz 0 513 0;movk 0 2052 1;movk 0 8208 2;movk 0 32832 3;r2 1309150208 28 0;movn 4 0 0;mz 1 63 0;sr 1 1 27;lsrv 4 4 1;movn 6 0 0;lv 6 6 5;and-r 4 4 6" acc)
+              (->> acc
+                (xa-sba-s "l .Lq4m;mz 0 513 0;movk 0 2052 1;movk 0 8208 2;movk 0 32832 3;r2 1309150208 28 0;movn 4 0 0;mz 1 63 0;sr 1 1 27;lsrv 4 4 1;movn 6 0 0;lv 6 6 5;and-r 4 4 6;ai 15 31 0;ci 21 256;bc lo .Lacr_blk")
+                (xa-r5a-jprog-acr-fused-onto)))))
+    (->> a0
+      (xa-sba-s "l .Lacr_blk")
+      (xa-r5a-ldq8 0 19 0 0)
+      (xa-r5a-jp-nzmask)
+      (xa-sba-s "nz 26 .Lq4n;stp-off 22 24 31 18;stp-off 25 26 31 20;mr 16 5;l .Lq4o;cr 16 27;bc gt .Lacr_nx")
+      (xa-r5a-jp-achuff-b ".Lq5Y" 31 ".Lqb")
+      (xa-sba-s "ub 9 0 0 3;ub 0 0 4 31;ci 9 1;bc hi .Lqb;cz 9 .Lq4p;mr 9 0")
+      (xa-r5a-jp-refill1-b ".Lq60a" 31)
+      (xa-sba-s "cz 25 .Lqb;adds-r 24 24 24;csneg 17 14 14 \"cs\";si 25 25 1;mz 10 1 0;b .Lqo;l .Lq4p;ci 0 15;bc ne .Lq4r;mz 9 15 0;mz 10 0 0;b .Lqo;l .Lq4r;nz 0 .Lq4s;mz 26 1 0;b .Lqz;l .Lq4s;mr 9 0;cr 9 25;bc ls .Lq4t")
+      (xa-r5a-jp-refill-b ".Lq5Z" 31)
+      (xa-sba-s "cr 9 25;bc hi .Lqb;l .Lq4t;neg-r 1 9;lsrv 6 24 1;lv 24 24 9;sr 25 25 9;mz 26 1 0;lv 26 26 9;ar 26 26 6;b .Lqz;l .Lqo;cz 8 .Lqo_nz0;rbit 11 8;clz 11 11;sr 7 11 16;cr 9 7;bc lo .Lqo_nz0;sr 9 9 7;si 1 8 1;and-r 8 8 1")
+      (xa-r5a-jp-refill1-b ".Lq60" 31)
+      (xa-sba-s "cz 25 .Lqb;ldrsh-rx 0 19 11 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 11 1;si 25 25 1;ai 16 11 1;b .Lqo;l .Lqo_nz0;ar 16 16 9;cr 16 27;bc gt .Lqb;cz 10 .Lq4y;str-rh 17 19 16 1;l .Lq4y;ai 16 16 1;b .Lq4o;l .Lq4n;cz 8 .Lq0e;stp-off 22 24 31 18;stp-off 25 26 31 20;b .Lqz_go;l .Lqz;cz 8 .Lq0e;l .Lqz_go;fmov-dx 16 8;cnt-8b 16 16;addv-8b 16 16;v-umov-b 11 16 0;cr 25 11;bc hs .Lqz_fg;ci 25 16;bc hs .Lqz_pb")
+      (xa-r5a-jp-refill-b ".Lq61b" 31)
+      (xa-sba-s "cr 25 11;bc lo .Lqz_pb;l .Lqz_fg;sr 25 25 11;l .Lqz_f;rbit 16 8;clz 16 16;si 1 8 1;and-r 8 8 1;ldrsh-rx 0 19 16 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 16 1;nz 8 .Lqz_f;b .Lq0e;l .Lqz_pb;rbit 16 8;clz 16 16;si 1 8 1;and-r 8 8 1")
+      (xa-r5a-jp-refill1-b ".Lq61" 31)
+      (xa-sba-s "cz 25 .Lqb;ldrsh-rx 0 19 16 1;ci 0 0;csneg 2 14 14 \"ge\";adds-r 24 24 24;csel 2 2 31 \"cs\";ar 0 0 2;str-rh 0 19 16 1;si 25 25 1;nz 8 .Lqz_pb;l .Lq0e;si 26 26 1;l .Lacr_nx;si 21 21 1;subs-i 3 3 1;bc eq .Lacr_wr;ai 19 19 128;nz 21 .Lacr_blk;b .Lq4D;l .Lacr_wr;lx 3 31 120;lx 8 31 128;ar 19 19 8;nz 21 .Lacr_blk;b .Lq4D;l .Lqb")
+      (xa-r5a-stq8 0 19 0 0) (xa-sba-s "b .Lq7"))))
 
 ;; Emit AArch64 `flt 19 mode=0/1` (bpp=6/7 on rt_r5_jdec_hw) Progressive AC First / AC Refine leaf (dedicated register-resident loops!).
-(def- xa-r5a-jprog-ac-onto (acc)
+(def- xa-r5a-jprog-ac-onto (os-p acc)
   (->> acc
     (xa-sba-s "l .Lq0g;si 31 31 256") (xa-r5a-ldst-x19 'str-x 0 0)
     (xa-sba-s "sx 1 31 80;sx 2 31 88;mr 20 3;si 10 5 6;ar 7 2 15;sx 7 31 104;si 23 7 8;ar 8 1 4;sx 8 31 96;lx 22 8 0;ar 22 2 22;lx 24 8 8;lx 25 8 16;nz 25 .Lq4A;mz 24 0 0;b .Lq4B;l .Lq4A;neg-r 1 25;lv 24 24 1;l .Lq4B;lx 0 8 24;lx 1 8 32;sx 1 31 112;lx 26 8 40;lx 6 8 48;subs-r 21 1 0;bc le .Lq4D;ub 5 6 0 5;ub 27 6 8 13;ub 17 6 16 19;sx 17 31 176;mz 14 1 0;lv 14 14 17;sr 15 31 14;ub 9 6 24 39;ub 7 6 40 55;sx 7 31 120;udiv 1 0 7;mul 2 1 7;sr 2 0 2;sr 3 7 2;mul 19 1 9;ar 19 19 2;lx 0 31 80;al 19 0 19 7;sr 6 9 7;ai 6 6 1;ub 6 6 57 56;sx 6 31 128;ub 9 9 57 56;sx 9 31 136")
     (xa-r5a-hoist-swar-ff64)
     (xa-sba-s "cz 10 .Lq4g;b .Lq4m")
-    xa-r5a-jprog-ac-first-onto xa-r5a-jprog-ac-ref-onto
+    (xa-r5a-jprog-ac-first-onto os-p) (xa-r5a-jprog-ac-ref-onto os-p)
     (xa-sba-s "l .Lq7;ldp-off 22 24 31 18;ldp-off 25 26 31 20;mz 7 2 0;b .Lq4F;l .Lq4D;mz 7 1 0;l .Lq4F;nz 25 .Lq4G;mz 24 0 0;b .Lq4H;l .Lq4G;neg-r 1 25;lsrv 24 24 1;l .Lq4H;lx 8 31 96;lx 2 31 88;sr 22 22 2;sx 22 8 0;sx 24 8 8;sx 25 8 16;lx 0 31 112;sr 0 0 21;sx 0 8 24;sx 26 8 40;sx 7 8 56")
     (xa-r5a-ldst-x19 'ldr-x 0 0) (xa-sba-s "ai 31 31 256;mz 0 1 0;b .Lqj")))
 
@@ -298146,12 +298171,12 @@ zI U2 ^ !zI0 xA8w
     (xa-sba-s "l .Lq0i;ai 27 27 1;b .Lq4R;l .Lq4S;ai 26 26 1;b .Lq4P;l .Lq8;mz 7 2 0;b .Lq53;l .Lq4Q;mz 7 1 0;l .Lq53;lx 8 31 80;sr 22 22 20;ub 0 25 3 63;sr 22 22 0;sx 22 8 0;sx 7 8 56")
     (xa-r5a-ldst-x19 'ldr-x 0 0) (xa-sba-s "ai 31 31 224;mz 0 1 0;b .Lqj")))
 
-;; Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..9 & flt 19 bpp=6/7/8/9/10).
-(def- xa-r5a-jdec-ir (lbl)
+;; Top-level AArch64 NEON fused JPEG decoder leaf (`rt_r5_jdec_hw`: flt 16 modes 0..9 & flt 19 bpp=6/7/8/9/10; `os-p` omits stack-LUT fast paths).
+(def- xa-r5a-jdec-ir (lbl os-p)
   (reverse (->> (list (list 'lbl lbl))
     (xa-sba-s "ub 15 0 12 63;ub 5 0 4 7;ub 0 0 0 3;ci 5 6;bc eq .Lq0g;ci 5 7;bc eq .Lq0g;ci 5 8;bc eq .Lq41;ci 5 9;bc eq .Lq0h;ci 5 10;bc eq .Lq4b;ci 5 2;bc ne .Lq54")
-    (xa-r5a-jdec-row-onto) (xa-r5a-jprog-idct-onto)
-    (xa-r5a-jprog-ac-onto) (xa-r5a-jprog-dc-onto) (xa-r5a-jprog-safe-onto)
+    (xa-r5a-jdec-row-onto os-p) (xa-r5a-jprog-idct-onto)
+    (xa-r5a-jprog-ac-onto os-p) (xa-r5a-jprog-dc-onto) (xa-r5a-jprog-safe-onto)
     (xa-sba-s "l .Lq54;mz 0 0 0;l .Lqj;sx 31 28 224;ret")
     (xa-r5a-idct8-inreg-onto) (xa-r5a-jdec-slow-refill-onto))))
 
@@ -298290,15 +298315,15 @@ zI U2 ^ !zI0 xA8w
     (xa-r5a-bilin32-hrow 9 22 23) (xa-r5a-bilin32-vout 11)
     (xa-sba-s "ai 7 7 24;ai 8 8 24;ai 9 9 24;ai 10 10 16;ai 11 11 16;si 12 12 2;nz 12 .Lq7d;mr 0 6;b .Lq7f;l .Lq7e;mz 0 0 0;l .Lq7f;sx 31 28 224;ret"))))
 
-;; Dispatch R5 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R5 leaf).
-(def xa-a64-r5-media-leaf-ir (fname lbl)
+;; Dispatch R5 hand-assembled AArch64 NEON `a64-media-hw` routines by name (returns nil if not an R5 leaf; `os-p` selects compact `-Os` leaves).
+(def xa-a64-r5-media-leaf-ir (fname lbl os-p)
   (cond
     ((equal fname "rt_r5_png_unfilter_hw") (xa-r5a-png-unfilter-ir lbl))
     ((equal fname "rt_r5_media_ext_hw") (xa-r5a-media-ext-ir lbl))
     ((equal fname "rt_r5_resize_hw") (xa-r5a-resize-ir lbl))
     ((equal fname "rt_r5_inflate_hw") (xa-r5a-inflate-ir lbl))
-    ((equal fname "rt_r5_color_hw") (xa-r5a-color-ir lbl))
-    ((equal fname "rt_r5_jdec_hw") (xa-r5a-jdec-ir lbl))
+    ((equal fname "rt_r5_color_hw") (xa-r5a-color-ir lbl os-p))
+    ((equal fname "rt_r5_jdec_hw") (xa-r5a-jdec-ir lbl os-p))
     ((equal fname "rt_r5_jenc_hw") (xa-r5a-jenc-ir lbl))
     ((equal fname "rt_r5_vp8l_xform_hw") (xa-r5a-vp8l-xform-ir lbl))
     ((equal fname "rt_r5_idct8x8_hw") (xa-r5a-idct8x8-ir lbl))
