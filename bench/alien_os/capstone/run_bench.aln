@@ -255,11 +255,14 @@
     (if (fx= (at r 0) 0) t (error (cat "os_capstone_pack failed: " (at r 1) (at r 2))))))
 
 ;; Probe the exact KVM guest TSC frequency in kHz reported by unified.elf.
-(def- probe-tsc-khz ((work str) (pin str)) -> i64 (!fs-ro !exec)
+(def- probe-tsc-khz ((work str) (pin str)) -> i64 (!fs-ro !fs !exec)
   (let* ((cpu0 (car (s/split-char pin ",")))
+         (pdisk (cat work "/probe_tsc.img"))
+         (_ (write-file pdisk (s/repeat (bytes-byte 0) 65536)))
          (r (sh/exec-timeout 20 nil
               (list (cat work "/kvm_unified")
                     "--kernel" (cat work "/unified.elf")
+                    "--disk" pdisk
                     "--cpus" "1"
                     "--pin" cpu0
                     "--timeout" "10"
