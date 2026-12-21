@@ -183,20 +183,23 @@
         (progn (print "[PASS] speech runtime constants: rt_speech_e2e.aln matches ampk.h and ampk_speech_abi.h") 0)
         1)))
 
-  ;; Build pure-Alien rt_speech_e2e.aln once to a host relocatable object; returns (status . obj-path).
-  (def build-rt-speech-obj ((rt-sp str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
+  ;; Build pure-Alien rt_speech_e2e.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
+  (def build-rt-speech-obj ((rt-sp str) (open-aln str) (dir str)) -> (pair i64 str) (!io !fs-ro !exec)
     (let ((tgt (tc/host-alien-target)))
       (if (equal tgt "")
         (cons (tc/skip "speech Whisper E2E parity: unsupported host target for Alien native object link") "")
         (let* ((obj (cat dir "/rt_speech_e2e.o"))
-               (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
-                                     "--caps" "ffi,io" "--target" tgt
-                                     "--file" rt-sp "--out-obj" obj) "")))
+               (r0 (tc/build-open-native-pair open-aln tgt dir))
+               (r (if (fx= (at r0 0) 0)
+                    (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                       "--caps" "ffi,io" "--target" tgt
+                                       "--file" rt-sp "--out-obj" obj) "")
+                    r0)))
           (if (fx= (at r 0) 0)
             (cons 0 obj)
             (progn (print-err (cat "[FAIL] rt_speech_e2e.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
 
-  ;; Build the three auxiliary ISA objects (ampk_fenv, ampk_tier_dotprod, ampk_tier_i8mm); returns list or nil.
+  ;; Build the auxiliary ISA objects (ampk_fenv, ampk_tier_dotprod, ampk_tier_i8mm) plus open_native_{fits,proc}.o; returns list or nil.
   (def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
     (let* ((fenv (cat dir (cat "/fenv_" (cat tag ".o"))))
            (dp (cat dir (cat "/dp_" (cat tag ".o"))))
@@ -210,7 +213,7 @@
                  (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
                  c1)))
       (if (fx= (at c2 0) 0)
-        (list dp i8 fenv)
+        (append (tc/open-native-objs dir) (list dp i8 fenv))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
   ;; Build pure-Alien rt_speech_e2e binary (diff-ops + whisper-e2e + whisper-state + vad-e2e): (ok . path).

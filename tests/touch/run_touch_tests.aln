@@ -1381,10 +1381,40 @@
       (progn (print "[SKIP] AlienPic Studio ml_mobile+audio_rt E2E host: clang/cc not found") a-ok)
       (let* ((bc (cat dir "/studio_app.ambc"))
              (bin (cat dir "/studio-ml-host"))
+             (op-f (cat dir "/mlm_open_native_fits.o"))
+             (op-p (cat dir "/mlm_open_native_proc.o"))
              (emit (run "Emit AlienPic Studio app AMBC"
                      (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                            "examples/touch/emit_bytecode.aln"
                            "examples/alienpic/studio/studio_app.aln" bc)))
+             (darwin-minos
+               (if (equal (dbm-host-alien-target) "aarch64-apple-darwin")
+                 (let* ((ev (sh/getenv "MACOSX_DEPLOYMENT_TARGET"))
+                        (mv (sh/getenv "MACOS_MINOS"))
+                        (v (cond ((and (not (null ev)) (fx> (len ev) 0)) ev)
+                                 ((and (not (null mv)) (fx> (len mv) 0)) mv)
+                                 (t (let ((sr (sh/exec-cmd (list "sw_vers" "-productVersion") "")))
+                                      (if (and (fx= (at sr 0) 0) (fx> (len (s/trim (at sr 1))) 0))
+                                        (s/trim (at sr 1))
+                                        "14.0"))))))
+                   (list "--platform" "macos" "--minos" v))
+                 nil))
+             (op-c1 (run "Build freestanding Typed Alien-S ml_mobile open_native_fits.o"
+                      (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                    "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--src" "lib/ml_mobile/open_native.aln"
+                                    "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--visibility" "hidden" "--out" op-f)
+                              darwin-minos)))
+             (op-c2 (if (= op-c1 0)
+                      (run "Build freestanding Typed Alien-S ml_mobile open_native_proc.o"
+                        (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                                      "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                      "--src" "lib/ml_mobile/open_native.aln"
+                                      "--quoted-def" "xa-mlm-open-proc-src"
+                                      "--visibility" "hidden" "--out" op-p)
+                                darwin-minos))
+                      op-c1))
              (srcs (append (core-srcs)
                            (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
                                  "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
@@ -1394,13 +1424,15 @@
                                  "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                  "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                                  "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
-                                 "ext/ml_mobile/ampk_metal_meta.c"
+                                 "ext/ml_mobile/ampk_metal_meta.c" op-f op-p
                                  aud-c lim-c bq-c dfb-c agc2-c
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
-             (cmp (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
-                    (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
+             (cmp (if (= op-c2 0)
+                    (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
+                      (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
+                    op-c2))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
                   (run "AlienPic Studio v11 + ext/ml_mobile 3-family BPE + audio_rt C11 E2E (incl. AGC2 48 kHz)"
                        (list "env" (cat "STUDIO_DFB_HEX_OUT=" dfb-c11-hex)

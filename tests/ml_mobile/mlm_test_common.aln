@@ -10,7 +10,7 @@
           skip-mark fails-of skips-of skip
           mk-assigns mk-flags prod-flags base-flags
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
-          opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs
+          opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair open-native-objs audit-freestanding-targets
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -421,6 +421,707 @@
                (let* ((c (leb-u b (car sz) end 0 0)) (g (if (fx< (car c) 0) -1 (funcs-grows b (car c) end (cdr c) 0))))
                  (if (fx< g 0) -1 (sections-grows b end n (fx+ acc g)))))
               (t (sections-grows b end n acc))))))
+
+  ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
+  (def- open-leaf-spec ((tgt str)) -> (list str)
+    (cond
+      ((or (equal tgt "x86-64-linux") (equal tgt "x86-64-linux-android"))
+       (list "x86-64-none" "elf64" "macos" "14.0"))
+      ((or (equal tgt "aarch64-linux") (equal tgt "aarch64-linux-android"))
+       (list "aarch64-none" "elf64" "macos" "14.0"))
+      ((equal tgt "aarch64-apple-darwin")
+       (list "aarch64-none" "macho64" "macos" "14.0"))
+      ((equal tgt "aarch64-apple-ios")
+       (list "aarch64-none" "macho64" "ios" "15.0"))
+      ((equal tgt "aarch64-apple-ios-sim")
+       (list "aarch64-none" "macho64" "iossim" "15.0"))
+      (t nil)))
+
+  ;; Build one freestanding Typed Alien-S open_native leaf object via build_fs_leaf_obj.aln.
+  (def- build-open-leaf-one ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (let ((sp (open-leaf-spec tgt)))
+      (if (null sp)
+        (vec 1 "" (cat "unsupported freestanding target: " tgt))
+        (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                           "--src" src "--quoted-def" qdef
+                           "--target" (nth 0 sp) "--format" (nth 1 sp)
+                           "--visibility" "hidden"
+                           "--platform" (nth 2 sp) "--minos" (nth 3 sp)
+                           "--out" out) ""))))
+
+  ;; Return the two built object paths (open_native_fits.o, open_native_proc.o) inside dir.
+  (def open-native-objs ((dir str)) -> (list str)
+    (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o")))
+
+  ;; Compile both freestanding Typed Alien-S open_native objects (fits + proc) into dir for target tgt.
+  (def build-open-native-pair ((src str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o"))))
+      (if (not (fx= (at r1 0) 0))
+        r1
+        (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")))))
+
+  ;; Locate an LLVM binutil via env-var override, PATH, system PATH, or /opt/llvm/bin; returns path or nil.
+  (def- find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
+    (let ((ev (if (fx> (len env-name) 0) (sh/getenv-or env-name "") ""))
+          (pw (sh/which name))
+          (sw (sh/sys-which name))
+          (opt (cat "/opt/llvm/bin/" name)))
+      (cond
+        ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
+        ((and (fx> (len ev) 0) (not (null (sh/which ev)))) (sh/which ev))
+        ((not (null pw)) pw)
+        ((not (null sw)) sw)
+        ((sh/exec-p opt) opt)
+        (t nil))))
+
+  ;; True iff ASCII string s consists solely of decimal digits (non-empty) with value <= lim.
+  (def- digits-le-p ((s0 str) (i i64) (n i64) (acc i64) (lim i64)) -> bool
+    (if (fx>= i n)
+      (and (fx> n 0) (fx<= acc lim))
+      (let ((c (byte s0 i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (digits-le-p s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) lim)
+          nil))))
+
+  ;; True iff ASCII string s[i..n) consists solely of decimal digits (non-empty).
+  (def- dec-str-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      (fx> n 0)
+      (let ((c (byte s0 i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (dec-str-p s0 (fx+ i 1) n)
+          nil))))
+
+  ;; True iff ASCII string s[i..n) consists solely of hex digits (non-empty).
+  (def- hex-str-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      (fx> n 0)
+      (let ((c (byte s0 i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70)))
+          (hex-str-p s0 (fx+ i 1) n)
+          nil))))
+
+  ;; Little-endian binary readers for direct ELF64 / Mach-O 64 object verification.
+  (def- u16-le ((b str) (p i64)) -> i64
+    (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+
+  (def- u32-le ((b str) (p i64)) -> i64
+    (fxor (u16-le b p) (fxshl (u16-le b (fx+ p 2)) 16)))
+
+  (def- u64-le ((b str) (p i64)) -> i64
+    (fxor (u32-le b p) (fxshl (u32-le b (fx+ p 4)) 32)))
+
+  ;; True iff ASCII byte c separates atomic operand tokens in llvm-objdump disassembly.
+  (def- op-sep-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 44) (fx= c 40) (fx= c 41)
+        (fx= c 91) (fx= c 93) (fx= c 123) (fx= c 125) (fx= c 33) (fx= c 58)))
+
+  ;; True iff lowercased x86-64 register atom is a scalar GP / %rip / %cs register (rejects xmm/ymm/zmm/mm/k/tmm/st/fs/gs).
+  (def- x64-gp-reg-p ((tok str)) -> bool
+    (s/contains
+      " %rax %rbx %rcx %rdx %rsi %rdi %rbp %rsp %r8 %r9 %r10 %r11 %r12 %r13 %r14 %r15 %eax %ebx %ecx %edx %esi %edi %ebp %esp %r8d %r9d %r10d %r11d %r12d %r13d %r14d %r15d %ax %bx %cx %dx %si %di %bp %sp %r8w %r9w %r10w %r11w %r12w %r13w %r14w %r15w %al %bl %cl %dl %ah %bh %ch %dh %sil %dil %bpl %spl %r8b %r9b %r10b %r11b %r12b %r13b %r14b %r15b %rip %cs "
+      (cat " " (cat tok " "))))
+
+  ;; True iff lowercased atom is a valid signed/unsigned immediate, displacement, or branch target address.
+  ;; On AArch64 (allow-bare-hex nil), requires '#', '0x', or pure decimal so register names like 'd0'/'b0' never match.
+  (def- imm-atom-p ((tok str) (allow-bare-hex bool)) -> bool
+    (let ((n (len tok)))
+      (cond
+        ((fx<= n 0) nil)
+        (allow-bare-hex
+         (let* ((s1 (if (fx= (byte tok 0) 36) (sub tok 1 n) tok))
+                (s2 (if (and (fx> (len s1) 0) (fx= (byte s1 0) 45)) (sub s1 1 (len s1)) s1))
+                (s3 (if (s/starts-with s2 "0x") (sub s2 2 (len s2)) s2)))
+           (hex-str-p s3 0 (len s3))))
+        ((fx= (byte tok 0) 35)
+         (let* ((s1 (sub tok 1 n))
+                (s2 (if (and (fx> (len s1) 0) (fx= (byte s1 0) 45)) (sub s1 1 (len s1)) s1))
+                (s3 (if (s/starts-with s2 "0x") (sub s2 2 (len s2)) s2)))
+           (hex-str-p s3 0 (len s3))))
+        ((s/starts-with tok "0x") (hex-str-p tok 2 n))
+        (t (dec-str-p tok 0 n)))))
+
+  ;; True iff lowercased AArch64 operand atom is a scalar GP register, scalar immediate/address, or shift/extend/cond
+  ;; modifier (fail-closed: rejects SVE z/p/pn/ffr/vl/vg, SME za/zt, FP/NEON b/h/s/d/q/v, fpcr/fpsr, and any unknown).
+  (def- a64-scalar-op-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (cond
+        ((fx<= n 0) nil)
+        ((and (fx>= n 2) (or (fx= (byte tok 0) 120) (fx= (byte tok 0) 119)) (digits-le-p tok 1 n 0 30)) t)
+        ((s/contains
+           " sp wsp xzr wzr lr fp lsl lsr asr ror uxtb uxth uxtw uxtx sxtb sxth sxtw sxtx eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv "
+           (cat " " (cat tok " ")))
+         t)
+        (t (imm-atom-p tok nil)))))
+
+  ;; Scan next separator index in s0 starting at i.
+  (def- next-op-sep ((s0 str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (op-sep-p (byte s0 i))) i (next-op-sep s0 (fx+ i 1) n)))
+
+  ;; Skip separator bytes in s0 starting at i.
+  (def- skip-op-seps ((s0 str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (op-sep-p (byte s0 i)))) i (skip-op-seps s0 (fx+ i 1) n)))
+
+  ;; Fail-closed operand audit: every operand atom must be a scalar GP reg, scalar imm/addr, or scalar modifier;
+  ;; only a single trailing <symbol+0x...> branch annotation is skipped.
+  (def- audit-ops-scan ((s0 str) (i i64) (n i64) (is-x64 bool)) -> bool
+    (let ((p (skip-op-seps s0 i n)))
+      (cond
+        ((fx>= p n) t)
+        ((fx= (byte s0 p) 60)
+         (let ((rest (s/trim (sub s0 p n))))
+           (and (fx>= (len rest) 2)
+                (fx= (byte rest (fx- (len rest) 1)) 62)
+                (fx< (string-find rest " " 0) 0)
+                (fx< (string-find rest "\t" 0) 0))))
+        (t
+         (let* ((q (next-op-sep s0 p n))
+                (tok (bytes-ascii-downcase (sub s0 p q)))
+                (ok (if is-x64
+                      (if (fx= (byte tok 0) 37) (x64-gp-reg-p tok) (imm-atom-p tok t))
+                      (a64-scalar-op-p tok))))
+           (if ok (audit-ops-scan s0 q n is-x64) nil))))))
+
+  ;; True iff token is a known scalar-integer/control-flow mnemonic for the target arch (fail-closed allowlist:
+  ;; any FP, SIMD, SVE, SME, x87, MXCSR, or unrecognized instruction is rejected by construction).
+  (def- scalar-int-mnem-p ((m str) (is-x64 bool)) -> bool
+    (let ((pad (cat " " (cat (bytes-ascii-downcase m) " "))))
+      (if is-x64
+        (s/contains
+          " add addl addq and andl andq btq call callq cmovaq cmovaeq cmovbq cmovbeq cmoveq cmovgq cmovgeq cmovlq cmovleq cmovneq cmp cmpl cmpq decq incq ja jae jb jbe je jg jge jl jle jmp jne jns js lea leaq mov movabsq movb movl movq movsbl movsbq movslq movswl movswq movw movzbl movzbq movzwl movzwq mulq negq nop nopl nopw notq or orl orq popq pushq ret retq salq sarq setb setbe sete setg setge setl setle setne setns shl shlq shr shrq sub subl subq test testb testl testq ud2 xor xorl xorq "
+          pad)
+        (s/contains
+          " adc add adds adr adrp and ands asr b b.eq b.ge b.gt b.hi b.hs b.le b.lo b.ls b.lt b.mi b.ne b.pl bfc bfi bfxil bic bl brk cbnz cbz ccmp cinc cneg cmp csel cset csetm csinc csinv csneg eon eor extr ldp ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh lsl lsr madd mov movk movn movz msub mul mvn neg nop orr ret sbfx sdiv stp str strb strh stur sturb sturh sub subs sxtb sxth sxtw tbnz tbz ubfx udiv umaddl umulh uxth "
+          pad))))
+
+  ;; Skip non-whitespace characters from i in s0.
+  (def- scan-non-ws ((s0 str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s0 i) 32) (fx= (byte s0 i) 9))
+      i
+      (scan-non-ws s0 (fx+ i 1) n)))
+
+  ;; True iff every byte in b[i..j) is zero.
+  (def- all-zero-bytes-p ((b str) (i i64) (j i64)) -> bool
+    (cond ((fx>= i j) t)
+          ((not (fx= (byte b i) 0)) nil)
+          (t (all-zero-bytes-p b (fx+ i 1) j))))
+
+  ;; Parse non-empty ASCII hex string s0[i..n) into non-negative i64 (-1 on invalid char).
+  (def- parse-hex-u64 ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> n 0) acc -1)
+      (let ((c (byte s0 i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (parse-hex-u64 s0 (fx+ i 1) n (fx+ (fxshl acc 4) (fx- c 48))))
+          ((and (fx>= c 97) (fx<= c 102)) (parse-hex-u64 s0 (fx+ i 1) n (fx+ (fxshl acc 4) (fx- c 87))))
+          ((and (fx>= c 65) (fx<= c 70)) (parse-hex-u64 s0 (fx+ i 1) n (fx+ (fxshl acc 4) (fx- c 55))))
+          (t -1)))))
+
+  ;; Count decoded instruction bytes in the raw-bytes column between ':' and '\t' of llvm-objdump -d --disassemble-zeroes.
+  ;; x86-64: each token is 2 hex chars (1 byte); AArch64: single 8-hex-char word (4 bytes). Returns -1 if malformed.
+  (def- raw-insn-bytes-len ((raw str) (is-x64 bool)) -> i64
+    (let ((toks (s/split-ws (s/trim raw))))
+      (cond
+        ((null toks) -1)
+        (is-x64 (raw-x64-bytes-count toks 0))
+        ((and (null (cdr toks)) (fx= (len (car toks)) 8) (hex-str-p (car toks) 0 8))
+         4)
+        (t -1))))
+
+  (def- raw-x64-bytes-count ((toks (list str)) (acc i64)) -> i64
+    (if (null toks)
+      (if (fx> acc 0) acc -1)
+      (let ((t0 (car toks)))
+        (if (and (fx= (len t0) 2) (hex-str-p t0 0 2))
+          (raw-x64-bytes-count (cdr toks) (fx+ acc 1))
+          -1))))
+
+  ;; Inspect one llvm-objdump -d --disassemble-zeroes line:
+  ;; returns (cons 0 0) if non-instruction header/blank, (cons addr nb) if clean scalar-int instruction (nb > 0),
+  ;; or (cons -1 -1) if disallowed/FP/SIMD/SVE/elided/unparsed-data-row.
+  (def- audit-disasm-line ((ln str) (is-x64 bool)) -> (pair i64 i64)
+    (if (equal (s/trim ln) "...")
+      (cons -1 -1)
+      (let ((colon (string-find ln ":" 0)))
+        (if (fx< colon 0)
+          (cons 0 0)
+          (let ((addr (s/trim (sub ln 0 colon))))
+            (if (not (hex-str-p addr 0 (len addr)))
+              (cons 0 0)
+              (let ((t1 (string-find ln "\t" (fx+ colon 1))))
+                (if (fx< t1 0)
+                  (cons -1 -1)
+                  (let* ((av (parse-hex-u64 addr 0 (len addr) 0))
+                         (nb (raw-insn-bytes-len (sub ln (fx+ colon 1) t1) is-x64))
+                         (tail (sub ln (fx+ t1 1) (len ln)))
+                         (c1 (string-find tail "//" 0))
+                         (c2 (string-find tail (if is-x64 "#" ";") 0))
+                         (cut (cond ((and (fx>= c1 0) (fx>= c2 0)) (if (fx< c1 c2) c1 c2))
+                                    ((fx>= c1 0) c1)
+                                    (t c2)))
+                         (body (s/trim (if (fx< cut 0) tail (sub tail 0 cut))))
+                         (bn (len body))
+                         (m-end (scan-non-ws body 0 bn))
+                         (mnem (sub body 0 m-end)))
+                    (cond
+                      ((or (fx< av 0) (fx<= nb 0) (fx<= m-end 0)) (cons -1 -1))
+                      ((not (scalar-int-mnem-p mnem is-x64)) (cons -1 -1))
+                      ((not (audit-ops-scan body m-end bn is-x64)) (cons -1 -1))
+                      (t (cons av nb))))))))))))
+
+  ;; Audit all llvm-objdump -d --disassemble-zeroes lines with exact contiguous executable-section coverage:
+  ;; every byte in [0, want-sz) must be covered without gaps, overlaps, data dumps, or elided zero runs.
+  (def- disasm-audit-ok-p ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64)) -> bool
+    (if (null lines)
+      (and (fx> want-sz 0) (fx= exp-off want-sz))
+      (let* ((r (audit-disasm-line (car lines) is-x64))
+             (av (car r))
+             (nb (cdr r)))
+        (cond
+          ((fx< nb 0) nil)
+          ((fx= nb 0) (disasm-audit-ok-p (cdr lines) is-x64 exp-off want-sz))
+          ((not (fx= av exp-off)) nil)
+          (t (disasm-audit-ok-p (cdr lines) is-x64 (fx+ exp-off nb) want-sz))))))
+
+  ;; True iff lines contains an entry whose trimmed text equals exact string want.
+  (def- has-trimmed-line-p ((lines (list str)) (want str)) -> bool
+    (cond ((null lines) nil)
+          ((equal (s/trim (car lines)) want) t)
+          (t (has-trimmed-line-p (cdr lines) want))))
+
+  ;; Scan ELF64 section headers: rejects any non-empty SHT_RELA(4)/SHT_REL(9), duplicate SHT_SYMTAB(2),
+  ;; or more than one executable (SHF_EXECINSTR) section. Returns (list sym-hdr text-hdr) or nil.
+  (def- elf64-scan-shdrs ((b str) (shoff i64) (shent i64) (shnum i64) (i i64) (sym-h i64) (txt-h i64)) -> (list i64)
+    (if (fx>= i shnum)
+      (if (and (fx>= sym-h 0) (fx>= txt-h 0)) (list sym-h txt-h) nil)
+      (let* ((h (fx+ shoff (fx* i shent)))
+             (ty (u32-le b (fx+ h 4)))
+             (fl (u64-le b (fx+ h 8)))
+             (sz (u64-le b (fx+ h 32)))
+             (exec (not (fx= (fxand fl 4) 0))))
+        (cond
+          ((and (or (fx= ty 4) (fx= ty 9)) (fx> sz 0)) nil)
+          ((fx= ty 2)
+           (if (or exec (fx>= sym-h 0)) nil (elf64-scan-shdrs b shoff shent shnum (fx+ i 1) h txt-h)))
+          (exec
+           (if (or (not (fx= ty 1)) (fx>= txt-h 0)) nil (elf64-scan-shdrs b shoff shent shnum (fx+ i 1) sym-h h)))
+          (t (elf64-scan-shdrs b shoff shent shnum (fx+ i 1) sym-h txt-h))))))
+
+  ;; Inspect raw binary Elf64_Sym entries 1..cnt-1 (immune to symbol-name spoofing):
+  ;; requires >= 1 STB_GLOBAL with STV_HIDDEN(2), 0 SHN_UNDEF/SHN_COMMON, only STB_LOCAL(0)/STB_GLOBAL(1),
+  ;; and no STT_OBJECT(1) or non-code/section symbol inside executable sections.
+  (def- elf64-syms-hidden-loop ((b str) (off i64) (ent i64) (cnt i64) (i i64) (globals i64)) -> bool
+    (if (fx>= i cnt)
+      (fx> globals 0)
+      (let* ((p (fx+ off (fx* i ent)))
+             (info (byte b (fx+ p 4)))
+             (other (byte b (fx+ p 5)))
+             (shndx (u16-le b (fx+ p 6)))
+             (bind (fxshr info 4))
+             (stype (fxand info 15))
+             (vis (fxand other 3)))
+        (cond
+          ((or (fx= shndx 0) (fx= shndx 65522)) nil)
+          ((and (fx= bind 0) (or (fx= stype 3) (fx= stype 2) (fx= stype 0)))
+           (elf64-syms-hidden-loop b off ent cnt (fx+ i 1) globals))
+          ((and (fx= bind 1) (fx= vis 2) (or (fx= stype 2) (fx= stype 0)))
+           (elf64-syms-hidden-loop b off ent cnt (fx+ i 1) (fx+ globals 1)))
+          (t nil)))))
+
+  ;; Verify ELF64 ET_REL header + target e_machine and return (list sym-hdr text-hdr) or nil.
+  (def- elf64-hdrs-for-arch ((b str) (is-x64 bool)) -> (list i64)
+    (let ((n (len b)))
+      (if (or (fx< n 64)
+              (not (fx= (byte b 0) 127)) (not (fx= (byte b 1) 69))
+              (not (fx= (byte b 2) 76)) (not (fx= (byte b 3) 70))
+              (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1))
+              (not (fx= (u16-le b 16) 1))
+              (not (fx= (u16-le b 18) (if is-x64 62 183))))
+        nil
+        (let* ((shoff (u64-le b 40))
+               (shent (u16-le b 58))
+               (shnum (u16-le b 60)))
+          (if (or (fx< shent 64) (fx<= shnum 0) (fx< shoff 64) (fx> shoff n) (fx> (fx+ shoff (fx* shnum shent)) n))
+            nil
+            (elf64-scan-shdrs b shoff shent shnum 0 -1 -1))))))
+
+  ;; Verify ELF64 ET_REL object directly from binary headers, target e_machine, full 24-byte slot-0 null, and Elf64_Sym.
+  (def- elf64-obj-hidden-ok-p ((b str) (is-x64 bool)) -> bool
+    (let ((hdrs (elf64-hdrs-for-arch b is-x64)))
+      (if (null hdrs)
+        nil
+        (let* ((n (len b))
+               (sh (car hdrs))
+               (soff (u64-le b (fx+ sh 24)))
+               (ssz (u64-le b (fx+ sh 32)))
+               (sent (u64-le b (fx+ sh 56))))
+          (if (or (fx< sent 24) (fx< soff 0) (fx<= ssz 0) (fx> soff n) (fx> ssz n) (fx> (fx+ soff ssz) n)
+                  (not (fx= (fxmod ssz sent) 0))
+                  (not (all-zero-bytes-p b soff (fx+ soff 24))))
+            nil
+            (elf64-syms-hidden-loop b soff sent (fx/ ssz sent) 1 0))))))
+
+  ;; Walk Mach-O 64 load commands: returns (list symtab-off buildver-off text-sz) or nil on malformed cmds/relocs.
+  (def- macho64-scan-cmds ((b str) (p i64) (left i64) (lim i64) (sym-p i64) (bv-p i64) (tsz i64)) -> (list i64)
+    (cond
+      ((fx<= left 0) (list sym-p bv-p tsz))
+      ((fx> (fx+ p 8) lim) nil)
+      (t
+       (let* ((cmd (u32-le b p))
+              (csz (u32-le b (fx+ p 4))))
+         (cond
+           ((or (fx< csz 8) (fx> (fx+ p csz) lim) (not (fx= (fxand csz 7) 0))) nil)
+           ((and (fx= cmd 2) (fx>= csz 24))
+            (if (fx>= sym-p 0) nil (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim p bv-p tsz)))
+           ((and (fx= cmd 50) (fx>= csz 24))
+            (if (fx>= bv-p 0) nil (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p p tsz)))
+           ((and (fx= cmd 25) (fx>= csz 72))
+            (let ((nsects (u32-le b (fx+ p 64))))
+              (if (or (fx>= tsz 0) (not (fx= nsects 1)) (fx< csz 152) (not (fx= (u32-le b (fx+ p 132)) 0)))
+                nil
+                (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p bv-p (u64-le b (fx+ p 112))))))
+           (t (macho64-scan-cmds b (fx+ p csz) (fx- left 1) lim sym-p bv-p tsz)))))))
+
+  ;; Inspect raw binary Mach-O nlist_64 entries 0..cnt-1 (immune to symbol-name spoofing):
+  ;; requires >= 1 N_EXT|N_PEXT|N_SECT symbol, 0 N_STAB, 0 N_UNDF, 0 N_WEAK_REF|N_WEAK_DEF, and N_PEXT on all N_EXT.
+  (def- macho64-syms-hidden-loop ((b str) (off i64) (cnt i64) (i i64) (globals i64)) -> bool
+    (if (fx>= i cnt)
+      (fx> globals 0)
+      (let* ((p (fx+ off (fx* i 16)))
+             (nty (byte b (fx+ p 4)))
+             (nsect (byte b (fx+ p 5)))
+             (ndesc (u16-le b (fx+ p 6))))
+        (cond
+          ((not (fx= (fxand nty 224) 0)) nil)
+          ((not (fx= (fxand nty 14) 14)) nil)
+          ((fx<= nsect 0) nil)
+          ((not (fx= (fxand ndesc 192) 0)) nil)
+          ((not (fx= (fxand nty 1) 0))
+           (if (not (fx= (fxand nty 16) 0))
+             (macho64-syms-hidden-loop b off cnt (fx+ i 1) (fx+ globals 1))
+             nil))
+          (t (macho64-syms-hidden-loop b off cnt (fx+ i 1) globals))))))
+
+  ;; Verify Mach-O 64 header (MH_MAGIC_64, target cputype, MH_OBJECT) and scan load commands.
+  (def- macho64-hdr-cmds ((b str) (is-x64 bool)) -> (list i64)
+    (let ((n (len b)))
+      (if (or (fx< n 32)
+              (not (fx= (u32-le b 0) 4277009103))
+              (not (fx= (u32-le b 4) (if is-x64 16777223 16777228)))
+              (not (fx= (u32-le b 12) 1)))
+        nil
+        (let* ((ncmds (u32-le b 16))
+               (szcmds (u32-le b 20)))
+          (if (or (fx<= ncmds 0) (fx> (fx+ 32 szcmds) n))
+            nil
+            (macho64-scan-cmds b 32 ncmds (fx+ 32 szcmds) -1 -1 -1))))))
+
+  ;; Verify Mach-O 64 object symtab independently (N_PEXT on all N_EXT, 0 N_UNDF, 0 N_WEAK_*).
+  (def- macho64-symtab-hidden-ok-p ((b str) (is-x64 bool)) -> bool
+    (let ((locs (macho64-hdr-cmds b is-x64)))
+      (if (null locs)
+        nil
+        (let ((sp (nth 0 locs))
+              (n (len b)))
+          (if (fx< sp 0)
+            nil
+            (let ((symoff (u32-le b (fx+ sp 8)))
+                  (nsyms (u32-le b (fx+ sp 12))))
+              (and (fx> nsyms 0)
+                   (fx<= (fx+ symoff (fx* nsyms 16)) n)
+                   (macho64-syms-hidden-loop b symoff nsyms 0 0))))))))
+
+  ;; Verify Mach-O 64 LC_BUILD_VERSION platform/minos independently of symbol visibility.
+  (def- macho64-buildver-ok-p ((b str) (is-x64 bool) (want-plat i64) (want-minos i64)) -> bool
+    (let ((locs (macho64-hdr-cmds b is-x64)))
+      (if (null locs)
+        nil
+        (let ((bp (nth 1 locs)))
+          (and (fx>= bp 0)
+               (fx= (u32-le b (fx+ bp 8)) want-plat)
+               (fx= (u32-le b (fx+ bp 12)) want-minos))))))
+
+  ;; Return exact executable section byte size for target arch (or -1 if arch/filetype/sections invalid).
+  (def- obj-exec-text-size ((b str) (is-apple bool) (is-x64 bool)) -> i64
+    (if is-apple
+      (let ((locs (macho64-hdr-cmds b is-x64)))
+        (if (or (null locs) (fx<= (nth 2 locs) 0)) -1 (nth 2 locs)))
+      (let ((hdrs (elf64-hdrs-for-arch b is-x64)))
+        (if (null hdrs)
+          -1
+          (let ((tsz (u64-le b (fx+ (cadr hdrs) 32))))
+            (if (fx> tsz 0) tsz -1))))))
+
+  ;; Verify binary symbol visibility and target arch directly from ELF64 Elf64_Sym / Mach-O 64 nlist_64 records.
+  (def- obj-symtab-hidden-ok-p ((b str) (is-apple bool) (is-x64 bool)) -> bool
+    (if is-apple (macho64-symtab-hidden-ok-p b is-x64) (elf64-obj-hidden-ok-p b is-x64)))
+
+  ;; Patch bytes in file at exact offset (used only to construct real binary negative canary objects).
+  (def- patch-file-bytes ((in-path str) (out-path str) (off i64) (rep str)) -> bool (!fs !fs-ro)
+    (let* ((b (read-file in-path))
+           (n (len b))
+           (rn (len rep)))
+      (if (or (fx< off 0) (fx> (fx+ off rn) n))
+        nil
+        (progn
+          (write-file out-path (bytes-concat (list (sub b 0 off) rep (sub b (fx+ off rn) n))))
+          t))))
+
+  ;; Locate first STB_GLOBAL Elf64_Sym in ELF64 object; returns (list sym-p text-off str-off st-name sym0-off) or nil.
+  (def- elf64-first-global-loc ((b str)) -> (list i64)
+    (let* ((n (len b))
+           (shoff (u64-le b 40))
+           (shent (u16-le b 58))
+           (shnum (u16-le b 60))
+           (hdrs (if (and (fx>= n 64) (fx>= shent 64) (fx> shnum 0) (fx<= (fx+ shoff (fx* shnum shent)) n))
+                   (elf64-scan-shdrs b shoff shent shnum 0 -1 -1)
+                   nil)))
+      (if (null hdrs)
+        nil
+        (let* ((sh (car hdrs))
+               (th (cadr hdrs))
+               (soff (u64-le b (fx+ sh 24)))
+               (ssz (u64-le b (fx+ sh 32)))
+               (sent (u64-le b (fx+ sh 56)))
+               (slink (u32-le b (fx+ sh 40)))
+               (str-h (fx+ shoff (fx* slink shent)))
+               (stroff (u64-le b (fx+ str-h 24)))
+               (toff (u64-le b (fx+ th 24))))
+          (elf64-find-global-sym b soff sent (fx/ ssz sent) 1 toff stroff soff)))))
+
+  ;; Recursive search for first STB_GLOBAL entry in ELF64 symtab.
+  (def- elf64-find-global-sym ((b str) (off i64) (ent i64) (cnt i64) (i i64) (toff i64) (stroff i64) (sym0 i64)) -> (list i64)
+    (if (fx>= i cnt)
+      nil
+      (let* ((p (fx+ off (fx* i ent)))
+             (bind (fxshr (byte b (fx+ p 4)) 4)))
+        (if (fx= bind 1)
+          (list p toff stroff (u32-le b p) sym0)
+          (elf64-find-global-sym b off ent cnt (fx+ i 1) toff stroff sym0)))))
+
+  ;; Verify disassembly allowlist + coverage rejects FP/SIMD/SVE/SME/MXCSR/elision/data-dump/gap canaries.
+  (def- fs-audit-canary-ok-p () -> bool
+    (and (fx= (cdr (audit-disasm-line "   0: 1e64c000\tfrintz\td0, d0" nil)) -1)
+         (fx= (cdr (audit-disasm-line "   4: 9e780000\tfcvtzs\tx0, d0" nil)) -1)
+         (fx= (cdr (audit-disasm-line "   8: 4e22cc20\tfmla\tv0.4s, v1.4s, v2.4s" nil)) -1)
+         (fx= (cdr (audit-disasm-line "   c: 4e829420\tsdot\tv0.4s, v1.16b, v2.16b" nil)) -1)
+         (fx= (cdr (audit-disasm-line "  10: 85804000\tldr\tz0, [x0]" nil)) -1)
+         (fx= (cdr (audit-disasm-line "  14: 85800000\tldr\tp0, [x0]" nil)) -1)
+         (fx= (cdr (audit-disasm-line "  18: e1000000\tldr\tza, [x0]" nil)) -1)
+         (fx= (cdr (audit-disasm-line "  1c: 66 0f 2e c1\tucomisd\t%xmm1, %xmm0" t)) -1)
+         (fx= (cdr (audit-disasm-line "  20: 0f 11 07\tmov\t%xmm0, (%rdi)" t)) -1)
+         (fx= (cdr (audit-disasm-line "  24: c5 f8 93 c1\tkmovw\t%k1, %eax" t)) -1)
+         (fx= (cdr (audit-disasm-line "  28: 0f ae 10\tldmxcsr\t(%rax)" t)) -1)
+         (fx= (cdr (audit-disasm-line "  2c: 0f ae 1c 24\tstmxcsr\t(%rsp)" t)) -1)
+         (fx= (cdr (audit-disasm-line "  30: d53b4400\tmrs\tx0, fpcr" nil)) -1)
+         (fx= (cdr (audit-disasm-line "  34: 6dbc27e8\tstp\td8, d9, [sp, #-64]!" nil)) -1)
+         (fx= (cdr (audit-disasm-line "     ..." t)) -1)
+         (fx= (cdr (audit-disasm-line "   2: d9 ee                           .." t)) -1)
+         (fx= (cdr (audit-disasm-line "  38: 9bc17c00\tumulh\tx0, x0, x1" nil)) 4)
+         (fx= (cdr (audit-disasm-line "  3c: 38626803\tldrb\tw3, [x0, x2]" nil)) 4)
+         (fx= (cdr (audit-disasm-line "  40: f100a03f\tcmp\tx1, #0x28" nil)) 4)
+         (fx= (cdr (audit-disasm-line "  44: 66 2e 0f 1f 84 00 00 00 00 00\tnopw\t%cs:(%rax,%rax)" t)) 10)
+         (fx= (cdr (audit-disasm-line "  4e: 74 02\tje\t0x52 <ampk_open_ledger_fits+0x52>" t)) 2)
+         (not (disasm-audit-ok-p (list "/tmp/foo.o:\tfile format elf64-x86-64") t 0 4))
+         (not (disasm-audit-ok-p (list "   0: 31 c0\txorl\t%eax, %eax" "   4: c3\tretq") t 0 5))
+         (disasm-audit-ok-p (list "   0: 31 c0\txorl\t%eax, %eax" "   2: c3\tretq") t 0 3)))
+
+  ;; Silent single-object freestanding check returning (list und-bad fp-bad vis-bad rel-bad macho-bad sk).
+  (def- check-fs-obj-raw ((tgt str) (obj str) (lnm (? str)) (gnm (? str)) (lod (? str))) -> (list i64) (!fs-ro !exec)
+    (let* ((is-apple (s/contains tgt "apple"))
+           (is-x64 (s/contains tgt "x86-64"))
+           (raw-b (read-file obj))
+           (text-sz (obj-exec-text-size raw-b is-apple is-x64))
+           (nm-bin (cond ((not (null lnm)) lnm) ((not is-apple) gnm) (t nil)))
+           (und-sk (if (null nm-bin) 1 0))
+           (und-bad (if (null nm-bin) 0
+                      (let ((nr (sh/exec-cmd (list (or nm-bin "") "-u" obj) "")))
+                        (if (or (not (fx= (at nr 0) 0)) (fx> (len (s/trim (at nr 1))) 0)) 1 0))))
+           (fp-sk (if (null lod) 1 0))
+           (fp-bad (cond
+                     ((fx<= text-sz 0) 1)
+                     ((null lod) 0)
+                     (t (let ((dr (sh/exec-cmd (list (or lod "") "-d" "--disassemble-zeroes" obj) "")))
+                          (if (or (not (fx= (at dr 0) 0))
+                                  (not (disasm-audit-ok-p (s/split-lines (at dr 1)) is-x64 0 text-sz)))
+                            1
+                            0)))))
+           (vis-bad (if (obj-symtab-hidden-ok-p raw-b is-apple is-x64) 0 1))
+           (rel-bad (if (null lod) 0
+                      (let ((rr (sh/exec-cmd (list (or lod "") "-r" obj) "")))
+                        (if (or (not (fx= (at rr 0) 0))
+                                (s/contains (at rr 1) "RELOCATION")
+                                (s/contains (at rr 1) "R_"))
+                          1
+                          0))))
+           (macho-bad
+             (if (not is-apple)
+               0
+               (let* ((want-pid (cond ((equal tgt "aarch64-apple-ios") 2)
+                                      ((equal tgt "aarch64-apple-ios-sim") 7)
+                                      (t 1)))
+                      (want-mu32 (if (equal tgt "aarch64-apple-darwin") 917504 983040))
+                      (bin-ok (macho64-buildver-ok-p raw-b is-x64 want-pid want-mu32))
+                      (hdr-ok (if (null lod)
+                                t
+                                (let* ((hr (sh/exec-cmd (list (or lod "") "--macho" "--private-headers" obj) ""))
+                                       (hls (s/split-lines (at hr 1)))
+                                       (wp (cond ((equal tgt "aarch64-apple-ios") "platform ios")
+                                                 ((equal tgt "aarch64-apple-ios-sim") "platform iossimulator")
+                                                 (t "platform macos")))
+                                       (wm (if (equal tgt "aarch64-apple-darwin") "minos 14.0" "minos 15.0")))
+                                  (and (fx= (at hr 0) 0) (has-trimmed-line-p hls wp) (has-trimmed-line-p hls wm))))))
+                 (if (and bin-ok hdr-ok) 0 1)))))
+      (list und-bad fp-bad vis-bad rel-bad macho-bad (fx+ und-sk fp-sk))))
+
+  ;; Live negative object canaries: verifies check-fs-obj-raw rejects real binary objects for:
+  ;; (1) default-vis ELF64, (2) default-vis ELF64 global literally named ".hidden", (3) weak+hidden ELF64,
+  ;; (4) default-vis Mach-O 64 (decoupled: vis-bad=1, macho-bad=0), (5) Mach-O minos 14.0.1 vs 14.0,
+  ;; (6) real AArch64 ELF64 carrying SVE "ldr z0, [x0]" (0x85804000), (7) cross-arch ELF & MH_EXECUTE Mach-O,
+  ;; and (8) non-zero ELF64 reserved slot-0 st_value.
+  (def- fs-live-canaries-ok-p ((src str) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))) -> bool (!fs !fs-ro !exec)
+    (let* ((ed (cat dir "/fs_can_elf_def.o"))
+           (eh (cat dir "/fs_can_elf_hid.o"))
+           (edh (cat dir "/fs_can_elf_dot_hidden.o"))
+           (ew (cat dir "/fs_can_elf_weak.o"))
+           (es0 (cat dir "/fs_can_elf_sym0.o"))
+           (md (cat dir "/fs_can_macho_def.o"))
+           (mm (cat dir "/fs_can_macho_minos.o"))
+           (mexe (cat dir "/fs_can_macho_exec.o"))
+           (a64 (cat dir "/fs_can_a64_hid.o"))
+           (sve (cat dir "/fs_can_a64_sve.o"))
+           (r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                  "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                  "--target" "x86-64-none" "--format" "elf64" "--visibility" "default" "--out" ed) ""))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--target" "x86-64-none" "--format" "elf64" "--visibility" "hidden" "--out" eh) "")
+                 r1))
+           (r3 (if (fx= (at r2 0) 0)
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--target" "aarch64-none" "--format" "macho64" "--visibility" "default"
+                                    "--platform" "ios" "--minos" "15.0" "--out" md) "")
+                 r2))
+           (r4 (if (fx= (at r3 0) 0)
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--target" "aarch64-none" "--format" "macho64" "--visibility" "hidden"
+                                    "--platform" "macos" "--minos" "14.0.1" "--out" mm) "")
+                 r3))
+           (r5 (if (fx= (at r4 0) 0)
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--src" src "--quoted-def" "xa-mlm-open-fits-src"
+                                    "--target" "aarch64-none" "--format" "elf64" "--visibility" "hidden" "--out" a64) "")
+                 r4)))
+      (if (not (fx= (at r5 0) 0))
+        nil
+        (let* ((ld (elf64-first-global-loc (read-file ed)))
+               (lh (elf64-first-global-loc (read-file eh)))
+               (la (elf64-first-global-loc (read-file a64)))
+               (p1 (and (not (null ld))
+                        (patch-file-bytes ed edh (fx+ (nth 2 ld) (nth 3 ld))
+                                          (bytes-concat (list ".hidden" (bytes-byte 0))))))
+               (p2 (and (not (null lh))
+                        (patch-file-bytes eh ew (fx+ (nth 0 lh) 4) (bytes-byte 34))))
+               (p3 (and (not (null la))
+                        (patch-file-bytes a64 sve (nth 1 la)
+                                          (bytes-concat (list (bytes-byte 0) (bytes-byte 64)
+                                                              (bytes-byte 128) (bytes-byte 133))))))
+               (p4 (and (not (null lh))
+                        (patch-file-bytes eh es0 (fx+ (nth 4 lh) 8) (bytes-byte 1))))
+               (p5 (patch-file-bytes md mexe 12 (bytes-byte 2))))
+          (if (not (and p1 p2 p3 p4 p5))
+            nil
+            (let ((c1 (check-fs-obj-raw "x86-64-linux" ed lnm gnm lod))
+                  (c2 (check-fs-obj-raw "x86-64-linux" edh lnm gnm lod))
+                  (c3 (check-fs-obj-raw "x86-64-linux" ew lnm gnm lod))
+                  (c4 (check-fs-obj-raw "aarch64-apple-ios" md lnm gnm lod))
+                  (c5 (check-fs-obj-raw "aarch64-apple-darwin" mm lnm gnm lod))
+                  (c6 (check-fs-obj-raw "aarch64-linux" sve lnm gnm lod))
+                  (c7a (check-fs-obj-raw "aarch64-linux" eh lnm gnm lod))
+                  (c7b (check-fs-obj-raw "x86-64-linux" a64 lnm gnm lod))
+                  (c7c (check-fs-obj-raw "aarch64-apple-ios" mexe lnm gnm lod))
+                  (c8 (check-fs-obj-raw "x86-64-linux" es0 lnm gnm lod)))
+              (and (fx= (nth 2 c1) 1)
+                   (fx= (nth 2 c2) 1)
+                   (fx= (nth 2 c3) 1)
+                   (fx= (nth 2 c4) 1) (fx= (nth 4 c4) 0)
+                   (fx= (nth 2 c5) 0) (fx= (nth 4 c5) 1)
+                   (fx= (nth 2 c6) 0) (or (null lod) (fx= (nth 1 c6) 1))
+                   (fx= (nth 1 c7a) 1) (fx= (nth 2 c7a) 1)
+                   (fx= (nth 1 c7b) 1) (fx= (nth 2 c7b) 1)
+                   (fx= (nth 1 c7c) 1) (fx= (nth 2 c7c) 1)
+                   (fx= (nth 2 c8) 1))))))))
+
+  ;; Verify one built freestanding object has 0 UND symbols, 0 relocations, 0 FP/SIMD/SVE/unknown instructions
+  ;; (fail-closed scalar-int + scalar-operand allowlist), binary-verified hidden visibility, and exact Mach-O
+  ;; LC_BUILD_VERSION (for Apple targets). Returns (fails . skips).
+  (def- check-fs-obj ((src str) (tgt str) (obj str) (lnm (? str)) (gnm (? str)) (lod (? str))) -> (pair i64 i64) (!io !fs-ro !exec)
+    (let* ((r (check-fs-obj-raw tgt obj lnm gnm lod))
+           (und-bad (fx> (nth 0 r) 0))
+           (fp-bad (fx> (nth 1 r) 0))
+           (vis-bad (fx> (nth 2 r) 0))
+           (rel-bad (fx> (nth 3 r) 0))
+           (macho-bad (fx> (nth 4 r) 0))
+           (sk (nth 5 r))
+           (f (fx+ (nth 0 r) (fx+ (nth 1 r) (fx+ (nth 2 r) (fx+ (nth 3 r) (nth 4 r)))))))
+      (if und-bad (print-err (cat "[FAIL] freestanding UND symbols in " (cat src (cat " " tgt)))) nil)
+      (if fp-bad (print-err (cat "[FAIL] freestanding disallowed/FP/SIMD instruction in " (cat src (cat " " tgt)))) nil)
+      (if vis-bad (print-err (cat "[FAIL] freestanding non-hidden global symbol in " (cat src (cat " " tgt)))) nil)
+      (if rel-bad (print-err (cat "[FAIL] freestanding unexpected relocation in " (cat src (cat " " tgt)))) nil)
+      (if macho-bad (print-err (cat "[FAIL] freestanding Mach-O platform/minos mismatch in " (cat src (cat " " tgt)))) nil)
+      (cons f sk)))
+
+  ;; Recursive helper for audit-freestanding-targets: builds & audits both fits and proc objects per target.
+  (def- audit-fs-loop ((src str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
+                       (f-acc i64) (sk-acc i64)) -> (pair i64 i64) (!io !fs-ro !exec)
+    (if (null tgts)
+      (cons f-acc sk-acc)
+      (let* ((t0 (car tgts))
+             (o1 (cat dir (cat "/fs_fits_" (cat t0 ".o"))))
+             (o2 (cat dir (cat "/fs_proc_" (cat t0 ".o"))))
+             (r1 (build-open-leaf-one src "xa-mlm-open-fits-src" t0 o1))
+             (r2 (if (fx= (at r1 0) 0) (build-open-leaf-one src "xa-mlm-open-proc-src" t0 o2) r1)))
+        (if (not (fx= (at r2 0) 0))
+          (progn
+            (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r2 2)))))))
+            (audit-fs-loop src (cdr tgts) dir lnm gnm lod (fx+ f-acc 1) sk-acc))
+          (let* ((c1 (check-fs-obj src t0 o1 lnm gnm lod))
+                 (c2 (check-fs-obj src t0 o2 lnm gnm lod)))
+            (audit-fs-loop src (cdr tgts) dir lnm gnm lod
+                           (fx+ f-acc (fx+ (car c1) (car c2)))
+                           (fx+ sk-acc (fx+ (cdr c1) (cdr c2)))))))))
+
+  ;; Verify freestanding Typed Alien-S open_native objects (fits + proc) across tgts:
+  ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 FP/SIMD/SVE (fail-closed scalar-int mnemonic+operand allowlist
+  ;; + live SVE negative canary), binary-verified hidden vis (ELF64 Elf64_Sym / Mach-O 64 nlist_64 + live default-vis,
+  ;; '.hidden'-named, and weak negative canaries), and exact Apple Mach-O LC_BUILD_VERSION (+ live 14.0.1 negative canary).
+  ;; Missing inspection tools emit honest [SKIP] (never silent PASS). Returns (fails . skips).
+  (def audit-freestanding-targets ((src str) (tgts (list str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (if (not (fs-audit-canary-ok-p))
+      (progn (print-err "[FAIL] freestanding audit: negative canary self-test failed") (cons 1 0))
+      (let* ((lnm (find-llvm-bin "LLVM_NM" "llvm-nm"))
+             (gnm (sh/sys-which "nm"))
+             (lod (find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
+             (lcan-ok (fs-live-canaries-ok-p src dir lnm gnm lod))
+             (res (if lcan-ok (audit-fs-loop src tgts dir lnm gnm lod 0 0) (cons 1 0)))
+             (f (car res))
+             (sk (cdr res)))
+        (if (not lcan-ok)
+          (print-err "[FAIL] freestanding audit: live binary negative canary check failed")
+          nil)
+        (cond
+          ((fx> f 0) res)
+          ((fx> sk 0)
+           (print (cat "[SKIP] freestanding audit (" (cat (str (len tgts))
+                       " targets): build + --strict-unpriv OK, but llvm-objdump/llvm-nm missing for full disassembly/UND/vis check")))
+           (cons 0 1))
+          (t
+           (print (cat "[PASS] freestanding audit (" (cat (str (len tgts))
+                       " targets x2 objs): --strict-unpriv, 0 relocs, 0 UND, 0 FP/SIMD/SVE, hidden vis, Mach-O minos")))
+           (cons 0 0))))))
 
   ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or
   ;; -1 when the module (magic, version, sections, bodies, instruction immediates) does not decode.
