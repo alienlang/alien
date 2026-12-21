@@ -5193,12 +5193,18 @@
       (run-peak-live-case cmd "composite edges -O2" "main" marker bounds)
       (run-peak-live-case (append cmd (list "--gc-size" "65536")) "composite edges GC64K" "main" marker bounds)) built)))
 
-;; Verifies numerical oracles, checked policies, pure module AIR, and exact cross-target parity.
+;; Verifies numerical oracles, checked policies, pure module AIR, hot-kernel opt-notes gates, and exact cross-target parity.
 (def- run-comp-lam ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((mods (list "comp_laminate" "comp_plate" "comp_fracture")) (ir (sh/path-join repo "build/alien-ir-verify"))
          (base (->> tally
                  (run-catalog-count repo)
                  (scicomp-compiles repo alien tmp mods)
+                 (run-marker-check repo "comp_laminate -O2 --opt-notes --fail-on-opt-fallback"
+                   (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+                     "--lib-dir" "lib" "--file" "lib/comp_laminate.aln") nil nil)
+                 (run-marker-check repo "comp_lam_test -O2 --opt-notes --fail-on-opt-fallback"
+                   (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+                     "--lib-dir" "lib" "--file" "tests/comp_lam_test.aln") nil nil)
                  (run-reject-check repo alien tmp "comp-private-limit.aln" "composite raw limits constructor is private"
                    "(import comp_laminate :as c) (def main () (c/make-complimits 1 1 1))" "not exported")
                  (transcript-parity repo alien tmp "comp_lam" "tests/comp_lam_test.aln")
