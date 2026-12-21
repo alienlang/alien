@@ -1253,8 +1253,8 @@
          (xa-air-opt-lv-fused-bcast (cdr scs) vty (cdr b) fx (cons (car b) acc))))))
 
 ;; One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
-;; `vz-nm` when given, or to a 1-shot overlapping-lap tail diamond when `ovl-p` is true and `ninsts(vbody) <= 16`),
-;; a preheader `pre-nm` broadcasting the prepared scalar `msc` at that width, and the map body.
+;; `vz-nm` when given, or rewritten to `X < lim` + branchless 1-block overlapping-lap tail when `ovl-p` is true and
+;; `ninsts(vbody) <= 16`), a preheader `pre-nm` broadcasting the prepared scalar `msc` at that width, and the map body.
 ;; Returns `(list vhdr-blk pre-blk body-blk vh-name taken hvars ovl-tail)`.
 (def xa-air-opt-lv-map-arm (fx lp iv spec (w i64) lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken ovl-p)
   (if (eq (car (vec-ref spec 7)) 'i32t)
@@ -1279,7 +1279,7 @@
         (list (nth 0 ovl)
               (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
                 (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) vh-args)) nil)
-              (car body) (nth 1 vh) (nth 4 ovl) (nth 2 vh) (list (nth 1 ovl) (nth 2 ovl) (nth 3 ovl)))
+              (car body) (nth 1 vh) (nth 2 ovl) (nth 2 vh) (list (nth 1 ovl)))
         (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
               (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
                 (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) vh-args)) nil)
@@ -1287,7 +1287,7 @@
 
 ;; Dual-width elementwise/clamp map: prepares scalar operands once in the dispatch block, checks `L - W * step`, and
 ;; uses an `lv-avx2` select to run the W-lane 256-bit arm (with `v.zeroupper` exit) or the 128-bit arm before the
-;; untouched scalar remainder loop (or 1-shot overlapping-lap tail diamond when eligible).
+;; untouched scalar remainder loop (or branchless 1-block overlapping-lap tail when eligible).
 (def- xa-air-opt-lv-emit-map-dual (fn fx (lp vec) iv spec dk pr mdst msrcs conds ms)
   (let* ((expr (vec-ref spec 7))
          (scv (cond ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng)) (list nil conds ms))
@@ -1363,7 +1363,7 @@
               (if (null r512) vhs (cons (nth 2 r512) vhs)))))))
 
 ;; The 2-lane (or single-width) map build of xa-air-opt-lv-emit-map-build: broadcasts any scalar operand, builds
-;; `vhdr`, `vbody`, optional `vexit` or 1-shot overlapping-lap tail diamond, and `dblk`.
+;; `vhdr`, `vbody`, optional `vexit` or branchless 1-block overlapping-lap tail, and `dblk`.
 (def- xa-air-opt-lv-emit-map-w2 (fn (fx vec) (lp vec) iv spec dk pr mdst msrcs conds ms)
   (let* ((ety (vec-ref spec 0)) (lanes (vec-ref spec 3)) (vty (list 'vec ety lanes)) (expr (vec-ref spec 7))
          (ovf-k (xa-air-opt-lv-map-ovf-kind ety expr))
@@ -1411,7 +1411,7 @@
                           (list dblk (nth 0 vh) (car vbody-r)
                             (xa-air-opt-lv-map-ovf-exit ve-nm lp dps ovf-k fx (cdr vbody-r))))
                          ((not (null ovl))
-                          (list dblk (nth 0 ovl) (car vbody-r) (nth 1 ovl) (nth 2 ovl) (nth 3 ovl)))
+                          (list dblk (nth 0 ovl) (car vbody-r) (nth 1 ovl)))
                          (t (list dblk (nth 0 vh) (car vbody-r))))))
         (cons (xa-air-opt-loop-assemble fn fx lp (map) new-blks (vec-ref dk 0)) (nth 1 vh))))))
 

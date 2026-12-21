@@ -1581,7 +1581,10 @@
 ;; Shared dispatch prefix of a trace or SLP rewrite: stage D1 (xa-air-opt-lv-u-d1 or xa-air-opt-lv-u-d1-ovl) and
 ;; the trace checks hoisted into D2 over IV bits [X0, XL + span]. Returns (list d1 hb), hb = (conds . ms), or nil.
 (def- xa-air-opt-lv-u-pfx (fx (iv vec) dk cx wa plan (m i64) ovl-p)
-  (let* ((d1 (if ovl-p (xa-air-opt-lv-u-d1-ovl iv dk cx fx) (xa-air-opt-lv-u-d1 iv dk cx fx m)))
+  (let* ((d1 (if ovl-p
+               (xa-air-opt-lv-u-d1-ovl iv dk cx fx
+                 (if (and (fx>= m 2) (not (null plan)) (fx<= (xa-air-opt-lv-vf (vec-ref plan 0)) 2)) 2 1))
+               (xa-air-opt-lv-u-d1 iv dk cx fx m)))
          (ms1 (if (null d1) nil (nth 3 d1)))
          (xs (cond ((null d1) nil)
                ((fx= (vec-ref iv 13) 0) (cons (nth 1 d1) (vec nil (vec-ref ms1 1) (vec-ref ms1 2))))
@@ -1632,7 +1635,7 @@
                              (pairp (cdr (vec-ref plan 2))) (if (null vbst) nil vb0))))
              (vb (if press-ok vb0 nil))
              (ovl (if (and ovl-p (not (null vb)) (null vbst) (not (null plan)))
-                    (xa-air-opt-lv-ovl-slp-tail lp iv fx cx plan w128 (nth 1 d1) vh vb nil (nth 2 sp) rsel (nth 1 vbr))
+                    (xa-air-opt-lv-ovl-tail lp iv fx cx plan w128 (nth 1 d1) vh vb nil (nth 2 sp) rsel (nth 1 vbr))
                     nil)))
         (if (null vb)
           (cond
@@ -1651,7 +1654,7 @@
                  (vh0 (if (null ovl) (nth 0 vh) (nth 0 ovl)))
                  (vhb (if wf (xa-air-opt-lv-mark-wfh vh0) vh0))
                  (bs (cond
-                       ((not (null ovl)) (list b1 b2 vhb vb (nth 1 ovl) (nth 2 ovl) (nth 3 ovl)))
+                       ((not (null ovl)) (list b1 b2 vhb vb (nth 1 ovl)))
                        ((null vbst) (list b1 b2 vhb vb))
                        (t (list b1 b2 vhb vb vbst)))))
             (cons (xa-air-opt-loop-assemble fn fx lp (map) bs (vec-ref dk 0)) (nth 1 vh))))))))
@@ -1684,7 +1687,7 @@
                  '(13 12 11 10 9 8 7 6 5 4 3 2 1 0))))
          (pre-same (and (not (null hb)) (fx= (xa-list-len (nth 0 hb)) (xa-list-len (vec-ref (car bc) 0)))))
          (ovl (if (and ovl-p pre-same (null (nth 2 hb)))
-                (xa-air-opt-lv-ovl-slp-tail lp iv fx cx plan w lim vh (nth 1 hb) vz-nm bm rsel (nth 1 vbr))
+                (xa-air-opt-lv-ovl-tail lp iv fx cx plan w lim vh (nth 1 hb) vz-nm bm rsel (nth 1 vbr))
                 nil)))
     (cond
       ((null hb) nil)
@@ -1692,7 +1695,7 @@
        (list (nth 0 ovl)
              (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (nth 0 hb)))
                (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) (nth 1 rsel))) nil)
-             (nth 1 hb) (nth 1 vh) (nth 4 ovl) (nth 2 vh) nil (list (nth 1 ovl) (nth 2 ovl) (nth 3 ovl))))
+             (nth 1 hb) (nth 1 vh) (nth 2 ovl) (nth 2 vh) nil (list (nth 1 ovl))))
       (t
        (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
              (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (nth 0 hb)))
@@ -1708,13 +1711,15 @@
     (if (null sp) nil
       (let* ((d2 (xa-air-opt-lv-u-d2 fx lp dk cx wa (nth 0 sp) (nth 1 sp) (nth 2 d1))) (rsel (nth 1 d2)) (ms2 (nth 2 rsel))
              (nm (xa-air-opt-lv-u-dual-names lp fx (vec-ref ms2 1)))
-             (chk256-nm (if ovl-p (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_lv2" 0 (vec-ref fx 1) (vec-ref nm 7)) nil))
+             (chk256-nm (if (and ovl-p (null (nth 5 d1)))
+                          (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_lv2" 0 (vec-ref fx 1) (vec-ref nm 7)) nil))
              (chk256 (if (null chk256-nm) nil
                        (xa-air-opt-lv-ovl-chk-blk chk256-nm (nth 4 d1) (nth 0 d1) (fx* (fx* 2 w128) (vec-ref iv 5))
                          (vec-ref nm 2) (vec-ref nm 3) (put (vec-ref nm 7) chk256-nm t) fx)))
              (tk0 (if (null chk256) (vec-ref nm 7) (nth 2 chk256)))
              (arm2 (xa-air-opt-lv-u-arm fx lp iv cx plan w128 (nth 1 d1) (vec-ref nm 3) (vec-ref nm 5) nil (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) tk0 ovl-p))
              (lim4 (cond ((not (null chk256)) (nth 0 chk256))
+                         ((and ovl-p (not (null (nth 5 d1)))) (nth 5 d1))
                          ((or (eq (vec-ref plan 5) 's) (eq (vec-ref plan4 5) 's2)) (nth 4 d1))
                          (t (nth 1 d1))))
              (arm4 (if (null arm2) nil (xa-air-opt-lv-u-arm fx lp iv cx plan4 (fx* 2 w128) lim4 (vec-ref nm 2) (vec-ref nm 4) (vec-ref nm 6) (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (nth 4 arm2) ovl-p)))
