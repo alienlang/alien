@@ -1551,3 +1551,68 @@
                      (xa-air-opt-loop-attr-any-p (nth 1 rs) 0 (vec-len (nth 1 rs)) "lv-bce-fh"))))
     (list (xa-air-opt-licm-st-check (and ok-r0 ok-r1 ok-r2 ok-r3) "vec-alias-ptw-partial-4cases-acr-revocable")
           (xa-air-opt-licm-st-check (and ok-rc ok-rs) "vec-alias-ptw-partial-inst-edges-acr-revocable"))))
+
+;; Build and print Wave-4D loop-vectorized AIR for `w-ir` + `l.fma` operands `fa`.
+(def- xa-air-opt-lvf-w4d-run ((w-ir str) (fa str))
+  (let* ((f (xa-air-wproof-st-fn
+              (cat "(air-module t (func rawf ((n i64) (a val ((kind f32-vec))) (b4 val ((kind f32-vec))) (d val ((kind f32-vec) unique))) -> (val) (attrs loop-opt) (block e ((n i64) (a val ((kind f32-vec))) (b4 val ((kind f32-vec))) (d val ((kind f32-vec) unique))) (jump (pre))) (block pre () (jump (h (i 0)))) (block h ((i i64)) (= (c b1) (l.ge i n)) (br c (ex) (bd))) (block bd () (= (x f32) (l.loadx (type f32) a i (i 4) (i 11))) (= (k0 f32) (l.loadx (type f32) b4 (i 0) (i 4) (i 11))) "
+                   w-ir " (= (r f32) (l.fma " fa ")) (l.storex (type f32) d i (i 4) (i 11) r) (= (ni i64) (l.add i (i 1))) (jump (h ni))) (block ex () (ret d))))")))
+         (v (if f (nth 0 (xa-air-opt-loop-vec-phase f (map) 0 4)) nil)))
+    (cons v (if v (xa-air-print-mod (xa-air-mk-mod "t" nil (list v) nil)) ""))))
+
+;; Unit checks: `l.fix.word` masking, raw/mixed `f32` `l.fma` rejection, widened `f32-fma` `(attr fq-a t)` + AArch64 quieting + `vfmadd132` 406..409.
+(def xa-air-opt-lvf-w4d-uok-p () -> bool
+  (let* ((f1 (xa-air-wproof-st-fn "(air-module t (func fw9 ((a val ((kind f32-vec))) (d val ((kind f32-vec) unique))) -> (val) (attrs loop-opt) (block e ((a val ((kind f32-vec))) (d val ((kind f32-vec) unique))) (jump (pre))) (block pre () (= (fw val) (l.fix.word (i 9))) (= (lim i64) (l.val.bits fw)) (jump (h (i 1)))) (block h ((i i64)) (= (c b1) (l.ge i lim)) (br c (ex) (bd))) (block bd () (= (v f32) (l.loadx (type f32) a i (i 4) (i 11))) (l.storex (type f32) d i (i 4) (i 11) v) (= (ni i64) (l.add i (i 1))) (jump (h ni))) (block ex () (ret d))))"))
+         (fx1 (if f1 (xa-air-opt-loop-fcx-c f1 nil) nil)) (hdr1 (if fx1 (car (xa-air-opt-licm-headers (vec-ref fx1 4) (vec-ref fx1 6) nil)) nil))
+         (lp1 (if (numberp hdr1) (xa-air-opt-loop-rec-n hdr1 fx1 48) nil)) (iv1 (if lp1 (xa-air-opt-loop-iv lp1 fx1) nil))
+         (kw "(= (kw f64) (l.cvt.f64.f32 k0)) (= (k f32) (l.cvt.f32.f64 kw))") (r2r (xa-air-opt-lvf-w4d-run "" "x k0 k0")) (r2wa (xa-air-opt-lvf-w4d-run kw "x k k"))
+         (r2wb (xa-air-opt-lvf-w4d-run kw "k x k")) (r2wc (xa-air-opt-lvf-w4d-run kw "k k x")) (v2q (car (xa-air-opt-lvf-w4d-run (cat "(= (xw f64) (l.cvt.f64.f32 x)) (= (xq f32) (l.cvt.f32.f64 xw)) " kw) "xq k k")))
+         (w2q (if v2q (xa-be-a64-neon-w256-fn v2q) nil)) (o2q (if w2q (xa-air-print-mod (xa-air-mk-mod "t" nil (list w2q) nil)) "")) (a2q (if w2q (xa-air-print-mod (xa-air-mk-mod "t" nil (list (xa-be-a64-neon-f32-quiet-fn w2q)) nil)) ""))
+         (q-ir "(air-module t (func fa ((p val) (d val)) -> (val) (block e ((p val) (d val)) (= (va (vec f32 4)) (v.load (type (vec f32 4)) p (i 11))) (= (vb (vec f32 4)) (v.broadcast (type (vec f32 4)) (f \"2.0\"))) (= (vc (vec f32 4)) (v.broadcast (type (vec f32 4)) (f \"3.0\"))) (= (r (vec f32 4)) (v.fma va vb vc)")
+         (q0 (xa-air-print-mod (xa-air-mk-mod "t" nil (list (xa-be-a64-neon-f32-quiet-fn (xa-air-wproof-st-fn (cat q-ir ") (v.store (type (vec f32 4)) d (i 11) r) (ret d))))")))) nil)))
+         (q1 (xa-air-print-mod (xa-air-mk-mod "t" nil (list (xa-be-a64-neon-f32-quiet-fn (xa-air-wproof-st-fn (cat q-ir " (attr fq-a t)) (v.store (type (vec f32 4)) d (i 11) r) (ret d))))")))) nil)))
+         (ms0 (vec nil (map) (put (put (map) "__fc" (xa-air-iop 9)) " f lv_x" (xa-air-iop 7)))) (e1 (if fx1 (xa-air-opt-le1 ms0 "lv_x" "i64" "l.copy" (xa-air-iop 1) fx1) nil)) (e2 (if e1 (xa-air-opt-le1 (cdr e1) "lv_x" "i64" "l.copy" (xa-air-iop 2) fx1) nil)))
+    (and fx1 lp1 iv1 (car r2r) (car r2wa) (car r2wb) (car r2wc) v2q e2 (equal (xa-lvf-const-i64 (xa-air-vop "lim") fx1 nil 0) 8) (equal (xa-lvf-const-i64 (xa-air-vop "fw") fx1 t 0) 8)
+         (equal (nth 1 (car e2)) "lv_x_lv1") (equal (get (vec-ref (cdr e2) 2) "__fc") (xa-air-iop 9)) (equal (get (vec-ref (cdr e2) 2) " f lv_x") (xa-air-iop 7))
+         (null (xa-lvf-exact1-p (vec 0 nil) iv1 lp1 fx1 8 (vec 4 nil nil nil nil nil nil nil nil nil nil nil t nil)))
+         (fx< (string-find (cdr r2r) "v.fma" 0) 0) (fx< (string-find (cdr r2r) "lv-avx2" 0) 0) (fx< (string-find (cdr r2wa) "v.fma" 0) 0) (fx< (string-find (cdr r2wb) "v.fma" 0) 0) (fx< (string-find (cdr r2wc) "v.fma" 0) 0)
+         (fx>= (string-find o2q "lvf_ilq0" 0) 0) (fx>= (string-find o2q "(attr fq-a t)" 0) 0) (fx>= (string-find a2q "(v.fma fq_v_" 0) 0)
+         (fx< (string-find q0 "fq_v_" 0) 0) (fx>= (string-find q0 "(v.fma va vb vc)" 0) 0) (fx>= (string-find q1 "(v.fma fq_v_" 0) 0) (fx= (xa-op-id "vfmadd132pd-yyy") 406) (fx= (xa-op-id "vfmadd132ps-yyy") 407) (fx= (xa-op-id "vfmadd132pd-zzz") 408) (fx= (xa-op-id "vfmadd132ps-zzz") 409) (fx= (xa-inst-size '(406 1 2 3) 0) 5) (fx= (xa-inst-size '(407 1 2 3) 0) 5) (fx= (xa-inst-size '(408 1 2 3) 0) 6) (fx= (xa-inst-size '(409 1 2 3) 0) 6) (pairp (xa-enc-inst-raw '(407 1 2 3) 0 nil nil)) (pairp (xa-enc-inst-raw '(409 1 2 3) 0 nil nil)) (equal (xa-gas-inst '(407 1 2 3)) "  vfmadd132ps ymm1, ymm2, ymm3\n") (equal (xa-gas-inst '(408 1 2 3)) "  vfmadd132pd zmm1, zmm2, zmm3\n") (null (xa-be-x64-chk-one-inst '(406 1 2 3) 0 nil)) (null (xa-be-x64-chk-one-inst '(407 1 2 3) 0 nil)) (null (xa-be-x64-chk-one-inst '(408 1 2 3) 0 nil)) (null (xa-be-x64-chk-one-inst '(409 1 2 3) 0 nil)) (equal (car (xa-lean-inst-checks '(175 1 2 3) 0 nil nil)) ".vexOp 175 1 2 3") (equal (car (xa-lean-inst-checks '(176 1 2 3) 0 nil nil)) ".vexOp 176 1 2 3") (equal (car (xa-lean-inst-checks '(406 1 2 3) 0 nil nil)) ".vexOp 406 1 2 3") (equal (car (xa-lean-inst-checks '(407 1 2 3) 0 nil nil)) ".vexOp 407 1 2 3") (equal (car (xa-lean-inst-checks '(408 1 2 3) 0 nil nil)) ".vexOp 408 1 2 3") (equal (car (xa-lean-inst-checks '(409 1 2 3) 0 nil nil)) ".vexOp 409 1 2 3"))))
+
+;; [Wave-4D] Verify inv-load broadcasts (`inv4`+`lvf_ilq`), exact-8 straight-line + inlining (`ex8`->`walk`, inline `v.zeroupper`,
+;; 0 `lv-avx2-vz`), `case-a` nonzero start (`ex412`), wrapping reject (`wrap0`), `l7`/`l9`, and 0 fallbacks on x64/AArch64/Wasm32.
+(def xa-air-opt-lvf-w4d-ok-p () -> bool
+  (let* ((src (cat
+                "(def inv4 ((i i64) (n i64) (a &f32-vec) (b4 &f32-vec) (off i64) (m i64)) -> i64 (if (fx>= i n) m (let* ((v (f32-vec-ref a i)) (r (f32-fma (f32-vec-ref b4 off) v (f32-vec-ref b4 (fx+ off 1))))) (inv4 (fx+ i 1) n a b4 off (if (f64> r (f32-vec-ref b4 (fx+ off 2))) (fxor m (fxshl 1 i)) m)))))\n"
+                "(def- ex8 ((i i64) (base i64) (a &f32-vec) (k0 f64) (k1 f64) (m i64)) -> i64 (if (fx>= i 8) m (let ((r (f32-fma (f32-vec-ref a (fx+ base i)) k0 k1))) (ex8 (fx+ i 1) base a k0 k1 (if (f64> r 0.0) (fxor m (fxshl 1 i)) m)))))\n"
+                "(def walk ((s i64) (n i64) (a &f32-vec) (k0 f64) (k1 f64) (acc i64)) -> i64 (if (fx>= s n) acc (walk (fx+ s 1) n a k0 k1 (fx+ acc (ex8 0 (fx* s 8) a k0 k1 0)))))\n"
+                "(def- ex412-lp ((i i64) (a &f32-vec) (k f64) (m i64)) -> i64 (if (fx>= i 12) m (ex412-lp (fx+ i 1) a k (if (f64> (f32-vec-ref a i) k) (fxor m (fxshl 1 (fx- i 4))) m))))\n"
+                "(def ex412 ((a &f32-vec) (k f64)) -> i64 (ex412-lp 4 a k 0))\n"
+                "(def- w0-lp ((i i64) (a &f32-vec) (m i64)) -> i64 (if (fx>= i -1152921504606846976) m (w0-lp (fx+ i 1) a (if (f64> (f32-vec-ref a i) 0.0) (fxor m 1) m))))\n"
+                "(def wrap0 ((a &f32-vec)) -> i64 (w0-lp 1152921504606846968 a 77))\n"
+                "(def- l7 ((i i64) (a &f32-vec) (k f64) (m i64)) -> i64 (if (fx>= i 7) m (l7 (fx+ i 1) a k (if (f64> (f32-vec-ref a i) k) (fxor m (fxshl 1 i)) m))))\n"
+                "(def- l9 ((i i64) (a &f32-vec) (k f64) (m i64)) -> i64 (if (fx>= i 9) m (l9 (fx+ i 1) a k (if (f64> (f32-vec-ref a i) k) (fxor m (fxshl 1 i)) m))))\n"
+                "(def main ((n i64) (off i64)) -> i64 (let ((a (f32-vec-make 128 1.0)) (b4 (f32-vec-make 32 0.5))) (fx+ (fx+ (inv4 0 n a b4 off 0) (walk 0 n a 1.0 0.5 0)) (fx+ (fx+ (ex412 a 0.5) (wrap0 a)) (fx+ (l7 0 a 0.5 0) (l9 0 a 0.5 0))))))\n"))
+         (cmod (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp src) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod "main" (list "module" t nil))))
+    (if (xa-air-err-p lr) nil
+      (let* ((lm (xa-air-opt-verify-hmod nil (cdr lr))) (wmc (xa-air-opt-lvf-w4c-wmc)) (xtgt (xa-air-ra-target-x64))
+             (fi (xa-air-opt-licm-st-find-fn lm "inv4")) (fw0 (xa-air-opt-licm-st-find-fn lm "__air_lam_walk_f64"))
+             (fw (if (null fw0) (xa-air-opt-licm-st-find-fn lm "walk") fw0))
+             (f4 (xa-air-opt-licm-st-find-fn lm "ex412")) (f4l (xa-air-opt-licm-st-find-fn lm "ex412-lp"))
+             (f4u (if (and (not (null f4)) (fx>= (string-find (xa-air-print-mod (xa-air-mk-mod "t" nil (list f4) nil)) "lv-avx2-sl" 0) 0)) f4 f4l))
+             (fw0r (xa-air-opt-licm-st-find-fn lm "wrap0")) (f7 (xa-air-opt-licm-st-find-fn lm "l7")) (f9 (xa-air-opt-licm-st-find-fn lm "l9"))
+             (ti (if fi (xa-air-print-mod (xa-air-mk-mod "t" nil (list fi) nil)) "")) (tw (if fw (xa-air-print-mod (xa-air-mk-mod "t" nil (list fw) nil)) ""))
+             (t4 (if f4u (xa-air-print-mod (xa-air-mk-mod "t" nil (list f4u) nil)) "")) (tw0 (if fw0r (xa-air-print-mod (xa-air-mk-mod "t" nil (list fw0r) nil)) ""))
+             (t7 (if f7 (xa-air-print-mod (xa-air-mk-mod "t" nil (list f7) nil)) "")) (t9 (if f9 (xa-air-print-mod (xa-air-mk-mod "t" nil (list f9) nil)) "")))
+        (and fi fw f4u fw0r f7 f9 (null (cdr (xa-be-a64-neon-w256-fn-on fi t))) (null (cdr (xa-be-a64-neon-w256-fn-on fw t)))
+             (null (cdr (xa-be-a64-neon-w256-fn-on f4u t))) (null (cdr (xa-be-wasm-w256-fn-on fi wmc t)))
+             (null (cdr (xa-be-wasm-w256-fn-on fw wmc t))) (null (cdr (xa-be-wasm-w256-fn-on f4u wmc t)))
+             (null (nth 3 (xa-be-x64-ra-remat-ipra-on fi nil nil xtgt (map) (map) (map) t)))
+             (null (nth 3 (xa-be-x64-ra-remat-ipra-on fw nil nil xtgt (map) (map) (map) t)))
+             (null (nth 3 (xa-be-x64-ra-remat-ipra-on f4u nil nil xtgt (map) (map) (map) t)))
+             (fx>= (string-find ti "lv-avx2" 0) 0) (fx>= (string-find ti "lvf_ilq" 0) 0) (fx< (string-find ti "l.fcmp (sym oeq)" 0) 0)
+             (fx>= (string-find tw "lv-avx2-sl" 0) 0) (fx>= (string-find tw "v.zeroupper" 0) 0) (fx>= (string-find tw "lv-no-unroll" 0) 0)
+             (fx< (string-find tw "lv-avx2-vz" 0) 0) (fx< (string-find tw "(call (sym ex8)" 0) 0)
+             (fx>= (string-find t4 "lv-avx2-sl" 0) 0) (fx< (string-find t4 "lvf_vt" 0) 0) (fx< (string-find tw0 "lv-avx2-sl" 0) 0)
+             (fx< (string-find t7 "lv-avx2-sl" 0) 0) (fx>= (string-find t9 "lv-avx2" 0) 0) (fx< (string-find t9 "lv-avx2-sl" 0) 0) (xa-air-opt-lvf-w4d-uok-p))))))

@@ -1829,9 +1829,8 @@
 (def- xa-lean-push-shiftimm (op dst imm acc)
   (let ((p1 (xa-cat5 ".shiftImm " (xa-lean-nat op) " " (xa-lean-nat dst) " ")))
     (cons (cat p1 (xa-lean-int imm)) acc)))
-;; Translate one x86-64 IR instruction at virtual address `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
-;; (`setcc r8` / `movzx r32, r8` / `bswap r32` as one-register `.regReg`; `lea` with base+index*2^scale+disp32 as `.sibOp`;
-;; `vmovapd ymm, ymm` as a two-register `.vexOp`; `mov qword gs:[disp32], imm32` as a base-0 `.memImm32`).
+;; Translate one x86-64 IR instruction at `va` into Lean 4 `RawEncCheck` encoding-bounds obligations
+;; (`.regReg`, `.regMem`, `.memImm32`, `.sibOp`, `.vexOp`, `.vexImm`, `.aluImm32`, `.shiftImm`, or `.invalidOp`).
 (def xa-lean-inst-checks (ins va tbl acc)
   (let ((op (car ins)))
     (case op
@@ -1888,7 +1887,7 @@
       ((77 284)
         (let ((a1 (xa-lean-push-regreg op (nth 1 ins) (nth 2 ins) acc)))
           (xa-lean-push-aluimm op (nth 1 ins) (nth 3 ins) a1)))
-      ((108 109 110 113 123 124 125 129 130 131 161 162 212 213 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386 387 392)
+      ((108 109 110 113 123 124 125 129 130 131 161 162 175 176 212 213 289 290 296 297 298 299 301 302 303 304 310 311 312 313 315 316 317 318 321 322 324 325 329 330 331 332 333 334 335 336 346 347 348 349 350 351 352 353 358 359 366 367 368 369 370 374 375 376 377 378 384 385 386 387 392 406 407 408 409)
         (xa-lean-push-vex op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       ((112 155 157 262 305 337 338 345 354 355 356 357 360) (xa-lean-push-veximm op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
       ((164 214 293 295 300 308 314 323 328 341 343 361 371 372) (xa-lean-push-vex op (nth 1 ins) (nth 2 ins) (nth 2 ins) acc))
