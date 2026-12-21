@@ -33,13 +33,38 @@
   ;; Signed 32-bit integer constant expression.
   (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
 
-  ;; Guarded + denormal-flushed scalar f32 expression for §5.3 state stores.
+  ;; Guarded + denormal-flushed scalar f32 expression for Sec. 5.3 state stores.
   (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
 
-  ;; Fused/unfused multiply-add `a * b + c`.
+  ;; Broadcast scalar f64 constant into a `TF32x4` vector.
+  (def- kv4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+  ;; Guarded + denormal-flushed 4-wide `TF32x4` expression for Sec. 5.3 state stores.
+  (def- safe-v4 ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kv4 0.0))))
+
+  ;; Fused/unfused multiply-add `a * b + c` (scalar `TF32`).
   (def- fmac ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
     (if fused (ir/XFma (ir/TF32) a b c)
       (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
+
+  ;; Fused/unfused multiply-add `a * b + c` (4-wide `TF32x4`).
+  (def- fmac4 ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused (ir/XFma (ir/TF32x4) a b c)
+      (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XFBin (ir/FMul) (ir/TF32x4) a b) c)))
+
+  ;; Deterministic horizontal sum of all 4 lanes of `TF32x4` local `vn`.
+  (def- hsum4 ((vn str)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
+      (ir/XFBin (ir/FAdd) f32
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar vn)) (ir/XExtract v4 1 (ir/XVar vn)))
+                (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 2 (ir/XVar vn)) (ir/XExtract v4 3 (ir/XVar vn))))))
+
+  ;; Horizontal maximum across all 4 lanes of `TF32x4` local `vn`.
+  (def- hmax4 ((vn str)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)))
+      (ir/XFBin (ir/FPmax) f32
+                (ir/XFBin (ir/FPmax) f32 (ir/XExtract v4 0 (ir/XVar vn)) (ir/XExtract v4 1 (ir/XVar vn)))
+                (ir/XFBin (ir/FPmax) f32 (ir/XExtract v4 2 (ir/XVar vn)) (ir/XExtract v4 3 (ir/XVar vn))))))
 
   ;; Clamp f32 expression to `[lo, hi]` with NaN fallback `fb`.
   (def- clamp-f ((x ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
@@ -179,13 +204,13 @@
       ;;           [8]=sc_consist(3), [9]=sc_last_type(1=nonstat), [10]=rd_idx(0)`
       (ir/make-region "agc_i" (ir/EI32) 12 16 (ir/KState) owner)
       (ir/make-region "agc_ds_old" (ir/EF32) 48 16 (ir/KState) owner)
-      (ir/make-region "agc_nspec" (ir/EF32) 65 16 (ir/KState) owner)
-      ;; Working buffers
-      (ir/make-region "agc_ds80" (ir/EF32) 80 16 (ir/KState) owner)
-      (ir/make-region "agc_ext128" (ir/EF32) 128 16 (ir/KState) owner)
+      (ir/make-region "agc_nspec" (ir/EF32) 68 16 (ir/KState) owner)
+      ;; Working buffers (`agc_ds80`, `agc_ext128`, `agc_pspec` are intra-block `KScratch` -> zero redundant `safe` guards)
+      (ir/make-region "agc_ds80" (ir/EF32) 80 16 (ir/KScratch) owner)
+      (ir/make-region "agc_ext128" (ir/EF32) 128 16 (ir/KScratch) owner)
       (ir/make-region "agc_re" (ir/EF32) 128 16 (ir/KScratch) owner)
       (ir/make-region "agc_im" (ir/EF32) 128 16 (ir/KScratch) owner)
-      (ir/make-region "agc_pspec" (ir/EF32) 65 16 (ir/KState) owner)
+      (ir/make-region "agc_pspec" (ir/EF32) 68 16 (ir/KScratch) owner)
       (ir/make-region "agc_env20" (ir/EF32) 20 16 (ir/KState) owner)
       (ir/make-region "agc_sf21" (ir/EF32) 21 16 (ir/KState) owner))))
 
@@ -196,49 +221,59 @@
         (vf-list (list -8.0 0.0 0.0 20.0 -90.0 8.0 2.51188643150958 1.0 0.0 1.0
                        0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) nil))
       (sc/make-resetinit "agc_i" (vi-list (list 1200 0 0 0 1 1 0 2 3 1 0 0) nil))
-      (sc/make-resetinit "agc_nspec" (vf-rep 65 100.0 nil))))
+      (sc/make-resetinit "agc_nspec" (vf-rep 68 100.0 nil))))
 
   ;; ---- 1. NoiseLevelEstimator (`DownSampler` + `SignalClassifier` + `NoiseSpectrumEstimator`) ----
 
-  ;; Emit exact `DownSampler::DownSample` (`fr-rn[0..blk-1]` -> `agc_ds80[0..79]`).
+  ;; Emit one biquad step for `DownSampler::DownSample` updating `bb0/bb1/ba0/ba1` and binding `xv`/`yv`.
+  (def- emit-ds-bq-step ((fused bool) (cs (list f64)) (fr-rn str) (ix ir/IExpr) (xv str) (yv str)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list
+        (ir/SLet xv f32 (ir/XLoad f32 fr-rn ix))
+        (ir/SLet yv f32
+                 (ir/XFBin (ir/FSub) f32
+                           (ir/XFBin (ir/FSub) f32
+                                     (fmac fused (kf32 (nth 0 cs)) (ir/XVar xv)
+                                           (fmac fused (kf32 (nth 1 cs)) (ir/XVar "bb0")
+                                                 (ir/XFBin (ir/FMul) f32 (kf32 (nth 2 cs)) (ir/XVar "bb1"))))
+                                     (ir/XFBin (ir/FMul) f32 (kf32 (nth 3 cs)) (ir/XVar "ba0")))
+                           (ir/XFBin (ir/FMul) f32 (kf32 (nth 4 cs)) (ir/XVar "ba1"))))
+        (ir/SSet "bb1" (ir/XVar "bb0")) (ir/SSet "bb0" (ir/XVar xv))
+        (ir/SSet "ba1" (ir/XVar "ba0")) (ir/SSet "ba0" (ir/XVar yv)))))
+
+  ;; Emit WebRTC `DownSampler::DownSample` (`fr-rn[0..blk-1]` -> `agc_ds80[0..79]`), branchless (`r = 0` hoisted).
   (def- emit-downsample-8k ((fused bool) (sr i64) (blk i64) (fr-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
            (fac (fx/ sr 8000))
            (cs (case sr
                  (16000 (list 0.1455 0.2911 0.1455 -0.6698 0.2520))
                  (32000 (list 0.0462 0.0924 0.0462 -1.3066 0.4915))
-                 (else (list 0.0226 0.0452 0.0226 -1.5320 0.6224)))))
+                 (else (list 0.0226 0.0452 0.0226 -1.5320 0.6224))))
+           (j0 (ir/IMulc fac (ir/IVar "j"))))
       (if (fx= sr 8000)
-        (list (ir/SFor "i" 80 (list (ir/SStore f32 "agc_ds80" (ir/IVar "i") (safe-f (ir/XLoad f32 fr-rn (ir/IVar "i")))))))
+        (list (ir/SFor "q" 20
+                (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                  (list (ir/SStore (ir/TF32x4) "agc_ds80" q4 (ir/XLoad (ir/TF32x4) fr-rn q4))))))
         (list
           (ir/SLet "bb0" f32 (ir/XLoad f32 "agc_f" (ir/IConst 14)))
           (ir/SLet "bb1" f32 (ir/XLoad f32 "agc_f" (ir/IConst 15)))
           (ir/SLet "ba0" f32 (ir/XLoad f32 "agc_f" (ir/IConst 16)))
           (ir/SLet "ba1" f32 (ir/XLoad f32 "agc_f" (ir/IConst 17)))
           (ir/SFor "j" 80
-            (list
-              (ir/SFor "r" fac
-                (let ((ix (ir/IAdd (ir/IMulc fac (ir/IVar "j")) (ir/IVar "r"))))
-                  (list
-                    (ir/SLet "x" f32 (ir/XLoad f32 fr-rn ix))
-                    (ir/SLet "y" f32
-                             (ir/XFBin (ir/FSub) f32
-                                       (ir/XFBin (ir/FSub) f32
-                                                 (fmac fused (kf32 (nth 0 cs)) (ir/XVar "x")
-                                                       (fmac fused (kf32 (nth 1 cs)) (ir/XVar "bb0")
-                                                             (ir/XFBin (ir/FMul) f32 (kf32 (nth 2 cs)) (ir/XVar "bb1"))))
-                                                 (ir/XFBin (ir/FMul) f32 (kf32 (nth 3 cs)) (ir/XVar "ba0")))
-                                       (ir/XFBin (ir/FMul) f32 (kf32 (nth 4 cs)) (ir/XVar "ba1"))))
-                    (ir/SSet "bb1" (ir/XVar "bb0")) (ir/SSet "bb0" (ir/XVar "x"))
-                    (ir/SSet "ba1" (ir/XVar "ba0")) (ir/SSet "ba0" (ir/XVar "y"))
-                    (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "r")) (ki32 0))
-                      (list (ir/SStore f32 "agc_ds80" (ir/IVar "j") (safe-f (ir/XVar "y")))) nil))))))
+            (append
+              (emit-ds-bq-step fused cs fr-rn j0 "x0" "y0")
+              (cons
+                (ir/SStore f32 "agc_ds80" (ir/IVar "j") (ir/XVar "y0"))
+                (if (fx= fac 2)
+                  (emit-ds-bq-step fused cs fr-rn (ir/IAdd j0 (ir/IConst 1)) "x1" "y1")
+                  (list (ir/SFor "r" (fx- fac 1)
+                          (emit-ds-bq-step fused cs fr-rn (ir/IAdd j0 (ir/IAdd (ir/IVar "r") (ir/IConst 1))) "x1" "y1")))))))
           (ir/SStore f32 "agc_f" (ir/IConst 14) (safe-f (ir/XVar "bb0")))
           (ir/SStore f32 "agc_f" (ir/IConst 15) (safe-f (ir/XVar "bb1")))
           (ir/SStore f32 "agc_f" (ir/IConst 16) (safe-f (ir/XVar "ba0")))
           (ir/SStore f32 "agc_f" (ir/IConst 17) (safe-f (ir/XVar "ba1")))))))
 
-  ;; Emit exact `NoiseLevelEstimator::Analyze(fr-rn)` binding `"noise_dbfs"`.
+  ;; Emit WebRTC `NoiseLevelEstimator::Analyze(fr-rn)` (4-wide SIMD power/noise spectrum) binding `"noise_dbfs"`.
   (def- emit-noise-level-est ((fused bool) (sr i64) (blk i64) (fr-rn str)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (min-ne (f64* (f64 blk) 4.0))
@@ -255,57 +290,85 @@
                 (append (emit-downsample-8k fused sr blk fr-rn)
                   (append
                     (list
-                      ;; FrameExtender(80, 128) + RemoveDcLevel
-                      (ir/SFor "i" 48 (list (ir/SStore f32 "agc_ext128" (ir/IVar "i") (safe-f (ir/XLoad f32 "agc_ds_old" (ir/IVar "i"))))))
-                      (ir/SFor "i" 80 (list (ir/SStore f32 "agc_ext128" (ir/IAdd (ir/IConst 48) (ir/IVar "i")) (safe-f (ir/XLoad f32 "agc_ds80" (ir/IVar "i"))))))
-                      (ir/SFor "i" 48 (list (ir/SStore f32 "agc_ds_old" (ir/IVar "i") (safe-f (ir/XLoad f32 "agc_ext128" (ir/IAdd (ir/IConst 80) (ir/IVar "i")))))))
-                      (ir/SLet "dcm" f32 (kf32 0.0))
-                      (ir/SFor "i" 128 (list (ir/SSet "dcm" (ir/XFBin (ir/FAdd) f32 (ir/XVar "dcm") (ir/XLoad f32 "agc_ext128" (ir/IVar "i"))))))
-                      (ir/SSet "dcm" (ir/XFBin (ir/FMul) f32 (ir/XVar "dcm") (kf32 (f64/ 1.0 128.0))))
-                      (ir/SFor "i" 128 (list (ir/SStore f32 "agc_ext128" (ir/IVar "i")
-                                                        (safe-f (ir/XFBin (ir/FSub) f32 (ir/XLoad f32 "agc_ext128" (ir/IVar "i")) (ir/XVar "dcm")))))))
-                    (append (nfft/emit-fft-perm-load-bufs 128 "agc128_perm" "agc_ext128" "" "agc_re" "agc_im")
-                      (append (nfft/emit-fft-stages 128 nil fused "agc_re" "agc_im" "agc128_tw")
+                      ;; 4-wide SIMD FrameExtender(80, 128) + RemoveDcLevel (`agc_ext128` is `KScratch`)
+                      (ir/SFor "q" 32
+                        (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                          (list (ir/SStore (ir/TF32x4) "agc_ext128" q4 (kv4 0.0)))))
+                      (ir/SFor "q" 12
+                        (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                          (list (ir/SStore (ir/TF32x4) "agc_ext128" q4 (ir/XLoad (ir/TF32x4) "agc_ds_old" q4)))))
+                      (ir/SFor "q" 20
+                        (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                          (list (ir/SStore (ir/TF32x4) "agc_ext128" (ir/IAdd (ir/IConst 48) q4)
+                                           (ir/XLoad (ir/TF32x4) "agc_ds80" q4)))))
+                      (ir/SFor "q" 12
+                        (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                          (list (ir/SStore (ir/TF32x4) "agc_ds_old" q4
+                                           (safe-v4 (ir/XLoad (ir/TF32x4) "agc_ext128" (ir/IAdd (ir/IConst 80) q4)))))))
+                      (ir/SLet "dcm_v" (ir/TF32x4) (kv4 0.0))
+                      (ir/SFor "q" 32
+                        (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                          (list (ir/SSet "dcm_v" (ir/XFBin (ir/FAdd) (ir/TF32x4) (ir/XVar "dcm_v")
+                                                           (ir/XLoad (ir/TF32x4) "agc_ext128" q4))))))
+                      (ir/SLet "dcm_s" (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XFBin (ir/FMul) f32 (hsum4 "dcm_v") (kf32 (f64/ 1.0 128.0)))))
+                      (ir/SFor "q" 32
+                        (let ((q4 (ir/IMulc 4 (ir/IVar "q"))))
+                          (list (ir/SStore (ir/TF32x4) "agc_ext128" q4
+                                           (ir/XFBin (ir/FSub) (ir/TF32x4)
+                                                     (ir/XLoad (ir/TF32x4) "agc_ext128" q4) (ir/XVar "dcm_s")))))))
+                    (append (nfft/emit-fft-perm-r2-real 128 nil "agc128_perm" "agc_ext128" "agc_re" "agc_im")
+                      (append (nfft/emit-fft-simd-stages 128 nil fused "agc_re" "agc_im" "agc128_tw")
                         (list
-                          (ir/SStore f32 "agc_pspec" (ir/IConst 0)
-                                     (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "agc_re" (ir/IConst 0)) (ir/XLoad f32 "agc_re" (ir/IConst 0)))))
-                          (ir/SStore f32 "agc_pspec" (ir/IConst 64)
-                                     (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "agc_re" (ir/IConst 64)) (ir/XLoad f32 "agc_re" (ir/IConst 64)))))
-                          (ir/SFor "k0" 63
-                            (let ((k (ir/IAdd (ir/IVar "k0") (ir/IConst 1))))
+                          (ir/SFor "q" 17
+                            (let ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
                               (list
-                                (ir/SLet "rr" f32 (ir/XLoad f32 "agc_re" k))
-                                (ir/SLet "mm" f32 (ir/XLoad f32 "agc_im" k))
-                                (ir/SStore f32 "agc_pspec" k
-                                           (safe-f (fmac fused (ir/XVar "rr") (ir/XVar "rr")
-                                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "mm") (ir/XVar "mm"))))))))
-                          ;; ClassifySignal (bands 1..39)
-                          (ir/SLet "nst" i32 (ki32 0))
-                          (ir/SFor "k0" 39
-                            (let ((k (ir/IAdd (ir/IVar "k0") (ir/IConst 1))))
+                                (ir/SLet "rr" v4 (ir/XLoad v4 "agc_re" q4))
+                                (ir/SLet "mm" v4 (ir/XLoad v4 "agc_im" q4))
+                                (ir/SStore v4 "agc_pspec" q4
+                                           (safe-v4 (fmac4 fused (ir/XVar "rr") (ir/XVar "rr")
+                                                           (ir/XFBin (ir/FMul) v4 (ir/XVar "mm") (ir/XVar "mm"))))))))
+                          ;; ClassifySignal (bands 1..39: 9 x 4-wide SIMD + 3 scalar tail)
+                          (ir/SLet "nst_v" (ir/TF32x4) (kv4 0.0))
+                          (ir/SFor "q" 9
+                            (let ((v4 (ir/TF32x4)) (k1 (ir/IAdd (ir/IConst 1) (ir/IMulc 4 (ir/IVar "q")))))
+                              (list
+                                (ir/SLet "sp" v4 (ir/XLoad v4 "agc_pspec" k1))
+                                (ir/SLet "np" v4 (ir/XLoad v4 "agc_nspec" k1))
+                                (ir/SLet "c1" v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "sp") (ir/XFBin (ir/FMul) v4 (kv4 3.0) (ir/XVar "np")))
+                                                             (kv4 1.0) (kv4 0.0)))
+                                (ir/SLet "c2" v4 (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "np") (ir/XFBin (ir/FMul) v4 (kv4 3.0) (ir/XVar "sp")))
+                                                             (ir/XVar "c1") (kv4 0.0)))
+                                (ir/SSet "nst_v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "nst_v") (ir/XVar "c2"))))))
+                          (ir/SLet "nst_f" f32 (hsum4 "nst_v"))
+                          (ir/SFor "k0" 3
+                            (let ((k (ir/IAdd (ir/IConst 37) (ir/IVar "k0"))))
                               (list
                                 (ir/SLet "sp" f32 (ir/XLoad f32 "agc_pspec" k))
                                 (ir/SLet "np" f32 (ir/XLoad f32 "agc_nspec" k))
                                 (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar "sp") (ir/XFBin (ir/FMul) f32 (kf32 3.0) (ir/XVar "np")))
                                   (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar "np") (ir/XFBin (ir/FMul) f32 (kf32 3.0) (ir/XVar "sp")))
-                                          (list (ir/SSet "nst" (ir/XIBin (ir/IAddW) i32 (ir/XVar "nst") (ki32 1)))) nil))
+                                          (list (ir/SSet "nst_f" (ir/XFBin (ir/FAdd) f32 (ir/XVar "nst_f") (kf32 1.0)))) nil))
                                   nil))))
-                          (ir/SLet "styp" i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 15) (ir/XVar "nst")) (ki32 0) (ki32 1)))
-                          ;; NoiseSpectrumEstimator::Update
+                          (ir/SLet "styp" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (kf32 15.0) (ir/XVar "nst_f")) (ki32 0) (ki32 1)))
+                          ;; NoiseSpectrumEstimator::Update (4-wide SIMD over 17 quads = 68 slots)
                           (ir/SLet "ilft" i32 (ir/XLoad i32 "agc_i" (ir/IConst 7)))
-                          (ir/SFor "k" 65
+                          (ir/SIf (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "ilft"))
                             (list
-                              (ir/SLet "sp" f32 (ir/XLoad f32 "agc_pspec" (ir/IVar "k")))
-                              (ir/SLet "np" f32 (ir/XLoad f32 "agc_nspec" (ir/IVar "k")))
-                              (ir/SLet "np1" f32
-                                       (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "ilft"))
-                                                   (ir/XVar "sp")
-                                                   (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "np") (ir/XVar "sp"))
-                                                               (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FMul) f32 (kf32 1.01) (ir/XVar "np"))
-                                                                         (fmac fused (kf32 0.05) (ir/XFBin (ir/FSub) f32 (ir/XVar "sp") (ir/XVar "np")) (ir/XVar "np")))
-                                                               (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FMul) f32 (kf32 0.99) (ir/XVar "np"))
-                                                                         (fmac fused (kf32 0.05) (ir/XFBin (ir/FSub) f32 (ir/XVar "sp") (ir/XVar "np")) (ir/XVar "np"))))))
-                              (ir/SStore f32 "agc_nspec" (ir/IVar "k") (safe-f (ir/XFBin (ir/FPmax) f32 (ir/XVar "np1") (kf32 100.0))))))
+                              (ir/SFor "q" 17
+                                (let ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
+                                  (list (ir/SStore v4 "agc_nspec" q4 (safe-v4 (ir/XFBin (ir/FPmax) v4 (ir/XLoad v4 "agc_pspec" q4) (kv4 100.0))))))))
+                            (list
+                              (ir/SFor "q" 17
+                                (let ((v4 (ir/TF32x4)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
+                                  (list
+                                    (ir/SLet "sp" v4 (ir/XLoad v4 "agc_pspec" q4))
+                                    (ir/SLet "np" v4 (ir/XLoad v4 "agc_nspec" q4))
+                                    (ir/SLet "sm" v4 (fmac4 fused (kv4 0.05) (ir/XFBin (ir/FSub) v4 (ir/XVar "sp") (ir/XVar "np")) (ir/XVar "np")))
+                                    (ir/SLet "np1" v4
+                                             (ir/XSelect v4 (ir/XFCmp (ir/FLt) v4 (ir/XVar "np") (ir/XVar "sp"))
+                                                         (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FMul) v4 (kv4 1.01) (ir/XVar "np")) (ir/XVar "sm"))
+                                                         (ir/XFBin (ir/FPmax) v4 (ir/XFBin (ir/FMul) v4 (kv4 0.99) (ir/XVar "np")) (ir/XVar "sm"))))
+                                    (ir/SStore v4 "agc_nspec" q4 (safe-v4 (ir/XFBin (ir/FPmax) v4 (ir/XVar "np1") (kv4 100.0)))))))))
                           (ir/SStore i32 "agc_i" (ir/IConst 7)
                                      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "ilft"))
                                                  (ir/XIBin (ir/ISubW) i32 (ir/XVar "ilft") (ki32 1)) (ki32 0)))
@@ -350,21 +413,14 @@
 
   ;; ---- 3. Limiter (`FixedDigitalLevelEstimator` + 32-pt `InterpolatedGainCurve`) ----
 
-  ;; Emit exact WebRTC AGC2 `Limiter::Process(fr-rn)` (`20` subframes per 10 ms frame).
+  ;; Emit WebRTC AGC2 `Limiter::Process(fr-rn)` (`20` subframes per 10 ms frame; reuses `agc_env20` fused into AdaptiveGain).
   (def- emit-agc2-limiter ((fused bool) (blk i64) (fr-rn str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (sfs (fx/ blk 20))
+           (sfs4 (fxshr sfs 2))
            (inv-sfs (f64/ 1.0 (f64 sfs))))
       (list
-        ;; Step 1: max abs per subframe (20 subframes)
-        (ir/SFor "sf" 20
-          (list
-            (ir/SLet "mx" f32 (kf32 0.0))
-            (ir/SFor "j" sfs
-              (let ((ix (ir/IAdd (ir/IMulc sfs (ir/IVar "sf")) (ir/IVar "j"))))
-                (list (ir/SSet "mx" (ir/XFBin (ir/FPmax) f32 (ir/XVar "mx") (ir/XFUn (ir/FAbs) f32 (ir/XLoad f32 fr-rn ix)))))))
-            (ir/SStore f32 "agc_env20" (ir/IVar "sf") (safe-f (ir/XVar "mx")))))
-        ;; Step 2: 1-subframe lookahead increase
+        ;; Step 2: 1-subframe lookahead increase (`agc_env20[0..19]` already populated during AdaptiveGain!)
         (ir/SFor "sf" 19
           (let ((nxt (ir/IAdd (ir/IVar "sf") (ir/IConst 1))))
             (list (ir/SStore f32 "agc_env20" (ir/IVar "sf")
@@ -387,7 +443,6 @@
                 (ir/SIf (ir/XFCmp (ir/FLe) f32 (kf32 36766.300710566735) (ir/XVar "fsl"))
                   (list (ir/SSet "g" (ir/XFBin (ir/FDiv) f32 (kf32 32768.0) (ir/XVar "fsl"))))
                   (list
-                    ;; Find largest index `idx` in 0..31 with `agc_igc_x[idx] < fsl` (matches `std::lower_bound - 1`)
                     (ir/SLet "idx" i32 (ki32 0))
                     (ir/SFor "k" 32
                       (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XLoad f32 "agc_igc_x" (ir/IVar "k")) (ir/XVar "fsl"))
@@ -399,52 +454,68 @@
             (ir/SStore f32 "agc_sf21" (ir/IAdd (ir/IVar "sf") (ir/IConst 1)) (safe-f (ir/XVar "g")))))
         (ir/SStore f32 "agc_f" (ir/IConst 8) (safe-f (ir/XVar "fsl")))
         (ir/SStore f32 "agc_f" (ir/IConst 9) (safe-f (ir/XLoad f32 "agc_sf21" (ir/IConst 20))))
-        ;; Step 4: interpolate per-sample scaling factors and clamp `[-32768, 32767]`
+        ;; Step 4: 4-wide SIMD per-sample scaling factors and clamp `[-32768, 32767]`
         (ir/SLet "atk0" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XLoad f32 "agc_sf21" (ir/IConst 1)) (ir/XLoad f32 "agc_sf21" (ir/IConst 0))))
+        (ir/SLet "r0123" v4 (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (kv4 0.0) (kf32 1.0)) (kf32 2.0)) (kf32 3.0)))
         (ir/SFor "sf" 20
           (list
             (ir/SLet "s0" f32 (ir/XLoad f32 "agc_sf21" (ir/IVar "sf")))
             (ir/SLet "s1" f32 (ir/XLoad f32 "agc_sf21" (ir/IAdd (ir/IVar "sf") (ir/IConst 1))))
-            (ir/SLet "is_a0" (ir/TMask) (ir/XSelect (ir/TMask) (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "sf")) (ki32 0)) (ir/XVar "atk0") (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
-            (ir/SLet "df" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "s1") (ir/XVar "s0")) (kf32 inv-sfs)))
-            (ir/SFor "j" sfs
-              (let ((ix (ir/IAdd (ir/IMulc sfs (ir/IVar "sf")) (ir/IVar "j"))))
-                (list
-                  ;; Matches upstream `limiter.cc:38` `std::pow(1.f - i / n, 8.f)` where `size_t i / n == 0` -> `s0` on attack.
-                  (ir/SLet "sc" f32 (ir/XSelect f32 (ir/XVar "is_a0") (ir/XVar "s0")
-                                                (fmac fused (ir/XVar "df") (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "j"))) (ir/XVar "s0"))))
-                  (ir/SStore f32 fr-rn ix
-                             (safe-f (clamp-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 fr-rn ix) (ir/XVar "sc"))
-                                              -32768.0 32767.0 0.0)))))))))))
+            ;; 0-ULP exact unity-gain / non-clipping fast path: `fr-rn` is already `safe-v4` from AdaptiveGain, and
+            ;; `agc_env20[sf] >= max(|fr-rn[sf]|)` after Step 2 lookahead, so `s0 == 1 && s1 == 1 && env <= 32767` is a no-op.
+            (ir/SLet "u_skip" (ir/TMask)
+                     (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "s0") (kf32 1.0))
+                                 (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "s1") (kf32 1.0))
+                                             (ir/XFCmp (ir/FLe) f32 (ir/XLoad f32 "agc_env20" (ir/IVar "sf")) (kf32 32767.0))
+                                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
+                                 (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+            (ir/SIf (ir/XVar "u_skip") nil
+              (list
+                (ir/SLet "is_a0" (ir/TMask) (ir/XSelect (ir/TMask) (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "sf")) (ki32 0)) (ir/XVar "atk0") (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+                (ir/SLet "df" f32 (ir/XSelect f32 (ir/XVar "is_a0") (kf32 0.0)
+                                              (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "s1") (ir/XVar "s0")) (kf32 inv-sfs))))
+                (ir/SLet "dfv" v4 (ir/XSplat v4 (ir/XVar "df")))
+                (ir/SLet "s0v" v4 (ir/XSplat v4 (ir/XVar "s0")))
+                (ir/SLet "j4v" v4 (ir/XVar "r0123"))
+                (ir/SFor "jq" sfs4
+                  (let ((ix4 (ir/IAdd (ir/IMulc sfs (ir/IVar "sf")) (ir/IMulc 4 (ir/IVar "jq")))))
+                    (list
+                      (ir/SLet "scv" v4 (fmac4 fused (ir/XVar "dfv") (ir/XVar "j4v") (ir/XVar "s0v")))
+                      (ir/SLet "yv" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 fr-rn ix4) (ir/XVar "scv")))
+                      (ir/SStore v4 fr-rn ix4
+                                 (safe-v4 (ir/XFBin (ir/FPmin) v4 (ir/XFBin (ir/FPmax) v4 (ir/XGuard v4 (ir/XVar "yv") (kv4 0.0)) (kv4 -32768.0)) (kv4 32767.0))))
+                      (ir/SSet "j4v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "j4v") (kv4 4.0)))))))))))))
 
   ;; Emit complete AGC2 frame processing on FloatS16 `fr-rn[0..blk-1]` given `prob-e` in `[0, 1]`.
   ;; Runs NoiseLevelEstimator -> AdaptiveModeLevelEstimator + SaturationProtector + GainApplier -> Limiter.
   (def emit-agc2-frame ((fused bool) (sr i64) (blk i64) (fr-rn str) (prob-e ir/Expr)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (blk4 (fxshr blk 2)) (q4 (ir/IMulc 4 (ir/IVar "q"))))
       (append
-        ;; One-time frame-0 unpack of `agc128_{perm,tw}` + precomputed frame energy.
+        ;; One-time frame-0 unpack of `agc128_{perm,tw}` + fused 4-wide SIMD frame energy & peak.
         (list
           (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "agc_i" (ir/IConst 11)) (ki32 0))
             (append (nfft/emit-unpack-fft-qcos "agc128" 128)
                     (list (ir/SStore i32 "agc_i" (ir/IConst 11) (ki32 1))))
             nil)
-          (ir/SLet "fr_en" f32 (kf32 0.0))
-          (ir/SFor "i" blk
-            (list (ir/SLet "x" f32 (ir/XLoad f32 fr-rn (ir/IVar "i")))
-                  (ir/SSet "fr_en" (fmac fused (ir/XVar "x") (ir/XVar "x") (ir/XVar "fr_en"))))))
+          (ir/SLet "fren_v" v4 (kv4 0.0))
+          (ir/SLet "frpk_v" v4 (kv4 0.0))
+          (ir/SFor "q" blk4
+            (list
+              (ir/SLet "x" v4 (ir/XLoad v4 fr-rn q4))
+              (ir/SSet "fren_v" (fmac4 fused (ir/XVar "x") (ir/XVar "x") (ir/XVar "fren_v")))
+              (ir/SSet "frpk_v" (ir/XFBin (ir/FPmax) v4 (ir/XVar "frpk_v") (ir/XFUn (ir/FAbs) v4 (ir/XVar "x"))))))
+          (ir/SLet "fr_en" f32 (hsum4 "fren_v"))
+          (ir/SLet "fr_pk" f32 (hmax4 "frpk_v")))
         (append (emit-noise-level-est fused sr blk fr-rn)
           (append (emit-adaptive-gain-body fused blk fr-rn prob-e)
                   (emit-agc2-limiter fused blk fr-rn))))))
 
-  ;; Inner helper of `emit-adaptive-gain` reusing precomputed `"fr_en"`.
+  ;; Inner helper of `emit-adaptive-gain` reusing precomputed `"fr_en"` and `"fr_pk"`.
   (def- emit-adaptive-gain-body ((fused bool) (blk i64) (fr-rn str) (prob-e ir/Expr)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (inv-blk (f64/ 1.0 (f64 blk))))
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (blk4 (fxshr blk 2)) (q4 (ir/IMulc 4 (ir/IVar "q"))) (inv-blk (f64/ 1.0 (f64 blk))))
       (append
         (list
           (ir/SLet "prob" f32 (clamp-f prob-e 0.0 1.0 0.0))
-          (ir/SLet "fr_pk" f32 (kf32 0.0))
-          (ir/SFor "i" blk
-            (list (ir/SSet "fr_pk" (ir/XFBin (ir/FPmax) f32 (ir/XVar "fr_pk") (ir/XFUn (ir/FAbs) f32 (ir/XLoad f32 fr-rn (ir/IVar "i")))))))
           (ir/SLet "rms_dbfs" f32 (kf32 0.0)) (ir/SLet "peak_dbfs" f32 (kf32 0.0))
           (ir/SFor "dbi" 2
             (append
@@ -551,11 +622,22 @@
                             (list (ir/SSet "ng_lin" (ir/XVar "ng_r")))))
                   (ir/SStore f32 "agc_f" (ir/IConst 6) (safe-f (ir/XVar "ng_lin")))
                   (ir/SLet "inc" f32 (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "ng_lin") (ir/XVar "lg_lin")) (kf32 inv-blk)))
-                  (ir/SLet "cg" f32 (ir/XVar "lg_lin"))
-                  (ir/SFor "i" blk
-                    (list
-                      (ir/SStore f32 fr-rn (ir/IVar "i") (safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 fr-rn (ir/IVar "i")) (ir/XVar "cg"))))
-                      (ir/SSet "cg" (ir/XFBin (ir/FAdd) f32 (ir/XVar "cg") (ir/XVar "inc")))))))))))
+                  (ir/SLet "ar0" v4 (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (kv4 0.0) (kf32 1.0)) (kf32 2.0)) (kf32 3.0)))
+                  (ir/SLet "cg_v" v4 (fmac4 fused (ir/XSplat v4 (ir/XVar "inc")) (ir/XVar "ar0") (ir/XSplat v4 (ir/XVar "lg_lin"))))
+                  (ir/SLet "inc4" v4 (ir/XSplat v4 (ir/XFBin (ir/FMul) f32 (ir/XVar "inc") (kf32 4.0))))
+                  ;; Fused AdaptiveGain apply + Limiter Step 1 subframe peak `agc_env20[0..19]` (eliminates second pass over `fr-rn`)!
+                  (let ((sfs (fx/ blk 20)) (sfs4 (fxshr (fx/ blk 20) 2)))
+                    (ir/SFor "sf" 20
+                      (list
+                        (ir/SLet "mxv" v4 (kv4 0.0))
+                        (ir/SFor "jq" sfs4
+                          (let ((ix4 (ir/IAdd (ir/IMulc sfs (ir/IVar "sf")) (ir/IMulc 4 (ir/IVar "jq")))))
+                            (list
+                              (ir/SLet "yg" v4 (safe-v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 fr-rn ix4) (ir/XVar "cg_v"))))
+                              (ir/SStore v4 fr-rn ix4 (ir/XVar "yg"))
+                              (ir/SSet "mxv" (ir/XFBin (ir/FPmax) v4 (ir/XVar "mxv") (ir/XFUn (ir/FAbs) v4 (ir/XVar "yg"))))
+                              (ir/SSet "cg_v" (ir/XFBin (ir/FAdd) v4 (ir/XVar "cg_v") (ir/XVar "inc4"))))))
+                        (ir/SStore f32 "agc_env20" (ir/IVar "sf") (safe-f (hmax4 "mxv"))))))))))))
 
   ;; Build certified standalone AGC2 component Program (`sr` in `{16000, 32000, 48000}`, 10 ms `SKBlock`,
   ;; `in 0` = audio, `in 1` = speech probability in `[0, 1]` -> `out 0` = gained & limited audio).

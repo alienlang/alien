@@ -1324,6 +1324,118 @@
               (step-check-hdr (car pr))
               (step-check-regions p wml (car pr)))))))
 
+;; Ring-drain unguarded NaN regression (`adsp_rd_nan_u`): `SKBlock 4` writes non-canonical qNaN `0x7fc01234`
+;; into unguarded `KState` `rd_buf[0]`, and `SKFrame` drains `rd_buf[ri]` to `out 0`; Wasm must emit `0x7fc00000`.
+(def- rd-nan-u-program () -> sc/Program
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (regs (list (ir/make-region "rd_buf" (ir/EF32) 4 16 (ir/KState) "rd")
+                     (ir/make-region "rd_cur" (ir/EI32) 1 16 (ir/KState) "rd")))
+         (blk-body
+           (list
+             (ir/SFor "i" 4
+               (list (ir/SStore f32 "rd_buf" (ir/IVar "i")
+                                (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "i")) (ir/XInt i32 0))
+                                            (ir/XF32 2143294004) (ir/XBlockIn 0 (ir/IVar "i"))))))
+             (ir/SStore i32 "rd_cur" (ir/IConst 0) (ir/XInt i32 0))))
+         (fr-body
+           (list
+             (ir/SLet "ri" i32 (ir/XLoad i32 "rd_cur" (ir/IConst 0)))
+             (ir/SOut 0 (ir/XLoad f32 "rd_buf" (ir/IClamp 0 3 (ir/IVar "ri"))))
+             (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+             (ir/SStore i32 "rd_cur" (ir/IConst 0)
+                        (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 4))
+                                    (ir/XVar "rn") (ir/XInt i32 0)))))
+         (k (ir/make-kernel "adsp_rd_nan_u" 4 1 1 (list 48000) 4 4 4 nil 65536 regs
+              (list (ir/make-step "rd" (ir/SKBlock 4) 1 0 blk-body)
+                    (ir/make-step "rd" (ir/SKFrame) 0 1 fr-body)))))
+    (sc/program-build k 4 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil nil nil)))
+
+;; Scenario for `adsp_rd_nan_u`: 2 blocks (8 frames) so block 0 writes `0x7fc01234` and block 1 drains canonical `0x7fc00000`.
+(def- rd-nan-u-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (st0 (ref-init p 48000))
+         (pr1 (run-proc-step p st0 (list (list 0.25 0.5 0.75 1.0)) 4))
+         (pr2 (run-proc-step p (car pr1) (list (list -0.25 -0.5 -0.75 -1.0)) 4)))
+    (list
+      (mk-scenario "rd_nan_canonical"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cdr pr1) (cdr pr2)
+              (step-check-hdr (car pr2))
+              (step-check-regions p wml (car pr2)))))))
+
+;; Ring-drain cursor-dependent `out 1` regression (`adsp_rd_cur_o1`): `out 1` tests `rd_cur[0] == 0`,
+;; so frames 0..3 must emit `[1.0, 0.0, 0.0, 0.0]` rather than splatting `[1.0, 1.0, 1.0, 1.0]`.
+(def- rd-cur-o1-program () -> sc/Program
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (sf (lambda ((e ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 e (ir/XF32 0)))))
+         (regs (list (ir/make-region "rd_buf" (ir/EF32) 4 16 (ir/KState) "rd")
+                     (ir/make-region "rd_cur" (ir/EI32) 1 16 (ir/KState) "rd")))
+         (blk-body
+           (list
+             (ir/SFor "i" 4 (list (ir/SStore f32 "rd_buf" (ir/IVar "i") (funcall sf (ir/XBlockIn 0 (ir/IVar "i"))))))
+             (ir/SStore i32 "rd_cur" (ir/IConst 0) (ir/XInt i32 0))))
+         (fr-body
+           (list
+             (ir/SLet "o1" f32 (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "rd_cur" (ir/IConst 0)) (ir/XInt i32 0))
+                                           (ir/XF32 (fe/f32-bits 1.0)) (ir/XF32 0)))
+             (ir/SLet "ri" i32 (ir/XLoad i32 "rd_cur" (ir/IConst 0)))
+             (ir/SOut 0 (ir/XLoad f32 "rd_buf" (ir/IClamp 0 3 (ir/IVar "ri"))))
+             (ir/SOut 1 (ir/XVar "o1"))
+             (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+             (ir/SStore i32 "rd_cur" (ir/IConst 0)
+                        (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 4))
+                                    (ir/XVar "rn") (ir/XInt i32 0)))))
+         (k (ir/make-kernel "adsp_rd_cur_o1" 4 1 2 (list 48000) 4 4 4 nil 65536 regs
+              (list (ir/make-step "rd" (ir/SKBlock 4) 1 0 blk-body)
+                    (ir/make-step "rd" (ir/SKFrame) 0 2 fr-body)))))
+    (sc/program-build k 4 nil nil nil nil (list (list (sc/WireIn 0)) nil)
+                      (list (sc/WireOut 1 0) (sc/WireOut 1 1)) nil nil nil)))
+
+;; Scenario for `adsp_rd_cur_o1`: 2 blocks (8 frames) checking `out 1` = `[1, 0, 0, 0]` per block.
+(def- rd-cur-o1-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (st0 (ref-init p 48000))
+         (pr1 (run-proc-step p st0 (list (list 0.1 0.2 0.3 0.4)) 4))
+         (pr2 (run-proc-step p (car pr1) (list (list 0.5 0.6 0.7 0.8)) 4)))
+    (list
+      (mk-scenario "rd_cur_out1_pulse"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cdr pr1) (cdr pr2)
+              (step-check-hdr (car pr2))
+              (step-check-regions p wml (car pr2)))))))
+
+;; Multi-port `SKFrame` `const-out0` regression (`adsp_const_o2`): step 1 has `n-out = 2` (writing `SOut 0` & `SOut 1`),
+;; while only port 0 is wired to program `out 0`; Wasm must compile without crashing and match reference bit-exact.
+(def- const-o2-program () -> sc/Program
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (regs (list (ir/make-region "st_flag" (ir/EI32) 1 16 (ir/KState) "co")))
+         (blk-body
+           (list (ir/SStore i32 "st_flag" (ir/IConst 0)
+                            (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XBlockIn 0 (ir/IConst 0)))
+                                        (ir/XInt i32 1) (ir/XInt i32 0)))))
+         (fr-body
+           (list
+             (ir/SOut 0 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 0) (ir/XLoad i32 "st_flag" (ir/IConst 0)))
+                                    (ir/XF32 (fe/f32-bits 1.0)) (ir/XF32 0)))
+             (ir/SOut 1 (ir/XF32 (fe/f32-bits 0.5)))))
+         (k (ir/make-kernel "adsp_const_o2" 4 1 1 (list 48000) 4 4 4 nil 65536 regs
+              (list (ir/make-step "co" (ir/SKBlock 4) 1 0 blk-body)
+                    (ir/make-step "co" (ir/SKFrame) 0 2 fr-body)))))
+    (sc/program-build k 4 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil nil nil)))
+
+;; Scenario for `adsp_const_o2`: 2 blocks (8 frames), first sets flag=1, second drains `1.0`.
+(def- const-o2-scenarios ((p sc/Program)) -> (list str)
+  (let* ((wml (wl/wasm-layout-of p))
+         (st0 (ref-init p 48000))
+         (pr1 (run-proc-step p st0 (list (list 0.25 0.0 0.0 0.0)) 4))
+         (pr2 (run-proc-step p (car pr1) (list (list -0.25 0.0 0.0 0.0)) 4)))
+    (list
+      (mk-scenario "const_o2_unused_port1"
+        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
+              (cdr pr1) (cdr pr2)
+              (step-check-hdr (car pr2))
+              (step-check-regions p wml (car pr2)))))))
+
 ;; Run Pure-Alien `wasm_oracle_check` via thin `wasm_oracle_shim.mjs` under engine `eng-name` (looked up via `sh/which`),
 ;; printing `[SKIP]` when absent and verifying all `want-mods` modules bit-exact in Pure Alien.
 (def- run-engine ((root str) (spec-path str) (eng-name str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
@@ -1355,6 +1467,9 @@
          (lh (licm-hyg-program))
          (r1s (r1-sound-program))
          (xfs (xf-safe-program))
+         (rdn (rd-nan-u-program))
+         (rdc (rd-cur-o1-program))
+         (co2 (const-o2-program))
          (chunk8 (fill-ring-evs 8 0 nil))
          (sc-full
            (mk-scenario "ring_full_rejection"
@@ -1378,13 +1493,16 @@
          (c13 (build-case-json tdir "licm_hyg" lh (licm-hyg-scenarios lh)))
          (c14 (build-case-json tdir "r1_sound" r1s (r1-sound-scenarios r1s)))
          (c15 (build-case-json tdir "xf_safe" xfs (xf-safe-scenarios xfs)))
+         (c16 (build-case-json tdir "rd_nan_u" rdn (rd-nan-u-scenarios rdn)))
+         (c17 (build-case-json tdir "rd_cur_o1" rdc (rd-cur-o1-scenarios rdc)))
+         (c18 (build-case-json tdir "const_o2" co2 (const-o2-scenarios co2)))
          (spec-path (sh/path-join tdir "oracle_spec.json"))
-         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15) "," t "") "]}\n")))
-         (_n (run-engine root spec-path "node" 30))
-         (_b (run-engine root spec-path "bun" 30)))
+         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18) "," t "") "]}\n")))
+         (_n (run-engine root spec-path "node" 36))
+         (_b (run-engine root spec-path "bun" 36)))
     0))
 
-;; Main test entry: generate all 30 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
+;; Main test entry: generate all 36 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (repo-root)))
     (sh/with-temp-dir "audio_rt_wasm"
