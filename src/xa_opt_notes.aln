@@ -662,7 +662,7 @@
            (m3 (if (eq f3u f2) m2u (xa-air-r2p-fn-mask f3u))) (f4 (if (fx= (fxand m3 128) 0) f3u (xa-air-opt-r2-unroll2-strided-fn f3u)))
            (f5b (xa-air-opt-r4-post-fn (let ((f4s (if (eq f4 f3u) f4 (xa-air-opt-r1-sar3-fn-ex f4 t)))) (if sz-p f4s (xa-air-opt-r3-ml-loop-fn f4s)))))
            (m5 (if (eq f5b f3u) m3 (xa-air-r2p-fn-mask f5b))) (f6 (xa-air-r8-sink-call-addk-fn (let* ((l (if (or sz-p (fx= (fxand m5 16) 0)) f5b (xa-air-opt-dom-load-fwd-fn f5b))) (s (if (or sz-p (fx= (fxand m5 2) 0)) l (xa-air-opt-dom-stride-bce-fn l)))) (if (fx= (fxand m5 128) 0) s (xa-air-opt-r3-order-latch-fn s))))))
-      (xa-on-ret (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6))) ev2 on-p))))
+      (xa-on-ret (xa-air-opt-hoist-fp0-sar3-fn (xa-air-opt-kb-drop-red-and-fn (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6))))) ev2 on-p))))
 ;; Parallel worker for `xa-air-opt-r2-post-mod-data-on` (`on-p = t`).
 (def- xa-on-r2-par-one-on (f) (xa-air-opt-r2-post-fn-on f t))
 ;; Parallel `-Os` worker for `xa-air-opt-r2-post-mod-data-on` (`on-p = t`).

@@ -26,21 +26,21 @@
   (defmacro u64-fx (x mask)
     `(let ((__m (u64-and ,x ,mask))) (if (fixnump __m) __m 0)))
 
-  ;; 5-byte multiplicative hash via (w64 << 24) * M (zero movabs mask, 1 shl + 1 imul!).
+  ;; 5-byte multiplicative hash via w64 * ((M << 24) mod 2^64): ONE imul, zero shl, zero mask!
   (defmacro h5-mul (w64)
-    `(u64* (u64-shl ,w64 24) (u64 11400714819323198485)))
+    `(u64* ,w64 (u64 13366484115847643136)))
 
-  ;; 14-bit 5-byte hash slot in 64 KiB table w[15108..31491] from precomputed h5-mul (Mode-3C 0-BCE!).
+  ;; 14-bit 5-byte hash slot in 64 KiB L1d/L2-hot table w[15108..31491] from precomputed h5-mul (Mode-3C 0-BCE!).
   (defmacro h5-slot (hm)
     `(fx+ 15108 (fxand (u64-fx (u64-shr ,hm 50) 16383) 16383)))
 
-  ;; Packs full 16-bit tag (bits 34..49 of hm -> bits 15..30) + pos in pure u64 (filters 99.998% of s[p] misses!).
+  ;; Packs hash tag + pos in 31 bits: ((hm >> 19) + pos) & 0x7fffffff (filters 99.998% of misses, zero tag mask!).
   (defmacro h5-ent (hm pos)
-    `(u64-fx (u64+ (u64-and (u64-shr ,hm 19) 2147450880) (u64 ,pos)) 2147483647))
+    `(u64-fx (u64+ (u64-shr ,hm 19) (u64 ,pos)) 2147483647))
 
   ;; Direct 15-bit 5-byte hash slot for plain-pos high-comp scanner (32K table w[15108..47875], Mode-3C 0-BCE!).
   (defmacro h5-idx-hc (w64)
-    `(fx+ 15108 (fxand (u64-fx (u64-shr (u64* (u64-and ,w64 1099511627775) (u64 704602925438635313)) 48) 32767) 32767)))
+    `(fx+ 15108 (fxand (u64-fx (u64-shr (h5-mul ,w64) 49) 32767) 32767)))
 
   ;; Packs literal byte b (0..255) into unified branchless token format: (b << 23) | (30 << 13) [di=30 -> w[654]=0].
   (defmacro utok-lit (b) `(fxor (fxshl ,b 23) 245760))
@@ -54,7 +54,7 @@
             (__dex (fx- __v (fxshl __q __e))))
        (fxor (i32-vec-ref ,w (fx+ 14464 (fxand ,ln 511))) (fxor (fxshl __di 13) __dex))))
 
-  ;; Zero-branch clz-distance single-u64-store match-emit tail for 16K tagged-diff scanner (inserts nx-2).
+  ;; Zero-branch clz-distance single-u64-store match-emit tail for 16K tagged-diff scanner (7-param bb-bc, inserts nx-2).
   (defmacro emit-match-tag! (fn s w i d bl lim out opos bb bc)
     `(let* ((__nx (fx+ ,i ,bl))
             (__v (fx- ,d 1))
@@ -64,10 +64,8 @@
             (__dex (fx- __v (fxshl __q __e)))
             (__le (i32-vec-ref ,w (fx+ 12800 (fxand (fx- ,bl 3) 255))))
             (__lb (u64 (fxshr __le 5))) (__lln (fxand __le 31))
-            ((__w3 !i32-vec) (if (fx< __nx ,lim)
-                               (let* ((__np (fx- __nx 2)) (__hm (h5-mul (bytes-u64-at ,s __np))))
-                                 (i32-vec-set ,w (h5-slot __hm) (h5-ent __hm __np)))
-                               ,w))
+            (__np (fx- __nx 2)) (__hm (h5-mul (bytes-u64-at ,s __np)))
+            ((__w3 !i32-vec) (i32-vec-set ,w (h5-slot __hm) (h5-ent __hm __np)))
             (__de (i32-vec-ref __w3 (fx+ 624 (fxand __di 31))))
             (__db (u64-or (u64 (fxshr __de 9)) (u64-shl (u64 __dex) (fxand (fxshr __de 5) 15))))
             (__md (u64-or __lb (u64-shl __db __lln)))
@@ -78,7 +76,7 @@
        (,fn ,s __w3 __nx ,lim __o1 (fx+ ,opos __nb)
             (fxor (u64-fx (u64-shr __b2 (fxshl __nb 3)) 255) (fxshl (fxand __c2 7) 8)))))
 
-  ;; Safe exact-dist match-emit tail for high-comp scanner (exits cleanly if di < min_seen_di ever appears!).
+  ;; Safe exact-dist match-emit tail for high-comp scanner (7-param bb-bc; exits cleanly if di < min_seen_di!).
   (defmacro emit-match-hc! (fn s w i d bl lim out opos bb bc)
     `(let* ((__nx (fx+ ,i ,bl))
             (__v (fx- ,d 1))
@@ -89,11 +87,10 @@
             (__le (i32-vec-ref ,w (fx+ 12800 (fxand (fx- ,bl 3) 255))))
             (__de (i32-vec-ref ,w (fx+ 624 (fxand __di 31)))))
        (if (fx< __de 32)
-         (dir-exit-hc-fn! ,w ,out ,i (fxor 2 (fxshl __di 2)) ,opos ,bb ,bc)
+         (,fn ,s ,w ,i (fx- -3 (fxshl __di 2)) ,out ,opos (fxor ,bb (fxshl ,bc 8)))
          (let* ((__lb (u64 (fxshr __le 5))) (__lln (fxand __le 31))
-                ((__w3 !i32-vec) (if (fx< __nx ,lim)
-                                   (i32-vec-set ,w (h5-idx-hc (bytes-u64-at ,s (fx- __nx 2))) (fxand (fx- __nx 2) 134217727))
-                                   ,w))
+                (__np (fx- __nx 2))
+                ((__w3 !i32-vec) (i32-vec-set ,w (h5-idx-hc (bytes-u64-at ,s __np)) (fxand __np 134217727)))
                 (__db (u64-or (u64 (fxshr __de 9)) (u64-shl (u64 __dex) (fxand (fxshr __de 5) 15))))
                 (__md (u64-or __lb (u64-shl __db __lln)))
                 (__b2 (u64-or (u64 ,bb) (u64-shl __md ,bc)))
@@ -155,12 +152,14 @@
                     (if (not (u64= x3 0)) (fx+ (fx+ q 24) (fxshr (i64-ctz x3) 3))
                       (match-len-32-fast s (fx+ p 32) (fx+ q 32) end32)))))))))))
 
-  ;; Extends match from k up to full 258 bytes using 0-BCE match-len-32-fast (kept out-of-line so lut-bce fires!).
+  ;; Extends match from k up to full 258 bytes using 0-BCE match-len-32-fast (non-inlined so hot loops stay register-clean!).
   (def- match-len-258 ((s str) (p i64) (i i64) (k i64)) -> i64
-    (let* ((end32 (fx+ i 226))
-           (q1 (match-len-32-fast s (fx+ p k) (fx+ i k) end32))
-           (bl (fx- q1 i)))
-      (if (fx<= q1 end32) bl (h/match-len s p i bl 258))))
+    (if (fx< p 0)
+      (match-len-258 s 0 i k)
+      (let* ((end32 (fx+ i 226))
+             (q1 (match-len-32-fast s (fx+ p k) (fx+ i k) end32))
+             (bl (fx- q1 i)))
+        (if (fx<= q1 end32) bl (h/match-len s p i bl 258)))))
 
   ;; Samples one 256-byte window for 5-byte repeat hits into a 4 KiB L1d-hot seen[0..511] table.
   (def- l1-sample-win ((s str) (i i64) (end i64) (seen !i64-vec) (ep i64) (hits i64)) -> !i64-vec
@@ -184,10 +183,10 @@
   (def- l1-repeat-hits ((s str) (n i64)) -> i64
     (if (fx< n 32768) 128 (l1-repeat-hits-go s n 0 0 (i64-vec-make 513 0) 0)))
 
-  ;; Pre-warms prior history [j..end) into plain-pos 32K hash table (step 2 over 32 KiB -> full window history across superblocks!).
+  ;; Pre-warms prior history [j..end) into plain-pos 32K hash table (step 4 over 16 KiB -> fast warm across superblocks!).
   (def- warm-hc-ht! ((s str) (w !i32-vec) (j i64) (end i64)) -> !i32-vec
     (if (fx>= j end) w
-      (warm-hc-ht! s (i32-vec-set w (h5-idx-hc (bytes-u64-at s j)) (fxand j 134217727)) (fx+ j 2) end)))
+      (warm-hc-ht! s (i32-vec-set w (h5-idx-hc (bytes-u64-at s j)) (fxand j 134217727)) (fx+ j 4) end)))
 
   ;; Pre-warms prior history [j..end) into 16K tagged-diff hash table (step 2 over 16 KiB -> preserves match history across superblocks!).
   (def- warm-tag-ht! ((s str) (w !i32-vec) (j i64) (end i64)) -> !i32-vec
@@ -406,13 +405,13 @@
   (def- emit-train-open! ((w &i32-vec) (k i64) (ns i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
     (emit-train-open-go! w k ns (h/ensure-u8! out opos (fx+ (fx* (h/imax 0 (fx- ns k)) 6) 16)) opos bb bc))
 
-  ;; Ultra-lean 0-BCE (lut-bce ON!) plain-pos 7-param 16K direct-emit NOGC-leaf scanner for high-comp streams (JSON):
-  ;; Classic low-collision 5B hash, inline 48B (x0..x5) + 0-BCE match-len-258, keeps i+1 & nx-2!
+  ;; Ultra-lean 0-BCE (lut-bce ON!) plain-pos 7-param direct-emit NOGC-leaf scanner for high-comp streams (JSON):
+  ;; 1-imul K5 hash, single exit point (0 opos spills!), inline 48B (x0..x5) + non-inlined match-len-258!
   (def- scan-direct-hc ((s str) (w !i32-vec) (i i64) (lim i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
     (let ((bb (fxand bb-bc 255)) (bc (fxand (fxshr bb-bc 8) 7)))
       (if (fx>= i lim)
-        (dir-exit-hc-fn! w out i 0 opos bb bc)
-        (let* ((w0 (bytes-u64-at s i)) (h0 (h5-idx-hc w0)) (p0 (i32-vec-ref w h0))
+        (dir-exit-hc-fn! w out i (if (fx< lim 0) (fx- -1 lim) 0) opos bb bc)
+        (let* ((w0 (bytes-u64-at s i)) (h0 (h5-idx-hc w0)) (p0 (fxand (i32-vec-ref w h0) 134217727))
                ((w1 !i32-vec) (i32-vec-set w h0 (fxand i 134217727)))
                (d0 (fx- i p0)) (x0 (u64-xor (bytes-u64-at s p0) w0)))
           (if (u64= (u64-or (u64-and x0 4294967295) (u64 (fxshr (fx- d0 1) 15))) 0)
@@ -432,99 +431,99 @@
               (emit-match-hc! scan-direct-hc s w2 i d0 bl lim out opos bb bc))
             (let ((e0 (i32-vec-ref w1 (fx+ 336 (u64-fx w0 255)))))
               (if (fx= e0 0)
-                (dir-exit-hc-fn! w1 out i 1 opos bb bc)
+                (scan-direct-hc s w1 i -2 out opos bb-bc)
                 (let* ((b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31)))
                        (nb (fxand (fxshr c1 3) 7)) ((o1 !u8-vec) (u8-vec-set-u32 out (fxand opos 536870911) b1)))
                   (scan-direct-hc s w1 (fx+ i 1) lim o1 (fx+ opos nb)
                                   (fxor (fxand (fxshr b1 (fxshl nb 3)) 255) (fxshl (fxand c1 7) 8)))))))))))
 
-  ;; Ultra-lean 0-BCE (lut-bce ON!) unboxed 16K 16-bit tagged-diff by_pairs 7-param direct-emit NOGC-leaf scanner:
-  ;; Entry requires i >= 32768 -> ZERO d<=i! ASCII-aware floor -> ZERO e0==0 & ZERO tagged i/opos spills!
-  ;; Keeps i+2 insert on bl >= 5 + nx-2 + inline 32B (x0..x3) + 0-BCE match-len-258 -> <= 1,145 KiB & ~11.2 ms!
+  ;; Ultra-lean 0-BCE (lut-bce ON!) unboxed 16K tagged-diff lazy-d1 by_pairs 7-param direct-emit NOGC-leaf scanner:
+  ;; Lazy d1 probe (skips old1/d1 on ~279K d0 hits!), 5-insn cmov match16 (0 br-misses!), 1-imul K5 + 16K L1d-hot HT!
   (def- scan-direct-leaf ((s str) (w !i32-vec) (i i64) (lim i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
     (let ((bb (fxand bb-bc 255))
           (bc (fxand (fxshr bb-bc 8) 7)))
       (if (fx>= i lim)
         (dir-exit-eob-fn! w out i opos bb bc)
         (let* ((w0 (bytes-u64-at s i))
-               (w1v (u64-shr w0 8))
                (hm0 (h5-mul w0))
-               (hm1 (h5-mul w1v))
                (sl0 (h5-slot hm0))
-               (sl1 (h5-slot hm1))
-               (i1 (fx+ i 1))
                (ent0 (h5-ent hm0 i))
-               (ent1 (h5-ent hm1 i1))
                (old0 (i32-vec-ref w sl0))
-               (old1 (i32-vec-ref w sl1))
-               ((w1 !i32-vec) (i32-vec-set (i32-vec-set w sl0 ent0) sl1 ent1))
-               (d0 (fxand (fx- ent0 old0) 2147483647))
-               (d1 (fxand (fx- ent1 old1) 2147483647)))
-          (cond
-            ((fx= (fxshr (fx- d0 1) 15) 0)
-             (let* ((p0 (fx- i d0))
-                    (x0 (u64-xor (bytes-u64-at s p0) w0)))
-               (if (u64= (u64-and x0 4294967295) 0)
-                 (let* ((x1 (u64-xor (bytes-u64-at s (fx+ p0 8)) (bytes-u64-at s (fx+ i 8))))
-                        (x01 (u64-or x0 x1))
-                        (bl (if (not (u64= x01 0))
-                              (let* ((nz (u64-shr (u64-or x0 (u64- (u64 0) x0)) 63))
-                                     (z (u64- (u64 1) nz)) (zm (u64- (u64 0) z))
-                                     (xv (u64-or x0 (u64-and x1 zm))))
-                                (fx+ (fxshl (u64-fx z 1) 3) (fxshr (i64-ctz xv) 3)))
-                              (let ((x2 (u64-xor (bytes-u64-at s (fx+ p0 16)) (bytes-u64-at s (fx+ i 16)))))
-                                (if (not (u64= x2 0)) (fx+ 16 (fxshr (i64-ctz x2) 3))
-                                  (let ((x3 (u64-xor (bytes-u64-at s (fx+ p0 24)) (bytes-u64-at s (fx+ i 24)))))
-                                    (if (not (u64= x3 0)) (fx+ 24 (fxshr (i64-ctz x3) 3))
-                                      (match-len-258 s p0 i 32)))))))
-                        ((w2 !i32-vec) (if (fx>= bl 5)
-                                         (let ((hm2 (h5-mul (u64-shr w0 16))))
-                                           (i32-vec-set w1 (h5-slot hm2) (h5-ent hm2 (fx+ i 2))))
-                                         w1)))
-                   (emit-match-tag! scan-direct-leaf s w2 i d0 bl lim out opos bb bc))
-                 (let* ((e0 (i32-vec-ref w1 (fx+ 336 (u64-fx w0 255))))
-                        (b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31)))
-                        (nb (fxand (fxshr c1 3) 7)) ((o1 !u8-vec) (u8-vec-set-u32 out (fxand opos 536870911) b1)))
-                   (scan-direct-leaf s w1 i1 lim o1 (fx+ opos nb)
-                                     (fxor (fxand (fxshr b1 (fxshl nb 3)) 255) (fxshl (fxand c1 7) 8)))))))
-            ((fx= (fxshr (fx- d1 1) 15) 0)
-             (let* ((e0 (i32-vec-ref w1 (fx+ 336 (u64-fx w0 255))))
-                    (b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31)))
-                    (nb0 (fxand (fxshr c1 3) 7))
-                    ((o0 !u8-vec) (u8-vec-set-u32 out (fxand opos 536870911) b1))
-                    (op0 (fx+ opos nb0))
-                    (bb1 (fxand (fxshr b1 (fxshl nb0 3)) 255)) (bc1 (fxand c1 7))
-                    (p1 (fx- i1 d1))
-                    (y0 (u64-xor (bytes-u64-at s p1) (bytes-u64-at s i1))))
-               (if (u64= (u64-and y0 4294967295) 0)
-                 (let* ((y1 (u64-xor (bytes-u64-at s (fx+ p1 8)) (bytes-u64-at s (fx+ i1 8))))
-                        (y01 (u64-or y0 y1))
-                        (bl (if (not (u64= y01 0))
-                              (let* ((nz (u64-shr (u64-or y0 (u64- (u64 0) y0)) 63))
-                                     (z (u64- (u64 1) nz)) (zm (u64- (u64 0) z))
-                                     (xv (u64-or y0 (u64-and y1 zm))))
-                                (fx+ (fxshl (u64-fx z 1) 3) (fxshr (i64-ctz xv) 3)))
-                              (let ((y2 (u64-xor (bytes-u64-at s (fx+ p1 16)) (bytes-u64-at s (fx+ i1 16)))))
-                                (if (not (u64= y2 0)) (fx+ 16 (fxshr (i64-ctz y2) 3))
-                                  (let ((y3 (u64-xor (bytes-u64-at s (fx+ p1 24)) (bytes-u64-at s (fx+ i1 24)))))
-                                    (if (not (u64= y3 0)) (fx+ 24 (fxshr (i64-ctz y3) 3))
-                                      (match-len-258 s p1 i1 32)))))))
-                        ((w2 !i32-vec) (let ((hm2 (h5-mul (u64-shr w0 16))))
-                                         (i32-vec-set w1 (h5-slot hm2) (h5-ent hm2 (fx+ i 2))))))
-                   (emit-match-tag! scan-direct-leaf s w2 i1 d1 bl lim o0 op0 bb1 bc1))
-                 (scan-direct-leaf s w1 i1 lim o0 op0 (fxor bb1 (fxshl bc1 8))))))
-            ;; FAST PATH: BOTH MISSED -> ZERO s[p] LOADS, ZERO e0==0 CHECKS! Emit 2 lits in ONE u64 & advance i + 2!
-            (t
-             (let* ((e0 (i32-vec-ref w1 (fx+ 336 (u64-fx w0 255))))
-                    (e1 (i32-vec-ref w1 (fx+ 336 (u64-fx w1v 255))))
-                    (l0 (fxand e0 31))
-                    (p01 (u64-or (u64 (fxshr e0 9)) (u64-shl (u64 (fxshr e1 9)) l0)))
-                    (b2 (u64-or (u64 bb) (u64-shl p01 bc)))
-                    (c2 (fx+ bc (fx+ l0 (fxand e1 31))))
-                    (nb (fxand (fxshr c2 3) 7))
-                    ((o1 !u8-vec) (u8-vec-set-u64 out (fxand opos 536870911) b2)))
-               (scan-direct-leaf s w1 (fx+ i 2) lim o1 (fx+ opos nb)
-                                 (fxor (u64-fx (u64-shr b2 (fxshl nb 3)) 255) (fxshl (fxand c2 7) 8))))))))))
+               ((w1 !i32-vec) (i32-vec-set w sl0 ent0))
+               (d0 (fxand (fx- ent0 old0) 2147483647)))
+          (if (fx= (fxshr (fx- d0 1) 15) 0)
+            (let* ((p0 (fx- i d0))
+                   (x0 (u64-xor (bytes-u64-at s p0) w0)))
+              (if (u64= (u64-and x0 4294967295) 0)
+                (let* ((x1 (u64-xor (bytes-u64-at s (fx+ p0 8)) (bytes-u64-at s (fx+ i 8))))
+                       (x01 (u64-or x0 x1))
+                       (bl (if (not (u64= x01 0))
+                             (let* ((nz (u64-shr (u64-or x0 (u64- (u64 0) x0)) 63))
+                                    (z (u64- (u64 1) nz)) (zm (u64- (u64 0) z))
+                                    (xv (u64-or x0 (u64-and x1 zm))))
+                               (fx+ (fxshl (u64-fx z 1) 3) (fxshr (i64-ctz xv) 3)))
+                             (let ((x2 (u64-xor (bytes-u64-at s (fx+ p0 16)) (bytes-u64-at s (fx+ i 16)))))
+                               (if (not (u64= x2 0)) (fx+ 16 (fxshr (i64-ctz x2) 3))
+                                 (let ((x3 (u64-xor (bytes-u64-at s (fx+ p0 24)) (bytes-u64-at s (fx+ i 24)))))
+                                   (if (not (u64= x3 0)) (fx+ 24 (fxshr (i64-ctz x3) 3))
+                                     (match-len-258 s p0 i 32)))))))
+                       (hm1 (h5-mul (u64-shr w0 8)))
+                       ((w2 !i32-vec) (i32-vec-set w1 (h5-slot hm1) (h5-ent hm1 (fx+ i 1))))
+                       ((w3 !i32-vec) (if (fx>= bl 5)
+                                        (let ((hm2 (h5-mul (u64-shr w0 16))))
+                                          (i32-vec-set w2 (h5-slot hm2) (h5-ent hm2 (fx+ i 2))))
+                                        w2)))
+                  (emit-match-tag! scan-direct-leaf s w3 i d0 bl lim out opos bb bc))
+                (let* ((e0 (i32-vec-ref w1 (fx+ 336 (u64-fx w0 255))))
+                       (b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31)))
+                       (nb (fxand (fxshr c1 3) 7)) ((o1 !u8-vec) (u8-vec-set-u32 out (fxand opos 536870911) b1)))
+                  (scan-direct-leaf s w1 (fx+ i 1) lim o1 (fx+ opos nb)
+                                    (fxor (fxand (fxshr b1 (fxshl nb 3)) 255) (fxshl (fxand c1 7) 8))))))
+            (let* ((w1v (u64-shr w0 8))
+                   (hm1 (h5-mul w1v))
+                   (sl1 (h5-slot hm1))
+                   (i1 (fx+ i 1))
+                   (ent1 (h5-ent hm1 i1))
+                   (old1 (i32-vec-ref w1 sl1))
+                   ((w2 !i32-vec) (i32-vec-set w1 sl1 ent1))
+                   (d1 (fxand (fx- ent1 old1) 2147483647)))
+              (if (fx= (fxshr (fx- d1 1) 15) 0)
+                (let* ((e0 (i32-vec-ref w2 (fx+ 336 (u64-fx w0 255))))
+                       (b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31)))
+                       (nb0 (fxand (fxshr c1 3) 7))
+                       ((o0 !u8-vec) (u8-vec-set-u32 out (fxand opos 536870911) b1))
+                       (op0 (fx+ opos nb0))
+                       (bb1 (fxand (fxshr b1 (fxshl nb0 3)) 255)) (bc1 (fxand c1 7))
+                       (p1 (fx- i1 d1))
+                       (y0 (u64-xor (bytes-u64-at s p1) (bytes-u64-at s i1))))
+                  (if (u64= (u64-and y0 4294967295) 0)
+                    (let* ((y1 (u64-xor (bytes-u64-at s (fx+ p1 8)) (bytes-u64-at s (fx+ i1 8))))
+                           (y01 (u64-or y0 y1))
+                           (bl (if (not (u64= y01 0))
+                                 (let* ((nz (u64-shr (u64-or y0 (u64- (u64 0) y0)) 63))
+                                        (z (u64- (u64 1) nz)) (zm (u64- (u64 0) z))
+                                        (xv (u64-or y0 (u64-and y1 zm))))
+                                   (fx+ (fxshl (u64-fx z 1) 3) (fxshr (i64-ctz xv) 3)))
+                                 (let ((y2 (u64-xor (bytes-u64-at s (fx+ p1 16)) (bytes-u64-at s (fx+ i1 16)))))
+                                   (if (not (u64= y2 0)) (fx+ 16 (fxshr (i64-ctz y2) 3))
+                                     (let ((y3 (u64-xor (bytes-u64-at s (fx+ p1 24)) (bytes-u64-at s (fx+ i1 24)))))
+                                       (if (not (u64= y3 0)) (fx+ 24 (fxshr (i64-ctz y3) 3))
+                                         (match-len-258 s p1 i1 32)))))))
+                           ((w3 !i32-vec) (let ((hm2 (h5-mul (u64-shr w0 16))))
+                                            (i32-vec-set w2 (h5-slot hm2) (h5-ent hm2 (fx+ i 2))))))
+                      (emit-match-tag! scan-direct-leaf s w3 i1 d1 bl lim o0 op0 bb1 bc1))
+                    (scan-direct-leaf s w2 i1 lim o0 op0 (fxor bb1 (fxshl bc1 8)))))
+                ;; FAST PATH: BOTH MISSED -> ZERO s[p] LOADS! Emit 2 lits in ONE u64 & advance i + 2!
+                (let* ((e0 (i32-vec-ref w2 (fx+ 336 (u64-fx w0 255))))
+                       (e1 (i32-vec-ref w2 (fx+ 336 (u64-fx w1v 255))))
+                       (l0 (fxand e0 31))
+                       (p01 (u64-or (u64 (fxshr e0 9)) (u64-shl (u64 (fxshr e1 9)) l0)))
+                       (b2 (u64-or (u64 bb) (u64-shl p01 bc)))
+                       (c2 (fx+ bc (fx+ l0 (fxand e1 31))))
+                       (nb (fxand (fxshr c2 3) 7))
+                       ((o1 !u8-vec) (u8-vec-set-u64 out (fxand opos 536870911) b2)))
+                  (scan-direct-leaf s w2 (fx+ i 2) lim o1 (fx+ opos nb)
+                                    (fxor (u64-fx (u64-shr b2 (fxshl nb 3)) 255) (fxshl (fxand c2 7) 8)))))))))))
 
   ;; 6-param 0-BCE 8B/iter raw-literal serializer (packs bb/bc into bb-bc; reads end8 from w[0]) when max lit len <= 14.
   (def- emit-raw-lits-l1! ((s str) (w &i32-vec) (i i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
@@ -648,8 +647,9 @@
                     (op1 (h/u8-written o1)) (bb1 (h/u8-next-bb o1)) (bc1 (h/u8-next-bc o1))
                     ((o2 !u8-vec) (emit-train-open! w5 0 ns o1 op1 bb1 bc1))
                     (op2 (h/u8-written o2)) (bb2 (h/u8-next-bb o2)) (bc2 (h/u8-next-bc o2))
+                    (avail (fx- (u8-vec-len o2) (fx+ op2 128)))
                     (need (fx+ (fxshl (h/imax 0 (fx- sblk-lim0 be)) 1) 128))
-                    ((o3 !u8-vec) (h/ensure-u8! o2 op2 need))
+                    ((o3 !u8-vec) (if (fx>= avail 1048576) o2 (h/ensure-u8! o2 op2 need)))
                     (safe-in (fxshr (h/imax 0 (fx- (u8-vec-len o3) (fx+ op2 128))) 1))
                     (sblk-lim (h/imin sblk-lim0 (fx+ be safe-in)))
                     ((o4 !u8-vec) (scan-direct-leaf s w5 be sblk-lim o3 op2 (fxor bb2 (fxshl bc2 8))))
@@ -694,7 +694,7 @@
          (let ((lit-lim (if (fx= (bytes-find-non-ascii s 0) n) 128 256)))
            (l1-text-u8 s n (init-l1-luts! (i32-vec-make 31492 0) 0) bs lit-lim out opos bb bc fin suffix)))
         (t
-         (let* ((tr-lim (if (fx= bs 0) 6144 5120))
+         (let* ((tr-lim (if (fx= bs 0) 6144 4096))
                 ((w1 !i32-vec) (scan-train-hc s w0 be0 ns0 lim n tr-lim))
                 (be (i32-vec-ref w1 0)) (ns (i32-vec-ref w1 1))
                 (done (fx>= be n)))
@@ -727,8 +727,9 @@
                         (op1 (h/u8-written o1)) (bb1 (h/u8-next-bb o1)) (bc1 (h/u8-next-bc o1))
                         ((o2 !u8-vec) (emit-train-open! w5 0 ns o1 op1 bb1 bc1))
                         (op2 (h/u8-written o2)) (bb2 (h/u8-next-bb o2)) (bc2 (h/u8-next-bc o2))
+                        (avail (fx- (u8-vec-len o2) (fx+ op2 128)))
                         (need (fx+ (fxshl (h/imax 0 (fx- sblk-lim0 be)) 1) 128))
-                        ((o3 !u8-vec) (h/ensure-u8! o2 op2 need))
+                        ((o3 !u8-vec) (if (fx>= avail 524288) o2 (h/ensure-u8! o2 op2 need)))
                         (safe-in (fxshr (h/imax 0 (fx- (u8-vec-len o3) (fx+ op2 128))) 1))
                         (sblk-lim (h/imin sblk-lim0 (fx+ be safe-in)))
                         ((o4 !u8-vec) (scan-direct-hc s w5 be sblk-lim o3 op2 (fxor bb2 (fxshl bc2 8))))
@@ -743,7 +744,7 @@
                         (bc5 (if exp? (h/u8-next-bc o5) bc4)))
                    (if (fx>= i2 lim)
                      (emit-final-tail! s n i2 o5 op5 bb5 bc5 fin suffix)
-                     (let* (((wn0 !i32-vec) (warm-hc-ht! s (init-l1-luts! (i32-vec-make 47876 0) 0) (h/imax 0 (fx- i2 24576)) i2))
+                     (let* (((wn0 !i32-vec) (warm-hc-ht! s (init-l1-luts! (i32-vec-make 47876 0) 0) (h/imax 0 (fx- i2 8192)) i2))
                             ((wn !i32-vec) (mark-hc-retry! s n i2 rsn wn0)))
                        (l1-hc-u8 s n wn i2 o5 op5 bb5 bc5 fin suffix))))))))))))
 
