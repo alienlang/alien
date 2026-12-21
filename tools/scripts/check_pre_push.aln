@@ -750,11 +750,11 @@
 ;; Reads an identifier token starting at `i` (stopping at whitespace or `(` / `)` / `;`).
 (def- scan-aln-sym-end ((s0 str) (i i64) (n i64)) -> i64 (if (fx>= i n) n (let ((b (byte s0 i)))
       (if (or (fx<= b 32) (fx= b 40) (fx= b 41) (fx= b 59)) i (scan-aln-sym-end s0 (fx+ i 1) n)))))
-;; Classifies a top-level `(def <name> ...)` or `(def- <name> ...)` inside `catalog.aln` into bucket index: 0=`full` (`all-size-ids`/`lib-subsystem-ids`/`ext-component-ids`), 1=`sz` (`sized/segment/macho/coff/wasm-section-outputs`), 2=`gz` (`gz-outputs`), 3=`comp` (`compile-catalog*`/`devloop-runs`), 4=`rt` (`runtime-catalog*`/`rss-runs`/`cachegrind-runs`), or `-1` (non-registry).
+;; Classifies a top-level `(def <name> ...)` or `(def- <name> ...)` inside `catalog.aln` into bucket index: 0=`full` (`all-size-ids`/`lib-subsystem-ids`/`ext-component-ids`), 1=`sz` (`sized/segment/macho/coff/wasm-section-outputs`), 2=`gz` (`gz-outputs`), 3=`comp` (`compile-catalog*`/`devloop-runs`/`rss-compiles`), 4=`rt` (`runtime-catalog*`/`rss-runs`/`cachegrind-runs`), or `-1` (non-registry).
 (def- catalog-def-bucket ((nm str)) -> i64 (cond ((equal-any-p nm (list "all-size-ids" "lib-subsystem-ids" "ext-component-ids")) 0)
         ((equal-any-p nm (list "sized-outputs" "segment-outputs" "macho-outputs" "coff-outputs" "wasm-section-outputs")) 1)
         ((equal nm "gz-outputs") 2)
-        ((or (s/starts-with nm "compile-catalog") (equal nm "devloop-runs")) 3)
+        ((or (s/starts-with nm "compile-catalog") (equal-any-p nm (list "devloop-runs" "rss-compiles"))) 3)
         ((or (s/starts-with nm "runtime-catalog") (equal-any-p nm (list "rss-runs" "cachegrind-runs"))) 4) (t -1)))
 ;; Inserts literal `lit` into bucket `bkt` (0..4) of 5-bucket registry vector `bks`.
 (def- put-cat-bkt ((bks (vec (map str bool))) (bkt i64) (lit str)) -> (vec (map str bool))
@@ -793,7 +793,7 @@
                     (sz-ok (and (equal pfx "size")
                                 (equal-any-p sfx (list ".bytes" ".text" ".rodata" ".data" ".bss" ".rela" ".dirty_pages" ".const" ".data_const"
                                                        ".rdata" ".pdata" ".xdata" ".code" ".custom" ".loc"))
-                                (cat-new-in-bkt-p cur-regs tr-regs 1 stem)))
+                                (or (cat-new-in-bkt-p cur-regs tr-regs 1 stem) (cat-new-in-bkt-p cur-regs tr-regs 3 stem))))
                     (gz-ok (and (equal pfx "size") (equal sfx ".gz9") (cat-new-in-bkt-p cur-regs tr-regs 2 stem)))
                     (cp-ok (and (cat-new-in-bkt-p cur-regs tr-regs 3 stem)
                                 (or (and (equal pfx "compile") (equal-any-p sfx (list ".insns" ".cycles" ".branches" ".branch_misses" ".wall_us"
@@ -812,10 +812,10 @@
   (if (null vs) (reverse acc) (let* ((e (car vs)) (mk ": unknown metric id ") (p (string-find e mk 0))
            (drop (and (fx>= p 0) (catalog-reg-enrolls-id-p cur-regs tr-regs (s/trim (sub e 0 p)) (s/trim (sub e (fx+ p (len mk)) (len e)))))))
       (filter-enrolled-cat-errs (cdr vs) cur-regs tr-regs (if drop acc (cons e acc))))))
-;; Parses `S|<id>`, `H|<id>`, `W|<path>`, and `A|<k>|<cap>` lines emitted by the trusted `catalog.aln` dumper into `(vec t sz-ids host-ids req-wls req-abs tr-cat-oid tr-regs trusted-sha)`.
+;; Parses `S|<id>`, `H|<id>`, `W|<path>`, and `A|<k>|<cap>` lines emitted by the trusted `catalog.aln` dumper into `(vec t sz-ids host-ids req-wls req-abs tr-cat-oid tr-regs trusted-sha t)`.
 (def- parse-trusted-cat-lines ((ls (list str)) (sz (list str)) (ht (list str)) (wl (list str)) (ab (map str i64))
                                (oid str) (tr-regs (vec (map str bool))) (trusted-sha str)) -> (vec any)
-  (if (null ls) (vec t (reverse sz) (reverse ht) (reverse wl) ab oid tr-regs trusted-sha)
+  (if (null ls) (vec t (reverse sz) (reverse ht) (reverse wl) ab oid tr-regs trusted-sha t)
     (let ((ln (car ls))) (cond
         ((s/starts-with ln "S|") (parse-trusted-cat-lines (cdr ls) (cons (sub ln 2 (len ln)) sz) ht wl ab oid tr-regs trusted-sha))
         ((s/starts-with ln "H|") (parse-trusted-cat-lines (cdr ls) sz (cons (sub ln 2 (len ln)) ht) wl ab oid tr-regs trusted-sha))
@@ -843,7 +843,7 @@
          (_rm (sh/rm-rf td)))
     (if (and (fx> (len oid) 0) (fx= (at rcat 0) 0) (fx= (at rr 0) 0))
       (parse-trusted-cat-lines (s/split-lines (at rr 1)) nil nil nil (make-map) oid tr-regs trusted-sha)
-      (vec nil nil nil nil (make-map) oid tr-regs trusted-sha))))
+      (vec nil nil nil nil (make-map) oid tr-regs trusted-sha t))))
 ;; Validates standalone schema, required frozen workload pins + exact 8 `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
 (def- check-budget-snapshot-valid ((sha str) (root any) (tr-meta (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
   (if (not (at tr-meta 0)) (cons (cat "commit " sha ": fail-closed: cannot load trusted perf_guard/catalog.aln metadata") errs)
@@ -1161,7 +1161,7 @@
                    (need-trm (or (commit-touches-path-p live "bench/perf_guard/budgets.json") (and (pairp parents) (pairp (cdr parents)))
                                  (and (has tmap "perf-budget-reconcile") (pairp (get tmap "perf-budget-reconcile")))
                                  (and (has tmap "perf-budget-raise") (pairp (get tmap "perf-budget-raise")))))
-                   (tr-meta1 (if (and need-trm (not (at tr-meta 0))) (load-trusted-catalog-meta (at tr-meta 7)) tr-meta))
+                   (tr-meta1 (if (and need-trm (not (at tr-meta 8))) (load-trusted-catalog-meta (at tr-meta 7)) tr-meta))
                    (bp-r (check-commit-budget-all-pols sha parents tree-s live bud-pols p-tabs tr-meta1
                                                        (if (at pc-r 0) (at pc-r 1) (make-map)) tmap has-3llm nil nil))
                    (n-tabs (at bp-r 0)) (bud-raised (at bp-r 1)) (e4 (append (dedup-err-list (at bp-r 2) (make-map) nil) e3)) (e5 (cond ((pairp eval-pols)
@@ -1408,7 +1408,7 @@
                                    (cons "forbidden deletion of bench/perf_guard/tradeoff.json" e3)) (t e3)))
                        (trusted-has-tf (equal (at pol-r 0) "ok")) (vid-r (load-budget-tables-rev trusted-sha))
                        (vids (if (at vid-r 0) (budget-tables->id-set vid-r) (make-map))) (tight0 (if (at vid-r 0) (at vid-r 2) (make-map)))
-                       (tr-meta (vec nil nil nil nil (make-map) "" (empty-cat-bkts) trusted-sha))
+                       (tr-meta (vec nil nil nil nil (make-map) "" (empty-cat-bkts) trusted-sha nil))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (hist-r (check-commits-history (s/split-lines (at r-lg 1)) skip-review force-3 pbs0 trusted-has-tf
                                                       vids tr-meta pats e3b)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
@@ -1600,19 +1600,38 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
          (f9 (st-chk-legacy-archive (st-chk-tradeoff f8)))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
+(def- st-chk-cat-enroll ((fails i64)) -> i64 !io
+  (let* ((base-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\")))\n")
+         (add-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\") (vec \"hello2_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\" \"demo_wasm32\")))\n")
+         (cmt-s (cat base-s ";; \"hello2_o1_x64\" \"demo_wasm32\"\n"))
+         (tr (scan-cat-reg-strs base-s 0 (len base-s) 0 -1 -1 (empty-cat-bkts)))
+         (cr (scan-cat-reg-strs add-s 0 (len add-s) 0 -1 -1 (empty-cat-bkts)))
+         (cm (scan-cat-reg-strs cmt-s 0 (len cmt-s) 0 -1 -1 (empty-cat-bkts))))
+    (st-chk (and (catalog-reg-enrolls-id-p cr tr "sizes" "size.hello2_o1_x64.bytes")
+                 (catalog-reg-enrolls-id-p cr tr "profile[h]" "compile.hello2_o1_x64.insns")
+                 (not (catalog-reg-enrolls-id-p cr tr "sizes" "size.hello2_o1_x64.gz9"))
+                 (not (catalog-reg-enrolls-id-p cr tr "profile[h]" "runtime.hello2_o1_x64.insns"))
+                 (catalog-reg-enrolls-id-p cr tr "goals" "size.demo_wasm32.gz9")
+                 (not (catalog-reg-enrolls-id-p cr tr "sizes" "size.demo_wasm32.gz9"))
+                 (not (catalog-reg-enrolls-id-p cr tr "abs_limit_bytes" "size.demo_wasm32.gz9"))
+                 (not (catalog-reg-enrolls-id-p cm tr "sizes" "size.hello2_o1_x64.bytes"))
+                 (not (catalog-reg-enrolls-id-p cm tr "goals" "compile.hello_o1_x64.gc_count")))
+            "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
 ;; Self-test verifying exact legacy hook archive compatibility (`git archive -- lib tools/scripts/check_pre_push.aln` runs `--self-test` without `tools/scripts/perf_guard`).
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
-  (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") fails
+  (let ((f0 (st-chk-cat-enroll fails)))
+  (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
     (let* ((has-lib (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "cat-file" "-e" "HEAD:lib/perf_guard_tradeoff.aln") ""))
            (run-bin (cond ((sh/exec-p "build/alien-run") "build/alien-run")
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
-      (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) fails
+      (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
                (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "legacy hook archive (lib + check_pre_push.aln only, no tools/scripts/perf_guard) passes --self-test" fails))))))
+          (st-chk (fx= (at rr 0) 0) "legacy hook archive (lib + check_pre_push.aln only, no tools/scripts/perf_guard) passes --self-test" f0)))))))
 ;; ===========================================================================
 ;; CLI entry point
 ;; ===========================================================================
