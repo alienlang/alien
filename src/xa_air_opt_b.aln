@@ -62,10 +62,10 @@
         (let ((nblocks (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
           (if (or (fx<= nb 1) (fx<= rem-iters 1)) (cons nblocks t)
             (xa-air-opt-dce-rpo-loop-u nblocks rev-rpo uses1 (fx- rem-iters 1) t)))))))
-;; Counts initial uses and runs the bounded reverse-RPO DCE fixpoint loop.
-(def- xa-air-opt-dce-rpo-loop (blocks rev-rpo rem-iters any-changed)
+;; Counts initial uses (including block-param and instruction `(len-of ...)` peer refs) and runs the bounded reverse-RPO DCE loop.
+(def- xa-air-opt-dce-rpo-loop ((blocks vec) rev-rpo rem-iters any-changed)
   (if (fx<= rem-iters 0) (cons blocks any-changed)
-    (let ((uses-m (xa-air-opt-count-uses-blks blocks 0 (vec-len blocks) (map))))
+    (let ((uses-m (xa-air-opt-dce-count-uses-u blocks 0 (vec-len blocks) (vec) 0 0 (map))))
       (xa-air-opt-dce-rpo-loop-u blocks rev-rpo uses-m rem-iters any-changed))))
 ;; Runs single-pass reverse-RPO effect-safe DCE, using `!map` `xa-air-opt-dce-live-blks` only when all blocks are
 ;; reachable with neither handler blocks nor `h.case` instructions (preserving exact use-count semantics on exceptional CFGs).
@@ -118,8 +118,10 @@
          ((and unused (xa-air-opt-dce-dead-effects-p ins first))
           (xa-air-opt-dce-live-sweep blocks todo bits live edits b insts (fx- i 1)
             (if changed acc (xa-air-opt-dce-copy-suffix iv (fx+ i 1) (fx- (vec-len iv) 1) nil)) t nil 'start))
-         (t (let ((iargs (vec-ref ins 3)) (nacc (if changed (cons ins acc) nil)))
+         (t (let* ((iargs (vec-ref ins 3)) (ifs (vec-ref ins 4)) (nacc (if changed (cons ins acc) nil))
+                   (fwl (if (or (null ifs) (and (null (cdr ifs)) (not (pairp (car ifs))))) nil (xa-air-opt-dce-facts-wl ifs nil))))
               (cond
+                ((not (null fwl)) (xa-air-opt-dce-live-sweep blocks todo bits live edits b insts (fx- i 1) nacc changed (xa-rev-prepend fwl iargs) 'start))
                 ((null iargs) (xa-air-opt-dce-live-sweep blocks todo bits live edits b insts (fx- i 1) nacc changed nil 'start))
                 ((and (null (cdr iargs)) (pairp (car iargs)) (eq (car (car iargs)) 'var))
                  (let* ((nm (cadr (car iargs))) (sl (xa-air-opt-dce-vslot nm)))
@@ -134,9 +136,10 @@
                              (xa-air-list-to-vec acc) (vec-ref blk 5) (vec-ref blk 6)))) edits)))
          (if (null todo)
            (if (fx= (map-len next-edits) 0) (cons blocks nil) (cons (xa-air-opt-h-merge-blks blocks 0 (vec-len blocks) next-edits nil) t))
-           (let* ((next-b (car todo)) ((blk vec) (vec-ref blocks next-b)) ((next-insts vec) (vec-ref blk 4)) (term (vec-ref blk 5)))
+           (let* ((next-b (car todo)) ((blk vec) (vec-ref blocks next-b)) (bps (vec-ref blk 3))
+                  ((next-insts vec) (vec-ref blk 4)) (term (vec-ref blk 5)) (twl (if (null term) nil (vec-ref term 2))))
              (xa-air-opt-dce-live-sweep blocks (cdr todo) bits live next-edits next-b next-insts
-               (fx- (vec-len next-insts) 1) nil nil (if (null term) nil (vec-ref term 2)) 'start)))))))
+               (fx- (vec-len next-insts) 1) nil nil (if (null bps) twl (xa-air-opt-dce-pfacts-wl bps twl)) 'start)))))))
 ;; Start the reverse SSA sweep with no open block and private bitset + fallback mark set.
 (def- xa-air-opt-dce-live-blks (rev-rpo blocks)
   (xa-air-opt-dce-live-sweep blocks rev-rpo (i64-vec-make 256 0) (map) (map) -1 nil -1 nil nil nil 'start))
