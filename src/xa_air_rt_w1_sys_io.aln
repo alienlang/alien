@@ -92,22 +92,23 @@
     '(sys-void close err_wr)
     (xa-air-rt-w1s-rt-b-sys-exec-parent-state-form)))
 
-;; `rt_b_sys_exec` parent-state form: binds every parent-side state slot (stdin cursor, open flags, mmapped out/err buffers, grow_rc, pfd/wst), runs the poll pump, cleans leftover fds, handles grow_rc<0, reaps the child, and hands off to `-result-form`.
+;; `rt_b_sys_exec` parent-state form: binds parent-side state slots (stdin cursor, open flags, 2 KiB stack out/err buffers promoting lazily to mmap, grow_rc, pfd/wst), runs the poll pump, cleans leftover fds, handles grow_rc<0, reaps the child, and hands off to `-result-form`.
 (def- xa-air-rt-w1s-rt-b-sys-exec-parent-state-form ()
   (xa-air-rt-tmpl-s2
     '(let*
        ((sobj0 i64 (- (val->i64 stdin_str) 2)) (sin_len i64 (load i64 (i64->ptr sobj0) 8)) (sin_off i64 0)
-         (in_open i64 0) (out_open i64 1) (err_open i64 1) (out_buf i64 (call "rt_w1s_mmap_anon" 65536 0))
-         (out_used i64 0) (out_cap i64 65536) (err_buf i64 (call "rt_w1s_mmap_anon" 65536 0)) (err_used i64 0)
-         (err_cap i64 65536) (grow_rc i64 0) (pfd i64 (ptr->i64 (alloca 24))) (wst i64 (ptr->i64 (alloca 8))))
+         (in_open i64 0) (out_open i64 1) (err_open i64 1) (out_buf i64 (ptr->i64 (alloca 2048)))
+         (out_used i64 0) (out_cap i64 2048) (err_buf i64 (ptr->i64 (alloca 2048))) (err_used i64 0)
+         (err_cap i64 2048) (grow_rc i64 0) (pfd i64 (ptr->i64 (alloca 24))) (wst i64 (ptr->i64 (alloca 8)))
+         (peek i64 (ptr->i64 (alloca 8))))
        (if (> sin_len 0) (progn (sys-void fcntl in_wr 4 2048) (set! in_open 1)) (sys-void close in_wr))
-       (if (or (<= out_buf 0) (<= err_buf 0)) (set! grow_rc -1) $x0)
+       $x0
        (if (!= in_open 0) (sys-void close in_wr)) (if (!= out_open 0) (sys-void close out_rd))
        (if (!= err_open 0) (sys-void close err_rd))
        (if (< grow_rc 0)
          (progn (sys-void kill pid 9) (while (== (sys wait4 pid wst 0 0) -4) (set! grow_rc grow_rc))
-           (if (> out_buf 0) (sys-void munmap out_buf out_cap))
-           (if (> err_buf 0) (sys-void munmap err_buf err_cap))
+           (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
+           (if (> err_cap 2048) (sys-void munmap err_buf err_cap))
            (if (== grow_rc -2) (call-void "rt_w1s_fatal_sb_mem") (call-void "rt_w1s_io_err")) (ret (nil))))
        (store i64 (i64->ptr wst) 0 0) (while (== (sys wait4 pid wst 0 0) -4) (set! pid pid)) $x1)
     '($x0 $x1)
@@ -147,16 +148,22 @@
                 (call-void "rt_w1s_io_err") (ret (nil))))
       (if (== rc 0) (break)) (set! off (+ off rc)))))
 
-;; Shared `rt_b_sys_exec` pipe-read+grow arm for stdout or stderr.
-;; Relies on enclosing template locals `pfd`, `grow_rc` and its `while` loop `break` context.
+;; Shared `rt_b_sys_exec` pipe-read+grow arm for stdout or stderr (reads into 2 KiB stack buffer; probes 1 byte before mmap promotion so exact-cap EOF never allocates; doubles from 2 KiB -> 4 KiB inside sandbox so small budgets fit).
+;; Relies on enclosing template locals `pfd`, `peek`, `grow_rc` and its `while` loop `break` context.
 (def- xa-air-rt-w1s-exec-read-arm (open-s rev-off rd-s buf-s used-s cap-s ocap-s)
   (xa-air-rt-tmpl-subst '(if (and (!= $__0 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) $__1)) 65535) 0))
-     (progn
-       (if (u> (+ $__2 4096) $__3)
-         (let ((nb i64 (call "rt_w1s_grow_buf" $__4 $__2 $__3 $__5)))
-           (if (<= nb 0) (progn (set! grow_rc nb) (break)))
-           (set! $__4 nb) (set! $__3 (shl $__3 1))))
-       (let ((rrc i64 (sys read $__6 (+ $__4 $__2) 4096)))
+     (if (u>= $__2 $__3)
+       (let ((prc1 i64 (sys read $__6 peek 1)))
+         (if (!= prc1 -4)
+           (if (<= prc1 0) (progn (sys-void close $__6) (set! $__0 0))
+             (let ((nb i64 (call "rt_w1s_grow_buf" $__4 $__2 $__3 (if (> $__5 2048) $__5 0))))
+               (if (<= nb 0) (progn (set! grow_rc nb) (break)))
+               (store i8 (i64->ptr (+ nb $__2)) 0 (load i8 (i64->ptr peek) 0))
+               (set! $__4 nb) (set! $__3 (if (and (== $__3 2048) (!= (tc-load sandbox) 2)) 65536 (shl $__3 1)))
+               (set! $__2 (+ $__2 1))))))
+       (let* ((rem i64 (- $__3 $__2))
+              (want i64 (if (u< rem 4096) rem 4096))
+              (rrc i64 (sys read $__6 (+ $__4 $__2) want)))
          (if (!= rrc -4)
            (if (<= rrc 0) (progn (sys-void close $__6) (set! $__0 0))
              (set! $__2 (+ $__2 rrc))))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list open-s rev-off used-s cap-s buf-s ocap-s rd-s)))
@@ -187,35 +194,42 @@
        $__0
        $__1)) '($__0 $__1) (xa-air-rt-w1s-exec-read-arm 'out_open 6 'out_rd 'out_buf 'out_used 'out_cap 'err_cap) (xa-air-rt-w1s-exec-read-arm 'err_open 14 'err_rd 'err_buf 'err_used 'err_cap 'out_cap)))
 
-;; `rt_b_sys_exec` result form: decodes the wait4 status into (status, sig, code), enforces output-size/sandbox caps, publishes the mmapped out/err buffers to the tc GC slots, and tail-cons-returns `(code out_s err_s)`.
+;; `rt_b_sys_exec` result form: decodes the wait4 status into (status, sig, code), enforces output-size/sandbox caps, publishes mmapped out/err buffers to the tc GC slots, and tail-cons-returns `(code out_s err_s)`.
 (def- xa-air-rt-w1s-rt-b-sys-exec-result-form ()
   '(let*
     ((status i64 (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535))
           (sig i64 (and status 127))
           (code i64 (if (== sig 0) (and (shr status 8) 255) (- 0 sig))))
     (if (or (u> out_used 536870880) (u> err_used 536870880))
-      (progn (if (> out_buf 0) (sys-void munmap out_buf out_cap))
-        (if (> err_buf 0) (sys-void munmap err_buf err_cap)) (call-void "rt_prim_oob") (ret (nil))))
+      (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
+        (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void "rt_prim_oob") (ret (nil))))
     (if (== (tc-load sandbox) 2)
       (let*
-        ((tc i64 (tc-load base)) (need i64 (+ out_used err_used 256))
+        ((tc i64 (tc-load base))
+          (live_m i64 (+ (if (and (> out_used 0) (> out_cap 2048)) out_cap 0)
+                         (if (and (> err_used 0) (> err_cap 2048)) err_cap 0)))
+          (need i64 (+ out_used err_used 256 live_m))
           (used_sb i64 (- (hp-get) (load i64 (i64->ptr (+ tc 408)) 0)))
           (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
         (if (or (u> used_sb mlft) (u> need (- mlft used_sb)))
-          (progn (if (> out_buf 0) (sys-void munmap out_buf out_cap))
-            (if (> err_buf 0) (sys-void munmap err_buf err_cap)) (call-void "rt_w1s_fatal_sb_mem")
+          (progn (if (> out_cap 2048) (sys-void munmap out_buf out_cap))
+            (if (> err_cap 2048) (sys-void munmap err_buf err_cap)) (call-void "rt_w1s_fatal_sb_mem")
             (ret (nil))))))
     (let ((tc i64 (tc-load base)))
-      (if (and (== err_used 0) (> err_buf 0)) (progn (sys-void munmap err_buf err_cap) (set! err_buf 0)))
-      (if (> out_buf 0)
+      (if (and (== out_used 0) (> out_cap 2048)) (progn (sys-void munmap out_buf out_cap) (set! out_cap 2048)))
+      (if (and (== err_used 0) (> err_cap 2048)) (progn (sys-void munmap err_buf err_cap) (set! err_cap 2048)))
+      (if (> out_cap 2048)
         (progn (store i64 (i64->ptr (+ tc 88)) 0 out_buf) (store i64 (i64->ptr (+ tc 312)) 0 out_cap)))
-      (if (> err_buf 0)
+      (if (> err_cap 2048)
         (progn (store i64 (i64->ptr (+ tc 65504)) 0 err_buf) (store i64 (i64->ptr (+ tc 65512)) 0 err_cap)))
-      (let ((out_s val (call "rt_w1s_str_from_buf" out_buf out_used))) (store i64 (i64->ptr (+ tc 88)) 0 0)
-        (store i64 (i64->ptr (+ tc 312)) 0 0) (if (> out_buf 0) (sys-void munmap out_buf out_cap))
+      (let ((out_s val (if (== out_used 0) (data "rt_d_empty") (call "rt_w1s_str_from_buf" out_buf out_used))))
+        (if (> out_cap 2048)
+          (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0)
+                 (sys-void munmap out_buf out_cap)))
         (let ((err_s val (if (== err_used 0) (data "rt_d_empty") (call "rt_w1s_str_from_buf" err_buf err_used))))
-           (store i64 (i64->ptr (+ tc 65504)) 0 0) (store i64 (i64->ptr (+ tc 65512)) 0 0)
-           (if (> err_buf 0) (sys-void munmap err_buf err_cap))
+           (if (> err_cap 2048)
+             (progn (store i64 (i64->ptr (+ tc 65504)) 0 0) (store i64 (i64->ptr (+ tc 65512)) 0 0)
+                    (sys-void munmap err_buf err_cap)))
            (let* ((l1 val (call "rt_b_cons" err_s (nil)))
                   (l2 val (call "rt_b_cons" out_s l1)))
              (tailcall "rt_b_cons" (fix-word (shl code 3)) l2)))))))
@@ -292,12 +306,12 @@
     (parse-s "rt_w1s_mmap_anon" (($x7 nbytes noreserve)) (i64) (attrs noguard)
       "(routine\"rt_w1s_mmap_anon\"(($x7 nbytes noreserve))i64($x8(flags($x12 noreserve 16418 34)m(sys mmap
   0 nbytes 3 flags -1 0))($x14(or(<= m 0)(u> m -4096))-1)(ret m)))")
+    ;; `rt_w1s_grow_buf` contract: `cap == 2048` denotes a caller stack buffer (never munmapped; promotes to 64 KiB mmap outside sandbox or 4 KiB inside sandbox); `cap > 2048` denotes an existing mmap (doubles and munmaps `old_p`, charging `ncap + cap + other_cap` for overlap inside sandbox).
     (parse-s "rt_w1s_grow_buf" (($x7 old_p used cap other_cap)) (i64) (attrs noguard)
-      "(routine\"rt_w1s_grow_buf\"(($x7 old_p used cap other_cap))i64(let((ncap i64(shl cap 1)))($x14(<=
+      "(routine\"rt_w1s_grow_buf\"(($x7 old_p used cap other_cap))i64(let((ncap i64(if(and(== cap 2048)(!=(tc-load sandbox)2))65536(shl cap 1))))($x14(<=
   ncap 0)-1)(if(==(tc-load sandbox)2)($x8(tc(tc-load base)used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc
-  336)0))($x14(u> used_sb mlft)-2)($x9(rem(- mlft used_sb))($x14(or(u> ncap rem)(u> other_cap rem)(u>(+ ncap
-  other_cap)rem))-2))))(let((nbuf i64(call\"rt_w1s_mmap_anon\"ncap 0)))($x14(<= nbuf 0)-1)(if(> used 0)(
-  memcpy(i64->ptr nbuf)(i64->ptr old_p)used))(sys-void munmap old_p cap)(ret nbuf))))")
+  336)0))($x14(u> used_sb mlft)-2)($x9(rem(- mlft used_sb))($x9(old_m(if(> cap 2048)cap 0))($x14(or(u> ncap rem)(u> old_m(- rem ncap))(u> other_cap(-(- rem ncap)old_m)))-2)))))(let((nbuf i64(call\"rt_w1s_mmap_anon\"ncap 0)))($x14(<= nbuf 0)-1)(if(> used 0)(
+  memcpy(i64->ptr nbuf)(i64->ptr old_p)used))(if(> cap 2048)(sys-void munmap old_p cap))(ret nbuf))))")
     (parse-s "rt_w1s_read_stream" ((fd i64)) (val) nil
       "(routine\"rt_w1s_read_stream\"((fd i64))->(val)(let((tc i64(tc-load base))(sbuf ptr(alloca 4096))(lb ptr(
   alloca 8))(off i64 0))($x45(+ tc 65520)0(+ fd 1))($x8(sb_i(ptr->i64 sbuf)lb_i(ptr->i64 lb))(while(< off 4096)

@@ -2689,6 +2689,41 @@
           (xa-air-opt-licm-st-check ok-gf "w2-r1w-gf-del-wl")
           (xa-air-opt-licm-st-check ok-gvn "w2-gvn-o1-store-proj"))))
 
+;; Wave 3 audit mutant-pin checks: single-pred `h.case` R2-GVN/iref fence, vector-mem & cast-free i32 bitmasks,
+;; `r3sd-dom-depths` map/negative-`idom` safety, and linear `r22-s61-params` switch-column promotion.
+(def- xa-air-opt-w3-audit-checks ()
+  (let* ((s-hc "(air-module m (func f ((u val) (x i64) (y i64)) -> (i64) (attrs (effects trap) loop-opt) (block e ((u val) (x i64) (y i64)) (h.case u (foo (j u)) (default (p1))) (jump p1)) (block p1 () (= (s1 i64) (l.mul x y)) (jump (j u))) (block j ((jp val)) (= (s3 i64) (l.mul x y)) (ret s3))))")
+         (p-hc (xa-air-parse-str s-hc))
+         (f-hc (if (xa-air-err-p p-hc) nil (xa-air-opt-r2-gvn-fn (car (xa-air-mod-funcs (cdr p-hc))))))
+         (jb-hc (if (null f-hc) nil (vec-ref (xa-air-fn-blocks f-hc) 2)))
+         (ir-hc (if (null f-hc) (map) (xa-air-r22-iref-blks (xa-air-fn-blocks f-hc) 0 3 (map))))
+         (s-vm "(air-module m (func f ((p ptr) (v (v f64 2))) -> ((v f64 2)) (attrs (effects read write) loop-opt) (block e ((p ptr) (v (v f64 2))) (v.store (type (v f64 2)) p (i 0) v) (= (r (v f64 2)) (v.load (type (v f64 2)) p (i 0))) (ret r))))")
+         (p-vm (xa-air-parse-str s-vm))
+         (f-vm0 (if (xa-air-err-p p-vm) nil (car (xa-air-mod-funcs (cdr p-vm)))))
+         (f-vm1 (if (null f-vm0) nil (xa-air-opt-r2-post-fn-on f-vm0 nil)))
+         (s-i32 "(air-module m (func f ((c b1)) -> (i64) (attrs (effects) loop-opt) (block e ((c b1)) (= (s i64) (l.select c (i 1) (i 2))) (= (r b1) (l.le s (i 2147483647))) (br r ok bad)) (block ok () (ret (i 1))) (block bad () (ret (i 0)))))")
+         (p-i32 (xa-air-parse-str s-i32))
+         (f-i32 (if (xa-air-err-p p-i32) nil (xa-air-opt-r2-post-fn-on (car (xa-air-mod-funcs (cdr p-i32))) nil)))
+         (s-r5 "(air-module m (func f ((x i64)) -> (i64) (attrs (effects) loop-opt) (block e ((x i64)) (= (a i64) (l.sar x (i 33))) (= (r b1) (l.le a (i 2147483647))) (br r ok bad)) (block ok () (ret (i 1))) (block bad () (ret (i 0)))))")
+         (p-r5 (xa-air-parse-str s-r5))
+         (f-r50 (if (xa-air-err-p p-r5) nil (car (xa-air-mod-funcs (cdr p-r5)))))
+         (fl-r5 (if (null f-r50) 0 (xa-air-r5-scan-flags (xa-air-fn-blocks f-r50) 0 3 0)))
+         (f-r51 (if (null f-r50) nil (xa-air-opt-r5-post-fn f-r50)))
+         (idm (put (put (put (map) 0 0) 1 -1) 2 1))
+         (depm (xa-air-r3sd-dom-depths-m '(0 1 2) idm (map)))
+         (depv (xa-air-r3sd-dom-depths '(0 1 2) idm 3))
+         (s-sw "(air-module m (func f ((k i64) (z i64)) -> (i64) (attrs (effects) loop-opt) (block e ((k i64) (z i64)) (switch k ((i 0) (j (i 5) z)) ((i 1) (j (i 7) (i 9))) (default (j (i 11) z)))) (block j ((p0 i64) (p1 i64)) (= (r i64) (l.add p0 p1)) (ret r))))")
+         (p-sw (xa-air-parse-str s-sw))
+         (f-sw (if (xa-air-err-p p-sw) nil (car (xa-air-mod-funcs (cdr p-sw)))))
+         (s61 (if (null f-sw) (map) (let ((bl (xa-air-fn-blocks f-sw))) (xa-air-r22-s61-params bl 0 2 (xa-air-r22-ie-blks bl 0 2 (map)) (map) (map))))))
+    (list
+      (xa-air-opt-licm-st-check (and (not (null jb-hc)) (has ir-hc "j") (fx= (xa-air-opt-st-count-op-insts (xa-air-blk-insts jb-hc) 0 (vec-len (xa-air-blk-insts jb-hc)) "l.mul" 0) 1)) "w3-hcase-1pred-r2gvn")
+      (xa-air-opt-licm-st-check (and (not (null f-vm1)) (fx= (fxand (xa-air-r2p-fn-mask f-vm0) 48) 48) (fx= (xa-air-opt-st-count-op-insts (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-vm1) 0)) 0 (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-vm1) 0))) "v.load" 0) 0)) "w3-r2p-vmem-mask")
+      (xa-air-opt-licm-st-check (and (not (null f-i32)) (fx= (xa-air-opt-st-count-op-insts (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-i32) 0)) 0 (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-i32) 0))) "l.le" 0) 0)) "w3-r2p-i32-select")
+      (xa-air-opt-licm-st-check (and (not (null f-r51)) (not (fx= (fxand fl-r5 32) 0)) (fx= (xa-air-opt-st-count-op-insts (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-r51) 0)) 0 (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f-r51) 0))) "l.le" 0) 0)) "w3-r5-sar-le-mask")
+      (xa-air-opt-licm-st-check (and (fx= (get depm 1) 0) (fx= (get depm 2) 1) (fx= (i64-vec-ref depv 1) 0) (fx= (i64-vec-ref depv 2) 1) (fx= (xa-air-r3sd-nca 2 1 idm depm 16) 1) (fx= (xa-air-r3sd-nca 2 0 idm depv 16) -1)) "w3-r3sd-map-neg-idom")
+      (xa-air-opt-licm-st-check (and (has s61 "p0") (not (has s61 "p1"))) "w3-r22-s61-linear"))))
+
 ;; Direct unit and mutant-pin selftest suite for Big-O compiler helpers (wired into `xa-air-opt-selftest`).
 (def xa-air-opt-bigo-helpers-selftest ()
   (xa-air-opt-licm-st-fails
@@ -2697,7 +2732,8 @@
         (append (xa-air-opt-bigo-order-checks)
           (append (xa-air-opt-bigo-brs-checks)
             (append (xa-air-opt-gvn-legacy-av-checks)
-              (append (xa-air-opt-w2-fev-gvn-checks) (xa-air-opt-ptw-partial-rev-checks)))))))
+              (append (xa-air-opt-w2-fev-gvn-checks)
+                (append (xa-air-opt-ptw-partial-rev-checks) (xa-air-opt-w3-audit-checks))))))))
     nil))
 
 ;; Handler-free `h.case` arm entering a join reachable via normal edges: R3 pred-st-fwd must NOT rewrite the join

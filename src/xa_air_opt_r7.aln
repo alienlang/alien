@@ -2760,7 +2760,7 @@
                    (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
               (if (not (fx= (xa-list-len rpo) nb)) (cons fn pri)
                 (let* ((def-m (nth 0 ps)) (href-m (nth 1 ps)) (has-lh (nth 2 ps)) (has-ult (nth 3 ps)) (has-btrap (nth 4 ps))
-                       (iref-m (if (xa-air-opt-has-handler-p blks 0 nb) (xa-air-r22-iref-blks blks 0 nb (map)) (map))) (has-bp1 (xa-air-opt-sf-has-bp-p blks 1 nb))
+                       (iref-m (xa-air-r22-iref-blks blks 0 nb (map))) (has-bp1 (xa-air-opt-sf-has-bp-p blks 1 nb))
                        (eidx (if (and has-bp1 (or has-lh has-ult (nth 7 ps) (nth 9 ps))) (xa-air-r18rf-build-eidx blks 0 nb (map) (map)) (cons (map) (map))))
                        (s3-m (if has-lh (xa-air-r18rf-entry-s3-map blks def-m vt) (map)))
                        (bp-rm (if (and (nth 7 ps) do-bp (fx= rem 2)) (xa-air-r18rf-bp-solve rpo blks bi preds-m eidx idom vt def-m iref-m rm0) (map)))

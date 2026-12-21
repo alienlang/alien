@@ -1822,24 +1822,21 @@
                            (null (xa-air-v-op-arg2 (nth 1 tas))) (null (xa-air-v-op-arg2 (nth 2 tas)))
                            (not (null (xa-air-r13sg-match-chain iv (vec-len iv) (xa-air-v-op-arg1 (nth 0 tas)) vt))))))))
       (if ok t (xa-air-r13sg-has-cand-p blks (fx+ b 1) nb vt)))))
-(def- xa-air-r13sg-rounds (fn (rem i64) hoist-m)
+;; Run up to `rem` R13 scale-guard hoisting rounds, reusing cached CFG/loop context `cx` across `direct-f` edits.
+(def- xa-air-r13sg-rounds-cx (fn (rem i64) hoist-m cx)
   (if (fx<= rem 0) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (vt (xa-air-fn-valtbl fn)))
-      (if (or (fx< nb 4) (not (xa-air-r13sg-has-cand-p blks 0 nb vt)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
-        (let* ((bi (xa-air-fn-blkidx fn))
-               (pri (xa-air-opt-blks-pri-iv blks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
-          (if (not (fx= (xa-list-len rpo) nb))
-            fn
+      (if (or (fx< nb 4) (not (xa-air-r13sg-has-cand-p blks 0 nb vt)) (and (null cx) (not (xa-air-r4-no-reg-p blks 0 nb)))) fn
+        (let* ((bi (xa-air-fn-blkidx fn)) (pri (if (null cx) (xa-air-opt-blks-pri-iv blks bi) (nth 0 cx)))
+               (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+          (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((it (map)))
-              (if (fx> (map-len it) 0)
-                fn
-                (let* ((pc (xa-air-opt-l-dp-pred-counts-noh blks 0 nb bi (map)))
-                       (uc-m (xa-air-r5-uc-blks blks 0 nb (map)))
-                       (db-m (xa-air-r5ca-def-blks blks 0 nb (map)))
-                       (in-loop-m (xa-air-r13-in-loop-m blks 0 nb bi idom (xa-air-opt-build-rpo-num rpo 0 (map)) preds-m (map)))
+              (if (fx> (map-len it) 0) fn
+                (let* ((pc (if (null cx) (xa-air-opt-l-dp-pred-counts-noh blks 0 nb bi (map)) (nth 1 cx)))
+                       (uc-m (xa-air-r5-uc-blks blks 0 nb (map))) (db-m (xa-air-r5ca-def-blks blks 0 nb (map)))
+                       (in-loop-m (if (null cx) (xa-air-r13-in-loop-m blks 0 nb bi idom (xa-air-opt-build-rpo-num rpo 0 (map)) preds-m (map)) (nth 2 cx)))
                        (hit (xa-air-r13sg-find fn blks 0 nb bi vt pc it uc-m db-m idom in-loop-m hoist-m preds-m)))
-                  (if (null hit)
-                    fn
+                  (if (null hit) fn
                     (let* ((b (nth 0 hit))
                            (tb (nth 1 hit))
                            (fb (nth 2 hit))
@@ -1930,7 +1927,9 @@
                            (b1 (xa-air-r2-apply-edits blks 0 nb ed2 nil))
                            (b2 (if direct-f b1
                                  (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix b1 0 nb nil)) (list cblk))))))
-                      (xa-air-r13sg-rounds (xa-air-opt-rebuild-fn fn b2) (fx- rem 1) hm1))))))))))))
+                      (xa-air-r13sg-rounds-cx (xa-air-opt-rebuild-fn fn b2) (fx- rem 1) hm1 (if direct-f (list pri pc in-loop-m) nil)))))))))))))
+;; Run up to `rem` R13 scale-guard hoisting rounds starting with an unpopulated CFG/loop cache.
+(def- xa-air-r13sg-rounds (fn (rem i64) hoist-m) (xa-air-r13sg-rounds-cx fn rem hoist-m nil))
 (def xa-air-opt-r13-scale-guard-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-r13sg-rounds fn 24 (map))))
 ;; ============================================================================
