@@ -492,10 +492,339 @@
           (return 0)))
       (return -1))))
 
+;; Part 7 of xa-nb-test-mod-src: test script runner modes 1..9 (stale, teardown, late_rx, handoff, deferred, r14, slot_sm, drain, respawn).
+(def xa-nb-test-mod-src-p7 ()
+  '(;; Helper: sets tc.ret and returns 0 (DONE).
+    (def knb_t_done ((tc (slice u8 mut)) (rv i64)) -> i64
+      (put-u64! tc 24 rv)
+      (return 0))
+
+    ;; Helper: sets tc.pc and tc.a0..a2, returns action code.
+    (def knb_t_act ((tc (slice u8 mut)) (act_pc i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
+      (put-u64! tc 8 (bit-and act_pc 65535))
+      (put-u64! tc 88 a0) (put-u64! tc 96 a1) (put-u64! tc 104 a2)
+      (return (shr act_pc 16)))))
+
+;; Part 7b of xa-nb-test-mod-src: test script runner modes 1..5.
+(def xa-nb-test-mod-src-p7b ()
+  '(;; Runs test modes 1..5 (stale_tx_release, teardown_vs_idx, late_rx_reuse, ticket_handoff, deferred_reply_expired).
+    (def knb_test_run_m1_5 ((tc (slice u8 mut)) (st (slice u8 mut)) (tickets (slice u8 mut))) -> i64
+      (let ((_ i64 0) (m i64 (load-u64 tc 0)) (pc i64 (load-u64 tc 8)) (rc i64 (load-u64 tc 16)))
+        ;; mode 1: stale_tx_release_check
+        (if (= m 1)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (progn
+                (if (!= (at st 2562) 0) (return (call-leaf knb_t_done tc -1)))
+                (let ((og i64 (call-leaf knb_test_leaf_ctrl st 8 (shl 2 16) 0)))
+                  (put-u64! tc 112 og) (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 2) 0 og 0)))))
+            (if (= pc 2) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 3) 0 0 0)))
+            (if (= pc 3)
+              (progn
+                (if (!= (call-leaf knb_test_leaf_ctrl st 16 0 0) 1) (return (call-leaf knb_t_done tc -2)))
+                (let ((ng i64 (call-leaf knb_test_leaf_ctrl st 8 (shl 2 16) 0)))
+                  (put-u64! tc 120 ng) (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 4) 0 (load-u64 tc 112) 0)))))
+            (if (= pc 4) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 5) 0 0 0)))
+            (if (= pc 5)
+              (progn
+                (put-u64! tc 128 (call-leaf knb_test_leaf_ctrl st 16 1 (load-u64 tc 120)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 6) 0 (load-u64 tc 120) 0))))
+            (if (= pc 6) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 7) 0 0 0)))
+            (return (call-leaf knb_t_done tc
+                      (if (and (= (load-u64 tc 128) 1) (= (call-leaf knb_test_leaf_ctrl st 0 0 0) 0)) 1 -3)))))
+        ;; mode 2: teardown_vs_idx_race(p0=nic_gen)
+        (if (= m 2)
+          (progn
+            (if (or (= pc 0) (= pc 3))
+              (progn (put-u64! tc 128 (if (= pc 0) 0 1)) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) (+ pc 1)) 0 0 0))))
+            (if (or (= pc 1) (= pc 4))
+              (let* ((dir i64 (load-u64 tc 128)) (si i64 (+ 60 dir))
+                     (tg i64 (call-leaf knb_test_leaf_ctrl st 8 (bit-or (shl (if (= dir 0) 5 7) 16) 1) 0))
+                     (so i64 (* si 40)) (g0 i64 (load-u32 st (+ so 8)))
+                     (g i64 (if (or (= g0 0) (>= g0 8388607)) 1 g0)))
+                (put! st so (if (= dir 0) 1 4)) (put-u16! st (+ so 2) 0) (put-u16! st (+ so 4) 0)
+                (put-u16! st (+ so 6) 1) (put-u32! st (+ so 8) g)
+                (put-u64! st (+ so 16) (load-u64 tc 32)) (put-u64! st (+ so 24) (load-u64 st 17712))
+                (put-u64! st (+ so 32) tg)
+                (put-u64! tc 112 tg) (put-u64! tc 120 g)
+                (return (call-leaf knb_t_act tc (bit-or (shl 1 16) (+ pc 1)) 1 tg 0))))
+            (if (or (= pc 2) (= pc 5))
+              (let ((dir i64 (load-u64 tc 128)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 2 16) (if (= pc 2) 10 11))
+                                   (load-u64 tc 32) (if (= dir 0) 7 8)
+                                   (bit-or (shl (load-u64 tc 120) 8) (+ 60 dir))))))
+            (if (or (= pc 10) (= pc 11))
+              (progn
+                (if (!= rc -1) (return (call-leaf knb_t_done tc (- -10 (load-u64 tc 128)))))
+                (if (= pc 10) (put-u64! tc 128 1))
+                (return (call-leaf knb_t_act tc (bit-or (shl 11 16) (if (= pc 10) 4 6)) 0 0 0))))
+            (if (= pc 6)
+              (let ((tg i64 (call-leaf knb_test_leaf_ctrl st 8 (bit-or (shl 5 16) 1) 0)))
+                (set! _ (call-leaf knb_test_leaf_ctrl st 12 0 0))
+                (put-u64! tc 112 tg)
+                (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 7) 1 tg 0))))
+            (if (= pc 7) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 8) 0 0 0)))
+            (if (= pc 8)
+              (progn
+                (if (!= (call-leaf knb_test_leaf_ctrl st 13 0 0) 1) (return (call-leaf knb_t_done tc -20)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 3 16) 9) 0 0 0))))
+            (if (= pc 9) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 12) 0 0 0)))
+            (return (call-leaf knb_t_done tc
+                      (if (and (= (call-leaf knb_test_leaf_ctrl st 0 0 0) 0)
+                               (= (call-leaf knb_test_leaf_ctrl st 2 1 0) 0)) 1 -21)))))
+        ;; mode 3: late_rx_reuse_check
+        (if (= m 3)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (let ((og i64 (+ (load-u64 st 17688) 1)))
+                (put-u64! st 17688 og)
+                (let ((ng i64 (call-leaf knb_test_leaf_ctrl st 8 (bit-or (shl 2 16) 2) 0)))
+                  (set! _ (call-leaf knb_test_leaf_set_slot st 63 6 (bit-or (shl 64 16) 2) og))
+                  (put-u64! tc 112 ng)
+                  (return (call-leaf knb_t_act tc (bit-or (shl 4 16) 2) 63 0 0)))))
+            (if (= pc 2) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 3) 0 0 0)))
+            (if (= pc 3)
+              (progn
+                (put-u64! tc 120 (call-leaf knb_test_leaf_ctrl st 17 (load-u64 tc 112) 0))
+                (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 4) 2 (load-u64 tc 112) 0))))
+            (if (= pc 4) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 5) 0 0 0)))
+            (return (call-leaf knb_t_done tc
+                      (if (and (= (load-u64 tc 120) 1) (= (call-leaf knb_test_leaf_ctrl st 0 0 0) 0)) 1 -1)))))
+        ;; mode 4: kernel_ticket_handoff_check
+        (if (= m 4)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (progn
+                (if (!= (at tickets (* 56 208)) 0) (return (call-leaf knb_t_done tc -1)))
+                (let ((ag i64 (call-leaf knb_test_leaf_ctrl st 8 (bit-or (shl 4 16) 3) 0))
+                      (bg i64 (call-leaf knb_test_leaf_ctrl st 8 (bit-or (shl 3 16) 4) 0))
+                      (tb i64 (+ (load-u64 tc 64) 1)))
+                  (put-u64! tc 64 tb) (put-u64! tc 112 ag) (put-u64! tc 120 bg) (put-u64! tc 128 tb)
+                  (put-u64! tc 160 56) (put-u64! tc 168 4) (put-u64! tc 176 1) (put-u64! tc 184 0)
+                  (put-u64! tc 192 bg) (put-u64! tc 200 0) (put-u64! tc 208 tb)
+                  (put-u64! tc 216 (+ (load-u64 tc 56) 2000000000))
+                  (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 2) 1 0 0)))))
+            (if (= pc 2) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 3) 0 0 0)))
+            (if (= pc 3)
+              (let ((tx4 i64 (+ 2560 (* 4 1880))))
+                (put-u32! st (+ tx4 80) 56) (put-u64! st (+ tx4 88) rc) (put-u64! st (+ tx4 96) (load-u64 tc 128))
+                (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 4) 3 (load-u64 tc 112) 0))))
+            (if (= pc 4) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 5) 0 0 0)))
+            (if (= pc 5)
+              (let* ((to i64 (* 56 208))
+                     (ok i64 (if (and (= (at tickets to) 1) (= (load-u64 tickets (+ to 40)) (load-u64 tc 128))
+                                      (= (load-u64 tickets (+ to 24)) (load-u64 tc 120))) 1 0)))
+                (put-u64! tc 136 ok)
+                (return (call-leaf knb_t_act tc (bit-or (shl 1 16) 6) 4 (load-u64 tc 120) 0))))
+            (if (= pc 6) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 7) 0 0 0)))
+            (let ((ok i64 (if (and (= (load-u64 tc 136) 1) (= (at tickets (* 56 208)) 0)
+                                   (= (call-leaf knb_test_leaf_ctrl st 0 0 0) 0)) 1 0)))
+              (return (call-leaf knb_t_done tc (if (= ok 1) 1 -2))))))
+        ;; mode 5: deferred_reply_expired_check(p0=dom_id, p1=dom_gen)
+        (if (= m 5)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (progn
+                (if (!= (at tickets (* 50 208)) 0) (return (call-leaf knb_t_done tc -1)))
+                (let ((t1 i64 (+ (load-u64 tc 64) 1)))
+                  (put-u64! tc 64 t1) (put-u64! tc 112 t1) (put-u64! tc 120 (load-u64 tc 80))
+                  (put-u64! tc 160 (bit-or 50 (shl 768 32))) (put-u64! tc 168 0)
+                  (put-u64! tc 176 (load-u64 tc 32)) (put-u64! tc 184 1)
+                  (put-u64! tc 192 (load-u64 tc 40)) (put-u64! tc 200 0) (put-u64! tc 208 t1)
+                  (put-u64! tc 216 (- (load-u64 tc 56) 1000))
+                  (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 2) 1 0 0)))))
+            (if (= pc 2)
+              (progn
+                (put-u64! tc 160 (bit-or (load-u64 tc 32) (shl 50 32)))
+                (put-u64! tc 168 (load-u64 tc 40)) (put-u64! tc 176 rc) (put-u64! tc 184 (load-u64 tc 112))
+                (return (call-leaf knb_t_act tc (bit-or (shl 5 16) 3) 0 0 0))))
+            (if (= pc 3)
+              (progn
+                (if (!= (load-u64 tc 80) (load-u64 tc 120)) (return (call-leaf knb_t_done tc -2)))
+                (put-u64! tc 160 0) (put-u64! tc 168 (+ (load-u64 tc 64) 1))
+                (put-u64! tc 176 (+ (load-u64 tc 56) 2000000000))
+                (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 4) 2 0 0))))
+            (if (= pc 4) (return (call-leaf knb_t_act tc (bit-or (shl 5 16) 5) 0 0 0)))
+            (if (= pc 5)
+              (progn
+                (put-u64! tc 160 1) (put-u64! tc 176 (if (= (load-u64 tc 80) (load-u64 tc 120)) 1 0))
+                (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 6) 2 0 0))))
+            (return (call-leaf knb_t_done tc (if (= rc 1) 1 -3)))))
+        (return (call-leaf knb_t_done tc -99))))))
+
+;; Part 8 of xa-nb-test-mod-src: test script runner modes 6..16 and top-level dispatcher.
+(def xa-nb-test-mod-src-p8 ()
+  '(;; Runs test modes 6..11 (r14, slot_sm, reserve_drain, delayed_respawn, forged_files, rx_forged_dst).
+    (def knb_test_run_m6_11 ((tc (slice u8 mut)) (st (slice u8 mut)) (tickets (slice u8 mut))) -> i64
+      (let ((_ i64 0) (m i64 (load-u64 tc 0)) (pc i64 (load-u64 tc 8)) (rc i64 (load-u64 tc 16)))
+        ;; mode 6: r14_fetch_expire_check
+        (if (= m 6)
+          (progn
+            (if (= pc 0)
+              (progn
+                (put-u64! tc 160 (bit-or (load-u64 tc 32) (shl 25 32)))
+                (put-u64! tc 168 (load-u64 tc 40)) (put-u64! tc 176 (+ (load-u64 tc 64) 1))
+                (put-u64! tc 184 (load-u64 tc 72))
+                (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 3 0 0))))
+            (return (call-leaf knb_t_done tc 1))))
+        ;; mode 7: slot_state_machine_check(p0=nic_gen)
+        (if (= m 7)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (let ((sg i64 (call-leaf knb_test_leaf_ctrl st 18 0 0)))
+                (put-u64! tc 112 (bit-or (shl sg 8) 58)) (put-u64! tc 120 sg)
+                (return (call-leaf knb_t_act tc (bit-or (shl 2 16) 2) (load-u64 tc 32) 7 (load-u64 tc 112)))))
+            (if (= pc 2)
+              (progn
+                (if (!= rc -1) (return (call-leaf knb_t_done tc -1)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 2 16) 3) (load-u64 tc 32) 8 (load-u64 tc 112)))))
+            (if (= pc 3)
+              (progn
+                (if (!= rc -1) (return (call-leaf knb_t_done tc -2)))
+                (put-u64! tc 128 0)
+                (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 4) 0 0 0))))
+            (if (= pc 4)
+              (let ((k i64 (load-u64 tc 128)))
+                (if (= k 0) (set! _ (call-leaf knb_test_leaf_ctrl st 18 1 (load-u64 tc 32))))
+                (if (>= k 6)
+                  (progn (set! _ (call-leaf knb_test_leaf_ctrl st 18 2 0)) (return (call-leaf knb_t_done tc 1))))
+                (let ((ss i64 (if (or (= k 0) (= k 1) (= k 5)) 1 (if (= k 2) 4 (if (= k 3) 3 6))))
+                      (op i64 (if (or (= k 0) (= k 4)) 8 7))
+                      (arg i64 (if (= k 1) (bit-or (shl (+ (load-u64 tc 120) 1) 8) 58) (load-u64 tc 112))))
+                  (put! st (* 58 40) ss)
+                  (if (= k 5) (put! st (+ (+ 2560 (* 6 1880)) 4) 1))
+                  (return (call-leaf knb_t_act tc (bit-or (shl 2 16) 5) (load-u64 tc 32) op arg)))))
+            (if (= pc 5)
+              (let ((k i64 (load-u64 tc 128)))
+                (if (!= rc -1) (return (call-leaf knb_t_done tc (- -3 k))))
+                (put-u64! tc 128 (+ k 1))
+                (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 4) 0 0 0))))
+            (return (call-leaf knb_t_done tc 1))))
+        ;; mode 8: kernel_reserve_drain_check
+        (if (= m 8)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 4 1 0)))
+            (if (= pc 1) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 2) 5 0 0)))
+            (if (= pc 2) (return (call-leaf knb_t_act tc (bit-or (shl 3 16) 3) 0 0 0)))
+            (if (= pc 3) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 4) 4 0 0)))
+            (if (= pc 4) (progn (put-u64! tc 112 rc) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 5) 0 0 0))))
+            (return (call-leaf knb_t_done tc
+                      (if (and (= (load-u64 tc 112) 8) (= (call-leaf knb_test_leaf_ctrl st 0 0 0) 0)) 1 -1)))))
+        ;; mode 9: delayed_respawn_check(p0=old_gen)
+        (if (= m 9)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (progn
+                (set! _ (call-leaf knb_test_leaf_ctrl st 8 (bit-or (shl 7 16) 7) 0))
+                (set! _ (call-leaf knb_test_leaf_ctrl st 14 (load-u64 tc 32) 0))
+                (put-u64! tc 112 (load-u64 tc 80))
+                (return (call-leaf knb_t_act tc (bit-or (shl 4 16) 2) 59 0 0))))
+            (if (= pc 2)
+              (let ((fl i64 (load-u64 tc 144)))
+                (if (!= (load-u64 tc 80) (load-u64 tc 112)) (return (call-leaf knb_t_done tc -1)))
+                (if (or (!= (bit-and fl 4) 0) (= (bit-and fl 8) 0)) (return (call-leaf knb_t_done tc -2)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 3) 0 0 0))))
+            (return (call-leaf knb_t_done tc
+                      (if (and (= (call-leaf knb_test_leaf_ctrl st 1 0 0) 64)
+                               (= (call-leaf knb_test_leaf_ctrl st 0 0 0) 0)) 1 -3)))))
+        ;; mode 10: forged_files_inject
+        (if (= m 10)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 7 0 0)))
+            (if (= pc 1)
+              (progn
+                (if (< rc 0) (return (call-leaf knb_t_done tc rc)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 3 16) 2) 0 0 0))))
+            (return (call-leaf knb_t_done tc 1))))
+        ;; mode 11: rx_forged_dst_inject
+        (if (= m 11)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 8 0 0)))
+            (if (= pc 1)
+              (progn
+                (if (< rc 0) (return (call-leaf knb_t_done tc rc)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 4 16) 2) 57 0 0))))
+            (return (call-leaf knb_t_done tc 1))))
+        (return (call-leaf knb_t_done tc -99))))))
+
+;; Part 8b of xa-nb-test-mod-src: test script runner modes 12..16 and top-level dispatcher.
+(def xa-nb-test-mod-src-p8b ()
+  '(;; Runs test modes 12..16 (rx_overflow, draining_timer_wake, gated_reset_closed, cut1, stepc_cut1) and dispatches all 16.
+    (def knb_test_leaf_run_step ((tc (slice u8 mut)) (st (slice u8 mut)) (tickets (slice u8 mut))) -> i64
+      (if (or (< (len tc) 256) (< (len st) 17752) (< (len tickets) 13312)) (return 0))
+      (let ((m i64 (load-u64 tc 0)) (pc i64 (load-u64 tc 8)) (rc i64 (load-u64 tc 16)))
+        (if (<= m 5) (return (call-leaf knb_test_run_m1_5 tc st tickets)))
+        (if (<= m 11) (return (call-leaf knb_test_run_m6_11 tc st tickets)))
+        ;; mode 12: rx_used_len_overflow_check
+        (if (= m 12)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 6 0 0)))
+            (if (= pc 1) (return (call-leaf knb_t_act tc (bit-or (shl 6 16) 2) 0 0 0)))
+            (let ((fl i64 (load-u64 tc 144)))
+              (return (call-leaf knb_t_done tc
+                        (if (and (!= (bit-and fl 1) 0) (= (load-u32 st 17736) 0) (!= (at st (* 56 40)) 6)) 1 -1))))))
+        ;; mode 13: draining_timer_wake_check
+        (if (= m 13)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (let ((dl i64 (call-leaf knb_test_leaf_ctrl st 9 0 0)))
+                (if (u< dl 2) (return (call-leaf knb_t_done tc -1)))
+                (put-u64! tc 112 dl) (put-u64! tc 120 0)
+                (return (call-leaf knb_t_act tc (bit-or (shl 7 16) 2) (- dl 1) 1 0))))
+            (if (= pc 2)
+              (let ((fl i64 (load-u64 tc 144)) (att i64 (load-u64 tc 120)) (dl i64 (load-u64 tc 112)))
+                (if (!= (bit-and fl 2) 0)
+                  (if (< (+ att 1) 8)
+                    (progn (put-u64! tc 120 (+ att 1))
+                           (return (call-leaf knb_t_act tc (bit-or (shl 7 16) 2) (- dl 1) 1 0)))
+                    (return (call-leaf knb_t_done tc -2))))
+                (return (call-leaf knb_t_act tc (bit-or (shl 7 16) 3) dl 0 0))))
+            (return (call-leaf knb_t_done tc (if (!= (bit-and (load-u64 tc 144) 2) 0) 1 -3)))))
+        ;; mode 14: gated_reset_closed_nic_check
+        (if (= m 14)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 1) 0 0 0)))
+            (if (= pc 1)
+              (progn
+                (if (!= (load-u32 st 17736) 0) (return (call-leaf knb_t_done tc -1)))
+                (put-u64! tc 112 (load-u64 st 17712))
+                (return (call-leaf knb_t_act tc (bit-or (shl 8 16) 2) 0 0 0))))
+            (if (= pc 2) (return (call-leaf knb_t_act tc (bit-or (shl 11 16) 3) 0 0 0)))
+            (return (call-leaf knb_t_done tc
+                      (if (and (= (load-u64 st 17712) (load-u64 tc 112))
+                               (= (load-u32 st 17740) 0) (= (load-u32 st 17736) 0)) 1 -2)))))
+        ;; mode 15: consent_tx_cut1_check
+        (if (= m 15)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 9 0 0)))
+            (if (= pc 1) (return (call-leaf knb_t_act tc (bit-or (shl 2 16) 2) rc 7 256)))
+            (if (= pc 2) (progn (put-u64! tc 112 rc) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 3) 9 2 0))))
+            (return (call-leaf knb_t_done tc (if (= rc 1) 1 (load-u64 tc 112))))))
+        ;; mode 16: consent_stepc_cut1_race
+        (if (= m 16)
+          (progn
+            (if (= pc 0) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 1) 9 1 0)))
+            (if (= pc 1)
+              (progn
+                (if (< rc 0) (return (call-leaf knb_t_done tc rc)))
+                (return (call-leaf knb_t_act tc (bit-or (shl 9 16) 2) 0 0 0))))
+            (if (= pc 2) (return (call-leaf knb_t_act tc (bit-or (shl 10 16) 3) 9 3 0)))
+            (return (call-leaf knb_t_done tc rc))))
+        (return (call-leaf knb_t_done tc -99))))))
+
 ;; Combined xa-nb-test-mod-src Typed Alien-S leaf definitions.
 (def xa-nb-test-mod-src ()
   (append (xa-nb-test-mod-src-p1) (xa-nb-test-mod-src-p2) (xa-nb-test-mod-src-p3)
-          (xa-nb-test-mod-src-p4) (xa-nb-test-mod-src-p5) (xa-nb-test-mod-src-p6)))
+          (xa-nb-test-mod-src-p4) (xa-nb-test-mod-src-p5) (xa-nb-test-mod-src-p6)
+          (xa-nb-test-mod-src-p7) (xa-nb-test-mod-src-p7b) (xa-nb-test-mod-src-p8)
+          (xa-nb-test-mod-src-p8b)))
 
 ;; Emits the test-only NetBroker leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
 (def xa-nb-test-emit (raw wrapper dump) !fs-rw
