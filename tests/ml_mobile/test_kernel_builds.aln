@@ -69,7 +69,8 @@
         (cons "guard-aln" (list "tests/ml_mobile/rt_guard_test.aln"))
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
-        (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
+        (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
 
 ;; The files of one input group; an unknown group is an error.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
@@ -667,9 +668,9 @@
         (nonblank (cdr ls))
         (cons t1 (nonblank (cdr ls)))))))
 
-;; The object names the archive must hold, one per unit, sorted.
+;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S open_native_{fits,proc}.o, sorted.
 (def- expected-members () -> (list str)
-  (s/sort-strings (member-names (units))))
+  (s/sort-strings (append (list "open_native_fits.o" "open_native_proc.o") (member-names (units)))))
 
 ;; Each unit's object name (ampk_x.c -> ampk_x.o).
 (def- member-names ((us (list (pair str str)))) -> (list str)
@@ -863,7 +864,10 @@
                    (print-err (cat "[FAIL] shipped-object audit: " (cat (str (car real)) " forbidden instructions in libampk.a objects")))
                    1)
                   (t (print "[PASS] shipped-object audit: libampk.a holds one member per unit and no forbidden instruction")
-                     (archive-link-tests dir)))
+                     (let ((fa (tc/audit-freestanding-targets (input-of "open-native")
+                                 (list "x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
+                                       "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") dir)))
+                       (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark))) (archive-link-tests dir)))))
                 (fx+ (fx+ (layout-fixtures) (if (null cl) 0 (decoded-canaries cl od dir)))
                 (cond
                   ((null cl) (skip "shipped-object audit canary: clang not found"))

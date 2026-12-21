@@ -9,7 +9,9 @@
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
 ;;;     --src <file.aln> --quoted-def <def> --out <out.o> \
-;;;     [--alien <path>] [--verifier <path>] [--target <x86-64-none|aarch64-none>] [--format <auto|elf64|macho64>]
+;;;     [--alien <path>] [--verifier <path>] [--target <x86-64-none|aarch64-none>] \
+;;;     [--format <auto|elf64|macho64>] [--visibility <default|hidden>] \
+;;;     [--platform <macos|ios|iossim>] [--minos <major[.minor[.patch]]>]
 
 (import sh :as sh)
 (import str :as s)
@@ -118,7 +120,8 @@
         (t (elf-scan-syms b sym-off sym-ent sym-cnt str-off str-lim text-idx (fx+ i 1) acc))))))
 
 ;; Builds Mach-O nlist_64 table and 8-byte-aligned string table (leading NUL + NUL-terminated symbols).
-(def- macho-build-syms ((syms (list (pair str i64))) (str-acc (list str)) (str-pos i64) (nl-acc (list str))) -> (pair str str)
+;; When hidden is true, sets N_PEXT (0x1F = N_SECT|N_EXT|N_PEXT) so symbols stay private to the linked image.
+(def- macho-build-syms ((syms (list (pair str i64))) (hidden bool) (str-acc (list str)) (str-pos i64) (nl-acc (list str))) -> (pair str str)
   (if (null syms)
     (let ((pad (fx- (align-up str-pos 8) str-pos)))
       (cons (bytes-concat (reverse nl-acc))
@@ -126,16 +129,54 @@
     (let* ((sym (car syms))
            (nm (car sym))
            (val (cdr sym))
-           ;; nlist_64: n_strx(u32), n_type(u8)=0x0F (N_SECT|N_EXT), n_sect(u8)=1, n_desc(u16)=0, n_value(u64)
-           (nl (bytes-concat (list (u32-le-s str-pos) (bytes-byte 15) (bytes-byte 1) (u16-le-s 0) (u64-le-s val)))))
-      (macho-build-syms (cdr syms)
+           (ntype (if hidden 31 15))
+           ;; nlist_64: n_strx(u32), n_type(u8)=0x0F (default) or 0x1F (private external), n_sect(u8)=1, n_desc(u16)=0, n_value(u64)
+           (nl (bytes-concat (list (u32-le-s str-pos) (bytes-byte ntype) (bytes-byte 1) (u16-le-s 0) (u64-le-s val)))))
+      (macho-build-syms (cdr syms) hidden
                         (cons (bytes-byte 0) (cons nm str-acc))
                         (fx+ str-pos (fx+ (len nm) 1))
                         (cons nl nl-acc)))))
 
-;; Validates a freestanding ELF64 ET_REL leaf object (0 relocs, 0 undefs, .text only) and converts it to Mach-O 64.
-;; When emit-macho is nil, runs the exact same structural validation and returns "".
-(def- elf64-verify-or-macho64 ((elf-bytes str) (emit-macho bool)) -> str
+;; Rewrites ELF64 symtab entries to set st_other = STV_HIDDEN (2) on global defined .text symbols.
+(def- elf-hide-symtab-loop ((b str) (sym-off i64) (sym-ent i64) (sym-cnt i64) (text-idx i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i sym-cnt)
+    (bytes-concat (reverse acc))
+    (let* ((p (fx+ sym-off (fx* i sym-ent)))
+           (st-info (byte b (fx+ p 4)))
+           (st-shndx (u16-le b (fx+ p 6)))
+           (bind (fxshr st-info 4))
+           (stype (fxand st-info 15))
+           (ent (if (and (fx= bind 1) (fx= st-shndx text-idx) (or (fx= stype 2) (fx= stype 0)))
+                  (bytes-concat (list (sub b p (fx+ p 5)) (bytes-byte 2) (sub b (fx+ p 6) (fx+ p sym-ent))))
+                  (sub b p (fx+ p sym-ent)))))
+      (elf-hide-symtab-loop b sym-off sym-ent sym-cnt text-idx (fx+ i 1) (cons ent acc)))))
+
+;; Parses a Mach-O minos version string "M", "M.m", or "M.m.p" into ((M << 16) | (m << 8) | p).
+(def- parse-minos-u32 ((v str)) -> i64
+  (let* ((d1 (string-find v "." 0))
+         (d2 (if (fx< d1 0) -1 (string-find v "." (fx+ d1 1))))
+         (d3 (if (fx< d2 0) -1 (string-find v "." (fx+ d2 1))))
+         (maj (s/parse-uint (if (fx< d1 0) v (sub v 0 d1))))
+         (min (cond ((fx< d1 0) 0)
+                    ((fx< d2 0) (s/parse-uint (sub v (fx+ d1 1) (len v))))
+                    (t (s/parse-uint (sub v (fx+ d1 1) d2)))))
+         (pat (if (fx< d2 0) 0 (s/parse-uint (sub v (fx+ d2 1) (len v))))))
+    (if (or (fx>= d3 0) (null maj) (null min) (null pat)
+            (fx> maj 65535) (fx> min 255) (fx> pat 255))
+      (error (cat "build_fs_leaf_obj: invalid --minos version: " v))
+      (fxor (fxshl maj 16) (fxor (fxshl min 8) pat)))))
+
+;; Maps --platform (macos, ios, iossim) to Mach-O LC_BUILD_VERSION platform id.
+(def- macho-platform-id ((plat str)) -> i64
+  (cond
+    ((equal plat "macos") 1)
+    ((equal plat "ios") 2)
+    ((equal plat "iossim") 7)
+    (t (error (cat "build_fs_leaf_obj: invalid --platform: " plat)))))
+
+;; Validates a freestanding ELF64 ET_REL leaf object (0 relocs, 0 undefs, .text only), optionally applying
+;; STV_HIDDEN (ELF64) or converting to Mach-O 64 (with N_PEXT, platform, and minos).
+(def- elf64-verify-or-emit ((elf-bytes str) (emit-macho bool) (hidden bool) (plat-id i64) (minos-u32 i64)) -> str
   (let* ((n (len elf-bytes))
          (_h0 (if (or (fx< n 64)
                       (not (fx= (byte elf-bytes 0) 127))
@@ -185,6 +226,7 @@
          (str-sz (nth 3 strsec))
          (_tc (if (or (fx<= text-sz 0) (fx< text-off 0) (fx> (fx+ text-off text-sz) n)
                       (fx< sym-ent 24) (fx< sym-off 0) (fx> (fx+ sym-off sym-sz) n)
+                      (not (fx= (fxmod sym-sz sym-ent) 0))
                       (fx< str-off 0) (fx> (fx+ str-off str-sz) n))
                 (error "build_fs_leaf_obj: empty .text or invalid ELF64 section bounds")
                 t))
@@ -194,9 +236,13 @@
                 (error "build_fs_leaf_obj: no global .text symbols found")
                 t)))
     (if (not emit-macho)
-      ""
+      (if (not hidden)
+        ""
+        (let* ((sym-cnt (fx/ sym-sz sym-ent))
+               (new-syms (elf-hide-symtab-loop elf-bytes sym-off sym-ent sym-cnt text-idx 0 nil)))
+          (bytes-concat (list (sub elf-bytes 0 sym-off) new-syms (sub elf-bytes (fx+ sym-off sym-sz) n)))))
       (let* ((text-bytes (sub elf-bytes text-off (fx+ text-off text-sz)))
-             (sym-pair (macho-build-syms syms (list (bytes-byte 0)) 1 nil))
+             (sym-pair (macho-build-syms syms hidden (list (bytes-byte 0)) 1 nil))
              (nlists (car sym-pair))
              (strtab (cdr sym-pair))
              (strtab-sz (len strtab))
@@ -221,8 +267,8 @@
             (fixed-str-s "__text" 16) (fixed-str-s "__TEXT" 16)
             (u64-le-s 0) (u64-le-s text-sz) (u32-le-s fileoff) (u32-le-s 5)
             (u32-le-s 0) (u32-le-s 0) (u32-le-s 2147484672) (zeros-s 12)
-            ;; LC_BUILD_VERSION (24 bytes): PLATFORM_MACOS (1), minos 14.0.0
-            (u32-le-s 50) (u32-le-s 24) (u32-le-s 1) (u32-le-s 917504) (u32-le-s 0) (u32-le-s 0)
+            ;; LC_BUILD_VERSION (24 bytes): platform (macos=1, ios=2, iossim=7), minos
+            (u32-le-s 50) (u32-le-s 24) (u32-le-s plat-id) (u32-le-s minos-u32) (u32-le-s 0) (u32-le-s 0)
             ;; LC_SYMTAB (24 bytes)
             (u32-le-s 2) (u32-le-s 24) (u32-le-s sym-fileoff) (u32-le-s nsyms) (u32-le-s str-fileoff) (u32-le-s strtab-sz)
             ;; LC_DYSYMTAB (80 bytes)
@@ -235,7 +281,8 @@
 ;; CLI parsing & atomic build/verify orchestration
 ;; ---------------------------------------------------------------------------
 
-;; Parses CLI flags (--src, --quoted-def, --out, --alien, --verifier, --target/--fs-target, --format).
+;; Parses CLI flags (--src, --quoted-def, --out, --alien, --verifier, --target/--fs-target,
+;; --format, --visibility, --platform, --minos).
 (def- parse-args ((av (list str)) (opts (map str str))) -> (map str str)
   (if (null av)
     opts
@@ -250,7 +297,8 @@
            (cond
              ((or (equal k "--src") (equal k "--quoted-def") (equal k "--out")
                   (equal k "--alien") (equal k "--verifier") (equal k "--fs-target")
-                  (equal k "--target") (equal k "--format"))
+                  (equal k "--target") (equal k "--format") (equal k "--visibility")
+                  (equal k "--platform") (equal k "--minos"))
               (parse-args rest (put opts (if (equal k "--fs-target") "--target" k) v)))
              (t (error (cat "build_fs_leaf_obj: unknown option " k))))))))))
 
@@ -290,19 +338,33 @@
                   (error (cat "build_fs_leaf_obj: required --strict-unpriv verifier not executable: " verifier))
                   t))
          (tgt-opt (map-get-or opts "--target" ""))
-         (arch (if (fx> (len tgt-opt) 0) "" (detect-uname "-m" "x86_64")))
+         (arch (if (fx> (len tgt-opt) 0) "" (detect-uname "-m" "")))
          (tgt
            (cond
              ((fx> (len tgt-opt) 0) tgt-opt)
              ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-none")
-             (t "x86-64-none")))
+             ((or (equal arch "x86_64") (equal arch "amd64")) "x86-64-none")
+             (t (error (cat "build_fs_leaf_obj: unsupported host architecture: " arch)))))
          (fmt-opt (map-get-or opts "--format" "auto"))
-         (os-nm (if (equal fmt-opt "auto") (detect-uname "-s" "Linux") ""))
+         (os-nm (if (equal fmt-opt "auto") (detect-uname "-s" "") ""))
          (fmt (cond
                 ((equal fmt-opt "elf64") "elf64")
                 ((equal fmt-opt "macho64") "macho64")
-                ((equal fmt-opt "auto") (if (equal os-nm "Darwin") "macho64" "elf64"))
+                ((equal fmt-opt "auto")
+                 (cond
+                   ((equal os-nm "Darwin") "macho64")
+                   ((fx> (len os-nm) 0) "elf64")
+                   (t (error "build_fs_leaf_obj: unable to detect host OS via uname -s"))))
                 (t (error (cat "build_fs_leaf_obj: invalid --format: " fmt-opt)))))
+         (vis-opt (map-get-or opts "--visibility" "default"))
+         (hidden (cond
+                   ((equal vis-opt "default") nil)
+                   ((equal vis-opt "hidden") t)
+                   (t (error (cat "build_fs_leaf_obj: invalid --visibility: " vis-opt)))))
+         (plat-opt (map-get-or opts "--platform" "macos"))
+         (plat-id (macho-platform-id plat-opt))
+         (minos-opt (map-get-or opts "--minos" (if (equal plat-opt "macos") "14.0" "15.0")))
+         (minos-u32 (parse-minos-u32 minos-opt))
          (tok (s/bytes-to-hex (sys-random-bytes 8)))
          (tmp-elf (cat out ".tmp." tok ".elf.o"))
          (tmp-mir (cat out ".tmp." tok ".mir"))
@@ -326,19 +388,20 @@
               (progn
                 (sys-unlink tmp-elf)
                 (error (cat "build_fs_leaf_obj: read failed: " (str (at tr-elf 1)))))
-              (let ((elf-data (at tr-elf 1)))
-                (if (equal fmt "elf64")
-                  (let ((tr-chk (xa-try (lambda () -> str (elf64-verify-or-macho64 elf-data nil)))))
-                    (if (not (eq (at tr-chk 0) 'ok))
-                      (progn
-                        (sys-unlink tmp-elf)
-                        (error (str (at tr-chk 1))))
-                      (publish-atomic! tmp-elf out)))
-                  (let* ((_u1 (sys-unlink tmp-elf))
-                         (macho-data (elf64-verify-or-macho64 elf-data t))
-                         (tr-w (xa-try (lambda () -> bool (write-file tmp-out macho-data)))))
-                    (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
-                      (progn
-                        (sys-unlink tmp-out)
-                        (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
-                      (publish-atomic! tmp-out out))))))))))))
+              (let* ((elf-data (at tr-elf 1))
+                     (tr-out (xa-try (lambda () -> str
+                                       (elf64-verify-or-emit elf-data (equal fmt "macho64") hidden plat-id minos-u32)))))
+                (if (not (eq (at tr-out 0) 'ok))
+                  (progn
+                    (sys-unlink tmp-elf)
+                    (error (str (at tr-out 1))))
+                  (let ((out-bytes (at tr-out 1)))
+                    (if (and (equal fmt "elf64") (not hidden))
+                      (publish-atomic! tmp-elf out)
+                      (let* ((_u1 (sys-unlink tmp-elf))
+                             (tr-w (xa-try (lambda () -> bool (write-file tmp-out out-bytes)))))
+                        (if (or (not (eq (at tr-w 0) 'ok)) (not (at tr-w 1)))
+                          (progn
+                            (sys-unlink tmp-out)
+                            (error (cat "build_fs_leaf_obj: write failed: " tmp-out)))
+                          (publish-atomic! tmp-out out))))))))))))))

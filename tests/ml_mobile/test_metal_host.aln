@@ -20,7 +20,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/metal_host_test.c"))
         (cons "rt-metal" (list "tests/ml_mobile/rt_metal_host.aln"))
-        (cons "rt-metal-abi" (list "tests/ml_mobile/rt_metal_host_abi.aln"))))
+        (cons "rt-metal-abi" (list "tests/ml_mobile/rt_metal_host_abi.aln"))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -287,15 +288,18 @@
         (compile-c-objs cc flags (cdr srcs) dir tag (cons o acc))
         (cons nil (list (at r 2)))))))
 
-;; Build pure-Alien rt_metal_host.aln once to a host relocatable object; returns (status . obj-path).
+;; Build pure-Alien rt_metal_host.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
 (def- build-rt-metal-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let ((tgt (tc/host-alien-target)))
     (if (equal tgt "")
       (cons (tc/skip "metal host pure-Alien harness: unsupported host target") "")
       (let* ((obj (cat dir "/rt_metal_host.o"))
-             (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir"
-                                   "--caps" "ffi,io,fs-ro" "--target" tgt
-                                   "--file" (input-of "rt-metal") "--out-obj" obj) "")))
+             (r0 (tc/build-open-native-pair (input-of "open-native") tgt dir))
+             (r (if (fx= (at r0 0) 0)
+                  (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--verify-ir"
+                                     "--caps" "ffi,io,fs-ro" "--target" tgt
+                                     "--file" (input-of "rt-metal") "--out-obj" obj) "")
+                  r0)))
         (if (fx= (at r 0) 0)
           (cons 0 obj)
           (progn (print-err (cat "[FAIL] rt_metal_host.o build: " (cat (at r 1) (at r 2)))) (cons 1 "")))))))
@@ -437,7 +441,7 @@
                  c4))
            (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
            (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
-           (shared (if (car ro) (append (cdr ro) (append (list wb-o dp-o i8-o fenv-o) mac-objs)) nil))
+           (shared (if (car ro) (append (cdr ro) (append (append (tc/open-native-objs dir) (list wb-o dp-o i8-o fenv-o)) mac-objs)) nil))
            (l-al (if (car ro)
                    (sh/exec-cmd (cons cc (append extra (cons rt-obj (append shared (append (tc/host-link-libs) (list "-o" bin-al)))))) "")
                    (vec 1 "" (car (cdr ro))))))
