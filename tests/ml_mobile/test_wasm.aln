@@ -19,7 +19,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "timing" (list "examples/ml_mobile/web/timing.html"))
-        (cons "driver" (list "tests/ml_mobile/wasm_protocol_shim.mjs"))))
+        (cons "driver" (list "tests/ml_mobile/wasm_protocol_shim.mjs"))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -240,9 +241,12 @@
                                      "  for (int32_t i = 0; i < v; i++) { uint32_t u = 0; memcpy(&u, lg + i, 4); h ^= (uint64_t)u; h *= 1099511628211ull; }\n"
                                      "  printf(\"%016llx\\n\", (unsigned long long)h); ampk_close(m); return 0;\n"
                                      "}\n")))
-             (c (sh/exec-cmd (cons cl (append (tc/prod-flags)
-                                              (append (list "-O2" src)
-                                                      (append (native-oracle-srcs) (list "-pthread" "-lm" "-o" bin))))) ""))
+             (c0 (tc/build-open-native-pair (input-of "open-native") (tc/host-alien-target) dir))
+             (c (if (fx= (at c0 0) 0)
+                  (sh/exec-cmd (cons cl (append (tc/prod-flags)
+                                                (append (cons "-O2" (cons src (tc/open-native-objs dir)))
+                                                        (append (native-oracle-srcs) (list "-pthread" "-lm" "-o" bin))))) "")
+                  c0))
              (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin llama-p) "") c)))
         (if (fx= (at r 0) 0) (cons t (s/trim (at r 1))) (cons nil (cat (at r 1) (at r 2))))))))
 

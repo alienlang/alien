@@ -41,7 +41,8 @@
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "a64-bridge" (list "tests/ml_mobile/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/rt_runtime_a64.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))))
+        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
 
 ;; Lookup helpers.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
@@ -1007,7 +1008,7 @@
          (srcs (if wrap (append base-srcs (inputs-of "interpose")) base-srcs))
          (c3 (if (fx= (at c2b 0) 0)
                (sh/exec-cmd (cons cc (append base (append wrap-flags (append srcs
-                                    (append (list aobj dp-o i8-o fenv-o) (append (tc/host-link-libs) (list "-o" bin))))))) "")
+                                    (append (cons aobj (append (tc/open-native-objs dir) (list dp-o i8-o fenv-o))) (append (tc/host-link-libs) (list "-o" bin))))))) "")
                c2b)))
     (if (fx= (at c3 0) 0)
       (cons t bin)
@@ -1153,7 +1154,7 @@
                      (tc/skip "l2-pad: unsupported host target for Alien native object link"))))
       (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
              (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
-             (aux (list (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat dir "/afenv_clang_o2.o"))))
+             (aux (append (tc/open-native-objs dir) (list (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat dir "/afenv_clang_o2.o")))))
         (if (or (null objs) (fx= (len (input-of "rt-mod")) 0))
           (progn (print-err "[FAIL] runtime shared C object build failed") 1)
           (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt "ffi,io" (input-of "rt-e2e")
@@ -1488,11 +1489,15 @@
               (gcc-opt (sh/sys-which "gcc"))
               (cl (if (null cl-opt) "" cl-opt))
               (ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
-              (aobj (if (or (equal cl "") (equal tgt "")) ""
+              (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
+                      (tc/build-open-native-pair (input-of "open-native") tgt dir)))
+              (op-ok (fx= (at op-r 0) 0))
+              (_op-e (if op-ok nil (print-err (cat "[FAIL] open_native_{fits,proc}.o build: " (at op-r 2)))))
+              (aobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
                       (compile-alien-obj "rt_runtime_alien" "ffi,io,fs-ro,actors" (input-of "rt-al") (cat dir "/rt_runtime_alien.o") tgt)))
-              (sobj (if (or (equal cl "") (equal tgt "")) ""
+              (sobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
                       (compile-alien-obj "rt_runtime_state" "ffi,io,fs" (input-of "rt-st") (cat dir "/rt_runtime_state.o") tgt)))
-              (hobj (if (or (not is-linux) (equal cl "") (equal tgt "")) ""
+              (hobj (if (or (not is-linux) (equal cl "") (equal tgt "") (not op-ok)) ""
                       (compile-alien-obj "rt_hot_alloc" "ffi,io,fs-ro" (input-of "rt-hot") (cat dir "/rt_hot_alloc.o") tgt)))
               (pa-srcs (inputs-of "harness"))
               (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir "clang_o2")))
