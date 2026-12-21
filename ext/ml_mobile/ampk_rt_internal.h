@@ -212,6 +212,12 @@ static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
 #define AMPK_INTERNAL
 #endif
 
+/* Shared freestanding Typed Alien-S Linux sysfs/proc u64 parser (open_native_proc.o). */
+#if defined(__linux__) && !defined(__wasm__)
+AMPK_INTERNAL int64_t ampk_open_parse_u64(const char *src, int64_t slen, int64_t pos, int64_t mode,
+                                          uint64_t *out, int64_t olen);
+#endif
+
 /* Freestanding layout & tokenizer validation & execution helpers (ampk_run.c). */
 AMPK_INTERNAL int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes,
                                       uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);

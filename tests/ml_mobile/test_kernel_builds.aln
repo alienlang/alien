@@ -70,7 +70,8 @@
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "wasm-harness" (list "tests/ml_mobile/harness_wasm.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))
-        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))))
+        (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; The files of one input group; an unknown group is an error.
 (def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
@@ -668,9 +669,10 @@
         (nonblank (cdr ls))
         (cons t1 (nonblank (cdr ls)))))))
 
-;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S open_native_{fits,proc}.o, sorted.
+;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S open/metal leaves, sorted.
 (def- expected-members () -> (list str)
-  (s/sort-strings (append (list "open_native_fits.o" "open_native_proc.o") (member-names (units)))))
+  (s/sort-strings (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o")
+                          (member-names (units)))))
 
 ;; Each unit's object name (ampk_x.c -> ampk_x.o).
 (def- member-names ((us (list (pair str str)))) -> (list str)
@@ -864,7 +866,7 @@
                    (print-err (cat "[FAIL] shipped-object audit: " (cat (str (car real)) " forbidden instructions in libampk.a objects")))
                    1)
                   (t (print "[PASS] shipped-object audit: libampk.a holds one member per unit and no forbidden instruction")
-                     (let ((fa (tc/audit-freestanding-targets (input-of "open-native")
+                     (let ((fa (tc/audit-freestanding-targets (input-of "open-native") (input-of "metal-native")
                                  (list "x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
                                        "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") dir)))
                        (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark))) (archive-link-tests dir)))))
@@ -1574,65 +1576,44 @@
                      (fx+ (fenv-report "dispatch test aarch64 cortex-a76" dc (list qemu "-cpu" "cortex-a76" dbin "dotprod" "1" "0"))
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "i8mm" "1" "1"))))))))))
 
-;; Host-sysroot-stubbed component reservations (Section 7.11, synced with bench/ml_mobile/size_report.aln):
-;;   - W2 Apple/Android glue reserve (4,000 B: W2 text kernels + BPE encode, W5 speech/Whisper and W6 vision are landed
-;;     and measured)
-;;   - hosted open+pool+ffi reserve (25,500 B: conservative 125% of hosted x86-64 -Os text+data, synced with size_report.aln)
+;; Host-sysroot-stubbed component reserves (Section 7.11): 4,000 B Apple/Android glue +
+;; 25,500 B fixed hosted POSIX open+pool+ffi reserve (~1.10x the 23,223 B measured by size_report.aln,
+;; which applies a 1.25x = 29,028 B reserve).
 (def- kernel-unlanded-reserve () -> i64 4000)
-;; Hosted open + pool + FFI reserve (bytes) added to the measured core units to form the projected core total.
 (def- core-unlanded-reserve () -> i64 25500)
-
-;; The (name . bytes) host-stubbed components every profile total reserves (no unlanded wave remains).
 (def- unlanded-components () -> (list (pair str i64))
   (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000)))
-
-;; Combined budget of text kernels (64,000) + attention and norms (14,000) = 78,000 bytes (Section 7.11).
+;; Combined budgets: text kernels+ops 78,000 B, core+sampler/tok+Metal+reserve 92,000 B (all profiles < 200,000 B).
 (def- kernel-budget () -> i64 78000)
-
-;; Calibrated core + sampler/tokenizer budget (including 25,500 B hosted open/pool/ffi reservation charged
-;; explicitly in gate-footprint; total text, speech & full projections stay strictly below 200,000 B).
 (def- core-budget () -> i64 92000)
-
-;; The cold validation units the Makefile builds with MLM_COLD_FLAGS (Section 7.1).
 (def- cold-unit-p ((path str)) -> bool !fs-ro (has-word (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")) path))
-
-;; The landed speech & Whisper units (excluded from text-only footprint profile; measured in speech & full profiles).
-(def- speech-unit-p ((path str)) -> bool
-  (or (s/contains path "ampk_ops_speech") (s/contains path "ampk_whisper")))
-
-;; The landed vision unit (excluded from the text and speech profiles; measured in the vision and full profiles).
+;; Profile unit predicates (speech/Whisper, vision, shared full-mode attention).
+(def- speech-unit-p ((path str)) -> bool (or (s/contains path "ampk_ops_speech") (s/contains path "ampk_whisper")))
 (def- vision-unit-p ((path str)) -> bool (s/contains path "ampk_ops_vision"))
-
-;; The shared full-mode attention unit (linked by the speech, vision and full profiles, never by text).
 (def- attn-unit-p ((path str)) -> bool (s/contains path "ampk_ops_full_attn"))
-
-;; A unit outside the text profile (speech, Whisper, vision or the shared full attention).
 (def- profile-unit-p ((path str)) -> bool (or (speech-unit-p path) (vision-unit-p path) (attn-unit-p path)))
 
-;; The landed units that belong to core + sampler/tokenizer rather than to text kernels + attention/norms.
+;; Hosted POSIX units reserved via core-unlanded-reserve (25,500 B; excluded from freestanding AArch64 .so links).
+(def- hosted-unit-p ((path str)) -> bool
+  (or (s/contains path "ampk_open") (s/contains path "ampk_pool") (s/contains path "ampk_ffi")))
+;; Freestanding AArch64 units (excludes hosted POSIX open/pool/ffi, already covered by the 25.5 KB reserve).
+(def- fp-units ((us (list (pair str str)))) -> (list (pair str str))
+  (cond ((null us) nil) ((hosted-unit-p (car (car us))) (fp-units (cdr us))) (t (cons (car us) (fp-units (cdr us))))))
+;; Landed units belonging to core + sampler/tokenizer + Metal metadata (charged to core, never text kernels).
 (def- core-unit-p ((path str)) -> bool
   (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")
       (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
-      (s/contains path "ampk_pool") (s/contains path "ampk_open") (s/contains path "ampk_ffi")))
-
-;; The units of the text profile (every unit outside Wave 5 speech/Whisper and Wave 6 vision).
+      (s/contains path "ampk_metal_meta") (hosted-unit-p path)))
+;; Text/speech/vision/kernel profile unit filters.
 (def- text-units ((us (list (pair str str)))) -> (list (pair str str))
   (cond ((null us) nil) ((profile-unit-p (car (car us))) (text-units (cdr us))) (t (cons (car us) (text-units (cdr us))))))
-
-;; The units of the speech profile (every unit outside Wave 6 vision).
 (def- speech-units ((us (list (pair str str)))) -> (list (pair str str))
   (cond ((null us) nil) ((vision-unit-p (car (car us))) (speech-units (cdr us))) (t (cons (car us) (speech-units (cdr us))))))
-
-;; The units of the standalone vision profile (every unit outside Wave 5 speech and Whisper).
 (def- vision-units ((us (list (pair str str)))) -> (list (pair str str))
   (cond ((null us) nil) ((speech-unit-p (car (car us))) (vision-units (cdr us))) (t (cons (car us) (vision-units (cdr us))))))
-
-;; The units of the text kernels (every unit outside core and speech).
 (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))
-  (cond
-    ((null us) nil)
-    ((or (core-unit-p (car (car us))) (profile-unit-p (car (car us)))) (kernel-units (cdr us)))
-    (t (cons (car us) (kernel-units (cdr us))))))
+  (cond ((null us) nil) ((or (core-unit-p (car (car us))) (profile-unit-p (car (car us)))) (kernel-units (cdr us)))
+        (t (cons (car us) (kernel-units (cdr us))))))
 
 ;; The sum of the budgets.
 (def- budget-sum ((cs (list (pair str i64)))) -> i64
@@ -1672,22 +1653,27 @@
                                             ", vision profile " (str vis) ", full " (str full))))
              1))))
 
-;; Compile every unit for Linux AArch64 with the production flags and -fPIC, link five stripped shared libraries
-;; with ld.lld (text kernels, text, speech and vision profiles, every landed unit), and gate their sizes.
+;; Compile freestanding AArch64 units (-fPIC), link 5 stripped shared libraries with ld.lld, and gate sizes.
+;; Freestanding Alien-S leaves (open_native + metal_meta_native) are charged strictly to core (never kso).
 (def- footprint-a64 ((cl str) (lld str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((objs (fp-objs cl (units) dir))
-         (tobjs (fp-objs cl (text-units (units)) dir))
-         (sobjs (fp-objs cl (speech-units (units)) dir))
-         (vobjs (fp-objs cl (vision-units (units)) dir))
-         (kobjs (fp-objs cl (kernel-units (units)) dir))
+  (let* ((fdir (cat dir "/fp_fs"))
+         (_mk (sh/mkdir-p fdir))
+         (fsr (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") "aarch64-linux" fdir))
+         (fsobjs (tc/open-native-objs fdir))
+         (fus (fp-units (units)))
+         (objs (fp-objs cl fus dir))
+         (tobjs (fp-objs cl (text-units fus) dir))
+         (sobjs (fp-objs cl (speech-units fus) dir))
+         (vobjs (fp-objs cl (vision-units fus) dir))
+         (kobjs (fp-objs cl (kernel-units fus) dir))
          (so (cat dir "/libampk-landed.so")) (tso (cat dir "/libampk-text.so")) (vso (cat dir "/libampk-vision.so"))
          (sso (cat dir "/libampk-speech.so")) (kso (cat dir "/libampk-kernels.so")))
-    (if (or (null objs) (null tobjs) (null sobjs) (null vobjs) (null kobjs))
+    (if (or (not (fx= (at fsr 0) 0)) (null objs) (null tobjs) (null sobjs) (null vobjs) (null kobjs))
       (progn (print-err "[FAIL] footprint linux-aarch64: compile failed") 1)
-      (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) objs)) ""))
-            (tl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" tso) tobjs)) ""))
-            (sl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" sso) sobjs)) ""))
-            (vl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" vso) vobjs)) ""))
+      (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" so) (append fsobjs objs))) ""))
+            (tl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" tso) (append fsobjs tobjs))) ""))
+            (sl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" sso) (append fsobjs sobjs))) ""))
+            (vl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" vso) (append fsobjs vobjs))) ""))
             (kl (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" kso) kobjs)) "")))
         (if (and (fx= (at l 0) 0) (fx= (at tl 0) 0) (fx= (at sl 0) 0) (fx= (at vl 0) 0) (fx= (at kl 0) 0))
           (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes tso) (file-bytes sso) (file-bytes vso) (file-bytes so))

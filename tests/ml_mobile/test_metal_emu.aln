@@ -12,7 +12,8 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "emu" (list "tests/ml_mobile/msl_cpu_emu.cpp"))
         (cons "ftz" (list "tests/ml_mobile/msl_ftz_emu.cpp"))
-        (cons "mxcsr" (list "tests/ml_mobile/msl_mxcsr_smoke.cpp"))))
+        (cons "mxcsr" (list "tests/ml_mobile/msl_mxcsr_smoke.cpp"))
+        (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
 ;; Lookup single input file by group name.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -43,14 +44,18 @@
         (progn (print-err (cat "[FAIL] metal emu compile " (cat src (cat ": " (at r 2))))) (cons nil nil))))))
 
 ;; Dump verbatim ampk_metal_msl_source() to k.metal and run freshness, len<=20000, XXH64 and fma/sqrt audits.
-(def- run-dump-audit ((cxx str) (cc str) (dir str) (kpath str)) -> i64 (!io !fs !exec)
+(def- run-dump-audit ((cxx str) (cc str) (dir str) (kpath str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((co (compile-c-list cc (audit-c-srcs) dir "aud" 0 nil))
+         (mobj (cat dir "/aud_metal_meta_native.o"))
+         (mfs (if (car co)
+                (tc/build-metal-native-obj (input-of "metal-native") (tc/host-alien-target) mobj)
+                (vec 1 "" "c compile failed")))
          (dump-bin (cat dir "/emu_dump"))
-         (b (if (car co)
+         (b (if (and (car co) (fx= (at mfs 0) 0))
               (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
-                                                   "-Werror" "-Iext/ml_mobile" (input-of "emu"))
+                                                   "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj)
                                              (append (cdr co) (list "-o" dump-bin)))) "")
-              (vec 1 "" "c compile failed"))))
+              (vec 1 "" (at mfs 2)))))
     (if (not (fx= (at b 0) 0))
       (progn (print-err (cat "[FAIL] metal msl freshness build: " (at b 2))) 1)
       (let ((r (sh/exec-cmd (list dump-bin kpath "ext/ml_mobile/ampk_metal_kernels.metal") "")))
