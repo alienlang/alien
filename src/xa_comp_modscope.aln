@@ -2915,10 +2915,13 @@
       (if (or (null fn) (and (or (null vm) (fx= (map-len vm) 0)) (not (xa-fsc-cp-calls-chg-p (get uc-m nm) um))))
         (xa-fsc-cp-audit-dirty (cdr dirty) orig-m info-m exp-m pfmap uc-m um void-exps incnt bad)
         (->>
-          (if (and (null (get exp-m nm)) (fx<= (if (has incnt nm) (get incnt nm) 0) 0))
-            (let ((bd1 (xa-fsc-cp-ban-all-ps (xa-air-fn-params fn) nm vm bad)))
-              (if (has vm "__ret") (xa-fsc-cp-ban1 bd1 nm "__ret") bd1))
-            bad)
+          (let* ((ed (get exp-m nm))
+                 (bd0 (if (and (null ed) (fx<= (if (has incnt nm) (get incnt nm) 0) 0))
+                        (let ((bd1 (xa-fsc-cp-ban-all-ps (xa-air-fn-params fn) nm vm bad)))
+                          (if (has vm "__ret") (xa-fsc-cp-ban1 bd1 nm "__ret") bd1))
+                        bad)))
+            (if (and (not (null ed)) (mapp vm) (has vm "__ret") (not (eq (get vm "__ret") (xa-fsc-exp-ret-kind ed))))
+              (xa-fsc-cp-ban1 bd0 nm "__ret") bd0))
           (xa-fsc-cp-audit-one fn
             (get orig-m nm)
             nm

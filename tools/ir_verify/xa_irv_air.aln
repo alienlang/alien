@@ -1027,7 +1027,7 @@
     "fd-ftruncate" "fd-mmap-len" "fd-mmap-read-f64-vec" "fd-mmap-read-i64" "fd-mmap-read-i64-vec" "fd-mmap-read-u8"
     "fd-mmap-ro" "fd-munmap" "fd-open" "fd-pread" "fd-pread-u8" "fd-pwrite" "fd-pwrite-u8" "fd-pwrite-u8-slice" "fd-size" "fd-write-append"
     "ffi-alloc-buf" "ffi-copy-at" "ffi-f64-dot-norm-ptr" "ffi-f64-dot-ptr" "ffi-find-json-special" "ffi-free-buf" "ffi-handle-free" "ffi-handle-get" "ffi-handle-new" "ffi-handle-poison" "ffi-handle-put" "ffi-handle-set" "ffi-handle-take" "ffi-handle-valid-p" "ext-bytes-cmp-str-range" "ext-bytes-crc32c" "ext-bytes-eq" "ext-bytes-eq-str-at" "ext-bytes-f32-beam-search" "ext-bytes-f32-certify-slab" "ext-bytes-f32-dot-at" "ext-bytes-f32-dot-batch" "ext-bytes-f32-l2-at" "ext-bytes-from-str" "ext-bytes-i64-at" "ext-bytes-len" "ext-bytes-p" "ext-bytes-slice" "ext-bytes-to-str" "ext-bytes-u16-at" "ext-bytes-u32-at" "ext-bytes-u64-at" "ext-bytes-u8-at" "ffi-ext-bytes-wrap" "mut-bytes-color-conv!" "mut-bytes-copy-from!" "mut-bytes-fill!" "mut-bytes-i64-at" "mut-bytes-len" "mut-bytes-p" "mut-bytes-png-unfilter-row!" "mut-bytes-set-i64!" "mut-bytes-set-u16!" "mut-bytes-set-u32!" "mut-bytes-set-u8!" "mut-bytes-swizzle4!" "mut-bytes-u16-at" "mut-bytes-u32-at" "mut-bytes-u8-at" "mut-bytes-yuv420-to-rgba!"
-    "ffi-memcpy" "ffi-memeq" "ffi-memset" "ffi-parse-f64-to" "ffi-parse-i64-to" "ffi-read-i32" "ffi-read-i64-fx"
+    "ffi-memcpy" "ffi-memeq" "ffi-memmove" "ffi-memset" "ffi-parse-f64-to" "ffi-parse-i64-to" "ffi-read-i32" "ffi-read-i64-fx"
     "ffi-read-leb128-to" "ffi-read-ptr" "ffi-read-u16" "ffi-read-u32" "ffi-read-u64" "ffi-read-zigzag-array" "ffi-read-zigzag-to" "ffi-scan-copy-json-str" "ffi-secret-alloc" "ffi-skip-json-ws"
     "ffi-span-eq" "ffi-state-get" "ffi-state-set" "ffi-write-i32" "ffi-write-i64-dec" "ffi-write-leb128" "ffi-write-ptr" "ffi-write-u64" "ffi-write-zigzag" "ffi-write-zigzag-array" "ffi-write-zigzag-from"
     "ffi-null-ptr" "ffi-ptr-add" "ffi-ptr-null?" "ffi-read-bytes" "ffi-read-bytes-into!" "ffi-read-cstr" "ffi-read-f32" "ffi-read-f64" "ffi-read-f64-vec"
@@ -2665,7 +2665,7 @@
        (case (at tgt 7)
          (99 (or (equal tgt "rt_ffi_copy_at") (equal tgt "rt_ffi_crc32") (equal tgt "rt_ffi_crc32c") (equal tgt "rt_ffi_crc32c_update")))
          (102 (or (equal tgt "rt_ffi_find_byte") (equal tgt "rt_ffi_find_json_special")))
-         (109 (or (equal tgt "rt_ffi_memcpy") (equal tgt "rt_ffi_memset")))
+         (109 (or (equal tgt "rt_ffi_memcpy") (equal tgt "rt_ffi_memmove") (equal tgt "rt_ffi_memset")))
          (112 (or (equal tgt "rt_ffi_parse_f64_to") (equal tgt "rt_ffi_parse_i64_to")))
          (114 (or (equal tgt "rt_ffi_read_i32") (equal tgt "rt_ffi_read_i64_fx") (equal tgt "rt_ffi_read_leb128_to")
                   (equal tgt "rt_ffi_read_u16") (equal tgt "rt_ffi_read_u32") (equal tgt "rt_ffi_read_u32_be")
@@ -2712,8 +2712,9 @@
             (let* ((parts (xav-t2-air-fn-parts afn))
                    (preps (if (null parts) nil (nth 0 parts)))
                    (conv (if (null parts) "legacy" (xav-t2-air-conv (nth 2 parts))))
-                   (v2-p (and (xav-t2-conv-has-p conv "raw-f64-v2") (not (xav-t2-any-simd-p preps))))
-                   (ei0 (xav-a64-sa-extra-qwords v2-p preps 0 0 0))
+                   (fstk-p (and (xav-t2-conv-has-p conv "fs-stack") (not (xav-t2-any-simd-p preps))))
+                   (v2-p (and (not fstk-p) (xav-t2-conv-has-p conv "raw-f64-v2") (not (xav-t2-any-simd-p preps))))
+                   (ei0 (if fstk-p 0 (xav-a64-sa-extra-qwords v2-p preps 0 0 0)))
                    (ei (if (fx> ei0 1024) 1024 ei0)))
               (xav-a64-sa-ea-map-loop (cdr fents) next-p fmap
                 (if (fx> ei 0) (put acc fn-name (fx+ 512 (fx* 8 ei))) acc)))))))))

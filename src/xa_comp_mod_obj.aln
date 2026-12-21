@@ -1255,7 +1255,7 @@
 ;; Prepare `lmod` for native `--lib` (freestanding `c-ptr`/FFI leaf or standard zero-GC leaf), returning `(list lmod1 nogc-lib-p fsc-p has-pa)`.
 (def- xa-obj-prep-lib-lmod (lmod1a lmod cmod0 top-fn exps exts cbs bclo-pre tgt-desc data-map isa lib-p uses-jit-p shake-p)
   (let* ((fs-p (and lib-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "freestanding")))
-         (fsc-p (and fs-p (xa-fsc-need-p exps lmod1a))))
+         (fsc-p (and fs-p (xa-fsc-need-p exps lmod1a cmod0))))
     (cond
       (fsc-p (let ((r (xa-fsc-prep-mod lmod1a cmod0 top-fn exps exts cbs bclo-pre data-map isa))) (list (car r) nil t (cdr r))))
       (shake-p (let ((r (xa-lrt-nogc-prep-mod lib-p uses-jit-p cmod0 lmod1a exps exts cbs bclo-pre tgt-desc data-map isa)))
