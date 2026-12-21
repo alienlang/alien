@@ -29,15 +29,8 @@
   ;; Packs literal byte b (0..255) directly as a non-negative i32 token for deflate_huff's u8 writer.
   (defmacro lit-tok (b) b)
 
-  ;; Packs a match (ln, dist) into a unified signed 32-bit token, using inline clz for ln <= 10.
-  (defmacro near-match-tok (ln dist)
-    `(if (fx<= ,ln 10)
-       (let* ((__v (fx- ,dist 1)) (__small (fx< __v 4))
-              (__e (if __small 0 (fx- 62 (i64-clz __v))))
-              (__di (if __small __v (fx+ (fx+ (fxshl __e 1) 2) (fxand (fxshr __v __e) 1))))
-              (__extra (if __small 0 (fxand __v (fx- (fxshl 1 __e) 1)))))
-         (fx+ (fxshl (fx- (fx- ,ln 3) 255) 23) (fxor (fxshl __di 13) __extra)))
-       (h/match-sym-u8 ,ln ,dist)))
+  ;; Packs a match (ln, dist) via shared h/near-match-tok (auto-inlined at -O2, shared leaf at -Os!).
+  (defmacro near-match-tok (ln dist) `(h/near-match-tok ,ln ,dist))
 
   ;; Computes 3-byte multiplicative hash index inside w[base..base+mask].
   (defmacro hash3 (w base mask) `(fx+ ,base (fxand (fxshr (fx* (fxand ,w 16777215) 2654435761) 16) ,mask)))
@@ -75,19 +68,16 @@
   (defmacro push-chain-ep (w prev-off i h old link)
     `(i32-vec-set (i32-vec-set ,w (fx+ ,prev-off (fxand ,i 32767)) ,old) ,h ,link))
 
-  ;; Stores scanner return tuple (i, ns, (pl<<16)|pd, flags|(miss<<4)) into workspace control slots w[0..3].
-  (defmacro scan-ret (w i ns pl pd flags miss)
-    `(i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ,w 0 ,i) 1 ,ns) 2 (fxor (fxshl ,pl 16) ,pd))
-                  3 (fxor ,flags (fxshl ,miss 4))))
+  ;; Stores scanner return tuple (i, ns, (pl<<16)|pd, flags|(miss<<4)) into workspace control slots w[0..3] (block-exit leaf).
+  (def- scan-ret ((w !i32-vec) (i i64) (ns i64) (pl i64) (pd i64) (flags i64) (miss i64)) -> !i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 (fxor (fxshl pl 16) pd))
+                 3 (fxor flags (fxshl miss 4))))
 
-  ;; Appends framing suffix (e.g. Adler-32 or gzip trailer) onto an encoder !u8-vec and updates its trailer header.
-  (def- append-suffix-u8! ((out !u8-vec) (suffix str)) -> !u8-vec
-    (let ((sl (len suffix)))
-      (if (fx= sl 0) out
-        (let* ((op (h/u8-written out)) (bb (h/u8-next-bb out)) (bc (h/u8-next-bc out))
-               ((o1 !u8-vec) (h/ensure-u8-pad! out op sl 12))
-               ((o2 !u8-vec) (u8-vec-copy-str o1 op suffix)))
-          (h/u8-put-hdr! o2 (fx+ op sl) bb bc)))))
+  ;; Routes framing suffix append to shared deflate_huff helper.
+  (defmacro append-suffix-u8! (out suffix) `(h/append-suffix-u8! ,out ,suffix))
+
+  ;; Routes chunk finalization to shared deflate_huff helper.
+  (defmacro finish-u8-chunks (out chunks suffix) `(h/finish-u8-chunks ,out ,chunks ,suffix))
 
   ;; Backfills k literal tokens from s[bs..bs+k) into w[4608..4608+k) when a block transitions out of all-literal mode.
   (def- backfill-lits! ((s str) (w !i32-vec) (bs i64) (j i64) (k i64)) -> !i32-vec
@@ -406,13 +396,6 @@
              (let ((op1 (h/u8-written o1)) (nb (h/u8-next-bb o1)) (nc (h/u8-next-bc o1))
                    (nxt-st (if (fx> (fxshr p1 16) 0) (fxor (fxshr p1 16) (fxor (fxshl (fxand p1 65535) 9) 33554432)) 0)))
                (enc-blocks-u8 s w2 i1 0 nxt-st be o1 op1 nb nc bcfg suffix))))))))
-
-  ;; Appends suffix to final chunk !u8-vec out, freezes via zero-copy FBIP tvec->str, and joins any prior chunks.
-  (def- finish-u8-chunks ((out !u8-vec) (chunks (list str)) (suffix str)) -> str
-    (let* (((o1 !u8-vec) (append-suffix-u8! out suffix))
-           (wr (h/u8-written o1))
-           (tail (h/tvec->str o1 wr)))
-      (if (null chunks) tail (bytes-concat (reverse (cons tail chunks))))))
 
   ;; Chunked outer block loop for greedy/lazy hash-chain encoders (flushes <= 256 KiB nursery chunks to bound peak heap).
   (def- enc-blocks-str ((s str) (w !i32-vec) (i i64) (ns0 i64) (st0 i64) (bs i64)
