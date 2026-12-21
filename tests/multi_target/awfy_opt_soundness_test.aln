@@ -588,6 +588,100 @@
                      (and (= (at cw 0) 0) (aos-run-wasm nd w2 want)))))))
     (and ok-par ok-cg ok-a64 ok-w)))
 
+;; Build Havlak sparse-ID (32767..100000, compact+auto-wide+unpack), 32769 parallel-edge, and O(N) Step e scaling probe.
+(def- aos-havlak-probe-tail () -> str
+  (cat
+    "\n(def- t-par ((c !i32-vec) (k i64)) -> !i32-vec\n"
+    "  (if (fx<= k 0) c (t-par (cfg-add-edge c 0 1) (fx- k 1))))\n"
+    "(def- t-irred-e ((c !i32-vec) (k i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= k n) c\n"
+    "    (let* ((nd (fx+ 3 k)) ((c1 !i32-vec) (cfg-add-edge c 0 nd)))\n"
+    "      (t-irred-e (cfg-add-edge c1 nd 2) (fx+ k 1) n))))\n"
+    "(def- t-sparse ((n i64)) -> bool\n"
+    "  (let* (((c0 !i32-vec) (cfg-create-node (cfg-make 16 16) 0))\n"
+    "         ((c1 !i32-vec) (cfg-add-edge (cfg-add-edge c0 0 n) n 0))\n"
+    "         ((csr !i32-vec) (cfg-to-csr c1))\n"
+    "         ((lsg !i32-vec) (find-loops csr (lsg-make 8 16))))\n"
+    "    (and (fx= (i32-vec-ref lsg 0) 2) (fx= (i32-vec-ref lsg 2) 2)\n"
+    "         (fx= (lsg-get-bb lsg 0) 0) (fx= (lsg-get-bb lsg 1) n))))\n"
+    "(def- t-widen () -> bool\n"
+    "  (let* (((l0 !i32-vec) (lsg-make 4 8))\n"
+    "         ((l1 !i32-vec) (lsg-set-bb (lsg-set-bb (lsg-set-bb l0 1 65535) 0 32768) 2 40000))\n"
+    "         ((l2 !i32-vec) (i32-vec-set l1 2 3))\n"
+    "         ((c0 !i32-vec) (cfg-create-node (cfg-make 16 16) 0))\n"
+    "         ((csr !i32-vec) (cfg-to-csr (cfg-add-edge (cfg-add-edge c0 0 70000) 70000 0)))\n"
+    "         ((l3 !i32-vec) (find-loops csr l2)))\n"
+    "    (and (fx= (i32-vec-ref l3 7) 1) (fx= (lsg-get-bb l3 0) 32768)\n"
+    "         (fx= (lsg-get-bb l3 1) 65535) (fx= (lsg-get-bb l3 2) 40000)\n"
+    "         (fx= (lsg-get-bb l3 3) 0) (fx= (lsg-get-bb l3 4) 70000))))\n"
+    "(def- t-irred-run ((n i64)) -> (pair i64 i64) !io\n"
+    "  (let* (((c0 !i32-vec) (cfg-create-node (cfg-make (fx+ n 8) (fx+ (fx* n 2) 16)) 0))\n"
+    "         ((c1 !i32-vec) (cfg-add-edge (cfg-add-edge (cfg-add-edge c0 0 1) 1 2) 2 1))\n"
+    "         ((csr !i32-vec) (cfg-to-csr (t-irred-e c1 0 n)))\n"
+    "         (t0 (sys-time-ns))\n"
+    "         ((lsg !i32-vec) (find-loops csr (lsg-make 16 64)))\n"
+    "         (dt (fx- (sys-time-ns) t0)))\n"
+    "    (cons (i32-vec-ref lsg 0) dt)))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((sp (and (t-sparse 32767) (t-sparse 32768) (t-sparse 65535)\n"
+    "                  (t-sparse 65536) (t-sparse 100000) (t-widen)))\n"
+    "         ((p0 !i32-vec) (t-par (cfg-create-node (cfg-make 16 64) 0) 32769))\n"
+    "         ((pcsr !i32-vec) (cfg-to-csr p0))\n"
+    "         (par-ok (and (fx= (i32-vec-ref pcsr 2) 32769)\n"
+    "                      (fx= (i32-vec-ref (find-loops pcsr (lsg-make 8 16)) 0) 1)))\n"
+    "         (r8 (t-irred-run 8192))\n"
+    "         (r32 (t-irred-run 32767))\n"
+    "         (r33 (t-irred-run 32768))\n"
+    "         (lin-ok (and (fx= (car r8) 2) (fx= (car r32) 2) (fx= (car r33) 1)\n"
+    "                      (fx< (cdr r32) 100000000)\n"
+    "                      (fx< (cdr r32) (fx+ (fx* (cdr r8) 9) 5000000)))))\n"
+    "    (print (if (and sp par-ok lin-ok) \"HV_OK\" \"HV_FAIL\"))\n"
+    "    (if (and sp par-ok lin-ok) 0 1)))\n"))
+
+;; Build CD IEEE-754 NaN (0 voxels) and +Inf (501 voxels including (0, 0)) canonical parity probe.
+(def- aos-cd-probe-tail () -> str
+  (cat
+    "\n(def- t-cnt-vrbt ((imem &i32-vec) (x i64)) -> i64\n"
+    "  (if (fx= x 0) 0\n"
+    "    (fx+ 1 (fx+ (t-cnt-vrbt imem (i32-vec-ref imem x))\n"
+    "                (t-cnt-vrbt imem (i32-vec-ref imem (fx+ x 1)))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0))\n"
+    "         ((m1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 6 1.0) 0 100.0) 3 nan))\n"
+    "         ((r1 !i32-vec) (draw-all-checked m1 1 64 64 64 64))\n"
+    "         (c1 (t-cnt-vrbt r1 (i32-vec-ref r1 0)))\n"
+    "         ((m2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make 6 1.0) 0 100.0) 3 pinf))\n"
+    "         ((r2 !i32-vec) (draw-all-checked m2 1 1024 1024 1024 4096))\n"
+    "         (c2 (t-cnt-vrbt r2 (i32-vec-ref r2 0)))\n"
+    "         (p00 (vrbt-probe r2 (i32-vec-ref r2 0) (fxor (fxshl 2 11) 2)))\n"
+    "         (ok (and (fx= c1 0) (fx= c2 501) (fx= (fxand p00 3) 0))))\n"
+    "    (print (if ok \"CD_IEEE_OK\" \"CD_IEEE_FAIL\"))\n"
+    "    (if ok 0 1)))\n"))
+
+;; Verify Havlak sparse-ID / auto-widening / 32769-edge / O(N) Step e scaling and CD IEEE-754 NaN/+Inf parity.
+(def- aos-check-cd-havlak-invariants ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((hv-src (sh/read-file-or "bench/awfy/aln/Havlak.aln" ""))
+         (cd-src (sh/read-file-or "bench/awfy/aln/CD.aln" ""))
+         (hv-cut (string-find hv-src "(def xa-cli-main" 0))
+         (cd-cut (string-find cd-src "(def xa-cli-main" 0))
+         (hv-f (cat tmp "/hv_inv.aln"))
+         (cd-f (cat tmp "/cd_inv.aln"))
+         (_w1 (if (fx> hv-cut 0) (write-file hv-f (cat (sub hv-src 0 hv-cut) (aos-havlak-probe-tail))) nil))
+         (_w2 (if (fx> cd-cut 0) (write-file cd-f (cat (sub cd-src 0 cd-cut) (aos-cd-probe-tail))) nil))
+         (hb1 (cat tmp "/hv_inv_o1"))
+         (hb2 (cat tmp "/hv_inv_o2"))
+         (cb2 (cat tmp "/cd_inv_o2"))
+         (ch1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" hv-f "--bin" hb1) ""))
+         (ch2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" hv-f "--bin" hb2) ""))
+         (cc2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" cd-f "--bin" cb2) ""))
+         (ok-h1 (aos-check "Havlak -O1 sparse-ID (32767..100000), widen, 32769-edge, O(N) Step e"
+                  (and (= (at ch1 0) 0) (aos-run-eq (list hb1) "HV_OK"))))
+         (ok-h2 (aos-check "Havlak -O2 --verify-ir sparse-ID, widen, 32769-edge, O(N) Step e"
+                  (and (= (at ch2 0) 0) (aos-run-eq (list hb2) "HV_OK"))))
+         (ok-cd (aos-check "CD -O2 --verify-ir IEEE-754 NaN (0) & +Inf (501 incl (0,0)) parity"
+                  (and (= (at cc2 0) 0) (aos-run-eq (list cb2) "CD_IEEE_OK")))))
+    (and ok-h1 ok-h2 ok-cd)))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
@@ -653,8 +747,9 @@
          (ok-ss (aos-check-satsub-spilled-mir))
          (ok-rgp (aos-check-rgp-raw-f64-v2 tmp))
          (ok-cd4 (aos-check-compact-data4 tmp))
-         (ok-vlin (aos-check-vlin-fbip tmp (sh/which "objdump") q nd)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin)))
+         (ok-vlin (aos-check-vlin-fbip tmp (sh/which "objdump") q nd))
+         (ok-ch (aos-check-cd-havlak-invariants tmp)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
