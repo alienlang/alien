@@ -360,31 +360,64 @@
   (def- df1-end-z2 ((cf f64-vec) (co i64) (x1 f64) (y1 f64)) -> f64
     (f64- (f64* (f64-vec-ref cf (fx+ co 2)) x1) (f64* (f64-vec-ref cf (fx+ co 4)) y1)))
 
-  ;; Records one unit-state basis zero-input response psi[off..off+lim) into flat basis vec and updates max decay len in dst[8*lim].
-  (def- df1-basis-run ((dst !f64-vec) (off i64) (i i64) (lim i64) (cf f64-vec)
+  ;; L1 numerator gain |b0| + |b1| + |b2| of one packed biquad starting at cf[co].
+  (def- sec-b-gain ((cf f64-vec) (co i64)) -> f64
+    (f64+ (f64+ (f64-abs (f64-vec-ref cf co)) (f64-abs (f64-vec-ref cf (fx+ co 1))))
+          (f64-abs (f64-vec-ref cf (fx+ co 2)))))
+
+  ;; Linear scan over y[i..end): returns nil on any non-finite sample (NaN/Inf) or any run of 8 consecutive
+  ;; samples with |y| < thr; returns t otherwise (strictly O(end - i), zero allocation).
+  (def- df1-no-quiet8? ((y &f64-vec) (i i64) (end i64) (thr f64) (qrun i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let* ((v (f64-abs (f64-vec-ref y i)))
+             (fin (f64= (f64- v v) 0.0)))
+        (cond
+          ((not fin) nil)
+          ((f64< v thr)
+           (let ((nq (fx+ qrun 1)))
+             (if (fx>= nq 8) nil (df1-no-quiet8? y (fx+ i 1) end thr nq))))
+          (t (df1-no-quiet8? y (fx+ i 1) end thr 0))))))
+
+  ;; Records one unit-state basis zero-input response psi[off..off+lim) into flat basis vec using downstream-gain-weighted
+  ;; state norm (scale-invariant across arbitrary section gains), updating max decay len in dst[8*lim] and min
+  ;; nonzero-residual cutoff in dst[8*lim+4].
+  (def- df1-basis-run ((dst !f64-vec) (off i64) (i i64) (lim i64) (cf f64-vec) (thr f64)
                        (a1 f64) (a2 f64) (b1 f64) (b2 f64) (c1 f64) (c2 f64) (d1 f64) (d2 f64)) -> !f64-vec
-    (let ((norm (f64+ (f64+ (f64+ (f64-abs a1) (f64-abs a2)) (f64+ (f64-abs b1) (f64-abs b2)))
-                      (f64+ (f64+ (f64-abs c1) (f64-abs c2)) (f64+ (f64-abs d1) (f64-abs d2))))))
+    (let* ((slot (fx* 8 lim))
+           (w0 (f64-vec-ref dst (fx+ slot 1))) (w1 (f64-vec-ref dst (fx+ slot 2))) (w2 (f64-vec-ref dst (fx+ slot 3)))
+           (wnorm (f64+ (f64+ (f64* w0 (f64+ (f64-abs a1) (f64-abs a2)))
+                              (f64* w1 (f64+ (f64-abs b1) (f64-abs b2))))
+                        (f64+ (f64* w2 (f64+ (f64-abs c1) (f64-abs c2)))
+                              (f64+ (f64-abs d1) (f64-abs d2))))))
       (cond
-        ((f64< norm 1e-18)
-         (let* ((slot (fx* 8 lim)) (prev (f64-vec-ref dst slot)) (di (f64 i)))
-           (if (f64> di prev) (f64-vec-set dst slot di) dst)))
-        ((fx>= i lim) (f64-vec-set dst (fx* 8 lim) (f64 (fx+ lim 1))))
+        ((or (f64< wnorm thr) (f64= wnorm thr))
+         (let* ((prev (f64-vec-ref dst slot)) (di (f64 i))
+                ((d1v !f64-vec) (if (f64> di prev) (f64-vec-set dst slot di) dst)))
+           (if (and (f64> wnorm 0.0) (f64< di (f64-vec-ref d1v (fx+ slot 4))))
+             (f64-vec-set d1v (fx+ slot 4) di) d1v)))
+        ((fx>= i lim) (f64-vec-set dst slot (f64 (fx+ lim 1))))
         (t (tdf2-step cf 0 0.0 a1 a2 u na1 na2
              (tdf2-step cf 5 u b1 b2 v nb1 nb2
                (tdf2-step cf 10 v c1 c2 p nc1 nc2
                  (tdf2-step cf 15 p d1 d2 q nd1 nd2
-                   (df1-basis-run (f64-vec-set dst (fx+ off i) q) off (fx+ i 1) lim cf na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))))
+                   (df1-basis-run (f64-vec-set dst (fx+ off i) q) off (fx+ i 1) lim cf thr
+                     na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))))
 
-  ;; Builds all 8 unit-state basis responses in flat (8*lim+1) f64-vec (max decay length stored at dst[8*lim]).
+  ;; Builds all 8 unit-state basis responses in flat (8*lim+5) f64-vec (tlen at [8*lim], weights at +1..+3, tmin at +4).
   (def- df1-build-basis ((dst !f64-vec) (k i64) (lim i64) (cf f64-vec)) -> !f64-vec
     (if (fx>= k 8)
       dst
-      (df1-build-basis
-        (df1-basis-run dst (fx* k lim) 0 lim cf
-          (if (fx= k 0) 1.0 0.0) (if (fx= k 1) 1.0 0.0) (if (fx= k 2) 1.0 0.0) (if (fx= k 3) 1.0 0.0)
-          (if (fx= k 4) 1.0 0.0) (if (fx= k 5) 1.0 0.0) (if (fx= k 6) 1.0 0.0) (if (fx= k 7) 1.0 0.0))
-        (fx+ k 1) lim cf)))
+      (let* ((slot (fx* 8 lim))
+             (ws (cond ((fx< k 2) (f64-vec-ref dst (fx+ slot 1)))
+                       ((fx< k 4) (f64-vec-ref dst (fx+ slot 2)))
+                       ((fx< k 6) (f64-vec-ref dst (fx+ slot 3)))
+                       (t 1.0))))
+        (df1-build-basis
+          (df1-basis-run dst (fx* k lim) 0 lim cf (f64* 1e-18 ws)
+            (if (fx= k 0) 1.0 0.0) (if (fx= k 1) 1.0 0.0) (if (fx= k 2) 1.0 0.0) (if (fx= k 3) 1.0 0.0)
+            (if (fx= k 4) 1.0 0.0) (if (fx= k 5) 1.0 0.0) (if (fx= k 6) 1.0 0.0) (if (fx= k 7) 1.0 0.0))
+          (fx+ k 1) lim cf))))
 
   ;; Adds exact 4-basis linear combination from flat basis vec into y[off..off+n) (8-wide %zmm, compact Wasm32).
   (def- df1-zi-axpy4! ((y !f64-vec) (off i64) (bs &f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64)
@@ -396,7 +429,29 @@
         (df1-zi-axpy4! (f64-vec-set y yi (f64+ (f64-vec-ref y yi) (f64+ t0 t1)))
                        off bs b0 b1 b2 b3 s0 s1 s2 s3 (fx+ i 1) n))))
 
-  ;; Applies 8-basis %zmm boundary repair (via 2 compact 4-basis passes) across blocks 1..63 + scalar tail.
+  ;; Returns true iff local block-boundary dynamic range from earliest nonzero-residual basis cutoff through
+  ;; off+tlen+8 safely supports truncated basis repair: snorm and every sample in [lo, hi) are finite, and no
+  ;; run of 8 consecutive samples in [lo, hi) has |y| < 1e-3 * snorm (quiet runs of <=7 samples remain a
+  ;; documented residual of the 8-sample contract).
+  (def- df1-boundary-ok? ((y &f64-vec) (bs &f64-vec) (off i64) (m i64) (lim i64) (tlen i64)
+                          (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> bool
+    (let* ((slot (fx* 8 lim))
+           (w0 (f64-vec-ref bs (fx+ slot 1))) (w1 (f64-vec-ref bs (fx+ slot 2))) (w2 (f64-vec-ref bs (fx+ slot 3)))
+           (snorm (f64+ (f64+ (f64* w0 (f64+ (f64-abs s0) (f64-abs s1)))
+                              (f64* w1 (f64+ (f64-abs s2) (f64-abs s3))))
+                        (f64+ (f64* w2 (f64+ (f64-abs s4) (f64-abs s5)))
+                              (f64+ (f64-abs s6) (f64-abs s7)))))
+           (tmin (f64->int (f64-vec-ref bs (fx+ slot 4))))
+           (t0 (if (fx< tmin tlen) tmin tlen))
+           (bend (fx+ off m))
+           (lo (fx+ off (if (fx> t0 8) (fx- t0 8) 0)))
+           (hi0 (fx+ off (fx+ tlen 8)))
+           (hi (if (fx< hi0 bend) hi0 bend)))
+      (and (f64= (f64- snorm snorm) 0.0)
+           (df1-no-quiet8? y lo hi (f64* snorm 1e-3) 0))))
+
+  ;; Applies 8-basis %zmm boundary repair across blocks 1..63 + scalar tail, falling back to exact serial tdf2-fwd4
+  ;; at any boundary where snorm or local samples are non-finite or 8 consecutive samples fall below 1e-3 * snorm.
   (def- df1-axpy-blocks ((x f64-vec) (y !f64-vec) (m i64) (cf f64-vec) (hist &f64-vec) (bs &f64-vec)
                          (blk i64) (lim i64) (tlen i64)) -> !f64-vec
     (let* ((x2 (f64-vec-ref hist blk)) (x1 (f64-vec-ref hist (fx+ 64 blk)))
@@ -408,31 +463,49 @@
            (s2 (df1-end-z1 cf 5 y02 y01 y12 y11)) (s3 (df1-end-z2 cf 5 y01 y11))
            (s4 (df1-end-z1 cf 10 y12 y11 y22 y21)) (s5 (df1-end-z2 cf 10 y11 y21))
            (s6 (df1-end-z1 cf 15 y22 y21 y32 y31)) (s7 (df1-end-z2 cf 15 y21 y31))
-           (nxt (fx+ blk 1)))
-      (if (fx< nxt 64)
-        (let* ((off (fx* nxt m)) (l2 (fxshl lim 1)) (l3 (fx+ l2 lim)) (l4 (fxshl lim 2))
+           (nxt (fx+ blk 1))
+           (off (fx* nxt m)))
+      (if (and (fx< nxt 64) (df1-boundary-ok? y bs off m lim tlen s0 s1 s2 s3 s4 s5 s6 s7))
+        (let* ((l2 (fxshl lim 1)) (l3 (fx+ l2 lim)) (l4 (fxshl lim 2))
                ((y1 !f64-vec) (df1-zi-axpy4! y off bs 0 lim l2 l3 s0 s1 s2 s3 0 tlen))
                ((y2 !f64-vec) (df1-zi-axpy4! y1 off bs l4 (fx+ l4 lim) (fx+ l4 l2) (fx+ l4 l3) s4 s5 s6 s7 0 tlen)))
           (df1-axpy-blocks x y2 m cf hist bs nxt lim tlen))
-        (let* ((tail0 (fx* 64 m)) (yn (f64-vec-len y))
-               ((yt !f64-vec) (dc/dsp-copy-into x tail0 y tail0 0 (fx- yn tail0))))
-          (tdf2-fwd4 yt tail0 yn cf s0 s1 s2 s3 s4 s5 s6 s7)))))
+        (let* ((yn (f64-vec-len y))
+               ((yt !f64-vec) (dc/dsp-copy-into x off y off 0 (fx- yn off))))
+          (tdf2-fwd4 yt off yn cf s0 s1 s2 s3 s4 s5 s6 s7)))))
 
   ;; Entry point for zero-copy 64-block 8-wide %zmm DF-I + 8-basis %zmm boundary-repair 4-section SOS cascade.
-  ;; Pre-checks unit-state basis decay (< 1e-18 L1 state norm within min(2560, m)) before running Pass-1 so slow-decay
-  ;; filters fall back directly to serial tdf2-fwd4 without wasted work (matches serial within ~1e-14 relative tolerance).
+  ;; Pre-checks gain-weighted unit-state basis decay within min(2560, m) before running Pass-1 so slow-decay or
+  ;; extreme-gain filters fall back directly to serial tdf2-fwd4 without wasted work.
   (def- tdf2-fwd4-par64 ((x f64-vec) (n i64) (cf f64-vec)) -> !f64-vec
-    (let* ((m0 (fx* 3 (fx/ (fx/ n 64) 3)))
-           (m (if (and (fx> m0 24) (fx< (fxand m0 511) 24)) (fx- m0 18) m0))
-           (lim (if (fx< m 2560) m 2560))
-           (bs (df1-build-basis (f64-vec-make (fx+ (fx* 8 lim) 1) 0.0) 0 lim cf))
-           (tlen (f64->int (f64-vec-ref bs (fx* 8 lim)))))
-      (if (fx> tlen lim)
+    (let* ((g1 (sec-b-gain cf 5)) (g2 (sec-b-gain cf 10)) (g3 (sec-b-gain cf 15))
+           (w2 g3) (w1 (f64* g2 g3)) (w0 (f64* g1 w1))
+           (w-ok (and (f64< w0 1e100) (f64< w1 1e100) (f64< w2 1e100)
+                      (or (f64= g3 0.0) (f64> w2 1e-100))
+                      (or (f64= g2 0.0) (f64= g3 0.0) (f64> w1 1e-100))
+                      (or (f64= g1 0.0) (f64= g2 0.0) (f64= g3 0.0) (f64> w0 1e-100)))))
+      (if (not w-ok)
         (tdf2-fwd4 (dc/dsp-copy x) 0 n cf 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
-        (df1-engine64 x (f64-vec-make n 0.0) m 0 0 cf 0 0 0
-          (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0)
-          (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0)
-          (f64-vec-make 640 0.0) bs lim tlen))))
+        (let* ((m0 (fx* 3 (fx/ (fx/ n 64) 3)))
+               (m (if (and (fx> m0 24) (fx< (fxand m0 511) 24)) (fx- m0 18) m0))
+               (lim (if (fx< m 2560) m 2560))
+               (slot (fx* 8 lim))
+               ((bs0 !f64-vec)
+                (f64-vec-set
+                  (f64-vec-set
+                    (f64-vec-set
+                      (f64-vec-set (f64-vec-make (fx+ slot 5) 0.0) (fx+ slot 1) w0)
+                      (fx+ slot 2) w1)
+                    (fx+ slot 3) w2)
+                  (fx+ slot 4) (f64 (fx+ lim 1))))
+               (bs (df1-build-basis bs0 0 lim cf))
+               (tlen (f64->int (f64-vec-ref bs slot))))
+          (if (fx> tlen lim)
+            (tdf2-fwd4 (dc/dsp-copy x) 0 n cf 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+            (df1-engine64 x (f64-vec-make n 0.0) m 0 0 cf 0 0 0
+              (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0)
+              (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0) (f64-vec-make 1088 0.0)
+              (f64-vec-make 640 0.0) bs lim tlen))))))
 
   ;; Runs sections s..ns of c over y in place, initial states zi[s] * x0 (zi empty: zero state); four at a time,
   ;; then two, then one (strictly self-tail-recursive, O(1) Wasm32 stack).
