@@ -8,6 +8,8 @@
 ;;; holds, otherwise "FAIL: <labels>". ratio-file checks a real file passed with --file-arg.
 
 (import deflate :as z)
+(import deflate_dp :as dp)
+(import deflate_enc_ext :as ext)
 (import deflate_huff :as dh)
 (import deflate_inf :as dinf)
 (import result :as res)
@@ -3812,6 +3814,174 @@
            (ok (and (ok-is (z/deflate-decompress c6) s) (fx= n6 (len s)) (equal (dh/tvec->str o6 n6) s))))
       (if ok (w8-l6-eof-match-ok? (fx+ tail 1) hi) nil))))
 
+;; Builds a medium-repeat ASCII payload of exact length n strictly routed to deflate_dp (96 <= repeat-hits < 1536).
+(def- w9b-med-text ((n i64) (seed i64)) -> str
+  (let (((sb !strbuf) (strbuf-new n)))
+    (w9b-med-text-go sb 0 n seed 0)))
+
+;; Inner builder for w9b-med-text emitting mostly unique ASCII identifiers plus periodic repeated tail anchors.
+(def- w9b-med-text-go ((sb !strbuf) (k i64) (n i64) (st i64) (seq i64)) -> str
+  (if (fx>= k n)
+    (sub (strbuf-to-str sb) 0 n)
+    (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (pick (fxand (fxshr st1 16) 15))
+           (c0 (bytes-byte (fx+ 97 (fxand st1 15))))
+           (c1 (bytes-byte (fx+ 97 (fxand (fxshr st1 4) 15))))
+           (c2 (bytes-byte (fx+ 97 (fxand (fxshr st1 8) 15))))
+           (frag (cond
+                   ((fx= pick 0) "(fx+ a1 b2) ")
+                   ((fx= pick 1) "ABCD_TAIL_99 ")
+                   ((fx= pick 2) (cat "v" (str (fxand seq 31)) "_ABCD_TAIL_99 "))
+                   (t (cat c0 c1 c2 "_" (str seq) "_" (str (fxand (fxshr st1 12) 4095)) " ")))))
+      (w9b-med-text-go (strbuf-push-str! sb frag) (fx+ k (len frag)) n st1 (fx+ seq 1)))))
+
+;; Returns true when s is routed to deflate_dp by L6 repeat-hits heuristic (96 <= hits < 1536).
+(def- w9b-dp-routed? ((s str)) -> bool
+  (let ((h (ext/repeat-hits s (len s))))
+    (and (fx>= h 96) (fx< h 1536))))
+
+;; Verifies both str and -into! round-trip parity at level lv for payload s.
+(def- w9b-lvl-rt-ok? ((s str) (lv i64)) -> bool
+  (let* ((c-str (z/deflate-compress-level s lv))
+         ((u-enc !u8-vec) (z/deflate-compress-into! s lv (u8-vec-make 0 0)))
+         (el (z/deflate-into-len u-enc))
+         (c-into (dh/tvec->str u-enc el))
+         (z-str (z/zlib-compress-level s lv))
+         ((u-z !u8-vec) (z/zlib-compress-into! s lv (u8-vec-make 0 0)))
+         (zl (z/deflate-into-len u-z))
+         (z-into (dh/tvec->str u-z zl)))
+    (and (fx> el 0) (fx> zl 0)
+         (ok-is (z/deflate-decompress c-str) s)
+         (ok-is (z/deflate-decompress c-into) s)
+         (ok-is (z/zlib-decompress z-str) s)
+         (ok-is (z/zlib-decompress z-into) s))))
+
+;; Verifies direct dp/enc-dp-l6-str and dp/enc-dp-l6-u8! round-trip parity on payload s.
+(def- w9b-dp-direct-ok? ((s str)) -> bool
+  (let* ((c-str (dp/enc-dp-l6-str s "" ""))
+         ((o-u8 !u8-vec) (dp/enc-dp-l6-u8! s (u8-vec-make 64 0) 0 0 0 t ""))
+         (wr (dh/u8-written o-u8))
+         (c-u8 (dh/tvec->str o-u8 wr)))
+    (and (fx> wr 0)
+         (ok-is (z/deflate-decompress c-str) s)
+         (ok-is (z/deflate-decompress c-u8) s))))
+
+;; Builds a >= 12-deep colliding tail-anchor block after 32 KiB to exercise 8x tj-scan-hit plus recursive hop 9+.
+(def- w9b-deep-chain-go ((sb !strbuf) (k i64) (lim i64)) -> str
+  (if (fx>= k lim)
+    (strbuf-to-str (strbuf-push-str! sb "PA00_MATCH_HEAD_0_TAIL_ANCHOR_ZZ_END_PAD_0123456789"))
+    (let ((tag (bytes-byte (fx+ 65 k))))
+      (w9b-deep-chain-go
+        (strbuf-push-str! sb (cat "P" tag "00_MATCH_HEAD_" (str k) "_TAIL_ANCHOR_ZZ_sep" (str k) " "))
+        (fx+ k 1) lim))))
+
+;; Fills toks[k..ns) with unified literal tokens cycling through "abcd".
+(def- w9b-fill-utoks! ((toks !i32-vec) (k i64) (ns i64)) -> !i32-vec
+  (if (fx>= k ns)
+    toks
+    (w9b-fill-utoks! (i32-vec-set toks k (fxor (fxshl (fx+ 97 (fxand k 3)) 23) 245760)) (fx+ k 1) ns)))
+
+;; Directly tests dh/huff-plan-utoks-split! and dh/emit-planned-utoks-split! with ns tokens in a toks-cap vector.
+;; Uses be = ns + 64 so fixed/dynamic mode != 0 is guaranteed and the utoks split serializer always runs.
+(def- w9b-utoks-split-ok? ((ns i64) (toks-cap i64)) -> bool
+  (let* (((toks !i32-vec) (w9b-fill-utoks! (i32-vec-make toks-cap 0) 0 ns))
+         (want (if (fx= ns 0) "" (sub (rep "abcd" (fx+ (fxshr ns 2) 1)) 0 ns)))
+         ((hw !i32-vec) (dh/huff-plan-utoks-split! toks (i32-vec-make 4608 0) ns 0 (fx+ ns 64) t))
+         (mode (fxand (i32-vec-ref hw 5) 3))
+         ((o1 !u8-vec) (dh/emit-planned-utoks-split! want toks hw (u8-vec-make 256 0) 0 0 0))
+         (wr (dh/u8-written o1))
+         (raw (dh/tvec->str o1 wr)))
+    (and (not (fx= mode 0)) (fx> wr 0) (ok-is (z/deflate-decompress raw) want))))
+
+;; Tests Wave 9B DP-routed 32 KiB handoff, dist=32768, 12-deep tj-scan-hit, and 32 KiB ASCII ratio non-regression.
+(def- t-enc-w9b-dp ((tl Tally)) -> Tally
+  (let* ((s-32730 (w9b-med-text 32730 11))
+         (s-32768 (w9b-med-text 32768 17))
+         (s-32800 (w9b-med-text 32800 23))
+         (s-66k (w9b-med-text 66000 31))
+         (s-131k (w9b-med-text 131072 47))
+         (ok-routed (and (w9b-dp-routed? s-32768) (w9b-dp-routed? s-32800)
+                         (w9b-dp-routed? s-66k) (w9b-dp-routed? s-131k)))
+         (m32 "HANDOFF_EXACT_32768_MARKER_ALPHA_0123456789_BETA")
+         (s-d32k (cat m32 (w9b-med-text (fx- 32768 (len m32)) 101) m32 (w9b-med-text 784 103)))
+         (s-deep (cat (w9b-med-text 32768 107) (w9b-deep-chain-go (strbuf-new 1024) 0 14) (w9b-med-text 512 109)))
+         (ok-dp-lo (and (w9b-dp-direct-ok? s-32730) (w9b-dp-direct-ok? s-32768) (w9b-dp-direct-ok? s-32800)
+                        (w9b-lvl-rt-ok? s-32730 6) (w9b-lvl-rt-ok? s-32768 6) (w9b-lvl-rt-ok? s-32800 6)
+                        (w9b-dp-routed? s-d32k) (w9b-dp-direct-ok? s-d32k) (w9b-lvl-rt-ok? s-d32k 6)))
+         (ok-dp-hi (and (w9b-dp-direct-ok? s-66k) (w9b-dp-direct-ok? s-131k)
+                        (w9b-lvl-rt-ok? s-66k 6) (w9b-lvl-rt-ok? s-131k 6)
+                        (w9b-dp-direct-ok? s-deep) (w9b-lvl-rt-ok? s-deep 6)))
+         (c-lo-dp (dp/enc-dp-l6-str s-32768 "" ""))
+         (c-lo-l5 (z/deflate-compress-level s-32768 5))
+         (ok-lo-ratio (and (ok-is (z/deflate-decompress c-lo-dp) s-32768)
+                           (fx<= (len c-lo-dp) (fx+ (len c-lo-l5) 256)))))
+    (->> tl
+      (check "deflate l6 w9b fixtures strictly routed to deflate_dp (96 <= repeat-hits < 1536)" ok-routed)
+      (check "deflate l6 w9b scan-chunk-lo! -> scan-chunk-txt! 32 KiB handoff & dist=32768" ok-dp-lo)
+      (check "deflate l6 w9b >=12-deep tail chain & 8x tj-scan-hit direct + routed" ok-dp-hi)
+      (check "deflate l6 w9b scan-chunk-lo! 32 KiB ASCII ratio non-regression" ok-lo-ratio))))
+
+;; Tests Wave 9B utoks-split boundaries & L1 scan-direct-run! / l1-blocks-str (> 256 KiB).
+(def- t-enc-w9b-huff-l1 ((tl Tally)) -> Tally
+  (let* ((ok-utoks (and (w9b-utoks-split-ok? 0 32768)
+                        (w9b-utoks-split-ok? 1 32768)
+                        (w9b-utoks-split-ok? 2 32768)
+                        (w9b-utoks-split-ok? 32766 32768)
+                        (w9b-utoks-split-ok? 32767 32768)
+                        (w9b-utoks-split-ok? 0 0)
+                        (w9b-utoks-split-ok? 1 1)
+                        (w9b-utoks-split-ok? 2 2)))
+         (ok-l1-ascii (and (w9b-lvl-rt-ok? (w9b-med-text 65536 53) 1)
+                           (w9b-lvl-rt-ok? (w9b-med-text 100000 61) 1)
+                           (w9b-lvl-rt-ok? (w9b-med-text 270000 83) 1)))
+         (ok-l1-bin (and (w9b-lvl-rt-ok? (cat (w9b-med-text 66000 71) (bytes-byte 200) (w9b-med-text 34000 79)) 1)
+                         (w9b-lvl-rt-ok? (cat (w9b-med-text 270000 89) (bytes-byte 200) "tail") 1))))
+    (->> tl
+      (check "deflate huff w9b utoks-split ns={0,1,2,32766,32767} & compact toks={0,1,2}" ok-utoks)
+      (check "deflate l1 w9b scan-direct-run! & l1-blocks-str (>256KB) ASCII roundtrip" ok-l1-ascii)
+      (check "deflate l1 w9b scan-direct-run! & l1-blocks-str (>256KB) non-ASCII roundtrip" ok-l1-bin))))
+
+;; Regression suite for Wave 9B-Enc: DP-routed 32 KiB handoff, dist=32768, 12-deep tj-scan-hit, utoks split boundaries, and L1 > 256 KiB.
+(def- t-enc-w9b-regress ((tl Tally)) -> Tally
+  (t-enc-w9b-huff-l1 (t-enc-w9b-dp tl)))
+
+;; Pure error-check entrypoint for negative ns in huff-plan-utoks-split! (must fail immediately without hanging).
+(def test-w9b-err-plan-neg-ns () -> str
+  (let (((_w !i32-vec) (dh/huff-plan-utoks-split! (i32-vec-make 32768 0) (i32-vec-make 4608 0) -1 0 0 t)))
+    "UNEXPECTED_OK"))
+
+;; Pure error-check entrypoint for ns > 32767 in huff-plan-utoks-split!.
+(def test-w9b-err-plan-hi-ns () -> str
+  (let (((_w !i32-vec) (dh/huff-plan-utoks-split! (i32-vec-make 32768 0) (i32-vec-make 4608 0) 32768 0 0 t)))
+    "UNEXPECTED_OK"))
+
+;; Pure error-check entrypoint for undersized hw in huff-plan-utoks-split!.
+(def test-w9b-err-plan-hw () -> str
+  (let (((_w !i32-vec) (dh/huff-plan-utoks-split! (i32-vec-make 32768 0) (i32-vec-make 528 0) 1 0 64 t)))
+    "UNEXPECTED_OK"))
+
+;; Pure error-check entrypoint for undersized toks in huff-plan-utoks-split!.
+(def test-w9b-err-plan-toks () -> str
+  (let (((_w !i32-vec) (dh/huff-plan-utoks-split! (i32-vec-make 2 0) (i32-vec-make 4608 0) 3 0 64 t)))
+    "UNEXPECTED_OK"))
+
+;; Pure error-check entrypoint for negative ns in emit-planned-utoks-split!.
+(def test-w9b-err-emit-neg-ns () -> str
+  (let* (((hw !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 4608 0) 5 1) 10 -1))
+         ((_o !u8-vec) (dh/emit-planned-utoks-split! "" (i32-vec-make 32768 0) hw (u8-vec-make 64 0) 0 0 0)))
+    "UNEXPECTED_OK"))
+
+;; Pure error-check entrypoint for undersized hw in emit-planned-utoks-split!.
+(def test-w9b-err-emit-hw () -> str
+  (let (((_o !u8-vec) (dh/emit-planned-utoks-split! "" (i32-vec-make 32768 0) (i32-vec-make 848 0) (u8-vec-make 64 0) 0 0 0)))
+    "UNEXPECTED_OK"))
+
+;; Pure error-check entrypoint for undersized toks in emit-planned-utoks-split!.
+(def test-w9b-err-emit-toks () -> str
+  (let* (((hw !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 4608 0) 5 1) 10 3))
+         ((_o !u8-vec) (dh/emit-planned-utoks-split! "" (i32-vec-make 2 0) hw (u8-vec-make 64 0) 0 0 0)))
+    "UNEXPECTED_OK"))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -3859,7 +4029,8 @@
               (t-fused-inf-w5-regress)
               (t-fused-inf-w6-regress)
               (t-fused-inf-w7-regress)
-              (t-fused-inf-w8-regress))))
+              (t-fused-inf-w8-regress)
+              (t-enc-w9b-regress))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
