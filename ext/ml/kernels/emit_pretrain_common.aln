@@ -1,0 +1,215 @@
+;;; ext/ml/kernels/emit_pretrain_common.aln -- Shared Pure-Alien (--caps none) GIR helpers
+;;; for the 28 LLM pretraining kernels in RT_CUDA_PRETRAIN_PTX (sm_80, PTX 7.0).
+
+(module emit_pretrain_common
+  (import ptx_emit_cabi :as cg)
+  (export neg-inf-f32 qnan-f32 pinf-f32 pinf-f64 u32-full-mask
+          pt-rsqrtf pt-ld-into pt-ld4-into pt-st4-bf16
+          pt-warp-sum-f64 pt-f64-rint pt-f64-pow-inv
+          pt-norm-params pt-adamw-el)
+
+  ;; IEEE -inf as f32 GIR expression.
+  (def neg-inf-f32 () -> any
+    (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
+
+  ;; Canonical quiet NaN (0x7fc00000) as f32 GIR expression.
+  (def qnan-f32 () -> any
+    (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 2143289344)))
+
+  ;; IEEE +inf (0x7f800000) as f32 GIR expression.
+  (def pinf-f32 () -> any
+    (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 2139095040)))
+
+  ;; IEEE +inf (0x7FF0000000000000) as f64 GIR expression.
+  (def pinf-f64 () -> any
+    (cg/c-bitcast 'f64 'u64 (cg/c-lit 'u64 (cons 0 2146435072))))
+
+  ;; Full 32-lane warp mask 0xffffffff as u32 GIR literal.
+  (def u32-full-mask () -> any
+    (cg/c-lit 'u32 4294967295))
+
+  ;; IEEE-accurate reciprocal square root 1.0f / sqrt.rn.f32(x).
+  (def pt-rsqrtf ((x any)) -> any
+    (cg/c-binop 'f32 'div (cg/c-lit 'f32 1.0) (cg/c-math 'sqrt-rn x)))
+
+  ;; Loads f32 or bf16 element ptr[idx] into existing f32 variable dst based on bf != 0.
+  (def pt-ld-into ((dst str) (ptr any) (idx-i64 any) (bf-u32 any)) -> (list any)
+    (cg/c-if (cg/c-cmp 'ne 'u32 bf-u32 (cg/c-lit 'u32 0))
+      (list (cg/c-set dst 'f32
+                      (cg/c-bf16-to-f32
+                        (cg/c-ld 'u16 'global
+                                 (cg/c-ptr-add ptr (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 idx-i64) (cg/c-lit 'u32 1)))))))
+      (list (cg/c-set dst 'f32
+                      (cg/c-ld 'f32 'global
+                               (cg/c-ptr-add ptr (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 idx-i64) (cg/c-lit 'u32 2))))))))
+
+  ;; Vectorized 4-element load of f32 (float4) or bf16 (uint2) at quad index q into d0..d3.
+  (def pt-ld4-into ((d0 str) (d1 str) (d2 str) (d3 str)
+                    (ptr any) (q-i64 any) (bf-u32 any)) -> (list any)
+    (cg/c-if (cg/c-cmp 'ne 'u32 bf-u32 (cg/c-lit 'u32 0))
+      (list
+        (cg/c-let "__u0" 'u32 (cg/c-lit 'u32 0))
+        (cg/c-let "__u1" 'u32 (cg/c-lit 'u32 0))
+        (cg/c-ldv 'global 'u32 2 (list "__u0" "__u1")
+                  (cg/c-ptr-add ptr (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 q-i64) (cg/c-lit 'u32 3))))
+        (cg/c-set d0 'f32 (cg/c-bf16x2-lo-f32 (cg/c-var 'u32 "__u0")))
+        (cg/c-set d1 'f32 (cg/c-bf16x2-hi-f32 (cg/c-var 'u32 "__u0")))
+        (cg/c-set d2 'f32 (cg/c-bf16x2-lo-f32 (cg/c-var 'u32 "__u1")))
+        (cg/c-set d3 'f32 (cg/c-bf16x2-hi-f32 (cg/c-var 'u32 "__u1"))))
+      (list
+        (cg/c-ldv 'global 'f32 4 (list d0 d1 d2 d3)
+                  (cg/c-ptr-add ptr (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 q-i64) (cg/c-lit 'u32 4)))))))
+
+  ;; Packs four f32 values into two bf16x2 words and stores uint2 at ptr + q*8.
+  (def pt-st4-bf16 ((ptr any) (q-i64 any) (v0 any) (v1 any) (v2 any) (v3 any)) -> (list any)
+    (cg/c-stv 'global 'u32 2
+              (cg/c-ptr-add ptr (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 q-i64) (cg/c-lit 'u32 3)))
+              (list (cg/c-pack-bf16x2 v0 v1) (cg/c-pack-bf16x2 v2 v3))))
+
+  ;; Emits one butterfly shuffle-and-add step on f64 variable vname for offset off.
+  (def- warp-sum-f64-step ((vname str) (off i64)) -> (list any)
+    (let ((m (u32-full-mask)) (cl (cg/c-lit 'u32 31)) (o (cg/c-lit 'u32 off)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__db" 'u64 (cg/c-bitcast 'u64 'f64 (cg/c-var 'f64 vname)))
+          (cg/c-let "__dlo" 'u32 (cg/c-cast 'u32 'u64 (cg/c-var 'u64 "__db")))
+          (cg/c-let "__dhi" 'u32 (cg/c-cast 'u32 'u64 (cg/c-binop 'u64 'shr (cg/c-var 'u64 "__db") (cg/c-lit 'u32 32))))
+          (cg/c-let "__slo" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "__dlo") o cl m))
+          (cg/c-let "__shi" 'u32 (cg/c-shfl 'u32 'bfly (cg/c-var 'u32 "__dhi") o cl m))
+          (cg/c-let "__sb" 'u64 (cg/c-binop 'u64 'bit-or
+                                            (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "__slo"))
+                                            (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "__shi"))
+                                                        (cg/c-lit 'u32 32))))
+          (cg/c-set vname 'f64 (cg/c-binop 'f64 'add (cg/c-var 'f64 vname)
+                                           (cg/c-bitcast 'f64 'u64 (cg/c-var 'u64 "__sb"))))))))
+
+  ;; Exact full-warp butterfly sum reduction of f64 variable vname across all 32 lanes.
+  (def pt-warp-sum-f64 ((vname str)) -> (list any)
+    (cg/c-seq (list (warp-sum-f64-step vname 16)
+                    (warp-sum-f64-step vname 8)
+                    (warp-sum-f64-step vname 4)
+                    (warp-sum-f64-step vname 2)
+                    (warp-sum-f64-step vname 1))))
+
+  ;; Exact IEEE round-to-nearest-even f64 rint(x) storing result into dst.
+  (def pt-f64-rint ((dst str) (x-e any)) -> (list any)
+    (let ((magic (cg/c-lit 'f64 6755399441055744.0))
+          (lim (cg/c-lit 'f64 4503599627370496.0)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__rx" 'f64 x-e)
+          (cg/c-set dst 'f64
+                    (cg/c-select 'f64
+                                 (cg/c-cmp 'lt 'f64 (cg/c-unop 'f64 'abs (cg/c-var 'f64 "__rx")) lim)
+                                 (cg/c-binop 'f64 'sub (cg/c-binop 'f64 'add (cg/c-var 'f64 "__rx") magic) magic)
+                                 (cg/c-var 'f64 "__rx")))))))
+
+  ;; Evaluates ln(m) for m in [0.707, 1.414] via atanh series u = (m-1)/(m+1) into __ln_res.
+  (def- emit-ln-mant ((m-var str)) -> (list any)
+    (let ((m (cg/c-var 'f64 m-var))
+          (u (cg/c-var 'f64 "__lu"))
+          (u2 (cg/c-var 'f64 "__lu2"))
+          (p (cg/c-var 'f64 "__lp")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__lu" 'f64 (cg/c-binop 'f64 'div (cg/c-binop 'f64 'sub m (cg/c-lit 'f64 1.0))
+                                            (cg/c-binop 'f64 'add m (cg/c-lit 'f64 1.0))))
+          (cg/c-let "__lu2" 'f64 (cg/c-binop 'f64 'mul u u))
+          (cg/c-let "__lp" 'f64 (cg/c-lit 'f64 0.058823529411764705))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.06666666666666667)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.07692307692307693)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.09090909090909091)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.1111111111111111)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.14285714285714285)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.2)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 0.3333333333333333)))
+          (cg/c-set "__lp" 'f64 (cg/c-fma 'f64 p u2 (cg/c-lit 'f64 1.0)))
+          (cg/c-let "__ln_m" 'f64 (cg/c-binop 'f64 'mul (cg/c-binop 'f64 'mul (cg/c-lit 'f64 2.0) u) p))))))
+
+  ;; Evaluates exp(z) in f64 to < 1e-15 relative error for z in [-105, 105], storing f32 into dst.
+  (def- emit-exp-f64-to-f32 ((dst str) (z-e any)) -> (list any)
+    (let ((z (cg/c-var 'f64 "__ez")) (kf (cg/c-var 'f64 "__ek"))
+          (r (cg/c-var 'f64 "__er")) (ep (cg/c-var 'f64 "__ep")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__ez" 'f64 z-e)
+          (cg/c-if (cg/c-cmp 'lt 'f64 z (cg/c-lit 'f64 -105.0))
+            (list (cg/c-set dst 'f32 (cg/c-lit 'f32 0.0)))
+            (list
+              (cg/c-let "__ek" 'f64 (cg/c-lit 'f64 0.0))
+              (pt-f64-rint "__ek" (cg/c-binop 'f64 'mul z (cg/c-lit 'f64 1.4426950408889634)))
+              (cg/c-let "__er" 'f64 (cg/c-binop 'f64 'sub
+                                                (cg/c-binop 'f64 'sub z (cg/c-binop 'f64 'mul kf (cg/c-lit 'f64 0.6931471803691238)))
+                                                (cg/c-binop 'f64 'mul kf (cg/c-lit 'f64 1.9082149292705877e-10))))
+              (cg/c-let "__ep" 'f64 (cg/c-lit 'f64 2.505210838544172e-8))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 2.7557319223985893e-7)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 2.755731922398589e-6)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 2.48015873015873e-5)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 1.984126984126984e-4)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 0.001388888888888889)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 0.008333333333333333)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 0.041666666666666664)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 0.16666666666666666)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 0.5)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 1.0)))
+              (cg/c-set "__ep" 'f64 (cg/c-fma 'f64 ep r (cg/c-lit 'f64 1.0)))
+              (cg/c-let "__eki" 'i64 (cg/c-cast 'i64 'f64 kf))
+              (cg/c-let "__esb" 'u64 (cg/c-binop 'u64 'shl
+                                                 (cg/c-cast 'u64 'i64 (cg/c-binop 'i64 'add (cg/c-var 'i64 "__eki") (cg/c-lit 'i64 1023)))
+                                                 (cg/c-lit 'u32 52)))
+              (cg/c-set dst 'f32 (cg/c-cast 'f32 'f64 (cg/c-binop 'f64 'mul ep (cg/c-bitcast 'f64 'u64 (cg/c-var 'u64 "__esb")))))))))))
+
+  ;; Computes 1.0f / powf(theta, exp) via full-precision f64 exp(-exp * ln(theta)) into dst.
+  (def pt-f64-pow-inv ((dst str) (theta-f32 any) (exp-f32 any)) -> (list any)
+    (let ((td (cg/c-var 'f64 "__pt_td")) (tb (cg/c-var 'u64 "__pt_tb"))
+          (te (cg/c-var 'i64 "__pt_te")) (tm (cg/c-var 'f64 "__pt_tm")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__pt_td" 'f64 (cg/c-cast 'f64 'f32 theta-f32))
+          (cg/c-let "__pt_tb" 'u64 (cg/c-bitcast 'u64 'f64 td))
+          (cg/c-let "__pt_te" 'i64 (cg/c-binop 'i64 'sub
+                                               (cg/c-cast 'i64 'u64 (cg/c-binop 'u64 'bit-and
+                                                                                (cg/c-binop 'u64 'shr tb (cg/c-lit 'u32 52))
+                                                                                (cg/c-lit 'u64 2047)))
+                                               (cg/c-lit 'i64 1023)))
+          (cg/c-let "__pt_tm" 'f64
+                    (cg/c-bitcast 'f64 'u64
+                                  (cg/c-binop 'u64 'bit-or
+                                              (cg/c-binop 'u64 'bit-and tb (cg/c-lit 'u64 (cons 4294967295 1048575)))
+                                              (cg/c-lit 'u64 (cons 0 1072693248)))))
+          (cg/c-if (cg/c-cmp 'gt 'f64 tm (cg/c-lit 'f64 1.4142135623730951))
+            (list (cg/c-set "__pt_tm" 'f64 (cg/c-binop 'f64 'mul tm (cg/c-lit 'f64 0.5)))
+                  (cg/c-set "__pt_te" 'i64 (cg/c-binop 'i64 'add te (cg/c-lit 'i64 1))))
+            nil)
+          (emit-ln-mant "__pt_tm")
+          (cg/c-let "__ln_th" 'f64 (cg/c-fma 'f64 (cg/c-cast 'f64 'i64 te) (cg/c-lit 'f64 0.6931471805599453)
+                                             (cg/c-var 'f64 "__ln_m")))
+          (emit-exp-f64-to-f32 dst
+                               (cg/c-unop 'f64 'neg
+                                          (cg/c-binop 'f64 'mul (cg/c-cast 'f64 'f32 exp-f32)
+                                                      (cg/c-var 'f64 "__ln_th"))))))))
+
+  ;; Shared 12-parameter C-ABI signature for alien_pt_norm_bwd_k* and alien_pt_rms_bwd_vec4_k24.
+  (def pt-norm-params () -> (list any)
+    (list (cg/cparam-ptr "dy") (cg/cparam-ptr "x") (cg/cparam-ptr "w") (cg/cparam-ptr "inv")
+          (cg/cparam-ptr "dres") (cg/cparam-ptr "dx") (cg/cparam-ptr "dx2") (cg/cparam-ptr "part")
+          (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "D" 'i32)
+          (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "flags" 'u32)))
+
+  ;; Single-element decoupled AdamW update mutating p-var, m-var, v-var in place.
+  (def pt-adamw-el ((p-var str) (g-e any) (m-var str) (v-var str)
+                    (decay any) (omb1 any) (b2 any) (omb2 any)
+                    (eps any) (step-size any) (bc2s any)) -> (list any)
+    (let ((pv (cg/c-var 'f32 p-var)) (mv (cg/c-var 'f32 m-var)) (vv (cg/c-var 'f32 v-var)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__ag" 'f32 g-e)
+          (cg/c-set p-var 'f32 (cg/c-binop 'f32 'mul pv decay))
+          (cg/c-set m-var 'f32 (cg/c-fma 'f32 omb1 (cg/c-binop 'f32 'sub (cg/c-var 'f32 "__ag") mv) mv))
+          (cg/c-set v-var 'f32 (cg/c-binop 'f32 'mul vv b2))
+          (cg/c-set v-var 'f32 (cg/c-fma 'f32 (cg/c-binop 'f32 'mul omb2 (cg/c-var 'f32 "__ag"))
+                                         (cg/c-var 'f32 "__ag") vv))
+          (cg/c-let "__aden" 'f32 (cg/c-binop 'f32 'add
+                                              (cg/c-binop 'f32 'div (cg/c-math 'sqrt-rn vv) bc2s) eps))
+          (cg/c-set p-var 'f32 (cg/c-fma 'f32 (cg/c-unop 'f32 'neg step-size)
+                                         (cg/c-binop 'f32 'div mv (cg/c-var 'f32 "__aden")) pv)))))))
