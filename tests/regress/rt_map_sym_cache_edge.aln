@@ -178,12 +178,56 @@
          (trim-ok (if (and (not (gc-size-flag-p)) (fx>= t2 2) (fx>= grown 16000)) (fx>= dropped (fx/ grown 3)) t)))
     (list r1 fsum grow-ok trim-ok (length r2) (car r2) (nth 23 r2))))
 
+;; Low-survival worker nursery churn (~600 KiB garbage in 80 B f64-vecs) verifying 128 KiB soft nursery collects cleanly.
+(def- churn-small-f64 ((n i64) (acc f64)) -> f64
+  (if (fx<= n 0) acc
+    (let ((v (f64-vec-make 8 (f64 n))))
+      (churn-small-f64 (fx- n 1) (f64+ acc (f64-vec-ref v 0))))))
+
+;; Sum every element of an f64-vec so decode_par checks full payload integrity, not only the tail element.
+(def- f64-vec-sum-all ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (f64-vec-sum-all v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+;; First multicore entry (2-way par-let -> 1 worker, leaving Threads: 2 so check-pmap-grow still tests 2 -> >=3 growth):
+;; verifies young-only bitmap symbol freeze in rt_w2p_enter_multicore before any other parallel call runs.
+(def- check-par-sym-first ()
+  (let* ((s1 (sym (cat "par_bm_sym_" (str 101))))
+         (s2 (sym (cat "par_bm_sym_" (str 202))))
+         (s3 (sym (cat "par_bm_sym_" (str 303)))))
+    (par-let ((a (and (eq s1 (sym "par_bm_sym_101")) (eq s2 (sym "par_bm_sym_202"))))
+              (b (and (eq s3 (sym "par_bm_sym_303")) (eq (sym "par_bm_sym_101") s1))))
+      (and a b))))
+
+;; Check 128 KiB soft worker nursery churn and decode_par <512K / >=512K full-payload parity (4-way par-let after pool growth).
+(def- check-par-nursery-sym ((sy0 bool))
+  (let* ((sy-ok
+           (par-let ((a sy0)
+                     (b (f64= (churn-small-f64 7500 0.0) 28128750.0))
+                     (c (f64= (churn-small-f64 7500 0.0) 28128750.0))
+                     (d (fx= (len (u8-vec-make 200000 7)) 200000)))
+             (and a b c d)))
+         ;; Sub-512 KiB total return (~256 KiB across 4 workers -> serial decode) and >=512 KiB (~640 KiB -> parallel decode_par).
+         (sub512 (par-let ((v0 (f64-vec-make 8000 1.25)) (v1 (f64-vec-make 8000 2.5))
+                           (v2 (f64-vec-make 8000 3.75)) (v3 (f64-vec-make 8000 5.0)))
+                   (f64+ (f64+ (f64-vec-sum-all v0 0 8000 0.0) (f64-vec-sum-all v1 0 8000 0.0))
+                         (f64+ (f64-vec-sum-all v2 0 8000 0.0) (f64-vec-sum-all v3 0 8000 0.0)))))
+         (ge512 (par-let ((v0 (f64-vec-make 20000 1.5)) (v1 (f64-vec-make 20000 2.5))
+                          (v2 (f64-vec-make 20000 3.5)) (v3 (f64-vec-make 20000 4.5)))
+                  (f64+ (f64+ (f64-vec-sum-all v0 0 20000 0.0) (f64-vec-sum-all v1 0 20000 0.0))
+                        (f64+ (f64-vec-sum-all v2 0 20000 0.0) (f64-vec-sum-all v3 0 20000 0.0))))))
+    (list sy-ok (f64= sub512 100000.0) (f64= ge512 240000.0))))
+
 (def main () (!try !actors !fs-ro)
-  (list (check-fbip-cache)
-        (check-arena-cache 0 0)
-        (check-scan-atom)
-        (check-srsym)
-        (list (classify-byte -1) (classify-byte 0) (classify-byte 31) (classify-byte 32)
-              (classify-byte 47) (classify-byte 48) (classify-byte 57) (classify-byte 58)
-              (classify-byte 96) (classify-byte 97) (classify-byte 122) (classify-byte 123))
-        (check-pmap-grow)))
+  ;; Run 2-way check-par-sym-first before check-pmap-grow (first multicore entry 0->1, Threads: 2), then check-pmap-grow
+  ;; (tests 2 -> >=3 pool growth and park-trim), then 4-way check-par-nursery-sym.
+  (let* ((a (check-fbip-cache))
+         (b (check-arena-cache 0 0))
+         (c (check-scan-atom))
+         (d (check-srsym))
+         (e (list (classify-byte -1) (classify-byte 0) (classify-byte 31) (classify-byte 32)
+                  (classify-byte 47) (classify-byte 48) (classify-byte 57) (classify-byte 58)
+                  (classify-byte 96) (classify-byte 97) (classify-byte 122) (classify-byte 123)))
+         (sy0 (check-par-sym-first))
+         (f (check-pmap-grow))
+         (g (check-par-nursery-sym sy0)))
+    (list a b c d e f g)))

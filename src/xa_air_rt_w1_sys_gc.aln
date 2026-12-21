@@ -1640,13 +1640,14 @@
     ;; doubling cur when 4*surv + 6*stk >= cur (heap survival >= 1/4 of cur, or main stack bytes/8 >= 1/6 of cur), jumping
     ;; to nursery-size only after proven sustained multi-collection survival (no temporary lift sne, cur >= 2 MiB,
     ;; surv >= cur/4, prior old live prev_gl >= 512 KiB, and either gl >= 4 MiB or 4*gl >= gc-bytes-alloc; or surv >= 4 MiB
-    ;; and prev_gl >= 4 MiB). Long-running moderate-survival programs (16*work >= cur, gl >= cur, alloc >= 16*cur) double.
+    ;; and prev_gl >= 4 MiB). Long-running moderate-survival programs (16*work >= cur, gl >= cur, alloc >= 16*cur) double,
+    ;; and sub-2 MiB pool-worker nurseries jump to 2 MiB on high survival and double every 16th minor GC on churn.
     (parse-s "rt_w1s_nursery_next_end" ((ns i64) (ne i64) (surv i64)) (i64) (attrs noguard)
       "(routine \"rt_w1s_nursery_next_end\" ((ns i64) (ne i64) (surv i64)) -> (i64) (attrs noguard) (let*
-      ((tc i64 (tc-load base)) (nm i64 (tc-load non-main))
+      ((tc i64 (tc-load base)) (nm i64 (tc-load non-main)) (sb i64 (tc-load sandbox))
       (rb i64 (load-acq i64 (i64->ptr (sym-addr \"rt_nur_rsv_base\")) 0))) (if
-      (or (and (!= nm 2) (or (== rb 0) (!= ns rb))) (== (tc-load sandbox) 2)) (progn
-      (if (!= (tc-load sandbox) 2) (store i64 (i64->ptr (+ tc 73768)) 0 0))
+      (or (and (!= nm 2) (or (== rb 0) (!= ns rb))) (== sb 2)) (progn
+      (if (!= sb 2) (store i64 (i64->ptr (+ tc 73768)) 0 0))
       (tailcall \"rt_w1s_nursery_soft_end\" ns ne))) (let*
       ((nsz i64 (call \"rt_w1s_clamp_cap\" (tc-load nursery-size))) (t73 ptr (i64->ptr (+ tc 73768)))
       (sne i64 (load i64 t73 0)) (base_ne i64 (if (and (u> sne ns) (u< sne ne)) sne ne)) (cur i64 (- base_ne ns)))
@@ -1655,11 +1656,13 @@
       (s0 i64 (if (u< nsz 1048576) nsz 1048576)) (gl i64 (tc-load gc-bytes-live))
       (prev_gl i64 (if (u> gl surv) (- gl surv) 0))
       (stk i64 (if (and (== nm 0) (u> top fp)) (shr (- top fp) 3) 0)) (work i64 (+ surv stk))
+      (wsub i64 (if (and (== nm 2) (u< cur 2097152)) 1 0))
       (nxt i64 (if (u>= (+ (shl surv 2) (* stk 6)) cur)
       (if (or (and (== sne 0) (u>= cur 2097152) (u>= surv (shr cur 2)) (u>= prev_gl 524288)
       (or (u>= gl 4194304) (u>= (shl gl 2) (tc-load gc-bytes-alloc))))
-      (and (u>= surv 4194304) (u>= prev_gl 4194304))) nsz (shl cur 1))
-      (if (and (u>= (shl work 4) cur) (u>= gl cur) (u>= (tc-load gc-bytes-alloc) (shl cur 4))) (shl cur 1)
+      (and (u>= surv 4194304) (u>= prev_gl 4194304))) nsz (if (and (!= wsub 0) (u>= surv 98304)) 2097152 (shl cur 1)))
+      (if (or (and (u>= (shl work 4) cur) (u>= gl cur) (u>= (tc-load gc-bytes-alloc) (shl cur 4)))
+      (and (!= wsub 0) (== (and (tc-load gc-minor-cnt) 15) 0))) (shl cur 1)
       (if (and (== surv 0) (u>= cur 4194304) (u>= gl 4194304) (u< work 2048)) (shr cur 1) cur)))))
       (if (u> nxt nsz) (set! nxt nsz)) (if (and (== nm 0) (u< cur s0) (u< nxt nsz))
       (progn (call-void \"rt_w2s_thp_advise\" (+ ns cur) (and (+ (+ ns s0) 2097151) -2097152) 15) (ret (+ ns s0))))
@@ -1667,15 +1670,17 @@
 
     ;; rt_alloc_slow hook after a collection: a request ending at `need` that fits a soft main or pool-worker nursery
     ;; temporarily lifts the soft limit to the 1 MiB ceiling covering `need` (recording the prior soft end in TC+73768 so
-    ;; a single oversized buffer never forces a permanent jump to 32 MiB or L3-thrashing page faults). Sustained lifts
-    ;; (`gc-minor-cnt >= 16`) for medium buffers (`span <= 4 MiB`) double permanently only as far as `span`. Returns 1/0.
+    ;; a single oversized buffer never forces a permanent jump to 32 MiB or L3-thrashing page faults). Sub-1 MiB worker
+    ;; nurseries reject pre-GC lifts for small requests (`sz < cur/4`) so small churn collects at 128 KiB while medium
+    ;; buffers (`>= cur/4`) lift before GC. Sustained lifts (`gc-minor-cnt >= 16`) for medium buffers (`span <= 4 MiB`)
+    ;; double permanently only as far as `span`. Returns 1/0.
     (parse-s "rt_w1s_nursery_lift" ((need i64)) (i64) (attrs noguard)
       "(routine \"rt_w1s_nursery_lift\" ((need i64)) -> (i64) (attrs noguard) (let*
       ((ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end))
       (nsz i64 (call \"rt_w1s_clamp_cap\" (tc-load nursery-size)))
       (rb i64 (load-acq i64 (i64->ptr (sym-addr \"rt_nur_rsv_base\")) 0)) (cur i64 (- ne ns)) (span i64 (- need ns)))
       (if (or (and (!= (tc-load non-main) 2) (!= ns rb)) (== (tc-load sandbox) 2) (!= (hl-get) ne)
-      (u<= need ne) (u> span nsz) (== cur 0))
+      (u<= need ne) (u> span nsz) (== cur 0) (and (u< cur 1048576) (u< (- need (hp-get)) (shr cur 2))))
       (ret 0)) (let* ((t73 ptr (i64->ptr (+ (tc-load base) 73768))) (mc i64 (tc-load gc-minor-cnt)) (tgt i64 cur))
       (if (and (u>= (or (tc-load gc-bytes-live) (+ span 1572864)) 4194304) (or (u< mc 16) (u> span 4194304)))
       (progn (set! tgt (and (+ span 1048575) -1048576)) (if (== (load i64 t73 0) 0) (store i64 t73 0 ne)))
