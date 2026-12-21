@@ -55,7 +55,7 @@ static inline int64_t adsp_s_fifo_plan(const uint8_t *f, int64_t fl, int64_t wr,
   uint32_t avail = is_pop ? used : (used >= cap ? 0u : cap - used);
   uint32_t take = (uint32_t)nf < avail ? (uint32_t)nf : avail;
   uint32_t idx = is_pop ? (uint32_t)rd : (uint32_t)wr, start = idx & mask;
-  if (cap < 2u || ch < 1u || take == 0u || start >= cap) return 0;
+  if (cap < 2u || ch < 1u || ch > 32u || used > cap || take == 0u || start >= cap) return 0;
   uint32_t first = (cap - start) < take ? (cap - start) : take;
   out[0] = (int64_t)((uint64_t)take | ((uint64_t)(uint32_t)(idx + take) << 32));
   out[1] = (int64_t)start * (int64_t)ch; out[2] = (int64_t)first * (int64_t)ch; out[3] = (int64_t)(take - first) * (int64_t)ch;
@@ -110,7 +110,11 @@ static inline int64_t adsp_s_swap_commit_prep(uint8_t *r, int64_t rl, int64_t xf
   uint64_t max_xf = (uint64_t)adsp_s_w32_ru32(r, (adsp_s_w32_ru32(r, 432) & 1u) * 192u + 168u) * 10u;
   if (max_xf > 16777216u) max_xf = 16777216u;
   if ((uint64_t)xf > max_xf) return -2;
-  if (warm && st == 3) { (void)adsp_s_swap_reclaim_apply(r, rl, act0); st = 0; }
+  if (warm && st == 3) {
+    uint32_t a = (uint32_t)(act0 & 1);
+    if (adsp_s_w32_ru32(r, (1u - a) * 192u + 184u) == 0u) return -2;
+    adsp_s_w32_wu32(r, 432, a); adsp_s_w32_wu32(r, 436, 1u); st = 0;
+  }
   if (st != 0) return -3;
   uint32_t cact = adsp_s_w32_ru32(r, 432) & 1u;
   if ((!warm && adsp_s_w32_ru32(r, 436) == 0u) || adsp_s_w32_ru32(r, (1u - cact) * 192u + 184u) == 0u) return -2;
@@ -123,6 +127,7 @@ static inline int64_t adsp_s_swap_ctrl_standby(const uint8_t *r, int64_t rl, int
   uint32_t nci = (uint32_t)((fl >> 16) & 65535), nco = (uint32_t)((fl >> 32) & 65535);
   if (mf == 0u) return -2;
   if (mode == 2u && (sr <= 0 || nci != adsp_s_w32_ru32(r, 388) || nco != adsp_s_w32_ru32(r, 392) || nmf < (int64_t)mf)) return -2;
+  if (mode == 2u && st == 3u) return 2;
   if (st != 0u) return -3;
   uint32_t cact = adsp_s_w32_ru32(r, 432) & 1u, sb = 1u - cact;
   if (mode == 2u && (uint32_t)sr != adsp_s_w32_ru32(r, cact * 192u + 168u)) return -6;
@@ -153,14 +158,17 @@ static inline int64_t adsp_s_swap_proc_xfade_step(uint8_t *r, int64_t rl, int64_
   if (rn != 0 && ro == 0) { adsp_s_w32_xadd(r, 464, 1); return 1; }
   if (ro != 0 && rn == 0) { adsp_s_w32_xadd(r, 456, 1); adsp_s_w32_xadd(r, 464, 1); return 2; }
   if (ro != 0 && rn != 0) { adsp_s_w32_xadd(r, 488, 1); adsp_s_w32_xadd(r, 464, 1); return 3; }
-  uint32_t xt = adsp_s_w32_ru32(r, 444), xp = adsp_s_w32_ru32(r, 448), rem = xt > xp ? xt - xp : 0u;
-  uint32_t fn = (uint32_t)fr < rem ? (uint32_t)fr : rem;
-  return (int64_t)(((uint64_t)fn << 32) | (uint64_t)(xp + 16u));
+  uint32_t xt = adsp_s_w32_ru32(r, 444), xp = adsp_s_w32_ru32(r, 448);
+  uint32_t rem = xt > xp ? xt - xp : 0u;
+  uint32_t fn = (fr <= 0) ? 0u : ((uint64_t)fr < rem ? (uint32_t)fr : rem);
+  return (int64_t)(((uint64_t)fn << 32) | (uint64_t)(uint32_t)(xp + 16u));
 }
 static inline int64_t adsp_s_swap_proc_xfade_done(uint8_t *r, int64_t rl, int64_t fn) {
-  if (rl < 496) return 0;
-  uint32_t np = adsp_s_w32_ru32(r, 448) + (uint32_t)fn, xt = adsp_s_w32_ru32(r, 444);
-  adsp_s_w32_xadd(r, 472, (uint64_t)fn); adsp_s_w32_wu32(r, 448, np);
+  if (rl < 496 || fn < 0) return 0;
+  uint64_t np = (uint64_t)adsp_s_w32_ru32(r, 448) + (uint64_t)fn;
+  if (np > 0xFFFFFFFFull) return 0;
+  uint32_t xt = adsp_s_w32_ru32(r, 444);
+  adsp_s_w32_xadd(r, 472, (uint64_t)fn); adsp_s_w32_wu32(r, 448, (uint32_t)np);
   if (np >= xt) { adsp_s_w32_xadd(r, 456, 1); return 1; }
   return 0;
 }
