@@ -715,12 +715,13 @@
 (def- xa-air-sink-scalar-ty-p ((ty str)) -> bool
   (xa-set-has ty " i64 i32 i16 i8 b1 "))
 
-;; True when `op` is a call, allocation, safepoint, select, atomic, or vector-state barrier that sinking must not cross.
+;; True when `op` is a call, allocation, safepoint, select, carry-flag op, atomic, or vector-state barrier that sinking must not cross.
 (def- xa-air-sink-barrier-op-p ((op str)) -> bool
   (or (string-eq-at op 0 "call") (string-eq-at op 0 "l.alloc") (string-eq-at op 0 "l.arena.")
       (string-eq-at op 0 "l.atomic.") (string-eq-at op 0 "h.catch.") (string-eq-at op 0 "h.arena.")
       (equal op "h.clo.new") (equal op "h.mv.call") (equal op "l.f64.box") (equal op "l.store.wb") (equal op "l.select")
-      (equal op "l.gc.poll") (equal op "l.sys") (equal op "l.fence") (equal op "v.zeroupper")))
+      (equal op "l.add.c") (equal op "l.sub.c") (equal op "l.gc.poll") (equal op "l.sys") (equal op "l.fence")
+      (equal op "v.zeroupper")))
 
 ;; True when instruction `ins` is an unattributed single-result pure scalar candidate for intra-block sinking.
 (def- xa-air-sink-cand-p (ins) -> bool

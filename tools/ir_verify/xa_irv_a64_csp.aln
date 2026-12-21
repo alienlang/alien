@@ -1714,10 +1714,10 @@
                    ((and (equal x0 fr) (xav-a64-csp-pure-np-tok-p src (at cx 6))) (cons 'ni (cdr fr)))
                    (t x0))))
          (if (equal d 31) (put st 31 x) (xav-a64-csp-gset st d x))))
-      ((add-r sub-r adds-r subs-r)
+      ((add-r sub-r adds-r subs-r adc)
        (let* ((a (xav-a64-csp-gtok st (xav-i2 ins) nil))
               (b (xav-a64-csp-gtok st (xav-i3 ins) nil))
-              (x0 (xav-a64-csp-tadd-r a b (member op '(sub-r subs-r)) fr (at cx 6)))
+              (x0 (if (eq op 'adc) fr (xav-a64-csp-tadd-r a b (member op '(sub-r subs-r)) fr (at cx 6))))
               (x (cond
                    ((and (equal x0 fr) (or (xav-a64-csp-ptr-src-p a (at cx 2) (at cx 6)) (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6)))) (cons 'dp (cdr fr)))
                    ((and (equal x0 fr) (xav-a64-csp-pure-np-tok-p a (at cx 6)) (xav-a64-csp-pure-np-tok-p b (at cx 6))) (cons 'ni (cdr fr)))
