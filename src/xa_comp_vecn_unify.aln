@@ -1446,18 +1446,18 @@
      (or (fx= (fxand loop-eff 1) 0)
          (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
               (not (fx= (fxand (xa-air-plg-bits vfl-m (xa-air-v-op-arg1 (car args))) 1) 0)))))
-    ((and (equal op "l.load") (fx= (xa-list-len args) 3) (fx= (fxand loop-eff 2) 0)
+    ((and (equal op "l.load") (fx= (xa-list-len args) 3) (fx= (fxand loop-eff 6) 0)
           (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
           (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
      (let ((vn (xa-air-v-op-arg1 (nth 1 args))) (off (xa-air-v-op-arg1 (nth 2 args))))
-       (or (and (fx= off 3) (has pvk-m vn)) (and (fx= off 6) (not (fx= (fxand (xa-air-plg-bits vfl-m vn) 2) 0))))))
+       (or (and (equal off 3) (has pvk-m vn)) (and (equal off 6) (not (fx= (fxand (xa-air-plg-bits vfl-m vn) 2) 0))))))
     (t nil)))
 ;; True when `op`/`args` is a tag-5 heap object header load `(l.load i64 v -5)` eligible for subtag-byte (`<= 255`) peeling.
 (def- xa-air-plg-hdr-load-p (op args valtbl (loop-eff i64)) -> bool
   (and (fx= (fxand loop-eff 7) 0) (equal op "l.load") (fx= (xa-list-len args) 3)
        (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 args))) "i64")
        (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
-       (fx= (xa-air-v-op-arg1 (nth 2 args)) -5) (equal (str (xa-air-v-op-type (nth 1 args) valtbl)) "val")))
+       (equal (xa-air-v-op-arg1 (nth 2 args)) -5) (equal (str (xa-air-v-op-type (nth 1 args) valtbl)) "val")))
 ;; True when no `var` operand in `ops` is defined inside `body-m` (via O(1) `def-blk-m`) unless already in `chain-defs`.
 (def- xa-air-plg-ops-inv-p (ops def-blk-m body-m chain-defs) -> bool
   (cond
@@ -1480,7 +1480,8 @@
        (cond
          ((and inv-p (xa-air-plg-inst-ok-p op as pvk-m vfl-m loop-eff))
           (xa-air-plg-scan-iv iv (fx+ i 1) n valtbl pvk-m vfl-m loop-eff def-blk-m tot-m body-m
-            (if (and (pairp ds) (null (cdr ds))) (put chain-defs (xa-air-v-dst-name (car ds)) t) chain-defs) (fx- bud 1) uh))
+            (if (and (pairp ds) (null (cdr ds))) (put chain-defs (xa-air-v-dst-name (car ds)) t) chain-defs)
+            (fx- bud 1) (or uh (equal op "l.load"))))
          ((and inv-p (pairp ds) (null (cdr ds)) (fx< (fx+ i 1) n)
                (let* ((dn (xa-air-v-dst-name (car ds)))
                       (max-m (cond ((xa-air-plg-hdr-load-p op as valtbl loop-eff) 255)
@@ -2073,10 +2074,27 @@
                   (t tm))))
       (xa-air-plg-apply blocks (fx+ b 1) nb h last-b nxt hnm tnm hps new-hps t-args0 bk-targs append-h-p t-lh-p body-m chain-set phnm ph-targs
         (cons (xa-air-mk-blk b (xa-air-blk-name blk) nps iv ntm nat) acc)))))
+;; Collect parameter names in `ps` that carry a `"unique"` fact into `m`.
+(def- xa-air-plg-uniq-ps (ps m)
+  (if (null ps) m
+    (let ((p (car ps)))
+      (xa-air-plg-uniq-ps (cdr ps)
+        (if (xa-air-v-has-fact-p (xa-air-v-param-facts p) "unique") (put m (xa-air-v-param-name p) t) m)))))
+;; True when rewriting `T`'s incoming edges with `t-args0` (and appending `hps` when `append-p`) preserves AIR `"unique"` linearity.
+(def- xa-air-plg-targs-uniq-ok-p (tps t-args0 pset uh-set (append-p bool)) -> bool
+  (cond
+    ((or (null tps) (null t-args0)) t)
+    (t
+     (let* ((tp (car tps)) (a (car t-args0)) (tp-u (xa-air-v-has-fact-p (xa-air-v-param-facts tp) "unique"))
+            (av (if (eq (xa-air-v-op-tag a) 'var) (xa-air-v-op-arg1 a) nil)))
+       (cond
+         ((and tp-u (or (null av) (not (has pset av)))) nil)
+         ((and append-p (not (null av)) (has uh-set av)) nil)
+         (t (xa-air-plg-targs-uniq-ok-p (cdr tps) (cdr t-args0) pset uh-set append-p)))))))
 ;; Strictly O(B + E + I) pass of loop-invariant header guard peeling across `hdrs`:
 ;; filters unannotated/non-`br` headers in O(1) BEFORE body construction, charges every body/walk/store/use-map step to `budget`,
-;; verifies full in-payload effective address bounds for every store when peeling a `-5` header check, and skips `can-append`
-;; if any moved header parameter is referenced by a relational SSA fact (`len-of`/`len-lin`).
+;; verifies full in-payload effective address bounds for every store when peeling a header/length load, preserves AIR `"unique"`
+;; linearity across `can-direct`/`can-append`, and skips peeling if any header parameter is referenced by a relational SSA fact.
 (def- xa-air-plg-try-hdrs (hdrs hm preds-m rn it (blocks vec) bi valtbl meta idx (budget i64) fn)
   (if (or (null hdrs) (fx<= budget 0)) fn
     (let* ((h (car hdrs)) (hblk (vec-ref blocks h)) (backs (get hm h)) (bfl-m (nth 3 meta)))
@@ -2103,13 +2121,17 @@
                 (xa-air-plg-try-hdrs (cdr hdrs) hm preds-m rn it blocks bi valtbl meta idx bud3 fn)
                 (let* ((last-b (nth 0 res)) (nxt (nth 1 res)) (nref (nth 2 res)) (cset (nth 3 res)) (single-p (nth 4 res))
                        (hps (xa-air-blk-params hblk)) (pset (xa-air-plg-add-ps hps (map))) (t-args0 (xa-air-v-op-arg2 nref))
-                       (hnm (str (xa-air-blk-name hblk))) (tnm (str (xa-air-blk-name (vec-ref blocks nxt))))
+                       (tblk (vec-ref blocks nxt)) (tps (xa-air-blk-params tblk))
+                       (hnm (str (xa-air-blk-name hblk))) (tnm (str (xa-air-blk-name tblk)))
                        (t-lh-p (not (fx= (fxand (xa-air-plg-bits bfl-m nxt) 2) 0)))
                        (tot-u (xa-air-plg-hps-tot-uses hps tot-m 0))
                        (ltm (xa-air-blk-term (vec-ref blocks last-b)))
                        (ltm-as (if (null ltm) nil (xa-air-term-args ltm)))
-                       (can-direct (and t-lh-p (fx= tot-u (xa-air-plg-ops-cnt-wl ltm-as nil pset 0))))
-                       (fref-ok (or (null hps) (not (xa-air-plg-any-fref-p hps fref-m))))
+                       (no-fref (or (null hps) (not (xa-air-plg-any-fref-p hps fref-m))))
+                       (can-direct (and t-lh-p no-fref (fx= tot-u (xa-air-plg-ops-cnt-wl ltm-as nil pset 0))
+                                        (xa-air-plg-targs-uniq-ok-p tps t-args0 pset (map) nil)))
+                       (fref-ok (and no-fref
+                                     (xa-air-plg-targs-uniq-ok-p tps t-args0 pset (xa-air-plg-uniq-ps hps (map)) t)))
                        (ir (if (and (not can-direct) single-p (not t-lh-p) fref-ok)
                              (xa-air-plg-hp-interior-cnt hps blk-m body-m cset 0 bud3) (cons -1 bud3)))
                        (bud4 (cdr ir))
@@ -2829,3 +2851,142 @@
         (let ((ns (xa-air-ipa-ub-rm-str (cadr a) 0 (len (cadr a)) d "")))
           (xa-air-ipa-ub-remap-drop (cdr attrs) d (if (fx= (len ns) 0) acc (cons (list "ipa-ub" ns) acc))))
         (xa-air-ipa-ub-remap-drop (cdr attrs) d (cons a acc))))))
+
+;; ---- Shared Relational Fact-Ref & DCE Peer-Marking Helpers ----
+;; Record all `var` names (and `imm-fact` `len-of` peers) appearing in operand list `ops` into `used-m`.
+(def xa-air-dbp-mark-ops (ops used-m)
+  (if (null ops) used-m
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((eq tg 'var) (xa-air-dbp-mark-ops (cdr ops) (put used-m (xa-air-v-op-arg1 op) t)))
+        ((eq tg 'imm-i) (xa-air-dbp-mark-ops (cdr ops) used-m))
+        ((eq tg 'blk-ref) (xa-air-dbp-mark-ops (xa-append-fast (nth 2 op) (cdr ops)) used-m))
+        ((eq tg 'sw-arm) (xa-air-dbp-mark-ops (cons (nth 2 op) (cdr ops)) used-m))
+        ((eq tg 'imm-fact)
+         (let ((f (xa-air-v-op-arg1 op)))
+           (xa-air-dbp-mark-ops (cdr ops)
+             (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
+               (put used-m (cadr f) t) used-m))))
+        (t (xa-air-dbp-mark-ops (cdr ops) used-m))))))
+;; Mark relational param facts of `ps` into `used-m`.
+(def xa-air-dbp-mark-pfacts (ps used-m)
+  (if (null ps) used-m
+    (let ((t2 (cddr (car ps))))
+      (xa-air-dbp-mark-pfacts (cdr ps)
+        (if (and (pairp t2) (pairp (car t2)))
+          (let ((fs (car t2)))
+            (if (and (null (cdr fs)) (not (pairp (car fs)))) used-m (xa-air-mark-peer-facts fs used-m)))
+          used-m)))))
+;; Collect all peer variable names referenced inside relational facts across `fn` (params, inst facts, and `h.refine` `imm-fact`s).
+(def xa-air-uiv-fact-refs (fn (blks vec) (b i64) (nb i64) acc)
+  (if (fx>= b nb) acc
+    (let* (((blk vec) (vec-ref blks b)) (ps (vec-ref blk 3)) ((insts vec) (vec-ref blk 4)) (n (vec-len insts))
+           (a0 (if (null ps) acc (xa-air-dbp-mark-pfacts ps acc)))
+           (a2 (if (fx<= n 0) a0
+                 (let* ((op0 (vec-ref (vec-ref insts 0) 2))
+                        (a1 (if (and (stringp op0) (fx= (len op0) 8)) (xa-air-mark-refine-frefs insts 0 n a0) a0)))
+                   (xa-air-uiv-fact-refs-is insts 0 n a1)))))
+      (xa-air-uiv-fact-refs fn blks (fx+ b 1) nb a2))))
+;; Mark peer SSA variable names inside instruction facts of `insts[i..n)` into `acc`.
+(def- xa-air-uiv-fact-refs-is ((insts vec) (i i64) (n i64) acc)
+  (if (fx>= i n) acc
+    (let ((fs (vec-ref (vec-ref insts i) 4)))
+      (xa-air-uiv-fact-refs-is insts (fx+ i 1) n
+        (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) acc (xa-air-mark-peer-facts fs acc))))))
+;; Mark peer SSA variable names from `len-lin` `(C P)` terms into `m`.
+(def- xa-air-mark-ll-terms (terms m)
+  (if (null terms) m
+    (let ((tm (car terms)))
+      (xa-air-mark-ll-terms (cdr terms)
+        (if (and (pairp tm) (pairp (cdr tm)) (stringp (cadr tm))) (put m (cadr tm) t) m)))))
+;; Mark peer SSA variable names referenced by relational facts (`len-of` or `len-lin`) in list `fs` into `m`.
+(def xa-air-mark-peer-facts (fs m)
+  (if (null fs) m
+    (let ((f (car fs)))
+      (xa-air-mark-peer-facts (cdr fs)
+        (if (not (pairp f)) m
+          (let ((hd (car f)))
+            (cond
+              ((not (and (stringp hd) (fx>= (len hd) 6) (fx= (char-code-at hd 0) 108))) m)
+              ((and (equal hd "len-of") (pairp (cdr f)) (stringp (cadr f))) (put m (cadr f) t))
+              ((and (equal hd "len-lin") (pairp (cdr f))) (xa-air-mark-ll-terms (cddr f) m))
+              (t m))))))))
+;; Mark peer SSA variable names from `imm-fact` operands of leading pinned `h.refine` ops in `insts[i..n)` into `m`.
+(def xa-air-mark-refine-frefs ((insts vec) (i i64) (n i64) m)
+  (if (fx>= i n) m
+    (let* (((ins vec) (vec-ref insts i)) (op (vec-ref ins 2)))
+      (if (not (and (stringp op) (fx= (len op) 8) (fx= (char-code-at op 0) 104) (equal op "h.refine")))
+        m
+        (let* ((as (vec-ref ins 3))
+               (a1 (if (and (pairp as) (pairp (cdr as))) (cadr as) nil))
+               (m1 (if (and (pairp a1) (eq (car a1) 'imm-fact))
+                     (let ((f (cadr a1)))
+                       (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
+                         (put m (cadr f) t) m))
+                     m)))
+          (xa-air-mark-refine-frefs insts (fx+ i 1) n m1))))))
+;; Push `(list 'var peer)` entries for `(len-of ...)` facts in `fs` onto worklist `wl`.
+(def xa-air-opt-dce-facts-wl (fs wl)
+  (if (null fs) wl
+    (let ((f (car fs)))
+      (xa-air-opt-dce-facts-wl (cdr fs)
+        (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
+          (cons (list 'var (cadr f)) wl) wl)))))
+;; Push `(list 'var peer)` entries for block-parameter `(len-of ...)` facts in `ps` onto worklist `wl`.
+(def xa-air-opt-dce-pfacts-wl (ps wl)
+  (if (null ps) wl
+    (let ((t2 (cddr (car ps))))
+      (xa-air-opt-dce-pfacts-wl (cdr ps)
+        (if (and (pairp t2) (pairp (car t2)))
+          (let ((fs (car t2)))
+            (if (and (null (cdr fs)) (not (pairp (car fs)))) wl (xa-air-opt-dce-facts-wl fs wl)))
+          wl)))))
+;; Increment unique `!map` `uses-m` for each `(len-of ...)` peer ref in fact list `fs`.
+(def- xa-air-opt-dce-inc-facts (fs (uses-m !map)) -> !map
+  (if (null fs) uses-m
+    (let ((f (car fs)))
+      (xa-air-opt-dce-inc-facts (cdr fs)
+        (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
+          (let* ((v (cadr f)) (c0 (get uses-m v))) (put uses-m v (if (null c0) 1 (fx+ c0 1))))
+          uses-m)))))
+;; Increment unique `!map` `uses-m` for each `(len-of ...)` peer ref in block-parameter facts `ps`.
+(def- xa-air-opt-dce-inc-pfacts (ps (uses-m !map)) -> !map
+  (if (null ps) uses-m
+    (let ((t2 (cddr (car ps))))
+      (xa-air-opt-dce-inc-pfacts (cdr ps)
+        (if (and (pairp t2) (pairp (car t2)))
+          (let ((fs (car t2)))
+            (if (and (null (cdr fs)) (not (pairp (car fs)))) uses-m (xa-air-opt-dce-inc-facts fs uses-m)))
+          uses-m)))))
+;; Single-pass `!map` fallback-DCE use counter: counts instruction/terminator operands plus persistent
+;; block-parameter and removable instruction `(len-of ...)` peer refs into `uses-m`.
+(def xa-air-opt-dce-count-uses-u ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (uses-m !map)) -> !map
+  (cond
+    ((fx< i ni)
+     (let* (((ins vec) (vec-ref insts i)) (fs (vec-ref ins 4))
+            ((u1 !map) (xa-air-opt-count-uses-ops-u (vec-ref ins 3) uses-m)))
+       (xa-air-opt-dce-count-uses-u blocks b nb insts (fx+ i 1) ni
+         (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u1 (xa-air-opt-dce-inc-facts fs u1)))))
+    ((fx>= b nb) uses-m)
+    (t (let* (((blk vec) (vec-ref blocks b)) (bps (vec-ref blk 3)) ((is vec) (vec-ref blk 4)) (tm (vec-ref blk 5))
+              ((u0 !map) (if (null bps) uses-m (xa-air-opt-dce-inc-pfacts bps uses-m)))
+              ((u1 !map) (if (null tm) u0 (xa-air-opt-count-uses-ops-u (vec-ref tm 2) u0))))
+         (xa-air-opt-dce-count-uses-u blocks (fx+ b 1) nb is 0 (vec-len is) u1)))))
+;; Decrement `uses-m` for each `(len-of ...)` peer ref in dropped instruction fact list `fs`.
+(def- xa-air-opt-dce-dec-facts (fs (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
+  (if (null fs)
+    uses-m
+    (let ((f (car fs)))
+      (xa-air-opt-dce-dec-facts (cdr fs)
+        (if (and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (stringp (cadr f)))
+          (let* ((v (cadr f))
+                 (c (get uses-m v)))
+            (cond
+              ((null c) uses-m)
+              ((fx<= c 1) (del uses-m v))
+              (t (put uses-m v (fx- c 1)))))
+          uses-m)))))
+;; Decrement `uses-m` for a dropped instruction's operands and `(len-of ...)` instruction facts.
+(def xa-air-opt-dce-dec-inst (ins (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
+  (let ((u1 (xa-air-opt-dec-uses-ops (xa-air-inst-args ins) uses-m)) (fs (xa-air-inst-facts ins)))
+    (if (or (null fs) (and (null (cdr fs)) (not (pairp (car fs))))) u1 (xa-air-opt-dce-dec-facts fs u1))))
