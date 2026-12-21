@@ -26,98 +26,171 @@
 ;; what the holder passes in. Effects are erased at runtime, so no value of unknown type may be cast to such a type:
 ;; a `(Router !pure)` forged from `any` would let an effect-tracked call through it run its real effect uncharged.
 (def xa-gtyp-eff-claim-p (stk subst n)
-  (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol stk t nil) subst n))
+  (xa-gtyp-claim-loop (xa-gtyp-cb-push stk 1 nil nil) subst n))
 
-;; Pushes each type of `xs` onto worklist `rem` as a `(type . positive-p)` item of polarity `pol`.
-(def xa-gtyp-claim-push-pol (xs pol rem)
-  (if (null (pairp xs)) rem (xa-gtyp-claim-push-pol (cdr xs) pol (cons (cons (car xs) pol) rem))))
+;; Flip 4-bit polarity mask (`1`=eff+, `2`=eff-, `4`=rec+, `8`=rec-): swaps 1<->2 and 4<->8.
+(def- xa-gtyp-pol-flip (pm)
+  (fxor (fxshl (fxand pm 5) 1) (fxshr (fxand pm 10) 1)))
 
-;; Pushes each type argument of a `("g"/"m" name args)` term onto `xa-gtyp-eff-claim-pol-p`'s worklist using
-;; that parameter's computed variance (`'strict` pushes both polarities, `'contra` flips `pos`).
-(def- xa-gtyp-claim-push-g (name args pos idx subst rem)
+;; Widen 4-bit polarity mask to invariant: sets both polarities of every active domain.
+(def- xa-gtyp-pol-inv (pm) (fxor pm (xa-gtyp-pol-flip pm)))
+
+;; Push each term of `xs` onto a polarity-mask worklist with mask `pm` and `inside`.
+(def xa-gtyp-cb-push (xs pm inside rem)
+  (if (null (pairp xs)) rem
+    (xa-gtyp-cb-push (cdr xs) pm inside (cons (list (car xs) pm inside) rem))))
+
+;; Push generic args `args` in parallel with variance list `vs` (`O(N)`): `'none` clears rec
+;; bits (`& 3`) so phantom type params drop record obligations while keeping effect tokens.
+(def- xa-gtyp-cb-push-v (args vs pm rem)
   (if (null (pairp args))
     rem
-    (let* ((m (xa-gtyp-inv-mode-at name (xa-gtyp-inv-mode name) idx subst))
-           (a (car args))
-           (rem1 (cond
-                   ((eq m 'strict) (cons (cons a t) (cons (cons a nil) rem)))
-                   ((eq m 'contra) (cons (cons a (not pos)) rem))
-                   (t (cons (cons a pos) rem)))))
-      (xa-gtyp-claim-push-g name (cdr args) pos (+ idx 1) subst rem1))))
+    (let* ((v (if (pairp vs) (car vs) nil))
+           (nvs (if (pairp vs) (cdr vs) nil))
+           (pm1 (cond
+                  ((eq v 'none) (fxand pm 3))
+                  ((eq v 'contra) (xa-gtyp-pol-flip pm))
+                  ((eq v 'cov) pm)
+                  (t (xa-gtyp-pol-inv pm)))))
+      (xa-gtyp-cb-push-v (cdr args) nvs pm
+        (if (fx= pm1 0) rem (cons (list (car args) pm1 t) rem))))))
 
-;; Pushes polarized structural child items of compound node `t0` onto `rem` (shared by `eff-claim-pol-p` and `bot-pos-loop`).
-(def- xa-gtyp-push-pol-kids (t0 pos subst rem)
+;; Push `("g"/"m" name args)` children in `O(N)` honoring builtin and `" ?tvar"` variance.
+(def- xa-gtyp-cb-push-g (name args pm subst rem)
+  (if (or (null (pairp args)) (xa-gtrec-name-p name)
+          (xa-str-in name "list" "vec" "pvec" "map" "pair" "tuple" "future"))
+    (xa-gtyp-cb-push args pm t rem)
+    (let* ((tvtbl (if (null subst) nil (xa-sb-get-val " ?tvar" subst)))
+           (vs (if (null tvtbl) nil (xa-sb-get-val name tvtbl))))
+      (if (null vs)
+        (xa-gtyp-cb-push args pm t rem)
+        (xa-gtyp-cb-push-v args vs pm rem)))))
+
+;; True when nominal `t0` carries a claim in `subst` for any polarity bit in 4-bit mask `pm`.
+(def- xa-gtyp-nom-mask-bad-p (t0 pm inside subst)
+  (or (and (not (fx= (fxand pm 5) 0)) (xa-gtyp-nom-claim-p t0 subst))
+      (and (not (fx= (fxand pm 4) 0)) inside (xa-gtyp-nom-recclaim-p t0 subst))
+      (and (not (fx= (fxand pm 10) 0)) (xa-gtyp-nom-negclaim-p t0 subst))))
+
+;; Push structural children of compound term `t0` onto a polarity-mask worklist.
+(def- xa-gtyp-claim-push-kids (t0 pm inside subst rem)
   (let ((c (car t0)))
     (cond
-      ((equal c "fn") (cons (cons (nth 2 t0) pos) (xa-gtyp-claim-push-pol (nth 1 t0) (not pos) rem)))
+      ((equal c "fn")
+       (cons (list (nth 2 t0) pm t)
+         (xa-gtyp-cb-push (nth 1 t0) (xa-gtyp-pol-flip pm) nil rem)))
       ((or (equal c "g") (equal c "m"))
-       (let ((lits (xa-nth-safe 3 t0)))
-         (xa-gtyp-claim-push-g (nth 1 t0) (nth 2 t0) pos 0 subst (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))))
-      ((or (equal c "or") (equal c "values")) (xa-gtyp-claim-push-pol (nth 1 t0) pos rem))
-      ((equal c "?") (cons (cons (nth 1 t0) pos) rem))
-      ((equal c "u") (cons (cons (nth 1 t0) pos) (cons (cons (nth 2 t0) pos) rem)))
-      ((equal c "vn") (cons (cons (nth 2 t0) pos) rem))
+       (if (equal (nth 1 t0) "pid")
+         (if (fx= (fxand pm 3) 0) rem (xa-gtyp-cb-push (nth 2 t0) 3 t rem))
+         (let* ((lits (xa-nth-safe 3 t0))
+                (rem1 (if (pairp lits) (xa-gtyp-cb-push lits pm t rem) rem)))
+           (xa-gtyp-cb-push-g (nth 1 t0) (nth 2 t0) pm subst rem1))))
+      ((or (equal c "or") (equal c "values")) (xa-gtyp-cb-push (nth 1 t0) pm inside rem))
+      ((equal c "?") (cons (list (nth 1 t0) pm inside) rem))
+      ((equal c "u")
+       (cons (list (nth 1 t0) pm inside) (cons (list (nth 2 t0) pm inside) rem)))
+      ((equal c "vn") (cons (list (nth 2 t0) pm t) rem))
       (t rem))))
 
-;; Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity,
-;; parameterized containers/nominals apply each argument position's computed variance (`xa-gtyp-claim-push-g`), and a
-;; user nominal claims through the table of its item's polarity (`xa-gtyp-nom-pol-claim-p`).
-(def xa-gtyp-eff-claim-pol-p (stk subst n)
-  (if (null stk)
-    nil
-    (let* ((it (car stk)) (t0 (xa-gtyp-deref (car it) subst)) (pos (cdr it)) (rem (cdr stk)))
-      (cond
-        ((> n (* 4 (xa-gtyp-size-lim))) t)
-        ((null (pairp t0))
-         (if (and (stringp t0) (xa-gtyp-nom-pol-claim-p t0 pos subst)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
-        ((equal (car t0) "eff")
-         (if (and pos (xa-gtyp-eff-definite-p t0)) t (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
-        ((and (equal (car t0) "fn") pos (xa-gtyp-eff-definite-p (xa-gtyp-fn-eff t0))) t)
-        ((and (or (equal (car t0) "g") (equal (car t0) "m")) (xa-gtyp-nom-pol-claim-p t0 pos subst)) t)
-        ((equal (car t0) "tp")
-         (if (if pos (xa-gtyp-tp-marked-p (nth 1 t0) subst) (xa-gtyp-tp-nmarked-p (nth 1 t0) subst))
-           t
-           (xa-gtyp-eff-claim-pol-p rem subst (+ n 1))))
-        ((equal (car t0) "h")
-         (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-eff-claim-pol-p
-             (xa-gtyp-claim-push-pol (xa-gtyp-het-obl t0) pos (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem))
-             subst (+ n 1))))
-        (t (xa-gtyp-eff-claim-pol-p (xa-gtyp-push-pol-kids t0 pos subst rem) subst (+ n 1)))))))
+;; Unified explicit-stack 4-bit polarity-mask claim walker (`1`=eff+, `2`=eff-, `4`=rec+,
+;; `8`=rec-): checks effects, records, nominals, and rigid type params in O(N); step overflow
+;; past `4 * xa-gtyp-size-lim` fails closed.
+(def xa-gtyp-claim-loop (stk subst n)
+  (cond
+    ((null stk) nil)
+    ((> n (* 4 (xa-gtyp-size-lim))) t)
+    (t
+     (let* ((it (car stk)) (t0 (xa-gtyp-deref (nth 0 it) subst))
+            (pm (nth 1 it)) (inside (nth 2 it)) (rem (cdr stk)))
+       (cond
+         ((null (pairp t0))
+          (if (and (stringp t0) (xa-gtyp-nom-mask-bad-p t0 pm inside subst))
+            t
+            (xa-gtyp-claim-loop rem subst (+ n 1))))
+         ((equal (car t0) "eff")
+          (if (and (not (fx= (fxand pm 1) 0)) (xa-gtyp-eff-definite-p t0))
+            t
+            (xa-gtyp-claim-loop rem subst (+ n 1))))
+         ((equal (car t0) "tp")
+          (if (or (and (not (fx= (fxand pm 1) 0)) (xa-gtyp-tp-marked-p (nth 1 t0) subst))
+                  (and (not (fx= (fxand pm 2) 0)) (xa-gtyp-tp-nmarked-p (nth 1 t0) subst)))
+            t
+            (xa-gtyp-claim-loop rem subst (+ n 1))))
+         ((xa-gtrec-term-p t0)
+          (let ((r (xa-gtrec-claim-step t0 pm inside subst)))
+            (if (eq r t)
+              t
+              (let* ((rw (cdr r))
+                     (r1 (if (and (not (null rw)) (not (fx= (fxand pm 3) 0)))
+                           (cons (list rw (fxand pm 3) inside) rem)
+                           rem)))
+                (xa-gtyp-claim-loop (xa-gtyp-cb-push (car r) pm inside r1)
+                  subst (+ n 1))))))
+         ((and (equal (car t0) "fn") (not (fx= (fxand pm 1) 0))
+               (xa-gtyp-eff-definite-p (xa-gtyp-fn-eff t0)))
+          t)
+         ((and (or (equal (car t0) "g") (equal (car t0) "m"))
+               (xa-gtyp-nom-mask-bad-p t0 pm inside subst))
+          t)
+         ((equal (car t0) "h")
+          (let ((lits (xa-nth-safe 2 t0)))
+            (xa-gtyp-claim-loop
+              (xa-gtyp-cb-push (xa-gtyp-het-obl t0) pm t
+                (if (pairp lits) (xa-gtyp-cb-push lits pm t rem) rem))
+              subst (+ n 1))))
+         (t (xa-gtyp-claim-loop
+              (xa-gtyp-claim-push-kids t0 pm inside subst rem) subst (+ n 1))))))))
 
-;; True when an unknown actual (`any`, or the bare `fn` / container name standing for every instance) may NOT be
-;; cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
+;; True when an unknown actual may NOT be cast to expected `t2` (definite effect, unguarded
+;; record, or positive bottom slot).
 (def xa-gtyp-eff-cast-bad-p (t2 subst)
   (and (not (null t2)) (not (equal t2 "__err__"))
-    (or (xa-gtyp-claim-bot-p (list t2) subst) (xa-gtrec-cast-bad-p t2 subst))))
+    (or (xa-gtyp-claim-loop (list (list t2 5 nil)) subst 0)
+        (xa-gtyp-bot-pos-m (list (list t2 1 nil)) subst 0 nil))))
 
-;; True when a type in `ts` makes a definite effect claim (`xa-gtyp-eff-claim-p`) or holds a bottom slot `"__err__"` in
-;; a POSITIVE position (bound unification variables followed): a bottom slot claims its values never exist, which no
-;; unknown or wider value satisfies, so every guard keeping a claiming type against `any` must keep bottom out too.
+;; True when a type in `ts` makes a definite effect claim or holds a positive bottom slot.
 (def xa-gtyp-claim-bot-p (ts subst)
-  (or (xa-gtyp-eff-claim-p ts subst 0) (xa-gtyp-bot-pos-loop (xa-gtyp-claim-push-pol ts t nil) subst 0 nil)))
+  (or (xa-gtyp-eff-claim-p ts subst 0)
+      (xa-gtyp-bot-pos-m (xa-gtyp-cb-push ts 1 nil nil) subst 0 nil)))
 
-;; Worker of `xa-gtyp-claim-bot-p` over `(type . positive-p)` items (a function type's parameters flip polarity, the
-;; top-level bottom of an item counts only below the root), true on a positive `"__err__"` below the root.
-(def xa-gtyp-bot-pos-loop (stk subst n seen)
+;; Convert legacy `(term . bool)` worklist items into `(term mask nil)` for bot-pos-m.
+(def- xa-gtyp-pol-to-cb (stk acc)
+  (if (null stk) (reverse acc)
+    (xa-gtyp-pol-to-cb (cdr stk)
+      (cons (list (car (car stk)) (if (cdr (car stk)) 1 2) nil) acc))))
+
+;; Mask-based worker of `xa-gtyp-claim-bot-p` (`pm` in `{1,2,3}`), true on positive `"__err__"`
+;; below the root while keeping invariant nesting `O(d)` instead of `O(2^d)`.
+(def xa-gtyp-bot-pos-m (stk subst n seen)
   (if (null stk)
     nil
     (let* ((it (car stk))
-           (raw (car it))
-           (pos (cdr it))
+           (raw (nth 0 it))
+           (pm (nth 1 it))
            (mk (if (and (xa-gtyp-tag-p raw "uv") (pairp (cdr raw)))
-                 (cat (str (xa-gtyp-uv-key (nth 1 raw))) (if pos "+" "-"))
+                 (cat (str (xa-gtyp-uv-key (nth 1 raw))) (cat ":" (str pm)))
                  nil))
-           (t0 (if (and (not (null mk)) (not (null (xa-sb-has-p mk seen)))) nil (xa-gtyp-deref raw subst)))
+           (t0 (if (and (not (null mk)) (not (null (xa-sb-has-p mk seen))))
+                 nil
+                 (xa-gtyp-deref raw subst)))
            (seen (if (null mk) seen (xa-avl-put mk t seen)))
            (rem (cdr stk)))
       (cond
         ((> n (* 4 (xa-gtyp-size-lim))) t)
-        ((null (pairp t0)) (if (and pos (equal t0 "__err__") (> n 0)) t (xa-gtyp-bot-pos-loop rem subst (+ n 1) seen)))
+        ((null (pairp t0))
+         (if (and (not (fx= (fxand pm 1) 0)) (equal t0 "__err__") (> n 0))
+           t
+           (xa-gtyp-bot-pos-m rem subst (+ n 1) seen)))
         ((equal (car t0) "h")
          (let ((lits (xa-nth-safe 2 t0)))
-           (xa-gtyp-bot-pos-loop (if (pairp lits) (xa-gtyp-claim-push-pol lits pos rem) rem) subst (+ n 1) seen)))
-        (t (xa-gtyp-bot-pos-loop (xa-gtyp-push-pol-kids t0 pos subst rem) subst (+ n 1) seen))))))
+           (xa-gtyp-bot-pos-m
+             (if (pairp lits) (xa-gtyp-cb-push lits pm t rem) rem) subst (+ n 1) seen)))
+        (t (xa-gtyp-bot-pos-m
+             (xa-gtyp-claim-push-kids t0 pm t subst rem) subst (+ n 1) seen))))))
+
+;; Legacy `(term . bool)` adapter over `xa-gtyp-bot-pos-m`.
+(def xa-gtyp-bot-pos-loop (stk subst n seen)
+  (xa-gtyp-bot-pos-m (xa-gtyp-pol-to-cb stk nil) subst n seen))
 
 ;; True when unification variable key `key` is RIGID in `subst`: its binding was fixed by a receiver (it flowed into a
 ;; type holding bottom), so its bottom slots must stay empty and are never refilled.
@@ -213,9 +286,9 @@
 ;; `f` pass a pure callback, so a Box escaping into `any` would let an index read hand `f` an impure one.
 (def xa-gtyp-nom-negclaim-p (t0 subst) (xa-gtyp-nom-tbl-claim-p t0 " ?enclaims" subst))
 
-;; The nominal claim read in polarity `pos`: the positive table for a positive item, the negative table otherwise.
-(def- xa-gtyp-nom-pol-claim-p (t0 pos subst)
-  (if pos (xa-gtyp-nom-claim-p t0 subst) (xa-gtyp-nom-negclaim-p t0 subst)))
+;; True when the user nominal `t0` names is in `" ?rclaims"`: a declared field carries a direct
+;; guardable record (guarded on extraction, rejected when nested inside a shallow container).
+(def xa-gtyp-nom-recclaim-p (t0 subst) (xa-gtyp-nom-tbl-claim-p t0 " ?rclaims" subst))
 
 ;; True when the user nominal `t0` names is an entry of the claim table stored under `key` in `subst`.
 (def- xa-gtyp-nom-tbl-claim-p (t0 key subst)
@@ -375,26 +448,22 @@
 (def xa-gtyp-with-tvar-noms (keys st0)
   (let ((tbl (xa-gtyp-tvar-noms keys st0))) (if (null tbl) st0 (put st0 " ?tvar" tbl))))
 
-;; `st0` with the positive and negative effect-claim tables of its user nominals (`xa-gtyp-claim-noms` over its
-;; `keys`) under `" ?eclaims"` and `" ?enclaims"`, each stored when non-empty.
+;; `st0` with positive (`" ?eclaims"`), negative (`" ?enclaims"`), and direct-record
+;; (`" ?rclaims"`) nominal claim tables stored when non-empty.
 (def xa-gtyp-with-claim-noms (keys st0)
   (let* ((tbls (xa-gtyp-claim-noms keys st0))
-         (st1 (if (null (car tbls)) st0 (put st0 " ?eclaims" (car tbls)))))
-    (if (null (cdr tbls)) st1 (put st1 " ?enclaims" (cdr tbls)))))
+         (st1 (if (null (nth 0 tbls)) st0 (put st0 " ?eclaims" (nth 0 tbls))))
+         (st2 (if (null (nth 1 tbls)) st1 (put st1 " ?enclaims" (nth 1 tbls)))))
+    (if (null (nth 2 tbls)) st2 (put st2 " ?rclaims" (nth 2 tbls)))))
 
-;; Effect-claim tables `(positive . negative)` (each `name -> t`, or nil) of the user nominals recorded in `st0`: a
-;; struct or ADT whose declared field types make a definite effect claim by themselves in the positive reading
-;; (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
-;; `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
-;; for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-;; to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
-;; (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
-;; every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
+;; Claim tables `(list ptbl ntbl rtbl)` (each `name -> t`, or nil) of user nominals in `st0`:
+;; `ptbl` = unguardable positive effect/record/refined claim, `ntbl` = negative obligation,
+;; `rtbl` = direct guardable record field (allowed at boundaries, rejected inside containers).
 (def- xa-gtyp-claim-noms (keys st0)
   (let ((decls (xa-gtyp-claim-decls keys st0 nil))
         (tvtbl (xa-sb-get-val " ?tvar" st0))
         (rtbl (if (xa-sb-has-p " ?nt" st0) (xa-nt-refined-claims keys st0 nil) nil)))
-    (if (null decls) (cons rtbl nil) (xa-gtyp-claim-fix decls rtbl nil tvtbl))))
+    (if (null decls) (list rtbl nil nil) (xa-gtyp-claim-fix decls rtbl nil nil tvtbl))))
 
 ;; `(name . field-types)` for every user nominal recorded under `" ?typmeta:<name>"` among `keys` of `st0` (an
 ;; ADT's variants flattened), its field types evaluated with `xa-gtyp-claim-tmap`.
@@ -419,30 +488,35 @@
     ((stringp (car tps)) (xa-gtyp-claim-tmap (cdr tps) (xa-avl-put (car tps) (list "tp" (car tps)) acc)))
     (t (xa-gtyp-claim-tmap (cdr tps) acc))))
 
-;; Joint fixpoint of `xa-gtyp-claim-noms` over the positive table `ptbl` and the negative table `ntbl`: each pass reads
-;; every pending declaration's fields both ways under the current tables, enters it into the table of each reading
-;; that claims and keeps it pending until it is in both; a pass that enters nothing ends the iteration (at most two
-;; per declaration, as the tables only grow). Returns `(ptbl . ntbl)`.
-(def- xa-gtyp-claim-fix (decls ptbl ntbl tvtbl)
-  (let ((r (xa-gtyp-claim-pass decls ptbl ntbl tvtbl nil nil)))
-    (if (nth 0 r) (xa-gtyp-claim-fix (nth 3 r) (nth 1 r) (nth 2 r) tvtbl) (cons ptbl ntbl))))
+;; Joint fixpoint of `xa-gtyp-claim-noms` over `(ptbl ntbl rtbl)`; returns `(list p n r)`.
+(def- xa-gtyp-claim-fix (decls ptbl ntbl rtbl tvtbl)
+  (let ((r (xa-gtyp-claim-pass decls ptbl ntbl rtbl tvtbl nil nil)))
+    (if (nth 0 r)
+      (xa-gtyp-claim-fix (nth 4 r) (nth 1 r) (nth 2 r) (nth 3 r) tvtbl)
+      (list ptbl ntbl rtbl))))
 
-;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl pending)`.
-(def- xa-gtyp-claim-pass (decls ptbl ntbl tvtbl moved pend)
+;; One pass of `xa-gtyp-claim-fix`, returning `(moved-p ptbl ntbl rtbl pending)`.
+(def- xa-gtyp-claim-pass (decls ptbl ntbl rtbl tvtbl moved pend)
   (if (null decls)
-    (list moved ptbl ntbl pend)
+    (list moved ptbl ntbl rtbl pend)
     (let* ((d (car decls))
            (nm (car d))
-           (s0 (xa-avl-put " ?enclaims" ntbl
-                 (xa-avl-put " ?eclaims" ptbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
+           (s0 (xa-avl-put " ?rclaims" rtbl
+                 (xa-avl-put " ?enclaims" ntbl
+                   (xa-avl-put " ?eclaims" ptbl
+                     (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil))))))
            (p0 (not (null (xa-sb-get-val nm ptbl))))
            (n0 (not (null (xa-sb-get-val nm ntbl))))
-           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0)))
-           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)))
-           (moved1 (or moved (and p1 (not p0)) (and n1 (not n0)))))
+           (r0 (not (null (xa-sb-get-val nm rtbl))))
+           (p1 (or p0 (xa-gtyp-claim-loop (xa-gtyp-cb-push (cdr d) 5 nil nil) s0 0)))
+           (n1 (or n0 (xa-gtyp-claim-loop (xa-gtyp-cb-push (cdr d) 10 t nil) s0 0)))
+           (r1 (or r0 (and (not p1)
+                           (xa-gtyp-claim-loop (xa-gtyp-cb-push (cdr d) 4 t nil) s0 0))))
+           (moved1 (or moved (and p1 (not p0)) (and n1 (not n0)) (and r1 (not r0)))))
       (xa-gtyp-claim-pass (cdr decls)
         (if (and p1 (not p0)) (xa-avl-put nm t ptbl) ptbl)
         (if (and n1 (not n0)) (xa-avl-put nm t ntbl) ntbl)
+        (if (and r1 (not r0)) (xa-avl-put nm t rtbl) rtbl)
         tvtbl moved1 (if (and p1 n1) pend (cons d pend))))))
 
 ;;; Generic re-check (Wave-T9B): a generic body may cast a value of unknown type into one of its type parameters
@@ -457,7 +531,8 @@
     acc
     (let* ((hit (xa-avl-get (car tps) tmap))
            (hot (and (not (null hit)) (not (null (cdr hit)))
-                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0)))))
+                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst)
+                       (xa-gtyp-claim-loop (list (list (cdr hit) 5 nil)) subst 0)))))
       (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc) neg))))
 
 ;; Type parameters among `tps` through which a value can flow from the generic back to its caller, judged on the
@@ -893,6 +968,8 @@
         ;; Wave-T11: a covariant effect parameter of an immutable nominal accepts a narrower effect set
         ;; (`(Route !pure)` into `(Route !io)`) while the reverse direction still fails.
         ((eq t1 'xa-gtyp-eff-cov) (xa-gtyp-unify-eff-cov t2 rem subst n))
+        ((eq t1 'xa-gtyp-phantom-absorb)
+         (xa-gtyp-unify-loop-n rem (xa-gtyp-absorb-unk-deep t2 subst) n))
         ;; Effects are erased at runtime: an unknown value never satisfies a definite effect claim, and a definite
         ;; nominal effect argument never collapses into the unconstrained `nil` one (which any later claim accepts).
         ((and (null t1) (not (null t2)) (not (xa-gtyp-tag-p t2 "eff"))
@@ -1291,6 +1368,7 @@
       (cons nil gid)
       (let* ((cl (xa-sb-get-val " ?eclaims" st0))
              (ncl (xa-sb-get-val " ?enclaims" st0))
+             (rcl (xa-sb-get-val " ?rclaims" st0))
              (tv (xa-sb-get-val " ?tvar" st0))
              (pn (xa-sb-get-val " ?pidnoms" st0))
              (fn (xa-sb-get-val " ?fnnoms" st0))
@@ -1300,7 +1378,8 @@
              (s0 (xa-avl-put " ?st0" st0 nil))
              (s1 (if (null ncl) s0 (xa-avl-put " ?enclaims" ncl s0)))
              (s2 (if (null cl) s1 (xa-avl-put " ?eclaims" cl s1)))
-             (s3 (if (null tv) s2 (xa-avl-put " ?tvar" tv s2)))
+             (s2r (if (null rcl) s2 (xa-avl-put " ?rclaims" rcl s2)))
+             (s3 (if (null tv) s2r (xa-avl-put " ?tvar" tv s2r)))
              (s4 (if (null ec) s3 (xa-avl-put " ?effcov" ec s3)))
              (s5 (if (null pn) s4 (xa-avl-put " ?pidnoms" pn s4)))
              (s6 (if (null fn) s5 (xa-avl-put " ?fnnoms" fn s5)))
@@ -1721,6 +1800,15 @@
      (xa-gtyp-inv-args-ok-p name mode (cdr as) (cdr bs) subst (+ idx 1)))
     (t nil)))
 
+;; True when user nominal `name` has phantom (`'none`) variance at `idx` in `" ?tvar"`.
+(def- xa-gtyp-nom-phantom-at-p (name idx subst)
+  (and (not (null subst))
+       (not (xa-gtrec-name-p name))
+       (not (xa-str-in name "pid" "list" "vec" "pvec" "map" "pair" "tuple" "future"))
+       (let* ((tvtbl (xa-sb-get-val " ?tvar" subst))
+              (vs (if (null tvtbl) nil (xa-sb-get-val name tvtbl))))
+         (and (not (null vs)) (eq (xa-nth-safe idx vs) 'none)))))
+
 ;; Tail-recursively pushes unification pairs for two matching `("g"/"m" name args)` applications honoring
 ;; per-position variance: `'cov`/`'inv` push `(a . b)`, `'contra` pushes `(b . a)`, and `'strict` pushes
 ;; both `(a . b)` and `(b . a)` so invariant positions also reject effect-claiming casts to `any`. Nominal
@@ -1735,7 +1823,11 @@
            (ad (xa-gtyp-deref a subst))
            (bd (xa-gtyp-deref b subst))
            (effp (or (xa-gtyp-tag-p ad "eff") (xa-gtyp-tag-p bd "eff")))
+           (ph-any (and (null effp) (or (null ad) (null bd))
+                        (null (xa-gtyp-tag-p ad "uv")) (null (xa-gtyp-tag-p bd "uv"))
+                        (xa-gtyp-nom-phantom-at-p name idx subst)))
            (rem1 (cond
+                   (ph-any (cons (cons 'xa-gtyp-phantom-absorb (if (null ad) b a)) rem))
                    (effp (if (xa-gtyp-eff-cov-at-p name idx subst)
                            (cons (cons 'xa-gtyp-eff-cov (cons a b)) rem)
                            (cons (cons a b) rem)))
@@ -1765,6 +1857,40 @@
     (cons (cons 'xa-gtyp-inv-recheck (list name mode as bs)) rem)
     rem))
 
+;; Wrap `(a . b)` pairs into `(a b mode)` worklist items for `xa-gtyp-any-claim-pair-bad-p`.
+(def xa-gtyp-any-claim-wrap-prs (ps mode rem)
+  (if (null ps)
+    rem
+    (xa-gtyp-any-claim-wrap-prs (cdr ps) mode
+      (cons (list (car (car ps)) (cdr (car ps)) mode) rem))))
+
+;; Push generic args `(as, bs)` in O(N) parallel with nominal variance list `vs`, skipping
+;; phantom (`'none`) positions.
+(def- xa-gtyp-any-claim-push-v (as bs vs mode rem)
+  (if (or (null as) (null bs))
+    rem
+    (let* ((v (if (pairp vs) (car vs) nil))
+           (nvs (if (pairp vs) (cdr vs) nil)))
+      (if (eq v 'none)
+        (xa-gtyp-any-claim-push-v (cdr as) (cdr bs) nvs mode rem)
+        (let ((it (cond
+                    ((eq v 'contra) (list (car bs) (car as) mode))
+                    ((eq v 'cov) (list (car as) (car bs) mode))
+                    (t (list (car as) (car bs) 'strict)))))
+          (xa-gtyp-any-claim-push-v (cdr as) (cdr bs) nvs mode (cons it rem)))))))
+
+;; Push matching `("g"/"m" nm args)` argument pairs onto `xa-gtyp-any-claim-pair-bad-p`'s
+;; worklist in O(N), keeping `mode` on immutable builtins and `'strict` on `pid`.
+(def xa-gtyp-any-claim-push-g (nm as bs mode subst rem)
+  (if (or (xa-gtrec-name-p nm)
+          (xa-str-in nm "list" "vec" "pvec" "pair" "tuple" "map" "future"))
+    (xa-gtyp-any-claim-wrap-prs (xa-gtyp-push-pairs as bs nil) mode rem)
+    (let* ((tvtbl (if (null subst) nil (xa-sb-get-val " ?tvar" subst)))
+           (vs (if (null tvtbl) nil (xa-sb-get-val nm tvtbl))))
+      (if (null vs)
+        (xa-gtyp-any-claim-wrap-prs (xa-gtyp-push-pairs as bs nil) 'strict rem)
+        (xa-gtyp-any-claim-push-v as bs vs mode rem)))))
+
 ;; True when any invariant (`'strict`) or contravariant (`'contra`) argument position of two same-head generic
 ;; applications disagrees structurally (or pairs gradual `any` with an effect-claiming type), excluding nominal
 ;; `("eff" ...)` arguments so `xa-gtyp-join-eval` keeps raising the direct invariant-effect error on them.
@@ -1778,7 +1904,7 @@
       (if (and (or (eq m 'strict) (eq m 'contra))
                (null effp)
                (or (null (xa-gtyp-inv-eq-loop (list (cons a b)) subst))
-                   (xa-gtyp-any-claim-pair-bad-p (list (cons a b)) subst 0)))
+                   (xa-gtyp-any-claim-pair-bad-p (list (list a b 'strict)) subst 0)))
         t
         (xa-gtyp-args-split-p name mode (cdr as) (cdr bs) subst (+ idx 1))))))
 

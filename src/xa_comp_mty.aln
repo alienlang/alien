@@ -22,7 +22,8 @@
 ;; Marker spec heads the checker types itself.
 (def- xa-mty-spec-p (q)
   (and (pairp q) (symbolp (car q)) (not (null (car q)))
-    (xa-str-in (str (car q)) "__xa_many" "__xa_mty" "__xa_msrc" "__xa_mexh" "__xa_nn" "__xa_mdflt" "__xa_mfld" "__xa_mchk" "__xa_mor")))
+    (xa-str-in (str (car q)) "__xa_many" "__xa_mty" "__xa_msrc" "__xa_mexh" "__xa_nn"
+      "__xa_mdflt" "__xa_mfld" "__xa_mchk" "__xa_mor" "__xa_sfld")))
 
 ;; Spec of a Wave-T18 marker `(__xa_uniq nil e nil (quote spec))` given its argument list, else nil.
 (def xa-mty-marker-spec (args)
@@ -36,7 +37,8 @@
 ;; default, or an or-pattern binder cascade); the other markers wrap compiler reads the legacy pass leaves unknown.
 (def xa-mty-legacy-inner-p (args)
   (let ((spec (xa-mty-marker-spec args)))
-    (and (pairp spec) (xa-str-in (str (car spec)) "__xa_mexh" "__xa_mdflt" "__xa_mor"))))
+    (and (pairp spec)
+         (xa-str-in (str (car spec)) "__xa_mexh" "__xa_mdflt" "__xa_mor" "__xa_sfld"))))
 
 ;; Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
 ;; value is either side) are spread, `?` adds `"nil"`; `any` is nil.
@@ -280,9 +282,7 @@
         (t (xa-mty-holes-p rem subst (+ n 1)))))))
 
 ;; True when a type carries an effect claim of either polarity (what a runtime test cannot check).
-(def- xa-mty-claim-p (t0 subst)
-  (or (xa-gtyp-eff-claim-pol-p (list (cons t0 t)) subst 0)
-      (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0)))
+(def- xa-mty-claim-p (t0 subst) (xa-gtyp-claim-loop (list (list t0 3 nil)) subst 0))
 
 ;; Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
 ;; `any`, bare containers and monomorphic nominals are exact; records are exact when closed or anonymously open
@@ -1627,6 +1627,12 @@
   (let ((hd (str (car spec))) (e (nth 1 args)))
     (cond
       ((equal hd "__xa_many") (xa-gtyp-cont nil env kstk state dyn))
+      ((equal hd "__xa_sfld")
+       (xa-gtyp-eval
+         (if (and (pairp e) (pairp (cdr e)) (pairp (cdr (cdr e))))
+           (list (car e) (list '__xa_uniq nil (nth 1 e)) (nth 2 e))
+           e)
+         env kstk state dyn))
       ((equal hd "__xa_nn")
        (let ((r (xa-mty-sync e env state dyn))) (xa-gtyp-cont (xa-mty-nonnil (car r) (car (cdr r))) env kstk state (cdr r))))
       ((equal hd "__xa_mty")

@@ -16,72 +16,101 @@
 (def xa-gtyp-eff-claim-neg-p (t0 subst)
   (if (stringp t0)
     (xa-gtyp-nom-negclaim-p t0 subst)
-    (and (pairp t0) (xa-gtyp-eff-claim-pol-p (list (cons t0 nil)) subst 0))))
+    (and (pairp t0) (xa-gtyp-claim-loop (list (list t0 10 t)) subst 0))))
 
-;; Worklist step of `xa-gtyp-any-claim-pair-bad-p`: pushes the paired children of two same-shaped terms.
-(def- xa-gtyp-any-claim-push (a b rem)
+;; Worklist step of `xa-gtyp-any-claim-pair-bad-p` honoring `mode` (`'strict`/`'inv`/`'fwd`).
+(def- xa-gtyp-any-claim-push (a b mode subst rem)
   (cond
     ((or (null (pairp a)) (null (pairp b))) rem)
-    ((and (xa-gtrec-term-p a) (xa-gtrec-term-p b)) (xa-gtrec-claim-pairs a b rem))
-    ((and (equal (car a) "fn") (equal (car b) "fn") (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b)))) (cons (cons (nth 2 a) (nth 2 b)) (xa-gtyp-push-pairs (nth 1 a) (nth 1 b) rem)))
+    ((and (xa-gtrec-term-p a) (xa-gtrec-term-p b))
+     (xa-gtyp-any-claim-wrap-prs (xa-gtrec-claim-pairs a b nil) mode rem))
+    ((and (equal (car a) "fn") (equal (car b) "fn")
+          (equal (xa-list-len (nth 1 a)) (xa-list-len (nth 1 b))))
+     (cons (list (nth 2 a) (nth 2 b) mode)
+       (xa-gtyp-any-claim-wrap-prs (xa-gtyp-push-pairs (nth 1 b) (nth 1 a) nil) mode rem)))
     ((and (or (equal (car a) "g") (equal (car a) "m")) (or (equal (car b) "g") (equal (car b) "m"))
-       (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 a)) (xa-list-len (nth 2 b)))) (xa-gtyp-push-pairs (nth 2 a) (nth 2 b) rem))
-    ((and (equal (car a) "?") (equal (car b) "?")) (cons (cons (nth 1 a) (nth 1 b)) rem))
-    ((and (equal (car a) "vn") (equal (car b) "vn")) (cons (cons (nth 2 a) (nth 2 b)) rem))
-    ((and (equal (car a) "u") (equal (car b) "u")) (cons (cons (nth 1 a) (nth 1 b)) (cons (cons (nth 2 a) (nth 2 b)) rem)))
+       (equal (nth 1 a) (nth 1 b)) (equal (xa-list-len (nth 2 a)) (xa-list-len (nth 2 b))))
+     (xa-gtyp-any-claim-push-g (nth 1 a) (nth 2 a) (nth 2 b) mode subst rem))
+    ((and (equal (car a) "?") (equal (car b) "?")) (cons (list (nth 1 a) (nth 1 b) mode) rem))
+    ((and (equal (car a) "vn") (equal (car b) "vn"))
+     (cons (list (nth 2 a) (nth 2 b) mode) rem))
+    ((and (equal (car a) "u") (equal (car b) "u"))
+     (cons (list (nth 1 a) (nth 1 b) mode) (cons (list (nth 2 a) (nth 2 b) mode) rem)))
     (t rem)))
 
-;; True when some `(actual . expected)` pair in `stk` puts a gradual `any` against a claiming type ANYWHERE inside the two terms: `(Sink !e (list any))` versus `(Sink !e (list HO))` hides it one level below the top.
+;; True when some `(src dst mode)` in `stk` pairs gradual `any` against a claiming type
+;; (`'strict` = bidi, `'inv` = strict into `dst`/neg into `any`, `'fwd` = `src -> dst`).
 (def xa-gtyp-any-claim-pair-bad-p (stk subst n)
   (if (null stk)
     nil
-    (let* ((pr (car stk))
-           (a (xa-gtyp-deref (car pr) subst))
-           (b (xa-gtyp-deref (cdr pr) subst))
+    (let* ((it (car stk))
+           (a (xa-gtyp-deref (nth 0 it) subst))
+           (b (xa-gtyp-deref (nth 1 it) subst))
+           (mode (nth 2 it))
            (rem (cdr stk))
            (effp (or (and (pairp a) (equal (car a) "eff")) (and (pairp b) (equal (car b) "eff")))))
       (cond
         ((> n (* 4 (xa-gtyp-size-lim))) t)
         (effp (xa-gtyp-any-claim-pair-bad-p rem subst (+ n 1)))
-        ((and (null a) (xa-gtyp-eff-cast-bad-at-p 'strict b subst)) t)
-        ((and (null b) (xa-gtyp-eff-cast-bad-at-p 'strict a subst)) t)
+        ((and (null a) (xa-gtyp-eff-cast-bad-at-p (if (eq mode 'fwd) 'cov 'strict) b subst)) t)
+        ((and (null b)
+              (if (eq mode 'strict)
+                (xa-gtyp-eff-cast-bad-at-p 'strict a subst)
+                (xa-gtyp-eff-claim-neg-p a subst))) t)
         ((or (null a) (null b)) (xa-gtyp-any-claim-pair-bad-p rem subst (+ n 1)))
-        (t (xa-gtyp-any-claim-pair-bad-p (xa-gtyp-any-claim-push a b rem) subst (+ n 1)))))))
+        (t (xa-gtyp-any-claim-pair-bad-p
+             (xa-gtyp-any-claim-push a b mode subst rem) subst (+ n 1)))))))
 
-;; `xa-gtyp-eff-cast-bad-p` for a type-argument position of variance `m`: an invariant or contravariant position reads both polarities, every other keeps the positive one; the bottom-slot half is unchanged.
+;; `xa-gtyp-eff-cast-bad-p` for a type-argument position of variance `m`: inside a container or
+;; generic arg, records are unguarded (`inside = t`); `'strict`/`'contra` check negative too.
 (def- xa-gtyp-eff-cast-bad-at-p (m t2 subst)
   (and (not (null t2)) (not (equal t2 "__err__"))
-    (or (xa-gtyp-eff-claim-p (list t2) subst 0)
-        (and (or (eq m 'strict) (eq m 'contra)) (xa-gtyp-eff-claim-neg-p t2 subst))
-        (xa-gtyp-bot-pos-loop (xa-gtyp-claim-push-pol (list t2) t nil) subst 0 nil))))
+    (or (xa-gtyp-claim-loop
+          (list (list t2 (if (or (eq m 'strict) (eq m 'contra)) 15 5) t)) subst 0)
+        (xa-gtyp-bot-pos-m (list (list t2 1 nil)) subst 0 nil))))
 
-;; True when an invariant or contravariant argument position of two same-head generic applications pairs a gradual `any` with a claiming type, which let `(Sink !e any)` forge a `(Sink !e HO)`; a nominal `("eff" ...)` argument is exempt, as in `xa-gtyp-push-g-args`.
-(def- xa-gtyp-claim-any-args-bad-p (name mode as bs subst idx)
+;; True when an invariant or contravariant position pairs gradual `any` with a claiming type
+;; in an unsound direction; nominal `("eff" ...)` and phantom (`'none`) args are exempt.
+(def- xa-gtyp-claim-any-args-bad-p (name mode as bs vs subst idx)
   (if (or (null as) (null bs))
     nil
-    (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
+    (let* ((v (if (pairp vs) (car vs) nil))
+           (nvs (if (pairp vs) (cdr vs) nil))
+           (m (xa-gtyp-inv-mode-at name mode idx subst))
            (a (xa-gtyp-deref (car as) subst))
            (b (xa-gtyp-deref (car bs) subst))
-           (effp (or (and (pairp a) (equal (car a) "eff")) (and (pairp b) (equal (car b) "eff")))))
-      (if (and (or (eq m 'strict) (eq m 'contra) (eq m 'inv))
+           (effp (or (and (pairp a) (equal (car a) "eff"))
+                     (and (pairp b) (equal (car b) "eff")))))
+      (if (and (not (eq v 'none))
+               (or (eq m 'strict) (eq m 'contra) (eq m 'inv))
                (null effp)
-               (xa-gtyp-any-claim-pair-bad-p (list (cons a b)) subst 0))
+               (xa-gtyp-any-claim-pair-bad-p
+                 (list (cond
+                         ((eq m 'contra) (list b a 'fwd))
+                         ((eq m 'inv) (list a b 'inv))
+                         (t (list a b 'strict))))
+                 subst 0))
         t
-        (xa-gtyp-claim-any-args-bad-p name mode (cdr as) (cdr bs) subst (+ idx 1))))))
+        (xa-gtyp-claim-any-args-bad-p name mode (cdr as) (cdr bs) nvs subst (+ idx 1))))))
 
-;; Per-position variance check of two same-head generic applications plus the guard above (the direct unification and its deferred re-check both apply them).
+;; Per-position variance check of two same-head generic applications plus the guard above.
 (def xa-gtyp-inv-args-claim-ok-p (name mode as bs subst)
-  (and (xa-gtyp-inv-args-ok-p name mode as bs subst 0)
-       (null (xa-gtyp-claim-any-args-bad-p name mode as bs subst 0))))
+  (let* ((tvtbl (if (null subst) nil (xa-sb-get-val " ?tvar" subst)))
+         (vs (if (or (null tvtbl) (xa-gtrec-name-p name)
+                     (xa-str-in name "pid" "list" "vec" "pvec" "map" "pair" "tuple" "future"))
+               nil
+               (xa-sb-get-val name tvtbl))))
+    (and (xa-gtyp-inv-args-ok-p name mode as bs subst 0)
+         (null (xa-gtyp-claim-any-args-bad-p name mode as bs vs subst 0)))))
 
 ;; Pushes a `map` field's type arguments onto the variance worklist: the key is invariant for type parameters (`'invt` keeps a nested effect parameter covariant, Wave-T11 Feature 2), the value keeps the enclosing polarity.
 (def xa-gtyp-tvar-push-map (args pol rem)
   (let ((r1 (if (pairp args) (cons (cons (car args) 'invt) rem) rem)))
     (if (and (pairp args) (pairp (cdr args))) (cons (cons (car (cdr args)) pol) r1) r1)))
 
-;; True when `a` makes a definite effect claim in either polarity.
+;; True when `a` makes a definite effect or record claim in either polarity.
 (def xa-gtyp-eff-claim-either-p (a subst)
-  (or (xa-gtyp-eff-claim-p (list a) subst 0) (xa-gtyp-eff-claim-neg-p a subst)))
+  (xa-gtyp-claim-loop (list (list a 15 nil)) subst 0))
 
 ;; True when one call argument needs no unification: an expected `any` takes any actual that owes no effect obligation, and an unknown actual meets any expected type that claims nothing.
 (def xa-gtyp-arg-skip-p (ta tk dyn)
@@ -214,9 +243,15 @@
 (def- xa-gtyp-join-any-keep (d subst)
   (let ((_r (xa-nt-gchk-refined-in nil d (xa-sb-get-val " ?st0" subst) subst)))
     (if (xa-gtyp-eff-cast-bad-p d subst)
-      (error
-        (cat "Type error: a value of type any cannot be joined with " (cat (xa-gtyp-fmt-eval d subst nil)
-          ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")))
+      (let* ((eff-neg (if (stringp d) (xa-gtyp-nom-negclaim-p d subst)
+                        (and (pairp d) (xa-gtyp-claim-loop (list (list d 2 nil)) subst 0))))
+             (obl (if eff-neg "an effect" "a record"))
+             (clm (if (xa-gtyp-claim-bot-p (list d) subst) "an effect" "a record")))
+        (error
+          (xa-cat5 "Type error: a value of type any cannot be joined with "
+            (xa-gtyp-fmt-eval d subst nil)
+            (cat ", which owes " (cat obl " obligation and makes "))
+            clm " claim (give the unknown side a precise type)")))
       d)))
 
 ;; Result of a fold (`map-fold`, `pfold`) whose unknown side `u` (`("ea")`, `("ja" ...)`, or `nil`) meets concrete `d`:
@@ -423,7 +458,7 @@
 (def- xa-otel-kv-arity (hn)
   (xa-kv-uint hn " otel-kv-i64:2 otel-kv-int:2 otel-kv-i64-hl:3 otel-kv-bool:2 otel-kv-f64:2 otel-kv-str:2 otel-kv-bytes:2 otel-kv-array:2 otel-kv-kvlist:2 "))
 ;; True when symbol name `nm` is shadowed by a lexical binding, module-level function (`xcmfuns`), or `extern-c`.
-(def- xa-otel-shadowed-p (nm bnd funs exts)
+(def xa-otel-shadowed-p (nm bnd funs exts)
   (or (and (not (null bnd)) (xa-sb-has-p nm bnd)) (and (not (null funs)) (xa-sb-has-p nm funs)) (xa-extern-c-p nm exts)))
 ;; Push `case` clause bodies onto the OTel presence scan stack, skipping datum keys.
 (def- xa-otel-has-push-case (cls stk)
@@ -1088,32 +1123,6 @@
                   (else a))))
       (xa-otel-vchk-progn (cdr args) sig (fx+ i 1) (cons chk acc) tail))))
 
-;; True when `fn-arg` is an inline `(lambda ...)` literal safe to embed directly in `otel-spawn-child`.
-(def- xa-otel-inline-lam-p (x)
-  (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "lambda") (pairp (cdr x))))
-
-;; True when symbol `s` collides with internal parameter names generated by `otel-spawn-child`.
-(def- xa-otel-spawn-tmp-p (s)
-  (xa-str-in (string-downcase (str s))
-    "__xa_ofn" "__xa_oag" "__xa_oc" "__xa_ots" "__xa_obg"
-    "__xa_oa0" "__xa_oa1" "__xa_oa2" "__xa_oa3" "__xa_oa4" "__xa_oa5" "__xa_oa6" "__xa_oa7"))
-
-;; Build parameter symbols `__xa_oa0..__xa_oa{n-1}` for flat `otel-spawn-child` lowering.
-(def- xa-otel-spawn-arg-syms (i n acc)
-  (if (fx>= i n) (reverse acc)
-    (xa-otel-spawn-arg-syms (fx+ i 1) n (cons (sym (cat "__xa_oa" (str i))) acc))))
-
-;; Extract flat argument expressions `(t . elems)` when `a` is `nil` or an unshadowed `<=8`-arg `(list ...)` literal.
-(def- xa-otel-flat-args (a bnd ctx)
-  (cond
-    ((null a) (cons t nil))
-    ((and (pairp a)
-          (or (eq (car a) '__xa_b_list)
-              (and (eq (car a) 'list) (null (xa-otel-shadowed-p "list" bnd (car ctx) (cdr ctx)))))
-          (fx<= (xa-list-len (cdr a)) 8))
-     (cons t (cdr a)))
-    (t nil)))
-
 ;; Rewrite one OTel call `(hn . rargs)` in `'vchk`, `'otel` (`--otel`), or `'erase` (`--no-otel`) mode.
 (def- xa-otel-rw-build-otel (hn rargs bnd ctx mode)
   (cond
@@ -1128,19 +1137,29 @@
        ((equal hn "otel-span-set-status") (xa-otel-vchk-progn rargs "is" 0 nil '(nil)))
        ((xa-str-in hn "otel-ctx-get" "otel-ctx-tracestate" "otel-ctx-baggage") "")
        ((equal hn "otel-with-ctx") (xa-otel-vchk-progn rargs "sss" 0 nil (cdr (cdr (cdr rargs)))))
-       ((or (equal hn "otel-claim-drain-cap") (equal hn "otel-after-fork")) '(cons t nil))
-       ((or (equal hn "otel-release-drain-cap") (equal hn "otel-allow-degraded-prng")) (xa-otel-vchk-progn rargs "a" 0 nil '((cons t nil))))
-       ((equal hn "otel-set-sampler-cfg") (xa-otel-vchk-progn rargs "aii" 0 nil '((cons t nil))))
-       ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op")) (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t (vec)))))
-       ((equal hn "otel-provider-activate") (xa-otel-vchk-progn rargs "aii" 0 nil '((cons t 0))))
+       ((or (equal hn "otel-claim-drain-cap") (equal hn "otel-after-fork"))
+        '(__xa_b_cons (quote t) nil))
+       ((or (equal hn "otel-release-drain-cap") (equal hn "otel-allow-degraded-prng"))
+        (xa-otel-vchk-progn rargs "a" 0 nil '((__xa_b_cons (quote t) nil))))
+       ((equal hn "otel-set-sampler-cfg")
+        (xa-otel-vchk-progn rargs "aii" 0 nil '((__xa_b_cons (quote t) nil))))
+       ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op"))
+        (xa-otel-vchk-progn rargs "ai" 0 nil '((__xa_b_cons (quote t) (__xa_b_vec)))))
+       ((equal hn "otel-provider-activate")
+        (xa-otel-vchk-progn rargs "aii" 0 nil '((__xa_b_cons (quote t) 0))))
        ((xa-str-in hn "otel-provider-begin-shutdown" "otel-flush-fence-begin" "otel-refresh-clock-offset")
-        (xa-otel-vchk-progn rargs "a" 0 nil '((cons t 0))))
+        (xa-otel-vchk-progn rargs "a" 0 nil '((__xa_b_cons (quote t) 0))))
        ((or (equal hn "otel-provider-finish-shutdown") (equal hn "otel-finish-shutdown-op"))
-        (xa-otel-vchk-progn rargs "aai" 0 nil '((cons t nil))))
-       ((equal hn "otel-flush-fence-check") (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t t))))
-       ((or (equal hn "otel-ack-export-op") (equal hn "otel-seed-prng")) (xa-otel-vchk-progn rargs "ai" 0 nil '((cons t nil))))
-       ((equal hn "otel-stats-snapshot") (xa-otel-vchk-progn rargs "a" 0 nil '((cons t (vec 0 0 0 0 0 0 0)))))
-       ((equal hn "otel-incarnation-status") (xa-otel-vchk-progn rargs "i" 0 nil '((cons t 0))))
+        (xa-otel-vchk-progn rargs "aai" 0 nil '((__xa_b_cons (quote t) nil))))
+       ((equal hn "otel-flush-fence-check")
+        (xa-otel-vchk-progn rargs "ai" 0 nil '((__xa_b_cons (quote t) (quote t)))))
+       ((or (equal hn "otel-ack-export-op") (equal hn "otel-seed-prng"))
+        (xa-otel-vchk-progn rargs "ai" 0 nil '((__xa_b_cons (quote t) nil))))
+       ((equal hn "otel-stats-snapshot")
+        (xa-otel-vchk-progn rargs "a" 0 nil
+          '((__xa_b_cons (quote t) (__xa_b_vec 0 0 0 0 0 0 0)))))
+       ((equal hn "otel-incarnation-status")
+        (xa-otel-vchk-progn rargs "i" 0 nil '((__xa_b_cons (quote t) 0))))
        ((equal hn "otel-spawn-child") (list '__xa_b_spawn (nth 0 rargs) (nth 1 rargs)))
        (t nil)))
     ((eq mode 'otel)
@@ -1148,10 +1167,9 @@
            (s-ent (sym "__xa_otel_span_enter"))
            (s-cmt (sym "__xa_otel_span_commit"))
            (s-cent (sym "__xa_otel_ctx_enter"))
-           (s-cinst (sym "__xa_otel_ctx_install_root"))
            (s-ot (sym "__xa_ot")))
        (cond
-         ((equal hn "otel-enabled-p") t)
+         ((equal hn "otel-enabled-p") '(quote t))
          ((equal hn "with-span")
           (list 'let (list (list s-ot (list s-ent)))
             (cons s-end
@@ -1170,49 +1188,29 @@
           (list 'let (list (list s-ot (list s-cent (nth 0 rargs) (nth 1 rargs) (nth 2 rargs))))
             (cons s-end (cons 1 (cons s-ot (cdr (cdr (cdr rargs))))))))
          ((equal hn "otel-spawn-child")
-          (let* ((fn-arg (nth 0 rargs)) (args-arg (nth 1 rargs))
-                 (s-ofn (sym "__xa_ofn")) (s-oag (sym "__xa_oag"))
-                 (s-oc (sym "__xa_oc")) (s-ots (sym "__xa_ots")) (s-obg (sym "__xa_obg"))
-                 (c-get (list (sym "__xa_b_otel-ctx-get")))
-                 (c-ts (list (sym "__xa_b_otel-ctx-tracestate")))
-                 (c-bg (list (sym "__xa_b_otel-ctx-baggage")))
-                 (fn-sym (and (symbolp fn-arg) (null (xa-otel-spawn-tmp-p fn-arg))))
-                 (fn-lam (xa-otel-inline-lam-p fn-arg))
-                 (flat (if (or fn-sym fn-lam) (xa-otel-flat-args args-arg bnd ctx) nil)))
-            (cond
-              ((not (null flat))
-               (let* ((elems (cdr flat))
-                      (asyms (xa-otel-spawn-arg-syms 0 (xa-list-len elems) nil))
-                      (call (if fn-sym (cons fn-arg asyms) (cons '__xa_b_funcall (cons fn-arg asyms)))))
-                 (list '__xa_b_spawn
-                   (list 'lambda (cons s-oc (cons s-ots (cons s-obg asyms)))
-                     (list s-cinst s-oc s-ots s-obg) call)
-                   (cons '__xa_b_list (cons c-get (cons c-ts (cons c-bg elems)))))))
-              ((or fn-sym fn-lam)
-               (list 'let (list (list s-oag args-arg) (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg))
-                 (list '__xa_b_spawn
-                   (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list '__xa_b_apply fn-arg s-oag)) nil)))
-              (t
-               (list 'let (list (list s-ofn fn-arg) (list s-oag args-arg) (list s-oc c-get) (list s-ots c-ts) (list s-obg c-bg))
-                 (list '__xa_b_spawn
-                   (list 'lambda nil (list s-cinst s-oc s-ots s-obg) (list '__xa_b_apply s-ofn s-oag)) nil))))))
+          (xa-otel-rw-spawn-child (nth 0 rargs) (nth 1 rargs) bnd ctx))
          (t (cons (sym hn) rargs)))))
     ((equal hn "otel-enabled-p") nil)
     ((xa-str-in hn "otel-ctx-get" "otel-ctx-tracestate" "otel-ctx-baggage") "")
-    ((equal hn "otel-claim-drain-cap") '(cons nil "otel-disabled"))
-    ((equal hn "otel-provider-activate") (xa-otel-mk-progn-ret rargs '(cons nil "otel-disabled")))
-    ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op")) (xa-otel-mk-progn-ret rargs '(cons t (vec))))
+    ((equal hn "otel-claim-drain-cap") '(__xa_b_cons nil "otel-disabled"))
+    ((equal hn "otel-provider-activate")
+     (xa-otel-mk-progn-ret rargs '(__xa_b_cons nil "otel-disabled")))
+    ((or (equal hn "otel-ring-drain") (equal hn "otel-ring-drain-op"))
+     (xa-otel-mk-progn-ret rargs '(__xa_b_cons (quote t) (__xa_b_vec))))
     ((xa-str-in hn "otel-provider-begin-shutdown" "otel-flush-fence-begin" "otel-refresh-clock-offset" "otel-incarnation-status")
-     (xa-otel-mk-progn-ret rargs '(cons t 0)))
-    ((equal hn "otel-flush-fence-check") (xa-otel-mk-progn-ret rargs '(cons t t)))
-    ((equal hn "otel-stats-snapshot") (xa-otel-mk-progn-ret rargs '(cons t (vec 0 0 0 0 0 0 0))))
-    ((equal hn "otel-after-fork") '(cons t nil))
+     (xa-otel-mk-progn-ret rargs '(__xa_b_cons (quote t) 0)))
+    ((equal hn "otel-flush-fence-check")
+     (xa-otel-mk-progn-ret rargs '(__xa_b_cons (quote t) (quote t))))
+    ((equal hn "otel-stats-snapshot")
+     (xa-otel-mk-progn-ret rargs '(__xa_b_cons (quote t) (__xa_b_vec 0 0 0 0 0 0 0))))
+    ((equal hn "otel-after-fork") '(__xa_b_cons (quote t) nil))
     ((equal hn "otel-spawn-child") (list '__xa_b_spawn (nth 0 rargs) (nth 1 rargs)))
-    (t (xa-otel-mk-progn-ret rargs '(cons t nil)))))
+    (t (xa-otel-mk-progn-ret rargs '(__xa_b_cons (quote t) nil)))))
 
 ;; Lower one pure `otel-kv-*` constructor `(hn . rargs)` (never erased under `--no-otel`; typechecks in `'vchk`).
 (def- xa-otel-rw-build-kv (hn rargs mode)
-  (let ((k (nth 0 rargs)) (v (nth 1 rargs)) (mk (cons 'list (cons (list 'quote (sym hn)) rargs))))
+  (let ((k (nth 0 rargs)) (v (nth 1 rargs))
+        (mk (cons '__xa_b_list (cons (list 'quote (sym hn)) rargs))))
     (cond
       ((eq mode 'vchk)
        (cond
@@ -1224,9 +1222,10 @@
          (t (list 'progn (list '__xa_b_string-length k) mk))))
       ((equal hn "otel-kv-int")
        (list 'let (list (list '__xa_okk k) (list '__xa_okv v))
-         '(if (and (>= __xa_okv -9223372036854775808) (<= __xa_okv 9223372036854775807))
-            (list (quote otel-kv-int) __xa_okk __xa_okv)
-            (error "otel-kv-int: value out of signed 64-bit range"))))
+         '(if (and (__xa_b_>= __xa_okv -9223372036854775808)
+                   (__xa_b_<= __xa_okv 9223372036854775807))
+            (__xa_b_list (quote otel-kv-int) __xa_okk __xa_okv)
+            (__xa_b_error "otel-kv-int: value out of signed 64-bit range"))))
       (t mk))))
 
 ;; Tail-recursive CPS AST rewriter supporting `'vchk` (validation-only typecheck) and `'erase` (`--no-otel` + pure `otel-kv-*`).

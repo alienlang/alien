@@ -351,39 +351,19 @@
     ((not (equal (null (nth 1 (car as))) (null (nth 1 (car bs))))) nil)
     (t (xa-gtrec-req-eq-p (cdr as) (cdr bs)))))
 
-;; Explicit-stack test that a type holds a record somewhere an unchecked value would forge it: a record with a
-;; named row (at any depth, even directly at a guarded boundary), or any record nested inside a container (whose
-;; shallow guard never checks elements, length-indexed vectors included) or returned by a function type (a `functionp`
-;; guard never checks results). `(? record)` at the top keeps the boundary guard and is allowed, and a `(pid M)` holds
-;; no message value (its senders are checked), so it is not a container here.
-(def- xa-gtrec-cast-bad-loop (stk subst n)
-  (if (or (null stk) (> n 4096))
-    nil
-    (let* ((t0 (xa-gtyp-deref (car (car stk)) subst)) (inside (cdr (car stk))) (rem (cdr stk)))
-      (cond
-        ((xa-gtrec-term-p t0)
-         (let ((fv (xa-gtrec-flat t0 subst)))
-           (if (or inside (xa-gtrec-row-var-p (nth 2 (xa-gtrec-view t0))) (not (null (xa-gtrec-f-row fv))))
-             t
-             (xa-gtrec-cast-bad-loop (xa-nt-gref-push-pol (xa-gtrec-field-types (xa-gtrec-f-fields fv) nil) nil rem) subst (+ n 1)))))
-        ((and (pairp t0) (equal (car t0) "?")) (xa-gtrec-cast-bad-loop (cons (cons (nth 1 t0) inside) rem) subst (+ n 1)))
-        ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pid")) (xa-gtrec-cast-bad-loop rem subst (+ n 1)))
-        ((and (pairp t0) (equal (car t0) "vn")) (xa-gtrec-cast-bad-loop (cons (cons (nth 2 t0) t) rem) subst (+ n 1)))
-        ((and (pairp t0) (equal (car t0) "fn")) (xa-gtrec-cast-bad-loop (cons (cons (nth 2 t0) t) rem) subst (+ n 1)))
-        ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m") (equal (car t0) "h")))
-         (xa-gtrec-cast-bad-loop (xa-nt-gref-push-pol (if (equal (car t0) "h") (xa-gtyp-het-elems t0) (nth 2 t0)) t rem)
-           subst (+ n 1)))
-        ((and (pairp t0) (or (equal (car t0) "or") (equal (car t0) "values")))
-         (xa-gtrec-cast-bad-loop (xa-nt-gref-push-pol (nth 1 t0) inside rem) subst (+ n 1)))
-        (t (xa-gtrec-cast-bad-loop rem subst (+ n 1)))))))
+;; Record-term step for `xa-gtyp-claim-loop`: returns `t` when `t0` makes an unguarded
+;; positive record claim under mask `pm`/`inside`, else `(fields . row-or-nil)`.
+(def xa-gtrec-claim-step (t0 pm inside subst)
+  (let ((fv (xa-gtrec-flat t0 subst)))
+    (if (and (not (fx= (fxand pm 4) 0))
+             (or inside (xa-gtrec-row-var-p (nth 2 (xa-gtrec-view t0)))
+                 (not (null (xa-gtrec-f-row fv)))))
+      t
+      (cons (xa-gtrec-field-types (xa-gtrec-f-fields fv) nil) (xa-gtrec-f-row fv)))))
 
 ;; True when a record's row slot holds a row variable term (instantiated or rigid), whatever it is bound to: the
 ;; cast checks run after an unknown actual already bound open variables to `any`.
 (def- xa-gtrec-row-var-p (row) (and (pairp row) (or (equal (car row) "uv") (equal (car row) "tp"))))
-
-;; True when no unknown value may be cast to `t2` even at a guarded boundary (a named row, or a record nested in
-;; a container); joined into `xa-gtyp-eff-cast-bad-p`.
-(def xa-gtrec-cast-bad-p (t2 subst) (xa-gtrec-cast-bad-loop (list (cons t2 nil)) subst 0))
 
 ;; True when a declared type holds a record at the top (directly, nullable, or as a union member), the binder
 ;; positions that reject an implicit cast.

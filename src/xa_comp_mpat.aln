@@ -518,12 +518,36 @@
         (let* ((gp (xa-mac-gensym gid)) (tmp (car gp)))
           (xa-mpat-pc-slots (cdr kids) (+ i 1) v sdx (cdr rds) (cdr sds)
             (xa-cl5 0 k tmp (car sds) nil stk)
-            (xa-cl3 'b tmp (xa-mpat-many (car rds)) steps)
+            (let ((rd (car rds)))
+              (xa-cl3 'b tmp
+                (if (and (pairp rd) (eq (car rd) '__xa_uniq)) rd (xa-mpat-many rd))
+                steps))
             (cdr gp)))))))
 
 ;; Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
 (def- xa-mpat-vref-reads (n i v acc)
   (if (<= n 0) (reverse acc) (xa-mpat-vref-reads (- n 1) (+ i 1) v (xa-cl3 '__xa_b_vec-ref v i acc))))
+
+;; Runtime reads of ADT variant slots carrying `__xa_many` accessor metadata so annotation
+;; stripping emits deep record guards on record-bearing fields in Wave-T18 rich patterns.
+(def- xa-mpat-var-rds (n i v vname stbl acc)
+  (if (<= n 0)
+    (reverse acc)
+    (let* ((p (xa-mac-adt-fld-proj v i vname stbl))
+           (rd (if (and (pairp p) (eq (car p) '__xa_uniq) (pairp (cdr (cdr (cdr (cdr p))))))
+                 (list '__xa_uniq nil (nth 2 p) nil
+                   (list 'quote (cons '__xa_many (nth 1 (nth 4 p)))))
+                 (xa-mpat-many p))))
+      (xa-mpat-var-rds (- n 1) (+ i 1) v vname stbl (cons rd acc)))))
+
+;; Runtime reads of struct slots carrying `__xa_many` metadata for deep record guards.
+(def- xa-mpat-struct-rds (n i v sname acc)
+  (if (<= n 0)
+    (reverse acc)
+    (xa-mpat-struct-rds (- n 1) (+ i 1) v sname
+      (cons (list '__xa_uniq nil (list '__xa_b_vec-ref v i) nil
+              (list 'quote (list '__xa_many nil sname i)))
+        acc))))
 
 ;; Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
 (def- xa-mpat-var-sds (n i vs nsdx vname stbl acc)
@@ -548,7 +572,9 @@
       (let* ((hr (xa-mac-pt-eval (cons (car p) (xa-mac-mat-mk-wilds nf nil)) v t nil stbl gid))
              (steps1 (if (eq (car hr) t) steps (xa-cl2 't (car hr) steps)))
              (gp (xa-mac-gensym (cdr hr)))
-             (rds (xa-mpat-vref-reads nf 1 v nil))
+             (rds (if (null shit)
+                    (xa-mpat-var-rds nf 1 v hn stbl nil)
+                    (xa-mpat-struct-rds nf 1 v hn nil)))
              (sds (if (null shit)
                     (xa-mpat-var-sds nf 1 (car gp)
                       (xa-mpat-mark sdx (list '__xa_mty (string-to-symbol (nth 0 vrec)) nil 'variant (string-to-symbol hn) apri))
