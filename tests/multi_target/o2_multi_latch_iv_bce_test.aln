@@ -368,6 +368,57 @@
                (progn (print (cat "[SKIP] alien-eval parity: " (cat ev " not found"))) 0))))
     (fx+ fa (fx+ fwn (fx+ fwb fe)))))
 
+;; Build a minimal 2-latch `i32-vec` AIR-L module parameterized by extra body/exit/trap instructions for `r3mb` pins.
+(def- w64-dset-pin-ir ((latb-x str) (ex-x str) (trp-at str) (trp-body str)) -> str
+  (cat "(air-module m\n"
+       "  (func f ((v val ((kind i32-vec))) (n i64)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div noreturn) sv-nomv loop-opt)\n"
+       "    (block entry ((v val ((kind i32-vec))) (n i64)) (= (vl i64) (l.load (type i64) v (i 3))) (jump (hdr (i 0) (i 0))))\n"
+       "    (block hdr ((i i64) (ac i64)) (attrs loop-header) (= (dn b1) (l.ge i n)) (br dn ex bd))\n"
+       "    (block bd () (= (ok b1) (l.ult i vl)) (br ok ld trp))\n"
+       "    (block ld () (= (xv i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x64 i64) (l.sext (type i64) xv))\n"
+       "      (= (na i64) (l.add ac x64)) (= (ev i64) (l.and i (i 1))) (= (eb b1) (l.eq ev (i 0))) (br eb (latA na) (latB na)))\n"
+       "    (block latA ((ra i64)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 ra)))\n"
+       "    (block latB ((rb i64)) " latb-x "(= (i2 i64) (l.add i (i 1))) (jump (hdr i2 rb)))\n"
+       "    (block ex () " ex-x "(ret ac))\n"
+       "    (block trp () " trp-at trp-body ")))\n"))
+
+;; Run `xa-air-r3mb-opt-airl-file` on `ir` and return `(cons ok? out-text)`.
+(def- run-w64-r3mb-pin ((comp str) (dir str) (tag str) (ir str)) -> (pair bool str) (!fs !exec)
+  (let* ((inp (join-path dir (cat "w64_" (cat tag "_in.air"))))
+         (outp (join-path dir (cat "w64_" (cat tag "_out.air"))))
+         (_ (write-file inp ir))
+         (r (sh/exec-cmd (list comp "--call" "xa-air-r3mb-opt-airl-file" "--arg" inp "--arg" outp) "")))
+    (if (and (fx= (at r 0) 0) (sh/file-p outp))
+      (cons t (read-file outp))
+      (cons nil (cat (at r 1) (at r 2))))))
+
+;; Wave 64 regression pins for `xa-air-r3mb-pure-dset-p`: cold audited noreturn trap exit blocks in `dks` are allowed,
+;; while returning/unlisted `rt_err_i64_msg`/`rt_err_unknown`, impure exits/traps, warm traps, and in-body cold traps fail closed.
+(def- check-w64-pure-dset-pins ((comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((p-ok (run-w64-r3mb-pin comp dir "pos" (w64-dset-pin-ir "" "" "(attrs cold) " "(call.rt (sym rt_err_i32_rng)) (unreachable)")))
+         (n-ex (run-w64-r3mb-pin comp dir "nex" (w64-dset-pin-ir "" "(call.rt (sym rt_arena_enter)) " "(attrs cold) " "(trap (sym bounds))")))
+         (n-tp (run-w64-r3mb-pin comp dir "ntp" (w64-dset-pin-ir "" "" "(attrs cold) " "(call.rt (sym rt_arena_enter)) (call.rt (sym rt_err_i32_rng)) (unreachable)")))
+         (n-msg (run-w64-r3mb-pin comp dir "nmsg" (w64-dset-pin-ir "" "" "(attrs cold) " "(call.rt (sym rt_err_i64_msg)) (unreachable)")))
+         (n-unk (run-w64-r3mb-pin comp dir "nunk" (w64-dset-pin-ir "" "" "(attrs cold) " "(call.rt (sym rt_err_unknown)) (unreachable)")))
+         (n-wm (run-w64-r3mb-pin comp dir "nwm" (w64-dset-pin-ir "" "" "" "(call.rt (sym rt_err_i32_rng)) (unreachable)")))
+         (n-bd (run-w64-r3mb-pin comp dir "nbd" (w64-dset-pin-ir "(call.rt (sym rt_err_i32_rng)) " "" "(attrs cold) " "(trap (sym bounds))")))
+         (tb "#(#(air-blk 0 trp () #(#(air-inst nil \"call.rt\" ((imm-sym \"rt_err_i32_rng\")) nil nil nil)) #(air-term \"unreachable\" nil nil nil) (\"cold\")))")
+         (u-out (sh/exec-cmd (list comp "--call" "xa-air-r3mb-pure-dset-p" "--args" (cat "((0) () " tb ")")) ""))
+         (u-in (sh/exec-cmd (list comp "--call" "xa-air-r3mb-pure-dset-p" "--args" (cat "((0) (0) " tb ")")) ""))
+         (ok (and (car p-ok) (s/contains (cdr p-ok) "r3mlb-done") (s/contains (cdr p-ok) "_mlf")
+                  (car n-ex) (not (s/contains (cdr n-ex) "r3mlb-done"))
+                  (car n-tp) (not (s/contains (cdr n-tp) "r3mlb-done"))
+                  (car n-msg) (not (s/contains (cdr n-msg) "r3mlb-done"))
+                  (car n-unk) (not (s/contains (cdr n-unk) "r3mlb-done"))
+                  (car n-wm) (not (s/contains (cdr n-wm) "r3mlb-done"))
+                  (car n-bd) (not (s/contains (cdr n-bd) "r3mlb-done"))
+                  (fx= (at u-out 0) 0) (equal (s/trim (at u-out 1)) "t")
+                  (fx= (at u-in 0) 0) (equal (s/trim (at u-in 1)) "nil"))))
+    (ck ok "Wave 64 r3mb pure-dset pins: audited cold trap allowed; rt_err_i64_msg/unknown, impure exit/trap, warm & in-body cold trap rejected"
+      (cat "pos=" (str (car p-ok)) " msg=" (str (car n-msg)) " unk=" (str (car n-unk))
+           " uout=" (s/trim (at u-out 1)) " uin=" (s/trim (at u-in 1))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -385,7 +436,8 @@
     (write-file ev-p (cat (pure-src) "(main)\n"))
     (let* ((r1 (check-x64 alien comp irv dir full-p pure-p))
            (f2 (check-other alien comp ev dir full-p pure-p ev-p (cdr r1)))
-           (fails (fx+ (car r1) f2)))
+           (f3 (check-w64-pure-dset-pins comp dir))
+           (fails (fx+ (car r1) (fx+ f2 f3))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_multi_latch_iv_bce_test: ALL PASSED") 0)
