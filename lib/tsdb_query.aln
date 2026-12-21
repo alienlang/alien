@@ -312,9 +312,9 @@
   (defmacro fx-at (v i)
     `(let ((x# (i64-vec-ref ,v ,i))) (if (fixnump x#) x# 0)))
 
-  ;; Raw u64 fixnum index read for validated small-index i64-vec rs (zero rt_b_i64_vec_ref!).
+  ;; Raw u64 fixnum index read for validated i64-vec rs (< 2^26, covering vec-cap 33554432 -> 0 rt_w1d_u64_to_val!).
   (defmacro rs-at (v i)
-    `(u64->fx (u64 (i64-vec-ref ,v ,i))))
+    `(u64->fx (u64-and (u64 (i64-vec-ref ,v ,i)) 67108863)))
 
   ;; Raw u64 timestamp read for validated fx57 i64-vec ts (zero rt_b_i64_vec_ref!).
   (defmacro ts-fx57 (v i)
