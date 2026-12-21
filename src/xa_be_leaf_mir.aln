@@ -953,7 +953,8 @@
          ((and (equal op 1) (numberp (nth 2 ins))) (xa-be-x64-leaf-wwalk code lbls preds (fx- p 1) (nth 2 ins) sar-p w zin seen (fx- fuel 1)))
          ((and (equal op 2) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
           (xa-be-x64-leaf-wwalk code lbls preds (fx- p 1) (nth 3 ins) sar-p w zin seen (fx- fuel 1)))
-         ((and (equal op 36) (equal (nth 2 ins) 3) (not sar-p) (xa-be-leaf-sar-ok-p w) (xa-be-x64-leaf-zwalk code preds (fx- p 1) cur zin (map) 256))
+         ((and (equal op 36) (equal (nth 2 ins) 3) (not sar-p) (xa-be-leaf-sar-ok-p w)
+               (xa-be-x64-leaf-zwalk code preds (fx- p 1) cur zin (map) (xa-be-leaf-walk-fuel code)))
           (xa-be-x64-leaf-wwalk code lbls preds (fx- p 1) cur t w zin seen (fx- fuel 1)))
          ((and (equal op 4) (not sar-p))
           (and (numberp (nth 2 ins)) (xa-be-leaf-w1-word-ok-p (cdr (xa-be-leaf-iv-word (nth 2 ins))) w)))
@@ -1051,9 +1052,16 @@
 ;; INT64_MIN the map of every index its value may reach in the clone CFG (`xa-be-x64-leaf-min-reach`, Neon R4-H1). A
 ;; binding of rdx inside a shadow is refused, so rdx is never bound where it may still hold a clobber's output; any other
 ;; rdx write, whatever its shape, a revisited label, or the clone entry fails closed.
+;; Bounded backward-walk fuel scaled to clone MIR length in [512, 4096] for deep private spill frames (<= 4080 B).
+(def xa-be-leaf-walk-fuel (code)
+  (let ((n (fx+ (vec-len code) 64)))
+    (cond
+      ((fx< n 512) 512)
+      ((fx> n 4096) 4096)
+      (t n))))
 (def- xa-be-x64-leaf-bind-p (code preds p r loc ex)
   (and (pairp loc) (xa-be-x64-leaf-in-p (car loc) '(imm gpr mem)) (numberp (cdr loc)) (numberp r)
-       (xa-be-x64-leaf-bwalk code preds p (cons 'gpr r) loc ex nil (map) 512)))
+       (xa-be-x64-leaf-bwalk code preds p (cons 'gpr r) loc ex nil (map) (xa-be-leaf-walk-fuel code))))
 (def- xa-be-x64-leaf-bwalk (code preds p cur loc ex dirty seen fuel)
   (cond
     ((and (equal cur loc) (not dirty) (not (xa-be-x64-leaf-rdx-shadow-p p loc ex))) t)
@@ -1355,7 +1363,7 @@
            (and (pairp ex)
                 (xa-be-x64-leaf-bind-p code preds (fx- i 1) 0 (nth 2 tag) ex)
                 (xa-be-x64-leaf-bind-p code preds (fx- i 1) rd (nth 3 tag) ex1)
-                (xa-be-x64-leaf-wwalk code lbls preds (fx- i 1) rd nil w zin (map) 512)
+                (xa-be-x64-leaf-wwalk code lbls preds (fx- i 1) rd nil w zin (map) (xa-be-leaf-walk-fuel code))
                 (xa-be-x64-leaf-div-scan code lbls preds (fx+ i 1) wits zin (put done nm t)))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------

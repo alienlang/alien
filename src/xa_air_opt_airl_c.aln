@@ -20,7 +20,7 @@
     (t (fx- (fxand c (fx- 0 c)) 1))))
 
 ;; Fill all bits below MSB of positive mask `m < 2^58` -> `(2^(msb(m)+1) - 1)`, or `'all` if outside range.
-(def- xa-air-opt-l-dm-fill-low (m)
+(def xa-air-opt-l-dm-fill-low (m)
   (cond
     ((eq m 'all) 'all)
     ((fx= m 0) 0)
@@ -153,7 +153,8 @@
          (dnm (if (null d0) nil (xa-air-v-dst-name d0)))
          (dty (if (null d0) "" (str (xa-air-v-param-type d0))))
          (od0 (if (null dnm) 'all (let ((v (get dm dnm))) (if (null v) 0 v))))
-         (od (if (and (stringp dnm) (xa-air-opt-l-dm-has-range-p (xa-air-v-val-facts dnm valtbl))) 'all od0)))
+         (od (if (or (not (null (xa-air-inst-facts ins)))
+                     (and (stringp dnm) (xa-air-opt-l-dm-has-range-p (xa-air-v-val-facts dnm valtbl)))) 'all od0)))
     (cond
       ((null dnm) (xa-air-opt-l-dm-mark-ops args 'all dm chg))
       ((and (equal op "l.fix.word") (equal dty "val") (pairp args))
@@ -165,7 +166,8 @@
             (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
        (let ((r1 (xa-air-opt-l-dm-mark-ops (list (nth 0 args)) 'all dm chg)))
          (xa-air-opt-l-dm-mark-ops (cdr args) od (car r1) (cdr r1))))
-      ((not (equal dty "i64")) (xa-air-opt-l-dm-mark-ops args 'all dm chg))
+      ((not (equal dty "i64"))
+       (xa-air-opt-l-dm-mark-ops args (xa-air-opt-l-dm-non64-demand op dty args ins valtbl) dm chg))
       ((and (equal op "l.and") (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
        (let ((c (xa-air-v-op-arg1 (nth 1 args))))
          (if (and (xa-air-opt-l-dm-fx-p c) (fx>= c 0) (fx< c (xa-air-opt-l-dm-lim)))
@@ -176,11 +178,11 @@
        (xa-air-opt-l-dm-mark-ops args od dm chg))
       ((and (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.neg")) (pairp args))
        (xa-air-opt-l-dm-mark-ops args (xa-air-opt-l-dm-fill-low od) dm chg))
-      ((and (equal op "l.shl") (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i))
-       (let ((k (xa-air-v-op-arg1 (nth 1 args))))
-         (if (and (xa-air-opt-l-dm-fx-p k) (fx>= k 0) (fx< k 58) (numberp od))
-           (xa-air-opt-l-dm-mark-ops (list (nth 0 args)) (fxshr od k) dm chg)
-           (xa-air-opt-l-dm-mark-ops args 'all dm chg))))
+      ((or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
+       (let ((sd (xa-air-opt-l-dm-shift-demand op args od valtbl (xa-air-opt-l-dm-lim))))
+         (if (null sd) (xa-air-opt-l-dm-mark-ops args 'all dm chg)
+           (let ((r1 (xa-air-opt-l-dm-mark-ops (list (nth 0 args)) (car sd) dm chg)))
+             (xa-air-opt-l-dm-mark-ops (list (nth 1 args)) (cdr sd) (car r1) (cdr r1))))))
       (t (xa-air-opt-l-dm-mark-ops args 'all dm chg)))))
 
 ;; Backward pass over instructions `i` down to `0`; returns `(dm . changed)`.
@@ -202,7 +204,7 @@
       (xa-air-opt-l-dm-back-blks blocks (fx- b 1) valtbl (car r2) (cdr r2)))))
 
 ;; Run backward demand propagation to fixpoint (up to `left` sweeps); returns converged map or nil if unconverged.
-(def- xa-air-opt-l-dm-back-fix (blocks nb valtbl dm left)
+(def xa-air-opt-l-dm-back-fix (blocks nb valtbl dm left)
   (if (fx<= left 0)
     nil
     (let ((r (xa-air-opt-l-dm-back-blks blocks (fx- nb 1) valtbl dm nil)))
