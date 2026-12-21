@@ -223,6 +223,19 @@
            (nstk (if (xa-mac-pat-has-vars-p p) (cons (cons p (list '__xa_b_vec-ref vs idx)) stk) stk)))
       (xa-mac-pb-push-vec (cdr pats) vs (- idx 1) nstk))))
 
+;; Pushes variable-bearing struct field subpatterns onto the binding worklist, wrapping
+;; generic or record-bearing structs in `__xa_sfld` for typing and deep record guards.
+(def- xa-mac-pb-push-struct (pats vs idx sname mark stk)
+  (if (null pats)
+    stk
+    (let* ((p (car pats))
+           (raw (list '__xa_b_vec-ref vs idx))
+           (rd (if mark
+                 (list '__xa_uniq nil raw nil (list 'quote (list '__xa_sfld nil sname idx)))
+                 raw))
+           (nstk (if (xa-mac-pat-has-vars-p p) (cons (cons p rd) stk) stk)))
+      (xa-mac-pb-push-struct (cdr pats) vs (- idx 1) sname mark nstk))))
+
 ;; Field read of slot `idx` (1-based) of a matched ADT variant `vname` held in `vs`. A field with a declared type
 ;; reads through a 4-slot `(__xa_uniq nil read nil (quote (accessor type)))` marker: `xa-gtyp-eval-uniq` types the
 ;; binder exactly like the accessor call `(<variant>-<field> vs)`, and the annotation strip drops it before codegen.
@@ -350,7 +363,10 @@
              (let* ((nf (xa-list-len (nth 3 (cdr vhit))))
                     (s1 (xa-mac-pb-push-adt (reverse args) vs nf (string-downcase hn) stbl rem)))
                (xa-mac-pb-loop s1 allow-adt bnds stbl gid))))
-         (let* ((nf (cdr (cdr shit))) (s1 (xa-mac-pb-push-vec (reverse args) vs nf rem)))
+         (let* ((sn (string-downcase hn))
+                (nf (cdr (cdr shit)))
+                (mark (not (null (xa-sb-has-p (cat "__struct_rec:" sn) stbl))))
+                (s1 (xa-mac-pb-push-struct (reverse args) vs nf sn mark rem)))
            (xa-mac-pb-loop s1 allow-adt bnds stbl gid)))))))
 
 ;; Wraps a match arm body in a `let*` for all bindings of an `or`-free pattern (no-op when no variables are bound).

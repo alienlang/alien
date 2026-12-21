@@ -1643,8 +1643,11 @@
          (isi64raw (if isf64raw nil (and (equal ntparams 0) (xa-typ-all-i64-fields-p ftypes))))
          (rk (cond (isf64raw 'f64) (isi64raw 'i64) (t nil)))
          (st1 (xa-avl-put (cat "__typ_decl:" nstr) (list nil ntparams tparams) stbl))
-         (st2 (if (null rk) st1 (xa-avl-put (cat "__struct_raw:" nstr) rk st1))))
-    (xa-avl-put nstr (cons (sym (cat "__struct_" nstr)) nf) st2)))
+         (st2 (if (null rk) st1 (xa-avl-put (cat "__struct_raw:" nstr) rk st1)))
+         (st3 (if (or (> ntparams 0) (xa-rec-code-has-rec-loop ftypes))
+                (xa-avl-put (cat "__struct_rec:" nstr) t st2)
+                st2)))
+    (xa-avl-put nstr (cons (sym (cat "__struct_" nstr)) nf) st3)))
 
 ;; Extracts the generic type-parameter list from either `__xa_struct_meta` or `__xa_data_meta`.
 (def- xa-mac-meta-tparams (f)

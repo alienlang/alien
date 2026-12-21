@@ -131,6 +131,18 @@
     ((equal (rr-err (car (car cs))) (cdr (car cs))) (rr-ok-count (cdr cs) (fx+ n 1)))
     (t (error (cat "t_r98_acr_jtbl_restore FAIL: rrule " (car (car cs)) " -> " (rr-err (car (car cs))))))))
 
+;; Gapless 0..4 dense switch whose default merges `y` via an edge move, verifying AArch64
+;; emits local `.Lswd_` instead of an unreferenced global `xjtd_` default under `--acr`.
+(def gapless-edge-def ((k i64) (y i64)) -> i64
+  (fx+ (case k
+         (0 (fx+ y 1))
+         (1 (fx+ y 2))
+         (2 (fx+ y 3))
+         (3 (fx+ y 4))
+         (4 (fx+ y 5))
+         (else y))
+       10))
+
 ;; Entry point: every arm of the nested switches and the b2 switches, the cron error tables, the protobuf
 ;; scalar decoder and the dwarf_line extended opcodes, under the ACR runtime.
 (def xa-cli-main () -> i64 !io
@@ -156,6 +168,10 @@
                                     "57422684354561"))
     (check "protobuf text" (equal pbt "a: 150\nd: 1.5\nf: 7\ns: \"hi\"\nz: -2\nb: true\ng: 1.0\n"))
     (check "dwarf rows" (and (fx= (car dwr) 2) (equal (cdr dwr) 4096)))
+    (check "gapless-edge-def"
+      (and (fx= (gapless-edge-def 0 7) 18)
+           (fx= (gapless-edge-def 4 7) 22)
+           (fx= (gapless-edge-def 9 7) 17)))
     (print (cat "PASS t_r98_acr_jtbl_restore: nest=" (str tot) " b2=" (str (len b2r)) " rrule=" (str rr)
                 " pb=" (str (len pbt)) " dwarf=" (str (car dwr))))
     0))

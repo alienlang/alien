@@ -747,7 +747,164 @@
     ;; An invalidated dispatch no longer claims xjta_b_3 and must fail closed.
     (xa-acr-st-expect-cfg-err-jt "jtbl-loaded-target-clobbered" "jt_move" clobber tables)
     (xa-acr-st-expect-cfg-err-jt "jtbl-restore-clobbers-target" "jt_move" clobber-mem tables)
-    (xa-acr-st-expect-cfg-err-jt "jtbl-non-frame-load" "jt_move" non-frame tables)))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-non-frame-load" "jt_move" non-frame tables)
+    ;; Broken dispatch whose jtbl target also has a normal edge still fails closed (no cycle).
+    (xa-acr-st-expect-cfg-msg "jt_broken_shared_edge"
+      (list '(0 "xfn_jt_sh") '(9 "rt_acr_poll") '(10 0 0) '(5 "e" "xjta_b_1")
+            '(0 ".Ldisp") '(15 11 "xjtbl_7") '(44 11 11 0) '(23 0 1) '(60 11)
+            '(0 "xjta_b_1") '(7 ".Ldisp"))
+      (xa-sb-put "xjtbl_7" (list "xjta_b_1") (map)) "unclaimed jump-table target")
+    ;; Second xjta_b_* block reached only by a normal branch must fail closed.
+    (xa-acr-st-expect-cfg-msg "jt_unclaimed_by_jtbl_only_normal_edge"
+      (list '(0 "xfn_jt_norm") '(9 "rt_acr_poll") '(10 0 0) '(5 "e" "xjta_b_extra")
+            '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+            '(0 "xjta_b_1") '(21)
+            '(0 "xjta_b_extra") '(21))
+      (xa-sb-put "xjtbl_7" (list "xjta_b_1") (map)) "unclaimed jump-table target")
+    ;; Address-taken xjtbl_* ref without a verified 'jtbl fails closed without xjta_/xjtd_.
+    (xa-acr-st-expect-cfg-msg "jt_unclaimed_tbl_ref"
+      (list '(0 "xfn_jt_ref") '(9 "rt_acr_poll") '(15 11 "xjtbl_7")
+            '(44 11 11 0) '(23 0 1) '(60 11) '(21))
+      (map) "unclaimed jump-table reference")
+    ;; Positive: verified 'jtbl dispatch with a non-cyclic normal incoming edge stays valid.
+    (xa-acr-st-assert
+      (car (xa-acr-verify-post-ra-cfg-opts "jt_shared_ok"
+             (list '(0 "xfn_jt_sok") '(9 "rt_acr_poll") '(10 0 0) '(5 "e" "xjta_b_1")
+                   '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11) '(0 "xjta_b_1") '(21))
+             (xa-sb-put "xjtbl_7" (list "xjta_b_1") (map))))
+      "valid jtbl dispatch with shared normal incoming edge rejected")
+    (xa-acr-st-jtbl-pairing-cases)))
+
+;; 1:1 jtbl reference pairing, prefixed XAO table-ref checks, and external jtbl branch seals.
+(def- xa-acr-st-jtbl-pairing-cases () !try
+  (let ((jm (xa-sb-put "xjtbl_7" (list "xjta_b_1") (map)))
+        (pjm (xa-sb-put "u7_xjtbl_3" (list "u7_xjta_b_1") (map))))
+    ;; Same table with one valid 'jtbl and one broken 2nd dispatch (cmp breaks jst): reject.
+    (xa-acr-st-expect-cfg-msg "jt_dup_same_tbl_broken_cmp"
+      (list '(0 "xfn_jt_dup1") '(9 "rt_acr_poll")
+            '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+            '(0 "xjta_b_1") '(7 ".Lnext")
+            '(0 ".Lnext") '(15 11 "xjtbl_7") '(44 11 11 0) '(10 0 0) '(60 11))
+      jm "unclaimed jump-table reference")
+    ;; Same table with one valid 'jtbl plus a RIP-relative load (op 16): must reject.
+    (xa-acr-st-expect-cfg-msg "jt_dup_same_tbl_rip_load"
+      (list '(0 "xfn_jt_dup2") '(9 "rt_acr_poll")
+            '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+            '(0 "xjta_b_1") '(16 10 "xjtbl_7") '(60 10))
+      jm "unclaimed jump-table reference")
+    ;; Positive: two valid verified 'jtbl dispatches sharing one table pass 1:1 pairing.
+    (xa-acr-st-assert
+      (car (xa-acr-verify-post-ra-cfg-opts "jt_dup_same_tbl_ok"
+             (list '(0 "xfn_jt_dup_ok") '(9 "rt_acr_poll") '(10 0 0) '(5 "e" ".Lsecond")
+                   '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+                   '(0 ".Lsecond") '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+                   '(0 "xjta_b_1") '(21))
+             jm))
+      "valid 2-dispatch same-table fixture rejected")
+    ;; Prefixed XAO unit: unclaimed u7_xjtbl_3 and broken 2nd dispatch both reject.
+    (xa-acr-st-expect-cfg-pfx-msg "jt_pfx_unclaimed_ref"
+      (list '(0 "xfn_pfx_ref") '(9 "rt_acr_poll") '(15 11 "u7_xjtbl_3")
+            '(44 11 11 0) '(23 0 1) '(60 11) '(21))
+      (map) "u7_" "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-pfx-msg "jt_pfx_dup_broken"
+      (list '(0 "xfn_pfx_dup") '(9 "rt_acr_poll")
+            '(15 11 "u7_xjtbl_3") '(44 11 11 0) '(60 11)
+            '(0 "u7_xjta_b_1") '(15 10 "u7_xjtbl_3") '(44 10 10 0) '(10 0 0) '(60 10))
+      pjm "u7_" "unclaimed jump-table reference")
+    ;; Cross-function external branch into another function's jtbl target fails closed.
+    (xa-acr-st-expect-cfg-msg "jt_ext_branch_xjta"
+      (list '(0 "xfn_jt_ext") '(9 "rt_acr_poll") '(7 "xjta_b_other"))
+      (map) "external branch to jump-table label")
+    (xa-acr-st-expect-cfg-pfx-msg "jt_ext_branch_pfx_xjta"
+      (list '(0 "xfn_jt_pext") '(9 "rt_acr_poll") '(7 "u7_xjta_b_other"))
+      (map) "u7_" "external branch to jump-table label")
+    (xa-acr-st-jtbl-ref-and-foreign-cases)))
+
+;; Table-driven x86-64 shared-table extra-ref loop (each op referencing xjtbl_7 fails closed).
+(def- xa-acr-st-x64-ref-loop (cases jm) !try
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (xa-acr-st-expect-cfg-msg (car c)
+        (list '(0 "xfn_xr") '(9 "rt_acr_poll") '(15 11 "xjtbl_7") '(44 11 11 0) '(60 11)
+              '(0 "xjta_b_1") (cdr c) '(21))
+        jm "unclaimed jump-table reference")
+      (xa-acr-st-x64-ref-loop (cdr cases) jm))))
+
+;; Table-driven x86-64 numeric-label root check across every explicit address-taking opcode.
+(def- xa-acr-st-x64-num-ref-loop (cases) !try
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (xa-acr-st-expect-cfg-msg (car c)
+        (list '(0 "xfn_xnr") '(9 "rt_acr_poll") (cdr c) '(21) '(0 90000040) '(7 "other_fn"))
+        (map) "unpolled external tail-jump")
+      (xa-acr-st-x64-num-ref-loop (cdr cases)))))
+
+;; Pin x86-64 addr-refs (ops 9/15/16/17/47 + string), unprefixed labels in prefixed units.
+(def- xa-acr-st-jtbl-ref-and-foreign-cases () !try
+  (let ((jm (xa-sb-put "xjtbl_7" (list "xjta_b_1") (map))))
+    (xa-acr-st-x64-ref-loop
+      (list (cons "x64_ref_call9" '(9 "xjtbl_7")) (cons "x64_ref_st17" '(17 "xjtbl_7" 0))
+            (cons "x64_ref_q47" '(47 "xjtbl_7")) (cons "x64_ref_gen99" '(99 10 "xjtbl_7"))
+            (cons "x64_ref_gen99_2nd" '(99 "foo" "xjtbl_7")))
+      jm)
+    (xa-acr-st-x64-num-ref-loop
+      (list (cons "x64_nref_9" '(9 90000040)) (cons "x64_nref_15" '(15 10 90000040))
+            (cons "x64_nref_16" '(16 10 90000040)) (cons "x64_nref_17" '(17 90000040 0))
+            (cons "x64_nref_47" '(47 90000040))))
+    ;; Foreign jtbl address-refs in unprefixed unit (call, lea, xjtb_, xjtd_, u8_).
+    (xa-acr-st-expect-cfg-msg "x64_fref_call_xjta"
+      (list '(0 "xfn_f1") '(9 "rt_acr_poll") '(9 "xjta_b_99") '(21))
+      (map) "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-msg "x64_fref_lea_xjta"
+      (list '(0 "xfn_f2") '(9 "rt_acr_poll") '(15 10 "xjta_b_99") '(60 10))
+      (map) "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-msg "x64_fref_lea_xjtb"
+      (list '(0 "xfn_f3") '(9 "rt_acr_poll") '(15 10 "xjtb_99") '(60 10))
+      (map) "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-msg "x64_fref_lea_xjtd"
+      (list '(0 "xfn_f4") '(9 "rt_acr_poll") '(15 10 "xjtd_99") '(60 10))
+      (map) "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-msg "x64_fref_u8_xjtbl"
+      (list '(0 "xfn_f5") '(9 "rt_acr_poll") '(15 10 "u8_xjtbl_3") '(60 10))
+      (map) "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-msg "x64_fbr_u8_xjta"
+      (list '(0 "xfn_f6") '(9 "rt_acr_poll") '(7 "u8_xjta_b_1"))
+      (map) "external branch to jump-table label")
+    ;; Inside prefixed unit u7_: reject both unprefixed and foreign u8_/o99999999_ xjt*.
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_br_unpfx_xjta"
+      (list '(0 "xfn_p1") '(9 "rt_acr_poll") '(7 "xjta_b_1"))
+      (map) "u7_" "external branch to jump-table label")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_br_unpfx_xjtb"
+      (list '(0 "xfn_p2") '(9 "rt_acr_poll") '(7 "xjtb_1"))
+      (map) "u7_" "external branch to jump-table label")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_br_unpfx_xjtd"
+      (list '(0 "xfn_p3") '(9 "rt_acr_poll") '(7 "xjtd_1"))
+      (map) "u7_" "external branch to jump-table label")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_br_unpfx_xjtbl"
+      (list '(0 "xfn_p4") '(9 "rt_acr_poll") '(7 "xjtbl_3"))
+      (map) "u7_" "external branch to jump-table label")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_ref_unpfx_xjtbl"
+      (list '(0 "xfn_p5") '(9 "rt_acr_poll") '(15 10 "xjtbl_3") '(60 10))
+      (map) "u7_" "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_ref_u8_xjtbl"
+      (list '(0 "xfn_p6") '(9 "rt_acr_poll") '(15 10 "u8_xjtbl_3") '(60 10))
+      (map) "u7_" "unclaimed jump-table reference")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_br_u8_xjta"
+      (list '(0 "xfn_p7") '(9 "rt_acr_poll") '(7 "u8_xjta_b_1"))
+      (map) "u7_" "external branch to jump-table label")
+    (xa-acr-st-expect-cfg-pfx-msg "x64_u7_ref_o9_xjtbl"
+      (list '(0 "xfn_p8") '(9 "rt_acr_poll") '(15 10 "o99999999_xjtbl_7") '(60 10))
+      (map) "u7_" "unclaimed jump-table reference")
+    ;; Positive: user fn labels containing `_xjta_`/`_xjtbl_` stay valid after a poll.
+    (xa-acr-st-assert
+      (car (xa-acr-verify-post-ra-cfg-norm-pfx "x64_u7_xfn_ok"
+             (xa-norm-insts
+               (list '(0 "xfn_ok") '(9 "rt_acr_poll")
+                     '(9 "o1_xfn_u8_xjtbl_3") '(7 "xfn_my_xjta_1")))
+             (map) nil "u7_"))
+      "user function label containing _xjta_/_xjtbl_ falsely rejected")))
 
 ;; Jump-table dispatch fixture with the instructions `mid` between its table load and `jmp r11` (two copy-free targets
 ;; listed in table xjtbl_jr, plus the bounds-check default).

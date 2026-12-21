@@ -1047,26 +1047,34 @@
       (let* ((lp (xa-cmod-next-id cmod)) (cm1 (cdr lp)) (lbl (xa-obj-sym "xjtb_" (car lp) cm1)))
         (cons (put jmap dst-bid lbl) cm1)))))
 
-;; Register direct jump-table block labels for all arms of one dense switch.
-(def- xa-be-a64-jtbl-reg-arms (arms air-fn ctx0 jmap cmod)
+;; Register direct jtbl block labels for distinct switch arms (first per key).
+(def- xa-be-a64-jtbl-reg-arms (arms air-fn ctx0 seen jmap cmod)
   (if (null arms)
-    (cons jmap cmod)
-    (let ((r (xa-be-a64-jtbl-reg-bref (xa-air-v-op-arg2 (car arms)) air-fn ctx0 jmap cmod)))
-      (xa-be-a64-jtbl-reg-arms (cdr arms) air-fn ctx0 (car r) (cdr r)))))
+    (list seen jmap cmod)
+    (let* ((arm (car arms)) (key (xa-air-v-op-arg1 arm)))
+      (if (has seen key)
+        (xa-be-a64-jtbl-reg-arms (cdr arms) air-fn ctx0 seen jmap cmod)
+        (let ((r (xa-be-a64-jtbl-reg-bref (xa-air-v-op-arg2 arm) air-fn ctx0 jmap cmod)))
+          (xa-be-a64-jtbl-reg-arms (cdr arms) air-fn ctx0
+            (put seen key t) (car r) (cdr r)))))))
 
-;; Scan a function's blocks once to assign direct string labels to edge-copy-free jump-table target blocks.
-(def- xa-be-a64-collect-jtbl-blks (blks i n air-fn ctx0 jmap cmod)
-  (if (fx>= i n)
+;; Scan emitted blocks in `ord`, labeling copy-free arms and gapped-table defaults.
+(def- xa-be-a64-collect-jtbl-blks (ord blks air-fn ctx0 jmap cmod)
+  (if (null ord)
     (cons jmap cmod)
-    (let* ((blk (xa-air-v-blk-at blks i)) (tm (xa-air-blk-term blk)))
+    (let* ((blk (xa-air-v-blk-at blks (car ord))) (tm (xa-air-blk-term blk)))
       (if (and (not (null tm)) (equal (xa-be-a64-op-str (xa-air-term-op tm)) "switch"))
         (let ((jinfo (xa-be-a64-switch-jtbl-info-fn air-fn (xa-air-term-args tm) (xa-air-fn-valtbl air-fn))))
           (if (null jinfo)
-            (xa-be-a64-collect-jtbl-blks blks (fx+ i 1) n air-fn ctx0 jmap cmod)
-            (let* ((r1 (xa-be-a64-jtbl-reg-bref (nth 5 jinfo) air-fn ctx0 jmap cmod))
-                   (r2 (xa-be-a64-jtbl-reg-arms (nth 4 jinfo) air-fn ctx0 (car r1) (cdr r1))))
-              (xa-be-a64-collect-jtbl-blks blks (fx+ i 1) n air-fn ctx0 (car r2) (cdr r2)))))
-        (xa-be-a64-collect-jtbl-blks blks (fx+ i 1) n air-fn ctx0 jmap cmod)))))
+            (xa-be-a64-collect-jtbl-blks (cdr ord) blks air-fn ctx0 jmap cmod)
+            (let* ((ra (xa-be-a64-jtbl-reg-arms (nth 4 jinfo) air-fn ctx0 (map) jmap cmod))
+                   (has-gap (fx< (map-len (nth 0 ra)) (nth 3 jinfo)))
+                   (r2 (if has-gap
+                         (xa-be-a64-jtbl-reg-bref
+                           (nth 5 jinfo) air-fn ctx0 (nth 1 ra) (nth 2 ra))
+                         (cons (nth 1 ra) (nth 2 ra)))))
+              (xa-be-a64-collect-jtbl-blks (cdr ord) blks air-fn ctx0 (car r2) (cdr r2)))))
+        (xa-be-a64-collect-jtbl-blks (cdr ord) blks air-fn ctx0 jmap cmod)))))
 
 ;; Scan emitted block order for cold single-GPR 0-FP `ret` blocks that can share a framed epilogue
 ;; without adding branches to any hot return path. Returns `(host-bid . cold-map)` or nil.
@@ -1101,7 +1109,7 @@
          (ctx0 (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m))
          (blks (xa-air-fn-blocks air-l-fn))
          (jres (if has-sw-p
-                 (xa-be-a64-collect-jtbl-blks blks 0 (xa-air-v-nblks blks) air-l-fn ctx0 (map) cmod1)
+                 (xa-be-a64-collect-jtbl-blks emit-ord blks air-l-fn ctx0 (map) cmod1)
                  (cons nil cmod1)))
          (cmod2 (cdr jres))
          (epi-hit (if (and (not (xa-be-a64-fr-frameless-p fr)) (null (xa-be-a64-fr-prof-fid fr)))
