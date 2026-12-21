@@ -1,0 +1,570 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/jni_leaf_s_test.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
+;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
+;;; live -Xcheck:jni JVM smoke/regression test, and ASan/UBSan + Valgrind unit suite for
+;;; `lib/db_mobile/adm_jni_leaf_s.aln` (Wave 3F).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import db_mobile.proto :as pr)
+
+;; Walk upward from `dir` looking for `lib/db_mobile/adm_jni_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/adm_jni_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Verify ELF64 relocatable object magic, e_machine, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+(def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
+  (let ((bs (read-file obj)))
+    (cond
+      ((fx< (len bs) 64) -1)
+      ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+      ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      ((null nm) 1)
+      (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+
+;; Compile and verify each ELF64 target spec `(tgt extra e_machine)`; returns -1 on fail, else skip count.
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str))
+                        (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    skips
+    (let* ((sp (car xs))
+           (tgt (at sp 0)) (extra (at sp 1)) (mach (at sp 2))
+           (obj (sh/path-join wd (cat "adm_jni_leaf_s_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (rc (sh/exec-cmd cmd ""))
+           (vr (if (fx= (at rc 0) 0) (verify-elf-obj obj mach nm) -1)))
+      (if (fx< vr 0)
+        (progn (print-err (cat "[FAIL] jni_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+        (progn
+          (print (cat "[OK] jni_leaf_s_test target " tgt " (" (str (len (read-file obj))) " B)"))
+          (run-target-specs alien src wd hdr nm (cdr xs) nil (fx+ skips vr)))))))
+
+;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+(def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+  (let ((i (string-find text reg pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+             (next-i (fx+ i (len reg)))
+             (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+             (is-alnum (lambda ((c i64)) -> bool
+                         (or (and (fx>= c 48) (fx<= c 57))
+                             (and (fx>= c 65) (fx<= c 90))
+                             (and (fx>= c 97) (fx<= c 122))
+                             (fx= c 95)))))
+        (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+          t
+          (has-reg-token-p text reg (fx+ i 1)))))))
+
+;; Probe an AArch64-capable disassembler on PATH.
+(def- find-a64-objdump () -> (? str) !exec
+  (if-some (lo (find-tool "llvm-objdump"))
+    lo
+    (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+      ao
+      (if-some (od (find-tool "objdump"))
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+        nil))))
+
+;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+  (if-some (aod (find-a64-objdump))
+    (let* ((check-one (lambda ((p str)) -> bool
+                        (let* ((ra (sh/exec-cmd (list aod "-d" p) ""))
+                               (oa (at ra 1)))
+                          (and (fx= (at ra 0) 0)
+                               (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                               (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0))))))
+           (ok (and (check-one (sh/path-join wd "adm_jni_leaf_s_aarch64-linux.o"))
+                    (check-one (sh/path-join wd "adm_jni_leaf_s_aarch64-linux-android.o")))))
+      (if ok
+        (progn (print "[OK] jni_leaf_s_test (AArch64 disasm: 0 x18/x28 on linux + android)") 0)
+        (progn (print-err "[FAIL] jni_leaf_s_test: AArch64 disassembly touches x18/x28") -1)))
+    (progn (print "[SKIP] jni_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))
+
+;; Determine canonical Alien host ELF64 target for native C11 link checks.
+(def- host-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          (t ""))))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Resolve JDK home from $JAVA_HOME or realpath(javac); returns nil if jni.h or java/javac absent.
+(def- find-jdk () -> (? (vec str)) (!fs-ro !exec)
+  (let* ((jh-env (sh/getenv "JAVA_HOME"))
+         (javac (or (if (and (not (null jh-env)) (sh/exec-p (sh/path-join jh-env "bin/javac")))
+                      (sh/path-join jh-env "bin/javac") nil)
+                    (find-tool "javac")))
+         (java (or (if (and (not (null jh-env)) (sh/exec-p (sh/path-join jh-env "bin/java")))
+                     (sh/path-join jh-env "bin/java") nil)
+                   (find-tool "java"))))
+    (if (or (null javac) (null java))
+      nil
+      (let* ((rp (sh/exec-cmd (list "readlink" "-f" javac) ""))
+             (real-jc (if (fx= (at rp 0) 0) (s/trim (at rp 1)) javac))
+             (jh (sh/dirname (sh/dirname real-jc)))
+             (inc1 (sh/path-join jh "include"))
+             (inc2 (sh/path-join inc1 "linux")))
+        (if (and (sh/file-p (sh/path-join inc1 "jni.h")) (sh/file-p (sh/path-join inc2 "jni_md.h")))
+          (vec java javac inc1 inc2)
+          nil)))))
+
+;; Verify 0 JUMP_SLOT & 0 exported adm_jni_s_* symbols in shared object `so`.
+(def- verify-so-visibility ((re str) (so str) (label str)) -> i64 (!io !exec)
+  (let ((rr (sh/exec-cmd (list re "-rW" so) ""))
+        (sr (sh/exec-cmd (list re "--dyn-syms" "-W" so) "")))
+    (cond
+      ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
+      ((s/contains (at rr 1) "adm_jni_s_")
+       (progn (print-err (cat "[FAIL] " label " has relocation for adm_jni_s_*:\n" (at rr 1))) -1))
+      ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
+      ((s/contains (at sr 1) "adm_jni_s_")
+       (progn (print-err (cat "[FAIL] " label " exports adm_jni_s_* in .dynsym:\n" (at sr 1))) -1))
+      (t 0))))
+
+;; Java class declaring native JNI methods matching `ext/db_mobile/android/adm_jni.c`.
+(def- java-native-src () -> str
+  (cat
+    "package com.alien.dbmobile;\n"
+    "public final class AlienDBNative {\n"
+    "  static { System.loadLibrary(\"aliendb_mobile\"); }\n"
+    "  public static native long nativeShellCreate(String root, String cont, long budget, int slots, int[] st);\n"
+    "  public static native int nativeShellDestroy(long sh);\n"
+    "  public static native byte[] nativeDbCreate(long sh, String name, int dur, long budget, byte[] req, int[] st);\n"
+    "  public static native long nativeDbOpen(long sh, String name, boolean wr, int[] fl);\n"
+    "  public static native long nativeOpenWithOpts2(long sh, String name, boolean wr, int mm, int ver, int fmt, byte[] defs, int[] fl);\n"
+    "  public static native int nativeSetSegFormat(long db, int fmt);\n"
+    "  public static native int nativeMappedSegmentCount(long db);\n"
+    "  public static native void nativeRequestCheckpointCancel(long db);\n"
+    "  public static native int nativeDbClose(long db);\n"
+    "  public static native int nativeDbCloseWithLoss(long db, long[] loss);\n"
+    "  public static native int nativeDbDestroy(long sh, String name);\n"
+    "  public static native int nativePollDurabilityLoss(long db, long[] range);\n"
+    "  public static native int nativeSetDurabilityLostCallback(long db, boolean en);\n"
+    "  public static native int nativeProfileLevel(long sh);\n"
+    "  public static native int nativeValidateBridgeStoreId(String id);\n"
+    "  public static native int nativeEmitLiveHint(String id, String tag, long gen);\n"
+    "  public static native int nativeDetectDurabilityClass(long sh, int[] cls);\n"
+    "  public static native int nativeFreeSpaceBytes(long sh, long[] bytes);\n"
+    "  public static native byte[] nativeRandomBytes(int len);\n"
+    "  public static native int nativeSetMmapEnabled(long sh, boolean en);\n"
+    "  public static native boolean nativeMmapEnabled(long sh);\n"
+    "  public static native byte[] nativeDbCreateSealed(long sh, String name, int dur, long bud, byte[] did, byte[] ar, long gid, byte[] sy, byte[] req, int[] st);\n"
+    "  public static native long nativeDbOpenSealed(long sh, String name, boolean wr, byte[] did, byte[] ar, long gid, byte[] sy, long minGen, int[] fl);\n"
+    "}\n"))
+
+;; Encode a minimal valid 1-table ADMQ v1 OP-CREATE request (DUR_MODE_NONE for portable tmpfs/ext4 runs).
+(def- build-create-admq () -> str
+  (let* ((col (lambda ((id i64) (nm str) (ty i64))
+                (pr/MvList (vec (pr/MvInt id) (pr/MvStr nm) (pr/MvInt ty)
+                                (pr/MvBool nil) (pr/MvBool nil) (pr/MvInt 0)
+                                (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))))
+         (tbl (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "items") (pr/MvInt 1)
+                              (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                              (pr/MvList (vec (col 1 "id" 0) (col 2 "title" 3) (col 3 "rank" 0))))))
+         (body (pr/MvList (vec (pr/MvList (vec tbl))
+                               (pr/MvInt 1) (pr/MvInt 0) (pr/MvInt 0)
+                               (pr/MvInt 8388608) (pr/MvInt 0) (pr/MvInt 1)
+                               (pr/MvBytes "12345678") (pr/MvInt 1)))))
+    (match (pr/admq-encode (pr/OP-CREATE) body)
+      ((res/Ok bs) bs)
+      ((res/Err _) ""))))
+
+;; Live -Xcheck:jni JVM smoke/regression test driver source.
+(def- java-smoke-src () -> str
+  (cat
+    "package com.alien.dbmobile;\n"
+    "import java.io.File; import java.nio.file.Files; import java.nio.file.Paths;\n"
+    "public final class JniLeafSmoke {\n"
+    "  static void chk(boolean ok, int code) { if (!ok) throw new AssertionError(\"JNI_FAIL_\" + code); }\n"
+    "  public static void main(String[] args) throws Exception {\n"
+    "    String base = args[0]; String root = base + \"/root\"; new File(root).mkdirs();\n"
+    "    byte[] createReq = Files.readAllBytes(Paths.get(args[1]));\n"
+    "    int[] st = new int[1]; int[] fl = new int[3]; long[] lr = new long[3]; long[] pr = new long[2];\n"
+    "    /* UTF-8 (NUL, surrogates, valid multibyte) + bridge ident checks */\n"
+    "    chk(AlienDBNative.nativeValidateBridgeStoreId(\"notes_v1\") == 0, 1);\n"
+    "    chk(AlienDBNative.nativeValidateBridgeStoreId(\"notes.v1\") == -1, 2);\n"
+    "    chk(AlienDBNative.nativeValidateBridgeStoreId(\"a\\u0000b\") == -1, 3);\n"
+    "    chk(AlienDBNative.nativeValidateBridgeStoreId(\"\\uD800\") == -1, 4);\n"
+    "    chk(AlienDBNative.nativeValidateBridgeStoreId(\"\") == -1, 5);\n"
+    "    StringBuilder sb = new StringBuilder(); for (int i = 0; i < 65; i++) sb.append('a');\n"
+    "    chk(AlienDBNative.nativeValidateBridgeStoreId(sb.toString()) == -1, 6);\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"items.list:v1\", 7L) == 0, 7);\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"a..b\", 7L) == -1, 8);\n"
+    "    chk(AlienDBNative.nativeEmitLiveHint(\"notes_v1\", \"items\", -1L) == -1, 9);\n"
+    "    /* Random bytes bounds */\n"
+    "    chk(AlienDBNative.nativeRandomBytes(0) == null && AlienDBNative.nativeRandomBytes(4097) == null, 10);\n"
+    "    byte[] rnd = AlienDBNative.nativeRandomBytes(32); chk(rnd != null && rnd.length == 32, 11);\n"
+    "    /* Shell lifecycle + validation */\n"
+    "    chk(AlienDBNative.nativeShellCreate(root, base, -1L, 4, st) == 0 && st[0] == -1, 12);\n"
+    "    chk(AlienDBNative.nativeShellCreate(root, base, 64L*1024*1024, 0, st) == 0 && st[0] == -1, 13);\n"
+    "    chk(AlienDBNative.nativeShellCreate(root + \"\\u0000x\", base, 64L*1024*1024, 4, st) == 0 && st[0] == -1, 14);\n"
+    "    long sh = AlienDBNative.nativeShellCreate(root, base, 64L*1024*1024, 4, st);\n"
+    "    chk(sh > 0 && st[0] == 0, 15);\n"
+    "    chk(AlienDBNative.nativeProfileLevel(sh) >= 1, 16);\n"
+    "    int[] cls = new int[1]; chk(AlienDBNative.nativeDetectDurabilityClass(sh, cls) == 0, 17);\n"
+    "    long[] fb = new long[1]; chk(AlienDBNative.nativeFreeSpaceBytes(sh, fb) == 0 && fb[0] >= 0, 18);\n"
+    "    chk(AlienDBNative.nativeSetMmapEnabled(sh, true) == 0 && AlienDBNative.nativeMmapEnabled(sh), 19);\n"
+    "    /* Open options & sealed key / U60 / req-len validation */\n"
+    "    byte[] k32 = new byte[32]; byte[] k31 = new byte[31]; byte[] req1 = new byte[]{1};\n"
+    "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"db1\", true, 3, 0, 0, null, fl) == 0 && fl[0] == -1, 20);\n"
+    "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"db1\", true, 0, 3, 0, null, fl) == 0 && fl[0] == -1, 21);\n"
+    "    chk(AlienDBNative.nativeOpenWithOpts2(sh, \"db1\", true, 0, 0, 3, null, fl) == 0 && fl[0] == -1, 22);\n"
+    "    chk(AlienDBNative.nativeDbCreate(sh, \"db1\", 1, 1024*1024, new byte[0], st) == null && st[0] == -1, 23);\n"
+    "    chk(AlienDBNative.nativeDbCreate(sh, \"caf\\u00e9\\uD800\", 1, 1024*1024, req1, st) == null && st[0] == -1, 24);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k31, k32, 1L, null, req1, st) == null && st[0] == -19, 25);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, -1L, null, req1, st) == null && st[0] == -1, 26);\n"
+    "    chk(AlienDBNative.nativeDbCreateSealed(sh, \"s1\", 1, 1024*1024, k32, k32, 1L << 60, null, req1, st) == null && st[0] == -1, 27);\n"
+    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k31, 0L, null, 0L, fl) == 0 && fl[0] == -19, 28);\n"
+    "    chk(AlienDBNative.nativeDbOpenSealed(sh, \"s1\", true, k32, k32, 0L, null, 1L << 60, fl) == 0 && fl[0] == -1, 29);\n"
+    "    /* Real DB create + open + owner-thread + shell locked + closeWithLoss + reopen v2 + destroy */\n"
+    "    byte[] cresp = AlienDBNative.nativeDbCreate(sh, \"live_db\", 0, 8L*1024*1024, createReq, st);\n"
+    "    chk(cresp != null && st[0] == 0, 30);\n"
+    "    long db = AlienDBNative.nativeDbOpen(sh, \"live_db\", true, fl);\n"
+    "    chk(db > 0 && fl[0] == 0 && fl[1] == 1, 31);\n"
+    "    chk(AlienDBNative.nativeShellDestroy(sh) == -5, 32);\n"
+    "    chk(AlienDBNative.nativeSetSegFormat(db, 0) == -1 && AlienDBNative.nativeSetSegFormat(db, 2) == 0, 33);\n"
+    "    chk(AlienDBNative.nativeMappedSegmentCount(db) >= 0 && AlienDBNative.nativePollDurabilityLoss(db, pr) == 0, 34);\n"
+    "    final int[] thRc = new int[3];\n"
+    "    Thread t = new Thread(() -> {\n"
+    "      thRc[0] = AlienDBNative.nativeProfileLevel(sh);\n"
+    "      thRc[1] = AlienDBNative.nativeDbClose(db);\n"
+    "      thRc[2] = AlienDBNative.nativePollDurabilityLoss(db, new long[2]);\n"
+    "      AlienDBNative.nativeRequestCheckpointCancel(db);\n"
+    "    });\n"
+    "    t.start(); t.join(); chk(thRc[0] >= 1 && thRc[1] == -1 && thRc[2] == -1, 35);\n"
+    "    chk(AlienDBNative.nativeDbCloseWithLoss(db, lr) == 0 && lr[0] == 0, 36);\n"
+    "    chk(AlienDBNative.nativeDbClose(db) == -1, 37);\n"
+    "    long db2 = AlienDBNative.nativeOpenWithOpts2(sh, \"live_db\", true, 1, 1, 2, null, fl);\n"
+    "    chk(db2 > 0 && db2 != db && fl[0] == 0 && AlienDBNative.nativeDbClose(db2) == 0, 38);\n"
+    "    chk(AlienDBNative.nativeDbDestroy(sh, \"live_db\") == 0, 39);\n"
+    "    chk(AlienDBNative.nativeShellDestroy(sh) == 0 && AlienDBNative.nativeShellDestroy(sh) == -1, 40);\n"
+    "    System.out.println(\"[OK] jni_leaf_s_test (live -Xcheck:jni JVM E2E against real libaliendb_mobile.so)\");\n"
+    "  }\n"
+    "}\n"))
+
+;; Minimal scratch jni.h used only for the -shared -fPIC visibility audit when no JDK is installed.
+(def- scratch-jni-header () -> str
+  (cat
+    "#ifndef SCRATCH_JNI_H\n#define SCRATCH_JNI_H\n#include <stdint.h>\n"
+    "typedef int8_t jbyte; typedef int32_t jint; typedef int64_t jlong; typedef int32_t jsize; typedef uint8_t jboolean;\n"
+    "typedef void *jobject; typedef void *jclass; typedef void *jstring;\n"
+    "typedef void *jbyteArray; typedef void *jintArray; typedef void *jlongArray;\n"
+    "#define JNIEXPORT __attribute__((visibility(\"default\")))\n#define JNICALL\n#define JNI_TRUE 1\n#define JNI_FALSE 0\n"
+    "struct JNINativeInterface_ {\n"
+    "  jboolean (*ExceptionCheck)(const struct JNINativeInterface_ **env);\n"
+    "  void (*DeleteLocalRef)(const struct JNINativeInterface_ **env, jobject ref);\n"
+    "  jsize (*GetStringLength)(const struct JNINativeInterface_ **env, jstring str);\n"
+    "  jsize (*GetStringUTFLength)(const struct JNINativeInterface_ **env, jstring str);\n"
+    "  void (*GetStringUTFRegion)(const struct JNINativeInterface_ **env, jstring str, jsize start, jsize len, char *buf);\n"
+    "  jsize (*GetArrayLength)(const struct JNINativeInterface_ **env, void *arr);\n"
+    "  void (*GetByteArrayRegion)(const struct JNINativeInterface_ **env, jbyteArray arr, jsize start, jsize len, jbyte *buf);\n"
+    "  jbyteArray (*NewByteArray)(const struct JNINativeInterface_ **env, jsize len);\n"
+    "  void (*SetByteArrayRegion)(const struct JNINativeInterface_ **env, jbyteArray arr, jsize start, jsize len, const jbyte *buf);\n"
+    "  void (*SetIntArrayRegion)(const struct JNINativeInterface_ **env, jintArray arr, jsize start, jsize len, const jint *buf);\n"
+    "  void (*SetLongArrayRegion)(const struct JNINativeInterface_ **env, jlongArray arr, jsize start, jsize len, const jlong *buf);\n"
+    "};\ntypedef const struct JNINativeInterface_ *JNIEnv;\n#endif\n"))
+
+;; Run the live -Xcheck:jni JVM E2E suite against a freshly linked libaliendb_mobile.so.
+(def- run-jvm-e2e ((wd str) (java str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((jdir (sh/path-join wd "java"))
+         (cdir (sh/path-join jdir "com/alien/dbmobile"))
+         (dbdir (sh/path-join wd "jvmdb"))
+         (creq (sh/path-join wd "create.admq"))
+         (_ (sh/mkdir-p cdir)) (_ (sh/mkdir-p dbdir))
+         (_ (write-file creq (build-create-admq)))
+         (fn1 (sh/path-join cdir "AlienDBNative.java"))
+         (fn2 (sh/path-join cdir "JniLeafSmoke.java"))
+         (_ (write-file fn1 (java-native-src)))
+         (_ (write-file fn2 (java-smoke-src)))
+         (jc (sh/exec-cmd (list javac "-d" jdir fn1 fn2) ""))
+         (jr (if (fx= (at jc 0) 0)
+               (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" wd) "-cp" jdir
+                                  "com.alien.dbmobile.JniLeafSmoke" dbdir creq) "")
+               (list 1 "" (at jc 2)))))
+    (if (not (fx= (at jr 0) 0))
+      (progn (print-err (cat "[FAIL] JVM -Xcheck:jni:\n" (at jr 1) (at jr 2))) -1)
+      (progn (print (s/trim (at jr 1))) 0))))
+
+;; Build real libaliendb_mobile.so without --version-script, audit 0 JUMP_SLOT & 0 dynsym, and run -Xcheck:jni JVM when JDK is present.
+(def- run-real-so-and-jvm ((root str) (wd str) (cc str) (htgt str) (jleaf-o str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((jdk (find-jdk))
+         (sinc (sh/path-join wd "scratch_jni"))
+         (_ (if (null jdk) (progn (sh/mkdir-p sinc) (write-file (sh/path-join sinc "jni.h") (scratch-jni-header))) 0))
+         (jni-inc (if (null jdk) (list (cat "-I" sinc)) (list (cat "-I" (at jdk 2)) (cat "-I" (at jdk 3)))))
+         (alien (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (core-dir (sh/path-join root "ext/db_mobile/core"))
+         (eng-o (sh/path-join wd "eng.o"))
+         (hc-o (sh/path-join wd "hc.o"))
+         (cl-o (sh/path-join wd "cleaf.o"))
+         (sl-o (sh/path-join wd "sleaf.o"))
+         (sp-o (sh/path-join wd "sp.o"))
+         (co-o (sh/path-join wd "core.o"))
+         (jn-o (sh/path-join wd "jni.o"))
+         (so (sh/path-join wd "libaliendb_mobile.so"))
+         (cf (append (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                           "-fvisibility=hidden" (cat "-I" core-dir)) jni-inc))
+         (r1 (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                                "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
+                                "--out-obj" eng-o) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                                  "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
+                                  "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
+                                  "--out-obj" hc-o) "") r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list alien "--alien-s" "--target" htgt "-O2"
+                                  "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
+                                  "--out-obj" cl-o) "") r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (sh/exec-cmd (list alien "--alien-s" "--target" htgt "-O2"
+                                  "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
+                                  "--out-obj" sl-o) "") r3))
+         (r5 (if (fx= (at r4 0) 0)
+               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-o)) "") r4))
+         (r6 (if (fx= (at r5 0) 0)
+               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c") "-o" co-o)) "") r5))
+         (r7 (if (fx= (at r6 0) 0)
+               (sh/exec-cmd (append cf (list "-c" (sh/path-join root "ext/db_mobile/android/adm_jni.c") "-o" jn-o)) "") r6))
+         ;; Link WITHOUT --version-script to prove __attribute__((visibility("hidden"))) + .hidden asm hide all adm_jni_s_*!
+         (r8 (if (fx= (at r7 0) 0)
+               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o jleaf-o sp-o co-o jn-o "-lm" "-pthread") "")
+               r7)))
+    (if (not (fx= (at r8 0) 0))
+      (progn (print-err (cat "[FAIL] real libaliendb_mobile.so build:\n" (at r8 1) (at r8 2))) -1)
+      (let* ((re (find-tool "readelf"))
+             (vrc (if (null re)
+                    (progn (print "[SKIP] jni_leaf_s_test (.so visibility): readelf not found") 1)
+                    (let ((vr (verify-so-visibility re so "libaliendb_mobile.so")))
+                      (if (fx= vr 0) (print "[OK] jni_leaf_s_test (real -shared -fPIC .so: 0 JUMP_SLOT & 0 exported adm_jni_s_*)") 0)
+                      vr))))
+        (cond
+          ((fx< vrc 0) -1)
+          ((null jdk)
+           (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): javac/java/jni.h not found") (fx+ vrc 1)))
+          (t (let ((jrc (run-jvm-e2e wd (at jdk 0) (at jdk 1))))
+               (if (fx< jrc 0) -1 (fx+ vrc jrc)))))))))
+
+;; Unit test C source part 1: header parity, generation wrap, handle pack/unpack, UTF-8 & bridge ident.
+(def- unit-c-part1 ((emit-hdr str)) -> str
+  (cat
+    "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"adm_types.h\"\n#include \"adm_jni_leaf_s.h\"\n#include \"" emit-hdr "\"\n\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+    "static int test_handles_utf8_bridge(void) {\n"
+    "  int64_t g = 0x7FFFFFFE;\n"
+    "  CHK(adm_jni_s_next_gen(NULL) == 0, 1);\n"
+    "  CHK(adm_jni_s_next_gen(&g) == 0x7FFFFFFE && g == 0x7FFFFFFF, 2);\n"
+    "  CHK(adm_jni_s_next_gen(&g) == 0x7FFFFFFF && g == 1, 3);\n"
+    "  g = 0; CHK(adm_jni_s_next_gen(&g) == 1 && g == 2, 4);\n"
+    "  g = (int64_t)0x80000000ULL; CHK(adm_jni_s_next_gen(&g) == 1 && g == 2, 5);\n"
+    "  uint32_t out[2] = {0, 0};\n"
+    "  CHK(adm_jni_s_pack_handle(-1, 1) == 0 && adm_jni_s_pack_handle(0xFFFFFFFFLL, 1) == 0, 6);\n"
+    "  int64_t h = adm_jni_s_pack_handle(15, 0x80000000LL);\n"
+    "  CHK(h == ((1LL << 32) | 16LL), 7);\n"
+    "  CHK(adm_jni_s_unpack_handle(h, 16, out) == 1 && out[0] == 15 && out[1] == 1, 8);\n"
+    "  CHK(adm_jni_s_unpack_handle(h, 15, out) == 0 && adm_jni_s_unpack_handle(0, 16, out) == 0, 9);\n"
+    "  CHK(adm_jni_s_unpack_handle(-1, 16, out) == 0 && adm_jni_s_unpack_handle(h, 16, NULL) == 0, 10);\n"
+    "  CHK(adm_jni_s_unpack_handle((1LL << 32), 16, out) == 0 && adm_jni_s_unpack_handle(1, 16, out) == 0, 11);\n"
+    "  /* Strict UTF-8 (valid, NUL, overlong, surrogates, > U+10FFFF, truncated) */\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"\", 0) == 1, 12);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"hello\", 5) == 1, 13);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul((const uint8_t *)\"a\\0b\", 3) == 0, 14);\n"
+    "  const uint8_t ov2[2] = {0xC0, 0x80}, v2[2] = {0xC2, 0x80}, v3[3] = {0xE0, 0xA0, 0x80};\n"
+    "  const uint8_t ov3[3] = {0xE0, 0x9F, 0xBF}, sur1[3] = {0xED, 0xA0, 0x80}, sur2[3] = {0xED, 0xBF, 0xBF};\n"
+    "  const uint8_t v4[4] = {0xF4, 0x8F, 0xBF, 0xBF}, hi4[4] = {0xF4, 0x90, 0x80, 0x80}, ov4[4] = {0xF0, 0x8F, 0xBF, 0xBF};\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul(ov2, 2) == 0 && adm_jni_s_valid_utf8_no_nul(v2, 2) == 1 && adm_jni_s_valid_utf8_no_nul(v2, 1) == 0, 15);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul(v3, 3) == 1 && adm_jni_s_valid_utf8_no_nul(ov3, 3) == 0 && adm_jni_s_valid_utf8_no_nul(v3, 2) == 0, 16);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul(sur1, 3) == 0 && adm_jni_s_valid_utf8_no_nul(sur2, 3) == 0, 17);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul(v4, 4) == 1 && adm_jni_s_valid_utf8_no_nul(hi4, 4) == 0 && adm_jni_s_valid_utf8_no_nul(ov4, 4) == 0, 18);\n"
+    "  CHK(adm_jni_s_valid_utf8_no_nul(v4, 3) == 0 && adm_jni_s_valid_utf8_no_nul(v4, -1) == 0, 19);\n"
+    "  /* Bridge ident */\n"
+    "  uint8_t id64[65]; memset(id64, 'x', 65);\n"
+    "  CHK(adm_jni_s_valid_bridge_ident(id64, 64, 0) == 1 && adm_jni_s_valid_bridge_ident(id64, 65, 0) == 0, 20);\n"
+    "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"\", 0, 0) == 0, 21);\n"
+    "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"a.b:c\", 5, 0) == 0 && adm_jni_s_valid_bridge_ident((const uint8_t *)\"a.b:c\", 5, 1) == 1, 22);\n"
+    "  CHK(adm_jni_s_valid_bridge_ident((const uint8_t *)\"a..b\", 4, 1) == 0 && adm_jni_s_valid_bridge_ident((const uint8_t *)\"a b\", 3, 1) == 0, 23);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 2: unsigned u64 durability loss, shell/DB slot state machines, arg validators.
+(def- unit-c-part2 () -> str
+  (cat
+    "static int test_dur_slots_and_args(void) {\n"
+    "  /* Unsigned u64 durability loss accumulator (values > INT64_MAX) */\n"
+    "  uint8_t st[24]; memset(st, 0, sizeof(st)); int64_t rng[2] = {0, 0};\n"
+    "  CHK(adm_jni_s_dur_loss_op(st, 23, 0, 1, 2, NULL) == -1 && adm_jni_s_dur_loss_op(st, 24, 1, 0, 0, rng) == 0, 30);\n"
+    "  uint64_t u_mid = (uint64_t)INT64_MAX, u_hi1 = (uint64_t)INT64_MAX + 1ULL, u_hi2 = u_hi1 + 5ULL, u_max = UINT64_MAX;\n"
+    "  CHK(adm_jni_s_dur_loss_op(st, 24, 0, (int64_t)u_mid, (int64_t)u_hi1, NULL) == 1, 31);\n"
+    "  CHK(adm_jni_s_dur_loss_op(st, 24, 0, (int64_t)u_hi2, (int64_t)u_max, NULL) == 1, 32);\n"
+    "  CHK(adm_jni_s_dur_loss_op(st, 24, 1, 0, 0, rng) == 1 && (uint64_t)rng[0] == u_mid && (uint64_t)rng[1] == u_max, 33);\n"
+    "  CHK(adm_jni_s_dur_loss_op(st, 24, 1, 0, 0, rng) == 0 && adm_jni_s_dur_loss_op(st, 24, 1, 0, 0, NULL) == -1, 34);\n"
+    "  /* Shell table: 16 slots, gen wrap, refcount overflow guard, locked destroy */\n"
+    "  uint8_t shells[16 * 24]; memset(shells, 0, sizeof(shells)); int64_t gen = 0x7FFFFFFE, io[5] = {0};\n"
+    "  int64_t shs[16]; for (int i = 0; i < 16; i++) { shs[i] = adm_jni_s_shell_op(shells, sizeof(shells), 0, 0x1000 + i, 0, &gen); CHK(shs[i] > 0, 35); }\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 0, 0x2000, 0, &gen) == 0, 36);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 1, shs[0], 0, io) == 0x1000 && io[0] == 0, 37);\n"
+    "  int64_t sp = 0; CHK(adm_jni_s_shell_op(shells, sizeof(shells), 3, shs[0], 0, &sp) == ADM_ERR_LOCKED, 38);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 5, io[0], io[1], NULL) == 1, 39);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 3, shs[0], 0, &sp) == ADM_ERR_LOCKED, 40);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 4, io[0], io[1], NULL) == 1, 41);\n"
+    "  uint32_t umax32 = UINT32_MAX; memcpy(shells + 12, &umax32, 4);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 1, shs[0], 0, io) == 0, 42);\n"
+    "  uint32_t z32 = 0; memcpy(shells + 12, &z32, 4);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 3, shs[0], 0, &sp) == ADM_OK && sp == 0x1000, 43);\n"
+    "  CHK(adm_jni_s_shell_op(shells, sizeof(shells), 3, shs[0], 0, &sp) == ADM_ERR_BAD_ARG, 44);\n"
+    "  /* DB table: 64 slots, owner_tid, busy, poll-while-busy, ckpt-cancel any-thread, close */\n"
+    "  uint8_t dbs[64 * 48]; memset(dbs, 0, sizeof(dbs)); int64_t dh[64];\n"
+    "  for (int i = 0; i < 64; i++) {\n"
+    "    int64_t pio[3] = { gen, 0x3000 + i, 0x4000 + i };\n"
+    "    dh[i] = adm_jni_s_db_op(dbs, sizeof(dbs), 4, 11, (1LL << 32) | 0LL, pio); CHK(dh[i] > 0, 45); gen = pio[0];\n"
+    "  }\n"
+    "  int64_t pio_full[3] = { gen, 0x9999, 0x8888 };\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 4, 11, (1LL << 32) | 0LL, pio_full) == 0, 46);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 0, dh[0], 99, io) == ADM_ERR_BAD_ARG, 47);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 0, dh[0], 11, io) == ADM_OK && io[0] == 0 && io[1] == 0x3000 && io[3] == 0x4000, 48);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 2, 0, 0x5555, NULL) == ADM_OK, 49);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 0, dh[0], 11, io) == ADM_ERR_LOCKED && adm_jni_s_db_op(dbs, sizeof(dbs), 3, dh[0], 11, io) == ADM_ERR_LOCKED, 50);\n"
+    "  int64_t dp = 0; CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 5, dh[0], 11, &dp) == ADM_OK && dp == 0x4000, 51);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 5, dh[0], 99, &dp) == ADM_ERR_BAD_ARG, 52);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 6, dh[0], 0, NULL) == 0x3000, 53);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 1, 0, 0, NULL) == ADM_OK, 54);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 3, dh[0], 11, io) == ADM_OK && io[0] == 0x3000 && io[2] == 0x5555 && io[4] == 1, 55);\n"
+    "  CHK(adm_jni_s_db_op(dbs, sizeof(dbs), 6, dh[0], 0, NULL) == 0 && adm_jni_s_db_op(dbs, sizeof(dbs), 0, dh[0], 11, io) == ADM_ERR_BAD_ARG, 56);\n"
+    "  /* Pure arg validators & clamps (modes 0..11 + invalid) */\n"
+    "  CHK(adm_jni_s_check_args(0, 0, 0, 10, 0) == 0 && adm_jni_s_check_args(0, 0, 1, 10, 0) == -1 && adm_jni_s_check_args(0, 11, 1, 10, 1) == -1, 57);\n"
+    "  CHK(adm_jni_s_check_args(1, 32, 0, 1, 0) == 1 && adm_jni_s_check_args(1, 31, 0, 1, 0) == ADM_ERR_WRONG_KEY && adm_jni_s_check_args(1, 0, 1, 0, 0) == 0, 58);\n"
+    "  CHK(adm_jni_s_check_args(2, (int64_t)ADM_U60_MAX, 0, 0, 0) == 0 && adm_jni_s_check_args(2, (int64_t)ADM_U60_MAX + 1, 0, 0, 0) == -1, 59);\n"
+    "  CHK(adm_jni_s_check_args(3, 2, 2, 2, 1) == 0 && adm_jni_s_check_args(3, 2, 3, 0, 1) == -1 && adm_jni_s_check_args(3, 2, 3, 0, 0) == 0, 60);\n"
+    "  CHK(adm_jni_s_check_args(4, 4194304, 1, -11, -2) == 0 && adm_jni_s_check_args(4, 4194305, 1, -11, -2) == -2 && adm_jni_s_check_args(4, 1, 0, -11, -2) == -11, 61);\n"
+    "  CHK(adm_jni_s_check_args(5, 0, 1, 0, 0) == 0 && adm_jni_s_check_args(5, -1, 1, 0, 0) == -1 && adm_jni_s_check_args(5, 0, 0, 0, 0) == -1, 62);\n"
+    "  CHK(adm_jni_s_check_args(6, 1, 0, 0, 0) == 0 && adm_jni_s_check_args(6, 2, 0, 0, 0) == -1 && adm_jni_s_check_args(6, 0, -1, 0, 0) == -1, 63);\n"
+    "  CHK(adm_jni_s_check_args(7, (int64_t)UINT64_MAX, 0, 0, 0) == INT64_MAX && adm_jni_s_check_args(7, 42, 0, 0, 0) == 42, 64);\n"
+    "  CHK(adm_jni_s_check_args(8, (int64_t)UINT32_MAX, 0, 0, 0) == INT32_MAX && adm_jni_s_check_args(8, 7, 0, 0, 0) == 7, 65);\n"
+    "  CHK(adm_jni_s_check_args(9, 1, 1, 2, 0) == 0 && adm_jni_s_check_args(9, 1, 2, 2, 0) == -1 && adm_jni_s_check_args(9, 0, 0, 1, 0) == -1, 66);\n"
+    "  CHK(adm_jni_s_check_args(10, 1, 0, 0, 0) == 0 && adm_jni_s_check_args(10, 2, 0, 0, 0) == 0 && adm_jni_s_check_args(10, 3, 0, 0, 0) == -1, 67);\n"
+    "  CHK(adm_jni_s_check_args(11, 4096, 4096, 0, 0) == 0 && adm_jni_s_check_args(11, 0, 4096, 0, 0) == -1, 68);\n"
+    "  CHK(adm_jni_s_check_args(11, 4097, 4096, 0, 0) == -1 && adm_jni_s_check_args(11, 1, 0, 0, 0) == -1 && adm_jni_s_check_args(11, 64, 64, 0, 0) == 0, 69);\n"
+    "  CHK(adm_jni_s_check_args(99, 0, 0, 0, 0) == -1, 70);\n"
+    "  return 0;\n}\n\n"
+    "int main(void) {\n"
+    "  int r = test_handles_utf8_bridge(); if (r) return r;\n"
+    "  r = test_dur_slots_and_args(); if (r) return r;\n"
+    "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + unsigned u64 + slots + header parity)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; Run C99/C11 header parity, real .so + JVM -Xcheck:jni, and O2 + ASan/UBSan + Valgrind unit runs.
+(def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)))
+    (if (equal htgt "")
+      (progn (print "[SKIP] jni_leaf_s_test (host C11 checks): unsupported host target") 1)
+      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+        (let* ((inc-core (sh/path-join root "ext/db_mobile/core"))
+               (inc-and (sh/path-join root "ext/db_mobile/android"))
+               (obj (sh/path-join wd (cat "adm_jni_leaf_s_" htgt ".o")))
+               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
+               (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj) -1))
+               (src (sh/path-join wd "adm_jni_leaf_unit.c"))
+               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2))))
+               (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
+               (c-o2 (if (fx>= r-jvm 0)
+                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                          (cat "-I" inc-core) (cat "-I" inc-and) src obj "-o" b-o2) "")
+                       (list 1 "" "")))
+               (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
+               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (r-san (if (fx= (at e-o2 0) 0)
+                        (if (probe-san cc wd san-fl)
+                          (let* ((b-s (sh/path-join wd "adm_jni_leaf_unit_asan"))
+                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                                                (cat "-I" inc-core) (cat "-I" inc-and))
+                                                          (append san-fl (list src obj "-o" b-s))) "")))
+                            (if (fx= (at cs 0) 0)
+                              (let ((es (sh/exec-cmd (list b-s) "")))
+                                (if (fx= (at es 0) 0)
+                                  (progn (print "[OK] jni_leaf_s_test (ASan + UBSan)") 0)
+                                  (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                              (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
+                          (progn (print "[SKIP] jni_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))
+                        -1))
+               (r-vg (if (fx>= r-san 0)
+                       (if-some (vg (find-tool "valgrind"))
+                         (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                           (if (fx= (at ev 0) 0)
+                             (progn (print "[OK] jni_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                             (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                         (progn (print "[SKIP] jni_leaf_s_test (Valgrind): valgrind not found") 1))
+                       -1)))
+          (cond
+            ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+            ((fx< r-jvm 0) -1)
+            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
+            ((or (fx< r-san 0) (fx< r-vg 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-jvm (fx+ r-san r-vg))))))
+        (progn (print "[SKIP] jni_leaf_s_test (host C11 checks): no C compiler found") 1)))))
+
+;; Entry point: verify 4 ELF64 targets, AArch64 disasm, C99/C11 header parity, real .so + JVM, ASan/UBSan, Valgrind.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root-up (sh/dirname script))) (find-root-up (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] jni_leaf_s_test: run from the Alien checkout") (print 1) 1)
+      (let* ((alien (sh/path-join root "build/alien"))
+             (ir-verify (sh/path-join root "build/alien-ir-verify"))
+             (src (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
+             (nm (find-tool "nm"))
+             (specs (list (vec "x86-64-linux" nil 62)
+                          (vec "aarch64-linux" nil 183)
+                          (vec "aarch64-linux-android" (list "--android-api" "28") 183)
+                          (vec "x86-64-linux-android" (list "--android-api" "28") 62))))
+        (cond
+          ((not (sh/exec-p alien))
+           (progn (print-err (cat "[FAIL] jni_leaf_s_test: " alien " not found (run make build/alien first)")) (print 1) 1))
+          ((not (sh/exec-p ir-verify))
+           (progn (print-err (cat "[FAIL] jni_leaf_s_test: " ir-verify " not found (run make build/alien-ir-verify first)")) (print 1) 1))
+          (t
+           (if (null nm) (print "[SKIP] jni_leaf_s_test (ELF 0 UND): nm not found"))
+           (sh/with-temp-dir "adm-jni-leaf-s"
+             (lambda ((tmp str)) -> i64
+               (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+                      (hdr (sh/path-join wd "adm_jni_leaf_s_emit.h"))
+                      (s1 (run-target-specs alien src wd hdr nm specs t 0))
+                      (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
+                      (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+                 (cond
+                   ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) (progn (print 1) 1))
+                   ((fx= (fx+ s1 (fx+ s2 s3)) 0)
+                    (progn
+                      (print "[PASS] jni_leaf_s_test (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, -Xcheck:jni JVM, ASan/UBSan + Valgrind)")
+                      (print 0) 0))
+                   (t (progn
+                        (print "[PASS-WITH-SKIPS] jni_leaf_s_test (4 ELF64 targets verified; see [SKIP] lines above)")
+                        (print 0) 0))))))))))))

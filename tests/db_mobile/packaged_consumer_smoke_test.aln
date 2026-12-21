@@ -176,7 +176,7 @@
                      "Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint"
                      "close_db_impl(NULL, handle, NULL)"
-                     "0x7FFFFFFFu" "is_valid_utf8_no_nul")
+                     "ADM_JNI_DUR_RECORD" "is_valid_utf8_no_nul" "adm_jni_leaf_s.h")
                (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars")))
          (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
@@ -204,7 +204,7 @@
          (f3 (audit-file root "ext/db_mobile/android/build_android_so.aln"
                (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384" "-Wl,--version-script="
                      "libaliendb_mobile.so" "[SKIP]" "host_codec_native.aln"
-                     "adm_core_leaf_s.aln" "adm_store_leaf_s.aln")
+                     "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_jni_leaf_s.aln")
                (list "adm_crc32c_simd.c")))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
@@ -722,24 +722,40 @@
                            (print "[SKIP] packaged_consumer_smoke real adm_core.h: waiting on Wave 2B merge (contract-mock checked)")
                            (sh/write-atomic (sh/path-join inc "adm_core.h") (scratch-adm-core-header) nil)
                            inc)))
-             (jni-c (sh/path-join root "ext/db_mobile/android/adm_jni.c"))
-             (jni-o (sh/path-join wd "adm_jni.o"))
-             (drv-c (sh/path-join wd "jni_driver.c"))
-             (drv-bin (sh/path-join wd "jni_driver"))
-             (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                    (cat "-I" inc) (cat "-I" core-inc) "-c" jni-c "-o" jni-o) "")))
-        (if (not (fx= (at c1 0) 0))
-          (progn (print-err (cat "[FAIL] adm_jni.c C11 compile: " (at c1 2))) 1)
-          (progn
-            (sh/write-atomic drv-c (cat (jni-driver-stubs) (jni-driver-main)) nil)
-            (let ((c2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                         (cat "-I" inc) (cat "-I" core-inc) drv-c jni-o "-pthread" "-o" drv-bin) "")))
-              (if (not (fx= (at c2 0) 0))
-                (progn (print-err (cat "[FAIL] adm_jni driver link: " (at c2 2))) 1)
-                (let ((rr (sh/exec-cmd (list drv-bin) "")))
-                  (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_jni"))
-                    (progn (print (s/rstrip-nl (at rr 1))) 0)
-                    (progn (print-err (cat "[FAIL] adm_jni driver run rc=" (str (at rr 0)) " " (at rr 2))) 1)))))))))))
+             (os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+             (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+             (htgt (cond
+                     ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64")))
+                      "aarch64-apple-darwin")
+                     ((and (equal os-name "Linux") (or (equal arch "aarch64") (equal arch "arm64")))
+                      "aarch64-linux")
+                     ((and (equal os-name "Linux") (equal arch "x86_64")) "x86-64-linux")
+                     (t ""))))
+        (if (equal htgt "")
+          (progn (print (cat "[SKIP] packaged_consumer_smoke adm_jni: unsupported host target " os-name "/" arch)) 0)
+          (let* ((jleaf-o (sh/path-join wd "adm_jni_leaf_s.o"))
+                 (c0 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--target" htgt "-O2" "--verify-ir"
+                                        "--file" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln") "--out-obj" jleaf-o) "")))
+            (if (not (fx= (at c0 0) 0))
+              (progn (print-err (cat "[FAIL] adm_jni_leaf_s.aln compile: " (cat (at c0 1) (at c0 2)))) 1)
+              (let* ((jni-c (sh/path-join root "ext/db_mobile/android/adm_jni.c"))
+                     (jni-o (sh/path-join wd "adm_jni.o"))
+                     (drv-c (sh/path-join wd "jni_driver.c"))
+                     (drv-bin (sh/path-join wd "jni_driver"))
+                     (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                            (cat "-I" inc) (cat "-I" core-inc) "-c" jni-c "-o" jni-o) "")))
+                (if (not (fx= (at c1 0) 0))
+                  (progn (print-err (cat "[FAIL] adm_jni.c C11 compile: " (at c1 2))) 1)
+                  (progn
+                    (sh/write-atomic drv-c (cat (jni-driver-stubs) (jni-driver-main)) nil)
+                    (let ((c2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                                 (cat "-I" inc) (cat "-I" core-inc) drv-c jni-o jleaf-o "-pthread" "-o" drv-bin) "")))
+                      (if (not (fx= (at c2 0) 0))
+                        (progn (print-err (cat "[FAIL] adm_jni driver link: " (at c2 2))) 1)
+                        (let ((rr (sh/exec-cmd (list drv-bin) "")))
+                          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_jni"))
+                            (progn (print (s/rstrip-nl (at rr 1))) 0)
+                            (progn (print-err (cat "[FAIL] adm_jni driver run rc=" (str (at rr 0)) " " (at rr 2))) 1)))))))))))))))
 
 ;; Verify object magic bytes (ELF64 or Mach-O 64-bit LE) of a compiled object file.
 (def- check-obj-magic ((path str) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !fs-ro
