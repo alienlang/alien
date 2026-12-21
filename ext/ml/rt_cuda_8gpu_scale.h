@@ -55,41 +55,23 @@ static void rt_scale8_shutdown(RtState *st) {
 }
 
 static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (!st || !st->is_cuda || !st->cu.loaded) {
-        strcpy(errcode, "ERR_NO_CUDA");
-        snprintf(errbuf, errsz, "8-GPU scale verbs require a CUDA session");
-        return false;
-    }
+    if (!st || !st->is_cuda || !st->cu.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "8-GPU scale verbs require a CUDA session");
     RtScale8Mod *s8 = (RtScale8Mod *)st->scale8_state;
     if (s8 && s8->mod && s8->ctx == st->cu.ctx) return true;
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "run SCALE8_PREPARE before CUDA Graph capture");
-        return false;
-    }
+    if (st->cu.is_capturing) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "run SCALE8_PREPARE before CUDA Graph capture");
     if (!s8) {
         s8 = (RtScale8Mod *)calloc(1, sizeof(*s8));
-        if (!s8) {
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "scale8 state allocation failed");
-            return false;
-        }
+        if (!s8) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "scale8 state allocation failed");
         st->scale8_state = s8;
     }
     if (s8->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(s8->mod);
     memset(s8, 0, sizeof(*s8));
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    strcpy(errcode, "ERR_NO_CUDA");
-    snprintf(errbuf, errsz, "scale8: built without generated PTX overlay");
-    return false;
+    return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "scale8: built without generated PTX overlay");
 #else
     CUmodule m = NULL;
     CUresult r = st->cu.cuModuleLoadDataEx(&m, RT_CUDA_8GPU_SCALE_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS || !m) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "cuModuleLoadDataEx(scale8) failed: %d", (int)r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS || !m) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleLoadDataEx(scale8) failed: %d", (int)r);
     const char *names[8] = {
         "scale8_ring_merge_f32", "scale8_ring_merge_bf16", "scale8_ring_lse_to_norm",
         "scale8_add_f32", "scale8_add_bf16", "scale8_slice_seq",
@@ -99,9 +81,7 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
     for (int i = 0; i < 8; ++i) {
         if (st->cu.cuModuleGetFunction(&fns[i], m, names[i]) != CUDA_SUCCESS || !fns[i]) {
             if (st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(m);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed", names[i]);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleGetFunction(%s) failed", names[i]);
         }
     }
     s8->mod = m;
@@ -138,32 +118,17 @@ static bool rt_scale8_overlap(const RtSlot *a, const RtSlot *b) {
 
 static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, int64_t n,
                                   char *errcode, char *errbuf, size_t errsz) {
-    if (n < 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: negative count");
-        return false;
-    }
+    if (n < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SCALE8_ADD_INPLACE: negative count");
     RtSlot *dst = rt_lookup_handle(st, dst_h);
     RtSlot *src = rt_lookup_handle(st, src_h);
-    if (!dst || !src) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: stale handle");
-        return false;
-    }
+    if (!dst || !src) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "SCALE8_ADD_INPLACE: stale handle");
     size_t es = rt_dtype_size(dst->dtype);
     if (!dst->is_cuda || !src->is_cuda || dst->dtype != src->dtype ||
         (dst->dtype != DT_F32 && dst->dtype != DT_BF16) || dst->numel < n || src->numel < n ||
         (es > 1u && ((((uint64_t)dst->dev_ptr & (uint64_t)(es - 1u)) != 0ULL) ||
-                     (((uint64_t)src->dev_ptr & (uint64_t)(es - 1u)) != 0ULL)))) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: incompatible slots, alignment or dtype");
-        return false;
-    }
-    if (rt_scale8_overlap(dst, src)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: dst and src must not alias");
-        return false;
-    }
+                     (((uint64_t)src->dev_ptr & (uint64_t)(es - 1u)) != 0ULL))))
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SCALE8_ADD_INPLACE: incompatible slots, alignment or dtype");
+    if (rt_scale8_overlap(dst, src)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SCALE8_ADD_INPLACE: dst and src must not alias");
     if (n == 0) return true;
     if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return false;
     uint64_t un = (uint64_t)n;
@@ -179,9 +144,7 @@ static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, i
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE launch failed: %d", (int)r);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "SCALE8_ADD_INPLACE launch failed: %d", (int)r);
     }
     st->cuda_launches++;
     return true;
@@ -195,38 +158,19 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
                                         int wait_eid, int done_eid, int n_pairs,
                                         const uint64_t *send_hs, const uint64_t *recv_hs,
                                         char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC is not allowed during CUDA Graph capture");
-        return false;
-    }
-    if (n_pairs < 1 || n_pairs > RT_SCALE8_RING_MAX_PAIRS) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC supports 1..%d pairs", RT_SCALE8_RING_MAX_PAIRS);
-        return false;
-    }
+    if (st->cu.is_capturing) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC is not allowed during CUDA Graph capture");
+    if (n_pairs < 1 || n_pairs > RT_SCALE8_RING_MAX_PAIRS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC supports 1..%d pairs", RT_SCALE8_RING_MAX_PAIRS);
     RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
     if (!ss) return false;
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC requires an active nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC requires an active nccl process group");
     rt_nccl_p2p_resolve(st);
     if (!g_nccl_p2p.ncclGroupStart || !g_nccl_p2p.ncclGroupEnd ||
-        !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "NCCL P2P symbols unavailable for NCCL_RING_EXCHANGE_ASYNC");
-        return false;
-    }
+        !g_nccl_p2p.ncclSend || !g_nccl_p2p.ncclRecv)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "NCCL P2P symbols unavailable for NCCL_RING_EXCHANGE_ASYNC");
     int W = pg->world_size;
-    if (send_peer < 0 || send_peer >= W || recv_peer < 0 || recv_peer >= W) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC peer out of range");
-        return false;
-    }
+    if (send_peer < 0 || send_peer >= W || recv_peer < 0 || recv_peer >= W) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC peer out of range");
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
         !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
         return false;
@@ -238,34 +182,15 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
     for (int i = 0; i < n_pairs; ++i) {
         s_slots[i] = rt_lookup_handle(st, send_hs[i]);
         r_slots[i] = rt_lookup_handle(st, recv_hs[i]);
-        if (!s_slots[i] || !r_slots[i]) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale handle in NCCL_RING_EXCHANGE_ASYNC");
-            return false;
-        }
+        if (!s_slots[i] || !r_slots[i]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle in NCCL_RING_EXCHANGE_ASYNC");
         if (!s_slots[i]->is_cuda || !r_slots[i]->is_cuda || s_slots[i] == r_slots[i] ||
-            s_slots[i]->dtype != r_slots[i]->dtype || s_slots[i]->numel != r_slots[i]->numel) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC requires distinct matching CUDA slots");
-            return false;
-        }
-        if (!rt_dtype_to_nccl(s_slots[i]->dtype, &ndts[i])) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "unsupported NCCL dtype in NCCL_RING_EXCHANGE_ASYNC");
-            return false;
-        }
+            s_slots[i]->dtype != r_slots[i]->dtype || s_slots[i]->numel != r_slots[i]->numel)
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC requires distinct matching CUDA slots");
+        if (!rt_dtype_to_nccl(s_slots[i]->dtype, &ndts[i])) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype in NCCL_RING_EXCHANGE_ASYNC");
         for (int j = 0; j < i; ++j) {
-            if (r_slots[i] == r_slots[j] || s_slots[i] == r_slots[j] || r_slots[i] == s_slots[j]) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC requires non-aliasing recv buffers across pairs");
-                return false;
-            }
+            if (r_slots[i] == r_slots[j] || s_slots[i] == r_slots[j] || r_slots[i] == s_slots[j]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC requires non-aliasing recv buffers across pairs");
         }
-        if (__builtin_add_overflow(total_numel, s_slots[i]->numel, &total_numel)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC total numel overflow");
-            return false;
-        }
+        if (__builtin_add_overflow(total_numel, s_slots[i]->numel, &total_numel)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "NCCL_RING_EXCHANGE_ASYNC total numel overflow");
     }
     if (!rt_fx_audit_prepare(st, pg, errcode, errbuf, errsz)) return false;
     if (!rt_streams_ensure_lane(st, ss, pg_id, errcode, errbuf, errsz)) return false;
@@ -284,11 +209,7 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
                 CUresult cr = st->cu.cuMemcpyDtoDAsync_v2
                     ? st->cu.cuMemcpyDtoDAsync_v2(r_slots[i]->dev_ptr, s_slots[i]->dev_ptr, s_slots[i]->nbytes, cstream)
                     : (CUresult)1;
-                if (cr != CUDA_SUCCESS) {
-                    strcpy(errcode, "ERR_CUDA");
-                    snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC self-copy failed: %d", (int)cr);
-                    return false;
-                }
+                if (cr != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "NCCL_RING_EXCHANGE_ASYNC self-copy failed: %d", (int)cr);
             }
         }
     } else if (total_numel > 0) {
@@ -305,9 +226,7 @@ static bool rt_nccl_ring_exchange_async(RtState *st, int pg_id, int send_peer, i
         }
         if (!ok) {
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "NCCL_RING_EXCHANGE_ASYNC grouped send/recv failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "NCCL_RING_EXCHANGE_ASYNC grouped send/recv failed");
         }
     }
     rt_streams_note_group_op(st, ss, pg_id);
@@ -565,11 +484,7 @@ static void rt_scale8_temp_event_free(RtState *st, RtCudaStreamsState *ss, int e
 
 static bool rt_scale8_ev_record_compute(RtState *st, RtCudaStreamsState *ss, int eid,
                                         char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.cuEventRecord(ss->events[eid], st->cu.stream) != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "scale8 cuEventRecord failed");
-        return false;
-    }
+    if (st->cu.cuEventRecord(ss->events[eid], st->cu.stream) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "scale8 cuEventRecord failed");
     ss->event_recorded[eid] = true;
     ss->event_captured[eid] = false;
     uint64_t *sdep = rt_streams_dep_of_stream(ss, st->cu.stream);

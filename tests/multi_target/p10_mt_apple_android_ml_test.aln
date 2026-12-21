@@ -217,26 +217,38 @@
          (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
                    ((fx> (len (p10-tool "alien-run")) 0) (p10-tool "alien-run"))
                    (t "alien-run")))
+         (al (cond ((sh/file-p "build/alien") "build/alien")
+                   ((fx> (len (p10-tool "alien")) 0) (p10-tool "alien"))
+                   (t "alien")))
+         (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
+                   ((fx> (len (p10-tool "alien-ir-verify")) 0) (p10-tool "alien-ir-verify"))
+                   (t "alien-ir-verify")))
          (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                             "--out-dir" gen-dir "--only" "vulkan-spirv")))
+         (spv-o (cat gen-dir "/vulkan_spirv_leaves.o"))
+         (lr (if (fx= (nth 0 gr) 0)
+               (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                              "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                              "--out" spv-o "--alien" al "--verifier" vf))
+               gr))
          (fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
                    "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir) "-I." "-Iext/ml"))
-         (d (if (fx= (nth 0 gr) 0)
+         (d (if (fx= (nth 0 lr) 0)
               (p10-run (append (list cc "-std=c11") fl (list "-c" "tests/multi_target/fixtures/p10_vulkan_llm_driver.c"
                                                              "-o" (cat tmp "/p10drv.o"))))
-              gr))
-         (o (if (fx= (nth 0 gr) 0)
+              lr))
+         (o (if (fx= (nth 0 lr) 0)
               (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_ops.c" "-o" (cat tmp "/p10ops.o"))))
-              gr))
-         (p (if (fx= (nth 0 gr) 0)
+              lr))
+         (p (if (fx= (nth 0 lr) 0)
               (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/p10disp.o"))))
-              gr))
+              lr))
          (l (if (and (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
-              (p10-run (list cc (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") "-o" exe "-ldl" "-lm"))
+              (p10-run (list cc (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o "-o" exe "-ldl" "-lm"))
               (list 1 "" ""))))
     (if (fx= (nth 0 l) 0)
       ""
-      (s/trunc (cat (nth 2 gr) (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
+      (s/trunc (cat (nth 2 gr) (nth 2 lr) (nth 2 d) (nth 2 o) (nth 2 p) (nth 2 l)) 600 "..."))))
 
 ;; Lines of out that start with prefix (after leading blanks).
 (def- p10-lines-with ((lines (list str)) (prefix str) (acc (list str))) -> (list str)

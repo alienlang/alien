@@ -1,6 +1,15 @@
 SHELL      := /bin/bash
 ALIEN      ?= ../../../build/alien
+ALIEN_RUN  ?= ../../../build/alien-run
+ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
 ALIEN_LIB  ?= ../../../lib
+AS_LEAF_BUILDER := ../kernels/build_fs_leaf_obj.aln
+AS_FSM_LEAF_SRC := as_fsm_leaves.aln
+AS_PATH_FIND_SH = case "$$1" in */*) printf '%s' "$$1";; *) _o=$$IFS; IFS=:; for _d in $$PATH; do [ -z "$$_d" ] && _d=.; if [ -f "$$_d/$$1" ] && [ -x "$$_d/$$1" ]; then printf '%s' "$$_d/$$1"; break; fi; done; IFS=$$_o;; esac
+ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell sh -c '$(AS_PATH_FIND_SH)' _ '$(ALIEN)'),$(ALIEN)))
+ALIEN_RUN_DEP := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell sh -c '$(AS_PATH_FIND_SH)' _ '$(ALIEN_RUN)'),$(ALIEN_RUN)))
+VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell sh -c '$(AS_PATH_FIND_SH)' _ '$(ALIEN_IR_VERIFY)'),$(ALIEN_IR_VERIFY)))
+AS_LEAF_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
 CUDA_HOME  ?= /usr/local/cuda
 ifeq ($(origin BUILD_DIR),undefined)
 HOST_BUILD_DIR := ../../../build/ml-serve-host
@@ -176,11 +185,33 @@ $(BUILD_DIR)/alien_serve_cuda.o: alien_serve_cuda.cu alien_serve_cuda.h as_kerne
 	if [ $$rc -ne 0 ]; then rm -f $@; exit $$rc; fi; \
 	python3 -c "$$ZERO_SPILL_CHECK_PY" $(BUILD_DIR)/alien_serve_cuda.ptxas.log || { rm -f $@; exit 1; }
 
-$(BUILD_DIR)/libalien_serve_cuda.a: $(BUILD_DIR)/alien_serve_cuda.o
-	ar rcs $@ $<
+.PHONY: force-as-leaf-tools
+force-as-leaf-tools:
 
-$(BUILD_DIR)/libalien_serve_cuda.so: $(BUILD_DIR)/alien_serve_cuda.o
-	g++ -shared -O3 $< -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib -Wl,-rpath,$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib -lcudart -lcublasLt -lm -o $@
+$(BUILD_DIR)/.as_fsm_leaves.tools: force-as-leaf-tools | $(BUILD_DIR)
+	@set -eu; \
+	if [ -L "$@" ]; then echo "ERROR: symlinked tool stamp refused: $@" >&2; exit 1; fi; \
+	cur=$$(cat "$@" 2>/dev/null || true); \
+	if [ "$$cur" != "$(AS_LEAF_TOOL_KEY)" ]; then \
+		tmp=$$(mktemp "$(BUILD_DIR)/.as_fsm_leaves.tools.XXXXXX"); \
+		printf '%s' "$(AS_LEAF_TOOL_KEY)" > "$$tmp" && mv -f "$$tmp" "$@"; \
+	fi
+
+$(BUILD_DIR)/as_fsm_leaves.o: $(AS_FSM_LEAF_SRC) $(AS_LEAF_BUILDER) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(BUILD_DIR)/.as_fsm_leaves.tools | $(BUILD_DIR)
+	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi
+	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) $(AS_LEAF_BUILDER) \
+	  --src $(AS_FSM_LEAF_SRC) --quoted-def xa-as-fsm-leaves-src \
+	  --out $@ --alien $(ALIEN_DEP) --verifier $(VERIFIER_DEP)
+
+$(BUILD_DIR)/libalien_serve_cuda.a: $(BUILD_DIR)/alien_serve_cuda.o $(BUILD_DIR)/as_fsm_leaves.o
+	@set -eu; if [ -L "$(BUILD_DIR)/as_fsm_leaves.o" ] || [ ! -f "$(BUILD_DIR)/as_fsm_leaves.o" ]; then echo "ERROR: symlinked or missing leaf object refused: $(BUILD_DIR)/as_fsm_leaves.o" >&2; exit 1; fi
+	ar rcs $@ $(BUILD_DIR)/alien_serve_cuda.o $(BUILD_DIR)/as_fsm_leaves.o
+
+$(BUILD_DIR)/libalien_serve_cuda.so: $(BUILD_DIR)/alien_serve_cuda.o $(BUILD_DIR)/as_fsm_leaves.o
+	@set -eu; if [ -L "$(BUILD_DIR)/as_fsm_leaves.o" ] || [ ! -f "$(BUILD_DIR)/as_fsm_leaves.o" ]; then echo "ERROR: symlinked or missing leaf object refused: $(BUILD_DIR)/as_fsm_leaves.o" >&2; exit 1; fi; \
+	if [ -L "$(BUILD_DIR)/libas_fsm_leaves.a" ]; then echo "ERROR: symlinked leaf archive refused: $(BUILD_DIR)/libas_fsm_leaves.a" >&2; exit 1; fi; \
+	rm -f "$(BUILD_DIR)/libas_fsm_leaves.a"; ar rcs "$(BUILD_DIR)/libas_fsm_leaves.a" $(BUILD_DIR)/as_fsm_leaves.o
+	g++ -shared -O3 $(BUILD_DIR)/alien_serve_cuda.o $(BUILD_DIR)/libas_fsm_leaves.a -Wl,--exclude-libs,libas_fsm_leaves.a -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib -Wl,-rpath,$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib -lcudart -lcublasLt -lm -o $@
 
 $(BUILD_DIR)/alien_serve.o: alien_serve.aln | $(BUILD_DIR)
 	$(ALIEN) --acr --lib-dir $(ALIEN_LIB) --file alien_serve.aln -O2 --out-obj $@
@@ -196,12 +227,28 @@ $(BUILD_DIR)/alien-serve-stripped: $(BUILD_DIR)/alien-serve
 ifneq ($(HOST_BUILD_DIR),$(BUILD_DIR))
 $(HOST_BUILD_DIR):
 	mkdir -p $(HOST_BUILD_DIR)
+
+$(HOST_BUILD_DIR)/.as_fsm_leaves.tools: force-as-leaf-tools | $(HOST_BUILD_DIR)
+	@set -eu; \
+	if [ -L "$@" ]; then echo "ERROR: symlinked tool stamp refused: $@" >&2; exit 1; fi; \
+	cur=$$(cat "$@" 2>/dev/null || true); \
+	if [ "$$cur" != "$(AS_LEAF_TOOL_KEY)" ]; then \
+		tmp=$$(mktemp "$(HOST_BUILD_DIR)/.as_fsm_leaves.tools.XXXXXX"); \
+		printf '%s' "$(AS_LEAF_TOOL_KEY)" > "$$tmp" && mv -f "$$tmp" "$@"; \
+	fi
+
+$(HOST_BUILD_DIR)/as_fsm_leaves.o: $(AS_FSM_LEAF_SRC) $(AS_LEAF_BUILDER) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(HOST_BUILD_DIR)/.as_fsm_leaves.tools | $(HOST_BUILD_DIR)
+	@set -eu; if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi
+	$(ALIEN_RUN) --lib-dir $(ALIEN_LIB) $(AS_LEAF_BUILDER) \
+	  --src $(AS_FSM_LEAF_SRC) --quoted-def xa-as-fsm-leaves-src \
+	  --out $@ --alien $(ALIEN_DEP) --verifier $(VERIFIER_DEP)
 endif
 
 $(HOST_BUILD_DIR)/alien_serve_host_test: alien_serve_cuda.cu alien_serve_cuda.h as_kernels.cuh as_awq_decode.cuh as_awq_prefill.cuh as_awq_hopper.cuh as_decode_attn.cuh as_fused_epilogue.cuh as_fsm.h as_tp_kernels.cuh as_tp_helpers.cuh as_tp_engine.cuh \
-    $(MOCK_CUDA_HDRS) \
+    $(HOST_BUILD_DIR)/as_fsm_leaves.o $(MOCK_CUDA_HDRS) \
     ../../../tests/ml/alien_serve_host_test.cpp ../../../tests/ml/alien_serve_cudart_mock.cpp \
     ../../../tests/ml/alien_serve_sample_emul.cpp ../../../tests/ml/alien_serve_awq_emul.cpp | $(HOST_BUILD_DIR)
+	@set -eu; if [ -L "$(HOST_BUILD_DIR)/as_fsm_leaves.o" ] || [ ! -f "$(HOST_BUILD_DIR)/as_fsm_leaves.o" ]; then echo "ERROR: symlinked or missing leaf object refused: $(HOST_BUILD_DIR)/as_fsm_leaves.o" >&2; exit 1; fi
 	$(HOST_CXX) -x cuda --cuda-host-only -nocudainc -nocudalib $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) \
 	  -I../../../tests/ml/mock_cuda -I. -c ../../../tests/ml/alien_serve_host_test.cpp -o $(HOST_BUILD_DIR)/host_test.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) -I../../../tests/ml/mock_cuda -I. \
@@ -211,7 +258,7 @@ $(HOST_BUILD_DIR)/alien_serve_host_test: alien_serve_cuda.cu alien_serve_cuda.h 
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) -I../../../tests/ml/mock_cuda -I. \
 	  -c ../../../tests/ml/alien_serve_awq_emul.cpp -o $(HOST_BUILD_DIR)/awq_emul.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) $(HOST_BUILD_DIR)/host_test.o $(HOST_BUILD_DIR)/cudart_mock.o \
-	  $(HOST_BUILD_DIR)/sample_emul.o $(HOST_BUILD_DIR)/awq_emul.o -lstdc++ -lm -lpthread -o $@
+	  $(HOST_BUILD_DIR)/sample_emul.o $(HOST_BUILD_DIR)/awq_emul.o $(HOST_BUILD_DIR)/as_fsm_leaves.o -lstdc++ -lm -lpthread -o $@
 
 test-host: $(HOST_BUILD_DIR)/alien_serve_host_test
 	@echo "[test-host] cxx=$(HOST_CXX) san=$(HOST_SAN_MODE) build_dir=$(HOST_BUILD_DIR)"

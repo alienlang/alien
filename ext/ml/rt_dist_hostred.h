@@ -319,9 +319,7 @@ static bool rt_hr_allgather(RtState *st, RtDistGroup *pg, RtHrChan *c, const RtH
         st->cu.cuMemcpyDtoHAsync_v2(h + RT_HR_REC * (W + 1), c->scratch + RT_HR_REC, RT_HR_REC * W, s) != CUDA_SUCCESS) {
         rt_nccl_abort_comm(pg);
         rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "host-reduce channel setup all-gather failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "host-reduce channel setup all-gather failed");
     }
     return rt_nccl_wait(st, pg, "host-reduce channel setup", errcode, errbuf, errsz);
 }
@@ -829,56 +827,29 @@ static bool rt_hr_run_pipe(RtState *st, RtHrChan *c, CUdeviceptr src, CUdevicept
         size_t off = (size_t)k * chunk, len = bytes - off < chunk ? bytes - off : chunk;
         c->pend_prev[j] = c->slot_last[j];
         c->slot_last[j] = g;
-        if (!rt_hr_enqueue_up_chunk(st, c, src, off, len, g, j)) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "host-reduce initial D2H enqueue failed");
-            return false;
-        }
+        if (!rt_hr_enqueue_up_chunk(st, c, src, off, len, g, j)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce initial D2H enqueue failed");
     }
     for (uint64_t k = 0; k < n; ++k) {
         uint64_t g = g0 + k, j = g % RT_HR_DEPTH, prev = c->pend_prev[j];
         size_t off = (size_t)k * chunk, len = bytes - off < chunk ? bytes - off : chunk, units = len / 16u;
-        if (!rt_hr_wait_all(c, 0, g + 1, deadline_ns)) {
-            strcpy(errcode, "ERR_DIST_TIMEOUT");
-            snprintf(errbuf, errsz, "host-reduce D2H wait timed out on chunk %" PRIu64, k);
-            return false;
-        }
-        if (prev != UINT64_MAX && !rt_hr_wait_all(c, 2, prev + 1, deadline_ns)) {
-            strcpy(errcode, "ERR_DIST_TIMEOUT");
-            snprintf(errbuf, errsz, "host-reduce output-slot wait timed out on chunk %" PRIu64, k);
-            return false;
-        }
+        if (!rt_hr_wait_all(c, 0, g + 1, deadline_ns)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce D2H wait timed out on chunk %" PRIu64, k);
+        if (prev != UINT64_MAX && !rt_hr_wait_all(c, 2, prev + 1, deadline_ns)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce output-slot wait timed out on chunk %" PRIu64, k);
         size_t u0 = units * (size_t)c->rank / (size_t)c->W, u1 = units * (size_t)(c->rank + 1) / (size_t)c->W;
         rt_hr_par_reduce(c, j, bf16, scale, u0 * 16u / esz, u1 * 16u / esz);
         rt_hr_set(c, 1, g + 1);
-        if (!rt_hr_wait_all(c, 1, g + 1, deadline_ns)) {
-            strcpy(errcode, "ERR_DIST_TIMEOUT");
-            snprintf(errbuf, errsz, "host-reduce peer-reduce wait timed out on chunk %" PRIu64, k);
-            return false;
-        }
-        if (!rt_hr_enqueue_dn_chunk(st, c, dst, off, len, g, j)) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "host-reduce H2D enqueue failed on chunk %" PRIu64, k);
-            return false;
-        }
+        if (!rt_hr_wait_all(c, 1, g + 1, deadline_ns)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce peer-reduce wait timed out on chunk %" PRIu64, k);
+        if (!rt_hr_enqueue_dn_chunk(st, c, dst, off, len, g, j)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce H2D enqueue failed on chunk %" PRIu64, k);
         if (k + RT_HR_DEPTH < n) {
             uint64_t kn = k + RT_HR_DEPTH, gn = g0 + kn;
             size_t noff = (size_t)kn * chunk, nlen = bytes - noff < chunk ? bytes - noff : chunk;
             c->pend_prev[j] = c->slot_last[j];
             c->slot_last[j] = gn;
-            if (!rt_hr_enqueue_up_chunk(st, c, src, noff, nlen, gn, j)) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "host-reduce next D2H enqueue failed on chunk %" PRIu64, kn);
-                return false;
-            }
+            if (!rt_hr_enqueue_up_chunk(st, c, src, noff, nlen, gn, j)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce next D2H enqueue failed on chunk %" PRIu64, kn);
         }
     }
     if (st->cu.cuEventRecord(c->ev_out, c->dn) != CUDA_SUCCESS ||
-        st->cu.cuStreamWaitEvent(st->cu.stream, c->ev_out, 0) != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "host-reduce stream join failed");
-        return false;
-    }
+        st->cu.cuStreamWaitEvent(st->cu.stream, c->ev_out, 0) != CUDA_SUCCESS)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "host-reduce stream join failed");
     return true;
 }
 
@@ -908,9 +879,7 @@ static bool rt_hr_shm_preflight(RtHrChan *c, RtDistGroup *pg, const DistPrefligh
             if ((++spin & 1023u) == 0) {
                 if ((uint64_t)rt_fx_now_ns() > deadline_ns) {
                     rt_dist_abort_group(pg);
-                    strcpy(errcode, "ERR_DIST_TIMEOUT");
-                    snprintf(errbuf, errsz, "host-reduce preflight timed out waiting for rank %d", r);
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "host-reduce preflight timed out waiting for rank %d", r);
                 }
                 if ((spin & 0xfffffu) == 0) sched_yield();
             }
@@ -921,11 +890,7 @@ static bool rt_hr_shm_preflight(RtHrChan *c, RtDistGroup *pg, const DistPrefligh
             p->op_code != local->op_code || p->meta1 != local->meta1 ||
             p->meta2 != local->meta2 || p->meta3 != local->meta3) {
             rt_dist_abort_group(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "host-reduce schedule mismatch with rank %d (op=%d vs %d, seq=%" PRId64 " vs %" PRId64
-                     ", numel=%" PRId64 " vs %" PRId64 ")", r, local->op_code, p->op_code,
-                     local->seq_num, p->seq_num, local->meta1, p->meta1);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "host-reduce schedule mismatch with rank %d (op=%d vs %d, seq=%" PRId64 " vs %" PRId64 ", numel=%" PRId64 " vs %" PRId64 ")", r, local->op_code, p->op_code, local->seq_num, p->seq_num, local->meta1, p->meta1);
         }
     }
     c->cseq = next;
