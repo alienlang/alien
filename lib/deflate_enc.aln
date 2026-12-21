@@ -9,8 +9,6 @@
   (import result :as res)
   (import deflate_huff :as h)
   (import deflate_enc_ext :as ext)
-  (import deflate_l1 :as l1)
-  (import deflate_dp :as dp)
 
   ;; Per-block immutable LZ77 scanner parameters bundled into one pointer to avoid hot-loop register spills.
   (struct ScanCfg (n i64) (lim i64) (epoch i64) (cfg i64) (prev-off i64) (head-off i64) (mask i64) (bs i64) (allow-skip bool))
@@ -467,7 +465,7 @@
                 ((o2 !u8-vec) (h/ensure-u8! o1 pl (fx+ nb sl)))
                 ((o3 !u8-vec) (u8-vec-set-u32 o2 pl b1)))
            (append-suffix-u8! (h/u8-put-hdr! o3 (fx+ pl nb) 0 0) suffix)))
-        (fast-l1 (l1/enc-l1-run-u8! data o1 pl bb bc fin suffix))
+        (fast-l1 (ext/enc-l1-run-u8! data o1 pl bb bc fin suffix))
         (t
          (let ((cfg (h/level-cfg lv)))
            (cond
@@ -482,7 +480,7 @@
              ((and (fx< hits 96) (fx<= lv 6))
               (ext/enc-2way-run-u8! data lv o1 pl bb bc fin suffix))
              ((and (fx= lv 6) (fx>= n 32768))
-              (dp/enc-dp-l6-u8! data o1 pl bb bc fin suffix))
+              (ext/enc-dp-l6-u8! data o1 pl bb bc fin suffix))
              (t (ext/enc-multi-run-u8! data lv o1 pl bb bc fin suffix))))))))
 
   ;; Strictly self-tail-recursive batch compressor reusing one epoch-indexed !i32-vec workspace (O(1) stack).
@@ -512,7 +510,7 @@
                      (cap (h/imax 256 (h/imin (fx+ n 128) 65536))))
                 (cond
                   ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728))
-                   (let* (((o1 !u8-vec) (l1/enc-l1-run-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
+                   (let* (((o1 !u8-vec) (ext/enc-l1-run-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
                           (clen (h/u8-written o1)))
                      (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
                        (batch-go rest lv (fx- rem clen) w (cons (h/tvec->str o1 clen) acc) 0 "" 0 0 0 0 out 0 0 0 bcfg))))
@@ -534,7 +532,7 @@
                      (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
                        (batch-go rest lv (fx- rem clen) w (cons (h/tvec->str o1 clen) acc) 0 "" 0 0 0 0 out 0 0 0 bcfg))))
                   ((and (fx= lv 6) (fx>= n 32768))
-                   (let* (((o1 !u8-vec) (dp/enc-dp-l6-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
+                   (let* (((o1 !u8-vec) (ext/enc-dp-l6-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
                           (clen (h/u8-written o1)))
                      (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
                        (batch-go rest lv (fx- rem clen) w (cons (h/tvec->str o1 clen) acc) 0 "" 0 0 0 0 out 0 0 0 bcfg))))
@@ -622,7 +620,7 @@
                 ((sb3 !strbuf) (if (fx= sl 0) sb2 (strbuf-push-str! sb2 suffix))))
            (strbuf-to-str sb3)))
         ((fx= n 0) (cat prefix (cat (bytes-byte 3) (cat (bytes-byte 0) suffix))))
-        ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) (l1/enc-l1-run-str data prefix suffix))
+        ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) (ext/enc-l1-run-str data prefix suffix))
         (t
          (let* ((greedy (fx< lv 4))
                 (hits (if (or greedy (fx< n 32768)) 1536 (ext/repeat-hits data n)))
@@ -639,7 +637,7 @@
                      (bcfg (make-blkcfg n 0 cfg prev-off head-off mask greedy (and (fx<= lv 6) (fx>= n 8192)) t)))
                 (enc-blocks-str data w 0 0 0 0 o1 pl nil 0 0 bcfg suffix)))
              ((and (fx< hits 96) (fx<= lv 6)) (ext/enc-2way-run-str data lv prefix suffix))
-             ((and (fx= lv 6) (fx>= n 32768)) (dp/enc-dp-l6-str data prefix suffix))
+             ((and (fx= lv 6) (fx>= n 32768)) (ext/enc-dp-l6-str data prefix suffix))
              (t (ext/enc-multi-run-str data lv prefix suffix))))))))
 
   ;; Compresses data to a raw DEFLATE stream (RFC 1951) at compression level 0..9.

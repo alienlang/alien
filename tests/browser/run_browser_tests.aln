@@ -683,6 +683,8 @@
                     (run-bin-zero (cat tmp "/treg_c") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
+                    "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_r1558_regress.aln --bin " tmp "/tr1558 && "
+                    (run-bin-zero (cat tmp "/tr1558") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
                     (run-bin-zero (cat tmp "/tnet") "--call main"))))
          (r4 (run-cmd "5. Deterministic 25,000,000-trial (25.0M = 24.8M core + 200k wasm_plugin) hostile + differential fuzz gate"
