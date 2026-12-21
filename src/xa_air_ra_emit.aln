@@ -1354,6 +1354,38 @@
                        (occ2 (vec-set occ1 r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ1 r)))))
                   (xa-air-ra-lx-recoal-loop (cdr ivs) cx (i64-vec-set lv2 vid r) loc-n occ2
                     used active spills wm pm))))))))))
+;; Record defining block `bid` in `db` for hot loop blocks (`d > 0`, `bw >= 100`).
+(def- xa-air-ra-wv-chain-mark-ps (ps (bid i64) (db !i64-vec)) -> !i64-vec
+  (if (null ps) db
+    (let ((v (car ps)))
+      (xa-air-ra-wv-chain-mark-ps (cdr ps) bid
+        (if (and (numberp v) (fx>= v 0) (fx< v (i64-vec-len db)))
+          (i64-vec-set db v bid) db)))))
+(def- xa-air-ra-wv-chain-mark-ds (ds (bid i64) (db !i64-vec)) -> !i64-vec
+  (if (null ds) db
+    (let ((v (vec-ref (car ds) 1)))
+      (xa-air-ra-wv-chain-mark-ds (cdr ds) bid
+        (if (and (numberp v) (fx>= v 0) (fx< v (i64-vec-len db)))
+          (i64-vec-set db v bid) db)))))
+(def- xa-air-ra-wv-chain-mark-ms ((ms vec) (i i64) (nm i64) (bid i64)
+                                  (db !i64-vec)) -> !i64-vec
+  (if (fx>= i nm) db
+    (xa-air-ra-wv-chain-mark-ms ms (fx+ i 1) nm bid
+      (xa-air-ra-wv-chain-mark-ds (vec-ref (vec-ref ms i) 2) bid db))))
+(def xa-air-ra-wv-chain-defb (ord blks dv sp (db !i64-vec)) -> !i64-vec
+  (if (null ord) db
+    (let* ((bid (car ord)) (d (if (null dv) 0 (i64-vec-ref dv bid))))
+      (if (fx<= d 0)
+        (xa-air-ra-wv-chain-defb (cdr ord) blks dv sp db)
+        (let* ((blk (vec-ref blks bid))
+               (bw (if (null sp) (xa-air-ra-w-blk-bw blk bid dv)
+                     (xa-air-ra-w-blk-bw-sp blk bid dv sp))))
+          (if (fx< bw 100)
+            (xa-air-ra-wv-chain-defb (cdr ord) blks dv sp db)
+            (let* ((ms (vec-ref blk 4))
+                   ((d1 !i64-vec) (xa-air-ra-wv-chain-mark-ps (vec-ref blk 3) bid db))
+                   ((d2 !i64-vec) (xa-air-ra-wv-chain-mark-ms ms 0 (vec-len ms) bid d1)))
+              (xa-air-ra-wv-chain-defb (cdr ord) blks dv sp d2))))))))
 ;; Computes target-aware loop-depth + mandatory-spine spill weights, reusing precomputed `dv0` via single-pass `xa-air-ra-wv-blks-c`.
 (def xa-air-ra-compute-weights-impl-dv (order blks vregs target dv0)
   (let ((dv (if (null dv0) (xa-air-ra-loop-depths order blks) dv0))
