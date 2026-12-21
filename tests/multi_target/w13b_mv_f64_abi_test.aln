@@ -1312,9 +1312,32 @@
          (f16 (check-r9-regressions irv comp work))
          (f17 (check-r10-regressions alien irv comp qemu work))
          (f18 (check-mv-inline-regressions alien irv comp qemu work))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 f18)))))))))))))))))))))))
+         (f19 (check-w62-csp-ev-pins comp))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 f19))))))))))))))))))))))))
     (print (if (fx= fails 0) "w13b_mv_f64_abi_test: PASS" (cat "w13b_mv_f64_abi_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))
+
+;; Wave 62 pins: AArch64 `xa-be-a64-csp-ev-nil-src-p` must ignore FP loads writing `d16` (`ldp-d-off 16 7`) while
+;; failing closed on `ldp-off`, `stp-pre` base writeback, or GPR ALU clobbering `x16` before the nil scrub.
+(def- check-w62-csp-ev-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((r-fp (sh/exec-cmd
+                 (list comp "--call" "xa-be-a64-csp-ev-text" "--args"
+                       "(#((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16) (stp-d-off 16 7 29 -6) (bl \"rt_b_funcall\") (movz 16 7 0) (ldur-x 0 29 -16) (ldp-d-off 16 7 29 -6) (stur-x 16 29 -16) (ret)))") ""))
+         (r-ldp (sh/exec-cmd
+                  (list comp "--call" "xa-be-a64-csp-ev-text" "--args"
+                        "(#((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16) (stp-d-off 16 7 29 -6) (bl \"rt_b_funcall\") (movz 16 7 0) (ldur-x 0 29 -16) (ldp-d-off 16 7 29 -6) (ldp-off 1 16 29 -4) (stur-x 16 29 -16) (ret)))") ""))
+         (r-stp (sh/exec-cmd
+                  (list comp "--call" "xa-be-a64-csp-ev-text" "--args"
+                        "(#((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16) (stp-d-off 16 7 29 -6) (bl \"rt_b_funcall\") (movz 16 7 0) (ldur-x 0 29 -16) (ldp-d-off 16 7 29 -6) (stp-pre 1 2 16 -2) (stur-x 16 29 -16) (ret)))") ""))
+         (r-alu (sh/exec-cmd
+                  (list comp "--call" "xa-be-a64-csp-ev-text" "--args"
+                        "(#((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16) (stp-d-off 16 7 29 -6) (bl \"rt_b_funcall\") (movz 16 7 0) (ldur-x 0 29 -16) (ldp-d-off 16 7 29 -6) (add-i 16 29 -16) (stur-x 16 29 -16) (ret)))") "")))
+    (ck (and (fx= (vec-ref r-fp 0) 0) (s/contains (vec-ref r-fp 1) "(\\\"x0\\\" val -16)") (s/contains (vec-ref r-fp 1) "(\\\"d16\\\" fp -48)")
+             (fx= (vec-ref r-ldp 0) 0) (s/contains (vec-ref r-ldp 1) "(\\\"d16\\\" fp -48)") (not (s/contains (vec-ref r-ldp 1) "(\\\"x0\\\" val -16)"))
+             (fx= (vec-ref r-stp 0) 0) (s/contains (vec-ref r-stp 1) "(\\\"d16\\\" fp -48)") (not (s/contains (vec-ref r-stp 1) "(\\\"x0\\\" val -16)"))
+             (fx= (vec-ref r-alu 0) 0) (s/contains (vec-ref r-alu 1) "(\\\"d16\\\" fp -48)") (not (s/contains (vec-ref r-alu 1) "(\\\"x0\\\" val -16)")))
+      "Wave 62 A64 csp-v1 nil-src: ldp-d-off d16 keeps x0 val save; ldp-off/stp-pre/add-i x16 clobbers fail closed"
+      (cat (vec-ref r-fp 1) " | " (vec-ref r-ldp 1) " | " (vec-ref r-stp 1) " | " (vec-ref r-alu 1)))))
 
 ;; Run all W13-B end-to-end execution, parity, XAO, 0 B/call, stack-guard, MIR verifier, Win64 & Wasm32 checks.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)

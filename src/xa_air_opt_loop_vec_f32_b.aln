@@ -1945,7 +1945,8 @@
             ((fx= t2 hbid)
              (xa-air-w154-cca-scan (cdr bids) hbid blks bi preds-m lset pc hm
                (xa-air-w154-cca-back-sub b t1 hbid blks bi preds-m lset pc hm cold-m)))
-            ((or (fx= t1 b) (fx= t2 b) (not (equal (get pc t1) 1)) (not (equal (get pc t2) 1)))
+            ((or (fx= t1 b) (fx= t2 b) (not (has lset t1)) (not (has lset t2))
+                 (not (equal (get pc t1) 1)) (not (equal (get pc t2) 1)))
              (xa-air-w154-cca-scan (cdr bids) hbid blks bi preds-m lset pc hm cold-m))
             (t
              (let ((k1 (xa-air-w154-cca-kind (vec-ref blks t1) bi hm))
