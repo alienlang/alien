@@ -820,6 +820,183 @@
                     (ck (and (car rgc) (equal (cdr rgc) exp)) "air_desc_bce wasm32-wasi -O2 GC64K --verify-ir parity" (cdr rgc))))))))
     (fx+ f-air f-wasi)))
 
+;; Build a minimal AIR-L fixture exercising Mode-3A dominating `(l.ult (i 3) len)` into a loop containing a `call`.
+;; When `dom-p` is true, entry branches directly into `hdr` on `(l.ult (i 3) len)`; when false, `hdr` has a second unchecked entry.
+(def- mode3a-air-fixture ((dom-p bool)) -> str
+  (cat "(air-module m "
+       "(func helper ((x i64)) -> (i64) (attrs (effects read)) (block b0 ((x i64)) (ret x))) "
+       "(func f ((v val (kind i32-vec)) (n i64) (flag b1)) -> (i64) "
+       "(attrs (effects read write alloc move hp trap div noreturn) loop-opt) "
+       "(block entry ((v val (kind i32-vec)) (n i64) (flag b1)) "
+       "(= (len i64) (l.load (type i64) v (i 3))) "
+       (if dom-p
+         (cat "(= (g0 b1) (l.ult (i 3) len)) (br g0 (hdr (i 0) (i 0)) trap)) ")
+         (cat "(br flag chk (hdr (i 0) (i 0)))) "
+              "(block chk () (= (g0 b1) (l.ult (i 3) len)) (br g0 (hdr (i 0) (i 0)) trap)) "))
+       "(block hdr ((i i64) (acc i64)) (attrs loop-header) "
+       "(= (c b1) (l.lt i n)) (br c body (done acc))) "
+       "(block body () "
+       "(= (ok2 b1) (l.ult (i 2) len)) (br ok2 b_a trap)) "
+       "(block b_a () "
+       "(= (ok4 b1) (l.ult (i 4) len)) (br ok4 b_b trap)) "
+       "(block b_b () "
+       "(= (hv i64) (call (sym helper) i)) "
+       "(= (ni i64) (l.add i (i 1))) "
+       "(= (na i64) (l.add acc hv)) "
+       "(jump (hdr ni na))) "
+       "(block trap () (ret (i -1))) "
+       "(block done ((rv i64)) (ret rv))))"))
+
+;; Build a minimal AIR-L fixture exercising Mode-3C LUT cap (`mask = 2097151` -> `u = 262152` rejected vs `mask = 2040` -> `u = 255` accepted).
+(def- mode3c-lut-air-fixture ((mask-s str)) -> str
+  (cat "(air-module m (func f ((v val (kind i32-vec)) (n i64)) -> (i64) "
+       "(attrs (effects read trap div) loop-opt) "
+       "(block entry ((v val (kind i32-vec)) (n i64)) "
+       "(= (len i64) (l.load (type i64) v (i 3))) (jump (hdr (i 0) (i 0)))) "
+       "(block hdr ((i i64) (acc i64)) (attrs loop-header) "
+       "(= (c b1) (l.lt i n)) (br c body (done acc))) "
+       "(block body () "
+       "(= (m0 i64) (l.and i (i " (cat mask-s "))) ")
+       "(= (k0 i64) (l.sar m0 (i 3))) "
+       "(= (k1 i64) (l.add k0 (i 1))) "
+       "(= (u0 b1) (l.ult k0 len)) (br u0 b1 trap)) "
+       "(block b1 () "
+       "(= (u1 b1) (l.ult k1 len)) (br u1 b2 trap)) "
+       "(block b2 () "
+       "(= (ni i64) (l.add i (i 1))) "
+       "(= (na i64) (l.add acc k1)) "
+       "(jump (hdr ni na))) "
+       "(block trap () (ret (i -1))) "
+       "(block done ((rv i64)) (ret rv))))"))
+
+;; Build a minimal AIR-L negative control for narrow `i8` wraparound `(127 & 127) + 1` inside a
+;; sole-entry loop guarded by `(l.ult (i 128) len)` (must NOT be folded by Mode-3A).
+(def- mode3a-narrow-i8-air-fixture () -> str
+  (cat "(air-module m (func f ((v val (kind i32-vec)) (n i64)) -> (i64) "
+       "(attrs (effects read trap div) loop-opt) "
+       "(block entry ((v val (kind i32-vec)) (n i64)) "
+       "(= (len i64) (l.load (type i64) v (i 3))) "
+       "(= (g0 b1) (l.ult (i 128) len)) (br g0 (hdr (i 0)) trap)) "
+       "(block hdr ((i i64)) (attrs loop-header) "
+       "(= (c b1) (l.lt i n)) (br c body done)) "
+       "(block body () "
+       "(= (m8 i8) (l.and (i 127) (i 127))) "
+       "(= (idx i8) (l.add m8 (i 1))) "
+       "(= (ok b1) (l.ult idx len)) (br ok cont trap)) "
+       "(block cont () (= (ni i64) (l.add i (i 1))) (jump (hdr ni))) "
+       "(block trap () (ret (i -1))) "
+       "(block done () (ret (i 1)))))"))
+
+;; Build a minimal AIR-L mixed-bound LUT fixture (`u = 32767, 32768, 32769`): Mode-3C must clone at `u = 32768`,
+;; fold the `32767`/`32768` sites in the fast clone, and RETAIN the oversized `32769` check.
+(def- mode3c-mixed-lut-air-fixture () -> str
+  (cat "(air-module m (func f ((v val (kind i32-vec)) (n i64)) -> (i64) "
+       "(attrs (effects read trap div) loop-opt) "
+       "(block entry ((v val (kind i32-vec)) (n i64)) "
+       "(= (len i64) (l.load (type i64) v (i 3))) (jump (hdr (i 0) (i 0)))) "
+       "(block hdr ((i i64) (acc i64)) (attrs loop-header) "
+       "(= (c b1) (l.lt i n)) (br c body (done acc))) "
+       "(block body () "
+       "(= (k0 i64) (l.and i (i 32767))) "
+       "(= (k1 i64) (l.add k0 (i 1))) "
+       "(= (k2 i64) (l.add k0 (i 2))) "
+       "(= (u0 b1) (l.ult k0 len)) (br u0 b1 trap)) "
+       "(block b1 () (= (u1 b1) (l.ult k1 len)) (br u1 b2 trap)) "
+       "(block b2 () (= (u2 b1) (l.ult k2 len)) (br u2 b3 trap)) "
+       "(block b3 () (= (ni i64) (l.add i (i 1))) (= (na i64) (l.add acc k2)) (jump (hdr ni na))) "
+       "(block trap () (ret (i -1))) "
+       "(block done ((rv i64)) (ret rv))))"))
+
+;; Build a write-free AIR-L negative control verifying `r3sd` does NOT sink potentially-trapping `l.loadx` across `br`.
+(def- ro-load-nosink-air-fixture () -> str
+  (cat "(air-module m (func f ((v val (kind i32-vec)) (x i64) (kx i64) (ky i64)) -> (i64) "
+       "(attrs (effects read trap div) loop-opt) "
+       "(block entry ((v val (kind i32-vec)) (x i64) (kx i64) (ky i64)) "
+       "(= (w0 i32) (l.loadx (type i32) v x (i 4) (i 35))) "
+       "(= (nx i64) (l.sext (type i64) w0)) "
+       "(= (w1 i32) (l.loadx (type i32) v x (i 4) (i 39))) "
+       "(= (c0 b1) (l.lt kx nx)) (br c0 lt_blk ge_blk)) "
+       "(block lt_blk () (ret (i 1))) "
+       "(block ge_blk () "
+       "(= (ny i64) (l.sext (type i64) w1)) "
+       "(= (c1 b1) (l.gt kx nx)) (br c1 gt_blk eq_blk)) "
+       "(block gt_blk () (ret (i 2))) "
+       "(block eq_blk () "
+       "(= (c2 b1) (l.lt ky ny)) (br c2 lt_blk gt_blk))))"))
+
+;; Direct AIR-L unit checks for Mode-3A dominating-arena BCE (with calls + narrow-i8 & non-dom negative controls),
+;; Mode-3C LUT cap (oversized, small, and mixed 32767/32768/32769), and `r3sd` trap-preserving no-loadx-sink,
+;; plus Wasm32-WASI parity for `air_r3_dom_arena_lut_and_ro_sink.aln`.
+(def- check-r3-dom-arena-and-lut ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
+         (f-air
+          (if (not (sh/exec-p st))
+            (progn (print (cat "[SKIP] Mode-3A/3C/r3sd AIR-L unit checks: " (cat st " not found"))) 0)
+            (let* ((run-ml (lambda (ir) (sh/exec-cmd (list st "--call" "xa-air-opt-r3-ml-loop-text" "--args" (cat "(\"" (cat ir "\")"))) "")))
+                   (run-sd (lambda (ir) (sh/exec-cmd (list st "--call" "xa-air-opt-r3-sink-dom-text" "--args" (cat "(\"" (cat ir "\")"))) "")))
+                   (r-d (run-ml (mode3a-air-fixture t)))
+                   (r-nd (run-ml (mode3a-air-fixture nil)))
+                   (r-i8 (run-ml (mode3a-narrow-i8-air-fixture)))
+                   (r-big (run-ml (mode3c-lut-air-fixture "2097151")))
+                   (r-sm (run-ml (mode3c-lut-air-fixture "2040")))
+                   (r-mix (run-ml (mode3c-mixed-lut-air-fixture)))
+                   (r-ro (run-sd (ro-load-nosink-air-fixture)))
+                   (od (at r-d 1)) (ond (at r-nd 1)) (oi8 (at r-i8 1))
+                   (obig (at r-big 1)) (osm (at r-sm 1)) (omix (at r-mix 1)) (oro (at r-ro 1))
+                   (ok-d1 (and (fx= (at r-d 0) 0) (not (s/contains od "(l.ult (i 2) len)"))))
+                   (ok-d2 (and (fx= (at r-d 0) 0) (s/contains od "(l.ult (i 4) len)")))
+                   (ok-nd (and (fx= (at r-nd 0) 0) (s/contains ond "(l.ult (i 2) len)")))
+                   (ok-i8 (and (fx= (at r-i8 0) 0) (s/contains oi8 "(l.ult idx len)")))
+                   (ok-big (and (fx= (at r-big 0) 0) (not (s/contains obig "r3lut-done")) (not (s/contains obig "_mbc_0"))))
+                   (ok-sm (and (fx= (at r-sm 0) 0) (s/contains osm "r3lut-done")))
+                   (ok-mix (and (fx= (at r-mix 0) 0) (s/contains omix "r3lut-done")
+                                (s/contains omix "(l.ult (i 32768) len)")
+                                (not (s/contains omix "(l.ult k0_r3l0_ len)"))
+                                (not (s/contains omix "(l.ult k1_r3l0_ len)"))
+                                (s/contains omix "(l.ult k2_r3l0_ len)")))
+                   (eq-pos (string-find oro "(block eq_blk" 0))
+                   (ld-pos (string-find oro "(l.loadx (type i32) v x (i 4) (i 39))" 0))
+                   (ok-ro (and (fx= (at r-ro 0) 0) (fx>= ld-pos 0) (fx< ld-pos eq-pos))))
+              (fx+ (fx+ (fx+ (ck ok-d1 "AIR-L Mode-3A folds dominated (l.ult (i 2) len) inside loop with call" (cat od (at r-d 2)))
+                             (ck ok-d2 "AIR-L Mode-3A keeps (l.ult (i 4) len) when k >= lo" (cat od (at r-d 2))))
+                        (fx+ (ck ok-nd "AIR-L Mode-3A keeps non-dominated (l.ult (i 2) len)" (cat ond (at r-nd 2)))
+                             (ck ok-i8 "AIR-L Mode-3A rejects narrow i8 wrapping arithmetic idx" (cat oi8 (at r-i8 2)))))
+                   (fx+ (fx+ (ck ok-big "AIR-L Mode-3C skips oversized u=262152 LUT (no cold-marking clone)" (cat obig (at r-big 2)))
+                             (ck ok-sm "AIR-L Mode-3C still fires on small u<=32768 LUT" (cat osm (at r-sm 2))))
+                        (fx+ (ck ok-mix "AIR-L Mode-3C mixed 32767/32768/32769 clones at 32768 and retains 32769 check" (cat omix (at r-mix 2)))
+                             (ck ok-ro "AIR-L r3sd keeps potentially-trapping l.loadx in entry (no trap suppression)" (cat oro (at r-ro 2)))))))))
+         (node (find-tool "node"))
+         (reg-p "tests/regress/air_r3_dom_arena_lut_and_ro_sink.aln")
+         (exp-p "tests/regress/air_r3_dom_arena_lut_and_ro_sink.expected")
+         (f-wasi
+          (cond
+            ((or (not (sh/file-p reg-p)) (not (sh/file-p exp-p)))
+             (ck nil "air_r3_dom_arena checked-in fixture and .expected present" (cat reg-p (cat " / " exp-p))))
+            ((fx= (len node) 0)
+             (progn (print "[SKIP] air_r3_dom_arena wasm32-wasi parity: node not found") 0))
+            (t
+             (let* ((exp (s/trim (read-file exp-p)))
+                    (wsrc (join-path dir "r3_dom_wasi.aln"))
+                    (w1 (join-path dir "r3_dom_w1.wasm"))
+                    (w2 (join-path dir "r3_dom_w2.wasm"))
+                    (wgc (join-path dir "r3_dom_wgc.wasm"))
+                    (_ (write-file wsrc (cat (read-file reg-p)
+                                             "\n(def xa-cli-main () -> i64 (!io !try) (let ((_ (print (main)))) 0))\n")))
+                    (c1 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" wsrc "--out-obj" w1) ""))
+                    (c2 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" wsrc "--out-obj" w2) ""))
+                    (cgc (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--verify-ir" "--file" wsrc "--out-obj" wgc) ""))
+                    (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                             "const wasi=new WASI({version:'preview1',args:['t']});"
+                             "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                             ".then(({instance})=>wasi.start(instance));"))
+                    (r1 (if (fx= (at c1 0) 0) (run-bin (list node "-e" js w1)) (cons nil (cat (at c1 1) (at c1 2)))))
+                    (r2 (if (fx= (at c2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at c2 1) (at c2 2)))))
+                    (rgc (if (fx= (at cgc 0) 0) (run-bin (list node "-e" js wgc)) (cons nil (cat (at cgc 1) (at cgc 2))))))
+               (fx+ (fx+ (ck (and (car r1) (equal (cdr r1) exp)) "air_r3_dom_arena wasm32-wasi -O1 --verify-ir parity" (cdr r1))
+                         (ck (and (car r2) (equal (cdr r2) exp)) "air_r3_dom_arena wasm32-wasi -O2 --verify-ir parity" (cdr r2)))
+                    (ck (and (car rgc) (equal (cdr rgc) exp)) "air_r3_dom_arena wasm32-wasi -O2 GC64K --verify-ir parity" (cdr rgc))))))))
+    (fx+ f-air f-wasi)))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -838,7 +1015,8 @@
            (f3 (check-r1-sole-handler))
            (f4 (check-cwclo-soundness alien comp dir))
            (f5 (check-desc-bce-and-wasi alien comp dir))
-           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4)) f5)))
+           (f6 (check-r3-dom-arena-and-lut alien comp dir))
+           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4)) (fx+ f5 f6))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)
