@@ -42,7 +42,7 @@
            (list "through libampk.a") (list "plan mutants:" "plan mutants replay:") (list "mutation self-check") (list "plan:")))
     ((equal id "runtime")
      (list (list "sampler oracle") (list "layout1 parity") (list "l2-pad") (list "w2-oracles") (list "runtime negatives")
-           (list "state machine") (list "admission")
+           (list "state machine") (list "admission") (list "pool-audit")
            (list "hot-interval zero-alloc") (list "runtime meta tail mirror") (list "stack-and-memory evidence") (list "runtime e2e bit-exact parity")
            (list "runtime aarch64 e2e parity") (list "linux cgroup v2 constrained scope") (list "runtime:")))
     ((equal id "packer")
