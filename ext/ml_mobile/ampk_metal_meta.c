@@ -96,6 +96,7 @@ _Static_assert(
     MTL_PIN(ampk_metal_ftz_params, input_daz, 0u, 1u) && MTL_PIN(ampk_metal_ftz_params, tininess_rule, 1u, 1u) &&
     MTL_PIN(ampk_metal_ftz_params, compare_daz, 2u, 1u) && MTL_PIN(ampk_metal_ftz_params, daz_sign, 3u, 1u) &&
     MTL_PIN(ampk_metal_ftz_params, ftz_sign, 4u, 1u) &&
+    MTL_PIN(ampk_metal_qual_entry, allowance_bytes, 40u, 8u) &&
     MTL_PIN(ampk_metal_qual_entry, profile, 48u, 4u) &&
     MTL_PIN(ampk_metal_qual_entry, highest_apple_gpu_family, 52u, 4u) &&
     MTL_PIN(ampk_metal_qual_entry, ftz, 64u, 8u) && MTL_PIN(ampk_metal_qual_entry, env, 72u, 48u) &&
@@ -120,14 +121,64 @@ _Static_assert(
     MTL_PIN(mtl_plan_io, vocab, 52u, 4u) && MTL_PIN(mtl_plan_io, dispatches, 56u, 8u) &&
     MTL_PIN(mtl_plan_io, bindings, 64u, 8u) && MTL_PIN(mtl_plan_io, max_gx, 72u, 8u) &&
     MTL_PIN(mtl_plan_io, wrapped, 80u, 8u) && MTL_PIN(mtl_plan_io, nspans, 88u, 4u) &&
-    MTL_PIN(mtl_lim_io, allowance, 0u, 8u) && MTL_PIN(mtl_lim_io, map_w, 8u, 8u),
-    "metal_native.aln LP64 struct layout & field-width pin");
+    MTL_PIN(mtl_lim_io, allowance, 0u, 8u) && MTL_PIN(mtl_lim_io, map_w, 8u, 8u) &&
+    sizeof(ampk_metal_open_stats) == 104u && MTL_PIN(ampk_metal_open_stats, active, 0u, 4u) &&
+    MTL_PIN(ampk_metal_open_stats, profile, 4u, 4u) && MTL_PIN(ampk_metal_open_stats, fallback_reason, 8u, 4u) &&
+    MTL_PIN(ampk_metal_open_stats, object_created, 12u, 4u) &&
+    MTL_PIN(ampk_metal_open_stats, residual_bytes, 16u, 8u) &&
+    MTL_PIN(ampk_metal_open_stats, gpu_family, 32u, 32u) && MTL_PIN(ampk_metal_open_stats, os_build, 64u, 32u) &&
+    MTL_PIN(ampk_metal_open_stats, allowance_bytes, 96u, 8u) &&
+    sizeof(ampk_mtl_op_args) == 144u && MTL_PIN(ampk_mtl_op_args, status_off, 0u, 8u) &&
+    MTL_PIN(ampk_mtl_op_args, in0_off, 8u, 8u) && MTL_PIN(ampk_mtl_op_args, in1_off, 16u, 8u) &&
+    MTL_PIN(ampk_mtl_op_args, out_off, 24u, 8u) && MTL_PIN(ampk_mtl_op_args, wq_off, 32u, 8u) &&
+    MTL_PIN(ampk_mtl_op_args, ws_off, 40u, 8u) && MTL_PIN(ampk_mtl_op_args, aux_off, 48u, 8u) &&
+    MTL_PIN(ampk_mtl_op_args, kv_base_off, 56u, 8u) && MTL_PIN(ampk_mtl_op_args, kv_side_stride, 64u, 8u) &&
+    MTL_PIN(ampk_mtl_op_args, kv_head_stride, 72u, 8u) && MTL_PIN(ampk_mtl_op_args, in0_stride, 80u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, in1_stride, 84u, 4u) && MTL_PIN(ampk_mtl_op_args, out_stride, 88u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, op, 92u, 4u) && MTL_PIN(ampk_mtl_op_args, flags, 96u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, n_rows, 100u, 4u) && MTL_PIN(ampk_mtl_op_args, pos, 104u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, dim0, 108u, 4u) && MTL_PIN(ampk_mtl_op_args, dim1, 112u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, dim2, 116u, 4u) && MTL_PIN(ampk_mtl_op_args, dt, 120u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, layout, 124u, 4u) && MTL_PIN(ampk_mtl_op_args, kv_row_bytes, 128u, 4u) &&
+    MTL_PIN(ampk_mtl_op_args, f0, 132u, 4u) &&
+    sizeof(ampk_mtl_e3_op_desc) == 328u && MTL_PIN(ampk_mtl_e3_op_desc, a, 0u, 144u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, r2_off, 144u, 8u) && MTL_PIN(ampk_mtl_e3_op_desc, r3_off, 152u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, r0_gpu_off, 160u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, kv_layer_stride, 168u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, kv_side_stride, 176u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, kv_head_stride, 184u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, kv_row_bytes, 192u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, emb, 196u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, heads, 200u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, kvh, 204u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, hd, 208u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, rope_mode, 212u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, kv_fmt, 216u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, pos, 220u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, n_rows, 224u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, pad_m, 228u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, pipe, 232u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, gx, 236u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, gy, 240u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, tx, 244u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, w_sp, 248u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, aux_sp, 252u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, w_vid, 256u, 4u) && MTL_PIN(ampk_mtl_e3_op_desc, aux_vid, 260u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_op_desc, op64, 264u, 64u) &&
+    sizeof(ampk_mtl_e3_logits_in) == 72u && MTL_PIN(ampk_mtl_e3_logits_in, row_off, 0u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_logits_in, gpu_off, 8u, 8u) && MTL_PIN(ampk_mtl_e3_logits_in, r4_off, 16u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_logits_in, log_off, 24u, 8u) && MTL_PIN(ampk_mtl_e3_logits_in, row_str, 32u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_logits_in, n, 36u, 4u) && MTL_PIN(ampk_mtl_e3_logits_in, dt, 40u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_logits_in, d0, 44u, 4u) && MTL_PIN(ampk_mtl_e3_logits_in, d1, 48u, 4u) &&
+    MTL_PIN(ampk_mtl_e3_logits_in, lay, 52u, 4u) && MTL_PIN(ampk_mtl_e3_logits_in, wq, 56u, 8u) &&
+    MTL_PIN(ampk_mtl_e3_logits_in, ws, 64u, 8u),
+    "metal_native.aln & ml_mobile_metal_native.aln LP64 struct layout & field-width pin");
 #undef MTL_PIN
 
 _Static_assert(
     AMPK_META_PREFIX_BYTES == 512u && AMPK_TENSORS_HEADER == 16u && AMPK_TENSOR_ENTRY == 64u &&
     AMPK_SPAN_ENTRY == 16u && AMPK_PLAN_HEADER == 16u && AMPK_PROGRAM_ENTRY == 16u &&
     AMPK_VIEW_ENTRY == 32u && AMPK_OP_ENTRY == 64u &&
+    AMPK_MEMPLAN_HEADER == 16u && AMPK_BUFFER_ENTRY == 32u && AMPK_B_OFFSET == 8u &&
+    AMPK_V_OFFSET == 8u && AMPK_V_STRIDE == 16u && AMPK_O_F32 == 56u && AMPK_LAYOUT_GGUF == 0 &&
+    AMPK_A8_32_BYTES == 36u && AMPK_A8_256_BYTES == 276u &&
+    AMPK_OPF_QUANT_A8_32 == 1u && AMPK_OPF_QUANT_A8_256 == 2u && AMPK_MTL_F_CHECK_FINITE == 65536u &&
+    AMPK_MTL_PIPE_EMBED == 0 && AMPK_MTL_PIPE_NORM == 1 && AMPK_MTL_PIPE_HEAD_RMSNORM == 2 &&
+    AMPK_MTL_PIPE_QUANT_A8 == 3 && AMPK_MTL_PIPE_MATMUL_DECODE == 4 && AMPK_MTL_PIPE_MATMUL_PREFILL == 5 &&
+    AMPK_MTL_PIPE_ELEM == 6 && AMPK_MTL_PIPE_ROPE == 7 && AMPK_MTL_PIPE_KV_WRITE == 8 &&
+    AMPK_MTL_PIPE_ATTN == 9 && AMPK_FTZ_TINY_BEFORE_ROUNDING == 0 && AMPK_MTL_PROF_NONE == 0 &&
     AMPK_KIND_TEXT == 1 && AMPK_M_MODEL_KIND == 0u && AMPK_M_EMBED == 44u && AMPK_M_HEADS == 52u &&
     AMPK_M_KV_HEADS == 56u && AMPK_M_HEAD_DIM == 60u && AMPK_M_VOCAB == 64u && AMPK_M_P == 72u &&
     AMPK_M_KV_FORMAT == 76u && AMPK_P_PROGRAMS == 0u && AMPK_P_OPS == 4u && AMPK_P_VIEWS == 8u &&
@@ -216,9 +267,8 @@ static int mtl_pair_compatible(const ampk_metal_qual_entry *a, const ampk_metal_
            mtl_sop(a->mtl_device_name, b->mtl_device_name, 0);
 }
 
-static int mtl_strcmp(const char *a, const char *b) {
-    while (*a && *a == *b) { a++; b++; }
-    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+MTL_NOINLINE int mtl_strcmp(const char *a, const char *b) {
+    return (int)ampk_mtl_e3_strcmp(a, b);
 }
 
 static int mtl_qual_cmp(const ampk_metal_qual_entry *a, const ampk_metal_qual_entry *b) {
@@ -397,14 +447,9 @@ int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_nam
 void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason,
                            uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe) {
     if (!st) return;
-    AMPK_MEMSET(st, 0, sizeof(*st));
-    st->active = active;
-    st->profile = (active && qe) ? qe->profile : AMPK_MTL_PROF_NONE;
-    st->fallback_reason = reason;
-    st->object_created = obj_created;
-    st->residual_bytes = residual;
+    uint64_t io[4] = {(uint64_t)active, (uint64_t)reason, (uint64_t)obj_created, residual};
+    (void)ampk_mtl_e3_fill_stats_hdr(st, (int64_t)sizeof(*st), qe, qe ? (int64_t)sizeof(*qe) : 0, io, 32);
     if (qe) {
-        st->allowance_bytes = qe->allowance_bytes;
         mtl_str_copy(st->gpu_family, sizeof(st->gpu_family), qe->gpu_family);
         mtl_str_copy(st->os_build, sizeof(st->os_build), qe->os_build);
     }
@@ -596,7 +641,7 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
         for (int tries = 0; tries < 2 && !fp_ok; tries++) {
             uint64_t fp_after = 0u;
             if (ampk_metal_test_measure_footprint(&fp_after) &&
-                !(fp_after > fp_before && (fp_after - fp_before) > limit)) fp_ok = 1;
+                !ampk_mtl_e3_fp_over_limit((int64_t)limit, 0, (int64_t)fp_before, (int64_t)fp_after)) fp_ok = 1;
         }
         if (!fp_ok) {
             reason = AMPK_MTL_REJ_FOOTPRINT; rc = AMPK_ERR_MEMORY;
@@ -633,17 +678,13 @@ int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
     const float *logits = (const float *)(const void *)m->role_ptr[AMPK_ROLE_LOGITS_OUT];
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
     if (!logits || vocab == 0u) return AMPK_ERR_BACKEND;
-    if (!ampk_is_finite(logits[0])) return AMPK_ERR_NONFINITE;
-    float best_v = logits[0];
-    uint32_t best_i = 0u;
-    for (uint32_t i = 1u; i < vocab; i++) {
-        float v = logits[i];
-        if (!ampk_is_finite(v)) return AMPK_ERR_NONFINITE;
-        if (v > best_v) { best_v = v; best_i = i; }
-    }
-    ctrl->argmax_idx = best_i;
-    ctrl->argmax_val = best_v;
-    *out_token = (int32_t)best_i;
+    uint32_t out[2] = {0u, 0u};
+    int64_t rc = ampk_mtl_e3_argmax_f32_bits(logits, (int64_t)vocab * 4, out, 8, (int64_t)vocab);
+    if (rc == -2) return AMPK_ERR_NONFINITE;
+    if (rc != 0) return AMPK_ERR_BACKEND;
+    ctrl->argmax_idx = out[0];
+    ctrl->argmax_val = ampk_bits_f32(out[1]);
+    *out_token = (int32_t)out[0];
     return AMPK_OK;
 }
 
