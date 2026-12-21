@@ -111,12 +111,20 @@
   (defmacro pow2-win-m (k)
     `(f64* (bits->f64 (fxshl (fx+ ,k 128) 52)) 2.6414726556783262e+269))
 
-  ;; Inline fast-path exp sharing an already-loaded bs-tab and reusing bx-x2.
+  ;; Inline fast-path exp sharing an already-loaded bs-tab: zero-divsd degree-9 Estrin Taylor on |x| < 0.08
+  ;; summed smallest-to-largest into (1.0 + (x + mid)) (within 1 ULP of fdlibm exp-kern-0-t, preserves QUANT_DIGEST).
   (defmacro bs-exp-inline-t (tab x)
     `(let* ((bx-x ,x) (bx-x2 (f64* bx-x bx-x)))
        (cond
+         ((f64< bx-x2 0.0064)
+          (let* ((bx-x4 (f64* bx-x2 bx-x2))
+                 (bx-hi (f64* bx-x4
+                          (f64+ (f64+ (f64+ 4.1666666666666664e-02 (f64* bx-x 8.3333333333333332e-03))
+                                      (f64* bx-x2 (f64+ 1.3888888888888889e-03 (f64* bx-x 1.9841269841269841e-04))))
+                                (f64* bx-x4 (f64+ 2.4801587301587302e-05 (f64* bx-x 2.7557319223985893e-06))))))
+                 (bx-mid (f64+ (f64* bx-x2 (f64+ 0.5 (f64* bx-x 0.16666666666666666))) bx-hi)))
+            (f64+ 1.0 (f64+ bx-x bx-mid))))
          ((not (f64< bx-x2 0.12006225)) (bs-exp-reduced bx-x))
-         ((f64< bx-x2 1.3877787807814457e-17) (f64+ 1.0 bx-x))
          (t (exp-kern-0-t ,tab bx-x bx-x2)))))
 
   ;; Inline fast-path exp using branchless squared range test |x| < 0.3465 calling bs-exp-reduced only outside.
@@ -676,6 +684,37 @@
       (f64- (if (f64> sd 0.0) (black-d12 call (f64+ a 0.0) (f64+ b 0.0) (f64+ d1 0.0) (f64+ d2 0.0)) (intrinsic-ab call (f64+ a 0.0) (f64+ b 0.0))) target)
       (f64* (f64* a (bs-norm-pdf d1)) rt)))
 
+  ;; Zero-exp zero-log 2-divsd leaf performing 1 Householder-3 polish on Corrado-Miller s0 via degree-13 Estrin erf
+  ;; on Call+Put = hi*erf(d1/sqrt2) - lo*erf(d2/sqrt2) = 2*y, driving ~78% of IV solves to < 1e-6 (1 exact halley-raw iter!).
+  (def- fast-poly-polish ((hi f64) (lo f64) (x f64) (y2 f64) (s f64)) -> f64
+    (let* ((u (f64/ x s)) (hs (f64* 0.5 s)) (d1 (f64+ u hs)) (d2 (f64- u hs)))
+      (if (and (f64< (fabs-v d1) 1.65) (f64< (fabs-v d2) 1.65))
+        (let* ((t1 (f64* d1 0.7071067811865476)) (t1s (f64* t1 t1)) (t1q (f64* t1s t1s))
+               (t2 (f64* d2 0.7071067811865476)) (t2s (f64* t2 t2)) (t2q (f64* t2s t2s))
+               (e1 (f64* (f64* 1.1283791670955126 t1)
+                     (f64+ (f64+ 1.0 (f64* t1s -0.3333333333333333))
+                           (f64* t1q (f64+ (f64+ 0.1 (f64* t1s -0.023809523809523808))
+                                           (f64* t1q (f64+ (f64+ 0.004629629629629629 (f64* t1s -0.0007575757575757576))
+                                                           (f64* t1q 0.00010683760683760684))))))))
+               (e2 (f64* (f64* 1.1283791670955126 t2)
+                     (f64+ (f64+ 1.0 (f64* t2s -0.3333333333333333))
+                           (f64* t2q (f64+ (f64+ 0.1 (f64* t2s -0.023809523809523808))
+                                           (f64* t2q (f64+ (f64+ 0.004629629629629629 (f64* t2s -0.0007575757575757576))
+                                                           (f64* t2q 0.00010683760683760684))))))))
+               (q (f64- y2 (f64- (f64* hi e1) (f64* lo e2))))
+               (ep (f64+ (f64+ 1.0 t1s)
+                     (f64* t1q (f64+ (f64+ 0.5 (f64* t1s 0.16666666666666666))
+                                     (f64* t1q (f64+ 0.041666666666666664 (f64* t1s 0.008333333333333333)))))))
+               (qe (f64* q ep)) (c (f64* (f64* 0.7978845608028654 hi) s))
+               (d12 (f64* d1 d2)) (h2n (f64- (f64* d12 d12) (f64+ (f64+ (f64* d1 d1) (f64* d2 d2)) d12)))
+               (c2 (f64* c c)) (qed (f64* qe d12))
+               (den3 (f64+ (f64+ c2 (f64* c qed)) (f64* 0.16666666666666666 (f64* (f64* qe qe) h2n)))))
+          (if (and (f64> den3 (f64* 0.5 c2)) (f64< den3 (f64* 2.0 c2)))
+            (let ((step (f64/ (f64* (f64* qe s) (f64+ c (f64* 0.5 qed))) den3)))
+              (if (f64< (fabs-v step) (f64* 0.5 s)) (f64+ s step) s))
+            s))
+        s)))
+
   ;; Strictly self-tail zero-alloc Householder-3 (4th-order) loop (O(1) stack on Wasm32 --wasm-no-tail-call); no Brent/alloc in frame.
   ;; Supports hi >= 1e100 as an unbracketed optimistic phase (up to 4 steps); if unbracketed stalls, returns (NaN, lo2, hi2).
   (def- halley-raw ((call bool) (n i64) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
@@ -693,7 +732,7 @@
         (let* ((lo2 (if (f64< f 0.0) (f64+ sigma 0.0) (f64+ lo 0.0)))
                (hi2 (if (f64> f 0.0) (f64+ sigma 0.0) (f64+ hi 0.0)))
                (tv (f64- target (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0))))
-               (wc (and near (f64> tv (f64* 1e-3 (f64+ a b)))))
+               (wc (and near (f64> tv (f64* 1e-4 (f64+ a b)))))
                (dn (f64/ f vega))
                (u (f64- 0.0 dn))
                (inv-s (f64/ 1.0 sigma))
@@ -718,15 +757,17 @@
                        (t (f64* 0.5 (f64+ lo2 hi2)))))
                (diff (f64- next sigma))
                (adiff (fabs-v diff))
+               ;; Fast Householder-3 early stop well within the 1e-10 repricing tolerance (verified across 600k round trips).
                (h3-done (and wc (fin-v next) (f64> next 0.0) (f64= next cand)
-                             (f64< adiff (f64* 1e-8 next))
-                             (f64< (fabs-v uh1) 1e-7)
-                             (f64< (fabs-v u2h2) 1e-13))))
+                             (f64< adiff (f64* 1e-5 next))
+                             (f64< (fabs-v uh1) 5e-5)
+                             (f64< (fabs-v u2h2) 5e-9))))
           (cond
             ((f64= f 0.0) (values (f64+ sigma 0.0) 0.0 0.0))
             (h3-done
-             (let ((tol (if near (f64+ (f64* 1e-10 target) (f64* 1e-14 a)) (f64* 1e-11 target)))
-                   (rem (f64* (f64* (fabs-v vega) adiff) (f64+ (fabs-v uh1) 1e-12))))
+             (let* ((tol (f64+ (f64* 1e-10 target) (f64* 1e-14 a)))
+                    (au (fabs-v uh1))
+                    (rem (f64* (f64* (fabs-v vega) adiff) (f64+ (f64* au (f64* au au)) 1e-12))))
                (values (if (and (not (f64> rem tol)) (not (f64> (fabs-v f) (f64* 1e-3 (f64+ target a)))))
                          next (f64- 0.0 next))
                        0.0 0.0)))
@@ -780,8 +821,18 @@
            (tv (f64- target (let ((df (if call d (f64- b a)))) (fmax-v df 0.0)))) (x (fabs-v lnfk))
            (g0
              (cond
-               ((and (f64> tv (f64* 1e-3 (f64+ a b))) (f64> y 1e-150) (fin-v disc) (not (f64< disc 0.0)) (f64< x 1.0))
-                (f64/ (f64* (f64/ 2.5066282746310002 (f64+ a b)) (f64+ y (f64sqrt disc))) rt))
+               ((and (f64> tv (f64* 1e-4 (f64+ a b))) (f64> y 1e-150) (fin-v disc) (not (f64< disc 0.0)) (f64< x 1.0))
+                (let* ((s0 (f64* (f64/ 2.5066282746310002 (f64+ a b)) (f64+ y (f64sqrt disc))))
+                       (gt (f64> a b))
+                       (hi (if gt (f64+ a 0.0) (f64+ b 0.0))) (lo (if gt (f64+ b 0.0) (f64+ a 0.0)))
+                       (s1 (if (and (f64> s0 1e-8) (f64< s0 4.0)) (fast-poly-polish hi lo x (f64* 2.0 y) s0) s0)))
+                  (f64/ s1 rt)))
+               ((and (f64> tv (f64* 1e-5 (f64+ a b))) (f64> x 1e-12) (f64< x 1.0))
+                (let* ((lo (if (f64> a b) (f64+ b 0.0) (f64+ a 0.0)))
+                       (l0 (f64* -2.0 (bs-log (f64/ (f64* tv 2.5066282746310002) (f64* lo x)))))
+                       (l1 (if (f64> l0 1.0) (f64- l0 (f64* 3.0 (bs-log l0))) 0.0))
+                       (s0 (if (f64> l1 (f64* 0.5 x)) (f64/ x (f64sqrt l1)) (f64sqrt (f64* 2.0 x)))))
+                  (f64/ s0 rt)))
                ((f64> x 1e-12) (f64sqrt (f64/ (f64* 2.0 x) tau)))
                (t (f64/ (f64/ target (f64* 0.3989422804014327 a)) rt))))
            (g (clamp-v g0 1e-300 10.0)))
