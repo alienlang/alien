@@ -1838,6 +1838,31 @@
           (xa-be-a64-lower-blk-insts insts (fx+ i (car mhit)) n bstart air-fn ctx (cdr mhit))
           (xa-be-a64-lower-blk-insts-fuse insts i n bstart air-fn ctx st ins op0 c0))))))
 
+;; Fuse adjacent `(l.load|l.loadx (type f32|f64) ...)` + single-use 128-bit `(v.broadcast ...)` directly into
+;; scratch `v31` load + `v-dup-elt` (skipping dead scalar register/spill slot allocation).
+(def- xa-be-a64-try-load-vbcast (ins0 ins1 op0 op1 ctx st)
+  (if (not (and (or (equal op0 "l.load") (equal op0 "l.loadx")) (equal op1 "v.broadcast"))) nil
+    (let* ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1))
+           (a1 (xa-air-inst-args ins1))
+           (src1 (if (and (pairp a1) (eq (xa-air-v-op-tag (car a1)) 'imm-type)) (nth 1 a1) (car a1)))
+           (d0 (if (and (pairp d0s) (null (cdr d0s))) (car d0s) nil))
+           (d1 (if (and (pairp d1s) (null (cdr d1s))) (car d1s) nil))
+           (d0nm (if (null d0) "" (xa-air-v-dst-name d0)))
+           (ety (if (null d0) "" (str (xa-air-v-param-type d0))))
+           (d1ty (if (null d1) nil (xa-air-v-param-type d1)))
+           (vi (if (null d1ty) nil (xa-be-x64-vec-info d1ty))))
+      (if (not (and (or (equal ety "f32") (equal ety "f64")) (not (null vi)) (fx= (nth 3 vi) 16)
+                    (equal (nth 0 vi) ety) (pairp src1) (eq (xa-air-v-op-tag src1) 'var)
+                    (equal (xa-air-v-op-arg1 src1) d0nm) (equal (xa-be-a64-use-cnt-get (at ctx 8) d0nm) 1)))
+        nil
+        (let* ((lm (at ctx 2)) (vm (at ctx 3)) (fr (at ctx 4)) (dm (at ctx 1))
+               (d1-xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name d1) lm vm fr))
+               (rd (xa-be-a64-v-dst-reg d1-xloc 30))
+               (s0 (if (equal op0 "l.loadx")
+                     (xa-be-a64-emit-loadx-ex (cons 'fpr 31) (xa-air-inst-args ins0) ety nil lm vm fr dm st)
+                     (xa-be-a64-emit-load-ex (cons 'fpr 31) (xa-air-inst-args ins0) ety nil nil lm vm fr dm st))))
+          (xa-be-a64-v-put d1-xloc rd fr (xa-be-a64-e5 'v-dup-elt (xa-be-a64-v-arr-of d1ty) rd 31 0 s0)))))))
+
 ;; Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
 (def- xa-be-a64-lower-blk-insts-fuse (insts i n bstart air-fn ctx st ins op0 c0)
   (cond
@@ -1936,9 +1961,12 @@
               (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                      (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                 (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
-         (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
-                (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
-           (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
+         (let ((lv-s (if (and (fx= c0 108) (fx= c01 118)) (xa-be-a64-try-load-vbcast ins ins1 op0 op1 ctx st) nil)))
+           (if (not (null lv-s))
+             (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx lv-s)
+             (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
+                    (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
+               (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))))
     (t (let ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))) (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))))
 
 ;; Sequentially lower a block's non-fused instructions, gating 2-op isel fusions in O(1) on opcode strings.

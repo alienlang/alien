@@ -544,22 +544,18 @@
          (u1 (xa-lvf-pfx-used bi base blen u0)))
     (xa-lvf-pfx-pick base u1 k)))
 
-;; True when a direct `call`/`call.u` instruction has no attributes or ownership facts blocking AIR-L splicing
-;; (a `(ret-guard "fix")` attr is allowed iff the callee's return value is independently proved `"fix"` at the splice site).
-(def xa-air-opt-l-sl-call-attrs-ok-p (ins caller-vt)
-  (let* ((attrs (xa-air-inst-attrs ins))
-         (facts (xa-air-inst-facts ins))
-         (rg (xa-air-v-get-attr attrs "ret-guard")))
-    (and (not (xa-air-v-has-attr-p attrs "noinline"))
-         (not (xa-air-v-has-attr-p attrs "cap"))
-         (not (xa-air-v-has-attr-p attrs "caps"))
-         (not (xa-air-v-has-attr-p attrs "abi"))
-         (not (xa-air-v-has-attr-p attrs "handler"))
-         (not (xa-air-v-has-attr-p attrs "safepoint"))
-         (or (null rg) (equal (cdr rg) "fix"))
-         (not (xa-air-v-has-fact-p facts "unique"))
-         (not (xa-air-v-has-fact-p facts "consuming"))
+;; True when a direct `call`/`call.u` instruction has no attributes or ownership facts blocking AIR-L splicing;
+;; `allow-cons` permits `"consuming"` when the caller strips it on the non-`"unique"` continuation parameter.
+(def xa-air-opt-l-sl-call-attrs-ok-ex-p (ins caller-vt allow-cons)
+  (let* ((attrs (xa-air-inst-attrs ins)) (facts (xa-air-inst-facts ins)) (rg (xa-air-v-get-attr attrs "ret-guard")))
+    (and (not (xa-air-v-has-attr-p attrs "noinline")) (not (xa-air-v-has-attr-p attrs "cap"))
+         (not (xa-air-v-has-attr-p attrs "caps")) (not (xa-air-v-has-attr-p attrs "abi"))
+         (not (xa-air-v-has-attr-p attrs "handler")) (not (xa-air-v-has-attr-p attrs "safepoint"))
+         (or (null rg) (equal (cdr rg) "fix")) (not (xa-air-v-has-fact-p facts "unique"))
+         (or allow-cons (not (xa-air-v-has-fact-p facts "consuming")))
          (not (xa-air-opt-h-inline-dsts-unique-p (xa-air-inst-dsts ins) caller-vt)))))
+;; Wrapper over `xa-air-opt-l-sl-call-attrs-ok-ex-p` rejecting `"consuming"` call facts.
+(def xa-air-opt-l-sl-call-attrs-ok-p (ins caller-vt) (xa-air-opt-l-sl-call-attrs-ok-ex-p ins caller-vt nil))
 
 ;; Tighten `[lo . hi]` range `r` of var `vn` using dominating single-pred branch bounds `(lo-m . hi-m)` in `dom-b`.
 (def- xa-air-opt-l-sl-apply-dom-b (vn r dom-b)

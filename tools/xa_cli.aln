@@ -67,8 +67,8 @@
     "xa_air_opt_sroa.aln" "xa_air_opt_ipa.aln" "xa_air_opt_ipa_ret.aln"
     "xa_air_opt_airl_a.aln" "xa_air_opt_airl_a2.aln"
     "xa_air_opt_licm.aln"
-    "xa_air_opt_loop.aln"
-    "xa_air_opt_loop_vec.aln" "xa_air_opt_loop_vec_u8.aln" "xa_air_opt_loop_vec_f32.aln" "xa_air_opt_loop_vec_f32_b.aln"
+    "xa_air_opt_loop.aln" "xa_air_opt_loop_inv.aln"
+    "xa_air_opt_loop_vec.aln" "xa_air_opt_loop_vec_u8.aln" "xa_air_opt_loop_vec_f32.aln" "xa_air_opt_loop_vec_f32_b.aln" "xa_air_opt_loop_vec_f32_c.aln"
     "xa_air_opt_loop_slp.aln" "xa_air_opt_vec_alias.aln" "xa_air_opt_loop_bw.aln"
     "xa_air_opt_kb.aln"
     "xa_air_opt_airl_c.aln" "xa_air_opt_airl_b.aln"
@@ -92,7 +92,7 @@
     "xa_be_a64.aln" "xa_be_a64_asm_a.aln" "xa_be_a64_asm_b.aln" "xa_be_a64_elf.aln" "xa_be_a64_abi.aln" "xa_be_a64_isel_a.aln" "xa_be_a64_isel_b.aln"
     "xa_be_a64_term.aln" "xa_be_a64_api_a.aln" "xa_be_a64_api_b.aln" "xa_be_a64_peep.aln" "xa_be_a64_prog_a.aln" "xa_be_a64_prog_b.aln" "xa_be_a64_media_leaf.aln" "xa_be_a64_r5_leaf.aln" "xa_be_a64_r5_leaf_b.aln" "xa_be_a64_tramp.aln"
     "xa_be_wasm.aln"
-    "xa_be_wasm_isel.aln" "xa_be_wasm_isel_b.aln" "xa_be_wasm_vec.aln" "xa_be_wasm_vec_b.aln" "xa_be_wasm_diet.aln" "xa_be_wasm_cfg.aln" "xa_be_wasm_media_leaf.aln" "xa_be_wasm_r5_leaf.aln"
+    "xa_be_wasm_isel.aln" "xa_be_wasm_isel_b.aln" "xa_be_wasm_vec.aln" "xa_be_wasm_vec_b.aln" "xa_be_wasm_vec_c.aln" "xa_be_wasm_diet.aln" "xa_be_wasm_cfg.aln" "xa_be_wasm_media_leaf.aln" "xa_be_wasm_r5_leaf.aln"
     "xa_comp_mac.aln"
     "xa_comp_mac_struct.aln" "xa_comp_newtype.aln"
     "xa_comp_mac_match.aln"
@@ -856,6 +856,11 @@
        (cons "cli" (cat mt-flag " cannot be combined with " nc-flag)))
       ((and (not (null (get opts "assemble"))) (not (xac-has-action-after-assemble opts)) (not (null mt-flag)))
        (cons "cli" (cat mt-flag " cannot be combined with --assemble")))
+      ((and (or wasm (xac-obj-mode-p opts)) (get opts "profile"))
+       (cons "cli" (cat (if (get opts "profile-json") "--profile-json" "--profile")
+                        " is only supported on Linux ELF64 --bin/--out-elf builds (not --out-obj/--link-* or wasm32)")))
+      ((and (or wasm (xac-obj-mode-p opts)) (not (null (get opts "trace"))))
+       (cons "cli" "--trace is only supported on Linux ELF64 --bin/--out-elf builds (not --out-obj/--link-* or wasm32)"))
       ((and (not (xac-elf-exe-target-p opts)) (not (null (get opts "bin")))
             (not (and (or (not (null (get opts "xao-cache"))) (get opts "auto-xao")) (xac-xao-target-p opts))))
        (cons "compile" (cat "--out-elf is not supported on " tgt " (" (xac-obj-only-hint opts) ")")))

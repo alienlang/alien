@@ -459,7 +459,8 @@
          (f10 (check-umulhs-tree-nodup alien js node bun work))
          (f11 (check-wasm-fma-fastpath alien js node bun work))
          (f12 (check-w4d-wasm alien js node bun work))
-         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) (fx+ (fx+ f8 f9) (fx+ f10 (fx+ f11 f12))))))))
+         (f13 (check-w4e-par64 alien js node bun work))
+         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) (fx+ (fx+ f8 f9) (fx+ f10 (fx+ f11 (fx+ f12 f13)))))))))
     (print (if (fx= tot 0) "wasm32_simd_2x128_test: PASS" (cat "wasm32_simd_2x128_test: FAIL (" (str tot) " check(s))")))
     (if (fx= tot 0) 0 1)))
 
@@ -897,75 +898,82 @@
     ((fx<= n 0) p)
     (t (w4d-skip-u32s s (w4d-skip-u32 s p end) end (fx- n 1)))))
 
-;; Walk one Wasm Code body `[p..end)` enforcing structured control (`'blk`/`'if`/`'if-else`/`'try`/`'catch`/`'catch-all`), `nloc`, and `tot-fn`.
-;; Returns `(list simd-count bad-call unknown-op)`, failing closed on unknown ops, bad LEB/blocktype/lanes/align/locals, or bad calls.
-(def- w4d-scan-body ((s str) (p i64) (end i64) names (nloc i64) (tot-fn i64) (chk-bad bool) (simd i64) (bad bool) stk)
+;; Walk one Wasm Code body `[p..end)` enforcing structured control (`'blk`/`'lp`/`'if`/`'if-else`/`'try`/`'catch`/`'catch-all`), `nloc`, and `tot-fn`.
+;; `targ-sub`: `-1` counts all SIMD128 ops, `>= 0` counts SIMD128 sub-op (`chk-bad` flags hits at O(1) `ldepth > 0`), `<= -2` counts direct calls to `-2 - targ-sub`.
+(def- w4d-scan-body-sub ((s str) (p i64) (end i64) names (nloc i64) (tot-fn i64) (chk-bad bool) (targ-sub i64) (simd i64) (bad bool) stk (ldepth i64))
   (if (or (fx< p 0) (fx>= p end)) (list simd bad t)
     (let ((op (byte s p)) (p1 (fx+ p 1)))
       (cond
         ((fx= op 253)
          (bind ((sub-op i64) (q i64)) (wb/rd-u32 s p1 end)
            (if (or (fx< q 0) (not (w4d-simd-op-p sub-op))) (list simd bad t)
-             (let ((nx (w4d-simd-next s sub-op q end)))
-               (if (fx< nx 0) (list simd bad t) (w4d-scan-body s nx end names nloc tot-fn chk-bad (fx+ simd 1) bad stk))))))
+             (let* ((nx (w4d-simd-next s sub-op q end))
+                    (hit (or (fx= targ-sub -1) (and (fx>= targ-sub 0) (fx= sub-op targ-sub))))
+                    (sc1 (if hit (fx+ simd 1) simd))
+                    (b1 (if (and hit chk-bad (fx>= targ-sub 0)) (or bad (fx> ldepth 0)) bad)))
+               (if (fx< nx 0) (list simd bad t) (w4d-scan-body-sub s nx end names nloc tot-fn chk-bad targ-sub sc1 b1 stk ldepth))))))
         ((or (fx= op 16) (fx= op 18))
          (bind ((fidx i64) (q i64)) (wb/rd-u32 s p1 end)
            (if (or (fx< q 0) (fx>= fidx tot-fn)) (list simd bad t)
-             (let ((is-bad (if chk-bad (or bad (not (has names fidx)) (s/contains (get names fidx) "bvh8-aabb8")) bad)))
-               (w4d-scan-body s q end names nloc tot-fn chk-bad simd is-bad stk)))))
+             (let ((is-bad (if (and chk-bad (fx< targ-sub 0)) (or bad (not (has names fidx)) (s/contains (get names fidx) "bvh8-aabb8")) bad))
+                   (sc1 (if (and (fx<= targ-sub -2) (fx= fidx (fx- -2 targ-sub))) (fx+ simd 1) simd)))
+               (w4d-scan-body-sub s q end names nloc tot-fn chk-bad targ-sub sc1 is-bad stk ldepth)))))
         ((and (fx>= op 32) (fx<= op 34))
          (bind ((lidx i64) (q i64)) (wb/rd-u32 s p1 end)
            (if (or (fx< q 0) (fx>= lidx nloc)) (list simd bad t)
-             (w4d-scan-body s q end names nloc tot-fn chk-bad simd bad stk))))
+             (w4d-scan-body-sub s q end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))))
         ((fx= op 11)
          (if (null stk) (list simd bad (not (fx= p1 end)))
-           (w4d-scan-body s p1 end names nloc tot-fn chk-bad simd bad (cdr stk))))
+           (w4d-scan-body-sub s p1 end names nloc tot-fn chk-bad targ-sub simd bad (cdr stk)
+             (if (eq (car stk) 'lp) (fx- ldepth 1) ldepth))))
         ((fx= op 5)
          (if (and (pairp stk) (eq (car stk) 'if))
-           (w4d-scan-body s p1 end names nloc tot-fn chk-bad simd bad (cons 'if-else (cdr stk)))
+           (w4d-scan-body-sub s p1 end names nloc tot-fn chk-bad targ-sub simd bad (cons 'if-else (cdr stk)) ldepth)
            (list simd bad t)))
         ((fx= op 6)
-         (w4d-scan-body s (w4d-skip-blocktype s p1 end) end names nloc tot-fn chk-bad simd bad (cons 'try stk)))
+         (w4d-scan-body-sub s (w4d-skip-blocktype s p1 end) end names nloc tot-fn chk-bad targ-sub simd bad (cons 'try stk) ldepth))
         ((fx= op 7)
          (if (and (pairp stk) (or (eq (car stk) 'try) (eq (car stk) 'catch)))
-           (w4d-scan-body s (w4d-skip-u32 s p1 end) end names nloc tot-fn chk-bad simd bad (cons 'catch (cdr stk)))
+           (w4d-scan-body-sub s (w4d-skip-u32 s p1 end) end names nloc tot-fn chk-bad targ-sub simd bad (cons 'catch (cdr stk)) ldepth)
            (list simd bad t)))
         ((fx= op 25)
          (if (and (pairp stk) (or (eq (car stk) 'try) (eq (car stk) 'catch)))
-           (w4d-scan-body s p1 end names nloc tot-fn chk-bad simd bad (cons 'catch-all (cdr stk)))
+           (w4d-scan-body-sub s p1 end names nloc tot-fn chk-bad targ-sub simd bad (cons 'catch-all (cdr stk)) ldepth)
            (list simd bad t)))
         ((fx= op 24)
          (if (and (pairp stk) (eq (car stk) 'try))
-           (w4d-scan-body s (w4d-skip-u32 s p1 end) end names nloc tot-fn chk-bad simd bad (cdr stk))
+           (w4d-scan-body-sub s (w4d-skip-u32 s p1 end) end names nloc tot-fn chk-bad targ-sub simd bad (cdr stk) ldepth)
            (list simd bad t)))
         ((or (fx= op 0) (fx= op 1) (fx= op 15) (fx= op 26) (fx= op 27)
              (and (fx>= op 69) (fx<= op 196)) (fx= op 209))
-         (w4d-scan-body s p1 end names nloc tot-fn chk-bad simd bad stk))
+         (w4d-scan-body-sub s p1 end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
         ((or (fx= op 2) (fx= op 3) (fx= op 4))
-         (w4d-scan-body s (w4d-skip-blocktype s p1 end) end names nloc tot-fn chk-bad simd bad (cons (if (fx= op 4) 'if 'blk) stk)))
+         (w4d-scan-body-sub s (w4d-skip-blocktype s p1 end) end names nloc tot-fn chk-bad targ-sub simd bad
+           (cons (cond ((fx= op 4) 'if) ((fx= op 3) 'lp) (t 'blk)) stk)
+           (if (fx= op 3) (fx+ ldepth 1) ldepth)))
         ((or (fx= op 63) (fx= op 64) (fx= op 208))
-         (w4d-scan-body s (w4d-skip-fix p1 end 1) end names nloc tot-fn chk-bad simd bad stk))
+         (w4d-scan-body-sub s (w4d-skip-fix p1 end 1) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
         ((or (fx= op 8) (fx= op 9) (fx= op 12) (fx= op 13) (and (fx>= op 35) (fx<= op 38)) (fx= op 210))
-         (w4d-scan-body s (w4d-skip-u32 s p1 end) end names nloc tot-fn chk-bad simd bad stk))
+         (w4d-scan-body-sub s (w4d-skip-u32 s p1 end) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
         ((fx= op 65)
          (bind ((_v i64) (q i64)) (wb/rd-s32 s p1 end)
-           (w4d-scan-body s (if (fx< q 0) -1 q) end names nloc tot-fn chk-bad simd bad stk)))
+           (w4d-scan-body-sub s (if (fx< q 0) -1 q) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth)))
         ((fx= op 66)
          (bind ((_lo i64) (_hi i64) (q i64)) (wb/rd-s64 s p1 end)
-           (w4d-scan-body s (if (fx< q 0) -1 q) end names nloc tot-fn chk-bad simd bad stk)))
+           (w4d-scan-body-sub s (if (fx< q 0) -1 q) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth)))
         ((fx= op 14)
          (bind ((cnt i64) (q i64)) (wb/rd-u32 s p1 end)
            (if (fx< q 0) (list simd bad t)
-             (w4d-scan-body s (w4d-skip-u32s s q end (fx+ cnt 1)) end names nloc tot-fn chk-bad simd bad stk))))
+             (w4d-scan-body-sub s (w4d-skip-u32s s q end (fx+ cnt 1)) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))))
         ((or (fx= op 17) (fx= op 19))
-         (w4d-scan-body s (w4d-skip-2u32 s p1 end) end names nloc tot-fn chk-bad simd bad stk))
+         (w4d-scan-body-sub s (w4d-skip-2u32 s p1 end) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
         ((and (fx>= op 40) (fx<= op 62))
-         (w4d-scan-body s (w4d-skip-memarg-a s p1 end (w4d-mem-align op)) end names nloc tot-fn chk-bad simd bad stk))
+         (w4d-scan-body-sub s (w4d-skip-memarg-a s p1 end (w4d-mem-align op)) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
         ((fx= op 28)
          (bind ((cnt i64) (q i64)) (wb/rd-u32 s p1 end)
-           (w4d-scan-body s (if (fx< q 0) -1 (w4d-skip-fix q end cnt)) end names nloc tot-fn chk-bad simd bad stk)))
-        ((fx= op 67) (w4d-scan-body s (w4d-skip-fix p1 end 4) end names nloc tot-fn chk-bad simd bad stk))
-        ((fx= op 68) (w4d-scan-body s (w4d-skip-fix p1 end 8) end names nloc tot-fn chk-bad simd bad stk))
+           (w4d-scan-body-sub s (if (fx< q 0) -1 (w4d-skip-fix q end cnt)) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth)))
+        ((fx= op 67) (w4d-scan-body-sub s (w4d-skip-fix p1 end 4) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
+        ((fx= op 68) (w4d-scan-body-sub s (w4d-skip-fix p1 end 8) end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth))
         ((fx= op 252)
          (bind ((sub-op i64) (q i64)) (wb/rd-u32 s p1 end)
            (if (fx< q 0) (list simd bad t)
@@ -978,8 +986,12 @@
                          ((fx= sub-op 11) (w4d-skip-fix q end 1))
                          ((or (fx= sub-op 12) (fx= sub-op 14)) (w4d-skip-2u32 s q end))
                          (t -1))))
-               (w4d-scan-body s nx end names nloc tot-fn chk-bad simd bad stk)))))
+               (w4d-scan-body-sub s nx end names nloc tot-fn chk-bad targ-sub simd bad stk ldepth)))))
         (t (list simd bad t))))))
+
+;; Thin wrapper over `w4d-scan-body-sub` counting all SIMD128 instructions (`targ-sub = -1`).
+(def- w4d-scan-body ((s str) (p i64) (end i64) names (nloc i64) (tot-fn i64) (chk-bad bool) (simd i64) (bad bool) stk)
+  (w4d-scan-body-sub s p end names nloc tot-fn chk-bad -1 simd bad stk 0))
 
 ;; Scan ALL Code bodies for structural/local/call/SIMD128 validity and track per-fn SIMD counts for the two Wave-4D targets.
 (def- w4d-check-bodies ((s str) codes ftypes tparams (fid i64) (tot-fn i64) names (w-simd i64) (w-bad bool) (a-simd i64) (unk bool) (w-seen i64) (a-seen i64))
@@ -1092,8 +1104,8 @@
                                 (fx= (vec-ref ca 0) 0)
                                 (s/contains wk-air "lv-avx2-sl") (s/contains wk-air "v.fma")
                                 (not (s/contains wk-air "bvh8-aabb8-mask"))
-                                (s/contains ab-air "lvf_il"))
-                         "w4d caller-scoped AIR-L & opt-notes (0 wide_simd fallbacks, inlined bvh8-inline-walk!, aabb4-buf! lvf_il)"
+                                (s/contains ab-air "lvf_ml"))
+                         "w4d caller-scoped AIR-L & opt-notes (0 wide_simd fallbacks, inlined bvh8-inline-walk!, aabb4-buf! lvf_ml)"
                          (cat (vec-ref ca 2) nj))
                        (ck (and (fx>= w-simd 30) (not w-bad) (not w-unk) (fx>= a-simd 30) (fx= w-seen 1) (fx= a-seen 1)
                                 neg-simd neg-eof neg-u32 neg-end neg-blk-else neg-dup-else neg-bt neg-unres neg-trunc-mod neg-bad-imp neg-dup-code neg-bad-lim neg-bad-mem neg-dup-fid neg-dup-name neg-bad-exp-utf8 neg-empty-glob neg-bad-lane neg-bad-shuf neg-bad-local-after-simd pos-ok)
@@ -1122,6 +1134,619 @@
                       (ck (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) want))
                         "bun w4d wasm32 -O2 == .expected" (cat (vec-ref r2 1) (vec-ref r2 2))))))))
     (fx+ f0 (fx+ fv (fx+ f1 f2)))))
+
+;; Build `n` public dummy functions in O(n) via `strbuf` to trigger parallel M4b (`>= 64` or `> 2048` fns).
+(def- w4e-mk-dummies ((i i64) (n i64) sb) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((si (str i)))
+      (w4e-mk-dummies (fx+ i 1) n
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "(def w4e-d") si) " ((x i64)) -> i64 (fx+ x ") si) "))\n")))))
+
+;; Discover an AArch64-capable `objdump` or `llvm-objdump`, returning `(cons path disasm-flag)` (`(cons "" "")` if none).
+(def- find-a64-objdump ((cands list)) -> (pair str str) (!exec !fs-ro)
+  (if (null cands) (cons "" "")
+    (let* ((c (car cands))
+           (p (if (equal (sub c 0 1) "/")
+                (if (fx= (vec-ref (sh/exec-cmd (list "/bin/sh" "-c" (cat "[ -x '" c "' ]")) "") 0) 0) c "")
+                (find-bin c)))
+           (llvm-p (s/contains c "llvm-objdump"))
+           (probe (if llvm-p "--version" "-i")))
+      (if (and (fx> (len p) 0) (s/contains (vec-ref (sh/exec-cmd (list p probe) "") 1) "aarch64"))
+        (cons p (if llvm-p "--disassemble-symbols=" "--disassemble="))
+        (find-a64-objdump (cdr cands))))))
+
+;; Build a synthetic `ndum`-dummy-fn + `bvh8-aabb8-mask` + mutating `w4e-aabb8-st!` + `w4e-col!`/`w4e-col!__pwf` collision module.
+(def- w4e-par-src ((ndum i64)) -> str
+  (let ((defs (w4e-mk-dummies 0 ndum (strbuf-new (fx* ndum 48))))
+        (last (str (fx- ndum 1))))
+    (cat defs
+      (cat "(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))\n"
+      (cat "(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))\n"
+      (cat "(def- bvh8-aabb8-mask ((i i64) (off i64) (b8 &f32-vec) (mask i64) (nox f64) (noy f64) (noz f64) (ix f64) (iy f64) (iz f64) (bt f64)) -> i64\n"
+      (cat "  (if (fx>= i 8) mask (let* ((k (fx+ off i)) (tx0 (f32-fma (f32-vec-ref b8 k) ix nox)) (tx1 (f32-fma (f32-vec-ref b8 (fx+ k 8)) ix nox)) (ty0 (f32-fma (f32-vec-ref b8 (fx+ k 16)) iy noy)) (ty1 (f32-fma (f32-vec-ref b8 (fx+ k 24)) iy noy)) (tz0 (f32-fma (f32-vec-ref b8 (fx+ k 32)) iz noz)) (tz1 (f32-fma (f32-vec-ref b8 (fx+ k 40)) iz noz)) (t0 (fmax (fmax (fmin tx0 tx1) (fmin ty0 ty1)) (fmin tz0 tz1))) (te (fmin (fmin (fmax tx0 tx1) (fmax ty0 ty1)) (fmax tz0 tz1))) (m1 (if (f64< (fmax t0 0.0) (fmin te bt)) (fxor mask (fxshl 1 i)) mask))) (bvh8-aabb8-mask (fx+ i 1) off b8 m1 nox noy noz ix iy iz bt))))\n"
+      (cat "(def- w4e-tiny ((s i64)) -> i64 (fx* 48 (fxand s 3)))\n"
+      (cat "(def- walk64 ((s i64) (n i64) (b8 &f32-vec) (acc i64) (nox f64) (noy f64) (noz f64) (ix f64) (iy f64) (iz f64) (bt f64)) -> i64\n"
+      (cat "  (if (fx>= s n) acc (walk64 (fx+ s 1) n b8 (fx+ acc (bvh8-aabb8-mask 0 (w4e-tiny s) b8 0 nox noy noz ix iy iz bt)) nox noy noz ix iy iz bt)))\n"
+      (cat "(def- w4e-aabb8-st! ((i i64) (off i64) (b8 &f32-vec) (pk !f32-vec) (k0 f64) (k1 f64)) -> !f32-vec\n"
+      (cat "  (if (fx>= i 8) pk (w4e-aabb8-st! (fx+ i 1) off b8 (f32-vec-set pk i (f32-fma (f32-vec-ref b8 (fx+ off i)) k0 k1)) k0 k1)))\n"
+      (cat "(def- walk-st! ((s i64) (n i64) (b8 &f32-vec) (pk !f32-vec) (k0 f64) (k1 f64)) -> !f32-vec\n"
+      (cat "  (if (fx>= s n) pk (let* (((p1 !f32-vec) (w4e-aabb8-st! 0 (fx* s 8) b8 pk k0 k1)) (q (f64->int (f32-vec-ref p1 0)))) (walk-st! (fx+ s 1) n b8 p1 k0 (if (fixnump q) k1 0.0)))))\n"
+      (cat "(def- w4e-col! ((i i64) (off i64) (b8 &f32-vec) (pk !f32-vec) (k0 f64) (k1 f64)) -> !f32-vec\n"
+      (cat "  (if (fx>= i 8) pk (w4e-col! (fx+ i 1) off b8 (f32-vec-set pk i (f32-fma (f32-vec-ref b8 (fx+ off i)) k0 k1)) k0 k1)))\n"
+      (cat "(def w4e-col!__pwf ((x i64)) -> i64 (fx+ x 77777))\n"
+      (cat "(def- walk-col! ((s i64) (n i64) (b8 &f32-vec) (pk !f32-vec) (k0 f64) (k1 f64)) -> !f32-vec\n"
+      (cat "  (if (fx>= s n) pk (let* (((p1 !f32-vec) (w4e-col! 0 (fx* s 8) b8 pk k0 k1)) (q (f64->int (f32-vec-ref p1 0)))) (walk-col! (fx+ s 1) n b8 p1 k0 (if (fixnump q) k1 0.0)))))\n"
+      (cat "(def- w4e-ap1 (f (x f64)) -> f64 (f x))\n"
+      (cat "(def- w4e-clo-lp ((i i64) (n i64) (b8 &f32-vec) (k0 f64) (acc f64)) -> f64\n"
+      (cat "  (if (fx>= i n) acc (let ((cl (lambda ((z f64)) (f64+ z k0)))) (w4e-clo-lp (fx+ i 1) n b8 k0 (f64+ acc (w4e-ap1 cl (f32-vec-ref b8 i)))))))\n"
+      (cat "(def- fill64! ((i i64) (n i64) (b !f32-vec)) -> !f32-vec (if (fx>= i n) b (fill64! (fx+ i 1) n (f32-vec-set b i (if (fx= (fxand (fx/ (fxmod i 48) 8) 1) 0) 0.5 2.5)))))\n"
+      (cat "(def run64 ((n i64)) -> str (let* ((b8 (fill64! 0 256 (f32-vec-make 256 0.0))) ((p0 !f32-vec) (walk-st! 0 n b8 (f32-vec-make 16 0.0) 1.5 0.25)) (ps (with-arena (let (((p2 !f32-vec) (walk-st! 0 2 b8 p0 1.0 0.5))) (f64->int (f64* (f32-vec-ref p2 3) 16.0))))) ((c0 !f32-vec) (walk-col! 0 2 b8 (f32-vec-make 16 0.0) 2.0 1.0)) (cv (f64->int (f64* (f32-vec-ref c0 0) 16.0))) (cu (w4e-col!__pwf 123)) (clv (f64->int (f64* (w4e-clo-lp 0 16 b8 0.25 0.0) 4.0))) (w (fx+ (fx+ (w4e-d0 1) (w4e-d"
+      (cat last " 1)) (fx+ ps (walk64 0 8 b8 0 -0.25 -0.25 -0.25 1.0 1.0 1.0 4.0))))) (cat (str w) (cat \":\" (cat (str cv) (cat \":\" (cat (str cu) (cat \":\" (str clv)))))))))\n(print (run64 4))\n")))))))))))))))))))))))))
+
+;; Find all function indices in `names` equal to `target` for keys in `ks`, returning `(cons fid count)`.
+(def- w4e-find-fid (ks names (target str) (hit i64) (cnt i64)) -> (pair i64 i64)
+  (if (null ks) (cons hit cnt)
+    (let ((k (car ks)))
+      (if (equal (get names k) target)
+        (w4e-find-fid (cdr ks) names target k (fx+ cnt 1))
+        (w4e-find-fid (cdr ks) names target hit cnt)))))
+
+;; Walk Wasm Code bodies counting direct calls inside `caller-nm` to `callee-fid` (and `chk-bad` when `callee-fid < 0`).
+(def- w4e-check-call-bodies ((s str) codes ftypes tparams (fid i64) (tot-fn i64) names (caller-nm str) (callee-fid i64) (cc i64) (bad bool) (unk bool) (sc i64))
+  (cond
+    ((null codes) (list cc bad (or unk (not (fx= sc 1)) (pairp ftypes)) sc))
+    ((null ftypes) (list cc bad t sc))
+    (t
+     (let* ((sp (car codes)) (ti (car ftypes))
+            (nm (if (has names fid) (get names fid) ""))
+            (hit (equal nm caller-nm)))
+       (if (not (has tparams ti)) (list cc bad t sc)
+         (bind ((nl i64) (q i64)) (wb/rd-u32 s (car sp) (cdr sp))
+           (let* ((np (get tparams ti))
+                  (lr (if (fx< q 0) (cons -1 0) (w4d-skip-locals s q (cdr sp) nl 0)))
+                  (bp (if (or (fx< (car lr) 0) (fx> np (fx- 4294967295 (cdr lr)))) -1 (car lr)))
+                  (tsub (if (and hit (fx>= callee-fid 0)) (fx- -2 callee-fid) -1))
+                  (res (if hit (w4d-scan-body-sub s bp (cdr sp) names (fx+ np (cdr lr)) tot-fn t tsub 0 nil nil 0) (list 0 nil nil))))
+             (w4e-check-call-bodies s (cdr codes) (cdr ftypes) tparams (fx+ fid 1) tot-fn names caller-nm callee-fid
+               (if (and hit (fx>= callee-fid 0)) (nth 0 res) cc) (or bad (nth 1 res)) (or unk (nth 2 res))
+               (if hit (fx+ sc 1) sc)))))))))
+
+;; Decode Wasm binary `s` and count direct `call`/`return_call` ops from `caller-nm` to `callee-nm`, returning `(list call-cnt bad unk seen-callee)`.
+(def- w4e-inspect-wasm-calls ((s str) (caller-nm str) (callee-nm str))
+  (match (w/wasm-decode s)
+    ((r/Err _) (list 0 t t 0))
+    ((r/Ok m)
+     (let ((vok (match (w/wasm-validate m)
+                  ((r/Ok _) t)
+                  ((r/Err e) (s/starts-with e "wasm: unsupported: SIMD instruction 0xfd ")))))
+       (if (not vok) (list 0 t t 0)
+         (let* ((tot (w/wasm-func-count m))
+                (ex (w4d-extract-secs s 8 (len s) nil (map) nil nil (map) -1)))
+           (if (or (not (nth 0 ex)) (fx>= (nth 5 ex) tot)) (list 0 t t 0)
+             (let* ((ftypes (nth 2 ex)) (codes (nth 3 ex)) (names (nth 4 ex))
+                    (nc (w4d-list-len codes 0)) (imp (fx- tot nc))
+                    (cf (w4e-find-fid (map-keys names) names callee-nm -1 0)))
+               (if (or (fx< imp 0) (not (fx= (w4d-list-len ftypes 0) nc)) (fx> (cdr cf) 1))
+                 (list 0 t t (cdr cf))
+                 (let ((r (w4e-check-call-bodies s codes ftypes (nth 1 ex) imp tot names caller-nm (if (fx= (cdr cf) 1) (car cf) -1) 0 nil nil 0)))
+                   (list (nth 0 r) (nth 1 r) (nth 2 r) (cdr cf))))))))))))
+
+;; Verify Wave-4E `< 64`-fn single-pass `-O2` inlining (`'h-done` preserves `lv-avx2-sl` with nonempty AIR-H inline plan),
+;; `--profile --profile-json` call-count preservation, fail-closed `--profile`/`--trace` on `--out-obj`/Wasm32, and AArch64/Wasm32 `--check-contracts`.
+(def- check-w4e-small-and-contracts ((alien str) (objdump str) a64-od (p64 str) (w64 str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((p8 (jpath work "w4e_par8.aln")) (_ (write-file p8 (w4e-par-src 4)))
+         (x8o1 (jpath work "w4e_par8_o1")) (x8o2 (jpath work "w4e_par8_o2"))
+         (cx81 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O1" "--bin" x8o1) ""))
+         (cx82 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "-g" "--opt-notes" "--json" "--bin" x8o2) ""))
+         (rx81 (if (fx= (vec-ref cx81 0) 0) (sh/exec-cmd (list x8o1) "") (vec 1 "" "cx81 failed")))
+         (rx82 (if (fx= (vec-ref cx82 0) 0) (sh/exec-cmd (list x8o2) "") (vec 1 "" "cx82 failed")))
+         (f-sm (fx+ (ck (and (fx= (vec-ref cx81 0) 0) (fx= (vec-ref cx82 0) 0) (fx= (vec-ref rx81 0) 0) (fx= (vec-ref rx82 0) 0)
+                             (equal (s/trim (vec-ref rx81 1)) (s/trim (vec-ref rx82 1)))
+                             (s/contains (vec-ref cx82 1) "\"into\":[\"walk64\"]")
+                             (s/contains (vec-ref cx82 1) "\"walk-st!\"]"))
+                      "w4e <64-fn single-pass -O2 with nonempty H-inline plan still inlines bvh8-aabb8-mask & w4e-aabb8-st!"
+                      (cat (vec-ref rx82 1) (cat (vec-ref cx82 2) (vec-ref rx82 2))))
+                    (if (fx= (len objdump) 0)
+                      0
+                      (let* ((od (sh/exec-cmd (list objdump "-d" "--disassemble=walk64" x8o2) "")) (ot (vec-ref od 1))
+                             (os (sh/exec-cmd (list objdump "-d" "--disassemble=walk-st!" x8o2) "")) (st (vec-ref os 1)))
+                        (ck (and (fx= (vec-ref od 0) 0) (s/contains ot "ymm") (not (s/contains ot "bvh8-aabb8-mask"))
+                                 (fx= (vec-ref os 0) 0) (s/contains st "ymm") (not (s/contains st "w4e-aabb8-st!__pwf")))
+                          "w4e <64-fn single-pass -O2 objdump (walk64 ymm + 0 calls, walk-st! ymm + 0 calls)"
+                          (cat (vec-ref od 2) (vec-ref os 2)))))))
+         (xp (jpath work "w4e_par64_prof")) (xp8 (jpath work "w4e_par8_prof")) (xpv (jpath work "w4e_par8_vir_prof"))
+         (cxp (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "-O2" "--profile" "--bin" xp) ""))
+         (rxp (if (fx= (vec-ref cxp 0) 0) (sh/exec-cmd (list xp "--profile-json") "") (vec 1 "" "cxp failed")))
+         (pf-txt (cat (vec-ref rxp 1) (vec-ref rxp 2)))
+         (cxp8 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "--profile" "--bin" xp8) ""))
+         (rxp8 (if (fx= (vec-ref cxp8 0) 0) (sh/exec-cmd (list xp8 "--profile-json") "") (vec 1 "" "cxp8 failed")))
+         (pf8 (cat (vec-ref rxp8 1) (vec-ref rxp8 2)))
+         (cxpv (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "--verify-ir" "--profile" "--bin" xpv) ""))
+         (rxpv (if (fx= (vec-ref cxpv 0) 0) (sh/exec-cmd (list xpv "--profile-json") "") (vec 1 "" "cxpv failed")))
+         (pfv (cat (vec-ref rxpv 1) (vec-ref rxpv 2)))
+         (f-prof (ck (and (fx= (vec-ref cxp 0) 0) (fx= (vec-ref rxp 0) 0)
+                          (s/contains pf-txt "\"fn\":\"bvh8-aabb8-mask\",\"calls\":8,")
+                          (s/contains pf-txt "\"fn\":\"w4e-aabb8-st!\",\"calls\":6,")
+                          (fx= (vec-ref cxp8 0) 0) (fx= (vec-ref rxp8 0) 0)
+                          (s/contains pf8 "\"fn\":\"bvh8-aabb8-mask\",\"calls\":8,")
+                          (s/contains pf8 "\"fn\":\"w4e-aabb8-st!\",\"calls\":6,")
+                          (fx= (vec-ref cxpv 0) 0) (fx= (vec-ref rxpv 0) 0)
+                          (s/contains pfv "\"fn\":\"bvh8-aabb8-mask\",\"calls\":8,")
+                          (s/contains pfv "\"fn\":\"w4e-aabb8-st!\",\"calls\":6,"))
+                   "w4e --profile --profile-json preserves bvh8-aabb8-mask(8) & w4e-aabb8-st!(6) across >=64-fn, <64-fn & --verify-ir"
+                   (cat (vec-ref cxp 2) (cat pf-txt (cat pf8 pfv)))))
+         (neg-o (jpath work "w4e_neg.o")) (neg-w (jpath work "w4e_neg.wasm")) (neg-b (jpath work "w4e_neg_bin"))
+         (nwo-p (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "--target" "wasm32-wasi" "-O2" "--profile") ""))
+         (nwo-pj (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "--target" "wasm32-wasi" "-O2" "--profile-json" "--bin" neg-b) ""))
+         (nwo-t (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "--target" "wasm32-wasi" "-O2" "--trace" "walk64") ""))
+         (nw-p (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "--target" "wasm32-wasi" "-O2" "--profile" "--out-obj" neg-w) ""))
+         (nw-pj (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "--target" "wasm32-wasi" "-O2" "--profile-json" "--out-obj" neg-w) ""))
+         (nw-t (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "--target" "wasm32-wasi" "-O2" "--trace" "walk64" "--out-obj" neg-w) ""))
+         (no-p (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "--profile" "--out-obj" neg-o) ""))
+         (no-t (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p8 "-O2" "--trace" "walk64" "--out-obj" neg-o) ""))
+         (f-neg (ck (and (not (fx= (vec-ref nwo-p 0) 0)) (s/contains (vec-ref nwo-p 2) "--profile")
+                         (not (fx= (vec-ref nwo-pj 0) 0)) (s/contains (vec-ref nwo-pj 2) "--profile-json")
+                         (not (fx= (vec-ref nwo-t 0) 0)) (s/contains (vec-ref nwo-t 2) "--trace")
+                         (not (fx= (vec-ref nw-p 0) 0)) (s/contains (vec-ref nw-p 2) "--profile")
+                         (not (fx= (vec-ref nw-pj 0) 0)) (s/contains (vec-ref nw-pj 2) "--profile-json")
+                         (not (fx= (vec-ref nw-t 0) 0)) (s/contains (vec-ref nw-t 2) "--trace")
+                         (not (fx= (vec-ref no-p 0) 0)) (s/contains (vec-ref no-p 2) "--profile")
+                         (not (fx= (vec-ref no-t 0) 0)) (s/contains (vec-ref no-t 2) "--trace"))
+                  "w4e fail-closed CLI rejects --profile/--profile-json/--trace on wasm32-only, wasm32+--out-obj & host --out-obj"
+                  (cat (vec-ref nwo-p 2) (cat (vec-ref nwo-pj 2) (cat (vec-ref nwo-t 2) (vec-ref no-p 2))))))
+         (a64c (jpath work "w4e_par64_a64_ctr")) (w64c (jpath work "w4e_par64_ctr.wasm"))
+         (ca64c (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "--target" "aarch64-linux" "-O2" "-g" "--check-contracts" "--opt-notes" "--json" "--opt-notes-fn" "bvh8-aabb8-mask" "--bin" a64c) ""))
+         (cw64c (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "--target" "wasm32-wasi" "-O2" "--check-contracts" "--opt-notes" "--json" "--opt-notes-fn" "bvh8-aabb8-mask" "--out-obj" w64c) ""))
+         (wc-o2 (w4e-inspect-wasm-calls (read-file w64) "walk64" "bvh8-aabb8-mask"))
+         (wc-ctr (if (fx= (vec-ref cw64c 0) 0) (w4e-inspect-wasm-calls (read-file w64c) "walk64" "bvh8-aabb8-mask") (list 0 t t 0)))
+         (f-ctr (fx+ (ck (and (fx= (vec-ref ca64c 0) 0) (not (s/contains (vec-ref ca64c 1) "\"into\":[\"walk64\"]"))
+                              (fx= (vec-ref cw64c 0) 0) (not (s/contains (vec-ref cw64c 1) "\"into\":[\"walk64\"]"))
+                              (fx= (nth 0 wc-o2) 0) (not (nth 1 wc-o2)) (not (nth 2 wc-o2))
+                              (fx= (nth 0 wc-ctr) 8) (not (nth 2 wc-ctr)) (fx= (nth 3 wc-ctr) 1))
+                       (cat "w4e AArch64 + Wasm32 -O2 --check-contracts suppresses lv-avx2-sl (wasm walk64->bvh8 calls: o2="
+                            (str (nth 0 wc-o2)) ", ctr=" (str (nth 0 wc-ctr)) ")")
+                       (cat (vec-ref ca64c 1) (cat (vec-ref cw64c 1) (cat " o2=" (str wc-o2) " ctr=" (str wc-ctr)))))
+                     (if (fx= (len (car a64-od)) 0)
+                       0
+                       (let* ((oa (sh/exec-cmd (list (car a64-od) "-d" (cat (cdr a64-od) "walk64") a64c) "")) (at (vec-ref oa 1)))
+                         (ck (and (fx= (vec-ref oa 0) 0) (s/contains at "bvh8-aabb8-mask"))
+                           "w4e AArch64 -O2 --check-contracts objdump retains walk64 call to bvh8-aabb8-mask" (vec-ref oa 2)))))))
+    (fx+ f-sm (fx+ f-prof (fx+ f-neg f-ctr)))))
+
+;; Verify Wave-4E `> 2048`-fn parallel `--bin` inlining (pure `bvh8-aabb8-mask` + `ptw-wrap` `w4e-aabb8-st!` + `w4e-col!`/`w4e-col!__pwf` collision).
+(def- check-w4e-par2050 ((alien str) (objdump str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((p2k (jpath work "w4e_par2050.aln"))
+         (_ (write-file p2k (w4e-par-src 2050)))
+         (x1 (jpath work "w4e_par2050_o1")) (x2 (jpath work "w4e_par2050_o2"))
+         (cx1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p2k "-O1" "--bin" x1) ""))
+         (cx2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p2k "-O2" "-g" "--opt-notes" "--json" "--bin" x2) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list x1) "") (vec 1 "" "cx1 failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list x2) "") (vec 1 "" "cx2 failed")))
+         (out2 (s/trim (vec-ref rx2 1)))
+         (f0 (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref cx2 0) 0) (fx= (vec-ref rx1 0) 0) (fx= (vec-ref rx2 0) 0)
+                      (equal (s/trim (vec-ref rx1 1)) out2)
+                      (s/ends-with out2 ":96:77900:112")
+                      (s/contains (vec-ref cx2 1) "\"bailout_count\":0")
+                      (s/contains (vec-ref cx2 1) "\"into\":[\"walk-st!\"]"))
+               "w4e >2048-fn parallel --bin parity, ptw-wrap splice, w4e-col!/__pwf & closure-loop (:96:77900:112) & 0 bailouts"
+               (cat out2 (cat (vec-ref cx2 2) (vec-ref rx2 2)))))
+         (f1 (if (fx= (len objdump) 0)
+               (progn (print "[SKIP] w4e >2048-fn objdump inlining check: objdump not found") 0)
+               (let* ((od (sh/exec-cmd (list objdump "-d" "--disassemble=walk64" x2) "")) (ot (vec-ref od 1))
+                      (os (sh/exec-cmd (list objdump "-d" "--disassemble=walk-st!" x2) "")) (st (vec-ref os 1)))
+                 (ck (and (fx= (vec-ref od 0) 0) (s/contains ot "ymm") (not (s/contains ot "bvh8-aabb8-mask"))
+                          (fx= (vec-ref os 0) 0) (s/contains st "ymm") (s/contains st "rt_x64_wr_slow")
+                          (not (s/contains st "w4e-aabb8-st!__pwf")))
+                   "w4e >2048-fn parallel --bin inlining (walk64 ymm + 0 calls, walk-st! ymm + ptw-wrap fast guard)"
+                   (cat (vec-ref od 2) (vec-ref os 2)))))))
+    (fx+ f0 f1)))
+
+;; Pure-Alien instruction-boundary scan over all Wasm Code bodies counting `v128.load64_splat` (sub-op 10) in
+;; `splat-f64-direct!` (and flagging any inside a Wasm `loop`) + `v128.load32_splat` (sub-op 9) in `splat-f32-mix!`.
+(def- w4e-check-splat-bodies ((s str) codes ftypes tparams (fid i64) (tot-fn i64) names (n64 i64) (n32 i64) (unk bool) (s64 i64) (s32 i64) (lp64 bool))
+  (cond
+    ((null codes)
+     (let ((dup (or (not (fx= s64 1)) (not (fx= s32 1)) (pairp ftypes))))
+       (list n64 n32 (or unk dup) s64 s32 lp64)))
+    ((null ftypes) (list n64 n32 t s64 s32 lp64))
+    (t
+     (let* ((sp (car codes)) (ti (car ftypes))
+            (nm (if (has names fid) (get names fid) ""))
+            (h64 (equal nm "splat-f64-direct!"))
+            (h32 (equal nm "splat-f32-mix!")))
+       (if (not (has tparams ti))
+         (list n64 n32 t s64 s32 lp64)
+         (bind ((nl i64) (q i64)) (wb/rd-u32 s (car sp) (cdr sp))
+           (let* ((np (get tparams ti))
+                  (lr (if (fx< q 0) (cons -1 0) (w4d-skip-locals s q (cdr sp) nl 0)))
+                  (bp (if (or (fx< (car lr) 0) (fx> np (fx- 4294967295 (cdr lr)))) -1 (car lr)))
+                  (sub-op (cond (h64 10) (h32 9) (t -1)))
+                  (res (w4d-scan-body-sub s bp (cdr sp) names (fx+ np (cdr lr)) tot-fn h64 sub-op 0 nil nil 0)))
+             (w4e-check-splat-bodies s (cdr codes) (cdr ftypes) tparams (fx+ fid 1) tot-fn names
+               (if h64 (nth 0 res) n64) (if h32 (nth 0 res) n32) (or unk (nth 2 res))
+               (if h64 (fx+ s64 1) s64) (if h32 (fx+ s32 1) s32) (or lp64 (and h64 (nth 1 res)))))))))))
+
+;; Decode Wasm binary `s` through `lib/wasm` + instruction-boundary `w4e-check-splat-bodies`, returning `(list n64 n32 unk s64 s32 lp64)`.
+(def- w4e-inspect-splat-wasm ((s str))
+  (match (w/wasm-decode s)
+    ((r/Err _) (list 0 0 t 0 0 t))
+    ((r/Ok m)
+     (let ((vok (match (w/wasm-validate m)
+                  ((r/Ok _) t)
+                  ((r/Err e) (s/starts-with e "wasm: unsupported: SIMD instruction 0xfd ")))))
+       (if (not vok) (list 0 0 t 0 0 t)
+         (let* ((tot (w/wasm-func-count m))
+                (ex (w4d-extract-secs s 8 (len s) nil (map) nil nil (map) -1)))
+           (if (or (not (nth 0 ex)) (fx>= (nth 5 ex) tot))
+             (list 0 0 t 0 0 t)
+             (let* ((ftypes (nth 2 ex)) (codes (nth 3 ex))
+                    (nc (w4d-list-len codes 0))
+                    (imp (fx- tot nc)))
+               (if (or (fx< imp 0) (not (fx= (w4d-list-len ftypes 0) nc)))
+                 (list 0 0 t 0 0 t)
+                 (w4e-check-splat-bodies s codes ftypes (nth 1 ex) imp tot (nth 4 ex) 0 0 nil 0 0 nil))))))))))
+
+;; Parse a lowercase/uppercase hex integer at `s[i..n)`, returning `(cons value end-idx)` or `(cons -1 i)`.
+(def- w4e-parse-hex ((s str) (i i64) (n i64) (acc i64) (got bool))
+  (if (fx>= i n) (cons (if got acc -1) i)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (w4e-parse-hex s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 48)) t))
+        ((and (fx>= b 97) (fx<= b 102)) (w4e-parse-hex s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 87)) t))
+        ((and (fx>= b 65) (fx<= b 70)) (w4e-parse-hex s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 55)) t))
+        (t (cons (if got acc -1) i))))))
+
+;; Skip ASCII space/tab bytes in `s` starting at `i`.
+(def- w4e-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (w4e-skip-ws s (fx+ i 1) n) i))
+
+;; Extract instruction hex address from an `objdump -d` line `ln` (`"  420263:\t..."`), or `-1`.
+(def- w4e-od-line-addr ((ln str)) -> i64
+  (let* ((n (len ln)) (p (w4e-skip-ws ln 0 n)) (hx (w4e-parse-hex ln p n 0 nil)))
+    (if (and (fx>= (car hx) 0) (fx< (cdr hx) n) (fx= (byte ln (cdr hx)) 58)) (car hx) -1)))
+
+;; Extract direct jump target hex address from an `objdump -d` x86-64 instruction line `ln`, or `-1`.
+(def- w4e-od-jmp-tgt ((ln str)) -> i64
+  (let* ((t1 (string-find ln "\t" 0))
+         (t2 (if (fx>= t1 0) (string-find ln "\t" (fx+ t1 1)) -1))
+         (n (len ln)))
+    (if (or (fx< t2 0) (fx>= (fx+ t2 1) n) (not (fx= (byte ln (fx+ t2 1)) 106)))
+      -1
+      (let* ((sp (string-find ln " " (fx+ t2 1)))
+             (t3 (string-find ln "\t" (fx+ t2 1)))
+             (sep (cond ((and (fx>= sp 0) (fx>= t3 0)) (if (fx< sp t3) sp t3)) ((fx>= sp 0) sp) (t t3)))
+             (p (if (fx>= sep 0) (w4e-skip-ws ln sep n) n))
+             (hx (w4e-parse-hex ln p n 0 nil)))
+        (car hx)))))
+
+;; Parse all `(addr . line)` instruction entries (with a real mnemonic after the 2nd tab, skipping hex-continuation lines).
+(def- w4e-od-parse-insns ((txt str) (p i64) (n i64) acc)
+  (if (fx>= p n) (reverse acc)
+    (let* ((nl (string-find txt "\n" p))
+           (e (if (fx>= nl 0) nl n))
+           (ln (sub txt p e))
+           (a (w4e-od-line-addr ln))
+           (t1 (if (fx>= a 0) (string-find ln "\t" 0) -1))
+           (t2 (if (fx>= t1 0) (string-find ln "\t" (fx+ t1 1)) -1)))
+      (w4e-od-parse-insns txt (fx+ e 1) n (if (fx>= t2 0) (cons (cons a ln) acc) acc)))))
+
+;; True when `objdump -d` line `ln` is a control-flow boundary (`ret`, `ud2`, or any `j*` branch/jump).
+(def- w4e-od-cf-p ((ln str)) -> bool
+  (let* ((t1 (string-find ln "\t" 0))
+         (t2 (if (fx>= t1 0) (string-find ln "\t" (fx+ t1 1)) -1))
+         (n (len ln)))
+    (if (or (fx< t2 0) (fx>= (fx+ t2 1) n)) nil
+      (let ((b (byte ln (fx+ t2 1))))
+        (or (fx= b 106) (s/contains ln "\tret") (s/contains ln "\tud2"))))))
+
+;; True when `objdump -d` line `ln` is an unconditional `jmp`/`jmpq` (not conditional `jcc`).
+(def- w4e-od-uncond-jmp-p ((ln str)) -> bool
+  (or (s/contains ln "\tjmp ") (s/contains ln "\tjmp\t") (s/contains ln "\tjmpq ") (s/contains ln "\tjmpq\t")))
+
+;; True when `objdump -d` line `ln` cannot fall through to the next instruction (`jmp`/`jmpq`/`ret`/`ud2`).
+(def- w4e-od-uncond-term-p ((ln str)) -> bool
+  (or (w4e-od-uncond-jmp-p ln) (s/contains ln "\tret") (s/contains ln "\tud2")))
+
+;; One O(N) pass populating `insns` (FBIP `vec-set`), `a2i` (`addr -> idx`), `spills`, `ind-jmp`, and `zmm`.
+(def- w4e-od-fill-insns (cur (i i64) insns a2i (spills i64) (ind-jmp bool) (zmm i64))
+  (if (null cur) (list insns a2i spills ind-jmp zmm)
+    (let* ((it (car cur)) (a (car it)) (ln (cdr it))
+           (sp1 (if (and (s/contains ln "%ymm") (s/contains ln "%rbp)")) (fx+ spills 1) spills))
+           (ij1 (or ind-jmp (and (w4e-od-uncond-jmp-p ln) (s/contains ln "*"))))
+           (z1 (if (s/contains ln "zmm") (fx+ zmm 1) zmm)))
+      (w4e-od-fill-insns (cdr cur) (fx+ i 1) (vec-set insns i ln) (put a2i a i) sp1 ij1 z1))))
+
+;; One O(N) in-place pass filling affine `!i64-vec` prefix sum (`mode`: 0=`ymm`, 1=`vbroadcastsd`, 2=mem `vbroadcastsd`).
+(def- w4e-od-fill-ps (insns (i i64) (n i64) (mode i64) (ps !i64-vec)) -> !i64-vec
+  (if (fx>= i n) ps
+    (let* ((ln (vec-ref insns i)) (i1 (fx+ i 1))
+           (hit (cond
+                  ((fx= mode 0) (if (s/contains ln "ymm") 1 0))
+                  ((fx= mode 1) (if (s/contains ln "vbroadcastsd") 1 0))
+                  (t (if (and (s/contains ln "vbroadcastsd") (s/contains ln "(") (not (s/contains ln "%rbp)"))) 1 0))))
+           (v (fx+ (i64-vec-ref ps i) hit)))
+      (w4e-od-fill-ps insns i1 n mode (i64-vec-set ps i1 v)))))
+
+;; One O(N) pass resolving all direct jump edges into `(cons in-srcs edges)`.
+(def- w4e-od-build-edges (insns (i i64) (n i64) a2i in-srcs edges)
+  (if (fx>= i n) (cons in-srcs (reverse edges))
+    (let* ((ta (w4e-od-jmp-tgt (vec-ref insns i)))
+           (ti (if (and (fx>= ta 0) (has a2i ta)) (get a2i ta) -1)))
+      (if (fx< ti 0)
+        (w4e-od-build-edges insns (fx+ i 1) n a2i in-srcs edges)
+        (let ((prev (if (has in-srcs ti) (get in-srcs ti) nil)))
+          (w4e-od-build-edges insns (fx+ i 1) n a2i
+            (put in-srcs ti (cons i prev)) (cons (cons i ti) edges)))))))
+
+;; One O(E) in-place pass marking jump target indices into affine `!i64-vec` `is-tgt`.
+(def- w4e-od-mark-tgts (edges (is-tgt !i64-vec)) -> !i64-vec
+  (if (null edges) is-tgt
+    (w4e-od-mark-tgts (cdr edges) (i64-vec-set is-tgt (cdr (car edges)) 1))))
+
+;; One O(N) in-place forward reachability pass filling affine `!i64-vec` `live-ft`: `1` iff `i` is reachable (from entry,
+;; prior live fall-through, or `is-tgt`) and can fall through to `i + 1` (dead padding gets `0`; targeted `nop`s get `1`).
+(def- w4e-od-build-live-ft (insns (is-tgt &i64-vec) (i i64) (n i64) (prev-ft i64) (live-ft !i64-vec)) -> !i64-vec
+  (if (fx>= i n) live-ft
+    (let* ((reach (or (fx= prev-ft 1) (fx= (i64-vec-ref is-tgt i) 1)))
+           (ft (if (and reach (not (w4e-od-uncond-term-p (vec-ref insns i)))) 1 0)))
+      (w4e-od-build-live-ft insns is-tgt (fx+ i 1) n ft (i64-vec-set live-ft i ft)))))
+
+;; One O(E) in-place pass marking vector loop backedge start (`is-end=nil`) or end (`is-end=t`) counts into `!i64-vec`.
+(def- w4e-od-mark-vloops (edges (ymm-ps &i64-vec) (is-end bool) (arr !i64-vec)) -> !i64-vec
+  (if (null edges) arr
+    (let* ((e (car edges)) (src (car e)) (dst (cdr e)))
+      (if (and (fx< dst src) (fx> (fx- (i64-vec-ref ymm-ps (fx+ src 1)) (i64-vec-ref ymm-ps dst)) 0))
+        (let ((idx (if is-end src dst)))
+          (w4e-od-mark-vloops (cdr edges) ymm-ps is-end (i64-vec-set arr idx (fx+ (i64-vec-ref arr idx) 1))))
+        (w4e-od-mark-vloops (cdr edges) ymm-ps is-end arr)))))
+
+;; Sweep `starts`/`ends[0..n)` in O(N) extracting maximal strictly-disjoint loop regions `(lo . hi)` without merging adjacent loops.
+(def- w4e-od-extract-regions ((starts &i64-vec) (ends &i64-vec) (i i64) (n i64) (depth i64) (start i64) acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((d1 (fx+ depth (i64-vec-ref starts i)))
+           (st1 (if (and (fx= depth 0) (fx> d1 0)) i start))
+           (d2 (fx- d1 (i64-vec-ref ends i))))
+      (if (and (fx> d1 0) (fx= d2 0))
+        (w4e-od-extract-regions starts ends (fx+ i 1) n 0 -1 (cons (cons st1 i) acc))
+        (w4e-od-extract-regions starts ends (fx+ i 1) n d2 st1 acc)))))
+
+;; Sum `vbroadcastsd` occurrences inside every disjoint vector loop region in O(|regions|) via O(1) `vb-ps` queries.
+(def- w4e-od-sum-vloop-vb (vloops (vb-ps &i64-vec) (acc i64)) -> i64
+  (if (null vloops) acc
+    (let ((lp (car vloops)))
+      (w4e-od-sum-vloop-vb (cdr vloops) vb-ps
+        (fx+ acc (fx- (i64-vec-ref vb-ps (fx+ (cdr lp) 1)) (i64-vec-ref vb-ps (car lp))))))))
+
+;; Scan `srcs` targeting `k` inside `[lo..hi]` collecting external entries (`src < lo || src > hi`), aborting at `>= 2`.
+(def- w4e-od-ext-srcs (srcs (lo i64) (hi i64) (k i64) (cnt i64) found)
+  (if (or (null srcs) (fx>= cnt 2)) (cons cnt found)
+    (let ((s (car srcs)))
+      (if (or (fx< s lo) (fx> s hi))
+        (w4e-od-ext-srcs (cdr srcs) lo hi k (fx+ cnt 1) (cons s k))
+        (w4e-od-ext-srcs (cdr srcs) lo hi k cnt found)))))
+
+;; Collect external entry edges into disjoint region `[lo..hi]` (live fall-through + external jumps); returns `(cnt . edge)`.
+(def- w4e-od-ext-entries (in-srcs (k i64) (lo i64) (hi i64) (cnt i64) found)
+  (if (or (fx> k hi) (fx>= cnt 2)) (cons cnt found)
+    (let* ((srcs (if (has in-srcs k) (get in-srcs k) nil))
+           (r (w4e-od-ext-srcs srcs lo hi k cnt found)))
+      (w4e-od-ext-entries in-srcs (fx+ k 1) lo hi (car r) (cdr r)))))
+
+;; Walk backwards from `k` to find the start index of the single straight-line basic block ending at `end-idx`.
+(def- w4e-od-blk-start (insns (is-tgt &i64-vec) (k i64)) -> i64
+  (cond
+    ((fx< k 0) 0)
+    ((w4e-od-cf-p (vec-ref insns k)) (fx+ k 1))
+    ((fx= (i64-vec-ref is-tgt k) 1) k)
+    ((fx= k 0) 0)
+    (t (w4e-od-blk-start insns is-tgt (fx- k 1)))))
+
+;; Return dominating-preheader mem `vbroadcastsd` count for disjoint region `[lo..hi]` (0 if `lo == 0` or entries != 1).
+(def- w4e-od-dom-pre-mvb (insns (is-tgt &i64-vec) in-srcs (live-ft &i64-vec) (mvb-ps &i64-vec) (lo i64) (hi i64)) -> i64
+  (if (fx<= lo 0) 0
+    (let* ((ft (fx= (i64-vec-ref live-ft (fx- lo 1)) 1))
+           (ext (w4e-od-ext-entries in-srcs lo lo hi (if ft 1 0) (if ft (cons (fx- lo 1) -1) nil))))
+      (if (not (fx= (car ext) 1)) 0
+        (let* ((ed (cdr ext)) (src (car ed)) (kind (cdr ed))
+               (end-idx (cond
+                          ((fx>= kind 0) (if (fx= (i64-vec-ref is-tgt src) 1) -1 (fx- src 1)))
+                          ((w4e-od-cf-p (vec-ref insns src)) -1)
+                          (t src))))
+          (if (fx< end-idx 0) 0
+            (let ((st (w4e-od-blk-start insns is-tgt end-idx)))
+              (if (fx> st end-idx) 0
+                (fx- (i64-vec-ref mvb-ps (fx+ end-idx 1)) (i64-vec-ref mvb-ps st))))))))))
+
+;; Compute minimum dominating-preheader mem `vbroadcastsd` count over all disjoint vector loop regions in O(N) total.
+(def- w4e-od-min-dom-pre (vloops insns (is-tgt &i64-vec) in-srcs (live-ft &i64-vec) (mvb-ps &i64-vec) (best i64)) -> i64
+  (if (null vloops) best
+    (let* ((lp (car vloops))
+           (c (w4e-od-dom-pre-mvb insns is-tgt in-srcs live-ft mvb-ps (car lp) (cdr lp))))
+      (w4e-od-min-dom-pre (cdr vloops) insns is-tgt in-srcs live-ft mvb-ps
+        (if (or (fx< best 0) (fx< c best)) c best)))))
+
+;; Strictly worst-case O(N) affine `!i64-vec` CFG dominance analysis of disassembly `ot`: `(list nvl pre-mem in-lp spills zmm)`.
+(def- w4e-od-analyze-hoist ((ot str))
+  (let* ((raw (w4e-od-parse-insns ot 0 (len ot) nil))
+         (n (w4d-list-len raw 0)))
+    (if (fx= n 0) (list 0 0 99 99 99)
+      (let* ((fi (w4e-od-fill-insns raw 0 (vec-make n "") (map) 0 nil 0))
+             (insns (nth 0 fi)) (a2i (nth 1 fi)) (spills (nth 2 fi)) (ind-jmp (nth 3 fi)) (zmm (nth 4 fi))
+             ((ymm-ps !i64-vec) (w4e-od-fill-ps insns 0 n 0 (i64-vec-make (fx+ n 1) 0)))
+             ((vb-ps !i64-vec) (w4e-od-fill-ps insns 0 n 1 (i64-vec-make (fx+ n 1) 0)))
+             ((mvb-ps !i64-vec) (w4e-od-fill-ps insns 0 n 2 (i64-vec-make (fx+ n 1) 0)))
+             (eb (w4e-od-build-edges insns 0 n a2i (map) nil))
+             (in-srcs (car eb)) (edges (cdr eb))
+             ((is-tgt !i64-vec) (w4e-od-mark-tgts edges (i64-vec-make n 0)))
+             ((live-ft !i64-vec) (w4e-od-build-live-ft insns is-tgt 0 n 1 (i64-vec-make n 0)))
+             ((starts !i64-vec) (w4e-od-mark-vloops edges ymm-ps nil (i64-vec-make n 0)))
+             ((ends !i64-vec) (w4e-od-mark-vloops edges ymm-ps t (i64-vec-make n 0)))
+             (vloops (w4e-od-extract-regions starts ends 0 n 0 -1 nil))
+             (nvl (w4d-list-len vloops 0))
+             (in-lp (if (fx> nvl 0) (w4e-od-sum-vloop-vb vloops vb-ps 0) 99))
+             (pre-mem (if (or (fx= nvl 0) ind-jmp) 0
+                        (w4e-od-min-dom-pre vloops insns is-tgt in-srcs live-ft mvb-ps -1))))
+        (list nvl pre-mem in-lp spills zmm)))))
+
+;; Verify x86-64 `objdump` of `splat-f64-direct!` hoists `>= 4` mem `vbroadcastsd` into a strictly dominating preheader
+;; block (`0` inside any vector loop, `0` `%rbp)`/`%ymm` spills), plus 5 negative CFG dominance & multi-loop self-checks.
+(def- check-w4e-x64-hoisted-splats ((alien str) (objdump str) (e-src str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((neg-byp (w4e-od-analyze-hoist
+                    (cat "  1000:\t74 1e       \tje     1020\n"
+                         "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t48 ff c8    \tdec    %rax\n"
+                         "  1029:\t72 f5       \tjb     1020\n")))
+         (neg-mid (w4e-od-analyze-hoist
+                    (cat "  1000:\t74 0c       \tje     100e\n"
+                         "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t48 ff c8    \tdec    %rax\n"
+                         "  1029:\t72 f5       \tjb     1020\n")))
+         (neg-nop (w4e-od-analyze-hoist
+                    (cat "  1000:\t74 1a       \tje     101c\n"
+                         "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  101c:\t90          \tnop\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t48 ff c8    \tdec    %rax\n"
+                         "  1029:\t72 f5       \tjb     1020\n")))
+         (neg-ent (w4e-od-analyze-hoist
+                    (cat "    1000:\tc4 c1 7d 10 6b 0b    \tvmovupd 0xb(%r11),%ymm5\n"
+                         "    1006:\t48 ff c8             \tdec    %rax\n"
+                         "    1009:\t72 f5                \tjb     1000 <_start>\n"
+                         "    100b:\t62 d2 fd 48 19 8b 0b \tvbroadcastsd 0xb(%r11),%zmm1\n"
+                         "    1012:\t00 00 00 \n"
+                         "    1015:\t62 d2 fd 48 19 93 13 \tvbroadcastsd 0x13(%r11),%zmm2\n"
+                         "    101c:\t00 00 00 \n"
+                         "    101f:\t62 d2 fd 48 19 9b 1b \tvbroadcastsd 0x1b(%r11),%zmm3\n"
+                         "    1026:\t00 00 00 \n"
+                         "    1029:\t62 d2 fd 48 19 a3 23 \tvbroadcastsd 0x23(%r11),%zmm4\n"
+                         "    1030:\t00 00 00 \n"
+                         "    1033:\teb d4                \tjmp    1009 <_start+0x9>\n")))
+         (neg-2lp (w4e-od-analyze-hoist
+                    (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t72 f8       \tjb     1020\n"
+                         "  1030:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1036:\t72 f8       \tjb     1030\n")))
+         (fn-neg (ck (and (fx= (nth 0 neg-byp) 1) (fx= (nth 1 neg-byp) 0)
+                          (fx= (nth 0 neg-mid) 1) (fx= (nth 1 neg-mid) 2)
+                          (fx= (nth 0 neg-nop) 1) (fx= (nth 1 neg-nop) 0)
+                          (fx= (nth 0 neg-ent) 1) (fx= (nth 1 neg-ent) 0) (fx= (nth 4 neg-ent) 4)
+                          (fx= (nth 0 neg-2lp) 2) (fx>= (nth 2 neg-2lp) 1))
+                   "w4e x64 O(N) dominance verifier rejects bypass je, mid-preheader merge, targeted nop, entry loop & 2nd-loop vb"
+                   (cat "byp=" (str neg-byp) " mid=" (str neg-mid) " nop=" (str neg-nop)
+                        " ent=" (str neg-ent) " 2lp=" (str neg-2lp)))))
+    (if (fx= (len objdump) 0)
+      (progn (print "[SKIP] w4e x64 splat-f64-direct! hoist check: objdump not available") fn-neg)
+      (let* ((ex (jpath work "w4e_x64_hoist"))
+             (cx (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" e-src "-O2" "-g" "--bin" ex) ""))
+             (od (if (fx= (vec-ref cx 0) 0) (sh/exec-cmd (list objdump "-d" "--disassemble=splat-f64-direct!" ex) "") (vec 1 "" "cx failed")))
+             (res (if (fx= (vec-ref od 0) 0) (w4e-od-analyze-hoist (vec-ref od 1)) (list 0 0 99 99 99))))
+        (fx+ fn-neg
+          (ck (and (fx= (vec-ref cx 0) 0) (fx= (vec-ref od 0) 0) (fx>= (nth 0 res) 1)
+                   (fx>= (nth 1 res) 4) (fx= (nth 2 res) 0) (fx= (nth 3 res) 0) (fx= (nth 4 res) 0))
+            (cat "w4e x64 splat-f64-direct! O(N) dominating-preheader hoist (vloops=" (str (nth 0 res))
+                 ", pre_mem_vb=" (str (nth 1 res)) ", in_loop_vb=" (str (nth 2 res))
+                 ", rbp_spills=" (str (nth 3 res)) ", zmm=" (str (nth 4 res)) ")")
+            (cat "res=" (str res) " " (vec-ref cx 2) (vec-ref od 2))))))))
+
+;; Verify Wave-4E `>= 64`-fn cross-target inlining (x64 `--bin`, AArch64 `--bin` + objdump + QEMU, Wasm32) + `> 2048`-fn
+;; parity/inlining + `lvf_w4e` Wasm32 `-O2` per-function `v128.load64_splat`, `WebAssembly.validate`, and Node/Bun parity.
+(def- check-w4e-par64 ((alien str) (js str) (node str) (bun str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((objdump (find-bin "objdump")) (qemu (find-bin "qemu-aarch64"))
+         (a64-od (find-a64-objdump (list "aarch64-linux-gnu-objdump" "llvm-objdump" "/usr/local/bin/objdump" "objdump")))
+         (p64 (jpath work "w4e_par64.aln")) (_ (write-file p64 (w4e-par-src 66)))
+         (x1 (jpath work "w4e_par64_o1")) (x2 (jpath work "w4e_par64_o2"))
+         (a64 (jpath work "w4e_par64_a64")) (w64 (jpath work "w4e_par64.wasm"))
+         (cx1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "-O1" "--bin" x1) ""))
+         (cx2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "-O2" "-g" "--opt-notes" "--json" "--bin" x2) ""))
+         (ca64 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "--target" "aarch64-linux" "-O2" "-g" "--opt-notes" "--json" "--opt-notes-fn" "bvh8-aabb8-mask" "--bin" a64) ""))
+         (cw64 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" p64 "--target" "wasm32-wasi" "-O2" "--opt-notes" "--json" "--opt-notes-fn" "bvh8-aabb8-mask" "--out-obj" w64) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list x1) "") (vec 1 "" "cx1 failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list x2) "") (vec 1 "" "cx2 failed")))
+         (f-x64 (fx+ (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref cx2 0) 0) (fx= (vec-ref rx1 0) 0) (fx= (vec-ref rx2 0) 0)
+                              (equal (s/trim (vec-ref rx1 1)) (s/trim (vec-ref rx2 1)))
+                              (s/ends-with (s/trim (vec-ref rx2 1)) ":96:77900:112")
+                              (s/contains (vec-ref cx2 1) "\"bailout_count\":0"))
+                       "w4e >=64-fn x64 parallel --bin parity, w4e-col!/__pwf & closure-loop (:96:77900:112) & 0 bailouts"
+                       (cat (vec-ref rx2 1) (cat (vec-ref cx2 2) (vec-ref rx2 2))))
+                     (if (fx= (len objdump) 0)
+                       (progn (print "[SKIP] w4e >=64-fn x64 objdump inlining check: objdump not found") 0)
+                       (let* ((od (sh/exec-cmd (list objdump "-d" "--disassemble=walk64" x2) "")) (ot (vec-ref od 1))
+                              (os (sh/exec-cmd (list objdump "-d" "--disassemble=walk-st!" x2) "")) (st (vec-ref os 1)))
+                         (ck (and (fx= (vec-ref od 0) 0) (s/contains ot "ymm") (not (s/contains ot "bvh8-aabb8-mask"))
+                                  (fx= (vec-ref os 0) 0) (s/contains st "ymm"))
+                           "w4e >=64-fn x64 parallel --bin inlining (walk64 ymm + 0 calls, walk-st! ymm)" (cat (vec-ref od 2) (vec-ref os 2)))))))
+         (f-prof (check-w4e-small-and-contracts alien objdump a64-od p64 w64 work))
+         (f-a64 (fx+ (ck (and (fx= (vec-ref ca64 0) 0) (s/contains (vec-ref ca64 1) "\"bailout_count\":0")
+                              (s/contains (vec-ref ca64 1) "\"into\":[\"walk64\"]")
+                              (fx= (vec-ref cw64 0) 0) (s/contains (vec-ref cw64 1) "\"bailout_count\":0")
+                              (s/contains (vec-ref cw64 1) "\"into\":[\"walk64\"]"))
+                       "w4e >=64-fn AArch64 + Wasm32 caller-scoped inlining (bvh8-aabb8-mask into walk64, 0 bailouts)"
+                       (cat (vec-ref ca64 2) (vec-ref cw64 2)))
+                     (fx+ (if (fx= (len (car a64-od)) 0)
+                            (progn (print "[SKIP] w4e >=64-fn AArch64 objdump check: no AArch64-capable objdump found") 0)
+                            (let* ((oa (sh/exec-cmd (list (car a64-od) "-d" (cat (cdr a64-od) "walk64") a64) "")) (at (vec-ref oa 1)))
+                              (ck (and (fx= (vec-ref oa 0) 0) (s/contains at "fmla") (not (s/contains at "bvh8-aabb8-mask")))
+                                "w4e >=64-fn AArch64 objdump inlining (walk64 NEON fmla, 0 calls to bvh8-aabb8-mask)" (vec-ref oa 2))))
+                          (if (fx= (len qemu) 0)
+                            (progn (print "[SKIP] w4e >=64-fn AArch64 QEMU parity: qemu-aarch64 not found") 0)
+                            (let ((ra (sh/exec-cmd (list qemu a64) "")))
+                              (ck (and (fx= (vec-ref ra 0) 0) (equal (s/trim (vec-ref ra 1)) (s/trim (vec-ref rx1 1))))
+                                "w4e >=64-fn AArch64 QEMU -O2 == x64 -O1" (cat (vec-ref ra 1) (vec-ref ra 2))))))))
+         (f-2k (check-w4e-par2050 alien objdump work))
+         ;; Also verify lvf_w4e_bce_splat_inline_parity.aln on Wasm32 -O2 (per-fn load64_splat + Node/Bun parity).
+         (e-src (jpath work "w4e.aln")) (e-w2 (jpath work "w4e_o2.wasm"))
+         (_ (write-file e-src (cat (read-file "tests/regress/lvf_w4e_bce_splat_inline_parity.aln") "\n(print (main))\n")))
+         (e-raw (s/trim (read-file "tests/regress/lvf_w4e_bce_splat_inline_parity.expected")))
+         (e-want (if (and (fx>= (len e-raw) 2) (equal (sub e-raw 0 1) "\"")) (sub e-raw 1 (fx- (len e-raw) 1)) e-raw))
+         (ce2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" e-src "--target" "wasm32-wasi" "-O2" "--opt-notes" "--json" "--out-obj" e-w2) ""))
+         (sp-res (if (fx= (vec-ref ce2 0) 0) (w4e-inspect-splat-wasm (read-file e-w2)) (list 0 0 t 0 0)))
+         ;; Verify instruction-boundary decoder ignores raw `0xfd 0x0a` bytes inside an `i32.const` LEB128 immediate.
+         (sp-imm (w4d-scan-body-sub (w4d-bytes '(65 253 10 26 11)) 0 5 (map) 0 1 nil 10 0 nil nil 0))
+         (f0 (fx+ (ck (and (fx= (vec-ref ce2 0) 0) (s/contains (vec-ref ce2 1) "\"bailout_count\":0"))
+                    "w4e bce/splat/inline wasm32 -O2 compile (0 bailouts)" (cat (vec-ref ce2 1) (vec-ref ce2 2)))
+                  (fx+ (ck (and (fx= (nth 0 sp-res) 4) (fx= (nth 1 sp-res) 0) (not (nth 2 sp-res))
+                                (fx= (nth 3 sp-res) 1) (fx= (nth 4 sp-res) 1) (not (nth 5 sp-res))
+                                (fx= (nth 0 sp-imm) 0) (not (nth 2 sp-imm)))
+                         (cat "w4e pure-Alien instruction-boundary Wasm splat scan (splat-f64-direct! load64_splat="
+                              (str (nth 0 sp-res)) ", in_loop=false, splat-f32-mix! load32_splat=0, imm-0xfd0a=0)")
+                         (cat "n64=" (str (nth 0 sp-res)) " n32=" (str (nth 1 sp-res)) " unk=" (str (nth 2 sp-res))
+                              " lp64=" (str (nth 5 sp-res)) " imm=" (str (nth 0 sp-imm)) "/" (str (nth 2 sp-imm))))
+                       (check-w4e-x64-hoisted-splats alien objdump e-src work))))
+         (val-rt (if (fx> (len node) 0) node bun))
+         (val-js "const fs=require('fs');if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))||!WebAssembly.validate(fs.readFileSync(process.argv[2])))process.exit(2);")
+         (fv (if (fx= (len val-rt) 0)
+               (progn (print "[SKIP] w4e wasm32 WebAssembly.validate: node/bun not found") 0)
+               (let ((rv (sh/exec-cmd (list val-rt "-e" val-js e-w2 w64) "")))
+                 (ck (fx= (vec-ref rv 0) 0) "w4e wasm32 WebAssembly.validate (w4e_o2=true w4e_par64=true)" (vec-ref rv 2)))))
+         (fn1 (if (fx= (len node) 0)
+                (progn (print "[SKIP] w4e wasm32 node run: node not found") 0)
+                (let ((rn1 (sh/exec-cmd (list node js "wasi" w64) ""))
+                      (rn2 (sh/exec-cmd (list node js "wasi" e-w2) "")))
+                  (fx+ (ck (and (fx= (vec-ref rn1 0) 0) (equal (s/trim (vec-ref rn1 1)) (s/trim (vec-ref rx1 1))))
+                         "node w4e >=64-fn wasm32 -O2 == x64 -O1" (cat (vec-ref rn1 1) (vec-ref rn1 2)))
+                       (ck (and (fx= (vec-ref rn2 0) 0) (equal (s/trim (vec-ref rn2 1)) e-want))
+                         "node w4e bce/splat/inline wasm32 -O2 == .expected" (cat (vec-ref rn2 1) (vec-ref rn2 2)))))))
+         (fb1 (if (fx= (len bun) 0)
+                (progn (print "[SKIP] w4e wasm32 bun run: bun not found") 0)
+                (let ((rb2 (sh/exec-cmd (list bun js "wasi" e-w2) "")))
+                  (ck (and (fx= (vec-ref rb2 0) 0) (equal (s/trim (vec-ref rb2 1)) e-want))
+                    "bun w4e bce/splat/inline wasm32 -O2 == .expected" (cat (vec-ref rb2 1) (vec-ref rb2 2)))))))
+    (fx+ f-x64 (fx+ f-prof (fx+ f-a64 (fx+ f-2k (fx+ f0 (fx+ fv (fx+ fn1 fb1)))))))))
 
 ;; Entry point: run suite in a user-provided or temporary scratch directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)

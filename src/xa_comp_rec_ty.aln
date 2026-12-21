@@ -1324,9 +1324,8 @@
             (t (let* ((l1 (nth 2 n1)) (r1 (nth 3 n1)) (l2 (nth 2 n2)) (r2 (nth 3 n2)) (ls (nth 1 l1))
                       (s1 (if (fx= (car r1) (car r2)) rest (cons (list r1 r2 (fx+ idx ls)) rest)))
                       (s2 (if (fx= (car l1) (car l2)) s1 (cons (list l1 l2 idx) s1)))) (xa-air-brs-tree-ok-p s2 tpv ndiff)))))))
-;; Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`.
-;; Uses `cst = (acache tcache tpvs hstate bad-pairs)` so wide `P > 8` 0-arg arms build canonical hash-consed trees once
-;; (`O(P)`/arm), hit `bad-pairs[t1][id1][id2]` in `O(1)` across labels and joins, and diff distinct wide arms in `O(log P)`.
+;; Rewrite same-target and 1-const-diamond `(br c T E)` blocks in `blocks[i..nb-1]` to `l.select` + `(jump (J r...))`,
+;; using hash-consed `cst` caches for `O(log P)` wide-arm diffs (`P <= 20` join params) and `O(1)` bad-pair hits.
 (def xa-air-brs-rewrite-blks (blocks (i i64) (nb i64) bidx uses-m cst (k i64) taken acc changed)
   (if (fx>= i nb)
     (vec changed (xa-air-list-to-vec (reverse acc)) taken)
@@ -1371,8 +1370,8 @@
            (tr2 (if wide-p (nth 0 gt2) nil))
            (bp (nth 4 cst))
            (np (if wide-p (vec-len tpve) 0))
-           ;; Cap shared-arm materialized jump arity to O(1) (<= 16 join params) to prevent O(N*P) AIR blowup.
-           (len-ok (and wide-p tr1 tr2 (fx<= np 16) (fx= (nth 1 tr1) np) (fx= (nth 1 tr2) np)))
+           ;; Cap shared-arm materialized jump arity to O(1) (<= 20 join params) to prevent O(N*P) AIR blowup.
+           (len-ok (and wide-p tr1 tr2 (fx<= np 20) (fx= (nth 1 tr1) np) (fx= (nth 1 tr2) np)))
            (bm0 (if len-ok (get bp t1) nil))
            (bm1 (if (mapp bm0) (get bm0 (car tr1)) nil))
            (known-bad (and (mapp bm1) (has bm1 (car tr2))))

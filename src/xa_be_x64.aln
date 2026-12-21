@@ -2488,9 +2488,19 @@
         (let* ((d (cadr ins)) (nins (if (fx= op 14) (list 11 d (nth 3 ins)) ins)))
           (xa-be-x64-pp-add-jcc-loop (cdr (cdr r1)) lt-m (cons (cadr r1) (cons nins acc))))
         (xa-be-x64-pp-add-jcc-loop r1 lt-m (cons ins acc))))))
-;; Run the `lea/add/sub + test + js/jns/je/jne` flag-fusion pass over x86-64 MIR `ir`.
+;; Zero-alloc prescan: true iff `xs` contains an adjacent `(add|sub|lea) + (test d d)` pair before building `lt-m` or copying `ir`.
+(def- xa-be-x64-pp-has-add-jcc-p (xs) -> bool
+  (if (or (null xs) (null (cdr xs))) nil
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (if (and (or (fx= op 11) (fx= op 12) (fx= op 14))
+               (let ((i1 (car r1)))
+                 (and (fx= (car i1) 28) (fx= (cadr i1) (cadr ins)) (fx= (nth 2 i1) (cadr ins)))))
+        t
+        (xa-be-x64-pp-has-add-jcc-p r1)))))
+;; Run the `lea/add/sub + test + js/jns/je/jne` flag-fusion pass over x86-64 MIR `ir` (zero-alloc skip when absent).
 (def xa-be-x64-pp-add-jcc-pass (ir)
-  (if (null ir) ir (xa-be-x64-pp-add-jcc-loop ir (xa-be-x64-pp-lbl-tails ir (map)) nil)))
+  (if (or (null ir) (not (xa-be-x64-pp-has-add-jcc-p ir))) ir
+    (xa-be-x64-pp-add-jcc-loop ir (xa-be-x64-pp-lbl-tails ir (map)) nil)))
 
 ;; Scan `insts[i..n)` setting bit 0=call/alloc safepoint, bit 1=tag0 l.fix.word, bit 2=l.val.bits.
 (def- xa-be-x64-r1w-hx-insts (insts (i i64) (n i64) (m i64)) -> i64
@@ -2937,3 +2947,45 @@
       (if (fx= hg dhi) st1 (xa-be-x64-store-gpr d-hi-xloc dhi st1))
       (let ((st2 (if (fx= lg dlo) st1 (xa-be-x64-store-gpr d-lo-xloc dlo st1))))
         (if (fx= hg dhi) st2 (xa-be-x64-store-gpr d-hi-xloc dhi st2))))))
+
+;; Fuse adjacent `(l.load|l.loadx (type f32|f64) ...)` + single-use 32/64B `(v.broadcast ...)` directly into
+;; `vbroadcastss/sd-ym/zm` (with `lea-sib r11` for indexed loads, deduplicated by `xa-be-x64-peep-r11-lea`).
+(def xa-be-x64-try-load-vbcast (ins0 ins1 ctx st)
+  (let ((op0 (str (xa-air-inst-op ins0))) (op1 (str (xa-air-inst-op ins1))))
+    (if (not (and (equal op1 "v.broadcast") (or (equal op0 "l.load") (equal op0 "l.loadx")))) nil
+      (let* ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1)) (a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1))
+             (src1 (if (and (pairp a1) (eq (xa-air-v-op-tag (car a1)) 'imm-type)) (nth 1 a1) (car a1)))
+             (d0 (if (and (pairp d0s) (null (cdr d0s))) (car d0s) nil)) (d1 (if (and (pairp d1s) (null (cdr d1s))) (car d1s) nil))
+             (d0nm (if (null d0) "" (xa-air-v-dst-name d0))) (ety (if (null d0) "" (str (xa-air-v-param-type d0))))
+             (d1ty (if (null d1) nil (xa-air-v-param-type d1))) (vi (if (null d1ty) nil (xa-be-x64-vec-info d1ty)))
+             (tb (if (null vi) 0 (nth 3 vi))))
+        (if (not (and (or (equal ety "f32") (equal ety "f64")) (or (fx= tb 32) (fx= tb 64))
+                      (equal (nth 0 vi) ety) (pairp src1) (eq (xa-air-v-op-tag src1) 'var)
+                      (equal (xa-air-v-op-arg1 src1) d0nm) (equal (xa-be-x64-use-cnt (at ctx 8) d0nm) 1)))
+          nil
+          (let* ((lm (at ctx 2)) (vm (at ctx 3)) (fr (at ctx 4))
+                 (dx (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-dst-name d1) lm vm fr)))
+                 (mopc (cond ((fx= tb 64) (if (equal ety "f64") 294 309)) ((equal ety "f64") 111) (t 126)))
+                 (rem0 (if (and (pairp a0) (eq (xa-air-v-op-tag (car a0)) 'imm-type)) (cdr a0) a0)))
+            (cond
+              ((fx< dx 0) nil)
+              ((and (equal op0 "l.load") (fx= (xa-list-len rem0) 2) (eq (xa-air-v-op-tag (nth 1 rem0)) 'imm-i))
+               (let ((disp (xa-air-v-op-arg1 (nth 1 rem0))) (bg (xa-be-x64-sel-op-gpr (nth 0 rem0) lm vm fr)))
+                 (cond
+                   ((not (xa-be-x64-i32-fits disp)) nil)
+                   ((fx>= bg 0) (xa-be-x64-emit (list mopc dx bg disp) st))
+                   (t (->> st (xa-be-x64-load-op-gpr (nth 0 rem0) 11 lm vm fr nil (at ctx 1)) (xa-be-x64-emit (list mopc dx 11 disp)))))))
+              ((and (equal op0 "l.loadx") (fx= (xa-list-len rem0) 4)
+                    (eq (xa-air-v-op-tag (nth 2 rem0)) 'imm-i) (eq (xa-air-v-op-tag (nth 3 rem0)) 'imm-i))
+               (let* ((scv (xa-air-v-op-arg1 (nth 2 rem0)))
+                      (sc (case scv (1 0) (2 1) (4 2) (8 3) (else -1)))
+                      (disp (xa-air-v-op-arg1 (nth 3 rem0)))
+                      (bg (xa-be-x64-sel-op-gpr (nth 0 rem0) lm vm fr))
+                      (ig (xa-be-x64-sel-op-gpr (nth 1 rem0) lm vm fr)))
+                 (cond
+                   ((or (fx< sc 0) (not (xa-be-x64-i32-fits disp)) (fx< bg 0)) nil)
+                   ((and (fx>= ig 0) (not (fx= ig 4)))
+                    (->> st (xa-be-x64-emit (list 148 11 bg ig sc 0)) (xa-be-x64-emit (list mopc dx 11 disp))))
+                   (t (->> st (xa-be-x64-load-op-gpr (nth 1 rem0) 11 lm vm fr nil (at ctx 1))
+                        (xa-be-x64-emit (list 148 11 bg 11 sc 0)) (xa-be-x64-emit (list mopc dx 11 disp)))))))
+              (t nil))))))))

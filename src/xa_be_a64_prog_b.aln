@@ -894,7 +894,7 @@
              (pre-set (xa-air-fn-name-set (xa-air-mod-funcs hmod) (map)))
              (o0-p (eq prof 'o0))
              (prof-real (if o0-p nil prof))
-             (no-inl (or o0-p (not (null prof-real)) (not (null (xa-cmod-trace-fn cmod0)))))
+             (no-inl (or o0-p (not (null (xa-air-m4b-no-inline-p cmod0 prof-real)))))
              (on-p (xa-on-cmod-on-p cmod0))
              (rlmod (xa-air-opt-compile-hmod-cw-on-pgo o0-p hmod no-inl (xa-air-cwclo-cmod-ok-p cmod0) on-p (xa-cmod-pgo cmod0)))
              (lmod (xa-on-v rlmod on-p))
