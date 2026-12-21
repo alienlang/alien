@@ -1,0 +1,304 @@
+;;; Alien Mobile Media Typed Alien-S zero-GC native leaf module (`lib/media_core_leaf_s.aln`).
+;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 Linux,
+;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
+;;; Retires freestanding overlap, limits/wire packing, span/encode/NV21 validation, struct init,
+;;; and output-contract/unpacking logic formerly in `ext/media_mobile/core/amm_core.c`.
+
+;; Return 1 iff unsigned byte spans [a0..a0+alen) and [b0..b0+blen) overlap; 0 on NULL or zero len.
+(def amm_s_spans_overlap ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64
+  (if (or (= a0 0) (= b0 0) (= alen 0) (= blen 0)) (return 0))
+  (if (= a0 b0) (return 1))
+  (if (u< a0 b0) (return (if (u< (- b0 a0) alen) 1 0)))
+  (return (if (u< (- a0 b0) blen) 1 0)))
+
+;; Zero-initialize ABI struct buffer dst[0..len) and write (u32)len to struct_size at offset 0.
+(def amm_s_zero_struct ((dst (slice u8 mut))) -> i64
+  (let ((n i64 (len dst)))
+    (if (or (< n 4) (> n 4096)) (return 0))
+    (let ((i i64 0))
+      (while (<= (+ i 8) n) (put-u64! dst i 0) (set! i (+ i 8)))
+      (while (< i n) (put! dst i 0) (set! i (+ i 1))))
+    (put-u32! dst 0 n)
+    (return 1)))
+
+;; Copy NUL-terminated C string src into dst[0..len) with guaranteed trailing NUL; returns bytes copied.
+(def amm_s_copy_cstr ((dst (slice u8 mut)) (src (ptr u8))) -> i64
+  (let ((n i64 (len dst)))
+    (if (<= n 0) (return 0))
+    (if (ptr-null? src) (progn (put! dst 0 0) (return 0)))
+    (let ((lim i64 (- n 1)) (i i64 0))
+      (while (< i lim)
+        (let ((c i64 (ptr-load-u8 src i)))
+          (if (= c 0) (break))
+          (put! dst i c)
+          (set! i (+ i 1))))
+      (put! dst i 0)
+      (return i))))
+
+;; Return readable byte span of caller AmmLimits pointer (0 if NULL, 48 if struct_size==48, else 4).
+(def amm_s_lim_span ((lim (ptr u32))) -> i64
+  (if (ptr-null? lim) (return 0))
+  (if (= (ptr-load-u32 lim 0) 48) (return 48))
+  (return 4))
+
+;; Populate default AmmLimits into out[0..48); returns 1 on success, 0 if out is too small.
+(def amm_s_limits_default ((out (slice u8 mut))) -> i64
+  (if (< (len out) 48) (return 0))
+  (let ((i i64 0)) (while (< i 48) (put-u64! out i 0) (set! i (+ i 8))))
+  (put-u32! out 0 48)
+  (put-u32! out 4 16384)
+  (put-u32! out 8 16384)
+  (put-u64! out 16 16777216)
+  (put-u64! out 24 67108864)
+  (put-u32! out 32 64)
+  (put-u32! out 36 67108864)
+  (put-u32! out 40 67108864)
+  (put! out 44 1)
+  (return 1))
+
+;; Validate AmmLimits (or apply defaults when len(lim)==0) and pack 56-byte LE wire buffer.
+;; Returns effective input cap min(max_input_bytes, 64 MiB) (>= 1) on success, or 0 on invalid limits.
+(def amm_s_load_pack_limits ((lim (slice u8)) (wire (slice u8 mut))) -> i64
+  (if (< (len wire) 56) (return 0))
+  (let ((llen i64 (len lim)))
+    (if (= llen 0)
+      (progn
+        (put-u64! wire 0 16384)
+        (put-u64! wire 8 16384)
+        (put-u64! wire 16 16777216)
+        (put-u64! wire 24 67108864)
+        (put-u64! wire 32 64)
+        (put-u64! wire 40 67108864)
+        (put-u32! wire 48 1)
+        (put-u32! wire 52 67108864)
+        (return 67108864)))
+    (if (or (!= llen 48) (!= (load-u32 lim 0) 48)) (return 0))
+    (let* ((mw i64 (load-u32 lim 4))
+           (mh i64 (load-u32 lim 8))
+           (mp i64 (load-u64 lim 16))
+           (mb i64 (load-u64 lim 24))
+           (mf i64 (load-u32 lim 32))
+           (mi i64 (load-u32 lim 36))
+           (mo i64 (load-u32 lim 40))
+           (ao i64 (at lim 44)))
+      (if (or (= mw 0) (= mh 0) (= mp 0) (u> mp 1152921504606846975)) (return 0))
+      (if (or (= mb 0) (u> mb 1152921504606846975) (= mf 0) (= mi 0) (= mo 0) (> ao 1)) (return 0))
+      (put-u64! wire 0 mw)
+      (put-u64! wire 8 mh)
+      (put-u64! wire 16 mp)
+      (put-u64! wire 24 mb)
+      (put-u64! wire 32 mf)
+      (put-u64! wire 40 mi)
+      (put-u32! wire 48 ao)
+      (put-u32! wire 52 mo)
+      (return (if (u< mi 67108864) mi 67108864)))))
+
+;; Validate input span (non-NULL, 1..256 MiB, <= eff_cap). Returns 0=OK, 1=INVALID_ARG, 3=LIMIT_EXCEEDED.
+(def amm_s_check_in_span ((in_addr i64) (in_len i64) (eff_cap i64)) -> i64
+  (if (or (= in_addr 0) (= in_len 0) (u> in_len 268435456)) (return 1))
+  (if (u> in_len eff_cap) (return 3))
+  (return 0))
+
+;; Return 1 iff AmmImage output struct is valid (struct_size==48 and data==NULL).
+(def amm_s_image_out_valid ((out (slice u8))) -> i64
+  (if (< (len out) 48) (return 0))
+  (if (or (!= (load-u32 out 0) 48) (!= (load-u64 out 8) 0)) (return 0))
+  (return 1))
+
+;; Return 1 iff AmmProbe output struct is valid (struct_size==24).
+(def amm_s_probe_out_valid ((out (slice u8))) -> i64
+  (if (< (len out) 24) (return 0))
+  (if (!= (load-u32 out 0) 24) (return 0))
+  (return 1))
+
+;; Return 1 iff AmmMeta output struct is valid (struct_size==56 and all 3 owned pointers NULL).
+(def amm_s_meta_out_valid ((out (slice u8))) -> i64
+  (if (< (len out) 56) (return 0))
+  (if (or (!= (load-u32 out 0) 56) (!= (load-u64 out 8) 0)
+          (!= (load-u64 out 24) 0) (!= (load-u64 out 40) 0))
+    (return 0))
+  (return 1))
+
+;; Return 1 iff thumbnail max dimensions lie in 1..65535.
+(def amm_s_check_thumb_dims ((max_w i64) (max_h i64)) -> i64
+  (if (or (= max_w 0) (= max_h 0) (u> max_w 65535) (u> max_h 65535)) (return 0))
+  (return 1))
+
+;; Return 1 iff single-pass AmmAllocCtx can accept a host allocation of nbytes (0..256 MiB, buf==NULL).
+(def amm_s_host_alloc_ok ((ctx (slice u8)) (nbytes i64)) -> i64
+  (if (or (< (len ctx) 16) (< nbytes 0) (u> nbytes 268435456)) (return 0))
+  (if (!= (load-u64 ctx 0) 0) (return 0))
+  (return 1))
+
+;; Return 1 iff 3-slot AmmMetaAllocCtx can accept slot (0..2) allocation of nbytes (1..256 MiB, slot empty).
+(def amm_s_host_alloc_meta_ok ((ctx (slice u8)) (slot i64) (nbytes i64)) -> i64
+  (if (or (< (len ctx) 48) (< slot 0) (>= slot 3) (<= nbytes 0) (u> nbytes 268435456)) (return 0))
+  (if (!= (load-u64 ctx (shl slot 3)) 0) (return 0))
+  (return 1))
+
+;; Return 1 iff AmmAllocCtx matches meta_wire[20..24) output byte length and has non-NULL buf.
+(def amm_s_out_contract_ok ((ctx (slice u8)) (meta_wire (slice u8))) -> i64
+  (if (or (< (len ctx) 16) (< (len meta_wire) 24)) (return 0))
+  (if (or (= (load-u64 ctx 0) 0) (!= (load-u32 meta_wire 20) (load-u64 ctx 8))) (return 0))
+  (return 1))
+
+;; Return 1 iff all 3 slots of AmmMetaAllocCtx match meta_lens_wire[0..12) expected lengths.
+(def amm_s_check_meta_contract ((mctx (slice u8)) (lens_wire (slice u8))) -> i64
+  (if (or (< (len mctx) 48) (< (len lens_wire) 16)) (return 0))
+  (let ((i i64 0))
+    (while (< i 3)
+      (let ((exp i64 (load-u32 lens_wire (shl i 2)))
+            (bp i64 (load-u64 mctx (shl i 3)))
+            (bl i64 (load-u64 mctx (+ 24 (shl i 3)))))
+        (if (> exp 0)
+          (if (or (= bp 0) (!= bl exp)) (return 0))
+          (if (!= bp 0) (return 0))))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Unpack meta_wire[24] into AmmImage fields (width..orientation_applied); preserves struct_size/data/len.
+(def amm_s_unpack_image_meta ((meta_wire (slice u8)) (out (slice u8 mut)) (has_orient i64)) -> i64
+  (if (or (< (len meta_wire) 24) (< (len out) 48)) (return 0))
+  (let ((ori_word i64 (load-u32 meta_wire 16)))
+    (put-u32! out 24 (load-u32 meta_wire 0))
+    (put-u32! out 28 (load-u32 meta_wire 4))
+    (put! out 32 (bit-and (load-u32 meta_wire 8) 255))
+    (put-u32! out 36 (load-u32 meta_wire 12))
+    (put! out 40 (if (!= has_orient 0) (bit-and ori_word 255) 1))
+    (put! out 41 (if (!= has_orient 0) (bit-and (shr ori_word 8) 255) 0))
+    (return 1)))
+
+;; Unpack probe_wire[32] into AmmProbe fields (format..orientation); preserves struct_size.
+(def amm_s_unpack_probe ((probe_wire (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (< (len probe_wire) 32) (< (len out) 24)) (return 0))
+  (put-u32! out 4 (load-u32 probe_wire 0))
+  (put-u32! out 8 (load-u32 probe_wire 4))
+  (put-u32! out 12 (load-u32 probe_wire 8))
+  (put! out 16 (bit-and (load-u32 probe_wire 12) 255))
+  (put! out 17 (bit-and (load-u32 probe_wire 16) 255))
+  (put! out 18 (bit-and (load-u32 probe_wire 20) 255))
+  (put! out 19 (bit-and (load-u32 probe_wire 24) 255))
+  (put! out 20 (bit-and (load-u32 probe_wire 28) 255))
+  (return 1))
+
+;; Verify 3-slot meta contract and unpack AmmMetaAllocCtx + meta_lens_wire[16] into AmmMeta.
+(def amm_s_unpack_meta ((mctx (slice u8)) (lens_wire (slice u8)) (out (slice u8 mut))) -> i64
+  (if (or (< (len out) 56) (= (call-leaf amm_s_check_meta_contract mctx lens_wire) 0)) (return 0))
+  (let ((i i64 0))
+    (while (< i 3)
+      (put-u64! out (+ 8 (shl i 4)) (load-u64 mctx (shl i 3)))
+      (put-u64! out (+ 16 (shl i 4)) (load-u32 lens_wire (shl i 2)))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Validate image decode/region/thumbnail args and pack limits_wire[56].
+;; args[7] = {in_addr, in_len, lim_addr, out_addr, w, h, flags}.
+;; Returns 0=OK, 1=overlap, 2=bad limits, 3=bad region dims, 4=bad input span, 5=exceeds max_input_bytes.
+(def amm_s_validate_image_op ((args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))) -> i64
+  (if (ptr-null? args) (return 4))
+  (let* ((in_addr i64 (ptr-load-i64 args 0))
+         (in_len i64 (ptr-load-i64 args 1))
+         (lim_addr i64 (ptr-load-i64 args 2))
+         (out_addr i64 (ptr-load-i64 args 3))
+         (w i64 (ptr-load-i64 args 4))
+         (h i64 (ptr-load-i64 args 5))
+         (flags i64 (ptr-load-i64 args 6))
+         (llen i64 (len lim)))
+    (if (!= (call-leaf amm_s_spans_overlap in_addr in_len out_addr 48) 0) (return 1))
+    (if (!= (call-leaf amm_s_spans_overlap lim_addr llen out_addr 48) 0) (return 1))
+    (let ((cap i64 (call-leaf amm_s_load_pack_limits lim wire)))
+      (if (= cap 0) (return 2))
+      (if (and (!= (bit-and flags 4) 0) (or (= w 0) (= h 0))) (return 3))
+      (let ((sr i64 (call-leaf amm_s_check_in_span in_addr in_len cap)))
+        (if (= sr 1) (return 4))
+        (if (= sr 3) (return 5))
+        (return 0)))))
+
+;; Validate amm_encode arguments in exact C precedence order and pack limits_wire[56].
+;; args[11] = {pix_addr, pix_len, w, h, pix_fmt, dst_fmt, quality, lim_addr, out_buf_addr, out_len_addr, profile}.
+;; Returns 0=OK, 1=overlap, 2=null out, 3=profile disabled, 4=bad limits, 5=bad dst_fmt,
+;; 6=bad pix_fmt, 7=RGBA8 unsupported, 8=bad arg, 9=len/overflow, 10=exceeds limits.
+(def amm_s_validate_encode_args ((args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))) -> i64
+  (if (ptr-null? args) (return 8))
+  (let* ((pix_addr i64 (ptr-load-i64 args 0))
+         (pix_len i64 (ptr-load-i64 args 1))
+         (w i64 (ptr-load-i64 args 2))
+         (h i64 (ptr-load-i64 args 3))
+         (pix_fmt i64 (ptr-load-i64 args 4))
+         (dst_fmt i64 (ptr-load-i64 args 5))
+         (quality i64 (ptr-load-i64 args 6))
+         (lim_addr i64 (ptr-load-i64 args 7))
+         (ob_addr i64 (ptr-load-i64 args 8))
+         (ol_addr i64 (ptr-load-i64 args 9))
+         (profile i64 (ptr-load-i64 args 10))
+         (llen i64 (len lim)))
+    (if (!= (call-leaf amm_s_spans_overlap ob_addr 8 ol_addr 8) 0) (return 1))
+    (if (!= (call-leaf amm_s_spans_overlap pix_addr pix_len ob_addr 8) 0) (return 1))
+    (if (!= (call-leaf amm_s_spans_overlap lim_addr llen ob_addr 8) 0) (return 1))
+    (if (!= (call-leaf amm_s_spans_overlap pix_addr pix_len ol_addr 8) 0) (return 1))
+    (if (!= (call-leaf amm_s_spans_overlap lim_addr llen ol_addr 8) 0) (return 1))
+    (if (or (= ob_addr 0) (= ol_addr 0)) (return 2))
+    (if (< profile 1) (return 3))
+    (if (= (call-leaf amm_s_load_pack_limits lim wire) 0) (return 4))
+    (if (or (= dst_fmt 0) (u> dst_fmt 4)) (return 5))
+    (let ((bpp i64 0) (max_px i64 0))
+      (if (= pix_fmt 1) (progn (set! bpp 1) (set! max_px 268435456)))
+      (if (= pix_fmt 2) (progn (set! bpp 3) (set! max_px 89478485)))
+      (if (= pix_fmt 3) (progn (set! bpp 4) (set! max_px 67108864)))
+      (if (= bpp 0) (return 6))
+      (if (and (= pix_fmt 3) (or (= dst_fmt 4) (= dst_fmt 3))) (return 7))
+      (if (or (= pix_addr 0) (= w 0) (= h 0) (u> quality 100)) (return 8))
+      (if (!= (umulh w h) 0) (return 9))
+      (let ((px_prod i64 (* w h)))
+        (if (or (u> px_prod max_px) (!= pix_len (* px_prod bpp))) (return 9))
+        (let ((bytes i64 (* px_prod bpp)))
+          (if (or (u> w (load-u64 wire 0)) (u> h (load-u64 wire 8))
+                  (u> px_prod (load-u64 wire 16)) (u> bytes (load-u64 wire 24)))
+            (return 10))
+          (return 0))))))
+
+;; Validate amm_camera_nv21_grade arguments, strides, NV21 length, out_cap, and overlap.
+;; args[12] = {nv21, nv21_len, src_w, src_h, y_stride, uv_stride, dst_w, dst_h, preset, seed, out_rgba, out_cap}.
+;; Returns dst_bytes (>= 4) on success, or -1(arg)/-2(stride)/-3(nv21_len)/-4(out_cap)/-5(overlap).
+(def amm_s_validate_camera_nv21 ((args (ptr i64))) -> i64
+  (if (ptr-null? args) (return -1))
+  (let* ((nv21 i64 (ptr-load-i64 args 0))
+         (nv21_len i64 (ptr-load-i64 args 1))
+         (src_w i64 (ptr-load-i64 args 2))
+         (src_h i64 (ptr-load-i64 args 3))
+         (y_stride i64 (ptr-load-i64 args 4))
+         (uv_stride i64 (ptr-load-i64 args 5))
+         (dst_w i64 (ptr-load-i64 args 6))
+         (dst_h i64 (ptr-load-i64 args 7))
+         (preset i64 (ptr-load-i64 args 8))
+         (seed i64 (ptr-load-i64 args 9))
+         (out_rgba i64 (ptr-load-i64 args 10))
+         (out_cap i64 (ptr-load-i64 args 11)))
+    (if (or (= nv21 0) (= out_rgba 0) (= src_w 0) (u> src_w 4096) (= src_h 0) (u> src_h 4096))
+      (return -1))
+    (if (or (= dst_w 0) (u> dst_w 4096) (= dst_h 0) (u> dst_h 4096) (u> preset 5) (u> seed 2147483647))
+      (return -1))
+    (let* ((uv_h i64 (shr (+ src_h 1) 1))
+           (uv_row i64 (shl (shr (+ src_w 1) 1) 1)))
+      (if (or (u< y_stride src_w) (u< uv_stride uv_row) (u> y_stride 67108864) (u> uv_stride 67108864))
+        (return -2))
+      (let ((need_nv21 i64 (+ (+ (* src_h y_stride) (* (- uv_h 1) uv_stride)) uv_row)))
+        (if (or (u> need_nv21 268435456) (!= nv21_len need_nv21)) (return -3))
+        (let ((dst_bytes i64 (shl (* dst_w dst_h) 2)))
+          (if (or (u> dst_bytes 67108864) (u< out_cap dst_bytes)) (return -4))
+          (if (!= (call-leaf amm_s_spans_overlap nv21 nv21_len out_rgba dst_bytes) 0) (return -5))
+          (return dst_bytes))))))
+
+;; Classify native FFI return code: returns 0=OK, 1..9=AmmError, or -1=runtime trap.
+(def amm_s_classify_raw_rc ((raw_rc i64) (ok i64)) -> i64
+  (if (!= ok 0) (return 0))
+  (if (and (< raw_rc 0) (>= raw_rc -9)) (return (- 0 raw_rc)))
+  (return -1))
+
+;; Decide worker submit state-machine step: 0=dispatch, 1=wait, 2=spawn, -8=trapped, -9=shutdown.
+(def amm_s_submit_action ((lc i64) (trapped i64) (slot_busy i64)) -> i64
+  (if (!= trapped 0) (return -8))
+  (if (>= lc 3) (return -9))
+  (if (= lc 0) (return 2))
+  (if (or (= lc 1) (!= slot_busy 0)) (return 1))
+  (return 0))
