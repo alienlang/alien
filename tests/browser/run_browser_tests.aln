@@ -684,7 +684,8 @@
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
-                    (run-bin-zero (cat tmp "/tnet") "--call main"))))
+                    (run-bin-zero (cat tmp "/tnet") "--call main") " && "
+                    "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_media_shell.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'BROWSER_MEDIA_SHELL_OK 292/292'")))
          (r4 (run-cmd "5. Deterministic 25,000,000-trial (25.0M = 24.8M core + 200k wasm_plugin) hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     (run-bin-zero (cat tmp "/tfuzz") "--gc-size 67108864 --call main") " && "
