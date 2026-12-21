@@ -72,7 +72,7 @@ test-sm90a-wgmma:
 		printf '[SKIP] sm90a-wgmma: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] sm90a-wgmma mock CUDA requires Linux\n'; exit 0; fi; \
-	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] sm90a-wgmma: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] sm90a-wgmma: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
@@ -81,9 +81,19 @@ test-sm90a-wgmma:
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(LDFLAGS) test_rt_sm90a_wgmma.c \
+	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m17_sm90a_wgmma_cabi_test.aln \
+		--out-obj "$$d/test_rt_sm90a_wgmma.o"; \
+	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_sm90a_wgmma.o" \
 		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_sm90a_wgmma" -pthread -ldl -lm $(LDLIBS); \
-	"$$d/test_rt_sm90a_wgmma" "$$d/mock_libcuda.so"
+	WGMMA_TEST_TMPDIR="$$d" LD_LIBRARY_PATH="$$d$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+		"$$d/test_rt_sm90a_wgmma" "$$d/mock_libcuda.so"; \
+	WGMMA_CC='$(subst ','\'',$(CC))' \
+		WGMMA_CPPFLAGS='$(subst ','\'',$(CPPFLAGS))' \
+		WGMMA_CFLAGS='$(subst ','\'',$(CFLAGS))' \
+		WGMMA_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
+		WGMMA_LDLIBS='$(subst ','\'',$(LDLIBS))' \
+		WGMMA_DENSE_PROBE_DIR="$$d" \
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/m17_sm90a_wgmma_ffi_test.aln
 
 test-hopper-soc:
 	@set -eu; \

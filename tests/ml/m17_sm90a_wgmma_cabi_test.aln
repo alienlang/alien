@@ -1,0 +1,1448 @@
+;;; tests/ml/m17_sm90a_wgmma_cabi_test.aln
+;;; Pure-Alien FFI C-ABI verification suite for Hopper sm_90a WGMMA+TMA & sm_89/sm_80 fallback
+;;; P1 Jagged Attention Forward and P1.5 Persistent Grouped GEMM, plus FP8 RPC byte-range aliasing
+;;; and FLASH_ATTN_FP8_FWD(bshd) guards.
+;;; Replaces ext/ml/test_rt_sm90a_wgmma.c with 100% parity.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_dlpack.h + POSIX)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-getpid "getpid" () -> i32)
+
+(extern-c c-ffi-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+(extern-c c-ffi-gpu-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+(extern-c c-ffi-gpu-is-cuda "alien_ml_ffi_gpu_is_cuda" ((st c-ptr)) -> i32)
+(extern-c c-ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c c-ffi-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c c-ffi-rpc "alien_ml_ffi_rpc"
+          ((st c-ptr) (cmd c-str) (cmd-len u64) (out c-ptr) (cap u64) (out-len c-ptr)) -> i32)
+(extern-c c-ffi-upload "alien_ml_ffi_upload"
+          ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+(extern-c c-ffi-download "alien_ml_ffi_download"
+          ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-ffi-tensor-view "alien_ml_ffi_tensor_view"
+          ((st c-ptr) (h i64) (out-view c-ptr)) -> i32)
+(extern-c c-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+(extern-c c-ffi-stats "alien_ml_ffi_stats"
+          ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+(extern-c c-ffi-cg-begin "alien_ml_ffi_cgraph_begin" ((st c-ptr)) -> i32)
+(extern-c c-ffi-cg-end "alien_ml_ffi_cgraph_end" ((st c-ptr) (out-gid c-ptr)) -> i32)
+(extern-c c-ffi-cg-launch-ex "alien_ml_ffi_cgraph_launch_ex"
+          ((st c-ptr) (gid i32) (do-sync i32) (repeat i32)) -> i32)
+(extern-c c-ffi-cg-free "alien_ml_ffi_cgraph_free" ((st c-ptr) (gid i32)) -> i32)
+(extern-c c-ffi-wgmma-prepare "alien_ml_ffi_wgmma_prepare" ((st c-ptr)) -> i32)
+(extern-c c-ffi-wgmma-attn "alien_ml_ffi_wgmma_jagged_attn_fwd" ((st c-ptr) (desc c-ptr)) -> i32)
+(extern-c c-ffi-wgmma-gg "alien_ml_ffi_wgmma_grouped_gemm" ((st c-ptr) (desc c-ptr)) -> i32)
+(extern-c c-dlp-wrap-cuda "alien_ml_dlpack_wrap_cuda"
+          ((st c-ptr) (dtype i32) (dev-ptr i64) (numel i64) (out-h c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Constants & low-level memory helpers
+;; ---------------------------------------------------------------------------
+
+;; RT_FFI_OK status code.
+(def- rt-ok () -> i64 0)
+;; RT_FFI_E_INVAL status code.
+(def- rt-e-inval () -> i64 -1)
+;; RT_FFI_E_CLOSED status code.
+(def- rt-e-closed () -> i64 -3)
+;; RT_FFI_E_STALE status code.
+(def- rt-e-stale () -> i64 -7)
+;; RT_FFI_E_DTYPE status code.
+(def- rt-e-dtype () -> i64 -8)
+;; RT_FFI_E_UNSUPPORTED status code.
+(def- rt-e-unsupported () -> i64 -9)
+;; RT_FFI_E_POISONED status code.
+(def- rt-e-poisoned () -> i64 -10)
+
+;; RT_FFI_F32 dtype constant.
+(def- dt-f32 () -> i64 0)
+;; RT_FFI_I32 dtype constant.
+(def- dt-i32 () -> i64 2)
+;; RT_FFI_BF16 dtype constant.
+(def- dt-bf16 () -> i64 8)
+;; RT_FFI_U8 dtype constant.
+(def- dt-u8 () -> i64 9)
+
+;; WGMMA softmax full attention mode.
+(def- attn-softmax-full () -> i64 0)
+;; WGMMA softmax causal attention mode.
+(def- attn-softmax-causal () -> i64 1)
+;; WGMMA HSTU full attention mode.
+(def- attn-hstu-full () -> i64 2)
+;; WGMMA HSTU causal attention mode.
+(def- attn-hstu-causal () -> i64 3)
+;; WGMMA grouped GEMM epilogue: none.
+(def- ep-none () -> i64 0)
+;; WGMMA grouped GEMM epilogue: ReLU.
+(def- ep-relu () -> i64 1)
+;; WGMMA grouped GEMM epilogue: SiLU.
+(def- ep-silu () -> i64 2)
+;; WGMMA grouped GEMM epilogue: GELU.
+(def- ep-gelu () -> i64 3)
+
+;; Reads alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (c-ffi-last-error)))
+    (if (fx= p 0) "" (let ((m (ffi-read-cstr p 4096))) (if (null m) "" m)))))
+
+;; Asserts cond, aborting with message and last_error on failure.
+(def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
+  (if ok t (error (cat "FAIL: " msg " (last_error=" (last-err) ")"))))
+
+;; Calls setenv and checks rc == 0.
+(def- setenv! ((k str) (v str)) -> bool (!io !ffi)
+  (check! (cat "setenv " k) (fx= (c-setenv k v 1) 0)))
+
+;; Calls unsetenv and checks rc == 0.
+(def- unsetenv! ((k str)) -> bool (!io !ffi)
+  (check! (cat "unsetenv " k) (fx= (c-unsetenv k) 0)))
+
+;; Writes u16 little-endian at p+off.
+(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  t)
+
+;; Reads u16 little-endian at p+off.
+(def- get-u16-le ((p i64) (off i64)) -> i64 !ffi
+  (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8)))
+
+;; Writes u32 little-endian at p+off.
+(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
+  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
+  t)
+
+;; Reads u32 little-endian at p+off.
+(def- get-u32-le ((p i64) (off i64)) -> i64 !ffi
+  (let ((b0 (ffi-read-u8 p off))
+        (b1 (ffi-read-u8 p (fx+ off 1)))
+        (b2 (ffi-read-u8 p (fx+ off 2)))
+        (b3 (ffi-read-u8 p (fx+ off 3))))
+    (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))))
+
+;; Reads signed i32 little-endian at p+off.
+(def- get-i32-le ((p i64) (off i64)) -> i64 !ffi
+  (let ((u (get-u32-le p off)))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Writes f32 bits at p+off.
+(def- put-f32! ((p i64) (off i64) (v f64)) -> bool !ffi
+  (put-u32-le! p off (bc/f32-to-bits v)))
+
+;; Writes raw f32 bit pattern u at p+off.
+(def- put-f32-bits! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (put-u32-le! p off u))
+
+;; Reads f32 at p+off as f64.
+(def- get-f32 ((p i64) (off i64)) -> f64 !ffi
+  (bc/bits-to-f32 (get-u32-le p off)))
+
+;; Computes |a - b| in f64.
+(def- abs-diff ((a f64) (b f64)) -> f64
+  (let ((d (f64- a b))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; NaN-safe finite proximity predicate: returns nil whenever a, b, or (a - b) is NaN.
+(def- near-f64 ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b)))
+    (and (f64= a a) (f64= b b) (f64= d d) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)))))
+
+;; Returns true iff x is NaN.
+(def- nan-p ((x f64)) -> bool (not (f64= x x)))
+
+;; Returns true iff x is -Infinity.
+(def- neg-inf-p ((x f64)) -> bool (and (f64< x -1e300) (f64= x (f64* x 2.0))))
+
+;; Rounds f64 to IEEE-754 single precision.
+(def- f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+;; Computes exact 2^exp as f64.
+(def- pow2-f64 ((e i64)) -> f64
+  (bits->f64 (u64-shl (fx+ e 1023) 52)))
+
+;; Encodes f64 into BF16 u16 (round-to-nearest-even + quiet NaN).
+(def- f32-to-bf16 ((x f64)) -> i64
+  (let ((u (bc/f32-to-bits x)))
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxand (fxor (fxshr u 16) 64) 65535)
+      (let ((lsb (fxand (fxshr u 16) 1)))
+        (fxand (fxshr (fx+ (fx+ u 32767) lsb) 16) 65535)))))
+
+;; Decodes BF16 u16 to f64.
+(def- bf16-to-f32 ((h i64)) -> f64
+  (bc/bits-to-f32 (fxshl (fxand h 65535) 16)))
+
+;; Decodes OFP8 E4M3FN byte to f64.
+(def- ref-e4m3-to-f32 ((b i64)) -> f64
+  (let* ((sign (if (fx= (fxand b 128) 0) 1.0 -1.0))
+         (exp (fxand (fxshr b 3) 15))
+         (man (fxand b 7)))
+    (cond
+      ((and (fx= exp 15) (fx= man 7)) (bc/bits-to-f32 2143289344))
+      ((fx= exp 0)
+       (if (fx= man 0)
+         (if (f64< sign 0.0) -0.0 0.0)
+         (f32 (f64* sign (f64* (f64 man) (pow2-f64 -9))))))
+      (t (f32 (f64* sign (f64* (f64+ 1.0 (f64/ (f64 man) 8.0)) (pow2-f64 (fx- exp 7)))))))))
+
+;; Searches codes 0..126 for nearest OFP8 E4M3FN magnitude with tie-to-even.
+(def- e4m3-search ((ax f64) (c i64) (best-c i64) (best-err f64)) -> i64
+  (if (fx> c 126)
+    best-c
+    (let* ((v (ref-e4m3-to-f32 c))
+           (av (if (f64< v 0.0) (f64- 0.0 v) v))
+           (err (abs-diff ax av))
+           (better (or (f64< err (f64- best-err 1e-15))
+                       (and (not (f64> (abs-diff err best-err) 1e-15))
+                            (fx= (fxand c 1) 0)
+                            (fx= (fxand best-c 1) 1)))))
+      (e4m3-search ax (fx+ c 1) (if better c best-c) (if better err best-err)))))
+
+;; Encodes f64 into OFP8 E4M3FN byte (saturating at +-448, tie-to-even, 0x7f NaN).
+(def- ref-f32-to-e4m3 ((x f64)) -> i64
+  (if (nan-p x)
+    127
+    (let* ((u (bc/f32-to-bits x))
+           (sign (fxand (fxshr u 24) 128))
+           (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (if (not (f64< ax 448.0))
+        (fxor sign 126)
+        (fxor sign (e4m3-search ax 0 0 1e300))))))
+
+;; Computes deterministic pseudo-random f32 test value in [-scale, +scale]
+;; (bit-exact with C uint64_t idx*6364136223846793005ULL + 1442695040888963407ULL, bits 11..31).
+(def- det-val ((idx i64) (scale f64)) -> f64
+  (let* ((lo (fxand idx 65535))
+         (hi (fxand (fxshr idx 16) 65535))
+         (x32 (fxand (fx+ (fx+ (fx* lo 1284865837) (fxshl (fxand (fx* hi 32557) 65535) 16)) 4150755663) 4294967295))
+         (u (f64/ (f64 (fxand (fxshr x32 11) 2097151)) 2097151.0)))
+    (f32 (f64* (f64- (f64* u 2.0) 1.0) (f32 scale)))))
+
+;; Reference SiLU activation in f64.
+(def- ref-silu ((x f64)) -> f64
+  (cond
+    ((nan-p x) x)
+    ((f64< x -88.0) 0.0)
+    (t (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))))
+
+;; Reference tanh-approximate GELU activation in f64.
+(def- ref-gelu-tanh ((x f64)) -> f64
+  (if (nan-p x)
+    x
+    (let ((inner (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 (f64* x (f64* x x)))))))
+      (f64* 0.5 (f64* x (f64+ 1.0 (mp/tanh inner)))))))
+
+;; ---------------------------------------------------------------------------
+;; Upload / Download / Descriptor / RPC helpers
+;; ---------------------------------------------------------------------------
+
+;; Uploads numel elements of dtype from native pointer src.
+(def- up-buf! ((st i64) (dt i64) (src i64) (numel i64)) -> i64 (!io !ffi)
+  (let ((hp (c-calloc 1 8)))
+    (check! "calloc up hp" (not (fx= hp 0)))
+    (let* ((rc (c-ffi-upload st dt src numel hp))
+           (h (ffi-read-i64 hp 0)))
+      (c-free hp)
+      (check! "upload buf" (and (fx= rc (rt-ok)) (not (= h 0))))
+      h)))
+
+;; Uploads numel zero elements of dtype with element byte width eb.
+(def- up-zeros! ((st i64) (dt i64) (numel i64) (eb i64)) -> i64 (!io !ffi)
+  (let* ((n (fx* (if (fx> numel 0) numel 1) eb))
+         (z (c-calloc 1 n)))
+    (check! "calloc zeros" (not (fx= z 0)))
+    (let ((h (up-buf! st dt (if (fx> numel 0) z 0) numel)))
+      (c-free z)
+      h)))
+
+;; Packs a list of i32 values into a buffer and uploads as RT_FFI_I32.
+(def- pack-i32-loop! ((p i64) (xs (list i64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (put-u32-le! p (fx* i 4) (fxand (car xs) 4294967295)) (pack-i32-loop! p (cdr xs) (fx+ i 1)))))
+
+;; Uploads a list of i32 integers as RT_FFI_I32.
+(def- up-i32-list! ((st i64) (xs (list i64))) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (buf (c-calloc n 4)))
+    (check! "calloc i32" (not (fx= buf 0)))
+    (pack-i32-loop! buf xs 0)
+    (let ((h (up-buf! st (dt-i32) buf n)))
+      (c-free buf)
+      h)))
+
+;; Packs a list of f64 values as f32 and uploads as RT_FFI_F32.
+(def- pack-f32-loop! ((p i64) (xs (list f64)) (i i64)) -> bool !ffi
+  (if (null xs) t (progn (put-f32! p (fx* i 4) (car xs)) (pack-f32-loop! p (cdr xs) (fx+ i 1)))))
+
+;; Uploads a list of f64 values as RT_FFI_F32.
+(def- up-f32-list! ((st i64) (xs (list f64))) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (buf (c-calloc n 4)))
+    (check! "calloc f32" (not (fx= buf 0)))
+    (pack-f32-loop! buf xs 0)
+    (let ((h (up-buf! st (dt-f32) buf n)))
+      (c-free buf)
+      h)))
+
+;; Downloads nbytes from handle h into a newly allocated buffer (caller frees).
+(def- dl-buf! ((st i64) (h i64) (nbytes i64)) -> i64 (!io !ffi)
+  (let ((buf (c-calloc 1 (if (fx> nbytes 0) nbytes 1)))
+        (gp (c-calloc 1 8)))
+    (check! "calloc dl" (and (not (fx= buf 0)) (not (fx= gp 0))))
+    (let* ((rc (c-ffi-download st h buf nbytes gp))
+           (got (ffi-read-i64 gp 0)))
+      (c-free gp)
+      (check! "download buf" (and (fx= rc (rt-ok)) (fx= got nbytes)))
+      buf)))
+
+;; Frees all non-zero handles in list hs.
+(def- free-all! ((st i64) (hs (list i64))) -> bool (!io !ffi)
+  (if (null hs)
+    t
+    (progn
+      (if (not (= (car hs) 0))
+        (check! (cat "ffi_free " (str (car hs))) (fx= (c-ffi-free st (car hs)) (rt-ok)))
+        nil)
+      (free-all! st (cdr hs)))))
+
+;; Queries dev_ptr of handle h via alien_ml_ffi_tensor_view.
+(def- view-dev-ptr! ((st i64) (h i64)) -> i64 (!io !ffi)
+  (let ((tv (c-calloc 1 64)))
+    (check! "calloc tv" (not (fx= tv 0)))
+    (let* ((rc (c-ffi-tensor-view st h tv))
+           (dp (ffi-read-i64 tv 8)))
+      (c-free tv)
+      (check! "tensor_view" (fx= rc (rt-ok)))
+      dp)))
+
+;; Wraps dev_ptr as an external DLPack CUDA handle of dtype dt and numel elements.
+(def- fp8-view! ((st i64) (dt i64) (dev-ptr i64) (numel i64)) -> i64 (!io !ffi)
+  (let ((hp (c-calloc 1 8)))
+    (check! "calloc fp8-view" (not (fx= hp 0)))
+    (let* ((rc (c-dlp-wrap-cuda st dt dev-ptr numel hp))
+           (h (ffi-read-i64 hp 0)))
+      (c-free hp)
+      (check! "wrap_cuda" (fx= rc (rt-ok)))
+      h)))
+
+;; Allocates and populates a 128-byte RtFfiWgmmaJaggedAttnDesc.
+(def- make-attn-desc! ((qh i64) (kh i64) (vh i64) (cuq i64) (cuk i64) (outh i64) (lseh i64)
+                       (b i64) (tq i64) (tk i64) (mq i64) (h i64) (hkv i64)
+                       (hd i64) (mode i64) (escale f64) (oscale f64)) -> i64 (!io !ffi)
+  (let ((d (c-calloc 1 128)))
+    (check! "calloc attn desc" (not (fx= d 0)))
+    (ffi-write-i64 d 0 qh)
+    (ffi-write-i64 d 8 kh)
+    (ffi-write-i64 d 16 vh)
+    (ffi-write-i64 d 24 cuq)
+    (ffi-write-i64 d 32 cuk)
+    (ffi-write-i64 d 40 outh)
+    (ffi-write-i64 d 48 lseh)
+    (ffi-write-i64 d 56 b)
+    (ffi-write-i64 d 64 tq)
+    (ffi-write-i64 d 72 tk)
+    (ffi-write-i64 d 80 mq)
+    (ffi-write-i64 d 88 h)
+    (ffi-write-i64 d 96 hkv)
+    (put-u32-le! d 104 hd)
+    (put-u32-le! d 108 mode)
+    (put-f32! d 112 escale)
+    (put-f32! d 116 oscale)
+    d))
+
+;; Allocates and populates a 96-byte RtFfiWgmmaGroupedGemmDesc.
+(def- make-gg-desc! ((xh i64) (wh i64) (oh i64) (bh i64) (ah i64) (outh i64)
+                     (g i64) (tm i64) (k i64) (n i64) (ab f64) (oinv f64) (ep i64)) -> i64 (!io !ffi)
+  (let ((d (c-calloc 1 96)))
+    (check! "calloc gg desc" (not (fx= d 0)))
+    (ffi-write-i64 d 0 xh)
+    (ffi-write-i64 d 8 wh)
+    (ffi-write-i64 d 16 oh)
+    (ffi-write-i64 d 24 bh)
+    (ffi-write-i64 d 32 ah)
+    (ffi-write-i64 d 40 outh)
+    (ffi-write-i64 d 48 g)
+    (ffi-write-i64 d 56 tm)
+    (ffi-write-i64 d 64 k)
+    (ffi-write-i64 d 72 n)
+    (put-f32! d 80 ab)
+    (put-f32! d 84 oinv)
+    (put-u32-le! d 88 ep)
+    d))
+
+;; Sends one V1 RPC command and returns the response string.
+(def- rpc-raw! ((st i64) (cmd str)) -> str (!io !ffi)
+  (let ((buf (c-calloc 1 512))
+        (np (c-calloc 1 8)))
+    (check! "calloc rpc" (and (not (fx= buf 0)) (not (fx= np 0))))
+    (let* ((rc (c-ffi-rpc st cmd (len cmd) buf 511 np))
+           (n (ffi-read-i64 np 0)))
+      (check! (cat "rpc rc for " cmd) (and (fx= rc (rt-ok)) (fx< n 511)))
+      (ffi-write-u8 buf n 0)
+      (let ((resp (ffi-read-cstr buf 511)))
+        (c-free np)
+        (c-free buf)
+        (if (null resp) "" resp)))))
+
+;; Counts lines in text containing needle.
+(def- count-substr-lines ((lines (list str)) (needle str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (count-substr-lines (cdr lines) needle (if (s/contains (car lines) needle) (fx+ acc 1) acc))))
+
+;; Counts occurrences of needle across lines in file path.
+(def- file-count-substr ((path str) (needle str)) -> i64 (!fs-ro !try)
+  (let ((txt (sh/read-file-or path "")))
+    (if (fx= (len txt) 0) 0 (count-substr-lines (s/split-lines txt) needle 0))))
+
+;; ---------------------------------------------------------------------------
+;; 1. CPU P1 Jagged Attention Parity (8 matrix cases + total_k=0 + NaN/-Inf LSE)
+;; ---------------------------------------------------------------------------
+
+;; Fills native buffer and f64-vec with deterministic BF16 or E4M3 quantized values.
+(def- fill-det-qkv! ((raw i64) (fv !f64-vec) (i i64) (n i64) (base i64) (scale f64) (fp8 bool)) -> !f64-vec !ffi
+  (if (fx>= i n)
+    fv
+    (let ((v (det-val (fx+ base i) scale)))
+      (if fp8
+        (let ((c (ref-f32-to-e4m3 v)))
+          (ffi-write-u8 raw i c)
+          (fill-det-qkv! raw (f64-vec-set fv i (ref-e4m3-to-f32 c)) (fx+ i 1) n base scale fp8))
+        (let ((b (f32-to-bf16 v)))
+          (put-u16-le! raw (fx* i 2) b)
+          (fill-det-qkv! raw (f64-vec-set fv i (bf16-to-f32 b)) (fx+ i 1) n base scale fp8))))))
+
+;; Computes dot product of q[qbase..qbase+d) and k[kbase..kbase+d).
+(def- dot-f64-loop ((qf f64-vec) (kf f64-vec) (qbase i64) (kbase i64) (dd i64) (d i64) (acc f64)) -> f64
+  (if (fx>= dd d)
+    acc
+    (dot-f64-loop qf kf qbase kbase (fx+ dd 1) d
+                  (f64+ acc (f64* (f64-vec-ref qf (fx+ qbase dd)) (f64-vec-ref kf (fx+ kbase dd)))))))
+
+;; Accumulates p * v[vbase..vbase+d) into mutable f64-vec out[0..d).
+(def- axpy-f64-loop ((out !f64-vec) (vf f64-vec) (vbase i64) (p f64) (dd i64) (d i64)) -> !f64-vec
+  (if (fx>= dd d)
+    out
+    (axpy-f64-loop (f64-vec-set out dd (f64+ (f64-vec-ref out dd) (f64* p (f64-vec-ref vf (fx+ vbase dd)))))
+                   vf vbase p (fx+ dd 1) d)))
+
+;; Computes HSTU reference output vector for one (qtok, h) over ki in [0..klim).
+(def- hstu-ref-loop ((qf f64-vec) (kf f64-vec) (vf f64-vec) (out !f64-vec)
+                     (qbase i64) (ks i64) (hkv i64) (hkv-cnt i64) (d i64) (escale f64)
+                     (ki i64) (klim i64)) -> !f64-vec
+  (if (fx>= ki klim)
+    out
+    (let* ((kbase (fx* (fx+ (fx* (fx+ ks ki) hkv-cnt) hkv) d))
+           (dot (dot-f64-loop qf kf qbase kbase 0 d 0.0))
+           (p (ref-silu (f64* dot escale))))
+      (hstu-ref-loop qf kf vf (axpy-f64-loop out vf kbase p 0 d) qbase ks hkv hkv-cnt d escale (fx+ ki 1) klim))))
+
+;; Computes raw softmax scores into sc[0..klim) and tracks maximum score.
+(def- sm-scores-loop ((qf f64-vec) (kf f64-vec) (sc !f64-vec)
+                      (qbase i64) (ks i64) (hkv i64) (hkv-cnt i64) (d i64) (escale f64)
+                      (ki i64) (klim i64) (mx f64)) -> (pair f64-vec f64)
+  (if (fx>= ki klim)
+    (cons sc mx)
+    (let* ((kbase (fx* (fx+ (fx* (fx+ ks ki) hkv-cnt) hkv) d))
+           (s0 (f64* (dot-f64-loop qf kf qbase kbase 0 d 0.0) escale))
+           (nmx (if (f64> s0 mx) s0 mx)))
+      (sm-scores-loop qf kf (f64-vec-set sc ki s0) qbase ks hkv hkv-cnt d escale (fx+ ki 1) klim nmx))))
+
+;; Computes exp(sc[ki] - mx) weights into w[0..klim) and sums them.
+(def- sm-exp-loop ((sc f64-vec) (w !f64-vec) (mx f64) (ki i64) (klim i64) (sw f64)) -> (pair f64-vec f64)
+  (if (fx>= ki klim)
+    (cons w sw)
+    (let ((e (mp/exp (f64- (f64-vec-ref sc ki) mx))))
+      (sm-exp-loop sc (f64-vec-set w ki e) mx (fx+ ki 1) klim (f64+ sw e)))))
+
+;; Accumulates softmax weighted sum over ki in [0..klim).
+(def- sm-v-loop ((w f64-vec) (vf f64-vec) (out !f64-vec) (sw f64)
+                 (ks i64) (hkv i64) (hkv-cnt i64) (d i64) (ki i64) (klim i64)) -> !f64-vec
+  (if (fx>= ki klim)
+    out
+    (let* ((kbase (fx* (fx+ (fx* (fx+ ks ki) hkv-cnt) hkv) d))
+           (p (f64/ (f64-vec-ref w ki) sw)))
+      (sm-v-loop w vf (axpy-f64-loop out vf kbase p 0 d) sw ks hkv hkv-cnt d (fx+ ki 1) klim))))
+
+;; Verifies output vector elements dd in [0..d) against downloaded out_got buffer.
+(def- check-attn-out-loop! ((exp-o f64-vec) (out-got i64) (qbase i64) (oscale f64)
+                            (out-fp8 bool) (dd i64) (d i64)) -> bool (!io !ffi)
+  (if (fx>= dd d)
+    t
+    (let* ((idx (fx+ qbase dd))
+           (v (f32 (f64* (f64-vec-ref exp-o dd) oscale))))
+      (if out-fp8
+        (check! "attn fp8 out" (fx= (ffi-read-u8 out-got idx) (ref-f32-to-e4m3 v)))
+        (let ((eb (bf16-to-f32 (f32-to-bf16 v)))
+              (gb (bf16-to-f32 (get-u16-le out-got (fx* idx 2)))))
+          (check! "attn bf16 out" (near-f64 eb gb 1e-4))))
+      (check-attn-out-loop! exp-o out-got qbase oscale out-fp8 (fx+ dd 1) d))))
+
+;; Verifies all query positions qi in [0..lq) for batch b and head h.
+(def- check-attn-qis! ((ctx vec) (b i64) (qs i64) (lq i64) (ks i64) (lk i64)
+                       (h i64) (hkv i64) (qi i64)) -> bool (!io !ffi)
+  (if (fx>= qi lq)
+    t
+    (let* ((qf (at ctx 0))
+           (kf (at ctx 1))
+           (vf (at ctx 2))
+           (out-got (at ctx 3))
+           (lse-got (at ctx 4))
+           (h-cnt (at ctx 5))
+           (hkv-cnt (at ctx 6))
+           (d (at ctx 7))
+           (tot-q (at ctx 8))
+           (causal (at ctx 9))
+           (hstu (at ctx 10))
+           (out-fp8 (at ctx 11))
+           (with-lse (at ctx 12))
+           (escale (at ctx 13))
+           (oscale (at ctx 14))
+           (qtok (fx+ qs qi))
+           (qbase (fx* (fx+ (fx* qtok h-cnt) h) d))
+           (klim (if causal
+                   (let ((mv (fx+ (fx- (fx+ qi lk) lq) 1)))
+                     (cond ((fx< mv 0) 0) ((fx< mv lk) mv) (t lk)))
+                   lk))
+           (res
+             (cond
+               ((fx<= klim 0)
+                (cons (f64-vec-make d 0.0) (bc/bits-to-f32 4286578688)))
+               (hstu
+                (cons (hstu-ref-loop qf kf vf (f64-vec-make d 0.0) qbase ks hkv hkv-cnt d escale 0 klim)
+                      (bc/bits-to-f32 4286578688)))
+               (t
+                (let* ((sr (sm-scores-loop qf kf (f64-vec-make klim 0.0) qbase ks hkv hkv-cnt d escale 0 klim (bc/bits-to-f32 4286578688)))
+                       (mx (cdr sr))
+                       (er (sm-exp-loop (car sr) (f64-vec-make klim 0.0) mx 0 klim 0.0))
+                       (sw (cdr er))
+                       (el (f32 (f64+ mx (mp/log sw))))
+                       (eo (sm-v-loop (car er) vf (f64-vec-make d 0.0) sw ks hkv hkv-cnt d 0 klim)))
+                  (cons eo el))))))
+      (check-attn-out-loop! (car res) out-got qbase oscale out-fp8 0 d)
+      (if with-lse
+        (let ((got-l (get-f32 lse-got (fx* (fx+ (fx* h tot-q) qtok) 4)))
+              (exp-l (cdr res)))
+          (cond
+            (hstu (check! "hstu lse untouched" (f64= got-l 42.5)))
+            ((neg-inf-p exp-l) (check! "softmax lse -inf" (neg-inf-p got-l)))
+            (t (check! "softmax lse match" (f64< (abs-diff got-l exp-l) 1e-5)))))
+        nil)
+      (check-attn-qis! ctx b qs lq ks lk h hkv (fx+ qi 1)))))
+
+;; Verifies all heads h in [0..h-cnt) for batch b.
+(def- check-attn-heads! ((ctx vec) (b i64) (qs i64) (lq i64) (ks i64) (lk i64) (h i64) (h-cnt i64) (gqa i64)) -> bool (!io !ffi)
+  (if (fx>= h h-cnt)
+    t
+    (progn
+      (check-attn-qis! ctx b qs lq ks lk h (fx/ h gqa) 0)
+      (check-attn-heads! ctx b qs lq ks lk (fx+ h 1) h-cnt gqa))))
+
+;; Verifies all batches b in [0..b-cnt).
+(def- check-attn-batches! ((ctx vec) (cu-q (list i64)) (cu-k (list i64)) (b i64) (b-cnt i64) (h-cnt i64) (gqa i64)) -> bool (!io !ffi)
+  (if (fx>= b b-cnt)
+    t
+    (let* ((qs (at cu-q b))
+           (qe (at cu-q (fx+ b 1)))
+           (ks (at cu-k b))
+           (ke (at cu-k (fx+ b 1))))
+      (check-attn-heads! ctx b qs (fx- qe qs) ks (fx- ke ks) 0 h-cnt gqa)
+      (check-attn-batches! ctx cu-q cu-k (fx+ b 1) b-cnt h-cnt gqa))))
+
+;; Builds cumulative offset list starting from 0.
+(def- prefix-sums-loop ((xs (list i64)) (acc i64)) -> (list i64)
+  (if (null xs) (list acc) (cons acc (prefix-sums-loop (cdr xs) (fx+ acc (car xs))))))
+
+;; Computes maximum element of non-negative integer list xs.
+(def- list-max-i64 ((xs (list i64)) (mx i64)) -> i64
+  (if (null xs) mx (list-max-i64 (cdr xs) (if (fx> (car xs) mx) (car xs) mx))))
+
+;; Builds a constant list of n copies of f64 value v.
+(def- rep-f64 ((n i64) (v f64)) -> (list f64)
+  (if (fx<= n 0) nil (cons v (rep-f64 (fx- n 1) v))))
+
+;; Runs one Jagged Attention CPU parity case.
+(def- run-attn-case! ((st i64) (ci i64) (tc vec)) -> bool (!io !ffi)
+  (let* ((d (at tc 0))
+         (in-dt (at tc 1))
+         (out-dt (at tc 2))
+         (h-cnt (at tc 3))
+         (hkv-cnt (at tc 4))
+         (mode (at tc 5))
+         (qlens (at tc 6))
+         (klens (at tc 7))
+         (with-lse (at tc 8))
+         (b-cnt (len qlens))
+         (cu-q (prefix-sums-loop qlens 0))
+         (cu-k (prefix-sums-loop klens 0))
+         (tot-q (at cu-q b-cnt))
+         (tot-k (at cu-k b-cnt))
+         (max-q (list-max-i64 qlens 0))
+         (qn (fx* (fx* tot-q h-cnt) d))
+         (kvn (fx* (fx* tot-k hkv-cnt) d))
+         (in-fp8 (fx= in-dt (dt-u8)))
+         (out-fp8 (fx= out-dt (dt-u8)))
+         (in-eb (if in-fp8 1 2))
+         (out-eb (if out-fp8 1 2))
+         (q-raw (c-calloc (if (fx> qn 0) qn 1) in-eb))
+         (k-raw (c-calloc (if (fx> kvn 0) kvn 1) in-eb))
+         (v-raw (c-calloc (if (fx> kvn 0) kvn 1) in-eb))
+         (qf (fill-det-qkv! q-raw (f64-vec-make (if (fx> qn 0) qn 1) 0.0) 0 qn (fx* ci 100000) 0.5 in-fp8))
+         (kf (fill-det-qkv! k-raw (f64-vec-make (if (fx> kvn 0) kvn 1) 0.0) 0 kvn (fx* ci 200000) 0.5 in-fp8))
+         (vf (fill-det-qkv! v-raw (f64-vec-make (if (fx> kvn 0) kvn 1) 0.0) 0 kvn (fx* ci 300000) 0.5 in-fp8))
+         (hq (up-buf! st in-dt q-raw qn))
+         (hk (up-buf! st in-dt (if (fx> kvn 0) k-raw 0) kvn))
+         (hv (up-buf! st in-dt (if (fx> kvn 0) v-raw 0) kvn))
+         (hcuq (up-i32-list! st cu-q))
+         (hcuk (up-i32-list! st cu-k))
+         (hout (up-zeros! st out-dt qn out-eb))
+         (hlse (if with-lse (up-f32-list! st (rep-f64 (fx* h-cnt tot-q) 42.5)) 0))
+         (escale (f32 (f64/ 1.0 (f64sqrt (f64 d)))))
+         (hstu (not (fx= (fxand mode 2) 0)))
+         (oscale (if hstu (f32 (f64/ 1.0 (f64 (if (fx> max-q 0) max-q 1)))) (f32 0.85)))
+         (desc (make-attn-desc! hq hk hv hcuq hcuk hout hlse b-cnt tot-q tot-k max-q h-cnt hkv-cnt d mode escale oscale)))
+    (check! (cat "attn case " (str ci)) (fx= (c-ffi-wgmma-attn st desc) (rt-ok)))
+    (let* ((out-got (dl-buf! st hout (fx* qn out-eb)))
+           (lse-got (if with-lse (dl-buf! st hlse (fx* (fx* h-cnt tot-q) 4)) 0))
+           (ctx (vec qf kf vf out-got lse-got h-cnt hkv-cnt d tot-q
+                     (not (fx= (fxand mode 1) 0)) hstu out-fp8 with-lse escale oscale)))
+      (check-attn-batches! ctx cu-q cu-k 0 b-cnt h-cnt (fx/ h-cnt hkv-cnt))
+      (if with-lse (c-free lse-got) nil)
+      (c-free out-got))
+    (c-free desc)
+    (c-free v-raw)
+    (c-free k-raw)
+    (c-free q-raw)
+    (free-all! st (list hq hk hv hcuq hcuk hout hlse))))
+
+;; Iterates all Jagged Attention test cases.
+(def- run-attn-cases! ((st i64) (cases (list vec)) (ci i64)) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (progn
+      (run-attn-case! st ci (car cases))
+      (run-attn-cases! st (cdr cases) (fx+ ci 1)))))
+
+;; Fills n u16 values in native buffer p with val.
+(def- fill-u16-const! ((p i64) (i i64) (n i64) (val i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (put-u16-le! p (fx* i 2) val) (fill-u16-const! p (fx+ i 1) n val))))
+
+;; Verifies n BF16 elements in native buffer p decode to 0.0.
+(def- check-bf16-zeros! ((p i64) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! "bf16 zero" (f64= (bf16-to-f32 (get-u16-le p (fx* i 2))) 0.0))
+      (check-bf16-zeros! p (fx+ i 1) n))))
+
+;; Verifies n f32 elements in native buffer p are -Infinity.
+(def- check-f32-neginf! ((p i64) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! "lse -inf" (neg-inf-p (get-f32 p (fx* i 4))))
+      (check-f32-neginf! p (fx+ i 1) n))))
+
+;; Runs all 8 Jagged Attention CPU parity cases plus total_k == 0 clamped offsets.
+(def- test-cpu-jagged-attn! ((st i64)) -> bool (!io !ffi)
+  (run-attn-cases! st
+    (list (vec 64 (dt-bf16) (dt-bf16) 4 2 (attn-softmax-causal) (list 0 3 5 2) (list 0 3 5 2) t)
+          (vec 128 (dt-bf16) (dt-bf16) 2 2 (attn-softmax-full) (list 2 4 1) (list 6 3 5) t)
+          (vec 192 (dt-bf16) (dt-bf16) 2 1 (attn-softmax-causal) (list 5 2) (list 3 4) t)
+          (vec 256 (dt-bf16) (dt-bf16) 4 2 (attn-hstu-causal) (list 4 1 3) (list 4 0 3) t)
+          (vec 64 (dt-u8) (dt-bf16) 4 2 (attn-softmax-causal) (list 3 4) (list 3 4) t)
+          (vec 128 (dt-u8) (dt-bf16) 2 2 (attn-hstu-full) (list 2 3) (list 4 3) nil)
+          (vec 192 (dt-u8) (dt-u8) 2 1 (attn-softmax-full) (list 3 2) (list 5 2) t)
+          (vec 256 (dt-u8) (dt-u8) 2 2 (attn-hstu-causal) (list 3 2) (list 3 2) nil))
+    0)
+  ;; Edge case: total_k == 0 & clamped out-of-range offsets
+  (let* ((hq (up-zeros! st (dt-bf16) 384 2))
+         (hk (up-zeros! st (dt-bf16) 0 2))
+         (hv (up-zeros! st (dt-bf16) 0 2))
+         (hcuq (up-i32-list! st (list -5 2 99)))
+         (hcuk (up-i32-list! st (list -1 0 10)))
+         (obuf (c-calloc 384 2))
+         (_fo (fill-u16-const! obuf 0 384 (f32-to-bf16 9.0)))
+         (hout (up-buf! st (dt-bf16) obuf 384))
+         (hlse (up-f32-list! st (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (desc (make-attn-desc! hq hk hv hcuq hcuk hout hlse 2 3 0 2 2 1 64 (attn-softmax-full) 0.125 1.0)))
+    (c-free obuf)
+    (check! "total_k=0 attn" (fx= (c-ffi-wgmma-attn st desc) (rt-ok)))
+    (let ((og (dl-buf! st hout 768))
+          (lg (dl-buf! st hlse 24)))
+      (check-bf16-zeros! og 0 384)
+      (check-f32-neginf! lg 0 6)
+      (c-free lg)
+      (c-free og))
+    (c-free desc)
+    (free-all! st (list hq hk hv hcuq hcuk hout hlse)))
+  (print "[PASS] CPU P1 Jagged Attention (D=64/128/192/256, BF16/E4M3, Softmax/HSTU, GQA, Cross-Attn, LSE)")
+  t)
+
+;; Regression: Softmax NaN scores propagate NaN to LSE; all -Inf scores give out=0, lse=-Inf.
+(def- test-cpu-jagged-attn-nan-lse! ((st i64)) -> bool (!io !ffi)
+  (let ((q (c-calloc 64 2))
+        (k (c-calloc 64 2))
+        (v (c-calloc 64 2))
+        (o (c-calloc 64 2)))
+    (fill-u16-const! q 0 64 16256)
+    (fill-u16-const! k 0 64 16256)
+    (fill-u16-const! v 0 64 16256)
+    ;; BF16 qNaN = 0x7fc0 = 32704
+    (put-u16-le! q 0 32704)
+    (let* ((hq (up-buf! st (dt-bf16) q 64))
+           (hk (up-buf! st (dt-bf16) k 64))
+           (hv (up-buf! st (dt-bf16) v 64))
+           (hcu (up-i32-list! st (list 0 1)))
+           (ho (up-buf! st (dt-bf16) o 64))
+           (hlse (up-f32-list! st (list 0.0)))
+           (d (make-attn-desc! hq hk hv hcu hcu ho hlse 1 1 1 1 1 1 64 (attn-softmax-full) 0.125 1.0)))
+      (check! "nan lse call" (fx= (c-ffi-wgmma-attn st d) (rt-ok)))
+      (let ((lg (dl-buf! st hlse 4)))
+        (check! "nan lse is NaN" (nan-p (get-f32 lg 0)))
+        (c-free lg))
+      ;; All -Inf scores -> out=0, lse=-Inf
+      (fill-u16-const! q 0 64 0)
+      (fill-u16-const! k 0 64 0)
+      (fill-u16-const! v 0 64 16256)
+      (fill-u16-const! o 0 64 16656)
+      ;; BF16 -Inf = 0xff80 = 65408
+      (put-u16-le! q 0 65408)
+      (put-u16-le! k 0 16256)
+      (let* ((hq2 (up-buf! st (dt-bf16) q 64))
+             (hk2 (up-buf! st (dt-bf16) k 64))
+             (hv2 (up-buf! st (dt-bf16) v 64))
+             (ho2 (up-buf! st (dt-bf16) o 64))
+             (hlse2 (up-f32-list! st (list 1.0))))
+        (ffi-write-i64 d 0 hq2)
+        (ffi-write-i64 d 8 hk2)
+        (ffi-write-i64 d 16 hv2)
+        (ffi-write-i64 d 40 ho2)
+        (ffi-write-i64 d 48 hlse2)
+        (check! "-inf lse call" (fx= (c-ffi-wgmma-attn st d) (rt-ok)))
+        (let ((og2 (dl-buf! st ho2 128))
+              (lg2 (dl-buf! st hlse2 4)))
+          (check! "-inf lse is -inf" (neg-inf-p (get-f32 lg2 0)))
+          (check-bf16-zeros! og2 0 64)
+          (c-free lg2)
+          (c-free og2))
+        (free-all! st (list hq2 hk2 hv2 ho2 hlse2)))
+      (c-free d)
+      (free-all! st (list hq hk hv hcu ho hlse)))
+    (c-free o)
+    (c-free v)
+    (c-free k)
+    (c-free q)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. CPU P1.5 Persistent Grouped GEMM Parity + ReLU NaN propagation
+;; ---------------------------------------------------------------------------
+
+;; Fills native bias buffer (BF16 or F32) and reference f64-vec.
+(def- fill-det-bias! ((raw i64) (bv !f64-vec) (i i64) (n i64) (base i64) (is-f32 bool)) -> !f64-vec !ffi
+  (if (fx>= i n)
+    bv
+    (let ((v (det-val (fx+ base i) 0.4)))
+      (if is-f32
+        (progn
+          (put-f32! raw (fx* i 4) v)
+          (fill-det-bias! raw (f64-vec-set bv i v) (fx+ i 1) n base is-f32))
+        (let ((b (f32-to-bf16 v)))
+          (put-u16-le! raw (fx* i 2) b)
+          (fill-det-bias! raw (f64-vec-set bv i (bf16-to-f32 b)) (fx+ i 1) n base is-f32))))))
+
+;; Computes dot product of x[m, :] and w[g, n, :] over k in [0..K).
+(def- gg-dot-loop ((xf f64-vec) (wf f64-vec) (xbase i64) (wbase i64) (k i64) (klen i64) (acc f64)) -> f64
+  (if (fx>= k klen)
+    acc
+    (gg-dot-loop xf wf xbase wbase (fx+ k 1) klen
+                 (f64+ acc (f64* (f64-vec-ref xf (fx+ xbase k)) (f64-vec-ref wf (fx+ wbase k)))))))
+
+;; Checks one row m across n in [0..N) for Grouped GEMM group g.
+(def- check-gg-cols! ((ctx vec) (g i64) (m i64) (ag f64) (n i64)) -> bool (!io !ffi)
+  (let ((nlen (at ctx 5)))
+    (if (fx>= n nlen)
+      t
+      (let* ((xf (at ctx 0))
+             (wf (at ctx 1))
+             (bf (at ctx 2))
+             (out-got (at ctx 3))
+             (klen (at ctx 4))
+             (bkind (at ctx 6))
+             (ep (at ctx 7))
+             (oinv (at ctx 8))
+             (out-dt (at ctx 9))
+             (acc (gg-dot-loop xf wf (fx* m klen) (fx* (fx+ (fx* g nlen) n) klen) 0 klen 0.0))
+             (y0 (f64+ (f64* acc ag) (if (fx> bkind 0) (f64-vec-ref bf (fx+ (fx* g nlen) n)) 0.0)))
+             (y1 (cond
+                   ((fx= ep (ep-relu)) (if (or (f64> y0 0.0) (nan-p y0)) y0 0.0))
+                   ((fx= ep (ep-silu)) (ref-silu y0))
+                   ((fx= ep (ep-gelu)) (ref-gelu-tanh y0))
+                   (t y0)))
+             (y (f32 (f64* y1 oinv)))
+             (idx (fx+ (fx* m nlen) n)))
+        (cond
+          ((fx= out-dt (dt-f32))
+           (check! "gg f32 out" (f64< (abs-diff (get-f32 out-got (fx* idx 4)) y) 1e-5)))
+          ((fx= out-dt (dt-u8))
+           (check! "gg fp8 out" (fx= (ffi-read-u8 out-got idx) (ref-f32-to-e4m3 y))))
+          (t
+           (let ((gv (bf16-to-f32 (get-u16-le out-got (fx* idx 2))))
+                 (ev (bf16-to-f32 (f32-to-bf16 y))))
+             (check! "gg bf16 out" (near-f64 gv ev 1e-4)))))
+        (check-gg-cols! ctx g m ag (fx+ n 1))))))
+
+;; Checks rows m in [ms..me) for group g.
+(def- check-gg-rows! ((ctx vec) (g i64) (m i64) (me i64) (ag f64)) -> bool (!io !ffi)
+  (if (fx>= m me)
+    t
+    (progn
+      (check-gg-cols! ctx g m ag 0)
+      (check-gg-rows! ctx g (fx+ m 1) me ag))))
+
+;; Checks all groups g in [0..G).
+(def- check-gg-groups! ((ctx vec) (offs (list i64)) (alphas (list f64)) (use-alpha bool) (ab f64) (g i64) (g-cnt i64)) -> bool (!io !ffi)
+  (if (fx>= g g-cnt)
+    t
+    (let ((ag (if use-alpha (at alphas g) ab)))
+      (check-gg-rows! ctx g (at offs g) (at offs (fx+ g 1)) ag)
+      (check-gg-groups! ctx offs alphas use-alpha ab (fx+ g 1) g-cnt))))
+
+;; Builds per-group alpha list alpha[g] = 0.5 + 0.17 * g.
+(def- make-alphas ((g i64) (g-cnt i64)) -> (list f64)
+  (if (fx>= g g-cnt) nil (cons (f32 (f64+ 0.5 (f64* 0.17 (f64 g)))) (make-alphas (fx+ g 1) g-cnt))))
+
+;; Runs one Grouped GEMM CPU parity case.
+(def- run-gg-case! ((st i64) (ci i64) (tc vec)) -> bool (!io !ffi)
+  (let* ((in-dt (at tc 0))
+         (out-dt (at tc 1))
+         (gms (at tc 2))
+         (klen (at tc 3))
+         (nlen (at tc 4))
+         (bkind (at tc 5))
+         (use-alpha (at tc 6))
+         (ep (at tc 7))
+         (g-cnt (len gms))
+         (offs (prefix-sums-loop gms 0))
+         (tot-m (at offs g-cnt))
+         (xn (fx* tot-m klen))
+         (wn (fx* (fx* g-cnt nlen) klen))
+         (bn (fx* g-cnt nlen))
+         (on (fx* tot-m nlen))
+         (in-fp8 (fx= in-dt (dt-u8)))
+         (in-eb (if in-fp8 1 2))
+         (out-eb (cond ((fx= out-dt (dt-f32)) 4) ((fx= out-dt (dt-u8)) 1) (t 2)))
+         (x-raw (c-calloc (if (fx> xn 0) xn 1) in-eb))
+         (w-raw (c-calloc (if (fx> wn 0) wn 1) in-eb))
+         (b-raw (if (fx> bkind 0) (c-calloc bn (if (fx= bkind 2) 4 2)) 0))
+         (xf (fill-det-qkv! x-raw (f64-vec-make (if (fx> xn 0) xn 1) 0.0) 0 xn (fx* ci 400000) 0.5 in-fp8))
+         (wf (fill-det-qkv! w-raw (f64-vec-make (if (fx> wn 0) wn 1) 0.0) 0 wn (fx* ci 500000) 0.5 in-fp8))
+         (bf (if (fx> bkind 0)
+               (fill-det-bias! b-raw (f64-vec-make bn 0.0) 0 bn (fx* ci 600000) (fx= bkind 2))
+               (f64-vec-make 1 0.0)))
+         (alphas (make-alphas 0 g-cnt))
+         (hx (up-buf! st in-dt (if (fx> xn 0) x-raw 0) xn))
+         (hw (up-buf! st in-dt (if (fx> wn 0) w-raw 0) wn))
+         (hoff (up-i32-list! st offs))
+         (hbias (if (fx> bkind 0) (up-buf! st (if (fx= bkind 2) (dt-f32) (dt-bf16)) b-raw bn) 0))
+         (halpha (if use-alpha (up-f32-list! st alphas) 0))
+         (hout (up-zeros! st out-dt on out-eb))
+         (ab (f32 0.75))
+         (oinv (if (fx= out-dt (dt-u8)) (f32 0.5) (f32 1.1)))
+         (desc (make-gg-desc! hx hw hoff hbias halpha hout g-cnt tot-m klen nlen ab oinv ep)))
+    (check! (cat "gg case " (str ci)) (fx= (c-ffi-wgmma-gg st desc) (rt-ok)))
+    (let* ((out-got (dl-buf! st hout (fx* on out-eb)))
+           (ctx (vec xf wf bf out-got klen nlen bkind ep oinv out-dt)))
+      (check-gg-groups! ctx offs alphas use-alpha ab 0 g-cnt)
+      (c-free out-got))
+    (c-free desc)
+    (if (not (fx= b-raw 0)) (c-free b-raw) nil)
+    (c-free w-raw)
+    (c-free x-raw)
+    (free-all! st (list hx hw hoff hbias halpha hout))))
+
+;; Iterates all Grouped GEMM test cases.
+(def- run-gg-cases! ((st i64) (cases (list vec)) (ci i64)) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (progn
+      (run-gg-case! st ci (car cases))
+      (run-gg-cases! st (cdr cases) (fx+ ci 1)))))
+
+;; Runs all 6 Grouped GEMM CPU parity cases.
+(def- test-cpu-grouped-gemm! ((st i64)) -> bool (!io !ffi)
+  (run-gg-cases! st
+    (list (vec (dt-bf16) (dt-bf16) (list 0 3 5 0 2) 17 13 1 t (ep-silu))
+          (vec (dt-bf16) (dt-f32) (list 4 2 3) 11 19 2 nil (ep-gelu))
+          (vec (dt-u8) (dt-bf16) (list 2 0 4 1) 16 12 1 t (ep-relu))
+          (vec (dt-u8) (dt-f32) (list 3 2 2) 9 15 0 nil (ep-none))
+          (vec (dt-u8) (dt-u8) (list 2 3 1) 16 16 2 t (ep-none))
+          (vec (dt-bf16) (dt-f32) (list 2 0 3) 0 8 2 nil (ep-relu)))
+    0)
+  (print "[PASS] CPU P1.5 Persistent Grouped GEMM (5 dtype pairs, 4 epilogues, bias/alpha, K=0)")
+  t)
+
+;; Regression: all 4 Grouped GEMM epilogues propagate NaN on CPU (matching GPU max.NaN.f32).
+(def- test-gg-nan-loop! ((st i64) (xb i64) (wb i64) (ep i64)) -> bool (!io !ffi)
+  (if (fx> ep 3)
+    t
+    (let* ((hx (up-buf! st (dt-bf16) xb 1))
+           (hw (up-buf! st (dt-bf16) wb 2))
+           (ho (up-i32-list! st (list 0 1)))
+           (hout (up-zeros! st (dt-f32) 2 4))
+           (d (make-gg-desc! hx hw ho 0 0 hout 1 1 1 2 1.0 1.0 ep)))
+      (check! "gg nan ep" (fx= (c-ffi-wgmma-gg st d) (rt-ok)))
+      (let ((og (dl-buf! st hout 8)))
+        (check! "gg nan out0/1" (and (nan-p (get-f32 og 0)) (nan-p (get-f32 og 4))))
+        (c-free og))
+      (c-free d)
+      (free-all! st (list hout ho hw hx))
+      (test-gg-nan-loop! st xb wb (fx+ ep 1)))))
+
+;; Entry wrapper for Grouped GEMM ReLU NaN propagation regression.
+(def- test-cpu-grouped-gemm-relu-nan! ((st i64)) -> bool (!io !ffi)
+  (let ((xb (c-calloc 1 2))
+        (wb (c-calloc 2 2)))
+    (put-u16-le! xb 0 32704)
+    (put-u16-le! wb 0 (f32-to-bf16 1.0))
+    (put-u16-le! wb 2 (f32-to-bf16 -2.0))
+    (test-gg-nan-loop! st xb wb 0)
+    (c-free wb)
+    (c-free xb)
+    (print "[PASS] CPU P1.5 Grouped GEMM epilogues propagate NaN (none/relu/silu/gelu, ReLU matches GPU max.NaN.f32)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Validation, aliasing, overflow, dtype, empty-shape & zero-leak checks
+;; ---------------------------------------------------------------------------
+
+;; Tests all WGMMA descriptor validation, aliasing, overflow, dtype, empty-shape, and zero-leak checks.
+(def- test-validation-errors! ((st i64)) -> bool (!io !ffi)
+  (check! "prepare NULL" (fx= (c-ffi-wgmma-prepare 0) (rt-e-closed)))
+  (check! "prepare ok" (fx= (c-ffi-wgmma-prepare st) (rt-ok)))
+  (check! "attn NULL desc" (fx= (c-ffi-wgmma-attn st 0) (rt-e-inval)))
+  (check! "gg NULL desc" (fx= (c-ffi-wgmma-gg st 0) (rt-e-inval)))
+  (let* ((hq (up-zeros! st (dt-bf16) 256 2))
+         (hout (up-zeros! st (dt-bf16) 256 2))
+         (hu8 (up-zeros! st (dt-u8) 256 1))
+         (hcu (up-i32-list! st (list 0 1 2)))
+         (hlse (up-zeros! st (dt-f32) 4 4))
+         (ad (make-attn-desc! hq hq hq hcu hcu hout hlse 2 2 2 1 2 2 64 (attn-softmax-full) 0.125 1.0)))
+    ;; Read-only input aliasing allowed
+    (check! "attn ro alias ok" (fx= (c-ffi-wgmma-attn st ad) (rt-ok)))
+    ;; reserved0 / reserved1
+    (put-u32-le! ad 120 1)
+    (check! "attn reserved0" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (put-u32-le! ad 120 0)
+    (put-u32-le! ad 124 1)
+    (check! "attn reserved1" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (put-u32-le! ad 124 0)
+    ;; head_dim, mode, GQA, NaN/Inf scales
+    (put-u32-le! ad 104 96)
+    (check! "attn hd 96" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (put-u32-le! ad 104 64)
+    (put-u32-le! ad 108 4)
+    (check! "attn mode 4" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (put-u32-le! ad 108 0)
+    (ffi-write-i64 ad 88 3)
+    (check! "attn gqa 3/2" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (ffi-write-i64 ad 88 2)
+    (put-f32-bits! ad 112 2143289344)
+    (check! "attn scale NaN" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (put-f32! ad 112 0.125)
+    (put-f32-bits! ad 116 2139095040)
+    (check! "attn out_scale +Inf" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (put-f32! ad 116 1.0)
+    ;; Overflow & grid limit
+    (ffi-write-i64 ad 56 9223372036854775807)
+    (check! "attn B INT64_MAX" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (ffi-write-i64 ad 56 2)
+    (ffi-write-i64 ad 80 4194304)
+    (check! "attn max_q grid limit" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (ffi-write-i64 ad 80 1)
+    ;; BF16 -> U8 dtype reject, output aliasing reject, stale handle
+    (ffi-write-i64 ad 40 hu8)
+    (check! "attn bf16->u8" (fx= (c-ffi-wgmma-attn st ad) (rt-e-dtype)))
+    (ffi-write-i64 ad 40 hq)
+    (check! "attn out alias q" (fx= (c-ffi-wgmma-attn st ad) (rt-e-inval)))
+    (ffi-write-i64 ad 40 hout)
+    (ffi-write-i64 ad 0 99999999)
+    (check! "attn stale q" (fx= (c-ffi-wgmma-attn st ad) (rt-e-stale)))
+    (ffi-write-i64 ad 0 hq)
+    ;; Grouped GEMM validation
+    (let* ((gx (up-zeros! st (dt-bf16) 8 2))
+           (gw (up-zeros! st (dt-bf16) 32 2))
+           (go (up-zeros! st (dt-bf16) 8 2))
+           (go-u8 (up-zeros! st (dt-u8) 8 1))
+           (gd (make-gg-desc! gx gw hcu 0 0 go 2 2 4 4 1.0 1.0 (ep-none)))
+           (h0-bf16 (up-zeros! st (dt-bf16) 0 2))
+           (hcu0 (up-i32-list! st (list 0))))
+      (check! "gg valid" (fx= (c-ffi-wgmma-gg st gd) (rt-ok)))
+      (put-u32-le! gd 92 1)
+      (check! "gg reserved" (fx= (c-ffi-wgmma-gg st gd) (rt-e-inval)))
+      (put-u32-le! gd 92 0)
+      (put-u32-le! gd 88 4)
+      (check! "gg ep 4" (fx= (c-ffi-wgmma-gg st gd) (rt-e-inval)))
+      (put-u32-le! gd 88 0)
+      (ffi-write-i64 gd 40 go-u8)
+      (check! "gg bf16->u8" (fx= (c-ffi-wgmma-gg st gd) (rt-e-dtype)))
+      (ffi-write-i64 gd 40 gx)
+      (check! "gg out alias x" (fx= (c-ffi-wgmma-gg st gd) (rt-e-inval)))
+      (ffi-write-i64 gd 40 go)
+      (ffi-write-i64 gd 48 9223372036854775807)
+      (check! "gg G INT64_MAX" (fx= (c-ffi-wgmma-gg st gd) (rt-e-inval)))
+      (ffi-write-i64 gd 48 2)
+      ;; B == 0 / G == 0 validated no-ops
+      (ffi-write-i64 ad 0 h0-bf16)
+      (ffi-write-i64 ad 8 h0-bf16)
+      (ffi-write-i64 ad 16 h0-bf16)
+      (ffi-write-i64 ad 24 hcu0)
+      (ffi-write-i64 ad 32 hcu0)
+      (ffi-write-i64 ad 40 h0-bf16)
+      (ffi-write-i64 ad 48 0)
+      (ffi-write-i64 ad 56 0)
+      (ffi-write-i64 ad 64 0)
+      (ffi-write-i64 ad 72 0)
+      (ffi-write-i64 ad 80 0)
+      (check! "attn B=0 noop" (fx= (c-ffi-wgmma-attn st ad) (rt-ok)))
+      (ffi-write-i64 gd 0 h0-bf16)
+      (ffi-write-i64 gd 8 h0-bf16)
+      (ffi-write-i64 gd 16 hcu0)
+      (ffi-write-i64 gd 40 h0-bf16)
+      (ffi-write-i64 gd 48 0)
+      (ffi-write-i64 gd 56 0)
+      (ffi-write-i64 gd 64 0)
+      (ffi-write-i64 gd 72 0)
+      (check! "gg G=0 noop" (fx= (c-ffi-wgmma-gg st gd) (rt-ok)))
+      (c-free gd)
+      (c-free ad)
+      (free-all! st (list hq hout hu8 hcu hlse gx gw go go-u8 h0-bf16 hcu0))
+      (let ((ap (c-calloc 1 8)))
+        (check! "stats active=0" (and (fx= (c-ffi-stats st ap 0 0) (rt-ok)) (= (ffi-read-i64 ap 0) 0)))
+        (c-free ap))))
+  (print "[PASS] Validation, aliasing, overflow, dtype, empty-shape, and zero-leak checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 4. Mock CUDA arch gating, CUDA Graph capture safety & teardown order
+;; ---------------------------------------------------------------------------
+
+;; Eagerly dispatches FP8 Jagged Attention across head dims 64, 192, 256.
+(def- run-mock-dims! ((st i64) (dims (list i64))) -> bool (!io !ffi)
+  (if (null dims)
+    t
+    (let* ((hd (car dims))
+           (n (fx* 8 hd))
+           (dq (up-zeros! st (dt-u8) n 1))
+           (dk (up-zeros! st (dt-u8) n 1))
+           (dv (up-zeros! st (dt-u8) n 1))
+           (do (up-zeros! st (dt-u8) n 1))
+           (dcu (up-i32-list! st (list 0 2 4)))
+           (dd (make-attn-desc! dq dk dv dcu dcu do 0 2 4 4 2 2 2 hd (attn-hstu-causal) 0.1 0.5)))
+      (check! (cat "eager hd=" (str hd)) (fx= (c-ffi-wgmma-attn st dd) (rt-ok)))
+      (c-free dd)
+      (free-all! st (list dq dk dv do dcu))
+      (run-mock-dims! st (cdr dims)))))
+
+;; Returns private test temp directory (WGMMA_TEST_TMPDIR, then TMPDIR, then /tmp).
+(def- test-tmp-dir () -> str !ffi
+  (let* ((p1 (c-getenv "WGMMA_TEST_TMPDIR"))
+         (s1 (if (= p1 0) "" (let ((m (ffi-read-cstr p1 4096))) (if (null m) "" m)))))
+    (if (fx> (len s1) 0)
+      s1
+      (let* ((p2 (c-getenv "TMPDIR"))
+             (s2 (if (= p2 0) "" (let ((m (ffi-read-cstr p2 4096))) (if (null m) "" m)))))
+        (if (fx> (len s2) 0) s2 "/tmp")))))
+
+;; Tests one mock CUDA architecture scenario (unprepared capture refusal, prepare counts, capture safety, eager dims, poison).
+(def- run-mock-arch-scenario! ((mock-cuda str) (cc-maj str) (cc-min str)
+                               (enable-90a str) (expect-90a bool) (label str)) -> bool (!io !fs-ro !ffi !try)
+  (setenv! "ALIEN_ML_ALLOW_MOCK" "1")
+  (setenv! "ALIEN_ML_CUDA_LIB" mock-cuda)
+  (setenv! "ALIEN_ML_MOCK_CC_MAJOR" cc-maj)
+  (setenv! "ALIEN_ML_MOCK_CC_MINOR" cc-min)
+  (if (fx> (len enable-90a) 0)
+    (setenv! "ALIEN_ML_ENABLE_SM90A_WGMMA" enable-90a)
+    (unsetenv! "ALIEN_ML_ENABLE_SM90A_WGMMA"))
+  (let* ((cu-log (cat (test-tmp-dir) "/test_wgmma_cu_" (str (c-getpid)) ".log"))
+         (_ul (c-unlink cu-log))
+         (st (c-ffi-gpu-create "cuda" 0 2))
+         (_ok (check! "mock cuda create" (and (not (fx= st 0)) (fx= (c-ffi-gpu-is-cuda st) 1))))
+         (hq (up-zeros! st (dt-bf16) 16384 2))
+         (hk (up-zeros! st (dt-bf16) 16384 2))
+         (hv (up-zeros! st (dt-bf16) 16384 2))
+         (ho (up-zeros! st (dt-bf16) 16384 2))
+         (hlse (up-zeros! st (dt-f32) 128 4))
+         (hcu (up-i32-list! st (list 0 32 64)))
+         (hx (up-zeros! st (dt-u8) 4096 1))
+         (hw (up-zeros! st (dt-u8) 16384 1))
+         (hgo (up-zeros! st (dt-bf16) 8192 2))
+         (hbias (up-zeros! st (dt-f32) 256 4))
+         (halpha (up-zeros! st (dt-f32) 2 4))
+         (ad (make-attn-desc! hq hk hv hcu hcu ho hlse 2 64 64 32 2 2 128 (attn-softmax-causal) 0.088388 1.0))
+         (gd (make-gg-desc! hx hw hcu hbias halpha hgo 2 64 64 128 1.0 1.0 (ep-silu))))
+    ;; 1a/1b/1c: Unprepared ops during capture fail closed with 0 loads & 0 syncs
+    (check! "cg begin 1a" (fx= (c-ffi-cg-begin st) (rt-ok)))
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+    (check! "unprep prepare cap" (fx= (c-ffi-wgmma-prepare st) (rt-e-unsupported)))
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG")
+    (check! "1a 0 loads/syncs"
+            (and (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0)
+                 (fx= (file-count-substr cu-log "cuStreamSynchronize") 0)))
+    (check! "cg begin 1b" (fx= (c-ffi-cg-begin st) (rt-ok)))
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+    (check! "unprep attn cap" (fx= (c-ffi-wgmma-attn st ad) (rt-e-unsupported)))
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG")
+    (check! "1b 0 loads/syncs"
+            (and (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0)
+                 (fx= (file-count-substr cu-log "cuStreamSynchronize") 0)))
+    (check! "cg begin 1c" (fx= (c-ffi-cg-begin st) (rt-ok)))
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+    (check! "unprep gg cap" (fx= (c-ffi-wgmma-gg st gd) (rt-e-unsupported)))
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG")
+    (check! "1c 0 loads/syncs"
+            (and (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0)
+                 (fx= (file-count-substr cu-log "cuStreamSynchronize") 0)))
+    ;; 2. Prepare before capture: exact module & symbol counts
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+    (check! "prepare ok" (fx= (c-ffi-wgmma-prepare st) (rt-ok)))
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG")
+    (check! "prepare mod count" (fx= (file-count-substr cu-log "cuModuleLoadDataEx") (if expect-90a 3 1)))
+    (check! "prepare fn count" (fx= (file-count-substr cu-log "cuModuleGetFunction") (if expect-90a 38 17)))
+    ;; 3. Idempotent prepare: 0 loads/unloads
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+    (check! "prepare idempotent" (fx= (c-ffi-wgmma-prepare st) (rt-ok)))
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG")
+    (check! "idempotent 0 loads/unloads"
+            (and (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0)
+                 (fx= (file-count-substr cu-log "cuModuleUnload") 0)))
+    ;; 4. Capture both ops: 0 loads/allocs/frees/syncs, 2 launches, 6 or 0 TMA encodes
+    (check! "cg begin 4" (fx= (c-ffi-cg-begin st) (rt-ok)))
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+    (check! "cap attn" (fx= (c-ffi-wgmma-attn st ad) (rt-ok)))
+    (check! "cap gg" (fx= (c-ffi-wgmma-gg st gd) (rt-ok)))
+    (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG")
+    (check! "cap 0 loads" (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0))
+    (check! "cap 0 allocs" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+    (check! "cap 0 frees" (fx= (file-count-substr cu-log "cuMemFree_v2") 0))
+    (check! "cap 0 stream sync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+    (check! "cap 0 ctx sync" (fx= (file-count-substr cu-log "cuCtxSynchronize") 0))
+    (check! "cap 2 launches" (fx= (file-count-substr cu-log "cuLaunchKernel") 2))
+    (check! "cap tma encodes" (fx= (file-count-substr cu-log "cuTensorMapEncodeTiled") (if expect-90a 6 0)))
+    (let ((gp (c-calloc 1 4)))
+      (check! "cg end" (fx= (c-ffi-cg-end st gp) (rt-ok)))
+      (let ((gid (get-i32-le gp 0)))
+        (c-free gp)
+        (check! "gid >= 0" (fx>= gid 0))
+        (check! "cg launch ex" (fx= (c-ffi-cg-launch-ex st gid 1 2) (rt-ok)))
+        (check! "cg free" (fx= (c-ffi-cg-free st gid) (rt-ok)))))
+    ;; 5. Eager dispatch across D=64, 192, 256
+    (run-mock-dims! st (list 64 192 256))
+    (free-all! st (list hq hk hv ho hlse hcu hx hw hgo hbias halpha))
+    (check! "destroy healthy" (fx= (c-ffi-destroy st) (rt-ok)))
+    ;; 6. Capture-query fault poisons session
+    (let ((st-p (c-ffi-gpu-create "cuda" 0 2)))
+      (check! "st_p create" (and (not (fx= st-p 0)) (fx= (c-ffi-gpu-is-cuda st-p) 1)))
+      (setenv! "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY" "1")
+      (check! "cap query poison" (fx= (c-ffi-wgmma-attn st-p ad) (rt-e-poisoned)))
+      (check! "poison err msg" (s/contains (last-err) "ERR_SESSION_POISONED"))
+      (unsetenv! "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY")
+      (check! "destroy st_p" (fx= (c-ffi-destroy st-p) (rt-ok))))
+    (c-free gd)
+    (c-free ad)
+    (c-unlink cu-log)
+    (unsetenv! "ALIEN_ML_MOCK_CC_MAJOR")
+    (unsetenv! "ALIEN_ML_MOCK_CC_MINOR")
+    (unsetenv! "ALIEN_ML_ENABLE_SM90A_WGMMA")
+    (unsetenv! "ALIEN_ML_CUDA_LIB")
+    (unsetenv! "ALIEN_ML_ALLOW_MOCK")
+    (print (cat "[PASS] Mock CUDA " label " (expect_90a=" (if expect-90a "1" "0") ", capture-safe, 0 syncs/allocs/loads)"))
+    t))
+
+;; Scans log lines returning (first-unload-idx . last-gdest-idx).
+(def- scan-teardown-lines ((lines (list str)) (idx i64) (fu i64) (lg i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons fu lg)
+    (let* ((ln (car lines))
+           (ni (fx+ idx 1))
+           (nfu (if (and (fx< fu 0) (s/contains ln "cuModuleUnload")) ni fu))
+           (nlg (if (s/contains ln "cuGraphExecDestroy") ni lg)))
+      (scan-teardown-lines (cdr lines) ni nfu nlg))))
+
+;; Verifies live captured graphs are destroyed before WGMMA PTX modules unload.
+(def- test-mock-live-graph-teardown-order! ((mock-cuda str)) -> bool (!io !fs-ro !ffi !try)
+  (let ((cu-log (cat (test-tmp-dir) "/test_wgmma_teardown_" (str (c-getpid)) ".log")))
+    (c-unlink cu-log)
+    (setenv! "ALIEN_ML_ALLOW_MOCK" "1")
+    (setenv! "ALIEN_ML_CUDA_LIB" mock-cuda)
+    (setenv! "ALIEN_ML_MOCK_CC_MAJOR" "8")
+    (setenv! "ALIEN_ML_MOCK_CC_MINOR" "0")
+    (unsetenv! "ALIEN_ML_ENABLE_SM90A_WGMMA")
+    (let* ((st (c-ffi-gpu-create "cuda" 0 1))
+           (_ok (check! "td create" (not (fx= st 0))))
+           (_pr (check! "td prepare" (fx= (c-ffi-wgmma-prepare st) (rt-ok))))
+           (hq (up-zeros! st (dt-bf16) 64 2))
+           (hk (up-zeros! st (dt-bf16) 64 2))
+           (hv (up-zeros! st (dt-bf16) 64 2))
+           (ho (up-zeros! st (dt-bf16) 64 2))
+           (hcu (up-i32-list! st (list 0 1)))
+           (ad (make-attn-desc! hq hk hv hcu hcu ho 0 1 1 1 1 1 1 64 (attn-softmax-full) 0.125 1.0))
+           (gp (c-calloc 1 4)))
+      (check! "td cg begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+      (check! "td attn" (fx= (c-ffi-wgmma-attn st ad) (rt-ok)))
+      (check! "td cg end" (and (fx= (c-ffi-cg-end st gp) (rt-ok)) (fx>= (get-i32-le gp 0) 0)))
+      (c-free gp)
+      (c-free ad)
+      (setenv! "ALIEN_ML_MOCK_CUDA_LOG" cu-log)
+      (check! "td destroy" (fx= (c-ffi-destroy st) (rt-ok)))
+      (unsetenv! "ALIEN_ML_MOCK_CUDA_LOG"))
+    (let* ((txt (sh/read-file-or cu-log ""))
+           (res (scan-teardown-lines (s/split-lines txt) 0 -1 -1))
+           (fu (car res))
+           (lg (cdr res)))
+      (c-unlink cu-log)
+      (check! "graphs destroyed before module unload" (and (fx> lg 0) (fx> fu 0) (fx< lg fu))))
+    (unsetenv! "ALIEN_ML_MOCK_CC_MAJOR")
+    (unsetenv! "ALIEN_ML_MOCK_CC_MINOR")
+    (unsetenv! "ALIEN_ML_CUDA_LIB")
+    (unsetenv! "ALIEN_ML_ALLOW_MOCK")
+    (print "[PASS] Mock CUDA live-graph teardown destroys graphs before unloading WGMMA modules")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 5. Mock CUDA FP8 RPC byte-range & scale aliasing checks (all 30 cases)
+;; ---------------------------------------------------------------------------
+
+;; Sends one FP8 RPC and asserts ERR_INVALID_ARG when reject is true, or no ERR_INVALID_ARG when false.
+(def- fp8-rpc-expect! ((st i64) (cmd str) (id i64) (reject bool)) -> bool (!io !ffi)
+  (let ((resp (rpc-raw! st cmd))
+        (want (cat "ERR " (str id) " 0 ERR_INVALID_ARG")))
+    (check! (cat "fp8 rpc case " (str id) " (" cmd ") got: " resp)
+            (if reject (s/contains resp want) (not (s/contains resp "ERR_INVALID_ARG"))))))
+
+;; Formats handle+offset RPC token.
+(def- h-off ((h i64) (off i64)) -> str (cat (str h) "+" (str off)))
+
+;; Runs list of FP8_RESIDUAL_RMSNORM_BF16 aliasing cases (13..25).
+(def- run-rm-cases! ((st i64) (cases (list vec))) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (id (at c 0))
+           (cmd (cat "V1 " (str id) " FP8_RESIDUAL_RMSNORM_BF16 "
+                     (h-off (at c 1) (at c 2)) " " (h-off (at c 3) (at c 4)) " "
+                     (h-off (at c 5) (at c 6)) " " (h-off (at c 7) (at c 8)) " "
+                     (h-off (at c 9) (at c 10)) " 1 8 1e-6")))
+      (fp8-rpc-expect! st cmd id (at c 11))
+      (run-rm-cases! st (cdr cases)))))
+
+;; Runs list of FP8_SWIGLU_BF16 aliasing cases (26..30).
+(def- run-sw-cases! ((st i64) (cases (list vec))) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (id (at c 0))
+           (cmd (cat "V1 " (str id) " FP8_SWIGLU_BF16 "
+                     (h-off (at c 1) (at c 2)) " " (h-off (at c 3) (at c 4)) " "
+                     (h-off (at c 5) (at c 6)) " 1 8 8")))
+      (fp8-rpc-expect! st cmd id (at c 7))
+      (run-sw-cases! st (cdr cases)))))
+
+;; Runs all 30 FP8_LT_GEMM / FP8_QUANT_BF16 / FP8_SWIGLU_BF16 / FP8_RESIDUAL_RMSNORM_BF16 aliasing checks.
+(def- test-mock-fp8-rpc-aliasing! ((mock-cuda str)) -> bool (!io !ffi)
+  (setenv! "ALIEN_ML_ALLOW_MOCK" "1")
+  (setenv! "ALIEN_ML_CUDA_LIB" mock-cuda)
+  (setenv! "ALIEN_ML_MOCK_CC_MAJOR" "9")
+  (setenv! "ALIEN_ML_MOCK_CC_MINOR" "0")
+  (let* ((st (c-ffi-gpu-create "cuda" 0 1))
+         (_ok (check! "fp8 alias create" (not (fx= st 0))))
+         (h-a (up-zeros! st (dt-u8) 512 1))
+         (h-b (up-zeros! st (dt-u8) 256 1))
+         (h-d-f32 (up-zeros! st (dt-f32) 256 4))
+         (h-sc (up-zeros! st (dt-f32) 1 4))
+         (h-bf (up-zeros! st (dt-bf16) 64 2))
+         (da (view-dev-ptr! st h-a))
+         (db (view-dev-ptr! st h-b))
+         (dbf (view-dev-ptr! st h-bf))
+         (dsc (view-dev-ptr! st h-sc))
+         (h-d-alias-a (fp8-view! st (dt-u8) da 256))
+         (h-u8-alias-bf (fp8-view! st (dt-u8) dbf 64))
+         (h-u8-alias-sc (fp8-view! st (dt-u8) dsc 64))
+         (h-d-alias-b (fp8-view! st (dt-u8) db 256))
+         (h-d-f32-alias-sc (fp8-view! st (dt-f32) dsc 1))
+         (h-d-adj-a (fp8-view! st (dt-u8) (+ da 256) 256)))
+    ;; Cases 1..8
+    (fp8-rpc-expect! st (cat "V1 1 FP8_LT_GEMM " (str h-a) " " (str h-b) " " (str h-d-f32) " " (str h-d-f32) " " (str h-sc) " 16 16 16 0") 1 t)
+    (fp8-rpc-expect! st (cat "V1 2 FP8_LT_GEMM " (str h-a) " " (str h-b) " " (str h-d-alias-a) " " (str h-sc) " " (str h-sc) " 16 16 16 0") 2 t)
+    (fp8-rpc-expect! st (cat "V1 3 FP8_QUANT_BF16 " (str h-bf) " " (str h-u8-alias-bf) " 0 8 8") 3 t)
+    (fp8-rpc-expect! st (cat "V1 4 FP8_QUANT_BF16 " (str h-bf) " " (str h-u8-alias-sc) " " (str h-sc) " 8 8") 4 t)
+    (fp8-rpc-expect! st (cat "V1 5 FP8_LT_GEMM " (str h-a) " " (str h-b) " " (str h-d-alias-b) " 0 0 16 16 16 0") 5 t)
+    (fp8-rpc-expect! st (cat "V1 6 FP8_LT_GEMM " (str h-a) " " (str h-b) " " (str h-d-f32-alias-sc) " " (str h-sc) " 0 1 1 16 0") 6 t)
+    (fp8-rpc-expect! st (cat "V1 7 FP8_LT_GEMM " (str h-a) " " (str h-b) " " (str h-d-f32-alias-sc) " 0 " (str h-sc) " 1 1 16 0") 7 t)
+    (fp8-rpc-expect! st (cat "V1 8 FP8_LT_GEMM " (str h-a) " " (str h-b) " " (str h-d-adj-a) " 0 0 16 16 16 0") 8 nil)
+    (free-all! st (list h-d-adj-a h-d-f32-alias-sc h-d-alias-b))
+    ;; Cases 9..12
+    (let* ((h-bf2 (up-zeros! st (dt-bf16) 64 2))
+           (h-w (up-zeros! st (dt-bf16) 8 2))
+           (h-y8 (up-zeros! st (dt-u8) 64 1))
+           (dw (view-dev-ptr! st h-w))
+           (h-bf-alias-w (fp8-view! st (dt-bf16) dw 8))
+           (h-bf-alias-x (fp8-view! st (dt-bf16) dbf 64)))
+      (fp8-rpc-expect! st (cat "V1 9 FP8_SWIGLU_BF16 " (str h-bf) " " (str h-bf2) " " (str h-u8-alias-bf) " 1 8 8") 9 t)
+      (fp8-rpc-expect! st (cat "V1 10 FP8_RESIDUAL_RMSNORM_BF16 " (str h-bf) " 0 " (str h-w) " 0 " (str h-u8-alias-bf) " 1 8 1e-6") 10 t)
+      (fp8-rpc-expect! st (cat "V1 11 FP8_RESIDUAL_RMSNORM_BF16 " (str h-bf) " " (str h-bf2) " " (str h-w) " " (str h-bf-alias-w) " " (str h-y8) " 1 8 1e-6") 11 t)
+      (fp8-rpc-expect! st (cat "V1 12 FP8_RESIDUAL_RMSNORM_BF16 " (str h-bf) " " (str h-bf2) " " (str h-w) " " (str h-bf-alias-x) " " (str h-y8) " 1 8 1e-6") 12 nil)
+      (free-all! st (list h-bf-alias-x h-bf-alias-w h-y8 h-w h-bf2)))
+    ;; Cases 13..30
+    (let* ((h-xb (up-zeros! st (dt-bf16) 64 2))
+           (h-rb (up-zeros! st (dt-bf16) 64 2))
+           (h-wb (up-zeros! st (dt-bf16) 64 2))
+           (h-sb (up-zeros! st (dt-bf16) 64 2))
+           (h-yb (up-zeros! st (dt-u8) 64 1))
+           (dxb (view-dev-ptr! st h-xb))
+           (drb (view-dev-ptr! st h-rb))
+           (dwb (view-dev-ptr! st h-wb))
+           (dsb (view-dev-ptr! st h-sb))
+           (hv0 (fp8-view! st (dt-u8) dwb 8))
+           (hv1 (fp8-view! st (dt-u8) drb 8))
+           (hv2 (fp8-view! st (dt-u8) dsb 8))
+           (hv3 (fp8-view! st (dt-bf16) (+ dxb 2) 8))
+           (hv4 (fp8-view! st (dt-bf16) (+ drb 2) 8))
+           (hv5 (fp8-view! st (dt-bf16) drb 8))
+           (hv6 (fp8-view! st (dt-u8) (+ dxb 8) 8))
+           (hv7 (fp8-view! st (dt-bf16) (+ dwb 8) 8))
+           (hv8 (fp8-view! st (dt-u8) dxb 8))
+           (hv9 (fp8-view! st (dt-u8) dxb 64))
+           (hv10 (fp8-view! st (dt-u8) (+ drb 20) 8))
+           (hv11 (fp8-view! st (dt-u8) (+ dwb 20) 8))
+           (hv12 (fp8-view! st (dt-u8) (+ dsb 20) 8))
+           (hv13 (fp8-view! st (dt-u8) (+ dxb 20) 8)))
+      (run-rm-cases! st
+        (list (vec 13 h-xb 0 h-rb 0 h-wb 0 h-sb 0 hv0 0 t)
+              (vec 14 h-xb 0 h-rb 0 h-wb 0 h-sb 0 hv1 0 t)
+              (vec 15 h-xb 0 h-rb 0 h-wb 0 h-sb 0 hv2 0 t)
+              (vec 16 h-xb 0 h-rb 0 h-wb 0 hv3 0 h-yb 0 t)
+              (vec 17 h-xb 0 h-rb 0 h-wb 0 hv4 0 h-yb 0 t)
+              (vec 18 h-xb 0 h-rb 0 h-wb 0 hv5 0 h-yb 0 nil)
+              (vec 19 h-xb 0 h-rb 0 h-wb 0 h-sb 0 hv6 0 t)
+              (vec 20 h-xb 0 h-rb 0 h-wb 0 hv7 0 h-yb 0 t)
+              (vec 21 h-xb 4 h-rb 0 h-wb 0 h-sb 0 hv8 0 nil)
+              (vec 22 h-xb 0 h-rb 0 h-wb 0 h-sb 0 hv9 16 nil)
+              (vec 23 h-xb 0 h-rb 4 h-wb 0 h-sb 0 hv10 0 t)
+              (vec 24 h-xb 0 h-rb 0 h-wb 4 h-sb 0 hv11 0 t)
+              (vec 25 h-xb 0 h-rb 0 h-wb 0 h-sb 4 hv12 0 t)))
+      (run-sw-cases! st
+        (list (vec 26 h-xb 0 h-rb 0 hv1 0 t)
+              (vec 27 h-xb 0 h-rb 0 hv6 0 t)
+              (vec 28 h-xb 4 h-rb 0 hv13 0 t)
+              (vec 29 h-xb 0 h-rb 4 hv10 0 t)
+              (vec 30 h-xb 0 h-rb 0 hv9 16 nil)))
+      (free-all! st (list hv0 hv1 hv2 hv3 hv4 hv5 hv6 hv7 hv8 hv9 hv10 hv11 hv12 hv13
+                          h-yb h-sb h-wb h-rb h-xb)))
+    (free-all! st (list h-u8-alias-sc h-u8-alias-bf h-d-alias-a h-bf h-sc h-d-f32 h-b h-a))
+    (check! "fp8 alias destroy" (fx= (c-ffi-destroy st) (rt-ok))))
+  (unsetenv! "ALIEN_ML_MOCK_CC_MAJOR")
+  (unsetenv! "ALIEN_ML_MOCK_CC_MINOR")
+  (unsetenv! "ALIEN_ML_CUDA_LIB")
+  (unsetenv! "ALIEN_ML_ALLOW_MOCK")
+  (print "[PASS] Mock CUDA FP8_LT_GEMM, FP8_QUANT_BF16, FP8_SWIGLU_BF16 & FP8_RESIDUAL_RMSNORM_BF16 byte-range & scale aliasing checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 6. FLASH_ATTN_FP8_FWD(bshd) CPU ERR_NO_CUDA & mock-CUDA guards
+;; ---------------------------------------------------------------------------
+
+;; Verifies FLASH_ATTN_FP8_FWD(bshd) CPU ERR_NO_CUDA and mock-CUDA alias/shape guards.
+(def- test-flash-fp8-bshd-guards! ((mock-cuda str)) -> bool (!io !ffi)
+  ;; 1. CPU session must report ERR_NO_CUDA
+  (let* ((sc (c-ffi-gpu-create "cpu" 0 1))
+         (_ok (check! "bshd cpu create" (not (fx= sc 0))))
+         (cq (up-zeros! sc (dt-u8) 16384 1))
+         (ck (up-zeros! sc (dt-u8) 16384 1))
+         (cv (up-zeros! sc (dt-u8) 16384 1))
+         (co (up-zeros! sc (dt-bf16) 16384 2))
+         (r1 (rpc-raw! sc (cat "V1 1 FLASH_ATTN_FP8_FWD " (str cq) " " (str ck) " " (str cv) " " (str co)
+                               " 0 1 1 1 128 128 128 0.088388 1.0 0 bshd"))))
+    (check! "bshd cpu ERR_NO_CUDA" (s/contains r1 "ERR 1 0 ERR_NO_CUDA"))
+    (check! "bshd cpu destroy" (fx= (c-ffi-destroy sc) (rt-ok))))
+  ;; 2. Mock CUDA sm_90 alias/shape guards
+  (setenv! "ALIEN_ML_ALLOW_MOCK" "1")
+  (setenv! "ALIEN_ML_CUDA_LIB" mock-cuda)
+  (setenv! "ALIEN_ML_MOCK_CC_MAJOR" "9")
+  (setenv! "ALIEN_ML_MOCK_CC_MINOR" "0")
+  (let* ((sg (c-ffi-gpu-create "cuda" 0 1))
+         (_ok (check! "bshd gpu create" (not (fx= sg 0))))
+         (gq (up-zeros! sg (dt-u8) 32768 1))
+         (gk (up-zeros! sg (dt-u8) 32768 1))
+         (gv (up-zeros! sg (dt-u8) 32768 1))
+         (go (up-zeros! sg (dt-bf16) 32768 2))
+         (dq (view-dev-ptr! sg gq))
+         (go-alias-q (fp8-view! sg (dt-bf16) dq 16384))
+         (r2 (rpc-raw! sg (cat "V1 2 FLASH_ATTN_FP8_FWD " (str gq) " " (str gk) " " (str gv) " " (str go-alias-q)
+                               " 0 1 1 1 128 128 128 0.088388 1.0 0 bshd")))
+         (r3 (rpc-raw! sg (cat "V1 3 FLASH_ATTN_FP8_FWD " (str gq) " " (str gk) " " (str gv) " " (str go)
+                               " 0 1 1 1 128 64 128 0.088388 1.0 0 bshd")))
+         (r4 (rpc-raw! sg (cat "V1 4 FLASH_ATTN_FP8_FWD " (str gq) " " (str gk) " " (str gv) " " (str go)
+                               " 0 1 1 1 256 128 128 0.088388 1.0 1 bshd"))))
+    (check! "bshd alias ERR_INVALID_ARG" (s/contains r2 "ERR 2 0 ERR_INVALID_ARG"))
+    (check! "bshd Sk<128 ERR_UNSUPPORTED" (s/contains r3 "ERR 3 0 ERR_UNSUPPORTED"))
+    (check! "bshd causal Sq!=Sk ERR_UNSUPPORTED" (s/contains r4 "ERR 4 0 ERR_UNSUPPORTED"))
+    (free-all! sg (list go-alias-q gq gk gv go))
+    (check! "bshd gpu destroy" (fx= (c-ffi-destroy sg) (rt-ok))))
+  (unsetenv! "ALIEN_ML_MOCK_CC_MAJOR")
+  (unsetenv! "ALIEN_ML_MOCK_CC_MINOR")
+  (unsetenv! "ALIEN_ML_CUDA_LIB")
+  (unsetenv! "ALIEN_ML_ALLOW_MOCK")
+  (print "[PASS] FLASH_ATTN_FP8_FWD(bshd) CPU ERR_NO_CUDA & mock-CUDA guards")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Main entrypoint: runs all CPU WGMMA parity/validation checks and, when mock_libcuda.so is given, all Mock CUDA suites.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((av (sys-argv))
+         (st (c-ffi-create "cpu" 2)))
+    (check! "cpu create" (not (fx= st 0)))
+    (test-cpu-jagged-attn! st)
+    (test-cpu-jagged-attn-nan-lse! st)
+    (test-cpu-grouped-gemm! st)
+    (test-cpu-grouped-gemm-relu-nan! st)
+    (test-validation-errors! st)
+    (check! "cpu destroy" (fx= (c-ffi-destroy st) (rt-ok)))
+    (if (and (fx>= (len av) 2) (fx> (len (at av 1)) 0))
+      (let ((mc (at av 1)))
+        (run-mock-arch-scenario! mc "8" "0" "" nil "sm_80 Ampere fallback")
+        (run-mock-arch-scenario! mc "8" "9" "1" nil "sm_89 Ada fallback (ignores ENABLE_SM90A)")
+        (run-mock-arch-scenario! mc "10" "0" "1" nil "cc=10.0 Blackwell -> sm_89 fallback (never sm_90a)")
+        (run-mock-arch-scenario! mc "9" "0" "" t "cc=9.0 Hopper default -> sm_90a WGMMA+TMA")
+        (run-mock-arch-scenario! mc "9" "0" "0" nil "cc=9.0 Hopper + ENABLE_SM90A=0 -> sm_89 fallback")
+        (run-mock-arch-scenario! mc "9" "0" "1" t "cc=9.0 Hopper + ENABLE_SM90A=1 -> sm_90a WGMMA+TMA")
+        (test-mock-live-graph-teardown-order! mc)
+        (test-mock-fp8-rpc-aliasing! mc)
+        (test-flash-fp8-bshd-guards! mc))
+      (print "[SKIP] Mock CUDA WGMMA checks: no mock_libcuda.so argument provided"))
+    (print "[PASS] test_rt_sm90a_wgmma ALL PASSED")
+    0))
