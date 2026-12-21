@@ -440,14 +440,20 @@ storex i64(i64->ptr p)(+ i(ctz wv))8 0($x6 q 0))($x23 q 8)(set! wv(and wv(- wv 1
 srsp($x6 act 24)used(- top srsp)prev srsp fp($x6(+ srsp(if(==(arch-id)0)40 0))0)sv($x6(+ atc 122920)0)cap(
 shl(+($x6 blk 0)1)6))($x14(or(!=($x6 blk 24)0)(!=($x6 atc 128)0))0)($x14(or(<= used 0)(> used 4096)(!=(and
 used 7)0))0)($x14(or(u< sv srsp)(u>(+ sv 48)top))0)(while(!= fp 0)($x14(or(!=(and fp 7)0)(u<= fp prev)(u>(
-+ fp 16)top))0)($x10 prev fp fp($x6 fp 0)))($x8(soff(+ 64(and(+($x6 blk 16)15)-16))hkey(and($x6 blk 56)
-1099511627775)hinted(shr($x6 blk 56)40)dend(call\"rt_acr_dimg_store\"act atc blk soff srsp used top(+ blk
-cap))send(if(or(!= dend 0)(u>($x40 96($x6 blk 16)used)cap))0(call\"rt_acr_snap_sparse\"atc(+ blk soff)0(+
-blk(and(- cap used)-16)))))($x13 dend(call-void\"rt_acr_dimg_learn\"hkey -1))($x12 dend(progn($x3(i64->ptr
-blk)32 used 40 top 48 soff 56 0 24 1)($x13 hinted(call-void\"rt_acr_cblk_shrink\"act blk(shr(+(- dend blk)
-31)6)(- dend blk)))(ret 1)))($x13 send(ret 0))($x9(stoff(and(+(- send blk)15)-16))(memcpy(i64->ptr(+ blk
-stoff))(i64->ptr srsp)used)($x3(i64->ptr blk)32 used 40 top 48 soff 56 stoff 24 1)(call-void
-\"rt_acr_cblk_shrink\"act blk(shr(-(+ stoff used)1)6)(+ stoff used))(ret 1)))))(routine
++ fp 16)top))0)($x10 prev fp fp($x6 fp 0)))($x8(ooff(+ 64(and(+($x6 blk 16)15)-16))otel_in 0)(impl(otel(
+if(and(!=(and($x6(+ atc 77336)0)512)0)(==($x6(+ atc 77344)0)0)(==($x6(+ atc 77352)0)0))(set! otel_in 1)))(
+portable(progn)))($x8(soff(+ ooff(if(!= otel_in 0)32 0)))(if(and(!= otel_in 0)(u> soff cap))(ret 0))($x12
+otel_in(let((op ptr(i64->ptr(+ blk ooff))))(store i64 op 0($x6(+ atc 77312)0))(store i64 op 8($x6(+ atc
+77320)0))(store i64 op 16($x6(+ atc 77328)0))(store i64 op 24($x6(+ atc 77336)0))))($x8(fl_out(if(!=
+otel_in 0)5 1)hkey(and($x6 blk 56)1099511627775)hinted(shr($x6 blk 56)40)dend(call\"rt_acr_dimg_store\"act
+atc blk soff srsp used top(+ blk cap))send(if(or(!= dend 0)(u>($x40(if(!= otel_in 0)128 96)($x6 blk 16)
+used)cap))0(call\"rt_acr_snap_sparse\"atc(+ blk soff)0(+ blk(and(- cap used)-16)))))($x13 dend(call-void
+\"rt_acr_dimg_learn\"hkey -1))($x12 dend(progn($x3(i64->ptr blk)32 used 40 top 48 soff 56 0 24 fl_out)($x13
+hinted(call-void\"rt_acr_cblk_shrink\"act blk(shr(+(- dend blk)31)6)(- dend blk)))(ret 1)))($x13 send(ret
+0))($x9(stoff(and(+(- send blk)15)-16))(memcpy(i64->ptr(+ blk stoff))(i64->ptr srsp)used)($x3(i64->ptr
+blk)32 used 40 top 48 soff 56 stoff 24 fl_out)(call-void\"rt_acr_cblk_shrink\"act blk(shr(-(+ stoff used)1)
+6)(+ stoff used))(ret 1)))))))
+(routine
 \"rt_acr_snap_word\"(($x7 s idx))i64($x9(i 0 q(+ s 16))(while(< i idx)($x12(and($x6(+ s(shl(shr i 6)3))0)(
 shl 1(and i 63)))($x23 q 8))($x23 i 1))($x13(and($x6(+ s(shl(shr idx 6)3))0)(shl 1(and idx 63)))(ret 0))(
 ret($x6 q 0))))"))
@@ -473,12 +479,15 @@ blk($x6 blk 48))1 0)(memcpy(i64->ptr(- top used))(i64->ptr(+ blk($x6 blk 56)))us
 ofp($x6 slot 0))($x13 ofp(break))($x45 slot 0(+ ofp delta))(set! slot(+ ofp delta))))($x9(sv($x6(+ ntc
 122920)0)mvm($x6(+ ntc 224)0))($x45(+ ntc 122920)0(+ sv delta))(if(and(u>= mvm ostk)(u< mvm otop))($x45(+
 ntc 224)0(+ mvm delta))))($x45(+ ntc 16)0 ns)($x45(+ ntc 24)0(+ ns nsz))($x45(+ ntc 120)0 rb)($x45(+ ntc
-504)0(+ stk(load-acq i64(i64->ptr(sym-addr\"acr_guard_bytes\"))0)))($x9(hd(call\"rt_acr_park_heap_direct\"
+504)0(+ stk(load-acq i64(i64->ptr(sym-addr\"acr_guard_bytes\"))0)))($x9(bfl($x6 blk 24))(impl(otel(if(!=(
+and bfl 4)0)(let((op ptr(i64->ptr(+ blk(+ 64(and(+($x6 blk 16)15)-16)))))(tp_o ptr(i64->ptr ntc)))(store
+i64 tp_o 77312(load i64 op 0))(store i64 tp_o 77320(load i64 op 8))(store i64 tp_o 77328(load i64 op 16))(
+store i64 tp_o 77336(load i64 op 24))(store i64 tp_o 77344 0)(store i64 tp_o 77352 0))(if(!=(and bfl 8)0)(
+call-void\"rt_otel_sidecar_restore\"act ntc))))(portable(progn))))($x9(hd(call\"rt_acr_park_heap_direct\"
 ntc blk srsp ns))($x45(+ srsp(if(!= x64 0)24 80))0(+ ns($x12 hd($x6 blk 16)0)))($x45(+ srsp(if(!= x64 0)16
 72))0(+ ns nsz))($x45 blk 24 0)($x11(!= hd 0)($x45 act 248 0)(call-void\"rt_acr_cblk_free\"blk)))(let((pol
 i64(load-acq i64(i64->ptr(sym-addr\"acr_nursery_max\"))0)))($x45(+ ntc 122992)0(if(< pol 0)(- 0 pol)pol)))
-($x45(+ ntc 123000)0 0)($x3(i64->ptr act)24 srsp 40 stk)(impl(otel(call-void\"rt_otel_sidecar_restore\"act
-ntc))(portable(progn)))($x48 act 32 ntc)(ret 1)))))"))
+($x45(+ ntc 123000)0 0)(let((dw i64(if(==($x6 act 144)0)(load-acq i64(i64->ptr act)136)0)))(if(!= dw 0)($x45(+ ntc 122960)0 dw))($x3(i64->ptr act)24 srsp 40 stk)($x48 act 32 ntc)(if(!= dw 0)($x48 act 136 0)))(ret 1)))))"))
 
 ;; Emit inline and compact spawn-argument handling.
 (def- xa-acr-rt-core-spawn-args ()
