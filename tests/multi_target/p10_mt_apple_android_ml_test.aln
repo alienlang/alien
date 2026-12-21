@@ -7,6 +7,7 @@
 ;;; relocations, GNU-stack and header hygiene, the `--link-shared` soname / noexecstack / text linker argv, and the
 ;;; aarch64-darwin Mach-O object export table. Honors --no-skip, ALIEN_NO_SKIP=1 and CI=1.
 
+(import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
 
@@ -625,15 +626,20 @@
 ;; Entrypoint for the P10-MT1 Apple / Android / on-device ML verification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (print "=== P10-MT1 Apple Silicon / iOS / Android Multi-Target & On-Device ML Kernel Parity Suite ===")
-  (let ((tmp (sh/mktemp-dir "p10_mt1")))
-    (if (or (null tmp) (not (stringp tmp)) (fx= (len tmp) 0))
+  (let ((raw-tmp (sh/mktemp-dir "p10_mt1")))
+    (if (or (null raw-tmp) (not (stringp raw-tmp)) (fx= (len raw-tmp) 0))
       (error "P10-MT1 suite: failed to create temporary directory")
-      (let* ((st (p10-run-all tmp))
-             (_rm (sh/rm-rf tmp))
-             (pass (nth 0 st)) (fail (nth 1 st)) (skip (nth 2 st)) (opt (nth 3 st)))
-        (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " OPTIONAL-SKIP=" (str opt)))
-        (cond
-          ((fx> fail 0) (error (cat "P10-MT1 suite failed with " (str fail) " failures")))
-          ((and (p10-no-skip-p) (fx> skip 0))
-           (error (cat "P10-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
-          (t (print "P10_MT_APPLE_ANDROID_ML_PASSED") 0))))))
+      (let ((cr (fs_safe/realpath-m raw-tmp)))
+        (if (not (car cr))
+          (progn (sh/rm-rf raw-tmp)
+                 (error (cat "P10-MT1 suite: failed to canonicalize temporary directory: " (cdr cr))))
+          (let* ((tmp (cdr cr))
+                 (st (p10-run-all tmp))
+                 (_rm (sh/rm-rf tmp))
+                 (pass (nth 0 st)) (fail (nth 1 st)) (skip (nth 2 st)) (opt (nth 3 st)))
+            (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " OPTIONAL-SKIP=" (str opt)))
+            (cond
+              ((fx> fail 0) (error (cat "P10-MT1 suite failed with " (str fail) " failures")))
+              ((and (p10-no-skip-p) (fx> skip 0))
+               (error (cat "P10-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
+              (t (print "P10_MT_APPLE_ANDROID_ML_PASSED") 0))))))))
