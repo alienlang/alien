@@ -2715,6 +2715,11 @@
       nil
       "M31_PURE_ALN_GPU_LINT_OK")
     (run-marker-check repo-dir
+      "Pure-Alien C-ABI multi-entry GIR -> PTX compiler unit suite (ptx_emit_cabi_test)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/ptx_emit_cabi_test.aln")
+      nil
+      "PTX_EMIT_CABI_TEST_ALL_PASSED")
+    (run-marker-check repo-dir
       "Pure-Alien GPU P2-W1 Lean+Alien verify-ml bridge & compiler suite (pure_aln_gpu_bridge_test)"
       (list "build/alien-run" "--lib-dir" "lib" "tests/ml/pure_aln_gpu_bridge_test.aln")
       nil

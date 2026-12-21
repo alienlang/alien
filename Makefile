@@ -916,11 +916,11 @@ ML_VULKAN_SRCS := $(ML_RT_DIR)/rt_vulkan_dispatch.c $(ML_RT_DIR)/rt_vulkan_ops.c
 ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
 ML_HSOC_ALN_SRCS := lib/common_util.aln lib/ml/cuda_ptx_util.aln lib/sh.aln lib/ml/cuda_hopper_sm90a_isa.aln $(wildcard $(ML_RT_DIR)/hopper/hopper_*.aln) $(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln
 ML_HSOC_PTX_C := $(ML_RT_BUILD)/rt_cuda_hopper_soc_ptx.c
-ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/ml/math_pure.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/sh.aln $(wildcard $(ML_RT_DIR)/kernels/*.aln)
+ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln lib/crypto_field25519.aln lib/crypto_hash.aln lib/crypto_scalar25519.aln lib/ml/bin_codec.aln lib/ml/math_pure.aln lib/ml/num.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/ml/gpu_ir.aln lib/ml/gpu_verify_v2.aln lib/ml/ptx_emit.aln lib/ml/ptx_emit_sm80.aln lib/ml/ptx_opt.aln lib/ml/ptx_parse.aln lib/ml/ptx_verify_o2.aln lib/ml/gpu_math.aln lib/ptx_emit_cabi.aln lib/result.aln lib/sh.aln lib/str.aln $(wildcard $(ML_RT_DIR)/kernels/*.aln)
 ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h \
 	rt_nccl_p2p_ptx.h rt_dist_shm_dma_ptx.h rt_cublaslt_silu_ptx.h rt_dist_oneshot_mm_ptx.h rt_cuda_8gpu_scale_ptx.h \
 	rt_cuda_kernels_ptx.h rt_cuda_recsys_v2_ptx.h rt_cuda_recsys_ptx.h rt_cuda_lora_ptx.h rt_cuda_paged_attn_ptx.h \
-	rt_cuda_plan_ops_ptx.h
+	rt_cuda_plan_ops_ptx.h rt_cuda_conv1d_direct_ptx.h rt_cuda_nvfp4_ptx.h rt_cuda_flash_attn_ptx.h rt_cuda_jagged_attn_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln

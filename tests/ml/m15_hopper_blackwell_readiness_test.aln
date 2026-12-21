@@ -163,21 +163,26 @@
                (gen (sh/exec-env (list (cons "TMPDIR" canon-tmp))
                                  (list "build/alien-run" "--lib-dir" "lib"
                                        "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir "--only" "sm90a") ""))
-               (sm90-hdr (sh/path-join ptx-dir "rt_cuda_sm90a_wgmma_ptx.h")))
+               (gen-nv (sh/exec-env (list (cons "TMPDIR" canon-tmp))
+                                    (list "build/alien-run" "--lib-dir" "lib"
+                                          "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir "--only" "nvfp4") ""))
+               (sm90-hdr (sh/path-join ptx-dir "rt_cuda_sm90a_wgmma_ptx.h"))
+               (nvfp4-hdr (sh/path-join ptx-dir "rt_cuda_nvfp4_ptx.h")))
           (assert! (fx= (at gen 0) 0) (cat "emit_ml_ptx.aln --only sm90a failed: " (at gen 2)))
+          (assert! (fx= (at gen-nv 0) 0) (cat "emit_ml_ptx.aln --only nvfp4 failed: " (at gen-nv 2)))
           (check-ptx-module! ptxas tmp sm90-hdr "RT_CUDA_SM90A_WGMMA_PTX"
                              "sm_90a" "" "" "" 17)
           (check-ptx-module! ptxas tmp sm90-hdr "RT_CUDA_SM89_WGMMA_FB_PTX"
                              "sm_89" "" "" "" 17)
           (check-ptx-module! ptxas tmp sm90-hdr "RT_CUDA_SM80_WGMMA_FB_PTX"
-                             "sm_80" "" "" "" 17))
-        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
-                           "sm_80" "" "" "" 35)
-        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
-                           "sm_90a" "sm_80" "7.0" "8.7" 35)
-        (check-ptx-module! ptxas tmp "ext/ml/rt_cuda_nvfp4.h" "RT_NVFP4_PTX"
-                           "sm_100a" "sm_80" "7.0" "8.7" 35)
-        (print "  [PASS] Gate 2: All 156 SM90a/SM89/SM80/SM100a kernel compilations = 0 errors, 0 B stack, 0 B spill")))))
+                             "sm_80" "" "" "" 17)
+          (check-ptx-module! ptxas tmp nvfp4-hdr "RT_NVFP4_PTX"
+                             "sm_80" "" "" "" 46)
+          (check-ptx-module! ptxas tmp nvfp4-hdr "RT_NVFP4_PTX"
+                             "sm_90a" "sm_80" "7.0" "8.7" 46)
+          (check-ptx-module! ptxas tmp nvfp4-hdr "RT_NVFP4_PTX"
+                             "sm_100a" "sm_80" "7.0" "8.7" 46))
+        (print "  [PASS] Gate 2: All 189 SM90a/SM89/SM80/SM100a kernel compilations = 0 errors, 0 B stack, 0 B spill")))))
 
 ;; Pure Alien-ML NVFP4 + Gemma-4 math kernel source cross-compiled to aarch64-linux for Grace readiness.
 (def- aarch64-kernel-source () -> str

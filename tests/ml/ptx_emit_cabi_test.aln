@@ -1,0 +1,226 @@
+;;; tests/ml/ptx_emit_cabi_test.aln -- Unit tests for lib/ptx_emit_cabi.aln (C-ABI multi-entry GIR -> PTX 7.0+ compiler).
+
+(import ptx_emit_cabi :as cg)
+(import str :as s)
+
+;; Asserts cond is truthy, signalling error with msg on failure.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Tests nested c-let shadowing inside c-if/c-for preserves outer variable physical register.
+(def- test-shadowing () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "cond" 'u32)))
+         (body (list
+                 (cg/c-let "x" 'u32 (cg/c-lit 'u32 1))
+                 (cg/c-if (cg/c-cmp 'ne 'u32 (cg/c-var 'u32 "cond") (cg/c-lit 'u32 0))
+                   (list (cg/c-let "x" 'u32 (cg/c-lit 'u32 2))
+                         (cg/c-st 'global 'u32 (cg/c-var 'u64 "out") (cg/c-var 'u32 "x")))
+                   nil)
+                 (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-lit 'u64 4)) (cg/c-var 'u32 "x"))))
+         (k (cg/make-cabikernel "shadow_k" ps 32 nil nil body))
+         (r (cg/emit-cabi-module 'sm_80 (list k)))
+         (ptx (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
+    (check! "shadowing allocates distinct vreg for inner c-let"
+            (and (s/contains ptx "mov.u32 %vru1, 1;")
+                 (s/contains ptx "mov.u32 %vru2, 2;")
+                 (s/contains ptx "st.global.u32 [%vrdu0], %vru2;")
+                 (s/contains ptx "st.global.u32 [%trdu0], %vru1;")))
+    (check! "shadowing PTX verifies" (eq (car (cg/verify-cabi-ptx ptx)) 'ok))))
+
+;; Tests c-mma-3x-tf32 accumulates terms 2 and 3 into D when C and D are distinct.
+(def- test-mma-3x-tf32 () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "out")))
+         (zs (list (cg/c-lit 'f32 0.0) (cg/c-lit 'f32 0.0) (cg/c-lit 'f32 0.0) (cg/c-lit 'f32 0.0)))
+         (a (list (cg/c-lit 'u32 1) (cg/c-lit 'u32 2) (cg/c-lit 'u32 3) (cg/c-lit 'u32 4)))
+         (b (list (cg/c-lit 'u32 5) (cg/c-lit 'u32 6)))
+         (body (list
+                 (cg/c-reg-array "d" 'f32 4)
+                 (cg/c-mma-3x-tf32 a a b b zs
+                                   (list (cg/c-ra-slot "d" 0) (cg/c-ra-slot "d" 1)
+                                         (cg/c-ra-slot "d" 2) (cg/c-ra-slot "d" 3))
+                                   t)
+                 (cg/c-st 'global 'f32 (cg/c-var 'u64 "out") (cg/c-ra-get 'f32 "d" 0))))
+         (k (cg/make-cabikernel "mma3x_k" ps 32 nil nil body))
+         (r (cg/emit-cabi-module 'sm_80 (list k)))
+         (ptx (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
+    (check! "c-mma-3x-tf32 feeds D as accumulator to terms 2 and 3"
+            (and (s/contains ptx "{%ra_d_0, %ra_d_1, %ra_d_2, %ra_d_3},")
+                 (s/contains ptx "{%ra_d_0, %ra_d_1, %ra_d_2, %ra_d_3};")))
+    (check! "c-mma-3x-tf32 PTX verifies" (eq (car (cg/verify-cabi-ptx ptx)) 'ok))))
+
+;; Tests c-ldmatrix emits no dead pre-reads, plus .minnctapersm, %dynamic_smem_size trap, bf16x2 FMA, IEEE logf/expf, and shared atomics.
+(def- test-directives-and-ops () -> bool !io
+  (let* ((ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'f32)))
+         (body (list
+                 (cg/c-pred-trap (cg/c-cmp 'lt 'u32 (cg/c-coord 'dynamic-smem-size) (cg/c-lit 'u32 40960)))
+                 (cg/c-reg-array "m" 'u32 2)
+                 (cg/c-ldmatrix 'x2 nil (cg/c-smem-base "sbuf") (list (cg/c-ra-slot "m" 0) (cg/c-ra-slot "m" 1)))
+                 (cg/c-let "p" 'u32 (cg/c-bf16x2-fma (cg/c-ra-get 'u32 "m" 0) (cg/c-ra-get 'u32 "m" 1) (cg/c-lit 'u32 0)))
+                 (cg/c-atom "" 'shared 'or 'b32 (cg/c-smem-base "sbuf") (cg/c-lit 'b32 1))
+                 (cg/c-let "ex" 'f32 (cg/c-expf-ieee (cg/c-var 'f32 "x")))
+                 (cg/c-let "lg" 'f32 (cg/c-lit 'f32 0.0))
+                 (cg/c-logf-ieee "lg" (cg/c-var 'f32 "ex"))
+                 (cg/c-let "u8v" 'u8 (cg/c-cast 'u8 'f32 (cg/c-var 'f32 "lg")))
+                 (cg/c-let "fv" 'f32 (cg/c-cast 'f32 'u8 (cg/c-var 'u8 "u8v")))
+                 (cg/c-let "m16" 'u16 (cg/c-lit 'u16 -1))
+                 (cg/c-st 'global 'f32 (cg/c-var 'u64 "out") (cg/c-var 'f32 "fv"))
+                 (cg/c-st 'global 'u16 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-lit 'u64 4)) (cg/c-var 'u16 "m16"))
+                 (cg/c-st 'global 'u32 (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-lit 'u64 8)) (cg/c-var 'u32 "p"))))
+         (k (cg/with-minnctapersm (cg/make-cabikernel "ops_k" ps 128 nil (list (cg/csmem-extern "sbuf" 16)) body) 3))
+         (r (cg/emit-cabi-module 'sm_80 (list k)))
+         (ptx (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
+    (check! ".minnctapersm 3 emitted" (s/contains ptx ".minnctapersm 3"))
+    (check! "%dynamic_smem_size trap emitted" (and (s/contains ptx "%dynamic_smem_size") (s/contains ptx "trap;")))
+    (check! "c-ldmatrix has zero pre-read from %ra_m_0 before ldmatrix"
+            (let ((lp (string-find ptx "ldmatrix.sync.aligned" 0)))
+              (and (fx> lp 0) (not (s/contains (sub ptx 0 lp) ", %ra_m_0;")))))
+    (check! "fma.rn.bf16x2 emitted" (s/contains ptx "fma.rn.bf16x2"))
+    (check! "atom.shared.or.b32 emitted" (s/contains ptx "atom.shared.or.b32"))
+    (check! "IEEE expf uses ex2.approx.f32 without .ftz" (and (s/contains ptx "ex2.approx.f32") (not (s/contains ptx "ex2.approx.ftz.f32"))))
+    (check! "IEEE logf uses zero lg2.approx" (not (s/contains ptx "lg2.approx")))
+    (check! "cast rounding modes for u8 emitted" (and (s/contains ptx "cvt.rzi.u8.f32") (s/contains ptx "cvt.rn.f32.u8")))
+    (check! "negative u16 literal masked to 65535" (s/contains ptx "mov.u16 %vrhu0, 65535;"))
+    (check! "ops PTX verifies" (eq (car (cg/verify-cabi-ptx ptx)) 'ok))))
+
+;; Tests fail-closed validation in emit-cabi-module and multi-entry verify-cabi-ptx.
+(def- test-negative-validation () -> bool !io
+  (let* ((bad-bool-ld (cg/emit-cabi-module 'sm_80
+                        (list (cg/make-cabikernel "bad_ld" (list (cg/cparam-ptr "p")) 32 nil nil
+                                (list (cg/c-let "b" 'bool (cg/c-ld 'bool 'global (cg/c-var 'u64 "p"))))))))
+         (bad-shift (cg/emit-cabi-module 'sm_80
+                      (list (cg/make-cabikernel "bad_sh" (list (cg/cparam-scalar "a" 'u64) (cg/cparam-scalar "s" 'u64)) 32 nil nil
+                              (list (cg/c-let "r" 'u64 (cg/c-binop 'u64 'shl (cg/c-var 'u64 "a") (cg/c-var 'u64 "s"))))))))
+         (bad-atom (cg/emit-cabi-module 'sm_80
+                     (list (cg/make-cabikernel "bad_at" (list (cg/cparam-ptr "p")) 32 nil nil
+                             (list (cg/c-atom "" 'param 'add 'u32 (cg/c-var 'u64 "p") (cg/c-lit 'u32 1)))))))
+         (multi-bad-op (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                            ".visible .entry k0()\n{\n ret;\n}\n"
+                            ".visible .entry k1()\n{\n bogus.u32 %r0, 1;\n ret;\n}\n"))
+         (multi-bad-bra (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                             ".visible .entry k0()\n{\n ret;\n}\n"
+                             ".visible .entry k1()\n{\n bra L_MISSING;\n ret;\n}\n"))
+         (multi-bad-loc (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                             ".visible .entry k0()\n{\n ret;\n}\n"
+                             ".visible .entry k1()\n{\n ld.local.u32 %r0, [0];\n ret;\n}\n"))
+         (multi-bad-loc-tab (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                                 ".visible .entry k0()\n{\n ret;\n}\n"
+                                 ".visible .entry k1()\n{\n .local\t.b8 s[4];\n ret;\n}\n"))
+         (multi-bad-loc-cmt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                                 ".visible .entry k0()\n{\n ret;\n}\n"
+                                 ".visible .entry k1()\n{\n /*c*/.local.b8 s[4];\n ret;\n}\n"))
+         (multi-dup-entry (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                               ".visible .entry k0()\n{\n ret;\n}\n"
+                               ".visible .entry k0()\n{\n ret;\n}\n"))
+         (multi-no-body (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                             ".visible .entry k0()\n"
+                             ".visible .entry k1()\n{\n ret;\n}\n"))
+         (multi-no-body-tab (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                                 ".visible\t.entry k0()\n"
+                                 ".visible .entry k1()\n{\n ret;\n}\n"))
+         (multi-no-body-cmt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                                 "/*c*/ .visible .entry k0()\n"
+                                 ".visible .entry k1()\n{\n ret;\n}\n"
+                                 ".visible .entry k2()\n{\n ret;\n}\n"))
+         (multi-bad-semi (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                              ".visible .entry k0()\n{\n ret; bogus.u32 %r0, 1;\n}\n"
+                              ".visible .entry k1()\n{\n ret;\n}\n"))
+         (multi-cmt-hdr (cat "// .version 7.0\n// .target sm_80\n// .address_size 64\n"
+                             ".visible .entry k0()\n{\n ret;\n}\n"
+                             ".visible .entry k1()\n{\n ret;\n}\n"))
+         (multi-semi-decl (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                               ".visible .entry k0();\n{\n ret;\n}\n"
+                               ".visible .entry k1()\n{\n ret;\n}\n"))
+         (multi-bad-colon (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                               ".visible .entry k0()\n{\n bogus.u32 %r0:\n ret;\n}\n"
+                               ".visible .entry k1()\n{\n ret;\n}\n"))
+         (multi-ok (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                        ".visible .entry k0()\n{\nL0:\n bra L0;\n ret;\n}\n"
+                        ".visible .entry k1()\n{\n ret;\n}\n")))
+    (check! "rejects c-ld 'bool" (eq (car bad-bool-ld) 'err))
+    (check! "rejects 64-bit register shift count" (eq (car bad-shift) 'err))
+    (check! "rejects illegal atomic space" (eq (car bad-atom) 'err))
+    (check! "verify-cabi-ptx rejects invalid opcode in multi-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-op)) 'err))
+    (check! "verify-cabi-ptx rejects undefined branch target in multi-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-bra)) 'err))
+    (check! "verify-cabi-ptx rejects ld.local.u32 in 2-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-loc)) 'err))
+    (check! "verify-cabi-ptx rejects tab-separated .local in 2-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-loc-tab)) 'err))
+    (check! "verify-cabi-ptx rejects comment-adjacent .local in 2-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-loc-cmt)) 'err))
+    (check! "verify-cabi-ptx rejects duplicate entry names" (eq (car (cg/verify-cabi-ptx multi-dup-entry)) 'err))
+    (check! "verify-cabi-ptx rejects entry declaration without body" (eq (car (cg/verify-cabi-ptx multi-no-body)) 'err))
+    (check! "verify-cabi-ptx rejects tab-separated entry declaration without body" (eq (car (cg/verify-cabi-ptx multi-no-body-tab)) 'err))
+    (check! "verify-cabi-ptx rejects comment-prefixed entry declaration without body" (eq (car (cg/verify-cabi-ptx multi-no-body-cmt)) 'err))
+    (check! "verify-cabi-ptx rejects illegal opcode after ret; on same line" (eq (car (cg/verify-cabi-ptx multi-bad-semi)) 'err))
+    (check! "verify-cabi-ptx rejects header directives only inside comments" (eq (car (cg/verify-cabi-ptx multi-cmt-hdr)) 'err))
+    (check! "verify-cabi-ptx rejects semicolon-ended entry declaration" (eq (car (cg/verify-cabi-ptx multi-semi-decl)) 'err))
+    (check! "verify-cabi-ptx rejects malformed label statement ending in ':'" (eq (car (cg/verify-cabi-ptx multi-bad-colon)) 'err))
+    (check! "verify-cabi-ptx accepts valid 2-entry module" (equal (cg/verify-cabi-ptx multi-ok) '(ok . 2)))))
+
+;; Verifies c-gelu-tanh-fast halves x before multiplying by (1 + tanh) so x=2^127 stays finite.
+(def- test-gelu-overflow-safety () -> bool !io
+  (let* ((k (cg/make-cabikernel
+              "t_gelu_half"
+              (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'f32))
+              32 nil nil
+              (list
+                (cg/c-let "r" 'f32 (cg/c-gelu-tanh-fast (cg/c-var 'f32 "x")))
+                (cg/c-st 'global 'f32 (cg/c-var 'u64 "out") (cg/c-var 'f32 "r")))))
+         (res (cg/emit-cabi-module 'sm_80 (list k)))
+         (ptx (if (eq (car res) 'ok) (cdr res) (error (str (cdr res))))))
+    (check! "c-gelu-tanh-fast PTX verifies" (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
+    (check! "c-gelu-tanh-fast multiplies 0.5 * x before (1 + tanh)"
+            (s/contains ptx "mul.rn.f32 %tf0, 0f3F000000, %vf0;"))))
+
+;; Verifies c-logf-ieee emits Cephes degree-9 poly, subnormal normalization, and split ln2 constants.
+(def- test-logf-ieee-regression () -> bool !io
+  (let* ((k (cg/make-cabikernel
+              "t_logf_ieee"
+              (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'f32))
+              32 nil nil
+              (list
+                (cg/c-let "r" 'f32 (cg/c-lit 'f32 0.0))
+                (cg/c-logf-ieee "r" (cg/c-var 'f32 "x"))
+                (cg/c-st 'global 'f32 (cg/c-var 'u64 "out") (cg/c-var 'f32 "r")))))
+         (res (cg/emit-cabi-module 'sm_80 (list k)))
+         (ptx (if (eq (car res) 'ok) (cdr res) (error (str (cdr res))))))
+    (check! "c-logf-ieee PTX verifies" (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
+    (check! "c-logf-ieee emits zero lg2.approx and zero .ftz"
+            (and (not (s/contains ptx "lg2.approx")) (not (s/contains ptx ".ftz"))))
+    (check! "c-logf-ieee normalizes subnormals (*2^24 = 0f4B800000, bias -151)"
+            (and (s/contains ptx "0f4B800000") (s/contains ptx "-151")))
+    (check! "c-logf-ieee uses exact split ln2_hi (0f3F318000) + ln2_lo (0fB95E8083)"
+            (and (s/contains ptx "0f3F318000") (s/contains ptx "0fB95E8083")))
+    (check! "c-logf-ieee uses Cephes degree-9 leading coeff (0f3D9021BB)"
+            (s/contains ptx "0f3D9021BB"))))
+
+;; Verifies c-for body shadowing of its own induction variable still increments the outer IV.
+(def- test-for-shadowing () -> bool !io
+  (let* ((k (cg/make-cabikernel
+              "t_for_shadow"
+              (list (cg/cparam-ptr "out"))
+              32 nil nil
+              (list
+                (cg/c-let "acc" 'u32 (cg/c-lit 'u32 0))
+                (cg/c-for "i" 'u32 (cg/c-lit 'u32 0) (cg/c-lit 'u32 4) (cg/c-lit 'u32 1)
+                  (list
+                    (cg/c-let "i" 'u32 (cg/c-lit 'u32 99))
+                    (cg/c-set "acc" 'u32 (cg/c-binop 'u32 'add (cg/c-var 'u32 "acc") (cg/c-var 'u32 "i")))))
+                (cg/c-st 'global 'u32 (cg/c-var 'u64 "out") (cg/c-var 'u32 "acc")))))
+         (r (cg/emit-cabi-module 'sm_80 (list k))))
+    (check! "for-shadow module compiles" (eq (car r) 'ok))
+    (let ((ptx (cdr r)))
+      (check! "for-shadow passes verify-cabi-ptx" (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
+      (check! "for-shadow body allocates fresh vreg %vru2 for inner i=99" (s/contains ptx "mov.u32 %vru2, 99;"))
+      (check! "for-shadow backedge increments outer IV %vru1, not inner %vru2"
+              (and (s/contains ptx "add.u32 %tru0, %vru1, 1;")
+                   (s/contains ptx "mov.u32 %vru1, %tru0;"))))))
+
+;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
+(def xa-cli-main () -> i64 !io
+  (test-shadowing)
+  (test-for-shadowing)
+  (test-mma-3x-tf32)
+  (test-directives-and-ops)
+  (test-logf-ieee-regression)
+  (test-gelu-overflow-safety)
+  (test-negative-validation)
+  (print "PTX_EMIT_CABI_TEST_ALL_PASSED")
+  0)

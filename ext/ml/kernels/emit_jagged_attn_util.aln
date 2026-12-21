@@ -1,0 +1,559 @@
+;;; ext/ml/kernels/emit_jagged_attn_util.aln -- Shared GIR helpers, struct offsets,
+;;; tensor-core tiling, and HSTU RAB primitives for jagged FlashAttention-2 + HSTU kernels.
+
+(module emit_jagged_attn_util
+  (import ptx_emit_cabi :as cg)
+  (export
+    ;; Parameter structs and byte offsets
+    attn-param map-param norm-param norm-part-param red-param pad-param
+    OFF-Q OFF-K OFF-V OFF-O OFF-LSE OFF-DOUT OFF-DELTA OFF-DQ OFF-DK OFF-DV
+    OFF-CUQ OFF-CUK OFF-MAP OFF-POSW OFF-TSW OFF-TSQ OFF-TSK OFF-DPOSW OFF-DTSW
+    OFF-TOTQ OFF-TOTK OFF-HQ OFF-HKV OFF-G OFF-CAUSAL OFF-P OFF-NB
+    OFF-HRAB OFF-RABG OFF-NMAP OFF-DET OFF-SCALE OFF-SCALEL2 OFF-ALPHA OFF-INVN
+    OFF-TSSCALE OFF-TSTHR
+    RAB-OFF-POS RAB-OFF-TSW RAB-OFF-THR RAB-OFF-VTS RAB-SMEM-BYTES
+    ;; Basic GIR builders and numeric helpers
+    p-u64 p-i32 p-i64 p-f32 p-u64-dyn
+    l-i32 l-u32 l-i64 l-u64 l-f32 v-i32 v-u32 v-i64 v-u64 v-f32 v-b
+    i32+ i32- i32* u32+ u32- u32* u32^ u32& u32<< u32>> i32<< i32>> i32&
+    i64+ i64* u64+ f32+ f32- f32* f32-fma
+    c-min-i32 c-max-i32 c-clamp-i32 c-neg-inf c-pos-inf
+    to-f32 from-f32 c-load-elem c-store-elem c-store2
+    c-seq-bounds c-quad-max c-quad-sum c-warp-sum-f32-vars
+    ;; Unrolling, shared memory, tensor-core, and RAB helpers
+    map-range flat-map-range ra-idx
+    pitch-elems swz-b-expr c-stage-tile c-lda16 c-ldb-pair
+    c-split-tf32 c-mma-bf16 c-mma3-tf32
+    c-ts-bucket c-silu-with-sig c-rab-setup c-rab-stage)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parameter struct declarations and JagAttnParams byte offsets (2280 bytes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns CabiParam for JagAttnParams (align 8, 2280 bytes).
+  (def attn-param () -> cg/CabiParam (cg/cparam-struct "p" 8 2280))
+  ;; Returns CabiParam for JagMapParams (align 8, 64 bytes).
+  (def map-param () -> cg/CabiParam (cg/cparam-struct "p" 8 64))
+  ;; Returns CabiParam for JagNormParams (align 8, 120 bytes).
+  (def norm-param () -> cg/CabiParam (cg/cparam-struct "p" 8 120))
+  ;; Returns CabiParam for JagNormPartParams (align 8, 144 bytes).
+  (def norm-part-param () -> cg/CabiParam (cg/cparam-struct "p" 8 144))
+  ;; Returns CabiParam for JagRedParams (align 8, 32 bytes).
+  (def red-param () -> cg/CabiParam (cg/cparam-struct "p" 8 32))
+  ;; Returns CabiParam for JagPadParams (align 8, 48 bytes).
+  (def pad-param () -> cg/CabiParam (cg/cparam-struct "p" 8 48))
+
+  ;; JagAttnParams field byte offsets.
+  (def OFF-Q () -> i64 0)
+  ;; Byte offset of k pointer in JagAttnParams.
+  (def OFF-K () -> i64 8)
+  ;; Byte offset of v pointer in JagAttnParams.
+  (def OFF-V () -> i64 16)
+  ;; Byte offset of o pointer in JagAttnParams.
+  (def OFF-O () -> i64 24)
+  ;; Byte offset of lse pointer in JagAttnParams.
+  (def OFF-LSE () -> i64 32)
+  ;; Byte offset of dout pointer in JagAttnParams.
+  (def OFF-DOUT () -> i64 40)
+  ;; Byte offset of delta pointer in JagAttnParams.
+  (def OFF-DELTA () -> i64 48)
+  ;; Byte offset of dq pointer in JagAttnParams.
+  (def OFF-DQ () -> i64 56)
+  ;; Byte offset of dk pointer in JagAttnParams.
+  (def OFF-DK () -> i64 64)
+  ;; Byte offset of dv pointer in JagAttnParams.
+  (def OFF-DV () -> i64 72)
+  ;; Byte offset of cu_q pointer in JagAttnParams.
+  (def OFF-CUQ () -> i64 80)
+  ;; Byte offset of cu_k pointer in JagAttnParams.
+  (def OFF-CUK () -> i64 88)
+  ;; Byte offset of map pointer in JagAttnParams.
+  (def OFF-MAP () -> i64 96)
+  ;; Byte offset of pos_w pointer in JagAttnParams.
+  (def OFF-POSW () -> i64 104)
+  ;; Byte offset of ts_w pointer in JagAttnParams.
+  (def OFF-TSW () -> i64 112)
+  ;; Byte offset of ts_q pointer in JagAttnParams.
+  (def OFF-TSQ () -> i64 120)
+  ;; Byte offset of ts_k pointer in JagAttnParams.
+  (def OFF-TSK () -> i64 128)
+  ;; Byte offset of dpos_w pointer in JagAttnParams.
+  (def OFF-DPOSW () -> i64 136)
+  ;; Byte offset of dts_w pointer in JagAttnParams.
+  (def OFF-DTSW () -> i64 144)
+  ;; Byte offset of total_q i32 in JagAttnParams.
+  (def OFF-TOTQ () -> i64 152)
+  ;; Byte offset of total_k i32 in JagAttnParams.
+  (def OFF-TOTK () -> i64 156)
+  ;; Byte offset of Hq i32 in JagAttnParams.
+  (def OFF-HQ () -> i64 160)
+  ;; Byte offset of Hkv i32 in JagAttnParams.
+  (def OFF-HKV () -> i64 164)
+  ;; Byte offset of G i32 in JagAttnParams.
+  (def OFF-G () -> i64 168)
+  ;; Byte offset of causal i32 in JagAttnParams.
+  (def OFF-CAUSAL () -> i64 172)
+  ;; Byte offset of P i32 in JagAttnParams.
+  (def OFF-P () -> i64 176)
+  ;; Byte offset of NB i32 in JagAttnParams.
+  (def OFF-NB () -> i64 180)
+  ;; Byte offset of h_rab i32 in JagAttnParams.
+  (def OFF-HRAB () -> i64 184)
+  ;; Byte offset of rab_grad i32 in JagAttnParams.
+  (def OFF-RABG () -> i64 188)
+  ;; Byte offset of n_map i32 in JagAttnParams.
+  (def OFF-NMAP () -> i64 192)
+  ;; Byte offset of det i32 in JagAttnParams.
+  (def OFF-DET () -> i64 196)
+  ;; Byte offset of scale f32 in JagAttnParams.
+  (def OFF-SCALE () -> i64 200)
+  ;; Byte offset of scale_log2 f32 in JagAttnParams.
+  (def OFF-SCALEL2 () -> i64 204)
+  ;; Byte offset of alpha f32 in JagAttnParams.
+  (def OFF-ALPHA () -> i64 208)
+  ;; Byte offset of inv_n f32 in JagAttnParams.
+  (def OFF-INVN () -> i64 212)
+  ;; Byte offset of ts_scale f32 in JagAttnParams.
+  (def OFF-TSSCALE () -> i64 216)
+  ;; Byte offset of ts_thr[257] u64 array in JagAttnParams.
+  (def OFF-TSTHR () -> i64 224)
+
+  ;; RabSmem relative byte offsets (total 5128 bytes).
+  (def RAB-OFF-POS () -> i64 0)
+  ;; Byte offset of tsw[256] inside RabSmem.
+  (def RAB-OFF-TSW () -> i64 1024)
+  ;; Byte offset of thr[257] inside RabSmem.
+  (def RAB-OFF-THR () -> i64 2048)
+  ;; Byte offset of vts[2][64] inside RabSmem.
+  (def RAB-OFF-VTS () -> i64 4104)
+  ;; Total byte size of RabSmem.
+  (def RAB-SMEM-BYTES () -> i64 5128)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Concise GIR shorthand constructors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads a u64 field from struct param p at byte offset off.
+  (def p-u64 ((off i64)) -> any (cg/c-param-ld 'u64 "p" off))
+  ;; Loads an i32 field from struct param p at byte offset off.
+  (def p-i32 ((off i64)) -> any (cg/c-param-ld 'i32 "p" off))
+  ;; Loads an i64 field from struct param p at byte offset off.
+  (def p-i64 ((off i64)) -> any (cg/c-param-ld 'i64 "p" off))
+  ;; Loads an f32 field from struct param p at byte offset off.
+  (def p-f32 ((off i64)) -> any (cg/c-param-ld 'f32 "p" off))
+  ;; Loads a u64 field from struct param p at dynamic u64 byte offset off-e.
+  (def p-u64-dyn ((off-e any)) -> any (cg/c-param-ld-dyn 'u64 "p" off-e))
+
+  ;; Typed literal constructors.
+  (def l-i32 ((x i64)) -> any (cg/c-lit 'i32 x))
+  ;; Typed u32 literal constructor.
+  (def l-u32 ((x i64)) -> any (cg/c-lit 'u32 x))
+  ;; Typed i64 literal constructor.
+  (def l-i64 ((x i64)) -> any (cg/c-lit 'i64 x))
+  ;; Typed u64 literal constructor.
+  (def l-u64 ((x i64)) -> any (cg/c-lit 'u64 x))
+  ;; Typed f32 literal constructor.
+  (def l-f32 ((x f64)) -> any (cg/c-lit 'f32 x))
+
+  ;; Typed variable reference constructors.
+  (def v-i32 ((n str)) -> any (cg/c-var 'i32 n))
+  ;; Typed u32 variable reference.
+  (def v-u32 ((n str)) -> any (cg/c-var 'u32 n))
+  ;; Typed i64 variable reference.
+  (def v-i64 ((n str)) -> any (cg/c-var 'i64 n))
+  ;; Typed u64 variable reference.
+  (def v-u64 ((n str)) -> any (cg/c-var 'u64 n))
+  ;; Typed f32 variable reference.
+  (def v-f32 ((n str)) -> any (cg/c-var 'f32 n))
+  ;; Typed bool variable reference.
+  (def v-b ((n str)) -> any (cg/c-var 'bool n))
+
+  ;; Signed 32-bit arithmetic shorthands.
+  (def i32+ ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Signed 32-bit subtraction.
+  (def i32- ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Signed 32-bit multiply.
+  (def i32* ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+  ;; Unsigned 32-bit add.
+  (def u32+ ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Unsigned 32-bit sub.
+  (def u32- ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Unsigned 32-bit mul.
+  (def u32* ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Unsigned 32-bit bitwise xor.
+  (def u32^ ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Unsigned 32-bit bitwise and.
+  (def u32& ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Unsigned 32-bit shift left.
+  (def u32<< ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Unsigned 32-bit logical shift right.
+  (def u32>> ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+  ;; Signed 32-bit shift left.
+  (def i32<< ((a any) (b any)) -> any (cg/c-binop 'i32 'shl a b))
+  ;; Signed 32-bit arithmetic shift right.
+  (def i32>> ((a any) (b any)) -> any (cg/c-binop 'i32 'shr a b))
+  ;; Signed 32-bit bitwise and.
+  (def i32& ((a any) (b any)) -> any (cg/c-binop 'i32 'bit-and a b))
+  ;; Signed 64-bit add.
+  (def i64+ ((a any) (b any)) -> any (cg/c-binop 'i64 'add a b))
+  ;; Signed 64-bit multiply.
+  (def i64* ((a any) (b any)) -> any (cg/c-binop 'i64 'mul a b))
+  ;; Unsigned 64-bit add.
+  (def u64+ ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Float32 add.
+  (def f32+ ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Float32 sub.
+  (def f32- ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Float32 mul.
+  (def f32* ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Float32 FMA a * b + c.
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+
+  ;; Signed 32-bit min.
+  (def c-min-i32 ((a any) (b any)) -> any (cg/c-binop 'i32 'min a b))
+  ;; Signed 32-bit max.
+  (def c-max-i32 ((a any) (b any)) -> any (cg/c-binop 'i32 'max a b))
+  ;; Clamps signed 32-bit x to [lo, hi].
+  (def c-clamp-i32 ((x any) (lo any) (hi any)) -> any (c-min-i32 (c-max-i32 x lo) hi))
+  ;; IEEE 754 negative infinity f32 expression (0xff800000).
+  (def c-neg-inf () -> any (cg/c-bitcast 'f32 'u32 (l-u32 4286578688)))
+  ;; IEEE 754 positive infinity f32 expression (0x7f800000).
+  (def c-pos-inf () -> any (cg/c-bitcast 'f32 'u32 (l-u32 2139095040)))
+
+  ;; Converts an element expression of dtype bf (bf16 u16 vs f32) to f32.
+  (def to-f32 ((bf bool) (e any)) -> any (if bf (cg/c-bf16-to-f32 e) e))
+  ;; Converts an f32 expression to dtype bf (bf16 u16 vs f32).
+  (def from-f32 ((bf bool) (e any)) -> any (if bf (cg/c-f32-to-bf16 e) e))
+
+  ;; Loads one global element (f32 or bf16 -> f32) at ptr + idx * elem_bytes.
+  (def c-load-elem ((bf bool) (space sym) (ptr-e any) (idx-i64 any)) -> any
+    (let ((addr (u64+ ptr-e (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 idx-i64) (l-u32 (if bf 1 2))))))
+      (to-f32 bf (cg/c-ld (if bf 'u16 'f32) space addr))))
+
+  ;; Stores one f32 value to global ptr + idx * elem_bytes in dtype bf.
+  (def c-store-elem ((bf bool) (ptr-e any) (idx-i64 any) (val-f32 any)) -> (list any)
+    (let ((addr (u64+ ptr-e (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 idx-i64) (l-u32 (if bf 1 2))))))
+      (cg/c-st 'global (if bf 'u16 'f32) addr (from-f32 bf val-f32))))
+
+  ;; Stores two consecutive elements (a, b) of dtype bf at u64 address dst-addr.
+  (def c-store2 ((bf bool) (dst-addr any) (a-f32 any) (b-f32 any)) -> (list any)
+    (if bf
+      (cg/c-st 'global 'u32 dst-addr (cg/c-pack-bf16x2 a-f32 b-f32))
+      (cg/c-stv 'global 'f32 2 dst-addr (list a-f32 b-f32))))
+
+  ;; Computes clamped sequence bounds s0 and len from cu_seqlens[b..b+1] into existing i32 vars.
+  (def c-seq-bounds ((cu-e any) (b-e any) (total-e any) (s0-var str) (len-var str)) -> (list any)
+    (let ((off0 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 b-e) (l-u32 2))))
+      (cg/c-seq
+        (list
+          (cg/c-let "__sb_a" 'i32 (cg/c-ld 'i32 'global-nc (u64+ cu-e off0)))
+          (cg/c-let "__sb_e" 'i32 (cg/c-ld 'i32 'global-nc (u64+ cu-e (u64+ off0 (l-u64 4)))))
+          (cg/c-set "__sb_a" 'i32 (c-clamp-i32 (v-i32 "__sb_a") (l-i32 0) total-e))
+          (cg/c-set "__sb_e" 'i32 (c-clamp-i32 (v-i32 "__sb_e") (v-i32 "__sb_a") total-e))
+          (cg/c-set s0-var 'i32 (v-i32 "__sb_a"))
+          (cg/c-set len-var 'i32 (i32- (v-i32 "__sb_e") (v-i32 "__sb_a")))))))
+
+  ;; 4-lane quad butterfly NaN-propagating max reduction on f32 variable vname.
+  (def c-quad-max ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)) (m (l-u32 4294967295)) (c (l-u32 31)))
+      (cg/c-seq
+        (list
+          (cg/c-set vname 'f32 (cg/c-binop 'f32 'max-nan v (cg/c-shfl 'f32 'bfly v (l-u32 1) c m)))
+          (cg/c-set vname 'f32 (cg/c-binop 'f32 'max-nan v (cg/c-shfl 'f32 'bfly v (l-u32 2) c m)))))))
+
+  ;; 4-lane quad butterfly sum reduction on f32 variable vname.
+  (def c-quad-sum ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)) (m (l-u32 4294967295)) (c (l-u32 31)))
+      (cg/c-seq
+        (list
+          (cg/c-set vname 'f32 (f32+ v (cg/c-shfl 'f32 'bfly v (l-u32 1) c m)))
+          (cg/c-set vname 'f32 (f32+ v (cg/c-shfl 'f32 'bfly v (l-u32 2) c m)))))))
+
+  ;; Warp butterfly sum reduction across all 32 lanes for a list of f32 variable names.
+  (def c-warp-sum-f32-vars ((vnames (list str))) -> (list any)
+    (if (null vnames)
+      (cg/c-seq nil)
+      (cg/c-seq (cons (cg/c-warp-sum-f32 (car vnames))
+                      (if (null (cdr vnames)) nil (list (c-warp-sum-f32-vars (cdr vnames))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compile-time unroll utilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps f over integer indices [lo, hi) with step stp, collecting results in order.
+  (def- map-range-go ((i i64) (hi i64) (stp i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i hi) (reverse acc) (map-range-go (fx+ i stp) hi stp f (cons (funcall f i) acc))))
+
+  ;; Applies f to each integer in [lo, hi) stepping by stp and returns the resulting list.
+  (def map-range ((lo i64) (hi i64) (stp i64) (f any)) -> (list any)
+    (map-range-go lo hi stp f nil))
+
+  ;; Flattens lists returned by f over [lo, hi) stepping by stp.
+  (def- flat-map-go ((i i64) (hi i64) (stp i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i hi) (reverse acc) (flat-map-go (fx+ i stp) hi stp f (append (reverse (funcall f i)) acc))))
+
+  ;; Applies list-returning f to each integer in [lo, hi) stepping by stp and concatenates results.
+  (def flat-map-range ((lo i64) (hi i64) (stp i64) (f any)) -> (list any)
+    (flat-map-go lo hi stp f nil))
+
+  ;; Computes linear index into a 4-element-per-Frag register array for Frag nb and element e.
+  (def ra-idx ((nb i64) (e i64)) -> i64 (fx+ (fx* nb 4) e))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared memory tiling, swizzling, and Tensor Core primitives
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns shared-memory row pitch in elements: D for bf16 (swizzled), D+4 for f32 (padded).
+  (def pitch-elems ((bf bool) (d i64)) -> i64 (if bf d (fx+ d 4)))
+
+  ;; Computes bf16 swizzled shared byte offset: row*(D*2) + ((col_elems*2) ^ ((row&7)<<4)).
+  (def swz-b-expr ((d i64) (row-u32 any) (col-u32 any)) -> any
+    (u32+ (u32* row-u32 (l-u32 (fx* d 2)))
+          (u32^ (u32<< col-u32 (l-u32 1))
+                (u32<< (u32& row-u32 (l-u32 7)) (l-u32 4)))))
+
+  ;; Stages `valid` (<= rows) rows of [*, D] global matrix src (row stride stride-e elems) into smem dst-base.
+  ;; Uses 16-byte cp.async.cg.shared.global with zero-fill when row >= valid.
+  (def c-stage-tile ((bf bool) (d i64) (rows i64) (nt i64)
+                     (dst-base-u32 any) (src-ptr-u64 any) (stride-i64 any) (valid-i32 any)) -> (list any)
+    (let* ((es (if bf 2 4))
+           (epc (if bf 8 4))
+           (cpr (fx/ d epc))
+           (rstep (fx/ nt cpr))
+           (iters (fx/ rows rstep))
+           (ld (pitch-elems bf d))
+           (sstep (fx* rstep (fx* ld es)))
+           (r0-e (cg/c-binop 'u32 'div (v-u32 "tid_u") (l-u32 cpr)))
+           (c-e (u32* (cg/c-binop 'u32 'rem (v-u32 "tid_u") (l-u32 cpr)) (l-u32 epc)))
+           (s0-off (if bf
+                     (swz-b-expr d (v-u32 "__st_r0") (v-u32 "__st_c"))
+                     (u32<< (u32+ (u32* (v-u32 "__st_r0") (l-u32 ld)) (v-u32 "__st_c")) (l-u32 2))))
+           (g0-off (cg/c-binop 'u64 'shl
+                               (cg/c-cast 'u64 'i64
+                                          (i64+ (i64* (cg/c-cast 'i64 'u32 (v-u32 "__st_r0")) stride-i64)
+                                                (cg/c-cast 'i64 'u32 (v-u32 "__st_c"))))
+                               (l-u32 (if bf 1 2))))
+           (gstep-e (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (i64* (l-i64 rstep) stride-i64)) (l-u32 (if bf 1 2)))))
+      (cg/c-seq
+        (list
+          (cg/c-let "__st_r0" 'u32 r0-e)
+          (cg/c-let "__st_c" 'u32 c-e)
+          (cg/c-let "__st_sa" 'u32 (u32+ dst-base-u32 s0-off))
+          (cg/c-let "__st_ga" 'u64 (u64+ src-ptr-u64 g0-off))
+          (cg/c-let "__st_gs" 'u64 gstep-e)
+          (cg/c-let "__st_row" 'i32 (cg/c-cast 'i32 'u32 (v-u32 "__st_r0")))
+          (cg/c-for "__st_k" 'i32 (l-i32 0) (l-i32 iters) (l-i32 1)
+            (list
+              (cg/c-let "__st_ok" 'bool (cg/c-cmp 'lt 'i32 (v-i32 "__st_row") valid-i32))
+              (cg/c-cp-async 'cg 16 (v-u32 "__st_sa")
+                             (cg/c-select 'u64 (v-b "__st_ok") (v-u64 "__st_ga") src-ptr-u64)
+                             (cg/c-select 'u32 (v-b "__st_ok") (l-u32 16) (l-u32 0)))
+              (cg/c-set "__st_sa" 'u32 (u32+ (v-u32 "__st_sa") (l-u32 sstep)))
+              (cg/c-set "__st_ga" 'u64 (u64+ (v-u64 "__st_ga") (v-u64 "__st_gs")))
+              (cg/c-set "__st_row" 'i32 (i32+ (v-i32 "__st_row") (l-i32 rstep)))))))))
+
+  ;; Loads 16x16 bf16 A fragment (4 u32 regs) from swizzled tile at (row-u32, col-u32) using ldmatrix.x4.
+  (def c-lda16 ((d i64) (tile-base-u32 any) (row-u32 any) (col-u32 any) (dst4 (list any))) -> (list any)
+    (let* ((lane (v-u32 "lane_u"))
+           (r (u32+ row-u32 (u32& lane (l-u32 15))))
+           (c (u32+ col-u32 (u32<< (u32>> lane (l-u32 4)) (l-u32 3)))))
+      (cg/c-ldmatrix 'x4 nil (u32+ tile-base-u32 (swz-b-expr d r c)) dst4)))
+
+  ;; Loads two bf16 B fragments (4 u32 regs) from swizzled tile at (row-u32, col-u32), transposed if tr-p.
+  (def c-ldb-pair ((d i64) (tr-p bool) (tile-base-u32 any) (row-u32 any) (col-u32 any) (dst4 (list any))) -> (list any)
+    (let* ((lane (v-u32 "lane_u"))
+           (i-e (if tr-p (u32& lane (l-u32 15)) (u32+ (u32& lane (l-u32 7)) (u32<< (u32>> lane (l-u32 4)) (l-u32 3)))))
+           (j-e (if tr-p (u32<< (u32>> lane (l-u32 4)) (l-u32 3)) (u32& lane (l-u32 8)))))
+      (cg/c-ldmatrix 'x4 tr-p (u32+ tile-base-u32 (swz-b-expr d (u32+ row-u32 i-e) (u32+ col-u32 j-e))) dst4)))
+
+  ;; Splits f32 x-e into Inf-safe (hi-dst, lo-dst) TF32 u32 registers (matching split_tf32 in C++).
+  (def c-split-tf32 ((x-e any) (hi-dst any) (lo-dst any)) -> (list any)
+    (let ((hi-set (if (pairp hi-dst)
+                    (lambda (e) (cg/c-ra-set (car hi-dst) 'u32 (cdr hi-dst) e))
+                    (lambda (e) (cg/c-set hi-dst 'u32 e))))
+          (lo-set (if (pairp lo-dst)
+                    (lambda (e) (cg/c-ra-set (car lo-dst) 'u32 (cdr lo-dst) e))
+                    (lambda (e) (cg/c-set lo-dst 'u32 e)))))
+      (cg/c-seq
+        (list
+          (cg/c-let "__tf_x" 'f32 x-e)
+          (cg/c-let "__tf_h0" 'u32 (cg/c-tf32-rna (v-f32 "__tf_x")))
+          (cg/c-let "__tf_hf" 'f32 (cg/c-bitcast 'f32 'u32 (v-u32 "__tf_h0")))
+          (cg/c-let "__tf_inf" 'bool (cg/c-cmp 'eq 'u32 (u32& (v-u32 "__tf_h0") (l-u32 2147483647)) (l-u32 2139095040)))
+          (cg/c-let "__tf_eq" 'bool (cg/c-cmp 'eq 'f32 (v-f32 "__tf_x") (v-f32 "__tf_hf")))
+          (cg/c-let "__tf_hi" 'u32
+                    (cg/c-select 'u32 (cg/c-binop 'bool 'bit-and (v-b "__tf_inf") (cg/c-unop 'bool 'not (v-b "__tf_eq")))
+                                 (u32- (v-u32 "__tf_h0") (l-u32 8192)) (v-u32 "__tf_h0")))
+          (funcall hi-set (v-u32 "__tf_hi"))
+          (cg/c-let "__tf_r" 'f32 (f32- (v-f32 "__tf_x") (cg/c-bitcast 'f32 'u32 (v-u32 "__tf_hi"))))
+          (funcall lo-set
+                   (cg/c-select 'u32 (cg/c-binop 'bool 'bit-and (v-b "__tf_inf") (v-b "__tf_eq"))
+                                (l-u32 0) (cg/c-tf32-rna (v-f32 "__tf_r"))))))))
+
+  ;; Returns 0u when bits is +-Inf in TF32, otherwise bits.
+  (def- zero-if-inf ((b-e any)) -> any
+    (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (u32& b-e (l-u32 2147483647)) (l-u32 2139095040)) (l-u32 0) b-e))
+
+  ;; Emits mma.sync.aligned.m16n8k16 bf16 accumulating into reg-array c-ra at frag index nb.
+  (def c-mma-bf16 ((c-ra str) (nb i64) (a-es (list any)) (b0 any) (b1 any)) -> (list any)
+    (let* ((i0 (ra-idx nb 0)) (i1 (ra-idx nb 1)) (i2 (ra-idx nb 2)) (i3 (ra-idx nb 3))
+           (cs (list (cg/c-ra-get 'f32 c-ra i0) (cg/c-ra-get 'f32 c-ra i1)
+                     (cg/c-ra-get 'f32 c-ra i2) (cg/c-ra-get 'f32 c-ra i3)))
+           (ds (list (cg/c-ra-slot c-ra i0) (cg/c-ra-slot c-ra i1)
+                     (cg/c-ra-slot c-ra i2) (cg/c-ra-slot c-ra i3))))
+      (cg/c-mma 'm16n8k16 'bf16 'bf16 'f32 'f32 a-es (list b0 b1) cs ds)))
+
+  ;; Emits Inf-safe 3xTF32 split mma.sync.aligned.m16n8k8 into reg-array c-ra at frag index nb.
+  (def c-mma3-tf32 ((c-ra str) (nb i64) (ah (list any)) (al (list any))
+                    (bh0 any) (bh1 any) (bl0 any) (bl1 any)) -> (list any)
+    (let* ((i0 (ra-idx nb 0)) (i1 (ra-idx nb 1)) (i2 (ra-idx nb 2)) (i3 (ra-idx nb 3))
+           (cs (list (cg/c-ra-get 'f32 c-ra i0) (cg/c-ra-get 'f32 c-ra i1)
+                     (cg/c-ra-get 'f32 c-ra i2) (cg/c-ra-get 'f32 c-ra i3)))
+           (ds (list (cg/c-ra-slot c-ra i0) (cg/c-ra-slot c-ra i1)
+                     (cg/c-ra-slot c-ra i2) (cg/c-ra-slot c-ra i3)))
+           (ahf (list (zero-if-inf (nth 0 ah)) (zero-if-inf (nth 1 ah))
+                      (zero-if-inf (nth 2 ah)) (zero-if-inf (nth 3 ah)))))
+      (cg/c-seq
+        (list
+          (cg/c-mma 'm16n8k8 'tf32 'tf32 'f32 'f32 al (list (zero-if-inf bh0) (zero-if-inf bh1)) cs ds)
+          (cg/c-mma 'm16n8k8 'tf32 'tf32 'f32 'f32 ahf (list bl0 bl1) cs ds)
+          (cg/c-mma 'm16n8k8 'tf32 'tf32 'f32 'f32 ah (list bh0 bh1) cs ds)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HSTU relative attention bias (RAB) helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes exact log time-bucket index into existing i32 var dst-var using shared thr[0..NB+1].
+  (def c-ts-bucket ((dt-i64 any) (thr-base-u32 any) (nb-i32 any) (tsc-f32 any) (dst-var str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__tb_a" 'u64
+                  (cg/c-select 'u64 (cg/c-cmp 'lt 'i64 dt-i64 (l-i64 0))
+                               (cg/c-binop 'u64 'sub (l-u64 0) (cg/c-cast 'u64 'i64 dt-i64))
+                               (cg/c-cast 'u64 'i64 dt-i64)))
+        (cg/c-if (cg/c-cmp 'le 'u64 (v-u64 "__tb_a") (l-u64 1))
+          (list (cg/c-set dst-var 'i32 (l-i32 0)))
+          (list
+            (cg/c-let "__tb_bk" 'i32
+                      (cg/c-cast 'i32 'f32
+                                 (f32* (cg/c-math 'lg2-ftz (cg/c-cast 'f32 'u64 (v-u64 "__tb_a"))) tsc-f32)))
+            (cg/c-set "__tb_bk" 'i32 (c-clamp-i32 (v-i32 "__tb_bk") (l-i32 0) nb-i32))
+            (cg/c-if (cg/c-cmp 'lt 'i32 (v-i32 "__tb_bk") nb-i32)
+              (list
+                (cg/c-let "__tb_th1" 'u64
+                          (cg/c-ld 'u64 'shared
+                                   (u32+ thr-base-u32
+                                         (u32<< (cg/c-cast 'u32 'i32 (i32+ (v-i32 "__tb_bk") (l-i32 1))) (l-u32 3)))))
+                (cg/c-if (cg/c-cmp 'ge 'u64 (v-u64 "__tb_a") (v-u64 "__tb_th1"))
+                  (list (cg/c-set "__tb_bk" 'i32 (i32+ (v-i32 "__tb_bk") (l-i32 1))))
+                  (list
+                    (cg/c-if (cg/c-cmp 'gt 'i32 (v-i32 "__tb_bk") (l-i32 0))
+                      (list
+                        (cg/c-let "__tb_th0" 'u64
+                                  (cg/c-ld 'u64 'shared
+                                           (u32+ thr-base-u32
+                                                 (u32<< (cg/c-cast 'u32 'i32 (v-i32 "__tb_bk")) (l-u32 3)))))
+                        (cg/c-if (cg/c-cmp 'lt 'u64 (v-u64 "__tb_a") (v-u64 "__tb_th0"))
+                          (list (cg/c-set "__tb_bk" 'i32 (i32- (v-i32 "__tb_bk") (l-i32 1))))
+                          nil))
+                      nil))))
+              (list
+                (cg/c-if (cg/c-cmp 'gt 'i32 (v-i32 "__tb_bk") (l-i32 0))
+                  (list
+                    (cg/c-let "__tb_th0" 'u64
+                              (cg/c-ld 'u64 'shared
+                                       (u32+ thr-base-u32
+                                             (u32<< (cg/c-cast 'u32 'i32 (v-i32 "__tb_bk")) (l-u32 3)))))
+                    (cg/c-if (cg/c-cmp 'lt 'u64 (v-u64 "__tb_a") (v-u64 "__tb_th0"))
+                      (list (cg/c-set "__tb_bk" 'i32 (i32- (v-i32 "__tb_bk") (l-i32 1))))
+                      nil))
+                  nil)))
+            (cg/c-set dst-var 'i32 (v-i32 "__tb_bk")))))))
+
+  ;; Computes SiLU(x) and its sigmoid sg = rcp(1 + ex2(-log2(e) * x)) into existing f32 vars.
+  (def c-silu-with-sig ((x-e any) (sg-var str) (y-var str)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-let "__sl_x" 'f32 x-e)
+        (cg/c-set sg-var 'f32
+                  (cg/c-math 'rcp-ftz
+                             (f32+ (l-f32 1.0)
+                                   (cg/c-math 'ex2-ftz (f32* (l-f32 -1.4426950408889634) (v-f32 "__sl_x"))))))
+        (cg/c-set y-var 'f32 (f32* (v-f32 "__sl_x") (v-f32 sg-var))))))
+
+  ;; Initializes RabSmem tsw[0..NB] and thr[0..NB+1] from JagAttnParams when ts_w != 0.
+  (def c-rab-setup ((rab-base-u32 any) (head-i32 any)) -> (list any)
+    (cg/c-if (cg/c-cmp 'ne 'u64 (p-u64 (OFF-TSW)) (l-u64 0))
+      (list
+        (cg/c-let "__rs_nb" 'i32 (p-i32 (OFF-NB)))
+        (cg/c-let "__rs_tw" 'u64
+                  (u64+ (p-u64 (OFF-TSW))
+                        (cg/c-binop 'u64 'shl
+                                    (cg/c-cast 'u64 'i64
+                                               (i64* (cg/c-cast 'i64 'i32 head-i32)
+                                                     (cg/c-cast 'i64 'i32 (i32+ (v-i32 "__rs_nb") (l-i32 1)))))
+                                    (l-u32 2))))
+        (cg/c-for "__rs_x" 'i32 (v-i32 "tid") (i32+ (v-i32 "__rs_nb") (l-i32 1)) (l-i32 128)
+          (list
+            (cg/c-st 'shared 'f32
+                     (u32+ (u32+ rab-base-u32 (l-u32 (RAB-OFF-TSW)))
+                           (u32<< (cg/c-cast 'u32 'i32 (v-i32 "__rs_x")) (l-u32 2)))
+                     (cg/c-ld 'f32 'global-nc
+                              (u64+ (v-u64 "__rs_tw")
+                                    (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (v-i32 "__rs_x")) (l-u32 2)))))))
+        (cg/c-for "__rs_x" 'i32 (v-i32 "tid") (i32+ (v-i32 "__rs_nb") (l-i32 2)) (l-i32 128)
+          (list
+            (cg/c-st 'shared 'u64
+                     (u32+ (u32+ rab-base-u32 (l-u32 (RAB-OFF-THR)))
+                           (u32<< (cg/c-cast 'u32 'i32 (v-i32 "__rs_x")) (l-u32 3)))
+                     (p-u64-dyn (u64+ (l-u64 (OFF-TSTHR))
+                                      (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (v-i32 "__rs_x")) (l-u32 3))))))))
+      nil))
+
+  ;; Stages pos[buf][0..nwin) and vts[buf][0..vrows) into RabSmem for one visited tile.
+  (def c-rab-stage ((rab-base-u32 any) (head-i32 any) (buf-i32 any) (base-i32 any)
+                    (nwin i64) (vts-g-u64 any) (vcount-i32 any) (vrows i64)) -> (list any)
+    (cg/c-seq
+      (list
+        (cg/c-if (cg/c-cmp 'ne 'u64 (p-u64 (OFF-POSW)) (l-u64 0))
+          (list
+            (cg/c-let "__rg_p" 'i32 (p-i32 (OFF-P)))
+            (cg/c-let "__rg_pm1" 'i32 (i32- (v-i32 "__rg_p") (l-i32 1)))
+            (cg/c-let "__rg_lo" 'i32 (i32- (l-i32 1) (v-i32 "__rg_p")))
+            (cg/c-let "__rg_pw" 'u64
+                      (u64+ (p-u64 (OFF-POSW))
+                            (cg/c-binop 'u64 'shl
+                                        (cg/c-cast 'u64 'i64
+                                                   (i64* (cg/c-cast 'i64 'i32 head-i32)
+                                                         (cg/c-cast 'i64 'i32 (i32- (i32<< (v-i32 "__rg_p") (l-i32 1)) (l-i32 1)))))
+                                        (l-u32 2))))
+            (cg/c-let "__rg_pbase" 'u32
+                      (u32+ rab-base-u32 (u32<< (cg/c-cast 'u32 'i32 buf-i32) (l-u32 9))))
+            (cg/c-for "__rg_x" 'i32 (v-i32 "tid") (l-i32 nwin) (l-i32 128)
+              (list
+                (cg/c-let "__rg_rel" 'i32 (c-clamp-i32 (i32+ base-i32 (v-i32 "__rg_x")) (v-i32 "__rg_lo") (v-i32 "__rg_pm1")))
+                (cg/c-let "__rg_idx" 'i32 (i32+ (v-i32 "__rg_rel") (v-i32 "__rg_pm1")))
+                (cg/c-st 'shared 'f32
+                         (u32+ (v-u32 "__rg_pbase") (u32<< (cg/c-cast 'u32 'i32 (v-i32 "__rg_x")) (l-u32 2)))
+                         (cg/c-ld 'f32 'global-nc
+                                  (u64+ (v-u64 "__rg_pw")
+                                        (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (v-i32 "__rg_idx")) (l-u32 2))))))))
+          nil)
+        (cg/c-if (cg/c-cmp 'ne 'u64 (p-u64 (OFF-TSW)) (l-u64 0))
+          (list
+            (cg/c-let "__rg_vbase" 'u32
+                      (u32+ (u32+ rab-base-u32 (l-u32 (RAB-OFF-VTS)))
+                            (u32<< (cg/c-cast 'u32 'i32 buf-i32) (l-u32 9))))
+            (cg/c-for "__rg_x" 'i32 (v-i32 "tid") (l-i32 vrows) (l-i32 128)
+              (list
+                (cg/c-let "__rg_ok" 'bool (cg/c-cmp 'lt 'i32 (v-i32 "__rg_x") vcount-i32))
+                (cg/c-let "__rg_ts" 'i64 (l-i64 0))
+                (cg/c-if (v-b "__rg_ok")
+                  (list (cg/c-set "__rg_ts" 'i64
+                                  (cg/c-ld 'i64 'global-nc
+                                           (u64+ vts-g-u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (v-i32 "__rg_x")) (l-u32 3))))))
+                  nil)
+                (cg/c-st 'shared 'i64
+                         (u32+ (v-u32 "__rg_vbase") (u32<< (cg/c-cast 'u32 'i32 (v-i32 "__rg_x")) (l-u32 3)))
+                         (v-i64 "__rg_ts")))))
+          nil)))))
