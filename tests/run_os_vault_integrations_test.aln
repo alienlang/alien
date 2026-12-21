@@ -701,8 +701,12 @@
          ;; Ed25519 + Post-Quantum ML-DSA-65 SSH keygen (caller-dom gated!) + real single-use bound Root 15 receipts!
          (k-agent-blk (res/err-p (vssh/vlt-ssh-key-create (car ir) (cdr ir) 13 "Bad" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
          (k-ed (res/ok-val (vssh/vlt-ssh-key-create (car ir) (cdr ir) 18 "Prod-SSH" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
-         (k-pq (res/ok-val (vssh/vlt-ssh-key-create (cdr (car k-ed)) (cdr k-ed) 19 "PQ-Git" "git.example.com" (abi/VLT-SSH-MLDSA65) 1001 rng)))
-         (info-ed (car (car k-ed))) (info-pq (car (car k-pq))) (be-ssh (cdr (car k-pq))) (sess (cdr k-pq))
+         (k-ed2 (res/ok-val (vssh/vlt-ssh-key-create-ed25519 (cdr (car k-ed)) (cdr k-ed) 18 "Slim-SSH" "slim.example.com" 1000 rng)))
+         (k-pq (res/ok-val (vssh/vlt-ssh-key-create (cdr (car k-ed2)) (cdr k-ed2) 19 "PQ-Git" "git.example.com" (abi/VLT-SSH-MLDSA65) 1001 rng)))
+         (info-ed (car (car k-ed))) (info-ed2 (car (car k-ed2))) (info-pq (car (car k-pq))) (be-ssh (cdr (car k-pq))) (sess (cdr k-pq))
+         ;; Verify BOTH real SSH enrollment APIs warmed the session Ed25519BoundPub cache!
+         (ssh-warm-ok (and (not (null (vs/vlt-store-cached-ed25519-pub (cdr k-ed) (vssh/vaultsshkeyinfo-entry-id info-ed))))
+                           (not (null (vs/vlt-store-cached-ed25519-pub (cdr k-ed2) (vssh/vaultsshkeyinfo-entry-id info-ed2))))))
          (chal "ssh-userauth-challenge-32-bytes!!")
          (td-ed (vssh/vlt-ssh-transcript-digest "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal))
          (td-pq (vssh/vlt-ssh-transcript-digest "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal))
@@ -733,7 +737,23 @@
                             (vssh/vaultsshkeyinfo-pubkey-wire info-ed))))
          (ss-ok (res/ok-p (vssh/vlt-ssh-build-sshsig-blob "git" "commit-payload")))
          (_ws (vs/vlt-store-lock-wipe! sess))
-         (t1 (chk t0 (and k-agent-blk replay-blk ua-ok ss-ok
+         ;; Verify BOTH SSH creation APIs fail closed with ERR_STATE on a retained pre-wipe session alias without touching RNG!
+         (never-rng (lambda ((_n i64) (_l str)) -> (res/Result str str) (res/Err "RNG_WAS_CALLED")))
+         (alias-ssh1 (vssh/vlt-ssh-key-create be-ssh sess 18 "Alias1" "alias1.example.com" (abi/VLT-SSH-ED25519) 2001 never-rng))
+         (alias-ssh2 (vssh/vlt-ssh-key-create-ed25519 be-ssh sess 18 "Alias2" "alias2.example.com" 2002 never-rng))
+         (ssh-alias-ok (and (match alias-ssh1 ((res/Err e) (equal e "ERR_STATE: vault session locked/wiped")) ((res/Ok _) nil))
+                            (match alias-ssh2 ((res/Err e) (equal e "ERR_STATE: vault session locked/wiped")) ((res/Ok _) nil))))
+         ;; Verify cold-unlocked Blind SSH signing succeeds without mutating empty cache.
+         (sess-cold (res/ok-val (vs/vlt-store-unlock be-ssh pol "SshPass#1" rng)))
+         (td-ed2 (vssh/vlt-ssh-transcript-digest "slim.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal))
+         (rcpt-cold (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-ed2) td-ed2 t t t t 5000)))
+         (sig-cold (res/ok-val (vssh/vlt-ssh-sign-blind-ed25519 be-ssh sess-cold 18 (vssh/vaultsshkeyinfo-entry-id info-ed2)
+                                 "slim.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-cold)))
+         (ssh-cold-ok (and (null (vs/vlt-store-cached-ed25519-pub sess-cold (vssh/vaultsshkeyinfo-entry-id info-ed2)))
+                           (vssh/vlt-ssh-verify-blind-sig-ed25519 (vssh/vaultsshkeyinfo-pubkey-raw info-ed2)
+                             "slim.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal (vssh/vaultsshblindsig-sig-raw sig-cold))))
+         (_wsc (vs/vlt-store-lock-wipe! sess-cold))
+         (t1 (chk t0 (and k-agent-blk ssh-warm-ok ssh-alias-ok ssh-cold-ok replay-blk ua-ok ss-ok
                           (equal (vssh/vaultsshblindsig-alg-name sig-ed) "ssh-ed25519")
                           (equal (vssh/vaultsshblindsig-alg-name sig-pq) "ssh-mldsa-65@alien")
                           (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-ED25519) (vssh/vaultsshkeyinfo-pubkey-raw info-ed)

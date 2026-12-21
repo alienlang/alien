@@ -404,6 +404,15 @@
     `(i64-vec-ecc ,st ,(ed-str-of name) ,(vm/ecc-range (ed-progs-of name) name 0)
                   ,(+ 4096 (vm/ecc-range (ed-progs-of name) name 1))))
 
+  ;; Run consecutive Ed25519 base programs from start through stop in one VM call and sanitize to 52-bit fixnums.
+  (defmacro ed-run-range-san (st start stop)
+    (let* ((s1 (ed-str-of start)) (s2 (ed-str-of stop))
+           (lo (vm/ecc-range (ed-progs-of start) start 0))
+           (hi (vm/ecc-range (ed-progs-of stop) stop 1)))
+      (if (or (not (equal s1 s2)) (> lo hi))
+        (error "ed-run-range-san: programs must share one table with lo <= hi")
+        `(i64-vec-ecc ,st ,s1 ,lo ,(+ 4096 hi)))))
+
   ;; Run variant i (public) of the equal-length program family name0, name1, ... (consecutive ranges).
   (defmacro ed-run-at (st name i)
     (let* ((n0 (sym (cat (str name) "0")))
@@ -442,10 +451,12 @@
     (let (((st i64-vec) (ed-run-san (ed-comb-mul (x25519-clamp-scalar k)) xb)))
       (fp5-to-bytes (at st 62) (at st 63) (at st 64) (at st 65) (at st 66))))
 
-  ;; Constant-time RFC 8032 encoding of [s]B for a 32-byte scalar s < 2^255.
+  ;; Constant-time RFC 8032 encoding of [s]B for a 32-byte scalar s < 2^255 (fused comb+enc single VM call).
   (def ed-base-encode5 ((s str)) -> str
-    (let (((st i64-vec) (ed-run-san (ed-comb-mul s) enc)))
-      (fp5-to-bytes-sign (at st 67) (at st 68) (at st 69) (at st 70) (at st 71) (fxand (at st 62) 1))))
+    (if (not (fx= (len s) 32))
+      (error "Ed25519 comb scalar must be 32 bytes")
+      (let (((st i64-vec) (ed-run-range-san (ed-comb-load s 0 0 (i64-vec-make 256 0)) comb enc)))
+        (fp5-to-bytes-sign (at st 67) (at st 68) (at st 69) (at st 70) (at st 71) (fxand (at st 62) 1)))))
 
   ;; Edwards curve constant d = -121665/121666 mod p.
   (def ed-d () -> Field (make-field 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575))

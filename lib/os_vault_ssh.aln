@@ -188,8 +188,7 @@
   ;; Enforces caller domain (dom=18 vaultd or dom=19 DOM-VAULT-UI) and never returns private key bytes!
   (def vlt-ssh-key-create ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
                            (caller-dom i64) (label str) (host str) (ssh-alg i64) (now-ms i64)
-                           (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair (pair VaultSshKeyInfo vs/VaultSlotBackend) vs/VaultUnlockedSession) str)
+                           (rng (fn (i64 str) (res/Result str str)))) -> (res/Result (pair (pair VaultSshKeyInfo vs/VaultSlotBackend) vs/VaultUnlockedSession) str)
     (let ((h (bytes-ascii-downcase host)))
       (cond
         ((not (or (fx= caller-dom 18) (fx= caller-dom 19)))
@@ -198,36 +197,54 @@
         ((not (valid-ssh-host-p h)) (res/Err "ERR_ARG: invalid SSH target host"))
         ((not (or (fx= ssh-alg (abi/VLT-SSH-ED25519)) (fx= ssh-alg (abi/VLT-SSH-MLDSA65))))
          (res/Err "ERR_ARG: unsupported SSH algorithm (use VLT-SSH-ED25519 or VLT-SSH-MLDSA65)"))
+        ((not (vs/vlt-store-session-slot-live-p sess))
+         (res/Err "ERR_STATE: vault session locked/wiped"))
         (t
          (match (rng 32 (cat "ssh-keygen:" h ":" label))
            ((res/Err e) (res/Err e))
            ((res/Ok seed)
-            (if (not (fx= (len seed) 32))
-              (res/Err "ERR_RNG: short SSH keygen seed")
-              (let ((pk-r (if (fx= ssh-alg (abi/VLT-SSH-ED25519))
-                            (match (cs/ed25519-sign-key seed)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok sk) (res/Ok (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk)))))
-                            (match (cs/mldsa65-sign-key seed)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok sk) (res/Ok (cs/mldsa65-verify-key-bytes (cs/mldsa65-verify-key-of sk))))))))
-                (match pk-r
+             (cond
+               ((not (fx= (len seed) 32))
+                (res/Err "ERR_RNG: short SSH keygen seed"))
+               ((fx= ssh-alg (abi/VLT-SSH-ED25519))
+                (match (vs/vlt-store-prepare-ed25519-pub sess seed)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pbp)
+                   (let ((pk-raw (car pbp)) (bp (cdr pbp)))
+                     (match (vlt-ssh-pubkey-wire ssh-alg pk-raw)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pk-wire)
+                        (let ((ent (abi/make-vaultplainentry
+                                     (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 now-ms
+                                     0 0 ssh-alg 0 0 0 0 0 0
+                                     label "" (cat "os://ssh/" h) "" "" "" "" seed)))
+                          (match (vs/vlt-store-create-entry be sess ent rng)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok created)
+                             (let* ((eid (car (car created))) (be1 (cdr (car created)))
+                                    (s2 (vs/vlt-store-cache-ed25519-pub (cdr created) eid bp))
+                                    (info (make-vaultsshkeyinfo eid (alg-name-of ssh-alg) h pk-raw pk-wire
+                                            (vlt-ssh-fingerprint pk-wire))))
+                               (res/Ok (cons (cons info be1) s2))))))))))))
+               (t
+                (match (cs/mldsa65-sign-key seed)
                   ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-                  ((res/Ok pk-raw)
-                   (match (vlt-ssh-pubkey-wire ssh-alg pk-raw)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok pk-wire)
-                      (let ((ent (abi/make-vaultplainentry
-                                   (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 now-ms
-                                   0 0 ssh-alg 0 0 0 0 0 0
-                                   label "" (cat "os://ssh/" h) "" "" "" "" seed)))
-                        (match (vs/vlt-store-create-entry be sess ent rng)
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok created)
-                           (let* ((eid (car (car created))) (be1 (cdr (car created))) (s1 (cdr created))
-                                  (info (make-vaultsshkeyinfo eid (alg-name-of ssh-alg) h pk-raw pk-wire
-                                          (vlt-ssh-fingerprint pk-wire))))
-                             (res/Ok (cons (cons info be1) s1))))))))))))))))))
+                  ((res/Ok sk)
+                   (let ((pk-raw (cs/mldsa65-verify-key-bytes (cs/mldsa65-verify-key-of sk))))
+                     (match (vlt-ssh-pubkey-wire ssh-alg pk-raw)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pk-wire)
+                        (let ((ent (abi/make-vaultplainentry
+                                     (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-SSH) 3 0 0 0 now-ms
+                                     0 0 ssh-alg 0 0 0 0 0 0
+                                     label "" (cat "os://ssh/" h) "" "" "" "" seed)))
+                          (match (vs/vlt-store-create-entry be sess ent rng)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok created)
+                             (let* ((eid (car (car created))) (be1 (cdr (car created))) (s1 (cdr created))
+                                    (info (make-vaultsshkeyinfo eid (alg-name-of ssh-alg) h pk-raw pk-wire
+                                            (vlt-ssh-fingerprint pk-wire))))
+                               (res/Ok (cons (cons info be1) s1)))))))))))))))))))
 
   ;; Verify an emitted Blind SSH signature against its public key (Ed25519 or ML-DSA-65).
   (def vlt-ssh-verify-blind-sig ((ssh-alg i64) (pk-raw str) (host str) (purpose str)
@@ -324,15 +341,17 @@
          (res/Err "ERR_PERM: SSH key creation restricted to dom=18 or dom=19"))
         ((or (fx< (len label) 1) (fx> (len label) 128) (not (valid-ssh-host-p h)))
          (res/Err "ERR_ARG: invalid SSH label or host"))
+        ((not (vs/vlt-store-session-slot-live-p sess))
+         (res/Err "ERR_STATE: vault session locked/wiped"))
         (t
          (match (rng 32 (cat "ssh-keygen:" h ":" label))
            ((res/Err e) (res/Err e))
            ((res/Ok seed)
             (if (not (fx= (len seed) 32)) (res/Err "ERR_RNG: short SSH keygen seed")
-              (match (cs/ed25519-sign-key seed)
-                ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-                ((res/Ok sk)
-                 (let ((pk-raw (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))))
+              (match (vs/vlt-store-prepare-ed25519-pub sess seed)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pbp)
+                 (let ((pk-raw (car pbp)) (bp (cdr pbp)))
                    (match (vlt-ssh-pubkey-wire (abi/VLT-SSH-ED25519) pk-raw)
                      ((res/Err e) (res/Err e))
                      ((res/Ok pk-wire)
@@ -343,16 +362,20 @@
                         (match (vs/vlt-store-create-entry be sess ent rng)
                           ((res/Err e) (res/Err e))
                           ((res/Ok created)
-                           (res/Ok (cons (cons (make-vaultsshkeyinfo (car (car created)) "ssh-ed25519" h pk-raw pk-wire
-                                                 (vlt-ssh-fingerprint pk-wire))
-                                               (cdr (car created))) (cdr created))))))))))))))))))
+                           (let* ((eid (car (car created))) (be1 (cdr (car created)))
+                                  (s2 (vs/vlt-store-cache-ed25519-pub (cdr created) eid bp)))
+                             (res/Ok (cons (cons (make-vaultsshkeyinfo eid "ssh-ed25519" h pk-raw pk-wire
+                                                   (vlt-ssh-fingerprint pk-wire))
+                                                 be1) s2))))))))))))))))))
 
+  ;; Verify a blind Ed25519 SSH signature over the canonical host/purpose/challenge transcript.
   (def vlt-ssh-verify-blind-sig-ed25519 ((pk-raw str) (host str) (purpose str)
                                          (challenge str) (sig-raw str)) -> bool
     (match (cs/ed25519-verify-key pk-raw)
       ((res/Err _e) nil)
       ((res/Ok vk) (cs/verify-ed25519 vk (build-ssh-transcript (bytes-ascii-downcase host) purpose challenge) sig-raw))))
 
+  ;; Execute slim Ed25519-only Blind SSH signing after burning a Root 15 linear one-shot receipt.
   (def vlt-ssh-sign-blind-ed25519 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
                                    (caller-dom i64) (eid i64) (host str) (purpose str) (challenge str)
                                    (now-ms i64) (rcpt VaultSshReceipt))
@@ -402,5 +425,4 @@
                             ((res/Err e) (res/Err e))
                             ((res/Ok sig-wire)
                              (res/Ok (make-vaultsshblindsig eid "ssh-ed25519" h purpose
-                                       pk-wire sig-raw sig-wire tdig))))))))))))))))))
-)
+                                       pk-wire sig-raw sig-wire tdig)))))))))))))))))))
