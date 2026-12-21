@@ -8,176 +8,176 @@
         "threads": 16,
         "workloads": {
           "cold_compile_time": {
-            "median_ms": 0.029184,
-            "min_ms": 0.028774
+            "median_ms": 0.060422,
+            "min_ms": 0.049334
           },
           "fused_rmsnorm_gelu_block": {
-            "median_ms": 0.009655,
-            "min_ms": 0.009294
+            "median_ms": 0.009904,
+            "min_ms": 0.009374
           },
           "fused_rmsnorm_swiglu_block": {
-            "bf16_median_ms": 3.237655,
-            "bf16_min_ms": 2.807595,
-            "fp32_median_ms": 5.544618,
-            "fp32_min_ms": 4.982762
+            "bf16_median_ms": 2.878392,
+            "bf16_min_ms": 2.81095,
+            "fp32_median_ms": 5.699165,
+            "fp32_min_ms": 5.57683
           },
           "gemm_128x2048x2048": {
             "bf16": {
-              "gflops": 3801.8384361268577,
-              "median_ms": 0.282427,
-              "min_ms": 0.271921,
+              "gflops": 2709.7653848968703,
+              "median_ms": 0.396249,
+              "min_ms": 0.387275,
               "packed": true
             },
             "fp32": {
-              "gflops": 2766.705551,
-              "median_ms": 0.388094,
-              "min_ms": 0.368747,
+              "gflops": 2736.672904246941,
+              "median_ms": 0.392353,
+              "min_ms": 0.381446,
               "packed": true
             },
             "q4_g32": {
-              "gflops": 6783.040998622851,
-              "median_ms": 0.158298,
-              "min_ms": 0.156416,
+              "gflops": 4736.754957363367,
+              "median_ms": 0.226683,
+              "min_ms": 0.222245,
               "packed": true
             },
             "q8_vnni": {
-              "gflops": 8238.196552015159,
-              "median_ms": 0.130337,
-              "min_ms": 0.122475,
+              "gflops": 6459.296790028394,
+              "median_ms": 0.166232,
+              "min_ms": 0.161965,
               "packed": true
             }
           },
           "gemm_f32_256": {
-            "batch_gflops": 2481.056768397508,
-            "batch_median_ms": 0.108194,
-            "batch_min_ms": 0.10611,
-            "gflops": 1754.1132312196141,
-            "median_ms": 0.019129,
-            "min_ms": 0.017867
+            "batch_gflops": 2279.938983166013,
+            "batch_median_ms": 0.117738,
+            "batch_min_ms": 0.112891,
+            "gflops": 1283.2013461317833,
+            "median_ms": 0.026149,
+            "min_ms": 0.025087
           },
           "xform_block_decode_s128": {
-            "bf16_median_ms": 0.525555,
-            "bf16_min_ms": 0.466064,
-            "fp32_median_ms": 0.782012,
-            "fp32_min_ms": 0.739839
+            "bf16_median_ms": 0.490291,
+            "bf16_min_ms": 0.435248,
+            "fp32_median_ms": 1.827512,
+            "fp32_min_ms": 1.722294
           },
           "xform_block_prefill_s128": {
-            "bf16_median_ms": 4.76865,
-            "bf16_min_ms": 4.609901,
-            "fp32_median_ms": 7.628852,
-            "fp32_min_ms": 6.969187
+            "bf16_median_ms": 4.632893,
+            "bf16_min_ms": 4.530988,
+            "fp32_median_ms": 7.812129,
+            "fp32_min_ms": 7.650565
           }
         }
       },
       "jax": {
         "framework": "jax",
-        "peak_rss_bytes": 1168547840,
+        "peak_rss_bytes": 1172549632,
         "threads": 16,
         "version": "0.12.1",
         "workloads": {
           "cold_compile_time": {
-            "median_ms": 72.950957,
-            "min_ms": 70.4972
+            "median_ms": 76.082039,
+            "min_ms": 72.174343
           },
           "fused_rmsnorm_gelu_block": {
-            "median_ms": 0.07279,
-            "min_ms": 0.060441
+            "median_ms": 0.075124,
+            "min_ms": 0.061323
           },
           "fused_rmsnorm_swiglu_block": {
-            "bf16_median_ms": 4.511763,
-            "bf16_min_ms": 4.15264,
-            "fp32_median_ms": 8.511721,
-            "fp32_min_ms": 8.064265
+            "bf16_median_ms": 5.267012,
+            "bf16_min_ms": 4.869972,
+            "fp32_median_ms": 8.830258,
+            "fp32_min_ms": 8.552128
           },
           "gemm_128x2048x2048": {
             "bf16": {
-              "gflops": 2435.6337323379767,
-              "median_ms": 0.440847,
-              "min_ms": 0.411242
+              "gflops": 2295.075353855756,
+              "median_ms": 0.467846,
+              "min_ms": 0.41712
             },
             "fp32": {
-              "gflops": 1541.5276335737585,
-              "median_ms": 0.696544,
-              "min_ms": 0.627488
+              "gflops": 1409.2172685060018,
+              "median_ms": 0.761942,
+              "min_ms": 0.685205
             }
           },
           "gemm_f32_256": {
-            "batch_gflops": 903.9174324592802,
-            "batch_median_ms": 0.296969,
-            "batch_min_ms": 0.265202,
-            "gflops": 236.29216078420328,
-            "median_ms": 0.142004,
-            "min_ms": 0.119271
+            "batch_gflops": 888.753181739925,
+            "batch_median_ms": 0.302036,
+            "batch_min_ms": 0.279983,
+            "gflops": 212.58644568199242,
+            "median_ms": 0.157839,
+            "min_ms": 0.129715
           },
           "xform_block_decode_s128": {
-            "bf16_median_ms": 22.161754,
-            "bf16_min_ms": 20.965604,
-            "fp32_median_ms": 3.340301,
-            "fp32_min_ms": 2.909781
+            "bf16_median_ms": 23.495907,
+            "bf16_min_ms": 20.795507,
+            "fp32_median_ms": 3.384957,
+            "fp32_min_ms": 2.948087
           },
           "xform_block_prefill_s128": {
-            "bf16_median_ms": 6.564546,
-            "bf16_min_ms": 6.193185,
-            "fp32_median_ms": 10.967085,
-            "fp32_min_ms": 10.687411
+            "bf16_median_ms": 7.121555,
+            "bf16_min_ms": 6.94642,
+            "fp32_median_ms": 11.907931,
+            "fp32_min_ms": 11.341995
           }
         }
       },
       "onnxruntime": {
         "framework": "onnxruntime",
-        "peak_rss_bytes": 2454159360,
+        "peak_rss_bytes": 2454396928,
         "threads": 16,
         "version": "1.32.0",
         "workloads": {
           "cold_compile_time": {
-            "median_ms": 1.475722,
-            "min_ms": 1.089247
+            "median_ms": 1.503211,
+            "min_ms": 1.322179
           },
           "fused_rmsnorm_gelu_block": {
-            "median_ms": 0.047351,
+            "median_ms": 0.057276,
             "min_ms": 0.046981
           },
           "fused_rmsnorm_swiglu_block": {
-            "fp32_median_ms": 6.661774,
-            "fp32_min_ms": 5.863317
+            "fp32_median_ms": 12.05313,
+            "fp32_min_ms": 11.996826
           },
           "gemm_128x2048x2048": {
             "fp32": {
-              "gflops": 1895.2052909062988,
-              "median_ms": 0.566557,
-              "min_ms": 0.556051
+              "gflops": 1296.6909812417655,
+              "median_ms": 0.828063,
+              "min_ms": 0.796074
             },
             "int8": {
-              "gflops": 3950.1652699192855,
-              "median_ms": 0.271822,
-              "min_ms": 0.257971
+              "gflops": 4197.649001548109,
+              "median_ms": 0.255796,
+              "min_ms": 0.243138
             },
             "q4": {
-              "gflops": 1705.7817091149407,
-              "median_ms": 0.629472,
-              "min_ms": 0.605636
+              "gflops": 1662.8417643988869,
+              "median_ms": 0.645727,
+              "min_ms": 0.624063
             },
             "qlinear_int8": {
-              "gflops": 857.8864425345535,
-              "median_ms": 1.251613,
-              "min_ms": 0.344621
+              "gflops": 2273.7543204308045,
+              "median_ms": 0.472233,
+              "min_ms": 0.289599
             }
           },
           "gemm_f32_256": {
-            "batch_gflops": 1185.7056357749577,
-            "batch_median_ms": 0.226393,
-            "batch_min_ms": 0.213003,
-            "gflops": 641.9566473435497,
-            "median_ms": 0.052269,
-            "min_ms": 0.051247
+            "batch_gflops": 2056.4093889808173,
+            "batch_median_ms": 0.130536,
+            "batch_min_ms": 0.122865,
+            "gflops": 514.4964886994388,
+            "median_ms": 0.065218,
+            "min_ms": 0.063226
           },
           "xform_block_decode_s128": {
-            "fp32_median_ms": 1.452637,
-            "fp32_min_ms": 1.417414
+            "fp32_median_ms": 2.708975,
+            "fp32_min_ms": 1.886021
           },
           "xform_block_prefill_s128": {
-            "fp32_median_ms": 9.083756,
-            "fp32_min_ms": 8.351008
+            "fp32_median_ms": 9.803849,
+            "fp32_min_ms": 9.657769
           }
         }
       }
@@ -190,176 +190,176 @@
         "threads": 8,
         "workloads": {
           "cold_compile_time": {
-            "median_ms": 0.029496,
-            "min_ms": 0.028884
+            "median_ms": 0.061654,
+            "min_ms": 0.050637
           },
           "fused_rmsnorm_gelu_block": {
-            "median_ms": 0.011898,
-            "min_ms": 0.011718
+            "median_ms": 0.01334,
+            "min_ms": 0.012929
           },
           "fused_rmsnorm_swiglu_block": {
-            "bf16_median_ms": 6.157743,
-            "bf16_min_ms": 5.116427,
-            "fp32_median_ms": 9.964073,
-            "fp32_min_ms": 9.627464
+            "bf16_median_ms": 5.358079,
+            "bf16_min_ms": 5.208455,
+            "fp32_median_ms": 10.340922,
+            "fp32_min_ms": 10.196715
           },
           "gemm_128x2048x2048": {
             "bf16": {
-              "gflops": 2199.938993357619,
-              "median_ms": 0.488078,
-              "min_ms": 0.476711,
+              "gflops": 2540.0180351524614,
+              "median_ms": 0.42273,
+              "min_ms": 0.414307,
               "packed": true
             },
             "fp32": {
-              "gflops": 1418.527764,
-              "median_ms": 0.756941,
-              "min_ms": 0.732891,
+              "gflops": 1412.9873761200354,
+              "median_ms": 0.759909,
+              "min_ms": 0.74733,
               "packed": true
             },
             "q4_g32": {
-              "gflops": 3913.9661728683077,
-              "median_ms": 0.274336,
-              "min_ms": 0.253453,
+              "gflops": 4012.1133078000935,
+              "median_ms": 0.267625,
+              "min_ms": 0.260895,
               "packed": true
             },
             "q8_vnni": {
-              "gflops": 4669.315672060428,
-              "median_ms": 0.229957,
-              "min_ms": 0.224559,
+              "gflops": 4296.892303752081,
+              "median_ms": 0.249888,
+              "min_ms": 0.240934,
               "packed": true
             }
           },
           "gemm_f32_256": {
-            "batch_gflops": 1237.6171915701923,
-            "batch_median_ms": 0.216897,
-            "batch_min_ms": 0.204159,
-            "gflops": 1059.2011111461852,
-            "median_ms": 0.031679,
-            "min_ms": 0.030816
+            "batch_gflops": 1229.8264817589143,
+            "batch_median_ms": 0.218271,
+            "batch_min_ms": 0.208796,
+            "gflops": 1030.5731748518076,
+            "median_ms": 0.032559,
+            "min_ms": 0.031158
           },
           "xform_block_decode_s128": {
-            "bf16_median_ms": 0.56225,
-            "bf16_min_ms": 0.508659,
-            "fp32_median_ms": 1.374429,
-            "fp32_min_ms": 1.284883
+            "bf16_median_ms": 0.806999,
+            "bf16_min_ms": 0.688822,
+            "fp32_median_ms": 1.939081,
+            "fp32_min_ms": 1.882437
           },
           "xform_block_prefill_s128": {
-            "bf16_median_ms": 7.305999,
-            "bf16_min_ms": 7.049401,
-            "fp32_median_ms": 13.007151,
-            "fp32_min_ms": 12.669642
+            "bf16_median_ms": 7.427729,
+            "bf16_min_ms": 7.352855,
+            "fp32_median_ms": 13.539456,
+            "fp32_min_ms": 13.30338
           }
         }
       },
       "jax": {
         "framework": "jax",
-        "peak_rss_bytes": 1116037120,
+        "peak_rss_bytes": 1117687808,
         "threads": 8,
         "version": "0.12.1",
         "workloads": {
           "cold_compile_time": {
-            "median_ms": 71.903447,
-            "min_ms": 70.402156
+            "median_ms": 76.453181,
+            "min_ms": 73.867842
           },
           "fused_rmsnorm_gelu_block": {
-            "median_ms": 0.071738,
-            "min_ms": 0.05954
+            "median_ms": 0.078829,
+            "min_ms": 0.070906
           },
           "fused_rmsnorm_swiglu_block": {
-            "bf16_median_ms": 6.853265,
-            "bf16_min_ms": 6.568783,
-            "fp32_median_ms": 13.016124,
-            "fp32_min_ms": 12.731404
+            "bf16_median_ms": 8.313336,
+            "bf16_min_ms": 7.019531,
+            "fp32_median_ms": 13.909246,
+            "fp32_min_ms": 13.626941
           },
           "gemm_128x2048x2048": {
             "bf16": {
-              "gflops": 1852.8891036348828,
-              "median_ms": 0.579496,
-              "min_ms": 0.537653
+              "gflops": 1600.750512094983,
+              "median_ms": 0.670774,
+              "min_ms": 0.62896
             },
             "fp32": {
-              "gflops": 1075.6144687901638,
-              "median_ms": 0.998259,
-              "min_ms": 0.960603
+              "gflops": 815.5352184777573,
+              "median_ms": 1.31661,
+              "min_ms": 1.220986
             }
           },
           "gemm_f32_256": {
-            "batch_gflops": 715.5855376978997,
-            "batch_median_ms": 0.375127,
-            "batch_min_ms": 0.293053,
-            "gflops": 238.98827652027748,
-            "median_ms": 0.140402,
-            "min_ms": 0.119752
+            "batch_gflops": 638.0139945238819,
+            "batch_median_ms": 0.420736,
+            "batch_min_ms": 0.366104,
+            "gflops": 222.18682417444163,
+            "median_ms": 0.151019,
+            "min_ms": 0.124588
           },
           "xform_block_decode_s128": {
-            "bf16_median_ms": 24.322631,
-            "bf16_min_ms": 21.697101,
-            "fp32_median_ms": 2.894036,
-            "fp32_min_ms": 2.713684
+            "bf16_median_ms": 26.90462,
+            "bf16_min_ms": 24.329338,
+            "fp32_median_ms": 3.239015,
+            "fp32_min_ms": 3.086275
           },
           "xform_block_prefill_s128": {
-            "bf16_median_ms": 9.125831,
-            "bf16_min_ms": 8.889123,
-            "fp32_median_ms": 16.470318,
-            "fp32_min_ms": 16.074147
+            "bf16_median_ms": 9.520943,
+            "bf16_min_ms": 9.347089,
+            "fp32_median_ms": 17.344008,
+            "fp32_min_ms": 17.03447
           }
         }
       },
       "onnxruntime": {
         "framework": "onnxruntime",
-        "peak_rss_bytes": 2459189248,
+        "peak_rss_bytes": 2456748032,
         "threads": 8,
         "version": "1.32.0",
         "workloads": {
           "cold_compile_time": {
-            "median_ms": 0.938198,
-            "min_ms": 0.892498
+            "median_ms": 1.131771,
+            "min_ms": 1.010027
           },
           "fused_rmsnorm_gelu_block": {
-            "median_ms": 0.070516,
-            "min_ms": 0.065049
+            "median_ms": 0.047091,
+            "min_ms": 0.04661
           },
           "fused_rmsnorm_swiglu_block": {
-            "fp32_median_ms": 10.712831,
-            "fp32_min_ms": 10.588733
+            "fp32_median_ms": 12.929966,
+            "fp32_min_ms": 11.454367
           },
           "gemm_128x2048x2048": {
             "fp32": {
-              "gflops": 1232.6459056328472,
-              "median_ms": 0.871087,
-              "min_ms": 0.847613
+              "gflops": 1063.7047063904993,
+              "median_ms": 1.009436,
+              "min_ms": 0.987944
             },
             "int8": {
-              "gflops": 2713.470094109798,
-              "median_ms": 0.395708,
-              "min_ms": 0.386685
+              "gflops": 2810.048007369644,
+              "median_ms": 0.382108,
+              "min_ms": 0.371322
             },
             "q4": {
-              "gflops": 1177.5679940339755,
-              "median_ms": 0.91183,
-              "min_ms": 0.866551
+              "gflops": 1126.1966870948152,
+              "median_ms": 0.953423,
+              "min_ms": 0.946801
             },
             "qlinear_int8": {
-              "gflops": 1579.0831821029503,
-              "median_ms": 0.679978,
-              "min_ms": 0.52132
+              "gflops": 633.4524581092267,
+              "median_ms": 1.695063,
+              "min_ms": 0.545505
             }
           },
           "gemm_f32_256": {
-            "batch_gflops": 643.1270822801641,
-            "batch_median_ms": 0.417391,
-            "batch_min_ms": 0.213784,
-            "gflops": 128.6675256150684,
-            "median_ms": 0.260784,
-            "min_ms": 0.241765
+            "batch_gflops": 632.7875891949997,
+            "batch_median_ms": 0.424211,
+            "batch_min_ms": 0.401107,
+            "gflops": 307.0360250720593,
+            "median_ms": 0.109285,
+            "min_ms": 0.073661
           },
           "xform_block_decode_s128": {
-            "fp32_median_ms": 1.985974,
-            "fp32_min_ms": 1.860955
+            "fp32_median_ms": 4.547125,
+            "fp32_min_ms": 2.710538
           },
           "xform_block_prefill_s128": {
-            "fp32_median_ms": 14.259974,
-            "fp32_min_ms": 14.125742
+            "fp32_median_ms": 16.798085,
+            "fp32_min_ms": 15.160738
           }
         }
       }
@@ -378,12 +378,15 @@
       "avx512_vnni",
       "avx512_bf16"
     ],
+    "llm_decode_protocol": "Alien-ML, JAX, and ONNX Runtime run greedy decode starting after the 128-token prompt KV cache; llama.cpp llama-bench runs pp128 and tg32 standalone (empty KV cache, dummy tokens)",
     "llm_gen_tokens": 32,
     "llm_prompt_len": 128,
     "llm_reps": 5,
     "llm_rounds": 5,
+    "llm_weights": "deterministic seeded synthetic Llama-3.2 weights (shared GGUF for Alien-ML and llama.cpp; identical weights for JAX and ONNX Runtime)",
     "logical_cpus": 192,
     "os": "Linux x86_64",
+    "parity_scope": "23 numerical cosine parity checks cover Alien-ML vs ONNX Runtime and JAX (llama-bench does not export logits or token outputs). Separate tests check shared-GGUF compatibility with llama-bench (tests/ml/m14_oss_cpu_frameworks_parity_test.aln Gate 2c) and Alien-ML's own dequantization/QGEMM reference math and greedy-vs-stepwise consistency (tests/ml/m14_qdecode_ggml_test.aln), rather than upstream llama.cpp greedy-output parity.",
     "threads_tested": [
       8,
       16
@@ -400,8 +403,8 @@
     },
     "llamacpp": {
       "build_flags": "Release GGML_NATIVE AVX512 AVX512_VNNI AVX512_BF16",
-      "commit": "4f96610ea",
-      "version": "1.1.1-dev (build 13026, commit 4f96610ea)"
+      "commit": "d106dbe",
+      "version": "1.2.0-dev (commit d106dbe)"
     },
     "onnxruntime": {
       "io_binding": true,
@@ -412,6 +415,32 @@
   },
   "gap_audit": {
     "losing_cells": [],
+    "methodology_notes": {
+      "host_environment": "Shared multi-tenant AMD EPYC-Genoa host; each LLM round runs Alien-ML and llama.cpp back to back on the same idle-pinned CPUs. Standard LLM cells use 5 rounds; cells re-measured under quieter host windows after an initial high-load sweep (1B Q8_0 16T, 3B BF16 8T/16T) replaced the contended 5-round batch, while 1B BF16 8T (25 pairs across 5 batches) and 1B BF16 16T (18 pairs across 4 batches; the 4th batch stopped at round 3 on timeout) pool all recorded paired rounds with zero exclusions.",
+      "inconclusive_cells": {
+        "llama3_2_1b_bf16_decode_16t": {
+          "alien_faster_pairs": "9/18",
+          "alien_median_tok_per_sec": 76.6449,
+          "llamacpp_median_tok_per_sec": 71.0989,
+          "paired_median_x": 1.021,
+          "paired_rounds": 18,
+          "ratio_of_medians_x": 1.078,
+          "status": "inconclusive (within 3% shared-host noise band on paired rounds)"
+        },
+        "llama3_2_1b_bf16_decode_8t": {
+          "alien_faster_pairs": "13/25",
+          "alien_median_tok_per_sec": 58.1565,
+          "llamacpp_median_tok_per_sec": 59.7329,
+          "paired_median_x": 1.007,
+          "paired_rounds": 25,
+          "ratio_of_medians_x": 0.974,
+          "status": "inconclusive (within 3% shared-host noise band on paired rounds)"
+        }
+      },
+      "llamacpp_decode_scope": "Alien-ML, JAX, and ONNX Runtime run greedy decode starting after the 128-token prompt KV cache; llama.cpp llama-bench runs pp128 and tg32 standalone (empty KV cache, dummy tokens)",
+      "parity_scope": "23 numerical cosine parity checks cover Alien-ML vs ONNX Runtime and JAX (llama-bench does not export logits or token outputs). Separate tests check shared-GGUF compatibility with llama-bench (tests/ml/m14_oss_cpu_frameworks_parity_test.aln Gate 2c) and Alien-ML's own dequantization/QGEMM reference math and greedy-vs-stepwise consistency (tests/ml/m14_qdecode_ggml_test.aln), rather than upstream llama.cpp greedy-output parity.",
+      "weights": "deterministic seeded synthetic Llama-3.2 weights (shared GGUF for Alien-ML and llama.cpp; identical weights for JAX and ONNX Runtime)"
+    },
     "resolved_root_causes": [
       {
         "affected_cells": "Llama-3.2-1B and Llama-3.2-3B BF16 prefill and decode vs upstream llama.cpp (8T and 16T)",
@@ -437,11 +466,11 @@
     "root_causes": [],
     "scorecard": [
       {
-        "alien_speedup_x": 8.232,
-        "alien_val": 0.0317,
+        "alien_speedup_x": 3.357,
+        "alien_val": 0.0326,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.2608,
+        "opponent_val": 0.1093,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -449,11 +478,11 @@
         "workload": "gemm_f32_256_single"
       },
       {
-        "alien_speedup_x": 4.432,
-        "alien_val": 0.0317,
+        "alien_speedup_x": 4.638,
+        "alien_val": 0.0326,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.1404,
+        "opponent_val": 0.151,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -461,11 +490,11 @@
         "workload": "gemm_f32_256_single"
       },
       {
-        "alien_speedup_x": 1.924,
-        "alien_val": 0.2169,
+        "alien_speedup_x": 1.944,
+        "alien_val": 0.2183,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.4174,
+        "opponent_val": 0.4242,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -473,11 +502,11 @@
         "workload": "gemm_f32_256_batch8"
       },
       {
-        "alien_speedup_x": 1.73,
-        "alien_val": 0.2169,
+        "alien_speedup_x": 1.928,
+        "alien_val": 0.2183,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.3751,
+        "opponent_val": 0.4207,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -485,11 +514,11 @@
         "workload": "gemm_f32_256_batch8"
       },
       {
-        "alien_speedup_x": 1.151,
-        "alien_val": 0.7569,
+        "alien_speedup_x": 1.328,
+        "alien_val": 0.7599,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.8711,
+        "opponent_val": 1.0094,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -497,11 +526,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.319,
-        "alien_val": 0.7569,
+        "alien_speedup_x": 1.733,
+        "alien_val": 0.7599,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.9983,
+        "opponent_val": 1.3166,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -509,11 +538,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.187,
-        "alien_val": 0.4881,
+        "alien_speedup_x": 1.587,
+        "alien_val": 0.4227,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.5795,
+        "opponent_val": 0.6708,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 8,
@@ -521,11 +550,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.721,
-        "alien_val": 0.23,
+        "alien_speedup_x": 1.529,
+        "alien_val": 0.2499,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.3957,
+        "opponent_val": 0.3821,
         "precision": "int8_dyn",
         "suite": "core_ml",
         "threads": 8,
@@ -533,11 +562,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 2.957,
-        "alien_val": 0.23,
+        "alien_speedup_x": 6.783,
+        "alien_val": 0.2499,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.68,
+        "opponent_val": 1.6951,
         "precision": "int8_static",
         "suite": "core_ml",
         "threads": 8,
@@ -545,11 +574,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 3.324,
-        "alien_val": 0.2743,
+        "alien_speedup_x": 3.563,
+        "alien_val": 0.2676,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.9118,
+        "opponent_val": 0.9534,
         "precision": "q4",
         "suite": "core_ml",
         "threads": 8,
@@ -557,11 +586,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 5.927,
-        "alien_val": 0.0119,
+        "alien_speedup_x": 3.53,
+        "alien_val": 0.0133,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.0705,
+        "opponent_val": 0.0471,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -569,11 +598,11 @@
         "workload": "fused_rmsnorm_gelu_13op"
       },
       {
-        "alien_speedup_x": 6.029,
-        "alien_val": 0.0119,
+        "alien_speedup_x": 5.909,
+        "alien_val": 0.0133,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.0717,
+        "opponent_val": 0.0788,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -581,11 +610,11 @@
         "workload": "fused_rmsnorm_gelu_13op"
       },
       {
-        "alien_speedup_x": 1.075,
-        "alien_val": 9.9641,
+        "alien_speedup_x": 1.25,
+        "alien_val": 10.3409,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 10.7128,
+        "opponent_val": 12.93,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -593,11 +622,11 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.306,
-        "alien_val": 9.9641,
+        "alien_speedup_x": 1.345,
+        "alien_val": 10.3409,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 13.0161,
+        "opponent_val": 13.9092,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -605,11 +634,11 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.113,
-        "alien_val": 6.1577,
+        "alien_speedup_x": 1.552,
+        "alien_val": 5.3581,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 6.8533,
+        "opponent_val": 8.3133,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 8,
@@ -617,11 +646,11 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.096,
-        "alien_val": 13.0072,
+        "alien_speedup_x": 1.241,
+        "alien_val": 13.5395,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 14.26,
+        "opponent_val": 16.7981,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -629,11 +658,11 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.266,
-        "alien_val": 13.0072,
+        "alien_speedup_x": 1.281,
+        "alien_val": 13.5395,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 16.4703,
+        "opponent_val": 17.344,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -641,11 +670,11 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.249,
-        "alien_val": 7.306,
+        "alien_speedup_x": 1.282,
+        "alien_val": 7.4277,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 9.1258,
+        "opponent_val": 9.5209,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 8,
@@ -653,11 +682,11 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.445,
-        "alien_val": 1.3744,
+        "alien_speedup_x": 2.345,
+        "alien_val": 1.9391,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 1.986,
+        "opponent_val": 4.5471,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -665,11 +694,11 @@
         "workload": "xform_block_decode_s128"
       },
       {
-        "alien_speedup_x": 2.106,
-        "alien_val": 1.3744,
+        "alien_speedup_x": 1.67,
+        "alien_val": 1.9391,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 2.894,
+        "opponent_val": 3.239,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -677,11 +706,11 @@
         "workload": "xform_block_decode_s128"
       },
       {
-        "alien_speedup_x": 43.259,
-        "alien_val": 0.5623,
+        "alien_speedup_x": 33.339,
+        "alien_val": 0.807,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 24.3226,
+        "opponent_val": 26.9046,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 8,
@@ -689,11 +718,11 @@
         "workload": "xform_block_decode_s128"
       },
       {
-        "alien_speedup_x": 31.808,
-        "alien_val": 0.0295,
+        "alien_speedup_x": 18.357,
+        "alien_val": 0.0617,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.9382,
+        "opponent_val": 1.1318,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -701,11 +730,11 @@
         "workload": "cold_compile_time"
       },
       {
-        "alien_speedup_x": 2437.736,
-        "alien_val": 0.0295,
+        "alien_speedup_x": 1240.036,
+        "alien_val": 0.0617,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 71.9034,
+        "opponent_val": 76.4532,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
@@ -713,11 +742,11 @@
         "workload": "cold_compile_time"
       },
       {
-        "alien_speedup_x": 2.732,
-        "alien_val": 0.0191,
+        "alien_speedup_x": 2.494,
+        "alien_val": 0.0261,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.0523,
+        "opponent_val": 0.0652,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -725,11 +754,11 @@
         "workload": "gemm_f32_256_single"
       },
       {
-        "alien_speedup_x": 7.423,
-        "alien_val": 0.0191,
+        "alien_speedup_x": 6.036,
+        "alien_val": 0.0261,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.142,
+        "opponent_val": 0.1578,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -737,11 +766,11 @@
         "workload": "gemm_f32_256_single"
       },
       {
-        "alien_speedup_x": 2.092,
-        "alien_val": 0.1082,
+        "alien_speedup_x": 1.109,
+        "alien_val": 0.1177,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.2264,
+        "opponent_val": 0.1305,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -749,11 +778,11 @@
         "workload": "gemm_f32_256_batch8"
       },
       {
-        "alien_speedup_x": 2.745,
-        "alien_val": 0.1082,
+        "alien_speedup_x": 2.565,
+        "alien_val": 0.1177,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.297,
+        "opponent_val": 0.302,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -761,11 +790,11 @@
         "workload": "gemm_f32_256_batch8"
       },
       {
-        "alien_speedup_x": 1.46,
-        "alien_val": 0.3881,
+        "alien_speedup_x": 2.111,
+        "alien_val": 0.3924,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.5666,
+        "opponent_val": 0.8281,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -773,11 +802,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.795,
-        "alien_val": 0.3881,
+        "alien_speedup_x": 1.942,
+        "alien_val": 0.3924,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.6965,
+        "opponent_val": 0.7619,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -785,11 +814,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.561,
-        "alien_val": 0.2824,
+        "alien_speedup_x": 1.181,
+        "alien_val": 0.3962,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.4408,
+        "opponent_val": 0.4678,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 16,
@@ -797,11 +826,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 2.086,
-        "alien_val": 0.1303,
+        "alien_speedup_x": 1.539,
+        "alien_val": 0.1662,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.2718,
+        "opponent_val": 0.2558,
         "precision": "int8_dyn",
         "suite": "core_ml",
         "threads": 16,
@@ -809,11 +838,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 9.603,
-        "alien_val": 0.1303,
+        "alien_speedup_x": 2.841,
+        "alien_val": 0.1662,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 1.2516,
+        "opponent_val": 0.4722,
         "precision": "int8_static",
         "suite": "core_ml",
         "threads": 16,
@@ -821,11 +850,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 3.977,
-        "alien_val": 0.1583,
+        "alien_speedup_x": 2.849,
+        "alien_val": 0.2267,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.6295,
+        "opponent_val": 0.6457,
         "precision": "q4",
         "suite": "core_ml",
         "threads": 16,
@@ -833,11 +862,11 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 4.904,
-        "alien_val": 0.0097,
+        "alien_speedup_x": 5.783,
+        "alien_val": 0.0099,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 0.0474,
+        "opponent_val": 0.0573,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -845,11 +874,11 @@
         "workload": "fused_rmsnorm_gelu_13op"
       },
       {
-        "alien_speedup_x": 7.539,
-        "alien_val": 0.0097,
+        "alien_speedup_x": 7.585,
+        "alien_val": 0.0099,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 0.0728,
+        "opponent_val": 0.0751,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -857,11 +886,11 @@
         "workload": "fused_rmsnorm_gelu_13op"
       },
       {
-        "alien_speedup_x": 1.201,
-        "alien_val": 5.5446,
+        "alien_speedup_x": 2.115,
+        "alien_val": 5.6992,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 6.6618,
+        "opponent_val": 12.0531,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -869,11 +898,11 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.535,
-        "alien_val": 5.5446,
+        "alien_speedup_x": 1.549,
+        "alien_val": 5.6992,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 8.5117,
+        "opponent_val": 8.8303,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -881,11 +910,11 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.394,
-        "alien_val": 3.2377,
+        "alien_speedup_x": 1.83,
+        "alien_val": 2.8784,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 4.5118,
+        "opponent_val": 5.267,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 16,
@@ -893,11 +922,11 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.191,
-        "alien_val": 7.6289,
+        "alien_speedup_x": 1.255,
+        "alien_val": 7.8121,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 9.0838,
+        "opponent_val": 9.8038,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -905,11 +934,11 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.438,
-        "alien_val": 7.6289,
+        "alien_speedup_x": 1.524,
+        "alien_val": 7.8121,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 10.9671,
+        "opponent_val": 11.9079,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -917,11 +946,11 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.377,
-        "alien_val": 4.7687,
+        "alien_speedup_x": 1.537,
+        "alien_val": 4.6329,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 6.5645,
+        "opponent_val": 7.1216,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 16,
@@ -929,11 +958,11 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.858,
-        "alien_val": 0.782,
+        "alien_speedup_x": 1.482,
+        "alien_val": 1.8275,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 1.4526,
+        "opponent_val": 2.709,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -941,11 +970,11 @@
         "workload": "xform_block_decode_s128"
       },
       {
-        "alien_speedup_x": 4.271,
-        "alien_val": 0.782,
+        "alien_speedup_x": 1.852,
+        "alien_val": 1.8275,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 3.3403,
+        "opponent_val": 3.385,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -953,11 +982,11 @@
         "workload": "xform_block_decode_s128"
       },
       {
-        "alien_speedup_x": 42.168,
-        "alien_val": 0.5256,
+        "alien_speedup_x": 47.922,
+        "alien_val": 0.4903,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 22.1618,
+        "opponent_val": 23.4959,
         "precision": "bf16",
         "suite": "core_ml",
         "threads": 16,
@@ -965,11 +994,11 @@
         "workload": "xform_block_decode_s128"
       },
       {
-        "alien_speedup_x": 50.566,
-        "alien_val": 0.0292,
+        "alien_speedup_x": 24.879,
+        "alien_val": 0.0604,
         "metric": "median_ms",
         "opponent": "onnxruntime",
-        "opponent_val": 1.4757,
+        "opponent_val": 1.5032,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -977,11 +1006,11 @@
         "workload": "cold_compile_time"
       },
       {
-        "alien_speedup_x": 2499.69,
-        "alien_val": 0.0292,
+        "alien_speedup_x": 1259.178,
+        "alien_val": 0.0604,
         "metric": "median_ms",
         "opponent": "jax",
-        "opponent_val": 72.951,
+        "opponent_val": 76.082,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 16,
@@ -989,491 +1018,563 @@
         "workload": "cold_compile_time"
       },
       {
-        "alien_speedup_x": 1.268,
-        "alien_val": 1061.6199,
+        "alien_speedup_x": 1.307,
+        "alien_val": 1013.0879,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 837.0032,
+        "opponent_val": 774.9079,
         "precision": "bf16",
         "suite": "llama3_2_1b",
         "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 0.974,
+        "alien_val": 58.1565,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 59.7329,
+        "precision": "bf16",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "TIE",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.318,
+        "alien_val": 1221.3053,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 368.1225,
+        "precision": "q8_0",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.164,
+        "alien_val": 104.7123,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 89.9528,
+        "precision": "q8_0",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.826,
+        "alien_val": 1194.0768,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 653.839,
+        "precision": "q4_0",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.212,
+        "alien_val": 167.8689,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 138.5176,
+        "precision": "q4_0",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.562,
+        "alien_val": 1013.0879,
+        "metric": "tok_per_sec",
+        "opponent": "jax",
+        "opponent_val": 284.376,
+        "precision": "bf16",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 2.059,
+        "alien_val": 1221.3053,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 593.0657,
+        "precision": "int8_q8",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.79,
+        "alien_val": 1194.0768,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 315.0276,
+        "precision": "q4",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.173,
+        "alien_val": 1013.0879,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 319.2452,
+        "precision": "bf16_vs_ort_fp32",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 8.278,
+        "alien_val": 58.1565,
+        "metric": "tok_per_sec",
+        "opponent": "jax",
+        "opponent_val": 7.0253,
+        "precision": "bf16",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.412,
+        "alien_val": 104.7123,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 30.6923,
+        "precision": "int8_q8",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 7.22,
+        "alien_val": 167.8689,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 23.2496,
+        "precision": "q4",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.924,
+        "alien_val": 58.1565,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 14.8214,
+        "precision": "bf16_vs_ort_fp32",
+        "suite": "llama3_2_1b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.184,
+        "alien_val": 1639.1562,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 1384.326,
+        "precision": "bf16",
+        "suite": "llama3_2_1b",
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
         "alien_speedup_x": 1.078,
-        "alien_val": 81.5291,
+        "alien_val": 76.6449,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 75.6365,
+        "opponent_val": 71.0989,
         "precision": "bf16",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.358,
-        "alien_val": 1388.8999,
+        "alien_speedup_x": 3.059,
+        "alien_val": 1981.3487,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 413.6635,
+        "opponent_val": 647.6874,
         "precision": "q8_0",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 1.1,
-        "alien_val": 115.5248,
+        "alien_speedup_x": 1.253,
+        "alien_val": 138.1613,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 105.0654,
+        "opponent_val": 110.2414,
         "precision": "q8_0",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 1.91,
-        "alien_val": 1459.2257,
+        "alien_speedup_x": 1.806,
+        "alien_val": 1893.348,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 764.1019,
+        "opponent_val": 1048.1867,
         "precision": "q4_0",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 1.296,
-        "alien_val": 182.9844,
+        "alien_speedup_x": 1.274,
+        "alien_val": 194.2853,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 141.1764,
+        "opponent_val": 152.4733,
         "precision": "q4_0",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.092,
-        "alien_val": 1061.6199,
+        "alien_speedup_x": 6.358,
+        "alien_val": 1639.1562,
         "metric": "tok_per_sec",
         "opponent": "jax",
-        "opponent_val": 343.3658,
+        "opponent_val": 257.8137,
         "precision": "bf16",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 1.565,
-        "alien_val": 1388.8999,
+        "alien_speedup_x": 2.435,
+        "alien_val": 1981.3487,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 887.5807,
+        "opponent_val": 813.6841,
         "precision": "int8_q8",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.245,
-        "alien_val": 1459.2257,
+        "alien_speedup_x": 5.223,
+        "alien_val": 1893.348,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 449.6266,
+        "opponent_val": 362.5153,
         "precision": "q4",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 2.413,
-        "alien_val": 1061.6199,
+        "alien_speedup_x": 3.839,
+        "alien_val": 1639.1562,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 439.9365,
+        "opponent_val": 426.9254,
         "precision": "bf16_vs_ort_fp32",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 10.693,
-        "alien_val": 81.5291,
+        "alien_speedup_x": 12.913,
+        "alien_val": 76.6449,
         "metric": "tok_per_sec",
         "opponent": "jax",
-        "opponent_val": 7.6244,
+        "opponent_val": 5.9356,
         "precision": "bf16",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 2.66,
-        "alien_val": 115.5248,
+        "alien_speedup_x": 3.711,
+        "alien_val": 138.1613,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 43.4226,
+        "opponent_val": 37.2304,
         "precision": "int8_q8",
         "suite": "llama3_2_1b",
-        "threads": 8,
+        "threads": 16,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.583,
-        "alien_val": 182.9844,
+        "alien_speedup_x": 4.679,
+        "alien_val": 194.2853,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 51.075,
+        "opponent_val": 41.5214,
         "precision": "q4",
         "suite": "llama3_2_1b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 4.292,
+        "alien_val": 76.6449,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 17.857,
+        "precision": "bf16_vs_ort_fp32",
+        "suite": "llama3_2_1b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.435,
+        "alien_val": 349.483,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 243.5068,
+        "precision": "bf16",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.095,
+        "alien_val": 22.5508,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 20.5961,
+        "precision": "bf16",
+        "suite": "llama3_2_3b",
         "threads": 8,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.107,
-        "alien_val": 81.5291,
+        "alien_speedup_x": 3.4,
+        "alien_val": 399.4672,
         "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 26.2406,
-        "precision": "bf16_vs_ort_fp32",
-        "suite": "llama3_2_1b",
+        "opponent": "llama.cpp",
+        "opponent_val": 117.4991,
+        "precision": "q8_0",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.139,
+        "alien_val": 35.1518,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 30.8594,
+        "precision": "q8_0",
+        "suite": "llama3_2_3b",
         "threads": 8,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.917,
+        "alien_val": 381.6809,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 199.0587,
+        "precision": "q4_0",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.15,
+        "alien_val": 57.2049,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 49.7399,
+        "precision": "q4_0",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 2.55,
+        "alien_val": 349.483,
+        "metric": "tok_per_sec",
+        "opponent": "jax",
+        "opponent_val": 137.0646,
+        "precision": "bf16",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.045,
+        "alien_val": 399.4672,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 382.0843,
+        "precision": "int8_q8",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.534,
+        "alien_val": 381.6809,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 107.9979,
+        "precision": "q4",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 6.231,
+        "alien_val": 22.5508,
+        "metric": "tok_per_sec",
+        "opponent": "jax",
+        "opponent_val": 3.619,
+        "precision": "bf16",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 2.178,
+        "alien_val": 35.1518,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 16.1388,
+        "precision": "int8_q8",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 5.512,
+        "alien_val": 57.2049,
+        "metric": "tok_per_sec",
+        "opponent": "onnxruntime",
+        "opponent_val": 10.3776,
+        "precision": "q4",
+        "suite": "llama3_2_3b",
+        "threads": 8,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.411,
+        "alien_val": 655.878,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 464.7981,
+        "precision": "bf16",
+        "suite": "llama3_2_3b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.171,
+        "alien_val": 34.0411,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 29.0726,
+        "precision": "bf16",
+        "suite": "llama3_2_3b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 3.221,
+        "alien_val": 772.2725,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 239.7248,
+        "precision": "q8_0",
+        "suite": "llama3_2_3b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.391,
+        "alien_val": 56.7457,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 40.7913,
+        "precision": "q8_0",
+        "suite": "llama3_2_3b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "decode_tok_per_sec"
+      },
+      {
+        "alien_speedup_x": 1.933,
+        "alien_val": 716.1944,
+        "metric": "tok_per_sec",
+        "opponent": "llama.cpp",
+        "opponent_val": 370.5813,
+        "precision": "q4_0",
+        "suite": "llama3_2_3b",
+        "threads": 16,
+        "verdict": "WIN",
+        "workload": "prefill_tok_per_sec"
       },
       {
         "alien_speedup_x": 1.186,
-        "alien_val": 1756.4748,
+        "alien_val": 81.7121,
         "metric": "tok_per_sec",
         "opponent": "llama.cpp",
-        "opponent_val": 1480.9798,
-        "precision": "bf16",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.038,
-        "alien_val": 94.5193,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 91.0571,
-        "precision": "bf16",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 2.958,
-        "alien_val": 2331.5801,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 788.1955,
-        "precision": "q8_0",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.157,
-        "alien_val": 157.4238,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 136.0397,
-        "precision": "q8_0",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.921,
-        "alien_val": 2512.8052,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 1307.781,
+        "opponent_val": 68.876,
         "precision": "q4_0",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.084,
-        "alien_val": 223.1696,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 205.9452,
-        "precision": "q4_0",
-        "suite": "llama3_2_1b",
+        "suite": "llama3_2_3b",
         "threads": 16,
         "verdict": "WIN",
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 4.354,
-        "alien_val": 1756.4748,
+        "alien_speedup_x": 3.702,
+        "alien_val": 655.878,
         "metric": "tok_per_sec",
         "opponent": "jax",
-        "opponent_val": 403.429,
-        "precision": "bf16",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 2.566,
-        "alien_val": 2331.5801,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 908.7316,
-        "precision": "int8_q8",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 4.11,
-        "alien_val": 2512.8052,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 611.44,
-        "precision": "q4",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 2.705,
-        "alien_val": 1756.4748,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 649.4198,
-        "precision": "bf16_vs_ort_fp32",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 13.923,
-        "alien_val": 94.5193,
-        "metric": "tok_per_sec",
-        "opponent": "jax",
-        "opponent_val": 6.7887,
-        "precision": "bf16",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.485,
-        "alien_val": 157.4238,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 45.1663,
-        "precision": "int8_q8",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.635,
-        "alien_val": 223.1696,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 61.3904,
-        "precision": "q4",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.56,
-        "alien_val": 94.5193,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 26.55,
-        "precision": "bf16_vs_ort_fp32",
-        "suite": "llama3_2_1b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.417,
-        "alien_val": 377.2629,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 266.2416,
-        "precision": "bf16",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.101,
-        "alien_val": 33.794,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 30.6921,
-        "precision": "bf16",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.545,
-        "alien_val": 513.3575,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 144.8228,
-        "precision": "q8_0",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.079,
-        "alien_val": 45.7901,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 42.4289,
-        "precision": "q8_0",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.958,
-        "alien_val": 515.9227,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 263.4297,
-        "precision": "q4_0",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.325,
-        "alien_val": 78.7673,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 59.4254,
-        "precision": "q4_0",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 2.294,
-        "alien_val": 377.2629,
-        "metric": "tok_per_sec",
-        "opponent": "jax",
-        "opponent_val": 164.4607,
-        "precision": "bf16",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.201,
-        "alien_val": 513.3575,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 427.5052,
-        "precision": "int8_q8",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.004,
-        "alien_val": 515.9227,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 171.7655,
-        "precision": "q4",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 8.397,
-        "alien_val": 33.794,
-        "metric": "tok_per_sec",
-        "opponent": "jax",
-        "opponent_val": 4.0244,
-        "precision": "bf16",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 2.663,
-        "alien_val": 45.7901,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 17.1935,
-        "precision": "int8_q8",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.627,
-        "alien_val": 78.7673,
-        "metric": "tok_per_sec",
-        "opponent": "onnxruntime",
-        "opponent_val": 21.716,
-        "precision": "q4",
-        "suite": "llama3_2_3b",
-        "threads": 8,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.285,
-        "alien_val": 635.3821,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 494.499,
+        "opponent_val": 177.1844,
         "precision": "bf16",
         "suite": "llama3_2_3b",
         "threads": 16,
@@ -1481,83 +1582,11 @@
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 1.195,
-        "alien_val": 34.4044,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 28.7897,
-        "precision": "bf16",
-        "suite": "llama3_2_3b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.334,
-        "alien_val": 860.602,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 258.1486,
-        "precision": "q8_0",
-        "suite": "llama3_2_3b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.235,
-        "alien_val": 56.2131,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 45.5232,
-        "precision": "q8_0",
-        "suite": "llama3_2_3b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.916,
-        "alien_val": 897.4772,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 468.3001,
-        "precision": "q4_0",
-        "suite": "llama3_2_3b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.109,
-        "alien_val": 91.9269,
-        "metric": "tok_per_sec",
-        "opponent": "llama.cpp",
-        "opponent_val": 82.8828,
-        "precision": "q4_0",
-        "suite": "llama3_2_3b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "decode_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 3.296,
-        "alien_val": 635.3821,
-        "metric": "tok_per_sec",
-        "opponent": "jax",
-        "opponent_val": 192.7567,
-        "precision": "bf16",
-        "suite": "llama3_2_3b",
-        "threads": 16,
-        "verdict": "WIN",
-        "workload": "prefill_tok_per_sec"
-      },
-      {
-        "alien_speedup_x": 1.69,
-        "alien_val": 860.602,
+        "alien_speedup_x": 1.935,
+        "alien_val": 772.2725,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 509.33,
+        "opponent_val": 399.2079,
         "precision": "int8_q8",
         "suite": "llama3_2_3b",
         "threads": 16,
@@ -1565,11 +1594,11 @@
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.036,
-        "alien_val": 897.4772,
+        "alien_speedup_x": 3.512,
+        "alien_val": 716.1944,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 295.582,
+        "opponent_val": 203.9523,
         "precision": "q4",
         "suite": "llama3_2_3b",
         "threads": 16,
@@ -1577,11 +1606,11 @@
         "workload": "prefill_tok_per_sec"
       },
       {
-        "alien_speedup_x": 12.305,
-        "alien_val": 34.4044,
+        "alien_speedup_x": 14.171,
+        "alien_val": 34.0411,
         "metric": "tok_per_sec",
         "opponent": "jax",
-        "opponent_val": 2.796,
+        "opponent_val": 2.4021,
         "precision": "bf16",
         "suite": "llama3_2_3b",
         "threads": 16,
@@ -1589,11 +1618,11 @@
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.112,
-        "alien_val": 56.2131,
+        "alien_speedup_x": 3.359,
+        "alien_val": 56.7457,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 18.0657,
+        "opponent_val": 16.8952,
         "precision": "int8_q8",
         "suite": "llama3_2_3b",
         "threads": 16,
@@ -1601,11 +1630,11 @@
         "workload": "decode_tok_per_sec"
       },
       {
-        "alien_speedup_x": 3.688,
-        "alien_val": 91.9269,
+        "alien_speedup_x": 3.862,
+        "alien_val": 81.7121,
         "metric": "tok_per_sec",
         "opponent": "onnxruntime",
-        "opponent_val": 24.9282,
+        "opponent_val": 21.1554,
         "precision": "q4",
         "suite": "llama3_2_3b",
         "threads": 16,
@@ -1615,28 +1644,41 @@
     ],
     "summary": {
       "losses": 0,
-      "ties": 0,
+      "ties": 1,
       "total_comparisons": 98,
-      "wins": 98
+      "wins": 97
     },
     "threshold_pct": 3.0
   },
-  "generated_utc": "2026-12-06T18:05:45Z",
+  "generated_utc": "2026-12-21T10:24:25Z",
   "llm_inference": {
     "llama3_2_1b": {
       "16t": {
         "alien_ml": {
           "bf16": {
             "active_handles": 0,
-            "decode_tok_per_sec": 94.51929184939138,
+            "decode_tok_per_sec": 76.64486304023245,
             "decode_tok_per_sec_rounds": [
-              100.80151708494343,
-              94.51929184939138,
-              91.85169427516745,
-              95.54603084913191,
-              90.27367936486817
+              70.81494233112072,
+              82.66010830346039,
+              24.12712462418472,
+              88.31233657677483,
+              94.43443038389901,
+              77.7041468600154,
+              91.79055697361109,
+              94.14745153371953,
+              90.8240883518215,
+              21.69880910209017,
+              45.44630814460221,
+              26.97306659599329,
+              62.0926633652465,
+              79.08136474476433,
+              65.56227549375177,
+              83.52801378154028,
+              20.58604783317496,
+              75.58557922044949
             ],
-            "decode_tpot_ms": 10.579850741935484,
+            "decode_tpot_ms": 13.04718881779565,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -1650,32 +1692,45 @@
               6582
             ],
             "gguf": "llama3_1b_bf16.gguf",
-            "load_ms": 2113.136434,
+            "load_ms": 2584.672449,
             "peak_bytes": 7450252356,
-            "prefill_tok_per_sec": 1756.4748362406262,
+            "prefill_tok_per_sec": 1639.1562193816703,
             "prefill_tok_per_sec_rounds": [
-              1717.877558518593,
-              1788.1777949976815,
-              1756.4748362406262,
-              1798.8870932029402,
-              1715.6231344273829
+              1691.9711527378313,
+              1757.8500570930473,
+              372.0118781648892,
+              1748.5249791614754,
+              1766.7996942608343,
+              1710.3498937605475,
+              1806.2571598516843,
+              1300.2218828643108,
+              1802.139804486979,
+              357.02164411083413,
+              410.31761202150847,
+              411.36675373040464,
+              1566.6579737548316,
+              1668.1340381668806,
+              1576.7466139612832,
+              1674.3439697952533,
+              359.38228003562534,
+              1610.1784005964603
             ],
-            "prefill_ttft_ms": 72.873233,
+            "prefill_ttft_ms": 78.0889572857703,
             "prompt_len": 128,
             "threads": 16,
             "wpack": "bf16"
           },
           "q4_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 223.16961161886076,
+            "decode_tok_per_sec": 194.285300932545,
             "decode_tok_per_sec_rounds": [
-              230.87039038313708,
-              219.14554910052522,
-              218.48590494215327,
-              226.97440236871074,
-              223.16961161886076
+              228.9986349169761,
+              219.23347744422028,
+              193.17427907405784,
+              194.285300932545,
+              188.9717811913789
             ],
-            "decode_tpot_ms": 4.4808968064516135,
+            "decode_tpot_ms": 5.1470697741935485,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -1689,32 +1744,32 @@
               41767
             ],
             "gguf": "llama3_1b_q4_0.gguf",
-            "load_ms": 234.783022,
+            "load_ms": 560.385534,
             "peak_bytes": 730879044,
-            "prefill_tok_per_sec": 2512.805245716526,
+            "prefill_tok_per_sec": 1893.3480028358804,
             "prefill_tok_per_sec_rounds": [
-              2553.367831327553,
-              2549.2653495249924,
-              2512.805245716526,
-              2503.4484023833297,
-              2508.8650157315637
+              2030.6124020826405,
+              1893.3480028358804,
+              1837.0181693295897,
+              1944.0947605248887,
+              1862.1659125234178
             ],
-            "prefill_ttft_ms": 50.939085,
+            "prefill_ttft_ms": 67.60511,
             "prompt_len": 128,
             "threads": 16,
             "wpack": "none"
           },
           "q8_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 157.42376396218023,
+            "decode_tok_per_sec": 138.1612618604981,
             "decode_tok_per_sec_rounds": [
-              167.65225007842474,
-              157.42376396218023,
-              160.89355338561248,
-              151.3668105611651,
-              155.88676968368412
+              157.88988460984496,
+              138.1612618604981,
+              139.04670315915993,
+              133.19050556379062,
+              134.5850396129574
             ],
-            "decode_tpot_ms": 6.352281096774194,
+            "decode_tpot_ms": 7.237918838709677,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -1728,17 +1783,17 @@
               6582
             ],
             "gguf": "llama3_1b_q8_0.gguf",
-            "load_ms": 414.344312,
+            "load_ms": 519.133706,
             "peak_bytes": 1348752452,
-            "prefill_tok_per_sec": 2331.5800883279044,
+            "prefill_tok_per_sec": 1981.3486978669234,
             "prefill_tok_per_sec_rounds": [
-              2418.751217642825,
-              2355.7798478825102,
-              2303.4642879174876,
-              2278.496010353486,
-              2331.5800883279044
+              2216.6743788462763,
+              1992.1695596522413,
+              1936.7567809335012,
+              1981.3486978669234,
+              1888.0797926121354
             ],
-            "prefill_ttft_ms": 54.898393,
+            "prefill_ttft_ms": 64.60246,
             "prompt_len": 128,
             "threads": 16,
             "wpack": "none"
@@ -1746,8 +1801,8 @@
         },
         "jax": {
           "bf16": {
-            "decode_tok_per_sec": 6.788661636112036,
-            "decode_tpot_ms": 147.3044399032258,
+            "decode_tok_per_sec": 5.935585942984792,
+            "decode_tpot_ms": 168.47536361290324,
             "dtype": "bf16",
             "framework": "jax",
             "gen": 32,
@@ -1762,9 +1817,9 @@
               6582
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 8898777088,
-            "prefill_tok_per_sec": 403.42897737177583,
-            "prefill_ttft_ms": 317.280134,
+            "peak_rss_bytes": 8901718016,
+            "prefill_tok_per_sec": 257.8136935527744,
+            "prefill_ttft_ms": 496.48255,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 16,
@@ -1773,130 +1828,156 @@
         },
         "llamacpp": {
           "bf16": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 91.05709283135167,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 71.09891833326708,
             "decode_tok_per_sec_rounds": [
-              92.57170074545328,
-              99.6477902144967,
-              83.02612434905151,
-              91.05709283135167,
-              87.30545364265663
+              65.52631319374794,
+              88.44128606608699,
+              69.42213203863024,
+              76.78615889557105,
+              66.70062909844751,
+              67.73640714149512,
+              75.17591987487344,
+              83.38586838477202,
+              73.00239552798276,
+              78.55360831716179,
+              59.81570482265616,
+              65.30403485224097,
+              69.40917018599718,
+              82.25888977926996,
+              76.31881463601397,
+              72.77570462790393,
+              57.04725602689597,
+              68.17354153620975
             ],
-            "decode_tpot_ms": 10.982120875,
+            "decode_tpot_ms": 14.06491158293897,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_1b_bf16.gguf",
             "pp_samples_tok_s": [
-              1498.0992865302148,
-              1506.6435269762228,
-              1496.8186406122306,
-              1477.2193275776099,
-              1499.83095850529
+              1430.3018224023056,
+              1440.6378802382199,
+              1432.7574469247318,
+              1436.9604227645336,
+              1444.8068815248762
             ],
-            "prefill_tok_per_sec": 1480.9798167095412,
+            "prefill_tok_per_sec": 1384.3259582087549,
             "prefill_tok_per_sec_rounds": [
-              1498.0992865302148,
-              1496.183458088149,
-              1476.1780214875932,
-              1472.8356294955863,
-              1480.9798167095412
+              1436.9604227645336,
+              1433.6590621656521,
+              1443.0154495434485,
+              1442.9297389713047,
+              1408.5790696727006,
+              1423.9970129882656,
+              1386.2466570336965,
+              1463.2567540959528,
+              1383.2582802245906,
+              174.8719481033394,
+              1384.7539049438062,
+              187.68860110862877,
+              1369.0750922285993,
+              1383.8980114737037,
+              68.30408546612729,
+              1356.3683821501793,
+              68.5601282217517,
+              1364.5364585965685
             ],
-            "prefill_ttft_ms": 86.429267,
+            "prefill_ttft_ms": 92.46377216362055,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              94.04203974821408,
-              92.52429354716523,
-              91.26573354222995,
-              92.57170074545328,
-              92.66467557499105
+              66.41099843502897,
+              65.15857020187408,
+              64.80992640984755,
+              66.25534780816264,
+              65.52631319374794
             ],
             "threads": 16
           },
           "q4_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 205.94519632282535,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 152.47328439347498,
             "decode_tok_per_sec_rounds": [
-              209.58168837632775,
-              198.9844678445204,
-              204.0002225132427,
-              211.0151100798568,
-              205.94519632282535
+              153.98980412333302,
+              171.24880849627846,
+              137.2899007064951,
+              147.85085635423917,
+              152.47328439347498
             ],
-            "decode_tpot_ms": 4.85566071875,
+            "decode_tpot_ms": 6.5585260000000005,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_1b_q4_0.gguf",
             "pp_samples_tok_s": [
-              1267.4567787583987,
-              1259.505440822427,
-              1369.8038470855433,
-              1302.5952602669795,
-              1357.3545211284002
+              376.3617776175993,
+              1064.5237802969289,
+              1133.3803928220293,
+              1097.5289709706417,
+              1101.2037757455635
             ],
-            "prefill_tok_per_sec": 1307.7809554357495,
+            "prefill_tok_per_sec": 1048.1866640946787,
             "prefill_tok_per_sec_rounds": [
-              1302.5952602669795,
-              1307.7809554357495,
-              1331.7858398057865,
-              1368.9556557082087,
-              1299.367910298461
+              1097.5289709706417,
+              334.9030255584122,
+              105.703619313066,
+              1048.1866640946787,
+              1062.3800781425366
             ],
-            "prefill_ttft_ms": 97.875718,
+            "prefill_ttft_ms": 122.11565399999999,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              209.58168837632775,
-              209.20215560593624,
-              208.22668764932294,
-              212.02126096199612,
-              216.01659498887267
+              9.613385964134023,
+              159.0492647294145,
+              153.98980412333302,
+              150.35092846396793,
+              162.5822921067979
             ],
             "threads": 16
           },
           "q8_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 136.03974139168255,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 110.24136796308677,
             "decode_tok_per_sec_rounds": [
-              153.1145233331246,
-              144.23131508215548,
-              126.49953337484627,
-              136.03974139168255,
-              135.85420605492263
+              118.6651719700493,
+              119.1910163049213,
+              110.24136796308677,
+              104.11498028948877,
+              107.84213733626092
             ],
-            "decode_tpot_ms": 7.35079315625,
+            "decode_tpot_ms": 9.071005000000001,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_1b_q8_0.gguf",
             "pp_samples_tok_s": [
-              806.6075526257076,
-              792.010549036006,
-              811.7026262238961,
-              817.0158408329057,
-              814.5408316559891
+              210.00132732323317,
+              659.3479083184358,
+              652.5892326681949,
+              667.4465083860377,
+              663.5955636790943
             ],
-            "prefill_tok_per_sec": 788.1955256689328,
+            "prefill_tok_per_sec": 647.6873624436014,
             "prefill_tok_per_sec_rounds": [
-              811.7026262238961,
-              796.3487558858028,
-              788.1955256689328,
-              770.2044576329121,
-              786.1500940729927
+              659.3479083184358,
+              647.6873624436014,
+              639.2938488004919,
+              668.0238406018293,
+              641.8291456731081
             ],
-            "prefill_ttft_ms": 162.396253,
+            "prefill_ttft_ms": 197.62621199999998,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              150.61555447497264,
-              153.39342421660433,
-              153.1145233331246,
-              152.62324614487153,
-              155.51225910671164
+              116.08346827976061,
+              120.06772795406899,
+              118.6651719700493,
+              120.08080492535137,
+              118.0569739045426
             ],
             "threads": 16
           }
         },
         "onnxruntime": {
           "fp32": {
-            "decode_tok_per_sec": 26.54996567020923,
-            "decode_tpot_ms": 37.664832129032256,
+            "decode_tok_per_sec": 17.85699098014296,
+            "decode_tpot_ms": 56.000476290322574,
             "dtype": "fp32",
             "framework": "onnxruntime",
             "gen": 32,
@@ -1911,17 +1992,17 @@
               6582
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 10051260416,
-            "prefill_tok_per_sec": 649.41979186877,
-            "prefill_ttft_ms": 197.099013,
+            "peak_rss_bytes": 10050760704,
+            "prefill_tok_per_sec": 426.9254275914146,
+            "prefill_ttft_ms": 299.818169,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 16,
             "version": "1.32.0"
           },
           "int8": {
-            "decode_tok_per_sec": 45.16633384639423,
-            "decode_tpot_ms": 22.140384548387097,
+            "decode_tok_per_sec": 37.23039556508646,
+            "decode_tpot_ms": 26.859773709677416,
             "dtype": "int8",
             "framework": "onnxruntime",
             "gen": 32,
@@ -1936,17 +2017,17 @@
               99103
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 4772929536,
-            "prefill_tok_per_sec": 908.7316373911433,
-            "prefill_ttft_ms": 140.855666,
+            "peak_rss_bytes": 2817478656,
+            "prefill_tok_per_sec": 813.6841484226761,
+            "prefill_ttft_ms": 157.309197,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 16,
             "version": "1.32.0"
           },
           "q4": {
-            "decode_tok_per_sec": 61.39038378929169,
-            "decode_tpot_ms": 16.289196096774194,
+            "decode_tok_per_sec": 41.52135542826989,
+            "decode_tpot_ms": 24.083992193548386,
             "dtype": "q4",
             "framework": "onnxruntime",
             "gen": 32,
@@ -1961,9 +2042,9 @@
               37936
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 4772929536,
-            "prefill_tok_per_sec": 611.439980898615,
-            "prefill_ttft_ms": 209.341888,
+            "peak_rss_bytes": 1720307712,
+            "prefill_tok_per_sec": 362.51534569232547,
+            "prefill_ttft_ms": 353.088501,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 16,
@@ -1975,15 +2056,35 @@
         "alien_ml": {
           "bf16": {
             "active_handles": 0,
-            "decode_tok_per_sec": 81.52910712338455,
+            "decode_tok_per_sec": 58.1565066145888,
             "decode_tok_per_sec_rounds": [
-              82.84282741041368,
-              81.52910712338455,
-              80.24055289468248,
-              89.75590909475201,
-              67.26638496792107
+              58.48589731821935,
+              72.79226234218638,
+              51.45052481269689,
+              75.03002853011994,
+              67.8192243396738,
+              56.44466257413488,
+              57.06156350550471,
+              56.2522327032854,
+              53.368369059336146,
+              15.113402562955184,
+              51.60542006399922,
+              14.510442062358683,
+              59.327383142561565,
+              58.1565066145888,
+              57.52187081727862,
+              53.08106571691239,
+              51.93562925884411,
+              67.91764126290988,
+              60.97919126406599,
+              56.569554066000926,
+              69.61160570618547,
+              60.065367667061764,
+              69.37324145266726,
+              69.4602038505963,
+              61.533075821645554
             ],
-            "decode_tpot_ms": 12.265558096774194,
+            "decode_tpot_ms": 17.194980548387097,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -1997,32 +2098,52 @@
               6582
             ],
             "gguf": "llama3_1b_bf16.gguf",
-            "load_ms": 2219.675306,
+            "load_ms": 2683.508908,
             "peak_bytes": 7450252356,
-            "prefill_tok_per_sec": 1061.6199290013474,
+            "prefill_tok_per_sec": 1013.0878684746011,
             "prefill_tok_per_sec_rounds": [
-              1061.6199290013474,
-              1064.482906595858,
-              1075.9137418098694,
-              1060.6803634752728,
-              973.2080314813941
+              1011.2599609402421,
+              1066.3490901351397,
+              977.1889291578946,
+              1075.1851254589003,
+              1045.3172892809189,
+              1028.0964544350825,
+              1000.64697299092,
+              1001.6795270188222,
+              998.4786383802973,
+              299.6238199532376,
+              1009.6297141218479,
+              307.6909223435155,
+              1013.0878684746011,
+              1038.279912168982,
+              1009.2808340242636,
+              923.4351626449237,
+              1019.6291922482404,
+              1049.3318703133036,
+              1033.1068951345976,
+              805.7167263525462,
+              1063.3849808618534,
+              1021.4938180351294,
+              1036.5931891891655,
+              1043.8059081404156,
+              993.9625549611789
             ],
-            "prefill_ttft_ms": 120.57045699999999,
+            "prefill_ttft_ms": 126.346395,
             "prompt_len": 128,
             "threads": 8,
             "wpack": "bf16"
           },
           "q4_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 182.98443229248107,
+            "decode_tok_per_sec": 167.86890222846185,
             "decode_tok_per_sec_rounds": [
-              187.37491289030967,
-              172.34605956836887,
-              193.69340036724518,
-              182.98443229248107,
-              180.6911354327856
+              167.86890222846185,
+              138.55927425405451,
+              174.0878814269694,
+              175.27681311607927,
+              148.16432054041167
             ],
-            "decode_tpot_ms": 5.4649457741935485,
+            "decode_tpot_ms": 5.957029483870968,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2036,32 +2157,32 @@
               41767
             ],
             "gguf": "llama3_1b_q4_0.gguf",
-            "load_ms": 253.525409,
+            "load_ms": 290.480318,
             "peak_bytes": 730879044,
-            "prefill_tok_per_sec": 1459.2257054281818,
+            "prefill_tok_per_sec": 1194.0768229660675,
             "prefill_tok_per_sec_rounds": [
-              1459.2257054281818,
-              1445.3377007825306,
-              1467.3472421879208,
-              1416.4315039950782,
-              1480.8492925213582
+              1118.5005647073417,
+              1141.435372994818,
+              1222.3580673732063,
+              1300.9482327085789,
+              1194.0768229660675
             ],
-            "prefill_ttft_ms": 87.717753,
+            "prefill_ttft_ms": 107.195783,
             "prompt_len": 128,
             "threads": 8,
             "wpack": "none"
           },
           "q8_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 115.52484592115904,
+            "decode_tok_per_sec": 104.71227037367561,
             "decode_tok_per_sec_rounds": [
-              99.31840565521821,
-              111.17495063679773,
-              129.67184060238745,
-              115.52484592115904,
-              128.19640575985292
+              114.06437641073488,
+              91.37751401943297,
+              115.56528895296191,
+              104.71227037367561,
+              74.09441808195591
             ],
-            "decode_tpot_ms": 8.656146580645162,
+            "decode_tpot_ms": 9.549979161290322,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2075,17 +2196,17 @@
               6582
             ],
             "gguf": "llama3_1b_q8_0.gguf",
-            "load_ms": 502.143936,
+            "load_ms": 312.781318,
             "peak_bytes": 1348752452,
-            "prefill_tok_per_sec": 1388.8998903745655,
+            "prefill_tok_per_sec": 1221.3052891106322,
             "prefill_tok_per_sec_rounds": [
-              1334.1537962257062,
-              1353.7697999277361,
-              1406.2924445565084,
-              1388.8998903745655,
-              1408.7435672558997
+              1221.3052891106322,
+              1255.7252240900525,
+              1256.926104725119,
+              1197.9048830767626,
+              1116.1225206057582
             ],
-            "prefill_ttft_ms": 92.15927,
+            "prefill_ttft_ms": 104.8059,
             "prompt_len": 128,
             "threads": 8,
             "wpack": "none"
@@ -2093,8 +2214,8 @@
         },
         "jax": {
           "bf16": {
-            "decode_tok_per_sec": 7.6244131221135705,
-            "decode_tpot_ms": 131.15763587096774,
+            "decode_tok_per_sec": 7.025287510837528,
+            "decode_tpot_ms": 142.34292880645162,
             "dtype": "bf16",
             "framework": "jax",
             "gen": 32,
@@ -2109,9 +2230,9 @@
               6582
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 8887533568,
-            "prefill_tok_per_sec": 343.3658172418699,
-            "prefill_ttft_ms": 372.780264,
+            "peak_rss_bytes": 8895967232,
+            "prefill_tok_per_sec": 284.37603684086224,
+            "prefill_ttft_ms": 450.108249,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 8,
@@ -2120,130 +2241,170 @@
         },
         "llamacpp": {
           "bf16": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 75.63650166610313,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 59.73288238989321,
             "decode_tok_per_sec_rounds": [
-              78.52824503058358,
-              75.63650166610313,
-              71.02947346470609,
-              88.35476567769447,
-              69.32462462378474
+              59.09336852501011,
+              52.591780636369684,
+              59.17984801305676,
+              56.806872489753125,
+              65.6935449013655,
+              61.26455208529669,
+              62.5699538194048,
+              51.51850619927498,
+              53.00513832639141,
+              43.31463389603108,
+              66.86393282026883,
+              64.66220577870412,
+              50.55433140348492,
+              54.44369062617798,
+              54.67190662721747,
+              50.03091621380779,
+              58.363830775546354,
+              62.30040071072609,
+              72.4160086431403,
+              64.99770924714062,
+              67.88018016299227,
+              61.422789432677426,
+              59.73288238989321,
+              64.09691928513115,
+              67.38993816332969
             ],
-            "decode_tpot_ms": 13.221129718750001,
+            "decode_tpot_ms": 16.7411978125,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_1b_bf16.gguf",
             "pp_samples_tok_s": [
-              838.9214073978856,
-              833.7612059053091,
-              839.7511423731801,
-              830.5287308112987,
-              833.9837211850643
+              788.3384444353073,
+              775.4050343341474,
+              758.9826875930369,
+              760.9734300776294,
+              770.0671667623225
             ],
-            "prefill_tok_per_sec": 837.0031890736976,
+            "prefill_tok_per_sec": 774.9079291327811,
             "prefill_tok_per_sec_rounds": [
-              833.9837211850643,
-              837.0031890736976,
-              843.8937126681283,
-              842.8328219565905,
-              836.4023582286078
+              770.0671667623225,
+              780.9277338504571,
+              776.0111573914196,
+              755.1336982796172,
+              801.0815201332939,
+              774.9079291327811,
+              789.1109105865208,
+              755.9876957096369,
+              761.2014208538146,
+              655.3896198357724,
+              770.3105093980349,
+              762.6075183509137,
+              761.0688319867717,
+              66.84206822600088,
+              752.9832726648435,
+              763.1567887557146,
+              771.2497843663933,
+              783.1430418107833,
+              797.3874745640404,
+              779.5953868271305,
+              782.5887885498652,
+              786.4339794480348,
+              801.4972318946832,
+              787.1995111097436,
+              813.3558417701104
             ],
-            "prefill_ttft_ms": 152.926538,
+            "prefill_ttft_ms": 165.180914,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              81.82189206906946,
-              81.11804453232098,
-              78.52824503058358,
-              77.89571275239282,
-              72.61507748153575
+              58.642131834718015,
+              59.09336852501011,
+              57.97372675995213,
+              59.36964468991228,
+              59.32648528578857
             ],
             "threads": 8
           },
           "q4_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 141.17642429067263,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 138.51762677923188,
             "decode_tok_per_sec_rounds": [
-              150.71687729099074,
-              136.01637130449524,
-              150.90781472628817,
-              141.17642429067263,
-              139.81757555249143
+              138.51762677923188,
+              105.21003132802937,
+              133.56707404332073,
+              142.66892369498407,
+              147.72468166993002
             ],
-            "decode_tpot_ms": 7.08333565625,
+            "decode_tpot_ms": 7.219297812499999,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_1b_q4_0.gguf",
             "pp_samples_tok_s": [
-              728.4990436543434,
-              734.0448120020915,
-              746.103871811614,
-              749.8266875198154,
-              726.355888679264
+              599.9454602705875,
+              590.7553925513739,
+              564.8626583223978,
+              587.4485908478254,
+              644.8017061211343
             ],
-            "prefill_tok_per_sec": 764.1019142179673,
+            "prefill_tok_per_sec": 653.8390193779599,
             "prefill_tok_per_sec_rounds": [
-              734.0448120020915,
-              765.8766346021245,
-              766.3686219180995,
-              750.8130851117901,
-              764.1019142179673
+              590.7553925513739,
+              655.3427400547592,
+              653.8390193779599,
+              678.4685565337635,
+              326.12626226915023
             ],
-            "prefill_ttft_ms": 167.516921,
+            "prefill_ttft_ms": 195.766842,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              150.89804282314807,
-              151.8637053237801,
-              146.09869259795494,
-              146.11461423942805,
-              150.71687729099074
+              131.21313141655278,
+              124.34882406736672,
+              147.52275955778984,
+              138.51762677923188,
+              143.69334769087328
             ],
             "threads": 8
           },
           "q8_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 105.06538440493814,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 89.9527576549867,
             "decode_tok_per_sec_rounds": [
-              92.22471657737869,
-              107.31661040056784,
-              104.81608934570623,
-              106.70755451171262,
-              105.06538440493814
+              99.08862064484534,
+              69.02778580854947,
+              90.44017402272185,
+              89.9527576549867,
+              77.6205106455463
             ],
-            "decode_tpot_ms": 9.51788265625,
+            "decode_tpot_ms": 11.1169465625,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_1b_q8_0.gguf",
             "pp_samples_tok_s": [
-              407.9456830011794,
-              400.054092313957,
-              405.4399409953118,
-              400.0878680477454,
-              423.2263023772721
+              375.95627452297794,
+              363.6921263183449,
+              371.23321583212334,
+              376.0910780468877,
+              382.20289650434665
             ],
-            "prefill_tok_per_sec": 413.6635353812869,
+            "prefill_tok_per_sec": 368.12246081421245,
             "prefill_tok_per_sec_rounds": [
-              405.4399409953118,
-              421.8654233150089,
-              408.5193193334082,
-              420.5939862886952,
-              413.6635353812869
+              375.95627452297794,
+              359.7547903479352,
+              382.95410141613706,
+              368.12246081421245,
+              357.35372276046473
             ],
-            "prefill_ttft_ms": 309.430223,
+            "prefill_ttft_ms": 347.710378,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              94.01450043224048,
-              91.14626176823566,
-              92.22471657737869,
-              91.67095598411886,
-              93.25477461750395
+              99.28363136831584,
+              96.9962715966897,
+              97.54892683026624,
+              99.08862064484534,
+              100.5742769211575
             ],
             "threads": 8
           }
         },
         "onnxruntime": {
           "fp32": {
-            "decode_tok_per_sec": 26.240569922154727,
-            "decode_tpot_ms": 38.108928387096775,
+            "decode_tok_per_sec": 14.821360969032629,
+            "decode_tpot_ms": 67.47018725806451,
             "dtype": "fp32",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2258,17 +2419,17 @@
               6582
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 19459911680,
-            "prefill_tok_per_sec": 439.9365248583522,
-            "prefill_ttft_ms": 290.951064,
+            "peak_rss_bytes": 19409027072,
+            "prefill_tok_per_sec": 319.24515042860173,
+            "prefill_ttft_ms": 400.945793,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 8,
             "version": "1.32.0"
           },
           "int8": {
-            "decode_tok_per_sec": 43.42257978491074,
-            "decode_tpot_ms": 23.029493064516128,
+            "decode_tok_per_sec": 30.692348371017076,
+            "decode_tpot_ms": 32.5814104516129,
             "dtype": "int8",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2283,17 +2444,17 @@
               99103
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 8257609728,
-            "prefill_tok_per_sec": 887.5807181853835,
-            "prefill_ttft_ms": 144.212236,
+            "peak_rss_bytes": 8251129856,
+            "prefill_tok_per_sec": 593.0657272505547,
+            "prefill_ttft_ms": 215.82768,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 8,
             "version": "1.32.0"
           },
           "q4": {
-            "decode_tok_per_sec": 51.075035839393834,
-            "decode_tpot_ms": 19.579036677419356,
+            "decode_tok_per_sec": 23.249625070733703,
+            "decode_tpot_ms": 43.01144629032258,
             "dtype": "q4",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2308,9 +2469,9 @@
               37936
             ],
             "model": "Llama-3.2-1B",
-            "peak_rss_bytes": 6855507968,
-            "prefill_tok_per_sec": 449.62663811893475,
-            "prefill_ttft_ms": 284.680642,
+            "peak_rss_bytes": 6850052096,
+            "prefill_tok_per_sec": 315.02764848770994,
+            "prefill_ttft_ms": 406.313543,
             "preset": "1b",
             "prompt_len": 128,
             "threads": 8,
@@ -2324,15 +2485,15 @@
         "alien_ml": {
           "bf16": {
             "active_handles": 0,
-            "decode_tok_per_sec": 34.40442930258405,
+            "decode_tok_per_sec": 34.04113345426772,
             "decode_tok_per_sec_rounds": [
-              34.40442930258405,
-              40.089717736302426,
-              35.61341788824185,
-              26.965023459309457,
-              33.230568158620734
+              28.968848682178614,
+              34.04113345426772,
+              35.18205650837051,
+              34.2527271731332,
+              27.375848827821656
             ],
-            "decode_tpot_ms": 29.066024935483874,
+            "decode_tpot_ms": 29.376225129032253,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2346,32 +2507,32 @@
               104001
             ],
             "gguf": "llama3_3b_bf16.gguf",
-            "load_ms": 5541.09671,
+            "load_ms": 8497.306018,
             "peak_bytes": 19349267524,
-            "prefill_tok_per_sec": 635.3820906190376,
+            "prefill_tok_per_sec": 655.8779895591294,
             "prefill_tok_per_sec_rounds": [
-              608.6811397599993,
-              654.0428827917035,
-              648.6110182533228,
-              627.4048845862246,
-              635.3820906190376
+              600.9907313425222,
+              670.6429752325314,
+              655.8779895591294,
+              663.6373729024905,
+              596.3054359366593
             ],
-            "prefill_ttft_ms": 201.453585,
+            "prefill_ttft_ms": 195.158249,
             "prompt_len": 128,
             "threads": 16,
             "wpack": "bf16"
           },
           "q4_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 91.92689334104803,
+            "decode_tok_per_sec": 81.71211252304047,
             "decode_tok_per_sec_rounds": [
-              80.66132377159776,
-              102.08472216579207,
-              86.99386174959623,
-              91.92689334104803,
-              109.85515289787244
+              85.50054365382779,
+              93.58653441923298,
+              81.71211252304047,
+              75.82465148207903,
+              80.49912344114973
             ],
-            "decode_tpot_ms": 10.878209451612904,
+            "decode_tpot_ms": 12.23808770967742,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2385,32 +2546,32 @@
               99243
             ],
             "gguf": "llama3_3b_q4_0.gguf",
-            "load_ms": 559.261604,
+            "load_ms": 1309.500055,
             "peak_bytes": 1880892484,
-            "prefill_tok_per_sec": 897.4771720370906,
+            "prefill_tok_per_sec": 716.1944484265664,
             "prefill_tok_per_sec_rounds": [
-              912.3828486166393,
-              897.4771720370906,
-              882.9760520200927,
-              895.5249025466014,
-              944.5893831577471
+              734.3921248194887,
+              708.1285915051235,
+              673.6694678018573,
+              716.1944484265664,
+              721.7079977560294
             ],
-            "prefill_ttft_ms": 142.622012,
+            "prefill_ttft_ms": 178.722413,
             "prompt_len": 128,
             "threads": 16,
             "wpack": "none"
           },
           "q8_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 56.213070573954276,
+            "decode_tok_per_sec": 56.7456830717027,
             "decode_tok_per_sec_rounds": [
-              61.99274498905393,
-              52.725082629388844,
-              56.213070573954276,
-              67.12767223542895,
-              54.898503505046314
+              56.82555882974037,
+              55.75583330657653,
+              62.66161175040408,
+              55.35674685870015,
+              56.7456830717027
             ],
-            "decode_tpot_ms": 17.789456967741934,
+            "decode_tpot_ms": 17.622485903225805,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2424,17 +2585,17 @@
               47875
             ],
             "gguf": "llama3_3b_q8_0.gguf",
-            "load_ms": 951.777099,
+            "load_ms": 1914.397464,
             "peak_bytes": 3487179844,
-            "prefill_tok_per_sec": 860.6019834226677,
+            "prefill_tok_per_sec": 772.2724645794218,
             "prefill_tok_per_sec_rounds": [
-              883.0807685540237,
-              851.0679097072001,
-              852.6988514872596,
-              860.6019834226677,
-              863.0129324106072
+              765.622501726673,
+              716.5332977081935,
+              795.5159698246125,
+              772.3227708701284,
+              772.2724645794218
             ],
-            "prefill_ttft_ms": 148.733099,
+            "prefill_ttft_ms": 165.744612,
             "prompt_len": 128,
             "threads": 16,
             "wpack": "none"
@@ -2442,8 +2603,8 @@
         },
         "jax": {
           "bf16": {
-            "decode_tok_per_sec": 2.796041674071423,
-            "decode_tpot_ms": 357.6484604193549,
+            "decode_tok_per_sec": 2.402136645064177,
+            "decode_tpot_ms": 416.29605129032257,
             "dtype": "bf16",
             "framework": "jax",
             "gen": 32,
@@ -2458,9 +2619,9 @@
               104001
             ],
             "model": "Llama-3.2-3B",
-            "peak_rss_bytes": 22216441856,
-            "prefill_tok_per_sec": 192.7567187364708,
-            "prefill_ttft_ms": 664.049486,
+            "peak_rss_bytes": 22266630144,
+            "prefill_tok_per_sec": 177.18442111182165,
+            "prefill_ttft_ms": 722.411142,
             "preset": "3b",
             "prompt_len": 128,
             "threads": 16,
@@ -2469,130 +2630,130 @@
         },
         "llamacpp": {
           "bf16": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 28.789710615005617,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 29.072623652825385,
             "decode_tok_per_sec_rounds": [
-              25.49329053120324,
-              38.01287604923645,
-              28.59076164445255,
-              28.789710615005617,
-              32.69785000539382
+              23.40525167168664,
+              29.843216034628664,
+              29.072623652825385,
+              24.21560963744698,
+              31.52063400886931
             ],
-            "decode_tpot_ms": 34.734631875,
+            "decode_tpot_ms": 34.39662040625,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_3b_bf16.gguf",
             "pp_samples_tok_s": [
-              475.157484173423,
-              463.9720232409531,
-              469.26291605299235,
-              474.1973003895823,
-              483.48563225180055
+              456.67788240192743,
+              464.9443544062751,
+              455.74618552103414,
+              468.092830692765,
+              477.4791618954499
             ],
-            "prefill_tok_per_sec": 494.49904963077574,
+            "prefill_tok_per_sec": 464.7981254284903,
             "prefill_tok_per_sec_rounds": [
-              474.1973003895823,
-              500.7119870187601,
-              484.4765646687305,
-              494.49904963077574,
-              498.9470288170248
+              464.9443544062751,
+              480.6760871393795,
+              464.7981254284903,
+              39.288117747279564,
+              133.9602888350022
             ],
-            "prefill_ttft_ms": 258.84781799999996,
+            "prefill_ttft_ms": 275.388374,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              25.989791123955328,
-              25.49329053120324,
-              24.225837894039735,
-              25.090957425787327,
-              27.01377195777204
+              23.40525167168664,
+              22.275723653091653,
+              22.034194934598727,
+              24.53047785733457,
+              24.159543664996235
             ],
             "threads": 16
           },
           "q4_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 82.88284413888671,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 68.87600619154831,
             "decode_tok_per_sec_rounds": [
-              75.1597175706382,
-              83.8862698998319,
-              86.87991042029637,
-              82.88284413888671,
-              0.470581366771532
+              68.87600619154831,
+              74.61841054260391,
+              70.2111498965792,
+              67.32437220412139,
+              68.55980983839784
             ],
-            "decode_tpot_ms": 12.06522303125,
+            "decode_tpot_ms": 14.51884415625,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_3b_q4_0.gguf",
             "pp_samples_tok_s": [
-              463.69602465066026,
-              438.1715651041234,
-              442.42573722411606,
-              428.7970504766086,
-              440.97019036690006
+              367.96868476102077,
+              375.2208896796265,
+              374.52159438114614,
+              366.805948425582,
+              381.70337780412274
             ],
-            "prefill_tok_per_sec": 468.30011576342275,
+            "prefill_tok_per_sec": 370.581331513779,
             "prefill_tok_per_sec_rounds": [
-              440.97019036690006,
-              476.90893737557474,
-              480.05023905770577,
-              468.30011576342275,
-              60.29300717995649
+              374.52159438114614,
+              370.581331513779,
+              362.07145992819096,
+              60.80818456425309,
+              400.8038572261009
             ],
-            "prefill_ttft_ms": 273.328995,
+            "prefill_ttft_ms": 345.40326,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              74.86286088914176,
-              75.1597175706382,
-              69.07381262369731,
-              77.20241493207034,
-              78.6551195674694
+              67.55076360195896,
+              68.96828459379864,
+              68.7179240433685,
+              68.87600619154831,
+              69.30807644220799
             ],
             "threads": 16
           },
           "q8_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 45.52324507513246,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 40.79130741114243,
             "decode_tok_per_sec_rounds": [
-              57.78347247542343,
-              41.48211543575157,
-              41.56042172362568,
-              56.95402535985124,
-              45.52324507513246
+              38.53778700166328,
+              45.004194869131375,
+              50.975398804200616,
+              40.79130741114243,
+              37.229301040302545
             ],
-            "decode_tpot_ms": 21.9667995625,
+            "decode_tpot_ms": 24.5150269375,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_3b_q8_0.gguf",
             "pp_samples_tok_s": [
-              271.8848038699811,
-              272.92850632659366,
-              264.15426463769995,
-              267.4993682365018,
-              282.8490169647603
+              238.04085532393808,
+              234.34424203216852,
+              226.13495726122625,
+              240.82886567408585,
+              227.00466587873112
             ],
-            "prefill_tok_per_sec": 258.1485533719099,
+            "prefill_tok_per_sec": 239.72476046575517,
             "prefill_tok_per_sec_rounds": [
-              271.8848038699811,
-              124.43967754063021,
-              257.08181880341573,
-              258.1485533719099,
-              277.7330626341498
+              234.34424203216852,
+              239.72476046575517,
+              245.1895312873977,
+              245.75744742552686,
+              236.30875620606795
             ],
-            "prefill_ttft_ms": 495.838533,
+            "prefill_ttft_ms": 533.945679,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              61.84678429026972,
-              57.153607940630806,
-              59.35482041020335,
-              57.78347247542343,
-              55.68033993404333
+              44.07687428912094,
+              40.992349719467896,
+              38.4438707767286,
+              38.53778700166328,
+              36.08484273636901
             ],
             "threads": 16
           }
         },
         "onnxruntime": {
           "int8": {
-            "decode_tok_per_sec": 18.065679470059635,
-            "decode_tpot_ms": 55.35357812903226,
+            "decode_tok_per_sec": 16.895168921277907,
+            "decode_tpot_ms": 59.18851741935484,
             "dtype": "int8",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2607,17 +2768,17 @@
               79733
             ],
             "model": "Llama-3.2-3B",
-            "peak_rss_bytes": 7143563264,
-            "prefill_tok_per_sec": 509.3300024848938,
-            "prefill_ttft_ms": 251.310544,
+            "peak_rss_bytes": 7129677824,
+            "prefill_tok_per_sec": 399.20787925074444,
+            "prefill_ttft_ms": 320.634954,
             "preset": "3b",
             "prompt_len": 128,
             "threads": 16,
             "version": "1.32.0"
           },
           "q4": {
-            "decode_tok_per_sec": 24.928151679163353,
-            "decode_tpot_ms": 40.11528864516129,
+            "decode_tok_per_sec": 21.15541830720879,
+            "decode_tpot_ms": 47.26921422580645,
             "dtype": "q4",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2632,9 +2793,9 @@
               15445
             ],
             "model": "Llama-3.2-3B",
-            "peak_rss_bytes": 7143563264,
-            "prefill_tok_per_sec": 295.58195749534684,
-            "prefill_ttft_ms": 433.044023,
+            "peak_rss_bytes": 7129677824,
+            "prefill_tok_per_sec": 203.95226734277352,
+            "prefill_ttft_ms": 627.597828,
             "preset": "3b",
             "prompt_len": 128,
             "threads": 16,
@@ -2646,15 +2807,15 @@
         "alien_ml": {
           "bf16": {
             "active_handles": 0,
-            "decode_tok_per_sec": 33.79397729361735,
+            "decode_tok_per_sec": 22.55081660482417,
             "decode_tok_per_sec_rounds": [
-              34.45430710470085,
-              33.79397729361735,
-              36.14192214183783,
-              28.717899945500744,
-              25.21474909711718
+              26.695907308234293,
+              22.55081660482417,
+              21.027334346266606,
+              24.766903214507078,
+              19.785348044242532
             ],
-            "decode_tpot_ms": 29.591071548387095,
+            "decode_tpot_ms": 44.34429216129032,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2668,32 +2829,32 @@
               104001
             ],
             "gguf": "llama3_3b_bf16.gguf",
-            "load_ms": 5665.853233,
+            "load_ms": 8324.303959,
             "peak_bytes": 19349267524,
-            "prefill_tok_per_sec": 377.2628857889165,
+            "prefill_tok_per_sec": 349.48302300619713,
             "prefill_tok_per_sec_rounds": [
-              390.87564089328987,
-              388.7635253070401,
-              377.2628857889165,
-              362.49635174325994,
-              362.13127609573144
+              336.60007298068115,
+              334.85291329411797,
+              349.7779113844384,
+              363.4950157080679,
+              349.48302300619713
             ],
-            "prefill_ttft_ms": 339.285959,
+            "prefill_ttft_ms": 366.255273,
             "prompt_len": 128,
             "threads": 8,
             "wpack": "bf16"
           },
           "q4_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 78.76732790695048,
+            "decode_tok_per_sec": 57.20492654437173,
             "decode_tok_per_sec_rounds": [
-              78.76732790695048,
-              69.6074643775493,
-              62.88575899569219,
-              81.16633552503647,
-              80.88847335523381
+              58.71741300776132,
+              59.1677601425427,
+              54.98445205536076,
+              50.60592903015044,
+              57.20492654437173
             ],
-            "decode_tpot_ms": 12.695619193548387,
+            "decode_tpot_ms": 17.481011870967745,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2707,32 +2868,32 @@
               99243
             ],
             "gguf": "llama3_3b_q4_0.gguf",
-            "load_ms": 543.800896,
+            "load_ms": 1020.992527,
             "peak_bytes": 1880892484,
-            "prefill_tok_per_sec": 515.9227255778405,
+            "prefill_tok_per_sec": 381.68088480642484,
             "prefill_tok_per_sec_rounds": [
-              543.1624393090765,
-              503.45091214370956,
-              490.3108504523292,
-              545.3616132018071,
-              515.9227255778405
+              435.0280626407239,
+              337.28280518952283,
+              381.68088480642484,
+              355.3289376164169,
+              392.84503119491853
             ],
-            "prefill_ttft_ms": 248.09917,
+            "prefill_ttft_ms": 335.358686,
             "prompt_len": 128,
             "threads": 8,
             "wpack": "none"
           },
           "q8_0": {
             "active_handles": 0,
-            "decode_tok_per_sec": 45.79008560068026,
+            "decode_tok_per_sec": 35.15181970578151,
             "decode_tok_per_sec_rounds": [
-              44.0338601691617,
-              45.79008560068026,
-              48.59122852522803,
-              45.263981702277775,
-              51.982410078051856
+              31.957881804501962,
+              33.93091441880296,
+              35.15181970578151,
+              36.03321633475849,
+              41.95370290601945
             ],
-            "decode_tpot_ms": 21.838788612903226,
+            "decode_tpot_ms": 28.448029387096774,
             "framework": "alien-ml",
             "gen": 32,
             "gen_ids_prefix": [
@@ -2746,17 +2907,17 @@
               47875
             ],
             "gguf": "llama3_3b_q8_0.gguf",
-            "load_ms": 1007.845698,
+            "load_ms": 1093.783103,
             "peak_bytes": 3487179844,
-            "prefill_tok_per_sec": 513.3574526311241,
+            "prefill_tok_per_sec": 399.4672405279888,
             "prefill_tok_per_sec_rounds": [
-              515.8818291741314,
-              513.3574526311241,
-              501.8461606826014,
-              508.44764914760634,
-              525.2645325543507
+              399.4672405279888,
+              383.6325578869535,
+              394.6727722873434,
+              471.76499757881356,
+              420.3169262522659
             ],
-            "prefill_ttft_ms": 249.33893400000002,
+            "prefill_ttft_ms": 320.426776,
             "prompt_len": 128,
             "threads": 8,
             "wpack": "none"
@@ -2764,8 +2925,8 @@
         },
         "jax": {
           "bf16": {
-            "decode_tok_per_sec": 4.024420017612955,
-            "decode_tpot_ms": 248.48301012903227,
+            "decode_tok_per_sec": 3.61897471375134,
+            "decode_tpot_ms": 276.3213559354839,
             "dtype": "bf16",
             "framework": "jax",
             "gen": 32,
@@ -2780,9 +2941,9 @@
               104001
             ],
             "model": "Llama-3.2-3B",
-            "peak_rss_bytes": 22168338432,
-            "prefill_tok_per_sec": 164.46070681023178,
-            "prefill_ttft_ms": 778.30141,
+            "peak_rss_bytes": 22159417344,
+            "prefill_tok_per_sec": 137.06459908202677,
+            "prefill_ttft_ms": 933.866227,
             "preset": "3b",
             "prompt_len": 128,
             "threads": 8,
@@ -2791,130 +2952,130 @@
         },
         "llamacpp": {
           "bf16": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 30.692137873667967,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 20.596134345142204,
             "decode_tok_per_sec_rounds": [
-              31.387418162750897,
-              31.569637025533265,
-              30.692137873667967,
-              26.168066220712117,
-              27.55123068045607
+              20.596134345142204,
+              22.49554212168646,
+              17.594102125318766,
+              22.01631804773052,
+              18.14865365179867
             ],
-            "decode_tpot_ms": 32.58163390625,
+            "decode_tpot_ms": 48.55280040625,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_3b_bf16.gguf",
             "pp_samples_tok_s": [
-              265.14095666929563,
-              266.10302608577615,
-              266.15749462606703,
-              264.7212861877462,
-              265.672050838024
+              84.21024736934507,
+              134.34445645327617,
+              240.31202172979403,
+              240.86297092758915,
+              242.00578920576928
             ],
-            "prefill_tok_per_sec": 266.24161193321527,
+            "prefill_tok_per_sec": 243.50676419652854,
             "prefill_tok_per_sec_rounds": [
-              265.672050838024,
-              266.6796367419161,
-              267.8576662034898,
-              264.8435674157066,
-              266.24161193321527
+              240.31202172979403,
+              252.27167639008755,
+              243.50676419652854,
+              250.01466101598115,
+              237.6709207873737
             ],
-            "prefill_ttft_ms": 480.76632000000006,
+            "prefill_ttft_ms": 525.652749,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              28.494218779012485,
-              31.387418162750897,
-              32.21646046487587,
-              32.41809993046662,
-              31.33599570350596
+              22.090697324526683,
+              20.596134345142204,
+              19.41527151756364,
+              20.25909553540214,
+              21.173167692395925
             ],
             "threads": 8
           },
           "q4_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 59.425390090312945,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 49.739858828519196,
             "decode_tok_per_sec_rounds": [
-              59.425390090312945,
-              56.144126323442066,
-              62.42354907476957,
-              63.51543238231822,
-              56.547886035475685
+              47.92235691615979,
+              49.928763979964195,
+              48.262361339068654,
+              51.61471207171596,
+              49.739858828519196
             ],
-            "decode_tpot_ms": 16.82782390625,
+            "decode_tpot_ms": 20.1046006875,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_3b_q4_0.gguf",
             "pp_samples_tok_s": [
-              265.5800403984589,
-              272.5152225938828,
-              272.75114348892583,
-              270.58160022541813,
-              265.6216910125963
+              104.73836211083794,
+              103.98823172980632,
+              105.86650039604947,
+              106.48999302387384,
+              106.75442280550365
             ],
-            "prefill_tok_per_sec": 263.42973537639284,
+            "prefill_tok_per_sec": 199.05868042598004,
             "prefill_tok_per_sec_rounds": [
-              270.58160022541813,
-              263.42973537639284,
-              259.503252912809,
-              271.39065927416885,
-              258.64934419802296
+              105.86650039604947,
+              199.05868042598004,
+              202.93828926773335,
+              198.4444537703002,
+              207.99484068797673
             ],
-            "prefill_ttft_ms": 485.89806999999996,
+            "prefill_ttft_ms": 643.026467,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              59.38730389525836,
-              59.657239331421316,
-              59.54376200048701,
-              59.425390090312945,
-              59.19728386878344
+              1.5934835369562346,
+              47.92235691615979,
+              48.47444315184144,
+              48.10112619632743,
+              44.19846861007839
             ],
             "threads": 8
           },
           "q8_0": {
-            "build_commit": "4f96610ea",
-            "decode_tok_per_sec": 42.428940424921464,
+            "build_commit": "d106dbe",
+            "decode_tok_per_sec": 30.859351618541314,
             "decode_tok_per_sec_rounds": [
-              40.01474948667923,
-              42.428940424921464,
-              43.589507867604446,
-              38.70919884566701,
-              43.79141542322813
+              29.699660438956005,
+              30.859351618541314,
+              28.504426956188695,
+              35.92419648770703,
+              32.11377154585063
             ],
-            "decode_tpot_ms": 23.56881859375,
+            "decode_tpot_ms": 32.405087843749996,
             "framework": "llama.cpp",
             "gen": 32,
             "gguf": "llama3_3b_q8_0.gguf",
             "pp_samples_tok_s": [
-              41.13155443554961,
-              121.66882218827467,
-              147.6179531538416,
-              144.8227868218772,
-              146.32059377079852
+              121.4932321606542,
+              117.49913065789686,
+              115.01846994895767,
+              111.9976342179736,
+              118.41451231127886
             ],
-            "prefill_tok_per_sec": 144.8227868218772,
+            "prefill_tok_per_sec": 117.49913065789686,
             "prefill_tok_per_sec_rounds": [
-              144.8227868218772,
-              144.43017004214136,
-              146.2498519834384,
-              141.1792637057786,
-              146.6521366326656
+              117.49913065789686,
+              119.47935500776514,
+              122.71024457175606,
+              37.14468110837842,
+              51.53008515341741
             ],
-            "prefill_ttft_ms": 883.8388130000001,
+            "prefill_ttft_ms": 1089.369762,
             "prompt_len": 128,
             "tg_samples_tok_s": [
-              40.308680854835266,
-              40.608044091361506,
-              39.25875799125974,
-              40.01474948667923,
-              39.78679658196305
+              29.389490632433706,
+              29.699660438956005,
+              30.613578414111004,
+              30.28699967517477,
+              29.115716952256427
             ],
             "threads": 8
           }
         },
         "onnxruntime": {
           "int8": {
-            "decode_tok_per_sec": 17.193453829613112,
-            "decode_tpot_ms": 58.161670709677416,
+            "decode_tok_per_sec": 16.13878446704884,
+            "decode_tpot_ms": 61.962535161290326,
             "dtype": "int8",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2929,17 +3090,17 @@
               79733
             ],
             "model": "Llama-3.2-3B",
-            "peak_rss_bytes": 16645537792,
-            "prefill_tok_per_sec": 427.5051810288056,
-            "prefill_ttft_ms": 299.411576,
+            "peak_rss_bytes": 16557129728,
+            "prefill_tok_per_sec": 382.08430570804103,
+            "prefill_ttft_ms": 335.0046,
             "preset": "3b",
             "prompt_len": 128,
             "threads": 8,
             "version": "1.32.0"
           },
           "q4": {
-            "decode_tok_per_sec": 21.715997689059183,
-            "decode_tpot_ms": 46.04900103225806,
+            "decode_tok_per_sec": 10.377636612490505,
+            "decode_tpot_ms": 96.36105380645162,
             "dtype": "q4",
             "framework": "onnxruntime",
             "gen": 32,
@@ -2954,9 +3115,9 @@
               15445
             ],
             "model": "Llama-3.2-3B",
-            "peak_rss_bytes": 12840423424,
-            "prefill_tok_per_sec": 171.76548021629353,
-            "prefill_ttft_ms": 745.20212,
+            "peak_rss_bytes": 12830859264,
+            "prefill_tok_per_sec": 107.9978680984592,
+            "prefill_ttft_ms": 1185.208581,
             "preset": "3b",
             "prompt_len": 128,
             "threads": 8,
@@ -3150,27 +3311,27 @@
         "threshold": 0.9999
       },
       "xform_prefill_s128_bf16_aln_vs_jax": {
-        "cosine": 0.9999716423717977,
+        "cosine": 0.9999716446694095,
         "max_abs_diff": 0.017287015914916992,
-        "mean_abs_diff": 0.0024976483246961223,
+        "mean_abs_diff": 0.0024971202687709138,
         "numel": 262144,
         "ok": true,
         "passed": true,
         "threshold": 0.999
       },
       "xform_prefill_s128_fp32_aln_vs_jax": {
-        "cosine": 0.9999999999978799,
+        "cosine": 0.9999999999978715,
         "max_abs_diff": 6.079673767089844e-06,
-        "mean_abs_diff": 6.657057747272432e-07,
+        "mean_abs_diff": 6.673599139972453e-07,
         "numel": 262144,
         "ok": true,
         "passed": true,
         "threshold": 0.9999
       },
       "xform_prefill_s128_fp32_aln_vs_ort": {
-        "cosine": 0.9999999999979492,
+        "cosine": 0.9999999999979424,
         "max_abs_diff": 6.079673767089844e-06,
-        "mean_abs_diff": 6.53994079224951e-07,
+        "mean_abs_diff": 6.553145933674287e-07,
         "numel": 262144,
         "ok": true,
         "passed": true,
