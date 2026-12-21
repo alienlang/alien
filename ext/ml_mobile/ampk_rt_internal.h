@@ -346,4 +346,18 @@ uint64_t ampk_test_model_kv_hash(const ampk_model *m);
 void ampk_test_ledger_totals(uint64_t *out_reserved, uint64_t *out_reserved_cg);
 AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
 
+#if !defined(__wasm__)
+/* Wave E3 freestanding Typed Alien-S leaves (host_e3_native.o from lib/ml_mobile_host_native.aln). */
+AMPK_INTERNAL int64_t ampk_ffi_e3_f32_to_f64_bits(int64_t u);
+AMPK_INTERNAL int64_t ampk_ffi_e3_hex_op(const void *hex, int64_t hlen, void *dst, int64_t dlen,
+                                         int64_t arg, int64_t mode);
+AMPK_INTERNAL int64_t ampk_ffi_e3_slot_op(void *slots, int64_t slen, void *out16, int64_t olen,
+                                          int64_t arg, int64_t mode);
+AMPK_INTERNAL int64_t ampk_pool_e3_fmt_sysfs(void *out, int64_t cap, const void *sfx, int64_t slen, int64_t cpu);
+AMPK_INTERNAL int64_t ampk_pool_e3_collect_cpus(const void *bits, int64_t blen, void *cpus_out, int64_t clen,
+                                                int64_t lim, int64_t max_c);
+AMPK_INTERNAL int64_t ampk_pool_e3_select_big_tiers(const void *cpus, int64_t clen, const void *freqs, int64_t flen,
+                                                    void *out_mask, int64_t mlen);
+#endif
+
 #endif /* AMPK_RT_INTERNAL_H */

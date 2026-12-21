@@ -11,7 +11,8 @@
           mk-assigns mk-flags prod-flags base-flags
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair
-          build-metal-native-obj open-native-objs audit-freestanding-targets
+          build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
+          audit-freestanding-targets
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -450,23 +451,31 @@
                            "--platform" (nth 2 sp) "--minos" (nth 3 sp)
                            "--out" out) ""))))
 
-  ;; Return the three built freestanding native object paths (open_native_{fits,proc}.o + metal_meta_native.o) in dir.
+  ;; Return the five built freestanding native object paths (open + metal + Wave E3 host/metal) in dir.
   (def open-native-objs ((dir str)) -> (list str)
-    (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")))
+    (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
+          (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o")))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one src "xa-mlm-metal-meta-src" tgt out))
 
-  ;; Compile all three freestanding Typed Alien-S native objects (fits + proc + metal_meta) into dir for target tgt.
+  ;; Compile freestanding Typed Alien-S metal_e3_native.o (portable) or metal_apple_e3_native.o (Apple probes/ops).
+  (def build-metal-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" tgt out))
+  (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-apple-src" tgt out))
+
+  ;; Compile all five portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
-                 (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o"))
-                 r1)))
-      (if (fx= (at r2 0) 0)
-        (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o"))
-        r2)))
+                 (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")) r1))
+           (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o")) r2))
+           (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3)))
+      (if (fx= (at r4 0) 0)
+        (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" tgt (cat dir "/host_e3_native.o"))
+        r4)))
 
   ;; Locate an LLVM binutil via env-var override, PATH, system PATH, or /opt/llvm/bin; returns path or nil.
   (def- find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
@@ -600,13 +609,13 @@
                (cat "cmovlq cmovleq cmovneq cmovnsq cmovsq cmp cmpl cmpq decq imulq incq ja jae jb jbe je jg "
                     (cat "jge jl jle jmp jne jns js lea leaq mov movabsq movb movl movq movsbl movsbq movslq "
                          (cat "movswl movswq movw movzbl movzbq movzwl movzwq mulq negq nop nopl nopw notq or "
-                              (cat "orl orq popq pushq ret retq salq sarq setb setbe sete setg setge setl "
-                                   (cat "setle setne setns shl shlq shr shrq sub subl subq test testb "
+                              (cat "orl orq popq pushq ret retq salq sarq seta setae setb setbe sete setg setge "
+                                   (cat "setl setle setne setns shl shll shlq shr shrl shrq sub subl subq test testb "
                                         "testl testq xor xorl xorq "))))))
           pad)
         (s/contains
           (cat " adc add adds adr adrp and ands asr b b.eq b.ge b.gt b.hi b.hs b.le b.lo b.ls b.lt b.mi b.ne "
-               (cat "b.pl bfc bfi bfxil bic bl cbnz cbz ccmp cinc cneg cmp csel cset csetm csinc csinv csneg "
+               (cat "b.pl bfc bfi bfxil bic bl cbnz cbz ccmp cinc cmn cneg cmp csel cset csetm csinc csinv csneg "
                     (cat "eon eor extr ldp ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh lsl lsr madd mov "
                          (cat "movk movn movz msub mul mvn neg nop orr ret sbfx sdiv stp str strb strh stur "
                               "sturb sturh sub subs sxtb sxth sxtw tbnz tbz tst ubfx udiv umaddl umulh uxth "))))
@@ -707,8 +716,9 @@
           ((equal (s/trim (car lines)) want) t)
           (t (has-trimmed-line-p (cdr lines) want))))
 
-  ;; Scan ELF64 section headers: rejects any non-empty SHT_RELA(4)/SHT_REL(9), duplicate SHT_SYMTAB(2),
-  ;; or more than one executable (SHF_EXECINSTR) section. Returns (list sym-hdr text-hdr) or nil.
+  ;; Scan ELF64 section headers: rejects any non-empty SHT_RELA(4)/SHT_REL(9), any non-empty non-exec
+  ;; SHF_ALLOC(2) section (symbol-free .data/.rodata/.bss), duplicate SHT_SYMTAB(2), or >1 SHF_EXECINSTR(4).
+  ;; Returns (list sym-hdr text-hdr) or nil.
   (def- elf64-scan-shdrs ((b str) (shoff i64) (shent i64) (shnum i64) (i i64) (sym-h i64) (txt-h i64)) -> (list i64)
     (if (fx>= i shnum)
       (if (and (fx>= sym-h 0) (fx>= txt-h 0)) (list sym-h txt-h) nil)
@@ -716,9 +726,11 @@
              (ty (u32-le b (fx+ h 4)))
              (fl (u64-le b (fx+ h 8)))
              (sz (u64-le b (fx+ h 32)))
+             (alloc (not (fx= (fxand fl 2) 0)))
              (exec (not (fx= (fxand fl 4) 0))))
         (cond
           ((and (or (fx= ty 4) (fx= ty 9)) (fx> sz 0)) nil)
+          ((and alloc (not exec) (fx> sz 0)) nil)
           ((fx= ty 2)
            (if (or exec (fx>= sym-h 0)) nil (elf64-scan-shdrs b shoff shent shnum (fx+ i 1) h txt-h)))
           (exec
@@ -996,13 +1008,14 @@
   ;; (1) default-vis ELF64, (2) default-vis ELF64 global literally named ".hidden", (3) weak+hidden ELF64,
   ;; (4) default-vis Mach-O 64 (decoupled: vis-bad=1, macho-bad=0), (5) Mach-O minos 14.0.1 vs 14.0,
   ;; (6) real AArch64 ELF64 carrying SVE "ldr z0, [x0]" (0x85804000), (7) cross-arch ELF & MH_EXECUTE Mach-O,
-  ;; and (8) non-zero ELF64 reserved slot-0 st_value.
+  ;; (8) non-zero ELF64 reserved slot-0 st_value, and (9) symbol-free non-empty non-exec SHF_ALLOC ELF64 section.
   (def- fs-live-canaries-ok-p ((src str) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))) -> bool (!fs !fs-ro !exec)
     (let* ((ed (cat dir "/fs_can_elf_def.o"))
            (eh (cat dir "/fs_can_elf_hid.o"))
            (edh (cat dir "/fs_can_elf_dot_hidden.o"))
            (ew (cat dir "/fs_can_elf_weak.o"))
            (es0 (cat dir "/fs_can_elf_sym0.o"))
+           (ero (cat dir "/fs_can_elf_alloc_ro.o"))
            (md (cat dir "/fs_can_macho_def.o"))
            (mm (cat dir "/fs_can_macho_minos.o"))
            (mexe (cat dir "/fs_can_macho_exec.o"))
@@ -1035,9 +1048,13 @@
                  r4)))
       (if (not (fx= (at r5 0) 0))
         nil
-        (let* ((ld (elf64-first-global-loc (read-file ed)))
-               (lh (elf64-first-global-loc (read-file eh)))
+        (let* ((eh-b (read-file eh))
+               (ld (elf64-first-global-loc (read-file ed)))
+               (lh (elf64-first-global-loc eh-b))
                (la (elf64-first-global-loc (read-file a64)))
+               (ro-fl-off (if (fx>= (len eh-b) 64)
+                            (fx+ (u64-le eh-b 40) (fx+ (fx* (u16-le eh-b 62) (u16-le eh-b 58)) 8))
+                            -1))
                (p1 (and (not (null ld))
                         (patch-file-bytes ed edh (fx+ (nth 2 ld) (nth 3 ld))
                                           (bytes-concat (list ".hidden" (bytes-byte 0))))))
@@ -1049,8 +1066,9 @@
                                                               (bytes-byte 128) (bytes-byte 133))))))
                (p4 (and (not (null lh))
                         (patch-file-bytes eh es0 (fx+ (nth 4 lh) 8) (bytes-byte 1))))
-               (p5 (patch-file-bytes md mexe 12 (bytes-byte 2))))
-          (if (not (and p1 p2 p3 p4 p5))
+               (p5 (patch-file-bytes md mexe 12 (bytes-byte 2)))
+               (p6 (and (fx>= ro-fl-off 64) (patch-file-bytes eh ero ro-fl-off (bytes-byte 2)))))
+          (if (not (and p1 p2 p3 p4 p5 p6))
             nil
             (let ((c1 (check-fs-obj-raw "x86-64-linux" ed lnm gnm lod))
                   (c2 (check-fs-obj-raw "x86-64-linux" edh lnm gnm lod))
@@ -1061,7 +1079,8 @@
                   (c7a (check-fs-obj-raw "aarch64-linux" eh lnm gnm lod))
                   (c7b (check-fs-obj-raw "x86-64-linux" a64 lnm gnm lod))
                   (c7c (check-fs-obj-raw "aarch64-apple-ios" mexe lnm gnm lod))
-                  (c8 (check-fs-obj-raw "x86-64-linux" es0 lnm gnm lod)))
+                  (c8 (check-fs-obj-raw "x86-64-linux" es0 lnm gnm lod))
+                  (c9 (check-fs-obj-raw "x86-64-linux" ero lnm gnm lod)))
               (and (fx= (nth 2 c1) 1)
                    (fx= (nth 2 c2) 1)
                    (fx= (nth 2 c3) 1)
@@ -1071,7 +1090,8 @@
                    (fx= (nth 1 c7a) 1) (fx= (nth 2 c7a) 1)
                    (fx= (nth 1 c7b) 1) (fx= (nth 2 c7b) 1)
                    (fx= (nth 1 c7c) 1) (fx= (nth 2 c7c) 1)
-                   (fx= (nth 2 c8) 1))))))))
+                   (fx= (nth 2 c8) 1)
+                   (fx= (nth 1 c9) 1) (fx= (nth 2 c9) 1))))))))
 
   ;; Verify one built freestanding object has 0 UND symbols, 0 relocations, 0 FP/SIMD/SVE/unknown instructions
   ;; (fail-closed scalar-int + scalar-operand allowlist), binary-verified hidden visibility, and exact Mach-O
@@ -1092,7 +1112,7 @@
       (if macho-bad (print-err (cat "[FAIL] freestanding Mach-O platform/minos mismatch in " (cat src (cat " " tgt)))) nil)
       (cons f sk)))
 
-  ;; Recursive helper for audit-freestanding-targets: builds & audits fits, proc, and metal_meta objects per target.
+  ;; Recursive helper for audit-freestanding-targets: builds & audits all 6 Typed Alien-S objects per target.
   (def- audit-fs-loop ((src str) (msrc str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
                        (f-acc i64) (sk-acc i64)) -> (pair i64 i64) (!io !fs-ro !exec)
     (if (null tgts)
@@ -1101,19 +1121,31 @@
              (o1 (cat dir (cat "/fs_fits_" (cat t0 ".o"))))
              (o2 (cat dir (cat "/fs_proc_" (cat t0 ".o"))))
              (o3 (cat dir (cat "/fs_mtl_" (cat t0 ".o"))))
+             (o4 (cat dir (cat "/fs_mtle3_" (cat t0 ".o"))))
+             (o5 (cat dir (cat "/fs_mtlap_" (cat t0 ".o"))))
+             (o6 (cat dir (cat "/fs_hoste3_" (cat t0 ".o"))))
              (r1 (build-open-leaf-one src "xa-mlm-open-fits-src" t0 o1))
              (r2 (if (fx= (at r1 0) 0) (build-open-leaf-one src "xa-mlm-open-proc-src" t0 o2) r1))
-             (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc t0 o3) r2)))
-        (if (not (fx= (at r3 0) 0))
+             (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc t0 o3) r2))
+             (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj t0 o4) r3))
+             (r5 (if (fx= (at r4 0) 0) (build-metal-apple-e3-obj t0 o5) r4))
+             (r6 (if (fx= (at r5 0) 0)
+                   (build-open-leaf-one "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" t0 o6) r5)))
+        (if (not (fx= (at r6 0) 0))
           (progn
-            (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r3 2)))))))
+            (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r6 2)))))))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod (fx+ f-acc 1) sk-acc))
           (let* ((c1 (check-fs-obj src t0 o1 lnm gnm lod))
                  (c2 (check-fs-obj src t0 o2 lnm gnm lod))
-                 (c3 (check-fs-obj msrc t0 o3 lnm gnm lod)))
+                 (c3 (check-fs-obj msrc t0 o3 lnm gnm lod))
+                 (c4 (check-fs-obj "lib/ml_mobile_metal_native.aln" t0 o4 lnm gnm lod))
+                 (c5 (check-fs-obj "lib/ml_mobile_metal_native.aln" t0 o5 lnm gnm lod))
+                 (c6 (check-fs-obj "lib/ml_mobile_host_native.aln" t0 o6 lnm gnm lod)))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod
-                           (fx+ f-acc (fx+ (car c1) (fx+ (car c2) (car c3))))
-                           (fx+ sk-acc (fx+ (cdr c1) (fx+ (cdr c2) (cdr c3))))))))))
+                           (fx+ f-acc (fx+ (fx+ (car c1) (car c2))
+                                           (fx+ (fx+ (car c3) (car c4)) (fx+ (car c5) (car c6)))))
+                           (fx+ sk-acc (fx+ (fx+ (cdr c1) (cdr c2))
+                                            (fx+ (fx+ (cdr c3) (cdr c4)) (fx+ (cdr c5) (cdr c6)))))))))))
 
   ;; Verify freestanding Typed Alien-S native objects (fits + proc + metal_meta) across tgts:
   ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 OOB traps (ud2/brk rejected), 0 FP/SIMD/SVE
@@ -1142,7 +1174,7 @@
            (cons 0 1))
           (t
            (print (cat "[PASS] freestanding audit (" (cat (str (len tgts))
-                       " targets x3 objs): --strict-unpriv, 0 relocs, 0 UND, 0 FP/SIMD/SVE, hidden vis, Mach-O minos")))
+                       " targets x6 objs): --strict-unpriv, 0 relocs, 0 UND, 0 FP/SIMD/SVE, hidden vis, Mach-O minos")))
            (cons 0 0))))))
 
   ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or

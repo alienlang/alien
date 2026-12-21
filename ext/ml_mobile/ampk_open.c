@@ -7,6 +7,10 @@
 
 #include "ampk_rt_internal.h"
 
+#if defined(__clang__) && !defined(__wasm__)
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+#endif
+
 #if defined(__has_include)
 #if __has_include(<pthread.h>) && __has_include(<sys/mman.h>) && !defined(__wasm__)
 #define AMPK_POSIX_OPEN 1
@@ -919,4 +923,8 @@ void ampk_close(ampk_model *m) { (void)m; }
 #else
 /* On WebAssembly, ampk_wasm.c supplies ampk_budget, ampk_open_reader and ampk_close. */
 typedef int ampk_open_wasm_delegated;
+#endif
+
+#if defined(__clang__) && !defined(__wasm__)
+#pragma clang attribute pop
 #endif

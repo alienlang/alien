@@ -682,6 +682,8 @@
                                       (list (sh/path-join wd "mlm_open_native_fits.o")
                                             (sh/path-join wd "mlm_open_native_proc.o")
                                             (sh/path-join wd "mlm_metal_meta_native.o")
+                                            (sh/path-join wd "mlm_metal_e3_native.o")
+                                            (sh/path-join wd "mlm_host_e3_native.o")
                                             (sh/path-join wd "mlm_rt_ffi_e2e.o") (art wd t0 "ampk_fenv.o")
                                             (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_ffi_e2e"))))))))
@@ -697,6 +699,8 @@
                                       (list (sh/path-join wd "mlm_open_native_fits.o")
                                             (sh/path-join wd "mlm_open_native_proc.o")
                                             (sh/path-join wd "mlm_metal_meta_native.o")
+                                            (sh/path-join wd "mlm_metal_e3_native.o")
+                                            (sh/path-join wd "mlm_host_e3_native.o")
                                             (sh/path-join wd "mlm_rt_runtime_alien.o") (art wd t0 "ampk_fenv.o")
                                             (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_runtime_alien")))))))
@@ -706,6 +710,8 @@
                                       (list (sh/path-join wd "mlm_open_native_fits.o")
                                             (sh/path-join wd "mlm_open_native_proc.o")
                                             (sh/path-join wd "mlm_metal_meta_native.o")
+                                            (sh/path-join wd "mlm_metal_e3_native.o")
+                                            (sh/path-join wd "mlm_host_e3_native.o")
                                             (sh/path-join wd "mlm_rt_runtime_state.o") (art wd t0 "ampk_fenv.o")
                                             (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_runtime_state")))))))
@@ -715,6 +721,8 @@
                                       (list (sh/path-join wd "mlm_open_native_fits.o")
                                             (sh/path-join wd "mlm_open_native_proc.o")
                                             (sh/path-join wd "mlm_metal_meta_native.o")
+                                            (sh/path-join wd "mlm_metal_e3_native.o")
+                                            (sh/path-join wd "mlm_host_e3_native.o")
                                             (sh/path-join wd "mlm_rt_speech_e2e.o") (art wd t0 "ampk_fenv.o")
                                             (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_speech_e2e"))))))))
@@ -724,6 +732,8 @@
                                       (list (sh/path-join wd "mlm_open_native_fits.o")
                                             (sh/path-join wd "mlm_open_native_proc.o")
                                             (sh/path-join wd "mlm_metal_meta_native.o")
+                                            (sh/path-join wd "mlm_metal_e3_native.o")
+                                            (sh/path-join wd "mlm_host_e3_native.o")
                                             (sh/path-join wd "mlm_rt_vision_e2e.o") (art wd t0 "ampk_fenv.o")
                                             (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
                                             "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_vision_e2e")))))))))
@@ -761,10 +771,16 @@
                                (cons (mlm-fs-leaf-spec wd "ml_mobile metal_meta_native.o build"
                                                        "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src"
                                                        "mlm_metal_meta_native.o")
+                               (cons (mlm-fs-leaf-spec wd "ml_mobile metal_e3_native.o build"
+                                                       "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src"
+                                                       "mlm_metal_e3_native.o")
+                               (cons (mlm-fs-leaf-spec wd "ml_mobile host_e3_native.o build"
+                                                       "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src"
+                                                       "mlm_host_e3_native.o")
                                (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd)
                                (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd)
                                (cons (mlm-rt-fenv-spec wd) (cons (mlm-rt-vision-spec wd)
-                               (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil))))))))))))))))))
+                               (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

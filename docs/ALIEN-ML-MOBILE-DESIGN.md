@@ -319,28 +319,33 @@ For Llama 3.2 1B (16 layers, 8 KV heads, head size 64) at `T_max = 4096`, the KV
 
 ### 7.1 Source Layout and Builds
 
-- `ext/ml_mobile/`, `lib/ml_mobile/open_native.aln`, and `lib/ml_mobile/metal_native.aln`: `ampk.h` (public API),
-  `ampk_fenv.c` (floating-point environment wrapper), `ampk_open.c` paired with freestanding Typed Alien-S
+- `ext/ml_mobile/`, `lib/ml_mobile/{open,metal}_native.aln`, and `lib/ml_mobile_{host,metal}_native.aln`: `ampk.h`
+  (public API), `ampk_fenv.c` (floating-point environment wrapper), `ampk_open.c` paired with freestanding Typed Alien-S
   `lib/ml_mobile/open_native.aln` (`open_native_fits.o` for portable Step 4 admission-fit validation and
   `open_native_proc.o` for Linux `/proc` parsers + mountinfo test hook, also reused by `ampk_pool.c` for sysfs CPU
-  metric parsing), `ampk_metal_meta.c` paired with freestanding Typed Alien-S `lib/ml_mobile/metal_native.aln`
-  (`metal_meta_native.o` for qualification string matching, FTZ 5-tuple & entry validation, Step 4 lookup/budget
-  arithmetic, Step 9 plan scan & 9-term envelope validation, and shared Apple/host Step 9 buffer-limit checks; all
-  three `.o` leaves are built via `ext/ml/kernels/build_fs_leaf_obj.aln` with `--strict-unpriv --verify-ir
-  --visibility hidden`, 0 UND, 0 relocs, 0 OOB traps, 0 libc, 0 FP/SIMD/SVE; Apple `-dead_strip` shipping builds
-  retain only `open_native_fits.o` and `metal_meta_native.o`), `ampk_run.c` (plan interpreter), `ampk_pool.c`
-  (threads), one translation unit per tier (`ampk_tier_scalar.c`, `ampk_tier_neon.c`, `ampk_tier_dotprod.c`,
-  `ampk_tier_i8mm.c`, `ampk_tier_wasm.c`, `ampk_tier_wasm_relaxed.c`), `ampk_sample.c`, `ampk_tok.c`, `ampk_audio.c`,
-  `ampk_image.c`, `ampk_metal.m` with the trusted MSL source embedded as a string, `ampk_apple.m` (the small
-  Objective-C helper of Section 7.3, step 4), and `ampk_wasi.c` (the WASI glue).
+  metric parsing), `ampk_ffi.c` + `ampk_pool.c` paired with `lib/ml_mobile_host_native.aln` (`host_e3_native.o` for
+  pure-integer f32->f64 widening, hex codecs, handle-table ABA, sysfs path formatting, `cpu_set_t` extraction, and
+  deterministic O(n) big-core tier selection; on `wasm32`, `ampk_wasm.c` supplies the browser/WASI API while
+  `ampk_ffi_*` host stubs return `AMPK_ERR_UNSUPPORTED` and preserve `ampk_ffi_set_arg_err` / `last_err*`
+  diagnostics), `ampk_metal_meta.c` + `ampk_metal.m` paired with
+  `lib/ml_mobile/metal_native.aln` (`metal_meta_native.o`) and `lib/ml_mobile_metal_native.aln` (`metal_e3_native.o`
+  portable strcmp/stats/footprint/argmax and `metal_apple_e3_native.o` Apple probe verifiers, view resolvers,
+  14-opcode STEP dispatch decoder, and logits builder; all six `.o` leaves are built via
+  `ext/ml/kernels/build_fs_leaf_obj.aln` with `--strict-unpriv --verify-ir --visibility hidden`, 0 UND, 0 relocs,
+  0 OOB traps, 0 libc, 0 FP/SIMD/SVE),
+  `ampk_run.c` (plan interpreter), `ampk_pool.c` (threads), one translation unit per tier (`ampk_tier_scalar.c`,
+  `ampk_tier_neon.c`, `ampk_tier_dotprod.c`, `ampk_tier_i8mm.c`, `ampk_tier_wasm.c`, `ampk_tier_wasm_relaxed.c`),
+  `ampk_sample.c`, `ampk_tok.c`, `ampk_audio.c`, `ampk_image.c`, `ampk_metal.m` with the trusted MSL source embedded
+  as a string, `ampk_apple.m` (the small Objective-C helper of Section 7.3, step 4), and `ampk_wasi.c` (the WASI glue).
 - **Feature sets.** Each tier unit is compiled with an explicit architecture flag carrying exactly the features it needs: `-march=armv8-a` for NEON and for every baseline unit, `-march=armv8.2-a+dotprod` for DotProd and `-march=armv8.2-a+dotprod+i8mm` for I8MM, the forms GCC and Clang both accept. On Apple clang, whose driver still selects the Apple CPU (with DotProd) when only `-march` is given, baseline and NEON units also pass `-mcpu=generic`. Link-time optimization never spans tier units, and baseline units cannot inline tier code. A test disassembles every object and fails on any instruction outside baseline ARMv8-A plus exactly the features its tier's dispatch checks, so an instruction that the architecture flag also permits, such as an LSE atomic or an FP16 arithmetic instruction, fails the audit; the static audit establishes that property, and a best-effort dynamic test runs each tier on the named `qemu-aarch64` CPU models of Section 10.2 and with forced masks.
 - **Dispatch.** Each dispatched tier lists its required features, and dispatch selects it only when the CPU reports all of them: `getauxval(AT_HWCAP)` (`HWCAP_ASIMDDP`) and `getauxval(AT_HWCAP2)` (`HWCAP2_I8MM`) on Linux and Android, `sysctlbyname("hw.optional.arm.FEAT_DotProd")` and `"hw.optional.arm.FEAT_I8MM"` on Apple platforms. The I8MM tier needs DotProd too, for its decode kernels; a CPU reporting I8MM without DotProd gets the NEON tier.
 - **Toolchains**: Apple clang for Apple targets, the Android NDK for Android (linked with `-Wl,-z,max-page-size=16384`,
   as the [multi-target guide](MULTI-TARGET.md#2-object-emission-library-mode--host-link-flags) does), clang with
   `wasm-ld` from wasi-sdk for WebAssembly, and the host compiler for Linux; native host, Apple, and Android builds also
-  invoke `build/alien` + `build/alien-ir-verify` (via `ext/ml/kernels/build_fs_leaf_obj.aln`) to emit the three
-  freestanding Typed Alien-S objects (`open_native_fits.o`, `open_native_proc.o`, `metal_meta_native.o`) archived into
-  `libampk.a`. AArch64 Linux test binaries are static freestanding builds (the C tests carry their own entry point and
+  invoke `build/alien` + `build/alien-ir-verify` (via `ext/ml/kernels/build_fs_leaf_obj.aln`) to emit the portable
+  freestanding Typed Alien-S objects (`open_native_fits.o`, `open_native_proc.o`, `metal_meta_native.o`,
+  `metal_e3_native.o`, `host_e3_native.o`, plus Apple `metal_apple_e3_native.o`) archived into `libampk.a`.
+  AArch64 Linux test binaries are static freestanding builds (the C tests carry their own entry point and
   system calls, so no sysroot is needed), linked with `ld.lld` (`LLD` names it when it is not on `PATH`) and run under
   `qemu-aarch64`; `AARCH64_CC` adds an AArch64 GCC to the ISA audit. WebAssembly test builds link with `wasm-ld`
   (`WASM_LD`). A missing toolchain prints `[SKIP]`.
