@@ -936,3 +936,115 @@
 (def xa-air-opt-lv-f32-try (fn (fx vec) (lp vec) (iv vec) no-map)
   (let ((plan (xa-lvf-match-loop lp iv fx no-map)))
     (if (null plan) nil (xa-lvf-build fn fx lp iv plan))))
+
+;; Record a dominating `L >= lo` bound from one comparison edge for either `(cop L k)` or `(cop k L)` (`L` in `len-m`).
+(def xa-air-r3mb-da-add (cop cas on-t len-m km)
+  (if (not (fx= (xa-list-len cas) 2))
+    km
+    (let* ((a0 (nth 0 cas))
+           (a1 (nth 1 cas))
+           (t0 (xa-air-v-op-tag a0))
+           (t1 (xa-air-v-op-tag a1))
+           (dir (cond
+                  ((and (eq t0 'var) (has len-m (xa-air-v-op-arg1 a0)) (eq t1 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1))) 1)
+                  ((and (eq t1 'var) (has len-m (xa-air-v-op-arg1 a1)) (eq t0 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0))) 2)
+                  (t 0))))
+      (if (fx= dir 0)
+        km
+        (let* ((lv (xa-air-v-op-arg1 (if (fx= dir 1) a0 a1)))
+               (k (xa-air-v-op-arg1 (if (fx= dir 1) a1 a0))))
+          (if (fx< k 0)
+            km
+            (let* ((k0 (if (fx> k 1048577) 1048577 k))
+                   (k1 (if (fx> k 1048576) 1048577 (fx+ k 1)))
+                   (lo
+                     (cond
+                       ((fx= dir 1)
+                        (cond
+                          ((and on-t (or (equal cop "l.gt") (equal cop "l.ugt"))) k1)
+                          ((and on-t (or (equal cop "l.ge") (equal cop "l.uge") (equal cop "l.eq"))) k0)
+                          ((and (not on-t) (or (equal cop "l.lt") (equal cop "l.ult"))) k0)
+                          ((and (not on-t) (or (equal cop "l.le") (equal cop "l.ule"))) k1)
+                          (t 0)))
+                       ((and on-t (or (equal cop "l.lt") (equal cop "l.ult"))) k1)
+                       ((and on-t (or (equal cop "l.le") (equal cop "l.ule") (equal cop "l.eq"))) k0)
+                       ((and (not on-t) (or (equal cop "l.gt") (equal cop "l.ugt"))) k0)
+                       ((and (not on-t) (or (equal cop "l.ge") (equal cop "l.uge"))) k1)
+                       (t 0)))
+                   (old (if (null km) nil (get km lv))))
+              (if (and (fx> lo 0) (or (null old) (fx> lo old)))
+                (put (if (null km) (map) km) lv lo)
+                km))))))))
+
+;; Update per-target edge-fact map `em[tid]` with one branch arm's `len-m` bound (allocates only when a bound matches).
+(def- xa-air-r3mb-da-em-put (em (tid i64) cop cas on-t len-m)
+  (let* ((old (get em tid))
+         (nm (xa-air-r3mb-da-add cop cas on-t len-m old)))
+    (if (null nm) em (put em tid nm))))
+
+;; Collect per-target dominating `L >= lo` bound maps from sole-entry `br` edges (excluding block 0, handlers, `it`, and `tid == fid`).
+(def xa-air-r3mb-da-edges ((blocks vec) (b i64) (nb i64) bi pc se-m it def-m len-m em)
+  (if (fx>= b nb) em
+    (let* ((tm (xa-air-blk-term (vec-ref blocks b))) (tas (if (null tm) nil (xa-air-term-args tm)))
+           (okb (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx>= (xa-list-len tas) 3)
+                     (eq (xa-air-v-op-tag (nth 0 tas)) 'var) (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref)
+                     (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)))
+           (tid (if okb (get bi (str (xa-air-v-op-arg1 (nth 1 tas)))) nil))
+           (fid (if okb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))) nil))
+           (diff (and (not (null tid)) (not (null fid)) (not (fx= tid fid))))
+           (ci (if diff (get def-m (xa-air-v-op-arg1 (nth 0 tas))) nil))
+           (cop (if (null ci) "" (str (xa-air-inst-op ci))))
+           (cas (if (null ci) nil (xa-air-inst-args ci)))
+           (ok-t (and diff (not (null ci)) (xa-air-r1-sole-entry-p b tid pc se-m)
+                      (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks tid)) "handler"))
+                      (not (has it (str (xa-air-blk-name (vec-ref blocks tid)))))))
+           (ok-f (and diff (not (null ci)) (xa-air-r1-sole-entry-p b fid pc se-m)
+                      (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks fid)) "handler"))
+                      (not (has it (str (xa-air-blk-name (vec-ref blocks fid)))))))
+           (em1 (if ok-t (xa-air-r3mb-da-em-put em tid cop cas t len-m) em))
+           (em2 (if ok-f (xa-air-r3mb-da-em-put em1 fid cop cas nil len-m) em1)))
+      (xa-air-r3mb-da-edges blocks (fx+ b 1) nb bi pc se-m it def-m len-m em2))))
+
+;; Merge dominating `len-m` lower bounds `src` into `dst`, keeping the strongest `lo` per length var.
+(def- xa-air-r3mb-da-merge (ks src dst)
+  (if (null ks) dst
+    (let* ((lv (car ks)) (lo (get src lv)) (old (get dst lv)))
+      (xa-air-r3mb-da-merge (cdr ks) src (if (or (null old) (fx> lo old)) (put dst lv lo) dst)))))
+
+;; Fold dominating `(l.ult a0 L)` (`0 <= idx-ub(a0) < lo`) and `(l.uge L (i k))` (`0 <= k <= lo`) checks in one block.
+(def- xa-air-r3mb-da-fold-is ((iv vec) (i i64) (n i64) km def-m acc chg)
+  (if (fx>= i n) (cons (if chg (xa-air-list-to-vec (reverse acc)) iv) chg)
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
+           (one (and (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)))
+           (hit (cond
+                  ((and one (equal op "l.ult") (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+                   (let ((lo (get km (xa-air-v-op-arg1 (nth 1 as)))))
+                     (if (null lo) nil (let ((u (xa-air-r3mb-idx-ub (nth 0 as) def-m 4 0))) (and (fx>= u 0) (fx< u lo))))))
+                  ((and one (equal op "l.uge") (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                        (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as))))
+                   (let ((lo (get km (xa-air-v-op-arg1 (nth 0 as)))) (k (xa-air-v-op-arg1 (nth 1 as))))
+                     (and (not (null lo)) (fx>= k 0) (fx<= k lo))))
+                  (t nil))))
+      (xa-air-r3mb-da-fold-is iv (fx+ i 1) n km def-m
+        (cons (if hit (xa-air-mk-inst ds "l.eq" '((imm-i 0) (imm-i 0)) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins) acc)
+        (or chg hit)))))
+
+;; Propagate dominating `L >= lo` bounds down `idom` in RPO order across all reachable non-handler blocks and fold proven checks.
+(def xa-air-r3mb-da-walk (rpo (blocks vec) idom it em def-m km-m edits chg)
+  (if (null rpo) (cons edits chg)
+    (let* ((b (car rpo)) (blk (vec-ref blocks b))
+           (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+                     (has it (str (xa-air-blk-name blk)))))
+           (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
+           (pkm (if (null pid) nil (get km-m pid)))
+           (ekm (if is-h nil (get em b)))
+           (km (cond ((null ekm) pkm) ((null pkm) ekm) (t (xa-air-r3mb-da-merge (map-keys ekm) ekm pkm))))
+           (km-m1 (if (null km) km-m (put km-m b km))))
+      (if (null km)
+        (xa-air-r3mb-da-walk (cdr rpo) blocks idom it em def-m km-m1 edits chg)
+        (let* ((iv (xa-air-blk-insts blk))
+               (r (xa-air-r3mb-da-fold-is iv 0 (vec-len iv) km def-m nil nil))
+               (ed1 (if (cdr r)
+                      (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))
+                      edits)))
+          (xa-air-r3mb-da-walk (cdr rpo) blocks idom it em def-m km-m1 ed1 (or chg (cdr r))))))))
