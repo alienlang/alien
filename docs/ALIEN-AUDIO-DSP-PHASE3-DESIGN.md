@@ -182,7 +182,7 @@ To uphold Base §2.3 without weakening ADSP IR's static boundedness, Track A2 cl
 
 ### 4.4 Windows `WASAPI` Host Shim (`ext/audio_rt/windows/adsp_wasapi.{h,c}`)
 
-- **Porting prerequisite:** Wave P3-3 adds `#ifdef _WIN32` platform portability to `ext/audio_rt/native/adsp_gate.c` (`_aligned_malloc`/`_aligned_free`, `SwitchToThread`, `QueryPerformanceCounter`) while keeping POSIX paths byte-for-byte unchanged.
+- **Porting prerequisite:** Wave P3-3 adds `#ifdef _WIN32` platform portability to `ext/audio_rt/native/adsp_gate.c` (`_aligned_malloc`/`_aligned_free`, `SwitchToThread`, `QueryPerformanceCounter`) while keeping POSIX paths byte-for-byte unchanged. Because `--alien-s` does not yet emit `x86-64-pc-windows-msvc` COFF `.obj` files, `ext/audio_rt/native/adsp_native_leaf_s.h` carries a tracked temporary `#ifdef _WIN32` inline fallback (to be retired once `--alien-s` adds Win64 COFF support) while POSIX/Android/Apple targets link `adsp_native_leaf_s.o` compiled from `lib/audio_rt/adsp_native_leaf_s.aln`.
 - **Shim contract:** Event-driven shared/exclusive `IAudioClient`/`IAudioRenderClient`/`IAudioCaptureClient` shim reusing single-use per-start `struct adsp_gate` (same retired-list UAF-free pattern) and `struct adsp_spsc_fifo` (strictly for duplex float audio buffering), emitting §8.5 `capture_validity = 0.0` markers on `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`/`SILENT`, slicing into `<= _max_frames()` chunks via `_process_interleaved`.
 - **Verification (non-core platform check, settle in Wave P3-3):** Strict C11 `-Wall -Wextra -Werror` compile + mock COM vtable unit test (`tests/audio_rt/plugin_shim_test.aln`) under `libadsp_rt_interpose.so` + Valgrind (`[WIN]` live execution stays explicitly `UNCERTIFIED_PENDING_WIN`).
 
