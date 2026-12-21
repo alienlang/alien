@@ -1,0 +1,29 @@
+;;; lib/touch/verify_touch_theorems.pins -- Live C11 and Pure-Alien constant pin manifest
+;;; Pins the exact Lean 4 toolchain version and 10 unconditional live AMDP/AMBC/DevTape constants
+;;; across `ext/touch/core/am_bc_spec.h` and `lib/touch/{aot_native_common,dev_server,devtools}.aln`
+;;; against `lib/touch/verify_touch_theorems.lean` (verified by `bench/verify/check-lean-pins.aln`).
+;;; Note: conditional `#ifndef ALIEN_TOUCH_RELEASE` C11 tape defines (`AM_DEV_TAPE_MAX_TURNS`,
+;;; `AM_DEV_TAPE_BUF_BYTES` in `ext/touch/core/am_runtime.h`) and expression-macro `AM_BC_MAX_BYTES`
+;;; (`(4U * 1024U * 1024U)` in `ext/touch/core/am_protocol.h`) are excluded from static C11 `(const ...)`
+;;; lines because `check-lean-pins.aln` rejects conditional defines and C `*` macro expressions;
+;;; `AlienTouch.AM_BC_MAX_BYTES` (4194304) and `AlienTouch.AM_DEV_TAPE_MAX_TURNS` (64) are pinned
+;;; unconditionally via `lib/touch/dev_server.aln` and `lib/touch/devtools.aln`, and live C11 + Pure-Alien
+;;; differential vectors for `amdpHeaderValid` (`am_bc_apply_delta` / `inc_compile`), `devTapeRecord`
+;;; (`am_dev_tape_record` / `devtools`), and all 9 C11 `_Static_assert` constants are executed by
+;;; `tests/touch/test_wave1c_verify.aln` and `tests/touch/test_diff_reload_fuzz.c` under
+;;; `tests/touch/run_touch_tests.aln` (`make test-touch`).
+;;; Update only in a reviewed diff when changing model or runtime constants.
+
+(lean-pins
+  (lean-version "4.36.0")
+  (lean-file "lib/touch/verify_touch_theorems.lean")
+  (const "ext/touch/core/am_bc_spec.h" "AM_AMDP_MAGIC" "AlienTouch.AM_AMDP_MAGIC" 1346653505)
+  (const "ext/touch/core/am_bc_spec.h" "AM_AMDP_VERSION" "AlienTouch.AM_AMDP_VERSION" 1)
+  (const "ext/touch/core/am_bc_spec.h" "AM_AMDP_HDR_SIZE" "AlienTouch.AM_AMDP_HDR_SIZE" 84)
+  (const "ext/touch/core/am_bc_spec.h" "AM_BC_MAX_CONSTS" "AlienTouch.AM_BC_MAX_CONSTS" 65536)
+  (const "ext/touch/core/am_bc_spec.h" "AM_BC_MAX_STRS" "AlienTouch.AM_BC_MAX_STRS" 65536)
+  (const "ext/touch/core/am_bc_spec.h" "AM_BC_CONST_WIRE_SIZE" "AlienTouch.AM_BC_CONST_WIRE_SIZE" 12)
+  (const "lib/touch/dev_server.aln" "reload-prebody-max" "AlienTouch.AM_BC_MAX_BYTES" 4194304)
+  (const "lib/touch/aot_native_common.aln" "am-bc-max-consts" "AlienTouch.AM_BC_MAX_CONSTS" 65536)
+  (const "lib/touch/aot_native_common.aln" "am-bc-max-strs" "AlienTouch.AM_BC_MAX_STRS" 65536)
+  (const "lib/touch/devtools.aln" "dev-tape-max-turns" "AlienTouch.AM_DEV_TAPE_MAX_TURNS" 64))

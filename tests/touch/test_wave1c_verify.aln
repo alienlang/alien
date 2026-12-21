@@ -3,6 +3,11 @@
 
 (import touch.proto_ids :as p)
 (import touch.verify_touch :as v)
+(import touch.dev_server :as dev)
+(import touch.aot_native_common :as anc)
+(import touch.devtools :as dt)
+(import touch.inc_compile :as inc)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 
@@ -55,6 +60,296 @@
   (check (= (v/mob-lazy-end 100 160 16 16 2 163) 23) "sub-row viewport with trailing overscan")
   (check (= (v/mob-lazy-first 500 4048 16 16 64 1600) 99) "leading overscan spends one of three spare rows")
   (check (= (v/mob-lazy-end 500 4048 16 16 64 1600) 355) "trailing overscan cannot reuse the leading row"))
+
+;; Build a 60-byte prebody header carrying little-endian u32 ambc_len at offset 24.
+(def- mk-prebody-hdr ((n i64)) -> str
+  (let* ((z4 (bytes-u32 0))
+         (z8 (cat z4 z4))
+         (z16 (cat z8 z8)))
+    (cat z16 z8 (bytes-u32 (fxand n 4294967295)) z16 z16)))
+
+;; Build a list of n synthetic DevTapeTurn records (indices 0..n-1) for cap testing.
+(def- mk-tape-turns ((i i64) (n i64) (acc (list dt/DevTapeTurn))) -> (list dt/DevTapeTurn)
+  (if (>= i n)
+    (reverse acc)
+    (mk-tape-turns (+ i 1) n (cons (dt/make-devtapeturn i 1 100 i 0 (* i 16)) acc))))
+
+;; Verify Pure-Alien AMDP/AMBC/DevTape constants, reload prebody bounds, and DevTools 64-turn cap.
+(def- amdp-and-tape-parity-checks () -> i64
+  (let* ((max-bytes (dev/RELOAD-PREBODY-MAX))
+         (ok-min (dev/reload-check-prebody-len (mk-prebody-hdr 80)))
+         (ok-max (dev/reload-check-prebody-len (mk-prebody-hdr max-bytes)))
+         (bad-min (dev/reload-check-prebody-len (mk-prebody-hdr 79)))
+         (bad-max (dev/reload-check-prebody-len (mk-prebody-hdr (+ max-bytes 1))))
+         (bad-short (dev/reload-check-prebody-len (sub (mk-prebody-hdr 80) 0 59)))
+         (turns65 (mk-tape-turns 0 65 nil))
+         (snap (dt/make-devsnapshot "wave1c" 1 nil nil nil turns65))
+         (snap-json (dt/devtools-snapshot-json snap))
+         (exp-aln (dt/devtools-export-tape-test "wave1c" turns65)))
+    (check (= max-bytes 4194304) "AM_BC_MAX_BYTES / RELOAD-PREBODY-MAX == 4194304")
+    (check (= (anc/AM-BC-MAX-CONSTS) 65536) "AM_BC_MAX_CONSTS == 65536")
+    (check (= (anc/AM-BC-MAX-STRS) 65536) "AM_BC_MAX_STRS == 65536")
+    (check (= (dt/DEV-TAPE-MAX-TURNS) 64) "DEV-TAPE-MAX-TURNS == 64")
+    (check (and (res/ok-p ok-min) (= (res/ok-val ok-min) 80)) "prebody accepts exact min 80")
+    (check (and (res/ok-p ok-max) (= (res/ok-val ok-max) max-bytes)) "prebody accepts exact AM_BC_MAX_BYTES")
+    (check (and (res/err-p bad-min) (= (car (res/err-err bad-min)) (p/AM-ERR-INVALID)))
+           "prebody rejects 79 (< min)")
+    (check (and (res/err-p bad-max) (= (car (res/err-err bad-max)) (p/AM-ERR-INVALID)))
+           "prebody rejects AM_BC_MAX_BYTES + 1")
+    (check (and (res/err-p bad-short) (= (car (res/err-err bad-short)) (p/AM-ERR-INVALID)))
+           "prebody rejects truncated 59-byte header")
+    (check (= (dt/devtools-clamp-tape-idx 0 0) 0) "empty tape clamps to 0")
+    (check (= (dt/devtools-clamp-tape-idx 63 64) 63) "tape index 63 stays in bounds")
+    (check (= (dt/devtools-clamp-tape-idx 64 100) 63) "tape index clamps to DEV-TAPE-MAX-TURNS - 1")
+    (check (and (s/contains snap-json "\"turn\":63") (not (s/contains snap-json "\"turn\":64")))
+           "devtools-snapshot-json caps tape strictly at DEV-TAPE-MAX-TURNS (64)")
+    (check (and (s/contains exp-aln "(list 1 100 63 0 ") (not (s/contains exp-aln "(list 1 100 64 0 ")))
+           "devtools-export-tape-test caps exported turns strictly at DEV-TAPE-MAX-TURNS (64)")))
+
+;; Ephemeral C-ABI interop probe (must be C to _Static_assert C11 macros and call ext/touch/core/am_reload.c directly)
+;; testing live am_bc_apply_delta (amdpHeaderValid) and am_dev_tape_record (devTapeRecord), including a fully backed
+;; structurally valid AM_BC_MAX_BYTES + 1 AMDP fixture so only the AM_BC_MAX_BYTES guard rejects it.
+(def- c11-amdp-tape-probe-src () -> str
+  (cat "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "#include \"am_protocol.h\"\n"
+       "#include \"am_bc_spec.h\"\n"
+       "#include \"am_runtime.h\"\n"
+       "_Static_assert(AM_AMDP_MAGIC == 0x50444D41U, \"AM_AMDP_MAGIC\");\n"
+       "_Static_assert(AM_AMDP_VERSION == 1U, \"AM_AMDP_VERSION\");\n"
+       "_Static_assert(AM_AMDP_HDR_SIZE == 84U, \"AM_AMDP_HDR_SIZE\");\n"
+       "_Static_assert(AM_BC_MAX_BYTES == 4194304U, \"AM_BC_MAX_BYTES\");\n"
+       "_Static_assert(AM_BC_MAX_CONSTS == 65536U, \"AM_BC_MAX_CONSTS\");\n"
+       "_Static_assert(AM_BC_MAX_STRS == 65536U, \"AM_BC_MAX_STRS\");\n"
+       "_Static_assert(AM_BC_CONST_WIRE_SIZE == 12U, \"AM_BC_CONST_WIRE_SIZE\");\n"
+       "_Static_assert(AM_DEV_TAPE_MAX_TURNS == 64U, \"AM_DEV_TAPE_MAX_TURNS\");\n"
+       "_Static_assert(AM_DEV_TAPE_BUF_BYTES == 65536U, \"AM_DEV_TAPE_BUF_BYTES\");\n"
+       "static uint8_t *slurp(const char *p, size_t *out) {\n"
+       "  FILE *f = fopen(p, \"rb\"); if (!f) return NULL;\n"
+       "  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);\n"
+       "  if (n <= 0) { fclose(f); return NULL; }\n"
+       "  uint8_t *b = (uint8_t *)malloc((size_t)n);\n"
+       "  if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); fclose(f); return NULL; }\n"
+       "  fclose(f); *out = (size_t)n; return b;\n"
+       "}\n"
+       "static void wr16(uint8_t *p, uint16_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); }\n"
+       "static void wr32(uint8_t *p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }\n"
+       "static uint8_t *build_over_max_amdp(const uint8_t *ref_amdp, size_t *out_len) {\n"
+       "  const size_t n = (size_t)AM_BC_MAX_BYTES + 1U;\n"
+       "  uint8_t *buf = (uint8_t *)calloc(1, n); if (!buf) return NULL;\n"
+       "  wr32(buf, AM_AMDP_MAGIC); wr16(buf + 4, AM_AMDP_VERSION);\n"
+       "  memcpy(buf + 8, ref_amdp + 8, 32);\n"
+       "  wr32(buf + 72, 60000U); wr32(buf + 76, 23U); wr16(buf + 80, 1U);\n"
+       "  for (uint32_t i = 0; i < 60000U; ++i) buf[AM_AMDP_HDR_SIZE + 12U * i] = AM_CONST_I59;\n"
+       "  size_t pos = AM_AMDP_HDR_SIZE + 60000U * AM_BC_CONST_WIRE_SIZE;\n"
+       "  for (uint32_t i = 0; i < 23U; ++i) {\n"
+       "    uint32_t sl = (i < 22U) ? 65000U : 44117U;\n"
+       "    wr32(buf + pos, sl); memset(buf + pos + 4U, 'a', sl); pos += 4U + sl;\n"
+       "  }\n"
+       "  wr16(buf + pos, 0U); wr16(buf + pos + 2U, 0U); wr16(buf + pos + 4U, 0U);\n"
+       "  wr16(buf + pos + 6U, 0U); wr32(buf + pos + 8U, 500000U);\n"
+       "  pos += 12U + 500000U * 4U;\n"
+       "  if (pos != n) { free(buf); return NULL; }\n"
+       "  *out_len = n; return buf;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc != 4) return 2;\n"
+       "  size_t bl=0, tl=0, dl=0, over_len=0;\n"
+       "  uint8_t *base=slurp(argv[1],&bl), *tgt=slurp(argv[2],&tl), *amdp=slurp(argv[3],&dl);\n"
+       "  const size_t out_cap = (size_t)AM_BC_MAX_BYTES + 262144U;\n"
+       "  uint8_t *out=(uint8_t *)calloc(1, out_cap);\n"
+       "  if (!base || !tgt || !amdp || !out || dl < AM_AMDP_HDR_SIZE) return 3;\n"
+       "  size_t ol = 0;\n"
+       "  if (am_bc_apply_delta(base, bl, amdp, dl, out, AM_BC_MAX_BYTES, &ol) != AM_OK) return 10;\n"
+       "  if (ol != tl || memcmp(out, tgt, tl) != 0) return 11;\n"
+       "  uint8_t *bad = (uint8_t *)malloc(dl); if (!bad) return 12;\n"
+       "  memcpy(bad, amdp, dl); wr32(bad, AM_AMDP_MAGIC ^ 1U);\n"
+       "  if (am_bc_apply_delta(base, bl, bad, dl, out, AM_BC_MAX_BYTES, &ol) != AM_ERR_INVALID) return 13;\n"
+       "  memcpy(bad, amdp, dl); wr16(bad + 4, 2);\n"
+       "  if (am_bc_apply_delta(base, bl, bad, dl, out, AM_BC_MAX_BYTES, &ol) != AM_ERR_INVALID) return 14;\n"
+       "  memcpy(bad, amdp, dl); wr16(bad + 6, 1);\n"
+       "  if (am_bc_apply_delta(base, bl, bad, dl, out, AM_BC_MAX_BYTES, &ol) != AM_ERR_INVALID) return 15;\n"
+       "  memcpy(bad, amdp, dl); wr16(bad + 82, 1);\n"
+       "  if (am_bc_apply_delta(base, bl, bad, dl, out, AM_BC_MAX_BYTES, &ol) != AM_ERR_INVALID) return 16;\n"
+       "  if (am_bc_apply_delta(base, bl, amdp, AM_AMDP_HDR_SIZE - 1U, out, AM_BC_MAX_BYTES, &ol) != AM_ERR_INVALID) return 17;\n"
+       "  uint8_t *over = build_over_max_amdp(amdp, &over_len); if (!over) return 31;\n"
+       "  if (am_bc_apply_delta(base, bl, over, over_len, out, out_cap, &ol) != AM_ERR_INVALID) return 18;\n"
+       "  memcpy(bad, amdp, dl); wr32(bad + 72, AM_BC_MAX_CONSTS + 1U);\n"
+       "  if (am_bc_apply_delta(base, bl, bad, dl, out, AM_BC_MAX_BYTES, &ol) >= 0) return 19;\n"
+       "  memcpy(bad, amdp, dl); wr32(bad + 76, AM_BC_MAX_STRS + 1U);\n"
+       "  if (am_bc_apply_delta(base, bl, bad, dl, out, AM_BC_MAX_BYTES, &ol) >= 0) return 20;\n"
+       "  AmDevTape *tp = (AmDevTape *)calloc(1, sizeof(AmDevTape));\n"
+       "  if (!tp) return 21;\n"
+       "  am_dev_tape_init(tp);\n"
+       "  uint8_t ev[4] = {1, 2, 3, 4};\n"
+       "  if (am_dev_tape_record(tp, ev, 0) != AM_ERR_INVALID || tp->turn_count != 0 || tp->ev_used != 0) return 22;\n"
+       "  for (uint32_t i = 0; i < AM_DEV_TAPE_MAX_TURNS; ++i) {\n"
+       "    if (am_dev_tape_record(tp, ev, sizeof(ev)) != AM_OK) return 23;\n"
+       "    if (tp->turn_count != i + 1U || tp->ev_off[i] != i * 4U || tp->ev_len[i] != 4U || tp->ev_used != (i + 1U) * 4U) return 24;\n"
+       "  }\n"
+       "  if (am_dev_tape_record(tp, ev, sizeof(ev)) != AM_ERR_STATE_TOO_LARGE) return 25;\n"
+       "  if (tp->turn_count != AM_DEV_TAPE_MAX_TURNS || tp->ev_used != AM_DEV_TAPE_MAX_TURNS * 4U) return 26;\n"
+       "  am_dev_tape_init(tp);\n"
+       "  uint8_t *big = (uint8_t *)calloc(1, AM_DEV_TAPE_BUF_BYTES + 1U);\n"
+       "  if (!big) return 27;\n"
+       "  if (am_dev_tape_record(tp, big, AM_DEV_TAPE_BUF_BYTES + 1U) != AM_ERR_INVALID || tp->turn_count != 0) return 28;\n"
+       "  if (am_dev_tape_record(tp, big, AM_DEV_TAPE_BUF_BYTES) != AM_OK || tp->ev_used != AM_DEV_TAPE_BUF_BYTES) return 29;\n"
+       "  if (am_dev_tape_record(tp, ev, 1) != AM_ERR_STATE_TOO_LARGE || tp->turn_count != 1 || tp->ev_used != AM_DEV_TAPE_BUF_BYTES) return 30;\n"
+       "  free(big); free(tp); free(over); free(bad); free(out); free(amdp); free(tgt); free(base);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Build Lean 4 parity assertions evaluating AlienTouch.amdpHeaderValid and AlienTouch.devTapeRecord
+;; on the exact same live base AMBC / AMDP delta and DevTape vectors exercised against C11.
+(def- lean-diff-vectors-suffix ((base-c i64) (base-s i64) (base-f i64) (new-c i64) (new-s i64) (pat-f i64) (dlen i64)) -> str
+  (let* ((bc (str base-c))
+         (bs (str base-s))
+         (bf (str base-f))
+         (nc (str new-c))
+         (ns (str new-s))
+         (pf (str pat-f))
+         (dl (str dlen))
+         (unfold "by unfold amdpHeaderValid AM_AMDP_MAGIC AM_AMDP_VERSION AM_AMDP_HDR_SIZE AM_BC_MAX_BYTES AM_BC_MAX_CONSTS AM_BC_MAX_STRS AM_BC_CONST_WIRE_SIZE; decide"))
+    (cat "\nnamespace AlienTouchDiffVectors\nopen AlienTouch\n"
+         "private def recN : Nat -> DevTape -> List Nat -> Option DevTape\n"
+         "  | 0, tp, _ => some tp\n"
+         "  | n + 1, tp, p => match devTapeRecord tp p with | none => none | some tp' => recN n tp' p\n"
+         "private def turnsOk : Nat -> List DevTapeTurn -> Bool\n"
+         "  | _, [] => true\n"
+         "  | i, tr :: rest => (tr.turnIdx == i && tr.byteOff == i * 4 && tr.byteLen == 4) && turnsOk (i + 1) rest\n"
+         "example : amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 0, reserved := 0, "
+         "newConstCount := " nc ", newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf " := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D40, version := 1, flags := 0, reserved := 0, "
+         "newConstCount := " nc ", newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 2, flags := 0, reserved := 0, "
+         "newConstCount := " nc ", newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 1, reserved := 0, "
+         "newConstCount := " nc ", newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 0, reserved := 1, "
+         "newConstCount := " nc ", newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 0, reserved := 0, "
+         "newConstCount := " nc ", newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := 83 } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 0, reserved := 0, "
+         "newConstCount := 60000, newStrCount := 23, patchedFnCount := 1, totalBytes := 4194305 } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 0, reserved := 0, "
+         "newConstCount := 65537, newStrCount := " ns ", patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : Not (amdpHeaderValid { magic := 0x50444D41, version := 1, flags := 0, reserved := 0, "
+         "newConstCount := " nc ", newStrCount := 65537, patchedFnCount := " pf ", totalBytes := " dl " } "
+         bc " " bs " " bf ") := " unfold "\n"
+         "example : devTapeRecord devTapeEmpty [] = none := rfl\n"
+         "example : (match recN 64 devTapeEmpty [1, 2, 3, 4] with\n"
+         "  | some t64 => t64.turns.length == 64 && t64.evUsed == 256 &&\n"
+         "      (devTapeRecord t64 [1, 2, 3, 4]).isNone && turnsOk 0 t64.turns\n"
+         "  | none => false) = true := rfl\n"
+         "example (p : List Nat) (hp : p.length = 65537) : devTapeRecord devTapeEmpty p = none := by\n"
+         "  simp [devTapeRecord, devTapeEmpty, AM_DEV_TAPE_MAX_TURNS, AM_DEV_TAPE_BUF_BYTES, hp]\n"
+         "example (p : List Nat) (hp : p.length = 65536) :\n"
+         "    (devTapeRecord devTapeEmpty p).map (fun t => (t.turns.length, t.evUsed)) = some (1, 65536) := by\n"
+         "  simp [devTapeRecord, devTapeEmpty, AM_DEV_TAPE_MAX_TURNS, AM_DEV_TAPE_BUF_BYTES, hp]\n"
+         "example (p : List Nat) (hp : p.length = 65536) :\n"
+         "    (devTapeRecord devTapeEmpty p).bind (fun t => devTapeRecord t [1]) = none := by\n"
+         "  simp [devTapeRecord, devTapeEmpty, AM_DEV_TAPE_MAX_TURNS, AM_DEV_TAPE_BUF_BYTES, hp]\n"
+         "end AlienTouchDiffVectors\n")))
+
+;; Run Lean 4 directly on a temp copy of lib/touch/verify_touch_theorems.lean plus exact vector parity assertions.
+(def- lean-amdp-tape-diff-check ((dir str) (lean str) (base-ambc str) (delta str)) -> i64 (!fs !exec)
+  (let* ((tmp-lean (cat dir "/verify_touch_diff_vectors.lean"))
+         (orig (read-file "lib/touch/verify_touch_theorems.lean"))
+         (suffix (lean-diff-vectors-suffix
+                   (bytes-u32-at base-ambc 24) (bytes-u32-at base-ambc 28) (bytes-u16-at base-ambc 32)
+                   (bytes-u32-at delta 72) (bytes-u32-at delta 76) (bytes-u16-at delta 80) (len delta))))
+    (write-file tmp-lean (cat orig suffix))
+    (let ((r (sh/exec-cmd (list lean "-DwarningAsError=true" tmp-lean) "")))
+      (check (= (at r 0) 0)
+             (cat "Wave 1C Lean amdpHeaderValid/devTapeRecord vector parity failed: " (at r 1) (at r 2))))))
+
+;; Compile and run the C11 differential probe against unmodified am_reload.c plus two guard controls:
+;; Control A relaxes only the output `need > AM_BC_MAX_BYTES` check (must still pass via `amdp_len > AM_BC_MAX_BYTES`);
+;; Control B also relaxes `amdp_len > AM_BC_MAX_BYTES` (must fail at check 18).
+(def- run-c11-amdp-probe ((dir str) (cc str) (base-p str) (tgt-p str) (amdp-p str)) -> i64 (!fs !exec)
+  (let* ((c-p (cat dir "/amdp_tape_diff.c"))
+         (bin-p (cat dir "/amdp_tape_diff"))
+         (ctrl-a-c (cat dir "/am_reload_ctrl_a.c"))
+         (ctrl-a-bin (cat dir "/amdp_tape_diff_ctrl_a"))
+         (ctrl-b-c (cat dir "/am_reload_ctrl_b.c"))
+         (ctrl-b-bin (cat dir "/amdp_tape_diff_ctrl_b"))
+         (common (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+                       "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
+                       "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+                       "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+         (_ (write-file c-p (c11-amdp-tape-probe-src)))
+         (comp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p "ext/touch/core/am_reload.c")
+                                    (append common (list "-o" bin-p))) ""))
+         (_ (check (= (at comp 0) 0) (cat "Wave 1C C11 diff probe compile failed: " (at comp 1) (at comp 2))))
+         (run (sh/exec-cmd (list bin-p base-p tgt-p amdp-p) ""))
+         (_ (check (= (at run 0) 0)
+                   (cat "Wave 1C C11 am_bc_apply_delta/am_dev_tape_record diff probe failed (rc="
+                        (str (at run 0)) "): " (at run 1) (at run 2))))
+         (orig-rl (read-file "ext/touch/core/am_reload.c"))
+         (ctrl-a-src (s/replace-all orig-rl "if (need > AM_BC_MAX_BYTES) return AM_ERR_INVALID;"
+                                    "if (need > (AM_BC_MAX_BYTES + 262144U)) return AM_ERR_INVALID;"))
+         (ctrl-b-src (s/replace-all ctrl-a-src "amdp_len > AM_BC_MAX_BYTES"
+                                    "amdp_len > (AM_BC_MAX_BYTES + 262144U)")))
+    (check (not (equal orig-rl ctrl-a-src)) "am_reload.c AM_BC_MAX_BYTES output need guard must exist")
+    (check (not (equal ctrl-a-src ctrl-b-src)) "am_reload.c AM_BC_MAX_BYTES input header guard must exist")
+    (write-file ctrl-a-c ctrl-a-src)
+    (write-file ctrl-b-c ctrl-b-src)
+    (let* ((acomp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p ctrl-a-c)
+                                       (append common (list "-o" ctrl-a-bin))) ""))
+           (_ (check (= (at acomp 0) 0) (cat "Wave 1C C11 Control A compile failed: " (at acomp 1) (at acomp 2))))
+           (arun (sh/exec-cmd (list ctrl-a-bin base-p tgt-p amdp-p) ""))
+           (_ (check (= (at arun 0) 0)
+                     (cat "Wave 1C C11 Control A (input guard intact, output guard relaxed) must pass, got rc="
+                          (str (at arun 0)))))
+           (bcomp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p ctrl-b-c)
+                                       (append common (list "-o" ctrl-b-bin))) ""))
+           (_ (check (= (at bcomp 0) 0) (cat "Wave 1C C11 Control B compile failed: " (at bcomp 1) (at bcomp 2))))
+           (brun (sh/exec-cmd (list ctrl-b-bin base-p tgt-p amdp-p) "")))
+      (check (= (at brun 0) 18)
+             (cat "Wave 1C C11 Control B (input+output guards relaxed) must fail at check 18, got rc="
+                  (str (at brun 0)))))))
+
+;; Emit a live 84-byte+ AMDP v1 patch via inc_compile and run differential positive/negative vectors
+;; against both compiled C11 (am_bc_apply_delta / am_dev_tape_record) and Lean 4 (amdpHeaderValid / devTapeRecord).
+(def- c11-amdp-and-tape-diff-check ((dir str) (lean-opt (? str))) -> i64 (!io !fs !exec)
+  (let* ((app0 (cat "(struct State (count i64))\n"
+                    "(def- step ((x i64)) -> i64 (+ x 1))\n"
+                    "(def init () (make-State 0))\n"
+                    "(def update ((s State) (e Event)) (cons (make-State (step (State-count s))) nil))\n"
+                    "(def view ((s State)) (v-text 1 (default-style) (int->str (State-count s))))\n"))
+         (app1 (s/replace-all app0 "(+ x 1)" "(+ x 2)")))
+    (match (inc/inc-init app0)
+      ((inc/IncErr c msg) (error (cat "Wave 1C: inc-init failed: " (str c) " " msg)))
+      ((inc/IncOk sess base-ambc _ _)
+       (match (inc/inc-update sess app1)
+         ((inc/IncErr c msg) (error (cat "Wave 1C: inc-update failed: " (str c) " " msg)))
+         ((inc/IncOk _ tgt-ambc delta stats)
+          (let* ((base-p (cat dir "/base.ambc"))
+                 (tgt-p (cat dir "/tgt.ambc"))
+                 (amdp-p (cat dir "/delta.amdp"))
+                 (cc (or (sh/sys-which "clang") (sh/sys-which "cc"))))
+            (check (= (inc/incstats-mode stats) (inc/INC-MODE-FAST)) "inc-update emitted AMDP fast delta")
+            (check (and (>= (len delta) 84) (<= (len delta) 4194304)) "AMDP delta size within 84..AM_BC_MAX_BYTES")
+            (check (and (equal (sub delta 0 4) "AMDP") (= (bytes-u32-at delta 4) 1) (= (bytes-u16-at delta 82) 0))
+                   "AMDP 84-byte header magic/version/flags/reserved match amdpHeaderValid")
+            (write-file base-p base-ambc)
+            (write-file tgt-p tgt-ambc)
+            (write-file amdp-p delta)
+            (if (null cc)
+              (print "[SKIP] Wave 1C C11 am_bc_apply_delta/am_dev_tape_record diff probe: clang/cc not found")
+              (run-c11-amdp-probe dir cc base-p tgt-p amdp-p))
+            (if (stringp lean-opt)
+              (lean-amdp-tape-diff-check dir lean-opt base-ambc delta)
+              0))))))))
 
 ;; Break the equality boundary in a private temporary copy, not the verified source.
 (def- mutation-check ((dir str)) -> i64 (!fs !exec)
@@ -264,6 +559,7 @@
 ;; with `--require-lean` a missing lean fails closed with status 1 instead.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (runtime-checks)
+  (amdp-and-tape-parity-checks)
   (window-ast-check)
   (layout-v2-ast-check)
   (audit-regressions)
@@ -271,11 +567,14 @@
         (missing (missing-tool (list "build/alien" "build/alien-compiler" "build/alien-verify" "build/alien-run"
                                     "/usr/bin/env" "/bin/sh" "/usr/bin/mktemp" "/bin/chmod" "/bin/rm"))))
     (if (equal missing "")
-      (progn
-        (sh/with-temp-dir "alien-touch-wave1c" mutation-check)
-        (let ((lean (sh/find-lean)))
-          (cond
-            ((stringp lean)
+      (let ((lean (sh/find-lean)))
+        (sh/with-temp-dir "alien-touch-wave1c"
+          (lambda ((dir str))
+            (progn
+              (mutation-check dir)
+              (c11-amdp-and-tape-diff-check dir lean))))
+        (cond
+          ((stringp lean)
              (progn
                (lean-check lean)
                (print "[PASS] Wave 1C protocol, layout AST, native mutation and Lean proof gate audit")
@@ -284,10 +583,10 @@
              (progn
                (print "[FAIL] Wave 1C Lean theorem audit: lean not found (--require-lean)")
                1))
-            (t
-             (progn
-               (print "[SKIP] Wave 1C Lean theorem audit: lean not found")
-               77)))))
+          (t
+           (progn
+             (print "[SKIP] Wave 1C Lean theorem audit: lean not found")
+             77))))
       (progn
         (print (cat "[SKIP] Wave 1C native mutation: " missing " not found"))
         1))))

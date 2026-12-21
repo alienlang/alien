@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 -- bench/verify/audio_rt/AdspHelpers.lean -- Lean 4 proofs over the mechanically extracted pure Alien
 -- reference model of the polyphonic voice allocator (lib/audio_rt/voice_alloc.aln; design section 6.4).
 -- Imports only the allowlisted AlienPrelude. The extracted definitions between the BEGIN/END markers are

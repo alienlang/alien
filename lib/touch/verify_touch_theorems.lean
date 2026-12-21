@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: lib/touch/verify_touch_theorems.pins
 /-! Integer model of TOUCH §4.2. Divisions use `Int.ediv`; on the
 accepted branch every runtime dividend is nonnegative, so truncating and
 Euclidean division agree. The model does not assume C11 equivalence. -/
@@ -1342,7 +1344,7 @@ structure AmdpHeader where
 def AM_AMDP_MAGIC : Nat := 0x50444D41
 def AM_AMDP_VERSION : Nat := 1
 def AM_AMDP_HDR_SIZE : Nat := 84
-def AM_BC_MAX_BYTES : Nat := 4 * 1024 * 1024
+def AM_BC_MAX_BYTES : Nat := 4194304
 def AM_BC_MAX_CONSTS : Nat := 65536
 def AM_BC_MAX_STRS : Nat := 65536
 def AM_BC_CONST_WIRE_SIZE : Nat := 12

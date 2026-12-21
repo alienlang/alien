@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   AdspWave345.lean -- Machine-checked Lean 4.36.0 transition-system and bounds proofs for Alien Audio DSP
   (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.2, 6.4, 7.4, 8.5, and 9).
