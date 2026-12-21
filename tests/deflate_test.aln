@@ -3765,7 +3765,7 @@
          (src (cat (bytes-byte 1) (bytes-byte 16) (bytes-byte 0) (bytes-byte 0)))
          ((out !u8-vec) (u8-vec-make 512 0))
          ((res !u8-vec) (dinf/fused-run-block! src (len src) 0 0 0 out 5 100 tab (i32-vec-ref tab 7133)))
-         (st (u8-vec-u32-at res (fx+ (fx- (u8-vec-len res) 40) 24))))
+         (st (u8-vec-u32-at res (fx+ (fx- (u8-vec-len res) 40) 20))))
     (fx= st 7)))
 
 ;; Wave-8B-Inf regressions: Mode-0 1x32B ymm ln<=min(31,dist) & overlap boundaries (all >= 512 B compressed -> fused entry),
