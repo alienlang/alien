@@ -3739,5 +3739,262 @@
             (t
              (let* ((e1 (xav-fp-widening-test n))
                     (e2 (if (equal e1 "") (xav-fpx-sol-m1-test) e1))
-                    (e3 (if (equal e2 "") (xav-fp-sr-inv-kill-test n) e2)))
-               (if (equal e3 "") (xav-fpx-tier3-dag-test) e3)))))))))
+                    (e3 (if (equal e2 "") (xav-fp-sr-inv-kill-test n) e2))
+                    (e4 (if (equal e3 "") (xav-fpx-tier3-dag-test) e3)))
+               (if (equal e4 "") (xav-bcs-x64-regress-test) e4)))))))))
+
+;; Helper building an AArch64 MIR function entry for synthetic `-v1` verifier fixtures.
+(def- xav-bcs-v2-fn ((fnm str) (ngc i64) (fsz i64) (insts list)) -> list
+  (list fnm ngc fsz t insts))
+
+;; Build a matching AIR-L `(func ...)` list for every MIR entry in `fns`.
+(def- xav-bcs-air-fns ((fns list)) -> list
+  (if (null fns)
+    nil
+    (cons (list 'func (string-to-symbol (nth 0 (car fns)))
+            '((a val) (b val) (c val) (d val)) '-> '(val) '(attrs)
+            '(block b0 ((a val) (b val) (c val) (d val))
+               (= (v0 val) (h.const (data str_0))) (ret v0)))
+      (xav-bcs-air-fns (cdr fns)))))
+
+;; Helper wrapping an AArch64 MIR function list in a dump carrying `str_0 = "abcdefgh"`
+;; with a valid `-v2` `csp-v1` seed function so `xlens["xstr_0"] = 8` is verified.
+(def- xav-bcs-v2-dump ((fns list)) -> list
+  (let ((seed-mir
+          (list "xfn_xstr_seed" 0 32 t
+            '((lbl "xfn_xstr_seed") (adr-lbl-add 0 "xstr_0" 2) (ret))
+            nil
+            '(ev 1
+               (csp-v1 0 -1
+                 (imap (fn xfn_xstr_seed) (0 0 main 0 2) (0 1 main 2 3))
+                 (def) (use) (calls))
+               (tier2-v1 (sig (params val val val val) (rets val) legacy)
+                 (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2) (3 val gpr 3))
+                 0 0 (entry-copy 0 0) (calls))))))
+    (list 'xa-air-a64-mir-dump "a64-test" nil
+      (append '(air-module m (data str_0 string "abcdefgh"))
+        (xav-bcs-air-fns (cons seed-mir fns)))
+      (cons seed-mir fns))))
+
+;; Build AArch64 caller passing `xstr_0 + 2` in `x0` and `x1 = 0` to `callee`.
+(def- xav-bcs-caller-fn ((cname str) (callee str)) -> list
+  (xav-bcs-v2-fn cname 0 32
+    (list (list 'lbl cname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+      '(adr-lbl-add 0 "xstr_0" 2) '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0)
+      (list 'bl callee) '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+
+;; Verify x86-64 `rt_b_string_append` tag-2 `[r + 6]` raw-load soundness (pos + 2 negs).
+(def- xav-x64-strlen-raw-test ((rt list)) -> str
+  (let* ((mk (lambda ((fnm str) (body list)) -> list
+               (list 'xa-air-mir-dump-v2 "m4b" nil nil
+                 (list (list fnm 2 32 t
+                         (append (list (list 0 fnm) '(18 5) '(1 5 4) '(20 2) '(12 4 24)
+                                       '(4 11 7) '(3 4 8 11) '(3 4 16 11))
+                           (append body '((1 4 5) (19 5) (21))))
+                         nil '(ev 1))))))
+         (pos (mk "xfn_sl_pos"
+                '((4 7 1) (14 6 4 8) (9 "rt_b_string_append") (1 8 0) (2 1 8 6)
+                  (12 1 1) (34 1 3) (1 7 8) (1 6 1) (9 "rt_b_char_code_at"))))
+         (neg (mk "xfn_sl_neg"
+                '((4 7 1) (14 6 4 8) (9 "rt_b_string_append") (1 8 0) (2 1 8 6)
+                  (1 7 8) (1 6 1) (9 "rt_b_char_code_at"))))
+         (neg2 (mk "xfn_sl_neg2"
+                 '((4 7 7) (4 6 0) (9 "rt_b_vec_ref") (1 8 0) (2 1 8 6)
+                   (12 1 1) (34 1 3) (1 7 8) (1 6 1) (9 "rt_b_char_code_at")))))
+    (bind (ok1 m1 _a1 _f1 _i1) (xav-verify-air-form-rt pos rt)
+      (bind (ok2 m2 _a2 _f2 _i2) (xav-verify-air-form-rt neg rt)
+        (bind (ok3 _m3 _a3 _f3 _i3) (xav-verify-air-form-rt neg2 rt)
+          (cond
+            ((not ok1) (cat "x64-strlen-raw pos rejected: " m1))
+            (ok2 "x64-strlen-raw neg unsoundly accepted raw [str+6]")
+            ((not (xav-str-contains-p m2 "raw/unboxed value passed in rsi"))
+             (cat "x64-strlen-raw neg wrong msg: " m2))
+            (ok3 "x64-strlen-raw neg2 accepted non-string rt_b_vec_ref [r+6]")
+            (t "")))))))
+
+;; Verify AArch64 far frame-slot `[x29-368]` BCS read, `far-x16-save`, and 4 negative controls.
+(def- xav-a64-bcs-far-slot-test ((rt list)) -> str
+  (let* ((mk (lambda ((tag str) (mid list) (epil list)) -> list
+               (let ((gn (cat "xfn_fs_" tag)))
+                 (xav-bcs-v2-dump
+                   (list (xav-bcs-caller-fn (cat "xfn_fsc_" tag) gn)
+                     (xav-bcs-v2-fn gn 0 432
+                       (append
+                         (list (list 'lbl gn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                           '(sub-i 31 31 400) '(stur-x 0 29 -48) '(ldur-x 16 29 -48)
+                           '(ldur-x 16 16 6) '(sub-i 17 29 368) '(str-x 16 17 0)
+                           '(sub-i 17 29 376) '(str-x 2 17 0) '(lbl ".Lbody"))
+                         (append mid
+                           (append
+                             '((sbfm 0 1 3 63) (sub-i 16 29 368) (ldr-x 16 16 0)
+                               (cmp-r 0 16) (bcond "cs" ".Loob") (add-i 1 0 3)
+                               (sub-i 16 29 368) (ldr-x 16 16 0) (cmp-r 1 16)
+                               (bcond "cs" ".Loob") (ldur-x 16 29 -48) (add-i 16 16 14)
+                               (ldr-rw 0 16 0 0) (str-x 2 0 0) (lbl ".Loob") (movz 0 7 0))
+                             epil)))))))))
+         (ok-mid '((sub-i 31 31 16) (str-x 16 31 0) (sub-i 16 29 384)
+                   (str-x 2 16 0) (ldr-x 16 31 0) (add-i 31 31 16)))
+         (ok-ep '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (pos (mk "p" ok-mid ok-ep))
+         (n1 (mk "n1" '((sub-i 17 29 368) (str-x 2 17 0)) ok-ep))
+         (n2 (mk "n2" '((stur-x 2 17 -8)) ok-ep))
+         (n3 (mk "n3" (cons '(add-i 31 31 64) ok-mid) ok-ep))
+         (n4 (mk "n4" ok-mid
+               '((mov-rr 31 29) (ldp-post 29 30 31 2) (b ".Lloc")
+                 (lbl ".Lloc") (ret)))))
+    (bind (okp mp _a _b _c) (xav-a64-verify-form-rt pos rt)
+      (bind (ok1 _m1 _a1 _b1 _c1) (xav-a64-verify-form-rt n1 rt)
+        (bind (ok2 _m2 _a2 _b2 _c2) (xav-a64-verify-form-rt n2 rt)
+          (bind (ok3 _m3 _a3 _b3 _c3) (xav-a64-verify-form-rt n3 rt)
+            (bind (ok4 _m4 _a4 _b4 _c4) (xav-a64-verify-form-rt n4 rt)
+              (cond
+                ((not okp) (cat "bcs-far-slot pos rejected: " mp))
+                (ok1 "bcs-far-slot neg1 clobbered slot accepted")
+                (ok2 "bcs-far-slot neg2 reused x17 alias accepted")
+                (ok3 "bcs-far-slot neg3 raised sp before x16-save accepted")
+                (ok4 "bcs-far-slot neg4 local branch after epilogue accepted")
+                (t "")))))))))
+
+;; Verify AArch64 split-merge (`pj <= ecut` + `mov-rr`) and `off==13, w==4` (`sub-i 1`) checks.
+(def- xav-a64-bcs-split-off13-test ((rt list)) -> str
+  (let* ((mk-sm (lambda ((tag str) (hi-chk list)) -> list
+                  (let ((gn (cat "xfn_sm_" tag)))
+                    (xav-bcs-v2-dump
+                      (list (xav-bcs-caller-fn (cat "xfn_smc_" tag) gn)
+                        (xav-bcs-v2-fn gn 0 128
+                          (append
+                            (list (list 'lbl gn) '(sbfm 12 1 3 63) '(ldur-x 11 0 6)
+                              '(cmp-r 12 11) '(bcond "cs" ".Loob"))
+                            (append hi-chk
+                              '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96)
+                                (stp-off 19 20 29 -2) (stp-off 21 22 29 -4)
+                                (stp-off 23 24 29 -6) (stur-x 25 29 -56)
+                                (mov-rr 20 0) (mov-rr 21 1) (mov-rr 19 3)
+                                (mov-rr 1 12) (b ".Lm")
+                                (lbl ".Llp") (sbfm 1 21 3 63) (ldur-x 2 20 6)
+                                (cmp-r 1 2) (bcond "cs" ".Loo2") (add-i 4 1 3)
+                                (cmp-r 4 2) (bcond "cs" ".Loo2")
+                                (lbl ".Lm") (add-i 16 20 14) (ldr-rw 23 16 1 0)
+                                (str-x 2 23 0) (cbnz 21 ".Llp")
+                                (lbl ".Loo2") (ldp-off 19 20 29 -2) (ldp-off 21 22 29 -4)
+                                (ldp-off 23 24 29 -6) (ldur-x 25 29 -56)
+                                (mov-rr 31 29) (ldp-post 29 30 31 2)
+                                (lbl ".Loob") (movz 0 7 0) (ret))))))))))
+         (mk-o13 (lambda ((tag str) (lo-chk list)) -> list
+                   (let ((gn (cat "xfn_o13_" tag)))
+                     (xav-bcs-v2-dump
+                       (list (xav-bcs-caller-fn (cat "xfn_o13c_" tag) gn)
+                         (xav-bcs-v2-fn gn 0 32
+                           (append
+                             (list (list 'lbl gn) '(sbfm 5 1 3 63) '(ldur-x 6 0 6))
+                             (append lo-chk
+                               '((add-i 4 5 2) (cmp-r 4 6) (bcond "cs" ".Le")
+                                 (add-i 16 0 13) (ldr-rw 4 16 5 0) (str-x 2 4 0)
+                                 (lbl ".Le") (movz 0 7 0) (ret))))))))))
+         (sp (mk-sm "p" '((add-i 13 12 3) (cmp-r 13 11) (bcond "cs" ".Loob"))))
+         (sn (mk-sm "n" nil))
+         (op (mk-o13 "p" '((sub-i 4 5 1) (cmp-r 4 6) (bcond "cs" ".Le"))))
+         (on1 (mk-o13 "n1" '((cmp-r 5 6) (bcond "cs" ".Le"))))
+         (on2 (mk-o13 "n2" '((sub-i 5 5 1) (cmp-r 5 6) (bcond "cs" ".Le")))))
+    (bind (ok1 m1 _a1 _b1 _c1) (xav-a64-verify-form-rt sp rt)
+      (bind (ok2 _m2 _a2 _b2 _c2) (xav-a64-verify-form-rt sn rt)
+        (bind (ok3 m3 _a3 _b3 _c3) (xav-a64-verify-form-rt op rt)
+          (bind (ok4 _m4 _a4 _b4 _c4) (xav-a64-verify-form-rt on1 rt)
+            (bind (ok5 _m5 _a5 _b5 _c5) (xav-a64-verify-form-rt on2 rt)
+              (cond
+                ((not ok1) (cat "bcs-split-merge pos rejected: " m1))
+                (ok2 "bcs-split-merge neg missing hi-chk accepted")
+                ((not ok3) (cat "bcs-off13-w4 pos rejected: " m3))
+                (ok4 "bcs-off13-w4 neg without sub-i 1 accepted")
+                (ok5 "bcs-off13-w4 neg self-clobber sub-i accepted")
+                (t "")))))))))
+
+;; Verify sub-block reach + `orig-reg` across `bl`, call-str-consts + far `4000+off` spill,
+;; and `rt_b_crc32_ieee_str` GC fixnum return.
+(def- xav-a64-bcs-reach-callstr-test ((rt list)) -> str
+  (let* ((mk-n (lambda ((tag str) (clob list)) -> list
+                 (let ((gn (cat "xfn_nr_" tag)) (hn (cat "xfn_nh_" tag)))
+                   (xav-bcs-v2-dump
+                     (list (xav-bcs-caller-fn (cat "xfn_nc_" tag) gn)
+                       (xav-bcs-v2-fn hn 0 32 (list (list 'lbl hn) '(movz 0 0 0) '(ret)))
+                       (xav-bcs-v2-fn gn 0 48
+                         (append
+                           (list (list 'lbl gn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                             '(sub-i 31 31 32) '(stp-off 19 20 29 -2)
+                             '(mov-rr 19 0) '(mov-rr 20 1))
+                           (append clob
+                             (list '(cmp-i 2 8) '(bcond "eq" ".L1") (list 'bl hn)
+                               '(sbfm 20 20 3 63) '(ldur-x 1 19 6) '(cmp-r 20 1)
+                               '(bcond "cs" ".Lw1") '(lbl ".Lm1") '(add-i 16 19 14)
+                               '(ldr-rb 1 16 20 0) '(str-x 0 1 0) '(b ".Lx")
+                               '(lbl ".L1") '(sbfm 20 20 3 63) '(ldur-x 0 0 6)
+                               '(cmp-r 20 0) '(bcond "cs" ".Lw2") '(lbl ".Lm2")
+                               '(add-i 16 19 14) '(ldr-rb 0 16 20 0) '(str-x 2 0 0)
+                               '(lbl ".Lx") '(ldp-off 19 20 29 -2) '(mov-rr 31 29)
+                               '(ldp-post 29 30 31 2) '(movz 0 7 0) '(ret)
+                               '(lbl ".Lw1") '(add-r 20 20 1) '(cmp-r 20 1)
+                               '(bcond "cc" ".Lm1") '(b ".Lx")
+                               '(lbl ".Lw2") '(add-r 20 20 0) '(cmp-r 20 0)
+                               '(bcond "cc" ".Lm2") '(b ".Lx"))))))))))
+         (mk-cs (lambda ((tag str) (sh list) (clob list)) -> list
+                  (let ((idn (cat "xfn_id_" tag)) (ocn (cat "xfn_oc_" tag)))
+                    (xav-bcs-v2-dump
+                      (list
+                        (xav-bcs-v2-fn idn 0 32
+                          (append (list (list 'lbl idn)) (append sh '((ret)))))
+                        (xav-bcs-v2-fn ocn 0 32
+                          (list (list 'lbl ocn) '(sbfm 1 1 3 63) '(ldur-x 2 0 6)
+                            '(cmp-r 1 2) '(bcond "cs" ".Le") '(add-i 16 0 14)
+                            '(ldr-rb 2 16 1 0) '(str-x 1 2 0) '(lbl ".Le")
+                            '(movz 0 7 0) '(ret)))
+                        (xav-bcs-v2-fn (cat "xfn_cc_" tag) 0 320
+                          (append
+                            (list (list 'lbl (cat "xfn_cc_" tag)) '(stp-pre 29 30 31 -2)
+                              '(mov-rr 29 31) '(sub-i 31 31 304)
+                              '(adr-lbl-add 0 "xstr_0" 2) (list 'bl idn)
+                              '(sub-i 17 29 280) '(str-x 0 17 0) '(movz 0 16 0)
+                              '(bl "rt_alloc"))
+                            (append clob
+                              (list '(sub-i 0 29 280) '(ldr-x 0 0 0) '(movz 1 0 0)
+                                '(movz 3 7 0) (list 'bl ocn) '(movz 0 7 0)
+                                '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))))))))
+         (crc-d (xav-bcs-v2-dump
+                  (list
+                    (xav-bcs-v2-fn "xfn_crc_gc" 5 64
+                      '((lbl "xfn_crc_gc") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                        (sub-i 31 31 48) (movz 16 5 0) (stp-off 19 16 29 -2)
+                        (stp-off 21 20 29 -4) (movz 16 7 0) (stp-off 16 22 29 -6)
+                        (movz 0 0 0) (adr-lbl-add 1 "xstr_0" 2) (movz 2 0 0)
+                        (movz 3 8 0) (bl "rt_b_crc32_ieee_str")
+                        (eor-bm 21 0 61 0) (movz 0 64 0) (bl "rt_b_strbuf_new")
+                        (ldp-off 20 19 29 -3) (ldp-off 22 21 29 -5)
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+         (np (mk-n "p" nil)) (nn (mk-n "n" '((movz 0 0 0))))
+         (cp (mk-cs "p" nil nil))
+         (cn1 (mk-cs "n1" '((add-i 0 0 8)) nil))
+         (cn2 (mk-cs "n2" nil
+                '((adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 8)
+                  (sub-i 17 29 280) (str-x 0 17 0)))))
+    (bind (ok1 m1 _a1 _b1 _c1) (xav-a64-verify-form-rt np rt)
+      (bind (ok2 _m2 _a2 _b2 _c2) (xav-a64-verify-form-rt nn rt)
+        (bind (ok3 m3 _a3 _b3 _c3) (xav-a64-verify-form-rt cp rt)
+          (bind (ok4 _m4 _a4 _b4 _c4) (xav-a64-verify-form-rt cn1 rt)
+            (bind (ok5 _m5 _a5 _b5 _c5) (xav-a64-verify-form-rt cn2 rt)
+              (bind (ok6 m6 _a6 _b6 _c6) (xav-a64-verify-form-rt crc-d rt)
+                (cond
+                  ((not ok1) (cat "bcs-reach-nim pos rejected: " m1))
+                  (ok2 "bcs-reach-nim neg clobbered x0 accepted")
+                  ((not ok3) (cat "bcs-callstr-far pos rejected: " m3))
+                  (ok4 "bcs-callstr-far neg shifted return accepted")
+                  (ok5 "bcs-callstr-far neg clobbered far slot accepted")
+                  ((not ok6) (cat "crc32-fx-ret gc rejected: " m6))
+                  (t ""))))))))))
+
+;; Run all x86-64 `[str+6]` raw-load and AArch64 BCS/far-slot/crc32 verifier regressions.
+(def- xav-bcs-x64-regress-test () -> str
+  (let* ((rt (xav-make-rt-tables))
+         (rta (xav-a64-csp-legacy-tbls rt))
+         (e1 (xav-x64-strlen-raw-test rt))
+         (e2 (if (equal e1 "") (xav-a64-bcs-far-slot-test rta) e1))
+         (e3 (if (equal e2 "") (xav-a64-bcs-split-off13-test rta) e2)))
+    (if (equal e3 "") (xav-a64-bcs-reach-callstr-test rta) e3)))
