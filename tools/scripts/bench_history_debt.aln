@@ -9,7 +9,8 @@
   (export compute-workload-sha compute-metric-workload-shas
           compute-debt-bank compute-debt-bank-ex validate-append-debt-bank
           synthesize-merge-reconciled find-recorded-frontier format-debt-bank-lines
-          classify-debt-bucket validate-pg-record-fields validate-v2-report-fields)
+          classify-debt-bucket cohort-key-of active-cohort-map
+          validate-pg-record-fields validate-v2-report-fields validate-cb-provenance)
   (import sjson :as j)
   (import ml.math_pure :as math)
 
@@ -485,6 +486,37 @@
           (valid-parent-shas-loop pv (fx+ i 1) n)
           nil))))
 
+  ;; Validates every key/value pair inside from_cohort, rejecting unknown keys or wrong field types fail-closed.
+  (def- (validate-from-cohort-keys-loop v) ((fc (map str v)) (ks (list str))) -> (? str)
+    (if (null ks)
+      nil
+      (let* ((k (car ks))
+             (val (get fc k)))
+        (cond
+          ((equal k "host_profile")
+           (if (and (stringp val) (fx> (len (trim-ws val)) 0))
+             (validate-from-cohort-keys-loop fc (cdr ks))
+             "invalid from_cohort.host_profile (expected non-empty string)"))
+          ((equal k "stage2_rss_mode")
+           (if (and (stringp val) (valid-stage2-mode-p val))
+             (validate-from-cohort-keys-loop fc (cdr ks))
+             "invalid from_cohort.stage2_rss_mode (expected valid mode string)"))
+          ((equal k "pc_lib_os_rss_solo")
+           (if (or (j/json-bool-p val) (and (fixnump val) (or (fx= val 0) (fx= val 1))))
+             (validate-from-cohort-keys-loop fc (cdr ks))
+             "invalid from_cohort.pc_lib_os_rss_solo (expected boolean or 0/1)"))
+          ((equal k "host_toolchain_sha")
+           (if (and (stringp val) (or (fx= (len val) 0) (fx> (len (trim-ws val)) 0)))
+             (validate-from-cohort-keys-loop fc (cdr ks))
+             "invalid from_cohort.host_toolchain_sha (expected string)"))
+          (t (cat "unknown field in from_cohort: " k))))))
+
+  ;; Validates a decoded from_cohort JSON object map (requires host_profile string and strict field types).
+  (def- (validate-from-cohort v) ((fc (map str v))) -> (? str)
+    (if (not (has fc "host_profile"))
+      "invalid from_cohort (missing host_profile)"
+      (validate-from-cohort-keys-loop fc (map-keys fc))))
+
   ;; Validates optional Debt-Bank cohort/workload/schema-2 fields on a perf_guard JSONL record.
   ;; Returns nil when valid, or an error string on any violation.
   (def (validate-pg-record-fields v) ((rec v)) -> (? str)
@@ -524,6 +556,12 @@
        "invalid reconciled snapshot (expected JSON object)")
       ((and (has rec "post_merge_snapshot") (not (mapp (get rec "post_merge_snapshot"))))
        "invalid post_merge_snapshot (expected JSON object)")
+      ((and (has rec "from_cohort")
+            (or (not (mapp (get rec "from_cohort")))
+                (stringp (validate-from-cohort (j/jget-map rec "from_cohort" (map))))))
+       (if (not (mapp (get rec "from_cohort")))
+         "invalid from_cohort (expected JSON object)"
+         (validate-from-cohort (j/jget-map rec "from_cohort" (map)))))
       (t nil)))
 
   ;; Validates v2 rows[] entries for Debt-Bank positive/non-negative integrity fail-closed.
@@ -732,11 +770,15 @@
   ;; ===========================================================================
 
   ;; Builds canonical string key for the 4-tuple cohort (host_profile, stage2_rss_mode, pc_lib_os_rss_solo, host_toolchain_sha).
-  (def- (cohort-key-of v) ((m (map str v))) -> str
-    (cat (j/jget-str m "host_profile" "unknown")
-         "|" (j/jget-str m "stage2_rss_mode" "")
-         "|" (if (j/jget-bool m "pc_lib_os_rss_solo" nil) "1" "0")
-         "|" (j/jget-str m "host_toolchain_sha" "")))
+  (def (cohort-key-of v) ((m (map str v))) -> str
+    (let ((solo (get m "pc_lib_os_rss_solo")))
+      (cat (j/jget-str m "host_profile" "unknown")
+           "|" (j/jget-str m "stage2_rss_mode" "")
+           "|" (if (or (j/jget-bool m "pc_lib_os_rss_solo" nil)
+                       (and (fixnump solo) (fx= solo 1)))
+                 "1"
+                 "0")
+           "|" (j/jget-str m "host_toolchain_sha" ""))))
 
   ;; Returns an empty initial CohortState for cohort key ck.
   (def- empty-cohort-state ((ck str)) -> CohortState
@@ -1466,7 +1508,7 @@
                         (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))
         (t
          (let* ((eb1 (if (f64< val (at prev 2)) val (at prev 2)))
-                (ld (safe-log-drift val eb1)))
+                (ld (if (f64= val (at prev 4)) (at prev 5) (safe-log-drift val eb1))))
            (cons nil (vec (put mstate m (vec b wsha eb1 nil val ld))
                           (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))))))
 
@@ -1489,8 +1531,19 @@
        (cat "cohort_bridge omitted tracked metric " (car old-ks)))
       (t (check-bridge-complete-loop (cdr old-ks) new-mstate))))
 
+  ;; Computes exact bridged eff_best = val * exp(-pre-drift), routing subnormal factors through log-space.
+  (def- compute-bridge-eb ((val f64) (pre-drift f64)) -> f64
+    (if (f64= pre-drift 0.0)
+      val
+      (let* ((f (math/exp (f64- 0.0 pre-drift)))
+             (eb0 (f64* val f)))
+        (if (and (not (f64< f 2.2250738585072014e-308)) (f64-pos-finite-p eb0))
+          eb0
+          (math/exp (f64- (math/log val) pre-drift))))))
+
   ;; Applies one cohort_bridge record against old-mstate in log space:
-  ;; eff_best_new = exp(ln(new_val) - pre_drift_old), verifying workload_sha equality on every metric.
+  ;; eff_best_new = val * exp(-pre_drift_old) with exact pre_drift preserved, verifying workload_sha
+  ;; equality and rejecting 0->positive zero_locked violations, positive->0 erasure, and subnormal collapse.
   (def- (step-bridge-items-loop v) ((items (list MetricItem)) (rec (map str v)) (default-wsha str)
                                     (old-mstate (map str MetricState)) (allow-rl bool)
                                     (acc (map str MetricState)) (rl-err (? str)))
@@ -1511,7 +1564,7 @@
              (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl (put acc m ns) rl-err)))
           ((not (equal (at old-ms 1) wsha))
            (vec (cat "cohort_bridge workload_sha mismatch on metric " m) acc rl-err))
-          ((or (at old-ms 3) (f64= (at old-ms 4) 0.0))
+          ((or (at old-ms 3) (and (f64= (at old-ms 4) 0.0) (not (f64> (at old-ms 2) 0.0))))
            (if (f64> val 0.0)
              (let ((msg (cat "cohort_bridge zero_locked 0->positive violation on metric " m)))
                (if allow-rl
@@ -1521,19 +1574,17 @@
                  (vec msg acc rl-err)))
              (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
                                      (put acc m (vec b wsha 0.0 t 0.0 0.0)) rl-err)))
-          ((and (equal b "gc_alloc") (f64= val 0.0))
-           (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
-                                   (put acc m (vec b wsha 0.0 t 0.0 0.0)) rl-err))
+          ((f64= val 0.0)
+           (vec (cat "cohort_bridge positive->zero debt erasure violation on metric " m) acc rl-err))
           (t
-           (let* ((pre-drift (safe-log-drift (at old-ms 4) (at old-ms 2)))
-                  (eb-new (if (f64= pre-drift 0.0)
-                            val
-                            (math/exp (f64- (math/log val) pre-drift)))))
-             (if (not (f64-pos-finite-p eb-new))
+           (let* ((pre-drift (at old-ms 5))
+                  (eb-new (compute-bridge-eb val pre-drift)))
+             (if (or (not (f64-pos-finite-p eb-new))
+                     (and (f64> pre-drift 0.0)
+                          (or (f64< eb-new 2.2250738585072014e-308) (not (f64< eb-new val)))))
                (vec (cat "cohort_bridge eff_best underflow/overflow on metric " m) acc rl-err)
-               (let ((ld (safe-log-drift val eb-new)))
-                 (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
-                                         (put acc m (vec b wsha eb-new nil val ld)) rl-err)))))))))
+               (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
+                                       (put acc m (vec b wsha eb-new nil val pre-drift)) rl-err))))))))
 
   ;; Returns canonical commit key for DAG indexing (full 40-char commit SHA, else short sha).
   (def- (record-commit-key v) ((rec (map str v))) -> str
@@ -1601,6 +1652,9 @@
          (vec ferr cohorts by-commit auth-commits active-ck last-cm nil rl-err))
         ((fx= (len cmk) 0)
          (vec "schema 2 Debt-Bank record missing commit SHA" cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+        ((and (not is-cb) (fx> (len active-ck) 0) (not (equal ck active-ck)))
+         (vec (cat "unbridged cohort switch from " active-ck " to " ck " (requires source: cohort_bridge)")
+              cohorts by-commit auth-commits active-ck last-cm nil rl-err))
         ((not (null (get auth-commits dup-key)))
          (vec (cat "duplicate authoritative commit SHA in Debt-Bank ledger: " cmk)
               cohorts by-commit auth-commits active-ck last-cm nil rl-err))
@@ -1646,9 +1700,6 @@
                                                     (at old-st 5) (at old-st 6) ck next-sid (put (map) (str next-sid) t))))
                                      (vec nil (put cohorts ck st1) (put by-commit cmk st1)
                                           (put auth-commits dup-key t) ck cmk rec (at rb 2)))))))))))
-                     ((and (fx> (len active-ck) 0) (not (equal ck active-ck)))
-                      (vec (cat "unbridged cohort switch from " active-ck " to " ck " (requires source: cohort_bridge)")
-                           cohorts by-commit auth-commits active-ck last-cm nil rl-err))
                      (t
                       (let ((r-st0 (resolve-live-start-state rec default-wsha ck by-commit item-set)))
                         (if (stringp (at r-st0 0))
@@ -1679,6 +1730,28 @@
            (is-dirty (j/jget-bool r "dirty" nil))
            (s2-ok (j/jget-bool r "stage2_rss_ratchet_ok" t)))
       (and is-s2 is-src (not is-dirty) s2-ok)))
+
+  ;; Scans recs returning the latest clean eligible schema: 2 record, or nil when none exists.
+  (def- (last-eligible-rec-loop v) ((recs (list (map str v))) (best (? (map str v)))) -> (? (map str v))
+    (if (null recs)
+      best
+      (let ((r (car recs)))
+        (last-eligible-rec-loop (cdr recs) (if (eligible-debt-rec-p r) r best)))))
+
+  ;; Builds the canonical from_cohort JSON object from the latest clean eligible schema: 2 record in recs,
+  ;; or returns nil when no active schema: 2 cohort exists yet.
+  (def (active-cohort-map v) ((recs (list (map str v)))) -> (? (map str v))
+    (let ((last (last-eligible-rec-loop recs nil)))
+      (if (null last)
+        nil
+        (let* ((m0 (tput "host_profile" (j/jget-str last "host_profile" "unknown") (map)))
+               (s2m (j/jget-str last "stage2_rss_mode" ""))
+               (m1 (if (fx> (len s2m) 0) (tput "stage2_rss_mode" s2m m0) m0))
+               (m2 (if (has last "pc_lib_os_rss_solo")
+                     (tput "pc_lib_os_rss_solo" (j/json-bool (j/jget-bool last "pc_lib_os_rss_solo" nil)) m1)
+                     m1))
+               (ht (j/jget-str last "host_toolchain_sha" "")))
+          (if (fx> (len ht) 0) (tput "host_toolchain_sha" ht m2) m2)))))
 
   ;; Inserts all keys from src-keys into dst map (small-to-large absorbed state-id union).
   (def- union-bool-map-loop ((ks (list str)) (dst (map str bool))) -> (map str bool)
@@ -1794,7 +1867,22 @@
                           (vec nil (put by-commit cmk (cdr rm)) (put skip-cache ckey (cdr rm)) (fx+ next-sid 1))))))))))
             (t (vec "skipped octopus merge (>2 parents) forbidden" by-commit skip-cache next-sid)))))))
 
+  ;; Rejects forbidden provenance fields on any cohort_bridge row regardless of eligibility flags.
+  (def (validate-cb-provenance v) ((rec (map str v))) -> (? str)
+    (cond
+      ((not (equal (j/jget-str rec "source" "budgets_backfill") "cohort_bridge"))
+       nil)
+      ((has rec "parent_shas") "cohort_bridge forbids parent_shas")
+      ((and (has rec "transitions")
+            (or (not (mapp (get rec "transitions")))
+                (fx> (len (j/jget-map rec "transitions" (map))) 0)))
+       "cohort_bridge forbids non-empty transitions")
+      ((or (has rec "reconciled") (has rec "post_merge_snapshot"))
+       "cohort_bridge forbids reconciled/post_merge_snapshot")
+      (t nil)))
+
   ;; Replays all eligible clean schema: 2 records chronologically in O(input size), preserving DAG continuity across skipped rows.
+  ;; Enforces cohort_bridge provenance checks before skip-ineligible filtering so dirty/ratchet/schema=1 cannot hide forbidden fields.
   (def- (replay-all-loop v) ((recs (list (map str v))) (cohorts (map str CohortState))
                              (by-commit (map str CohortState)) (auth-commits (map str bool))
                              (active-ck str) (last-auth-cm str) (last-rec (? (map str v)))
@@ -1802,19 +1890,24 @@
                              (log-enter f64) (log-exit f64) (allow-rl bool) (rl-err (? str))) -> (ReplayAcc v)
     (if (null recs)
       (vec nil cohorts by-commit auth-commits active-ck last-auth-cm last-rec rl-err)
-      (let ((r (car recs)))
-        (if (not (eligible-debt-rec-p r))
-          (let ((pt (register-skipped-passthrough r by-commit auth-commits last-auth-cm skip-cache next-sid)))
-            (if (stringp (at pt 0))
-              (vec (at pt 0) cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err)
-              (replay-all-loop (cdr recs) cohorts (at pt 1) auth-commits active-ck last-auth-cm last-rec
-                               (at pt 2) (at pt 3) log-enter log-exit allow-rl rl-err)))
-          (let ((step (replay-one-record r cohorts by-commit auth-commits active-ck last-auth-cm next-sid
-                                         log-enter log-exit allow-rl rl-err)))
-            (if (null (at step 0))
-              (replay-all-loop (cdr recs) (at step 1) (at step 2) (at step 3) (at step 4)
-                               (at step 5) (at step 6) skip-cache (fx+ next-sid 1) log-enter log-exit allow-rl (at step 7))
-              step))))))
+      (let* ((r (car recs))
+             (cberr (validate-cb-provenance r)))
+        (cond
+          ((stringp cberr)
+           (vec cberr cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err))
+          ((not (eligible-debt-rec-p r))
+           (let ((pt (register-skipped-passthrough r by-commit auth-commits last-auth-cm skip-cache next-sid)))
+             (if (stringp (at pt 0))
+               (vec (at pt 0) cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err)
+               (replay-all-loop (cdr recs) cohorts (at pt 1) auth-commits active-ck last-auth-cm last-rec
+                                (at pt 2) (at pt 3) log-enter log-exit allow-rl rl-err))))
+          (t
+           (let ((step (replay-one-record r cohorts by-commit auth-commits active-ck last-auth-cm next-sid
+                                          log-enter log-exit allow-rl rl-err)))
+             (if (null (at step 0))
+               (replay-all-loop (cdr recs) (at step 1) (at step 2) (at step 3) (at step 4)
+                                (at step 5) (at step 6) skip-cache (fx+ next-sid 1) log-enter log-exit allow-rl (at step 7))
+               step)))))))
 
   ;; ===========================================================================
   ;; Schema: 1 JSON encoding & human-readable formatting
@@ -1995,7 +2088,8 @@
         (t
          (let* ((by-cm (at rep 2))
                 (cand (car cand-recs)))
-           (if (not (eligible-debt-rec-p cand))
+           (if (or (not (eligible-debt-rec-p cand))
+                   (equal (j/jget-str cand "source" "") "cohort_bridge"))
              (cons 'ok (jnode t))
              (let* ((cmk (record-commit-key cand))
                     (cst (get by-cm cmk))
