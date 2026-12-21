@@ -635,11 +635,22 @@
 (def disj-mixed-zero-alloc-check () -> str
   (if (disj-mixed-zero-alloc-ok) "CP_DISJ_ZERO_ALLOC_OK" "CP_DISJ_ZERO_ALLOC_FAIL"))
 
-;; Verifies forged out-of-bounds MBin2/MBin nodes return nil (never OOB crash or false accept) on pk8, p6, and generic verifier paths.
+;; Verifies forged out-of-bounds MBin2/MBin/MGen nodes and undersized cp-verify-solution-n on MGen return nil (never OOB crash).
 (def- forged-verify-oob-ok () -> bool
   (let* ((base (cp/cp-model (cp/cp-default-limits)))
          (m1 (cp/cp-int-var base 1 1))
          (xs1 (i64-vec-make 1 1))
+         (m2 (cp/cp-int-var (cp/cp-int-var base 0 10) 0 10))
+         (xs2 (packed (list 1 2)))
+         (m3 (cp/cp-int-var (cp/cp-int-var (cp/cp-int-var base 0 10) 0 10) 0 10))
+         (mg3 (cp/cp-add-alldiff m3 (packed (list 0 1 2))))
+         (mg3-odd (cp/cp-add-alldiff m3 (packed (list 0 2 1))))
+         (ct-neg (c/make-cpconstraint 'alldiff (packed (list 0 -1)) (packed nil) (packed nil) 0))
+         (mg-neg (c/MGen ct-neg m2 m2 2 0 0 (cp/cp-default-limits)))
+         (ct-neg0 (c/make-cpconstraint 'alldiff (packed (list -1 0)) (packed nil) (packed nil) 0))
+         (mg-neg0 (c/MGen ct-neg0 m2 m2 2 0 0 (cp/cp-default-limits)))
+         (ct-oob (c/make-cpconstraint 'alldiff (packed (list 0 1)) (packed nil) (packed nil) 0))
+         (mg-oob (c/MGen ct-oob m1 m1 1 0 0 (cp/cp-default-limits)))
          (m8 (add-uni-vars base 8 1 1))
          (xs8 (i64-vec-make 8 1))
          (m11 (add-uni-vars base 11 1 1))
@@ -649,7 +660,17 @@
          (not (cp/cp-verify-solution (c/MBin2 m8 (fxor (fxshl 8 30) (fxor (fxshl 1 37) 9))) xs8))
          (not (cp/cp-verify-solution (c/MBin 9 m8 8 m8) xs8))
          (not (cp/cp-verify-solution (c/MBin2 m11 (fxor (fxshl 11 30) (fxor (fxshl 1 37) 12))) xs11))
-         (not (cp/cp-verify-solution (c/MBin 12 m11 11 m11) xs11)))))
+         (not (cp/cp-verify-solution (c/MBin 12 m11 11 m11) xs11))
+         ;; MGen bounds: valid exact-n passes, undersized n<actual and forged negative/OOB MGen fail closed (no OOB trap).
+         (verify/cp-verify-solution-n mg3 (packed (list 0 1 2)) 3)
+         (not (verify/cp-verify-solution-n mg3 (packed (list 0 1)) 2))
+         (not (verify/cp-verify-solution-n mg3-odd (packed (list 0 1)) 2))
+         (not (cp/cp-verify-solution mg-neg xs2))
+         (not (cp/cp-verify-solution mg-neg0 xs2))
+         (not (cp/cp-verify-solution mg-oob xs1))
+         (not (verify/cp-verify-frozen (c/cp-freeze-vars m2) (vec ct-neg) xs2))
+         (not (verify/cp-verify-frozen (c/cp-freeze-vars m2) (vec ct-neg0) xs2))
+         (not (verify/cp-verify-frozen (c/cp-freeze-vars m1) (vec ct-oob) xs1)))))
 
 ;; Regression pins for fc-start-raw tight props limit, cp-add-lt exact cell count (2), MBin2 checkpoint re-entry, O(1) anchor, zero-alloc disj-reg-solve, and forged verifier bounds.
 (def- mbin2-and-fc-limit-test () -> bool
