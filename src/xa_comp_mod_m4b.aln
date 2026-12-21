@@ -633,7 +633,7 @@
                    (xa-sb-has-p "rt_w1f_u8_copy_fast" rt-kept) (xa-sb-has-p "rt_w1f_u8_copy_avx" rt-kept)
                    (xa-sb-has-p "rt_w1f_u8_copy_avx_ret" rt-kept) (xa-sb-has-p "rt_x64_u8_copy_avx512" rt-kept)
                    (xa-sb-has-p "rt_x64_u8_copy_fast" rt-kept)))
-         (m11 (if (or cp-p (xa-air-rt-in-list-p "rt_has_avx512vl_dq" u-refs)
+         (m11 (if (or cp-p (xa-air-rt-in-list-p "rt_has_avx512vl_dq" u-refs) (xa-sb-has-p "rt_w1x_xxh64_avx" rt-kept)
                       (xa-air-rt-in-list-p "rt_w1f_u8_fill_avx" u-refs) (xa-sb-has-p "rt_w1f_u8_fill_avx" rt-kept)
                       (xa-sb-has-p "rt_w1d_f64_axpy_coupled_x64" rt-kept) (xa-sb-has-p "rt_w1x_f64_axpy_avx" rt-kept))
                 (fxor m10 8192) m10))

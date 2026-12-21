@@ -1055,13 +1055,17 @@
       (let ((afns (xa-air-ipa-ub-active-fns fns fc nil)))
         (if (null afns) (map) (xa-air-ipa-ub-fp afns pris fc (map) 0))))))
 
+;; Index of the rightmost `:` (`58`) in `s[0..i]`, or `-1` if absent (collision-safe for `:`-bearing AIR names).
+(def xa-air-last-colon ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (char-code-at s i) 58) i) (t (xa-air-last-colon s (fx- i 1)))))
+
 ;; Collect candidate function names that received at least one proven non-bottom `(j K sh)` entry in `ub-m`.
 (def- xa-air-ipa-ub-hit-fns (ks ub-m acc)
   (if (null ks) acc
     (let* ((k (car ks)) (v (get ub-m k)))
       (if (not (pairp v))
         (xa-air-ipa-ub-hit-fns (cdr ks) ub-m acc)
-        (let ((co (string-find k ":" 0)))
+        (let ((co (xa-air-last-colon k (fx- (len k) 1))))
           (xa-air-ipa-ub-hit-fns (cdr ks) ub-m (if (fx> co 0) (put acc (sub k 0 co) t) acc)))))))
 
 ;; Add every function in `fns` that directly calls or tailcalls any name in `tgts` to map `acc`.
