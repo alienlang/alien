@@ -1982,6 +1982,7 @@
                    nil))
            (nacc (cond ((numberp pl) (cons (list pn 'vs (cons 104 pl)) (cons (list pn 104 pl) (xa-append-fast sacc acc))))
                        ((not (null oknd)) (cons (list pn 'opt oknd) acc))
+                       ((and ok (or (xa-air-l-gk-int-p g) (equal g "number"))) (cons (list pn 'num t) acc))
                        (t (xa-vlin-sv-cw-dropped-vs pn g ok acc)))))
       (xa-air-l-cw-dropped-kst (cdr rnames) (cdr cg) (if (pairp proofs) (cdr proofs) nil) nacc))))
 

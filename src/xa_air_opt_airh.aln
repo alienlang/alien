@@ -2112,13 +2112,14 @@
 
 ;; Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 ;; types and a caller growth budget of 360 for pure callees or 200 for impure ones.
-(def- xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map fn-fix-m
+(def- xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map fn-fix-m caller-cfg
                                 orig-bid cur-bid cur-bname cur-bparams cur-battrs orig-nb
                                 used-names cur-vt cnt used-bnames b-cnt next-bid
                                 ret-subst added blks-m extra-blks-m acc chg pgo-ctx)
   (if (fx>= i n)
     (list (xa-air-list-to-vec (reverse acc)) cur-bid cur-bname cur-bparams cur-battrs
-          used-names cur-vt cnt used-bnames b-cnt next-bid ret-subst added blks-m extra-blks-m chg)
+          used-names cur-vt cnt used-bnames b-cnt next-bid ret-subst added blks-m extra-blks-m
+          (if (pairp caller-cfg) (list 'cfg caller-cfg chg) chg))
     (let* ((orig (vec-ref insts i))
            (ins (if (fx= (map-len ret-subst) 0) orig (xa-air-opt-subst-inst orig ret-subst)))
            (sub-chg (not (eq ins orig)))
@@ -2137,7 +2138,7 @@
                  (if (equal cn caller-name) nil (get cand-map cn)))
                nil)))
       (if (null callee)
-        (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
+        (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m caller-cfg
           orig-bid cur-bid cur-bname cur-bparams cur-battrs orig-nb
           used-names cur-vt cnt used-bnames b-cnt next-bid
           ret-subst added blks-m extra-blks-m (cons ins acc)
@@ -2159,7 +2160,7 @@
                (est-max (if (or tiny-leaf const-bonus) (fxshr est-raw 2) est-raw))
                (cons-cost (if (fx= cnb 1) est-raw est-max))
                (caller-budget (cond (tiny-leaf 1600) (const-bonus 1200) ((fx= callee-caps 0) 400) (t 300)))
-               (can-inline
+               (pre-ok
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
                       (if (null pgo-ctx) (fx<= (fx+ added est-max) caller-budget)
                         (xa-pgo-airh-commit-ok-p pgo-ctx orig-bid i added cons-cost))
@@ -2168,10 +2169,14 @@
                       (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee))
                       ;; W6A soundness: never clone a callee whose tailcall targets the caller (would
                       ;; convert mutual tail recursion into non-tail self recursion and overflow the stack).
-                      (xa-air-opt-h-inline-callee-tc-safe-p cblocks 0 cnb caller-name))))
+                      (xa-air-opt-h-inline-callee-tc-safe-p cblocks 0 cnb caller-name)))
+               (f64v-r (if (or (null pre-ok) (not (pairp caller-cfg))) nil
+                         (xa-f64v-inl-site-ok-ex callee dsts caller-cfg fn-fix-m)))
+               (can-inline (if (null f64v-r) pre-ok (car f64v-r)))
+               (cfg1 (if (null f64v-r) caller-cfg (cdr f64v-r))))
           (cond
             ((null can-inline)
-             (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
+             (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m cfg1
                orig-bid cur-bid cur-bname cur-bparams cur-battrs orig-nb
                used-names cur-vt cnt used-bnames b-cnt next-bid
                ret-subst added blks-m extra-blks-m (cons ins acc)
@@ -2188,7 +2193,7 @@
                     (srets (xa-air-opt-h-inline-subst-ops ret-args (nth 3 cl) nil))
                     (br (xa-air-opt-h-inline-bind-rets dsts srets csrc ret-subst (nth 4 cl) 0))
                     (net-added (if (null pgo-ctx) (fx- (fx+ cni (fx+ (nth 5 bp) (nth 2 br))) 1) cons-cost)))
-               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
+               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m cfg1
                  orig-bid cur-bid cur-bname cur-bparams cur-battrs orig-nb
                  (nth 0 cl) (nth 1 cl) (nth 2 cl) used-bnames b-cnt next-bid
                  (nth 0 br) (fx+ added net-added) blks-m extra-blks-m (nth 1 br)
@@ -2220,36 +2225,40 @@
                     (net-added (if (null pgo-ctx)
                                  (let ((raw (fx+ tot-cni (fx+ bp-emit cnb)))) (if (or tiny-leaf const-bonus) (fxshr raw 2) raw))
                                  cons-cost)))
-               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
+               (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m cfg1
                  orig-bid post-bid post-bn post-params nil orig-nb
                  u2 vt2 cnt2 ub2 bc2 (fx+ post-bid 1)
                  ret-subst (fx+ added net-added) blks-m1 ex2 nil
                  (if (pairp chg) (list 'on (put (nth 1 chg) (xa-air-fn-name callee) t) t) t) pgo-ctx)))))))))
 
 ;; Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks (tracking exact spliced callees when `spl` is non-nil).
-(def- xa-air-opt-h-inline-rpo-loop (rpo blocks orig-nb caller-name caller-caps cand-map fn-fix-m
+(def- xa-air-opt-h-inline-rpo-loop (rpo caller-cfg orig-nb caller-name caller-caps cand-map fn-fix-m
                                    used-names cur-vt cnt used-bnames b-cnt next-bid
                                    ret-subst added blks-m extra-blks-m spl pgo-ctx)
   (if (null rpo)
     (list ret-subst blks-m extra-blks-m next-bid spl)
     (let* ((b (car rpo))
-           (blk (vec-ref blocks b))
+           (blk (vec-ref (if (pairp caller-cfg) (car caller-cfg) caller-cfg) b))
            (insts (xa-air-blk-insts blk))
-           (ir (xa-air-opt-h-inline-insts insts 0 (vec-len insts) caller-name caller-caps cand-map fn-fix-m
+           (ir (xa-air-opt-h-inline-insts insts 0 (vec-len insts) caller-name caller-caps cand-map fn-fix-m caller-cfg
                  b b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-attrs blk) orig-nb
                  used-names cur-vt cnt used-bnames b-cnt next-bid
                  ret-subst added blks-m extra-blks-m nil (if (mapp spl) (list 'on spl nil) nil) pgo-ctx))
            (ninsts (nth 0 ir)) (fin-bid (nth 1 ir)) (fin-bn (nth 2 ir)) (fin-bp (nth 3 ir)) (fin-ba (nth 4 ir))
            (u1 (nth 5 ir)) (vt1 (nth 6 ir)) (cnt1 (nth 7 ir)) (ub1 (nth 8 ir)) (bc1 (nth 9 ir)) (nbid1 (nth 10 ir))
            (rsub1 (nth 11 ir)) (add1 (nth 12 ir)) (blks-m1 (nth 13 ir)) (ex1 (nth 14 ir))
-           (ichg0 (nth 15 ir)) (ichg (if (pairp ichg0) (nth 2 ichg0) ichg0))
+           (raw15 (nth 15 ir))
+           (has-cfg (and (pairp raw15) (eq (car raw15) 'cfg)))
+           (cfg1 (if has-cfg (nth 1 raw15) caller-cfg))
+           (ichg0 (if has-cfg (nth 2 raw15) raw15))
+           (ichg (if (pairp ichg0) (nth 2 ichg0) ichg0))
            (spl1 (if (pairp ichg0) (nth 1 ichg0) spl))
            (term0 (xa-air-blk-term blk)) (nterm (xa-air-opt-subst-term term0 rsub1))
            (bchg (or ichg (not (eq nterm term0))))
            (fin-blk (if (or bchg (fx>= fin-bid orig-nb)) (xa-air-mk-blk fin-bid fin-bn fin-bp ninsts nterm fin-ba) nil))
            (nblks-m (if (and (fx< fin-bid orig-nb) (not (null fin-blk))) (put blks-m1 fin-bid fin-blk) blks-m1))
            (nex (if (fx>= fin-bid orig-nb) (put ex1 fin-bid fin-blk) ex1)))
-      (xa-air-opt-h-inline-rpo-loop (cdr rpo) blocks orig-nb caller-name caller-caps cand-map fn-fix-m
+      (xa-air-opt-h-inline-rpo-loop (cdr rpo) cfg1 orig-nb caller-name caller-caps cand-map fn-fix-m
         u1 vt1 cnt1 ub1 bc1 nbid1 rsub1 add1 nblks-m nex spl1 pgo-ctx))))
 
 ;; Appends newly cloned callee and continuation blocks in ID order onto the caller's block vector.
@@ -2267,8 +2276,10 @@
              (used-names valtbl)
              (used-bnames (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)))
              (caller-caps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
-             (rpo (if (fx= nb 1) (list 0) (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn)))))
-             (rr (xa-air-opt-h-inline-rpo-loop rpo blocks nb (xa-air-fn-name fn) caller-caps cand-map fn-fix-m
+             (blkidx (xa-air-fn-blkidx fn))
+             (rpo (if (fx= nb 1) (list 0) (car (xa-air-opt-blks-rpo blocks blkidx))))
+             (caller-cfg (if (xa-f64v-fix-m-active-p fn-fix-m) (list blocks blkidx nil) blocks))
+             (rr (xa-air-opt-h-inline-rpo-loop rpo caller-cfg nb (xa-air-fn-name fn) caller-caps cand-map fn-fix-m
                    used-names valtbl 0 used-bnames 0 nb (map) 0 (map) (map) (if on-p (map) nil) pgo-ctx))
              (ret-subst (nth 0 rr)) (blks-m (nth 1 rr)) (extra-blks-m (nth 2 rr)) (end-bid (nth 3 rr)) (spl (nth 4 rr)))
         (if (and (fx= (map-len blks-m) 0) (fx= (map-len extra-blks-m) 0) (fx= (map-len ret-subst) 0))
@@ -2336,12 +2347,14 @@
 
 ;; True when `callee` is a pure/ffi, non-forbidden acyclic LEAF callee (1..4 returns) whose tailcall may be
 ;; devirtualized into `call` + `ret` so the inliner can splice it. Callsite still requires `(null attrs)` for guards.
-(def- xa-air-opt-h-tc-devirt-ok-p (callee caller-caps)
+;; Small `f64-vec` factories are never tail-devirtualized because a tail-returned vector always escapes.
+(def- xa-air-opt-h-tc-devirt-ok-p (callee caller-caps fac-m)
   (and (not (null callee)) (not (xa-air-opt-h-inline-fn-forbidden-attr-p callee))
        (let ((cc (let ((c (xa-air-fn-caps callee))) (if (numberp c) c 0))))
          (and (or (fx= cc 0) (fx= cc 512)) (xa-air-cap-allowed-p cc caller-caps)))
        (let ((nr (xa-list-len (xa-air-fn-rets callee)))) (and (fx>= nr 1) (fx<= nr 4)))
-       (xa-air-opt-h-fn-leaf-only-p callee)))
+       (xa-air-opt-h-fn-leaf-only-p callee)
+       (or (null fac-m) (not (has fac-m (xa-air-fn-name callee))))))
 
 ;; Allocates fresh `tcd_N` destinations and `(var tcd_N)` operands matching `rets` for tailcall devirtualization.
 (def- xa-air-opt-h-tc-devirt-dsts (rets used-names cnt dsts-acc vars-acc)
@@ -2352,7 +2365,7 @@
 
 ;; Rewrites one eligible `(tailcall (sym <leaf>) args...)` (1..4 exact-matching returns) into a trailing `call`
 ;; (carrying `(attr mv-exact t)` for 2..4 returns) plus `(ret tcd_0 ...)`. Returns `(blk used-names cnt)`.
-(def- xa-air-opt-h-tc-devirt-blk (blk caller-name caller-caps caller-rets cand-map used-names cnt)
+(def- xa-air-opt-h-tc-devirt-blk (blk caller-name caller-caps caller-rets cand-map fac-m used-names cnt)
   (let ((term (xa-air-blk-term blk)))
     (if (null term)
       (list blk used-names cnt)
@@ -2365,7 +2378,7 @@
              (callee (if (or (null cnm) (equal cnm caller-name)) nil (get cand-map cnm)))
              (nr (xa-list-len caller-rets))
              (ok (and (not (null callee)) (null (xa-air-term-attrs term))
-                      (xa-air-opt-h-tc-devirt-ok-p callee caller-caps)
+                      (xa-air-opt-h-tc-devirt-ok-p callee caller-caps fac-m)
                       (fx>= nr 1) (fx<= nr 4) (equal caller-rets (xa-air-fn-rets callee)))))
         (if (not ok)
           (list blk used-names cnt)
@@ -2382,21 +2395,21 @@
             (list new-blk (nth 2 dr) (nth 3 dr))))))))
 
 ;; Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
-(def- xa-air-opt-h-tc-devirt-fn-loop (blocks i n caller-name caller-caps caller-rets cand-map used-names cnt acc chg)
+(def- xa-air-opt-h-tc-devirt-fn-loop (blocks i n caller-name caller-caps caller-rets cand-map fac-m used-names cnt acc chg)
   (if (fx>= i n) (list (xa-air-list-to-vec (reverse acc)) chg)
     (let* ((blk (vec-ref blocks i))
-           (dr (xa-air-opt-h-tc-devirt-blk blk caller-name caller-caps caller-rets cand-map used-names cnt))
+           (dr (xa-air-opt-h-tc-devirt-blk blk caller-name caller-caps caller-rets cand-map fac-m used-names cnt))
            (nb (nth 0 dr)))
-      (xa-air-opt-h-tc-devirt-fn-loop blocks (fx+ i 1) n caller-name caller-caps caller-rets cand-map
+      (xa-air-opt-h-tc-devirt-fn-loop blocks (fx+ i 1) n caller-name caller-caps caller-rets cand-map fac-m
         (nth 1 dr) (nth 2 dr) (cons nb acc) (or chg (not (eq nb blk)))))))
 
 ;; Apply the tailcall-to-call+ret devirtualization across one caller's blocks and rebuild metadata if changed.
-(def xa-air-opt-h-tc-devirt-fn (fn cand-map)
+(def xa-air-opt-h-tc-devirt-fn (fn cand-map fac-m)
   (if (or (xa-air-opt-h-inline-pinned-p fn) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "var-results")) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
            (cc (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
            (used (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
-           (dr (xa-air-opt-h-tc-devirt-fn-loop blocks 0 nb (xa-air-fn-name fn) cc (xa-air-fn-rets fn) cand-map used 0 nil nil)))
+           (dr (xa-air-opt-h-tc-devirt-fn-loop blocks 0 nb (xa-air-fn-name fn) cc (xa-air-fn-rets fn) cand-map fac-m used 0 nil nil)))
       (if (null (nth 1 dr)) fn (xa-air-opt-rebuild-fn fn (nth 0 dr))))))
 
 ;; At -O2 (`loop-opt`), fold + simplify single-pred block params/merges on changed functions.
@@ -2679,16 +2692,18 @@
     (xa-air-err "xa-air-opt-h-mod: expected air-mod record")
     (let* ((kinds (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)))
            (literals (get kinds 'literal-vecs))
-           (dk (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
+           (dk0 (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod) (map)))
+           (f64v-fl (if (xa-f64v-mod-has-make-p (xa-air-mod-funcs hmod)) 'yes 'no))
+           (dk (xa-f64v-apply-flag dk0 f64v-fl))
            (r1 (if no-inline-p (cons hmod 0)
-                 (xa-air-opt-h-inline-mod-pgo-r hmod t pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))
+                 (xa-air-opt-h-inline-mod-pgo-r hmod t f64v-fl pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))
            (hmod1 (car r1))
            (lit1 (xa-air-opt-h-mv-attach-literals literals (xa-air-mod-funcs hmod1)))
            (fns1 (xa-air-opt-par-h-fns (xa-air-mod-funcs hmod1) lit1 dk))
            (hmod2 (if no-inline-p hmod1
                     (car (xa-air-opt-h-inline-mod-pgo-r
                            (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) fns1 (xa-air-mod-attrs hmod1))
-                           nil pgo (cdr r1)))))
+                           nil f64v-fl pgo (cdr r1)))))
            (fns2a (xa-air-mod-funcs hmod2))
            (fns2 (if (or no-inline-p (eq fns2a fns1))
                    fns1

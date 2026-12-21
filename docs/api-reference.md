@@ -799,12 +799,12 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 - **[`f64`](../src/xa_air_rt_w1_num.aln#L991):**
   - **Signature:** `(f64 x)`
   - **Cap:** `pure`
-  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1210)).
+  - **Description:** Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1207)).
 - **[`f64->int`](../src/xa_air_rt_w1_num.aln#L979):**
   - **Signature:** `(f64->int x)`
   - **Cap:** `pure`
   - **Description:** Convert `f64` to exact integer (truncation toward zero).
-- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1108):**
+- **[`f64->str`](../src/xa_air_rt_w1_num.aln#L1105):**
   - **Signature:** `(f64->str x)`
   - **Cap:** `pure`
   - **Description:** Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L876)).
@@ -1033,19 +1033,19 @@ Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit p
 - **Errors:** `f64->bits` and `f64->f32-bits` raise `expected an f64 value, got <type>` on non-floats; `bits->f64` raises `Expected integer` on non-integers and `bits->f64 expects an integer from 0 to 18446744073709551615` outside `[0, 2^64 - 1]`; `f32-bits->f64` raises `Expected integer` on non-integers.
 - **Inline codegen & proof status:** `-O1`/`-O2` lower all four inline on their unboxed/fixnum fast paths (x86-64 `movq`/`cvtsd2ss`/`cvtss2sd`, AArch64 `fmov`/`fcvt`, Wasm32 `f32.demote_f64`/`f64.promote_f32`/`i32.reinterpret_f32`/`f32.reinterpret_i32`), calling runtime for first-class closure uses, BigInt boxing on `f64->bits`, BigInt inputs on direct `f32-bits->f64` (`rt_w1d_val_to_low_u64`), and runtime type-error slow paths on direct `f64->f32-bits`, `f64->bits`, and `bits->f64` ([`bench/f64_bits_bench.aln`](../bench/f64_bits_bench.aln)). `alien-lean` and `alien-verify` currently reject all four.
 
-- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1405):**
+- **[`f64->bits`](../src/xa_air_rt_w1_num.aln#L1402):**
   - **Signature:** `(f64->bits x)`
   - **Cap:** `pure`
   - **Description:** The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`.
-- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1412):**
+- **[`bits->f64`](../src/xa_air_rt_w1_num.aln#L1409):**
   - **Signature:** `(bits->f64 u)`
   - **Cap:** `pure`
   - **Description:** The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`.
-- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1418):**
+- **[`f64->f32-bits`](../src/xa_air_rt_w1_num.aln#L1415):**
   - **Signature:** `(f64->f32-bits x)`
   - **Cap:** `pure`
   - **Description:** Round `f64` `x` to IEEE-754 `f32` (round-to-nearest-even) and return its unsigned 32-bit pattern in `[0, 4294967295]` as an `i64` fixnum.
-- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1425):**
+- **[`f32-bits->f64`](../src/xa_air_rt_w1_num.aln#L1422):**
   - **Signature:** `(f32-bits->f64 bits)`
   - **Cap:** `pure`
   - **Description:** Reinterpret the low 32 bits of exact integer `bits` as an IEEE-754 `f32` and widen to `f64`.
