@@ -683,6 +683,10 @@
                     (run-bin-zero (cat tmp "/treg_c") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
+                    "./build/alien --lib-dir lib -O2 --strict-types --file "
+                    "tests/browser/test_browser_modcap_data_regress.aln --bin "
+                    tmp "/tmodcap && "
+                    (run-bin-zero (cat tmp "/tmodcap") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
                     (run-bin-zero (cat tmp "/tnet") "--call main") " && "
                     "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_media_shell.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'BROWSER_MEDIA_SHELL_OK 292/292'")))
