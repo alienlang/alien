@@ -374,30 +374,34 @@
   ;; Exponentials: 128-entry table, Cody-Waite ln2/128 reduction, degree-5 FMA minimax (exp, exp2, pow, tanh, erf)
   ;; ---------------------------------------------------------------------------
 
-  ;; Fast straight-line e^(x + xt) for |x| < 707.1 (top in [-1020, 1020]): fuses 2^top directly into the table
-  ;; mantissa bits via u64 add with zero FMA dispatch overhead.
-  (defmacro exp-fast (x xt)
+  ;; Fast straight-line e^(x + xt) given precomputed ks = x*(128/ln2) + 1.5*2^52 and ki = bits(ks) for |x| < 670.13:
+  ;; 128-entry table with degree-5 parallel Estrin polynomial (<= 0.51 ULP) and fused 2^top exponent scaling.
+  (defmacro exp-fast-from (x ks ki xt)
     `(let* ((tab# (exp-tab))
-            (ks# (f64+ (f64* 184.6649652337873 ,x) 6755399441055744.0))
-            (kd# (f64- ks# 6755399441055744.0))
-            (ki# (f64->bits ks#))
+            (kd# (f64- ,ks 6755399441055744.0))
+            (j# (fxshl (u64->fx (u64-and ,ki 127)) 4))
+            (s# (bits->f64 (u64+ (bytes-u64-at tab# (fx+ j# 8)) (u64-shl (u64-shr ,ki 7) 52))))
             (r# ,(if (eq xt 'none)
                    `(f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#))
                    `(f64+ (f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#)) ,xt)))
-            (j# (fxshl (fxand (u64->fx (u64-and ki# 127)) 127) 4))
-            (s# (bits->f64 (u64+ (bytes-u64-at tab# (fx+ j# 8)) (u64-shl (u64-shr ki# 7) 52))))
             (r2# (f64* r# r#))
             (tmp# (f64+ (f64+ (f64+ (tab-f64 tab# j#) r#)
                               (f64* (f64+ (exp-c tab# 2) (f64* (exp-c tab# 3) r#)) r2#))
-                        (f64* (f64* r2# r2#) (f64+ (exp-c tab# 4) (f64* (exp-c tab# 5) r#))))))
-       (f64+ (f64* s# tmp#) s#)))
+                        (f64* (f64+ (exp-c tab# 4) (f64* (exp-c tab# 5) r#)) (f64* r2# r2#)))))
+       (f64+ (f64* tmp# s#) s#)))
+
+  ;; Fast straight-line e^(x + xt) for |x| < 707.1 (top in [-1020, 1020]) with fused 2^top scaling and zero FMA dispatch.
+  (defmacro exp-fast (x xt)
+    `(let* ((ks# (f64+ (f64* 184.6649652337873 ,x) 6755399441055744.0))
+            (ki# (f64->bits ks#)))
+       (exp-fast-from ,x ks# ki# ,xt)))
 
   ;; Binds s = 2^(top + j/128) and tmp = tail + e^r - 1 for |x| < 707.1 (used by tanh-mid and sigmoid).
   (defmacro exp-scaled (x xt s tmp body)
     `(let* ((tab# (exp-tab))
             (ks# (f64+ (f64* 184.6649652337873 ,x) 6755399441055744.0))
-            (kd# (f64- ks# 6755399441055744.0))
             (ki# (f64->bits ks#))
+            (kd# (f64- ks# 6755399441055744.0))
             (r# ,(if (eq xt 'none)
                    `(f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#))
                    `(f64+ (f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#)) ,xt)))
@@ -413,12 +417,12 @@
   (defmacro exp-parts (x xt sc tmp top body)
     `(let* ((tab# (exp-tab))
             (ks# (f64+ (f64* 184.6649652337873 ,x) 6755399441055744.0))
-            (kd# (f64- ks# 6755399441055744.0))
             (ki# (f64->bits ks#))
+            (kd# (f64- ks# 6755399441055744.0))
             (r# ,(if (eq xt 'none)
                    `(f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#))
                    `(f64+ (f64- (f64- ,x (f64* (exp-c tab# 0) kd#)) (f64* (exp-c tab# 1) kd#)) ,xt)))
-            (j# (fxshl (fxand (u64->fx (u64-and ki# 127)) 127) 4))
+            (j# (fxshl (u64->fx (u64-and ki# 127)) 4))
             (,top (fx- (u64->fx (u64-shr (u64-and ki# 4503599627370495) 7)) 17592186044416))
             (,sc (tab-f64 tab# (fx+ j# 8)))
             (r2# (f64* r# r#))
@@ -462,36 +466,40 @@
       ((f64= x x) (exp-core x 0.0))
       (t (f64+ x x))))
 
-  ;; e^x with IEEE-754 special cases: NaN propagates, +inf above 709.7827, +0.0 below -745.1332. For |x| < 670
-  ;; (checked in 1 unsigned 32-bit compare, avoiding a 4-cycle x*x mul), s * tmp stays normal in one straight-line block.
+  ;; e^x with IEEE-754 special cases: NaN propagates, +inf above 709.7827, +0.0 below -745.1332. Checks |k| < 123750
+  ;; (|x| < 670.13) directly on ki = bits(ks) so the range guard reuses the reduction movq and falls through to exp-fast.
   (def- exp-k ((x f64)) -> f64
-    (if (u64>= (u64-and (u64-shr (f64->bits x) 32) 2147483647) 1082454016) (exp-slow x) (exp-fast x none)))
+    (let* ((ks (f64+ (f64* 184.6649652337873 x) 6755399441055744.0))
+           (ki (f64->bits ks)))
+      (if (u64>= (u64- ki 4843621399236844698) 247500)
+        (exp-slow x)
+        (exp-fast-from x ks ki none))))
 
   ;; Fast straight-line 2^(x + xt) for |x| < 968 (top in [-968, 968]) with fused exponent scaling.
   (defmacro exp2-fast (x xt)
     `(let* ((tab# (exp-tab))
             (ks# (f64+ (f64* 128.0 ,x) 6755399441055744.0))
-            (kd# (f64- ks# 6755399441055744.0))
             (ki# (f64->bits ks#))
+            (kd# (f64- ks# 6755399441055744.0))
             (r# ,(if (eq xt 'none)
                    `(f64- ,x (f64* (exp-c tab# 6) kd#))
                    `(f64+ (f64- ,x (f64* (exp-c tab# 6) kd#)) ,xt)))
-            (j# (fxshl (fxand (u64->fx (u64-and ki# 127)) 127) 4))
+            (j# (fxshl (u64->fx (u64-and ki# 127)) 4))
             (s# (bits->f64 (u64+ (bytes-u64-at tab# (fx+ j# 8)) (u64-shl (u64-shr ki# 7) 52))))
             (r2# (f64* r# r#))
             (tmp# (f64+ (f64+ (f64+ (tab-f64 tab# j#) (f64* (exp-c tab# 7) r#))
                               (f64* (f64+ (exp-c tab# 8) (f64* (exp-c tab# 9) r#)) r2#))
                         (f64* (f64* r2# r2#) (f64+ (exp-c tab# 10) (f64* (exp-c tab# 11) r#))))))
-       (f64+ (f64* s# tmp#) s#)))
+       (f64+ (f64* tmp# s#) s#)))
 
   ;; Cold edge of 2^(x + xt) for overflow boundary [968, 1024) and subnormal tail (-1075, -968].
   (def- exp2-core ((x f64) (xt f64)) -> f64
     (let* ((tab (exp-tab))
            (ks (f64+ (f64* 128.0 x) 6755399441055744.0))
-           (kd (f64- ks 6755399441055744.0))
            (ki (f64->bits ks))
+           (kd (f64- ks 6755399441055744.0))
            (r (f64+ (f64- x (f64* (exp-c tab 6) kd)) xt))
-           (j (fxshl (fxand (u64->fx (u64-and ki 127)) 127) 4))
+           (j (fxshl (u64->fx (u64-and ki 127)) 4))
            (top (fx- (u64->fx (u64-shr (u64-and ki 4503599627370495) 7)) 17592186044416))
            (sc (tab-f64 tab (fx+ j 8)))
            (r2 (f64* r r))
