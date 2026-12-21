@@ -328,15 +328,110 @@
          (ref 2.5590668720519587e-9))
     (f64< (rm/f64-abs (f64- (f64/ zv ref) 1.0)) 1.0e-13)))
 
+;; Reify a tagged struct vector for white-box forgery regression checks.
+(def- (untype-v a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+;; Fill i32-vec indices [i..end] with val for CSR offset forgery fixtures.
+(def- fill-i32-range ((i i64) (end i64) (val i64) (v !i32-vec)) -> i32-vec
+  (if (fx> i end) v (fill-i32-range (fx+ i 1) end val (i32-vec-set v i val))))
+
+;; Replace one slot of a cloned 10-slot MdVerlet vector to build a targeted forgery.
+(defmacro forge-verlet (raw slot val)
+  `(let ((r# ,raw) (s# ,slot) (v# ,val))
+     (vec (if (fx= s# 0) v# (at r# 0)) (if (fx= s# 1) v# (at r# 1))
+          (if (fx= s# 2) v# (at r# 2)) (if (fx= s# 3) v# (at r# 3))
+          (if (fx= s# 4) v# (at r# 4)) (if (fx= s# 5) v# (at r# 5))
+          (if (fx= s# 6) v# (at r# 6)) (if (fx= s# 7) v# (at r# 7))
+          (if (fx= s# 8) v# (at r# 8)) (if (fx= s# 9) v# (at r# 9)))))
+
+;; True iff md-verlet-eval rejects a forged MdVerlet with nil fallback and empty force output.
+(def- (verlet-rejected? a) ((q f64-vec) (forged a)) -> bool
+  (let ((ev (p/md-verlet-eval q forged)))
+    (and (null (car ev)) (fx= (len (cdr ev)) 0))))
+
+;; True iff md-verlet-eval rejects a corrupt pj entry during gather (non-nil car, empty cdr).
+(def- (verlet-gather-rejected? a) ((q f64-vec) (forged a)) -> bool
+  (let ((ev (p/md-verlet-eval q forged)))
+    (and (not (null (car ev))) (fx= (len (cdr ev)) 0))))
+
+;; Verify forged MdVerlet structs reject invalid rlist/pc/qref/wref/off/pj without crashing or OOB reads.
+(def verlet-forged-guards () -> bool
+  (let* ((lim (p/md-default-limits))
+         (box (fv (10.0 10.0 10.0)))
+         (mod (ok (p/md-lj-model 2.0 1.0 1.0)))
+         (q (fv (0.2 0.2 0.2  4.0 0.0 0.0  0.0 4.0 0.0  4.0 4.0 0.0
+                 0.0 0.0 4.0  4.0 0.0 4.0  0.0 4.0 4.0  0.7 0.7 0.7)))
+         (vl (p/md-verlet-build q box mod lim)))
+    (if (null vl) nil
+      (let* ((raw (vec (at vl 0) (at vl 1) (at vl 2) (at vl 3) (at vl 4)
+                       (at vl 5) (at vl 6) (at vl 7) (at vl 8) (at vl 9)))
+             ((pc0 f64-vec) (untype-v (at raw 1)))
+             ((qr0 f64-vec) (untype-v (at raw 6)))
+             ((wr0 f64-vec) (untype-v (at raw 7)))
+             (nan (f64/ 0.0 0.0))
+             (q-rb (f64-vec-set q 0 0.5))
+             ;; rlist >= 0.5 * L on each axis + rlist > L rebuild crash guard (previously raised Division by zero).
+             (f-rl-crash (forge-verlet (forge-verlet raw 2 1.0e-12) 3 10.5))
+             (f-rl-x (forge-verlet (forge-verlet raw 1 (f64-vec-set pc0 10 6.0)) 3 3.0))
+             (f-rl-y (forge-verlet (forge-verlet raw 1 (f64-vec-set pc0 11 6.0)) 3 3.0))
+             (f-rl-z (forge-verlet (forge-verlet raw 1 (f64-vec-set pc0 12 6.0)) 3 3.0))
+             ;; Non-finite / non-positive pc lanes, non-finite qref/wref, non-zero off[0].
+             (f-pc-nan (forge-verlet raw 1 (f64-vec-set pc0 6 nan)))
+             (f-pc-rc0 (forge-verlet raw 1 (f64-vec-set pc0 0 0.0)))
+             (f-pc-rc2 (forge-verlet raw 1 (f64-vec-set pc0 1 0.0)))
+             (f-pc-sig (forge-verlet raw 1 (f64-vec-set pc0 2 -1.0)))
+             (f-pc-eps (forge-verlet raw 1 (f64-vec-set pc0 3 0.0)))
+             (f-qr-nan (forge-verlet raw 6 (f64-vec-set qr0 0 nan)))
+             (f-qr-inf (forge-verlet raw 6 (f64-vec-set qr0 0 (f64/ 1.0 0.0))))
+             (f-wr-nan (forge-verlet raw 7 (f64-vec-set wr0 0 nan)))
+             (f-wr-inf (forge-verlet raw 7 (f64-vec-set wr0 0 (f64/ -1.0 0.0))))
+             (f-off0 (forge-verlet (forge-verlet raw 8 (fill-i32-range 0 8 1 (i32-vec-make 9 0)))
+                       9 (i32-vec-from-list '(3 6))))
+             ;; OOB oj = n - 2 = 22 (previously read sentinel lane wp1[n] and wrote into fbuf[n]).
+             (off1 (fill-i32-range 1 8 1 (i32-vec-make 9 0)))
+             (f-oj-oob (forge-verlet (forge-verlet raw 8 off1) 9 (i32-vec-from-list '(22))))
+             ;; Positive control: valid evaluation + rebuild matches md-direct-forces, and sig=1e-200 (sig2=0) still works.
+             (ev-ok (p/md-verlet-eval q-rb vl))
+             (fd-ok (ok (p/md-direct-forces q-rb box mod lim)))
+             (vl-tiny (p/md-verlet-build q box (ok (p/md-lj-model 2.0 1.0e-200 1.0)) lim)))
+        (and (verlet-rejected? q-rb f-rl-crash)
+             (verlet-rejected? q f-rl-x) (verlet-rejected? q f-rl-y) (verlet-rejected? q f-rl-z)
+             (verlet-rejected? q f-pc-nan) (verlet-rejected? q f-pc-rc0)
+             (verlet-rejected? q f-pc-rc2) (verlet-rejected? q f-pc-sig) (verlet-rejected? q f-pc-eps)
+             (verlet-rejected? q f-qr-nan) (verlet-rejected? q f-qr-inf)
+             (verlet-rejected? q f-wr-nan) (verlet-rejected? q f-wr-inf)
+             (verlet-rejected? q f-off0)
+             (verlet-gather-rejected? q f-oj-oob)
+             (verlet-gather-rejected? (f64-vec-set q 21 nan) vl)
+             (verlet-gather-rejected? (f64-vec-set q 21 1.0e14) vl)
+             (not (null (car ev-ok))) (fx= (len (cdr ev-ok)) 44)
+             (f64< (rm/f64-abs (f64- (f64-vec-ref (cdr ev-ok) 24) (f64-vec-ref fd-ok 24))) 1.0e-12)
+             (not (null vl-tiny)) (not (null (car (p/md-verlet-eval q vl-tiny)))))))))
+
+;; Verify md-verlet-build returns nil whenever rlist precision violates Verlet skin bound or pair constants overflow.
+(def verlet-build-bounds () -> bool
+  (let* ((lim (p/md-default-limits))
+         (q-huge (fv (0.0 0.0 0.0  2.0e16 0.0 0.0  0.0 2.0e16 0.0  2.0e16 2.0e16 0.0
+                      0.0 0.0 2.0e16  2.0e16 0.0 2.0e16  0.0 2.0e16 2.0e16  2.0e16 2.0e16 2.0e16)))
+         (q-big (fv (0.0 0.0 0.0  2.0e15 0.0 0.0  0.0 2.0e15 0.0  2.0e15 2.0e15 0.0
+                     0.0 0.0 2.0e15  2.0e15 0.0 2.0e15  0.0 2.0e15 2.0e15  2.0e15 2.0e15 2.0e15)))
+         (q-std (fv (0.0 0.0 0.0  4.0 0.0 0.0  0.0 4.0 0.0  4.0 4.0 0.0
+                     0.0 0.0 4.0  4.0 0.0 4.0  0.0 4.0 4.0  4.0 4.0 4.0)))
+         ;; rc=1e16 + 0.40 == rc (rlist == rc); rc=1e15 + 0.40 = rc + 0.375 <= rc + 0.998*0.40; sig=1e200 overflows pc.
+         (vl-eq (p/md-verlet-build q-huge (fv (1.0e17 1.0e17 1.0e17)) (ok (p/md-lj-model 1.0e16 5.0e15 1.0)) lim))
+         (vl-lo (p/md-verlet-build q-big (fv (1.0e16 1.0e16 1.0e16)) (ok (p/md-lj-model 1.0e15 5.0e14 1.0)) lim))
+         (vl-ov (p/md-verlet-build q-std (fv (10.0 10.0 10.0)) (ok (p/md-lj-model 2.0 1.0e200 1.0)) lim)))
+    (and (null vl-eq) (null vl-lo) (null vl-ov))))
+
 ;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
 (def evidence () -> (list bool)
   (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear)
         (wrap-seam) (co2-water-vle) (symmetric-lle-azeotrope) (tight-liquid-root) (low-tr-saturation)
         (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh) (trial-seed-fallback)
-        (cell-bin-seam) (extreme-tp-cbrt-rem)))
+        (cell-bin-seam) (extreme-tp-cbrt-rem) (verlet-forged-guards) (verlet-build-bounds)))
 
 ;; The full verdict is hashed across all four compiler/GC/target combinations.
 (def main () -> str
   (let ((x (evidence)))
-    (if (equal x (list t t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+    (if (equal x (list t t t t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
       (error (cat "MD/thermo review regression: " (str x))))))
