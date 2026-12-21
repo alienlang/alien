@@ -206,8 +206,13 @@
         ((and (fx> lanes 65536) (fx> (fx* lanes nb) (fxshl bytes 4)) (not (ff/frames-walk-ok? s recs ch)))
          (cons (ff/DErr "flac: malformed subframe") ""))
         ((or (fx<= threads 1) (fx< (len recs) (fx* 2 threads)))
-         (let ((r (ff/decode-run s recs ch 0 (i64-vec-make lanes 0))))
-           (cons r (match r ((ff/DOk v) (if md5 (pcm/md5-samples v lanes bits) "")) ((ff/DErr _) "")))))
+         (if md5
+           (let* ((rm (ff/decode-run-md5 s recs ch 0 (i64-vec-make lanes 0) nb))
+                  (r (car rm)) (md (cdr rm)))
+             (cons r (match r
+                       ((ff/DOk v) (fc/md5-final (pcm/md5-lanes (car md) v (cdr md) lanes nb)))
+                       ((ff/DErr _) ""))))
+           (cons (ff/decode-run s recs ch 0 (i64-vec-make lanes 0)) "")))
         ((and md5 (fx>= (len recs) (fx* 4 threads)))
          (let* ((sp (split-at-bytes recs (fx+ (fx/ bytes 5) 1) 0 nil))
                 (head (car sp)) (tail (cdr sp)))
