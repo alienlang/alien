@@ -3581,13 +3581,13 @@
            (r0 (u8-vec-set (w6s-r st) p 10))
            ;; Lit->Match FUSED (lu=4+5=9, dl=2 -> tot=11<=11): ln=200 (>192), dist=75 (sym 283, d_sym 12)
            (s1 (w6-emit-mat (make-w6s w0 r0 (fx+ p 1)) ll dt 283 5 5 12 5 10 200 75))
-           ;; lm-cont FUSED (lu=4+4=8, dl=3 -> tot=11<=11): ln=145 (129..192), dist=40 (32..63; sym 281, d_sym 10)
-           (s2 (w6-emit-mat s1 ll dt 281 4 14 10 4 7 145 40))
-           ;; Lit->Match FUSED (lu=8, dl=3 -> tot=11<=11): ln=140, dist=40 (32..63)
+           ;; lm-cont FUSED (lu=4+4=8, dl=3 -> tot=11<=11): ln=130 (129..192), dist=40 (32..63; sym 280 eb=4, d_sym 10)
+           (s2 (w6-emit-mat s1 ll dt 280 4 15 10 4 7 130 40))
+           ;; Lit->Match FUSED (lu=8, dl=3 -> tot=11<=11): ln=130, dist=40 (32..63)
            (p2 (w6s-p s2))
            (w2 (w6-put-sym (w6s-w s2) ll 11))
            (r2 (u8-vec-set (w6s-r s2) p2 11))
-           (s3 (w6-emit-mat (make-w6s w2 r2 (fx+ p2 1)) ll dt 281 4 9 10 4 7 140 40))
+           (s3 (w6-emit-mat (make-w6s w2 r2 (fx+ p2 1)) ll dt 280 4 15 10 4 7 130 40))
            ;; Unfused ln=258 (sym 285 len=9) with 12-bit secondary distance (d_sym 17 len=12, ex=14 -> dist=399)
            (s4 (w6-emit-mat s3 ll dt 285 0 0 17 7 14 258 399))
            ;; Unfused ln=12 (sym 265 len=9) with 11-bit secondary distance (d_sym 16 len=11, ex=14 -> dist=271)
@@ -3601,7 +3601,7 @@
 ;; dist (4096/4096): d_sym 12->len 2, 10->len 3, 8->len 5, 16->len 11, 15/17->len 12, 0..7->1,4,6,7,8,9,10.
 (def- w7-build-m1-sec () -> W6Blk
   (let* (((l1a !u8-vec) (w6-u8-fill (u8-vec-make 304 0) 0 200 8))
-         ((l1b !u8-vec) (w6-u8-sets l1a (list (cons 264 4) (cons 281 4) (cons 283 4)
+         ((l1b !u8-vec) (w6-u8-sets l1a (list (cons 264 4) (cons 280 4) (cons 283 4)
                                               (cons 256 9) (cons 265 9) (cons 272 9) (cons 285 9)
                                               (cons 200 9) (cons 201 9) (cons 202 9) (cons 203 9)
                                               (cons 204 9) (cons 205 9) (cons 206 9) (cons 207 9)
@@ -3616,7 +3616,7 @@
          (s1 (w7-m1-mats (w6-emit-lits s0 ll1 0 512 200) ll1 dt1 10))
          (raw (bdone (w6-put-sym (w6s-w s1) ll1 256)))
          (exp (bytes-from-tvec (w6s-r s1) 0 (w6s-p s1))))
-    (make-w6blk raw exp (and m1-ok (fx= (w6s-p s1) (fx+ 512 (fx* 10 801)))))))
+    (make-w6blk raw exp (and m1-ok (fx= (w6s-p s1) (fx+ 512 (fx* 10 776)))))))
 
 ;; Builds deterministic Mode-0 dynamic DEFLATE block with genuinely fused dist=17..29 matches (tot=4+0+3=7 <= 12).
 (def- w7-build-m0-fused () -> W6Blk
