@@ -12,6 +12,7 @@
 
 (import sh :as sh)
 (import sjson :as j)
+(import bench_history_debt :as bhd)
 
 ;; ===========================================================================
 ;; Local strict-typed string & formatting helpers (zero lib/str, lib/cli deps)
@@ -851,20 +852,22 @@
            (bh-ends-with? k ".text")
            (bh-ends-with? k ".tu_bytes"))))
 
-;; True iff mem key k matches mem.*.{max_rss_kb,peak_hwm_kb}.
+;; True iff mem key k matches deterministic mem.*_kb keys (excluding parallel RSS noise).
 (def- pg-mem-key-p ((k str)) -> bool
   (and (bh-starts-with? k "mem.")
-       (or (bh-ends-with? k ".max_rss_kb")
-           (bh-ends-with? k ".peak_hwm_kb"))))
+       (bh-ends-with? k "_kb")
+       (not (equal k "mem.deltablue_o2_x64_par.max_rss_kb"))))
 
 ;; True iff runtime key k matches runtime.*.insns or run.*.insns.
 (def- pg-runtime-key-p ((k str)) -> bool
   (and (or (bh-starts-with? k "runtime.") (bh-starts-with? k "run."))
        (bh-ends-with? k ".insns")))
 
-;; True iff alloc key k matches mem.*.alloc_bytes or alloc.*.bytes.
+;; True iff alloc key k matches mem.*.{alloc_bytes,peak_live_bytes} or alloc.*.bytes.
 (def- pg-alloc-key-p ((k str)) -> bool
-  (or (and (bh-starts-with? k "mem.") (bh-ends-with? k ".alloc_bytes"))
+  (or (and (bh-starts-with? k "mem.")
+           (or (bh-ends-with? k ".alloc_bytes")
+               (bh-ends-with? k ".peak_live_bytes")))
       (and (bh-starts-with? k "alloc.") (bh-ends-with? k ".bytes"))))
 
 ;; Copies all integer keys from src matching predicate pred into acc (preserving 0 values).
@@ -1002,14 +1005,52 @@
         (pick-pg-profile-loop profs (fx+ i 1) n p is-genoa cnt)
         (pick-pg-profile-loop profs (fx+ i 1) n best best-genoa best-cnt)))))
 
-;; Extracts one Schema v1 perf_guard.jsonl record from a budgets.json or alien-perf-guard-report/v2 JSON map.
-(def- (extract-pg-record-src v) ((full-sha str) (ts-utc str) (source str) (doc v)) -> (? (map str v))
+;; Copies optional schema: 2 cohort/transition metadata fields from v2 report doc onto rec.
+(def- (attach-v2-debt-meta v) ((doc v) (rec (map str v))) -> (map str v)
+  (if (not (mapp doc))
+    rec
+    (let* ((r1 (if (has doc "stage2_rss_mode") (tput "stage2_rss_mode" (j/jget-str doc "stage2_rss_mode" "") rec) rec))
+           (r2 (if (has doc "pc_lib_os_rss_solo")
+                 (tput "pc_lib_os_rss_solo" (j/json-bool (j/jget-bool doc "pc_lib_os_rss_solo" nil)) r1)
+                 r1))
+           (r3 (if (has doc "stage2_rss_ratchet_ok")
+                 (tput "stage2_rss_ratchet_ok" (j/json-bool (j/jget-bool doc "stage2_rss_ratchet_ok" t)) r2)
+                 r2))
+           (r4 (if (has doc "host_toolchain_sha")
+                 (tput "host_toolchain_sha" (bh-trim (j/jget-str doc "host_toolchain_sha" "")) r3)
+                 r3))
+           (r5 (if (and (has doc "workload_shas") (mapp (get doc "workload_shas")))
+                 (tput "workload_shas" (get doc "workload_shas") r4)
+                 r4))
+           (r6 (if (and (has doc "parent_shas") (vecp (get doc "parent_shas")))
+                 (tput "parent_shas" (get doc "parent_shas") r5)
+                 r5))
+           (r7 (if (and (has doc "transitions") (mapp (get doc "transitions")))
+                 (tput "transitions" (get doc "transitions") r6)
+                 r6))
+           (r8 (if (and (has doc "reconciled") (mapp (get doc "reconciled")))
+                 (tput "reconciled" (get doc "reconciled") r7)
+                 r7)))
+      (if (and (has doc "post_merge_snapshot") (mapp (get doc "post_merge_snapshot")))
+        (tput "post_merge_snapshot" (get doc "post_merge_snapshot") r8)
+        r8))))
+
+;; Collects canonical Debt-Bank metric IDs from a v2 flattened metrics map.
+(def- (collect-debt-mids-loop v) ((m (map str v)) (ks (list str)) (acc (list str))) -> (list str)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (collect-debt-mids-loop m (cdr ks)
+                             (if (fx> (len (bhd/classify-debt-bucket k)) 0) (cons k acc) acc)))))
+
+;; Extracts one perf_guard.jsonl record (schema 1 for budgets_backfill, schema 2 for live_run).
+(def- (extract-pg-record-src v) ((full-sha str) (ts-utc str) (source str) (doc v) (budgets-doc v)) -> (? (map str v))
   (if (not (mapp doc))
     nil
     (let* ((is-live (equal source "live_run"))
            (is-v2 (and (equal (j/jget-str doc "schema" "") "alien-perf-guard-report/v2")
                        (vecp (get doc "rows")))))
-      (if (and is-live (not is-v2))
+      (if (and is-live (or (not is-v2) (stringp (bhd/validate-v2-report-fields doc))))
         nil
         (let* ((has-rows is-v2)
                (v2-rows (j/jget-vec doc "rows" (vec)))
@@ -1025,6 +1066,17 @@
                             ((mapp prof) (j/jget-str prof "host" "unknown"))
                             (t (j/jget-str doc "host" "unknown"))))
                (host (norm-host-tag host-full))
+               (fallback-wsha (if (and is-live (mapp budgets-doc)) (bhd/compute-workload-sha budgets-doc) ""))
+               (has-ex-wsha (and is-live (has doc "workload_sha")))
+               (has-ex-wshas (and is-live (has doc "workload_shas")))
+               (wsha (if is-live
+                       (let* ((ws0 (jstr-nonempty doc "workload_sha"))
+                              (ws (if (stringp ws0) (bh-trim ws0) "")))
+                         (cond
+                           ((fx> (len ws) 0) ws)
+                           ((fx> (len fallback-wsha) 0) fallback-wsha)
+                           (t "legacy")))
+                       (bhd/compute-workload-sha doc)))
                (mkeys (map-keys metrics))
                (smap (if has-rows v2-flat (j/jget-map doc "sizes" (map))))
                (skeys (map-keys smap))
@@ -1038,21 +1090,28 @@
           (if (and (fx= (len c-insns) 0) (fx= (len c-wall) 0) (fx= (len sizes) 0)
                    (fx= (len mem) 0) (fx= (len rt-insns) 0) (fx= (len alloc-b) 0))
             nil
-            (->> (map)
-              (tput "schema" 1)
-              (tput "kind" "perf_guard")
-              (tput "ts_utc" ts-utc)
-              (tput "sha" sha)
-              (tput "commit" full-sha)
-              (tput "source" source)
-              (tput "host_profile" host)
-              (tput "host_full" host-full)
-              (tput "compile_insns" c-insns)
-              (tput "compile_wall_us" c-wall)
-              (tput "sizes" sizes)
-              (tput "mem" mem)
-              (tput "runtime_insns" rt-insns)
-              (tput "alloc_bytes" alloc-b))))))))
+            (let* ((base (->> (map)
+                           (tput "schema" (if is-live 2 1))
+                           (tput "kind" "perf_guard")
+                           (tput "ts_utc" ts-utc)
+                           (tput "sha" sha)
+                           (tput "commit" full-sha)
+                           (tput "source" source)
+                           (tput "host_profile" host)
+                           (tput "host_full" host-full)
+                           (tput "workload_sha" wsha)
+                           (tput "compile_insns" c-insns)
+                           (tput "compile_wall_us" c-wall)
+                           (tput "sizes" sizes)
+                           (tput "mem" mem)
+                           (tput "runtime_insns" rt-insns)
+                           (tput "alloc_bytes" alloc-b)))
+                   (base1 (if (and is-live (not has-ex-wsha) (not has-ex-wshas) (mapp budgets-doc))
+                            (let* ((db-mids (collect-debt-mids-loop v2-flat mkeys nil))
+                                   (pm-ws (if (pairp db-mids) (bhd/compute-metric-workload-shas budgets-doc db-mids) (map))))
+                              (if (fx> (len pm-ws) 0) (tput "workload_shas" pm-ws base) base))
+                            base)))
+              (if is-live (attach-v2-debt-meta doc base1) base1))))))))
 
 ;; ===========================================================================
 ;; Concrete strict-typed record tuples
@@ -1219,6 +1278,7 @@
                     (tdel "ts_utc")
                     (tdel "sha")
                     (tdel "commit")
+                    (tdel "parent_shas")
                     (tdel "subject")
                     (tdel "source")
                     (tdel "dirty")
@@ -1645,14 +1705,17 @@
                                 (if is-d prev-any cur)
                                 acc2))))
 
-;; Partitions perf_guard.jsonl records by source ("live_run" vs "budgets_backfill") preserving order in O(N).
+;; Partitions perf_guard.jsonl records by source ("live_run", "cohort_bridge", "budgets_backfill") preserving order in O(N).
 (def- (partition-by-source-loop v) ((recs (list (map str v))) (m (map str (list (map str v)))))
   -> (map str (list (map str v)))
   (if (null recs)
     m
     (let* ((r (car recs))
            (raw-src (j/jget-str r "source" "budgets_backfill"))
-           (src (if (equal raw-src "live_run") "live_run" "budgets_backfill")))
+           (src (cond
+                  ((equal raw-src "live_run") "live_run")
+                  ((equal raw-src "cohort_bridge") "cohort_bridge")
+                  (t "budgets_backfill"))))
       (partition-by-source-loop (cdr recs) (put m src (cons r (get m src)))))))
 
 ;; Partitions suites_summary.jsonl records by suite name preserving chronological order in O(N).
@@ -1769,30 +1832,37 @@
               (fx>= mi 0) (fx<= mi 59)
               (fx>= sc 0) (fx<= sc 59)))))
 
-;; Validates that one decoded JSONL record satisfies full Schema v1 envelope for expected-kind.
+;; Validates that one decoded JSONL record satisfies Schema v1 (or v2 for perf_guard) envelope for expected-kind.
 (def- (valid-schema-v1-rec-p v) ((rec (map str v)) (expected-kind str)) -> bool
   (let ((sc (jint rec "schema"))
         (kd (jstr-nonempty rec "kind"))
         (ts (jstr-nonempty rec "ts_utc"))
         (sh (jstr-nonempty rec "sha"))
         (cm (jstr-nonempty rec "commit"))
-        (hp (jstr-nonempty rec "host_profile")))
-    (and (fixnump sc) (fx= sc 1)
+        (hp (jstr-nonempty rec "host_profile"))
+        (is-pg (equal expected-kind "perf_guard")))
+    (and (fixnump sc)
+         (or (fx= sc 1) (and is-pg (fx= sc 2)))
          (stringp kd) (equal kd expected-kind)
          (stringp ts) (iso-utc-ts-p ts)
          (stringp cm) (lower-hex-str-p cm 40)
          (stringp sh) (fx= (len sh) 10) (equal sh (sub cm 0 10))
          (stringp hp)
-         (mapp (get rec "best"))
-         (mapp (get rec "delta_vs_prev_pct"))
-         (mapp (get rec "delta_vs_best_pct"))
+         (if (fx= sc 1)
+           (and (mapp (get rec "best"))
+                (mapp (get rec "delta_vs_prev_pct"))
+                (mapp (get rec "delta_vs_best_pct")))
+           (and (or (not (has rec "best")) (mapp (get rec "best")))
+                (or (not (has rec "delta_vs_prev_pct")) (mapp (get rec "delta_vs_prev_pct")))
+                (or (not (has rec "delta_vs_best_pct")) (mapp (get rec "delta_vs_best_pct")))))
          (cond
            ((equal expected-kind "core_compile") (f64p (jpos rec "alien_o1_ms")))
            ((equal expected-kind "suites_summary") (stringp (jstr-nonempty rec "suite")))
-           ((equal expected-kind "perf_guard")
+           (is-pg
             (let ((src (jstr-nonempty rec "source")))
               (and (stringp src)
-                   (or (equal src "budgets_backfill") (equal src "live_run"))
+                   (or (equal src "budgets_backfill") (equal src "live_run") (equal src "cohort_bridge"))
+                   (null (bhd/validate-pg-record-fields rec))
                    (or (mapp (get rec "compile_insns")) (mapp (get rec "compile_wall_us"))
                        (mapp (get rec "sizes")) (mapp (get rec "mem"))
                        (mapp (get rec "runtime_insns")) (mapp (get rec "alloc_bytes"))))))
@@ -1872,13 +1942,14 @@
           (let ((verr (validate-ledger-recs recs expected-kind 1 "")))
             (if (stringp verr) (cons 'err (jnode verr)) res)))))))
 
-;; Filters a perf_guard record list keeping only source == "live_run" rows in original order.
+;; Filters a perf_guard record list keeping only live_run and cohort_bridge rows in original order.
 (def- (filter-live-run-pg-recs v) ((recs (list (map str v))) (acc (list (map str v)))) -> (list (map str v))
   (if (null recs)
     (reverse acc)
-    (let ((r (car recs)))
+    (let* ((r (car recs))
+           (src (j/jget-str r "source" "")))
       (filter-live-run-pg-recs (cdr recs)
-                               (if (equal (j/jget-str r "source" "") "live_run") (cons r acc) acc)))))
+                               (if (or (equal src "live_run") (equal src "cohort_bridge")) (cons r acc) acc)))))
 
 ;; Decodes batched budgets.json blobs in chronological order, attaching raises[]-backed policy_resets in memory.
 (def- (backfill-pg-decode-loop v) ((commits (list (tuple str str str))) (blobs (map str str))
@@ -1895,7 +1966,7 @@
           (if (not (eq (car dec) 'ok))
             (backfill-pg-decode-loop (cdr commits) blobs prev-raises (fx+ idx 1) acc)
             (let* ((doc (cdr dec))
-                   (rec0 (extract-pg-record-src sha (at c 1) "budgets_backfill" doc)))
+                   (rec0 (extract-pg-record-src sha (at c 1) "budgets_backfill" doc nil)))
               (if (null rec0)
                 (backfill-pg-decode-loop (cdr commits) blobs prev-raises (fx+ idx 1) acc)
                 (let* ((cur-raises (extract-budgets-raises-set doc))
@@ -2187,7 +2258,7 @@
            (same-pr (and (mapp prev) (equal (j/jget-vec prev "policy_resets" (vec)) cur-pr))))
       (cond
         ((and (not supersede) clean-only (has-commit-source-p existing cm source t)) nil)
-        ((and (not supersede) same-sig (or (not has-resets) same-pr)) nil)
+        ((and (not supersede) (not (equal source "live_run")) same-sig (or (not has-resets) same-pr)) nil)
         (t (list (if dirty (tput "dirty" (j/json-bool t) rec) rec)))))))
 
 ;; Returns true when bench/perf_guard/budgets.json has uncommitted working-tree or index changes.
@@ -2327,8 +2398,66 @@
                        (dirty-add (filter-dirty-pg-rec p-dirty latest-dirty-ref)))
                   (if (pairp dirty-add) (append committed dirty-add) committed))))))))))
 
+;; Splits an ASCII space-delimited line into non-empty tokens in order.
+(def- split-spaces-loop ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx> i st) (cons (sub s st i) acc) acc)))
+    ((fx= (byte s i) 32)
+     (split-spaces-loop s (fx+ i 1) n (fx+ i 1) (if (fx> i st) (cons (sub s st i) acc) acc)))
+    (t (split-spaces-loop s (fx+ i 1) n st acc))))
+
+;; Returns exact ordered parent commit SHAs of git HEAD via git rev-list --parents -n 1 HEAD.
+(def- git-head-parents ((root str)) -> (vec str) !exec
+  (let ((res (git-exec root (list "rev-list" "--parents" "-n" "1" "HEAD") "")))
+    (if (not (fx= (at res 0) 0))
+      (vec)
+      (let ((toks (split-spaces-loop (bh-trim (at res 1)) 0 (len (bh-trim (at res 1))) 0 nil)))
+        (if (or (null toks) (null (cdr toks)))
+          (vec)
+          (list->vec (cdr toks)))))))
+
+;; Collects commit SHAs already present as schema: 2 live_run or cohort_bridge rows in perf_guard.jsonl.
+(def- (collect-s2-commit-set-loop v) ((recs (list (map str v))) (acc (map str bool))) -> (map str bool)
+  (if (null recs)
+    acc
+    (let* ((r (car recs))
+           (sc (get r "schema"))
+           (src (j/jget-str r "source" ""))
+           (cm (j/jget-str r "commit" "")))
+      (if (and (fixnump sc) (fx= sc 2) (fx> (len cm) 0)
+               (or (equal src "live_run") (equal src "cohort_bridge")))
+        (collect-s2-commit-set-loop (cdr recs) (put acc cm t))
+        (collect-s2-commit-set-loop (cdr recs) acc)))))
+
+;; Converts string vector into list of git arguments preserving order.
+(def- vec-to-args-loop ((v (vec str)) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (vec-to-args-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Resolves validated Git HEAD parents to their full-DAG nearest recorded schema: 2 ancestor frontier
+;; in perf_guard.jsonl (with ancestor deduplication), using O(1) fast paths when already recorded.
+(def- resolve-record-parents ((root str) (git-ps (vec str)) (rec-set (map str bool))) -> (vec str) !exec
+  (cond
+    ((or (fx= (len rec-set) 0) (fx= (len git-ps) 0)) (vec))
+    ((and (fx= (len git-ps) 1) (not (null (get rec-set (at git-ps 0))))) git-ps)
+    (t
+     (let* ((args (append (list "rev-list" "--parents") (vec-to-args-loop git-ps (fx- (len git-ps) 1) nil)))
+            (res (git-exec root args "")))
+       (if (not (fx= (at res 0) 0))
+         git-ps
+         (list->vec (bhd/find-recorded-frontier (bh-split-lines (at res 1)) git-ps rec-set)))))))
+
+;; Compares a decoded JSON vector of parent_shas against exact git parent strings element-by-element.
+(def- (vec-strs-equal-loop v) ((jv (vec v)) (sv (vec str)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((let ((e (at jv i))) (and (stringp e) (equal e (at sv i))))
+     (vec-strs-equal-loop jv sv (fx+ i 1) n))
+    (t nil)))
+
 ;; Runs locked body of --record after lockfile acquisition.
-(def- run-record-locked ((root str) (sha str) (ts str) (subj str) (is-dirty bool) (pg-json-path str))
+(def- run-record-locked ((root str) (sha str) (ts str) (subj str) (is-dirty bool)
+                         (pg-json-path str) (allow-over-cap bool))
   -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((hdir (sh/path-join root "bench/history"))
          (r-core (read-jsonl-file (sh/path-join hdir "core_compile.jsonl")))
@@ -2353,9 +2482,44 @@
                            (read-live-json root "bench/perf_guard/budgets.json"))))
             (if (and use-live-pg (null pg-doc))
               (progn (print-err (cat "ERROR: failed to read --perf-guard-json " pg-json-path)) 2)
-              (let ((p-rec (extract-pg-record-src sha ts pg-source pg-doc)))
+              (let* ((git-ps (if use-live-pg (git-head-parents root) (vec)))
+                     (rec-set (if use-live-pg (collect-s2-commit-set-loop ex-pg (map)) (map)))
+                     (v2-err0 (if use-live-pg (bhd/validate-v2-report-fields pg-doc) nil))
+                     (v2-err
+                       (cond
+                         ((stringp v2-err0) v2-err0)
+                         ((and use-live-pg (mapp pg-doc)
+                               (not (equal (bh-trim (j/jget-str pg-doc "git_sha" "")) sha)))
+                          (cat "git_sha (" (bh-trim (j/jget-str pg-doc "git_sha" ""))
+                               ") does not match HEAD (" sha ")"))
+                         ((and use-live-pg (mapp pg-doc) (has pg-doc "parent_shas")
+                               (or (not (vecp (get pg-doc "parent_shas")))
+                                   (let ((rps (j/jget-vec pg-doc "parent_shas" (vec))))
+                                     (or (not (fx= (len rps) (len git-ps)))
+                                         (not (vec-strs-equal-loop rps git-ps 0 (len git-ps)))))))
+                          "parent_shas in --perf-guard-json disagrees with git HEAD parents")
+                         (t nil)))
+                     (pg-budgets (if use-live-pg (read-live-json root "bench/perf_guard/budgets.json") nil))
+                     (pg-dirty (or is-dirty (and use-live-pg (mapp pg-doc) (j/jget-bool pg-doc "git_dirty" nil))))
+                     (p-rec0 (if (stringp v2-err) nil (extract-pg-record-src sha ts pg-source pg-doc pg-budgets)))
+                     (auto-ps (if use-live-pg (resolve-record-parents root git-ps rec-set) (vec)))
+                     (p-rec1 (if (and use-live-pg (mapp p-rec0))
+                               (tput "parent_shas" auto-ps p-rec0)
+                               p-rec0))
+                     (need-syn (and use-live-pg (mapp p-rec1) (fx= (len auto-ps) 2)
+                                    (not (has p-rec1 "reconciled")) (not (has p-rec1 "post_merge_snapshot"))))
+                     (syn-res (if need-syn
+                                (bhd/synthesize-merge-reconciled ex-pg (at auto-ps 0) (at auto-ps 1))
+                                (cons 'ok (jnode nil))))
+                     (p-rec (if (and need-syn (mapp p-rec1) (eq (car syn-res) 'ok))
+                              (tput "reconciled" (cdr syn-res) p-rec1)
+                              p-rec1)))
                 (if (and use-live-pg (null p-rec))
-                  (progn (print-err (cat "ERROR: --perf-guard-json must be alien-perf-guard-report/v2 with >=1 metric: " pg-json-path)) 2)
+                  (progn
+                    (print-err (cat "ERROR: invalid --perf-guard-json"
+                                    (if (stringp v2-err) (cat " (" v2-err ")") " (must be alien-perf-guard-report/v2 with >=1 metric)")
+                                    ": " pg-json-path))
+                    2)
                   (let* ((c-rec (extract-core-record sha ts subj (read-live-json root "bench/results.json")))
                          (c-new0 (filter-new-rec ex-core c-rec "" is-dirty))
                          (c-seed (seed-running-stats-loop ex-core (map) (map)))
@@ -2367,25 +2531,35 @@
                          (s-new0 (filter-suite-cands ex-suites s-cands is-dirty nil))
                          (s-seed (seed-running-stats-loop ex-suites (map) (map)))
                          (s-new (annotate-records-loop s-new0 (car s-seed) (cdr s-seed) nil))
-                         (p-new1 (collect-record-pg-cands root sha p-rec pg-source pg-doc ex-pg max-ts-p is-dirty))
+                         (p-new1 (collect-record-pg-cands root sha p-rec pg-source pg-doc ex-pg max-ts-p pg-dirty))
                          (p-seed (seed-running-stats-loop ex-pg (map) (map)))
                          (p-new (annotate-records-loop p-new1 (car p-seed) (cdr p-seed) nil))
-                         (ok1 (append-jsonl-lines root "core_compile.jsonl" c-new))
-                         (ok2 (append-jsonl-lines root "suites_summary.jsonl" s-new))
-                         (ok3 (append-jsonl-lines root "perf_guard.jsonl" p-new))
-                         (n-added (fx+ (length c-new) (fx+ (length s-new) (length p-new)))))
-                    (if (and ok1 ok2 ok3)
+                         (cap-waived (or allow-over-cap
+                                         (and use-live-pg (mapp pg-doc) (j/jget-bool pg-doc "debt_cap_waived" nil))))
+                         (pre-db (if (pairp p-new)
+                                   (bhd/validate-append-debt-bank ex-pg p-new cap-waived)
+                                   (cons 'ok (jnode t)))))
+                    (if (not (eq (car pre-db) 'ok))
                       (progn
-                        (print (cat "[OK] Recorded HEAD " (sub sha 0 (if (fx< (len sha) 10) (len sha) 10))
-                                    ": appended=" (str n-added)
-                                    " (core=" (str (length c-new))
-                                    " suites=" (str (length s-new))
-                                    " perf_guard=" (str (length p-new)) ")"))
-                        0)
-                      (progn (print-err "ERROR: failed to append to bench/history/*.jsonl") 1))))))))))))
+                        (print-err (cat "ERROR: pre-append debt_bank validation rejected candidate row: " (cdr pre-db)))
+                        2)
+                      (let* ((ok1 (append-jsonl-lines root "core_compile.jsonl" c-new))
+                             (ok2 (append-jsonl-lines root "suites_summary.jsonl" s-new))
+                             (ok3 (append-jsonl-lines root "perf_guard.jsonl" p-new))
+                             (n-added (fx+ (length c-new) (fx+ (length s-new) (length p-new)))))
+                        (if (and ok1 ok2 ok3)
+                          (progn
+                            (print (cat "[OK] Recorded HEAD " (sub sha 0 (if (fx< (len sha) 10) (len sha) 10))
+                                        ": appended=" (str n-added)
+                                        " (core=" (str (length c-new))
+                                        " suites=" (str (length s-new))
+                                        " perf_guard=" (str (length p-new)) ")"))
+                            0)
+                          (progn (print-err "ERROR: failed to append to bench/history/*.jsonl") 1))))))))))))))
 
 ;; Executes --record reading live working-tree JSONs and appending changed HEAD entries under an exclusive lock.
-(def- run-record ((root str) (allow-dirty bool) (pg-json-path str)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-record ((root str) (allow-dirty bool) (pg-json-path str) (allow-over-cap bool))
+  -> i64 (!io !fs-ro !fs !exec !try)
   (if (not (sh/dir-p root))
     (progn (print-err (cat "ERROR: root directory does not exist: " root)) 2)
     (let ((head (git-head-info root)))
@@ -2400,7 +2574,8 @@
               (if (not (acquire-lock-loop lock-path 200))
                 (progn (print-err (cat "ERROR: timed out acquiring lockfile " lock-path)) 2)
                 (let* ((res (xa-try (lambda () -> i64
-                                      (run-record-locked root (at head 0) (at head 1) (at head 2) is-dirty pg-json-path))))
+                                      (run-record-locked root (at head 0) (at head 1) (at head 2)
+                                                         is-dirty pg-json-path allow-over-cap))))
                        (_ul (release-lock lock-path)))
                   (if (eq (at res 0) 'ok) (at res 1) 1))))))))))
 
@@ -2463,6 +2638,14 @@
                     " (raw cross-CPU deltas muted; #1 flips still enforced)"))
         (print-host-notes (cdr notes))))))
 
+;; Prints each plain string line in order.
+(def- print-str-lines ((lines (list str))) -> i64 !io
+  (if (null lines)
+    0
+    (progn
+      (print (car lines))
+      (print-str-lines (cdr lines)))))
+
 ;; Runs --check across all 3 JSONL ledgers and emits either JSON or plain-ASCII output (fail-closed).
 (def- run-check ((root str) (as-json bool) (fail-best bool) (report-only bool)) -> i64 (!io !fs-ro !try)
   (if (not (sh/dir-p root))
@@ -2499,38 +2682,44 @@
                         (append (at ac-res 1) (append (at rt-res 1) (at pg-live-res 1)))))))
              (notes (append (at c-res 2) (append (at aw-res 2) (append (at st-res 2)
                       (append (at ac-res 2) (append (at rt-res 2) (append (at pg-bf-res 2) (at pg-live-res 2))))))))
-             (has-step (pairp step-fs))
-             (has-best (pairp best-fs))
-             (status (cond
-                       ((or (fx> (count-sev step-fs "P0" 0) 0) (and fail-best (fx> (count-sev best-fs "P0" 0) 0))) "FAIL_P0")
-                       ((or has-step (and fail-best has-best)) "FAIL_P1")
-                       (has-best "PASS_WITH_OPEN_DRIFT")
-                       (t "PASS")))
-             (rc
-               (cond
-                 (report-only 0)
-                 ((or has-step (and fail-best has-best)) 1)
-                 (t 0))))
-        (if as-json
-          (let ((out (->> (map)
-                       (tput "schema" "alien-bench-regression-check/1")
-                       (tput "status" status)
-                       (tput "new_step_p0" (count-sev step-fs "P0" 0))
-                       (tput "new_step_p1" (count-sev step-fs "P1" 0))
-                       (tput "open_best_p0" (count-sev best-fs "P0" 0))
-                       (tput "open_best_p1" (count-sev best-fs "P1" 0))
-                       (tput "new_step_regressions" (list->vec step-fs))
-                       (tput "open_all_time_drifts" (list->vec best-fs))
-                       (tput "host_profile_changes" (list->vec notes)))))
-            (progn (print (j/encode out)) rc))
-          (progn
-            (print (cat "=== Alien Benchmark Regression Check (" status ") ==="))
-            (print-findings-section "New Step Regressions (latest vs prev)" step-fs)
-            (print-findings-section "Open All-Time Best Drifts (latest vs all-time best)" best-fs)
-            (if (pairp notes)
-              (progn (print "Host Profile Shifts:") (print-host-notes notes))
-              0)
-            rc)))))))
+             (db-res (bhd/compute-debt-bank-ex (cdr r-pg) report-only)))
+        (if (not (eq (car db-res) 'ok))
+          (progn (print-err (cat "ERROR: debt_bank integrity error: " (cdr db-res))) 2)
+          (let* ((debt-bank (cdr db-res))
+                 (has-step (pairp step-fs))
+                 (has-best (pairp best-fs))
+                 (status (cond
+                           ((or (fx> (count-sev step-fs "P0" 0) 0) (and fail-best (fx> (count-sev best-fs "P0" 0) 0))) "FAIL_P0")
+                           ((or has-step (and fail-best has-best)) "FAIL_P1")
+                           (has-best "PASS_WITH_OPEN_DRIFT")
+                           (t "PASS")))
+                 (rc
+                   (cond
+                     (report-only 0)
+                     ((or has-step (and fail-best has-best)) 1)
+                     (t 0))))
+            (if as-json
+              (let ((out (->> (map)
+                           (tput "schema" "alien-bench-regression-check/1")
+                           (tput "status" status)
+                           (tput "new_step_p0" (count-sev step-fs "P0" 0))
+                           (tput "new_step_p1" (count-sev step-fs "P1" 0))
+                           (tput "open_best_p0" (count-sev best-fs "P0" 0))
+                           (tput "open_best_p1" (count-sev best-fs "P1" 0))
+                           (tput "new_step_regressions" (list->vec step-fs))
+                           (tput "open_all_time_drifts" (list->vec best-fs))
+                           (tput "host_profile_changes" (list->vec notes))
+                           (tput "debt_bank" debt-bank))))
+                (progn (print (j/encode out)) rc))
+              (progn
+                (print (cat "=== Alien Benchmark Regression Check (" status ") ==="))
+                (print-findings-section "New Step Regressions (latest vs prev)" step-fs)
+                (print-findings-section "Open All-Time Best Drifts (latest vs all-time best)" best-fs)
+                (print-str-lines (bhd/format-debt-bank-lines debt-bank))
+                (if (pairp notes)
+                  (progn (print "Host Profile Shifts:") (print-host-notes notes))
+                  0)
+                rc)))))))))
 
 ;; Finds the all-time best value, SHA, and date for metric-key in recs (or nested section).
 (def- (find-metric-best v) ((recs (list (map str v))) (sec str) (key str) (hi bool) (best (? BestEntry))) -> (? BestEntry)
@@ -2633,6 +2822,7 @@
        "  --force                   Allow --backfill on shallow repos or overwriting with fewer rows\n"
        "  --record                  Append live working-tree HEAD snapshots idempotently\n"
        "  --allow-dirty             Allow --record with uncommitted bench/ changes (marks dirty: true)\n"
+       "  --allow-over-cap          Allow --record to append an already-landed >=8% Debt-Bank breach\n"
        "  --perf-guard-json <path>  Optional live Perf-Guard JSON for --record (source: live_run)\n"
        "  --check                   Check latest snapshots vs prev and all-time best\n"
        "  --summary                 Print longitudinal trajectory and all historical regressions\n"
@@ -2656,6 +2846,7 @@
         ((equal a "--force") (parse-cli-argv rest (put opts "force" (jnode t))))
         ((equal a "--record") (parse-cli-argv rest (put opts "record" (jnode t))))
         ((equal a "--allow-dirty") (parse-cli-argv rest (put opts "allow-dirty" (jnode t))))
+        ((equal a "--allow-over-cap") (parse-cli-argv rest (put opts "allow-over-cap" (jnode t))))
         ((equal a "--check") (parse-cli-argv rest (put opts "check" (jnode t))))
         ((equal a "--summary") (parse-cli-argv rest (put opts "summary" (jnode t))))
         ((equal a "--json") (parse-cli-argv rest (put opts "json" (jnode t))))
@@ -2709,7 +2900,8 @@
                ((get opts "record")
                 (run-record root
                             (not (null (get opts "allow-dirty")))
-                            (let ((p (get opts "perf-guard-json"))) (if (stringp p) p ""))))
+                            (let ((p (get opts "perf-guard-json"))) (if (stringp p) p ""))
+                            (not (null (get opts "allow-over-cap")))))
                ((get opts "check")
                 (run-check root
                            (not (null (get opts "json")))
