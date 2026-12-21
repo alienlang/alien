@@ -2,7 +2,9 @@
 ;;;
 ;;; Each exported case decodes, encodes, prints or parses one large input and returns PB_MEM_OK when the result is
 ;;; exact. tests/run_pkg_test.aln builds this file once per mode and runs every case in its own process with
-;;; --gc-stats, requiring PEAK_LIVE <= 96 MiB. A message kept four 32-slot persistent vectors (1.4 KB live even when
+;;; --gc-stats, requiring PEAK_LIVE <= 96 MiB by default, a dedicated PEAK_LIVE <= 16 MiB / ALLOC_BYTES <= 64 MiB pin
+;;; on pb-txt-kids (direct PbTape streaming text), and ALLOC_BYTES <= 256 MiB on pb-mat-txt-kids (materialized empty
+;;; repeated-submessage fast path). A message kept four 32-slot persistent vectors (1.4 KB live even when
 ;;; empty), so 499,000 empty submessages decoded from 1 MB peaked at 714 MB (898 MB encoding them, 762 MB printing
 ;;; them); the size tree added a vector per message, the text printer a list cell and string per line, the schema
 ;;; lexer a struct and string per token (1.55 GB for 16 MB of semicolons) and adjacent string literals a list cell and
@@ -69,9 +71,16 @@
 (def pb-enc-kids () -> str
   (verdict (ok-len? (pb/pb-encode-deterministic (schema) (dec (empty-kids))) 998000) "encode 499k empty submessages"))
 
-;; Prints 499,000 empty submessages as 4,491,000 bytes of text: 762 MB before.
+;; Prints 499,000 empty submessages as 4,491,000 bytes of text directly from PbTape: 762 MB before.
 (def pb-txt-kids () -> str
   (verdict (ok-len? (pb/pb-to-text (schema) (dec (empty-kids))) 4491000) "text of 499k empty submessages"))
+
+;; Merges 499,000 empty submessages into a materialized PbMsg and prints 4,491,000 bytes of text.
+(def pb-mat-txt-kids () -> str
+  (let* ((sc (schema))
+         (m0 (match (pb/pb-msg-new sc "N") ((res/Ok m) m) ((res/Err e) (error e))))
+         (mm (match (pb/pb-merge-from-bytes sc m0 (empty-kids)) ((res/Ok m) m) ((res/Err e) (error e)))))
+    (verdict (ok-len? (pb/pb-to-text sc mm) 4491000) "materialized text of 499k empty submessages")))
 
 ;; Decodes, encodes in insertion order and prints 120,000 message-valued map entries (480,000 records).
 (def pb-map-msgs () -> str
@@ -125,5 +134,5 @@
 
 ;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
 (def main () -> str
-  (run-all (list pb-dec-kids pb-enc-kids pb-txt-kids pb-map-msgs pb-packed pb-strings pb-blob pb-schema-semis
-                 pb-schema-lines pb-schema-strs)))
+  (run-all (list pb-dec-kids pb-enc-kids pb-txt-kids pb-mat-txt-kids pb-map-msgs pb-packed pb-strings pb-blob
+                 pb-schema-semis pb-schema-lines pb-schema-strs)))
