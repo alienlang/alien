@@ -18,7 +18,7 @@ Status: approved and implemented (unanimous 3-reviewer adversarial design review
 
 - **Pillar 1 (`R3-1`, `S1-5`, `O3-2`):**
   - **Exclude x86-64 `v.fma` (`'fused` and SLP `v.fma`) from Overlapping-Lap Tails:** [`xa-be-x64-v-fast-fma`](../src/xa_be_x64_isel_b.aln#L2194) emits `vfmadd231` when tied to the addend and `vfmadd213` when tied to a dying multiplicand, which produces distinct quiet-NaN payloads when both multiplicands hold distinct quiet NaNs. Binary FP ops in [`xa-be-x64-v-fast-binop`](../src/xa_be_x64_isel_b.aln#L2140) already refuse operand swapping on floating-point lanes so their NaN priority is fixed. Excluding `v.fma` from overlapping-lap tails (and adding a Gate 7 raw-byte NaN test at `N = W + 1` with distinct quiet NaNs across both operands) guarantees exact bit identity across the hot loop and overlapping lap on x86-64 and AArch64.
-  - **Hot-Loop Liveness & AArch64 `xa-be-a64-fq-pre-id` Return Contract (`S1-5`, `O3-2`):** Withdrew the claim that `ml` is guaranteed dead across `vhdr_W` after post-vectorization cleanup, since [`xa-air-opt-l-sr-binop`](../src/xa_air_opt_airl_a.aln#L1109) and its RPO driver can fold `(ml - W*S) + W*S` back to `ml`; kept `ml_end`/`iv_end` inside `vtail_chk_W` so `vz_256` remains strictly `v.zeroupper`-only, and added explicit Gate 7 post-RA spill/copy/liveness checks after cleanup. Fixed [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2696) specification so it checks whether the **returned hoist target** (not `(car ps)`) is a `"loop-header"` and returns **`b` (the current block ID, never `-1`)** for local quieting in `vtail_body_W` while preserving existing `vbody_W -> pre_W` hoisting, backed by a Gate 7 AArch64 legalization placement test.
+  - **Hot-Loop Liveness & AArch64 `xa-be-a64-fq-pre-id` Return Contract (`S1-5`, `O3-2`):** Recomputes `ml_end = lim_W + W*S` and `iv_end` inside the cold 1-block tail `_vtb` (avoiding explicit `ml` threading into `_vtb`, while noting [`xa-air-opt-l-sr-binop`](../src/xa_air_opt_airl_a.aln#L1109) may fold `(ml - W*S) + W*S` back to `ml` on plain `l.sub` arms). Fixed [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2696) so it checks whether the **returned hoist target** (not `(car ps)`) is a `"loop-header"` and returns **`b` (the current block ID, never `-1`)** for local quieting in `_vtb` while preserving `vbody_W -> pre_W` hoisting.
 - **Pillar 2 (`N3-1`, `O3-1`, `S2-5`):**
   - Corrected the writability-probe builder citation from `xa-air-opt-lv-mat-srcs` to [`xa-air-opt-lv-map-wr-chks`](../src/xa_air_opt_loop_vec.aln#L1091).
 - **Pillar 3 (`O2-2`, `R2-2`, `S3-5`, `R3-2`, `O3-3`, `R2-4`):**
@@ -65,18 +65,18 @@ Inside [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2539), the `-O2` l
 
 ### 2.2 Module Layout & File-Size Headroom
 
-Current LOC of touched files: `src/xa_air_opt_r6.aln` (2,953), `src/xa_air_opt_loop.aln` (2,918), `src/xa_be_a64_api_a.aln` (2,915), `src/xa_air_opt_loop_vec.aln` (2,840), `src/xa_air_opt_loop_slp.aln` (2,797), `src/xa_be_a64_api_b.aln` (2,608). To maintain generous headroom below the 3,000-LOC cap on every file:
+Every touched compiler file stays at or below the 3,000-LOC per-file cap (`src/xa_air_opt_vec_alias.aln` 2,993, `src/xa_air_opt_loop_vec.aln` 2,992, `src/xa_air_opt_loop_slp.aln` 2,990, `src/xa_air_opt_r6.aln` 2,999, `src/xa_air_opt_loop.aln` 2,995, `src/xa_comp_rec.aln` 2,987, `src/xa_be_a64_api_a.aln` 2,982, `src/xa_be_a64_api_b.aln` 2,690):
 
-- **NEW Stage-0 module [`src/xa_air_opt_vec_alias.aln`](../src/xa_air_opt_vec_alias.aln) (~600-850 LOC):**
-  - Overlapping-lap eligibility predicates and 1-shot tail-diamond builders (`xa-air-opt-lv-overlap-*`) shared by Path 1A (`map`) and Path 1B (`slp`).
+- **Stage-0 module [`src/xa_air_opt_vec_alias.aln`](../src/xa_air_opt_vec_alias.aln) (2,993 LOC):**
+  - Overlapping-lap eligibility predicates and branchless 1-block tail builders (`xa-air-opt-lv-ovl-*`) shared by Path 1A (`map`) and Path 1B (`slp`).
   - Alias-guarded cell promotion analysis, strict positive instruction allowlist, retained-access full-span checker, guard builder, logical-exit write-back cloning, and phase driver (`xa-air-opt-cp-*`).
 - **Surgical hooks in existing files:**
-  - [`src/xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln) (+~25 LOC): wire overlapping-lap tail emission into [`xa-air-opt-lv-emit-map-w2`](../src/xa_air_opt_loop_vec.aln#L1367) and [`xa-air-opt-lv-emit-map-dual`](../src/xa_air_opt_loop_vec.aln#L1291) (adding `chk256` before `pre_256` and passing `ml` cleanly).
-  - [`src/xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln) (+~35 LOC): wire Path 1B overlapping-lap into [`xa-air-opt-lv-s-try`](../src/xa_air_opt_loop_slp.aln#L2017), `xa-air-opt-lv-u-d1`, [`xa-air-opt-lv-u-arm`](../src/xa_air_opt_loop_slp.aln#L1672), [`xa-air-opt-lv-u-build`](../src/xa_air_opt_loop_slp.aln#L1599), and [`xa-air-opt-lv-u-dual`](../src/xa_air_opt_loop_slp.aln#L1702).
-  - [`src/xa_air_opt_r6.aln`](../src/xa_air_opt_r6.aln) (+~15 LOC, staying <= 2,970 LOC): pass `ml` directly into BOTH [`xa-air-opt-lv-map-avx512`](../src/xa_air_opt_r6.aln#L2638) AND [`xa-air-opt-lv-u-avx512`](../src/xa_air_opt_r6.aln#L2663) so `chk512` computes `lim_512 = ml - W512*S` via `l.sub.ovf` with valid SSA dominance and attaches the shared tail diamond.
-  - [`src/xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln) (+~28 LOC, staying <= 2,948 LOC): export [`xa-air-opt-loop-lcssa`](../src/xa_air_opt_loop.aln#L1350), add `"lv-cp-fh"` to the BCE/WBCE/domtree skip checks, and wire `ubx + cell-prom` into [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2539).
-  - [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln) (+~2 LOC): recognize `"lv-cp-fh"` alongside `"lv-wfh"` in [`xa-air-pwf-versioned-p`](../src/xa_air_opt_pwf.aln#L607).
-  - [`src/xa_be_a64_api_b.aln`](../src/xa_be_a64_api_b.aln) (+~65 LOC, 392 LOC headroom) + [`src/xa_be_a64_api_a.aln`](../src/xa_be_a64_api_a.aln) (+~12 LOC, staying <= 2,930 LOC): place the `'overlap` 256-bit recognizer/rewriter helper in `xa_be_a64_api_b.aln`, dispatch from [`xa-be-a64-w256-one-sel`](../src/xa_be_a64_api_a.aln#L2284) and [`xa-be-a64-w256-apply-cfg`](../src/xa_be_a64_api_a.aln#L2359), and guard [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2696) so a `"loop-header"` hoist target returns `b` (local quieting) instead of hoisting into `vhdr_W`.
+  - [`src/xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln) (2,992 LOC): wire overlapping-lap tail emission into [`xa-air-opt-lv-emit-map-w2`](../src/xa_air_opt_loop_vec.aln#L1367) and [`xa-air-opt-lv-emit-map-dual`](../src/xa_air_opt_loop_vec.aln#L1291) (adding `chk256` before `pre_256` and passing `ml` cleanly).
+  - [`src/xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln) (2,990 LOC): wire Path 1B overlapping-lap into [`xa-air-opt-lv-s-try`](../src/xa_air_opt_loop_slp.aln#L2022), `xa-air-opt-lv-u-d1`, [`xa-air-opt-lv-u-arm`](../src/xa_air_opt_loop_slp.aln#L1675), [`xa-air-opt-lv-u-build`](../src/xa_air_opt_loop_slp.aln#L1602), and [`xa-air-opt-lv-u-dual`](../src/xa_air_opt_loop_slp.aln#L1705).
+  - [`src/xa_air_opt_r6.aln`](../src/xa_air_opt_r6.aln) (2,999 LOC): pass `ml` directly into BOTH [`xa-air-opt-lv-map-avx512`](../src/xa_air_opt_r6.aln#L2638) AND [`xa-air-opt-lv-u-avx512`](../src/xa_air_opt_r6.aln#L2663) so post-D1 `chk512` computes overflow-free `lim_512 = ml - W512*S` via plain `l.sub` (`xa-air-opt-lv-ovl-sub`) with valid SSA dominance and attaches the shared branchless 1-block tail; also hosts [`xa-air-ptw-finish-wdisp`](../src/xa_air_opt_r6.aln#L2992) and `xa-air-ptw-rev-reach` for partial PTW `lv-wfh` cleanup.
+  - [`src/xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln) (2,995 LOC): export [`xa-air-opt-loop-lcssa`](../src/xa_air_opt_loop.aln#L1350), add `"lv-cp-fh"` to the BCE/WBCE/domtree skip checks, and wire `ubx + cell-prom` into [`xa-air-opt-loop-phases`](../src/xa_air_opt_loop.aln#L2539).
+  - [`src/xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln): recognize `"lv-cp-fh"` alongside `"lv-wfh"` in [`xa-air-pwf-versioned-p`](../src/xa_air_opt_pwf.aln#L607).
+  - [`src/xa_be_a64_api_b.aln`](../src/xa_be_a64_api_b.aln) (2,690 LOC) + [`src/xa_be_a64_api_a.aln`](../src/xa_be_a64_api_a.aln) (2,982 LOC): place the `'overlap` 256-bit recognizer/rewriter helper in `xa_be_a64_api_b.aln`, dispatch from [`xa-be-a64-w256-one-sel`](../src/xa_be_a64_api_a.aln#L2284) and [`xa-be-a64-w256-apply-cfg`](../src/xa_be_a64_api_a.aln#L2359), and guard [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2696) so a `"loop-header"` hoist target returns `b` (local quieting) instead of hoisting into `vhdr_W`.
 - Sync `COMPILER_MODULES` across all six Phase-0-checked locations (`Makefile`, [`tools/xa_cli.aln`](../tools/xa_cli.aln), [`tools/self_test/xa_st_core.aln`](../tools/self_test/xa_st_core.aln), [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), [`tests/run_air_m5b_selftest.aln`](../tests/run_air_m5b_selftest.aln), [`tests/run_alien_s_num_selftest.aln`](../tests/run_alien_s_num_selftest.aln)) and verify via `./build/alien-test --only 0` and `./tools/scripts/sync-doc-links.aln --check`.
 
 ---
@@ -90,7 +90,7 @@ In the baseline vectorizers ([`src/xa_air_opt_loop_vec.aln`](../src/xa_air_opt_l
 Pillar 1 applies a unified 1-shot overlapping-lap tail across TWO write-only elementwise paths without duplicating copy/fill matchers:
 
 - **Path 1A (Map Vectorizer):** [`xa-air-opt-lv-emit-map-w2`](../src/xa_air_opt_loop_vec.aln#L1367), [`xa-air-opt-lv-emit-map-dual`](../src/xa_air_opt_loop_vec.aln#L1291), and [`xa-air-opt-lv-map-avx512`](../src/xa_air_opt_r6.aln#L2638) for `'bin`, `'axpy`, `'mmt`, `'sh`, and non-`'self` `'u8-sat`/`'u8-rng` (excluding `'fused` / `v.fma`).
-- **Path 1B (Direct-IV Single-Latch Write-Only SLP `s-try`):** [`xa-air-opt-lv-s-try`](../src/xa_air_opt_loop_slp.aln#L2017) -> `xa-air-opt-lv-u-build` / `xa-air-opt-lv-u-dual` / `xa-air-opt-lv-u-avx512`, covering pure `copy`, `fill`, widened `f32` copy (retaining SLP's `v.add x -0.0f` sNaN quieting), and contiguous direct-IV multi-op elementwise maps (excluding any plan containing `v.fma`) across 128/256/512-bit widths.
+- **Path 1B (Direct-IV Single-Latch Write-Only SLP `s-try`):** [`xa-air-opt-lv-s-try`](../src/xa_air_opt_loop_slp.aln#L2022) -> `xa-air-opt-lv-u-build` / `xa-air-opt-lv-u-dual` / `xa-air-opt-lv-u-avx512`, covering pure `copy`, `fill`, widened `f32` copy (retaining SLP's `v.add x -0.0f` sNaN quieting), and contiguous direct-IV multi-op elementwise maps (excluding any plan containing `v.fma`) across 128/256/512-bit widths.
 
 Explicitly excluded from overlapping-lap tails (they retain their exact baseline scalar tail): reductions (Families 1, 2, 4, 4b, 5), `'self` read-modify-write maps, `'i32t`, `ovf-k != nil`, `'fused` (`v.fma` / `'fmsub`) and any SLP plan containing `v.fma`, `no-w2` (`i64` `v.mul`), two-latch unrolled trace loops (`u-try`), SLP guarded-store bodies (`need-g` / `imeta != nil` / `vbst != nil`), SLP shifted streams (`idx = i + c` with `c != 0`), multi-store groups targeting the same SSA destination, any vector body exceeding 16 AIR instructions, and potentially NaN-producing FP arithmetic on `wasm32` (`"tgt-wasm"`).
 
@@ -108,30 +108,33 @@ An arm at width `W` is eligible for an overlapping-lap tail **if and only if eve
   - Reject `need-g` (`imeta != nil` / `vbst != nil`, so `vbody_W` is strictly one unguarded straight-line block with no `v.movemask` early exit).
   - Require EVERY load and store stream in `plan` to have **zero constant element offset** (`idx == i`, rejecting `src[i + c]` with `c != 0`), so every stream's physical footprint for `[b0/S, ml/S)` is identically `[b0/S, ml/S)` and covered by D1/D2's exact bounds checks `0 <= b0` and `(ml - 1)/S < len(v)`.
 - **Exact Tag Alignment (When `pval` Is True):**
-  - `b0` is guaranteed 8-byte aligned `(b0 & 7) == 0` via header IV `"fix"` fact (and guarded explicitly if ever untagged).
-  - In `dblk` (for Path 1A) and `D1` (for Path 1B), emit `(l.eq (l.and ml 7) 0)` and `(l.gt (l.add ml step) ml)`. This guarantees `b0`, `ml`, `lim_W`, and `xn` are ALL exact multiples of `8` with zero signed overflow on every path into `vhdr_W`, `vtail_chk_W`, and `vtail_body_W`.
+  - `b0` is guaranteed 8-byte aligned `(b0 & 7) == 0` via header IV `"fix"` fact (and guarded explicitly in `xa-air-opt-lv-ovl-align-chks`).
+  - In `dblk` (Path 1A) and `D1` (Path 1B), emit `(l.eq (l.and ml 7) 0)` and `(l.eq (l.and b0 7) 0)` whenever `pval` is true, plus overflow-checked `lim_128 = ml - W128*S` (or `lim_256 = ml - 2*W128*S` with `m = 2` for `f64`/`i64` dual-width SLP so tiny `n = 1..3` calls stay in the fast BCE scalar loop and AVX2/AArch64/Wasm32 skip `chk256` entirely), `0 <= b0 <= lim`, and `lim >= 0` (so negative constant bounds prune unreachable arms). Both direct (`i < n`, `iv[11] = nil`) and inverted base-case-first (`(if (fx>= i n) done ...)` / `(if (fx<= n i) done ...)`, `iv[11] = t`) mode-0 loops are eligible. Since `0 <= b0 <= ml - m*W128*S` guarantees `ml >= W128*S >= 2 > 0`, downstream `chk256` (when emitted) and `chk512` compute `ml - W*S` with overflow-free plain `l.sub`.
 - **Body-Size Cap & Target-Specific FP/NaN Determinism:**
   - `xa-air-v-ninsts(vbody_W) <= 16` (caps per-arm tail code size tightly).
   - Zero `ovf-k`, zero accumulators, zero `'i32t`, zero `'fused` (`v.fma` / `'fmsub`), zero SLP `v.fma`, zero `no-w2` (`i64` `v.mul`), and zero `"acr-preempt"`.
   - **x86-64 and AArch64 Fixed-Priority FP Determinism:** [`xa-be-x64-v-fast-fma`](../src/xa_be_x64_isel_b.aln#L2194) can switch between `vfmadd231` and `vfmadd213` depending on register allocation tying (changing NaN payload priority between multiplicands), so `v.fma` is excluded from overlapping-lap tails. All remaining eligible binary FP ops (`v.add`, `v.sub`, `v.mul`, `v.div`, `v.min`, `v.max`, `v.sqrt`) already refuse operand swapping on floating-point lanes in [`xa-be-x64-v-fast-binop`](../src/xa_be_x64_isel_b.aln#L2140) and preserve fixed operand order on AArch64 NEON, guaranteeing bit-identical results between `vbody_W`, `vtail_body_W`, and the scalar reference (with Path 1B widened `f32` copy retaining SLP's `v.add x -0.0f` sNaN quieting).
   - **`wasm32` (`"tgt-wasm"`):** Overlapping-lap tails apply strictly to deterministic integer ops (`i64`, `i32`, `u8`) and pure bit-preserving `f64` copy/fill; potentially NaN-producing floating-point arithmetic (`f32`/`f64` arithmetic ops, including widened `f32` `v.add x -0.0f`) keeps the baseline scalar tail on `wasm32`, guaranteeing 100% formal WebAssembly specification compliance without assuming engine-specific canonical NaN payload determinism.
 
-### 3.3 Canonical 2-Block Hot Loop + 1-Shot Overlapping-Lap CFG & Formal Proof
+### 3.3 Canonical 2-Block Hot Loop + Branchless 1-Block Overlapping-Lap CFG & Formal Proof
 
-We preserve the exact canonical 2-block hot loop (`vhdr_W -> vbody_W -> vhdr_W`), materialize `ml_end` and `iv_end` inside cold `vtail_chk_W` (so `vdone_W` / `vz_256` contains ONLY `v.zeroupper`), and emit the 1-shot overlapping lap in `vtail_body_W`:
+We preserve the exact canonical 2-block hot loop (`vhdr_W -> vbody_W -> vhdr_W`) with strict continuation test `(l.lt xv lim_W)` and emit a **branchless 1-block** cold tail `_vtb` (`vtail_body_W`) that runs the final lap at `lim_W`, reconstructs `ml_end = lim_W + W*S` and `iv_end`, emits `(v.zeroupper)` when `W in {W256, W512}`, and jumps directly to `H(hvars[iv := iv_end])`. For every exact multiple `N = k*W`, `vbody_W` runs `k - 1` iterations and `_vtb` runs the final chunk with zero redundant store, zero tail branch, and zero branch misprediction; for `N = k*W + r` (`1 <= r < W`), `vbody_W` runs `k` iterations and `_vtb` overlaps `[L - W*S, L)`:
 
 ```
 dispatch (dblk for Path 1A; D1+D2 for Path 1B):
-  guards: b0 >= 0, lim_128 = ml - W128*S < ml, b0 <= lim_128, ml + S > ml,
-          [if pval: (ml & 7) == 0 and (b0 & 7) == 0],
-          writability(dsts), bounds(dsts, srcs), disjoint(dst_a != src_j, dst_a != dst_b), scalar guards
+  Path 1A: b0 >= 0, lim_128 = ml - W128*S < ml, b0 <= lim_128, lim_128 >= 0, ml + S > ml,
+           [if pval: (ml & 7) == 0 and (b0 & 7) == 0], writability, bounds, disjointness, scalar guards
+  Path 1B: m = 2 for dual-width f64/i64 (w128 <= 2) else 1;
+           lim_m = l.sub.ovf(ml, m*W128*S), !ovf, b0 >= 0, b0 <= lim_m, lim_m >= 0,
+           [if pval: (ml & 7) == 0 and (b0 & 7) == 0], D2 writability/bounds/disjointness
   br ok -> tier_entry, false -> H(dps)
 
 tier_entry (dual/triple width; ml is defined in dblk/D1 and dominates all tiers):
   [sel512 (lv-avx512): br (l.cpu.has avx512vl-dq) -> chk512 else sel256]
-  [chk512: (lim_512, ovf) = l.sub.ovf(ml, W512*S); br (!ovf && b0 <= lim_512) -> pre_512 else sel256]
-  sel256 (lv-avx2): br (l.cpu.has avx2-fma) -> chk256 else pre_128
-  chk256: lim_256 = ml - W256*S; br (b0 <= lim_256) -> pre_256 else pre_128
+  [chk512: lim_512 = l.sub(ml, W512*S); br (lim_512 >= 0 && b0 <= lim_512) -> pre_512 else sel256]
+  sel256 (lv-avx2): br (l.cpu.has avx2-fma) -> (chk256 if m == 1 else pre_256) else pre_128
+  [chk256 (omitted when Path 1B uses m = 2): lim_256 = l.sub(ml, W256*S);
+   br (lim_256 >= 0 && b0 <= lim_256) -> pre_256 else pre_128]
 
 arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W*S):
   pre_W():
@@ -140,8 +143,8 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
 
   vhdr_W(hvars...) [attr: loop-header, optional lv-wfh]:
     xv = (if pval (l.val.bits iv) iv)
-    c = (l.le xv lim_W)
-    br c -> vbody_W(), false -> vtail_chk_W()
+    c = (l.lt xv lim_W)
+    br c -> vbody_W(), false -> vtail_body_W()
 
   vbody_W():
     ;; Path 1A: xa-air-opt-lv-byte-off(xv, iv, sc, boff) + vector body
@@ -149,19 +152,12 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
     iv_next = xa-air-opt-lv-step-iv(xv, iv, W)
     jump vhdr_W(hvars[iv := iv_next])
 
-  vtail_chk_W():
-    ml_end = (l.add lim_W (W * S))
-    iv_end = (if pval (l.fix.word ml_end) ml_end)
-    rem_p = (l.lt xv ml_end)
-    br rem_p -> vtail_body_W(), false -> vdone_W()
-
   vtail_body_W():
     ;; Path 1A: xa-air-opt-lv-byte-off(lim_W, iv, sc, boff) + exact same vector body
     ;; Path 1B: iv_lim = (if pval (l.fix.word lim_W) lim_W);
     ;;          xa-air-opt-lv-u-run + xa-air-opt-lv-slp-groups with iv bound to iv_lim
-    jump vdone_W()
-
-  vdone_W():
+    ml_end = (l.add lim_W (W * S))
+    iv_end = (if pval (l.fix.word ml_end) ml_end)
     [v.zeroupper if W in {W256, W512}]
     jump H(hvars[iv := iv_end])
 ```
@@ -172,34 +168,31 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
   - For Path 1A, [`xa-air-opt-lv-byte-off`](../src/xa_air_opt_loop_vec.aln#L168) maps aligned `idx in {xv, lim_W}` (`i = idx / S`) to exact byte offset `boff + i*sc` (`sc = 8`: `boff + idx` if `pval`, `boff + (idx << 3)` if untagged; `sc = 4`: `boff + (idx >> 1)` if `pval`, `boff + (idx << 2)` if untagged; `sc = 1`: `boff + (idx >> 3)` if `pval`, `boff + idx` if untagged).
   - For Path 1B, because every stream is verified direct-IV with zero constant offset (`idx == i`), re-instantiating `xa-air-opt-lv-u-run` + `xa-air-opt-lv-slp-groups` with `iv := (if pval (l.fix.word lim_W) lim_W)` emits the exact byte offset `boff + (lim_W/S)*sc` for every load and store stream.
   - In BOTH paths, the access spans physical bytes `[boff + i*sc, boff + (i + W)*sc)` (`16`, `32`, or `64` bytes). Under AArch64/Wasm32 2x128-bit splitting, the two halves span `[boff + i*sc, boff + i*sc + 16)` and `[boff + i*sc + 16, boff + i*sc + 32)`, covering the exact 32-byte span with zero overhang.
-- **In-Bounds Guarantee & Exact Reconstruction of `ml_end`:**
-  - Dispatch proves `0 <= b0 <= lim_W = ml - W*S`, `ml + S > ml` (so `ml <= INT64_MAX - S`), `(ml & (S - 1)) == 0`, `(b0 & (S - 1)) == 0`, and `(ml - 1)/S < len(v)` for every accessed vector `v` (so `ml/S <= len(v)`).
-  - For `W256`, `ml >= W128*S > 0` and `W256*S <= 256`, so `lim_256 = ml - W256*S >= -256 > INT64_MIN` (zero signed underflow). For `W512`, `chk512` (in BOTH `xa-air-opt-lv-map-avx512` and `xa-air-opt-lv-u-avx512`) uses `l.sub.ovf(ml, W512*S)` from `ml` (defined in `dblk`/`D1`, strictly dominating `chk512`) and checks `!ovf && b0 <= lim_512`.
-  - In `vtail_chk_W`, `ml_end = lim_W + W*S = (ml - W*S) + W*S = ml` is mathematically exact with zero overflow and exact 8-byte alignment when `pval`, so `iv_end = (if pval (l.fix.word ml_end) ml_end)` is a valid fixnum equal to `ml`. Note on post-cleanup liveness: [`xa-air-opt-l-sr-binop`](../src/xa_air_opt_airl_a.aln#L1109) and its RPO driver can fold `(ml - W*S) + W*S` back to `ml` on plain `l.sub` arms; Gate 7 explicitly inspects post-cleanup liveness and post-RA hot-loop disassembly to verify zero extra hot spills or backedge moves vs baseline.
-  - In `vtail_body_W`, `[lim_W/S, lim_W/S + W) = [ml/S - W, ml/S)` satisfies `0 <= b0/S <= ml/S - W` and `ml/S <= len(v)`.
+- **In-Bounds Guarantee & Exact Signed 64-Bit Overflow Safety (Path 1A vs Path 1B):**
+  - **Path 1A (`dblk`):** Proves `0 <= b0 <= lim_128 = ml - W128*S < ml`, `lim_128 >= 0`, `ml + S > ml`, `(ml & (S - 1)) == 0`, `(b0 & (S - 1)) == 0`, and `(ml - 1)/S < len(v)` for every vector `v`. Notice `l4 = l.sub(ml, W256*S)` is computed in `dblk` and only consumed on admitted paths where `ml >= W128*S >= 2 > 0`; on rejected inputs (e.g. `INT64_MIN`), `dblk` branches straight to `H` without reaching any vector arm.
+  - **Path 1B (`D1`):** Proves `lim_m = l.sub.ovf(ml, m*W128*S)` does not overflow, `0 <= b0 <= lim_m`, `lim_m >= 0`, `(ml & (S - 1)) == 0`, `(b0 & (S - 1)) == 0`, and D2 proves `0 <= b0/S` and `(ml - 1)/S < len(v)` via `xs = (ml - W128*S) + (W128 - 1)*S = ml - S`. No `ml + S > ml` check is required because `vbody_W` only enters when `xv < lim_W = ml - W*S`, so `xv + W*S < ml <= INT64_MAX`, and `_vtb` computes `ml_end = lim_W + W*S = ml <= INT64_MAX` without ever forming `ml + S`.
+  - **Downstream `chk256` and `chk512`:** Both are dominated by `dblk`/`D1` where `ml >= W128*S >= 2 > 0` and `W*S <= 512`, so plain `l.sub(ml, W*S) >= -510 > INT64_MIN` is unconditionally overflow-free; guarding `lim_W >= 0 && b0 <= lim_W` rejects negative limits and prunes unreachable wider arms on constant/IPA-specialized bounds.
+  - **In `vtail_body_W`:** `ml_end = lim_W + W*S = (ml - W*S) + W*S = ml` is exact with zero overflow and exact 8-byte alignment when `pval`, so `iv_end = (if pval (l.fix.word ml_end) ml_end)` is a valid fixnum equal to `ml`, and `[lim_W/S, lim_W/S + W) = [ml/S - W, ml/S)` satisfies `0 <= b0/S <= ml/S - W` and `ml/S <= len(v)`.
 - **Exact Coverage & Termination:**
-  - `vbody_W` runs `>= 1` times since `b0 <= lim_W`, exiting `vhdr_W` to `vtail_chk_W` with `lim_W < xv <= ml` and `[b0/S, xv/S)` written.
-  - If `xv < ml_end`: `vtail_body_W` writes `[ml/S - W, ml/S)`; `[b0/S, xv/S) U [ml/S - W, ml/S) = [b0/S, ml/S)`.
-  - `vdone_W` jumps to `H(hvars[iv := iv_end])`, immediately failing `ml < ml` and exiting `H` cleanly with 0 scalar iterations and exact header exit arguments/facts/LCSSA/PWF state.
+  - If `N = k*W` (`k >= 1`): `vbody_W` executes `k - 1` iterations covering `[b0/S, (ml - W*S)/S)`, exits at `xv == lim_W`, and `vtail_body_W` covers `[ml/S - W, ml/S)` with zero overlap and zero wasted vector op.
+  - If `N = k*W + r` (`k >= 1, 1 <= r < W`): `vbody_W` executes `k` iterations covering `[b0/S, b0/S + k*W)`, exits at `lim_W < xv < ml`, and `vtail_body_W` covers `[ml/S - W, ml/S)`; `[b0/S, xv/S) U [ml/S - W, ml/S) = [b0/S, ml/S)`.
+  - `vtail_body_W` jumps straight to `H(hvars[iv := iv_end])`, where both direct (`ml < ml` = false) and inverted (`ml >= ml` = true / `ml <= ml` = true) mode-0 guards exit `H` immediately with 0 scalar iterations and exact LCSSA/PWF state.
 
 ### 3.4 Opcode-by-Target Width Support Matrix & Multi-Target Lowering
 
 - **x86-64 (SSE2 `W128`, AVX2 `W256`, AVX-512 `W512`):**
   - Reuses existing CPUID/OSXSAVE/XGETBV gates (`l.cpu.has avx512vl-dq`, `l.cpu.has avx2-fma`).
-  - `vdone_W` emits `v.zeroupper` on BOTH `W256` and `W512` arms (`W128` emits none).
+  - `_vtb` (`vtail_body_W`) emits `v.zeroupper` inline on BOTH `W256` and `W512` arms (`W128` emits none).
   - Spill fallback ([`src/xa_be_x64_api_b.aln`](../src/xa_be_x64_api_b.aln#L646)) strips `lv-avx512` first, then `lv-avx2` via [`xa-air-opt-lv-avx2-strip-fn`](../src/xa_air_opt_loop_vec.aln#L294) (rewriting `sel256` to `jump pre_128` for map/SLP/u8 loops, or directly to the scalar loop for `xa-lvf` f32-pass loops with `min_dc >= w256`). Fast RA continues to bypass wide allocation cleanly.
   - Downstream MIR passes (`xa-be-x64-opts-a` MIR AVX upgrade, `xa-be-x64-opts-a2` backedge optimization) see the canonical 2-block `vhdr_W -> vbody_W -> vhdr_W` loop unchanged.
 - **AArch64 NEON (`W128` native + `W256` 2x128-bit unrolled via [`xa-be-a64-neon-w256-fn`](../src/xa_be_a64_api_a.aln#L2608)):**
   - Strips `lv-avx512`.
-  - Helper in [`src/xa_be_a64_api_b.aln`](../src/xa_be_a64_api_b.aln) extends [`xa-be-a64-w256-one-sel`](../src/xa_be_a64_api_a.aln#L2284) to recognize BOTH baseline shapes AND the `'overlap` shape:
-    - `sel256` (`lv-avx2`): `br -> (chk256, pre_128)`.
-    - `preds(chk256) = {sel256}`, `br -> (pre_256, pre_128)`.
-    - `preds(pre_256) = {chk256}`, `jump -> vhdr_256`; `preds(pre_128) = {sel256, chk256}` (existing 1-pred modes remain untouched).
-    - `preds(vbody_256) = {vhdr_256}` (`jump -> vhdr_256`), `preds(vtail_chk_256) = {vhdr_256}` (`br -> (vtail_body_256, vz_256)`), `preds(vtail_body_256) = {vtail_chk_256}` (`jump -> vz_256`), `preds(vz_256) = {vtail_chk_256, vtail_body_256}`.
-    - Because `iv_end` is defined in `vtail_chk_256` (strictly dominating `vz_256`), `vz_256` contains **ONLY `v.zeroupper` and `jump H(hvars[iv := iv_end])`**, passing [`xa-be-a64-w256-vz-insts-p`](../src/xa_be_a64_api_a.aln#L2162) and [`xa-be-a64-w256-apply-cfg`](../src/xa_be_a64_api_a.aln#L2359) (which strips `vz_256` to `(vec)` and rewrites `sel256 -> jump chk256`) cleanly on BOTH tagged (`pval = t`) and untagged (`pval = nil`) arms.
-    - Every block parameter/edge operand in the 256-bit region is verified scalar-only, and every instruction in `pre_256`, `vhdr_256`, `vbody_256`, `vtail_chk_256`, `vtail_body_256` passes `xa-be-a64-w256-inst-ok-p`; `xa-be-a64-w256-walk-rpo` splits BOTH `vbody_256` and `vtail_body_256` into 2x128-bit NEON (`off` and `off + 16`).
+  - Helper [`xa-be-a64-w256-one-sel-ovl`](../src/xa_be_a64_api_b.aln#L2675) in [`src/xa_be_a64_api_b.aln`](../src/xa_be_a64_api_b.aln) extends [`xa-be-a64-w256-one-sel`](../src/xa_be_a64_api_a.aln#L2284) to recognize BOTH baseline shapes AND all overlapping-lap shapes:
+    - 0..4 short-circuit `chk256` blocks (`sel256 -> chk1 -> [ll0#and2 -> ...] -> (p4, t2)`), including `m = 2` direct selects (0 `chk` blocks), `ll0#and2`-split 2-block `chk256` chains, and `R1-u` per-edge `_r1u_*` unboxing trampolines targeting the same 128-bit `loop-header`.
+    - Both normal loop exits (`vhdr_256` with `loop-header` + `br` exiting `--false--> _vtb` carrying `v.zeroupper` and jumping to `H`) and constant-folded straight-line 1-shot tails (`N == W256`, where the folded block retains `loop-header` or merges into `pre_256`, carries the 256-bit ops + `v.zeroupper`, and ends in `jump H`).
+    - [`xa-be-a64-w256-drop-vzu`](../src/xa_be_a64_api_b.aln#L2594) strips only `v.zeroupper` from `_vtb` while preserving its 256-bit vector ops and scalar exit `ml_end`/`iv_end`, and [`xa-be-a64-w256-walk-rpo`](../src/xa_be_a64_api_a.aln#L2528) splits BOTH `vbody_256` and `_vtb` into 2x128-bit NEON (`off` and `off + 16`).
   - Ops unsupported by `xa-be-a64-w256-inst-ok-p` (`'sh`, `'u8-sat`, `'u8-rng`) strip cleanly to the 128-bit overlapping-lap arm; `no-w2` (`i64` `v.mul`) and `v.fma` stay excluded from overlap.
-  - **AArch64 `f32` sNaN Quieting (`xa-be-a64-fq-pre-id`):** Update [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2696) so after computing the candidate returned hoist target `pid` (walking at most 2 hops), if block `pid` itself carries `"loop-header"` (such as `vhdr_W` reached via `vtail_body_W <- vtail_chk_W <- vhdr_W`), return **`b` (the current block ID, never `-1`)**! This keeps `(vec-ref blocks pid)` at [`src/xa_be_a64_api_a.aln`](../src/xa_be_a64_api_a.aln#L2809) 100% valid, preserves existing `vbody_W -> vhdr_W -> pre_W` hoisting (since `pre_W` is NOT a `"loop-header"`), and keeps tail-only `-0.0f` quieting strictly inside cold `vtail_body_W` (verified by Gate 7).
+  - **AArch64 `f32` sNaN Quieting (`xa-be-a64-fq-pre-id`):** [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2696) returns **`b` (the current block ID, never `-1`)** whenever `b`'s sole predecessor has multiple outside predecessors (for `_vtb`, `preds(_vtb) = {vhdr_W}` and `preds(vhdr_W) = {pre_W, vbody_W}` has length 2) OR whenever the candidate hoist target itself carries `"loop-header"`. This keeps `(vec-ref blocks pid)` in [`xa-be-a64-fq-apply`](../src/xa_be_a64_api_a.aln#L2756) valid, preserves `vbody_W -> pre_W` hoisting, and keeps tail-only `-0.0f` quieting strictly inside cold `_vtb`.
 - **`wasm32` SIMD128 ([`xa-be-wasm-w256-fn`](../src/xa_be_wasm_vec_b.aln#L580)):**
   - Delegates to `xa-be-a64-neon-w256-fn` for ops accepted by [`src/xa_be_wasm_vec_b.aln`](../src/xa_be_wasm_vec_b.aln#L535) (`v.add`/`v.sub`/`v.mul`/`v.min`/`v.max`/`v.and`/`v.or`/`v.xor` per lane type; `v.div`/`v.sqrt` floating-lane only; `--wasm-no-simd` skips vectorization completely). As specified in Section 3.2, overlapping-lap on `"tgt-wasm"` activates strictly on deterministic integer maps (`i64`, `i32`, `u8`) and pure bit-preserving `f64` copy/fill.
   - **VLH Hoisted Bounds-Check Preservation:** `vhdr_W -> vbody_W -> vhdr_W` preserves `le == lh + 1` and `vbody_W` ending in `jump vhdr_W`, so [`xa-be-wasm-vlh-one-loop`](../src/xa_be_wasm_media_leaf.aln#L2051) continues to hoist linear-memory bounds checks out of the hot steady-state loop unchanged.
@@ -262,7 +255,7 @@ Reject the entire loop `lp` if ANY instruction or terminator in ANY block of `lp
     - **Conditional-Store Safety:** If at least one store to `(base, off_spec)` executes unconditionally on iteration 0 (single-block body or store block dominates latch with no prior early exit), write back unconditionally. Otherwise (conditional store inside `if/else`), thread a 1-bit `b1` `dirty` SSA param initialized to `0`, set `dirty := 1` on each store, and guard exit write-back on `br dirty -> cp_wb_do_k, false -> t(orig_args)` so a never-taken conditional store performs zero writes.
     - **Logical Loop Exit Edges:** For **every** edge `(b_clone -> t)` where `b in lp[1]` and `t not in lp[1]`, redirect that edge in the fast clone to a dedicated write-back landing block `cp_wb_k` that executes the final store(s) `(base, off_spec, cur_val_at_b)` BEFORE jumping to the uncloned continuation block `t(orig_args)`.
   - **ACR Revocation & Marker Consistency:**
-    - Whenever Mode RMW emits a hoisted `rt_w1d_vec_writable` probe in `dblk`, stamp `dblk` with `"lv-wdisp"` (preserving `br ok -> fast, false -> orig_H` through cleanup) and stamp the fast header with BOTH `"lv-wfh"` and `"lv-cp-fh"`, so [`xa-air-opt-loop-unforce-fn`](../src/xa_air_opt_loop.aln#L2048) revokes the fast clone automatically whenever ACR revocation runs. Mode RO stamps `"lv-cp-fh"` on its fast header. Add `"lv-cp-fh"` to the BCE/WBCE/domtree/PWF skip lists.
+    - Whenever Mode RMW emits a hoisted `rt_w1d_vec_writable` probe in `dblk`, stamp `dblk` with `"lv-wdisp"` (preserving `br ok -> fast, false -> orig_H` through cleanup) and stamp the fast header with `"lv-cp-fh"` plus `"lv-wfh"` (without duplicating `"lv-wfh"` when versioning a BCE fast clone `H_lf0`), so [`xa-air-opt-loop-unforce-fn`](../src/xa_air_opt_loop.aln#L2048) revokes the fast clone automatically whenever ACR revocation runs, while [`xa-air-ptw-elide-lv-wdisp`](../src/xa_comp_rec.aln#L2223) on `<fn>__pwf` proven-unique twins elides proven `rt_w1d_vec_writable` probes and strips stale `"lv-wfh"` from all blocks when zero `"lv-wdisp"` remain, or (on partial nested elision via [`xa-air-ptw-finish-wdisp`](../src/xa_air_opt_r6.aln#L2992)) from every block reachable from entry once retained `"lv-wdisp"` true terminator edges are cut (preserving both false terminator edges and instruction-level `h.catch.enter` / `h.case` successors). Mode RO stamps `"lv-cp-fh"` on its fast header. Both direct (`i < n`) and inverted base-case-first (`(if (fx>= i n) done ...)` / `(if (fx<= n i) done ...)`, `iv[11] = t`) mode-0 loops are eligible. Add `"lv-cp-fh"` to the BCE/WBCE/domtree/PWF skip lists.
   - **IEEE-754 Bit Exactness:** `f64`/`f32` cell loads/stores transfer raw SSA register values with zero conversions, preserving `-0.0` and all NaN payloads bit-for-bit.
 
 ---
@@ -380,14 +373,15 @@ Every gate below is executed and reported separately:
 - **Gate 6 (ACR Revocation & Preemption Tests: Two Distinct Checks):**
   - **6a (Positive Revocation Unit Test):** Compile a non-ACR Mode RMW `cell-prom` fixture, FIRST assert the emitted AIR contains reachable `"lv-wdisp"` and `"lv-wfh"` blocks plus fast write-back, THEN invoke [`xa-air-opt-loop-unforce-fn`](../src/xa_air_opt_loop.aln#L2048) directly and assert ONLY the checked fallback loop remains with zero reachable `"lv-wfh"` blocks.
   - **6b (End-to-End ACR Build & Run):** `starter_api.aln --acr`.
-- **Gate 7 (Positive & Negative Transformation Assertions):**
-  - Disassembly / AIR inspection tests asserting:
-    - Overlapping-lap `vhdr_W -> vbody_W -> vhdr_W` emits ZERO extra backedge parallel copies/scrubs and zero extra hot-loop spills after post-vectorization cleanup on x86-64/AArch64/Wasm32, executes ZERO scalar tail iterations for `N >= W` on supported ops, keeps tagged `pval = t` dual-width arms split to 2x128-bit on AArch64/Wasm32, keeps tail-only AArch64 `f32` quieting inside `vtail_body_W` (NEVER hoisted into `vhdr_W`), preserves `wasm32` VLH hoisted bounds-check elision (`xa-be-wasm-vlh-one-loop`), and falls back cleanly under forced AVX2/AVX-512 strip.
-    - Raw-byte NaN payload parity test for eligible FP maps at `N = W + 1` with distinct quiet NaNs across both operands (plus negative check confirming `v.fma` stays excluded from overlapping-lap tails).
-    - Mode RO fixture (`ro-coeff`) demonstrably hoists `coeff[0]`, `coeff[1]` AND reaches `xa-air-opt-loop-vec-phase-all` (emitting SIMD vector instructions + overlapping-lap tail).
-    - Mode RMW fixture (`cell-accum`) eliminates per-iteration memory load/store on `acc[0]` inside the fast loop and writes back once on each logical loop exit (tested on normal exit, early return, read-after-exit, conditional `if/else` dirty-flag update, repairable shared join, and unrepairable shared join negative fixture).
+- **Gate 7 (Positive & Negative Transformation Assertions, [`tests/compiler/h4_vec_tails_alias_test.aln`](../tests/compiler/h4_vec_tails_alias_test.aln)):**
+  - AIR-L, binary opcode, and `--opt-notes` assertions verifying:
+    - Overlapping-lap `_vtb` emission on direct (`fx<`) and inverted (`fx>=`, `fx<=`) Path 1A maps and Path 1B SLP loops across `f64`/`f32`/`i64`/`i32`/`u8`, constant-bound arm pruning (`N = -1, 1, 3, 5, 16, 20, 32`) with zero negative vector offsets, and `ALIEN_NO_AVX512` / `ALIEN_NO_AVX2` runtime fallback parity.
+    - AArch64 NEON (`fadd.2d`, `eor.16b`) and Wasm32 SIMD128 (`v128.xor` inclusion, `f64x2.add` FP-overlap exclusion) 2x128-bit legalization with zero `a64_w256_*` / `wasm_w256_*` bailouts across broadcast-free, dynamic-`n` (`fx<`/`fx>=`/`fx<=`, compiled with `--bin` on AArch64 so bailout notes are non-vacuous), constant-bound, and exact-width `N == W256` straight-line 1-shot SLP/map kernels (`f64 n=4`, `i64 n=4`, `f32 n=8`, `u8 fill n=32`, `u8 map n=32`, asserting per-kernel same-block `(off, off+16)` paired 2x128-bit codegen on AArch64 `.o` entry + `__pwf` twins and paired `(off, off+16)` `v128.load`/`v128.store` memargs on Wasm32 Code Section, plus exact full-stdout parity with explicit `[SKIP]` if `qemu-aarch64` or `node` is unavailable).
+    - Raw-byte NaN payload and `-0.0` parity for eligible FP maps at `N = W + 1` (`N = 3, 5, 9, 17`) plus negative exclusion of `v.fma`.
+    - Mode RO fixture (`ro-coeff`, `fx<`/`fx>=`/`fx<=`) hoists `coeff[0]`, `coeff[1]` AND unlocks downstream SIMD + `_vtb` overlapping-lap tail.
+    - Mode RMW fixtures (`cell-accum`, `cell-accum2`, `cell-cond`, `cell-early`, `fx<`/`fx>=`, colon-quoted names) stamp `"lv-wdisp"`/`"lv-wfh"`, emit exit write-backs and dirty-flag guards, elide redundant writability probes in `__pwf` twins, and compose cleanly with partial PTW elision + ACR revocation (`xa-air-opt-ptw-partial-rev-checks` in [`tests/compiler/selftest/xa_air_selftest.aln`](../tests/compiler/selftest/xa_air_selftest.aln)).
     - Unboxing-only fixture verifying early `xa-air-opt-lv-unbox-f64-fn` changes are retained when neither `cell-prom` nor SIMD fires.
-    - Negative tests confirm `'self` RMW maps, SLP shifted streams (`src[i + 1]`), same-`dst` multi-store (`dst[i] = a[i]; dst[i + 1] = b[i]`), `need-g` guarded SLP, `i32` overflow maps, `v.fma` maps, `i64` `v.mul`, `wasm32` FP arithmetic overlap exclusion, raw-`ptr` loops, uncertifiable retained-access loops, and dynamically aliased calls (`vec-add v v v`, `cell-accum v v v`, `ro-coeff v v x`) preserve `-O1 == -O2` bit-for-bit across `N = 0..257` and 1,000+ randomized fuzz cases (including IEEE-754 `-0.0`, `qNaN`, `sNaN` byte inspection, OOB traps, and `xa-try`).
+    - Negative exclusions confirm `'self` RMW maps, SLP shifted streams (`src[i + 1]`), `i32` overflow maps, `v.fma` maps, `i64` `v.mul`, `wasm32` FP arithmetic overlap exclusion, and dynamically aliased calls (`ro-coeff-alias v1 x1 v1`, `cell-accum-alias x1 x1 x1`) preserve `-O1 == -O2` bit-for-bit across full `N = 0..131` sweeps (with x86-64 GC64K, `--acr`, AArch64 `qemu-aarch64`, and Wasm32 `node` with/without SIMD128).
 - **Gate 8 (Lean 4.36.0 Formal Verification, 15-Mutant Constructive Refutation Gate, Compiler Uniqueness & O(N) Zero-Copy Allocation Gate):** `make verify-codec` (compile `lib/codec_emit.aln` cleanly under `-O1`, `-O2`, and `--strict-types` including the affine uniqueness checker, pinned Lean 4.36.0 `0 sorry` extracted directly from that compiling source, 100% `#print axioms`, extraction drift check, 14 `_typed` Lean theorem mutants including `M15` RFC 8878 `ll == 0` distance mapping + dual-oracle 61-bit wrap mutant `M4`, each proved killed by both control-oracle rejection AND a constructive Lean 4.36.0 refutation witness, full-emitter linear O(N) wall-clock scaling AND GC heap allocation/copy-count assertion across both literal-only and match-plan inputs on `64 KiB` / `1 MiB` / `8 MiB` under standard non-sandbox mode!) + `make verify-zstd` + 1,000+ adversarial LZ4 planner fuzz cases verified against live `lz4/block-decompress` ([`block-decompress`](../lib/lz4.aln#L298)).
 - **Gate 9 (Docs & Hygiene):** `./tools/scripts/sync-doc-links.aln --check`, `make check-test-hygiene`, zero internal hostnames/paths, and verified public attribution URL (`https://github.com/anthropics/rattle`).
 
@@ -400,6 +394,10 @@ Every gate below is executed and reported separately:
   - Small/odd elementwise maps and Path 1B SLP copy/fill (`N = 0, 1, 3, 5, 7, 15, 17, 31, 33, 63, 65, 127, 255, 1000` on `u8-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `i64-vec`), explicitly measuring worst-case lap traffic (`N = W + 1`, e.g. `N = 65` on `W = 64`) AND short-trip/aliased dispatch fallback (`N = 0, 1, 3` and dynamically aliased calls) alongside large aligned steady-state (`N = 65536`).
   - Alias-guarded Mode RMW (`cell-accum`) and Mode RO (`ro-coeff`, showing unlocked SIMD + overlap speedup) on both disjoint fast path and aliased fallback path.
   - Per-function `.text` bytes (x86-64, AArch64) and `.wasm` bytes (both raw and gzipped) verifying bounded clone growth. Emulated `qemu-aarch64` counts are reported explicitly as instruction counts, never as native AArch64 wall-clock timings.
+  - **Phase-2 Follow-Up Baseline (`ce30a53955`) & Documented Microarchitectural Tradeoff:** Separate from Phase-1 baseline `9a0d9531fa`, follow-up measurements on Zen 4 against `origin/main` (`ce30a53955`) show:
+    - Real-world applications are Pareto-positive or neutral (`dom_jpeg` `-0.140%` insns / `-0.179%` branches, `dom_png` `-0.013%` insns / `-0.049%` branches, `dom_fft`/`dom_html5`/`pg_sci` within `+/-0.013%` insns, `-Os`/Wasm32 `+0 B`).
+    - Constant-`n` call sites on non-aligned `f64 (fx>=)` loops win in both instructions and cycles (for example `n = 15`: `-29.1%` insns, `-17%` to `-25%` cycles; `n = 31`: `-27.1%` insns, `-13.6%` cycles), as do runtime-`n` calls that do not immediately read back the overlapping tail element (`d[0]` readback at `n = 15`: `-22%` cycles).
+    - **Documented Non-Pareto Cases:** (1) On runtime-`n` non-aligned calls (`n = 15`, no ramp) where the caller immediately reads the scalar tail element `d[n-1]` right after the call, observed cycles rose `+13%` to `+20%` on original runs, correlating with higher store-to-load forwarding stall counts (`ls_bad_status2.stli_other`, `0.62M -> 2.47M`) while branch mispredictions stayed flat. (2) On the synthetic `+1` linear ramp `sweep128` (`n = 1..128` with immediate `d[n-1]` readback), observed cycles rose across all three x86-64 widths (with core-to-core variance across pinned cores): `AVX-512` `-11.29%` insns / `-12.57%` branches (observed `+14%` to `+20%` cycles, correlating with higher `ls_bad_status2.stli_other` and `ex_ret_brn_misp`), `AVX2` `-1.84%` insns / `+3.13%` branches (observed `+9%` to `+12%` cycles, correlating with higher `ex_ret_brn_misp`), and `SSE2` `-1.05%` insns / `-1.79%` branches (observed `+9%` to `+12%` cycles, correlating with higher `ex_ret_brn_misp`). Both effects already existed on `origin/main` for direct `fx<` loops; on `fx<` `sweep128`, replacing Phase-1's 4-block tail with the branchless 1-block tail cuts instructions by `-8.7%` to `-8.9%` and observed cycles by `-2.7%` to `-8.4%` across cores.
 - **Row Group 3 (Pillar 3 Checked Codec Emitter Benchmarks):**
   - Throughput (MB/s), compression ratio, peak `i32-vec` plan memory, validation overhead vs affine `!u8-vec` in-place serialization overhead, fallback latency, GC allocation/copy counts, and explicit O(N) linear scaling check (`64 KiB` vs `1 MiB` vs `8 MiB`) of `checked-emit-lz4-block` + `plan-lz4-greedy` across small/medium/compressible/incompressible inputs (`64 B`, `4 KiB`, `64 KiB`, `1 MiB`, `8 MiB`).
 

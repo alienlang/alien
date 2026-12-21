@@ -5,8 +5,8 @@
 ;;; Apache-2.0; design in docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md):
 ;;;   1. Overlapping-lap vector tails (Path 1A map + Path 1B direct-IV write-only
 ;;;      single-latch SLP): preserves the canonical 2-block hot vector loop
-;;;      (vhdr_W -> vbody_W -> vhdr_W) and emits a cold 1-shot overlapping final
-;;;      lap diamond (vtail_chk_W -> vtail_body_W -> vdone_W -> H(iv_end)).
+;;;      (vhdr_W -> vbody_W -> vhdr_W) and emits a branchless 1-block cold final
+;;;      lap (`vhdr_W (l.lt xv lim) --false--> _vtb -> H(ml_end)`).
 ;;;   2. Alias-guarded cell register promotion (Mode RO + Mode RMW) over packed
 ;;;      typed vectors (f64-vec, f32-vec, i64-vec, i32-vec, u8-vec).
 
@@ -19,7 +19,7 @@
   (let* ((attrs (xa-air-fn-attrs fn)) (ety (vec-ref spec 0)) (expr (vec-ref spec 7)) (tag (car expr)))
     (and (not (xa-air-opt-licm-tag-p attrs "acr-preempt")) (not (xa-air-opt-licm-tag-p attrs "opt-size"))
          (vecp iv) (eq (vec-ref iv 8) 'add) (fx= (vec-ref iv 5) (if (vec-ref iv 2) 8 1))
-         (not (vec-ref iv 11)) (not (vec-ref iv 13))
+         (not (vec-ref iv 13))
          (or (null (vec-ref iv 14)) (fx= (vec-ref iv 14) 0)) (not (vec-ref iv 15))
          (not (or (eq tag 'fused) (eq tag 'i32t)))
          (not (and (or (eq tag 'u8-sat) (eq tag 'u8-rng)) (eq (nth 1 expr) 'self)))
@@ -39,66 +39,63 @@
 
 ;; Emit `lim >= 0` guard into `(conds . ms)` so negative constant overlap limits fold false and prune unreachable tails.
 (def xa-air-opt-lv-ovl-lim-ge0 (lim ms conds fx)
-  (let ((c (xa-air-opt-le2 ms "lv_gn" "b1" "l.ge" lim '(imm-i 0) fx)))
-    (cons (cons (car c) conds) (cdr c))))
-
+  (let ((c (xa-air-opt-le2 ms "lv_gn" "b1" "l.ge" lim '(imm-i 0) fx))) (cons (cons (car c) conds) (cdr c))))
 ;; Emit overlapping-lap dispatch guards: `lim >= 0` plus tagged-IV 8-byte alignment checks.
 (def xa-air-opt-lv-ovl-disp-chks (iv ml lim b0 ms conds fx)
-  (let ((cg (xa-air-opt-lv-ovl-lim-ge0 lim ms conds fx)))
-    (xa-air-opt-lv-ovl-align-chks iv ml b0 (cdr cg) (car cg) fx)))
-
-;; Emit overflow-checked `chk` block `lim = ml - w*step; br (!ovf && lim >= 0 && b0 <= lim) -> t-nm else f-nm`: `(list lim blk taken)`.
+  (let ((cg (xa-air-opt-lv-ovl-lim-ge0 lim ms conds fx))) (xa-air-opt-lv-ovl-align-chks iv ml b0 (cdr cg) (car cg) fx)))
+;; Emit `ml - wstep` without overflow flags (`(list lim nil ms)`) for post-D1 overlap tier checks (`ml >= w128*step > 0`).
+(def xa-air-opt-lv-ovl-sub (ms nm ml (wstep i64) fx)
+  (let ((r (xa-air-opt-le2 ms nm "i64" "l.sub" ml (list 'imm-i wstep) fx))) (list (car r) nil (cdr r))))
+;; Emit overflow-free `chk` block `lim = ml - w*step; br (lim >= 0 && b0 <= lim) -> t-nm else f-nm`: `(list lim blk taken)`.
 (def xa-air-opt-lv-ovl-chk-blk (chk-nm ml b0 (wstep i64) t-nm f-nm taken fx)
-  (let* ((lm (xa-air-opt-loop-emit2 (xa-air-opt-loop-ms taken) "lv_lm" "i64" "lv_lo" "b1" "l.sub.ovf" (list ml (list 'imm-i wstep)) fx))
-         (nf (xa-air-opt-lv-u-noflags (list (nth 1 lm)) (nth 2 lm) fx nil))
-         (cle (xa-air-opt-le2 (cdr nf) "lv_cl" "b1" "l.le" b0 (nth 0 lm) fx))
-         (cge (xa-air-opt-lv-ovl-lim-ge0 (nth 0 lm) (cdr cle) (cons (car cle) (car nf)) fx))
+  (let* ((lm (xa-air-opt-le2 (xa-air-opt-loop-ms taken) "lv_lm" "i64" "l.sub" ml (list 'imm-i wstep) fx))
+         (cle (xa-air-opt-le2 (cdr lm) "lv_cl" "b1" "l.le" b0 (car lm) fx))
+         (cge (xa-air-opt-lv-ovl-lim-ge0 (car lm) (cdr cle) (list (car cle)) fx))
          (ok (xa-air-opt-loop-all (car cge) (cdr cge) fx)))
-    (list (nth 0 lm)
+    (list (car lm)
           (xa-air-mk-blk -1 chk-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr ok) 0)))
             (xa-air-mk-term "br" (list (car ok) (list 'blk-ref t-nm nil) (list 'blk-ref f-nm nil)) nil nil) nil)
           (vec-ref (cdr ok) 1))))
-
-;; Emit Path 1A (`cx = nil`, `plan = (list mdst msrcs vsc spw vty)`) or Path 1B (`cx` non-nil) 1-shot overlapping-lap
-;; tail diamond (`vtail_chk_W -> vtail_body_W -> vdone_W -> H(iv_end)`): `(list vh-redir tc tb vd taken)` or nil.
+;; Rewrite `vh0`'s trailing `(l.le xv lim)` to `(l.lt xv lim)` and redirect its false edge to `tb-nm`, or nil.
+(def- xa-air-opt-lv-ovl-vhdr-lt (vh0 tb-nm)
+  (let* ((vis (xa-air-blk-insts vh0)) (vn (vec-len vis))
+         (li (if (or (fx<= vn 0) (fx> vn 2)) nil (vec-ref vis (fx- vn 1)))))
+    (if (or (null li) (not (equal (xa-air-opt-licm-opstr (xa-air-inst-op li)) "l.le"))) nil
+      (let* ((nli (xa-air-mk-inst (xa-air-inst-dsts li) "l.lt" (xa-air-inst-args li)
+                    (xa-air-inst-facts li) (xa-air-inst-src li) (xa-air-inst-attrs li)))
+             (nvis (if (fx= vn 1) (vec nli) (vec (vec-ref vis 0) nli))))
+        (xa-air-opt-lv-avx2-hexit (xa-air-opt-loop-with vh0 nvis (xa-air-blk-term vh0)) tb-nm)))))
+;; Emit Path 1A (`cx = nil`, `plan = (list mdst msrcs vsc spw vty)`) or Path 1B (`cx` non-nil) branchless 1-block
+;; overlapping-lap tail (`vhdr_W (l.lt xv lim) --false--> _vtb (body at lim, ml_end, [v.zeroupper]) -> H(ml_end)`):
+;; returns `(list vh-lt tb-blk taken)` or nil.
 (def xa-air-opt-lv-ovl-tail (lp iv fx cx plan (w i64) lim vh vbody vz-nm bm rsel taken)
   (if (fx> (vec-len (xa-air-blk-insts vbody)) 16) nil
     (let* ((bi (vec-ref fx 1)) (hnm (vec-ref lp 5))
-           (tc-nm (xa-air-opt-loop-fresh-blk hnm "_vt" 0 bi taken)) (t1 (put taken tc-nm t))
-           (tb-nm (xa-air-opt-loop-fresh-blk hnm "_vtb" 0 bi t1)) (t2 (put t1 tb-nm t))
-           (vd-nm (if (null vz-nm) (xa-air-opt-loop-fresh-blk hnm "_vd" 0 bi t2) vz-nm))
-           (me (xa-air-opt-le2 (xa-air-opt-loop-ms (put t2 vd-nm t)) "lv_me" "i64" "l.add" lim (list 'imm-i (fx* w (vec-ref iv 5))) fx))
-           (ie (if (vec-ref iv 2) (xa-air-opt-le1 (cdr me) "lv_ie" "val" "l.fix.word" (car me) fx) me))
-           (rp (xa-air-opt-le2 (cdr ie) "lv_rp" "b1" "l.lt" (nth 4 vh) (car me) fx))
-           (tc-blk (xa-air-mk-blk -1 tc-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr rp) 0)))
-                     (xa-air-mk-term "br" (list (car rp) (list 'blk-ref tb-nm nil) (list 'blk-ref vd-nm nil)) nil nil) nil))
-           (hvars-end (xa-air-opt-l-fmm-put (nth 2 vh) (vec-ref iv 0) (car ie) 0 nil))
-           (vd-blk (if (null vz-nm) (xa-air-mk-blk -1 vd-nm nil (vec) (xa-air-opt-loop-jump (list 'blk-ref hnm hvars-end)) nil)
-                     (xa-air-opt-lv-avx2-vz vd-nm hnm hvars-end)))
-           (ms-tb (if (null cx)
-                    (xa-air-opt-lv-map-body-insts lim (nth 0 plan) (nth 1 plan) (nth 2 plan) iv (nth 3 plan) (nth 4 plan) fx (vec-ref (cdr rp) 1))
-                    (let* ((mp (if (vec-ref iv 2) (xa-air-opt-le1 (xa-air-opt-loop-ms (vec-ref (cdr rp) 1)) "lv_tl" "val" "l.fix.word" lim fx)
-                                 (cons lim (xa-air-opt-loop-ms (vec-ref (cdr rp) 1)))))
-                           (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
-                           (env-t (xa-air-r2m-merge-map (map-keys (nth 0 rsel)) (nth 0 rsel)
-                                    (xa-air-vsum-bind-map hps (xa-air-opt-l-fmm-put (nth 2 vh) (vec-ref iv 0) (car mp) 0 nil) (map))))
-                           (wc-t (xa-air-opt-lv-u-run lp iv fx env-t (vec-ref (cdr mp) 1)))
-                           (k0 (if (null wc-t) nil (xa-air-opt-lv-slp-keep (reverse (vec-ref wc-t 2)) (map) nil))))
-                      (if (null wc-t) nil
-                        (xa-air-opt-lv-slp-groups plan 0 cx (vec-ref wc-t 0) bm (vec-ref wc-t 3) (list 'vec (vec-ref plan 0) w)
-                          (vec (append k0 (vec-ref (cdr mp) 0)) (vec-ref wc-t 6) (map)) nil))))))
+           (tb-nm (xa-air-opt-loop-fresh-blk hnm "_vtb" 0 bi taken)) (t1 (put taken tb-nm t))
+           (vh-lt (xa-air-opt-lv-ovl-vhdr-lt (nth 0 vh) tb-nm))
+           (ms-tb (cond ((null vh-lt) nil)
+                        ((null cx) (xa-air-opt-lv-map-body-insts lim (nth 0 plan) (nth 1 plan) (nth 2 plan) iv (nth 3 plan) (nth 4 plan) fx t1))
+                        (t (let* ((mp (if (vec-ref iv 2) (xa-air-opt-le1 (xa-air-opt-loop-ms t1) "lv_tl" "val" "l.fix.word" lim fx)
+                                        (cons lim (xa-air-opt-loop-ms t1))))
+                                  (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+                                  (env-t (xa-air-r2m-merge-map (map-keys (nth 0 rsel)) (nth 0 rsel)
+                                           (xa-air-vsum-bind-map hps (xa-air-opt-l-fmm-put (nth 2 vh) (vec-ref iv 0) (car mp) 0 nil) (map))))
+                                  (wc-t (xa-air-opt-lv-u-run lp iv fx env-t (vec-ref (cdr mp) 1)))
+                                  (k0 (if (null wc-t) nil (xa-air-opt-lv-slp-keep (reverse (vec-ref wc-t 2)) (map) nil))))
+                             (if (null wc-t) nil
+                               (xa-air-opt-lv-slp-groups plan 0 cx (vec-ref wc-t 0) bm (vec-ref wc-t 3) (list 'vec (vec-ref plan 0) w)
+                                 (vec (append k0 (vec-ref (cdr mp) 0)) (vec-ref wc-t 6) (map)) nil)))))))
       (if (null ms-tb) nil
-        (list (xa-air-opt-lv-avx2-hexit (nth 0 vh) tc-nm) tc-blk
-              (xa-air-mk-blk -1 tb-nm nil (xa-air-list-to-vec (reverse (vec-ref ms-tb 0))) (xa-air-opt-loop-jump (list 'blk-ref vd-nm nil)) nil)
-              vd-blk (vec-ref ms-tb 1))))))
-
-;; Build Path 1A overlapping-lap tail diamond (thin wrapper over `xa-air-opt-lv-ovl-tail`).
+        (let* ((me (xa-air-opt-le2 ms-tb "lv_me" "i64" "l.add" lim (list 'imm-i (fx* w (vec-ref iv 5))) fx))
+               (ie (if (vec-ref iv 2) (xa-air-opt-le1 (cdr me) "lv_ie" "val" "l.fix.word" (car me) fx) me))
+               (ins-r (if (null vz-nm) (vec-ref (cdr ie) 0)
+                        (cons (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil) (vec-ref (cdr ie) 0))))
+               (hvars-end (xa-air-opt-l-fmm-put (nth 2 vh) (vec-ref iv 0) (car ie) 0 nil)))
+          (list vh-lt (xa-air-mk-blk -1 tb-nm nil (xa-air-list-to-vec (reverse ins-r))
+                        (xa-air-opt-loop-jump (list 'blk-ref hnm hvars-end)) nil) (vec-ref (cdr ie) 1)))))))
+;; Build a Path 1A branchless 1-block overlapping-lap tail (thin wrapper over `xa-air-opt-lv-ovl-tail`).
 (def xa-air-opt-lv-ovl-map-tail (lp iv fx vh vbody lim (w i64) vz-nm mdst msrcs vsc spw vty taken)
   (xa-air-opt-lv-ovl-tail lp iv fx nil (list mdst msrcs vsc spw vty) w lim vh vbody vz-nm nil nil taken))
-
-;; Build Path 1B overlapping-lap tail diamond (thin wrapper over `xa-air-opt-lv-ovl-tail`).
-(def xa-air-opt-lv-ovl-slp-tail (lp iv fx cx plan (w i64) lim vh vbody vz-nm bm rsel taken)
-  (xa-air-opt-lv-ovl-tail lp iv fx cx plan w lim vh vbody vz-nm bm rsel taken))
 
 ;; True when every value tree in `wl` is deterministic for overlapping-lap tails (`v.fma`/`l.fmsub`/`i64` `v.mul`
 ;; excluded; on `tgt-wasm` FP arithmetic excluded, `f64` pure load/fill leaves only).
@@ -146,7 +143,7 @@
     (if (not (and (not (null plan)) (not (xa-air-opt-licm-tag-p attrs "acr-preempt"))
                   (not (xa-air-opt-licm-tag-p attrs "opt-size"))
                   (vecp iv0) (eq (vec-ref iv0 8) 'add) (fx= (vec-ref iv0 5) (if (vec-ref iv0 2) 8 1))
-                  (not (vec-ref iv0 11)) (not (vec-ref iv0 13))
+                  (not (vec-ref iv0 13))
                   (or (null (vec-ref iv0 14)) (fx= (vec-ref iv0 14) 0)) (not (vec-ref iv0 15))
                   (eq (vec-ref plan 5) 's) (null (vec-ref plan 7))
                   (not (null (xa-air-opt-lv-slp-streams-ok (vec-ref plan 3) 'p iv0 fx 0 t)))))
@@ -157,21 +154,25 @@
             (and (not (null dsts))
                  (not (null (xa-air-opt-lv-slp-streams-ok (car (xa-air-opt-lv-vt-leaves ts nil nil)) 'l iv0 fx eb dsts))))))))))
 
-;; Stage D1 for Path 1B overlapping-lap SLP: `(list b0 lim128 c1 ms1 ml)` or nil.
-(def xa-air-opt-lv-u-d1-ovl (iv dk cx fx)
+;; Stage D1 for Path 1B overlapping-lap SLP (`m = 2` enforces `n >= 2*W128` for `f64`/`i64` dual-width, skipping `chk256`):
+;; returns `(list b0 lim128 c1 ms1 ml lim256-or-nil)` or nil.
+(def xa-air-opt-lv-u-d1-ovl (iv dk cx fx (m i64))
   (let* ((b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
          (rl (xa-air-opt-lv-ev (vec-ref iv 4) cx nil (cdr b0) nil 0))
-         (xl (if (or (null rl) (nth 3 rl)) nil
-               (xa-air-opt-loop-emit2 (nth 1 rl) "lv_xl" "i64" "lv_xo" "b1" "l.sub.ovf" (list (nth 0 rl) (xa-air-iop (vec-ref iv 12))) fx)))
-         (xn (if (null xl) nil
-               (xa-air-opt-loop-emit2 (nth 2 xl) "lv_xn" "i64" "lv_xw" "b1" "l.add.ovf" (list (nth 0 rl) (xa-air-iop (vec-ref iv 5))) fx))))
-    (if (null xn) nil
-      (let* ((nf (xa-air-opt-lv-u-noflags (list (nth 1 xl) (nth 1 xn)) (nth 2 xn) fx nil))
+         (span (vec-ref iv 12))
+         (xm (if (or (null rl) (nth 3 rl)) nil
+               (xa-air-opt-loop-emit2 (nth 1 rl) (if (fx>= m 2) "lv_xm" "lv_xl") "i64" "lv_xo" "b1" "l.sub.ovf"
+                 (list (nth 0 rl) (xa-air-iop (if (fx>= m 2) (fx* 2 span) span))) fx)))
+         (xl (cond ((null xm) nil)
+                   ((fx>= m 2) (xa-air-opt-le2 (nth 2 xm) "lv_xl" "i64" "l.sub" (nth 0 rl) (xa-air-iop span) fx))
+                   (t (cons (nth 0 xm) (nth 2 xm))))))
+    (if (null xl) nil
+      (let* ((nf (xa-air-opt-lv-u-noflags (list (nth 1 xm)) (cdr xl) fx nil))
              (c0 (xa-air-opt-le2 (cdr nf) "lv_nn" "b1" "l.ge" (car b0) '(imm-i 0) fx))
-             (c1 (xa-air-opt-le2 (cdr c0) "lv_x1" "b1" "l.le" (car b0) (nth 0 xl) fx))
-             (al (xa-air-opt-lv-ovl-disp-chks iv (nth 0 rl) (nth 0 xl) (car b0) (cdr c1) (list (car c1) (car c0) (car (car nf))) fx))
+             (c1 (xa-air-opt-le2 (cdr c0) "lv_x1" "b1" "l.le" (car b0) (nth 0 xm) fx))
+             (al (xa-air-opt-lv-ovl-disp-chks iv (nth 0 rl) (nth 0 xm) (car b0) (cdr c1) (list (car c1) (car c0) (car (car nf))) fx))
              (a1 (xa-air-opt-loop-all (car al) (cdr al) fx)))
-        (list (car b0) (nth 0 xl) (car a1) (cdr a1) (nth 0 rl))))))
+        (list (car b0) (car xl) (car a1) (cdr a1) (nth 0 rl) (if (fx>= m 2) (nth 0 xm) nil))))))
 
 ;;; ============================================================================
 ;;; 2. Alias-Guarded Cell Register Promotion (Mode RO & Mode RMW)
@@ -564,7 +565,8 @@
                                   (list (list 'blk-ref (nth 0 wb) nil) (append (nth 1 r1) (nth 1 wb)) (nth 2 wb))))))))
                (nt (if (equal top "jump") (xa-air-opt-loop-jump (nth 0 r1))
                      (xa-air-mk-term "br" (list (nth 0 targs) (nth 0 r1) (nth 0 r2)) nil nil)))
-               (at (if fh-p (cons "lv-wfh" (cons "lv-cp-fh" (xa-air-blk-attrs blk))) (xa-air-blk-attrs blk))))
+               (bat (xa-air-blk-attrs blk))
+               (at (if fh-p (cons "lv-cp-fh" (if (xa-air-v-has-attr-p bat "lv-wfh") bat (cons "lv-wfh" bat))) bat)))
           (xa-air-opt-cp-rw-blks (cdr blks) t in-set cands unconds cdescs v0s matm fh-nm hnm fx (nth 2 r2) (nth 3 rw)
             (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (append (xa-air-blk-params blk) (nth 0 bp)) (nth 0 rw) nt at) acc)
             (append wbs (nth 1 r2))))))))
@@ -584,13 +586,13 @@
     (let* ((h (car hs)) (blocks (vec-ref fx 0)) (hblk (vec-ref blocks h)) (hnm (xa-air-blk-name hblk)) (key (cat "cp:" hnm)))
       (if (has done key) (xa-air-opt-cp-try-hdrs (cdr hs) fn fx done)
         (let* ((lp (xa-air-opt-loop-rec h fx)) (hat (xa-air-blk-attrs hblk))
-               (iv (if (or (null lp) (xa-air-v-has-attr-p hat "lv-cp-fh") (xa-air-v-has-attr-p hat "lv-wfh")
+               (iv (if (or (null lp) (xa-air-v-has-attr-p hat "lv-cp-fh")
                            (xa-air-opt-cp-util (get (vec-ref fx 3) h) 'pred blocks nil)
                            (fx> (xa-list-len (vec-ref lp 2)) 8))
                      nil (xa-air-opt-loop-iv lp fx)))
                (iv-ok (and (vecp iv) (eq (vec-ref iv 8) 'add)
                            (or (fx= (vec-ref iv 5) (if (vec-ref iv 2) 8 1)) (and (not (vec-ref iv 2)) (fx= (vec-ref iv 5) 8)))
-                           (not (vec-ref iv 11)) (not (vec-ref iv 13))
+                           (not (vec-ref iv 13))
                            (or (null (vec-ref iv 14)) (fx= (vec-ref iv 14) 0)) (not (vec-ref iv 15))))
                (st (if (not iv-ok) nil (xa-air-opt-cp-scan (vec-ref lp 2) nil 0 0 -1 lp iv fx hnm (xa-air-blk-params hblk)
                                          (vec (map) (map) (map) (map) (map) (map) 0))))

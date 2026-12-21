@@ -2195,25 +2195,16 @@
             (equal (xa-air-v-callee-name (xa-air-inst-args in0)) "rt_w1d_vec_writable"))) t)
     (t (xa-air-ptw-insts-has-wr-p insts (fx+ i 1) n))))
 ;; Remove `tag` from attribute list `attrs`.
-(def- xa-air-ptw-drop-attr (attrs tag acc)
+(def xa-air-ptw-drop-attr (attrs tag acc)
   (cond
     ((null attrs) (reverse acc))
     ((equal (car attrs) tag) (xa-air-ptw-drop-attr (cdr attrs) tag acc))
     (t (xa-air-ptw-drop-attr (cdr attrs) tag (cons (car attrs) acc)))))
-;; Strip stale `"lv-wfh"` from all blocks of a `<fn>__pwf` twin once zero `"lv-wdisp"` blocks remain.
-(def- xa-air-ptw-strip-wfh (blks acc)
-  (if (null blks) (xa-air-list-to-vec (reverse acc))
-    (let* ((blk (car blks)) (at (xa-air-blk-attrs blk))
-           (nblk (if (xa-air-v-has-attr-p at "lv-wfh")
-                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                     (xa-air-blk-insts blk) (xa-air-blk-term blk) (xa-air-ptw-drop-attr at "lv-wfh" nil))
-                   blk)))
-      (xa-air-ptw-strip-wfh (cdr blks) (cons nblk acc)))))
 ;; Apply `xa-air-ptw-elide-wdisp-insts` to every block of a `<fn>__pwf` twin with non-empty entry proof `b-st`,
-;; dropping `"lv-wdisp"` once all `rt_w1d_vec_writable` probes are folded away (and `"lv-wfh"` when none remain).
-(def- xa-air-ptw-elide-lv-wdisp-loop (blocks i nb nst any-wdisp acc)
+;; dropping `"lv-wdisp"` once all `rt_w1d_vec_writable` probes are folded away and delegating stale `"lv-wfh"` cleanup.
+(def- xa-air-ptw-elide-lv-wdisp-loop (blocks i nb nst any-wdisp dropped-wd acc)
   (if (fx>= i nb)
-    (if any-wdisp (xa-air-list-to-vec (reverse acc)) (xa-air-ptw-strip-wfh (reverse acc) nil))
+    (xa-air-ptw-finish-wdisp (reverse acc) any-wdisp dropped-wd)
     (let* ((blk (vec-ref blocks i))
            (at (xa-air-blk-attrs blk))
            (b-st (get nst (xa-air-blk-name blk)))
@@ -2226,10 +2217,11 @@
                      (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                        nins (xa-air-blk-term blk) nat))))
            (still-wd (xa-air-v-has-attr-p (xa-air-blk-attrs nblk) "lv-wdisp")))
-      (xa-air-ptw-elide-lv-wdisp-loop blocks (fx+ i 1) nb nst (or any-wdisp still-wd) (cons nblk acc)))))
+      (xa-air-ptw-elide-lv-wdisp-loop blocks (fx+ i 1) nb nst (or any-wdisp still-wd)
+        (or dropped-wd (and wdisp-p (not still-wd))) (cons nblk acc)))))
 ;; Elide proven `rt_w1d_vec_writable` and `sandbox != 2` checks across `<fn>__pwf` twin blocks and drop stale `lv-wdisp`/`lv-wfh`.
 (def xa-air-ptw-elide-lv-wdisp (blocks i nb nst acc)
-  (let ((_ acc)) (xa-air-ptw-elide-lv-wdisp-loop blocks i nb nst nil nil)))
+  (let ((_ acc)) (xa-air-ptw-elide-lv-wdisp-loop blocks i nb nst nil nil nil)))
 
 (def xa-air-ptw-tag-plist (plist rec exits sk bv nparams)
   (if (null plist)
