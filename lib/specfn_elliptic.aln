@@ -59,26 +59,6 @@
             (,c-var (f64+ ck# (f64- (f64* ck# cym1#) (f64* sk# sy#)))))
        ,@body))
 
-  ;; Zero-bounds-check sin(x) for |x| < 1024 reusing mt/sc64-tab (single-result helper for Landen AGM unwind).
-  (def- sin-sc64 ((x f64)) -> f64
-    (let* ((tab (mt/sc64-tab))
-           (x0 (f64* 1.0 x))
-           (ks (f64+ (f64* x0 (bytes-f64-at tab 1024)) (bytes-f64-at tab 1032)))
-           (kd (f64- ks (bytes-f64-at tab 1032)))
-           (y (f64- (f64- (f64- x0 (f64* kd (bytes-f64-at tab 1040)))
-                          (f64* kd (bytes-f64-at tab 1048)))
-                    (f64* kd (bytes-f64-at tab 1080))))
-           (ki (u64-and (f64->bits ks) 63))
-           (off (fxshl (fxand (if (fixnump ki) ki 0) 63) 4))
-           (sk (bytes-f64-at tab off)) (ck (bytes-f64-at tab (fx+ off 8)))
-           (z (f64* y y)) (z2 (f64* z z))
-           (sy (f64+ y (f64* (f64* y z)
-                             (f64+ (f64+ (bytes-f64-at tab 1056) (f64* z (bytes-f64-at tab 1064)))
-                                   (f64* z2 (bytes-f64-at tab 1072))))))
-           (cym1 (f64* z (f64+ (f64+ (bytes-f64-at tab 1088) (f64* z (bytes-f64-at tab 1096)))
-                               (f64* z2 (f64+ (bytes-f64-at tab 1104) (f64* z (bytes-f64-at tab 1112))))))))
-      (f64+ sk (f64+ (f64* ck sy) (f64* sk cym1)))))
-
   ;; Call-free Estrin Sun/fdlibm rational asin(x) on [-1, 1] with zero-div fast path for |x| <= 0.20 (<= 2 ULP).
   (def- fast-asin ((x f64)) -> f64
     (let ((ax (fabs x)))
@@ -109,10 +89,10 @@
                 (r (f64- 1.5707963267948966 (f64- (f64* 2.0 (f64+ s (f64* s (f64/ p q)))) 6.123233995736766e-17))))
            (if (f64< x 0.0) (f64- 0.0 r) r))))))
 
-  ;; Single-accumulator 9th-order Carlson RF Taylor correction (<= 3 ULP for max(|d|) < 0.048, 0 spills, 0 divs).
-  (def- rf-corr9-fn ((dx f64) (dy f64) (dz f64) (ia f64)) -> f64
+  ;; Single-accumulator 10th-order Carlson RF Taylor correction (<= 1e-16 truncation for max(|d|) <= 0.056, ZERO spills!).
+  (def- rf-corr10-fn ((dx f64) (dy f64) (dz f64) (ia f64)) -> f64
     (let* ((e2 (f64- (f64* dx dy) (f64* dz dz))) (e3 (f64* dx (f64* dy dz)))
-           (e22 (f64* e2 e2)) (e23 (f64* e2 e3)) (e33 (f64* e3 e3))
+           (e22 (f64* e2 e2)) (e23 (f64* e2 e3)) (e33 (f64* e3 e3)) (e24 (f64* e22 e22))
            (s (f64+ 1.0 (f64* -0.1 e2)))
            (s (f64+ s (f64* 0.07142857142857142 e3)))
            (s (f64+ s (f64* 0.041666666666666664 e22)))
@@ -120,13 +100,15 @@
            (s (f64+ s (f64* -0.02403846153846154 (f64* e22 e2))))
            (s (f64+ s (f64* 0.028846153846153848 e33)))
            (s (f64+ s (f64* 0.0625 (f64* e22 e3))))
-           (s (f64+ s (f64* 0.01608455882352941 (f64* e22 e22))))
+           (s (f64+ s (f64* 0.01608455882352941 e24)))
            (s (f64+ s (f64* -0.05514705882352941 (f64* e2 e33))))
            (s (f64+ s (f64* -0.05756578947368421 (f64* e22 e23))))
-           (s (f64+ s (f64* 0.01644736842105263 (f64* e33 e3)))))
+           (s (f64+ s (f64* 0.01644736842105263 (f64* e33 e3))))
+           (s (f64+ s (f64* -0.01171875 (f64* e24 e2))))
+           (s (f64+ s (f64* 0.078125 (f64* e22 e33)))))
       (f64* s (f64sqrt ia))))
 
-  ;; Single-accumulator 9th-order Carlson RJ/RD Taylor correction (<= 4 ULP for max(|d|) < 0.036, low register pressure).
+  ;; Single-accumulator 9th-order Carlson RJ/RD Taylor correction (<= 4 ULP for max(|d|) < 0.036, ZERO XMM spills!).
   (def- rj-corr9-fn ((dx f64) (dy f64) (dz f64) (dp f64) (ia f64)) -> f64
     (let* ((xy (f64* dx dy)) (p2 (f64* dp dp)) (e2 (f64- (f64+ xy (f64* dz (f64+ dx dy))) (f64* 3.0 p2)))
            (xyz (f64* xy dz)) (p3 (f64* p2 dp))
@@ -154,25 +136,25 @@
            (s (f64+ s (f64* -0.10714285714285714 (f64* e4 e5)))))
       (f64* s (f64* ia (f64sqrt ia)))))
 
-  ;; Tail-called RF exit so rf-loop-fast stays frameless and zero-spill with a single code copy.
-  (def- rf-finish ((x f64) (y f64) (z f64)) -> f64
-    (let* ((sum3 (f64+ (f64+ x y) z)) (ia (f64/ 3.0 sum3)) (ae (f64* 0.3333333333333333 sum3)))
-      (rf-corr9-fn (f64* (f64- ae x) ia) (f64* (f64- ae y) ia) (f64* (f64- ae z) ia) ia)))
+  ;; Tail-called RF exit reusing already-maintained mean a (saves sum3 + 2 adds + mul!).
+  (def- rf-finish ((x f64) (y f64) (z f64) (a f64)) -> f64
+    (let ((ia (f64/ 1.0 a)))
+      (rf-corr10-fn (f64* (f64- a x) ia) (f64* (f64- a y) ia) (f64* (f64- a z) ia) ia)))
 
-  ;; Carlson 1995 single-branch 9th-order RF duplication loop (q <= a test, threshold 0.046, 0 spills).
+  ;; Carlson 1995 single-branch 10th-order RF duplication loop (q <= a test, threshold 0.056, 0 spills).
   (def- rf-loop-fast ((x f64) (y f64) (z f64) (a f64) (q f64) (left i64)) -> f64
     (if (f64> q a)
       (if (fx= left 0) (invalid)
         (let* ((sx (f64sqrt x)) (sy (f64sqrt y)) (sz (f64sqrt z)) (l (f64+ (f64* sx (f64+ sy sz)) (f64* sy sz))))
           (rf-loop-fast (f64* 0.25 (f64+ x l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ z l))
             (f64* 0.25 (f64+ a l)) (f64* 0.25 q) (fx- left 1))))
-      (rf-finish x y z)))
+      (rf-finish x y z a)))
 
-  ;; Entrypoint initializing Carlson 1995 RF invariant q = max(|a0-x|,|a0-y|,|a0-z|) / 0.046 for normal inputs.
+  ;; Entrypoint initializing Carlson 1995 RF invariant q = max(|a0-x|,|a0-y|,|a0-z|) / 0.056 for normal inputs.
   (def- rf-dup-fast ((x f64) (y f64) (z f64) (left i64)) -> f64
     (let* ((a (f64* 0.3333333333333333 (f64+ (f64+ x y) z)))
            (mx (fmax (fabs (f64- a x)) (fmax (fabs (f64- a y)) (fabs (f64- a z))))))
-      (rf-loop-fast x y z a (f64* 21.73913043478261 mx) left)))
+      (rf-loop-fast x y z a (f64* 17.857142857142858 mx) left)))
 
   ;; Tail-called RD exit so rd-loop-fast stays frameless and zero-spill.
   (def- rd-finish ((x f64) (y f64) (z f64) (a f64) (fac f64) (sum f64)) -> f64
@@ -197,12 +179,12 @@
            (mx (fmax (fabs (f64- a x)) (fmax (fabs (f64- a y)) (fabs (f64- a z))))))
       (rd-loop-fast x y z a (f64* 27.77777777777778 mx) 1.0 0.0 left)))
 
-  ;; Tail-called exit for fused RF - w*RD computing tiny RF first so dx,dy,dz,ia die inside rj-corr9-fn (cuts spills).
+  ;; Tail-called exit for fused RF - w*RD using zero-spill rf-corr10-fn + rj-corr9-fn (0 XMM spills!).
   (def- rf-minus-w-rd-finish ((x f64) (y f64) (z f64) (w f64) (a f64) (fac f64) (sum f64)) -> f64
     (let* ((ia (f64/ 1.0 a))
            (dx (f64* (f64- a x) ia)) (dy (f64* (f64- a y) ia)) (dz (f64* (f64- a z) ia))
            (d23 (f64* 0.6666666666666666 dz)) (it (f64/ 1.0 (f64+ 1.0 d23)))
-           (rfv (rf-corr9-fn (f64* (f64+ dx d23) it) (f64* (f64+ dy d23) it) (f64* (f64+ dz d23) it) (f64* ia it)))
+           (rfv (rf-corr10-fn (f64* (f64+ dx d23) it) (f64* (f64+ dy d23) it) (f64* (f64+ dz d23) it) (f64* ia it)))
            (rdv (f64+ (f64* 3.0 sum) (f64* fac (rj-corr9-fn dx dy dz dz ia)))))
       (f64- rfv (f64* w rdv))))
 
@@ -748,16 +730,34 @@
         (f64* (f64/ 1.5707963267948966 aa) (f64- 1.0 s1))
         (agm-e-loop aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) s1 (fx- left 1)))))
 
-  ;; Evaluates reduced principal-quadrant Legendre F or E using 9th-order RF or fused RF - w*RD.
+  ;; Evaluates reduced principal-quadrant Legendre F or E with 1-sqrt Step-0 duplication (sx=|cr|, sz=1.0 -> saves 2 sqrts!).
   (def- legendre-local ((sr f64) (cr f64) (p f64) (kind i64)) -> f64
     (let* ((s2 (f64* sr sr)) (c2 (f64* cr cr))
            (y (if (f64> p 0.0) (f64+ c2 (f64* (f64- 1.0 p) s2)) (f64- 1.0 (f64* p s2)))))
       (cond
-        ((fx= kind 0) (f64* sr (if (f64< y 1.0e306) (rf-dup-fast c2 y 1.0 64) (rf c2 y 1.0))))
+        ((fx= kind 0)
+         (if (and (f64> y 0.01) (f64< y 100.0))
+           (let* ((a0 (f64* 0.3333333333333333 (f64+ (f64+ c2 y) 1.0)))
+                  (mx (fmax (fabs (f64- a0 c2)) (fmax (fabs (f64- a0 y)) (fabs (f64- a0 1.0)))))
+                  (q0 (f64* 17.857142857142858 mx)))
+             (if (not (f64> q0 a0))
+               (f64* sr (rf-finish c2 y 1.0 a0))
+               (let* ((sx (fabs cr)) (sy (f64sqrt y)) (l (f64+ (f64* sx (f64+ sy 1.0)) sy)))
+                 (f64* sr (rf-loop-fast (f64* 0.25 (f64+ c2 l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 (f64+ 1.0 l))
+                            (f64* 0.25 (f64+ a0 l)) (f64* 0.25 q0) 63)))))
+           (f64* sr (if (f64< y 1.0e306) (rf-dup-fast c2 y 1.0 64) (rf c2 y 1.0)))))
         ((and (f64< p 0.0) (f64> y 1e18))
          (f64* sr (f64/ (f64* (fabs sr) (f64sqrt (f64- 0.0 p))) (f64+ 1.0 (fabs cr)))))
         ((and (f64> y 0.01) (f64< y 100.0))
-         (f64* sr (rf-minus-w-rd c2 y 1.0 (f64* (f64* 0.3333333333333333 p) s2) 576)))
+         (let* ((w (f64* (f64* 0.3333333333333333 p) s2))
+                (a0 (f64* 0.2 (f64+ (f64+ c2 y) 3.0)))
+                (mx (fmax (fabs (f64- a0 c2)) (fmax (fabs (f64- a0 y)) (fabs (f64- a0 1.0)))))
+                (q0 (f64* 27.77777777777778 mx)))
+           (if (not (f64> q0 a0))
+             (f64* sr (rf-minus-w-rd-finish c2 y 1.0 w a0 1.0 0.0))
+             (let* ((sx (fabs cr)) (sy (f64sqrt y)) (l (f64+ (f64* sx (f64+ sy 1.0)) sy)) (zl (f64+ 1.0 l)))
+               (f64* sr (rf-minus-w-rd-loop (f64* 0.25 (f64+ c2 l)) (f64* 0.25 (f64+ y l)) (f64* 0.25 zl) w
+                          (f64* 0.25 (f64+ a0 l)) (f64* 0.25 q0) 0.25 (f64/ 1.0 zl) 575))))))
         (t (f64* sr (f64- (rf-fast c2 y 1.0) (f64* (f64* (f64/ p 3.0) s2) (rd-fast c2 y 1.0))))))))
 
   ;; Tail-called multi-turn Legendre path for |phi| > pi/2 (keeps legendre-fast frameless on the common |phi|<=pi/2 arm).
@@ -884,7 +884,7 @@
         (let (((o1 !f64-vec) (jacobi-phase-into out u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1))))
           (landen-unwind-1! o1 a b aa c)))))
 
-  ;; Pure-f64 scalar Landen AGM amplitude unwind stopping at 1.5e-8 (saves 1 sqrt + 1 sin + 1 div per call).
+  ;; Pure-f64 scalar Landen AGM amplitude unwind for cold 0.985 < m < 0.999 (uses m/sin -> zero sin-sc64 Wasm32 size).
   (def- jacobi-phi ((u f64) (a f64) (b f64) (pow2 f64) (left i64)) -> f64
     (let* ((aa (f64* 0.5 (f64+ a b))) (c (f64* 0.5 (f64- a b))))
       (if (or (fx= left 0) (f64< c (f64* 1e-16 aa)))
@@ -892,9 +892,9 @@
         (let ((k (f64/ c aa)))
           (if (f64< c (f64* 1.5e-8 aa))
             (let ((p1 (f64* (f64* (f64* 2.0 pow2) u) (f64- aa (f64* (f64* 0.25 c) k)))))
-              (f64* 0.5 (f64+ p1 (f64* k (sin-sc64 p1)))))
+              (f64* 0.5 (f64+ p1 (f64* k (m/sin p1)))))
             (let* ((phi (jacobi-phi u aa (f64sqrt (f64* a b)) (f64* 2.0 pow2) (fx- left 1)))
-                   (ks (f64* k (sin-sc64 phi)))
+                   (ks (f64* k (m/sin phi)))
                    (aks (fabs ks))
                    (da (cond
                          ((f64< aks 1e-8) ks)
@@ -905,49 +905,59 @@
                          (t (fast-asin ks)))))
               (f64* 0.5 (f64+ phi da))))))))
 
-  ;; Branch-free non-recursive 4/5-step Landen AGM amplitude for 0 < m <= 0.985 (<= 3 ulp everywhere, 0 mispredicts).
-  (def- jacobi-phi-fast4 ((u f64) (b0 f64)) -> f64
-    (let* ((a1 (f64* 0.5 (f64+ 1.0 b0))) (c1 (f64* 0.5 (f64- 1.0 b0))) (b1 (f64sqrt b0)) (k1 (f64/ c1 a1))
-           (a2 (f64* 0.5 (f64+ a1 b1))) (c2 (f64* 0.5 (f64- a1 b1))) (b2 (f64sqrt (f64* a1 b1))) (k2 (f64/ c2 a2))
-           (a3 (f64* 0.5 (f64+ a2 b2))) (c3 (f64* 0.5 (f64- a2 b2))) (k3 (f64/ c3 a3))
-           (p2 (if (f64< c3 (f64* 1.5e-8 a3))
-                 (let ((p3 (f64* (f64* 8.0 u) (f64- a3 (f64* (f64* 0.25 c3) k3)))))
-                   (f64* 0.5 (f64+ p3 (f64* k3 (sin-sc64 p3)))))
-                 (let* ((b3 (f64sqrt (f64* a2 b2)))
-                        (a4 (f64* 0.5 (f64+ a3 b3))) (c4 (f64* 0.5 (f64- a3 b3))) (k4 (f64/ c4 a4))
-                        (p3 (if (f64< c4 (f64* 1.5e-8 a4))
-                              (let ((p4 (f64* (f64* 16.0 u) (f64- a4 (f64* (f64* 0.25 c4) k4)))))
-                                (f64* 0.5 (f64+ p4 (f64* k4 (sin-sc64 p4)))))
-                              (let* ((b4 (f64sqrt (f64* a3 b3)))
-                                     (a5 (f64* 0.5 (f64+ a4 b4))) (c5 (f64* 0.5 (f64- a4 b4))) (k5 (f64/ c5 a5))
-                                     (p5 (f64* (f64* 32.0 u) (f64- a5 (f64* (f64* 0.25 c5) k5))))
-                                     (p4 (f64* 0.5 (f64+ p5 (f64* k5 (sin-sc64 p5)))))
-                                     (ks4 (f64* k4 (sin-sc64 p4))))
-                                (f64* 0.5 (f64+ p4 (f64+ ks4 (f64* (f64* ks4 (f64* ks4 ks4)) 0.16666666666666666)))))))
-                        (ks3 (f64* k3 (sin-sc64 p3))) (z3 (f64* ks3 ks3))
-                        (da3 (f64* ks3 (f64+ 1.0 (f64* z3 (f64+ 0.16666666666666666 (f64* z3 (f64+ 0.075 (f64* z3 0.044642857142857144)))))))))
-                   (f64* 0.5 (f64+ p3 da3)))))
-           (ks2 (f64* k2 (sin-sc64 p2))) (z2 (f64* ks2 ks2)) (z22 (f64* z2 z2)) (z24 (f64* z22 z22))
-           (p03 (f64+ (f64+ 1.0 (f64* 0.16666666666666666 z2))
-                      (f64* (f64+ 0.075 (f64* 0.044642857142857144 z2)) z22)))
-           (p47 (f64+ (f64+ 0.030381944444444444 (f64* 0.022372159090909092 z2))
-                      (f64* (f64+ 0.017352764423076924 (f64* 0.01396484375 z2)) z22)))
-           (p8a (f64+ (f64+ 0.011551800896139705 (f64* 0.009761609529194078 z2)) (f64* 0.008390335809616815 z22)))
-           (da2 (f64* ks2 (f64+ p03 (f64* z24 (f64+ p47 (f64* z24 p8a))))))
-           (p1 (f64* 0.5 (f64+ p2 da2)))
-           (ks1 (f64* k1 (sin-sc64 p1))))
-      (f64* 0.5 (f64+ p1 (fast-asin ks1)))))
+  ;; One rational Descending Landen ascent step (DLMF 22.7.2-22.7.4): 0 trig, 0 sqrt, 1 div!
+  (defmacro landen-asc (k s c d &rest body)
+    `(let* ((t# (f64* ,k (f64* ,s ,s))) (inv# (f64/ 1.0 (f64+ 1.0 t#)))
+            (,s (f64* (f64* (f64+ 1.0 ,k) ,s) inv#))
+            (,c (f64* (f64* ,c ,d) inv#))
+            (,d (f64* (f64- 1.0 t#) inv#)))
+       ,@body))
 
-  ;; Shared tail-called finalizer computing [sn, cn, dn, phi] from raw (d0, phi) with zero phi boxing and 1 with-sc64 copy.
+  ;; Optional rational Descending Landen step: skips divsd completely when skip is true (zero wasted divs on small m!).
+  (defmacro landen-asc-opt (skip k s c d &rest body)
+    `(let* ((t# (if ,skip 0.0 (f64* ,k (f64* ,s ,s))))
+            (inv# (if ,skip 1.0 (f64/ 1.0 (f64+ 1.0 t#))))
+            (,s (if ,skip ,s (f64* (f64* (f64+ 1.0 ,k) ,s) inv#)))
+            (,c (if ,skip ,c (f64* (f64* ,c ,d) inv#)))
+            (,d (if ,skip ,d (f64* (f64- 1.0 t#) inv#))))
+       ,@body))
+
+  ;; Descending Landen 1-trig Jacobi [sn, cn, dn, phi] for 0 < m <= 0.985, |u| < 24 (0 extra calls, 1 with-sc64 copy!).
+  (def- jacobi-fast-into ((u f64) (p f64) (out !f64-vec)) -> !f64-vec
+    (let* ((b0 (f64sqrt (f64- 1.0 p)))
+           (a1 (f64* 0.5 (f64+ 1.0 b0))) (c1 (f64* 0.5 (f64- 1.0 b0))) (k1 (f64/ c1 a1))
+           (b1 (f64sqrt b0))
+           (a2 (f64* 0.5 (f64+ a1 b1))) (c2 (f64* 0.5 (f64- a1 b1))) (k2 (f64/ c2 a2))
+           (b2 (f64sqrt (f64* a1 b1)))
+           (a3 (f64* 0.5 (f64+ a2 b2))) (c3 (f64* 0.5 (f64- a2 b2))) (k3 (f64/ c3 a3))
+           (done3 (f64< c3 (f64* 1.5e-8 a3)))
+           (b3 (if done3 0.0 (f64sqrt (f64* a2 b2))))
+           (a4 (if done3 a3 (f64* 0.5 (f64+ a3 b3))))
+           (c4 (if done3 0.0 (f64* 0.5 (f64- a3 b3))))
+           (k4 (if done3 0.0 (f64/ c4 a4)))
+           (done4 (or done3 (f64< c4 (f64* 1.5e-8 a4))))
+           (b4 (if done4 0.0 (f64sqrt (f64* a3 b3))))
+           (a5 (if done4 a4 (f64* 0.5 (f64+ a4 b4))))
+           (c5 (if done4 0.0 (f64* 0.5 (f64- a4 b4))))
+           (k5 (if done4 0.0 (f64/ c5 a5)))
+           (v (f64* u (cond (done3 (f64- a3 (f64* (f64* 0.25 c3) k3)))
+                            (done4 (f64- a4 (f64* (f64* 0.25 c4) k4)))
+                            (t (f64- a5 (f64* (f64* 0.25 c5) k5)))))))
+      (with-sc64 v sv cv
+        (let ((s sv) (c cv) (d 1.0))
+          (landen-asc-opt done4 k5 s c d
+            (landen-asc-opt done3 k4 s c d
+              (landen-asc k3 s c d
+                (landen-asc k2 s c d
+                  (landen-asc k1 s c d
+                    (let ((phi (f64+ v (fast-asin (f64- (f64* s cv) (f64* c sv))))))
+                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 s) 1 c) 2 d) 3 phi)))))))))))
+
+  ;; Shared tail-called finalizer computing [sn, cn, dn, phi] for cold jacobi-phi path.
   (def- jacobi-store-phi! ((out !f64-vec) (d0 f64) (phi f64)) -> !f64-vec
     (with-sc64 phi s c
       (let* ((sb (f64* d0 s)) (d (f64sqrt (f64+ (f64* c c) (f64* sb sb)))))
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out 0 s) 1 c) 2 d) 3 phi))))
-
-  ;; Tail-called fast path for Jacobi [sn, cn, dn, am] on 0 < m <= 0.985 and |u| < 24 (zero spills, zero phi boxing).
-  (def- jacobi-fast-into ((u f64) (p f64) (out !f64-vec)) -> !f64-vec
-    (let ((d0 (f64sqrt (f64- 1.0 p))))
-      (jacobi-store-phi! out d0 (jacobi-phi-fast4 u d0))))
 
   ;; Tail-called cold path for Jacobi [sn, cn, dn, am] covering p <= 0, p > 0.985, or |u| >= 24.
   (def- jacobi-slow-into ((u0 f64) (p f64) (out !f64-vec)) -> !f64-vec

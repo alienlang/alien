@@ -55,6 +55,21 @@
     (if (or (fx< ao 0) (fx< bo 0) (fx< (f64-vec-len a) (fx+ ao dim)) (fx< (f64-vec-len b) (fx+ bo dim)))
       acc (dist2-flat-go a ao b bo j dim acc)))
 
+  ;; Zero-spill 6-GPR 8-column SoA transpose of contiguous x (halves DRAM reads of x vs 4-col!).
+  (def- transpose-8cols ((xt !f64-vec) (x f64-vec) (rows i64) (dim i64) (d0 i64) (s i64) (rem i64)) -> !f64-vec
+    (if (fx<= rem 0) xt
+      (let* ((d1 (fx+ d0 rows)) (d2 (fx+ d1 rows)) (d3 (fx+ d2 rows))
+             (d4 (fx+ d3 rows)) (d5 (fx+ d4 rows)) (d6 (fx+ d5 rows)) (d7 (fx+ d6 rows))
+             ((w0 !f64-vec) (f64-vec-set xt d0 (f64-vec-ref x s)))
+             ((w1 !f64-vec) (f64-vec-set w0 d1 (f64-vec-ref x (fx+ s 1))))
+             ((w2 !f64-vec) (f64-vec-set w1 d2 (f64-vec-ref x (fx+ s 2))))
+             ((w3 !f64-vec) (f64-vec-set w2 d3 (f64-vec-ref x (fx+ s 3))))
+             ((w4 !f64-vec) (f64-vec-set w3 d4 (f64-vec-ref x (fx+ s 4))))
+             ((w5 !f64-vec) (f64-vec-set w4 d5 (f64-vec-ref x (fx+ s 5))))
+             ((w6 !f64-vec) (f64-vec-set w5 d6 (f64-vec-ref x (fx+ s 6)))))
+        (transpose-8cols (f64-vec-set w6 d7 (f64-vec-ref x (fx+ s 7)))
+          x rows dim (fx+ d0 1) (fx+ s dim) (fx- rem 1)))))
+
   ;; Transposes 4 consecutive columns of row-major x into column-major SoA xt (optional permutation ord when use-ord=t).
   (def- transpose-4cols ((xt !f64-vec) (x f64-vec) (ord i32-vec) (use-ord bool) (rows i64) (dim i64)
                          (j i64) (i i64)) -> !f64-vec
@@ -74,9 +89,11 @@
         (transpose-1col (f64-vec-set xt (fx+ (fx* j rows) i) (f64-vec-ref x (fx+ (fx* r dim) j)))
           x ord use-ord rows dim j (fx+ i 1)))))
 
-  ;; Builds flat SoA xt (or cluster-ordered cxt when use-ord=t) from row-major x in dim/4 streaming passes.
+  ;; Builds flat SoA xt (or cluster-ordered cxt when use-ord=t) from row-major x in dim/8 streaming passes.
   (def- transpose-soa ((xt !f64-vec) (x f64-vec) (ord i32-vec) (use-ord bool) (rows i64) (dim i64) (j i64)) -> f64-vec
     (cond
+      ((and (not use-ord) (fx<= (fx+ j 8) dim))
+       (transpose-soa (transpose-8cols xt x rows dim (fx* j rows) j rows) x ord use-ord rows dim (fx+ j 8)))
       ((fx<= (fx+ j 4) dim)
        (transpose-soa (transpose-4cols xt x ord use-ord rows dim j 0) x ord use-ord rows dim (fx+ j 4)))
       ((fx>= j dim) xt)
@@ -93,16 +110,15 @@
              (s (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
         (soa-dist-init4! (f64-vec-set tmp i s) xt rows (fx+ i 1) hi c0 c1 c2 c3))))
 
-  ;; 8-wide ZMM exact squared Euclidean add for 4 dims starting at b0 over tile [i..hi).
-  (def- soa-dist-add4! ((tmp !f64-vec) (xt f64-vec) (b0 i64) (rows i64) (i i64) (hi i64)
+  ;; 8-wide 512-bit ZMM exact squared Euclidean add for 4 dims using single affine adds (b0+i..b3+i -> unlocks ZMM!).
+  (def- soa-dist-add4! ((tmp !f64-vec) (xt f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (i i64) (hi i64)
                         (c0 f64) (c1 f64) (c2 f64) (c3 f64)) -> !f64-vec
     (if (fx>= i hi) tmp
-      (let* ((p0 (fx+ b0 i)) (p1 (fx+ p0 rows)) (p2 (fx+ p1 rows)) (p3 (fx+ p2 rows))
-             (d0 (f64- (f64-vec-ref xt p0) c0)) (d1 (f64- (f64-vec-ref xt p1) c1))
-             (d2 (f64- (f64-vec-ref xt p2) c2)) (d3 (f64- (f64-vec-ref xt p3) c3))
+      (let* ((d0 (f64- (f64-vec-ref xt (fx+ b0 i)) c0)) (d1 (f64- (f64-vec-ref xt (fx+ b1 i)) c1))
+             (d2 (f64- (f64-vec-ref xt (fx+ b2 i)) c2)) (d3 (f64- (f64-vec-ref xt (fx+ b3 i)) c3))
              (s0 (f64+ (f64-vec-ref tmp i) (f64* d0 d0)))
              (s (f64+ (f64+ (f64+ s0 (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
-        (soa-dist-add4! (f64-vec-set tmp i s) xt b0 rows (fx+ i 1) hi c0 c1 c2 c3))))
+        (soa-dist-add4! (f64-vec-set tmp i s) xt b0 b1 b2 b3 (fx+ i 1) hi c0 c1 c2 c3))))
 
   ;; 8-wide ZMM exact squared Euclidean add for 1 trailing dim at b0 over tile [i..hi).
   (def- soa-dist-add1! ((tmp !f64-vec) (xt f64-vec) (b0 i64) (i i64) (hi i64) (c0 f64)) -> !f64-vec
@@ -119,7 +135,8 @@
               (c2 (f64-vec-ref cs (fx+ coff (fx+ j 2)))) (c3 (f64-vec-ref cs (fx+ coff (fx+ j 3))))
               ((t1 !f64-vec)
                (if (fx= j 0) (soa-dist-init4! tmp xt rows lo hi c0 c1 c2 c3)
-                 (soa-dist-add4! tmp xt (fx* j rows) rows lo hi c0 c1 c2 c3))))
+                 (let* ((b0 (fx* j rows)) (b1 (fx+ b0 rows)) (b2 (fx+ b1 rows)) (b3 (fx+ b2 rows)))
+                   (soa-dist-add4! tmp xt b0 b1 b2 b3 lo hi c0 c1 c2 c3)))))
          (soa-dist-dims! t1 xt cs coff rows dim lo hi (fx+ j 4))))
       ((fx>= j dim) tmp)
       (t (soa-dist-dims! (soa-dist-add1! tmp xt (fx* j rows) lo hi (f64-vec-ref cs (fx+ coff j)))
@@ -254,6 +271,15 @@
                      ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l)))
                 (hamerly-init bl1 (i32-vec-set ids i nid) x xt cs sep shalf hint dim k (fx+ i 1) size left early))))))))
 
+  ;; Zero-TLS-spill 5-GPR leaf scan for zero-drift Hamerly pass (returns first row failing bound or size).
+  (def- hamerly-zero-scan ((bl &f64-vec) (ids i32-vec) (shalf f64-vec) (i i64) (size i64)) -> i64
+    (if (fx>= i size) size
+      (let* ((a (i32-vec-ref ids i)) (sh (f64-vec-ref shalf a)) (off (fxshl i 1))
+             (u1 (f64-vec-ref bl off)) (l1 (f64-vec-ref bl (fx+ off 1))) (m (if (f64> l1 sh) l1 sh)))
+        (if (f64< (f64+ (f64* u1 1.0001) 1e-12) m)
+          (hamerly-zero-scan bl ids shalf (fx+ i 1) size)
+          i))))
+
   ;; Unified strictly self-tail-recursive Hamerly + Lloyd loop (mode: 0=post, 1=zero-drift, 2=ro, 3=rw; O(1) stack).
   (def- hamerly-lloyd ((bl !f64-vec) (mids !i32-vec) (mode i64) (x f64-vec) (xt f64-vec) (cs f64-vec)
                        (hs HState) (dim i64) (k i64) (i i64) (size i64) (ids i32-vec)
@@ -275,13 +301,10 @@
                (hamerly-lloyd bl mids (if (f64= (update-d1 up) 0.0) 1 2)
                  x xt ncs nhs dim k 0 size ids ncxt nstarts nleft ndone early nil))))))
       ((fx= mode 1)
-       (if (fx= i size)
-         (hamerly-lloyd bl mids 0 x xt cs hs dim k 0 size ids cxt starts left done early nil)
-         (let* ((a (i32-vec-ref ids i)) (sh (f64-vec-ref (hstate-shalf hs) a)) (off (fxshl i 1))
-                (u1 (f64-vec-ref bl off)) (l1 (f64-vec-ref bl (fx+ off 1))) (m (if (f64> l1 sh) l1 sh)))
-           (if (f64< (f64+ (f64* u1 1.0001) 1e-12) m)
-             (hamerly-lloyd bl mids 1 x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early nil)
-             (hamerly-lloyd bl mids 2 x xt cs hs dim k i size ids cxt starts left done early nil)))))
+       (let ((fail (hamerly-zero-scan bl ids (hstate-shalf hs) i size)))
+         (if (fx= fail size)
+           (hamerly-lloyd bl mids 0 x xt cs hs dim k 0 size ids cxt starts left done early nil)
+           (hamerly-lloyd bl mids 2 x xt cs hs dim k fail size ids cxt starts left done early nil))))
       ((fx= i size)
        (hamerly-lloyd bl (i32-vec-make 0 0) 0 x xt cs hs dim k 0 size (if (fx= mode 3) mids ids)
          cxt starts left done early (fx= mode 3)))
