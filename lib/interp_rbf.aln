@@ -221,11 +221,16 @@
         (if (f64= v 0.0) (f64-vec-make 0 0.0)
           (equilibrate (scale-row a lo (fx+ hi 1) v) (fx+ i 1) m w)))))
 
+  ;; 6-GP-param zero-spill incremental-stride pivot scan: chooses largest finite pivot in column, breaking ties by row order.
+  (def- pivot-idx ((a &f64-vec) (idx i64) (w i64) (i i64) (m i64) (best i64) (mag f64)) -> i64
+    (if (fx= i m) (if (and (finite? mag) (f64> mag 1.4210854715202004e-14)) best -1)
+      (let* ((raw (f64-vec-ref a idx)) (v (if (f64< raw 0.0) (f64- 0.0 raw) raw)))
+        (if (f64> v mag) (pivot-idx a (fx+ idx w) w (fx+ i 1) m i v)
+          (pivot-idx a (fx+ idx w) w (fx+ i 1) m best mag)))))
+
   ;; Chooses the largest finite pivot in the active column, breaking ties by row order.
   (def- pivot ((a &f64-vec) (j i64) (w i64) (i i64) (m i64) (best i64) (mag f64)) -> i64
-    (if (fx= i m) (if (and (finite? mag) (f64> mag 1.4210854715202004e-14)) best -1)
-      (let ((v (absf (f64-vec-ref a (fx+ (fx* i w) j)))))
-        (if (f64> v mag) (pivot a j w (fx+ i 1) m i v) (pivot a j w (fx+ i 1) m best mag)))))
+    (pivot-idx a (fx+ (fx* i w) j) w i m best mag))
 
   ;; Earlier columns are never read again; swap just the active row segments.
   (def- swap-row ((a !f64-vec) (i i64) (j i64) (end i64)) -> !f64-vec
@@ -655,7 +660,7 @@
         (dd-tile! qx qy qz (f64-vec-set dd k (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))
                   xj yj zj eps (fx+ k 1) b))))
 
-  ;; 8-wide %zmm 4-sqrt Pade[3/3] thin-plate accumulation (bit-identical to tps3-p34, max abs error <= 2.4e-14 on [0, 16]).
+  ;; 8-wide %zmm tiled thin-plate accumulation via Pade[3/3] 4-sqrt (exact machine-precision match to tps3-p34).
   (def- tps-p34-tile! ((dd &f64-vec) (acc !f64-vec) (w16 f64) (k i64) (b i64)) -> !f64-vec
     (if (fx>= k b) acc
       (let* ((d (f64-vec-ref dd k))
