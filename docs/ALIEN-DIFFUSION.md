@@ -1,6 +1,6 @@
 # AlienDiffusion: Native Pure-Alien and Direct CUDA Diffusion Engine
 
-AlienDiffusion (`ext/ml/diffusion`) is a zero-Python Diffusion Transformer (DiT-XL/2 and FLUX.1 MMDiT) inference engine built as a compiled Pure-Alien CLI binary (`alien-diffusion`) linked against a direct CUDA/PTX/cuBLASLt engine library (`libalien_diffusion_cuda.so`). It executes text tokenization, latent sampling, denoising schedules, VAE decoding, and PNG encoding end to end without PyTorch, Python, or third-party inference frameworks at runtime.
+AlienDiffusion ([`ext/ml/diffusion`](../ext/ml/diffusion/)) is a zero-Python Diffusion Transformer (DiT-XL/2 and FLUX.1 MMDiT) inference engine built as a compiled Pure-Alien CLI binary (`alien-diffusion`) linked against a direct CUDA/PTX/cuBLASLt engine library (`libalien_diffusion_cuda.so`). It executes text tokenization, latent sampling, denoising schedules, VAE decoding, and PNG encoding end to end without PyTorch, Python, or third-party inference frameworks at runtime.
 
 For full architectural contracts, invariants, and proof specifications, see [ALIEN-DIFFUSION-DESIGN.md](ALIEN-DIFFUSION-DESIGN.md).
 
