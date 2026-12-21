@@ -102,6 +102,7 @@
         "src/xa_air_opt_loop_vec_u8.aln"
         "src/xa_air_opt_loop_vec_f32.aln"
         "src/xa_air_opt_loop_vec_f32_b.aln"
+        "src/xa_air_opt_cold_sink.aln"
         "src/xa_air_opt_loop_slp.aln"
         "src/xa_air_opt_vec_alias.aln"
         "src/xa_air_opt_loop_bw.aln"
