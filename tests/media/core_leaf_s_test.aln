@@ -1,0 +1,436 @@
+#!/usr/bin/env alien-run
+;;; tests/media/core_leaf_s_test.aln -- 7-target binary audit, AArch64 x18/x28 disassembly check,
+;;; C99/C11 --emit-header parity, shared-library 0 JUMP_SLOT + hidden-visibility check, and
+;;; exhaustive ASan/UBSan + Valgrind unit suite for `lib/media_core_leaf_s.aln` (Wave 3D).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from `dir` looking for `lib/media_core_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "lib/media_core_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+;; Verify ELF64 relocatable object magic, e_machine, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+(def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
+  (let ((bs (read-file obj)))
+    (cond
+      ((fx< (len bs) 64) -1)
+      ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+      ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      ((null nm) 1)
+      (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+
+;; Walk Mach-O64 load commands checking LC_BUILD_VERSION platform and minos.
+(def- find-build-ver ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)) -> bool
+  (cond
+    ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) nil)
+    (t (let ((cmd (rd-u32 bs off)) (sz (rd-u32 bs (fx+ off 4))))
+         (cond
+           ((fx< sz 8) nil)
+           ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+            (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos)))
+           (t (find-build-ver bs (fx+ off sz) (fx- left 1) want-plat want-minos)))))))
+
+;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, and 0 UND via `llvm-nm -u` (0=ok, 1=skip, -1=fail).
+(def- verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
+  (let ((bs (read-file obj)))
+    (cond
+      ((or (fx< (len bs) 32)
+           (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228)
+                     (fx= (rd-u32 bs 12) 1) (find-build-ver bs 32 (rd-u32 bs 16) want-plat want-minos))))
+       -1)
+      ((null lnm) 1)
+      (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+
+;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count.
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str))
+                        (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    skips
+    (let* ((sp (car xs))
+           (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
+           (obj (sh/path-join wd (cat "amm_core_leaf_s_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (rc (sh/exec-cmd cmd ""))
+           (vr (if (fx= (at rc 0) 0)
+                 (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm))
+                 -1)))
+      (if (fx< vr 0)
+        (progn (print-err (cat "[FAIL] core_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+        (progn
+          (print (cat "[OK] core_leaf_s_test target " tgt " (" (str (len (read-file obj))) " B)"))
+          (run-target-specs alien src wd hdr nm lnm (cdr xs) nil (fx+ skips vr)))))))
+
+;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+(def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+  (let ((i (string-find text reg pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+             (next-i (fx+ i (len reg)))
+             (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+             (is-alnum (lambda ((c i64)) -> bool
+                         (or (and (fx>= c 48) (fx<= c 57))
+                             (and (fx>= c 65) (fx<= c 90))
+                             (and (fx>= c 97) (fx<= c 122))
+                             (fx= c 95)))))
+        (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+          t
+          (has-reg-token-p text reg (fx+ i 1)))))))
+
+;; Probe an AArch64-capable disassembler on PATH.
+(def- find-a64-objdump () -> (? str) !exec
+  (if-some (lo (find-tool "llvm-objdump"))
+    lo
+    (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+      ao
+      (if-some (od (find-tool "objdump"))
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+        nil))))
+
+;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+  (if-some (aod (find-a64-objdump))
+    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "amm_core_leaf_s_aarch64-linux.o")) ""))
+           (oa (at ra 1))
+           (ok (and (fx= (at ra 0) 0)
+                    (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                    (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+      (if ok
+        (progn (print "[OK] core_leaf_s_test (AArch64 disasm: 0 x18/x28)") 0)
+        (progn (print-err "[FAIL] core_leaf_s_test: AArch64 disassembly touches x18/x28") -1)))
+    (progn (print "[SKIP] core_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))
+
+;; Determine canonical Alien host target for native C11 link checks.
+(def- host-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+          (t ""))))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Build -shared -fPIC .so for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
+(def- check-one-so ((cc str) (re str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !exec)
+  (let* ((so (sh/path-join wd (cat "libamm_leaf_p" prof ".so")))
+         (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                (cat "-DAMM_PROFILE=" prof) (cat "-I" (sh/path-join root "ext/media_mobile/core"))
+                                (sh/path-join root "ext/media_mobile/core/amm_core.c") stub obj "-lpthread" "-o" so) ""))
+         (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+    (cond
+      ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so p" prof " build:\n" (at cr 2))) -1))
+      ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW p" prof ":\n" (at rr 2))) -1))
+      ((s/contains (at rr 1) "amm_s_")
+       (progn (print-err (cat "[FAIL] shared .so p" prof " has relocation for amm_s_*:\n" (at rr 1))) -1))
+      ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms p" prof ":\n" (at sr 2))) -1))
+      ((s/contains (at sr 1) "amm_s_")
+       (progn (print-err (cat "[FAIL] shared .so p" prof " exports amm_s_* in dynsym:\n" (at sr 1))) -1))
+      (t 0))))
+
+;; Write minimal amm_native_* / amm_alien_* stubs for linking amm_core.c in isolation tests.
+(def- write-amm-stubs ((stub str)) -> i64 !fs
+  (progn
+    (write-file stub
+      (cat "#include <stdint.h>\n"
+           "int32_t amm_alien_lib_init(void){return 0;}\n"
+           "int32_t amm_alien_lib_thread_detach(void){return 0;}\n"
+           "int32_t amm_alien_lib_shutdown(void){return 0;}\n"
+           "const char *amm_alien_last_error(void){return \"\";}\n"
+           "int64_t amm_profile_level(void){return 1;}\n"
+           "int64_t amm_native_exif_orient(const void *a,int64_t b,void *c,int64_t d){(void)a;(void)b;(void)c;(void)d;return 1;}\n"
+           "int64_t amm_native_decode(const void *a,int64_t b,const void *c,void *d,void *e,void *f,int64_t g){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return -4;}\n"
+           "int64_t amm_native_encode(const void *a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,const void *h,void *i,void *j,void *k,int64_t l){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;return -6;}\n"
+           "int64_t amm_native_camera_grade(const void *a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i,int64_t j,void *k,int64_t l,void *m,int64_t n){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;return -1;}\n"
+           "int64_t amm_native_probe(const void *a,int64_t b,void *c,void *d,int64_t e){(void)a;(void)b;(void)c;(void)d;(void)e;return -2;}\n"
+           "int64_t amm_native_decode_region(const void *a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,const void *g,void *h,void *i,void *j,int64_t k){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;return -2;}\n"
+           "int64_t amm_native_extract_meta(const void *a,int64_t b,void *c,void *d,void *e,int64_t f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return -2;}\n"
+           "int64_t amm_native_decode_thumbnail(const void *a,int64_t b,int64_t c,int64_t d,const void *e,void *f,void *g,void *h,int64_t i){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;return -2;}\n"))
+    0))
+
+;; Build -shared -fPIC .so for AMM_PROFILE=0 & 1 and verify 0 JUMP_SLOT & 0 exported amm_s_*.
+(def- check-shared-visibility ((cc str) (root str) (wd str) (stub str) (obj str)) -> i64 (!io !fs !exec)
+  (if-some (re (find-tool "readelf"))
+    (let* ((r0 (check-one-so cc re root wd stub obj "0"))
+           (r1 (if (fx= r0 0) (check-one-so cc re root wd stub obj "1") -1)))
+      (if (fx= r1 0)
+        (progn (print "[OK] core_leaf_s_test (shared -fPIC .so p0+p1: 0 JUMP_SLOT & 0 exported amm_s_*)") 0)
+        -1))
+    (progn (print "[SKIP] core_leaf_s_test (shared .so visibility): readelf not found") 1)))
+
+;; Verify Sol M1 precedence: overlapping in/out with mmap(PROT_NONE) limits returns INVALID_ARG without dereferencing limits.
+(def- check-prot-none-precedence ((cc str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !fs !exec)
+  (let* ((inc (sh/path-join root "ext/media_mobile/core"))
+         (core (sh/path-join root "ext/media_mobile/core/amm_core.c"))
+         (src (sh/path-join wd (cat "amm_prot_none_p" prof ".c")))
+         (bin (sh/path-join wd (cat "amm_prot_none_p" prof)))
+         (_ (write-file src
+              (cat "#define _DEFAULT_SOURCE\n"
+                   "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+                   "#include <sys/mman.h>\n#include <unistd.h>\n#include \"amm_core.h\"\n"
+                   "#ifndef MAP_ANONYMOUS\n#define MAP_ANONYMOUS MAP_ANON\n#endif\n"
+                   "int main(void) {\n"
+                   "  long pg = sysconf(_SC_PAGESIZE); size_t sz = (pg > 0) ? (size_t)pg : 4096u;\n"
+                   "  void *bad = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+                   "  if (bad == MAP_FAILED) return 90;\n"
+                   "  const AmmLimits *bad_lim = (const AmmLimits *)bad;\n"
+                   "  AmmImage out; amm_image_init(&out); out.width = 0x12345678u;\n"
+                   "  const uint8_t *in = (const uint8_t *)&out;\n"
+                   "  if (amm_decode(in, sizeof(out), bad_lim, &out) != AMM_ERR_INVALID_ARG) return 91;\n"
+                   "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 92;\n"
+                   "#if AMM_PROFILE >= 1\n"
+                   "  if (amm_decode_region(in, sizeof(out), 0u, 0u, 4u, 4u, bad_lim, &out) != AMM_ERR_INVALID_ARG) return 93;\n"
+                   "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 94;\n"
+                   "  if (amm_decode_thumbnail(in, sizeof(out), 64u, 64u, bad_lim, &out) != AMM_ERR_INVALID_ARG) return 95;\n"
+                   "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 96;\n"
+                   "#endif\n"
+                   "  (void)munmap(bad, sz); return 0;\n"
+                   "}\n")))
+         (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                               (cat "-DAMM_PROFILE=" prof) (cat "-I" inc)
+                               core stub src obj "-lpthread" "-o" bin) ""))
+         (e (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at c 2)))))
+    (if (fx= (at e 0) 0)
+      0
+      (progn (print-err (cat "[FAIL] PROT_NONE overlap precedence (profile=" prof "):\n" (at e 1) (at e 2))) -1))))
+
+;; Unit test C source part 1: headers, helpers, overlap/zero/copy/limits/span tests.
+(def- unit-c-part1 ((emit-hdr str)) -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"amm_core.h\"\n#include \"amm_leaf_s.h\"\n#include \"" emit-hdr "\"\n\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+    "static uint32_t ru32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }\n"
+    "static uint64_t ru64(const uint8_t *p) { return (uint64_t)ru32(p) | ((uint64_t)ru32(p+4)<<32); }\n"
+    "static void wu32(uint8_t *p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }\n\n"
+    "static int test_overlap_and_limits(void) {\n"
+    "  /* Overlap: NULL, zero-len, exact, adjacent, partial, high-bit unsigned wraparound */\n"
+    "  CHK(amm_s_spans_overlap(0, 10, 100, 10) == 0 && amm_s_spans_overlap(100, 0, 100, 10) == 0, 1);\n"
+    "  CHK(amm_s_spans_overlap(100, 10, 100, 10) == 1 && amm_s_spans_overlap(100, 10, 110, 10) == 0, 2);\n"
+    "  CHK(amm_s_spans_overlap(100, 10, 109, 1) == 1 && amm_s_spans_overlap(109, 1, 100, 10) == 1, 3);\n"
+    "  CHK(amm_s_spans_overlap((int64_t)UINT64_C(0xFFFFFFFFFFFFFFF0), 8, (int64_t)UINT64_C(0xFFFFFFFFFFFFFFF8), 8) == 0, 4);\n"
+    "  CHK(amm_s_spans_overlap((int64_t)UINT64_C(0xFFFFFFFFFFFFFFF0), 9, (int64_t)UINT64_C(0xFFFFFFFFFFFFFFF8), 8) == 1, 5);\n"
+    "  CHK(amm_s_spans_overlap(100, (int64_t)UINT64_MAX, 200, 1) == 1, 6);\n"
+    "  /* zero_struct & copy_cstr */\n"
+    "  AmmImage im; memset(&im, 0xAA, sizeof(im));\n"
+    "  CHK(amm_s_zero_struct((uint8_t *)&im, sizeof(im)) == 1 && im.struct_size == sizeof(im) && im.data == NULL && im.width == 0u, 7);\n"
+    "  CHK(amm_s_zero_struct((uint8_t *)&im, 3) == 0, 8);\n"
+    "  uint8_t cb[6]; memset(cb, 0x55, sizeof(cb));\n"
+    "  CHK(amm_s_copy_cstr(cb, 6, NULL) == 0 && cb[0] == 0, 9);\n"
+    "  CHK(amm_s_copy_cstr(cb, 6, (const uint8_t *)\"abcdefghi\") == 5 && strcmp((char *)cb, \"abcde\") == 0, 10);\n"
+    "  /* lim_span (ASan-checked 4-byte allocation!) & load_pack_limits */\n"
+    "  uint32_t *short_lim = (uint32_t *)malloc(sizeof(uint32_t)); *short_lim = 4u;\n"
+    "  CHK(amm_s_lim_span(NULL) == 0 && amm_s_lim_span(short_lim) == 4, 11);\n"
+    "  uint8_t wire[56];\n"
+    "  CHK(amm_s_load_pack_limits((const uint8_t *)short_lim, 4, wire, 56) == 0, 12);\n"
+    "  free(short_lim);\n"
+    "  CHK(amm_s_load_pack_limits(NULL, 0, wire, 56) == 67108864, 13);\n"
+    "  CHK(ru64(wire+0)==16384u && ru64(wire+16)==16777216u && ru64(wire+24)==67108864u && ru32(wire+48)==1u && ru32(wire+52)==67108864u, 14);\n"
+    "  AmmLimits lim; CHK(amm_s_limits_default((uint8_t *)&lim, sizeof(lim)) == 1 && lim.struct_size == 48u && lim.auto_orient == 1u, 15);\n"
+    "  CHK(amm_s_lim_span((const uint32_t *)(const void *)&lim) == 48, 16);\n"
+    "  lim.max_input_bytes = 1234u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 1234, 17);\n"
+    "  lim.max_input_bytes = 134217728u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 67108864, 18);\n"
+    "  lim.max_pixels = (UINT64_C(1) << 60); CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 19);\n"
+    "  lim.max_pixels = (UINT64_C(1) << 60) - 1u; lim.max_bytes = UINT64_MAX; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 20);\n"
+    "  lim.max_bytes = 1024u; lim.auto_orient = 2u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 21);\n"
+    "  /* check_in_span */\n"
+    "  CHK(amm_s_check_in_span(0, 10, 100) == 1 && amm_s_check_in_span(1, 0, 100) == 1, 22);\n"
+    "  CHK(amm_s_check_in_span(1, 268435457, 67108864) == 1 && amm_s_check_in_span(1, (int64_t)UINT64_MAX, 67108864) == 1, 23);\n"
+    "  CHK(amm_s_check_in_span(1, 67108865, 67108864) == 3 && amm_s_check_in_span(1, 67108864, 67108864) == 0, 24);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 2: encode, camera NV21, and image-op validation boundary tests.
+(def- unit-c-part2 () -> str
+  (cat
+    "static int test_encode_camera_img(void) {\n"
+    "  uint8_t wire[56]; AmmLimits lim; amm_s_limits_default((uint8_t *)&lim, sizeof(lim));\n"
+    "  /* Encode validation codes 0..10 + 64-bit umulh overflow + bpp=1/3/4 caps */\n"
+    "  int64_t ea[11] = { 0x10000000, 16, 2, 2, AMM_PIX_RGBA8, AMM_FMT_PNG, 75, 0, 0x2000, 0x3000, 1 };\n"
+    "  CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 0, 30);\n"
+    "  ea[9] = 0x2004; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 1, 31); ea[9] = 0x3000;\n"
+    "  ea[8] = 0; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 2, 32); ea[8] = 0x2000;\n"
+    "  ea[10] = 0; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 3, 33); ea[10] = 1;\n"
+    "  lim.max_frames = 0u; CHK(amm_s_validate_encode_args(ea, (const uint8_t *)&lim, 48, wire, 56) == 4, 34); lim.max_frames = 64u;\n"
+    "  ea[5] = 5; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 5, 35); ea[5] = AMM_FMT_PNG;\n"
+    "  ea[4] = 9; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 6, 36); ea[4] = AMM_PIX_RGBA8;\n"
+    "  ea[5] = AMM_FMT_JPEG; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 7, 37);\n"
+    "  ea[5] = AMM_FMT_WEBP_VP8; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 7, 38);\n"
+    "  ea[5] = AMM_FMT_PNG; ea[6] = 101; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 8, 39); ea[6] = 75;\n"
+    "  ea[2] = (int64_t)1 << 40; ea[3] = (int64_t)1 << 40; CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 9, 40);\n"
+    "  ea[2] = 10000; ea[3] = 10000; ea[4] = AMM_PIX_RGB8; ea[1] = 300000000;\n"
+    "  CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 9, 41);\n"
+    "  ea[2] = 20000; ea[3] = 1; ea[4] = AMM_PIX_GRAY8; ea[1] = 20000;\n"
+    "  CHK(amm_s_validate_encode_args(ea, NULL, 0, wire, 56) == 10, 42);\n"
+    "  /* Camera NV21 validation: odd dims, exact need_nv21, >256MiB out_cap, all 5 err codes */\n"
+    "  int64_t ca[12] = { 0x10000, 3*5 + 1*6 + 4, 3, 5, 3, 6, 8, 8, 5, 2147483647, 0x20000, 314572800 };\n"
+    "  /* src_w=3->uv_row=4, src_h=5->uv_h=3: need = 5*3 + 2*6 + 4 = 31 */\n"
+    "  ca[1] = 31; CHK(amm_s_validate_camera_nv21(ca) == 256, 43);\n"
+    "  ca[8] = 6; CHK(amm_s_validate_camera_nv21(ca) == -1, 44); ca[8] = 5;\n"
+    "  ca[5] = 3; CHK(amm_s_validate_camera_nv21(ca) == -2, 45); ca[5] = 6;\n"
+    "  ca[1] = 32; CHK(amm_s_validate_camera_nv21(ca) == -3, 46); ca[1] = 31;\n"
+    "  ca[11] = 255; CHK(amm_s_validate_camera_nv21(ca) == -4, 47); ca[11] = 256;\n"
+    "  ca[10] = 0x10010; CHK(amm_s_validate_camera_nv21(ca) == -5, 48);\n"
+    "  /* validate_image_op + thumb_dims */\n"
+    "  int64_t ia[7] = { 0x1000, 64, 0, 0x2000, 0, 0, 4 };\n"
+    "  CHK(amm_s_validate_image_op(ia, NULL, 0, wire, 56) == 3, 49);\n"
+    "  ia[4] = 2; ia[5] = 2; CHK(amm_s_validate_image_op(ia, NULL, 0, wire, 56) == 0, 50);\n"
+    "  ia[3] = 0x1020; CHK(amm_s_validate_image_op(ia, NULL, 0, wire, 56) == 1, 51);\n"
+    "  CHK(amm_s_check_thumb_dims(1, 65535) == 1 && amm_s_check_thumb_dims(0, 8) == 0 && amm_s_check_thumb_dims(8, 65536) == 0, 52);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 3: contracts, unpacking, host alloc guards, rc/submit state machine, main.
+(def- unit-c-part3 () -> str
+  (cat
+    "static int test_unpack_and_contracts(void) {\n"
+    "  /* Output struct validators */\n"
+    "  AmmImage im; amm_s_zero_struct((uint8_t *)&im, sizeof(im));\n"
+    "  CHK(amm_s_image_out_valid((const uint8_t *)&im, sizeof(im)) == 1, 60);\n"
+    "  uint8_t dummy = 1; im.data = &dummy; CHK(amm_s_image_out_valid((const uint8_t *)&im, sizeof(im)) == 0, 61); im.data = NULL;\n"
+    "  AmmProbe pr; amm_s_zero_struct((uint8_t *)&pr, sizeof(pr));\n"
+    "  CHK(amm_s_probe_out_valid((const uint8_t *)&pr, sizeof(pr)) == 1, 62);\n"
+    "  AmmMeta mt; amm_s_zero_struct((uint8_t *)&mt, sizeof(mt));\n"
+    "  CHK(amm_s_meta_out_valid((const uint8_t *)&mt, sizeof(mt)) == 1, 63);\n"
+    "  mt.xmp_data = &dummy; CHK(amm_s_meta_out_valid((const uint8_t *)&mt, sizeof(mt)) == 0, 64); mt.xmp_data = NULL;\n"
+    "  /* Unpack image meta (has_orient=1 vs 0) & probe */\n"
+    "  uint8_t mw[24] = {0}; wu32(mw+0, 640u); wu32(mw+4, 480u); wu32(mw+8, 4u); wu32(mw+12, 3u); wu32(mw+16, (1u<<8)|6u); wu32(mw+20, 1228800u);\n"
+    "  CHK(amm_s_unpack_image_meta(mw, 24, (uint8_t *)&im, sizeof(im), 1) == 1, 65);\n"
+    "  CHK(im.width==640u && im.height==480u && im.channels==4u && im.pixel_format==3u && im.orientation==6u && im.orientation_applied==1u, 66);\n"
+    "  CHK(amm_s_unpack_image_meta(mw, 24, (uint8_t *)&im, sizeof(im), 0) == 1 && im.orientation==1u && im.orientation_applied==0u, 67);\n"
+    "  uint8_t pw[32] = {0}; wu32(pw+0, 4u); wu32(pw+4, 1920u); wu32(pw+8, 1080u); wu32(pw+12, 3u); wu32(pw+16, 8u); wu32(pw+20, 0u); wu32(pw+24, 1u); wu32(pw+28, 6u);\n"
+    "  CHK(amm_s_unpack_probe(pw, 32, (uint8_t *)&pr, sizeof(pr)) == 1 && pr.format==4u && pr.width==1920u && pr.height==1080u && pr.progressive==1u && pr.orientation==6u, 68);\n"
+    "  /* Alloc/meta contracts & unpack_meta */\n"
+    "  struct { uint8_t *buf; size_t len; } ac = { NULL, 0u };\n"
+    "  CHK(amm_s_host_alloc_ok((const uint8_t *)&ac, 16, 0) == 1 && amm_s_host_alloc_ok((const uint8_t *)&ac, 16, -1) == 0, 69);\n"
+    "  ac.buf = &dummy; ac.len = 1228800u;\n"
+    "  CHK(amm_s_host_alloc_ok((const uint8_t *)&ac, 16, 16) == 0 && amm_s_out_contract_ok((const uint8_t *)&ac, 16, mw, 24) == 1, 70);\n"
+    "  struct { uint8_t *buf[3]; size_t len[3]; } mc = { { &dummy, NULL, &dummy }, { 16u, 0u, 12u } };\n"
+    "  uint8_t mlw[16] = {0}; wu32(mlw+0, 16u); wu32(mlw+4, 0u); wu32(mlw+8, 12u);\n"
+    "  CHK(amm_s_host_alloc_meta_ok((const uint8_t *)&mc, 48, 1, 26) == 1 && amm_s_host_alloc_meta_ok((const uint8_t *)&mc, 48, 0, 16) == 0, 71);\n"
+    "  CHK(amm_s_unpack_meta((const uint8_t *)&mc, 48, mlw, 16, (uint8_t *)&mt, sizeof(mt)) == 1, 72);\n"
+    "  CHK(mt.icc_data==&dummy && mt.icc_len==16u && mt.exif_data==NULL && mt.exif_len==0u && mt.xmp_data==&dummy && mt.xmp_len==12u, 73);\n"
+    "  wu32(mlw+8, 13u); CHK(amm_s_check_meta_contract((const uint8_t *)&mc, 48, mlw, 16) == 0, 74);\n"
+    "  /* classify_raw_rc & submit_action */\n"
+    "  CHK(amm_s_classify_raw_rc(1, 1) == 0 && amm_s_classify_raw_rc(1, 0) == -1 && amm_s_classify_raw_rc(-4, 0) == 4 && amm_s_classify_raw_rc(-10, 0) == -1, 75);\n"
+    "  CHK(amm_s_submit_action(2, 1, 0) == -8 && amm_s_submit_action(3, 0, 0) == -9 && amm_s_submit_action(0, 0, 0) == 2 && amm_s_submit_action(2, 0, 1) == 1 && amm_s_submit_action(2, 0, 0) == 0, 76);\n"
+    "  return 0;\n}\n\n"
+    "int main(void) {\n"
+    "  int r = test_overlap_and_limits(); if (r) return r;\n"
+    "  r = test_encode_camera_img(); if (r) return r;\n"
+    "  r = test_unpack_and_contracts(); if (r) return r;\n"
+    "  printf(\"[OK] core_leaf_s_test (unit + boundary + overflow + overlap + header parity)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; Run C99/C11 header checks, shared .so 0 JUMP_SLOT check, and O2 + ASan/UBSan + Valgrind unit runs.
+(def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)))
+    (if (equal htgt "")
+      (progn (print "[SKIP] core_leaf_s_test (host C11 checks): unsupported host target") 1)
+      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+        (let* ((inc (sh/path-join root "ext/media_mobile/core"))
+               (obj (sh/path-join wd (cat "amm_core_leaf_s_" htgt ".o")))
+               (stub (sh/path-join wd "amm_so_stubs.c"))
+               (_ (write-amm-stubs stub))
+               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
+               (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd stub obj) -1))
+               (r-pn0 (if (fx>= r-so 0) (check-prot-none-precedence cc root wd stub obj "0") -1))
+               (r-pn1 (if (fx= r-pn0 0) (check-prot-none-precedence cc root wd stub obj "1") -1))
+               (_ (if (fx= r-pn1 0) (print "[OK] core_leaf_s_test (PROT_NONE limits + overlap precedence p0+p1)") nil))
+               (src (sh/path-join wd "amm_leaf_unit.c"))
+               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-part3))))
+               (b-o2 (sh/path-join wd "amm_leaf_unit_o2"))
+               (c-o2 (if (fx= r-pn1 0)
+                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                          (cat "-I" inc) src obj "-o" b-o2) "")
+                       (list 1 "" "")))
+               (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
+               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (r-san (if (fx= (at e-o2 0) 0)
+                        (if (probe-san cc wd san-fl)
+                          (let* ((b-s (sh/path-join wd "amm_leaf_unit_asan"))
+                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" inc))
+                                                          (append san-fl (list src obj "-o" b-s))) "")))
+                            (if (fx= (at cs 0) 0)
+                              (let ((es (sh/exec-cmd (list b-s) "")))
+                                (if (fx= (at es 0) 0)
+                                  (progn (print "[OK] core_leaf_s_test (ASan + UBSan)") 0)
+                                  (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                              (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
+                          (progn (print "[SKIP] core_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))
+                        -1))
+               (r-vg (if (fx>= r-san 0)
+                       (if-some (vg (find-tool "valgrind"))
+                         (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                           (if (fx= (at ev 0) 0)
+                             (progn (print "[OK] core_leaf_s_test (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                             (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                         (progn (print "[SKIP] core_leaf_s_test (Valgrind): valgrind not found") 1))
+                       -1)))
+          (cond
+            ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+            ((or (fx< r-so 0) (fx< r-pn1 0)) -1)
+            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
+            ((or (fx< r-san 0) (fx< r-vg 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san r-vg))))))
+        (progn (print "[SKIP] core_leaf_s_test (host C11 checks): no C compiler found") 1)))))
+
+;; Entry point: verify 7 targets, AArch64 disasm hygiene, C99/C11 header parity, 0 JUMP_SLOT, ASan/UBSan, Valgrind.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root-up (sh/cwd)))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/media_core_leaf_s.aln"))
+         (nm (find-tool "nm"))
+         (lnm (find-tool "llvm-nm"))
+         (specs (list (vec "x86-64-linux" nil 62 0)
+                      (vec "aarch64-linux" nil 183 0)
+                      (vec "aarch64-linux-android" (list "--android-api" "35") 183 0)
+                      (vec "x86-64-linux-android" (list "--android-api" "35") 62 0)
+                      (vec "aarch64-apple-ios" (list "--minos" "16.0") 2 1048576)
+                      (vec "aarch64-apple-ios-sim" (list "--minos" "16.0") 7 1048576)
+                      (vec "aarch64-apple-darwin" (list "--minos" "13.0") 1 851968))))
+    (if (null nm) (print "[SKIP] core_leaf_s_test (ELF 0 UND): nm not found"))
+    (if (null lnm) (print "[SKIP] core_leaf_s_test (Mach-O 0 UND): llvm-nm not found"))
+    (sh/with-temp-dir "amm-leaf-s"
+      (lambda ((tmp str)) -> i64
+        (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+               (hdr (sh/path-join wd "amm_core_leaf_s_emit.h"))
+               (s1 (run-target-specs alien src wd hdr nm lnm specs t 0))
+               (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
+               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+          (cond
+            ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) 1)
+            ((fx= (fx+ s1 (fx+ s2 s3)) 0)
+             (progn (print "[PASS] core_leaf_s_test (7 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
+                    (print "MEDIA_CORE_LEAF_S_OK") 0))
+            (t (progn (print "[PASS-WITH-SKIPS] core_leaf_s_test (7 targets verified; see [SKIP] lines above)")
+                      (print "MEDIA_CORE_LEAF_S_OK") 0))))))))

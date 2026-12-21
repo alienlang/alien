@@ -1388,8 +1388,8 @@
     fails
     (sdk-c-run-modes bin (cdr ms) (+ fails (sdk-c-run-mode bin (car ms))))))
 
-;; Builds one profile (0=decode, 1=full) of amm_core.c + sdk_c_test.c and runs the given modes; returns failure count.
-(def- sdk-c-check-profile ((alien str) (gcc str) (wdir str) (prof str) (src str) (tag str)
+;; Builds one profile (0=decode, 1=full) of amm_core.c + sdk_c_test.c + amm_core_leaf_s.o and runs the given modes.
+(def- sdk-c-check-profile ((alien str) (gcc str) (wdir str) (leaf-obj str) (prof str) (src str) (tag str)
                            (extra (list str)) (modes (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((obj (sh/path-join wdir (cat "amm_" tag ".o")))
          (bin (sh/path-join wdir (cat "sdk_c_" tag)))
@@ -1400,28 +1400,58 @@
       (let* ((cc-args (append (list (timeout-path) "120" gcc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
                                     "-Werror" "-Wpedantic" (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
                               (append extra (list "ext/media_mobile/core/amm_core.c" "tests/media/sdk_c_test.c"
-                                                  obj "-lpthread" "-lm" "-o" bin))))
+                                                  obj leaf-obj "-lpthread" "-lm" "-o" bin))))
              (c (sh/exec-cmd cc-args "")))
         (if (not (= (at c 0) 0))
           (progn (print (cat "[FAIL] sdk_c_test " tag " C compile failed")) (show (at c 1) (at c 2)) 1)
           (sdk-c-run-modes bin modes 0))))))
 
+;; Resolves canonical Alien host target for Typed Alien-S linking, or "" on unsupported host OS/arch.
+(def- sdk-host-target () -> str !exec
+  (let* ((os (at (sh/exec-cmd (list "uname" "-s") "") 1))
+         (arch (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+    (cond ((and (fx>= (string-find os "Darwin" 0) 0) (fx>= (string-find arch "arm64" 0) 0)) "aarch64-apple-darwin")
+          ((and (fx>= (string-find os "Linux" 0) 0) (or (fx>= (string-find arch "x86_64" 0) 0) (fx>= (string-find arch "amd64" 0) 0))) "x86-64-linux")
+          ((and (fx>= (string-find os "Linux" 0) 0) (or (fx>= (string-find arch "aarch64" 0) 0) (fx>= (string-find arch "arm64" 0) 0))) "aarch64-linux")
+          (t ""))))
+
 ;; Verifies native C11 ext/media_mobile SDK (prod + AMM_TESTING profiles 0/1 and -fshort-enums). Returns (failures skips).
 (def- sdk-c-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
-  (let ((gcc (sh/which "gcc")))
-    (if (null gcc)
-      (progn (print "[SKIP] sdk_c_test: gcc not found") (list 0 1))
-      (let* ((wdir (sh/path-join tmp "sdk_c"))
-             (_ (sh/mkdir-p wdir))
-             (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
-             (f0 (sdk-c-check-profile alien gcc wdir "0" "lib/media_ffi_decode_native.aln" "p0" (list "-DAMM_TESTING") all-m))
-             (f1 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1" (list "-DAMM_TESTING") all-m))
-             (f2 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1_se" (list "-DAMM_TESTING" "-fshort-enums") all-m))
-             (f3 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1_prod" nil (list "")))
-             (tot (+ f0 (+ f1 (+ f2 f3)))))
-        (if (= tot 0)
-          (progn (print "[PASS] sdk_c_test: AMM_PROFILE=0/1, -fshort-enums (all 7 AMM_TESTING modes), and prod build") (list 0 0))
-          (list tot 0))))))
+  (let ((gcc (sh/which "gcc"))
+        (htgt (sdk-host-target)))
+    (cond
+      ((null gcc)
+       (progn (print "[SKIP] sdk_c_test: gcc not found") (list 0 1)))
+      ((equal htgt "")
+       (progn (print "[SKIP] sdk_c_test: unsupported host target for amm_core_leaf_s.o") (list 0 1)))
+      (t
+       (let* ((wdir (sh/path-join tmp "sdk_c"))
+              (_ (sh/mkdir-p wdir))
+              (leaf-obj (sh/path-join wdir "amm_core_leaf_s.o"))
+              (lb (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--target" htgt
+                                     "-O2" "--verify-ir" "--file" "lib/media_core_leaf_s.aln"
+                                     "--out-obj" leaf-obj) "")))
+         (if (not (= (at lb 0) 0))
+           (progn (print "[FAIL] sdk_c_test: amm_core_leaf_s.o build failed") (show (at lb 1) (at lb 2)) (list 1 0))
+           (let* ((all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6" "s7"))
+                  (f0 (sdk-c-check-profile alien gcc wdir leaf-obj "0" "lib/media_ffi_decode_native.aln" "p0" (list "-DAMM_TESTING") all-m))
+                  (f1 (sdk-c-check-profile alien gcc wdir leaf-obj "1" "lib/media_ffi_full_native.aln" "p1" (list "-DAMM_TESTING") all-m))
+                  (f2 (sdk-c-check-profile alien gcc wdir leaf-obj "1" "lib/media_ffi_full_native.aln" "p1_se" (list "-DAMM_TESTING" "-fshort-enums") all-m))
+                  (f3 (sdk-c-check-profile alien gcc wdir leaf-obj "1" "lib/media_ffi_full_native.aln" "p1_prod" nil (list "")))
+                  (tot (+ f0 (+ f1 (+ f2 f3)))))
+             (if (= tot 0)
+               (progn (print "[PASS] sdk_c_test: AMM_PROFILE=0/1, -fshort-enums (all 7 AMM_TESTING modes), and prod build") (list 0 0))
+               (list tot 0)))))))))
+
+;; Verifies Typed Alien-S media core leaves (7 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind).
+(def- core-leaf-s-check () -> (list i64) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list (timeout-path) "180" (alien-run) "--lib-dir" "lib"
+                               "tests/media/core_leaf_s_test.aln") ""))
+         (rec (terminal-record (at r 1))))
+    (show (at r 1) (at r 2))
+    (if (and (= (at r 0) 0) (equal rec "MEDIA_CORE_LEAF_S_OK"))
+      (list 0 (+ (count-skips (at r 1) 0 0) (count-skips (at r 2) 0 0)))
+      (progn (print "[FAIL] tests/media/core_leaf_s_test.aln") (list 1 0)))))
 
 ;; Verifies docs/assets/alien-media-showcase.gif freshness and GIF89a structure via render_showcase_gif.aln --check.
 (def- showcase-gif-check () -> (list i64) (!io !fs-ro !exec)
@@ -1443,6 +1473,7 @@
          (r5s (r5-env-and-sandbox-check alien tmp))
          (r5e (r5-pool-cap-matrix-check alien tmp))
          (sdkc (sdk-c-check alien tmp))
+         (cls (core-leaf-s-check))
          (rsl (routing-scale alien tmp full))
          (_ (print "=== wasm32 build and runtime parity check ==="))
          (wpl (run-wasm-parity alien tmp req-wasm-rt))
@@ -1454,10 +1485,10 @@
          (w4p (w4-prod-check alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 r4e) (+ (nth 0 r5s) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 sgc) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))))))))
+         (c1 (+ (nth 0 r4e) (+ (nth 0 r5s) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 cls) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 sgc) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
          (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
-         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5s) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))))))
+         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5s) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 cls) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct))))))))))))))))))
     (cond
       ((> fails 0) (progn (print (cat "[FAIL] mobile media suite: " (str fails) " failure(s)")) 1))
       ((> skips 0)
