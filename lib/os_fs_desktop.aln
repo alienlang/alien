@@ -434,18 +434,22 @@
                                          "awaiting_restore" "none" nil 0 0 "" nil 0 lb)))
          (mk-ok dfs1 (FS-OUTCOME-OK) nil (pi (pi (map) "total_bytes" total-bytes) "prev_boot_id" prev-boot-id))))))
 
+  ;; Clear active chunked-load staging and return a clean error envelope.
+  (def- err-clear-load ((dfs DesktopFsState) (code str) (detail str)) -> DesktopFsOut
+    (err-clean (dfs-clear-load dfs) code detail))
+
   ;; Append one sequential decoded chunk during an active chunked image load (clears staging on any error).
   (def os-fs-desktop-load-chunk ((dfs DesktopFsState) (offset i64) (hex-bytes str)) -> DesktopFsOut
     (let* ((lb (desktopfsstate-load dfs)) (exp-len (desktoploadbuf-expected-len lb))
            (recvd (desktoploadbuf-received lb)) (hlen (len hex-bytes)))
       (cond
-        ((fx<= exp-len 0) (err-clean (dfs-clear-load dfs) "ERR_STATE" "no active load_begin"))
-        ((not (fx= offset recvd)) (err-clean (dfs-clear-load dfs) "ERR_ARG" "offset mismatch"))
-        ((or (fx< hlen 2) (fx> hlen 262144) (not (fx= (fxand hlen 1) 0))) (err-clean (dfs-clear-load dfs) "ERR_ARG" "bad hex_bytes"))
-        ((fx> (fx+ recvd (fxshr hlen 1)) exp-len) (err-clean (dfs-clear-load dfs) "ERR_SIZE" "exceeds total_bytes"))
+        ((fx<= exp-len 0) (err-clear-load dfs "ERR_STATE" "no active load_begin"))
+        ((not (fx= offset recvd)) (err-clear-load dfs "ERR_ARG" "offset mismatch"))
+        ((or (fx< hlen 2) (fx> hlen 262144) (not (fx= (fxand hlen 1) 0))) (err-clear-load dfs "ERR_ARG" "bad hex_bytes"))
+        ((fx> (fx+ recvd (fxshr hlen 1)) exp-len) (err-clear-load dfs "ERR_SIZE" "exceeds total_bytes"))
         (t
          (let ((rb (os-fs-desktop-hex-to-bytes hex-bytes)))
-           (if (res/err-p rb) (err-clean (dfs-clear-load dfs) "ERR_ARG" (res/err-err rb))
+           (if (res/err-p rb) (err-clear-load dfs "ERR_ARG" (res/err-err rb))
              (let* ((raw (res/ok-val rb)) (recvd1 (fx+ recvd (len raw)))
                     (lb1 (make-desktoploadbuf (cons raw (desktoploadbuf-chunks lb)) recvd1 exp-len
                                               (desktoploadbuf-expected-sha256 lb) (desktoploadbuf-prev-boot-id lb)
@@ -477,14 +481,11 @@
                                                   (desktoploadbuf-expected-uuid lb) (desktoploadbuf-force-ro-quar lb)
                                                   (desktoploadbuf-degraded-ro lb))))
                (if (res/err-p rm) (err-clean cleared (res/err-err rm) (res/err-err rm))
-                 (let* ((d1 (res/ok-val rm)) (st1 (desktopfsstate-store d1)) (ph1 (desktopfsstate-mount-phase d1)))
+                 (let* ((d1 (res/ok-val rm)))
                    (mk-ok d1 (FS-OUTCOME-OK) (desktopfsstate-dirty d1)
-                          (pi (pb (ps (pb (pi (ps (pi (ps (map) "mount_phase" ph1) "fs_boot_id" (if (null st1) 0 (fsstore-boot-id st1)))
-                                              "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid d1)))
-                                          "replay_row" (desktopfsstate-replay-row d1))
-                                      "quarantined" (or (equal ph1 "quarantined_ro") (equal ph1 "quarantined_in_session")))
-                                  "quarantine_origin" (desktopfsstate-quarantine-origin d1))
-                              "dirty" (desktopfsstate-dirty d1)) "dirty_seq" (desktopfsstate-dirty-seq d1))))))))))))
+                          (pi (ps (ps (dfs-common-meta d1 (map)) "mount_phase" (desktopfsstate-mount-phase d1))
+                                  "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid d1)))
+                              "replay_row" (desktopfsstate-replay-row d1))))))))))))
 
   ;; Return raw SimMedia image bytes of the live mounted FsStore (empty string when unmounted or replay-only).
   (def os-fs-desktop-image-bytes ((dfs DesktopFsState)) -> str
@@ -508,14 +509,14 @@
         (t
          (let* ((raw (simmedia-bytes (fsstore-media st))) (sb (fsstore-sb st)))
            (mk-ok dfs (FS-OUTCOME-OK) nil
-                  (ps (pb (pi (pi (pi (ps (pi (ps (pi (pb (ps (ps (map) "purpose" purpose) "mount_phase" ph)
-                                                          "dirty" (desktopfsstate-dirty dfs)) "dirty_seq" (desktopfsstate-dirty-seq dfs))
-                                                  "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
-                                              "image_len" (len raw)) "image_sha256" (os-fs-desktop-bytes-to-hex (sha256 raw)))
-                                      "fs_boot_id" (fsstore-boot-id st)) "sb_seq" (superblock-sb-seq sb))
-                                  "durable_seq" (superblock-durable-seq sb))
-                              "quarantined" (or (equal ph "quarantined_ro") (equal ph "quarantined_in_session")))
-                          "quarantine_origin" qorig)))))))
+                  (pi (pi (ps (pi (ps (ps (ps (dfs-common-meta dfs (map)) "purpose" purpose) "mount_phase" ph)
+                                      "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
+                                  "image_len" (len raw)) "image_sha256" (os-fs-desktop-bytes-to-hex (sha256 raw)))
+                          "sb_seq" (superblock-sb-seq sb)) "durable_seq" (superblock-durable-seq sb))))))))
+
+  ;; Build mark_persisted outcome map (shared across 3 return paths).
+  (def- mk-persist-out ((dfs DesktopFsState) (cleared bool) (ph str)) -> DesktopFsOut
+    (mk-ok dfs (FS-OUTCOME-OK) nil (ps (pb (map) "cleared" cleared) "mount_phase" ph)))
 
   ;; Acknowledge durable host persistence; enforces drainable phase, clears dirty, and promotes mounted_pending_persist -> writable.
   (def os-fs-desktop-mark-persisted ((dfs DesktopFsState) (uuid-hex str) (bid i64) (dseq i64) (sha-hex str)) -> DesktopFsOut
@@ -523,14 +524,13 @@
       (cond
         ((or (null st) (not (or (equal ph "mounted_pending_persist") (equal ph "writable") (equal ph "quarantined_in_session"))))
          (err-clean dfs "ERR_STATE" "phase not drainable"))
-        ((not (desktopfsstate-dirty dfs))
-         (mk-ok dfs (FS-OUTCOME-OK) nil (ps (pb (map) "cleared" nil) "mount_phase" ph)))
+        ((not (desktopfsstate-dirty dfs)) (mk-persist-out dfs nil ph))
         (t
          (let* ((live-uuid (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
                 (live-bid (fsstore-boot-id st)) (live-dseq (desktopfsstate-dirty-seq dfs))
                 (live-sha (os-fs-desktop-bytes-to-hex (sha256 (simmedia-bytes (fsstore-media st)))))
                 (matched (and (equal uuid-hex live-uuid) (fx= bid live-bid) (fx= dseq live-dseq) (equal sha-hex live-sha))))
-           (if (not matched) (mk-ok dfs (FS-OUTCOME-OK) nil (ps (pb (map) "cleared" nil) "mount_phase" ph))
+           (if (not matched) (mk-persist-out dfs nil ph)
              (let* ((is-q (equal ph "quarantined_in_session"))
                     (ph1 (cond ((equal ph "mounted_pending_persist") "writable") (is-q "quarantined_ro") (t ph)))
                     (ws1 (if is-q (map) (desktopfsstate-work-slots dfs)))
@@ -538,7 +538,7 @@
                     (lb1 (if is-q (empty-load-buf) (desktopfsstate-load dfs)))
                     (dfs1 (dfs-upd dfs st nil ws1 as1 ph1 (desktopfsstate-quarantine-origin dfs) nil live-dseq
                                    (desktopfsstate-fence-seq dfs) sha-hex lb1)))
-               (mk-ok dfs1 (FS-OUTCOME-OK) nil (ps (pb (map) "cleared" t) "mount_phase" ph1)))))))))
+               (mk-persist-out dfs1 t ph1))))))))
 
   ;; Acknowledge durable marker-only quarantine persistence when media_changed was false (emergency_quarantine_unpersisted).
   (def os-fs-desktop-mark-quarantined-persisted ((dfs DesktopFsState) (uuid-hex str)) -> DesktopFsOut
@@ -566,40 +566,42 @@
                (desktopfsstate-dirty dfs) (desktopfsstate-dirty-seq dfs) (desktopfsstate-fence-seq dfs)
                (desktopfsstate-last-persist-sha256 dfs) (empty-load-buf))))
 
-  ;; Return minimal health diagnostic map (safe in any mount_phase; fs_boot_id=0 sentinel on replay-only quarantine).
-  (def os-fs-desktop-status ((dfs DesktopFsState) (fs-mode str)) -> (map str DesktopVal)
+  ;; Populate common mount/quarantine/dirty/boot metadata keys shared across load-mount, export-meta, status, telemetry.
+  (def- dfs-common-meta ((dfs DesktopFsState) (m (map str DesktopVal))) -> (map str DesktopVal)
     (let* ((st (desktopfsstate-store dfs)) (ph (desktopfsstate-mount-phase dfs))
            (quar (or (equal ph "quarantined_ro") (equal ph "quarantined_in_session"))))
-      (pb (ps (pb (pi (pb (pi (pi (pi (pi (pb (ps (ps (pb (map) "ok" t) "fs_mode" fs-mode) "mount_phase" ph)
-                                              "dirty" (desktopfsstate-dirty dfs)) "dirty_seq" (desktopfsstate-dirty-seq dfs))
-                                      "fence_seq" (desktopfsstate-fence-seq dfs))
-                                  "fs_boot_id" (if (null st) 0 (fsstore-boot-id st)))
-                              "usable_bytes" (desktopfsstate-usable-bytes dfs))
-                          "cold_reloaded" (desktopfsstate-cold-reloaded dfs)) "replay_row" (desktopfsstate-replay-row dfs))
-                  "quarantined" quar) "quarantine_origin" (desktopfsstate-quarantine-origin dfs))
+      (pi (pb (ps (pb (pi m "fs_boot_id" (if (null st) 0 (fsstore-boot-id st)))
+                      "quarantined" quar) "quarantine_origin" (desktopfsstate-quarantine-origin dfs))
+              "dirty" (desktopfsstate-dirty dfs)) "dirty_seq" (desktopfsstate-dirty-seq dfs))))
+
+  ;; Return minimal health diagnostic map (safe in any mount_phase; fs_boot_id=0 sentinel on replay-only quarantine).
+  (def os-fs-desktop-status ((dfs DesktopFsState) (fs-mode str)) -> (map str DesktopVal)
+    (let ((st (desktopfsstate-store dfs)))
+      (pb (pi (pb (pi (pi (ps (ps (pb (dfs-common-meta dfs (map)) "ok" t) "fs_mode" fs-mode)
+                                  "mount_phase" (desktopfsstate-mount-phase dfs))
+                              "fence_seq" (desktopfsstate-fence-seq dfs))
+                          "usable_bytes" (desktopfsstate-usable-bytes dfs))
+                      "cold_reloaded" (desktopfsstate-cold-reloaded dfs))
+                  "replay_row" (desktopfsstate-replay-row dfs))
           "repair_pending" (if (null st) nil (fsstore-repair-pending st)))))
 
   ;; Return numeric-only durable watermark and per-mount session wear telemetry (zero names/payloads).
   (def os-fs-desktop-telemetry ((dfs DesktopFsState)) -> (map str DesktopVal)
     (let* ((st (desktopfsstate-store dfs))
            (sb (if (not (null st)) (fsstore-sb st) (desktopfsstate-quarantine-sb dfs)))
-           (ph (desktopfsstate-mount-phase dfs))
-           (quar (or (equal ph "quarantined_ro") (equal ph "quarantined_in_session")))
            (sm (if (null st) nil (fsstore-media st)))
-           (m0 (pi (pi (pi (pi (pi (pi (pi (pb (map) "ok" t) "fs_boot_id" (if (null st) 0 (fsstore-boot-id st)))
+           (m0 (pi (pi (pi (pi (pi (pi (pb (dfs-common-meta dfs (map)) "ok" t)
                                        "sb_seq" (if (null sb) 0 (superblock-sb-seq sb)))
                                    "durable_seq" (if (null sb) 0 (superblock-durable-seq sb)))
                                "ckpt_seq" (if (null sb) 0 (superblock-ckpt-seq sb)))
                            "ring_head" (if (null sb) 0 (superblock-ring-head sb)))
                        "ring_tail" (if (null sb) 0 (superblock-ring-tail sb)))
                    "ring_cap" (if (null sb) 0 (superblock-ring-cap sb))))
-           (m1 (pi (pb (pb (ps (pb (pi (pb (pi (ps m0 "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
-                                               "image_bytes" (desktopfsstate-usable-bytes dfs))
-                                           "cold_reloaded" (desktopfsstate-cold-reloaded dfs))
-                                       "replay_row" (desktopfsstate-replay-row dfs))
-                                   "quarantined" quar) "quarantine_origin" (desktopfsstate-quarantine-origin dfs))
-                           "repair_pending" (if (null st) nil (fsstore-repair-pending st)))
-                       "dirty" (desktopfsstate-dirty dfs)) "dirty_seq" (desktopfsstate-dirty-seq dfs))))
+           (m1 (pb (pi (pb (pi (ps m0 "store_uuid_hex" (os-fs-desktop-bytes-to-hex (desktopfsstate-store-uuid dfs)))
+                               "image_bytes" (desktopfsstate-usable-bytes dfs))
+                           "cold_reloaded" (desktopfsstate-cold-reloaded dfs))
+                       "replay_row" (desktopfsstate-replay-row dfs))
+                   "repair_pending" (if (null st) nil (fsstore-repair-pending st)))))
       (pi (pi (pi m1 "session_erase_count" (if (null sm) 0 (simmedia-erase-count sm)))
               "session_prog_bytes" (if (null sm) 0 (simmedia-prog-bytes sm)))
           "session_op_count" (if (null sm) 0 (simmedia-op-count sm)))))
