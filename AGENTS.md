@@ -14,6 +14,7 @@ Before starting work, read the playbook(s) matching your task in [`docs/agents/`
 - **Mobile, Embedded, Wasm32 (`-Os`, 1-Page MCU), AlienTouch & Interactive Demos:** [`docs/agents/mobile-embedded.md`](docs/agents/mobile-embedded.md)
 - **AlienOS Kernel, Bare-Metal Typed Alien-S, AlienFS, AlienNet, AlienBrowser & ACR:** [`docs/agents/os-systems.md`](docs/agents/os-systems.md)
 - **Documentation Routing, `README.md`, Changelogs & Visual Assets:** [`docs/agents/docs.md`](docs/agents/docs.md) and [`docs/WRITING-STYLE-GUIDE.md`](docs/WRITING-STYLE-GUIDE.md)
+- **Operations, Recurring Maintenance Automations & Build-Host Resiliency:** [`docs/agents/ops.md`](docs/agents/ops.md)
 
 ## Open-Source Scope & Public Hygiene
 
