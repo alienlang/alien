@@ -1,0 +1,242 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/db_mobile/check-db-mobile-extraction.aln -- Zero-Lean extraction freshness, provenance,
+;;; and contract integrity gate for AlienDB Mobile (`make verify-db-mobile`).
+;;;
+;;; Verifies (without requiring a `lean` binary):
+;;;   1. Exactly one `-- @alien-proof: extracted` header within the first 30 lines of DbMobileExtractedProof.lean,
+;;;      zero duplicate or conflicting `-- @alien-proof:` headers anywhere in the file, and `import DbMobileExtracted`
+;;;      within the first 30 lines.
+;;;   2. Byte-exact freshness of DbMobileExtracted.lean against live `alien-lean` extraction of the seven
+;;;      shipped `lib/db_mobile/*.aln` modules (delegating to `run_verify.aln --check-crypto-extraction`).
+;;;   3. Static anti-cheating, Init-only import allowlist, extracted/prelude shadow rejection, required theorem
+;;;      manifest, 100% `#print axioms` audit coverage, and frozen `DbMobileExtractedContract.txt` integrity
+;;;      (delegating to `run_verify.aln --audit-lean-file`).
+;;;
+;;; Usage: check-db-mobile-extraction.aln [--check | --update | --self-test]
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+
+;; Replace the first occurrence of `old` in `src` with `rep`, or return "" if `old` is absent.
+(def- replace-once ((src str) (old str) (rep str)) -> str
+  (let ((i (s/index-of src old)))
+    (if (fx< i 0) "" (cat (sub src 0 i) rep (sub src (fx+ i (len old)) (len src))))))
+
+;; Find the index of the next `\n` byte at or after `pos` in `raw`, or `n` if none.
+(def- next-nl ((raw str) (pos i64) (n i64)) -> i64
+  (cond
+    ((fx>= pos n) n)
+    ((fx= (byte raw pos) 10) pos)
+    (t (next-nl raw (fx+ pos 1) n))))
+
+;; Single-pass O(N) line scanner tracking provenance tag counts and import line without full-file split allocation.
+(def- scan-provenance-loop ((raw str) (pos i64) (n i64) (line-idx i64)
+                            (ext-top i64) (any-tag i64) (imp-top bool)) -> (vec i64)
+  (if (fx>= pos n)
+    (vec ext-top any-tag (if imp-top 1 0))
+    (let* ((nl (next-nl raw pos n))
+           (end (if (and (fx> nl pos) (fx= (byte raw (fx- nl 1)) 13)) (fx- nl 1) nl))
+           (trimmed (s/trim (sub raw pos end)))
+           (in-top (fx< line-idx 30))
+           (is-any (s/starts-with trimmed "-- @alien-proof:"))
+           (is-ext (and in-top (equal trimmed "-- @alien-proof: extracted")))
+           (is-imp (and in-top (equal trimmed "import DbMobileExtracted"))))
+      (scan-provenance-loop raw (fx+ nl 1) n (fx+ line-idx 1)
+                            (if is-ext (fx+ ext-top 1) ext-top)
+                            (if is-any (fx+ any-tag 1) any-tag)
+                            (or imp-top is-imp)))))
+
+;; Validate exact single `-- @alien-proof: extracted` provenance header (lines 1..30) and `import DbMobileExtracted`.
+(def- check-provenance-res ((raw str) (label str)) -> (res/Result bool str)
+  (let* ((st (scan-provenance-loop raw 0 (len raw) 0 0 0 nil))
+         (ext-top (at st 0))
+         (any-tag (at st 1))
+         (imp-top (fx= (at st 2) 1)))
+    (cond
+      ((fx= ext-top 0)
+       (res/Err (cat label ": missing '-- @alien-proof: extracted' header in first 30 lines")))
+      ((not (fx= any-tag 1))
+       (res/Err (cat label ": duplicate or conflicting '-- @alien-proof:' header (found " (str any-tag) ")")))
+      ((not imp-top)
+       (res/Err (cat label ": missing 'import DbMobileExtracted' in first 30 lines")))
+      (t (res/Ok t)))))
+
+;; Check provenance and print diagnostic to stderr on failure.
+(def- check-provenance ((raw str) (label str)) -> i64 !io
+  (match (check-provenance-res raw label)
+    ((res/Ok _) 0)
+    ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))))
+
+;; Print stdout/stderr from a child `sh/exec-cmd` result and return its exit code.
+(def- forward-result ((r (vec any))) -> i64 !io
+  (progn
+    (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+    (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+    (at r 0)))
+
+;; Audit one mutated copy of `DbMobileExtractedProof.lean` and require nonzero exit + exact expected diagnostic substring.
+(def- expect-audit-reject ((runner str) (rv-path str) (tmp str) (raw str)
+                           (label str) (mut str) (want-diag str)) -> i64 (!io !fs !exec)
+  (if (or (equal mut "") (equal mut raw))
+    (progn (print-err (cat "[FAIL] db-mobile extraction self-test setup: unmutated fixture for " label)) 1)
+    (let* ((p (cat tmp "/DbMobileExtractedProof.lean"))
+           (_ (write-file p mut))
+           (r (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p) ""))
+           (combined (cat (at r 1) "\n" (at r 2))))
+      (cond
+        ((fx= (at r 0) 0)
+         (progn (print-err (cat "[FAIL] db-mobile extraction self-test: " label " was unexpectedly accepted")) 1))
+        ((not (s/contains combined want-diag))
+         (progn
+           (print-err (cat "[FAIL] db-mobile extraction self-test: " label " lacked expected diagnostic '"
+                           want-diag "', got: " (s/trim combined)))
+           1))
+        (t 0)))))
+
+;; Verify that `check-provenance-res` directly rejects a mutated fixture with the expected diagnostic substring.
+(def- expect-provenance-reject ((raw str) (label str) (mut str) (want-diag str)) -> i64 !io
+  (if (or (equal mut "") (equal mut raw))
+    (progn (print-err (cat "[FAIL] db-mobile extraction self-test setup: unmutated fixture for " label)) 1)
+    (match (check-provenance-res mut label)
+      ((res/Ok _)
+       (progn (print-err (cat "[FAIL] db-mobile extraction self-test: " label " was unexpectedly accepted")) 1))
+      ((res/Err e)
+       (if (s/contains e want-diag)
+         0
+         (progn
+           (print-err (cat "[FAIL] db-mobile extraction self-test: " label " lacked expected diagnostic '"
+                           want-diag "', got: " e))
+           1))))))
+
+;; Exercise the REAL `run_verify.aln --check-crypto-extraction DbMobileExtracted` path against a stale mutated file.
+(def- expect-stale-extraction-reject ((runner str) (rv-path str) (tmp str) (ext-raw str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((m-stale (replace-once ext-raw "def hlc_ceiling_ms_typed" "def hlc_ceiling_ms_drifted")))
+    (if (or (equal m-stale "") (equal m-stale ext-raw))
+      (progn (print-err "[FAIL] db-mobile extraction self-test setup: unmutated stale fixture") 1)
+      (let* ((repo-root (sh/abs-path "."))
+             (sh-bin (if (sh/exec-p "/bin/sh") "/bin/sh" "/usr/bin/sh"))
+             (ov (cat tmp "/repo"))
+             (_ (sh/mkdir-p (cat ov "/bench/verify/db_mobile")))
+             (_ (sh/mkdir-p (cat ov "/lib")))
+             (r-prep (sh/exec-cmd (list sh-bin "-c"
+                                        "cp \"$1\"/lib/*.aln \"$2/lib/\" && cp -r \"$1/lib/db\" \"$1/lib/db_mobile\" \"$2/lib/\" && ln -s \"$1/build\" \"$2/build\" && ln -s \"$1/bench/verify/verif_targets.aln\" \"$2/bench/verify/verif_targets.aln\""
+                                        "_" repo-root ov) ""))
+             (_ (write-file (cat ov "/bench/verify/db_mobile/DbMobileExtracted.lean") ext-raw))
+             (r-pos (sh/exec-cmd (list sh-bin "-c"
+                                       "cd \"$1\" && exec \"$2\" --lib-dir \"$3\" \"$4\" --check-crypto-extraction DbMobileExtracted"
+                                       "_" ov runner (cat repo-root "/lib") (cat repo-root "/" rv-path)) ""))
+             (pos-out (cat (at r-pos 1) "\n" (at r-pos 2)))
+             (want-pos "matches a fresh alien-lean extraction")
+             (_ (write-file (cat ov "/bench/verify/db_mobile/DbMobileExtracted.lean") m-stale))
+             (r (sh/exec-cmd (list sh-bin "-c"
+                                   "cd \"$1\" && exec \"$2\" --lib-dir \"$3\" \"$4\" --check-crypto-extraction DbMobileExtracted"
+                                   "_" ov runner (cat repo-root "/lib") (cat repo-root "/" rv-path)) ""))
+             (combined (cat (at r 1) "\n" (at r 2)))
+             (want "DbMobileExtracted.lean is stale or hand-edited: it differs from a fresh alien-lean extraction"))
+        (cond
+          ((not (fx= (at r-prep 0) 0))
+           (progn (print-err (cat "[FAIL] db-mobile extraction self-test setup: failed to prepare temp overlay: "
+                                  (at r-prep 2))) 1))
+          ((or (not (fx= (at r-pos 0) 0)) (not (s/contains pos-out want-pos)))
+           (progn
+             (print-err (cat "[FAIL] db-mobile extraction self-test: unmutated overlay positive control failed (expected '"
+                             want-pos "'), got: " (s/trim pos-out)))
+             1))
+          ((fx= (at r 0) 0)
+           (progn (print-err "[FAIL] db-mobile extraction self-test: stale DbMobileExtracted.lean was accepted") 1))
+          ((not (s/contains combined want))
+           (progn
+             (print-err (cat "[FAIL] db-mobile extraction self-test: stale check lacked '" want
+                             "', got: " (s/trim combined)))
+             1))
+          (t 0))))))
+
+;; Run `--check`: provenance header + byte-exact extraction freshness + static contract/audit check (zero-lean).
+(def- run-check ((runner str) (rv-path str) (proofs str)) -> i64 (!io !fs-ro !exec)
+  (let* ((raw (read-file proofs))
+         (p-rc (check-provenance raw proofs)))
+    (if (not (fx= p-rc 0))
+      p-rc
+      (let ((r1 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--check-crypto-extraction" "DbMobileExtracted") "")))
+        (if (not (fx= (at r1 0) 0))
+          (forward-result r1)
+          (let ((r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" proofs) "")))
+            (if (not (fx= (at r2 0) 0))
+              (forward-result r2)
+              (progn
+                (print "[PASS] db-mobile extraction: DbMobileExtracted fresh + provenance + 35/35 contract & axiom audit verified (zero-lean)")
+                0))))))))
+
+;; Run positive control + 8 real-gate negative regression controls inside `sh/with-temp-dir` without invoking Lean.
+(def- run-self-test ((runner str) (rv-path str) (extracted str) (proofs str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((chk-rc (run-check runner rv-path proofs)))
+    (if (not (fx= chk-rc 0))
+      chk-rc
+      (let ((raw (read-file proofs))
+            (ext-raw (read-file extracted)))
+        (sh/with-temp-dir "alien-verify-dbm-ext-st"
+          (lambda ((tmp str))
+            (let* ((copy-p (cat tmp "/DbMobileExtractedProof.lean"))
+                   (_ (write-file copy-p raw))
+                   (pos-r (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" copy-p) ""))
+                   (f0 (if (fx= (at pos-r 0) 0)
+                         0
+                         (progn
+                           (print-err (cat "[FAIL] db-mobile extraction self-test: positive control failed: "
+                                           (at pos-r 1) (at pos-r 2)))
+                           1)))
+                   (m-imp (cat "import Lean\n" raw))
+                   (m-dup (replace-once raw "#print axioms DbMobileExtractedProof.hlc_constants_exact\n"
+                                        "#print axioms DbMobileExtractedProof.dbm_scalar_constants_exact\n"))
+                   (m-shd (replace-once raw "open DbMobileExtracted\n"
+                                        "open DbMobileExtracted\ndef hlc_ceiling_ms_typed : Int := 0\n"))
+                   (m-wk (replace-once raw "adml_version_typed = 1 ∧" "True ∧"))
+                   (m-cc (replace-once raw "end DbMobileExtractedProof\n"
+                                       "end DbMobileExtractedProof\nnamespace _ContractCheck\ndef decoy : Nat := 0\nend _ContractCheck\n"))
+                   (m-hdr (replace-once raw "-- @alien-proof: extracted\n" "-- @alien-proof: design-spec\n"))
+                   (m-dup-hdr (cat raw "\n-- @alien-proof: pinned-model\n"))
+                   (f1 (expect-audit-reject runner rv-path tmp raw "import Lean" m-imp "forbidden token(s) [Lean]"))
+                   (f2 (expect-audit-reject runner rv-path tmp raw "duplicate #print axioms" m-dup
+                         "duplicate '#print axioms DbMobileExtractedProof.dbm_scalar_constants_exact'"))
+                   (f3 (expect-audit-reject runner rv-path tmp raw "extracted-symbol shadowing" m-shd
+                         "forbidden local declaration shadowing extracted symbol 'hlc_ceiling_ms_typed'"))
+                   (f4 (expect-audit-reject runner rv-path tmp raw "weakened contract statement" m-wk
+                         "statement contract mismatch for 'theorem adml_constants_well_formed"))
+                   (f5 (expect-audit-reject runner rv-path tmp raw "_ContractCheck namespace injection" m-cc
+                         "forbidden 'namespace _ContractCheck'"))
+                   (f6 (expect-provenance-reject raw "mutated provenance header" m-hdr
+                         "missing '-- @alien-proof: extracted'"))
+                   (f7 (expect-provenance-reject raw "duplicate provenance header" m-dup-hdr
+                         "duplicate or conflicting"))
+                   (f8 (expect-stale-extraction-reject runner rv-path tmp ext-raw))
+                   (fails (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) (fx+ (fx+ f4 f5) (fx+ f6 (fx+ f7 f8)))))))
+              (if (fx= fails 0)
+                (progn
+                  (print "[PASS] db-mobile extraction self-test: positive control + all 8 real-gate bypass/drift controls rejected (zero-lean)")
+                  0)
+                fails))))))))
+
+;; Main CLI entry point (`--check`, `--update`, or `--self-test`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (runner (sh/abs-path "build/alien-run"))
+         (lean-ext (sh/abs-path "build/alien-lean"))
+         (rv-path "bench/verify/run_verify.aln")
+         (extracted "bench/verify/db_mobile/DbMobileExtracted.lean")
+         (proofs "bench/verify/db_mobile/DbMobileExtractedProof.lean")
+         (contract "bench/verify/db_mobile/DbMobileExtractedContract.txt")
+         (prelude "bench/verify/AlienPrelude.lean"))
+    (cond
+      ((not (and (sh/exec-p runner) (sh/exec-p lean-ext)))
+       (progn (print-err "[FAIL] db-mobile extraction: build/alien-run or build/alien-lean not found") 1))
+      ((equal args (list "--update"))
+       (forward-result (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--db-mobile-extract") "")))
+      ((not (and (sh/file-p extracted) (sh/file-p proofs) (sh/file-p contract) (sh/file-p prelude)))
+       (progn (print-err "[FAIL] db-mobile extraction: missing Lean verification files or DbMobileExtractedContract.txt") 1))
+      ((equal args (list "--self-test"))
+       (run-self-test runner rv-path extracted proofs))
+      ((or (null args) (equal args (list "--check")))
+       (run-check runner rv-path proofs))
+      (t
+       (progn (print-err "usage: check-db-mobile-extraction.aln [--check | --update | --self-test]") 2)))))
