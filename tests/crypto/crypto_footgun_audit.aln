@@ -219,6 +219,17 @@
            (count-se-defs-direct (cdr xs) good (fx+ bad 1))))
         (t (count-se-defs-direct (cdr xs) good bad))))))
 
+;; Walk immediate forms of one lib/flac_frame.aln module: return (good . bad) counts of `:as fc` imports
+;; and reject any `:only` import that could pull unqualified weak-algorithm symbols into scope.
+(def- count-fc-imports-direct ((xs any) (good i64) (bad i64)) -> (pair i64 i64)
+  (if (not (pairp xs)) (cons good bad)
+    (let ((f (car xs)))
+      (cond
+        ((equal f '(import flac_crc :as fc)) (count-fc-imports-direct (cdr xs) (fx+ good 1) bad))
+        ((and (pairp f) (eq (car f) 'import) (or (member 'fc f) (member ':only f)))
+         (count-fc-imports-direct (cdr xs) good (fx+ bad 1)))
+        (t (count-fc-imports-direct (cdr xs) good bad))))))
+
 ;; True only when this exact scope in lib/browser/net_live.aln defines `se?` exactly once as string equality.
 (def- scope-se-eq-ok-p ((p str) (xs any)) -> bool
   (if (not (equal p "lib/browser/net_live.aln")) nil
@@ -262,7 +273,7 @@
     (t nil)))
 
 ;; Emit stable rule IDs so self-tests cannot pass because of an unrelated failure.
-(def- atom-rule ((p str) (fnm str) (x any) (security bool) (jose bool)) -> (? str)
+(def- atom-rule ((p str) (fnm str) (x any) (security bool) (jose bool) (scope-ok bool)) -> (? str)
   (cond
     ((stringp x)
      (let ((lc (bytes-ascii-downcase x)))
@@ -287,6 +298,8 @@
              ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
                    (not (and (equal p "lib/db/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
              ;; Algorithm data can be quoted; qualified references can also be used via funcall.
+             ;; In lib/flac_frame.aln also check unqualified weak symbols (e.g. funcall after :only import),
+             ;; allowing only the bool parameter `do-md5` inside the pinned top-level `run-frames-stereo`.
              ((and (or (and security (or (weak-p n)
                                          (and (equal n "rc2")
                                               (not (and (not (s/contains (str x) "/"))
@@ -294,6 +307,8 @@
                                                                  (equal fnm "v3-close-live-listener"))
                                                             (and (equal p "lib/os_wm.aln")
                                                                  (equal fnm "os-wm-dispatch-event"))))))))
+                       (and (equal p "lib/flac_frame.aln") (weak-p n)
+                            (not (and scope-ok (equal fnm "run-frames-stereo") (equal (str x) "do-md5"))))
                        (and (s/contains (str x) "/") (weak-p n)))
                    (not (and (not (and (equal p "lib/x509_crl.aln") (s/contains (str x) "/")))
                              (legacy-p p fnm n)))) "legacy-alg")
@@ -326,6 +341,8 @@
             (or (and (not (equal op "fx=")) (not (equal op "fx!=")) (compare-helper-p p fnm))
                 (auth-args-p cargs (aliases-auth aliases)))
             (not (public-comparison-p p fnm x))) "non-ct-compare")
+      ((and (equal p "lib/flac_frame.aln") (or (equal op0 "funcall") (equal op0 "apply"))
+            (pairp (cdr x)) (weak-p (name (arg x 1)))) "legacy-alg")
       ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
             ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
             (not (and (equal p "lib/ml/trainer.aln") (equal x '(sha1 (at w-res 2)))))
@@ -344,11 +361,71 @@
        (member fnm '("bin-batch-elim!" "bin-batch-fallback!" "bin-batch-loop!"))
        (equal param '(des (vec i32-vec)))))
 
-;; Scan a function parameter list, allowing the Bayesian dense-edges parameter only in parameter position.
+;; True only for the RFC 9639 FLAC STREAMINFO PCM MD5 parameters on run-frames-stereo in parameter-list position.
+(def- flac-frame-param-p ((p str) (fnm str) (param any) (scope-ok bool)) -> bool
+  (and scope-ok (equal p "lib/flac_frame.aln") (equal fnm "run-frames-stereo")
+       (or (equal param '(do-md5 bool)) (equal param '(m fc/md5)))))
+
+;; Skip the exact FLAC STREAMINFO MD5 return-type annotation only in the def/def- return-type header slot.
+(def- flac-frame-body ((p str) (fnm str) (tail any) (scope-ok bool)) -> any
+  (if (and scope-ok (equal p "lib/flac_frame.aln")
+           (member fnm '("run-frames-stereo" "decode-run-md5"))
+           (pairp tail) (eq (car tail) '->) (pairp (cdr tail))
+           (equal (arg tail 1) '(pair dres (pair fc/md5 i64))))
+    (cdr (cdr tail))
+    tail))
+
+;; True only for the exact qualified RFC 9639 FLAC STREAMINFO PCM MD5 helper calls in lib/flac_frame.aln.
+(def- flac-frame-call-p ((p str) (fnm str) (x any) (scope-ok bool)) -> bool
+  (and scope-ok (equal p "lib/flac_frame.aln")
+       (or (and (equal fnm "run-frames-stereo")
+                (equal x '(fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb)))
+           (and (member fnm '("run-frames" "decode-run-md5")) (equal x '(fc/md5-new))))))
+
+;; True only when f is one of the 3 immediate function definitions in (module flac_frame ...) owning MD5 plumbing.
+(def- flac-frame-direct-def-p ((f any)) -> bool
+  (and (pairp f) (pairp (cdr f)) (pairp (cdr (cdr f)))
+       (let ((kind (car f)) (raw (arg f 1)))
+         (and (symbolp raw)
+              (let ((n (name raw)))
+                (or (and (eq kind 'def-) (member n '("run-frames-stereo" "run-frames")))
+                    (and (eq kind 'def) (equal n "decode-run-md5"))))))))
+
+;; Count top-level `(module flac_frame ...)` declarations in lib/flac_frame.aln.
+(def- count-flac-mods ((xs any) (cnt i64)) -> i64
+  (if (not (pairp xs)) cnt
+    (let ((f (car xs)))
+      (count-flac-mods (cdr xs)
+        (if (and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (arg f 1) 'flac_frame)) (fx+ cnt 1) cnt)))))
+
+;; Scan only immediate members of the unique top-level `(module flac_frame ...)`; impl/nested modules/defs never inherit fc-ok.
+(def- scan-flac-mod-body ((p str) (xs any) (fc-ok bool)) -> (? str)
+  (if (not (pairp xs)) (atom-rule p "<top>" xs nil nil nil)
+    (let* ((f (car xs))
+           (r (if (and fc-ok (flac-frame-direct-def-p f))
+                (let* ((n (name (arg f 1))) (rest (cdr (cdr f)))
+                       (pr (scan-params p n (car rest) nil nil t (make-aliases nil nil))))
+                  (if (null pr) (scan-forms p n (flac-frame-body p n (cdr rest) t) nil nil t (make-aliases nil nil)) pr))
+                (scan-form p "<top>" f nil nil nil (make-aliases nil nil)))))
+      (if (null r) (scan-flac-mod-body p (cdr xs) fc-ok) r))))
+
+;; Scan top-level forms of lib/flac_frame.aln; grant fc-ok strictly to the unique top-level `(module flac_frame ...)`.
+(def- scan-flac-file ((p str) (xs any) (sole-mod bool)) -> (? str)
+  (if (not (pairp xs)) (atom-rule p "<top>" xs nil nil nil)
+    (let* ((f (car xs))
+           (r (if (and sole-mod (pairp f) (eq (car f) 'module) (pairp (cdr f)) (eq (arg f 1) 'flac_frame))
+                (let* ((body (cdr (cdr f))) (c (count-fc-imports-direct body 0 0))
+                       (fc-ok (and (fx= (car c) 1) (fx= (cdr c) 0))))
+                  (scan-flac-mod-body p body fc-ok))
+                (scan-form p "<top>" f nil nil nil (make-aliases nil nil)))))
+      (if (null r) (scan-flac-file p (cdr xs) sole-mod) r))))
+
+;; Scan a function parameter list, allowing pinned typed parameters only in parameter position.
 (def- scan-params ((p str) (fnm str) (ps any) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
   (cond
-    ((not (pairp ps)) (atom-rule p fnm ps security jose))
-    ((bayes-des-param-p p fnm (car ps)) (scan-params p fnm (cdr ps) security jose se-eq-ok aliases))
+    ((not (pairp ps)) (atom-rule p fnm ps security jose se-eq-ok))
+    ((or (bayes-des-param-p p fnm (car ps)) (flac-frame-param-p p fnm (car ps) se-eq-ok))
+     (scan-params p fnm (cdr ps) security jose se-eq-ok aliases))
     (t (let ((r (scan-form p fnm (car ps) security jose se-eq-ok aliases)))
          (if (null r) (scan-params p fnm (cdr ps) security jose se-eq-ok aliases) r)))))
 
@@ -356,27 +433,43 @@
 (def- scan-form ((p str) (fnm str) (x any) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
   (cond
     ((vecp x) (scan-vec p fnm x 0 security jose se-eq-ok aliases))
-    ((not (pairp x)) (atom-rule p fnm x security jose))
+    ((not (pairp x)) (atom-rule p fnm x security jose se-eq-ok))
     ((or (none-guard-p p fnm x) (tls-safe-form-p p fnm x se-eq-ok)) nil)
+    ((eq (car x) 'lambda)
+     (let ((rest (cdr x)))
+       (if (pairp rest)
+         (let ((pr (scan-params p fnm (car rest) security jose nil aliases)))
+           (if (null pr) (scan-forms p fnm (cdr rest) security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) aliases) pr))
+         (scan-forms p fnm rest security jose (if (equal p "lib/flac_frame.aln") nil se-eq-ok) aliases))))
+    ((member (car x) '(mv-let bind))
+     (let ((rest (cdr x)))
+       (if (pairp rest)
+         (let ((pr (scan-params p fnm (car rest) security jose nil aliases)))
+           (if (null pr) (scan-forms p fnm (cdr rest) security jose se-eq-ok aliases) pr))
+         (scan-forms p fnm rest security jose se-eq-ok aliases))))
+    ((member (car x) '(quote quasiquote))
+     (scan-forms p (if (equal fnm "<top>") "<quote>" fnm) (cdr x) security jose nil aliases))
     ((member (car x) '(def def- defun defun-local defmacro))
-     (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))) (rest (cdr (cdr x))))
+     (let* ((raw (arg x 1)) (n (name (if (pairp raw) (car raw) raw))) (rest (cdr (cdr x)))
+            (def-ok (if (equal p "lib/flac_frame.aln") nil se-eq-ok)))
        (cond
          ((and security (entropy-name-p n) (clock-p rest nil)) (cat n ": clock-rng"))
          ((pairp rest)
-          (let ((pr (scan-params p n (car rest) security jose se-eq-ok (make-aliases nil nil))))
-            (if (null pr) (scan-forms p n (cdr rest) security jose se-eq-ok (make-aliases nil nil)) pr)))
-         (t (scan-forms p n rest security jose se-eq-ok (make-aliases nil nil))))))
+          (let ((pr (scan-params p n (car rest) security jose def-ok (make-aliases nil nil))))
+            (if (null pr) (scan-forms p n (cdr rest) security jose def-ok (make-aliases nil nil)) pr)))
+         (t (scan-forms p n rest security jose def-ok (make-aliases nil nil))))))
     ((member (car x) '(module import export struct data))
      (cond
        ((eq (car x) 'module)
         (let ((body (cdr (cdr x))))
-          (scan-forms p fnm body security jose (scope-se-eq-ok-p p body) aliases)))
+          (scan-forms p fnm body security jose (if (equal fnm "<top>") (scope-se-eq-ok-p p body) nil) aliases)))
        ((and (eq (car x) 'import) (s/starts-with p "lib/") (not (equal p "lib/crypto_slhdsa.aln"))
              (equal (name (arg x 1)) "crypto_slhdsa_internal"))
         "slhdsa-internal-import")
        (t nil)))
     ((member (car x) '(let let*))
      (scan-let p fnm (arg x 1) (cdr (cdr x)) security jose se-eq-ok aliases aliases (eq (car x) 'let*)))
+    ((flac-frame-call-p p fnm x se-eq-ok) nil)
     (t (let ((r (form-rule p fnm x security aliases)))
          (if (null r) (scan-forms p fnm x security jose se-eq-ok aliases) (cat fnm ": " r " (" (name (car x)) ")"))))))
 
@@ -395,7 +488,8 @@
            (from-clock (and security (not (equal n "")) (clock-p value (aliases-clocks scope)))))
       (if (and (pairp head) from-clock (entropy-name-p n))
         (cat fnm ": clock-rng (" n ")")
-        (or (scan-form p fnm b security jose se-eq-ok scope)
+        (or (and (symbolp head) (atom-rule p fnm head security jose se-eq-ok))
+            (scan-form p fnm b security jose se-eq-ok scope)
             (let ((next (make-aliases
                           (set-alias n (aliases-auth known) (and (not (equal n "")) (auth-operand-p value (aliases-auth scope))))
                           (set-alias n (aliases-clocks known) from-clock))))
@@ -403,7 +497,7 @@
 
 ;; Visit elements, not cdrs as independent calls; dotted tails still receive the atom checks.
 (def- scan-forms ((p str) (fnm str) (xs any) (security bool) (jose bool) (se-eq-ok bool) (aliases Aliases)) -> (? str)
-  (if (not (pairp xs)) (atom-rule p fnm xs security jose)
+  (if (not (pairp xs)) (atom-rule p fnm xs security jose se-eq-ok)
     (let ((r (scan-form p fnm (car xs) security jose se-eq-ok aliases)))
       (if (null r) (scan-forms p fnm (cdr xs) security jose se-eq-ok aliases) r))))
 
@@ -418,7 +512,9 @@
   (let ((parsed (try-parse-lisp src)))
     (if (eq (at parsed 0) 'ok)
       (let ((forms (at parsed 1)))
-        (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) (make-aliases nil nil)))
+        (if (equal p "lib/flac_frame.aln")
+          (scan-flac-file p forms (fx= (count-flac-mods forms 0) 1))
+          (scan-forms p "<top>" forms (security-path-p p) (jose-p p) (scope-se-eq-ok-p p forms) (make-aliases nil nil))))
       "reader-error")))
 ;; Public identifiers must not hide regressions in the known credential-name inventory.
 (def- compare-names-tested-p ((path str) (names (list str))) -> bool
@@ -467,6 +563,48 @@
          (equal (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-CA)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default")
          (equal (scan host-tls "(def os-net-tls-build-opts (tls-mode m0 ca-pem) (put m0 'insecure-skip-verify \"true\"))") "tls-default")
          (equal (scan host-tls "(def elsewhere (tls-mode m0 ca-pem) (if (fx= tls-mode (NET-TLS-MODE-PIN)) (put m0 'insecure-skip-verify \"true\") (put m0 'ca-pem ca-pem)))") "tls-default"))))
+;; Exercise scoped RFC 9639 FLAC STREAMINFO PCM MD5 rules and fail-closed bypass rejections.
+(def- flac-frame-tests-p () -> bool
+  (let ((ff "lib/flac_frame.aln"))
+    (and (null (scan ff "(module flac_frame (export decode-run-md5) (import flac_crc :as fc) (def- run-frames-stereo ((do-md5 bool) (m fc/Md5)) -> (pair Dres (pair fc/Md5 i64)) (if do-md5 (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb) m)) (def- run-frames () -> Dres (fc/md5-new)) (def decode-run-md5 () -> (pair Dres (pair fc/Md5 i64)) (fc/md5-new)))"))
+         (equal (scan ff "(module flac_frame (import evil_md5 :as fc) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (import evil :as fc) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (import flac_crc :only (md5-new)) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (import flac_crc :only (md5-new)) (def- other-fn () (funcall md5-new)))") "other-fn: legacy-alg (funcall)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (impl Trait Foo (def- run-frames () -> Dres (fc/md5-new))))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (fc/md5-new))) (module evil (import flac_crc :as fc) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (fc/md5-new))) (module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (fc/md5-new))))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- other-fn () (let ((f md5-new)) (f))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (unrelated/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () -> (pair Dres (pair fc/Md5 i64)) (fc/md5-new)))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- other-fn () (fc/md5-new)))") "other-fn: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (defmacro run-frames () `(fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () '(fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames () `(fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "'(module flac_frame (import flac_crc :as fc) (def- run-frames () -> Dres (fc/md5-new)))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (def- run-frames () -> Dres (fc/md5-new))))") "run-frames: legacy-alg (md5-new)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (let ((fc/md5-update-samples-b (lambda (a b c d e) 41))) (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (let (((fc/md5-update-samples-b any) (lambda (a b c d e) 41))) (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb))))") "run-frames-stereo: legacy-alg (md5-update-samples-b)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) ((lambda (fc/md5-update-samples-b a b c d e) (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb)) 0 1 2 3 4 5)))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (mv-let (fc/md5-update-samples-b a b c d e) (values 0 1 2 3 4 5) (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (bind (fc/md5-update-samples-b a b c d e) 0 (fc/md5-update-samples-b m o1 l0 (fx+ l0 (fx* bs 2)) nb))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (do-md5 x)))") "run-frames-stereo: legacy-alg (do-md5)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((do-md5 bool)) (funcall do-md5 1)))") "run-frames-stereo: legacy-alg (funcall)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (funcall evil/do-md5 x)))") "run-frames-stereo: legacy-alg (funcall)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (md5 x)))") "run-frames-stereo: legacy-alg (md5)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (fc/md5 x)))") "run-frames-stereo: legacy-alg (md5)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (funcall fc/md5 x)))") "run-frames-stereo: legacy-alg (funcall)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (apply fc/md5 (list x))))") "run-frames-stereo: legacy-alg (apply)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (let ((h fc/md5)) (h x))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (pair Dres (pair fc/Md5 i64))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def decode-run-md5 ((x str)) (funcall fc/md5 x)))") "decode-run-md5: legacy-alg (funcall)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def decode-run-md5 ((x str)) (apply fc/md5 (list x))))") "decode-run-md5: legacy-alg (apply)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def decode-run-md5 ((x str)) (let ((h fc/md5)) (h x))))") "legacy-alg")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((m i64) (x str)) (fc/md5-update-samples-b m 0 0 0 (bytes-sha1 x))))") "run-frames-stereo: legacy-alg (md5-update-samples-b)")
+         (equal (scan ff "(module flac_frame (import flac_crc :as fc) (def- run-frames-stereo ((x str)) (md5-hex x)))") "run-frames-stereo: legacy-alg (md5-hex)"))))
 ;; Exercise the same source path as the file walk, including multiline and bar-quoted comparators.
 (def- self-tests-p () -> bool
   (let ((auth "lib/web/auth.aln") (tls "lib/acr_tls.aln"))
@@ -624,5 +762,6 @@
     (cond
       ((not (or (null args) (equal args '("--caps")) (equal args '("--source-only"))))
        (print "usage: crypto_footgun_audit.aln [--caps | --source-only]") 2)
-      ((not (and (ct-tests-p) (self-tests-p) (pinned-tls-tests-p))) (print "[FAIL] crypto comparison or footgun rule self-tests") 1)
+      ((not (and (ct-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p)))
+       (print "[FAIL] crypto comparison or footgun rule self-tests") 1)
       (t (run-audit (equal args '("--caps")))))))
