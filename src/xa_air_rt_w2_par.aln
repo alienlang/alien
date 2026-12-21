@@ -75,9 +75,9 @@
 ;;;     rt_pool_nworkers      (8B, init 0; capped <= 15 <= 255 so worker arg packs wid[0..7] | init_gen[8..63])
 ;;;     rt_pool_wake_seq      (8B, init 0; low 32b futex seq counter, high 32b parked sleeper count)
 ;;;     rt_pool_l0_lock       (8B, init 0)
-;;;     rt_pool_l0_job        (8B, init 0; [job+16] == -1 enables sticky 1:1 worker affinity when jn == nw + 1)
+;;;     rt_pool_l0_job        (8B, init 0; [job+16] == -1 enables sticky 1:1 worker affinity when 0 < jn <= nw + 1)
 ;;;     rt_pool_l0_gen        (8B, init 0)
-;;;     rt_pool_l0_done       (8B, init 0; low 30b completed worker count, bit 30 = main futex-waiter flag)
+;;;     rt_pool_l0_done       (64B dedicated cache-line-isolated .bss slot, init 0; low 30b completed worker count, bit 30 = main futex-waiter flag)
 ;;;     rt_pool_l0_scratch    (8B, init 0)
 ;;;     rt_pool_l0_inline_job (2112B, init 0; 64B hdr + 128 in + 128 out qwords)
 ;;;     rt_pool_l1_lock       (8B, init 0)
@@ -932,6 +932,7 @@
   call-void\"rt_spin_unlock\"(+ peer 16))(call-void\"rt_w2p_msg_free\"enc)(call-void\"rt_fatal_str\"(data
   \"rt_d_w2p_msg_net_err\"))(ret(nil)))(call-void\"rt_spin_unlock\"(+ peer 16))(call-void\"rt_w2p_msg_free\"
   enc)(ret msg)))))))")
+    ;; enc+16 bit 59 marks an actor-mailbox immediate message (disjoint from parallel xfer-image relocation-free bit 59 in xa_air_rt_w2_par_tcp.aln).
     (parse-s "rt_b_send" ((pid val) (msg val)) (val) (attrs noguard)
       "(routine\"rt_b_send\"((pid val)(msg val))val(if(and(==(tc-load sandbox)2)(==(and(tc-load caps-mask)32
   )0))(tailcall\"rt_w2p_sb_cap_err_val\"))(let((wp i64(val->i64 pid)))($x11(or(!=(and wp 7)5)(!=(and($x6(-
