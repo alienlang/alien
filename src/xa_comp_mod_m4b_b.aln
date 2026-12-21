@@ -350,17 +350,17 @@
          (if (null exports)
            (null (xa-sb-get-val "xa-jit-compile" (xa-cmod-xcmlocals cmod)))
            (xa-str-in-list-p "xa-jit-compile" exports)))))
+;; M4b Stage 3: compile user AIR-L functions with optional `-O0` fast-emit (`o0-p`) and append `xa_init_program`.
+(def- xa-air-m4b-stage3-compile-opts (lfuncs fn-lbl-map data-map cmod0d top-fn sst2 o0-p)
+  (let* ((flm (if o0-p (put (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-fast-ra-p t) 'xa-fast-peep-p t) fn-lbl-map))
+         (f-sp (xa-air-split-top-fn (xa-air-ipa-svnm-tag-fns-x64 lfuncs flm) top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
+         (fpr (xa-air-par-compile-fns (car f-sp) nil flm data-map cmod0d nil sst2))
+         (tpr (xa-air-compile-top-irs (cdr f-sp) flm data-map (xa-cmod-upd (car fpr) :code nil) nil nil))
+         (ipr (xa-air-m4b-compile-init-program (car tpr) top-fn (cdr fpr))))
+    (cons (car ipr) (xa-air-stream-irs (cdr tpr) (cdr ipr)))))
 ;; M4b Stage 3: compile user AIR-L functions in parallel and append `xa_init_program`.
 (def xa-air-m4b-stage3-compile (lfuncs fn-lbl-map data-map cmod0d top-fn sst2)
-  (let* ((f-sp (xa-air-split-top-fn (xa-air-ipa-svnm-tag-fns-x64 lfuncs fn-lbl-map) top-fn (xa-cmod-xcmfuns cmod0d) nil nil))
-         (fpr (xa-air-par-compile-fns (car f-sp) nil fn-lbl-map data-map cmod0d nil sst2))
-         (cmod1 (xa-cmod-upd (car fpr) :code nil))
-         (sst3 (cdr fpr))
-         (tpr (xa-air-compile-top-irs (cdr f-sp) fn-lbl-map data-map cmod1 nil nil))
-         (ipr (xa-air-m4b-compile-init-program (car tpr) top-fn sst3))
-         (modf (car ipr))
-         (sstf (xa-air-stream-irs (cdr tpr) (cdr ipr))))
-    (cons modf sstf)))
+  (xa-air-m4b-stage3-compile-opts lfuncs fn-lbl-map data-map cmod0d top-fn sst2 nil))
 ;; Compile forms into a full-featured M4b x86-64 ELF64 binary backed completely by the AIR-compiled runtime, honoring
 ;; `--profile` (per-function fids; the sequential path also disables inlining), `--check-contracts`, and `--trace`.
 ;; It first tries the overlapped pipeline (`xa-air-m4b-overlap-elf`). If that raises anything, the canonical sequential
@@ -1644,7 +1644,7 @@
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod0b bclo-refs0))
          (lmod (if (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0b)))
                  (xa-air-opt-no-sb2-mod
-                   (if (and (null prof) (not (xa-cmod-out-obj-p cmod0b)) (not (xa-cmod-lib-mode-p cmod0b)))
+                   (if (and (not o0-p) (null prof) (not (xa-cmod-out-obj-p cmod0b)) (not (xa-cmod-lib-mode-p cmod0b)))
                      (xa-air-ptw-collapse-cw-mod lmod0b (xa-host-export-names-for cmod0b) top-fn)
                      lmod0b))
                  lmod0b))
@@ -1669,7 +1669,7 @@
                  nil))
          (ipr (if verify-ir
                 (cons (nth 0 ipr3) (nth 1 ipr3))
-                (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)))
+                (xa-air-m4b-stage3-compile-opts (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2 o0-p)))
          (modf (car ipr))
          (sstf (cdr ipr))
          (bclo-refs-f (if uses-jit-p

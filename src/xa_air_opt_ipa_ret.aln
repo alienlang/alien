@@ -2722,31 +2722,27 @@
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (fx= nb 0) (not (xa-air-opt-loop-enabled-p fn)))
       fn
-      (let* ((b0 (vec-ref blks 0))
-             (b0n (str (xa-air-blk-name b0)))
-             (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map))))
-        (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs b0) "handler") (has it b0n))
+      (let* ((b0 (vec-ref blks 0)) (prng (car hrel)) (rel-m (cdr hrel))
+             (fp-r (xa-air-ipa-lr-stamp-ps (xa-air-fn-params fn) knm 0 (map) prng nil nil))
+             (bp-r (xa-air-ipa-lr-stamp-ps (xa-air-blk-params b0) knm 0 (map) prng nil nil))
+             (rseed (xa-air-ipa-lsub-seed-ps knm (car bp-r) 0 (car bp-r) rel-m nil (map)))
+             (has-rel (fx> (map-len rseed) 0)))
+        (if (or (and (not (cdr fp-r)) (not (cdr bp-r)) (not has-rel))
+                (xa-air-v-has-attr-p (xa-air-blk-attrs b0) "handler")
+                (has (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) (str (xa-air-blk-name b0))))
           fn
-          (let* ((prng (car hrel))
-                 (rel-m (cdr hrel))
-                 (fp-r (xa-air-ipa-lr-stamp-ps (xa-air-fn-params fn) knm 0 (map) prng nil nil))
-                 (bp-r (xa-air-ipa-lr-stamp-ps (xa-air-blk-params b0) knm 0 (map) prng nil nil))
-                 (rseed (xa-air-ipa-lsub-seed-ps knm (car bp-r) 0 (car bp-r) rel-m nil (map)))
-                 (has-rel (fx> (map-len rseed) 0)))
-            (if (and (not (cdr fp-r)) (not (cdr bp-r)) (not has-rel))
-              fn
-              (let* ((nb0 (if (cdr bp-r) (xa-air-mk-blk 0 (xa-air-blk-name b0) (car bp-r) (xa-air-blk-insts b0) (xa-air-blk-term b0) (xa-air-blk-attrs b0)) b0))
-                     (nblks (if (cdr bp-r) (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nb0) nil) blks))
-                     (fn1 (if (or (cdr fp-r) (cdr bp-r))
-                            (xa-air-opt-rebuild-fn (xa-air-mk-fn (xa-air-fn-name fn) (car fp-r) (xa-air-fn-rets fn)
-                              (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (map) nil (map) (xa-air-fn-attrs fn)) nblks) fn))
-                     (fn2 (if (fx> nb 1) (xa-air-ipa-hrel-stamp-loops fn1) fn1)))
-                (cond
-                  (has-rel
-                   (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core-rel (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)) rseed)))
-                  ((or (cdr fp-r) (cdr bp-r))
-                   (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)))))
-                  (t fn2))))))))))
+          (let* ((nb0 (if (cdr bp-r) (xa-air-mk-blk 0 (xa-air-blk-name b0) (car bp-r) (xa-air-blk-insts b0) (xa-air-blk-term b0) (xa-air-blk-attrs b0)) b0))
+                 (nblks (if (cdr bp-r) (xa-air-opt-h-merge-blks blks 0 nb (put (map) 0 nb0) nil) blks))
+                 (fn1 (if (or (cdr fp-r) (cdr bp-r))
+                        (xa-air-opt-rebuild-fn (xa-air-mk-fn (xa-air-fn-name fn) (car fp-r) (xa-air-fn-rets fn)
+                          (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (map) nil (map) (xa-air-fn-attrs fn)) nblks) fn))
+                 (fn2 (if (fx> nb 1) (xa-air-ipa-hrel-stamp-loops fn1) fn1)))
+            (cond
+              (has-rel
+               (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core-rel (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)) rseed)))
+              ((or (cdr fp-r) (cdr bp-r))
+               (xa-air-opt-licm-fn (xa-air-opt-l-dom-prop-core (xa-air-opt-l-sr (xa-air-opt-kd-fn fn2)))))
+              (t fn2))))))))
 
 ;; ============================================================================
 ;; Swing 219: Call-Arg `(l.add p (i K))` Sinking (`xa-air-r8-sink-call-addk-fn`)
