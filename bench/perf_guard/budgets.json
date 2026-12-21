@@ -473,7 +473,7 @@
     "size.compiler.data": 7599360,
     "size.compiler.dirty_pages": 3700,
     "size.compiler.rodata": 0,
-    "size.compiler.text": 30250000,
+    "size.compiler.text": 31600000,
     "size.deltablue_o0_x64.bss": 544,
     "size.deltablue_o0_x64.bytes": 102224,
     "size.deltablue_o0_x64.data": 8016,
