@@ -2986,3 +2986,9 @@
         (let ((a1 (xa-be-wasm-asm acc (lget i) (i64 3) (op 134) (i64 3) (op 135) (lget i) (op 82))))
           (xa-be-wasm-leaf-inline-chk-min (cdr ps) (fx+ i 1) t (if seen (cons 114 a1) a1)))
         (xa-be-wasm-leaf-inline-chk-min (cdr ps) (fx+ i 1) seen acc)))))
+
+;; Compute O2-only `(list zext-ld sttr-m scfg)` bundle for `xa-be-wasm-mk-fx` (never called at -O1/-Os).
+(def- xa-be-wasm-mk-fx-o2 (fn scfg fn-cmp rt-p scan5 bparams kc trees)
+  (list (if (or fn-cmp rt-p) nil (xa-be-wasm-zext-only-loads fn))
+        (if (or (not scan5) fn-cmp rt-p) nil (xa-be-x64-store-only-truncs-set fn))
+        (if (or fn-cmp (null scfg)) scfg (xa-be-wasm-scfg-sink-inlif2 scfg bparams kc trees))))

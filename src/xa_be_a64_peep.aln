@@ -724,11 +724,19 @@
       ((case op ((bl blr svc br) t) (else nil)) t)
       ((xa-be-a64-chk-neg-fp-p ins) t)
       ((case op
-         ((sub-i add-i sub-i12 add-i12) (or (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
+         ((sub-i add-i sub-i12 add-i12 adds-i subs-i adds-i12 subs-i12 add-ext sub-ext)
+          (or (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
          ((ldr-x ldur-x str-x stur-x ldr-w ldur-w str-w stur-w ldr-h ldur-h str-h stur-h ldr-b ldur-b str-b stur-b
-           ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
+           ldrsw-x ldursw-x ldrsh-x ldursh-x ldrsb-x ldursb-x
+           ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q
+           ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
+           ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq
+           ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
           (equal (nth 2 ins) 31))
-         ((stp-off ldp-off stp-pre ldp-post stp-d-off ldp-d-off stp-q-off ldp-q-off)
+         ((stp-off ldp-off stp-pre ldp-post stp-d-off ldp-d-off stp-q-off ldp-q-off
+           stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
+           ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+           ldsetal-x ldsetal-w ldclral-x ldclral-w)
           (equal (nth 3 ins) 31))
          ((mov-rr) (or (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
          (else nil))

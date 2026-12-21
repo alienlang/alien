@@ -2986,3 +2986,11 @@
   (if (null fns) cands
     (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
       (xa-be-wasm-rc-scan-fns (cdr fns) dead fmap (xa-be-wasm-rc-scan-b (str (xa-air-fn-name fn)) blks 0 (vec-len blks) (xa-air-fn-valtbl fn) dead fmap cands)))))
+
+;; Sink cold or call-containing `then` arms to `else` across 2-arm `inlif2` diamonds in `scfg` (O2 non-compact only).
+(def- xa-be-wasm-scfg-sink-inlif2 (scfg bparams kc trees)
+  (let ((inlif (nth 5 scfg)))
+    (if (fx= (map-len inlif) 0) scfg
+      (let ((inlif1 (xa-be-wasm-inlif2-sink-loop (map-keys inlif) (nth 0 scfg) bparams kc trees inlif nil)))
+        (if (null inlif1) scfg
+          (list (nth 0 scfg) (nth 1 scfg) (nth 2 scfg) (nth 3 scfg) (nth 4 scfg) inlif1 (nth 6 scfg)))))))
