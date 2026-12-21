@@ -4373,13 +4373,24 @@
       "tests/spatial_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "SPATIAL_EDGE_OK TRIALS=51200" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
 
-;; Checks strict distribution builds, cross-target bit parity, and bounded malformed-input handling.
+;; Checks strict distribution builds, cross-target bit parity, hot-kernel opt-notes gates, and bounded edge handling.
 (def- run-dist-copula ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "dist_mvn" "dist_copula" "dist_evt"))
     (run-reject-check repo-dir alien tmp-dir "dist-opaque-limits.aln" "dist_mvn raw limits constructor is private"
       "(import dist_mvn :as d)\n(def main () (d/make-distlimits 32 32))\n" "not exported")
+    (run-marker-check repo-dir "dist_evt hot kernels --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib"
+        "--file" "tests/dist_copula_test.aln"
+        "--opt-notes-fn"
+        "dist_evt/likelihood-gev,dist_evt/likelihood-gpd,dist_evt/likelihood-gev0,dist_evt/likelihood-gpd0,dist_evt/score-hess-gev!,dist_evt/score-hess-gpd!,dist_evt/score-hess-gev0!,dist_evt/score-hess-gpd0!")
+      nil nil)
+    (run-marker-check repo-dir "dist_copula evt_mle hot kernels --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib"
+        "--file" "bench/dist_copula/alien_arm.aln"
+        "--opt-notes-fn" "b_evt_loss,quant_math/qk-log1p,ml.math_pure/exp-k")
+      nil nil)
     (transcript-parity repo-dir alien tmp-dir "dist_copula" "tests/dist_copula_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "distributed probability and EVT 51,200 edge cases"
       "tests/dist_copula_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
