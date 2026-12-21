@@ -1,8 +1,8 @@
 ;; Are We Fast Yet: Havlak (faithful port of smarr/are-we-fast-yet)
 ;; Havlak loop recognition over a 5,213-node CFG with Union-Find path compression,
-;; iterative DFS, unpacked absolute-offset CSR adjacency graph, and LoopStructureGraph
-;; nesting calculation using stride-8 DFS coordinates, direct edge/pool cursors,
-;; shared bph/lp slot, and 100% __pwf zero-alloc hot loops (<= 6 register args).
+;; iterative DFS, unpacked plain-i32 absolute-offset CSR adjacency graph, L1d-resident
+;; contiguous `num[0..size)` array, unpacked `i32` LoopStructureGraph `bbs`, and
+;; 100% __pwf zero-alloc hot loops (<= 6 register args).
 
 ;; Copy `cnt` i32 slots from borrowed `src[s-off..]` into unique `dst[d-off..]`.
 (def- copy-i32 ((dst !i32-vec) (d-off i64) (src &i32-vec) (s-off i64) (cnt i64)) -> !i32-vec
@@ -10,85 +10,96 @@
     dst
     (copy-i32 (i32-vec-set dst d-off (i32-vec-ref src s-off)) (fx+ d-off 1) src (fx+ s-off 1) (fx- cnt 1))))
 
-;; Pack two 15-bit non-negative ints (0..32767) into one signed i32 (`lo | (hi << 15)`).
-(def- pk15 ((lo i64) (hi i64)) -> i64
-  (fxor lo (fxshl hi 15)))
-
-;; Extract low 15-bit half of a `pk15` word.
-(def- lo15 ((w i64)) -> i64
-  (fxand w 32767))
-
-;; Extract high 15-bit half of a non-negative `pk15` word (`0 <= lo, hi < 32768`).
-(def- hi15 ((w i64)) -> i64
-  (fxshr w 15))
-
 ;; Extract low 16-bit unsigned lane (0..65535) from a signed i32 word.
 (def- lo16 ((w i64)) -> i64
   (fxand w 65535))
 
 ;; ---------------------------------------------------------------------------
-;; ControlFlowGraph builder (!i32-vec) + unpacked absolute-offset CSR (!i32-vec)
+;; ControlFlowGraph builder (!i32-vec, unpacked 32-bit links) + unpacked plain-i32 CSR (!i32-vec)
+;; Builder header slots 0..15:
+;;   0: nn  1: start+1  2: ne  3: max-n  4: max-e  5: b-ohd  6: b-otl  7: b-ihd
+;;   8: b-itl  9: b-ex  10: tmp-ret  11: n-slots (= max-id + 1)  12: b-odst  13: b-onxt  14: b-isrc  15: b-inxt
 ;; CSR header slots 0..7:
-;;   0: nn  1: start+1  2: ne  3: b-in-off (= 9 + nn)  4: b-out-dst  5: b-in-src
-;; `out-off[0..nn]` at `8 + u` store absolute offsets into `cfg` (`b-out-dst + pos`).
-;; `in-off[0..nn]` at `b-in-off + u` store absolute offsets into `cfg` (`b-in-src + pos`).
+;;   0: nn  1: start+1  2: ne  3: b-in-off (= 9 + n-slots)  4: b-out-dst (= 10 + 2*n-slots)  5: b-in-src (= b-out-dst + ne)
+;;   6: tmp cursor during build  7: n-slots (= max-id + 1)
+;; `out-off[0..n-slots]` at `8 + u` store plain i32 absolute offsets into `cfg` (`b-out-dst + pos`).
+;; `in-off[0..n-slots]` at `b-in-off + u` store plain i32 absolute offsets into `cfg` (`b-in-src + pos`).
+;; `out-dst` at `b-out-dst..` and `in-src` at `b-in-src..` store plain i32 node ids (zero masking/shifting).
 ;; ---------------------------------------------------------------------------
 
-;; Allocate an empty CFG builder arena with room for `max-n` nodes and `max-e` edges.
+;; Allocate an empty CFG builder arena with room for `max-n` node slots and `max-e` edges (full 32-bit links).
 (def- cfg-make ((max-n i64) (max-e i64)) -> !i32-vec
   (let* ((ex-w (fxshr (fx+ max-n 15) 4))
-         (b-hd 12)
-         (b-tl (fx+ b-hd max-n))
-         (b-ex (fx+ b-tl max-n))
-         (b-out (fx+ b-ex ex-w))
-         (b-in (fx+ b-out max-e))
-         (tot (fx+ b-in max-e))
+         (b-ohd 16)
+         (b-otl (fx+ b-ohd max-n))
+         (b-ihd (fx+ b-otl max-n))
+         (b-itl (fx+ b-ihd max-n))
+         (b-ex (fx+ b-itl max-n))
+         (b-odst (fx+ b-ex ex-w))
+         (b-onxt (fx+ b-odst max-e))
+         (b-isrc (fx+ b-onxt max-e))
+         (b-inxt (fx+ b-isrc max-e))
+         (tot (fx+ b-inxt max-e))
          ((a0 !i32-vec) (i32-vec-make tot 0))
          ((a1 !i32-vec) (i32-vec-set a0 3 max-n))
          ((a2 !i32-vec) (i32-vec-set a1 4 max-e))
-         ((a3 !i32-vec) (i32-vec-set a2 5 b-hd))
-         ((a4 !i32-vec) (i32-vec-set a3 6 b-tl))
-         ((a5 !i32-vec) (i32-vec-set a4 7 b-ex))
-         ((a6 !i32-vec) (i32-vec-set a5 8 b-out)))
-    (i32-vec-set a6 9 b-in)))
+         ((a3 !i32-vec) (i32-vec-set a2 5 b-ohd))
+         ((a4 !i32-vec) (i32-vec-set a3 6 b-otl))
+         ((a5 !i32-vec) (i32-vec-set a4 7 b-ihd))
+         ((a6 !i32-vec) (i32-vec-set a5 8 b-itl))
+         ((a7 !i32-vec) (i32-vec-set a6 9 b-ex))
+         ((a8 !i32-vec) (i32-vec-set a7 12 b-odst))
+         ((a9 !i32-vec) (i32-vec-set a8 13 b-onxt))
+         ((a10 !i32-vec) (i32-vec-set a9 14 b-isrc)))
+    (i32-vec-set a10 15 b-inxt)))
 
-;; Grow compact CFG builder arena when node or edge capacity is reached.
+;; Grow CFG builder arena when node-slot or edge capacity is reached.
 (def- cfg-grow ((old &i32-vec) (need-n i64) (need-e i64)) -> !i32-vec
   (let* ((on (i32-vec-ref old 3))
          (oe (i32-vec-ref old 4))
          (nn (if (fx> need-n on) (let ((d (fx* on 2))) (if (fx> need-n d) need-n d)) on))
          (ne (if (fx> need-e oe) (let ((d (fx* oe 2))) (if (fx> need-e d) need-e d)) oe))
          ((g0 !i32-vec) (cfg-make nn ne))
-         (g-hd (i32-vec-ref g0 5)) (g-tl (i32-vec-ref g0 6)) (g-ex (i32-vec-ref g0 7))
-         (g-out (i32-vec-ref g0 8)) (g-in (i32-vec-ref g0 9))
+         (g-ohd (i32-vec-ref g0 5)) (g-otl (i32-vec-ref g0 6))
+         (g-ihd (i32-vec-ref g0 7)) (g-itl (i32-vec-ref g0 8)) (g-ex (i32-vec-ref g0 9))
+         (g-odst (i32-vec-ref g0 12)) (g-onxt (i32-vec-ref g0 13))
+         (g-isrc (i32-vec-ref g0 14)) (g-inxt (i32-vec-ref g0 15))
          (ec (i32-vec-ref old 2))
          (oex (fxshr (fx+ on 15) 4))
          ((g1 !i32-vec) (i32-vec-set g0 0 (i32-vec-ref old 0)))
          ((g2 !i32-vec) (i32-vec-set g1 1 (i32-vec-ref old 1)))
          ((g3 !i32-vec) (i32-vec-set g2 2 ec))
          ((g4 !i32-vec) (i32-vec-set g3 10 (i32-vec-ref old 10)))
-         ((g5 !i32-vec) (copy-i32 g4 g-hd old (i32-vec-ref old 5) on))
-         ((g6 !i32-vec) (copy-i32 g5 g-tl old (i32-vec-ref old 6) on))
-         ((g7 !i32-vec) (copy-i32 g6 g-ex old (i32-vec-ref old 7) oex))
-         ((g8 !i32-vec) (copy-i32 g7 g-out old (i32-vec-ref old 8) ec)))
-    (copy-i32 g8 g-in old (i32-vec-ref old 9) ec)))
+         ((g5 !i32-vec) (i32-vec-set g4 11 (i32-vec-ref old 11)))
+         ((g6 !i32-vec) (copy-i32 g5 g-ohd old (i32-vec-ref old 5) on))
+         ((g7 !i32-vec) (copy-i32 g6 g-otl old (i32-vec-ref old 6) on))
+         ((g8 !i32-vec) (copy-i32 g7 g-ihd old (i32-vec-ref old 7) on))
+         ((g9 !i32-vec) (copy-i32 g8 g-itl old (i32-vec-ref old 8) on))
+         ((g10 !i32-vec) (copy-i32 g9 g-ex old (i32-vec-ref old 9) oex))
+         ((g11 !i32-vec) (copy-i32 g10 g-odst old (i32-vec-ref old 12) ec))
+         ((g12 !i32-vec) (copy-i32 g11 g-onxt old (i32-vec-ref old 13) ec))
+         ((g13 !i32-vec) (copy-i32 g12 g-isrc old (i32-vec-ref old 14) ec)))
+    (copy-i32 g13 g-inxt old (i32-vec-ref old 15) ec)))
 
-;; Create BasicBlock `name` if absent; sets `start-node+1` when the first node is added.
+;; Create BasicBlock `name` if absent; updates `n-slots` (`max-id + 1`) and `start-node+1`.
 (def- cfg-create-node ((cfg !i32-vec) (name i64)) -> !i32-vec
   (let* (((c0 !i32-vec) (if (fx>= name (i32-vec-ref cfg 3))
                           (cfg-grow cfg (fx+ name 1) (i32-vec-ref cfg 4))
                           cfg))
-         (wi (fx+ (i32-vec-ref c0 7) (fxshr name 4)))
+         (wi (fx+ (i32-vec-ref c0 9) (fxshr name 4)))
          (bit (fxshl 1 (fxand name 15)))
          (w (i32-vec-ref c0 wi)))
     (if (not (fx= (fxand w bit) 0))
       c0
       (let* ((nn (fx+ (i32-vec-ref c0 0) 1))
+             (ns (i32-vec-ref c0 11))
+             (ns1 (if (fx>= name ns) (fx+ name 1) ns))
              ((c1 !i32-vec) (i32-vec-set c0 wi (fxor w bit)))
-             ((c2 !i32-vec) (i32-vec-set c1 0 nn)))
-        (if (fx= nn 1) (i32-vec-set c2 1 (fx+ name 1)) c2)))))
+             ((c2 !i32-vec) (i32-vec-set c1 0 nn))
+             ((c3 !i32-vec) (i32-vec-set c2 11 ns1)))
+        (if (fx= nn 1) (i32-vec-set c3 1 (fx+ name 1)) c3)))))
 
-;; Append directed BasicBlockEdge `from -> to` in FIFO order on both out/in adjacency lists.
+;; Append directed BasicBlockEdge `from -> to` in FIFO order on unpacked 32-bit out/in adjacency lists.
 (def- cfg-add-edge ((cfg !i32-vec) (from i64) (to i64)) -> !i32-vec
   (let* (((c0 !i32-vec) (cfg-create-node (cfg-create-node cfg from) to))
          (e (i32-vec-ref c0 2))
@@ -96,94 +107,89 @@
                           (cfg-grow c0 (i32-vec-ref c0 3) (fx+ e 1))
                           c0))
          (e1 (fx+ e 1))
-         (b-hd (i32-vec-ref c1 5))
-         (b-tl (i32-vec-ref c1 6))
-         (b-out (i32-vec-ref c1 8))
-         (b-in (i32-vec-ref c1 9))
-         (otf (i32-vec-ref c1 (fx+ b-tl from)))
-         (ot (lo15 otf))
+         (b-ohd (i32-vec-ref c1 5))
+         (b-otl (i32-vec-ref c1 6))
+         (b-ihd (i32-vec-ref c1 7))
+         (b-itl (i32-vec-ref c1 8))
+         (b-odst (i32-vec-ref c1 12))
+         (b-onxt (i32-vec-ref c1 13))
+         (b-isrc (i32-vec-ref c1 14))
+         (b-inxt (i32-vec-ref c1 15))
+         (ot (i32-vec-ref c1 (fx+ b-otl from)))
          ((c2 !i32-vec) (i32-vec-set c1 2 e1))
-         ((c3 !i32-vec) (i32-vec-set c2 (fx+ b-out e) to))
-         ((c4 !i32-vec)
-          (if (fx= ot 0)
-            (let ((hf (i32-vec-ref c3 (fx+ b-hd from))))
-              (i32-vec-set c3 (fx+ b-hd from) (fxor (fxand hf -32768) e1)))
-            (let* ((oi (fx+ b-out (fx- ot 1)))
-                   (ow (i32-vec-ref c3 oi)))
-              (i32-vec-set c3 oi (pk15 (lo15 ow) e1)))))
-         ((c5 !i32-vec) (i32-vec-set c4 (fx+ b-tl from) (fxor (fxand otf -32768) e1)))
-         (itt (i32-vec-ref c5 (fx+ b-tl to)))
-         (it (hi15 itt))
-         ((c6 !i32-vec) (i32-vec-set c5 (fx+ b-in e) from))
-         ((c7 !i32-vec)
-          (if (fx= it 0)
-            (let ((ht (i32-vec-ref c6 (fx+ b-hd to))))
-              (i32-vec-set c6 (fx+ b-hd to) (pk15 (lo15 ht) e1)))
-            (let* ((ii (fx+ b-in (fx- it 1)))
-                   (iw (i32-vec-ref c6 ii)))
-              (i32-vec-set c6 ii (pk15 (lo15 iw) e1))))))
-    (i32-vec-set c7 (fx+ b-tl to) (pk15 (lo15 itt) e1))))
+         ((c3 !i32-vec) (i32-vec-set c2 (fx+ b-odst e) to))
+         ((c4 !i32-vec) (if (fx= ot 0)
+                          (i32-vec-set c3 (fx+ b-ohd from) e1)
+                          (i32-vec-set c3 (fx+ b-onxt (fx- ot 1)) e1)))
+         ((c5 !i32-vec) (i32-vec-set c4 (fx+ b-otl from) e1))
+         (it (i32-vec-ref c5 (fx+ b-itl to)))
+         ((c6 !i32-vec) (i32-vec-set c5 (fx+ b-isrc e) from))
+         ((c7 !i32-vec) (if (fx= it 0)
+                          (i32-vec-set c6 (fx+ b-ihd to) e1)
+                          (i32-vec-set c6 (fx+ b-inxt (fx- it 1)) e1))))
+    (i32-vec-set c7 (fx+ b-itl to) e1)))
 
-;; Copy outgoing chain into low 15-bit lane of `dst[pos..]`, storing next cursor in dst[5].
-(def- csr-copy-out ((dst !i32-vec) (bld &i32-vec) (b-out i64) (e1 i64) (pos i64)) -> !i32-vec
+;; Copy outgoing chain into plain i32 `dst[pos..]`, storing next cursor in `dst[6]`.
+(def- csr-copy-out ((dst !i32-vec) (bld &i32-vec) (b-odst i64) (b-onxt i64) (e1 i64) (pos i64)) -> !i32-vec
   (if (fx= e1 0)
-    (i32-vec-set dst 5 pos)
-    (let* ((ew (i32-vec-ref bld (fx+ b-out (fx- e1 1))))
-           ((d1 !i32-vec) (i32-vec-set dst pos (lo15 ew))))
-      (csr-copy-out d1 bld b-out (hi15 ew) (fx+ pos 1)))))
+    (i32-vec-set dst 6 pos)
+    (let* ((idx (fx- e1 1))
+           ((d1 !i32-vec) (i32-vec-set dst pos (i32-vec-ref bld (fx+ b-odst idx)))))
+      (csr-copy-out d1 bld b-odst b-onxt (i32-vec-ref bld (fx+ b-onxt idx)) (fx+ pos 1)))))
 
-;; Copy incoming chain into high 15-bit lane of `dst[pos..]`, storing next cursor in dst[5].
-(def- csr-copy-in ((dst !i32-vec) (bld &i32-vec) (b-in i64) (e1 i64) (pos i64)) -> !i32-vec
+;; Copy incoming chain into plain i32 `dst[pos..]`, storing next cursor in `dst[6]`.
+(def- csr-copy-in ((dst !i32-vec) (bld &i32-vec) (b-isrc i64) (b-inxt i64) (e1 i64) (pos i64)) -> !i32-vec
   (if (fx= e1 0)
-    (i32-vec-set dst 5 pos)
-    (let* ((ew (i32-vec-ref bld (fx+ b-in (fx- e1 1))))
-           (cur (i32-vec-ref dst pos))
-           ((d1 !i32-vec) (i32-vec-set dst pos (pk15 cur (lo15 ew)))))
-      (csr-copy-in d1 bld b-in (hi15 ew) (fx+ pos 1)))))
+    (i32-vec-set dst 6 pos)
+    (let* ((idx (fx- e1 1))
+           ((d1 !i32-vec) (i32-vec-set dst pos (i32-vec-ref bld (fx+ b-isrc idx)))))
+      (csr-copy-in d1 bld b-isrc b-inxt (i32-vec-ref bld (fx+ b-inxt idx)) (fx+ pos 1)))))
 
-;; Populate absolute outgoing CSR offsets (`lo15(cfg[8+u])`) and targets (`lo15(cfg[pos])`).
-(def- csr-fill-out ((dst !i32-vec) (bld &i32-vec) (u i64) (nn i64) (pos i64)) -> !i32-vec
+;; Populate unpacked plain-i32 absolute outgoing CSR offsets (`cfg[8+u]`) and targets (`cfg[pos]`).
+(def- csr-fill-out ((dst !i32-vec) (bld &i32-vec) (u i64) (ns i64) (pos i64)) -> !i32-vec
   (let (((d0 !i32-vec) (i32-vec-set dst (fx+ 8 u) pos)))
-    (if (fx>= u nn)
+    (if (fx>= u ns)
       d0
-      (let* ((e1 (lo15 (i32-vec-ref bld (fx+ (i32-vec-ref bld 5) u))))
-             ((d1 !i32-vec) (csr-copy-out d0 bld (i32-vec-ref bld 8) e1 pos))
-             (npos (i32-vec-ref d1 5)))
-        (csr-fill-out d1 bld (fx+ u 1) nn npos)))))
+      (let* ((e1 (i32-vec-ref bld (fx+ (i32-vec-ref bld 5) u)))
+             ((d1 !i32-vec) (csr-copy-out d0 bld (i32-vec-ref bld 12) (i32-vec-ref bld 13) e1 pos))
+             (npos (i32-vec-ref d1 6)))
+        (csr-fill-out d1 bld (fx+ u 1) ns npos)))))
 
-;; Populate absolute incoming CSR offsets (`hi15(cfg[8+u])`) and sources (`hi15(cfg[pos])`).
-(def- csr-fill-in ((dst !i32-vec) (bld &i32-vec) (u i64) (nn i64) (pos i64)) -> !i32-vec
-  (let* ((cur (i32-vec-ref dst (fx+ 8 u)))
-         ((d0 !i32-vec) (i32-vec-set dst (fx+ 8 u) (pk15 cur pos))))
-    (if (fx>= u nn)
+;; Populate unpacked plain-i32 absolute incoming CSR offsets (`cfg[b-in-off+u]`) and sources (`cfg[pos]`).
+(def- csr-fill-in ((dst !i32-vec) (bld &i32-vec) (b-in-off i64) (u i64) (ns i64) (pos i64)) -> !i32-vec
+  (let (((d0 !i32-vec) (i32-vec-set dst (fx+ b-in-off u) pos)))
+    (if (fx>= u ns)
       d0
-      (let* ((e1 (hi15 (i32-vec-ref bld (fx+ (i32-vec-ref bld 5) u))))
-             ((d1 !i32-vec) (csr-copy-in d0 bld (i32-vec-ref bld 9) e1 pos))
-             (npos (i32-vec-ref d1 5)))
-        (csr-fill-in d1 bld (fx+ u 1) nn npos)))))
+      (let* ((e1 (i32-vec-ref bld (fx+ (i32-vec-ref bld 7) u)))
+             ((d1 !i32-vec) (csr-copy-in d0 bld (i32-vec-ref bld 14) (i32-vec-ref bld 15) e1 pos))
+             (npos (i32-vec-ref d1 6)))
+        (csr-fill-in d1 bld b-in-off (fx+ u 1) ns npos)))))
 
-;; Freeze CFG builder `bld` into paired-lane absolute-offset CSR (`52.2 KiB` for 5,213 nodes / 7,836 edges).
+;; Freeze CFG builder `bld` into unpacked plain-i32 absolute-offset CSR supporting >32768 edges and sparse node IDs.
 (def- cfg-to-csr ((bld &i32-vec)) -> !i32-vec
   (let* ((nn (i32-vec-ref bld 0))
+         (ns (i32-vec-ref bld 11))
          (ne (i32-vec-ref bld 2))
-         (b-edg (fx+ 9 nn))
-         (tot (fx+ b-edg ne)))
-    (if (fx> tot 32767)
-      (error "Havlak CSR exceeds 15-bit packed offset limit")
-      (let* (((c0 !i32-vec) (i32-vec-make tot 0))
-             ((c1 !i32-vec) (i32-vec-set c0 0 nn))
-             ((c2 !i32-vec) (i32-vec-set c1 1 (i32-vec-ref bld 1)))
-             ((c3 !i32-vec) (i32-vec-set c2 2 ne))
-             ((c4 !i32-vec) (i32-vec-set c3 3 8))
-             ((c5 !i32-vec) (i32-vec-set c4 4 b-edg))
-             ((c6 !i32-vec) (csr-fill-out c5 bld 0 nn b-edg)))
-        (csr-fill-in c6 bld 0 nn b-edg)))))
+         (b-in-off (fx+ 9 ns))
+         (b-out-dst (fx+ (fx+ b-in-off ns) 1))
+         (b-in-src (fx+ b-out-dst ne))
+         (tot (fx+ b-in-src ne))
+         ((c0 !i32-vec) (i32-vec-make tot 0))
+         ((c1 !i32-vec) (i32-vec-set c0 0 nn))
+         ((c2 !i32-vec) (i32-vec-set c1 1 (i32-vec-ref bld 1)))
+         ((c3 !i32-vec) (i32-vec-set c2 2 ne))
+         ((c4 !i32-vec) (i32-vec-set c3 3 b-in-off))
+         ((c5 !i32-vec) (i32-vec-set c4 4 b-out-dst))
+         ((c6 !i32-vec) (i32-vec-set c5 5 b-in-src))
+         ((c7 !i32-vec) (i32-vec-set c6 7 ns))
+         ((c8 !i32-vec) (csr-fill-out c7 bld 0 ns b-out-dst)))
+    (csr-fill-in c8 bld b-in-off 0 ns b-in-src)))
 
 ;; ---------------------------------------------------------------------------
-;; Compact LoopStructureGraph arena (!i32-vec, flat i32 basicBlocks, 1 word/loop)
+;; Compact LoopStructureGraph arena (!i32-vec, 1 word/loop; 2 u16 basicBlocks/word for ids <= 65535, 1 i32/word when wide=1)
 ;; Header slots 0..7:
 ;;   0: loop-counter  1: max-loops  2: bb-cnt  3: max-bbs
-;;   4: b-lp (= 8)    5: b-bb       6: retry   7: last-loop
+;;   4: b-lp (= 8)    5: b-bb       6: retry   7: wide-bb (0 = packed u16, 1 = full i32 for sparse ids > 65535)
 ;; Each loop slot in b-lp packs (all non-negative within signed 31-bit i32):
 ;;   bits  0..15: par1 (1-based parent loop id; 0 = none; supports < 65,535 loops)
 ;;   bits 16..17: flg  (bit 16 = isReducible, bit 17 = isRoot)
@@ -191,9 +197,9 @@
 ;;   bits 24..30: dep  (depthLevel, 0..127)
 ;; ---------------------------------------------------------------------------
 
-;; Allocate a compact LoopStructureGraph with artificial root loop 0 (2 u16 basicBlocks per i32 word).
-(def- lsg-make ((max-l i64) (max-bbs i64)) -> !i32-vec
-  (let* ((bb-w (fxshr (fx+ max-bbs 1) 1))
+;; Allocate a LoopStructureGraph with artificial root loop 0 (`wide = 0` packs 2 u16 bbs/word; `wide = 1` stores 1 i32/bb).
+(def- lsg-make-w ((max-l i64) (max-bbs i64) (wide i64)) -> !i32-vec
+  (let* ((bb-w (if (fx= wide 0) (fxshr (fx+ max-bbs 1) 1) max-bbs))
          (b-lp 8)
          (b-bb (fx+ b-lp max-l))
          (tot (fx+ b-bb bb-w))
@@ -202,34 +208,65 @@
          ((a2 !i32-vec) (i32-vec-set a1 1 max-l))
          ((a3 !i32-vec) (i32-vec-set a2 3 max-bbs))
          ((a4 !i32-vec) (i32-vec-set a3 4 b-lp))
-         ((a5 !i32-vec) (i32-vec-set a4 5 b-bb)))
-    (i32-vec-set a5 b-lp (fxshl 3 16))))
+         ((a5 !i32-vec) (i32-vec-set a4 5 b-bb))
+         ((a6 !i32-vec) (i32-vec-set a5 7 wide)))
+    (i32-vec-set a6 b-lp (fxshl 3 16))))
 
-;; Append one 16-bit BasicBlock id `bb` at index `bi` into packed u16 stream `lsg[b-bb..]`.
-(def- lsg-put-bb ((lsg !i32-vec) (b-bb i64) (bi i64) (bb i64)) -> !i32-vec
-  (let ((wi (fx+ b-bb (fxshr bi 1))))
-    (if (fx= (fxand bi 1) 0)
-      (i32-vec-set lsg wi bb)
-      (let ((lo (i32-vec-ref lsg wi))
-            (hi (if (fx>= bb 32768) (fx- bb 65536) bb)))
-        (i32-vec-set lsg wi (fxor lo (fxshl hi 16)))))))
+;; Allocate a compact LoopStructureGraph with artificial root loop 0 (2 u16 basicBlocks per i32 word).
+(def- lsg-make ((max-l i64) (max-bbs i64)) -> !i32-vec
+  (lsg-make-w max-l max-bbs 0))
 
-;; Grow LoopStructureGraph arena while preserving all loops and packed u16 basicBlocks entries.
-(def- lsg-grow ((old &i32-vec) (need-l i64) (need-b i64)) -> !i32-vec
+;; Unpack `n` packed u16 basicBlocks from `src[sb..]` into wide i32 slots `dst[db..]`.
+(def- lsg-unpack-u16 ((dst !i32-vec) (db i64) (src &i32-vec) (sb i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let* ((w (i32-vec-ref src (fx+ sb (fxshr i 1))))
+           (v (if (fx= (fxand i 1) 0) (fxand w 65535) (fxand (fxshr w 16) 65535))))
+      (lsg-unpack-u16 (i32-vec-set dst (fx+ db i) v) db src sb (fx+ i 1) n))))
+
+;; Grow (and optionally widen) LoopStructureGraph arena while preserving all loops and basicBlocks entries.
+(def- lsg-grow-w ((old &i32-vec) (need-l i64) (need-b i64) (wide i64)) -> !i32-vec
   (let* ((ol (i32-vec-ref old 1))
          (ob (i32-vec-ref old 3))
+         (ow (i32-vec-ref old 7))
+         (nw (if (or (not (fx= ow 0)) (not (fx= wide 0))) 1 0))
          (nl (if (fx> need-l ol) (let ((d (fx* ol 2))) (if (fx> need-l d) need-l d)) ol))
          (nb (if (fx> need-b ob) (let ((d (fx* ob 2))) (if (fx> need-b d) need-b d)) ob))
-         ((g0 !i32-vec) (lsg-make nl nb))
+         ((g0 !i32-vec) (lsg-make-w nl nb nw))
          (g-lp (i32-vec-ref g0 4))
          (g-bb (i32-vec-ref g0 5))
          (lc (i32-vec-ref old 0))
          (bc (i32-vec-ref old 2))
          ((g1 !i32-vec) (i32-vec-set g0 0 lc))
          ((g2 !i32-vec) (i32-vec-set g1 2 bc))
-         ((g3 !i32-vec) (i32-vec-set g2 7 (i32-vec-ref old 7)))
-         ((g4 !i32-vec) (copy-i32 g3 g-lp old (i32-vec-ref old 4) lc)))
-    (copy-i32 g4 g-bb old (i32-vec-ref old 5) (fxshr (fx+ bc 1) 1))))
+         ((g3 !i32-vec) (copy-i32 g2 g-lp old (i32-vec-ref old 4) lc)))
+    (cond
+      ((fx= nw 0) (copy-i32 g3 g-bb old (i32-vec-ref old 5) (fxshr (fx+ bc 1) 1)))
+      ((not (fx= ow 0)) (copy-i32 g3 g-bb old (i32-vec-ref old 5) bc))
+      (t (lsg-unpack-u16 g3 g-bb old (i32-vec-ref old 5) 0 bc)))))
+
+;; Grow LoopStructureGraph arena preserving its current basicBlocks width mode.
+(def- lsg-grow ((old &i32-vec) (need-l i64) (need-b i64)) -> !i32-vec
+  (lsg-grow-w old need-l need-b (i32-vec-ref old 7)))
+
+;; Write one BasicBlock id `bb` into slot `bi` of `lsg` (sign-extended u16 pair in compact mode, lossless i32 in wide mode).
+(def- lsg-set-bb ((lsg !i32-vec) (bi i64) (bb i64)) -> !i32-vec
+  (if (not (fx= (i32-vec-ref lsg 7) 0))
+    (i32-vec-set lsg (fx+ (i32-vec-ref lsg 5) bi) bb)
+    (let* ((off (fx+ (i32-vec-ref lsg 5) (fxshr bi 1)))
+           (w (i32-vec-ref lsg off))
+           (v (lo16 bb)))
+      (if (fx= (fxand bi 1) 0)
+        (i32-vec-set lsg off (fxor (fxand w -65536) v))
+        (let ((hi (if (fx>= v 32768) (fx- (fxshl v 16) 4294967296) (fxshl v 16))))
+          (i32-vec-set lsg off (fxor (fxand w 65535) hi)))))))
+
+;; Read BasicBlock id at slot `bi` of `lsg` in either compact u16 or wide i32 mode.
+(def- lsg-get-bb ((lsg &i32-vec) (bi i64)) -> i64
+  (if (not (fx= (i32-vec-ref lsg 7) 0))
+    (i32-vec-ref lsg (fx+ (i32-vec-ref lsg 5) bi))
+    (let ((w (i32-vec-ref lsg (fx+ (i32-vec-ref lsg 5) (fxshr bi 1)))))
+      (if (fx= (fxand bi 1) 0) (fxand w 65535) (fxand (fxshr w 16) 65535)))))
 
 ;; Attach every unparented non-root loop to artificial root loop 0.
 (def- lsg-link-roots ((lsg !i32-vec) (i i64) (lc i64)) -> !i32-vec
@@ -278,72 +315,85 @@
     (lsg-nest-up l2 1 lc)))
 
 ;; ---------------------------------------------------------------------------
-;; Stride-8 HavlakLoopFinder arena (!i32-vec `f`, 250.5 KiB < 256 KiB for 5,213 nodes)
-;; DFS ids are represented directly as stride-8 offsets `16 + (k << 3)` (`16, 24, ...`),
-;; eliminating shifts and +1/-1 offsets across DFS, Step b, Union-Find, Step c/d/e, and LSG.
-;; Edge handles `eo` are direct indices into `f` (`>= b-e >= 16`; `0` = null).
+;; HavlakLoopFinder arena (!i32-vec `f`, contiguous L1d-resident `num` + stride-8 DFS nodes)
+;; Contiguous `num[0..size)` lives at `f[16 .. 16 + size)` (20.8 KiB = 100% L1d-resident, zero shifts!).
+;; DFS ids are represented directly as stride-8 offsets `b-dfs + (k << 3)` (`b-dfs = 16 + ((size + 7) & -8)`).
+;; Edge handles `eo` are direct indices into `f` (`>= b-e`; `0` = null).
 ;; Header slots 0..15:
-;;   0: w-lim (= 16 + 8*size)  1: pool-epoch (> w-lim)  2: pl-end  3: find-res
+;;   0: w-lim (= b-dfs + 8*size)  1: pool-epoch (1, 2, ...)  2: pl-end  3: find-res
 ;;   4: status (0=ok, 1=abort, 2=grow)  5: eo-cur  6: eo-lim  7: b-pl
-;;   8: b-e  9: dfs-sp (3-word DFS stack cursor starting at `b-pl`)
-;; Per-node stride-8 block at DFS offset `w` (or CFG node offset `16 + (u << 3)` for `num`):
-;;   +0: num (0=unvisited, else DFS offset) / pstamp (epochs > w-lim)
-;;   +1: nst (dedup epoch = `w` in Step b) / hdr (Step c)
-;;   +2: tynb (bits 0..2 = type, bits 3.. = nonBackPreds count)
-;;   +3: lst  (DFS last offset)
-;;   +4: par  (Union-Find parent DFS offset)
-;;   +5: bb   (1-based BasicBlock id for DFS offset `w`)
-;;   +6: bph  (Step b/c backPreds head; overwritten with 1-based `lp[w]` after Step c visits `w`)
-;;   +7: nbh  (nonBackPreds list head)
+;;   8: b-e  9: dfs-sp (3-word DFS stack cursor starting at `b-pl`)  10: b-dfs  11: irred-w (last stamped header)
+;; Per-node stride-8 block at DFS offset `w` (`b-dfs, b-dfs + 8, ...`), laid out so all hot pairs are adjacent:
+;;   +0: pstamp (dedicated epoch 1, 2, ... -- adjacent to `par` for coalesced BCE in Step d/e)
+;;   +1: par    (Union-Find parent DFS offset -- adjacent to `pstamp` and `hdr`)
+;;   +2: nst    (Step b dedup epoch = `w`) / hdr (Step c -- adjacent to `par` for coalesced BCE in `set-loop-attrs-f`)
+;;   +3: bb     (1-based BasicBlock id -- adjacent to `bph/lp` for coalesced BCE in `set-loop-attrs-lsg` and Step c)
+;;   +4: bph    (Step b/c backPreds head; overwritten with 1-based `lp[w]` after Step c visits `w`)
+;;   +5: lst    (DFS last offset)
+;;   +6: tynb   (bits 0..2 = type, bits 3.. = nonBackPreds count -- adjacent to `nbh` for coalesced BCE in Step b/e)
+;;   +7: nbh    (nonBackPreds list head)
 ;; Trailing regions:
 ;;   `b-pl`: 3-word `(uid, nei, e-end)` DFS stack during Step a, then `nodePool` (`size` i32s)
 ;;   `b-e`:  interleaved `(v, next)` edge pool (`e-cap * 2` i32s; unused during Step a)
 ;; ---------------------------------------------------------------------------
 
-;; Allocate a stride-8 HavlakLoopFinder arena sized to `size` nodes and `e-cap` edges (at least `size` for DFS stack).
-(def- finder-make ((size i64) (e-cap i64)) -> !i32-vec
+;; Allocate a HavlakLoopFinder arena with contiguous `num[0..n-slots)` at `16..` and `size` stride-8 DFS nodes at `b-dfs..`.
+(def- finder-make ((size i64) (n-slots i64) (e-cap i64)) -> !i32-vec
   (let* ((ec (if (fx> e-cap size) e-cap size))
-         (w-lim (fx+ 16 (fxshl size 3)))
+         (b-dfs (fx+ 16 (fxand (fx+ n-slots 7) -8)))
+         (w-lim (fx+ b-dfs (fxshl size 3)))
          (b-pl w-lim)
          (b-e (fx+ b-pl size))
          (eo-lim (fx+ b-e (fxshl ec 1)))
          ((f0 !i32-vec) (i32-vec-make eo-lim 0))
          ((f1 !i32-vec) (i32-vec-set f0 0 w-lim))
-         ((f2 !i32-vec) (i32-vec-set f1 1 (fx+ w-lim 1)))
+         ((f2 !i32-vec) (i32-vec-set f1 1 0))
          ((f3 !i32-vec) (i32-vec-set f2 5 b-e))
          ((f4 !i32-vec) (i32-vec-set f3 6 eo-lim))
          ((f5 !i32-vec) (i32-vec-set f4 7 b-pl))
-         ((f6 !i32-vec) (i32-vec-set f5 8 b-e)))
-    (i32-vec-set f6 9 b-pl)))
+         ((f6 !i32-vec) (i32-vec-set f5 8 b-e))
+         ((f7 !i32-vec) (i32-vec-set f6 9 b-pl)))
+    (i32-vec-set f7 10 b-dfs)))
 
-;; Check if `val` is already present in `nonBackPreds[w]` (cold irreducible edge dedup).
-(def- nbp-contains? ((f &i32-vec) (eo i64) (val i64)) -> bool
-  (cond
-    ((fx= eo 0) nil)
-    ((fx= (i32-vec-ref f eo) val) t)
-    (t (nbp-contains? f (i32-vec-ref f (fx+ eo 1)) val))))
+;; Stamp all existing entries of `nonBackPreds[w]` with negative epoch `neg-pe` in `f[u + 0]` once per irreducible header `w`.
+(def- stamp-nbp-list ((f !i32-vec) (cur i64) (neg-pe i64)) -> !i32-vec
+  (if (fx= cur 0)
+    f
+    (let ((u (i32-vec-ref f cur))
+          (nxt (i32-vec-ref f (fx+ cur 1))))
+      (stamp-nbp-list (i32-vec-set f u neg-pe) nxt neg-pe))))
 
-;; Zero-alloc irreducible-loop handler for Step e; sets `f[4]=2` if edge pool must grow.
+;; O(1)-amortized irreducible-loop handler for Step e: stamps `nonBackPreds[w]` once with `-pe` (disjoint from positive
+;; `nodePool` epoch `+pe`, since all nonback preds lie outside `[w, last[w]]`) for O(1) dedup while preserving list order.
 (def- step-e-irred-fast ((f !i32-vec) (w i64) (ydash i64)) -> !i32-vec
-  (let* ((tw (i32-vec-ref f (fx+ w 2)))
-         ((f1 !i32-vec) (i32-vec-set f (fx+ w 2) (fxor (fxand tw -8) 4)))
-         (oldh (i32-vec-ref f1 (fx+ w 7))))
-    (if (nbp-contains? f1 oldh ydash)
-      f1
-      (let ((eo (i32-vec-ref f1 5)))
-        (if (fx>= eo (i32-vec-ref f1 6))
-          (i32-vec-set f1 4 2)
-          (let* (((f2 !i32-vec) (i32-vec-set f1 5 (fx+ eo 2)))
+  (let* ((neg-pe (fx- 0 (i32-vec-ref f 1)))
+         ((f0 !i32-vec)
+          (if (fx= (i32-vec-ref f 11) w)
+            f
+            (let* ((tw (i32-vec-ref f (fx+ w 6)))
+                   (oldh (i32-vec-ref f (fx+ w 7)))
+                   ((fa !i32-vec) (i32-vec-set f (fx+ w 6) (fxor (fxand tw -8) 4)))
+                   ((fb !i32-vec) (i32-vec-set fa 11 w)))
+              (stamp-nbp-list fb oldh neg-pe)))))
+    (if (fx= (i32-vec-ref f0 ydash) neg-pe)
+      f0
+      (let ((eo (i32-vec-ref f0 5)))
+        (if (fx>= eo (i32-vec-ref f0 6))
+          (i32-vec-set f0 4 2)
+          (let* ((oldh (i32-vec-ref f0 (fx+ w 7)))
+                 (tw2 (fx+ (i32-vec-ref f0 (fx+ w 6)) 8))
+                 ((f1 !i32-vec) (i32-vec-set f0 ydash neg-pe))
+                 ((f2 !i32-vec) (i32-vec-set f1 5 (fx+ eo 2)))
                  ((f3 !i32-vec) (i32-vec-set f2 eo ydash))
                  ((f4 !i32-vec) (i32-vec-set f3 (fx+ eo 1) oldh))
-                 ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 7) eo))
-                 (tw2 (fx+ (i32-vec-ref f5 (fx+ w 2)) 8)))
-            (i32-vec-set f5 (fx+ w 2) tw2)))))))
+                 ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 6) tw2)))
+            (i32-vec-set f5 (fx+ w 7) eo)))))))
 
-;; Step a: Compact 6-arg __pwf iterative DFS using stride-8 DFS offsets and flat 3-word `(uid, nei, e-end)` stack at `b-pl`.
+;; Step a: Compact 6-arg __pwf self-tail-recursive iterative DFS using unpacked CSR, contiguous L1d `num[16 + target]`,
+;; and branch-free 3-word `(uid, nei, e-end)` stack at `b-pl` (1 coalesced bounds check per push/pop).
 (def- dfs-loop ((f !i32-vec) (cfg &i32-vec) (uid i64) (ei i64) (e-end i64) (last-id i64)) -> !i32-vec
   (if (fx>= ei e-end)
-    (let* (((f1 !i32-vec) (i32-vec-set f (fx+ uid 3) last-id))
+    (let* (((f1 !i32-vec) (i32-vec-set f (fx+ uid 5) last-id))
            (sp (i32-vec-ref f1 9))
            (b-pl (i32-vec-ref f1 7)))
       (if (fx<= sp b-pl)
@@ -354,9 +404,9 @@
                (pend (i32-vec-ref f1 (fx+ nsp 2)))
                ((f2 !i32-vec) (i32-vec-set f1 9 nsp)))
           (dfs-loop f2 cfg puid pei pend last-id))))
-    (let* ((target (lo15 (i32-vec-ref cfg ei)))
+    (let* ((target (i32-vec-ref cfg ei))
            (nei (fx+ ei 1))
-           (tb (fx+ 16 (fxshl target 3))))
+           (tb (fx+ 16 target)))
       (if (not (fx= (i32-vec-ref f tb) 0))
         (dfs-loop f cfg uid nei e-end last-id)
         (let* ((nid (fx+ last-id 8))
@@ -366,186 +416,300 @@
                ((f3 !i32-vec) (i32-vec-set f2 (fx+ sp 2) e-end))
                ((f4 !i32-vec) (i32-vec-set f3 9 (fx+ sp 3)))
                ((f5 !i32-vec) (i32-vec-set f4 tb nid))
-               ((f6 !i32-vec) (i32-vec-set f5 (fx+ nid 5) (fx+ target 1)))
-               ((f7 !i32-vec) (i32-vec-set f6 (fx+ nid 4) nid))
-               (tstart (lo15 (i32-vec-ref cfg (fx+ 8 target))))
-               (tend (lo15 (i32-vec-ref cfg (fx+ 9 target)))))
+               ((f6 !i32-vec) (i32-vec-set f5 (fx+ nid 1) nid))
+               ((f7 !i32-vec) (i32-vec-set f6 (fx+ nid 3) (fx+ target 1)))
+               (to (fx+ 8 target))
+               (tstart (i32-vec-ref cfg to))
+               (tend (i32-vec-ref cfg (fx+ to 1))))
           (dfs-loop f7 cfg nid tstart tend nid))))))
 
-;; Run Step a (`initAllNodes`): DFS from `start` with initial DFS offset 16.
+;; Run Step a (`initAllNodes`): DFS from `start` with initial DFS offset `b-dfs`.
 (def- init-all-nodes ((f !i32-vec) (cfg &i32-vec) (start i64)) -> !i32-vec
-  (let* (((f1 !i32-vec) (i32-vec-set f (fx+ 16 (fxshl start 3)) 16))
-         ((f2 !i32-vec) (i32-vec-set f1 21 (fx+ start 1)))
-         ((f3 !i32-vec) (i32-vec-set f2 20 16))
-         (s0 (lo15 (i32-vec-ref cfg (fx+ 8 start))))
-         (s1 (lo15 (i32-vec-ref cfg (fx+ 9 start)))))
-    (dfs-loop f3 cfg 16 s0 s1 16)))
+  (let* ((b-dfs (i32-vec-ref f 10))
+         ((f1 !i32-vec) (i32-vec-set f (fx+ 16 start) b-dfs))
+         ((f2 !i32-vec) (i32-vec-set f1 (fx+ b-dfs 1) b-dfs))
+         ((f3 !i32-vec) (i32-vec-set f2 (fx+ b-dfs 3) (fx+ start 1)))
+         (to (fx+ 8 start))
+         (s0 (i32-vec-ref cfg to))
+         (s1 (i32-vec-ref cfg (fx+ to 1))))
+    (dfs-loop f3 cfg b-dfs s0 s1 b-dfs)))
 
-;; Step b (`identifyEdges`): fused 6-arg __pwf loop over paired-lane absolute-offset CSR incoming edges (`epoch = w`).
-(def- identify-edges ((f !i32-vec) (cfg &i32-vec) (w i64) (ei i64) (e-end i64) (eo i64)) -> !i32-vec
+;; Cold general Step b inner edge loop for one deferred node `w` (`deg >= 3` or rare `deg == 2`); stores final `eo` in `f[5]`.
+(def- identify-edges-multi ((f !i32-vec) (cfg &i32-vec) (w i64) (ei i64) (e-end i64) (eo i64)) -> !i32-vec
   (if (fx>= ei e-end)
-    (let ((nw (fx+ w 8)))
-      (if (fx>= nw (i32-vec-ref f 0))
-        (i32-vec-set f 5 eo)
-        (let ((nw1 (i32-vec-ref f (fx+ nw 5))))
-          (if (fx= nw1 0)
-            (identify-edges (i32-vec-set f (fx+ nw 2) 5) cfg nw 0 0 eo)
-            (let* (((f1 !i32-vec) (i32-vec-set f (fx+ nw 2) 1))
-                   (ioff (fx+ 7 nw1))
-                   (e0 (hi15 (i32-vec-ref cfg ioff)))
-                   (e1 (hi15 (i32-vec-ref cfg (fx+ ioff 1)))))
-              (identify-edges f1 cfg nw e0 e1 eo))))))
-    (let* ((node-v (hi15 (i32-vec-ref cfg ei)))
-           (v (i32-vec-ref f (fx+ 16 (fxshl node-v 3)))))
+    (i32-vec-set f 5 eo)
+    (let* ((node-v (i32-vec-ref cfg ei))
+           (v (i32-vec-ref f (fx+ 16 node-v))))
       (if (fx= v 0)
-        (identify-edges f cfg w (fx+ ei 1) e-end eo)
-        (let ((last-w (i32-vec-ref f (fx+ w 3))))
+        (identify-edges-multi f cfg w (fx+ ei 1) e-end eo)
+        (let ((last-w (i32-vec-ref f (fx+ w 5))))
           (cond
             ((and (fx<= w v) (fx<= v last-w))
-             (let* ((bph (i32-vec-ref f (fx+ w 6)))
+             (let* ((bph (i32-vec-ref f (fx+ w 4)))
                     ((f1 !i32-vec) (i32-vec-set f eo v))
                     ((f2 !i32-vec) (i32-vec-set f1 (fx+ eo 1) bph))
-                    ((f3 !i32-vec) (i32-vec-set f2 (fx+ w 6) eo)))
-               (identify-edges f3 cfg w (fx+ ei 1) e-end (fx+ eo 2))))
-            ((fx= (i32-vec-ref f (fx+ v 1)) w)
-             (identify-edges f cfg w (fx+ ei 1) e-end eo))
+                    ((f3 !i32-vec) (i32-vec-set f2 (fx+ w 4) eo)))
+               (identify-edges-multi f3 cfg w (fx+ ei 1) e-end (fx+ eo 2))))
+            ((fx= (i32-vec-ref f (fx+ v 2)) w)
+             (identify-edges-multi f cfg w (fx+ ei 1) e-end eo))
             (t
-             (let* ((nbh (i32-vec-ref f (fx+ w 7)))
-                    (tw2 (fx+ (i32-vec-ref f (fx+ w 2)) 8))
-                    ((f1 !i32-vec) (i32-vec-set f (fx+ v 1) w))
+             (let* ((tw (i32-vec-ref f (fx+ w 6)))
+                    (nbh (i32-vec-ref f (fx+ w 7)))
+                    (tw2 (fx+ (fxand tw 268435455) 8))
+                    ((f1 !i32-vec) (i32-vec-set f (fx+ v 2) w))
                     ((f2 !i32-vec) (i32-vec-set f1 eo v))
                     ((f3 !i32-vec) (i32-vec-set f2 (fx+ eo 1) nbh))
-                    ((f4 !i32-vec) (i32-vec-set f3 (fx+ w 7) eo))
-                    ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 2) tw2)))
-               (identify-edges f5 cfg w (fx+ ei 1) e-end (fx+ eo 2))))))))))
+                    ((f4 !i32-vec) (i32-vec-set f3 (fx+ w 6) tw2))
+                    ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 7) eo)))
+               (identify-edges-multi f5 cfg w (fx+ ei 1) e-end (fx+ eo 2))))))))))
+
+;; Drain any deferred `deg >= 3` / rare `deg == 2` nodes recorded in `f[di .. d-end)` after `identify-edges-fast`.
+(def- identify-edges-deferred ((f !i32-vec) (cfg &i32-vec) (di i64) (d-end i64) (b-in-m1 i64) (eo i64)) -> !i32-vec
+  (if (fx>= di d-end)
+    (i32-vec-set f 5 eo)
+    (let* ((w (i32-vec-ref f di))
+           (nw1 (i32-vec-ref f (fx+ w 3)))
+           (ioff (fx+ b-in-m1 nw1))
+           (e0 (i32-vec-ref cfg ioff))
+           (e1 (i32-vec-ref cfg (fx+ ioff 1)))
+           ((f1 !i32-vec) (identify-edges-multi (i32-vec-set f (fx+ w 6) 1) cfg w e0 e1 eo))
+           (neo (i32-vec-ref f1 5)))
+      (identify-edges-deferred f1 cfg (fx+ di 1) d-end b-in-m1 neo))))
+
+;; Step b (`identifyEdges`): 100% call-free 6-arg __pwf sweep over `w = b-dfs .. w-lim` with `b-in-m1` and `w-lim` in registers.
+;; Handles `deg == 0`, `deg == 1`, and common `deg == 2` inline (99.98% of CFG, zero `nst[v]` scatter); defers `deg >= 3` to `f[b-pl..]`.
+(def- identify-edges-fast ((f !i32-vec) (cfg &i32-vec) (w i64) (w-lim i64) (b-in-m1 i64) (eo i64)) -> !i32-vec
+  (if (fx>= w w-lim)
+    (i32-vec-set f 5 eo)
+    (let ((nw1 (i32-vec-ref f (fx+ w 3))))
+      (if (fx= nw1 0)
+        (identify-edges-fast (i32-vec-set f (fx+ w 6) 5) cfg (fx+ w 8) w-lim b-in-m1 eo)
+        (let* ((ioff (fx+ b-in-m1 nw1))
+               (e0 (i32-vec-ref cfg ioff))
+               (e1 (i32-vec-ref cfg (fx+ ioff 1)))
+               (deg (fx- e1 e0)))
+          (cond
+            ((fx= deg 1)
+             (let* ((u1 (i32-vec-ref cfg e0))
+                    (v (i32-vec-ref f (fx+ 16 u1))))
+               (if (fx= v 0)
+                 (identify-edges-fast (i32-vec-set f (fx+ w 6) 1) cfg (fx+ w 8) w-lim b-in-m1 eo)
+                 (let ((last-w (i32-vec-ref f (fx+ w 5))))
+                   (if (and (fx<= w v) (fx<= v last-w))
+                     (let* (((f1 !i32-vec) (i32-vec-set f eo v))
+                            ((f2 !i32-vec) (i32-vec-set f1 (fx+ eo 1) 0))
+                            ((f3 !i32-vec) (i32-vec-set f2 (fx+ w 4) eo))
+                            ((f4 !i32-vec) (i32-vec-set f3 (fx+ w 6) 1)))
+                       (identify-edges-fast f4 cfg (fx+ w 8) w-lim b-in-m1 (fx+ eo 2)))
+                     (let* (((f1 !i32-vec) (i32-vec-set f eo v))
+                            ((f2 !i32-vec) (i32-vec-set f1 (fx+ eo 1) 0))
+                            ((f3 !i32-vec) (i32-vec-set f2 (fx+ w 6) 9))
+                            ((f4 !i32-vec) (i32-vec-set f3 (fx+ w 7) eo)))
+                       (identify-edges-fast f4 cfg (fx+ w 8) w-lim b-in-m1 (fx+ eo 2))))))))
+            ((fx= deg 2)
+             (let* ((u1 (i32-vec-ref cfg e0))
+                    (u2 (i32-vec-ref cfg (fx+ e0 1)))
+                    (v1 (i32-vec-ref f (fx+ 16 u1)))
+                    (v2 (i32-vec-ref f (fx+ 16 u2)))
+                    (last-w (i32-vec-ref f (fx+ w 5)))
+                    (nb1 (and (not (fx= v1 0)) (not (and (fx<= w v1) (fx<= v1 last-w)))))
+                    (bk2 (and (not (fx= v2 0)) (fx<= w v2) (fx<= v2 last-w))))
+               (cond
+                 ((and nb1 bk2)
+                  (let* (((f1 !i32-vec) (i32-vec-set f eo v1))
+                         ((f2 !i32-vec) (i32-vec-set f1 (fx+ eo 1) 0))
+                         ((f3 !i32-vec) (i32-vec-set f2 (fx+ eo 2) v2))
+                         ((f4 !i32-vec) (i32-vec-set f3 (fx+ eo 3) 0))
+                         ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 4) (fx+ eo 2)))
+                         ((f6 !i32-vec) (i32-vec-set f5 (fx+ w 6) 9))
+                         ((f7 !i32-vec) (i32-vec-set f6 (fx+ w 7) eo)))
+                    (identify-edges-fast f7 cfg (fx+ w 8) w-lim b-in-m1 (fx+ eo 4))))
+                 ((and nb1 (not (fx= v2 0)) (not (fx= v2 v1)))
+                  (let* (((f1 !i32-vec) (i32-vec-set f eo v1))
+                         ((f2 !i32-vec) (i32-vec-set f1 (fx+ eo 1) 0))
+                         ((f3 !i32-vec) (i32-vec-set f2 (fx+ eo 2) v2))
+                         ((f4 !i32-vec) (i32-vec-set f3 (fx+ eo 3) eo))
+                         ((f5 !i32-vec) (i32-vec-set f4 (fx+ w 6) 17))
+                         ((f6 !i32-vec) (i32-vec-set f5 (fx+ w 7) (fx+ eo 2))))
+                    (identify-edges-fast f6 cfg (fx+ w 8) w-lim b-in-m1 (fx+ eo 4))))
+                 (t
+                  (let* ((dc (i32-vec-ref f 2))
+                         ((f1 !i32-vec) (i32-vec-set f dc w))
+                         ((f2 !i32-vec) (i32-vec-set f1 2 (fx+ dc 1))))
+                    (identify-edges-fast f2 cfg (fx+ w 8) w-lim b-in-m1 eo))))))
+            ((fx= deg 0)
+             (identify-edges-fast (i32-vec-set f (fx+ w 6) 1) cfg (fx+ w 8) w-lim b-in-m1 eo))
+            (t
+             (let* ((dc (i32-vec-ref f 2))
+                    ((f1 !i32-vec) (i32-vec-set f dc w))
+                    ((f2 !i32-vec) (i32-vec-set f1 2 (fx+ dc 1))))
+               (identify-edges-fast f2 cfg (fx+ w 8) w-lim b-in-m1 eo)))))))))
+
+;; Run full Step b: call-free fast sweep over all nodes, followed by deferred `deg >= 3` handler when needed.
+(def- identify-edges ((f !i32-vec) (cfg &i32-vec) (b-dfs i64) (w-lim i64) (b-e i64)) -> !i32-vec
+  (let* ((b-pl (i32-vec-ref f 7))
+         (b-in-m1 (fx- (i32-vec-ref cfg 3) 1))
+         ((f0 !i32-vec) (i32-vec-set f 2 b-pl))
+         ((f1 !i32-vec) (identify-edges-fast f0 cfg b-dfs w-lim b-in-m1 b-e))
+         (d-end (i32-vec-ref f1 2))
+         (eo1 (i32-vec-ref f1 5)))
+    (if (fx<= d-end b-pl)
+      f1
+      (identify-edges-deferred f1 cfg b-pl d-end b-in-m1 eo1))))
 
 ;; Chase Union-Find parent pointers using stride-8 DFS offsets directly (zero shifts).
 (def- uf-root ((f &i32-vec) (x i64)) -> i64
-  (let ((p (i32-vec-ref f (fx+ x 4))))
+  (let ((p (i32-vec-ref f (fx+ x 1))))
     (if (fx= p x) x (uf-root f p))))
 
 ;; Compress all Union-Find parent pointers along the path from `x` to `root` (zero shifts).
 (def- uf-compress ((f !i32-vec) (x i64) (root i64)) -> !i32-vec
-  (let* ((off (fx+ x 4))
+  (let* ((off (fx+ x 1))
          (p (i32-vec-ref f off)))
     (if (fx= p root)
       f
       (uf-compress (i32-vec-set f off root) p root))))
 
-;; Slow path of Union-Find `findSet` when `par[x] == p != x`; stores root in `f[3]`.
+;; Slow path of Union-Find `findSet` when `par[x] == p != x`; fast-paths 1-hop roots without calling `uf-root`/`uf-compress`.
 (def- uf-find-slow ((f !i32-vec) (x i64) (p i64)) -> !i32-vec
-  (let* ((root (uf-root f p))
-         ((f1 !i32-vec) (if (fx= p root) f (uf-compress f x root))))
-    (i32-vec-set f1 3 root)))
+  (let ((pp (i32-vec-ref f (fx+ p 1))))
+    (if (fx= pp p)
+      (i32-vec-set f 3 p)
+      (let* ((root (uf-root f pp))
+             ((f1 !i32-vec) (uf-compress f x root)))
+        (i32-vec-set f1 3 root)))))
 
-;; Step d (5-arg __pwf): collect unique collapsed backedge sources for header `w` directly into `f[pl-end..]`.
-(def- step-d-walk ((f !i32-vec) (w i64) (eo i64) (pl-end i64) (pe i64)) -> !i32-vec
+;; Cold multi-backedge / self-loop Step d walk (6-arg __pwf); tail-calls `step-e-drain` when done.
+(def- step-d-multi ((f !i32-vec) (w i64) (eo i64) (pl-end i64) (pe i64) (b-pl i64)) -> !i32-vec
   (if (fx= eo 0)
-    (i32-vec-set f 2 pl-end)
+    (let* ((last-w (i32-vec-ref f (fx+ w 5)))
+           ((fe !i32-vec)
+            (if (fx> pl-end b-pl)
+              (let ((tw0 (i32-vec-ref f (fx+ w 6))))
+                (i32-vec-set f (fx+ w 6) (fxor (fxand tw0 -8) 2)))
+              f)))
+      (if (fx<= pl-end b-pl)
+        (i32-vec-set fe 2 pl-end)
+        (step-e-drain fe w (fx- last-w w) b-pl 0 pl-end)))
     (let ((v (i32-vec-ref f eo))
           (nxt (i32-vec-ref f (fx+ eo 1))))
       (if (fx= v w)
-        (let ((tw (i32-vec-ref f (fx+ w 2))))
-          (step-d-walk (i32-vec-set f (fx+ w 2) (fxor (fxand tw -8) 3)) w nxt pl-end pe))
-        (let* ((pv (i32-vec-ref f (fx+ v 4)))
+        (let ((tw (i32-vec-ref f (fx+ w 6))))
+          (step-d-multi (i32-vec-set f (fx+ w 6) (fxor (fxand tw -8) 3)) w nxt pl-end pe b-pl))
+        (let* ((pv (i32-vec-ref f (fx+ v 1)))
                ((f1 !i32-vec) (if (fx= pv v) f (uf-find-slow f v pv)))
                (r (if (fx= pv v) v (i32-vec-ref f1 3))))
           (if (fx= (i32-vec-ref f1 r) pe)
-            (step-d-walk f1 w nxt pl-end pe)
+            (step-d-multi f1 w nxt pl-end pe b-pl)
             (let* (((f2 !i32-vec) (i32-vec-set f1 r pe))
                    ((f3 !i32-vec) (i32-vec-set f2 pl-end r)))
-              (step-d-walk f3 w nxt (fx+ pl-end 1) pe))))))))
+              (step-d-multi f3 w nxt (fx+ pl-end 1) pe b-pl))))))))
 
-;; Step e + worklist (fused 6-arg __pwf, zero shifts, direct `wlh`/`pl-end`/`eo` cursors).
-(def- step-e-drain ((f !i32-vec) (w i64) (last-w i64) (wlh i64) (eo i64) (pl-end i64)) -> !i32-vec
+;; Step e + worklist (compact 6-arg __pwf: `f.len` hoisted, `eo`/`eo+1` and `x+6`/`x+7` coalesced).
+(def- step-e-drain ((f !i32-vec) (w i64) (span i64) (wlh i64) (eo i64) (pl-end i64)) -> !i32-vec
   (if (fx= eo 0)
     (if (fx>= wlh pl-end)
       (i32-vec-set f 2 pl-end)
       (let* ((x (i32-vec-ref f wlh))
-             (nbs (fxshr (i32-vec-ref f (fx+ x 2)) 3)))
+             (tw (i32-vec-ref f (fx+ x 6)))
+             (e0 (i32-vec-ref f (fx+ x 7)))
+             (nbs (fxshr tw 3)))
         (if (fx> nbs 32768)
           (i32-vec-set f 4 1)
-          (let ((e0 (i32-vec-ref f (fx+ x 7))))
-            (step-e-drain f w last-w (fx+ wlh 1) e0 pl-end)))))
+          (step-e-drain f w span (fx+ wlh 1) e0 pl-end))))
     (let* ((iter (i32-vec-ref f eo))
            (nxt (i32-vec-ref f (fx+ eo 1)))
-           (pi (i32-vec-ref f (fx+ iter 4)))
+           (pi (i32-vec-ref f (fx+ iter 1)))
            ((f1 !i32-vec) (if (fx= pi iter) f (uf-find-slow f iter pi)))
-           (ydash (if (fx= pi iter) iter (i32-vec-ref f1 3))))
+           (ydash (if (fx= pi iter) iter (i32-vec-ref f1 3)))
+           (d (fx- ydash w)))
       (cond
-        ((not (and (fx<= w ydash) (fx<= ydash last-w)))
+        ((and (fx> d 0) (fx<= d span))
+         (let ((pe (i32-vec-ref f1 1)))
+           (if (fx= (i32-vec-ref f1 ydash) pe)
+             (step-e-drain f1 w span wlh nxt pl-end)
+             (let* (((f2 !i32-vec) (i32-vec-set f1 ydash pe))
+                    ((f3 !i32-vec) (i32-vec-set f2 pl-end ydash)))
+               (step-e-drain f3 w span wlh nxt (fx+ pl-end 1))))))
+        ((fx= d 0) (step-e-drain f1 w span wlh nxt pl-end))
+        (t
          (let (((f2 !i32-vec) (step-e-irred-fast f1 w ydash)))
            (if (fx= (i32-vec-ref f2 4) 2)
              f2
-             (step-e-drain f2 w last-w wlh nxt pl-end))))
-        ((fx= ydash w) (step-e-drain f1 w last-w wlh nxt pl-end))
-        (t
-         (let ((pe (i32-vec-ref f1 1)))
-           (if (fx= (i32-vec-ref f1 ydash) pe)
-             (step-e-drain f1 w last-w wlh nxt pl-end)
-             (let* (((f2 !i32-vec) (i32-vec-set f1 ydash pe))
-                    ((f3 !i32-vec) (i32-vec-set f2 pl-end ydash)))
-               (step-e-drain f3 w last-w wlh nxt (fx+ pl-end 1))))))))))
+             (step-e-drain f2 w span wlh nxt pl-end))))))))
 
-;; Collapse nodePool entries into header `w` inside finder arena `f` (`hdr`, `par`, and `lp[w]`).
+;; Collapse nodePool entries into header `w` inside finder arena `f` (`par` at +1 and `hdr` at +2 coalesce into 1 BCE).
 (def- set-loop-attrs-f ((f !i32-vec) (w i64) (pi i64) (pl-end i64) (loop1 i64)) -> !i32-vec
   (if (fx>= pi pl-end)
-    (i32-vec-set f (fx+ w 6) loop1)
+    (i32-vec-set f (fx+ w 4) loop1)
     (let* ((nd (i32-vec-ref f pi))
            ((f1 !i32-vec) (i32-vec-set f (fx+ nd 1) w))
-           ((f2 !i32-vec) (i32-vec-set f1 (fx+ nd 4) w)))
+           ((f2 !i32-vec) (i32-vec-set f1 (fx+ nd 2) w)))
       (set-loop-attrs-f f2 w (fx+ pi 1) pl-end loop1))))
 
-;; Link nested child loops or append body BasicBlocks into packed u16 `lsg` (6-arg __pwf).
+;; Link nested child loops or append body BasicBlocks into packed u16 `lsg` basicBlocks stream (6-arg __pwf).
+;; `bb` (+3) and `lp` (+4) are adjacent for a single coalesced bounds check per pool entry.
 (def- set-loop-attrs-lsg ((f &i32-vec) (lsg !i32-vec) (loop1 i64) (pi i64) (pl-end i64) (bi i64)) -> !i32-vec
   (if (fx>= pi pl-end)
     (i32-vec-set lsg 2 bi)
     (let* ((nd (i32-vec-ref f pi))
-           (sub1 (i32-vec-ref f (fx+ nd 6))))
+           (bb1 (i32-vec-ref f (fx+ nd 3)))
+           (sub1 (i32-vec-ref f (fx+ nd 4))))
       (if (not (fx= sub1 0))
         (let* ((ch-off (fx+ 8 (fx- sub1 1)))
                (cpw (i32-vec-ref lsg ch-off))
                ((l1 !i32-vec) (i32-vec-set lsg ch-off (fxor (fxand cpw -65536) loop1))))
           (set-loop-attrs-lsg f l1 loop1 (fx+ pi 1) pl-end bi))
-        (let* ((bb (fx- (i32-vec-ref f (fx+ nd 5)) 1))
-               (b-bb (i32-vec-ref lsg 5))
-               ((l1 !i32-vec) (lsg-put-bb lsg b-bb bi bb)))
+        (let* (((l1 !i32-vec) (lsg-set-bb lsg bi (fx- bb1 1))))
           (set-loop-attrs-lsg f l1 loop1 (fx+ pi 1) pl-end (fx+ bi 1)))))))
 
-;; Scan downward in stride-8 steps from `w` for the next node with `bph != 0` (`0` if none).
+;; Scan downward in stride-8 steps from `w` down to `b-dfs` for the next node with `bph != 0` (`0` if none).
 ;; Unreachable nodes (`bb == 0`) have no edges scanned by `identify-edges` so `bph != 0` implies `bb != 0`.
-(def- find-next-bph ((f &i32-vec) (w i64)) -> i64
+(def- find-next-bph ((f &i32-vec) (w i64) (b-dfs i64)) -> i64
   (cond
-    ((fx< w 16) 0)
-    ((not (fx= (i32-vec-ref f (fx+ w 6)) 0)) w)
-    (t (find-next-bph f (fx- w 8)))))
+    ((fx< w b-dfs) 0)
+    ((not (fx= (i32-vec-ref f (fx+ w 4)) 0)) w)
+    (t (find-next-bph f (fx- w 8) b-dfs))))
 
-;; Zero-alloc 3-arg __pwf Step c loop: processes all headers with zero wr_probes; sets `lsg[6]` on cold grow.
-(def- step-c-fast ((f !i32-vec) (lsg !i32-vec) (w i64)) -> !i32-vec
-  (let ((nw (find-next-bph f w)))
+;; Zero-alloc 4-arg __pwf Step c loop: processes all headers with zero wr_probes; sets `lsg[6]` on cold grow.
+;; Fast-paths 0-hop single non-self backedge inline (zero `uf-find-slow` / `step-d-multi` call) while keeping `step-e-drain` minimal.
+(def- step-c-fast ((f !i32-vec) (lsg !i32-vec) (w i64) (b-dfs i64)) -> !i32-vec
+  (let ((nw (find-next-bph f w b-dfs)))
     (if (fx= nw 0)
       lsg
-      (let* ((bpe (i32-vec-ref f (fx+ nw 6)))
-             (node-w (fx- (i32-vec-ref f (fx+ nw 5)) 1))
+      (let* ((node-w (fx- (i32-vec-ref f (fx+ nw 3)) 1))
+             (bpe (i32-vec-ref f (fx+ nw 4)))
+             (last-w (i32-vec-ref f (fx+ nw 5)))
+             (tw0 (i32-vec-ref f (fx+ nw 6)))
              (pe (fx+ (i32-vec-ref f 1) 1))
              (b-pl (i32-vec-ref f 7))
+             (bv (i32-vec-ref f bpe))
+             (bnxt (i32-vec-ref f (fx+ bpe 1)))
              ((f0 !i32-vec) (i32-vec-set f 1 pe))
-             ((fd !i32-vec) (step-d-walk f0 nw bpe b-pl pe))
-             (pl-end0 (i32-vec-ref fd 2))
-             ((fe !i32-vec)
-              (if (fx> pl-end0 b-pl)
-                (let ((tw0 (i32-vec-ref fd (fx+ nw 2))))
-                  (i32-vec-set fd (fx+ nw 2) (fxor (fxand tw0 -8) 2)))
-                fd))
-             (last-w (i32-vec-ref fe (fx+ nw 3)))
-             ((f1 !i32-vec) (step-e-drain fe nw last-w b-pl 0 pl-end0))
+             ((f1 !i32-vec)
+              (if (and (fx= bnxt 0) (not (fx= bv nw)))
+                (let* ((r (i32-vec-ref f0 (fx+ bv 1)))
+                       (rr (if (fx= r bv) r (i32-vec-ref f0 (fx+ r 1)))))
+                  (if (fx= rr r)
+                    (let* (((a1 !i32-vec) (i32-vec-set f0 r pe))
+                           ((a2 !i32-vec) (i32-vec-set a1 b-pl r))
+                           ((a3 !i32-vec) (i32-vec-set a2 (fx+ nw 6) (fxor (fxand tw0 -8) 2)))
+                           (rtw (i32-vec-ref a3 (fx+ r 6)))
+                           (e0 (i32-vec-ref a3 (fx+ r 7)))
+                           (pl1 (fx+ b-pl 1)))
+                      (cond
+                        ((fx> (fxshr rtw 3) 32768) (i32-vec-set a3 4 1))
+                        ((fx= e0 0) (i32-vec-set a3 2 pl1))
+                        (t (step-e-drain a3 nw (fx- last-w nw) pl1 e0 pl1))))
+                    (step-d-multi f0 nw bpe b-pl pe b-pl)))
+                (step-d-multi f0 nw bpe b-pl pe b-pl)))
              (st (i32-vec-ref f1 4)))
         (cond
           ((fx= st 2) (i32-vec-set lsg 6 1))
           ((not (fx= st 0)) lsg)
           (t
            (let ((pl-end (i32-vec-ref f1 2))
-                 (tw (fxand (i32-vec-ref f1 (fx+ nw 2)) 7)))
+                 (tw (fxand (i32-vec-ref f1 (fx+ nw 6)) 7)))
              (if (or (fx> pl-end b-pl) (fx= tw 3))
                (let* ((lid (i32-vec-ref lsg 0))
                       (bi0 (i32-vec-ref lsg 2))
@@ -554,28 +718,29 @@
                    (i32-vec-set lsg 6 2)
                    (let* ((red (if (fx= tw 4) 0 1))
                           (loop1 (fx+ lid 1))
-                          (b-bb (i32-vec-ref lsg 5))
                           ((l1 !i32-vec) (i32-vec-set lsg 0 loop1))
-                          ((l2 !i32-vec) (i32-vec-set l1 7 lid))
-                          ((l3 !i32-vec) (i32-vec-set l2 (fx+ 8 lid) (fxshl red 16)))
-                          ((l4 !i32-vec) (lsg-put-bb l3 b-bb bi0 node-w))
+                          ((l2 !i32-vec) (i32-vec-set l1 (fx+ 8 lid) (fxshl red 16)))
+                          ((l3 !i32-vec) (lsg-set-bb l2 bi0 node-w))
                           ((f2 !i32-vec) (set-loop-attrs-f f1 nw b-pl pl-end loop1))
-                          ((l5 !i32-vec) (set-loop-attrs-lsg f2 l4 loop1 b-pl pl-end (fx+ bi0 1))))
-                     (step-c-fast f2 l5 (fx- nw 8)))))
-               (step-c-fast (i32-vec-set f1 (fx+ nw 6) 0) lsg (fx- nw 8))))))))))
+                          ((l4 !i32-vec) (set-loop-attrs-lsg f2 l3 loop1 b-pl pl-end (fx+ bi0 1))))
+                     (step-c-fast f2 l4 (fx- nw 8) b-dfs))))
+               (step-c-fast (i32-vec-set f1 (fx+ nw 4) 0) lsg (fx- nw 8) b-dfs)))))))))
 
 ;; Execute one Havlak pass with explicit edge capacity `e-cap`, retrying cleanly on cold edge or LSG growth.
 (def- find-loops-ecap ((cfg &i32-vec) (lsg !i32-vec) (e-cap i64)) -> !i32-vec
   (let* ((start (fx- (i32-vec-ref cfg 1) 1))
          (size (i32-vec-ref cfg 0))
+         (n-slots (i32-vec-ref cfg 7))
          (orig-l (i32-vec-ref lsg 0))
          (orig-b (i32-vec-ref lsg 2))
-         ((f0 !i32-vec) (finder-make size e-cap))
+         ((f0 !i32-vec) (finder-make size n-slots e-cap))
+         (b-dfs (i32-vec-ref f0 10))
          ((f1 !i32-vec) (init-all-nodes f0 cfg start))
          (b-e (i32-vec-ref f1 8))
-         ((f2 !i32-vec) (identify-edges f1 cfg 8 0 0 b-e))
-         (w-last (fx- (i32-vec-ref f2 0) 8))
-         ((l1 !i32-vec) (step-c-fast f2 lsg w-last))
+         (w-lim (i32-vec-ref f1 0))
+         ((f2 !i32-vec) (identify-edges f1 cfg b-dfs w-lim b-e))
+         (w-last (fx- w-lim 8))
+         ((l1 !i32-vec) (step-c-fast f2 lsg w-last b-dfs))
          (rc (i32-vec-ref l1 6)))
     (cond
       ((fx= rc 0) l1)
@@ -594,10 +759,16 @@
          (find-loops-ecap cfg l5 e-cap))))))
 
 ;; Execute one full Havlak loop-recognition pass over CSR `cfg`, appending discovered loops into `lsg`.
+;; Upgrades `lsg` to wide 32-bit basicBlocks storage automatically when `cfg` contains sparse node IDs `> 65535`.
 (def- find-loops ((cfg &i32-vec) (lsg !i32-vec)) -> !i32-vec
   (if (fx= (i32-vec-ref cfg 1) 0)
     lsg
-    (find-loops-ecap cfg lsg (fx+ (i32-vec-ref cfg 2) 16))))
+    (let* ((ns (i32-vec-ref cfg 7))
+           ((l0 !i32-vec)
+            (if (and (fx> ns 65536) (fx= (i32-vec-ref lsg 7) 0))
+              (lsg-grow-w lsg (i32-vec-ref lsg 1) (i32-vec-ref lsg 3) 1)
+              lsg)))
+      (find-loops-ecap cfg l0 (fx+ (i32-vec-ref cfg 2) 16)))))
 
 ;; ---------------------------------------------------------------------------
 ;; LoopTesterApp CFG builders and main harness
