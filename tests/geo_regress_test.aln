@@ -1325,6 +1325,201 @@
                               (want (fx= (len (gt/delaunay-hull d)) 252) "4096-pt subnormal-span hull count")
                               (want (fx= (used tr (u8-vec-make 4097 0) 0 0) 4096) "4096-pt subnormal-span all vertices used")))))))
 
+;; Seeded 1536-point cloud exercising sweep-unit-main (>= 1024), branchless pow2 hashing, duplicates, and dy=0 axis points.
+(def- fill-sweep-cloud ((out !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 4294967295))
+           (o (fxshl i 1))
+           (x (cond ((fx< i 16) (f64* (f64 i) 0.05))
+                    ((fx< i 24) (f64-vec-ref out (fxshl (fx- i 16) 1)))
+                    (t (f64* (f64 s1) 2.3283064365386963e-10))))
+           (y (cond ((fx< i 16) 0.5)
+                    ((fx< i 24) (f64-vec-ref out (fx+ (fxshl (fx- i 16) 1) 1)))
+                    (t (f64* (f64 s2) 2.3283064365386963e-10)))))
+      (fill-sweep-cloud (f64-vec-set (f64-vec-set out o x) (fx+ o 1) y) (fx+ i 1) n s2))))
+
+;; Verifies every triangle is CCW and every interior half-edge twin is symmetric and locally Delaunay.
+(def- mesh-locally-delaunay? ((c f64-vec) (tr i32-vec) (he i32-vec) (e i64)) -> bool
+  (if (fx>= e (len tr)) t
+    (let* ((b0 (fx- e (fxmod e 3))) (en (if (fx= (fx- e b0) 2) b0 (fx+ e 1))) (ep (if (fx= e b0) (fx+ b0 2) (fx- e 1)))
+           (va (i32-vec-ref tr e)) (vb (i32-vec-ref tr en)) (vc (i32-vec-ref tr ep))
+           (ax (f64-vec-ref c (fxshl va 1))) (ay (f64-vec-ref c (fx+ (fxshl va 1) 1)))
+           (bx (f64-vec-ref c (fxshl vb 1))) (by (f64-vec-ref c (fx+ (fxshl vb 1) 1)))
+           (cx (f64-vec-ref c (fxshl vc 1))) (cy (f64-vec-ref c (fx+ (fxshl vc 1) 1)))
+           (h (i32-vec-ref he e)))
+      (cond
+        ((and (fx= e b0) (not (fx> (gp/orient2d ax ay bx by cx cy) 0))) nil)
+        ((fx< h 0) (mesh-locally-delaunay? c tr he (fx+ e 1)))
+        (t
+         (let* ((hb0 (fx- h (fxmod h 3))) (hn (if (fx= (fx- h hb0) 2) hb0 (fx+ h 1))) (hp (if (fx= h hb0) (fx+ hb0 2) (fx- h 1)))
+                (vd (i32-vec-ref tr hp))
+                (dx (f64-vec-ref c (fxshl vd 1))) (dy (f64-vec-ref c (fx+ (fxshl vd 1) 1))))
+           (and (fx= (i32-vec-ref he h) e)
+                (fx= (i32-vec-ref tr h) vb)
+                (fx= (i32-vec-ref tr hn) va)
+                (fx<= (gp/incircle2d ax ay bx by cx cy dx dy) 0)
+                (mesh-locally-delaunay? c tr he (fx+ e 1)))))))))
+
+;; Builds a 1032-point cloud in [-1,1]^2 whose seed triangle is (0,0),(0.0625,0.0625),(0.0625,-0.0625) so my == 0.0 exactly,
+;; with explicit y = +0.0 and y = -0.0 points on both sides of mx to exercise hash-key-pow2-xy-m signed-zero handling.
+(def- fill-cy0-cloud ((out !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 4294967295))
+           (o (fxshl i 1))
+           (nz (f64- 0.0 0.0))
+           (rx (f64- (f64* (f64 s1) 4.656612873077393e-10) 1.0))
+           (ry (f64- (f64* (f64 s2) 4.656612873077393e-10) 1.0))
+           (far (or (f64> (f64+ (f64* rx rx) (f64* ry ry)) 0.04) (fx< i 23)))
+           (x (cond ((fx= i 0) 0.0) ((fx= i 1) 0.0625) ((fx= i 2) 0.0625)
+                    ((fx= i 3) -1.0) ((fx= i 4) 1.0) ((fx= i 5) -1.0) ((fx= i 6) 1.0)
+                    ((fx< i 15) (f64- (f64* (f64 (fx- i 6)) 0.1) 0.95))
+                    ((fx< i 23) (f64+ 0.15 (f64* (f64 (fx- i 15)) 0.1)))
+                    (far rx)
+                    (t (f64+ rx (if (f64< rx 0.0) -0.25 0.25)))))
+           (y (cond ((fx= i 0) 0.0) ((fx= i 1) 0.0625) ((fx= i 2) -0.0625)
+                    ((fx= i 3) -1.0) ((fx= i 4) -1.0) ((fx= i 5) 1.0) ((fx= i 6) 1.0)
+                    ((fx< i 23) (if (fx= (fxand i 1) 0) 0.0 (f64* -1.0 nz)))
+                    (far ry)
+                    (t (f64+ ry (if (f64< ry 0.0) -0.25 0.25))))))
+      (fill-cy0-cloud (f64-vec-set (f64-vec-set out o x) (fx+ o 1) y) (fx+ i 1) n s2))))
+
+;; Computes 32-bit FNV-1a hash of an i32-vec for exact triangulation slot/halfedge bit-parity pins.
+(def- hash-i32-fnv ((v i32-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i (len v)) h
+    (hash-i32-fnv v (fx+ i 1) (fxand (fx* (fxxor h (fxand (i32-vec-ref v i) 4294967295)) 16777619) 4294967295))))
+
+;; Generates the exact 2000-point LCG cloud (seed 9347) used by Lloyd to pin exact triangle/halfedge numbering parity.
+(def- fill-lcg-cloud ((out !f64-vec) (i i64) (seed i64)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (let ((q (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)))
+      (fill-lcg-cloud (f64-vec-set out i (f64* (f64 q) 2.3283064365386963e-10)) (fx+ i 1) q))))
+
+;; Checks exact element-by-element equality between an i32-vec and an expected list of i64.
+(def- i32-vec-list-eq? ((v i32-vec) (xs (list i64)) (i i64)) -> bool
+  (cond ((null xs) (fx= i (len v)))
+        ((fx>= i (len v)) nil)
+        ((not (fx= (i32-vec-ref v i) (car xs))) nil)
+        (t (i32-vec-list-eq? v (cdr xs) (fx+ i 1)))))
+
+;; Builds a 1032-point cy==0.0 cloud with seed vertices (0,0),(s12,s12),(s12,-s12), vertical run at x=0.0625 from vy0,
+;; and horizontal y=+-0.0 run from hx0 (when s12=0.09375, mx=0.0625 exactly so i=7..14 hits dx==0.0 && dy>0.0).
+(def- fill-cy0-upper ((out !f64-vec) (i i64) (n i64) (seed i64) (s12 f64) (vy0 f64) (hx0 f64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 4294967295))
+           (o (fxshl i 1))
+           (nz (f64- 0.0 0.0))
+           (rx (f64- (f64* (f64 s1) 4.656612873077393e-10) 1.0))
+           (ry (f64- (f64* (f64 s2) 4.656612873077393e-10) 1.0))
+           (far (or (f64> (f64+ (f64* rx rx) (f64* ry ry)) 0.04) (fx< i 23)))
+           (x (cond ((fx= i 0) 0.0) ((fx= i 1) s12) ((fx= i 2) s12)
+                    ((fx= i 3) -1.0) ((fx= i 4) 1.0) ((fx= i 5) -1.0) ((fx= i 6) 1.0)
+                    ((fx< i 15) 0.0625)
+                    ((fx< i 23) (f64+ hx0 (f64* (f64 (fx- i 15)) 0.1)))
+                    (far rx)
+                    (t (f64+ rx (if (f64< rx 0.0) -0.25 0.25)))))
+           (y (cond ((fx= i 0) 0.0) ((fx= i 1) s12) ((fx= i 2) (f64- 0.0 s12))
+                    ((fx= i 3) -1.0) ((fx= i 4) -1.0) ((fx= i 5) 1.0) ((fx= i 6) 1.0)
+                    ((fx< i 15) (f64+ vy0 (f64* (f64 (fx- i 7)) 0.0625)))
+                    ((fx< i 23) (if (fx= (fxand i 1) 0) 0.0 (f64* -1.0 nz)))
+                    (far ry)
+                    (t (f64+ ry (if (f64< ry 0.0) -0.25 0.25))))))
+      (fill-cy0-upper (f64-vec-set (f64-vec-set out o x) (fx+ o 1) y) (fx+ i 1) n s2 s12 vy0 hx0))))
+
+;; Builds a 32x32+1 dyadic lattice (n=1025) exercising exact integer power-of-two pseudo-angle hash boundaries.
+(def- fill-grid1025 ((out !f64-vec) (k i64)) -> f64-vec
+  (if (fx>= k 1025) out
+    (let ((o (fxshl k 1)))
+      (fill-grid1025
+        (f64-vec-set (f64-vec-set out o (f64/ (f64 (fxand k 31)) 32.0))
+          (fx+ o 1) (f64/ (f64 (fxand (fxshr k 5) 31)) 32.0))
+        (fx+ k 1)))))
+
+;; Verifies full triangles/halfedges parity on finite r^2>=1e300, num-overflow pruning, upper-half-plane dx==0, and 32x32 grid.
+(def- check-sweep-pow2-parity () -> str
+  (let* ((want-t (list 0 1 3 1 2 3 3 4 0 2 5 3 1 5 2))
+         (want-h (list -1 5 8 14 11 1 -1 -1 2 13 -1 4 -1 9 3))
+         (cr (fv (list 0.0 0.0 1.0 0.0 2.0 3.0e-151 2.0 4.0e-151 -1.0e200 0.0 1.0e200 0.0)))
+         (co (fv (list 0.0 0.0 1.0 0.0 2.0 1.0e-154 1.2e77 0.866 -1.0e200 0.0 1.0e200 0.0)))
+         (cu (fill-cy0-upper (f64-vec-make 2064 0.0) 0 1032 1207 0.0625 0.125 0.15))
+         (cdx (fill-cy0-upper (f64-vec-make 2064 0.0) 0 1032 1207 0.09375 0.25 0.25))
+         (cg (fill-grid1025 (f64-vec-make 2050 0.0) 0)))
+    (all-of
+      (list
+        (match (gt/delaunay-triangulate cr)
+          ((r/Err e) (cat "finite r^2>=1e300 failed: " e))
+          ((r/Ok dr)
+           (let ((trr (gt/delaunay-triangles dr)) (her (gt/delaunay-halfedges dr)))
+             (all-of (list (want (i32-vec-list-eq? trr want-t 0) "finite r^2>=1e300 triangles mismatch")
+                           (want (and (fx= (i32-vec-ref her 1) 5) (i32-vec-list-eq? her want-h 0))
+                                 "finite r^2>=1e300 halfedges mismatch")
+                           (want (mesh-locally-delaunay? cr trr her 0) "r^2>=1e300 mesh locally Delaunay"))))))
+        (match (gt/delaunay-triangulate co)
+          ((r/Err e) (cat "num-overflow third-seed failed: " e))
+          ((r/Ok do)
+           (let ((tro (gt/delaunay-triangles do)) (heo (gt/delaunay-halfedges do)))
+             (all-of (list (want (i32-vec-list-eq? tro want-t 0) "num-overflow third-seed triangles mismatch")
+                           (want (and (fx= (i32-vec-ref heo 1) 5) (i32-vec-list-eq? heo want-h 0))
+                                 "num-overflow third-seed halfedges[1]==5 mismatch")
+                           (want (mesh-locally-delaunay? co tro heo 0) "num-overflow mesh locally Delaunay"))))))
+        (match (gt/delaunay-triangulate cu)
+          ((r/Err e) (cat "upper-half-plane cy==0 hash failed: " e))
+          ((r/Ok du)
+           (all-of (list (want (fx= (hash-i32-fnv (gt/delaunay-triangles du) 0 2166136261) 2565410257)
+                               "upper-half-plane cy==0 triangles hash must match 2565410257")
+                         (want (fx= (hash-i32-fnv (gt/delaunay-halfedges du) 0 2166136261) 2014112828)
+                               "upper-half-plane cy==0 halfedges hash must match 2014112828")))))
+        (match (gt/delaunay-triangulate cdx)
+          ((r/Err e) (cat "centroid-aligned dx==0 dy>0 hash failed: " e))
+          ((r/Ok ddx)
+           (all-of (list (want (fx= (hash-i32-fnv (gt/delaunay-triangles ddx) 0 2166136261) 1722421283)
+                               "centroid-aligned dx==0 dy>0 triangles hash must match 1722421283")
+                         (want (fx= (hash-i32-fnv (gt/delaunay-halfedges ddx) 0 2166136261) 3533585599)
+                               "centroid-aligned dx==0 dy>0 halfedges hash must match 3533585599")))))
+        (match (gt/delaunay-triangulate cg)
+          ((r/Err e) (cat "32x32 grid hash parity failed: " e))
+          ((r/Ok dg)
+           (all-of (list (want (fx= (hash-i32-fnv (gt/delaunay-triangles dg) 0 2166136261) 3543622416)
+                               "32x32 grid triangles hash must match 3543622416")
+                         (want (fx= (hash-i32-fnv (gt/delaunay-halfedges dg) 0 2166136261) 2858862568)
+                               "32x32 grid halfedges hash must match 2858862568")))))))))
+
+;; Verifies n=1536 sweep-unit-main, n=1032 cy==0.0 signed-zero, edge-case third-seed/hash parity, and cloud(9347) exact hash.
+(def- check-sweep-pow2-legalize () -> str
+  (let ((c (fill-sweep-cloud (f64-vec-make 3072 0.0) 0 1536 9347))
+        (c0 (fill-cy0-cloud (f64-vec-make 2064 0.0) 0 1032 1207))
+        (cl (fill-lcg-cloud (f64-vec-make 4000 0.0) 0 9347)))
+    (all-of
+      (list
+        (check-sweep-pow2-parity)
+        (match (gt/delaunay-triangulate c)
+          ((r/Err e) (cat "sweep-pow2-legalize failed: " e))
+          ((r/Ok d)
+           (let* ((tr (gt/delaunay-triangles d)) (he (gt/delaunay-halfedges d))
+                  (nt (gt/delaunay-triangle-count d)) (nh (len (gt/delaunay-hull d)))
+                  (nv (used tr (u8-vec-make 1537 0) 0 0)))
+             (all-of (list (want (fx= nv 1528) "1536 pts with 8 exact duplicates should yield 1528 distinct vertices")
+                           (want (fx= nt (fx- (fx- (fx* 2 nv) nh) 2)) "Euler T = 2V - H - 2")
+                           (want (mesh-locally-delaunay? c tr he 0) "all triangles CCW and all edges locally Delaunay"))))))
+        (match (gt/delaunay-triangulate c0)
+          ((r/Err e) (cat "sweep-pow2 cy==0 signed-zero failed: " e))
+          ((r/Ok d0)
+           (let* ((tr0 (gt/delaunay-triangles d0)) (he0 (gt/delaunay-halfedges d0))
+                  (nt0 (gt/delaunay-triangle-count d0)) (nh0 (len (gt/delaunay-hull d0)))
+                  (nv0 (used tr0 (u8-vec-make 1033 0) 0 0)))
+             (all-of (list (want (fx= nv0 1032) "1032 distinct cy==0 signed-zero vertices")
+                           (want (fx= nt0 (fx- (fx- (fx* 2 nv0) nh0) 2)) "cy==0 Euler T = 2V - H - 2")
+                           (want (mesh-locally-delaunay? c0 tr0 he0 0) "cy==0 signed-zero mesh locally Delaunay"))))))
+        (match (gt/delaunay-triangulate cl)
+          ((r/Err e) (cat "cloud9347 bit-parity failed: " e))
+          ((r/Ok dl)
+           (all-of (list (want (fx= (hash-i32-fnv (gt/delaunay-triangles dl) 0 2166136261) 4213167551)
+                               "cloud9347 triangles must match reference bit-for-bit")
+                         (want (fx= (hash-i32-fnv (gt/delaunay-halfedges dl) 0 2166136261) 2086806587)
+                               "cloud9347 halfedges must match reference bit-for-bit")))))))))
+
 ;; Runs one named check under xa-try ("" on success).
 (def- run-check ((name str)) -> str (!io !fs-ro !try)
   (let ((res (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
@@ -1348,6 +1543,7 @@
                                       ((equal name "geojson-budget-wrap") (check-geojson-budget-wrap))
                                       ((equal name "centroid-and-wkt-rings") (check-centroid-and-wkt-rings))
                                       ((equal name "subnormal-morton") (check-subnormal-morton))
+                                      ((equal name "sweep-pow2-legalize") (check-sweep-pow2-legalize))
                                       (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
@@ -1356,7 +1552,7 @@
   (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "rtree-relay-forgeries"
         "rtree-dag-budgets" "rtree-knn-oracle-ties" "rtree-id-caps-shapes" "rtree-str-stack" "wasm-stack"
         "extreme-scale" "codec-depth-stack" "cross-and-centroid" "rtree-delaunay-opt" "rtree-degenerate-ysort"
-        "rtree-outlier-cluster" "geojson-budget-wrap" "centroid-and-wkt-rings" "subnormal-morton"))
+        "rtree-outlier-cluster" "geojson-budget-wrap" "centroid-and-wkt-rings" "subnormal-morton" "sweep-pow2-legalize"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)
