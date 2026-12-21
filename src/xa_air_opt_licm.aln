@@ -424,17 +424,17 @@
       nil
       (xa-air-opt-licm-cand-op ins dsts dty (xa-air-opt-licm-opstr (xa-air-inst-op ins)) cx sel prefix-ok))))
 ;; Second half of xa-air-opt-licm-cand for a single-result, non-`b1` instruction with opcode string `op`.
-;; Also hoists `(l.tc.load i64 sandbox)` when the loop has no non-nogc calls (so sandbox mode cannot toggle),
-;; and immutable length words (xa-air-opt-licm-vec-len-args-p) of invariant packed vectors and strings: from the
-;; header's load prefix, or from any block of a loop without calls outside its cold blocks (across a hot call the
-;; moved length would only trade the load from the object for a reload of its spill slot).
+;; Also hoists `(l.tc.load i64 sandbox)` when the loop has no safepoints (`cx[5]`), `l.cpu.has` when the loop has
+;; neither safepoints (`cx[5]`) nor hot calls (`cx[11]`), and immutable length words (xa-air-opt-licm-vec-len-args-p)
+;; of invariant packed vectors and strings: from the header's load prefix, or from any block of a loop without calls
+;; outside its cold blocks (across a hot call the moved length would trade the load from the object for a spill reload).
 (def- xa-air-opt-licm-cand-op (ins dsts dty op (cx vec) sel prefix-ok)
   (let* ((cls (xa-air-opt-licm-op-class op))
          (args (xa-air-inst-args ins))
          (hs-p (and (equal op "call.rt") (equal dty "i64") (fx= (xa-list-len args) 1)
                     (equal (xa-air-v-callee-name args) "rt_w1d_hash_seed")))
          (sb-p (and (eq cls 'tc-load) (xa-air-opt-licm-sandbox-tc-p op args)
-                    (if (equal op "l.cpu.has") (not (vec-ref cx 11)) (not (vec-ref cx 5)))))
+                    (if (equal op "l.cpu.has") (not (or (vec-ref cx 5) (vec-ref cx 11))) (not (vec-ref cx 5)))))
          (vl-p (and (vec-ref cx 13) (equal op "l.load") (equal dty "i64")
                     (xa-air-opt-licm-vec-len-args-p args (vec-ref cx 3))
                     (or (not (vec-ref cx 11))

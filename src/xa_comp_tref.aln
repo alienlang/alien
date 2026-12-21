@@ -1276,7 +1276,8 @@
                      xa-air-opt-hgh-exit-fn
                      xa-air-opt-dom-span-bce-fn
                      xa-air-opt-r2-rel-bce-fn))
-              (f3u (xa-air-opt-r2-urange-fold-fn f3a))
+              (f3s (if (eq f3a f3) f3a (xa-air-opt-r1-sar3-fn-ex f3a t)))
+              (f3u (xa-air-opt-r2-urange-fold-fn f3s))
               (f4a (xa-air-opt-r2-and-zext-fn (xa-air-opt-r5-post-fn (xa-air-opt-w154-fn (xa-air-opt-r2h-shl3-fold-sink-fn f3u)))))
               (f4 (if (xa-air-v-has-attr-p at "tgt-wasm") f4a (xa-air-opt-r10-sink-edge-alu-fn (xa-air-opt-r10-thread-hot-ult-fn f4a))))
               (f5 (xa-air-opt-r2-sched-lu-fn f4)))

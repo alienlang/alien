@@ -1821,7 +1821,7 @@
             (xa-air-ipa-pl-apply-fns funcs rpos cands (nth 0 fxp) (nth 1 fxp) (nth 2 fxp) nil)))))))
 ;; ---- 2. Closed-World AIR-L Exact Vector Length `(len-is K)` + Interval `(range lo hi)` IPA ----
 ;; True when `rtn` is a runtime vector constructor taking length `n` as arg1.
-(def- xa-air-ipa-lr-make-rt-p (rtn)
+(def xa-air-ipa-lr-make-rt-p (rtn)
   (or (equal rtn "rt_b_vec_make") (equal rtn "rt_b_i64_vec_make") (equal rtn "rt_b_i32_vec_make")
       (equal rtn "rt_b_f64_vec_make") (equal rtn "rt_b_f32_vec_make") (equal rtn "rt_b_u8_vec_make") (equal rtn "rt_w1d_u8_vec_make_uninit")))
 ;; True when `rtn` is a runtime vector element setter/mutator preserving arg0's exact length.
@@ -1897,13 +1897,15 @@
   (if (eq (xa-air-v-op-tag op) 'var)
     (let ((v (get lm (xa-air-v-op-arg1 op)))) (if (null v) 'bot v))
     'bot))
-;; Load block 0 entry params from frozen `(plen-m prng-m)` into `(lm vrm)`; unseen candidate params stay `'top`/`'bot`.
+;; Load block 0 entry params from frozen `(plen-m prng-m)` into `(lm vrm)`; unseen candidate params stay `'top`/`'bot`
+;; (except under `"|len-only|"` where absent ranges MUST stay conservative `'top`).
 (def xa-air-ipa-lr-load-entry (nm is-cand ps (idx i64) plen-m prng-m lm vrm)
   (if (null ps) (cons lm vrm)
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (pfs (xa-air-v-param-facts p))
            (k (cat nm ":" (str idx)))
+           (lo-p (has prng-m "|len-only|"))
            (lv (if is-cand (get plen-m k) nil))
-           (rv (if is-cand (get prng-m k) nil))
+           (rv (if (and is-cand (not lo-p)) (get prng-m k) nil))
            (lm1 (cond
                   ((and (pairp lv) (eq (car lv) 'len)) (put lm pn lv))
                   ((and is-cand (or (null lv) (eq lv 'top)) (xa-air-dp-vec-kind-p pfs)) (put lm pn 'top))
@@ -1911,25 +1913,26 @@
                   (t lm)))
            (vrm1 (cond
                    ((pairp rv) (put vrm pn rv))
-                   ((and is-cand (or (null rv) (eq rv 'bot)) (xa-air-v-has-fact-p pfs "fix")) (put vrm pn 'bot))
-                   ((and (not is-cand) (xa-air-v-has-fact-p pfs "fix") (pairp (xa-air-opt-kb-param-rng pfs)))
+                   ((and (not lo-p) is-cand (or (null rv) (eq rv 'bot)) (xa-air-v-has-fact-p pfs "fix")) (put vrm pn 'bot))
+                   ((and (or lo-p (not is-cand)) (xa-air-v-has-fact-p pfs "fix") (pairp (xa-air-opt-kb-param-rng pfs)))
                     (put vrm pn (xa-air-opt-kb-param-rng pfs)))
                    (t vrm))))
       (xa-air-ipa-lr-load-entry nm is-cand (cdr ps) (fx+ idx 1) plen-m prng-m lm1 vrm1))))
-;; Load non-entry block params from `(blen-m brng-m)`; handler blocks ALWAYS load conservative `'bot`-len / `'top`-range!
+;; Load non-entry block params from `(blen-m brng-m)`; handler blocks and `"|len-only|"` mode keep ranges conservative `'top`!
 (def xa-air-ipa-lr-load-bp (pfx is-handler ps (idx i64) blen-m brng-m lm vrm)
   (if (or is-handler (null ps)) (cons lm vrm)
     (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (pty (str (xa-air-v-param-type p))) (pfs (xa-air-v-param-facts p))
            (k (cat pfx (str idx)))
+           (lo-p (has brng-m "|len-only|"))
            (lv (get blen-m k))
-           (rv (get brng-m k))
+           (rv (if lo-p nil (get brng-m k)))
            (lm1 (cond
                   ((and (pairp lv) (eq (car lv) 'len)) (put lm pn lv))
                   ((and (or (null lv) (eq lv 'top)) (equal pty "val")) (put lm pn 'top))
                   (t lm)))
            (vrm1 (cond
                    ((pairp rv) (put vrm pn rv))
-                   ((and (or (null rv) (eq rv 'bot)) (equal pty "val")) (put vrm pn 'bot))
+                   ((and (not lo-p) (or (null rv) (eq rv 'bot)) (equal pty "val")) (put vrm pn 'bot))
                    (t vrm))))
       (xa-air-ipa-lr-load-bp pfx nil (cdr ps) (fx+ idx 1) blen-m brng-m lm1 vrm1))))
 ;; Merge one call (`blk-edge-p = nil`) or intra-function block edge (`blk-edge-p = t`) into `(nplen nprng chg)`.
@@ -2002,13 +2005,14 @@
                                    (if (or (eq lv 'top) (and (pairp lv) (eq (car lv) 'len))) (put lm d0 lv) lm)))
                                 (t lm))))
                            ((and (not (null tgt)) (has lpres tgt) (pairp (cdr args)))
-                            (let ((lv (xa-air-ipa-lr-val-len (nth 1 args) lm)))
+                            (let* ((lpi (get lpres tgt)) (la (if (fx= lpi 0) (nth 1 args) (xa-nth-safe (fx+ lpi 1) args)))
+                                   (lv (if (null la) 'bot (xa-air-ipa-lr-val-len la lm))))
                               (if (or (eq lv 'top) (and (pairp lv) (eq (car lv) 'len))) (put lm d0 lv) lm)))
                            ((not (null cfn))
                             (let ((rl (get rlen-m tgt)))
                               (cond ((or (null rl) (eq rl 'top)) (put lm d0 'top)) ((and (pairp rl) (eq (car rl) 'len)) (put lm d0 rl)) (t lm))))
                            (t lm)))
-                    (vrm1 (if (and one (not (null cfn)))
+                    (vrm1 (if (and one (not (null cfn)) (not (has rrng-m "|len-only|")))
                             (let ((rr (get rrng-m tgt)))
                               (cond ((or (null rr) (eq rr 'bot)) (put vrm d0 'bot)) ((pairp rr) (put vrm d0 rr)) (t vrm))) vrm)))
                (xa-air-ipa-lr-insts insts (fx+ i 1) n valtbl cands lpres rlen-m rrng-m lm1 rm vrm1 vbits-m addk-m cmp-m (nth 0 mr) (nth 1 mr) widen-p (nth 2 mr))))
@@ -2229,7 +2233,7 @@
                 (mr (xa-air-ipa-lr-merge-site tgt (cdr targs) cands lm1 vrm1 np1 npr1 widen-p ch1))
                 (old-rl (get nrlen nm)) (new-rl (if is-cand (xa-air-ipa-lr-len-meet old-rl (if (null cfn) 'bot (get rlen tgt))) 'bot))
                 (rl-chg (and is-cand (not (equal old-rl new-rl))))
-                (old-rr (get nrrng nm)) (trr (if (null cfn) 'top (let ((v (get rrng tgt))) (if (null v) 'bot v))))
+                (old-rr (get nrrng nm)) (trr (if (or (null cfn) (has rrng "|len-only|")) 'top (let ((v (get rrng tgt))) (if (null v) 'bot v))))
                 (new-rr (if is-cand (xa-air-ipa-lr-rng-join old-rr trr widen-p) 'top)) (rr-chg (and is-cand (not (equal old-rr new-rr)))))
            (xa-air-ipa-lr-fn-rpo-v nm is-cand bidir-p blks blkidx valtbl (cdr rpo) idom pre cands lpres plen rlen blen prng brng rrng pred-st ex1 fb0
              (nth 0 mr) (if rl-chg (put nrlen nm new-rl) nrlen) nblen (nth 1 mr) nbrng
@@ -2312,7 +2316,7 @@
   (let* ((fn (nth 0 t0)) (sh (nth 1 t0)) (nm (str (xa-air-fn-name fn))) (pi (get (nth 0 sh) nm)))
     (if (null pi) nil
       (let ((bl0 (let ((m (get (nth 10 sh) nm))) (if (null m) (map) m)))
-            (br0 (let ((m (get (nth 11 sh) nm))) (if (null m) (map) m))))
+            (br0 (let ((m (get (nth 11 sh) nm))) (cond ((has (nth 7 sh) "|len-only|") (nth 7 sh)) ((null m) (map)) (t m)))))
         (xa-air-ipa-lr-fn-rpo fn (nth 0 pi) pi (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) (nth 5 sh) (nth 6 sh) (nth 7 sh) (nth 8 sh)
           (map) (map) (map) (map) bl0 (map) br0 (map) (nth 9 sh) nil)))))
 (def- xa-air-ipa-lr-round-mk (fns sh acc)
@@ -2381,10 +2385,11 @@
        (if (nth 6 r)
          (xa-air-ipa-lr-fixpoint fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (fx+ rnd 1))
          (xa-air-ipa-lr-narrow fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) 8))))))
-;; Check whether length maps `(plen rlen blen)` stabilized between two rounds.
-(def- xa-air-ipa-lr-len-only-fp (fns pris cands lpres plen rlen blen (rnd i64))
+;; Check whether length maps `(plen rlen blen)` stabilized between two rounds (keeping all ranges conservative `'top` via `"|len-only|"`).
+(def xa-air-ipa-lr-len-only-fp (fns pris cands lpres plen rlen blen (rnd i64))
   (if (fx>= rnd 18) nil
-    (let* ((r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen (map) (map) (map) plen rlen blen (map) (map) (map) t nil)))
+    (let* ((lo (put (map) "|len-only|" t))
+           (r (xa-air-ipa-lr-round fns pris cands lpres plen rlen blen lo lo lo plen rlen blen lo lo lo t nil)))
       (if (and (equal plen (nth 0 r)) (equal rlen (nth 1 r)) (equal blen (nth 2 r)))
         (list (nth 0 r) (nth 1 r) (nth 2 r) (map) (map) (map))
         (xa-air-ipa-lr-len-only-fp fns pris cands lpres (nth 0 r) (nth 1 r) (nth 2 r) (fx+ rnd 1))))))
@@ -2470,6 +2475,7 @@
                  (fn1r (if has-rel (xa-air-opt-l-dom-prop-core-rel fn1 rseed) fn1)))
             (if (and (eq fn1r fn) (not (cdr fp-r)) (fx= (map-len edits) 0)) fn
               (xa-air-opt-unbox-tag-iv-fn (xa-air-opt-drop-dead-bp-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-pre fn1r)))))))))))
+;; Apply converged `(len-is K)`, `(range lo hi)`, and relational bounds across `fns` (parallelized on large modules).
 (def- xa-air-ipa-lr-apply-fns (fns pris cands plen rlen blen prng brng rrng rel-m acc)
   (if (and (null acc) (fx= (map-len plen) 0) (fx= (map-len rlen) 0) (fx= (map-len blen) 0)
            (fx= (map-len prng) 0) (fx= (map-len brng) 0) (fx= (map-len rrng) 0) (fx= (map-len rel-m) 0))
@@ -2482,14 +2488,14 @@
         (t
          (xa-air-ipa-lr-apply-fns (cdr fns) pris cands plen rlen blen prng brng rrng rel-m
            (cons (xa-air-ipa-lr-apply-one (cons (car fns) sh)) acc)))))))
-;; Whole-module (or sound subset) AIR-L IPA pass inferring exact `(len-is K)`, `(range lo hi)`, and relational `len(s) - K` bounds.
-(def xa-air-ipa-len-range-l-sub (fns mod-data ext-esc)
+;; Whole-module (or sound subset) AIR-L IPA pass with optional precomputed `pris-in` reuse.
+(def xa-air-ipa-len-range-l-sub-ex (fns mod-data ext-esc pris-in)
   (if (null fns) fns
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
            (cands (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map))))
       (if (fx= (map-len cands) 0) fns
-        (let* ((pris (xa-air-ipa-lr-pris fns (map)))
-               (lpres (xa-air-ipa-lr-lpres fns pris (map)))
+        (let* ((pris (if (fx= (map-len pris-in) 0) (xa-air-ipa-lr-pris fns (map)) (xa-air-ipa-lr-pris-reuse fns pris-in nil)))
+               (lpres (xa-air-ipa-lr-lpres-o2 fns pris))
                (fxp0 (xa-air-ipa-lr-fixpoint fns pris cands lpres (map) (map) (map) (map) (map) (map) 0))
                (fxp (if (null fxp0) (xa-air-ipa-lr-len-only-fp fns pris cands lpres (map) (map) (map) 0) fxp0))
                (rel-m (xa-air-ipa-lsub-mod fns pris cands))
@@ -2501,6 +2507,8 @@
                           (if (null fxp) (map) (nth 3 fxp)) (if (null fxp) (map) (nth 4 fxp)) (if (null fxp) (map) (nth 5 fxp))
                           rel-m nil))))
               (if (fx= (map-len ub-m) 0) r1 (xa-air-ipa-ub-apply-fns r1 pris cands ub-m nil)))))))))
+;; Whole-module (or sound subset) AIR-L IPA pass inferring exact `(len-is K)`, `(range lo hi)`, and relational `len(s) - K` bounds.
+(def xa-air-ipa-len-range-l-sub (fns mod-data ext-esc) (xa-air-ipa-len-range-l-sub-ex fns mod-data ext-esc (map)))
 ;; Whole-module wrapper around `xa-air-ipa-len-range-l-sub` with empty external escape map.
 (def xa-air-ipa-len-range-l-mod (fns mod-data) (xa-air-ipa-len-range-l-sub fns mod-data (map)))
 ;; O(1) membership map of audited single-value non-closure runtime entries (built once per module pass).

@@ -2402,7 +2402,7 @@
                          (ev1 (if on-p (xa-on-record-ptw-twins pre (cdr mk) ev0) nil))
                          (mk0 (if (eq esc0 'overflow) (car mk)
                                 (let ((ext-esc (xa-air-pwf-ext-refs-hfns (cdr pt) esc0)))
-                                  (xa-air-ipa-len-range-l-ptw-par (car mk) mod-data ext-esc))))
+                                  (xa-air-ipa-len-range-l-ptw-par-ex (car mk) mod-data ext-esc (xa-air-lpres-safe-set mid (cdr pt))))))
                          (lfns1 (xa-air-ipa-svnm-promote-x64 mk0)))
                     (list (cdr pt) lfns1 (cdr mk) ev1)))))))))))
 ;; Selective module-wide PTW pre-pass with optional opt-notes `on-p` (wrapper over `xa-air-pwf-ptw-par-prep-kd`).

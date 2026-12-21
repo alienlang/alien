@@ -1121,30 +1121,30 @@
         (let ((blks (xa-air-fn-blocks fn)))
           (xa-air-ipa-ext-out (cdr fns) sel-m (xa-air-pwf-ext-refs-blks blks 0 (vec-len blks) ext-esc)))))))
 
-;; Fast parallel-PTW IPA: run lightweight `ipa-ub` first; only when >= 1 candidate proves a branch-guarded
-;; container upper bound, run `wproof-l-check` + `xa-air-ipa-len-range-l-sub` strictly on the bounded 2-hop
-;; caller/callee closure around `hits` (fail-closed via `ext-out` for any callers/escapes outside the subgraph).
-(def xa-air-ipa-len-range-l-ptw-par (fns mod-data ext-esc)
+;; Fast parallel-PTW IPA: run `-O2`-only `(len-is K)` + `ipa-ub`, then full `len-range` on the 2-hop span-hit closure.
+(def xa-air-ipa-len-range-l-ptw-par-ex (fns mod-data ext-esc safe0)
   (if (null fns) fns
-    (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
+    (let* ((o2-p (xa-air-any-o2-only-p fns)) (lp (xa-air-ipa-len-ptw-o2-ex fns mod-data ext-esc safe0)) (fns (car lp)) (pris-in (cdr lp))
+           (sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
            (cands0 (xa-air-ipa2-build-cands fns (car sc) (cdr sc) (map)))
            (fc (xa-air-ipa-ub-filter-cands fns cands0 (map))))
       (if (fx= (map-len fc) 0) fns
         (let ((afns (xa-air-ipa-ub-active-fns fns fc nil)))
           (if (null afns) fns
-            (let* ((pris0 (xa-air-ipa-lr-pris (xa-air-ipa-ub-need-pri-fns afns fc nil) (map)))
+            (let* ((pris0 (xa-air-ipa-lr-pris-reuse (xa-air-ipa-ub-need-pri-fns afns fc nil) pris-in nil))
                    (ub-m (xa-air-ipa-ub-fp afns pris0 fc (map) 0))
-                   (hits (xa-air-ipa-ub-hit-fns (map-keys ub-m) ub-m (map))))
-              (if (fx= (map-len hits) 0) fns
-                (let* ((m1 (xa-air-ipa-add-callers fns hits hits)) (n1 (map-len m1)))
-                  (if (fx> n1 64)
-                    (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
-                    (let* ((m2 (if (fx<= n1 24) (xa-air-ipa-add-callers fns m1 m1) m1))
-                           (m3 (xa-air-ipa-fns-callees (xa-air-ipa-sel-fns fns hits nil) m2)))
-                      (if (fx> (map-len m3) 96) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
-                        (let* ((w0 (xa-air-wproof-l-check-pre-ipa (xa-air-ipa-sel-fns fns m3 nil) nil))
-                               (r0 (xa-air-ipa-len-range-l-sub w0 mod-data (xa-air-ipa-ext-out fns m3 ext-esc))))
-                          (xa-air-ipa-merge-sub fns (xa-air-wproof-fn-map-add r0 (map)) nil))))))))))))))
+                   (hp (xa-air-ipa-ub-hits-fold ub-m o2-p)) (hits (car hp)) (shits (cdr hp)))
+              (cond ((fx= (map-len hits) 0) fns)
+                    ((fx= (map-len shits) 0) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil))
+                    (t (let* ((m1 (xa-air-ipa-add-callers fns shits shits)) (n1 (map-len m1)) (c2 (if o2-p 32 24)) (c3 (if o2-p 128 96)))
+                         (if (fx> n1 64) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
+                           (let* ((m2 (if (fx<= n1 c2) (xa-air-ipa-add-callers fns m1 m1) m1)) (m3 (xa-air-ipa-fns-callees (xa-air-ipa-sel-fns fns shits nil) m2)))
+                             (if (fx> (map-len m3) c3) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
+                               (let* ((r0 (xa-air-ipa-len-range-l-sub-ex (xa-air-wproof-l-check-pre-ipa (xa-air-ipa-sel-fns fns m3 nil) nil) mod-data (xa-air-ipa-ext-out fns m3 ext-esc) pris0))
+                                      (mg (xa-air-ipa-merge-sub fns (xa-air-wproof-fn-map-add r0 (map)) nil)))
+                                 (if (fx= (map-len hits) (map-len shits)) mg (xa-air-ipa-ub-apply-rem mg pris0 fc ub-m m3 nil))))))))))))))))
+;; Wrapper around `xa-air-ipa-len-range-l-ptw-par-ex` with empty pre-verified `safe0`.
+(def xa-air-ipa-len-range-l-ptw-par (fns mod-data ext-esc) (xa-air-ipa-len-range-l-ptw-par-ex fns mod-data ext-esc (map)))
 
 ;; Inner fixpoint loop over precomputed `wl` and `bots` (fail-closed at 8 rounds).
 (def- xa-air-ipa-ub-fp-wl (wl bots cands ub-res (rnd i64))
@@ -2802,31 +2802,31 @@
 (def xa-air-opt-sf-has-bp-p ((blocks vec) (b i64) (nb i64)) -> bool (xa-air-opt-sf-has-bp-lp blocks b nb))
 
 ;; Private inner loop-header `val`-param check across `blks[b..nb)` (zero per-block guards).
-(def- xa-air-opt-sf-has-uiv-cand-lp ((blks vec) (b i64) (nb i64)) -> bool
+(def- xa-air-opt-sf-has-uiv-cand-lp ((blks vec) (b i64) (nb i64) o2-p) -> bool
   (and (fx< b nb)
        (let ((blk (vec-ref blks b)))
-         (or (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
+         (or (and (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header") (and o2-p (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-bce-fh")))
                   (xa-air-opt-sf-ps-has-val-p (xa-air-blk-params blk)))
-             (xa-air-opt-sf-has-uiv-cand-lp blks (fx+ b 1) nb)))))
+             (xa-air-opt-sf-has-uiv-cand-lp blks (fx+ b 1) nb o2-p)))))
 
-;; O(nb) zero-alloc pre-check: true iff `blks[b..nb)` has any non-entry `loop-header` block with a `"val"` param.
-(def xa-air-opt-sf-has-uiv-cand-p ((blks vec) (b i64) (nb i64)) -> bool
-  (xa-air-opt-sf-has-uiv-cand-lp blks b nb))
+;; O(nb) zero-alloc pre-check: true iff `blks[b..nb)` has any non-entry `loop-header` (or `-O2` `lv-bce-fh`) block with a `"val"` param.
+(def xa-air-opt-sf-has-uiv-cand-p ((blks vec) (b i64) (nb i64) o2-p) -> bool
+  (xa-air-opt-sf-has-uiv-cand-lp blks b nb o2-p))
 
 ;; True when param list `ps` contains at least one `"val"` parameter.
 (def- xa-air-opt-sf-ps-has-val-p (ps) -> bool
   (and (pairp ps) (or (equal (str (xa-air-v-param-type (car ps))) "val") (xa-air-opt-sf-ps-has-val-p (cdr ps)))))
 
 ;; Private inner loop-header param counter across `blks[b..nb)` (zero per-block guards).
-(def- xa-air-opt-sf-max-lh-ps-lp ((blks vec) (b i64) (nb i64) (lim i64) (acc i64)) -> i64
+(def- xa-air-opt-sf-max-lh-ps-lp ((blks vec) (b i64) (nb i64) (lim i64) (acc i64) o2-p) -> i64
   (if (or (fx>= b nb) (fx>= acc lim)) (if (fx> acc lim) lim acc)
     (let* ((blk (vec-ref blks b))
-           (n (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header") (xa-list-len (xa-air-blk-params blk)) 0)))
-      (xa-air-opt-sf-max-lh-ps-lp blks (fx+ b 1) nb lim (if (fx> n acc) n acc)))))
+           (n (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header") (and o2-p (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-bce-fh"))) (xa-list-len (xa-air-blk-params blk)) 0)))
+      (xa-air-opt-sf-max-lh-ps-lp blks (fx+ b 1) nb lim (if (fx> n acc) n acc) o2-p))))
 
-;; Maximum param count across all `loop-header` blocks in `blks[b..nb)`, capped at `lim`.
-(def xa-air-opt-sf-max-lh-ps ((blks vec) (b i64) (nb i64) (lim i64) (acc i64)) -> i64
-  (xa-air-opt-sf-max-lh-ps-lp blks b nb lim acc))
+;; Maximum param count across all `loop-header` (and `-O2` `lv-bce-fh`) blocks in `blks[b..nb)`, capped at `lim`.
+(def xa-air-opt-sf-max-lh-ps ((blks vec) (b i64) (nb i64) (lim i64) (acc i64) o2-p) -> i64
+  (xa-air-opt-sf-max-lh-ps-lp blks b nb lim acc o2-p))
 
 ;; Private inner non-loop `val`-param check across `blks[b..nb)` (zero per-block guards).
 (def- xa-air-opt-sf-has-join-val-lp ((blks vec) (b i64) (nb i64)) -> bool

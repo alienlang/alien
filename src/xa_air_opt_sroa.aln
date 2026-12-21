@@ -2533,8 +2533,9 @@
     (let ((x (car wl)))
       (if (has seen x) (xa-air-uiv2-loop-bfs (cdr wl) preds-m seen ks)
         (xa-air-uiv2-loop-bfs (xa-append-fast (xa-air-opt-dp-preds-at preds-m x) (cdr wl)) preds-m (put seen x t) (cons x ks))))))
-;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
-(def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom euler be-m valtbl frefs inst-tgts (only-pos i64) excl-m f60-m inc-m vb-all lh-fed)
+;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params
+;; (bounding `-O2` `lv-bce-fh` candidate probes to `fh-rem` per round so `N` disjoint fast headers stay O(I)).
+(def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom euler be-m valtbl frefs inst-tgts (only-pos i64) excl-m f60-m inc-m vb-all lh-fed (fh-rem i64))
   (if (null rpo)
     nil
     (let* ((h (car rpo))
@@ -2542,10 +2543,14 @@
            (bn (str (xa-air-blk-name blk)))
            (bes (get be-m h))
            (bps (xa-air-blk-params blk))
-           (is-hdr (and (not (fx= only-pos -2)) (fx> h 0) (pairp bes) (pairp bps) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
-                        (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) (not (has inst-tgts bn))))
+           (ba (xa-air-blk-attrs blk))
+           (is-lh (xa-air-v-has-attr-p ba "loop-header"))
+           (is-fh (and (not is-lh) (fx> fh-rem 0) (xa-air-o2-only-fn-p fn) (xa-air-v-has-attr-p ba "lv-bce-fh")))
+           (is-hdr (and (not (fx= only-pos -2)) (fx> h 0) (pairp bes) (pairp bps) (or is-lh is-fh)
+                        (not (xa-air-v-has-attr-p ba "handler")) (not (has inst-tgts bn))))
+           (fh1 (if (and is-hdr is-fh) (fx- fh-rem 1) fh-rem))
            (is-join (and (not is-hdr) (fx< only-pos 0) (fx> h 0) (null bes) (pairp bps)
-                         (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")) (not (has inst-tgts bn)))))
+                         (not (xa-air-v-has-attr-p ba "handler")) (not (has inst-tgts bn)))))
       (cond
         (is-hdr
          (let* ((lr (xa-air-uiv2-loop-bfs bes preds-m (put (map) h t) (list h)))
@@ -2555,13 +2560,13 @@
                 (hot-gc (and raw-gc (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))))
                 (cm0 (if hot-gc (map) (xa-air-uiv2-cand-pos bps 0 frefs valtbl only-pos excl-m (map))))
                 (sel (xa-air-uiv2-pick-hdr bps h bn body-set all-ks blocks idom valtbl fn cm0 only-pos inc-m raw-gc)))
-           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed)
+           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed fh1)
              (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom euler f60-m))))
         (is-join
          (let ((sel (xa-air-uiv2-pick-join bps 0 h bn all-ks blocks (vec-len blocks) valtbl euler frefs inc-m vb-all lh-fed nil)))
-           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed)
+           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed fh-rem)
              (xa-air-uiv2-apply-hdr fn blocks h bn nil sel valtbl idom euler f60-m))))
-        (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed))))))
+        (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed fh-rem))))))
 ;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, excluding slots in `excl-m`.
 (def xa-air-uiv2-rounds-ex (fn (rem i64) (only-pos i64) excl-m f60-m)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
@@ -2580,7 +2585,7 @@
                  (has-jv (and (fx< only-pos 0) (xa-air-uiv2-has-join-val-p blocks 1 nb be-m)))
                  (vb-all (if has-jv (xa-air-uiv2-vb-all-map rpo blocks (map)) (map)))
                  (lh-fed (if (and has-jv (xa-air-r2-has-lh-p blocks 0 nb)) (xa-air-uiv2-lh-fed-map blocks nb) (map)))
-                 (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m vb-all lh-fed)))
+                 (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m vb-all lh-fed 8)))
             (if (null hit) (cons fn f60-m) (xa-air-uiv2-rounds-ex (car hit) (fx- rem 1) only-pos excl-m (cdr hit)))))))))
 (def- xa-air-uiv2-rounds (fn (rem i64) (only-pos i64) f60-m) (xa-air-uiv2-rounds-ex fn rem only-pos (map) f60-m))
 ;; Generalized `-O2` `val (fix)` loop-header + fixnum-join unboxing returning `(new-fn . f60-seed)`.

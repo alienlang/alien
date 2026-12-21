@@ -576,7 +576,7 @@
             (xa-air-opt-licm-st-check (and (null (xa-air-v-get-attr bm "bmask"))
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
-          (append (xa-air-ipa-ret-selftest) (append (xa-air-opt-ipa-inc-parity-selftest) (xa-air-opt-vt-budget-multi-dst-selftest))))))))
+          (append (xa-air-ipa-ret-selftest) (append (xa-air-opt-ipa-inc-parity-selftest) (append (xa-air-opt-vt-budget-multi-dst-selftest) (xa-air-opt-w9a-selftest)))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -3843,4 +3843,163 @@
             (xa-air-opt-licm-st-check rej-bp "vt-budget-bounded-param-reject-150")
             (xa-air-opt-licm-st-check ok-a64 "pass2-align64-text-nop-exp3-and-data-zero"))
       nil)))
+
+;; Pass-level AIR-L fixtures for Wave 9A C1 (`len-only-fp` conservative `'top`) and H1 (`lpres` write/call safety + `--wasm-compact`).
+(def- xa-air-opt-w9a-ipa-checks ()
+  (let* ((src-c1 (cat "(air-module w9a_c1\n"
+                      "  (func make_v ((flag val (fix)) (n val (fix))) -> (val)\n"
+                      "    (attrs (effects read write alloc move hp trap) loop-opt)\n"
+                      "    (block entry ((flag val (fix)) (n val (fix)))\n"
+                      "      (= (fb i64) (l.val.bits flag)) (= (z b1) (l.eq fb (i 0))) (br z b1 b2))\n"
+                      "    (block b1 () (= (c val) (h.const (i 32)) (facts fix)) (jump jn c))\n"
+                      "    (block b2 () (jump jn n))\n"
+                      "    (block jn ((k val (fix)))\n"
+                      "      (= (z0 val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (v val) (call.rt (sym rt_b_i32_vec_make) k z0) (facts (kind i32-vec))) (ret v)))\n"
+                      "  (func init_p0 ((w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read trap) loop-opt)\n"
+                      "    (block entry ((w val ((kind i32-vec)))) (ret w)))\n"
+                      "  (func main () -> (val)\n"
+                      "    (attrs (effects read write alloc move hp trap) loop-opt entry)\n"
+                      "    (block entry ()\n"
+                      "      (= (f0 val) (h.const (i 0)) (facts fix)) (= (f1 val) (h.const (i 1)) (facts fix))\n"
+                      "      (= (n32 val) (h.const (i 32)) (facts fix)) (= (n5 val) (h.const (i 5)) (facts fix))\n"
+                      "      (= (v0 val) (call (sym make_v) f0 n32)) (= (r0 val) (call (sym init_p0) v0))\n"
+                      "      (= (v1 val) (call (sym make_v) f1 n5)) (= (r1 val) (call (sym init_p0) v1)) (ret r1))))\n"))
+         (src-h1 (cat "(air-module w9a_h1\n"
+                      "  (func mut_len ((x val (fix)) (w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read write trap) loop-opt)\n"
+                      "    (block entry ((x val (fix)) (w val ((kind i32-vec))))\n"
+                      "      (l.store (type i64) w (i 3) (i 4)) (ret w)))\n"
+                      "  (func mut_stx ((idx i64) (w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read write trap) loop-opt)\n"
+                      "    (block entry ((idx i64) (w val ((kind i32-vec))))\n"
+                      "      (l.storex (type i64) w idx (i 4) (i 11) (i 4)) (ret w)))\n"
+                      "  (func mut_rt ((x val (fix)) (w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read write trap) loop-opt)\n"
+                      "    (block entry ((x val (fix)) (w val ((kind i32-vec))))\n"
+                      "      (= (r val) (call.rt (sym rt_unknown_resize) w)) (ret w)))\n"
+                      "  (func wc_ok ((x val (fix)) (w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read trap) loop-opt wasm-compact)\n"
+                      "    (block entry ((x val (fix)) (w val ((kind i32-vec)))) (ret w)))\n"
+                      "  (func ok_p1 ((x val (fix)) (w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read write trap) loop-opt)\n"
+                      "    (block entry ((x val (fix)) (w val ((kind i32-vec))))\n"
+                      "      (l.store (type i32) w (i 11) (i 7)) (ret w)))\n"
+                      "  (func use_mut ((w val ((kind i32-vec)))) -> (val)\n"
+                      "    (attrs (effects read trap) loop-opt)\n"
+                      "    (block entry ((w val ((kind i32-vec)))) (ret w)))\n"
+                      "  (func main ((idx i64)) -> (val)\n"
+                      "    (attrs (effects read write alloc move hp trap) loop-opt entry)\n"
+                      "    (block entry ((idx i64))\n"
+                      "      (= (n8 val) (h.const (i 8)) (facts fix)) (= (z0 val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (v val) (call.rt (sym rt_b_i32_vec_make) n8 z0) (facts (kind i32-vec)))\n"
+                      "      (= (m1 val) (call (sym mut_len) z0 v)) (= (r1 val) (call (sym use_mut) m1))\n"
+                      "      (= (m2 val) (call (sym mut_stx) idx v)) (= (m3 val) (call (sym mut_rt) z0 v))\n"
+                      "      (= (m4 val) (call (sym wc_ok) z0 v)) (= (m5 val) (call (sym ok_p1) z0 v)) (ret r1))))\n"))
+         (m1 (cdr (xa-air-parse-str src-c1)))
+         (r1 (car (xa-air-ipa-len-ptw-o2 (xa-air-mod-funcs m1) nil (map))))
+         (s1 (xa-air-print-mod (xa-air-mk-mod "w9a_c1" nil r1 nil)))
+         (m2 (cdr (xa-air-parse-str src-h1)))
+         (f2 (xa-air-mod-funcs m2))
+         (lp2 (xa-air-ipa-lr-lpres-o2 f2 (xa-air-ipa-lr-pris f2 (map))))
+         (r2 (car (xa-air-ipa-len-ptw-o2 f2 nil (map))))
+         (s2 (xa-air-print-mod (xa-air-mk-mod "w9a_h1" nil r2 nil))))
+    (list
+      (xa-air-opt-licm-st-check (fx< (string-find s1 "(len-is 32)" 0) 0) "w9a-c1-len-only-no-false-32")
+      (xa-air-opt-licm-st-check (and (not (has lp2 "mut_len")) (not (has lp2 "mut_stx")) (not (has lp2 "mut_rt"))) "w9a-h1-lpres-reject-writes")
+      (xa-air-opt-licm-st-check (and (not (has lp2 "wc_ok")) (equal (get lp2 "ok_p1") 1)) "w9a-h1-lpres-wc-skip-and-safe-p1")
+      (xa-air-opt-licm-st-check (fx< (string-find s2 "(len-is 8)" 0) 0) "w9a-h1-mut-len-no-stamp-8"))))
+
+;; Apply unary transform `tf` to every AIR function in `fns` (Stage-0 compliant list map).
+(def- xa-air-opt-w9a-map-fns (fns tf acc)
+  (if (null fns) (reverse acc) (xa-air-opt-w9a-map-fns (cdr fns) tf (cons (tf (car fns)) acc))))
+
+;; Pass-level AIR-L fixtures for Wave 9A H2/H3/H4 narrow-type guards, LICM `l.cpu.has` call barrier, and `--wasm-compact`.
+(def- xa-air-opt-w9a-r1-licm-checks ()
+  (let* ((src-r1 (cat "(air-module w9a_r1\n"
+                      "  (func h2_i32 ((a i32) (b i32)) -> (i64)\n"
+                      "    (attrs (effects) loop-opt)\n"
+                      "    (block entry ((a i32) (b i32))\n"
+                      "      (= (s i32) (l.shl a (i 3))) (= (ad i32) (l.add s b))\n"
+                      "      (= (m i32) (l.and ad (i 248))) (= (e i64) (l.zext (type i64) m))\n"
+                      "      (= (r i64) (l.sar e (i 3))) (ret r)))\n"
+                      "  (func h2_i8 ((a i8)) -> (i64)\n"
+                      "    (attrs (effects) loop-opt)\n"
+                      "    (block entry ((a i8))\n"
+                      "      (= (sh i8) (l.sar a (i 1))) (= (e i64) (l.zext (type i64) sh))\n"
+                      "      (= (m i64) (l.and e (i 120))) (= (r i64) (l.sar m (i 3))) (ret r)))\n"
+                      "  (func h3_i32 ((x i32)) -> (i32)\n"
+                      "    (attrs (effects) loop-opt)\n"
+                      "    (block entry ((x i32))\n"
+                      "      (= (a i32) (l.shl x (i 3))) (= (b i32) (l.sar a (i 3)))\n"
+                      "      (= (r i32) (l.and b (i 2147483647))) (ret r)))\n"
+                      "  (func h4_i8 ((p val) (a i8)) -> (i32)\n"
+                      "    (attrs (effects read trap) loop-opt)\n"
+                      "    (block entry ((p val) (a i8))\n"
+                      "      (= (x i8) (l.and a (i 127))) (= (e i64) (l.zext (type i64) x))\n"
+                      "      (= (idx i64) (l.add e (i 129))) (= (v i32) (l.loadx (type i32) p idx (i 4) (i 11))) (ret v)))\n"
+                      "  (func wc_disp ((p val) (a i64)) -> (i32)\n"
+                      "    (attrs (effects read trap) loop-opt wasm-compact)\n"
+                      "    (block entry ((p val) (a i64))\n"
+                      "      (= (x i64) (l.and a (i 127))) (= (idx i64) (l.add x (i 12800)))\n"
+                      "      (= (v i32) (l.loadx (type i32) p idx (i 4) (i 11))) (ret v))))\n"))
+         (src-lc (cat "(air-module w9a_lc\n"
+                      "  (func lc_hot_nogc ((n i64)) -> (i64)\n"
+                      "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                      "    (block entry ((n i64)) (jump hd (i 0) (i 0)))\n"
+                      "    (block hd ((i i64) (a i64)) (attrs loop-header)\n"
+                      "      (= (c b1) (l.lt i n)) (br c bd ex))\n"
+                      "    (block bd ()\n"
+                      "      (= (f i64) (l.cpu.has (sym avx2-fma)))\n"
+                      "      (= (z i64) (call.rt (sym rt_w1d_vec_writable) (i 0)) (attr nogc t))\n"
+                      "      (= (a1 i64) (l.add a f)) (= (a2 i64) (l.add a1 z))\n"
+                      "      (= (i1 i64) (l.add i (i 1))) (jump hd i1 a2))\n"
+                      "    (block ex () (ret a)))\n"
+                      "  (func lc_cold_sp ((n i64)) -> (i64)\n"
+                      "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+                      "    (block entry ((n i64)) (jump hd (i 0) (i 0)))\n"
+                      "    (block hd ((i i64) (a i64)) (attrs loop-header)\n"
+                      "      (= (c b1) (l.lt i n)) (br c bd ex))\n"
+                      "    (block bd ()\n"
+                      "      (= (f i64) (l.cpu.has (sym avx2-fma))) (= (c0 b1) (l.eq i (i 999))) (br c0 cld nx))\n"
+                      "    (block cld () (attrs cold)\n"
+                      "      (= (z0 val) (h.const (i 0)) (facts fix))\n"
+                      "      (= (v val) (call.rt (sym rt_b_i32_vec_make) z0 z0)) (jump nx))\n"
+                      "    (block nx () (= (a1 i64) (l.add a f)) (= (i1 i64) (l.add i (i 1))) (jump hd i1 a1))\n"
+                      "    (block ex () (ret a)))\n"
+                      "  (func lc_pure ((n i64)) -> (i64)\n"
+                      "    (attrs (effects div) loop-opt)\n"
+                      "    (block entry ((n i64)) (jump hd (i 0) (i 0)))\n"
+                      "    (block hd ((i i64) (a i64)) (attrs loop-header)\n"
+                      "      (= (c b1) (l.lt i n)) (br c bd ex))\n"
+                      "    (block bd ()\n"
+                      "      (= (f i64) (l.cpu.has (sym avx2-fma)))\n"
+                      "      (= (a1 i64) (l.add a f)) (= (i1 i64) (l.add i (i 1))) (jump hd i1 a1))\n"
+                      "    (block ex () (ret a))))\n"))
+         (mr (cdr (xa-air-parse-str src-r1)))
+         (fr (xa-air-opt-w9a-map-fns (xa-air-mod-funcs mr) (lambda (f) (xa-air-opt-r1-sar3-fn f)) nil))
+         (mr1 (xa-air-mk-mod "w9a_r1" nil fr nil))
+         (vr (xa-air-verify-mod mr1))
+         (sh3 (xa-air-print-fn (xa-air-opt-licm-st-find-fn mr1 "h3_i32")))
+         (swc (xa-air-print-fn (xa-air-opt-licm-st-find-fn mr1 "wc_disp")))
+         (ml (cdr (xa-air-parse-str src-lc)))
+         (fl (xa-air-opt-w9a-map-fns (xa-air-mod-funcs ml) (lambda (f) (xa-air-opt-licm-fn f)) nil))
+         (ml1 (xa-air-mk-mod "w9a_lc" nil fl nil))
+         (vl (xa-air-verify-mod-opts ml1 t))
+         (lh-s (xa-air-print-fn (xa-air-opt-licm-st-find-fn ml1 "lc_hot_nogc")))
+         (lc-s (xa-air-print-fn (xa-air-opt-licm-st-find-fn ml1 "lc_cold_sp")))
+         (lp-s (xa-air-print-fn (xa-air-opt-licm-st-find-fn ml1 "lc_pure"))))
+    (list
+      (xa-air-opt-licm-st-check (not (null (car vr))) "w9a-h2-h3-h4-verify-ok")
+      (xa-air-opt-licm-st-check (fx>= (string-find sh3 "(l.and b (i 2147483647))" 0) 0) "w9a-h3-i32-s3s3-not-rewritten")
+      (xa-air-opt-licm-st-check (fx< (string-find swc "(i 51211)" 0) 0) "w9a-wc-disp-not-folded")
+      (xa-air-opt-licm-st-check (not (null (car vl))) "w9a-licm-cpuhas-verify-ok")
+      (xa-air-opt-licm-st-check (fx>= (string-find lh-s "(block bd ()\n      (= (f i64) (l.cpu.has" 0) 0) "w9a-licm-cpuhas-hot-nogc-barrier")
+      (xa-air-opt-licm-st-check (fx>= (string-find lc-s "(block bd ()\n      (= (f i64) (l.cpu.has" 0) 0) "w9a-licm-cpuhas-cold-sp-barrier")
+      (xa-air-opt-licm-st-check (fx< (string-find lp-s "(block bd ()\n      (= (f i64) (l.cpu.has" 0) 0) "w9a-licm-cpuhas-pure-hoists"))))
+
+;; Wave 9A pass-level AIR-L selftest bundle (C1, H1, H2, H3, H4, LICM `l.cpu.has` call barrier, `--wasm-compact`).
+(def xa-air-opt-w9a-selftest ()
+  (xa-air-opt-licm-st-fails (append (xa-air-opt-w9a-ipa-checks) (xa-air-opt-w9a-r1-licm-checks)) nil))
 
