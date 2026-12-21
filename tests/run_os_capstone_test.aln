@@ -265,8 +265,13 @@
                       (if (fx= (at r3 0) 0) "" (why r3))))
          (st4 (if (has-sub o3 "[SKIP] AFS-LEAVES-DIFF[aarch64]")
                 (skip "offline: AlienFS leaf AArch64 execution parity" "clang, ld.lld or qemu-aarch64 not found")
-                (report a64-ok "offline: AlienFS leaf AArch64 execution parity under qemu-aarch64" ""))))
-    (list st1 st2 st3 st4)))
+                (report a64-ok "offline: AlienFS leaf AArch64 execution parity under qemu-aarch64" "")))
+         (r5 (sh/exec-timeout 360 nil
+               (list "build/alien-run" "--lib-dir" "lib" "tests/run_os_wave11c_8c_regress_test.aln") ""))
+         (st5 (report (and (fx= (at r5 0) 0) (has-sub (at r5 1) "OS-WAVE11C-8C-REGRESS: passed=15 failed=0"))
+                      "offline: run_os_wave11c_8c_regress_test.aln (dual-arch MIR + 15/15 leaf regression cases)"
+                      (if (fx= (at r5 0) 0) "" (why r5)))))
+    (list st1 st2 st3 st4 st5)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 

@@ -6,10 +6,12 @@
 ;;;   sizeof(a64_virtio_slot_t)=48, sizeof(a64_kblk_ring_t)=24 (ready@0, handed_off@4, avail_idx@8,
 ;;;   last_used@10, kernel_dma_pa@16).
 
-;; Initializes VirtIO-MMIO v2 split virtqueue 0 (FLUSH+VERSION_1, zero 8 KiB DMA, DRIVER_OK);
+;; Initializes VirtIO-MMIO v2 split virtqueue 0 (FLUSH+VERSION_1, zero min(len(dma), 12 KiB) DMA, DRIVER_OK);
 ;; returns 0 on success, -3 features unsupported, -4 FEATURES_OK rejected, -5 queue_max < 8.
 (def aos_a64_vio_v2_queue_init ((mmio (slice u8 mut)) (dma (slice u8 mut)) (ring (slice u8 mut))) -> i64
   (if (or (< (len mmio) 176) (< (len dma) 8192) (< (len ring) 24)) (return -1))
+  (let ((dma_pa0 i64 (load-u64 ring 16)))
+    (if (or (= dma_pa0 0) (!= (bit-and dma_pa0 15) 0) (u> (len dma) (- -1 dma_pa0))) (return -1)))
   ;; STATUS = ACK | DRIVER (3)
   (mmio-put-u32! mmio 112 3)
   (fence-seq)
@@ -36,8 +38,9 @@
   (mmio-put-u32! mmio 48 0)
   (fence-seq)
   (if (< (mmio-load-u32 mmio 52) 8) (return -5))
-  (let ((i i64 0))
-    (while (< i 8192)
+  (let ((zlim i64 (if (< (len dma) 12288) (bit-and (len dma) -8) 12288))
+        (i i64 0))
+    (while (< i zlim)
       (put-u64! dma i 0)
       (set! i (+ i 8))))
   (let* ((dma_pa i64 (load-u64 ring 16))
@@ -70,6 +73,15 @@
         (rlen i64 (load-u32 dma 772))
         (rsec i64 (load-u64 dma 776))
         (dma_pa i64 (load-u64 ring 16)))
+    (if (or (and (!= rtype 0) (!= rtype 1) (!= rtype 4))
+            (= dma_pa 0)
+            (!= (bit-and dma_pa 15) 0)
+            (u> (len dma) (- -1 dma_pa)))
+      (return -1))
+    (if (= rtype 4)
+      (if (!= rlen 0) (return -1))
+      (if (or (= rlen 0) (> rlen 8192) (!= (bit-and rlen 511) 0) (> (+ 4096 rlen) (len dma)))
+        (return -1)))
     ;; Write VirtIO-Blk request header at dma[0x300..0x30f] and status sentinel 0xff at dma[0x340].
     (put-u32! dma 768 rtype)
     (put-u32! dma 772 0)
@@ -193,7 +205,7 @@
 
 ;; Records one probed VirtIO-MMIO block candidate (dev=2) into vio.blk_cands[4312..4376); returns cnt+1.
 (def aos_a64_vio_record_blk_cand ((vio (slice u8 mut)) (cnt i64) (base i64) (intid i64)) -> i64
-  (if (or (< (len vio) 4376) (< cnt 0) (>= cnt 4)) (return cnt))
+  (if (or (< (len vio) 4376) (< cnt 0) (>= cnt 4) (u> intid 4294967295)) (return cnt))
   (let ((off i64 (+ 4312 (* cnt 16))))
     (put-u64! vio off base)
     (put-u32! vio (+ off 8) intid)
@@ -248,9 +260,11 @@
          (va i64 (load-u64 io 48))
          (used i64 (load-u32 dom 0))
          (st i64 (load-u32 dom 4)))
-    (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 dom 8) wdom)
+    (if (or (= used 0) (< st 1) (> st 3) (= cgen 0) (!= (load-u32 dom 8) wdom)
             (!= (load-u64 dom 48) cgen) (!= oslot cslot) (!= ogen cgen))
       (return -116))
+    (if (or (and (!= op 2) (!= op 3)) (!= (bit-and va 4095) 0)) (return -22))
+    (if (or (< va 5242880) (>= va 6287360)) (return -14))
     (let* ((pte i64 (load-u64 l3 (* (shr (- va 4194304) 12) 8)))
            (cls i64 (if (= pte 36028797018963968) -2 (if (= (bit-and pte 3) 3) 1 0)))
            (prc i64 (call-leaf aos_a64_check_el0_rw_pte pte cls 0)))
@@ -277,8 +291,9 @@
          (dpa i64 (load-u64 io 48))
          (used i64 (load-u32 dom 0))
          (st i64 (load-u32 dom 4)))
-    (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 dom 8) wdom)
-            (!= (load-u64 dom 48) cgen) (!= oslot cslot) (!= ogen cgen))
+    (if (or (= used 0) (< st 1) (> st 3) (= cgen 0) (!= (load-u32 dom 8) wdom)
+            (!= (load-u64 dom 48) cgen) (!= oslot cslot) (!= ogen cgen)
+            (!= (bit-and va 4095) 0) (< va 5242880) (>= va 6287360))
       (return 0))
     (let* ((pte i64 (load-u64 l3 (* (shr (- va 4194304) 12) 8)))
            (cls i64 (if (= pte 36028797018963968) -2 (if (= (bit-and pte 3) 3) 1 0))))
@@ -293,28 +308,38 @@
       (set! i (+ i 1))))
   (return 0))
 
-;; Prepares or finishes VirtIO-Blk v2 DMA transfer buffer: dir=0 copies meta+write payload into dma,
-;; dir=1 copies read payload out of dma+0x1000 into buf. meta[32]=(dir, type, len, sector, dma_pa).
+;; Prepares or finishes VirtIO-Blk v2 DMA transfer buffer (up to min(len(dma)-4096, 8192) B):
+;; dir=0 writes meta+write payload into dma, dir=1 copies read payload out of dma+0x1000 into buf.
 (def aos_a64_vio_v2_io_buf ((dma (slice u8 mut)) (buf (slice u8 mut)) (meta (slice u8))) -> i64
   (if (or (< (len dma) 8192) (< (len meta) 32)) (return -1))
-  (let ((dir i64 (load-u32 meta 0))
-        (rtype i64 (load-u32 meta 4))
-        (rlen i64 (load-u32 meta 8))
-        (rsec i64 (load-u64 meta 16))
-        (dpa i64 (load-u64 meta 24)))
+  (let* ((dir i64 (load-u32 meta 0))
+         (rtype i64 (load-u32 meta 4))
+         (rlen i64 (load-u64 meta 8))
+         (rsec i64 (load-u64 meta 16))
+         (dpa i64 (load-u64 meta 24))
+         (avail i64 (- (len dma) 4096))
+         (cap i64 (if (< avail 8192) avail 8192)))
+    (if (or (and (!= dir 0) (!= dir 1))
+            (and (!= rtype 0) (!= rtype 1) (!= rtype 4)))
+      (return -1))
     (if (= dir 0)
       (progn
+        (if (= rtype 4)
+          (if (!= rlen 0) (return -1))
+          (if (or (<= rlen 0) (> rlen cap) (> rlen (len buf))) (return -1)))
         (put-u32! dma 768 rtype)
         (put-u32! dma 772 rlen)
         (put-u64! dma 776 rsec)
         (put-u64! dma 784 dpa)
-        (if (and (= rtype 1) (> rlen 0) (<= rlen 4096) (<= rlen (len buf)))
+        (if (= rtype 1)
           (let ((i i64 0))
-            (while (< i rlen) (put! dma (+ 4096 i) (at buf i)) (set! i (+ i 1))))))
-      (if (and (= rtype 0) (> rlen 0) (<= rlen 4096) (<= rlen (len buf)))
+            (while (< i rlen) (put! dma (+ 4096 i) (at buf i)) (set! i (+ i 1)))))
+        (return 0))
+      (progn
+        (if (or (!= rtype 0) (<= rlen 0) (> rlen cap) (> rlen (len buf))) (return -1))
         (let ((i i64 0))
-          (while (< i rlen) (put! buf i (at dma (+ 4096 i))) (set! i (+ i 1))))))
-    (return 0)))
+          (while (< i rlen) (put! buf i (at dma (+ 4096 i))) (set! i (+ i 1))))
+        (return 0)))))
 
 ;; Atomically updates either low u32 (hi=0, owner_slot) or high u32 (hi=1, dma_quarantined) of the
 ;; aligned 64-bit word at vslots[off] via 64-bit CAS so concurrent updates to sibling fields never tear.
@@ -481,13 +506,15 @@
         (ccnt i64 (load-u64 io 40)))
     (if (= rc -2) (return -2))
     (if (and (= rc 1) (= fnet 0))
-      (let* ((os_u i64 (bit-and (atomic-load-acq-u64 vio 4160) 4294967295))
-             (os i64 (if (>= os_u 2147483648) (- os_u 4294967296) os_u)))
-        (put-u64! vio 4144 base)
-        (put-u32! vio 4152 intid)
-        (put-u64! io 32 1)
-        (put-u64! io 8 os)
-        (return 1)))
+      (progn
+        (if (u> intid 4294967295) (return -1))
+        (let* ((os_u i64 (bit-and (atomic-load-acq-u64 vio 4160) 4294967295))
+               (os i64 (if (>= os_u 2147483648) (- os_u 4294967296) os_u)))
+          (put-u64! vio 4144 base)
+          (put-u32! vio 4152 intid)
+          (put-u64! io 32 1)
+          (put-u64! io 8 os)
+          (return 1))))
     (if (= rc 2)
       (put-u64! io 40 (call-leaf aos_a64_vio_record_blk_cand vio ccnt base intid)))
     (return 0)))
@@ -537,7 +564,8 @@
            (ogen i64 (atomic-load-acq-u64 vio (+ vb 24)))
            (used i64 (load-u32 doms db))
            (st i64 (load-u32 doms (+ db 4))))
-      (if (or (= used 0) (< st 1) (> st 3) (!= (load-u32 doms (+ db 8)) wdom)
+      (if (or (= used 0) (< st 1) (> st 3) (= (load-u64 doms (+ db 88)) 0)
+              (!= (load-u32 doms (+ db 8)) wdom)
               (!= (load-u64 doms (+ db 48)) cgen) (!= oslot cslot) (!= ogen cgen)
               (!= (bit-and (atomic-load-acq-u64 vio (+ vb 16)) 4294967295) oslot_u))
         (return -1))

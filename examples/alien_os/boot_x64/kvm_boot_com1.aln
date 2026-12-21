@@ -65,14 +65,15 @@
 
   ;; Attach a serial exchange plan and optionally queue step 0's command into RX.
   (def com1-with-exchanges ((u Com1) (exs (vec ExchangeStep)) (queue-first bool)) -> (pair bool Com1)
-    (let* ((u1 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
+    (let* ((has0 (and (fx> (len exs) 0) (ExchangeStep-has-cmd (at exs 0))))
+           (u1 (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
                  (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
-                 (Com1-rx-str u) (Com1-rx-pos u) (Com1-rx-eof u)
+                 (Com1-rx-str u) (Com1-rx-pos u) (if has0 nil (Com1-rx-eof u))
                  (Com1-eof-lsr-polls u) (Com1-idle-lsr-polls u)
                  (Com1-packed-tx u) (Com1-hold-after-ps u) (Com1-stage u)
                  t exs 0 (Com1-t-exchange u)
                  (Com1-cap-len u) (Com1-t-banner u) (Com1-t-ps u) (Com1-bench-err u))))
-      (if (and queue-first (fx> (len exs) 0) (ExchangeStep-has-cmd (at exs 0)))
+      (if (and queue-first has0)
         (rx-queue u1 (ExchangeStep-cmd (at exs 0)))
         (cons t u1))))
 
@@ -133,7 +134,9 @@
           (let* ((b (byte rs rp))
                  (rp1 (fx+ rp 1))
                  (empty (fx>= rp1 (len rs)))
-                 (eof1 (if (and empty (fx= (Com1-mode u) 2) (fx= (Com1-stage u) 2)) t (Com1-rx-eof u))))
+                 (eof1 (if (and empty (fx= (Com1-mode u) 2) (not (Com1-ex-active u))
+                                (not (Com1-hold-after-ps u)) (fx= (Com1-stage u) 2))
+                         t (Com1-rx-eof u))))
             (make-RxPop t b
               (make-Com1 (Com1-mode u) (Com1-dll u) (Com1-dlm u) (Com1-ier u) (Com1-fcr u)
                 (Com1-lcr u) (Com1-mcr u) (Com1-scr u) (Com1-script-str u) (Com1-script-pos u)
