@@ -30,6 +30,7 @@
           h2needmore-needed h2got-frame h2got-next h2streamerr-stream h2streamerr-code h2streamerr-msg h2streamerr-next
           h2connerr-code h2connerr-msg
           h2-frame-parse h2-frame-parse-span h2-parse-span-other with-h2-frame-span with-h2-frame-leaf
+          h2-prefetch-span
           h2-frame-encode h2-frame-header h2-frame-type h2-frame-stream
           h2-encode-header-into h2-encode-window-update-into h2-encode-headers-into h2-encode-settings-ack-into
           h2-encode-ping-span-into h2-push-header-into h2-push-window-update-into
@@ -731,6 +732,31 @@
                        (let ((,ps-v 0) (,pl-v 0) (,aux-v 1)) ,on-err)
                        (let ((,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop)))
                     (else (let ((,ps-v p#) (,pl-v n#) (,aux-v 0)) ,on-noop))))))))))
+
+  ;; Tail 64-byte cache-line prefetch loop for the remaining 1..3 samples in buf[p..e).
+  (def- h2-prefetch-tail ((buf str) (p i64) (e i64) (acc i64)) -> i64
+    (if (fx>= p e) acc (h2-prefetch-tail buf (fx+ p 64) e (fxxor acc (byte buf p)))))
+
+  ;; Inner 4x-unrolled 64-byte cache-line prefetch loop over buf[p..e), finishing the last 0..3 samples via tail loop.
+  (def- h2-prefetch-loop ((buf str) (p i64) (e4 i64) (e i64) (acc i64)) -> i64
+    (if (fx>= p e4)
+      (h2-prefetch-tail buf p e acc)
+      (h2-prefetch-loop buf (fx+ p 256) e4 e
+                        (fxxor (fxxor acc (byte buf p))
+                               (fxxor (byte buf (fx+ p 64))
+                                      (fxxor (byte buf (fx+ p 128)) (byte buf (fx+ p 192))))))))
+
+  ;; Prefetches every 64-byte-stride cache line in buf[off..end) (s, s+64, s+128, ... < e) into L2 cache and dTLB so
+  ;; subsequent variable-stride frame-header parsing runs at L2 hit latency instead of serialized DRAM pointer-chasing.
+  ;; Safe on any off/end (clamps to [0, len(buf)] without signed overflow); returns byte parity accumulator (0..255).
+  (def h2-prefetch-span ((buf str) (off i64) (end i64)) -> i64
+    (let* ((al (len buf))
+           (e (cond ((fx<= end 0) 0) ((fx> end al) al) (t end)))
+           (s (cond ((fx< off 0) 0) ((fx> off e) e) (t off))))
+      (cond
+        ((fx>= s e) 0)
+        ((fx<= (fx- e s) 192) (h2-prefetch-tail buf s e 0))
+        (t (h2-prefetch-loop buf s (fx- e 192) e 0)))))
 
   ;; Zero-call inline RFC 9113 frame parser macro for single-pass connection engines: validates ALL RFC 9113 Sections
   ;; 4-6 frame rules (DATA, HEADERS, PRIORITY, RST_STREAM, SETTINGS, PUSH_PROMISE, PING, GOAWAY, WINDOW_UPDATE,

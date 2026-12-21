@@ -6042,6 +6042,15 @@
     (run-modes repo-dir alien "h2_ws_r68 GOAWAY race, reset-stream push, pruned tombstone and reserved-stream reproducers"
       "tests/h2_ws_r68_regress_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "h2_ws_r68" "tests/h2_ws_r68_regress_test.aln")
+    (run-modes repo-dir alien "h2_ws_fastpath http2_frame prefetch/windowed/HEADERS-prio differential & edge tests"
+      "tests/h2_ws_fastpath_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "h2_ws_fastpath" "tests/h2_ws_fastpath_test.aln")
+    (run-marker-check repo-dir "h2_ws driver -O2 --fail-on-opt-fallback (7 H2 hot kernels)"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback"
+            "--opt-notes-fn"
+            "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http2_frame/h2-prefetch-span,http2_frame/h2-prefetch-loop,http2_frame/h2-prefetch-tail"
+            "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln")
+      nil nil)
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress Huffman limit allocation" "tests/h2_ws_regress_test.aln"
       (list "--strict-types" "--caps" "none") (list "huff-alloc") "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0) (all-modes))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "h2_ws_regress per-encoder setup allocation (256 encoders)" "tests/h2_ws_regress_test.aln"
