@@ -36,25 +36,31 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Compile host_codec_native.aln and Typed Alien-S adm_core_leaf_s.aln into wd once for all C11 test links.
+;; Compile host_codec_native.aln and Typed Alien-S adm_{core,store}_leaf_s.aln into wd once for all C11 test links.
 (def- build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (tgt (host-alien-target))
          (hc-obj (sh/path-join wd "host_codec_native.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
+         (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (hc-src (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
          (leaf-src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
+         (sleaf-src (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (rc (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "--strict-c-abi"
                                 "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
                                 "--file" hc-src "--out-obj" hc-obj) ""))
          (rc2 (if (fx= (at rc 0) 0)
                 (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2" "--verify-ir"
                                    "--file" leaf-src "--out-obj" leaf-obj) "")
-                rc)))
-    (if (fx= (at rc2 0) 0)
+                rc))
+         (rc3 (if (fx= (at rc2 0) 0)
+                (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" sleaf-src "--out-obj" sleaf-obj) "")
+                rc2)))
+    (if (fx= (at rc3 0) 0)
       hc-obj
-      (progn (print-err (cat "[FAIL] host_codec/adm_core_leaf_s compile: " (at rc2 2))) nil))))
+      (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s compile: " (at rc3 2))) nil))))
 
 ;; Build and run one C11 no-engine test binary with strict warnings and best available sanitizer.
 (def- run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (src-rel str) (extra-defs (list str))
@@ -77,7 +83,7 @@
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      (sh/path-join root "ext/db_mobile/core/adm_core.c")
                      (sh/path-join root src-rel)
-                     hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                     hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
          (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append init-fl extra-defs)))
@@ -110,7 +116,7 @@
       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
-                         obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                         obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -133,7 +139,7 @@
          (exe (sh/path-join wd "r2_mmap_whitebox_test"))
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_test.c")
-                     obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                     obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
          (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                       (append srcs (list "-pthread" "-lm" "-o" exe))))
@@ -165,7 +171,7 @@
       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/posix_fault_test.c")
-                         core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                         core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-DADM_TEST_WRAP_SYNC"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))))
@@ -299,7 +305,7 @@
              (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -446,7 +452,7 @@
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -621,7 +627,7 @@
          (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
          (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
+                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")))
          (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))
@@ -864,10 +870,10 @@
              (fx= (a64-reg-hits b to (fx+ to ts) 18 0) 0)
              (fx= (a64-reg-hits b to (fx+ to ts) 28 0) 0))))))
 
-;; Build part 1 of self-contained C11 unit/edge-case parity driver for adm_core_leaf_s.o.
-(def- leaf-s-unit-src-a ((hdr str)) -> str
-  (cat "#include <limits.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"adm_types.h\"\n"
+;; Build part 1 of self-contained C11 unit/edge-case parity driver for adm_{core,store}_leaf_s.o.
+(def- leaf-s-unit-src-a ((hdr str) (shdr str)) -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n#include <fcntl.h>\n#include <limits.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+       "#include \"" hdr "\"\n#include \"" shdr "\"\n#include \"adm_leaf_s.h\"\n#include \"adm_store.h\"\n"
        "static void wr32(uint8_t *p, uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}\n"
        "static void wr64(uint8_t *p, uint64_t v){wr32(p,(uint32_t)v);wr32(p+4,(uint32_t)(v>>32));}\n"
        "static int run_suspect_hw(const uint8_t *buf, int64_t len, uint8_t *hok){\n"
@@ -922,13 +928,6 @@
        "  return 0;\n"
        "}\n"
        "static int chk_destroy_and_tables(void){\n"
-       "  if(adm_s_destroy_compute_ed_req(1,0x30,0,0,2)!=0x0300) return 20;\n"
-       "  if(adm_s_destroy_compute_ed_req(1,0x32,0,0,2)!=0x10302) return 21;\n"
-       "  if(adm_s_destroy_compute_ed_req(0,0,0,0,2)!=65794) return 22;\n"
-       "  if(adm_s_destroy_compute_ed_req(1<<5,0,0,0,2)!=0) return 23;\n"
-       "  if(adm_s_destroy_compute_ed_req(1<<3,0,0,0,3)!=((1<<16)|(3<<8)|2)) return 24;\n"
-       "  int64_t mc=(1LL<<8)|(2LL<<12)|(2LL<<16)|(3LL<<20);\n"
-       "  if(adm_s_destroy_compute_ed_req((1<<1)|(1<<2),mc,5,9,3)!=((1<<16)|(3<<8)|2)) return 25;\n"
        "  uint8_t *ef=(uint8_t*)calloc(448u,80u); if(!ef) return 26;\n"
        "  for(int i=0;i<448;i++){char nm[32]; snprintf(nm,sizeof(nm),\"seg-%d.adms\",i);\n"
        "    if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)nm,(int64_t)strlen(nm),100+i,0)!=1){free(ef);return 27;}}\n"
@@ -1126,11 +1125,6 @@
        "  if(adm_s_getdents64_next(gd,24,0,out)!=1 || out[0]!=19 || out[1]!=2 || out[2]!=24) return 136;\n"
        "  if(adm_s_getdents64_next(gd,24,24,out)!=0 || adm_s_getdents64_next(gd,24,20,out)!=-2 || adm_s_getdents64_next(gd,24,-1,out)!=-2) return 137;\n"
        "  if(adm_s_ed_scan_classify_name((const uint8_t*)\".destroying\",11)!=1 || adm_s_ed_scan_classify_name((const uint8_t*)\"genesis.adms\",12)!=9) return 138;\n"
-       "  int64_t ev[14]={2,2,1024, 2,2,1024, 5,2,2,1024, 9,2,2,1024};\n"
-       "  if(adm_s_open_validate_edition(1|2|4|8,ev,out)!=0 || out[0]!=9 || out[2]!=1) return 139;\n"
-       "  if(adm_s_open_validate_edition(1|2|4|64,ev,out)!=-8) return 140;\n"
-       "  uint8_t df[2]={3,1}, rc[2]={1,2};\n"
-       "  if(adm_s_destroy_check_adp_cls(2,2,df,rc)!=0 || rc[0]!=2 || adm_s_destroy_check_adp_cls(1,2,df,rc)!=-8) return 141;\n"
        "  if(adm_s_seg_prefetch_spans(300000,out)!=1 || out[0]!=65616 || out[3]!=1) return 142;\n"
        "  if(adm_s_statvfs_avail_bytes(1000,4096)!=4096000 || adm_s_statvfs_avail_bytes(INT64_MAX,4096)!=1152921504606846975LL) return 143;\n"
        "  return 0;\n"
@@ -1207,64 +1201,158 @@
        "    int64_t p5b[5]={1,1,3670016,0,0}; if(adm_s_core_policy(5,p5b,NULL)!=1) return 188;\n"
        "    p5b[2]=3670017; if(adm_s_core_policy(5,p5b,NULL)!=0) return 188; }\n"
        "  return 0;\n"
+       "}\n"))
+
+;; Build part 6 of C11 unit/edge-case parity driver (Wave 3B adm_store_leaf_s + live cap==0 read_small_ro tests).
+(def- leaf-s-unit-src-f () -> str
+  (cat "static int chk_w3b(const char *wdir){\n"
+       "  { uint8_t b[32]=\"abc-123 \\r\\n\"; if(adm_s_boot_id_op(b,32,NULL,0,0,10)!=7 || strcmp((char*)b,\"abc-123\")!=0) return 204;\n"
+       "    uint8_t d[8]; if(adm_s_boot_id_op(d,8,b,7,1,1)!=1 || strcmp((char*)d,\"abc-123\")!=0) return 205;\n"
+       "    if(adm_s_boot_id_op(b,7,d,7,2,3)!=0 || adm_s_boot_id_op(b,7,(const uint8_t*)\"abc-124\",7,2,3)!=1) return 206;\n"
+       "    if(adm_s_boot_id_op(b,0,d,0,2,0)!=0 || adm_s_boot_id_op(b,7,d,0,2,1)!=2) return 207; }\n"
+       "  { uint8_t fn[96]; int64_t v0[2]={42,-9223372036854775807LL-1LL};\n"
+       "    if(adm_s_store_fmt_name(fn,96,0,v0,NULL,0)<=0 || strcmp((char*)fn,\"imp-42--9223372036854775808.admh\")!=0) return 208;\n"
+       "    int64_t v1[2]={7,99}; if(adm_s_store_fmt_name(fn,96,1,v1,NULL,0)<=0 || strcmp((char*)fn,\"vec-import-7-99\")!=0) return 209;\n"
+       "    int64_t v2[2]={123,45}; const char *col=\".ADM_VEC_EXP_123_45.TMP\";\n"
+       "    if(adm_s_store_fmt_name(fn,96,2,v2,(const uint8_t*)col,(int64_t)strlen(col))!=1 || strcmp((char*)fn,\".adm_vec_exp_123_45_x.tmp\")!=0) return 210;\n"
+       "    const char *col2=\".ADM_VEC_EXP_123_45_X.TMP\";\n"
+       "    if(adm_s_store_fmt_name(fn,96,2,v2,(const uint8_t*)col2,(int64_t)strlen(col2))!=1 || strcmp((char*)fn,\".adm_vec_exp_123_45.tmp\")!=0) return 211; }\n"
+       "  { uint8_t eng[32*64]; memset(eng,0,sizeof(eng)); int64_t st[6]={0,0,0,0,6,0};\n"
+       "    if(adm_s_ed_scan_step((const uint8_t*)\"manifest.0\",10,eng,sizeof(eng),st)!=0 || (st[0]&32)==0 || st[1]!=1) return 212;\n"
+       "    st[4]=0; st[5]=9; if(adm_s_ed_scan_step((const uint8_t*)\"seg-9-0.adms\",12,eng,sizeof(eng),st)!=1 || st[3]!=9 || st[1]!=2) return 213;\n"
+       "    int64_t mv[6]={1,1,10,5,10,6}; if(adm_s_ed_fast_slot_plan(0,mv,NULL)!=1) return 214;\n"
+       "    int64_t fv[7]={1,1,0,0,1,1,1}; if(adm_s_ed_fast_slot_plan(1,fv,NULL)!=1) return 215;\n"
+       "    fv[4]=0; if(adm_s_ed_fast_slot_plan(1,fv,NULL)!=-1) return 216; }\n"
+       "  { AdmEdClass eds[2]; memset(eds,0,sizeof(eds)); int64_t eo[3]={0};\n"
+       "    eds[0].state=ADM_ED_STABLE; eds[0].has_created=true; eds[0].has_stable=true;\n"
+       "    eds[0].created_rec.mode=1; eds[0].created_rec.cls=1; eds[0].created_rec.heap_budget=1024;\n"
+       "    eds[0].stable_rec=eds[0].created_rec; eds[0].slot0_valid=true; eds[0].slot0_hdr.generation=5;\n"
+       "    eds[0].slot0_hdr.dur_mode=1; eds[0].slot0_hdr.dur_class=1; eds[0].slot0_hdr.heap_budget=1024;\n"
+       "    if(adm_s_open_ed_eval((const uint8_t*)&eds[0],sizeof(eds[0]),0,NULL,eo)!=0 || eo[0]!=5 || eo[2]!=1) return 217;\n"
+       "    int64_t fin[7]={0,1,0,1,1,0,0}, fo[2]={0}; if(adm_s_open_ed_eval(NULL,0,1,fin,fo)!=-8 || fo[0]!=1 || fo[1]!=0) return 218;\n"
+       "    eds[1].state=ADM_ED_GARBAGE; uint8_t mc[4]={0};\n"
+       "    if(adm_s_destroy_plan_editions((const uint8_t*)eds,sizeof(eds),2,-1,2,mc)!=1) return 219;\n"
+       "    if(adm_s_destroy_plan_editions((const uint8_t*)eds,sizeof(eds),2,0,2,mc)!=-8) return 220;\n"
+       "    if(adm_s_destroy_plan_editions((const uint8_t*)eds,sizeof(eds),2,256,2,mc)!=-1) return 220;\n"
+       "    if(adm_s_destroy_plan_editions((const uint8_t*)eds,sizeof(eds),2,1,2,mc)!=0 || mc[0]!=1 || mc[1]!=1) return 221; }\n"
+       "  { int64_t codes[]={0,1,101,103,105,106,109,110,111,113,201,203,701,705,706,901,902,904,905,908,909,912,913,999};\n"
+       "    for(size_t i=0;i<sizeof(codes)/sizeof(codes[0]);i++){\n"
+       "      if(adm_s_map_status(0,codes[i])!=(int64_t)adm_hc_map_err(0,codes[i])) return 222;\n"
+       "      if(adm_s_map_status(1,codes[i])!=(int64_t)adm_hc_map_err(1,codes[i])) return 223; }\n"
+       "    int64_t ac[]={-1,-2,-4,-5,-6,-7,-8,-9,-10,-11,-12,-13,-14,-15,-18,-19,-20,-101,-104,-999};\n"
+       "    for(size_t i=0;i<sizeof(ac)/sizeof(ac[0]);i++){\n"
+       "      if(adm_s_map_status(2,ac[i])!=(int64_t)adm_hc_map_abi_err(ac[i])) return 224;\n"
+       "      if(adm_s_map_status(3,ac[i])!=(int64_t)adm_hc_map_err(3,ac[i])) return 225; } }\n"
+       "  { uint8_t r[21]; memset(r,0,sizeof(r)); wr32(r,0x524D4441u); wr32(r+4,1u); wr32(r+8,21u); wr32(r+12,914u);\n"
+       "    uint32_t c=adm_crc32c(r,17u); wr32(r+17,c); int64_t ost=0;\n"
+       "    if(adm_s_admr_verify_hdr(r,21,(int64_t)c,&ost)!=1 || ost!=914) return 226;\n"
+       "    if(adm_s_admr_verify_hdr(r,21,(int64_t)(c^1u),&ost)!=0) return 227;\n"
+       "    int64_t rv[5]={-100,64,-64,4096,16}, ro[3]={0};\n"
+       "    if(adm_s_classify_abi_reply(0,rv,ro)!=-11 || ro[0]!=36) return 228;\n"
+       "    int64_t vv[5]={0,-15,512,0,0}; if(adm_s_classify_abi_reply(1,vv,ro)!=-1 || ro[0]!=-12 || ro[2]!=1) return 229;\n"
+       "    int64_t xv[2]={-164,100}; if(adm_s_classify_abi_reply(3,xv,ro)!=1 || ro[0]!=100) return 230;\n"
+       "    int64_t tv[3]={4,0,0}; if(adm_s_classify_abi_reply(4,tv,ro)!=0) return 231;\n"
+       "    tv[0]=2; if(adm_s_classify_abi_reply(4,tv,ro)!=1) return 232; }\n"
+       "  { uint8_t c24[24]={0}, scr[128]={0}, meta[48]; memset(meta,0x5A,sizeof(meta));\n"
+       "    int64_t sv[5]={23,7,99,48,0}; if(adm_s_serve_pack_cmd(c24,24,scr,128,sv,meta)!=1 || scr[28]!=0x5A) return 233;\n"
+       "    uint64_t tab[4]={0}; if(adm_s_ptr_table_op((uint8_t*)tab,sizeof(tab),0,0)!=0) return 234;\n"
+       "    if(adm_s_ptr_table_op((uint8_t*)tab,sizeof(tab),0x1234,1)!=0 || adm_s_ptr_table_op((uint8_t*)tab,sizeof(tab),0,0)!=1) return 235;\n"
+       "    if(adm_s_ptr_table_op((uint8_t*)tab,sizeof(tab),0x1234,2)!=0 || adm_s_ptr_table_op((uint8_t*)tab,sizeof(tab),0,0)!=0) return 236;\n"
+       "    int64_t oe[8]={0,1,0,0,1,65536,1,0}, seq=0;\n"
+       "    if(adm_s_open_flow_plan(3,(const uint8_t*)\"log-42.adml\",11,oe,&seq)!=1 || seq!=42) return 237;\n"
+       "    int64_t sb1[4]={100,0,0,256}, nbb=0; if(adm_s_open_flow_plan(1,NULL,0,sb1,&nbb)!=1 || nbb!=388) return 237;\n"
+       "    sb1[0]=16777217; if(adm_s_open_flow_plan(1,NULL,0,sb1,&nbb)!=-1) return 237;\n"
+       "    sb1[0]=16776100; sb1[2]=1; sb1[3]=16776100; if(adm_s_open_flow_plan(1,NULL,0,sb1,&nbb)!=0) return 237;\n"
+       "    int64_t co[4]={0}, vp[9]={0,2,1,0,1,0,1,1,0};\n"
+       "    if(adm_s_core_op_plan(2,NULL,0,vp,co)!=-20) return 238;\n"
+       "    vp[1]=0; if(adm_s_core_op_plan(2,NULL,0,vp,co)!=0 || co[0]!=1 || co[1]!=1 || co[2]!=1) return 239;\n"
+       "    int64_t ec0[3]={1,0,67108864}, ec1[3]={0,0,67108864};\n"
+       "    if(adm_s_core_op_plan(3,NULL,0,ec0,NULL)!=0 || adm_s_core_op_plan(3,NULL,0,ec1,NULL)!=4194304) return 239;\n"
+       "    int64_t pr[4]={1,4096,5000,4096}; if(adm_s_core_op_plan(4,NULL,0,pr,co)!=1 || co[1]!=12288) return 240;\n"
+       "    int64_t g5a[7]={5,1,0,0,5,1024,0}, g5b[7]={5,1,0,0,0,1024,0}, g5c[7]={5,1,0,0,2048,1024,0};\n"
+       "    if(adm_s_store_handle_guard(3,NULL,0,NULL,0,g5a)!=-11 || adm_s_store_handle_guard(3,NULL,0,NULL,0,g5b)!=0 || adm_s_store_handle_guard(3,NULL,0,NULL,0,g5c)!=-6) return 241; }\n"
+       "  { int dfd=open(wdir,O_RDONLY|O_DIRECTORY); if(dfd<0) return 242;\n"
+       "    int f1=openat(dfd,\"log-1.adml\",O_CREAT|O_WRONLY|O_TRUNC,0600);\n"
+       "    int f0=openat(dfd,\"log-2.adml\",O_CREAT|O_WRONLY|O_TRUNC,0600);\n"
+       "    if(f1<0 || f0<0 || write(f1,\"hello\",5)!=5){if(f1>=0)close(f1);if(f0>=0)close(f0);close(dfd);return 243;}\n"
+       "    close(f1); close(f0);\n"
+       "    AdmStoreHandle sh; memset(&sh,0,sizeof(sh)); sh.ed_fd=dfd;\n"
+       "    uint64_t osz=99u; size_t ord=99u;\n"
+       "    if(adm_store_handle_read_small_ro(&sh,\"log-1.adml\",1024u,NULL,0u,&osz,&ord)!=ADM_ERR_CAPACITY_EXCEEDED || osz!=5u || ord!=0u){close(dfd);return 244;}\n"
+       "    uint8_t *h1=(uint8_t*)malloc(1u); if(!h1){close(dfd);return 245;} h1[0]=0xA5u;\n"
+       "    if(adm_store_handle_read_small_ro(&sh,\"log-1.adml\",1024u,h1,0u,&osz,&ord)!=ADM_ERR_CAPACITY_EXCEEDED || osz!=5u || ord!=0u || h1[0]!=0xA5u){free(h1);close(dfd);return 246;}\n"
+       "    if(adm_store_handle_read_small_ro(&sh,\"log-2.adml\",1024u,NULL,0u,&osz,&ord)!=ADM_OK || osz!=0u || ord!=0u){free(h1);close(dfd);return 247;}\n"
+       "    if(adm_store_handle_read_small_ro(&sh,\"log-2.adml\",1024u,h1,0u,&osz,&ord)!=ADM_OK || osz!=0u || ord!=0u || h1[0]!=0xA5u){free(h1);close(dfd);return 248;}\n"
+       "    free(h1); unlinkat(dfd,\"log-1.adml\",0); unlinkat(dfd,\"log-2.adml\",0); close(dfd); }\n"
+       "  return 0;\n"
        "}\n"
-       "int main(void){\n"
+       "int main(int argc, char **argv){\n"
+       "  if(argc<2) return 99;\n"
        "  int r=chk_suspect(); if(r){fprintf(stderr,\"suspect fail %d\\n\",r); return r;}\n"
        "  r=chk_destroy_and_tables(); if(r){fprintf(stderr,\"tables fail %d\\n\",r); return r;}\n"
        "  r=chk_ht_and_parsers(); if(r){fprintf(stderr,\"parsers fail %d\\n\",r); return r;}\n"
        "  r=chk_w2b_enc_and_seal(); if(r){fprintf(stderr,\"w2b_enc fail %d\\n\",r); return r;}\n"
        "  r=chk_w2b_store(); if(r){fprintf(stderr,\"w2b_store fail %d\\n\",r); return r;}\n"
        "  r=chk_w2c(); if(r){fprintf(stderr,\"w2c fail %d\\n\",r); return r;}\n"
-       "  printf(\"[PASS] adm_core_leaf_s unit+edge+ABI parity (160 checks)\\n\"); return 0;\n"
+       "  r=chk_w3b(argv[1]); if(r){fprintf(stderr,\"w3b fail %d\\n\",r); return r;}\n"
+       "  printf(\"[PASS] adm_{core,store}_leaf_s unit+edge+ABI parity (210 checks)\\n\"); return 0;\n"
        "}\n"))
 
-;; Compile and run C11 unit/edge-case parity driver against adm_core_leaf_s.o, --emit-header, and adm_leaf_s.h.
-(def- run-leaf-s-unit-check ((root str) (wd str) (cc str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+;; Compile and run C11 unit/edge-case parity driver against adm_{core,store}_leaf_s.o, --emit-header, and adm_leaf_s.h.
+(def- run-leaf-s-unit-check ((root str) (wd str) (cc str) (hdr str) (shdr str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+         (store-c (sh/path-join core-dir "adm_store_posix.c"))
          (hc-obj (sh/path-join wd "host_codec_native.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
+         (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (drv-c (sh/path-join wd "leaf_s_unit_drv.c"))
          (drv-exe (sh/path-join wd "leaf_s_unit_drv"))
-         (_ (write-file drv-c (cat (cat (leaf-s-unit-src-a hdr) (leaf-s-unit-src-b))
-                                   (cat (leaf-s-unit-src-c) (cat (leaf-s-unit-src-d) (leaf-s-unit-src-e))))))
+         (_ (write-file drv-c (cat (cat (leaf-s-unit-src-a hdr shdr) (leaf-s-unit-src-b))
+                                   (cat (leaf-s-unit-src-c) (cat (leaf-s-unit-src-d) (cat (leaf-s-unit-src-e) (leaf-s-unit-src-f)))))))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                (cat "-I" core-dir) drv-c leaf-obj hc-obj "-o" drv-exe) "")))
+                                (cat "-I" core-dir) drv-c store-c leaf-obj sleaf-obj hc-obj "-lpthread" "-o" drv-exe) "")))
     (if (not (fx= (at rc 0) 0))
-      (progn (print-err (cat "[FAIL] adm_core_leaf_s unit build: " (at rc 2))) 1)
-      (let ((rr (sh/exec-cmd (list drv-exe) "")))
-        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_core_leaf_s unit"))
+      (progn (print-err (cat "[FAIL] adm_leaf_s unit build: " (at rc 2))) 1)
+      (let ((rr (sh/exec-cmd (list drv-exe wd) "")))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_{core,store}_leaf_s unit"))
           (progn (print (s/rstrip-nl (at rr 1))) 0)
-          (progn (print-err (cat "[FAIL] adm_core_leaf_s unit run: " (cat (at rr 1) (at rr 2)))) 1))))))
+          (progn (print-err (cat "[FAIL] adm_leaf_s unit run: " (cat (at rr 1) (at rr 2)))) 1))))))
 
-;; Compile and audit lib/db_mobile/adm_core_leaf_s.aln across all 6 native ELF64 + Apple Mach-O64 targets.
+;; Compile and audit adm_{core,store}_leaf_s.aln across all 7 native ELF64 + Apple Mach-O64 targets.
 (def- run-leaf-s-6target-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
+         (ssrc (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (hdr (sh/path-join wd "adm_core_leaf_s.h"))
+         (shdr (sh/path-join wd "adm_store_leaf_s.h"))
          (specs (list (vec "x86-64-linux" nil 62 0)
+                      (vec "aarch64-linux" nil 183 0)
                       (vec "aarch64-linux-android" (list "--android-api" "28") 183 0)
                       (vec "x86-64-linux-android" (list "--android-api" "28") 62 0)
                       (vec "aarch64-apple-ios" (list "--minos" "17.0") 2 1114112)
                       (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 7 1114112)
                       (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 917504)))
-         (r1 (run-leaf-s-specs alien-bin src wd hdr specs t))
-         (r2 (if (fx= r1 0)
-               (let ((rc (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) "")))
-                 (if (fx= (at rc 0) 0) 0 (progn (print-err (cat "[FAIL] adm_core_leaf_s --emit-header: " (at rc 2))) 1)))
-               r1))
-         (r3 (if (fx= r2 0) (run-leaf-s-unit-check root wd cc hdr) r2)))
+         (r1 (run-leaf-s-specs alien-bin src wd hdr "core_" specs t))
+         (r1b (if (fx= r1 0) (run-leaf-s-specs alien-bin ssrc wd shdr "store_" specs t) r1))
+         (r2 (if (fx= r1b 0)
+               (let ((rc (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
+                     (rc2 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" shdr) "")))
+                 (if (and (fx= (at rc 0) 0) (fx= (at rc2 0) 0)) 0
+                   (progn (print-err (cat "[FAIL] adm_*_leaf_s --emit-header: " (cat (at rc 2) (at rc2 2)))) 1)))
+               r1b))
+         (r3 (if (fx= r2 0) (run-leaf-s-unit-check root wd cc hdr shdr) r2)))
     (if (fx= r3 0)
-      (progn (print "[PASS] adm_core_leaf_s 6-target ELF64+Mach-O64 (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)") 0)
+      (progn (print "[PASS] adm_{core,store}_leaf_s 7-target ELF64+Mach-O64 (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)") 0)
       1)))
 
-;; Iterate over 6-target spec list compiling and verifying each object file.
-(def- run-leaf-s-specs ((alien str) (src str) (wd str) (hdr str) (xs (list (vec any))) (emit-h bool)) -> i64
+;; Iterate over 7-target spec list compiling and verifying each object file.
+(def- run-leaf-s-specs ((alien str) (src str) (wd str) (hdr str) (pfx str) (xs (list (vec any))) (emit-h bool)) -> i64
       (!io !fs-ro !exec)
   (if (null xs)
     0
     (let* ((sp (car xs))
            (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
-           (obj (sh/path-join wd (cat "leaf6_" tgt ".o")))
+           (obj (sh/path-join wd (cat "leaf7_" pfx tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
            (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
@@ -1272,8 +1360,8 @@
            (ok (and (fx= (at rc 0) 0)
                     (if (fx> mver 0) (verify-leaf-macho obj kind mver) (verify-leaf-elf obj kind)))))
       (if ok
-        (run-leaf-s-specs alien src wd hdr (cdr xs) nil)
-        (progn (print-err (cat "[FAIL] adm_core_leaf_s target " tgt ": " (at rc 2))) 1)))))
+        (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
+        (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))
 
 ;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

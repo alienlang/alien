@@ -26,6 +26,7 @@
          (seal-obj (sh/path-join wd "profile_seal_native.o"))
          (hc-obj (sh/path-join wd "host_codec_native.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
+         (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (exe (sh/path-join wd "c_core_seal_e2e"))
          (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
                                  "--lib" "--lib-dir" lib-dir
@@ -47,13 +48,18 @@
                  (sh/exec-cmd (list alien-bin "--alien-s" "--target" "x86-64-linux" "-O2"
                                     "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                     "--out-obj" leaf-obj) "")
-                 rc3)))
-    (if (not (fx= (at rc3b 0) 0))
-      (progn (print-err (cat "[FAIL] seal_sdk_e2e_test native obj compile: " (at rc3b 2))) 1)
+                 rc3))
+         (rc3c (if (fx= (at rc3b 0) 0)
+                 (sh/exec-cmd (list alien-bin "--alien-s" "--target" "x86-64-linux" "-O2"
+                                    "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
+                                    "--out-obj" sleaf-obj) "")
+                 rc3b)))
+    (if (not (fx= (at rc3c 0) 0))
+      (progn (print-err (cat "[FAIL] seal_sdk_e2e_test native obj compile: " (at rc3c 2))) 1)
       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
-                         core-obj seal-obj hc-obj leaf-obj))
+                         core-obj seal-obj hc-obj leaf-obj sleaf-obj))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -69,7 +75,7 @@
                 (let* ((wb-exe (sh/path-join wd "c_core_seal_whitebox_test"))
                        (wb-srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                       (sh/path-join root "tests/db_mobile/c_core_seal_whitebox_test.c")
-                                      core-obj seal-obj hc-obj leaf-obj))
+                                      core-obj seal-obj hc-obj leaf-obj sleaf-obj))
                        (wb-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                              "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                                              (cat "-I" (sh/path-join root "ext/db_mobile/core")))
