@@ -338,10 +338,11 @@
         (update-len-sums (vec-set sums i nxt) norms (fx+ i 1) nf sign))))
 
   ;; Compute per-field average decoded norm lengths across live docs (100% tail-recursive).
+  ;; Precondition: sums elements and live-n are fixnum i64 counts (uint8 norm sums); avoids rt_f64_parse_*.
   (def build-avglens ((sums (vec i64)) (live-n i64) (i i64) (nf i64) (out (vec f64))) -> (vec f64)
     (if (fx>= i nf)
       out
-      (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (vec-ref sums i)) (f64 live-n)))))
+      (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (fx+ (vec-ref sums i) 0)) (f64 (fx+ live-n 0))))))
         (build-avglens sums live-n (fx+ i 1) nf (vec-set out i avg)))))
 
   ;; Evaluated query token descriptor.
@@ -458,10 +459,11 @@
         (seg-pref12-bytes-upper (cdr ks) pm tm (fx+ acc (fx+ 28 (fx* (fx+ pc tc) 5)))))))
 
   ;; Compute unboxed `f64-vec` average field lengths across live docs (100% tail-recursive).
+  ;; Precondition: sums elements and live-n are fixnum i64 counts (uint8 norm sums); avoids rt_f64_parse_*.
   (def sums-to-avgs ((sums (vec i64)) (live-n i64) (i i64) (nf i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i nf)
       out
-      (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (vec-ref sums i)) (f64 live-n)))))
+      (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (fx+ (vec-ref sums i) 0)) (f64 (fx+ live-n 0))))))
         (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg)))))
 
   ;; True iff every byte of s[i..n) is lowercase ASCII alphanumeric [a-z0-9] or space (0x20), zero-alloc.
