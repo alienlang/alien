@@ -1283,49 +1283,63 @@
 (def- cand-manifest-mentions-p ((cand-mf (pair bool (map str bool))) (f str)) -> bool
   (and (car cand-mf) (has (cdr cand-mf) f)))
 
-;; Scan all .lean files and report any mechanically generated or *Extracted.lean file missing from exts set.
-(def- check-uncovered-lean ((root str) (files (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
-                            (errs (list str))) -> (list str) (!io !fs-ro !try)
+;; Scan all .lean files and report any forbidden symlink or uncovered generated file.
+(def- check-uncovered-lean ((root str) (files (list str)) (exts (map str bool))
+                            (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
   (if (null files)
     errs
-    (let* ((f (car files))
-           (lo (ascii-lower f))
-           (full (sh/path-join root f))
-           (exists-p (sh/file-p full))
-           (is-ext-name (and (s/ends-with lo "extracted.lean")
-                             (not (s/ends-with lo "extractedproof.lean"))))
-           (is-gen (and exists-p (or is-ext-name (lean-file-generated-p root f)))))
-      (cond
-        ((or (not is-gen) (has exts f)) (check-uncovered-lean root (cdr files) exts cand-mf errs))
-        ((cand-manifest-mentions-p cand-mf f)
-         (print (cat "[TRUST-DEFER] newly registered Lean file in candidate check-lean-extraction.aln: " f))
-         (check-uncovered-lean root (cdr files) exts cand-mf errs))
-        (t
-         (check-uncovered-lean root (cdr files) exts cand-mf
-           (cons (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " f) errs)))))))
+    (let ((f (car files)))
+      (if (path-has-symlink-component-p root f)
+        (check-uncovered-lean root (cdr files) exts cand-mf
+          (cons (cat "forbidden symlink on Lean file: " f) errs))
+        (let* ((lo (ascii-lower f))
+               (full (sh/path-join root f))
+               (exists-p (sh/file-p full))
+               (is-ext-name (and (s/ends-with lo "extracted.lean")
+                                 (not (s/ends-with lo "extractedproof.lean"))))
+               (is-gen (and exists-p (or is-ext-name (lean-file-generated-p root f)))))
+          (cond
+            ((or (not is-gen) (has exts f))
+             (check-uncovered-lean root (cdr files) exts cand-mf errs))
+            ((cand-manifest-mentions-p cand-mf f)
+             (print (cat "[TRUST-DEFER] newly registered Lean file in candidate"
+                         " check-lean-extraction.aln: " f))
+             (check-uncovered-lean root (cdr files) exts cand-mf errs))
+            (t
+             (check-uncovered-lean root (cdr files) exts cand-mf
+               (cons (cat "uncovered mechanically-extracted Lean file"
+                          " (add to check-lean-extraction.aln): " f) errs)))))))))
 
-;; Report any check*extraction.aln script (other than this orchestrator) missing from manifest watched/script set.
-(def- check-uncovered-scripts ((root str) (files (list str)) (scripts (map str bool)) (cand-mf (pair bool (map str bool)))
-                               (errs (list str))) -> (list str) (!io !fs-ro !try)
+;; Report any forbidden symlink or uncovered check*extraction.aln script.
+(def- check-uncovered-scripts ((root str) (files (list str)) (scripts (map str bool))
+                               (cand-mf (pair bool (map str bool))) (errs (list str)))
+  -> (list str) (!io !fs-ro !try)
   (if (null files)
     errs
     (let* ((f (car files))
            (self-p (or (equal f "bench/verify/check-lean-extraction.aln")
                        (equal f "tools/scripts/check-lean-extraction.aln")))
-           (dup-orch (and self-p (duplicate-orchestrator-p root)))
-           (exists-p (sh/file-p (sh/path-join root f))))
+           (dup-orch (and self-p (duplicate-orchestrator-p root))))
       (cond
         (dup-orch
          (check-uncovered-scripts root (cdr files) scripts cand-mf
-           (cons (cat "duplicate check-lean-extraction.aln orchestrator (remove legacy tools/scripts/check-lean-extraction.aln): " f) errs)))
-        ((or self-p (not exists-p) (has scripts f))
+           (cons (cat "duplicate check-lean-extraction.aln orchestrator"
+                      " (remove legacy tools/scripts/check-lean-extraction.aln): " f)
+                 errs)))
+        ((path-has-symlink-component-p root f)
+         (check-uncovered-scripts root (cdr files) scripts cand-mf
+           (cons (cat "forbidden symlink on extraction check script: " f) errs)))
+        ((or self-p (not (sh/file-p (sh/path-join root f))) (has scripts f))
          (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
         ((cand-manifest-mentions-p cand-mf f)
-         (print (cat "[TRUST-DEFER] newly registered check script in candidate check-lean-extraction.aln: " f))
+         (print (cat "[TRUST-DEFER] newly registered check script in candidate"
+                     " check-lean-extraction.aln: " f))
          (check-uncovered-scripts root (cdr files) scripts cand-mf errs))
         (t
          (check-uncovered-scripts root (cdr files) scripts cand-mf
-           (cons (cat "uncovered extraction check script (add to check-lean-extraction.aln): " f) errs)))))))
+           (cons (cat "uncovered extraction check script"
+                      " (add to check-lean-extraction.aln): " f) errs)))))))
 
 ;; Extract all quoted repo paths of generated bridge modules from bench/verify/run_verify.aln.
 (def- scan-rv-generated-paths ((lines (list str)) (exts (map str bool)) (cand-mf (pair bool (map str bool)))
