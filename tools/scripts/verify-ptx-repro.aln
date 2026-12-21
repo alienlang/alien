@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
 ;;;
-;;; Run without arguments to verify all 45 generator-backed headers under ext/ml/.
+;;; Run without arguments to verify all 41 generator-backed headers under ext/ml/.
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
-;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify all 5
+;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify all 4
 ;;; PTX_ONLY pinned SHA-256 digests without requiring nvcc/libnvrtc.
 
 (import str :as s)
@@ -21,12 +21,10 @@
        "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
        "#include \"crt/host_defines.h\"\n"))
 
-;; Returns the ordered list of all 45 generator header stems paired with their compiler ("nvrtc" or "nvcc").
+;; Returns the ordered list of all 41 generator header stems paired with their compiler ("nvrtc" or "nvcc").
 (def- generators-list () -> (list (pair str str))
   (list
-    (cons "rt_cuda_flash_attn" "nvrtc")
     (cons "rt_cuda_flash_bwd_v2" "nvcc")
-    (cons "rt_cuda_jagged_attn" "nvrtc")
     (cons "rt_cuda_pretrain" "nvrtc")
     (cons "rt_cuda_dcn_prod" "nvcc")
     (cons "rt_cuda_llama3" "nvcc")
@@ -37,7 +35,6 @@
     (cons "rt_cuda_sparse24" "nvcc")
     (cons "rt_cuda_w8a8" "nvcc")
     (cons "rt_cuda_mxfp4" "nvcc")
-    (cons "rt_cuda_nvfp4" "nvcc")
     (cons "rt_cuda_quant_suite" "nvcc")
     (cons "rt_cuda_recsys_quant" "nvcc")
     (cons "rt_cuda_serve_ext" "nvrtc")
@@ -65,19 +62,17 @@
     (cons "rt_cuda_tts" "nvcc")
     (cons "rt_cuda_omni" "nvcc")
     (cons "rt_cuda_omni_talker" "nvcc")
-    (cons "rt_cuda_conv1d_direct" "nvcc")
     (cons "rt_cuda_rl" "nvcc")
     (cons "rt_cuda_ep8_train" "nvcc")
     (cons "rt_cuda_elastic_tbe" "nvcc")))
 
-;; Returns the ordered list of all 5 PTX_ONLY pinned #(stem symbol sha256) entries.
+;; Returns the ordered list of all 4 PTX_ONLY pinned #(stem symbol sha256) entries.
 (def- ptx-only-list () -> (list (tuple str str str))
   (list
     (vec "rt_cuda_llama3" "RT_L3_PTX" "310ccc570497e35f239ac2b8c9229de2d15c9a8e191d013ad8a5c8abb60291c0")
     (vec "rt_cuda_pretrain" "RT_CUDA_PRETRAIN_PTX" "e7a42523919fcdd4dde2745264a40adde8d5ecb77a50b3c49cbb8d913ae0dcaf")
     (vec "rt_safetensors" "RT_ST_PTX" "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4")
-    (vec "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" "396010e6b63f3ae3770444f7929053b864711f208ae1ff434f075e0b1d546c94")
-    (vec "rt_cuda_flash_attn" "RT_CUDA_FLASH_PTX" "d7e5d26c7a99ebd12067036bc76b1dd72bd1dd0f6144185d596409d6cba027bd")))
+    (vec "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" "396010e6b63f3ae3770444f7929053b864711f208ae1ff434f075e0b1d546c94")))
 
 ;; Looks up the pinned SHA-256 for (stem, symbol), returning the hex string or nil if not PTX_ONLY.
 (def- lookup-ptx-only ((stem str) (sym-name str) (pins (list (tuple str str str)))) -> (? str)
@@ -97,7 +92,7 @@
 
 ;; Returns t iff stem uses NVRTC 13.1 instead of 12.8.
 (def- nvrtc13-p ((stem str)) -> bool
-  (or (equal stem "rt_cuda_jagged_attn") (equal stem "rt_cuda_moe")))
+  (equal stem "rt_cuda_moe"))
 
 ;; ===========================================================================
 ;; NVRTC & NVCC Tooling
@@ -397,19 +392,6 @@
      (strip-used-bytes-mask (cdr lines) acc))
     (t (strip-used-bytes-mask (cdr lines) (cons (car lines) acc)))))
 
-;; Compiles all 9 jagged attention PTX groups (0..8) via NVRTC.
-(def- compile-jagged-groups ((runner-exe str) (libpath str) (version str) (td str)
-                             (device str) (nvopts (list str)) (g i64) (acc (list (pair str str))))
-    -> (list (pair str str)) (!fs-ro !fs !exec)
-  (if (fx>= g 9)
-    (reverse acc)
-    (let* ((opts (append nvopts (list "-default-device" "--restrict"
-                                      "-DRT_CUDA_JAGGED_DEVICE" (cat "-DJAG_GROUP=" (str g)))))
-           (raw (nvrtc-compile runner-exe libpath version td device "rt_cuda_jagged_attn.cu" opts))
-           (ptx (strip-used-bytes-mask (s/split-char raw 10) nil)))
-      (compile-jagged-groups runner-exe libpath version td device nvopts (fx+ g 1)
-                             (cons (cons (cat "RT_JAG_PTX_G" (str g)) ptx) acc)))))
-
 ;; Recompiles all PTX images embedded in one generator header from its CUDA device source.
 (def- recompile-header ((stem str) (path str) (runner-exe (? str)) (nvrtc-lib (? str))
                         (nvrtc-ver str) (td str) (nvcc (? str)))
@@ -421,22 +403,6 @@
          (nlib (if (stringp nvrtc-lib) nvrtc-lib ""))
          (nbin (if (stringp nvcc) nvcc "")))
     (cond
-      ((equal stem "rt_cuda_flash_attn")
-       (let* ((opts1 (append nvopts (list "--restrict" "-DRT_CUDA_FLASH_DEVICE")))
-              (p1 (nvrtc-compile rexe nlib nvrtc-ver td source fname opts1))
-              (base (list (cons "RT_CUDA_FLASH_PTX" p1))))
-         (if (s/contains source "RT_CUDA_FLASH_TF32_PTX")
-           (let ((p2 (nvrtc-compile rexe nlib nvrtc-ver td source fname
-                                    (append opts1 (list "-DRT_CUDA_FLASH_TF32")))))
-             (append base (list (cons "RT_CUDA_FLASH_TF32_PTX" p2))))
-           base)))
-      ((equal stem "rt_cuda_jagged_attn")
-       (let* ((s1 (string-find source "#ifdef RT_CUDA_JAGGED_DEVICE\n" 0))
-              (d0 (if (fx>= s1 0) (fx+ s1 29) -1))
-              (s2 (if (fx>= d0 0) (string-find source "#else /* !RT_CUDA_JAGGED_DEVICE */" d0) -1)))
-         (if (or (fx< d0 0) (fx< s2 d0))
-           (error "Missing RT_CUDA_JAGGED_DEVICE block in rt_cuda_jagged_attn.h")
-           (compile-jagged-groups rexe nlib nvrtc-ver td (sub source d0 s2) nvopts 0 nil))))
       ((equal stem "rt_cuda_pretrain")
        (let ((opts (list "-arch=compute_80" "-default-device" "-DRT_CUDA_PRETRAIN_DEVICE")))
          (list (cons "RT_CUDA_PRETRAIN_PTX"

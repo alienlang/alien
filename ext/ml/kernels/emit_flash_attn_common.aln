@@ -1,0 +1,414 @@
+;;; ext/ml/kernels/emit_flash_attn_common.aln -- Shared Pure-Alien (--caps none) GIR
+;;; building blocks for FlashAttention forward, backward, decode, split-K, and TC GQA kernels.
+
+(module emit_flash_attn_common
+  (import ptx_emit_cabi :as cg)
+  (export flat-concat unroll-stmts unroll-stmts-1
+          u32 u64 f32 vu vu64 vf vp
+          f-zero f-one f-ninf f-nzero f-log2e f-ln2 f-min-norm u-full-mask u-clamp31
+          u-add u-sub u-mul u-div u-rem u-and u-or u-xor u-shl u-shr u-min u-max u-mad
+          u64-add u64-mul u64-shl u64-u32 u64-mulw
+          f-add f-sub f-mul f-div f-fma f-max f-exp2 f-exp f-lg2 f-log f-rcp
+          p-and p-or p-not
+          f-is-ninf-p f-is-nzero-p f-nonfinite-p f-tf32-small-p u-bf16x2-nonfinite-p
+          swizzle-elem swizzle-byte head-base-dyn head-base-static
+          shfl-bfly-f32 shfl-down-f32 shfl-idx-f32
+          max4-f32-stmts sum4-f32-stmts warp-max-f32-stmts warp-sum-f32-stmts
+          cta-or-stmts cta-and-stmts
+          stage-tile-cp-async stage-tile-cp-async-full
+          load-a16-stmts load-b-pair-stmts load-b-x2-stmts
+          mma-bf16-stmt mma-tf32-stmt mma-tf32-3x-stmts
+          split-tf32-full-stmts split-tf32-small-stmts
+          nonfinite-scan-bf16-stmts warp-nonfinite-scan-bf16-stmts
+          zero-ra-f32-stmts)
+
+  ;; Appends reversed elements of xs onto acc in O(len(xs)).
+  (def- rev-append ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-append (cdr xs) (cons (car xs) acc))))
+
+  ;; Flattens a list of lists of statements into a single flat list in O(N).
+  (def- flat-concat-go ((xss (list any)) (acc (list any))) -> (list any)
+    (if (null xss) (reverse acc) (flat-concat-go (cdr xss) (rev-append (car xss) acc))))
+
+  ;; Flattens a list of statement lists into one list in O(N).
+  (def flat-concat ((xss (list any))) -> (list any) (flat-concat-go xss nil))
+
+  ;; Unrolls i from start to end-excl by step, flattening lists returned by f.
+  (def- unroll-stmts-go ((i i64) (n i64) (step i64) (f (fn (i64) (list any))) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (unroll-stmts-go (fx+ i step) n step f (rev-append (f i) acc))))
+
+  ;; Unrolls i in [start, end) by step, collecting statements returned by f.
+  (def unroll-stmts ((start i64) (end i64) (step i64) (f (fn (i64) (list any)))) -> (list any)
+    (unroll-stmts-go start end step f nil))
+
+  ;; Unrolls i in [start, end) by 1, collecting single statements returned by f.
+  (def- unroll-stmts-1-go ((i i64) (n i64) (f (fn (i64) any)) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (unroll-stmts-1-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Unrolls i in [start, end) by 1 into a list of single statements.
+  (def unroll-stmts-1 ((start i64) (end i64) (f (fn (i64) any))) -> (list any)
+    (unroll-stmts-1-go start end f nil))
+
+  ;; Typed literal and variable shorthands.
+  (def u32 ((n i64)) -> any (cg/c-lit 'u32 n))
+  ;; Typed u64 literal shorthand.
+  (def u64 ((n i64)) -> any (cg/c-lit 'u64 n))
+  ;; Typed f32 literal shorthand.
+  (def f32 ((x f64)) -> any (cg/c-lit 'f32 x))
+  ;; Typed u32 variable reference.
+  (def vu ((name str)) -> any (cg/c-var 'u32 name))
+  ;; Typed u64 variable reference.
+  (def vu64 ((name str)) -> any (cg/c-var 'u64 name))
+  ;; Typed f32 variable reference.
+  (def vf ((name str)) -> any (cg/c-var 'f32 name))
+  ;; Typed bool predicate variable reference.
+  (def vp ((name str)) -> any (cg/c-var 'bool name))
+
+  ;; Constant f32 +0.0.
+  (def f-zero () -> any (f32 0.0))
+  ;; Constant f32 +1.0.
+  (def f-one () -> any (f32 1.0))
+  ;; Constant f32 -inf (exact IEEE bit pattern 0xFF800000).
+  (def f-ninf () -> any (cg/c-bitcast 'f32 'u32 (u32 4286578688)))
+  ;; Constant f32 -0.0 (exact IEEE bit pattern 0x80000000).
+  (def f-nzero () -> any (cg/c-bitcast 'f32 'u32 (u32 2147483648)))
+  ;; Constant f32 log2(e).
+  (def f-log2e () -> any (f32 1.4426950408889634))
+  ;; Constant f32 ln(2).
+  (def f-ln2 () -> any (f32 0.6931471805599453))
+  ;; Constant f32 -2^127 threshold (0xFF000000) used by TC GQA-8/16 valid-max test.
+  (def f-min-norm () -> any (cg/c-bitcast 'f32 'u32 (u32 4278190080)))
+  ;; Full 32-lane warp mask 0xFFFFFFFF.
+  (def u-full-mask () -> any (u32 4294967295))
+  ;; Standard 32-lane warp shuffle clamp value 31.
+  (def u-clamp31 () -> any (u32 31))
+
+  ;; Unsigned 32-bit add.
+  (def u-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Unsigned 32-bit subtract.
+  (def u-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Unsigned 32-bit low multiply.
+  (def u-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Unsigned 32-bit divide.
+  (def u-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Unsigned 32-bit remainder.
+  (def u-rem ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  ;; Unsigned 32-bit bitwise AND.
+  (def u-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Unsigned 32-bit bitwise OR.
+  (def u-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Unsigned 32-bit bitwise XOR.
+  (def u-xor ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Unsigned 32-bit left shift.
+  (def u-shl ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Unsigned 32-bit logical right shift.
+  (def u-shr ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+  ;; Unsigned 32-bit minimum.
+  (def u-min ((a any) (b any)) -> any (cg/c-binop 'u32 'min a b))
+  ;; Unsigned 32-bit maximum.
+  (def u-max ((a any) (b any)) -> any (cg/c-binop 'u32 'max a b))
+  ;; Unsigned 32-bit multiply-add (a * b + c).
+  (def u-mad ((a any) (b any) (c any)) -> any (cg/c-mad 'u32 a b c))
+
+  ;; Unsigned 64-bit add.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Unsigned 64-bit low multiply.
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Unsigned 64-bit left shift by u32 amount.
+  (def u64-shl ((a any) (sh-u32 any)) -> any (cg/c-binop 'u64 'shl a sh-u32))
+  ;; Zero-extends u32 expression to u64.
+  (def u64-u32 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
+  ;; Widening u32 * u32 -> u64 multiply.
+  (def u64-mulw ((a any) (b any)) -> any (cg/c-mul-wide 'u64 'u32 a b))
+
+  ;; F32 add.
+  (def f-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; F32 subtract.
+  (def f-sub ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; F32 multiply.
+  (def f-mul ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; F32 IEEE round-to-nearest divide.
+  (def f-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; F32 fused multiply-add (a * b + c).
+  (def f-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+  ;; F32 NaN-propagating maximum (max.NaN.f32).
+  (def f-max ((a any) (b any)) -> any (cg/c-binop 'f32 'max-nan a b))
+  ;; F32 fast base-2 exponential (ex2.approx.ftz.f32).
+  (def f-exp2 ((x any)) -> any (cg/c-math 'ex2-ftz x))
+  ;; F32 fast natural exponential exp2(x * log2(e)).
+  (def f-exp ((x any)) -> any (f-exp2 (f-mul x (f-log2e))))
+  ;; F32 fast base-2 logarithm (lg2.approx.ftz.f32).
+  (def f-lg2 ((x any)) -> any (cg/c-math 'lg2-ftz x))
+  ;; F32 fast natural logarithm lg2(x) * ln(2).
+  (def f-log ((x any)) -> any (f-mul (f-lg2 x) (f-ln2)))
+  ;; F32 round-to-nearest reciprocal 1.0 / x.
+  (def f-rcp ((x any)) -> any (f-div (f-one) x))
+
+  ;; Predicate AND.
+  (def p-and ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-and a b))
+  ;; Predicate OR.
+  (def p-or ((a any) (b any)) -> any (cg/c-binop 'bool 'bit-or a b))
+  ;; Predicate NOT.
+  (def p-not ((a any)) -> any (cg/c-unop 'bool 'not a))
+
+  ;; True when f32 x is exactly -inf (0xFF800000).
+  (def f-is-ninf-p ((x any)) -> any
+    (cg/c-cmp 'eq 'u32 (cg/c-bitcast 'u32 'f32 x) (u32 4286578688)))
+
+  ;; True when f32 x is exactly -0.0 (0x80000000), the excluded-pair sentinel.
+  (def f-is-nzero-p ((x any)) -> any
+    (cg/c-cmp 'eq 'u32 (cg/c-bitcast 'u32 'f32 x) (u32 2147483648)))
+
+  ;; True when f32 x is NaN or +/-inf.
+  (def f-nonfinite-p ((x any)) -> any
+    (cg/c-cmp 'ge 'u32 (u-and (cg/c-bitcast 'u32 'f32 x) (u32 2147483647)) (u32 2139095040)))
+
+  ;; True when |x| <= max finite TF32 (0x7F7FE000) so guard-free TF32 split applies.
+  (def f-tf32-small-p ((x any)) -> any
+    (cg/c-cmp 'le 'u32 (u-and (cg/c-bitcast 'u32 'f32 x) (u32 2147483647)) (u32 2139086848)))
+
+  ;; True when either BF16 lane in packed u32 word w is NaN or +/-inf.
+  (def u-bf16x2-nonfinite-p ((w any)) -> any
+    (p-or (cg/c-cmp 'eq 'u32 (u-and w (u32 32640)) (u32 32640))
+          (cg/c-cmp 'eq 'u32 (u-and w (u32 2139095040)) (u32 2139095040))))
+
+  ;; Computes 16-byte XOR-swizzled element offset (row * d + col) ^ ((row & 7) * epc).
+  (def swizzle-elem ((d i64) (epc i64) (row-e any) (col-e any)) -> any
+    (u-xor (u-mad row-e (u32 d) col-e) (u-mul (u-and row-e (u32 7)) (u32 epc))))
+
+  ;; Computes 16-byte XOR-swizzled byte offset within a shared tile.
+  (def swizzle-byte ((d i64) (epc i64) (elem-bytes i64) (row-e any) (col-e any)) -> any
+    (u-mul (swizzle-elem d epc row-e col-e) (u32 elem-bytes)))
+
+  ;; Computes dynamic BHSD/BSHD element base for head bh, heads per batch, sequence len, and dim d.
+  (def head-base-dyn ((bh-e any) (heads-e any) (seq-e any) (d i64) (bshd-p-e any)) -> any
+    (let* ((bhsd (u64-mul (u64-mulw bh-e seq-e) (u64 d)))
+           (b (u-div bh-e heads-e))
+           (h (u-rem bh-e heads-e))
+           (bshd (u64-mul (u64-add (u64-mul (u64-mulw b seq-e) (u64-u32 heads-e)) (u64-u32 h))
+                          (u64 d))))
+      (cg/c-select 'u64 bshd-p-e bshd bhsd)))
+
+  ;; Computes compile-time-selected BHSD or BSHD element base for head bh.
+  (def head-base-static ((bh-e any) (heads-e any) (seq-e any) (d i64) (bshd bool)) -> any
+    (if bshd
+      (u64-mul (u64-add (u64-mul (u64-mulw (u-div bh-e heads-e) seq-e) (u64-u32 heads-e))
+                        (u64-u32 (u-rem bh-e heads-e)))
+               (u64 d))
+      (u64-mul (u64-mulw bh-e seq-e) (u64 d))))
+
+  ;; Warp butterfly shuffle of f32 expression with delta.
+  (def shfl-bfly-f32 ((val-e any) (delta i64)) -> any
+    (cg/c-shfl 'f32 'bfly val-e (u32 delta) (u-clamp31) (u-full-mask)))
+
+  ;; Warp down shuffle of f32 expression with delta.
+  (def shfl-down-f32 ((val-e any) (delta i64)) -> any
+    (cg/c-shfl 'f32 'down val-e (u32 delta) (u-clamp31) (u-full-mask)))
+
+  ;; Warp indexed shuffle of f32 expression from lane src-e.
+  (def shfl-idx-f32 ((val-e any) (src-e any)) -> any
+    (cg/c-shfl 'f32 'idx val-e src-e (u-clamp31) (u-full-mask)))
+
+  ;; 4-lane quad NaN-propagating max reduction of f32 variable vname.
+  (def max4-f32-stmts ((vname str)) -> (list any)
+    (list (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 1)))
+          (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 2)))))
+
+  ;; 4-lane quad sum reduction of f32 variable vname.
+  (def sum4-f32-stmts ((vname str)) -> (list any)
+    (list (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 1)))
+          (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 2)))))
+
+  ;; Full 32-lane warp NaN-propagating max reduction of f32 variable vname.
+  (def warp-max-f32-stmts ((vname str)) -> (list any)
+    (list (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 16)))
+          (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 8)))
+          (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 4)))
+          (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 2)))
+          (cg/c-set vname 'f32 (f-max (vf vname) (shfl-bfly-f32 (vf vname) 1)))))
+
+  ;; Full 32-lane warp sum reduction of f32 variable vname.
+  (def warp-sum-f32-stmts ((vname str)) -> (list any)
+    (list (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 16)))
+          (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 8)))
+          (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 4)))
+          (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 2)))
+          (cg/c-set vname 'f32 (f-add (vf vname) (shfl-bfly-f32 (vf vname) 1)))))
+
+  ;; CTA-wide OR reduction of bool pred-e into bool var out-var via atomic shared word flag-saddr-e.
+  (def cta-or-stmts ((flag-saddr-e any) (tid-e any) (lane-e any) (pred-e any) (out-var str)) -> (list any)
+    (list
+      (cg/c-pred-st (cg/c-cmp 'eq 'u32 tid-e (u32 0)) 'shared 'u32 flag-saddr-e (u32 0))
+      (cg/c-sync 0)
+      (cg/c-if (p-and (cg/c-cmp 'eq 'u32 lane-e (u32 0))
+                      (cg/c-vote 'bool 'any pred-e (u-full-mask)))
+        (list (cg/c-atom "" 'shared 'or 'b32 flag-saddr-e (cg/c-lit 'b32 1)))
+        nil)
+      (cg/c-sync 0)
+      (cg/c-set out-var 'bool (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared flag-saddr-e) (u32 0)))
+      (cg/c-sync 0)))
+
+  ;; CTA-wide AND reduction of bool pred-e into bool var out-var via atomic shared word flag-saddr-e.
+  (def cta-and-stmts ((flag-saddr-e any) (tid-e any) (lane-e any) (pred-e any) (out-var str)) -> (list any)
+    (list
+      (cg/c-pred-st (cg/c-cmp 'eq 'u32 tid-e (u32 0)) 'shared 'u32 flag-saddr-e (u32 1))
+      (cg/c-sync 0)
+      (cg/c-if (p-and (cg/c-cmp 'eq 'u32 lane-e (u32 0))
+                      (p-not (cg/c-vote 'bool 'all pred-e (u-full-mask))))
+        (list (cg/c-atom "" 'shared 'and 'b32 flag-saddr-e (cg/c-lit 'b32 0)))
+        nil)
+      (cg/c-sync 0)
+      (cg/c-set out-var 'bool (cg/c-cmp 'ne 'u32 (cg/c-ld 'u32 'shared flag-saddr-e) (u32 0)))
+      (cg/c-sync 0)))
+
+  ;; Stages a Rows x D tile (bf16 elem-bytes=2 or f32 elem-bytes=4) via guarded 16B cp.async.cg.
+  (def stage-tile-cp-async ((dst-saddr-e any) (src-gaddr-e any) (count-e any) (stride-e any)
+                            (d i64) (rows i64) (threads i64) (elem-bytes i64) (tid-e any)) -> (list any)
+    (let* ((w (fx/ 16 elem-bytes))
+           (cpr (fx/ d w))
+           (tot (fx* rows cpr)))
+      (list
+        (cg/c-for "__stg_seg" 'u32 tid-e (u32 tot) (u32 threads)
+          (list
+            (cg/c-let "__stg_r" 'u32 (u-div (vu "__stg_seg") (u32 cpr)))
+            (cg/c-let "__stg_c" 'u32 (u-mul (u-rem (vu "__stg_seg") (u32 cpr)) (u32 w)))
+            (cg/c-let "__stg_sa" 'u32 (u-add dst-saddr-e (swizzle-byte d w elem-bytes (vu "__stg_r") (vu "__stg_c"))))
+            (cg/c-let "__stg_ok" 'bool (cg/c-cmp 'lt 'u32 (vu "__stg_r") count-e))
+            (cg/c-let "__stg_off" 'u64
+                      (u64-mul (u64-add (u64-mulw (vu "__stg_r") stride-e) (u64-u32 (vu "__stg_c")))
+                               (u64 elem-bytes)))
+            (cg/c-let "__stg_ga" 'u64 (cg/c-select 'u64 (vp "__stg_ok") (u64-add src-gaddr-e (vu64 "__stg_off")) src-gaddr-e))
+            (cg/c-let "__stg_nb" 'u32 (cg/c-select 'u32 (vp "__stg_ok") (u32 16) (u32 0)))
+            (cg/c-cp-async 'cg 16 (vu "__stg_sa") (vu64 "__stg_ga") (vu "__stg_nb")))))))
+
+  ;; Stages a guaranteed-full Rows x D tile via unguarded 16B cp.async.cg.
+  (def stage-tile-cp-async-full ((dst-saddr-e any) (src-gaddr-e any) (stride-e any)
+                                 (d i64) (rows i64) (threads i64) (elem-bytes i64) (tid-e any)) -> (list any)
+    (let* ((w (fx/ 16 elem-bytes))
+           (cpr (fx/ d w))
+           (tot (fx* rows cpr)))
+      (list
+        (cg/c-for "__stgf_seg" 'u32 tid-e (u32 tot) (u32 threads)
+          (list
+            (cg/c-let "__stgf_r" 'u32 (u-div (vu "__stgf_seg") (u32 cpr)))
+            (cg/c-let "__stgf_c" 'u32 (u-mul (u-rem (vu "__stgf_seg") (u32 cpr)) (u32 w)))
+            (cg/c-let "__stgf_sa" 'u32 (u-add dst-saddr-e (swizzle-byte d w elem-bytes (vu "__stgf_r") (vu "__stgf_c"))))
+            (cg/c-let "__stgf_off" 'u64
+                      (u64-mul (u64-add (u64-mulw (vu "__stgf_r") stride-e) (u64-u32 (vu "__stgf_c")))
+                               (u64 elem-bytes)))
+            (cg/c-cp-async 'cg 16 (vu "__stgf_sa") (u64-add src-gaddr-e (vu64 "__stgf_off")) nil))))))
+
+  ;; Emits ldmatrix.x4 for a 16x16 BF16 A operand at (row-e, col-e) in a swizzled D-wide tile.
+  (def load-a16-stmts ((tile-saddr-e any) (d i64) (row-e any) (col-e any) (lane-e any)
+                       (dst-slots (list any))) -> (list any)
+    (let ((r (u-add row-e (u-and lane-e (u32 15))))
+          (c (u-add col-e (u-mul (u-shr lane-e (u32 4)) (u32 8)))))
+      (list (cg/c-ldmatrix 'x4 nil (u-add tile-saddr-e (swizzle-byte d 8 2 r c)) dst-slots))))
+
+  ;; Emits ldmatrix.x4 (.trans when trans-p) loading two 8x16 BF16 B operands into 4 u32 dst-slots.
+  (def load-b-pair-stmts ((tile-saddr-e any) (d i64) (trans-p bool) (row-e any) (col-e any)
+                          (lane-e any) (dst-slots (list any))) -> (list any)
+    (let ((r (if trans-p
+               (u-add row-e (u-and lane-e (u32 15)))
+               (u-add row-e (u-add (u-and lane-e (u32 7)) (u-mul (u-shr lane-e (u32 4)) (u32 8))))))
+          (c (if trans-p
+               (u-add col-e (u-mul (u-shr lane-e (u32 4)) (u32 8)))
+               (u-add col-e (u-and lane-e (u32 8))))))
+      (list (cg/c-ldmatrix 'x4 trans-p (u-add tile-saddr-e (swizzle-byte d 8 2 r c)) dst-slots))))
+
+  ;; Emits ldmatrix.x2 (.trans when trans-p) loading one 8x16 BF16 B operand into 2 u32 dst-slots.
+  (def load-b-x2-stmts ((tile-saddr-e any) (d i64) (trans-p bool) (row-e any) (col-e any)
+                        (lane-e any) (dst-slots (list any))) -> (list any)
+    (let* ((l16 (u-and lane-e (u32 15)))
+           (r (if trans-p (u-add row-e l16) (u-add row-e (u-and l16 (u32 7)))))
+           (c (if trans-p col-e (u-add col-e (u-mul (u-shr l16 (u32 3)) (u32 8))))))
+      (list (cg/c-ldmatrix 'x2 trans-p (u-add tile-saddr-e (swizzle-byte d 8 2 r c)) dst-slots))))
+
+  ;; Emits dense sm_80 BF16 mma.m16n8k16 accumulating into 4 f32 slots.
+  (def mma-bf16-stmt ((a-es (list any)) (b-es (list any)) (c-es (list any)) (d-slots (list any))) -> any
+    (cg/c-mma 'm16n8k16 'bf16 'bf16 'f32 'f32 a-es b-es c-es d-slots))
+
+  ;; Emits dense sm_80 TF32 mma.m16n8k8 accumulating into 4 f32 slots.
+  (def mma-tf32-stmt ((a-es (list any)) (b-es (list any)) (c-es (list any)) (d-slots (list any))) -> any
+    (cg/c-mma 'm16n8k8 'tf32 'tf32 'f32 'f32 a-es b-es c-es d-slots))
+
+  ;; Emits 3-term FP32-precision MMA via TF32 (lo*hi, hi*lo, hi*hi) into 4 f32 reg-array slots.
+  (def mma-tf32-3x-stmts ((ahi (list any)) (alo (list any)) (bhi (list any)) (blo (list any))
+                          (c-es (list any)) (d-slots (list any)) (key-first bool)) -> (list any)
+    (list (cg/c-mma-3x-tf32 ahi alo bhi blo c-es d-slots key-first)))
+
+  ;; Splits f32 x-e into TF32 (hi-var, lo-var) with overflow clamp at max finite TF32.
+  (def split-tf32-full-stmts ((x-e any) (hi-var str) (lo-var str)) -> (list any)
+    (list
+      (cg/c-let "__tf_x" 'f32 x-e)
+      (cg/c-let "__tf_raw" 'u32 (cg/c-bitcast 'u32 'f32 (vf "__tf_x")))
+      (cg/c-let "__tf_hi" 'u32 (cg/c-tf32-rna (vf "__tf_x")))
+      (cg/c-let "__tf_mag" 'u32 (u-and (vu "__tf_raw") (u32 2147483647)))
+      (cg/c-let "__tf_ovf" 'bool
+                (p-and (cg/c-cmp 'gt 'u32 (vu "__tf_mag") (u32 2139086848))
+                       (cg/c-cmp 'lt 'u32 (vu "__tf_mag") (u32 2139095040))))
+      (cg/c-set hi-var 'u32
+                (cg/c-select 'u32 (vp "__tf_ovf")
+                             (u-or (u-and (vu "__tf_raw") (u32 2147483648)) (u32 2139086848))
+                             (vu "__tf_hi")))
+      (cg/c-set lo-var 'u32
+                (cg/c-tf32-rna (f-sub (vf "__tf_x") (cg/c-bitcast 'f32 'u32 (vu hi-var)))))))
+
+  ;; Splits |x| <= max_tf32 into guard-free TF32 (hi-var, lo-var).
+  (def split-tf32-small-stmts ((x-e any) (hi-var str) (lo-var str)) -> (list any)
+    (list
+      (cg/c-let "__tfs_x" 'f32 x-e)
+      (cg/c-set hi-var 'u32
+                (u-and (u-add (cg/c-bitcast 'u32 'f32 (vf "__tfs_x")) (u32 4096)) (u32 4294959104)))
+      (cg/c-let "__tfs_rem" 'f32 (f-sub (vf "__tfs_x") (cg/c-bitcast 'f32 'u32 (vu hi-var))))
+      (cg/c-set lo-var 'u32
+                (u-and (u-add (cg/c-bitcast 'u32 'f32 (vf "__tfs_rem")) (u32 4096)) (u32 4294959104)))))
+
+  ;; Scans one or two swizzled BF16 tiles (Keys x D) for any NaN/Inf, writing CTA-wide result to out-var.
+  (def nonfinite-scan-bf16-stmts ((tile1-e any) (tile2-e any) (d i64) (keys i64) (threads i64)
+                                  (tid-e any) (lane-e any) (flag-saddr-e any) (out-var str)) -> (list any)
+    (let* ((nsegs (fx/ (fx* d keys) 8))
+           (chk-one (lambda ((t-e any)) -> (list any)
+                      (list
+                        (cg/c-ldv 'shared 'u32 4 '("__nf_w0" "__nf_w1" "__nf_w2" "__nf_w3")
+                                  (u-add t-e (u-shl (vu "__nf_i") (u32 4))))
+                        (cg/c-set "__nf_bad" 'bool
+                                  (p-or (vp "__nf_bad")
+                                        (p-or (p-or (u-bf16x2-nonfinite-p (vu "__nf_w0"))
+                                                    (u-bf16x2-nonfinite-p (vu "__nf_w1")))
+                                              (p-or (u-bf16x2-nonfinite-p (vu "__nf_w2"))
+                                                    (u-bf16x2-nonfinite-p (vu "__nf_w3")))))))))
+           (body (if (null tile2-e) (chk-one tile1-e) (append (chk-one tile1-e) (chk-one tile2-e)))))
+      (append
+        (list (cg/c-let "__nf_bad" 'bool (cg/c-lit 'bool nil))
+              (cg/c-let "__nf_w0" 'u32 (u32 0))
+              (cg/c-let "__nf_w1" 'u32 (u32 0))
+              (cg/c-let "__nf_w2" 'u32 (u32 0))
+              (cg/c-let "__nf_w3" 'u32 (u32 0))
+              (cg/c-for "__nf_i" 'u32 tid-e (u32 nsegs) (u32 threads) body))
+        (cta-or-stmts flag-saddr-e tid-e lane-e (vp "__nf_bad") out-var))))
+
+  ;; Warp-level scan of one swizzled BF16 tile (Keys x D) for any NaN/Inf into bool out-var.
+  (def warp-nonfinite-scan-bf16-stmts ((tile-e any) (d i64) (keys i64) (lane-e any) (out-var str)) -> (list any)
+    (let ((nsegs (fx/ (fx* d keys) 8)))
+      (list
+        (cg/c-let "__wnf_bad" 'bool (cg/c-lit 'bool nil))
+        (cg/c-let "__wnf_w0" 'u32 (u32 0))
+        (cg/c-let "__wnf_w1" 'u32 (u32 0))
+        (cg/c-let "__wnf_w2" 'u32 (u32 0))
+        (cg/c-let "__wnf_w3" 'u32 (u32 0))
+        (cg/c-for "__wnf_i" 'u32 lane-e (u32 nsegs) (u32 32)
+          (list
+            (cg/c-ldv 'shared 'u32 4 '("__wnf_w0" "__wnf_w1" "__wnf_w2" "__wnf_w3")
+                      (u-add tile-e (u-shl (vu "__wnf_i") (u32 4))))
+            (cg/c-set "__wnf_bad" 'bool
+                      (p-or (vp "__wnf_bad")
+                            (p-or (p-or (u-bf16x2-nonfinite-p (vu "__wnf_w0"))
+                                        (u-bf16x2-nonfinite-p (vu "__wnf_w1")))
+                                  (p-or (u-bf16x2-nonfinite-p (vu "__wnf_w2"))
+                                        (u-bf16x2-nonfinite-p (vu "__wnf_w3"))))))))
+        (cg/c-set out-var 'bool (cg/c-vote 'bool 'any (vp "__wnf_bad") (u-full-mask))))))
+
+  ;; Emits zero initialization for all count slots of an f32 reg-array named ra-name.
+  (def zero-ra-f32-stmts ((ra-name str) (count i64)) -> (list any)
+    (unroll-stmts-1 0 count (lambda ((i i64)) -> any (cg/c-ra-set ra-name 'f32 i (f-zero))))))
