@@ -1,0 +1,1140 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-pgo-profile.aln -- Pure-Alien PGO profile converter, merger, validator, and mark emitter.
+;;; Clean-room tool inspired by anthropics/rattle (https://github.com/anthropics/rattle,
+;;; Anthropic PBC, Apache-2.0) and Pettis & Hansen (PLDI 1990). Zero verbatim code copying.
+
+(import prof :as prof)
+(import result :as r)
+
+;; Print a formatted error diagnostic to stderr and return exit code 1.
+(def- apgo-die ((msg str)) -> i64 !io
+  (progn (print-err (cat "alien-pgo-profile: error: " msg)) 1))
+
+;; Check whether a byte string contains a NUL byte (0x00).
+(def- apgo-has-nul ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((fx= (at s i) 0) t) (t (apgo-has-nul s (fx+ i 1) n))))
+
+;; Check whether a filesystem path contains any disallowed control byte (< 0x20 or 0x7F).
+(def- apgo-bad-path-ctrl ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (at s i)))
+      (if (or (fx< b 32) (fx= b 127)) t (apgo-bad-path-ctrl s (fx+ i 1) n)))))
+
+;; Check whether an ALNPGO1 line contains any byte outside printable ASCII 0x20..0x7E.
+(def- apgo-bad-alnpgo-byte ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (at s i)))
+      (if (or (fx< b 32) (fx>= b 127)) t (apgo-bad-alnpgo-byte s (fx+ i 1) n)))))
+
+;; Compute 1 + floor(log2(v)) iteratively for positive counts, capped at bucket 60.
+(def- apgo-bkt-l ((v i64) (b i64)) -> i64
+  (if (or (fx<= v 1) (fx>= b 60)) b (apgo-bkt-l (fxshr v 1) (fx+ b 1))))
+
+;; Map a raw integer count to log2 bucket 0..60 (0 for <= 0, 60 for >= 2^59).
+(def- apgo-bkt ((v i64)) -> i64
+  (cond ((<= v 0) 0) ((>= v 576460752303423488) 60) (t (apgo-bkt-l v 1))))
+
+;; Perform overflow-safe 61-bit saturating addition capped at 2^59.
+(def- apgo-sat-add ((a i64) (b i64)) -> i64
+  (if (or (fx>= a 576460752303423488) (fx>= b 576460752303423488) (fx> b (fx- 576460752303423488 a)))
+    576460752303423488 (fx+ a b)))
+
+;; Compute the binary bit length of a positive fixnum.
+(def- apgo-bitlen-l ((v i64) (k i64)) -> i64
+  (if (fx<= v 0) k (apgo-bitlen-l (fxshr v 1) (fx+ k 1))))
+
+;; Read chunks from an open descriptor up to sz + 1 bytes into a string buffer, failing on growth or I/O error.
+(def- apgo-read-fd-l ((fd i64) (sz i64) (tot i64) (sb !strbuf)) -> (r/Result (pair i64 str) str) (!io !fs-ro !try)
+  (let* ((rem (fx- (fx+ sz 1) tot))
+         (want (if (fx< rem 65536) rem 65536))
+         (bv (sys-fd-read-bytes fd want))
+         (n (if (u8-vecp bv) (u8-vec-len bv) -1)))
+    (cond
+      ((fx< n 0) (r/Err "read failed"))
+      ((fx= n 0) (r/Ok (cons tot (strbuf-to-str sb))))
+      ((fx> (fx+ tot n) sz) (r/Err "file grew during read"))
+      (t (apgo-read-fd-l fd sz (fx+ tot n) (strbuf-push-str! sb (bytes-from-tvec bv 0 n)))))))
+
+;; Read a regular non-symlink file via one O_NOFOLLOW|O_NONBLOCK|REGONLY descriptor with a strict size cap.
+(def- apgo-read-file-capped ((path str) (cap i64)) -> (r/Result str str) (!io !fs !try)
+  (if (or (fx= (len path) 0) (apgo-bad-path-ctrl path 0 (len path)))
+    (r/Err (cat "invalid file path: " path))
+    (let* ((op (xa-try (lambda () -> any (fd-open path 448 0))))
+           (fd (if (and (eq (at op 0) 'ok) (fixnump (at op 1))) (at op 1) -1)))
+      (if (fx< fd 0)
+        (r/Err (cat "cannot open regular file: " path))
+        (let* ((res (xa-try (lambda () -> (r/Result str str)
+                      (let ((sz (fd-size fd)))
+                        (if (or (not (fixnump sz)) (fx<= sz 0) (fx> sz cap))
+                          (r/Err (cat "file empty, invalid, or exceeds byte cap (" (str cap) "): " path))
+                          (let ((init-cap (if (fx< sz 65536) sz 65536)))
+                            (match (apgo-read-fd-l fd sz 0 (strbuf-new init-cap))
+                              ((r/Err e) (r/Err (cat path ": " e)))
+                              ((r/Ok pr)
+                               (if (not (fx= (car pr) sz))
+                                 (r/Err (cat path ": file size changed during read"))
+                                 (r/Ok (cdr pr)))))))))))
+               (_cl (xa-try (lambda () -> any (fd-close fd)))))
+          (if (eq (at res 0) 'ok) (at res 1) (r/Err (cat path ": " (str (at res 1))))))))))
+
+;; Return true if byte b must be percent-encoded in ALNPGO1 symbol tokens (outside 0x21..0x7E \ {%}).
+(def- apgo-need-pct ((b i64)) -> bool (or (fx<= b 32) (fx= b 37) (fx>= b 127)))
+
+;; Parse an uppercase ASCII hex digit [0-9A-F], returning -1 on mismatch.
+(def- apgo-hex-up ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        (t -1)))
+
+;; Parse a lowercase ASCII hex digit [0-9a-f], returning -1 on mismatch.
+(def- apgo-hex-lo ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        (t -1)))
+
+;; Tail-recursively encode symbol bytes using minimal uppercase %XX escapes.
+(def- apgo-enc-l ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((b (at s i)))
+      (if (apgo-need-pct b)
+        (apgo-enc-l s (fx+ i 1) n
+          (cons (sub "0123456789ABCDEF" (fxand b 15) (fx+ (fxand b 15) 1))
+                (cons (sub "0123456789ABCDEF" (fxand (fxshr b 4) 15) (fx+ (fxand (fxshr b 4) 15) 1))
+                      (cons "%" acc))))
+        (apgo-enc-l s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
+
+;; Encode a valid 1..256-byte NUL-free symbol name into a canonical ALNPGO1 token (<= 768 bytes), or nil.
+(def- apgo-enc-name ((s str)) -> any
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 256) (apgo-has-nul s 0 n)) nil
+      (let ((e (apgo-enc-l s 0 n nil))) (if (fx> (len e) 768) nil e)))))
+
+;; Tail-recursively decode a canonical minimal %XX ALNPGO1 symbol token, rejecting non-minimal escapes and NUL.
+(def- apgo-dec-l ((s str) (i i64) (n i64) (ol i64) (acc (list str))) -> any
+  (cond
+    ((fx> ol 256) nil)
+    ((fx>= i n) (if (fx= ol 0) nil (bytes-concat (reverse acc))))
+    (t (let ((b (at s i)))
+         (cond
+           ((fx= b 37)
+            (if (fx> (fx+ i 3) n) nil
+              (let ((hi (apgo-hex-up (at s (fx+ i 1)))) (lo (apgo-hex-up (at s (fx+ i 2)))))
+                (if (or (fx< hi 0) (fx< lo 0)) nil
+                  (let ((v (fxor (fxshl hi 4) lo)))
+                    (if (or (fx= v 0) (not (apgo-need-pct v))) nil
+                      (apgo-dec-l s (fx+ i 3) n (fx+ ol 1) (cons (bytes-byte v) acc))))))))
+           ((apgo-need-pct b) nil)
+           (t (apgo-dec-l s (fx+ i 1) n (fx+ ol 1) (cons (sub s i (fx+ i 1)) acc))))))))
+
+;; Decode a canonical minimal %XX ALNPGO1 symbol token (1..768 bytes -> 1..256 non-NUL bytes), or return nil.
+(def- apgo-dec-name ((tok str)) -> any
+  (if (or (fx= (len tok) 0) (fx> (len tok) 768)) nil
+    (apgo-dec-l tok 0 (len tok) 0 nil)))
+
+;; Split a string on every occurrence of a single-byte delimiter substring.
+(def- apgo-split-b ((s str) (sep str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (let ((idx (string-find s sep pos)))
+    (if (fx< idx 0) (reverse (cons (sub s pos n) acc))
+      (apgo-split-b s sep (fx+ idx 1) n (cons (sub s pos idx) acc)))))
+
+;; Advance index past consecutive ASCII space bytes (0x20).
+(def- apgo-skip-sp ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (at s i) 32)) (apgo-skip-sp s (fx+ i 1) n) i))
+
+;; Split a line on one or more ASCII spaces (0x20), discarding leading and trailing spaces.
+(def- apgo-split-spaces ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((i0 (apgo-skip-sp s i n)))
+    (if (fx>= i0 n) (reverse acc)
+      (let* ((sp (string-find s " " i0)) (e (if (fx< sp 0) n sp)))
+        (apgo-split-spaces s e n (cons (sub s i0 e) acc))))))
+
+;; Slice one line from txt[pos..nl), stripping a single CR only when immediately followed by LF.
+(def- apgo-line-slice ((txt str) (pos i64) (nl i64) (n i64)) -> str
+  (if (fx< nl 0) (sub txt pos n)
+    (let ((end (if (and (fx> nl pos) (fx= (at txt (fx- nl 1)) 13)) (fx- nl 1) nl)))
+      (sub txt pos end))))
+
+;; Parse strict unsigned decimal digits bounded by mx, returning -1 on overflow or non-digit.
+(def- apgo-parse-uint-l ((s str) (i i64) (n i64) (acc i64) (mx i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((c (at s i)))
+      (if (or (fx< c 48) (fx> c 57)) -1
+        (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+          (if (fx> nv mx) -1 (apgo-parse-uint-l s (fx+ i 1) n nv mx)))))))
+
+;; Parse a strict unsigned decimal token (rejecting empty strings and leading zeros) up to mx.
+(def- apgo-parse-uint ((s str) (mx i64)) -> i64
+  (let ((n (len s)))
+    (if (or (fx= n 0) (and (fx> n 1) (fx= (at s 0) 48))) -1 (apgo-parse-uint-l s 0 n 0 mx))))
+
+;; Verify that an 8-byte string consists solely of lowercase hexadecimal digits.
+(def- apgo-hex8-ok ((s str) (i i64)) -> bool
+  (cond ((fx>= i 8) t) ((fx< (apgo-hex-lo (at s i)) 0) nil) (t (apgo-hex8-ok s (fx+ i 1)))))
+
+;; Validate an ALNPGO1 unit= value against the closed set of normative unit tags.
+(def- apgo-valid-unit ((u str)) -> bool
+  (or (equal u "cycles") (equal u "samples") (equal u "ns") (equal u "calls") (equal u "buckets")))
+
+;; Validate an ALNPGO1 anchor= value against the closed set of target route anchors.
+(def- apgo-valid-anchor ((a str)) -> bool
+  (or (equal a "x64-m4b") (equal a "a64") (equal a "wasm32")))
+
+;; Verify that a list of block mark tokens has exact length nb and valid 8-char lowercase hex marks.
+(def- apgo-chk-marks ((ts (list str)) (i i64) (nb i64)) -> bool
+  (cond ((null ts) (fx= i nb))
+        ((fx>= i nb) nil)
+        ((and (fx= (len (car ts)) 8) (apgo-hex8-ok (car ts) 0)) (apgo-chk-marks (cdr ts) (fx+ i 1) nb))
+        (t nil)))
+
+;; Parse nb comma-separated block weight slots ('-' as -1 or 0..60), returning nil on any mismatch.
+(def- apgo-parse-bws ((ts (list str)) (i i64) (nb i64) (acc (list i64))) -> any
+  (cond
+    ((null ts) (if (fx= i nb) (reverse acc) nil))
+    ((fx>= i nb) nil)
+    (t (let* ((tk (car ts)) (v (if (equal tk "-") -1 (apgo-parse-uint tk 60))))
+         (if (and (not (equal tk "-")) (fx< v 0)) nil
+           (apgo-parse-bws (cdr ts) (fx+ i 1) nb (cons v acc)))))))
+
+;; Parse optional unique unit= and anchor= header key-value tokens in either order.
+(def- apgo-parse-hdr-kvs ((toks (list str)) (seen-u bool) (unit str) (anc str)) -> (r/Result (pair str str) str)
+  (if (null toks) (r/Ok (cons unit anc))
+    (let ((tk (car toks)))
+      (cond
+        ((and (fx> (len tk) 5) (string-eq-at tk 0 "unit="))
+         (let ((u (sub tk 5 (len tk))))
+           (if (or seen-u (not (apgo-valid-unit u)))
+             (r/Err "invalid or duplicate ALNPGO1 unit=")
+             (apgo-parse-hdr-kvs (cdr toks) t u anc))))
+        ((and (fx> (len tk) 7) (string-eq-at tk 0 "anchor="))
+         (let ((a (sub tk 7 (len tk))))
+           (if (or (fx> (len anc) 0) (not (apgo-valid-anchor a)))
+             (r/Err "invalid or duplicate ALNPGO1 anchor=")
+             (apgo-parse-hdr-kvs (cdr toks) seen-u unit a))))
+        (t (r/Err (cat "invalid ALNPGO1 header token: " tk)))))))
+
+;; Skip leading blank and '#' comment lines (enforcing <= 65536 total lines) to locate the ALNPGO1 header.
+(def- apgo-find-hdr ((txt str) (pos i64) (n i64) (lno i64)) -> (r/Result any str)
+  (cond
+    ((fx>= pos n) (r/Err "missing ALNPGO1 header"))
+    ((fx>= lno 65536) (r/Err "ALNPGO1 exceeds 65536 lines"))
+    (t (let* ((nl (string-find txt "\n" pos))
+              (np (if (fx< nl 0) n (fx+ nl 1)))
+              (ln (apgo-line-slice txt pos nl n))
+              (ll (len ln)))
+         (if (apgo-bad-alnpgo-byte ln 0 ll)
+           (r/Err (cat "ALNPGO1 line " (str (fx+ lno 1)) ": disallowed control or non-ASCII byte in ALNPGO1 header"))
+           (let ((i0 (apgo-skip-sp ln 0 ll)))
+             (if (or (fx>= i0 ll) (fx= (at ln i0) 35))
+               (apgo-find-hdr txt np n (fx+ lno 1))
+               (r/Ok (list (apgo-split-spaces ln i0 ll nil) np (fx+ lno 1))))))))))
+
+;; Parse one ALNPGO1 body line (ignoring blank/'#' lines) using normative b field order (weights field 4, marks field 5).
+(def- apgo-parse-line ((ln str) (st any)) -> (r/Result any str)
+  (let ((ll (len ln)))
+    (if (apgo-bad-alnpgo-byte ln 0 ll)
+      (r/Err "disallowed control or non-ASCII byte in ALNPGO1 line")
+      (let ((i0 (apgo-skip-sp ln 0 ll)))
+        (if (or (fx>= i0 ll) (fx= (at ln i0) 35))
+          (r/Ok st)
+          (let* ((ts (apgo-split-spaces ln i0 ll nil)) (k (car ts)) (nt (length ts)))
+            (cond
+              ((equal k "f")
+               (if (not (fx= nt 3)) (r/Err "bad f arity")
+                 (let ((nm (apgo-dec-name (nth 1 ts))) (bk (apgo-parse-uint (nth 2 ts) 60))
+                       (fm (at st 2)) (nf (at st 6)))
+                   (cond ((or (null nm) (fx< bk 0)) (r/Err "bad f token"))
+                         ((has fm nm) (r/Err "duplicate f"))
+                         ((fx>= nf 32768) (r/Err "f cap exceeded"))
+                         (t (r/Ok (vec-set (vec-set st 2 (put fm nm bk)) 6 (fx+ nf 1))))))))
+              ((equal k "c")
+               (if (not (fx= nt 4)) (r/Err "bad c arity")
+                 (let ((u (apgo-dec-name (nth 1 ts))) (v (apgo-dec-name (nth 2 ts)))
+                       (bk (apgo-parse-uint (nth 3 ts) 60)) (em (at st 3)) (nc (at st 8)))
+                   (cond ((or (null u) (null v) (fx< bk 0)) (r/Err "bad c token"))
+                         ((fx>= nc 65536) (r/Err "c cap exceeded"))
+                         (t (let ((um (or (get em u) (map))))
+                              (if (has um v) (r/Err "duplicate c")
+                                (r/Ok (vec-set (vec-set st 3 (put em u (put um v bk))) 8 (fx+ nc 1))))))))))
+              ((equal k "b")
+               (if (or (not (fx= nt 6)) (fx= (len (at st 1)) 0)) (r/Err "bad b or missing anchor")
+                 (let ((nm (apgo-dec-name (nth 1 ts))) (sh (nth 2 ts))
+                       (nblks (apgo-parse-uint (nth 3 ts) 4096)) (bm (at st 4)) (nb (at st 7)))
+                   (cond ((or (null nm) (not (fx= (len sh) 8)) (not (apgo-hex8-ok sh 0)) (fx<= nblks 0))
+                          (r/Err "bad b header"))
+                         ((has bm nm) (r/Err "duplicate b"))
+                         ((fx>= nb 32768) (r/Err "b cap exceeded"))
+                         (t (let* ((wt (apgo-split-b (nth 4 ts) "," 0 (len (nth 4 ts)) nil))
+                                   (mt (apgo-split-b (nth 5 ts) "," 0 (len (nth 5 ts)) nil))
+                                   (ws (if (apgo-chk-marks mt 0 nblks) (apgo-parse-bws wt 0 nblks nil) nil)))
+                              (if (null ws) (r/Err "bad b weights or marks")
+                                (r/Ok (vec-set (vec-set st 4 (put bm nm (vec sh nblks (nth 5 ts) ws))) 7 (fx+ nb 1))))))))))
+              ((equal k "e")
+               (if (or (not (fx= nt 5)) (fx= (len (at st 1)) 0)) (r/Err "bad e or missing anchor")
+                 (let ((nm (apgo-dec-name (nth 1 ts))) (sm (nth 2 ts)) (dm (nth 3 ts))
+                       (eb (apgo-parse-uint (nth 4 ts) 60)) (brm (at st 5)) (ne (at st 9)))
+                   (cond ((or (null nm) (not (fx= (len sm) 8)) (not (apgo-hex8-ok sm 0))
+                              (not (fx= (len dm) 8)) (not (apgo-hex8-ok dm 0)) (fx< eb 0))
+                          (r/Err "bad e token"))
+                         ((fx>= ne 65536) (r/Err "e cap exceeded"))
+                         (t (let* ((fm2 (or (get brm nm) (map))) (dk (cat sm ":" dm)))
+                              (if (has fm2 dk) (r/Err "duplicate e")
+                                (r/Ok (vec-set (vec-set st 5 (put brm nm (put fm2 dk eb))) 9 (fx+ ne 1))))))))))
+              (t (r/Err (cat "unknown ALNPGO1 kind: " k))))))))))
+
+;; Scan and parse all ALNPGO1 body lines up to the 65536-line cap.
+(def- apgo-parse-lines ((txt str) (pos i64) (n i64) (lno i64) (st any)) -> (r/Result any str)
+  (cond
+    ((fx>= pos n) (r/Ok st))
+    ((fx>= lno 65536) (r/Err "ALNPGO1 exceeds 65536 lines"))
+    (t (let* ((nl (string-find txt "\n" pos)) (ln (apgo-line-slice txt pos nl n)))
+         (match (apgo-parse-line ln st)
+           ((r/Err e) (r/Err (cat "ALNPGO1 line " (str (fx+ lno 1)) ": " e)))
+           ((r/Ok st1) (apgo-parse-lines txt (if (fx< nl 0) n (fx+ nl 1)) n (fx+ lno 1) st1)))))))
+
+;; Parse canonical ALNPGO1 text strictly into (r/Ok #(unit anchor fm em bm brm nf nb nc ne)) or (r/Err msg).
+(def- apgo-parse-alnpgo ((txt str)) -> (r/Result any str)
+  (let ((n (len txt)))
+    (if (or (fx= n 0) (fx> n 4194304) (apgo-has-nul txt 0 n))
+      (r/Err "empty, oversized, or NUL ALNPGO1")
+      (match (apgo-find-hdr txt 0 n 0)
+        ((r/Err e) (r/Err e))
+        ((r/Ok hr)
+         (let* ((ht (nth 0 hr)) (np (nth 1 hr)) (lno (nth 2 hr)) (nh (length ht)))
+           (if (or (fx< nh 2) (not (equal (nth 0 ht) "alnpgo")) (not (equal (nth 1 ht) "1")))
+             (r/Err (cat "ALNPGO1 line " (str lno) ": invalid ALNPGO1 header"))
+             (match (apgo-parse-hdr-kvs (cdr (cdr ht)) nil "buckets" "")
+               ((r/Err e) (r/Err (cat "ALNPGO1 line " (str lno) ": " e)))
+               ((r/Ok ua)
+                (let ((st0 (vec (car ua) (cdr ua) (map) (map) (map) (map) 0 0 0 0)))
+                  (apgo-parse-lines txt np n lno st0)))))))))))
+
+;; Skip RFC 8259 JSON whitespace (space, tab, LF, CR).
+(def- apgo-jws ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (at s i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (apgo-jws s (fx+ i 1) n) i))))
+
+;; Parse a case-insensitive ASCII hex digit [0-9A-Fa-f], returning -1 on mismatch.
+(def- apgo-jhex-any ((c i64)) -> i64
+  (apgo-hex-up (if (and (fx>= c 97) (fx<= c 102)) (fx- c 32) c)))
+
+;; Parse four hexadecimal digits at s[i..i+4) for a JSON \uXXXX escape, or -1 if invalid.
+(def- apgo-jhex4 ((s str) (i i64) (n i64)) -> i64
+  (if (fx> (fx+ i 4) n) -1
+    (let ((d0 (apgo-jhex-any (at s i)))
+          (d1 (apgo-jhex-any (at s (fx+ i 1))))
+          (d2 (apgo-jhex-any (at s (fx+ i 2))))
+          (d3 (apgo-jhex-any (at s (fx+ i 3)))))
+      (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
+        (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+;; Encode a validated Unicode scalar value (1..0x10FFFF) as minimal UTF-8 bytes.
+(def- apgo-jutf8-cp ((cp i64)) -> str
+  (cond
+    ((fx< cp 128) (bytes-byte cp))
+    ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+    ((fx< cp 65536)
+     (bytes-concat (list (bytes-byte (fxor 224 (fxshr cp 12)))
+                         (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                         (bytes-byte (fxor 128 (fxand cp 63))))))
+    (t (bytes-concat (list (bytes-byte (fxor 240 (fxshr cp 18)))
+                           (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                           (bytes-byte (fxor 128 (fxand cp 63))))))))
+
+;; Compare a 20-digit unsigned decimal slice against u64 max "18446744073709551615".
+(def- apgo-u64-gt-max-l ((s str) (i i64) (k i64)) -> bool
+  (if (fx>= k 20) nil
+    (let ((a (at s (fx+ i k))) (b (at "18446744073709551615" k)))
+      (cond ((fx> a b) t) ((fx< a b) nil) (t (apgo-u64-gt-max-l s i (fx+ k 1)))))))
+
+;; Scan unsigned JSON decimal digits, saturating at 2^59 before * 10 while counting exact digits for u64 range check.
+(def- apgo-juint ((s str) (i i64) (n i64) (acc i64) (digs i64)) -> (list i64)
+  (if (fx>= i n) (list acc i digs)
+    (let ((b (at s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (let ((na (if (fx>= acc 57646075230342349)
+                    576460752303423488
+                    (let ((v (fx+ (fx* acc 10) (fx- b 48))))
+                      (if (fx>= v 576460752303423488) 576460752303423488 v)))))
+          (apgo-juint s (fx+ i 1) n na (fx+ digs 1)))
+        (list acc i digs)))))
+
+;; Decode a JSON string literal, validating raw UTF-8 and decoding \uXXXX including UTF-16 surrogate pairs.
+(def- apgo-jstr ((s str) (i i64) (n i64) (acc (list str))) -> (r/Result (pair str i64) str)
+  (if (fx>= i n) (r/Err "unterminated JSON string")
+    (let ((b (at s i)))
+      (cond
+        ((fx= b 34) (r/Ok (cons (bytes-concat (reverse acc)) (fx+ i 1))))
+        ((fx< b 32) (r/Err "unescaped JSON control"))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n) (r/Err "truncated JSON escape")
+           (let ((e (at s (fx+ i 1))))
+             (cond
+               ((fx= e 34) (apgo-jstr s (fx+ i 2) n (cons "\"" acc)))
+               ((fx= e 92) (apgo-jstr s (fx+ i 2) n (cons "\\" acc)))
+               ((fx= e 47) (apgo-jstr s (fx+ i 2) n (cons "/" acc)))
+               ((fx= e 98) (apgo-jstr s (fx+ i 2) n (cons (bytes-byte 8) acc)))
+               ((fx= e 102) (apgo-jstr s (fx+ i 2) n (cons (bytes-byte 12) acc)))
+               ((fx= e 110) (apgo-jstr s (fx+ i 2) n (cons "\n" acc)))
+               ((fx= e 114) (apgo-jstr s (fx+ i 2) n (cons "\r" acc)))
+               ((fx= e 116) (apgo-jstr s (fx+ i 2) n (cons "\t" acc)))
+               ((fx= e 117)
+                (let ((cp (apgo-jhex4 s (fx+ i 2) n)))
+                  (cond
+                    ((fx<= cp 0) (r/Err "invalid or NUL JSON \\u escape"))
+                    ((and (fx>= cp 55296) (fx<= cp 56319))
+                     (if (and (fx<= (fx+ i 12) n) (fx= (at s (fx+ i 6)) 92) (fx= (at s (fx+ i 7)) 117))
+                       (let ((lo (apgo-jhex4 s (fx+ i 8) n)))
+                         (if (and (fx>= lo 56320) (fx<= lo 57343))
+                           (apgo-jstr s (fx+ i 12) n
+                             (cons (apgo-jutf8-cp (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))) acc))
+                           (r/Err "invalid JSON low surrogate")))
+                       (r/Err "unpaired JSON high surrogate")))
+                    ((and (fx>= cp 56320) (fx<= cp 57343)) (r/Err "unpaired JSON low surrogate"))
+                    (t (apgo-jstr s (fx+ i 6) n (cons (apgo-jutf8-cp cp) acc))))))
+               (t (r/Err "unsupported JSON escape"))))))
+        ((fx< b 128) (apgo-jstr s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))
+        ((and (fx>= b 194) (fx<= b 223) (fx< (fx+ i 1) n) (fx= (fxand (at s (fx+ i 1)) 192) 128))
+         (apgo-jstr s (fx+ i 2) n (cons (sub s i (fx+ i 2)) acc)))
+        ((and (fx>= b 224) (fx<= b 239) (fx< (fx+ i 2) n)
+              (fx= (fxand (at s (fx+ i 1)) 192) 128) (fx= (fxand (at s (fx+ i 2)) 192) 128)
+              (not (or (and (fx= b 224) (fx< (at s (fx+ i 1)) 160))
+                       (and (fx= b 237) (fx>= (at s (fx+ i 1)) 160)))))
+         (apgo-jstr s (fx+ i 3) n (cons (sub s i (fx+ i 3)) acc)))
+        ((and (fx>= b 240) (fx<= b 244) (fx< (fx+ i 3) n)
+              (fx= (fxand (at s (fx+ i 1)) 192) 128) (fx= (fxand (at s (fx+ i 2)) 192) 128)
+              (fx= (fxand (at s (fx+ i 3)) 192) 128)
+              (not (or (and (fx= b 240) (fx< (at s (fx+ i 1)) 144))
+                       (and (fx= b 244) (fx>= (at s (fx+ i 1)) 144)))))
+         (apgo-jstr s (fx+ i 4) n (cons (sub s i (fx+ i 4)) acc)))
+        (t (r/Err "invalid UTF-8 in JSON string"))))))
+
+;; Parse one JSON profile entry object accepting fn, cycles, ns, and calls with strict u64 validation.
+(def- apgo-jentry ((s str) (i i64) (n i64) (seen (map str bool)) (obj (map str any)) (fp bool)) -> (r/Result (pair (map str any) i64) str)
+  (let ((i1 (apgo-jws s i n)))
+    (cond
+      ((fx>= i1 n) (r/Err "unterminated JSON entry"))
+      ((fx= (at s i1) 125) (r/Ok (cons obj (fx+ i1 1))))
+      (t
+       (let ((i2
+               (cond
+                 (fp i1)
+                 ((fx= (at s i1) 44) (apgo-jws s (fx+ i1 1) n))
+                 (t -1))))
+         (if (or (fx< i2 0) (fx>= i2 n) (not (fx= (at s i2) 34))) (r/Err "expected JSON key")
+           (match (apgo-jstr s (fx+ i2 1) n nil)
+             ((r/Err e) (r/Err e))
+             ((r/Ok kp)
+              (let* ((key (car kp)) (i3 (apgo-jws s (cdr kp) n)))
+                (cond
+                  ((has seen key) (r/Err (cat "duplicate JSON key: " key)))
+                  ((or (fx>= i3 n) (not (fx= (at s i3) 58))) (r/Err "expected :"))
+                  (t (let ((i4 (apgo-jws s (fx+ i3 1) n)))
+                       (cond
+                         ((equal key "fn")
+                          (if (or (fx>= i4 n) (not (fx= (at s i4) 34))) (r/Err "fn must be string")
+                            (match (apgo-jstr s (fx+ i4 1) n nil)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok vp) (apgo-jentry s (cdr vp) n (put seen key t) (put obj key (car vp)) nil)))))
+                         ((or (equal key "cycles") (equal key "ns") (equal key "calls"))
+                          (if (or (fx>= i4 n) (fx< (at s i4) 48) (fx> (at s i4) 57)
+                                  (and (fx= (at s i4) 48) (fx< (fx+ i4 1) n)
+                                       (fx>= (at s (fx+ i4 1)) 48) (fx<= (at s (fx+ i4 1)) 57)))
+                            (r/Err (cat "bad JSON int for " key))
+                            (let* ((np (apgo-juint s i4 n 0 0)) (ni (nth 1 np)) (dg (nth 2 np)))
+                              (cond
+                                ((or (fx> dg 20) (and (fx= dg 20) (apgo-u64-gt-max-l s i4 0)))
+                                 (r/Err "JSON u64 overflow"))
+                                ((and (fx< ni n) (or (fx= (at s ni) 46) (fx= (at s ni) 101) (fx= (at s ni) 69)))
+                                 (r/Err "float count forbidden"))
+                                (t (apgo-jentry s ni n (put seen key t) (put obj key (nth 0 np)) nil))))))
+                         (t (r/Err (cat "unknown JSON key: " key))))))))))))))))
+
+;; Collect all validated JSON profile row objects (<= 32768) before document-wide metric selection.
+(def- apgo-jarr ((s str) (i i64) (n i64) (rows (list (map str any))) (nf i64) (fp bool)) -> (r/Result (pair (list (map str any)) i64) str)
+  (let ((i1 (apgo-jws s i n)))
+    (cond
+      ((fx>= i1 n) (r/Err "unterminated JSON array"))
+      ((fx= (at s i1) 93) (r/Ok (cons (reverse rows) (fx+ i1 1))))
+      (t
+       (let ((i2
+               (cond
+                 (fp i1)
+                 ((fx= (at s i1) 44) (apgo-jws s (fx+ i1 1) n))
+                 (t -1))))
+         (if (or (fx< i2 0) (fx>= i2 n) (not (fx= (at s i2) 123))) (r/Err "expected {")
+           (match (apgo-jentry s (fx+ i2 1) n (map) (map) t)
+             ((r/Err e) (r/Err e))
+             ((r/Ok ep)
+              (let* ((obj (car ep)) (nm (get obj "fn")))
+                (cond
+                  ((or (not (stringp nm)) (fx= (len nm) 0) (fx> (len nm) 256)) (r/Err "bad JSON fn"))
+                  ((not (or (has obj "cycles") (has obj "ns") (has obj "calls")))
+                   (r/Err "JSON entry missing metric"))
+                  ((fx>= nf 32768) (r/Err "JSON exceeds 32768 records"))
+                  (t (apgo-jarr s (cdr ep) n (cons obj rows) (fx+ nf 1) nil))))))))))))
+
+;; Select one document-wide metric across all JSON rows: cycles if any > 0, else ns if any > 0, else calls.
+(def- apgo-jrows-metric ((rows (list (map str any))) (has-c bool) (has-n bool)) -> str
+  (if (null rows)
+    (cond (has-c "cycles") (has-n "ns") (t "calls"))
+    (let ((o (car rows)))
+      (apgo-jrows-metric (cdr rows)
+        (or has-c (fx> (or (get o "cycles") 0) 0))
+        (or has-n (fx> (or (get o "ns") 0) 0))))))
+
+;; Populate a raw function-count map from validated JSON rows under metric mk, rejecting duplicate fn keys.
+(def- apgo-jrows-build ((rows (list (map str any))) (mk str) (fm (map str i64))) -> (r/Result (map str i64) str)
+  (if (null rows) (r/Ok fm)
+    (let* ((o (car rows)) (nm (get o "fn")) (cnt (or (get o mk) 0)))
+      (if (has fm nm) (r/Err "duplicate JSON fn")
+        (apgo-jrows-build (cdr rows) mk (put fm nm cnt))))))
+
+;; Parse one strict {"profile":[...]} JSON line into raw (r/Ok #(unit fm em)).
+(def- apgo-parse-json-raw ((txt str)) -> (r/Result any str)
+  (let* ((n (len txt)) (i0 (apgo-jws txt 0 n)))
+    (if (or (fx> n 4194304) (apgo-has-nul txt 0 n) (fx>= i0 n) (not (fx= (at txt i0) 123)))
+      (r/Err "bad JSON root")
+      (let ((i1 (apgo-jws txt (fx+ i0 1) n)))
+        (if (or (fx>= i1 n) (not (fx= (at txt i1) 34))) (r/Err "expected profile key")
+          (match (apgo-jstr txt (fx+ i1 1) n nil)
+            ((r/Err e) (r/Err e))
+            ((r/Ok kp)
+             (let* ((i2 (apgo-jws txt (cdr kp) n))
+                    (i3 (if (and (fx< i2 n) (fx= (at txt i2) 58)) (apgo-jws txt (fx+ i2 1) n) -1)))
+               (if (or (not (equal (car kp) "profile")) (fx< i3 0) (fx>= i3 n) (not (fx= (at txt i3) 91)))
+                 (r/Err "expected {\"profile\":[...]}")
+                 (match (apgo-jarr txt (fx+ i3 1) n nil 0 t)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok ar)
+                    (let* ((i4 (apgo-jws txt (cdr ar) n))
+                           (i5 (if (and (fx< i4 n) (fx= (at txt i4) 125)) (apgo-jws txt (fx+ i4 1) n) -1)))
+                      (if (not (fx= i5 n)) (r/Err "trailing JSON bytes")
+                        (let ((rows (car ar)))
+                          (if (null rows)
+                            (r/Ok (vec "" (map) (map)))
+                            (let ((mk (apgo-jrows-metric rows nil nil)))
+                              (match (apgo-jrows-build rows mk (map))
+                                ((r/Err e) (r/Err e))
+                                ((r/Ok fm) (r/Ok (vec mk fm (map)))))))))))))))))))))
+
+;; Check whether the first non-blank, non-'#' line has token 0 equal to "alnpgo" (Section 3.3 dispatch rule).
+(def- apgo-is-alnpgo-p ((txt str) (pos i64) (n i64) (lno i64)) -> bool
+  (if (or (fx>= pos n) (fx>= lno 65536)) nil
+    (let* ((nl (string-find txt "\n" pos))
+           (np (if (fx< nl 0) n (fx+ nl 1)))
+           (ln (apgo-line-slice txt pos nl n))
+           (ll (len ln))
+           (i0 (apgo-skip-sp ln 0 ll)))
+      (cond
+        ((or (fx>= i0 ll) (fx= (at ln i0) 35)) (apgo-is-alnpgo-p txt np n (fx+ lno 1)))
+        ((and (fx>= (fx- ll i0) 6) (string-eq-at ln i0 "alnpgo")
+              (or (fx= (fx+ i0 6) ll) (fx= (at ln (fx+ i0 6)) 32))) t)
+        (t nil)))))
+
+;; Scan <= 65536 lines for trimmed lines starting with "{\"profile\":" requiring exact count 0 (fallback) or 1.
+(def- apgo-scan-json-lines ((txt str) (pos i64) (n i64) (lno i64) (hit any) (cnt i64)) -> (r/Result any str)
+  (cond
+    ((fx>= pos n) (r/Ok hit))
+    ((fx>= lno 65536) (if (fx= cnt 0) (r/Ok nil) (r/Err "JSON profile exceeds 65536 lines")))
+    (t (let* ((nl (string-find txt "\n" pos))
+              (np (if (fx< nl 0) n (fx+ nl 1)))
+              (ln (apgo-line-slice txt pos nl n))
+              (ll (len ln))
+              (i0 (apgo-jws ln 0 ll)))
+         (if (and (fx>= (fx- ll i0) 11) (string-eq-at ln i0 "{\"profile\":"))
+           (if (fx>= cnt 1)
+             (r/Err "multiple {\"profile\":...} JSON lines; merge multi-run streams with --merge")
+             (apgo-scan-json-lines txt np n (fx+ lno 1) ln 1))
+           (apgo-scan-json-lines txt np n (fx+ lno 1) hit cnt))))))
+
+;; Accumulate per-function raw weights from prof/Row records using saturating addition.
+(def- apgo-rows-to-fm ((rows (list prof/Row)) (fm (map str i64))) -> (map str i64)
+  (if (null rows)
+    fm
+    (let* ((rw (car rows))
+           (nm (prof/row-name rw))
+           (v0
+             (cond
+               ((fx>= (prof/row-total rw) 0) (prof/row-total rw))
+               ((fx>= (prof/row-self rw) 0) (prof/row-self rw))
+               (t (prof/row-calls rw))))
+           (v (if (fx< v0 0) 0 v0)))
+      (apgo-rows-to-fm (cdr rows) (if (fx= (len nm) 0) fm (put fm nm (apgo-sat-add (or (get fm nm) 0) v)))))))
+
+;; Accumulate adjacent non-self caller->callee co-occurrence edges along one call stack.
+(def- apgo-stack-edges-l ((fs (list str)) (w i64) (em (map str any))) -> (map str any)
+  (if (or (null fs) (null (cdr fs))) em
+    (let* ((u (car fs)) (v (car (cdr fs))))
+      (if (or (fx= (len u) 0) (fx= (len v) 0) (equal u v))
+        (apgo-stack-edges-l (cdr fs) w em)
+        (let ((um (or (get em u) (map))))
+          (apgo-stack-edges-l (cdr fs) w (put em u (put um v (apgo-sat-add (or (get um v) 0) w)))))))))
+
+;; Convert a prof/Profile call-stack map into a nested caller->callee raw weight map in O(N).
+(def- apgo-stacks-to-em ((stks (map str i64)) (em (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((acc (map str any)) (k str) (w i64)) -> (map str any)
+      (if (fx> w 0) (apgo-stack-edges-l (apgo-split-b k (bytes-byte 1) 0 (len k) nil) w acc) acc))
+    em stks))
+
+;; Normalize prof/Profile unit strings to canonical ALNPGO1 unit tags.
+(def- apgo-norm-unit ((u str)) -> str
+  (cond ((apgo-valid-unit u) u) ((equal u "nanoseconds") "ns") ((equal u "events") "samples") (t "samples")))
+
+;; Load one raw input file with Section 3.3 format dispatch and strict byte/line caps.
+(def- apgo-load-raw ((path str) (symtab any)) -> (r/Result any str) (!io !fs !try)
+  (match (apgo-read-file-capped path 67108864)
+    ((r/Err e) (r/Err e))
+    ((r/Ok txt)
+     (let ((n (len txt)))
+       (cond
+         ((apgo-has-nul txt 0 n) (r/Err (cat path ": NUL byte in text profile")))
+         ((apgo-is-alnpgo-p txt 0 n 0)
+          (match (apgo-parse-alnpgo txt)
+            ((r/Err e) (r/Err (cat path ": " e)))
+            ((r/Ok _) (r/Err (cat path ": already-bucketed ALNPGO1 input requires --approx-merge")))))
+         (t (match (apgo-scan-json-lines txt 0 n 0 nil 0)
+              ((r/Err e) (r/Err (cat path ": " e)))
+              ((r/Ok jline)
+               (if (stringp jline)
+                 (if (fx> n 4194304)
+                   (r/Err (cat path ": JSON profile exceeds 4194304 bytes"))
+                   (match (apgo-parse-json-raw jline)
+                     ((r/Err e) (r/Err (cat path ": " e)))
+                     ((r/Ok v) (r/Ok v))))
+                 (let ((fmt (prof/detect-format txt)))
+                   (if (equal fmt "profile-json")
+                     (r/Err (cat path ": invalid JSON profile (expected single line starting with {\"profile\":)"))
+                     (match (prof/parse-format fmt txt symtab)
+                       ((r/Err e) (r/Err (cat path ": " e)))
+                       ((r/Ok p)
+                        (let* ((fm (apgo-rows-to-fm (prof/profile-rows p) (map)))
+                               (stks (prof/profile-stacks p))
+                               (em (apgo-stacks-to-em stks (map)))
+                               (u (if (and (fx= (map-len fm) 0) (fx= (map-len em) 0))
+                                    ""
+                                    (apgo-norm-unit (prof/profile-unit p)))))
+                          (r/Ok (vec u fm em))))))))))))))))
+
+;; Merge raw function count maps via saturating linear addition in O(N).
+(def- apgo-merge-fm ((src (map str i64)) (dst (map str i64))) -> (map str i64)
+  (map-fold
+    (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
+      (put acc k (apgo-sat-add (or (get acc k) 0) v)))
+    dst src))
+
+;; Merge nested caller->callee raw count maps via saturating linear addition in O(N).
+(def- apgo-merge-em ((src (map str any)) (dst (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((acc (map str any)) (u str) (su any)) -> (map str any)
+      (put acc u (apgo-merge-fm su (or (get acc u) (map)))))
+    dst src))
+
+;; Merge raw runs requiring identical metric units (ignoring unit-neutral empty runs), failing closed on mismatch.
+(def- apgo-merge-same ((runs (list any)) (u str) (fm (map str i64)) (em (map str any))) -> (r/Result any str)
+  (if (null runs) (r/Ok (vec u fm em))
+    (let* ((r0 (car runs)) (ru (at r0 0)) (nu (if (fx> (len u) 0) u ru)))
+      (if (and (fx> (len u) 0) (fx> (len ru) 0) (not (equal u ru)))
+        (r/Err (cat "incompatible metric units: " u " vs " ru " (pass --allow-mixed-units to normalize)"))
+        (apgo-merge-same (cdr runs) nu (apgo-merge-fm (at r0 1) fm) (apgo-merge-em (at r0 2) em))))))
+
+;; Find the maximum integer count across a string->i64 map in O(N).
+(def- apgo-map-peak ((m (map str i64)) (pk i64)) -> i64
+  (map-fold
+    (lambda ((best i64) (_k str) (v i64)) -> i64
+      (if (fx> v best) v best))
+    pk m))
+
+;; Find the maximum integer count across a nested caller->callee map in O(N).
+(def- apgo-em-peak ((em (map str any)) (pk i64)) -> i64
+  (map-fold
+    (lambda ((best i64) (_u str) (um any)) -> i64
+      (apgo-map-peak um best))
+    pk em))
+
+;; Scale a count into 0..1048576 relative to pk without 61-bit overflow while preserving positivity (>= 1).
+(def- apgo-scale-one ((v i64) (pk i64)) -> i64
+  (cond ((fx<= v 0) 0)
+        ((fx>= v pk) 1048576)
+        (t (let* ((bl (apgo-bitlen-l pk 0)) (s (if (fx> bl 39) (fx- bl 39) 0))
+                  (sc (fx/ (fx* (fxshr v s) 1048576) (fxshr pk s))))
+             (if (fx< sc 1) 1 sc)))))
+
+;; Accumulate scaled per-function contributions for mixed-unit averaging while tracking positive presence in O(N).
+(def- apgo-mix-add-fm ((fm (map str i64)) (pk i64) (acc (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((out (map str any)) (k str) (v i64)) -> (map str any)
+      (let* ((sc (apgo-scale-one v pk))
+             (cur (or (get out k) (vec 0 0 nil))))
+        (put out k (vec (apgo-sat-add (at cur 0) sc) (fx+ (at cur 1) 1) (or (at cur 2) (fx> v 0))))))
+    acc fm))
+
+;; Accumulate scaled edge contributions across all callers for one active run in O(N).
+(def- apgo-mix-add-em ((em (map str any)) (pk i64) (acc (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((out (map str any)) (u str) (um any)) -> (map str any)
+      (put out u (apgo-mix-add-fm um pk (or (get out u) (map)))))
+    acc em))
+
+;; Normalize and accumulate all active raw runs for positive-preserving mixed-unit merging.
+(def- apgo-mix-runs ((runs (list any)) (facc (map str any)) (eacc (map str any))) -> (pair (map str any) (map str any))
+  (if (null runs) (cons facc eacc)
+    (let* ((r0 (car runs)) (fm (at r0 1)) (em (at r0 2))
+           (fpk (apgo-map-peak fm 0)) (epk (apgo-em-peak em 0))
+           (cpk (if (fx> fpk epk) fpk epk)))
+      (if (and (fx<= fpk 0) (fx<= epk 0)) (apgo-mix-runs (cdr runs) facc eacc)
+        (apgo-mix-runs (cdr runs)
+          (if (fx> fpk 0) (apgo-mix-add-fm fm fpk facc) facc)
+          (if (fx> cpk 0) (apgo-mix-add-em em cpk eacc) eacc))))))
+
+;; Finalize mixed-unit averages into log2 buckets while clamping positive contributors to >= 1 in O(N).
+(def- apgo-mix-fin-m ((acc (map str any))) -> (map str i64)
+  (map-fold
+    (lambda ((out (map str i64)) (k str) (e any)) -> (map str i64)
+      (let* ((avg0 (fx/ (at e 0) (at e 1)))
+             (avg (if (and (at e 2) (fx<= avg0 0)) 1 avg0)))
+        (put out k (apgo-bkt avg))))
+    (map) acc))
+
+;; Finalize mixed-unit nested edge maps into log2 buckets in O(N).
+(def- apgo-mix-fin-em ((eacc (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((out (map str any)) (u str) (um any)) -> (map str any)
+      (put out u (apgo-mix-fin-m um)))
+    (map) eacc))
+
+;; Merge two bucketed function maps by associative bucket-max over present keys in O(N).
+(def- apgo-bmax-fm ((src (map str i64)) (dst (map str i64))) -> (map str i64)
+  (map-fold
+    (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
+      (let ((p (get acc k)))
+        (put acc k (if (or (null p) (fx> v p)) v p))))
+    dst src))
+
+;; Merge two bucketed nested edge maps by associative bucket-max in O(N).
+(def- apgo-bmax-em ((src (map str any)) (dst (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((acc (map str any)) (u str) (su any)) -> (map str any)
+      (put acc u (apgo-bmax-fm su (or (get acc u) (map)))))
+    dst src))
+
+;; Merge two block-weight lists element-wise with unmeasured '-' (-1) as the identity element.
+(def- apgo-bmax-ws ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (if (or (null a) (null b)) (reverse acc)
+    (let ((x (car a)) (y (car b)))
+      (apgo-bmax-ws (cdr a) (cdr b) (cons (cond ((fx< x 0) y) ((fx< y 0) x) ((fx> x y) x) (t y)) acc)))))
+
+;; Retain and bucket-max block records only when shape, nb, and mark sequences match identically in O(N).
+(def- apgo-bmax-bm ((bm1 (map str any)) (bm2 (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((acc (map str any)) (k str) (b1 any)) -> (map str any)
+      (let ((b2 (get bm2 k)))
+        (if (and (not (null b2)) (equal (at b1 0) (at b2 0)) (fx= (at b1 1) (at b2 1)) (equal (at b1 2) (at b2 2)))
+          (put acc k (vec (at b1 0) (at b1 1) (at b1 2) (apgo-bmax-ws (at b1 3) (at b2 3) nil)))
+          acc)))
+    (map) bm1))
+
+;; Retain and bucket-max branch-edge maps only for functions whose block records survived merging in O(N).
+(def- apgo-bmax-brm ((m1 (map str any)) (m2 (map str any)) (kept-bm (map str any))) -> (map str any)
+  (map-fold
+    (lambda ((acc (map str any)) (k str) (_b any)) -> (map str any)
+      (let* ((e1 (or (get m1 k) (map)))
+             (e2 (or (get m2 k) (map)))
+             (em (apgo-bmax-fm e2 e1)))
+        (if (fx> (map-len em) 0) (put acc k em) acc)))
+    (map) kept-bm))
+
+;; Fold parsed ALNPGO1 states with associative bucket-max merging, dropping b/e if anchors diverge.
+(def- apgo-approx-loop ((sts (list any)) (anc str) (fm (map str i64)) (em (map str any)) (bm (map str any)) (brm (map str any))) -> any
+  (if (null sts) (vec "buckets" anc fm em bm brm)
+    (let* ((s (car sts)) (sa (at s 1))
+           (nanc (if (and (fx> (len anc) 0) (equal anc sa)) anc ""))
+           (nbm (if (fx> (len nanc) 0) (apgo-bmax-bm bm (at s 4)) (map)))
+           (nbrm (if (fx> (len nanc) 0) (apgo-bmax-brm brm (at s 5) nbm) (map))))
+      (apgo-approx-loop (cdr sts) nanc (apgo-bmax-fm (at s 2) fm)
+        (apgo-bmax-em (at s 3) em) nbm nbrm))))
+
+;; Serialize a block-weight list as comma-separated slots ('-' for -1, decimal 0..60 otherwise).
+(def- apgo-ser-ws ((ws (list i64)) (fp bool) (acc (list str))) -> str
+  (if (null ws) (bytes-concat (reverse acc))
+    (let ((s (if (fx< (car ws) 0) "-" (str (car ws)))))
+      (apgo-ser-ws (cdr ws) nil (cons s (if fp acc (cons "," acc)))))))
+
+;; Serialize flat function heat records (`f <name> <fn_bkt>`).
+(def- apgo-ser-f ((ks (list str)) (fm (map str i64)) (raw-p bool) (acc (list str))) -> (r/Result (list str) str)
+  (if (null ks) (r/Ok acc)
+    (let ((enc (apgo-enc-name (car ks))))
+      (if (null enc) (r/Err (cat "symbol not representable in ALNPGO1: " (car ks)))
+        (let ((v (get fm (car ks))))
+          (apgo-ser-f (cdr ks) fm raw-p (cons (cat "f " enc " " (str (if raw-p (apgo-bkt v) v)) "\n") acc)))))))
+
+;; Serialize call-edge records (`c <caller> <callee> <edge_bkt>`) for one caller.
+(def- apgo-ser-c-in ((vs (list str)) (uenc str) (um (map str i64)) (raw-p bool) (acc (list str))) -> (r/Result (list str) str)
+  (if (null vs) (r/Ok acc)
+    (let ((venc (apgo-enc-name (car vs))))
+      (if (null venc) (r/Err (cat "symbol not representable in ALNPGO1: " (car vs)))
+        (let ((v (get um (car vs))))
+          (apgo-ser-c-in (cdr vs) uenc um raw-p (cons (cat "c " uenc " " venc " " (str (if raw-p (apgo-bkt v) v)) "\n") acc)))))))
+
+;; Serialize all call-edge records across callers.
+(def- apgo-ser-c ((us (list str)) (em (map str any)) (raw-p bool) (acc (list str))) -> (r/Result (list str) str)
+  (if (null us) (r/Ok acc)
+    (let ((uenc (apgo-enc-name (car us))))
+      (if (null uenc) (r/Err (cat "symbol not representable in ALNPGO1: " (car us)))
+        (match (apgo-ser-c-in (map-keys (get em (car us))) uenc (get em (car us)) raw-p acc)
+          ((r/Err e) (r/Err e)) ((r/Ok a1) (apgo-ser-c (cdr us) em raw-p a1)))))))
+
+;; Serialize structural block-mark records in normative Section 3.2 order (`b <name> <shape> <nb> <b0,...> <m0,...>`).
+(def- apgo-ser-b ((ks (list str)) (bm (map str any)) (acc (list str))) -> (r/Result (list str) str)
+  (if (null ks) (r/Ok acc)
+    (let ((enc (apgo-enc-name (car ks))) (b (get bm (car ks))))
+      (if (null enc) (r/Err (cat "symbol not representable in ALNPGO1: " (car ks)))
+        (apgo-ser-b (cdr ks) bm
+          (cons (cat "b " enc " " (at b 0) " " (str (at b 1)) " " (apgo-ser-ws (at b 3) t nil) " " (at b 2) "\n") acc))))))
+
+;; Serialize branch-edge records (`e <fn> <src_mark> <dst_mark> <edge_bkt>`) for one function.
+(def- apgo-ser-e-in ((dks (list str)) (enc str) (dm (map str i64)) (acc (list str))) -> (list str)
+  (if (null dks) acc
+    (let* ((dk (car dks)) (cl (string-find dk ":" 0)))
+      (apgo-ser-e-in (cdr dks) enc dm
+        (cons (cat "e " enc " " (sub dk 0 cl) " " (sub dk (fx+ cl 1) (len dk)) " " (str (get dm dk)) "\n") acc)))))
+
+;; Serialize all branch-edge records across functions.
+(def- apgo-ser-e ((ks (list str)) (brm (map str any)) (acc (list str))) -> (r/Result (list str) str)
+  (if (null ks) (r/Ok acc)
+    (let ((enc (apgo-enc-name (car ks))))
+      (if (null enc) (r/Err (cat "symbol not representable in ALNPGO1: " (car ks)))
+        (apgo-ser-e (cdr ks) brm (apgo-ser-e-in (map-keys (get brm (car ks))) enc (get brm (car ks)) acc))))))
+
+;; Serialize a bucketed or raw profile state into canonical ALNPGO1 text.
+(def- apgo-serialize ((unit str) (anc str) (fm (map str i64)) (em (map str any)) (bm (map str any)) (brm (map str any)) (raw-p bool)) -> (r/Result str str)
+  (let* ((has-be (or (fx> (map-len bm) 0) (fx> (map-len brm) 0)))
+         (utok (if (fx> (len unit) 0) (cat " unit=" unit) ""))
+         (atok (if (and has-be (fx> (len anc) 0)) (cat " anchor=" anc) ""))
+         (hdr (cat "alnpgo 1" utok atok "\n")))
+    (if (and has-be (fx= (len anc) 0)) (r/Err "b/e records require non-empty anchor")
+      (match (apgo-ser-f (map-keys fm) fm raw-p (list hdr))
+        ((r/Err e) (r/Err e))
+        ((r/Ok a1)
+         (match (apgo-ser-c (map-keys em) em raw-p a1)
+           ((r/Err e) (r/Err e))
+           ((r/Ok a2)
+            (match (apgo-ser-b (map-keys bm) bm a2)
+              ((r/Err e) (r/Err e))
+              ((r/Ok a3)
+               (match (apgo-ser-e (map-keys brm) brm a3)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok a4) (r/Ok (bytes-concat (reverse a4))))))))))))))
+
+;; Locate the byte index of the final '/' separator in a path, or -1 if absent.
+(def- apgo-last-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (at s i) 47) i) (t (apgo-last-slash s (fx- i 1)))))
+
+;; Return the parent directory of a filesystem path ("." when relative with no slash).
+(def- apgo-dirname ((p str)) -> str
+  (let ((sl (apgo-last-slash p (fx- (len p) 1))))
+    (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub p 0 sl)))))
+
+;; Return the final basename component of a filesystem path (empty when ending with '/').
+(def- apgo-basename ((p str)) -> str
+  (let ((sl (apgo-last-slash p (fx- (len p) 1))))
+    (if (fx< sl 0) p (sub p (fx+ sl 1) (len p)))))
+
+;; Return true if out and in refer to the same existing file (including hard-link aliases).
+(def- apgo-alias-p ((out str) (in str)) -> bool (!fs-ro !exec !try)
+  (let ((os (xa-try (lambda () -> any (sys-stat out)))) (is (xa-try (lambda () -> any (sys-stat in)))))
+    (if (or (not (eq (at os 0) 'ok)) (not (eq (at is 0) 'ok)) (null (at os 1)) (null (at is 1))) nil
+      (let ((s1 (at os 1)) (s2 (at is 1)))
+        (if (or (not (equal (nth 0 s1) (nth 0 s2)))
+                (not (equal (nth 1 s1) (nth 1 s2)))
+                (not (fx= (nth 2 s1) (nth 2 s2)))) nil
+          (or (equal out in)
+              (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" out in) "")) 0)))))))
+
+;; Return true if out aliases any path in the input list (including --bin ELF inputs).
+(def- apgo-any-alias-p ((out str) (ins (list str))) -> bool (!fs-ro !exec !try)
+  (cond ((null ins) nil) ((apgo-alias-p out (car ins)) t) (t (apgo-any-alias-p out (cdr ins)))))
+
+;; Create an exclusively owned mode-0700 staging directory next to the output path, normalizing restrictive umasks.
+(def- apgo-mk-priv-dir ((dir str)) -> (r/Result str str) (!fs !exec !try)
+  (let* ((ex (sys-exec (list "mktemp" "-d" "--" (cat dir "/.alnpgo.XXXXXX")) ""))
+         (out (nth 1 ex))
+         (d (if (and (fx= (nth 0 ex) 0) (fx> (len out) 1)) (sub out 0 (fx- (len out) 1)) nil)))
+    (if (null d)
+      (r/Err "failed to allocate private staging dir")
+      (let* ((st0 (xa-try (lambda () -> any (sys-lstat d))))
+             (ok0 (and (eq (at st0 0) 'ok) (pairp (at st0 1)) (fx= (fxand (nth 2 (at st0 1)) 61440) 16384))))
+        (cond
+          ((not ok0)
+           (progn (sys-exec (list "/bin/rm" "-rf" "--" d) "") (r/Err "staging dir lstat failed")))
+          ((fx= (fxand (nth 2 (at st0 1)) 4095) 448) (r/Ok d))
+          (t
+           (let* ((c0 (sys-exec (list "chmod" "--" "00700" d) ""))
+                  (c1 (if (fx= (nth 0 c0) 0) c0 (sys-exec (list "chmod" "--" "0700" d) "")))
+                  (st1 (xa-try (lambda () -> any (sys-lstat d)))))
+             (if (and (fx= (nth 0 c1) 0) (eq (at st1 0) 'ok) (pairp (at st1 1))
+                      (fx= (fxand (nth 2 (at st1 1)) 61440) 16384)
+                      (fx= (fxand (nth 2 (at st1 1)) 4095) 448))
+               (r/Ok d)
+               (progn (sys-exec (list "/bin/rm" "-rf" "--" d) "") (r/Err "staging dir chmod 0700 failed"))))))))))
+
+;; Universal publication gate validating --out hygiene, input/--bin aliases, ALNPGO1 caps, and mode-0600 atomic rename.
+(def- pgo-write-checked ((out str) (text str) (inputs (list str))) -> (r/Result bool str) (!fs !exec !try)
+  (let* ((base (apgo-basename out)) (lst (xa-try (lambda () -> any (sys-lstat out)))))
+    (cond
+      ((or (fx= (len out) 0) (apgo-bad-path-ctrl out 0 (len out)))
+       (r/Err "invalid --out path or control byte"))
+      ((or (fx= (len base) 0) (fx> (len base) 255))
+       (r/Err "invalid --out basename (empty or exceeds 255 bytes)"))
+      ((not (eq (at lst 0) 'ok))
+       (r/Err (cat "Security error: cannot stat --out path: " out)))
+      ((and (pairp (at lst 1)) (not (fx= (fxand (nth 2 (at lst 1)) 61440) 32768)))
+       (r/Err (cat "Security error: refusing symlink or non-regular --out path: " out)))
+      ((apgo-any-alias-p out inputs) (r/Err "Security error: --out aliases an input file"))
+      (t (match (apgo-parse-alnpgo text)
+           ((r/Err e) (r/Err (cat "output violates ALNPGO1 loader caps/schema: " e)))
+           ((r/Ok _)
+            (match (apgo-mk-priv-dir (apgo-dirname out))
+              ((r/Err e) (r/Err e))
+              ((r/Ok tdir)
+               (let* ((tmp (cat tdir "/out.alnpgo"))
+                      (res (xa-try (lambda () -> bool
+                             (progn (bytes-write-file text tmp 384)
+                               (let ((st (sys-lstat tmp)))
+                                 (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768))
+                                         (not (fx= (fxand (nth 2 st) 511) 384)))
+                                   (error "staged file failed mode 0600 check")
+                                   (if (not (sys-rename tmp out)) (error (cat "atomic rename failed: " out)) t)))))))
+                      (_rm (sys-exec (list "/bin/rm" "-rf" "--" tdir) "")))
+                 (if (eq (at res 0) 'ok) (r/Ok t) (r/Err (str (at res 1)))))))))))))
+
+;; Load and parse a list of raw input paths via the bounded single-descriptor reader.
+(def- apgo-load-raw-list ((ins (list str)) (sym any) (acc (list any))) -> (r/Result (list any) str) (!io !fs !try)
+  (if (null ins) (r/Ok (reverse acc))
+    (match (apgo-load-raw (car ins) sym)
+      ((r/Err e) (r/Err e)) ((r/Ok x) (apgo-load-raw-list (cdr ins) sym (cons x acc))))))
+
+;; Load and strictly parse a list of ALNPGO1 inputs (<= 4 MiB each) for --approx-merge.
+(def- apgo-load-alnpgo-list ((ins (list str)) (acc (list any))) -> (r/Result (list any) str) (!io !fs !try)
+  (if (null ins) (r/Ok (reverse acc))
+    (match (apgo-read-file-capped (car ins) 4194304)
+      ((r/Err e) (r/Err e))
+      ((r/Ok txt)
+       (match (apgo-parse-alnpgo txt)
+         ((r/Err e) (r/Err (cat (car ins) ": " e)))
+         ((r/Ok st) (apgo-load-alnpgo-list (cdr ins) (cons st acc))))))))
+
+;; Check whether a filesystem path exists via sys-stat.
+(def- apgo-exists-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> any (sys-stat p))))) (and (eq (at r 0) 'ok) (not (null (at r 1))))))
+
+;; Locate the alien driver binary from $ALIEN_BIN, sibling build/alien, or PATH fallback.
+(def- apgo-find-alien () -> str (!fs-ro !exec !try)
+  (let* ((ev (sys-exec (list "/bin/sh" "-c" "printf '%s' \"${ALIEN_BIN:-}\"") ""))
+         (e1 (if (fx= (nth 0 ev) 0) (nth 1 ev) "")))
+    (cond ((and (fx> (len e1) 0) (apgo-exists-p e1)) e1)
+          ((apgo-exists-p "build/alien") "build/alien")
+          (t "alien"))))
+
+;; Return true if a CLI value token starts with '-' (flag-like).
+(def- apgo-starts-dash ((s str)) -> bool
+  (and (fx> (len s) 0) (fx= (at s 0) 45)))
+
+;; Map singleton value-taking CLI flags to their option map key, or nil if not a singleton value flag.
+(def- apgo-val-flag-key ((a str)) -> any
+  (cond
+    ((equal a "--out") "out")
+    ((equal a "--bin") "bin")
+    ((equal a "--validate") "validate")
+    ((equal a "--emit-marks") "emit-marks")
+    ((equal a "--target") "target")
+    ((equal a "--lib-dir") "lib-dir")
+    ((equal a "--pgo-profile") "pgo-profile")
+    ((equal a "--compiler") "compiler")
+    (t nil)))
+
+;; Map singleton boolean CLI flags to their option map key, or nil if not a singleton boolean flag.
+(def- apgo-bool-flag-key ((a str)) -> any
+  (cond
+    ((equal a "--no-macro-cache") "no-macro-cache")
+    ((equal a "--merge") "merge")
+    ((equal a "--allow-mixed-units") "mixed")
+    ((equal a "--approx-merge") "approx")
+    (t nil)))
+
+;; Store a singleton value flag into option map o, rejecting duplicates and empty values.
+(def- apgo-put-singleton ((o (map str any)) (flg str) (key str) (val str)) -> (r/Result (map str any) str)
+  (cond
+    ((has o key) (r/Err (cat "duplicate " flg " flag")))
+    ((fx= (len val) 0) (r/Err (cat "empty value for " flg)))
+    (t (r/Ok (put o key val)))))
+
+;; Parse CLI arguments into an option map, rejecting duplicate singletons and option-like space-form values.
+(def- apgo-parse-cli ((av (list str)) (o (map str any))) -> (r/Result (map str any) str)
+  (if (null av) (r/Ok o)
+    (let* ((a (car av))
+           (r (cdr av))
+           (eqi (string-find a "=" 0)))
+      (cond
+        ((or (equal a "-h") (equal a "--help")) (apgo-parse-cli r (put o "help" t)))
+        ((fx> eqi 0)
+         (let* ((flg (sub a 0 eqi))
+                (val (sub a (fx+ eqi 1) (len a)))
+                (sk (apgo-val-flag-key flg)))
+           (cond
+             ((equal flg "--in")
+              (if (fx= (len val) 0) (r/Err "empty value for --in")
+                (apgo-parse-cli r (put o "ins" (cons val (or (get o "ins") nil))))))
+             ((stringp sk)
+              (match (apgo-put-singleton o flg sk val)
+                ((r/Err e) (r/Err e))
+                ((r/Ok o1) (apgo-parse-cli r o1))))
+             (t (r/Err (cat "unknown or invalid option: " a))))))
+        ((equal a "--in")
+         (cond
+           ((null r) (r/Err "missing value for --in"))
+           ((fx= (len (car r)) 0) (r/Err "empty value for --in"))
+           ((apgo-starts-dash (car r))
+            (r/Err "--in requires a value not starting with '-' (use --in=<path> for paths starting with '-')"))
+           (t (apgo-parse-cli (cdr r) (put o "ins" (cons (car r) (or (get o "ins") nil)))))))
+        (t
+         (let ((sk (apgo-val-flag-key a))
+               (bk (apgo-bool-flag-key a)))
+           (cond
+             ((stringp sk)
+              (cond
+                ((has o sk) (r/Err (cat "duplicate " a " flag")))
+                ((null r) (r/Err (cat "missing value for " a)))
+                ((fx= (len (car r)) 0) (r/Err (cat "empty value for " a)))
+                ((apgo-starts-dash (car r))
+                 (r/Err (cat a " requires a value not starting with '-' (use " a "=<value> for leading '-')")))
+                (t (apgo-parse-cli (cdr r) (put o sk (car r))))))
+             ((stringp bk)
+              (if (has o bk) (r/Err (cat "duplicate " a " flag"))
+                (apgo-parse-cli r (put o bk t))))
+             (t (r/Err (cat "unknown or incomplete option: " a))))))))))
+
+;; Delegate --emit-marks directly to the sole atomic publisher build/alien --pgo-emit-marks.
+(def- apgo-run-emit-marks ((o (map str any))) -> i64 (!io !fs !exec !try)
+  (let ((src (get o "emit-marks")) (out (get o "out")) (tgt (get o "target"))
+        (ld (get o "lib-dir")) (pp (get o "pgo-profile")) (comp (get o "compiler")))
+    (cond
+      ((or (has o "ins") (has o "bin") (has o "merge") (has o "mixed") (has o "approx"))
+       (apgo-die "--emit-marks cannot be combined with transform/merge flags"))
+      ((or (not (stringp out)) (not (apgo-valid-anchor (or tgt ""))))
+       (apgo-die "--emit-marks requires --target <x64-m4b|a64|wasm32> --out <marks.alnpgo>"))
+      (t
+       (let* ((c0 (list (apgo-find-alien) (cat "--pgo-emit-marks=" out) "--pgo-anchor" tgt "--file" src))
+              (c1 (if (stringp ld) (append c0 (list "--lib-dir" ld)) c0))
+              (c2 (if (stringp pp) (append c1 (list (cat "--pgo-profile=" pp))) c1))
+              (c3 (if (stringp comp) (append c2 (list "--compiler" comp)) c2))
+              (c4 (if (get o "no-macro-cache") (append c3 (list "--no-macro-cache")) c3))
+              (ex (sys-exec c4 "")))
+         (if (fx> (len (nth 1 ex)) 0) (write-stdout (nth 1 ex)) nil)
+         (if (fx> (len (nth 2 ex)) 0)
+           (print-err (sub (nth 2 ex) 0
+                        (let ((n (len (nth 2 ex))))
+                          (if (and (fx> n 0) (fx= (at (nth 2 ex) (fx- n 1)) 10)) (fx- n 1) n))))
+           nil)
+         (nth 0 ex))))))
+
+;; Return true if ELF symbol vector s contains at least one non-empty user function name.
+(def- apgo-symtab-has-user-p ((s (vec (pair i64 str))) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((fx> (len (cdr (at s i))) 0) t)
+    (t (apgo-symtab-has-user-p s (fx+ i 1) n))))
+
+;; Load optional --bin ELF symbol table via bounded 256 MiB single-descriptor reader, failing closed on read or BTBL errors.
+(def- apgo-load-bin-symtab ((bin-p any)) -> (r/Result any str) (!io !fs !try)
+  (if (not (stringp bin-p))
+    (r/Ok (prof/make-symtab "" (vec)))
+    (match (apgo-read-file-capped bin-p 268435456)
+      ((r/Err e) (r/Err e))
+      ((r/Ok eb)
+       (match (prof/elf-symtab-strict eb)
+         ((r/Err e) (r/Err (cat bin-p ": failed to load ELF BTBL symbol table: " e)))
+         ((r/Ok s)
+          (if (not (apgo-symtab-has-user-p s 0 (vec-len s)))
+            (r/Err (cat bin-p ": ELF BTBL symbol table contains zero user symbols"))
+            (r/Ok (prof/make-symtab bin-p s)))))))))
+
+;; Run conversion, same-unit merge, mixed-unit merge, or approx-merge and publish through pgo-write-checked.
+(def- apgo-run-transform ((o (map str any))) -> i64 (!io !fs !exec !try)
+  (let* ((ins (reverse (or (get o "ins") nil)))
+         (out (get o "out"))
+         (bin-p (get o "bin"))
+         (all-ins (if (stringp bin-p) (cons bin-p ins) ins)))
+    (cond
+      ((or (has o "target") (has o "lib-dir") (has o "pgo-profile") (has o "compiler") (has o "no-macro-cache"))
+       (apgo-die "transform mode does not accept --emit-marks options"))
+      ((and (get o "approx") (get o "mixed"))
+       (apgo-die "--approx-merge and --allow-mixed-units cannot be combined"))
+      ((and (get o "approx") (has o "bin"))
+       (apgo-die "--approx-merge cannot be combined with --bin (ALNPGO1 inputs are already symbolized)"))
+      ((or (null ins) (not (stringp out)))
+       (apgo-die "transform mode requires --in <path> (repeatable) and --out <path>"))
+      ((and (pairp (cdr ins)) (not (or (get o "merge") (get o "approx") (get o "mixed"))))
+       (apgo-die "multiple --in files require --merge, --allow-mixed-units, or --approx-merge"))
+      ((get o "approx")
+       (match (apgo-load-alnpgo-list ins nil)
+         ((r/Err e) (apgo-die e))
+         ((r/Ok sts)
+          (let* ((s0 (car sts))
+                 (m (apgo-approx-loop (cdr sts) (at s0 1) (at s0 2) (at s0 3) (at s0 4) (at s0 5))))
+            (match (apgo-serialize (at m 0) (at m 1) (at m 2) (at m 3) (at m 4) (at m 5) nil)
+              ((r/Err e) (apgo-die e))
+              ((r/Ok txt)
+               (match (pgo-write-checked out txt all-ins)
+                 ((r/Err e) (apgo-die e))
+                 ((r/Ok _) 0))))))))
+      (t (match (apgo-load-bin-symtab bin-p)
+           ((r/Err e) (apgo-die e))
+           ((r/Ok sym)
+            (match (apgo-load-raw-list ins sym nil)
+              ((r/Err e) (apgo-die e))
+              ((r/Ok runs)
+               (let ((mres (if (get o "mixed")
+                             (let* ((mp (apgo-mix-runs runs (map) (map)))
+                                    (fm (apgo-mix-fin-m (car mp)))
+                                    (em (apgo-mix-fin-em (cdr mp))))
+                               (r/Ok (vec "buckets" fm em nil)))
+                             (match (apgo-merge-same runs "" (map) (map))
+                               ((r/Err e) (r/Err e))
+                               ((r/Ok v) (r/Ok (vec (at v 0) (at v 1) (at v 2) t)))))))
+                 (match mres
+                   ((r/Err e) (apgo-die e))
+                   ((r/Ok mv)
+                    (match (apgo-serialize (at mv 0) "" (at mv 1) (at mv 2) (map) (map) (at mv 3))
+                      ((r/Err e) (apgo-die e))
+                      ((r/Ok txt)
+                       (match (pgo-write-checked out txt all-ins)
+                         ((r/Err e) (apgo-die e))
+                         ((r/Ok _) 0)))))))))))))))
+
+;; Entrypoint for the pure-Alien PGO profile converter, merger, validator, and mark emitter CLI.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((av (let ((a (sys-argv))) (if (pairp a) (cdr a) nil))))
+    (match (apgo-parse-cli av (map))
+      ((r/Err e) (apgo-die e))
+      ((r/Ok o)
+       (cond
+         ((get o "help")
+          (progn
+            (print "Usage: alien-pgo-profile.aln [--in <p>]... [--bin <elf>] [--merge] [--allow-mixed-units] [--approx-merge] --out <o>")
+            (print "       alien-pgo-profile.aln --emit-marks <src.aln> --target <x64-m4b|a64|wasm32> [--lib-dir <d>] [--pgo-profile <p>] --out <o>")
+            (print "       alien-pgo-profile.aln --validate <file.alnpgo>")
+            0))
+         ((stringp (get o "validate"))
+          (if (fx> (map-len o) 1)
+            (apgo-die "--validate cannot be combined with other options")
+            (match (apgo-read-file-capped (get o "validate") 4194304)
+              ((r/Err e) (apgo-die e))
+              ((r/Ok txt)
+               (match (apgo-parse-alnpgo txt)
+                 ((r/Err e) (apgo-die e))
+                 ((r/Ok _) (progn (print "OK") 0)))))))
+         ((stringp (get o "emit-marks")) (apgo-run-emit-marks o))
+         (t (apgo-run-transform o)))))))

@@ -429,7 +429,8 @@
   (xa-be-a64-compile-mod-packed-par-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p nil))
 ;; `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code).
 (def xa-be-a64-compile-mod-packed-par-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p nhr)
-  (let ((nfuncs (xa-list-len funcs)) (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
+  (let ((cmod (xa-pgo-cmod-with-noguard cmod funcs)) (nfuncs (xa-list-len funcs))
+        (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
     (if (or (< nfuncs 32) (not (null (xa-cmod-sandbox-p cmod))))
       (let ((r (if (and (xa-cmod-opt-size-p cmod) (null (xa-cmod-xcmdbg cmod)) (pairp funcs))
                  (let ((r0 (xa-be-a64-compile-fns-os-ir-loop funcs fn-lbl-map data-map cmod fast-ra-p check-p
@@ -549,7 +550,8 @@
 ;; Partition runtime forms round-robin across workers with optional `no-sb2-p` dead-sandbox folding and
 ;; closed-world `no-mv-p` `"sv-nomv-a64"` tagging.
 (def xa-be-a64-compile-full-rt-packed-opts (rforms sigs fn-lbl-map data-map cmod no-sb2-p no-mv-p)
-  (let* ((n (xa-list-len rforms))
+  (let* ((cmod (xa-cmod-without-pgo cmod))
+         (n (xa-list-len rforms))
          (nworkers (if (fx>= n 120) 8 4))
          (id0 (xa-cmod-xcmid cmod))
          (id-step 10000000)

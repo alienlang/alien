@@ -22,7 +22,7 @@
           parse-profile-json parse-profile-text parse-trace parse-gc-stats parse-folded parse-perf
           detect-format parse-format profile-total frame-count classify frame-color xml-escape xml-check
           top-table gc-summary summary-json diff-mismatch diff-table diff-json render-svg render-diff-svg
-          parse-cli usage-text ends-with-aln elf-symtab merge-gc folded-text profile-line-p)
+          parse-cli usage-text ends-with-aln elf-symtab elf-symtab-strict merge-gc folded-text profile-line-p)
 
   ;; ---------------------------------------------------------------------------
   ;; Types
@@ -1755,22 +1755,13 @@
   ;; Static Alien ELF64 symbolizer (BTBL backtrace table)
   ;; ---------------------------------------------------------------------------
 
-  ;; Symbol table of a static Alien ELF64 image: user functions from its BTBL backtrace and export tables (the
-  ;; same tables runtime backtraces use), sorted by start address, with "" marking runtime or non-user code.
+  ;; Symbol table of a static Alien ELF64 image: user functions from its BTBL2 (or legacy BTBL1) backtrace and
+  ;; export tables (the same tables runtime backtraces use), sorted by start address, with "" marking runtime or
+  ;; non-user code.
   (def elf-symtab ((img str)) -> (r/Result (vec (pair i64 str)) str)
-    (cond
-      ((or (fx< (len img) 64) (not (fx= (byte img 0) 127)) (not (string-eq-at img 1 "ELF")))
-       (r/Err "not an ELF file"))
-      ((or (not (fx= (byte img 4) 2)) (not (fx= (byte img 5) 1))) (r/Err "not a little-endian ELF64 file"))
-      (t
-       (let* ((segs (elf-segs img (u64-at img 32) 0 (u16-at img 56) (u16-at img 54) nil))
-              (term (find-term img (bytes-u64 1112817986) 0)))
-         (cond
-           ((null segs) (r/Err "ELF file has no loadable segments"))
-           ((fx< term 0) (r/Err "no BTBL backtrace table found (not an Alien binary?)"))
-           (t
-            (let* (((m0 (map i64 str)) (map))
-                   (m1 (btbl-loop img segs (fx+ term 24) 0 m0))
-                   (m2 (exports-loop img segs (fx- term 24) 0 m1))
-                   (m3 (seg-ends segs m2)))
-              (r/Ok (sym-vec (map-keys m3) m3 nil))))))))))
+    (parse-symtab img))
+
+  ;; Strict fail-closed ELF64 BTBL symbolizer used by PGO tooling: rejects malformed BTBL2 function or name pointers
+  ;; (preserving explicit name_vaddr == 1 runtime barrier semantics) and truncated tables.
+  (def elf-symtab-strict ((img str)) -> (r/Result (vec (pair i64 str)) str)
+    (parse-symtab-strict img)))

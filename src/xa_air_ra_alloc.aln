@@ -1462,11 +1462,7 @@
                 (xa-air-ra-lx-move-u iv rs (nth 0 rl) (nth 1 rl) (nth 2 rl) rest-ivs ord-ivs cx
                   loc-v loc-n active spills wst used pm))
                (t
-                (let* ((wm (if (vecp wst)
-                             (xa-air-ra-compute-weights-impl-dv (vec-ref wst 1) (vec-ref wst 2)
-                               (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0)
-                               (if (fx> (vec-len wst) 4) (vec-ref wst 4) nil))
-                             wst))
+                (let* ((wm (xa-pgo-ra-lazy-weights wst cx))
                        (iv-w (xa-air-ra-iv-weight (vec-ref iv 0) wm))
                        (he (if (fx> (vec-len cx) 18) (vec-ref cx 18) -1))
                        (iv-len (xa-air-ra-ranges-len-hot rs s he))
@@ -1544,11 +1540,7 @@
                (xa-air-ra-lx-move-u iv rs (nth 0 rl) (nth 1 rl) (nth 2 rl) rest-ivs ord-ivs cx
                  lv2 loc-n active spills wst used pm))
               (t
-               (let* ((wm (if (vecp wst)
-                            (xa-air-ra-compute-weights-impl-dv (vec-ref wst 1) (vec-ref wst 2)
-                              (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0)
-                              (if (fx> (vec-len wst) 4) (vec-ref wst 4) nil))
-                            wst))
+               (let* ((wm (xa-pgo-ra-lazy-weights wst cx))
                       (iv-w (xa-air-ra-iv-weight (vec-ref iv 0) wm))
                       (he (if (fx> (vec-len cx) 18) (vec-ref cx 18) -1))
                       (iv-len (xa-air-ra-ranges-len-hot rs s he))
@@ -2575,7 +2567,9 @@
             (if (null hl) (cons bid acc) (xa-append-fast hl (cons bid acc)))))))))
 
 ;; Main full linear-scan register allocator: runs RPO, liveness (with fast-mode DoS fallback), intervals, allocation, and frame finalization.
-(def xa-air-ra-allocate-opts (mfn target need-moves-p)
+(def xa-air-ra-allocate-opts (mfn target need-moves-p) (xa-air-ra-allocate-opts-pgo mfn target need-moves-p nil))
+;; Full linear-scan register allocator with optional projected PGO block-weight sidecar `cand-pgo`.
+(def xa-air-ra-allocate-opts-pgo (mfn target need-moves-p cand-pgo)
   (if (xa-air-ra-single-blk-p mfn)
     (let* ((order (list 0))
            (empty-v (xa-air-list-to-vec (list nil)))
@@ -2620,7 +2614,7 @@
                            nil)
                          sorted-ivs)
                        target order blks spans has-ecs sorted-ivs dv)
-                     target (vec 'lazy order blks (vec-ref mfn 2) dv)))
+                     target (if (null cand-pgo) (vec 'lazy order blks (vec-ref mfn 2) dv) (vec 'lazy order blks (vec-ref mfn 2) dv cand-pgo))))
                (homes (xa-air-ra-lx-spill-homes-opt st allow-gc-p (not (equal (xa-air-ra-tgt-name target) "aarch64")))))
           (xa-air-ra-finalize-frame-and-res-live
             'full mfn target order ivinfo ivs

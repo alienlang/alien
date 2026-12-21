@@ -1,0 +1,1883 @@
+#!/usr/bin/env alien-run
+;;; tests/pgo/run_pgo_tests.aln -- Comprehensive pure-Alien T1-T6 verification suite for H5 Proof-Safe PGO.
+;;; Clean-room test suite for docs/ALIEN-PGO-DESIGN.md (inspired by anthropics/rattle & Pettis-Hansen PLDI 1990).
+
+(import prof :as prof)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+
+;; Execute a POSIX shell command and return the raw sys-exec result list `(rc stdout stderr)`.
+(def- pt-sh ((cmd str)) -> (list any) (!exec !try)
+  (sys-exec (list "/bin/sh" "-c" cmd) ""))
+
+;; Record a passing check in state `#(pass fail skip)` and print a PASS line.
+(def- pt-pass ((st any) (name str)) -> any !io
+  (progn (print (cat "  [PASS] " name)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2))))
+
+;; Record a failing check in state `#(pass fail skip)` and print a FAIL diagnostic to stderr.
+(def- pt-fail ((st any) (name str) (detail str)) -> any !io
+  (progn (print-err (cat "  [FAIL] " name ": " detail)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2))))
+
+;; Record an honest skipped optional-tool check in state `#(pass fail skip)` and print a [SKIP] line.
+(def- pt-skip ((st any) (name str) (reason str)) -> any !io
+  (progn (print (cat "  [SKIP] " name ": " reason)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
+
+;; Assert boolean condition `ok` and update check counters.
+(def- pt-chk ((st any) (name str) (ok bool) (detail str)) -> any !io
+  (if ok (pt-pass st name) (pt-fail st name detail)))
+
+;; Convert ASCII uppercase letters in `s` to lowercase in linear O(n) time via list accumulation.
+(def- pt-lower-loop ((txt str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at txt i)))
+      (pt-lower-loop txt (fx+ i 1) n
+        (cons (if (and (fx>= b 65) (fx<= b 90)) (bytes-byte (fx+ b 32)) (sub txt i (fx+ i 1))) acc)))))
+
+;; Check whether stderr text carries one of the expected fail-closed diagnostic keywords.
+(def- pt-diag-ok-p ((err str)) -> bool
+  (let ((lo (pt-lower-loop err 0 (len err) nil)))
+    (or (s/contains lo "error")
+        (s/contains lo "pgo")
+        (s/contains lo "security")
+        (s/contains lo "invalid")
+        (s/contains lo "unsupported")
+        (s/contains lo "duplicate")
+        (s/contains lo "missing")
+        (s/contains lo "cannot")
+        (s/contains lo "refusing")
+        (s/contains lo "unexpected")
+        (s/contains lo "unknown")
+        (s/contains lo "fail"))))
+
+;; Run shell command `cmd` and require exact exit status `want-rc`.
+(def- pt-run-eq ((st any) (name str) (cmd str) (want-rc i64)) -> any (!io !exec !try)
+  (let* ((r (pt-sh cmd)) (rc (nth 0 r)))
+    (pt-chk st name (fx= rc want-rc) (cat "rc=" (str rc) " want=" (str want-rc) " err=" (nth 2 r)))))
+
+;; Run shell command `cmd` and require strict fail-closed exit code 1 (rejecting crashes >= 128 or timeout 124) with diagnostic stderr.
+(def- pt-run-fail ((st any) (name str) (cmd str)) -> any (!io !exec !try)
+  (let* ((r (pt-sh cmd)) (rc (nth 0 r)) (err (nth 2 r)))
+    (pt-chk st name (and (fx= rc 1) (pt-diag-ok-p err))
+      (cat "rc=" (str rc) " want=1 diag=" (if (pt-diag-ok-p err) "ok" "missing") " err=" err " out=" (nth 1 r)))))
+
+;; Run `cmd`, require strict fail-closed exit 1 with diagnostic stderr, and assert `sent` still reads "UNTOUCHED".
+(def- pt-run-fail-sent ((st any) (name str) (cmd str) (sent str)) -> any (!io !fs-ro !exec !try)
+  (let* ((r (pt-sh cmd)) (rc (nth 0 r)) (err (nth 2 r)) (sv (read-file sent)))
+    (pt-chk st name (and (fx= rc 1) (pt-diag-ok-p err) (equal sv "UNTOUCHED"))
+      (cat "rc=" (str rc) " diag=" (if (pt-diag-ok-p err) "ok" "missing") " sent=" sv " err=" err))))
+
+;; Run `cmd`, require strict fail-closed exit 1 with `want-sub` in stderr, and assert `sent` still reads "UNTOUCHED".
+(def- pt-run-fail-sent-sub ((st any) (name str) (cmd str) (sent str) (want-sub str)) -> any (!io !fs-ro !exec !try)
+  (let* ((r (pt-sh cmd)) (rc (nth 0 r)) (err (nth 2 r)) (sv (read-file sent)))
+    (pt-chk st name (and (fx= rc 1) (pt-diag-ok-p err) (s/contains err want-sub) (equal sv "UNTOUCHED"))
+      (cat "rc=" (str rc) " want-sub=" want-sub " sent=" sv " err=" err))))
+
+;; Run `cmd` and require strict fail-closed exit 1 with `want-sub` in stderr.
+(def- pt-run-fail-sub ((st any) (name str) (cmd str) (want-sub str)) -> any (!io !exec !try)
+  (let* ((r (pt-sh cmd)) (rc (nth 0 r)) (err (nth 2 r)))
+    (pt-chk st name (and (fx= rc 1) (pt-diag-ok-p err) (s/contains err want-sub))
+      (cat "rc=" (str rc) " want-sub=" want-sub " err=" err " out=" (nth 1 r)))))
+
+;; Repeat string `chunk` `n` times in linear O(n) time via list accumulation and bytes-concat.
+(def- pt-rep-str ((chunk str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (pt-rep-str chunk (fx- n 1) (cons chunk acc))))
+
+;; Generate `n` ALNPGO1 `f` lines (`f <pfx><i> 10\n`) in linear O(n) time.
+(def- pt-make-many-f ((i i64) (n i64) (pfx str) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (pt-make-many-f (fx+ i 1) n pfx (cons (cat "f " pfx (str i) " 10\n") acc))))
+
+;; Generate `n` simple Alien functions `fn_0..fn_{n-1}` in linear O(n) time.
+(def- pt-make-many-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (pt-make-many-fns (fx+ i 1) n
+      (cons (cat "(def fn_" (str i) " ((x i64)) -> i64 (if (fx> x 0) (fx+ x " (str i) ") (fx- x " (str i) ")))\n") acc))))
+
+;; Generate `n` non-inlinable recursive Alien functions `rfn_0..rfn_{n-1}` so all survive Wasm32 > 128 function shake.
+(def- pt-make-rec-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (pt-make-rec-fns (fx+ i 1) n
+      (cons (cat "(def rfn_" (str i) " ((x i64) (c i64)) -> i64 (if (fx<= c 0) (fx+ x " (str i)
+                 ") (rfn_" (str i) " (fx+ x (fxand c 7)) (fx- c 1))))\n") acc))))
+
+;; Build suffix tokens `" (fn_i arg))"` in linear O(n) time for balanced fx+ call-chain generation.
+(def- pt-sum-tails ((i i64) (n i64) (pfx str) (args str) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (pt-sum-tails (fx+ i 1) n pfx args (cons (cat " (" pfx (str i) " " args "))") acc))))
+
+;; Build nested `(fx+ (fx+ ... 0 (fn_0 k)) ... (fn_{n-1} k))` in O(n) time using list accumulation and bytes-concat.
+(def- pt-make-sum-calls ((n i64) (pfx str) (args str)) -> str
+  (bytes-concat (cons (pt-rep-str "(fx+ " n nil) (cons "0" (pt-sum-tails 0 n pfx args nil)))))
+
+;; Generate a `V`-function cyclic module (`pfn_0..pfn_{V-1}`) for Pettis-Hansen scaling tests in O(V) time.
+(def- pt-make-cycle-src ((i i64) (v i64) (acc (list str))) -> str
+  (if (fx>= i v)
+    (bytes-concat (reverse (cons "(print (str (pfn_0 10)))\n" acc)))
+    (let ((nxt (if (fx= (fx+ i 1) v) 0 (fx+ i 1))))
+      (pt-make-cycle-src (fx+ i 1) v
+        (cons (cat "(def pfn_" (str i) " ((x i64)) -> i64 (if (fx<= x 0) " (str i)
+                   " (pfn_" (str nxt) " (fx- x 1))))\n") acc)))))
+
+;; Generate `V` flat `f` and `c` cyclic profile rows for Pettis-Hansen scaling in O(V) time.
+(def- pt-make-cycle-prof ((i i64) (v i64) (acc (list str))) -> str
+  (if (fx>= i v)
+    (bytes-concat (cons "alnpgo 1 unit=cycles\n" (reverse acc)))
+    (let* ((nxt (if (fx= (fx+ i 1) v) 0 (fx+ i 1)))
+           (fb (fx+ (fxmod i 50) 1))
+           (eb (fx+ (fxmod i 40) 1)))
+      (pt-make-cycle-prof (fx+ i 1) v
+        (cons (cat "f pfn_" (str i) " " (str fb) "\nc pfn_" (str i) " pfn_" (str nxt) " " (str eb) "\n") acc)))))
+
+;; Generate `k` large `nb=4096` `b` records in O(k * 4096) time for parser scaling verification.
+(def- pt-make-b90-prof ((i i64) (k i64) (w4096 str) (m4096 str) (acc (list str))) -> str
+  (if (fx>= i k)
+    (bytes-concat (cons "alnpgo 1 unit=buckets anchor=x64-m4b\n" (reverse acc)))
+    (pt-make-b90-prof (fx+ i 1) k w4096 m4096
+      (cons (cat "b bf_" (str i) " 01234567 4096 " w4096 " " m4096 "\n") acc))))
+
+;; Perform one FNV-1a-32 byte hash step (`(h ^ (b & 255)) * 16777619 & 0xffffffff`).
+(def- pt-fnv-b ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
+
+;; Hash a 32-bit unsigned integer little-endian into FNV-1a-32 state `h`.
+(def- pt-fnv-u32 ((h i64) (v i64)) -> i64
+  (pt-fnv-b (pt-fnv-b (pt-fnv-b (pt-fnv-b h v) (fxshr v 8)) (fxshr v 16)) (fxshr v 24)))
+
+;; Hash string bytes `txt[i..n)` into FNV-1a-32 state `h`.
+(def- pt-fnv-str ((h i64) (txt str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h (pt-fnv-str (pt-fnv-b h (at txt i)) txt (fx+ i 1) n)))
+
+;; Format 32-bit integer `v` as 8 lowercase hex characters (`sh = 28`, `acc = nil`).
+(def- pt-hex8-loop ((v i64) (sh i64) (acc (list str))) -> str
+  (if (fx< sh 0)
+    (bytes-concat (reverse acc))
+    (let ((d (fxand (fxshr v sh) 15)))
+      (pt-hex8-loop v (fx- sh 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+;; Compute normative Section 4.2 FNV-1a-32 mark for a `loop-header` `br` block (2 succs, hist `(1,1,0..0)`) at `depth`.
+(def- pt-fnv-hdr-mark ((depth i64)) -> str
+  (let* ((role (fxor 2 (fxshl depth 4)))
+         (h0 (pt-fnv-b (pt-fnv-u32 (pt-fnv-b (pt-fnv-str (pt-fnv-b 2166136261 role) "br" 0 2) 0) 2) 0))
+         (h1 (pt-fnv-b (pt-fnv-b (pt-fnv-b (pt-fnv-b (pt-fnv-b (pt-fnv-b (pt-fnv-b (pt-fnv-b h0 1) 1) 0) 0) 0) 0) 0) 0)))
+    (pt-hex8-loop h1 28 nil)))
+
+;; Decode an unsigned LEB128 integer at byte offset `i` in `b[0..n)`, returning `(cons value next-offset)`.
+(def- pt-wasm-uleb ((b str) (i i64) (n i64) (v i64) (sh i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons v i)
+    (let* ((byte (at b i))
+           (nv (fxor v (fxshl (fxand byte 127) sh))))
+      (if (fx= (fxand byte 128) 0)
+        (cons nv (fx+ i 1))
+        (pt-wasm-uleb b (fx+ i 1) n nv (fx+ sh 7))))))
+
+;; Scan `rem` entries of Wasm custom `"name"` subsection 1 (`(func_idx, name)`) for `want`, returning its index or `-1`.
+(def- pt-wasm-names-entries ((b str) (i i64) (n i64) (rem i64) (want str) (found i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= i n))
+    found
+    (let* ((fp (pt-wasm-uleb b i n 0 0))
+           (fidx (car fp))
+           (lp (pt-wasm-uleb b (cdr fp) n 0 0))
+           (nlen (car lp))
+           (n0 (cdr lp))
+           (n1 (fx+ n0 nlen))
+           (hit (if (and (fx<= n1 n) (equal (sub b n0 n1) want)) fidx found)))
+      (pt-wasm-names-entries b n1 n (fx- rem 1) want hit))))
+
+;; Scan subsections of a Wasm custom `"name"` section `[i..end)` for function-name subsection 1 -> `(cons total found)`.
+(def- pt-wasm-names-subsecs ((b str) (i i64) (end i64) (want str)) -> (pair i64 i64)
+  (if (fx>= i end)
+    (cons -1 -1)
+    (let* ((subid (at b i))
+           (sp (pt-wasm-uleb b (fx+ i 1) end 0 0))
+           (sub0 (cdr sp))
+           (sub1 (fx+ sub0 (car sp))))
+      (if (fx= subid 1)
+        (let* ((cp (pt-wasm-uleb b sub0 sub1 0 0))
+               (cnt (car cp)))
+          (cons cnt (pt-wasm-names-entries b (cdr cp) sub1 cnt want -1)))
+        (pt-wasm-names-subsecs b sub1 end want)))))
+
+;; Walk top-level Wasm binary sections from offset `i` searching for custom `"name"` section -> `(cons total found)`.
+(def- pt-wasm-scan-secs ((b str) (i i64) (n i64) (want str)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons -1 -1)
+    (let* ((sid (at b i))
+           (sp (pt-wasm-uleb b (fx+ i 1) n 0 0))
+           (sec0 (cdr sp))
+           (sec1 (fx+ sec0 (car sp))))
+      (if (fx= sid 0)
+        (let* ((np (pt-wasm-uleb b sec0 sec1 0 0))
+               (n0 (cdr np))
+               (n1 (fx+ n0 (car np))))
+          (if (and (fx<= n1 sec1) (equal (sub b n0 n1) "name"))
+            (pt-wasm-names-subsecs b n1 sec1 want)
+            (pt-wasm-scan-secs b sec1 n want)))
+        (pt-wasm-scan-secs b sec1 n want)))))
+
+;; Parse a Wasm binary file's `"name"` section in pure Alien, returning `(cons total-named fn-idx)` (`-1` if absent).
+(def- pt-wasm-fn-info ((path str) (want str)) -> (pair i64 i64) !fs-ro
+  (let* ((b (read-file path))
+         (n (len b)))
+    (if (or (fx< n 8) (not (fx= (at b 0) 0)) (not (fx= (at b 1) 97))
+            (not (fx= (at b 2) 115)) (not (fx= (at b 3) 109)))
+      (cons -1 -1)
+      (pt-wasm-scan-secs b 8 n want))))
+
+;; Return the median of three `i64` measurements.
+(def- pt-median3 ((a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((or (and (fx<= a b) (fx<= b c)) (and (fx<= c b) (fx<= b a))) b)
+    ((or (and (fx<= b a) (fx<= a c)) (and (fx<= c a) (fx<= a b))) a)
+    (t c)))
+
+;; Run `cmd` once for warmup and three times timed, returning `(cons all-ok median-ms)`.
+(def- pt-time-cmd-med3 ((cmd (list str))) -> (pair bool i64) (!io !exec !try)
+  (let* ((w (sh/exec-timed cmd ""))
+         (r1 (sh/exec-timed cmd ""))
+         (r2 (sh/exec-timed cmd ""))
+         (r3 (sh/exec-timed cmd ""))
+         (ok (and (fx= (at w 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0))))
+    (cons ok (pt-median3 (at r1 3) (at r2 3) (at r3 3)))))
+
+;; Build bindings `a1..a{n-1}` of an irreducible two-parameter `i64` arithmetic chain in O(n) time.
+(def- pt-make-irred-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse (cons (cat ") a" (str (fx- n 1)) ")") acc)))
+    (let* ((prev (cat "a" (str (fx- i 1))))
+           (rm (fxmod i 3))
+           (expr
+             (cond
+               ((fx= rm 0) (cat " (a" (str i) " (fxxor " prev " (fx+ y " (str i) ")))"))
+               ((fx= rm 1) (cat " (a" (str i) " (fx+ " prev " x))"))
+               (t (cat " (a" (str i) " (fx* " prev " 3))")))))
+      (pt-make-irred-loop (fx+ i 1) n (cons expr acc)))))
+
+;; Build an irreducible `(let* ((a0 (fxxor x y)) ...) a{n-1})` expression that constant folding cannot collapse.
+(def- pt-make-irred-let ((n i64)) -> str
+  (pt-make-irred-loop 1 n (list "(let* ((a0 (fxxor x y))")))
+
+;; Generate `n` padding functions `pad_0..pad_{n-1}` each with an irreducible `body-ops`-step body in O(n * body-ops).
+(def- pt-make-pad-fns ((i i64) (n i64) (body-ops i64) (body-s str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (pt-make-pad-fns (fx+ i 1) n body-ops body-s
+      (cons (cat "(def pad_" (str i) " ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ " body-s
+                 " (pad_" (str i) " (fx- x 1) (fx+ y 1)))))\n") acc))))
+
+;; Convert call list `xs` into suffix `" c0) c1) ..."` fragments for O(n) nested `fx+` folding.
+(def- pt-wrap-fxplus-tails ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (pt-wrap-fxplus-tails (cdr xs) (cons (cat " " (car xs) ")") acc))))
+
+;; Wrap call list `calls` into nested `(fx+ (fx+ ... 0 c0) ... ck)` in O(n) time.
+(def- pt-wrap-fxplus ((calls (list str))) -> str
+  (let ((n (len calls)))
+    (bytes-concat (cons (pt-rep-str "(fx+ " n nil) (cons "0" (pt-wrap-fxplus-tails calls nil))))))
+
+;; Build `n * reps` repeated calls `(rfn_i (fx+ k j) 1)` in O(n * reps) time for Wasm32 ICF static-rank testing.
+(def- pt-make-rep-calls ((i i64) (n i64) (j i64) (reps i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx>= j reps) (pt-make-rep-calls (fx+ i 1) n 0 reps acc))
+    (t (pt-make-rep-calls i n (fx+ j 1) reps (cons (cat "(rfn_" (str i) " (fx+ k " (str j) ") 1)") acc)))))
+
+;; Build varying-count calls for `rfn_1..rfn_{n-1}` in the `<= 128`-fn Wasm32 shake-skip fixture.
+(def- pt-make-w30-calls ((i i64) (n i64) (j i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx>= j (fx+ 1 (fxmod i 5))) (pt-make-w30-calls (fx+ i 1) n 0 acc))
+    (t (pt-make-w30-calls i n (fx+ j 1) (cons (cat "(rfn_" (str i) " k 1)") acc)))))
+
+;; Build AIR-H `+10%` debit-budget fixture (`drv_lo` declared before `drv_hi`, `n-pad` padding fns) in O(n) time.
+(def- pt-make-airh-fixture ((n-pad i64) (pad-ops i64)) -> str
+  (let* ((big-b (pt-make-irred-let 280))
+         (pad-b (pt-make-irred-let pad-ops))
+         (pads (pt-make-pad-fns 0 n-pad pad-ops pad-b nil))
+         (sum-pads (pt-make-sum-calls n-pad "pad_" "1 7")))
+    (cat "(def hot_hi ((x i64) (y i64)) -> i64 (if (fx> x 0) " big-b " (fx+ x y)))\n"
+         "(def hot_lo ((x i64) (y i64)) -> i64 (if (fx> x 0) " big-b " (fx- x y)))\n"
+         "(def drv_lo ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ (hot_lo x y) (drv_lo (fx- x 1) (fx+ y 1)))))\n"
+         "(def drv_hi ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ (hot_hi x y) (drv_hi (fx- x 1) (fx+ y 1)))))\n"
+         pads
+         "(print (str (fx+ (drv_lo 2 5) (fx+ (drv_hi 2 5) " sum-pads "))))\n")))
+
+;; Write the reusable Node WASI validation + execution helper script under `d/wasi_run.js`.
+(def- pt-write-wasi-js ((d str)) -> str !fs
+  (let ((p (cat d "/wasi_run.js")))
+    (progn
+      (write-file p
+        (cat "const fs = require('fs');\n"
+             "const { WASI } = require('wasi');\n"
+             "const b = fs.readFileSync(process.argv[2]);\n"
+             "if (!WebAssembly.validate(b)) { console.error('WebAssembly.validate failed'); process.exit(2); }\n"
+             "const wasi = new WASI({ version: 'preview1' });\n"
+             "(async () => {\n"
+             "  const mod = await WebAssembly.compile(b);\n"
+             "  const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n"
+             "  wasi.start(inst);\n"
+             "})();\n"))
+      p)))
+
+;; Write shared source fixtures (`t1_app.aln`, `t2_app.aln`, `m70.aln`, `m140.aln`, `w220.aln`) into scratch dir `d`.
+(def- pt-write-fixtures ((d str)) -> bool !fs
+  (progn
+    (write-file (cat d "/t1_app.aln") "(def f ((x i64)) -> i64 (fx+ x 1))\n(print (str (f 41)))\n")
+    (write-file (cat d "/t2_app.aln")
+      (cat "(def h1 ((x i64)) -> i64 (fx+ (fx* x 5) 3))\n"
+           "(def h2 ((x i64)) -> i64 (fx- (fx* x 7) 2))\n"
+           "(def c1 ((x i64)) -> i64 (fx+ x 999))\n"
+           "(def loop_fn ((n i64) (a i64)) -> i64\n"
+           "  (if (fx<= n 0) a\n"
+           "    (if (fx= (fxand n 1) 0) (loop_fn (fx- n 1) (fx+ a (h1 n)))\n"
+           "      (if (fx= n -5) (c1 a) (loop_fn (fx- n 1) (fx+ a (h2 n)))))))\n"
+           "(print (str (loop_fn 20000 0)))\n"))
+    (write-file (cat d "/m70.aln")
+      (cat (pt-make-many-fns 0 70 nil)
+           "(def main_run ((k i64)) -> i64 " (pt-make-sum-calls 70 "fn_" "k") ")\n(print (str (main_run 5)))\n"))
+    (write-file (cat d "/m140.aln")
+      (cat (pt-make-many-fns 0 140 nil)
+           "(def main_run ((k i64)) -> i64 " (pt-make-sum-calls 140 "fn_" "k") ")\n(print (str (main_run 3)))\n"))
+    (write-file (cat d "/w140.aln")
+      (cat (pt-make-rec-fns 0 140 nil)
+           "(def run_w140 ((k i64)) -> i64 " (pt-make-sum-calls 140 "rfn_" "k 2") ")\n(print (str (run_w140 3)))\n"))
+    (write-file (cat d "/w220.aln")
+      (cat (pt-make-rec-fns 0 220 nil)
+           "(def run_w220 ((k i64)) -> i64 " (pt-make-sum-calls 220 "rfn_" "k 2") ")\n(print (str (run_w220 3)))\n"))
+    (write-file (cat d "/empty.json") "{\"profile\":[]}")
+    (write-file (cat d "/zero.alnpgo") "alnpgo 1\nf loop_fn 0\nf h1 0\nf fn_0 0\nf fn_69 0\n")
+    (write-file (cat d "/real.alnpgo")
+      "alnpgo 1 unit=cycles\nf loop_fn 30\nf h1 28\nf h2 27\nf c1 0\nc loop_fn h1 28\nc loop_fn h2 27\nc loop_fn c1 0\n")
+    (write-file (cat d "/inv.alnpgo")
+      "alnpgo 1 unit=cycles\nf loop_fn 0\nf h1 0\nf h2 0\nf c1 60\nf rt_alloc 60\nf rt_gc_run 60\nc loop_fn c1 60\nc c1 loop_fn 60\n")
+    (write-file (cat d "/sent.alnpgo") "alnpgo 1\nf __pgo_route_only_sentinel__ 1\n")
+    (write-file (cat d "/hostile_rt.alnpgo") "alnpgo 1\nf rt_write_cstr 60\nf rt_alloc 60\n")
+    t))
+
+;; T1: Exact 0 B SHA-256 identity across x86-64 (-O1/-O2), AArch64 (-O2), Wasm32 (-O2), >= 64-fn, and 220-fn Wasm32.
+(def- pt-run-t1 ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((s0 (pt-run-eq st "T1.x64-o1-det-small-and-ge64"
+               (cat "./build/alien -O1 --file " d "/t2_app.aln --bin " d "/o1_a && "
+                    "./build/alien -O1 --file " d "/t2_app.aln --bin " d "/o1_b && "
+                    "[ \"$(sha256sum " d "/o1_a | cut -d' ' -f1)\" = \"$(sha256sum " d "/o1_b | cut -d' ' -f1)\" ] && "
+                    "./build/alien -O1 --file " d "/m70.aln --bin " d "/o1_70a && "
+                    "./build/alien -O1 --file " d "/m70.aln --bin " d "/o1_70b && "
+                    "[ \"$(sha256sum " d "/o1_70a | cut -d' ' -f1)\" = \"$(sha256sum " d "/o1_70b | cut -d' ' -f1)\" ]") 0))
+         (s1 (pt-run-eq s0 "T1.small-zero-delta-x64-a64-wasm32"
+               (cat "./build/alien -O2 --file " d "/t2_app.aln --bin " d "/b_x64 && "
+                    "./build/alien -O2 --pgo-profile " d "/empty.json --file " d "/t2_app.aln --bin " d "/b_x64_ej && "
+                    "./build/alien -O2 --pgo-profile " d "/zero.alnpgo --file " d "/t2_app.aln --bin " d "/b_x64_z && "
+                    "h0=$(sha256sum " d "/b_x64 | cut -d' ' -f1) && "
+                    "[ \"$h0\" = \"$(sha256sum " d "/b_x64_ej | cut -d' ' -f1)\" ] && "
+                    "[ \"$h0\" = \"$(sha256sum " d "/b_x64_z | cut -d' ' -f1)\" ] && "
+                    "./build/alien -O2 --target aarch64-linux --file " d "/t2_app.aln --bin " d "/b_a64 && "
+                    "./build/alien -O2 --target aarch64-linux --pgo-profile " d "/empty.json --file " d "/t2_app.aln --bin " d "/b_a64_ej && "
+                    "./build/alien -O2 --target aarch64-linux --pgo-profile " d "/zero.alnpgo --file " d "/t2_app.aln --bin " d "/b_a64_z && "
+                    "ha=$(sha256sum " d "/b_a64 | cut -d' ' -f1) && "
+                    "[ \"$ha\" = \"$(sha256sum " d "/b_a64_ej | cut -d' ' -f1)\" ] && "
+                    "[ \"$ha\" = \"$(sha256sum " d "/b_a64_z | cut -d' ' -f1)\" ] && "
+                    "./build/alien -O2 --target wasm32-wasi --file " d "/t2_app.aln --out-obj " d "/b_w.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/empty.json --file " d "/t2_app.aln --out-obj " d "/b_w_ej.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/zero.alnpgo --file " d "/t2_app.aln --out-obj " d "/b_w_z.wasm && "
+                    "hw=$(sha256sum " d "/b_w.wasm | cut -d' ' -f1) && "
+                    "[ \"$hw\" = \"$(sha256sum " d "/b_w_ej.wasm | cut -d' ' -f1)\" ] && "
+                    "[ \"$hw\" = \"$(sha256sum " d "/b_w_z.wasm | cut -d' ' -f1)\" ]") 0))
+         (s2 (pt-run-eq s1 "T1.ge64-70fn-zero-delta-x64-a64-wasm32"
+               (cat "./build/alien -O2 --file " d "/m70.aln --bin " d "/m70_x && "
+                    "./build/alien -O2 --pgo-profile " d "/empty.json --file " d "/m70.aln --bin " d "/m70_xe && "
+                    "./build/alien -O2 --pgo-profile " d "/zero.alnpgo --file " d "/m70.aln --bin " d "/m70_xz && "
+                    "hx=$(sha256sum " d "/m70_x | cut -d' ' -f1) && "
+                    "[ \"$hx\" = \"$(sha256sum " d "/m70_xe | cut -d' ' -f1)\" ] && "
+                    "[ \"$hx\" = \"$(sha256sum " d "/m70_xz | cut -d' ' -f1)\" ] && "
+                    "./build/alien -O2 --target aarch64-linux --file " d "/m70.aln --bin " d "/m70_a && "
+                    "./build/alien -O2 --target aarch64-linux --pgo-profile " d "/empty.json --file " d "/m70.aln --bin " d "/m70_ae && "
+                    "./build/alien -O2 --target aarch64-linux --pgo-profile " d "/zero.alnpgo --file " d "/m70.aln --bin " d "/m70_az && "
+                    "ha=$(sha256sum " d "/m70_a | cut -d' ' -f1) && "
+                    "[ \"$ha\" = \"$(sha256sum " d "/m70_ae | cut -d' ' -f1)\" ] && "
+                    "[ \"$ha\" = \"$(sha256sum " d "/m70_az | cut -d' ' -f1)\" ] && "
+                    "./build/alien -O2 --target wasm32-wasi --file " d "/m70.aln --out-obj " d "/m70_w.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/empty.json --file " d "/m70.aln --out-obj " d "/m70_we.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/zero.alnpgo --file " d "/m70.aln --out-obj " d "/m70_wz.wasm && "
+                    "hw=$(sha256sum " d "/m70_w.wasm | cut -d' ' -f1) && "
+                    "[ \"$hw\" = \"$(sha256sum " d "/m70_we.wasm | cut -d' ' -f1)\" ] && "
+                    "[ \"$hw\" = \"$(sha256sum " d "/m70_wz.wasm | cut -d' ' -f1)\" ]") 0)))
+    (pt-run-eq s2 "T1.wasm32-220fn-sentinel-and-hostile-rt-zero-delta"
+      (cat "./build/alien -O2 --target wasm32-wasi --file " d "/w220.aln --out-obj " d "/w220_base.wasm && "
+           "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/sent.alnpgo --file " d "/w220.aln --out-obj " d "/w220_sent.wasm && "
+           "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/hostile_rt.alnpgo --file " d "/w220.aln --out-obj " d "/w220_hrt.wasm && "
+           "hb=$(sha256sum " d "/w220_base.wasm | cut -d' ' -f1) && "
+           "[ \"$hb\" = \"$(sha256sum " d "/w220_sent.wasm | cut -d' ' -f1)\" ] && "
+           "[ \"$hb\" = \"$(sha256sum " d "/w220_hrt.wasm | cut -d' ' -f1)\" ]") 0)))
+
+;; T2 (Part 1): Valid Section 3.2 and 3.3 grammar acceptance checks (CRLF, comments, commas, redirected stderr, ns, surrogates).
+(def- pt-run-t2-valid ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((src (cat d "/t1_app.aln"))
+         (w4096 (cat "1" (pt-rep-str ",1" 4095 nil)))
+         (m4096 (cat "01234567" (pt-rep-str ",01234567" 4095 nil)))
+         (_v1 (write-file (cat d "/v_sat.json") "{\"profile\":[{\"fn\":\"f\",\"cycles\":18446744073709551615,\"calls\":1}]}"))
+         (_v2 (write-file (cat d "/v_crlf.alnpgo")
+                "  # leading comment\r\n\r\nalnpgo   1   anchor=x64-m4b   unit=cycles\r\n  # mid comment\r\n  f   a,b   10\r\n"))
+         (_v3 (write-file (cat d "/v_nounit.alnpgo") "alnpgo 1\nf f 12\n"))
+         (_v4 (write-file (cat d "/v_stderr.json")
+                (cat "GC_COLLECTIONS=0\nlog: startup ok\n"
+                     "{\"profile\":[{\"fn\":\"f\",\"cycles\":0,\"calls\":100},"
+                     "{\"fn\":\"g\",\"ns\":500,\"calls\":1},"
+                     "{\"fn\":\"\\uD83D\\uDE00\",\"cycles\":0,\"calls\":5}]}\n")))
+         (_v5 (write-file (cat d "/v_cyc0.json") "{\"profile\":[{\"fn\":\"f\",\"cycles\":0,\"calls\":100}]}"))
+         (_v5b (write-file (cat d "/v_cyc0_app.json")
+                 "{\"profile\":[{\"fn\":\"loop_fn\",\"cycles\":0,\"calls\":100},{\"fn\":\"h1\",\"cycles\":0,\"calls\":100},{\"fn\":\"h2\",\"cycles\":0,\"calls\":100},{\"fn\":\"c1\",\"cycles\":0,\"calls\":0}]}"))
+         (_v5c (write-file (cat d "/v_cyc0_inv.json")
+                 "{\"profile\":[{\"fn\":\"loop_fn\",\"cycles\":0,\"calls\":0},{\"fn\":\"h1\",\"cycles\":0,\"calls\":0},{\"fn\":\"h2\",\"cycles\":0,\"calls\":0},{\"fn\":\"c1\",\"cycles\":0,\"calls\":100}]}"))
+         (_v6 (write-file (cat d "/v_nb4096.alnpgo") (cat "alnpgo 1 anchor=x64-m4b\nb f 01234567 4096 " w4096 " " m4096 "\n")))
+         (_v7 (write-file (cat d "/v_crlf_ff.alnpgo") "alnpgo 1 unit=cycles\r\nf a%FFb 10\r\n"))
+         (_v8 (write-file (cat d "/v_s1.folded") "main;hot 500\n"))
+         (_v9 (write-file (cat d "/v_calls.json") "{\"profile\":[{\"fn\":\"f\",\"calls\":100}]}"))
+         (s0 (pt-run-eq st "T2.valid-empty-json"
+               (cat "./build/alien -O2 --pgo-profile " d "/empty.json --file " src " --bin " d "/v_emp && [ \"$(" d "/v_emp)\" = \"42\" ]") 0))
+         (s1 (pt-run-eq s0 "T2.valid-u64-max-sat60"
+               (cat "./build/alien -O2 --pgo-profile " d "/v_sat.json --file " src " --bin " d "/v_sat && [ \"$(" d "/v_sat)\" = \"42\" ]") 0))
+         (s2 (pt-run-eq s1 "T2.valid-crlf-comments-blank-multisp-anchor-before-unit-comma"
+               (cat "./build/alien -O2 --pgo-profile " d "/v_crlf.alnpgo --file " src " --bin " d "/v_crlf && [ \"$(" d "/v_crlf)\" = \"42\" ]") 0))
+         (s3 (pt-run-eq s2 "T2.valid-omitted-unit"
+               (cat "./build/alien -O2 --pgo-profile " d "/v_nounit.alnpgo --file " src " --bin " d "/v_nu && [ \"$(" d "/v_nu)\" = \"42\" ]") 0))
+         (s4 (pt-run-eq s3 "T2.valid-redirected-stderr-ns-surrogate"
+               (cat "./build/alien -O2 --pgo-profile " d "/v_stderr.json --file " src " --bin " d "/v_se && [ \"$(" d "/v_se)\" = \"42\" ]") 0))
+         (s5 (pt-run-eq s4 "T2.valid-cycles0-calls100-fallback"
+               (cat "ld=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" d "/v_cyc0.json\")') && "
+                    "printf '%s\\n' \"$ld\" | grep -q '^#(t #<map:1> #<map:0> #<map:0> #<map:0> 7 0 0 0 ' && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/v_cyc0.json --out " d "/v_cyc0.alnpgo && "
+                    "grep -q '^alnpgo 1 unit=calls$' " d "/v_cyc0.alnpgo && grep -q '^f f 7$' " d "/v_cyc0.alnpgo && "
+                    "./build/alien -O2 --pgo-profile " d "/v_cyc0_app.json --file " d "/t2_app.aln --bin " d "/v_c0_app && "
+                    "./build/alien -O2 --pgo-profile " d "/v_cyc0_inv.json --file " d "/t2_app.aln --bin " d "/v_c0_inv && "
+                    "! cmp -s " d "/v_c0_app " d "/b_x64 && ! cmp -s " d "/v_c0_app " d "/v_c0_inv && "
+                    "[ \"$(" d "/v_c0_app)\" = \"$(" d "/b_x64)\" ] && [ \"$(" d "/v_c0_inv)\" = \"$(" d "/b_x64)\" ]") 0))
+         (s6 (pt-run-eq s5 "T2.valid-empty-json-unit-neutral-merge"
+               (cat "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/empty.json --in " d "/v_s1.folded --merge --out " d "/v_emp_s.alnpgo && "
+                    "grep -q '^alnpgo 1 unit=samples$' " d "/v_emp_s.alnpgo && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/empty.json --in " d "/v_calls.json --merge --out " d "/v_emp_c.alnpgo && "
+                    "grep -q '^alnpgo 1 unit=calls$' " d "/v_emp_c.alnpgo && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/empty.json --out " d "/v_emp_o.alnpgo && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/v_emp_o.alnpgo >/dev/null") 0))
+         (s7 (pt-run-eq s6 "T2.valid-crlf-pctff-parity"
+               (cat "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/v_crlf_ff.alnpgo >/dev/null && "
+                    "./build/alien -O2 --pgo-profile " d "/v_crlf_ff.alnpgo --file " src " --bin " d "/v_ff && [ \"$(" d "/v_ff)\" = \"42\" ]") 0)))
+    (pt-run-eq s7 "T2.valid-nb4096-accepted"
+      (cat "./build/alien -O2 --pgo-profile " d "/v_nb4096.alnpgo --file " src " --bin " d "/v_nb && [ \"$(" d "/v_nb)\" = \"42\" ]") 0)))
+
+;; Run a list of `(name . profile-path)` hostile profile fixtures against `build/alien`, requiring exit 1, diagnostic, and untouched sentinel.
+(def- pt-run-hostile-list ((d str) (src str) (sent str) (cases (list (pair str str))) (st any)) -> any (!io !fs-ro !exec !try)
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (cmd (cat "timeout 5 ./build/alien -O2 --pgo-profile " (cdr c) " --file " src " --bin " sent)))
+      (pt-run-hostile-list d src sent (cdr cases) (pt-run-fail-sent st (car c) cmd sent)))))
+
+;; T2 (Part 2A): Filesystem, framing, header, and percent-encoding hostile inputs (first 25 of >= 50 fail-closed checks).
+(def- pt-run-t2-hostile-a ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((src (cat d "/t1_app.aln"))
+         (sent (cat d "/t2_sentinel"))
+         (_ws (write-file sent "UNTOUCHED"))
+         (_fs (pt-sh (cat "mkdir -p " d "/h_dir && ln -sf " d "/empty.json " d "/h_sym && mkfifo " d "/h_fifo")))
+         (_w01 (write-file (cat d "/h_empty") ""))
+         (_w02 (write-file (cat d "/h_4mib") (cat "alnpgo 1\n" (pt-rep-str (pt-rep-str "a" 1024 nil) 4096 nil))))
+         (_w03 (write-file (cat d "/h_nul") (cat "alnpgo 1\nf a" (bytes-byte 0) " 5\n")))
+         (_w04 (write-file (cat d "/h_straycr") "alnpgo 1\r f a 5\n"))
+         (_w05 (write-file (cat d "/h_tab") "alnpgo 1\tf a 5\n"))
+         (_w06 (write-file (cat d "/h_nonascii") (cat "alnpgo 1\nf " (bytes-byte 255) " 5\n")))
+         (_w07 (write-file (cat d "/h_v2json") "alnpgo 2\n{\"profile\":[]}\n"))
+         (_w08 (write-file (cat d "/h_anone") "alnpgo 1 anchor=none\nf a 5\n"))
+         (_w09 (write-file (cat d "/h_agen") "alnpgo 1 anchor=generic\nf a 5\n"))
+         (_w10 (write-file (cat d "/h_dupu") "alnpgo 1 unit=cycles unit=samples\nf a 5\n"))
+         (_w11 (write-file (cat d "/h_dupa") "alnpgo 1 anchor=x64-m4b anchor=a64\nf a 5\n"))
+         (_w12 (write-file (cat d "/h_bnoa") "alnpgo 1 unit=buckets\nb f 01234567 1 - 01234567\n"))
+         (_w13 (write-file (cat d "/h_enoa") "alnpgo 1 unit=buckets\ne f 01234567 89abcdef 5\n"))
+         (_w14 (write-file (cat d "/h_bswap") "alnpgo 1 anchor=x64-m4b\nb f 01234567 1 01234567 -\n"))
+         (_w15 (write-file (cat d "/h_pct41") "alnpgo 1\nf %41 5\n"))
+         (_w16 (write-file (cat d "/h_pct2c") "alnpgo 1\nf a%2Cb 5\n"))
+         (_w17 (write-file (cat d "/h_pct2f") "alnpgo 1\nf a%2fb 5\n"))
+         (_w18 (write-file (cat d "/h_pct00") "alnpgo 1\nf a%00b 5\n"))
+         (_w19 (write-file (cat d "/h_769") (cat "alnpgo 1\nf " (pt-rep-str "%20" 257 nil) " 5\n")))
+         (_w20 (write-file (cat d "/h_257") (cat "alnpgo 1\nf " (pt-rep-str "a" 257 nil) " 5\n"))))
+    (pt-run-hostile-list d src sent
+      (list (cons "T2.h01-missing" (cat d "/h_missing"))
+            (cons "T2.h02-empty" (cat d "/h_empty"))
+            (cons "T2.h03-dir" (cat d "/h_dir"))
+            (cons "T2.h04-symlink" (cat d "/h_sym"))
+            (cons "T2.h05-fifo-nohang" (cat d "/h_fifo"))
+            (cons "T2.h06-devnull" "/dev/null")
+            (cons "T2.h07-over-4mib" (cat d "/h_4mib"))
+            (cons "T2.h08-nul-byte" (cat d "/h_nul"))
+            (cons "T2.h09-stray-cr" (cat d "/h_straycr"))
+            (cons "T2.h10-tab" (cat d "/h_tab"))
+            (cons "T2.h11-non-ascii" (cat d "/h_nonascii"))
+            (cons "T2.h12-alnpgo2-then-json" (cat d "/h_v2json"))
+            (cons "T2.h13-anchor-none" (cat d "/h_anone"))
+            (cons "T2.h14-anchor-generic" (cat d "/h_agen"))
+            (cons "T2.h15-dup-unit" (cat d "/h_dupu"))
+            (cons "T2.h16-dup-anchor" (cat d "/h_dupa"))
+            (cons "T2.h17-b-without-anchor" (cat d "/h_bnoa"))
+            (cons "T2.h18-e-without-anchor" (cat d "/h_enoa"))
+            (cons "T2.h19-swapped-b-marks-weights" (cat d "/h_bswap"))
+            (cons "T2.h20-nonminimal-pct41" (cat d "/h_pct41"))
+            (cons "T2.h21-nonminimal-pct2c" (cat d "/h_pct2c"))
+            (cons "T2.h22-lowercase-pct2f" (cat d "/h_pct2f"))
+            (cons "T2.h23-pct00" (cat d "/h_pct00"))
+            (cons "T2.h24-over-768-enc" (cat d "/h_769"))
+            (cons "T2.h25-over-256-dec" (cat d "/h_257"))) st)))
+
+;; T2 (Part 2B): Bounds, duplicates, JSON overflow/UTF-8/surrogates, and CLI/direct hostile inputs (cases 26..51).
+(def- pt-run-t2-hostile-b ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((src (cat d "/t1_app.aln"))
+         (sent (cat d "/t2_sentinel"))
+         (w4097 (cat "1" (pt-rep-str ",1" 4096 nil)))
+         (m4097 (cat "01234567" (pt-rep-str ",01234567" 4096 nil)))
+         (_w26 (write-file (cat d "/h_bkt61") "alnpgo 1\nf a 61\n"))
+         (_w27 (write-file (cat d "/h_lead0") "alnpgo 1\nf a 05\n"))
+         (_w28 (write-file (cat d "/h_nb0") "alnpgo 1 anchor=x64-m4b\nb f 01234567 0 - 01234567\n"))
+         (_w29 (write-file (cat d "/h_nb4097") (cat "alnpgo 1 anchor=x64-m4b\nb f 01234567 4097 " w4097 " " m4097 "\n")))
+         (_w30 (write-file (cat d "/h_dupf") "alnpgo 1\nf a 5\nf a 6\n"))
+         (_w31 (write-file (cat d "/h_dupb") "alnpgo 1 anchor=x64-m4b\nb f 01234567 1 - 01234567\nb f 01234567 1 - 01234567\n"))
+         (_w32 (write-file (cat d "/h_dupc") "alnpgo 1\nc a b 5\nc a b 6\n"))
+         (_w33 (write-file (cat d "/h_dupe") "alnpgo 1 anchor=x64-m4b\ne f 01234567 89abcdef 5\ne f 01234567 89abcdef 6\n"))
+         (_w34 (write-file (cat d "/h_jdupk") "{\"profile\":[{\"fn\":\"f\",\"cycles\":1,\"cycles\":2}]}"))
+         (_w35 (write-file (cat d "/h_jdupf") "{\"profile\":[{\"fn\":\"f\",\"cycles\":1},{\"fn\":\"f\",\"cycles\":2}]}"))
+         (_w36 (write-file (cat d "/h_32769f") (cat "alnpgo 1\n" (pt-make-many-f 0 32769 "k" nil))))
+         (_w37 (write-file (cat d "/h_65537l") (cat "alnpgo 1\n" (pt-rep-str (pt-rep-str "#\n" 256 nil) 256 nil))))
+         (_w38 (write-file (cat d "/h_u64a") "{\"profile\":[{\"fn\":\"f\",\"cycles\":18446744073709551616}]}"))
+         (_w39 (write-file (cat d "/h_u64b") "{\"profile\":[{\"fn\":\"f\",\"cycles\":99999999999999999999}]}"))
+         (_w40 (write-file (cat d "/h_jflt") "{\"profile\":[{\"fn\":\"f\",\"cycles\":1.5}]}"))
+         (_w41 (write-file (cat d "/h_jtrl") "{\"profile\":[]} garbage"))
+         (_w42 (write-file (cat d "/h_jkey") "{\"profile\":[{\"fn\":\"f\",\"cycles\":1,\"evil\":2}]}"))
+         (_w43 (write-file (cat d "/h_jutf8") (cat "{\"profile\":[{\"fn\":\"" (bytes-byte 255) "\",\"cycles\":1}]}")))
+         (_w44 (write-file (cat d "/h_jsurr") "{\"profile\":[{\"fn\":\"\\uD800\",\"cycles\":1}]}"))
+         (_w45 (write-file (cat d "/h_ju0") "{\"profile\":[{\"fn\":\"\\u0000\",\"cycles\":1}]}"))
+         (_w46 (write-file (cat d "/h_j2doc") "{\"profile\":[]}\n{\"profile\":[]}\n"))
+         (_w47 (write-file (cat d "/h_nonflat") "alnpgo 1 anchor=x64-m4b\nf f 10\n"))
+         (_w48 (write-file (cat d "/h_raw80") (cat "alnpgo 1\nf " (bytes-byte 128) " 5\n")))
+         (_w49 (write-file (cat d "/h_creof") "alnpgo 1\nf a 5\r"))
+         (_w50 (write-file (cat d "/h_crlf_only") "\r\n\r\n"))
+         (s0 (pt-run-hostile-list d src sent
+               (list (cons "T2.h26-bkt-61" (cat d "/h_bkt61"))
+                     (cons "T2.h27-lead-zero" (cat d "/h_lead0"))
+                     (cons "T2.h28-nb-0" (cat d "/h_nb0"))
+                     (cons "T2.h29-nb-4097" (cat d "/h_nb4097"))
+                     (cons "T2.h30-dup-f" (cat d "/h_dupf"))
+                     (cons "T2.h31-dup-b" (cat d "/h_dupb"))
+                     (cons "T2.h32-dup-c" (cat d "/h_dupc"))
+                     (cons "T2.h33-dup-e" (cat d "/h_dupe"))
+                     (cons "T2.h34-dup-json-key" (cat d "/h_jdupk"))
+                     (cons "T2.h35-dup-json-fn" (cat d "/h_jdupf"))
+                     (cons "T2.h36-over-32768-f" (cat d "/h_32769f"))
+                     (cons "T2.h37-over-65536-lines" (cat d "/h_65537l"))
+                     (cons "T2.h38-json-u64-ovf-1" (cat d "/h_u64a"))
+                     (cons "T2.h39-json-u64-ovf-2" (cat d "/h_u64b"))
+                     (cons "T2.h40-json-float" (cat d "/h_jflt"))
+                     (cons "T2.h41-json-trailing" (cat d "/h_jtrl"))
+                     (cons "T2.h42-json-unknown-key" (cat d "/h_jkey"))
+                     (cons "T2.h43-json-invalid-utf8" (cat d "/h_jutf8"))
+                     (cons "T2.h44-json-lone-surrogate" (cat d "/h_jsurr"))
+                     (cons "T2.h45-json-u0000" (cat d "/h_ju0"))
+                     (cons "T2.h46-multi-json-doc" (cat d "/h_j2doc"))
+                     (cons "T2.h52-raw-0x80-nonascii" (cat d "/h_raw80"))
+                     (cons "T2.h53-cr-without-lf-eof" (cat d "/h_creof"))
+                     (cons "T2.h54-crlf-only-blank" (cat d "/h_crlf_only"))) st))
+         (s0b (pt-run-eq s0 "T2.h47-direct-os-size-valid-without-pgo"
+                (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-full-prof --aln-file-arg " src
+                     " --args '(\"all\" t nil t size nil nil)' --out-elf " d "/h47_x64_ok >/dev/null && chmod +x " d "/h47_x64_ok && "
+                     "[ \"$(" d "/h47_x64_ok)\" = \"42\" ] && "
+                     "./build/alien-compiler --call xa-compile-air-a64-to-elf-full-prof --aln-file-arg " src
+                     " --args '(\"all\" t nil t size nil nil)' --out-elf " d "/h47_a64_ok >/dev/null") 0))
+         (s1 (pt-run-fail-sent s0b "T2.h47-direct-os-size"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-full-prof --aln-file-arg " src
+                    " --args '(\"all\" t nil t size nil nil)' --out-elf " sent " -- --pgo-profile=" d "/real.alnpgo") sent))
+         (s1b (pt-run-fail-sent s1 "T2.h47b-direct-a64-os-size"
+                (cat "./build/alien-compiler --call xa-compile-air-a64-to-elf-full-prof --aln-file-arg " src
+                     " --args '(\"all\" t nil t size nil nil)' --out-elf " sent " -- --pgo-profile=" d "/real.alnpgo") sent))
+         (s2 (pt-run-fail-sent s1b "T2.h48-optlike-pgo-verify-ir"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " src
+                    " --out-elf " sent " -- --pgo-profile --verify-ir") sent))
+         (s3 (pt-run-fail-sent s2 "T2.h49-double-verify-ir"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " src
+                    " --out-elf " sent " -- --verify-ir --verify-ir --pgo-profile=" d "/real.alnpgo") sent))
+         (s4 (pt-run-fail-sent s3 "T2.h50-ctrl-byte-in-path"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " src
+                    " --out-elf " sent " -- --pgo-profile=\"$(printf 'a\\tb')\"") sent)))
+    (pt-run-fail-sent s4 "T2.h51-nonflat-emit-marks-replay"
+      (cat "./build/alien --pgo-emit-marks " sent " --pgo-anchor x64-m4b --pgo-profile " d "/h_nonflat --file " src) sent)))
+
+;; Advance deterministic 31-bit LCG PRNG state for seeded mutation fuzzing.
+(def- pt-lcg ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Produce one deterministic mutated payload from a valid ALNPGO1/JSON seed and PRNG state.
+(def- pt-mutate-payload ((seeds any) (seed i64)) -> (pair i64 str)
+  (let* ((r1 (pt-lcg seed))
+         (r2 (pt-lcg r1))
+         (r3 (pt-lcg r2))
+         (base (at seeds (fxmod r1 (vec-len seeds))))
+         (n (len base))
+         (pos (if (fx> n 0) (fxmod r2 n) 0))
+         (op (fxmod r3 14))
+         (mut
+           (cond
+             ((fx= op 0) (cat (sub base 0 pos) (bytes-byte (fxand (fxshr r1 8) 255)) (sub base pos n)))
+             ((fx= op 1) (sub base 0 pos))
+             ((fx= op 2) (cat (sub base 0 pos) (bytes-byte 0) (sub base pos n)))
+             ((fx= op 3) (cat (sub base 0 pos) "\r" (sub base pos n)))
+             ((fx= op 4) (cat (sub base 0 pos) "\t" (sub base pos n)))
+             ((fx= op 5) (cat (sub base 0 pos) (bytes-byte 255) (sub base pos n)))
+             ((fx= op 6) (cat "alnpgo 2\n" base))
+             ((fx= op 7) (cat base " trailing_junk"))
+             ((fx= op 8) (if (fx< (fx+ pos 1) n) (cat (sub base 0 pos) (sub base (fx+ pos 1) n)) ""))
+             ((fx= op 9) (cat base base))
+             ((fx= op 10) (cat (sub base 0 pos) "18446744073709551616" (sub base pos n)))
+             ((fx= op 11) (cat (sub base 0 pos) "%00" (sub base pos n)))
+             ((fx= op 12) (cat (sub base 0 pos) "\\uD800" (sub base pos n)))
+             (t (cat (sub base 0 pos) (bytes-byte (fx+ 33 (fxmod (fxshr r2 7) 90)))
+                     (if (fx< (fx+ pos 1) n) (sub base (fx+ pos 1) n) ""))))))
+    (cons r3 mut)))
+
+;; Execute `n` seeded mutation fuzz cases directly against `build/alien-compiler --call xa-pgo-load-direct` asserting zero crashes.
+(def- pt-fuzz-loop ((d str) (seeds any) (i i64) (n i64) (seed i64) (crashes i64) (bad-diag i64)) -> (pair i64 i64) (!fs !exec !try)
+  (if (fx>= i n)
+    (cons crashes bad-diag)
+    (let* ((mp (pt-mutate-payload seeds seed))
+           (fp (cat d "/fuzz_case.in"))
+           (_w (write-file fp (cdr mp)))
+           (r (sys-exec (list "./build/alien-compiler" "--call" "xa-pgo-load-direct" "--args" (cat "(\"" fp "\")")) ""))
+           (rc (nth 0 r))
+           (err (nth 2 r))
+           (cr (if (or (fx= rc 0) (fx= rc 1)) crashes (fx+ crashes 1)))
+           (bd (if (and (fx= rc 1) (not (pt-diag-ok-p err))) (fx+ bad-diag 1) bad-diag)))
+      (pt-fuzz-loop d seeds (fx+ i 1) n (car mp) cr bd))))
+
+;; T2 (Part 3): Deterministic seeded mutation fuzzer (>= 220 compiler loader cases + 40 converter --validate cases, 0 crashes).
+(def- pt-run-t2-fuzz ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((seeds (vec "alnpgo 1 unit=cycles\nf f 10\nc f g 8\n"
+                     "alnpgo 1 anchor=x64-m4b\nb f 01234567 2 5,- 01234567,89abcdef\ne f 01234567 89abcdef 4\n"
+                     "  # cmt\r\nalnpgo 1 anchor=wasm32 unit=buckets\r\nf a,b 20\r\n"
+                     "alnpgo 1\nf __pgo_route_only_sentinel__ 1\n"
+                     "{\"profile\":[{\"fn\":\"f\",\"cycles\":12345,\"calls\":10}]}\n"
+                     "GC_COLLECTIONS=0\n{\"profile\":[{\"fn\":\"f\",\"ns\":999,\"calls\":1}]}\n"
+                     "{\"profile\":[{\"fn\":\"f\",\"cycles\":0,\"calls\":100}]}\n"
+                     "{\"profile\":[{\"fn\":\"\\uD83D\\uDE00\",\"cycles\":7}]}\n"))
+         (res (pt-fuzz-loop d seeds 0 220 20261219 0 0))
+         (s0 (pt-chk st "T2.fuzz-220-compiler-loader-zero-crash"
+               (and (fx= (car res) 0) (fx= (cdr res) 0))
+               (cat "crashes=" (str (car res)) " bad-diag=" (str (cdr res)))))
+         (_f1 (write-file (cat d "/fz_v.alnpgo") "alnpgo 1\nf a 10\n"))
+         (s1 (pt-run-eq s0 "T2.fuzz-40-converter-validate-zero-crash"
+               (cat "c=0; for k in $(seq 1 40); do "
+                    "case $((k % 4)) in "
+                    "0) printf 'alnpgo 1\\nf k_%d %d\\n' \"$k\" \"$((k % 70))\" > " d "/fzc.in ;; "
+                    "1) printf 'alnpgo 1 anchor=x64-m4b\\nb f 01234567 %d - 01234567\\n' \"$((k % 3))\" > " d "/fzc.in ;; "
+                    "2) printf 'alnpgo %d\\nf a 1\\n' \"$((k % 3))\" > " d "/fzc.in ;; "
+                    "3) printf 'alnpgo 1\\nf a%%%02x 5\\n' \"$k\" > " d "/fzc.in ;; esac; "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/fzc.in >/dev/null 2>&1; "
+                    "rc=$?; [ \"$rc\" -eq 0 ] || [ \"$rc\" -eq 1 ] || c=$((c+1)); done; [ \"$c\" -eq 0 ]") 0)))
+    s1))
+
+;; T3: Proof-safety, Independent Verifier Layers 1/2A/2B/3, Runtime Exclusion + Pre-User Continuations, Mixed-Version Probe.
+(def- pt-run-t3 ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((src (cat d "/t2_app.aln"))
+         (nd (sh/which "node"))
+         (wjs (pt-write-wasi-js d))
+         (rtex (cat d "/rtex.aln"))
+         (_wr (write-file rtex
+                (cat "(def hot_u ((x i64)) -> i64 (fx+ (fx* x 5) 3))\n"
+                     "(def cold_u ((x i64)) -> i64 (fx- (fx* x 7) 2))\n"
+                     "(def drv ((n i64) (a i64)) -> i64\n"
+                     "  (if (fx<= n 0) a\n"
+                     "    (if (fx> n 0) (drv (fx- n 1) (fx+ a (hot_u n))) (cold_u a))))\n"
+                     "(print (str (drv 100 0)))\n")))
+         (_pr1 (write-file (cat d "/rt_uonly.alnpgo") "alnpgo 1\nf drv 50\nf hot_u 48\nf cold_u 0\nc drv hot_u 48\nc drv cold_u 0\n"))
+         (_pr2 (write-file (cat d "/rt_plusu.alnpgo") "alnpgo 1\nf rt_alloc 50\nf rt_gc_run 50\nf drv 50\nf hot_u 48\nf cold_u 0\nc drv hot_u 48\nc drv cold_u 0\n"))
+         (_pr3 (write-file (cat d "/rt_inv.alnpgo") "alnpgo 1\nf drv 0\nf hot_u 0\nf cold_u 50\nc drv cold_u 50\n"))
+         (s0 (pt-run-eq st "T3.layer1-verify-ir-det-and-equiv"
+               (cat "./build/alien -O2 --verify-ir --pgo-profile " d "/real.alnpgo --file " src " --bin " d "/r_x64_1 && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/real.alnpgo --file " src " --bin " d "/r_x64_2 && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/inv.alnpgo --file " src " --bin " d "/i_x64 && "
+                    "cmp -s " d "/r_x64_1 " d "/r_x64_2 && "
+                    "o0=$(" d "/b_x64) && o1=$(" d "/r_x64_1) && o2=$(" d "/i_x64) && [ \"$o0\" = \"$o1\" ] && [ \"$o0\" = \"$o2\" ]") 0))
+         (s1 (pt-run-eq s0 "T3.layer2a-x64-image-verify-pass"
+               (cat "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " src
+                    " --args '(\"" d "/img.elf\" \"" d "/img.dump\" t)' -- --pgo-profile=" d "/real.alnpgo >/dev/null && "
+                    "./build/alien-ir-verify --image " d "/img.elf --air-file " d "/img.dump >/dev/null && "
+                    "chmod +x " d "/img.elf && [ \"$(" d "/img.elf)\" = \"$(" d "/b_x64)\" ] && "
+                    "! cmp -s " d "/img.elf " d "/b_x64") 0))
+         (s2 (pt-run-fail s1 "T3.layer2a-swap-elf-rejected"
+               (cat "./build/alien-ir-verify --image " d "/b_x64 --air-file " d "/img.dump")))
+         (_td (pt-sh (cat "sed 's/loop_fn/loop_xx/g' " d "/img.dump > " d "/tamper.dump")))
+         (s3 (pt-run-fail s2 "T3.layer2a-tampered-dump-rejected"
+               (cat "./build/alien-ir-verify --image " d "/img.elf --air-file " d "/tamper.dump")))
+         (s4 (pt-run-eq s3 "T3.layer2b-a64-mir-strict-binding"
+               (cat "./build/alien-compiler --call xa-dump-air-a64-mir-o2-to --aln-file-arg " src
+                    " --args '(\"" d "/a64.mir\")' -- --pgo-profile=" d "/real.alnpgo >/dev/null && "
+                    "./build/alien-ir-verify --arch aarch64 --strict-binding --air-file " d "/a64.mir >/dev/null") 0))
+         (s5 (if (null nd)
+               (pt-skip s4 "T3.layer3-wasm32-small-verify-validate-node" "node not found")
+               (pt-run-eq s4 "T3.layer3-wasm32-small-verify-validate-node"
+                 (cat "./build/alien -O2 --target wasm32-wasi --verify-ir --pgo-profile " d "/real.alnpgo --file " src " --out-obj " d "/r_w.wasm && "
+                      "./build/alien -O2 --target wasm32-wasi --wasm-no-simd --verify-ir --pgo-profile " d "/real.alnpgo --file " src " --out-obj " d "/r_w_ns.wasm && "
+                      "w1=$(" nd " --no-warnings " wjs " " d "/r_w.wasm) && w2=$(" nd " --no-warnings " wjs " " d "/r_w_ns.wasm) && "
+                      "[ \"$w1\" = \"$(" d "/b_x64)\" ] && [ \"$w2\" = \"$(" d "/b_x64)\" ]") 0)))
+         (s6 (pt-run-eq s5 "T3.runtime-exclusion-and-user-hit-preuser-continuations"
+               (cat "./build/alien -O2 --file " rtex " --bin " d "/rt_m4b_st && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_uonly.alnpgo --file " rtex " --bin " d "/rt_m4b_u && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_plusu.alnpgo --file " rtex " --bin " d "/rt_m4b_ru && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_inv.alnpgo --file " rtex " --bin " d "/rt_m4b_i && "
+                    "cmp -s " d "/rt_m4b_u " d "/rt_m4b_ru && ! cmp -s " d "/rt_m4b_u " d "/rt_m4b_st && ! cmp -s " d "/rt_m4b_u " d "/rt_m4b_i && "
+                    "./build/alien -O2 --verify-ir --file " rtex " --bin " d "/rt_v_st && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/rt_uonly.alnpgo --file " rtex " --bin " d "/rt_v_u && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/rt_plusu.alnpgo --file " rtex " --bin " d "/rt_v_ru && "
+                    "cmp -s " d "/rt_v_u " d "/rt_v_ru && ! cmp -s " d "/rt_v_u " d "/rt_v_st && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " rtex " --args '(\"" d "/rt_l2a_st.elf\" \"" d "/rt_l2a_st.d\" t)' >/dev/null && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " rtex " --args '(\"" d "/rt_l2a_u.elf\" \"" d "/rt_l2a_u.d\" t)' -- --pgo-profile=" d "/rt_uonly.alnpgo >/dev/null && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " rtex " --args '(\"" d "/rt_l2a_ru.elf\" \"" d "/rt_l2a_ru.d\" t)' -- --pgo-profile=" d "/rt_plusu.alnpgo >/dev/null && "
+                    "cmp -s " d "/rt_l2a_u.elf " d "/rt_l2a_ru.elf && ! cmp -s " d "/rt_l2a_u.elf " d "/rt_l2a_st.elf && "
+                    "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " rtex " --out-elf " d "/rt_acr_st >/dev/null && "
+                    "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " rtex " --out-elf " d "/rt_acr_u -- --pgo-profile=" d "/rt_uonly.alnpgo >/dev/null && "
+                    "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " rtex " --out-elf " d "/rt_acr_ru -- --pgo-profile=" d "/rt_plusu.alnpgo >/dev/null && "
+                    "chmod +x " d "/rt_acr_st " d "/rt_acr_u " d "/rt_acr_ru && "
+                    "cmp -s " d "/rt_acr_u " d "/rt_acr_ru && ! cmp -s " d "/rt_acr_u " d "/rt_acr_st && "
+                    "[ \"$(" d "/rt_m4b_u)\" = \"$(" d "/rt_acr_u)\" ]") 0))
+         (s7 (pt-run-eq s6 "T3.slot13-options-and-clean-air-l"
+               (cat "./build/alien -O2 -g --caps io --strict-types --fp-contract=fast --otel --pgo-profile " d "/real.alnpgo --file " src " --bin " d "/opt_x64 && "
+                    "[ \"$(" d "/opt_x64)\" = \"$(" d "/b_x64)\" ] && "
+                    "./build/alien --emit-air-l -O2 --pgo-profile " d "/real.alnpgo --file " src " --out " d "/airl.txt && "
+                    "! grep -q '\"pgo' " d "/airl.txt") 0))
+         (cwd (sys-getcwd))
+         (mvs (cat d "/mv_sent"))
+         (_wm (write-file mvs "UNTOUCHED"))
+         (fake-old (cat d "/fake_old_compiler.sh"))
+         (_wold (write-file fake-old
+                  (cat "#!/bin/sh\n"
+                       "if [ \"$1\" = \"--call\" ]; then\n"
+                       "  case \"$2\" in\n"
+                       "    xa-pgo-cli-probe|xa-pgo-compile-elf-dispatch|xa-pgo-compile-obj-cli|xa-pgo-emit-air-l-text)\n"
+                       "      printf 'LispError: Unknown exported function\\n' >&2; exit 1 ;;\n"
+                       "  esac\n"
+                       "fi\n"
+                       "exec " cwd "/build/alien-compiler \"$@\"\n")))
+         (fake-rb (cat d "/fake_rb_compiler.sh"))
+         (_wrb (write-file fake-rb
+                 (cat "#!/bin/sh\n"
+                      "if [ \"$1\" = \"--call\" ] && [ \"$2\" = \"xa-pgo-cli-probe\" ]; then printf 'alnpgo1'; exit 0; fi\n"
+                      "if [ \"$1\" = \"--call\" ]; then\n"
+                      "  case \"$2\" in\n"
+                      "    xa-pgo-compile-elf-dispatch|xa-pgo-compile-obj-cli|xa-pgo-emit-air-l-text)\n"
+                      "      printf 'LispError: Unknown exported function\\n' >&2; exit 1 ;;\n"
+                      "  esac\n"
+                      "fi\n"
+                      "exec " cwd "/build/alien-compiler \"$@\"\n")))
+         (_ch (pt-sh (cat "chmod +x " fake-old " " fake-rb)))
+         (s8 (pt-run-eq s7 "T3.mixed-version-old-compiler-stock-works"
+               (cat "./build/alien -O2 --compiler " fake-old " --file " src " --bin " d "/mv_stock_ok && "
+                    "[ \"$(" d "/mv_stock_ok)\" = \"$(" d "/b_x64)\" ]") 0))
+         (s9 (pt-run-fail-sent s8 "T3.mixed-version-compiler-probe-rejected"
+               (cat "./build/alien -O2 --compiler " fake-old " --pgo-profile " d "/real.alnpgo --file " src " --bin " mvs) mvs))
+         (s10 (pt-run-fail-sent s9 "T3.mixed-version-atomic-rollback-elf-rejected"
+                (cat "./build/alien -O2 --compiler " fake-rb " --pgo-profile " d "/real.alnpgo --file " src " --bin " mvs) mvs))
+         (s11 (pt-run-fail-sent s10 "T3.mixed-version-atomic-rollback-wasm-rejected"
+                (cat "./build/alien -O2 --target wasm32-wasi --compiler " fake-rb " --pgo-profile " d "/real.alnpgo --file " src " --out-obj " mvs) mvs)))
+    (pt-run-fail-sent s11 "T3.mixed-version-atomic-rollback-airl-rejected"
+      (cat "./build/alien --emit-air-l -O2 --compiler " fake-rb " --pgo-profile " d "/real.alnpgo --file " src " --out " mvs) mvs)))
+
+;; T3 (Part 2): `rt_` peak exclusion (0-byte ELF diff for ALNPGO1 + JSON) and direct `noguard` / `rt_` exclusion (`R2-03` / `L-B3`).
+(def- pt-run-t3-rt-noguard ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((rtex (cat d "/rtex.aln"))
+         (_p1 (write-file (cat d "/rt_pk_clean.alnpgo")
+                "alnpgo 1 unit=cycles anchor=x64-m4b\nf drv 20\nf hot_u 19\nf cold_u 0\nc drv hot_u 19\nc drv cold_u 0\n"))
+         (_p2 (write-file (cat d "/rt_pk_poll.alnpgo")
+                (cat "alnpgo 1 unit=cycles anchor=x64-m4b\nf rt_giant 60\nc rt_a rt_b 60\n"
+                     "b rt_giant 01234567 1 60 01234567\ne rt_giant 01234567 89abcdef 60\n"
+                     "f drv 20\nf hot_u 19\nf cold_u 0\nc drv hot_u 19\nc drv cold_u 0\n")))
+         (_j1 (write-file (cat d "/rt_pk_clean.json")
+                "{\"profile\":[{\"fn\":\"drv\",\"cycles\":1048576},{\"fn\":\"hot_u\",\"cycles\":524288},{\"fn\":\"cold_u\",\"cycles\":0}]}"))
+         (_j2 (write-file (cat d "/rt_pk_poll.json")
+                "{\"profile\":[{\"fn\":\"rt_giant\",\"cycles\":18446744073709551615},{\"fn\":\"drv\",\"cycles\":1048576},{\"fn\":\"hot_u\",\"cycles\":524288},{\"fn\":\"cold_u\",\"cycles\":0}]}"))
+         (s0 (pt-run-eq st "T3.rt-peak-exclusion-zero-byte-elf-diff"
+               (cat "lc=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" d "/rt_pk_clean.alnpgo\")') && "
+                    "lp=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" d "/rt_pk_poll.alnpgo\")') && "
+                    "printf '%s\\n' \"$lc\" | grep -q ' 20 19 0 0 ' && "
+                    "printf '%s\\n' \"$lp\" | grep -q ' 20 19 0 0 ' && "
+                    "ljc=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" d "/rt_pk_clean.json\")') && "
+                    "ljp=$(./build/alien-compiler --call xa-pgo-load-direct --args '(\"" d "/rt_pk_poll.json\")') && "
+                    "printf '%s\\n' \"$ljc\" | grep -q ' 21 0 0 0 ' && "
+                    "printf '%s\\n' \"$ljp\" | grep -q ' 21 0 0 0 ' && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_pk_clean.alnpgo --file " rtex " --bin " d "/rpk_c && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_pk_poll.alnpgo --file " rtex " --bin " d "/rpk_p && "
+                    "cmp -s " d "/rpk_c " d "/rpk_p && ! cmp -s " d "/rpk_c " d "/rt_m4b_st && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_pk_clean.json --file " rtex " --bin " d "/rpk_jc && "
+                    "./build/alien -O2 --pgo-profile " d "/rt_pk_poll.json --file " rtex " --bin " d "/rpk_jp && "
+                    "cmp -s " d "/rpk_jc " d "/rpk_jp && ! cmp -s " d "/rpk_jc " d "/rt_m4b_st") 0)))
+    (pt-run-eq s0 "T3.noguard-and-rt-direct-exclusion"
+      (cat "ng2=$(./build/alien-compiler --call xa-pgo-with-noguard --args "
+           "'(#(t () () () () 20 0 0 0 \"x64-m4b\" nil nil nil) ((ptw-l . (air-fn \"ng_ptw\" () () 0 0 #() () () () ((\"noguard\" t)))) (air-fn \"ng_plain\" () () 0 0 #() () () () (\"noguard\")) (air-fn \"usr_fn\" () () 0 0 #() () () () ())))') && "
+           "printf '%s\\n' \"$ng2\" | grep -q '#<map:2>)$' && "
+           "ng0=$(./build/alien-compiler --call xa-pgo-with-noguard --args "
+           "'(#(t () () () () 20 0 0 0 \"x64-m4b\" nil nil nil) ((air-fn \"usr_fn\" () () 0 0 #() () () () ())))') && "
+           "printf '%s\\n' \"$ng0\" | grep -q '#<map:0>)$' && "
+           "m_ng=$(./build/alien-compiler --call xa-pgo-match-fn-blocks --args "
+           "'(#(t () () () () 20 0 0 0 \"x64-m4b\" nil nil nil) (air-fn \"ng_plain\" () () 0 0 #(#(air-blk 0 \"entry\" () #() #(air-term \"ret\" () nil nil) ())) () () () ((\"noguard\" t))) \"x64-m4b\")') && "
+           "[ \"$m_ng\" = \"nil\" ] && "
+           "m_rt=$(./build/alien-compiler --call xa-pgo-match-fn-blocks --args "
+           "'(#(t () () () () 20 0 0 0 \"x64-m4b\" nil nil nil) (air-fn \"rt_worker\" () () 0 0 #(#(air-blk 0 \"entry\" () #() #(air-term \"ret\" () nil nil) ())) () () () ()) \"x64-m4b\")') && "
+           "[ \"$m_rt\" = \"nil\" ] && "
+           "! ./build/alien-compiler --call xa-pgo-match-fn-blocks --args "
+           "'(#(t () () () () 20 0 0 0 \"x64-m4b\" nil nil nil) (air-fn \"usr_fn\" () () 0 0 #(#(air-blk 0 \"entry\" () #() #(air-term \"ret\" () nil nil) ())) () () () ()) \"x64-m4b\")' >/dev/null 2>&1") 0)))
+
+;; T4 (Part 1): Ratio-based Pettis-Hansen O(V+E) scaling, 90x4096 parse scaling, ACR parallel, Wasm32 > 128, contracts-o2.
+(def- pt-run-t4 ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((nd (sh/which "node"))
+         (qa (sh/find-qemu-aarch64))
+         (wjs (cat d "/wasi_run.js"))
+         (_wv1 (write-file (cat d "/v100.aln") (pt-make-cycle-src 0 100 nil)))
+         (_wp1 (write-file (cat d "/v100.alnpgo") (pt-make-cycle-prof 0 100 nil)))
+         (_wv4 (write-file (cat d "/v400.aln") (pt-make-cycle-src 0 400 nil)))
+         (_wp4 (write-file (cat d "/v400.alnpgo") (pt-make-cycle-prof 0 400 nil)))
+         (w4096 (cat "1" (pt-rep-str ",1" 4095 nil)))
+         (m4096 (cat "01234567" (pt-rep-str ",01234567" 4095 nil)))
+         (_wb (write-file (cat d "/b90x4096.alnpgo") (pt-make-b90-prof 0 90 w4096 m4096 nil)))
+         (tm1 (pt-time-cmd-med3 (list "./build/alien" "-O2" "--pgo-profile" (cat d "/v100.alnpgo")
+                                      "--file" (cat d "/v100.aln") "--bin" (cat d "/v100_bin"))))
+         (tm4 (pt-time-cmd-med3 (list "./build/alien" "-O2" "--pgo-profile" (cat d "/v400.alnpgo")
+                                      "--file" (cat d "/v400.aln") "--bin" (cat d "/v400_bin"))))
+         (t100 (if (fx> (cdr tm1) 0) (cdr tm1) 1))
+         (t400 (cdr tm4))
+         (o100 (if (car tm1) (s/trim (nth 1 (pt-sh (cat d "/v100_bin")))) ""))
+         (o400 (if (car tm4) (s/trim (nth 1 (pt-sh (cat d "/v400_bin")))) ""))
+         (s0 (pt-chk st "T4.pettis-hansen-ratio-scaling-subquadratic"
+               (and (car tm1) (car tm4) (equal o100 "10") (equal o400 "10") (fx< t400 (fx* t100 9)))
+               (cat "t100=" (str t100) "ms t400=" (str t400) "ms o100=" o100 " o400=" o400)))
+         (tr2 (sh/exec-timed (list "./build/alien" "-O2" "--pgo-profile" (cat d "/b90x4096.alnpgo")
+                                   "--file" (cat d "/t1_app.aln") "--bin" (cat d "/b90_bin")) ""))
+         (o2 (if (fx= (at tr2 0) 0) (s/trim (nth 1 (pt-sh (cat d "/b90_bin")))) ""))
+         (s1 (pt-chk s0 "T4.b90x4096-parse-scaling-under-1s"
+               (and (fx= (at tr2 0) 0) (equal o2 "42") (fx< (at tr2 3) 1000))
+               (cat "rc=" (str (at tr2 0)) " ms=" (str (at tr2 3)) " out=" o2 " err=" (at tr2 2))))
+         ;; ACR parallel chunking at >= 16 functions (20 user fns on x86-64 and AArch64)
+         (_wa (write-file (cat d "/acr20.aln")
+                (cat (pt-make-many-fns 0 20 nil)
+                     "(def arun ((k i64)) -> i64 " (pt-make-sum-calls 20 "fn_" "k") ")\n(print (str (arun 5)))\n")))
+         (_wap (write-file (cat d "/acr20.alnpgo") "alnpgo 1\nf arun 30\nf fn_18 28\nf fn_0 0\nc arun fn_18 28\n"))
+         (s2 (pt-run-eq s1 "T4.acr-parallel-ge16-x64-and-a64"
+               (cat "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " d "/acr20.aln --out-elf " d "/acr20_st >/dev/null && "
+                    "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " d "/acr20.aln --out-elf " d "/acr20_pgo -- --pgo-profile=" d "/acr20.alnpgo >/dev/null && "
+                    "chmod +x " d "/acr20_st " d "/acr20_pgo && "
+                    "! cmp -s " d "/acr20_st " d "/acr20_pgo && [ \"$(" d "/acr20_st)\" = \"$(" d "/acr20_pgo)\" ] && "
+                    "./build/alien-compiler --call xa-acr-compile-a64-elf-o2-packed --aln-file-arg " d "/acr20.aln --out-elf " d "/acr20_a64 -- --pgo-profile=" d "/acr20.alnpgo >/dev/null && "
+                    "chmod +x " d "/acr20_a64") 0))
+         (s3 (if (null qa)
+               (pt-skip s2 "T4.acr-parallel-ge16-a64-qemu-exec" "qemu-aarch64 not found")
+               (pt-run-eq s2 "T4.acr-parallel-ge16-a64-qemu-exec"
+                 (cat "[ \"$(" qa " " d "/acr20_a64)\" = \"$(" d "/acr20_st)\" ]") 0)))
+         ;; Wasm32 > 128 (140-fn) shake & --wasm-compact + sentinel == stock + real != stock/inv + WebAssembly.validate + node exec
+         (_wwr (write-file (cat d "/w140_real.alnpgo") "alnpgo 1\nf run_w140 50\nf rfn_135 48\nf rfn_136 47\nf rfn_0 0\n"))
+         (_wwi (write-file (cat d "/w140_inv.alnpgo") "alnpgo 1\nf run_w140 0\nf rfn_135 0\nf rfn_0 50\nf rfn_1 48\n"))
+         (s4 (pt-run-eq s3 "T4.wasm32-gt128-shake-compact-and-hint-diff"
+               (cat "./build/alien -O2 --target wasm32-wasi --file " d "/w140.aln --out-obj " d "/w140_st.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/sent.alnpgo --file " d "/w140.aln --out-obj " d "/w140_sn.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --verify-ir --pgo-profile " d "/w140_real.alnpgo --file " d "/w140.aln --out-obj " d "/w140_rl.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/w140_inv.alnpgo --file " d "/w140.aln --out-obj " d "/w140_in.wasm && "
+                    "./build/alien -O2 --target wasm32-wasi --wasm-compact --pgo-profile " d "/w140_real.alnpgo --file " d "/w140.aln --out-obj " d "/w140_cp.wasm && "
+                    "cmp -s " d "/w140_st.wasm " d "/w140_sn.wasm && ! cmp -s " d "/w140_st.wasm " d "/w140_rl.wasm && ! cmp -s " d "/w140_rl.wasm " d "/w140_in.wasm") 0))
+         (s5 (if (null nd)
+               (pt-skip s4 "T4.wasm32-gt128-node-validate-exec" "node not found")
+               (pt-run-eq s4 "T4.wasm32-gt128-node-validate-exec"
+                 (cat "o0=$(" nd " --no-warnings " wjs " " d "/w140_st.wasm) && "
+                      "o1=$(" nd " --no-warnings " wjs " " d "/w140_rl.wasm) && "
+                      "o2=$(" nd " --no-warnings " wjs " " d "/w140_in.wasm) && "
+                      "o3=$(" nd " --no-warnings " wjs " " d "/w140_cp.wasm) && "
+                      "[ -n \"$o0\" ] && [ \"$o0\" = \"$o1\" ] && [ \"$o0\" = \"$o2\" ] && [ \"$o0\" = \"$o3\" ]") 0)))
+         (s6 (pt-run-eq s5 "T4.x64-real-vs-inv-observable-diff"
+               (cat "! cmp -s " d "/r_x64_1 " d "/i_x64") 0)))
+    (pt-run-eq s6 "T4.contracts-o2-14th-dispatch-entry"
+      (cat "./build/alien -O2 --check-contracts --pgo-profile " d "/real.alnpgo --file " d "/t2_app.aln --bin " d "/ctr_w && "
+           "[ \"$(" d "/ctr_w)\" = \"$(" d "/b_x64)\" ] && "
+           "./build/alien-compiler --call xa-pgo-compile-elf-dispatch --aln-file-arg " d "/t2_app.aln"
+           " --args '(\"xa-compile-air-m4b-elf-contracts-o2\" ())' --out-elf " d "/ctr_d -- --pgo-profile=" d "/real.alnpgo >/dev/null && "
+           "chmod +x " d "/ctr_d && [ \"$(" d "/ctr_d)\" = \"$(" d "/b_x64)\" ]") 0)))
+
+;; T4 (Part 2): AIR-H `+10%` debit budget (seq < 64 & par >= 64) and 1% size-guard stock replay oracles (`R2-N1`/`R2-05`/`R2-N7`).
+(def- pt-run-t4-airh-oracles ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((_w1 (write-file (cat d "/airh_seq.aln") (pt-make-airh-fixture 14 200)))
+         (_w2 (write-file (cat d "/airh_par.aln") (pt-make-airh-fixture 64 42)))
+         (_wp (write-file (cat d "/airh_bud.alnpgo")
+                "alnpgo 1 unit=cycles\nf drv_hi 20\nf hot_hi 20\nf drv_lo 18\nf hot_lo 18\nc drv_hi hot_hi 20\nc drv_lo hot_lo 18\n"))
+         (s0 (pt-run-eq st "T4.airh-10pct-debit-budget-seq-lt64"
+               (cat "./build/alien --emit-air-l -O2 --file " d "/airh_seq.aln --out " d "/as_st.airl && "
+                    "grep -q 'call.*hot_hi' " d "/as_st.airl && grep -q 'call.*hot_lo' " d "/as_st.airl && "
+                    "./build/alien --emit-air-l -O2 --pgo-profile " d "/airh_bud.alnpgo --file " d "/airh_seq.aln --out " d "/as_pgo.airl && "
+                    "! grep -q 'call.*hot_hi' " d "/as_pgo.airl && grep -q 'call.*hot_lo' " d "/as_pgo.airl && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/airh_seq.aln"
+                    " --args '(\"" d "/as_m4b.elf\" \"" d "/as_m4b.airl\" t)' -- --pgo-profile=" d "/airh_bud.alnpgo >/dev/null && "
+                    "! grep -q 'call.*hot_hi' " d "/as_m4b.airl && grep -q 'call.*hot_lo' " d "/as_m4b.airl && "
+                    "chmod +x " d "/as_m4b.elf && ./build/alien -O2 --file " d "/airh_seq.aln --bin " d "/as_st.elf && "
+                    "[ \"$(" d "/as_st.elf)\" = \"$(" d "/as_m4b.elf)\" ]") 0))
+         (s1 (pt-run-eq s0 "T4.airh-10pct-debit-budget-par-ge64"
+               (cat "./build/alien --emit-air-l -O2 --file " d "/airh_par.aln --out " d "/ap_st.airl && "
+                    "grep -q 'call.*hot_hi' " d "/ap_st.airl && grep -q 'call.*hot_lo' " d "/ap_st.airl && "
+                    "./build/alien --emit-air-l -O2 --pgo-profile " d "/airh_bud.alnpgo --file " d "/airh_par.aln --out " d "/ap_pgo.airl && "
+                    "! grep -q 'call.*hot_hi' " d "/ap_pgo.airl && grep -q 'call.*hot_lo' " d "/ap_pgo.airl && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/airh_par.aln"
+                    " --args '(\"" d "/ap_m4b.elf\" \"" d "/ap_m4b.airl\" t)' -- --pgo-profile=" d "/airh_bud.alnpgo >/dev/null && "
+                    "! grep -q 'call.*hot_hi' " d "/ap_m4b.airl && grep -q 'call.*hot_lo' " d "/ap_m4b.airl && "
+                    "chmod +x " d "/ap_m4b.elf && ./build/alien -O2 --file " d "/airh_par.aln --bin " d "/ap_st.elf && "
+                    "[ \"$(" d "/ap_st.elf)\" = \"$(" d "/ap_m4b.elf)\" ]") 0))
+         (big-b (pt-make-irred-let 280))
+         (pad-b (pt-make-irred-let 200))
+         (_w3 (write-file (cat d "/sg1pct.aln")
+                (cat "(def- stock_p ((x i64) (y i64)) -> i64 (if (fx> x 0) (fx+ (fx* x 5) (fxxor y 3)) (fx- (fx* y 7) x)))\n"
+                     "(def call_sp ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ (stock_p x y) (call_sp (fx- x 1) (fx+ y 1)))))\n"
+                     "(def big_dag ((x i64) (y i64)) -> i64 (if (fx> x 0) " big-b " (fx+ x y)))\n"
+                     "(def hot_caller ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ (big_dag x y) (hot_caller (fx- x 1) (fx+ y 1)))))\n"
+                     (pt-make-pad-fns 0 14 200 pad-b nil)
+                     "(print (str (fx+ (call_sp 2 3) (fx+ (hot_caller 2 5) " (pt-make-sum-calls 14 "pad_" "1 7") "))))\n")))
+         (_w4 (write-file (cat d "/sg1pct.alnpgo")
+                "alnpgo 1 unit=cycles\nf hot_caller 20\nf big_dag 20\nc hot_caller big_dag 20\n")))
+    (pt-run-eq s1 "T4.airh-1pct-size-guard-stock-replay"
+      (cat "./build/alien --emit-air-l -O2 --file " d "/sg1pct.aln --out " d "/sg_st.airl && "
+           "grep -q 'call.*big_dag' " d "/sg_st.airl && "
+           "./build/alien --emit-air-l -O2 --pgo-profile " d "/sg1pct.alnpgo --file " d "/sg1pct.aln --out " d "/sg_pgo.airl && "
+           "! grep -q 'call.*big_dag' " d "/sg_pgo.airl && "
+           "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/sg1pct.aln"
+           " --args '(\"" d "/sg_m4b.elf\" \"" d "/sg_m4b.airl\" t)' -- --pgo-profile=" d "/sg1pct.alnpgo >/dev/null && "
+           "grep -q 'call.*big_dag' " d "/sg_m4b.airl && "
+           "! grep -q '(func stock_p' " d "/sg_m4b.airl && ! grep -q 'call.*stock_p' " d "/sg_m4b.airl && "
+           "chmod +x " d "/sg_m4b.elf && ./build/alien -O2 --file " d "/sg1pct.aln --bin " d "/sg_st.elf && "
+           "[ \"$(" d "/sg_st.elf)\" = \"$(" d "/sg_m4b.elf)\" ]") 0)))
+
+;; T4 (Part 3): RA spill-cost oracle, Wasm32 compact ICF hot-alias + <=128 skip, Pettis-Hansen tie2 min_idx + top-fn pin.
+(def- pt-run-t4-ra-wasm-ph ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((nd (sh/which "node"))
+         (qa (sh/find-qemu-aarch64))
+         (wjs (cat d "/wasi_run.js"))
+         ;; 1. RA spill-cost choice oracle (18 simultaneously live values across hot/cold branches)
+         (_wra (write-file (cat d "/ra_press.aln")
+                 (cat "(def ra_work ((n i64) (m i64) (x i64) (acc i64)) -> i64\n"
+                      "  (if (fx<= n 0) acc\n"
+                      "    (let* ((a0 (fx+ x 1)) (a1 (fx+ x 2)) (a2 (fx+ x 3)) (a3 (fx+ x 4))\n"
+                      "           (a4 (fx+ x 5)) (a5 (fx+ x 6)) (a6 (fx+ x 7)) (a7 (fx+ x 8)) (a8 (fx+ x 9))\n"
+                      "           (b0 (fx* x 3)) (b1 (fx* x 5)) (b2 (fx* x 7)) (b3 (fx* x 11))\n"
+                      "           (b4 (fx* x 13)) (b5 (fx* x 17)) (b6 (fx* x 19)) (b7 (fx* x 23)) (b8 (fx* x 29))\n"
+                      "           (r1 (if (fx= m 1)\n"
+                      "                 (fx+ (fx* a0 3) (fx+ (fx* a1 5) (fx+ (fx* a2 7) (fx+ (fx* a3 11)\n"
+                      "                   (fx+ (fx* a4 13) (fx+ (fx* a5 17) (fx+ (fx* a6 19) (fx+ (fx* a7 23) (fx* a8 29)))))))))\n"
+                      "                 (fx+ (fx* b0 3) (fx+ (fx* b1 5) (fx+ (fx* b2 7) (fx+ (fx* b3 11)\n"
+                      "                   (fx+ (fx* b4 13) (fx+ (fx* b5 17) (fx+ (fx* b6 19) (fx+ (fx* b7 23) (fx* b8 29)))))))))))\n"
+                      "           (r2 (fx+ a0 (fx+ a1 (fx+ a2 (fx+ a3 (fx+ a4 (fx+ a5 (fx+ a6 (fx+ a7 a8)))))))))\n"
+                      "           (r3 (fx+ b0 (fx+ b1 (fx+ b2 (fx+ b3 (fx+ b4 (fx+ b5 (fx+ b6 (fx+ b7 b8))))))))))\n"
+                      "      (ra_work (fx- n 1) (fx- 1 m) (fx+ x 1) (fx+ acc (fx+ r1 (fx+ r2 r3)))))))\n"
+                      "(print (str (ra_work 50 1 3 0)))\n")))
+         (s0 (pt-run-eq st "T4.ra-spill-cost-choice-oracle-x64-and-a64"
+               (cat "./build/alien --pgo-emit-marks " d "/ra_x64.alnpgo --pgo-anchor x64-m4b --file " d "/ra_press.aln && "
+                    "awk '/^b ra_work/{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i==n-3?\"50\":(i==n-2?\"0\":\"-\")); $5=w } { print }' " d "/ra_x64.alnpgo > " d "/ra_x64_A.alnpgo && "
+                    "awk '/^b ra_work/{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i==n-3?\"0\":(i==n-2?\"50\":\"-\")); $5=w } { print }' " d "/ra_x64.alnpgo > " d "/ra_x64_B.alnpgo && "
+                    "./build/alien -O2 --file " d "/ra_press.aln --bin " d "/ra_st && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/ra_x64_A.alnpgo --file " d "/ra_press.aln --bin " d "/ra_A && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/ra_x64_B.alnpgo --file " d "/ra_press.aln --bin " d "/ra_B && "
+                    "! cmp -s " d "/ra_st " d "/ra_A && ! cmp -s " d "/ra_st " d "/ra_B && ! cmp -s " d "/ra_A " d "/ra_B && "
+                    "o0=$(" d "/ra_st) && [ \"$o0\" = \"$(" d "/ra_A)\" ] && [ \"$o0\" = \"$(" d "/ra_B)\" ] && "
+                    "./build/alien --pgo-emit-marks " d "/ra_a64.alnpgo --pgo-anchor a64 --file " d "/ra_press.aln && "
+                    "awk '/^b ra_work/{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i==n-3?\"50\":(i==n-2?\"0\":\"-\")); $5=w } { print }' " d "/ra_a64.alnpgo > " d "/ra_a64_A.alnpgo && "
+                    "awk '/^b ra_work/{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i==n-3?\"0\":(i==n-2?\"50\":\"-\")); $5=w } { print }' " d "/ra_a64.alnpgo > " d "/ra_a64_B.alnpgo && "
+                    "./build/alien -O2 --target aarch64-linux --file " d "/ra_press.aln --bin " d "/ra_a64_st && "
+                    "./build/alien -O2 --target aarch64-linux --pgo-profile " d "/ra_a64_A.alnpgo --file " d "/ra_press.aln --bin " d "/ra_a64_A && "
+                    "./build/alien -O2 --target aarch64-linux --pgo-profile " d "/ra_a64_B.alnpgo --file " d "/ra_press.aln --bin " d "/ra_a64_B && "
+                    "! cmp -s " d "/ra_a64_st " d "/ra_a64_A && ! cmp -s " d "/ra_a64_A " d "/ra_a64_B") 0))
+         (s0b (if (null qa)
+                (pt-skip s0 "T4.ra-spill-cost-a64-qemu-exec" "qemu-aarch64 not found")
+                (pt-run-eq s0 "T4.ra-spill-cost-a64-qemu-exec"
+                  (cat "o0=$(" d "/ra_st) && [ \"$(" qa " " d "/ra_a64_A)\" = \"$o0\" ] && [ \"$(" qa " " d "/ra_a64_B)\" = \"$o0\" ]") 0)))
+         ;; 2. Wasm32 compact > 128 2-pass ICF hot-alias rank oracle + <= 128 shake-skip oracle
+         (icf-calls (append (pt-make-rep-calls 0 140 0 5 nil) (list "(anchor_hot k)" "(icf_alias k)" "(icf_w_alias k)")))
+         (_wicf (write-file (cat d "/wicf.aln")
+                  (cat (pt-make-rec-fns 0 140 nil)
+                       "(def icf_leaf ((x i64) (c i64)) -> i64 (if (fx<= c 0) (fx+ x 777) (icf_leaf (fx+ x (fxand c 3)) (fx- c 1))))\n"
+                       "(def icf_canon ((x i64)) -> i64 (fx+ (icf_leaf x 3) (fx+ (icf_leaf (fx+ x 1) 2) (fx* x 13))))\n"
+                       "(def icf_alias ((x i64)) -> i64 (fx+ (icf_leaf x 3) (fx+ (icf_leaf (fx+ x 1) 2) (fx* x 13))))\n"
+                       "(def icf_w_canon ((x i64)) -> i64 (fx+ (icf_canon x) (fx* x 19)))\n"
+                       "(def icf_w_alias ((x i64)) -> i64 (fx+ (icf_alias x) (fx* x 19)))\n"
+                       "(def anchor_hot ((x i64)) -> i64 (if (fx> x 0) (fx+ (icf_canon x) (icf_w_canon x)) 0))\n"
+                       "(def run_icf ((k i64)) -> i64 " (pt-wrap-fxplus icf-calls) ")\n(print (str (run_icf 3)))\n")))
+         (_wicfp (write-file (cat d "/wicf_pgo.alnpgo")
+                   "alnpgo 1 unit=cycles\nf anchor_hot 24\nf icf_canon 1\nf icf_w_canon 1\nf icf_alias 20\nf icf_w_alias 20\nc anchor_hot icf_canon 24\nc anchor_hot icf_w_canon 23\n"))
+         (_wicfn (write-file (cat d "/wicf_neg.alnpgo")
+                   "alnpgo 1 unit=cycles\nf anchor_hot 24\nf icf_canon 1\nf icf_w_canon 1\nf icf_alias 1\nf icf_w_alias 1\nc anchor_hot icf_canon 24\nc anchor_hot icf_w_canon 23\n"))
+         (_cb (pt-sh (cat "./build/alien -O2 --target wasm32-wasi --wasm-compact --file " d "/wicf.aln --out-obj " d "/wicf_st.wasm && "
+                          "./build/alien -O2 --target wasm32-wasi --wasm-compact --verify-ir --pgo-profile " d "/wicf_pgo.alnpgo --file " d "/wicf.aln --out-obj " d "/wicf_pgo.wasm && "
+                          "./build/alien -O2 --target wasm32-wasi --wasm-compact --pgo-profile " d "/wicf_neg.alnpgo --file " d "/wicf.aln --out-obj " d "/wicf_neg.wasm")))
+         (st-c (pt-wasm-fn-info (cat d "/wicf_st.wasm") "icf_canon"))
+         (st-a (pt-wasm-fn-info (cat d "/wicf_st.wasm") "icf_alias"))
+         (pg-c (pt-wasm-fn-info (cat d "/wicf_pgo.wasm") "icf_canon"))
+         (pg-a (pt-wasm-fn-info (cat d "/wicf_pgo.wasm") "icf_alias"))
+         (pg-wc (pt-wasm-fn-info (cat d "/wicf_pgo.wasm") "icf_w_canon"))
+         (pg-wa (pt-wasm-fn-info (cat d "/wicf_pgo.wasm") "icf_w_alias"))
+         (ng-c (pt-wasm-fn-info (cat d "/wicf_neg.wasm") "icf_canon"))
+         (s1 (pt-chk s0b "T4.wasm32-compact-icf-hot-alias-rank-lt128"
+               (and (fx= (nth 0 _cb) 0) (fx> (car st-c) 128) (fx> (cdr st-c) 128) (fx= (cdr st-a) -1)
+                    (fx>= (cdr pg-c) 0) (fx< (cdr pg-c) 128) (fx= (cdr pg-a) -1)
+                    (fx>= (cdr pg-wc) 0) (fx< (cdr pg-wc) 128) (fx= (cdr pg-wa) -1)
+                    (fx> (cdr ng-c) 128))
+               (cat "rc=" (str (nth 0 _cb)) " st_tot=" (str (car st-c)) " st_canon=" (str (cdr st-c))
+                    " pgo_canon=" (str (cdr pg-c)) " pgo_wcanon=" (str (cdr pg-wc)) " neg_canon=" (str (cdr ng-c)))))
+         (s1b (if (null nd)
+                (pt-skip s1 "T4.wasm32-compact-icf-node-validate-exec" "node not found")
+                (pt-run-eq s1 "T4.wasm32-compact-icf-node-validate-exec"
+                  (cat "o0=$(" nd " --no-warnings " wjs " " d "/wicf_st.wasm) && "
+                       "o1=$(" nd " --no-warnings " wjs " " d "/wicf_pgo.wasm) && [ -n \"$o0\" ] && [ \"$o0\" = \"$o1\" ]") 0)))
+         ;; <= 128-fn Wasm32 skips 3-tier shake cleanly (12 user fns + runtime -> ~102 <= 128 total surviving fns)
+         (w12-calls (cons "(rfn_0 k 1)" (pt-make-w30-calls 1 12 0 nil)))
+         (_ww12 (write-file (cat d "/w12.aln")
+                  (cat (pt-make-rec-fns 0 12 nil)
+                       "(def run_w12 ((k i64)) -> i64 " (pt-wrap-fxplus w12-calls) ")\n(print (str (run_w12 3)))\n")))
+         (_ww12p (write-file (cat d "/w12.alnpgo") "alnpgo 1 unit=cycles\nf rfn_0 20\n"))
+         (_c12 (pt-sh (cat "./build/alien -O2 --target wasm32-wasi --file " d "/w12.aln --out-obj " d "/w12_st.wasm && "
+                           "./build/alien -O2 --target wasm32-wasi --pgo-profile " d "/w12.alnpgo --file " d "/w12.aln --out-obj " d "/w12_pgo.wasm && "
+                           "./build/alien -O2 --target wasm32-wasi --wasm-compact --file " d "/w12.aln --out-obj " d "/w12c_st.wasm && "
+                           "./build/alien -O2 --target wasm32-wasi --wasm-compact --pgo-profile " d "/w12.alnpgo --file " d "/w12.aln --out-obj " d "/w12c_pgo.wasm && "
+                           "cmp -s " d "/w12_st.wasm " d "/w12_pgo.wasm && cmp -s " d "/w12c_st.wasm " d "/w12c_pgo.wasm")))
+         (w12i (pt-wasm-fn-info (cat d "/w12_st.wasm") "rfn_0"))
+         (s2 (pt-chk s1b "T4.wasm32-le128-skips-3tier-shake"
+               (and (fx= (nth 0 _c12) 0) (fx> (car w12i) 0) (fx<= (car w12i) 128))
+               (cat "rc=" (str (nth 0 _c12)) " tot=" (str (car w12i)) " err=" (nth 2 _c12))))
+         ;; 3. Pettis-Hansen tie2 min_idx asc (root(A)=4 > root(B)=1, min_idx(A)=0 < min_idx(B)=1) + top-fn pinned hot
+         (_wtie (write-file (cat d "/tie2.aln")
+                  (cat "(def a_lo (n a) (if (fx<= n 0) (fx+ 1 (a_mid (fx+ a 1) a)) (fx+ 1 (a_lo (fx- n 1) (fx+ a 1)))))\n"
+                       "(def b_lo (n a) (if (fx<= n 0) (fx+ 1 (b_mid (fx+ a 1) a)) (fx+ 1 (b_lo (fx- n 1) (fx+ a 1)))))\n"
+                       "(def b_mid (n a) (if (fx<= n 0) (fx+ 1 (b_hi (fx+ a 1) a)) (fx+ 1 (b_mid (fx- n 1) (fx+ a 2)))))\n"
+                       "(def b_hi (n a) (if (fx<= n 0) (fx+ a 9) (fx+ 1 (b_hi (fx- n 1) (fx+ a n)))))\n"
+                       "(def a_mid (n a) (if (fx<= n 0) (fx+ 1 (a_hi (fx+ a 1) a)) (fx+ 1 (a_mid (fx- n 1) (fx+ a 2)))))\n"
+                       "(def a_hi (n a) (if (fx<= n 0) (fx+ a 5) (fx+ 1 (a_hi (fx- n 1) (fx+ a n)))))\n"
+                       "(def z_cold (n a) (if (fx<= n 0) a (fx+ 1 (z_cold (fx- n 1) a))))\n"
+                       "(print (str (fx+ (a_lo 2 0) (fx+ (b_lo 2 0) (z_cold 1 0)))))\n")))
+         (_wtiep (write-file (cat d "/tie2.alnpgo")
+                   (cat "alnpgo 1 unit=cycles\nf __air_top_init 60\n"
+                        "f a_lo 10\nf b_lo 10\nf b_mid 10\nf b_hi 10\nf a_mid 10\nf a_hi 10\nf z_cold 0\n"
+                        "c a_mid a_hi 10\nc a_lo a_mid 8\nc b_lo b_mid 10\nc b_mid b_hi 8\n"))))
+    (pt-run-eq s2 "T4.pettis-hansen-tie2-minidx-and-topfn-pin"
+      (cat "./build/alien --emit-air-l -O2 --file " d "/tie2.aln --out " d "/tie2_st.airl && "
+           "./build/alien --emit-air-l -O2 --pgo-profile " d "/tie2.alnpgo --file " d "/tie2.aln --out " d "/tie2_pgo.airl && "
+           "st_ord=$(awk '/^  \\(func /{printf \"%s \", $2}' " d "/tie2_st.airl) && "
+           "pg_ord=$(awk '/^  \\(func /{printf \"%s \", $2}' " d "/tie2_pgo.airl) && "
+           "[ \"$st_ord\" = \"a_lo b_lo b_mid b_hi a_mid a_hi z_cold __air_top_init \" ] && "
+           "[ \"$pg_ord\" = \"a_lo a_mid a_hi b_lo b_mid b_hi z_cold __air_top_init \" ] && "
+           "./build/alien -O2 --file " d "/tie2.aln --bin " d "/tie2_st && "
+           "./build/alien -O2 --pgo-profile " d "/tie2.alnpgo --file " d "/tie2.aln --bin " d "/tie2_pgo && "
+           "[ \"$(" d "/tie2_st)\" = \"$(" d "/tie2_pgo)\" ] && "
+           "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " d "/tie2.aln --out-elf " d "/tie2_acr -- --pgo-profile=" d "/tie2.alnpgo >/dev/null && "
+           "chmod +x " d "/tie2_acr && [ \"$(" d "/tie2_acr)\" = \"$(" d "/tie2_st)\" ]") 0)))
+
+;; T5 (Part 1): Mark emission across < 64, >= 64 non-JIT, > 128 streaming, pre-JIT, AArch64, Wasm32, macro-sandbox, nonce spoof, `-` equiv, BMI2.
+(def- pt-run-t5-marks ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((src70 (cat d "/m70.aln"))
+         (src140 (cat d "/m140.aln"))
+         (srcjit (cat d "/mjit.aln"))
+         (_wjit (write-file srcjit
+                  (cat (pt-make-many-fns 0 68 nil)
+                       "(def run_sb ((k i64)) -> i64 (!jit) (if (fx= k -99) (int (xa-jit-sandbox '((def g () 1)) \"g\" '() \"none\" 4096 1000)) (fn_0 k)))\n"
+                       "(print (str (run_sb 7)))\n")))
+         (_pc (write-file (cat d "/conly.alnpgo") "alnpgo 1 unit=samples\nc main_run fn_55 30\nc main_run fn_0 0\n"))
+         (s0 (pt-run-eq st "T5.ge64-nonjit-conly-replay"
+               (cat "./build/alien --pgo-emit-marks " d "/m70.alnpgo --pgo-anchor x64-m4b --file " src70 " --pgo-profile " d "/conly.alnpgo && "
+                    "grep -q '^b fn_55 ' " d "/m70.alnpgo && grep -q '^b __air_top_init ' " d "/m70.alnpgo && "
+                    "[ $(grep -c '^b __air_top_init ' " d "/m70.alnpgo) -eq 1 ] && "
+                    "./build/alien -O2 --pgo-profile " d "/m70.alnpgo --file " src70 " --bin " d "/m70_pgo && "
+                    "./build/alien -O2 --file " src70 " --bin " d "/m70_base && "
+                    "[ \"$(" d "/m70_pgo)\" = \"$(" d "/m70_base)\" ]") 0))
+         (s1 (pt-run-eq s0 "T5.gt128-streaming-prejit-a64-wasm32-capture"
+               (cat "./build/alien --pgo-emit-marks " d "/m140.alnpgo --pgo-anchor x64-m4b --file " src140 " && "
+                    "grep -q '^b fn_139 ' " d "/m140.alnpgo && "
+                    "./build/alien --pgo-emit-marks " d "/mjit.alnpgo --pgo-anchor x64-m4b --file " srcjit " && "
+                    "grep -q '^b run_sb ' " d "/mjit.alnpgo && "
+                    "./build/alien --pgo-emit-marks " d "/m70_a64.alnpgo --pgo-anchor a64 --file " src70 " && "
+                    "grep -q '^b fn_69 ' " d "/m70_a64.alnpgo && "
+                    "./build/alien --pgo-emit-marks " d "/m70_w.alnpgo --pgo-anchor wasm32 --file " src70 " && "
+                    "grep -q '^b main_run ' " d "/m70_w.alnpgo && grep -q '^b __air_top_init ' " d "/m70_w.alnpgo && "
+                    "./build/alien --pgo-emit-marks " d "/w140_w.alnpgo --pgo-anchor wasm32 --file " d "/w140.aln && "
+                    "grep -q '^b rfn_139 ' " d "/w140_w.alnpgo") 0))
+         (srcmac (cat d "/mac_sb.aln"))
+         (_wmac (write-file srcmac
+                  (cat "(def car (x) x)\n"
+                       "(defmacro dbl (e) (list 'fx+ e e))\n"
+                       "(def calc ((x i64)) -> i64 (if (fx<= x 0) 1 (fx+ (dbl x) (calc (fx- x 1)))))\n"
+                       "(print (str (calc 6)))\n")))
+         (s2 (pt-run-eq s1 "T5.macro-sandbox-fallback-3-anchors"
+               (cat "./build/alien --pgo-emit-marks " d "/mac_x64.alnpgo --pgo-anchor x64-m4b --no-macro-cache --file " srcmac " && "
+                    "./build/alien --pgo-emit-marks " d "/mac_a64.alnpgo --pgo-anchor a64 --no-macro-cache --file " srcmac " && "
+                    "./build/alien --pgo-emit-marks " d "/mac_w.alnpgo --pgo-anchor wasm32 --no-macro-cache --file " srcmac " && "
+                    "grep -q '^b calc ' " d "/mac_x64.alnpgo && grep -q '^b calc ' " d "/mac_a64.alnpgo && grep -qE '^b calc(__fx)? ' " d "/mac_w.alnpgo") 0))
+         (srcspf (cat d "/spoof.aln"))
+         (_wspf (write-file srcspf
+                  "(defmacro evil () (error \"ALNPGO_MARKS:00000000000000000000000000000000\\n0\\nb f 01234567 1 - 01234567\\n\"))\n(print (str (evil)))\n"))
+         (s3 (pt-run-fail s2 "T5.nonce-spoof-rejected"
+               (cat "./build/alien --pgo-emit-marks " d "/spoof.alnpgo --pgo-anchor x64-m4b --file " srcspf)))
+         (s4 (pt-run-eq s3 "T5.unmeasured-dash-equivalence"
+               (cat "./build/alien -O2 --pgo-profile " d "/real.alnpgo --file " d "/t2_app.aln --bin " d "/eq_flat && "
+                    "./build/alien --pgo-emit-marks " d "/eq_tpl.alnpgo --pgo-anchor x64-m4b --file " d "/t2_app.aln --pgo-profile " d "/real.alnpgo && "
+                    "./build/alien -O2 --pgo-profile " d "/eq_tpl.alnpgo --file " d "/t2_app.aln --bin " d "/eq_tpl && "
+                    "cmp -s " d "/eq_flat " d "/eq_tpl") 0))
+         (srcbmi (cat d "/bmi2.aln"))
+         (_wbmi (write-file srcbmi
+                  (cat "(def sh3 ((a i64) (b i64) (c i64) (s i64)) -> i64 (fx+ (fxshl a s) (fx+ (fxshr b s) (fxshl c s))))\n"
+                       "(def lp ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (lp (fx- n 1) (fx+ acc (sh3 n (fx+ n 1) (fx+ n 2) (fxand n 7))))))\n"
+                       "(print (str (lp 1000 0)))\n"))))
+    (pt-run-eq s4 "T5.bmi2-versioning-safe"
+      (cat "./build/alien --pgo-emit-marks " d "/bmi2.alnpgo --pgo-anchor x64-m4b --file " srcbmi " && "
+           "sed 's/-,-,-/25,0,25/' " d "/bmi2.alnpgo > " d "/bmi2_w.alnpgo && "
+           "./build/alien -O2 --verify-ir --pgo-profile " d "/bmi2_w.alnpgo --file " srcbmi " --bin " d "/bmi2_pgo && "
+           "./build/alien -O2 --file " srcbmi " --bin " d "/bmi2_base && "
+           "[ \"$(" d "/bmi2_pgo)\" = \"$(" d "/bmi2_base)\" ]") 0)))
+
+;; T5 (Part 2): Real AIR-L opcode buckets, Tier-1 mark binding effect, repeated-mark/deleted-sibling/e-without-b drift, eligibility & overcap.
+(def- pt-run-t5-buckets-drift ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((bsrc (cat d "/buckets.aln"))
+         (_wb (write-file bsrc
+                (cat "(def helper_d ((x i64)) -> i64 (fx+ x 7))\n"
+                     "(def op_sar ((a i64) (s i64)) -> i64 (if (fx= s 0) a (fxshr a s)))\n"
+                     "(def op_lt ((a i64) (b i64)) -> i64 (if (fx< a b) 1 0))\n"
+                     "(def op_loadx ((v i64-vec) (i i64)) -> i64 (if (fx>= i 0) (i64-vec-ref v i) 0))\n"
+                     "(def op_storex ((v !i64-vec) (i i64) (x i64)) -> !i64-vec (if (fx>= i 0) (i64-vec-set v i x) v))\n"
+                     "(def op_alloc ((n i64)) -> i64 (if (fx> n 0) (len (vec n (fx+ n 1))) 0))\n"
+                     "(def op_call ((x i64)) -> i64 (if (fx> x 0) (helper_d x) 0))\n"
+                     "(def op_callrt ((x i64)) -> i64 (if (fx> x 0) (len (str x)) 0))\n"
+                     "(def op_fadd ((a f64) (b f64)) -> f64 (if (f64< a b) (f64+ a b) (f64- a b)))\n"
+                     "(def br_demo ((n i64) (a i64)) -> i64\n"
+                     "  (if (fx<= n 0) a\n"
+                     "    (if (fx= (fxand n 1) 0) (br_demo (fx- n 1) (fx+ a (op_sar n 1)))\n"
+                     "      (br_demo (fx- n 1) (fx+ a (op_lt n 5))))))\n"
+                     "(def main_ops ((k i64)) -> i64\n"
+                     "  (let* ((v1 (op_storex (i64-vec-make 4 9) 1 k))\n"
+                     "         (r0 (fx+ (op_loadx v1 1) (br_demo k 0)))\n"
+                     "         (r1 (fx+ (op_alloc k) (op_call k)))\n"
+                     "         (r2 (fx+ (op_callrt k) (int (op_fadd 1.5 2.5)))))\n"
+                     "    (fx+ r0 (fx+ r1 r2))))\n"
+                     "(print (str (main_ops 5)))\n")))
+         (s0 (pt-run-eq st "T5.real-airl-opcode-buckets-distinct-marks"
+               (cat "./build/alien --emit-air-l -O2 --file " bsrc " --out " d "/buckets.airl && "
+                    "for op in 'l\\.sar' 'l\\.lt' 'l\\.loadx' 'l\\.storex' 'l\\.alloc' '\\bcall\\b' 'call\\.rt' 'l\\.fadd'; do "
+                    "  grep -qE \"$op\" " d "/buckets.airl || { echo \"missing opcode $op\" >&2; exit 1; }; done && "
+                    "./build/alien --pgo-emit-marks " d "/buckets.alnpgo --pgo-anchor x64-m4b --file " bsrc " && "
+                    "uniq_sh=$(awk '/^b op_/{print $3}' " d "/buckets.alnpgo | sort -u | wc -l) && [ \"$uniq_sh\" -eq 8 ] && "
+                    "m_al=$(awk '/^b op_alloc /{print $6}' " d "/buckets.alnpgo) && "
+                    "m_rt=$(awk '/^b op_callrt /{print $6}' " d "/buckets.alnpgo) && [ \"$m_al\" != \"$m_rt\" ]") 0))
+         (s1 (pt-run-eq s0 "T5.tier1-mark-binding-changes-output"
+               (cat "./build/alien -O2 --pgo-profile " d "/buckets.alnpgo --file " bsrc " --bin " d "/b_tpl && "
+                    "awk '/^b br_demo /{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i==2?\"50\":(i==3?\"0\":(i==4?\"0\":\"-\"))); $5=w } { print }' " d "/buckets.alnpgo > " d "/b_w1.alnpgo && "
+                    "awk '/^b br_demo /{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i==2?\"0\":(i==3?\"50\":(i==4?\"50\":\"-\"))); $5=w } { print }' " d "/buckets.alnpgo > " d "/b_w2.alnpgo && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/b_w1.alnpgo --file " bsrc " --bin " d "/b_w1 && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/b_w2.alnpgo --file " bsrc " --bin " d "/b_w2 && "
+                    "! cmp -s " d "/b_tpl " d "/b_w1 && ! cmp -s " d "/b_tpl " d "/b_w2 && ! cmp -s " d "/b_w1 " d "/b_w2 && "
+                    "o0=$(" d "/b_tpl) && [ \"$o0\" = \"$(" d "/b_w1)\" ] && [ \"$o0\" = \"$(" d "/b_w2)\" ]") 0))
+         ;; Repeated-mark swap, deleted sibling drift, and e-without-b equivalence
+         (_wd1 (write-file (cat d "/drift_v1.aln")
+                 (cat "(def pick ((k i64)) -> i64 (if (fx= k 1) 111 (if (fx= k 2) 222 333)))\n"
+                      "(print (str (fx+ (pick 1) (fx+ (pick 2) (pick 3)))))\n")))
+         (_wd2 (write-file (cat d "/drift_v2.aln")
+                 (cat ";; shifted lines + deleted sibling branch\n\n"
+                      "(def pick ((q i64)) -> i64 (if (fx= q 2) 222 333))\n"
+                      "(print (str (fx+ (pick 1) (fx+ (pick 2) (pick 3)))))\n")))
+         (_wef (write-file (cat d "/ewb_flat.alnpgo") "alnpgo 1\nf pick 40\n"))
+         (_wee (write-file (cat d "/ewb_only.alnpgo") "alnpgo 1 anchor=x64-m4b\nf pick 40\ne pick 01234567 89abcdef 50\n"))
+         (s2 (pt-run-eq s1 "T5.repeated-mark-deleted-sibling-ewithoutb-drift"
+               (cat "./build/alien --pgo-emit-marks " d "/d1.alnpgo --pgo-anchor x64-m4b --file " d "/drift_v1.aln && "
+                    "awk '/^b pick /{ n=$4; w=\"\"; for(i=1;i<=n;i++) w=(i==1?\"\":w\",\") (i%2==0?\"50\":\"0\"); $5=w } { print }' " d "/d1.alnpgo > " d "/d1_sw.alnpgo && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/d1_sw.alnpgo --file " d "/drift_v1.aln --bin " d "/d1_a && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/d1_sw.alnpgo --file " d "/drift_v1.aln --bin " d "/d1_b && "
+                    "cmp -s " d "/d1_a " d "/d1_b && [ \"$(" d "/d1_a)\" = \"666\" ] && "
+                    "./build/alien -O2 --verify-ir --pgo-profile " d "/d1_sw.alnpgo --file " d "/drift_v2.aln --bin " d "/d2_pgo && "
+                    "./build/alien -O2 --file " d "/drift_v2.aln --bin " d "/d2_st && [ \"$(" d "/d2_pgo)\" = \"$(" d "/d2_st)\" ] && "
+                    "./build/alien -O2 --pgo-profile " d "/ewb_flat.alnpgo --file " d "/drift_v1.aln --bin " d "/ewb_f && "
+                    "./build/alien -O2 --pgo-profile " d "/ewb_only.alnpgo --file " d "/drift_v1.aln --bin " d "/ewb_e && "
+                    "cmp -s " d "/ewb_f " d "/ewb_e") 0))
+         ;; 256 vs 257-byte name eligibility + multi-chunk near-full overcap
+         (nm256 (pt-rep-str "p" 256 nil))
+         (nm257 (pt-rep-str "q" 257 nil))
+         (_wlen (write-file (cat d "/longnm.aln")
+                  (cat "(def " nm256 " ((x i64)) -> i64 (fx+ x 1))\n"
+                       "(def " nm257 " ((x i64)) -> i64 (fx+ x 2))\n"
+                       "(print (str (fx+ (" nm256 " 1) (" nm257 " 2))))\n")))
+         (s3 (pt-run-eq s2 "T5.eligibility-name-256-vs-257"
+               (cat "./build/alien --pgo-emit-marks " d "/longnm.alnpgo --pgo-anchor x64-m4b --file " d "/longnm.aln 2>" d "/longnm.err && "
+                    "grep -q '^b " nm256 " ' " d "/longnm.alnpgo && "
+                    "! grep -q '^b " nm257 " ' " d "/longnm.alnpgo && "
+                    "grep -q 'pgo-emit-marks: omitted 1 ineligible function(s)' " d "/longnm.err && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/longnm.alnpgo >/dev/null") 0))
+         (n240 (pt-rep-str "x" 240 nil))
+         (_wfull (write-file (cat d "/nearfull.alnpgo") (cat "alnpgo 1 unit=buckets\n" (pt-make-many-f 0 16754 n240 nil))))
+         (_wfsent (write-file (cat d "/nf_out.alnpgo") "UNTOUCHED")))
+    (pt-run-fail-sent s3 "T5.multichunk-ge64-nearfull-overcap-untouched"
+      (cat "./build/alien --pgo-emit-marks " d "/nf_out.alnpgo --pgo-anchor x64-m4b --file " d "/m70.aln --pgo-profile " d "/nearfull.alnpgo")
+      (cat d "/nf_out.alnpgo"))))
+
+;; T5 (Part 3): Multi-latch loop header depth oracle verifying 2- and 3-backedge headers get depth 1, not 2 or 3 (`R2O-1`).
+(def- pt-run-t5-multilatch ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((mlsrc (cat d "/mlatch.aln"))
+         (_wml (write-file mlsrc
+                 (cat "(def h_even ((x i64)) -> i64 (if (fx<= x 0) 1 (fx+ x (h_even (fx- x 2)))))\n"
+                      "(def h_odd ((x i64)) -> i64 (if (fx<= x 0) 2 (fx+ x (h_odd (fx- x 3)))))\n"
+                      "(def h_thr ((x i64)) -> i64 (if (fx<= x 0) 3 (fx+ x (h_thr (fx- x 4)))))\n"
+                      "(def loop_1latch ((n i64) (a i64)) -> i64\n"
+                      "  (if (fx<= n 0) a (loop_1latch (fx- n 1) (fx+ a (h_even n)))))\n"
+                      "(def loop_2latch ((n i64) (a i64)) -> i64\n"
+                      "  (if (fx<= n 0) a\n"
+                      "    (if (fx= (fxand n 1) 0)\n"
+                      "      (loop_2latch (fx- n 1) (fx+ a (h_even n)))\n"
+                      "      (loop_2latch (fx- n 2) (fx+ a (h_odd n))))))\n"
+                      "(def loop_3latch ((n i64) (a i64)) -> i64\n"
+                      "  (if (fx<= n 0) a\n"
+                      "    (let ((r (fxand n 3)))\n"
+                      "      (if (fx= r 0) (loop_3latch (fx- n 1) (fx+ a (h_even n)))\n"
+                      "        (if (fx= r 1) (loop_3latch (fx- n 2) (fx+ a (h_odd n)))\n"
+                      "          (loop_3latch (fx- n 3) (fx+ a (h_thr n))))))))\n"
+                      "(print (str (fx+ (loop_1latch 6 0) (fx+ (loop_2latch 6 0) (loop_3latch 6 0)))))\n")))
+         (h-d1 (pt-fnv-hdr-mark 1))
+         (h-d2 (pt-fnv-hdr-mark 2))
+         (h-d3 (pt-fnv-hdr-mark 3)))
+    (pt-run-eq st "T5.multilatch-loop-depth-is-1-not-2"
+      (cat "./build/alien --emit-air-l -O2 --file " mlsrc " --out " d "/ml.airl && "
+           "j1=$(awk '/^  \\(func loop_1latch /{p=1;next} /^  \\(func /{p=0} p' " d "/ml.airl | grep -c '(jump body_0 ') && "
+           "j2=$(awk '/^  \\(func loop_2latch /{p=1;next} /^  \\(func /{p=0} p' " d "/ml.airl | grep -c '(jump body_0 ') && "
+           "j3=$(awk '/^  \\(func loop_3latch /{p=1;next} /^  \\(func /{p=0} p' " d "/ml.airl | grep -c '(jump body_0 ') && "
+           "[ \"$j1\" -eq 1 ] && [ \"$j2\" -eq 2 ] && [ \"$j3\" -eq 3 ] && "
+           "./build/alien --pgo-emit-marks " d "/ml.alnpgo --pgo-anchor x64-m4b --file " mlsrc " && "
+           "m1=$(awk '/^b loop_1latch /{split($6,a,\",\"); print a[4]}' " d "/ml.alnpgo) && "
+           "m2=$(awk '/^b loop_2latch /{split($6,a,\",\"); print a[4]}' " d "/ml.alnpgo) && "
+           "m3=$(awk '/^b loop_3latch /{split($6,a,\",\"); print a[4]}' " d "/ml.alnpgo) && "
+           "[ \"$m1\" = \"" h-d1 "\" ] && [ \"$m2\" = \"" h-d1 "\" ] && [ \"$m3\" = \"" h-d1 "\" ] && "
+           "[ \"$m2\" != \"" h-d2 "\" ] && [ \"$m3\" != \"" h-d3 "\" ]") 0)))
+
+;; T6 (Part 1): Converter tool, --bin ELF and hard-link alias guards, FIFO non-hang, all 3 boundaries, umask 0300, NAME_MAX 255.
+(def- pt-run-t6-conv ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((_f1 (write-file (cat d "/s1.folded") "main;hot 500\nmain;cold 0\n"))
+         (_f2 (write-file (cat d "/s2.folded") "main;hot 300\nmain;warm 100\n"))
+         (_j1 (write-file (cat d "/j1.json") "{\"profile\":[{\"fn\":\"big\",\"cycles\":576460752303423488},{\"fn\":\"tiny\",\"cycles\":1}]}"))
+         (_j2 (write-file (cat d "/j2.json") "{\"profile\":[{\"fn\":\"big\",\"calls\":100},{\"fn\":\"zero_fn\",\"calls\":0}]}"))
+         (s0 (pt-run-eq st "T6.converter-folded-merge-mixed-approx"
+               (cat "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/s1.folded --in " d "/s2.folded --merge --out " d "/m_same.alnpgo && "
+                    "grep -q '^c main hot ' " d "/m_same.alnpgo && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/m_same.alnpgo >/dev/null && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/j1.json --in " d "/j2.json --allow-mixed-units --out " d "/m_mix.alnpgo && "
+                    "grep -q '^alnpgo 1 unit=buckets$' " d "/m_mix.alnpgo && "
+                    "grep -q '^f tiny 1$' " d "/m_mix.alnpgo && grep -q '^f zero_fn 0$' " d "/m_mix.alnpgo && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/m_same.alnpgo --in " d "/m_mix.alnpgo --approx-merge --out " d "/m_app.alnpgo && "
+                    "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/m_app.alnpgo >/dev/null") 0))
+         (_u1 (write-file (cat d "/u1.alnpgo") (cat "alnpgo 1 unit=buckets\n" (pt-make-many-f 0 22000 "a" nil))))
+         (_u2 (write-file (cat d "/u2.alnpgo") (cat "alnpgo 1 unit=buckets\n" (pt-make-many-f 0 22000 "b" nil))))
+         (_us (write-file (cat d "/u_out.alnpgo") "UNTOUCHED"))
+         (s1 (pt-run-fail-sent s0 "T6.converter-overcap-union-reject"
+               (cat "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/u1.alnpgo --in " d "/u2.alnpgo --approx-merge --out " d "/u_out.alnpgo")
+               (cat d "/u_out.alnpgo")))
+         ;; Converter --bin ELF --out ELF and hard-link alias rejection + ELF SHA-256 preservation
+         (_cp (pt-sh (cat "cp " d "/b_x64 " d "/conv_elf && ln -f " d "/conv_elf " d "/conv_elf_hl && mkfifo " d "/cfifo")))
+         (h0 (s/trim (nth 1 (pt-sh (cat "sha256sum " d "/conv_elf | cut -d' ' -f1")))))
+         (s2 (pt-run-fail s1 "T6.converter-bin-same-out-alias-rejected"
+               (cat "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --bin " d "/conv_elf --in " d "/s1.folded --out " d "/conv_elf")))
+         (s3 (pt-run-fail s2 "T6.converter-bin-hardlink-out-alias-rejected"
+               (cat "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --bin " d "/conv_elf --in " d "/s1.folded --out " d "/conv_elf_hl")))
+         (h1 (s/trim (nth 1 (pt-sh (cat "sha256sum " d "/conv_elf | cut -d' ' -f1")))))
+         (s4 (pt-chk s3 "T6.converter-bin-elf-bytes-unchanged" (equal h0 h1) "ELF modified on alias reject"))
+         ;; Converter FIFO non-hang checks (--in, --validate, --bin)
+         (s5 (pt-run-fail s4 "T6.converter-fifo-in-nohang"
+               (cat "timeout 5 env PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/cfifo --out " d "/cf_o1")))
+         (s6 (pt-run-fail s5 "T6.converter-fifo-validate-nohang"
+               (cat "timeout 5 env PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --validate " d "/cfifo")))
+         (s7 (pt-run-fail s6 "T6.converter-fifo-bin-nohang"
+               (cat "timeout 5 env PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --bin " d "/cfifo --in " d "/s1.folded --out " d "/cf_o2")))
+         ;; All 3 boundaries: import-alias, hard-link alias, /dev/null
+         (_imp (write-file (cat d "/helper_mod.aln") "(module helper_mod (export helper_add) (def helper_add ((x i64)) -> i64 (fx+ x 1)))\n"))
+         (_ent (write-file (cat d "/ent_mod.aln") "(import helper_mod :as hm)\n(print (str (hm/helper_add 41)))\n"))
+         (_hl (pt-sh (cat "ln -f " d "/ent_mod.aln " d "/ent_hardlink.aln")))
+         (s8 (pt-run-eq s7 "T6.alias-and-devnull-all-3-boundaries"
+               (cat "h0=$(sha256sum " d "/helper_mod.aln | cut -d' ' -f1) && e0=$(sha256sum " d "/ent_mod.aln | cut -d' ' -f1) && "
+                    "! ./build/alien --pgo-emit-marks " d "/helper_mod.aln --pgo-anchor x64-m4b --file " d "/ent_mod.aln 2>/dev/null && "
+                    "! PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --emit-marks " d "/ent_mod.aln --target x64-m4b --out " d "/helper_mod.aln 2>/dev/null && "
+                    "! ./build/alien --pgo-emit-marks " d "/ent_hardlink.aln --pgo-anchor x64-m4b --file " d "/ent_mod.aln 2>/dev/null && "
+                    "! ./build/alien-compiler --call xa-pgo-emit-marks-cli -- --file " d "/ent_mod.aln --pgo-anchor x64-m4b --out " d "/ent_hardlink.aln 2>/dev/null && "
+                    "! ./build/alien --pgo-emit-marks /dev/null --pgo-anchor x64-m4b --file " d "/ent_mod.aln 2>/dev/null && "
+                    "! ./build/alien-compiler --call xa-pgo-emit-marks-cli -- --file " d "/ent_mod.aln --pgo-anchor x64-m4b --out /dev/null 2>/dev/null && "
+                    "! PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/s1.folded --out /dev/null 2>/dev/null && "
+                    "[ -c /dev/null ] && "
+                    "[ \"$(sha256sum " d "/helper_mod.aln | cut -d' ' -f1)\" = \"$h0\" ] && "
+                    "[ \"$(sha256sum " d "/ent_mod.aln | cut -d' ' -f1)\" = \"$e0\" ]") 0))
+         (n255 (cat (pt-rep-str "a" 248 nil) ".alnpgo")))
+    (pt-run-eq s8 "T6.umask0300-and-namemax255-mode0600"
+      (cat "(umask 0300 && ./build/alien --pgo-emit-marks " d "/" n255 " --pgo-anchor x64-m4b --file " d "/t1_app.aln) && "
+           "[ \"$(stat -c %a " d "/" n255 ")\" = \"600\" ] && "
+           "(umask 0300 && ./build/alien-compiler --call xa-pgo-emit-marks-cli -- --file " d "/t1_app.aln --pgo-anchor x64-m4b --out " d "/dir_0300.alnpgo) && "
+           "[ \"$(stat -c %a " d "/dir_0300.alnpgo)\" = \"600\" ] && "
+           "(umask 0300 && PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln --in " d "/s1.folded --out " d "/conv_0300.alnpgo) && "
+           "[ \"$(stat -c %a " d "/conv_0300.alnpgo)\" = \"600\" ]") 0)))
+
+;; T6 (Part 1B): Converter strict CLI & parser parity matrix (duplicates, cross-mode, flag-like values, =-form, bad inputs).
+(def- pt-run-t6-conv-strict ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((conv "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln")
+         (sent (cat d "/conv_s_sent"))
+         (_ws (write-file sent "UNTOUCHED"))
+         (_df (write-file (cat d "/-dash_in.folded") "main;hot 500\n"))
+         (s0 (pt-run-fail-sent st "T6.conv-reject-dup-out"
+               (cat conv " --in " d "/s1.folded --out " sent " --out " d "/dup_b") sent))
+         (s1 (pt-run-fail-sent s0 "T6.conv-reject-dup-out-eq"
+               (cat conv " --in=" d "/s1.folded --out=" sent " --out=" d "/dup_b") sent))
+         (s2 (pt-run-fail-sent s1 "T6.conv-reject-dup-merge"
+               (cat conv " --in " d "/s1.folded --merge --merge --out " sent) sent))
+         (s3 (pt-run-fail s2 "T6.conv-reject-cross-validate-merge"
+               (cat conv " --validate " d "/v_crlf_ff.alnpgo --merge")))
+         (s4 (pt-run-fail-sent s3 "T6.conv-reject-cross-emit-merge"
+               (cat conv " --emit-marks " d "/t1_app.aln --target x64-m4b --out " sent " --merge") sent))
+         (s5 (pt-run-fail-sent s4 "T6.conv-reject-cross-transform-target"
+               (cat conv " --in " d "/s1.folded --target x64-m4b --out " sent) sent))
+         (s6 (pt-run-fail-sent s5 "T6.conv-reject-cross-mixed-approx"
+               (cat conv " --in " d "/s1.folded --allow-mixed-units --approx-merge --out " sent) sent))
+         (s7 (pt-run-fail s6 "T6.conv-reject-flaglike-out-val"
+               (cat conv " --in " d "/s1.folded --out --merge")))
+         (s8 (pt-run-fail-sent s7 "T6.conv-reject-flaglike-in-val"
+               (cat conv " --in --merge --out " sent) sent))
+         (s9 (pt-run-fail s8 "T6.conv-reject-flaglike-validate-val"
+               (cat conv " --validate --merge")))
+         (s10 (pt-run-eq s9 "T6.conv-accept-equals-form-and-leading-dash"
+                (cat conv " --in=" d "/s1.folded --out=" d "/eq_ok.alnpgo && "
+                     conv " --validate=" d "/eq_ok.alnpgo >/dev/null && "
+                     "(cd " d " && PATH=\"" (sys-getcwd) "/build:$PATH\" " (sys-getcwd) "/tools/scripts/alien-pgo-profile.aln --in=-dash_in.folded --out=-dash_out.alnpgo && "
+                     "PATH=\"" (sys-getcwd) "/build:$PATH\" " (sys-getcwd) "/tools/scripts/alien-pgo-profile.aln --validate=-dash_out.alnpgo >/dev/null)") 0))
+         (s11 (pt-run-fail s10 "T6.conv-reject-raw-0x80" (cat conv " --validate " d "/h_raw80")))
+         (s12 (pt-run-fail s11 "T6.conv-reject-cr-without-lf" (cat conv " --validate " d "/h_creof")))
+         (s13 (pt-run-fail s12 "T6.conv-reject-crlf-only-blank" (cat conv " --validate " d "/h_crlf_only")))
+         (s14 (pt-run-fail s13 "T6.conv-reject-nonminimal-pct41" (cat conv " --validate " d "/h_pct41")))
+         (s15 (pt-run-fail-sent s14 "T6.conv-reject-json-float" (cat conv " --in " d "/h_jflt --out " sent) sent))
+         (s16 (pt-run-fail-sent s15 "T6.conv-reject-json-surrogate" (cat conv " --in " d "/h_jsurr --out " sent) sent))
+         (s17 (pt-run-fail-sent s16 "T6.conv-reject-json-unknown-key" (cat conv " --in " d "/h_jkey --out " sent) sent)))
+    (pt-run-fail-sent s17 "T6.conv-reject-json-dup-key" (cat conv " --in " d "/h_jdupk --out " sent) sent)))
+
+;; Format a non-negative integer v as lowercase hexadecimal without leading zeros ("0" for 0).
+(def- pt-hex-u64-l ((v i64) (acc (list str))) -> str
+  (if (fx<= v 0)
+    (if (null acc) "0" (bytes-concat acc))
+    (let ((d (fxand v 15)))
+      (pt-hex-u64-l (fxshr v 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+;; Find the start virtual address of symbol want in a prof/elf-symtab vector, or -1 if absent.
+(def- pt-find-sym-va ((tab (vec (pair i64 str))) (i i64) (n i64) (want str)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((equal (cdr (at tab i)) want) (car (at tab i)))
+    (t (pt-find-sym-va tab (fx+ i 1) n want))))
+
+;; Build a minimal valid 192-byte static ELF64 image with one PT_LOAD segment and optional empty BTBL2 terminator.
+(def- pt-make-no-user-elf ((with-empty-btbl2 bool)) -> str
+  (let ((base 4194304)
+        (z8 (bytes-u64 0)))
+    (bytes-concat
+      (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (pt-rep-str (bytes-byte 0) 9 nil)
+            (sub (bytes-u32 2) 0 2) (sub (bytes-u32 62) 0 2) (bytes-u32 1)
+            (bytes-u64 (fx+ base 128)) (bytes-u64 64) z8 (bytes-u32 0)
+            (sub (bytes-u32 64) 0 2) (sub (bytes-u32 56) 0 2) (sub (bytes-u32 1) 0 2)
+            (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2)
+            (bytes-u32 1) (bytes-u32 5) z8 (bytes-u64 base) (bytes-u64 base)
+            (bytes-u64 192) (bytes-u64 192) (bytes-u64 4096)
+            z8 z8
+            (if with-empty-btbl2
+              (bytes-concat (list z8 (bytes-u64 1112817987) z8 z8 z8))
+              (bytes-concat (list z8 z8 z8 z8 z8)))
+            z8))))
+
+;; T6 (Part 1C): Real compiled Alien ELF64 (BTBL3) perf symbolization + fail-closed rejection on bad/non-Alien --bin.
+(def- pt-run-t6-bin-symtab ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((conv "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln")
+         (bin-p (cat d "/b_x64"))
+         (sent (cat d "/btbl2_sent"))
+         (_ws (write-file sent "UNTOUCHED"))
+         (img (read-file bin-p))
+         (tab (match (prof/elf-symtab img) ((r/Ok v) v) ((r/Err _e) (vec))))
+         (va-loop (pt-find-sym-va tab 0 (vec-len tab) "loop_fn"))
+         (va-h1 (pt-find-sym-va tab 0 (vec-len tab) "h1"))
+         (s0 (pt-chk st "T6.btbl3-elf-symtab-real-compiled-elf"
+               (and (fx> (vec-len tab) 2) (fx> va-loop 0) (fx> va-h1 0))
+               (cat "n=" (str (vec-len tab)) " va_loop=" (str va-loop) " va_h1=" (str va-h1))))
+         (perf-p (cat d "/btbl2_perf.script"))
+         (out-p (cat d "/btbl2_out.alnpgo"))
+         (_wp (write-file perf-p
+                (cat "b_x64 1234 1.000000: 1 cpu-clock:\n"
+                     "\t" (pt-hex-u64-l (fx+ va-h1 1) nil) " [unknown] (" bin-p ")\n"
+                     "\t" (pt-hex-u64-l (fx+ va-loop 1) nil) " [unknown] (" bin-p ")\n\n"
+                     "b_x64 1234 1.001000: 1 cpu-clock:\n"
+                     "\t" (pt-hex-u64-l (fx+ va-loop 1) nil) " [unknown] (" bin-p ")\n")))
+         (s1 (pt-run-eq s0 "T6.converter-bin-btbl3-symbolizes-real-elf"
+               (cat conv " --bin " bin-p " --in " perf-p " --out " out-p " && "
+                    conv " --validate " out-p " >/dev/null && "
+                    "grep -q '^f loop_fn [1-9]' " out-p " && "
+                    "grep -q '^f h1 [1-9]' " out-p " && "
+                    "grep -q '^c loop_fn h1 [1-9]' " out-p " && "
+                    "! grep -q '^f \\[unknown\\]' " out-p) 0))
+         (corrupt-p (cat d "/corrupt.bin"))
+         (nonalien-p (cat d "/non_alien.elf"))
+         (emptybt-p (cat d "/empty_btbl2.elf"))
+         (_wc (write-file corrupt-p "NOT_AN_ELF_BINARY_PAYLOAD"))
+         (_wn (write-file nonalien-p (pt-make-no-user-elf nil)))
+         (_we (write-file emptybt-p (pt-make-no-user-elf t)))
+         (s2 (pt-run-fail-sent s1 "T6.converter-bin-corrupt-fails-closed"
+               (cat conv " --bin " corrupt-p " --in " perf-p " --out " sent) sent))
+         (s3 (pt-run-fail-sent s2 "T6.converter-bin-non-alien-elf-fails-closed"
+               (cat conv " --bin " nonalien-p " --in " perf-p " --out " sent) sent)))
+    (pt-run-fail-sent s3 "T6.converter-bin-empty-btbl2-fails-closed"
+      (cat conv " --bin " emptybt-p " --in " perf-p " --out " sent) sent)))
+
+;; T6 (Part 2): Complete CLI and direct-entry fail-closed rejection matrix with strict exit 1 + diagnostic assertions.
+(def- pt-run-t6-cli ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((src (cat d "/t1_app.aln"))
+         (prof (cat d "/real.alnpgo"))
+         (sent (cat d "/t6_sent"))
+         (_ws (write-file sent "UNTOUCHED"))
+         (_mf (write-file (cat d "/-dash.alnpgo") "alnpgo 1 unit=cycles\nf f 20\n"))
+         (_wo (write-file (cat d "/obj_guard.aln") "(def f ((x i64)) -> i64 (fx+ x 1))\n"))
+         (s0 (pt-run-fail-sent st "T6.cli-reject-O1" (cat "./build/alien -O1 --pgo-profile " prof " --file " src " --bin " sent) sent))
+         (s1 (pt-run-fail-sent s0 "T6.cli-reject-O0" (cat "./build/alien -O0 --pgo-profile " prof " --file " src " --bin " sent) sent))
+         (s1b (pt-run-eq s1 "T6.cli-Os-valid-without-pgo-x64-and-a64"
+                (cat "./build/alien -Os --file " src " --bin " d "/t6_os_x64 && [ \"$(" d "/t6_os_x64)\" = \"42\" ] && "
+                     "./build/alien --target aarch64-linux -Os --file " src " --bin " d "/t6_os_a64") 0))
+         (s2 (pt-run-fail-sent s1b "T6.cli-reject-Os" (cat "./build/alien -Os --pgo-profile " prof " --file " src " --bin " sent) sent))
+         (s2b (pt-run-fail-sent s2 "T6.cli-reject-a64-Os"
+                (cat "./build/alien --target aarch64-linux -Os --pgo-profile " prof " --file " src " --bin " sent) sent))
+         (s2c (pt-run-fail-sent s2b "T6.dir-reject-obj-a64-Os"
+                (cat "./build/alien-compiler --call xa-compile-air-obj-cli -- --target aarch64-linux -Os --pgo-profile=" prof " --file " src " --out-obj " sent) sent))
+         (s3 (pt-run-fail s2c "T6.cli-reject-emit-air" (cat "./build/alien --emit-air -O2 --pgo-profile " prof " --file " src)))
+         (s4 (pt-run-fail s3 "T6.cli-reject-bare-anchor" (cat "./build/alien --pgo-anchor x64-m4b --file " src)))
+         (s5 (pt-run-fail s4 "T6.cli-reject-marks-no-anchor" (cat "./build/alien --pgo-emit-marks " d "/x.alnpgo --file " src)))
+         (s6 (pt-run-fail-sent s5 "T6.dir-reject-m4b-eval"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-eval --aln-file-arg " src " --out-elf " sent " -- --pgo-profile=" prof) sent))
+         (s7 (pt-run-fail-sent s6 "T6.dir-reject-a64-eval"
+               (cat "./build/alien-compiler --call xa-compile-air-a64-to-elf-eval --aln-file-arg " src " --out-elf " sent " -- --pgo-profile=" prof) sent))
+         (s8 (pt-run-fail s7 "T6.dir-reject-unix-daemon-no-sock"
+               (cat "./build/alien-compiler --call xa-unix-daemon-serve-air --args '(\"" d "/uxd.sock\")' -- --pgo-profile=" prof)))
+         (s9 (pt-chk s8 "T6.unix-daemon-sock-not-created" (not (sh/exists-p (cat d "/uxd.sock"))) "uxd.sock created on error"))
+         (s10 (pt-run-fail-sent s9 "T6.dir-reject-verify-ir-order"
+                (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " src " --out-elf " sent " -- --pgo-profile=" prof " --verify-ir") sent))
+         (s11 (pt-run-fail-sent s10 "T6.dir-reject-acr-verify-ir"
+                (cat "./build/alien-compiler --call xa-acr-compile-elf-o2-packed --aln-file-arg " src " --out-elf " sent " -- --verify-ir --pgo-profile=" prof) sent))
+         (s12 (pt-run-fail-sent s11 "T6.dir-reject-strict-and-notc"
+                (cat "./build/alien-compiler --call xa-compile-air-obj-cli -- --target x86-64-linux -O2 --strict-types --no-typecheck --pgo-profile=" prof " --file " src " --out-obj " sent) sent))
+         (s13 (pt-run-fail-sent s12 "T6.dir-reject-emit-lib-rt"
+                (cat "./build/alien-compiler --call xa-compile-air-obj-cli -- --target x86-64-linux -O2 --emit-lib-rt --pgo-profile=" prof " --out-obj " sent) sent))
+         (s14 (pt-run-fail-sent s13 "T6.dir-reject-freestanding"
+                (cat "./build/alien-compiler --call xa-compile-air-obj-cli -- --target x86-64-none -O2 --pgo-profile=" prof " --file " d "/obj_guard.aln --out-obj " sent) sent))
+         (s15 (pt-run-fail s14 "T6.dir-reject-a64-s-mir"
+                (cat "./build/alien-compiler --call xa-dump-air-a64-s-mir-to --aln-file-arg " d "/obj_guard.aln --args '(\"" d "/bad_s.mir\")' -- --pgo-profile=" prof)))
+         (s16 (pt-run-fail-sent s15 "T6.dir-reject-acr-x64-obj"
+                (cat "./build/alien-compiler --call xa-acr-compile-x64-obj-cli -- --target x86-64-linux-android -O2 --pgo-profile=" prof " --file " d "/obj_guard.aln --out-obj " sent) sent))
+         (s17 (pt-run-fail-sent s16 "T6.dir-reject-acr-a64-obj"
+                (cat "./build/alien-compiler --call xa-acr-compile-a64-obj-cli -- --target aarch64-apple-darwin -O2 --pgo-profile=" prof " --file " d "/obj_guard.aln --out-obj " sent) sent)))
+    (pt-run-eq s17 "T6.cli-leading-dash-equals-form-ok"
+      (cat "(cd " d " && " (sys-getcwd) "/build/alien -O2 --pgo-profile=-dash.alnpgo --file t1_app.aln --bin dash_ok && [ \"$(./dash_ok)\" = \"42\" ])") 0)))
+
+;; Build Sol H1 cold-only caller debit fixture: skipping cold `c_cold` frees room to inline larger neutral `c_neut`.
+(def- pt-make-h1-fixture ((n-pad i64)) -> str
+  (let* ((cold-b (pt-make-irred-let 50))
+         (neut-b (pt-make-irred-let 170))
+         (big-b (pt-make-irred-let 240))
+         (pad-b (pt-make-irred-let 100))
+         (pads (pt-make-pad-fns 0 n-pad 100 pad-b nil))
+         (sum-pads (pt-make-sum-calls n-pad "pad_" "1 7")))
+    (cat "(def c_cold ((x i64) (y i64)) -> i64 (if (fx> x 0) " cold-b " (fx+ x y)))\n"
+         "(def c_neut ((x i64) (y i64)) -> i64 (if (fx> x 0) " neut-b " (fx- x y)))\n"
+         "(def hot_big ((x i64) (y i64)) -> i64 (if (fx> x 0) " big-b " (fx+ x (fx+ y 1))))\n"
+         "(def cold_only ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ (c_cold x y) (fx+ (c_neut x y) (cold_only (fx- x 1) (fx+ y 1))))))\n"
+         "(def drv_hot2 ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ (hot_big x y) (drv_hot2 (fx- x 1) (fx+ y 1)))))\n"
+         pads
+         "(print (str (fx+ (cold_only 2 5) (fx+ (drv_hot2 2 5) " sum-pads "))))\n")))
+
+;; Generate `n` recursive `pad_0..pad_{n-1}` functions (typed or untyped) in O(n) time for M1 seq-vs-par parity.
+(def- pt-make-m1-pads ((i i64) (n i64) (typed bool) (body-s str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((sig (if typed " ((x i64) (y i64)) -> i64 " " (x y) ")))
+      (pt-make-m1-pads (fx+ i 1) n typed body-s
+        (cons (cat "(def pad_" (str i) sig "(if (fx<= x 0) y (fx+ " body-s " (pad_" (str i) " (fx- x 1) (fx+ y 1)))))\n") acc)))))
+
+;; Build `>= 64`-fn M1 fixture where `drv_hi` exhausts `+10%` room and fallback `drv_lo` (`sfn == orig`) holds foldable AIR-H ops.
+(def- pt-make-m1-fixture ((typed bool) (hot-lo-ops i64)) -> str
+  (let* ((hi-b (pt-make-irred-let 280))
+         (lo-b (pt-make-irred-let hot-lo-ops))
+         (pad-b (pt-make-irred-let 42))
+         (sig (if typed " ((x i64) (y i64)) -> i64 " " (x y) "))
+         (pads (pt-make-m1-pads 0 64 nil pad-b nil))
+         (sum-pads (pt-make-sum-calls 64 "pad_" "k m")))
+    (cat "(def hot_hi" sig "(if (fx> x 0) " hi-b " (fx+ x y)))\n"
+         "(def hot_lo" sig "(if (fx> x 0) " lo-b " (fx- x y)))\n"
+         "(def drv_hi" sig "(if (fx<= x 0) y (fx+ (hot_hi x y) (drv_hi (fx- x 1) (fx+ y 1)))))\n"
+         "(def drv_lo" sig "(if (fx<= x 0) (fx+ y 0) (fx+ (hot_lo (fx+ x 0) y) (drv_lo (fx- x 1) (fx+ y 1)))))\n"
+         pads
+         "(let ((k (len (str 12))) (m (len (str 12345)))) (print (str (fx+ (drv_hi k m) (fx+ (drv_lo k m) " sum-pads ")))))\n")))
+
+;; Generate `n` interleaved `alpha_fn_i` and `beta_fn_i` recursive functions for Wasm32 `--wasm-compact` gzip tests.
+(def- pt-make-m4-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (pt-make-m4-fns (fx+ i 1) n
+      (cons (cat "(def alpha_fn_" (str i) " ((x i64) (c i64)) -> i64 (if (fx<= c 0) (fx+ (fx* x 3) " (str i)
+                 ") (alpha_fn_" (str i) " (fx+ x (fxand c 7)) (fx- c 1))))\n"
+                 "(def beta_fn_" (str i) " ((x i64) (c i64)) -> i64 (if (fx<= c 0) (fx- (fx* x 5) " (str i)
+                 ") (beta_fn_" (str i) " (fx+ x (fxand c 3)) (fx- c 1))))\n") acc))))
+
+;; Generate varying-frequency calls to `alpha_fn_i`/`beta_fn_i` (`2 + (i % 5)` each) for Wasm32 `--wasm-compact` gzip tests.
+(def- pt-make-m4-calls ((i i64) (n i64) (j i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx>= j (fx+ 2 (fxmod i 5))) (pt-make-m4-calls (fx+ i 1) n 0 acc))
+    (t (pt-make-m4-calls i n (fx+ j 1)
+         (cons (cat "(beta_fn_" (str i) " (fx+ k " (str j) ") 1)")
+           (cons (cat "(alpha_fn_" (str i) " (fx+ k " (str j) ") 1)") acc))))))
+
+;; Build a valid static ELF64 image with truncated BTBL2 (`mode=0`: 16B rec + 8B partial rec; `mode=1`: `(0, !=0)` rec).
+(def- pt-make-trunc-btbl2-elf ((mode i64)) -> str
+  (let* ((base 4194304)
+         (z8 (bytes-u64 0))
+         (sz (if (fx= mode 0) 216 240))
+         (tail (if (fx= mode 0)
+                 (bytes-u64 (fx+ base 128))
+                 (bytes-concat (list z8 (bytes-u64 (fx+ base 136)) z8 z8)))))
+    (bytes-concat
+      (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (pt-rep-str (bytes-byte 0) 9 nil)
+            (sub (bytes-u32 2) 0 2) (sub (bytes-u32 62) 0 2) (bytes-u32 1)
+            (bytes-u64 (fx+ base 136)) (bytes-u64 64) z8 (bytes-u32 0)
+            (sub (bytes-u32 64) 0 2) (sub (bytes-u32 56) 0 2) (sub (bytes-u32 1) 0 2)
+            (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2)
+            (bytes-u32 1) (bytes-u32 5) z8 (bytes-u64 base) (bytes-u64 base)
+            (bytes-u64 sz) (bytes-u64 sz) (bytes-u64 4096)
+            z8 "fn0" (pt-rep-str (bytes-byte 0) 5 nil) z8 z8 z8 z8
+            z8 (bytes-u64 1112817987) z8
+            (bytes-u64 (fx+ base 128)) (bytes-u64 (fx+ base 136))
+            tail))))
+
+;; Round-3 AIR-H regression oracles: Sol H1 (cold-only caller debit accounting) and Neon/Opus/Sol M1 (seq vs par16 exact parity).
+(def- pt-run-r3-airh-oracles ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((_whs (write-file (cat d "/r3_h1_sm.aln") (pt-make-h1-fixture 0)))
+         (_whm (write-file (cat d "/r3_h1_md.aln") (pt-make-h1-fixture 25)))
+         (_wp1 (write-file (cat d "/r3_h1_cold.alnpgo") "alnpgo 1 unit=cycles\nf cold_only 20\nf c_cold 0\n"))
+         (_wp2 (write-file (cat d "/r3_h1_ctrl.alnpgo")
+                 "alnpgo 1 unit=cycles\nf cold_only 20\nf drv_hot2 18\nf hot_big 18\nc drv_hot2 hot_big 18\n"))
+         (_wp3 (write-file (cat d "/r3_h1_both.alnpgo")
+                 "alnpgo 1 unit=cycles\nf cold_only 20\nf c_cold 0\nf drv_hot2 18\nf hot_big 18\nc drv_hot2 hot_big 18\n"))
+         (s0 (pt-run-eq st "R3.h1-cold-only-caller-debit-accounting"
+               (cat "./build/alien --emit-air-l -O2 --file " d "/r3_h1_sm.aln --out " d "/r3_hs_st.airl && "
+                    "! grep -q 'call.*c_cold' " d "/r3_hs_st.airl && "
+                    "./build/alien --emit-air-l -O2 --pgo-profile " d "/r3_h1_cold.alnpgo --file " d "/r3_h1_sm.aln --out " d "/r3_hs_pg.airl && "
+                    "! grep -q 'call.*c_cold' " d "/r3_hs_pg.airl && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_h1_sm.aln"
+                    " --args '(\"" d "/r3_hs_m4b.elf\" \"" d "/r3_hs_m4b.d\" t)' -- --pgo-profile=" d "/r3_h1_cold.alnpgo >/dev/null && "
+                    "awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2{print}' " d "/r3_hs_m4b.d > " d "/r3_hs_m4b.airl && "
+                    "! grep -q 'call.*c_cold' " d "/r3_hs_m4b.airl && "
+                    "./build/alien --emit-air-l -O2 --pgo-profile " d "/r3_h1_ctrl.alnpgo --file " d "/r3_h1_md.aln --out " d "/r3_hm_ctrl.airl && "
+                    "! grep -q 'call.*hot_big' " d "/r3_hm_ctrl.airl && ! grep -q 'call.*c_cold' " d "/r3_hm_ctrl.airl && "
+                    "./build/alien --emit-air-l -O2 --pgo-profile " d "/r3_h1_both.alnpgo --file " d "/r3_h1_md.aln --out " d "/r3_hm_both.airl && "
+                    "grep -q 'call.*c_cold' " d "/r3_hm_both.airl && ! grep -q 'call.*c_neut' " d "/r3_hm_both.airl && grep -q 'call.*hot_big' " d "/r3_hm_both.airl && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_h1_md.aln"
+                    " --args '(\"" d "/r3_hm_m4b.elf\" \"" d "/r3_hm_m4b.d\" t)' -- --pgo-profile=" d "/r3_h1_both.alnpgo >/dev/null && "
+                    "awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2{print}' " d "/r3_hm_m4b.d > " d "/r3_hm_m4b.airl && "
+                    "grep -q 'call.*c_cold' " d "/r3_hm_m4b.airl && ! grep -q 'call.*c_neut' " d "/r3_hm_m4b.airl && grep -q 'call.*hot_big' " d "/r3_hm_m4b.airl && "
+                    "./build/alien -O2 --file " d "/r3_h1_md.aln --bin " d "/r3_hm_st.elf && chmod +x " d "/r3_hm_m4b.elf && "
+                    "[ \"$(" d "/r3_hm_st.elf)\" = \"$(" d "/r3_hm_m4b.elf)\" ]") 0))
+         (_wm1t (write-file (cat d "/r3_m1_t.aln") (pt-make-m1-fixture t 280)))
+         (_wm1u (write-file (cat d "/r3_m1_u.aln") (pt-make-m1-fixture nil 280)))
+         (_wm1a (write-file (cat d "/r3_m1_af.aln") (pt-make-m1-fixture nil 360)))
+         (_wm1p (write-file (cat d "/r3_m1.alnpgo")
+                  "alnpgo 1 unit=cycles\nf drv_hi 20\nf hot_hi 20\nf drv_lo 18\nf hot_lo 18\nc drv_hi hot_hi 20\nc drv_lo hot_lo 18\n"))
+         (_wm1ap (write-file (cat d "/r3_m1_af.alnpgo")
+                   "alnpgo 1 unit=cycles\nf drv_lo 18\nf hot_lo 18\nc drv_lo hot_lo 18\n"))
+         (s1 (pt-run-eq s0 "R3.m1-seq-vs-par16-typed-fallback-nofold-and-parity"
+               (cat "./build/alien --emit-air-l -O2 --pgo-profile " d "/r3_m1.alnpgo --file " d "/r3_m1_t.aln --out " d "/r3_m1t_seq.airl && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_m1_t.aln"
+                    " --args '(\"" d "/r3_m1t_par.elf\" \"" d "/r3_m1t_par.d\" t)' -- --pgo-profile=" d "/r3_m1.alnpgo >/dev/null && "
+                    "awk '/^\\(air-module /{m++} m==1{print} m==2{exit}' " d "/r3_m1t_par.d > " d "/r3_m1t_par.airh && "
+                    "awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2{print}' " d "/r3_m1t_par.d > " d "/r3_m1t_par.airl && "
+                    "! awk '/^  \\(func drv_hi /{p=1} /^  \\(func / && !/^  \\(func drv_hi /{p=0} p' " d "/r3_m1t_par.airh | grep -q '(jump body_0 ' && "
+                    "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_par.airh | grep -q '(jump body_0 ' && "
+                    "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_par.airh | grep -q '(h\\.fx\\.add bp_3 ' && "
+                    "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_seq.airl > " d "/r3_s_lo && "
+                    "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1t_par.airl > " d "/r3_p_lo && "
+                    "cmp -s " d "/r3_s_lo " d "/r3_p_lo && "
+                    "./build/alien-ir-verify --image " d "/r3_m1t_par.elf --air-file " d "/r3_m1t_par.d >/dev/null && "
+                    "./build/alien -O2 --file " d "/r3_m1_t.aln --bin " d "/r3_m1t_st.elf && chmod +x " d "/r3_m1t_par.elf && "
+                    "[ \"$(" d "/r3_m1t_st.elf)\" = \"$(" d "/r3_m1t_par.elf)\" ]") 0)))
+    (pt-run-eq s1 "R3.m1-seq-vs-par16-all69fns-exact-airl-and-all-fallback"
+      (cat "./build/alien --emit-air-l -O2 --pgo-profile " d "/r3_m1.alnpgo --file " d "/r3_m1_u.aln --out " d "/r3_m1u_seq.airl && "
+           "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_m1_u.aln"
+           " --args '(\"" d "/r3_m1u_par.elf\" \"" d "/r3_m1u_par.d\" t)' -- --pgo-profile=" d "/r3_m1.alnpgo >/dev/null && "
+           "awk '/^\\(air-module /{m++} m==1{print} m==2{exit}' " d "/r3_m1u_par.d > " d "/r3_m1u_par.airh && "
+           "awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2{print}' " d "/r3_m1u_par.d > " d "/r3_m1u_par.airl && "
+           "awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' " d "/r3_m1u_par.airh | grep -q '(h\\.fx\\.add y v2)' && "
+           "sed '$s/)$//' " d "/r3_m1u_seq.airl | awk '/^  \\(func /{fn=$2} fn{print fn \"\\t\" NR \"\\t\" $0}' | sort -k1,1 -k2,2n | cut -f3- > " d "/r3_u_seq.s && "
+           "sed '$s/)$//' " d "/r3_m1u_par.airl | awk '/^  \\(func /{fn=$2} fn{print fn \"\\t\" NR \"\\t\" $0}' | sort -k1,1 -k2,2n | cut -f3- > " d "/r3_u_par.s && "
+           "cmp -s " d "/r3_u_seq.s " d "/r3_u_par.s && "
+           "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " d "/r3_m1_af.aln"
+           " --args '(\"" d "/r3_m1af.elf\" \"" d "/r3_m1af.d\" t)' -- --pgo-profile=" d "/r3_m1_af.alnpgo >/dev/null && "
+           "awk '/^\\(air-module /{m++} m==1{print} m==2{exit}' " d "/r3_m1af.d | awk '/^  \\(func drv_lo /{p=1} /^  \\(func / && !/^  \\(func drv_lo /{p=0} p' | grep -q '(h\\.fx\\.add y v2)' && "
+           "./build/alien -O2 --file " d "/r3_m1_af.aln --bin " d "/r3_m1af_st.elf && chmod +x " d "/r3_m1af.elf && "
+           "[ \"$(" d "/r3_m1af_st.elf)\" = \"$(" d "/r3_m1af.elf)\" ]") 0)))
+
+;; Round-3 Wasm32 compact gzip (M4), AArch64 MIR top-fn pin (M3), converter M5/M6, CLI M7, and line-3 error L2 oracles.
+(def- pt-run-r3-wasm-a64-cli ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((nd (sh/which "node"))
+         (wjs (cat d "/wasi_run.js"))
+         (conv "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln")
+         (sent (cat d "/r3_sent"))
+         (_ws (write-file sent "UNTOUCHED"))
+         ;; Opus M4: >128-fn Wasm32 --wasm-compact with 1 hot ICF alias; gzip non-regression + hot alias < 128
+         (m4-calls (append (list "(m4_canon k)" "(m4_alias k)") (pt-make-m4-calls 0 70 0 nil)))
+         (_wm4 (write-file (cat d "/r3_m4.aln")
+                 (cat (pt-make-m4-fns 0 70 nil)
+                      "(def m4_leaf ((x i64) (c i64)) -> i64 (if (fx<= c 0) (fx+ x 777) (m4_leaf (fx+ x (fxand c 3)) (fx- c 1))))\n"
+                      "(def m4_canon ((x i64)) -> i64 (fx+ (m4_leaf x 3) (fx+ (m4_leaf (fx+ x 1) 2) (fx* x 13))))\n"
+                      "(def m4_alias ((x i64)) -> i64 (fx+ (m4_leaf x 3) (fx+ (m4_leaf (fx+ x 1) 2) (fx* x 13))))\n"
+                      "(def run_m4 ((k i64)) -> i64 " (pt-wrap-fxplus m4-calls) ")\n(print (str (run_m4 3)))\n")))
+         (_wm4p (write-file (cat d "/r3_m4_1hot.alnpgo") "alnpgo 1 unit=cycles\nf m4_alias 20\n"))
+         (_cm4 (pt-sh (cat "./build/alien -O2 --target wasm32-wasi --wasm-compact --file " d "/r3_m4.aln --out-obj " d "/r3_m4_st.wasm && "
+                           "./build/alien -O2 --target wasm32-wasi --wasm-compact --verify-ir --pgo-profile " d "/r3_m4_1hot.alnpgo --file " d "/r3_m4.aln --out-obj " d "/r3_m4_pg.wasm")))
+         (m4-stc (pt-wasm-fn-info (cat d "/r3_m4_st.wasm") "m4_canon"))
+         (m4-sta (pt-wasm-fn-info (cat d "/r3_m4_st.wasm") "m4_alias"))
+         (m4-pgc (pt-wasm-fn-info (cat d "/r3_m4_pg.wasm") "m4_canon"))
+         (m4-pga (pt-wasm-fn-info (cat d "/r3_m4_pg.wasm") "m4_alias"))
+         (gz-r (pt-sh (cat "sg=$(gzip -9 -c " d "/r3_m4_st.wasm | wc -c) && pg=$(gzip -9 -c " d "/r3_m4_pg.wasm | wc -c) && "
+                           "ws=$(gzip -9 -c " d "/wicf_st.wasm | wc -c) && wp=$(gzip -9 -c " d "/wicf_pgo.wasm | wc -c) && "
+                           "[ \"$pg\" -le $((sg + 64)) ] && [ \"$wp\" -le $((ws + 64)) ] && printf '%s %s %s %s' \"$sg\" \"$pg\" \"$ws\" \"$wp\"")))
+         (s0 (pt-chk st "R3.m4-wasm32-compact-1hot-gzip-nonregression"
+               (and (fx= (nth 0 _cm4) 0) (fx= (nth 0 gz-r) 0)
+                    (fx> (car m4-stc) 128) (fx> (cdr m4-stc) 128) (fx= (cdr m4-sta) -1)
+                    (fx>= (cdr m4-pga) 0) (fx< (cdr m4-pga) 128) (fx= (cdr m4-pgc) -1))
+               (cat "rc=" (str (nth 0 _cm4)) " gz_rc=" (str (nth 0 gz-r)) " gz=" (nth 1 gz-r)
+                    " st_c=" (str (cdr m4-stc)) " pg_a=" (str (cdr m4-pga)) " pg_c=" (str (cdr m4-pgc)))))
+         (s1 (if (null nd)
+               (pt-skip s0 "R3.m4-wasm32-compact-1hot-node-validate-exec" "node not found")
+               (pt-run-eq s0 "R3.m4-wasm32-compact-1hot-node-validate-exec"
+                 (cat "o0=$(" nd " --no-warnings " wjs " " d "/r3_m4_st.wasm) && "
+                      "o1=$(" nd " --no-warnings " wjs " " d "/r3_m4_pg.wasm) && [ -n \"$o0\" ] && [ \"$o0\" = \"$o1\" ]") 0)))
+         ;; Sol M3: AArch64 MIR dump keeps __air_top_init pinned at its original slot even when profiled hot
+         (s2 (pt-run-eq s1 "R3.m3-a64-mir-dump-topfn-pinning"
+               (cat "./build/alien-compiler --call xa-dump-air-a64-mir-o2-to --aln-file-arg " d "/tie2.aln --args '(\"" d "/r3_a64_st.mir\")' >/dev/null && "
+                    "./build/alien-compiler --call xa-dump-air-a64-mir-o2-to --aln-file-arg " d "/tie2.aln --args '(\"" d "/r3_a64_pg.mir\")' -- --pgo-profile=" d "/tie2.alnpgo >/dev/null && "
+                    "./build/alien-ir-verify --arch aarch64 --strict-binding --air-file " d "/r3_a64_pg.mir >/dev/null && "
+                    "st_al=$(awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2 && /^  \\(func /{printf \"%s \", $2}' " d "/r3_a64_st.mir) && "
+                    "pg_al=$(awk '/^\\(air-module /{m++} m==2 && /^\\($/{exit} m==2 && /^  \\(func /{printf \"%s \", $2}' " d "/r3_a64_pg.mir) && "
+                    "[ \"$st_al\" = \"a_lo b_lo b_mid b_hi a_mid a_hi z_cold __air_top_init \" ] && "
+                    "[ \"$pg_al\" = \"a_lo a_mid a_hi b_lo b_mid b_hi z_cold __air_top_init \" ] && "
+                    "st_m=$(awk '/^\\(\"[^\"]+\" /{gsub(/^\\(\"|\"$/,\"\",$1); printf \"%s \", $1}' " d "/r3_a64_st.mir) && "
+                    "pg_m=$(awk '/^\\(\"[^\"]+\" /{gsub(/^\\(\"|\"$/,\"\",$1); printf \"%s \", $1}' " d "/r3_a64_pg.mir) && "
+                    "[ \"$st_m\" != \"$pg_m\" ] && "
+                    "[ \"$(printf '%s' \"$pg_m\" | awk '{print $NF}')\" = \"xfn___air_top_init\" ]") 0))
+         ;; Sol M5 & M6: truncated BTBL2 ELF + --approx-merge --bin fail closed preserving sentinel
+         (tp-p (cat d "/r3_trunc_part.elf"))
+         (tz-p (cat d "/r3_trunc_zterm.elf"))
+         (_wtp (write-file tp-p (pt-make-trunc-btbl2-elf 0)))
+         (_wtz (write-file tz-p (pt-make-trunc-btbl2-elf 1)))
+         (s3 (pt-run-fail-sent-sub s2 "R3.m5a-trunc-btbl2-partial-fails-closed"
+               (cat conv " --bin " tp-p " --in " d "/btbl2_perf.script --out " sent) sent "truncated BTBL2"))
+         (s4 (pt-run-fail-sent-sub s3 "R3.m5b-trunc-btbl2-zero-nv-fails-closed"
+               (cat conv " --bin " tz-p " --in " d "/btbl2_perf.script --out " sent) sent "truncated BTBL2"))
+         (s5 (pt-run-fail-sent-sub s4 "R3.m6-approx-merge-with-bin-fails-closed"
+               (cat conv " --in " d "/m_same.alnpgo --in " d "/m_mix.alnpgo --approx-merge --bin " d "/b_x64 --out " sent) sent "--approx-merge"))
+         ;; Sol M7: --verify-ir=ignored stock CLI invariance (succeeds without --pgo-profile, fails closed with it)
+         (s6 (pt-run-eq s5 "R3.m7a-verify-ir-eq-stock-without-pgo-ok"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " d "/t1_app.aln"
+                    " --out-elf " d "/r3_vi_ok -- --verify-ir=ignored >/dev/null && chmod +x " d "/r3_vi_ok && [ \"$(" d "/r3_vi_ok)\" = \"42\" ]") 0))
+         (s7 (pt-run-fail-sent s6 "R3.m7b-verify-ir-eq-before-pgo-fails-closed"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " d "/t1_app.aln"
+                    " --out-elf " sent " -- --verify-ir=ignored --pgo-profile=" d "/real.alnpgo") sent))
+         (s8 (pt-run-fail-sent s7 "R3.m7c-verify-ir-eq-after-pgo-fails-closed"
+               (cat "./build/alien-compiler --call xa-compile-air-m4b-elf-o2 --aln-file-arg " d "/t1_app.aln"
+                    " --out-elf " sent " -- --pgo-profile=" d "/real.alnpgo --verify-ir=ignored") sent))
+         ;; Sol L2: 1-based line number in compiler ALNPGO1 record errors (line 3)
+         (_wl3a (write-file (cat d "/r3_line3.alnpgo") "alnpgo 1 unit=cycles\nf ok_fn 10\nf bad_bkt 99\n"))
+         (_wl3b (write-file (cat d "/r3_line3_cmt.alnpgo") "# header comment\nalnpgo 1\nz bad_kind 1\n"))
+         (s9 (pt-run-fail-sent-sub s8 "R3.l2a-compiler-alnpgo1-line3-bad-record"
+               (cat "./build/alien -O2 --pgo-profile " d "/r3_line3.alnpgo --file " d "/t1_app.aln --bin " sent) sent "ALNPGO1 line 3:")))
+    (pt-run-fail-sent-sub s9 "R3.l2b-compiler-alnpgo1-line3-after-comment"
+      (cat "./build/alien -O2 --pgo-profile " d "/r3_line3_cmt.alnpgo --file " d "/t1_app.aln --bin " sent) sent "ALNPGO1 line 3:")))
+
+;; Build a 240-byte synthetic BTBL2 ELF64 image for Sol M2 strict validation tests:
+;; mode 0 = valid name_vaddr==1 runtime barrier; mode 1 = unmapped fn_start_vaddr;
+;; mode 2 = invalid name_vaddr==2 (distinct from 1); mode 3 = unmapped name_vaddr.
+(def- pt-make-r4-btbl2-elf ((mode i64)) -> str
+  (let* ((base 4194304)
+         (z8 (bytes-u64 0))
+         (rec1
+           (cond
+             ((fx= mode 0) (bytes-concat (list (bytes-u64 1) (bytes-u64 (fx+ base 152)))))
+             ((fx= mode 1) (bytes-concat (list (bytes-u64 (fx+ base 128)) (bytes-u64 (fx+ base 9999)))))
+             ((fx= mode 2) (bytes-concat (list (bytes-u64 2) (bytes-u64 (fx+ base 152)))))
+             (t (bytes-concat (list (bytes-u64 (fx+ base 9999)) (bytes-u64 (fx+ base 152))))))))
+    (bytes-concat
+      (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (pt-rep-str (bytes-byte 0) 9 nil)
+            (sub (bytes-u32 2) 0 2) (sub (bytes-u32 62) 0 2) (bytes-u32 1)
+            (bytes-u64 (fx+ base 136)) (bytes-u64 64) z8 (bytes-u32 0)
+            (sub (bytes-u32 64) 0 2) (sub (bytes-u32 56) 0 2) (sub (bytes-u32 1) 0 2)
+            (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2)
+            (bytes-u32 1) (bytes-u32 5) z8 (bytes-u64 base) (bytes-u64 base)
+            (bytes-u64 240) (bytes-u64 240) (bytes-u64 4096)
+            z8 "fn0" (pt-rep-str (bytes-byte 0) 5 nil) z8 z8 z8 z8
+            z8 (bytes-u64 1112817987) z8
+            (bytes-u64 (fx+ base 128)) (bytes-u64 (fx+ base 136))
+            rec1 z8 z8))))
+
+;; Round-4 regression oracles: Opus M1 (private def- Layer 2A image verify), Sol M1 (CLI scanner skip_obj_vals),
+;; Sol M2 (strict BTBL2 validation), Sol L1 (physical line numbers after comments), and Opus L5 (--merge enforcement).
+(def- pt-run-r4-regressions ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((conv "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln")
+         (sent (cat d "/r4_sent"))
+         (_ws (write-file sent "UNTOUCHED"))
+         ;; Opus M1: private def- helpers shaken by M4b inlining under active/sentinel PGO pass Layer 2A --image verify
+         (m1-src (cat d "/r4_m1_priv.aln"))
+         (_wm1 (write-file m1-src
+                 (cat "(def- priv_a ((x i64)) -> i64 (fx+ (fx* x 3) 7))\n"
+                      "(def- priv_b ((x i64) (y i64)) -> i64 (fx- (fx* x 5) (priv_a y)))\n"
+                      "(def pub_hot ((n i64) (acc i64)) -> i64\n"
+                      "  (if (fx<= n 0) acc (pub_hot (fx- n 1) (fx+ acc (priv_b n (fx+ n 1))))))\n"
+                      "(print (str (pub_hot 40 0)))\n")))
+         (_wm1p (write-file (cat d "/r4_m1_act.alnpgo") "alnpgo 1 unit=cycles\nf pub_hot 20\n"))
+         (_wm1s (write-file (cat d "/r4_m1_sen.alnpgo") "alnpgo 1 unit=cycles\nf __r4_sentinel_nomatch__ 20\n"))
+         (s0 (pt-run-eq st "R4.opus-m1-layer2a-priv-def-inlined-verified"
+               (cat "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " m1-src
+                    " --args '(\"" d "/r4_m1_a.elf\" \"" d "/r4_m1_a.dump\" t)' -- --pgo-profile=" d "/r4_m1_act.alnpgo >/dev/null && "
+                    "./build/alien-ir-verify --image " d "/r4_m1_a.elf --air-file " d "/r4_m1_a.dump | grep -q 'IR-VERIFY PASS.*linked image verified' && "
+                    "./build/alien-compiler --call xa-dump-air-m4b-image-to --aln-file-arg " m1-src
+                    " --args '(\"" d "/r4_m1_s.elf\" \"" d "/r4_m1_s.dump\" t)' -- --pgo-profile=" d "/r4_m1_sen.alnpgo >/dev/null && "
+                    "./build/alien-ir-verify --image " d "/r4_m1_s.elf --air-file " d "/r4_m1_s.dump | grep -q 'IR-VERIFY PASS.*linked image verified' && "
+                    "chmod +x " d "/r4_m1_a.elf " d "/r4_m1_s.elf && [ \"$(" d "/r4_m1_a.elf)\" = \"$(" d "/r4_m1_s.elf)\" ]") 0))
+         ;; Sol M1: non-object entries must NOT skip next token after --file/--out; object CLI rejects flag-like values
+         (s1 (pt-run-fail s0 "R4.sol-m1a-emit-air-l-file-does-not-hide-pgo-profile"
+               (cat "./build/alien-compiler --call xa-emit-air-l-text --aln-file-arg " d "/t1_app.aln"
+                    " --args '(\"all\" t t)' -- --file --pgo-profile=/nonexistent-r4-pgo")))
+         (s2 (pt-run-fail s1 "R4.sol-m1b-emit-air-l-out-does-not-hide-verify-ir"
+               (cat "./build/alien-compiler --call xa-emit-air-l-text --aln-file-arg " d "/t1_app.aln"
+                    " --args '(\"all\" t t)' -- --pgo-profile=" d "/real.alnpgo --out --verify-ir")))
+         (s3 (pt-run-fail-sent s2 "R4.sol-m1c-obj-cli-rejects-hidden-pgo-profile-or-verify-ir"
+               (cat "./build/alien-compiler --call xa-pgo-compile-obj-cli -- --target x86-64-linux -O2 --out-obj " sent
+                    " --file --pgo-profile=" d "/real.alnpgo") sent))
+         ;; Sol M2: strict BTBL2 rejects malformed fn/name pointers (distinct from name_vaddr==1) keeping --out untouched
+         (ok-b2 (cat d "/r4_b2_ok.elf"))
+         (bfp-b2 (cat d "/r4_b2_badfp.elf"))
+         (bn2-b2 (cat d "/r4_b2_badnv2.elf"))
+         (bnu-b2 (cat d "/r4_b2_badnvu.elf"))
+         (pf-b2 (cat d "/r4_b2.script"))
+         (_wb0 (write-file ok-b2 (pt-make-r4-btbl2-elf 0)))
+         (_wb1 (write-file bfp-b2 (pt-make-r4-btbl2-elf 1)))
+         (_wb2 (write-file bn2-b2 (pt-make-r4-btbl2-elf 2)))
+         (_wb3 (write-file bnu-b2 (pt-make-r4-btbl2-elf 3)))
+         (_wpf (write-file pf-b2 (cat "app 1 1.0: 1 cycles:\n\t40008a [unknown] (" ok-b2 ")\n\t40009a [unknown] (" ok-b2 ")\n")))
+         (s4 (pt-run-eq s3 "R4.sol-m2a-strict-btbl2-accepts-name-vaddr-1-barrier"
+               (cat conv " --bin " ok-b2 " --in " pf-b2 " --out " d "/r4_b2_ok.alnpgo && "
+                    "grep -q '^f fn0 ' " d "/r4_b2_ok.alnpgo") 0))
+         (s5 (pt-run-fail-sent-sub s4 "R4.sol-m2b-strict-btbl2-rejects-bad-fp-untouched-out"
+               (cat conv " --bin " bfp-b2 " --in " pf-b2 " --out " sent) sent "malformed BTBL2 function pointer"))
+         (s6 (pt-run-fail-sent-sub s5 "R4.sol-m2c-strict-btbl2-rejects-name-vaddr-2-untouched-out"
+               (cat conv " --bin " bn2-b2 " --in " pf-b2 " --out " sent) sent "malformed BTBL2 name pointer"))
+         (s7 (pt-run-fail-sent-sub s6 "R4.sol-m2d-strict-btbl2-rejects-unmapped-name-untouched-out"
+               (cat conv " --bin " bnu-b2 " --in " pf-b2 " --out " sent) sent "malformed BTBL2 name pointer"))
+         ;; Sol L1: exact physical 1-based line numbers for invalid headers & records after comments in BOTH compiler & converter
+         (lh-p (cat d "/r4_hdr_l3.alnpgo"))
+         (lhk-p (cat d "/r4_hdrkv_l3.alnpgo"))
+         (lr-p (cat d "/r4_rec_l5.alnpgo"))
+         (_wlh (write-file lh-p "# comment 1\n# comment 2\nalnpgo 2 unit=cycles\n"))
+         (_wlhk (write-file lhk-p "# comment 1\n\nalnpgo 1 unit=bogus\n"))
+         (_wlr (write-file lr-p "# c1\nalnpgo 1 unit=cycles\n# c3\nf ok 10\nf bad 99\n"))
+         (s8 (pt-run-fail-sent-sub s7 "R4.sol-l1a-compiler-hdr-line3-after-comments"
+               (cat "./build/alien -O2 --pgo-profile " lh-p " --file " d "/t1_app.aln --bin " sent) sent "ALNPGO1 line 3:"))
+         (s9 (pt-run-fail-sent-sub s8 "R4.sol-l1b-compiler-hdr-kv-line3-after-comments"
+               (cat "./build/alien -O2 --pgo-profile " lhk-p " --file " d "/t1_app.aln --bin " sent) sent "ALNPGO1 line 3:"))
+         (s10 (pt-run-fail-sub s9 "R4.sol-l1c-conv-hdr-line3-after-comments"
+                (cat conv " --validate " lh-p) "ALNPGO1 line 3:"))
+         (s11 (pt-run-fail-sub s10 "R4.sol-l1d-conv-hdr-kv-line3-after-comments"
+                (cat conv " --validate " lhk-p) "ALNPGO1 line 3:"))
+         (s12 (pt-run-fail-sub s11 "R4.sol-l1e-conv-rec-line5-after-comments"
+                (cat conv " --validate " lr-p) "ALNPGO1 line 5:"))
+         ;; Opus L5: multi --in without --merge/--approx-merge/--allow-mixed-units fails closed keeping sentinel untouched
+         (s13 (pt-run-fail-sent-sub s12 "R4.opus-l5-multi-in-requires-merge-flag"
+                (cat conv " --in " d "/s1.folded --in " d "/s2.folded --out " sent) sent "--merge")))
+    (pt-run-eq s13 "R4.opus-l5-multi-in-with-merge-flag-ok"
+      (cat conv " --in " d "/s1.folded --in " d "/s2.folded --merge --out " d "/r4_m_ok.alnpgo") 0)))
+
+;; Build a 260-byte static ELF64 image with a 2nd PT_LOAD segment mapping seg1-sz bytes of "fn0\0" at file offset 256
+;; (seg1-sz=3 leaves the NUL at unmapped byte 259; seg1-sz=4 maps it). btbl3-p selects BTBL3 (1112817988) vs BTBL2.
+(def- pt-make-r5-span-elf ((btbl3-p bool) (seg1-sz i64)) -> str
+  (let* ((base 4194304)
+         (z8 (bytes-u64 0))
+         (tbl (if btbl3-p
+                (bytes-concat (list z8 (bytes-u64 1112817988) z8
+                                    (bytes-u32 (fxand 3880 4294967295)) (bytes-u32 (fxand -44 4294967295))
+                                    z8 z8 z8 z8))
+                (bytes-concat (list z8 (bytes-u64 1112817987) z8
+                                    (bytes-u64 (fx+ base 4096)) (bytes-u64 (fx+ base 176))
+                                    z8 z8 z8)))))
+    (bytes-concat
+      (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (pt-rep-str (bytes-byte 0) 9 nil)
+            (sub (bytes-u32 2) 0 2) (sub (bytes-u32 62) 0 2) (bytes-u32 1)
+            (bytes-u64 (fx+ base 176)) (bytes-u64 64) z8 (bytes-u32 0)
+            (sub (bytes-u32 64) 0 2) (sub (bytes-u32 56) 0 2) (sub (bytes-u32 2) 0 2)
+            (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2) (sub (bytes-u32 0) 0 2)
+            (bytes-u32 1) (bytes-u32 5) z8 (bytes-u64 base) (bytes-u64 base)
+            (bytes-u64 256) (bytes-u64 256) (bytes-u64 4096)
+            (bytes-u32 1) (bytes-u32 4) (bytes-u64 256) (bytes-u64 (fx+ base 4096)) (bytes-u64 (fx+ base 4096))
+            (bytes-u64 seg1-sz) (bytes-u64 seg1-sz) (bytes-u64 4096)
+            z8 z8 tbl "fn0" (bytes-byte 0)))))
+
+;; Round-5 regression oracles: Sol M1 (strict BTBL2 & BTBL3 reject C-string NUL outside mapped PT_LOAD keeping --out byte-identical).
+(def- pt-run-r5-regressions ((d str) (st any)) -> any (!io !fs !exec !try)
+  (let* ((conv "PATH=\"$PWD/build:$PATH\" ./tools/scripts/alien-pgo-profile.aln")
+         (sent (cat d "/r5_sent"))
+         (_ws (write-file sent "UNTOUCHED"))
+         (b2-ok (cat d "/r5_b2_ok.elf"))
+         (b2-bad (cat d "/r5_b2_bad.elf"))
+         (b3-ok (cat d "/r5_b3_ok.elf"))
+         (b3-bad (cat d "/r5_b3_bad.elf"))
+         (pf-b2 (cat d "/r5_b2.script"))
+         (pf-b3 (cat d "/r5_b3.script"))
+         (_w1 (write-file b2-ok (pt-make-r5-span-elf nil 4)))
+         (_w2 (write-file b2-bad (pt-make-r5-span-elf nil 3)))
+         (_w3 (write-file b3-ok (pt-make-r5-span-elf t 4)))
+         (_w4 (write-file b3-bad (pt-make-r5-span-elf t 3)))
+         (_p2 (write-file pf-b2 (cat "app 1 1.0: 1 cycles:\n\t4000b2 [unknown] (" b2-ok ")\n")))
+         (_p3 (write-file pf-b3 (cat "app 1 1.0: 1 cycles:\n\t4000b2 [unknown] (" b3-ok ")\n")))
+         (s0 (pt-run-eq st "R5.sol-m1a-btbl2-mapped-nul-control-ok"
+               (cat conv " --bin " b2-ok " --in " pf-b2 " --out " d "/r5_b2_ok.alnpgo && "
+                    "grep -q '^f fn0 ' " d "/r5_b2_ok.alnpgo") 0))
+         (s1 (pt-run-fail-sent-sub s0 "R5.sol-m1b-btbl2-unmapped-nul-fails-closed-untouched-out"
+               (cat conv " --bin " b2-bad " --in " pf-b2 " --out " sent) sent "malformed BTBL2 name pointer"))
+         (s2 (pt-run-eq s1 "R5.sol-m1c-btbl3-mapped-nul-control-ok"
+               (cat conv " --bin " b3-ok " --in " pf-b3 " --out " d "/r5_b3_ok.alnpgo && "
+                    "grep -q '^f fn0 ' " d "/r5_b3_ok.alnpgo") 0)))
+    (pt-run-fail-sent-sub s2 "R5.sol-m1d-btbl3-unmapped-nul-fails-closed-untouched-out"
+      (cat conv " --bin " b3-bad " --in " pf-b3 " --out " sent) sent "malformed BTBL3 name pointer")))
+
+;; Execute all T1-T6 verification phases inside isolated temp directory `d` and exit 0 iff FAIL == 0.
+(def- pt-run-all ((d str)) -> i64 (!io !fs !exec !try)
+  (let* ((_f (pt-write-fixtures d))
+         (s0 (vec 0 0 0))
+         (s1 (pt-run-t1 d s0))
+         (s2 (pt-run-t2-valid d s1))
+         (s3 (pt-run-t2-hostile-a d s2))
+         (s4 (pt-run-t2-hostile-b d s3))
+         (s5 (pt-run-t2-fuzz d s4))
+         (s6 (pt-run-t3 d s5))
+         (s6b (pt-run-t3-rt-noguard d s6))
+         (s7 (pt-run-t4 d s6b))
+         (s7b (pt-run-t4-airh-oracles d s7))
+         (s7c (pt-run-t4-ra-wasm-ph d s7b))
+         (s8 (pt-run-t5-marks d s7c))
+         (s9 (pt-run-t5-buckets-drift d s8))
+         (s9b (pt-run-t5-multilatch d s9))
+         (s10 (pt-run-t6-conv d s9b))
+         (s10b (pt-run-t6-conv-strict d s10))
+         (s10c (pt-run-t6-bin-symtab d s10b))
+         (s11 (pt-run-t6-cli d s10c))
+         (s12 (pt-run-r3-airh-oracles d s11))
+         (s13 (pt-run-r3-wasm-a64-cli d s12))
+         (s14 (pt-run-r4-regressions d s13))
+         (s15 (pt-run-r5-regressions d s14)))
+    (print (cat "=== PGO T1-T6 SUMMARY: PASS=" (str (at s15 0)) " FAIL=" (str (at s15 1)) " SKIP=" (str (at s15 2)) " ==="))
+    (if (fx= (at s15 1) 0) 0 1)))
+
+;; Run all T1-T6 verification phases inside an isolated sh/with-temp-dir scratch directory and exit 0 iff FAIL == 0.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "pgo-tests" pt-run-all))

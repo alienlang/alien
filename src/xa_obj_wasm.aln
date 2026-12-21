@@ -1458,19 +1458,91 @@
     (t (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-pass runs nil)))))
 ;; Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
 (def xa-obj-wasm-pp-sort-hot (es) (xa-obj-wasm-pp-hot-fold (xa-obj-elf-singletons es nil)))
-;; Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
-;; (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
-;; than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
-(def xa-obj-wasm-pp-shake (fs nimp roots)
+;; Project minimum hot Pettis-Hansen index `k` across ICF aliases onto each canonical representative in `O(N)` (`--wasm-compact`).
+(def- xa-obj-wasm-pgo-icf-hot (icf-m r0-end r1-end nms-vec pgo)
+  (map-fold
+    (lambda (acc k c)
+      (if (or (null c) (fx< k r0-end) (fx>= k r1-end)) acc
+        (let ((nm (if (fx< k (vec-len nms-vec)) (at nms-vec k) "")))
+          (if (fx= (xa-pgo-wasm-fn-tier pgo (if (stringp nm) nm (str nm))) 0)
+            (let ((prev (get acc c))) (if (or (null prev) (fx< k prev)) (put acc c k) acc))
+            acc))))
+    (map) icf-m))
+;; User-only `[r0-end, r1-end)` 3-tier Wasm32 PGO partition (Section 5.3.B step 8): `t0` stubs, `t1` hot users &
+;; hot-aliased ICF canonicals ranked by min `(tier, rank)`, `t2` remaining users/runtime/cold ordered by static calls.
+(def- xa-obj-wasm-pgo-tier-split (fs i r0-end r1-end seen cnts nms pgo ov-m t0 t1 t2)
+  (if (null fs) (list t0 t1 t2)
+    (let ((f (car fs)) (nm (if (pairp nms) (car nms) "")) (nn (if (pairp nms) (cdr nms) nil)))
+      (if (null (get seen i))
+        (xa-obj-wasm-pgo-tier-split (cdr fs) (fx+ i 1) r0-end r1-end seen cnts nn pgo ov-m t0 t1 t2)
+        (let* ((cnt (or (get cnts i) 0)) (ent (cons (fx- 0 cnt) (cons i f)))
+               (is-stub (fx< i r0-end)) (is-user (and (fx>= i r0-end) (fx< i r1-end)))
+               (self-hot (and is-user (fx= (xa-pgo-wasm-fn-tier pgo (if (stringp nm) nm (str nm))) 0)))
+               (ov (if (mapp ov-m) (get ov-m i) nil))
+               (hrank (cond ((and self-hot (not (null ov))) (if (fx< ov i) ov i))
+                            (self-hot i) ((not (null ov)) ov) (t -1))))
+          (cond (is-stub (xa-obj-wasm-pgo-tier-split (cdr fs) (fx+ i 1) r0-end r1-end seen cnts nn pgo ov-m (cons ent t0) t1 t2))
+                ((fx>= hrank 0) (xa-obj-wasm-pgo-tier-split (cdr fs) (fx+ i 1) r0-end r1-end seen cnts nn pgo ov-m t0 (cons (cons hrank (cons i f)) t1) t2))
+                (t (xa-obj-wasm-pgo-tier-split (cdr fs) (fx+ i 1) r0-end r1-end seen cnts nn pgo ov-m t0 t1 (cons ent t2)))))))))
+;; Drop `n` leading elements from list `xs`.
+(def- xa-obj-wasm-drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-obj-wasm-drop-n (cdr xs) (fx- n 1))))
+;; Partition surviving `> 128` Wasm32 entries into `(list t0 t1 t2)` (returns `nil` when no hot user matches).
+(def xa-obj-wasm-pgo-tiers (fs nimp r0-end r1-end seen cnts all-nms pgo icf-m)
+  (if (or (null cnts) (not (xa-pgo-replay-p pgo))) nil
+    (let* ((ov-m (if (mapp icf-m) (xa-obj-wasm-pgo-icf-hot icf-m r0-end r1-end (xa-air-list-to-vec all-nms) pgo) nil))
+           (ps (xa-obj-wasm-pgo-tier-split fs nimp r0-end r1-end seen cnts (xa-obj-wasm-drop-n all-nms nimp) pgo ov-m nil nil nil)))
+      (if (null (nth 1 ps)) nil ps))))
+;; Order surviving `> 128` Wasm32 ICF entries with optional 3-tier PGO policy (`s0` stubs, `s1` hot users, `s2` named/folded tail).
+(def xa-obj-wasm-icf-order-pgo (fs nimp r0-end r1-end seen2 cnts all-nms nm-m pgo icf-m)
+  (let ((pgo-ps (if (xa-pgo-replay-p pgo)
+                  (xa-obj-wasm-pgo-tiers fs nimp r0-end r1-end seen2 cnts all-nms pgo icf-m) nil)))
+    (if (not (null pgo-ps))
+      (let* ((s0 (xa-obj-wasm-pp-sort-hot (nth 0 pgo-ps)))
+             (s1 (xa-obj-wasm-pp-sort-hot (nth 1 pgo-ps)))
+             (part (xa-be-wasm-split-named (reverse (nth 2 pgo-ps)) nm-m nil nil))
+             (rem128 (fx- (fx- 128 nimp) (fx+ (xa-list-len s0) (xa-list-len s1))))
+             (sp (if (fx> rem128 0) (xa-obj-wasm-pp-split (xa-obj-wasm-pp-sort-hot (car part)) rem128 nil) (cons nil (car part))))
+             (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil))))
+        (xa-append-fast s0 (xa-append-fast s1 (xa-append-fast (car sp) (xa-append-fast cold (cdr part))))))
+      (let* ((part (xa-be-wasm-split-named (xa-obj-wasm-pp-hot-ents fs nimp seen2 cnts nil) nm-m nil nil))
+             (sp (xa-obj-wasm-pp-split (xa-obj-wasm-pp-sort-hot (car part)) (fx- 128 nimp) nil))
+             (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil))))
+        (xa-append-fast (car sp) (xa-append-fast cold (cdr part)))))))
+;; Order surviving `> 128` Wasm32 entries by 3-tier PGO policy or stock `(neg-cnt, old-idx)` sort without re-shaking.
+(def- xa-obj-wasm-pgo-sort-seen (fs nimp r0-end r1-end seen cnts all-nms pgo)
+  (let ((ps (if (xa-pgo-replay-p pgo) (xa-obj-wasm-pgo-tiers fs nimp r0-end r1-end seen cnts all-nms pgo nil) nil)))
+    (if (null ps)
+      (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil))
+      (xa-append-fast (xa-obj-wasm-pp-sort-hot (nth 0 ps))
+        (xa-append-fast (xa-obj-wasm-pp-sort-hot (nth 1 ps)) (xa-obj-wasm-pp-sort-hot (nth 2 ps)))))))
+;; Regular Wasm32 PGO function shake preserving `[0, nimp)` imports, `[nimp, r0-end)` stubs, and runtime isolation `[r1-end, total)`.
+(def xa-obj-wasm-pp-shake-pgo (fs nimp r0-end r1-end roots all-nms pgo)
   (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
          (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
     (if (fx<= (fx+ nimp (map-len seen)) 128)
       (let ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m)))
         (cons (xa-obj-wasm-pp-keep fs nimp seen remap nil) remap))
       (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
-             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
+             (sorted (xa-obj-wasm-pgo-sort-seen fs nimp r0-end r1-end seen cnts all-nms pgo))
              (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m)))
         (cons (xa-obj-wasm-pp-hot-keep sorted remap nil) remap)))))
+;; Debug (`-g`) Wasm32 PGO function shake with exact post-shake byte offsets and runtime isolation.
+(def xa-obj-wasm-pp-shake-dbg-pgo (fs nimp r0-end r1-end roots all-nms pgo)
+  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
+         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
+    (if (fx<= (fx+ nimp (map-len seen)) 128)
+      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
+             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
+      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
+             (sorted (xa-obj-wasm-pgo-sort-seen fs nimp r0-end r1-end seen cnts all-nms pgo))
+             (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m))
+             (kr (xa-obj-wasm-pp-hot-keep-dbg sorted remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
+;; Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
+;; (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+;; than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
+(def xa-obj-wasm-pp-shake (fs nimp roots) (xa-obj-wasm-pp-shake-pgo fs nimp nimp nimp roots nil nil))
 ;; Like `xa-obj-wasm-pp-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
 (def xa-obj-wasm-pp-keep-dbg (fs i seen remap acc dacc lacc)
   (cond
@@ -1492,18 +1564,7 @@
         (cons (nth 1 fxr) dacc)
         (cons (cons (nth 4 f) (nth 2 fxr)) lacc)))))
 ;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
-(def xa-obj-wasm-pp-shake-dbg (fs nimp roots)
-  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
-         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
-    (if (fx<= (fx+ nimp (map-len seen)) 128)
-      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
-             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
-        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
-      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
-             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
-             (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m))
-             (kr (xa-obj-wasm-pp-hot-keep-dbg sorted remap nil nil nil)))
-        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
+(def xa-obj-wasm-pp-shake-dbg (fs nimp roots) (xa-obj-wasm-pp-shake-dbg-pgo fs nimp nimp nimp roots nil nil))
 ;; ---------------------------------------------------------------------------
 ;; WebAssembly DWARF v4 custom sections (params, locals via DW_OP_WASM_location,
 ;; inlined subroutines, compound struct/ADT DIEs, statement-level lines)

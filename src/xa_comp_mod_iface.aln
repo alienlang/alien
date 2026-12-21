@@ -1767,9 +1767,10 @@
       (let ((fp (cadr identity))) (sub fp 0 (- (len fp) 1))))))
 ;; Warm compiler daemon (`alien --daemon-start`): listens on `sock-path` and serves AIR x86-64 compiles, evals and
 ;; control requests.
-(def xa-unix-daemon-serve-air (sock-path) (!exec !net !try !fs !jit)
-  (let* ((fingerprint (xa-uxd-self-fingerprint)) (lfd (unix-listen sock-path)))
-    (if (null lfd) (error (cat "unix-listen failed: " sock-path)) (xa-uxd-loop-air lfd sock-path fingerprint))))
+(def xa-unix-daemon-serve-air (sock-path) (!io !exec !net !try !fs !jit)
+  (progn (xa-cli-pgo-reject-if-present)
+    (let* ((fingerprint (xa-uxd-self-fingerprint)) (lfd (unix-listen sock-path)))
+      (if (null lfd) (error (cat "unix-listen failed: " sock-path)) (xa-uxd-loop-air lfd sock-path fingerprint)))))
 
 ;;; --- Live Compiler IR Exporter for Lean 4 Certified Validator ---
 
@@ -2366,3 +2367,322 @@
               (if (cdr pmr)
                 (list (list 'xao-unit-pre types mods t nil t pub-defs nil))
                 (list (list 'xao-unit-pre types mods t (xa-append-fast items (cdr pal)) nil pub-defs ext-refs)))))))))))
+
+;; PGO-aware object compiler core with optional opt-notes (`cmod0-pre` used by outside-`xa-try` Wasm32 capture).
+(def xa-compile-air-obj-opts-ir-fpc-pgo-on (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract pgo cmod0-pre on-raw on-orig) (!io !fs !exec !try !jit)
+  (if (and (not (xa-pgo-active-p pgo)) (null cmod0-pre))
+    (xa-compile-air-obj-opts-ir-fpc-on forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract on-raw on-orig)
+    (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
+           (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
+           (_ichk (if (and (xa-tgt-ios-p td) (not lib-p)) (error (cat "Target error: " (cat (xa-tgt-name td) " requires --lib (iOS targets are library-only)"))) t))
+           (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
+           (hdr-log (if (pairp hdr-path) (car hdr-path) hdr-path)) (hdr-out (if (pairp hdr-path) (cdr hdr-path) hdr-path))
+           (mm-log (if (pairp modmap-path) (car modmap-path) modmap-path)) (mm-out (if (pairp modmap-path) (cdr modmap-path) modmap-path))
+           (has-hdr (and (stringp hdr-log) (fx> (len hdr-log) 0))) (has-mm (and (stringp mm-log) (fx> (len mm-log) 0)))
+           (_mchk (if (and has-mm (not has-hdr)) (error "Target error: --emit-modulemap requires --emit-header <path>") t))
+           (pfx (if (stringp lib-pfx) lib-pfx ""))
+           (o2-real (if (and (pairp o2) (eq (car o2) 'fs)) (cdr o2) o2))
+           (o0-p (eq o2-real 'o0))
+           (cm0a (if (not (null cmod0-pre)) cmod0-pre
+                   (let ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
+                     (xa-xao-cmod-fp-contract-mode
+                       (xa-air-prep-cmod-mt-otel forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash (xa-cli-otel-p))
+                       fp-contract))))
+           (cm0 (if (and (xa-pgo-active-p pgo) (null (xa-cmod-pgo cm0a)))
+                  (xa-cmod-set-pgo cm0a (xa-pgo-with-funs pgo (xa-cmod-xcmfuns cm0a))) cm0a))
+           (prep (xa-obj-prep-lmod-fpc-pre-on forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cm0 on-p))
+           (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
+           (fs-p (xa-air-v-has-attr-p (xa-air-mod-attrs (nth 1 prep)) "freestanding"))
+           (has-eb (and (xa-ffi-tgt-has-eb-host-p td) (not fs-p)))
+           (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
+           (fin (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk))
+           (_capchk (if (xa-pgo-capture-p pgo) (error "PGO error: Wasm32 capture returned without firing") t))
+           (obj-bytes (if on-p (car fin) fin)) (be-ev (if on-p (cdr fin) nil))
+           (mid-ev (if on-p (nth 7 prep) nil)) (lfuncs (if on-p (xa-air-mod-funcs (nth 1 prep)) nil))
+           (hdr-text (if has-hdr (xa-ffi-emit-header-for-tgt-opts (car ffi) (cdr ffi) pfx td has-eb) nil))
+           (mm-text (if has-mm (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-log) (xa-obj-modmap-hdr-ref mm-log hdr-log (xa-obj-safe-cwd))) nil)))
+      (if has-hdr (xa-obj-check-out-path-safe hdr-out "--emit-header") t)
+      (if has-mm (xa-obj-check-out-path-safe mm-out "--emit-modulemap") t)
+      (xa-obj-check-out-path-safe out-obj-path "--out-obj")
+      (if has-hdr (write-file hdr-out hdr-text) nil)
+      (if has-mm (write-file mm-out mm-text) nil)
+      (xa-obj-write-file out-obj-path obj-bytes)
+      (if on-p (xa-on-write-raw on-raw (xa-on-finalize-wire forms nil on-orig lfuncs (xa-on-cat mid-ev be-ev) (xa-on-opt-str o2-real) (xa-tgt-name td) "obj")) nil)
+      out-obj-path)))
+
+;; PGO-aware object compiler core (`cmod0-pre` used by outside-`xa-try` Wasm32 capture).
+(def xa-compile-air-obj-opts-ir-fpc-pgo (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract pgo cmod0-pre) (!io !fs !exec !try !jit)
+  (xa-compile-air-obj-opts-ir-fpc-pgo-on forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract pgo cmod0-pre nil nil))
+
+;; Find private inlinees using the -O2 inliner's AST screen (expanding very-hot thresholds when `pgo` replay is active).
+(def- xa-air-m4b-inline-candidates (names funs counts utbl pgo acc)
+  (if (null names) acc
+    (let* ((name (car names)) (count (xa-o2-cc-get name counts)) (rec (xa-sb-get-val name funs))
+           (body (nth 3 rec)) (uniq (cdr (xa-uq-utbl-get name utbl)))
+           (vh (and (xa-pgo-replay-p pgo)
+                    (let ((nm (str name)))
+                      (and (not (and (fx>= (len nm) 3) (string-eq-at nm 0 "rt_")))
+                           (let ((fb (or (get (xa-pgo-fn-map pgo) nm) -1))) (and (fx>= fb 0) (xa-pgo-very-hot-fn-p pgo fb)))))))
+           (cost (if (and (fx> count 0) (fx<= count (if vh 6 3)) (fx<= (nth 1 rec) 6)
+                          (pairp body) (null (cdr body)) (null uniq))
+                   (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
+      (xa-air-m4b-inline-candidates (cdr names) funs counts utbl pgo
+        (if (and cost (fx= (nth 1 cost) 0) (or (fx= count 1) (fx<= (car cost) (if vh 55 35))))
+          (put acc name count) acc)))))
+
+;; Thin inlinee screen (non-recursive, <= 8 params, <= 16/28 AST nodes, incl. small `!T`/`&T` packed-vector leaves).
+;; Maps private to 0, others to -1; lowered body must fit `xa-air-m4b-thin-fits-p` and `xa-air-m4b-inline-safe-insts`.
+(def- xa-air-m4b-inline-thin-cands (names funs counts utbl privs acc)
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (rec (xa-sb-get-val name funs))
+           (body (nth 3 rec))
+           (cost (if (and (not (has acc name)) (fx> (xa-o2-cc-get name counts) 0) (numberp (nth 1 rec))
+                          (fx<= (nth 1 rec) 8) (pairp body) (null (cdr body)) (null (cdr (xa-uq-utbl-get name utbl))))
+                   (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
+      (xa-air-m4b-inline-thin-cands (cdr names) funs counts utbl privs
+        (if (and cost (fx= (nth 1 cost) 0) (fx<= (car cost) (if (xa-sb-has-p name privs) 28 16)))
+          (put acc name (if (xa-sb-has-p name privs) 0 -1)) acc)))))
+
+;; Build `-O2` M4b inline plan with optional PGO sidecar `pgo` (`nil` gives stock 35/3 private thresholds).
+(def- xa-air-m4b-inline-plan-with (cmod pgo)
+  (let* ((locals (xa-cmod-xcmlocals cmod)) (names (xa-cmod-xcmfunord cmod))
+         (exports (xa-air-l-rcc-name-set (xa-cmod-xcmexports cmod) nil))
+         (private (xa-air-m4b-inline-private names locals exports nil))
+         (funs (xa-cmod-xcmfuns cmod)) (utbl (xa-cmod-utbl cmod))
+         (counts (xa-o2-cc-defuns names funs (xa-o2-cc-scan (xa-cmod-xcmtops cmod) "" funs (map)))))
+    (xa-air-m4b-inline-thin-cands names funs counts utbl (xa-air-l-rcc-name-set private nil)
+      (if (null private) (map) (xa-air-m4b-inline-candidates private funs counts utbl pgo (map))))))
+
+;; Build stock `-O2` M4b inline plan (35/3 private thresholds without PGO expansion) for 1%-guard fallback replay.
+(def xa-air-m4b-inline-plan-stock (cmod) (xa-air-m4b-inline-plan-with cmod nil))
+
+;; Build `-O2` M4b inline plan, expanding very-hot private thresholds when PGO replay is active.
+(def xa-air-m4b-inline-plan (cmod) (xa-air-m4b-inline-plan-with cmod (xa-cmod-pgo cmod)))
+
+;; Shared late-JIT decision tail used by both stock non-JIT M4b and sequential PGO mark capture.
+(def xa-air-m4b-chunks-uses-jit-p (jit-chunks chunk-bclos bclo-tbl cmodp)
+  (if jit-chunks (cons nil t)
+    (let* ((fb (xa-air-m4b-filter-bclos chunk-bclos bclo-tbl nil))
+           (cb (xa-air-m4b-cmod-bclos-tbl cmodp bclo-tbl))
+           (b0 (xa-air-m4b-merge-bclos fb cb)))
+      (cons b0 (xa-air-m4b-any-full-runtime-ref-p b0)))))
+
+;; Single-budget sequential `>= 64` x86-64 mark capture wave (wsz=1, threads shrinking `(rem-b rem-r)` across chunks).
+(def- xa-air-m4b-pgo-cap-loop (chunks i id0 cmodw dk flm dm top-fn init-jit-p prof tgt kd ptw cap-pgo
+                               rem-b rem-r rows-rev omit overcap cjit cbclos)
+  (if (null chunks) (list rows-rev omit overcap cjit cbclos)
+    (let* ((ch (car chunks))
+           (cmod-i (xa-cmod-set-pgo cmodw (xa-pgo-cap-with-rem cap-pgo (if overcap 0 rem-b) (if overcap 0 rem-r))))
+           (wm (if overcap nil 'pgo-cap))
+           (wopts (if init-jit-p (list t prof nil tgt kd ptw wm) (list nil prof 'raw tgt kd ptw wm)))
+           (res (xa-air-m4b-par-fused-hfunc-chunk (list (+ id0 (* (+ i 1) 10000000)) ch cmod-i dk flm dm top-fn wopts)))
+           (njit (or cjit (nth 1 res)))
+           (nbcl (if (or init-jit-p njit) nil (xa-air-m4b-merge-bclos (nth 2 res) cbclos)))
+           (hm (if overcap nil (nth 4 res))))
+      (cond
+        ((or overcap (equal hm '(pgo-overcap)))
+         (if init-jit-p (list nil 0 t t nil)
+           (xa-air-m4b-pgo-cap-loop (cdr chunks) (fx+ i 1) id0 cmodw dk flm dm top-fn init-jit-p prof tgt kd ptw cap-pgo
+             0 0 nil 0 t njit nbcl)))
+        (t
+         (let ((rows (nth 0 hm)) (nb (nth 1 hm)) (nc (nth 2 hm)) (nom (nth 3 hm)))
+           (xa-air-m4b-pgo-cap-loop (cdr chunks) (fx+ i 1) id0 cmodw dk flm dm top-fn init-jit-p prof tgt kd ptw cap-pgo
+             (fx- rem-b nb) (fx- rem-r nc) (xa-append-fast (reverse rows) rows-rev) (fx+ omit nom) nil njit nbcl)))))))
+
+;; Parent single-budget sequential wave driver for `>= 64` x64-m4b `--pgo-emit-marks` capture.
+(def xa-air-m4b-pgo-cap-run (cmodp cmodw top-fn prof u-chunks top-hfns id0 dk flm dm tgt kd ptw pre-jit-p chk)
+  (let* ((_c (if (null chk) nil (xa-air-run-deferred-chk chk)))
+         (cap-pgo (xa-cmod-pgo cmodp))
+         (cap (xa-pgo-cap cap-pgo)) (bud-b (nth 1 cap)) (bud-r (nth 2 cap))
+         (all-ch (if (null top-hfns) u-chunks (xa-append-fast u-chunks (list top-hfns))))
+         (w1 (xa-air-m4b-pgo-cap-loop all-ch 0 id0 cmodw dk flm dm top-fn pre-jit-p prof tgt kd ptw cap-pgo
+               bud-b bud-r nil 0 nil pre-jit-p nil)))
+    (if pre-jit-p
+      (xa-pgo-cap-raise-from-acc cap-pgo (nth 0 w1) (nth 1 w1) (nth 2 w1))
+      (let* ((bclo-tbl (xa-air-rt-bclo-table))
+             (uj (cdr (xa-air-m4b-chunks-uses-jit-p (nth 3 w1) (nth 4 w1) bclo-tbl cmodp))))
+        (if (and uj (null (xa-cmod-sandbox-p cmodp)))
+          (let ((w2 (xa-air-m4b-pgo-cap-loop all-ch 0 id0 cmodw dk flm dm top-fn t prof tgt kd ptw cap-pgo
+                      bud-b bud-r nil 0 nil t nil)))
+            (xa-pgo-cap-raise-from-acc cap-pgo (nth 0 w2) (nth 1 w2) (nth 2 w2)))
+          (xa-pgo-cap-raise-from-acc cap-pgo (nth 0 w1) (nth 1 w1) (nth 2 w1)))))))
+
+;; Worker inner loop running unified PGO caller evaluator (`xa-pgo-airh-eval-caller`, identical to sequential).
+(def- xa-air-m4b-inl-chunk-loop-pgo (items cand-map fix-m fold-p c-sum pgo edits)
+  (if (null items) edits
+    (let* ((it (car items)) (idx (car it)) (orig (cdr it)) (ed (xa-pgo-airh-eval-caller orig cand-map fix-m c-sum pgo)))
+      (if (null ed)
+        (xa-air-m4b-inl-chunk-loop-pgo (cdr items) cand-map fix-m fold-p c-sum pgo edits)
+        (let* ((pfn (nth 0 ed)) (sfn (nth 1 ed)) (extra (nth 2 ed))
+               (pf2 (if (and fold-p (not (eq pfn orig)) (xa-air-ipa-loop-opt-p pfn)) (xa-air-opt-h-inline-fold-one pfn) pfn))
+               (sf2 (cond ((eq sfn pfn) pf2) ((and fold-p (not (eq sfn orig)) (xa-air-ipa-loop-opt-p sfn)) (xa-air-opt-h-inline-fold-one sfn)) (t sfn))))
+          (xa-air-m4b-inl-chunk-loop-pgo (cdr items) cand-map fix-m fold-p c-sum pgo (cons (cons idx (list pf2 sf2 extra)) edits)))))))
+
+;; `pmap-vec` worker for one parallel PGO AIR-H local-inlining LPT bucket.
+(def- xa-air-m4b-inl-chunk-worker-pgo (task)
+  (xa-air-m4b-inl-chunk-loop-pgo (nth 0 task) (nth 1 task) (nth 2 task) (nth 3 task) (nth 4 task) (nth 5 task) nil))
+
+;; Build `pmap-vec` task vector for parallel PGO AIR-H local inlining.
+(def- xa-air-m4b-inl-mk-pgo-tasks (bks cand-map fix-m fold-p c-sum pgo acc)
+  (if (null bks) (xa-air-list-to-vec (reverse acc))
+    (xa-air-m4b-inl-mk-pgo-tasks (cdr bks) cand-map fix-m fold-p c-sum pgo
+      (cons (list (car bks) cand-map fix-m fold-p c-sum pgo) acc))))
+
+;; Parallel PGO round enforcing exact descending-bucket `+10%` cumulative extra-growth cap (`floor(base / 10)`).
+(def- xa-air-m4b-inl-pass-loop-pgo (funcs data-kinds rets-map cand-map (rem i64) pgo room)
+  (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) funcs
+    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+           (cand-map2 (if (eq devirt-fns funcs) cand-map
+                        (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
+           (fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
+                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
+           (c-sum (xa-pgo-airh-cand-summaries cand-map2)) (fold-p (fx> rem 1))
+           (bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx devirt-fns 0 nil) 16))
+           (rv (pmap-vec xa-air-m4b-inl-chunk-worker-pgo (xa-air-m4b-inl-mk-pgo-tasks bks cand-map2 fix-m fold-p c-sum pgo nil)))
+           (raw-m (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
+      (if (fx= (map-len raw-m) 0) devirt-fns
+        (let* ((res (xa-pgo-airh-par-resolve devirt-fns pgo raw-m room))
+               (ap (xa-pgo-airh-apply-idx devirt-fns 0 (car res) nil nil)))
+          (if (not (cdr ap)) devirt-fns
+            (let ((pass1b (car ap)))
+              (if (not fold-p) pass1b
+                (let ((cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
+                  (xa-air-m4b-inl-pass-loop-pgo pass1b data-kinds rets-map cand-next (fx- rem 1) pgo (cdr res)))))))))))
+
+;; Parallel PGO twin of `xa-air-m4b-inline-local-par-on` for large M4b modules (`>= 64` functions).
+(def xa-air-m4b-inline-local-par-pgo (funcs data-kinds pgo)
+  (let ((n (xa-list-len funcs)))
+    (if (fx< n 64)
+      (xa-air-opt-h-inline-local-fns-pgo funcs data-kinds pgo)
+      (let* ((rets-map (xa-air-m4b-inl-rets-map funcs (map)))
+             (cand-map (if (fx< n 256)
+                         (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))
+                         (let* ((k 8) (q (fx/ n k)) (r (fx- n (fx* q k)))
+                                (rv (pmap-vec xa-air-m4b-inl-cands-worker
+                                      (xa-air-m4b-inl-cands-tasks funcs 0 k q r data-kinds rets-map nil))))
+                           (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))))
+        (xa-air-m4b-inl-pass-loop-pgo funcs data-kinds rets-map cand-map
+          (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2) pgo (xa-pgo-airh-init-room funcs))))))
+
+;; Apply PGO-ordered thin-phase picks by index list `idxs` (skipping explicitly cold callers, preserving exact `room` budget).
+(def- xa-air-m4b-thin-pick-pgo (idxs fvec emap loops (room i64) changed out-m)
+  (if (null idxs)
+    (list out-m room changed)
+    (let* ((idx (car idxs)) (fn (at fvec idx)) (nf (if (fx> room 0) (get emap idx) nil))
+           (bs (if (null nf) nil (xa-air-fn-blocks fn)))
+           (take (and (not (null nf)) (eq loops (xa-air-ptw-has-loop-p bs 0 (vec-len bs)))))
+           (d (if take (fx- (xa-air-m4b-fn-insts nf) (xa-air-m4b-fn-insts fn)) 0))
+           (ok (and take (fx<= d room))))
+      (xa-air-m4b-thin-pick-pgo (cdr idxs) fvec emap loops (if ok (fx- room d) room)
+        (or changed ok) (if ok (put out-m idx nf) out-m)))))
+
+;; Rebuild function list applying index overrides `out-m`.
+(def- xa-air-m4b-apply-idx-map (fns idx out-m acc)
+  (if (null fns) (reverse acc)
+    (xa-air-m4b-apply-idx-map (cdr fns) (fx+ idx 1) out-m (cons (or (get out-m idx) (car fns)) acc))))
+
+;; PGO-ordered M4b thin-phase selection honoring exact `room` budget and cold-caller exclusion.
+(def xa-air-m4b-inline-thin-phase-pgo (fns tc thin room pgo)
+  (let* ((bks (xa-air-lpt-partition (xa-air-m4b-inl-weight-idx fns 0 nil) (if (fx< (xa-list-len fns) 64) 1 16)))
+         (rv (pmap-vec xa-air-m4b-air-inl-worker (xa-air-r16il-mk-tasks bks tc thin nil)))
+         (emap (xa-air-m4b-inl-collect-edits rv 0 (vec-len rv) (map))))
+    (if (fx= (map-len emap) 0)
+      nil
+      (let* ((fvec (xa-air-list-to-vec fns)) (ord (xa-pgo-m4b-thin-order fns pgo emap))
+             (p1 (xa-air-m4b-thin-pick-pgo ord fvec emap t room nil (map)))
+             (p2 (xa-air-m4b-thin-pick-pgo ord fvec emap nil (nth 1 p1) (nth 2 p1) (nth 0 p1))))
+        (if (nth 2 p2) (xa-air-m4b-apply-idx-map fns 0 (nth 0 p2) nil) nil)))))
+
+;; Rebuild stock `(list ct plan cand-prov)` inputs for M4b 1%-guard PGO fallback replay.
+(def xa-air-m4b-pgo-stock-replay-plan (cmod-st fns sigs kinds on-p)
+  (let* ((splan0 (xa-air-m4b-inline-plan-stock cmod-st))
+         (splan (xa-air-m4b-inline-plan-duals (map-keys splan0) sigs splan0))
+         (sfc (xa-air-m4b-inline-final-cands-on
+                (xa-air-m4b-inline-air-candidates fns splan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) splan on-p)))
+    (list (if on-p (cons (nth 0 sfc) (nth 1 sfc)) sfc) splan (if on-p (nth 2 sfc) (map)))))
+;; Index each function name to its declared AIR return-type list (mirrors `xa-air-opt-h-inline-build-rets-map`).
+(def xa-air-m4b-inl-rets-map (fns (acc !map)) -> !map
+  (if (null fns)
+    acc
+    (let ((fn (car fns)))
+      (xa-air-m4b-inl-rets-map (cdr fns) (put acc (xa-air-fn-name fn) (xa-air-fn-rets fn))))))
+;; Tag each function of `fns` as `(weight . (idx . fn))` for LPT-balanced parallel local inlining.
+(def xa-air-m4b-inl-weight-idx (fns (idx i64) acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((fn (car fns)))
+      (xa-air-m4b-inl-weight-idx (cdr fns) (fx+ idx 1) (cons (cons (xa-air-hfn-weight fn) (cons idx fn)) acc)))))
+;; Insert one bucket's `(idx . new-fn)` edits into `!map` `emap`.
+(def xa-air-m4b-inl-put-edits (edits (emap !map)) -> !map
+  (if (null edits)
+    emap
+    (let ((e (car edits))) (xa-air-m4b-inl-put-edits (cdr edits) (put emap (car e) (cdr e))))))
+;; Merge all parallel local-inlining worker edit lists in `rv[i..n)` into one `!map`.
+(def xa-air-m4b-inl-collect-edits (rv (i i64) (n i64) (emap !map)) -> !map
+  (if (fx>= i n)
+    emap
+    (xa-air-m4b-inl-collect-edits rv (fx+ i 1) n (xa-air-m4b-inl-put-edits (at rv i) emap))))
+;; Split `funcs` into `k` contiguous chunks of size `q` (+1 for the first `r`) for parallel candidate screening.
+(def xa-air-m4b-inl-cands-tasks (funcs (i i64) (k i64) (q i64) (r i64) data-kinds rets-map acc)
+  (if (fx>= i k)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((sz (if (fx< i r) (fx+ q 1) q)) (pr (xa-be-a64-par-take-drop funcs sz nil)))
+      (xa-air-m4b-inl-cands-tasks (cdr pr) (fx+ i 1) k q r data-kinds rets-map
+        (cons (list (car pr) data-kinds rets-map) acc)))))
+;; Bounded multi-pass AIR-H local inlining loop returning `(cons funcs rem-room)` (2 passes at -O1, up to 4 at -O2).
+(def- xa-air-opt-h-inline-pass-loop-pgo (funcs data-kinds rets-map cand-map rem pgo room)
+  (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) (cons funcs room)
+    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
+           (cand-map2 (if (eq devirt-fns funcs) cand-map (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
+           (fix-m (if (xa-air-opt-h-mv-cands-map-p cand-map2)
+                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
+           (ppr (if (xa-pgo-replay-p pgo) (xa-pgo-airh-inline-fns devirt-fns cand-map2 fix-m pgo room)
+                  (cons (xa-air-opt-h-inline-fns-loop-on devirt-fns devirt-fns cand-map2 fix-m nil nil nil nil nil) room)))
+           (pass1 (car ppr)))
+      (if (or (eq pass1 devirt-fns) (fx<= rem 1)) ppr
+        (let* ((p1f0 (xa-air-opt-h-inline-fold-o2 devirt-fns pass1 nil nil)) (pass1b (if (null p1f0) pass1 p1f0))
+               (cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
+          (xa-air-opt-h-inline-pass-loop-pgo pass1b data-kinds rets-map cand-next (fx- rem 1) pgo (cdr ppr)))))))
+;; Local AIR-H inlining pass driver with explicit PGO debit `room`, returning `(cons funcs rem-room)`.
+(def- xa-air-opt-h-inline-local-fns-pgo-r (funcs data-kinds pgo room)
+  (let* ((rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
+         (cand-map (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))))
+    (xa-air-opt-h-inline-pass-loop-pgo funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2)
+      pgo room)))
+;; Local AIR-H inlining pass driver with optional PGO sidecar `pgo`.
+(def xa-air-opt-h-inline-local-fns-pgo (funcs data-kinds pgo)
+  (car (xa-air-opt-h-inline-local-fns-pgo-r funcs data-kinds pgo (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room funcs) 0))))
+;; AIR-H module inline helper with explicit PGO debit `room`, returning `(cons hmod rem-room)`.
+(def xa-air-opt-h-inline-mod-pgo-r (hmod allow-priv-p pgo room)
+  (cond
+    ((not (and (pairp hmod) (eq (car hmod) 'air-mod))) (cons hmod room))
+    ((not (xa-pgo-replay-p pgo)) (cons (xa-air-opt-h-inline-mod-opts-on hmod allow-priv-p nil) room))
+    (t
+     (let* ((funcs (xa-air-mod-funcs hmod)) (mattrs (xa-air-mod-attrs hmod))
+            (compact-p (xa-air-opt-h-any-compact-p funcs))
+            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
+            (lpr (if compact-p
+                   (cons (xa-air-opt-h-mv-stamp-fns-dk (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) room)
+                   (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact"))
+                          (os-p (or (xa-air-v-has-attr-p mattrs "opt-size") (xa-air-opt-h-any-opt-size-p funcs)))
+                          (wasm-p (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "tgt-wasm")))
+                          (can-shk (not (xa-air-v-has-attr-p mattrs "no-shake")))
+                          (pmode (cond ((or (not allow-priv-p) wc-p (and os-p wasm-p) (not (xa-air-opt-par-any-loop-opt-p funcs))) nil)
+                                       (os-p (if can-shk 'os nil)) (can-shk 'o2-shk) (t 'o2-noshk)))
+                          (f3 (xa-air-pcall-opt-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) data-kinds))
+                          (f3p (if pmode (xa-air-opt-h-inline-priv-fns-on f3 data-kinds pmode nil) f3))
+                          (pr (xa-air-opt-h-inline-local-fns-pgo-r f3p data-kinds pgo room)))
+                     (cons (xa-air-ipa-plist-mod
+                             (xa-air-hfx-cse-fns (xa-air-opt-h-mv-stamp-fns-dk (xa-air-m4b-o1-unbox-rmv-fns (xa-air-opt-h-inline-mv-post-fns
+                               (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-leaf-loops-fns (xa-air-ipa-spec-fixnum (car pr))
+                                 data-kinds) data-kinds) data-kinds) data-kinds) data-kinds) nil) data-kinds)
+                           (cdr pr)))))
+            (nfuns (car lpr)))
+       (cons (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))
+             (cdr lpr))))))
+;; Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
+(def xa-air-opt-h-inline-mod-pgo (hmod pgo)
+  (car (xa-air-opt-h-inline-mod-pgo-r hmod t pgo
+         (if (and (pairp hmod) (eq (car hmod) 'air-mod) (xa-pgo-replay-p pgo)) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod)) 0))))

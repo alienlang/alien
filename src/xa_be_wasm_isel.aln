@@ -2577,10 +2577,9 @@
     ((null (get seen2 i)) (xa-be-wasm-icf-call-counts (cdr fs) (fx+ i 1) seen2 icf-m m))
     (t (xa-be-wasm-icf-call-counts (cdr fs) (fx+ i 1) seen2 icf-m
          (xa-be-wasm-icf-add-calls (nth 3 (car fs)) icf-m m)))))
-;; Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact`).
-;; Pins exported functions (`exp-fidxs`), folds identical non-exported functions and closure thunks, and returns
-;; `(list funcs remap dbg-rows dbg-lmaps canon-remap)` for canonical `"name"` / `-g` DWARF attribution.
-(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
+;; Compact Wasm32 shaker with safe 2-pass ICF and optional user-only `[r0-end, r1-end)` 3-tier PGO ordering.
+;; Tier 1 stubs and Tier 2 hot user functions stay exempt from `nm-fold`; Tier 3 routes through stock `split-named` + `nm-fold`.
+(def xa-be-wasm-shake-compact-icf-pgo (fs nimp r0-end r1-end roots exp-fidxs all-nms dbg-p pgo)
   (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
          (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map)))
          (exp-m (xa-obj-x64-str-set exp-fidxs (map)))
@@ -2602,17 +2601,16 @@
           (list (xa-obj-wasm-pp-keep fs nimp seen2 remap nil) remap nil nil remap0)))
       (let* ((cnts (xa-be-wasm-icf-call-counts fs nimp seen2 icf-m (map)))
              (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
-             (part (xa-be-wasm-split-named (xa-obj-wasm-pp-hot-ents fs nimp seen2 cnts nil) nm-m nil nil))
-             (sp (xa-obj-wasm-pp-split (xa-obj-wasm-pp-sort-hot (car part)) (fx- 128 nimp) nil))
-             (hot (car sp))
-             (cold (xa-be-wasm-nm-fold (xa-obj-elf-singletons (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
-             (ordered (xa-append-fast hot (xa-append-fast cold (cdr part))))
+             (ordered (xa-obj-wasm-icf-order-pgo fs nimp r0-end r1-end seen2 cnts all-nms nm-m pgo icf-m))
              (remap0 (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
              (remap (xa-be-wasm-icf-final-remap (map-keys icf-m) icf-m remap0 remap0)))
         (if dbg-p
           (let ((kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
             (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
           (list (xa-obj-wasm-pp-hot-keep ordered remap nil) remap nil nil remap0))))))
+;; Compact Wasm32 shaker with safe 2-pass ICF on non-exported functions (delegating to `xa-be-wasm-shake-compact-icf-pgo` with `pgo = nil`).
+(def xa-be-wasm-shake-compact-icf (fs nimp roots exp-fidxs all-nms dbg-p)
+  (xa-be-wasm-shake-compact-icf-pgo fs nimp nimp nimp roots exp-fidxs all-nms dbg-p nil))
 ;;; ============================================================================
 ;;; 7. Intra-Block Effective-Address (`ea32`) CSE & Narrow i32 Loads
 ;;; ============================================================================

@@ -336,6 +336,23 @@
                        (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0))))))))))
       (xac-do-compile-bundled eff-opts file-p compiler self-dir t0 lib-ok))))
 
+;; Handle `--pgo-emit-marks <out> --pgo-anchor <anchor> --file <src>` using exact production import/macro prep.
+(def xac-do-pgo-emit-marks ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (let ((file-p (get opts "file")) (out-p (get opts "pgo-emit-marks")) (lib-err (xac-validate-lib-dir opts)))
+    (cond
+      ((null file-p) (xac-err-opts opts "pgo-emit-marks" "--pgo-emit-marks requires --file <path>" 1 t0))
+      ((not (xac-regular-file-p file-p)) (xac-err-opts opts "pgo-emit-marks" (cat "input file not found: " file-p) 1 t0))
+      ((not (null lib-err)) (xac-err-opts opts "pgo-emit-marks" lib-err 1 t0))
+      (t (xac-let-ok-with (e (xac-err-opts opts "pgo-emit-marks" e 1 t0))
+           ((compiler (xac-resolve-compiler opts self-dir)))
+           (let ((oerr (xac-validate-out-path opts "--pgo-emit-marks" out-p compiler)))
+             (if (not (null oerr))
+               (xac-err-opts opts "pgo-emit-marks" oerr 1 t0)
+               (let ((perr (xac-probe-pgo-compiler compiler)))
+                 (if (not (null perr))
+                   (xac-err-opts opts "pgo-emit-marks" perr 1 t0)
+                   (xac-do-compile-bundled (put opts "_pgo-probe-ok" compiler) file-p compiler self-dir t0 t))))))))))
+
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def xac-do-compile-file ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (xac-do-compile-file-ex opts file-p compiler self-dir t0 nil))
@@ -412,6 +429,7 @@
         (if (null comp-st) (xac-output-alias-st-p output out-st compiler) (xac-output-alias-sts-p output out-st compiler comp-st))
         (cond ((null file-p) nil) ((null file-st) (xac-output-alias-st-p output out-st file-p)) (t (xac-output-alias-sts-p output out-st file-p file-st)))
         (xac-output-alias-st-p output out-st manifest)
+        (xac-output-alias-st-p output out-st (get opts "pgo-profile"))
         (xac-rt-from-output-alias-loop (get opts "rt-from-rev") output out-st)
         (and manifest
              (let ((mr (xac-try-read-file manifest)))
@@ -1281,3 +1299,51 @@
     (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx= (len (at r 1)) 16))
       (xac-uuid-hex-loop (at r 1) 0 (strbuf-new 36))
       nil)))
+
+;; Print proof-safe PGO option descriptions for --help output.
+(def xac-print-help-pgo () -> i64 !io
+  (progn
+    (print "  --pgo-profile <path>      Apply ALNPGO1 or --profile-json profile hints in -O2 (use =<path> for leading '-')")
+    (print "  --pgo-emit-marks <out>    Emit structural ALNPGO1 block marks for --file into <out> (with --pgo-anchor)")
+    (print "  --pgo-anchor <x64-m4b|a64|wasm32>")
+    (print "                            Target route anchor for --pgo-emit-marks")
+    0))
+
+;; Parse proof-safe PGO CLI flags (`--pgo-profile`, `--pgo-emit-marks`, `--pgo-anchor` and `=` forms), returning `(cons t res)` or `nil`.
+(def xac-pgo-try-parse-flag ((a str) (rest xac-StrList) (opts xac-Opts)) -> any
+  (cond
+    ((equal a "--pgo-profile")
+     (cons t
+       (cond ((not (null (get opts "pgo-profile"))) (cons nil "duplicate --pgo-profile flag"))
+             ((or (null rest) (fx= (len (car rest)) 0) (xac-starts-with-p (car rest) "-"))
+              (cons nil "--pgo-profile requires a file path (use --pgo-profile=<path> for paths starting with '-')"))
+             (t (xac-parse-args-loop (cdr rest) (put opts "pgo-profile" (car rest)))))))
+    ((xac-starts-with-p a "--pgo-profile=")
+     (let ((v (sub a 14 (len a))))
+       (cons t
+         (cond ((not (null (get opts "pgo-profile"))) (cons nil "duplicate --pgo-profile flag"))
+               ((fx= (len v) 0) (cons nil "--pgo-profile requires a non-empty file path"))
+               (t (xac-parse-args-loop rest (put opts "pgo-profile" v)))))))
+    ((equal a "--pgo-emit-marks")
+     (cons t
+       (cond ((not (null (get opts "pgo-emit-marks"))) (cons nil "duplicate --pgo-emit-marks flag"))
+             ((or (null rest) (fx= (len (car rest)) 0) (xac-starts-with-p (car rest) "-"))
+              (cons nil "--pgo-emit-marks requires a non-option output path"))
+             (t (xac-parse-args-loop (cdr rest) (put opts "pgo-emit-marks" (car rest)))))))
+    ((xac-starts-with-p a "--pgo-emit-marks=")
+     (let ((v (sub a 17 (len a))))
+       (cons t
+         (cond ((not (null (get opts "pgo-emit-marks"))) (cons nil "duplicate --pgo-emit-marks flag"))
+               ((fx= (len v) 0) (cons nil "--pgo-emit-marks requires a non-empty output path"))
+               (t (xac-parse-args-loop rest (put opts "pgo-emit-marks" v)))))))
+    ((equal a "--pgo-anchor")
+     (cons t
+       (cond ((not (null (get opts "pgo-anchor"))) (cons nil "duplicate --pgo-anchor flag"))
+             ((or (null rest) (fx= (len (car rest)) 0))
+              (cons nil "--pgo-anchor requires x64-m4b, a64, or wasm32"))
+             (t (xac-parse-args-loop (cdr rest) (put opts "pgo-anchor" (car rest)))))))
+    ((xac-starts-with-p a "--pgo-anchor=")
+     (cons t
+       (if (not (null (get opts "pgo-anchor"))) (cons nil "duplicate --pgo-anchor flag")
+         (xac-parse-args-loop rest (put opts "pgo-anchor" (sub a 13 (len a)))))))
+    (t nil)))
