@@ -997,21 +997,26 @@
                  r1)))
       (xa-air-ipa-ub-bot-blks blks (fx+ b 1) nb cands (car r2) (cdr r2)))))
 
-;; Run one whole-module pass of branch-guarded container upper-bound IPA (fail-closed: unguarded callers poison with `'bot`).
-(def- xa-air-ipa-ub-round (fns pris cands ub-res nres chg)
-  (if (null fns) (cons nres chg)
+;; Precompute `(work-list . bot-seed)` once per `xa-air-ipa-ub-fp` so `scan-rpo` and `pred-counts` never repeat across rounds.
+(def- xa-air-ipa-ub-prep (fns pris cands wl bots)
+  (if (null fns) (cons (reverse wl) bots)
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (pi (get pris nm))
-           (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
-           (calls-c (and (fx> nb 0) (xa-air-ipa-ub-calls-cand-p blks 0 nb cands)))
-           (r (cond
-                ((or (fx= nb 0) (and (not (has cands nm)) (not calls-c))) (cons nres chg))
-                ((null pi) (xa-air-ipa-ub-bot-blks blks 0 nb cands nres chg))
-                (t (let ((sc (xa-air-ipa-ub-scan-rpo (nth 0 pi) blks (xa-air-fn-valtbl fn) (map) (map) (map) (map) (map) (map))))
-                     (if (and (fx= (map-len (nth 3 sc)) 0) (not (has (nth 5 sc) "|has-ld6|")) (not (has cands nm)))
-                       (xa-air-ipa-ub-bot-blks blks 0 nb cands nres chg)
-                       (let ((pc (xa-air-opt-l-dp-pred-counts blks 0 nb (xa-air-fn-blkidx fn) (map))))
-                         (xa-air-ipa-ub-rpo fn (nth 0 pi) pi pc sc cands ub-res (map) (map) nres chg))))))))
-      (xa-air-ipa-ub-round (cdr fns) pris cands ub-res (car r) (cdr r)))))
+           (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
+      (cond
+        ((or (fx= nb 0) (and (not (has cands nm)) (not (xa-air-ipa-ub-calls-cand-p blks 0 nb cands))))
+         (xa-air-ipa-ub-prep (cdr fns) pris cands wl bots))
+        ((null pi) (xa-air-ipa-ub-prep (cdr fns) pris cands wl (car (xa-air-ipa-ub-bot-blks blks 0 nb cands bots nil))))
+        (t (let ((sc (xa-air-ipa-ub-scan-rpo (nth 0 pi) blks (xa-air-fn-valtbl fn) (map) (map) (map) (map) (map) (map))))
+             (if (and (fx= (map-len (nth 3 sc)) 0) (not (has (nth 5 sc) "|has-ld6|")) (not (has cands nm)))
+               (xa-air-ipa-ub-prep (cdr fns) pris cands wl (car (xa-air-ipa-ub-bot-blks blks 0 nb cands bots nil)))
+               (xa-air-ipa-ub-prep (cdr fns) pris cands
+                 (cons (list fn pi (xa-air-opt-l-dp-pred-counts blks 0 nb (xa-air-fn-blkidx fn) (map)) sc) wl) bots))))))))
+
+;; Run one whole-module pass over precomputed `(fn pi pc sc)` work items (`'bot` entries pre-seeded in `nres`).
+(def- xa-air-ipa-ub-round (wl cands ub-res nres chg)
+  (if (null wl) (cons nres chg)
+    (let* ((it (car wl)) (r (xa-air-ipa-ub-rpo (nth 0 it) (nth 0 (nth 1 it)) (nth 1 it) (nth 2 it) (nth 3 it) cands ub-res (map) (map) nres chg)))
+      (xa-air-ipa-ub-round (cdr wl) cands ub-res (car r) (cdr r)))))
 
 ;; True when param list `ps` has at least one `val (fix)` param and at least one container (`string`/`pvec`) param.
 (def- xa-air-ipa-ub-cand-ok-p (ps has-fix has-ctr) -> bool
@@ -1023,11 +1028,13 @@
               (c1 (or has-ctr (and vp (or (xa-air-opt-licm-str-kind-p fs) (xa-air-opt-licm-pvec-kind-p fs))))))
          (xa-air-ipa-ub-cand-ok-p (cdr ps) f1 c1)))))
 
-;; Filter `cands` to functions that carry both a `val (fix)` param and a container param (eliminates futile IPA scans).
+;; Filter `cands` to `-O2` (non-`-Os`, non-`wasm-compact`) functions with both a `val (fix)` param and a container param.
 (def- xa-air-ipa-ub-filter-cands (fns cands acc)
   (if (null fns) acc
-    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn)))
-           (ok (and (has cands nm) (xa-air-ipa-ub-cand-ok-p (xa-air-fn-params fn) nil nil))))
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn))
+           (ok (and (has cands nm) (xa-air-opt-loop-enabled-p fn)
+                    (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wasm-compact"))
+                    (xa-air-ipa-ub-cand-ok-p (xa-air-fn-params fn) nil nil))))
       (xa-air-ipa-ub-filter-cands (cdr fns) cands (if ok (put acc nm t) acc)))))
 
 ;; Collect only functions in `fns` that are either in `cands` or directly call/tailcall a candidate in `cands`.
@@ -1121,25 +1128,26 @@
       (if (fx= (map-len fc) 0) fns
         (let ((afns (xa-air-ipa-ub-active-fns fns fc nil)))
           (if (null afns) fns
-            (let* ((pris0 (xa-air-ipa-lr-pris afns (map)))
+            (let* ((pris0 (xa-air-ipa-lr-pris (xa-air-ipa-ub-need-pri-fns afns fc nil) (map)))
                    (ub-m (xa-air-ipa-ub-fp afns pris0 fc (map) 0))
                    (hits (xa-air-ipa-ub-hit-fns (map-keys ub-m) ub-m (map))))
               (if (fx= (map-len hits) 0) fns
-                (let* ((m1 (xa-air-ipa-add-callers fns hits hits))
-                       (m2a (xa-air-ipa-add-callers fns m1 m1))
-                       (m2 (xa-air-ipa-add-callers fns m2a m2a))
-                       (m3 (xa-air-ipa-fns-callees (xa-air-ipa-sel-fns fns m2 nil) m2))
-                       (sub-fns (xa-air-ipa-sel-fns fns m3 nil))
-                       (ext2 (xa-air-ipa-ext-out fns m3 ext-esc))
-                       (w0 (xa-air-wproof-l-check-pre-ipa sub-fns nil))
-                       (r0 (xa-air-ipa-len-range-l-sub w0 mod-data ext2)))
-                  (xa-air-ipa-merge-sub fns (xa-air-wproof-fn-map-add r0 (map)) nil))))))))))
+                (let* ((m1 (xa-air-ipa-add-callers fns hits hits)) (n1 (map-len m1)))
+                  (if (fx> n1 64)
+                    (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
+                    (let* ((m2 (if (fx<= n1 24) (xa-air-ipa-add-callers fns m1 m1) m1))
+                           (m3 (xa-air-ipa-fns-callees (xa-air-ipa-sel-fns fns hits nil) m2)))
+                      (if (fx> (map-len m3) 96) (xa-air-ipa-ub-apply-fns fns pris0 fc ub-m nil)
+                        (let* ((w0 (xa-air-wproof-l-check-pre-ipa (xa-air-ipa-sel-fns fns m3 nil) nil))
+                               (r0 (xa-air-ipa-len-range-l-sub w0 mod-data (xa-air-ipa-ext-out fns m3 ext-esc))))
+                          (xa-air-ipa-merge-sub fns (xa-air-wproof-fn-map-add r0 (map)) nil))))))))))))))
 
-;; Fixpoint iterator for `xa-air-ipa-ub-mod` (fail-closed at 8 rounds; fresh per-round meet map so multi-hop converges).
+;; Inner fixpoint loop over precomputed `wl` and `bots` (fail-closed at 8 rounds).
+(def- xa-air-ipa-ub-fp-wl (wl bots cands ub-res (rnd i64))
+  (if (fx>= rnd 8) (map) (let ((nr (car (xa-air-ipa-ub-round wl cands ub-res bots nil)))) (if (equal nr ub-res) nr (xa-air-ipa-ub-fp-wl wl bots cands nr (fx+ rnd 1))))))
+;; Fixpoint iterator for `xa-air-ipa-ub-mod` (precomputes `scan-rpo` + `pred-counts` once; fail-closed at 8 rounds).
 (def- xa-air-ipa-ub-fp (fns pris cands ub-res (rnd i64))
-  (if (fx>= rnd 8) (map)
-    (let* ((r (xa-air-ipa-ub-round fns pris cands ub-res (map) nil)) (nr (car r)))
-      (if (equal nr ub-res) nr (xa-air-ipa-ub-fp fns pris cands nr (fx+ rnd 1))))))
+  (let ((pr (xa-air-ipa-ub-prep fns pris cands nil (map)))) (if (null (car pr)) (cdr pr) (xa-air-ipa-ub-fp-wl (car pr) (cdr pr) cands ub-res rnd))))
 
 ;; Serialize verified `(i:j:K:sh)` entries for candidate `nm` in O(P) via `ps-v` and `string-join`, collecting `< 2^57` indices.
 (def- xa-air-ipa-ub-fmt-ps (nm ps (i i64) (ps-v vec) (np i64) ub-res parts f57-m)
