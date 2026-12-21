@@ -1350,8 +1350,11 @@
 (def- xa-air-opt-h-inline-o2-rt-p (rt-name data-kinds)
   (and (not (null (get data-kinds 'rt-ok))) (not (null (get data-kinds 'mv-rt)))
        (stringp rt-name) (fx>= (len rt-name) 8) (string-eq-at rt-name 0 "rt_b_")
-       (xa-set-has rt-name
-         " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find ")))
+       (or (xa-set-has rt-name
+             " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find ")
+           (and (null (get data-kinds 'wasm-compact))
+                (xa-set-has rt-name
+                  " rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u64_at rt_b_bytes_i64_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at ")))))
 
 ;; True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/
 ;; `handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).
@@ -1533,27 +1536,35 @@
 (def- xa-air-opt-h-inline-callee-ok-core (fn dk-fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (valtbl (xa-air-fn-valtbl fn))
          (nrets (xa-list-len (xa-air-fn-rets fn))) (pure-p (equal (xa-air-fn-caps fn) 0))
-         (compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
-         (size-p (or compact-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")))
-         (mv-fast (and pure-p (fx> nrets 1) (xa-air-opt-h-mv-no-heavy-p blocks 0 nb)))
-         (max-insts (cond (compact-p 10) (size-p 12) (pure-p (if (fx> nrets 1) (if mv-fast 96 64) 720)) ((fx> nrets 1) 160) (t 180))))
-      (cond
-        ((fx= nb 1)
-         (let* ((blk0 (vec-ref blocks 0)) (insts (xa-air-blk-insts blk0)) (term (xa-air-blk-term blk0)))
-           (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
-                (fx<= (vec-len insts) (cond (compact-p 10) (size-p 12) (pure-p 120) (t 40)))
-                (xa-air-opt-h-inline-term-ok-p term nrets dk-fn nil (xa-air-fn-name fn))
-                (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
-                (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk-fn nil (xa-air-fn-name fn)))))
-        ((and (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")) (fx>= nb 2) (fx<= nrets 4)
-              (cond (compact-p (fx<= nb 3)) (pure-p (fx<= nb (if (fx> nrets 1) (if mv-fast 28 12) 360)))
-                    (t (fx<= nb (if (fx> nrets 1) 28 36)))))
-         (let ((blk0 (vec-ref blocks 0)) (blkidx (xa-air-fn-blkidx fn)))
-           (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx dk-fn 0 0 max-insts (xa-air-fn-name fn))
-                (xa-air-opt-h-inline-acyclic-p blocks blkidx))))
-        (t nil))))
+         (fattrs (xa-air-fn-attrs fn))
+         (compact-p (xa-air-v-has-attr-p fattrs "wasm-compact"))
+         (size-p (or compact-p (xa-air-v-has-attr-p fattrs "opt-size"))))
+    (cond
+      ((fx= nb 1)
+       (let* ((blk0 (vec-ref blocks 0)) (insts (xa-air-blk-insts blk0)) (term (xa-air-blk-term blk0)))
+         (and (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk0) "handler"))
+              (fx<= (vec-len insts) (cond (compact-p 10) (size-p 12) (pure-p 120) (t 40)))
+              (xa-air-opt-h-inline-term-ok-p term nrets dk-fn nil (xa-air-fn-name fn))
+              (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
+              (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
+              (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk-fn nil (xa-air-fn-name fn)))))
+      ((and (not (xa-air-v-has-attr-p fattrs "opt-size")) (fx>= nb 2) (fx<= nrets 4))
+       (let* ((mv-fast (and pure-p (fx> nrets 1) (not size-p) (fx<= nb 44) (xa-air-opt-h-mv-no-heavy-p blocks 0 nb)))
+              (mv-bfast (and mv-fast (not (and (mapp dk-fn) (not (null (get dk-fn 'wasm-compact)))))
+                             (not (xa-air-v-has-attr-p fattrs "cold"))
+                             (xa-air-sroa-has-bytes-rt-p blocks 0 nb)))
+              (nb-ok (cond (compact-p (fx<= nb 3))
+                           (pure-p (fx<= nb (if (fx> nrets 1) (cond (mv-bfast 44) (mv-fast 28) (t 12)) 360)))
+                           (t (fx<= nb (if (fx> nrets 1) 28 36))))))
+         (if (not nb-ok) nil
+           (let* ((max-insts (cond (compact-p 10) (size-p 12)
+                                   (pure-p (if (fx> nrets 1) (cond (mv-bfast 160) (mv-fast 96) (t 64)) 720))
+                                   ((fx> nrets 1) 160) (t 180)))
+                  (blk0 (vec-ref blocks 0)) (blkidx (xa-air-fn-blkidx fn)))
+             (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
+                  (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx dk-fn 0 0 max-insts (xa-air-fn-name fn))
+                  (xa-air-opt-h-inline-acyclic-p blocks blkidx))))))
+      (t nil))))
 
 ;; Classifies a single inline candidate directly without allocating a 6-slot `dk-pack` vector.
 (def xa-air-opt-h-inline-callee-ok-p (fn data-kinds)
@@ -2144,6 +2155,12 @@
                (caller-budget (cond (tiny-leaf 1600) (const-bonus 1200) ((fx= callee-caps 0) 400) (t 300)))
                (pre-ok
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
+                      (not (and (fx> (xa-list-len (xa-air-fn-rets callee)) 1)
+                                (or (fx> cnb 28) (fx> tot-cni 96))
+                                (or (xa-air-v-has-attr-p cur-battrs "cold")
+                                    (xa-air-v-has-attr-p
+                                      (xa-air-blk-attrs (vec-ref (if (pairp caller-cfg) (car caller-cfg) caller-cfg) orig-bid))
+                                      "cold"))))
                       (if (null pgo-ctx) (fx<= (fx+ added est-max) caller-budget)
                         (xa-pgo-airh-commit-ok-p pgo-ctx orig-bid i added cons-cost))
                       (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt)
