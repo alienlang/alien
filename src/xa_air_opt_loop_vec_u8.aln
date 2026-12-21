@@ -2911,12 +2911,12 @@
 
 ;; Parse unsigned integer prefix at `s[i..n)` returning `(val . next-idx)`.
 (def xa-air-opt-sf-pu ((s str) (i i64) (n i64) (acc i64) any) (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (xa-air-opt-sf-pu s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t) (cons (if any acc -1) i)))
-;; Seed `ubp:<param> -> t` from `("ipa-ub" "pi:pj:K:sh;...")` for `K >= 0, sh == 0` (`param <= len(pj) < 2^50`).
+;; Seed `ubp:<param> -> t` from `("ipa-ub" "pi:pj:K:sh;...")` for `K >= 0, sh == 0` (`param <= len(pj) < 2^50`; skips `sh >= 100` before param lookup).
 (def xa-air-opt-sf-ipa-ub ((s str) (i i64) (n i64) b0-ps m)
   (if (fx>= i n) m
     (let* ((r0 (xa-air-opt-sf-pu s i n 0 nil)) (pi (car r0)) (i1 (fx+ (cdr r0) 1)) (r1 (if (fx< i1 n) (xa-air-opt-sf-pu s i1 n 0 nil) (cons -1 n))) (i2 (fx+ (cdr r1) 1))
            (r2 (if (fx< i2 n) (xa-air-opt-sf-pu s i2 n 0 nil) (cons -1 n))) (i3 (fx+ (cdr r2) 1)) (r3 (if (fx< i3 n) (xa-air-opt-sf-pu s i3 n 0 nil) (cons -1 n)))
-           (ok (and (fx>= pi 0) (fx< pi (xa-list-len b0-ps)) (fx>= (car r2) 0) (fx= (car r3) 0)
+           (ok (and (fx= (car r3) 0) (fx>= (car r2) 0) (fx>= pi 0) (fx< pi (xa-list-len b0-ps))
                     (let ((p (nth pi b0-ps))) (and (equal (str (xa-air-v-param-type p)) "val") (xa-air-opt-licm-tag-p (xa-air-v-param-facts p) "fix"))))))
       (xa-air-opt-sf-ipa-ub s (fx+ (cdr r3) 1) n b0-ps (if ok (put m (cat "ubp:" (xa-air-v-param-name (nth pi b0-ps))) t) m)))))
 ;; True when AIR-L instruction `di` produces a single `i64` result (blocks narrow `i8`/`i16`/`i32` wraparound in `xa-air-r3mb-idx-ub`).
@@ -2937,8 +2937,8 @@
                    (t -1))))))
 ;; Scan non-cold `bids` for bounded `(l.ult a0 lv)` checks, returning `(cnt . umax)`.
 (def xa-air-r3mb-lut-cnt (bids (blocks vec) lv def-m (cnt i64) (umax i64)) (if (null bids) (cons cnt umax) (let* ((blk (vec-ref blocks (car bids))) (at (xa-air-blk-attrs blk)) (r (if (or (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "pwf-cold")) (cons cnt umax) (xa-air-r3mb-lut-cnt-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) lv def-m cnt umax)))) (xa-air-r3mb-lut-cnt (cdr bids) blocks lv def-m (car r) (cdr r)))))
-;; Instruction scan helper for `xa-air-r3mb-lut-cnt` (caps Mode-3C LUT cloning at `u <= 32768` so oversized arenas never cold-mark live loops).
-(def xa-air-r3mb-lut-cnt-iv ((iv vec) (i i64) (n i64) lv def-m (cnt i64) (umax i64)) (if (fx>= i n) (cons cnt umax) (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (u (if (and (equal (str (xa-air-inst-op ins)) "l.ult") (fx= (xa-list-len as) 2) (equal (nth 1 as) (xa-air-vop lv))) (xa-air-r3mb-idx-ub (nth 0 as) def-m 4 0) -1)) (ok (and (fx>= u 0) (fx<= u 32768)))) (xa-air-r3mb-lut-cnt-iv iv (fx+ i 1) n lv def-m (if ok (fx+ cnt 1) cnt) (if (and ok (fx> u umax)) u umax)))))
+;; Instruction scan helper for `xa-air-r3mb-lut-cnt` (caps Mode-3C LUT cloning at `u <= 65536` so oversized arenas never cold-mark live loops).
+(def xa-air-r3mb-lut-cnt-iv ((iv vec) (i i64) (n i64) lv def-m (cnt i64) (umax i64)) (if (fx>= i n) (cons cnt umax) (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)) (u (if (and (equal (str (xa-air-inst-op ins)) "l.ult") (fx= (xa-list-len as) 2) (equal (nth 1 as) (xa-air-vop lv))) (xa-air-r3mb-idx-ub (nth 0 as) def-m 4 0) -1)) (ok (and (fx>= u 0) (fx<= u 65536)))) (xa-air-r3mb-lut-cnt-iv iv (fx+ i 1) n lv def-m (if ok (fx+ cnt 1) cnt) (if (and ok (fx> u umax)) u umax)))))
 ;; Pick first dominating immutable `len-m` var `lv` with `>= 2` bounded `(l.ult a0 lv)` checks in `bks` (Mode 3C).
 (def xa-air-r3mb-pick-lut (lks bks (h i64) (blocks vec) idom (nb i64) def-m len-m) (if (null lks) nil (let* ((lv (car lks)) (lb (get len-m lv))) (if (or (null lb) (fx= lb h) (not (xa-air-r1-dom-p lb h idom nb))) (xa-air-r3mb-pick-lut (cdr lks) bks h blocks idom nb def-m len-m) (let ((r (xa-air-r3mb-lut-cnt bks blocks lv def-m 0 -1))) (if (and (fx>= (car r) 2) (fx>= (cdr r) 0)) (vec 'lut (cdr r) nil 0 0 0 h nil lv nil) (xa-air-r3mb-pick-lut (cdr lks) bks h blocks idom nb def-m len-m)))))))
 ;; Fast post-PTW bounded-index LUT preheader BCE + window-guard entry for `-O2` loops (`xa-air-opt-l-shl-factor-fn`).

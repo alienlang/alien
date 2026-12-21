@@ -2627,7 +2627,9 @@
       (let* ((u63 (xa-be-x64-bm2x-u63-blks bv 0 nb (map)))
              (em (xa-be-x64-bm2x-build-em bv nb u63)))
         (if (and (fx= (map-len u63) 0) (fx= (map-len em) 0)) cln
-          (xa-be-x64-bm2x-fuse-loop bv 0 nb u63 em (xa-air-opt-count-uses-blks bv 0 nb (map)) nil))))))
+          (xa-be-x64-bzhi-drop-masks
+            (xa-be-x64-bm2x-fuse-loop bv 0 nb u63 em (xa-air-opt-count-uses-blks bv 0 nb (map)) nil)
+            u63 em))))))
 
 ;; Clone original blocks `0..nb-1` with renamed block-0 params (`osfx`) & substituted facts starting at index `base`.
 (def- xa-be-x64-bm2x-orig-blks ((blks vec) (b i64) (nb i64) (base i64) sfx vsub acc)
