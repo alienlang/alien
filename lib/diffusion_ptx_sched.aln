@@ -1,0 +1,323 @@
+;;; lib/diffusion_ptx_sched.aln -- Pure-Alien PTX 7.0 sm_80 diffusion scheduler & conversion kernels (--caps none).
+;;; Emits 9 kernels: ad_step_init_e2e_kernel, ad_inc_step_idx_kernel, ad_step_flow_euler_kernel,
+;;; ad_step_cfg_ddim_debug_kernel, ad_step_cfg_ddim_nodebug_kernel,
+;;; ad_step_cfg_dpm2m_debug_kernel, ad_step_cfg_dpm2m_nodebug_kernel,
+;;; ad_f32_to_bf16_kernel, ad_bf16_to_f32_kernel.
+
+(module diffusion_ptx_sched
+  (import ml.cuda_ptx_util :as pu)
+  (import ml.ae_ptx_common :as ac)
+  (export emit-diff-sched-ptx)
+
+  ;; Emits inline FP32 -> BF16 -> FP32 round-to-nearest-even (bf16_to_f32(f32_to_bf16(src))).
+  (def- emit-bf16-round ((dst-f str) (src-f str) (h-tmp str) (u-tmp str)) -> (list str)
+    (list (cat "  cvt.rn.bf16.f32 " h-tmp ", " src-f "; cvt.u32.u16 " u-tmp ", " h-tmp "; shl.b32 " u-tmp ", " u-tmp ", 16; mov.b32 " dst-f ", " u-tmp ";")))
+
+  ;; Emits step = step_idx_ptr ? *step_idx_ptr : fixed_step into %r_step.
+  (def- emit-load-step ((lbl str)) -> (list str)
+    (list (cat "  ld.param.u64 %rd_si, [step_idx_ptr]; ld.param.s32 %r_step, [fixed_step];\n"
+               "  setp.eq.u64 %p0, %rd_si, 0; @%p0 bra " lbl "_FS;\n"
+               "  ld.global.s32 %r_step, [%rd_si];\n" lbl "_FS:")))
+
+  ;; Emits 64-bit 1D grid-stride setup into signed %rd_i and %rd_str.
+  (def- emit-grid-stride-init () -> (list str)
+    (list (cat "  mov.u32 %u_bx, %ctaid.x; mov.u32 %u_gx, %nctaid.x; mov.u32 %u_nt, %ntid.x; mov.u32 %u_tx, %tid.x;\n"
+               "  mul.wide.u32 %rd_u0, %u_gx, %u_nt; mov.b64 %rd_str, %rd_u0;\n"
+               "  mul.wide.u32 %rd_u0, %u_bx, %u_nt; cvt.u64.u32 %rd_u1, %u_tx; add.u64 %rd_u0, %rd_u0, %rd_u1; mov.b64 %rd_i, %rd_u0;")))
+
+  ;; Emits cond_idx and uncond_idx byte offsets (for float) into %rd_co and %rd_uo from %rd_iu = (u64)idx.
+  (def- emit-dit-cond-offsets () -> (list str)
+    (list (cat "  shr.u64 %rd_u0, %rd_iu, 12; shl.b64 %rd_u0, %rd_u0, 13;\n"
+               "  and.b64 %rd_u1, %rd_iu, 4095; add.u64 %rd_co, %rd_u0, %rd_u1; shl.b64 %rd_co, %rd_co, 2;\n"
+               "  add.u64 %rd_uo, %rd_co, %rd_Bb;")))
+
+  ;; Emits optional debug CFG eps store into cfg_eps_out[idx] when write-dbg is true.
+  (def- emit-dbg-eps-store ((write-dbg bool) (lbl str)) -> (list str)
+    (if write-dbg
+      (list (cat "  @%p_neps bra " lbl "_NE; add.u64 %rd_p, %rd_eps, %rd_o4; st.global.f32 [%rd_p], %f_eps;\n" lbl "_NE:"))
+      nil))
+
+  ;; Emits ad_step_init_e2e_kernel and ad_inc_step_idx_kernel.
+  (def- emit-init-and-inc () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_step_init_e2e_kernel(.param .u64 d_z0, .param .u64 d_lat_bf16,\n"
+                       "  .param .u64 d_lat_f32, .param .u64 d_dpm_prev_x0, .param .u64 d_step_idx,\n"
+                       "  .param .s64 lat_elems, .param .s32 state_dtype) {\n"
+                       "  .reg .pred %p0, %p_bf, %p_np; .reg .b16 %h0; .reg .f32 %f_z, %f_zb;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s32 %r_dt;\n"
+                       "  .reg .s64 %rd_i, %rd_n, %rd_str;\n"
+                       "  .reg .u64 %rd_z0, %rd_bf, %rd_f32, %rd_px, %rd_si, %rd_u0, %rd_u1, %rd_o2, %rd_o4, %rd_p;\n"
+                       "  mov.u32 %u_bx, %ctaid.x; mov.u32 %u_tx, %tid.x; or.b32 %u_t, %u_bx, %u_tx;\n"
+                       "  setp.ne.u32 %p0, %u_t, 0; @%p0 bra SI_L0;\n"
+                       "  ld.param.u64 %rd_si, [d_step_idx]; setp.eq.u64 %p0, %rd_si, 0; @%p0 bra SI_L0;\n"
+                       "  st.global.s32 [%rd_si], 0;\nSI_L0:\n"
+                       "  ld.param.u64 %rd_z0, [d_z0]; ld.param.u64 %rd_bf, [d_lat_bf16]; ld.param.u64 %rd_f32, [d_lat_f32];\n"
+                       "  ld.param.u64 %rd_px, [d_dpm_prev_x0]; ld.param.s64 %rd_n, [lat_elems]; ld.param.s32 %r_dt, [state_dtype];\n"
+                       "  setp.eq.s32 %p_bf, %r_dt, 0; setp.eq.u64 %p_np, %rd_px, 0;"))
+            (emit-grid-stride-init)
+            (list (cat "SI_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra SI_DN;\n"
+                       "  mov.b64 %rd_u0, %rd_i; shl.b64 %rd_o2, %rd_u0, 1; shl.b64 %rd_o4, %rd_u0, 2;\n"
+                       "  add.u64 %rd_p, %rd_z0, %rd_o4; ld.global.f32 %f_z, [%rd_p];\n"
+                       "  cvt.rn.bf16.f32 %h0, %f_z; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;"))
+            (ac/emit-bf16-to-f32 "%f_zb" "%h0" "%u_t")
+            (list (cat "  selp.f32 %f_z, %f_zb, %f_z, %p_bf;\n"
+                       "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_z;\n"
+                       "  @%p_np bra SI_NX; add.u64 %rd_p, %rd_px, %rd_o4; st.global.f32 [%rd_p], 0f00000000;\n"
+                       "SI_NX:\n  add.s64 %rd_i, %rd_i, %rd_str; bra SI_LP;\nSI_DN:\n  ret;\n}\n"
+                       ".visible .entry ad_inc_step_idx_kernel(.param .u64 d_step_idx) {\n"
+                       "  .reg .pred %p0; .reg .u32 %u0, %u1; .reg .s32 %r0; .reg .u64 %rd0;\n"
+                       "  mov.u32 %u0, %ctaid.x; mov.u32 %u1, %tid.x; or.b32 %u0, %u0, %u1;\n"
+                       "  setp.ne.u32 %p0, %u0, 0; @%p0 bra INC_DN;\n"
+                       "  ld.param.u64 %rd0, [d_step_idx]; ld.global.s32 %r0, [%rd0]; add.s32 %r0, %r0, 1; st.global.s32 [%rd0], %r0;\n"
+                       "INC_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_step_flow_euler_kernel (exact diffusers v0.43.0 non-FMA BF16 & FP32 modes).
+  (def- emit-flow-euler () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_step_flow_euler_kernel(.param .u64 v_f32, .param .u64 sigmas,\n"
+                       "  .param .u64 step_idx_ptr, .param .s32 fixed_step, .param .u64 lat_bf16,\n"
+                       "  .param .u64 lat_f32, .param .s64 lat_elems, .param .s32 state_dtype) {\n"
+                       "  .reg .pred %p0; .reg .b16 %h0; .reg .f32 %f_s0, %f_s1, %f_dt, %f_x, %f_v, %f_d;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s32 %r_step, %r_dt;\n"
+                       "  .reg .s64 %rd_i, %rd_n, %rd_str, %rd_s;\n"
+                       "  .reg .u64 %rd_v, %rd_sig, %rd_si, %rd_bf, %rd_f32, %rd_u0, %rd_u1, %rd_o2, %rd_o4, %rd_p;\n"
+                       "  ld.param.u64 %rd_v, [v_f32]; ld.param.u64 %rd_sig, [sigmas];\n"
+                       "  ld.param.u64 %rd_bf, [lat_bf16]; ld.param.u64 %rd_f32, [lat_f32];\n"
+                       "  ld.param.s64 %rd_n, [lat_elems]; ld.param.s32 %r_dt, [state_dtype];"))
+            (emit-load-step "FE")
+            (list (cat "  cvt.s64.s32 %rd_s, %r_step; shl.b64 %rd_u0, %rd_s, 2; add.u64 %rd_p, %rd_sig, %rd_u0;\n"
+                       "  ld.global.f32 %f_s0, [%rd_p]; ld.global.f32 %f_s1, [%rd_p+4]; sub.rn.f32 %f_dt, %f_s1, %f_s0;"))
+            (emit-grid-stride-init)
+            (list "  setp.ne.s32 %p0, %r_dt, 0; @%p0 bra FE_F32;")
+            (emit-bf16-round "%f_dt" "%f_dt" "%h0" "%u_t")
+            (list (cat "FE_BF:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra FE_DN;\n"
+                       "  mov.b64 %rd_u0, %rd_i; shl.b64 %rd_o2, %rd_u0, 1; shl.b64 %rd_o4, %rd_u0, 2;\n"
+                       "  add.u64 %rd_p, %rd_bf, %rd_o2; ld.global.u16 %h0, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list "  add.u64 %rd_p, %rd_v, %rd_o4; ld.global.f32 %f_v, [%rd_p];")
+            (emit-bf16-round "%f_v" "%f_v" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_d, %f_dt, %f_v;")
+            (emit-bf16-round "%f_d" "%f_d" "%h0" "%u_t")
+            (list "  add.rn.f32 %f_x, %f_x, %f_d; cvt.rn.bf16.f32 %h0, %f_x;")
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list (cat "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       "  add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra FE_BF;\nFE_F32:\n"
+                       "  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra FE_DN;\n"
+                       "  mov.b64 %rd_u0, %rd_i; shl.b64 %rd_o2, %rd_u0, 1; shl.b64 %rd_o4, %rd_u0, 2;\n"
+                       "  add.u64 %rd_p, %rd_f32, %rd_o4; ld.global.f32 %f_x, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_v, %rd_o4; ld.global.f32 %f_v, [%rd_p];\n"
+                       "  mul.rn.f32 %f_d, %f_dt, %f_v; add.rn.f32 %f_x, %f_x, %f_d;\n"
+                       "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       "  cvt.rn.bf16.f32 %h0, %f_x; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra FE_F32;\nFE_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_step_cfg_ddim_debug_kernel (write-dbg=t) or ad_step_cfg_ddim_nodebug_kernel (write-dbg=nil).
+  (def- emit-cfg-ddim ((name str) (write-dbg bool) (pfx str)) -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry " name "(.param .u64 raw_out_f32, .param .u64 sched,\n"
+                       "  .param .u64 step_idx_ptr, .param .s32 fixed_step, .param .f32 cfg_scale,\n"
+                       "  .param .u64 lat_bf16, .param .u64 lat_f32, .param .u64 cfg_eps_out,\n"
+                       "  .param .s32 B, .param .s32 state_dtype) {\n"
+                       "  .reg .pred %p0, %p_neps; .reg .b16 %h0;\n"
+                       "  .reg .f32 %f_cfg, %f_sig, %f_ia, %f_ap, %f_bp, %f_ec, %f_eu, %f_eps, %f_x, %f_t0, %f_t1;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s32 %r_step, %r_B, %r_dt;\n"
+                       "  .reg .s64 %rd_i, %rd_n, %rd_str, %rd_s;\n"
+                       "  .reg .u64 %rd_raw, %rd_sc, %rd_si, %rd_bf, %rd_f32, %rd_eps, %rd_st, %rd_Bb;\n"
+                       "  .reg .u64 %rd_iu, %rd_u0, %rd_u1, %rd_co, %rd_uo, %rd_o2, %rd_o4, %rd_p;\n"
+                       "  ld.param.u64 %rd_raw, [raw_out_f32]; ld.param.u64 %rd_sc, [sched]; ld.param.f32 %f_cfg, [cfg_scale];\n"
+                       "  ld.param.u64 %rd_bf, [lat_bf16]; ld.param.u64 %rd_f32, [lat_f32]; ld.param.u64 %rd_eps, [cfg_eps_out];\n"
+                       "  ld.param.s32 %r_B, [B]; ld.param.s32 %r_dt, [state_dtype]; setp.eq.u64 %p_neps, %rd_eps, 0;"))
+            (emit-load-step pfx)
+            (list (cat "  cvt.s64.s32 %rd_s, %r_step; shl.b64 %rd_u0, %rd_s, 2; add.u64 %rd_st, %rd_sc, %rd_u0;\n"
+                       "  ld.global.f32 %f_sig, [%rd_st+4116]; ld.global.f32 %f_ia, [%rd_st+5140];\n"
+                       "  ld.global.f32 %f_ap, [%rd_st+7188]; ld.global.f32 %f_bp, [%rd_st+8212];\n"
+                       "  cvt.s64.s32 %rd_n, %r_B; mul.lo.s64 %rd_n, %rd_n, 4096;\n"
+                       "  cvt.s64.s32 %rd_s, %r_B; shl.b64 %rd_Bb, %rd_s, 15;"))
+            (emit-grid-stride-init)
+            (list (cat "  setp.ne.s32 %p0, %r_dt, 0; @%p0 bra " pfx "_F32;\n" pfx "_BF:\n"
+                       "  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra " pfx "_DN;\n"
+                       "  mov.b64 %rd_iu, %rd_i; shl.b64 %rd_o2, %rd_iu, 1; shl.b64 %rd_o4, %rd_iu, 2;"))
+            (emit-dit-cond-offsets)
+            (list "  add.u64 %rd_p, %rd_raw, %rd_co; ld.global.f32 %f_ec, [%rd_p];\n  add.u64 %rd_p, %rd_raw, %rd_uo; ld.global.f32 %f_eu, [%rd_p];")
+            (emit-bf16-round "%f_ec" "%f_ec" "%h0" "%u_t")
+            (emit-bf16-round "%f_eu" "%f_eu" "%h0" "%u_t")
+            (list "  sub.rn.f32 %f_t0, %f_ec, %f_eu;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_cfg, %f_t0;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  add.rn.f32 %f_eps, %f_eu, %f_t0;")
+            (emit-bf16-round "%f_eps" "%f_eps" "%h0" "%u_t")
+            (emit-dbg-eps-store write-dbg (cat pfx "B"))
+            (list "  add.u64 %rd_p, %rd_bf, %rd_o2; ld.global.u16 %h0, [%rd_p];")
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_sig, %f_eps;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  sub.rn.f32 %f_t0, %f_x, %f_t0;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_t0, %f_ia;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_ap, %f_t0;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t1, %f_bp, %f_eps;")
+            (emit-bf16-round "%f_t1" "%f_t1" "%h0" "%u_t")
+            (list "  add.rn.f32 %f_x, %f_t0, %f_t1; cvt.rn.bf16.f32 %h0, %f_x;\n  add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;")
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list (cat "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra " pfx "_BF;\n" pfx "_F32:\n"
+                       "  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra " pfx "_DN;\n"
+                       "  mov.b64 %rd_iu, %rd_i; shl.b64 %rd_o2, %rd_iu, 1; shl.b64 %rd_o4, %rd_iu, 2;"))
+            (emit-dit-cond-offsets)
+            (list (cat "  add.u64 %rd_p, %rd_raw, %rd_co; ld.global.f32 %f_ec, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_raw, %rd_uo; ld.global.f32 %f_eu, [%rd_p];\n"
+                       "  sub.f32 %f_t0, %f_ec, %f_eu; fma.rn.f32 %f_eps, %f_cfg, %f_t0, %f_eu;"))
+            (emit-dbg-eps-store write-dbg (cat pfx "F"))
+            (list (cat "  add.u64 %rd_p, %rd_f32, %rd_o4; ld.global.f32 %f_x, [%rd_p];\n"
+                       "  neg.f32 %f_t0, %f_sig; fma.rn.f32 %f_t0, %f_t0, %f_eps, %f_x; mul.f32 %f_t0, %f_t0, %f_ia;\n"
+                       "  mul.f32 %f_t1, %f_bp, %f_eps; fma.rn.f32 %f_x, %f_ap, %f_t0, %f_t1;\n"
+                       "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       "  cvt.rn.bf16.f32 %h0, %f_x; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra " pfx "_F32;\n" pfx "_DN:\n  ret;\n}\n")))))
+
+  ;; Emits BF16 branch body for ad_step_cfg_dpm2m_* (strict nullptr safety & read-before-write).
+  (def- emit-dpm2m-bf16 ((write-dbg bool) (pfx str)) -> (list str)
+    (pu/cat-lines
+      (list (list (cat "  ld.global.f32 %f_k0, [%rd_st+4116]; ld.global.f32 %f_k1, [%rd_st+5140];\n"
+                       "  ld.global.f32 %f_k2, [%rd_st+9236]; ld.global.f32 %f_k3, [%rd_st+10260]; ld.global.f32 %f_k4, [%rd_st+11284];\n"
+                       pfx "_BF:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra " pfx "_DN;\n"
+                       "  mov.b64 %rd_iu, %rd_i; shl.b64 %rd_o2, %rd_iu, 1; shl.b64 %rd_o4, %rd_iu, 2;"))
+            (emit-dit-cond-offsets)
+            (list "  add.u64 %rd_p, %rd_raw, %rd_co; ld.global.f32 %f_ec, [%rd_p];\n  add.u64 %rd_p, %rd_raw, %rd_uo; ld.global.f32 %f_eu, [%rd_p];")
+            (emit-bf16-round "%f_ec" "%f_ec" "%h0" "%u_t")
+            (emit-bf16-round "%f_eu" "%f_eu" "%h0" "%u_t")
+            (list "  sub.rn.f32 %f_t0, %f_ec, %f_eu;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_cfg, %f_t0;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  add.rn.f32 %f_eps, %f_eu, %f_t0;")
+            (emit-bf16-round "%f_eps" "%f_eps" "%h0" "%u_t")
+            (emit-dbg-eps-store write-dbg (cat pfx "B"))
+            (list "  add.u64 %rd_p, %rd_bf, %rd_o2; ld.global.u16 %h0, [%rd_p];")
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_k0, %f_eps;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  sub.rn.f32 %f_t0, %f_x, %f_t0;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_m0, %f_t0, %f_k1;")
+            (emit-bf16-round "%f_m0" "%f_m0" "%h0" "%u_t")
+            (list (cat "  @%p_term bra " pfx "_BT; @%p_ord1 bra " pfx "_B1;\n"
+                       "  add.u64 %rd_p, %rd_pin, %rd_o4; ld.global.f32 %f_t1, [%rd_p];"))
+            (emit-bf16-round "%f_t1" "%f_t1" "%h0" "%u_t")
+            (list "  sub.rn.f32 %f_t1, %f_m0, %f_t1;")
+            (emit-bf16-round "%f_t1" "%f_t1" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t1, %f_k4, %f_t1;")
+            (emit-bf16-round "%f_t1" "%f_t1" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t0, %f_k3, %f_m0;")
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list "  mul.rn.f32 %f_t2, 0f3F000000, %f_k3; mul.rn.f32 %f_t1, %f_t2, %f_t1;")
+            (emit-bf16-round "%f_t1" "%f_t1" "%h0" "%u_t")
+            (list (cat "  mul.rn.f32 %f_x, %f_k2, %f_x; sub.rn.f32 %f_x, %f_x, %f_t0; sub.rn.f32 %f_x, %f_x, %f_t1; bra " pfx "_BW;\n"
+                       pfx "_B1:\n  mul.rn.f32 %f_t0, %f_k3, %f_m0;"))
+            (emit-bf16-round "%f_t0" "%f_t0" "%h0" "%u_t")
+            (list (cat "  mul.rn.f32 %f_x, %f_k2, %f_x; sub.rn.f32 %f_x, %f_x, %f_t0;\n"
+                       pfx "_BW:\n  cvt.rn.bf16.f32 %h0, %f_x; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;"))
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list (cat "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       "  @%p_npout bra " pfx "_BNX; add.u64 %rd_p, %rd_pout, %rd_o4; st.global.f32 [%rd_p], %f_m0; bra " pfx "_BNX;\n"
+                       pfx "_BT:\n  cvt.rn.bf16.f32 %h0, %f_m0; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;"))
+            (ac/emit-bf16-to-f32 "%f_x" "%h0" "%u_t")
+            (list (cat "  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       pfx "_BNX:\n  add.s64 %rd_i, %rd_i, %rd_str; bra " pfx "_BF;")))))
+
+  ;; Emits FP32 branch body for ad_step_cfg_dpm2m_* (strict nullptr safety & read-before-write).
+  (def- emit-dpm2m-f32 ((write-dbg bool) (pfx str)) -> (list str)
+    (pu/cat-lines
+      (list (list (cat pfx "_F32:\n  ld.global.f32 %f_k0, [%rd_st+5140]; ld.global.f32 %f_k1, [%rd_st+6164];\n"
+                       "  ld.global.f32 %f_k2, [%rd_st+12308]; ld.global.f32 %f_k3, [%rd_st+13332]; ld.global.f32 %f_k4, [%rd_st+14356];\n"
+                       pfx "_FL:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra " pfx "_DN;\n"
+                       "  mov.b64 %rd_iu, %rd_i; shl.b64 %rd_o2, %rd_iu, 1; shl.b64 %rd_o4, %rd_iu, 2;"))
+            (emit-dit-cond-offsets)
+            (list (cat "  add.u64 %rd_p, %rd_raw, %rd_co; ld.global.f32 %f_ec, [%rd_p];\n"
+                       "  add.u64 %rd_p, %rd_raw, %rd_uo; ld.global.f32 %f_eu, [%rd_p];\n"
+                       "  sub.f32 %f_t0, %f_ec, %f_eu; fma.rn.f32 %f_eps, %f_cfg, %f_t0, %f_eu;"))
+            (emit-dbg-eps-store write-dbg (cat pfx "F"))
+            (list (cat "  add.u64 %rd_p, %rd_f32, %rd_o4; ld.global.f32 %f_x, [%rd_p];\n"
+                       "  mul.f32 %f_t0, %f_x, %f_k0; neg.f32 %f_t1, %f_eps; fma.rn.f32 %f_m0, %f_t1, %f_k1, %f_t0;\n"
+                       "  @%p_term bra " pfx "_FT; @%p_ord1 bra " pfx "_F1;\n"
+                       "  add.u64 %rd_p, %rd_pin, %rd_o4; ld.global.f32 %f_t1, [%rd_p];\n"
+                       "  mul.f32 %f_x, %f_k2, %f_x; fma.rn.f32 %f_x, %f_k3, %f_m0, %f_x; fma.rn.f32 %f_x, %f_k4, %f_t1, %f_x; bra " pfx "_FW;\n"
+                       pfx "_F1:\n  mul.f32 %f_x, %f_k2, %f_x; fma.rn.f32 %f_x, %f_k3, %f_m0, %f_x;\n"
+                       pfx "_FW:\n  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_x;\n"
+                       "  cvt.rn.bf16.f32 %h0, %f_x; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;\n"
+                       "  @%p_npout bra " pfx "_FNX; add.u64 %rd_p, %rd_pout, %rd_o4; st.global.f32 [%rd_p], %f_m0; bra " pfx "_FNX;\n"
+                       pfx "_FT:\n  add.u64 %rd_p, %rd_f32, %rd_o4; st.global.f32 [%rd_p], %f_m0;\n"
+                       "  cvt.rn.bf16.f32 %h0, %f_m0; add.u64 %rd_p, %rd_bf, %rd_o2; st.global.u16 [%rd_p], %h0;\n"
+                       pfx "_FNX:\n  add.s64 %rd_i, %rd_i, %rd_str; bra " pfx "_FL;")))))
+
+  ;; Emits ad_step_cfg_dpm2m_debug_kernel (write-dbg=t) or ad_step_cfg_dpm2m_nodebug_kernel (write-dbg=nil).
+  (def- emit-cfg-dpm2m ((name str) (write-dbg bool) (pfx str)) -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry " name "(.param .u64 raw_out_f32, .param .u64 sched,\n"
+                       "  .param .u64 step_idx_ptr, .param .s32 fixed_step, .param .f32 cfg_scale,\n"
+                       "  .param .u64 lat_bf16, .param .u64 lat_f32, .param .u64 prev_x0_in,\n"
+                       "  .param .u64 prev_x0_out, .param .u64 cfg_eps_out, .param .s32 B, .param .s32 state_dtype) {\n"
+                       "  .reg .pred %p0, %p_neps, %p_term, %p_ord1, %p_npout; .reg .b16 %h0;\n"
+                       "  .reg .f32 %f_cfg, %f_k0, %f_k1, %f_k2, %f_k3, %f_k4, %f_ec, %f_eu, %f_eps, %f_x, %f_m0, %f_t0, %f_t1, %f_t2;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s32 %r_step, %r_N, %r_ord, %r_B, %r_dt;\n"
+                       "  .reg .s64 %rd_i, %rd_n, %rd_str, %rd_s;\n"
+                       "  .reg .u64 %rd_raw, %rd_sc, %rd_si, %rd_bf, %rd_f32, %rd_pin, %rd_pout, %rd_eps, %rd_st, %rd_Bb;\n"
+                       "  .reg .u64 %rd_iu, %rd_u0, %rd_u1, %rd_co, %rd_uo, %rd_o2, %rd_o4, %rd_p;\n"
+                       "  ld.param.u64 %rd_raw, [raw_out_f32]; ld.param.u64 %rd_sc, [sched]; ld.param.f32 %f_cfg, [cfg_scale];\n"
+                       "  ld.param.u64 %rd_bf, [lat_bf16]; ld.param.u64 %rd_f32, [lat_f32];\n"
+                       "  ld.param.u64 %rd_pin, [prev_x0_in]; ld.param.u64 %rd_pout, [prev_x0_out]; ld.param.u64 %rd_eps, [cfg_eps_out];\n"
+                       "  ld.param.s32 %r_B, [B]; ld.param.s32 %r_dt, [state_dtype];\n"
+                       "  setp.eq.u64 %p_neps, %rd_eps, 0; setp.eq.u64 %p_npout, %rd_pout, 0;"))
+            (emit-load-step pfx)
+            (list (cat "  ld.global.s32 %r_N, [%rd_sc+4]; sub.s32 %r_N, %r_N, 1; setp.eq.s32 %p_term, %r_step, %r_N;\n"
+                       "  cvt.s64.s32 %rd_s, %r_step; shl.b64 %rd_u0, %rd_s, 2; add.u64 %rd_st, %rd_sc, %rd_u0;\n"
+                       "  ld.global.s32 %r_ord, [%rd_st+2068]; setp.eq.s32 %p_ord1, %r_ord, 1;\n"
+                       "  cvt.s64.s32 %rd_n, %r_B; mul.lo.s64 %rd_n, %rd_n, 4096;\n"
+                       "  cvt.s64.s32 %rd_s, %r_B; shl.b64 %rd_Bb, %rd_s, 15;"))
+            (emit-grid-stride-init)
+            (list (cat "  setp.ne.s32 %p0, %r_dt, 0; @%p0 bra " pfx "_F32;"))
+            (emit-dpm2m-bf16 write-dbg pfx)
+            (emit-dpm2m-f32 write-dbg pfx)
+            (list (cat pfx "_DN:\n  ret;\n}\n")))))
+
+  ;; Emits ad_f32_to_bf16_kernel and ad_bf16_to_f32_kernel.
+  (def- emit-cvt-kernels () -> (list str)
+    (pu/cat-lines
+      (list (list (cat ".visible .entry ad_f32_to_bf16_kernel(.param .u64 src, .param .u64 dst, .param .s64 n) {\n"
+                       "  .reg .pred %p0; .reg .b16 %h0; .reg .f32 %f0;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx; .reg .s64 %rd_i, %rd_n, %rd_str;\n"
+                       "  .reg .u64 %rd_src, %rd_dst, %rd_u0, %rd_u1, %rd_o2, %rd_o4, %rd_p;\n"
+                       "  ld.param.u64 %rd_src, [src]; ld.param.u64 %rd_dst, [dst]; ld.param.s64 %rd_n, [n];"))
+            (emit-grid-stride-init)
+            (list (cat "F2B_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra F2B_DN;\n"
+                       "  mov.b64 %rd_u0, %rd_i; shl.b64 %rd_o4, %rd_u0, 2; shl.b64 %rd_o2, %rd_u0, 1;\n"
+                       "  add.u64 %rd_p, %rd_src, %rd_o4; ld.global.f32 %f0, [%rd_p]; cvt.rn.bf16.f32 %h0, %f0;\n"
+                       "  add.u64 %rd_p, %rd_dst, %rd_o2; st.global.u16 [%rd_p], %h0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra F2B_LP;\nF2B_DN:\n  ret;\n}\n"
+                       ".visible .entry ad_bf16_to_f32_kernel(.param .u64 src, .param .u64 dst, .param .s64 n) {\n"
+                       "  .reg .pred %p0; .reg .b16 %h0; .reg .f32 %f0;\n"
+                       "  .reg .u32 %u_bx, %u_gx, %u_nt, %u_tx, %u_t; .reg .s64 %rd_i, %rd_n, %rd_str;\n"
+                       "  .reg .u64 %rd_src, %rd_dst, %rd_u0, %rd_u1, %rd_o2, %rd_o4, %rd_p;\n"
+                       "  ld.param.u64 %rd_src, [src]; ld.param.u64 %rd_dst, [dst]; ld.param.s64 %rd_n, [n];"))
+            (emit-grid-stride-init)
+            (list (cat "B2F_LP:\n  setp.ge.s64 %p0, %rd_i, %rd_n; @%p0 bra B2F_DN;\n"
+                       "  mov.b64 %rd_u0, %rd_i; shl.b64 %rd_o2, %rd_u0, 1; shl.b64 %rd_o4, %rd_u0, 2;\n"
+                       "  add.u64 %rd_p, %rd_src, %rd_o2; ld.global.u16 %h0, [%rd_p];"))
+            (ac/emit-bf16-to-f32 "%f0" "%h0" "%u_t")
+            (list (cat "  add.u64 %rd_p, %rd_dst, %rd_o4; st.global.f32 [%rd_p], %f0;\n"
+                       "  add.s64 %rd_i, %rd_i, %rd_str; bra B2F_LP;\nB2F_DN:\n  ret;\n}\n")))))
+
+  ;; Returns all 9 diffusion scheduler and BF16/FP32 conversion PTX 7.0 sm_80 kernel lines.
+  (def emit-diff-sched-ptx () -> (list str)
+    (pu/cat-lines
+      (list (emit-init-and-inc)
+            (emit-flow-euler)
+            (emit-cfg-ddim "ad_step_cfg_ddim_debug_kernel" t "DD")
+            (emit-cfg-ddim "ad_step_cfg_ddim_nodebug_kernel" nil "DN")
+            (emit-cfg-dpm2m "ad_step_cfg_dpm2m_debug_kernel" t "MD")
+            (emit-cfg-dpm2m "ad_step_cfg_dpm2m_nodebug_kernel" nil "MN")
+            (emit-cvt-kernels)))))

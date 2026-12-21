@@ -1,4 +1,4 @@
-/* ext/ml/diffusion/ad_cupti_gate.cpp -- §5.2 Zero-Allocation Replay Gate (CUPTI + LD_PRELOAD).
+/* ext/ml/diffusion/ad_cupti_gate.cpp -- Section 5.2 Zero-Allocation Replay Gate (CUPTI + LD_PRELOAD).
  *
  * Audits ALL 11 device + host allocation families across BOTH graph_e2e and graph_step replay windows:
  *   CUDA Runtime API (CUPTI_CB_DOMAIN_RUNTIME_API):
@@ -22,7 +22,6 @@
  */
 
 #include "alien_diffusion_cuda.h"
-#include "ad_safetensors.cuh"
 
 #include <atomic>
 #include <cstdio>
@@ -311,6 +310,9 @@ static int verify_host_positive_controls(const char* phase_tag) {
 
 } /* namespace */
 
+extern "C" int32_t ad_build_canonical_slab_plan_gate(
+    const AdModelConfig* mc, const AdRunConfig* rc, AdSlabPlan* out);
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "Usage: %s <model_dir> <flux|dit>\n", argv[0]);
@@ -386,7 +388,7 @@ int main(int argc, char** argv) {
         sched.guidance_scalar = 3504.0f;
 
         AdSlabPlan plan {};
-        if (!ad::build_canonical_slab_plan(&mc, &rcfg, &plan)) {
+        if (!ad_build_canonical_slab_plan_gate(&mc, &rcfg, &plan)) {
             std::fprintf(stderr, "[FAIL] build_canonical_slab_plan failed (N=%d)\n", nsteps);
             return 1;
         }

@@ -1,0 +1,528 @@
+;;; ext/ml/diffusion/ad_validate.aln -- Pure-Alien Slab Plan, Schedule, Run-Config, & Safe File I/O Validators.
+;;;
+;;; Mirrors ad_safetensors.cuh validators, diff_slab.aln, and bench/verify/diffusion/DiffusionProofs.lean
+;;; byte-for-byte with overflow-checked arithmetic and O(R log R) per-phase interval disjointness.
+
+(module ad_validate
+  (import ad_cuda_ffi :as cu)
+  (export ad-safe-basename? ad-open-root-dir ad-open-subdir-nofollow ad-open-regfile-nofollow
+          ad-open-standalone-regfile ad-select-archive-unambiguous ad-pread-exact
+          ad-validate-run-config ad-compute-required-region-sizes
+          ad-validate-slab-plan ad-validate-schedule ad-read-model-file-impl)
+
+  ;; Returns true iff name is a non-empty safe single-component basename (no '/', '\\', NUL, <0x20, '.', '..').
+  (def- safe-bn-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (if (or (fx= c 47) (fx= c 92) (fx< c 32)) nil (safe-bn-go s (fx+ i 1) n)))))
+
+  (def ad-safe-basename? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (not (equal s ".")) (not (equal s "..")) (safe-bn-go s 0 n))))
+
+  ;; Allowlisted tokenizer leaf files for ad_ffi_read_model_file.
+  (def- allowed-tok-file? ((sub str) (leaf str)) -> bool
+    (cond
+      ((not (ad-safe-basename? leaf)) nil)
+      ((equal sub "tokenizer")
+       (or (equal leaf "vocab.json") (equal leaf "merges.txt")
+           (equal leaf "tokenizer_config.json") (equal leaf "special_tokens_map.json")))
+      ((equal sub "tokenizer_2")
+       (or (equal leaf "tokenizer.json") (equal leaf "spiece.model")
+           (equal leaf "tokenizer_config.json") (equal leaf "special_tokens_map.json")))
+      (t nil)))
+
+  ;; Verifies fstat mode mask (S_IFMT=0xF000, S_IFDIR=0x4000=16384, S_IFREG=0x8000=32768) and returns (ok . st_size).
+  (def- fstat-check ((fd i64) (want-type i64)) -> (pair bool i64) !ffi
+    (let* ((abi (cu/c-arch-abi)) (moff (at abi 0)))
+      (if (fx< moff 0) (cons nil 0)
+        (let ((st (cu/c-calloc 1 160)))
+          (if (= st 0) (cons nil 0)
+            (let ((r (if (not (fx= (cu/c-fstat fd st) 0)) (cons nil 0)
+                       (let ((mode (ffi-read-u32 st moff)) (sz (ffi-read-i64 st 48)))
+                         (if (and (fx= (fxand mode 61440) want-type) (fx>= sz 0))
+                           (cons t sz) (cons nil 0))))))
+              (cu/c-free st) r))))))
+
+  ;; Opens root model directory safely (O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC).
+  (def ad-open-root-dir ((dir str) (err int) (cap i64)) -> (pair i64 i64) !ffi
+    (if (fx= (len dir) 0) (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "model_dir is empty") -1)
+      (let* ((abi (cu/c-arch-abi)) (odir (at abi 1)))
+        (if (fx< (at abi 0) 0) (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) "unsupported host stat ABI") -1)
+          (let ((fd (cu/c-open dir (fxor odir (fxor 2048 524288)))))
+            (if (fx< fd 0) (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "open root dir failed: " dir)) -1)
+              (let ((st (fstat-check fd 16384)))
+                (if (car st) (cons (cu/AD_OK) fd)
+                  (progn (cu/c-close fd)
+                         (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "root path not a dir: " dir)) -1))))))))))
+
+  ;; Opens subdirectory relative to parent_fd with O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC.
+  (def ad-open-subdir-nofollow ((pfd i64) (comp str) (err int) (cap i64)) -> (pair i64 i64) !ffi
+    (if (not (ad-safe-basename? comp))
+      (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) (cat "unsafe subdir: " comp)) -1)
+      (let* ((abi (cu/c-arch-abi)) (odir (at abi 1)) (onf (at abi 2)))
+        (if (fx< (at abi 0) 0) (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) "unsupported host stat ABI") -1)
+          (let ((fd (cu/c-openat pfd comp (fxor (fxor odir onf) (fxor 2048 524288)))))
+            (if (fx< fd 0) (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "openat subdir failed: " comp)) -1)
+              (let ((st (fstat-check fd 16384)))
+                (if (car st) (cons (cu/AD_OK) fd)
+                  (progn (cu/c-close fd)
+                         (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "subdir not a dir: " comp)) -1))))))))))
+
+  ;; Opens regular file relative to dir_fd with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC; returns (vec rc fd size).
+  (def ad-open-regfile-nofollow ((dfd i64) (leaf str) (err int) (cap i64)) -> (vec i64) !ffi
+    (if (not (ad-safe-basename? leaf))
+      (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) (cat "unsafe filename: " leaf)) -1 0)
+      (let* ((abi (cu/c-arch-abi)) (onf (at abi 2)))
+        (if (fx< (at abi 0) 0) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) "unsupported host stat ABI") -1 0)
+          (let ((fd (cu/c-openat dfd leaf (fxor onf (fxor 2048 524288)))))
+            (if (fx< fd 0) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "openat file failed: " leaf)) -1 0)
+              (let ((st (fstat-check fd 32768)))
+                (if (car st) (vec (cu/AD_OK) fd (cdr st))
+                  (progn (cu/c-close fd)
+                         (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "not a regular file: " leaf)) -1 0))))))))))
+
+  ;; Opens standalone regular file path with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC; returns (vec rc fd size).
+  (def ad-open-standalone-regfile ((path str) (err int) (cap i64)) -> (vec i64) !ffi
+    (if (fx= (len path) 0) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "path is empty") -1 0)
+      (let* ((abi (cu/c-arch-abi)) (onf (at abi 2)))
+        (if (fx< (at abi 0) 0) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) "unsupported host stat ABI") -1 0)
+          (let ((fd (cu/c-open path (fxor onf (fxor 2048 524288)))))
+            (if (fx< fd 0) (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "open failed: " path)) -1 0)
+              (let ((st (fstat-check fd 32768)))
+                (if (car st) (vec (cu/AD_OK) fd (cdr st))
+                  (progn (cu/c-close fd)
+                         (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "not a regular file: " path)) -1 0))))))))))
+
+  ;; Fail-closed single-vs-sharded checkpoint selector (rejects ambiguous dirs containing both).
+  (def ad-select-archive-unambiguous ((cfd i64) (sub str) (single str) (idx str) (err int) (cap i64)) -> (pair i64 bool) !ffi
+    (let ((st (cu/c-calloc 1 160)))
+      (if (= st 0) (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM stat scratch") nil)
+        (let* ((r1 (cu/c-fstatat cfd single st 256)) (e1 (if (fx= r1 0) 0 (cu/c-errno)))
+               (r2 (if (fx> (len idx) 0) (cu/c-fstatat cfd idx st 256) -1))
+               (e2 (if (or (fx= (len idx) 0) (fx= r2 0)) 0 (cu/c-errno))))
+          (cu/c-free st)
+          (cond
+            ((and (not (fx= r1 0)) (not (fx= e1 2)))
+             (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "fstatat failed: " sub "/" single)) nil))
+            ((and (fx> (len idx) 0) (not (fx= r2 0)) (not (fx= e2 2)))
+             (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "fstatat failed: " sub "/" idx)) nil))
+            ((and (fx= r1 0) (fx= r2 0))
+             (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) (cat "ambiguous checkpoint in " sub)) nil))
+            ((and (not (fx= r1 0)) (not (fx= r2 0)))
+             (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) (cat "missing safetensors in " sub)) nil))
+            (t (cons (cu/AD_OK) (fx= r1 0))))))))
+
+  ;; Exact checked pread() loop (EINTR retry -> AD_ERR_IO on OS error, AD_ERR_SAFETENSORS on premature EOF).
+  (def- pread-go ((fd i64) (dst int) (len i64) (off i64) (done i64) (err int) (cap i64)) -> i64 !ffi
+    (if (fx>= done len) (cu/AD_OK)
+      (let* ((rem (fx- len done)) (ch (if (fx< rem 1073741824) rem 1073741824))
+             (_ (cu/c-set-errno 0))
+             (n (cu/c-pread fd (+ dst done) ch (fx+ off done))))
+        (cond
+          ((fx< n 0)
+           (if (fx= (cu/c-errno) 4) (pread-go fd dst len off done err cap)
+             (cu/ad-set-err-buf err cap (cu/AD_ERR_IO) "pread failed")))
+          ((fx= n 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "premature EOF in pread"))
+          (t (pread-go fd dst len off (fx+ done n) err cap))))))
+
+  (def ad-pread-exact ((fd i64) (dst int) (len i64) (off i64) (err int) (cap i64)) -> i64 !ffi
+    (pread-go fd dst len off 0 err cap))
+
+  ;; Canonical phase mask for region_id in [0..42].
+  (def- canonical-phase ((rid i64)) -> i64
+    (cond
+      ((and (fx>= rid 0) (fx<= rid 16)) (cu/AD_PHASE_ALL))
+      ((and (fx>= rid 17) (fx<= rid 23)) (cu/AD_PHASE_TEXT))
+      ((and (fx>= rid 24) (fx<= rid 35)) (cu/AD_PHASE_XFORM))
+      ((and (fx>= rid 36) (fx<= rid 42)) (cu/AD_PHASE_VAE))
+      (t 0)))
+
+  ;; Validates AdModelConfig + AdRunConfig invariants (mirroring validate_run_config in ad_safetensors.cuh).
+  (def ad-validate-run-config ((mc int) (rc int) (err int) (cap i64)) -> i64 !ffi
+    (if (or (= mc 0) (= rc 0)) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "null model_cfg or run_cfg")
+      (let* ((m-abi (ffi-read-u32 mc 0)) (r-abi (ffi-read-u32 rc 0))
+             (arch (ffi-read-i32 mc 4)) (has-te (ffi-read-i32 mc 12))
+             (nh (ffi-read-i32 mc 24)) (hd (ffi-read-i32 mc 28)) (D (ffi-read-i32 mc 32))
+             (H (ffi-read-i32 rc 4)) (W (ffi-read-i32 rc 8)) (B (ffi-read-i32 rc 12))
+             (tl (ffi-read-i32 rc 16)) (ns (ffi-read-i32 rc 20)) (sk (ffi-read-i32 rc 24))
+             (sd (ffi-read-i32 rc 28)) (vf32 (ffi-read-i32 rc 32))
+             (ug (ffi-read-i32 rc 36)) (dp (ffi-read-i32 rc 40))
+             (cfg-u (ffi-read-u32 rc 44)) (guid-u (ffi-read-u32 rc 48)))
+        (cond
+          ((or (not (fx= m-abi (cu/AD_ABI_VERSION))) (not (fx= r-abi (cu/AD_ABI_VERSION))))
+           (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "ABI version mismatch"))
+          ((not (fx= vf32 0)) (cu/ad-set-err-buf err cap (cu/AD_ERR_UNSUPPORTED) "vae_fp32 != 0 is deferred post-v1"))
+          ((and (not (fx= sd (cu/AD_STATE_BF16))) (not (fx= sd (cu/AD_STATE_FP32))))
+           (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid state_dtype"))
+          ((or (and (not (fx= ug 0)) (not (fx= ug 1))) (and (not (fx= dp 0)) (not (fx= dp 1))))
+           (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "use_cuda_graph/deterministic_plan must be 0 or 1"))
+          ((or (fx< B 1) (fx> B (cu/AD_MAX_BATCH)) (fx< ns 1) (fx> ns (cu/AD_MAX_STEPS)))
+           (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "batch_size or num_steps out of bounds"))
+          ((or (fx<= D 0) (fx<= nh 0) (fx<= hd 0) (not (fx= (fx* nh hd) D))
+               (and (not (fx= has-te 0)) (not (fx= has-te 1))))
+           (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid model_cfg topology"))
+          ((fx= arch (cu/AD_ARCH_FLUX))
+           (cond
+             ((not (fx= sk (cu/AD_SCHED_FLOW_EULER)))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "AD_ARCH_FLUX requires AD_SCHED_FLOW_EULER"))
+             ((or (fx< H 64) (fx> H (cu/AD_MAX_RESOLUTION)) (not (fx= (fxmod H 16) 0))
+                  (fx< W 64) (fx> W (cu/AD_MAX_RESOLUTION)) (not (fx= (fxmod W 16) 0)))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX resolution out of bounds"))
+             ((or (fx< tl 1) (fx> tl (cu/AD_MAX_TXT_LEN)) (not (cu/ad-f32-finite? guid-u)))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX txt_len or guidance_scale invalid"))
+             ((not (fx= (ffi-read-i32 mc 160) 0))
+              (let ((bseq (ffi-read-i32 mc 164)) (mseq (ffi-read-i32 mc 168))
+                    (bsh (ffi-read-f64 mc 200)) (msh (ffi-read-f64 mc 208)))
+                (if (or (fx<= bseq 0) (fx<= mseq bseq) (not (cu/ad-f64-finite? bsh)) (not (cu/ad-f64-finite? msh)))
+                  (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX dynamic shifting model_cfg out of domain")
+                  (let* ((simg (fx* (fx/ H 16) (fx/ W 16)))
+                         (m (/ (- msh bsh) (f64 (fx- mseq bseq))))
+                         (mu (+ (* (f64 simg) m) (- bsh (* m (f64 bseq))))))
+                    (if (or (not (cu/ad-f64-finite? mu)) (f64< mu -4.0) (f64> mu 4.0))
+                      (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "FLUX dynamic shift mu out of [-4, 4]")
+                      (cu/AD_OK))))))
+             (t (cu/AD_OK))))
+          ((fx= arch (cu/AD_ARCH_DIT))
+           (cond
+             ((and (not (fx= sk (cu/AD_SCHED_DDIM))) (not (fx= sk (cu/AD_SCHED_DPM2M))))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "AD_ARCH_DIT requires DDIM or DPM2M"))
+             ((or (not (fx= H 256)) (not (fx= W 256)))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "DiT-XL/2 requires 256x256"))
+             ((or (not (cu/ad-f32-finite? cfg-u)) (not (f64> (cu/ad-u32->f32 cfg-u) 1.0)))
+              (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "DiT cfg_scale must be finite and > 1.0"))
+             (t (cu/AD_OK))))
+          (t (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid arch"))))))
+
+  ;; Checked 3- and 4-way u64 products for region sizing.
+  (def- mul3 ((a i64) (b i64) (c i64)) -> (pair bool i64)
+    (let ((p (cu/ad-mul-u64-ok a b))) (if (car p) (cu/ad-mul-u64-ok (cdr p) c) (cons nil 0))))
+
+  (def- mul4 ((a i64) (b i64) (c i64) (d i64)) -> (pair bool i64)
+    (let ((p (mul3 a b c))) (if (car p) (cu/ad-mul-u64-ok (cdr p) d) (cons nil 0))))
+
+  ;; Computes exact minimum required bytes for all 43 canonical regions into out-u64[0..42]; returns bool.
+  (def ad-compute-required-region-sizes ((mc int) (rc int) (out int)) -> bool !ffi
+    (cu/c-memset out 0 (fx* (cu/AD_REG_COUNT) 8))
+    (if (or (= mc 0) (= rc 0)) nil
+      (let* ((arch (ffi-read-i32 mc 4)) (has-te (ffi-read-i32 mc 12))
+             (nh (ffi-read-i32 mc 24)) (hd (ffi-read-i32 mc 28)) (D (ffi-read-i32 mc 32))
+             (H (ffi-read-i32 rc 4)) (W (ffi-read-i32 rc 8)) (B (ffi-read-i32 rc 12))
+             (tl (ffi-read-i32 rc 16)) (sk (ffi-read-i32 rc 24)))
+        (if (or (fx<= D 0) (fx<= nh 0) (fx<= hd 0) (fx<= B 0) (fx<= H 0) (fx<= W 0) (fx< tl 0)) nil
+          (let* ((H-lat (fx/ H 8)) (W-lat (fx/ W 8)) (S-vae (fx* H-lat W-lat))
+                 (Br-eff (if (fx< 256 S-vae) 256 S-vae))
+                 (is-flux (fx= arch (cu/AD_ARCH_FLUX)))
+                 (C-lat (if is-flux 16 4)) (B-eff (if is-flux B (fx* 2 B)))
+                 (S-img (fx* (fx/ H-lat 2) (fx/ W-lat 2)))
+                 (S-txt (if is-flux tl 0))
+                 (st-p (cu/ad-add-u64-ok S-img S-txt)) (ff-p (cu/ad-mul-u64-ok 4 D))
+                 (nhd-p (cu/ad-mul-u64-ok nh hd)) (d3-p (cu/ad-mul-u64-ok 3 D))
+                 (le-p (mul3 B C-lat S-vae))
+                 (l4-p (if (car le-p) (cu/ad-mul-u64-ok (cdr le-p) 4) (cons nil 0)))
+                 (l2-p (if (car le-p) (cu/ad-mul-u64-ok (cdr le-p) 2) (cons nil 0))))
+            (if (or (not (car st-p)) (not (car ff-p)) (not (car nhd-p)) (not (car d3-p))
+                    (not (car l4-p)) (not (car l2-p)))
+              nil
+              (let* ((S-tot (cdr st-p)) (FF-D (cdr ff-p)) (nh-hd (cdr nhd-p)) (d3 (cdr d3-p))
+                     (lat4 (cdr l4-p)) (lat2 (cdr l2-p))
+                     (rgb-p (mul4 B H W 3))
+                     (img-p (mul4 B-eff S-img D 2)) (jnt-p (mul4 B-eff S-tot D 2))
+                     (qkv-p (mul4 B-eff (if is-flux S-tot S-img) d3 2))
+                     (qpk-p (mul4 B-eff S-tot nh-hd 2)) (ffh-p (mul4 B-eff S-tot FF-D 2))
+                     (mod-p (mul3 B-eff (if is-flux 24 12) D)) (tmb-p (mul3 B-eff D 2))
+                     (png-p (mul4 B H W 512)) (pga-p (mul4 B (fx/ H 2) (fx/ W 2) 1024))
+                     (pgb-p (mul4 B H W 256)) (vqkv-p (cu/ad-mul-u64-ok S-vae 3072))
+                     (vas-p (mul3 Br-eff S-vae 6)) (vout-p (mul4 B H W 6)))
+                (if (or (not (car rgb-p)) (not (car img-p)) (not (car jnt-p)) (not (car qkv-p))
+                        (not (car qpk-p)) (not (car ffh-p)) (not (car mod-p)) (not (car tmb-p))
+                        (not (car png-p)) (not (car pga-p)) (not (car pgb-p))
+                        (not (car vqkv-p)) (not (car vas-p)) (not (car vout-p)))
+                  nil
+                  (progn
+                    (ffi-write-u64 out (fx* (cu/AD_REG_Z0) 8) lat4)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_LAT_F32) 8) lat4)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_LAT_BF16) 8) lat2)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_SCHED_TABLES) 8) 15384)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_STEP_IDX) 8) 256)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_CUBLAS_WS) 8) 33554432)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_GEMM_F32_STRIP) 8) 16777216)
+                    (ffi-write-u64 out (fx* (cu/AD_REG_RGB8_OUT) 8) (cdr rgb-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_IMG_STREAM) 8) (cdr img-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_JOINT_HIDDEN) 8) (cdr jnt-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_NORM_TMP) 8) (cdr jnt-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_QKV_BUF) 8) (cdr qkv-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_Q_PACK) 8) (cdr qpk-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_K_PACK) 8) (cdr qpk-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_V_PACK) 8) (cdr qpk-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_ATTN_MLP_CAT) 8) (if is-flux (cdr qkv-p) (cdr img-p)))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_FF_HIDDEN) 8) (cdr ffh-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_MOD_PARAMS) 8) (cdr mod-p))
+                    (ffi-write-u64 out (fx* (cu/AD_REG_TEMB) 8) (cdr tmb-p))
+                    (let ((pong-b (if (fx> (cdr pga-p) (cdr pgb-p)) (cdr pga-p) (cdr pgb-p)))
+                          (im2c (if (fx> 50331648 (cdr vqkv-p)) 50331648 (cdr vqkv-p))))
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_PING) 8) (cdr png-p))
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_PONG) 8) pong-b)
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_RES) 8) pong-b)
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_IM2COL) 8) im2c)
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_ATTN_SCRATCH) 8) (cdr vas-p))
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_GN_STATS) 8) 4194304)
+                      (ffi-write-u64 out (fx* (cu/AD_REG_VAE_OUT) 8) (cdr vout-p)))
+                    (if is-flux
+                      (let* ((pe-p (mul3 B S-txt 8192)) (po-p (cu/ad-mul-u64-ok B 1536))
+                             (rp-p (cu/ad-mul-u64-ok S-tot 256)) (ts-p (mul4 B S-txt D 2)))
+                        (if (or (not (car pe-p)) (not (car po-p)) (not (car rp-p)) (not (car ts-p))) nil
+                          (progn
+                            (ffi-write-u64 out (fx* (cu/AD_REG_PROMPT_EMBEDS) 8) (cdr pe-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_POOLED_EMBEDS) 8) (cdr po-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_ROPE_COS) 8) (cdr rp-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_ROPE_SIN) 8) (cdr rp-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_RAW_MODEL_OUT) 8) lat4)
+                            (ffi-write-u64 out (fx* (cu/AD_REG_TXT_STREAM) 8) (cdr ts-p))
+                            (if (fx= has-te 0) t
+                              (let* ((S-te (if (fx> 77 S-txt) 77 S-txt))
+                                     (tk-p (mul3 B (fx+ 77 S-txt) 4)) (th-p (mul3 B S-te 8192))
+                                     (tq-p (mul3 B S-te 24576)) (tf-p (mul3 B S-te 20480))
+                                     (bl-p (cu/ad-mul-u64-ok 2 S-txt)))
+                                (if (or (not (car tk-p)) (not (car th-p)) (not (car tq-p))
+                                        (not (car tf-p)) (not (car bl-p)))
+                                  nil
+                                  (progn
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_TXT_TOK_IDS) 8) (cdr tk-p))
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_TXT_HIDDEN) 8) (cdr th-p))
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_TXT_QKV) 8) (cdr tq-p))
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_TXT_ATTN_OUT) 8) (cdr th-p))
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_TXT_FFN_A) 8) (cdr tf-p))
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_TXT_FFN_B) 8) (cdr tf-p))
+                                    (ffi-write-u64 out (fx* (cu/AD_REG_T5_BUCKET_LUT) 8) (cdr bl-p)) t)))))))
+                      (let* ((cl-p (cu/ad-mul-u64-ok B-eff 4)) (ps-p (mul3 S-img D 2))
+                             (rw-p (mul3 B-eff 32 S-vae)))
+                        (if (or (not (car cl-p)) (not (car ps-p)) (not (car rw-p))) nil
+                          (progn
+                            (ffi-write-u64 out (fx* (cu/AD_REG_CLASS_IDS) 8) (cdr cl-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_POS_EMB) 8) (cdr ps-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_RAW_MODEL_OUT) 8) (cdr rw-p))
+                            (ffi-write-u64 out (fx* (cu/AD_REG_CFG_EPS) 8) lat4)
+                            (if (fx= sk (cu/AD_SCHED_DPM2M)) (ffi-write-u64 out (fx* (cu/AD_REG_DPM_PREV_X0) 8) lat4))
+                            t)))))))))))))
+
+  ;; Merge-sort on (vec off end mask id) intervals by (off, end) for O(R log R) phase overlap checks.
+  (def- iv-lt? ((a (vec int)) (b (vec int))) -> bool
+    (or (< (at a 0) (at b 0)) (and (= (at a 0) (at b 0)) (< (at a 1) (at b 1)))))
+
+  (def- iv-merge ((a (list any)) (b (list any))) -> (list any)
+    (cond
+      ((null a) b) ((null b) a)
+      ((iv-lt? (car a) (car b)) (cons (car a) (iv-merge (cdr a) b)))
+      (t (cons (car b) (iv-merge a (cdr b))))))
+
+  (def- iv-split ((xs (list any)) (a (list any)) (b (list any))) -> (pair (list any) (list any))
+    (if (null xs) (cons a b) (iv-split (cdr xs) b (cons (car xs) a))))
+
+  (def- iv-sort ((xs (list any))) -> (list any)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (iv-split xs '() '()))) (iv-merge (iv-sort (car sp)) (iv-sort (cdr sp))))))
+
+  ;; Checks sorted intervals for any overlap (prev.end > cur.off).
+  (def- iv-disjoint? ((xs (list any))) -> bool
+    (cond
+      ((or (null xs) (null (cdr xs))) t)
+      ((> (at (car xs) 1) (at (car (cdr xs)) 0)) nil)
+      (t (iv-disjoint? (cdr xs)))))
+
+  ;; Filters intervals belonging to phase bit pbit.
+  (def- filter-phase ((xs (list any)) (pbit i64) (acc (list any))) -> (list any)
+    (if (null xs) acc
+      (filter-phase (cdr xs) pbit
+                    (if (not (fx= (fxand (at (car xs) 2) pbit) 0)) (cons (car xs) acc) acc))))
+
+  ;; Walks plan regions[0..nr-1], checking alignment, phase, size, duplicates, and collecting active intervals.
+  (def- scan-plan-regs ((plan int) (req int) (seen int) (i i64) (nr i64) (max-e int)
+                        (act (list any)) (err int) (cap i64)) -> (vec any) !ffi
+    (if (fx>= i nr) (vec (cu/AD_OK) max-e act)
+      (let* ((rp (+ plan (fx+ 16 (fx* i 24))))
+             (rid (ffi-read-i32 rp 0)) (pm (ffi-read-u32 rp 4))
+             (off (ffi-read-u64 rp 8)) (sz (ffi-read-u64 rp 16)))
+        (cond
+          ((or (fx< rid 0) (fx>= rid (cu/AD_REG_COUNT)))
+           (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "unknown region_id") 0 '()))
+          ((not (fx= (ffi-read-u8 seen rid) 0))
+           (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "duplicate region_id") 0 '()))
+          ((not (fx= pm (canonical-phase rid)))
+           (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "region phase_mask mismatch") 0 '()))
+          ((or (not (= (mod off 256) 0)) (> off (- 18446744073709551615 sz)))
+           (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "region offset unaligned or overflow") 0 '()))
+          (t
+           (let ((rsz (ffi-read-u64 req (fx* rid 8))))
+             (cond
+               ((and (= rsz 0) (not (= sz 0)))
+                (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "optional region must have size 0") 0 '()))
+               ((< sz rsz)
+                (vec (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "region size < required") 0 '()))
+               (t
+                (ffi-write-u8 seen rid 1)
+                (let ((en (+ off sz)))
+                  (scan-plan-regs plan req seen (fx+ i 1) nr (if (> en max-e) en max-e)
+                                  (if (> sz 0) (cons (vec off en pm rid) act) act) err cap))))))))))
+
+  ;; Verifies all 43 canonical region_ids were present in plan.
+  (def- all-seen? ((seen int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i (cu/AD_REG_COUNT)) t)
+      ((fx= (ffi-read-u8 seen i) 0) nil)
+      (t (all-seen? seen (fx+ i 1)))))
+
+  ;; Authoritative AdSlabPlan validator (exported as ad_validate_slab_plan).
+  (def ad-validate-slab-plan ((mc int) (rc int) (plan int) (vram i64) (err int) (cap i64)) -> i64 !ffi
+    (let ((r0 (ad-validate-run-config mc rc err cap)))
+      (cond
+        ((not (fx= r0 0)) r0)
+        ((= plan 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "plan is null"))
+        ((not (fx= (ffi-read-u32 plan 0) (cu/AD_ABI_VERSION)))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "plan abi_version mismatch"))
+        ((fx> (ffi-read-u32 plan 4) (cu/AD_MAX_SLAB_REGIONS))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "plan num_regions > max"))
+        ((or (fx<= vram 0) (< (ffi-read-i64 mc 216) 0))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid vram_budget_bytes or weight_bytes"))
+        (t
+         (let ((req (cu/c-calloc (cu/AD_REG_COUNT) 8))
+               (seen (cu/c-calloc (cu/AD_REG_COUNT) 1)))
+           (if (or (= req 0) (= seen 0))
+             (progn (cu/c-free req) (cu/c-free seen) (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "OOM"))
+             (let ((res
+                     (if (not (ad-compute-required-region-sizes mc rc req))
+                       (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "required region size overflow")
+                       (let ((sr (scan-plan-regs plan req seen 0 (ffi-read-u32 plan 4) 0 '() err cap)))
+                         (cond
+                           ((not (fx= (at sr 0) 0)) (at sr 0))
+                           ((not (all-seen? seen 0))
+                            (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "missing required region_id"))
+                           (t
+                            (let ((act (at sr 2)) (max-e (at sr 1)))
+                              (cond
+                                ((not (iv-disjoint? (iv-sort (filter-phase act (cu/AD_PHASE_TEXT) '()))))
+                                 (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "overlapping regions in TEXT"))
+                                ((not (iv-disjoint? (iv-sort (filter-phase act (cu/AD_PHASE_XFORM) '()))))
+                                 (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "overlapping regions in XFORM"))
+                                ((not (iv-disjoint? (iv-sort (filter-phase act (cu/AD_PHASE_VAE) '()))))
+                                 (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "overlapping regions in VAE"))
+                                ((> max-e 18446744073709551360)
+                                 (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "total_work_bytes align overflow"))
+                                (t
+                                 (let* ((exp-tot (* (/ (+ max-e 255) 256) 256))
+                                        (tot (ffi-read-u64 plan 8))
+                                        (wb (ffi-read-i64 mc 216)))
+                                   (cond
+                                     ((not (= tot exp-tot))
+                                      (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "total_work_bytes mismatch"))
+                                     ((or (> tot (- 18446744073709551615 wb)) (> (+ wb tot) vram))
+                                      (cu/ad-set-err-buf err cap (cu/AD_ERR_OOM) "weight + work exceeds vram budget"))
+                                     (t (cu/AD_OK)))))))))))))
+               (cu/c-free req)
+               (cu/c-free seen)
+               res)))))))
+
+  ;; Verifies all 13 per-step float arrays at step i in AdScheduleTables are finite.
+  (def- sched-step-finite? ((s int) (i i64)) -> bool !ffi
+    (let ((o (fx* i 4)))
+      (and (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 1044 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 3092 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 4116 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 5140 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 6164 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 7188 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 8212 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 9236 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 10260 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 11284 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 12308 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 13332 o)))
+           (cu/ad-f32-finite? (ffi-read-u32 s (fx+ 14356 o))))))
+
+  (def- check-sched-finite ((s int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((not (sched-step-finite? s i)) nil)
+      (t (check-sched-finite s (fx+ i 1) n))))
+
+  ;; Validates FLOW_EULER sigmas[0..N] in [0,1], strictly decreasing, terminal sigmas[N] == 0.
+  (def- check-flow-sigmas ((s int) (i i64) (n i64)) -> bool !ffi
+    (if (fx> i n) (f64= (ffi-read-f32 s (fx+ 16 (fx* n 4))) 0.0)
+      (let* ((u (ffi-read-u32 s (fx+ 16 (fx* i 4)))) (v (ffi-read-f32 s (fx+ 16 (fx* i 4)))))
+        (if (or (not (cu/ad-f32-finite? u)) (f64< v 0.0) (f64> v 1.0)
+                (and (fx< i n) (not (f64< (ffi-read-f32 s (fx+ 16 (fx* (fx+ i 1) 4))) v))))
+          nil (check-flow-sigmas s (fx+ i 1) n)))))
+
+  ;; Validates DDIM / DPM2M timesteps[0..N-1], alpha_t > 0, and canonical step_order.
+  (def- check-dit-sched ((s int) (sk i64) (t-max f64) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      (if (fx= sk (cu/AD_SCHED_DDIM)) t
+        (let ((o (fx* (fx- n 1) 4)))
+          (and (f64= (ffi-read-f32 s (fx+ 12308 o)) 0.0)
+               (f64= (ffi-read-f32 s (fx+ 13332 o)) 1.0)
+               (f64= (ffi-read-f32 s (fx+ 14356 o)) 0.0))))
+      (let* ((o (fx* i 4)) (tv (ffi-read-f32 s (fx+ 1044 o)))
+             (av (ffi-read-f32 s (fx+ 3092 o))) (ord (ffi-read-i32 s (fx+ 2068 o)))
+             (exp-ord (if (or (fx= sk (cu/AD_SCHED_DDIM)) (fx= i 0) (fx= i (fx- n 1))) 1 2)))
+        (if (or (f64< tv 0.0) (not (f64< tv t-max)) (not (f64> av 0.0)) (not (fx= ord exp-ord))
+                (and (fx< (fx+ i 1) n) (not (f64< (ffi-read-f32 s (fx+ 1044 (fx* (fx+ i 1) 4))) tv))))
+          nil (check-dit-sched s sk t-max (fx+ i 1) n)))))
+
+  ;; Authoritative AdScheduleTables validator (exported as ad_validate_schedule).
+  (def ad-validate-schedule ((mc int) (rc int) (s int) (err int) (cap i64)) -> i64 !ffi
+    (let ((r0 (ad-validate-run-config mc rc err cap)))
+      (cond
+        ((not (fx= r0 0)) r0)
+        ((= s 0) (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "sched is null"))
+        ((not (fx= (ffi-read-u32 s 0) (cu/AD_ABI_VERSION)))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "sched abi_version mismatch"))
+        ((or (not (fx= (ffi-read-i32 s 4) (ffi-read-i32 rc 20)))
+             (not (fx= (ffi-read-i32 s 8) (ffi-read-i32 rc 24))))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "sched num_steps/sched_kind mismatch"))
+        ((or (not (cu/ad-f32-finite? (ffi-read-u32 s 15380)))
+             (not (check-sched-finite s 0 (ffi-read-i32 s 4))))
+         (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "non-finite entry in AdScheduleTables"))
+        (t
+         (let ((sk (ffi-read-i32 s 8)) (n (ffi-read-i32 s 4)))
+           (cond
+             ((fx= sk (cu/AD_SCHED_FLOW_EULER))
+              (if (check-flow-sigmas s 0 n) (cu/AD_OK)
+                (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid FLOW_EULER sigmas")))
+             ((or (fx= sk (cu/AD_SCHED_DDIM)) (fx= sk (cu/AD_SCHED_DPM2M)))
+              (if (check-dit-sched s sk (f64 (ffi-read-i32 mc 172)) 0 n) (cu/AD_OK)
+                (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "invalid DDIM/DPM2M schedule")))
+             (t (cu/ad-set-err-buf err cap (cu/AD_ERR_INVALID_ARG) "unknown sched_kind"))))))))
+
+  ;; Descriptor-relative regular-file read helper for CLI tokenizer assets (ad_ffi_read_model_file).
+  (def ad-read-model-file-impl ((mdir int) (sub int) (leaf int) (max-b i64)
+                                (dst int) (dst-cap i64) (out-len int)) -> i64 !ffi
+    (if (or (= mdir 0) (= sub 0) (= leaf 0) (= dst 0) (= out-len 0)
+            (fx<= max-b 0) (fx> max-b (cu/AD_MAX_MODEL_FILE_BYTES)) (fx< dst-cap 0))
+      (cu/AD_ERR_INVALID_ARG)
+      (let ((sdir (cu/c-cstr->str mdir))
+            (ssub (cu/c-cstr->str sub))
+            (sleaf (cu/c-cstr->str leaf)))
+        (if (not (allowed-tok-file? ssub sleaf))
+          (cu/AD_ERR_INVALID_ARG)
+          (let ((r0 (ad-open-root-dir sdir 0 0)))
+            (if (not (fx= (car r0) 0))
+              (car r0)
+              (let* ((rfd (cdr r0))
+                     (r1 (ad-open-subdir-nofollow rfd ssub 0 0)))
+                (cu/c-close rfd)
+                (if (not (fx= (car r1) 0))
+                  (car r1)
+                  (let* ((sfd (cdr r1))
+                         (r2 (ad-open-regfile-nofollow sfd sleaf 0 0)))
+                    (cu/c-close sfd)
+                    (if (not (fx= (at r2 0) 0))
+                      (at r2 0)
+                      (let* ((ffd (at r2 1))
+                             (fsz (at r2 2))
+                             (rc (cond
+                                   ((fx> fsz max-b) (cu/AD_ERR_IO))
+                                   ((fx> fsz dst-cap) (cu/AD_ERR_INVALID_ARG))
+                                   (t (ad-pread-exact ffd dst fsz 0 0 0)))))
+                        (cu/c-close ffd)
+                        (if (fx= rc 0) (ffi-write-i64 out-len 0 fsz))
+                        rc))))))))))))

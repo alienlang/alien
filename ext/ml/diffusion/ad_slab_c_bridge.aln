@@ -1,0 +1,39 @@
+;;; ext/ml/diffusion/ad_slab_c_bridge.aln -- Test-only C-ABI bridge for Pure-Alien diff_slab.aln.
+;;; Allows standalone C/C++ test harnesses (e.g. ad_cupti_gate.cpp) to reuse diff_slab/plan-slab directly
+;;; with zero duplicated slab-planning logic and without expanding libalien_diffusion_cuda.so's 19-symbol ABI.
+
+(module ad_slab_c_bridge
+  (import diff_slab :as slab)
+
+  (def- write-regs ((regs (list any)) (out int) (i i64)) -> i64 !ffi
+    (if (null regs) i
+      (let* ((r (car regs))
+             (off (fx+ 16 (fx* i 24))))
+        (ffi-write-i32 out off (slab/slabregion-id r))
+        (ffi-write-i32 out (fx+ off 4) (slab/slabregion-phase r))
+        (ffi-write-i64 out (fx+ off 8) (slab/slabregion-offset r))
+        (ffi-write-i64 out (fx+ off 16) (slab/slabregion-size r))
+        (write-regs (cdr regs) out (fx+ i 1)))))
+
+  ;; Builds canonical AdSlabPlan via Pure-Alien diff_slab/plan-slab; returns 1 on success, 0 on null args.
+  (def ad-build-canonical-slab-plan-c ((mc int) (rc int) (out int)) -> i64 !ffi
+    (if (or (= mc 0) (= rc 0) (= out 0)) 0
+      (let* ((is-flux (fx= (ffi-read-i32 mc 4) 0))
+             (has-te (not (fx= (ffi-read-i32 mc 12) 0)))
+             (nh (ffi-read-i32 mc 24))
+             (hd (ffi-read-i32 mc 28))
+             (d (ffi-read-i32 mc 32))
+             (h (ffi-read-i32 rc 4))
+             (w (ffi-read-i32 rc 8))
+             (b (ffi-read-i32 rc 12))
+             (tl (ffi-read-i32 rc 16))
+             (is-dpm (fx= (ffi-read-i32 rc 24) 2))
+             (plan (slab/plan-slab is-flux has-te is-dpm b h w tl d nh hd))
+             (nr (write-regs (slab/slabplan-regions plan) out 0)))
+        (ffi-write-i32 out 0 1)
+        (ffi-write-i32 out 4 nr)
+        (ffi-write-i64 out 8 (slab/slabplan-total plan))
+        1)))
+
+  (export-c "ad_build_canonical_slab_plan_gate" ad-build-canonical-slab-plan-c
+            ((mc c-ptr) (rc c-ptr) (out c-ptr)) -> i32))

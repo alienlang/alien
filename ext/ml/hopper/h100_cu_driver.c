@@ -32,6 +32,7 @@ static int32_t drv_err(CUresult rc) { return rc > 0 ? -(int32_t)rc : -999; } sta
 static int32_t drv_err(CUresult rc) { (void)rc; return -10; } static int32_t drv_chk(CUresult rc) { (void)rc; return H100_UNSUP_RC; }
 #endif
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER; static void *g_lib = NULL; static CUcontext g_prim_ctx = NULL; static int g_tried = 0, g_quiet = 0;
+static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_reg_cv = PTHREAD_COND_INITIALIZER; static _Alignas(8) unsigned char g_reg_buf[8192];
 static _Thread_local CUcontext t_alloc_ctx = NULL;
 static CUresult (*f_init)(unsigned), (*f_drv_ver)(int *), (*f_ctx_dev)(int *);
 static CUresult (*f_ctx_get)(CUcontext *), (*f_ctx_pop)(CUcontext *), (*f_ctx_push)(CUcontext);
@@ -51,7 +52,7 @@ static LibSlot g_libs[MAX_MODS]; static ArchSlot g_arch[MAX_ARCH]; static SmemSl
 static int32_t g_n_arch = 0, g_n_smem = 0; static uint64_t g_tick = 0;
 
 static int cancel_off(void) { int o = 0; (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &o); return o; }
-static void cancel_on(int o) { (void)pthread_setcancelstate(o, NULL); }
+static void cancel_on(int o) { int tmp = 0; (void)pthread_setcancelstate(o, &tmp); }
 static void log_err(const char *op, int32_t rc) { if (!g_quiet) fprintf(stderr, H100_TAG ": %s failed (CUresult=%d)\n", op, rc); }
 static void load_sym(void *dst, const char *a, const char *b) { void *p = dlsym(g_lib, a); if (!p && b) p = dlsym(g_lib, b); memcpy(dst, &p, sizeof(p)); }
 static void cu_load_syms_locked(void) {
@@ -238,6 +239,11 @@ H100_HIDDEN uint64_t h100_cu_alloc_async(uint64_t b, void *st) { H100_WRAP(uint6
 H100_HIDDEN int32_t h100_cu_free_async(uint64_t d, void *st, int64_t tok) { (void)tok; H100_WRAP(int32_t, cu_free_async_i(d, st)); }
 H100_HIDDEN int32_t h100_cu_memset_d8_async(uint64_t d, uint32_t v, uint64_t n, void *st) { H100_WRAP(int32_t, cu_memset_d8_i(d, v, n, st)); }
 H100_HIDDEN int32_t h100_cu_tma_encode_2d_u8(void *tm, uint64_t b, uint64_t r, uint64_t c, uint32_t br, uint32_t bc, void *st) { H100_WRAP(int32_t, cu_tma_2d_u8_i(tm, b, r, c, br, bc, st)); }
+H100_HIDDEN void *h100_cu_reg_mu(void) { return &g_reg_mu; }
+H100_HIDDEN void *h100_cu_reg_cv(void) { return &g_reg_cv; }
+H100_HIDDEN void *h100_cu_reg_buf(void) { return g_reg_buf; }
+H100_HIDDEN int32_t h100_cu_cancel_off(void) { return (int32_t)cancel_off(); }
+H100_HIDDEN void h100_cu_cancel_on(int32_t old) { cancel_on((int)old); }
 #ifdef ALIEN_H100_BATCH1
 extern H100_HIDDEN int32_t h100_b1_flash_decode_impl(const void *, const void *, const void *, const int32_t *, void *, float *, float *, const int32_t *, float, void *);
 extern H100_HIDDEN int32_t h100_b1_qkv_rope_fwd_impl(const void *, const float *, const float *, const void *, const void *, void *, void *, void *, float *, float *, const int32_t *, void *);

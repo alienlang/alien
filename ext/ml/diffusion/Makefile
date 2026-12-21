@@ -1,55 +1,49 @@
-ALIEN      ?= ../../../build/alien
-ALIEN_LIB  ?= ../../../lib
-CUDA_HOME  ?= /usr/local/cuda
-BUILD_DIR  ?= build
+ALIEN          ?= ../../../build/alien
+ALIEN_RUN      ?= ../../../build/alien-run
+ALIEN_LIB      ?= ../../../lib
+CUDA_ROOT      ?= /usr/local/cuda
+CUDA_LIB       ?= $(CUDA_ROOT)/lib64
+PTXAS          ?= $(CUDA_ROOT)/bin/ptxas
+EXTRA_LDFLAGS  ?=
+CC             ?= cc
+BUILD_DIR      ?= build
 HOST_BUILD_DIR ?= ../../../build/ml-diffusion-host
 
-NVCC       := $(CUDA_HOME)/bin/nvcc
-HOST_CXX   ?= clang++
-HOST_CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -ftrivial-auto-var-init=pattern
-HOST_SAN   ?= auto
-HOST_SAN_PROBE := -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all
-ifeq ($(HOST_SAN),auto)
-  HOST_HAS_ASAN := $(shell printf 'int main(){return 0;}\n' | $(HOST_CXX) -x c++ $(HOST_SAN_PROBE) - -o /dev/null 2>/dev/null && echo 1 || echo 0)
-  ifeq ($(HOST_HAS_ASAN),1)
-    HOST_SAN_FLAGS := $(HOST_SAN_PROBE)
-    HOST_SAN_MODE := ON (ASan+UBSan+float-cast-overflow+LSan)
-    HOST_VALGRIND :=
-  else
-    HOST_SAN_FLAGS := -fsanitize=undefined,float-cast-overflow -fsanitize-trap=all -g
-    HOST_SAN_MODE := ON (UBSan-trap+float-cast-overflow + Valgrind memcheck/leakcheck)
-    HOST_VALGRIND := $(shell command -v valgrind >/dev/null 2>&1 && echo "valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=1 -q" || echo "")
-  endif
-else ifeq ($(HOST_SAN),1)
-  HOST_SAN_FLAGS := $(HOST_SAN_PROBE)
-  HOST_SAN_MODE := ON (ASan+UBSan+float-cast-overflow+LSan)
-  HOST_VALGRIND :=
-else
-  HOST_SAN_FLAGS :=
-  HOST_SAN_MODE := OFF
-  HOST_VALGRIND :=
-endif
+AD_PTX_SRCS := $(ALIEN_LIB)/common_util.aln $(ALIEN_LIB)/diffusion_ptx_all.aln \
+               $(ALIEN_LIB)/diffusion_ptx_norm.aln $(ALIEN_LIB)/diffusion_ptx_ops.aln \
+               $(ALIEN_LIB)/diffusion_ptx_sched.aln $(ALIEN_LIB)/diffusion_ptx_text.aln \
+               $(ALIEN_LIB)/diffusion_ptx_vae.aln $(ALIEN_LIB)/diffusion_ptx_vae2.aln \
+               $(ALIEN_LIB)/diffusion_ptx_flash.aln $(ALIEN_LIB)/diffusion_ptx_flash_d128.aln \
+               $(ALIEN_LIB)/diffusion_ptx_sm90.aln $(ALIEN_LIB)/diffusion_ptx_sm90_d72.aln \
+               $(ALIEN_LIB)/ml/ae_ptx_common.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln \
+               $(ALIEN_LIB)/ml/cuda_hopper_sm90a_isa.aln
 
-NVCC_INC ?= -I$(CUDA_HOME)/include -I.
-CUDA_LIB_DIR ?= $(CUDA_HOME)/lib64
-CUBLAS_LIB_DIR ?= $(CUDA_HOME)/lib64
-NVCC_FLAGS := -O3 -std=c++17 -Xcompiler -fPIC $(NVCC_INC) \
-              -gencode arch=compute_80,code=sm_80 \
-              -gencode arch=compute_80,code=compute_80 \
-              -gencode arch=compute_90a,code=sm_90a \
-              -Xptxas=-v
+AD_ENG_SRCS := ad_cuda_ffi.aln ad_json_strict.aln ad_validate.aln ad_safetensors.aln \
+               ad_state.aln ad_weights.aln ad_cublaslt.aln ad_forward_dit.aln \
+               ad_forward_vae_text.aln ad_graphs_io.aln ad_engine.aln ad_exports.map
 
-CUDA_HEADERS := alien_diffusion_cuda.h ad_safetensors.cuh ad_kernels.cuh \
-                ad_dit_kernels.cuh ad_flash_attn.cuh ad_flash_attn_sm90.cuh \
-                ad_vae_kernels.cuh ad_text_kernels.cuh \
-                ad_cublaslt.cuh ad_weights.cuh ad_engine_state.cuh \
-                ad_forward_dit.cuh ad_forward_vae_text.cuh ad_graphs_io.cuh \
-                ad_c_api_core.cuh ad_c_api_exec.cuh
+ALN_LIB_DEPS := $(ALIEN_LIB)/deflate_dp.aln $(ALIEN_LIB)/deflate_enc.aln \
+                $(ALIEN_LIB)/deflate_enc_ext.aln $(ALIEN_LIB)/deflate_huff.aln \
+                $(ALIEN_LIB)/deflate_l1.aln $(ALIEN_LIB)/image.aln \
+                $(ALIEN_LIB)/image_ops.aln $(ALIEN_LIB)/image_pnm.aln \
+                $(ALIEN_LIB)/json.aln $(ALIEN_LIB)/json_scan.aln \
+                $(ALIEN_LIB)/media_d4_buf.aln $(ALIEN_LIB)/media_exif_geom.aln \
+                $(ALIEN_LIB)/media_geom.aln $(ALIEN_LIB)/ml/bin_codec.aln \
+                $(ALIEN_LIB)/ml/math_pure.aln $(ALIEN_LIB)/ml/num.aln \
+                $(ALIEN_LIB)/png.aln $(ALIEN_LIB)/png_decode.aln \
+                $(ALIEN_LIB)/png_enc.aln $(ALIEN_LIB)/png_filter.aln \
+                $(ALIEN_LIB)/png_geom.aln $(ALIEN_LIB)/png_unfilter.aln \
+                $(ALIEN_LIB)/png_zlib.aln $(ALIEN_LIB)/result.aln $(ALIEN_LIB)/str.aln
 
 ALN_SRCS := diff_slab.aln diff_scheduler.aln diff_ffi.aln \
-            diff_unicode_tables.aln diff_tokenizer_clip.aln diff_tokenizer_t5.aln diff_cli.aln
+            diff_unicode_tables.aln diff_tokenizer_clip.aln diff_tokenizer_t5.aln diff_cli.aln \
+            $(ALN_LIB_DEPS)
 
-.PHONY: all clean test-host test-aln test-aln-wave3 test-interpose ptx-check gpu-all
+.PHONY: all cuda clean test-host test-aln test-interpose ptx-check test-gpu sanitizer-check gpu-all
+
+all: cuda ptx-check
+
+cuda: $(BUILD_DIR)/libalien_diffusion_cuda.so
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -57,39 +51,44 @@ $(BUILD_DIR):
 $(HOST_BUILD_DIR):
 	mkdir -p $(HOST_BUILD_DIR)
 
-$(HOST_BUILD_DIR)/test_host: test_host.cpp alien_diffusion_cuda.h ad_safetensors.cuh | $(HOST_BUILD_DIR)
-	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) -I. test_host.cpp -lstdc++ -lm -lpthread -o $@
+$(HOST_BUILD_DIR)/test_host.o: test_host.aln ad_cuda_ffi.aln ad_json_strict.aln ad_validate.aln ad_safetensors.aln | $(HOST_BUILD_DIR)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix ad_ --lib-dir . --lib-dir "$(ALIEN_LIB)" \
+	  --out-obj "$@" --file test_host.aln
+
+$(HOST_BUILD_DIR)/test_host: $(HOST_BUILD_DIR)/test_host.o | $(HOST_BUILD_DIR)
+	printf 'extern long ad_host_test_main(void); int main(void){return (int)ad_host_test_main();}\n' | \
+	  $(CC) -std=c11 -O2 -x c -c - -o $(HOST_BUILD_DIR)/test_host_main.o
+	$(CC) -O2 $(HOST_BUILD_DIR)/test_host_main.o $(HOST_BUILD_DIR)/test_host.o -lpthread -ldl -lm -o $@
 
 test-host: $(HOST_BUILD_DIR)/test_host
-	@echo "[test-host] cxx=$(HOST_CXX) san=$(HOST_SAN_MODE)"
-	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 $(HOST_VALGRIND) $(HOST_BUILD_DIR)/test_host
+	$(HOST_BUILD_DIR)/test_host
 
 $(HOST_BUILD_DIR)/test_aln_wave1.o: test_aln_wave1.aln diff_slab.aln diff_scheduler.aln | $(HOST_BUILD_DIR)
-	$(ALIEN) --acr -O2 --lib-dir $(ALIEN_LIB) --file test_aln_wave1.aln --out-obj $@
+	"$(ALIEN)" --acr -O2 --lib-dir "$(ALIEN_LIB)" --file test_aln_wave1.aln --out-obj "$@"
 
 $(HOST_BUILD_DIR)/test_aln_wave1: $(HOST_BUILD_DIR)/test_aln_wave1.o
-	cc -O2 $< -lm -lpthread -o $@
+	$(CC) -O2 $< -lm -lpthread -o $@
 
 $(HOST_BUILD_DIR)/test_ffi_stub.o: test_ffi_stub.c alien_diffusion_cuda.h | $(HOST_BUILD_DIR)
-	cc -O2 -Wall -Wextra -I. -c test_ffi_stub.c -o $@
+	$(CC) -O2 -Wall -Wextra -I. -c test_ffi_stub.c -o $@
 
 $(HOST_BUILD_DIR)/test_aln_wave3.o: test_aln_wave3.aln diff_unicode_tables.aln diff_tokenizer_clip.aln diff_tokenizer_t5.aln diff_ffi.aln diff_scheduler.aln diff_slab.aln | $(HOST_BUILD_DIR)
-	$(ALIEN) --acr -O2 --lib-dir $(ALIEN_LIB) --file test_aln_wave3.aln --out-obj $@
+	"$(ALIEN)" --acr -O2 --lib-dir "$(ALIEN_LIB)" --file test_aln_wave3.aln --out-obj "$@"
 
 $(HOST_BUILD_DIR)/test_aln_wave3: $(HOST_BUILD_DIR)/test_aln_wave3.o $(HOST_BUILD_DIR)/test_ffi_stub.o
-	cc -O2 $(HOST_BUILD_DIR)/test_aln_wave3.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
+	$(CC) -O2 $(HOST_BUILD_DIR)/test_aln_wave3.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
 
 $(HOST_BUILD_DIR)/diff_cli_host.o: $(ALN_SRCS) | $(HOST_BUILD_DIR)
-	$(ALIEN) --acr -O2 --lib-dir $(ALIEN_LIB) --file diff_cli.aln --out-obj $@
+	"$(ALIEN)" --acr -O2 --lib-dir "$(ALIEN_LIB)" --file diff_cli.aln --out-obj "$@"
 
 $(HOST_BUILD_DIR)/diff_cli_host: $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o
-	cc -O2 $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
+	$(CC) -O2 $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
 
 $(HOST_BUILD_DIR)/libad_malloc_interpose.so: ad_malloc_interpose.c | $(HOST_BUILD_DIR)
-	cc -O2 -shared -fPIC $< -ldl -o $@
+	$(CC) -O2 -shared -fPIC $< -ldl -o $@
 
 $(HOST_BUILD_DIR)/test_interpose: test_interpose.c ad_malloc_interpose.c | $(HOST_BUILD_DIR)
-	cc -O2 -Wall -Wextra -I. test_interpose.c -ldl -o $@
+	$(CC) -O2 -Wall -Wextra -I. test_interpose.c -ldl -o $@
 
 test-aln: $(HOST_BUILD_DIR)/test_aln_wave1 $(HOST_BUILD_DIR)/test_aln_wave3 $(HOST_BUILD_DIR)/diff_cli_host
 	$(HOST_BUILD_DIR)/test_aln_wave1 verify
@@ -129,41 +128,59 @@ test-interpose: $(HOST_BUILD_DIR)/libad_malloc_interpose.so $(HOST_BUILD_DIR)/te
 	timeout 30 env LD_PRELOAD="$(CURDIR)/$(HOST_BUILD_DIR)/libad_malloc_interpose.so" $(HOST_BUILD_DIR)/test_interpose
 	@echo "[OK] Built & verified $(HOST_BUILD_DIR)/libad_malloc_interpose.so"
 
-# GPU targets (invoked on NVIDIA A100/H100 host)
-$(BUILD_DIR)/alien_diffusion_cuda.o: alien_diffusion_cuda.cu $(CUDA_HEADERS) | $(BUILD_DIR)
-	@$(NVCC) $(NVCC_FLAGS) -c alien_diffusion_cuda.cu -o $@ > $(BUILD_DIR)/ptx.log 2>&1 || { cat $(BUILD_DIR)/ptx.log >&2; exit 1; }
-	@cat $(BUILD_DIR)/ptx.log
+# Pure-Alien GPU Engine (CUDA Driver API + PTX only; reuses shared ../hopper/h100_cu_driver.c)
+$(BUILD_DIR)/ad_engine.o: $(AD_ENG_SRCS) $(AD_PTX_SRCS) $(ALIEN) | $(BUILD_DIR)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix ad_ --lib-dir . --lib-dir "$(ALIEN_LIB)" \
+	  --out-obj "$@" --file ad_engine.aln
 
-$(BUILD_DIR)/libalien_diffusion_cuda.so: $(BUILD_DIR)/alien_diffusion_cuda.o
-	g++ -shared -O3 $< -L$(CUBLAS_LIB_DIR) -L$(CUDA_LIB_DIR) \
-	    -Wl,-rpath,$(CUBLAS_LIB_DIR) -Wl,-rpath,$(CUDA_LIB_DIR) \
-	    -lcublasLt -lcudart -lpthread -ldl -lm -o $@
+$(BUILD_DIR)/ad_cu_drv.o: ../hopper/h100_cu_driver.c | $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o "$@"
 
-$(BUILD_DIR)/diff_cli.o: $(ALN_SRCS) | $(BUILD_DIR)
-	$(ALIEN) --acr -O2 --lib-dir $(ALIEN_LIB) --file diff_cli.aln --out-obj $@
+$(BUILD_DIR)/libalien_diffusion_cuda.so: $(BUILD_DIR)/ad_engine.o $(BUILD_DIR)/ad_cu_drv.o ad_exports.map
+	$(CC) -shared -Wl,-z,nodelete -Wl,-soname,libalien_diffusion_cuda.so \
+	  -Wl,--version-script=ad_exports.map \
+	  $(BUILD_DIR)/ad_engine.o $(BUILD_DIR)/ad_cu_drv.o \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -lcuda -lcublasLt -lpthread -ldl -lm -o "$@"
+
+$(BUILD_DIR)/diff_cli.o: $(ALN_SRCS) $(ALIEN) | $(BUILD_DIR)
+	"$(ALIEN)" --acr -O2 --lib-dir "$(ALIEN_LIB)" --file diff_cli.aln --out-obj "$@"
 
 $(BUILD_DIR)/alien-diffusion: $(BUILD_DIR)/diff_cli.o $(BUILD_DIR)/libalien_diffusion_cuda.so
-	cc -O2 $(BUILD_DIR)/diff_cli.o -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' \
+	$(CC) -O2 $(BUILD_DIR)/diff_cli.o -L$(BUILD_DIR) -Wl,-rpath,'$$ORIGIN' \
 	   -lalien_diffusion_cuda -lm -lpthread -o $@
 
-$(BUILD_DIR)/test_gpu_gates: test_gpu_gates.cu $(CUDA_HEADERS) | $(BUILD_DIR)
-	$(NVCC) -O3 -std=c++17 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_80,code=compute_80 -gencode arch=compute_90a,code=sm_90a $(NVCC_INC) -c test_gpu_gates.cu -o $(BUILD_DIR)/test_gpu_gates.o
-	g++ -O3 $(BUILD_DIR)/test_gpu_gates.o -L$(CUBLAS_LIB_DIR) -L$(CUDA_LIB_DIR) \
-	    -Wl,-rpath,$(CUBLAS_LIB_DIR) -Wl,-rpath,$(CUDA_LIB_DIR) \
-	    -lcublasLt -lcudart -lpthread -ldl -lm -o $@
+$(BUILD_DIR)/test_gpu_gates.o: test_gpu_gates.aln ad_cuda_ffi.aln $(AD_PTX_SRCS) $(ALIEN) | $(BUILD_DIR)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix ad_ --lib-dir . --lib-dir "$(ALIEN_LIB)" \
+	  --out-obj "$@" --file test_gpu_gates.aln
 
-ptx-check: $(BUILD_DIR)/alien_diffusion_cuda.o
-	@awk '/bytes (stack frame|spill stores|spill loads)/ { \
-	   for (i=1; i<=NF; i++) { \
-	     if ($$i=="bytes" && ($$(i+1)=="stack" || $$(i+1)=="spill")) { \
-	       v=$$(i-1)+0; recs++; if (v!=0) { bad++; print "SPILL:", $$0 > "/dev/stderr"; } \
-	     } \
-	   } \
-	 } END { \
-	   if (recs < 3) { print "ERROR: PTX log missing resource records (found " recs ")" > "/dev/stderr"; exit 1; } \
-	   if (bad > 0) { print "ERROR: non-zero stack/spill records: " bad > "/dev/stderr"; exit 1; } \
-	   printf "[OK] 0 stack frame & 0 spills across %d compiled kernel instances!\n", int(recs/3); \
-	 }' $(BUILD_DIR)/ptx.log
+$(BUILD_DIR)/test_gpu_gates: $(BUILD_DIR)/test_gpu_gates.o $(BUILD_DIR)/ad_cu_drv.o | $(BUILD_DIR)
+	printf 'extern long ad_gpu_gates_main(void); int main(void){return (int)ad_gpu_gates_main();}\n' | \
+	  $(CC) -std=c11 -O2 -x c -c - -o $(BUILD_DIR)/test_gpu_gates_main.o
+	$(CC) -O2 $(BUILD_DIR)/test_gpu_gates_main.o $(BUILD_DIR)/test_gpu_gates.o $(BUILD_DIR)/ad_cu_drv.o \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) -lcuda -lpthread -ldl -lm -o $@
+
+ptx-check: emit_diffusion_ptx.aln $(AD_PTX_SRCS) $(ALIEN_RUN) | $(BUILD_DIR)
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln core $(BUILD_DIR)/diff_core.ptx
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln vae_text $(BUILD_DIR)/diff_vae_text.ptx
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln flash $(BUILD_DIR)/diff_flash.ptx
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB)" emit_diffusion_ptx.aln sm90 $(BUILD_DIR)/diff_sm90.ptx
+	$(PTXAS) -O3 -arch=sm_80 -v $(BUILD_DIR)/diff_core.ptx -o $(BUILD_DIR)/diff_core_80.cubin > $(BUILD_DIR)/core_80.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/core_80.log)" -eq 38
+	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_core.ptx -o $(BUILD_DIR)/diff_core_90a.cubin > $(BUILD_DIR)/core_90a.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/core_90a.log)" -eq 38
+	$(PTXAS) -O3 -arch=sm_80 -v $(BUILD_DIR)/diff_vae_text.ptx -o $(BUILD_DIR)/diff_vt_80.cubin > $(BUILD_DIR)/vt_80.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/vt_80.log)" -eq 20
+	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_vae_text.ptx -o $(BUILD_DIR)/diff_vt_90a.cubin > $(BUILD_DIR)/vt_90a.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/vt_90a.log)" -eq 20
+	$(PTXAS) -O3 -arch=sm_80 -v $(BUILD_DIR)/diff_flash.ptx -o $(BUILD_DIR)/diff_fl_80.cubin > $(BUILD_DIR)/fl_80.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/fl_80.log)" -eq 5
+	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_flash.ptx -o $(BUILD_DIR)/diff_fl_90a.cubin > $(BUILD_DIR)/fl_90a.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/fl_90a.log)" -eq 5
+	$(PTXAS) -O3 -arch=sm_90a -v $(BUILD_DIR)/diff_sm90.ptx -o $(BUILD_DIR)/diff_sm90_90a.cubin > $(BUILD_DIR)/sm90_90a.log 2>&1
+	test "$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' $(BUILD_DIR)/sm90_90a.log)" -eq 4
+	rm -f $(BUILD_DIR)/*.log
+	@echo "[OK] 0 stack frame & 0 spills across all 67 Pure-Alien diffusion kernels (sm_80 + sm_90a)!"
 
 test-gpu: $(BUILD_DIR)/test_gpu_gates
 	$(BUILD_DIR)/test_gpu_gates
@@ -174,10 +191,14 @@ sanitizer-check: $(BUILD_DIR)/test_gpu_gates
 	compute-sanitizer --tool initcheck --error-exitcode 1 $(BUILD_DIR)/test_gpu_gates
 	compute-sanitizer --tool synccheck --error-exitcode 1 $(BUILD_DIR)/test_gpu_gates
 
-$(BUILD_DIR)/ad_cupti_gate: ad_cupti_gate.cpp $(BUILD_DIR)/libalien_diffusion_cuda.so $(HOST_BUILD_DIR)/libad_malloc_interpose.so | $(BUILD_DIR)
-	g++ -O2 -fno-builtin -std=c++17 $(NVCC_INC) -I$(CUDA_HOME)/extras/CUPTI/include \
-	    ad_cupti_gate.cpp -L$(BUILD_DIR) -L$(CUDA_LIB_DIR) -L$(CUDA_HOME)/extras/CUPTI/lib64 \
-	    -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_LIB_DIR) -Wl,-rpath,$(CUDA_HOME)/extras/CUPTI/lib64 \
+$(BUILD_DIR)/ad_slab_c_bridge.o: ad_slab_c_bridge.aln diff_slab.aln $(ALIEN) | $(BUILD_DIR)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix ad_slab_ --lib-dir . --lib-dir "$(ALIEN_LIB)" \
+	  --out-obj "$@" --file ad_slab_c_bridge.aln
+
+$(BUILD_DIR)/ad_cupti_gate: ad_cupti_gate.cpp $(BUILD_DIR)/ad_slab_c_bridge.o $(BUILD_DIR)/libalien_diffusion_cuda.so $(HOST_BUILD_DIR)/libad_malloc_interpose.so | $(BUILD_DIR)
+	g++ -O2 -fno-builtin -std=c++17 -I$(CUDA_ROOT)/include -I. -I$(CUDA_ROOT)/extras/CUPTI/include \
+	    ad_cupti_gate.cpp $(BUILD_DIR)/ad_slab_c_bridge.o -L$(BUILD_DIR) -L$(CUDA_LIB) -L$(CUDA_ROOT)/extras/CUPTI/lib64 \
+	    -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_LIB) -Wl,-rpath,$(CUDA_ROOT)/extras/CUPTI/lib64 \
 	    -lalien_diffusion_cuda -lcudart -lcuda -lcupti -ldl -lpthread -o $@
 
 gpu-all: $(BUILD_DIR)/alien-diffusion $(BUILD_DIR)/test_gpu_gates $(HOST_BUILD_DIR)/libad_malloc_interpose.so ptx-check

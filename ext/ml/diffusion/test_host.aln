@@ -1,0 +1,293 @@
+;;; ext/ml/diffusion/test_host.aln -- Pure-Alien Host Verification Suite for AlienDiffusion.
+;;;
+;;; Exercises ad_validate, ad_json_strict, and ad_safetensors directly: canonical slab plan building &
+;;; validation (FLUX 1024/512, DiT 256, null/ABI/region/phase/alignment/overflow/overlap/OOM rejections),
+;;; schedule validation (Flow Euler, DDIM, DPM2M canonical [1,2,...,2,1], NaN/Inf/monotonicity),
+;;; strict JSON (UTF-8, surrogate pairs, depth > 8, duplicate keys), safetensors contiguous tiling,
+;;; ambiguous single+sharded rejection, and descriptor-relative O_NOFOLLOW tokenizer file reads.
+
+(module test_host
+  (import ad_cuda_ffi :as cu)
+  (import ad_json_strict :as js)
+  (import ad_validate :as vl)
+  (import ad_safetensors :as stf)
+
+  (extern-c x-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+  (extern-c x-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+  (extern-c x-symlink "symlink" ((target c-str) (linkpath c-str)) -> i32)
+  (extern-c x-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c x-rmdir "rmdir" ((path c-str)) -> i32)
+  (extern-c x-creat "creat" ((path c-str) (mode u32)) -> i32)
+  (extern-c x-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+
+  ;; Asserts cond or prints failure and exits non-zero.
+  (def- chk ((msg str) (ok bool)) -> i64 !io
+    (if ok 1 (progn (print (cat "[FAIL] " msg)) 0)))
+
+  ;; Writes raw bytes from Alien str to path (O_WRONLY|O_CREAT|O_TRUNC = 577, mode 0644 = 420).
+  (def- write-raw-go ((buf int) (s str) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u8 buf i (byte s i)) (write-raw-go buf s (fx+ i 1) n))))
+
+  (def- write-str-file ((path str) (s str)) -> bool !ffi
+    (let* ((fd (x-creat path 420)) (n (len s)) (b (if (fx> n 0) (cu/c-calloc 1 n) 0)))
+      (if (fx< fd 0) (progn (cu/c-free b) nil)
+        (progn
+          (if (fx> n 0) (progn (write-raw-go b s 0 n) (x-write fd b n)))
+          (cu/c-close fd) (cu/c-free b) t))))
+
+  ;; Writes a safetensors file with exact 8-byte LE header length, JSON header, and payload bytes.
+  (def- write-st-file ((path str) (hdr str) (pay-b i64)) -> bool !ffi
+    (let* ((hn (len hdr)) (tot (fx+ (fx+ 8 hn) pay-b)) (b (cu/c-calloc 1 tot)) (fd (x-creat path 420)))
+      (if (or (= b 0) (fx< fd 0))
+        (progn (if (fx>= fd 0) (cu/c-close fd)) (cu/c-free b) nil)
+        (progn
+          (ffi-write-i64 b 0 hn)
+          (write-raw-go (+ b 8) hdr 0 hn)
+          (cu/c-memset (+ b (fx+ 8 hn)) 66 pay-b)
+          (x-write fd b tot)
+          (cu/c-close fd) (cu/c-free b) t))))
+
+  ;; Populates canonical FLUX_1_V1 AdModelConfig (224B).
+  (def- init-flux-mc ((mc int)) -> i64 !ffi
+    (cu/c-memset mc 0 224)
+    (ffi-write-i32 mc 0 1) (ffi-write-i32 mc 4 0) (ffi-write-i32 mc 8 0) (ffi-write-i32 mc 12 1)
+    (ffi-write-i32 mc 16 8) (ffi-write-i32 mc 20 38) (ffi-write-i32 mc 24 24) (ffi-write-i32 mc 28 128)
+    (ffi-write-i32 mc 32 3072) (ffi-write-i32 mc 36 64) (ffi-write-i32 mc 40 64) (ffi-write-i32 mc 44 1)
+    (ffi-write-i32 mc 48 128) (ffi-write-i32 mc 52 4096) (ffi-write-i32 mc 56 768)
+    (ffi-write-i32 mc 60 16) (ffi-write-i32 mc 64 56) (ffi-write-i32 mc 68 56)
+    (ffi-write-i32 mc 72 1) (ffi-write-i32 mc 80 16)
+    (ffi-write-i32 mc 84 128) (ffi-write-i32 mc 88 256) (ffi-write-i32 mc 92 512) (ffi-write-i32 mc 96 512)
+    (ffi-write-i32 mc 100 2) (ffi-write-i32 mc 104 32) (ffi-write-i32 mc 108 0)
+    (ffi-write-i32 mc 112 49408) (ffi-write-i32 mc 116 768) (ffi-write-i32 mc 120 12) (ffi-write-i32 mc 124 12)
+    (ffi-write-i32 mc 128 77) (ffi-write-i32 mc 132 2) (ffi-write-i32 mc 136 32128) (ffi-write-i32 mc 140 4096)
+    (ffi-write-i32 mc 144 10240) (ffi-write-i32 mc 148 24) (ffi-write-i32 mc 152 64) (ffi-write-i32 mc 156 32)
+    (ffi-write-i32 mc 160 1) (ffi-write-i32 mc 164 256) (ffi-write-i32 mc 168 4096) (ffi-write-i32 mc 172 1000)
+    (ffi-write-f32 mc 176 0.000001) (ffi-write-f32 mc 180 0.3611) (ffi-write-f32 mc 184 0.1159)
+    (ffi-write-f64 mc 192 3.0) (ffi-write-f64 mc 200 0.5) (ffi-write-f64 mc 208 1.15)
+    (ffi-write-i64 mc 216 26843545600) 0)
+
+  ;; Populates canonical DIT_XL_2_256_V1 AdModelConfig (224B).
+  (def- init-dit-mc ((mc int)) -> i64 !ffi
+    (cu/c-memset mc 0 224)
+    (ffi-write-i32 mc 0 1) (ffi-write-i32 mc 4 1) (ffi-write-i32 mc 8 0) (ffi-write-i32 mc 12 0)
+    (ffi-write-i32 mc 16 28) (ffi-write-i32 mc 24 16) (ffi-write-i32 mc 28 72) (ffi-write-i32 mc 32 1152)
+    (ffi-write-i32 mc 36 4) (ffi-write-i32 mc 40 8) (ffi-write-i32 mc 44 2) (ffi-write-i32 mc 48 32)
+    (ffi-write-i32 mc 76 1000) (ffi-write-i32 mc 80 4)
+    (ffi-write-i32 mc 84 128) (ffi-write-i32 mc 88 256) (ffi-write-i32 mc 92 512) (ffi-write-i32 mc 96 512)
+    (ffi-write-i32 mc 100 2) (ffi-write-i32 mc 104 32) (ffi-write-i32 mc 108 1) (ffi-write-i32 mc 172 1000)
+    (ffi-write-f32 mc 176 0.00001) (ffi-write-f32 mc 180 0.18215) (ffi-write-f64 mc 192 1.0)
+    (ffi-write-i64 mc 216 2147483648) 0)
+
+  ;; Builds canonical AdSlabPlan from required region sizes (matching build_canonical_slab_plan).
+  (def- lay-range ((pl int) (req int) (id i64) (last i64) (mask i64) (cur i64)) -> i64 !ffi
+    (if (fx> id last) cur
+      (let* ((off (cu/ad-align256 cur))
+             (sz (ffi-read-i64-fx req (fx* id 8)))
+             (rp (+ pl (fx+ 16 (fx* id 24)))))
+        (ffi-write-i32 rp 0 id) (ffi-write-i32 rp 4 mask)
+        (ffi-write-i64 rp 8 off) (ffi-write-i64 rp 16 sz)
+        (lay-range pl req (fx+ id 1) last mask (fx+ off (cu/ad-align256 sz))))))
+
+  (def- build-plan ((mc int) (rc int) (pl int)) -> bool !ffi
+    (let ((req (cu/c-calloc 43 8)))
+      (if (or (= req 0) (not (vl/ad-compute-required-region-sizes mc rc req)))
+        (progn (cu/c-free req) nil)
+        (progn
+          (cu/c-memset pl 0 1168)
+          (ffi-write-i32 pl 0 1) (ffi-write-i32 pl 4 43)
+          (let* ((b0 (cu/ad-align256 (lay-range pl req 0 16 7 0)))
+                 (e1 (lay-range pl req 17 23 1 b0))
+                 (e2 (lay-range pl req 24 35 2 b0))
+                 (e3 (lay-range pl req 36 42 4 b0))
+                 (m1 (if (fx> e1 e2) e1 e2))
+                 (mx (if (fx> m1 e3) m1 e3)))
+            (ffi-write-i64 pl 8 (cu/ad-align256 mx))
+            (cu/c-free req) t)))))
+
+  ;; Tests slab plan validator (valid + 14 adversarial mutations).
+  (def- test-slab-validator () -> bool (!io !ffi)
+    (let* ((mc (cu/c-calloc 1 224)) (rc (cu/c-calloc 1 56)) (pl (cu/c-calloc 1 1168))
+           (bad (cu/c-calloc 1 1168)) (err (cu/c-calloc 1 256)) (bud 85899345920))
+      (init-flux-mc mc)
+      (ffi-write-i32 rc 0 1) (ffi-write-i32 rc 4 1024) (ffi-write-i32 rc 8 1024) (ffi-write-i32 rc 12 1)
+      (ffi-write-i32 rc 16 256) (ffi-write-i32 rc 20 4) (ffi-write-i32 rc 24 0) (ffi-write-i32 rc 28 0)
+      (ffi-write-i32 rc 36 1) (ffi-write-i32 rc 40 1) (ffi-write-f32 rc 48 3.5)
+      (let* ((ok0 (build-plan mc rc pl))
+             (c0 (fx= (vl/ad-validate-slab-plan mc rc pl bud err 256) 0))
+             (c1 (fx= (vl/ad-validate-slab-plan mc rc 0 bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i32 bad 0 99))
+             (c2 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i32 bad 4 49))
+             (c3 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i32 bad 16 99))
+             (c4 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i32 bad 40 0))
+             (c5 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i32 bad 20 1))
+             (c6 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i64 bad 24 128))
+             (c7 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i64 bad 32 1))
+             (c8 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-u64 bad 24 18446744073709551360))
+             (c9 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i64 bad 48 (ffi-read-i64-fx pl 24)))
+             (c10 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (_ (cu/c-memcpy bad pl 1168)) (_ (ffi-write-i64 bad 8 256))
+             (c11 (fx= (vl/ad-validate-slab-plan mc rc bad bud err 256) -1))
+             (c12 (fx= (vl/ad-validate-slab-plan mc rc pl 1048576 err 256) -4))
+             (_ (ffi-write-i32 rc 32 1))
+             (c13 (fx= (vl/ad-validate-run-config mc rc err 256) -7))
+             (_ (ffi-write-i32 rc 32 0))
+             (pass (and ok0 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13)))
+        (cu/c-free mc) (cu/c-free rc) (cu/c-free pl) (cu/c-free bad) (cu/c-free err)
+        (if pass (progn (print "[OK] test-slab-validator: 15/15 PASS") t)
+          (progn (print "[FAIL] test-slab-validator") nil)))))
+
+  ;; Tests schedule validator (Flow Euler + DiT DDIM + DiT DPM2M canonical [1,2,...,2,1] + NaN/Inf).
+  (def- test-schedule-validator () -> bool (!io !ffi)
+    (let* ((mc (cu/c-calloc 1 224)) (rc (cu/c-calloc 1 56)) (sc (cu/c-calloc 1 15384)) (err (cu/c-calloc 1 256)))
+      (init-flux-mc mc)
+      (ffi-write-i32 rc 0 1) (ffi-write-i32 rc 4 1024) (ffi-write-i32 rc 8 1024) (ffi-write-i32 rc 12 1)
+      (ffi-write-i32 rc 16 256) (ffi-write-i32 rc 20 4) (ffi-write-i32 rc 24 0) (ffi-write-f32 rc 48 3.5)
+      (ffi-write-i32 sc 0 1) (ffi-write-i32 sc 4 4) (ffi-write-i32 sc 8 0)
+      (ffi-write-f32 sc 16 1.0) (ffi-write-f32 sc 20 0.75) (ffi-write-f32 sc 24 0.5)
+      (ffi-write-f32 sc 28 0.25) (ffi-write-f32 sc 32 0.0) (ffi-write-f32 sc 15380 3.5)
+      (let* ((c0 (fx= (vl/ad-validate-schedule mc rc sc err 256) 0))
+             (_ (ffi-write-f32 sc 32 0.1))
+             (c1 (fx= (vl/ad-validate-schedule mc rc sc err 256) -1))
+             (_ (ffi-write-f32 sc 32 0.0)) (_ (ffi-write-i32 sc 1044 2143289344))
+             (c2 (fx= (vl/ad-validate-schedule mc rc sc err 256) -1))
+             ;; DiT DPM2M canonical [1, 2, 2, 1] + terminal c0/c1/c2 = 0/1/0
+             (_ (init-dit-mc mc)) (_ (cu/c-memset rc 0 56)) (_ (cu/c-memset sc 0 15384))
+             (_ (ffi-write-i32 rc 0 1)) (_ (ffi-write-i32 rc 4 256)) (_ (ffi-write-i32 rc 8 256))
+             (_ (ffi-write-i32 rc 12 1)) (_ (ffi-write-i32 rc 20 4)) (_ (ffi-write-i32 rc 24 2))
+             (_ (ffi-write-f32 rc 44 4.0))
+             (_ (ffi-write-i32 sc 0 1)) (_ (ffi-write-i32 sc 4 4)) (_ (ffi-write-i32 sc 8 2))
+             (_ (ffi-write-f32 sc 1044 900.0)) (_ (ffi-write-f32 sc 1048 600.0))
+             (_ (ffi-write-f32 sc 1052 300.0)) (_ (ffi-write-f32 sc 1056 50.0))
+             (_ (ffi-write-f32 sc 3092 0.5)) (_ (ffi-write-f32 sc 3096 0.6))
+             (_ (ffi-write-f32 sc 3100 0.7)) (_ (ffi-write-f32 sc 3104 0.8))
+             (_ (ffi-write-i32 sc 2068 1)) (_ (ffi-write-i32 sc 2072 2))
+             (_ (ffi-write-i32 sc 2076 2)) (_ (ffi-write-i32 sc 2080 1))
+             (_ (ffi-write-f32 sc 13344 1.0))
+             (c3 (fx= (vl/ad-validate-schedule mc rc sc err 256) 0))
+             (_ (ffi-write-i32 sc 2080 2))
+             (c4 (fx= (vl/ad-validate-schedule mc rc sc err 256) -1))
+             (pass (and c0 c1 c2 c3 c4)))
+        (cu/c-free mc) (cu/c-free rc) (cu/c-free sc) (cu/c-free err)
+        (if pass (progn (print "[OK] test-schedule-validator: 5/5 PASS") t)
+          (progn (print "[FAIL] test-schedule-validator") nil)))))
+
+  ;; Builds a string of k '0' characters via doubling.
+  (def- zeros-str ((k i64) (acc str)) -> str
+    (if (fx<= k 0) acc (zeros-str (fx- k 1) (cat acc acc))))
+
+  ;; Builds a valid n-key JSON object "{\"k0\":0,...,\"k<n-1>\":<n-1>}" using strbuf in O(N).
+  (def- big-json-obj-go ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 125))
+      (let ((s (cat (if (fx= i 0) "" ",") "\"k" (str i) "\":" (str i))))
+        (big-json-obj-go (fx+ i 1) n (strbuf-push-str! sb s)))))
+
+  ;; Tests strict JSON, safetensors contiguous tiling, ambiguous checkpoint rejection, and O_NOFOLLOW tokenizer reads.
+  (def- test-safetensors-and-io () -> bool (!io !ffi)
+    (let* ((j0 (car (js/ad-json-parse "{\"a\":1,\"b\":[true,null,-2.5e-1,\"hi\\u0041\"]}")))
+           (j1 (not (car (js/ad-json-parse "{\"a\":1,\"\\u0061\":2}"))))
+           (j2 (not (car (js/ad-json-parse "[[[[[[[[[1]]]]]]]]]"))))
+           (j3 (not (car (js/ad-json-parse "{\"a\":01}"))))
+           (j4 (not (car (js/ad-json-parse "{\"a\":1} trailing"))))
+           (j5-r (js/ad-json-parse (cat "{\"z\":1." (zeros-str 9 "0") "}")))
+           (j5 (and (car j5-r) (let ((p (js/ad-jobj-f64 (cdr j5-r) "z" t 0.0))) (and (car p) (f64= (cdr p) 1.0)))))
+           (j6 (car (js/ad-json-parse (big-json-obj-go 0 1000 (strbuf-push-byte! (strbuf-new 16384) 123)))))
+           ;; Subnormal binary64, large canceling exponent, and DBL_MAX overflow boundary (Sol M4/M6).
+           (j7-r (js/ad-json-parse "{\"s\":123456789012345678e-330}"))
+           (j7 (and (car j7-r) (let ((p (js/ad-jobj-f64 (cdr j7-r) "s" t 0.0))) (and (car p) (f64> (cdr p) 0.0)))))
+           (j8-r (js/ad-json-parse (cat "{\"c\":0." (zeros-str 14 "0") "1e16385}")))
+           (j8 (and (car j8-r) (let ((p (js/ad-jobj-f64 (cdr j8-r) "c" t 0.0))) (and (car p) (f64= (cdr p) 1.0)))))
+           (j9-r (js/ad-json-parse "{\"m\":1.7976931348623157e308}"))
+           (j9 (and (car j9-r) (let ((p (js/ad-jobj-f64 (cdr j9-r) "m" t 0.0))) (and (car p) (f64> (cdr p) 1.0e308)))))
+           (j10 (not (car (js/ad-json-parse "{\"o\":1.7976931348623159e308}"))))
+           (j11-r (js/ad-json-parse "{\"u\":5e-324}"))
+           (j11 (and (car j11-r) (let ((p (js/ad-jobj-f64 (cdr j11-r) "u" t 0.0))) (and (car p) (f64> (cdr p) 0.0)))))
+           ;; 2M-digit linear-time O(n) bounded-mantissa JSON float tests (must complete in ms, never quadratic).
+           (z2m (zeros-str 21 "0"))
+           (t-j12 (cu/c-mono-ms))
+           (j12-r (js/ad-json-parse (cat "{\"m\":0." z2m "1e2097153}")))
+           (j12 (and (car j12-r) (let ((p (js/ad-jobj-f64 (cdr j12-r) "m" t 0.0))) (and (car p) (f64= (cdr p) 1.0)))))
+           (j13 (not (car (js/ad-json-parse (cat "{\"x\":1" z2m ".0}")))))
+           (j12-fast (f64< (- (cu/c-mono-ms) t-j12) 2000.0))
+           (tb (cu/c-calloc 1 64)) (err (cu/c-calloc 1 256)))
+      (cu/c-write-cstr tb 64 "/tmp/ad_host_test.XXXXXX")
+      (let* ((dp (x-mkdtemp tb)) (dir (cu/c-cstr->str dp))
+             (tok-d (cat dir "/tokenizer")) (tr-d (cat dir "/transformer"))
+             (_ (x-mkdir tok-d 493)) (_ (x-mkdir tr-d 493))
+             (ok-st (cat dir "/ok.safetensors")) (gap-st (cat dir "/gap.safetensors"))
+             (zl-st (cat dir "/zlen.safetensors")) (zb-st (cat dir "/zbad.safetensors"))
+             (_ (write-st-file ok-st "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]}}" 8))
+             (_ (write-st-file gap-st "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[2,10]}}" 10))
+             (_ (write-st-file zl-st
+                  "{\"b\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[8,16]},\"z1\":{\"dtype\":\"BF16\",\"shape\":[0],\"data_offsets\":[8,8]},\"a\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]},\"z0\":{\"dtype\":\"BF16\",\"shape\":[0],\"data_offsets\":[0,0]},\"z2\":{\"dtype\":\"BF16\",\"shape\":[0],\"data_offsets\":[16,16]}}" 16))
+             (_ (write-st-file zb-st
+                  "{\"a\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]},\"zbad\":{\"dtype\":\"BF16\",\"shape\":[0],\"data_offsets\":[4,4]}}" 8))
+             (r-ok (stf/ad-open-safetensors-standalone ok-st err 256))
+             (_ (if (fx= (at r-ok 0) 0) (stf/ad-close-st-file (at r-ok 1))))
+             (r-gap (stf/ad-open-safetensors-standalone gap-st err 256))
+             (r-zl (stf/ad-open-safetensors-standalone zl-st err 256))
+             (_ (if (fx= (at r-zl 0) 0) (stf/ad-close-st-file (at r-zl 1))))
+             (r-zb (stf/ad-open-safetensors-standalone zb-st err 256))
+             ;; Ambiguous checkpoint test: both single file and shard index present -> AD_ERR_SAFETENSORS (-3)
+             (_ (write-st-file (cat tr-d "/diffusion_pytorch_model.safetensors") "{\"w\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}" 2))
+             (_ (write-str-file (cat tr-d "/diffusion_pytorch_model.safetensors.index.json") "{\"weight_map\":{\"w\":\"a.safetensors\"}}"))
+             (rd (vl/ad-open-root-dir dir err 256))
+             (r-amb (if (fx= (car rd) 0)
+                      (let ((a (stf/ad-open-component-archive (cdr rd) "transformer" "diffusion_pytorch_model.safetensors"
+                                                              "diffusion_pytorch_model.safetensors.index.json" err 256)))
+                        (cu/c-close (cdr rd)) (at a 0)) -99))
+             ;; Safe tokenizer read + symlink escape rejection
+             (_ (write-str-file (cat tok-d "/vocab.json") "{\"hello\":1}"))
+             (_ (x-symlink "/etc/passwd" (cat tok-d "/merges.txt")))
+             (dst (cu/c-calloc 1 64)) (ol (cu/c-calloc 1 8))
+             (dm (cu/c-calloc 1 128)) (ds (cu/c-calloc 1 32)) (dl1 (cu/c-calloc 1 32)) (dl2 (cu/c-calloc 1 32)) (dl3 (cu/c-calloc 1 32))
+             (_ (cu/c-write-cstr dm 128 dir)) (_ (cu/c-write-cstr ds 32 "tokenizer"))
+             (_ (cu/c-write-cstr dl1 32 "vocab.json")) (_ (cu/c-write-cstr dl2 32 "merges.txt")) (_ (cu/c-write-cstr dl3 32 "../secret"))
+             (rf-ok (vl/ad-read-model-file-impl dm ds dl1 1024 dst 64 ol))
+             (rf-sym (vl/ad-read-model-file-impl dm ds dl2 1024 dst 64 ol))
+             (rf-trav (vl/ad-read-model-file-impl dm ds dl3 1024 dst 64 ol))
+             ;; VAE scaling_factor underflowing to FP32 0.0f (1e-50) OR infinite FP32 reciprocal (1e-40) must be rejected.
+             (vd (cat dir "/vae")) (sd (cat dir "/scheduler"))
+             (_ (x-mkdir vd 493)) (_ (x-mkdir sd 493))
+             (_ (write-str-file (cat tr-d "/config.json")
+                  "{\"num_layers\":1,\"num_attention_heads\":16,\"attention_head_dim\":72,\"in_channels\":4,\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000,\"norm_eps\":1e-5}"))
+             (_ (write-str-file (cat vd "/config.json")
+                  "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,\"use_post_quant_conv\":true,\"scaling_factor\":1e-50,\"shift_factor\":0.0,\"block_out_channels\":[128,256,512,512]}"))
+             (_ (write-str-file (cat sd "/scheduler_config.json") "{\"num_train_timesteps\":1000}"))
+             (mc-u (cu/c-calloc 1 224))
+             (r-vsc (stf/ad-load-validate-model-config dir (cu/AD_ARCH_DIT) (cu/AD_QUANT_BF16) 0 mc-u err 256))
+             (_ (write-str-file (cat vd "/config.json")
+                  "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,\"use_post_quant_conv\":true,\"scaling_factor\":1e-40,\"shift_factor\":0.0,\"block_out_channels\":[128,256,512,512]}"))
+             (r-vsc2 (stf/ad-load-validate-model-config dir (cu/AD_ARCH_DIT) (cu/AD_QUANT_BF16) 0 mc-u err 256))
+             (_ (cu/c-free mc-u))
+             (pass (and j0 j1 j2 j3 j4 j5 j6 j7 j8 j9 j10 j11 j12 j13 j12-fast
+                        (fx= (at r-ok 0) 0) (fx= (at r-gap 0) -3) (fx= (at r-zl 0) 0) (fx= (at r-zb 0) -3) (fx= r-amb -3)
+                        (fx= rf-ok 0) (fx= (ffi-read-i64-fx ol 0) 11) (fx= rf-sym -2) (fx= rf-trav -1)
+                        (fx= r-vsc (cu/AD_ERR_INVALID_ARG)) (fx= r-vsc2 (cu/AD_ERR_INVALID_ARG)))))
+        (x-unlink ok-st) (x-unlink gap-st) (x-unlink zl-st) (x-unlink zb-st)
+        (x-unlink (cat tr-d "/diffusion_pytorch_model.safetensors"))
+        (x-unlink (cat tr-d "/diffusion_pytorch_model.safetensors.index.json"))
+        (x-unlink (cat tr-d "/config.json")) (x-unlink (cat vd "/config.json"))
+        (x-unlink (cat sd "/scheduler_config.json"))
+        (x-unlink (cat tok-d "/vocab.json")) (x-unlink (cat tok-d "/merges.txt"))
+        (x-rmdir tr-d) (x-rmdir vd) (x-rmdir sd) (x-rmdir tok-d) (x-rmdir dir)
+        (cu/c-free tb) (cu/c-free err) (cu/c-free dst) (cu/c-free ol)
+        (cu/c-free dm) (cu/c-free ds) (cu/c-free dl1) (cu/c-free dl2) (cu/c-free dl3)
+        (if pass (progn (print "[OK] test-safetensors-and-io: 25/25 PASS") t)
+          (progn (print "[FAIL] test-safetensors-and-io") nil)))))
+
+  ;; Host test entrypoint returning 0 on PASS, 1 on FAIL.
+  (def ad-host-test-main () -> i64 (!io !ffi !try)
+    (let ((r (xa-try (lambda () (and (test-slab-validator) (test-schedule-validator) (test-safetensors-and-io))))))
+      (if (eq (at r 0) 'ok)
+        (if (at r 1) (progn (print "[PASS] AD_PURE_ALN_HOST_TESTS_OK") 0) 1)
+        (progn (print (cat "[EXCEPTION] " (str (at r 1)))) 1))))
+
+  (export-c "ad_host_test_main" ad-host-test-main () -> i64))
