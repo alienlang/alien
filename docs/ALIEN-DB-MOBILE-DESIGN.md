@@ -769,7 +769,7 @@ Budgets apply to the gzip (`-9 -n`) `wasm32` release module and to each native a
 
 - `local` (opt-in zero-sync local-only profile: tables, validation, AQL operator pipelines, commit protocol, logs, segments, recovery, live queries, handle shell; rejects synced schemas, `ADRG` segments, sync opcodes, search and vector ops with `unsupported-profile`):
   - ABI level `0` (`PROFILE-LOCAL`), entry modules `lib/db_mobile/profile_local.aln` and `lib/db_mobile/profile_local_native.aln`
-  - primary target **72 KiB**, fallback **96 KiB** (currently **254.0 KiB** Wasm32 gzip-9 before L3 runtime tree-shaking, 74.5 KiB smaller than `sql.js`)
+  - primary target **72 KiB**, fallback **96 KiB** (currently **144.3 KiB** Wasm32 gzip-9 for `local`, `184.2 KiB` smaller than `sql.js`; `core` is **184.1 KiB**, `144.4 KiB` smaller than `sql.js`)
 - `core` (`local` + register store and local-first CRDT sync):
   - primary target **96 KiB**
   - fallback **128 KiB**
