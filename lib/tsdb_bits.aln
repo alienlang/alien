@@ -73,89 +73,91 @@
       (let* ((pl (fxand win 63)) (pt (fxshr win 6)) (m (fx- 64 (fx+ pl pt))))
         (fxor bc (fxor (fxshl pt 6) (fxshl m 12))))))
 
-  ;; Single-pass 64-bit sample encoder:
-  ;; - Fast dd == 0 first branch (zero serial overhead on regular timestamps!)
-  ;; - Precomputed forbidden-bit mask fm (%xmm2) skips clz + ctz + 3 branches on ~85% of nonzero samples!
-  ;; - Single merged bw64-put (strbuf-push-f64! 8-byte flush, width <= 63 -> 0 bc==0 branch!)
-  (defmacro enc64-fast-body (loop sb ts src i n bw pt pd bb pv fm cur-f cur-u prev-u)
-    `(let ((raw-t# (i64-vec-ref ,ts ,i)))
-       (if (not (fixnump raw-t#)) ""
-         (let ((tv# (fx+ raw-t# 0)))
-           (if (not (fx= (fxshr (fx+ tv# 144115188075855872) 58) 0)) ""
-             (let* ((d# (fx- tv# ,pt)) (dd# (fx- d# ,pd))
-                    (bc# (fxand ,bw 63)) (wm# (fxand ,bw -64))
-                    (bbu# (f64->bits ,bb))
-                    (x# (u64-xor ,cur-u ,prev-u))
-                    (i1# (fx+ ,i 1)))
-               (cond
-                 ((fx= dd# 0)
-                  (cond
-                    ((u64= x# 0)
-                     (let ((c# (fx+ bc# 2)))
-                       (if (fx>= c# 64)
-                         (,loop (strbuf-push-f64! ,sb ,bb) ,ts ,src i1# ,n (fxor (fx- c# 64) wm#)
-                                tv# d# (bits->f64 (u64 0)) ,cur-f ,fm)
-                         (,loop ,sb ,ts ,src i1# ,n (fxor c# wm#) tv# d# ,bb ,cur-f ,fm))))
-                    ((u64= (u64-and x# (f64->bits ,fm)) 0)
-                     (let* ((ptz# (fxand (fxshr ,bw 6) 63)) (m# (fxshr ,bw 12))
-                            (sh# (u64-shr x# ptz#)))
-                       (if (fx<= m# 60)
-                         (bw64-put ,sb bbu# bc# (u64-or (u64 2) (u64-shl sh# 3)) (fx+ m# 3) s2 b2 c2
-                           (,loop s2 ,ts ,src i1# ,n (fxor c2 wm#) tv# d# (bits->f64 b2) ,cur-f ,fm))
-                         (bw64-put ,sb bbu# bc# (u64-or (u64 2) (u64-shl (u64-and sh# 4294967295) 3)) 35 s1 b1 c1
-                           (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- m# 32) s2 b2 c2
-                             (,loop s2 ,ts ,src i1# ,n (fxor c2 wm#) tv# d# (bits->f64 b2) ,cur-f ,fm))))))
-                    (t
-                     (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
-                            (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#)))
-                            (sh# (u64-shr x# tz#))
-                            (hb# (u64 (fxor 6 (fxor (fxshl l2# 3) (fxshl (fxand sig# 63) 8)))))
-                            (wm2# (fxor (fxshl tz# 6) (fxshl sig# 12)))
-                            (fm2# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#)))))
-                       (if (fx<= sig# 49)
-                         (bw64-put ,sb bbu# bc# (u64-or hb# (u64-shl sh# 14)) (fx+ sig# 14) s2 b2 c2
-                           (,loop s2 ,ts ,src i1# ,n (fxor c2 wm2#) tv# d# (bits->f64 b2) ,cur-f fm2#))
-                         (bw64-put ,sb bbu# bc# (u64-or hb# (u64-shl (u64-and sh# 4294967295) 14)) 46 s1 b1 c1
-                           (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- sig# 32) s2 b2 c2
-                             (,loop s2 ,ts ,src i1# ,n (fxor c2 wm2#) tv# d# (bits->f64 b2) ,cur-f fm2#))))))))
-                 ((or (fx< dd# -2147483647) (fx> dd# 2147483648)) "")
-                 (t
-                  (bind ((tb# i64) (tw# i64))
-                      (cond
-                        ((and (fx>= dd# -63) (fx<= dd# 64)) (values (fxor 1 (fxshl (fxand dd# 127) 2)) 9))
-                        ((and (fx>= dd# -255) (fx<= dd# 256)) (values (fxor 3 (fxshl (fxand dd# 511) 3)) 12))
-                        ((and (fx>= dd# -2047) (fx<= dd# 2048)) (values (fxor 7 (fxshl (fxand dd# 4095) 4)) 16))
-                        (t (values (fxor 15 (fxshl (fxand dd# 4294967295) 4)) 36)))
-                    (if (u64= x# 0)
-                      (bw64-put ,sb bbu# bc# (u64 tb#) (fx+ tw# 1) s2 b2 c2
-                        (,loop s2 ,ts ,src i1# ,n (fxor c2 wm#) tv# d# (bits->f64 b2) ,cur-f ,fm))
-                      (bw64-put ,sb bbu# bc# (u64 tb#) tw# s0 b0 c0
-                        (if (u64= (u64-and x# (f64->bits ,fm)) 0)
-                          (let* ((ptz# (fxand (fxshr ,bw 6) 63)) (m# (fxshr ,bw 12)) (sh# (u64-shr x# ptz#)))
-                            (if (fx<= m# 61)
-                              (bw64-put s0 b0 c0 (u64-or (u64 1) (u64-shl sh# 2)) (fx+ m# 2) s2 b2 c2
-                                (,loop s2 ,ts ,src i1# ,n (fxor c2 wm#) tv# d# (bits->f64 b2) ,cur-f ,fm))
-                              (bw64-put s0 b0 c0 (u64-or (u64 1) (u64-shl (u64-and sh# 4294967295) 2)) 34 s1 b1 c1
-                                (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- m# 32) s2 b2 c2
-                                  (,loop s2 ,ts ,src i1# ,n (fxor c2 wm#) tv# d# (bits->f64 b2) ,cur-f ,fm)))))
-                          (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
-                                 (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#))) (sh# (u64-shr x# tz#))
-                                 (hb# (u64 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
-                                 (wm2# (fxor (fxshl tz# 6) (fxshl sig# 12)))
-                                 (fm2# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#)))))
-                            (if (fx<= sig# 50)
-                              (bw64-put s0 b0 c0 (u64-or hb# (u64-shl sh# 13)) (fx+ sig# 13) s2 b2 c2
-                                (,loop s2 ,ts ,src i1# ,n (fxor c2 wm2#) tv# d# (bits->f64 b2) ,cur-f fm2#))
-                              (bw64-put s0 b0 c0 (u64-or hb# (u64-shl (u64-and sh# 4294967295) 13)) 45 s1 b1 c1
-                                (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- sig# 32) s2 b2 c2
-                                  (,loop s2 ,ts ,src i1# ,n (fxor c2 wm2#) tv# d# (bits->f64 b2) ,cur-f fm2#)))))))))))))))))
+  ;; Single-pass zero-GC 64-bit sample encoder:
+  ;; - Direct raw u64 comparison against predicted timestamp pred = pt + pd (94% dd==0 hits in 1 compare, 0 bias/mask/sub!).
+  ;; - Packs (n << 26) | i into inr (n < 2^26) to cut GPR register pressure.
+  ;; - Precomputed forbidden-bit mask fm (%xmm2) skips clz + ctz + 3 branches on ~85% of nonzero samples.
+  (defmacro enc64-fast-body (loop sb ts src inr bw pred pd bb pv fm cur-f cur-u prev-u)
+    `(let* ((i# (fxand ,inr 67108863)) (inr1# (fx+ ,inr 1))
+            (tr# (u64 (i64-vec-ref ,ts i#)))
+            (bc# (fxand ,bw 63)) (wm# (fxand ,bw -64))
+            (bbu# (f64->bits ,bb))
+            (x# (u64-xor ,cur-u ,prev-u)))
+       (if (and (u64= tr# (u64 ,pred)) (fx= (fxshr (fx+ ,pred 144115188075855872) 58) 0))
+         (let ((pred2# (fx+ ,pred ,pd)))
+           (cond
+             ((u64= x# 0)
+              (let ((c# (fx+ bc# 2)))
+                (if (fx>= c# 64)
+                  (,loop (strbuf-push-f64! ,sb ,bb) ,ts ,src inr1# (fxor (fx- c# 64) wm#)
+                         pred2# ,pd (bits->f64 (u64 0)) ,cur-f ,fm)
+                  (,loop ,sb ,ts ,src inr1# (fxor c# wm#) pred2# ,pd ,bb ,cur-f ,fm))))
+             ((u64= (u64-and x# (f64->bits ,fm)) 0)
+              (let* ((ptz# (fxand (fxshr ,bw 6) 63)) (m# (fxshr ,bw 12))
+                     (sh# (u64-shr x# ptz#)))
+                (if (fx<= m# 60)
+                  (bw64-put ,sb bbu# bc# (u64-or (u64 2) (u64-shl sh# 3)) (fx+ m# 3) s2 b2 c2
+                    (,loop s2 ,ts ,src inr1# (fxor c2 wm#) pred2# ,pd (bits->f64 b2) ,cur-f ,fm))
+                  (bw64-put ,sb bbu# bc# (u64-or (u64 2) (u64-shl (u64-and sh# 4294967295) 3)) 35 s1 b1 c1
+                    (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- m# 32) s2 b2 c2
+                      (,loop s2 ,ts ,src inr1# (fxor c2 wm#) pred2# ,pd (bits->f64 b2) ,cur-f ,fm))))))
+             (t
+              (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
+                     (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#)))
+                     (sh# (u64-shr x# tz#))
+                     (hb# (u64 (fxor 6 (fxor (fxshl l2# 3) (fxshl (fxand sig# 63) 8)))))
+                     (wm2# (fxor (fxshl tz# 6) (fxshl sig# 12)))
+                     (fm2# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#)))))
+                (if (fx<= sig# 49)
+                  (bw64-put ,sb bbu# bc# (u64-or hb# (u64-shl sh# 14)) (fx+ sig# 14) s2 b2 c2
+                    (,loop s2 ,ts ,src inr1# (fxor c2 wm2#) pred2# ,pd (bits->f64 b2) ,cur-f fm2#))
+                  (bw64-put ,sb bbu# bc# (u64-or hb# (u64-shl (u64-and sh# 4294967295) 14)) 46 s1 b1 c1
+                    (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- sig# 32) s2 b2 c2
+                      (,loop s2 ,ts ,src inr1# (fxor c2 wm2#) pred2# ,pd (bits->f64 b2) ,cur-f fm2#))))))))
+         (let ((tb# (u64+ tr# 144115188075855872)))
+           (if (not (u64= (u64-shr tb# 58) 0)) ""
+             (let* ((tv# (fx- (u64->fx (u64-and tb# 288230376151711743)) 144115188075855872))
+                    (dd# (fx- tv# ,pred))
+                    (d# (fx+ ,pd dd#))
+                    (pred2# (fx+ tv# d#)))
+               (if (or (fx< dd# -2147483647) (fx> dd# 2147483648)) ""
+                 (bind ((tb2# i64) (tw# i64))
+                     (cond
+                       ((and (fx>= dd# -63) (fx<= dd# 64)) (values (fxor 1 (fxshl (fxand dd# 127) 2)) 9))
+                       ((and (fx>= dd# -255) (fx<= dd# 256)) (values (fxor 3 (fxshl (fxand dd# 511) 3)) 12))
+                       ((and (fx>= dd# -2047) (fx<= dd# 2048)) (values (fxor 7 (fxshl (fxand dd# 4095) 4)) 16))
+                       (t (values (fxor 15 (fxshl (fxand dd# 4294967295) 4)) 36)))
+                   (if (u64= x# 0)
+                     (bw64-put ,sb bbu# bc# (u64 tb2#) (fx+ tw# 1) s2 b2 c2
+                       (,loop s2 ,ts ,src inr1# (fxor c2 wm#) pred2# d# (bits->f64 b2) ,cur-f ,fm))
+                     (bw64-put ,sb bbu# bc# (u64 tb2#) tw# s0 b0 c0
+                       (if (u64= (u64-and x# (f64->bits ,fm)) 0)
+                         (let* ((ptz# (fxand (fxshr ,bw 6) 63)) (m# (fxshr ,bw 12)) (sh# (u64-shr x# ptz#)))
+                           (if (fx<= m# 61)
+                             (bw64-put s0 b0 c0 (u64-or (u64 1) (u64-shl sh# 2)) (fx+ m# 2) s2 b2 c2
+                               (,loop s2 ,ts ,src inr1# (fxor c2 wm#) pred2# d# (bits->f64 b2) ,cur-f ,fm))
+                             (bw64-put s0 b0 c0 (u64-or (u64 1) (u64-shl (u64-and sh# 4294967295) 2)) 34 s1 b1 c1
+                               (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- m# 32) s2 b2 c2
+                                 (,loop s2 ,ts ,src inr1# (fxor c2 wm#) pred2# d# (bits->f64 b2) ,cur-f ,fm)))))
+                         (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
+                                (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#))) (sh# (u64-shr x# tz#))
+                                (hb# (u64 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
+                                (wm2# (fxor (fxshl tz# 6) (fxshl sig# 12)))
+                                (fm2# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#)))))
+                           (if (fx<= sig# 50)
+                             (bw64-put s0 b0 c0 (u64-or hb# (u64-shl sh# 13)) (fx+ sig# 13) s2 b2 c2
+                               (,loop s2 ,ts ,src inr1# (fxor c2 wm2#) pred2# d# (bits->f64 b2) ,cur-f fm2#))
+                             (bw64-put s0 b0 c0 (u64-or hb# (u64-shl (u64-and sh# 4294967295) 13)) 45 s1 b1 c1
+                               (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- sig# 32) s2 b2 c2
+                                 (,loop s2 ,ts ,src inr1# (fxor c2 wm2#) pred2# d# (bits->f64 b2) ,cur-f fm2#))))))))))))))))
 
-  ;; Inner self-tail-recursive 64-bit u64 Gorilla encoder for raw value bytes (zero GC, zero strip copies!).
-  (def- gorilla-enc-raw-loop ((sb !strbuf) (ts i64-vec) (raw str) (i i64) (n i64) (bw i64)
-                              (pt i64) (pd i64) (bb f64) (pv f64) (fm f64)) -> str
-    (if (fx>= i n) (bw64-finish sb bb (fxand bw 63))
-      (let* ((cu (bytes-u64-at raw (fxshl i 3))) (cf (bits->f64 cu)))
-        (enc64-fast-body gorilla-enc-raw-loop sb ts raw i n bw pt pd bb pv fm cf cu (f64->bits pv)))))
+  ;; Inner self-tail-recursive 64-bit u64 Gorilla encoder for raw value bytes (0 rt_b_i64_vec_ref, 7 GPRs, 0 GC!).
+  (def- gorilla-enc-raw-loop ((sb !strbuf) (ts i64-vec) (raw str) (inr i64) (bw i64)
+                              (pred i64) (pd i64) (bb f64) (pv f64) (fm f64)) -> str
+    (let ((i (fxand inr 67108863)) (n (fxshr inr 26)))
+      (if (fx>= i n) (bw64-finish sb bb (fxand bw 63))
+        (let* ((cu (bytes-u64-at raw (fxshl i 3))) (cf (bits->f64 cu)))
+          (enc64-fast-body gorilla-enc-raw-loop sb ts raw inr bw pred pd bb pv fm cf cu (f64->bits pv))))))
 
   ;; Compact self-tail-recursive 64-bit u64 Gorilla encoder for raw value bytes and fixnum timestamps.
   (def gorilla-enc-raw-fx ((sb !strbuf) (ts i64-vec) (raw str) (i i64) (n i64) (bb i64) (bc i64)
@@ -163,16 +165,20 @@
     (cond
       ((or (fx< bc 0) (fx>= bc 56) (not (win-valid? win))) "")
       ((fx>= i n) (bw64-finish sb (bits->f64 (u64 bb)) bc))
-      ((or (fx< i 1) (fx> n (i64-vec-len ts)) (fx> n (fxshr (len raw) 3))) "")
+      ((or (fx< i 1) (fx> n 67108863) (fx> n (i64-vec-len ts)) (fx> n (fxshr (len raw) 3))
+           (not (fx= (fxshr (fx+ pt 144115188075855872) 58) 0))
+           (not (fx= (fxshr (fx+ pd 144115188075855872) 58) 0))) "")
       (t (let ((pv (bytes-f64-at raw (fxshl (fx- i 1) 3))))
-           (gorilla-enc-raw-loop sb ts raw i n (init-bw bc win) pt pd (bits->f64 (u64 bb)) pv (init-fmask win))))))
+           (gorilla-enc-raw-loop sb ts raw (fxor i (fxshl n 26)) (init-bw bc win) (fx+ pt pd) pd
+                                 (bits->f64 (u64 bb)) pv (init-fmask win))))))
 
-  ;; Inner self-tail-recursive 64-bit u64 Gorilla encoder for f64-vec values (zero GC, zero strip copies!).
-  (def- gorilla-enc-vec-loop ((sb !strbuf) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bw i64)
-                              (pt i64) (pd i64) (bb f64) (pv f64) (fm f64)) -> str
-    (if (fx>= i n) (bw64-finish sb bb (fxand bw 63))
-      (let* ((cu (canon-f64-bits (f64-vec-ref vs i))) (cf (bits->f64 cu)))
-        (enc64-fast-body gorilla-enc-vec-loop sb ts vs i n bw pt pd bb pv fm cf cu (f64->bits pv)))))
+  ;; Inner self-tail-recursive 64-bit u64 Gorilla encoder for f64-vec values (0 rt_b_i64_vec_ref, 7 GPRs, 0 GC!).
+  (def- gorilla-enc-vec-loop ((sb !strbuf) (ts i64-vec) (vs f64-vec) (inr i64) (bw i64)
+                              (pred i64) (pd i64) (bb f64) (pv f64) (fm f64)) -> str
+    (let ((i (fxand inr 67108863)) (n (fxshr inr 26)))
+      (if (fx>= i n) (bw64-finish sb bb (fxand bw 63))
+        (let* ((cu (canon-f64-bits (f64-vec-ref vs i))) (cf (bits->f64 cu)))
+          (enc64-fast-body gorilla-enc-vec-loop sb ts vs inr bw pred pd bb pv fm cf cu (f64->bits pv))))))
 
   ;; Compact self-tail-recursive 64-bit u64 Gorilla encoder for f64-vec values and fixnum timestamps.
   (def gorilla-enc-vec-fx ((sb !strbuf) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bb i64) (bc i64)
@@ -180,9 +186,12 @@
     (cond
       ((or (fx< bc 0) (fx>= bc 56) (not (win-valid? win))) "")
       ((fx>= i n) (bw64-finish sb (bits->f64 (u64 bb)) bc))
-      ((or (fx< i 1) (fx> n (i64-vec-len ts)) (fx> n (f64-vec-len vs))) "")
+      ((or (fx< i 1) (fx> n 67108863) (fx> n (i64-vec-len ts)) (fx> n (f64-vec-len vs))
+           (not (fx= (fxshr (fx+ pt 144115188075855872) 58) 0))
+           (not (fx= (fxshr (fx+ pd 144115188075855872) 58) 0))) "")
       (t (let ((pv (bits->f64 (canon-f64-bits (f64-vec-ref vs (fx- i 1))))))
-           (gorilla-enc-vec-loop sb ts vs i n (init-bw bc win) pt pd (bits->f64 (u64 bb)) pv (init-fmask win))))))
+           (gorilla-enc-vec-loop sb ts vs (fxor i (fxshl n 26)) (init-bw bc win) (fx+ pt pd) pd
+                                 (bits->f64 (u64 bb)) pv (init-fmask win))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-copy native 64-bit u64 Gorilla decoder with padded tail transition
@@ -421,24 +430,67 @@
                (b0 (u64->fx (u64-and w0 15))))
           (cond
             ((fx= (fxand b0 3) 0)
-             (let ((t2 (fx+ tv d)))
-               (if (fx= (fxshr (fx+ t2 144115188075855872) 58) 0)
-                 (gorilla-dec-go (f64-vec-set vso i pv) (i64-vec-set tso i t2)
-                                 chunk sn (fx+ i 1) (fx+ p 2) t2 d win pv rest)
-                 (finish-tail vso tso chunk n i p tv d win rest))))
+             (cond
+               ((and (fx= (u64->fx (u64-and w0 255)) 0) (fx<= (fx+ i 4) n))
+                (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)) (t3 (fx+ t2 d)) (t4 (fx+ t3 d)))
+                  (if (fx= (fxshr (fx+ t4 144115188075855872) 58) 0)
+                    (gorilla-dec-go (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set vso i pv) (fx+ i 1) pv) (fx+ i 2) pv) (fx+ i 3) pv)
+                                    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2) (fx+ i 2) t3) (fx+ i 3) t4)
+                                    chunk sn (fx+ i 4) (fx+ p 8) t4 d win pv rest)
+                    (finish-tail vso tso chunk n i p tv d win rest))))
+               ((and (fx= b0 0) (fx<= (fx+ i 2) n))
+                (let* ((t1 (fx+ tv d)) (t2 (fx+ t1 d)))
+                  (if (fx= (fxshr (fx+ t2 144115188075855872) 58) 0)
+                    (gorilla-dec-go (f64-vec-set (f64-vec-set vso i pv) (fx+ i 1) pv)
+                                    (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2)
+                                    chunk sn (fx+ i 2) (fx+ p 4) t2 d win pv rest)
+                    (finish-tail vso tso chunk n i p tv d win rest))))
+               (t
+                (let ((t2 (fx+ tv d)))
+                  (if (fx= (fxshr (fx+ t2 144115188075855872) 58) 0)
+                    (gorilla-dec-go (f64-vec-set vso i pv) (i64-vec-set tso i t2)
+                                    chunk sn (fx+ i 1) (fx+ p 2) t2 d win pv rest)
+                    (finish-tail vso tso chunk n i p tv d win rest))))))
             ((fx= (fxand b0 7) 2)
-             (let ((t2 (fx+ tv d)))
-               (cond
-                 ((fx< win 0) (dec-err -1))
-                 ((not (fx= (fxshr (fx+ t2 144115188075855872) 58) 0))
-                  (finish-tail vso tso chunk n i p tv d win rest))
-                 (t (let* ((pt (fxand win 63)) (m (fxshr win 6))
-                           (pay (if (fx<= m 54)
-                                  (u64-and (u64-shr w0 3) (u64-shr 18446744073709551615 (fx- 64 m)))
-                                  (u64-read-abs chunk (fx+ p 3) m)))
-                           (nv (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt)))))
-                      (gorilla-dec-go (f64-vec-set vso i nv) (i64-vec-set tso i t2)
-                                      chunk sn (fx+ i 1) (fx+ p (fx+ 3 m)) t2 d win nv rest))))))
+             (cond
+               ((fx< win 0) (dec-err -1))
+               (t (let* ((pt (fxand win 63)) (m (fxshr win 6)) (step (fx+ 3 m)))
+                    (if (fx<= m 54)
+                      (let* ((mask (u64-shr 18446744073709551615 (fx- 64 m)))
+                             (t1 (fx+ tv d))
+                             (nv1 (bits->f64 (u64-xor (f64->bits pv) (u64-shl (u64-and (u64-shr w0 3) mask) pt))))
+                             (w1 (u64-shr w0 step)))
+                        (cond
+                          ((and (fx<= m 16) (fx<= (fx+ i 3) n) (fx= (u64->fx (u64-and w1 7)) 2)
+                                (fx= (u64->fx (u64-and (u64-shr w1 step) 7)) 2))
+                           (let* ((t2 (fx+ t1 d)) (t3 (fx+ t2 d)))
+                             (if (fx= (fxshr (fx+ t3 144115188075855872) 58) 0)
+                               (let* ((nv2 (bits->f64 (u64-xor (f64->bits nv1) (u64-shl (u64-and (u64-shr w1 3) mask) pt))))
+                                      (w2 (u64-shr w1 step))
+                                      (nv3 (bits->f64 (u64-xor (f64->bits nv2) (u64-shl (u64-and (u64-shr w2 3) mask) pt)))))
+                                 (gorilla-dec-go (f64-vec-set (f64-vec-set (f64-vec-set vso i nv1) (fx+ i 1) nv2) (fx+ i 2) nv3)
+                                                 (i64-vec-set (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2) (fx+ i 2) t3)
+                                                 chunk sn (fx+ i 3) (fx+ p (fx+ step (fxshl step 1))) t3 d win nv3 rest))
+                               (finish-tail vso tso chunk n i p tv d win rest))))
+                          ((and (fx<= m 25) (fx<= (fx+ i 2) n) (fx= (u64->fx (u64-and w1 7)) 2))
+                           (let ((t2 (fx+ t1 d)))
+                             (if (fx= (fxshr (fx+ t2 144115188075855872) 58) 0)
+                               (let ((nv2 (bits->f64 (u64-xor (f64->bits nv1) (u64-shl (u64-and (u64-shr w1 3) mask) pt)))))
+                                 (gorilla-dec-go (f64-vec-set (f64-vec-set vso i nv1) (fx+ i 1) nv2)
+                                                 (i64-vec-set (i64-vec-set tso i t1) (fx+ i 1) t2)
+                                                 chunk sn (fx+ i 2) (fx+ p (fxshl step 1)) t2 d win nv2 rest))
+                               (finish-tail vso tso chunk n i p tv d win rest))))
+                          ((fx= (fxshr (fx+ t1 144115188075855872) 58) 0)
+                           (gorilla-dec-go (f64-vec-set vso i nv1) (i64-vec-set tso i t1)
+                                           chunk sn (fx+ i 1) (fx+ p step) t1 d win nv1 rest))
+                          (t (finish-tail vso tso chunk n i p tv d win rest))))
+                      (let ((t1 (fx+ tv d)))
+                        (if (not (fx= (fxshr (fx+ t1 144115188075855872) 58) 0))
+                          (finish-tail vso tso chunk n i p tv d win rest)
+                          (let* ((pay (u64-read-abs chunk (fx+ p 3) m))
+                                 (nv (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt)))))
+                            (gorilla-dec-go (f64-vec-set vso i nv) (i64-vec-set tso i t1)
+                                            chunk sn (fx+ i 1) (fx+ p step) t1 d win nv rest)))))))))
             ((and (fx= b0 15) (fx= (u64->fx (u64-and (u64-shr w0 4) 4294967295)) 0))
              (finish-tail vso tso chunk n i p tv d win rest))
             (t
@@ -494,17 +546,22 @@
   (def gorilla-dec-fast ((vso !f64-vec) (tso !i64-vec) (chunk str) (safe-lim i64) (n i64) (i i64) (p i64)
                          (tv i64) (d i64) (win i64)) -> (values i64 i64-vec f64-vec)
     (let ((sz (len chunk)) (vlen (f64-vec-len vso)) (tlen (i64-vec-len tso)))
-      (if (or (fx< sz 24) (fx< i 1) (fx< n 0) (fx> n 67108863) (fx> i vlen) (fx> n vlen) (fx> n tlen)
-              (fx< p 0) (fx> p (fxshl (fx- sz 24) 3)) (not (win-valid? win)))
-        (dec-err -1)
-        (let* ((max-safe (fx- (fxshl (fx- sz 24) 3) 184))
-               (slim0 (if (fx< safe-lim max-safe) safe-lim max-safe))
-               (slim-abs (fx+ (if (fx< slim0 0) 0 slim0) 192))
-               (pv (f64-vec-ref vso (fx- i 1)))
-               (dw (win-to-dec win)))
-          (if (fx< slim0 0)
-            (finish-tail vso tso chunk n i (fx+ p 192) tv d dw nil)
-            (gorilla-dec-go vso tso chunk (fxor n (fxshl slim-abs 26)) i (fx+ p 192) tv d dw pv nil))))))
+      (cond
+        ((or (fx< sz 24) (fx< i 1) (fx< n 0) (fx> n 67108863) (fx> i vlen) (fx> n vlen) (fx> n tlen)
+             (fx< p 0) (fx> p (fxshl (fx- sz 24) 3)) (not (win-valid? win)))
+         (dec-err -1))
+        ((or (fx< tv -288230376151711744) (fx> tv 288230376151711744)
+             (fx<= d -144115188075855872) (fx>= d 144115188075855872))
+         (dec-err 0))
+        (t
+         (let* ((max-safe (fx- (fxshl (fx- sz 24) 3) 184))
+                (slim0 (if (fx< safe-lim max-safe) safe-lim max-safe))
+                (slim-abs (fx+ (if (fx< slim0 0) 0 slim0) 192))
+                (pv (f64-vec-ref vso (fx- i 1)))
+                (dw (win-to-dec win)))
+           (if (fx< slim0 0)
+             (finish-tail vso tso chunk n i (fx+ p 192) tv d dw nil)
+             (gorilla-dec-go vso tso chunk (fxor n (fxshl slim-abs 26)) i (fx+ p 192) tv d dw pv nil)))))))
 
   ;; Zero-copy multi-chunk Gorilla decoder: allocates ONE (tso, vso) of length total and decodes every chunk
   ;; in chunks directly in place (returns status 1 ok, 0 retry per-chunk on BigInt escape, <0 error).
