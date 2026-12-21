@@ -2640,12 +2640,12 @@
          (u5 (if (eq (car ex) 'i32t) (vec-ref (xa-air-opt-lv-i32t-plan (nth 1 ex) (nth 0 scv) w5 (nth 4 ex)) 2) 1))
          (b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref nm 5)) fx))
          (l8 (if ovl-p
-               (xa-air-opt-loop-emit2 (cdr b0) "lv_v8" "i64" "lv_o8" "b1" "l.sub.ovf" (list ml (list 'imm-i (fx* w5 (vec-ref iv 5)))) fx)
+               (xa-air-opt-lv-ovl-sub (cdr b0) "lv_v8" ml (fx* w5 (vec-ref iv 5)) fx)
                (xa-air-opt-loop-emit2 (cdr b0) "lv_v8" "i64" "lv_o8" "b1" "l.sub.ovf" (list l4 (list 'imm-i (fx* wide (vec-ref iv 5)))) fx)))
          (lu (if (fx= u5 2) (xa-air-opt-loop-emit2 (nth 2 l8) "lv_vu" "i64" "lv_ou" "b1" "l.sub.ovf" (list (nth 0 l8) (list 'imm-i (fx* w5 (vec-ref iv 5)))) fx)
                (list (nth 0 l8) nil (nth 2 l8))))
-         (ovfs (if (fx= u5 2) (list (nth 1 l8) (nth 1 lu)) (list (nth 1 l8))))
-         (nf (xa-air-opt-lv-u-noflags ovfs (nth 2 lu) fx nil))
+         (ovfs (cond (ovl-p nil) ((fx= u5 2) (list (nth 1 l8) (nth 1 lu))) (t (list (nth 1 l8)))))
+         (nf (if (null ovfs) (cons nil (nth 2 lu)) (xa-air-opt-lv-u-noflags ovfs (nth 2 lu) fx nil)))
          (c8 (xa-air-opt-le2 (cdr nf) "lv_c8" "b1" "l.le" (car b0) (nth 0 lu) fx))
          (cg (if ovl-p (xa-air-opt-lv-ovl-lim-ge0 (nth 0 lu) (cdr c8) (cons (car c8) (car nf)) fx) (cons (cons (car c8) (car nf)) (cdr c8))))
          (ok (xa-air-opt-loop-all (car cg) (cdr cg) fx))
@@ -2666,11 +2666,10 @@
          (need-chk (or (eq (vec-ref plan8 5) 's) (eq (vec-ref plan8 5) 's2)))
          (chkr (if (not need-chk) (list (nth 1 d1) nil (vec-ref nm 5))
                  (let* ((x8 (if ovl-p
-                              (xa-air-opt-loop-emit2 (xa-air-opt-loop-ms (vec-ref nm 5)) "lv_x8" "i64" "lv_o8" "b1" "l.sub.ovf"
-                                (list (nth 4 d1) (xa-air-iop (fx* w512 (vec-ref iv 5)))) fx)
+                              (xa-air-opt-lv-ovl-sub (xa-air-opt-loop-ms (vec-ref nm 5)) "lv_x8" (nth 4 d1) (fx* w512 (vec-ref iv 5)) fx)
                               (xa-air-opt-loop-emit2 (xa-air-opt-loop-ms (vec-ref nm 5)) "lv_x8" "i64" "lv_o8" "b1" "l.sub.ovf"
                                 (list (nth 4 d1) (xa-air-iop (fx* 2 (vec-ref iv 12)))) fx)))
-                        (nf (xa-air-opt-lv-u-noflags (list (nth 1 x8)) (nth 2 x8) fx nil))
+                        (nf (if ovl-p (cons nil (nth 2 x8)) (xa-air-opt-lv-u-noflags (list (nth 1 x8)) (nth 2 x8) fx nil)))
                         (c8 (xa-air-opt-le2 (cdr nf) "lv_c8" "b1" "l.le" (nth 0 d1) (nth 0 x8) fx))
                         (cg (if ovl-p (xa-air-opt-lv-ovl-lim-ge0 (nth 0 x8) (cdr c8) (cons (car c8) (car nf)) fx) (cons (cons (car c8) (car nf)) (cdr c8))))
                         (nv (xa-air-opt-lv-noov-chk-all (xa-air-opt-lv-noov-only (vec-ref plan8 3) nil) cx (nth 0 d1) (cdr cg) (car cg))))
@@ -2961,3 +2960,40 @@
 ;; Exported RPO seed collector for `xa-air-r5ss-nonneg-ctx-ex`.
 (def xa-air-r5ss-seed-rpo (rpo (blks vec) def-m lm vt nn)
   (if (null rpo) nn (let ((iv (xa-air-blk-insts (vec-ref blks (car rpo))))) (xa-air-r5ss-seed-rpo (cdr rpo) blks def-m lm vt (xa-air-r5ss-seed-iv iv 0 (vec-len iv) def-m lm vt nn)))))
+;; Build `block-name -> index` map for `blocks[i..nb)`.
+(def- xa-air-ptw-blkidx (blocks (i i64) (nb i64) m)
+  (if (fx>= i nb) m (xa-air-ptw-blkidx blocks (fx+ i 1) nb (put m (xa-air-blk-name (vec-ref blocks i)) i))))
+;; Collect block indices reachable from `wl` when remaining `"lv-wdisp"` blocks follow only their false + instruction edges.
+(def- xa-air-ptw-rev-reach (wl blocks blkidx seen)
+  (if (null wl) seen
+    (let ((bi (car wl)))
+      (if (or (null bi) (has seen bi))
+        (xa-air-ptw-rev-reach (cdr wl) blocks blkidx seen)
+        (let* ((blk (vec-ref blocks bi)) (term (xa-air-blk-term blk))
+               (ta (if (null term) nil (xa-air-term-args term)))
+               (next (if (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "lv-wdisp")
+                              (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
+                              (fx>= (xa-list-len ta) 3) (xa-air-opt-loop-ref-p (nth 2 ta)))
+                       (let ((fls (get blkidx (nth 1 (nth 2 ta)))) (ins (xa-air-blk-insts blk)))
+                         (xa-air-opt-blk-succs-insts ins 0 (vec-len ins) blkidx
+                           (if (null fls) nil (list fls)) nil (if (null fls) 0 1)))
+                       (xa-air-opt-blk-succs blk blkidx))))
+          (xa-air-ptw-rev-reach (append next (cdr wl)) blocks blkidx (put seen bi t)))))))
+;; Strip stale `"lv-wfh"` from all blocks (`only = nil`) or only blocks in index map `only` (partial PTW elision).
+(def- xa-air-ptw-strip-wfh (blks (i i64) only acc)
+  (if (null blks) (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (car blks)) (at (xa-air-blk-attrs blk))
+           (nblk (if (and (xa-air-v-has-attr-p at "lv-wfh") (or (null only) (has only i)))
+                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (xa-air-blk-insts blk) (xa-air-blk-term blk) (xa-air-ptw-drop-attr at "lv-wfh" nil))
+                   blk)))
+      (xa-air-ptw-strip-wfh (cdr blks) (fx+ i 1) only (cons nblk acc)))))
+;; Finalize PTW `lv-wdisp` elision: strip stale `"lv-wfh"` on all blocks if none remain or on revocation-reachable blocks on partial elision.
+(def xa-air-ptw-finish-wdisp (rev any-wdisp dropped-wd)
+  (cond
+    ((not any-wdisp) (xa-air-ptw-strip-wfh rev 0 nil nil))
+    (dropped-wd
+     (let* ((bv (xa-air-list-to-vec rev)) (bi (xa-air-ptw-blkidx bv 0 (vec-len bv) (map)))
+            (reach (xa-air-ptw-rev-reach (list 0) bv bi (map))))
+       (xa-air-ptw-strip-wfh rev 0 reach nil)))
+    (t (xa-air-list-to-vec rev))))
