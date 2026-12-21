@@ -1276,6 +1276,51 @@
          (u64= (f64->bits (vrev/ad-vtape-adj-at pa-pos m 0 1)) 0)
          (u64= (f64->bits (vrev/ad-vtape-adj-at pa-neg m 0 2)) 0))))
 
+;; Verifies ad-vtape-sweep-vjp canonicalizes -0.0 weights to +0.0 across DENSE, BORROWED, and PAGED paths while
+;; preserving exact non-zero weights and forward primal -0.0 (e.g. pow(-0.0, 5.0)).
+(def- r13-vjp-negzero-canon-check ((lim ad/AdLimits)) -> bool
+  (let* ((w4 (f64-vec-from-list (list -0.0 2.5 -0.0 -3.5)))
+         ;; 1) Full-width DENSE add-const: out-id and parent X must have exact +0.0 bits at lanes 0, 2 and exact 2.5, -3.5 at 1, 3.
+         ((md0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 4))
+         ((md vrev/VtapeMeta) (vrev/ad-vtape-rec-add-const md0 0))
+         ((vd0 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) md 0 (f64-vec-make 4 1.0)))
+         ((vd vrev/VtapeVal) (vrev/ad-vtape-val-add-const vd0 md 1 1.0))
+         ((ad-d vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 64 8 lim) md vd 1 w4))
+         ;; 2) BORROWED slice: X(16) -> S=slice(X, 0, 4), sweep-vjp(S, w4).
+         ((mb0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 128 lim) 16))
+         ((mb vrev/VtapeMeta) (vrev/ad-vtape-rec-slice mb0 0 0 4))
+         ((vb vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) mb 0 (f64-vec-make 16 1.0)))
+         ((ad-b vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 128 8 lim) mb vb 1 w4))
+         ;; 3) PAGED partial slice: X(16) -> Y=add-const(X, 1.0) -> S=slice(Y, 0, 4), sweep-vjp(S, w4).
+         ((mp0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 128 lim) 16))
+         ((mp1 vrev/VtapeMeta) (vrev/ad-vtape-rec-add-const mp0 0))
+         ((mp vrev/VtapeMeta) (vrev/ad-vtape-rec-slice mp1 1 0 4))
+         ((vp0 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 128 lim) mp 0 (f64-vec-make 16 1.0)))
+         ((vp vrev/VtapeVal) (vrev/ad-vtape-val-add-const vp0 mp 1 1.0))
+         ((ad-p vrev/VtapeAdj) (vrev/ad-vtape-sweep-vjp (vrev/ad-vtape-new-adj 128 8 lim) mp vp 2 w4))
+         ;; 4) Forward primal -0.0 preservation check: pow(-0.0, 5.0) must keep sign bit 0x8000000000000000.
+         ((mz0 vrev/VtapeMeta) (vrev/ad-vtape-rec-input (vrev/ad-vtape-new-meta 8 64 lim) 1))
+         ((mz vrev/VtapeMeta) (vrev/ad-vtape-rec-pow-const mz0 0))
+         ((vz0 vrev/VtapeVal) (vrev/ad-vtape-val-input (vrev/ad-vtape-new-val 64 lim) mz 0 (f64-vec-from-list (list -0.0))))
+         ((vz vrev/VtapeVal) (vrev/ad-vtape-val-pow-const vz0 mz 1 5.0)))
+    (and (vrev/ad-vtape-ok? md vd ad-d)
+         (vrev/ad-vtape-ok? mb vb ad-b)
+         (vrev/ad-vtape-ok? mp vp ad-p)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-d md 1 0)) 0)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-d md 0 0)) 0)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-d md 0 2)) 0)
+         (f64= (vrev/ad-vtape-adj-at ad-d md 0 1) 2.5)
+         (f64= (vrev/ad-vtape-adj-at ad-d md 0 3) -3.5)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-b mb 0 0)) 0)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-b mb 0 2)) 0)
+         (f64= (vrev/ad-vtape-adj-at ad-b mb 0 1) 2.5)
+         (f64= (vrev/ad-vtape-adj-at ad-b mb 0 3) -3.5)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-p mp 0 0)) 0)
+         (u64= (f64->bits (vrev/ad-vtape-adj-at ad-p mp 0 2)) 0)
+         (f64= (vrev/ad-vtape-adj-at ad-p mp 0 1) 2.5)
+         (f64= (vrev/ad-vtape-adj-at ad-p mp 0 3) -3.5)
+         (u64= (f64->bits (vrev/ad-vtape-val-at vz mz 1 0)) (u64-shl (u64 1) 63)))))
+
 ;; Runs all autodiff_vec tests and returns AUTODIFF_VEC_OK on full pass.
 (def main () -> str
   (let ((lim (ad/ad-limits)))
@@ -1292,6 +1337,7 @@
              (r10-monotonic-paged-and-linear-k-check lim)
              (r11-seal-check lim)
              (r12-sqrt-zero-adjoint-check lim)
+             (r13-vjp-negzero-canon-check lim)
              (equal (alloc-500) "AUTODIFF_VEC_ALLOC_OK"))
       "AUTODIFF_VEC_OK"
       (error "autodiff_vec_test failed"))))
