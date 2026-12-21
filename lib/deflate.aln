@@ -415,23 +415,17 @@
                  ((n1 !i32-vec) (i32-vec-set next l (fx+ cd 1))))
             (cl-fill-tab! cl (fx+ i 1) lim n1 (fill-i32! tab (rev15 cd l) (fxshl 1 l) lim (fxor (fxshl i 4) l))))))))
 
-  ;; Sets lens[i..i+k) to nonzero v.
-  (def- fill-lens! ((lens !u8-vec) (i i64) (k i64) (v i64)) -> !u8-vec
-    (if (fx<= k 0) lens (fill-lens! (u8-vec-set lens i v) (fx+ i 1) (fx- k 1) v)))
-
   ;; Increments histogram bin c[k] by delta when delta > 0.
   (def- add-cnt! ((c !i32-vec) (k i64) (delta i64)) -> !i32-vec
     (if (fx<= delta 0) c (i32-vec-set c k (fx+ (i32-vec-ref c k) delta))))
 
-  ;; Decodes dynamic block symbol lengths into lens while tallying cl/cd histograms inline.
-  ;; Returns (st, pos, bb, bc, lens, cl, cd): st >= 0 encodes cl-left|(cd-left<<16); st < 0 is negative err code.
+  ;; Decodes dynamic block symbol lengths into lens while tallying cl/cd histograms inline (2x-unrolled for sym < 16).
   (def- inf-lens ((src str) (end i64) (pos i64) (bb i64) (bc i64) (nlen i64) (ndist i64) (ct i32-vec) (cmask i64)
                   (lens !u8-vec) (cl !i32-vec) (cd !i32-vec) (i i64))
     -> (values i64 i64 i64 i64 u8-vec i32-vec i32-vec)
     (let ((ntot (fx+ nlen ndist)))
       (if (fx>= i ntot)
-        (let* ((cl-l (hb-left cl 1 1)) (cl-mx (hb-maxlen cl 15))
-               (cd-l (hb-left cd 1 1)) (cd-mx (hb-maxlen cd 15)))
+        (let* ((cl-l (hb-left cl 1 1)) (cl-mx (hb-maxlen cl 15)) (cd-l (hb-left cd 1 1)) (cd-mx (hb-maxlen cd 15)))
           (cond
             ((fx= (u8-vec-ref lens 256) 0) (values -13 pos bb bc lens cl cd))
             ((or (fx< cl-l 0) (and (fx> cl-l 0) (fx> cl-mx 1))) (values -10 pos bb bc lens cl cd))
@@ -439,28 +433,33 @@
             (t (values (fxor cl-l (fxshl cd-l 16)) pos bb bc lens cl cd))))
         (with-refill src end pos bb bc p1 b1 c1
           (let* ((e (i32-vec-ref ct (fxand b1 cmask))) (l (fxand e 15)))
-            (if (or (fx= e 0) (fx> l c1))
-              (values -4 p1 b1 c1 lens cl cd)
+            (if (or (fx= e 0) (fx> l c1)) (values -4 p1 b1 c1 lens cl cd)
               (let ((sym (fxshr e 4)) (b2 (fxshr b1 l)) (c2 (fx- c1 l)))
                 (if (fx< sym 16)
                   (cond
                     ((fx= sym 0) (inf-lens src end p1 b2 c2 nlen ndist ct cmask lens cl cd (fx+ i 1)))
                     ((fx< i nlen)
-                     (inf-lens src end p1 b2 c2 nlen ndist ct cmask (u8-vec-set lens i sym)
-                               (i32-vec-set cl sym (fx+ (i32-vec-ref cl sym) 1)) cd (fx+ i 1)))
+                     (let* (((ln1 !u8-vec) (u8-vec-set lens i sym)) (i1 (fx+ i 1))
+                            ((cl1 !i32-vec) (i32-vec-set cl sym (fx+ (i32-vec-ref cl sym) 1))))
+                       (if (and (fx< i1 nlen) (fx>= c2 7))
+                         (let* ((e2 (i32-vec-ref ct (fxand b2 cmask))) (l2 (fxand e2 15)) (s2 (fxshr e2 4)))
+                           (if (and (fx> s2 0) (fx< s2 16) (fx<= l2 c2))
+                             (inf-lens src end p1 (fxshr b2 l2) (fx- c2 l2) nlen ndist ct cmask
+                                       (u8-vec-set ln1 i1 s2) (i32-vec-set cl1 s2 (fx+ (i32-vec-ref cl1 s2) 1)) cd (fx+ i 2))
+                             (inf-lens src end p1 b2 c2 nlen ndist ct cmask ln1 cl1 cd i1)))
+                         (inf-lens src end p1 b2 c2 nlen ndist ct cmask ln1 cl1 cd i1))))
                     (t (inf-lens src end p1 b2 c2 nlen ndist ct cmask (u8-vec-set lens i sym)
                                  cl (i32-vec-set cd sym (fx+ (i32-vec-ref cd sym) 1)) (fx+ i 1))))
                   (let* ((xb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) (t 7)))
                          (rep (fx+ (if (fx= sym 18) 11 3) (fxand b2 (fx- (fxshl 1 xb) 1))))
-                         (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (u8-vec-ref lens (fx- i 1)))))
-                         (i1 (fx+ i rep)))
+                         (v (cond ((fx> sym 16) 0) ((fx= i 0) -1) (t (u8-vec-ref lens (fx- i 1))))) (i1 (fx+ i rep)))
                     (cond
                       ((fx> xb c2) (values -4 p1 b2 c2 lens cl cd))
                       ((or (fx< v 0) (fx> i1 ntot)) (values -14 p1 b2 c2 lens cl cd))
                       ((fx= v 0) (inf-lens src end p1 (fxshr b2 xb) (fx- c2 xb) nlen ndist ct cmask lens cl cd i1))
                       (t (let ((n1 (if (fx< i nlen) (imin rep (fx- nlen i)) 0)))
                            (inf-lens src end p1 (fxshr b2 xb) (fx- c2 xb) nlen ndist ct cmask
-                                     (fill-lens! lens i rep v) (add-cnt! cl v n1) (add-cnt! cd v (fx- rep n1)) i1)))))))))))))
+                                     (u8-vec-fill lens i rep v) (add-cnt! cl v n1) (add-cnt! cd v (fx- rep n1)) i1)))))))))))))
 
   ;; Reads 3-bit code-length code lengths in cl-ord, builds exact 2^mx cl table, then decodes symbol lengths.
   (def- inf-cl ((src str) (end i64) (pos i64) (bb i64) (bc i64) (nlen i64) (ndist i64) (ncl i64) (i i64) (cl !u8-vec))
@@ -1131,8 +1130,7 @@
                         (use-fused (and (fx= cinfo 7) (not small-dyn))))
                    (if use-fused
                      (let* (((ft1 !i32-vec) (inf/fused-build-tab! lens nlen ndist cl cd cl-l cd-l ftab))
-                            (fmode (if (inf/has-long-match? lens nlen) 4 (if (inf/has-short-dist? lens nlen ndist) 8 0)))
-                            (fflg (fxor (if (fx> (hb-maxlen cd 15) 0) 1 0) (fxor fmode (if (not (fx= (fxand cinfo-fl 8) 0)) 128 0))))
+                            (fflg (fxor (i32-vec-ref ft1 7133) (if (not (fx= (fxand cinfo-fl 8) 0)) 128 0)))
                             ((o1 !u8-vec) (inf/fused-run-block! src end p2a b2a c2a out olen lim ft1 fflg))
                             (oc1 (fx- (u8-vec-len o1) 40)) (rst-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (rst (fxand rst-raw 127)))
                        (if (not (fx= rst 0))
