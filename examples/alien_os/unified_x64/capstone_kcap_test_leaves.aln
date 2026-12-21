@@ -449,9 +449,40 @@
                   (set! saw 1)))
               (set! s (+ s 1)))
             (put-u32! st (shl ks 8) prev) (fence-seq) (return saw)))
-        (return 0)))))
+        (return 0)))
 
-;; Full Ring-0 Capstone Kernel TEST-ONLY Typed Alien-S leaf module (13 leaves).
+    ;; Unified V2.1 test-only helper consolidating reg_tag, route_mode, cal_pf_ns, ctx_pf_setup, sys_hook,
+    ;; v21_loop_step, v21_setup, v21_fmt, v21_post_fsm, v21_post_exec, and spawn_cut1 (eliminates 9 externs).
+    ;; op: 0=reg_tag(a,b=unused), 1=route_mode(x), 2=cal_pf_ns(c[0..3]), 3=ctx_pf_setup(a=st,x=slot),
+    ;;     4=sys_hook(a=hst,b=f,x=did,y=kind), 5=v21_loop(a=doms,b=st,c=vt), 6=v21_setup(a=doms,b=buf,x,y),
+    ;;     7=v21_fmt(a=out), 8=v21_post_fsm(a=doms,b=st,c=fc), 9=v21_post_exec(a=kcs,b=doms,c=fc),
+    ;;     10=spawn_cut1(a=doms,b=st,x=ks,y=op_prev).
+    (def kcap_test_all_op ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+      (if (< (len c) 24) (return -1))
+      (let ((op i64 (load-u64 c (- (len c) 8))))
+        (if (= op 0) (return (call-leaf kcap_test_leaf_reg_tag_id a)))
+        (if (= op 1) (return (call-leaf kcap_test_leaf_route_mode (load-u64 c 0))))
+        (if (= op 2) (return (call-leaf kcap_test_leaf_cal_pf_ns (load-u64 c 0) (load-u64 c 8) (load-u64 c 16) (load-u64 c 24))))
+        (if (= op 3) (return (call-leaf kcap_test_leaf_ctx_pf_setup a (load-u64 c 0))))
+        (if (= op 4) (return (call-leaf kcap_test_leaf_sys_hook a b (load-u64 c 0) (load-u64 c 8))))
+        (if (= op 5) (return (call-leaf kcap_test_leaf_v21_loop_step a b c)))
+        (if (= op 6) (return (call-leaf kcap_test_leaf_v21_setup a b (load-u64 c 0) (load-u64 c 8))))
+        (if (= op 7) (return (call-leaf kcap_test_leaf_v21_fmt a)))
+        (if (= op 8) (return (call-leaf kcap_test_leaf_v21_post_fsm a b c)))
+        (if (= op 9) (return (call-leaf kcap_test_leaf_v21_post_exec a b c)))
+        (if (= op 10) (return (call-leaf kcap_test_leaf_spawn_cut1 a b (load-u64 c 0) (load-u64 c 8))))
+        ;; op=11: evaluates v21_run_post_tests act 6/12/13/14 and v21_loop_hook conditions from c[0..5].
+        (if (= op 11)
+          (let ((k i64 (load-u64 c 0)) (x0 i64 (load-u64 c 8)) (x1 i64 (load-u64 c 16))
+                (x2 i64 (load-u64 c 24)) (x3 i64 (load-u64 c 32)) (x4 i64 (load-u64 c 40)))
+            (if (= k 6) (return (if (and (>= x0 0) (>= x1 0) (= x2 1) (= x3 0) (= x4 1)) 1 0)))
+            (if (= k 12) (return (if (and (= x0 -14) (= x1 1) (= x2 -14) (= x3 1)) 1 0)))
+            (if (= k 13) (return (if (and (!= x0 0) (!= x1 0) (!= x2 0)) 1 0)))
+            (if (= k 14) (return (if (and (= x0 0) (or (= x1 0) (= x2 0))) 1 0)))
+            (return 0)))
+        (return -1)))))
+
+;; Full Ring-0 Capstone Kernel TEST-ONLY Typed Alien-S leaf module (14 leaves).
 (def xa-kcap-test-mod-src ()
   (append (xa-kcap-test-src-p1) (xa-kcap-test-src-p2) (xa-kcap-test-src-p3) (xa-kcap-test-src-p4)))
 

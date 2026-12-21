@@ -1,0 +1,341 @@
+;;; AlienOS Unified Host VMM Auxiliary freestanding Typed Alien-S leaves (kvm_unified_vmm2_leaves.aln).
+;;; Emitted into .text.alien_vmm2 and linked into kvm_unified alongside kvm_unified_vmm_leaves.aln.
+;;; Consolidates VmmCtrl initialization, device context packing/unpacking, KVM exit prep/post,
+;;; fault/why string formatting, VirtIO-Net RX framing, atomic file write FSM, and summary packing.
+;;; Pure Typed Alien-S (no heap, no FP/SIMD/x87, <= 6 ABI words, empty constant pool) passing
+;;; build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64 and verified 0 SIMD/x87.
+
+;; Emits Typed Alien-S statements writing ASCII string s + NUL byte into dst at base + off.
+(def xa-vmm2-put-str-loop (dst base s i n acc)
+  (if (fx>= i n)
+    (reverse (cons (list 'put! dst (list '+ base n) 0) acc))
+    (xa-vmm2-put-str-loop dst base s (fx+ i 1) n
+      (cons (list 'put! dst (list '+ base i) (byte s i)) acc))))
+
+;; Builds a Typed Alien-S `(if (= var val) (progn ... (return len)))` arm writing NUL-terminated string s.
+(def xa-vmm2-str-arm (var val dst base s)
+  (list 'if (list '= var val)
+    (cons 'progn (append (xa-vmm2-put-str-loop dst base s 0 (len s) nil)
+                         (list (list 'return (list '+ base (len s))))))))
+
+;; Builds a list of `(if (= var idx) ...)` arms from a list of strings starting at idx.
+(def xa-vmm2-str-arms (var dst base strs idx acc)
+  (if (null strs) (reverse acc)
+    (xa-vmm2-str-arms var dst base (cdr strs) (fx+ idx 1)
+      (cons (xa-vmm2-str-arm var idx dst base (car strs)) acc))))
+
+;; VmmCtrl setup, device-context prep/post, and KVM exit prep/post leaves.
+(def xa-vmm2-core-src ()
+  '(;; Initializes VmmCtrl (3320 B) from VmAttach att[0..160) and opt already at ctrl[0..448).
+    (def vmm2_attach_init ((ctrl (slice u8 mut)) (att (slice u8)) (has_ppm i64)) -> i64
+      (if (or (< (len ctrl) 3320) (< (len att) 160)) (return -1))
+      (put-u64! ctrl 2384 -1)
+      (put-u64! ctrl 2392 (if (!= has_ppm 0) 1 0))
+      (put-u64! ctrl 2408 (load-u64 att 96))
+      (put-u64! ctrl 2416 (load-u64 att 24))
+      (put-u32! ctrl 2196 (load-u32 att 136))
+      (put-u32! ctrl 2200 0)
+      (put-u32! ctrl 2204 (if (< (load-u32 att 132) 2147483648) 1 0))
+      (put-u32! ctrl 2208 (if (!= (load-u32 att 140) 0) 1 0))
+      (let ((i i64 0))
+        (while (< i 256)
+          (put! ctrl (+ 1288 i) (at ctrl (+ 96 i)))
+          (set! i (+ i 1))))
+      (put-u32! ctrl 1544 0)
+      (let ((cap i64 (if (!= (load-u32 ctrl 28) 0) 1 0))
+            (cnt i64 (load-u32 ctrl 68)))
+        (put-u64! ctrl 1552 (bit-or (shl cap 16) cnt)))
+      (return 0))
+
+    ;; Packs or unpacks device context ctx (blk=0, net=1, gpu=2, inp=3) for vmm_*_step.
+    ;; When io[10] != -1: prep mode (io[10] = avail_idx). When io[10] == -1: post mode (gpu/inp outputs).
+    (def vmm2_dev_io ((ctrl (slice u8 mut)) (ctx (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (or (< (len ctrl) 3600) (< (len io) 88)) (return -1))
+      (let ((kind i64 (load-u64 io 0)) (avail i64 (load-u64 io 80)))
+        (if (= avail -1)
+          (if (= kind 2)
+            (progn
+              (if (< (len ctx) 320) (return -1))
+              (if (= (load-u64 io 8) 0)
+                (put-u64! ctrl 2328 (+ (load-u64 ctrl 2328) (load-u64 ctx 280))))
+              (put-u64! io 56 (load-u64 ctx 264))
+              (put-u64! io 64 (load-u64 ctx 272))
+              (put-u64! io 72 (load-u64 ctx 288))
+              (return 0))
+            (progn
+              (if (< (len ctx) 512) (return -1))
+              (put-u64! io 48 (load-u64 ctx 496))
+              (put-u64! io 56 (load-u64 ctx 504))
+              (put-u64! io 64 (load-u64 ctx 488))
+              (return 0))))
+        (if (= kind 0)
+          (progn
+            (if (< (len ctx) 160) (return -1))
+            (put-u32! ctx 112 (load-u64 io 16)) (put-u32! ctx 116 avail)
+            (put-u64! ctx 120 (load-u64 ctrl 2408)) (put-u64! ctx 128 (load-u64 io 24))
+            (return 0)))
+        (if (= kind 1)
+          (progn
+            (if (< (len ctx) 128) (return -1))
+            (put-u32! ctx 56 (load-u64 io 8)) (put-u32! ctx 60 avail)
+            (put-u64! ctx 72 (load-u64 io 24)) (put-u64! ctx 80 (load-u64 io 32))
+            (put-u64! ctx 88 (load-u64 io 40))
+            (return 0)))
+        (if (= kind 2)
+          (progn
+            (if (< (len ctx) 320) (return -1))
+            (put-u32! ctx 232 (load-u64 io 8)) (put-u32! ctx 236 avail)
+            (put-u64! ctx 240 (load-u64 io 16)) (put-u64! ctx 248 (load-u64 io 24))
+            (put-u64! ctx 256 (load-u64 ctrl 2400)) (put-u64! ctx 288 (load-u64 io 32))
+            (return 0)))
+        (if (< (len ctx) 512) (return -1))
+        (put-u32! ctx 456 (load-u64 io 8)) (put-u32! ctx 460 avail)
+        (put-u64! ctx 464 (load-u64 io 16)) (put-u64! ctx 472 (load-u64 io 24))
+        (put-u64! ctx 480 (load-u64 io 32)) (put-u64! ctx 488 (load-u64 io 40))
+        (return 0)))
+
+    ;; Prepares eio[0..56) for vmm_exit_plan (when len(b)>=3600: b=ctrl, c=eio) OR applies vmm_exit_plan
+    ;; result back to kvm_run and io (when len(b)==56: b=eio, c=io).
+    (def vmm2_exit_io ((run (slice u8 mut)) (b (slice u8)) (c (slice u8 mut))) -> i64
+      (if (< (len run) 2352) (return -1))
+      (if (>= (len b) 3600)
+        (progn
+          (if (< (len c) 56) (return -1))
+          (let* ((rsz i64 (load-u64 b 2416)) (val16 i64 0)
+                 (er i64 (load-u32 run 8)) (dir i64 (at run 32)) (sz i64 (at run 33))
+                 (doff i64 (load-u64 run 40)))
+            (if (and (= er 2) (= dir 1) (= sz 2) (u>= doff 2352) (u<= (+ doff 2) rsz) (u<= (+ doff 2) (len run)))
+              (set! val16 (load-u16 run doff)))
+            (let ((fl i64 (bit-or (if (!= (load-u32 b 64) 0) 1 0)
+                          (bit-or (if (!= (load-u32 b 2208) 0) 2 0)
+                          (bit-or (if (!= (load-u32 b 448) 0) 4 0)
+                          (bit-or (if (!= (load-u32 b 608) 0) 8 0)
+                          (bit-or (if (!= (load-u32 b 768) 0) 16 0)
+                                  (if (!= (load-u32 b 928) 0) 32 0))))))))
+              (put-u64! c 0 rsz) (put-u64! c 8 fl) (put-u64! c 16 val16)
+              (put-u64! c 24 0) (put-u64! c 32 0) (put-u64! c 40 0) (put-u64! c 48 0)
+              (return val16))))
+        (progn
+          (if (or (< (len b) 56) (< (len c) 80)) (return -1))
+          (let ((act i64 (load-u64 c 48)) (doff i64 (load-u64 run 40)))
+            (if (and (= act 5) (u<= (+ doff 4) (len run)))
+              (put-u32! run doff (load-u32 b 48)))
+            (if (= act 6)
+              (let ((n i64 (* (at run 33) (load-u32 run 36))) (i i64 0))
+                (if (u<= (+ doff n) (len run))
+                  (while (< i n) (put! run (+ doff i) 255) (set! i (+ i 1))))))
+            (put-u64! c 56 (load-u64 b 32))
+            (put-u64! c 64 (load-u64 b 40))
+            (put-u64! c 72 (load-u64 b 16))
+            (return 0)))))))
+
+;; Fault and exit-reason string formatters generated from canonical ASCII messages.
+(def xa-vmm2-fmt-src ()
+  (list
+    (append
+      '(def vmm2_fmt_why ((dst (slice u8 mut)) (base i64) (wid i64)) -> i64
+         (if (< (len dst) (+ base 64)) (return base)))
+      (xa-vmm2-str-arms 'wid 'dst 'base
+        (list "" "guest poweroff" "guest halted on NMI" "guest reported failure"
+              "invalid KVM_EXIT_IO" "script ended while the guest waited for input"
+              "unhandled or invalid MMIO access" "guest triple fault" "unexpected KVM exit"
+              "timeout" "KVM_RUN failed")
+        0 nil)
+      '((put! dst base 0) (return base)))
+
+    (append
+      '(def vmm2_fmt_fault_body ((dst (slice u8 mut)) (base i64) (fid i64)) -> i64
+         (if (< (len dst) (+ base 64)) (return base)))
+      (xa-vmm2-str-arms 'fid 'dst 'base
+        (list "avail index ran past the ring" "malformed block request"
+              "block completion out of DMA aperture" "capstone virtio-net 6-GPA layout mismatch"
+              "bad receive buffer" "runt transmit frame" "bad transmit descriptor"
+              "virtio-gpu descriptor out of DMA aperture" "bad virtio-gpu descriptor chain"
+              "bad virtio-input descriptor" "bad virtio-input avail ring"
+              "invalid register access" "reset worker drain timeout" "KVM_IRQ_LINE failed")
+        0 nil)
+      '((put! dst base 0) (return base)))
+
+    (append
+      '(def vmm2_fmt_dev_pfx ((dst (slice u8 mut)) (base i64) (dev i64)) -> i64
+         (if (< (len dst) (+ base 32)) (return base)))
+      (xa-vmm2-str-arms 'dev 'dst 'base
+        (list "virtio-blk: " "virtio-net: " "virtio-gpu: " "virtio-input: ")
+        0 nil)
+      '((put! dst base 0) (return base)))))
+
+;; VmmCtrl operations, COM1 RX framing, and Net RX framing (part 1).
+(def xa-vmm2-ops-p1-src ()
+  '(;; Unified VmmCtrl state helper: op 0=active_workers, 1=blk_kick/handoff, 2=stats_add, 4=has_gpu_ppm,
+    ;; 10=set_isr_inc_irq, 11=vq_gpa(a1=dev,a2=qi,a3=0:avail/1:used), 12=vd_capstone, 13=fmt_fault, 14=fmt_why.
+    (def vmm2_ctrl_op ((ctrl (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (or (< (len ctrl) 3320) (< (len io) 80)) (return -1))
+      (let ((op i64 (load-u64 io 0)) (a1 i64 (load-u64 io 8))
+            (a2 i64 (load-u64 io 16)) (a3 i64 (load-u64 io 24)))
+        (if (= op 0)
+          (if (or (< a1 0) (>= a1 4)) (return -1)
+            (let* ((o i64 (+ 2248 (* a1 8))) (v i64 (+ (load-u64 ctrl o) a2)))
+              (put-u64! ctrl o v) (put-u64! io 48 v) (return v))))
+        (if (= op 1)
+          (progn
+            (if (>= a1 0) (put-u64! ctrl 2376 a1))
+            (if (!= a2 -2) (put-u64! ctrl 2384 a2))
+            (put-u64! io 48 (load-u64 ctrl 2376))
+            (put-u64! io 56 (load-u64 ctrl 2384))
+            (return 0)))
+        (if (= op 2)
+          (if (or (< a1 0) (>= a1 4)) (return -1)
+            (let ((ro i64 (+ 2312 (* a1 8))) (bo i64 (+ 2344 (* a1 8))))
+              (put-u64! ctrl ro (+ (load-u64 ctrl ro) a2))
+              (put-u64! ctrl bo (+ (load-u64 ctrl bo) a3))
+              (return 0))))
+        (if (= op 4) (progn (put-u64! io 48 (load-u64 ctrl 2392)) (return (load-u64 ctrl 2392))))
+        (if (= op 10)
+          (if (or (< a1 0) (>= a1 4)) (return -1)
+            (let ((ro i64 (+ 448 (* a1 160))))
+              (put-u32! ctrl (+ ro 24) (bit-or (load-u32 ctrl (+ ro 24)) a2))
+              (if (!= a3 0) (put-u64! ctrl (+ 2280 (* a1 8)) (+ (load-u64 ctrl (+ 2280 (* a1 8))) 1)))
+              (return 0))))
+        (if (= op 11)
+          (if (or (< a1 0) (>= a1 4) (< a2 0) (>= a2 2)) (return 0)
+            (let ((qo i64 (+ (+ 448 (* a1 160)) (+ 80 (* a2 40)))))
+              (return (load-u64 ctrl (+ qo (if (= a3 0) 8 16)))))))
+        (if (= op 12)
+          (if (or (< a1 0) (>= a1 4)) (return 0)
+            (return (if (!= (bit-and (load-u32 ctrl (+ (+ 448 (* a1 160)) 28)) 4) 0) 1 0))))
+        (if (= op 13)
+          (if (or (< a1 0) (>= a1 4)) (return 0)
+            (let* ((base i64 (+ 2680 (* a1 160)))
+                   (p i64 (call-leaf vmm2_fmt_dev_pfx ctrl base a1)))
+              (return (call-leaf vmm2_fmt_fault_body ctrl p a2)))))
+        (if (= op 14)
+          (if (< a1 0)
+            (let ((d i64 (- -1 a1)) (i i64 0))
+              (if (and (>= d 0) (< d 4))
+                (let ((src i64 (+ 2680 (* d 160))))
+                  (while (< i 160) (put! ctrl (+ 2424 i) (at ctrl (+ src i))) (set! i (+ i 1)))))
+              (put! ctrl 2584 0)
+              (return 0))
+            (return (call-leaf vmm2_fmt_why ctrl 2424 a1))))
+        (if (= op 15)
+          (let ((pend i64 (load-u32 ctrl 2232)) (viol i64 (load-u32 ctrl 2236)))
+            (if (!= pend 0) (set! viol (bit-and (+ viol 1) 4294967295)))
+            (if (and (u<= a2 4096) (!= a2 -1))
+              (progn (put-u64! ctrl 2216 a1) (put-u64! ctrl 2224 a2) (put-u32! ctrl 2232 1))
+              (set! viol (bit-and (+ viol 1) 4294967295)))
+            (put-u32! ctrl 2236 viol)
+            (return 0)))
+        (if (= op 16) (progn (put-u32! ctrl 2232 0) (return 0)))
+        (return 0)))
+
+    ;; Manages COM1 RX script/interactive-stdin cursor and TX newline framing in ctrl[1600..3600):
+    ;; op -1=append '\n' to com1_buf text at 1624+slen; 0=peek (rxb<<8|rdy); 1=consume; >=2=load (op-2) stdin bytes and peek.
+    (def vmm2_com1_rx ((ctrl (slice u8 mut)) (script (slice u8)) (op i64)) -> i64
+      (if (< (len ctrl) 3600) (return 0))
+      (if (= op -1)
+        (let ((n i64 (len script)))
+          (if (u< n 511) (progn (put! ctrl (+ 1624 n) 10) (return (+ n 1))))
+          (return n)))
+      (if (>= op 2)
+        (progn
+          (put-u64! ctrl 3328 (- op 2))
+          (put-u64! ctrl 3336 0)
+          (if (> op 2) (return (bit-or (shl (at ctrl 3344) 8) 1)))
+          (return 0)))
+      (let ((spos i64 (load-u64 ctrl 3320)) (slen i64 (len script))
+            (ilen i64 (load-u64 ctrl 3328)) (ipos i64 (load-u64 ctrl 3336)))
+        (if (= op 1)
+          (progn
+            (if (u< spos slen) (put-u64! ctrl 3320 (+ spos 1))
+              (if (u< ipos ilen) (put-u64! ctrl 3336 (+ ipos 1))))
+            (return 0)))
+        (if (u< spos slen) (return (bit-or (shl (at script spos) 8) 1)))
+        (if (and (u< ipos ilen) (u< ipos 256))
+          (return (bit-or (shl (at ctrl (+ 3344 ipos)) 8) 1)))
+        (return 0)))
+
+    ;; Validates and copies received host VirtIO-Net frame[0..rlen) into net_c[128..), marking rx_ready=1.
+    (def vmm2_net_rx_commit ((net_c (slice u8 mut)) (frame (slice u8)) (rlen i64)) -> i64
+      (if (or (<= rlen 0) (> rlen 1514) (> rlen (len frame)) (< (len net_c) 1642)) (return 0))
+      (let ((i i64 0))
+        (while (< i rlen) (put! net_c (+ 128 i) (at frame i)) (set! i (+ i 1))))
+      (put-u32! net_c 68 rlen) (put-u32! net_c 64 1)
+      (return rlen))))
+
+;; Atomic file write FSM and VmSummary filler (part 2).
+(def xa-vmm2-ops-p2-src ()
+  '(;; Atomic file write coroutine FSM: st[0..48) (pc@0 len@8 dfd@16 fd@24 off@32 ok@40), io[0..40) (a0..a2, ret, err).
+    ;; Actions: 0=done(io@0), 1=unlink(tmp), 2=open(tmp), 3=write(fd,off,rem), 4=fsync(fd), 5=close(fd), 6=rename.
+    (def vmm2_aw_step ((st (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (or (< (len st) 48) (< (len io) 40)) (progn (put-u64! io 0 -1) (return 0)))
+      (let ((pc i64 (load-u64 st 0)) (rv i64 (load-u64 io 24)) (en i64 (load-u64 io 32)))
+        (if (= pc 0)
+          (progn
+            (put-u64! st 8 (load-u64 io 0)) (put-u64! st 16 (load-u64 io 8))
+            (put-u64! st 32 0) (put-u64! st 40 1) (put-u64! st 0 1) (return 1)))
+        (if (= pc 1) (progn (put-u64! st 0 2) (return 2)))
+        (if (= pc 2)
+          (if (< rv 0) (progn (put-u64! io 0 -1) (return 0))
+            (progn (put-u64! st 24 rv)
+              (if (= (load-u64 st 8) 0)
+                (if (>= (load-u64 st 16) 0)
+                  (progn (put-u64! st 0 4) (put-u64! io 0 rv) (return 4))
+                  (progn (put-u64! st 0 5) (put-u64! io 0 rv) (return 5)))
+                (progn (put-u64! st 0 3) (put-u64! io 0 rv) (put-u64! io 8 0)
+                  (put-u64! io 16 (load-u64 st 8)) (return 3))))))
+        (if (= pc 3)
+          (if (<= rv 0)
+            (if (and (< rv 0) (= en 4))
+              (progn (put-u64! io 0 (load-u64 st 24)) (put-u64! io 8 (load-u64 st 32))
+                (put-u64! io 16 (- (load-u64 st 8) (load-u64 st 32))) (return 3))
+              (progn (put-u64! st 40 0) (put-u64! st 0 5) (put-u64! io 0 (load-u64 st 24)) (return 5)))
+            (let ((nx i64 (+ (load-u64 st 32) rv)) (tot i64 (load-u64 st 8)))
+              (put-u64! st 32 nx)
+              (if (< nx tot)
+                (progn (put-u64! io 0 (load-u64 st 24)) (put-u64! io 8 nx)
+                  (put-u64! io 16 (- tot nx)) (return 3)))
+              (if (>= (load-u64 st 16) 0)
+                (progn (put-u64! st 0 4) (put-u64! io 0 (load-u64 st 24)) (return 4))
+                (progn (put-u64! st 0 5) (put-u64! io 0 (load-u64 st 24)) (return 5))))))
+        (if (= pc 4)
+          (progn
+            (if (!= rv 0) (put-u64! st 40 0))
+            (put-u64! st 0 5) (put-u64! io 0 (load-u64 st 24)) (return 5)))
+        (if (= pc 5)
+          (progn
+            (if (!= rv 0) (put-u64! st 40 0))
+            (if (= (load-u64 st 40) 0) (progn (put-u64! st 0 9) (return 1)))
+            (put-u64! st 0 6) (return 6)))
+        (if (= pc 6)
+          (if (!= rv 0) (progn (put-u64! st 0 9) (return 1))
+            (if (>= (load-u64 st 16) 0)
+              (progn (put-u64! st 0 7) (put-u64! io 0 (load-u64 st 16)) (return 4))
+              (progn (put-u64! io 0 0) (return 0)))))
+        (if (= pc 7) (progn (put-u64! io 0 (if (= rv 0) 0 -2)) (return 0)))
+        (put-u64! io 0 -1) (return 0)))
+
+    ;; Populates base VmSummary[0..328) from VmmCtrl, exit code, and net_gpa_ok before vmm_fill_summary.
+    (def vmm2_fill_stats ((ctrl (slice u8)) (out (slice u8 mut)) (code i64) (gpa_ok i64)) -> i64
+      (if (or (< (len ctrl) 3320) (< (len out) 328)) (return -1))
+      (let ((z i64 0)) (while (< z 72) (put-u64! out z 0) (set! z (+ z 8))))
+      (put-u64! out 0 code)
+      (put-u64! out 8 (load-u64 ctrl 2312))
+      (put-u64! out 16 (load-u64 ctrl 2280))
+      (put-u64! out 40 (load-u64 ctrl 2288))
+      (put-u64! out 48 gpa_ok)
+      (let ((i i64 0))
+        (while (< i 256) (put! out (+ 72 i) (at ctrl (+ 2424 i))) (set! i (+ i 1))))
+      (put! out 327 0)
+      (return 0))))
+
+;; Full Host VMM Auxiliary Typed Alien-S leaf module (12 leaves).
+(def xa-vmm2-mod-src ()
+  (append (xa-vmm2-core-src) (xa-vmm2-fmt-src) (xa-vmm2-ops-p1-src) (xa-vmm2-ops-p2-src)))
+
+;; Emits the Host VMM Auxiliary leaf blob (.text.alien_vmm2) and x86-64 MIR dump.
+(def xa-vmm2-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-vmm2-mod-src)) "kvm_vmm2_leaves" ".text.alien_vmm2" raw wrapper dump))
+
+;; Emits the Host VMM Auxiliary AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-vmm2-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-vmm2-mod-src)) out))

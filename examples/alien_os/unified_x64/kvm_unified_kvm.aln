@@ -3,7 +3,7 @@
 ;;; ioctl numbers and struct layouts are compile-time _Static_assert verified in kvm_unified.c.
 
 (module kvm_unified_kvm
-  (export KvmStartRes make-KvmStartRes KvmStartRes-rc KvmStartRes-stop-fd KvmStartRes-host-net-fd
+  (export KvmStartRes make-KvmStartRes KvmStartRes-rc KvmStartRes-stop-fd KvmStartRes-host-net-fd KvmStartRes-ctrl
           kvm-create-and-start)
 
   (import kvm_unified_host :as host)
@@ -16,6 +16,8 @@
   (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (adv i32)) -> i32)
   (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-signal "signal" ((sig i32) (h u64)) -> u64)
+  (extern-c c-sigmask "pthread_sigmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
   (extern-c c-vmm-elf-copy "vmm_elf_copy"
     ((ram c-ptr) (rl i64) (img c-ptr) (il i64) (plan c-ptr) (pl i64)) -> i64)
   (extern-c c-vmm-cpuid-patch "vmm_cpuid_patch"
@@ -23,11 +25,19 @@
   (extern-c c-vmm-pvh-info "vmm_build_pvh_start_info"
     ((ram c-ptr) (rl i64) (opt c-ptr) (ol i64) (kp c-ptr) (kl i64)) -> i64)
   (extern-c c-vmm-bsp-sregs "vmm_bsp_sregs_init" ((sr c-ptr) (sl i64)) -> i64)
-  (extern-c c-vm-attach-spawn "ku_vm_attach_and_spawn"
-    ((att c-ptr) (fl-path c-str) (fl-tmp c-str) (ppm c-str) (ppm-tmp c-str)) -> i32)
+  (extern-c c-vmm-com1-step "vmm_com1_step"
+    ((cb c-ptr) (cl i64) (d c-ptr) (dl i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-vmm-vtpm-init "vmm_vtpm_init" ((st c-ptr) (sl i64) (inj i64)) -> i64)
+  (extern-c c-vmm-vd-life "vmm_vd_lifecycle"
+    ((vr c-ptr) (vl i64) (op i64) (cap i64) (arg i64)) -> i64)
+  (extern-c c-vmm-inp-step "vmm_inp_step"
+    ((vr c-ptr) (vl i64) (ram c-ptr) (rl i64) (ic c-ptr) (il i64)) -> i64)
+  (extern-c c-vmm2-attach-init "vmm2_attach_init"
+    ((ctrl c-ptr) (cl i64) (att c-ptr) (al i64) (has-ppm i64)) -> i64)
+  (extern-c c-vm-attach-spawn "ku_vm_attach_and_spawn" ((att c-ptr) (ctrl c-ptr)) -> i32)
 
-  ;; Result of KVM VM setup and pthread launch (rc: 0=ok, 77=EXIT_NO_KVM, 1=error).
-  (struct KvmStartRes (rc i64) (stop-fd i64) (host-net-fd i64))
+  ;; Result of KVM VM setup and pthread launch (rc: 0=ok, 77=EXIT_NO_KVM, 1=error; ctrl is VmmCtrl heap ptr).
+  (struct KvmStartRes (rc i64) (stop-fd i64) (host-net-fd i64) (ctrl int))
 
   ;; Narrow a bounded exact int to fixnum i64.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
@@ -101,7 +111,22 @@
                 (c-free c)
                 (if (fx= e 7) (fetch-cpuid kvm-fd (fx* nent 2) (fx+ attempt 1) mask-bits) 0))))))))
 
-  ;; Create vCPUs 0..ncpu-1, mmap their kvm_run pages, and install per-vCPU CPUID2 into att[48..96).
+  ;; Install per-vCPU KVM_SET_SIGNAL_MASK with SIGUSR1(10) unmasked (bit 9 cleared); returns 0 on ok.
+  (def- set-vcpu-sigmask ((vfd i64)) -> i64 !ffi
+    (let ((buf (ffi-alloc-buf 144)))
+      (if (= buf 0)
+        -1
+        (progn
+          (ffi-zeroize! buf 144)
+          (c-sigmask 2 0 (+ buf 16))
+          (let ((mask (fxand (as-fx (ffi-read-i64 buf 16)) (fxxor 512 -1))))
+            (ffi-write-i32 buf 0 8)
+            (ffi-write-u64 buf 4 mask)
+            (let ((r (as-fx (c-ioctl vfd 1074048651 buf))))
+              (ffi-free-buf buf 144)
+              r))))))
+
+  ;; Create vCPUs 0..ncpu-1, mmap their kvm_run pages, install CPUID2 & KVM_SET_SIGNAL_MASK into att[48..96).
   (def- create-vcpus ((vm-fd i64) (run-sz i64) (cpuid int) (att int) (i i64) (ncpu i64)) -> bool !ffi
     (if (fx>= i ncpu)
       t
@@ -116,6 +141,7 @@
                 (if (not (= (c-ioctl vfd 1074310800 cpuid) 0))
                   nil
                   (progn
+                    (if (not (fx= (set-vcpu-sigmask vfd) 0)) (ffi-write-i32 att 156 1) nil)
                     (ffi-write-i32 att (fx+ 48 (fx* i 4)) vfd)
                     (ffi-write-u64 att (fx+ 64 (fx* i 8)) rmap)
                     (create-vcpus vm-fd run-sz cpuid att (fx+ i 1) ncpu))))))))))
@@ -152,7 +178,58 @@
                   (ffi-free-buf regs 144)
                   (if ok khz (progn (print-err "kvm_unified: BSP registers failed") -1))))))))))
 
-  ;; Helper completing VM memory registration, vCPU/BSP setup, socketpair, and C pthread launch.
+  ;; Initialize VirtIO devices 0..3 inside VmmCtrl before spawning worker/vCPU threads.
+  (def- init-vdevs-ctrl ((ctrl int) (k i64) (disk-fd i64) (cap i64) (sectors i64)) -> i64 !ffi
+    (if (fx>= k 4)
+      0
+      (progn
+        (if (or (not (fx= k 0)) (fx>= disk-fd 0))
+          (c-vmm-vd-life (+ ctrl (fx+ 448 (fx* k 160))) 160 k cap (if (fx= k 0) sectors 0))
+          0)
+        (init-vdevs-ctrl ctrl (fx+ k 1) disk-fd cap sectors))))
+
+  ;; Write NUL-terminated path string s into VmmMem slot at base+off (max 1023 B + NUL).
+  (def- write-path-slot ((base int) (off i64) (s str)) -> i64 !ffi
+    (let* ((n (len s))
+           (take (if (fx> n 1023) 1023 n)))
+      (if (fx> take 0) (ffi-write-bytes (+ base off) take (sub s 0 take)) nil)
+      (ffi-write-u8 base (fx+ off take) 0)
+      0))
+
+  ;; Allocate and initialize VmmMem (2,378,112 B: ctrl@0, vtpm_bufs@3648, net_c@11584, gpu_c@15808,
+  ;; afs_cut_pre@272128, blk_c[2]@276224, paths[4 x 1024]@2374016).
+  (def- init-vmm-ctrl ((att int) (opt-buf int) (ram int) (fl-path str) (fl-tmp str) (ppm str) (ppm-tmp str)) -> int !ffi
+    (c-signal 13 1)
+    (let ((ctrl (c-calloc 1 2378112)))
+      (if (= ctrl 0)
+        0
+        (let ((cio (ffi-alloc-buf 48)))
+          (if (= cio 0)
+            (progn (c-free ctrl) 0)
+            (let* ((opt-bytes (ffi-read-str opt-buf 448))
+                   (cap (if (fx= (ffi-read-i32 opt-buf 28) 0) 0 1))
+                   (disk-fd (ffi-read-i32 att 20))
+                   (sectors (as-fx (ffi-read-i64 att 96)))
+                   (com1-inter (if (fx= (ffi-read-i32 att 128) 0) 0 1))
+                   (vtpm-pres (ffi-read-i32 att 140))
+                   (vtpm-to (ffi-read-i32 att 148)))
+              (ffi-write-bytes ctrl 448 opt-bytes)
+              (ffi-zeroize! cio 48)
+              (ffi-write-i64 cio 0 -1)
+              (ffi-write-u64 cio 8 com1-inter)
+              (c-vmm-com1-step (+ ctrl 1600) 536 (+ ctrl 1600) 1 cio 48)
+              (ffi-free-buf cio 48)
+              (c-vmm2-attach-init ctrl 3600 att 160 (if (fx> (len ppm) 0) 1 0))
+              (if (not (fx= vtpm-pres 0)) (c-vmm-vtpm-init (+ ctrl 2136) 48 vtpm-to) 0)
+              (init-vdevs-ctrl ctrl 0 disk-fd cap sectors)
+              (c-vmm-inp-step (+ ctrl 928) 160 ram 67108864 (+ ctrl 1088) 512)
+              (write-path-slot ctrl 2374016 fl-path)
+              (write-path-slot ctrl 2375040 fl-tmp)
+              (write-path-slot ctrl 2376064 ppm)
+              (write-path-slot ctrl 2377088 ppm-tmp)
+              ctrl))))))
+
+  ;; Helper completing VM memory registration, vCPU/BSP setup, socketpair, VmmCtrl init, and C pthread launch.
   (def- start-vm-body ((kvm-fd i64) (vm-fd i64) (run-sz i64) (ncpu i64) (mask-bits i64)
                        (kimg-ptr int) (kimg-sz i64) (kplan-buf int) (kplan-len i64) (entry int)
                        (opt-buf int) (bi-flags i64) (floor-svn i64)
@@ -160,11 +237,11 @@
     -> KvmStartRes (!io !ffi)
     (let ((ram (alloc-guest-ram)))
       (if (= ram 0)
-        (progn (host/free-buf kimg-ptr) (print-err "kvm_unified: mmap guest RAM failed") (make-KvmStartRes 1 -1 -1))
+        (progn (host/free-buf kimg-ptr) (print-err "kvm_unified: mmap guest RAM failed") (make-KvmStartRes 1 -1 -1 0))
         (let ((ec (c-vmm-elf-copy ram 67108864 kimg-ptr kimg-sz kplan-buf kplan-len)))
           (host/free-buf kimg-ptr)
           (if (< ec 0)
-            (progn (print-err "kvm_unified: failed to copy PVH ELF kernel into guest RAM") (make-KvmStartRes 1 -1 -1))
+            (progn (print-err "kvm_unified: failed to copy PVH ELF kernel into guest RAM") (make-KvmStartRes 1 -1 -1 0))
             (let ((cpuid (fetch-cpuid kvm-fd 128 0 mask-bits))
                   (mreg (ffi-alloc-buf 32))
                   (sv (ffi-alloc-buf 8)))
@@ -174,7 +251,7 @@
                   (if (not (= mreg 0)) (ffi-free-buf mreg 32) nil)
                   (if (not (= sv 0)) (ffi-free-buf sv 8) nil)
                   (print-err "kvm_unified: KVM_GET_SUPPORTED_CPUID or OOM failed")
-                  (make-KvmStartRes 1 -1 -1))
+                  (make-KvmStartRes 1 -1 -1 0))
                 (progn
                   (ffi-zeroize! mreg 32)
                   (ffi-write-u64 mreg 16 67108864)
@@ -186,7 +263,7 @@
                     (if (not vcpu-ok)
                       (progn (ffi-free-buf sv 8)
                              (print-err "kvm_unified: vcpu/memory setup failed")
-                             (make-KvmStartRes 1 -1 -1))
+                             (make-KvmStartRes 1 -1 -1 0))
                       (let* ((vcpu0 (ffi-read-i32 att 48))
                              (khz (init-bsp vcpu0 ram opt-buf kplan-buf kplan-len bi-flags floor-svn entry))
                              (stop-fd (if (fx> khz 0) (host/host-eventfd) -1))
@@ -195,7 +272,7 @@
                              (hnet-fd (if (fx= sp-rc 0) (ffi-read-i32 sv 4) -1)))
                         (ffi-free-buf sv 8)
                         (if (or (fx<= khz 0) (not (fx= sp-rc 0)))
-                          (progn (host/host-close stop-fd) (make-KvmStartRes 1 -1 -1))
+                          (progn (host/host-close stop-fd) (make-KvmStartRes 1 -1 -1 0))
                           (progn
                             (ffi-write-i32 att 0 kvm-fd)
                             (ffi-write-i32 att 4 vm-fd)
@@ -206,11 +283,15 @@
                             (ffi-write-u64 att 32 ram)
                             (ffi-write-u64 att 40 khz)
                             (ffi-write-u64 att 120 opt-buf)
-                            (let ((rc (c-vm-attach-spawn att fl-path fl-tmp ppm ppm-tmp)))
-                              (if (fx= rc 0)
-                                (make-KvmStartRes 0 stop-fd hnet-fd)
+                            (let ((ctrl (init-vmm-ctrl att opt-buf ram fl-path fl-tmp ppm ppm-tmp)))
+                              (if (= ctrl 0)
                                 (progn (host/host-close stop-fd) (host/host-close hnet-fd)
-                                       (make-KvmStartRes rc -1 -1)))))))))))))))))
+                                       (make-KvmStartRes 1 -1 -1 0))
+                                (let ((rc (c-vm-attach-spawn att ctrl)))
+                                  (if (fx= rc 0)
+                                    (make-KvmStartRes 0 stop-fd hnet-fd ctrl)
+                                    (progn (c-free ctrl) (host/host-close stop-fd) (host/host-close hnet-fd)
+                                           (make-KvmStartRes rc -1 -1 0)))))))))))))))))))
 
   ;; Open /dev/kvm, create VM + IRQCHIP + vCPUs + guest RAM + PVH/BSP state, and launch C worker/vCPU threads.
   (def kvm-create-and-start ((kvm-dev str) (ncpu i64) (mask-smap bool) (mask-umip bool)
@@ -220,8 +301,8 @@
     -> KvmStartRes (!io !ffi)
     (let ((kvm-fd (open-kvm-device kvm-dev)))
       (cond
-        ((fx= kvm-fd -77) (host/free-buf kimg-ptr) (make-KvmStartRes 77 -1 -1))
-        ((fx< kvm-fd 0) (host/free-buf kimg-ptr) (make-KvmStartRes 1 -1 -1))
+        ((fx= kvm-fd -77) (host/free-buf kimg-ptr) (make-KvmStartRes 77 -1 -1 0))
+        ((fx< kvm-fd 0) (host/free-buf kimg-ptr) (make-KvmStartRes 1 -1 -1 0))
         (t
          (let* ((vm-fd (as-fx (c-ioctl kvm-fd 44545 0)))
                 (tss-ok (and (fx>= vm-fd 0) (= (c-ioctl vm-fd 44615 4294692864) 0)))
@@ -229,11 +310,11 @@
                 (run-sz (if irq-ok (as-fx (c-ioctl kvm-fd 44548 0)) -1)))
            (if (or (not irq-ok) (fx< run-sz 2352))
              (progn (host/free-buf kimg-ptr) (print-err "kvm_unified: KVM_CREATE_VM/IRQCHIP failed")
-                    (make-KvmStartRes 1 -1 -1))
+                    (make-KvmStartRes 1 -1 -1 0))
              (let* ((plen (len kplan-str))
                     (pbuf (ffi-alloc-buf plen)))
                (if (= pbuf 0)
-                 (progn (host/free-buf kimg-ptr) (make-KvmStartRes 1 -1 -1))
+                 (progn (host/free-buf kimg-ptr) (make-KvmStartRes 1 -1 -1 0))
                  (progn
                    (ffi-write-bytes pbuf plen kplan-str)
                    (let* ((entry (ffi-read-u64 pbuf 0))
