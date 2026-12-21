@@ -379,88 +379,73 @@
   (let* ((classes (cat dir "/classes"))
          (dev-dir (cat dir "/dev"))
          (rel-dir (cat dir "/release"))
-         (_ (sh/mkdir-p classes))
-         (_ (sh/mkdir-p dev-dir))
-         (_ (sh/mkdir-p rel-dir))
+         (_ (sh/mkdir-p classes)) (_ (sh/mkdir-p dev-dir)) (_ (sh/mkdir-p rel-dir))
          (dev-so (cat dev-dir "/libalien_touch_jni.so"))
          (rel-so (cat rel-dir "/libalien_touch_jni.so"))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (htgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (leaf-obj (cat dir "/am_jni_leaf_s.o"))
+         (f0 (run "Android Typed Alien-S JNI leaf compile"
+               (list "build/alien" "--alien-s" "--target" htgt "-O2" "--verify-ir"
+                     "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-obj)))
          (jni-common
            (list clang "-shared" "-fPIC" "-std=c11" "-Wall" "-Wextra"
                  "-Werror" "-O2" "-Iext/touch/core"
-                 (cat "-I" java-home "/include")
-                 (cat "-I" java-home "/include/linux")
-                 "ext/touch/android/am_jni_bridge.c"))
-         (f1 (run "Android DEV JNI compile"
-               (append jni-common
-                 (append (jni-core-srcs) (list "-pthread" "-o" dev-so)))))
-         (f2 (run "Android RELEASE JNI compile"
-               (append jni-common
-                 (append (list "-DALIEN_TOUCH_RELEASE")
-                   (append (jni-core-srcs) (list "-pthread" "-o" rel-so))))))
-         (f3 (if (= f2 0)
-               (audit-no-reload "Android release zero-reload-symbol audit" rel-so t)
-               1))
+                 (cat "-I" java-home "/include") (cat "-I" java-home "/include/linux")
+                 "ext/touch/android/am_jni_bridge.c" leaf-obj))
+         (f1 (if (= f0 0) (run "Android DEV JNI compile"
+               (append jni-common (append (jni-core-srcs) (list "-pthread" "-o" dev-so)))) 1))
+         (f2 (if (= f0 0) (run "Android RELEASE JNI compile"
+               (append jni-common (append (list "-DALIEN_TOUCH_RELEASE")
+                   (append (jni-core-srcs) (list "-pthread" "-o" rel-so))))) 1))
+         (f3 (if (= f2 0) (audit-no-reload "Android release zero-reload-symbol audit" rel-so t) 1))
          (f4 (run "Android Java host compile"
                (append (list javac "-Xlint:all" "-Werror" "-d" classes)
                  (append (java-srcs)
-                   (list "tests/touch/AndroidCounterSmoke.java"
-                         "tests/touch/AndroidPulseFeedSmoke.java"
-                         "tests/touch/AndroidBridgeHardening.java"
-                         "tests/touch/AndroidUiV1Test.java"
+                   (list "tests/touch/AndroidCounterSmoke.java" "tests/touch/AndroidPulseFeedSmoke.java"
+                         "tests/touch/AndroidBridgeHardening.java" "tests/touch/AndroidUiV1Test.java"
                          "tests/touch/AndroidWave3Test.java")))))
-         (counter (cat assets "/counter.ambc"))
-         (pulse (cat assets "/pulse_feed.ambc"))
+         (counter (cat assets "/counter.ambc")) (pulse (cat assets "/pulse_feed.ambc"))
          (uiv1 (cat assets "/ui_v1_native_fixture.ambc"))
          (f5 (if (and (= f1 0) (= f4 0))
                (run "AndroidCounterSmoke DEV -Xcheck:jni"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
-                       "-cp" classes "com.alien.touch.AndroidCounterSmoke" counter))
-               1))
+                       "-cp" classes "com.alien.touch.AndroidCounterSmoke" counter)) 1))
          (f6 (if (and (= f1 0) (= f4 0))
                (run "AndroidPulseFeedSmoke DEV all 14 suites"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
-                       "-cp" classes "com.alien.touch.AndroidPulseFeedSmoke"
-                       counter pulse))
-               1))
+                       "-cp" classes "com.alien.touch.AndroidPulseFeedSmoke" counter pulse)) 1))
          (f7 (if (and (= f2 0) (= f4 0))
                (run "AndroidCounterSmoke RELEASE -Xcheck:jni"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
-                       "-cp" classes "com.alien.touch.AndroidCounterSmoke" counter))
-               1))
+                       "-cp" classes "com.alien.touch.AndroidCounterSmoke" counter)) 1))
          (f8 (if (and (= f2 0) (= f4 0))
                (run "AndroidPulseFeedSmoke RELEASE all 14 suites"
                  (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
-                       "-cp" classes "com.alien.touch.AndroidPulseFeedSmoke"
-                       counter pulse))
-               1))
-         (cross-dir (cat dir "/cross"))
-         (_ (sh/mkdir-p cross-dir))
-         (f9 (cross-loop "Android aarch64 PIC cross-compile"
-               "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
-               (cons "ext/touch/android/am_jni_bridge.c" (jni-core-srcs))
-               cross-dir 0 0))
-         (bridge-obj (cat cross-dir "/obj-0.o"))
+                       "-cp" classes "com.alien.touch.AndroidPulseFeedSmoke" counter pulse)) 1))
+         (cross-dir (cat dir "/cross")) (_ (sh/mkdir-p cross-dir))
+         (leaf-a64 (cat cross-dir "/am_jni_leaf_s_a64.o"))
+         (f9 (+ (cross-loop "Android aarch64 PIC cross-compile"
+                  "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
+                  (cons "ext/touch/android/am_jni_bridge.c" (jni-core-srcs)) cross-dir 0 0)
+                (run "Android aarch64 Typed Alien-S JNI leaf cross-compile"
+                  (list "build/alien" "--alien-s" "--target" "aarch64-linux-android" "--android-api" "29"
+                        "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-a64))))
          (f10 (if (= f9 0)
-                (audit-object "Android JNI object format" bridge-obj "ELF 64-bit" "ARM aarch64")
-                1))
-         (f11 (if (and (= f1 0) (= f4 0))
-                (android-hardening java classes dev-dir counter)
-                1))
-         (f12 (if (and (= f2 0) (= f4 0))
-                (android-hardening java classes rel-dir counter)
-                1))
+                (+ (audit-object "Android JNI object format" (cat cross-dir "/obj-0.o") "ELF 64-bit" "ARM aarch64")
+                   (audit-object "Android JNI Alien-S leaf object format" leaf-a64 "ELF 64-bit" "ARM aarch64")) 1))
+         (f11 (if (and (= f1 0) (= f4 0)) (android-hardening java classes dev-dir counter) 1))
+         (f12 (if (and (= f2 0) (= f4 0)) (android-hardening java classes rel-dir counter) 1))
          (f13 (if (and (= f1 0) (= f4 0))
                 (run "AndroidUiV1Test DEV -Xcheck:jni"
                   (list java "-Xcheck:jni" (cat "-Djava.library.path=" dev-dir)
-                        "-cp" classes "com.alien.touch.AndroidUiV1Test" uiv1))
-                1))
+                        "-cp" classes "com.alien.touch.AndroidUiV1Test" uiv1)) 1))
          (f14 (if (and (= f2 0) (= f4 0))
                 (run "AndroidUiV1Test RELEASE -Xcheck:jni"
                   (list java "-Xcheck:jni" (cat "-Djava.library.path=" rel-dir)
-                        "-cp" classes "com.alien.touch.AndroidUiV1Test" uiv1))
-                1))
+                        "-cp" classes "com.alien.touch.AndroidUiV1Test" uiv1)) 1))
          (f15 (android-wave3-gates dir jni-common javac java classes dev-dir rel-dir f1 f2 f4)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+    (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15)))))))))))))))))
 
 ;; Compile and run AndroidWave3ImageLoader multi-threaded MED-1/MED-2 regression suite in an isolated scratch dir.
 (def- android-wave3-loader-gate ((dir str) (javac str) (java str)) -> i64 (!io !exec !fs !fs-ro)
@@ -636,7 +621,9 @@
       "tests/touch/test_aot_wasm32.aln"
       "tests/touch/test_desktop_host.aln"
       "tests/touch/ui_v1_native_fixture.aln"
+      "lib/touch/am_jni_leaf_s.aln"
       "lib/touch/gen_proto_ids.aln"
+      "tests/touch/test_jni_leaf_s.aln"
       "tests/touch/r15_textfield.aln"
       "tests/touch/r72_mcache_thrash.aln"
       "bench/touch/native_bench.aln"
@@ -1775,10 +1762,12 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_size_budgets.aln")))
          (f7 (ios-suite ios assets))
          (f8 (android-suite android assets))
+         (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_jni_leaf_s.aln")))
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f1 (+ f40 (+ f7 (+ f8 (+ f23 (+ f37 f42))))))))
+    (+ f1 (+ f40 (+ f7 (+ f8 (+ f8b (+ f23 (+ f37 f42)))))))))
 
 ;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
