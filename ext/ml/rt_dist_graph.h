@@ -928,11 +928,7 @@ static RtDistGroup *rt_dg_group(int gid, char *errcode, char *errbuf, size_t err
                  "CGRAPH_FREE it and re-capture", gid, dg->pg);
         return NULL;
     }
-    if (pg->aborted || !pg->nccl_comm) {
-        strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-        snprintf(errbuf, errsz, "CUDA Graph %d: process group %d is aborted", gid, dg->pg);
-        return NULL;
-    }
+    if (pg->aborted || !pg->nccl_comm) { rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "CUDA Graph %d: process group %d is aborted", gid, dg->pg); return NULL; }
     return pg;
 }
 
@@ -1492,18 +1488,10 @@ static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks
         /* DIST_GRAPH_DRAIN [wait_ms] (C4 B3): waits up to wait_ms (default 0, max 25000) for an aborted replay's
          * background drain. Payload "draining=<0|1>". Host-only, so it is never gated. */
         int wait_ms = 0;
-        if ((ntoks != 3 && ntoks != 4) || (ntoks == 4 && (!rt_parse_int(toks[3], &wait_ms) || wait_ms < 0))) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_GRAPH_DRAIN expects [wait_ms]");
-            return -1;
-        }
+        if ((ntoks != 3 && ntoks != 4) || (ntoks == 4 && (!rt_parse_int(toks[3], &wait_ms) || wait_ms < 0))) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_GRAPH_DRAIN expects [wait_ms]"); return -1; }
         if (wait_ms > 25000) wait_ms = 25000;
         int dw = rt_dg_drain_wait(st, wait_ms);
-        if (dw < 0 || st->poisoned) {
-            strcpy(errcode, "ERR_SESSION_POISONED");
-            snprintf(errbuf, errsz, "an aborted CUDA Graph replay did not drain within its bound: session poisoned");
-            return -1;
-        }
+        if (dw < 0 || st->poisoned) { rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "an aborted CUDA Graph replay did not drain within its bound: session poisoned"); return -1; }
         snprintf(payload, payload_sz, "draining=%d", dw > 0 ? 0 : 1);
         return 1;
     }
@@ -1514,15 +1502,9 @@ static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks
         int pg_id = 0, stride = 0;
         if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &stride) || stride < 1 ||
             (uint32_t)stride > RT_DG_MAX_MARK_STRIDE) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "DIST_GRAPH_MARKS expects pg stride (1..%u)", RT_DG_MAX_MARK_STRIDE);
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_GRAPH_MARKS expects pg stride (1..%u)", RT_DG_MAX_MARK_STRIDE); return -1;
         }
-        if (!rt_dist_group_live(pg_id)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
-            return -1;
-        }
+        if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return -1; }
         g_dg_mark_stride[pg_id] = (uint32_t)stride;
         g_dg_mark_gen[pg_id] = g_dist_close_gen[pg_id];
         snprintf(payload, payload_sz, "mark_stride=%u", rt_dg_mark_stride(pg_id));
@@ -1530,16 +1512,8 @@ static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks
     }
     if (strcmp(verb, "DIST_GRAPH_ENABLE") != 0) return 0;
     int pg_id = 0, on = 0;
-    if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &on) || (on != 0 && on != 1)) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "DIST_GRAPH_ENABLE expects pg 0|1");
-        return -1;
-    }
-    if (!rt_dist_group_live(pg_id)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
-        return -1;
-    }
+    if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &on) || (on != 0 && on != 1)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_GRAPH_ENABLE expects pg 0|1"); return -1; }
+    if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return -1; }
     RtDistGroup *pg = &g_dist_groups[pg_id];
     pg->graph_req = on ? (int8_t)1 : (int8_t)-1; /* explicit: overrides ALIEN_ML_DIST_GRAPH either way */
     uint32_t req = rt_dist_graph_req(st, pg);

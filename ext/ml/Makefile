@@ -1,6 +1,7 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
 .PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-host
 
+ALIEN ?= ../../build/alien
 ALIEN_RUN ?= ../../build/alien-run
 
 test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc
@@ -12,7 +13,7 @@ test-bmm-ex:
 		printf '[SKIP] BMM_EX: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] BMM_EX mock CUDA requires Linux\n'; exit 0; fi; \
-	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] BMM_EX: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] BMM_EX: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
@@ -21,10 +22,13 @@ test-bmm-ex:
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
-		mock_libcublas.c -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(LDFLAGS) test_rt_bmm_ex.c \
-		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_bmm_ex" -pthread -ldl -lm $(LDLIBS); \
-	"$$d/test_rt_bmm_ex" "$$d/mock_libcuda.so" "$$d/mock_libcublas.so" "$$d/cublas.log"
+		mock_libcublas.c -o "$$d/libmock_cublas.so" -lm $(LDLIBS); \
+	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m15_bmm_ex_ffi_test.aln \
+		--out-obj "$$d/test_rt_bmm_ex.o"; \
+	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_bmm_ex.o" -L"$$d" -Wl,-rpath,"$$d" \
+		-lalien_ml_rt -lmock_cublas -pthread -ldl -lm $(LDLIBS) -o "$$d/test_rt_bmm_ex"; \
+	LD_LIBRARY_PATH="$$d$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+		"$$d/test_rt_bmm_ex" "$$d/mock_libcuda.so" "$$d/libmock_cublas.so" "$$d/cublas.log"
 
 test-jagged-bmm-attn:
 	@set -eu; \
@@ -45,19 +49,22 @@ test-pinned-async-lt:
 		printf '[SKIP] pinned-async-lt: %s not found\n' '$(firstword $(CC))'; exit 0; \
 	fi; \
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] pinned-async-lt mock CUDA requires Linux\n'; exit 0; fi; \
-	if [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] pinned-async-lt: %s not found (build alien-run first)\n' '$(ALIEN_RUN)'; exit 0; fi; \
+	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] pinned-async-lt: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	flags='-std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror'; \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_GENERATED_PTX -I"$$d" -fPIC -shared $(LDFLAGS) \
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -DALIEN_ML_MOCK_WITH_HOST_ALLOC -fPIC -shared $(LDFLAGS) \
-		mock_libcuda.c -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
+		mock_libcuda.c -o "$$d/libmock_cuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcublas.c -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
-	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags $(LDFLAGS) test_rt_pinned_async_lt.c \
-		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_pinned_async_lt" -pthread -ldl -lm $(LDLIBS); \
-	"$$d/test_rt_pinned_async_lt" "$$d/mock_libcuda.so" "$$d/mock_libcublas.so" "$$d/cuda.log"
+	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m15_pinned_async_lt_ffi_test.aln \
+		--out-obj "$$d/test_rt_pinned_async_lt.o"; \
+	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_pinned_async_lt.o" -L"$$d" -Wl,-rpath,"$$d" \
+		-lalien_ml_rt -lmock_cuda -pthread -ldl -lm $(LDLIBS) -o "$$d/test_rt_pinned_async_lt"; \
+	LD_LIBRARY_PATH="$$d$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
+		"$$d/test_rt_pinned_async_lt" "$$d/libmock_cuda.so" "$$d/mock_libcublas.so" "$$d/cuda.log"
 
 test-sm90a-wgmma:
 	@set -eu; \

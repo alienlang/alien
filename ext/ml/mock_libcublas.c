@@ -751,3 +751,20 @@ cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle,
     }
     return CUBLAS_STATUS_SUCCESS;
 }
+
+/* Compact 3-arg probe for Pure-Alien FFI tests exercising cublasGemmStridedBatchedEx dtype guards.
+ * Encodes create failure as -(100 + cr) and destroy failure as -(200 + dr) so setup/teardown
+ * errors can never masquerade as GEMM status codes (e.g. CUBLAS_STATUS_NOT_SUPPORTED == 15). */
+int mock_cublas_probe_bmm_ex_dtypes(int atype, int btype, int ctype) {
+    cublasHandle_t ch = NULL;
+    cublasStatus_t cr = cublasCreate_v2(&ch);
+    if (cr != CUBLAS_STATUS_SUCCESS || !ch) return -(100 + (cr ? (int)cr : (int)CUBLAS_STATUS_NOT_INITIALIZED));
+    float a[4] = {0}, b[4] = {0}, c[4] = {0}, alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasGemmStridedBatchedEx(
+        ch, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &alpha,
+        a, (cudaDataType_t)atype, 2, 4, b, (cudaDataType_t)btype, 2, 4, &beta,
+        c, (cudaDataType_t)ctype, 2, 4, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    cublasStatus_t dr = cublasDestroy_v2(ch);
+    if (dr != CUBLAS_STATUS_SUCCESS) return -(200 + (int)dr);
+    return (int)st;
+}
