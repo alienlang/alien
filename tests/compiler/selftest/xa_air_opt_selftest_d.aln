@@ -3244,12 +3244,13 @@
          (equal (xa-air-inst-args (xa-air-opt-subst-inst ir (put (put (map) "w" (xa-air-vop "w0")) "v" (xa-air-vop "v0")))) (list (xa-air-vop "w0") (list 'imm-fact (list "len-of" "v0"))))
          (equal (xa-air-inst-args (xa-air-opt-subst-inst ir (put (map) "v" (xa-air-iop 7)))) (list (xa-air-vop "w") (list 'imm-fact (list "len-of" "v")))))))
 
-;; Regression check for `lut-only` gating in `xa-air-r3mb-ver-rounds`: prevents Mode-3B single-latch cloning in
-;; `xa-air-opt-r3-ml-loop-fn` / `xa-air-opt-r3-post-bce-fn` while keeping multi-latch Mode-3B and early+post Mode-3C LUT.
+;; Regression check for `lut-only` and `tgt-wasm` gating in `xa-air-r3mb-ver-rounds`: prevents Mode-3B single-latch
+;; cloning and Wasm32 Mode-3C LUT cloning while keeping native multi-latch Mode-3B and early+post Mode-3C LUT.
 (def- xa-air-r3mb-lut-only-ok-p () -> bool
   (let* ((sl-m3b "(air-module tsl (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) (block entry ((v val ((kind i32-vec))) (n i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr (i 0) (i 0))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body () (= (u0 b1) (l.ult i ln)) (br u0 ld0 oob)) (block ld0 () (= (x0 i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (u1 b1) (l.ult i ln)) (br u1 ld1 oob)) (block ld1 () (= (x1 i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x1e i64) (l.sext (type i64) x1)) (= (s0 i64) (l.add x0e x1e)) (= (acc1 i64) (l.add acc s0)) (= (i1 i64) (l.add i (i 1))) (jump hdr i1 acc1)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))")
          (ml-m3b "(air-module tml (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) (block entry ((v val ((kind i32-vec))) (n i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr (i 0) (i 0))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body () (= (u0 b1) (l.ult i ln)) (br u0 ld0 oob)) (block ld0 () (= (x0 i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (p b1) (l.lt x0e (i 0))) (br p br1 br2)) (block br1 () (= (i1 i64) (l.add i (i 1))) (= (a1 i64) (l.add acc x0e)) (jump hdr i1 a1)) (block br2 () (= (i2 i64) (l.add i (i 1))) (= (u1 b1) (l.ult i ln)) (br u1 ld1 oob)) (block ld1 () (= (x1 i32) (l.loadx (type i32) v i (i 4) (i 11))) (= (x1e i64) (l.sext (type i64) x1)) (= (a2 i64) (l.add acc x1e)) (jump hdr i2 a2)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))")
          (sl-lut "(air-module tlt (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt) (block entry ((v val ((kind i32-vec))) (n i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr (i 0) (i 0))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body () (= (m0 i64) (l.and i (i 255))) (= (u0 b1) (l.ult m0 ln)) (br u0 ld0 oob)) (block ld0 () (= (x0 i32) (l.loadx (type i32) v m0 (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (j i64) (l.add i (i 1))) (= (m1 i64) (l.and j (i 255))) (= (u1 b1) (l.ult m1 ln)) (br u1 ld1 oob)) (block ld1 () (= (x1 i32) (l.loadx (type i32) v m1 (i 4) (i 11))) (= (x1e i64) (l.sext (type i64) x1)) (= (s0 i64) (l.add x0e x1e)) (= (acc1 i64) (l.add acc s0)) (jump hdr j acc1)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))")
+         (sl-lut-w "(air-module tltw (func f ((v val ((kind i32-vec))) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div noreturn) loop-opt tgt-wasm) (block entry ((v val ((kind i32-vec))) (n i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr (i 0) (i 0))) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done)) (block body () (= (m0 i64) (l.and i (i 255))) (= (u0 b1) (l.ult m0 ln)) (br u0 ld0 oob)) (block ld0 () (= (x0 i32) (l.loadx (type i32) v m0 (i 4) (i 11))) (= (x0e i64) (l.sext (type i64) x0)) (= (j i64) (l.add i (i 1))) (= (m1 i64) (l.and j (i 255))) (= (u1 b1) (l.ult m1 ln)) (br u1 ld1 oob)) (block ld1 () (= (x1 i32) (l.loadx (type i32) v m1 (i 4) (i 11))) (= (x1e i64) (l.sext (type i64) x1)) (= (s0 i64) (l.add x0e x1e)) (= (acc1 i64) (l.add acc s0)) (jump hdr j acc1)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))")
          (f0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str sl-m3b)))))
          (fp (xa-air-opt-r3-post-bce-fn f0))
          (ps (xa-air-print-fn fp)))
@@ -3259,7 +3260,10 @@
          (xa-air-w14-r4-chk sl-m3b 'mlb t '("_mlf") nil)
          (xa-air-w14-r4-chk ml-m3b 'mll t '("_mlf") nil)
          (xa-air-w14-r4-chk sl-lut 'mll t '("_r3l") "_mlf")
-         (xa-air-w14-r4-chk sl-lut 'pbce t '("_r3l") "_mlf"))))
+         (xa-air-w14-r4-chk sl-lut 'pbce t '("_r3l") "_mlf")
+         (xa-air-w14-r4-chk sl-lut-w 'mll nil nil "_r3l")
+         (xa-air-w14-r4-chk sl-lut-w 'pbce nil nil "_r3l")
+         (xa-air-w14-r4-chk sl-lut-w 'mlb nil nil "_r3l"))))
 
 ;; Verify `xa-air-m4b-l-scan-mask-loop` sets bit 2 for `"lv-bce-fh"` and `q18` gates `sink-single-use` on `loop-header`
 ;; across all block positions (first, middle, last) and acyclic headers so `xa-air-m4b-opt-l-fn-post-ro` matches `xa-air-opt-l-fn-post-ro`.
