@@ -1256,7 +1256,7 @@
   (append (xa-ks-req-src-p1) (xa-ks-req-src-p2) (xa-ks-req-src-p3)
           (xa-ks-req-src-p4) (xa-ks-req-src-p5) (xa-ks-req-src-p5b) (xa-ks-req-src-p6)))
 
-;; Full Ring-0 Keystore & AOSK Typed Alien-S leaf module (54 leaves).
+;; Full Ring-0 Keystore & AOSK Typed Alien-S leaf module (55 leaves).
 (def xa-ks-mod-src ()
   (append (xa-ks-anchor-src) (xa-ks-frame-src) (xa-ks-manifest-src)
           (xa-ks-state-src) (xa-ks-stage-src) (xa-ks-ops-src) (xa-ks-req-src)))
