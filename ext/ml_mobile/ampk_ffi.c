@@ -9,6 +9,10 @@
 
 #include "ampk_rt_internal.h"
 
+#if defined(__clang__) && !defined(__wasm__)
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+#endif
+
 /* Compile-time ABI layout lock for ampk_open_opts (Bounded-FTZ Addendum Section 2). */
 #if defined(__wasm__) || (UINTPTR_MAX == 0xFFFFFFFFu)
 _Static_assert(sizeof(ampk_open_opts) == 56u, "ampk_open_opts ILP32/wasm32 size mismatch");
@@ -20,7 +24,7 @@ _Static_assert(offsetof(ampk_open_opts, force_tier) == 48u, "force_tier LP64 off
 _Static_assert(offsetof(ampk_open_opts, metal_profile_policy) == 56u, "metal_profile_policy LP64 offset mismatch");
 #endif
 
-#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(__wasm__) && !defined(AMPK_FREESTANDING)
+#if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING) && !defined(__wasm__)
 #if defined(__has_include)
 #if __has_include(<pthread.h>)
 #define AMPK_FFI_HOSTED 1
@@ -30,22 +34,50 @@ _Static_assert(offsetof(ampk_open_opts, metal_profile_policy) == 56u, "metal_pro
 #endif
 #endif
 
-#define AMPK_FFI_MAX_HANDLES 64
-#define AMPK_FFI_GEN_MAX 0x00FFFFFFu
+#if defined(__GNUC__) || defined(__clang__)
+#define FFI_NOINLINE static __attribute__((noinline))
+#else
+#define FFI_NOINLINE static
+#endif
 
 #if defined(AMPK_FFI_HOSTED)
 #include <pthread.h>
 static pthread_mutex_t g_ffi_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int32_t g_last_err_code = 0;
 static _Thread_local const char *g_last_err_msg = "";
+static _Thread_local int32_t g_last_err_len = 0;
 #define FFI_LOCK() pthread_mutex_lock(&g_ffi_mu)
 #define FFI_UNLOCK() pthread_mutex_unlock(&g_ffi_mu)
 #else
 static int32_t g_last_err_code = 0;
 static const char *g_last_err_msg = "";
+static int32_t g_last_err_len = 0;
 #define FFI_LOCK() ((void)0)
 #define FFI_UNLOCK() ((void)0)
 #endif
+
+/* Shared O(1)-query error state (identical across native & Wasm32; caches bounded length on write). */
+FFI_NOINLINE int32_t ffi_record_msg(int rc, const char *msg) {
+    const char *s = msg ? msg : "";
+    int32_t n = 0;
+    while (n < 256 && s[n] != '\0') n++;
+    g_last_err_code = (int32_t)rc;
+    g_last_err_msg = s;
+    g_last_err_len = n;
+    return -(int32_t)rc;
+}
+
+int32_t ampk_ffi_set_arg_err(void) { return ffi_record_msg(AMPK_ERR_ARG, "argument out of range"); }
+int32_t ampk_ffi_last_err(void) { return g_last_err_code; }
+int32_t ampk_ffi_last_err_len(void) { return g_last_err_len; }
+int32_t ampk_ffi_last_err_byte(int32_t idx) {
+    return (idx >= 0 && idx < g_last_err_len) ? (int32_t)(uint8_t)g_last_err_msg[idx] : -1;
+}
+
+#if !defined(__wasm__)
+static void ffi_clear_err(void) { g_last_err_code = 0; g_last_err_msg = ""; g_last_err_len = 0; }
+#define AMPK_FFI_MAX_HANDLES 64
+#define AMPK_FFI_GEN_MAX 0x00FFFFFFu
 
 typedef struct {
     ampk_model *model;
@@ -54,21 +86,17 @@ typedef struct {
     uint32_t retired;
 } ffi_slot;
 
-#if defined(__GNUC__) || defined(__clang__)
-#define FFI_NOINLINE static __attribute__((noinline))
-#else
-#define FFI_NOINLINE static
-#endif
-
 static ffi_slot g_slots[AMPK_FFI_MAX_HANDLES];
 
-static void ffi_clear_err(void) { g_last_err_code = 0; g_last_err_msg = ""; }
-
-FFI_NOINLINE int32_t ffi_record_msg(int rc, const char *msg) {
-    g_last_err_code = (int32_t)rc;
-    g_last_err_msg = msg ? msg : "";
-    return -(int32_t)rc;
-}
+/* Compile-time ABI pins for Wave E3 freestanding Typed Alien-S leaves in lib/ml_mobile_host_native.aln. */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile_host_native.aln assumes little-endian");
+#endif
+_Static_assert(sizeof(void *) == 8u && sizeof(ffi_slot) == 24u &&
+               offsetof(ffi_slot, model) == 0u && offsetof(ffi_slot, gen) == 8u &&
+               offsetof(ffi_slot, busy) == 12u && offsetof(ffi_slot, retired) == 16u &&
+               AMPK_FFI_GEN_MAX == 16777215u,
+               "ml_mobile_host_native.aln FFI ABI pin");
 
 static int32_t ffi_record_err(int rc, const ampk_err *e) {
     return ffi_record_msg(rc, (e && e->message) ? e->message : "");
@@ -86,75 +114,25 @@ FFI_NOINLINE int32_t ffi_release_msg(int32_t slot, int rc, const char *msg) {
     return ffi_record_msg(rc, msg);
 }
 
-/* Pure integer IEEE-754 binary32 -> binary64 widening (never executes FP instructions or touches MXCSR/FPCR). */
-static double ffi_f32_bits_to_f64_pure(uint32_t u) {
-    uint64_t sign = (uint64_t)(u >> 31) << 63;
-    uint32_t exp = (u >> 23) & 0xFFu, frac = u & 0x7FFFFFu;
-    uint64_t bits64 = 0u;
-    if (exp == 0u) {
-        if (frac == 0u) {
-            bits64 = sign;
-        } else {
-            uint32_t e = 1023u - 126u;
-            while ((frac & 0x800000u) == 0u) { frac <<= 1; e--; }
-            bits64 = sign | ((uint64_t)e << 52) | ((uint64_t)(frac & 0x7FFFFFu) << 29);
-        }
-    } else if (exp == 0xFFu) {
-        bits64 = sign | (0x7FFull << 52) | (frac ? ((1ull << 51) | ((uint64_t)frac << 29)) : 0u);
-    } else {
-        bits64 = sign | ((uint64_t)(exp + (1023u - 127u)) << 52) | ((uint64_t)frac << 29);
-    }
-    double d = 0.0;
-    AMPK_MEMCPY(&d, &bits64, sizeof(d));
-    return d;
-}
-
-/* Decode `(gen << 7) | (slot + 1)` and lock/acquire or close the slot (prevents UAF & ABA). */
+/* Decode `(gen << 7) | (slot + 1)` and lock/acquire or close the slot via host_e3_native.o. */
 FFI_NOINLINE int32_t slot_lookup_op(int32_t h, int do_close, ampk_model **out_m, int32_t *out_slot) {
-    if (h <= 0) return ffi_record_msg(AMPK_ERR_ARG, "invalid handle");
-    uint32_t slot = ((uint32_t)h & 0x7Fu) - 1u, gen = (uint32_t)h >> 7;
-    if (slot >= AMPK_FFI_MAX_HANDLES || gen == 0u) return ffi_record_msg(AMPK_ERR_ARG, "invalid handle");
+    uint64_t out16[2] = {0u, 0u};
     FFI_LOCK();
-    ffi_slot *s = &g_slots[slot];
-    if (!s->model || s->gen != gen) {
-        FFI_UNLOCK(); return ffi_record_msg(AMPK_ERR_ARG, "closed or stale handle");
-    }
-    if (s->busy != 0u) {
-        FFI_UNLOCK();
+    int64_t st = ampk_ffi_e3_slot_op(g_slots, (int64_t)sizeof(g_slots), out16, 16, (int64_t)h, do_close ? 2 : 1);
+    FFI_UNLOCK();
+    if (st == 1) return ffi_record_msg(AMPK_ERR_ARG, "invalid handle");
+    if (st == 2) return ffi_record_msg(AMPK_ERR_ARG, "closed or stale handle");
+    if (st == 3) {
         return ffi_record_msg(AMPK_ERR_ARG, do_close ? "cannot close handle while call is in flight"
                                                      : "handle busy in concurrent call");
     }
-    *out_m = s->model;
-    if (do_close) {
-        s->model = NULL;
-        if (s->gen >= AMPK_FFI_GEN_MAX) s->retired = 1u;
-        else s->gen++;
-    } else {
-        s->busy = 1u;
-        *out_slot = (int32_t)slot;
-    }
-    FFI_UNLOCK();
+    *out_m = (ampk_model *)(uintptr_t)out16[0];
+    if (!do_close && out_slot) *out_slot = (int32_t)out16[1];
     return AMPK_OK;
 }
 
 static int32_t acquire_handle(int32_t h, ampk_model **out_m, int32_t *out_slot) {
     return slot_lookup_op(h, 0, out_m, out_slot);
-}
-
-int32_t ampk_ffi_set_arg_err(void) { return ffi_record_msg(AMPK_ERR_ARG, "argument out of range"); }
-int32_t ampk_ffi_last_err(void) { return g_last_err_code; }
-
-int32_t ampk_ffi_last_err_len(void) {
-    const char *s = g_last_err_msg ? g_last_err_msg : "";
-    int32_t n = 0;
-    while (s[n] != '\0' && n < 256) n++;
-    return n;
-}
-
-int32_t ampk_ffi_last_err_byte(int32_t idx) {
-    const char *s = g_last_err_msg ? g_last_err_msg : "";
-    int32_t n = ampk_ffi_last_err_len();
-    return (idx < 0 || idx >= n) ? -1 : (int32_t)(uint8_t)s[idx];
 }
 
 int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx, uint32_t threads,
@@ -171,15 +149,8 @@ int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx,
     int rc = ampk_open_path(path, &opts, &m, &e);
     if (rc != AMPK_OK) return ffi_record_err(rc, &e);
     FFI_LOCK();
-    int32_t handle = 0;
-    for (uint32_t i = 0u; i < AMPK_FFI_MAX_HANDLES; i++) {
-        if (!g_slots[i].model && g_slots[i].busy == 0u && g_slots[i].retired == 0u) {
-            if (g_slots[i].gen == 0u) g_slots[i].gen = 1u;
-            g_slots[i].model = m;
-            handle = (int32_t)((g_slots[i].gen << 7) | (i + 1u));
-            break;
-        }
-    }
+    int32_t handle = (int32_t)ampk_ffi_e3_slot_op(g_slots, (int64_t)sizeof(g_slots), NULL, 0,
+                                                  (int64_t)(uintptr_t)m, 0);
     FFI_UNLOCK();
     if (handle == 0) {
         ampk_close(m);
@@ -198,45 +169,17 @@ int32_t ampk_ffi_close(int32_t handle) {
     return 0;
 }
 
-static int hex_nibble(uint8_t c) {
-    if (c >= '0' && c <= '9') return (int)(c - '0');
-    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-    return -1;
-}
-
-static int parse_hex_u32(const char *p, uint32_t *out) {
-    uint32_t v = 0u;
-    for (int i = 0; i < 8; i++) {
-        int d = hex_nibble((uint8_t)p[i]);
-        if (d < 0) return 0;
-        v = (v << 4) | (uint32_t)d;
-    }
-    *out = v;
-    return 1;
-}
-
-/* Validate exact 8*count hex digits + NUL; if dst != NULL, decode into dst only after full validation succeeds. */
+/* Validate exact 8*count hex digits + NUL via host_e3_native.o; decode dst only after full validation. */
 FFI_NOINLINE const char *ffi_check_hex_u32s(const char *hex, int32_t count, float *dst,
                                             const char *bad_msg, const char *len_msg) {
-    for (int32_t i = 0; i < count; i++) {
-        uint32_t v = 0u;
-        if (!parse_hex_u32(hex + 8u * (size_t)i, &v)) return bad_msg;
-    }
-    if (hex[8u * (size_t)count] != '\0') return len_msg;
-    if (dst) {
-        for (int32_t i = 0; i < count; i++) {
-            uint32_t v = 0u;
-            (void)parse_hex_u32(hex + 8u * (size_t)i, &v);
-            dst[i] = ampk_bits_f32(v);
-        }
-    }
-    return NULL;
+    int64_t hlen = 8 * (int64_t)count + 1;
+    int64_t rc = ampk_ffi_e3_hex_op(hex, hlen, dst, dst ? 4 * (int64_t)count : 0, (int64_t)count, 1);
+    return (rc == 0) ? NULL : (rc == 2 ? len_msg : bad_msg);
 }
 
 static int hex_tok_iter(const void *ctx, uint32_t idx, int32_t *out) {
-    uint32_t v = 0u;
-    if (!parse_hex_u32((const char *)ctx + 8u * (size_t)idx, &v) || v > 0x7FFFFFFFu) return 0;
+    int64_t v = ampk_ffi_e3_hex_op(ctx, 8 * ((int64_t)idx + 1), NULL, 0, (int64_t)idx, 2);
+    if (v < 0) return 0;
     *out = (int32_t)v;
     return 1;
 }
@@ -292,7 +235,14 @@ int32_t ampk_ffi_decode(int32_t handle, double temp, int32_t top_k, double top_p
     return run_sample_or_decode(handle, &s, 1);
 }
 
-static int32_t run_sample_or_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
+FFI_NOINLINE double ffi_f32_bits_to_f64_pure(uint32_t u) {
+    uint64_t b = (uint64_t)ampk_ffi_e3_f32_to_f64_bits((int64_t)u);
+    double d = 0.0;
+    AMPK_MEMCPY(&d, &b, sizeof(d));
+    return d;
+}
+
+FFI_NOINLINE int32_t run_sample_or_decode_bits(int32_t handle, uint32_t temp_b, int32_t top_k, uint32_t top_p_b,
                                          uint32_t min_p_b, uint32_t rp_b, uint32_t seed_lo, uint32_t seed_hi,
                                          int do_decode) {
     ampk_sampling s = {ffi_f32_bits_to_f64_pure(temp_b), top_k, ffi_f32_bits_to_f64_pure(top_p_b),
@@ -441,13 +391,9 @@ typedef struct { const char *hex; uint32_t w; } ffi_hex_rows;
 
 static const uint8_t *ffi_hex_row(void *ctx, uint32_t y, uint8_t *scratch) {
     const ffi_hex_rows *r = (const ffi_hex_rows *)ctx;
-    const uint8_t *p = (const uint8_t *)r->hex + 6ull * r->w * y;
-    for (uint32_t i = 0u; i < 3u * r->w; i++) {
-        int hi = hex_nibble(p[2u * i]), lo = hex_nibble(p[2u * i + 1u]);
-        if (hi < 0 || lo < 0) return NULL;
-        scratch[i] = (uint8_t)((hi << 4) | lo);
-    }
-    return scratch;
+    const char *row_p = r->hex + 6ull * r->w * y;
+    int64_t nb = 3 * (int64_t)r->w;
+    return ampk_ffi_e3_hex_op(row_p, 2 * nb, scratch, nb, nb, 3) ? scratch : NULL;
 }
 
 /* Shared vision embed entry (Section 7.2): UNSUPPORTED precedes ARG; rejected requests keep ffi_emb_dim intact. */
@@ -467,13 +413,12 @@ FFI_NOINLINE int32_t ffi_image_embed_common(int32_t handle, int is_hex, const ch
     int rc;
     if (is_hex) {
         if (!hex || bad_dim) return ffi_release_msg(slot, AMPK_ERR_ARG, "invalid image size or null hex");
-        uint64_t nch = 6ull * (uint32_t)w * (uint32_t)h;
-        for (uint64_t i = 0u; i < nch; i++) {
-            if (hex_nibble((uint8_t)hex[i]) < 0) {
-                return ffi_release_msg(slot, AMPK_ERR_ARG, "invalid or short hex image");
-            }
+        int64_t nch = 6 * (int64_t)w * (int64_t)h;
+        int64_t hrc = ampk_ffi_e3_hex_op(hex, nch + 1, NULL, 0, nch, 0);
+        if (hrc != 0) {
+            return ffi_release_msg(slot, AMPK_ERR_ARG,
+                                   hrc == 2 ? "image hex length mismatch" : "invalid or short hex image");
         }
-        if (hex[nch] != '\0') return ffi_release_msg(slot, AMPK_ERR_ARG, "image hex length mismatch");
         ffi_hex_rows rows = {hex, (uint32_t)w};
         rc = ampk_image_embed_rows(m, ffi_hex_row, &rows, w, h, &emb, &dim, &e);
     } else {
@@ -495,3 +440,53 @@ int32_t ampk_ffi_image_embed_hex(int32_t handle, const char *hex, int32_t w, int
 int32_t ampk_ffi_image_embed_raw(int32_t handle, const uint8_t *rgb, int64_t byte_len, int32_t w, int32_t h) {
     return ffi_image_embed_common(handle, 0, NULL, rgb, byte_len, w, h);
 }
+#else /* __wasm__: ampk_wasm.c supplies the shipping browser/WASI API; keep link-audit stubs minimal. */
+static int32_t ffi_wasm_unsup(void) { return ffi_record_msg(AMPK_ERR_UNSUPPORTED, "unsupported on wasm32"); }
+int32_t ampk_ffi_open(const char *p, uint32_t w, uint32_t mc, uint32_t t, uint64_t c, uint32_t d) {
+    (void)p; (void)w; (void)mc; (void)t; (void)c; (void)d; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_close(int32_t h) { (void)h; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_prefill_hex(int32_t h, const char *x, int32_t n) {
+    (void)h; (void)x; (void)n; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_append(int32_t h, int32_t t) { (void)h; (void)t; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_reset(int32_t h, int32_t k) { (void)h; (void)k; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_vad_reset(int32_t h) { (void)h; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_sample(int32_t h, double a, int32_t b, double c, double d, double e, uint32_t f, uint32_t g) {
+    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_decode(int32_t h, double a, int32_t b, double c, double d, double e, uint32_t f, uint32_t g) {
+    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_sample_bits(int32_t h, uint32_t a, int32_t b, uint32_t c,
+                             uint32_t d, uint32_t e, uint32_t f, uint32_t g) {
+    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_decode_bits(int32_t h, uint32_t a, int32_t b, uint32_t c,
+                             uint32_t d, uint32_t e, uint32_t f, uint32_t g) {
+    (void)h; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_vocab(int32_t h) { (void)h; return 0; }
+int64_t ampk_ffi_logit_bits(int32_t h, int32_t i) { (void)h; (void)i; return (int64_t)ffi_wasm_unsup(); }
+int64_t ampk_ffi_embed_bits(int32_t h, int32_t i) { (void)h; (void)i; return (int64_t)ffi_wasm_unsup(); }
+int32_t ampk_ffi_token_len(int32_t h, int32_t t) { (void)h; (void)t; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_token_byte(int32_t h, int32_t t, int32_t i) { (void)h; (void)t; (void)i; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_tokenize_utf8(int32_t h, const char *s, int32_t l, uint32_t f) {
+    (void)h; (void)s; (void)l; (void)f; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_tok_out(int32_t h, int32_t i) { (void)h; (void)i; return ffi_wasm_unsup(); }
+int32_t ampk_ffi_audio_encode_hex(int32_t h, const char *x, int32_t n) {
+    (void)h; (void)x; (void)n; return ffi_wasm_unsup();
+}
+int64_t ampk_ffi_vad_step_hex(int32_t h, const char *x) { (void)h; (void)x; return (int64_t)ffi_wasm_unsup(); }
+int32_t ampk_ffi_image_embed_hex(int32_t h, const char *x, int32_t w, int32_t y) {
+    (void)h; (void)x; (void)w; (void)y; return ffi_wasm_unsup();
+}
+int32_t ampk_ffi_image_embed_raw(int32_t h, const uint8_t *r, int64_t l, int32_t w, int32_t y) {
+    (void)h; (void)r; (void)l; (void)w; (void)y; return ffi_wasm_unsup();
+}
+#endif /* !defined(__wasm__) */
+
+#if defined(__clang__) && !defined(__wasm__)
+#pragma clang attribute pop
+#endif

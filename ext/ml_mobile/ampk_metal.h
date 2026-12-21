@@ -248,6 +248,41 @@ AMPK_MTL_INTERNAL void ampk_metal_close(ampk_model *m);
 /* Shared freestanding Typed Alien-S buffer-limit & optional allowance-overflow check (metal_meta_native.o). */
 AMPK_MTL_INTERNAL int64_t ampk_mtl_init_check_bufs(const void *tens, int64_t tlen, void *lim_io,
                                                    int64_t llen, int64_t r5_off, int64_t max_buf);
+/* Wave E3 portable Metal metadata & footprint leaves (metal_e3_native.o). */
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_strcmp(const void *a, const void *b);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_fp_over_limit(int64_t allow, int64_t map_w, int64_t fp_before, int64_t fp_after);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_fill_stats_hdr(void *st, int64_t slen, const void *qe, int64_t qlen,
+                                                     const void *io32, int64_t ilen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_argmax_f32_bits(const void *logits, int64_t llen, void *out8, int64_t olen,
+                                                      int64_t vocab);
+/* Wave E3 Apple Metal probe, view, and 14-opcode STEP dispatch leaves (metal_apple_e3_native.o). */
+typedef struct {
+    ampk_mtl_op_args a;
+    uint64_t r2_off, r3_off, r0_gpu_off, kv_layer_stride, kv_side_stride, kv_head_stride;
+    uint32_t kv_row_bytes, emb, heads, kvh, hd, rope_mode, kv_fmt, pos, n_rows, pad_m;
+    uint32_t pipe, gx, gy, tx, w_sp, aux_sp, w_vid, aux_vid;
+    uint8_t op64[64];
+} ampk_mtl_e3_op_desc;
+typedef struct {
+    uint64_t row_off, gpu_off, r4_off, log_off;
+    uint32_t row_str, n, dt, d0, d1, lay;
+    uint64_t wq, ws;
+} ampk_mtl_e3_logits_in;
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_verify_ftz_probe(const void *qe, int64_t qlen, const void *ou, int64_t olen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_verify_class2_mul(const void *qe, int64_t qlen, int64_t got_bits);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_prep_argmax_probe(void *lg, int64_t llen, void *out16, int64_t olen,
+                                                        int64_t c, int64_t mode);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_verify_prims_probe(const void *ib, int64_t ilen, const void *out_u, int64_t olen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_resolve_buf_view(const void *views, int64_t vlen, const void *memplan,
+                                                       int64_t mlen, void *io24, int64_t ilen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_resolve_ten_view(const void *views, int64_t vlen, const void *ten_sec,
+                                                       int64_t tlen, void *io56, int64_t ilen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_op_pass1(const void *views, int64_t vlen, const void *memplan, int64_t mlen,
+                                               void *dsc, int64_t dlen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_op_pass2(const void *views, int64_t vlen, const void *ten_sec, int64_t tlen,
+                                               void *dsc, int64_t dlen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_build_logits_args(const void *in72, int64_t ilen, void *out288, int64_t olen);
+AMPK_MTL_INTERNAL int64_t ampk_mtl_e3_fill_probe_buf(void *wb, int64_t wlen, int64_t mode);
 #endif
 
 /* Shared Section 6.2 open-probe & CI-oracle vector generators (single source of truth between
