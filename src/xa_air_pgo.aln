@@ -1,0 +1,927 @@
+;;; src/xa_air_pgo.aln -- Proof-safe Profile-Guided Optimization (ALNPGO1) core module.
+;;; Clean-room design inspired by anthropics/rattle (https://github.com/anthropics/rattle,
+;;; Anthropic PBC, Apache-2.0) and Pettis & Hansen (PLDI 1990). Zero verbatim code copying.
+;; Immutable 13-slot PGO sidecar: #(active-p fn-m edge-m blk-m br-m mfn medge mblk mbr anchor ufuns cap ngset).
+(def- xa-pgo-mk (fn-m edge-m blk-m br-m mfn medge mblk mbr anchor ufuns cap) (vec (or (not (null cap)) (fx> mfn 0) (fx> medge 0) (fx> mblk 0) (fx> mbr 0)) fn-m edge-m blk-m br-m mfn medge mblk mbr anchor ufuns cap nil))
+;; True when `pgo` activates the materialized route (positive replay heat OR mark-capture mode).
+(def xa-pgo-active-p (pgo) (and (vecp pgo) (not (null (at pgo 0)))))
+;; True when `pgo` carries positive replay profile heat (distinct from capture-only sidecars).
+(def xa-pgo-replay-p (pgo) (and (vecp pgo) (or (fx> (at pgo 5) 0) (fx> (at pgo 6) 0) (fx> (at pgo 7) 0) (fx> (at pgo 8) 0))))
+;; Return function heat bucket map (slot 1) from `pgo` sidecar.
+(def xa-pgo-fn-map (pgo) (at pgo 1))
+;; Return mark-capture tuple `(nonce rem-b rem-r)` (slot 11), or `nil`.
+(def xa-pgo-cap (pgo) (if (vecp pgo) (at pgo 11) nil))
+;; True iff `pgo` is running in `--pgo-emit-marks` capture mode.
+(def xa-pgo-capture-p (pgo) (and (vecp pgo) (not (null (at pgo 11)))))
+;; Attach immutable declared user-function name set onto `pgo`; discard inactive non-capture sidecars immediately (I2).
+(def xa-pgo-with-funs (pgo funs) (if (not (xa-pgo-active-p pgo)) nil (vec-set pgo 10 (if (mapp funs) (map-fold (lambda (acc k _v) (put acc (if (stringp k) k (str k)) t)) (map) funs) nil))))
+;; Collect `noguard` function names from `fns` (unwrapping `'ptw-l` pairs) into set `m` (`R2-03`).
+(def- xa-pgo-collect-ng (fns m) (if (null fns) m (let* ((x (car fns)) (fn (if (and (pairp x) (eq (car x) 'ptw-l)) (cdr x) x))) (xa-pgo-collect-ng (cdr fns) (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard") (put m (str (xa-air-fn-name fn)) t) m)))))
+;; Attach `noguard` function-name set onto `pgo` (slot 12) for Tier-3 runtime exclusion (`R2-03`).
+(def xa-pgo-with-noguard (pgo fns) (if (not (xa-pgo-replay-p pgo)) pgo (vec-set pgo 12 (xa-pgo-collect-ng fns (or (at pgo 12) (map))))))
+;; Populate `noguard` exclusion set on `cmod`'s PGO sidecar when replay is active (zero overhead otherwise).
+(def xa-pgo-cmod-with-noguard (cmod fns) (let ((p (xa-cmod-pgo cmod))) (if (xa-pgo-replay-p p) (xa-cmod-set-pgo cmod (xa-pgo-with-noguard p fns)) cmod)))
+;; Update ONLY remaining `(rem-b rem-r)` in `cap`, preserving all replay fields bit-identically.
+(def xa-pgo-cap-with-rem (pgo rem-b rem-r) (if (not (xa-pgo-capture-p pgo)) pgo (vec-set pgo 11 (list (car (at pgo 11)) rem-b rem-r))))
+;; Log2 bucket helper: `bucket(0) = 0`, `bucket(n >= 1) = min(60, 1 + floor(log2(n)))`.
+(def- xa-pgo-bkt-loop (v b) (if (or (fx<= v 1) (fx>= b 60)) b (xa-pgo-bkt-loop (fxshr v 1) (fx+ b 1))))
+;; Scale-relative hot/very-hot/cold thresholds (Section 3.1).
+(def- xa-pgo-hot-fn-p (pgo bk) (let ((mf (at pgo 5))) (and (fx>= mf 2) (fx>= bk 2) (fx>= bk (fx- mf 4)))))
+;; True when bucket `bk` qualifies as very-hot (`max_fn >= 3, bk >= max(3, max_fn - 2)`).
+(def xa-pgo-very-hot-fn-p (pgo bk) (let ((mf (at pgo 5))) (and (fx>= mf 3) (fx>= bk 3) (fx>= bk (fx- mf 2)))))
+;; True when `bk == 0` under a profile with `max_fn >= 4` (explicitly cold).
+(def- xa-pgo-cold-fn-p (pgo bk) (and (fx>= (at pgo 5) 4) (fx= bk 0)))
+;; Belt-and-suspenders runtime exclusion check (`rt_` prefix or `noguard` attribute, Section 2.2).
+(def- xa-pgo-rt-fn-p (fn nm) (or (and (fx>= (len nm) 3) (string-eq-at nm 0 "rt_")) (and (not (null fn)) (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))))
+;; CLI capability probe for mixed-version wrapper defense (`--call xa-pgo-cli-probe --raw`).
+(def xa-pgo-cli-probe () "alnpgo1")
+;; Raise a prefixed fail-closed PGO error.
+(def- xa-pgo-err (msg) (error (cat "PGO error: " msg)))
+;; Raise a prefixed fail-closed PGO error annotated with 1-based line number `lno`.
+(def- xa-pgo-lerr (lno msg) (xa-pgo-err (cat "ALNPGO1 line " (str (fx+ lno 1)) ": " msg)))
+;; True when token `v` is a `--pgo-profile*` or `--verify-ir*` flag that must never be hidden as an option value.
+(def- xa-pgo-flag-tok-p (v) (and (stringp v) (or (equal v "--pgo-profile") (equal v "--verify-ir") (and (fx>= (len v) 14) (string-eq-at v 0 "--pgo-profile=")) (and (fx>= (len v) 12) (string-eq-at v 0 "--verify-ir=")))))
+;; Scan post-`--` argv for `--pgo-profile` (space or `=` form) and EVERY `--verify-ir` occurrence (Section 6.1).
+(def- xa-cli-pgo-scan-loop (av idx path pgo-idx vc vfirst vbad skip-obj-vals)
+  (if (not (pairp av)) (list nil path pgo-idx vc vfirst vbad)
+    (let ((a (car av)) (rest (cdr av)))
+      (cond ((not (stringp a)) (xa-cli-pgo-scan-loop rest (fx+ idx 1) path pgo-idx vc vfirst vbad skip-obj-vals))
+            ((equal a "--verify-ir") (xa-cli-pgo-scan-loop rest (fx+ idx 1) path pgo-idx (fx+ vc 1) (and vfirst (fx= idx 0) (fx= vc 0)) vbad skip-obj-vals))
+            ((and (fx>= (len a) 12) (string-eq-at a 0 "--verify-ir=")) (xa-cli-pgo-scan-loop rest (fx+ idx 1) path pgo-idx vc nil t skip-obj-vals))
+            ((equal a "--pgo-profile")
+             (cond ((fx>= pgo-idx 0) (list "duplicate --pgo-profile flag" nil pgo-idx vc vfirst vbad))
+                   ((or (not (pairp rest)) (not (stringp (car rest))) (fx= (len (car rest)) 0) (fx= (at (car rest) 0) 45)) (list "missing or option-like --pgo-profile path (use --pgo-profile=<path>)" nil idx vc vfirst vbad))
+                   (t (xa-cli-pgo-scan-loop (cdr rest) (fx+ idx 2) (car rest) idx vc vfirst vbad skip-obj-vals))))
+            ((and (fx>= (len a) 14) (string-eq-at a 0 "--pgo-profile="))
+             (let ((v (sub a 14 (len a))))
+               (cond ((fx>= pgo-idx 0) (list "duplicate --pgo-profile flag" nil pgo-idx vc vfirst vbad)) ((fx= (len v) 0) (list "empty --pgo-profile path" nil idx vc vfirst vbad)) (t (xa-cli-pgo-scan-loop rest (fx+ idx 1) v idx vc vfirst vbad skip-obj-vals)))))
+            ((and skip-obj-vals (xa-ffi-cli-obj-val-flag-p a))
+             (cond ((not (pairp rest)) (list nil path pgo-idx vc vfirst vbad))
+                   ((xa-pgo-flag-tok-p (car rest)) (list (cat "flag-like value cannot hide " (car rest)) nil idx vc vfirst vbad))
+                   (t (xa-cli-pgo-scan-loop (cdr rest) (fx+ idx 2) path pgo-idx vc vfirst vbad skip-obj-vals))))
+            (t (xa-cli-pgo-scan-loop rest (fx+ idx 1) path pgo-idx vc vfirst vbad skip-obj-vals))))))
+;; Reject any `--pgo-profile` flag after `--` (shared guard for non-PGO routes).
+(def xa-cli-pgo-reject-if-present () (!io !try) (let ((sc (xa-cli-pgo-scan-loop (xa-cli-argv-after-dd) 0 nil -1 0 t nil nil))) (if (or (not (null (nth 0 sc))) (fx>= (nth 2 sc) 0)) (xa-pgo-err "--pgo-profile is not supported on this route") nil)))
+;; Portable bounded single-descriptor file read (`<= sz + 1`, stopping on first excess growth byte, Section 3.4).
+(def- xa-pgo-read-fd-loop (fd sz total acc) (!io !fs-ro !try)
+  (let* ((rem (fx- (fx+ sz 1) total)) (bv (sys-fd-read-bytes fd (if (fx< rem 65536) rem 65536))) (n (if (u8-vecp bv) (u8-vec-len bv) -1)))
+    (cond ((fx< n 0) (xa-pgo-err "read failed")) ((fx= n 0) (cons total (bytes-concat (reverse acc))))
+          ((fx> (fx+ total n) sz) (xa-pgo-err "profile grew during read")) (t (xa-pgo-read-fd-loop fd sz (fx+ total n) (cons (bytes-from-tvec bv 0 n) acc))))))
+;; Check whether `s` contains a NUL byte (`0x00`).
+(def- xa-pgo-str-has-nul-p (s i n) (cond ((fx>= i n) nil) ((fx= (at s i) 0) t) (t (xa-pgo-str-has-nul-p s (fx+ i 1) n))))
+;; Check whether `s` contains disallowed control bytes (`< 0x20`, `0x7F`, and when `hi` also `>= 0x80` for strict ASCII).
+(def- xa-pgo-bad-byte-p (s i n hi) (if (fx>= i n) nil (let ((b (at s i))) (if (or (fx< b 32) (if hi (fx>= b 127) (fx= b 127))) t (xa-pgo-bad-byte-p s (fx+ i 1) n hi)))))
+;; Parse uppercase hex digit `0-9`/`A-F`, or `-1`.
+(def- xa-pgo-hex-up (c) (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1)))
+;; Return UTF-8 byte sequence length `1..4` at `s[i..n)`, or `0` on overlong/surrogate/out-of-range/truncated bytes.
+(def- xa-pgo-utf8-len (s i n)
+  (let ((b0 (at s i)))
+    (cond ((fx< b0 128) 1) ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (fx= (fxand (at s (fx+ i 1)) 192) 128)) 2)
+          ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n) (fx= (fxand (at s (fx+ i 1)) 192) 128) (fx= (fxand (at s (fx+ i 2)) 192) 128) (not (or (and (fx= b0 224) (fx< (at s (fx+ i 1)) 160)) (and (fx= b0 237) (fx>= (at s (fx+ i 1)) 160))))) 3)
+          ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n) (fx= (fxand (at s (fx+ i 1)) 192) 128) (fx= (fxand (at s (fx+ i 2)) 192) 128) (fx= (fxand (at s (fx+ i 3)) 192) 128) (not (or (and (fx= b0 240) (fx< (at s (fx+ i 1)) 144)) (and (fx= b0 244) (fx>= (at s (fx+ i 1)) 144))))) 4)
+          (t 0))))
+;; Strict UTF-8 validator rejecting overlong encodings, surrogates, and codepoints `> U+10FFFF`.
+(def- xa-pgo-valid-utf8-p (s i n) (if (fx>= i n) t (let ((k (xa-pgo-utf8-len s i n))) (if (fx> k 0) (xa-pgo-valid-utf8-p s (fx+ i k) n) nil))))
+;; Tail-recursive helper encoding bytes `s[i..n)` with minimal uppercase `%XX` (`0x21..0x7E \ {%}`).
+(def- xa-pgo-enc-loop (s i n acc)
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((b (at s i)))
+      (xa-pgo-enc-loop s (fx+ i 1) n (if (or (fx<= b 32) (fx= b 37) (fx>= b 127))
+        (cons (sub "0123456789ABCDEF" (fxand b 15) (fx+ (fxand b 15) 1)) (cons (sub "0123456789ABCDEF" (fxand (fxshr b 4) 15) (fx+ (fxand (fxshr b 4) 15) 1)) (cons "%" acc))) (cons (sub s i (fx+ i 1)) acc))))))
+;; Encode canonical symbol name `s` (`1..256` bytes) into minimal uppercase `%XX` token (`1..768` bytes).
+(def- xa-pgo-encode-name (s) (if (or (not (stringp s)) (fx= (len s) 0) (fx> (len s) 256) (xa-pgo-str-has-nul-p s 0 (len s))) nil (let ((enc (xa-pgo-enc-loop s 0 (len s) nil))) (if (fx> (len enc) 768) nil enc))))
+;; Tail-recursive helper decoding minimal uppercase `%XX` token `s[i..n)`.
+(def- xa-pgo-dec-loop (s i n out-len acc)
+  (cond ((fx> out-len 256) nil) ((fx>= i n) (if (fx= out-len 0) nil (bytes-concat (reverse acc))))
+        (t (let ((b (at s i)))
+             (cond ((fx= b 37) (if (fx> (fx+ i 3) n) nil (let ((hi (xa-pgo-hex-up (at s (fx+ i 1)))) (lo (xa-pgo-hex-up (at s (fx+ i 2)))))
+                                 (if (or (fx< hi 0) (fx< lo 0)) nil (let ((v (fxor (fxshl hi 4) lo))) (if (or (fx= v 0) (not (or (fx<= v 32) (fx= v 37) (fx>= v 127)))) nil (xa-pgo-dec-loop s (fx+ i 3) n (fx+ out-len 1) (cons (bytes-byte v) acc))))))))
+                   ((or (fx<= b 32) (fx>= b 127)) nil) (t (xa-pgo-dec-loop s (fx+ i 1) n (fx+ out-len 1) (cons (sub s i (fx+ i 1)) acc))))))))
+;; Decode minimal `%XX` token `tok` (`1..768` bytes -> `1..256` bytes).
+(def- xa-pgo-decode-name (tok) (if (or (not (stringp tok)) (fx= (len tok) 0) (fx> (len tok) 768)) nil (xa-pgo-dec-loop tok 0 (len tok) 0 nil)))
+;; Strict unsigned decimal integer parser (`0` or `[1-9][0-9]*`, `<= max-v`).
+(def- xa-pgo-parse-uint-loop (s i n acc max-v) (if (fx>= i n) acc (let ((c (at s i))) (if (or (fx< c 48) (fx> c 57)) -1 (let ((nv (fx+ (fx* acc 10) (fx- c 48)))) (if (fx> nv max-v) -1 (xa-pgo-parse-uint-loop s (fx+ i 1) n nv max-v)))))))
+;; Parse canonical unsigned integer `<= max-v` (`0` or `[1-9][0-9]*`), or `-1`.
+(def- xa-pgo-parse-uint (s max-v) (let ((n (if (stringp s) (len s) 0))) (if (or (fx= n 0) (and (fx> n 1) (fx= (at s 0) 48))) -1 (xa-pgo-parse-uint-loop s 0 n 0 max-v))))
+;; Parse fixed-width hex integer on `s[i..end)` (`allow-up = nil` lowercase only, `t` case-insensitive), or `-1`.
+(def- xa-pgo-parse-hex (s i end allow-up acc)
+  (if (fx>= i end) acc
+    (let* ((c (at s i)) (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) ((and allow-up (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1))))
+      (if (fx< d 0) -1 (xa-pgo-parse-hex s (fx+ i 1) end allow-up (fxor (fxshl acc 4) d))))))
+;; Parse exact 8-character lowercase hex `u32`, returning `-1` on invalid syntax.
+(def- xa-pgo-parse-hex8 (s) (if (and (stringp s) (fx= (len s) 8)) (xa-pgo-parse-hex s 0 8 nil 0) -1))
+;; Format 32-bit unsigned integer `v` as 8 lowercase hex characters (`sh = 28`, `acc = nil`).
+(def- xa-pgo-fmt-hex8-loop (v sh acc) (if (fx< sh 0) (bytes-concat (reverse acc)) (let ((d (fxand (fxshr v sh) 15))) (xa-pgo-fmt-hex8-loop v (fx- sh 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+;; Split `s` on single ASCII delimiter byte `sep`.
+(def- xa-pgo-split-byte (s sep pos n acc) (let ((idx (string-find s (bytes-byte sep) pos))) (if (fx< idx 0) (reverse (cons (sub s pos n) acc)) (xa-pgo-split-byte s sep (fx+ idx 1) n (cons (sub s pos idx) acc)))))
+;; Skip leading ASCII spaces (`0x20`).
+(def- xa-pgo-skip-sp (s i n) (if (and (fx< i n) (fx= (at s i) 32)) (xa-pgo-skip-sp s (fx+ i 1) n) i))
+;; Split `s[i..n)` on one or more ASCII spaces (`0x20`) into a token list.
+(def- xa-pgo-split-spaces (s i n acc) (let ((i0 (xa-pgo-skip-sp s i n))) (if (fx>= i0 n) (reverse acc) (let* ((sp (string-find s " " i0)) (e (if (fx< sp 0) n sp))) (xa-pgo-split-spaces s e n (cons (sub s i0 e) acc))))))
+;; Strip optional single trailing `\r` strictly when the line ended with `\n` (`has-lf`, Section 3.2).
+(def- xa-pgo-strip-cr (s has-lf) (let ((n (len s))) (if (and has-lf (fx> n 0) (fx= (at s (fx- n 1)) 13)) (sub s 0 (fx- n 1)) s)))
+;; Linear FBIP `!i64-vec` parser for `nb` comma-separated 8-hex marks (slot `nb` = `1` on ok, `-1` on error, `O(nb)`).
+(def- xa-pgo-parse-marks-loop (toks (i i64) (nb i64) (mv !i64-vec)) -> !i64-vec
+  (cond ((null toks) (i64-vec-set mv nb (if (fx= i nb) 1 -1))) ((fx>= i nb) (i64-vec-set mv nb -1))
+        (t (let ((h (xa-pgo-parse-hex8 (car toks)))) (if (fx< h 0) (i64-vec-set mv nb -1) (xa-pgo-parse-marks-loop (cdr toks) (fx+ i 1) nb (i64-vec-set mv i h)))))))
+;; Linear FBIP `!i64-vec` parser for `nb` comma-separated block weights (`-` -> `-1`, `0..60`; slot `nb` = max or `-2` err).
+(def- xa-pgo-parse-bkts-loop (toks (i i64) (nb i64) (wv !i64-vec) (mb i64)) -> !i64-vec
+  (cond ((null toks) (i64-vec-set wv nb (if (fx= i nb) mb -2))) ((fx>= i nb) (i64-vec-set wv nb -2))
+        (t (let* ((tk (car toks)) (v (if (equal tk "-") -1 (xa-pgo-parse-uint tk 60))))
+             (if (and (not (equal tk "-")) (fx< v 0)) (i64-vec-set wv nb -2) (xa-pgo-parse-bkts-loop (cdr toks) (fx+ i 1) nb (i64-vec-set wv i v) (if (fx> v mb) v mb)))))))
+;; Scan and parse all body lines of an `ALNPGO1` file up to `65,536` lines (strict printable ASCII, `rt_` skipped from peaks).
+(def- xa-pgo-parse-lines-loop (txt pos n lno st)
+  (cond ((fx>= pos n) st) ((fx>= lno 65536) (xa-pgo-err "ALNPGO1 exceeds 65536 lines"))
+        (t (let* ((nl (string-find txt "\n" pos)) (end (if (fx< nl 0) n nl)) (np (if (fx< nl 0) n (fx+ nl 1))) (ln (xa-pgo-strip-cr (sub txt pos end) (fx>= nl 0))) (ll (len ln))
+                  (st1 (if (xa-pgo-bad-byte-p ln 0 ll t) (xa-pgo-lerr lno "non-ASCII or control byte")
+                         (let ((i0 (xa-pgo-skip-sp ln 0 ll)))
+                           (if (or (fx>= i0 ll) (fx= (at ln i0) 35)) st
+                             (let* ((toks (xa-pgo-split-spaces ln i0 ll nil)) (kind (car toks)) (nt (xa-list-len toks)))
+                               (cond
+                                 ((equal kind "f") (if (not (fx= nt 3)) (xa-pgo-lerr lno "bad f arity")
+                                    (let ((nm (xa-pgo-decode-name (nth 1 toks))) (bk (xa-pgo-parse-uint (nth 2 toks) 60)) (fm (at st 0)) (nf (at st 8)))
+                                      (cond ((or (null nm) (fx< bk 0)) (xa-pgo-lerr lno "bad f token")) ((has fm nm) (xa-pgo-lerr lno "duplicate f record")) ((fx>= nf 32768) (xa-pgo-lerr lno "f cap exceeded"))
+                                            (t (vec-set (vec-set (vec-set st 0 (put fm nm bk)) 4 (if (and (not (xa-pgo-rt-fn-p nil nm)) (fx> bk (at st 4))) bk (at st 4))) 8 (fx+ nf 1)))))))
+                                 ((equal kind "c") (if (not (fx= nt 4)) (xa-pgo-lerr lno "bad c arity")
+                                    (let ((u (xa-pgo-decode-name (nth 1 toks))) (v (xa-pgo-decode-name (nth 2 toks))) (bk (xa-pgo-parse-uint (nth 3 toks) 60)) (em (at st 1)) (nc (at st 10)))
+                                      (cond ((or (null u) (null v) (fx< bk 0)) (xa-pgo-lerr lno "bad c token")) ((fx>= nc 65536) (xa-pgo-lerr lno "c cap exceeded"))
+                                            (t (let ((um (or (get em u) (map)))) (if (has um v) (xa-pgo-lerr lno "duplicate c record")
+                                                 (vec-set (vec-set (vec-set st 1 (put em u (put um v bk))) 5 (if (and (not (xa-pgo-rt-fn-p nil u)) (not (xa-pgo-rt-fn-p nil v)) (fx> bk (at st 5))) bk (at st 5))) 10 (fx+ nc 1)))))))))
+                                 ((equal kind "b") (if (or (not (fx= nt 6)) (fx= (len (at st 12)) 0)) (xa-pgo-lerr lno "bad b record or missing anchor")
+                                    (let ((nm (xa-pgo-decode-name (nth 1 toks))) (sh (xa-pgo-parse-hex8 (nth 2 toks))) (nblks (xa-pgo-parse-uint (nth 3 toks) 4096)) (bm (at st 2)) (nb (at st 9)))
+                                      (cond ((or (null nm) (fx< sh 0) (fx<= nblks 0)) (xa-pgo-lerr lno "bad b header")) ((has bm nm) (xa-pgo-lerr lno "duplicate b record")) ((fx>= nb 32768) (xa-pgo-lerr lno "b cap exceeded"))
+                                            (t (let* ((wt (xa-pgo-split-byte (nth 4 toks) 44 0 (len (nth 4 toks)) nil)) (mt (xa-pgo-split-byte (nth 5 toks) 44 0 (len (nth 5 toks)) nil))
+                                                      (wv (xa-pgo-parse-bkts-loop wt 0 nblks (i64-vec-make (fx+ nblks 1) -1) 0)) (mb (i64-vec-ref wv nblks))
+                                                      (mv (if (fx< mb 0) (i64-vec-make 1 -1) (xa-pgo-parse-marks-loop mt 0 nblks (i64-vec-make (fx+ nblks 1) 0)))))
+                                                 (if (or (fx< mb 0) (not (fx= (i64-vec-ref mv nblks) 1))) (xa-pgo-lerr lno "bad b weights or marks")
+                                                   (vec-set (vec-set (vec-set st 2 (put bm nm (vec sh nblks mv wv))) 6 (if (and (not (xa-pgo-rt-fn-p nil nm)) (fx> mb (at st 6))) mb (at st 6))) 9 (fx+ nb 1)))))))))
+                                 ((equal kind "e") (if (or (not (fx= nt 5)) (fx= (len (at st 12)) 0)) (xa-pgo-lerr lno "bad e record or missing anchor")
+                                    (let ((nm (xa-pgo-decode-name (nth 1 toks))) (sm (xa-pgo-parse-hex8 (nth 2 toks))) (dm (xa-pgo-parse-hex8 (nth 3 toks))) (eb (xa-pgo-parse-uint (nth 4 toks) 60)) (brm (at st 3)) (ne (at st 11)))
+                                      (cond ((or (null nm) (fx< sm 0) (fx< dm 0) (fx< eb 0)) (xa-pgo-lerr lno "bad e token")) ((fx>= ne 65536) (xa-pgo-lerr lno "e cap exceeded"))
+                                            (t (let* ((old (get brm nm)) (fr (or old (cons (map) nil))) (dk (cat (nth 2 toks) ":" (nth 3 toks))))
+                                                 (if (has (car fr) dk) (xa-pgo-lerr lno "duplicate e record")
+                                                   (vec-set (vec-set (vec-set (vec-set st 3 (put brm nm (cons (put (car fr) dk t) (cons (vec sm dm eb) (cdr fr))))) 7 (if (and (not (xa-pgo-rt-fn-p nil nm)) (fx> eb (at st 7))) eb (at st 7))) 11 (fx+ ne 1)) 13 (if (null old) (cons nm (at st 13)) (at st 13))))))))))
+                                 (t (xa-pgo-lerr lno (cat "unknown ALNPGO1 kind: " kind))))))))))
+             (xa-pgo-parse-lines-loop txt np n (fx+ lno 1) st1)))))
+;; Finalize branch-edge lists per function in `O(E)` without sorting keys.
+(def- xa-pgo-finish-br-loop (ks brm acc) (if (null ks) acc (let ((k (car ks))) (xa-pgo-finish-br-loop (cdr ks) brm (put acc k (reverse (cdr (get brm k))))))))
+;; Parse optional unique `unit=` and `anchor=` header tokens in either order with exact physical line reporting (Section 3.2).
+(def- xa-pgo-parse-hdr-kvs (toks seen-u anchor lno)
+  (if (null toks) anchor
+    (let ((tk (car toks)))
+      (cond ((and (fx> (len tk) 5) (string-eq-at tk 0 "unit=")) (if (or seen-u (not (xa-set-has (sub tk 5 (len tk)) " cycles samples ns calls buckets "))) (xa-pgo-lerr lno "invalid or duplicate ALNPGO1 unit=") (xa-pgo-parse-hdr-kvs (cdr toks) t anchor lno)))
+            ((and (fx> (len tk) 7) (string-eq-at tk 0 "anchor=")) (let ((a (sub tk 7 (len tk)))) (if (or (fx> (len anchor) 0) (not (xa-set-has a " x64-m4b a64 wasm32 "))) (xa-pgo-lerr lno "invalid or duplicate ALNPGO1 anchor=") (xa-pgo-parse-hdr-kvs (cdr toks) seen-u a lno))))
+            (t (xa-pgo-lerr lno (cat "invalid ALNPGO1 header token: " tk)))))))
+;; Advance past leading blank and `#` comment lines to find the mandatory `alnpgo 1` header (strict ASCII).
+(def- xa-pgo-find-hdr (txt pos n lno)
+  (cond ((fx>= pos n) (xa-pgo-err "missing ALNPGO1 header")) ((fx>= lno 65536) (xa-pgo-err "ALNPGO1 exceeds 65536 lines"))
+        (t (let* ((nl (string-find txt "\n" pos)) (end (if (fx< nl 0) n nl)) (np (if (fx< nl 0) n (fx+ nl 1))) (ln (xa-pgo-strip-cr (sub txt pos end) (fx>= nl 0))) (ll (len ln)))
+             (if (xa-pgo-bad-byte-p ln 0 ll t) (xa-pgo-lerr lno "non-ASCII or control byte in ALNPGO1 header")
+               (let ((i0 (xa-pgo-skip-sp ln 0 ll))) (if (or (fx>= i0 ll) (fx= (at ln i0) 35)) (xa-pgo-find-hdr txt np n (fx+ lno 1)) (list (xa-pgo-split-spaces ln i0 ll nil) np (fx+ lno 1)))))))))
+;; Parse canonical `ALNPGO1` text from string `txt` (Section 3.2).
+(def- xa-pgo-parse-alnpgo (txt)
+  (let ((n (len txt)))
+    (if (or (fx= n 0) (fx> n 4194304) (xa-pgo-str-has-nul-p txt 0 n)) (xa-pgo-err "bad ALNPGO1 size/NUL")
+      (let* ((hr (xa-pgo-find-hdr txt 0 n 0)) (ht (nth 0 hr)) (hlno (fx- (nth 2 hr) 1)))
+        (if (or (fx< (xa-list-len ht) 2) (not (equal (nth 0 ht) "alnpgo")) (not (equal (nth 1 ht) "1"))) (xa-pgo-lerr hlno "invalid ALNPGO1 header")
+          (let* ((anchor (xa-pgo-parse-hdr-kvs (cdr (cdr ht)) nil "" hlno)) (st (xa-pgo-parse-lines-loop txt (nth 1 hr) n (nth 2 hr) (vec (map) (map) (map) (map) 0 0 0 0 0 0 0 0 anchor nil))))
+            (xa-pgo-mk (at st 0) (at st 1) (at st 2) (xa-pgo-finish-br-loop (at st 13) (at st 3) (map)) (at st 4) (at st 5) (at st 6) (at st 7) anchor nil nil)))))))
+;; Skip JSON whitespace (` `, `\t`, `\n`, `\r`) for live `--profile-json` (Section 3.3).
+(def- xa-pgo-jws (s i n) (if (fx>= i n) i (let ((b (at s i))) (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (xa-pgo-jws s (fx+ i 1) n) i))))
+;; Encode Unicode codepoint `1..0x10FFFF` as minimal UTF-8 bytes.
+(def- xa-pgo-jutf8-cp (cp)
+  (cond ((fx< cp 128) (bytes-byte cp)) ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+        ((fx< cp 65536) (bytes-concat (list (bytes-byte (fxor 224 (fxshr cp 12))) (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63))))))
+        (t (bytes-concat (list (bytes-byte (fxor 240 (fxshr cp 18))) (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63))) (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63))))))))
+;; Parse JSON string validating UTF-8 and decoding `\uXXXX` including UTF-16 surrogate pairs.
+(def- xa-pgo-jstr-loop (s i n acc)
+  (if (fx>= i n) (xa-pgo-err "unterminated JSON string")
+    (let ((b (at s i)))
+      (cond ((fx= b 34) (cons (bytes-concat (reverse acc)) (fx+ i 1))) ((fx< b 32) (xa-pgo-err "unescaped JSON control"))
+            ((fx= b 92) (if (fx>= (fx+ i 1) n) (xa-pgo-err "truncated JSON escape")
+               (let* ((e (at s (fx+ i 1))) (es (cond ((fx= e 34) "\"") ((fx= e 92) "\\") ((fx= e 47) "/") ((fx= e 98) (bytes-byte 8)) ((fx= e 102) (bytes-byte 12)) ((fx= e 110) "\n") ((fx= e 114) "\r") ((fx= e 116) "\t") (t nil))))
+                 (cond ((not (null es)) (xa-pgo-jstr-loop s (fx+ i 2) n (cons es acc)))
+                       ((fx= e 117) (let ((cp (if (fx> (fx+ i 6) n) -1 (xa-pgo-parse-hex s (fx+ i 2) (fx+ i 6) t 0))))
+                          (cond ((fx<= cp 0) (xa-pgo-err "invalid JSON \\u escape"))
+                                ((and (fx>= cp 55296) (fx<= cp 56319))
+                                 (if (and (fx<= (fx+ i 12) n) (fx= (at s (fx+ i 6)) 92) (fx= (at s (fx+ i 7)) 117))
+                                   (let ((lo (xa-pgo-parse-hex s (fx+ i 8) (fx+ i 12) t 0)))
+                                     (if (and (fx>= lo 56320) (fx<= lo 57343)) (xa-pgo-jstr-loop s (fx+ i 12) n (cons (xa-pgo-jutf8-cp (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))) acc)) (xa-pgo-err "invalid JSON low surrogate")))
+                                   (xa-pgo-err "unpaired JSON high surrogate")))
+                                ((and (fx>= cp 56320) (fx<= cp 57343)) (xa-pgo-err "unpaired JSON low surrogate"))
+                                (t (xa-pgo-jstr-loop s (fx+ i 6) n (cons (xa-pgo-jutf8-cp cp) acc))))))
+                       (t (xa-pgo-err "invalid JSON escape"))))))
+            (t (let ((k (xa-pgo-utf8-len s i n))) (if (fx> k 0) (xa-pgo-jstr-loop s (fx+ i k) n (cons (sub s i (fx+ i k)) acc)) (xa-pgo-err "invalid UTF-8 in JSON string"))))))))
+;; Compare 20-digit decimal string at `s[i..i+20)` against `"18446744073709551615"`.
+(def- xa-pgo-u64-gt-max-l (s i k) (if (fx>= k 20) nil (let ((a (at s (fx+ i k))) (b (at "18446744073709551615" k))) (cond ((fx> a b) t) ((fx< a b) nil) (t (xa-pgo-u64-gt-max-l s i (fx+ k 1)))))))
+;; Strict JSON u64 integer scanner enforcing `<= 18446744073709551615` and saturating `>= 2^59` before `* 10`.
+(def- xa-pgo-juint-loop (s i n acc digs)
+  (if (fx>= i n) (list acc i digs)
+    (let ((b (at s i))) (if (and (fx>= b 48) (fx<= b 57))
+      (xa-pgo-juint-loop s (fx+ i 1) n (if (fx>= acc 57646075230342349) 576460752303423488 (let ((v (fx+ (fx* acc 10) (fx- b 48)))) (if (fx>= v 576460752303423488) 576460752303423488 v))) (fx+ digs 1)) (list acc i digs)))))
+;; Parse one JSON profile entry (`fn`, `cycles`, `calls`, optional `ns`), rejecting duplicates and u64 overflow.
+(def- xa-pgo-jentry-loop (s i n seen obj first-p)
+  (let ((i1 (xa-pgo-jws s i n)))
+    (cond ((fx>= i1 n) (xa-pgo-err "unterminated JSON entry")) ((fx= (at s i1) 125) (cons obj (fx+ i1 1)))
+          (t (let* ((i2 (cond (first-p i1) ((fx= (at s i1) 44) (xa-pgo-jws s (fx+ i1 1) n)) (t (xa-pgo-err "expected ,"))))
+                    (_q (if (or (fx>= i2 n) (not (fx= (at s i2) 34))) (xa-pgo-err "expected key") nil)) (kp (xa-pgo-jstr-loop s (fx+ i2 1) n nil)) (key (car kp))
+                    (i3 (xa-pgo-jws s (cdr kp) n)) (_c (if (or (fx>= i3 n) (not (fx= (at s i3) 58))) (xa-pgo-err "expected :") nil)) (i4 (xa-pgo-jws s (fx+ i3 1) n)))
+               (cond ((has seen key) (xa-pgo-err (cat "duplicate JSON key: " key)))
+                     ((equal key "fn") (if (or (fx>= i4 n) (not (fx= (at s i4) 34))) (xa-pgo-err "fn must be string") (let ((vp (xa-pgo-jstr-loop s (fx+ i4 1) n nil))) (xa-pgo-jentry-loop s (cdr vp) n (put seen key t) (put obj key (car vp)) nil))))
+                     ((xa-set-has key " cycles calls ns ")
+                      (if (or (fx>= i4 n) (fx< (at s i4) 48) (fx> (at s i4) 57) (and (fx= (at s i4) 48) (fx< (fx+ i4 1) n) (fx>= (at s (fx+ i4 1)) 48) (fx<= (at s (fx+ i4 1)) 57))) (xa-pgo-err (cat "bad JSON int for " key))
+                        (let* ((np (xa-pgo-juint-loop s i4 n 0 0)) (ni (nth 1 np)) (dg (nth 2 np)))
+                          (cond ((or (fx> dg 20) (and (fx= dg 20) (xa-pgo-u64-gt-max-l s i4 0))) (xa-pgo-err "JSON u64 overflow"))
+                                ((and (fx< ni n) (or (fx= (at s ni) 46) (fx= (at s ni) 101) (fx= (at s ni) 69))) (xa-pgo-err "float count forbidden"))
+                                (t (xa-pgo-jentry-loop s ni n (put seen key t) (put obj key (nth 0 np)) nil))))))
+                     (t (xa-pgo-err (cat "unknown JSON key: " key)))))))))
+;; Collect validated JSON profile rows (`<= 32,768`) before choosing the single document metric.
+(def- xa-pgo-jarr-loop (s i n rows nf first-p)
+  (let ((i1 (xa-pgo-jws s i n)))
+    (cond ((fx>= i1 n) (xa-pgo-err "unterminated JSON array")) ((fx= (at s i1) 93) (cons (reverse rows) (fx+ i1 1)))
+          (t (let* ((i2 (cond (first-p i1) ((fx= (at s i1) 44) (xa-pgo-jws s (fx+ i1 1) n)) (t (xa-pgo-err "expected ,"))))
+                    (_o (if (or (fx>= i2 n) (not (fx= (at s i2) 123))) (xa-pgo-err "expected {") nil)) (ep (xa-pgo-jentry-loop s (fx+ i2 1) n (map) (map) t)) (obj (car ep)) (nm (get obj "fn")))
+               (cond ((or (not (stringp nm)) (fx= (len nm) 0) (fx> (len nm) 256)) (xa-pgo-err "bad JSON name")) ((not (or (has obj "cycles") (has obj "ns") (has obj "calls"))) (xa-pgo-err "JSON entry missing metric"))
+                     ((fx>= nf 32768) (xa-pgo-err "JSON profile exceeds 32768 records")) (t (xa-pgo-jarr-loop s (cdr ep) n (cons obj rows) (fx+ nf 1) nil))))))))
+;; Choose ONE document metric across all JSON rows: `cycles` if any > 0, else `ns` if any > 0, else `calls` (Section 3.3).
+(def- xa-pgo-jrows-metric (rows has-c has-n) (if (null rows) (cond (has-c "cycles") (has-n "ns") (t "calls")) (let ((o (car rows))) (xa-pgo-jrows-metric (cdr rows) (or has-c (fx> (or (get o "cycles") 0) 0)) (or has-n (fx> (or (get o "ns") 0) 0))))))
+;; Build `fn-map` and `mfn` from JSON rows under single document metric `mk`, skipping `rt_` from peak (`L-B3`).
+(def- xa-pgo-jrows-build (rows mk fm mfn)
+  (if (null rows) (xa-pgo-mk fm (map) (map) (map) mfn 0 0 0 "" nil nil)
+    (let* ((o (car rows)) (nm (get o "fn")) (v (or (get o mk) 0)) (bk (cond ((or (not (numberp v)) (<= v 0)) 0) ((>= v 576460752303423488) 60) (t (xa-pgo-bkt-loop v 1)))))
+      (if (has fm nm) (xa-pgo-err "duplicate JSON function") (xa-pgo-jrows-build (cdr rows) mk (put fm nm bk) (if (and (not (xa-pgo-rt-fn-p nil nm)) (fx> bk mfn)) bk mfn))))))
+;; Peek first non-blank, non-`#` line to see whether token 0 is `"alnpgo"` (never falling through on `alnpgo 2`).
+(def- xa-pgo-is-alnpgo-p (txt pos n)
+  (if (fx>= pos n) nil
+    (let* ((nl (string-find txt "\n" pos)) (end (if (fx< nl 0) n nl)) (np (if (fx< nl 0) n (fx+ nl 1))) (ln (xa-pgo-strip-cr (sub txt pos end) (fx>= nl 0))) (ll (len ln)) (i0 (xa-pgo-skip-sp ln 0 ll)))
+      (cond ((or (fx>= i0 ll) (fx= (at ln i0) 35)) (xa-pgo-is-alnpgo-p txt np n)) ((and (fx>= (fx- ll i0) 6) (string-eq-at ln i0 "alnpgo") (or (fx= (fx+ i0 6) ll) (fx= (at ln (fx+ i0 6)) 32))) t) (t nil)))))
+;; Scan `<= 65,536` stderr lines requiring exact count `== 1` starting with `{"profile":` (Section 3.3).
+(def- xa-pgo-find-json-line (txt pos n lno hit cnt)
+  (cond ((fx>= pos n) (if (fx= cnt 1) hit (xa-pgo-err "expected exactly one {\"profile\":...} JSON line"))) ((fx>= lno 65536) (xa-pgo-err "profile exceeds 65536 lines"))
+        (t (let* ((nl (string-find txt "\n" pos)) (end (if (fx< nl 0) n nl)) (np (if (fx< nl 0) n (fx+ nl 1))) (ln (xa-pgo-strip-cr (sub txt pos end) (fx>= nl 0))) (ll (len ln)) (i0 (xa-pgo-jws ln 0 ll)) (m (and (fx>= (fx- ll i0) 11) (string-eq-at ln i0 "{\"profile\":"))))
+             (xa-pgo-find-json-line txt np n (fx+ lno 1) (if m ln hit) (if m (fx+ cnt 1) cnt))))))
+;; Parse space-form `--pgo-profile <path>` in hosted object CLI (`src/xa_comp_mod_obj.aln`).
+(def xa-pgo-obj-cli-space (rest opts)
+  (cond ((has opts "pgo-profile") (cons rest (put opts "pgo-err" "duplicate --pgo-profile")))
+        ((or (null rest) (not (stringp (car rest))) (fx= (len (car rest)) 0) (fx= (at (car rest) 0) 45)) (cons rest (put opts "pgo-err" "missing or option-like --pgo-profile path (use --pgo-profile=<path>)")))
+        (t (cons (cdr rest) (put opts "pgo-profile" (car rest))))))
+;; Parse `=`-form `--pgo-profile=<path>` in hosted object CLI (`src/xa_comp_mod_obj.aln`).
+(def xa-pgo-obj-cli-eq (a opts) (let ((v (sub a 14 (len a)))) (cond ((has opts "pgo-profile") (put opts "pgo-err" "duplicate --pgo-profile")) ((fx= (len v) 0) (put opts "pgo-err" "empty --pgo-profile path")) (t (put opts "pgo-profile" v)))))
+;; Adapter B hosted object/Wasm32 PGO validation & loader (`src/xa_comp_mod_obj.aln`).
+(def xa-pgo-obj-cli-load (opts) (!io !fs !try)
+  (let* ((sc (xa-cli-pgo-scan-loop (xa-cli-argv-after-dd) 0 nil -1 0 t nil t)) (perr (or (nth 0 sc) (get opts "pgo-err"))))
+    (cond ((not (null perr)) (xa-pgo-err perr)) ((not (has opts "pgo-profile")) nil)
+          ((or (not (eq (get opts "o2") t)) (not (null (get opts "freestanding"))) (not (null (get opts "emit-lib-rt")))) (xa-pgo-err "--pgo-profile requires hosted -O2 (not freestanding or --emit-lib-rt)"))
+          ((and (get opts "saw-no-tc") (get opts "saw-strict-tc")) (xa-pgo-err "--strict-types and --no-typecheck cannot be combined with --pgo-profile")) (t (xa-pgo-load-direct (get opts "pgo-profile"))))))
+;; Load regular profile file (`O_NOFOLLOW | O_NONBLOCK | REGONLY`, `1..4,194,304` B) and parse `ALNPGO1` or `--profile-json`.
+(def xa-pgo-load-direct (path) (!io !fs !try)
+  (if (or (not (stringp path)) (fx= (len path) 0) (xa-pgo-bad-byte-p path 0 (len path) nil)) (xa-pgo-err "invalid profile path")
+    (let ((fd (fd-open path 448 0)))
+      (if (or (not (numberp fd)) (fx< fd 0)) (xa-pgo-err (cat "cannot open regular profile file: " path))
+        (let* ((res (xa-try (lambda () (let ((sz (fd-size fd))) (if (or (not (numberp sz)) (<= sz 0) (> sz 4194304)) (xa-pgo-err "profile size empty, invalid, or exceeds 4194304 bytes")
+                  (let ((pr (xa-pgo-read-fd-loop fd sz 0 nil))) (if (not (fx= (car pr) sz)) (xa-pgo-err "profile size changed during read") (cdr pr))))))))
+               (_cl (xa-try (lambda () (fd-close fd)))) (txt (if (eq (at res 0) 'ok) (at res 1) (error (str (at res 1))))) (n (if (stringp txt) (len txt) 0)))
+          (cond ((or (fx<= n 0) (fx> n 4194304) (xa-pgo-str-has-nul-p txt 0 n)) (xa-pgo-err "bad profile size/NUL"))
+                ((xa-pgo-is-alnpgo-p txt 0 n) (xa-pgo-parse-alnpgo txt))
+                (t (let* ((jt (xa-pgo-find-json-line txt 0 n 0 nil 0)) (jn (len jt)) (_n (if (or (fx> jn 4194304) (xa-pgo-str-has-nul-p jt 0 jn)) (xa-pgo-err "bad JSON size/NUL") nil)) (i0 (xa-pgo-jws jt 0 jn)))
+                     (if (or (fx>= i0 jn) (not (fx= (at jt i0) 123))) (xa-pgo-err "expected {")
+                       (let* ((i1 (xa-pgo-jws jt (fx+ i0 1) jn)) (_k (if (or (fx>= i1 jn) (not (fx= (at jt i1) 34))) (xa-pgo-err "expected profile key") nil))
+                              (kp (xa-pgo-jstr-loop jt (fx+ i1 1) jn nil)) (_kn (if (not (equal (car kp) "profile")) (xa-pgo-err "root key must be profile") nil))
+                              (i2 (xa-pgo-jws jt (cdr kp) jn)) (_c (if (or (fx>= i2 jn) (not (fx= (at jt i2) 58))) (xa-pgo-err "expected :") nil))
+                              (i3 (xa-pgo-jws jt (fx+ i2 1) jn)) (_a (if (or (fx>= i3 jn) (not (fx= (at jt i3) 91))) (xa-pgo-err "expected [") nil))
+                              (ar (xa-pgo-jarr-loop jt (fx+ i3 1) jn nil 0 t)) (i4 (xa-pgo-jws jt (cdr ar) jn)) (_e (if (or (fx>= i4 jn) (not (fx= (at jt i4) 125))) (xa-pgo-err "expected }") nil)))
+                         (if (fx< (xa-pgo-jws jt (fx+ i4 1) jn) jn) (xa-pgo-err "trailing JSON bytes") (let ((rows (car ar))) (xa-pgo-jrows-build rows (xa-pgo-jrows-metric rows nil nil) (map) 0)))))))))))))
+;; Adapter A: load and enforce exact `(eq o2-p t)`, `allow-p`, and `verify-policy` (`'no-verify` or `'verify-first`).
+(def xa-cli-pgo-load-checked (o2-p allow-p verify-policy) (!io !fs !try)
+  (let* ((sc (xa-cli-pgo-scan-loop (xa-cli-argv-after-dd) 0 nil -1 0 t nil nil)) (err (nth 0 sc)) (vc (nth 3 sc)))
+    (cond ((not (null err)) (xa-pgo-err err)) ((fx< (nth 2 sc) 0) nil) ((nth 5 sc) (xa-pgo-err "invalid --verify-ir=... flag"))
+          ((or (not (eq o2-p t)) (null allow-p)) (xa-pgo-err "--pgo-profile requires -O2 on a supported route"))
+          ((and (eq verify-policy 'no-verify) (fx> vc 0)) (xa-pgo-err "--verify-ir cannot be combined with --pgo-profile on this route"))
+          ((and (eq verify-policy 'verify-first) (fx> vc 0) (or (fx> vc 1) (not (nth 4 sc)))) (xa-pgo-err "--verify-ir must appear at most once as the first post-'--' argument"))
+          (t (xa-pgo-load-direct (nth 1 sc))))))
+;; Owner resolution & mixed-endpoint call-edge precedence (Section 4.1).
+(def- xa-pgo-owner-step (fn cur ufuns wleaf-rev steps)
+  (cond ((or (null cur) (fx<= steps 0) (null ufuns)) nil) ((has ufuns cur) cur)
+        (t (let* ((bt (if (not (null fn)) (xa-air-fn-bt-owner fn ufuns) nil)) (o1 (if (and (stringp bt) (not (equal bt cur))) bt nil))
+                  (o2 (if (not (null o1)) o1 (let ((io (if (not (null fn)) (xa-air-ipa-origin-name fn) nil))) (if (and (stringp io) (not (equal io cur))) io nil))))
+                  (o3 (cond ((not (null o2)) o2) ((mapp wleaf-rev) (get wleaf-rev cur)) (t nil))))
+             (cond ((or (null o3) (equal o3 cur)) nil) ((has ufuns o3) o3) (t (xa-pgo-owner-step nil o3 ufuns wleaf-rev (fx- steps 1))))))))
+;; Look up function heat bucket (`-1` if unprofiled or runtime/`noguard`).
+(def- xa-pgo-lookup-fn (pgo fn wleaf-rev)
+  (if (not (xa-pgo-replay-p pgo)) -1
+    (let ((nm (str (xa-air-fn-name fn))))
+      (if (xa-pgo-rt-fn-p fn nm) -1
+        (let* ((fm (at pgo 1)) (hit (get fm nm)) (ufuns (at pgo 10)))
+          (cond ((not (null hit)) hit) ((or (null ufuns) (has ufuns nm)) -1) (t (let ((own (xa-pgo-owner-step fn nm ufuns wleaf-rev 4))) (if (null own) -1 (or (get fm own) -1))))))))))
+;; Look up call-edge bucket `(u -> v)` in nested call-edge map `em`.
+(def- xa-pgo-edge-get (em u v) (let ((um (if (or (null u) (null v)) nil (get em u)))) (if (null um) nil (get um v))))
+;; Look up call-edge heat across exact and canonical-owner endpoints (`-1` if unprofiled or runtime/`noguard`).
+(def- xa-pgo-lookup-edge (pgo ufn u0 vfn v0 wleaf-rev)
+  (if (or (not (xa-pgo-replay-p pgo)) (xa-pgo-rt-fn-p ufn u0) (xa-pgo-rt-fn-p vfn v0)) -1
+    (let* ((em (at pgo 2)) (h0 (xa-pgo-edge-get em u0 v0)) (uf (at pgo 10)))
+      (if (not (null h0)) h0
+        (let* ((vo (if (or (null uf) (has uf v0)) nil (xa-pgo-owner-step vfn v0 uf wleaf-rev 4))) (h1 (if (null vo) nil (xa-pgo-edge-get em u0 vo))))
+          (if (not (null h1)) h1 (let* ((uo (if (or (null uf) (has uf u0)) nil (xa-pgo-owner-step ufn u0 uf wleaf-rev 4))) (h2 (if (null uo) nil (xa-pgo-edge-get em uo v0))))
+            (if (not (null h2)) h2 (or (if (or (null uo) (null vo)) nil (xa-pgo-edge-get em uo vo)) -1)))))))))
+;; Canonical real-opcode FNV-1a-32 byte hash step.
+(def- xa-pgo-fnv-b (h b) (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
+;; Hash 32-bit little-endian integer `v` into FNV-1a-32 state `h`.
+(def- xa-pgo-fnv-u32 (h v) (xa-pgo-fnv-b (xa-pgo-fnv-b (xa-pgo-fnv-b (xa-pgo-fnv-b h v) (fxshr v 8)) (fxshr v 16)) (fxshr v 24)))
+;; Hash raw bytes `s[i..n)` into FNV-1a-32 state `h`.
+(def- xa-pgo-fnv-str (h s i n) (if (fx>= i n) h (xa-pgo-fnv-str (xa-pgo-fnv-b h (at s i)) s (fx+ i 1) n)))
+;; Linear `!i64-vec` max-latch accumulation per header (`O(B + E)`, Section 4.2: ONE interval `[h, max_latch[h]]`, fixes `R2O-1`).
+(def- xa-pgo-depth-ml (rpo succs (idx i64) blocks blkidx rpo-rank (ml !i64-vec)) -> !i64-vec
+  (cond ((pairp succs) (let ((hr (xa-air-opt-rn-get rpo-rank (car succs)))) (xa-pgo-depth-ml rpo (cdr succs) idx blocks blkidx rpo-rank (if (and (not (null hr)) (fx<= hr idx) (fx> idx (i64-vec-ref ml hr))) (i64-vec-set ml hr idx) ml))))
+        ((null rpo) ml) (t (xa-pgo-depth-ml (cdr rpo) (xa-air-opt-blk-succs (vec-ref blocks (car rpo)) blkidx) (fx+ idx 1) blocks blkidx rpo-rank ml))))
+;; Convert per-header `max_latch` into one `+1 / -1` difference-array interval per loop header (`O(B)`).
+(def- xa-pgo-depth-diff (ml (h i64) (nr i64) (delta !i64-vec)) -> !i64-vec
+  (if (fx>= h nr) delta (let ((e (i64-vec-ref ml h)))
+    (xa-pgo-depth-diff ml (fx+ h 1) nr (if (fx< e h) delta (let (((d1 !i64-vec) (i64-vec-set delta h (fx+ (i64-vec-ref delta h) 1)))) (i64-vec-set d1 (fx+ e 1) (fx- (i64-vec-ref d1 (fx+ e 1)) 1))))))))
+;; Prefix-sum RPO loop depth clamped to `0..4` (Section 4.2) in place into `!i64-vec`.
+(def- xa-pgo-depth-pfx (delta (i i64) (nr i64) (cur i64) (out !i64-vec)) -> !i64-vec (if (fx>= i nr) out (let* ((nc (fx+ cur (i64-vec-ref delta i))) (dp (cond ((fx> nc 4) 4) ((fx< nc 0) 0) (t nc)))) (xa-pgo-depth-pfx delta (fx+ i 1) nr nc (i64-vec-set out i dp)))))
+;; Compute clamped `0..4` RPO loop depths in `O(B + E)` via one-interval-per-header difference array.
+(def- xa-pgo-rpo-depths (rpo blocks blkidx rr nr) (xa-pgo-depth-pfx (xa-pgo-depth-diff (xa-pgo-depth-ml rpo nil -1 blocks blkidx rr (i64-vec-make nr -1)) 0 nr (i64-vec-make (fx+ nr 1) 0)) 0 nr 0 (i64-vec-make nr 0)))
+;; Scan block instructions into an in-place 8-bucket Section 4.2 `!i64-vec` histogram and ordered direct-call list.
+(def- xa-pgo-blk-insts-scan (insts (i i64) (ni i64) (hist !i64-vec) calls)
+  (if (fx>= i ni) (cons hist (reverse calls))
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (n (len op))
+           (bk (cond ((xa-set-has op " call call.u h.mv.call ") 5) ((xa-set-has op " call.rt call.clo call.ext call.ext.raw ") 6)
+                     ((and (fx>= n 2) (string-eq-at op 0 "v.")) 7) ((xa-set-has op " l.alloc l.alloc.fill h.clo.new h.arena.enter h.arena.exit ") 4)
+                     ((and (fx>= n 2) (string-eq-at op 0 "l."))
+                      (cond ((xa-set-has op " l.add l.sub l.mul l.sdiv l.udiv l.srem l.urem l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.mulh l.umulh l.popcnt l.clz l.ctz l.bswap l.rotr32 l.zext l.sext l.trunc l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.bitcast l.val.bits l.val.from.i64 l.fix.word l.tag l.addr l.ptr.add l.ptr.to.i64 l.i64.to.ptr ") 0)
+                            ((xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp l.select ") 1) ((xa-set-has op " l.load l.load.imm l.load.vol l.load.acq l.load.sc l.loadx l.tc.load ") 2)
+                            ((xa-set-has op " l.store l.store.vol l.store.rel l.store.sc l.storex l.store.wb l.tc.store l.cas l.xchg l.xadd ") 3)
+                            ((or (xa-set-has op " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fmin l.fmax ") (and (fx>= n 6) (string-eq-at op 0 "l.cvt."))) 7) (t -1)))
+                     (t -1)))
+           ((h1 !i64-vec) (if (fx< bk 0) hist (let ((c0 (i64-vec-ref hist bk))) (i64-vec-set hist bk (if (fx< c0 255) (fx+ c0 1) 255)))))
+           (cn (if (fx= bk 5) (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
+      (xa-pgo-blk-insts-scan insts (fx+ i 1) ni h1 (if (stringp cn) (cons cn calls) calls)))))
+;; Hash 8-bucket instruction-family histogram `hist[0..7]` into FNV-1a-32 state `h`.
+(def- xa-pgo-fnv-hist (h hist i) (if (fx>= i 8) h (xa-pgo-fnv-hist (xa-pgo-fnv-b h (i64-vec-ref hist i)) hist (fx+ i 1))))
+;; Hash NUL-terminated direct call target names `calls` into FNV-1a-32 state `h`.
+(def- xa-pgo-fnv-calls (h calls) (if (null calls) h (let ((s (car calls))) (xa-pgo-fnv-calls (xa-pgo-fnv-b (xa-pgo-fnv-str h s 0 (len s)) 0) (cdr calls)))))
+;; Compute normative Section 4.2 per-RPO-block FNV-1a-32 marks in place into `!i64-vec`.
+(def- xa-pgo-fn-marks-loop (rpo (i i64) blocks blkidx depths (mv !i64-vec)) -> !i64-vec
+  (if (null rpo) mv
+    (let* ((bid (car rpo)) (blk (vec-ref blocks bid)) (attrs (xa-air-blk-attrs blk)) (dp (i64-vec-ref depths i))
+           (role (fxor (if (fx= bid 0) 1 0) (fxor (if (xa-air-v-has-attr-p attrs "loop-header") 2 0) (fxor (if (xa-air-v-has-attr-p attrs "handler") 4 0) (fxor (if (or (xa-air-v-has-attr-p attrs "cold") (xa-air-v-has-attr-p attrs "pwf-cold")) 8 0) (fxshl (if (fx> dp 4) 4 dp) 4))))))
+           (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (h0 (xa-pgo-fnv-b (xa-pgo-fnv-u32 (xa-pgo-fnv-b (xa-pgo-fnv-str (xa-pgo-fnv-b 2166136261 role) top 0 (len top)) 0) (xa-list-len (xa-air-opt-blk-succs blk blkidx))) 0))
+           (tc (if (xa-set-has top " tailcall tailcall.u tailcall.rt ") (xa-air-v-callee-name (xa-air-term-args tm)) nil))
+           (h1 (if (stringp tc) (xa-pgo-fnv-b (xa-pgo-fnv-str h0 tc 0 (len tc)) 0) h0)) (insts (xa-air-blk-insts blk)) (sc (xa-pgo-blk-insts-scan insts 0 (vec-len insts) (i64-vec-make 8 0) nil)))
+      (xa-pgo-fn-marks-loop (cdr rpo) (fx+ i 1) blocks blkidx depths (i64-vec-set mv i (xa-pgo-fnv-calls (xa-pgo-fnv-hist h1 (car sc) 0) (cdr sc)))))))
+;; Hash per-block mark, successor count, and successor RPO indices over `rpo` into CFG shape FNV-1a-32 state.
+(def- xa-pgo-shape-loop (h rpo succs i blocks blkidx rpo-rank mv)
+  (cond ((pairp succs) (xa-pgo-shape-loop (xa-pgo-fnv-u32 h (or (xa-air-opt-rn-get rpo-rank (car succs)) 0)) rpo (cdr succs) i blocks blkidx rpo-rank mv)) ((null rpo) h)
+        (t (let ((ss (xa-air-opt-blk-succs (vec-ref blocks (car rpo)) blkidx))) (xa-pgo-shape-loop (xa-pgo-fnv-u32 (xa-pgo-fnv-u32 h (i64-vec-ref mv i)) (xa-list-len ss)) (cdr rpo) ss (fx+ i 1) blocks blkidx rpo-rank mv)))))
+;; Compute `#(shape nr marks-vec rpo rr)` reusing precomputed `(rpo . rr)` (eliminates redundant RPO walks, N17).
+(def- xa-pgo-fn-marks-from (blocks blkidx rpo rr nr) (if (fx<= nr 0) nil (let ((mv (xa-pgo-fn-marks-loop rpo 0 blocks blkidx (xa-pgo-rpo-depths rpo blocks blkidx rr nr) (i64-vec-make nr 0)))) (vec (xa-pgo-shape-loop (xa-pgo-fnv-u32 2166136261 nr) rpo nil 0 blocks blkidx rr mv) nr mv rpo rr))))
+;; Join `nr` 8-hex marks or `"-"` slots (`mv = nil` emits `"-"` slots) separated by `","`.
+(def- xa-pgo-join-slots (mv i nr acc) (if (fx>= i nr) (bytes-concat (reverse acc)) (xa-pgo-join-slots mv (fx+ i 1) nr (cons (if (null mv) "-" (xa-pgo-fmt-hex8-loop (i64-vec-ref mv i) 28 nil)) (if (fx= i 0) acc (cons "," acc))))))
+;; Push one eligible function's normative `b <name> <shape> <nb> <b0,...> <m0,...>` row into capture accumulator `acc`.
+(def xa-pgo-cap-acc-push (acc air-fn cap-pgo)
+  (if (or (equal acc '(pgo-overcap)) (not (xa-pgo-capture-p cap-pgo))) acc
+    (let* ((cap (at cap-pgo 11)) (rows-rev (nth 1 acc)) (ub (nth 2 acc)) (ur (nth 3 acc)) (omit (nth 4 acc))
+           (nm (str (xa-air-fn-name air-fn))) (enc (if (xa-pgo-valid-utf8-p nm 0 (len nm)) (xa-pgo-encode-name nm) nil)))
+      (if (null enc) (list 'pgo-cap rows-rev ub ur (fx+ omit 1))
+        (let* ((blocks (xa-air-fn-blocks air-fn)) (blkidx (xa-air-fn-blkidx air-fn)) (rpr (xa-air-opt-blks-rpo blocks blkidx)) (rpo (car rpr)) (nr (xa-list-len rpo)))
+          (cond ((or (fx<= nr 0) (fx> nr 4096)) (list 'pgo-cap rows-rev ub ur (fx+ omit 1)))
+                ((or (fx> (fx+ ur 1) (nth 2 cap)) (fx> (fx+ ub (fx+ 13 (fx+ (len enc) (fx+ (len (str nr)) (fx* 11 nr))))) (nth 1 cap))) '(pgo-overcap))
+                (t (let* ((fm (xa-pgo-fn-marks-from blocks blkidx rpo (cdr rpr) nr))
+                          (line (bytes-concat (list "b " enc " " (xa-pgo-fmt-hex8-loop (at fm 0) 28 nil) " " (str nr) " " (xa-pgo-join-slots nil 0 nr nil) " " (xa-pgo-join-slots (at fm 2) 0 nr nil) "\n"))))
+                     (list 'pgo-cap (cons line rows-rev) (fx+ ub (len line)) (fx+ ur 1) omit)))))))))
+;; Accumulate bounded `b`-rows across function list `fns`, stopping on `'(pgo-overcap)`.
+(def- xa-pgo-mark-rows-loop (fns acc cap-pgo) (if (or (null fns) (equal acc '(pgo-overcap))) acc (xa-pgo-mark-rows-loop (cdr fns) (xa-pgo-cap-acc-push acc (car fns) cap-pgo) cap-pgo)))
+;; Collect bounded `b`-rows across `fns` returning `(list rows bytes cnt omitted)` or `'(pgo-overcap)`.
+(def xa-pgo-fn-mark-rows-bounded (fns cap-pgo) (let ((acc (xa-pgo-mark-rows-loop fns (list 'pgo-cap nil 0 0 0) cap-pgo))) (if (equal acc '(pgo-overcap)) '(pgo-overcap) (list (reverse (nth 1 acc)) (nth 2 acc) (nth 3 acc) (nth 4 acc)))))
+;; Raise nonce-authenticated capture frame or overcap frame from parent accumulator.
+(def xa-pgo-cap-raise-from-acc (cap-pgo rows-rev omitted overcap-p) (let ((nonce (car (at cap-pgo 11)))) (if overcap-p (error (cat "ALNPGO_OVERCAP:" nonce "\nprofile marks exceed 4 MiB or 32768-row cap")) (error (bytes-concat (cons (cat "ALNPGO_MARKS:" nonce "\n" (str omitted) "\n") (reverse rows-rev)))))))
+;; Capture and raise bounded mark frame across `fns`.
+(def xa-pgo-cap-raise-fns (cap-pgo fns) (let ((acc (xa-pgo-mark-rows-loop fns (list 'pgo-cap nil 0 0 0) cap-pgo))) (if (equal acc '(pgo-overcap)) (xa-pgo-cap-raise-from-acc cap-pgo nil 0 t) (xa-pgo-cap-raise-from-acc cap-pgo (nth 1 acc) (nth 4 acc) nil))))
+;; Count multiplicity of each mark in `mv[0..n)` into map `m`.
+(def- xa-pgo-cnt-marks (mv i n m) (if (fx>= i n) m (let ((k (i64-vec-ref mv i))) (xa-pgo-cnt-marks mv (fx+ i 1) n (put m k (fx+ (or (get m k) 0) 1))))))
+;; True iff block-mark vectors `a` and `b` match element-wise on `[0..n)`.
+(def- xa-pgo-mv-eq-p (a b i n) (cond ((fx>= i n) t) ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil) (t (xa-pgo-mv-eq-p a b (fx+ i 1) n))))
+;; Bind Tier-1 (`puniq = nil`) or Tier-2 (`puniq` map) measured block weights (`comp_cnt == 1`, `w >= 0`) by block name.
+(def- xa-pgo-tier12-bind (rpo i blocks cmv pwv cc puniq bw-m fmax)
+  (if (null rpo) (cons bw-m fmax)
+    (let* ((bid (car rpo)) (m (i64-vec-ref cmv i)) (w (cond ((not (fx= (or (get cc m) 0) 1)) -1) ((null puniq) (i64-vec-ref pwv i)) (t (or (get puniq m) -1)))))
+      (xa-pgo-tier12-bind (cdr rpo) (fx+ i 1) blocks cmv pwv cc puniq (if (fx>= w 0) (put bw-m (str (xa-air-blk-name (vec-ref blocks bid))) w) bw-m) (if (fx> w fmax) w fmax)))))
+;; Index unique measured producer block marks (`prof_cnt == 1`, `w >= 0`) to weight.
+(def- xa-pgo-prof-uniq (pmv pwv i n pc acc) (if (fx>= i n) acc (let ((m (i64-vec-ref pmv i)) (w (i64-vec-ref pwv i))) (xa-pgo-prof-uniq pmv pwv (fx+ i 1) n pc (if (and (fx= (or (get pc m) 0) 1) (fx>= w 0)) (put acc m w) acc)))))
+;; Build compiled CFG `(src_mark -> dst_mark -> (count . (u . v)))` index over `rpo`.
+(def- xa-pgo-cfg-edge-idx (rpo succs uname sm i blocks blkidx rr cmv sm-m)
+  (cond ((pairp succs) (let* ((v (car succs)) (vr (xa-air-opt-rn-get rr v)))
+           (if (null vr) (xa-pgo-cfg-edge-idx rpo (cdr succs) uname sm i blocks blkidx rr cmv sm-m)
+             (let* ((dm (i64-vec-ref cmv vr)) (dm-m (or (get sm-m sm) (map))) (cur (get dm-m dm)))
+               (xa-pgo-cfg-edge-idx rpo (cdr succs) uname sm i blocks blkidx rr cmv (put sm-m sm (put dm-m dm (if (null cur) (cons 1 (cons uname (str (xa-air-blk-name (vec-ref blocks v))))) (cons (fx+ (car cur) 1) (cdr cur))))))))))
+        ((null rpo) sm-m) (t (let ((blk (vec-ref blocks (car rpo)))) (xa-pgo-cfg-edge-idx (cdr rpo) (xa-air-opt-blk-succs blk blkidx) (str (xa-air-blk-name blk)) (i64-vec-ref cmv i) (fx+ i 1) blocks blkidx rr cmv sm-m)))))
+;; Bind explicit `e` branch edges as flat `(u-nm . (v-nm . eb))` list (O(E), zero `map-keys`, fixes `R2-07`).
+(def- xa-pgo-bind-exp-edges (erecs cfg-idx cc pc acc)
+  (if (null erecs) acc
+    (let* ((er (car erecs)) (sm (at er 0)) (dm (at er 1)) (dm-m (get cfg-idx sm)) (hit (if (null dm-m) nil (get dm-m dm))))
+      (xa-pgo-bind-exp-edges (cdr erecs) cfg-idx cc pc (if (and (not (null hit)) (fx= (car hit) 1) (fx= (or (get cc sm) 0) 1) (fx= (or (get cc dm) 0) 1) (fx= (or (get pc sm) 0) 1) (fx= (or (get pc dm) 0) 1))
+        (cons (cons (car (cdr hit)) (cons (cdr (cdr hit)) (at er 2))) acc) acc)))))
+;; Guarded Tier-3 callee heat lookup excluding `rt_*` and `noguard` targets (`R2-03`).
+(def- xa-pgo-tier3-callee-bkt (pgo cn)
+  (if (or (not (stringp cn)) (xa-pgo-rt-fn-p nil cn) (let ((ng (at pgo 12))) (and (mapp ng) (has ng cn)))) -2
+    (let* ((fm (at pgo 1)) (h (get fm cn)) (uf (at pgo 10))) (cond ((not (null h)) h) ((or (null uf) (has uf cn)) -1) (t (let ((own (xa-pgo-owner-step nil cn uf nil 4))) (if (null own) -1 (or (get fm own) -1))))))))
+;; Scan one block's direct user calls once (memoized per `bid`; `rt_*`/`noguard` targets excluded, fixes `R2-03`).
+(def- xa-pgo-blk-callee-scan (insts i ni pgo has-u all-c max-b has-ind)
+  (if (fx>= i ni) (vec has-u all-c max-b has-ind)
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))))
+      (cond ((xa-set-has op " call.clo call.ext call.ext.raw ") (xa-pgo-blk-callee-scan insts (fx+ i 1) ni pgo has-u nil max-b t))
+            ((xa-set-has op " call call.u h.mv.call ") (let ((bk (xa-pgo-tier3-callee-bkt pgo (xa-air-v-callee-name (xa-air-inst-args ins)))))
+               (if (fx= bk -2) (xa-pgo-blk-callee-scan insts (fx+ i 1) ni pgo has-u all-c max-b has-ind) (xa-pgo-blk-callee-scan insts (fx+ i 1) ni pgo t (and all-c (fx= bk 0)) (if (fx> bk max-b) bk max-b) has-ind))))
+            (t (xa-pgo-blk-callee-scan insts (fx+ i 1) ni pgo has-u all-c max-b has-ind))))))
+;; Memoized lookup of block `bid`'s direct user callee summary (including `tailcall`/`tailcall.u`, excluding `rt_*`/`noguard`).
+(def- xa-pgo-blk-ci-memo (blocks bid pgo memo)
+  (let ((hit (get memo bid)))
+    (if (not (null hit)) (cons hit memo)
+      (let* ((blk (vec-ref blocks bid)) (insts (xa-air-blk-insts blk)) (v0 (xa-pgo-blk-callee-scan insts 0 (vec-len insts) pgo nil t -1 nil))
+             (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+             (ci (if (or (equal top "tailcall") (equal top "tailcall.u")) (let ((bk (xa-pgo-tier3-callee-bkt pgo (xa-air-v-callee-name (xa-air-term-args tm)))))
+                   (if (fx= bk -2) v0 (vec t (and (at v0 1) (fx= bk 0)) (if (fx> bk (at v0 2)) bk (at v0 2)) (at v0 3)))) v0)))
+        (cons ci (put memo bid ci))))))
+;; Derive conservative Tier-3 cold-callee demotions and flat `(u . (v . w))` synthetic `br` hints in `O(insts + B)`.
+(def- xa-pgo-tier3-loop (rpo i blocks blkidx pgo empty-bw bw-m fmax syn-l memo)
+  (if (null rpo) (list bw-m fmax syn-l)
+    (let* ((bid (car rpo)) (blk (vec-ref blocks bid)) (bname (str (xa-air-blk-name blk))) (attrs (xa-air-blk-attrs blk))
+           (cpr0 (if (and empty-bw (fx> i 0) (not (or (xa-air-v-has-attr-p attrs "cold") (xa-air-v-has-attr-p attrs "pwf-cold"))) (fx>= (at pgo 5) 4)) (xa-pgo-blk-ci-memo blocks bid pgo memo) (cons nil memo)))
+           (ci (car cpr0)) (memo1 (cdr cpr0)) (bw1 (if (and (not (null ci)) (at ci 0) (at ci 1) (not (at ci 3))) (cons (put bw-m bname 0) (at pgo 5)) (cons bw-m fmax))) (tm (xa-air-blk-term blk)))
+      (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br"))
+        (let* ((ta (xa-air-term-args tm)) (tid (xa-sb-get-val (str (xa-air-v-op-arg1 (nth 1 ta))) blkidx)) (fid (xa-sb-get-val (str (xa-air-v-op-arg1 (nth 2 ta))) blkidx)))
+          (if (and (numberp tid) (numberp fid) (not (fx= tid fid)))
+            (let* ((rt (xa-pgo-blk-ci-memo blocks tid pgo memo1)) (ct (car rt)) (rf (xa-pgo-blk-ci-memo blocks fid pgo (cdr rt))) (cf (car rf)) (wt (at ct 2)) (wf (at cf 2))
+                   (syn1 (if (and (at ct 0) (at cf 0) (fx>= wt 0) (fx>= wf 0) (not (fx= wt wf))) (cons (cons bname (cons (str (xa-air-blk-name (vec-ref blocks tid))) wt)) (cons (cons bname (cons (str (xa-air-blk-name (vec-ref blocks fid))) wf)) syn-l)) syn-l)))
+              (xa-pgo-tier3-loop (cdr rpo) (fx+ i 1) blocks blkidx pgo empty-bw (car bw1) (cdr bw1) syn1 (cdr rf)))
+            (xa-pgo-tier3-loop (cdr rpo) (fx+ i 1) blocks blkidx pgo empty-bw (car bw1) (cdr bw1) syn-l memo1)))
+        (xa-pgo-tier3-loop (cdr rpo) (fx+ i 1) blocks blkidx pgo empty-bw (car bw1) (cdr bw1) syn-l memo1)))))
+;; Match `pgo` structural block marks and Tier-3 call-site hints onto pre-legalization `air-fn` (with `rt_`/`noguard` exclusion).
+(def xa-pgo-match-fn-blocks (pgo air-fn route-anchor)
+  (if (not (xa-pgo-replay-p pgo)) nil
+    (let ((nm (str (xa-air-fn-name air-fn))))
+      (if (xa-pgo-rt-fn-p air-fn nm) nil
+        (let* ((blocks (xa-air-fn-blocks air-fn)) (blkidx (xa-air-fn-blkidx air-fn)) (rpr (xa-air-opt-blks-rpo blocks blkidx)) (rpo (car rpr)) (rr (cdr rpr)) (nr (xa-list-len rpo)))
+          (if (fx<= nr 0) nil
+            (let* ((pb (if (equal (at pgo 9) route-anchor) (get (at pgo 3) nm) nil)) (fm (if (null pb) nil (xa-pgo-fn-marks-from blocks blkidx rpo rr nr)))
+                   (t12 (if (or (null pb) (null fm)) (list (map) 0 nil)
+                          (let* ((pnb (at pb 1)) (pmv (at pb 2)) (pwv (at pb 3)) (cnb (at fm 1)) (cmv (at fm 2)) (pc (xa-pgo-cnt-marks pmv 0 pnb (map))) (cc (xa-pgo-cnt-marks cmv 0 cnb (map)))
+                                 (bpr (xa-pgo-tier12-bind rpo 0 blocks cmv pwv cc (if (and (fx= pnb cnb) (fx= (at pb 0) (at fm 0)) (xa-pgo-mv-eq-p pmv cmv 0 cnb)) nil (xa-pgo-prof-uniq pmv pwv 0 pnb pc (map))) (map) 0))
+                                 (erecs (get (at pgo 4) nm)))
+                            (list (car bpr) (cdr bpr) (if (null erecs) nil (xa-pgo-bind-exp-edges erecs (xa-pgo-cfg-edge-idx rpo nil "" 0 0 blocks blkidx rr cmv (map)) cc pc nil))))))
+                   (bw0 (nth 0 t12)) (expl (nth 2 t12)) (t3 (xa-pgo-tier3-loop rpo 0 blocks blkidx pgo (fx= (map-len bw0) 0) bw0 (nth 1 t12) nil (map))))
+              (if (and (fx= (map-len (nth 0 t3)) 0) (null expl) (null (nth 2 t3))) nil (vec (nth 0 t3) (nth 1 t3) expl (nth 2 t3))))))))))
+;; Linear `!i64-vec` projection of matched block weights onto post-legalization candidate `air-fn` (`O(B)`).
+(def- xa-pgo-proj-blks (blocks (i i64) (nb i64) bw-nm (bv !i64-vec) n2i) (if (fx>= i nb) (cons bv n2i) (let* ((bn (str (xa-air-blk-name (vec-ref blocks i)))) (w (get bw-nm bn))) (xa-pgo-proj-blks blocks (fx+ i 1) nb bw-nm (if (null w) bv (i64-vec-set bv i w)) (put n2i bn i)))))
+;; Project flat `(u-nm . (v-nm . w))` edge list onto post-legalization candidate block IDs in `O(E)` (zero `map-keys`).
+(def- xa-pgo-proj-elist (el n2i acc) (if (null el) acc (let* ((e (car el)) (uid (get n2i (car e))) (vp (cdr e)) (vid (if (null uid) nil (get n2i (car vp))))) (xa-pgo-proj-elist (cdr el) n2i (if (or (null uid) (null vid)) acc (put acc uid (put (or (get acc uid) (map)) vid (cdr vp))))))))
+;; Project `fn-pgo` onto candidate `air-fn`, returning `nil` on `_bmi2_disp` candidates (Section 2.2).
+(def xa-pgo-project-fn-pgo (fn-pgo air-fn)
+  (if (null fn-pgo) nil
+    (let* ((blocks (xa-air-fn-blocks air-fn)) (nb (vec-len blocks)))
+      (if (or (fx<= nb 0) (equal (str (xa-air-blk-name (vec-ref blocks 0))) "_bmi2_disp")) nil
+        (let* ((pr (xa-pgo-proj-blks blocks 0 nb (at fn-pgo 0) (i64-vec-make nb -1) (map))) (n2i (cdr pr))) (vec (car pr) (at fn-pgo 1) (xa-pgo-proj-elist (at fn-pgo 2) n2i (map)) (xa-pgo-proj-elist (at fn-pgo 3) n2i (map))))))))
+;; Consumer 2 helpers: saturating RA add (`W_CAP = 2^29 = 536870912`) & block scale (`<= 200000`, Section 5.2).
+(def- xa-pgo-ra-sat-add (a b) (if (or (fx>= a 536870912) (fx>= b 536870912) (fx> b (fx- 536870912 a))) 536870912 (fx+ a b)))
+;; Scale RA block weight `bw` (structural cold `blk[2]` stays `1`; hot clamped at `200000`; gated on `fmax >= 4`).
+(def- xa-pgo-ra-blk-scale (cand-pgo blk bid bw)
+  (cond ((not (null (vec-ref blk 2))) 1) ((null cand-pgo) bw)
+        (t (let* ((bv (at cand-pgo 0)) (fmax (at cand-pgo 1)) (wb (if (and (fx>= bid 0) (fx< bid (i64-vec-len bv))) (i64-vec-ref bv bid) -1)))
+             (cond ((or (fx< wb 0) (fx< fmax 4)) bw) ((fx>= wb (fx- fmax 1)) (let ((s (fxshl bw 2))) (if (fx> s 200000) 200000 s)))
+                   ((fx>= wb (fx- fmax 3)) (let ((s (fxshl bw 1))) (if (fx> s 200000) 200000 s))) ((fx= wb 0) (let ((s (fxshr bw 2))) (if (fx< s 1) 1 s))) (t bw))))))
+;; Saturating dense RA vreg weight add into `!i64-vec` `wm`.
+(def- xa-pgo-ra-wv-add (vid delta (wm !i64-vec)) -> !i64-vec (if (and (numberp vid) (fx>= vid 0) (fx< vid (i64-vec-len wm))) (i64-vec-set wm vid (xa-pgo-ra-sat-add (i64-vec-ref wm vid) delta)) wm))
+;; Accumulate saturating dense RA operand (`opnd-p = t`) or vreg (`opnd-p = nil`) weights into `!i64-vec` `wm`.
+(def- xa-pgo-ra-wv-xs (xs opnd-p delta (wm !i64-vec)) -> !i64-vec (if (null xs) wm (xa-pgo-ra-wv-xs (cdr xs) opnd-p delta (xa-pgo-ra-wv-add (if opnd-p (vec-ref (car xs) 1) (car xs)) delta wm))))
+;; Accumulate saturating dense RA edge-copy weights into `!i64-vec` `wm`.
+(def- xa-pgo-ra-wv-ecs (ecs ps delta (wm !i64-vec)) -> !i64-vec
+  (cond ((pairp ps) (let ((p (car ps))) (xa-pgo-ra-wv-ecs ecs (cdr ps) delta (if (fx= (car p) (cdr p)) wm (xa-pgo-ra-wv-add (car p) delta (xa-pgo-ra-wv-add (cdr p) delta wm)))))) ((null ecs) wm) (t (xa-pgo-ra-wv-ecs (cdr ecs) (nth 1 (car ecs)) delta wm))))
+;; PGO-scaled saturating dense RA block weight pass (`W_CAP = 2^29`, `pbw <= 2^29`).
+(def xa-pgo-ra-wv-blks-c (ord blks dv sp x64-p cand-pgo ms (i i64) (nm i64) (bw i64) (wm !i64-vec) pcands) -> !i64-vec
+  (cond ((fx< i nm) (let* ((mi (vec-ref ms i)) (us (vec-ref mi 1)) (ds (vec-ref mi 2)) (np (if (and x64-p (null us) (pairp ds) (null (cdr ds)) (equal (vec-ref mi 0) "l.add")) (cons (vec-ref (car ds) 1) pcands) pcands)))
+           (xa-pgo-ra-wv-blks-c ord blks dv sp x64-p cand-pgo ms (fx+ i 1) nm bw (xa-pgo-ra-wv-xs ds t bw (xa-pgo-ra-wv-xs us t bw wm)) np)))
+        ((not (null ms)) (let* ((blk (vec-ref blks (car ord))) ((w1 !i64-vec) (xa-pgo-ra-wv-ecs (vec-ref blk 6) nil bw wm)) (tm (if (fx>= nm 2) (vec-ref ms (fx- nm 1)) nil))
+                (tus (if (and (not (null tm)) (equal (vec-ref tm 0) "br")) (vec-ref tm 1) nil)) (cv (if (and (pairp tus) (null (cdr tus))) (vec-ref (car tus) 1) -1))
+                (np (if (and (numberp cv) (fx>= cv 0) (xa-air-ra-fused-cmp-def-p (vec-ref ms (fx- nm 2)) cv)) (cons (cons cv bw) pcands) pcands)))
+           (xa-pgo-ra-wv-blks-c (cdr ord) blks dv sp x64-p cand-pgo nil 0 0 0 w1 np)))
+        ((null ord) (xa-air-ra-wv-post-apply (reverse pcands) wm))
+        (t (let* ((bid (car ord)) (blk (vec-ref blks bid)) (nbw (xa-pgo-ra-blk-scale cand-pgo blk bid (if (null sp) (xa-air-ra-w-blk-bw blk bid dv) (xa-air-ra-w-blk-bw-sp blk bid dv sp))))
+                  (nms (vec-ref blk 4)) (pbw (if (fx>= nbw 100) (let ((s (fxshl nbw 2))) (if (fx> s 536870912) 536870912 s)) nbw)))
+             (xa-pgo-ra-wv-blks-c ord blks dv sp x64-p cand-pgo nms 0 (vec-len nms) nbw (xa-pgo-ra-wv-xs (vec-ref blk 3) nil pbw wm) pcands)))))
+;; Accumulate saturating sparse RA operand (`opnd-p = t`) or vreg (`opnd-p = nil`) weights into map `wm`.
+(def- xa-pgo-ra-w-xs (xs opnd-p d wm) (if (null xs) wm (let ((v (if opnd-p (vec-ref (car xs) 1) (car xs)))) (xa-pgo-ra-w-xs (cdr xs) opnd-p d (put wm v (xa-pgo-ra-sat-add (or (get wm v) 0) d))))))
+;; Accumulate saturating sparse RA instruction weights across `ms[i..nm)`.
+(def- xa-pgo-ra-w-insts (ms i nm d wm) (if (fx>= i nm) wm (let ((mi (vec-ref ms i))) (xa-pgo-ra-w-insts ms (fx+ i 1) nm d (xa-pgo-ra-w-xs (vec-ref mi 2) t d (xa-pgo-ra-w-xs (vec-ref mi 1) t d wm))))))
+;; Accumulate saturating sparse RA edge-copy weights into map `wm`.
+(def- xa-pgo-ra-w-ecs (ecs ps d wm)
+  (cond ((pairp ps) (let ((p (car ps))) (xa-pgo-ra-w-ecs ecs (cdr ps) d (if (fx= (car p) (cdr p)) wm (let ((w1 (put wm (cdr p) (xa-pgo-ra-sat-add (or (get wm (cdr p)) 0) d)))) (put w1 (car p) (xa-pgo-ra-sat-add (or (get w1 (car p)) 0) d)))))))
+        ((null ecs) wm) (t (xa-pgo-ra-w-ecs (cdr ecs) (nth 1 (car ecs)) d wm))))
+;; PGO-scaled saturating sparse RA block weight pass (`W_CAP = 2^29`, `pbw <= 2^29`).
+(def xa-pgo-ra-w-blks (ord blks dv cand-pgo wm)
+  (if (null ord) wm (let* ((bid (car ord)) (blk (vec-ref blks bid)) (bw (xa-pgo-ra-blk-scale cand-pgo blk bid (xa-air-ra-w-blk-bw blk bid dv))) (ms (vec-ref blk 4))
+           (pbw (if (fx>= bw 100) (let ((s (fxshl bw 2))) (if (fx> s 536870912) 536870912 s)) bw)))
+      (xa-pgo-ra-w-blks (cdr ord) blks dv cand-pgo (xa-pgo-ra-w-ecs (vec-ref blk 6) nil bw (xa-pgo-ra-w-insts ms 0 (vec-len ms) bw (xa-pgo-ra-w-xs (vec-ref blk 3) nil pbw wm)))))))
+;; Dispatch lazy RA weights entry (keeps `src/xa_air_ra_alloc.aln <= 2990`).
+(def xa-pgo-ra-lazy-weights (wst cx) (if (vecp wst) (xa-air-ra-compute-weights-impl-dv-pgo (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0) (if (fx> (vec-len wst) 4) (vec-ref wst 4) nil) (if (fx> (vec-len wst) 5) (vec-ref wst 5) nil)) wst))
+;; Drain stable bucket vector `bvec` from `bi` to `lim` stepping by `step` (`O(N + B)`).
+(def- xa-pgo-bkt-drain (bvec bi lim step acc) (if (fx= bi lim) acc (let ((xs (at bvec bi))) (xa-pgo-bkt-drain bvec (fx+ bi step) lim step (if (null xs) acc (xa-append-fast (reverse xs) acc))))))
+;; Build per-round callee summary cache `nm -> #(tot-cni cnb tiny-leaf callee-caps)` in single-pass `O(mod_insts)`.
+(def xa-pgo-airh-cand-summaries (cand-map)
+  (map-fold (lambda (acc nm fn) (let* ((bs (xa-air-fn-blocks fn)) (cnb (vec-len bs)) (cni (if (fx= cnb 1) (vec-len (xa-air-blk-insts (vec-ref bs 0))) (xa-air-opt-h-inline-count-insts-blks bs 0 cnb 0))) (cc (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))) (put acc nm (vec cni cnb (and (fx= cc 0) (fx<= cni 20) (xa-air-opt-h-fn-leaf-only-p fn)) cc)))) (map) cand-map))
+;; Scan caller RPO blocks collecting hot and neutral candidate call sites with Section 5.1 precedence (cold overrides hot edge).
+(def- xa-pgo-airh-scan (rpo insts i n bid blocks caller cname ccaps vt cand-map c-sum pgo hacc nacc hhot hcold)
+  (cond ((fx< i n)
+         (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)) (opstr (if (stringp op) op (str op))) (args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)) (attrs (xa-air-inst-attrs ins))
+                (callee (if (and (equal opstr "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym) (not (xa-air-v-has-attr-p attrs "noinline")) (not (xa-air-v-has-attr-p attrs "ret-guard"))
+                                 (not (xa-air-v-has-attr-p attrs "cap")) (not (xa-air-v-has-attr-p attrs "caps")) (not (xa-air-v-has-fact-p (xa-air-inst-facts ins) "unique")) (not (xa-air-opt-h-inline-dsts-unique-p dsts vt)))
+                          (let ((cn (str (xa-air-v-op-arg1 (car args))))) (if (equal cn cname) nil (get cand-map cn))) nil)))
+           (if (null callee) (xa-pgo-airh-scan rpo insts (fx+ i 1) n bid blocks caller cname ccaps vt cand-map c-sum pgo hacc nacc hhot hcold)
+             (let* ((cnm (str (xa-air-fn-name callee))) (cs (get c-sum cnm)) (cni (at cs 0)) (cnb (at cs 1)) (tl (at cs 2)) (cal-caps (at cs 3))
+                    (cargs (cdr args)) (cblocks (xa-air-fn-blocks callee)) (cparams (xa-air-blk-params (vec-ref cblocks 0))))
+               (if (not (and (xa-air-cap-allowed-p cal-caps ccaps) (xa-air-opt-h-inline-args-match-p cargs cparams vt)
+                             (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee)) (xa-air-opt-h-inline-callee-tc-safe-p cblocks 0 cnb cname)))
+                 (xa-pgo-airh-scan rpo insts (fx+ i 1) n bid blocks caller cname ccaps vt cand-map c-sum pgo hacc nacc hhot hcold)
+                 (let* ((nargs (xa-list-len cargs)) (est-raw (fx+ cni (fx+ nargs (fx+ (xa-list-len dsts) cnb))))
+                        (cb (and (fx= cal-caps 0) (fx>= nargs 4) (let ((nc (xa-air-opt-h-inline-const-args cargs vt 0))) (and (fx>= nc 4) (fx>= (fx* nc 2) nargs)))))
+                        (cost (cond ((fx= cnb 1) est-raw) ((or tl cb) (fxshr est-raw 2)) (t est-raw))) (base-b (cond (tl 1600) (cb 1200) ((fx= cal-caps 0) 400) (t 300)))
+                        (bon (if (not (xa-pgo-replay-p pgo)) 0
+                               (let* ((clb (xa-pgo-lookup-fn pgo caller nil)) (fb (xa-pgo-lookup-fn pgo callee nil)) (eb (xa-pgo-lookup-edge pgo caller cname callee cnm nil)) (sc (if (fx> (at pgo 6) (at pgo 5)) (at pgo 6) (at pgo 5))))
+                                 (cond ((or (and (fx>= clb 0) (xa-pgo-cold-fn-p pgo clb)) (and (fx>= fb 0) (xa-pgo-cold-fn-p pgo fb))) -999)
+                                       ((or (and (fx>= eb 0) (fx>= sc 2) (fx>= eb 2) (fx>= eb (fx- sc 4))) (and (fx>= clb 0) (fx>= fb 0) (xa-pgo-hot-fn-p pgo clb) (xa-pgo-hot-fn-p pgo fb))) 12) (t 0)))))
+                        (sk (fxor (fxshl bid 20) i)))
+                   (cond ((fx> bon 0) (xa-pgo-airh-scan rpo insts (fx+ i 1) n bid blocks caller cname ccaps vt cand-map c-sum pgo (cons (vec sk cost (let ((x (fxshl base-b 1))) (if (fx> x 1600) 1600 x))) hacc) nacc t hcold))
+                         ((fx< bon 0) (xa-pgo-airh-scan rpo insts (fx+ i 1) n bid blocks caller cname ccaps vt cand-map c-sum pgo hacc (if (and tl (fx<= cni 8)) (cons (vec sk cost base-b) nacc) nacc) hhot t))
+                         (t (xa-pgo-airh-scan rpo insts (fx+ i 1) n bid blocks caller cname ccaps vt cand-map c-sum pgo hacc (cons (vec sk cost base-b) nacc) hhot hcold)))))))))
+        ((null rpo) (list (reverse hacc) (reverse nacc) hhot hcold))
+        (t (let* ((nbid (car rpo)) (ni (xa-air-blk-insts (vec-ref blocks nbid)))) (xa-pgo-airh-scan (cdr rpo) ni 0 (vec-len ni) nbid blocks caller cname ccaps vt cand-map c-sum pgo hacc nacc hhot hcold)))))
+;; Greedily admit site list `xs` into `admit-m` (`packed-key -> (cons cost lim)`) tracking `used`.
+(def- xa-pgo-airh-admit-loop (xs used admit-m)
+  (if (null xs) (cons used admit-m) (let* ((s (car xs)) (cost (at s 1)) (lim (at s 2)))
+    (if (fx<= (fx+ used cost) lim) (xa-pgo-airh-admit-loop (cdr xs) (fx+ used cost) (put admit-m (at s 0) (cons cost lim))) (xa-pgo-airh-admit-loop (cdr xs) used admit-m)))))
+;; Commit-time re-check against original-site `admit-m` using unified `cons-cost` (Section 5.1, fixes `R2-05`).
+(def xa-pgo-airh-commit-ok-p (admit-m orig-bid i added cons-cost) (let ((ent (get admit-m (fxor (fxshl orig-bid 20) i)))) (and (not (null ent)) (fx<= cons-cost (car ent)) (fx<= (fx+ added cons-cost) (cdr ent)))))
+;; Count total AIR instructions across `blks[i..nb)`.
+(def- xa-pgo-fn-insts-cnt (blks i nb acc) (if (fx>= i nb) acc (xa-pgo-fn-insts-cnt blks (fx+ i 1) nb (fx+ acc (vec-len (xa-air-blk-insts (vec-ref blks i)))))))
+;; Sum total AIR instructions across function list `fns`.
+(def- xa-pgo-fns-insts-sum (fns acc) (if (null fns) acc (let ((bs (xa-air-fn-blocks (car fns)))) (xa-pgo-fns-insts-sum (cdr fns) (fx+ acc (xa-pgo-fn-insts-cnt bs 0 (vec-len bs) 0))))))
+;; Exact cumulative `+10%` extra-growth cap (`floor(base_insts / 10)`, zero artificial floor, Section 5.1).
+(def xa-pgo-airh-init-room (fns) (fx/ (xa-pgo-fns-insts-sum fns 0) 10))
+;; Unified per-caller evaluator shared verbatim by sequential AND 16-way parallel PGO inlining (`R2-N1`/`M-B1`/`R2-05`).
+(def xa-pgo-airh-eval-caller (fn cand-map fix-m c-sum pgo)
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (cname (str (xa-air-fn-name fn)))
+         (pre (if (or (fx<= nb 0) (xa-air-opt-h-inline-pinned-p fn) (not (xa-air-opt-h-inline-has-site-p blocks 0 nb cand-map cname))) nil
+                (let* ((vt (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map)))) (ccaps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
+                       (rpo (if (fx= nb 1) (list 0) (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn))))) (sc (xa-pgo-airh-scan rpo nil 0 0 0 blocks fn cname ccaps vt cand-map c-sum pgo nil nil nil nil)))
+                  (if (not (or (nth 2 sc) (nth 3 sc))) nil (let ((a1 (xa-pgo-airh-admit-loop (nth 0 sc) 0 (map)))) (cdr (xa-pgo-airh-admit-loop (nth 1 sc) (car a1) (cdr a1)))))))))
+    (if (null pre) (let ((sfn (xa-air-opt-h-inline-fn-pgo fn cand-map fix-m nil))) (if (eq sfn fn) nil (list sfn sfn 0)))
+      (let* ((pfn (xa-air-opt-h-inline-fn-pgo fn cand-map fix-m pre)) (sfn (xa-air-opt-h-inline-fn-pgo fn cand-map fix-m nil))
+             (bp (xa-air-fn-blocks pfn)) (bs (xa-air-fn-blocks sfn)) (d (if (eq pfn sfn) 0 (fx- (xa-pgo-fn-insts-cnt bp 0 (vec-len bp) 0) (xa-pgo-fn-insts-cnt bs 0 (vec-len bs) 0))))
+             (extra (if (fx> d 0) d 0)))
+        (if (and (eq pfn fn) (eq sfn fn)) nil (list pfn sfn extra))))))
+;; Evaluate all callers into `idx -> (pfn sfn extra)` edit map for sequential PGO round (identical commit to parallel!).
+(def- xa-pgo-airh-seq-eval (fns idx cand-map fix-m c-sum pgo emap) (if (null fns) emap (let ((ed (xa-pgo-airh-eval-caller (car fns) cand-map fix-m c-sum pgo))) (xa-pgo-airh-seq-eval (cdr fns) (fx+ idx 1) cand-map fix-m c-sum pgo (if (null ed) emap (put emap idx ed))))))
+;; Bucket-order edit-map indices into 62 descending PGO heat buckets in place (`O(F + 61)`).
+(def- xa-pgo-emap-idx-bkt (fns idx pgo emap skip-cold (bvec !vec)) -> !vec
+  (cond ((null fns) bvec) ((null (get emap idx)) (xa-pgo-emap-idx-bkt (cdr fns) (fx+ idx 1) pgo emap skip-cold bvec))
+        (t (let* ((bk (xa-pgo-lookup-fn pgo (car fns) nil)) (bi (if (fx< bk 0) 0 (fx+ bk 1))))
+             (xa-pgo-emap-idx-bkt (cdr fns) (fx+ idx 1) pgo emap skip-cold
+               (if (and skip-cold (fx>= bk 0) (xa-pgo-cold-fn-p pgo bk)) bvec (let ((cur (vec-ref bvec bi))) (vec-set bvec bi (cons idx cur)))))))))
+;; Apply PGO inlining edits `(pfn sfn extra)` in descending bucket order enforcing exact `extra <= room`.
+(def- xa-pgo-par-inl-debit (idxs emap room out-m)
+  (if (null idxs) (cons out-m room) (let* ((idx (car idxs)) (ed (get emap idx)) (extra (nth 2 ed)) (ok (or (fx<= extra 0) (fx<= extra room))))
+    (xa-pgo-par-inl-debit (cdr idxs) emap (if (and ok (fx> extra 0)) (fx- room extra) room) (put out-m idx (if ok (nth 0 ed) (nth 1 ed)))))))
+;; Resolve edit map `emap` (`idx -> (pfn sfn extra)`) into final `(idx -> fn)` map + remaining room.
+(def xa-pgo-airh-par-resolve (fns pgo emap room) (xa-pgo-par-inl-debit (xa-pgo-bkt-drain (xa-pgo-emap-idx-bkt fns 0 pgo emap nil (vec-make 62 nil)) 0 62 1 nil) emap room (map)))
+;; Apply resolved `idx -> fn` edit map onto function list `fns`, returning `(cons list chg)`.
+(def xa-pgo-airh-apply-idx (fns idx out-m acc chg) (if (null fns) (if chg (cons (reverse acc) t) '(nil)) (let* ((f0 (car fns)) (f1 (or (get out-m idx) f0))) (xa-pgo-airh-apply-idx (cdr fns) (fx+ idx 1) out-m (cons f1 acc) (or chg (not (eq f1 f0)))))))
+;; Public PGO-scheduled multi-round AIR-H local inlining driver returning `(fns . rem-room)` (identical to parallel).
+(def xa-pgo-airh-inline-fns (fns cand-map fix-m pgo room)
+  (if (not (xa-pgo-replay-p pgo)) (cons fns room)
+    (let ((emap (xa-pgo-airh-seq-eval fns 0 cand-map fix-m (xa-pgo-airh-cand-summaries cand-map) pgo (map))))
+      (if (fx= (map-len emap) 0) (cons fns room) (let* ((res (xa-pgo-airh-par-resolve fns pgo emap room)) (ap (xa-pgo-airh-apply-idx fns 0 (car res) nil nil))) (cons (if (cdr ap) (car ap) fns) (cdr res)))))))
+;; Return non-cold M4b thin-phase candidate indices in descending PGO bucket order.
+(def xa-pgo-m4b-thin-order (fns pgo emap) (xa-pgo-bkt-drain (xa-pgo-emap-idx-bkt fns 0 pgo emap t (vec-make 62 nil)) 0 62 1 nil))
+;; `'ptw-l`-safe Pettis-Hansen ordering for `u-hfns` in `xa-air-m4b-finish-hmod-par`.
+(def- xa-pgo-unwrap-hfn-loop (xs tag-m raw-acc)
+  (if (null xs) (cons tag-m (reverse raw-acc)) (let ((x (car xs)))
+    (if (and (pairp x) (eq (car x) 'ptw-l)) (xa-pgo-unwrap-hfn-loop (cdr xs) (put tag-m (str (xa-air-fn-name (cdr x))) x) (cons (cdr x) raw-acc)) (xa-pgo-unwrap-hfn-loop (cdr xs) tag-m (cons x raw-acc))))))
+;; Re-apply original `'ptw-l` wrapper pairs after ordering unwrapped AIR functions.
+(def- xa-pgo-rewrap-hfn-loop (xs tag-m acc) (if (null xs) (reverse acc) (let* ((fn (car xs)) (hit (get tag-m (str (xa-air-fn-name fn))))) (xa-pgo-rewrap-hfn-loop (cdr xs) tag-m (cons (if (null hit) fn hit) acc)))))
+;; Invert map `m` (`orig -> clone`) to (`clone -> orig`) in single-pass `O(N)` for Wasm32 `wleaf-rev` owner lookup.
+(def xa-pgo-invert-map (m) (if (mapp m) (map-fold (lambda (acc k v) (put acc (str v) (str k))) (map) m) nil))
+;; Order mixed AIR-H / `'ptw-l`-AIR-L functions in `xa-air-m4b-finish-hmod-par`.
+(def xa-pgo-order-hfuncs (u-hfns pgo)
+  (if (or (not (xa-pgo-replay-p pgo)) (null u-hfns) (null (cdr u-hfns))) u-hfns
+    (let* ((pr (xa-pgo-unwrap-hfn-loop u-hfns (map) nil)) (ord (xa-pgo-order-air-fns (cdr pr) (vec-set pgo 11 nil) nil))) (if (fx= (map-len (car pr)) 0) ord (xa-pgo-rewrap-hfn-loop ord (car pr) nil)))))
+;; Consumer 3: Build `(bktv . n2i)` in one `O(V)` pass (`bktv[i] = -1` unprofiled or `0..60`).
+(def- xa-pgo-ph-prep ((i i64) (nf i64) fvec pgo wleaf-rev (bktv !i64-vec) n2i) (if (fx>= i nf) (cons bktv n2i) (let ((fn (at fvec i))) (xa-pgo-ph-prep (fx+ i 1) nf fvec pgo wleaf-rev (i64-vec-set bktv i (xa-pgo-lookup-fn pgo fn wleaf-rev)) (put n2i (str (xa-air-fn-name fn)) i)))))
+;; Initialize 10-slot flat `!i64-vec` union-find + chain metadata (`10*nf + 1`, slot 9 = `min_idx`, fixes `R2-06`/`R2-N4`).
+(def- xa-pgo-ph-init-uf ((i i64) (nf i64) bktv (uf !i64-vec)) -> !i64-vec
+  (if (fx>= i nf) uf
+    (let* ((bk (i64-vec-ref bktv i)) (b (fx* i 10)) (pos-bk (if (fx> bk 0) bk 0))
+           ((u1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set uf b i) (fx+ b 1) 1) (fx+ b 2) i) (fx+ b 3) i) (fx+ b 4) 1)))
+      (xa-pgo-ph-init-uf (fx+ i 1) nf bktv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set u1 (fx+ b 5) pos-bk) (fx+ b 6) 0) (fx+ b 7) pos-bk) (fx+ b 8) -1) (fx+ b 9) i)))))
+;; Record directed call weight into `(dirm . dkeys)` excluding `'cold` endpoints (zero `map-keys`, fixes `R2-07`).
+(def- xa-pgo-ph-add-dir (pgo ufn u0 ui v0 in-lp fvec n2i bktv has-cold wleaf-rev dp)
+  (let ((vi (if (stringp v0) (get n2i v0) nil)))
+    (if (or (null vi) (fx= vi ui)) dp
+      (let ((ub (i64-vec-ref bktv ui)) (vb (i64-vec-ref bktv vi)))
+        (if (and has-cold (or (fx= ub 0) (fx= vb 0))) dp
+          (let* ((eb (xa-pgo-lookup-edge pgo ufn u0 (at fvec vi) v0 wleaf-rev)) (base (cond ((fx> eb 0) eb) ((and (fx< eb 0) (fx> ub 0) (fx> vb 0)) (if (fx< ub vb) ub vb)) (t 0))))
+            (if (fx<= base 0) dp
+              (let* ((w (fx+ (fxshl base 2) (if in-lp 1 0))) (dk (fxor (fxshl ui 20) vi)) (dirm (car dp)) (old (get dirm dk)))
+                (cond ((null old) (cons (put dirm dk w) (cons dk (cdr dp)))) ((fx> w old) (cons (put dirm dk w) (cdr dp))) (t dp))))))))))
+;; Scan reachable blocks & direct calls of function `ui` with RPO loop-depth bonus for Pettis-Hansen edges.
+(def- xa-pgo-ph-scan (rpo i insts ii ni in-lp blocks depths pgo ufn u0 ui fvec n2i bktv has-cold wleaf-rev dp)
+  (cond ((fx< ii ni) (let* ((ins (vec-ref insts ii)) (op (str (xa-air-inst-op ins))))
+           (xa-pgo-ph-scan rpo i insts (fx+ ii 1) ni in-lp blocks depths pgo ufn u0 ui fvec n2i bktv has-cold wleaf-rev
+             (if (xa-set-has op " call call.u h.mv.call ") (xa-pgo-ph-add-dir pgo ufn u0 ui (xa-air-v-callee-name (xa-air-inst-args ins)) in-lp fvec n2i bktv has-cold wleaf-rev dp) dp))))
+        ((null rpo) dp)
+        (t (let* ((blk (vec-ref blocks (car rpo))) (is (xa-air-blk-insts blk)) (lp (fx> (i64-vec-ref depths i) 0)) (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
+                  (d1 (if (or (equal top "tailcall") (equal top "tailcall.u")) (xa-pgo-ph-add-dir pgo ufn u0 ui (xa-air-v-callee-name (xa-air-term-args tm)) lp fvec n2i bktv has-cold wleaf-rev dp) dp)))
+             (xa-pgo-ph-scan (cdr rpo) (fx+ i 1) is 0 (vec-len is) lp blocks depths pgo ufn u0 ui fvec n2i bktv has-cold wleaf-rev d1)))))
+;; Collect directed Pettis-Hansen call-edge weights `(dirm . dkeys)` across `0..nf-1` using `O(B+E)` one-interval depths.
+(def- xa-pgo-ph-collect (fvec i nf pgo n2i bktv has-cold wleaf-rev dp)
+  (if (fx>= i nf) dp (let* ((ufn (at fvec i)) (blks (xa-air-fn-blocks ufn)) (bidx (xa-air-fn-blkidx ufn)) (rpr (xa-air-opt-blks-rpo blks bidx)) (rpo (car rpr)) (nr (xa-list-len rpo)))
+    (xa-pgo-ph-collect fvec (fx+ i 1) nf pgo n2i bktv has-cold wleaf-rev (if (fx<= nr 0) dp (xa-pgo-ph-scan rpo 0 nil 0 0 nil blks (xa-pgo-rpo-depths rpo blks bidx (cdr rpr) nr) pgo ufn (str (xa-air-fn-name ufn)) i fvec n2i bktv has-cold wleaf-rev dp))))))
+;; Reduce directed weights to undirected `es` with `W(lo, hi) = max + floor(min/2)` in `O(E)` (zero `map-keys`).
+(def- xa-pgo-ph-reduce-dir (ks dirm um es)
+  (if (null ks) es (let* ((dk (car ks)) (u (fxshr dk 20)) (v (fxand dk 1048575)) (lo (if (fx< u v) u v)) (hi (if (fx< u v) v u)) (uk (fxor (fxshl lo 20) hi)))
+    (if (has um uk) (xa-pgo-ph-reduce-dir (cdr ks) dirm um es)
+      (let* ((w1 (or (get dirm uk) 0)) (w2 (or (get dirm (fxor (fxshl hi 20) lo)) 0)) (w (fx+ (if (fx> w1 w2) w1 w2) (fxshr (if (fx< w1 w2) w1 w2) 1))))
+        (xa-pgo-ph-reduce-dir (cdr ks) dirm (put um uk t) (if (fx> w 0) (cons (cons uk w) es) es)))))))
+;; Stable in-place `!vec` radix/counting bucket push (`use-cdr = nil` keys on `car`, `t` keys on `cdr`).
+(def- xa-pgo-rdx-push (xs sh mask use-cdr (bvec !vec)) -> !vec (if (null xs) bvec (let* ((x (car xs)) (d (fxand (fxshr (if use-cdr (cdr x) (car x)) sh) mask)) (cur (vec-ref bvec d))) (xa-pgo-rdx-push (cdr xs) sh mask use-cdr (vec-set bvec d (cons x cur))))))
+;; Multi-pass 8-bit LSD radix sort (`asc-p = t` ascending, `nil` descending) up to bit limit `lim`.
+(def- xa-pgo-rdx-loop (xs sh lim asc-p)
+  (if (fx>= sh lim) xs (let ((bv (xa-pgo-rdx-push xs sh 255 nil (vec-make 256 nil)))) (xa-pgo-rdx-loop (if asc-p (xa-pgo-bkt-drain bv 255 -1 -1 nil) (xa-pgo-bkt-drain bv 0 256 1 nil)) (fx+ sh 8) lim asc-p))))
+;; In-place 10-slot `!i64-vec` union-find root lookup with path halving (writes root into `uf[rslot]`).
+(def- xa-pgo-uf-find ((x i64) (rslot i64) (uf !i64-vec)) -> !i64-vec
+  (let ((p (i64-vec-ref uf (fx* x 10)))) (if (fx= p x) (i64-vec-set uf rslot x) (let ((gp (i64-vec-ref uf (fx* p 10)))) (if (fx= gp p) (i64-vec-set uf rslot p) (xa-pgo-uf-find gp rslot (i64-vec-set uf (fx* x 10) gp)))))))
+;; Merge sorted undirected edges via union-by-size + path halving + `min_idx` tracking (`O((V+E) alpha(V))`).
+(def- xa-pgo-ph-merge (es (rslot i64) (uf !i64-vec)) -> !i64-vec
+  (if (null es) uf
+    (let* ((e (car es)) (uk (car e)) (w (cdr e)) (u (fxshr uk 20)) (v (fxand uk 1048575))
+           ((u1 !i64-vec) (xa-pgo-uf-find u rslot uf)) (ru (i64-vec-ref u1 rslot)) ((u2 !i64-vec) (xa-pgo-uf-find v rslot u1)) (rv (i64-vec-ref u2 rslot)))
+      (if (fx= ru rv) (xa-pgo-ph-merge (cdr es) rslot u2)
+        (let* ((bu (fx* ru 10)) (bv (fx* rv 10)) (su (i64-vec-ref u2 (fx+ bu 1))) (sv (i64-vec-ref u2 (fx+ bv 1)))
+               (hu (i64-vec-ref u2 (fx+ bu 2))) (tu (i64-vec-ref u2 (fx+ bu 3))) (hv (i64-vec-ref u2 (fx+ bv 2))) (tv (i64-vec-ref u2 (fx+ bv 3)))
+               (a-first (or (fx= u tu) (fx= v hv) (and (not (fx= v tv)) (not (fx= u hu)) (fx< hu hv)))) (big (if (fx>= su sv) ru rv)) (bb (fx* big 10))
+               (mb1 (i64-vec-ref u2 (fx+ bu 5))) (mb2 (i64-vec-ref u2 (fx+ bv 5))) (ew1 (i64-vec-ref u2 (fx+ bu 6))) (ew2 (i64-vec-ref u2 (fx+ bv 6))) (ew0 (if (fx> ew1 ew2) ew1 ew2))
+               (c1 (i64-vec-ref u2 (fx+ bu 4))) (c2 (i64-vec-ref u2 (fx+ bv 4))) (sb1 (i64-vec-ref u2 (fx+ bu 7))) (sb2 (i64-vec-ref u2 (fx+ bv 7)))
+               (mi1 (i64-vec-ref u2 (fx+ bu 9))) (mi2 (i64-vec-ref u2 (fx+ bv 9)))
+               ((u3 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set u2 (fx* (if (fx>= su sv) rv ru) 10) big) (fx+ bb 1) (fx+ su sv)) (fx+ bb 2) (if a-first hu hv)) (fx+ bb 3) (if a-first tv tu))))
+          (xa-pgo-ph-merge (cdr es) rslot (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set u3 (fx+ bb 4) (fx+ c1 c2))
+            (fx+ bb 5) (if (fx> mb1 mb2) mb1 mb2)) (fx+ bb 6) (if (fx> w ew0) w ew0)) (fx+ bb 7) (fx+ sb1 sb2)) (fx+ bb 9) (if (fx< mi1 mi2) mi1 mi2)) (fx+ (fx* (if a-first tu tv) 10) 8) (if a-first hv hu))))))))
+;; Collect Band-1 (`b1v` keyed by `min_idx`), Band-2 (`'unprof`), and Band-3 (`'cold`) roots in one `O(V)` pass (`R2-06`/`R2-N4`).
+(def- xa-pgo-ph-collect-bands ((i i64) (nf i64) uf bktv has-cold (b1v !i64-vec) b2 b3)
+  (cond ((fx>= i nf) (list b1v (reverse b2) (reverse b3))) ((not (fx= (i64-vec-ref uf (fx* i 10)) i)) (xa-pgo-ph-collect-bands (fx+ i 1) nf uf bktv has-cold b1v b2 b3))
+        (t (let ((b (fx* i 10)))
+             (cond ((or (fx> (i64-vec-ref uf (fx+ b 5)) 0) (fx> (i64-vec-ref uf (fx+ b 4)) 1)) (xa-pgo-ph-collect-bands (fx+ i 1) nf uf bktv has-cold (i64-vec-set b1v (i64-vec-ref uf (fx+ b 9)) i) b2 b3))
+                   ((and has-cold (fx= (i64-vec-ref bktv i) 0)) (xa-pgo-ph-collect-bands (fx+ i 1) nf uf bktv has-cold b1v b2 (cons i b3)))
+                   (t (xa-pgo-ph-collect-bands (fx+ i 1) nf uf bktv has-cold b1v (cons i b2) b3)))))))
+;; Drain `min_idx`-ordered Band-1 roots into `(sum_bkt . root)` list (`min_idx` ascending!).
+(def- xa-pgo-ph-drain-b1v (b1v (k i64) uf acc) (if (fx< k 0) acc (let ((r (i64-vec-ref b1v k))) (xa-pgo-ph-drain-b1v b1v (fx- k 1) uf (if (fx< r 0) acc (cons (cons (i64-vec-ref uf (fx+ (fx* r 10) 7)) r) acc))))))
+;; Re-key Band-1 roots by UF slot `off` (`6` = `max_ew`, `5` = `max_bkt`) for stable descending radix pass.
+(def- xa-pgo-ph-rekey (xs uf off acc) (if (null xs) (reverse acc) (let ((r (cdr (car xs)))) (xa-pgo-ph-rekey (cdr xs) uf off (cons (cons (i64-vec-ref uf (fx+ (fx* r 10) off)) r) acc)))))
+;; Emit member function indices of every root chain in `roots` (accepts raw root IDs or `(key . root)` pairs).
+(def- xa-pgo-ph-emit-roots (roots cur uf acc)
+  (cond ((fx>= cur 0) (xa-pgo-ph-emit-roots roots (i64-vec-ref uf (fx+ (fx* cur 10) 8)) uf (cons cur acc))) ((null roots) acc)
+        (t (let* ((x (car roots)) (r (if (pairp x) (cdr x) x))) (xa-pgo-ph-emit-roots (cdr roots) (i64-vec-ref uf (fx+ (fx* r 10) 2)) uf acc)))))
+;; Map verified bijection index list `ids` back to AIR function objects.
+(def- xa-pgo-ph-ids-to-fns (ids fvec acc) (if (null ids) (reverse acc) (xa-pgo-ph-ids-to-fns (cdr ids) fvec (cons (at fvec (car ids)) acc))))
+;; Order AIR functions by linear-radix exhaustive Pettis-Hansen (also hosts Wasm32 `lmod2` capture tap!).
+(def xa-pgo-order-air-fns (fns pgo wleaf-rev)
+  (cond ((xa-pgo-capture-p pgo) (xa-pgo-cap-raise-fns pgo fns)) ((or (not (xa-pgo-replay-p pgo)) (null fns) (null (cdr fns))) fns)
+        (t (let* ((fvec (xa-air-list-to-vec fns)) (nf (vec-len fvec)))
+             (if (fx>= nf 1048576) fns
+               (let* ((rslot (fx* nf 10)) (has-cold (fx>= (at pgo 5) 4)) (pp (xa-pgo-ph-prep 0 nf fvec pgo wleaf-rev (i64-vec-make nf -1) (map))) (bktv (car pp))
+                      (dp (xa-pgo-ph-collect fvec 0 nf pgo (cdr pp) bktv has-cold wleaf-rev (cons (map) nil)))
+                      (es (xa-pgo-bkt-drain (xa-pgo-rdx-push (xa-pgo-rdx-loop (xa-pgo-ph-reduce-dir (cdr dp) (car dp) (map) nil) 0 40 t) 0 511 t (vec-make 362 nil)) 0 362 1 nil))
+                      (uf (xa-pgo-ph-merge es rslot (xa-pgo-ph-init-uf 0 nf bktv (i64-vec-make (fx+ rslot 1) 0))))
+                      (bnds (xa-pgo-ph-collect-bands 0 nf uf bktv has-cold (i64-vec-make nf -1) nil nil)) (b1 (xa-pgo-ph-drain-b1v (nth 0 bnds) (fx- nf 1) uf nil)) (b3 (nth 2 bnds)))
+                 (if (and (null b1) (null b3)) fns
+                   (let* ((s1 (if (or (null b1) (null (cdr b1))) b1
+                                (let* ((t1 (xa-pgo-rdx-loop b1 0 32 nil)) (t2 (xa-pgo-bkt-drain (xa-pgo-rdx-push (xa-pgo-ph-rekey t1 uf 6 nil) 0 511 nil (vec-make 362 nil)) 0 362 1 nil)))
+                                  (xa-pgo-bkt-drain (xa-pgo-rdx-push (xa-pgo-ph-rekey t2 uf 5 nil) 0 63 nil (vec-make 61 nil)) 0 61 1 nil))))
+                          (ids (reverse (xa-pgo-ph-emit-roots b3 -1 uf (xa-pgo-ph-emit-roots (nth 1 bnds) -1 uf (xa-pgo-ph-emit-roots s1 -1 uf nil))))))
+                     (if (xa-pgo-ord-bijection-p ids (i64-vec-make nf 0) nf 0) (xa-pgo-ph-ids-to-fns ids fvec nil) fns)))))))))
+;; Split ABI-pinned `top-fn` out of `fns` before ordering, preserving its original index slot.
+(def- xa-pgo-split-top (fns top-nm idx acc found fidx)
+  (cond ((null fns) (list found fidx (reverse acc))) ((equal (str (xa-air-fn-name (car fns))) top-nm) (xa-pgo-split-top (cdr fns) top-nm (fx+ idx 1) acc (car fns) idx)) (t (xa-pgo-split-top (cdr fns) top-nm (fx+ idx 1) (cons (car fns) acc) found fidx))))
+;; Re-insert ABI-pinned `top-fn` at its original index `idx` inside `xs`.
+(def- xa-pgo-insert-at (xs idx item acc) (if (or (fx<= idx 0) (null xs)) (xa-append-fast (reverse acc) (cons item xs)) (xa-pgo-insert-at (cdr xs) (fx- idx 1) item (cons (car xs) acc))))
+;; Order AIR functions preserving ABI-pinned `top-fn` at its original index (and firing Wasm32 capture over ALL `fns`!).
+(def xa-pgo-order-air-fns-pin (fns pgo wleaf-rev top-fn)
+  (cond ((xa-pgo-capture-p pgo) (xa-pgo-cap-raise-fns pgo fns)) ((or (not (xa-pgo-replay-p pgo)) (null fns) (null (cdr fns))) fns) ((null top-fn) (xa-pgo-order-air-fns fns pgo wleaf-rev))
+        (t (let* ((sp (xa-pgo-split-top fns (str top-fn) 0 nil nil -1)) (rest (nth 2 sp)) (ord (xa-pgo-order-air-fns rest pgo wleaf-rev)))
+             (cond ((eq ord rest) fns) ((null (nth 0 sp)) ord) (t (xa-pgo-insert-at ord (nth 1 sp) (nth 0 sp) nil)))))))
+;; Order an entire `air-mod`'s functions with Pettis-Hansen, pinning `top-fn` when non-nil.
+(def xa-pgo-order-lmod-pin (lmod pgo top-fn) (if (not (xa-pgo-replay-p pgo)) lmod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-pgo-order-air-fns-pin (xa-air-mod-funcs lmod) pgo nil top-fn) (xa-air-mod-attrs lmod))))
+;; Weight-balanced contiguous chunk partitioning (`'ptw-l`-safe, Section 5.3.B / H5-10).
+(def- xa-pgo-item-wt (x) (let ((bs (xa-air-fn-blocks (if (and (pairp x) (eq (car x) 'ptw-l)) (cdr x) x)))) (fx+ 8 (xa-pgo-fn-insts-cnt bs 0 (vec-len bs) 0))))
+;; Sum total instruction weight across function/item list `xs`.
+(def- xa-pgo-tot-wt (xs acc) (if (null xs) acc (xa-pgo-tot-wt (cdr xs) (fx+ acc (xa-pgo-item-wt (car xs))))))
+;; Partition `xs` into `krem` contiguous weight-balanced chunks leaving at least `krem - 1` items for remaining chunks.
+(def- xa-pgo-slice-wloop (xs nrem krem tw cw cur acc)
+  (cond ((null xs) (reverse (if (null cur) acc (cons (reverse cur) acc)))) ((fx<= krem 1) (reverse (cons (xa-append-fast (reverse cur) xs) acc)))
+        ((and (not (null cur)) (or (fx>= cw tw) (fx<= nrem (fx- krem 1)))) (xa-pgo-slice-wloop xs nrem (fx- krem 1) tw 0 nil (cons (reverse cur) acc)))
+        (t (xa-pgo-slice-wloop (cdr xs) (fx- nrem 1) krem tw (fx+ cw (xa-pgo-item-wt (car xs))) (cons (car xs) cur) acc))))
+;; Partition ordered functions `xs` into `nworkers` weight-balanced contiguous chunks.
+(def xa-pgo-slice-chunks (xs nworkers)
+  (let ((n (xa-list-len xs))) (if (or (fx<= n 0) (fx<= nworkers 1)) (if (null xs) nil (list xs)) (let* ((k (if (fx< nworkers n) nworkers n)) (tw (fx/ (fx+ (xa-pgo-tot-wt xs 0) (fx- k 1)) k))) (xa-pgo-slice-wloop xs n k tw 0 nil nil)))))
+;; Store reversed chunk lists into `0..k-1` map `bmap` for `xa-air-rr-build-chunks-loop`.
+(def- xa-pgo-chunks-to-bmap (chs k bmap) (if (null chs) bmap (xa-pgo-chunks-to-bmap (cdr chs) (fx+ k 1) (xa-sb-put k (reverse (car chs)) bmap))))
+;; Build weight-balanced contiguous worker chunks when PGO replay is active, else stock round-robin.
+(def xa-pgo-split-chunks-or-rr (items nworkers id0 id-step a1 a2 a3 a4 a5 pgo)
+  (if (not (xa-pgo-replay-p pgo)) (xa-air-split-chunks-rr items nworkers id0 id-step a1 a2 a3 a4 a5) (xa-air-rr-build-chunks-loop (xa-pgo-chunks-to-bmap (xa-pgo-slice-chunks items nworkers) 0 (map)) 0 nworkers id0 id-step a1 a2 a3 a4 a5 nil)))
+;; Consumer 4: Map PGO weight `w` (`nil` -> `1`, `> 0` -> `2`, `0` -> `0`) to provenance band.
+(def- xa-pgo-band-of (w) (cond ((null w) 1) ((fx> w 0) 2) (t 0)))
+;; Resolve `(vec band score prov_tier)` (`prov_tier`: `2 = e`, `1 = syn`, `0 = bw`, neutral `(vec 1 0 0)`).
+(def xa-pgo-succ-pref (cand-pgo u v)
+  (let* ((eu (get (at cand-pgo 2) u)) (ev (if (null eu) nil (get eu v))) (su (get (at cand-pgo 3) u)) (sv (if (null su) nil (get su v))) (bv (at cand-pgo 0)) (wb (if (and (fx>= v 0) (fx< v (i64-vec-len bv))) (i64-vec-ref bv v) -1)))
+    (cond ((not (null ev)) (vec (xa-pgo-band-of ev) ev 2)) ((not (null sv)) (vec (xa-pgo-band-of sv) sv 1)) ((and (fx>= wb 0) (fx>= (at cand-pgo 1) 4)) (vec (xa-pgo-band-of wb) wb 0)) (t (vec 1 0 0)))))
+;; True iff `hot-ord` carries at least one distinguishing PGO hint (Section 5.3.C).
+(def- xa-pgo-hot-has-hint-p (ord cand-pgo)
+  (if (null ord) nil (let* ((u (car ord)) (bv (at cand-pgo 0))) (if (or (has (at cand-pgo 2) u) (has (at cand-pgo 3) u) (and (fx>= (at cand-pgo 1) 4) (fx< u (i64-vec-len bv)) (fx>= (i64-vec-ref bv u) 0))) t (xa-pgo-hot-has-hint-p (cdr ord) cand-pgo)))))
+;; True when `bid` appears within the first `k` elements of `xs` (mirrors stock 8-block nearby search).
+(def- xa-pgo-in-k-p (xs bid k) (cond ((or (null xs) (fx<= k 0)) nil) ((fx= (car xs) bid) t) (t (xa-pgo-in-k-p (cdr xs) bid (fx- k 1)))))
+;; Reserve mutually-disjoint `(head, body, exit)` loop triples matching stock `xa-air-opt-loop-layout` + `-body` (`O(B)`).
+(def- xa-pgo-reserve-triples (ord blocks bmap cand-pgo resm)
+  (if (null ord) resm
+    (let* ((h (car ord)) (rem (cdr ord)) (bv (at cand-pgo 0)) (h-cold (and (fx>= (at cand-pgo 1) 4) (fx< h (i64-vec-len bv)) (fx= (i64-vec-ref bv h) 0)))
+           (blk (vec-ref blocks h)) (hat (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk)))
+      (if (or (fx<= h 0) h-cold (has resm h) (not (pairp hat)) (not (xa-air-v-has-attr-p hat "loop-header")) (xa-air-v-has-attr-p hat "cold") (xa-air-v-has-attr-p hat "handler") (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
+        (xa-pgo-reserve-triples rem blocks bmap cand-pgo resm)
+        (let* ((args (xa-air-term-args tm)) (take (nth 1 args)) (body (if (null (xa-air-v-op-arg2 take)) (get bmap (xa-air-v-op-arg1 take)) nil)) (exit (if (numberp body) (get bmap (xa-air-v-op-arg1 (nth 2 args))) nil)))
+          (xa-pgo-reserve-triples rem blocks bmap cand-pgo
+            (if (and (numberp body) (numberp exit) (fx> body 0) (fx> exit 0) (not (fx= body h)) (not (fx= exit h)) (not (fx= body exit)) (not (has resm body)) (not (has resm exit))
+                     (pairp rem) (if (fx= (car rem) body) (and (pairp (cdr rem)) (fx= (car (cdr rem)) exit)) (and (fx= (car rem) exit) (xa-pgo-in-k-p (cdr rem) body 7)))
+                     (let* ((bblk (vec-ref blocks body)) (bat (xa-air-blk-attrs bblk)) (btm (xa-air-blk-term bblk)))
+                       (and (null (xa-air-blk-params bblk)) (not (xa-air-v-has-attr-p bat "cold")) (not (xa-air-v-has-attr-p bat "handler")) (not (xa-air-v-has-attr-p bat "loop-header"))
+                            (not (null btm)) (equal (str (xa-air-term-op btm)) "jump") (equal (xa-air-v-op-arg1 (car (xa-air-term-args btm))) (xa-air-blk-name blk)))))
+              (put (put (put resm h (cons body exit)) body 'in-triple) exit 'in-triple) resm)))))))
+;; Pick highest-ranked unplaced hot successor of `u` on `(band desc, score desc, prov_tier desc, rpo_pos asc)` (`R2-08`).
+(def- xa-pgo-trace-pick (succs u cand-pgo in-hot placed resm rpos best-v best-p best-rp)
+  (if (null succs) best-v
+    (let ((v (car succs)))
+      (if (or (not (has in-hot v)) (has placed v) (eq (get resm v) 'in-triple)) (xa-pgo-trace-pick (cdr succs) u cand-pgo in-hot placed resm rpos best-v best-p best-rp)
+        (let* ((pv (xa-pgo-succ-pref cand-pgo u v)) (rpv (or (get rpos v) 1073741824))
+               (bet (or (fx< best-v 0) (fx> (at pv 0) (at best-p 0)) (and (fx= (at pv 0) (at best-p 0))
+                        (or (fx> (at pv 1) (at best-p 1)) (and (fx= (at pv 1) (at best-p 1)) (or (fx> (at pv 2) (at best-p 2)) (and (fx= (at pv 2) (at best-p 2)) (fx< rpv best-rp)))))))))
+          (xa-pgo-trace-pick (cdr succs) u cand-pgo in-hot placed resm rpos (if bet v best-v) (if bet pv best-p) (if bet rpv best-rp)))))))
+;; Build full hot-block fallthrough trace order from RPO `seeds`, emitting reserved `(head, body, exit)` triples contiguously.
+(def- xa-pgo-trace-seeds (seeds cur blocks blkidx cand-pgo in-hot placed resm rpos acc)
+  (cond ((fx>= cur 0) (let* ((tr (get resm cur)) (do-tr (and (pairp tr) (not (has placed (car tr))) (not (has placed (cdr tr)))))
+           (p2 (if do-tr (put (put placed (car tr) t) (cdr tr) t) placed)) (a2 (if do-tr (cons (cdr tr) (cons (car tr) acc)) acc)) (src (if do-tr (cdr tr) cur))
+           (nxt (xa-pgo-trace-pick (xa-air-opt-blk-succs (vec-ref blocks src) blkidx) src cand-pgo in-hot p2 resm rpos -1 nil 0)))
+           (xa-pgo-trace-seeds seeds nxt blocks blkidx cand-pgo in-hot (if (fx< nxt 0) p2 (put p2 nxt t)) resm rpos (if (fx< nxt 0) a2 (cons nxt a2)))))
+        ((null seeds) (reverse acc))
+        (t (let ((s (car seeds))) (if (or (has placed s) (eq (get resm s) 'in-triple)) (xa-pgo-trace-seeds (cdr seeds) -1 blocks blkidx cand-pgo in-hot placed resm rpos acc) (xa-pgo-trace-seeds (cdr seeds) s blocks blkidx cand-pgo in-hot (put placed s t) resm rpos (cons s acc)))))))
+;; Partition `hot-ord` into non-demoted `nhot` and PGO-cold `pcold` (exempting entry `0` and loop triples).
+(def- xa-pgo-split-pgo-cold (hot-ord cand-pgo resm h-acc c-acc)
+  (if (null hot-ord) (cons (reverse h-acc) (reverse c-acc))
+    (let* ((b (car hot-ord)) (bv (at cand-pgo 0)) (w (if (and (fx>= b 0) (fx< b (i64-vec-len bv))) (i64-vec-ref bv b) -1)))
+      (if (and (not (fx= b 0)) (not (has resm b)) (fx= w 0) (fx>= (at cand-pgo 1) 4)) (xa-pgo-split-pgo-cold (cdr hot-ord) cand-pgo resm h-acc (cons b c-acc)) (xa-pgo-split-pgo-cold (cdr hot-ord) cand-pgo resm (cons b h-acc) c-acc)))))
+;; Index list elements `xs` to their `0..n-1` positions in HAMT map `m`.
+(def- xa-pgo-pos-map (xs i m) (if (null xs) m (xa-pgo-pos-map (cdr xs) (fx+ i 1) (put m (car xs) i))))
+;; Verify `ord` is an exact bijection of `nb` distinct indices in `0..nb-1` via `!i64-vec` (Pettis-Hansen).
+(def- xa-pgo-ord-bijection-p (ord (seen !i64-vec) (nb i64) (cnt i64)) (if (null ord) (fx= cnt nb) (let ((b (car ord))) (if (or (fx< b 0) (fx>= b nb) (fx> (i64-vec-ref seen b) 0)) nil (xa-pgo-ord-bijection-p (cdr ord) (i64-vec-set seen b 1) nb (fx+ cnt 1))))))
+;; Verify `ord` is an exact bijection of original reachable block-ID set `oset` (supports sparse IDs, fixes `R2-08`).
+(def- xa-pgo-idset-bijection-p (ord oset seen cnt) (if (null ord) (fx= cnt (map-len oset)) (let ((b (car ord))) (if (or (not (has oset b)) (has seen b)) nil (xa-pgo-idset-bijection-p (cdr ord) oset (put seen b t) (fx+ cnt 1))))))
+;; Drop `n` leading elements from list `xs`.
+(def- xa-pgo-drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (xa-pgo-drop-n (cdr xs) (fx- n 1))))
+;; Single-rotation checked native block layout (Section 5.3.C: stock loop triples + RPO ties + sparse-ID bijection).
+(def xa-pgo-native-block-layout (air-fn hot-ord cold-ord cand-pgo)
+  (if (or (null cand-pgo) (null hot-ord) (null (cdr hot-ord)) (not (xa-pgo-hot-has-hint-p hot-ord cand-pgo))) nil
+    (let* ((blocks (xa-air-fn-blocks air-fn)) (bmap (xa-air-fn-blkidx air-fn)) (nh (xa-list-len hot-ord)) (nc (xa-list-len cold-ord))
+           (hpos (xa-pgo-pos-map hot-ord 0 (map))) (oset (xa-pgo-pos-map cold-ord nh hpos)) (resm (xa-pgo-reserve-triples hot-ord blocks bmap cand-pgo (map)))
+           (sp (xa-pgo-split-pgo-cold hot-ord cand-pgo resm nil nil)) (hot1 (car sp)) (traced (xa-pgo-trace-seeds hot1 -1 blocks bmap cand-pgo (xa-pgo-pos-map hot1 0 (map)) (map) resm hpos nil))
+           (lo (xa-air-opt-loop-layout (xa-append-fast traced (cdr sp)) blocks bmap nil nil)) (final-ord (xa-append-fast (car lo) cold-ord)) (nf (xa-list-len final-ord)))
+      (if (and (fx= nf (fx+ nh nc)) (pairp final-ord) (fx= (car final-ord) 0) (xa-pgo-idset-bijection-p final-ord oset (map) 0) (equal (xa-pgo-drop-n final-ord (fx- nf nc)) cold-ord)) (cons 'pgo-lo (cons final-ord (cdr lo))) nil))))
+;; Extract `final-ord` from tagged `'pgo-lo` bundle or return stock `ord-in` unchanged.
+(def xa-pgo-x64-ord (ord-in) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (car (cdr ord-in)) ord-in))
+;; Unpack pre-rotated `(final-ord . align-m)` from `'pgo-lo` or invoke stock `xa-air-opt-loop-layout`.
+(def xa-pgo-x64-layout (ord-in blks bmap) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (cdr ord-in) (xa-air-opt-loop-layout ord-in blks bmap nil nil)))
+;; Wasm32 user-only 3-tier shake classifier (`rt_` excluded; caller enforces user index range `[r0, r1)`).
+(def xa-pgo-wasm-fn-tier (pgo nm)
+  (if (or (not (xa-pgo-replay-p pgo)) (xa-pgo-rt-fn-p nil nm)) 1 (let ((bk (or (get (at pgo 1) nm) -1))) (cond ((and (fx>= bk 0) (xa-pgo-hot-fn-p pgo bk)) 0) ((and (fx= bk 0) (xa-pgo-cold-fn-p pgo 0)) 2) (t 1)))))
+;; Tail-recursive persistent skew-heap unwind (`O(log B)` amortized, zero vector copies).
+(def- xa-pgo-sh-unwind (res stk) (if (null stk) res (let ((fr (car stk))) (xa-pgo-sh-unwind (vec (at fr 0) res (at fr 1)) (cdr stk)))))
+;; Tail-recursive persistent skew min-heap merge on `#(cold band score prov rpo)` (`cold asc`, `band/score/prov desc`, `rpo asc`).
+(def- xa-pgo-sh-merge-l (a b stk)
+  (cond ((null a) (xa-pgo-sh-unwind b stk)) ((null b) (xa-pgo-sh-unwind a stk))
+        ((let ((ka (at a 0)) (kb (at b 0))) (cond ((not (fx= (at ka 0) (at kb 0))) (fx< (at ka 0) (at kb 0))) ((not (fx= (at ka 1) (at kb 1))) (fx> (at ka 1) (at kb 1)))
+           ((not (fx= (at ka 2) (at kb 2))) (fx> (at ka 2) (at kb 2))) ((not (fx= (at ka 3) (at kb 3))) (fx> (at ka 3) (at kb 3))) (t (fx< (at ka 4) (at kb 4))))) (xa-pgo-sh-merge-l (at a 2) b (cons (vec (at a 0) (at a 1)) stk)))
+        (t (xa-pgo-sh-merge-l a (at b 2) (cons (vec (at b 0) (at b 1)) stk)))))
+;; Relax DAG successors of emitted node `u`, accumulating max explicit/synthetic predecessor hints before heap push.
+(def- xa-pgo-wasm-rel (vs u indeg ready parents cold dsuccs cand-pgo rpo-vec exp-m syn-m)
+  (if (null vs) (list indeg ready exp-m syn-m)
+    (let* ((v (car vs)) (d (fx- (get indeg v) 1)) (ind1 (put indeg v d))
+           (pm (if (or (null cand-pgo) (fx< u 0)) (cons exp-m syn-m)
+                 (let* ((bu (vec-ref rpo-vec u)) (bv (vec-ref rpo-vec v)) (eu (get (at cand-pgo 2) bu)) (ev (if (mapp eu) (get eu bv) nil)) (su (get (at cand-pgo 3) bu)) (sv (if (mapp su) (get su bv) nil)))
+                   (cons (if (null ev) exp-m (let ((o (get exp-m v))) (if (or (null o) (fx> ev o)) (put exp-m v ev) exp-m))) (if (null sv) syn-m (let ((o (get syn-m v))) (if (or (null o) (fx> sv o)) (put syn-m v sv) syn-m)))))))
+           (em2 (car pm)) (sm2 (cdr pm)))
+      (xa-pgo-wasm-rel (cdr vs) u ind1
+        (if (fx= d 0) (let* ((sc (get parents v)) (cb (if (and (not (null (get cold v))) (null (get dsuccs v))) 1 0))
+               (item (if (null cand-pgo) (vec cb 1 0 0 v)
+                       (let* ((ev (get em2 v)) (sv (get sm2 v)) (bv (at cand-pgo 0)) (bid (vec-ref rpo-vec v)) (wb (if (and (fx>= bid 0) (fx< bid (i64-vec-len bv))) (i64-vec-ref bv bid) -1)))
+                         (cond ((not (null ev)) (vec cb (xa-pgo-band-of ev) ev 2 v)) ((not (null sv)) (vec cb (xa-pgo-band-of sv) sv 1 v)) ((and (fx>= wb 0) (fx>= (at cand-pgo 1) 4)) (vec cb (xa-pgo-band-of wb) wb 0 v)) (t (vec cb 1 0 0 v)))))))
+          (put ready sc (xa-pgo-sh-merge-l (get ready sc) (vec item nil nil) nil))) ready)
+        parents cold dsuccs cand-pgo rpo-vec em2 sm2))))
+;; Persistent skew-heap Kahn topological sort driver for Wasm32 SCFG scopes.
+(def- xa-pgo-wasm-kahn-l (active ready indeg dsuccs loops parents cold pos emitted lstart lend cand-pgo rpo-vec exp-m syn-m)
+  (if (null active) (list (reverse emitted) lstart lend)
+    (let* ((sc (car active)) (hp (get ready sc)))
+      (if (null hp) (xa-pgo-wasm-kahn-l (cdr active) ready indeg dsuccs loops parents cold pos emitted lstart (if (fx>= sc 0) (put lend sc (fx- pos 1)) lend) cand-pgo rpo-vec exp-m syn-m)
+        (let* ((u (at (at hp 0) 4)) (rel (xa-pgo-wasm-rel (get dsuccs u) u indeg (put ready sc (xa-pgo-sh-merge-l (at hp 1) (at hp 2) nil)) parents cold dsuccs cand-pgo rpo-vec exp-m syn-m)) (is-hdr (not (null (get loops u)))))
+          (xa-pgo-wasm-kahn-l (if is-hdr (cons u active) active) (nth 1 rel) (nth 0 rel) dsuccs loops parents cold (fx+ pos 1) (cons u emitted) (if is-hdr (put lstart u pos) lstart) lend cand-pgo rpo-vec (nth 2 rel) (nth 3 rel)))))))
+;; Public Wasm32 PGO SCFG Kahn entry (`src/xa_be_wasm_cfg.aln:401`).
+(def xa-pgo-wasm-scfg-kahn (active ready indeg dsuccs loops parents cold pos emitted lstart lend cand-pgo rpo-vec) (xa-pgo-wasm-kahn-l active ready indeg dsuccs loops parents cold pos emitted lstart lend cand-pgo rpo-vec (map) (map)))
+;; Direct-entry alias guard (`sys-stat` fast filter + POSIX `[ -ef ]`, Section 4.2, S15-02).
+(def- xa-pgo-paths-alias-p (out in) (!fs-ro !exec !try)
+  (if (or (not (stringp out)) (not (stringp in)) (fx= (len in) 0)) nil
+    (let ((os (xa-try (lambda () (sys-stat out)))) (is (xa-try (lambda () (sys-stat in)))))
+      (if (or (not (eq (at os 0) 'ok)) (not (eq (at is 0) 'ok)) (null (at os 1)) (null (at is 1))) nil
+        (let ((s1 (at os 1)) (s2 (at is 1)))
+          (if (or (not (equal (nth 0 s1) (nth 0 s2))) (not (equal (nth 1 s1) (nth 1 s2))) (not (fx= (nth 2 s1) (nth 2 s2)))) nil (or (equal out in) (fx= (car (sys-exec (list "/bin/sh" "-c" "[ \"$1\" -ef \"$2\" ]" "_" out in) "")) 0))))))))
+;; Atomically publish `text` to `out-path` via exclusive mode-`0700` staging dir and mode-`0600` `sys-rename`.
+(def- xa-pgo-publish-atomic (out-path text) (!fs !exec !try)
+  (let* ((sl (xa-str-last-byte out-path 47 (fx- (len out-path) 1))) (dir (cond ((fx< sl 0) ".") ((fx= sl 0) "/") (t (sub out-path 0 sl))))
+         (ex (sys-exec (list "mktemp" "-d" "--" (cat dir "/.alnpgo.XXXXXX")) "")) (out (nth 1 ex))
+         (d (if (and (fx= (nth 0 ex) 0) (fx> (len out) 1)) (sub out 0 (fx- (len out) 1)) (xa-pgo-err "failed to allocate private staging dir")))
+         (st0 (xa-try (lambda () (sys-lstat d)))) (ok0 (and (eq (at st0 0) 'ok) (pairp (at st0 1)) (fx= (fxand (nth 2 (at st0 1)) 61440) 16384)))
+         (tdir (cond ((not ok0) (progn (sys-exec (list "/bin/rm" "-rf" "--" d) "") (xa-pgo-err "staging dir lstat failed"))) ((fx= (fxand (nth 2 (at st0 1)) 4095) 448) d)
+                     (t (let* ((c0 (sys-exec (list "chmod" "--" "00700" d) "")) (c1 (if (fx= (nth 0 c0) 0) c0 (sys-exec (list "chmod" "--" "0700" d) ""))) (st1 (xa-try (lambda () (sys-lstat d)))))
+                          (if (and (fx= (nth 0 c1) 0) (eq (at st1 0) 'ok) (pairp (at st1 1)) (fx= (fxand (nth 2 (at st1 1)) 61440) 16384) (fx= (fxand (nth 2 (at st1 1)) 4095) 448)) d (progn (sys-exec (list "/bin/rm" "-rf" "--" d) "") (xa-pgo-err "staging dir chmod 0700 failed")))))))
+         (tmp (cat tdir "/out.alnpgo")) (res (xa-try (lambda () (progn (bytes-write-file text tmp 384) (let ((st (sys-lstat tmp)))
+                (cond ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)) (not (fx= (fxand (nth 2 st) 511) 384))) (xa-pgo-err "staged output failed mode 0600 check")) ((not (sys-rename tmp out-path)) (xa-pgo-err (cat "rename failed: " out-path))) (t t)))))))
+         (_rm (sys-exec (list "/bin/rm" "-rf" "--" tdir) "")))
+    (if (eq (at res 0) 'ok) t (error (str (at res 1))))))
+;; Format flat `f` records from `fm` for replay preservation in `--pgo-emit-marks`.
+(def- xa-pgo-flat-lines (ks fm acc) (if (null ks) acc (let ((enc (xa-pgo-encode-name (car ks)))) (xa-pgo-flat-lines (cdr ks) fm (if (null enc) acc (cons (cat "f " enc " " (str (get fm (car ks))) "\n") acc))))))
+;; Format all `c` call-edge lines from `em` for replay preservation in `--pgo-emit-marks`.
+(def- xa-pgo-edge-lines (us vs uenc um em acc)
+  (cond ((pairp vs) (let ((ve (xa-pgo-encode-name (car vs)))) (xa-pgo-edge-lines us (cdr vs) uenc um em (if (null ve) acc (cons (cat "c " uenc " " ve " " (str (get um (car vs))) "\n") acc)))))
+        ((null us) acc) (t (let ((ue (xa-pgo-encode-name (car us))) (m (get em (car us)))) (xa-pgo-edge-lines (cdr us) (if (null ue) nil (map-keys m)) ue m em acc)))))
+;; Parse `--pgo-emit-marks` argv rejecting duplicates and option-like space values (Section 6.1 / N12).
+(def- xa-pgo-emit-parse-argv (av file anchor out prof)
+  (if (not (pairp av)) (list file anchor out prof)
+    (let ((a (car av)) (r (cdr av)))
+      (cond ((and (equal a "--file") (pairp r)) (cond ((not (null file)) (xa-pgo-err "duplicate --file")) ((or (fx= (len (car r)) 0) (fx= (at (car r) 0) 45)) (xa-pgo-err "option-like --file path")) (t (xa-pgo-emit-parse-argv (cdr r) (car r) anchor out prof))))
+            ((and (equal a "--pgo-anchor") (pairp r)) (if (not (null anchor)) (xa-pgo-err "duplicate --pgo-anchor") (xa-pgo-emit-parse-argv (cdr r) file (car r) out prof)))
+            ((and (equal a "--out") (pairp r)) (cond ((not (null out)) (xa-pgo-err "duplicate --out")) ((or (fx= (len (car r)) 0) (fx= (at (car r) 0) 45)) (xa-pgo-err "option-like --out path")) (t (xa-pgo-emit-parse-argv (cdr r) file anchor (car r) prof))))
+            ((and (equal a "--pgo-profile") (pairp r)) (cond ((not (null prof)) (xa-pgo-err "duplicate --pgo-profile")) ((or (fx= (len (car r)) 0) (fx= (at (car r) 0) 45)) (xa-pgo-err "option-like --pgo-profile path")) (t (xa-pgo-emit-parse-argv (cdr r) file anchor out (car r)))))
+            ((and (fx>= (len a) 14) (string-eq-at a 0 "--pgo-profile=")) (if (not (null prof)) (xa-pgo-err "duplicate --pgo-profile") (xa-pgo-emit-parse-argv r file anchor out (sub a 14 (len a)))))
+            (t (xa-pgo-err (cat "unexpected --pgo-emit-marks arg: " (str a))))))))
+;; Outside-`xa-try` 3-anchor active-materialized mark producer CLI entry (Section 4.2, flat-only replay enforced).
+(def xa-pgo-emit-marks-cli () (!io !fs !exec !try !jit)
+  (let* ((pa (xa-pgo-emit-parse-argv (xa-cli-argv-after-dd) nil nil nil nil)) (src-p (nth 0 pa)) (anchor (nth 1 pa)) (out-p (nth 2 pa)) (prof-p (nth 3 pa)))
+    (if (or (not (stringp src-p)) (not (stringp out-p)) (not (xa-set-has anchor " x64-m4b a64 wasm32 "))) (xa-pgo-err "usage: --file <src> --pgo-anchor <x64-m4b|a64|wasm32> --out <path> [--pgo-profile=<flat>]")
+      (progn (xa-obj-check-out-path-safe out-p "--out")
+        (if (or (xa-pgo-paths-alias-p out-p src-p) (and (stringp prof-p) (xa-pgo-paths-alias-p out-p prof-p))) (xa-pgo-err "Security error: --out aliases an input file")
+          (let* ((base-pgo (if (stringp prof-p) (xa-pgo-load-direct prof-p) nil))
+                 (_flat (if (and (vecp base-pgo) (or (fx> (len (at base-pgo 9)) 0) (fx> (map-len (at base-pgo 3)) 0) (fx> (map-len (at base-pgo 4)) 0))) (xa-pgo-err "--pgo-emit-marks --pgo-profile input must be flat (no anchor=, b, or e records)") nil))
+                 (eff-base (if (xa-pgo-replay-p base-pgo) base-pgo nil)) (hdr (cat "alnpgo 1 unit=buckets anchor=" anchor "\n"))
+                 (flines (if (not (vecp base-pgo)) nil (reverse (xa-pgo-edge-lines (map-keys (at base-pgo 2)) nil "" nil (at base-pgo 2) (xa-pgo-flat-lines (map-keys (at base-pgo 1)) (at base-pgo 1) nil)))))
+                 (flat-txt (if (null flines) "" (bytes-concat flines))) (bud-b (fx- 4194304 (fx+ (len hdr) (len flat-txt)))) (bud-r0 (fx- 65536 (fx+ 1 (xa-list-len flines)))) (bud-r (if (fx< bud-r0 32768) bud-r0 32768)))
+            (if (or (fx< bud-b 0) (fx< bud-r 0)) (xa-pgo-err "copied flat profile leaves no room for b marks")
+              (let* ((forms (xa-std-parse-lisp (read-file src-p))) (nonce (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 32))
+                     (cap0 (let ((c (list nonce bud-b bud-r))) (if (vecp eff-base) (vec-set (vec-set eff-base 0 t) 11 c) (xa-pgo-mk (map) (map) (map) (map) 0 0 0 0 "" nil c))))
+                     (cap-res
+                       (cond ((equal anchor "x64-m4b") (let* ((hd (xa-air-prep-cmod-head-otel forms "all" t nil t t nil nil t nil nil nil nil nil)) (c0 (xa-cmod-set-pgo (xa-air-prep-cmod-canon-tail (xa-xao-cmod-fp-contract-mode (at hd 0) "off") (at hd 1) t) (xa-pgo-with-funs cap0 (xa-cmod-xcmfuns (at hd 0)))))) (xa-try (lambda () (xa-compile-air-m4b-cmod-elf c0 nil)))))
+                             ((equal anchor "a64") (let* ((c0a (xa-be-a64-cmod-with-dotprod (xa-be-a64-cmod-with-lse (xa-xao-cmod-fp-contract-mode (xa-air-prep-cmod-core-otel forms "all" t nil t t nil nil t nil nil nil nil nil) "off") nil) nil)) (c0 (xa-cmod-set-pgo c0a (xa-pgo-with-funs cap0 (xa-cmod-xcmfuns c0a))))) (xa-try (lambda () (xa-be-a64-build-elf-from-cmod c0 nil)))))
+                             (t (let* ((td (xa-append-fast (xa-tgt-lookup "wasm32-wasi") (list (put (map) "o2" t)))) (c0a (xa-xao-cmod-fp-contract-mode (xa-air-prep-cmod-mt-otel forms "all" t t nil nil (xa-mt-opts-mk-cli td t nil "" nil nil nil) nil nil) "off")) (cp (xa-pgo-with-funs cap0 (xa-cmod-xcmfuns c0a))) (c0 (xa-cmod-set-pgo c0a cp)))
+                                  (xa-try (lambda () (xa-compile-air-obj-opts-ir-fpc-pgo forms td "" nil "" nil nil nil nil "all" t t nil nil 4194304 nil nil "off" cp c0)))))))
+                     (ok-pfx (cat "ALNPGO_MARKS:" nonce "\n")) (ov-pfx (cat "ALNPGO_OVERCAP:" nonce "\n")))
+                (if (and (eq (at cap-res 0) 'err) (stringp (at cap-res 1)))
+                  (let ((msg (at cap-res 1)))
+                    (cond ((and (fx>= (len msg) (len ov-pfx)) (string-eq-at msg 0 ov-pfx)) (xa-pgo-err (sub msg (len ov-pfx) (len msg))))
+                          ((and (fx>= (len msg) (len ok-pfx)) (string-eq-at msg 0 ok-pfx))
+                           (let* ((body0 (sub msg (len ok-pfx) (len msg))) (nl (string-find body0 "\n" 0)) (omit-s (if (fx< nl 0) "0" (sub body0 0 nl)))
+                                  (full (bytes-concat (list hdr flat-txt (if (fx< nl 0) "" (sub body0 (fx+ nl 1) (len body0)))))) (_v (xa-pgo-parse-alnpgo full)))
+                             (if (not (equal omit-s "0")) (print-err (cat "pgo-emit-marks: omitted " omit-s " ineligible function(s) (nb > 4096 or name > 256 B)")) nil) (xa-pgo-publish-atomic out-p full) "ok"))
+                          (t (error msg))))
+                  (xa-pgo-err "capture did not fire at anchor tap"))))))))))
+;; Rollback-safe dedicated PGO compiler entry points (Section 6.1, all 14 ELF entries).
+(def xa-pgo-compile-obj-cli () (!io !fs !exec !try !jit) (xa-compile-air-obj-cli))
+;; Dedicated rollback-safe PGO compiler entrypoint for `--emit-air-l`.
+(def xa-pgo-emit-air-l-text (forms caps-str shk o2) (!jit !io !fs !try) (xa-emit-air-l-text forms caps-str shk o2))
+;; Dedicated rollback-safe PGO dispatcher covering all 14 Section 6.1 ELF/ACR compiler entries.
+(def xa-pgo-compile-elf-dispatch (forms entry extra) (!jit !io !fs !try)
+  (cond ((equal entry "xa-compile-air-m4b-elf-o2") (xa-compile-air-m4b-elf-o2 forms))
+        ((equal entry "xa-compile-air-m4b-elf-contracts-o2") (xa-compile-air-m4b-elf-contracts-o2 forms))
+        ((equal entry "xa-compile-air-a64-to-elf-o2") (xa-compile-air-a64-to-elf-o2 forms))
+        ((equal entry "xa-acr-compile-elf-o2-packed") (xa-acr-compile-elf-o2-packed forms))
+        ((equal entry "xa-acr-compile-elf-o2-rt-qos-packed") (xa-acr-compile-elf-o2-rt-qos-packed forms))
+        ((equal entry "xa-acr-compile-a64-elf-o2-packed") (xa-acr-compile-a64-elf-o2-packed forms))
+        ((equal entry "xa-acr-compile-a64-elf-o2-rt-qos-packed") (xa-acr-compile-a64-elf-o2-rt-qos-packed forms))
+        ((equal entry "xa-compile-air-m4b-elf-full-prof") (xa-compile-air-m4b-elf-full-prof forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra) (nth 6 extra)))
+        ((equal entry "xa-compile-air-m4b-elf-dbg") (xa-compile-air-m4b-elf-dbg forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra) (nth 6 extra) (nth 7 extra)))
+        ((equal entry "xa-compile-air-a64-to-elf-full-prof") (xa-compile-air-a64-to-elf-full-prof forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra) (nth 6 extra)))
+        ((equal entry "xa-compile-air-a64-elf-dbg") (xa-compile-air-a64-elf-dbg forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra) (nth 6 extra) (nth 7 extra)))
+        ((equal entry "xa-compile-air-elf-verified") (xa-compile-air-elf-verified forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra) (nth 6 extra) (nth 7 extra) (nth 8 extra)))
+        ((equal entry "xa-acr-compile-elf-opts") (xa-acr-compile-elf-opts forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra)))
+        ((equal entry "xa-acr-compile-a64-elf-opts") (xa-acr-compile-a64-elf-opts forms (nth 0 extra) (nth 1 extra) (nth 2 extra) (nth 3 extra) (nth 4 extra) (nth 5 extra)))
+        (t (xa-pgo-err (cat "unsupported PGO ELF dispatch entry: " (str entry))))))

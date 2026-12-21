@@ -888,6 +888,7 @@
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
       (equal k "o2") (equal k "o1-set") (equal k "strict-types") (equal k "fp-contract") (equal k "otel")
+      (equal k "pgo-profile")
       (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
@@ -899,6 +900,8 @@
   (cond
     ((and (get opts "emit-air") (get opts "emit-air-l"))
      "--emit-air and --emit-air-l are mutually exclusive")
+    ((and (not (null (get opts "pgo-profile"))) (or (not (get opts "emit-air-l")) (not (get opts "o2"))))
+     "--pgo-profile requires --emit-air-l with -O2")
     ((not (null (get opts "manifest")))
      "--emit-air/--emit-air-l does not support --aln-manifest (use --file <path>)")
     ((xac-has-bad-ctrl-p (get opts "caps"))
@@ -944,25 +947,31 @@
                   (oerr (xac-validate-expand-out opts out-p compiler)))
              (if (not (null oerr))
                (progn (xac-cleanup-bundle bpair) (xac-err-opts opts stage oerr 1 t0))
-               (let* ((entry (if is-l "xa-emit-air-l-text" "xa-emit-air-text"))
-                      (cmd0 (list compiler "--call" entry
-                                  "--aln-file-arg" work-path
-                                  "--args" (xac-emit-air-args-str opts)
-                                  "--raw"))
-                      (cmd1 (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
-                      (fpc (get opts "fp-contract"))
-                      (dd (append (if (null fpc) nil (list (cat "--fp-contract=" fpc)))
-                                  (if (get opts "otel") (list "--otel") nil)))
-                      (cmd (if (null dd) cmd1 (append cmd1 (cons "--" dd))))
-                      (ex (sys-exec cmd ""))
-                      (rc (nth 0 ex))
-                      (out (nth 1 ex))
-                      (err (nth 2 ex))
-                      (nrc (xac-norm-rc rc)))
-                 (xac-cleanup-bundle bpair)
-                 (if (not (fx= rc 0))
-                   (if (get opts "json")
-                     (xac-emit-json-err stage (xac-pick-err-msg out err "AIR emission failed") nrc t0)
+               (let* ((pgo-p (get opts "pgo-profile"))
+                      (perr (if (null pgo-p) nil (xac-probe-pgo-compiler compiler))))
+                 (if (not (null perr))
+                   (progn (xac-cleanup-bundle bpair) (xac-err-opts opts stage perr 1 t0))
+                   (let* ((entry (cond ((and is-l (not (null pgo-p))) "xa-pgo-emit-air-l-text")
+                                       (is-l "xa-emit-air-l-text") (t "xa-emit-air-text")))
+                          (cmd0 (list compiler "--call" entry
+                                      "--aln-file-arg" work-path
+                                      "--args" (xac-emit-air-args-str opts)
+                                      "--raw"))
+                          (cmd1 (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
+                          (fpc (get opts "fp-contract"))
+                          (dd (append (if (null fpc) nil (list (cat "--fp-contract=" fpc)))
+                                      (append (if (get opts "otel") (list "--otel") nil)
+                                              (if (null pgo-p) nil (list (cat "--pgo-profile=" pgo-p))))))
+                          (cmd (if (null dd) cmd1 (append cmd1 (cons "--" dd))))
+                          (ex (sys-exec cmd ""))
+                          (rc (nth 0 ex))
+                          (out (nth 1 ex))
+                          (err (nth 2 ex))
+                          (nrc (xac-norm-rc rc)))
+                     (xac-cleanup-bundle bpair)
+                     (if (not (fx= rc 0))
+                       (if (get opts "json")
+                         (xac-emit-json-err stage (xac-pick-err-msg out err "AIR emission failed") nrc t0)
                      (progn (xac-forward-io out err) nrc))
                    (let* ((out-txt (if (and (fx> (len out) 0) (not (fx= (at out -1) 10)))
                                      (cat out "\n")
@@ -993,7 +1002,7 @@
                        (t
                         (progn
                           (if (null out-p) (xac-forward-io out-txt err) nil)
-                          0))))))))))))))
+                          0))))))))))))))))
 
 ;; Return the smaller non-negative position of a and b, or -1 when both are negative.
 (def- xac-min-pos ((a i64) (b i64)) -> i64
@@ -1782,7 +1791,8 @@
                                     (xac-module-output-alias-p (get opts "emit-modulemap") pairs)
                                     (xac-module-output-alias-p (get opts "opt-notes-out") pairs)
                                     (and (or (get opts "expand-macros") (get opts "emit-air") (get opts "emit-air-l"))
-                                         (xac-module-output-alias-p (get opts "lean-out") pairs)))
+                                         (xac-module-output-alias-p (get opts "lean-out") pairs))
+                                    (xac-module-output-alias-p (get opts "pgo-emit-marks") pairs))
                               (cons 'err "output aliases an imported source")
                               (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil (vec-get-or info 3 nil))))))))))))))))))))
 

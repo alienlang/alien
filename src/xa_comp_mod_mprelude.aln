@@ -1880,8 +1880,15 @@
 
 ;; Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, OTel stage, `-O2` precheck/transforms, types) for AIR.
 (def xa-air-prep-cmod-opts (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p) (!jit !io !try)
-  (xa-xao-cmod-fp-contract
-    (xa-air-prep-cmod-core-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p))))
+  (progn (xa-cli-pgo-reject-if-present)
+    (xa-xao-cmod-fp-contract
+      (xa-air-prep-cmod-core-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p)))))
+
+;; PGO-aware sibling of `xa-air-prep-cmod-opts`: attaches `pgo` (with `user-funs-set`) onto `cmod` slot 13.
+(def xa-air-prep-cmod-opts-pgo (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p pgo) (!jit !io !try)
+  (let ((c0 (xa-xao-cmod-fp-contract
+              (xa-air-prep-cmod-core-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p)))))
+    (if (not (xa-pgo-active-p pgo)) c0 (xa-cmod-set-pgo c0 (xa-pgo-with-funs pgo (xa-cmod-xcmfuns c0))))))
 
 ;; `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 ;; instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
@@ -2126,13 +2133,15 @@
 (def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64)) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data min-n min-w nil))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions.
 (def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 200 nil))
-;; Single implementation of `xa-air-opt-compile-hmod-cw` with optional opt-notes (`on-p`): zero twin pipelines.
-(def xa-air-opt-compile-hmod-cw-on (fast-p hmod no-inline-p cw-p on-p)
+;; Single implementation of `xa-air-opt-compile-hmod-cw` with optional opt-notes (`on-p`) and PGO sidecar (`pgo`).
+(def xa-air-opt-compile-hmod-cw-on-pgo (fast-p hmod no-inline-p cw-p on-p pgo)
   (cond
     (fast-p (let ((hlr (xa-air-h2l-mod hmod))) (if (xa-air-err-p hlr) (error (cdr hlr)) (xa-on-ret (cdr hlr) nil on-p))))
     ((not (and (pairp hmod) (eq (car hmod) 'air-mod))) (error "xa-air-opt-h-mod: expected air-mod record"))
     (t (let* ((hmod0 (if (and cw-p (not no-inline-p)) (xa-air-cwclo-mod hmod) hmod))
-              (rh1 (if no-inline-p (xa-on-ret hmod0 nil on-p) (xa-air-opt-h-inline-mod-on hmod0 on-p)))
+              (rh1 (cond (no-inline-p (xa-on-ret hmod0 nil on-p))
+                         ((xa-pgo-active-p pgo) (xa-on-ret (xa-air-opt-h-inline-mod-pgo hmod0 pgo) nil on-p))
+                         (t (xa-air-opt-h-inline-mod-on hmod0 on-p))))
               (hmod1 (xa-on-v rh1 on-p)) (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
               (rhl (xa-air-opt-hl-fns-opts-on-sb (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
                      (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding")))
@@ -2140,9 +2149,17 @@
          (xa-on-ret (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))
            (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rhl on-p)) on-p)))))
 
+;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with optional opt-notes (`on-p`).
+(def xa-air-opt-compile-hmod-cw-on (fast-p hmod no-inline-p cw-p on-p)
+  (xa-air-opt-compile-hmod-cw-on-pgo fast-p hmod no-inline-p cw-p on-p nil))
+
+;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with explicit closed-world flag `cw-p` and PGO sidecar.
+(def xa-air-opt-compile-hmod-cw-pgo (fast-p hmod no-inline-p cw-p pgo)
+  (xa-air-opt-compile-hmod-cw-on-pgo fast-p hmod no-inline-p cw-p nil pgo))
+
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with explicit closed-world flag `cw-p`.
 (def xa-air-opt-compile-hmod-cw (fast-p hmod no-inline-p cw-p)
-  (xa-air-opt-compile-hmod-cw-on fast-p hmod no-inline-p cw-p nil))
+  (xa-air-opt-compile-hmod-cw-on-pgo fast-p hmod no-inline-p cw-p nil nil))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 ;; The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
@@ -2154,9 +2171,9 @@
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled (open-world default: excludes ACR/JIT/XAO/lib).
 (def xa-air-opt-compile-hmod (fast-p hmod) (xa-air-opt-compile-hmod-cw fast-p hmod nil nil))
 
-;; Optimize, verify AIR-H, lower H-to-L, optimize AIR-L, and verify AIR-L (enforcing verifier checks for sandbox/caps builds).
-(def- xa-air-opt-verify-hmod-opts (sb hmod no-inline-p)
-  (let ((hor (if sb (xa-air-ok hmod) (xa-air-opt-h-mod-opts hmod no-inline-p))))
+;; Optimize, verify AIR-H, lower H-to-L, optimize AIR-L, and verify AIR-L with optional PGO sidecar `pgo`.
+(def- xa-air-opt-verify-hmod-opts-pgo (sb hmod no-inline-p pgo)
+  (let ((hor (if sb (xa-air-ok hmod) (xa-air-opt-h-mod-opts-pgo hmod no-inline-p pgo))))
     (if (xa-air-err-p hor)
       (error (cdr hor))
       (let* ((hmod1 (cdr hor)) (vr1 (xa-air-verify-mod hmod1)))
@@ -2170,6 +2187,10 @@
                   (error (cdr lor))
                   (let* ((lmod (cdr lor)) (vr2 (xa-air-verify-mod lmod)))
                     (if (null (car vr2)) (error (xa-air-drv-join-errs (nth 1 vr2) "")) lmod)))))))))))
+
+;; Optimize, verify AIR-H, lower H-to-L, optimize AIR-L, and verify AIR-L (stock `pgo = nil`).
+(def- xa-air-opt-verify-hmod-opts (sb hmod no-inline-p)
+  (xa-air-opt-verify-hmod-opts-pgo sb hmod no-inline-p nil))
 
 ;; Optimize, lower, and verify an AIR-H module with inlining enabled.
 (def xa-air-opt-verify-hmod (sb hmod) (xa-air-opt-verify-hmod-opts sb hmod nil))
@@ -2330,15 +2351,17 @@
         (if (null (car vr)) (error (xa-air-drv-join-errs (nth 1 vr) "")) (xa-air-print-mod hmod))))))
 
 ;; Compile forms through AIR-H, H-to-L lowering, optimization, and verification, printing textual AIR-L (`--emit-air-l`).
-(def xa-emit-air-l-text (forms caps-str shk o2) (!jit !io !try)
-  (let* ((cmod (xa-air-prep-cmod-opts forms caps-str shk nil t o2 nil nil t))
+(def xa-emit-air-l-text (forms caps-str shk o2) (!jit !io !fs !try)
+  (let* ((pgo (xa-cli-pgo-load-checked (eq o2 t) (eq o2 t) 'no-verify))
+         (cmod (xa-air-prep-cmod-opts-pgo forms caps-str shk nil t o2 nil nil t pgo))
+         (pgo1 (xa-cmod-pgo cmod))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil))))
     (if (xa-air-err-p lr)
       (error (cdr lr))
-      (->> (xa-air-hmod-apply-no-shake (if (xa-air-cwclo-cmod-ok-p cmod) (xa-air-cwclo-mod (cdr lr)) (cdr lr)) cmod)
-        (xa-air-opt-verify-hmod (xa-cmod-sandbox-p cmod))
-        xa-air-print-mod))))
+      (let* ((h0 (xa-air-hmod-apply-no-shake (if (xa-air-cwclo-cmod-ok-p cmod) (xa-air-cwclo-mod (cdr lr)) (cdr lr)) cmod))
+             (lmod (xa-air-opt-verify-hmod-opts-pgo (xa-cmod-sandbox-p cmod) h0 nil pgo1)))
+        (xa-air-print-mod (if (xa-pgo-replay-p pgo1) (xa-pgo-order-lmod-pin lmod pgo1 top-fn) lmod))))))
 
 ;; Walk newly prepended cmod .data entries (from cur down to stop-tail) and extract each emitted `xjtbl_*`
 ;; jump table as `(jtbl-lbl slot0 slot1 ...)` preserving every slot in `.data` emission order (including duplicates)
@@ -2533,29 +2556,34 @@
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR for optional target triple `tgt-str` and Apple
 ;; `minos-str`, serializing `(xa-air-a64-mir-dump-v2 <mode> <air-h> <air-l> <mir-fns> [(a64-target <triple> <minos>)])`.
-(def- xa-dump-air-a64-mir-sexp-core-tgt (forms o2 tgt-str minos-str) (!jit !io !try)
+(def- xa-dump-air-a64-mir-sexp-core-tgt (forms o2 tgt-str minos-str) (!jit !io !fs !try)
   (let* ((has-tgt (and (stringp tgt-str) (fx> (len tgt-str) 0)))
          (td (if has-tgt (xa-tgt-lookup tgt-str) nil))
          (_chk (if (and has-tgt (or (null td) (not (xa-tgt-a64-p td))))
                  (error (cat "Unknown AArch64 dump target: " tgt-str)) t))
          (mstr (if (and (stringp minos-str) (fx> (len minos-str) 0)) minos-str nil))
-         (cmod0 (if has-tgt
-                  (let ((mt-opts (xa-mt-opts-mk-cli td t nil "" mstr nil (xa-be-a64-cli-lse-p))))
-                    (xa-xao-cmod-fp-contract
-                      (xa-air-prep-cmod-core-otel forms "all" 'keep-mod nil t o2 nil nil t
-                        (xa-air-cli-tc-mode) nil nil mt-opts (xa-cli-otel-p))))
-                  (xa-air-prep-cmod-opts forms "all" 'keep-mod nil t o2 nil nil t)))
+         (pgo0 (xa-cli-pgo-load-checked (eq o2 t) (eq o2 t) 'no-verify))
+         (cmod0a (if has-tgt
+                   (let ((mt-opts (xa-mt-opts-mk-cli td t nil "" mstr nil (xa-be-a64-cli-lse-p))))
+                     (xa-xao-cmod-fp-contract
+                       (xa-air-prep-cmod-core-otel forms "all" 'keep-mod nil t o2 nil nil t
+                         (xa-air-cli-tc-mode) nil nil mt-opts (xa-cli-otel-p))))
+                   (xa-air-prep-cmod-opts-pgo forms "all" 'keep-mod nil t o2 nil nil t pgo0)))
+         (cmod0 (if (and has-tgt (xa-pgo-active-p pgo0))
+                  (xa-cmod-set-pgo cmod0a (xa-pgo-with-funs pgo0 (xa-cmod-xcmfuns cmod0a)))
+                  cmod0a))
+         (pgo (xa-cmod-pgo cmod0))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
          (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
          (mod-data (xa-air-mod-data hmod))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (lmod (xa-air-opt-compile-hmod nil hmod))
-         (lfuncs (xa-air-mod-funcs lmod))
+         (lmod (xa-air-opt-compile-hmod-cw-pgo nil hmod nil nil pgo))
+         (lfuncs (xa-pgo-order-air-fns-pin (xa-air-mod-funcs lmod) pgo nil top-fn))
          (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0s))
+         (cmod0b (xa-pgo-cmod-with-noguard (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0s) lfuncs))
          (sv-m (xa-be-a64-compute-sv-lbls lfuncs fn-lbl-map))
          (sh (xa-air-print-mod hmod))
          (er (xa-dump-air-a64-fns-ev-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
@@ -2579,19 +2607,19 @@
     (let ((_a (append-file out-path (car chunks)))) (xa-dump-air-a64-append out-path (cdr chunks)))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
-(def xa-dump-air-a64-mir-to (forms out-path) (!fs-rw !jit !io !try)
+(def xa-dump-air-a64-mir-to (forms out-path) (!fs !jit !io !try)
   (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms nil "" "")))
 
 ;; Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
-(def xa-dump-air-a64-mir-o2-to (forms out-path) (!fs-rw !jit !io !try)
+(def xa-dump-air-a64-mir-o2-to (forms out-path) (!fs !jit !io !try)
   (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms t "" "")))
 
 ;; Dump target- and minos-bound `-O1` AArch64 MIR S-expressions to `out-path` (`--target` / `--minos` in `alien-ir-verify`).
-(def xa-dump-air-a64-mir-tgt-to (forms out-path tgt-str minos-str) (!fs-rw !jit !io !try)
+(def xa-dump-air-a64-mir-tgt-to (forms out-path tgt-str minos-str) (!fs !jit !io !try)
   (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms nil tgt-str minos-str)))
 
 ;; Dump target- and minos-bound `-O2` AArch64 MIR S-expressions to `out-path` (`--target` / `--minos` in `alien-ir-verify`).
-(def xa-dump-air-a64-mir-o2-tgt-to (forms out-path tgt-str minos-str) (!fs-rw !jit !io !try)
+(def xa-dump-air-a64-mir-o2-tgt-to (forms out-path tgt-str minos-str) (!fs !jit !io !try)
   (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms t tgt-str minos-str)))
 
 ;; Build a direct `(name -> (name nil arity))` label map for a Typed Alien-S routine list.
@@ -2605,7 +2633,8 @@
 
 ;; Expand, lower, optimize, AIR-verify (Layer-0 privileged leaves), and dump a Typed Alien-S module's AArch64 MIR.
 (def xa-dump-air-a64-s-mir-to (s-forms out-path) (!fs-rw !jit !io !try)
-  (let* ((routines (xa-air-rt-s-expand-mod s-forms))
+  (progn (xa-cli-pgo-reject-if-present)
+    (let* ((routines (xa-air-rt-s-expand-mod s-forms))
          (m0 (xa-air-rt-lower-mod "alien_s_a64" routines "aarch64"))
          (opt (xa-air-opt-l-mod m0))
          (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
@@ -2616,7 +2645,7 @@
          (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil)))
          (src (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) smir ")\n"))
          (_ (write-file out-path src)))
-    "OK"))
+    "OK")))
 
 ;;; ============================================================================
 ;;; Wave 13 scaffolding selftest (`--call xa-w13-scaffold-selftest`, run by tests/compiler/w13_x64_edge_table_test.aln)

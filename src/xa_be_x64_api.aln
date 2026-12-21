@@ -1368,15 +1368,18 @@
                        (cdr (xa-be-x64-fn-has-jtbl-or-fp-p blks 0 (xa-air-v-nblks blks) nil nil))
                        (not (fx= (fxand fscan-fl 4) 0))))
          (jbl-res (if has-sw
-                    (xa-be-x64-alloc-jtbl-blk-lbls air-l-fn emit-ord bmap bjoin-m
+                    (xa-be-x64-alloc-jtbl-blk-lbls air-l-fn (xa-pgo-x64-ord emit-ord) bmap bjoin-m
                       (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m nil nil nil td)
                       cmod1)
                     (cons nil cmod1)))
          (jtbl-blk-m (car jbl-res))
          (cmod2 (cdr jbl-res))
          (fast-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-ra-p)))))
-         (layout0 (if fast-p (cons emit-ord nil) (xa-air-opt-loop-layout emit-ord blks bmap nil nil)))
-         (layout (if (and (not fast-p) (xa-air-opt-loop-enabled-p air-l-fn))
+         (pgo-lo-p (and (pairp emit-ord) (eq (car emit-ord) 'pgo-lo)))
+         (layout0 (cond (pgo-lo-p (cdr emit-ord))
+                        (fast-p (cons emit-ord nil))
+                        (t (xa-air-opt-loop-layout emit-ord blks bmap nil nil))))
+         (layout (if (and (not fast-p) (not pgo-lo-p) (xa-air-opt-loop-enabled-p air-l-fn))
                    (cons (xa-be-x64-sink-call-diamonds (car layout0) blks bmap (cdr layout0)) (cdr layout0))
                    layout0))
          (has-lh (if (null fscan-fl) t (not (fx= (fxand fscan-fl 512) 0))))

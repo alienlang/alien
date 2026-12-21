@@ -1250,6 +1250,7 @@
     (print "  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
     (print "  --profile                 Compile instrumented ELF64 and pass --profile on run")
     (print "  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
+    (xac-print-help-pgo)
     (print "  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
     (print "  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)")
     (print "  --max-steps <N>           Sandbox step limit (default: 1000000)")
@@ -1970,6 +1971,7 @@
       (equal a "--minos") (equal a "--sdk-version") (equal a "--link-lib") (equal a "--link-dir")
       (equal a "--debug-prefix-map") (equal a "--quoted-def") (equal a "--source")
       (equal a "--gc-size") (equal a "--gc-max-heap")
+      (equal a "--pgo-profile") (equal a "--pgo-emit-marks") (equal a "--pgo-anchor")
       (equal a "--lean-out") (equal a "--out") (equal a "--render-out") (equal a "--render")))
 
 ;; Parse all CLI argv tokens into a HAMT options map, rejecting unknown flags and post-'--' args.
@@ -2056,8 +2058,11 @@
            (cons t opts)
            (cons nil (cat "arguments after -- are not supported (they would be silently ignored): " (car rest) " (use --args for function arguments)"))))
         (t
-         (let ((onr (xac-on-try-parse-flag a rest opts)))
-           (if (not (null onr)) (cdr onr) (cons nil (cat "unknown argument: " a)))))))))
+         (let ((pr (xac-pgo-try-parse-flag a rest opts)))
+           (if (not (null pr))
+             (cdr pr)
+             (let ((onr (xac-on-try-parse-flag a rest opts)))
+               (if (not (null onr)) (cdr onr) (cons nil (cat "unknown argument: " a)))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Run-Flags Builder

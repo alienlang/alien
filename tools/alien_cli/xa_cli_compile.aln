@@ -62,7 +62,7 @@
 (def xac-emit-build-ok ((opts xac-Opts) (bin-path str) (backend str) (err str) (t0 i64)) (!io !fs !try)
   (xac-emit-build-ok-sized opts bin-path backend err t0 -1))
 
-;; Build next to the destination so publication is a same-filesystem rename.
+;; Build next to the destination so publication is a same-filesystem rename; normalize mode 0700 under restrictive umasks.
 (def xac-build-staging-dir ((destination any)) -> (xac-Result str) (!fs-ro !exec !try)
   (if (null destination)
     (xac-mktemp-dir "xa_cli_bin")
@@ -70,8 +70,26 @@
            (ex (sys-exec (list "mktemp" "-d" "--" template) ""))
            (out (cadr ex)))
       (if (and (fx= (car ex) 0) (fx> (len out) 1))
-        (cons t (sub out 0 (fx- (len out) 1)))
+        (let* ((d (sub out 0 (fx- (len out) 1))) (st (xac-try-lstat d)))
+          (cond
+            ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 16384)))
+             (progn (xac-rm-temp-dir d) (cons nil "failed to verify private staging directory")))
+            ((fx= (fxand (nth 2 st) 4095) 448) (cons t d))
+            (t (let* ((c0 (sys-exec (list "chmod" "--" "00700" d) ""))
+                      (c1 (if (fx= (nth 0 c0) 0) c0 (sys-exec (list "chmod" "--" "0700" d) "")))
+                      (st1 (xac-try-lstat d)))
+                 (if (and (fx= (nth 0 c1) 0) (not (null st1))
+                          (fx= (fxand (nth 2 st1) 61440) 16384) (fx= (fxand (nth 2 st1) 4095) 448))
+                   (cons t d)
+                   (progn (xac-rm-temp-dir d) (cons nil "failed to normalize private staging directory mode 0700")))))))
         (cons nil "failed to create private staging directory next to output")))))
+
+;; Pre-staging mixed-version probe: fail closed if resolved compiler does not support ALNPGO1 (`xa-pgo-cli-probe`).
+(def xac-probe-pgo-compiler ((compiler str)) -> any (!exec !try)
+  (let ((ex (sys-exec (list compiler "--call" "xa-pgo-cli-probe" "--raw") "")))
+    (if (and (fx= (nth 0 ex) 0) (equal (xac-trim (nth 1 ex)) "alnpgo1"))
+      nil
+      (cat "resolved compiler does not support --pgo-profile (ALNPGO1 probe failed): " compiler))))
 
 ;; Atomically rename a staged binary into the requested --bin destination and emit build success output with known byte size.
 (def- xac-finish-build-sized ((opts xac-Opts) (staged str) (backend str) (err str) (t0 i64) (emit-ok bool) (known-sz i64)) -> i64 (!io !fs !try)
@@ -919,54 +937,46 @@
            (on-f (append (if (stringp on-raw) (list "--opt-notes-raw" on-raw) nil)
                          (append (if (stringp on-orig) (list "--opt-notes-origins" on-orig) nil)
                                  (if (stringp on-dbg) (list "--opt-notes-debug-map" on-dbg) nil))))
+           (pgo-p (get opts "pgo-profile"))
+           (pgo-f (if (null pgo-p) nil (list (cat "--pgo-profile=" pgo-p))))
            (extra (append (if verify-ir (list "--verify-ir") nil)
                           (append (if (stringp tv-dir) (list "--verify-ir-tv-dir" tv-dir) nil)
                                   (append (if lse-f (list lse-f) nil)
                                           (append (if dp-f (list dp-f) nil)
                                                   (append (if (null fpc) nil (list (cat "--fp-contract=" fpc)))
-                                                          (append otel-f (append acr-noshk-f on-f))))))))
+                                                          (append otel-f (append acr-noshk-f (append on-f pgo-f)))))))))
            (tail (if extra (append tail1 (cons "--" extra)) tail1))
+           (epair (cond
+                    ((and (get opts "acr") (null (get opts "acr-fastpath")))
+                     (let* ((coop (get opts "acr-coop")) (o2 (get opts "o2"))
+                            (base (cond ((and is-a64 coop) "xa-acr-compile-a64-elf-coop-packed")
+                                        ((and is-a64 o2) "xa-acr-compile-a64-elf-o2-packed")
+                                        (is-a64 "xa-acr-compile-a64-elf-packed")
+                                        (coop "xa-acr-compile-elf-coop-packed")
+                                        (o2 "xa-acr-compile-elf-o2-packed")
+                                        (t "xa-acr-compile-elf-packed")))
+                            (entry (if (get opts "acr-rt-qos") (xac-acr-rt-qos-entry base) base)))
+                       (if (xac-acr-opts-entry-p opts)
+                         (cons (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts") (xac-acr-opts-args opts))
+                         (cons entry nil))))
+                    (verify-ir (cons "xa-compile-air-elf-verified" (xac-air-verified-args opts is-a64)))
+                    ((get opts "debug-spec")
+                     (cons (if is-a64 "xa-compile-air-a64-elf-dbg" "xa-compile-air-m4b-elf-dbg")
+                           (xac-air-dbg-args opts (get opts "debug-spec"))))
+                    (use-full
+                     (cons (if is-a64 "xa-compile-air-a64-to-elf-full-prof" "xa-compile-air-m4b-elf-full-prof")
+                           (xac-air-full-prof-args opts)))
+                    ((get opts "o0") (cons (if is-a64 "xa-compile-air-a64-to-elf-o0" "xa-compile-air-m4b-elf-o0") nil))
+                    ((get opts "o2") (cons (if is-a64 "xa-compile-air-a64-to-elf-o2" "xa-compile-air-m4b-elf-o2") nil))
+                    (t (cons (if is-a64 "xa-compile-air-a64-to-elf-packed" "xa-compile-air-m4b-elf-packed") nil))))
+           (ename (car epair)) (eargs (cdr epair))
            (cmd (cond
-                  ((and (get opts "acr") (null (get opts "acr-fastpath")))
-                   (let* ((coop (get opts "acr-coop"))
-                          (o2 (get opts "o2"))
-                          (base (cond
-                                   ((and is-a64 coop) "xa-acr-compile-a64-elf-coop-packed")
-                                   ((and is-a64 o2) "xa-acr-compile-a64-elf-o2-packed")
-                                   (is-a64 "xa-acr-compile-a64-elf-packed")
-                                   (coop "xa-acr-compile-elf-coop-packed")
-                                   (o2 "xa-acr-compile-elf-o2-packed")
-                                   (t "xa-acr-compile-elf-packed")))
-                          (entry (if (get opts "acr-rt-qos") (xac-acr-rt-qos-entry base) base)))
-                     (if (xac-acr-opts-entry-p opts)
-                       (append (list compiler "--call" (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
-                               in-flags (list "--args" (xac-acr-opts-args opts)) tail)
-                       (append (list compiler "--call" entry) in-flags tail))))
-                  (verify-ir
-                   (append (list compiler "--call" "xa-compile-air-elf-verified") in-flags
-                           (list "--args" (xac-air-verified-args opts is-a64)) tail))
-                  ((get opts "debug-spec")
-                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-elf-dbg" "xa-compile-air-m4b-elf-dbg"))
-                           in-flags
-                           (list "--args" (xac-air-dbg-args opts (get opts "debug-spec")))
-                           tail))
-                  (use-full
-                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-full-prof" "xa-compile-air-m4b-elf-full-prof"))
-                           in-flags
-                           (list "--args" (xac-air-full-prof-args opts))
-                           tail))
-                  ((get opts "o0")
-                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-o0" "xa-compile-air-m4b-elf-o0"))
-                           in-flags
-                           tail))
-                  ((get opts "o2")
-                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-o2" "xa-compile-air-m4b-elf-o2"))
-                           in-flags
-                           tail))
-                  (t
-                   (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-to-elf-packed" "xa-compile-air-m4b-elf-packed"))
-                           in-flags
-                           tail)))))
+                  ((not (null pgo-p))
+                   (append (list compiler "--call" "xa-pgo-compile-elf-dispatch") in-flags
+                           (list "--args" (cat "(" (xac-lisp-str ename) " " (if (null eargs) "nil" eargs) ")")) tail))
+                  ((not (null eargs))
+                   (append (list compiler "--call" ename) in-flags (list "--args" eargs) tail))
+                  (t (append (list compiler "--call" ename) in-flags tail)))))
       (sys-exec cmd ""))))
 
 ;; Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
@@ -1289,6 +1299,7 @@
        (null (get opts "opt-size"))
        (not (equal (get opts "fp-contract") "fast"))
        (null (get opts "otel"))
+       (null (get opts "pgo-profile"))
        (null (get opts "profile"))
        (null (get opts "debug-info"))
        (not (xac-on-active-p opts))))
@@ -1467,7 +1478,9 @@
 
 ;; Build the stock-runtime compiler argv for --out-obj compilation.
 (def xac-stock-obj-compile-argv ((opts xac-Opts) (compiler str) (obj-path str)) -> xac-StrList
-  (let* ((r0 (reverse (list compiler "--call" "xa-compile-air-obj-cli" "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
+  (let* ((pgo-p (get opts "pgo-profile"))
+         (entry (if (null pgo-p) "xa-compile-air-obj-cli" "xa-pgo-compile-obj-cli"))
+         (r0 (reverse (list compiler "--call" entry "--" "--target" (xac-target-name opts) "--out-obj" obj-path)))
          (r1 (xac-push-opt-flag r0 "--lib" (xac-effective-lib-p opts)))
          (r1s (xac-push-opt-flag r1 "--lib-shared-rt" (get opts "lib-shared-rt")))
          (r1g (xac-push-opt-flag r1s "--function-sections" (get opts "function-sections")))
@@ -1508,8 +1521,9 @@
          (fpc (get opts "fp-contract"))
          (r10b0 (if (null fpc) r10a (cons (cat "--fp-contract=" fpc) r10a)))
          (r10b (if (get opts "otel") (cons "--otel" r10b0) r10b0))
+         (r10p (if (null pgo-p) r10b (cons (cat "--pgo-profile=" pgo-p) r10b)))
          (man (get opts "manifest"))
-         (r10c (xac-push-opt-kv (xac-push-opt-kv r10b "--mod-cache" (get opts "_mc-dir"))
+         (r10c (xac-push-opt-kv (xac-push-opt-kv r10p "--mod-cache" (get opts "_mc-dir"))
                  "--mod-cache-comp-fp" (get opts "_mc-comp-fp")))
          (r11 (if (not (null man))
                 (xac-push-opt-kv r10c "--aln-manifest" man)
@@ -1980,74 +1994,118 @@
      (let ((dr (xac-build-staging-dir destination)))
        (if (car dr) (cons t (vec (cdr dr) nil)) dr)))))
 
-;; Stage and execute the selected build (freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
+;; Sole atomic publisher for `--pgo-emit-marks`: always uses mode-0700 `xac-build-staging-dir` + checked mode-0600 rename.
+(def- xac-do-pgo-emit-marks-with ((opts xac-Opts) (compiler str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((out-p (get opts "pgo-emit-marks"))
+         (anchor (get opts "pgo-anchor"))
+         (work-p (get opts "file"))
+         (prof-p (get opts "pgo-profile"))
+         (perr (if (equal (get opts "_pgo-probe-ok") compiler) nil (xac-probe-pgo-compiler compiler))))
+    (if (not (null perr))
+      (xac-err-opts opts "pgo-emit-marks" perr 1 t0)
+      (xac-let-ok-with (e (xac-err-opts opts "pgo-emit-marks" e 1 t0))
+        ((tmp-dir (xac-build-staging-dir out-p)))
+        (let* ((staged (xac-path-join tmp-dir "out.alnpgo"))
+               (cmd0 (list compiler "--call" "xa-pgo-emit-marks-cli" "--"
+                           "--file" work-p "--pgo-anchor" anchor "--out" staged))
+               (cmd (if (null prof-p) cmd0 (append cmd0 (list (cat "--pgo-profile=" prof-p)))))
+               (ex (sys-exec cmd "")) (rc (nth 0 ex)) (out (nth 1 ex)) (err (nth 2 ex))
+               (st (if (fx= rc 0) (xac-try-lstat staged) nil))
+               (ok-st (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (fx= (fxand (nth 2 st) 511) 384)))
+               (fin-rc
+                 (cond
+                   ((not (fx= rc 0))
+                    (if (get opts "json")
+                      (xac-emit-json-err "pgo-emit-marks" (xac-pick-err-msg out err "pgo-emit-marks failed") (xac-norm-rc rc) t0)
+                      (progn (xac-forward-io out err) (xac-norm-rc rc))))
+                   ((not ok-st)
+                    (xac-err-opts opts "pgo-emit-marks" "staged marks output failed regular mode 0600 check" 1 t0))
+                   ((not (sys-rename staged out-p))
+                    (xac-err-opts opts "pgo-emit-marks" (cat "could not publish marks output: " out-p) 1 t0))
+                   (t (progn (if (null (get opts "json")) (xac-write-stderr err) nil)
+                             (if (get opts "json")
+                               (print (cat "{\"ok\":true,\"stage\":\"pgo-emit-marks\",\"out\":" (xac-json-str out-p)
+                                           ",\"ms\":" (xac-format-ms (- (sys-time-ns) t0)) "}"))
+                               nil)
+                             0)))))
+          (xac-rm-temp-dir tmp-dir)
+          fin-rc)))))
+
+;; Stage and execute the selected build (pgo-emit-marks, freestanding, object/link, ACR, XAO, AArch64, fast daemon, or cold x86-64) and optionally run it.
 (def xac-do-compile-with ((opts0 xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((opts (put opts0 "_self-dir" self-dir)))
-  (cond
-    ((xac-alien-s-compile-p opts)
-     (xac-dispatch-freestanding opts self-dir t0))
-    ((xac-obj-mode-p opts)
-     (xac-do-compile-obj opts compiler t0))
-    (t
-     (let* ((destination (get opts "bin"))
-           ;; An explicit XAO destination is published by the linker, including
-           ;; its support for creating a missing destination parent.
-           (xao-destination (and (get opts "xao-cache") destination)))
-      (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-        ((stage (xac-alloc-build-stage opts destination xao-destination)))
-        (let* ((tmp-dir (at stage 0))
-               (staged-file (at stage 1))
-               (staged (or xao-destination staged-file (xac-path-join tmp-dir "out_bin")))
-               ;; A timed-out daemon can still finish writing to its private path
-               ;; while the cold compiler writes to out_bin.
-               (fast-staged (if tmp-dir (xac-path-join tmp-dir "out_fast") nil))
-               (will-run (or (not (null (get opts "run")))
-                             (and (get opts "acr") (null destination))))
-               (emit-ok (cond
-                          ((get opts "check-only") nil)
-                          ((get opts "json") (not will-run))
-                          ((and (get opts "acr") (null destination)) nil)
-                          (t t)))
-               (res (cond
-                      ((get opts "xao-cache")
-                       (cons (xac-build-xao opts compiler self-dir staged t0 emit-ok) "xao"))
-                      ((and (get opts "acr") (null (get opts "acr-fastpath")))
-                       (let ((bname (if (xac-a64-target-p opts) "acr-a64" "acr")))
-                         (cons (xac-build-elf-as opts compiler staged bname t0 emit-ok) bname)))
-                      ((xac-a64-target-p opts)
-                       (cons (xac-build-elf-as opts compiler staged "aarch64" t0 emit-ok) "aarch64"))
-                      ((and (xac-fast-eligible-p opts)
-                            (xac-try-build-fast opts compiler fast-staged))
-                       (cons (xac-finish-build opts fast-staged "daemon" "" t0 emit-ok) "daemon"))
-                      (t
-                       (cons (xac-build-elf opts compiler staged t0 emit-ok) "x86-64"))))
-               (brc (car res))
-               (used-backend (cdr res)))
-          (if (fx= brc -2)
-            (let* ((xfiles (get opts "xao-files"))
-                   (multi-x (and (pairp xfiles) (pairp (cdr xfiles))))
-                   (fb-file (if (and (pairp xfiles) (not multi-x)) (car xfiles) (get opts "file")))
-                   (fb-opts (put (del (del (del (del opts "xao-cache") "auto-xao") "xao-files") "xao-nan-fallback")
-                              "file" fb-file)))
-              (cond
-                ((not (null tmp-dir)) (xac-rm-temp-dir tmp-dir))
-                ((not (null staged-file))
-                 (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
-                (t nil))
-              (if multi-x
-                (xac-do-compile-file fb-opts fb-file compiler self-dir t0)
-                (xac-do-compile-with fb-opts compiler self-dir t0)))
-            (let* ((run-path (or destination (if (equal used-backend "daemon") fast-staged staged)))
-                   (rc (if (fx= brc 0)
-                         (xac-run-built opts run-path (null destination) used-backend t0)
-                         brc)))
-              (cond
-                ((not (null tmp-dir)) (xac-rm-temp-dir tmp-dir))
-                ((and (not (null staged-file)) (not (fx= brc 0)))
-                 (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
-                (t nil))
-              (if (and (fx= rc 0) (get opts "check-only") (not (and (get opts "json") (xac-on-active-p opts))))
-                (xac-emit-check-ok opts t0) rc))))))))))
+    (if (not (null (get opts "pgo-emit-marks")))
+      (xac-do-pgo-emit-marks-with opts compiler t0)
+      (let ((perr (if (or (null (get opts "pgo-profile")) (equal (get opts "_pgo-probe-ok") compiler))
+                    nil
+                    (xac-probe-pgo-compiler compiler))))
+        (cond
+          ((not (null perr))
+           (xac-err-opts opts "compile" perr 1 t0))
+          ((xac-alien-s-compile-p opts)
+           (xac-dispatch-freestanding opts self-dir t0))
+          ((xac-obj-mode-p opts)
+           (xac-do-compile-obj opts compiler t0))
+          (t
+           (let* ((destination (get opts "bin"))
+                 ;; An explicit XAO destination is published by the linker, including
+                 ;; its support for creating a missing destination parent.
+                 (xao-destination (and (get opts "xao-cache") destination)))
+            (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+              ((stage (xac-alloc-build-stage opts destination xao-destination)))
+              (let* ((tmp-dir (at stage 0))
+                     (staged-file (at stage 1))
+                     (staged (or xao-destination staged-file (xac-path-join tmp-dir "out_bin")))
+                     ;; A timed-out daemon can still finish writing to its private path
+                     ;; while the cold compiler writes to out_bin.
+                     (fast-staged (if tmp-dir (xac-path-join tmp-dir "out_fast") nil))
+                     (will-run (or (not (null (get opts "run")))
+                                   (and (get opts "acr") (null destination))))
+                     (emit-ok (cond
+                                ((get opts "check-only") nil)
+                                ((get opts "json") (not will-run))
+                                ((and (get opts "acr") (null destination)) nil)
+                                (t t)))
+                     (res (cond
+                            ((get opts "xao-cache")
+                             (cons (xac-build-xao opts compiler self-dir staged t0 emit-ok) "xao"))
+                            ((and (get opts "acr") (null (get opts "acr-fastpath")))
+                             (let ((bname (if (xac-a64-target-p opts) "acr-a64" "acr")))
+                               (cons (xac-build-elf-as opts compiler staged bname t0 emit-ok) bname)))
+                            ((xac-a64-target-p opts)
+                             (cons (xac-build-elf-as opts compiler staged "aarch64" t0 emit-ok) "aarch64"))
+                            ((and (xac-fast-eligible-p opts)
+                                  (xac-try-build-fast opts compiler fast-staged))
+                             (cons (xac-finish-build opts fast-staged "daemon" "" t0 emit-ok) "daemon"))
+                            (t
+                             (cons (xac-build-elf opts compiler staged t0 emit-ok) "x86-64"))))
+                     (brc (car res))
+                     (used-backend (cdr res)))
+                (if (fx= brc -2)
+                  (let* ((xfiles (get opts "xao-files"))
+                         (multi-x (and (pairp xfiles) (pairp (cdr xfiles))))
+                         (fb-file (if (and (pairp xfiles) (not multi-x)) (car xfiles) (get opts "file")))
+                         (fb-opts (put (del (del (del (del opts "xao-cache") "auto-xao") "xao-files") "xao-nan-fallback")
+                                    "file" fb-file)))
+                    (cond
+                      ((not (null tmp-dir)) (xac-rm-temp-dir tmp-dir))
+                      ((not (null staged-file))
+                       (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
+                      (t nil))
+                    (if multi-x
+                      (xac-do-compile-file fb-opts fb-file compiler self-dir t0)
+                      (xac-do-compile-with fb-opts compiler self-dir t0)))
+                  (let* ((run-path (or destination (if (equal used-backend "daemon") fast-staged staged)))
+                         (rc (if (fx= brc 0)
+                               (xac-run-built opts run-path (null destination) used-backend t0)
+                               brc)))
+                    (cond
+                      ((not (null tmp-dir)) (xac-rm-temp-dir tmp-dir))
+                      ((and (not (null staged-file)) (not (fx= brc 0)))
+                       (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
+                      (t nil))
+                    (if (and (fx= rc 0) (get opts "check-only") (not (and (get opts "json") (xac-on-active-p opts))))
+                      (xac-emit-check-ok opts t0) rc))))))))))))
 
 ;; Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
 (def- xac-emit-check-ok ((opts xac-Opts) (t0 i64)) -> i64 !io

@@ -389,6 +389,191 @@
          (bytes-u64 (+ base 246)) (bytes-u64 (+ base 208)) (bytes-u64 1)
          (zeros 24))))
 
+;; Synthetic 384-byte static ELF64 image at 0x400000 with one export and compact 16-byte BTBL2 records plus a
+;; name_vaddr==1 runtime barrier (no xclo_* closures needed for alpha or beta).
+(def- fake-elf-btbl2 () -> str
+  (let ((base 4194304))
+    (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros 9) (le16 2) (le16 62) (bytes-u32 1)
+         (bytes-u64 (+ base 128)) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0) (le16 64) (le16 56) (le16 1) (le16 0)
+         (le16 0) (le16 0)
+         (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 base) (bytes-u64 base) (bytes-u64 384) (bytes-u64 384)
+         (bytes-u64 4096)
+         (zeros 8) (zeros 64)
+         (bytes-u64 0) (bytes-u64 (+ base 176)) (zeros 32)
+         "alpha" (bytes-byte 0) "beta" (bytes-byte 0) "gamma" (bytes-byte 0) (zeros 7)
+         (bytes-u64 (+ base 251)) (bytes-u64 (+ base 192)) (bytes-u64 0)
+         (bytes-u64 0) (bytes-u64 1112817987) (bytes-u64 0)
+         (bytes-u64 (+ base 240)) (bytes-u64 (+ base 128))
+         (bytes-u64 (+ base 246)) (bytes-u64 (+ base 160))
+         (bytes-u64 1) (bytes-u64 (+ base 184))
+         (zeros 16) (zeros 8))))
+
+;; fake-elf-btbl2 with beta's BTBL2 name pointer moved to k appended 'A' bytes ending in NUL.
+(def- long-name-elf-btbl2 ((k i64)) -> str
+  (let* ((base 4194304)
+         (sz (+ 385 k))
+         (img (patch-u64 (patch-u64 (patch-u64 (fake-elf-btbl2) 96 sz) 104 sz) 328 (+ base 384))))
+    (cat img (string-join (rep "A" k nil) "") (bytes-byte 0))))
+
+;; Little-endian signed 32-bit encoding of v.
+(def- s32-le ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Synthetic 260-byte static ELF64 image with a 2nd PT_LOAD segment mapping seg1-sz bytes of "fn0\0" at file offset 256
+;; (seg1-sz=3 places the terminating NUL at unmapped file byte 259; seg1-sz=4 maps the NUL). btbl3-p selects BTBL3 vs BTBL2.
+(def- fake-elf-span ((btbl3-p bool) (seg1-sz i64)) -> str
+  (let* ((base 4194304)
+         (tbl (if btbl3-p
+                (cat (bytes-u64 0) (bytes-u64 1112817988) (bytes-u64 0)
+                     (s32-le 3880) (s32-le -44) (zeros 8) (zeros 24))
+                (cat (bytes-u64 0) (bytes-u64 1112817987) (bytes-u64 0)
+                     (bytes-u64 (+ base 4096)) (bytes-u64 (+ base 176)) (zeros 16) (zeros 8)))))
+    (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros 9) (le16 2) (le16 62) (bytes-u32 1)
+         (bytes-u64 (+ base 176)) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0) (le16 64) (le16 56) (le16 2) (le16 0)
+         (le16 0) (le16 0)
+         (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 base) (bytes-u64 base) (bytes-u64 256) (bytes-u64 256)
+         (bytes-u64 4096)
+         (bytes-u32 1) (bytes-u32 4) (bytes-u64 256) (bytes-u64 (+ base 4096)) (bytes-u64 (+ base 4096))
+         (bytes-u64 seg1-sz) (bytes-u64 seg1-sz) (bytes-u64 4096)
+         (zeros 16) tbl "fn0" (bytes-byte 0))))
+
+;; Synthetic 384-byte static ELF64 image at 0x400000 with one export and compact 8-byte BTBL3 self-rel32 records plus
+;; a no==1 runtime barrier.
+(def- fake-elf-btbl3 () -> str
+  (let ((base 4194304))
+    (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (zeros 9) (le16 2) (le16 62) (bytes-u32 1)
+         (bytes-u64 (+ base 128)) (bytes-u64 64) (bytes-u64 0) (bytes-u32 0) (le16 64) (le16 56) (le16 1) (le16 0)
+         (le16 0) (le16 0)
+         (bytes-u32 1) (bytes-u32 5) (bytes-u64 0) (bytes-u64 base) (bytes-u64 base) (bytes-u64 384) (bytes-u64 384)
+         (bytes-u64 4096)
+         (zeros 8) (zeros 64)
+         (bytes-u64 0) (bytes-u64 (+ base 176)) (zeros 32)
+         "alpha" (bytes-byte 0) "beta" (bytes-byte 0) "gamma" (bytes-byte 0) (zeros 7)
+         (bytes-u64 (+ base 251)) (bytes-u64 (+ base 192)) (bytes-u64 0)
+         (bytes-u64 0) (bytes-u64 1112817988) (bytes-u64 0)
+         (s32-le -72) (s32-le -188)
+         (s32-le -74) (s32-le -164)
+         (s32-le 1) (s32-le -148)
+         (zeros 8) (zeros 40))))
+
+;; BTBL3 symbolizer on the synthetic 8-byte self-rel32 image, barrier handling, strict rejection, and mapped-span NUL checks.
+(def- test-elf-btbl3 ((fails (list str))) -> (list str)
+  (let* ((img (fake-elf-btbl3))
+         (tab (match (prof/elf-symtab img) ((r/Ok v) v) ((r/Err _e) (vec))))
+         (perf (cat "p 1 1.0: 1 cpu-clock:\n\t400082 [unknown] (/x/b3)\n\t4000aa [unknown] (/x/b3)\n"
+                    "\t4000b2 [unknown] (/x/b3)\n\t4000ba [unknown] (/x/b3)\n\t400010 [unknown] (/x/b3)\n"))
+         (p (okp (prof/parse-format "perf" perf (prof/make-symtab "/x/b3" tab))))
+         (bad-fp (patch-u32 img 316 9999))
+         (bad-nv-unmap (patch-u32 img 312 9999))
+         (bad-nv-empty (patch-u32 img 312 -67))
+         (bad-nv-two (patch-u32 img 328 2))
+         (trunc-part (patch-u64 (patch-u64 (sub img 0 324) 96 324) 104 324))
+         (trunc-noterm (patch-u64 (patch-u64 (sub img 0 336) 96 336) 104 336))
+         (bad-zterm (patch-u32 img 320 0))
+         (span-bad (fake-elf-span t 3))
+         (span-ok (fake-elf-span t 4)))
+    (->> fails
+      (check "btbl3-size" (fx= (len img) 384))
+      (check "btbl3-symtab"
+        (equal tab (vec (cons 4194432 "alpha") (cons 4194464 "beta") (cons 4194480 "gamma")
+                        (cons 4194488 "") (cons 4194688 ""))))
+      (check "btbl3-strict-valid-barrier1"
+        (match (prof/elf-symtab-strict img) ((r/Ok v) (equal v tab)) ((r/Err _e) nil)))
+      (check "btbl3-strict-bad-fp-err"
+        (match (prof/elf-symtab-strict bad-fp)
+          ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL3 function pointer"))))
+      (check "btbl3-strict-bad-nv-err"
+        (and (match (prof/elf-symtab-strict bad-nv-unmap)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL3 name pointer")))
+             (match (prof/elf-symtab-strict bad-nv-empty)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL3 name pointer")))
+             (match (prof/elf-symtab-strict bad-nv-two)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL3 name pointer")))
+             (match (prof/elf-symtab-strict span-bad)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL3 name pointer")))))
+      (check "btbl3-strict-mapped-nul-ok"
+        (match (prof/elf-symtab-strict span-ok)
+          ((r/Ok v) (equal v (vec (cons 4194480 "fn0") (cons 4194560 "")))) ((r/Err _e) nil)))
+      (check "btbl3-permissive-unmapped-nul-empty" (equal (sym-name-at span-bad 4194480) ""))
+      (check "btbl3-strict-trunc-err"
+        (and (match (prof/elf-symtab-strict trunc-part)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL3")))
+             (match (prof/elf-symtab-strict trunc-noterm)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL3")))
+             (match (prof/elf-symtab-strict bad-zterm)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL3")))))
+      (check "btbl3-perf-names"
+        (and (fx= (prof/row-self (row-of p "alpha")) 1) (fx= (prof/row-total (row-of p "beta")) 1)
+             (fx= (prof/row-total (row-of p "gamma")) 1) (fx= (prof/row-total (row-of p "[alien-rt]")) 1)))
+      (check "btbl3-nonexec-fp-ignored"
+        (and (equal (sym-name-at bad-fp 4194432) "<none>") (equal (sym-name-at bad-fp 4194464) "beta")
+             (fx= (elf-count bad-fp) 4))))))
+
+;; BTBL2 symbolizer on the synthetic 16-byte image, barrier handling, perf naming, and crafted/truncated safety.
+(def- test-elf-btbl2 ((fails (list str))) -> (list str)
+  (let* ((img (fake-elf-btbl2))
+         (base 4194304)
+         (tab (match (prof/elf-symtab img) ((r/Ok v) v) ((r/Err _e) (vec))))
+         (perf (cat "p 1 1.0: 1 cpu-clock:\n\t400082 [unknown] (/x/b2)\n\t4000aa [unknown] (/x/b2)\n"
+                    "\t4000b2 [unknown] (/x/b2)\n\t4000ba [unknown] (/x/b2)\n\t400010 [unknown] (/x/b2)\n"))
+         (p (okp (prof/parse-format "perf" perf (prof/make-symtab "/x/b2" tab))))
+         (bad-fp (patch-u64 img 320 (+ base 9999)))
+         (bad-nv-unmap (patch-u64 img 312 (+ base 9999)))
+         (bad-nv-empty (patch-u64 img 312 (+ base 245)))
+         (bad-nv-two (patch-u64 img 344 2))
+         (trunc-part (patch-u64 (patch-u64 (sub img 0 336) 96 336) 104 336))
+         (trunc-noterm (patch-u64 (patch-u64 (sub img 0 328) 96 328) 104 328))
+         (bad-zterm (patch-u64 img 328 0)))
+    (->> fails
+      (check "btbl2-size" (fx= (len img) 384))
+      (check "btbl2-symtab"
+        (equal tab (vec (cons 4194432 "alpha") (cons 4194464 "beta") (cons 4194480 "gamma")
+                        (cons 4194488 "") (cons 4194688 ""))))
+      (check "btbl2-strict-valid-barrier1"
+        (match (prof/elf-symtab-strict img) ((r/Ok v) (equal v tab)) ((r/Err _e) nil)))
+      (check "btbl2-strict-bad-fp-err"
+        (match (prof/elf-symtab-strict bad-fp)
+          ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL2 function pointer"))))
+      (check "btbl2-strict-bad-nv-err"
+        (and (match (prof/elf-symtab-strict bad-nv-unmap)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL2 name pointer")))
+             (match (prof/elf-symtab-strict bad-nv-empty)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL2 name pointer")))
+             (match (prof/elf-symtab-strict bad-nv-two)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL2 name pointer")))
+             (match (prof/elf-symtab-strict (long-name-elf-btbl2 4097))
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL2 name pointer")))
+             (match (prof/elf-symtab-strict (fake-elf-span nil 3))
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "malformed BTBL2 name pointer")))))
+      (check "btbl2-strict-mapped-nul-ok"
+        (match (prof/elf-symtab-strict (fake-elf-span nil 4))
+          ((r/Ok v) (equal v (vec (cons 4194480 "fn0") (cons 4194560 "")))) ((r/Err _e) nil)))
+      (check "btbl2-permissive-unmapped-nul-empty" (equal (sym-name-at (fake-elf-span nil 3) 4194480) ""))
+      (check "btbl2-strict-trunc-err"
+        (and (match (prof/elf-symtab-strict trunc-part)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL2")))
+             (match (prof/elf-symtab-strict trunc-noterm)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL2")))
+             (match (prof/elf-symtab-strict bad-zterm)
+               ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL2")))))
+      (check "btbl2-perf-names"
+        (and (fx= (prof/row-self (row-of p "alpha")) 1) (fx= (prof/row-total (row-of p "beta")) 1)
+             (fx= (prof/row-total (row-of p "gamma")) 1) (fx= (prof/row-total (row-of p "[alien-rt]")) 1)))
+      (check "btbl2-nonexec-fp-ignored"
+        (and (equal (sym-name-at bad-fp 4194432) "<none>") (equal (sym-name-at bad-fp 4194464) "beta")
+             (fx= (elf-count bad-fp) 4)))
+      (check "btbl2-truncated-total" (and (elf-total (sub img 0 336)) (elf-total (sub img 0 318))))
+      (check "btbl2-truncated-partial-err"
+        (and (match (prof/elf-symtab trunc-part) ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL2")))
+             (match (prof/elf-symtab trunc-noterm) ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL2")))
+             (r/err-p (prof/elf-symtab (sub img 0 336)))))
+      (check "btbl2-malformed-zero-nv-err"
+        (match (prof/elf-symtab bad-zterm) ((r/Ok _v) nil) ((r/Err e) (contains-p e "truncated BTBL2"))))
+      (check "btbl2-name-limit"
+        (and (fx= (len (sym-name-at (long-name-elf-btbl2 4096) 4194464)) 4096)
+             (equal (sym-name-at (long-name-elf-btbl2 4097) 4194464) "")
+             (equal (sym-name-at (long-name-elf-btbl2 9000) 4194432) "alpha"))))))
+
 ;; BTBL symbolizer on the synthetic image, rejection of non-ELF input, and perf naming through it.
 (def- test-elf ((fails (list str))) -> (list str)
   (let* ((img (fake-elf))
@@ -407,6 +592,10 @@
 ;; img with the little-endian u64 at byte off replaced by v.
 (def- patch-u64 ((img str) (off i64) (v i64)) -> str
   (cat (sub img 0 off) (bytes-u64 v) (sub img (+ off 8) (len img))))
+
+;; img with the little-endian s32/u32 at byte off replaced by v.
+(def- patch-u32 ((img str) (off i64) (v i64)) -> str
+  (cat (sub img 0 off) (s32-le v) (sub img (+ off 4) (len img))))
 
 ;; img with the little-endian u16 at byte off replaced by v.
 (def- patch-u16 ((img str) (off i64) (v i64)) -> str
@@ -831,6 +1020,8 @@
                  test-xml
                  test-cli
                  test-elf
+                 test-elf-btbl2
+                 test-elf-btbl3
                  test-numbers
                  test-overflow
                  test-elf-crafted

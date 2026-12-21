@@ -344,13 +344,13 @@
 
 ;; Compile and post-RA verify non-top user functions using parallel pmap-vec workers when >= 16 functions exist.
 (def- xa-acr-c-compile-user-fns (funcs mod-data fn-lbl-map data-map cmod o2-p preempt-p sst mf)
-  (let ((n-fns (xa-list-len funcs)))
+  (let ((cmod (xa-pgo-cmod-with-noguard cmod funcs)) (n-fns (xa-list-len funcs)))
     (if (and (>= n-fns 16) (null (xa-cmod-sandbox-p cmod)))
       (let* ((cmodp (xa-air-preintern-data-loop mod-data cmod))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers (if (>= n-fns 32) 8 4))
              (id0 (xa-cmod-xcmid cmodp))
-             (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map o2-p preempt-p))
+             (tasks (xa-pgo-split-chunks-or-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map o2-p preempt-p (xa-cmod-pgo cmodp)))
              (res-vec (pmap-vec xa-acr-c-par-compile-user-chunk tasks))
              (meta (xa-acr-c-fold-chunk-meta res-vec 0 (vec-len res-vec) mf nil nil))
              (pos0 (car sst))
@@ -368,7 +368,10 @@
 
 ;; Compile shaken optional ACR runtime routines in parallel via pmap-vec when >= 16 routines survive.
 (def- xa-acr-c-compile-opt-fns (opt-fns opt-data merged-lbls opt-dm cmod0d sst2)
-  (let ((n-opt (xa-list-len opt-fns)))
+  (let* ((orig-pgo (xa-cmod-pgo cmod0d))
+         (cmod0d (if (null orig-pgo) cmod0d (xa-cmod-without-pgo cmod0d)))
+         (n-opt (xa-list-len opt-fns))
+         (res
     (if (and (>= n-opt 16) (null (xa-cmod-sandbox-p cmod0d)))
       (let* ((cmodp (xa-air-preintern-data-loop opt-data cmod0d))
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
@@ -386,6 +389,7 @@
           (xa-cmod-xcmbigs cmodp) (xa-cmod-xcmbigord cmodp)
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
       (xa-air-compile-fns-loop opt-fns merged-lbls opt-dm cmod0d nil sst2))))
+    (if (null orig-pgo) res (cons (xa-cmod-set-pgo (car res) orig-pgo) (cdr res)))))
 
 ;; Collect sequential top-init IR while retaining its contribution to the frame guard and `-g` debug markers.
 (def- xa-acr-c-compile-top-fns (funcs fn-lbl-map data-map cmod o2-p preempt-p target acc mf dbg-drops dbg-refs)
@@ -674,29 +678,30 @@
 ;; ACR front half honoring `--caps` (caps-str, "all" when unrestricted), `--check-contracts` and `-g` (dbg: the module's
 ;; `:dbg` value). Default options take `xa-acr-front` unchanged (byte-identical builds); otherwise the module is
 ;; prepared with the static capability check and contract flags, flagged `:dbg`, and runs the canonical front half.
-;; ACR front options with optional inline opt-notes (`on-p`).
-(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !try)
-  (if (and (equal caps-str "all") (null contracts) (null dbg))
-    (xa-acr-front-on forms o2-p preempt-p jit-msg on-p)
-    (let* ((shk (not (xa-cli-no-shake-p)))
-           (cmod00 (xa-air-prep-cmod-opts forms caps-str shk nil t o2-p contracts nil t))
-           (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
-           (cmod0a (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
-           (cmod0 (if on-p (xa-on-cmod-enable cmod0a) cmod0a))
-           (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
-           (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
-           (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
-                       (null (xa-air-wproof-module-proposals-p cmod0))))
-           (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p))
-           (cmod0b (nth 1 lw))
-           (lmod (nth 3 lw)))
-      (if (xa-air-rt-mod-uses-jit-p lmod)
-        (error jit-msg)
-        (let ((pr (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
-          (list top-fn (nth 0 lw) cmod0b (nth 2 lw) (nth 0 pr) (nth 1 pr) (nth 2 pr)))))))
+;; ACR front options with optional inline opt-notes (`on-p`) and fail-closed PGO loading.
+(def xa-acr-front-opts-on (forms o2-p preempt-p jit-msg caps-str contracts dbg on-p) (!jit !io !fs !try)
+  (let ((pgo (xa-cli-pgo-load-checked (eq o2-p t) preempt-p 'no-verify)))
+    (if (and (equal caps-str "all") (null contracts) (null dbg))
+      (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg on-p pgo)
+      (let* ((shk (not (xa-cli-no-shake-p)))
+             (cmod00 (xa-air-prep-cmod-opts-pgo forms caps-str shk nil t o2-p contracts nil t pgo))
+             (cmod01 (if (null dbg) cmod00 (xa-cmod-upd cmod00 :dbg dbg)))
+             (cmod0a (if preempt-p (xa-cmod-with-acr-preempt cmod01) cmod01))
+             (cmod0 (if on-p (xa-on-cmod-enable cmod0a) cmod0a))
+             (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+             (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
+             (par-p (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160)
+                         (null (xa-air-wproof-module-proposals-p cmod0)) (not (xa-pgo-active-p (xa-cmod-pgo cmod0)))))
+             (lw (xa-acr-c-front-lower cmod0 top-fn (xa-air-build-fn-lbl-map cmod0 top-fn) par-p))
+             (cmod0b (nth 1 lw))
+             (lmod (nth 3 lw)))
+        (if (xa-air-rt-mod-uses-jit-p lmod)
+          (error jit-msg)
+          (let ((pr (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
+            (list top-fn (nth 0 lw) cmod0b (nth 2 lw) (nth 0 pr) (nth 1 pr) (nth 2 pr))))))))
 
 ;; Wrapper over `xa-acr-front-opts-on` with opt-notes disabled.
-(def xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !try)
+(def xa-acr-front-opts (forms o2-p preempt-p jit-msg caps-str contracts dbg) (!jit !io !fs !try)
   (xa-acr-front-opts-on forms o2-p preempt-p jit-msg caps-str contracts dbg nil))
 
 ;; Lowering step of the canonical ACR front half.
@@ -723,7 +728,7 @@
     (let* ((on-p (xa-on-cmod-on-p cmod0))
            (lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
            (hmod (xa-air-hmod-apply-no-shake (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)) cmod0))
-           (rlmod (xa-air-opt-compile-hmod-cw-on nil hmod nil nil on-p))
+           (rlmod (xa-air-opt-compile-hmod-cw-on-pgo nil hmod nil nil on-p (xa-cmod-pgo cmod0)))
            (lmod (xa-on-v rlmod on-p))
            (lfuncs (xa-air-mod-funcs lmod))
            (cmod0s (xa-air-filter-shaken-funord cmod0 (xa-air-mod-funcs hmod) lfuncs))
@@ -787,7 +792,7 @@
 ;; live-lowers only the reachable routines of the validated ACR runtime manifest, tree-shakes stock runtime via
 ;; merged refs, verifies every user function post-RA CFG when preempt-p is truthy, and emits extended static .data.
 ;; caps-str/contracts/dbg are those of `xa-acr-front-opts`; a `:dbg` module returns the `xa-dwarf-finish-elf` capture.
-(def- xa-acr-compile-user-forms-on (forms o2-p preempt-p caps-str contracts dbg on-p) (!jit !io !try)
+(def- xa-acr-compile-user-forms-on (forms o2-p preempt-p caps-str contracts dbg on-p) (!jit !io !fs !try)
   (let* ((fr (xa-acr-front-opts-on forms o2-p preempt-p "acr-compile: JIT-host compilation is not supported by the ACR runtime"
                caps-str contracts dbg on-p))
          (top-fn (nth 0 fr))
@@ -858,7 +863,8 @@
                   (asm-live (xa-append-fast st-ir (xa-acr-shake-asm asm-norm 0 shaken)))
                   (sst-opt (if (null asm-live) sst-opt0 (xa-stream-add-ir asm-live 4194304 sst-opt0)))
                   ;; Stage 3: compile user functions (split top-init, parallel workers), verify post-RA CFG, emit init & ELF.
-                  (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
+                  (f-sp0 (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod-opt) nil nil))
+                  (f-sp (cons (xa-pgo-order-air-fns (car f-sp0) (xa-cmod-pgo cmod-opt) nil) (cdr f-sp0)))
                   (fpr (xa-acr-c-compile-user-fns (car f-sp) (xa-air-mod-data lmod1) fn-lbl-map data-map cmod-opt o2-p preempt-p sst-opt 0))
                   (cmod1 (xa-cmod-upd (nth 0 fpr) :code nil))
                   (sst3 (nth 1 fpr))
@@ -1361,7 +1367,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 
 ;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o with inline opt-notes capture.
 (def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
-  (let* ((av (xa-cli-sys-argv-after-dd))
+  (let* ((_no-pgo (xa-cli-pgo-reject-if-present))
+         (av (xa-cli-sys-argv-after-dd))
          (defaults (put (put (map) "target" "x86-64-linux-android") "lib-prefix" ""))
          (opts (xa-obj-cli-parse av defaults))
          (tgt (get opts "target"))
@@ -1431,7 +1438,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 ;;; ============================================================================
 
 ;; Wrapper over `xa-acr-compile-user-forms-on` with opt-notes disabled.
-(def- xa-acr-compile-user-forms (forms o2-p preempt-p caps-str contracts dbg) (!jit !io !try)
+(def- xa-acr-compile-user-forms (forms o2-p preempt-p caps-str contracts dbg) (!jit !io !fs !try)
   (xa-acr-compile-user-forms-on forms o2-p preempt-p caps-str contracts dbg nil))
 
 ;; Compile user Alien forms with the preemptive ACR green-actor runtime at -O1 into a packed ELF64.
