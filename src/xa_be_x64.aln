@@ -2939,3 +2939,45 @@
 
 ;; Emit only `rt_aead_aes256_cbc_hw` so non-CBC AEAD binaries incur zero CBC leaf code bloat.
 (def xa-rt-aes256-cbc-x64-ir () (reverse (xa-rt-aead-aes256-cbc-onto nil)))
+
+;; True when MIR function `mfn` enables `-O2`/runtime 2-address ALU chain weight boosting.
+(def xa-air-ra-wv-chain-en-p (mfn) -> bool
+  (or (xa-air-v-has-attr-p (vec-ref mfn 6) "loop-opt")
+      (let ((nm (vec-ref mfn 1)))
+        (and (stringp nm) (fx>= (len nm) 3) (string-eq-at nm 0 "rt_")))))
+
+;; Marks defining block `bid` in `db` for each valid vreg ID in block-param list `ps`.
+(def- xa-air-ra-wv-chain-mark-ps (ps (bid i64) (db !i64-vec)) -> !i64-vec
+  (if (null ps) db
+    (let ((v (car ps)))
+      (xa-air-ra-wv-chain-mark-ps (cdr ps) bid
+        (if (and (numberp v) (fx>= v 0) (fx< v (i64-vec-len db)))
+          (i64-vec-set db v bid) db)))))
+;; Marks defining block `bid` in `db` for each valid vreg ID in instruction defs `ds`.
+(def- xa-air-ra-wv-chain-mark-ds (ds (bid i64) (db !i64-vec)) -> !i64-vec
+  (if (null ds) db
+    (let ((v (vec-ref (car ds) 1)))
+      (xa-air-ra-wv-chain-mark-ds (cdr ds) bid
+        (if (and (numberp v) (fx>= v 0) (fx< v (i64-vec-len db)))
+          (i64-vec-set db v bid) db)))))
+;; Scans MIR instructions `ms[i..nm)` recording each defined vreg's block `bid` in `db`.
+(def- xa-air-ra-wv-chain-mark-ms ((ms vec) (i i64) (nm i64) (bid i64)
+                                  (db !i64-vec)) -> !i64-vec
+  (if (fx>= i nm) db
+    (xa-air-ra-wv-chain-mark-ms ms (fx+ i 1) nm bid
+      (xa-air-ra-wv-chain-mark-ds (vec-ref (vec-ref ms i) 2) bid db))))
+;; Records defining block `bid` in `db` for hot loop blocks (`d > 0`, `bw >= 100`).
+(def xa-air-ra-wv-chain-defb (ord blks dv sp (db !i64-vec)) -> !i64-vec
+  (if (null ord) db
+    (let* ((bid (car ord)) (d (if (null dv) 0 (i64-vec-ref dv bid))))
+      (if (fx<= d 0)
+        (xa-air-ra-wv-chain-defb (cdr ord) blks dv sp db)
+        (let* ((blk (vec-ref blks bid))
+               (bw (if (null sp) (xa-air-ra-w-blk-bw blk bid dv)
+                     (xa-air-ra-w-blk-bw-sp blk bid dv sp))))
+          (if (fx< bw 100)
+            (xa-air-ra-wv-chain-defb (cdr ord) blks dv sp db)
+            (let* ((ms (vec-ref blk 4))
+                   ((d1 !i64-vec) (xa-air-ra-wv-chain-mark-ps (vec-ref blk 3) bid db))
+                   ((d2 !i64-vec) (xa-air-ra-wv-chain-mark-ms ms 0 (vec-len ms) bid d1)))
+              (xa-air-ra-wv-chain-defb (cdr ord) blks dv sp d2))))))))

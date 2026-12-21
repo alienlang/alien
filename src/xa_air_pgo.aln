@@ -522,8 +522,16 @@
   (if (null ord) wm (let* ((bid (car ord)) (blk (vec-ref blks bid)) (bw (xa-pgo-ra-blk-scale cand-pgo blk bid (xa-air-ra-w-blk-bw blk bid dv))) (ms (vec-ref blk 4))
            (pbw (if (fx>= bw 100) (let ((s (fxshl bw 2))) (if (fx> s 536870912) 536870912 s)) bw)))
       (xa-pgo-ra-w-blks (cdr ord) blks dv cand-pgo (xa-pgo-ra-w-ecs (vec-ref blk 6) nil bw (xa-pgo-ra-w-insts ms 0 (vec-len ms) bw (xa-pgo-ra-w-xs (vec-ref blk 3) nil pbw wm)))))))
-;; Dispatch lazy RA weights entry (keeps `src/xa_air_ra_alloc.aln <= 2990`).
-(def xa-pgo-ra-lazy-weights (wst cx) (if (vecp wst) (xa-air-ra-compute-weights-impl-dv-pgo (vec-ref wst 1) (vec-ref wst 2) (if (fx> (vec-len wst) 3) (vec-ref wst 3) nil) (vec-ref cx 0) (if (fx> (vec-len wst) 4) (vec-ref wst 4) nil) (if (fx> (vec-len wst) 5) (vec-ref wst 5) nil)) wst))
+;; Dispatch lazy RA weights entry (forwards optional PGO sidecar and `-O2` chain gate).
+(def xa-pgo-ra-lazy-weights (wst cx)
+  (if (vecp wst)
+    (let ((wn (vec-len wst)))
+      (xa-air-ra-compute-weights-impl-dv-pgo (vec-ref wst 1) (vec-ref wst 2)
+        (if (fx> wn 3) (vec-ref wst 3) nil) (vec-ref cx 0)
+        (if (fx> wn 4) (vec-ref wst 4) nil)
+        (if (fx> wn 5) (vec-ref wst 5) nil)
+        (if (fx> wn 6) (vec-ref wst 6) t)))
+    wst))
 ;; Drain stable bucket vector `bvec` from `bi` to `lim` stepping by `step` (`O(N + B)`).
 (def- xa-pgo-bkt-drain (bvec bi lim step acc) (if (fx= bi lim) acc (let ((xs (at bvec bi))) (xa-pgo-bkt-drain bvec (fx+ bi step) lim step (if (null xs) acc (xa-append-fast (reverse xs) acc))))))
 ;; Build per-round callee summary cache `nm -> #(tot-cni cnb tiny-leaf callee-caps)` in single-pass `O(mod_insts)`.

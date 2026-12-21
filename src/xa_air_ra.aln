@@ -1528,17 +1528,17 @@
       (xa-air-ra-ld-pos-fill (cdr ord) (fx+ k 1)
         (if (and (fx>= b 0) (fx< b (i64-vec-len pv))) (i64-vec-set pv b k) pv)))))
 
-;; Conses the retreating edges `(h . b)` of block `b` (position `bp`) to its successors `succs` onto `acc`.
+;; Conses retreating edges `(header-rpo . (h . b))` of block `b` (pos `bp`) onto `acc`.
 (def- xa-air-ra-ld-edges-succs (succs b bp posv n acc)
   (if (null succs)
     acc
     (let ((s (car succs)))
       (xa-air-ra-ld-edges-succs (cdr succs) b bp posv n
         (if (and (fx>= s 0) (fx< s n) (fx>= (i64-vec-ref posv s) 0) (fx<= (i64-vec-ref posv s) bp))
-          (cons (cons s b) acc)
+          (cons (cons (i64-vec-ref posv s) (cons s b)) acc)
           acc)))))
 
-;; Retreating edges `(header . latch)` of the blocks of `ord`, consed onto `acc`.
+;; Retreating edges `(header-rpo . (header . latch))` of blocks in `ord`, consed onto `acc`.
 (def- xa-air-ra-ld-edges (ord blks posv n acc)
   (if (null ord)
     acc
@@ -1565,21 +1565,23 @@
             h hp posv pv n
             (i64-vec-set (i64-vec-set dm (fx+ n b) (fx+ h 1)) b (fx+ d 1))))))))
 
-;; The leading latches of header `h` in the header-sorted edges `hl`, consed onto `acc`: `(latches . rest)`.
-(def- xa-air-ra-ld-latches (hl h acc)
-  (if (and (pairp hl) (fx= (car (car hl)) h))
-    (xa-air-ra-ld-latches (cdr hl) h (cons (cdr (car hl)) acc))
+;; Leading latches of header RPO pos `hp` in RPO-sorted `hl`: `(latches . rest)`.
+(def- xa-air-ra-ld-latches (hl (hp i64) acc)
+  (if (and (pairp hl) (fx= (car (car hl)) hp))
+    (xa-air-ra-ld-latches (cdr hl) hp (cons (cdr (cdr (car hl))) acc))
     (cons acc hl)))
 
-;; One natural-loop walk per header of the header-sorted retreating edges `hl`, started from its latches.
+;; Walks each header in outer-to-inner RPO order so `dm[n + b]` keeps `innermost_hdr + 1`.
 (def- xa-air-ra-ld-groups (hl posv pv (n i64) (dm !i64-vec)) -> !i64-vec
   (if (null hl)
     dm
-    (let* ((h (car (car hl))) (g (xa-air-ra-ld-latches hl h (list h))))
-      (xa-air-ra-ld-groups (cdr g) posv pv n (xa-air-ra-ld-walk (car g) h (i64-vec-ref posv h) posv pv n dm)))))
+    (let* ((e (car hl)) (hp (car e)) (h (car (cdr e)))
+           (g (xa-air-ra-ld-latches hl hp (list h))))
+      (xa-air-ra-ld-groups (cdr g) posv pv n
+        (xa-air-ra-ld-walk (car g) h hp posv pv n dm)))))
 
-;; Natural-loop nesting depth of every block of `blks` laid out in `ord`: an i64-vec whose slot b is block b's depth
-;; (the slots past the block count are walk scratch), or nil when the order has no retreating edge (no loop).
+;; Natural-loop nesting depth of `blks` in `ord`: an i64-vec with slot `b` = depth and
+;; slot `n + b` = `innermost_header(b) + 1` (0 outside loops), or nil when no loop exists.
 (def xa-air-ra-loop-depths (ord blks)
   (let* ((n (vec-len blks))
          (posv (xa-air-ra-ld-pos-fill ord 0 (i64-vec-make n -1)))

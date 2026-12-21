@@ -2079,8 +2079,18 @@
                    (report (and (fx= (at rs 0) 0) (equal (s/trim (at rs 1)) "t"))
                            "W15 compiler unit selftest: H1 _a512_disp, H2/M1 PAUSE+361/382+VEX128+SSE81/151/362+rel32, H3 zext, H4 i32 edge-f60, ipa-ub remap"
                            (cat (at rs 1) (at rs 2))))
-                 (report nil "alien-compiler-selftest executable present" (cat "missing: " st-bin)))))
-    (fx+ (fx+ f-c f-p) (fx+ (fx+ f-od f-neg) (fx+ f-uiv (fx+ f-irv f-st))))))
+                 (report nil "alien-compiler-selftest executable present"
+                         (cat "missing: " st-bin))))
+         (f-wvc (if (sh/exec-p st-bin)
+                  (let ((rc (sh/exec-cmd
+                              (list "timeout" "60" st-bin "--call"
+                                    "xa-air-ra-wv-chain-selftest")
+                              "")))
+                    (report (and (fx= (at rc 0) 0) (equal (s/trim (at rc 1)) "t"))
+                            "W15 RA wv-chain same-loop + RPO loop-depths selftest"
+                            (cat (at rc 1) (at rc 2))))
+                  0)))
+    (fx+ (fx+ f-c f-p) (fx+ (fx+ f-od f-neg) (fx+ f-uiv (fx+ f-irv (fx+ f-st f-wvc)))))))
 
 ;; Build a general-purpose backward-offset (`dst - dist`) sliding-window copy fixture for `xa-air-opt-r2-rel-bce-fn`.
 (def- w18-relbce-pos-src () -> str
