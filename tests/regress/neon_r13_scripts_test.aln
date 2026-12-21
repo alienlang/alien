@@ -535,14 +535,33 @@
          (_1 (r13-assert (fx= (nth 0 r-pass) 0)
                "sync-doc-hygiene-edges valid H1/H2/M5 patterns pass"
                (cat (nth 1 r-pass) (nth 2 r-pass))))
-         ;; H1 FAIL: non-placeholder local /home/<user>/<subpath> and /Users/<user>/<subpath> leaks.
+         ;; H1 PASS: placeholder / URL / mid-path /data/repos/ & /data/users/ forms must be allowed in Markdown.
+         (_wh1-ok (write-file (cat repo "/docs/indexed.md")
+                    (cat "# Intro\n\n"
+                         "Safe1: https://example.com/" "data/repos/myrepo/bin\n"
+                         "Safe2: /mnt/" "data/repos/myrepo/bin\n"
+                         "Safe3: /" "data/users/user/cache\n"
+                         "Safe4: `/" "data/repos/<repo>/bin`\n"
+                         "Safe5: https://example.com:8443/home/guide:section/home/intro\n")))
+         (r-h1-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2a (r13-assert (fx= (nth 0 r-h1-ok) 0)
+                "sync-doc-hygiene H1 allows URL, mid-path, and <repo>/user placeholder /data/{repos,users}/ paths"
+                (cat (nth 1 r-h1-ok) (nth 2 r-h1-ok))))
+         ;; H1 FAIL: non-placeholder local /home/, /Users/, /data/repos/, and /data/users/ leaks.
          (_wh1 (write-file (cat repo "/docs/indexed.md")
                  (cat "# Intro\n\n"
                       "A: /home/jdoe/work/alien\n"
                       "B: /home/alice_real/secret/x\n"
                       "C: /Users/jdoe/work/alien\n"
                       "D: file:///Users/jdoe/work/alien\n"
-                      "E: PATH=/Users/jdoe/bin\n")))
+                      "E: PATH=/" "Users/jdoe/bin\n"
+                      "F: /" "data/repos/myrepo/bin/tool\n"
+                      "G: /" "data/users/jdoe/work/a.aln\n"
+                      "H: /" "DATA/Repos/myrepo/x\n"
+                      "I: file://localhost/" "data/repos/myrepo/bin\n"
+                      "J: -I/" "data/repos/myrepo/inc\n"
+                      "K: https://example.com/home/docs:file://localhost/" "home/jdoe/bin\n"
+                      "L: https://example.com/?dir=-I/" "home/jdoe/include\n")))
          (r-h1 (r13-exec (list runner script "--root" repo "--check")))
          (h1-err (nth 2 r-h1))
          (_2 (r13-assert (and (fx= (nth 0 r-h1) 1)
@@ -550,8 +569,15 @@
                               (r13-contains h1-err "docs/indexed.md:4: forbidden internal token '/home/'")
                               (r13-contains h1-err "docs/indexed.md:5: forbidden internal token '/Users/'")
                               (r13-contains h1-err "docs/indexed.md:6: forbidden internal token '/Users/'")
-                              (r13-contains h1-err "docs/indexed.md:7: forbidden internal token '/Users/'"))
-               "sync-doc-hygiene H1 flags leaked local /home/ and /Users/ paths"
+                              (r13-contains h1-err "docs/indexed.md:7: forbidden internal token '/Users/'")
+                              (r13-contains h1-err "docs/indexed.md:8: forbidden internal token '/data/repos/'")
+                              (r13-contains h1-err "docs/indexed.md:9: forbidden internal token '/data/users/'")
+                              (r13-contains h1-err "docs/indexed.md:10: forbidden internal token '/data/repos/'")
+                              (r13-contains h1-err "docs/indexed.md:11: forbidden internal token '/data/repos/'")
+                              (r13-contains h1-err "docs/indexed.md:12: forbidden internal token '/data/repos/'")
+                              (r13-contains h1-err "docs/indexed.md:13: forbidden internal token '/home/'")
+                              (r13-contains h1-err "docs/indexed.md:14: forbidden internal token '/home/'"))
+               "sync-doc-hygiene H1 flags leaked local /home/, /Users/, /data/repos/, and /data/users/ paths"
                (cat (nth 1 r-h1) h1-err)))
          ;; M3 (HTML entity em dashes) + M5 (pipe-bounded em dashes disallowed under No-Table Policy) + L2 (make/makefile fence).
          (_wm3 (write-file (cat repo "/docs/indexed.md")
@@ -2473,7 +2499,14 @@
                          "(def n6 () \"-L/home/jdoe/lib\")\n"
                          "(def n7 () \"@/home/jdoe/args.rsp\")\n"
                          "(def n8 () \"+/home/jdoe/x\")\n"
-                         "(def n9 () \"-I/Users/jdoe/include\")\n")))
+                         "(def n9 () \"-I/" "Users/jdoe/include\")\n"
+                         "(def n10 () \"-isystem-after/" "home/jdoe/include\")\n"
+                         "(def n11 () \"CFLAGS=-I/" "home/jdoe/include\")\n")))
+         ;; Isolated files containing ONLY /data/repos/ or ONLY /data/users/ verify the sync-doc-links prefilter independently!
+         (_t-dr (write-file (cat repo "/tests/ml/only_data_repos_test.aln")
+                  (cat "(def r1 () \"/" "data/repos/myrepo/bin/tool\")\n")))
+         (_t-du (write-file (cat repo "/tests/ml/only_data_users_test.aln")
+                  (cat "(def u1 () \"/" "data/users/jdoe/work/a.aln\")\n")))
          (r-r242 (r13-exec (list runner script "--root" repo "--check")))
          (e-r242 (nth 2 r-r242))
          (_2 (r13-assert (and (fx= (nth 0 r-r242) 1)
@@ -2485,9 +2518,15 @@
                               (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:6:")
                               (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:7:")
                               (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:8:")
-                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:9:"))
-               "sync-doc-extra catches lowercase /users/, file://localhost/, PATH=http://...:/home/, query=/home/, flag-glued paths, and nested tests subdirs"
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:9:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:10:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/multi_target/sub/nested_leak_test.aln:11:")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/ml/only_data_repos_test.aln:1: hardcoded local path '/data/repos/'")
+                              (r13-contains e-r242 "[CODE-HOME-LEAK] tests/ml/only_data_users_test.aln:1: hardcoded local path '/data/users/'"))
+               "sync-doc-extra catches lowercase /users/, isolated /data/repos/ & /data/users/ files (verifying prefilter), file://localhost/, PATH=http://...:/home/, query=/home/, flag-glued paths, and nested tests subdirs"
                (cat (nth 1 r-r242) e-r242)))
+         (_clear-dr (write-file (cat repo "/tests/ml/only_data_repos_test.aln") "(def ok () 0)\n"))
+         (_clear-du (write-file (cat repo "/tests/ml/only_data_users_test.aln") "(def ok () 0)\n"))
          (_clear-r242 (write-file (cat repo "/tests/multi_target/sub/nested_leak_test.aln") "(def ok () 0)\n"))
          (_mk3 (r13-exec (list "mkdir" "-p" (cat repo "/bench/demo") (cat repo "/examples/demo"))))
          (_b-bad (write-file (cat repo "/bench/demo/run.mjs")
