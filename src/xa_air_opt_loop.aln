@@ -270,27 +270,26 @@
 
 ;; Fresh materialization state over the `taken` name map.
 (def xa-air-opt-loop-ms (taken) (vec nil taken (map)))
-;; Appends `(= (fresh dty) (op args...))` to the state: returns (operand . state).
+;; Appends `(= (fresh dty) (op args...))` to `ms`, storing per-stem cursors under symbol key `'__fc` in `ms[2]` (never collides with any string SSA name, including bar-quoted names; O(1) amortized probes).
 (def xa-air-opt-loop-emit (ms base dty op args fx)
-  (let ((nn (xa-air-opt-licm-fresh base "_lv" 0 (vec-ref fx 2) (vec-ref ms 1))))
-    (cons (xa-air-vop nn)
-          (vec (cons (xa-air-mk-i1 nn dty op args) (vec-ref ms 0))
-               (put (vec-ref ms 1) nn t) (vec-ref ms 2)))))
+  (let* ((m0 (vec-ref ms 2)) (fc (if (has m0 '__fc) (get m0 '__fc) (map)))
+         (r (xa-air-opt-licm-fresh-k base "_lv" (if (has fc base) (get fc base) 0) (vec-ref fx 2) (vec-ref ms 1))) (nn (cdr r)))
+    (cons (xa-air-vop nn) (vec (cons (xa-air-mk-i1 nn dty op args) (vec-ref ms 0)) (put (vec-ref ms 1) nn t) (put m0 '__fc (put fc base (car r)))))))
 ;; Emit a loop-optimizer AIR instruction with 1-argument list `(list a)`.
 (def xa-air-opt-le1 (ms base dty op a fx) (xa-air-opt-loop-emit ms base dty op (list a) fx))
 ;; Emit a loop-optimizer AIR instruction with 2-argument list `(list a b)`.
 (def xa-air-opt-le2 (ms base dty op a b fx) (xa-air-opt-loop-emit ms base dty op (list a b) fx))
 ;; Emit a loop-optimizer AIR instruction with 3-argument list `(list a b c)`.
 (def xa-air-opt-le3 (ms base dty op a b c fx) (xa-air-opt-loop-emit ms base dty op (list a b c) fx))
-;; Appends a two-destination instruction `(= (fresh1 dty1) (fresh2 dty2) (op args...))` to the state: returns
-;; (list op1 op2 state).
+;; Appends a two-destination instruction `(= (fresh1 dty1) (fresh2 dty2) (op args...))` using non-string symbol key `'__fc` cursors in `ms[2]`.
 (def xa-air-opt-loop-emit2 (ms b1 t1 b2 t2 op args fx)
-  (let* ((n1 (xa-air-opt-licm-fresh b1 "_lv" 0 (vec-ref fx 2) (vec-ref ms 1)))
-         (tk1 (put (vec-ref ms 1) n1 t))
-         (n2 (xa-air-opt-licm-fresh b2 "_lv" 0 (vec-ref fx 2) tk1)))
+  (let* ((m0 (vec-ref ms 2)) (fc0 (if (has m0 '__fc) (get m0 '__fc) (map)))
+         (r1 (xa-air-opt-licm-fresh-k b1 "_lv" (if (has fc0 b1) (get fc0 b1) 0) (vec-ref fx 2) (vec-ref ms 1)))
+         (n1 (cdr r1)) (tk1 (put (vec-ref ms 1) n1 t)) (fc1 (put fc0 b1 (car r1)))
+         (r2 (xa-air-opt-licm-fresh-k b2 "_lv" (if (has fc1 b2) (get fc1 b2) 0) (vec-ref fx 2) tk1)) (n2 (cdr r2)))
     (list (xa-air-vop n1) (xa-air-vop n2)
           (vec (cons (xa-air-mk-inst (list (list n1 t1) (list n2 t2)) op args nil nil nil) (vec-ref ms 0))
-               (put tk1 n2 t) (vec-ref ms 2)))))
+               (put tk1 n2 t) (put m0 '__fc (put fc1 b2 (car r2)))))))
 ;; True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
 ;; (off 6) whose kind V's facts prove.
 (def- xa-air-opt-loop-len-load-p (op args fx)
@@ -1328,7 +1327,7 @@
       (if (pairp (cdr (cdr (car ps)))) (xa-air-opt-loop-uses-ops (nth 2 (car ps)) defs acc) acc))))
 ;; Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 ;; values' types and their facts minus `len-of`.
-(def- xa-air-opt-loop-exit-params (us (fx vec) taken ps subst)
+(def xa-air-opt-loop-exit-params (us (fx vec) taken ps subst)
   (if (null us)
     (list (reverse ps) subst taken)
     (let* ((u (car us))
@@ -1337,7 +1336,7 @@
       (xa-air-opt-loop-exit-params (cdr us) fx (put taken nn t)
         (cons (list nn (xa-air-opt-licm-type-of u (vec-ref fx 2)) fs) ps) (put subst u (xa-air-vop nn))))))
 ;; Rewrites every block outside the loop body through `subst`, into the replacement map.
-(def- xa-air-opt-loop-subst-out (blocks (b i64) (nb i64) body subst rm)
+(def xa-air-opt-loop-subst-out (blocks (b i64) (nb i64) body subst rm)
   (if (fx>= b nb)
     rm
     (let* ((blk (if (has rm b) (get rm b) (vec-ref blocks b)))
@@ -1478,7 +1477,7 @@
        (xa-air-opt-loop-shut-refs-p (cdr refs) set blocks blkidx defs))
       (t nil))))
 ;; Variable operands of a name list.
-(def- xa-air-opt-loop-name-vars (ns acc)
+(def xa-air-opt-loop-name-vars (ns acc)
   (if (null ns) (reverse acc) (xa-air-opt-loop-name-vars (cdr ns) (cons (xa-air-vop (car ns)) acc))))
 ;; True when every name is defined in a body block of loop `lp` that dominates block `g`.
 (def- xa-air-opt-loop-all-in-p (ns g lp fx)
@@ -2697,15 +2696,18 @@
 (def- xa-air-opt-lv-attr-unsel (blocks (b i64) (nb i64) (attr str) acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term)))
-           (top (if (null term) "" (xa-air-opt-licm-opstr (xa-air-term-op term)))))
+           (top (if (null term) "" (xa-air-opt-licm-opstr (xa-air-term-op term))))
+           (ba (xa-air-blk-attrs blk))
+           (na (let ((a1 (xa-air-ptw-drop-attr ba attr nil)))
+                 (if (equal attr "lv-avx2") (xa-air-ptw-drop-attr a1 "lv-avx2-sl" nil) a1))))
       (xa-air-opt-lv-attr-unsel blocks (fx+ b 1) nb attr
         (cons (cond
-                ((not (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) attr)) blk)
+                ((not (xa-air-opt-licm-tag-p ba attr)) blk)
                 ((and (equal top "br") (fx= (xa-list-len targs) 3))
                  (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
-                   (xa-air-opt-loop-jump (nth 2 targs)) nil))
+                   (xa-air-opt-loop-jump (nth 2 targs)) na))
                 ((equal top "jump")
-                 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) term nil))
+                 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) term na))
                 (t blk)) acc)))))
 ;; Names of blocks `b..nb-1` carrying attribute `attr`, as a set.
 (def xa-air-opt-lv-attr-names (blocks (b i64) (nb i64) (attr str) m)

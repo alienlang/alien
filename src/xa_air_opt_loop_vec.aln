@@ -290,7 +290,7 @@
   (let ((blocks (xa-air-fn-blocks fn)))
     (and (vecp blocks) (xa-air-opt-loop-attr-any-p blocks 0 (vec-len blocks) "lv-avx2"))))
 
-;; Function `fn` with every `lv-avx512` and `lv-avx2` select statically sent to its 128-bit arm.
+;; Function `fn` with every `lv-avx512` and `lv-avx2` select statically sent to its fallback arm.
 (def xa-air-opt-lv-avx2-strip-fn (fn)
   (xa-air-opt-lv-strip-attr-fn (xa-air-opt-lv-avx512-strip-fn fn) "lv-avx2"))
 
@@ -2638,7 +2638,7 @@
               (let* ((st-p (and on-p (pairp uev) (eq (car uev) 'scalar-trace)))
                      (ev-ok (cond ((not on-p) nil) (st-p (xa-on-cat ev (xa-on-slp-scalar-ev (cdr uev) nil)))
                                   (t (xa-on-cat (cons (xa-on-ev-r rk) ev) uev)))))
-                (list (car r) (xa-air-opt-lv-done-vhs (put done key t) (if (pairp (cdr r)) (cdr r) (list (cdr r)))) t ev-ok))))))))))
+                (list (car r) (xa-air-opt-lv-done-vhs (put done key t) (cond ((null (cdr r)) nil) ((pairp (cdr r)) (cdr r)) (t (list (cdr r))))) t ev-ok))))))))))
 
 ;; Witness whether any remaining unvisited header in `hdrs` would still commit SIMD (excluding scalar 2-latch traces!) when `left == 0`.
 (def- xa-on-lv-budget-witness (hdrs fn fx done)
