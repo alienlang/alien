@@ -8,7 +8,8 @@
   (import ml.num :as num)
   (import ml.gpu_ir :as ir)
   (import ml.ptx_emit_sm80 :as sm80)
-  (export ptx-ident sanitize-kernel-name emit-ptx emit-ptx-launch-abi emit-ptx-v2)
+  (import ptx_emit_sm90a :as sm90a)
+  (export ptx-ident sanitize-kernel-name emit-ptx emit-ptx-launch-abi emit-ptx-v2 emit-ptx-sm90a)
 
   ;; Exposes the shared identifier sanitizer for users of the legacy emitter.
   (def ptx-ident ((s str)) -> str (sm80/ptx-ident s))
@@ -1356,10 +1357,12 @@
   (def- legacy-v1-target-p ((target sym)) -> bool
     (or (eq target 'sm_80) (eq target 'sm_86) (eq target 'sm_89) (eq target 'sm_90) (eq target 'sm_100)))
 
-  ;; Routes GIR v2 kernels and v2-only targets through sm80/emit-ptx-sm80-module; keeps v1 kernels on legacy targets in emit-ptx-with-abi.
+  ;; Routes Hopper sm_90a kernels to ptx_emit_sm90a, GIR v2 kernels/targets to sm80, and legacy v1 kernels to emit-ptx-with-abi.
   (def- emit-ptx-dispatch ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
     (cond
       ((not (ir/target-arch-p target)) (cons 'err (cat "unsupported PTX target: " (str target))))
+      ((sm90a/kernel-uses-sm90a-p k)
+       (sm90a/emit-ptx-sm90a-module k target launch-abi))
       ((or (sm80/kernel-uses-v2-p k) (not (legacy-v1-target-p target)))
        (sm80/emit-ptx-sm80-module k target launch-abi))
       (t (emit-ptx-with-abi k target launch-abi))))
@@ -1372,4 +1375,8 @@
 
   ;; Emits a GIR v2 sm_80+ PTX module with exact minimum .version and zero .local backing.
   (def emit-ptx-v2 ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
-    (sm80/emit-ptx-sm80-module k target launch-abi)))
+    (sm80/emit-ptx-sm80-module k target launch-abi))
+
+  ;; Emits a Hopper sm_90a PTX 8.5 module with WGMMA, TMA, mbarrier, setmaxnreg, and Cluster DSM support.
+  (def emit-ptx-sm90a ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
+    (sm90a/emit-ptx-sm90a-module k target launch-abi)))

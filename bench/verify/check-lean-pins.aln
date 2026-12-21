@@ -1381,78 +1381,119 @@
      (car (cdr (car fields))))
     (t (sexp-str-field (cdr fields) key))))
 
-;; Lookup `(key ...)` clause tail inside an S-expression field list.
-(def- sexp-clause-tail (fields key)
+;; Parse strict 6-field `(ml-mobile-pin ...)` / `(pure-aln-gpu-sm90a-pin ...)` schema; rejects duplicates, unknowns, and dotted tails.
+(def- parse-mlm-fields ((fields any) (acc (map str any)))
   (cond
-    ((null fields) nil)
-    ((and (pairp (car fields)) (eq (car (car fields)) key)) (cdr (car fields)))
-    (t (sexp-clause-tail (cdr fields) key))))
+    ((null fields)
+     (if (and (fx= (len acc) 6) (has acc "lean-version") (has acc "prefix-sha256")
+              (has acc "lean-file") (has acc "vector-harness")
+              (has acc "pinned-constants") (has acc "model-constants"))
+       (cons 'ok acc)
+       (cons 'err "ml-mobile-pin must define exact 6 fields: lean-version, prefix-sha256, lean-file, vector-harness, pinned-constants, model-constants")))
+    ((not (pairp fields)) (cons 'err "ml-mobile-pin has dotted tail"))
+    (t
+     (let ((f (car fields)))
+       (if (not (and (pairp f) (symbolp (car f)) (proper-list-p f)))
+         (cons 'err "ml-mobile-pin contains malformed field")
+         (let ((k (str (car f))))
+           (cond
+             ((not (or (equal k "lean-version") (equal k "prefix-sha256")
+                       (equal k "lean-file") (equal k "vector-harness")
+                       (equal k "pinned-constants") (equal k "model-constants")))
+              (cons 'err (cat "ml-mobile-pin unknown field '" k "'")))
+             ((has acc k) (cons 'err (cat "ml-mobile-pin duplicate field '" k "'")))
+             ((or (equal k "lean-version") (equal k "prefix-sha256")
+                  (equal k "lean-file") (equal k "vector-harness"))
+              (if (and (fx= (length f) 2) (stringp (car (cdr f))))
+                (parse-mlm-fields (cdr fields) (put acc k (car (cdr f))))
+                (cons 'err (cat "ml-mobile-pin field '" k "' must be (key \"str\")"))))
+             (t (parse-mlm-fields (cdr fields) (put acc k (cdr f)))))))))))
 
-;; Validate `(pinned-constants (sym int) ...)` entries are well-formed and non-empty.
-(def- validate-ml-pinned-consts ((entries (list any)) (cnt i64))
-  (if (null entries)
-    (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "pinned-constants must be non-empty"))
-    (let ((e (car entries)))
-      (if (and (pairp e) (fx= (length e) 2) (symbolp (car e))
-               (numberp (car (cdr e))) (not (f64p (car (cdr e)))))
-        (validate-ml-pinned-consts (cdr entries) (fx+ cnt 1))
-        (cons 'err "malformed entry in pinned-constants (expected (sym int))")))))
+;; Validate `(pinned-constants (sym int) ...)` entries are well-formed, non-empty, and unique.
+(def- validate-ml-pinned-consts ((entries any) (seen (map str bool)) (cnt i64))
+  (cond
+    ((null entries)
+     (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "pinned-constants must be non-empty")))
+    ((not (pairp entries))
+     (cons 'err "pinned-constants has dotted tail"))
+    (t
+     (let ((e (car entries)))
+       (if (and (pairp e) (proper-list-p e) (fx= (length e) 2) (symbolp (car e))
+                (numberp (car (cdr e))) (not (f64p (car (cdr e)))))
+         (let ((nm (str (car e))))
+           (if (has seen nm)
+             (cons 'err (cat "duplicate constant name in pinned-constants: " nm))
+             (validate-ml-pinned-consts (cdr entries) (put seen nm t) (fx+ cnt 1))))
+         (cons 'err "malformed entry in pinned-constants (expected (sym int))"))))))
 
-;; Validate `(model-constants (sym int "snippet") ...)` entries exist verbatim in lean-norm.
-(def- validate-ml-model-consts ((entries (list any)) (lean-norm str) (cnt i64))
-  (if (null entries)
-    (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "model-constants must be non-empty"))
-    (let ((e (car entries)))
-      (if (and (pairp e) (fx= (length e) 3) (symbolp (car e))
-               (numberp (car (cdr e))) (not (f64p (car (cdr e))))
-               (stringp (car (cdr (cdr e)))))
-        (let ((snip (car (cdr (cdr e)))))
-          (if (and (fx> (len snip) 0) (s/contains lean-norm snip))
-            (validate-ml-model-consts (cdr entries) lean-norm (fx+ cnt 1))
-            (cons 'err (cat "model-constants snippet missing from Lean file: " snip))))
-        (cons 'err "malformed entry in model-constants (expected (sym int \"snippet\"))")))))
+;; Validate `(model-constants (sym int "snippet") ...)` entries are non-empty, unique, and exist verbatim in lean-norm.
+(def- validate-ml-model-consts ((entries any) (lean-norm str) (seen (map str bool)) (cnt i64))
+  (cond
+    ((null entries)
+     (if (fx> cnt 0) (cons 'ok cnt) (cons 'err "model-constants must be non-empty")))
+    ((not (pairp entries))
+     (cons 'err "model-constants has dotted tail"))
+    (t
+     (let ((e (car entries)))
+       (if (and (pairp e) (proper-list-p e) (fx= (length e) 3) (symbolp (car e))
+                (numberp (car (cdr e))) (not (f64p (car (cdr e))))
+                (stringp (car (cdr (cdr e)))))
+         (let ((nm (str (car e)))
+               (snip (car (cdr (cdr e)))))
+           (cond
+             ((has seen nm)
+              (cons 'err (cat "duplicate constant name in model-constants: " nm)))
+             ((and (fx> (len snip) 0) (s/contains lean-norm snip))
+              (validate-ml-model-consts (cdr entries) lean-norm (put seen nm t) (fx+ cnt 1)))
+             (t
+              (cons 'err (cat "model-constants snippet missing from Lean file: " snip)))))
+         (cons 'err "malformed entry in model-constants (expected (sym int \"snippet\"))"))))))
 
 ;; Verify `(ml-mobile-pin ...)` manifest (toolchain, whole-file LF SHA-256, wired vector-harness, pinned/model constants).
 (def- verify-ml-mobile-pin ((root str) (root-rp str) (pins-rel str) (fields (list any)) (expect-lean (? str)) (req-lean bool) (fcache (map str any))) (!io !fs-ro !exec)
-  (let* ((lver (sexp-str-field fields 'lean-version))
-         (psha (sexp-str-field fields 'prefix-sha256))
-         (lfile (sexp-str-field fields 'lean-file))
-         (vharn (sexp-str-field fields 'vector-harness))
-         (pconsts (sexp-clause-tail fields 'pinned-constants))
-         (mconsts (sexp-clause-tail fields 'model-constants)))
-    (cond
-      ((or (null lver) (fx= (len lver) 0)) (vec 'err (cat pins-rel ": missing lean-version") fcache))
-      ((or (null psha) (not (fx= (len psha) 64))) (vec 'err (cat pins-rel ": missing 64-hex prefix-sha256") fcache))
-      ((or (null lfile) (fx= (len lfile) 0)) (vec 'err (cat pins-rel ": missing lean-file") fcache))
-      ((or (null vharn) (fx= (len vharn) 0)) (vec 'err (cat pins-rel ": missing vector-harness") fcache))
-      ((and (not (null expect-lean)) (not (equal lfile expect-lean)))
-       (vec 'err (cat pins-rel ": lean-file '" lfile "' does not match expected '" expect-lean "'") fcache))
-      (t
-       (let ((vr (check-lean-version root lver req-lean fcache)))
-         (if (not (eq (at vr 0) 'ok))
-           vr
-           (let ((rd (read-cached root root-rp lfile (at vr 2))))
-             (if (not (eq (at rd 0) 'ok))
-               rd
-               (let* ((norm (at rd 1))
-                      (fc1 (at rd 2))
-                      (code (mask-lean-loop norm 0 (len norm) 0 0 0 nil))
-                      (got-sha (crypto/sha256-hex norm)))
-                 (cond
-                   ((fx= (len (s/trim code)) 0)
-                    (vec 'err (cat pins-rel ": target Lean file has no active proof code: " lfile) fc1))
-                   ((not (equal got-sha psha))
-                    (vec 'err (cat pins-rel ": whole-file LF SHA-256 mismatch for " lfile ": expected " psha ", got " got-sha) fc1))
-                   (t
-                    (let ((dr (verify-diff-harness root root-rp vharn lfile fc1)))
-                      (if (not (eq (at dr 0) 'ok))
-                        (vec 'err (cat pins-rel ": " (at dr 1)) (at dr 2))
-                        (let ((pc (validate-ml-pinned-consts pconsts 0))
-                              (mc (validate-ml-model-consts mconsts norm 0)))
-                          (cond
-                            ((not (eq (car pc) 'ok)) (vec 'err (cat pins-rel ": " (cdr pc)) (at dr 2)))
-                            ((not (eq (car mc) 'ok)) (vec 'err (cat pins-rel ": " (cdr mc)) (at dr 2)))
-                            (t (vec 'ok (fx+ 3 (fx+ (cdr pc) (cdr mc))) (at dr 2))))))))))))))))))
+  (let ((pf (parse-mlm-fields fields (map))))
+    (if (not (eq (car pf) 'ok))
+      (vec 'err (cat pins-rel ": " (cdr pf)) fcache)
+      (let* ((fmap (cdr pf))
+             (lver (get fmap "lean-version"))
+             (psha (get fmap "prefix-sha256"))
+             (lfile (get fmap "lean-file"))
+             (vharn (get fmap "vector-harness"))
+             (pconsts (get fmap "pinned-constants"))
+             (mconsts (get fmap "model-constants")))
+        (cond
+          ((fx= (len lver) 0) (vec 'err (cat pins-rel ": missing lean-version") fcache))
+          ((not (hex64-lower-p psha 0 (len psha))) (vec 'err (cat pins-rel ": missing 64-hex prefix-sha256") fcache))
+          ((fx= (len lfile) 0) (vec 'err (cat pins-rel ": missing lean-file") fcache))
+          ((fx= (len vharn) 0) (vec 'err (cat pins-rel ": missing vector-harness") fcache))
+          ((and (not (null expect-lean)) (not (equal lfile expect-lean)))
+           (vec 'err (cat pins-rel ": lean-file '" lfile "' does not match expected '" expect-lean "'") fcache))
+          (t
+           (let ((vr (check-lean-version root lver req-lean fcache)))
+             (if (not (eq (at vr 0) 'ok))
+               vr
+               (let ((rd (read-cached root root-rp lfile (at vr 2))))
+                 (if (not (eq (at rd 0) 'ok))
+                   rd
+                   (let* ((norm (at rd 1))
+                          (fc1 (at rd 2))
+                          (code (mask-lean-loop norm 0 (len norm) 0 0 0 nil))
+                          (got-sha (crypto/sha256-hex norm)))
+                     (cond
+                       ((fx= (len (s/trim code)) 0)
+                        (vec 'err (cat pins-rel ": target Lean file has no active proof code: " lfile) fc1))
+                       ((not (equal got-sha psha))
+                        (vec 'err (cat pins-rel ": whole-file LF SHA-256 mismatch for " lfile ": expected " psha ", got " got-sha) fc1))
+                       (t
+                        (let ((dr (verify-diff-harness root root-rp vharn lfile fc1)))
+                          (if (not (eq (at dr 0) 'ok))
+                            (vec 'err (cat pins-rel ": " (at dr 1)) (at dr 2))
+                            (let ((pc (validate-ml-pinned-consts pconsts (map) 0))
+                                  (mc (validate-ml-model-consts mconsts norm (map) 0)))
+                              (cond
+                                ((not (eq (car pc) 'ok)) (vec 'err (cat pins-rel ": " (cdr pc)) (at dr 2)))
+                                ((not (eq (car mc) 'ok)) (vec 'err (cat pins-rel ": " (cdr mc)) (at dr 2)))
+                                (t (vec 'ok (fx+ 3 (fx+ (cdr pc) (cdr mc))) (at dr 2))))))))))))))))))))
 
 ;; True iff s is a strict 64-char lowercase hexadecimal string.
 (def- hex64-lower-p ((s str) (i i64) (n i64)) -> bool
@@ -2141,7 +2182,7 @@
                     (cond
                       ((or (eq tag 'w7-pin) (eq tag 'w8-pin))
                        (verify-wave-pin root root-rp pins-rel tag body expect-lean req-lean fcache))
-                      ((eq tag 'ml-mobile-pin)
+                      ((or (eq tag 'ml-mobile-pin) (eq tag 'pure-aln-gpu-sm90a-pin))
                        (verify-ml-mobile-pin root root-rp pins-rel body expect-lean req-lean fcache))
                       ((eq tag 'db-mobile-pin)
                        (verify-db-mobile-pin root root-rp pins-rel body expect-lean req-lean fcache))
