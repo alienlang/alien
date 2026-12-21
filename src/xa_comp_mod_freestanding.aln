@@ -142,6 +142,7 @@
         ((equal a "--allow-priv-isa") (xa-fs-parse-cli rest (put opts "allow-priv-isa" t)))
         ((equal a "--allow-fp-simd") (xa-fs-parse-cli rest (put opts "allow-fp-simd" t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
+        ((equal a "--hidden") (xa-fs-parse-cli rest (put opts "hidden" t)))
         ((equal a "--minos") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "minos" rest a)))
         ((equal a "--sdk-version") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "sdk-version" rest a)))
         ((equal a "--android-api") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "android-api" rest a)))
@@ -357,7 +358,7 @@
                 (fm (xa-fs-parse-struct-meta-fields (cdr after) packed-p 0 1 nil)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd
              (xa-cl3 snm (car fm) (cdr fm) structs-acc) leaves-acc)))
-        ((and (pairp f) (eq (car f) 'def) (fx>= (xa-list-len f) 6))
+        ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6))
          (let* ((raw-nm (xa-air-rt-s-name (nth 1 f)))
                 (emit-nm (cat sym-pfx raw-nm))
                 (pm (xa-fs-parse-params-meta (nth 2 f) nil 0))
@@ -365,7 +366,7 @@
                 (isr-p (car ap))
                 (_pc (xa-fs-check-popcnt-stk (cdr ap) raw-nm isr-p allow-fp-simd)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd structs-acc
-             (xa-cl5 raw-nm emit-nm (car pm) (cdr pm) isr-p leaves-acc))))
+             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p (eq (car f) 'def-)) leaves-acc))))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd structs-acc leaves-acc))))))
 
 ;; True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
@@ -1447,7 +1448,7 @@
                 (is-x64 (xa-cl2 48 (xa-obj-chunks-str (xa-push-nops-raw pad nil)) flat-rev))
                 (t (xa-fs-a64-nops (fxshr pad 2) flat-rev))))
             (flat2 (xa-rev-prepend ir flat1))
-            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw))))
+            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw) (nth 5 lf))))
        (xa-fs-layout-leaves (cdr prepped) (cdr leaves) isa leaf-align priv-m (fx+ idx 1)
          (fx+ start-off exact-sz) flat2 (cons ent lay-rev))))))
 
@@ -1661,12 +1662,13 @@
          obj-bytes)))))
 
 ;; Build `ET_REL` `.o` bytes via `xa-obj-elf-emit` and verify emitted `.rela<sec-name>` bytes 1-to-1 against `r4s`.
-(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align)
+(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align hidden-p)
   (let* ((is-x64 (equal isa "x86-64"))
-         (gdefs (xa-fs-layout-to-gdefs layout nil))
+         (gdefs (xa-fs-layout-to-gdefs layout hidden-p nil))
          (ex-m (xa-fs-layout-to-szmap layout (map)))
          (oob-sz (if is-x64 2 4))
-         (ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func))))
+         (ld0 (xa-fs-layout-to-ldefs layout nil))
+         (ldefs (if (null oob-off) ld0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func) ld0)))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
          (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
          (bundle (xa-append-fast
@@ -1675,12 +1677,22 @@
          (obj-bytes (xa-obj-elf-emit bundle)))
     (xa-fs-verify-emitted-obj-relas obj-bytes r4s sec-name is-x64 trap-sym)))
 
-;; Convert freestanding layout list into `xa-obj-mk-sym` global definitions.
-(def- xa-fs-layout-to-gdefs (lay acc)
+;; Convert public `def` entries in layout list into `xa-obj-mk-sym` global definitions (tagged `'hidden` when `hidden-p`).
+(def- xa-fs-layout-to-gdefs (lay hidden-p acc)
   (if (null lay)
     (reverse acc)
     (let ((e (car lay)))
-      (xa-fs-layout-to-gdefs (cdr lay) (cons (xa-obj-mk-sym (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func) acc)))))
+      (xa-fs-layout-to-gdefs (cdr lay) hidden-p
+        (if (nth 8 e) acc
+          (cons (if hidden-p (list (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func 'hidden)
+                  (xa-obj-mk-sym (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func)) acc))))))
+
+;; Convert private `def-` entries in layout list into `xa-obj-mk-sym` local definitions.
+(def- xa-fs-layout-to-ldefs (lay acc)
+  (if (null lay) (reverse acc)
+    (let ((e (car lay)))
+      (xa-fs-layout-to-ldefs (cdr lay)
+        (if (nth 8 e) (cons (xa-obj-mk-sym (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func) acc) acc)))))
 
 ;; Convert freestanding layout list into `emitted-sym -> exact-size` map.
 (def- xa-fs-layout-to-szmap (lay m)
@@ -1733,14 +1745,16 @@
                       (xa-fs-u64-le sh-off) (xa-fs-u64-le sh-sz) (bytes-u32 sh-link) (bytes-u32 sh-info)
                       (xa-fs-u64-le sh-align) (xa-fs-u64-le sh-entsz))))
 
-;; Append global leaf symbols into `sym-acc` and `str-acc` for `--out-elf`.
-(def- xa-fs-elf-exec-globs (lay base str-off sym-acc str-acc)
-  (if (null lay)
-    (cons (bytes-concat (reverse sym-acc)) (bytes-concat (reverse str-acc)))
-    (let* ((e (car lay)) (nm (nth 2 e)) (va (+ base (nth 3 e))) (sz (nth 4 e)))
-      (xa-fs-elf-exec-globs (cdr lay) base (fx+ str-off (fx+ (len nm) 1))
-        (cons (xa-fs-elf-sym24 str-off 18 1 va sz) sym-acc)
-        (cons (cat nm (bytes-byte 0)) str-acc)))))
+;; Append local (`want-loc` true, `info=2`) or global (`want-loc` nil, `info=18`) leaf symbols for `--out-elf`.
+(def- xa-fs-elf-exec-syms (lay base want-loc str-off sym-acc str-acc cnt)
+  (if (null lay) (list str-off sym-acc str-acc cnt)
+    (let ((e (car lay)))
+      (if (not (eq (not (null (nth 8 e))) want-loc))
+        (xa-fs-elf-exec-syms (cdr lay) base want-loc str-off sym-acc str-acc cnt)
+        (let ((nm (nth 2 e)) (va (+ base (nth 3 e))) (sz (nth 4 e)))
+          (xa-fs-elf-exec-syms (cdr lay) base want-loc (fx+ str-off (fx+ (len nm) 1))
+            (cons (xa-fs-elf-sym24 str-off (if want-loc 2 18) 1 va sz) sym-acc)
+            (cons (cat nm (bytes-byte 0)) str-acc) (fx+ cnt 1)))))))
 
 ;; Emit standalone zero-libc strict-W^X 5-section `ET_EXEC` callable leaf container (`--out-elf`).
 (def- xa-fs-build-elf (is-x64 code-bytes layout oob-off leaf-align base phys entry-off)
@@ -1750,13 +1764,13 @@
          (oob-sz (if is-x64 2 4))
          (s0 (list (xa-fs-elf-sym24 0 0 0 0 0) (xa-fs-elf-sym24 0 3 1 base 0)))
          (has-lo (not (null oob-off)))
-         (first-glob (if has-lo 3 2))
          (str0 (if has-lo (list (cat "rt_prim_oob" (bytes-byte 0)) (bytes-byte 0)) (list (bytes-byte 0))))
          (s1 (if has-lo (cons (xa-fs-elf-sym24 1 2 1 (+ base oob-off) oob-sz) (reverse s0)) (reverse s0)))
-         (str-off0 (if has-lo 13 1))
-         (gs (xa-fs-elf-exec-globs layout base str-off0 s1 str0))
-         (sym-str (car gs))
-         (str-str (cdr gs))
+         (ls (xa-fs-elf-exec-syms layout base t (if has-lo 13 1) s1 str0 (if has-lo 3 2)))
+         (first-glob (nth 3 ls))
+         (gs (xa-fs-elf-exec-syms layout base nil (nth 0 ls) (nth 1 ls) (nth 2 ls) 0))
+         (sym-str (bytes-concat (reverse (nth 1 gs))))
+         (str-str (bytes-concat (reverse (nth 2 gs))))
          (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
                                     ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
          (text-off 4096)
@@ -1893,6 +1907,11 @@
 (def- xa-fs-hdr-fn-set (leaves m)
   (if (null leaves) m (xa-fs-hdr-fn-set (cdr leaves) (put m (xa-fs-upcase (nth 1 (car leaves))) t))))
 
+;; Filter Typed Alien-S leaf metadata to public `def` entries (excluding `def-` local helpers from C headers).
+(def- xa-fs-pub-leaves (leaves acc)
+  (if (null leaves) (reverse acc)
+    (xa-fs-pub-leaves (cdr leaves) (if (nth 5 (car leaves)) acc (cons (car leaves) acc)))))
+
 ;; Emit C prototypes for all exported leaves, enforcing pairwise collision rejection across macros, functions, and params.
 (def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m lines-acc)
   (if (null leaves)
@@ -1907,20 +1926,28 @@
         (cons (bytes-concat (list "int64_t " emit "(" pstr ");\n")) lines-acc)))))
 
 ;; Build complete freestanding C99+C++20 `extern "C"` header text (`#include <stdint.h>` only).
-(def- xa-fs-build-header (hdr-path structs leaves)
-  (let* ((guard (xa-fs-check-c-ident (xa-fs-header-guard hdr-path) "header guard"))
+(def- xa-fs-build-header (hdr-path structs leaves hidden-p)
+  (let* ((pub (xa-fs-pub-leaves leaves nil))
+         (guard (xa-fs-check-c-ident (xa-fs-header-guard hdr-path) "header guard"))
          (sr (xa-fs-hdr-structs structs (put (map) (xa-fs-upcase guard) t) nil))
          (macro-m (car sr))
          (struct-lines (reverse (cdr sr)))
-         (all-fn-m (xa-fs-hdr-fn-set leaves macro-m))
-         (proto-lines (xa-fs-hdr-protos leaves macro-m all-fn-m macro-m nil)))
+         (all-fn-m (xa-fs-hdr-fn-set pub macro-m))
+         (vis-push (if hidden-p
+                     (list "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n")
+                     nil))
+         (vis-pop (if hidden-p
+                    "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
+                    "\n"))
+         (proto-lines (xa-fs-hdr-protos pub macro-m all-fn-m macro-m nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n\n"
-              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note leaves))
+              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note pub))
         (xa-append-fast struct-lines
-          (xa-append-fast proto-lines
-            (list "\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n")))))))
+          (xa-append-fast vis-push
+            (xa-append-fast proto-lines
+              (list vis-pop "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n"))))))))
 
 ;; Format leaf entries for S-expression `--emit-symmap`.
 (def- xa-fs-symmap-leaves-sexp (lay code-bytes acc)
@@ -2138,6 +2165,7 @@
                   (error "freestanding: --base-addr, --phys-addr, and --entry require --out-elf") t))
          (_schk (cond
                   ((and (not has-obj) (has opts "section")) (error "freestanding: --section requires --out-obj"))
+                  ((and (not has-obj) (get opts "hidden")) (error "freestanding: --hidden requires --out-obj"))
                   ((and apple-p (has opts "section")) (error "freestanding: --section is only supported on ELF64 targets"))
                   ((and (not fs-none-p) (get opts "allow-priv-isa"))
                    (error "freestanding: --allow-priv-isa requires a *-none freestanding target"))
@@ -2168,7 +2196,7 @@
          (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm)
          (not (null (get opts "o2"))) (not (null (get opts "allow-priv-isa")))
          (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
-         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v)))
+         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden"))))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2216,13 +2244,15 @@
          (sec-name (vec-ref cfg 10)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc))
+         (hidden-p (vec-ref cfg 24))
          (macho-obj (if (and (stringp out-obj) (xa-tgt-apple-p td))
                       (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
-                        (xa-fs-layout-to-gdefs lay nil) leaf-align (vec-ref cfg 22) (vec-ref cfg 23))
+                        (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs lay hidden-p nil)
+                        leaf-align (vec-ref cfg 22) (vec-ref cfg 23))
                       nil))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves)) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p)) outs) outs))
          (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
          (outs (if want-sym
                  (let* ((sym-pair (if (stringp macho-obj) (xa-fs-macho-extract-symmap-info macho-obj) (cons code-bytes r4s)))
@@ -2234,7 +2264,7 @@
          (outs (if (stringp out-obj)
                  (cons (cons out-obj
                          (if (stringp macho-obj) macho-obj
-                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align)))
+                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align hidden-p)))
                        outs) outs))
          (outs (if (stringp out-elf)
                  (let* ((eoff (xa-fs-find-entry-off (vec-ref cfg 21) lay))

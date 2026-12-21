@@ -1836,6 +1836,7 @@
     ((equal a "--import-prelude") "import-prelude")
     ((equal a "--model-unchecked-as-checked") "model-unchecked-as-checked")
     ((equal a "--check") "check")
+    ((equal a "--hidden") "hidden")
     ((equal a "--verify-lean") "verify-lean")
     (t nil)))
 
