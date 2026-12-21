@@ -981,6 +981,176 @@
                      (ck ok-zcw "x86-64 dual-tvec-step! hot path is zero-CS frameless (entry..ret zero push/call) with fused cmp %gs:0x10/%gs:0xffd0"
                          (if ok-zcw "ok" (cat (cat "hot=" hot-addr) (cat " ret=" (str ret-pos)))))))))))
 
+;; Parse lowercase/uppercase hex string `s` into non-negative `i64`, or -1 on invalid input.
+(def- parse-hex-go ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (char-code-at s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex-go s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+;; Parse optional-`0x` hex string `s` (1..15 hex digits) into non-negative `i64`, or -1.
+(def- parse-hex-i64 ((s str)) -> i64
+  (let ((t0 (if (s/starts-with s "0x") (sub s 2 (len s)) s)))
+    (if (or (fx= (len t0) 0) (fx> (len t0) 15)) -1 (parse-hex-go t0 0 (len t0) 0))))
+
+;; Parse hex address prefix before `:` on an objdump line, or -1.
+(def- objdump-line-addr ((l str)) -> i64
+  (let* ((t0 (s/trim l)) (col (s/index-of t0 ":")))
+    (if (fx<= col 0) -1 (parse-hex-i64 (sub t0 0 col)))))
+
+;; Parse hex target address right after `jl     ` on an objdump line, or -1.
+(def- objdump-jl-tgt ((l str)) -> i64
+  (let ((p (s/index-of l "jl     ")))
+    (if (fx< p 0) -1
+      (let* ((rest (s/trim (sub l (fx+ p 7) (len l))))
+             (sp (s/index-of rest " "))
+             (tok (if (fx>= sp 0) (sub rest 0 sp) rest)))
+        (parse-hex-i64 tok)))))
+
+;; Extract single register token after `pat` on line `l`, or "".
+(def- objdump-reg-after ((l str) (pat str)) -> str
+  (let ((p (s/index-of l pat)))
+    (if (fx< p 0) ""
+      (let* ((rest (s/trim (sub l (fx+ p (len pat)) (len l))))
+             (sp (s/index-of rest " "))
+             (tok (if (fx>= sp 0) (sub rest 0 sp) rest)))
+        (if (and (fx> (len tok) 1) (s/starts-with tok "%")) tok "")))))
+
+;; Walk lines after Mode-5H preheader `sub $0x40,<lreg>` + `vmovdqu 0xe(` stopping at `vzeroupper`,
+;; recording the Mode-5H loop header `hdr-a` (first `vmovdqu 0x2e(`) and `a4e` (`vmovdqu 0x4e(`),
+;; and confirming the 3-insn latch `add $0x40,<cnt>; cmp <lreg>,<cnt>; jl <hdr-a>` targets `hdr-a` exactly (`hdr-a < a4e < a2`).
+(def- pipe5h-latch-scan ((ls (list str)) (lreg str) (hdr-a i64) (a4e i64)) -> bool
+  (cond
+    ((or (null ls) (s/contains (car ls) "vzeroupper")) nil)
+    ((and (fx>= hdr-a 0) (fx>= a4e 0) (pairp (cdr ls)) (pairp (cdr (cdr ls))))
+     (let* ((l0 (nth 0 ls)) (l1 (nth 1 ls)) (l2 (nth 2 ls))
+            (cnt (objdump-reg-after l0 "add    $0x40,"))
+            (a2 (objdump-line-addr l2)) (tgt (objdump-jl-tgt l2)))
+       (if (and (fx> (len cnt) 1) (s/ends-with (s/trim l1) (cat "cmp    " lreg "," cnt))
+                (fx= tgt hdr-a) (fx< hdr-a a4e) (fx< a4e a2))
+         t
+         (pipe5h-latch-scan (cdr ls) lreg hdr-a a4e))))
+    (t (let ((nh (if (and (fx< hdr-a 0) (s/contains (car ls) "vmovdqu 0x2e(")) (objdump-line-addr (car ls)) hdr-a))
+             (na (if (and (fx>= hdr-a 0) (fx< a4e 0) (s/contains (car ls) "vmovdqu 0x4e(")) (objdump-line-addr (car ls)) a4e)))
+         (pipe5h-latch-scan (cdr ls) lreg nh na)))))
+
+;; Return bound register `<lreg>` when `ls` contains Mode-5H preheader `sub $0x40,<lreg>` directly before
+;; `vmovdqu 0xe(` tied to Mode-5H header `vmovdqu 0x2e(` (`hdr-a`), body `vmovdqu 0x4e(`, and backward latch
+;; `add $0x40,<cnt>; cmp <lreg>,<cnt>; jl <hdr-a>` before any `vzeroupper`, else "".
+(def- pipe5h-sub-latch-reg ((ls (list str))) -> str
+  (cond
+    ((or (null ls) (null (cdr ls))) "")
+    (t (let ((lreg (objdump-reg-after (car ls) "sub    $0x40,"))
+             (sa (objdump-line-addr (car ls))))
+         (if (and (fx> (len lreg) 1) (fx>= sa 0) (s/contains (cadr ls) "vmovdqu 0xe(")
+                  (pipe5h-latch-scan (cdr (cdr ls)) lreg -1 -1))
+           lreg
+           (pipe5h-sub-latch-reg (cdr ls)))))))
+
+;; Wave 57 regression pins: `lc-fma` post-`jne` sunk `shl` (pos/hmw/2x-clobber-neg), `hoist-objlen` (b0-backedge neg + guarded pos),
+;; direct IR pins of Mode-5H `reuse-lim` (exit-live restore, dead-exit omission, non-vacuous double-alias fallback),
+;; and live Mode-5H `reuse-lim` parity + bound-register `sub`/`cmp` disassembly pin.
+(def- check-w57-pins ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((sc (tk/resolve-selftest-compiler))
+         (lf-base "(3 5 -16 3) (3 5 -24 14) (3 5 -32 15) (3 5 -40 12) (3 5 -48 13) (22 14 15) (5 \"ge\" 90) (0 80) (120 0 7 14 11) (148 0 8 0 3 0) (22 0 9) (5 \"ae\" 91) (42 1 7 0 11) (10 1 2) (5 \"ne\" 85) (120 1 7 0 23) (120 2 7 0 27) (22 1 12) (5 \"ae\" 91) (34 1 3) (42 0 7 1 75) (22 2 12) (5 \"ae\" 91) (34 2 3) (43 7 2 0 75) (11 14 1) (22 14 15) (5 \"l\" 80) (7 90) (0 85) (10 1 3) (5 \"ne\" 89) (120 1 7 0 23) (120 2 7 0 27) (120 6 7 0 31) (22 6 12) (5 \"ae\" 91) (34 6 3) (120 6 7 6 75) (120 13 7 0 35) (22 13 12) (5 \"ae\" 91) (34 13 3) (120 13 7 13 75) (42 0 7 0 19) (10 0 1) (5 \"ne\" 89) (22 1 12) (5 \"ae\" 91) (34 1 3) (120 0 7 1 75) (37 0 6) (23 0 13) (34 0 3) (22 2 12) (5 \"ae\" 91) (1 1 2) (34 1 3) (1 6 0) (36 6 3) (145 32 13 6) (1 3 13) (22 13 6) (5 \"ne\" 91) (43 7 1 13 75) (11 14 1) (22 14 15) (5 \"l\" 80) (7 90) (0 89) (11 14 1) (22 14 15) (5 \"l\" 80) (0 90) (1 0 7) (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (2 12 5 -40) (2 13 5 -48) (21) (0 91) (9 \"rt_prim_oob\") (75)")
+         (lf-sunk-hmw (s/replace-all (s/replace-all lf-base "(1 1 2) (34 1 3) (1 6 0)" "(1 6 0)") "(5 \"ne\" 91) (43 7 1 13 75)" "(5 \"ne\" 91) (1 1 2) (34 1 3) (43 7 1 13 75)"))
+         (lf-sunk-inpl (s/replace-all (s/replace-all lf-base "(1 1 2) (34 1 3) (1 6 0)" "(1 6 0)") "(5 \"ne\" 91) (43 7 1 13 75)" "(5 \"ne\" 91) (34 2 3) (43 7 2 13 75)"))
+         (lf-sunk-bad-rt (s/replace-all lf-base "(1 1 2) (34 1 3) (1 6 0) (36 6 3) (145 32 13 6) (1 3 13) (22 13 6) (5 \"ne\" 91) (43 7 1 13 75)" "(1 2 0) (36 2 3) (145 32 13 2) (1 3 13) (22 13 2) (5 \"ne\" 91) (34 2 3) (43 7 2 13 75)"))
+         (lf-sunk-bad-rr (s/replace-all lf-base "(1 1 2) (34 1 3) (1 6 0) (36 6 3) (145 32 13 6) (1 3 13) (22 13 6) (5 \"ne\" 91) (43 7 1 13 75)" "(1 6 0) (36 6 3) (145 32 2 6) (1 3 2) (22 2 6) (5 \"ne\" 91) (1 1 2) (34 1 3) (43 7 1 2 75)"))
+         (r-sh (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-lc-fma" "--args" (cat "(((0 \"f\") " lf-sunk-hmw ") sr1 nil)")) ""))
+         (r-si (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-lc-fma" "--args" (cat "(((0 \"f\") " lf-sunk-inpl ") sr1 nil)")) ""))
+         (r-brt (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-lc-fma" "--args" (cat "(((0 \"f\") " lf-sunk-bad-rt ") sr1 nil)")) ""))
+         (r-brr (sh/exec-cmd (list comp "--call" "xa-be-x64-pp-lc-fma" "--args" (cat "(((0 \"f\") " lf-sunk-bad-rr ") sr1 nil)")) ""))
+         (ho-b0 "(air-module m (func f ((s val ((kind string))) (k i64)) -> (i64) (attrs (effects read) loop-opt) (block b0 ((s val ((kind string))) (k i64)) (= (c b1) (l.eq k (i 0))) (br c b1 b2)) (block b1 () (= (l1 i64) (l.load (type i64) s (i 6))) (jump b0 s l1)) (block b2 () (= (l2 i64) (l.load (type i64) s (i 6))) (ret l2))))")
+         (ho-ok "(air-module m (func f ((v val ((kind u8-vec))) (i i64)) -> (i64) (attrs (effects read write) loop-opt) (block a ((v val ((kind u8-vec))) (i i64)) (= (l1 i64) (l.load (type i64) v (i 3))) (= (c b1) (l.ult i l1)) (br c b no)) (block b () (= (b9 i8) (l.trunc (type i8) (i 1))) (l.storex (type i8) v i (i 1) (i 11) b9) (= (l2 i64) (l.load (type i64) v (i 3))) (= (r i64) (l.sub l2 l1)) (ret r)) (block no () (ret (i 0)))))")
+         (r-hb0 (sh/exec-cmd (list sc "--call" "xa-air-opt-r18-prop-len-raw-text" "--args" (cat "(\"" (s/replace-all ho-b0 "\"" "\\\"") "\")")) ""))
+         (r-hok (sh/exec-cmd (list sc "--call" "xa-air-opt-r18-prop-len-raw-text" "--args" (cat "(\"" (s/replace-all ho-ok "\"" "\\\"") "\")")) ""))
+         (rl-src (join-path dir "reuse_lim.aln"))
+         (rl-b1 (join-path dir "rl_o1"))
+         (rl-b2 (join-path dir "rl_o2"))
+         (_w (write-file rl-src
+               (cat "(def- mk-b ((i i64) (n i64) (acc (list str))) -> str\n"
+                    "  (if (fx>= i n) (apply cat (reverse acc)) (mk-b (fx+ i 1) n (cons (bytes-byte (fxand (fx+ (fx* i 131) 17) 255)) acc))))\n"
+                    "(def- st-lim-live ((s str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> int\n"
+                    "  (if (fx>= i lim) (u64+ (u64+ v1 v2) (u64+ v3 (u64+ v4 (u64 lim))))\n"
+                    "    (let ((p1 11400714785074694791) (p2 14029467366897019727))\n"
+                    "      (st-lim-live s (fx+ i 32) lim\n"
+                    "        (u64* (u64-rotl (u64+ v1 (u64* (bytes-u64-at s i) p2)) 31) p1)\n"
+                    "        (u64* (u64-rotl (u64+ v2 (u64* (bytes-u64-at s (fx+ i 8)) p2)) 31) p1)\n"
+                    "        (u64* (u64-rotl (u64+ v3 (u64* (bytes-u64-at s (fx+ i 16)) p2)) 31) p1)\n"
+                    "        (u64* (u64-rotl (u64+ v4 (u64* (bytes-u64-at s (fx+ i 24)) p2)) 31) p1)))))\n"
+                    "(def- sw ((b str) (n i64) (acc int)) -> int\n"
+                    "  (if (fx> n 1088) acc (sw b (fx+ n 8) (u64-xor acc (st-lim-live b (fxand n 31) n (u64 1) (u64 2) (u64 3) (u64 4))))))\n"
+                    "(def xa-cli-main () -> i64 !io (print (sw (mk-b 0 1100 nil) 320 (u64 0))) 0)\n")))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" rl-src "--bin" rl-b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" rl-src "--bin" rl-b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd (list rl-b1)) (cons nil "no b1")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd (list rl-b2)) (cons nil "no b2")))
+         (r2n5 (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX512=1" rl-b2)) (cons nil "no b2")))
+         (r2n2 (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX2=1" rl-b2)) (cons nil "no b2")))
+         (od (sh/which "objdump"))
+         (od-ok (and (stringp od) (fx> (len od) 0)))
+         (dr (if (and (fx= (at c2 0) 0) od-ok) (sh/exec-cmd (list od "-d" rl-b2) "") (vec 1 "" "")))
+         (fns (if (and od-ok (fx= (at dr 0) 0)) (split-objdump-fns (at dr 1)) nil))
+         (ch (if (pairp fns) (fn-chunk fns "st-lim-live") ""))
+         (lreg (pipe5h-sub-latch-reg (s/split-lines ch)))
+         (bad-later-loop (cat "  100:\tsub    $0x40,%rax\n  104:\tvmovdqu 0xe(%rbx,%rsi,1),%ymm0\n"
+                              "  110:\tvmovdqu 0x2e(%rbx,%rsi,1),%ymm0\n  120:\tvmovdqu 0x4e(%rbx,%rsi,1),%ymm0\n"
+                              "  140:\tadd    $0x40,%rsi\n  144:\tcmp    %rcx,%rsi\n  147:\tjl     110 <f>\n"
+                              "  160:\tadd    $0x40,%rsi\n  164:\tcmp    %rax,%rsi\n  167:\tjl     150 <f>\n"))
+         (bad-pre-hdr (cat "  100:\tsub    $0x40,%rax\n  104:\tvmovdqu 0xe(%rbx,%rsi,1),%ymm0\n"
+                           "  110:\tvmovdqu 0x2e(%rbx,%rsi,1),%ymm0\n  120:\tvmovdqu 0x4e(%rbx,%rsi,1),%ymm0\n"
+                           "  140:\tadd    $0x40,%rsi\n  144:\tcmp    %rax,%rsi\n  147:\tjl     104 <f>\n"))
+         (rl-dis-ok (and (pairp fns) (s/contains ch "vpmullq") (fx> (len lreg) 1)
+                         (equal (pipe5h-sub-latch-reg (s/split-lines bad-later-loop)) "")
+                         (equal (pipe5h-sub-latch-reg (s/split-lines bad-pre-hdr)) "")))
+         (rl-run-ok (and (car r1) (car r2) (car r2n5) (car r2n2) (fx> (len (cdr r1)) 10)
+                         (equal (cdr r2) (cdr r1)) (equal (cdr r2n5) (cdr r1)) (equal (cdr r2n2) (cdr r1))))
+         ;; Direct IR-unit pin of `xa-be-x64-st-build` `reuse-lim`:
+         ;; (a) exit-live `lim=1` (`1999`): emits BOTH `(12 1 32)` preheader sub AND `(11 1 32)` epilogue restore + AVX-512VL+DQ;
+         ;; (b) dead-on-exit `lim=1` (`1997`): emits `(12 1 32)` + AVX-512VL+DQ and omits dead `(11 1 32)`;
+         ;; (c) double-bit alias (`lim=1` in BOTH `inv-rm=131` and `ci-m` `copy-r=1`): omits `(12 1 32)`, `(11 1 32)`,
+         ;;     and `rt_has_avx512vl_dq` while non-vacuously building the unpipelined AVX2 fallback (`rt_has_avx2_fma`).
+         (st-mode "(hyb #((ld) (inv 0) (bin mul 0 1)) ((reg . 0)) 2 ((add k) (ror 33) (mul (reg . 7))))")
+         (st-pos-args (cat "(10 (jl-r 2 1 -1 -1 32 nil 1 3 14 (6 8 9 10) " st-mode " 129) 1999 1999 ((5 \"l\" 10) (22 2 1) (11 2 32)) (nil nil 100))"))
+         (st-dead-args (cat "(10 (jl-r 2 1 -1 -1 32 nil 1 3 14 (6 8 9 10) " st-mode " 129) 1999 1997 ((5 \"l\" 10) (22 2 1) (11 2 32)) (nil nil 100))"))
+         (st-neg-args (cat "(10 (jl-r 2 1 -1 1 32 nil 1 3 14 (6 8 9 10) " st-mode " 131) 1999 1999 ((5 \"l\" 10) (22 2 1) (11 2 32)) (nil nil 100))"))
+         (r-stp (sh/exec-cmd (list comp "--call" "xa-be-x64-st-build" "--args" st-pos-args) ""))
+         (r-std (sh/exec-cmd (list comp "--call" "xa-be-x64-st-build" "--args" st-dead-args) ""))
+         (r-stn (sh/exec-cmd (list comp "--call" "xa-be-x64-st-build" "--args" st-neg-args) ""))
+         (st-ir-ok (and (fx= (at r-stp 0) 0) (s/contains (at r-stp 1) "(12 1 32)") (s/contains (at r-stp 1) "(11 1 32)")
+                        (s/contains (at r-stp 1) "rt_has_avx512vl_dq")
+                        (fx= (at r-std 0) 0) (s/contains (at r-std 1) "(12 1 32)") (not (s/contains (at r-std 1) "(11 1 32)"))
+                        (s/contains (at r-std 1) "rt_has_avx512vl_dq")
+                        (fx= (at r-stn 0) 0) (not (s/contains (at r-stn 1) "(12 1 32)"))
+                        (not (s/contains (at r-stn 1) "(11 1 32)")) (not (s/contains (at r-stn 1) "rt_has_avx512vl_dq"))
+                        (s/contains (at r-stn 1) "rt_has_avx2_fma"))))
+    (fx+ (ck (and (fx= (at r-sh 0) 0) (s/contains (at r-sh 1) ".Llf_1_f_0_lp")
+                  (fx= (at r-si 0) 0) (s/contains (at r-si 1) ".Llf_1_f_0_lp")
+                  (fx= (at r-brt 0) 0) (not (s/contains (at r-brt 1) ".Llf_"))
+                  (fx= (at r-brr 0) 0) (not (s/contains (at r-brr 1) ".Llf_")))
+             "IR-unit: lc-fma accepts post-jne sunk shl (in-place + hmw) and rejects rt/rres clobber of rdst"
+             (cat (str (s/contains (at r-sh 1) ".Llf_")) "/" (str (s/contains (at r-si 1) ".Llf_")) "/"
+                  (str (not (s/contains (at r-brt 1) ".Llf_"))) "/" (str (not (s/contains (at r-brr 1) ".Llf_")))))
+         (fx+ (ck (and (fx= (at r-hb0 0) 0) (s/contains (at r-hb0 1) "(ret l2)")
+                       (fx= (at r-hok 0) 0) (s/contains (at r-hok 1) "(l.sub l1 l1)"))
+                  "IR-unit: hoist-objlen rejects block-0 backedge and still folds guarded header-safe storex"
+                  (cat (at r-hb0 1) " / " (at r-hok 1)))
+              (fx+ (ck st-ir-ok
+                       "IR-unit: Mode-5H reuse-lim pins exit-live (12 1 32)+(11 1 32)+AVX512, dead-exit omission, and non-vacuous double-alias AVX2 fallback"
+                       (if st-ir-ok "ok" (cat (at r-stp 1) " / " (at r-std 1) " / " (at r-stn 1))))
+                   (fx+ (ck rl-run-ok
+                            "x86-64 live Mode-5H reuse-lim: AVX512 == NO_AVX512 == NO_AVX2 == -O1"
+                            (if rl-run-ok "ok" (cat (cdr r1) " / " (cdr r2n5))))
+                        (if (not od-ok)
+                          (progn (print "[SKIP] live Mode-5H reuse-lim disassembly: objdump not found") 0)
+                          (ck rl-dis-ok
+                              (cat "x86-64 live Mode-5H reuse-lim disassembly: vpmullq + vmovdqu 0x4e + bound reg " lreg " sub/cmp (fail-closed objdump)")
+                              (if rl-dis-ok "ok" "MISS")))))))))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -1036,7 +1206,8 @@
            (f6 (fx+ f5 (fx+ (fx+ (check-pipe-pins alien comp dir) (check-pair-dyn-live alien comp dir))
                             (fx+ (check-lr-escapes comp)
                                  (fx+ (check-lf-rot-and-pre alien comp irv dir)
-                                      (check-u8-copy-avx2 alien comp dir)))))))
+                                      (fx+ (check-u8-copy-avx2 alien comp dir)
+                                           (check-w57-pins alien comp dir))))))))
       (if own (sh/rm-rf dir) nil)
       (if (fx= f6 0)
         (progn (print "[OK] x64_avx2_u64_loop_vec_test: ALL PASSED") 0)
