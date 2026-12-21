@@ -724,7 +724,9 @@
                 ((fx> q2 qmax) (values 0 b1 11))
                 ((fx> (fx+ b1 k) fend8) (values 0 b1 10))
                 (t (let ((u (fxor (fxshl q2 k) (rd-bits s b1 k))))
-                     (values (fxxor (fxshr u 1) (fx- (fxand u 1))) (fx+ b1 k) 0))))))))))
+                     (if (fx>= u 4294967295)
+                       (values 0 (fx+ b1 k) 11)
+                       (values (fxxor (fxshr u 1) (fx- (fxand u 1))) (fx+ b1 k) 0)))))))))))
 
   ;; Stores (next_bit, next_i) in the two trailer lanes of buf on exit from rice-fast.
   (def- rice-exit ((buf !i64-vec) (bit i64) (i i64)) -> !i64-vec

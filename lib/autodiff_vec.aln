@@ -651,6 +651,11 @@
     (if (fx>= i n) dst
       (vt-copy-ext! (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) n)))
 
+  ;; Vectorizable copy dst[doff+i] = (+0.0) + src[soff+i] for distinct vectors (canonicalizes -0.0 on VJP seeds).
+  (def- vt-copy-ext-canon! ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (vt-copy-ext-canon! (f64-vec-set dst (fx+ doff i) (f64+ 0.0 (f64-vec-ref src (fx+ soff i)))) src doff soff (fx+ i 1) n)))
+
   ;; Vectorizable same-vector copy v[doff+i] = v[soff+i] (forward, safe when doff < soff or disjoint).
   (def- vt-copy-same! ((v !f64-vec) (doff i64) (soff i64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
@@ -1779,7 +1784,7 @@
                  ((a1 !f64-vec) (vt-alloc-dense! a0 out-id olen ac mn)))
             (if (not (f64= (f64-vec-ref a1 eidx) 0.0)) a1
               (let* ((toff (f64->int (f64-vec-ref a1 (vt-st-idx ac mn out-id))))
-                     ((a2 !f64-vec) (vt-copy-ext! a1 weights toff 0 0 olen))
+                     ((a2 !f64-vec) (vt-copy-ext-canon! a1 weights toff 0 0 olen))
                      ((a3 !f64-vec) (vt-sweep-loop! a2 m v out-id ac mn eidx (vt-sum-pad8 m out-id 0))))
                 (vt-sweep-finish! a3 m v ac out-id uidx eidx))))))))
 
