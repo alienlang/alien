@@ -56,6 +56,21 @@
           obj
           (progn (print-err (cat "[FAIL] compile duplex_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
+;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--verify-ir`.
+(def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+  (let ((tgt (host-alien-target)))
+    (if (equal tgt "")
+      nil
+      (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
+                                   "--target" tgt
+                                   "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
+                                   "--out-obj" obj)
+                             "")))
+        (if (fx= (at r 0) 0)
+          obj
+          (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
 (def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
   (let* ((src (sh/path-join tmp (cat "san_probe_" tag ".c")))
@@ -64,15 +79,15 @@
          (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
     (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
-;; Build and run Pure-Alien `duplex_shim_driver.o` + thin C bridge `duplex_shim_test.c` with `extra-cc` flags.
-(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (tag str)
+;; Build and run Pure-Alien `duplex_shim_driver.o` + Typed Alien-S `adsp_native_leaf_s.o` + thin C bridge.
+(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (tag str)
                      (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !fs !fs-ro !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
            (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj
+           (srcs (list drv-obj leaf-obj
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
@@ -135,28 +150,29 @@
                                     "-ldl" "-pthread" "-o" so) ""))
              (preload (if (fx= (at ri 0) 0) so ""))
              (drv-obj (compile-driver-obj root tmp))
-             (r1 (if (null drv-obj) 1
-                   (build-and-run clang root tmp ksrc drv-obj "rt_interpose"
+             (leaf-obj (compile-leaf-s-obj root tmp))
+             (r1 (if (or (null drv-obj) (null leaf-obj)) 1
+                   (build-and-run clang root tmp ksrc drv-obj leaf-obj "rt_interpose"
                                   (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))
                                   preload nil)))
-             (r2 (if (null drv-obj) 1
-                   (build-and-run clang root tmp ksrc drv-obj "ubsan_trap"
+             (r2 (if (or (null drv-obj) (null leaf-obj)) 1
+                   (build-and-run clang root tmp ksrc drv-obj leaf-obj "ubsan_trap"
                                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil)))
              (vg (find-tool "valgrind"))
              (r3 (cond
-                   ((null drv-obj) 1)
+                   ((or (null drv-obj) (null leaf-obj)) 1)
                    ((null vg) (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0))
-                   (t (build-and-run clang root tmp ksrc drv-obj "valgrind" nil "" vg))))
+                   (t (build-and-run clang root tmp ksrc drv-obj leaf-obj "valgrind" nil "" vg))))
              (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
              (san-found (if (and (not (null san-env)) (not (equal san-env "")))
                           (if (sh/file-p san-env) san-env (find-tool san-env))
                           nil))
              (san-cc (if (not (null san-found)) san-found clang))
-             (r4 (if (null drv-obj) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj "asan_ubsan"
+             (r4 (if (or (null drv-obj) (null leaf-obj)) 1
+                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj "asan_ubsan"
                                   (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil)))
-             (r5 (if (null drv-obj) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj "tsan"
+             (r5 (if (or (null drv-obj) (null leaf-obj)) 1
+                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj "tsan"
                                   (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
              (r6 (probe-ndk root tmp))
              ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)

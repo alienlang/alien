@@ -1,0 +1,382 @@
+;;; tests/audio_rt/native_leaf_s_test.aln -- Multi-target binary audit, portable atomic disassembly check,
+;;; header parity gate, validation precedence checks, and ASan/UBSan concurrency regression suite for
+;;; `lib/audio_rt/adsp_native_leaf_s.aln` (Wave 3C Typed Alien-S C11 retirement).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or walking upward.
+(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
+
+;; Walk upward looking for `lib/audio_rt/adsp_native_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "lib/audio_rt/adsp_native_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+;; Verify ELF64 relocatable object magic, e_machine, and zero undefined symbols via `nm -u`.
+(def- verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!io !fs-ro !exec)
+  (let ((bs (read-file obj)))
+    (cond
+      ((fx< (len bs) 64) -1)
+      ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+      ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      ((null nm) 1)
+      (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+
+;; Walk Mach-O64 load commands checking LC_BUILD_VERSION platform and minos.
+(def- find-build-ver ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)) -> bool
+  (cond
+    ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) nil)
+    (t (let ((cmd (rd-u32 bs off))
+             (sz (rd-u32 bs (fx+ off 4))))
+         (cond
+           ((fx< sz 8) nil)
+           ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
+            (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos)))
+           (t (find-build-ver bs (fx+ off sz) (fx- left 1) want-plat want-minos)))))))
+
+;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, and 0 UND via `llvm-nm -u` (returns 0 ok, 1 skip, -1 fail).
+(def- verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
+  (let ((bs (read-file obj)))
+    (cond
+      ((or (fx< (len bs) 32)
+           (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228)
+                     (fx= (rd-u32 bs 12) 1) (find-build-ver bs 32 (rd-u32 bs 16) want-plat want-minos))))
+       -1)
+      ((null lnm) 1)
+      (t
+       (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+         (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
+
+;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count (>= 0).
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str))
+                        (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    skips
+    (let* ((sp (car xs))
+           (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
+           (obj (sh/path-join wd (cat "adsp_leaf_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (rc (sh/exec-cmd cmd ""))
+           (vr (if (fx= (at rc 0) 0)
+                 (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm))
+                 -1)))
+      (if (fx< vr 0)
+        (progn (print-err (cat "[FAIL] native_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+        (run-target-specs alien src wd hdr nm lnm (cdr xs) nil (fx+ skips vr))))))
+
+;; Return true iff `text` contains register name `reg` not preceded or followed by an identifier/hex char.
+(def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+  (let ((i (string-find text reg pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+             (next-i (fx+ i (len reg)))
+             (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+             (is-alnum (lambda ((c i64)) -> bool
+                         (or (and (fx>= c 48) (fx<= c 57))
+                             (and (fx>= c 65) (fx<= c 90))
+                             (and (fx>= c 97) (fx<= c 122))
+                             (fx= c 95)))))
+        (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+          t
+          (has-reg-token-p text reg (fx+ i 1)))))))
+
+;; Probe an AArch64-capable disassembler (`llvm-objdump`, `aarch64-linux-gnu-objdump`, or AArch64-enabled `objdump`).
+(def- find-a64-objdump () -> (? str) !exec
+  (if-some (lo (find-tool "llvm-objdump"))
+    lo
+    (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+      ao
+      (if-some (od (find-tool "objdump"))
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+        nil))))
+
+;; Audit x86-64 and AArch64 disassembly for lock-free 64-bit atomics and 0 AArch64 x18/x28 touches; returns -1 or skips.
+(def- audit-disasm ((wd str)) -> i64 (!io !exec)
+  (let* ((x64-r (if-some (od (or (find-tool "objdump") (find-tool "llvm-objdump")))
+                  (let* ((rx (sh/exec-cmd (list od "-d" (sh/path-join wd "adsp_leaf_x86-64-linux.o")) ""))
+                         (ox (at rx 1)))
+                    (if (and (fx= (at rx 0) 0) (s/contains ox "lock xadd"))
+                      (progn (print "[OK] native_leaf_s_test (x86-64 disasm: lock xadd)") 0)
+                      (progn (print-err "[FAIL] native_leaf_s_test: x86-64 missing lock xadd") -1)))
+                  (progn (print "[SKIP] native_leaf_s_test (x86-64 disasm): objdump/llvm-objdump not found") 1)))
+         (a64-r (if (fx< x64-r 0)
+                  -1
+                  (if-some (aod (find-a64-objdump))
+                    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "adsp_leaf_aarch64-linux.o")) ""))
+                           (oa (at ra 1))
+                           (ok (and (fx= (at ra 0) 0) (s/contains oa "ldaxr") (s/contains oa "stlxr")
+                                    (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                                    (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+                      (if ok
+                        (progn (print "[OK] native_leaf_s_test (AArch64 disasm: ldaxr/stlxr, 0 x18/x28)") 0)
+                        (progn (print-err "[FAIL] native_leaf_s_test: AArch64 missing ldaxr/stlxr or touches x18/x28") -1)))
+                    (progn (print "[SKIP] native_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))))
+    (if (or (fx< x64-r 0) (fx< a64-r 0)) -1 (fx+ x64-r a64-r))))
+
+;; Emit C11 unit + precedence + 4-thread atomic concurrency test harness covering every leaf in adsp_native_leaf_s.aln.
+(def- unit-c-source ((emit-hdr str)) -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"" emit-hdr "\"\n"
+    "#include \"native/adsp_native_leaf_s.h\"\n"
+    "#include \"native/adsp_fifo.h\"\n"
+    "#include \"native/adsp_gate.h\"\n"
+    "#include \"native/adsp_swap_rack.h\"\n\n"
+    "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n\n"
+    "static int g_bad_vt_calls = 0;\n"
+    "static uint32_t bad_abi_v(void) { return 99u; }\n"
+    "static uint32_t ok_abi_v(void) { return 1u; }\n"
+    "static uint32_t g_test_ci = 2u, g_test_co = 2u;\n"
+    "static uint32_t test_ci_fn(void) { return g_test_ci; }\n"
+    "static uint32_t test_co_fn(void) { return g_test_co; }\n"
+    "static uint64_t bad_hash(void) { g_bad_vt_calls++; return 1u; }\n"
+    "static uint32_t bad_u32(void) { g_bad_vt_calls++; return 128u; }\n"
+    "static int32_t bad_init(void *s, uint32_t sr) { (void)s; (void)sr; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_ps(void *s, uint32_t i, double v) { (void)s; (void)i; (void)v; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_ts(void *s, uint32_t i, const float *d, uint32_t n) { (void)s; (void)i; (void)d; (void)n; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_bs(void *s, uint32_t i, const double *d, uint32_t n) { (void)s; (void)i; (void)d; (void)n; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_pf(const void *s) { (void)s; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_pos(const void *s, uint32_t *p) { (void)s; (void)p; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_rp(void *s, const struct adsp_event *e, uint32_t n) { (void)s; (void)e; (void)n; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_pr(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; g_bad_vt_calls++; return 0; }\n"
+    "static int32_t bad_pi(void *s, const float *i, float *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; g_bad_vt_calls++; return 0; }\n\n"
+    "struct th_arg { struct adsp_shim_stats *st; struct adsp_swap_rack *r; uint32_t base; };\n"
+    "static void *atomic_worker(void *u) {\n"
+    "  struct th_arg *a = (struct th_arg *)u;\n"
+    "  for (uint32_t i = 0u; i < 50000u; i++) {\n"
+    "    adsp_shim_stats_record_frames(a->st, a->base + (i & 255u));\n"
+    "    (void)adsp_s_swap_telemetry_inc((uint8_t *)a->r, (int64_t)sizeof(*a->r), 480);\n"
+    "  }\n"
+    "  return NULL;\n"
+    "}\n\n"
+    "int main(void) {\n"
+    "  /* 1. SPSC FIFO edge cases + exact uint32_t wraparound across 0xFFFFFFFF -> 0 */\n"
+    "  struct adsp_spsc_fifo f; float ring[64]; float src[32]; float dst[32];\n"
+    "  for (int i = 0; i < 32; i++) src[i] = (float)(i + 1) * 0.25f;\n"
+    "  CHK(adsp_fifo_init(NULL, ring, 16u, 2u) == -1 && adsp_fifo_init(&f, NULL, 16u, 2u) == -1, 1);\n"
+    "  CHK(adsp_fifo_init(&f, ring, 1u, 2u) == -1 && adsp_fifo_init(&f, ring, 6u, 2u) == -1, 2);\n"
+    "  CHK(adsp_fifo_init(&f, ring, 16u, 0u) == -1 && adsp_fifo_init(&f, ring, 16u, 33u) == -1, 3);\n"
+    "  CHK(adsp_fifo_init(&f, ring, 16u, 2u) == 0, 4);\n"
+    "  f.wr_idx = 0xFFFFFFFCu; f.rd_idx = 0xFFFFFFFCu;\n"
+    "  CHK(adsp_fifo_push(&f, src, 10u) == 10u && f.wr_idx == 6u, 5);\n"
+    "  CHK(adsp_fifo_avail_read(&f) == 10u && adsp_fifo_avail_write(&f) == 6u, 6);\n"
+    "  CHK(adsp_fifo_pop(&f, dst, 6u) == 6u && f.rd_idx == 2u && adsp_fifo_avail_read(&f) == 4u, 7);\n"
+    "  for (int i = 0; i < 12; i++) CHK(dst[i] == src[i], 8);\n"
+    "  CHK(adsp_fifo_pop(&f, NULL, 10u) == 4u && adsp_fifo_avail_read(&f) == 0u, 9);\n"
+    "  adsp_fifo_reset(&f); CHK(f.wr_idx == 0u && f.rd_idx == 0u, 10);\n\n"
+    "  /* 2. 4-thread contention: 32-bit stats min/max CAS + 64-bit Alien-S atomic-xadd-u64! */\n"
+    "  struct adsp_shim_stats st; struct adsp_swap_rack r; memset(&r, 0, sizeof(r));\n"
+    "  adsp_shim_stats_init(&st); CHK(st.min_callback_frames == UINT32_MAX && st.max_callback_frames == 0u, 20);\n"
+    "  pthread_t th[4]; struct th_arg args[4] = {{&st,&r,100u},{&st,&r,42u},{&st,&r,500u},{&st,&r,900u}};\n"
+    "  for (int t = 0; t < 4; t++) CHK(pthread_create(&th[t], NULL, atomic_worker, &args[t]) == 0, 21);\n"
+    "  for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);\n"
+    "  CHK(st.min_callback_frames == 42u && st.max_callback_frames == 1155u && r.process_calls == 200000ull, 22);\n\n"
+    "  /* 3. Backoff, vtable abi_version-first precedence, metrics, and slab prefault */\n"
+    "  CHK(adsp_s_wait_backoff_ns(100, 150, 0, 0) == 0 && adsp_s_wait_backoff_ns(100, 200, 100, 0) == 0, 30);\n"
+    "  CHK(adsp_s_wait_backoff_ns(100, 150, 100, 0) == 1 && adsp_s_wait_backoff_ns(100, 150, 100, 64) == 50000, 31);\n"
+    "  CHK(adsp_s_wait_backoff_ns(100, 150, 100, 512) == 500000 && adsp_s_wait_backoff_ns(0, 10, 1000, 2048) == 0, 32);\n"
+    "  struct adsp_kernel_vtable bad_vt = { bad_abi_v, bad_hash, bad_u32, bad_u32, bad_u32, bad_u32, bad_u32,\n"
+    "    bad_u32, bad_u32, bad_init, bad_ps, bad_ts, bad_bs, bad_pf, bad_pos, bad_rp, bad_pr, bad_pi };\n"
+    "  g_bad_vt_calls = 0;\n"
+    "  CHK(adsp_validate_kernel_vtable(&bad_vt, ADSP_DEFAULT_H_MAX) == 0 && g_bad_vt_calls == 0, 33);\n"
+    "  CHK(adsp_s_slab_metrics_ok(128, 1024, 128) == 1 && adsp_s_slab_metrics_ok(0, 1024, 128) == 0, 34);\n"
+    "  CHK(adsp_s_slab_metrics_ok(-1, 1024, 128) == 1 && adsp_s_slab_metrics_ok(-1, 1024, 192) == 0, 35);\n"
+    "  uint8_t pbuf[8197]; memset(pbuf, 0xAA, sizeof(pbuf));\n"
+    "  CHK(adsp_s_prefault(pbuf, (int64_t)sizeof(pbuf), 1) == 0, 36);\n"
+    "  for (size_t i = 0; i < sizeof(pbuf); i++) CHK(pbuf[i] == 0u, 37);\n\n"
+    "  /* 4. Swap-rack leaf transitions, gen increment, and failed-before-vtable precedence */\n"
+    "  memset(&r, 0, sizeof(r)); r.failed = 1;\n"
+    "  CHK(adsp_swap_rack_prepare(&r, NULL, 0u) == ADSP_SWAP_ERR_TIMEOUT, 40);\n"
+    "  memset(&r, 0, sizeof(r)); uint64_t xp[2] = {0, 0};\n"
+    "  r.slots[0].sample_rate = 48000u; r.slots[0].initialized = 1;\n"
+    "  r.slots[1].sample_rate = 48000u; r.slots[1].initialized = 1;\n"
+    "  CHK(adsp_s_swap_init_check(48000, 128, 256, 2, 2) == 1 && adsp_s_swap_init_check(48000, 256, 128, 2, 2) == 0, 41);\n"
+    "  CHK(adsp_s_swap_finish_init((uint8_t *)&r, sizeof(r), xp, 128ll | (2ll << 16) | (2ll << 32), 0x1000, (int64_t)(uintptr_t)xp) == 0, 42);\n"
+    "  CHK(xp[0] == 0x1000 && xp[1] == 0x1200 && r.max_frames == 128u, 43);\n"
+    "  CHK(adsp_swap_rack_commit(&r, 64u) == ADSP_ERR_ARG && adsp_swap_rack_commit_warm(&r, 480001u) == ADSP_ERR_ARG, 44);\n"
+    "  CHK(adsp_swap_rack_commit_warm(&r, 64u) == ADSP_OK && r.swap_state == ADSP_SWAP_PENDING && r.gen == 1u, 45);\n"
+    "  CHK(adsp_swap_rack_abort(&r) == ADSP_OK && r.swap_state == ADSP_SWAP_IDLE && r.standby_ready == 1, 46);\n"
+    "  CHK(adsp_swap_rack_abort(&r) == ADSP_ERR_FULL, 47);\n"
+    "  /* 5. Full-width channels_in/channels_out overflow/high-bit saturation in prepare() */\n"
+    "  struct adsp_kernel_vtable ch_vt = { ok_abi_v, bad_hash, bad_u32, bad_u32, bad_u32, test_ci_fn, test_co_fn,\n"
+    "    bad_u32, bad_u32, bad_init, bad_ps, bad_ts, bad_bs, bad_pf, bad_pos, bad_rp, bad_pr, bad_pi };\n"
+    "  g_test_ci = 2u; g_test_co = 65538u;\n"
+    "  CHK(adsp_swap_rack_prepare(&r, &ch_vt, 48000u) == ADSP_ERR_ARG, 48);\n"
+    "  g_test_ci = 0x00020002u; g_test_co = 2u;\n"
+    "  CHK(adsp_swap_rack_prepare(&r, &ch_vt, 48000u) == ADSP_ERR_ARG, 49);\n"
+    "  g_test_ci = 2u; g_test_co = 0x80000002u;\n"
+    "  CHK(adsp_swap_rack_prepare(&r, &ch_vt, 48000u) == ADSP_ERR_ARG, 50);\n"
+    "  printf(\"[OK] native_leaf_s_test (unit + wraparound + precedence + ch-overflow + 4-thread atomics + header parity)\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Emit C11 harness compiled with -D_WIN32 exercising the _WIN32 header fallback under UBSan (wraparound + aliasing).
+(def- win32-fallback-c-source () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include \"native/adsp_native_leaf_s.h\"\n"
+    "#include \"native/adsp_fifo.h\"\n"
+    "#include \"native/adsp_swap_rack.h\"\n"
+    "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"WIN32 FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n"
+    "int main(void) {\n"
+    "  struct adsp_spsc_fifo f; float ring[64]; int64_t plan[4] = {0, 0, 0, 0};\n"
+    "  CHK(adsp_s_fifo_init((uint8_t *)&f, (int64_t)sizeof(f), (int64_t)(uintptr_t)ring, 16, 2) == 0, 1);\n"
+    "  /* Cross 0x7FFFFFFF -> 0x80000000 sign boundary with zero signed-shift UB */\n"
+    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, (int64_t)sizeof(f), 0x7FFFFFFEll, 0x7FFFFFFEll, 4ll, plan) == 1, 2);\n"
+    "  CHK((uint32_t)(plan[0] & 0xFFFFFFFFll) == 4u && (uint32_t)((uint64_t)plan[0] >> 32) == 0x80000002u, 3);\n"
+    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, (int64_t)sizeof(f), 0x80000002ll, 0x7FFFFFFEll, 4ll | (1ll << 32), plan) == 1, 4);\n"
+    "  CHK((uint32_t)(plan[0] & 0xFFFFFFFFll) == 4u && (uint32_t)((uint64_t)plan[0] >> 32) == 0x80000002u, 5);\n"
+    "  /* Exercise strict-aliasing-clean float* pointer array access in swap_finish_init & swap_proc_validate */\n"
+    "  struct adsp_swap_rack r; memset(&r, 0, sizeof(r));\n"
+    "  float xbuf[256] = {0}; float *xptrs[2] = {NULL, NULL};\n"
+    "  int64_t dims = (int64_t)(128ull | (2ull << 16) | (2ull << 32));\n"
+    "  CHK(adsp_s_swap_finish_init((uint8_t *)&r, (int64_t)sizeof(r), (uint64_t *)xptrs, dims,\n"
+    "                              (int64_t)(uintptr_t)xbuf, (int64_t)(uintptr_t)xptrs) == 0, 6);\n"
+    "  CHK(xptrs[0] == xbuf && xptrs[1] == xbuf + 128, 7);\n"
+    "  const float *ins[2] = {xbuf, xbuf + 128}; float *outs[2] = {xbuf, xbuf + 128};\n"
+    "  CHK(adsp_s_swap_proc_validate((uint8_t *)&r, (int64_t)sizeof(r), (const uint64_t *)ins, (const uint64_t *)outs, 64) == 0, 8);\n"
+    "  CHK(r.process_calls == 1ull, 9);\n"
+    "  r.xfade_total = 128u; r.xfade_pos = 0u;\n"
+    "  int64_t st = adsp_s_swap_proc_xfade_step((uint8_t *)&r, (int64_t)sizeof(r), 0, 0, 64);\n"
+    "  CHK((uint32_t)((uint64_t)st >> 32) == 64u && (uint32_t)(st & 0xFFFFFFFFll) == 16u, 10);\n"
+    "  r.xfade_total = 0xFFFFFFFFu; r.xfade_pos = 0u;\n"
+    "  int64_t st1 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, (int64_t)sizeof(r), 0, 0, 0x7FFFFFFFll);\n"
+    "  CHK((uint32_t)((uint64_t)st1 >> 32) == 0x7FFFFFFFu && (uint32_t)(st1 & 0xFFFFFFFFll) == 16u, 11);\n"
+    "  int64_t st2 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, (int64_t)sizeof(r), 0, 0, 0x80000000ll);\n"
+    "  CHK((uint32_t)((uint64_t)st2 >> 32) == 0x80000000u && (uint32_t)(st2 & 0xFFFFFFFFll) == 16u, 12);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Build and run the -D_WIN32 fallback harness under strict C11 -Wall -Wextra -Werror (+ UBSan when available).
+(def- run-win32-fallback-check ((cc str) (inc str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join wd "win32_fallback_unit.c"))
+         (bin (sh/path-join wd "win32_fallback_unit"))
+         (_ (write-file src (win32-fallback-c-source)))
+         (ub-fl (list "-g" "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+         (has-ub (probe-san cc wd ub-fl))
+         (flags (if has-ub ub-fl nil))
+         (cmd (append (list cc "-D_WIN32" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                      (append flags (list src "-o" bin))))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (print-err (cat "[FAIL] _WIN32 fallback build:\n" (at cr 2))) -1)
+      (let ((er (sh/exec-cmd (list bin) "")))
+        (if (fx= (at er 0) 0)
+          (if has-ub
+            (progn (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + strict-aliasing + UBSan)") 0)
+            (progn (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + strict-aliasing; UBSan skipped)") 1))
+          (progn (print-err (cat "[FAIL] _WIN32 fallback run:\n" (at er 1) (at er 2))) -1))))))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Determine canonical Alien host target for linking native unit checks, or "" when unsupported.
+(def- host-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+          (t ""))))
+
+;; Build and run C11 unit + ASan/UBSan + strict C99/C11 header parity checks; returns -1 on fail else skips (>=0).
+(def- run-unit-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)))
+    (if (equal htgt "")
+      (progn (print "[SKIP] native_leaf_s_test (unit+ASan): unsupported host target") 1)
+      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+        (let* ((inc (sh/path-join root "ext/audio_rt"))
+               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
+               (src (sh/path-join wd "leaf_unit.c"))
+               (_ (write-file src (unit-c-source hdr)))
+               (obj (sh/path-join wd (cat "adsp_leaf_" htgt ".o")))
+               (cfiles (list src
+                             (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                             (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                             (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
+                             obj))
+               (b-o2 (sh/path-join wd "leaf_unit_o2"))
+               (r-o2 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                                          (append cfiles (list "-pthread" "-o" b-o2))) ""))
+               (e-o2 (if (fx= (at r-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at r-o2 2))))
+               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (r-san (if (probe-san cc wd san-fl)
+                        (let* ((b-s (sh/path-join wd "leaf_unit_asan"))
+                               (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                                                        (append san-fl (append cfiles (list "-pthread" "-o" b-s)))) "")))
+                          (if (fx= (at cs 0) 0)
+                            (let ((es (sh/exec-cmd (list b-s) "")))
+                              (if (fx= (at es 0) 0)
+                                (progn (print "[OK] native_leaf_s_test (ASan + UBSan)") 0)
+                                (progn (print-err (cat "[FAIL] native_leaf_s_test ASan run:\n" (at es 1) (at es 2))) -1)))
+                            (progn (print-err (cat "[FAIL] native_leaf_s_test ASan build:\n" (at cs 2))) -1)))
+                        (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1)))
+               (r-w32 (run-win32-fallback-check cc inc wd)))
+          (cond
+            ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
+            ((or (fx< r-san 0) (fx< r-w32 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san r-w32)))))
+        (progn (print "[SKIP] native_leaf_s_test (unit+ASan): no C compiler found") 1)))))
+
+;; Entry point: compile & verify 9 targets (--verify-ir, 0 UND), audit atomics, and run unit + ASan/UBSan checks.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root (sh/cwd)))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
+         (nm (find-tool "nm"))
+         (lnm (find-tool "llvm-nm"))
+         (specs (list (vec "x86-64-linux" nil 62 0)
+                      (vec "aarch64-linux" nil 183 0)
+                      (vec "x86-64-none" nil 62 0)
+                      (vec "aarch64-none" nil 183 0)
+                      (vec "aarch64-linux-android" (list "--android-api" "29") 183 0)
+                      (vec "x86-64-linux-android" (list "--android-api" "29") 62 0)
+                      (vec "aarch64-apple-ios" (list "--minos" "17.0") 2 1114112)
+                      (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 7 1114112)
+                      (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 917504))))
+    (if (null nm) (print "[SKIP] native_leaf_s_test (ELF 0 UND): nm not found"))
+    (if (null lnm) (print "[SKIP] native_leaf_s_test (Mach-O 0 UND): llvm-nm not found"))
+    (sh/with-temp-dir "adsp-leaf-s"
+      (lambda ((tmp str)) -> i64
+        (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+               (hdr (sh/path-join wd "adsp_native_leaf_s_emit.h"))
+               (s1 (run-target-specs alien src wd hdr nm lnm specs t 0))
+               (s2 (if (fx>= s1 0) (audit-disasm wd) -1))
+               (s3 (if (fx>= s2 0) (run-unit-checks root wd hdr) -1)))
+          (cond
+            ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) 1)
+            ((fx= (fx+ s1 (fx+ s2 s3)) 0)
+             (progn (print "[PASS] native_leaf_s_test (9-target ELF64+Mach-O64, 0 UND, disasm + ASan/UBSan)") 0))
+            (t (progn (print "[PASS-WITH-SKIPS] native_leaf_s_test (9-target ELF64+Mach-O64; see [SKIP] lines above)") 0))))))))

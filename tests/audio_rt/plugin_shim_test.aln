@@ -230,11 +230,12 @@
     "}\n"))
 
 ;; Build and run the CLAP atomic note-batching regression under RT-interpose, UBSan trap, and Valgrind.
-(def- run-atomic-batch-suite ((clang str) (root str) (tmp str) (k3 str) (iso-so str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-atomic-batch-suite ((clang str) (root str) (tmp str) (k3 str) (leaf-obj str) (iso-so str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (src (sh/path-join tmp "clap_atomic_batch_test.c"))
          (_w (write-file src (clap-atomic-batch-source)))
-         (srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+         (srcs (list leaf-obj
+                     (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                      (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                      src k3))
          (b-int (sh/path-join tmp "clap_atomic_rt_interpose"))
@@ -317,42 +318,79 @@
           obj
           (progn (print-err (cat "[FAIL] compile plugin_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
+;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--verify-ir`.
+(def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+  (let ((tgt (host-alien-target)))
+    (if (equal tgt "")
+      nil
+      (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
+                                   "--target" tgt
+                                   "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
+                                   "--out-obj" obj)
+                             "")))
+        (if (fx= (at r 0) 0)
+          obj
+          (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+
+;; Check `readelf -rW` on a compiled CLAP `.so` to verify zero lazy PLT `JUMP_SLOT` relocations for `adsp_s_*`.
+(def- has-adsp-jump-slot-p ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (s/contains (car lines) "JUMP_SLOT") (s/contains (car lines) "adsp_s_")) t)
+    (t (has-adsp-jump-slot-p (cdr lines)))))
+
+;; Audit CLAP `.so` relocations for zero `adsp_s_*` PLT `JUMP_SLOT` entries (prevents `_dl_runtime_resolve` on RT thread).
+(def- audit-clap-so-relocs ((clap-so str) (tag str)) -> i64 (!io !exec)
+  (if-some (re (find-tool "readelf"))
+    (let ((r (sh/exec-cmd (list re "-rW" clap-so) "")))
+      (cond
+        ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " clap-so ":\n" (at r 2))) 1))
+        ((has-adsp-jump-slot-p (s/split-lines (at r 1)))
+         (progn (print-err (cat "[FAIL] CLAP .so (" tag ") has lazy PLT JUMP_SLOT for adsp_s_*:\n" (at r 1))) 1))
+        (t (progn (print (cat "[OK] plugin_shim_test (CLAP .so " tag ": 0 JUMP_SLOT relocations for adsp_s_*)")) 0))))
+    (progn (print (cat "[SKIP] plugin_shim_test (CLAP .so " tag " JUMP_SLOT audit): readelf not found")) 0)))
+
 ;; Build both the loadable CLAP `.so` plugin and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
-(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str)
+(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str) (leaf-obj str)
                           (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
          (bin (sh/path-join tmp (cat "plugin_shim_" tag)))
-         (so-srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+         (so-srcs (list leaf-obj
+                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                         (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                         bsrc k1 k3 k5))
          (so-cmd (append (list clang "-shared" "-fPIC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                "-Wno-unused-parameter" (cat "-I" inc))
                          (append extra-cc (append so-srcs (list "-pthread" "-lm" "-o" clap-so)))))
          (r-so (sh/exec-cmd so-cmd "")))
-    (if (not (fx= (at r-so 0) 0))
-      (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1)
-      (let* ((bin-srcs (list drv-obj
-                             (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                             (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
-                             (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
-                             (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
-                             (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")
-                             (sh/path-join root "tests/audio_rt/plugin_shim_test.c")
-                             k1 k3 k5))
-             (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                    "-Wno-unused-parameter" (cat "-I" inc))
-                              (append extra-cc (append bin-srcs (list "-ldl" "-pthread" "-lm" "-o" bin)))))
-             (r-bin (sh/exec-cmd bin-cmd "")))
-        (if (not (fx= (at r-bin 0) 0))
-          (progn (print-err (cat "[FAIL] compile plugin_shim (" tag "):\n" (at r-bin 2))) 1)
-          (let* ((run-cmd (if (equal preload "")
-                            (list bin clap-so)
-                            (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin " " clap-so))))
-                 (rr (sh/exec-cmd run-cmd "")))
-            (if (fx= (at rr 0) 0)
-              (progn (print (cat "[OK] plugin_shim_test (" tag ")")) 0)
-              (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1))))))))
+    (cond
+      ((not (fx= (at r-so 0) 0))
+       (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1))
+      ((not (fx= (audit-clap-so-relocs clap-so tag) 0)) 1)
+      (t
+       (let* ((bin-srcs (list drv-obj leaf-obj
+                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                              (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
+                              (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
+                              (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")
+                              (sh/path-join root "tests/audio_rt/plugin_shim_test.c")
+                              k1 k3 k5))
+              (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                     "-Wno-unused-parameter" (cat "-I" inc))
+                               (append extra-cc (append bin-srcs (list "-ldl" "-pthread" "-lm" "-o" bin)))))
+              (r-bin (sh/exec-cmd bin-cmd "")))
+         (if (not (fx= (at r-bin 0) 0))
+           (progn (print-err (cat "[FAIL] compile plugin_shim (" tag "):\n" (at r-bin 2))) 1)
+           (let* ((run-cmd (if (equal preload "")
+                             (list bin clap-so)
+                             (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin " " clap-so))))
+                  (rr (sh/exec-cmd run-cmd "")))
+             (if (fx= (at rr 0) 0)
+               (progn (print (cat "[OK] plugin_shim_test (" tag ")")) 0)
+               (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1)))))))))
 
 ;; Run `bin clap-so` under Valgrind `--fair-sched=yes --leak-check=full` when available.
 (def- run-valgrind ((bin str) (clap-so str)) -> i64 (!io !exec)
@@ -413,19 +451,20 @@
                          (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
                          (let* ((r-sym (audit-auv3-render-symbols clang root abs-tmp))
                                 (drv-obj (compile-driver-obj root abs-tmp))
-                                (r-int (if (null drv-obj) 1
-                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj "rt_interpose"
+                                (leaf-obj (compile-leaf-s-obj root abs-tmp))
+                                (r-int (if (or (null drv-obj) (null leaf-obj)) 1
+                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
                                                                    (cat "-Wl,-rpath," abs-tmp))
                                                              iso-so)))
-                                (r-ub (if (null drv-obj) 1
-                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj "ubsan_trap"
+                                (r-ub (if (or (null drv-obj) (null leaf-obj)) 1
+                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj "ubsan_trap"
                                                             (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                                 (r-vg (if (fx= r-ub 0)
                                         (run-valgrind (sh/path-join abs-tmp "plugin_shim_ubsan_trap")
                                                       (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so"))
                                         1))
-                                (r-ab (run-atomic-batch-suite clang root abs-tmp k3 iso-so))
+                                (r-ab (if (null leaf-obj) 1 (run-atomic-batch-suite clang root abs-tmp k3 leaf-obj iso-so)))
                                 (r-apl (probe-apple-auv3 root)))
                            (fx+ r-sym (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-ab r-apl)))))))))))))))))
       (progn (print "[SKIP] plugin_shim_test: clang not found") 0)))))

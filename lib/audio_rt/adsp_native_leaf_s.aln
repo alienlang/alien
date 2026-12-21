@@ -1,0 +1,178 @@
+;;; AlienAudio RT Typed Alien-S zero-GC native leaf module (`lib/audio_rt/adsp_native_leaf_s.aln`).
+;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 ELF64 & Mach-O64
+;;; with zero GC, zero locks, zero syscalls, zero UND symbols, and strict 64-bit matching-width atomics.
+
+;; Validate and initialize struct adsp_spsc_fifo metadata (buf@0, cap@8, chans@12, mask@16); returns 0 or -1.
+(def adsp_s_fifo_init ((f (slice u8 mut)) (backing_addr i64) (cap_frames i64) (chans i64)) -> i64
+  (if (or (< (len f) 384) (= backing_addr 0) (< cap_frames 2) (> cap_frames 2147483648)) (return -1))
+  (if (or (!= (bit-and cap_frames (- cap_frames 1)) 0) (< chans 1) (> chans 32)) (return -1))
+  (put-u64! f 0 backing_addr)
+  (put-u32! f 8 cap_frames)
+  (put-u32! f 12 chans)
+  (put-u32! f 16 (- cap_frames 1))
+  (return 0))
+
+;; Plan SPSC ring push (is_pop=0) or pop (is_pop=1); nf_pop = n_frames | (is_pop<<32). Writes out[0..3]; returns 1 iff take>0.
+(def adsp_s_fifo_plan ((f (slice u8)) (wr i64) (rd i64) (nf_pop i64) (out (ptr i64 mut))) -> i64
+  (let ((n_frames i64 (bit-and nf_pop 4294967295))
+        (is_pop i64 (shr nf_pop 32)))
+    (if (or (< (len f) 384) (<= n_frames 0) (ptr-null? out)) (return 0))
+    (let* ((cap i64 (load-u32 f 8)) (ch i64 (load-u32 f 12)) (mask i64 (load-u32 f 16))
+           (used i64 (bit-and (- wr rd) 4294967295))
+           (avail i64 (if (= is_pop 0) (if (>= used cap) 0 (- cap used)) used))
+           (take i64 (if (< n_frames avail) n_frames avail))
+           (idx i64 (if (= is_pop 0) wr rd))
+           (start i64 (bit-and idx mask)))
+      (if (or (< cap 2) (< ch 1) (<= take 0) (>= start cap)) (return 0))
+      (let* ((first0 i64 (- cap start))
+             (first i64 (if (> first0 take) take first0))
+             (nidx i64 (bit-and (+ idx take) 4294967295)))
+        (ptr-put-i64! out 0 (bit-or take (shl nidx 32)))
+        (ptr-put-i64! out 1 (* start ch))
+        (ptr-put-i64! out 2 (* first ch))
+        (ptr-put-i64! out 3 (* (- take first) ch))
+        (return 1)))))
+
+;; Initialize struct adsp_shim_stats (sizeof=96): zero 11 u64 counters and set min=UINT32_MAX, max=0 at @88.
+(def adsp_s_shim_stats_init ((st (slice u8 mut))) -> i64
+  (if (< (len st) 96) (return -1))
+  (let ((off i64 0)) (while (< off 88) (put-u64! st off 0) (set! off (+ off 8))))
+  (put-u32! st 88 4294967295)
+  (put-u32! st 92 0)
+  (return 0))
+
+;; Compute bounded quiescence backoff step: 0=timed out, 1=yield, 50000=50us sleep, 500000=500us sleep.
+(def adsp_s_wait_backoff_ns ((start_ns i64) (now_ns i64) (timeout_ns i64) (iter i64)) -> i64
+  (if (= timeout_ns 0) (return 0))
+  (if (and (u> start_ns 0) (u>= now_ns start_ns) (u>= (- now_ns start_ns) timeout_ns)) (return 0))
+  (if (and (or (= start_ns 0) (u< now_ns start_ns)) (u>= iter 2048)) (return 0))
+  (if (u< iter 64) (return 1))
+  (if (u< iter 512) (return 50000))
+  (return 500000))
+
+;; Return 1 iff all 18 function pointers in struct adsp_kernel_vtable (144 B) are non-null and h_max valid.
+(def adsp_s_vtable_ptrs_ok ((vt (slice u8)) (h_max i64)) -> i64
+  (if (or (< (len vt) 144) (<= h_max 0) (> h_max 65536)) (return 0))
+  (let ((off i64 0))
+    (while (< off 144) (if (= (load-u64 vt off) 0) (return 0)) (set! off (+ off 8))))
+  (return 1))
+
+;; Return 1 iff slab size (1..64MiB) and pow2 align (128..64MiB) are valid; when mf>=0 also check mf in 1..4096.
+(def adsp_s_slab_metrics_ok ((mf i64) (sb i64) (sa i64)) -> i64
+  (if (and (>= mf 0) (or (< mf 1) (> mf 4096))) (return 0))
+  (if (or (< sb 1) (> sb 67108864) (< sa 128) (> sa 67108864) (!= (bit-and sa (- sa 1)) 0)) (return 0))
+  (return 1))
+
+;; Optionally zero buffer (zero_all!=0) and volatile-touch every 4096-byte page plus final byte to prefault.
+(def adsp_s_prefault ((buf (slice u8 mut)) (zero_all i64)) -> i64
+  (let ((n i64 (len buf)))
+    (if (<= n 0) (return 0))
+    (if (!= zero_all 0)
+      (let ((i i64 0))
+        (while (<= (+ i 32) n)
+          (put-u64! buf i 0) (put-u64! buf (+ i 8) 0) (put-u64! buf (+ i 16) 0) (put-u64! buf (+ i 24) 0)
+          (set! i (+ i 32)))
+        (while (<= (+ i 8) n) (put-u64! buf i 0) (set! i (+ i 8)))
+        (while (< i n) (put! buf i 0) (set! i (+ i 1)))))
+    (let ((off i64 0)) (while (< off n) (mmio-put-u8! buf off 0) (set! off (+ off 4096))))
+    (mmio-put-u8! buf (- n 1) 0)
+    (return 0)))
+
+;; Validate swap rack init arguments (sample_rate, max_frames, vt_max_frames, ch_in, ch_out); returns 1 or 0.
+(def adsp_s_swap_init_check ((sr i64) (mf i64) (vt_mf i64) (ci i64) (co i64)) -> i64
+  (return (if (or (<= sr 0) (<= mf 0) (> mf 4096) (< vt_mf mf) (<= co 0) (> co 256) (< ci 0) (> ci 256)) 0 1)))
+
+;; Populate planar xfade_ptrs[0..ch_out) and write immutable rack metadata (dims = mf|(ci<<16)|(co<<32)).
+(def adsp_s_swap_finish_init ((r (slice u8 mut)) (xptrs (ptr u64 mut)) (dims i64) (xb i64) (xp i64)) -> i64
+  (if (or (< (len r) 496) (ptr-null? xptrs)) (return -1))
+  (let* ((mf i64 (bit-and dims 65535)) (ci i64 (bit-and (shr dims 16) 65535))
+         (co i64 (bit-and (shr dims 32) 65535)) (stride i64 (shl mf 2)) (c i64 0))
+    (while (< c co) (ptr-put-u64! xptrs c (+ xb (* c stride))) (set! c (+ c 1)))
+    (put-u32! r 384 mf) (put-u32! r 388 ci) (put-u32! r 392 co)
+    (put-u64! r 400 xb) (put-u64! r 408 xp)
+    (return 0)))
+
+;; Apply control-thread DONE reclaim to ctrl_active_idx@432 and standby_ready@436; returns 1 if valid else 0.
+(def adsp_s_swap_reclaim_apply ((r (slice u8 mut)) (act i64)) -> i64
+  (if (or (< (len r) 496) (= (load-u32 r 384) 0) (!= (load-u32 r 440) 0)) (return 0))
+  (let* ((a i64 (bit-and act 1)) (sb_init i64 (load-u32 r (+ (* (- 1 a) 192) 184))))
+    (put-u32! r 432 a) (put-u32! r 436 (if (!= sb_init 0) 1 0))
+    (return 1)))
+
+;; Validate control-thread commit (warm=0|1), optional DONE reclaim, and publish req_xfade_frames@428.
+(def adsp_s_swap_commit_prep ((r (slice u8 mut)) (xfade_frames i64) (warm i64) (st0 i64) (act0 i64)) -> i64
+  (if (or (< (len r) 496) (< xfade_frames 0) (= (load-u32 r 384) 0)) (return -2))
+  (if (!= (load-u32 r 440) 0) (return -7))
+  (let* ((cact0 i64 (bit-and (load-u32 r 432) 1)) (sr i64 (load-u32 r (+ (* cact0 192) 168)))
+         (max0 i64 (* sr 10)) (max_xf i64 (if (u> max0 16777216) 16777216 max0)) (st i64 st0))
+    (if (u> xfade_frames max_xf) (return -2))
+    (if (and (!= warm 0) (= st 3))
+      (let* ((a i64 (bit-and act0 1)) (si i64 (load-u32 r (+ (* (- 1 a) 192) 184))))
+        (put-u32! r 432 a) (put-u32! r 436 (if (!= si 0) 1 0)) (set! st 0)))
+    (if (!= st 0) (return -3))
+    (let* ((cact i64 (bit-and (load-u32 r 432) 1)) (sb_init i64 (load-u32 r (+ (* (- 1 cact) 192) 184))))
+      (if (or (and (= warm 0) (= (load-u32 r 436) 0)) (= sb_init 0)) (return -2))
+      (put-u32! r 428 (bit-and xfade_frames 4294967295))
+      (put-u32! r 436 0)
+      (return 0))))
+
+;; Validate control standby op; flags = mode|(st<<8)|(new_ci<<16)|(new_co<<32), mode 0=param, 1=free, 2=prepare.
+(def adsp_s_swap_ctrl_standby ((r (slice u8)) (flags i64) (sr i64) (new_mf i64)) -> i64
+  (if (< (len r) 496) (return -2))
+  (if (!= (load-u32 r 440) 0) (return -7))
+  (let* ((mf i64 (load-u32 r 384)) (mode i64 (bit-and flags 255)) (st i64 (bit-and (shr flags 8) 255))
+         (new_ci i64 (bit-and (shr flags 16) 65535)) (new_co i64 (bit-and (shr flags 32) 65535)))
+    (if (= mf 0) (return -2))
+    (if (and (= mode 2) (or (<= sr 0) (!= new_ci (load-u32 r 388)) (!= new_co (load-u32 r 392)) (< new_mf mf))) (return -2))
+    (if (!= st 0) (return -3))
+    (let* ((cact i64 (bit-and (load-u32 r 432) 1)) (sb i64 (- 1 cact)))
+      (if (and (= mode 2) (!= sr (load-u32 r (+ (* cact 192) 168)))) (return -6))
+      (if (and (= mode 0) (or (= (load-u32 r 436) 0) (= (load-u32 r (+ (* sb 192) 184)) 0))) (return -2))
+      (return sb))))
+
+;; RT-thread entry validation + atomic 64-bit process_calls/process_errors; returns -2(0f), -3(arg), -1(arg+zero), 0(ok).
+(def adsp_s_swap_proc_validate ((r (slice u8 mut)) (ins (ptr u64)) (outs (ptr u64)) (frames i64)) -> i64
+  (if (< (len r) 496) (return -3))
+  (let ((mf i64 (load-u32 r 384)))
+    (if (= mf 0) (return -3))
+    (if (= frames 0) (return -2))
+    (if (or (< frames 0) (> frames mf) (ptr-null? outs))
+      (let ((_pe i64 (atomic-xadd-u64! r 488 1))) (return -3)))
+    (let ((co i64 (load-u32 r 392)) (ci i64 (load-u32 r 388)) (c i64 0))
+      (while (< c co)
+        (if (= (ptr-load-u64 outs c) 0) (let ((_pe i64 (atomic-xadd-u64! r 488 1))) (return -1)))
+        (set! c (+ c 1)))
+      (if (> ci 0)
+        (progn
+          (if (ptr-null? ins) (let ((_pe i64 (atomic-xadd-u64! r 488 1))) (return -1)))
+          (set! c 0)
+          (while (< c ci)
+            (if (= (ptr-load-u64 ins c) 0) (let ((_pe i64 (atomic-xadd-u64! r 488 1))) (return -1)))
+            (set! c (+ c 1))))))
+    (let ((_pc i64 (atomic-xadd-u64! r 480 1))) (return 0))))
+
+;; RT-thread crossfade post-kernel decision + 64-bit atomic telemetry; returns 1(rollback), 2(promote), 3(fault), or blend.
+(def adsp_s_swap_proc_xfade_step ((r (slice u8 mut)) (rc_old i64) (rc_new i64) (frames i64)) -> i64
+  (if (< (len r) 496) (return 3))
+  (if (and (!= rc_new 0) (= rc_old 0)) (let ((_se i64 (atomic-xadd-u64! r 464 1))) (return 1)))
+  (if (and (!= rc_old 0) (= rc_new 0))
+    (let* ((_sc i64 (atomic-xadd-u64! r 456 1)) (_se i64 (atomic-xadd-u64! r 464 1))) (return 2)))
+  (if (and (!= rc_old 0) (!= rc_new 0))
+    (let* ((_pe i64 (atomic-xadd-u64! r 488 1)) (_se i64 (atomic-xadd-u64! r 464 1))) (return 3)))
+  (let* ((xtot i64 (load-u32 r 444)) (xpos i64 (load-u32 r 448))
+         (rem i64 (if (> xtot xpos) (- xtot xpos) 0)) (fade_n i64 (if (< frames rem) frames rem)))
+    (return (bit-or (shl fade_n 32) (+ xpos 16)))))
+
+;; RT-thread crossfade completion: advance xfade_pos@448, atomic-add 64-bit telemetry, return 1 iff finished.
+(def adsp_s_swap_proc_xfade_done ((r (slice u8 mut)) (fade_n i64)) -> i64
+  (if (< (len r) 496) (return 0))
+  (let* ((npos i64 (+ (load-u32 r 448) fade_n)) (xtot i64 (load-u32 r 444))
+         (_xsr i64 (atomic-xadd-u64! r 472 fade_n)))
+    (put-u32! r 448 npos)
+    (if (>= npos xtot) (let ((_sc i64 (atomic-xadd-u64! r 456 1))) (return 1)))
+    (return 0)))
+
+;; Atomically increment 64-bit telemetry counter in struct adsp_swap_rack at byte offset off (456..488).
+(def adsp_s_swap_telemetry_inc ((r (slice u8 mut)) (off i64)) -> i64
+  (if (or (< (len r) 496) (< off 456) (> off 488) (!= (bit-and off 7) 0)) (return -1))
+  (let ((_prev i64 (atomic-xadd-u64! r off 1))) (return 0)))
