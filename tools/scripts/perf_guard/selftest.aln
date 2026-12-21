@@ -394,7 +394,10 @@
            (sq-only1 (pgm/select-quiet-cpus (list cpu) bm-cpu0 4)) (sq-pref (if cpu2-non0-core (pgm/select-quiet-cpus (list 0 cpu2) bm-cpu0 4) sq-only1))
            (tk-spec (pgm/stage2-task-spec (mk-stage2-cfg td w0 "/bin/true" "" tbin (list cpu)) 2))
            (f1 (->> f (st-check (and (not (pgc/member-str "stage2_self" (pgc/compile-ids (pgc/compile-catalog)))) (eq (at tk-spec 5) t) (eq (at tk-spec 6) t)
-                                (equal (at tk-spec 1) "c:stage2_self:2") (equal (at tk-spec 3) (pgm/single-compile-env))
+                                (equal (at tk-spec 1) "c:stage2_self:2")
+                                (equal (at tk-spec 2) (list "/bin/true" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "src/xa_compiler_all.aln" "--out-elf"
+                                                            (cat w0 "/stage2_self.r2.elf") "--" "--compiler-host"))
+                                (equal (at tk-spec 3) (pgm/single-compile-env))
                                 (fx= (pgm/stage2-rep-count (mk-stage2-cfg td w0 "" "" "" nil)) 1) (equal (at sq-only0 0) (list 0)) (equal (at sq-only1 0) (list cpu))
                                 (equal (at sq-pref 0) (list (if cpu2-non0-core cpu2 cpu))) (fx= (pgm/parse-rss-kb "900000\n") 900000)
                                 (fx= (pgm/parse-rss-kb "900000junk\n") -1) (fx= (pgm/parse-rss-kb "9,00,000\n") -1) (fx= (pgm/parse-rss-kb "0") -1)
