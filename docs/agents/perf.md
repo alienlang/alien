@@ -1,6 +1,6 @@
 # Performance, Benchmarking & Optimization Playbook
 
-Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this playbook for any runtime, stdlib, compiler-optimization, or benchmark workstream.
+Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this playbook for any runtime, stdlib, compiler-optimization, or benchmark workstream (pair with [`tv-for-optimizers.md`](tv-for-optimizers.md) when validating compiler/optimizer/backend changes via `--check-alloc`, `--check-reshape`, `--verify-compile`, or `make test-tv-x86`).
 
 ## 1. The `#1` Performance Mandate & Proven-Ceiling Discipline
 

@@ -2028,14 +2028,32 @@ theorem exploit_tier2_lock_mod3_and_pmovmskb_mem_neg :
     let badLockXchg    : List UInt8 := [0xF0, 0x48, 0x87, 0xC8]
     let badPmovmskbMem : List UInt8 := [0x66, 0x0F, 0xD7, 0x00]
     let badSsePrefix   : List UInt8 := [0xF2, 0x0F, 0x6F, 0xC0]
+    let okPunpcklbw    : List UInt8 := [0x66, 0x0F, 0x60, 0xC0]
+    let badPunpckF2    : List UInt8 := [0xF2, 0x0F, 0x60, 0xC0]
+    let badPunpckF3    : List UInt8 := [0xF3, 0x0F, 0x60, 0xC0]
     let badStub : GroundedRuntimeStub :=
       { sym := "rt_w1x_find_byte_sse", codeVA := 0x400180#64
       , expectedBytes := badPmovmskbMem ++ [0xC3] }
+    let okMmapLeaf : GroundedRuntimeStub :=
+      { sym := "rt_w1s_mmap_or_drain", codeVA := 0x400180#64
+      , expectedBytes := okPunpcklbw ++ [0xC3] }
+    let badMmapLeaf : GroundedRuntimeStub :=
+      { sym := "rt_w1s_mmap_or_drain", codeVA := 0x400180#64
+      , expectedBytes := badPunpckF2 ++ [0xC3] }
     decodeTier2Step badLockCmpxchg = none ∧
     decodeTier2Step badLockXchg = none ∧
     decodeTier2Step badPmovmskbMem = none ∧
     decodeTier2Step badSsePrefix = none ∧
-    checkStubTemplate badStub = false := ⟨rfl, rfl, rfl, rfl, rfl⟩
+    decodeTier2Step okPunpcklbw = some (.normal, 4) ∧
+    decodeTier2Step badPunpckF2 = none ∧
+    decodeTier2Step badPunpckF3 = none ∧
+    (lookupRuntimeTemplate "rt_w1s_mmap_or_drain").tier = .tier2Contracted ∧
+    (lookupRuntimeTemplate "rt_w1s_old_map_to").tier = .tier2Contracted ∧
+    (lookupRuntimeTemplate "rt_w1s_bogus_unknown").tier = .tier1Decoded ∧
+    checkStubTemplate badStub = false ∧
+    checkStubTemplate okMmapLeaf = true ∧
+    checkStubTemplate badMmapLeaf = false :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 -- R7-11 (Claude M-1): Stack-imbalance and return-address-overwrite gadgets (`push rax; ret`,
 -- `push r11; ret`, `add rsp, 8; ret`, and `mov [rsp], rax; ret`) MUST ALL be rejected on both
