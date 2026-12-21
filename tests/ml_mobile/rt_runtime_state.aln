@@ -1,11 +1,13 @@
 ;;; tests/ml_mobile/rt_runtime_state.aln -- Native Alien FFI test harness retiring runtime_harness.c's
 ;;; --state (state machine transitions, NaN poisoning + partial-chunk & direct reset(0) recovery,
-;;; ampk_verify_hash 1-bit tamper, seek/seq/FIFO framing, force_tier, backend/stub checks) and
+;;; ampk_verify_hash 1-bit tamper, seek/seq/FIFO framing, force_tier, backend/stub checks),
 ;;; --admission (budget, ceiling, double-subtraction, mid-flight cgroup limit, mapped B_cg, clean
-;;; ledger, and mountinfo 4096 B cgroup2 boundary regression).
+;;; ledger, and mountinfo 4096 B cgroup2 boundary regression), and --pool-audit (64-bit dynamic
+;;; cursor near UINT32_MAX, stack/alignment/NULL-fn guards, exact seen-once & error propagation,
+;;; idempotent destroy, and post-destroy fallback).
 ;;; Compiled natively with --strict-types --caps ffi,io,fs across x86-64-linux, aarch64-linux,
-;;; and aarch64-apple-darwin, linked against ext/ml_mobile/*.o by test_runtime.aln and
-;;; tests/run_sanitizers_test.aln.
+;;; and aarch64-apple-darwin, linked against ext/ml_mobile/*.o + runtime_harness.c by
+;;; test_runtime.aln and tests/run_sanitizers_test.aln.
 
 (import rt_ffi_common :as fc)
 
@@ -14,6 +16,7 @@
 (extern-c c-fwrite "fwrite" ((buf c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
 (extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
 (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-posix-memalign "posix_memalign" ((memptr c-ptr) (align u64) (sz u64)) -> i32)
 
 (extern-c c-verify-hash "ampk_verify_hash" ((rd c-ptr) (err c-ptr)) -> i32)
 (extern-c c-budget "ampk_budget" ((rd c-ptr) (opts c-ptr) (bi c-ptr) (err c-ptr)) -> i32)
@@ -41,6 +44,13 @@
 (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-res c-ptr) (out-cg c-ptr)) -> void)
 (extern-c c-find-cg2-mount-fd "ampk_test_find_cgroup2_mount_fd"
   ((fd i32) (mnt c-ptr) (mnt-cap u64) (root c-ptr) (root-cap u64)) -> i32)
+(extern-c c-pool-struct-bytes "ampk_pool_struct_bytes" ((nt u32)) -> u64)
+(extern-c c-pool-init "ampk_pool_init"
+  ((mem c-ptr) (nt u32) (stack-bytes u64) (disable-pin i32) (out-used c-ptr)) -> i32)
+(extern-c c-pool-run "ampk_pool_run" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
+(extern-c c-pool-run-dyn "ampk_pool_run_dyn" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
+(extern-c c-pool-destroy "ampk_pool_destroy" ((pool c-ptr)) -> void)
+(extern-c c-pool-audit-cb "mlm_pool_audit_cb" ((kind u32)) -> c-ptr)
 
 ;; AMPK status codes (ext/ml_mobile/ampk.h) and header-pinned constants (verified by test_runtime.aln).
 (def- err-ok () -> i64 0)
@@ -51,6 +61,7 @@
 (def- err-nonfinite () -> i64 5)
 (def- ampk-margin-floor () -> i64 33554432)
 (def- ampk-prefix-bytes () -> i64 1152)
+(def- ampk-min-worker-stack () -> i64 65536)
 
 ;; Build a process-unique scratch path alongside base so parallel sanitizer jobs never collide.
 (def- pid-scratch-path ((base str) (suffix str)) -> str (!ffi)
@@ -648,12 +659,171 @@
         (fc/xfree raw)
         rc))))
 
+;; Run one huge-cursor check (static when dyn=0, dynamic when dyn=1) near UINT32_MAX.
+;; Plain FFI reads/resets of hc/ec/post are race-free only outside an active ampk_pool_run* call:
+;; ampk_pool_run* observes every worker's seq_cst done_gen and executes an acquire fence before returning.
+(def- pool-check-huge-one ((mem int) (nt i64) (tot i64) (dyn i64) (cb-huge int) (hc int)) -> bool (!io !ffi)
+  (ffi-memset hc 0 24)
+  (ffi-write-i32 hc 16 tot)
+  (let* ((w-ok (fx= (ffi-read-u32 hc 16) tot))
+         (rc (if (fx= dyn 1) (c-pool-run-dyn mem tot cb-huge hc) (c-pool-run mem tot cb-huge hc)))
+         (got (ffi-read-u64 hc 0))
+         (calls (ffi-read-u64 hc 8)))
+    (if (and w-ok (fx= rc (err-ok)) (= got tot) (> calls 0))
+      t
+      (progn
+        (print-err (cat "[FAIL] pool-audit: huge dyn=" (cat (str dyn) (cat " nt=" (cat (str nt)
+                   (cat " total=" (cat (str tot) (cat " rc=" (cat (str rc) (cat " got=" (str got)))))))))))
+        nil))))
+
+;; Verify static + dynamic 64-bit cursors across all near-UINT32_MAX totals.
+(def- pool-check-huge-all ((mem int) (nt i64) (totals (list i64)) (cb-huge int) (hc int)) -> bool (!io !ffi)
+  (if (null totals)
+    t
+    (let ((tot (car totals)))
+      (if (and (pool-check-huge-one mem nt tot 0 cb-huge hc)
+               (pool-check-huge-one mem nt tot 1 cb-huge hc))
+        (pool-check-huge-all mem nt (cdr totals) cb-huge hc)
+        nil))))
+
+;; Return the first slot index in [0..63] whose count differs from expected (1 for k < tot, 0 for k >= tot), or -1.
+(def- pool-find-bad-seen ((ec int) (k i64) (tot i64)) -> i64 (!ffi)
+  (if (fx>= k 64)
+    -1
+    (let ((v (ffi-read-u32 ec (fx* k 4)))
+          (want (if (fx< k tot) 1 0)))
+      (if (fx= v want) (pool-find-bad-seen ec (fx+ k 1) tot) k))))
+
+;; Run exact seen-once coverage + fail_item=total-1 NONFINITE propagation for one small total and mode.
+(def- pool-check-exact-one ((mem int) (nt i64) (tot i64) (dyn i64) (cb-ex int) (ec int)) -> bool (!io !ffi)
+  (ffi-memset ec 0 264)
+  (ffi-write-i32 ec 256 tot)
+  (ffi-write-i32 ec 260 -1)
+  (let* ((sent-ok (fx= (ffi-read-u32 ec 260) 4294967295))
+         (rc1 (if (fx= dyn 1) (c-pool-run-dyn mem tot cb-ex ec) (c-pool-run mem tot cb-ex ec)))
+         (bad-k (if (and sent-ok (fx= rc1 (err-ok))) (pool-find-bad-seen ec 0 tot) -2)))
+    (if (not (fx= bad-k -1))
+      (let ((slot-msg (if (fx>= bad-k 0)
+                        (cat " slot=" (cat (str bad-k) (cat " got=" (str (ffi-read-u32 ec (fx* bad-k 4))))))
+                        ""))
+            (meta (cat " sent-ok=" (if sent-ok "1" "0"))))
+        (print-err (cat "[FAIL] pool-audit: exact dyn=" (cat (str dyn) (cat " nt=" (cat (str nt)
+                   (cat " n=" (cat (str tot) (cat " rc=" (cat (str rc1) (cat meta slot-msg))))))))))
+        nil)
+      (progn
+        (ffi-memset ec 0 264)
+        (ffi-write-i32 ec 256 tot)
+        (ffi-write-i32 ec 260 (fx- tot 1))
+        (let ((rc2 (if (fx= dyn 1) (c-pool-run-dyn mem tot cb-ex ec) (c-pool-run mem tot cb-ex ec))))
+          (if (fx= rc2 (err-nonfinite))
+            t
+            (progn
+              (print-err (cat "[FAIL] pool-audit: err prop dyn=" (cat (str dyn) (cat " nt=" (cat (str nt)
+                         (cat " n=" (cat (str tot) (cat " rc=" (str rc2)))))))))
+              nil)))))))
+
+;; Run exact coverage + error propagation for static and dynamic modes across all small item counts.
+(def- pool-check-exact-all ((mem int) (nt i64) (smalls (list i64)) (cb-ex int) (ec int)) -> bool (!io !ffi)
+  (if (null smalls)
+    t
+    (let ((n (car smalls)))
+      (if (and (pool-check-exact-one mem nt n 0 cb-ex ec)
+               (pool-check-exact-one mem nt n 1 cb-ex ec))
+        (pool-check-exact-all mem nt (cdr smalls) cb-ex ec)
+        nil))))
+
+;; Audit one worker thread count nt (init, NULL-fn guards, huge/small runs, double destroy, fallback).
+(def- pool-check-nt-one ((mem int) (nt i64) (cb-huge int) (cb-noop int) (cb-ex int)
+                         (hc int) (ec int) (post int)) -> bool (!io !ffi)
+  (if (not (fx= (c-pool-init mem nt (ampk-min-worker-stack) 1 (ffi-null-ptr)) (err-ok)))
+    (progn (print-err (cat "[FAIL] pool-audit: init nt=" (str nt))) nil)
+    (let* ((null-ok
+             (if (and (fx= (c-pool-run mem 16 (ffi-null-ptr) (ffi-null-ptr)) (err-arg))
+                      (fx= (c-pool-run-dyn mem 16 (ffi-null-ptr) (ffi-null-ptr)) (err-arg)))
+               t
+               (progn (print-err "[FAIL] pool-audit: NULL fn on active pool accepted") nil)))
+           (totals (list 4294967295 4294967294 4294967041))
+           (smalls (list 1 2 3 5 9 37))
+           (huge-ok (and null-ok (pool-check-huge-all mem nt totals cb-huge hc)))
+           (ex-ok (and huge-ok (pool-check-exact-all mem nt smalls cb-ex ec))))
+      ;; Always destroy active pool before returning; test idempotent second destroy and post-destroy fallback.
+      (c-pool-destroy mem)
+      (c-pool-destroy mem)
+      (if (not ex-ok)
+        nil
+        (progn
+          (ffi-write-u64 post 0 0)
+          (let ((rc (c-pool-run mem 37 cb-noop post)))
+            (if (and (fx= rc (err-ok)) (= (ffi-read-u64 post 0) 37))
+              t
+              (progn (print-err "[FAIL] pool-audit: post-destroy fallback failed") nil))))))))
+
+;; Run pool-audit across all worker counts {2, 4, 8}.
+(def- pool-check-nts ((mem int) (nts (list i64)) (cb-huge int) (cb-noop int) (cb-ex int)
+                      (hc int) (ec int) (post int)) -> bool (!io !ffi)
+  (cond
+    ((null nts) t)
+    ((pool-check-nt-one mem (car nts) cb-huge cb-noop cb-ex hc ec post)
+     (pool-check-nts mem (cdr nts) cb-huge cb-noop cb-ex hc ec post))
+    (t nil)))
+
+;; Verify an invalid ampk_pool_init returns AMPK_ERR_ARG; if it unexpectedly succeeds, destroy it before freeing mem.
+(def- pool-check-neg-init ((addr int) (stack-bytes i64) (msg str)) -> bool (!io !ffi)
+  (let ((rc (c-pool-init addr 2 stack-bytes 1 (ffi-null-ptr))))
+    (if (fx= rc (err-arg))
+      t
+      (progn
+        (if (fx= rc (err-ok)) (c-pool-destroy addr) nil)
+        (print-err msg)
+        nil))))
+
+;; Run --pool-audit: alignment/stack/NULL-fn guards, 64-bit dynamic cursor, exact coverage, and destroy.
+(def- run-pool-audit () -> i64 (!io !ffi)
+  (let* ((sz (c-pool-struct-bytes 8))
+         (mem-out (fc/xalloc 8))
+         (hc (fc/xalloc 24))
+         (ec (fc/xalloc 264))
+         (post (fc/xalloc 8))
+         (cb-huge (c-pool-audit-cb 0))
+         (cb-noop (c-pool-audit-cb 1))
+         (cb-ex (c-pool-audit-cb 2))
+         (cb-bad (c-pool-audit-cb 3))
+         (al-rc (if (or (= mem-out 0) (= hc 0) (= ec 0) (= post 0) (= sz 0))
+                  1
+                  (c-posix-memalign mem-out 64 (+ sz 64))))
+         (mem (if (and (= al-rc 0) (not (= mem-out 0))) (ffi-read-ptr mem-out 0) 0))
+         (ok
+           (cond
+             ((= sz 0)
+              (progn (print-err "[FAIL] pool-audit: pool struct size is 0") nil))
+             ((or (= mem 0) (= hc 0) (= ec 0) (= post 0))
+              (progn (print-err "[FAIL] pool-audit: allocation failed") nil))
+             ((or (= cb-huge 0) (= cb-noop 0) (= cb-ex 0) (not (= cb-bad 0))
+                  (= cb-huge cb-noop) (= cb-huge cb-ex) (= cb-noop cb-ex))
+              (progn (print-err "[FAIL] pool-audit: invalid callback table") nil))
+             ((not (pool-check-neg-init (ffi-ptr-add mem 8) (ampk-min-worker-stack)
+                                        "[FAIL] pool-audit: misaligned mem accepted"))
+              nil)
+             ((not (pool-check-neg-init mem 16384 "[FAIL] pool-audit: undersized stack accepted"))
+              nil)
+             ((not (fx= (c-pool-run mem 16 (ffi-null-ptr) (ffi-null-ptr)) (err-arg)))
+              (progn (print-err "[FAIL] pool-audit: NULL fn accepted") nil))
+             (t (pool-check-nts mem (list 2 4 8) cb-huge cb-noop cb-ex hc ec post)))))
+    (fc/xfree mem)
+    (fc/xfree post)
+    (fc/xfree ec)
+    (fc/xfree hc)
+    (fc/xfree mem-out)
+    (if ok
+      (progn (print "[PASS] pool-audit: u64 cursor, stack/align/fn guards, idempotent destroy") 0)
+      1)))
+
 ;; Print CLI usage and return exit status 2.
 (def- usage () -> i64 (!io)
-  (print-err "usage: rt_runtime_state (--state GOOD NAN | --admission PKG)")
+  (print-err "usage: rt_runtime_state (--state GOOD NAN | --admission PKG | --pool-audit)")
   2)
 
-;; Entrypoint: dispatch --state and --admission modes.
+;; Entrypoint: dispatch --state, --admission, and --pool-audit modes.
 (def xa-cli-main () -> i64 (!io !fs-ro !ffi)
   (let* ((argv (sys-argv))
          (n (len argv)))
@@ -663,4 +833,6 @@
        (run-state (at argv 2) (at argv 3)))
       ((and (equal (at argv 1) "--admission") (fx= n 3))
        (run-admission (at argv 2)))
+      ((and (equal (at argv 1) "--pool-audit") (fx= n 2))
+       (run-pool-audit))
       (t (usage)))))
