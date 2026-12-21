@@ -12,6 +12,7 @@ Universal repository invariants live in [`AGENTS.md`](../../AGENTS.md). Before s
 - **[Mobile, Embedded, Wasm32 & Interactive Demos (`mobile-embedded.md`)](mobile-embedded.md):** Binary-size consolidation & DCE, `-Os` & 1-page MCU Wasm32 (`--wasm-minimal-abi`, `--wasm-embedded`, `--wasm-max-pages 1`), iOS/Android/Touch/`db_mobile`/`ml_mobile`/Media gates, mandatory Mobile Safari on iOS Simulator demo verification, and live-captured showcase/iteration GIF rules.
 - **[OS, Bare-Metal Kernel, AlienFS, AlienNet & AlienBrowser (`os-systems.md`)](os-systems.md):** Freestanding ring-0 Typed Alien-S (`--target x86-64-none` / `aarch64-none`), AlienOS tier budgets & KVM/QEMU boot gates, AlienFS/AlienNet capability & proof bridges, AlienBrowser security/size gates, and ACR networking (`test-acr` / `test-acr-a64`) + OTel rules.
 - **[Documentation, Visual Assets & Hygiene (`docs.md`)](docs.md):** 12-destination documentation routing map, `README.md` single-owner & anti-bloat discipline, responsive Light/Dark SVG & GIF specifications, and all mechanical `sync-doc-links` hygiene gates.
+- **[Operations & Recurring Automations (`ops.md`)](ops.md):** Canonical 7-job maintenance catalog (docs audit, daily changelog, Perf-Guard history, CI/multi-target watch, codebase hygiene, PR/issue triage, runner supervisor), SLA thresholds, and persistent build-host resiliency rules.
 
 ## Related Guides
 
