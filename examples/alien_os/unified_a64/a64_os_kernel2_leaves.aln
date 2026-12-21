@@ -476,6 +476,78 @@
       (if (< (len b) 4096) (return 0))
       (return (call-leaf aos_a64_ipc_pick_rx_va b (load-u64 c 104) (load-u64 c 112))))))
 
+;; Copies src into dst when fill < 0, or fills dst with byte (fill & 255) when fill >= 0.
+(def aos_a64_k_memop ((dst (slice u8 mut)) (src (slice u8)) (fill i64)) -> i64
+  (let ((n i64 (len dst)) (i i64 0))
+    (if (>= fill 0)
+      (let ((b i64 (bit-and fill 255)))
+        (while (< i n) (put! dst i b) (set! i (+ i 1))))
+      (let ((m i64 (if (< n (len src)) n (len src))))
+        (while (< i m) (put! dst i (at src i)) (set! i (+ i 1)))))
+    (return 0)))
+
+;; Writes 6 slice descriptors (t0,l0,t1,l1,t2,l2) into plan[48] and returns 0.
+(def aos_a64_k_put_plan ((plan (slice u8 mut)) (t0 i64) (l0 i64) (t1 i64) (l1 i64)) -> i64
+  (put-u64! plan 0 t0) (put-u64! plan 8 l0)
+  (put-u64! plan 16 t1) (put-u64! plan 24 l1)
+  (return 0))
+
+;; Validates kio.hdr[7] (sub 0..14) and kio.hdr[2] (slot) and writes 6 slice descriptors
+;; (t0,l0,t1,l1,t2,l2) with tag=(off<<3)|base into plan[48]; returns 0 ok or -22 fail-closed.
+(def aos_a64_k_leaf3_plan ((kio (slice u8)) (snaps (slice u8)) (plan (slice u8 mut))) -> i64
+  (if (or (< (len kio) 2560) (< (len snaps) 1048640) (< (len plan) 48)) (return -22))
+  (let ((sub i64 (load-u64 kio 136))
+        (sl i64 (bit-and (load-u64 kio 96) 4294967295)))
+    (put-u64! plan 32 5) (put-u64! plan 40 2560)
+    (if (or (= sub 0) (= sub 3) (= sub 7))
+      (progn
+        (if (u>= sl 16) (return -22))
+        (return (call-leaf aos_a64_k_put_plan plan 0 208 (bit-or (shl (* sl 1304) 3) 1) 1304))))
+    (if (or (= sub 1) (= sub 2))
+      (progn
+        (if (and (= sub 1) (u>= sl 16)) (return -22))
+        (put-u64! plan 40 184)
+        (return (call-leaf aos_a64_k_put_plan plan
+                  (if (= sub 1) (bit-or (shl (* sl 1304) 3) 1) 1)
+                  (if (= sub 1) 1304 20864)
+                  (bit-or (shl 184 3) 5) 2048))))
+    (if (or (= sub 4) (= sub 5) (= sub 6))
+      (return (call-leaf aos_a64_k_put_plan plan 1 20864 2 96)))
+    (if (= sub 8)
+      (progn (put-u64! plan 40 184) (return (call-leaf aos_a64_k_put_plan plan 1 20864 3 1048640))))
+    (if (or (= sub 9) (= sub 10) (= sub 11))
+      (progn
+        (if (= sub 9) (put-u64! plan 40 184))
+        (return (call-leaf aos_a64_k_put_plan plan
+                  (if (= sub 9) (bit-or (shl 184 3) 5) 1)
+                  (if (= sub 9) 2048 20864)
+                  (if (u< sl 16) (bit-or (shl sl 3) 6) 7)
+                  (if (u< sl 16) 4096 0)))))
+    (if (= sub 12)
+      (progn
+        (if (u>= sl 4) (return -22))
+        (let ((slen i64 (load-u64 snaps (+ (* sl 262160) 8))))
+          (if (u> slen 262144) (return -22))
+          (put-u64! plan 32 (bit-or (shl 184 3) 5)) (put-u64! plan 40 2048)
+          (return (call-leaf aos_a64_k_put_plan plan
+                    (bit-or (shl (+ (* sl 262160) 16) 3) 3) slen
+                    (bit-or (shl (* sl 274432) 3) 4) 274432)))))
+    (if (or (= sub 13) (= sub 14))
+      (progn
+        (if (and (= sub 14) (u>= sl 4)) (return -22))
+        (put-u64! plan 32 7) (put-u64! plan 40 0)
+        (return (call-leaf aos_a64_k_put_plan plan
+                  (if (= sub 13) 15 (bit-or (shl (* sl 274432) 3) 4))
+                  (if (= sub 13) 4096 274432) 7 0))))
+    (return -22)))
+
+;; Validates spawn RAM-pool packed (psl<<32)|poff word and returns flat byte offset in g_dom_ram_pool, or -1.
+(def aos_a64_k_ram_off ((pa_word i64)) -> i64
+  (let ((psl i64 (bit-and (shr pa_word 32) 4294967295))
+        (poff i64 (bit-and pa_word 4294967295)))
+    (if (or (u>= psl 4) (!= (bit-and poff 4095) 0) (u> poff 270336)) (return -1))
+    (return (+ (* psl 274432) poff))))
+
 ;; Top-level EL1 kernel orchestrator entrypoint called by a64_kern_run in kernel_a64.c.
 (def aos_a64_kern_step ((kio (slice u8 mut)) (ks (slice u8 mut)) (doms (slice u8 mut))) -> i64
   (if (or (< (len kio) 2560) (< (len ks) 208) (< (len doms) 20864)) (return 0))

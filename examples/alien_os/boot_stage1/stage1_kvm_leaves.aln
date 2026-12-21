@@ -887,31 +887,59 @@
                     '((put! out p 10)
                       (return (+ p 1)))))
 
+      ;; Stores 6-word guest action descriptor (a, al, b, bl, c, cl) at arena[83952..84000) and returns 1.
+      '(def s1_set_desc ((arena (slice u8 mut)) (a i64) (al i64) (b i64) (bl i64)) -> i64
+         (put-u64! arena 83952 a)
+         (put-u64! arena 83960 al)
+         (put-u64! arena 83968 b)
+         (put-u64! arena 83976 bl)
+         (return 1))
+
       ;; Drives the 8-step Stage-1 bare-metal boot state machine over arena[0..131072).
-      ;; Control slots at arena[83904..83944): step, arena_peak, kentry, static_used, base_used.
-      ;; Returns 1..8 next action, 0 ready to scrub+enter kernel, or -(n | (retire_crb << 16)) with
-      ;; formatted COM1 error message at arena[0..n).
+      ;; Control slots at arena[83904..83952): step, arena_peak, kentry, static_used, base_used, media_pa.
+      ;; Descriptor slots at arena[83952..84000): a, al, b, bl, c, cl (returned with act=1).
+      ;; Returns 1 next s1_guest_op call, 0 ready to scrub+enter kernel, or -(n | (retire_crb << 16)).
       '(def s1_guest_step ((arena (slice u8 mut)) (prev_rc i64)) -> i64
-         (if (< (len arena) 83968) (return 0))
+         (if (< (len arena) 84000) (return 0))
          (let ((st i64 (load-u64 arena 83904)))
-           (if (= st 0) (progn (put-u64! arena 83904 1) (return 1)))
+           (if (= st 0)
+             (progn
+               (put-u64! arena 83904 1)
+               (put-u64! arena 83984 (load-u64 arena 83944))
+               (put-u64! arena 83992 560)
+               (return (call-leaf s1_set_desc arena 397312 131072 528384 57344))))
            (if (= st 1)
              (if (< prev_rc 0)
                (let ((n i64 (call-leaf s1_fmt_fail arena (if (= prev_rc -1) 18 19))))
                  (return (- 0 (bit-or n 65536))))
-               (progn (put-u64! arena 83912 prev_rc) (put-u64! arena 83904 2) (return 2))))
+               (progn
+                 (put-u64! arena 83912 prev_rc)
+                 (put-u64! arena 83904 2)
+                 (put-u64! arena 83984 397312)
+                 (put-u64! arena 83992 3)
+                 (return (call-leaf s1_set_desc arena 480640 128 480768 128)))))
            (if (= st 2)
              (if (<= prev_rc 0)
                (let ((n i64 (call-leaf s1_fmt_fail arena (if (< prev_rc 0) 20 21))))
                  (return (- 0 (bit-or n 65536))))
-               (progn (put-u64! arena 1136 prev_rc) (put-u64! arena 83904 3) (return 3))))
+               (progn
+                 (put-u64! arena 1136 prev_rc)
+                 (put-u64! arena 83904 3)
+                 (put-u64! arena 83984 480640)
+                 (put-u64! arena 83992 560)
+                 (return (call-leaf s1_set_desc arena 4275306496 4096 397312 131072)))))
            (if (= st 3)
              (if (!= prev_rc 0)
                (let* ((idx i64 (- 0 prev_rc))
                       (c i64 (if (and (>= idx 1) (<= idx 17)) idx 1))
                       (n i64 (call-leaf s1_fmt_fail arena c)))
                  (return (- 0 n)))
-               (progn (put-u64! arena 83904 4) (return 4))))
+               (progn
+                 (put-u64! arena 83904 4)
+                 (put-u64! arena 83984 398512)
+                 (put-u64! arena 83992 128)
+                 (return (call-leaf s1_set_desc arena 480640 560
+                           (if (= (load-u64 arena 1136) 1) 480640 480768) 128)))))
            (if (= st 4)
              (let ((m5m i64 (load-u32 arena 83752))
                    (ch i64 (load-u64 arena 1144)))
@@ -919,7 +947,12 @@
                  (let* ((c i64 (if (and (>= prev_rc -3) (<= prev_rc -1)) (- 10 prev_rc) 14))
                         (n i64 (call-leaf s1_fmt_fail arena c)))
                    (return (- 0 (bit-or n 65536))))
-                 (progn (put-u64! arena 1152 prev_rc) (put-u64! arena 83904 5) (return 5)))))
+                 (progn
+                   (put-u64! arena 1152 prev_rc)
+                   (put-u64! arena 83904 5)
+                   (put-u64! arena 83984 331776)
+                   (put-u64! arena 83992 65536)
+                   (return (call-leaf s1_set_desc arena 4275306496 4096 397312 131072))))))
            (if (= st 5)
              (if (!= prev_rc 0)
                (let* ((idx i64 (- 0 prev_rc))
@@ -935,14 +968,20 @@
                  (put-u64! arena 1184 mword)
                  (put-u64! arena 1192 (load-u32 arena 83752))
                  (put-u64! arena 83904 6)
-                 (return 6))))
+                 (put-u64! arena 83984 397312)
+                 (put-u64! arena 83992 131072)
+                 (return (call-leaf s1_set_desc arena 1572864 80 1576960 4096)))))
            (if (= st 6)
              (if (or (!= prev_rc 0) (< (load-u64 arena 1160) 40))
                (let* ((c i64 (if (= prev_rc -1) 15 (if (= prev_rc -2) 16 17)))
                       (ret i64 (if (= prev_rc -1) 65536 0))
                       (n i64 (call-leaf s1_fmt_fail arena c)))
                  (return (- 0 (bit-or n ret))))
-               (progn (put-u64! arena 83904 7) (return 7))))
+               (progn
+                 (put-u64! arena 83904 7)
+                 (put-u64! arena 83984 397312)
+                 (put-u64! arena 83992 2)
+                 (return (call-leaf s1_set_desc arena 1576960 (load-u64 arena 1160) 397312 0)))))
            (if (= st 7)
              (if (!= prev_rc 1)
                (let ((n i64 (call-leaf s1_fmt_fail arena 17)))
@@ -950,11 +989,31 @@
                (progn
                  (put-u64! arena 83936 (+ (+ (+ (load-u64 arena 83928) 65536) (load-u64 arena 83912)) 560))
                  (put-u64! arena 83904 8)
-                 (return 8))))
+                 (put-u64! arena 83984 481248)
+                 (put-u64! arena 83992 80)
+                 (return (call-leaf s1_set_desc arena 528384 57344 1572864 80)))))
            (if (!= prev_rc 1)
              (let ((n i64 (call-leaf s1_fmt_fail arena 22)))
                (return (- 0 n))))
-           (return 0))))))
+           (return 0)))
+
+      ;; Unified Stage-1 guest leaf dispatcher keyed by exact slice lengths (zero fake padding).
+      '(def s1_guest_op ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+         (let ((cl i64 (len c)))
+           (if (= cl 0) (return (call-leaf s1_is_zero_u64 a)))
+           (if (= cl 1) (return (call-leaf s1_crb_retire a)))
+           (if (= cl 2) (return (call-leaf s1_secret_page_b13_check a)))
+           (if (= cl 3) (return (call-leaf s1_aosc_select a b)))
+           (if (= cl 80) (return (call-leaf s1_sample_peak_mem a b (load-u64 c 0))))
+           (if (= cl 128) (return (call-leaf s1_guest_m5_dispatch a b c)))
+           (if (= cl 256) (return (call-leaf s1_kernel_format_status a b c)))
+           (if (= cl 560)
+             (if (= (len a) 4096)
+               (return (call-leaf s1_guest_choice_and_phase0 a b c))
+               (return (call-leaf s1_guest_init_and_snap a b c))))
+           (if (= cl 65536) (return (call-leaf s1_guest_phase1_retire a b c)))
+           (if (= cl 131072) (return (call-leaf s1_guest_build_all_ho a b c)))
+           (return -1))))))
 
 ;; Combines the 13 core K10 leaves with guest TPM/boot/handoff/orchestrator leaves for live KVM builds.
 (def xa-bpk-s1-all-src ()

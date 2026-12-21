@@ -882,6 +882,17 @@
                   (if (= sc 7) (set! op (call-leaf dhw_aln_orch_scen_g vm)))
                   (if (= sc 8) (set! op (call-leaf dhw_aln_orch_scen_h vm scr)))
                   (if (= sc 9) (set! op (call-leaf dhw_aln_orch_scen_i vm st scr)))))))
+          (if (and (= op 9) (> (load-u64 vm 24) 2))
+            (progn
+              (put-u64! vm 56 (call-leaf dhw_aln_blk_st_op st scr (load-u64 vm 24)))
+              (set! op -1)))
+          (if (and (= op 10) (= (load-u64 vm 24) 6))
+            (let ((i i64 0))
+              (while (< i 512) (put-u64! st i 0) (set! i (+ i 8)))
+              (set! i 0)
+              (while (< i 640) (put-u64! scr i 0) (set! i (+ i 8)))
+              (put-u64! vm 56 0)
+              (set! op -1)))
           (if (>= op 0) (return op))
           (if (!= op -1) (return 1)))))))
 

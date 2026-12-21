@@ -7,9 +7,7 @@
 
 /* TPM_H_FRESH (112 B) pending state enum. */
 #define AOSK_PEND_NONE 0u
-#define AOSK_PEND_RESERVED 1u
 #define AOSK_PEND_STAGED 2u
-#define AOSK_PEND_GENESIS_RESERVED 3u
 
 /* Ring-0 PQ scratch buffer (zeroed on exit; DMA-protected). */
 extern u8 cap_pq_scratch[65536];
@@ -32,7 +30,7 @@ i64 kkeystore_stage1_verify_sigs(int frame_ok, u64 n_entries, u64 thr_release,
 /* Wave V2.1-W2/W3 in-guest test & CAP-B4 benchmark runner (unified_test.elf ONLY). */
 void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn);
 u64 kkeystore_test_q(i64 op, i64 arg);
-u64 kkeystore_test_mint_files_cap(u64 fgen);
+#define kkeystore_test_mint_files_cap(fg) ((u64)kkeystore_op(16, (fg), 0, 0))
 #endif
 
 #endif

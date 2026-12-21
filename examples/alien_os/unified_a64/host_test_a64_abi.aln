@@ -19,7 +19,8 @@
           ht-floor-read-dual ht-dom-get ht-dom-set ht-global-get ht-cap-permit ht-mmu-classify
           ht-cut1-end ht-el0-fault-redirect ht-fatal-fault-reentrant ht-get-snapshot ht-poison-snaps
           ht-pq-scratch-ptr ht-pq-scratch-sz ht-ml-pk-ptr ht-plat-key-id-ptr
-          ht-sigblk-next-ordinal ht-pa-to-kva ht-boot-info-gpa ht-ram-pa-base ht-dma-pa-base)
+          ht-sigblk-next-ordinal ht-pa-to-kva ht-boot-info-gpa ht-ram-pa-base ht-dma-pa-base
+          host-psci-off host-wfe-halt host-blk-xfer host-event)
 
   (extern-c c-k-gic-init "a64_gicv3_init" () -> i32)
   (extern-c c-k-vio-run "a64_vio_run"
@@ -67,6 +68,12 @@
   (extern-c c-k-mmu-pte "a64_mmu_pte_op"
     ((l3 c-ptr) (op u64) (va u64) (asid u32) (phys u64) (fl i64)) -> i64)
   (extern-c c-sb-ord "aos_a64_sigblk_next_ord" ((sb c-ptr) (n u64) (idx i64) (prev i64)) -> i64)
+  (extern-c c-kstate-op "aos_a64_kstate_op"
+    ((ks c-ptr) (kl u64) (op i64) (off i64) (val i64)) -> i64)
+  (extern-c c-mock-blk-prep "aos_a64_mock_blk_prep"
+    ((mc c-ptr) (ml u64) (slot-op i64) (sec i64) (blen i64)) -> i64)
+  (extern-c c-mock-blk-xfer "aos_a64_mock_blk_xfer"
+    ((mc c-ptr) (ml u64) (disk c-ptr) (dl u64) (buf c-ptr) (bl u64)) -> i64)
 
   ;; Narrow an exact integer known to fit in a 61-bit fixnum to i64.
   (def as-i64 ((x int)) -> i64 (if (fixnump x) x (error "expected fixnum")))
@@ -691,4 +698,79 @@
   ;; Return live A64_RAM_PA_BASE constant (_Static_assert == 0x40000000).
   (def ht-ram-pa-base () -> int 1073741824)
   ;; Return live A64_DMA_PA_BASE constant (_Static_assert == 0x44000000).
-  (def ht-dma-pa-base () -> int 1140850688))
+  (def ht-dma-pa-base () -> int 1140850688)
+
+  ;; Increment host-test PSCI system_off counter g_mc[9].
+  (def host-psci-off () -> i64 !ffi
+    (let ((mc (c-ht-addr 2)))
+      (wr64 mc 72 (+ (rd64 mc 72) 1))
+      0))
+
+  ;; Increment host-test WFE halt counter g_mc[10].
+  (def host-wfe-halt () -> i64 !ffi
+    (let ((mc (c-ht-addr 2)))
+      (wr64 mc 80 (+ (rd64 mc 80) 1))
+      0))
+
+  ;; Host-test SYS_BLK_IO TOCTOU race hook: tombstones target VA and poisons PA under FrameLock.
+  (def- hook-blk-toctou-race ((mc int)) -> bool !ffi
+    (let ((s (as-i64 (rd64 mc 112))))
+      (if (or (fx< s 0) (fx>= s 16))
+        nil
+        (let* ((ks (c-ht-addr 7))
+               (doms (c-ht-addr 0))
+               (dom (ffi-ptr-add doms (fx* s 1304)))
+               (l3 (rd64 dom 88))
+               (asid (rd16 dom 40))
+               (va (rd64 mc 120))
+               (pa (rd64 mc 128)))
+          (c-kstate-op ks 208 3 16 0)
+          (wr64 mc 136 (rd32 dom 24))
+          (c-k-mmu-pte l3 1 va asid 0 0)
+          (if (not (= pa 0)) (ffi-memset pa 119 4096) nil)
+          (c-kstate-op ks 208 4 0 16)
+          t))))
+
+  ;; Host-test hook exercising production aos_a64_cut1_end_locked during HEALTH_ADVANCING.
+  (def- hook-cut1-during-advancing ((mc int)) -> bool !ffi
+    (let ((ks (c-ht-addr 7))
+          (doms (c-ht-addr 0)))
+      (if (fx= (c-kstate-op ks 208 0 32 0) 3) (wr64 mc 96 1) nil)
+      (c-kstate-op ks 208 3 0 -1)
+      (let ((s (as-i64 (rd64 mc 88))))
+        (if (and (fx>= s 0) (fx< s 16))
+          (let ((dgen (rd64 (ffi-ptr-add doms (fx* s 1304)) 48)))
+            (wr64 mc 104 (c-leaf-cut1 ks 208 doms 20864 s (as-i64 dgen))))
+          nil))
+      (c-kstate-op ks 208 4 0 -1)
+      t))
+
+  ;; Host-test VirtIO block callback driving aos_a64_mock_blk_{prep,xfer} and race/Cut-1 hooks.
+  (def host-blk-xfer ((mode i64) (slot i64) (op i64) (sec int) (buf int) (blen i64)) -> i64 !ffi
+    (let* ((mc (c-ht-addr 2))
+           (ks (c-ht-addr 7))
+           (dummy mc)
+           (slot-op (fxor (fxand slot 4294967295) (fxshl (fxand op 4294967295) 32)))
+           (_ (c-mock-blk-prep mc 256 slot-op (as-i64 sec) blen))
+           (dp (rd64 mc 240))
+           (dl (as-i64 (rd64 mc 248)))
+           (disk (if (not (= dp 0)) dp dummy))
+           (bp (if (not (= buf 0)) buf dummy))
+           (bl (if (not (= buf 0)) blen 0))
+           (rc0 (c-mock-blk-xfer mc 256 disk dl bp bl))
+           (rsv (as-i64 (rd64 ks 200)))
+           (rc (if (fx= rc0 1)
+                 (progn
+                   (if (not (fx= (fxand rsv 2) 0)) (hook-cut1-during-advancing mc) nil)
+                   0)
+                 rc0)))
+      (if (and (fx= mode 2) (not (fx= (fxand rsv 4) 0))) (hook-blk-toctou-race mc) nil)
+      rc))
+
+  ;; Host-test Stage-1/floor event callback returning boot_info pointer (and running pre-write hook).
+  (def host-event ((ev i64)) -> int !ffi
+    (let* ((mc (c-ht-addr 2))
+           (ks (c-ht-addr 7))
+           (rsv (as-i64 (rd64 ks 200))))
+      (if (and (fx= ev 1) (not (fx= (fxand rsv 1) 0))) (hook-cut1-during-advancing mc) nil)
+      (rd64 mc 200))))
