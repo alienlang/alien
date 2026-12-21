@@ -1,0 +1,712 @@
+;;; ext/ml/diffusion/test_gpu_gates.aln -- Pure-Alien Driver-API Dual-Arch (A100 + H100) GPU Gate Suite.
+;;;
+;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Verifies emitted PTX 7.0 (sm_80) and PTX 8.5 (sm_90a)
+;;; kernels from lib/diffusion_ptx_*.aln directly via CUDA Driver API + h100_cu_driver.c:
+;;;   1. RGB8 nonfinite guard (NaN -> 0, -Inf -> 0, +Inf -> 255, diffusers double-BF16 round-trip)
+;;;   2. FlowMatchEuler exact BF16 rounding (AD_STATE_BF16 vs AD_STATE_FP32)
+;;;   3. DPM-Solver++ 2M order-1 nullptr safety (prev_x0_in == 0, prev_x0_out == 0 on terminal step)
+;;;   4. VAE fused 2x nearest upsample im2col corners + GroupNorm(32) Welford stability + conv_out 128->3
+;;;   5. DiT small-M GEMM (<2>) + fused time_lin2_add_class_silu + T5 relative bucket LUT parity
+;;;   6. sm_80 FA2 (d128 exact & gen, d72 strided, d64 causal & T5 rel-bias) vs exact FP64 CPU oracle
+;;;   7. Hopper sm_90a (cc 9.0): WGMMA probe + FA3 d128 exact/gen vs FA2 + FA3 d72 vs FA2
+
+(module test_gpu_gates
+  (import ad_cuda_ffi :as cu)
+  (import diffusion_ptx_all :as dptx)
+
+  (def- k64 ((kb int) (i i64) (v int)) -> i64 !ffi
+    (let ((vp (+ kb (fx* i 8))) (pp (+ kb (fx+ 192 (fx* i 8)))))
+      (ffi-write-u64 vp 0 v) (ffi-write-u64 pp 0 vp) 0))
+
+  (def- k32 ((kb int) (i i64) (v i64)) -> i64 !ffi
+    (let ((vp (+ kb (fx* i 8))) (pp (+ kb (fx+ 192 (fx* i 8)))))
+      (ffi-write-i32 vp 0 v) (ffi-write-u64 pp 0 vp) 0))
+
+  (def- kf32 ((kb int) (i i64) (v f64)) -> i64 !ffi
+    (let ((vp (+ kb (fx* i 8))) (pp (+ kb (fx+ 192 (fx* i 8)))))
+      (ffi-write-f32 vp 0 v) (ffi-write-u64 pp 0 vp) 0))
+
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (- 0.0 x) x))
+  (def- f->bf16 ((x f64)) -> i64 (cu/ad-f32->bf16-rne (cu/ad-f32->u32 x)))
+
+  (def- fill-bf16 ((buf int) (i i64) (n i64) (seed i64) (amp f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((x (* (cu/c-sin (* (f64 (fx+ (fx* i 13) seed)) 0.17)) amp))
+             (bf (cu/ad-f32->bf16-rne (cu/ad-f32->u32 x))))
+        (ffi-write-u16 buf (fx* i 2) bf) (fill-bf16 buf (fx+ i 1) n seed amp))))
+
+  (def- cmp-bf16-go ((a int) (b int) (i i64) (n i64) (dot f64) (aa f64) (bb f64) (ma f64) (nf i64)) -> (vec any) !ffi
+    (if (fx>= i n) (vec dot aa bb ma nf)
+      (let* ((ua (ffi-read-u16 a (fx* i 2))) (ub (ffi-read-u16 b (fx* i 2)))
+             (bad (or (fx= (fxand ua 32640) 32640) (fx= (fxand ub 32640) 32640)))
+             (fa (if bad 0.0 (cu/ad-bf16->f32 ua))) (fb (if bad 0.0 (cu/ad-bf16->f32 ub)))
+             (d (- fa fb)) (ad (if (f64< d 0.0) (- 0.0 d) d)))
+        (cmp-bf16-go a b (fx+ i 1) n (+ dot (* fa fb)) (+ aa (* fa fa)) (+ bb (* fb fb))
+                     (if (f64> ad ma) ad ma) (if bad (fx+ nf 1) nf)))))
+
+  (def- check-bf16-cos ((a int) (b int) (n i64) (min-cos f64) (max-e f64)) -> bool !ffi
+    (let* ((st (cmp-bf16-go a b 0 n 0.0 0.0 0.0 0.0 0))
+           (den (cu/c-sqrt (* (at st 1) (at st 2))))
+           (cv (if (f64> den 0.0) (/ (at st 0) den) 0.0)))
+      (and (fx= (at st 4) 0) (not (f64< cv min-cos)) (not (f64> (at st 3) max-e)))))
+
+  ;; Gate 1: RGB8 nonfinite guard (NaN->0, -Inf->0, +Inf->255, -1->0, 0->128, +1->255).
+  (def- gate-rgb8 ((m2 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((hx (cu/c-calloc 8 2)) (ho (cu/c-calloc 8 1))
+           (dx (cu/cu-alloc 16)) (do (cu/cu-alloc 16)))
+      (ffi-write-u16 hx 0 32704)  ;; NaN
+      (ffi-write-u16 hx 2 65408)  ;; -Inf
+      (ffi-write-u16 hx 4 32640)  ;; +Inf
+      (ffi-write-u16 hx 6 49024)  ;; -1.0
+      (ffi-write-u16 hx 8 0)      ;; 0.0
+      (ffi-write-u16 hx 10 16256) ;; +1.0
+      (cu/cu-htod-async (cdr dx) hx 12 st)
+      (k64 kb 0 (cdr dx)) (k64 kb 1 (cdr do)) (k64 kb 2 6)
+      (let* ((r0 (cu/ad-drv-launch m2 "ad_nhwc_to_rgb8_kernel" 1 1 1 32 1 1 0 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho (cdr do) 6 st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (ok (and (fx= r2 0)
+                      (fx= (ffi-read-u8 ho 0) 0) (fx= (ffi-read-u8 ho 1) 0) (fx= (ffi-read-u8 ho 2) 255)
+                      (fx= (ffi-read-u8 ho 3) 0) (fx= (ffi-read-u8 ho 4) 128) (fx= (ffi-read-u8 ho 5) 255))))
+        (cu/cu-free (cdr dx)) (cu/cu-free (cdr do)) (cu/c-free hx) (cu/c-free ho)
+        (if ok (progn (print "[GATE 1] RGB8 nonfinite guard PASS") t) (progn (print "[GATE 1] FAIL") nil)))))
+
+  ;; Gate 2: DPM-Solver++ 2M order-1 & terminal nullptr safety (zero illegal memory access under memcheck).
+  (def- gate-dpm2m-null ((m1 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((n 4096) (hs (cu/c-calloc 1 15384))
+           (dr (cu/cu-alloc (fx* 16384 4))) (ds (cu/cu-alloc 15384))
+           (dlb (cu/cu-alloc (fx* n 2))) (dlf (cu/cu-alloc (fx* n 4))))
+      (ffi-write-i32 hs 0 1) (ffi-write-i32 hs 4 2) (ffi-write-i32 hs 8 2)
+      (ffi-write-i32 hs 2068 1) (ffi-write-i32 hs 2072 1)
+      (ffi-write-f32 hs 5140 1.2) (ffi-write-f32 hs 6164 0.5)
+      (ffi-write-f32 hs 9236 0.8) (ffi-write-f32 hs 10260 0.2) (ffi-write-f32 hs 13336 1.0)
+      (cu/cu-htod-async (cdr ds) hs 15384 st)
+      (cu/cu-memset-async (cdr dr) 0 (fx* 16384 4) st)
+      (cu/cu-memset-async (cdr dlf) 0 (fx* n 4) st)
+      ;; Step 0: order-1, prev_x0_in=0, prev_x0_out=0; Step 1: terminal, prev_x0_in=0, prev_x0_out=0
+      (k64 kb 0 (cdr dr)) (k64 kb 1 (cdr ds)) (k64 kb 2 0) (k32 kb 3 0) (kf32 kb 4 4.0)
+      (k64 kb 5 (cdr dlb)) (k64 kb 6 (cdr dlf)) (k64 kb 7 0) (k64 kb 8 0) (k64 kb 9 0)
+      (k32 kb 10 1) (k32 kb 11 1)
+      (let* ((r0 (cu/ad-drv-launch m1 "ad_step_cfg_dpm2m_nodebug_kernel" 16 1 1 256 1 1 0 st (+ kb 192)))
+             (_ (k32 kb 3 1))
+             (r1 (if (fx= r0 0) (cu/ad-drv-launch m1 "ad_step_cfg_dpm2m_nodebug_kernel" 16 1 1 256 1 1 0 st (+ kb 192)) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1)))
+        (cu/cu-free (cdr dr)) (cu/cu-free (cdr ds)) (cu/cu-free (cdr dlb)) (cu/cu-free (cdr dlf)) (cu/c-free hs)
+        (if (fx= r2 0) (progn (print "[GATE 2] DPM2M order-1/terminal nullptr PASS") t) (progn (print "[GATE 2] FAIL") nil)))))
+
+  ;; Gate 3: T5 bucket LUT GPU vs exact host formula across all d in [-255, 255].
+  (def- host-t5-bkt ((rel i64)) -> i64 !ffi
+    (let* ((ret0 (if (fx> rel 0) 16 0)) (n (if (fx> rel 0) rel (fx- 0 rel))))
+      (if (fx< n 8) (fx+ ret0 n)
+        (let* ((rat (/ (cu/c-log (/ (f64 n) 8.0)) (cu/c-log 16.0)))
+               (v0 (fx+ 8 (f64->int (* rat 8.0))))
+               (v (if (fx> v0 15) 15 v0)))
+          (fx+ ret0 v)))))
+
+  (def- chk-t5-lut ((h int) (i i64) (S i64)) -> bool !ffi
+    (if (fx>= i (fx- (fx* 2 S) 1)) t
+      (let ((got (ffi-read-u8 h i)) (want (host-t5-bkt (fx- i (fx- S 1)))))
+        (if (not (fx= got want)) nil (chk-t5-lut h (fx+ i 1) S)))))
+
+  (def- gate-t5-lut ((m2 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((S 256) (n (fx- (fx* 2 S) 1)) (h (cu/c-calloc n 1)) (d (cu/cu-alloc n)))
+      (k64 kb 0 (cdr d)) (k32 kb 1 S) (k32 kb 2 32) (k32 kb 3 128)
+      (let* ((r0 (cu/ad-drv-launch m2 "ad_build_t5_bucket_lut_kernel" 2 1 1 256 1 1 0 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async h (cdr d) n st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (ok (and (fx= r2 0) (chk-t5-lut h 0 S))))
+        (cu/cu-free (cdr d)) (cu/c-free h)
+        (if ok (progn (print "[GATE 3] T5 relative bucket LUT exact 511/511 PASS") t) (progn (print "[GATE 3] FAIL") nil)))))
+
+  ;; Gate 4a: Exact CPU FP64 oracle for ad_vae_conv_out_128_to_3_rgb8_kernel (BF16 + RGB8 bytes + NaN clamp to 0).
+  (def- conv3x3-acc ((hx int) (hw int) (H i64) (W i64) (C i64) (y i64) (x i64) (oc i64)
+                     (ky i64) (kx i64) (ci i64) (acc f64)) -> f64 !ffi
+    (cond
+      ((fx> ky 1) acc)
+      ((fx> kx 1) (conv3x3-acc hx hw H W C y x oc (fx+ ky 1) -1 0 acc))
+      (t
+       (let ((iy (fx+ y ky)) (ix (fx+ x kx)))
+         (cond
+           ((or (fx< iy 0) (fx>= iy H) (fx< ix 0) (fx>= ix W))
+            (conv3x3-acc hx hw H W C y x oc ky (fx+ kx 1) 0 acc))
+           ((fx>= ci C) (conv3x3-acc hx hw H W C y x oc ky (fx+ kx 1) 0 acc))
+           (t
+            (let* ((tap (fx+ (fx* (fx+ ky 1) 3) (fx+ kx 1)))
+                   (xv (cu/ad-bf16->f32 (ffi-read-u16 hx (fx* (fx+ (fx* (fx+ (fx* iy W) ix) C) ci) 2))))
+                   (wv (cu/ad-bf16->f32 (ffi-read-u16 hw (fx* (fx+ (fx* (fx+ (fx* oc 9) tap) C) ci) 2)))))
+              (conv3x3-acc hx hw H W C y x oc ky kx (fx+ ci 1) (+ acc (* xv wv))))))))))
+
+  (def- check-conv-out ((hx int) (hw int) (hb int) (ho int) (hrgb int) (H i64) (W i64) (C i64)
+                        (y i64) (x i64) (oc i64) (me f64)) -> (pair bool f64) !ffi
+    (cond
+      ((fx>= y H) (cons t me))
+      ((fx>= x W) (check-conv-out hx hw hb ho hrgb H W C (fx+ y 1) 0 0 me))
+      ((fx>= oc 3) (check-conv-out hx hw hb ho hrgb H W C y (fx+ x 1) 0 me))
+      (t
+       (let* ((b0 (cu/ad-bf16->f32 (ffi-read-u16 hb (fx* oc 2))))
+              (ref (conv3x3-acc hx hw H W C y x oc -1 -1 0 b0))
+              (idx (fx+ (fx* (fx+ (fx* y W) x) 3) oc))
+              (got (cu/ad-bf16->f32 (ffi-read-u16 ho (fx* idx 2))))
+              (err (let ((d (- got ref))) (if (f64< d 0.0) (- 0.0 d) d)))
+              (nme (if (f64> err me) err me))
+              (v0 (* (+ ref 1.0) 0.5))
+              (vc (cond ((f64< v0 0.0) 0.0) ((f64> v0 1.0) 1.0) (t v0)))
+              (want (int (+ (* vc 255.0) 0.5)))
+              (got-u8 (ffi-read-u8 hrgb idx))
+              (du (let ((d (fx- got-u8 want))) (if (fx< d 0) (fx- 0 d) d))))
+         (if (or (not (f64= got got)) (fx> du 1)) (cons nil nme)
+           (check-conv-out hx hw hb ho hrgb H W C y x (fx+ oc 1) nme))))))
+
+  (def- fill-conv-x ((buf int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((v (* 0.01 (f64 (fx- (fxmod (fx* i 7) 11) 5)))))
+        (ffi-write-u16 buf (fx* i 2) (cu/ad-f32->bf16-rne (cu/ad-f32->u32 v)))
+        (fill-conv-x buf (fx+ i 1) n))))
+
+  (def- fill-conv-w ((buf int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((v (* 0.02 (f64 (fx- (fxmod (fx* i 3) 9) 4)))))
+        (ffi-write-u16 buf (fx* i 2) (cu/ad-f32->bf16-rne (cu/ad-f32->u32 v)))
+        (fill-conv-w buf (fx+ i 1) n))))
+
+  (def- gate-vae-conv-out ((m2 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((H 5) (W 5) (C 128) (nx (fx* (fx* H W) C)) (nw (fx* 27 C)) (no (fx* (fx* H W) 3))
+           (hx (cu/c-calloc nx 2)) (hw (cu/c-calloc nw 2)) (hb (cu/c-calloc 3 2))
+           (ho (cu/c-calloc no 2)) (hrgb (cu/c-calloc no 1))
+           (dx (cu/cu-alloc (fx* nx 2))) (dw (cu/cu-alloc (fx* nw 2))) (db (cu/cu-alloc 6))
+           (dvo (cu/cu-alloc (fx* no 2))) (drgb (cu/cu-alloc no)))
+      (fill-conv-x hx 0 nx) (fill-conv-w hw 0 nw)
+      (ffi-write-u16 hb 0 (cu/ad-f32->bf16-rne (cu/ad-f32->u32 0.1)))
+      (ffi-write-u16 hb 2 (cu/ad-f32->bf16-rne (cu/ad-f32->u32 -0.2)))
+      (ffi-write-u16 hb 4 (cu/ad-f32->bf16-rne (cu/ad-f32->u32 0.3)))
+      (cu/cu-htod-async (cdr dx) hx (fx* nx 2) st) (cu/cu-htod-async (cdr dw) hw (fx* nw 2) st)
+      (cu/cu-htod-async (cdr db) hb 6 st)
+      (k64 kb 0 (cdr dx)) (k64 kb 1 (cdr dw)) (k64 kb 2 (cdr db))
+      (k64 kb 3 (cdr dvo)) (k64 kb 4 (cdr drgb)) (k32 kb 5 1) (k32 kb 6 H) (k32 kb 7 W)
+      (let* ((gx (fx/ (fx+ (fx* H W) 7) 8))
+             (r0 (cu/ad-drv-launch m2 "ad_vae_conv_out_128_to_3_rgb8_kernel" gx 1 1 256 1 1 0 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho (cdr dvo) (fx* no 2) st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-dtoh-async hrgb (cdr drgb) no st) r1))
+             (r3 (if (fx= r2 0) (cu/cu-stream-sync st) r2))
+             (ck (if (fx= r3 0) (check-conv-out hx hw hb ho hrgb H W C 0 0 0 0.0) (cons nil 9.0)))
+             (_ (ffi-write-u16 hx 0 32704))
+             (n0 (if (car ck) (cu/cu-htod-async (cdr dx) hx 2 st) -1))
+             (n1 (if (fx= n0 0) (cu/ad-drv-launch m2 "ad_vae_conv_out_128_to_3_rgb8_kernel" gx 1 1 256 1 1 0 st (+ kb 192)) n0))
+             (n2 (if (fx= n1 0) (cu/cu-dtoh-async hrgb (cdr drgb) no st) n1))
+             (n3 (if (fx= n2 0) (cu/cu-stream-sync st) n2))
+             (ok (and (fx= r3 0) (car ck) (not (f64> (cdr ck) 0.005)) (fx= n3 0) (fx= (ffi-read-u8 hrgb 0) 0))))
+        (cu/cu-free (cdr dx)) (cu/cu-free (cdr dw)) (cu/cu-free (cdr db)) (cu/cu-free (cdr dvo)) (cu/cu-free (cdr drgb))
+        (cu/c-free hx) (cu/c-free hw) (cu/c-free hb) (cu/c-free ho) (cu/c-free hrgb)
+        (if ok (progn (print (cat "[GATE 4a] VAE conv_out_128_to_3_rgb8 CPU-oracle + NaN-clamp PASS (max_err=" (str (cdr ck)) ")")) t)
+          (progn (print "[GATE 4a] VAE conv_out_128_to_3_rgb8 FAIL") nil)))))
+
+  ;; Gate 4b: Welford GroupNorm high-mean (512 +/- 4) + adversarial 16384-elem/thread stability witness + apply_silu.
+  (def- fill-gn-hi ((buf int) (i i64) (n i64) (v0 i64) (v1 i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u16 buf (fx* i 2) (if (fx= (fxand i 1) 1) v1 v0))
+             (fill-gn-hi buf (fx+ i 1) n v0 v1))))
+
+  (def- check-gn-hi ((hf int) (gi i64) (ng i64)) -> bool !ffi
+    (if (fx>= gi ng) t
+      (let* ((mn (ffi-read-f32 hf (fx* gi 8))) (is (ffi-read-f32 hf (fx+ (fx* gi 8) 4)))
+             (dm (let ((d (- mn 512.0))) (if (f64< d 0.0) (- 0.0 d) d)))
+             (di (let ((d (- is 0.25))) (if (f64< d 0.0) (- 0.0 d) d))))
+        (if (or (not (f64= mn mn)) (not (f64= is is)) (f64> dm 0.001) (f64> di 0.001)) nil
+          (check-gn-hi hf (fx+ gi 1) ng)))))
+
+  (def- zero-gn-adv-first ((buf int) (wid i64) (g i64) (C i64)) -> i64 !ffi
+    (cond
+      ((fx>= wid 32) 0)
+      ((fx>= g 32) (zero-gn-adv-first buf (fx+ wid 1) 0 C))
+      (t (ffi-write-u16 buf (fx* (fx+ (fx* wid C) (fx* g 4)) 2) 0)
+         (zero-gn-adv-first buf wid (fx+ g 1) C))))
+
+  (def- gate-welford-gn ((m2 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((HW 64) (C 128) (G 32) (P 4) (n (fx* HW C))
+           (v508 (cu/ad-f32->bf16-rne (cu/ad-f32->u32 508.0)))
+           (v516 (cu/ad-f32->bf16-rne (cu/ad-f32->u32 516.0)))
+           (hx (cu/c-calloc n 2)) (hf (cu/c-calloc G 8))
+           (dx (cu/cu-alloc (fx* n 2))) (dp (cu/cu-alloc (fx* (fx* G P) 12))) (df (cu/cu-alloc (fx* G 8))))
+      (fill-gn-hi hx 0 n v508 v516)
+      (cu/cu-htod-async (cdr dx) hx (fx* n 2) st)
+      (k64 kb 0 (cdr dx)) (k64 kb 1 (cdr dp)) (k32 kb 2 1) (k32 kb 3 HW) (k32 kb 4 C) (k32 kb 5 P)
+      (let* ((r0 (cu/ad-drv-launch m2 "ad_gn_partials_coalesced32_kernel" P 1 1 1024 1 1 0 st (+ kb 192)))
+             (_ (progn (k64 kb 0 (cdr dp)) (k64 kb 1 (cdr df)) (k32 kb 2 G) (k32 kb 3 P) (kf32 kb 4 0.000001)))
+             (r1 (if (fx= r0 0) (cu/ad-drv-launch m2 "ad_gn_finalize_kernel" G 1 1 32 1 1 0 st (+ kb 192)) r0))
+             (r2 (if (fx= r1 0) (cu/cu-dtoh-async hf (cdr df) (fx* G 8) st) r1))
+             (r3 (if (fx= r2 0) (cu/cu-stream-sync st) r2))
+             (ok1 (and (fx= r3 0) (check-gn-hi hf 0 G))))
+        (cu/cu-free (cdr dx)) (cu/cu-free (cdr dp)) (cu/cu-free (cdr df)) (cu/c-free hx) (cu/c-free hf)
+        (if (not ok1)
+          (progn (print "[GATE 4b] Welford GN high-mean stability FAIL") nil)
+          (let* ((HW2 131072) (n2 (fx* HW2 C)) (vc (cu/ad-f32->bf16-rne (cu/ad-f32->u32 1.8828125)))
+                 (hx2 (cu/c-calloc n2 2)) (hp0 (cu/c-calloc 1 16))
+                 (dx2 (cu/cu-alloc (fx* n2 2))) (dp2 (cu/cu-alloc (fx* G 12))) (df2 (cu/cu-alloc (fx* G 8))))
+            (fill-const-u16 hx2 0 n2 vc)
+            (zero-gn-adv-first hx2 0 0 C)
+            (cu/cu-htod-async (cdr dx2) hx2 (fx* n2 2) st)
+            (k64 kb 0 (cdr dx2)) (k64 kb 1 (cdr dp2)) (k32 kb 2 1) (k32 kb 3 HW2) (k32 kb 4 C) (k32 kb 5 1)
+            (let* ((a0 (cu/ad-drv-launch m2 "ad_gn_partials_coalesced32_kernel" 1 1 1 1024 1 1 0 st (+ kb 192)))
+                   (a1 (if (fx= a0 0) (cu/cu-dtoh-async hp0 (cdr dp2) 12 st) a0))
+                   (a2 (if (fx= a1 0) (cu/cu-stream-sync st) a1))
+                   (m2v (ffi-read-f32 hp0 8))
+                   (ref (* (* 32.0 (/ 16383.0 16384.0)) (* 1.8828125 1.8828125)))
+                   (dm (let ((d (- m2v ref))) (if (f64< d 0.0) (- 0.0 d) d)))
+                   (ok2 (and (fx= a2 0) (f64= m2v m2v) (not (f64> dm 0.25)))))
+              (cu/cu-free (cdr dx2)) (cu/cu-free (cdr dp2)) (cu/cu-free (cdr df2)) (cu/c-free hx2) (cu/c-free hp0)
+              (if ok2
+                (progn (print (cat "[GATE 4b] Welford GroupNorm high-mean (512+/-4) + 16384-elem/thread witness PASS (M2=" (str m2v) ")")) t)
+                (progn (print (cat "[GATE 4b] Welford GN adversarial M2 FAIL got=" (str m2v))) nil))))))))
+
+  ;; Gate 7: Prepare-time CU_GRAPH_NODE_TYPE_MEM_ALLOC (10) allocation-only capture witness (zero MEM_FREE node).
+  ;; Enumerates nodes once and fails immediately if any cuGraphNodeGetType query returns non-zero.
+  (extern-c x-cu-alloc-async "cuMemAllocAsync" ((out c-ptr) (nb u64) (st c-ptr)) -> i32)
+
+  (def- graph-scan-nodes ((nodes int) (i i64) (n i64) (has10 bool) (has11 bool)) -> i64 !ffi
+    (if (fx>= i n) (if (and has10 (not has11)) 1 0)
+      (let* ((nd (ffi-read-u64 nodes (fx* i 8)))
+             (tr (cu/cu-graph-node-type nd)))
+        (if (not (fx= (car tr) 0)) -1
+          (graph-scan-nodes nodes (fx+ i 1) n (or has10 (fx= (cdr tr) 10)) (or has11 (fx= (cdr tr) 11)))))))
+
+  (def- gate-graph-alloc-reject ((st int)) -> bool (!io !ffi)
+    (let ((scr (cu/c-calloc 1 64)))
+      (if (= scr 0) nil
+        (let* ((r0 (cu/cu-graph-begin st))
+               (r1 (if (fx= r0 0) (x-cu-alloc-async scr 256 st) r0))
+               (ge (cu/cu-graph-end-at st (+ scr 8)))
+               (g (cdr ge)))
+          (if (or (not (fx= r1 0)) (not (fx= (car ge) 0)) (= g 0))
+            (progn (if (not (= g 0)) (cu/cu-graph-del g)) (cu/c-free scr)
+                   (print "[GATE 7] Graph MemAlloc capture FAIL") nil)
+            (let* ((cn (cu/cu-graph-nodes g 0 (+ scr 16)))
+                   (cnt (ffi-read-i64 scr 16))
+                   (nb (if (and (fx= cn 0) (fx> cnt 0)) (cu/c-calloc cnt 8) 0))
+                   (cn2 (if (not (= nb 0)) (cu/cu-graph-nodes g nb (+ scr 16)) -1))
+                   (scan (if (fx= cn2 0) (graph-scan-nodes nb 0 cnt nil nil) -1)))
+              (cu/c-free nb) (cu/cu-graph-del g) (cu/c-free scr)
+              (if (fx= scan 1)
+                (progn (print "[GATE 7] Prepare-time CU_GRAPH_NODE_TYPE_MEM_ALLOC (10) allocation-only rejection witness PASS") t)
+                (progn (print "[GATE 7] Graph MemAlloc node (10) not detected or query failed FAIL") nil))))))))
+
+  ;; Gate 8: FlowMatchEuler AD_STATE_BF16 exact diffusers bitwise rounding witness (0xbe9e = -0.30859375f).
+  (def- gate-flow-euler-bf16 ((m1 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let ((hv (cu/c-calloc 1 4)) (hsig (cu/c-calloc 2 4)) (hf32 (cu/c-calloc 1 4)) (hbf (cu/c-calloc 1 2))
+          (dv (cu/cu-alloc 4)) (dsig (cu/cu-alloc 8)) (df32 (cu/cu-alloc 4)) (dbf (cu/cu-alloc 2)))
+      (ffi-write-f32 hv 0 1.0234375) (ffi-write-f32 hsig 0 0.3) (ffi-write-f32 hsig 4 0.0)
+      (cu/cu-htod-async (cdr dv) hv 4 st) (cu/cu-htod-async (cdr dsig) hsig 8 st)
+      (cu/cu-htod-async (cdr dbf) hbf 2 st)
+      (k64 kb 0 (cdr dv)) (k64 kb 1 (cdr dsig)) (k64 kb 2 0) (k32 kb 3 0)
+      (k64 kb 4 (cdr dbf)) (k64 kb 5 (cdr df32)) (k64 kb 6 1) (k32 kb 7 0)
+      (let* ((rc (cu/ad-drv-launch m1 "ad_step_flow_euler_kernel" 1 1 1 32 1 1 0 st (+ kb 192)))
+             (c1 (if (fx= rc 0) (cu/cu-dtoh-async hbf (cdr dbf) 2 st) rc))
+             (c2 (if (fx= c1 0) (cu/cu-dtoh-async hf32 (cdr df32) 4 st) c1))
+             (sy (if (fx= c2 0) (cu/cu-stream-sync st) c2))
+             (got-bits (ffi-read-u16 hbf 0))
+             (got-f32 (ffi-read-f32 hf32 0))
+             (ok (and (fx= sy 0) (fx= got-bits 48798) (f64= got-f32 -0.30859375))))
+        (cu/cu-free (cdr dv)) (cu/cu-free (cdr dsig)) (cu/cu-free (cdr df32)) (cu/cu-free (cdr dbf))
+        (cu/c-free hv) (cu/c-free hsig) (cu/c-free hf32) (cu/c-free hbf)
+        (if ok
+          (progn (print "[GATE 8] FlowMatchEuler AD_STATE_BF16 exact diffusers bitwise witness (0xbe9e = -0.30859375) PASS") t)
+          (progn (print (cat "[GATE 8] FlowMatchEuler BF16 FAIL bits=" (str got-bits) " f32=" (str got-f32))) nil)))))
+
+  ;; Gate 9: Exact FP32 split proj_out cancellation (2^-9 preserved) + DiT AdaLN low-variance eps (1e-6 vs 1e-5).
+  (def- fill-u16-const ((buf int) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u16 buf (fx* i 2) v) (fill-u16-const buf (fx+ i 1) n v))))
+
+  (def- fill-f32-const ((buf int) (i i64) (n i64) (v f64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f32 buf (fx* i 4) v) (fill-f32-const buf (fx+ i 1) n v))))
+
+  (def- fill-dit-eps-row ((buf int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-u16 buf (fx* i 2) (f->bf16 (if (fx= (fxand i 1) 1) 0.001 -0.001)))
+        (fill-dit-eps-row buf (fx+ i 1) n))))
+
+  (def- gate-fp32-split-and-dit-eps ((m1 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((D 16)
+           (hx (cu/c-calloc D 2)) (hb (cu/c-calloc D 2)) (hg (cu/c-calloc D 2)) (hsub (cu/c-calloc D 4))
+           (dx (cu/cu-alloc (fx* D 2))) (db (cu/cu-alloc (fx* D 2))) (dg (cu/cu-alloc (fx* D 2))) (dsub (cu/cu-alloc (fx* D 4))))
+      (fill-u16-const hb 0 D (f->bf16 -1.0)) (fill-u16-const hg 0 D (f->bf16 1.0))
+      (fill-f32-const hsub 0 D (+ 1.0 (/ 1.0 512.0)))
+      (cu/cu-htod-async (cdr dx) hx (fx* D 2) st) (cu/cu-htod-async (cdr db) hb (fx* D 2) st)
+      (cu/cu-htod-async (cdr dg) hg (fx* D 2) st) (cu/cu-htod-async (cdr dsub) hsub (fx* D 4) st)
+      (k64 kb 0 (cdr dx)) (k64 kb 1 (cdr dsub)) (k64 kb 2 (cdr db)) (k64 kb 3 (cdr dg))
+      (k64 kb 4 D) (k32 kb 5 1) (k32 kb 6 D) (k64 kb 7 D)
+      (let* ((r0 (cu/ad-drv-launch m1 "ad_gated_residual_f32_bias_bf16_kernel" 1 1 1 32 1 1 0 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async hx (cdr dx) (fx* D 2) st) r0))
+             (sy0 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (got-split (cu/ad-bf16->f32 (ffi-read-u16 hx 0)))
+             (ok-split (and (fx= sy0 0) (f64< (fabs (- got-split (/ 1.0 512.0))) 1e-6)))
+             (hrow (cu/c-calloc D 2)) (hz (cu/c-calloc D 2)) (hy1 (cu/c-calloc D 2)) (hy2 (cu/c-calloc D 2))
+             (dr (cu/cu-alloc (fx* D 2))) (dz (cu/cu-alloc (fx* D 2)))
+             (dy1 (cu/cu-alloc (fx* D 2))) (dy2 (cu/cu-alloc (fx* D 2))))
+        (fill-dit-eps-row hrow 0 D)
+        (cu/cu-htod-async (cdr dr) hrow (fx* D 2) st) (cu/cu-htod-async (cdr dz) hz (fx* D 2) st)
+        (k64 kb 0 (cdr dr)) (k64 kb 1 (cdr dz)) (k64 kb 2 (cdr dz)) (k64 kb 3 (cdr dy1))
+        (k64 kb 4 1) (k32 kb 5 1) (k32 kb 6 D) (k64 kb 7 D) (kf32 kb 8 1e-6)
+        (let* ((e0 (cu/ad-drv-launch m1 "ad_adaln_layernorm_bf16_kernel" 1 1 1 32 1 1 0 st (+ kb 192)))
+               (_ (progn (k64 kb 3 (cdr dy2)) (kf32 kb 8 1e-5)))
+               (e1 (if (fx= e0 0) (cu/ad-drv-launch m1 "ad_adaln_layernorm_bf16_kernel" 1 1 1 32 1 1 0 st (+ kb 192)) e0))
+               (e2 (if (fx= e1 0) (cu/cu-dtoh-async hy1 (cdr dy1) (fx* D 2) st) e1))
+               (e3 (if (fx= e2 0) (cu/cu-dtoh-async hy2 (cdr dy2) (fx* D 2) st) e2))
+               (sy1 (if (fx= e3 0) (cu/cu-stream-sync st) e3))
+               (v1 (fabs (cu/ad-bf16->f32 (ffi-read-u16 hy1 0))))
+               (v2 (fabs (cu/ad-bf16->f32 (ffi-read-u16 hy2 0))))
+               (ok-eps (and (fx= sy1 0) (f64> v1 0.65) (f64< v1 0.76) (f64> v2 0.25) (f64< v2 0.35))))
+          (cu/cu-free (cdr dx)) (cu/cu-free (cdr db)) (cu/cu-free (cdr dg)) (cu/cu-free (cdr dsub))
+          (cu/cu-free (cdr dr)) (cu/cu-free (cdr dz)) (cu/cu-free (cdr dy1)) (cu/cu-free (cdr dy2))
+          (cu/c-free hx) (cu/c-free hb) (cu/c-free hg) (cu/c-free hsub)
+          (cu/c-free hrow) (cu/c-free hz) (cu/c-free hy1) (cu/c-free hy2)
+          (if (and ok-split ok-eps)
+            (progn (print (cat "[GATE 9] FP32 split proj_out (2^-9 preserved) + DiT eps (1e-6=" (str v1) " vs 1e-5=" (str v2) ") PASS")) t)
+            (progn (print (cat "[GATE 9] FP32 split/DiT eps FAIL split=" (str got-split) " v1=" (str v1) " v2=" (str v2))) nil))))))
+
+  ;; Gate 10: Batched B=4 VAE 3x3 im2col isolated-buffer boundary check (corner=4*(b+1), interior=9*(b+1)).
+  (def- fill-batch-im2col ((buf int) (b i64) (i i64) (hwc i64)) -> i64 !ffi
+    (cond
+      ((fx>= b 4) 0)
+      ((fx>= i hwc) (fill-batch-im2col buf (fx+ b 1) 0 hwc))
+      (t
+       (progn
+         (ffi-write-u16 buf (fx* (fx+ (fx* b hwc) i) 2) (f->bf16 (f64 (fx+ b 1))))
+         (fill-batch-im2col buf b (fx+ i 1) hwc)))))
+
+  (def- sum-im2col-9 ((hcol int) (base-el i64) (C i64) (t-i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= t-i 9) acc
+      (sum-im2col-9 hcol base-el C (fx+ t-i 1)
+                    (+ acc (cu/ad-bf16->f32 (ffi-read-u16 hcol (fx* (fx+ base-el (fx* t-i C)) 2)))))))
+
+  (def- check-batch-im2col ((hcol int) (b i64)) -> bool !ffi
+    (if (fx>= b 4) t
+      (let* ((H 4) (W 4) (C 8) (hw (fx* H W)) (nc (fx* 9 C))
+             (csum (sum-im2col-9 hcol (fx* (fx* b hw) nc) C 0 0.0))
+             (isum (sum-im2col-9 hcol (fx* (fx+ (fx* b hw) (fx+ W 1)) nc) C 0 0.0))
+             (want-c (* 4.0 (f64 (fx+ b 1))))
+             (want-i (* 9.0 (f64 (fx+ b 1)))))
+        (if (and (cu/ad-f64-finite? csum) (cu/ad-f64-finite? isum)
+                 (f64< (fabs (- csum want-c)) 1e-3) (f64< (fabs (- isum want-i)) 1e-3))
+          (check-batch-im2col hcol (fx+ b 1))
+          nil))))
+
+  (def- gate-batched-vae-im2col ((m2 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((B 4) (H 4) (W 4) (C 8) (nin (fx* B (fx* (fx* H W) C))) (ncol (fx* nin 9))
+           (hin (cu/c-calloc nin 2)) (hcol (cu/c-calloc ncol 2))
+           (din (cu/cu-alloc (fx* nin 2))) (dcol (cu/cu-alloc (fx* ncol 2))))
+      (fill-batch-im2col hin 0 0 (fx* (fx* H W) C))
+      (cu/cu-htod-async (cdr din) hin (fx* nin 2) st)
+      (k64 kb 0 (cdr din)) (k64 kb 1 (cdr dcol)) (k32 kb 2 H) (k32 kb 3 W)
+      (k32 kb 4 C) (k32 kb 5 0) (k32 kb 6 H) (k32 kb 7 B)
+      (let* ((r0 (cu/ad-drv-launch m2 "ad_nhwc_im2col_3x3_strip_noup_kernel" 16 1 1 256 1 1 0 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async hcol (cdr dcol) (fx* ncol 2) st) r0))
+             (sy (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (ok (and (fx= sy 0) (check-batch-im2col hcol 0))))
+        (cu/cu-free (cdr din)) (cu/cu-free (cdr dcol)) (cu/c-free hin) (cu/c-free hcol)
+        (if ok
+          (progn (print "[GATE 10] Batched B=4 VAE im2col isolated-buffer boundary check PASS") t)
+          (progn (print "[GATE 10] Batched B=4 VAE im2col FAIL") nil)))))
+
+  ;; Exact CPU FP64 scaled dot-product attention reference for [1, nh, S, dh] (BHSD or BSHD).
+  (def- cpu-attn-dot ((q int) (k int) (qb i64) (kb i64) (di i64) (dh i64) (acc f64)) -> f64 !ffi
+    (if (fx>= di dh) acc
+      (cpu-attn-dot q k qb kb (fx+ di 1) dh
+                    (+ acc (* (cu/ad-bf16->f32 (ffi-read-u16 q (fx* (fx+ qb di) 2)))
+                              (cu/ad-bf16->f32 (ffi-read-u16 k (fx* (fx+ kb di) 2))))))))
+
+  (def- cpu-attn-pv-j ((v int) (ws int) (j i64) (S i64) (vstr i64) (voff i64) (di i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j S) acc
+      (cpu-attn-pv-j v ws (fx+ j 1) S vstr voff di
+                     (+ acc (* (ffi-read-f64 ws (fx* j 8))
+                               (cu/ad-bf16->f32 (ffi-read-u16 v (fx* (fx+ (fx+ (fx* j vstr) voff) di) 2))))))))
+
+  (def- cpu-attn-pv ((v int) (ws int) (out int) (s0 i64) (S i64) (dh i64) (vstr i64) (voff i64) (ob i64) (di i64)) -> i64 !ffi
+    (if (fx>= di dh) 0
+      (let ((val (cpu-attn-pv-j v ws 0 S vstr voff di 0.0)))
+        (ffi-write-u16 out (fx* (fx+ ob di) 2) (cu/ad-f32->bf16-rne (cu/ad-f32->u32 val)))
+        (cpu-attn-pv v ws out s0 S dh vstr voff ob (fx+ di 1)))))
+
+  (def- cpu-exp ((x f64)) -> f64 !ffi (cu/c-pow 2.718281828459045 x))
+
+  (def- cpu-attn-row ((q int) (k int) (v int) (out int) (ws int) (hi i64) (i i64) (S i64) (nh i64) (dh i64)
+                      (bhsd bool) (sc f64)) -> i64 !ffi
+    (if (fx>= i S) 0
+      (let* ((qstr (if bhsd dh (fx* nh dh))) (qoff (if bhsd (fx* (fx* hi S) dh) (fx* hi dh)))
+             (qb (fx+ (fx* i qstr) qoff))
+             (mx (cpu-attn-scores q k ws qb 0 S qstr qoff dh sc -1.0e30))
+             (sm (cpu-attn-soft ws 0 S mx 0.0))
+             (_ (cpu-attn-norm ws 0 S sm))
+             (ob (fx+ (fx* i (fx* nh dh)) (fx* hi dh))))
+        (cpu-attn-pv v ws out i S dh qstr qoff ob 0)
+        (cpu-attn-row q k v out ws hi (fx+ i 1) S nh dh bhsd sc))))
+
+  (def- cpu-attn-scores ((q int) (k int) (ws int) (qb i64) (j i64) (S i64) (kstr i64) (koff i64)
+                         (D i64) (sc f64) (mx f64)) -> f64 !ffi
+    (if (fx>= j S) mx
+      (let ((v (* (cpu-attn-dot q k qb (fx+ (fx* j kstr) koff) 0 D 0.0) sc)))
+        (ffi-write-f64 ws (fx* j 8) v)
+        (cpu-attn-scores q k ws qb (fx+ j 1) S kstr koff D sc (if (f64> v mx) v mx)))))
+
+  (def- cpu-attn-soft ((ws int) (j i64) (S i64) (mx f64) (sm f64)) -> f64 !ffi
+    (if (fx>= j S) sm
+      (let ((e (cpu-exp (- (ffi-read-f64 ws (fx* j 8)) mx))))
+        (ffi-write-f64 ws (fx* j 8) e) (cpu-attn-soft ws (fx+ j 1) S mx (+ sm e)))))
+
+  (def- cpu-attn-norm ((ws int) (j i64) (S i64) (sm f64)) -> i64 !ffi
+    (if (fx>= j S) 0
+      (progn (ffi-write-f64 ws (fx* j 8) (/ (ffi-read-f64 ws (fx* j 8)) sm))
+             (cpu-attn-norm ws (fx+ j 1) S sm))))
+
+  ;; Gate 5: sm_80 FA2 d128 (S=64 exact & S=35 gen) vs CPU FP64 oracle (+ fail-closed Hopper sm_90a FA3 d128 on SM 9.0).
+  (def- gate-fa-d128 ((m3 i64) (m4 i64) (req-sm90 bool) (st int) (kb int) (S i64)) -> bool (!io !ffi)
+    (let* ((H 2) (D 128) (n (fx* (fx* H S) D)) (sc (/ 1.0 (cu/c-sqrt 128.0))) (ex (fx= (fxand S 63) 0))
+           (hq (cu/c-calloc n 2)) (hk (cu/c-calloc n 2)) (hv (cu/c-calloc n 2))
+           (href (cu/c-calloc n 2)) (ho2 (cu/c-calloc n 2)) (ho3 (cu/c-calloc n 2)) (ws (cu/c-calloc S 8))
+           (dq (cu/cu-alloc (fx* n 2))) (dk (cu/cu-alloc (fx* n 2))) (dv (cu/cu-alloc (fx* n 2)))
+           (do2 (cu/cu-alloc (fx* n 2))) (do3 (cu/cu-alloc (fx* n 2))))
+      (fill-bf16 hq 0 n 3 0.6) (fill-bf16 hk 0 n 9 0.6) (fill-bf16 hv 0 n 17 0.6)
+      (cpu-attn-row hq hk hv href ws 0 0 S H D t sc) (cpu-attn-row hq hk hv href ws 1 0 S H D t sc)
+      (cu/cu-htod-async (cdr dq) hq (fx* n 2) st) (cu/cu-htod-async (cdr dk) hk (fx* n 2) st)
+      (cu/cu-htod-async (cdr dv) hv (fx* n 2) st)
+      (k64 kb 0 (cdr dq)) (k64 kb 1 (cdr dk)) (k64 kb 2 (cdr dv)) (k64 kb 3 (cdr do2))
+      (k32 kb 4 1) (k32 kb 5 H) (k32 kb 6 S) (k32 kb 7 S) (k32 kb 8 (fx* H D)) (kf32 kb 9 sc)
+      (let* ((gx (fx/ (fx+ S 127) 128))
+             (r0 (cu/ad-drv-launch m3 (if ex "ad_flash_attn_d128_bc64_8w_bhsd_bf16_exact_kernel" "ad_flash_attn_d128_bc64_8w_bhsd_bf16_gen_kernel")
+                                   gx H 1 128 1 1 65536 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho2 (cdr do2) (fx* n 2) st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (ok2 (and (fx= r2 0) (check-bf16-cos href ho2 n 0.9995 0.02)))
+             (ok3 (cond
+                    ((not req-sm90) t)
+                    ((fx<= m4 0) nil)
+                    (t
+                     (k64 kb 3 (cdr do3))
+                     (let* ((q0 (cu/ad-drv-launch m4 (if ex "ad_fa3_wgmma_d128_bhsd_bf16_exact_kernel" "ad_fa3_wgmma_d128_bhsd_bf16_gen_kernel")
+                                                  gx H 1 256 1 1 98304 st (+ kb 192)))
+                            (q1 (if (fx= q0 0) (cu/cu-dtoh-async ho3 (cdr do3) (fx* n 2) st) q0))
+                            (q2 (if (fx= q1 0) (cu/cu-stream-sync st) q1)))
+                       (and (fx= q2 0) (check-bf16-cos href ho3 n 0.9995 0.02) (check-bf16-cos ho2 ho3 n 0.9998 0.015)))))))
+        (cu/cu-free (cdr dq)) (cu/cu-free (cdr dk)) (cu/cu-free (cdr dv)) (cu/cu-free (cdr do2)) (cu/cu-free (cdr do3))
+        (cu/c-free hq) (cu/c-free hk) (cu/c-free hv) (cu/c-free href) (cu/c-free ho2) (cu/c-free ho3) (cu/c-free ws)
+        (if (and ok2 ok3)
+          (progn
+            (print (if req-sm90
+                     (cat "[GATE 5] FA2 + FA3 SM90 native d128 S=" (str S) " PASS (m4_loaded=1)")
+                     (cat "[GATE 5] FA2 d128 S=" (str S) " PASS"))) t)
+          (progn (print (cat "[GATE 5] FA2/FA3 d128 S=" (str S) " FAIL")) nil)))))
+
+  ;; Gate 6: sm_80 FA2 d72 vs CPU FP64 oracle (+ fail-closed Hopper sm_90a FA3 d72 on SM 9.0).
+  (def- gate-fa-d72 ((m3 i64) (m4 i64) (req-sm90 bool) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((H 2) (S 64) (D 72) (n (fx* (fx* H S) D)) (sc (/ 1.0 (cu/c-sqrt 72.0)))
+           (hq (cu/c-calloc n 2)) (hk (cu/c-calloc n 2)) (hv (cu/c-calloc n 2))
+           (href (cu/c-calloc n 2)) (ho2 (cu/c-calloc n 2)) (ho3 (cu/c-calloc n 2)) (ws (cu/c-calloc S 8))
+           (dq (cu/cu-alloc (fx* n 2))) (dk (cu/cu-alloc (fx* n 2))) (dv (cu/cu-alloc (fx* n 2)))
+           (do2 (cu/cu-alloc (fx* n 2))) (do3 (cu/cu-alloc (fx* n 2))))
+      (fill-bf16 hq 0 n 21 0.6) (fill-bf16 hk 0 n 27 0.6) (fill-bf16 hv 0 n 33 0.6)
+      (cpu-attn-row hq hk hv href ws 0 0 S H D nil sc) (cpu-attn-row hq hk hv href ws 1 0 S H D nil sc)
+      (cu/cu-htod-async (cdr dq) hq (fx* n 2) st) (cu/cu-htod-async (cdr dk) hk (fx* n 2) st)
+      (cu/cu-htod-async (cdr dv) hv (fx* n 2) st)
+      (k64 kb 0 (cdr dq)) (k64 kb 1 (cdr dk)) (k64 kb 2 (cdr dv)) (k64 kb 3 (cdr do2))
+      (k64 kb 4 0) (k64 kb 5 0) (k32 kb 6 1) (k32 kb 7 H) (k32 kb 8 S) (k32 kb 9 S)
+      (k32 kb 10 (fx* H D)) (kf32 kb 11 sc) (k32 kb 12 0) (k32 kb 13 (fx* H D))
+      (let* ((r0 (cu/ad-drv-launch m3 "ad_flash_attn_bf16_d72_kernel" H 1 1 128 1 1 45056 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho2 (cdr do2) (fx* n 2) st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (ok2 (and (fx= r2 0) (check-bf16-cos href ho2 n 0.9995 0.02)))
+             (ok3 (cond
+                    ((not req-sm90) t)
+                    ((fx<= m4 0) nil)
+                    (t
+                     (k64 kb 0 (cdr dq)) (k64 kb 1 (cdr dk)) (k64 kb 2 (cdr dv)) (k64 kb 3 (cdr do3))
+                     (k32 kb 4 1) (k32 kb 5 H) (k32 kb 6 S) (k32 kb 7 S)
+                     (k32 kb 8 (fx* H D)) (k32 kb 9 (fx* H D)) (kf32 kb 10 sc)
+                     (let* ((q0 (cu/ad-drv-launch m4 "ad_fa3_wgmma_d72_bf16_kernel" 1 H 1 256 1 1 98304 st (+ kb 192)))
+                            (q1 (if (fx= q0 0) (cu/cu-dtoh-async ho3 (cdr do3) (fx* n 2) st) q0))
+                            (q2 (if (fx= q1 0) (cu/cu-stream-sync st) q1)))
+                       (and (fx= q2 0) (check-bf16-cos href ho3 n 0.9995 0.02) (check-bf16-cos ho2 ho3 n 0.9998 0.015)))))))
+        (cu/cu-free (cdr dq)) (cu/cu-free (cdr dk)) (cu/cu-free (cdr dv)) (cu/cu-free (cdr do2)) (cu/cu-free (cdr do3))
+        (cu/c-free hq) (cu/c-free hk) (cu/c-free hv) (cu/c-free href) (cu/c-free ho2) (cu/c-free ho3) (cu/c-free ws)
+        (if (and ok2 ok3)
+          (progn
+            (print (if req-sm90 "[GATE 6] FA2 + FA3 SM90 native d72 PASS (m4_loaded=1)" "[GATE 6] FA2 d72 PASS")) t)
+          (progn (print "[GATE 6] FAIL") nil)))))
+
+  ;; Checks all n BF16 elements in buf are finite (no NaN/Inf).
+  (def- all-bf16-finite? ((buf int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (fxand (ffi-read-u16 buf (fx* i 2)) 32640) 32640) nil)
+      (t (all-bf16-finite? buf (fx+ i 1) n))))
+
+  ;; Verifies one query row (b, hi, qi) of GPU output ho against exact FP64 CPU attention oracle + non-uniform signal.
+  (def- fa3-check-dim ((v int) (ws int) (ho int) (S i64) (vstr i64) (voff i64) (ob i64) (di i64) (dh i64)
+                       (me f64) (mvu f64)) -> (pair f64 f64) !ffi
+    (if (fx>= di dh) (cons me mvu)
+      (let* ((ref (cpu-attn-pv-j v ws 0 S vstr voff di 0.0))
+             (unif (fa3-unif-v v 0 S vstr voff di 0.0))
+             (got (cu/ad-bf16->f32 (ffi-read-u16 ho (fx* (fx+ ob di) 2))))
+             (err (let ((d (- got ref))) (if (f64< d 0.0) (- 0.0 d) d)))
+             (vu (let ((d (- ref unif))) (if (f64< d 0.0) (- 0.0 d) d))))
+        (fa3-check-dim v ws ho S vstr voff ob (fx+ di 1) dh
+                       (if (f64> err me) err me) (if (f64> vu mvu) vu mvu)))))
+
+  (def- fa3-unif-v ((v int) (j i64) (S i64) (vstr i64) (voff i64) (di i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j S) (/ acc (f64 S))
+      (fa3-unif-v v (fx+ j 1) S vstr voff di
+                  (+ acc (cu/ad-bf16->f32 (ffi-read-u16 v (fx* (fx+ (fx+ (fx* j vstr) voff) di) 2)))))))
+
+  ;; Checks a list of query rows across all (bi, hi) for BHSD (d128) or packed 3*D QKV (d72) against CPU FP64 oracle.
+  (def- fa3-check-rows ((q int) (k int) (v int) (ho int) (ws int) (nb i64) (nh i64) (ns i64) (dh i64)
+                        (qstr i64) (qoff-fn (fn (i64 i64) i64)) (koff-fn (fn (i64 i64) i64)) (voff-fn (fn (i64 i64) i64))
+                        (sc f64) (qrows (list i64)) (bi i64) (hi i64) (rs (list i64)) (me f64) (mvu f64)) -> (pair f64 f64) !ffi
+    (cond
+      ((fx>= bi nb) (cons me mvu))
+      ((fx>= hi nh) (fa3-check-rows q k v ho ws nb nh ns dh qstr qoff-fn koff-fn voff-fn sc qrows (fx+ bi 1) 0 qrows me mvu))
+      ((null rs) (fa3-check-rows q k v ho ws nb nh ns dh qstr qoff-fn koff-fn voff-fn sc qrows bi (fx+ hi 1) qrows me mvu))
+      (t
+       (let* ((qi (car rs)) (dd (fx* nh dh))
+              (qb (fx+ (fx* qi qstr) (qoff-fn bi hi)))
+              (koff (koff-fn bi hi)) (voff (voff-fn bi hi))
+              (mx (cpu-attn-scores q k ws qb 0 ns qstr koff dh sc -1.0e30))
+              (sm (cpu-attn-soft ws 0 ns mx 0.0))
+              (_ (cpu-attn-norm ws 0 ns sm))
+              (ob (fx+ (fx* (fx+ (fx* bi ns) qi) dd) (fx* hi dh)))
+              (dm (fa3-check-dim v ws ho ns qstr voff ob 0 dh me mvu)))
+         (fa3-check-rows q k v ho ws nb nh ns dh qstr qoff-fn koff-fn voff-fn sc qrows bi hi (cdr rs) (car dm) (cdr dm))))))
+
+  ;; Production-like Hopper sm_90a FA3 d128 case (multi-batch, multi-tile WG0+WG1, full-tile <true> / tail <false>).
+  (def- gate-fa3-d128-case ((m4 i64) (st int) (kb int) (B i64) (H i64) (S i64) (full-kv bool) (tag str)) -> bool (!io !ffi)
+    (let* ((dh 128) (D (fx* H dh)) (n (fx* (fx* (fx* B H) S) dh)) (sc (/ 1.0 (cu/c-sqrt 128.0)))
+           (hq (cu/c-calloc n 2)) (hk (cu/c-calloc n 2)) (hv (cu/c-calloc n 2)) (ho (cu/c-calloc n 2)) (ws (cu/c-calloc S 8))
+           (dq (cu/cu-alloc (fx* n 2))) (dk (cu/cu-alloc (fx* n 2))) (dv (cu/cu-alloc (fx* n 2))) (do (cu/cu-alloc (fx* n 2))))
+      (fill-bf16 hq 0 n 5 0.9) (fill-bf16 hk 0 n 11 0.9) (fill-bf16 hv 0 n 19 0.8)
+      (cu/cu-htod-async (cdr dq) hq (fx* n 2) st) (cu/cu-htod-async (cdr dk) hk (fx* n 2) st)
+      (cu/cu-htod-async (cdr dv) hv (fx* n 2) st)
+      (k64 kb 0 (cdr dq)) (k64 kb 1 (cdr dk)) (k64 kb 2 (cdr dv)) (k64 kb 3 (cdr do))
+      (k32 kb 4 B) (k32 kb 5 H) (k32 kb 6 S) (k32 kb 7 S) (k32 kb 8 D) (kf32 kb 9 sc)
+      (let* ((gx (fx/ (fx+ S 127) 128))
+             (fn (if full-kv "ad_fa3_wgmma_d128_bhsd_bf16_exact_kernel" "ad_fa3_wgmma_d128_bhsd_bf16_gen_kernel"))
+             (r0 (cu/ad-drv-launch m4 fn gx H B 256 1 1 98304 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho (cdr do) (fx* n 2) st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (qrows (if (fx> S 128) (list 0 63 64 127 128 (fx/ S 2) (fx- S 1)) (list 0 (fx/ S 2) (fx- S 1))))
+             (off-fn (lambda ((bi i64) (hi i64)) (fx* (fx* (fx+ (fx* bi H) hi) S) dh)))
+             (fin (and (fx= r2 0) (all-bf16-finite? ho 0 n)))
+             (cm (if fin (fa3-check-rows hq hk hv ho ws B H S dh dh off-fn off-fn off-fn sc qrows 0 0 qrows 0.0 0.0) (cons 9.0 0.0)))
+             (ok (and fin (not (f64> (car cm) 0.015)) (not (f64< (cdr cm) 0.05)))))
+        (cu/cu-free (cdr dq)) (cu/cu-free (cdr dk)) (cu/cu-free (cdr dv)) (cu/cu-free (cdr do))
+        (cu/c-free hq) (cu/c-free hk) (cu/c-free hv) (cu/c-free ho) (cu/c-free ws)
+        (print (cat "[GATE 5-SM90] " tag (if ok " PASS (m4_loaded=1)" " FAIL")
+                    " fin=" (if fin "1" "0") " me=" (str (car cm)) " mvu=" (str (cdr cm)))) ok)))
+
+  ;; Large equal-logit softmax stability witness on FA3 d128: Q=K=24576 BF16, V=1.0 -> exact 1.0 everywhere.
+  (def- fill-const-u16 ((buf int) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u16 buf (fx* i 2) v) (fill-const-u16 buf (fx+ i 1) n v))))
+
+  (def- check-exact-u16 ((buf int) (i i64) (n i64) (exp i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (ffi-read-u16 buf (fx* i 2)) exp)) nil)
+      (t (check-exact-u16 buf (fx+ i 1) n exp))))
+
+  (def- gate-fa3-d128-large-logit ((m4 i64) (st int) (kb int)) -> bool (!io !ffi)
+    (let* ((S 64) (dh 128) (n (fx* S dh)) (sc (/ 1.0 (cu/c-sqrt 128.0)))
+           (hq (cu/c-calloc n 2)) (hv (cu/c-calloc n 2)) (ho (cu/c-calloc n 2))
+           (dq (cu/cu-alloc (fx* n 2))) (dv (cu/cu-alloc (fx* n 2))) (do (cu/cu-alloc (fx* n 2))))
+      (fill-const-u16 hq 0 n (cu/ad-f32->bf16-rne (cu/ad-f32->u32 24576.0)))
+      (fill-const-u16 hv 0 n 16256)
+      (cu/cu-htod-async (cdr dq) hq (fx* n 2) st) (cu/cu-htod-async (cdr dv) hv (fx* n 2) st)
+      (k64 kb 0 (cdr dq)) (k64 kb 1 (cdr dq)) (k64 kb 2 (cdr dv)) (k64 kb 3 (cdr do))
+      (k32 kb 4 1) (k32 kb 5 1) (k32 kb 6 S) (k32 kb 7 S) (k32 kb 8 dh) (kf32 kb 9 sc)
+      (let* ((r0 (cu/ad-drv-launch m4 "ad_fa3_wgmma_d128_bhsd_bf16_exact_kernel" 1 1 1 256 1 1 98304 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho (cdr do) (fx* n 2) st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (ok (and (fx= r2 0) (check-exact-u16 ho 0 n 16256))))
+        (cu/cu-free (cdr dq)) (cu/cu-free (cdr dv)) (cu/cu-free (cdr do))
+        (cu/c-free hq) (cu/c-free hv) (cu/c-free ho)
+        (print (if ok "[GATE 5-SM90] FA3 d128 large equal-logit softmax witness PASS (exact 1.0, m4_loaded=1)"
+                 "[GATE 5-SM90] FA3 d128 large equal-logit FAIL")) ok)))
+
+  ;; Production-like Hopper sm_90a FA3 d72 packed 3*D QKV stride (DiT layout, multi-batch & multi-tile WG0+WG1).
+  (def- gate-fa3-d72-strided ((m4 i64) (st int) (kb int) (B i64) (H i64) (S i64) (tag str)) -> bool (!io !ffi)
+    (let* ((dh 72) (D (fx* H dh)) (nqkv (fx* (fx* (fx* B S) 3) D)) (no (fx* (fx* B S) D))
+           (sc (/ 1.0 (cu/c-sqrt 72.0)))
+           (hqkv (cu/c-calloc nqkv 2)) (ho (cu/c-calloc no 2)) (ws (cu/c-calloc S 8))
+           (dqkv (cu/cu-alloc (fx* nqkv 2))) (do (cu/cu-alloc (fx* no 2))))
+      (fill-bf16 hqkv 0 nqkv 7 0.9)
+      (cu/cu-htod-async (cdr dqkv) hqkv (fx* nqkv 2) st)
+      (k64 kb 0 (cdr dqkv)) (k64 kb 1 (+ (cdr dqkv) (fx* D 2))) (k64 kb 2 (+ (cdr dqkv) (fx* D 4))) (k64 kb 3 (cdr do))
+      (k32 kb 4 B) (k32 kb 5 H) (k32 kb 6 S) (k32 kb 7 S) (k32 kb 8 (fx* 3 D)) (k32 kb 9 D) (kf32 kb 10 sc)
+      (let* ((gx (fx/ (fx+ S 127) 128))
+             (r0 (cu/ad-drv-launch m4 "ad_fa3_wgmma_d72_bf16_kernel" gx H B 256 1 1 98304 st (+ kb 192)))
+             (r1 (if (fx= r0 0) (cu/cu-dtoh-async ho (cdr do) (fx* no 2) st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-stream-sync st) r1))
+             (qrows (if (fx> S 128) (list 0 63 64 127 128 (fx/ S 2) (fx- S 1)) (list 0 (fx/ S 2) (fx- S 1))))
+             (qoff (lambda ((bi i64) (hi i64)) (fx+ (fx* (fx* (fx* bi S) 3) D) (fx* hi dh))))
+             (koff (lambda ((bi i64) (hi i64)) (fx+ (fx+ (fx* (fx* (fx* bi S) 3) D) D) (fx* hi dh))))
+             (voff (lambda ((bi i64) (hi i64)) (fx+ (fx+ (fx* (fx* (fx* bi S) 3) D) (fx* 2 D)) (fx* hi dh))))
+             (fin (and (fx= r2 0) (all-bf16-finite? ho 0 no)))
+             (cm (if fin (fa3-check-rows hqkv hqkv hqkv ho ws B H S dh (fx* 3 D) qoff koff voff sc qrows 0 0 qrows 0.0 0.0) (cons 9.0 0.0)))
+             (ok (and fin (not (f64> (car cm) 0.015)) (not (f64< (cdr cm) 0.05)))))
+        (cu/cu-free (cdr dqkv)) (cu/cu-free (cdr do)) (cu/c-free hqkv) (cu/c-free ho) (cu/c-free ws)
+        (print (cat "[GATE 6-SM90] " tag (if ok " PASS (m4_loaded=1)" " FAIL")
+                    " fin=" (if fin "1" "0") " me=" (str (car cm)) " mvu=" (str (cdr cm)))) ok)))
+
+  ;; Full Hopper SM 9.0 production-like FA3 suite (all 7 retired cases: multi-batch, multi-tile WG0+WG1, large-logit, packed 3*D stride).
+  (def- gate-sm90-suite ((m4 i64) (req-sm90 bool) (st int) (kb int)) -> bool (!io !ffi)
+    (if (not req-sm90) t
+      (let* ((a0 (gate-fa3-d128-case m4 st kb 1 2 35 nil "FA3 d128 <false> B=1 S=35 tail"))
+             (a1 (gate-fa3-d128-case m4 st kb 2 2 195 nil "FA3 d128 <false> B=2 S=195 multi-tile WG0+WG1"))
+             (a2 (gate-fa3-d128-case m4 st kb 1 2 256 t "FA3 d128 <true> B=1 S=256 full-tile"))
+             (a3 (gate-fa3-d128-large-logit m4 st kb))
+             (a4 (gate-fa3-d72-strided m4 st kb 1 2 35 "FA3 d72 strided 3*D B=1 S=35 tail"))
+             (a5 (gate-fa3-d72-strided m4 st kb 2 2 195 "FA3 d72 strided 3*D B=2 S=195 multi-tile WG0+WG1"))
+             (a6 (gate-fa3-d72-strided m4 st kb 2 2 256 "FA3 d72 strided 3*D B=2 S=256 full-tile")))
+        (and (fx> m4 0) a0 a1 a2 a3 a4 a5 a6))))
+
+  ;; Main GPU gates entrypoint: returns 0 on PASS, 77 on no GPU, 1 on FAIL.
+  (def ad-gpu-gates-main () -> i64 (!io !ffi)
+    (if (not (fx= (cu/cu-init) 0)) (progn (print "[SKIP] CUDA driver unavailable") 77)
+      (let ((dr (cu/cu-dev-get 0)))
+        (if (not (fx= (car dr) 0)) (progn (print "[SKIP] No CUDA GPU") 77)
+          (let* ((dev (cdr dr)) (maj (cdr (cu/cu-dev-attr 75 dev))) (min (cdr (cu/cu-dev-attr 76 dev)))
+                 (pr (cu/cu-prim-retain dev)) (ctx (cdr pr))
+                 (prc (if (fx= (car pr) 0) (cu/cu-ctx-push ctx) -1))
+                 (sr (if (fx= prc 0) (cu/cu-stream-new) (cons -1 0)))
+                 (st (cdr sr)) (kb (cu/c-calloc 1 384)))
+            (if (or (not (fx= prc 0)) (not (fx= (car sr) 0)) (= kb 0))
+              (progn (cu/c-free kb) (if (fx= (car sr) 0) (cu/cu-stream-del st))
+                     (if (fx= prc 0) (cu/cu-ctx-pop)) (if (fx= (car pr) 0) (cu/cu-prim-release dev)) 1)
+              (let* ((_ (print (cat "[GPU_GATES] SM " (str maj) "." (str min))))
+                     (req-sm90 (and (fx= maj 9) (fx= min 0)))
+                     (m1 (cu/ad-drv-pin-mod 1 (dptx/diffusion-core-ptx-str) st))
+                     (m2 (cu/ad-drv-pin-mod 2 (dptx/diffusion-vae-text-ptx-str) st))
+                     (m3 (cu/ad-drv-pin-mod 3 (dptx/diffusion-flash-ptx-str) st))
+                     (m4 (if req-sm90 (cu/ad-drv-pin-mod 4 (dptx/diffusion-sm90-ptx-str) st) 0))
+                     (ok-pr (cond
+                              ((not req-sm90) t)
+                              ((fx<= m4 0) (print "[SM90_PROBE] FAIL: sm_90a module failed to load") nil)
+                              (t
+                               (let ((df (cu/cu-alloc 4)) (hf (cu/c-calloc 1 4)))
+                                 (cu/cu-memset-async (cdr df) 0 4 st) (k64 kb 0 (cdr df))
+                                 (let* ((p0 (cu/ad-drv-launch m4 "ad_sm90_wgmma_probe_kernel" 1 1 1 1 1 1 0 st (+ kb 192)))
+                                        (p1 (if (fx= p0 0) (cu/cu-dtoh-async hf (cdr df) 4 st) p0))
+                                        (p2 (if (fx= p1 0) (cu/cu-stream-sync st) p1))
+                                        (ok (and (fx= p2 0) (fx= (ffi-read-i32 hf 0) 1))))
+                                   (cu/cu-free (cdr df)) (cu/c-free hf)
+                                   (print (if ok "[SM90_PROBE] ad_sm90_wgmma_probe_kernel PASS (m4_loaded=1, out=1)"
+                                            "[SM90_PROBE] FAIL"))
+                                   ok)))))
+                     (ok (and (fx> m1 0) (fx> m2 0) (fx> m3 0) ok-pr
+                              (gate-rgb8 m2 st kb) (gate-dpm2m-null m1 st kb)
+                              (gate-t5-lut m2 st kb) (gate-vae-conv-out m2 st kb) (gate-welford-gn m2 st kb)
+                              (gate-graph-alloc-reject st)
+                              (gate-flow-euler-bf16 m1 st kb) (gate-fp32-split-and-dit-eps m1 st kb)
+                              (gate-batched-vae-im2col m2 st kb)
+                              (gate-fa-d128 m3 m4 req-sm90 st kb 64) (gate-fa-d128 m3 m4 req-sm90 st kb 35)
+                              (gate-fa-d72 m3 m4 req-sm90 st kb)
+                              (gate-sm90-suite m4 req-sm90 st kb))))
+                (cu/c-free kb) (cu/cu-stream-del st) (cu/cu-ctx-pop) (cu/cu-prim-release dev)
+                (if ok (progn (print "[PASS] ALL_DIFFUSION_GPU_GATES_OK") 0) 1))))))))
+
+  (export-c "ad_gpu_gates_main" ad-gpu-gates-main () -> i64))

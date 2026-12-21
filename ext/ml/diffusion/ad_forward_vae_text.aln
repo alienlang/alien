@@ -1,0 +1,495 @@
+;;; ext/ml/diffusion/ad_forward_vae_text.aln -- Pure-Alien VAE Decoder & CLIP-L / T5-XXL Text Encoders.
+;;;
+;;; Mirrors ad_forward_vae_text.cuh byte-for-byte: 3-step Chan-merge GroupNorm(32), strip-tiled 3x3
+;;; NHWC Conv2d (batched + zero-alias 2x upsampling + fused GN+SiLU), mid-block chunked-Q D=512
+;;; attention, fused 128->3 RGB8 conv_out, 12-layer CLIP-L, and 24-layer T5-XXL with GPU bucket LUT.
+
+(module ad_forward_vae_text
+  (import ad_cuda_ffi :as cu)
+  (import ad_state :as st)
+  (import ad_weights :as wt)
+  (import ad_cublaslt :as lt)
+  (export ad-launch-vae-decode ad-launch-text-encoders)
+
+  ;; Returns minimum of two i64 values.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- grid256 ((n i64)) -> i64 (min2 (fx/ (fx+ n 255) 256) 65535))
+
+  ;; Launches deterministic 3-step Chan-merge GroupNorm(32) + optional SiLU.
+  (def- launch-gn ((eng int) (x int) (w-slot i64) (y int)
+                   (B i64) (H i64) (W i64) (C i64) (silu bool) (stream int)) -> i64 !ffi
+    (let* ((G 32) (P 32) (hw (fx* H W))
+           (m2 (ffi-read-i64 eng (st/ENG_MOD2)))
+           (parts (st/ad-reg-ptr eng (cu/AD_REG_VAE_GN_STATS)))
+           (fins (+ parts (fx* (fx* (fx* B G) P) 12)))
+           (gw (wt/ad-w-get eng w-slot)) (gb (wt/ad-w-get eng (fx+ w-slot 1)))
+           (r0 (if (or (fx= C 128) (fx= C 256) (fx= C 512))
+                 (progn
+                   (st/ad-karg-u64 eng 0 x) (st/ad-karg-u64 eng 1 parts)
+                   (st/ad-karg-u32 eng 2 B) (st/ad-karg-u32 eng 3 hw)
+                   (st/ad-karg-u32 eng 4 C) (st/ad-karg-u32 eng 5 P)
+                   (st/ad-klaunch eng m2 "ad_gn_partials_coalesced32_kernel" (fx* B P) 1 1 1024 1 1 0 stream))
+                 (progn
+                   (st/ad-karg-u64 eng 0 x) (st/ad-karg-u64 eng 1 parts)
+                   (st/ad-karg-u32 eng 2 B) (st/ad-karg-u32 eng 3 hw)
+                   (st/ad-karg-u32 eng 4 C) (st/ad-karg-u32 eng 5 G) (st/ad-karg-u32 eng 6 P)
+                   (st/ad-klaunch eng m2 "ad_gn_partials_kernel" (fx* (fx* B G) P) 1 1 256 1 1 0 stream)))))
+      (if (not (fx= r0 0)) r0
+        (progn
+          (st/ad-karg-u64 eng 0 parts) (st/ad-karg-u64 eng 1 fins)
+          (st/ad-karg-u32 eng 2 (fx* B G)) (st/ad-karg-u32 eng 3 P) (st/ad-karg-f32 eng 4 0.000001)
+          (let ((r1 (st/ad-klaunch eng m2 "ad_gn_finalize_kernel" (fx* B G) 1 1 32 1 1 0 stream)))
+            (if (not (fx= r1 0)) r1
+              (progn
+                (st/ad-karg-u64 eng 0 x) (st/ad-karg-u64 eng 1 y)
+                (st/ad-karg-u64 eng 2 fins) (st/ad-karg-u64 eng 3 gw) (st/ad-karg-u64 eng 4 gb)
+                (st/ad-karg-u32 eng 5 B) (st/ad-karg-u32 eng 6 hw)
+                (st/ad-karg-u32 eng 7 C) (st/ad-karg-u32 eng 8 G)
+                (st/ad-klaunch eng m2 (if silu "ad_gn_apply_silu_kernel" "ad_gn_apply_nosilu_kernel")
+                               (grid256 (fx* (fx* B hw) C)) 1 1 256 1 1 0 stream))))))))
+
+  ;; Batched multi-image im2col + GEMM loop for launch-conv3x3.
+  (def- conv-batch-go ((eng int) (x int) (w int) (bi int) (y int) (im2col int)
+                       (b0 i64) (B i64) (bch i64) (Hi i64) (Wi i64) (Ho i64) (Wo i64)
+                       (Ci i64) (Co i64) (K i64) (up bool) (beta f64) (stream int) (cap bool)) -> i64 !ffi
+    (if (fx>= b0 B) 0
+      (let* ((bc (min2 bch (fx- B b0)))
+             (xb (+ x (fx* (fx* (fx* (fx* b0 Hi) Wi) Ci) 2)))
+             (yb (+ y (fx* (fx* (fx* (fx* b0 Ho) Wo) Co) 2)))
+             (pix (fx* (fx* bc Ho) Wo))
+             (vecs (if (fx= (fxand Ci 7) 0) (fx* pix (fxshr Ci 3)) (fx* pix K)))
+             (fn (if up "ad_nhwc_im2col_3x3_strip_up_kernel" "ad_nhwc_im2col_3x3_strip_noup_kernel")))
+        (st/ad-karg-u64 eng 0 xb) (st/ad-karg-u64 eng 1 im2col)
+        (st/ad-karg-u32 eng 2 Hi) (st/ad-karg-u32 eng 3 Wi) (st/ad-karg-u32 eng 4 Ci)
+        (st/ad-karg-u32 eng 5 0) (st/ad-karg-u32 eng 6 Ho) (st/ad-karg-u32 eng 7 bc)
+        (let ((r0 (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) fn (grid256 vecs) 1 1 256 1 1 0 stream)))
+          (if (not (fx= r0 0)) r0
+            (let ((r1 (lt/ad-lt-gemm-bf16 eng im2col w bi yb pix Co K K Co (cu/AD_EPI_BIAS) beta stream cap)))
+              (if (not (fx= r1 0)) r1
+                (conv-batch-go eng x w bi y im2col (fx+ b0 bc) B bch Hi Wi Ho Wo Ci Co K up beta stream cap))))))))
+
+  ;; Strip-tiled per-image im2col + GEMM loops for launch-conv3x3.
+  (def- conv-strip-y ((eng int) (xb int) (w int) (bi int) (yb int) (im2col int)
+                      (y0 i64) (strip-h i64) (Hi i64) (Wi i64) (Ho i64) (Wo i64)
+                      (Ci i64) (Co i64) (K i64) (up bool) (beta f64) (stream int) (cap bool)) -> i64 !ffi
+    (if (fx>= y0 Ho) 0
+      (let* ((sh (min2 strip-h (fx- Ho y0))) (pix (fx* sh Wo))
+             (vecs (if (fx= (fxand Ci 7) 0) (fx* pix (fxshr Ci 3)) (fx* pix K)))
+             (fn (if up "ad_nhwc_im2col_3x3_strip_up_kernel" "ad_nhwc_im2col_3x3_strip_noup_kernel")))
+        (st/ad-karg-u64 eng 0 xb) (st/ad-karg-u64 eng 1 im2col)
+        (st/ad-karg-u32 eng 2 Hi) (st/ad-karg-u32 eng 3 Wi) (st/ad-karg-u32 eng 4 Ci)
+        (st/ad-karg-u32 eng 5 y0) (st/ad-karg-u32 eng 6 sh) (st/ad-karg-u32 eng 7 1)
+        (let ((r0 (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) fn (grid256 vecs) 1 1 256 1 1 0 stream)))
+          (if (not (fx= r0 0)) r0
+            (let ((r1 (lt/ad-lt-gemm-bf16 eng im2col w bi (+ yb (fx* (fx* (fx* y0 Wo) Co) 2))
+                                          pix Co K K Co (cu/AD_EPI_BIAS) beta stream cap)))
+              (if (not (fx= r1 0)) r1
+                (conv-strip-y eng xb w bi yb im2col (fx+ y0 sh) strip-h Hi Wi Ho Wo Ci Co K up beta stream cap))))))))
+
+  (def- conv-strip-b ((eng int) (x int) (w int) (bi int) (y int) (im2col int)
+                      (bi0 i64) (bsz i64) (strip-h i64) (Hi i64) (Wi i64) (Ho i64) (Wo i64)
+                      (Ci i64) (Co i64) (K i64) (up bool) (beta f64) (stream int) (cap bool)) -> i64 !ffi
+    (if (fx>= bi0 bsz) 0
+      (let* ((xb (+ x (fx* (fx* (fx* (fx* bi0 Hi) Wi) Ci) 2)))
+             (yb (+ y (fx* (fx* (fx* (fx* bi0 Ho) Wo) Co) 2)))
+             (r0 (conv-strip-y eng xb w bi yb im2col 0 strip-h Hi Wi Ho Wo Ci Co K up beta stream cap)))
+        (if (not (fx= r0 0)) r0
+          (conv-strip-b eng x w bi y im2col (fx+ bi0 1) bsz strip-h Hi Wi Ho Wo Ci Co K up beta stream cap)))))
+
+  ;; Launches strip-tiled (or multi-image batched) 3x3 NHWC Conv2d with optional 2x nearest upsample.
+  (def- launch-conv3x3 ((eng int) (x int) (w-slot i64) (y int)
+                       (B i64) (Hi i64) (Wi i64) (Ci i64) (Co i64)
+                       (up bool) (beta f64) (stream int) (cap bool) (c-im int) (c-cap i64)) -> i64 !ffi
+    (let* ((Ho (if up (fx* Hi 2) Hi)) (Wo (if up (fx* Wi 2) Wi)) (K (fx* 9 Ci))
+           (im2 (if (not (= c-im 0)) c-im (st/ad-reg-ptr eng (cu/AD_REG_VAE_IM2COL))))
+           (icap (if (not (= c-im 0)) c-cap (st/ad-reg-bytes eng (cu/AD_REG_VAE_IM2COL))))
+           (w (wt/ad-w-get eng w-slot)) (bi (wt/ad-w-get eng (fx+ w-slot 1)))
+           (row-b (fx* (fx* Wo K) 2)) (img-b (fx* Ho row-b)))
+      (if (and (fx> B 1) (fx> img-b 0) (fx<= (fx* img-b 2) icap))
+        (conv-batch-go eng x w bi y im2 0 B (min2 B (fx/ icap img-b)) Hi Wi Ho Wo Ci Co K up beta stream cap)
+        (let ((sh (min2 Ho (max2 1 (fx/ icap (max2 row-b 1))))))
+          (conv-strip-b eng x w bi y im2 0 B sh Hi Wi Ho Wo Ci Co K up beta stream cap)))))
+
+  ;; Checks non-overlap of two device pointer ranges.
+  (def- disjoint? ((a int) (ab i64) (b int) (bb i64)) -> bool (or (<= (+ a ab) b) (<= (+ b bb) a)))
+
+  ;; Returns capacity of one of {PING, PONG, RES} if ptr matches, else 0.
+  (def- vae-buf-cap ((eng int) (p int)) -> i64 !ffi
+    (cond
+      ((= p (st/ad-reg-ptr eng (cu/AD_REG_VAE_PING))) (st/ad-reg-bytes eng (cu/AD_REG_VAE_PING)))
+      ((= p (st/ad-reg-ptr eng (cu/AD_REG_VAE_PONG))) (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)))
+      ((= p (st/ad-reg-ptr eng (cu/AD_REG_VAE_RES))) (st/ad-reg-bytes eng (cu/AD_REG_VAE_RES)))
+      (t 0)))
+
+  ;; Runs one VAE ResNet block at slot index idx; returns (cons rc out_ptr).
+  (def- launch-vae-resnet ((eng int) (idx i64) (cur int) (alt int) (res int)
+                           (B i64) (H i64) (W i64) (stream int) (cap bool) (c-im int) (c-cap i64)) -> (pair i64 int) !ffi
+    (let* ((rb (wt/ad-vae-res-base idx))
+           (cin (wt/ad-w-get-i64 eng (fx+ rb 10))) (cout (wt/ad-w-get-i64 eng (fx+ rb 11)))
+           (r0 (launch-gn eng cur rb alt B H W cin t stream))
+           (r1 (if (fx= r0 0) (launch-conv3x3 eng alt (fx+ rb 2) res B H W cin cout nil 0.0 stream cap c-im c-cap) r0))
+           (r2 (if (fx= r1 0) (launch-gn eng res (fx+ rb 4) alt B H W cout t stream) r1)))
+      (if (not (fx= r2 0)) (cons r2 cur)
+        (let ((iob (fx* (fx* (fx* (fx* B H) W) cout) 2))
+              (im-cap (st/ad-reg-bytes eng (cu/AD_REG_VAE_IM2COL))))
+          (if (not (fx= cin cout))
+            (let ((r3 (lt/ad-lt-gemm-bf16 eng cur (wt/ad-w-get eng (fx+ rb 8)) (wt/ad-w-get eng (fx+ rb 9))
+                                          res (fx* (fx* B H) W) cout cin cin cout (cu/AD_EPI_BIAS) 0.0 stream cap)))
+              (if (not (fx= r3 0)) (cons r3 res)
+                (let* ((cc (if (and (= c-im 0) (fx> B 1)) (vae-buf-cap eng cur) 0))
+                       (ok-cur (and (fx> cc im-cap) (disjoint? cur cc alt iob) (disjoint? cur cc res iob)))
+                       (r4 (launch-conv3x3 eng alt (fx+ rb 6) res B H W cout cout nil 1.0 stream cap
+                                           (if ok-cur cur c-im) (if ok-cur cc c-cap))))
+                  (cons r4 res))))
+            (let* ((rcap (if (and (= c-im 0) (fx> B 1)) (vae-buf-cap eng res) 0))
+                   (ok-res (and (fx> rcap im-cap) (disjoint? res rcap alt iob) (disjoint? res rcap cur iob)))
+                   (r4 (launch-conv3x3 eng alt (fx+ rb 6) cur B H W cout cout nil 1.0 stream cap
+                                       (if ok-res res c-im) (if ok-res rcap c-cap))))
+              (cons r4 cur)))))))
+
+  ;; VAE mid-block streamed chunked-Q attention loop over q0 in [0..S).
+  (def- mid-attn-q ((eng int) (Qb int) (Kb int) (Vb int) (Ob int) (sc int) (pb int)
+                    (q0 i64) (S i64) (Br i64) (scale f64) (stream int)) -> i64 !ffi
+    (if (fx>= q0 S) 0
+      (let* ((qr (min2 Br (fx- S q0)))
+             (r0 (lt/ad-lt-gemm-scores eng (+ Qb (fx* (fx* q0 512) 2)) Kb sc qr S 512 scale stream)))
+        (if (not (fx= r0 0)) r0
+          (progn
+            (st/ad-karg-u64 eng 0 sc) (st/ad-karg-u64 eng 1 pb)
+            (st/ad-karg-u32 eng 2 qr) (st/ad-karg-u32 eng 3 S)
+            (let ((r1 (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3))
+                                     "ad_vae_attn_softmax_f32_to_bf16_kernel" qr 1 1 256 1 1 0 stream)))
+              (if (not (fx= r1 0)) r1
+                (let ((r2 (lt/ad-lt-gemm-pv eng pb Vb (+ Ob (fx* (fx* q0 512) 2)) qr S 512 stream)))
+                  (if (not (fx= r2 0)) r2
+                    (mid-attn-q eng Qb Kb Vb Ob sc pb (fx+ q0 qr) S Br scale stream))))))))))
+
+  ;; VAE mid-block attention loop over batch items b in [0..B).
+  (def- mid-attn-b ((eng int) (cur int) (alt int) (spare int) (qkv int) (sc int) (pb int)
+                    (bi0 i64) (bsz i64) (S i64) (Br i64) (scale f64) (stream int) (cap bool)) -> i64 !ffi
+    (if (fx>= bi0 bsz) 0
+      (let* ((alt-b (+ alt (fx* (fx* (fx* bi0 S) 512) 2)))
+             (cur-b (+ cur (fx* (fx* (fx* bi0 S) 512) 2)))
+             (r0 (lt/ad-lt-gemm-bf16 eng alt-b (wt/ad-w-get eng 2210) (wt/ad-w-get eng 2211)
+                                     qkv S 1536 512 512 1536 (cu/AD_EPI_BIAS) 0.0 stream cap)))
+        (if (not (fx= r0 0)) r0
+          (let* ((sd (fx* S 512)) (Qb spare) (Kb (+ spare (fx* sd 2))) (Vb (+ spare (fx* sd 4))))
+            (st/ad-karg-u64 eng 0 qkv) (st/ad-karg-u64 eng 1 Qb) (st/ad-karg-u64 eng 2 Kb)
+            (st/ad-karg-u64 eng 3 Vb) (st/ad-karg-u64 eng 4 S) (st/ad-karg-u32 eng 5 512)
+            (let* ((r1 (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1))
+                                      "ad_dit_qkv_split_bf16_kernel" (grid256 sd) 1 1 256 1 1 0 stream))
+                   (r2 (if (fx= r1 0) (mid-attn-q eng Qb Kb Vb qkv sc pb 0 S Br scale stream) r1))
+                   (r3 (if (fx= r2 0)
+                         (lt/ad-lt-gemm-bf16 eng qkv (wt/ad-w-get eng 2212) (wt/ad-w-get eng 2213)
+                                             cur-b S 512 512 512 512 (cu/AD_EPI_BIAS) 1.0 stream cap)
+                         r2)))
+              (if (not (fx= r3 0)) r3
+                (mid-attn-b eng cur alt spare qkv sc pb (fx+ bi0 1) bsz S Br scale stream cap))))))))
+
+  ;; Strip loop for fused GN+SiLU+im2col in up_blocks[3].resnets[0].
+  (def- u3r0-strip-y ((eng int) (xb int) (fins-b int) (nw int) (nb int) (wt-p int) (bi int) (yb int)
+                      (im2 int) (y0 i64) (sh0 i64) (H i64) (W i64) (Ci i64) (Co i64) (K i64)
+                      (stream int) (cap bool)) -> i64 !ffi
+    (if (fx>= y0 H) 0
+      (let* ((sh (min2 sh0 (fx- H y0))) (vecs (fx* (fx* sh W) (fxshr Ci 3))))
+        (st/ad-karg-u64 eng 0 xb) (st/ad-karg-u64 eng 1 fins-b)
+        (st/ad-karg-u64 eng 2 nw) (st/ad-karg-u64 eng 3 nb) (st/ad-karg-u64 eng 4 im2)
+        (st/ad-karg-u32 eng 5 H) (st/ad-karg-u32 eng 6 W) (st/ad-karg-u32 eng 7 Ci)
+        (st/ad-karg-u32 eng 8 32) (st/ad-karg-u32 eng 9 y0) (st/ad-karg-u32 eng 10 sh)
+        (let ((r0 (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2))
+                                 "ad_nhwc_im2col_3x3_gn_silu_strip_kernel" (grid256 vecs) 1 1 256 1 1 0 stream)))
+          (if (not (fx= r0 0)) r0
+            (let ((r1 (lt/ad-lt-gemm-bf16 eng im2 wt-p bi (+ yb (fx* (fx* (fx* y0 W) Co) 2))
+                                          (fx* sh W) Co K K Co (cu/AD_EPI_BIAS) 0.0 stream cap)))
+              (if (not (fx= r1 0)) r1
+                (u3r0-strip-y eng xb fins-b nw nb wt-p bi yb im2 (fx+ y0 sh) sh0 H W Ci Co K stream cap))))))))
+
+  (def- u3r0-strip-b ((eng int) (cur int) (fins int) (nw int) (nb int) (wt-p int) (bi int) (res int)
+                      (im2 int) (bi0 i64) (bsz i64) (sh0 i64) (H i64) (W i64) (Ci i64) (Co i64) (K i64)
+                      (stream int) (cap bool)) -> i64 !ffi
+    (if (fx>= bi0 bsz) 0
+      (let* ((xb (+ cur (fx* (fx* (fx* (fx* bi0 H) W) Ci) 2)))
+             (yb (+ res (fx* (fx* (fx* (fx* bi0 H) W) Co) 2)))
+             (r0 (u3r0-strip-y eng xb (+ fins (fx* (fx* bi0 32) 8)) nw nb wt-p bi yb im2 0 sh0 H W Ci Co K stream cap)))
+        (if (not (fx= r0 0)) r0
+          (u3r0-strip-b eng cur fins nw nb wt-p bi res im2 (fx+ bi0 1) bsz sh0 H W Ci Co K stream cap)))))
+
+  ;; Special high-res u=3, r=0 ResNet (256->128) reusing idle PONG & split shortcut to keep peak VRAM minimal.
+  (def- launch-u3r0 ((eng int) (idx i64) (cur int) (ping int) (pong int) (res int)
+                     (B i64) (H i64) (W i64) (stream int) (cap bool)) -> (pair i64 int) !ffi
+    (let* ((rb (wt/ad-vae-res-base idx))
+           (ci (wt/ad-w-get-i64 eng (fx+ rb 10))) (co (wt/ad-w-get-i64 eng (fx+ rb 11)))
+           (m2 (ffi-read-i64 eng (st/ENG_MOD2))) (hw (fx* H W))
+           (parts (st/ad-reg-ptr eng (cu/AD_REG_VAE_GN_STATS)))
+           (fins (+ parts (fx* (fx* (fx* B 32) 32) 12))))
+      (st/ad-karg-u64 eng 0 cur) (st/ad-karg-u64 eng 1 parts)
+      (st/ad-karg-u32 eng 2 B) (st/ad-karg-u32 eng 3 hw) (st/ad-karg-u32 eng 4 ci) (st/ad-karg-u32 eng 5 32)
+      (let* ((r0 (st/ad-klaunch eng m2 "ad_gn_partials_coalesced32_kernel" (fx* B 32) 1 1 1024 1 1 0 stream))
+             (r1 (if (fx= r0 0)
+                   (progn
+                     (st/ad-karg-u64 eng 0 parts) (st/ad-karg-u64 eng 1 fins)
+                     (st/ad-karg-u32 eng 2 (fx* B 32)) (st/ad-karg-u32 eng 3 32) (st/ad-karg-f32 eng 4 0.000001)
+                     (st/ad-klaunch eng m2 "ad_gn_finalize_kernel" (fx* B 32) 1 1 32 1 1 0 stream))
+                   r0)))
+        (if (not (fx= r1 0)) (cons r1 ping)
+          (let* ((K (fx* 9 ci))
+                 (use-p (fx> (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)) (st/ad-reg-bytes eng (cu/AD_REG_VAE_IM2COL))))
+                 (im2 (if use-p pong (st/ad-reg-ptr eng (cu/AD_REG_VAE_IM2COL))))
+                 (icap (if use-p (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)) (st/ad-reg-bytes eng (cu/AD_REG_VAE_IM2COL))))
+                 (sh0 (min2 H (max2 1 (fx/ icap (fx* (fx* W K) 2)))))
+                 (r2 (u3r0-strip-b eng cur fins (wt/ad-w-get eng rb) (wt/ad-w-get eng (fx+ rb 1))
+                                   (wt/ad-w-get eng (fx+ rb 2)) (wt/ad-w-get eng (fx+ rb 3))
+                                   res im2 0 B sh0 H W ci co K stream cap))
+                 (hhw (fx* (fx* B (fx/ H 2)) W)) (fhw (fx* (fx* B H) W))
+                 (r3 (if (fx= r2 0)
+                       (lt/ad-lt-gemm-bf16 eng cur (wt/ad-w-get eng (fx+ rb 8)) (wt/ad-w-get eng (fx+ rb 9))
+                                           pong hhw co ci ci co (cu/AD_EPI_BIAS) 0.0 stream cap) r2))
+                 (r4 (if (fx= r3 0)
+                       (lt/ad-lt-gemm-bf16 eng (+ cur (fx* (fx* hhw ci) 2))
+                                           (wt/ad-w-get eng (fx+ rb 8)) (wt/ad-w-get eng (fx+ rb 9))
+                                           (+ ping (fx* (fx* hhw co) 2)) (fx- fhw hhw) co ci ci co (cu/AD_EPI_BIAS) 0.0 stream cap) r3))
+                 (r5 (if (fx= r4 0) (cu/cu-dtod-async ping pong (fx* (fx* hhw co) 2) stream) r4))
+                 (big-col (if use-p pong 0)) (big-cap (if use-p (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)) 0))
+                 (ping-hi (+ ping (fx* (fx* fhw co) 2)))
+                 (r6 (if (fx= r5 0) (launch-gn eng res (fx+ rb 4) ping-hi B H W co t stream) r5))
+                 (r7 (if (fx= r6 0) (launch-conv3x3 eng ping-hi (fx+ rb 6) ping B H W co co nil 1.0 stream cap big-col big-cap) r6)))
+            (cons r7 ping))))))
+
+  ;; Runs 3 ResNets + optional 2x upsample for VAE up_blocks[u].
+  (def- run-up-resnets ((eng int) (u i64) (r i64) (cur int) (ping int) (pong int) (res int)
+                        (B i64) (H i64) (W i64) (stream int) (cap bool)) -> (pair i64 int) !ffi
+    (if (fx>= r 3) (cons 0 cur)
+      (let* ((idx (fx+ (fx+ 2 (fx* u 3)) r))
+             (pr (cond
+                   ((and (fx= u 3) (fx= r 0)) (launch-u3r0 eng idx cur ping pong res B H W stream cap))
+                   ((fx= u 3)
+                    (let* ((use-p (fx> (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)) (st/ad-reg-bytes eng (cu/AD_REG_VAE_IM2COL))))
+                           (co (wt/ad-w-get-i64 eng (fx+ (wt/ad-vae-res-base idx) 11)))
+                           (phi (+ ping (fx* (fx* (fx* (fx* B H) W) co) 2))))
+                      (launch-vae-resnet eng idx cur phi res B H W stream cap
+                                         (if use-p pong 0) (if use-p (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)) 0))))
+                   (t (let* ((alt (if (= cur ping) res ping))
+                             (sp (if (= cur pong) (if (= alt ping) res ping) pong)))
+                        (launch-vae-resnet eng idx cur alt sp B H W stream cap 0 0))))))
+        (if (not (fx= (car pr) 0)) pr
+          (run-up-resnets eng u (fx+ r 1) (cdr pr) ping pong res B H W stream cap)))))
+
+  (def- run-up-blocks ((eng int) (u i64) (cur int) (ping int) (pong int) (res int)
+                       (B i64) (H i64) (W i64) (stream int) (cap bool)) -> (vec any) !ffi
+    (if (fx>= u 4)
+      (vec 0 cur H W)
+      (let ((pr (run-up-resnets eng u 0 cur ping pong res B H W stream cap)))
+        (cond
+          ((not (fx= (car pr) 0)) (vec (car pr) (cdr pr) H W))
+          ((fx>= u 3) (vec 0 (cdr pr) H W))
+          (t
+           (let* ((c0 (cdr pr))
+                  (ub (wt/ad-vae-up-base u))
+                  (oc (wt/ad-w-get-i64 eng (fx+ ub 2)))
+                  (dst
+                    (cond
+                      ((fx= u 2) ping)
+                      ((= c0 ping) res)
+                      (t ping)))
+                  (r-cp (if (and (fx= u 2) (= c0 ping))
+                          (cu/cu-dtod-async pong c0 (fx* (fx* (fx* (fx* B H) W) oc) 2) stream) 0))
+                  (c1 (if (and (fx= u 2) (= c0 ping)) pong c0))
+                  (idle (if (= c1 res) pong res))
+                  (icap (if (= idle pong) (st/ad-reg-bytes eng (cu/AD_REG_VAE_PONG)) (st/ad-reg-bytes eng (cu/AD_REG_VAE_RES))))
+                  (use-i (and (fx= u 2) (fx> icap (st/ad-reg-bytes eng (cu/AD_REG_VAE_IM2COL)))))
+                  (r-up (if (fx= r-cp 0)
+                          (launch-conv3x3 eng c1 ub dst B H W oc oc t 0.0 stream cap
+                                          (if use-i idle 0) (if use-i icap 0)) r-cp)))
+             (if (not (fx= r-up 0)) (vec r-up dst H W)
+               (run-up-blocks eng (fx+ u 1) dst ping pong res B (fx* H 2) (fx* W 2) stream cap))))))))
+
+  ;; Complete AutoencoderKL VAE Decoder (shared by 16-ch FLUX and 4-ch DiT).
+  (def ad-launch-vae-decode ((eng int) (stream int) (cap bool)) -> i64 !ffi
+    (let* ((mc (+ eng (st/ENG_MC)))
+           (rc (+ eng (st/ENG_RC)))
+           (B (ffi-read-i32 rc 12))
+           (Hl (fx/ (ffi-read-i32 rc 4) 8))
+           (Wl (fx/ (ffi-read-i32 rc 8) 8))
+           (Cl (ffi-read-i32 mc 80))
+           (pqc (ffi-read-i32 mc 108))
+           (inv-sc (/ 1.0 (ffi-read-f32 mc 180)))
+           (shf (ffi-read-f32 mc 184))
+           (lat-f32 (st/ad-reg-ptr eng (cu/AD_REG_LAT_F32)))
+           (ping (st/ad-reg-ptr eng (cu/AD_REG_VAE_PING)))
+           (pong (st/ad-reg-ptr eng (cu/AD_REG_VAE_PONG)))
+           (res (st/ad-reg-ptr eng (cu/AD_REG_VAE_RES)))
+           (vout (st/ad-reg-ptr eng (cu/AD_REG_VAE_OUT)))
+           (rgb8 (st/ad-reg-ptr eng (cu/AD_REG_RGB8_OUT)))
+           (m2 (ffi-read-i64 eng (st/ENG_MOD2)))
+           (lat-n (fx* (fx* (fx* B Cl) Hl) Wl)))
+      (st/ad-karg-u64 eng 0 lat-f32)
+      (st/ad-karg-u64 eng 1 ping)
+      (st/ad-karg-u32 eng 2 B)
+      (st/ad-karg-u32 eng 3 Cl)
+      (st/ad-karg-u32 eng 4 Hl)
+      (st/ad-karg-u32 eng 5 Wl)
+      (st/ad-karg-f32 eng 6 inv-sc)
+      (st/ad-karg-f32 eng 7 shf)
+      (let* ((r0 (st/ad-klaunch eng m2 "ad_vae_inv_latent_f32_nchw_to_nhwc_kernel" (grid256 lat-n) 1 1 256 1 1 0 stream))
+             (r1 (if (and (fx= r0 0) (not (fx= pqc 0)))
+                   (lt/ad-lt-gemm-bf16 eng ping (wt/ad-w-get eng 2200) (wt/ad-w-get eng 2201)
+                                       pong (fx* (fx* B Hl) Wl) Cl Cl Cl Cl (cu/AD_EPI_BIAS) 0.0 stream cap) r0))
+             (c0 (if (not (fx= pqc 0)) pong ping))
+             (r2 (if (fx= r1 0) (launch-conv3x3 eng c0 2202 res B Hl Wl Cl 512 nil 0.0 stream cap 0 0) r1))
+             (p3 (if (fx= r2 0) (launch-vae-resnet eng 0 res ping pong B Hl Wl stream cap 0 0) (cons r2 res))))
+        (if (not (fx= (car p3) 0))
+          (car p3)
+          (let* ((c1 (cdr p3))
+                 (alt1 (if (= c1 ping) pong ping))
+                 (S (fx* Hl Wl))
+                 (Br (min2 256 S))
+                 (sc-f (/ 1.0 (cu/c-sqrt 512.0)))
+                 (scr (st/ad-reg-ptr eng (cu/AD_REG_VAE_ATTN_SCRATCH)))
+                 (pb (+ scr (fx* (fx* Br S) 4)))
+                 (qkv (st/ad-reg-ptr eng (cu/AD_REG_VAE_IM2COL)))
+                 (sp1
+                   (cond
+                     ((and (not (= c1 ping)) (not (= alt1 ping))) ping)
+                     ((and (not (= c1 pong)) (not (= alt1 pong))) pong)
+                     (t res)))
+                 (r4 (launch-gn eng c1 2208 alt1 B Hl Wl 512 nil stream))
+                 (r5 (if (fx= r4 0) (mid-attn-b eng c1 alt1 sp1 qkv scr pb 0 B S Br sc-f stream cap) r4)))
+            (if (not (fx= r5 0)) r5
+              (let* ((alt2 (if (= c1 ping) pong ping))
+                     (sp2a (if (= c1 res) pong res))
+                     (sp2 (if (= alt2 sp2a) (if (= c1 ping) res ping) sp2a))
+                     (p6 (launch-vae-resnet eng 1 c1 alt2 sp2 B Hl Wl stream cap 0 0)))
+                (if (not (fx= (car p6) 0)) (car p6)
+                  (let ((up (run-up-blocks eng 0 (cdr p6) ping pong res B Hl Wl stream cap)))
+                    (if (not (fx= (at up 0) 0)) (at up 0)
+                      (let* ((cf (at up 1)) (Hf (at up 2)) (Wf (at up 3))
+                             (ndst (if (= cf res) ping res))
+                             (r7 (launch-gn eng cf 2204 ndst B Hf Wf 128 t stream)))
+                        (if (not (fx= r7 0)) r7
+                          (let ((blks (min2 (fx/ (fx+ (fx* (fx* B Hf) Wf) 7) 8) 65535)))
+                            (st/ad-karg-u64 eng 0 ndst) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng 2206))
+                            (st/ad-karg-u64 eng 2 (wt/ad-w-get eng 2207))
+                            (st/ad-karg-u64 eng 3 vout) (st/ad-karg-u64 eng 4 rgb8)
+                            (st/ad-karg-u32 eng 5 B) (st/ad-karg-u32 eng 6 Hf) (st/ad-karg-u32 eng 7 Wf)
+                            (st/ad-klaunch eng m2 "ad_vae_conv_out_128_to_3_rgb8_kernel" blks 1 1 256 1 1 0 stream))))))))))))))
+
+  ;; Launches sm_80 D=64 FA2 (CLIP causal or T5 relative-bias).
+  (def- launch-fa2-d64 ((eng int) (Q int) (K int) (V int) (O int) (B i64) (H i64) (S i64) (D i64)
+                        (scale f64) (causal i64) (t5-rb int) (t5-lut int) (stream int)) -> i64 !ffi
+    (let* ((tw (fx* (fx* B H) (fx/ (fx+ S 63) 64))) (grid (min2 tw 65535))
+           (smem 32768))
+      (st/ad-karg-u64 eng 0 Q) (st/ad-karg-u64 eng 1 K) (st/ad-karg-u64 eng 2 V) (st/ad-karg-u64 eng 3 O)
+      (st/ad-karg-u64 eng 4 t5-rb) (st/ad-karg-u64 eng 5 t5-lut)
+      (st/ad-karg-u32 eng 6 B) (st/ad-karg-u32 eng 7 H) (st/ad-karg-u32 eng 8 S) (st/ad-karg-u32 eng 9 S)
+      (st/ad-karg-u32 eng 10 D) (st/ad-karg-f32 eng 11 scale) (st/ad-karg-u32 eng 12 causal)
+      (st/ad-karg-u32 eng 13 0)
+      (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "ad_flash_attn_bf16_d64_kernel"
+                     grid 1 1 128 1 1 smem stream)))
+
+  ;; 12-layer CLIP-L encoder loop.
+  (def- clip-layers-go ((eng int) (i i64) (B i64) (S i64) (hid int) (qkv int) (aout int)
+                        (Q int) (K int) (V int) (ffnb int) (stream int)) -> i64 !ffi
+    (if (fx>= i 12) 0
+      (let* ((lb (wt/ad-clip-lay-base i)) (bs (fx* B S)) (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+             (m2 (ffi-read-i64 eng (st/ENG_MOD2))) (sc (/ 1.0 (cu/c-sqrt 64.0))))
+        (st/ad-karg-u64 eng 0 hid) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng lb))
+        (st/ad-karg-u64 eng 2 (wt/ad-w-get eng (fx+ lb 1))) (st/ad-karg-u64 eng 3 aout)
+        (st/ad-karg-u64 eng 4 bs) (st/ad-karg-u32 eng 5 768) (st/ad-karg-f32 eng 6 0.00001)
+        (let* ((r0 (st/ad-klaunch eng m2 "ad_layernorm_affine_bf16_kernel" bs 1 1 256 1 1 0 stream))
+               (r1 (if (fx= r0 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 2)) (wt/ad-w-get eng (fx+ lb 3)) qkv bs 2304 768 768 2304 (cu/AD_EPI_BIAS) 0.0 stream nil) r0))
+               (r2 (if (fx= r1 0)
+                     (progn (st/ad-karg-u64 eng 0 qkv) (st/ad-karg-u64 eng 1 Q) (st/ad-karg-u64 eng 2 K)
+                            (st/ad-karg-u64 eng 3 V) (st/ad-karg-u64 eng 4 bs) (st/ad-karg-u32 eng 5 768)
+                            (st/ad-klaunch eng m1 "ad_dit_qkv_split_bf16_kernel" (grid256 (fx* bs 768)) 1 1 256 1 1 0 stream)) r1))
+               (r3 (if (fx= r2 0) (launch-fa2-d64 eng Q K V aout B 12 S 768 sc 1 0 0 stream) r2))
+               (r4 (if (fx= r3 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 4)) (wt/ad-w-get eng (fx+ lb 5)) hid bs 768 768 768 768 (cu/AD_EPI_BIAS) 1.0 stream nil) r3))
+               (r5 (if (fx= r4 0)
+                     (progn (st/ad-karg-u64 eng 0 hid) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng (fx+ lb 6)))
+                            (st/ad-karg-u64 eng 2 (wt/ad-w-get eng (fx+ lb 7))) (st/ad-karg-u64 eng 3 aout)
+                            (st/ad-karg-u64 eng 4 bs) (st/ad-karg-u32 eng 5 768) (st/ad-karg-f32 eng 6 0.00001)
+                            (st/ad-klaunch eng m2 "ad_layernorm_affine_bf16_kernel" bs 1 1 256 1 1 0 stream)) r4))
+               (r6 (if (fx= r5 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 8)) (wt/ad-w-get eng (fx+ lb 9)) ffnb bs 3072 768 768 3072 (cu/AD_EPI_BIAS) 0.0 stream nil) r5))
+               (r7 (if (fx= r6 0)
+                     (progn (st/ad-karg-u64 eng 0 ffnb) (st/ad-karg-u64 eng 1 (fx* bs 3072))
+                            (st/ad-klaunch eng m2 "ad_quick_gelu_inplace_bf16_kernel" (grid256 (fx* bs 3072)) 1 1 256 1 1 0 stream)) r6))
+               (r8 (if (fx= r7 0) (lt/ad-lt-gemm-bf16 eng ffnb (wt/ad-w-get eng (fx+ lb 10)) (wt/ad-w-get eng (fx+ lb 11)) hid bs 768 3072 3072 768 (cu/AD_EPI_BIAS) 1.0 stream nil) r7)))
+          (if (not (fx= r8 0)) r8 (clip-layers-go eng (fx+ i 1) B S hid qkv aout Q K V ffnb stream))))))
+
+  ;; 24-layer T5-XXL encoder loop.
+  (def- t5-layers-go ((eng int) (i i64) (B i64) (S i64) (hid int) (qkv int) (aout int)
+                      (ffna int) (ffnb int) (lut int) (stream int)) -> i64 !ffi
+    (if (fx>= i 24) 0
+      (let* ((lb (wt/ad-t5-lay-base i)) (bs (fx* B S)) (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+             (m2 (ffi-read-i64 eng (st/ENG_MOD2))) (Q ffna) (K (+ ffna (fx* (fx* bs 4096) 2))) (V ffnb))
+        (st/ad-karg-u64 eng 0 hid) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng lb))
+        (st/ad-karg-u64 eng 2 aout) (st/ad-karg-u64 eng 3 bs) (st/ad-karg-u32 eng 4 4096) (st/ad-karg-f32 eng 5 0.000001)
+        (let* ((r0 (st/ad-klaunch eng m2 "ad_t5_rmsnorm_bf16_kernel" bs 1 1 256 1 1 0 stream))
+               (r1 (if (fx= r0 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 1)) 0 qkv bs 12288 4096 4096 12288 (cu/AD_EPI_NONE) 0.0 stream nil) r0))
+               (r2 (if (fx= r1 0)
+                     (progn (st/ad-karg-u64 eng 0 qkv) (st/ad-karg-u64 eng 1 Q) (st/ad-karg-u64 eng 2 K)
+                            (st/ad-karg-u64 eng 3 V) (st/ad-karg-u64 eng 4 bs) (st/ad-karg-u32 eng 5 4096)
+                            (st/ad-klaunch eng m1 "ad_dit_qkv_split_bf16_kernel" (grid256 (fx* bs 4096)) 1 1 256 1 1 0 stream)) r1))
+               (r3 (if (fx= r2 0) (launch-fa2-d64 eng Q K V aout B 64 S 4096 1.0 0 (wt/ad-w-get eng 2701) lut stream) r2))
+               (r4 (if (fx= r3 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 2)) 0 hid bs 4096 4096 4096 4096 (cu/AD_EPI_NONE) 1.0 stream nil) r3))
+               (r5 (if (fx= r4 0)
+                     (progn (st/ad-karg-u64 eng 0 hid) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng (fx+ lb 3)))
+                            (st/ad-karg-u64 eng 2 aout) (st/ad-karg-u64 eng 3 bs) (st/ad-karg-u32 eng 4 4096) (st/ad-karg-f32 eng 5 0.000001)
+                            (st/ad-klaunch eng m2 "ad_t5_rmsnorm_bf16_kernel" bs 1 1 256 1 1 0 stream)) r4))
+               (r6 (if (fx= r5 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 4)) 0 ffna bs 10240 4096 4096 10240 (cu/AD_EPI_NONE) 0.0 stream nil) r5))
+               (r7 (if (fx= r6 0) (lt/ad-lt-gemm-bf16 eng aout (wt/ad-w-get eng (fx+ lb 5)) 0 ffnb bs 10240 4096 4096 10240 (cu/AD_EPI_NONE) 0.0 stream nil) r6))
+               (r8 (if (fx= r7 0)
+                     (progn (st/ad-karg-u64 eng 0 ffna) (st/ad-karg-u64 eng 1 ffnb) (st/ad-karg-u64 eng 2 (fx* bs 10240))
+                            (st/ad-klaunch eng m2 "ad_t5_geglu_bf16_kernel" (grid256 (fx* bs 10240)) 1 1 256 1 1 0 stream)) r7))
+               (r9 (if (fx= r8 0) (lt/ad-lt-gemm-bf16 eng ffna (wt/ad-w-get eng (fx+ lb 6)) 0 hid bs 4096 10240 10240 4096 (cu/AD_EPI_NONE) 1.0 stream nil) r8)))
+          (if (not (fx= r9 0)) r9 (t5-layers-go eng (fx+ i 1) B S hid qkv aout ffna ffnb lut stream))))))
+
+  ;; Launches CLIP-L (12L) + T5-XXL (24L) text encoders.
+  (def ad-launch-text-encoders ((eng int) (clip-len i64) (t5-len i64) (stream int)) -> i64 !ffi
+    (let* ((B (ffi-read-i32 eng (fx+ (st/ENG_RC) 12)))
+           (tok (st/ad-reg-ptr eng (cu/AD_REG_TXT_TOK_IDS)))
+           (c-ids tok) (t-ids (+ tok (fx* (fx* B 77) 4)))
+           (hid (st/ad-reg-ptr eng (cu/AD_REG_TXT_HIDDEN)))
+           (qkv (st/ad-reg-ptr eng (cu/AD_REG_TXT_QKV)))
+           (aout (st/ad-reg-ptr eng (cu/AD_REG_TXT_ATTN_OUT)))
+           (ffna (st/ad-reg-ptr eng (cu/AD_REG_TXT_FFN_A)))
+           (ffnb (st/ad-reg-ptr eng (cu/AD_REG_TXT_FFN_B)))
+           (lut (st/ad-reg-ptr eng (cu/AD_REG_T5_BUCKET_LUT)))
+           (cout (st/ad-reg-ptr eng (cu/AD_REG_POOLED_EMBEDS)))
+           (tout (st/ad-reg-ptr eng (cu/AD_REG_PROMPT_EMBEDS)))
+           (m2 (ffi-read-i64 eng (st/ENG_MOD2)))
+           (cbs (fx* B clip-len)) (tbs (fx* B t5-len))
+           (Q ffna) (K (+ ffna (fx* (fx* cbs 768) 2))) (V (+ K (fx* (fx* cbs 768) 2))))
+      (st/ad-karg-u64 eng 0 c-ids) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng 2500))
+      (st/ad-karg-u64 eng 2 (wt/ad-w-get eng 2501)) (st/ad-karg-u64 eng 3 hid)
+      (st/ad-karg-u32 eng 4 B) (st/ad-karg-u32 eng 5 clip-len) (st/ad-karg-u32 eng 6 768)
+      (let* ((r0 (st/ad-klaunch eng m2 "ad_clip_embed_bf16_kernel" (grid256 (fx* cbs 768)) 1 1 256 1 1 0 stream))
+             (r1 (if (fx= r0 0) (clip-layers-go eng 0 B clip-len hid qkv aout Q K V ffnb stream) r0))
+             (r2 (if (fx= r1 0)
+                   (progn (st/ad-karg-u64 eng 0 hid) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng 2502))
+                          (st/ad-karg-u64 eng 2 (wt/ad-w-get eng 2503)) (st/ad-karg-u64 eng 3 aout)
+                          (st/ad-karg-u64 eng 4 cbs) (st/ad-karg-u32 eng 5 768) (st/ad-karg-f32 eng 6 0.00001)
+                          (st/ad-klaunch eng m2 "ad_layernorm_affine_bf16_kernel" cbs 1 1 256 1 1 0 stream)) r1))
+             (r3 (if (fx= r2 0)
+                   (progn (st/ad-karg-u64 eng 0 aout) (st/ad-karg-u64 eng 1 c-ids) (st/ad-karg-u64 eng 2 cout)
+                          (st/ad-karg-u32 eng 3 B) (st/ad-karg-u32 eng 4 clip-len) (st/ad-karg-u32 eng 5 768)
+                          (st/ad-karg-u32 eng 6 (ffi-read-i32 eng (fx+ (st/ENG_MC) 132)))
+                          (st/ad-klaunch eng m2 "ad_clip_pool_eos_bf16_kernel" B 1 1 256 1 1 0 stream)) r2)))
+        (if (not (fx= r3 0)) r3
+          (let ((saved-det (ffi-read-i32 eng (st/ENG_LT_DET))))
+            (ffi-write-i32 eng (st/ENG_LT_DET) 1)
+            (st/ad-karg-u64 eng 0 lut) (st/ad-karg-u32 eng 1 t5-len)
+            (st/ad-karg-u32 eng 2 32) (st/ad-karg-u32 eng 3 128)
+            (let* ((r4 (st/ad-klaunch eng m2 "ad_build_t5_bucket_lut_kernel" (grid256 (fx- (fx* 2 t5-len) 1)) 1 1 256 1 1 0 stream))
+                   (r5 (if (fx= r4 0)
+                         (progn (st/ad-karg-u64 eng 0 t-ids) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng 2700))
+                                (st/ad-karg-u64 eng 2 hid) (st/ad-karg-u32 eng 3 B)
+                                (st/ad-karg-u32 eng 4 t5-len) (st/ad-karg-u32 eng 5 4096)
+                                (st/ad-klaunch eng m2 "ad_t5_embed_bf16_kernel" (grid256 (fx* tbs 4096)) 1 1 256 1 1 0 stream)) r4))
+                   (r6 (if (fx= r5 0) (t5-layers-go eng 0 B t5-len hid qkv aout ffna ffnb lut stream) r5))
+                   (r7 (if (fx= r6 0)
+                         (progn (st/ad-karg-u64 eng 0 hid) (st/ad-karg-u64 eng 1 (wt/ad-w-get eng 2702))
+                                (st/ad-karg-u64 eng 2 tout) (st/ad-karg-u64 eng 3 tbs)
+                                (st/ad-karg-u32 eng 4 4096) (st/ad-karg-f32 eng 5 0.000001)
+                                (st/ad-klaunch eng m2 "ad_t5_rmsnorm_bf16_kernel" tbs 1 1 256 1 1 0 stream)) r6)))
+              (ffi-write-i32 eng (st/ENG_LT_DET) saved-det) r7)))))))
