@@ -170,6 +170,18 @@
                                       (bits (append (list (cons 0 8) (cons 0 30) (cons 17 8) (cons 0 29) (cons 1 1)
                                                           (cons 1 2) (cons 0 4) (cons 30 5) (cons 1 4) (cons 1073741823 30))
                                                     (raw-vals 15 1073741824 31)))))))
+      (make-case "rice2-forbidden-int32-min" nil
+                 (stream 16 16 44100 1 32 16
+                         (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                      (bits (append (list (cons 18 8) (cons 0 32) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                          (cons 1 4) (cons 1073741823 30))
+                                                    (raw-vals 14 1073741824 31)))))))
+      (make-case "rice2-max-pos-int32-ok" t
+                 (stream 16 16 44100 1 32 16
+                         (list (frame (hdr nil 6 9 0 7 0 (bytes-of (list 15)))
+                                      (bits (append (list (cons 18 8) (cons 0 32) (cons 1 2) (cons 0 4) (cons 30 5)
+                                                          (cons 1 4) (cons 1073741822 30))
+                                                    (raw-vals 14 1073741824 31)))))))
       (make-case "metadata-block-past-end" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (bytes-of (list 129 255 255 255)) "abc"))
       (make-case "metadata-type-127" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 127 t "")))
       (make-case "vorbis-count-huge" nil (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo 16 4096 0 0 44100 1 16 0 "") nil) (fm/meta-block 4 t (cat (le32 0) (le32 4294967295)))))

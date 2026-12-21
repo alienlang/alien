@@ -10,6 +10,7 @@
 (import css_selector_parse :as cp)
 (import html5_tags :as tg)
 (import html5_ent :as ent)
+(import html5_dom :as dom)
 
 ;; Unwraps a parse, aborting on an unexpected Err.
 (def- doc-of ((r (res/Result h/HtmlDoc str))) -> h/HtmlDoc
@@ -821,12 +822,78 @@
                (is-err? (cp/css-parse-selector "li:nth-child(2n+1of.foo)"))
                (is-err? (cp/css-parse-selector "li:nth-child(2n+1 of)"))))))))
 
+;; Runs html-decode-until-lt on a fresh pool of capacity cap0 and checks exact decoded text and stop offset lt.
+(def- ent-until-lt-eq? ((cap0 i64) (s str) (i i64) (amp i64) (n i64) (want-out str) (want-lt i64)) -> bool
+  (let* (((p0 !u8-vec) (u8-vec-set-u32 (u8-vec-make cap0 0) 0 8))
+         ((p1 !u8-vec) (ent/html-decode-until-lt p0 s i amp n))
+         (e1 (u8-vec-u32-at p1 0))
+         (lt1 (u8-vec-u32-at p1 4)))
+    (and (fx= lt1 want-lt) (fx>= e1 8) (equal (bytes-from-tvec p1 8 (fx- e1 8)) want-out))))
+
+;; Verifies html-decode-until-lt respects slice bound n across all SWAR/tail/grow arms and fp-build-tidx handles odd/oversized ok.
+(def- slice-and-tidx-bounds-regress ((fails (list str))) -> (list str) !try
+  (let ((ngt (cat (bytes-byte 226) (bytes-byte 137) (bytes-byte 171) (bytes-byte 226) (bytes-byte 131) (bytes-byte 146)))
+        (u1e240 (cat (bytes-byte 240) (bytes-byte 158) (bytes-byte 137) (bytes-byte 128)))
+        (u10fff (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 191) (bytes-byte 191))))
+    (->> fails
+      (probe "html-decode-until-lt stops at slice end n across fast, cold, 14B, and grow paths"
+        (lambda () -> bool
+          (and (ent-until-lt-eq? 64 "hello&amp;world<tag>extra" 0 5 10 "hello&" 10)
+               (ent-until-lt-eq? 64 "hello&amp;world" 0 5 8 "hello&am" 8)
+               (ent-until-lt-eq? 64 "0123456789abcdefghij&amp;extra" 0 0 18 "0123456789abcdefgh" 18)
+               (ent-until-lt-eq? 64 "0123456ab&amp;0123456789" 0 0 18 "0123456ab&0123" 18)
+               (ent-until-lt-eq? 64 "0123456ab&nGt;0123456789" 0 0 18 (cat "0123456ab" ngt "0123") 18)
+               (ent-until-lt-eq? 64 "0123456abcde<extra" 0 0 10 "0123456abc" 10)
+               (ent-until-lt-eq? 64 "ab&amp;0123456789" 0 0 10 "ab&012" 10)
+               (ent-until-lt-eq? 64 "ab&nGt;0123456789" 0 0 10 (cat "ab" ngt "012") 10)
+               (let* ((s60 "012345678901234567890123456789012345678901234567890123456789")
+                      (s120 (cat s60 s60)))
+                 (ent-until-lt-eq? 64 (cat s120 "&amp;tail") 0 0 100 (sub s120 0 100) 100))
+               (ent-until-lt-eq? 64 "a&amp;b" 0 1 -5 "" 0)
+               (ent-until-lt-eq? 64 "a&amp;b" 0 1 999 "a&b" 7)
+               (ent-until-lt-eq? 64 "a&amp;b" -3 1 7 "a&b" 7)
+               (ent-until-lt-eq? 64 "a&amp;b" 20 5 7 "" 7)
+               (ent-until-lt-eq? 64 "a&amp;b" 0 7 8 "a&b" 7)
+               (ent-until-lt-eq? 64 "a&amp;b" -3 -1 7 "a&b" 7)
+               (ent-until-lt-eq? 64 "a&lt;" 0 1 10 "a<" 5)
+               (ent-until-lt-eq? 64 "abcdefghi&lt;" 0 9 20 "abcdefghi<" 13)
+               (ent-until-lt-eq? 64 "&#0123456" 0 0 12 u1e240 9)
+               (ent-until-lt-eq? 64 "&amp;bcdefgh" 0 0 20 "&bcdefgh" 12)
+               (ent-until-lt-eq? 64 "&lt0123456" 0 0 15 "<0123456" 10)
+               (ent-until-lt-eq? 64 "0123456789abcdefghij&amp;x" -3 20 26 "0123456789abcdefghij&x" 26)
+               (ent-until-lt-eq? 64 "0123456ab&amp;0123456789" 0 0 16 "0123456ab&01" 16)
+               (ent-until-lt-eq? 64 "0123456ab&#x10FFFF;" 0 0 17 (cat "0123456ab" u10fff) 17)
+               (ent-until-lt-eq? 64 "0123456ab&CounterClockwiseContourIntegral;" 0 0 20 "0123456ab&CounterClo" 20)
+               (ent-until-lt-eq? 64 "ab&amp;0123456789" 0 0 9 "ab&01" 9)
+               (ent-until-lt-eq? 64 "ab&#x10FFFF;" 0 0 10 (cat "ab" u10fff) 10)
+               (ent-until-lt-eq? 64 "ab&CounterClockwiseContourIntegral;" 0 0 12 "ab&CounterCl" 12)
+               (ent-until-lt-eq? 64 "a&lt;" -3 1 5 "a<" 5)
+               (ent-until-lt-eq? 64 "abcdefghi&lt;" -3 9 13 "abcdefghi<" 13)
+               (ent-until-lt-eq? 64 "abcdefghi&amp;x" -3 9 15 "abcdefghi&x" 15))))
+      (probe "fp-build-tidx safely clamps ok to len(ord) and complete 3-word triples"
+        (lambda () -> bool
+          (let* ((ord6 (i64-vec-from-list (list 5 0 0 5 0 0)))
+                 (ord3 (i64-vec-from-list (list 7 0 0)))
+                 (ord15 (i64-vec-from-list (list 5 0 0 6 0 0 5 0 0 6 0 0 5 0 0)))
+                 (t-odd (dom/fp-build-tidx ord6 4))
+                 (t-oob (dom/fp-build-tidx ord3 6))
+                 (t-sub (dom/fp-build-tidx ord6 3))
+                 (t-five (dom/fp-build-tidx ord15 15))
+                 (t-zero (dom/fp-build-tidx ord6 2))
+                 (t-neg (dom/fp-build-tidx ord6 -3)))
+            (and (fx= (i32-vec-len t-odd) 161) (fx= (i32-vec-ref t-odd 5) 1) (fx= (i32-vec-ref t-odd 160) 0)
+                 (fx= (i32-vec-len t-oob) 161) (fx= (i32-vec-ref t-oob 7) 1)
+                 (fx= (i32-vec-len t-sub) 161) (fx= (i32-vec-ref t-sub 5) 1)
+                 (fx= (i32-vec-len t-five) 165) (fx= (i32-vec-ref t-five 5) 5) (fx= (i32-vec-ref t-five 164) 3)
+                 (fx= (i32-vec-ref t-five 162) 1) (fx= (i32-vec-len t-zero) 0) (fx= (i32-vec-len t-neg) 0))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
                              (custom-tag-scans) (fastpath-regress) (long-run-regress)
                              (fp-parser-regress) (ent-utf8-regress) (stream-san-regress) (swing113-review-regress)
                              (mxss-swar-boundary-regress) (swing144-review-regress)
-                             (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)))))
+                             (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
+                             (slice-and-tidx-bounds-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

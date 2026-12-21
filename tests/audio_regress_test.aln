@@ -761,6 +761,33 @@
                   (cat "FLAC K=12000 variable-blocksize layout not O(N): t_k="
                        (str (fx/ t-k 1000)) "us vs t_2=" (str (fx/ t-two 1000)) "us"))))))
 
+;; Builds n zero-residual RICE2 (k=30) codes: 1-bit unary stop followed by 30 zero remainder bits.
+(def- rice2-zero-codes ((n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx<= n 0) acc (rice2-zero-codes (fx- n 1) (cons (cons 1073741824 31) acc))))
+
+;; Regression: RFC 9639 Section 9.2.7 forbids residual -2147483648 (u = 4294967295) while accepting +2147483647 (u = 4294967294).
+(def- check-flac-rice-min32 () -> str
+  (let* ((mk-r2 (lambda ((rem i64)) -> str
+                  (stream 16 16 44100 1 32 16 ""
+                          (list (frame (hdr 6 9 0 7 0 (bytes-of (list 15)))
+                                       (bits (append (list (cons 18 8) (cons 0 32) (cons 1 2) (cons 0 4)
+                                                           (cons 30 5) (cons 1 4) (cons rem 30))
+                                                     (rice2-zero-codes 14 nil))))))))
+         (bad (funcall mk-r2 1073741823))
+         (good (funcall mk-r2 1073741822))
+         (bad-ok (match (flac/flac-decode bad)
+                   ((res/Err e) (equal e "flac: residual exceeds 32 bits"))
+                   (_ nil)))
+         (good-ok (match (flac/flac-decode good)
+                    ((res/Ok p)
+                     (and (fx= (pcm/pcm-frames p) 16)
+                          (fx= (i64-vec-ref (pcm/pcm-samples p) 0) 0)
+                          (fx= (i64-vec-ref (pcm/pcm-samples p) 1) 2147483647)
+                          (fx= (i64-vec-ref (pcm/pcm-samples p) 15) 2147483647)))
+                    (_ nil))))
+    (fails (list (cons bad-ok "RICE2 forbidden residual -2147483648 (u=4294967295) must fail with residual exceeds 32 bits")
+                 (cons good-ok "RICE2 max valid residual +2147483647 (u=4294967294) must decode cleanly")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -778,12 +805,13 @@
                                          ((equal name "w6") (check-w6))
                                          ((equal name "cuesheet-clamp") (check-cuesheet-clamp))
                                          ((equal name "rf64-and-varbs") (check-rf64-and-varbs))
+                                         ((equal name "flac-rice-min32") (check-flac-rice-min32))
                                          (t "unknown check"))))))
          (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (str (at r 1))))))))
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale" "flac-rice-min32"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
