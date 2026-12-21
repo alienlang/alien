@@ -328,15 +328,244 @@
          (ref 2.5590668720519587e-9))
     (f64< (rm/f64-abs (f64- (f64/ zv ref) 1.0)) 1.0e-13)))
 
+;; Reify a tagged struct vector for white-box forgery regression checks.
+(def- (untype-v a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+;; Fill i32-vec indices [i..end] with val for CSR offset forgery fixtures.
+(def- fill-i32-range ((i i64) (end i64) (val i64) (v !i32-vec)) -> i32-vec
+  (if (fx> i end) v (fill-i32-range (fx+ i 1) end val (i32-vec-set v i val))))
+
+;; Replace one slot of a cloned 10-slot MdVerlet vector to build a targeted forgery.
+(defmacro forge-verlet (raw slot val)
+  `(let ((r# ,raw) (s# ,slot) (v# ,val))
+     (vec (if (fx= s# 0) v# (at r# 0)) (if (fx= s# 1) v# (at r# 1))
+          (if (fx= s# 2) v# (at r# 2)) (if (fx= s# 3) v# (at r# 3))
+          (if (fx= s# 4) v# (at r# 4)) (if (fx= s# 5) v# (at r# 5))
+          (if (fx= s# 6) v# (at r# 6)) (if (fx= s# 7) v# (at r# 7))
+          (if (fx= s# 8) v# (at r# 8)) (if (fx= s# 9) v# (at r# 9)))))
+
+;; True iff md-verlet-eval rejects a forged MdVerlet with nil fallback and empty force output.
+(def- (verlet-rejected? a) ((q f64-vec) (forged a)) -> bool
+  (let ((ev (p/md-verlet-eval q forged)))
+    (and (null (car ev)) (fx= (len (cdr ev)) 0))))
+
+;; True iff md-verlet-eval rejects a corrupt pj entry during gather (non-nil car, empty cdr).
+(def- (verlet-gather-rejected? a) ((q f64-vec) (forged a)) -> bool
+  (let ((ev (p/md-verlet-eval q forged)))
+    (and (not (null (car ev))) (fx= (len (cdr ev)) 0))))
+
+;; Compare force lanes [0..end-1] and energy lane [end] against md-direct-forces within 1e-12 relative tolerance.
+(def- forces-match? ((got f64-vec) (ref f64-vec) (i i64) (end i64)) -> bool
+  (if (fx> i end) t
+    (let* ((a (f64-vec-ref got i)) (b (f64-vec-ref ref i))
+           (scale (let ((ab (rm/f64-abs b))) (if (f64> ab 1.0e-15) ab 1.0))))
+      (and (f64< (rm/f64-abs (f64- a b)) (f64* 1.0e-12 scale))
+           (forces-match? got ref (fx+ i 1) end)))))
+
+;; Verify anisotropic 1e12 * L coordinate bounds on all three axes in md-verlet-eval.
+(def- verlet-coord-bounds? () -> bool
+  (let* ((lim (p/md-default-limits))
+         (box (fv (10.0 12.0 14.0)))
+         (mod (ok (p/md-lj-model 2.0 1.0 1.0)))
+         (q (fv (0.2 0.2 0.2  4.0 0.0 0.0  0.0 4.0 0.0  4.0 4.0 0.0
+                 0.0 0.0 4.0  4.0 0.0 4.0  0.0 4.0 4.0  0.7 0.7 0.7)))
+         (vl (p/md-verlet-build q box mod lim)))
+    (if (null vl) nil
+      (let* ((q-hi (f64-vec-set (f64-vec-set (f64-vec-set q 21 9.5e12) 22 1.15e13) 23 1.35e13))
+             (ev-hi (p/md-verlet-eval q-hi vl)))
+        (and (verlet-gather-rejected? (f64-vec-set q 21 1.0e13) vl)
+             (verlet-gather-rejected? (f64-vec-set q 22 1.2e13) vl)
+             (verlet-gather-rejected? (f64-vec-set q 23 1.4e13) vl)
+             (not (null (car ev-hi))) (fx= (len (cdr ev-hi)) 44))))))
+
+;; Verify forged MdVerlet structs reject invalid rlist/pc/qref/wref/off/pj and overflow without crashing or OOB reads.
+(def verlet-forged-guards () -> bool
+  (let* ((lim (p/md-default-limits))
+         (box (fv (10.0 10.0 10.0)))
+         (mod (ok (p/md-lj-model 2.0 1.0 1.0)))
+         (q (fv (0.2 0.2 0.2  4.0 0.0 0.0  0.0 4.0 0.0  4.0 4.0 0.0
+                 0.0 0.0 4.0  4.0 0.0 4.0  0.0 4.0 4.0  0.7 0.7 0.7)))
+         (vl (p/md-verlet-build q box mod lim)))
+    (if (null vl) nil
+      (let* ((raw (vec (at vl 0) (at vl 1) (at vl 2) (at vl 3) (at vl 4)
+                       (at vl 5) (at vl 6) (at vl 7) (at vl 8) (at vl 9)))
+             ((pc0 f64-vec) (untype-v (at raw 1)))
+             ((qr0 f64-vec) (untype-v (at raw 6)))
+             ((wr0 f64-vec) (untype-v (at raw 7)))
+             (nan (f64/ 0.0 0.0))
+             (q-rb (f64-vec-set q 0 0.5))
+             ;; rlist >= 0.5 * L on each axis + rlist > L rebuild crash guard (previously raised Division by zero).
+             (f-rl-crash (forge-verlet (forge-verlet raw 2 1.0e-12) 3 10.5))
+             (f-rl-x (forge-verlet (forge-verlet raw 1 (f64-vec-set pc0 10 6.0)) 3 3.0))
+             (f-rl-y (forge-verlet (forge-verlet raw 1 (f64-vec-set pc0 11 6.0)) 3 3.0))
+             (f-rl-z (forge-verlet (forge-verlet raw 1 (f64-vec-set pc0 12 6.0)) 3 3.0))
+             ;; Non-finite / boundary pc lanes, non-finite qref/wref (including all-NaN qref), non-zero off[0], tight cap.
+             (f-pc-nan (forge-verlet raw 1 (f64-vec-set pc0 6 nan)))
+             (f-pc-rc0 (forge-verlet raw 1 (f64-vec-set pc0 0 0.0)))
+             (f-pc-rc-min (forge-verlet raw 1 (f64-vec-set pc0 0 1.0e-90)))
+             (f-pc-rc2 (forge-verlet raw 1 (f64-vec-set pc0 1 0.0)))
+             (f-pc-sig (forge-verlet raw 1 (f64-vec-set pc0 2 -1.0e-310)))
+             (f-pc-eps (forge-verlet raw 1 (f64-vec-set pc0 3 0.0)))
+             (f-qr-nan (forge-verlet raw 6 (f64-vec-set qr0 0 nan)))
+             (f-qr-all-nan (forge-verlet raw 6 (f64-vec-make 24 nan)))
+             (f-qr-inf (forge-verlet raw 6 (f64-vec-set qr0 0 (f64/ 1.0 0.0))))
+             (f-wr-nan (forge-verlet raw 7 (f64-vec-set wr0 0 nan)))
+             (f-wr-inf (forge-verlet raw 7 (f64-vec-set wr0 0 (f64/ -1.0 0.0))))
+             (f-off0 (forge-verlet (forge-verlet raw 8 (fill-i32-range 0 8 1 (i32-vec-make 9 0)))
+                       9 (i32-vec-from-list '(3 6))))
+             (f-off0-neg (forge-verlet raw 8 (i32-vec-set (i32-vec-make 9 0) 0 -1)))
+             (f-cap-rb (forge-verlet raw 5 44))
+             ;; OOB oj = n - 2 = 22 (previously read sentinel lane wp1[n] and wrote into fbuf[n]).
+             (off1 (fill-i32-range 1 8 1 (i32-vec-make 9 0)))
+             (f-oj-oob (forge-verlet (forge-verlet raw 8 off1) 9 (i32-vec-from-list '(22))))
+             ;; Near-coincident r = 1e-30 overflows LJ force/energy to +Inf, triggering md-finite-vector? guard.
+             (q-ovf (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set q 0 0.0) 21 1.0e-30) 22 0.2) 23 0.2))
+             ;; Valid validator-boundary positive control: rc=1e-89, rc2=1e-310, sig2=0, eps4=1e-310, L=6, rlist=2.999.
+             (pc-bnd (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                       (f64-vec-set (f64-vec-set (f64-vec-set pc0 0 1.0e-89) 1 1.0e-310) 2 0.0) 3 1.0e-310)
+                       10 6.0) 11 6.0) 12 6.0))
+             (f-bnd-ok (forge-verlet (forge-verlet (forge-verlet raw 1 pc-bnd) 3 2.999) 8 (i32-vec-make 9 0)))
+             (ev-bnd (p/md-verlet-eval q f-bnd-ok))
+             (vl-tiny (p/md-verlet-build q box (ok (p/md-lj-model 2.0 1.0e-200 1.0)) lim)))
+        (and (verlet-rejected? q-rb f-rl-crash)
+             (verlet-rejected? q f-rl-x) (verlet-rejected? q f-rl-y) (verlet-rejected? q f-rl-z)
+             (verlet-rejected? q f-pc-nan) (verlet-rejected? q f-pc-rc0) (verlet-rejected? q f-pc-rc-min)
+             (verlet-rejected? q f-pc-rc2) (verlet-rejected? q f-pc-sig) (verlet-rejected? q f-pc-eps)
+             (verlet-rejected? q f-qr-nan) (verlet-rejected? q f-qr-all-nan) (verlet-rejected? q f-qr-inf)
+             (verlet-rejected? q f-wr-nan) (verlet-rejected? q f-wr-inf)
+             (verlet-rejected? q f-off0) (verlet-rejected? q f-off0-neg)
+             (verlet-rejected? q-rb f-cap-rb)
+             (verlet-gather-rejected? q f-oj-oob)
+             (verlet-gather-rejected? q-ovf vl)
+             (verlet-gather-rejected? (f64-vec-set q 21 nan) vl)
+             (verlet-coord-bounds?)
+             (not (null (car ev-bnd))) (fx= (len (cdr ev-bnd)) 44)
+             (not (null vl-tiny)) (not (null (car (p/md-verlet-eval q vl-tiny)))))))))
+
+;; Verify verlet-off-ok? rejects forged CSR offset tables (past-end off[1]/off[atoms], negative off[1], descending end).
+(def verlet-off-table-guards () -> bool
+  (let* ((lim (p/md-default-limits))
+         (box (fv (10.0 10.0 10.0)))
+         (mod (ok (p/md-lj-model 2.0 1.0 1.0)))
+         (q (fv (0.2 0.2 0.2  4.0 0.0 0.0  0.0 4.0 0.0  4.0 4.0 0.0
+                 0.0 0.0 4.0  4.0 0.0 4.0  0.0 4.0 4.0  0.7 0.7 0.7)))
+         (vl (p/md-verlet-build q box mod lim)))
+    (if (null vl) nil
+      (let* ((raw (vec (at vl 0) (at vl 1) (at vl 2) (at vl 3) (at vl 4)
+                       (at vl 5) (at vl 6) (at vl 7) (at vl 8) (at vl 9)))
+             ((pj0 i32-vec) (untype-v (at raw 9)))
+             (np (len pj0))
+             ;; off[1] past end, off[atoms] past end, off[1] = -1, descending off[atoms] = np - 1.
+             (f-o1-hi (forge-verlet raw 8 (i32-vec-set (i32-vec-make 9 0) 1 (fx+ np 1))))
+             (f-on-hi (forge-verlet raw 8 (i32-vec-set (i32-vec-make 9 0) 8 (fx+ np 1))))
+             (f-o1-neg (forge-verlet raw 8 (i32-vec-set (i32-vec-make 9 0) 1 -1)))
+             (f-desc (forge-verlet raw 8 (i32-vec-set (fill-i32-range 1 7 np (i32-vec-make 9 0)) 8 (fx- np 1))))
+             ;; Positive control: valid CSR table with off[atoms] == (len pj).
+             (f-eq-ok (forge-verlet (forge-verlet raw 8 (fill-i32-range 1 8 2 (i32-vec-make 9 0)))
+                        9 (i32-vec-from-list '(3 6))))
+             (ev-ok (p/md-verlet-eval q f-eq-ok)))
+        (and (verlet-rejected? q f-o1-hi)
+             (verlet-rejected? q f-on-hi)
+             (verlet-rejected? q f-o1-neg)
+             (verlet-rejected? q f-desc)
+             (not (null (car ev-ok))) (fx= (len (cdr ev-ok)) 44))))))
+
+;; Verify Verlet neighbor-list rebuild triggers on >= half-skin moves (including periodic crossing) and matches direct forces.
+(def verlet-rebuild-required () -> bool
+  (let* ((lim (p/md-default-limits))
+         (box (fv (10.0 10.0 10.0)))
+         (mod (ok (p/md-lj-model 2.0 1.0 1.0)))
+         ;; Atoms 0 and 1 start 2.41 apart (> rlist=2.4), then move 0.22 each (> 0.1996) to 1.97 (< rc=2.0).
+         (q0 (fv (1.0 5.0 5.0  3.41 5.0 5.0  0.0 0.0 0.0  5.0 0.0 0.0
+                  0.0 0.0 9.0  5.0 0.0 9.0  8.0 8.0 1.0  8.0 2.0 8.0)))
+         (q1 (f64-vec-set (f64-vec-set q0 0 1.22) 3 3.19))
+         (vl0 (p/md-verlet-build q0 box mod lim))
+         ;; Unwrapped periodic-seam variant: atom 0 at -9.9 (wraps to 0.1) and atom 1 at 7.69 (2.41 apart across x=0).
+         (qu0 (fv (-9.9 5.0 5.0  7.69 5.0 5.0  0.0 0.0 0.0  5.0 0.0 0.0
+                   0.0 0.0 9.0  5.0 0.0 9.0  4.0 8.0 1.0  4.0 2.0 8.0)))
+         (qu-sm (f64-vec-set qu0 0 -9.85))
+         (qu1 (f64-vec-set (f64-vec-set qu0 0 -10.12) 3 7.91))
+         (vlu0 (p/md-verlet-build qu0 box mod lim)))
+    (if (or (null vl0) (null vlu0)) nil
+      (let* ((ev1 (p/md-verlet-eval q1 vl0)) (vl1 (car ev1)) (f1 (cdr ev1))
+             (fd1 (ok (p/md-direct-forces q1 box mod lim)))
+             ;; Follow-up small moves (< 0.1996) keep vl1 and match direct forces; 0.1997 move rebuilds.
+             (q2 (f64-vec-set q1 0 1.37))
+             (ev2 (p/md-verlet-eval q2 vl1))
+             (fd2 (ok (p/md-direct-forces q2 box mod lim)))
+             (ev3 (p/md-verlet-eval (f64-vec-set q1 0 1.419) vl1))
+             (ev4 (p/md-verlet-eval (f64-vec-set q1 0 1.4197) vl1))
+             ;; Exact md2 == hs2 boundary (0.125^2 = 0.015625) must rebuild.
+             (raw0 (vec (at vl0 0) (at vl0 1) (at vl0 2) (at vl0 3) (at vl0 4)
+                        (at vl0 5) (at vl0 6) (at vl0 7) (at vl0 8) (at vl0 9)))
+             (vl-eq (forge-verlet raw0 2 0.015625))
+             (ev-eq (p/md-verlet-eval (f64-vec-set q0 0 1.125) vl-eq))
+             ;; Unwrapped small move keeps vlu0; periodic crossing rebuilds with fresh wrapped wref.
+             (evu-sm (p/md-verlet-eval qu-sm vlu0))
+             (evu1 (p/md-verlet-eval qu1 vlu0))
+             (fdu1 (ok (p/md-direct-forces qu1 box mod lim))))
+        (and (not (null vl1)) (not (eq vl1 vl0)) (fx= (len f1) 44)
+             (f64> (rm/f64-abs (f64-vec-ref fd1 24)) 1.0e-6)
+             (forces-match? f1 fd1 0 24)
+             (eq (car ev2) vl1) (forces-match? (cdr ev2) fd2 0 24)
+             (eq (car ev3) vl1)
+             (not (null (car ev4))) (not (eq (car ev4) vl1))
+             (not (null (car ev-eq))) (not (eq (car ev-eq) vl-eq))
+             (eq (car evu-sm) vlu0)
+             (not (null (car evu1))) (not (eq (car evu1) vlu0))
+             (f64> (rm/f64-abs (f64-vec-ref fdu1 24)) 1.0e-6)
+             (forces-match? (cdr evu1) fdu1 0 24))))))
+
+;; Fill a compact 16-atom cluster inside [1, 2.5]^3 to exercise Verlet pcap overflow.
+(def- fill-cluster16 ((i i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i 16) v
+    (let* ((o (fx* i 3)) (x (f64+ 1.0 (f64* 0.35 (f64 (fxand i 3)))))
+           (y (f64+ 1.0 (f64* 0.35 (f64 (fxand (fxshr i 2) 3)))))
+           (z (f64+ 1.0 (f64* 0.05 (f64 i)))))
+      (fill-cluster16 (fx+ i 1) (f64-vec-set (f64-vec-set (f64-vec-set v o x) (fx+ o 1) y) (fx+ o 2) z)))))
+
+;; Verify md-verlet-build guards rlist <= rc, pc overflow, and pcap overflow while accepting accurate large/small-grid boxes.
+(def verlet-build-bounds () -> bool
+  (let* ((lim (p/md-default-limits))
+         (q-huge (fv (0.0 0.0 0.0  2.0e16 0.0 0.0  0.0 2.0e16 0.0  2.0e16 2.0e16 0.0
+                      0.0 0.0 2.0e16  2.0e16 0.0 2.0e16  0.0 2.0e16 2.0e16  2.0e16 2.0e16 2.0e16)))
+         (q-big (fv (0.0 0.0 0.0  6.0e14 0.0 0.0  0.0 2.0e15 0.0  2.0e15 2.0e15 0.0
+                     0.0 0.0 2.0e15  2.0e15 0.0 2.0e15  0.0 2.0e15 2.0e15  2.0e15 2.0e15 2.0e15)))
+         (q-std (fv (0.2 0.2 0.2  1.5 0.2 0.2  0.2 5.5 0.2  3.0 3.0 0.0
+                     0.2 0.2 5.5  3.0 0.0 3.0  0.0 3.0 3.0  5.5 0.2 0.2)))
+         ;; rc=1e16 + 0.40 == rc (rlist == rc); sig=1e200 overflows pc; rc=1e15 has rlist > rc and stays accurate.
+         (vl-eq (p/md-verlet-build q-huge (fv (1.0e17 1.0e17 1.0e17)) (ok (p/md-lj-model 1.0e16 5.0e15 1.0)) lim))
+         (vl-ov (p/md-verlet-build q-std (fv (10.0 10.0 10.0)) (ok (p/md-lj-model 2.0 1.0e200 1.0)) lim))
+         (mod-big (ok (p/md-lj-model 1.0e15 5.0e14 1.0)))
+         (box-big (fv (1.0e16 1.0e16 1.0e16)))
+         (vl-big (p/md-verlet-build q-big box-big mod-big lim))
+         ;; Dense 16-atom cluster overflows pcap=67 in a 2x2x2 grid (cap=68, nc=8, sxyz=8).
+         (q16 (fill-cluster16 0 (f64-vec-make 48 0.0)))
+         (vl-pcap (p/md-verlet-build q16 (fv (6.0 6.0 6.0)) (ok (p/md-lj-model 2.0 1.0 1.0)) (ok (p/md-limits 68 100))))
+         ;; Exact nc == cap/sxyz boundary (nc=8, sxyz=8, cap=64) and small grids (nx=2, nx=3) match direct forces.
+         (mod-std (ok (p/md-lj-model 2.0 1.0 1.0)))
+         (vl-cap-eq (p/md-verlet-build q-std (fv (6.0 6.0 6.0)) mod-std (ok (p/md-limits 64 100))))
+         (vl-n2 (p/md-verlet-build q-std (fv (6.0 6.0 6.0)) mod-std lim))
+         (vl-n3 (p/md-verlet-build q-std (fv (7.5 7.5 7.5)) mod-std lim)))
+    (and (null vl-eq) (null vl-ov) (null vl-pcap)
+         (not (null vl-cap-eq))
+         (not (null vl-big))
+         (forces-match? (cdr (p/md-verlet-eval q-big vl-big)) (ok (p/md-direct-forces q-big box-big mod-big lim)) 0 24)
+         (not (null vl-n2))
+         (forces-match? (cdr (p/md-verlet-eval q-std vl-n2)) (ok (p/md-direct-forces q-std (fv (6.0 6.0 6.0)) mod-std lim)) 0 24)
+         (not (null vl-n3))
+         (forces-match? (cdr (p/md-verlet-eval q-std vl-n3)) (ok (p/md-direct-forces q-std (fv (7.5 7.5 7.5)) mod-std lim)) 0 24))))
+
 ;; Report each check separately so the old failure is distinguishable from a crash or compile failure.
 (def evidence () -> (list bool)
   (list (metastable) (second-probe) (near-critical-probe) (torsion-collinear) (torsion-scale) (angle-collinear)
         (wrap-seam) (co2-water-vle) (symmetric-lle-azeotrope) (tight-liquid-root) (low-tr-saturation)
         (proven-instability-fails-closed) (vapor-feed-lle-min-gibbs) (corner-screen-fresh) (trial-seed-fallback)
-        (cell-bin-seam) (extreme-tp-cbrt-rem)))
+        (cell-bin-seam) (extreme-tp-cbrt-rem) (verlet-forged-guards) (verlet-off-table-guards)
+        (verlet-rebuild-required) (verlet-build-bounds)))
 
 ;; The full verdict is hashed across all four compiler/GC/target combinations.
 (def main () -> str
   (let ((x (evidence)))
-    (if (equal x (list t t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
+    (if (equal x (list t t t t t t t t t t t t t t t t t t t t t)) "MD_THERMO_REVIEW_OK ALL_TESTS_PASSED"
       (error (cat "MD/thermo review regression: " (str x))))))
