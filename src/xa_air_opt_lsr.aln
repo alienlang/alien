@@ -1980,6 +1980,7 @@
                   (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                   (xa-air-r20dd-has-st-p iv 0 (vec-len iv)))
              (xa-air-r20dd-has-st-jmp-p blks (fx+ b 1) nb)))))
+;; Run one R20 dominated dead-load/guard elimination pass over `fn` with unconditional `inst-tgts`.
 (def- xa-air-r20dd-one (fn (rd i64))
   (let* ((at (xa-air-fn-attrs fn)) (blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (fx< nb 6)
@@ -1989,7 +1990,7 @@
              (p0 (cat "_r20d" (cat (str rd) "x")))
              (has-hnd (xa-air-opt-has-handler-p blks 0 nb))
              (preds-m (cdr (xa-air-opt-pri-loop blks (fx- nb 1) bi has-hnd nil (map))))
-             (it (if has-hnd (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) (map)))
+             (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
              (hit (xa-air-r20dd-find-cand blks 1 nb bi preds-m it nil)))
         (if (or (null hit) (not (xa-air-opt-bw-pfx-free-m bi p0)) (not (xa-air-opt-bw-pfx-free-m vt p0))) fn
           (let* ((d1 (nth 0 hit)) (d2 (nth 1 hit)) (vout (nth 2 hit)) (sps (nth 3 hit))

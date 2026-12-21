@@ -832,6 +832,16 @@
   (if (not (fx= (length args) 1)) (xae-raise "sys-random-bytes expects 1 argument") nil)
   (sys-random-bytes (nth 0 args)))
 
+;; Builtin handler for sys-eaccess-x(path) returning true iff kernel eaccess(X_OK) succeeds for path.
+(def xae-b-sys-eaccess-x (args genv) !fs-ro
+  (if (not (fx= (length args) 1)) (xae-raise "sys-eaccess-x expects 1 argument") nil)
+  (sys-eaccess-x (nth 0 args)))
+
+;; Builtin handler for sys-eaccess-x-status(path): 1=executable, 0=denied, -1=syscall unavailable.
+(def xae-b-sys-eaccess-x-status (args genv) !fs-ro
+  (if (not (fx= (length args) 1)) (xae-raise "sys-eaccess-x-status expects 1 argument") nil)
+  (sys-eaccess-x-status (nth 0 args)))
+
 ;; Builtin handler for secret-slot-random(n) allocating n CSPRNG bytes in an off-heap secret slot.
 (def xae-b-secret-slot-random (args genv) !fs-ro
   (if (not (fx= (length args) 1)) (xae-raise "secret-slot-random expects 1 argument") nil)
