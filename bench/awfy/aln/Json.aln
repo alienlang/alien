@@ -2,10 +2,11 @@
 ;; Faithful zero-recursion canonical AWFY JsonPureStringParser constructing the full parsed
 ;; JSON DOM (JsonObject with 32-slot HashIndexTable, JsonArray, JsonString, JsonNumber,
 ;; JsonLiteral) over the canonical 25,820-byte Eclipse RAP benchmark payload in a single
-;; unified flat byte arena (`!u8-vec`) with 5-arg __pwf zero-alloc parser loops and
-;; materialized flat string storage. Maintains Stefan Marr AWFY's exact 1-based `line`
-;; (incremented on every 0x0A `\n`) and `line-off` / `col` (`line=1`, `line-off=-1`,
-;; `col = pos - line-off`) counters with exact `line:col` RFC 8259 syntax error reporting.
+;; unified flat byte arena (`!u8-vec`) with 6-arg __pwf zero-alloc parser loops,
+;; compact 8-byte tagged node records `{a: u32, (tag<<28)|b: u32}`, direct string/number
+;; `(off, len)` storage in node records, materialized flat string storage, and O(1)
+;; `with-arena` per-iteration reclamation. Maintains exact 1-based `line:col` RFC 8259
+;; syntax error reporting.
 
 ;; Parsed JSON DOM: `(root, arena, line, col, err)` where `root = -1` on syntax error.
 (type JsonDom (tuple i64 u8-vec i64 i64 str))
@@ -31,36 +32,34 @@
   (at d 4))
 
 ;; ---------------------------------------------------------------------------
-;; Unified flat JSON DOM + parser-stack arena (`!u8-vec mem`, ~154 KiB for RAP)
+;; Unified flat JSON DOM + parser-stack arena (`!u8-vec mem`, ~74 KiB for RAP)
 ;; Header u32 slots at byte offsets 0..124:
-;;    0: n-nd     4: n-st     8: n-el    12: n-ob    16: n-kv
+;;    0: n-nd     4: n-st (key strings)  8: n-el    12: n-ob    16: n-kv
 ;;   20: fsp     24: tsp     28: last-nd 32: line    36: lo1 (= line-off + 1)
 ;;   40: ncap    44: scap    48: ecap    52: kcap    56: ocap
-;;   60: fcap    64: tcap    68: b-tags  72: b-nd    76: b-sm
-;;   80: b-el    84: b-kv    88: b-om    92: b-oht   96: b-frm
-;;  100: b-tmp  104: b-sbuf 108: sbuf-pos
+;;   60: fcap    64: tcap    68: b-nd    72: b-sm    76: b-el
+;;   80: b-kv    84: b-om    88: b-oht   92: b-frm   96: b-tmp
+;;  100: b-sbuf 104: sbuf-pos
 ;;  112: out-pos 116: out-dst 120: err-code 124: err-pos
-;; Node tags: 0=NULL, 1=TRUE, 2=FALSE, 3=NUMBER, 4=STRING, 5=ARRAY, 6=OBJECT
+;; Compact 8-byte node record at `b-nd + nid*8`:
+;;   +0: a (u32: sbuf-off for STR/NUM, els for ARR, oid for OBJ, 0 for LIT)
+;;   +4: (tag << 28) | b (tag 0=NULL, 1=TRUE, 2=FALSE, 3=NUMBER, 4=STRING, 5=ARRAY, 6=OBJECT;
+;;       b = slen for STR/NUM, cnt for ARR/OBJ, 0 for LIT)
 ;; ---------------------------------------------------------------------------
-
-;; Align byte count `x` up to a multiple of 4.
-(def- align4 ((x i64)) -> i64
-  (fxand (fx+ x 3) -4))
 
 ;; Allocate a unified flat JSON DOM and parser-stack arena with 16-byte aligned frames (`fxshl fsp 4`).
 (def- mem-make ((ncap i64) (scap i64) (ecap i64) (kcap i64) (ocap i64)
                 (fcap i64) (tcap i64) (sbcap i64)) -> !u8-vec
-  (let* ((b-tags 128)
-         (b-nd (fx+ b-tags (align4 ncap)))
-         (b-sm (fx+ b-nd (fxshl ncap 3)))
+  (let* ((b-nd 128)
+         (b-frm (fx+ b-nd (fxshl ncap 3)))
+         (b-tmp (fx+ b-frm (fxshl fcap 4)))
+         (b-sbuf (fx+ b-tmp (fxshl tcap 3)))
+         (b-sm (fx+ b-sbuf sbcap))
          (b-el (fx+ b-sm (fxshl scap 3)))
          (b-kv (fx+ b-el (fxshl ecap 2)))
          (b-om (fx+ b-kv (fxshl kcap 3)))
          (b-oht (fx+ b-om (fxshl ocap 3)))
-         (b-frm (fx+ b-oht (fxshl ocap 5)))
-         (b-tmp (fx+ b-frm (fxshl fcap 4)))
-         (b-sbuf (fx+ b-tmp (fxshl tcap 3)))
-         (tot (fx+ b-sbuf sbcap)))
+         (tot (fx+ b-oht (fxshl ocap 5))))
     (if (fx> tot 2147483640)
       (error "Json arena exceeds 32-bit offset limit")
       (let* (((m0 !u8-vec) (u8-vec-make tot 0))
@@ -72,17 +71,16 @@
              ((m6 !u8-vec) (u8-vec-set-u32 m5 56 ocap))
              ((m7 !u8-vec) (u8-vec-set-u32 m6 60 fcap))
              ((m8 !u8-vec) (u8-vec-set-u32 m7 64 tcap))
-             ((m9 !u8-vec) (u8-vec-set-u32 m8 68 b-tags))
-             ((m10 !u8-vec) (u8-vec-set-u32 m9 72 b-nd))
-             ((m11 !u8-vec) (u8-vec-set-u32 m10 76 b-sm))
-             ((m12 !u8-vec) (u8-vec-set-u32 m11 80 b-el))
-             ((m13 !u8-vec) (u8-vec-set-u32 m12 84 b-kv))
-             ((m14 !u8-vec) (u8-vec-set-u32 m13 88 b-om))
-             ((m15 !u8-vec) (u8-vec-set-u32 m14 92 b-oht))
-             ((m16 !u8-vec) (u8-vec-set-u32 m15 96 b-frm))
-             ((m17 !u8-vec) (u8-vec-set-u32 m16 100 b-tmp))
-             ((m18 !u8-vec) (u8-vec-set-u32 m17 104 b-sbuf)))
-        (u8-vec-set-u32 m18 108 b-sbuf)))))
+             ((m9 !u8-vec) (u8-vec-set-u32 m8 68 b-nd))
+             ((m10 !u8-vec) (u8-vec-set-u32 m9 72 b-sm))
+             ((m11 !u8-vec) (u8-vec-set-u32 m10 76 b-el))
+             ((m12 !u8-vec) (u8-vec-set-u32 m11 80 b-kv))
+             ((m13 !u8-vec) (u8-vec-set-u32 m12 84 b-om))
+             ((m14 !u8-vec) (u8-vec-set-u32 m13 88 b-oht))
+             ((m15 !u8-vec) (u8-vec-set-u32 m14 92 b-frm))
+             ((m16 !u8-vec) (u8-vec-set-u32 m15 96 b-tmp))
+             ((m17 !u8-vec) (u8-vec-set-u32 m16 100 b-sbuf)))
+        (u8-vec-set-u32 m17 104 b-sbuf)))))
 
 ;; Compute grown capacity for one arena region: grows only when `need > cur`, adding at least `live / (4 * esz)`
 ;; capped at `cap-max` (`<= s-len + 1`) so total space and total amortized copy work are both strictly O(N).
@@ -111,9 +109,9 @@
          (n-kv (u8-vec-u32-at old 16))
          (fsp (u8-vec-u32-at old 20))
          (tsp (u8-vec-u32-at old 24))
-         (ob-sb (u8-vec-u32-at old 104))
-         (sb-used (fx- (u8-vec-u32-at old 108) ob-sb))
-         (live (fx+ (fx+ (fx* n-nd 9) (fxshl n-st 3))
+         (ob-sb (u8-vec-u32-at old 100))
+         (sb-used (fx- (u8-vec-u32-at old 104) ob-sb))
+         (live (fx+ (fx+ (fxshl n-nd 3) (fxshl n-st 3))
                     (fx+ (fx+ (fxshl n-el 2) (fxshl n-kv 3))
                          (fx+ (fx+ (fx* n-ob 40) (fxshl fsp 4))
                               (fx+ (fxshl tsp 3) sb-used)))))
@@ -125,7 +123,7 @@
          (ooc (u8-vec-u32-at old 56))
          (ofc (u8-vec-u32-at old 60))
          (otc (u8-vec-u32-at old 64))
-         (nc (grow-region-cap onc (fx+ n-nd 1) live 9 cmax))
+         (nc (grow-region-cap onc (fx+ n-nd 1) live 8 cmax))
          (sc (grow-region-cap osc (fx+ n-st 1) live 8 cmax))
          (ec (grow-region-cap oec (fx+ n-el (fx+ tsp 1)) live 4 cmax))
          (kc (grow-region-cap okc (fx+ n-kv (fx+ tsp 1)) live 8 cmax))
@@ -134,32 +132,30 @@
          (tc (grow-region-cap otc (fx+ tsp 1) live 8 cmax))
          (sbcap (let ((c (fx+ s-len 64))) (if (fx> (fx* sb-used 2) c) (fx* sb-used 2) c)))
          ((g0 !u8-vec) (mem-make nc sc ec kc oc fc tc sbcap))
-         (gb-tags (u8-vec-u32-at g0 68))
-         (gb-nd (u8-vec-u32-at g0 72))
-         (gb-sm (u8-vec-u32-at g0 76))
-         (gb-el (u8-vec-u32-at g0 80))
-         (gb-kv (u8-vec-u32-at g0 84))
-         (gb-om (u8-vec-u32-at g0 88))
-         (gb-oht (u8-vec-u32-at g0 92))
-         (gb-frm (u8-vec-u32-at g0 96))
-         (gb-tmp (u8-vec-u32-at g0 100))
-         (gb-sb (u8-vec-u32-at g0 104))
+         (gb-nd (u8-vec-u32-at g0 68))
+         (gb-sm (u8-vec-u32-at g0 72))
+         (gb-el (u8-vec-u32-at g0 76))
+         (gb-kv (u8-vec-u32-at g0 80))
+         (gb-om (u8-vec-u32-at g0 84))
+         (gb-oht (u8-vec-u32-at g0 88))
+         (gb-frm (u8-vec-u32-at g0 92))
+         (gb-tmp (u8-vec-u32-at g0 96))
+         (gb-sb (u8-vec-u32-at g0 100))
          ((g1 !u8-vec) (copy-bytes g0 0 old 0 40))
-         ((g2 !u8-vec) (copy-bytes g1 gb-tags old (u8-vec-u32-at old 68) n-nd))
-         ((g3 !u8-vec) (copy-bytes g2 gb-nd old (u8-vec-u32-at old 72) (fxshl n-nd 3)))
-         ((g4 !u8-vec) (copy-bytes g3 gb-sm old (u8-vec-u32-at old 76) (fxshl n-st 3)))
-         ((g5 !u8-vec) (copy-bytes g4 gb-el old (u8-vec-u32-at old 80) (fxshl n-el 2)))
-         ((g6 !u8-vec) (copy-bytes g5 gb-kv old (u8-vec-u32-at old 84) (fxshl n-kv 3)))
-         ((g7 !u8-vec) (copy-bytes g6 gb-om old (u8-vec-u32-at old 88) (fxshl n-ob 3)))
-         ((g8 !u8-vec) (copy-bytes g7 gb-oht old (u8-vec-u32-at old 92) (fxshl n-ob 5)))
-         ((g9 !u8-vec) (copy-bytes g8 gb-frm old (u8-vec-u32-at old 96) (fxshl fsp 4)))
-         ((g10 !u8-vec) (copy-bytes g9 gb-tmp old (u8-vec-u32-at old 100) (fxshl tsp 3)))
-         ((g11 !u8-vec) (copy-bytes g10 gb-sb old ob-sb sb-used)))
-    (u8-vec-set-u32 g11 108 (fx+ gb-sb sb-used))))
+         ((g2 !u8-vec) (copy-bytes g1 gb-nd old (u8-vec-u32-at old 68) (fxshl n-nd 3)))
+         ((g3 !u8-vec) (copy-bytes g2 gb-sm old (u8-vec-u32-at old 72) (fxshl n-st 3)))
+         ((g4 !u8-vec) (copy-bytes g3 gb-el old (u8-vec-u32-at old 76) (fxshl n-el 2)))
+         ((g5 !u8-vec) (copy-bytes g4 gb-kv old (u8-vec-u32-at old 80) (fxshl n-kv 3)))
+         ((g6 !u8-vec) (copy-bytes g5 gb-om old (u8-vec-u32-at old 84) (fxshl n-ob 3)))
+         ((g7 !u8-vec) (copy-bytes g6 gb-oht old (u8-vec-u32-at old 88) (fxshl n-ob 5)))
+         ((g8 !u8-vec) (copy-bytes g7 gb-frm old (u8-vec-u32-at old 92) (fxshl fsp 4)))
+         ((g9 !u8-vec) (copy-bytes g8 gb-tmp old (u8-vec-u32-at old 96) (fxshl tsp 3)))
+         ((g10 !u8-vec) (copy-bytes g9 gb-sb old ob-sb sb-used)))
+    (u8-vec-set-u32 g10 104 (fx+ gb-sb sb-used))))
 
-;; Record syntax error `(code, pos)` in `mem[120..124]` and return `mem`.
+;; Record syntax error `(code, pos)` in `mem[120..124]`, clearing `mem[112]=0` as fast sentinel, and return `mem`.
 (def- mem-set-err ((mem !u8-vec) (code i64) (pos i64)) -> !u8-vec
-  (u8-vec-set-u32 (u8-vec-set-u32 mem 120 code) 124 pos))
+  (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 mem 112 0) 120 code) 124 pos))
 
 ;; Record grow request saving `(pos, st)` in `mem[112..120]` and return `mem`.
 (def- mem-need-grow ((mem !u8-vec) (pos i64) (st i64)) -> !u8-vec
@@ -267,7 +263,7 @@
                ((fx= e 116) (scan-copy-esc s n nxt (u8-vec-set mem dst 9) (fx+ dst 1)))
                ((fx= e 117)
                 (let (((m1 !u8-vec) (scan-copy-u4 s n nxt mem dst)))
-                  (if (not (fx= (u8-vec-u32-at m1 120) 0))
+                  (if (fx= (u8-vec-u32-at m1 112) 0)
                     m1
                     (let ((np (u8-vec-u32-at m1 112))
                           (nd (u8-vec-u32-at m1 116)))
@@ -287,94 +283,53 @@
         ((fx< b 32) (mem-set-err mem 9 p))
         (t (scan-copy-str-b s n (fx+ p 1) (u8-vec-set mem dst b) (fx+ dst 1)))))))
 
-;; Classify first stop byte inside a 4-byte little-endian word `w` that failed SWAR check:
-;; returns `0..3` if byte `k` is closing `"`, `4` if all 4 bytes are valid UTF-8 >= 0x80, or `-(k + 1)` if byte `k` is `\` or `< 0x20`.
-(def- word-stop-kind ((w i64)) -> i64
-  (let ((b0 (fxand w 255)))
+;; Cold handler for non-quote SWAR stop byte at `p + k` (`\` escape, `< 0x20` error, or valid UTF-8 `>= 0x80`).
+(def- scan-word-finish ((s str) (n i64) (p i64) (k i64) (mem !u8-vec) (dst i64)) -> !u8-vec
+  (let* ((ep (fx+ p k))
+         (ed (fx+ dst k))
+         (b (byte s ep)))
     (cond
-      ((fx= b0 34) 0)
-      ((or (fx= b0 92) (fx< b0 32)) -1)
-      (t
-       (let ((b1 (fxand (fxshr w 8) 255)))
-         (cond
-           ((fx= b1 34) 1)
-           ((or (fx= b1 92) (fx< b1 32)) -2)
-           (t
-            (let ((b2 (fxand (fxshr w 16) 255)))
-              (cond
-                ((fx= b2 34) 2)
-                ((or (fx= b2 92) (fx< b2 32)) -3)
-                (t
-                 (let ((b3 (fxand (fxshr w 24) 255)))
-                   (cond
-                     ((fx= b3 34) 3)
-                     ((or (fx= b3 92) (fx< b3 32)) -4)
-                     (t 4)))))))))))))
+      ((fx= b 92) (scan-copy-esc s n ep mem ed))
+      ((fx< b 32) (mem-set-err mem 9 ep))
+      (t (scan-copy-str-b s n (fx+ ep 1) mem (fx+ ed 1))))))
 
-;; Handle a 4-byte SWAR stop result `k` (`< 0` escape/control byte, `0..3` closing quote, `4` UTF-8 continuation).
-(def- scan-word-finish ((s str) (n i64) (p i64) (w i64) (mem !u8-vec) (dst i64)) -> !u8-vec
-  (let ((k (word-stop-kind w)))
-    (cond
-      ((fx>= k 0)
-       (if (fx< k 4)
-         (u8-vec-set-u32 (u8-vec-set-u32 mem 112 (fx+ p (fx+ k 1))) 116 (fx+ dst k))
-         (scan-copy-str-loop s n (fx+ p 4) mem (fx+ dst 4))))
-      (t
-       (let* ((idx (fx- -1 k))
-              (ep (fx+ p idx))
-              (ed (fx+ dst idx)))
-         (if (fx= (byte s ep) 92)
-           (scan-copy-esc s n ep mem ed)
-           (mem-set-err mem 9 ep)))))))
-
-;; 4-byte SWAR continuation loop for JSON strings >= 8 bytes long (5-arg __pwf, single speculative u32 store).
+;; 7-byte SWAR continuation loop using `bytes-u56-at`, `u8-vec-set-u56`, and branchless `i64-ctz` (5-arg __pwf).
 (def- scan-copy-str-loop ((s str) (n i64) (p i64) (mem !u8-vec) (dst i64)) -> !u8-vec
-  (if (fx<= (fx+ p 4) n)
-    (let* ((w (bytes-u32-at s p))
-           ((m1 !u8-vec) (u8-vec-set-u32 mem dst w))
-           (x1 (fxxor w 572662306))
-           (x2 (fxxor w 1549556828))
-           (bad (fxand (fxor (fxor w (fx- w 538976288))
-                             (fxor (fx- x1 16843009) (fx- x2 16843009)))
-                       2155905152)))
+  (if (fx<= (fx+ p 7) n)
+    (let* ((w (bytes-u56-at s p))
+           ((m1 !u8-vec) (u8-vec-set-u56 mem dst w))
+           (x1 (fxxor w 9607679205057058))
+           (x2 (fxxor w 25997249613683804))
+           (bad (fxand (fxor (fxor w (fx- w 9042521604759584))
+                             (fxor (fx- x1 282578800148737) (fx- x2 282578800148737)))
+                       36170086419038336)))
       (if (fx= bad 0)
-        (scan-copy-str-loop s n (fx+ p 4) m1 (fx+ dst 4))
-        (scan-word-finish s n p w m1 dst)))
+        (scan-copy-str-loop s n (fx+ p 7) m1 (fx+ dst 7))
+        (let* ((tz (i64-ctz bad))
+               (k (fxshr tz 3)))
+          (if (fx= (fxand (fxshr w (fx- tz 7)) 255) 34)
+            (u8-vec-set-u32 (u8-vec-set-u32 m1 112 (fx+ p (fx+ k 1))) 116 (fx+ dst k))
+            (scan-word-finish s n p k m1 dst)))))
     (scan-copy-str-b s n p mem dst)))
 
-;; Non-recursive 2-word (0..7 byte) SWAR fast entry for JSON strings (speculative u32 store + inline quote check).
+;; Non-recursive 7-byte (0..6 byte) SWAR fast entry using `bytes-u56-at`, `u8-vec-set-u56`, and branchless `i64-ctz`.
 (def- scan-copy-str ((s str) (n i64) (p i64) (mem !u8-vec) (dst i64)) -> !u8-vec
-  (if (fx> (fx+ p 4) n)
+  (if (fx> (fx+ p 7) n)
     (scan-copy-str-b s n p mem dst)
-    (let* ((w0 (bytes-u32-at s p))
-           ((m1 !u8-vec) (u8-vec-set-u32 mem dst w0))
-           (x1 (fxxor w0 572662306))
-           (x2 (fxxor w0 1549556828))
-           (bad0 (fxand (fxor (fxor w0 (fx- w0 538976288))
-                              (fxor (fx- x1 16843009) (fx- x2 16843009)))
-                        2155905152)))
+    (let* ((w0 (bytes-u56-at s p))
+           ((m1 !u8-vec) (u8-vec-set-u56 mem dst w0))
+           (x1 (fxxor w0 9607679205057058))
+           (x2 (fxxor w0 25997249613683804))
+           (bad0 (fxand (fxor (fxor w0 (fx- w0 9042521604759584))
+                              (fxor (fx- x1 282578800148737) (fx- x2 282578800148737)))
+                        36170086419038336)))
       (if (not (fx= bad0 0))
-        (let ((k0 (word-stop-kind w0)))
-          (if (and (fx>= k0 0) (fx< k0 4))
+        (let* ((tz0 (i64-ctz bad0))
+               (k0 (fxshr tz0 3)))
+          (if (fx= (fxand (fxshr w0 (fx- tz0 7)) 255) 34)
             (u8-vec-set-u32 (u8-vec-set-u32 m1 112 (fx+ p (fx+ k0 1))) 116 (fx+ dst k0))
-            (scan-word-finish s n p w0 m1 dst)))
-        (let ((p1 (fx+ p 4))
-              (d1 (fx+ dst 4)))
-          (if (fx> (fx+ p1 4) n)
-            (scan-copy-str-b s n p1 m1 d1)
-            (let* ((w1 (bytes-u32-at s p1))
-                   ((m2 !u8-vec) (u8-vec-set-u32 m1 d1 w1))
-                   (y1 (fxxor w1 572662306))
-                   (y2 (fxxor w1 1549556828))
-                   (bad1 (fxand (fxor (fxor w1 (fx- w1 538976288))
-                                      (fxor (fx- y1 16843009) (fx- y2 16843009)))
-                                2155905152)))
-              (if (not (fx= bad1 0))
-                (let ((k1 (word-stop-kind w1)))
-                  (if (and (fx>= k1 0) (fx< k1 4))
-                    (u8-vec-set-u32 (u8-vec-set-u32 m2 112 (fx+ p1 (fx+ k1 1))) 116 (fx+ d1 k1))
-                    (scan-word-finish s n p1 w1 m2 d1)))
-                (scan-copy-str-loop s n (fx+ p1 4) m2 (fx+ d1 4))))))))))
+            (scan-word-finish s n p k0 m1 dst)))
+        (scan-copy-str-loop s n (fx+ p 7) m1 (fx+ dst 7))))))
 
 ;; Scan and copy consecutive ASCII digits from `s[p..]` into `mem[dst..]`, storing `(end-pos, end-dst)` in `mem[112..116]`.
 (def- copy-digits ((s str) (n i64) (p i64) (mem !u8-vec) (dst i64)) -> !u8-vec
@@ -395,7 +350,7 @@
                 (mem-set-err ma (if (fx>= fp n) 1 8) fp)
                 ma))
             (u8-vec-set-u32 (u8-vec-set-u32 mem 112 p) 116 dst))))
-    (if (not (fx= (u8-vec-u32-at m1 120) 0))
+    (if (fx= (u8-vec-u32-at m1 112) 0)
       m1
       (let ((p2 (u8-vec-u32-at m1 112))
             (d2 (u8-vec-u32-at m1 116)))
@@ -427,31 +382,34 @@
          (scan-num-tail s n p mem dst))
         (t (u8-vec-set-u32 (u8-vec-set-u32 mem 112 p) 116 dst))))))
 
-;; Finalize a parsed JSON number span `[dst0..dst1)` ending at `np` into `smeta` + NUMBER node + `mem[112]`.
-(def- finish-num-node ((mem !u8-vec) (dst0 i64) (dst1 i64) (np i64)) -> !u8-vec
-  (let* ((b-sbuf (u8-vec-u32-at mem 104))
-         (nid (u8-vec-u32-at mem 0))
-         (sid (u8-vec-u32-at mem 4))
-         (so (fx+ (u8-vec-u32-at mem 76) (fxshl sid 3)))
-         (no (fx+ (u8-vec-u32-at mem 72) (fxshl nid 3)))
-         ((m1 !u8-vec) (u8-vec-set-u32 mem 112 np))
-         ((m2 !u8-vec) (u8-vec-set-u32 m1 108 dst1))
-         ((m3 !u8-vec) (u8-vec-set-u32 m2 so (fx- dst0 b-sbuf)))
-         ((m4 !u8-vec) (u8-vec-set-u32 m3 (fx+ so 4) (fx- dst1 dst0)))
-         ((m5 !u8-vec) (u8-vec-set-u32 m4 4 (fx+ sid 1)))
-         ((m6 !u8-vec) (u8-vec-set m5 (fx+ 128 nid) 3))
-         ((m7 !u8-vec) (u8-vec-set-u32 m6 no sid))
-         ((m8 !u8-vec) (u8-vec-set-u32 m7 (fx+ no 4) 0))
-         ((m9 !u8-vec) (u8-vec-set-u32 m8 0 (fx+ nid 1))))
-    (u8-vec-set-u32 m9 28 nid)))
+;; Write compact 8-byte tagged node `(a, (tg << 28) + b)` at `nid` (high offset first for single BCE) and advance `n-nd`/`last-nd`.
+(def- emit-node ((mem !u8-vec) (nid i64) (tg-hi i64) (a i64) (b i64)) -> !u8-vec
+  (let* ((no (fx+ 128 (fxshl nid 3)))
+         ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ no 4) (fx+ tg-hi b)))
+         ((m2 !u8-vec) (u8-vec-set-u32 m1 no a))
+         ((m3 !u8-vec) (u8-vec-set-u32 m2 0 (fx+ nid 1))))
+    (u8-vec-set-u32 m3 28 nid)))
 
-;; Finalize a parsed JSON number whose end `(pos, dst)` are stored in `mem[112..116]`.
-(def- finish-num-mb ((mem !u8-vec) (dst0 i64)) -> !u8-vec
-  (let ((np (u8-vec-u32-at mem 112))
-        (dst1 (u8-vec-u32-at mem 116)))
-    (finish-num-node mem dst0 dst1 np)))
+;; Record materialized string/number span `[dst0..dst1)` directly into node `nid` (`tg-hi`: 805306368=NUM, 1073741824=STR).
+(def- emit-span-node-k ((mem !u8-vec) (nid i64) (tg-b i64) (dst0 i64) (dst1 i64)) -> !u8-vec
+  (let* ((b-sbuf (u8-vec-u32-at mem 100))
+         (no (fx+ 128 (fxshl nid 3)))
+         ((m1 !u8-vec) (u8-vec-set-u32 mem 104 dst1))
+         ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ no 4) tg-b))
+         ((m3 !u8-vec) (u8-vec-set-u32 m2 no (fx- dst0 b-sbuf)))
+         ((m4 !u8-vec) (u8-vec-set-u32 m3 0 (fx+ nid 1))))
+    (u8-vec-set-u32 m4 28 nid)))
 
-;; Cold path for negative or >=4-digit/fractional/exponent JSON numbers.
+(def- emit-span-node ((mem !u8-vec) (nid i64) (tg-hi i64) (dst0 i64) (dst1 i64)) -> !u8-vec
+  (let* ((b-sbuf (u8-vec-u32-at mem 100))
+         (no (fx+ 128 (fxshl nid 3)))
+         ((m1 !u8-vec) (u8-vec-set-u32 mem 104 dst1))
+         ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ no 4) (fx+ tg-hi (fx- dst1 dst0))))
+         ((m3 !u8-vec) (u8-vec-set-u32 m2 no (fx- dst0 b-sbuf)))
+         ((m4 !u8-vec) (u8-vec-set-u32 m3 0 (fx+ nid 1))))
+    (u8-vec-set-u32 m4 28 nid)))
+
+;; Cold path for negative, zero, or >=4-digit/fractional/exponent JSON numbers.
 (def- parse-num-slow ((s str) (n i64) (pos i64) (dst0 i64) (mem !u8-vec)) -> !u8-vec
   (let* ((c (byte s pos))
          ((m2 !u8-vec)
@@ -462,7 +420,7 @@
                 (let ((c0 (byte s p0)))
                   (if (or (fx< c0 48) (fx> c0 57))
                     (mem-set-err mem 8 p0)
-                    (let* (((ma !u8-vec) (u8-vec-set (u8-vec-set mem dst0 45) (fx+ dst0 1) c0)))
+                    (let (((ma !u8-vec) (u8-vec-set (u8-vec-set mem dst0 45) (fx+ dst0 1) c0)))
                       (if (fx= c0 48)
                         (scan-num-tail s n (fx+ p0 1) ma (fx+ dst0 2))
                         (scan-int-rest s n (fx+ p0 1) ma (fx+ dst0 2))))))))
@@ -470,117 +428,40 @@
               (if (fx= c 48)
                 (scan-num-tail s n (fx+ pos 1) ma (fx+ dst0 1))
                 (scan-int-rest s n (fx+ pos 1) ma (fx+ dst0 1)))))))
-    (if (not (fx= (u8-vec-u32-at m2 120) 0))
+    (if (fx= (u8-vec-u32-at m2 112) 0)
       m2
-      (finish-num-mb m2 dst0))))
-
-;; Fast-path 5-arg __pwf JSON number parser handling 1..3-digit non-negative integers inline with zero sub-calls.
-(def- parse-num-val ((s str) (n i64) (pos i64) (ch i64) (mem !u8-vec)) -> !u8-vec
-  (let* ((dst0 (u8-vec-u32-at mem 108))
-         (nid (u8-vec-u32-at mem 0))
-         (sid (u8-vec-u32-at mem 4)))
-    (cond
-      ((or (fx>= nid (u8-vec-u32-at mem 40)) (fx>= sid (u8-vec-u32-at mem 44)))
-       (mem-need-grow mem pos 0))
-      ((fx= ch 45) (parse-num-slow s n pos dst0 mem))
-      (t
-       (let* (((m1 !u8-vec) (u8-vec-set mem dst0 ch))
-              (p1 (fx+ pos 1)))
-         (if (fx= ch 48)
-           (if (and (fx< p1 n)
-                    (let ((b1 (byte s p1))) (or (fx= b1 46) (fx= b1 101) (fx= b1 69))))
-             (let (((m2 !u8-vec) (scan-num-tail s n p1 m1 (fx+ dst0 1))))
-               (if (not (fx= (u8-vec-u32-at m2 120) 0)) m2 (finish-num-mb m2 dst0)))
-             (let* ((b-sbuf (u8-vec-u32-at m1 104))
-                    (so (fx+ (u8-vec-u32-at m1 76) (fxshl sid 3)))
-                    (no (fx+ (u8-vec-u32-at m1 72) (fxshl nid 3)))
-                    ((m2 !u8-vec) (u8-vec-set-u32 m1 112 p1))
-                    ((m3 !u8-vec) (u8-vec-set-u32 m2 108 (fx+ dst0 1)))
-                    ((m4 !u8-vec) (u8-vec-set-u32 m3 so (fx- dst0 b-sbuf)))
-                    ((m5 !u8-vec) (u8-vec-set-u32 m4 (fx+ so 4) 1))
-                    ((m6 !u8-vec) (u8-vec-set-u32 m5 4 (fx+ sid 1)))
-                    ((m7 !u8-vec) (u8-vec-set m6 (fx+ 128 nid) 3))
-                    ((m8 !u8-vec) (u8-vec-set-u32 m7 no sid))
-                    ((m9 !u8-vec) (u8-vec-set-u32 m8 (fx+ no 4) 0))
-                    ((m10 !u8-vec) (u8-vec-set-u32 m9 0 (fx+ nid 1))))
-               (u8-vec-set-u32 m10 28 nid)))
-           (let* (((m2 !u8-vec)
-                   (if (fx>= p1 n)
-                     (u8-vec-set-u32 (u8-vec-set-u32 m1 112 p1) 116 (fx+ dst0 1))
-                     (let ((b1 (byte s p1)))
-                       (cond
-                         ((and (fx>= b1 48) (fx<= b1 57))
-                          (let* (((ma !u8-vec) (u8-vec-set m1 (fx+ dst0 1) b1))
-                                 (p2 (fx+ pos 2)))
-                            (if (fx>= p2 n)
-                              (u8-vec-set-u32 (u8-vec-set-u32 ma 112 p2) 116 (fx+ dst0 2))
-                              (let ((b2 (byte s p2)))
-                                (cond
-                                  ((and (fx>= b2 48) (fx<= b2 57))
-                                   (let* (((mb !u8-vec) (u8-vec-set ma (fx+ dst0 2) b2))
-                                          (p3 (fx+ pos 3)))
-                                     (if (and (fx< p3 n)
-                                              (let ((b3 (byte s p3)))
-                                                (or (and (fx>= b3 48) (fx<= b3 57))
-                                                    (fx= b3 46) (fx= b3 101) (fx= b3 69))))
-                                       (scan-int-rest s n p3 mb (fx+ dst0 3))
-                                       (u8-vec-set-u32 (u8-vec-set-u32 mb 112 p3) 116 (fx+ dst0 3)))))
-                                  ((or (fx= b2 46) (fx= b2 101) (fx= b2 69))
-                                   (scan-num-tail s n p2 ma (fx+ dst0 2)))
-                                  (t (u8-vec-set-u32 (u8-vec-set-u32 ma 112 p2) 116 (fx+ dst0 2))))))))
-                         ((or (fx= b1 46) (fx= b1 101) (fx= b1 69))
-                          (scan-num-tail s n p1 m1 (fx+ dst0 1)))
-                         (t (u8-vec-set-u32 (u8-vec-set-u32 m1 112 p1) 116 (fx+ dst0 1))))))))
-             (if (not (fx= (u8-vec-u32-at m2 120) 0))
-               m2
-               (let* ((dst1 (u8-vec-u32-at m2 116))
-                      (b-sbuf (u8-vec-u32-at m2 104))
-                      (so (fx+ (u8-vec-u32-at m2 76) (fxshl sid 3)))
-                      (no (fx+ (u8-vec-u32-at m2 72) (fxshl nid 3)))
-                      ((m3 !u8-vec) (u8-vec-set-u32 m2 108 dst1))
-                      ((m4 !u8-vec) (u8-vec-set-u32 m3 so (fx- dst0 b-sbuf)))
-                      ((m5 !u8-vec) (u8-vec-set-u32 m4 (fx+ so 4) (fx- dst1 dst0)))
-                      ((m6 !u8-vec) (u8-vec-set-u32 m5 4 (fx+ sid 1)))
-                      ((m7 !u8-vec) (u8-vec-set m6 (fx+ 128 nid) 3))
-                      ((m8 !u8-vec) (u8-vec-set-u32 m7 no sid))
-                      ((m9 !u8-vec) (u8-vec-set-u32 m8 (fx+ no 4) 0))
-                      ((m10 !u8-vec) (u8-vec-set-u32 m9 0 (fx+ nid 1))))
-                 (u8-vec-set-u32 m10 28 nid))))))))))
+      (let ((nid (u8-vec-u32-at m2 0))
+            (dst1 (u8-vec-u32-at m2 116)))
+        (emit-span-node m2 nid 805306368 dst0 dst1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Zero-alloc __pwf container finalization helpers (array copy + object HashIndexTable)
 ;; ---------------------------------------------------------------------------
 
-;; Copy `cnt` array element node IDs from pending stack `mem[src..]` into `elems` at `mem[dst..]`.
-(def- copy-arr-elems ((mem !u8-vec) (dst i64) (src i64) (cnt i64)) -> !u8-vec
-  (if (fx<= cnt 0)
+;; Copy array element node IDs from pending stack `mem[so..src-end)` (stride 8) into `elems` at `mem[edst..]` (stride 4).
+(def- copy-arr-elems ((mem !u8-vec) (edst i64) (so i64) (src-end i64)) -> !u8-vec
+  (if (fx>= so src-end)
     mem
-    (let ((vnd (u8-vec-u32-at mem (fx+ src 4))))
-      (copy-arr-elems (u8-vec-set-u32 mem dst vnd) (fx+ dst 4) (fx+ src 8) (fx- cnt 1)))))
+    (let ((vnd (u8-vec-u32-at mem so)))
+      (copy-arr-elems (u8-vec-set-u32 mem edst vnd) (fx+ edst 4) (fx+ so 8) src-end))))
 
-;; Copy `cnt` object `(ksid, vnd)` pairs into `okv` and populate the 32-slot HashIndexTable at `hbase`.
+;; Copy `cnt` object `(ksid, vnd)` pairs into `okv` and populate the 32-slot HashIndexTable at `hbase` (6-arg __pwf).
 (def- finish-obj-kvs ((mem !u8-vec) (kv-dst i64) (src i64) (hbase i64) (i i64) (cnt i64)) -> !u8-vec
   (if (fx>= i cnt)
     mem
-    (let* ((ksid (u8-vec-u32-at mem src))
-           (vnd (u8-vec-u32-at mem (fx+ src 4)))
-           (b-sm (u8-vec-u32-at mem 76))
+    (let* ((o8 (fxshl i 3))
+           (so (fx+ src o8))
+           (do (fx+ kv-dst o8))
+           (vnd (u8-vec-u32-at mem (fx+ so 4)))
+           (ksid (u8-vec-u32-at mem so))
+           (b-sm (u8-vec-u32-at mem 72))
            (klen (u8-vec-u32-at mem (fx+ b-sm (fx+ (fxshl ksid 3) 4))))
            (slot (fxand (fx* klen 1402589) 31))
            (entry (if (fx< i 255) (fxand (fx+ i 1) 255) 0))
-           ((m1 !u8-vec) (u8-vec-set-u32 mem kv-dst ksid))
-           ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ kv-dst 4) vnd))
+           ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ do 4) vnd))
+           ((m2 !u8-vec) (u8-vec-set-u32 m1 do ksid))
            ((m3 !u8-vec) (u8-vec-set m2 (fx+ hbase slot) entry)))
-      (finish-obj-kvs m3 (fx+ kv-dst 8) (fx+ src 8) hbase (fx+ i 1) cnt))))
-
-;; Write node `(tg, a, b)` at `nid` inside `mem` and advance `n-nd` and `last-nd`.
-(def- emit-node ((mem !u8-vec) (nid i64) (tg i64) (a i64) (b i64)) -> !u8-vec
-  (let* ((no (fx+ (u8-vec-u32-at mem 72) (fxshl nid 3)))
-         ((m1 !u8-vec) (u8-vec-set mem (fx+ 128 nid) tg))
-         ((m2 !u8-vec) (u8-vec-set-u32 m1 no a))
-         ((m3 !u8-vec) (u8-vec-set-u32 m2 (fx+ no 4) b))
-         ((m4 !u8-vec) (u8-vec-set-u32 m3 0 (fx+ nid 1))))
-    (u8-vec-set-u32 m4 28 nid)))
+      (finish-obj-kvs m3 kv-dst src hbase (fx+ i 1) cnt))))
 
 ;; Write array node header and popped frame/item counters after `copy-arr-elems` (5-arg __pwf).
 (def- finish-arr-node ((mem !u8-vec) (nid i64) (els i64) (cnt i64) (base i64)) -> !u8-vec
@@ -588,12 +469,12 @@
          ((m1 !u8-vec) (u8-vec-set-u32 mem 8 (fx+ els cnt)))
          ((m2 !u8-vec) (u8-vec-set-u32 m1 20 (fx- fsp 1)))
          ((m3 !u8-vec) (u8-vec-set-u32 m2 24 base)))
-    (emit-node m3 nid 5 els cnt)))
+    (emit-node m3 nid 1342177280 els cnt)))
 
 ;; Finalize a non-empty JsonArray at `]` (`pos`), writing the final item directly into `elems` and updating counters.
 (def- close-array ((mem !u8-vec) (pos i64) (fsp i64) (tsp i64)) -> !u8-vec
-  (let* ((b-tmp (u8-vec-u32-at mem 100))
-         (fo (fx+ (u8-vec-u32-at mem 96) (fxshl (fx- fsp 1) 4)))
+  (let* ((b-tmp (u8-vec-u32-at mem 96))
+         (fo (fx+ (u8-vec-u32-at mem 92) (fxshl (fx- fsp 1) 4)))
          (base (u8-vec-u32-at mem (fx+ fo 4)))
          (lnd (u8-vec-u32-at mem 28))
          (prev (fx- tsp base))
@@ -602,27 +483,28 @@
          (nid (u8-vec-u32-at mem 0)))
     (if (or (fx>= nid (u8-vec-u32-at mem 40)) (fx> (fx+ els cnt) (u8-vec-u32-at mem 48)))
       (mem-need-grow mem pos 2)
-      (let* ((edst (fx+ (u8-vec-u32-at mem 80) (fxshl els 2)))
-             ((m1 !u8-vec) (copy-arr-elems mem edst (fx+ b-tmp (fxshl base 3)) prev))
+      (let* ((edst (fx+ (u8-vec-u32-at mem 76) (fxshl els 2)))
+             (s0 (fx+ (fx+ b-tmp (fxshl base 3)) 4))
+             ((m1 !u8-vec) (copy-arr-elems mem edst s0 (fx+ s0 (fxshl prev 3))))
              ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ edst (fxshl prev 2)) lnd)))
         (finish-arr-node m2 nid els cnt base)))))
 
 ;; Write object metadata, node header, and popped frame/item counters after `finish-obj-kvs` (6-arg __pwf).
 (def- finish-obj-node ((mem !u8-vec) (nid i64) (oid i64) (kvs i64) (cnt i64) (base i64)) -> !u8-vec
   (let* ((fsp (u8-vec-u32-at mem 20))
-         (omo (fx+ (u8-vec-u32-at mem 88) (fxshl oid 3)))
-         ((m1 !u8-vec) (u8-vec-set-u32 mem omo kvs))
-         ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ omo 4) cnt))
+         (omo (fx+ (u8-vec-u32-at mem 84) (fxshl oid 3)))
+         ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ omo 4) cnt))
+         ((m2 !u8-vec) (u8-vec-set-u32 m1 omo kvs))
          ((m3 !u8-vec) (u8-vec-set-u32 m2 12 (fx+ oid 1)))
          ((m4 !u8-vec) (u8-vec-set-u32 m3 16 (fx+ kvs cnt)))
          ((m5 !u8-vec) (u8-vec-set-u32 m4 20 (fx- fsp 1)))
          ((m6 !u8-vec) (u8-vec-set-u32 m5 24 base)))
-    (emit-node m6 nid 6 oid cnt)))
+    (emit-node m6 nid 1610612736 oid cnt)))
 
 ;; Finalize a non-empty JsonObject at `}` (`pos`), building its 32-slot HashIndexTable and emitting the node.
 (def- close-object ((mem !u8-vec) (pos i64) (fsp i64) (tsp i64)) -> !u8-vec
-  (let* ((b-tmp (u8-vec-u32-at mem 100))
-         (fo (fx+ (u8-vec-u32-at mem 96) (fxshl (fx- fsp 1) 4)))
+  (let* ((b-tmp (u8-vec-u32-at mem 96))
+         (fo (fx+ (u8-vec-u32-at mem 92) (fxshl (fx- fsp 1) 4)))
          (base (u8-vec-u32-at mem (fx+ fo 4)))
          (ksid (u8-vec-u32-at mem (fx+ fo 8)))
          (lnd (u8-vec-u32-at mem 28))
@@ -635,11 +517,11 @@
             (fx> (fx+ kvs cnt) (u8-vec-u32-at mem 52)))
       (mem-need-grow mem pos 2)
       (let* ((to (fx+ b-tmp (fxshl tsp 3)))
-             ((m1 !u8-vec) (u8-vec-set-u32 mem to ksid))
-             ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ to 4) lnd))
-             (kdst (fx+ (u8-vec-u32-at m2 84) (fxshl kvs 3)))
+             ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ to 4) lnd))
+             ((m2 !u8-vec) (u8-vec-set-u32 m1 to ksid))
+             (kdst (fx+ (u8-vec-u32-at m2 80) (fxshl kvs 3)))
              (ksrc (fx+ b-tmp (fxshl base 3)))
-             (hbase (fx+ (u8-vec-u32-at m2 92) (fxshl oid 5)))
+             (hbase (fx+ (u8-vec-u32-at m2 88) (fxshl oid 5)))
              ((m3 !u8-vec) (finish-obj-kvs m2 kdst ksrc hbase 0 cnt)))
         (finish-obj-node m3 nid oid kvs cnt base)))))
 
@@ -647,24 +529,24 @@
 (def- emit-empty-arr ((mem !u8-vec) (nid i64) (fsp i64)) -> !u8-vec
   (let* ((els (u8-vec-u32-at mem 8))
          ((m1 !u8-vec) (u8-vec-set-u32 mem 20 (fx- fsp 1))))
-    (emit-node m1 nid 5 els 0)))
+    (emit-node m1 nid 1342177280 els 0)))
 
 ;; Emit an empty JsonObject node at `(nid, oid)` and pop the top container frame.
 (def- emit-empty-obj ((mem !u8-vec) (nid i64) (oid i64) (fsp i64)) -> !u8-vec
   (let* ((kvs (u8-vec-u32-at mem 16))
-         (omo (fx+ (u8-vec-u32-at mem 88) (fxshl oid 3)))
+         (omo (fx+ (u8-vec-u32-at mem 84) (fxshl oid 3)))
          ((m1 !u8-vec) (u8-vec-set-u32 mem omo kvs))
          ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ omo 4) 0))
          ((m3 !u8-vec) (u8-vec-set-u32 m2 12 (fx+ oid 1)))
          ((m4 !u8-vec) (u8-vec-set-u32 m3 20 (fx- fsp 1))))
-    (emit-node m4 nid 6 oid 0)))
+    (emit-node m4 nid 1610612736 oid 0)))
 
 ;; Handle empty array `]` (ST_VAL) or empty object `}` (ST_OBJ_KEY) in a cold helper to keep `parse-fast` lean.
 (def- close-empty-container ((mem !u8-vec) (pos i64) (st i64)) -> !u8-vec
   (let ((fsp (u8-vec-u32-at mem 20)))
     (if (fx<= fsp 0)
       (mem-set-err mem (if (fx= st 0) 2 3) pos)
-      (let* ((fo (fx+ (u8-vec-u32-at mem 96) (fxshl (fx- fsp 1) 4)))
+      (let* ((fo (fx+ (u8-vec-u32-at mem 92) (fxshl (fx- fsp 1) 4)))
              (kind (u8-vec-u32-at mem fo))
              (base (u8-vec-u32-at mem (fx+ fo 4))))
         (if (and (fx= (u8-vec-u32-at mem 24) base)
@@ -680,9 +562,9 @@
                   (emit-empty-obj mem nid oid fsp)))))
           (mem-set-err mem (if (fx= st 0) 2 3) pos))))))
 
-;; Emit a scalar literal node (`tg`: 0=NULL, 1=TRUE, 2=FALSE) at `nid` and store `np` in `mem[112]`.
-(def- emit-lit-node ((mem !u8-vec) (nid i64) (tg i64) (np i64)) -> !u8-vec
-  (emit-node (u8-vec-set-u32 mem 112 np) nid tg 0 0))
+;; Emit a scalar literal node (`tg-hi`: 0=NULL, 268435456=TRUE, 536870912=FALSE) at `nid` and store `np` in `mem[112]`.
+(def- emit-lit-node ((mem !u8-vec) (nid i64) (tg-hi i64) (np i64)) -> !u8-vec
+  (emit-node (u8-vec-set-u32 mem 112 np) nid tg-hi 0 0))
 
 ;; Handle JSON literal `null`/`true`/`false` at `pos` inside ST_VAL (`mem[112]` receives next pos) via 32-bit word compares.
 (def- parse-lit-val ((s str) (n i64) (pos i64) (ch i64) (mem !u8-vec)) -> !u8-vec
@@ -692,10 +574,10 @@
       ((and (fx= ch 110) (fx<= (fx+ pos 4) n) (fx= (bytes-u32-at s pos) 1819047278))
        (emit-lit-node mem nid 0 (fx+ pos 4)))
       ((and (fx= ch 116) (fx<= (fx+ pos 4) n) (fx= (bytes-u32-at s pos) 1702195828))
-       (emit-lit-node mem nid 1 (fx+ pos 4)))
+       (emit-lit-node mem nid 268435456 (fx+ pos 4)))
       ((and (fx= ch 102) (fx<= (fx+ pos 5) n)
             (fx= (bytes-u32-at s pos) 1936482662) (fx= (byte s (fx+ pos 4)) 101))
-       (emit-lit-node mem nid 2 (fx+ pos 5)))
+       (emit-lit-node mem nid 536870912 (fx+ pos 5)))
       (t (mem-set-err mem (cond ((fx= ch 116) 12) ((fx= ch 102) 13) (t 14)) pos)))))
 
 ;; Handle unexpected control byte (`<= 32` non-whitespace) after `skip-ws` made zero progress.
@@ -707,72 +589,53 @@
      (let ((fsp (u8-vec-u32-at mem 20)))
        (cond
          ((fx= fsp 0) (mem-set-err mem 7 pos))
-         ((fx= (u8-vec-u32-at mem (fx+ (u8-vec-u32-at mem 96) (fxshl (fx- fsp 1) 4))) 1)
+         ((fx= (u8-vec-u32-at mem (fx+ (u8-vec-u32-at mem 92) (fxshl (fx- fsp 1) 4))) 1)
           (mem-set-err mem 5 pos))
          (t (mem-set-err mem 6 pos)))))))
 
-;; Record materialized string span `[dst0..dst1)` and emit STRING node `nid` in one 5-arg __pwf helper.
-(def- finish-str-val ((mem !u8-vec) (nid i64) (sid i64) (dst0 i64) (dst1 i64)) -> !u8-vec
-  (let* ((b-sbuf (u8-vec-u32-at mem 104))
-         (so (fx+ (u8-vec-u32-at mem 76) (fxshl sid 3)))
-         (no (fx+ (u8-vec-u32-at mem 72) (fxshl nid 3)))
-         ((m1 !u8-vec) (u8-vec-set-u32 mem so (fx- dst0 b-sbuf)))
-         ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ so 4) (fx- dst1 dst0)))
-         ((m3 !u8-vec) (u8-vec-set-u32 m2 4 (fx+ sid 1)))
-         ((m4 !u8-vec) (u8-vec-set-u32 m3 108 dst1))
-         ((m5 !u8-vec) (u8-vec-set m4 (fx+ 128 nid) 4))
-         ((m6 !u8-vec) (u8-vec-set-u32 m5 no sid))
-         ((m7 !u8-vec) (u8-vec-set-u32 m6 (fx+ no 4) 0))
-         ((m8 !u8-vec) (u8-vec-set-u32 m7 0 (fx+ nid 1))))
-    (u8-vec-set-u32 m8 28 nid)))
+;; Record materialized object-key string span `[dst0..dst1)` at `sid` in `smeta`, advancing `n-st` and `sbuf-pos`.
+(def- parse-colon-slow ((s str) (n i64) (np i64) (mem !u8-vec)) -> !u8-vec
+  (let* (((m4 !u8-vec) (skip-ws s n np mem))
+         (p1 (u8-vec-u32-at m4 112)))
+    (cond
+      ((fx>= p1 n) (mem-set-err m4 1 p1))
+      ((fx= (byte s p1) 58) (u8-vec-set-u32 m4 112 (fx+ p1 1)))
+      (t (mem-set-err m4 4 p1)))))
 
-;; Record materialized string span `[dst0..dst1)` at `sid` in `smeta`, advancing `n-st` and `sbuf-pos`.
-(def- emit-str-meta ((mem !u8-vec) (sid i64) (dst0 i64) (dst1 i64)) -> !u8-vec
-  (let* ((b-sbuf (u8-vec-u32-at mem 104))
-         (so (fx+ (u8-vec-u32-at mem 76) (fxshl sid 3)))
-         ((m1 !u8-vec) (u8-vec-set-u32 mem so (fx- dst0 b-sbuf)))
-         ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ so 4) (fx- dst1 dst0)))
-         ((m3 !u8-vec) (u8-vec-set-u32 m2 4 (fx+ sid 1))))
-    (u8-vec-set-u32 m3 108 dst1)))
-
-;; Parse a JSON object key string at `pos` (`st == 1`), record `ksid` into the top frame, and consume `:`.
+;; Parse a JSON object key string at `pos` (`st == 1`), record `smeta` + `ksid` inline, and consume `:`.
 (def- parse-obj-key ((s str) (n i64) (pos i64) (mem !u8-vec)) -> !u8-vec
-  (let* ((dst0 (u8-vec-u32-at mem 108))
+  (let* ((dst0 (u8-vec-u32-at mem 104))
          (sid (u8-vec-u32-at mem 4)))
     (if (fx>= sid (u8-vec-u32-at mem 44))
       (mem-need-grow mem pos 1)
-      (let (((m1 !u8-vec) (scan-copy-str s n (fx+ pos 1) mem dst0)))
-        (if (not (fx= (u8-vec-u32-at m1 120) 0))
+      (let* (((m1 !u8-vec) (scan-copy-str s n (fx+ pos 1) mem dst0))
+             (np (u8-vec-u32-at m1 112)))
+        (if (fx= np 0)
           m1
-          (let* ((np (u8-vec-u32-at m1 112))
-                 (dst1 (u8-vec-u32-at m1 116))
-                 (fsp (u8-vec-u32-at m1 20))
-                 (fo (fx+ (u8-vec-u32-at m1 96) (fxshl (fx- fsp 1) 4)))
-                 ((m2 !u8-vec) (emit-str-meta m1 sid dst0 dst1))
-                 ((m3 !u8-vec) (u8-vec-set-u32 m2 (fx+ fo 8) sid)))
+          (let* ((dst1 (u8-vec-u32-at m1 116))
+                 (b-sbuf (u8-vec-u32-at m1 100))
+                 (so (fx+ (u8-vec-u32-at m1 72) (fxshl sid 3)))
+                 (fo (fx+ (u8-vec-u32-at m1 92) (fxshl (fx- (u8-vec-u32-at m1 20) 1) 4)))
+                 ((m2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 m1 (fx+ so 4) (fx- dst1 dst0)) so (fx- dst0 b-sbuf)))
+                 ((m3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 m2 4 (fx+ sid 1)) 104 dst1) (fx+ fo 8) sid)))
             (if (and (fx< np n) (fx= (byte s np) 58))
               (u8-vec-set-u32 m3 112 (fx+ np 1))
-              (let* (((m4 !u8-vec) (skip-ws s n np m3))
-                     (p1 (u8-vec-u32-at m4 112)))
-                (cond
-                  ((fx>= p1 n) (mem-set-err m4 1 p1))
-                  ((fx= (byte s p1) 58) (u8-vec-set-u32 m4 112 (fx+ p1 1)))
-                  (t (mem-set-err m4 4 p1)))))))))))
+              (parse-colon-slow s n np m3))))))))
 
-;; Push a new container frame (`kind`: 1=array, 2=object) onto `mem`'s frame stack.
+;; Push a new container frame (`kind`: 1=array, 2=object) onto `mem`'s frame stack (high offset first for single BCE).
 (def- push-container ((mem !u8-vec) (pos i64) (kind i64)) -> !u8-vec
-  (let* ((b-frm (u8-vec-u32-at mem 96))
+  (let* ((b-frm (u8-vec-u32-at mem 92))
          (fsp (u8-vec-u32-at mem 20)))
     (if (fx>= fsp (u8-vec-u32-at mem 60))
       (mem-need-grow mem pos 0)
       (let* ((fo (fx+ b-frm (fxshl fsp 4)))
-             ((m1 !u8-vec) (u8-vec-set-u32 mem fo kind))
-             (tsp (u8-vec-u32-at m1 24))
+             (tsp (u8-vec-u32-at mem 24))
+             ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ fo 8) 0))
              ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ fo 4) tsp))
-             ((m3 !u8-vec) (u8-vec-set-u32 m2 (fx+ fo 8) 0)))
+             ((m3 !u8-vec) (u8-vec-set-u32 m2 fo kind)))
         (u8-vec-set-u32 m3 20 (fx+ fsp 1))))))
 
-;; 5-arg zero-alloc __pwf self-tail-recursive JSON parser loop with hot `,`, `{`, `[`, `"`, `null`, and number paths inline.
+;; 5-arg zero-alloc __pwf self-tail-recursive JSON parser loop with hot `,`, `{`, `[`, `"`, `null`, and 1..3-digit number paths inline.
 (def- parse-fast ((s str) (n i64) (pos i64) (st i64) (mem !u8-vec)) -> !u8-vec
   (if (fx>= pos n)
     (if (and (fx= st 2) (fx= (u8-vec-u32-at mem 20) 0))
@@ -783,24 +646,24 @@
         ((fx= st 2)
          (cond
            ((fx= ch 44)
-            (let* ((b-tmp (u8-vec-u32-at mem 100))
+            (let* ((b-tmp (u8-vec-u32-at mem 96))
                    (fsp (u8-vec-u32-at mem 20))
                    (tsp (u8-vec-u32-at mem 24)))
               (cond
                 ((fx= fsp 0) (mem-set-err mem 7 pos))
                 ((fx>= tsp (u8-vec-u32-at mem 64)) (mem-need-grow mem pos 2))
                 (t
-                 (let* ((fo (fx+ (u8-vec-u32-at mem 96) (fxshl (fx- fsp 1) 4)))
-                        (kind (u8-vec-u32-at mem fo))
+                 (let* ((fo (fx+ (u8-vec-u32-at mem 92) (fxshl (fx- fsp 1) 4)))
                         (ksid (u8-vec-u32-at mem (fx+ fo 8)))
+                        (kind (u8-vec-u32-at mem fo))
                         (lnd (u8-vec-u32-at mem 28))
                         (to (fx+ b-tmp (fxshl tsp 3)))
-                        ((m1 !u8-vec) (u8-vec-set-u32 mem to ksid))
-                        ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ to 4) lnd))
+                        ((m1 !u8-vec) (u8-vec-set-u32 mem (fx+ to 4) lnd))
+                        ((m2 !u8-vec) (u8-vec-set-u32 m1 to ksid))
                         ((m3 !u8-vec) (u8-vec-set-u32 m2 24 (fx+ tsp 1))))
                    (parse-fast s n (fx+ pos 1) (if (fx= kind 1) 0 1) m3))))))
            ((fx= ch 93)
-            (let* ((b-frm (u8-vec-u32-at mem 96))
+            (let* ((b-frm (u8-vec-u32-at mem 92))
                    (fsp (u8-vec-u32-at mem 20))
                    (tsp (u8-vec-u32-at mem 24)))
               (cond
@@ -812,7 +675,7 @@
                  (let (((m1 !u8-vec) (close-array mem pos fsp tsp)))
                    (if (fx= (u8-vec-u32-at m1 120) 0) (parse-fast s n (fx+ pos 1) 2 m1) m1))))))
            ((fx= ch 125)
-            (let* ((b-frm (u8-vec-u32-at mem 96))
+            (let* ((b-frm (u8-vec-u32-at mem 92))
                    (fsp (u8-vec-u32-at mem 20))
                    (tsp (u8-vec-u32-at mem 24)))
               (cond
@@ -831,23 +694,84 @@
         ((fx= st 0)
          (cond
            ((fx= ch 34)
-            (let* ((dst0 (u8-vec-u32-at mem 108))
-                   (nid (u8-vec-u32-at mem 0))
-                   (sid (u8-vec-u32-at mem 4)))
-              (if (or (fx>= nid (u8-vec-u32-at mem 40)) (fx>= sid (u8-vec-u32-at mem 44)))
+            (let* ((dst0 (u8-vec-u32-at mem 104))
+                   (nid (u8-vec-u32-at mem 0)))
+              (if (fx>= nid (u8-vec-u32-at mem 40))
                 (mem-need-grow mem pos 0)
-                (let (((m1 !u8-vec) (scan-copy-str s n (fx+ pos 1) mem dst0)))
-                  (if (not (fx= (u8-vec-u32-at m1 120) 0))
+                (let* (((m1 !u8-vec) (scan-copy-str s n (fx+ pos 1) mem dst0))
+                       (np (u8-vec-u32-at m1 112)))
+                  (if (fx= np 0)
                     m1
-                    (let* ((np (u8-vec-u32-at m1 112))
-                           (dst1 (u8-vec-u32-at m1 116))
-                           ((m2 !u8-vec) (finish-str-val m1 nid sid dst0 dst1)))
-                      (parse-fast s n np 2 m2)))))))
-           ((or (fx= ch 45) (and (fx>= ch 48) (fx<= ch 57)))
-            (let (((m1 !u8-vec) (parse-num-val s n pos ch mem)))
-              (if (fx= (u8-vec-u32-at m1 120) 0)
-                (parse-fast s n (u8-vec-u32-at m1 112) 2 m1)
-                m1)))
+                    (let* ((dst1 (u8-vec-u32-at m1 116))
+                           ((m2 !u8-vec) (emit-span-node m1 nid 1073741824 dst0 dst1)))
+                      (if (and (fx< np n) (fx= (byte s np) 44))
+                        (let* ((fsp (u8-vec-u32-at m2 20))
+                               (tsp (u8-vec-u32-at m2 24)))
+                          (if (and (fx> fsp 0) (fx< tsp (u8-vec-u32-at m2 64)))
+                            (let* ((fo (fx+ (u8-vec-u32-at m2 92) (fxshl (fx- fsp 1) 4)))
+                                   (ksid (u8-vec-u32-at m2 (fx+ fo 8)))
+                                   (kind (u8-vec-u32-at m2 fo))
+                                   (to (fx+ (u8-vec-u32-at m2 96) (fxshl tsp 3)))
+                                   ((m3 !u8-vec) (u8-vec-set-u32 m2 (fx+ to 4) nid))
+                                   ((m4 !u8-vec) (u8-vec-set-u32 m3 to ksid))
+                                   ((m5 !u8-vec) (u8-vec-set-u32 m4 24 (fx+ tsp 1))))
+                              (parse-fast s n (fx+ np 1) (if (fx= kind 1) 0 1) m5))
+                            (parse-fast s n np 2 m2)))
+                        (parse-fast s n np 2 m2))))))))
+           ((and (fx>= ch 49) (fx<= ch 57))
+            (let* ((dst0 (u8-vec-u32-at mem 104))
+                   (nid (u8-vec-u32-at mem 0)))
+              (cond
+                ((fx>= nid (u8-vec-u32-at mem 40)) (mem-need-grow mem pos 0))
+                ((fx<= (fx+ pos 4) n)
+                 (let* ((w (bytes-u32-at s pos))
+                        ((m1 !u8-vec) (u8-vec-set-u32 mem dst0 w))
+                        (b1 (fxand (fxshr w 8) 255)))
+                   (cond
+                     ((and (fx>= b1 48) (fx<= b1 57))
+                      (let ((b2 (fxand (fxshr w 16) 255)))
+                        (cond
+                          ((and (fx>= b2 48) (fx<= b2 57))
+                           (let ((b3 (fxshr w 24)))
+                             (if (or (and (fx>= b3 48) (fx<= b3 57)) (fx= b3 46) (fx= b3 101) (fx= b3 69))
+                               (let* (((ms !u8-vec) (parse-num-slow s n pos dst0 m1))
+                                      (np (u8-vec-u32-at ms 112)))
+                                 (if (fx= np 0) ms (parse-fast s n np 2 ms)))
+                               (parse-fast s n (fx+ pos 3) 2 (emit-span-node-k m1 nid 805306371 dst0 (fx+ dst0 3))))))
+                          ((or (fx= b2 46) (fx= b2 101) (fx= b2 69))
+                           (let* (((ms !u8-vec) (parse-num-slow s n pos dst0 m1))
+                                  (np (u8-vec-u32-at ms 112)))
+                             (if (fx= np 0) ms (parse-fast s n np 2 ms))))
+                          (t (parse-fast s n (fx+ pos 2) 2 (emit-span-node-k m1 nid 805306370 dst0 (fx+ dst0 2)))))))
+                     ((or (fx= b1 46) (fx= b1 101) (fx= b1 69))
+                      (let* (((ms !u8-vec) (parse-num-slow s n pos dst0 m1))
+                             (np (u8-vec-u32-at ms 112)))
+                        (if (fx= np 0) ms (parse-fast s n np 2 ms))))
+                     (t (parse-fast s n (fx+ pos 1) 2 (emit-span-node-k m1 nid 805306369 dst0 (fx+ dst0 1)))))))
+                (t
+                 (let* (((ms !u8-vec) (parse-num-slow s n pos dst0 mem))
+                        (np (u8-vec-u32-at ms 112)))
+                   (if (fx= np 0) ms (parse-fast s n np 2 ms)))))))
+           ((fx= ch 48)
+            (let* ((dst0 (u8-vec-u32-at mem 104))
+                   (nid (u8-vec-u32-at mem 0)))
+              (if (fx>= nid (u8-vec-u32-at mem 40))
+                (mem-need-grow mem pos 0)
+                (let* ((p1 (fx+ pos 1))
+                       (b1 (if (fx< p1 n) (byte s p1) 0)))
+                  (if (or (fx= b1 46) (fx= b1 101) (fx= b1 69))
+                    (let* (((ms !u8-vec) (parse-num-slow s n pos dst0 mem))
+                           (np (u8-vec-u32-at ms 112)))
+                      (if (fx= np 0) ms (parse-fast s n np 2 ms)))
+                    (parse-fast s n p1 2 (emit-span-node-k (u8-vec-set mem dst0 48) nid 805306369 dst0 (fx+ dst0 1))))))))
+           ((fx= ch 45)
+            (let* ((dst0 (u8-vec-u32-at mem 104))
+                   (nid (u8-vec-u32-at mem 0)))
+              (if (fx>= nid (u8-vec-u32-at mem 40))
+                (mem-need-grow mem pos 0)
+                (let* (((ms !u8-vec) (parse-num-slow s n pos dst0 mem))
+                       (np (u8-vec-u32-at ms 112)))
+                  (if (fx= np 0) ms (parse-fast s n np 2 ms))))))
            ((or (fx= ch 91) (fx= ch 123))
             (let (((m1 !u8-vec) (push-container mem pos (if (fx= ch 91) 1 2))))
               (if (fx= (u8-vec-u32-at m1 120) 0)
@@ -876,8 +800,9 @@
         (t
          (cond
            ((fx= ch 34)
-            (let (((m1 !u8-vec) (parse-obj-key s n pos mem)))
-              (if (fx= (u8-vec-u32-at m1 120) 0)
+            (let* (((m1 !u8-vec) (parse-obj-key s n pos mem))
+                   (ec (u8-vec-u32-at m1 120)))
+              (if (fx= ec 0)
                 (parse-fast s n (u8-vec-u32-at m1 112) 0 m1)
                 m1)))
            ((fx= ch 125)
@@ -946,34 +871,35 @@
 ;; Parse JSON text `s` into a complete `JsonDom` with proportional initial arena sizing.
 (def- parse-json ((s str)) -> JsonDom
   (let* ((n (len s))
-         (ncap (let ((c (fxshr (fx* n 5) 5))) (if (fx> c 64) c 64)))
-         (scap (let ((c (fxshr n 3))) (if (fx> c 64) c 64)))
-         (ecap (let ((c (fxshr n 3))) (if (fx> c 64) c 64)))
-         (kcap (let ((c (fxshr n 5))) (if (fx> c 64) c 64)))
-         (ocap (let ((c (fxshr n 7))) (if (fx> c 32) c 32)))
-         ((m0 !u8-vec) (mem-make ncap scap ecap kcap ocap 32 256 (fx+ n 16))))
+         (ncap (let ((c (fxshr (fx* n 17) 7))) (if (fx> c 64) c 64)))
+         (scap (let ((c (fxshr (fx* n 3) 7))) (if (fx> c 64) c 64)))
+         (ecap (let ((c (fxshr (fx* n 7) 6))) (if (fx> c 64) c 64)))
+         (kcap (let ((c (fxshr (fx* n 3) 7))) (if (fx> c 64) c 64)))
+         (ocap (let ((c (fxshr (fx* n 13) 11))) (if (fx> c 32) c 32)))
+         (sbcap (let ((c (fx+ n 16))) (if (fx> c 128) c 128)))
+         ((m0 !u8-vec) (mem-make ncap scap ecap kcap ocap 16 192 sbcap)))
     (parse-drive s n 0 0 m0)))
 
 ;; ---------------------------------------------------------------------------
 ;; JsonDom query API and exact Stefan Marr AWFY verifyResult
 ;; ---------------------------------------------------------------------------
 
-;; True iff node `id` is a JsonObject.
+;; True iff node `id` is a JsonObject (tag == 6 in bits 28..31 of `nd[id*8 + 4]`).
 (def- jdom-is-object? ((dom JsonDom) (id i64)) -> bool
   (and (fx>= id 0)
        (let ((m (jsondom-mem dom)))
-         (fx= (u8-vec-ref m (fx+ (u8-vec-u32-at m 68) id)) 6))))
+         (fx= (fxshr (u8-vec-u32-at m (fx+ 132 (fxshl id 3))) 28) 6))))
 
-;; True iff node `id` is a JsonArray.
+;; True iff node `id` is a JsonArray (tag == 5 in bits 28..31 of `nd[id*8 + 4]`).
 (def- jdom-is-array? ((dom JsonDom) (id i64)) -> bool
   (and (fx>= id 0)
        (let ((m (jsondom-mem dom)))
-         (fx= (u8-vec-ref m (fx+ (u8-vec-u32-at m 68) id)) 5))))
+         (fx= (fxshr (u8-vec-u32-at m (fx+ 132 (fxshl id 3))) 28) 5))))
 
 ;; Return number of elements in JsonArray node `id`.
 (def- jdom-arr-size ((dom JsonDom) (id i64)) -> i64
   (let ((m (jsondom-mem dom)))
-    (u8-vec-u32-at m (fx+ (u8-vec-u32-at m 72) (fx+ (fxshl id 3) 4)))))
+    (fxand (u8-vec-u32-at m (fx+ 132 (fxshl id 3))) 268435455)))
 
 ;; Compare materialized string bytes at `mem[off..off+n)` against `name[0..n)`.
 (def- mem-str-eq? ((m &u8-vec) (off i64) (name str) (i i64) (n i64)) -> bool
@@ -983,12 +909,12 @@
      (mem-str-eq? m off name (fx+ i 1) n))
     (t nil)))
 
-;; True iff materialized string id `ksid` inside `m` equals `name` of length `nlen`.
+;; True iff materialized key string id `ksid` inside `m` equals `name` of length `nlen`.
 (def- mem-ksid-eq? ((m &u8-vec) (ksid i64) (name str) (nlen i64)) -> bool
-  (let* ((so (fx+ (u8-vec-u32-at m 76) (fxshl ksid 3)))
+  (let* ((so (fx+ (u8-vec-u32-at m 72) (fxshl ksid 3)))
          (klen (u8-vec-u32-at m (fx+ so 4))))
     (and (fx= klen nlen)
-         (mem-str-eq? m (fx+ (u8-vec-u32-at m 104) (u8-vec-u32-at m so)) name 0 nlen))))
+         (mem-str-eq? m (fx+ (u8-vec-u32-at m 100) (u8-vec-u32-at m so)) name 0 nlen))))
 
 ;; Fallback reverse linear scan over object entries when a 32-slot HashIndexTable slot collides.
 (def- jdom-obj-scan ((m &u8-vec) (kv-base i64) (i i64) (name str) (nlen i64)) -> i64
@@ -1003,14 +929,14 @@
 ;; Lookup member `name` in JsonObject node `id` via its 32-slot HashIndexTable (or -1 if absent).
 (def- jdom-obj-get ((dom JsonDom) (id i64) (name str)) -> i64
   (let* ((m (jsondom-mem dom))
-         (oid (u8-vec-u32-at m (fx+ (u8-vec-u32-at m 72) (fxshl id 3))))
-         (omo (fx+ (u8-vec-u32-at m 88) (fxshl oid 3)))
+         (oid (u8-vec-u32-at m (fx+ 128 (fxshl id 3))))
+         (omo (fx+ (u8-vec-u32-at m 84) (fxshl oid 3)))
          (kvs (u8-vec-u32-at m omo))
          (cnt (u8-vec-u32-at m (fx+ omo 4)))
          (nlen (len name))
          (slot (fxand (fx* nlen 1402589) 31))
-         (h (fx- (u8-vec-ref m (fx+ (u8-vec-u32-at m 92) (fx+ (fxshl oid 5) slot))) 1))
-         (kv-base (fx+ (u8-vec-u32-at m 84) (fxshl kvs 3))))
+         (h (fx- (u8-vec-ref m (fx+ (u8-vec-u32-at m 88) (fx+ (fxshl oid 5) slot))) 1))
+         (kv-base (fx+ (u8-vec-u32-at m 80) (fxshl kvs 3))))
     (if (and (fx>= h 0) (fx< h cnt)
              (mem-ksid-eq? m (u8-vec-u32-at m (fx+ kv-base (fxshl h 3))) name nlen))
       (u8-vec-u32-at m (fx+ kv-base (fx+ (fxshl h 3) 4)))
@@ -1063,7 +989,7 @@
 (def- run-inner ((data str) (i i64) (n i64) (ok bool)) -> bool
   (if (fx>= i n)
     ok
-    (run-inner data (fx+ i 1) n (and ok (verify-json (parse-json data))))))
+    (run-inner data (fx+ i 1) n (and ok (with-arena (verify-json (parse-json data)))))))
 
 ;; Insertion-sort inner shift for benchmark timing samples.
 (def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)

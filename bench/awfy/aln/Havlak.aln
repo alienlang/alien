@@ -686,8 +686,8 @@
 (def- repeat-find-loops ((cfg &i32-vec) (rem i64) (acc i64)) -> i64
   (if (fx<= rem 0)
     acc
-    (let (((tmp !i32-vec) (find-loops cfg (lsg-make 1608 6000))))
-      (repeat-find-loops cfg (fx- rem 1) (fx+ acc (i32-vec-ref tmp 0))))))
+    (let ((res (with-arena (i32-vec-ref (find-loops cfg (lsg-make 1608 6000)) 0))))
+      (repeat-find-loops cfg (fx- rem 1) (fx+ acc res)))))
 
 ;; Verify Havlak loop and CFG node counts against canonical Stefan Marr AWFY expectations.
 (def- verify-havlak ((num-loops i64) (num-nodes i64) (inner i64)) -> bool

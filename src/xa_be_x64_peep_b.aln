@@ -1,5 +1,42 @@
 ;;; src/xa_be_x64_peep_b.aln -- Contiguous companion shard split from src/xa_be_x64_peep.aln.
 
+;; True when `ins` mentions GPR `r` (extending `xa-be-x64-sp-mentions-reg-p` with SSE/SIMD/bt ops).
+(def- xa-be-x64-rosp-uses-p (ins (r i64))
+  (case (car ins) ((82 83 150 152 155 156 168 218) nil) ((71 79 81) (fx= (nth 2 ins) r)) ((84 151) (fx= (nth 1 ins) r))
+    ((210 263) (or (fx= (nth 2 ins) r) (fx= (nth (if (fx= (car ins) 263) 1 3) ins) r))) (else (xa-be-x64-sp-mentions-reg-p ins r))))
+;; Scan `ir` for a read-only regular spill `[rbp+off]` (`off <= -56`, single unconditional entry-block store before any
+;; branch/call/local-label, zero later stores, `>= 2` in-loop loads, `<= 4` calls) when `%r10` is unused.
+(def xa-be-x64-rosp-scan (xs bk-m in-entry in-lp (nc i64) st-m ld-m bad-m)
+  (if (null xs) (xa-be-x64-rosp-pick (map-keys ld-m) st-m ld-m bad-m 0 (if (fx> nc 1) nc 1))
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 60) (fx= op 59) (xa-be-x64-rosp-uses-p ins 10)) 0)
+        ((and (fx= op 9) (not (xa-be-x64-noreturn-rt-p (nth 1 ins))))
+         (if (fx>= nc 4) 0 (xa-be-x64-rosp-scan (cdr xs) bk-m nil in-lp (fx+ nc 1) st-m ld-m bad-m)))
+        ((and (fx= op 2) (fx= (nth 2 ins) 5))
+         (let ((off (nth 3 ins))) (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc st-m (if in-lp (put ld-m off (fx+ (if (has ld-m off) (get ld-m off) 0) 1)) ld-m) (if (or (fx> off -56) (not (fx= (fxand off 7) 0))) (put bad-m off t) bad-m))))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5))
+         (let ((off (nth 2 ins)))
+           (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc (if in-entry (put st-m off t) st-m) ld-m
+             (if (or (not in-entry) in-lp (has st-m off) (fx> off -56) (not (fx= (fxand off 7) 0))) (put bad-m off t) bad-m))))
+        ((and (fx= op 142) (fx= (nth 1 ins) 5)) (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc st-m ld-m (put bad-m (nth 2 ins) t)))
+        ((and (not (or (equal ins '(18 5)) (equal ins '(19 5)) (equal ins '(1 5 4)) (equal ins '(1 4 5)))) (xa-be-x64-rosp-uses-p ins 5)) 0)
+        ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21))
+         (let ((keep-e (and in-entry (or (fx= op 5) (fx= op 6)) (xa-be-x64-noreturn-rt-p (nth 2 ins)))))
+           (xa-be-x64-rosp-scan (cdr xs) bk-m keep-e in-lp nc st-m ld-m bad-m)))
+        ((fx= op 0) (xa-be-x64-rosp-scan (cdr xs) bk-m nil (or in-lp (has bk-m (nth 1 ins))) nc st-m ld-m bad-m))
+        (t (xa-be-x64-rosp-scan (cdr xs) bk-m in-entry in-lp nc st-m ld-m bad-m))))))
+
+;; Pick hottest eligible read-only spill offset (`count > min-c`) from `ks`, or `0`.
+(def- xa-be-x64-rosp-pick (ks st-m ld-m bad-m (bo i64) (bc i64))
+  (if (null ks) bo (let* ((o (car ks)) (c (get ld-m o)) (ok (and (has st-m o) (not (has bad-m o)) (fx> c bc)))) (xa-be-x64-rosp-pick (cdr ks) st-m ld-m bad-m (if ok o bo) (if ok c bc)))))
+;; Cache one read-only entry-block spill (`off <= -56`, `>= 2` in-loop loads, `<= 4` calls) in unused `%r10` across loops.
+(def xa-be-x64-pp-ro-spill-r10 (ir no-mv-ret-p)
+  (if (or (null ir) (not (fx= (car (car ir)) 0))) ir
+    (let* ((sc (xa-be-x64-pp-r2-scan ir 0 nil nil (map) (map) (map) (map) nil 0)) (pm (nth 3 sc))
+           (bk (if (fx= (map-len pm) 0) (map) (xa-be-x64-pp-bk-hdrs ir 0 pm (map)))) (off (if (fx= (map-len bk) 0) 0 (xa-be-x64-rosp-scan (cdr ir) bk t nil 0 (map) (map) (map)))))
+      (if (fx= off 0) ir (xa-be-x64-rosp-rw ir off (nth 0 sc) no-mv-ret-p nil)))))
+
 ;; `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 (def xa-be-x64-peep-arm-11-12 (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((d (cadr ins))
