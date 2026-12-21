@@ -944,7 +944,7 @@
                          (let* ((t-nm (str (xa-air-v-op-arg1 (nth 1 (xa-air-term-args ptm)))))
                                 (f-nm (str (xa-air-v-op-arg1 (nth 2 (xa-air-term-args ptm)))))
                                 (is-t (and (equal t-nm bnm) (not (equal f-nm bnm))))
-                                (is-f (and (equal f-nm bnm) (not (equal t-nm bnm))))
+                                (is-f (and (equal f-nm bnm) (not (equal t-nm bnm)) (let ((ba (vec-ref pblk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))))
                                 (eqi (get eq-m (xa-air-v-op-arg1 (nth 0 (xa-air-term-args ptm))))))
                            (and (not (null eqi)) (equal (nth 1 eqi) s) (equal (nth 2 eqi) kval)
                                 (or (and (nth 0 eqi) is-f) (and (not (nth 0 eqi)) is-t)))))))

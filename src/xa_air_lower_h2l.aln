@@ -2456,7 +2456,8 @@
           st
           (let ((tnm (str (xa-air-v-op-arg1 (nth 1 tas)))) (fnm (str (xa-air-v-op-arg1 (nth 2 tas)))))
             (if (equal tnm fnm) st
-              (let* ((is-t (equal tnm bname)) (is-f (equal fnm bname))
+              (let* ((is-t (equal tnm bname))
+                     (is-f (and (equal fnm bname) (let ((ba (vec-ref pblk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))))
                      (cins (if (or is-t is-f) (get def-m (xa-air-v-op-arg1 (nth 0 tas))) nil))
                      (cop (if (null cins) "" (str (xa-air-inst-op cins))))
                      (cas (if (null cins) nil (xa-air-inst-args cins))))

@@ -76,7 +76,7 @@
              (tas (if (null tm) nil (xa-air-term-args tm)))) (if (not (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len tas) 3)
                       (eq (xa-air-v-op-tag (nth 0 tas)) 'var) (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)))
           (list eq0 ne0 nn0 ld0 st0) (let* ((tb (get bi (str (xa-air-v-op-arg1 (nth 1 tas)))))
-                 (fb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))) (if (or (null tb) (null fb) (fx= tb fb) (and (not (fx= b tb)) (not (fx= b fb))))
+                 (fb (get bi (str (xa-air-v-op-arg1 (nth 2 tas)))))) (if (or (null tb) (null fb) (fx= tb fb) (and (not (fx= b tb)) (not (fx= b fb))) (and (fx= b fb) (let ((ba (vec-ref pblk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))))
               (list eq0 ne0 nn0 ld0 st0) (let* ((is-t (fx= b tb)) (ci (get def-m (xa-air-v-op-arg1 (nth 0 tas)))) (cop (if (null ci) "" (str (xa-air-inst-op ci))))
                      (cas (if (null ci) nil (xa-air-inst-args ci)))) (if (not (and (fx= (xa-list-len cas) 2)
                               (eq (xa-air-v-op-tag (nth 0 cas)) 'var) (equal (str (xa-air-v-op-type (nth 0 cas) vt)) "i64")
@@ -258,7 +258,7 @@
                (i-or (xa-air-mk-inst (list (list ornm "i64")) "l.or" (list (xa-air-vop v1nm) (xa-air-vop v2nm)) nil src2 nil))
                (i-eq (xa-air-mk-inst (list (list c2nm "b1")) "l.eq" (list (xa-air-vop ornm) '(imm-i 0)) nil src2 nil))
                (niv1 (xa-air-list-to-vec (reverse (cons i-eq (cons i-or p2)))))
-               (nb1 (xa-air-mk-blk b1 (xa-air-blk-name blk1) (xa-air-blk-params blk1) niv1 tm2 (xa-air-blk-attrs blk1))))
+               (nb1 (xa-air-mk-blk b1 (xa-air-blk-name blk1) (xa-air-blk-params blk1) niv1 tm2 (let ((ba (xa-air-blk-attrs blk1))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
           (xa-air-r22-za-rpo (cdr rpo) fn blks bi preds-m idom vt def-m uc-m iref-m eidx nb rm-entry
             (put out-rm-m b1 rm0) (put edits b1 nb1) (put (put merged b1 t) b2 t) fid1 t))))))
 ;; Fast precheck: true when at least two blocks contain candidate zero-alloc R22 targets.
@@ -349,7 +349,7 @@
                         (eq (xa-air-v-op-tag (nth 1 tas)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref)))
                (tid (if ok (get blkidx (xa-air-v-op-arg1 (nth 1 tas))) nil)) (fid (if ok (get blkidx (xa-air-v-op-arg1 (nth 2 tas))) nil))
                (diff (and (not (null tid)) (not (null fid)) (not (fx= tid fid)))) (t-ok (and diff (xa-air-r1-sole-entry-p b tid pred-cnt se-m)))
-               (f-ok (and diff (xa-air-r1-sole-entry-p b fid pred-cnt se-m)))) (if (and (not t-ok) (not f-ok))
+               (f-ok (and diff (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))) (xa-air-r1-sole-entry-p b fid pred-cnt se-m)))) (if (and (not t-ok) (not f-ok))
             (xa-air-r1-collect-lt-loop blocks (fx+ b 1) nb blkidx pred-cnt se-m def-m vt m8-m sw-m lt-m ovf-m) (let* ((cn (xa-air-v-op-arg1 (nth 0 tas)))
                    (ci (get def-m cn)) (ovf1 (if t-ok (xa-air-r1-ovf-walk (list (cons cn 10)) tid def-m vt ovf-m) ovf-m))
                    (cop (if (null ci) "" (str (xa-air-inst-op ci)))) (cas (if (null ci) nil (xa-air-inst-args ci)))
@@ -2528,7 +2528,7 @@
         (let* ((last (vec-ref iv (fx- n 1))) (ld (xa-air-inst-dsts last)) (la (xa-air-inst-args last)) (tas (xa-air-term-args tm))
                (fnm (if (and (equal (xa-r23-op last) "l.ult") (pairp ld) (null (cdr ld)) (xa-r23-2p la)
                              (fx= (xa-list-len tas) 3) (equal (xa-r23-v (car tas)) (xa-air-v-dst-name (car ld)))
-                             (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref) (null (xa-air-v-op-arg2 (nth 2 tas))))
+                             (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref) (null (xa-air-v-op-arg2 (nth 2 tas))) (let ((ba (vec-ref blk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba)))))
                       (str (xa-air-v-op-arg1 (nth 2 tas))) nil))
                (fid (if (null fnm) nil (get bi fnm)))
                (fb (if (and (numberp fid) (fx> fid 0) (not (fx= fid b)) (equal (xa-air-opt-dp-pc-at pc fid) 1) (not (has it fnm)) (not (has edits fid))) (vec-ref blks fid) nil))
@@ -2546,7 +2546,7 @@
                                 (xa-air-r8dr-pure-p fiv 0 (fx- fn 1)))))))
           (xa-air-r8dr-scan blks (fx+ b 1) nb bi pc it def-m
             (if hit (put edits fid (xa-air-mk-blk fid (xa-air-blk-name fb) nil fiv
-                                     (xa-air-mkt1 "jump" (nth 2 ftas) (xa-air-term-src ftm) nil) (xa-air-blk-attrs fb))) edits)))))))
+                                     (xa-air-mkt1 "jump" (nth 2 ftas) (xa-air-term-src ftm) nil) (let ((ba (xa-air-blk-attrs fb))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))) edits)))))))
 ;; Fast O(nb) zero-alloc pre-check: true iff any `br` ending in `l.ult (var, var)` has a 0-param false arm (`1..5` insts) ending in `l.ult (var, var)`.
 (def- xa-air-r8dr-has-p ((blks vec) (b i64) (nb i64) bi) -> bool
   (if (fx>= b nb) nil
@@ -2760,7 +2760,7 @@
                    (niv1 (xa-air-list-to-vec (reverse (cons (xa-air-mk-i2 cf "b1" "l.ult" (xa-air-iop k2) (cadr la1))
                            (xa-air-opt-gvn-prefix iv 0 (fx- n 1) nil)))))
                    (nb1 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) niv1
-                          (xa-air-mkt3 "br" (xa-air-vop cf) (xa-air-bref0 bf) (xa-air-bref0 bs) (xa-air-term-src tm) (xa-air-term-attrs tm)) (xa-air-blk-attrs blk)))
+                          (xa-air-mkt3 "br" (xa-air-vop cf) (xa-air-bref0 bf) (xa-air-bref0 bs) (xa-air-term-src tm) (xa-air-term-attrs tm)) (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))))
                    (jt (car (xa-air-opt-subst-ops (list (nth 1 tas2)) sr nil)))
                    (fblk (xa-air-mk-blk -1 bf nil (xa-air-r8cc-clone iv2 0 (fx- n2 1) dr sr nil) (xa-air-mkt1 "jump" jt (xa-air-term-src tm2) nil) nil))
                    (sblk (xa-air-mk-blk -1 bs nil (xa-air-list-to-vec (list (xa-air-mk-i2 cs "b1" "l.ult" (xa-air-iop k1) (cadr la1))))

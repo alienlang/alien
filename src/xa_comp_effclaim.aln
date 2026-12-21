@@ -2191,7 +2191,8 @@
       (xa-air-r23d-rpo (cdr rpo) blks bi preds-m idom vt def-m (nth 3 r) (put out-ulo b ulo) (nth 1 r)
         (if (or (nth 2 r) fold-br)
           (put edits b
-            (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) ntm (xa-air-blk-attrs blk)))
+            (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) ntm
+              (let ((ba (xa-air-blk-attrs blk))) (if (and fold-br (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))))
           edits)
         (or chg (nth 2 r) fold-br)))))
 ;; Public R23-B pass folding dominated unsigned lower-bound and saturating-length checks.
@@ -2579,7 +2580,8 @@
                (xa-air-mk-term (xa-air-term-op rtm) (car mo) (xa-air-term-src rtm) (xa-air-term-attrs rtm))))
            (nblk
              (xa-air-mk-blk -1 (get bren (str (xa-air-blk-name blk))) (xa-air-opt-bw-ren-defs ps0 vren nil)
-               (xa-air-opt-bw-ren-insts iv0 0 vren bren nil) ntm (xa-air-blk-attrs blk))))
+               (xa-air-opt-bw-ren-insts iv0 0 vren bren nil) ntm
+               (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
       (xa-air-r24-clone-blks (cdr bids) cx j k arm knm vren bren
         (if (null (cdr mo)) (cons nblk acc) (xa-append-fast (cdr mo) (cons nblk acc)))))))
 ;; Clone the FSM spine once per specialized constant state in `ks`.

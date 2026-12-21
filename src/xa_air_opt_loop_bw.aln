@@ -1010,10 +1010,10 @@
                   (xa-air-term-src tm) nil)
                 (xa-air-opt-bw-ren-term tm vren bren mname extra))))
     (xa-air-mk-blk -1 (get bren (xa-air-blk-name blk)) (xa-air-opt-bw-ren-defs (xa-air-blk-params blk) vren nil)
-      (xa-air-opt-bw-ren-insts (xa-air-blk-insts blk) 0 vren bren nil) ntm (xa-air-blk-attrs blk))))
+      (xa-air-opt-bw-ren-insts (xa-air-blk-insts blk) 0 vren bren nil) ntm (if mem-p (xa-air-drop-attr-key (xa-air-blk-attrs blk) "lv-bce-disp" nil) (xa-air-ren-disp-attr (xa-air-blk-attrs blk) bren)))))
 ;; Original region block `blk`, now the cold fallback: edges to merge block `mname` pass the live-out values `extra`.
 (def- xa-air-opt-bw-cold-blk (blk mname extra)
-  (let ((as (xa-air-blk-attrs blk)))
+  (let* ((ba (xa-air-blk-attrs blk)) (as (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))
     (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
       (xa-air-opt-bw-ren-term (xa-air-blk-term blk) (map) (map) mname extra)
       (if (xa-air-opt-licm-tag-p as "cold") as (cons "cold" as)))))
@@ -2164,9 +2164,11 @@
       (xa-air-opt-kd-edges-all (cdr args) r rn blkidx pred-m back-m spec-m blocks loc-rng
         (nth 0 er) (nth 1 er) (nth 2 er)))))
 
-(def- xa-air-opt-kd-edges (term r rn blkidx pred-m back-m spec-m blocks loc-rng fold-m cmp-m vbits-m pend-m bpend-m ref-m valtbl)
-  (if (null term)
-    (list pend-m bpend-m ref-m)
+;; Cold helper for `xa-air-opt-kd-edges`: true iff `battrs` carries `(lv-bce-disp ...)`.
+(def- xa-air-opt-kd-disp-p (battrs) -> bool
+  (and (pairp battrs) (or (pairp (car battrs)) (pairp (cdr battrs))) (xa-air-has-disp-p battrs)))
+(def- xa-air-opt-kd-edges (term battrs r rn blkidx pred-m back-m spec-m blocks loc-rng fold-m cmp-m vbits-m pend-m bpend-m ref-m valtbl)
+  (if (null term) (list pend-m bpend-m ref-m)
     (let* ((op (str (xa-air-term-op term))) (args (xa-air-term-args term)))
       (if (and (equal op "br") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
         (let ((cv (if (eq (xa-air-v-op-tag (car args)) 'var) (get fold-m (xa-air-v-op-arg1 (car args))) nil)))
@@ -2177,10 +2179,9 @@
              (xa-air-opt-kd-record-edge (nth 2 args) r rn blkidx pred-m back-m spec-m blocks loc-rng pend-m bpend-m ref-m))
             (t
              (let* ((brs (xa-air-opt-kd-br-refs (car args) cmp-m vbits-m loc-rng valtbl))
-                    (td (car brs))
-                    (fd (cdr brs))
+                    (td (car brs)) (fd (cdr brs))
                     (tloc (if (null td) loc-rng (xa-air-opt-kd-apply-refs td loc-rng)))
-                    (floc (if (null fd) loc-rng (xa-air-opt-kd-apply-refs fd loc-rng)))
+                    (floc (if (or (null fd) (xa-air-opt-kd-disp-p battrs)) loc-rng (xa-air-opt-kd-apply-refs fd loc-rng)))
                     (e1 (xa-air-opt-kd-record-edge (nth 1 args) r rn blkidx pred-m back-m spec-m blocks tloc pend-m bpend-m ref-m)))
                (xa-air-opt-kd-record-edge (nth 2 args) r rn blkidx pred-m back-m spec-m blocks floc
                  (nth 0 e1) (nth 1 e1) (nth 2 e1))))))
@@ -2244,7 +2245,7 @@
                (term (xa-air-blk-term blk))
                (nthr (if (and is-hdr (has (vec-ref st1 6) '__seeded__))
                        (xa-air-opt-kd-rec-thr b term (vec-ref st1 3) (vec-ref st1 4) (vec-ref st1 1) thr-m) thr-m))
-               (er (xa-air-opt-kd-edges term (xa-air-opt-rn-get rn b) rn blkidx pred-m back-m spec-m blocks
+               (er (xa-air-opt-kd-edges term (vec-ref blk 6) (xa-air-opt-rn-get rn b) rn blkidx pred-m back-m spec-m blocks
                      (vec-ref st1 1) (vec-ref st1 2) (vec-ref st1 3) (vec-ref st1 4) pend-m bpend-m ref-m valtbl)))
           (xa-air-opt-kd-walk (cdr rpo) blocks blkidx rn valtbl pred-m back-m spec-m idom hdr-in-m st1
             (nth 0 er) (nth 1 er) (nth 2 er) nbl (put live-m b t) nseen nthr))))))
@@ -2374,7 +2375,7 @@
             (if (and (null ni) (not tchg))
               blks-m
               (put blks-m b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                              (if (null ni) insts ni) nterm (xa-air-blk-attrs blk))))
+                              (if (null ni) insts ni) nterm (let ((ba (xa-air-blk-attrs blk))) (if (and tchg (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
             (or folded tchg)))))))
 ;; Public entry: range-aware division narrowing + floor-div sign-adjust folding + branch-refined constant folding.
 ;; Optional `entry-seed` seeds block 0; when `stamp-hdr-p` is true (post-`uiv2` only), stamps proven header `(range lo hi)`.
