@@ -637,6 +637,27 @@
          (funcall chk (list 128) 128 128 248)
          (funcall chk (list 64 128) 64 128 249))))
 
+;; Regression for mixed >4096 and <=4096 stereo blocksizes (4608 + 1000-sample tail, MD5, no-MD5, and 4-thread decode).
+(def- test-flac-large-plus-short-tail () -> bool
+  (let* ((o5 (fe/with-blocksize (fe/enc-level 5) 4608))
+         (o5i (fe/with-stereo o5 0))
+         (o5sr (fe/with-stereo o5 2))
+         (chk (lambda ((p pcm/Pcm)) -> bool
+                (and (flac-rt p o5)
+                     (flac-rt p o5i)
+                     (flac-rt p o5sr)
+                     (match (fe/flac-encode-opts p o5)
+                       ((res/Err _) nil)
+                       ((res/Ok f)
+                        (and (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) nil 1))
+                               ((res/Err _) nil)
+                               ((res/Ok q) (pcm/pcm-equal p q)))
+                             (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
+                               ((res/Err _) nil)
+                               ((res/Ok q) (pcm/pcm-equal p q))))))))))
+    (and (funcall chk (gen 5 5608 2 16 44100))
+         (funcall chk (gen 6 5608 2 16 44100)))))
+
 ;; Runs every group and reports the first failure.
 (def main () -> str
   (cond
@@ -654,6 +675,7 @@
     ((not (test-flac-fixed-orders)) "FAIL: test-flac-fixed-orders")
     ((not (test-flac-adversarial-extremes)) "FAIL: test-flac-adversarial-extremes")
     ((not (test-flac-uniform-blocksizes)) "FAIL: test-flac-uniform-blocksizes")
+    ((not (test-flac-large-plus-short-tail)) "FAIL: test-flac-large-plus-short-tail")
     ((not (test-facade-convert)) "FAIL: test-facade-convert")
     ((not (test-facade-dsp)) "FAIL: test-facade-dsp")
     ((not (test-lpc-bounds)) "FAIL: test-lpc-bounds")
