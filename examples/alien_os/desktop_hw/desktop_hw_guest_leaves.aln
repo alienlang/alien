@@ -170,6 +170,23 @@
           (set! off (+ off 4)))
         (return cnt)))
 
+    ;; Unified framebuffer aux leaf (act 7 tamper-flip@51200, 10 fnv52(dc[13]), 11 count_nonblack).
+    (def dhw_aln_fb_aux ((fb (slice u8 mut)) (dc (slice u8)) (act i64)) -> i64
+      (if (or (< (len fb) 4096000) (< (len dc) 128)) (return -1))
+      (if (= act 7)
+        (progn (put! fb 51200 (bit-xor (at fb 51200) 1)) (return 0)))
+      (if (= act 11) (return (call-leaf dhw_aln_count_app_nonblack fb)))
+      (if (= act 10)
+        (let* ((n i64 (load-u64 dc 104))
+               (lim i64 (if (u< n (len fb)) n (len fb)))
+               (i i64 0)
+               (h i64 2166136261))
+          (while (< i lim)
+            (set! h (bit-and (* (bit-xor h (at fb i)) 16777619) 4503599627370495))
+            (set! i (+ i 1)))
+          (return h)))
+      (return -1))
+
     ;; Constant-time byte comparison of equal-length slices a and b; returns 1 if equal else 0.
     (def dhw_aln_ct_memeq ((a (slice u8)) (b (slice u8))) -> i64
       (let* ((n i64 (len a)))

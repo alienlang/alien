@@ -482,6 +482,12 @@
 ;; Top-level VirtIO-MMIO orchestrator entrypoint called by a64_vio_run in virtio_mmio_a64.c.
 (def aos_a64_vio_orch_step ((io (slice u8 mut)) (ks (slice u8 mut)) (vio (slice u8 mut))) -> i64
   (if (or (< (len io) 320) (< (len ks) 208) (< (len vio) 4376)) (return 0))
+  (if (= (load-u64 vio 4136) 0)
+    (progn
+      (put-u32! vio 4108 2) (put-u32! vio 4112 4294967294) (put-u64! vio 4128 1140850688) (put-u64! vio 4136 1)
+      (put-u32! vio 4156 1) (put-u32! vio 4160 4294967294) (put-u64! vio 4176 1141899264) (put-u64! vio 4184 1)
+      (put-u32! vio 4204 2) (put-u32! vio 4208 4294967295) (put-u64! vio 4224 1142947840) (put-u64! vio 4232 1)
+      (put-u64! vio 4256 1143996416) (put-u64! vio 4304 1142947840)))
   (if (!= (load-u64 io 256) 0)
     (let ((xact i64 (call-leaf aos_a64_v_xfer_step io vio 0)))
       (if (> xact 0) (return xact))))

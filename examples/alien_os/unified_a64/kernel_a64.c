@@ -15,10 +15,17 @@ extern int64_t aos_a64_s1_orch_step(uint8_t *s1, uint64_t sl, uint8_t *ks, uint6
                                     uint64_t dl);
 extern int64_t aos_a64_s1_leaf3(uint8_t *a, uint64_t al, uint8_t *b, uint64_t bl, uint8_t *c,
                                 uint64_t cl);
+extern int64_t aos_a64_s1_leaf3_plan(const uint8_t *s1, uint64_t sl, int64_t act, uint8_t *plan,
+                                     uint64_t pl);
 extern int64_t aos_a64_kern_step(uint8_t *kio, uint64_t il, uint8_t *ks, uint64_t kl, uint8_t *d,
                                  uint64_t dl);
 extern int64_t aos_a64_k_leaf3(uint8_t *a, uint64_t al, uint8_t *b, uint64_t bl, uint8_t *c,
                                uint64_t cl);
+extern int64_t aos_a64_k_leaf3_plan(const uint8_t *kio, uint64_t il, const uint8_t *sn, uint64_t sl,
+                                    uint8_t *plan, uint64_t pl);
+extern int64_t aos_a64_k_ram_off(int64_t pa_word);
+extern int64_t aos_a64_k_memop(uint8_t *dst, uint64_t dl, const uint8_t *src, uint64_t sl,
+                               int64_t fill);
 
 #define A64_DOM_MAX_PAGES 67U
 
@@ -106,27 +113,26 @@ _Static_assert(sizeof(a64_flr_ctx_t) == 1288U && offsetof(a64_flr_ctx_t, flr_met
                "a64_s1_t and a64_kio_t layouts must match a64_os_{s1_orch,kernel2}_leaves.aln");
 
 #ifndef A64_HOST_TEST
-/* ---- Freestanding zero-FP byte helpers ---- */
 void *memcpy(void *dst, const void *src, size_t n) {
-  uint8_t *d = (uint8_t *)dst;
-  const uint8_t *s = (const uint8_t *)src;
-  for (size_t i = 0U; i < n; i++) {
-    d[i] = s[i];
-  }
+  (void)aos_a64_k_memop((uint8_t *)dst, n, (const uint8_t *)src, n, -1LL);
   return dst;
 }
 void *memset(void *dst, int c, size_t n) {
-  uint8_t *d = (uint8_t *)dst;
-  for (size_t i = 0U; i < n; i++) {
-    d[i] = (uint8_t)c;
-  }
+  (void)aos_a64_k_memop((uint8_t *)dst, n, (const uint8_t *)dst, 0ULL, (int64_t)(c & 255));
   return dst;
 }
 #endif
 
+static uint8_t *s1_ptr(uint64_t off, uint8_t *base) {
+  if (off == ~0ULL)
+    return (uint8_t *)&g_kstate;
+  if (off == ~1ULL)
+    return (uint8_t *)(uintptr_t)CAP_A64_AOST1_KEYS_SLICE;
+  return (off == ~2ULL) ? (uint8_t *)g_snaps : (base + off);
+}
+
 /* Executes Stage-1 / AOSFLR1 Floor / C-PQ1 Hybrid-PQ boundary actions emitted by
- * aos_a64_s1_orch_step (op: 1=floor_read, 2=floor_adv, 3=hybrid_pq, 4=stage1_verify), routing
- * every verification step directly into the authoritative hardened a64_os_stage1_leaves. */
+ * aos_a64_s1_orch_step (op: 1=floor_read, 2=floor_adv, 3=hybrid_pq, 4=stage1_verify). */
 int64_t a64_s1_run(uint64_t op, uint64_t aux0, uint64_t *aux_out) {
   a64_flr_ctx_t fbuf;
   a64_flr_ctx_t *ctx = (op <= 2ULL) ? &fbuf : &g_s1.base;
@@ -137,9 +143,8 @@ int64_t a64_s1_run(uint64_t op, uint64_t aux0, uint64_t *aux_out) {
     const a64_boot_info_t *bi =
         (const a64_boot_info_t *)(uintptr_t)A64_PA_TO_KVA(A64_BOOT_INFO_GPA);
 #endif
-    if (bi == NULL) {
+    if (bi == NULL)
       return -1LL;
-    }
     g_s1.bi = *bi;
   }
   uint8_t *base = (uint8_t *)ctx;
@@ -154,163 +159,97 @@ int64_t a64_s1_run(uint64_t op, uint64_t aux0, uint64_t *aux_out) {
                              sizeof(g_kstate), (uint8_t *)g_doms, sizeof(g_doms));
     if (act == 0LL) {
       if (aux_out != NULL) {
-        if (op == A64_S1_OP_FLOOR_READ && (int64_t)cmd[1] == 0LL) {
+        if (op == A64_S1_OP_FLOOR_READ && (int64_t)cmd[1] == 0LL)
           memcpy(aux_out, &ctx->flr, sizeof(ctx->flr));
-        } else {
+        else
           *aux_out = cmd[2];
-        }
       }
       return (int64_t)cmd[1];
     }
     int64_t r = 0LL;
-    switch (act) {
-    case 1LL:
+    if (act == 1LL)
       r = a64_vio_run(cmd[23] >> 32, cmd[2], (uint32_t)cmd[23], cmd[3], cmd[5], 0ULL, 0ULL,
                       (cmd[4] == ~0ULL) ? NULL : (base + cmd[4]));
-      break;
-    case 4LL:
+    else if (act == 4LL)
       r = cap_crc32c(base + cmd[2], cmd[3], (int64_t)cmd[3]);
-      break;
-    case 5LL:
+    else if (act == 5LL)
       r = cap_aosc_valid(s1->aosc_buf + cmd[2], 128ULL);
-      break;
-    case 6LL:
+    else if (act == 6LL)
       r = cap_aosc_check(s1->aosc_buf + cmd[2], 128ULL);
-      break;
-    case 7LL:
+    else if (act == 7LL)
       r = cap_aosslot1_frame_check((const uint8_t *)s1->fst + 104U, 20ULL, (int64_t)cmd[2]);
-      break;
-    case 8LL:
+    else if (act == 8LL)
       r = cap_sha256(base + cmd[2], cmd[3], base + cmd[4], 32ULL, s1->scratch, 512ULL);
-      break;
-    case 9LL:
+    else if (act == 9LL)
       r = cap_aosb1_leaf(base + cmd[2], cmd[3], base + cmd[4], 32ULL, s1->scratch, 512ULL);
-      break;
-    case 10LL:
+    else if (act == 10LL)
       r = cap_aosb1_node((const uint8_t *)s1->cids, cmd[2], base + cmd[3], 32ULL, s1->scratch,
                          512ULL);
-      break;
-    case 11LL:
+    else if (act == 11LL) {
       s1->sig_io[6] =
           (cap_ed25519_verify((uint8_t *)s1->sig_io + 104U, 96ULL, (uint8_t *)s1->sig_io + 64U,
                               A64_SIGBLK_STMT_BYTES, s1->scratch, sizeof(s1->scratch)) == 1LL);
       s1->sig_io[7] = (cap_mldsa65_verify(CAP_A64_AOST1_ML_PK, A64_MLDSA65_PK_BYTES,
                                           (uint8_t *)s1->sig_io + 200U, A64_SIGBLK_PQ_INPUT_BYTES,
                                           a64_pq_scratch, sizeof(a64_pq_scratch)) == 0LL);
-      break;
-    case 12LL:
+    } else if (act == 12LL)
       r = cap_hybrid_sig_count((uint8_t *)s1->sig_io + 3560U, s1->sig_io[0]);
-      break;
-    case 13LL:
+    else if (act == 13LL)
       r = cap_ba_release_admit((const uint8_t *)s1->ba_pack, 144ULL);
-      break;
-    case 14LL:
+    else if (act == 14LL)
       r = elf_hdr_check_a64(base + cmd[2], cmd[3]);
-      break;
-    case 15LL:
-      /* Pass s1->chk_io (offset 1408, where aos_a64_s1_phase_ab wrote did=0) to scrub g_snaps. */
-      r = aos_a64_s1_leaf3((uint8_t *)g_snaps, sizeof(g_snaps), base, 0ULL, (uint8_t *)s1->chk_io,
-                           8ULL);
-      break;
-    case 17LL:
+    else if (act == 15LL || act == 19LL || act == 24LL) {
+      uint64_t p[6];
+      if (aos_a64_s1_leaf3_plan(base, (op <= 2ULL) ? sizeof(fbuf) : sizeof(g_s1), act, (uint8_t *)p,
+                                sizeof(p)) != 0LL)
+        return -22LL;
+      r = aos_a64_s1_leaf3(s1_ptr(p[0], base), p[1], s1_ptr(p[2], base), p[3], s1_ptr(p[4], base),
+                           p[5]);
+    } else if (act == 17LL)
       r = a64_kern_run(A64_KOP_SPAWN, cmd[2], 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
-      break;
-    case 18LL:
+    else if (act == 18LL) {
 #ifdef A64_HOST_TEST
       (void)a64_host_event(1U);
 #endif
-      break;
-    case 24LL:
-      r = aos_a64_s1_leaf3(s1->sig_buf, cmd[2], (uint8_t *)(uintptr_t)CAP_A64_AOST1_KEYS_SLICE,
-                           96ULL, (uint8_t *)s1->sig_io, 4224ULL);
-      break;
-    case 19LL: {
-      uint8_t *p0 = (cmd[2] == ~0ULL)   ? (uint8_t *)&g_kstate
-                    : (cmd[2] == ~2ULL) ? (uint8_t *)g_snaps
-                                        : (base + cmd[2]);
-      uint8_t *p1 = (cmd[4] == ~0ULL)   ? (uint8_t *)&g_kstate
-                    : (cmd[4] == ~1ULL) ? (uint8_t *)(uintptr_t)CAP_A64_AOST1_KEYS_SLICE
-                                        : (base + cmd[4]);
-      r = aos_a64_s1_leaf3(p0, cmd[3], p1, cmd[5], base + (uint32_t)cmd[23], cmd[23] >> 32);
-      break;
-    }
-    }
+    } else
+      return -22LL;
     cmd[1] = (uint64_t)r;
   }
 }
 
-/* Dispatches validated sub-ops (0..14) to aos_a64_k_leaf3; rejects unknown sub-ops fail-closed. */
-static int64_t a64_k_leaf3_exec(uint64_t sub, uint32_t sl, a64_kio_t *kio) {
-  static uint8_t dummy[1] = {0U};
-  uint8_t *p0 = (uint8_t *)g_doms, *p1 = dummy, *p2 = (uint8_t *)kio;
-  uint64_t l0 = sizeof(g_doms), l1 = 0ULL, l2 = sizeof(*kio);
-  if (sub == 0ULL || sub == 3ULL || sub == 7ULL) {
-    if (sl >= ST_ND) {
-      return -22LL;
-    }
-    p0 = (uint8_t *)&g_kstate;
-    l0 = sizeof(g_kstate);
-    p1 = (uint8_t *)&g_doms[sl];
-    l1 = sizeof(g_doms[sl]);
-  } else if (sub == 1ULL || sub == 2ULL) {
-    if (sub == 1ULL && sl >= ST_ND) {
-      return -22LL;
-    }
-    p0 = (sub == 1ULL) ? (uint8_t *)&g_doms[sl] : (uint8_t *)g_doms;
-    l0 = (sub == 1ULL) ? sizeof(g_doms[sl]) : sizeof(g_doms);
-    p1 = (uint8_t *)kio->scrub;
-    l1 = sizeof(kio->scrub);
-    l2 = 184ULL;
-  } else if (sub == 4ULL || sub == 5ULL || sub == 6ULL) {
-    p1 = (uint8_t *)g_percpu;
-    l1 = sizeof(g_percpu);
-  } else if (sub == 8ULL) {
-    p1 = (uint8_t *)g_snaps;
-    l1 = sizeof(g_snaps);
-    l2 = 184ULL;
-  } else if (sub == 9ULL || sub == 10ULL || sub == 11ULL) {
-    uint64_t *l3p = (sl < ST_ND) ? g_doms[sl].l3_pt : NULL;
-    p1 = (l3p != NULL) ? (uint8_t *)l3p : dummy;
-    l1 = (l3p != NULL) ? A64_PG_SZ : 0ULL;
-    if (sub == 9ULL) {
-      p0 = (uint8_t *)kio->scrub;
-      l0 = sizeof(kio->scrub);
-      l2 = 184ULL;
-    }
-  } else if (sub == 12ULL) {
-    if (sl >= A64_MAX_SNAPS) {
-      return -22LL;
-    }
-    p0 = g_snaps[sl].elf;
-    l0 = g_snaps[sl].len;
-    p1 = g_dom_ram_pool[sl];
-    l1 = sizeof(g_dom_ram_pool[sl]);
-    p2 = (uint8_t *)kio->scrub;
-    l2 = sizeof(kio->scrub);
-  } else if (sub == 13ULL || sub == 14ULL) {
-    if (sub == 14ULL && sl >= A64_MAX_SNAPS) {
-      return -22LL;
-    }
-    p0 = (sub == 13ULL) ? (uint8_t *)(uintptr_t)A64_PA_TO_KVA(kio->hdr[2]) : g_dom_ram_pool[sl];
-    l0 = (sub == 13ULL) ? A64_PG_SZ : sizeof(g_dom_ram_pool[sl]);
-    p2 = dummy;
-    l2 = 0ULL;
-  } else {
+static uint8_t *k_ptr(uint64_t tag, uint64_t *len, a64_kio_t *kio, uint8_t *dum) {
+  uint64_t b = tag & 7ULL, o = tag >> 3;
+  uint8_t *const tbl[6] = {(uint8_t *)&g_kstate, (uint8_t *)g_doms,         (uint8_t *)g_percpu,
+                           (uint8_t *)g_snaps,   (uint8_t *)g_dom_ram_pool, (uint8_t *)kio};
+  if (b < 6ULL)
+    return tbl[b] + o;
+  if (b == 6ULL && o < ST_ND && g_doms[o].l3_pt != NULL)
+    return (uint8_t *)g_doms[o].l3_pt;
+  if (b == 7ULL && o != 0ULL)
+    return (uint8_t *)(uintptr_t)A64_PA_TO_KVA(kio->hdr[2]);
+  *len = 0ULL;
+  return dum;
+}
+
+static int64_t a64_k_leaf3_exec(a64_kio_t *kio) {
+  static uint8_t dum[1] = {0U};
+  uint64_t p[6];
+  if (aos_a64_k_leaf3_plan((const uint8_t *)kio, sizeof(*kio), (const uint8_t *)g_snaps,
+                           sizeof(g_snaps), (uint8_t *)p, sizeof(p)) != 0LL)
     return -22LL;
-  }
-  return aos_a64_k_leaf3(p0, l0, p1, l1, p2, l2);
+  uint8_t *p0 = k_ptr(p[0], &p[1], kio, dum), *p1 = k_ptr(p[2], &p[3], kio, dum),
+          *p2 = k_ptr(p[4], &p[5], kio, dum);
+  return aos_a64_k_leaf3(p0, p[1], p1, p[3], p2, p[5]);
 }
 
 /* Executes EL1 domain spawn (1), H2 Cut-2 reap (2), scheduler dispatch (3), EL0 sync/SVC/fault (4),
  * and boot_or_halt (8) actions emitted by aos_a64_kern_step via authoritative ipc leaves. */
 int64_t a64_kern_run(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                      uint64_t esr, uint64_t *out3) {
-  uint32_t cpu = a64_cpu_id();
-  a64_kio_t kio = {
-      .hdr = {op},
-      .ctl = {cpu, 0ULL, 0ULL, g_percpu[cpu].loaded_slot, g_percpu[cpu].loaded_gen},
-      .sv = {a0, a1, a2, a3, a4, [15] = esr},
-  };
+  uint32_t cpu = a64_cpu_id(1);
+  a64_kio_t kio = {.hdr = {op},
+                   .ctl = {cpu, 0ULL, 0ULL, g_percpu[cpu].loaded_slot, g_percpu[cpu].loaded_gen},
+                   .sv = {a0, a1, a2, a3, a4, [15] = esr}};
 #ifdef A64_HOST_TEST
   kio.ctl[1] = 1ULL;
 #endif
@@ -328,96 +267,59 @@ int64_t a64_kern_run(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_
     uint64_t sub = kio.hdr[7];
     uint32_t sl = (uint32_t)kio.hdr[2];
     int64_t r = 0LL;
-    switch (act) {
-    case 1LL:
-      r = a64_k_leaf3_exec(sub, sl, &kio);
-      break;
-    case 2LL:
-      if (sub == 0ULL) {
-        if (sl >= A64_MAX_SNAPS) {
-          return -22LL;
-        }
-        r = elf_hdr_check_a64(g_snaps[sl].elf, g_snaps[sl].len);
-      } else if (sub == 8ULL) {
-        r = a64_k_leaf3_exec(sub, sl, &kio);
-      } else {
-        return -22LL;
-      }
-      break;
-    case 3LL:
-      if (sub == 0ULL) {
-        uint64_t *l3p = NULL;
-        r = (int64_t)a64_mmu_init_dom_tables(sl, &kio.hdr[2], &l3p);
-        kio.hdr[3] = (uint64_t)(uintptr_t)l3p;
-      } else if (sub == 1ULL) {
-        a64_mmu_clear_dom_tables(sl, kio.hdr[3] != 0);
-      } else if (sub == 2ULL) {
-        uint32_t psl = (uint32_t)(kio.hdr[5] >> 32);
-        uint32_t poff = (uint32_t)kio.hdr[5];
-        if (psl >= A64_MAX_SNAPS || (poff & (A64_PG_SZ - 1u)) != 0u ||
-            poff > sizeof(g_dom_ram_pool[0]) - A64_PG_SZ) {
-          return -22LL;
-        }
-        r = a64_mmu_pte_op((uint64_t *)(uintptr_t)kio.hdr[2], A64_MMU_OP_MAP, kio.hdr[3],
-                           (uint16_t)kio.hdr[4], a64_kva_to_pa(&g_dom_ram_pool[psl][poff]),
-                           (int64_t)kio.hdr[6]);
-      } else if (sub == 3ULL || sub == 7ULL) {
-        if (sl >= ST_ND) {
-          return -22LL;
-        }
-        r = a64_mmu_pte_op(g_doms[sl].l3_pt, (sub == 3ULL) ? A64_MMU_OP_TOMB : A64_MMU_OP_MAP,
-                           kio.hdr[3], (uint16_t)kio.hdr[4], kio.hdr[5], (int64_t)kio.hdr[6]);
-      } else if (sub == 4ULL) {
-        a64_mmu_switch_ttbr0_idle();
-      } else if (sub == 5ULL) {
-        a64_ttbr0_activate(kio.hdr[2], (uint16_t)kio.hdr[3]);
-        a64_enter_el0(kio.hdr[4], kio.hdr[5]);
-      } else if (sub == 6ULL) {
+    if (act == 1LL || (act == 2LL && sub == 8ULL) ||
+        (act == 5LL && (sub == 13ULL || sub == 14ULL)) || (act == 6LL && sub == 9ULL))
+      r = a64_k_leaf3_exec(&kio);
+    else if (act == 2LL && sub == 0ULL && sl < A64_MAX_SNAPS)
+      r = elf_hdr_check_a64(g_snaps[sl].elf, g_snaps[sl].len);
+    else if (act == 3LL && sub == 0ULL) {
+      uint64_t *l3p = NULL;
+      r = (int64_t)a64_mmu_init_dom_tables(sl, &kio.hdr[2], &l3p);
+      kio.hdr[3] = (uint64_t)(uintptr_t)l3p;
+    } else if (act == 3LL && sub == 1ULL) {
+      (void)a64_mmu_init_dom_tables(sl, NULL, NULL);
+      if (kio.hdr[3] != 0)
         a64_tlbi_asid(sl);
-      } else if (sub == 9ULL) {
-        a64_el1_yield();
-      } else if (sub == 10ULL) {
-        a64_el1_sev();
-      } else {
+    } else if (act == 3LL && (sub == 2ULL || sub == 3ULL || sub == 7ULL)) {
+      uint64_t pa = kio.hdr[5];
+      uint64_t *l3p = (sub == 2ULL) ? (uint64_t *)(uintptr_t)kio.hdr[2] : NULL;
+      if (sub == 2ULL) {
+        int64_t ro = aos_a64_k_ram_off((int64_t)pa);
+        if (ro < 0LL)
+          return -22LL;
+        pa = a64_kva_to_pa(&g_dom_ram_pool[0][0] + ro);
+      } else if (sl >= ST_ND)
         return -22LL;
-      }
-      break;
-    case 4LL:
+      else
+        l3p = g_doms[sl].l3_pt;
+      r = a64_mmu_pte_op(l3p, (sub == 3ULL) ? A64_MMU_OP_TOMB : A64_MMU_OP_MAP, kio.hdr[3],
+                         (uint16_t)kio.hdr[4], pa, (int64_t)kio.hdr[6]);
+    } else if (act == 3LL && sub == 4ULL)
+      a64_mmu_switch_ttbr0_idle();
+    else if (act == 3LL && sub == 5ULL) {
+      a64_ttbr0_activate(kio.hdr[2], (uint16_t)kio.hdr[3]);
+      a64_enter_el0(kio.hdr[4], kio.hdr[5]);
+    } else if (act == 3LL && sub == 6ULL)
+      a64_tlbi_asid(sl);
+    else if (act == 3LL && sub == 9ULL)
+      a64_el1_yield();
+    else if (act == 3LL && sub == 10ULL)
+      a64_el1_sev();
+    else if (act == 4LL)
       r = a64_vio_run(sub, kio.sub_io[0], kio.sub_io[1], kio.sub_io[2], kio.sub_io[3],
                       kio.sub_io[4], kio.sub_io[5], NULL);
-      break;
-    case 5LL:
-      if (sub == 0ULL) {
-        if (sl >= A64_MAX_SNAPS) {
-          return -22LL;
-        }
-        r = (int64_t)a64_kva_to_pa(&g_dom_ram_pool[sl][0]);
-      } else if (sub == 13ULL || sub == 14ULL) {
-        r = a64_k_leaf3_exec(sub, sl, &kio);
-      } else {
-        return -22LL;
-      }
-      break;
-    case 6LL:
-      if (sub == 0ULL) {
-        r = (int64_t)a64_gicv3_init();
-      } else if (sub == 2ULL) {
-        a64_gicv3_send_sgi0(kio.hdr[2]);
-      } else if (sub == 9ULL) {
-        r = a64_k_leaf3_exec(sub, sl, &kio);
-      } else {
-        return -22LL;
-      }
-      break;
-    case 8LL:
+    else if (act == 5LL && sub == 0ULL && sl < A64_MAX_SNAPS)
+      r = (int64_t)a64_kva_to_pa(&g_dom_ram_pool[sl][0]);
+    else if (act == 6LL && sub == 0ULL)
+      r = (int64_t)a64_gicv3_init();
+    else if (act == 6LL && sub == 2ULL)
+      a64_gicv3_send_sgi0(kio.hdr[2]);
+    else if (act == 8LL)
       r = a64_s1_run(sub, 0ULL, (sub == A64_S1_OP_FLOOR_ADV) ? &kio.hdr[2] : NULL);
-      break;
-    case 9LL:
+    else if (act == 9LL)
       r = a64_kern_run(A64_KOP_REAP, sl, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
-      break;
-    default:
+    else
       return -22LL;
-    }
     kio.hdr[1] = (uint64_t)r;
   }
 }
@@ -427,17 +329,12 @@ void a64_idle_el1(void) {
   (void)a64_kern_run(A64_KOP_DISPATCH, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
 #else
   a64_el1_enable_irq_pan();
-  for (;;) {
-    if (a64_kern_run(A64_KOP_DISPATCH, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 0LL) {
+  for (;;)
+    if (a64_kern_run(A64_KOP_DISPATCH, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 0LL)
       a64_el1_wfi();
-    }
-  }
 #endif
 }
 
-/* EL0 synchronous exception handler: routes SVC #0 inside aos_a64_kern_step; on any other EL0
- * fault, runs Cut-1 close under SchedLock, detaches CPU, switches TTBR0 to idle, reaps Cut-2, and
- * redirects ERET to a64_idle_el1_trampoline with PAN=1. */
 void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr) {
   uint64_t out3[3] = {0ULL, 0ULL, 0ULL};
   uint64_t ret = (uint64_t)a64_kern_run(A64_KOP_EL0_SYNC, tf->x[0], tf->x[1], tf->x[2], tf->x[3],
@@ -454,11 +351,8 @@ void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr) {
   tf->spsr_el1 = A64_SPSR_EL1H_PAN;
 }
 
-/* Lock-free EL1 fatal fault handler: reads raw tpidr_el1 without hanging, latches HEALTH_DEGRADED
- * and records first-fault diagnostics via atomic CAS, then halts secondary cores or powers off via
- * PSCI. */
 void a64_el1_fatal_fault(uint64_t esr, uint64_t far, uint64_t elr) {
-  uint64_t args[4] = {(uint64_t)a64_cpu_id_raw(), esr, far, elr};
+  uint64_t args[4] = {(uint64_t)a64_cpu_id(0), esr, far, elr};
   if (aos_a64_k_leaf3((uint8_t *)&g_kstate, sizeof(g_kstate), (uint8_t *)&g_el1_fatal_fault,
                       sizeof(g_el1_fatal_fault), (uint8_t *)args, sizeof(args)) != 0LL) {
     a64_el1_wfe_halt();
@@ -471,9 +365,8 @@ void a64_el1_fatal_fault(uint64_t esr, uint64_t far, uint64_t elr) {
 void a64_handle_irq(a64_trap_frame_t *tf) {
   (void)tf;
   uint32_t intid = a64_gicv3_ack();
-  if (intid < 1020U || intid > 1023U) {
+  if (intid < 1020U || intid > 1023U)
     a64_gicv3_eoi(intid);
-  }
 }
 
 void a64_kernel_main(uint64_t dtb_pa) {
