@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
 ;;;
-;;; Run without arguments to verify all 41 generator-backed headers under ext/ml/.
+;;; Run without arguments to verify all 32 generator-backed headers under ext/ml/.
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
-;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify all 4
+;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify all 2
 ;;; PTX_ONLY pinned SHA-256 digests without requiring nvcc/libnvrtc.
 
 (import str :as s)
@@ -21,15 +21,13 @@
        "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
        "#include \"crt/host_defines.h\"\n"))
 
-;; Returns the ordered list of all 41 generator header stems paired with their compiler ("nvrtc" or "nvcc").
+;; Returns the ordered list of all 32 generator header stems paired with their compiler ("nvrtc" or "nvcc").
 (def- generators-list () -> (list (pair str str))
   (list
     (cons "rt_cuda_flash_bwd_v2" "nvcc")
-    (cons "rt_cuda_pretrain" "nvrtc")
     (cons "rt_cuda_dcn_prod" "nvcc")
     (cons "rt_cuda_llama3" "nvcc")
     (cons "rt_cuda_moe" "nvrtc")
-    (cons "rt_cuda_xform_ops" "nvcc")
     (cons "rt_safetensors" "nvcc")
     (cons "rt_cuda_awq_gptq" "nvcc")
     (cons "rt_cuda_sparse24" "nvcc")
@@ -37,11 +35,7 @@
     (cons "rt_cuda_mxfp4" "nvcc")
     (cons "rt_cuda_quant_suite" "nvcc")
     (cons "rt_cuda_recsys_quant" "nvcc")
-    (cons "rt_cuda_serve_ext" "nvrtc")
-    (cons "rt_cuda_qwen3_moe" "nvcc")
-    (cons "rt_cuda_ann" "nvcc")
     (cons "rt_cuda_grammar" "nvcc")
-    (cons "rt_cuda_vision_vit" "nvcc")
     (cons "rt_cuda_hstu_prefix" "nvcc")
     (cons "rt_dist_twoshot_ptx" "nvcc")
     (cons "rt_cuda_deltanet" "nvcc")
@@ -56,23 +50,18 @@
     (cons "rt_cuda_moe_w4_tc" "nvcc")
     (cons "rt_cuda_vlm" "nvcc")
     (cons "rt_cuda_qwen3_vl_tp8" "nvcc")
-    (cons "rt_cuda_flux" "nvcc")
     (cons "rt_cuda_whisper" "nvcc")
-    (cons "rt_cuda_video_dit" "nvcc")
-    (cons "rt_cuda_tts" "nvcc")
     (cons "rt_cuda_omni" "nvcc")
     (cons "rt_cuda_omni_talker" "nvcc")
     (cons "rt_cuda_rl" "nvcc")
     (cons "rt_cuda_ep8_train" "nvcc")
     (cons "rt_cuda_elastic_tbe" "nvcc")))
 
-;; Returns the ordered list of all 4 PTX_ONLY pinned #(stem symbol sha256) entries.
+;; Returns the ordered list of all 2 PTX_ONLY pinned #(stem symbol sha256) entries.
 (def- ptx-only-list () -> (list (tuple str str str))
   (list
     (vec "rt_cuda_llama3" "RT_L3_PTX" "310ccc570497e35f239ac2b8c9229de2d15c9a8e191d013ad8a5c8abb60291c0")
-    (vec "rt_cuda_pretrain" "RT_CUDA_PRETRAIN_PTX" "e7a42523919fcdd4dde2745264a40adde8d5ecb77a50b3c49cbb8d913ae0dcaf")
-    (vec "rt_safetensors" "RT_ST_PTX" "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4")
-    (vec "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" "396010e6b63f3ae3770444f7929053b864711f208ae1ff434f075e0b1d546c94")))
+    (vec "rt_safetensors" "RT_ST_PTX" "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4")))
 
 ;; Looks up the pinned SHA-256 for (stem, symbol), returning the hex string or nil if not PTX_ONLY.
 (def- lookup-ptx-only ((stem str) (sym-name str) (pins (list (tuple str str str)))) -> (? str)
@@ -403,10 +392,6 @@
          (nlib (if (stringp nvrtc-lib) nvrtc-lib ""))
          (nbin (if (stringp nvcc) nvcc "")))
     (cond
-      ((equal stem "rt_cuda_pretrain")
-       (let ((opts (list "-arch=compute_80" "-default-device" "-DRT_CUDA_PRETRAIN_DEVICE")))
-         (list (cons "RT_CUDA_PRETRAIN_PTX"
-                     (nvrtc-compile rexe nlib nvrtc-ver td source "pretrain.cu" opts)))))
       ((equal stem "rt_cuda_flash_bwd_v2")
        (list (cons "RT_FLASH_BWD_V2_PTX"
                    (nvcc-compile nbin source fname (cuda-shim) (list "-x" "cu" "-O3" "-std=c++17" "-DRT_FLASH_BWD_V2_DEVICE")))))
@@ -417,22 +402,9 @@
        (list (cons "RT_CUDA_MOE_PTX"
                    (nvrtc-compile rexe nlib nvrtc-ver td source "rt_cuda_moe.cu"
                                   (append nvopts (list "-DALIEN_MOE_GENERATE_PTX"))))))
-      ((equal stem "rt_cuda_xform_ops")
-       (if (not (null (lookup-ptx-only "rt_cuda_xform_ops" "RT_CUDA_XFORM_PTX" (ptx-only-list))))
-         (list (cons "RT_CUDA_XFORM_PTX" ""))
-         (let* ((b0 (string-find source "// Alien-ML fused Transformer kernel pack (CUDA C reference source" 0))
-                (s0 (if (fx>= b0 0) (string-find source "---- shim cuda_runtime.h ----" b0) -1))
-                (sh0 (if (fx>= s0 0) (fx+ s0 29) -1))
-                (sh1 (if (fx>= sh0 0) (string-find source "*/" sh0) -1)))
-           (if (or (fx< b0 0) (fx< s0 b0) (fx< sh1 sh0))
-             (error "Missing CUDA C reference or shim block in rt_cuda_xform_ops.h")
-             (list (cons "RT_CUDA_XFORM_PTX" (nvcc-compile nbin (sub source b0 s0) "xform_ops.cu" (sub source sh0 sh1) (list "-O3"))))))))
       ((equal stem "rt_cuda_sparse24")
        (list (cons "RT_SP24_PTX"
                    (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-std=c++17" "-DRT_CUDA_SP24_DEVICE")))))
-      ((equal stem "rt_cuda_serve_ext")
-       (let ((blk (extract-ref-cu-block source)))
-         (list (cons (at blk 1) (nvrtc-compile rexe nlib nvrtc-ver td (at blk 2) (at blk 0) nvopts)))))
       ((equal stem "rt_cuda_rl")
        (list (cons "RT_CUDA_RL_PTX"
                    (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-DRT_CUDA_RL_DEVICE")))))
@@ -598,7 +570,7 @@
             (print (cat "[FAIL] " fname "::" sym-name " differs from its pinned PTX-only image: " digest))
             nil))))))
 
-;; Verifies all 5 PTX_ONLY headers without requiring CUDA/nvcc/libnvrtc.
+;; Verifies all pinned PTX_ONLY headers without requiring CUDA/nvcc/libnvrtc.
 (def- run-check-pins-only ((repo str) (pins (list (tuple str str str))) (failed bool)) -> i64 (!io !fs-ro !exec)
   (if (null pins)
     (if failed 1 0)
@@ -751,7 +723,7 @@
     (list "repo" 'str nil def-repo "Path to Alien repo root")
     (list "write" 'str nil "" "Regenerate one generator header stem")
     (list "only" 'str nil "" "Check only one generator header stem")
-    (list "check-pins-only" 'flag nil nil "Verify all 5 PTX_ONLY SHA-256 pins without CUDA")))
+    (list "check-pins-only" 'flag nil nil "Verify all pinned PTX_ONLY SHA-256 digests without CUDA")))
 
 ;; CLI entrypoint for verify-ptx-repro.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)

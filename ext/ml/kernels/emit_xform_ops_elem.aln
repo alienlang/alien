@@ -1,0 +1,494 @@
+;;; ext/ml/kernels/emit_xform_ops_elem.aln -- Pure-Alien GIR emitters for 9 XFORM softmax,
+;;; cross-entropy, bias+activation, and SwiGLU kernels (100% pure, --caps none).
+
+(module emit_xform_ops_elem
+  (import ptx_emit_cabi :as cg)
+  (import emit_xform_ops_util :as u)
+  (export emit-elem-kernels)
+
+  ;; Emits act_fwd(v-var, act-var) storing result into dst-var (0 id, 1 gelu-erf, 2 gelu-tanh, 3 silu, 4 relu).
+  (def- act-fwd-stmts ((dst str) (v-e any) (act-e any)) -> any
+    (cg/c-seq
+      (list
+        (cg/c-let "__av" 'f32 v-e)
+        (cg/c-set dst 'f32 (u/v-f32 "__av"))
+        (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 1))
+          (list (cg/c-gelu-erf-fast dst (u/v-f32 "__av")))
+          (list
+            (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 2))
+              (list (cg/c-gelu-tanh-ieee dst (u/v-f32 "__av")))
+              (list
+                (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 3))
+                  (list (cg/c-set dst 'f32
+                                  (u/f32-div (u/v-f32 "__av")
+                                             (u/f32-add (u/f32-lit 1.0)
+                                                        (cg/c-expf-ieee (cg/c-unop 'f32 'neg (u/v-f32 "__av")))))))
+                  (list
+                    (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 4))
+                      (list (cg/c-set dst 'f32
+                                      (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (u/v-f32 "__av") (u/f32-lit 0.0))
+                                                   (u/v-f32 "__av") (u/f32-lit 0.0))))
+                      nil))))))))))
+
+  ;; Emits act_bwd(v-e, act-e) storing derivative into dst-var (0..4).
+  (def- act-bwd-stmts ((dst str) (v-e any) (act-e any)) -> any
+    (let ((av (u/v-f32 "__bv")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__bv" 'f32 v-e)
+          (cg/c-set dst 'f32 (u/f32-lit 1.0))
+          (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 1))
+            (list
+              (cg/c-let "__er" 'f32 (u/f32-lit 0.0))
+              (cg/c-erff-fast "__er" (u/f32-mul av (u/f32-lit 0.7071067811865476)))
+              (cg/c-let "__cdf" 'f32 (u/f32-mul (u/f32-lit 0.5) (u/f32-add (u/f32-lit 1.0) (u/v-f32 "__er"))))
+              (cg/c-let "__pdf" 'f32 (u/f32-mul (cg/c-expf-ieee (u/f32-mul (u/f32-lit -0.5) (u/f32-mul av av)))
+                                                (u/f32-lit 0.3989422804014327)))
+              (cg/c-set dst 'f32 (u/f32-fma av (u/v-f32 "__pdf") (u/v-f32 "__cdf"))))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 2))
+                (list
+                  (cg/c-let "__x2" 'f32 (u/f32-mul av av))
+                  (cg/c-let "__x3" 'f32 (u/f32-mul (u/v-f32 "__x2") av))
+                  (cg/c-let "__in" 'f32 (u/f32-mul (u/f32-lit 0.7978845608028654)
+                                                   (u/f32-fma (u/f32-lit 0.044715) (u/v-f32 "__x3") av)))
+                  (cg/c-let "__th" 'f32 (u/f32-lit 0.0))
+                  (cg/c-tanhf-ieee "__th" (u/v-f32 "__in"))
+                  (cg/c-let "__ld" 'f32 (u/f32-mul (u/f32-lit 0.5) (u/f32-add (u/f32-lit 1.0) (u/v-f32 "__th"))))
+                  (cg/c-let "__td" 'f32 (u/f32-sub (u/f32-lit 1.0) (u/f32-mul (u/v-f32 "__th") (u/v-f32 "__th"))))
+                  (cg/c-let "__id" 'f32 (u/f32-mul (u/f32-lit 0.7978845608028654)
+                                                   (u/f32-fma (u/f32-lit 0.134145) (u/v-f32 "__x2") (u/f32-lit 1.0))))
+                  (cg/c-set dst 'f32 (u/f32-fma (u/f32-mul (u/f32-mul (u/f32-lit 0.5) av) (u/v-f32 "__td"))
+                                                (u/v-f32 "__id") (u/v-f32 "__ld"))))
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 3))
+                    (list
+                      (cg/c-let "__sg" 'f32 (u/f32-div (u/f32-lit 1.0)
+                                                       (u/f32-add (u/f32-lit 1.0)
+                                                                  (cg/c-expf-ieee (cg/c-unop 'f32 'neg av)))))
+                      (cg/c-set dst 'f32 (u/f32-mul (u/v-f32 "__sg")
+                                                    (u/f32-fma av (u/f32-sub (u/f32-lit 1.0) (u/v-f32 "__sg"))
+                                                               (u/f32-lit 1.0)))))
+                    (list
+                      (cg/c-if (cg/c-cmp 'eq 'i32 act-e (u/i32-lit 4))
+                        (list (cg/c-set dst 'f32
+                                        (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 av (u/f32-lit 0.0))
+                                                     (u/f32-lit 1.0) (u/f32-lit 0.0))))
+                        nil)))))))))))
+
+  ;; Builds alien_xf_softmax_fwd (warp-per-row online softmax with optional causal and kv_len mask).
+  (def- k-softmax-fwd () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_softmax_fwd"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "y")
+            (cg/cparam-scalar "R" 'i64) (cg/cparam-scalar "C" 'i32)
+            (cg/cparam-scalar "scale" 'f32) (cg/cparam-scalar "causal" 'i32)
+            (cg/cparam-scalar "Sq" 'i32) (cg/cparam-ptr "kv_len")
+            (cg/cparam-scalar "kv_add" 'i32) (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (list
+        (cg/c-let "gid" 'i64 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)))
+                                        (u/u32->i64 (cg/c-coord 'tid-x))))
+        (cg/c-let "row" 'i64 (u/i64-shr (u/v-i64 "gid") (u/u32-lit 5)))
+        (cg/c-let "lane" 'i32 (u/u32->i32 (u/u32-and (cg/c-coord 'tid-x) (u/u32-lit 31))))
+        (cg/c-if (cg/c-cmp 'ge 'i64 (u/v-i64 "row") (u/v-i64 "R")) (list (cg/c-return)) nil)
+        (cg/c-let "L" 'i32 (u/v-i32 "C"))
+        (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "kv_len") (u/u64-lit 0))
+          (list (cg/c-set "L" 'i32 (u/i32-add (cg/c-ld 'i32 'global (u/v-u64 "kv_len")) (u/v-i32 "kv_add")))
+                (cg/c-set "L" 'i32 (cg/c-binop 'i32 'max (u/v-i32 "L") (u/i32-lit 0)))
+                (cg/c-set "L" 'i32 (cg/c-binop 'i32 'min (u/v-i32 "L") (u/v-i32 "C"))))
+          nil)
+        (cg/c-let "lim" 'i32 (u/v-i32 "L"))
+        (cg/c-if (cg/c-cmp 'ne 'i32 (u/v-i32 "causal") (u/i32-lit 0))
+          (list (cg/c-let "c" 'i32 (u/i32-add (u/i64->i32 (u/i64-rem (u/v-i64 "row") (u/i32->i64 (u/v-i32 "Sq"))))
+                                              (u/i32-add (u/i32-sub (u/v-i32 "L") (u/v-i32 "Sq")) (u/i32-lit 1))))
+                (cg/c-set "lim" 'i32 (cg/c-binop 'i32 'min (u/v-i32 "lim") (u/v-i32 "c")))
+                (cg/c-set "lim" 'i32 (cg/c-binop 'i32 'max (u/v-i32 "lim") (u/i32-lit 0))))
+          nil)
+        (cg/c-let "base" 'i64 (u/i64-mul (u/v-i64 "row") (u/i32->i64 (u/v-i32 "C"))))
+        (cg/c-let "bx" 'bool (u/dtb (u/v-u32 "dt") 0))
+        (cg/c-let "by" 'bool (u/dtb (u/v-u32 "dt") 1))
+        (cg/c-let "m" 'f32 (u/xf-neg-inf))
+        (cg/c-let "s" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "xv" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "j" 'i32 (u/v-i32 "lane") (u/v-i32 "lim") (u/i32-lit 32)
+          (list (u/ldf-into "xv" (u/v-u64 "x") (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))) (u/v-bool "bx"))
+                (u/osm-add-stmts "m" "s" (u/f32-mul (u/v-f32 "xv") (u/v-f32 "scale")))))
+        (u/warp-osm-stmts "m" "s")
+        (cg/c-for "j" 'i32 (u/v-i32 "lane") (u/v-i32 "C") (u/i32-lit 32)
+          (list
+            (cg/c-let "o" 'f32 (u/f32-lit 0.0))
+            (cg/c-if (cg/c-binop 'bool 'bit-and
+                                 (cg/c-cmp 'lt 'i32 (u/v-i32 "j") (u/v-i32 "lim"))
+                                 (cg/c-cmp-u 'neu 'f32 (u/v-f32 "m") (u/xf-neg-inf)))
+              (list (u/ldf-into "xv" (u/v-u64 "x") (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))) (u/v-bool "bx"))
+                    (cg/c-set "o" 'f32 (u/f32-div (cg/c-expf-ieee (u/f32-sub (u/f32-mul (u/v-f32 "xv") (u/v-f32 "scale"))
+                                                                             (u/v-f32 "m")))
+                                                  (u/v-f32 "s"))))
+              nil)
+            (u/stf-val (u/v-u64 "y") (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))) (u/v-bool "by") (u/v-f32 "o")))))))
+
+  ;; Builds alien_xf_softmax_bwd (warp-per-row dx = scale * y * (dy - sum(dy*y))).
+  (def- k-softmax-bwd () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_softmax_bwd"
+      (list (cg/cparam-ptr "y") (cg/cparam-ptr "dy") (cg/cparam-ptr "dx")
+            (cg/cparam-scalar "R" 'i64) (cg/cparam-scalar "C" 'i32)
+            (cg/cparam-scalar "scale" 'f32) (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (list
+        (cg/c-let "gid" 'i64 (u/i64-add (cg/c-cast 'i64 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)))
+                                        (u/u32->i64 (cg/c-coord 'tid-x))))
+        (cg/c-let "row" 'i64 (u/i64-shr (u/v-i64 "gid") (u/u32-lit 5)))
+        (cg/c-let "lane" 'i32 (u/u32->i32 (u/u32-and (cg/c-coord 'tid-x) (u/u32-lit 31))))
+        (cg/c-if (cg/c-cmp 'ge 'i64 (u/v-i64 "row") (u/v-i64 "R")) (list (cg/c-return)) nil)
+        (cg/c-let "base" 'i64 (u/i64-mul (u/v-i64 "row") (u/i32->i64 (u/v-i32 "C"))))
+        (cg/c-let "by" 'bool (u/dtb (u/v-u32 "dt") 0))
+        (cg/c-let "bdy" 'bool (u/dtb (u/v-u32 "dt") 1))
+        (cg/c-let "bdx" 'bool (u/dtb (u/v-u32 "dt") 2))
+        (cg/c-let "dot" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "yv" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "gv" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "j" 'i32 (u/v-i32 "lane") (u/v-i32 "C") (u/i32-lit 32)
+          (list (cg/c-let "idx" 'i64 (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))))
+                (u/ldf-into "yv" (u/v-u64 "y") (u/v-i64 "idx") (u/v-bool "by"))
+                (u/ldf-into "gv" (u/v-u64 "dy") (u/v-i64 "idx") (u/v-bool "bdy"))
+                (cg/c-set "dot" 'f32 (u/f32-fma (u/v-f32 "yv") (u/v-f32 "gv") (u/v-f32 "dot")))))
+        (cg/c-warp-sum-f32 "dot")
+        (cg/c-for "j" 'i32 (u/v-i32 "lane") (u/v-i32 "C") (u/i32-lit 32)
+          (list (cg/c-let "idx" 'i64 (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))))
+                (u/ldf-into "yv" (u/v-u64 "y") (u/v-i64 "idx") (u/v-bool "by"))
+                (u/ldf-into "gv" (u/v-u64 "dy") (u/v-i64 "idx") (u/v-bool "bdy"))
+                (u/stf-val (u/v-u64 "dx") (u/v-i64 "idx") (u/v-bool "bdx")
+                           (u/f32-mul (u/v-f32 "scale")
+                                      (u/f32-mul (u/v-f32 "yv") (u/f32-sub (u/v-f32 "gv") (u/v-f32 "dot"))))))))))
+
+  ;; Builds alien_xf_xent_fwd_bwd (fused online-LSE cross-entropy forward + backward).
+  (def- k-xent-fwd-bwd () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_xent_fwd_bwd"
+      (list (cg/cparam-ptr "logits") (cg/cparam-ptr "tgt") (cg/cparam-ptr "loss")
+            (cg/cparam-ptr "dlogits") (cg/cparam-scalar "N" 'i32)
+            (cg/cparam-scalar "V" 'i32) (cg/cparam-scalar "ignore" 'i64)
+            (cg/cparam-scalar "gscale" 'f32) (cg/cparam-scalar "dt" 'u32))
+      nil nil
+      (list (cg/csmem-static "sh" 4 128) (cg/csmem-static "shm" 4 128) (cg/csmem-static "shs" 4 128))
+      (list
+        (cg/c-let "shb" 'u32 (cg/c-smem-base "sh"))
+        (cg/c-let "shmb" 'u32 (cg/c-smem-base "shm"))
+        (cg/c-let "shsb" 'u32 (cg/c-smem-base "shs"))
+        (cg/c-let "tx" 'i32 (u/u32->i32 (cg/c-coord 'tid-x)))
+        (cg/c-let "bdx" 'i32 (u/u32->i32 (cg/c-coord 'bdim-x)))
+        (cg/c-let "bl" 'bool (u/dtb (u/v-u32 "dt") 0))
+        (cg/c-let "ti" 'bool (u/dtb (u/v-u32 "dt") 1))
+        (cg/c-let "bd" 'bool (u/dtb (u/v-u32 "dt") 2))
+        (cg/c-let "cnt" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "tv" 'i64 (u/i64-lit 0))
+        (cg/c-for "i" 'i32 (u/v-i32 "tx") (u/v-i32 "N") (u/v-i32 "bdx")
+          (list (u/ldi-into "tv" (u/v-u64 "tgt") (u/i32->i64 (u/v-i32 "i")) (u/v-bool "ti"))
+                (cg/c-if (cg/c-cmp 'ne 'i64 (u/v-i64 "tv") (u/v-i64 "ignore"))
+                  (list (cg/c-set "cnt" 'f32 (u/f32-add (u/v-f32 "cnt") (u/f32-lit 1.0))))
+                  nil)))
+        (u/block-sum-stmts "cnt" (u/v-f32 "cnt") (u/v-u32 "shb"))
+        (cg/c-let "inv_n" 'f32 (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 (u/v-f32 "cnt") (u/f32-lit 0.0))
+                                            (u/f32-div (u/f32-lit 1.0) (u/v-f32 "cnt")) (u/f32-lit 0.0)))
+        (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'f32 (u/v-f32 "cnt") (u/f32-lit 0.0))
+                             (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (cg/c-coord 'bid-x) (u/u32-lit 0))
+                                         (cg/c-cmp 'eq 'i32 (u/v-i32 "tx") (u/i32-lit 0))))
+          (list (cg/c-st 'global 'f32 (u/v-u64 "loss") (u/xf-nan)))
+          nil)
+        (cg/c-let "lane" 'u32 (u/u32-and (cg/c-coord 'tid-x) (u/u32-lit 31)))
+        (cg/c-let "wid" 'u32 (u/u32-shr (cg/c-coord 'tid-x) (u/u32-lit 5)))
+        (cg/c-let "nw" 'u32 (u/u32-shr (u/u32-add (cg/c-coord 'bdim-x) (u/u32-lit 31)) (u/u32-lit 5)))
+        (cg/c-let "lv" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "lg" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "row" 'i32 (u/u32->i32 (cg/c-coord 'bid-x)) (u/v-i32 "N") (u/u32->i32 (cg/c-coord 'gdim-x))
+          (list
+            (u/ldi-into "tv" (u/v-u64 "tgt") (u/i32->i64 (u/v-i32 "row")) (u/v-bool "ti"))
+            (cg/c-let "ign" 'bool (cg/c-cmp 'eq 'i64 (u/v-i64 "tv") (u/v-i64 "ignore")))
+            (cg/c-let "bad" 'bool (cg/c-binop 'bool 'bit-and (cg/c-unop 'bool 'not (u/v-bool "ign"))
+                                              (cg/c-binop 'bool 'bit-or
+                                                          (cg/c-cmp 'lt 'i64 (u/v-i64 "tv") (u/i64-lit 0))
+                                                          (cg/c-cmp 'ge 'i64 (u/v-i64 "tv") (u/i32->i64 (u/v-i32 "V"))))))
+            (cg/c-let "base" 'i64 (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "V")))
+            (cg/c-let "m" 'f32 (u/xf-neg-inf))
+            (cg/c-let "s" 'f32 (u/f32-lit 0.0))
+            (cg/c-for "j" 'i32 (u/v-i32 "tx") (u/v-i32 "V") (u/v-i32 "bdx")
+              (list (u/ldf-into "lv" (u/v-u64 "logits") (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))) (u/v-bool "bl"))
+                    (u/osm-add-stmts "m" "s" (u/v-f32 "lv"))))
+            (u/warp-osm-stmts "m" "s")
+            (cg/c-sync 0)
+            (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "lane") (u/u32-lit 0))
+              (list (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "shmb") (u/v-u32 "wid") 4) (u/v-f32 "m"))
+                    (cg/c-st 'shared 'f32 (u/smem-off (u/v-u32 "shsb") (u/v-u32 "wid") 4) (u/v-f32 "s")))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-pred-ld (cg/c-cmp 'lt 'u32 (u/v-u32 "lane") (u/v-u32 "nw"))
+                          "m" 'shared 'f32 (u/smem-off (u/v-u32 "shmb") (u/v-u32 "lane") 4) (u/xf-neg-inf))
+            (cg/c-pred-ld (cg/c-cmp 'lt 'u32 (u/v-u32 "lane") (u/v-u32 "nw"))
+                          "s" 'shared 'f32 (u/smem-off (u/v-u32 "shsb") (u/v-u32 "lane") 4) (u/f32-lit 0.0))
+            (u/warp-osm-stmts "m" "s")
+            (cg/c-if (cg/c-binop 'bool 'bit-and
+                                 (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'i32 (u/v-i32 "tx") (u/i32-lit 0))
+                                             (cg/c-unop 'bool 'not (u/v-bool "ign")))
+                                 (cg/c-cmp 'gt 'f32 (u/v-f32 "cnt") (u/f32-lit 0.0)))
+              (list (cg/c-let "xt" 'f32 (u/xf-nan))
+                    (cg/c-if (cg/c-unop 'bool 'not (u/v-bool "bad"))
+                      (list (u/ldf-into "xt" (u/v-u64 "logits") (u/i64-add (u/v-i64 "base") (u/v-i64 "tv")) (u/v-bool "bl")))
+                      nil)
+                    (cg/c-logf-ieee "lg" (u/v-f32 "s"))
+                    (cg/c-let "lse" 'f32 (u/f32-add (u/v-f32 "m") (u/v-f32 "lg")))
+                    (cg/c-atom "" 'global 'add 'f32 (u/v-u64 "loss")
+                               (u/f32-mul (u/f32-sub (u/v-f32 "lse") (u/v-f32 "xt")) (u/v-f32 "inv_n"))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "dlogits") (u/u64-lit 0))
+              (list
+                (cg/c-let "sc" 'f32 (u/f32-mul (u/v-f32 "inv_n") (u/v-f32 "gscale")))
+                (cg/c-for "j" 'i32 (u/v-i32 "tx") (u/v-i32 "V") (u/v-i32 "bdx")
+                  (list
+                    (cg/c-let "g" 'f32 (u/f32-lit 0.0))
+                    (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-unop 'bool 'not (u/v-bool "ign"))
+                                         (cg/c-unop 'bool 'not (u/v-bool "bad")))
+                      (list (u/ldf-into "lv" (u/v-u64 "logits") (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j"))) (u/v-bool "bl"))
+                            (cg/c-let "p" 'f32 (u/f32-div (cg/c-expf-ieee (u/f32-sub (u/v-f32 "lv") (u/v-f32 "m")))
+                                                          (u/v-f32 "s")))
+                            (cg/c-let "oh" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'i64 (u/i32->i64 (u/v-i32 "j")) (u/v-i64 "tv"))
+                                                             (u/f32-lit 1.0) (u/f32-lit 0.0)))
+                            (cg/c-set "g" 'f32 (u/f32-mul (u/f32-sub (u/v-f32 "p") (u/v-f32 "oh")) (u/v-f32 "sc"))))
+                      (list (cg/c-if (u/v-bool "bad") (list (cg/c-set "g" 'f32 (u/xf-nan))) nil)))
+                    (u/stf-val (u/v-u64 "dlogits") (u/i64-add (u/v-i64 "base") (u/i32->i64 (u/v-i32 "j")))
+                               (u/v-bool "bd") (u/v-f32 "g")))))
+              nil))))))
+
+  ;; Builds alien_xf_bias_act (y = act(x + bias[col]) + res).
+  (def- k-bias-act () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_bias_act"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "bias") (cg/cparam-ptr "res") (cg/cparam-ptr "y")
+            (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "N" 'i32)
+            (cg/cparam-scalar "act" 'i32) (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (list
+        (cg/c-let "col" 'i32 (u/i32-add (u/i32-mul (u/u32->i32 (cg/c-coord 'bid-x)) (u/u32->i32 (cg/c-coord 'bdim-x)))
+                                        (u/u32->i32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "col") (u/v-i32 "N")) (list (cg/c-return)) nil)
+        (cg/c-let "bv" 'f32 (u/f32-lit 0.0))
+        (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "bias") (u/u64-lit 0))
+          (list (u/ldf-into "bv" (u/v-u64 "bias") (u/i32->i64 (u/v-i32 "col")) (u/dtb (u/v-u32 "dt") 1)))
+          nil)
+        (cg/c-let "xv" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "v" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "rv" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "row" 'i32 (u/u32->i32 (cg/c-coord 'bid-y)) (u/v-i32 "M") (u/u32->i32 (cg/c-coord 'gdim-y))
+          (list
+            (cg/c-let "idx" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "N"))
+                                            (u/i32->i64 (u/v-i32 "col"))))
+            (u/ldf-into "xv" (u/v-u64 "x") (u/v-i64 "idx") (u/dtb (u/v-u32 "dt") 0))
+            (act-fwd-stmts "v" (u/f32-add (u/v-f32 "xv") (u/v-f32 "bv")) (u/v-i32 "act"))
+            (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "res") (u/u64-lit 0))
+              (list (u/ldf-into "rv" (u/v-u64 "res") (u/v-i64 "idx") (u/dtb (u/v-u32 "dt") 2))
+                    (cg/c-set "v" 'f32 (u/f32-add (u/v-f32 "v") (u/v-f32 "rv"))))
+              nil)
+            (u/stf-val (u/v-u64 "y") (u/v-i64 "idx") (u/dtb (u/v-u32 "dt") 3) (u/v-f32 "v")))))))
+
+  ;; Builds alien_xf_act_bwd (dx = dy * act'(x + bias); dbias[col] += sum_rows dx).
+  (def- k-act-bwd () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_act_bwd"
+      (list (cg/cparam-ptr "x") (cg/cparam-ptr "bias") (cg/cparam-ptr "dy")
+            (cg/cparam-ptr "dx") (cg/cparam-ptr "dbias")
+            (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "N" 'i32)
+            (cg/cparam-scalar "act" 'i32) (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (list
+        (cg/c-let "col" 'i32 (u/i32-add (u/i32-mul (u/u32->i32 (cg/c-coord 'bid-x)) (u/u32->i32 (cg/c-coord 'bdim-x)))
+                                        (u/u32->i32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "col") (u/v-i32 "N")) (list (cg/c-return)) nil)
+        (cg/c-let "bv" 'f32 (u/f32-lit 0.0))
+        (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "bias") (u/u64-lit 0))
+          (list (u/ldf-into "bv" (u/v-u64 "bias") (u/i32->i64 (u/v-i32 "col")) (u/dtb (u/v-u32 "dt") 1)))
+          nil)
+        (cg/c-let "acc" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "xv" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "dyv" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "da" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "row" 'i32 (u/u32->i32 (cg/c-coord 'bid-y)) (u/v-i32 "M") (u/u32->i32 (cg/c-coord 'gdim-y))
+          (list
+            (cg/c-let "idx" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "N"))
+                                            (u/i32->i64 (u/v-i32 "col"))))
+            (u/ldf-into "xv" (u/v-u64 "x") (u/v-i64 "idx") (u/dtb (u/v-u32 "dt") 0))
+            (u/ldf-into "dyv" (u/v-u64 "dy") (u/v-i64 "idx") (u/dtb (u/v-u32 "dt") 2))
+            (act-bwd-stmts "da" (u/f32-add (u/v-f32 "xv") (u/v-f32 "bv")) (u/v-i32 "act"))
+            (cg/c-let "g" 'f32 (u/f32-mul (u/v-f32 "dyv") (u/v-f32 "da")))
+            (cg/c-set "acc" 'f32 (u/f32-add (u/v-f32 "acc") (u/v-f32 "g")))
+            (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "dx") (u/u64-lit 0))
+              (list (u/stf-val (u/v-u64 "dx") (u/v-i64 "idx") (u/dtb (u/v-u32 "dt") 3) (u/v-f32 "g")))
+              nil)))
+        (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "dbias") (u/u64-lit 0))
+          (list (cg/c-atom "" 'global 'add 'f32 (u/ptr-off-i64 (u/v-u64 "dbias") (u/i32->i64 (u/v-i32 "col")) 4)
+                           (u/v-f32 "acc")))
+          nil))))
+
+  ;; Builds alien_xf_swiglu_fwd (scalar strided SwiGLU forward).
+  (def- k-swiglu-fwd () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_swiglu_fwd"
+      (list (cg/cparam-ptr "gate") (cg/cparam-ptr "up") (cg/cparam-ptr "y")
+            (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "F" 'i32)
+            (cg/cparam-scalar "ld_in" 'i32) (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (list
+        (cg/c-let "col" 'i32 (u/i32-add (u/i32-mul (u/u32->i32 (cg/c-coord 'bid-x)) (u/u32->i32 (cg/c-coord 'bdim-x)))
+                                        (u/u32->i32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "col") (u/v-i32 "F")) (list (cg/c-return)) nil)
+        (cg/c-let "g" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "uv" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "row" 'i32 (u/u32->i32 (cg/c-coord 'bid-y)) (u/v-i32 "M") (u/u32->i32 (cg/c-coord 'gdim-y))
+          (list
+            (cg/c-let "ii" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "ld_in"))
+                                           (u/i32->i64 (u/v-i32 "col"))))
+            (u/ldf-into "g" (u/v-u64 "gate") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 0))
+            (u/ldf-into "uv" (u/v-u64 "up") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 1))
+            (cg/c-let "sl" 'f32 (u/f32-div (u/v-f32 "g")
+                                           (u/f32-add (u/f32-lit 1.0)
+                                                      (cg/c-expf-ieee (cg/c-unop 'f32 'neg (u/v-f32 "g"))))))
+            (u/stf-val (u/v-u64 "y")
+                       (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "F")) (u/i32->i64 (u/v-i32 "col")))
+                       (u/dtb (u/v-u32 "dt") 2) (u/f32-mul (u/v-f32 "sl") (u/v-f32 "uv"))))))))
+
+  ;; Builds alien_xf_swiglu_bwd (scalar strided SwiGLU backward).
+  (def- k-swiglu-bwd () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_swiglu_bwd"
+      (list (cg/cparam-ptr "gate") (cg/cparam-ptr "up") (cg/cparam-ptr "dy")
+            (cg/cparam-ptr "dgate") (cg/cparam-ptr "dup")
+            (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "F" 'i32)
+            (cg/cparam-scalar "ld_in" 'i32) (cg/cparam-scalar "ld_out" 'i32)
+            (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (list
+        (cg/c-let "col" 'i32 (u/i32-add (u/i32-mul (u/u32->i32 (cg/c-coord 'bid-x)) (u/u32->i32 (cg/c-coord 'bdim-x)))
+                                        (u/u32->i32 (cg/c-coord 'tid-x))))
+        (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "col") (u/v-i32 "F")) (list (cg/c-return)) nil)
+        (cg/c-let "g" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "uv" 'f32 (u/f32-lit 0.0))
+        (cg/c-let "d" 'f32 (u/f32-lit 0.0))
+        (cg/c-for "row" 'i32 (u/u32->i32 (cg/c-coord 'bid-y)) (u/v-i32 "M") (u/u32->i32 (cg/c-coord 'gdim-y))
+          (list
+            (cg/c-let "c64" 'i64 (u/i32->i64 (u/v-i32 "col")))
+            (cg/c-let "ii" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "ld_in")) (u/v-i64 "c64")))
+            (cg/c-let "io" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "ld_out")) (u/v-i64 "c64")))
+            (u/ldf-into "g" (u/v-u64 "gate") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 0))
+            (u/ldf-into "uv" (u/v-u64 "up") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 1))
+            (u/ldf-into "d" (u/v-u64 "dy")
+                        (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/v-i32 "row") (u/v-i32 "F")) (u/v-i64 "c64"))
+                        (u/dtb (u/v-u32 "dt") 2))
+            (cg/c-let "den" 'f32 (u/f32-add (u/f32-lit 1.0) (cg/c-expf-ieee (cg/c-unop 'f32 'neg (u/v-f32 "g")))))
+            (cg/c-let "sg" 'f32 (u/f32-div (u/f32-lit 1.0) (u/v-f32 "den")))
+            (cg/c-let "sl" 'f32 (u/f32-div (u/v-f32 "g") (u/v-f32 "den")))
+            (cg/c-let "dsl" 'f32 (u/f32-mul (u/v-f32 "d") (u/v-f32 "uv")))
+            (u/stf-val (u/v-u64 "dgate") (u/v-i64 "io") (u/dtb (u/v-u32 "dt") 3)
+                       (u/f32-mul (u/f32-mul (u/v-f32 "dsl") (u/v-f32 "sg"))
+                                  (u/f32-fma (u/v-f32 "g") (u/f32-sub (u/f32-lit 1.0) (u/v-f32 "sg")) (u/f32-lit 1.0))))
+            (u/stf-val (u/v-u64 "dup") (u/v-i64 "io") (u/dtb (u/v-u32 "dt") 4)
+                       (u/f32-mul (u/v-f32 "d") (u/v-f32 "sl"))))))))
+
+  ;; Builds alien_xf_swiglu_fwd_v4 (vectorized 4-column-per-thread SwiGLU forward).
+  (def- k-swiglu-fwd-v4 () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_swiglu_fwd_v4"
+      (list (cg/cparam-ptr "gate") (cg/cparam-ptr "up") (cg/cparam-ptr "y")
+            (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "F" 'i32)
+            (cg/cparam-scalar "ld_in" 'i32) (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (append
+        (list
+          (cg/c-reg-array "g" 'f32 4)
+          (cg/c-reg-array "uv" 'f32 4)
+          (cg/c-reg-array "o" 'f32 4)
+          (cg/c-let "qf" 'u32 (u/u32-shr (u/i32->u32 (u/v-i32 "F")) (u/u32-lit 2)))
+          (cg/c-let "e" 'u32 (u/u32-add (u/u32-mul (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)) (cg/c-coord 'tid-x)))
+          (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "e") (u/u32-mul (u/i32->u32 (u/v-i32 "M")) (u/v-u32 "qf")))
+            (list (cg/c-return)) nil)
+          (cg/c-let "row" 'u32 (u/u32-div (u/v-u32 "e") (u/v-u32 "qf")))
+          (cg/c-let "col" 'u32 (u/u32-shl (u/u32-rem (u/v-u32 "e") (u/v-u32 "qf")) (u/u32-lit 2)))
+          (cg/c-let "ii" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "ld_in"))
+                                         (u/u32->i64 (u/v-u32 "col"))))
+          (u/h-ld4-ra (u/v-u64 "gate") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 0) "g" 0)
+          (u/h-ld4-ra (u/v-u64 "up") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 1) "uv" 0))
+        (u/unroll-stmts 0 4
+          (lambda (k)
+            (let ((gk (cg/c-ra-get 'f32 "g" k)))
+              (cg/c-ra-set "o" 'f32 k
+                           (u/f32-mul (u/f32-div gk (u/f32-add (u/f32-lit 1.0)
+                                                               (cg/c-expf-ieee (cg/c-unop 'f32 'neg gk))))
+                                      (cg/c-ra-get 'f32 "uv" k))))))
+        (list
+          (u/h-st4-ra (u/v-u64 "y")
+                      (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "F"))
+                                 (u/u32->i64 (u/v-u32 "col")))
+                      (u/dtb (u/v-u32 "dt") 2) "o" 0)))))
+
+  ;; Builds alien_xf_swiglu_bwd_v4 (vectorized 4-column-per-thread SwiGLU backward).
+  (def- k-swiglu-bwd-v4 () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "alien_xf_swiglu_bwd_v4"
+      (list (cg/cparam-ptr "gate") (cg/cparam-ptr "up") (cg/cparam-ptr "dy")
+            (cg/cparam-ptr "dgate") (cg/cparam-ptr "dup")
+            (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "F" 'i32)
+            (cg/cparam-scalar "ld_in" 'i32) (cg/cparam-scalar "ld_out" 'i32)
+            (cg/cparam-scalar "dt" 'u32))
+      nil nil nil
+      (append
+        (list
+          (cg/c-reg-array "g" 'f32 4)
+          (cg/c-reg-array "uv" 'f32 4)
+          (cg/c-reg-array "d" 'f32 4)
+          (cg/c-reg-array "dg" 'f32 4)
+          (cg/c-reg-array "du" 'f32 4)
+          (cg/c-let "qf" 'u32 (u/u32-shr (u/i32->u32 (u/v-i32 "F")) (u/u32-lit 2)))
+          (cg/c-let "e" 'u32 (u/u32-add (u/u32-mul (cg/c-coord 'bid-x) (cg/c-coord 'bdim-x)) (cg/c-coord 'tid-x)))
+          (cg/c-if (cg/c-cmp 'ge 'u32 (u/v-u32 "e") (u/u32-mul (u/i32->u32 (u/v-i32 "M")) (u/v-u32 "qf")))
+            (list (cg/c-return)) nil)
+          (cg/c-let "row" 'u32 (u/u32-div (u/v-u32 "e") (u/v-u32 "qf")))
+          (cg/c-let "col" 'u32 (u/u32-shl (u/u32-rem (u/v-u32 "e") (u/v-u32 "qf")) (u/u32-lit 2)))
+          (cg/c-let "c64" 'i64 (u/u32->i64 (u/v-u32 "col")))
+          (cg/c-let "ii" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "ld_in")) (u/v-i64 "c64")))
+          (cg/c-let "io" 'i64 (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "ld_out")) (u/v-i64 "c64")))
+          (u/h-ld4-ra (u/v-u64 "gate") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 0) "g" 0)
+          (u/h-ld4-ra (u/v-u64 "up") (u/v-i64 "ii") (u/dtb (u/v-u32 "dt") 1) "uv" 0)
+          (u/h-ld4-ra (u/v-u64 "dy")
+                      (u/i64-add (cg/c-mul-wide 'i64 'i32 (u/u32->i32 (u/v-u32 "row")) (u/v-i32 "F")) (u/v-i64 "c64"))
+                      (u/dtb (u/v-u32 "dt") 2) "d" 0))
+        (u/unroll-stmts 0 4
+          (lambda (k)
+            (let ((gk (cg/c-ra-get 'f32 "g" k))
+                  (uk (cg/c-ra-get 'f32 "uv" k))
+                  (dk (cg/c-ra-get 'f32 "d" k)))
+              (cg/c-seq
+                (list
+                  (cg/c-let "den" 'f32 (u/f32-add (u/f32-lit 1.0) (cg/c-expf-ieee (cg/c-unop 'f32 'neg gk))))
+                  (cg/c-let "sg" 'f32 (u/f32-div (u/f32-lit 1.0) (u/v-f32 "den")))
+                  (cg/c-let "sl" 'f32 (u/f32-div gk (u/v-f32 "den")))
+                  (cg/c-let "dsl" 'f32 (u/f32-mul dk uk))
+                  (cg/c-ra-set "dg" 'f32 k
+                               (u/f32-mul (u/f32-mul (u/v-f32 "dsl") (u/v-f32 "sg"))
+                                          (u/f32-fma gk (u/f32-sub (u/f32-lit 1.0) (u/v-f32 "sg")) (u/f32-lit 1.0))))
+                  (cg/c-ra-set "du" 'f32 k (u/f32-mul dk (u/v-f32 "sl"))))))))
+        (list
+          (u/h-st4-ra (u/v-u64 "dgate") (u/v-i64 "io") (u/dtb (u/v-u32 "dt") 3) "dg" 0)
+          (u/h-st4-ra (u/v-u64 "dup") (u/v-i64 "io") (u/dtb (u/v-u32 "dt") 4) "du" 0)))))
+
+  ;; Returns all 9 XFORM elementwise/softmax/xent/SwiGLU CabiKernel definitions.
+  (def emit-elem-kernels () -> (list any)
+    (list
+      (k-softmax-fwd)
+      (k-softmax-bwd)
+      (k-xent-fwd-bwd)
+      (k-bias-act)
+      (k-act-bwd)
+      (k-swiglu-fwd)
+      (k-swiglu-bwd)
+      (k-swiglu-fwd-v4)
+      (k-swiglu-bwd-v4))))

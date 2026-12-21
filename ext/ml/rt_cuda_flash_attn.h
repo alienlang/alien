@@ -10,7 +10,7 @@
 #include "rt_cuda_flash_attn_ptx.h"
 #endif
 
-/* SET_DETERMINISTIC training backward kernels (RT_FLASH_DET_SOURCE, RT_CUDA_FLASH_DET_PTX). */
+/* SET_DETERMINISTIC training backward kernels (Pure-Alien overlay RT_CUDA_FLASH_DET_PTX). */
 #include "rt_cuda_flash_det.h"
 
 /* Capture lifecycle is defined after the FlashAttention kernels. */
@@ -606,16 +606,18 @@ static bool rt_flash_train_fn(RtState *st, int fn, CUfunction *out, char *errcod
     return false;
 }
 
-/* SET_DETERMINISTIC training backward kernels of RT_CUDA_FLASH_DET_PTX (source: RT_FLASH_DET_SOURCE). */
+/* SET_DETERMINISTIC training backward kernels of RT_CUDA_FLASH_DET_PTX (emitted by emit_flash_det.aln). */
 enum {
     RT_FLASH_DET_DQ_F32, RT_FLASH_DET_DQ64, RT_FLASH_DET_DQ128, RT_FLASH_DET_DQB64, RT_FLASH_DET_DQB128,
     RT_FLASH_DET_KV64, RT_FLASH_DET_KV128, RT_FLASH_DET_KVB64, RT_FLASH_DET_KVB128, RT_FLASH_DET_NFN
 };
 
+#ifdef ALIEN_ML_HAVE_GENERATED_PTX
 static const char *const RT_FLASH_DET_FN[RT_FLASH_DET_NFN] = {
     "flash_det_dq_f32_d64", "flash_det_dq_bf16_d64", "flash_det_dq_bf16_d128", "flash_det_dq_bf16_bshd_d64",
     "flash_det_dq_bf16_bshd_d128", "flash_det_kv_bf16_d64", "flash_det_kv_bf16_d128", "flash_det_kv_bf16_bshd_d64",
     "flash_det_kv_bf16_bshd_d128"};
+#endif
 
 /* Dynamic shared memory of each deterministic kernel (bytes); each kernel traps below its own layout. */
 static int rt_flash_det_smem(int fn) {
@@ -632,6 +634,12 @@ typedef char rt_flash_det_fn_table_fits[(RT_FLASH_DET_NFN <= RT_FLASH_DET_MAX_FN
 /* The deterministic module is loaded on the first backward under SET_DETERMINISTIC 1 (outside capture, after the
  * FlashAttention module) into this session's st->cu.flash.det_mod, and unloaded at CUDA teardown. */
 static bool rt_flash_det_fn(RtState *st, int fn, CUfunction *out, char *errcode, char *errbuf, size_t errsz) {
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    (void)st; (void)fn; (void)out;
+    strcpy(errcode, "ERR_NO_CUDA");
+    snprintf(errbuf, errsz, "deterministic FlashAttention backward built without generated PTX overlay");
+    return false;
+#else
     if (st->cu.flash.det_mod && st->cu.flash.det_fn[fn]) {
         *out = st->cu.flash.det_fn[fn];
         return true;
@@ -668,6 +676,7 @@ static bool rt_flash_det_fn(RtState *st, int fn, CUfunction *out, char *errcode,
     memcpy(st->cu.flash.det_fn, fns, sizeof(fns));
     *out = fns[fn];
     return true;
+#endif
 }
 
 static bool rt_flash_zero(RtState *st, const RtSlot *slot, char *errcode, char *errbuf, size_t errsz) {

@@ -2960,18 +2960,18 @@ theorem t2 : True := trivial
          (mock-nvcc (cat base "/mock_nvcc"))
          (_wn (write-file mock-nvcc "#!/bin/sh\necho MOCK_NVCC_CALLED >&2\nexit 99\n"))
          (_cn (r13-exec (list "chmod" "755" mock-nvcc)))
-         (_wh1 (write-file (cat ptx-repo "/ext/ml/rt_cuda_ann.h")
-                 "#if 0\n---- ../../escape.cu (CUDA C reference source of RT_ANN_PTX) ----\nint x;\n#endif\n"))
-         (r-ptx1 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_ann"
+         (_wh1 (write-file (cat ptx-repo "/ext/ml/rt_cuda_w8a8.h")
+                 "#if 0\n---- ../../escape.cu (CUDA C reference source of RT_W8A8_PTX) ----\nint x;\n#endif\n"))
+         (r-ptx1 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_w8a8"
                    (list mock-nvcc runner (cat root "/tools/scripts/verify-ptx-repro.aln") ptx-repo)))
          (_c1 (r13-assert (and (not (fx= (nth 0 r-ptx1) 0))
                                (r13-contains (cat (nth 1 r-ptx1) (nth 2 r-ptx1)) "Unsafe CUDA C reference filename")
                                (not (r13-contains (nth 2 r-ptx1) "MOCK_NVCC_CALLED")))
                 "verify-ptx-repro rejects ../../escape.cu before invoking nvcc"
                 (cat (nth 1 r-ptx1) (nth 2 r-ptx1))))
-         (_wh2 (write-file (cat ptx-repo "/ext/ml/rt_cuda_ann.h")
-                 "#if 0\n---- -Xcompiler=bad.cu (CUDA C reference source of RT_ANN_PTX) ----\nint x;\n#endif\n"))
-         (r-ptx2 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_ann"
+         (_wh2 (write-file (cat ptx-repo "/ext/ml/rt_cuda_w8a8.h")
+                 "#if 0\n---- -Xcompiler=bad.cu (CUDA C reference source of RT_W8A8_PTX) ----\nint x;\n#endif\n"))
+         (r-ptx2 (r13-sh "NVCC=\"$1\" \"$2\" \"$3\" --repo \"$4\" --only rt_cuda_w8a8"
                    (list mock-nvcc runner (cat root "/tools/scripts/verify-ptx-repro.aln") ptx-repo)))
          (_c2 (r13-assert (and (not (fx= (nth 0 r-ptx2) 0))
                                (r13-contains (cat (nth 1 r-ptx2) (nth 2 r-ptx2)) "Unsafe CUDA C reference filename"))

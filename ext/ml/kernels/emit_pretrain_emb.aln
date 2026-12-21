@@ -1,0 +1,330 @@
+;;; ext/ml/kernels/emit_pretrain_emb.aln -- Pure-Alien (--caps none) GIR emitters for
+;;; the 7 sparse/lazy embedding AdamW kernels in RT_CUDA_PRETRAIN_PTX.
+
+(module emit_pretrain_emb
+  (import ptx_emit_cabi :as cg)
+  (import emit_pretrain_common :as cm)
+  (export emit-pretrain-emb-kernels)
+
+  ;; Emits alien_pt_emb_hist_push (4 params, .maxntid 32).
+  (def- emit-emb-hist-push () -> cg/CabiKernel
+    (let ((state (cg/c-var 'u64 "state")) (hist (cg/c-var 'u64 "hist"))
+          (decay (cg/c-var 'f32 "decay")) (mh (cg/c-var 'i32 "max_hist")))
+      (cg/make-cabikernel
+        "alien_pt_emb_hist_push"
+        (list (cg/cparam-ptr "state") (cg/cparam-ptr "hist")
+              (cg/cparam-scalar "decay" 'f32) (cg/cparam-scalar "max_hist" 'i32))
+        32 nil nil
+        (list
+          (cg/c-if (cg/c-binop 'bool 'bit-or
+                               (cg/c-cmp 'ne 'u32 (cg/c-coord 'tid-x) (cg/c-lit 'u32 0))
+                               (cg/c-cmp 'ne 'u32 (cg/c-coord 'bid-x) (cg/c-lit 'u32 0)))
+            (list (cg/c-return)) nil)
+          (cg/c-let "cur" 'i32 (cg/c-cast 'i32 'f32 (cg/c-ld 'f32 'global state)))
+          (cg/c-let "ebase" 'i32 (cg/c-ld 'i32 'global hist))
+          (cg/c-let "rel" 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "cur") (cg/c-var 'i32 "ebase")))
+          (cg/c-if (cg/c-binop 'bool 'bit-or
+                               (cg/c-cmp 'le 'i32 (cg/c-var 'i32 "rel") (cg/c-lit 'i32 0))
+                               (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "rel") mh))
+            (list (cg/c-return)) nil)
+          (cg/c-let "prev_cd" 'f32 (cg/c-lit 'f32 1.0))
+          (cg/c-if (cg/c-cmp 'ne 'i32 (cg/c-var 'i32 "rel") (cg/c-lit 'i32 1))
+            (list
+              (cg/c-let "poff" 'u64 (cg/c-binop 'u64 'add
+                                                (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "rel") (cg/c-lit 'i32 1))) (cg/c-lit 'u32 4))
+                                                (cg/c-lit 'u64 12)))
+              (cg/c-set "prev_cd" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add hist (cg/c-var 'u64 "poff")))))
+            nil)
+          (cg/c-let "s2" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add state (cg/c-lit 'u64 8))))
+          (cg/c-let "s3" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add state (cg/c-lit 'u64 12))))
+          (cg/c-stv 'global 'f32 4
+                    (cg/c-ptr-add hist (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "rel")) (cg/c-lit 'u32 4)))
+                    (list decay (cg/c-var 'f32 "s2") (cg/c-var 'f32 "s3")
+                          (cg/c-binop 'f32 'mul (cg/c-var 'f32 "prev_cd") decay)))))))
+
+  ;; Emits alien_pt_emb_hist_rebase (3 params, .maxntid 32).
+  (def- emit-emb-hist-rebase () -> cg/CabiKernel
+    (let ((state (cg/c-var 'u64 "state")) (hist (cg/c-var 'u64 "hist")) (mh (cg/c-var 'i32 "max_hist")))
+      (cg/make-cabikernel
+        "alien_pt_emb_hist_rebase"
+        (list (cg/cparam-ptr "state") (cg/cparam-ptr "hist") (cg/cparam-scalar "max_hist" 'i32))
+        32 nil nil
+        (list
+          (cg/c-if (cg/c-binop 'bool 'bit-or
+                               (cg/c-cmp 'ne 'u32 (cg/c-coord 'tid-x) (cg/c-lit 'u32 0))
+                               (cg/c-cmp 'ne 'u32 (cg/c-coord 'bid-x) (cg/c-lit 'u32 0)))
+            (list (cg/c-return)) nil)
+          (cg/c-let "cur" 'i32 (cg/c-cast 'i32 'f32 (cg/c-ld 'f32 'global state)))
+          (cg/c-let "ebase" 'i32 (cg/c-ld 'i32 'global hist))
+          (cg/c-let "rel" 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "cur") (cg/c-var 'i32 "ebase")))
+          (cg/c-if (cg/c-binop 'bool 'bit-and
+                               (cg/c-cmp 'gt 'i32 (cg/c-var 'i32 "rel") (cg/c-lit 'i32 0))
+                               (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "rel") mh))
+            (list (cg/c-st 'global 'i32 hist (cg/c-var 'i32 "cur"))) nil)))))
+
+  ;; Emits alien_pt_emb_dedup_clear (4 params, .maxntid 256).
+  (def- emit-emb-dedup-clear () -> cg/CabiKernel
+    (let ((fmask (cg/c-var 'u64 "fmask")) (uniq (cg/c-var 'u64 "uniq"))
+          (M (cg/c-var 'i32 "M")) (V (cg/c-var 'i32 "V")))
+      (cg/make-cabikernel
+        "alien_pt_emb_dedup_clear"
+        (list (cg/cparam-ptr "fmask") (cg/cparam-ptr "uniq")
+              (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "V" 'i32))
+        256 nil nil
+        (list
+          (cg/c-let "n" 'i32 (cg/c-ld 'i32 'global uniq))
+          (cg/c-if (cg/c-cmp 'gt 'i32 (cg/c-var 'i32 "n") M) (list (cg/c-set "n" 'i32 M)) nil)
+          (cg/c-let "tid" 'i32 (cg/c-binop 'i32 'add (cg/c-binop 'i32 'shl (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'u32 8))
+                                           (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-let "stride" 'i32 (cg/c-binop 'i32 'shl (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x)) (cg/c-lit 'u32 8)))
+          (cg/c-for "i" 'i32 (cg/c-var 'i32 "tid") (cg/c-var 'i32 "n") (cg/c-var 'i32 "stride")
+            (list
+              (cg/c-let "id" 'i32 (cg/c-ld 'i32 'global
+                                           (cg/c-ptr-add uniq (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "i") (cg/c-lit 'i32 1))) (cg/c-lit 'u32 2)))))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "id") (cg/c-lit 'i32 0))
+                                   (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "id") V))
+                (list
+                  (cg/c-let "uid" 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "id")))
+                  (cg/c-let "mask" 'u32 (cg/c-unop 'u32 'bit-not
+                                                   (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1)
+                                                               (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "uid") (cg/c-lit 'u32 31)))))
+                  (cg/c-red 'and 'b32
+                            (cg/c-ptr-add fmask (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "uid") (cg/c-lit 'u32 5))) (cg/c-lit 'u32 2)))
+                            (cg/c-bitcast 'b32 'u32 (cg/c-var 'u32 "mask"))))
+                nil)))))))
+
+  ;; Emits alien_pt_emb_dedup_mark (5 params, .maxntid 256).
+  (def- emit-emb-dedup-mark () -> cg/CabiKernel
+    (let ((ids (cg/c-var 'u64 "ids")) (fmask (cg/c-var 'u64 "fmask")) (uniq (cg/c-var 'u64 "uniq"))
+          (M (cg/c-var 'i32 "M")) (V64 (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "V"))))
+      (cg/make-cabikernel
+        "alien_pt_emb_dedup_mark"
+        (list (cg/cparam-ptr "ids") (cg/cparam-ptr "fmask") (cg/cparam-ptr "uniq")
+              (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "V" 'i32))
+        256 nil nil
+        (list
+          (cg/c-let "tid" 'i32 (cg/c-binop 'i32 'add (cg/c-binop 'i32 'shl (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-lit 'u32 8))
+                                           (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x))))
+          (cg/c-let "stride" 'i32 (cg/c-binop 'i32 'shl (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x)) (cg/c-lit 'u32 8)))
+          (cg/c-let "oldb" 'b32 (cg/c-lit 'b32 0))
+          (cg/c-let "pos" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-for "i" 'i32 (cg/c-var 'i32 "tid") M (cg/c-var 'i32 "stride")
+            (list
+              (cg/c-let "id" 'i64 (cg/c-ld 'i64 'global
+                                           (cg/c-ptr-add ids (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "i")) (cg/c-lit 'u32 3)))))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i64 (cg/c-var 'i64 "id") (cg/c-lit 'i64 0))
+                                   (cg/c-cmp 'lt 'i64 (cg/c-var 'i64 "id") V64))
+                (list
+                  (cg/c-let "uid" 'u32 (cg/c-cast 'u32 'i64 (cg/c-var 'i64 "id")))
+                  (cg/c-let "bit" 'u32 (cg/c-binop 'u32 'shl (cg/c-lit 'u32 1)
+                                                   (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "uid") (cg/c-lit 'u32 31))))
+                  (cg/c-atom "oldb" 'global 'or 'b32
+                             (cg/c-ptr-add fmask (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "uid") (cg/c-lit 'u32 5))) (cg/c-lit 'u32 2)))
+                             (cg/c-bitcast 'b32 'u32 (cg/c-var 'u32 "bit")))
+                  (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (cg/c-bitcast 'u32 'b32 (cg/c-var 'b32 "oldb")) (cg/c-var 'u32 "bit")) (cg/c-lit 'u32 0))
+                    (list
+                      (cg/c-atom "pos" 'global 'add 'u32 uniq (cg/c-lit 'u32 1))
+                      (cg/c-let "pi" 'i32 (cg/c-cast 'i32 'u32 (cg/c-var 'u32 "pos")))
+                      (cg/c-if (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "pi") M)
+                        (list (cg/c-st 'global 'i32
+                                       (cg/c-ptr-add uniq (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "pi") (cg/c-lit 'i32 1))) (cg/c-lit 'u32 2)))
+                                       (cg/c-cast 'i32 'u32 (cg/c-var 'u32 "uid"))))
+                        nil))
+                    nil))
+                nil)))))))
+
+  ;; Shared row catch-up body for lazy_catchup (mark-k0-zero = t) and lazy_flush (mark-k0-zero = nil).
+  (def- emit-row-catchup ((mark-k0-zero bool)) -> (list any)
+    (let* ((p (cg/c-var 'u64 "p")) (m (cg/c-var 'u64 "m")) (v (cg/c-var 'u64 "v")) (sh (cg/c-var 'u64 "sh"))
+          (ls (cg/c-var 'u64 "last_step")) (hist (cg/c-var 'u64 "hist"))
+          (D (cg/c-var 'i32 "D")) (omb1 (cg/c-var 'f32 "omb1")) (b2 (cg/c-var 'f32 "b2")) (eps (cg/c-var 'f32 "eps"))
+          (cur (cg/c-var 'i32 "cur")) (ebase (cg/c-var 'i32 "ebase")) (rel (cg/c-var 'i32 "rel"))
+          (id (cg/c-var 'i32 "id")) (tid (cg/c-var 'i32 "tid"))
+          (sync-mark (list (cg/c-sync 0)
+                           (cg/c-if (cg/c-cmp 'eq 'i32 tid (cg/c-lit 'i32 0))
+                             (list (cg/c-st 'global 'i32
+                                            (cg/c-ptr-add ls (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 id) (cg/c-lit 'u32 2)))
+                                            cur))
+                             nil))))
+      (list
+        (cg/c-let "k0" 'i32 (cg/c-ld 'i32 'global (cg/c-ptr-add ls (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 id) (cg/c-lit 'u32 2)))))
+        (cg/c-if (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "k0") cur)
+          (append
+            (list
+              (cg/c-let "base" 'i64 (cg/c-mul-wide 'i64 'i32 id D))
+              (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "k0") (cg/c-lit 'i32 0))
+                (list
+                  (cg/c-let "cd" 'f32 (cg/c-ld 'f32 'global
+                                               (cg/c-ptr-add hist (cg/c-binop 'u64 'add (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 rel) (cg/c-lit 'u32 4)) (cg/c-lit 'u64 12)))))
+                  (cg/c-for "j" 'i32 tid D (cg/c-lit 'i32 256)
+                    (list
+                      (cg/c-let "off" 'i64 (cg/c-binop 'i64 'add (cg/c-var 'i64 "base") (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "j"))))
+                      (cg/c-let "o4" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "off")) (cg/c-lit 'u32 2)))
+                      (cg/c-let "pv" 'f32 (cg/c-binop 'f32 'mul (cg/c-ld 'f32 'global (cg/c-ptr-add p (cg/c-var 'u64 "o4"))) (cg/c-var 'f32 "cd")))
+                      (cg/c-st 'global 'f32 (cg/c-ptr-add p (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "pv"))
+                      (cg/c-if (cg/c-cmp 'ne 'u64 sh (cg/c-lit 'u64 0))
+                        (list (cg/c-st 'global 'u16 (cg/c-ptr-add sh (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "off")) (cg/c-lit 'u32 1)))
+                                       (cg/c-f32-to-bf16 (cg/c-var 'f32 "pv"))))
+                        nil))))
+                (append
+                  (list
+                    (cg/c-let "b1" 'f32 (cg/c-binop 'f32 'sub (cg/c-lit 'f32 1.0) omb1))
+                    (cg/c-let "sb2" 'f32 (cg/c-math 'sqrt-rn b2))
+                    (cg/c-let "start" 'i32 (cg/c-select 'i32 (cg/c-cmp 'gt 'i32 (cg/c-var 'i32 "k0") ebase)
+                                                        (cg/c-binop 'i32 'add (cg/c-binop 'i32 'sub (cg/c-var 'i32 "k0") ebase) (cg/c-lit 'i32 1))
+                                                        (cg/c-lit 'i32 1)))
+                    (cg/c-let "rel1" 'i32 (cg/c-binop 'i32 'add rel (cg/c-lit 'i32 1)))
+                    (cg/c-let "hx" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "hy" 'f32 (cg/c-lit 'f32 0.0))
+                    (cg/c-let "hz" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "hw" 'f32 (cg/c-lit 'f32 0.0))
+                    (cg/c-for "j" 'i32 tid D (cg/c-lit 'i32 256)
+                      (list
+                        (cg/c-let "off" 'i64 (cg/c-binop 'i64 'add (cg/c-var 'i64 "base") (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "j"))))
+                        (cg/c-let "o4" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "off")) (cg/c-lit 'u32 2)))
+                        (cg/c-let "pv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add p (cg/c-var 'u64 "o4"))))
+                        (cg/c-let "mv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add m (cg/c-var 'u64 "o4"))))
+                        (cg/c-let "vv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add v (cg/c-var 'u64 "o4"))))
+                        (cg/c-let "sv" 'f32 (cg/c-math 'sqrt-rn (cg/c-var 'f32 "vv")))
+                        (cg/c-for "k" 'i32 (cg/c-var 'i32 "start") (cg/c-var 'i32 "rel1") (cg/c-lit 'i32 1)
+                          (list
+                            (cg/c-ldv 'global 'f32 4 (list "hx" "hy" "hz" "hw")
+                                      (cg/c-ptr-add hist (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "k")) (cg/c-lit 'u32 4))))
+                            (cg/c-set "pv" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "pv") (cg/c-var 'f32 "hx")))
+                            (cg/c-set "mv" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "mv") (cg/c-var 'f32 "b1")))
+                            (cg/c-set "vv" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "vv") b2))
+                            (cg/c-set "sv" 'f32 (cg/c-binop 'f32 'mul (cg/c-var 'f32 "sv") (cg/c-var 'f32 "sb2")))
+                            (cg/c-let "den" 'f32 (cg/c-binop 'f32 'add (cg/c-binop 'f32 'div (cg/c-var 'f32 "sv") (cg/c-var 'f32 "hz")) eps))
+                            (cg/c-set "pv" 'f32 (cg/c-fma 'f32 (cg/c-unop 'f32 'neg (cg/c-var 'f32 "hy"))
+                                                          (cg/c-binop 'f32 'div (cg/c-var 'f32 "mv") (cg/c-var 'f32 "den"))
+                                                          (cg/c-var 'f32 "pv")))))
+                        (cg/c-st 'global 'f32 (cg/c-ptr-add p (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "pv"))
+                        (cg/c-st 'global 'f32 (cg/c-ptr-add m (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "mv"))
+                        (cg/c-st 'global 'f32 (cg/c-ptr-add v (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "vv"))
+                        (cg/c-if (cg/c-cmp 'ne 'u64 sh (cg/c-lit 'u64 0))
+                          (list (cg/c-st 'global 'u16 (cg/c-ptr-add sh (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "off")) (cg/c-lit 'u32 1)))
+                                         (cg/c-f32-to-bf16 (cg/c-var 'f32 "pv"))))
+                          nil))))
+                  (if mark-k0-zero nil sync-mark))))
+            (if mark-k0-zero sync-mark nil))
+          nil))))
+
+  ;; Emits alien_pt_emb_lazy_catchup (15 params, .maxntid 256, .minnctapersm 4).
+  (def- emit-emb-lazy-catchup () -> cg/CabiKernel
+    (cg/with-minnctapersm
+      (cg/make-cabikernel
+        "alien_pt_emb_lazy_catchup"
+        (list (cg/cparam-ptr "p") (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "sh")
+              (cg/cparam-ptr "uniq") (cg/cparam-ptr "last_step") (cg/cparam-ptr "state") (cg/cparam-ptr "hist")
+              (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "D" 'i32) (cg/cparam-scalar "V" 'i32)
+              (cg/cparam-scalar "omb1" 'f32) (cg/cparam-scalar "b2" 'f32) (cg/cparam-scalar "eps" 'f32)
+              (cg/cparam-scalar "max_hist" 'i32))
+        256 nil nil
+        (list
+          (cg/c-let "cur" 'i32 (cg/c-cast 'i32 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "state"))))
+          (cg/c-let "ebase" 'i32 (cg/c-ld 'i32 'global (cg/c-var 'u64 "hist")))
+          (cg/c-let "rel" 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "cur") (cg/c-var 'i32 "ebase")))
+          (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'le 'i32 (cg/c-var 'i32 "rel") (cg/c-lit 'i32 0))
+                               (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "rel") (cg/c-var 'i32 "max_hist")))
+            (list (cg/c-return)) nil)
+          (cg/c-let "n" 'i32 (cg/c-ld 'i32 'global (cg/c-var 'u64 "uniq")))
+          (cg/c-if (cg/c-cmp 'gt 'i32 (cg/c-var 'i32 "n") (cg/c-var 'i32 "M")) (list (cg/c-set "n" 'i32 (cg/c-var 'i32 "M"))) nil)
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-for "idx" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-var 'i32 "n") (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x))
+            (list
+              (cg/c-let "id" 'i32 (cg/c-ld 'i32 'global
+                                           (cg/c-ptr-add (cg/c-var 'u64 "uniq")
+                                                         (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "idx") (cg/c-lit 'i32 1))) (cg/c-lit 'u32 2)))))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "id") (cg/c-lit 'i32 0))
+                                   (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "id") (cg/c-var 'i32 "V")))
+                (emit-row-catchup t) nil)))))
+      4))
+
+  ;; Emits alien_pt_emb_lazy_step (17 params, .maxntid 256).
+  (def- emit-emb-lazy-step () -> cg/CabiKernel
+    (let ((p (cg/c-var 'u64 "p")) (g (cg/c-var 'u64 "g")) (m (cg/c-var 'u64 "m"))
+          (v (cg/c-var 'u64 "v")) (sh (cg/c-var 'u64 "sh")) (uniq (cg/c-var 'u64 "uniq"))
+          (ls (cg/c-var 'u64 "last_step")) (state (cg/c-var 'u64 "state"))
+          (D (cg/c-var 'i32 "D")) (V-dim (cg/c-var 'i32 "V")))
+      (cg/make-cabikernel
+        "alien_pt_emb_lazy_step"
+        (list (cg/cparam-ptr "p") (cg/cparam-ptr "g") (cg/cparam-ptr "m") (cg/cparam-ptr "v")
+              (cg/cparam-ptr "sh") (cg/cparam-ptr "uniq") (cg/cparam-ptr "last_step") (cg/cparam-ptr "state")
+              (cg/cparam-scalar "M" 'i32) (cg/cparam-scalar "D" 'i32) (cg/cparam-scalar "V" 'i32)
+              (cg/cparam-scalar "decay" 'f32) (cg/cparam-scalar "omb1" 'f32) (cg/cparam-scalar "b2" 'f32)
+              (cg/cparam-scalar "omb2" 'f32) (cg/cparam-scalar "eps" 'f32) (cg/cparam-scalar "max_norm" 'f32))
+        256 nil nil
+        (list
+          (cg/c-let "clip" 'f32 (cg/c-lit 'f32 1.0))
+          (cg/c-if (cg/c-cmp 'gt 'f32 (cg/c-var 'f32 "max_norm") (cg/c-lit 'f32 0.0))
+            (list
+              (cg/c-let "c" 'f32 (cg/c-binop 'f32 'div (cg/c-var 'f32 "max_norm")
+                                             (cg/c-binop 'f32 'add (cg/c-math 'sqrt-rn (cg/c-ld 'f32 'global (cg/c-ptr-add state (cg/c-lit 'u64 4))))
+                                                         (cg/c-lit 'f32 1.0e-6))))
+              (cg/c-set "clip" 'f32 (cg/c-binop 'f32 'min-nan (cg/c-var 'f32 "c") (cg/c-lit 'f32 1.0))))
+            nil)
+          (cg/c-let "cur" 'i32 (cg/c-cast 'i32 'f32 (cg/c-ld 'f32 'global state)))
+          (cg/c-let "step_size" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add state (cg/c-lit 'u64 8))))
+          (cg/c-let "bc2s" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add state (cg/c-lit 'u64 12))))
+          (cg/c-let "n" 'i32 (cg/c-ld 'i32 'global uniq))
+          (cg/c-if (cg/c-cmp 'gt 'i32 (cg/c-var 'i32 "n") (cg/c-var 'i32 "M")) (list (cg/c-set "n" 'i32 (cg/c-var 'i32 "M"))) nil)
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-for "idx" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-var 'i32 "n") (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x))
+            (list
+              (cg/c-let "id" 'i32 (cg/c-ld 'i32 'global
+                                           (cg/c-ptr-add uniq (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-binop 'i32 'add (cg/c-var 'i32 "idx") (cg/c-lit 'i32 1))) (cg/c-lit 'u32 2)))))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "id") (cg/c-lit 'i32 0))
+                                   (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "id") V-dim))
+                (list
+                  (cg/c-let "base" 'i64 (cg/c-mul-wide 'i64 'i32 (cg/c-var 'i32 "id") D))
+                  (cg/c-for "j" 'i32 (cg/c-var 'i32 "tid") D (cg/c-lit 'i32 256)
+                    (list
+                      (cg/c-let "off" 'i64 (cg/c-binop 'i64 'add (cg/c-var 'i64 "base") (cg/c-cast 'i64 'i32 (cg/c-var 'i32 "j"))))
+                      (cg/c-let "o4" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "off")) (cg/c-lit 'u32 2)))
+                      (cg/c-let "pv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add p (cg/c-var 'u64 "o4"))))
+                      (cg/c-let "mv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add m (cg/c-var 'u64 "o4"))))
+                      (cg/c-let "vv" 'f32 (cg/c-ld 'f32 'global (cg/c-ptr-add v (cg/c-var 'u64 "o4"))))
+                      (cg/c-let "gv" 'f32 (cg/c-binop 'f32 'mul (cg/c-ld 'f32 'global (cg/c-ptr-add g (cg/c-var 'u64 "o4"))) (cg/c-var 'f32 "clip")))
+                      (cm/pt-adamw-el "pv" (cg/c-var 'f32 "gv") "mv" "vv"
+                                      (cg/c-var 'f32 "decay") (cg/c-var 'f32 "omb1") (cg/c-var 'f32 "b2")
+                                      (cg/c-var 'f32 "omb2") (cg/c-var 'f32 "eps") (cg/c-var 'f32 "step_size") (cg/c-var 'f32 "bc2s"))
+                      (cg/c-st 'global 'f32 (cg/c-ptr-add p (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "pv"))
+                      (cg/c-st 'global 'f32 (cg/c-ptr-add m (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "mv"))
+                      (cg/c-st 'global 'f32 (cg/c-ptr-add v (cg/c-var 'u64 "o4")) (cg/c-var 'f32 "vv"))
+                      (cg/c-if (cg/c-cmp 'ne 'u64 sh (cg/c-lit 'u64 0))
+                        (list (cg/c-st 'global 'u16 (cg/c-ptr-add sh (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i64 (cg/c-var 'i64 "off")) (cg/c-lit 'u32 1)))
+                                       (cg/c-f32-to-bf16 (cg/c-var 'f32 "pv"))))
+                        nil)))
+                  (cg/c-sync 0)
+                  (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-var 'i32 "tid") (cg/c-lit 'i32 0))
+                    (list (cg/c-st 'global 'i32 (cg/c-ptr-add ls (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'i32 (cg/c-var 'i32 "id")) (cg/c-lit 'u32 2)))
+                                   (cg/c-var 'i32 "cur")))
+                    nil))
+                nil)))))))
+
+  ;; Emits alien_pt_emb_lazy_flush (13 params, .maxntid 256, .minnctapersm 4).
+  (def- emit-emb-lazy-flush () -> cg/CabiKernel
+    (cg/with-minnctapersm
+      (cg/make-cabikernel
+        "alien_pt_emb_lazy_flush"
+        (list (cg/cparam-ptr "p") (cg/cparam-ptr "m") (cg/cparam-ptr "v") (cg/cparam-ptr "sh")
+              (cg/cparam-ptr "last_step") (cg/cparam-ptr "state") (cg/cparam-ptr "hist")
+              (cg/cparam-scalar "D" 'i32) (cg/cparam-scalar "V" 'i32)
+              (cg/cparam-scalar "omb1" 'f32) (cg/cparam-scalar "b2" 'f32) (cg/cparam-scalar "eps" 'f32)
+              (cg/cparam-scalar "max_hist" 'i32))
+        256 nil nil
+        (list
+          (cg/c-let "cur" 'i32 (cg/c-cast 'i32 'f32 (cg/c-ld 'f32 'global (cg/c-var 'u64 "state"))))
+          (cg/c-let "ebase" 'i32 (cg/c-ld 'i32 'global (cg/c-var 'u64 "hist")))
+          (cg/c-let "rel" 'i32 (cg/c-binop 'i32 'sub (cg/c-var 'i32 "cur") (cg/c-var 'i32 "ebase")))
+          (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'le 'i32 (cg/c-var 'i32 "rel") (cg/c-lit 'i32 0))
+                               (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "rel") (cg/c-var 'i32 "max_hist")))
+            (list (cg/c-return)) nil)
+          (cg/c-let "tid" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'tid-x)))
+          (cg/c-for "id" 'i32 (cg/c-cast 'i32 'u32 (cg/c-coord 'bid-x)) (cg/c-var 'i32 "V") (cg/c-cast 'i32 'u32 (cg/c-coord 'gdim-x))
+            (emit-row-catchup nil))))
+      4))
+
+  ;; Returns all 7 embedding lazy-AdamW CabiKernels in exact module order.
+  (def emit-pretrain-emb-kernels () -> (list any)
+    (list (emit-emb-hist-push) (emit-emb-hist-rebase) (emit-emb-dedup-clear)
+          (emit-emb-dedup-mark) (emit-emb-lazy-catchup) (emit-emb-lazy-step)
+          (emit-emb-lazy-flush))))
