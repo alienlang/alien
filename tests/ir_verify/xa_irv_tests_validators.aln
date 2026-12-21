@@ -1425,33 +1425,260 @@
         (if (null (car rr)) rr
           (cons t (cat "r5-reg=" (cdr ra) "+" (cdr rr))))))))
 
-;; Exported native validator self-test runner invoked from `tools/xa_ir_verify.aln --self-test`.
-(def xav-run-validator-tests () -> (pair bool str) !io
-  (let ((r1 (xav-vt-run-alloc-cases (xav-vt-alloc-cases-1) 0)))
+;; Build an item-name set map from a list of string keys.
+(def- xav-vt-iset ((ks list) (m map)) -> map
+  (if (null ks) m (xav-vt-iset (cdr ks) (put m (car ks) t))))
+
+;; Build a framed x86-64 MIR dump fixture for runtime call policy and arity checks.
+(def- xav-vt-rem-mir-dump ((fname str) (ngc i64) (insts list)) -> list
+  (list 'xa-air-mir-dump "rem_reg" nil nil (list (list fname ngc 80 t insts))))
+
+;; Verify one x86-64 MIR dump passes or fails with `want-sub` under `strict-p`.
+(def- xav-vt-rem-mir-chk ((label str) (dump list) (strict-p bool) (want-ok bool)
+                          (want-sub str)) -> (pair bool str)
+  (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt dump (xav-make-rt-tables-opts strict-p))
+    (cond
+      ((and want-ok ok) (cons t ""))
+      ((and (not want-ok) (not ok)
+            (or (equal want-sub "") (fx>= (string-find msg want-sub 0) 0)))
+       (cons t ""))
+      (t (cons nil (cat label " unexpected result ok=" (str ok) " msg=" msg))))))
+
+;; Run a list of `(label ok)` boolean checks, stopping on the first failure.
+(def- xav-vt-rem-bools ((xs list) (n i64)) -> (pair bool str)
+  (if (null xs)
+    (cons t (str n))
+    (let ((c (car xs)))
+      (if (nth 1 c)
+        (xav-vt-rem-bools (cdr xs) (fx+ n 1))
+        (cons nil (cat "rem-slot regression failed: " (nth 0 c)))))))
+
+;; True when T1 accepts decoded edges `edges` for AIR-L function `afn` under item set `iset`.
+(def- xav-vt-t1-ok ((afn any) (edges list) (iset map)) -> bool
+  (equal (xav-fp-check-t1-edges "f" edges (xav-fp-air-fn-targets afn (map) iset)) ""))
+
+;; Verify T1/T2 write-barrier alias resolution (`rt_rem_slot` vs `rt_rem_slot_nomut`).
+(def- xav-vt-rem-t12-cases () -> (pair bool str)
+  (let* ((is-nm (xav-vt-iset '("rt_rem_slot_nomut" "rt_alloc_clo" "rt_alloc") (map)))
+         (is-st (xav-vt-iset '("rt_rem_slot" "rt_alloc_clo" "rt_alloc") (map)))
+         (is-both (xav-vt-iset '("rt_rem_slot" "rt_rem_slot_nomut") (map)))
+         (is-ar (xav-vt-iset '("rt_rem_slot_nomut" "rt_arena_enter") (map)))
+         (is-fb (xav-vt-iset '("rt_rem_slot_nomut" "rt_fbip_vec_set") (map)))
+         (is-cp (xav-vt-iset '("rt_rem_slot_nomut" "rt_w1s_rem_compact" "rt_alloc_clo")
+                  (map)))
+         (is-cp-ar (xav-vt-iset '("rt_rem_slot_nomut" "rt_w1s_rem_compact" "rt_arena_enter")
+                     (map)))
+         (fn-clo '(func mk ((x val)) -> (val)
+                    (block b0 ((x val)) (= (c val) (h.clo.new (sym lam0) x)) (ret c))))
+         (fn-af '(func af ((x val)) -> (val)
+                   (block b0 ((x val)) (= (v val) (l.alloc.fill 24 104 x)) (ret v))))
+         (fn-wb '(func wb ((p i64) (v val)) -> (val)
+                   (block b0 ((p i64) (v val)) (l.store.wb p 16 v) (ret v))))
+         (fn-ex '(func ex ((a i64) (v i64)) -> (i64)
+                   (block b0 ((a i64) (v i64)) (call.rt (sym rt_rem_slot) a v) (ret a))))
+         (fn-al '(func al () -> (val) (block b0 () (= (v val) (l.alloc 24 104)) (ret v))))
+         (fn-id '(func id ((x i64)) -> (i64) (block b0 ((x i64)) (ret x))))
+         (fn-fg '(func fg ((a i64) (v i64)) -> (i64)
+                   (block b0 ((a i64) (v i64)) (call.rt (sym rt_rem_slot_nomut) a v) (ret a))))
+         (e-nm '((call "rt_rem_slot_nomut" 0)))
+         (e-st '((call "rt_rem_slot" 0)))
+         (e-cn '((call "rt_alloc_clo" 0) (call "rt_rem_slot_nomut" 4)))
+         (e-cs '((call "rt_alloc_clo" 0) (call "rt_rem_slot" 4)))
+         (e-an '((call "rt_alloc" 0) (call "rt_rem_slot_nomut" 4)))
+         (e-as '((call "rt_alloc" 0) (call "rt_rem_slot" 4)))
+         (e-a0 '((call "rt_alloc" 0)))
+         (t2-nm (map-keys (xav-fp-air-explicit-targets fn-ex "xfn_ex" (map) is-nm (map))))
+         (t2-st (map-keys (xav-fp-air-explicit-targets fn-ex "xfn_ex" (map) is-st (map))))
+         (t2-cp (map-keys (xav-fp-air-explicit-targets fn-ex "xfn_ex" (map) is-cp (map))))
+         (t2-both (map-keys (xav-fp-air-explicit-targets fn-ex "xfn_ex" (map) is-both (map))))
+         (t2-fg-both (xav-fp-air-explicit-targets fn-fg "xfn_fg" (map) is-both (map))))
+    (xav-vt-rem-bools
+      (list
+        (list "tgt-nomut" (equal (xav-fp-rem-slot-target is-nm) "rt_rem_slot_nomut"))
+        (list "tgt-std" (equal (xav-fp-rem-slot-target is-st) "rt_rem_slot"))
+        (list "tgt-both" (equal (xav-fp-rem-slot-target is-both) "rt_rem_slot"))
+        (list "tgt-empty" (equal (xav-fp-rem-slot-target (map)) "rt_rem_slot"))
+        (list "tgt-arena" (equal (xav-fp-rem-slot-target is-ar) "rt_rem_slot"))
+        (list "tgt-fbip" (equal (xav-fp-rem-slot-target is-fb) "rt_rem_slot"))
+        (list "tgt-compact" (equal (xav-fp-rem-slot-target is-cp) "rt_rem_slot_nomut"))
+        (list "tgt-compact-arena" (equal (xav-fp-rem-slot-target is-cp-ar) "rt_rem_slot"))
+        (list "t1-clo-nm-ok" (xav-vt-t1-ok fn-clo e-cn is-nm))
+        (list "t1-clo-nm-rej-st" (not (xav-vt-t1-ok fn-clo e-cs is-nm)))
+        (list "t1-clo-st-ok" (xav-vt-t1-ok fn-clo e-cs is-st))
+        (list "t1-clo-st-rej-nm" (not (xav-vt-t1-ok fn-clo e-cn is-st)))
+        (list "t1-clo-ar-rej-nm" (not (xav-vt-t1-ok fn-clo e-nm is-ar)))
+        (list "t1-clo-cp-ok" (xav-vt-t1-ok fn-clo e-cn is-cp))
+        (list "t1-clo-cp-ar-rej-nm" (not (xav-vt-t1-ok fn-clo e-nm is-cp-ar)))
+        (list "t1-af-nm-ok" (xav-vt-t1-ok fn-af e-an is-nm))
+        (list "t1-af-st-ok" (xav-vt-t1-ok fn-af e-as is-st))
+        (list "t1-wb-nm-ok" (xav-vt-t1-ok fn-wb e-nm is-nm))
+        (list "t1-wb-st-ok" (xav-vt-t1-ok fn-wb e-st is-st))
+        (list "t1-ex-nm-ok" (xav-vt-t1-ok fn-ex e-nm is-nm))
+        (list "t1-ex-st-ok" (xav-vt-t1-ok fn-ex e-st is-st))
+        (list "t1-al-ok" (xav-vt-t1-ok fn-al e-a0 is-nm))
+        (list "t1-al-rej-nm" (not (xav-vt-t1-ok fn-al e-nm is-nm)))
+        (list "t1-al-rej-st" (not (xav-vt-t1-ok fn-al e-st is-st)))
+        (list "t1-id-rej-nm" (not (xav-vt-t1-ok fn-id e-nm is-nm)))
+        (list "t1-id-rej-st" (not (xav-vt-t1-ok fn-id e-st is-st)))
+        (list "t1-forged-sym-nm-rej" (not (xav-vt-t1-ok fn-fg e-nm is-nm)))
+        (list "t1-forged-sym-ar-rej" (not (xav-vt-t1-ok fn-fg e-nm is-ar)))
+        (list "t1-forged-sym-st-rej" (not (xav-vt-t1-ok fn-fg e-nm is-st)))
+        (list "t2-ex-nm-ok"
+          (equal (xav-fp-check-t2-targets "f" t2-nm (put (map) "rt_rem_slot_nomut" t)) ""))
+        (list "t2-ex-nm-vanish"
+          (fx>= (string-find (xav-fp-check-t2-targets "f" t2-nm (map)) "T2 failure" 0) 0))
+        (list "t2-ex-cp-ok"
+          (equal (xav-fp-check-t2-targets "f" t2-cp (put (map) "rt_rem_slot_nomut" t)) ""))
+        (list "t2-ex-st-ok"
+          (equal (xav-fp-check-t2-targets "f" t2-st (put (map) "rt_rem_slot" t)) ""))
+        (list "t2-ex-st-vanish"
+          (fx>= (string-find (xav-fp-check-t2-targets "f" t2-st (map)) "T2 failure" 0) 0))
+        (list "t2-ex-both-st"
+          (equal (xav-fp-check-t2-targets "f" t2-both (put (map) "rt_rem_slot" t)) ""))
+        (list "t2-ex-both-no-nm"
+          (fx>= (string-find
+                  (xav-fp-check-t2-targets "f" t2-both (put (map) "rt_rem_slot_nomut" t))
+                  "T2 failure" 0) 0))
+        (list "t2-fg-both-keep-nm"
+          (and (has t2-fg-both "rt_rem_slot_nomut") (not (has t2-fg-both "rt_rem_slot")))))
+      0)))
+
+;; Verify every internal runtime helper/alias is rejected fail-closed in Tier A & Tier B MIR.
+(def- xav-vt-rem-internal-loop ((xs list) (n i64)) -> (pair bool str)
+  (if (null xs)
+    (cons t (str n))
+    (let* ((nm (car xs))
+           (dmp (xav-vt-rem-mir-dump "xfn_int_rt" 0
+                  (list '(0 "xfn_int_rt") '(18 5) '(1 5 4) '(20 0) '(4 7 0) '(4 6 0) '(4 2 0)
+                    (list 9 nm) '(1 4 5) '(19 5) '(21))))
+           (ra (xav-vt-rem-mir-chk (cat "tierA-rej-" nm) dmp nil nil
+                 "non-user-callable runtime routine"))
+           (rb (if (car ra)
+                 (xav-vt-rem-mir-chk (cat "tierB-rej-" nm) dmp t nil
+                   "non-user-callable runtime routine")
+                 ra)))
+      (cond
+        ((xav-amir-rt-callable-p nm) (cons nil (cat "internal helper callable: " nm)))
+        ((xav-amir-rt-strict-unpriv-p nm)
+         (cons nil (cat "internal helper strict-unpriv: " nm)))
+        ((null (car rb)) rb)
+        (t (xav-vt-rem-internal-loop (cdr xs) (fx+ n 1)))))))
+
+;; Build a framed MIR fixture calling `xfn_clob`, loading `args`, then calling `tgt`.
+(def- xav-vt-rem-call-dump ((fnm str) (args list) (tgt str)) -> list
+  (list 'xa-air-mir-dump "rem_reg" nil nil
+    (list
+      (list "xfn_clob" 0 80 t '((0 "xfn_clob") (4 0 7) (21)))
+      (list fnm 0 80 t
+        (append (list (list 0 fnm) '(18 5) '(1 5 4) '(20 0) '(9 "xfn_clob"))
+          (append args (list (list 9 tgt) '(1 4 5) '(19 5) '(21))))))))
+
+;; Verify public write-barrier and vector helpers' arity, Tier A/B, nogc, XMM, and NHR rules.
+(def- xav-vt-rem-mir-cases () -> (pair bool str)
+  (let* ((na (xav-rt-strict-noalloc-set))
+         (xm (xav-rt-xmm-preserve-set))
+         (d-rem-ok (xav-vt-rem-call-dump "xfn_rem_ok" '((4 7 0) (4 6 0)) "rt_rem_slot"))
+         (d-rem-bad (xav-vt-rem-call-dump "xfn_rem_bad" '((4 7 0)) "rt_rem_slot"))
+         (d-rem-nhr (xav-vt-rem-mir-dump "xfn_rem_nhr" 0
+                      '((0 "xfn_rem_nhr") (18 5) (1 5 4) (20 1515870752) (12 4 16)
+                        (3 5 -16 12) (4 7 0) (4 6 0) (9 "rt_rem_slot")
+                        (2 12 5 -16) (1 4 5) (19 5) (21))))
+         (d-wr-ok (xav-vt-rem-call-dump "xfn_wr_ok" '((4 7 0)) "rt_w1d_vec_writable"))
+         (d-wr-bad (xav-vt-rem-call-dump "xfn_wr_bad" nil "rt_w1d_vec_writable"))
+         (d-wrs-ok (xav-vt-rem-call-dump "xfn_wrs_ok" '((4 10 0)) "rt_x64_wr_slow"))
+         (d-wrs-bad (xav-vt-rem-call-dump "xfn_wrs_bad" nil "rt_x64_wr_slow"))
+         (d-wrs-jmp (xav-vt-rem-mir-dump "xfn_wrs_jmp" 0
+                      '((0 "xfn_wrs_jmp") (4 10 0) (7 "rt_x64_wr_slow"))))
+         (d-fv-ok (xav-vt-rem-call-dump "xfn_fv_ok"
+                    '((4 7 7) (4 6 0) (4 2 7)) "rt_fbip_vec_set"))
+         (d-fv-bad (xav-vt-rem-call-dump "xfn_fv_bad" '((4 7 7) (4 6 0)) "rt_fbip_vec_set"))
+         (d-ff-ok (xav-vt-rem-call-dump "xfn_ff_ok"
+                    '((4 7 7) (4 6 0) (4 2 7)) "rt_fbip_f64_vec_set"))
+         (d-ff-bad (xav-vt-rem-call-dump "xfn_ff_bad"
+                     '((4 7 7) (4 6 0)) "rt_fbip_f64_vec_set"))
+         (b0 (xav-vt-rem-bools
+               (list
+                 (list "rem-tierA" (xav-amir-rt-callable-p "rt_rem_slot"))
+                 (list "rem-tierB" (xav-amir-rt-strict-unpriv-p "rt_rem_slot"))
+                 (list "rem-nogc" (has na "rt_rem_slot"))
+                 (list "rem-xmm" (has xm "rt_rem_slot"))
+                 (list "rem-unbox" (xav-rt-i64-unbox-p "rt_rem_slot"))
+                 (list "rem-no-nhr" (not (xav-amir-rt-nhr-safe-p "rt_rem_slot" na)))
+                 (list "wr-nogc" (has na "rt_w1d_vec_writable"))
+                 (list "wr-no-nhr" (not (xav-amir-rt-nhr-safe-p "rt_w1d_vec_writable" na)))
+                 (list "wrs-nogc" (has na "rt_x64_wr_slow"))
+                 (list "wrs-no-nhr" (not (xav-amir-rt-nhr-safe-p "rt_x64_wr_slow" na)))
+                 (list "fbip-vec-gc" (not (has na "rt_fbip_vec_set")))
+                 (list "fbip-f64-gc" (not (has na "rt_fbip_f64_vec_set"))))
+               0))
+         (chks (list
+                 (xav-vt-rem-mir-chk "rem-ok-A" d-rem-ok nil t "")
+                 (xav-vt-rem-mir-chk "rem-ok-B" d-rem-ok t t "")
+                 (xav-vt-rem-mir-chk "rem-bad-arity" d-rem-bad nil nil "call-clobbered")
+                 (xav-vt-rem-mir-chk "rem-nhr-rej" d-rem-nhr nil nil "")
+                 (xav-vt-rem-mir-chk "wr-ok-A" d-wr-ok nil t "")
+                 (xav-vt-rem-mir-chk "wr-ok-B" d-wr-ok t t "")
+                 (xav-vt-rem-mir-chk "wr-bad-arity" d-wr-bad nil nil "call-clobbered")
+                 (xav-vt-rem-mir-chk "wrs-ok-A" d-wrs-ok nil t "")
+                 (xav-vt-rem-mir-chk "wrs-ok-B" d-wrs-ok t t "")
+                 (xav-vt-rem-mir-chk "wrs-bad-r10" d-wrs-bad nil nil "call-clobbered")
+                 (xav-vt-rem-mir-chk "wrs-bad-tail" d-wrs-jmp nil nil "tail jump")
+                 (xav-vt-rem-mir-chk "fv-ok-A" d-fv-ok nil t "")
+                 (xav-vt-rem-mir-chk "fv-ok-B" d-fv-ok t t "")
+                 (xav-vt-rem-mir-chk "fv-bad-arity" d-fv-bad nil nil "call-clobbered")
+                 (xav-vt-rem-mir-chk "ff-ok-A" d-ff-ok nil t "")
+                 (xav-vt-rem-mir-chk "ff-ok-B" d-ff-ok t t "")
+                 (xav-vt-rem-mir-chk "ff-bad-arity" d-ff-bad nil nil "call-clobbered")))
+         (internals '("rt_rem_slot_nomut" "rt_w1s_rem_compact" "rt_w1s_rem_try_grow"
+                      "rt_w1s_rem_grow_and_push" "rt_w1s_rem_grow_and_push_nomut"
+                      "rt_w1d_arena_epoch_get" "rt_w1d_vec_alloc" "rt_w1d_vec_alloc_noar"
+                      "rt_w1d_vec_writable_noar" "rt_w1s_fbip_vec_set_ar"
+                      "rt_w1s_fbip_vec_set_old" "rt_w1d_fbip_f64_vec_set_ar"
+                      "rt_w1d_strbuf_alloc" "rt_w1d_strbuf_alloc_arena_slow")))
+    (if (null (car b0))
+      b0
+      (let ((c-err (xav-vt-rem-check-list chks)))
+        (if (null (car c-err))
+          c-err
+          (xav-vt-rem-internal-loop internals 0))))))
+
+;; Return the first failing `(ok . msg)` result in `xs`, or `(t . "")`.
+(def- xav-vt-rem-check-list ((xs list)) -> (pair bool str)
+  (cond
+    ((null xs) (cons t ""))
+    ((null (car (car xs))) (car xs))
+    (t (xav-vt-rem-check-list (cdr xs)))))
+
+;; Combined write-barrier alias and runtime-helper metadata regression suite.
+(def- xav-vt-run-rem-slot-regressions () -> (pair bool str)
+  (let ((r1 (xav-vt-rem-t12-cases)))
     (if (null (car r1)) r1
-      (let ((r2 (xav-vt-run-alloc-cases (xav-vt-alloc-cases-2) 0)))
+      (let ((r2 (xav-vt-rem-mir-cases)))
         (if (null (car r2)) r2
-          (let ((r3 (xav-vt-run-alloc-cases (xav-vt-alloc-cases-3) 0)))
-            (if (null (car r3)) r3
-              (let ((r4 (xav-vt-run-reshape-cases (xav-vt-reshape-cases-1) 0)))
-                (if (null (car r4)) r4
-                  (let ((r5 (xav-vt-run-reshape-cases (xav-vt-reshape-cases-2) 0)))
-                    (if (null (car r5)) r5
-                      (let ((r6 (xav-vt-run-scaling)))
-                        (if (null (car r6)) r6
-                          (let ((r7 (xav-vt-run-audit-regressions)))
-                            (if (null (car r7)) r7
-                              (let ((r8 (xav-vt-run-r2-regressions)))
-                                (if (null (car r8)) r8
-                                  (let ((r9 (xav-vt-run-r3-regressions)))
-                                    (if (null (car r9)) r9
-                                      (let ((r10 (xav-vt-run-r4-regressions)))
-                                        (if (null (car r10)) r10
-                                          (let ((r11 (xav-vt-run-r5-regressions)))
-                                            (if (null (car r11)) r11
-                                              (cons t (cat "validators PASS: " (cdr r1) " + " (cdr r2) " + " (cdr r3)
-                                                           " + " (cdr r4) " + " (cdr r5) " + " (cdr r6) " + " (cdr r7)
-                                                           " + " (cdr r8) " + " (cdr r9) " + " (cdr r10) " + " (cdr r11))))))))))))))))))))))))))
+          (cons t (cat "rem-reg=t12:" (cdr r1) "+int:" (cdr r2))))))))
+
+;; Format the validator self-test pass summary from a list of `(ok . detail)` results.
+(def- xav-vt-join-pass ((xs list) (acc str)) -> str
+  (if (null xs) acc (xav-vt-join-pass (cdr xs) (cat acc " + " (cdr (car xs))))))
+
+;; Exported validator self-test runner invoked by `tools/xa_ir_verify.aln --self-test`.
+(def xav-run-validator-tests () -> (pair bool str) !io
+  (let* ((rs (list (xav-vt-run-alloc-cases (xav-vt-alloc-cases-1) 0)
+                   (xav-vt-run-alloc-cases (xav-vt-alloc-cases-2) 0)
+                   (xav-vt-run-alloc-cases (xav-vt-alloc-cases-3) 0)
+                   (xav-vt-run-reshape-cases (xav-vt-reshape-cases-1) 0)
+                   (xav-vt-run-reshape-cases (xav-vt-reshape-cases-2) 0)
+                   (xav-vt-run-scaling)
+                   (xav-vt-run-audit-regressions)
+                   (xav-vt-run-r2-regressions)
+                   (xav-vt-run-r3-regressions)
+                   (xav-vt-run-r4-regressions)
+                   (xav-vt-run-r5-regressions)
+                   (xav-vt-run-rem-slot-regressions)))
+         (err (xav-vt-rem-check-list rs)))
+    (if (null (car err))
+      err
+      (cons t (cat "validators PASS: " (xav-vt-join-pass (cdr rs) (cdr (car rs))))))))
 
 ;; Expected rejection reasons for `fs-stack` Tier-2 negative MIR cases.
 (def xav-air-neg-expected-fs-stack () -> xai-str-pair-list
