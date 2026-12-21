@@ -1,0 +1,436 @@
+;;; ext/ml/diffusion/ad_cublaslt.aln -- Pure-Alien cuBLASLt Plan Cache & GEMM Wrappers.
+;;;
+;;; Mirrors ad_cublaslt.cuh: alignment-checked heuristics, deterministic & autotuned plan caching
+;;; inside ENG_LT_TAB, lossless FP32 strip fallback, BF16->FP32 split projections, and VAE mid-attn.
+
+(module ad_cublaslt
+  (import ad_cuda_ffi :as cu)
+  (import ad_state :as st)
+  (export ad-lt-clear ad-lt-gemm-bf16 ad-lt-gemm-bf16-to-f32 ad-lt-gemm-scores ad-lt-gemm-pv)
+
+  ;; CUDA / cuBLASLt enum constants (CUDA 12/13 ABI).
+  (def- CUDA_R_32F () -> i64 0)
+  (def- CUDA_R_16BF () -> i64 14)
+  (def- CUBLAS_COMPUTE_32F () -> i64 68)
+  (def- CUBLAS_OP_N () -> i64 0)
+  (def- CUBLAS_OP_T () -> i64 1)
+  (def- DESC_TRANSA () -> i64 3)
+  (def- DESC_TRANSB () -> i64 4)
+  (def- DESC_EPI () -> i64 7)
+  (def- DESC_BIAS_PTR () -> i64 8)
+  (def- DESC_BIAS_DT () -> i64 26)
+  (def- EPI_DEFAULT () -> i64 1)
+  (def- EPI_BIAS () -> i64 4)
+  (def- EPI_GELU_BIAS () -> i64 36)
+  (def- PREF_MAX_WS () -> i64 1)
+
+  ;; Returns pointer alignment capped at 256 bytes (256 for 0).
+  (def- ptr-align ((p int)) -> i64
+    (cond
+      ((= p 0) 256)
+      ((= (mod p 256) 0) 256)
+      ((= (mod p 128) 0) 128)
+      ((= (mod p 64) 0) 64)
+      ((= (mod p 32) 0) 32)
+      ((= (mod p 16) 0) 16)
+      ((= (mod p 8) 0) 8)
+      ((= (mod p 4) 0) 4)
+      ((= (mod p 2) 0) 2)
+      (t 1)))
+
+  ;; Clears cached cuBLASLt plans and autotune counter.
+  (def ad-lt-clear ((eng int)) -> i64 !ffi
+    (ffi-write-i32 eng (st/ENG_LT_CNT) 0)
+    (ffi-write-i64 eng (st/ENG_LT_AUTOTUNE) 0)
+    (cu/c-memset (+ eng (st/ENG_LT_TAB)) 0 (fx* (st/LT_MAX_SLOTS) (st/LT_SLOT_BYTES))) 0)
+
+  ;; Checks algo minimum A/B/C/D alignment requirements against actual pointer alignments.
+  (def- algo-align-ok? ((algo int) (aa i64) (ab i64) (ac i64) (ad i64) (tmp int)) -> bool !ffi
+    (let ((r0 (cu/c-lt-algo-cap algo 16 tmp 4 (+ tmp 16))) (ma (ffi-read-u32 tmp 0))
+          (r1 (cu/c-lt-algo-cap algo 17 (+ tmp 4) 4 (+ tmp 16))) (mb (ffi-read-u32 tmp 4))
+          (r2 (cu/c-lt-algo-cap algo 18 (+ tmp 8) 4 (+ tmp 16))) (mc (ffi-read-u32 tmp 8))
+          (r3 (cu/c-lt-algo-cap algo 19 (+ tmp 12) 4 (+ tmp 16))) (md (ffi-read-u32 tmp 12)))
+      (and (fx= r0 0) (fx= r1 0) (fx= r2 0) (fx= r3 0)
+           (fx>= aa ma) (fx>= ab mb) (fx>= ac mc) (fx>= ad md))))
+
+  ;; Collects up to max-v alignment- and workspace-verified heuristic indices into out-idxs[0..max-v-1].
+  (def- collect-valid-heur ((lt int) (desc int) (a-desc int) (b-desc int) (c-desc int) (d-desc int)
+                            (res int) (i i64) (ret i64) (ws-cap i64)
+                            (aa i64) (ab i64) (ac i64) (ad i64) (chk int)
+                            (out-idxs int) (nv i64) (stop-first bool)) -> i64 !ffi
+    (if (or (fx>= i ret) (and stop-first (fx> nv 0))) nv
+      (let* ((ri (+ res (fx* i 96))) (st-r (ffi-read-i32 ri 72)) (ws-r (ffi-read-u64 ri 64)))
+        (if (or (not (fx= st-r 0)) (> ws-r ws-cap))
+          (collect-valid-heur lt desc a-desc b-desc c-desc d-desc res (fx+ i 1) ret ws-cap aa ab ac ad chk out-idxs nv stop-first)
+          (let ((cr (cu/c-lt-algo-check lt desc a-desc b-desc c-desc d-desc ri chk)))
+            (if (and (fx= cr 0) (fx= (ffi-read-i32 chk 72) 0)
+                     (<= (ffi-read-u64 chk 64) ws-cap)
+                     (algo-align-ok? ri aa ab ac ad (+ chk 96)))
+              (progn
+                (ffi-write-i32 out-idxs (fx* nv 4) i)
+                (ffi-write-u64 ri 64 (ffi-read-u64 chk 64))
+                (collect-valid-heur lt desc a-desc b-desc c-desc d-desc res (fx+ i 1) ret ws-cap aa ab ac ad chk out-idxs (fx+ nv 1) stop-first))
+              (collect-valid-heur lt desc a-desc b-desc c-desc d-desc res (fx+ i 1) ret ws-cap aa ab ac ad chk out-idxs nv stop-first)))))))
+
+  ;; Times one heuristic candidate over rep-n iterations; returns min ms or 1e30 on error.
+  (def- time-cand-reps ((eng int) (lt int) (desc int) (aD int) (bD int) (cD int) (dD int)
+                        (W int) (X int) (Y int) (al-p int) (be-p int) (b1 i64) (yb i64)
+                        (algo int) (ws int) (wsz i64) (ev0 int) (ev1 int) (st int)
+                        (rep i64) (best f64)) -> f64 !ffi
+    (if (fx>= rep 3) best
+      (let* ((z0 (if (fx= b1 1) (cu/cu-memset-async Y 0 yb st) 0))
+             (r0 (if (fx= z0 0) (cu/cu-ev-rec ev0 st) z0))
+             (r1 (if (fx= r0 0) (cu/c-lt-matmul lt desc al-p W aD X bD be-p Y cD Y dD algo ws wsz st) r0))
+             (r2 (if (fx= r1 0) (cu/cu-ev-rec ev1 st) r1))
+             (r3 (if (fx= r2 0) (cu/cu-ev-sync ev1) r2)))
+        (if (not (fx= r3 0)) 1.0e30
+          (let ((ms (cu/cu-ev-ms-at (+ eng (st/ENG_EV_SCR)) ev0 ev1)))
+            (if (or (not (fx= (car ms) 0)) (not (f64> (cdr ms) 0.0)) (not (f64< (cdr ms) 1.0e20)))
+              1.0e30
+              (time-cand-reps eng lt desc aD bD cD dD W X Y al-p be-p b1 yb algo ws wsz ev0 ev1 st
+                              (fx+ rep 1) (if (f64< (cdr ms) best) (cdr ms) best))))))))
+
+  ;; Benchmarks verified heuristic candidates [c..nv-1] on stream; returns best index in res[] or -1.
+  (def- autotune-cands ((eng int) (lt int) (desc int) (aD int) (bD int) (cD int) (dD int)
+                        (W int) (X int) (Y int) (al-p int) (be-p int) (b1 i64) (yb i64)
+                        (res int) (idxs int) (c i64) (nv i64) (ws int) (ev0 int) (ev1 int) (st int)
+                        (best-idx i64) (best-ms f64)) -> i64 !ffi
+    (if (fx>= c nv) best-idx
+      (let* ((idx (ffi-read-i32 idxs (fx* c 4)))
+             (ri (+ res (fx* idx 96)))
+             (wsz (ffi-read-i64 ri 64))
+             (w0 (if (fx= b1 1) (cu/cu-memset-async Y 0 yb st) 0))
+             (w1 (if (fx= w0 0) (cu/c-lt-matmul lt desc al-p W aD X bD be-p Y cD Y dD ri ws wsz st) w0))
+             (w2 (if (fx= w1 0) (cu/c-lt-matmul lt desc al-p W aD X bD be-p Y cD Y dD ri ws wsz st) w1))
+             (w3 (if (fx= w2 0) (cu/cu-stream-sync st) w2))
+             (cms (if (fx= w3 0)
+                    (time-cand-reps eng lt desc aD bD cD dD W X Y al-p be-p b1 yb ri ws wsz ev0 ev1 st 0 1.0e30)
+                    1.0e30)))
+        (if (f64< cms best-ms)
+          (autotune-cands eng lt desc aD bD cD dD W X Y al-p be-p b1 yb res idxs (fx+ c 1) nv ws ev0 ev1 st idx cms)
+          (autotune-cands eng lt desc aD bD cD dD W X Y al-p be-p b1 yb res idxs (fx+ c 1) nv ws ev0 ev1 st best-idx best-ms)))))
+
+  ;; Queries heuristics using zero-alloc engine scratch ENG_LT_HEUR_SCR (zero calloc/free during warmup & graph capture).
+  (def- pick-heur-plan ((eng int) (desc int) (aD int) (bD int) (cD int) (dD int)
+                        (pA int) (pB int) (pC int) (pD int) (out-algo int)
+                        (can-at bool) (al-p int) (be-p int) (b1 i64) (yb i64) (st int)) -> (pair bool i64) !ffi
+    (let* ((lt (ffi-read-u64 eng (st/ENG_LT_H)))
+           (ws-cap (ffi-read-i64 eng (st/ENG_LT_WS_CAP)))
+           (max-req (if can-at 16 8))
+           (scr (+ eng (st/ENG_LT_HEUR_SCR))))
+      (cu/c-memset scr 0 1920)
+      (let* ((pref-p scr) (ws-p (+ scr 8)) (ret-p (+ scr 16))
+             (res (+ scr 32)) (chk (+ scr 1568)) (idxs (+ scr 1728))
+             (r0 (cu/c-lt-pref-new pref-p)) (pref (ffi-read-u64 pref-p 0)))
+        (ffi-write-u64 ws-p 0 ws-cap)
+        (let* ((rs (if (fx= r0 0) (cu/c-lt-pref-set pref (PREF_MAX_WS) ws-p 8) r0))
+               (r1 (if (fx= rs 0) (cu/c-lt-heur lt desc aD bD cD dD pref max-req res ret-p) -1))
+               (ret (if (fx= r1 0) (ffi-read-i32 ret-p 0) 0))
+               (nv (if (fx> ret 0)
+                     (collect-valid-heur lt desc aD bD cD dD res 0 ret ws-cap
+                                         (ptr-align pA) (ptr-align pB) (ptr-align pC) (ptr-align pD)
+                                         chk idxs 0 (not can-at)) 0))
+               (chosen
+                 (cond
+                   ((fx<= nv 0) -1)
+                   ((or (not can-at) (fx<= nv 1)) (ffi-read-i32 idxs 0))
+                   (t
+                    (let* ((e0 (cu/cu-ev-new 0))
+                           (e1 (if (fx= (car e0) 0) (cu/cu-ev-new 0) (cons -1 0)))
+                           (bi (if (fx= (car e1) 0)
+                                 (autotune-cands eng lt desc aD bD cD dD pA pB pD al-p be-p b1 yb
+                                                 res idxs 0 nv (ffi-read-u64 eng (st/ENG_LT_WS))
+                                                 (cdr e0) (cdr e1) st -1 1.0e30)
+                                 -1)))
+                      (if (fx= b1 1) (cu/cu-memset-async pD 0 yb st))
+                      (if (fx= (car e0) 0) (cu/cu-ev-del (cdr e0)))
+                      (if (fx= (car e1) 0) (cu/cu-ev-del (cdr e1)))
+                      (if (fx>= bi 0)
+                        (progn (ffi-write-i64 eng (st/ENG_LT_AUTOTUNE)
+                                              (fx+ (ffi-read-i64 eng (st/ENG_LT_AUTOTUNE)) 1)) bi)
+                        (ffi-read-i32 idxs 0))))))
+               (ans (if (fx>= chosen 0)
+                      (let ((ri (+ res (fx* chosen 96))))
+                        (cu/c-memcpy out-algo ri 64)
+                        (cons t (ffi-read-i64 ri 64)))
+                      (cons nil 0))))
+          (if (not (= pref 0)) (cu/c-lt-pref-del pref)) ans))))
+
+  ;; Deterministic first-valid heuristic helper for non-autotuned paths.
+  (def- pick-valid-heur ((eng int) (desc int) (aD int) (bD int) (cD int) (dD int)
+                         (pA int) (pB int) (pC int) (pD int) (out-algo int)) -> (pair bool i64) !ffi
+    (pick-heur-plan eng desc aD bD cD dD pA pB pC pD out-algo nil 0 0 0 0 0))
+
+  ;; LT cache slot layout (176B) in power-of-2 open-addressed hash table (512 slots, mask 511):
+  ;; [0..87] key: 11*i64 (M, N, K, ldx, ldy, d_dt, epi, beta1, aa, ab, acd)
+  ;; [88] flags (0=empty, bit0=valid, bit1=f32_fallback), [96] ws_bytes, [104..167] algo[64].
+  (def- lt-mix ((h i64) (v i64)) -> i64
+    (fxand (fx* (fxxor h (fxand v 536870911)) 16777619) 1073741823))
+
+  (def- lt-hash ((m i64) (n i64) (k i64) (ldx i64) (ldy i64) (ddt i64)
+                 (epi i64) (b1 i64) (aa i64) (ab i64) (acd i64)) -> i64
+    (let* ((h0 (lt-mix 216613626 m)) (h1 (lt-mix h0 n)) (h2 (lt-mix h1 k))
+           (h3 (lt-mix h2 ldx)) (h4 (lt-mix h3 ldy)) (h5 (lt-mix h4 ddt))
+           (h6 (lt-mix h5 epi)) (h7 (lt-mix h6 b1)) (h8 (lt-mix h7 aa))
+           (h9 (lt-mix h8 ab)) (h10 (lt-mix h9 acd)))
+      (fxand (fxxor h10 (fxshr h10 9)) 511)))
+
+  (def- lt-key-match? ((sl int) (m i64) (n i64) (k i64) (ldx i64) (ldy i64) (ddt i64)
+                       (epi i64) (b1 i64) (aa i64) (ab i64) (acd i64)) -> bool !ffi
+    (and (fx= (ffi-read-i64 sl 0) m) (fx= (ffi-read-i64 sl 8) n) (fx= (ffi-read-i64 sl 16) k)
+         (fx= (ffi-read-i64 sl 24) ldx) (fx= (ffi-read-i64 sl 32) ldy) (fx= (ffi-read-i64 sl 40) ddt)
+         (fx= (ffi-read-i64 sl 48) epi) (fx= (ffi-read-i64 sl 56) b1) (fx= (ffi-read-i64 sl 64) aa)
+         (fx= (ffi-read-i64 sl 72) ab) (fx= (ffi-read-i64 sl 80) acd)))
+
+  ;; O(1) open-addressed lookup in ENG_LT_TAB; stops at first empty slot (flags==0).
+  (def- lt-probe-find ((eng int) (idx i64) (step i64) (m i64) (n i64) (k i64) (ldx i64) (ldy i64)
+                       (ddt i64) (epi i64) (b1 i64) (aa i64) (ab i64) (acd i64)) -> int !ffi
+    (if (fx>= step (st/LT_MAX_SLOTS)) 0
+      (let* ((sl (+ eng (fx+ (st/ENG_LT_TAB) (fx* idx (st/LT_SLOT_BYTES)))))
+             (fl (ffi-read-i64 sl 88)))
+        (cond
+          ((fx= fl 0) 0)
+          ((lt-key-match? sl m n k ldx ldy ddt epi b1 aa ab acd) sl)
+          (t (lt-probe-find eng (fxand (fx+ idx 1) 511) (fx+ step 1) m n k ldx ldy ddt epi b1 aa ab acd))))))
+
+  (def- lt-cache-find ((eng int) (m i64) (n i64) (k i64) (ldx i64) (ldy i64)
+                       (ddt i64) (epi i64) (b1 i64) (aa i64) (ab i64) (acd i64)) -> int !ffi
+    (lt-probe-find eng (lt-hash m n k ldx ldy ddt epi b1 aa ab acd) 0 m n k ldx ldy ddt epi b1 aa ab acd))
+
+  ;; O(1) open-addressed insert into ENG_LT_TAB (keeps <= 384 entries so load factor <= 0.75).
+  (def- lt-probe-store ((eng int) (idx i64) (step i64) (m i64) (n i64) (k i64) (ldx i64) (ldy i64)
+                        (ddt i64) (epi i64) (b1 i64) (aa i64) (ab i64) (acd i64) (fb bool) (ws i64) (algo int)) -> i64 !ffi
+    (if (fx>= step (st/LT_MAX_SLOTS)) 0
+      (let* ((sl (+ eng (fx+ (st/ENG_LT_TAB) (fx* idx (st/LT_SLOT_BYTES)))))
+             (fl (ffi-read-i64 sl 88)))
+        (cond
+          ((fx= fl 0)
+           (ffi-write-i64 sl 0 m) (ffi-write-i64 sl 8 n) (ffi-write-i64 sl 16 k)
+           (ffi-write-i64 sl 24 ldx) (ffi-write-i64 sl 32 ldy) (ffi-write-i64 sl 40 ddt)
+           (ffi-write-i64 sl 48 epi) (ffi-write-i64 sl 56 b1) (ffi-write-i64 sl 64 aa)
+           (ffi-write-i64 sl 72 ab) (ffi-write-i64 sl 80 acd)
+           (ffi-write-i64 sl 88 (if fb 3 1)) (ffi-write-i64 sl 96 ws)
+           (if (not fb) (cu/c-memcpy (+ sl 104) algo 64))
+           (ffi-write-i32 eng (st/ENG_LT_CNT) (fx+ (ffi-read-i32 eng (st/ENG_LT_CNT)) 1)) 0)
+          ((lt-key-match? sl m n k ldx ldy ddt epi b1 aa ab acd) 0)
+          (t (lt-probe-store eng (fxand (fx+ idx 1) 511) (fx+ step 1) m n k ldx ldy ddt epi b1 aa ab acd fb ws algo))))))
+
+  (def- lt-cache-store ((eng int) (m i64) (n i64) (k i64) (ldx i64) (ldy i64) (ddt i64)
+                        (epi i64) (b1 i64) (aa i64) (ab i64) (acd i64) (fb bool) (ws i64) (algo int)) -> i64 !ffi
+    (if (fx>= (ffi-read-i32 eng (st/ENG_LT_CNT)) 384) 0
+      (lt-probe-store eng (lt-hash m n k ldx ldy ddt epi b1 aa ab acd) 0 m n k ldx ldy ddt epi b1 aa ab acd fb ws algo)))
+
+  ;; Checked desc-set helper for (OP_T, OP_N) + optional BF16 bias epilogue.
+  (def- set-desc-tn-epi ((opD int) (tmp int) (eff-epi i64) (bias int)) -> i64 !ffi
+    (ffi-write-i32 tmp 0 (CUBLAS_OP_T))
+    (let* ((s0 (cu/c-lt-desc-set opD (DESC_TRANSA) tmp 4))
+           (_1 (ffi-write-i32 tmp 4 (CUBLAS_OP_N)))
+           (s1 (if (fx= s0 0) (cu/c-lt-desc-set opD (DESC_TRANSB) (+ tmp 4) 4) s0))
+           (_2 (ffi-write-i32 tmp 8 (cond ((fx= eff-epi (cu/AD_EPI_BIAS)) (EPI_BIAS))
+                                          ((fx= eff-epi (cu/AD_EPI_GELU_BIAS)) (EPI_GELU_BIAS))
+                                          (t (EPI_DEFAULT)))))
+           (s2 (if (fx= s1 0) (cu/c-lt-desc-set opD (DESC_EPI) (+ tmp 8) 4) s1)))
+      (if (and (fx= s2 0) (not (= bias 0)) (not (fx= eff-epi (cu/AD_EPI_NONE))))
+        (progn
+          (ffi-write-u64 tmp 16 bias)
+          (let* ((s3 (cu/c-lt-desc-set opD (DESC_BIAS_PTR) (+ tmp 16) 8))
+                 (_3 (ffi-write-i32 tmp 24 (CUDA_R_16BF))))
+            (if (fx= s3 0) (cu/c-lt-desc-set opD (DESC_BIAS_DT) (+ tmp 24) 4) s3)))
+        s2)))
+
+  ;; Executes lossless FP32 strip fallback for BF16 row-major GEMM when cuBLASLt BF16 heuristic unavailable.
+  (def- gemm-f32-strip-go ((eng int) (X int) (W int) (bias int) (Y int) (M i64) (N i64) (K i64)
+                           (ldx i64) (ldy i64) (epi-mode i64) (m0 i64) (max-rows i64)
+                           (fDesc int) (scr int) (stream int)) -> i64 !ffi
+    (if (fx>= m0 M) 0
+      (let* ((rem (fx- M m0)) (mr (if (fx< max-rows rem) max-rows rem))
+             (lt (ffi-read-u64 eng (st/ENG_LT_H)))
+             (strip (ffi-read-u64 eng (st/ENG_LT_F32)))
+             (ws (ffi-read-u64 eng (st/ENG_LT_WS)))
+             (xb (+ X (fx* (fx* m0 ldx) 2)))
+             (yb (+ Y (fx* (fx* m0 ldy) 2)))
+             (fa-p scr) (fb-p (+ scr 8)) (fd-p (+ scr 16)) (al-p (+ scr 24)) (be-p (+ scr 28)) (algo (+ scr 32))
+             (_z (progn (ffi-write-u64 fa-p 0 0) (ffi-write-u64 fb-p 0 0) (ffi-write-u64 fd-p 0 0)))
+             (r0 (cu/c-lt-lay-new fa-p (CUDA_R_16BF) K N K))
+             (r1 (if (fx= r0 0) (cu/c-lt-lay-new fb-p (CUDA_R_16BF) K mr ldx) r0))
+             (r2 (if (fx= r1 0) (cu/c-lt-lay-new fd-p (CUDA_R_32F) N mr N) r1))
+             (fa (ffi-read-u64 fa-p 0)) (fb (ffi-read-u64 fb-p 0)) (fd (ffi-read-u64 fd-p 0)))
+        (ffi-write-f32 al-p 0 1.0) (ffi-write-f32 be-p 0 0.0)
+        (let* ((hr (if (fx= r2 0) (pick-valid-heur eng fDesc fa fb fd fd W xb strip strip algo) (cons nil 0)))
+               (mr-rc (if (fx= r2 0)
+                        (cu/c-lt-matmul lt fDesc al-p W fa xb fb be-p strip fd strip fd
+                                        (if (car hr) algo 0) (if (car hr) ws 0) (if (car hr) (cdr hr) 0) stream)
+                        r2)))
+          (cu/c-lt-lay-del fa) (cu/c-lt-lay-del fb) (cu/c-lt-lay-del fd)
+          (if (not (fx= mr-rc 0)) 999
+            (let* ((el (fx* mr N)) (bl0 (fx/ (fx+ el 255) 256)) (blks (if (fx> bl0 65535) 65535 bl0)))
+              (st/ad-karg-u64 eng 0 strip) (st/ad-karg-u64 eng 1 bias) (st/ad-karg-u64 eng 2 yb)
+              (st/ad-karg-u64 eng 3 mr) (st/ad-karg-u32 eng 4 N) (st/ad-karg-u64 eng 5 ldy)
+              (st/ad-karg-u32 eng 6 epi-mode)
+              (let ((kr (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1))
+                                       "ad_gemm_f32_epilogue_bf16_kernel" blks 1 1 256 1 1 0 stream)))
+                (if (not (fx= kr 0)) kr
+                  (gemm-f32-strip-go eng X W bias Y M N K ldx ldy epi-mode (fx+ m0 mr) max-rows fDesc scr stream)))))))))
+
+  ;; Row-major BF16 linear projection: Y[M,N] = X[M,K] @ W[N,K]^T + bias + beta*Y.
+  (def ad-lt-gemm-bf16 ((eng int) (X int) (W int) (bias int) (Y int)
+                        (M i64) (N i64) (K i64) (ldx i64) (ldy i64)
+                        (epi i64) (beta f64) (stream int) (capturing bool)) -> i64 !ffi
+    (if (or (fx<= M 0) (fx<= N 0) (fx<= K 0)) 0
+      (let* ((lt (ffi-read-u64 eng (st/ENG_LT_H)))
+             (ws (ffi-read-u64 eng (st/ENG_LT_WS)))
+             (b1 (if (f64= beta 1.0) 1 0))
+             (eff-epi (if (not (= bias 0)) epi (cu/AD_EPI_NONE)))
+             (aa (ptr-align W)) (ab (ptr-align X)) (acd (ptr-align Y))
+             (scr (+ eng (st/ENG_LT_SCR))))
+        (cu/c-memset scr 0 256)
+        (let* ((dp scr) (ap (+ scr 8)) (bp (+ scr 16)) (cp (+ scr 24)) (ddp (+ scr 32))
+               (tmp (+ scr 40)) (algo (+ scr 128))
+               (r00 (cu/c-lt-desc-new dp (CUBLAS_COMPUTE_32F) (CUDA_R_32F)))
+               (opD (ffi-read-u64 dp 0))
+               (r0 (if (fx= r00 0) (set-desc-tn-epi opD tmp eff-epi bias) r00))
+               (r1 (if (fx= r0 0) (cu/c-lt-lay-new ap (CUDA_R_16BF) K N K) r0))
+               (r2 (if (fx= r1 0) (cu/c-lt-lay-new bp (CUDA_R_16BF) K M ldx) r1))
+               (r3 (if (fx= r2 0) (cu/c-lt-lay-new cp (CUDA_R_16BF) N M ldy) r2))
+               (r4 (if (fx= r3 0) (cu/c-lt-lay-new ddp (CUDA_R_16BF) N M ldy) r3))
+               (aD (ffi-read-u64 ap 0)) (bD (ffi-read-u64 bp 0)) (cD (ffi-read-u64 cp 0)) (dD (ffi-read-u64 ddp 0))
+               (hit (if (fx= r4 0) (lt-cache-find eng M N K ldx ldy (CUDA_R_16BF) eff-epi b1 aa ab acd) 0))
+               (plan
+                 (cond
+                   ((not (fx= r4 0)) (cons t 0))
+                   ((not (= hit 0)) (cons (not (fx= (fxand (ffi-read-i64 hit 88) 2) 0)) (ffi-read-i64 hit 96)))
+                   (t (let* ((can-at (and (fx= (ffi-read-i32 eng (st/ENG_LT_DET)) 0)
+                                          (not capturing)
+                                          (or (fx= b1 0) (not (fx= (ffi-read-i32 eng (st/ENG_LT_CLOB)) 0)))))
+                             (_ab (progn (ffi-write-f32 tmp 32 1.0) (ffi-write-f32 tmp 36 beta)))
+                             (hr (pick-heur-plan eng opD aD bD cD dD W X Y Y algo
+                                                 can-at (+ tmp 32) (+ tmp 36) b1 (fx* (fx* M ldy) 2) stream)))
+                        (lt-cache-store eng M N K ldx ldy (CUDA_R_16BF) eff-epi b1 aa ab acd (not (car hr)) (cdr hr) algo)
+                        (cons (not (car hr)) (cdr hr))))))
+               (use-fb (car plan))
+               (ws-use (cdr plan))
+               (algo-use (if (not (= hit 0)) (+ hit 104) algo))
+               (rc
+                 (cond
+                   ((not (fx= r4 0)) 999)
+                   ((not use-fb)
+                    (ffi-write-f32 tmp 32 1.0) (ffi-write-f32 tmp 36 beta)
+                    (if (fx= (cu/c-lt-matmul lt opD (+ tmp 32) W aD X bD (+ tmp 36) Y cD Y dD algo-use ws ws-use stream) 0) 0 999))
+                   (t -999))))
+          (cu/c-lt-lay-del aD) (cu/c-lt-lay-del bD) (cu/c-lt-lay-del cD) (cu/c-lt-lay-del dD)
+          (cu/c-lt-desc-del opD)
+          (ffi-write-u64 dp 0 0)
+          (if (not (fx= rc -999)) rc
+            (let* ((max-r (fx/ (ffi-read-i64 eng (st/ENG_LT_F32_CAP)) (fx* N 4)))
+                   (emode (cond ((fx= eff-epi (cu/AD_EPI_GELU_BIAS)) 1) ((fx= b1 1) 2) (t 0))))
+              (if (fx< max-r 1) 2
+                (let* ((r50 (cu/c-lt-desc-new dp (CUBLAS_COMPUTE_32F) (CUDA_R_32F)))
+                       (fD (if (fx= r50 0) (ffi-read-u64 dp 0) 0))
+                       (r5 (if (fx= r50 0) (set-desc-tn-epi fD tmp (cu/AD_EPI_NONE) 0) r50))
+                       (frc (if (fx= r5 0)
+                              (gemm-f32-strip-go eng X W bias Y M N K ldx ldy emode 0 max-r fD (+ scr 48) stream)
+                              999)))
+                  (if (not (= fD 0)) (cu/c-lt-desc-del fD)) frc))))))))
+
+  ;; Row-major BF16@BF16 -> FP32 GEMM: Y_f32[M,N] = X[M,K] @ W[N,K]^T + beta * Y_f32.
+  (def ad-lt-gemm-bf16-to-f32 ((eng int) (X int) (W int) (Y-f32 int)
+                               (M i64) (N i64) (K i64) (ldx i64) (ldy i64)
+                               (beta f64) (stream int) (capturing bool)) -> i64 !ffi
+    (if (or (fx<= M 0) (fx<= N 0) (fx<= K 0)) 0
+      (let* ((lt (ffi-read-u64 eng (st/ENG_LT_H)))
+             (ws (ffi-read-u64 eng (st/ENG_LT_WS)))
+             (b1 (if (not (f64= beta 0.0)) 1 0))
+             (aa (ptr-align W)) (ab (ptr-align X)) (acd (ptr-align Y-f32))
+             (scr (+ eng (st/ENG_LT_SCR))))
+        (cu/c-memset scr 0 256)
+        (let* ((dp scr) (ap (+ scr 8)) (bp (+ scr 16)) (cp (+ scr 24)) (tmp (+ scr 32)) (algo (+ scr 128))
+               (r00 (cu/c-lt-desc-new dp (CUBLAS_COMPUTE_32F) (CUDA_R_32F)))
+               (opD (ffi-read-u64 dp 0))
+               (r0 (if (fx= r00 0) (set-desc-tn-epi opD tmp (cu/AD_EPI_NONE) 0) r00))
+               (r1 (if (fx= r0 0) (cu/c-lt-lay-new ap (CUDA_R_16BF) K N K) r0))
+               (r2 (if (fx= r1 0) (cu/c-lt-lay-new bp (CUDA_R_16BF) K M ldx) r1))
+               (r3 (if (fx= r2 0) (cu/c-lt-lay-new cp (CUDA_R_32F) N M ldy) r2))
+               (aD (ffi-read-u64 ap 0)) (bD (ffi-read-u64 bp 0)) (cD (ffi-read-u64 cp 0))
+               (hit (if (fx= r3 0) (lt-cache-find eng M N K ldx ldy (CUDA_R_32F) 0 b1 aa ab acd) 0))
+               (hr
+                 (cond
+                   ((and (fx= r3 0) (= hit 0))
+                    (let* ((can-at (and (fx= (ffi-read-i32 eng (st/ENG_LT_DET)) 0)
+                                        (not capturing)
+                                        (or (fx= b1 0) (not (fx= (ffi-read-i32 eng (st/ENG_LT_CLOB)) 0)))))
+                           (_ab (progn (ffi-write-f32 tmp 32 1.0) (ffi-write-f32 tmp 36 beta)))
+                           (p (pick-heur-plan eng opD aD bD cD cD W X Y-f32 Y-f32 algo
+                                              can-at (+ tmp 32) (+ tmp 36) b1 (fx* (fx* M ldy) 4) stream)))
+                      (lt-cache-store eng M N K ldx ldy (CUDA_R_32F) 0 b1 aa ab acd (not (car p)) (cdr p) algo) p))
+                   ((not (= hit 0)) (cons (fx= (fxand (ffi-read-i64 hit 88) 2) 0) (ffi-read-i64 hit 96)))
+                   (t (cons nil 0))))
+               (algo-p (if (car hr) (if (not (= hit 0)) (+ hit 104) algo) 0))
+               (ws-p (if (car hr) ws 0))
+               (ws-b (if (car hr) (cdr hr) 0)))
+          (ffi-write-f32 tmp 32 1.0) (ffi-write-f32 tmp 36 beta)
+          (let ((rc (if (and (fx= r3 0)
+                             (fx= (cu/c-lt-matmul lt opD (+ tmp 32) W aD X bD (+ tmp 36) Y-f32 cD Y-f32 cD algo-p ws-p ws-b stream) 0))
+                      0 999)))
+            (cu/c-lt-lay-del aD) (cu/c-lt-lay-del bD) (cu/c-lt-lay-del cD) (cu/c-lt-desc-del opD) rc)))))
+
+  ;; VAE mid-block attention scores (cached O(1) under epi=10): Scores_f32[rows, S] = scale * Q_chunk[rows, D] @ K[S, D]^T.
+  (def ad-lt-gemm-scores ((eng int) (Q int) (K int) (Sc int) (rows i64) (S i64) (D i64) (scale f64) (stream int)) -> i64 !ffi
+    (let* ((lt (ffi-read-u64 eng (st/ENG_LT_H))) (ws (ffi-read-u64 eng (st/ENG_LT_WS)))
+           (aa (ptr-align K)) (ab (ptr-align Q)) (acd (ptr-align Sc))
+           (scr (+ eng (st/ENG_LT_SCR))))
+      (cu/c-memset scr 0 256)
+      (let* ((dp scr) (ap (+ scr 8)) (bp (+ scr 16)) (cp (+ scr 24)) (tmp (+ scr 32)) (algo (+ scr 128))
+             (r00 (cu/c-lt-desc-new dp (CUBLAS_COMPUTE_32F) (CUDA_R_32F))) (desc (ffi-read-u64 dp 0))
+             (r0 (if (fx= r00 0) (set-desc-tn-epi desc tmp (cu/AD_EPI_NONE) 0) r00))
+             (r1 (if (fx= r0 0) (cu/c-lt-lay-new ap (CUDA_R_16BF) D S D) r0))
+             (r2 (if (fx= r1 0) (cu/c-lt-lay-new bp (CUDA_R_16BF) D rows D) r1))
+             (r3 (if (fx= r2 0) (cu/c-lt-lay-new cp (CUDA_R_32F) S rows S) r2))
+             (aD (ffi-read-u64 ap 0)) (bD (ffi-read-u64 bp 0)) (cD (ffi-read-u64 cp 0))
+             (hit (if (fx= r3 0) (lt-cache-find eng rows S D D S (CUDA_R_32F) 10 0 aa ab acd) 0))
+             (hr
+               (cond
+                 ((and (fx= r3 0) (= hit 0))
+                  (let ((p (pick-valid-heur eng desc aD bD cD cD K Q Sc Sc algo)))
+                    (lt-cache-store eng rows S D D S (CUDA_R_32F) 10 0 aa ab acd (not (car p)) (cdr p) algo) p))
+                 ((not (= hit 0)) (cons (fx= (fxand (ffi-read-i64 hit 88) 2) 0) (ffi-read-i64 hit 96)))
+                 (t (cons nil 0))))
+             (algo-p (if (car hr) (if (not (= hit 0)) (+ hit 104) algo) 0))
+             (ws-p (if (car hr) ws 0))
+             (ws-b (if (car hr) (cdr hr) 0)))
+        (ffi-write-f32 tmp 32 scale) (ffi-write-f32 tmp 36 0.0)
+        (let ((rc (if (and (fx= r3 0)
+                           (fx= (cu/c-lt-matmul lt desc (+ tmp 32) K aD Q bD (+ tmp 36) Sc cD Sc cD algo-p ws-p ws-b stream) 0))
+                    0 999)))
+          (cu/c-lt-lay-del aD) (cu/c-lt-lay-del bD) (cu/c-lt-lay-del cD) (cu/c-lt-desc-del desc) rc))))
+
+  ;; VAE mid-block attention PV (cached O(1) under epi=11): Out_chunk[rows, D] = P_bf16[rows, S] @ V[S, D].
+  (def ad-lt-gemm-pv ((eng int) (P int) (V int) (Out int) (rows i64) (S i64) (D i64) (stream int)) -> i64 !ffi
+    (let* ((lt (ffi-read-u64 eng (st/ENG_LT_H))) (ws (ffi-read-u64 eng (st/ENG_LT_WS)))
+           (aa (ptr-align V)) (ab (ptr-align P)) (acd (ptr-align Out))
+           (scr (+ eng (st/ENG_LT_SCR))))
+      (cu/c-memset scr 0 256)
+      (let* ((dp scr) (ap (+ scr 8)) (bp (+ scr 16)) (cp (+ scr 24)) (tmp (+ scr 32)) (algo (+ scr 128))
+             (r00 (cu/c-lt-desc-new dp (CUBLAS_COMPUTE_32F) (CUDA_R_32F))) (desc (ffi-read-u64 dp 0))
+             (_0 (ffi-write-i32 tmp 0 (CUBLAS_OP_N)))
+             (s0 (if (fx= r00 0) (cu/c-lt-desc-set desc (DESC_TRANSA) tmp 4) r00))
+             (r0 (if (fx= s0 0) (cu/c-lt-desc-set desc (DESC_TRANSB) tmp 4) s0))
+             (r1 (if (fx= r0 0) (cu/c-lt-lay-new ap (CUDA_R_16BF) D S D) r0))
+             (r2 (if (fx= r1 0) (cu/c-lt-lay-new bp (CUDA_R_16BF) S rows S) r1))
+             (r3 (if (fx= r2 0) (cu/c-lt-lay-new cp (CUDA_R_16BF) D rows D) r2))
+             (aD (ffi-read-u64 ap 0)) (bD (ffi-read-u64 bp 0)) (cD (ffi-read-u64 cp 0))
+             (hit (if (fx= r3 0) (lt-cache-find eng rows D S S D (CUDA_R_16BF) 11 0 aa ab acd) 0))
+             (hr
+               (cond
+                 ((and (fx= r3 0) (= hit 0))
+                  (let ((p (pick-valid-heur eng desc aD bD cD cD V P Out Out algo)))
+                    (lt-cache-store eng rows D S S D (CUDA_R_16BF) 11 0 aa ab acd (not (car p)) (cdr p) algo) p))
+                 ((not (= hit 0)) (cons (fx= (fxand (ffi-read-i64 hit 88) 2) 0) (ffi-read-i64 hit 96)))
+                 (t (cons nil 0))))
+             (algo-p (if (car hr) (if (not (= hit 0)) (+ hit 104) algo) 0))
+             (ws-p (if (car hr) ws 0))
+             (ws-b (if (car hr) (cdr hr) 0)))
+        (ffi-write-f32 tmp 32 1.0) (ffi-write-f32 tmp 36 0.0)
+        (let ((rc (if (and (fx= r3 0)
+                           (fx= (cu/c-lt-matmul lt desc (+ tmp 32) V aD P bD (+ tmp 36) Out cD Out cD algo-p ws-p ws-b stream) 0))
+                    0 999)))
+          (cu/c-lt-lay-del aD) (cu/c-lt-lay-del bD) (cu/c-lt-lay-del cD) (cu/c-lt-desc-del desc) rc)))))

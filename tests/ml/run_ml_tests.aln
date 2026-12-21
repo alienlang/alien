@@ -2730,6 +2730,11 @@
       nil
       "diff_unicode_tables.aln is up to date")
     (run-marker-check repo-dir
+      "Pure-Alien AlienDiffusion PTX 7.0/8.5 + C11 ABI mock-driver suite (m36)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m36_diffusion_cuda_pure_aln_test.aln")
+      nil
+      "M36_DIFFUSION_CUDA_PURE_ALN_OK")
+    (run-marker-check repo-dir
       "Pure-Alien AlienFSM smoke, adversarial ABI & 3-layer differential fuzz suite (ext/ml/fsm)"
       (list "/bin/sh" "-c"
             "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")

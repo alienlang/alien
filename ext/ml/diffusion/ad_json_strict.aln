@@ -1,0 +1,357 @@
+;;; ext/ml/diffusion/ad_json_strict.aln -- Pure-Alien Strict RFC-8259 JSON Parser (--caps none).
+;;;
+;;; Validates UTF-8 (no overlongs, surrogates, or > U+10FFFF), decodes \uXXXX & surrogate pairs,
+;;; enforces max nesting depth 8, rejects duplicate object keys, control chars < 0x20, leading
+;;; zeros, trailing commas, non-finite numbers, and trailing non-whitespace bytes.
+;;;
+;;; AST representation:
+;;;   'jnull | (cons 'jbool bool) | (cons 'jint i64) | (cons 'jflt f64)
+;;;   | (cons 'jstr str) | (cons 'jarr (list any)) | (cons 'jobj (cons (list (pair str any)) map))
+
+(module ad_json_strict
+  (export ad-valid-utf8 ad-json-parse ad-jobj-pairs ad-jobj-get ad-jobj-i32 ad-jobj-f64 ad-jobj-bool ad-jobj-str)
+
+  ;; Max positive Alien fixnum i64 (2^60 - 1) for safe integer bounds.
+  (def- max-fix () -> i64 1152921504606846975)
+
+  ;; Returns true iff byte b is ASCII '0'..'9'.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Advances index past RFC-8259 whitespace.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10)) (skip-ws s (fx+ i 1) n) i))))
+
+  ;; Folds UTF-8 continuation bytes into codepoint cp.
+  (def- utf8-cont ((s str) (i i64) (k i64) (extra i64) (cp i64)) -> i64
+    (if (fx> k extra) cp
+      (let ((b (byte s (fx+ i k))))
+        (if (not (fx= (fxand b 192) 128)) -1
+          (utf8-cont s i (fx+ k 1) extra (fxor (fxshl cp 6) (fxand b 63)))))))
+
+  ;; Loops over s checking strict UTF-8 validity.
+  (def- valid-utf8-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte s i)))
+        (cond
+          ((fx< c 128) (valid-utf8-go s (fx+ i 1) n))
+          ((and (fx>= c 194) (fx<= c 223) (fx< (fx+ i 1) n))
+           (let ((cp (utf8-cont s i 1 1 (fxand c 31))))
+             (if (fx< cp 128) nil (valid-utf8-go s (fx+ i 2) n))))
+          ((and (fx>= c 224) (fx<= c 239) (fx< (fx+ i 2) n))
+           (let ((cp (utf8-cont s i 1 2 (fxand c 15))))
+             (if (or (fx< cp 2048) (and (fx>= cp 55296) (fx<= cp 57343))) nil
+               (valid-utf8-go s (fx+ i 3) n))))
+          ((and (fx>= c 240) (fx<= c 244) (fx< (fx+ i 3) n))
+           (let ((cp (utf8-cont s i 1 3 (fxand c 7))))
+             (if (or (fx< cp 65536) (fx> cp 1114111)) nil
+               (valid-utf8-go s (fx+ i 4) n))))
+          (t nil)))))
+
+  ;; Returns true iff string s is strictly valid UTF-8.
+  (def ad-valid-utf8 ((s str)) -> bool (valid-utf8-go s 0 (len s)))
+
+  ;; Encodes a Unicode scalar value cp into a UTF-8 string via O(1) strbuf.
+  (def- cp->utf8 ((cp i64)) -> str
+    (let ((b (strbuf-new 4)))
+      (cond
+        ((fx< cp 128) (strbuf-to-str (strbuf-push-byte! b cp)))
+        ((fx< cp 2048)
+         (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! b (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63)))))
+        ((fx< cp 65536)
+         (strbuf-to-str
+           (strbuf-push-byte!
+             (strbuf-push-byte!
+               (strbuf-push-byte! b (fxor 224 (fxshr cp 12)))
+               (fxor 128 (fxand (fxshr cp 6) 63)))
+             (fxor 128 (fxand cp 63)))))
+        (t
+         (strbuf-to-str
+           (strbuf-push-byte!
+             (strbuf-push-byte!
+               (strbuf-push-byte!
+                 (strbuf-push-byte! b (fxor 240 (fxshr cp 18)))
+                 (fxor 128 (fxand (fxshr cp 12) 63)))
+               (fxor 128 (fxand (fxshr cp 6) 63)))
+             (fxor 128 (fxand cp 63))))))))
+
+  ;; Parses one hex nibble or returns -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Parses 4 hex digits starting at i; returns -1 on invalid hex.
+  (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n) -1
+      (let ((h0 (hex-val (byte s i))) (h1 (hex-val (byte s (fx+ i 1))))
+            (h2 (hex-val (byte s (fx+ i 2)))) (h3 (hex-val (byte s (fx+ i 3)))))
+        (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0)) -1
+          (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
+
+  ;; Parses JSON string body into reversed chunk list; returns (vec ok next-pos decoded-str).
+  (def- parse-str-go ((s str) (i i64) (n i64) (seg0 i64) (acc (list str))) -> (vec any)
+    (if (fx>= i n) (vec nil i "")
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 34)
+           (let ((acc2 (if (fx> i seg0) (cons (sub s seg0 i) acc) acc)))
+             (vec t (fx+ i 1) (string-join (reverse acc2) ""))))
+          ((fx< c 32) (vec nil i ""))
+          ((fx= c 92)
+           (if (fx>= (fx+ i 1) n) (vec nil i "")
+             (let ((acc1 (if (fx> i seg0) (cons (sub s seg0 i) acc) acc))
+                   (e (byte s (fx+ i 1))))
+               (cond
+                 ((fx= e 34) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons "\"" acc1)))
+                 ((fx= e 92) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons "\\" acc1)))
+                 ((fx= e 47) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons "/" acc1)))
+                 ((fx= e 98) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons (cp->utf8 8) acc1)))
+                 ((fx= e 102) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons (cp->utf8 12) acc1)))
+                 ((fx= e 110) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons "\n" acc1)))
+                 ((fx= e 114) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons "\r" acc1)))
+                 ((fx= e 116) (parse-str-go s (fx+ i 2) n (fx+ i 2) (cons "\t" acc1)))
+                 ((fx= e 117)
+                  (let ((u1 (parse-hex4 s (fx+ i 2) n)))
+                    (cond
+                      ((fx< u1 0) (vec nil i ""))
+                      ((and (fx>= u1 56320) (fx<= u1 57343)) (vec nil i ""))
+                      ((and (fx>= u1 55296) (fx<= u1 56319))
+                       (if (or (fx> (fx+ i 12) n) (not (fx= (byte s (fx+ i 6)) 92)) (not (fx= (byte s (fx+ i 7)) 117)))
+                         (vec nil i "")
+                         (let ((u2 (parse-hex4 s (fx+ i 8) n)))
+                           (if (or (fx< u2 56320) (fx> u2 57343)) (vec nil i "")
+                             (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
+                               (parse-str-go s (fx+ i 12) n (fx+ i 12) (cons (cp->utf8 cp) acc1)))))))
+                      (t (parse-str-go s (fx+ i 6) n (fx+ i 6) (cons (cp->utf8 u1) acc1))))))
+                 (t (vec nil i ""))))))
+          (t (parse-str-go s (fx+ i 1) n seg0 acc))))))
+
+  ;; Parses a JSON string literal starting at opening quote.
+  (def- parse-str ((s str) (i i64) (n i64)) -> (vec any)
+    (if (or (fx>= i n) (not (fx= (byte s i) 34))) (vec nil i "")
+      (parse-str-go s (fx+ i 1) n (fx+ i 1) '())))
+
+  ;; Consumes one or more decimal digits starting at i; returns end index or -1.
+  (def- scan-digits ((s str) (i i64) (n i64) (got bool)) -> i64
+    (cond
+      ((and (fx< i n) (digit? (byte s i))) (scan-digits s (fx+ i 1) n t))
+      (got i)
+      (t -1)))
+
+  ;; Parses exact decimal integer digits with overflow check into signed i64.
+  (def- parse-int-digits ((s str) (i i64) (end i64) (acc i64)) -> (pair bool i64)
+    (if (fx>= i end) (cons t acc)
+      (let ((d (fx- (byte s i) 48)))
+        (if (fx> acc (fx/ (fx- (max-fix) d) 10)) (cons nil 0)
+          (parse-int-digits s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
+
+  ;; Parses an RFC-8259 number (distinguishing exact jint vs correctly rounded IEEE-754 jflt); rejects leading zeros & Inf/NaN.
+  (def- parse-num ((s str) (i i64) (n i64)) -> (vec any)
+    (let* ((neg (and (fx< i n) (fx= (byte s i) 45)))
+           (p0 (if neg (fx+ i 1) i)))
+      (if (or (fx>= p0 n) (not (digit? (byte s p0))))
+        (vec nil i 'jnull)
+        (let* ((p1 (if (fx= (byte s p0) 48) (fx+ p0 1) (scan-digits s p0 n nil)))
+               (lead-bad (and (fx= (byte s p0) 48) (fx< p1 n) (digit? (byte s p1)))))
+          (if (or (fx< p1 0) lead-bad)
+            (vec nil i 'jnull)
+            (let* ((has-dot (and (fx< p1 n) (fx= (byte s p1) 46)))
+                   (p2 (if has-dot (scan-digits s (fx+ p1 1) n nil) p1)))
+              (if (fx< p2 0)
+                (vec nil i 'jnull)
+                (let* ((has-exp (and (fx< p2 n) (or (fx= (byte s p2) 101) (fx= (byte s p2) 69))))
+                       (es0 (if has-exp (fx+ p2 1) p2))
+                       (es1 (if (and has-exp (fx< es0 n) (or (fx= (byte s es0) 45) (fx= (byte s es0) 43)))
+                              (fx+ es0 1) es0))
+                       (p3 (if has-exp (scan-digits s es1 n nil) p2)))
+                  (cond
+                    ((fx< p3 0) (vec nil i 'jnull))
+                    ((and (not has-dot) (not has-exp))
+                     (let ((ir (parse-int-digits s p0 p1 0)))
+                       (if (not (car ir)) (vec nil i 'jnull)
+                         (vec t p3 (cons 'jint (if neg (fx- 0 (cdr ir)) (cdr ir)))))))
+                    (t (parse-flt-bounded s i p0 p1 has-dot p2 has-exp es0 es1 p3 neg)))))))))))
+
+  ;; Accumulates integer/fractional digits in O(n) into <= 780 significant digits + sticky + base-10 exponent.
+  ;; Single-pass O(n) digit scanner across integer [p0..p1) + optional fractional [p1+1..p2) into <= 780 significant digits.
+  ;; Returns (vec has-nz exp sticky norm-mantissa-str).
+  (def- scan-sig-digits ((s str) (i i64) (end i64) (in-frac bool) (has-dot bool) (p2 i64)
+                         (sb !strbuf) (cnt i64) (has-nz bool) (exp i64) (sticky bool)) -> (vec any)
+    (cond
+      ((fx>= i end)
+       (if (and (not in-frac) has-dot)
+         (scan-sig-digits s (fx+ end 1) p2 t nil p2 sb cnt has-nz exp sticky)
+         (vec has-nz exp sticky (strbuf-to-str (if sticky (strbuf-push-byte! sb 49) sb)))))
+      (t
+       (let ((c (byte s i)))
+         (cond
+           ((not has-nz)
+            (if (fx= c 48)
+              (scan-sig-digits s (fx+ i 1) end in-frac has-dot p2 sb cnt nil
+                               (if in-frac (if (fx> exp -2000000000) (fx- exp 1) exp) exp) nil)
+              (scan-sig-digits s
+                (fx+ i 1)
+                end
+                in-frac
+                has-dot
+                p2
+                (strbuf-push-byte! sb c)
+                1
+                t
+                (cond
+                  (in-frac exp)
+                  ((fx< exp 2000000000) (fx+ exp 1))
+                  (t exp))
+                nil)))
+           (t
+            (let ((exp2
+                    (cond
+                      (in-frac exp)
+                      ((fx< exp 2000000000) (fx+ exp 1))
+                      (t exp))))
+              (if (fx< cnt 780)
+                (scan-sig-digits s (fx+ i 1) end in-frac has-dot p2 (strbuf-push-byte! sb c) (fx+ cnt 1) t exp2 sticky)
+                (scan-sig-digits s (fx+ i 1) end in-frac has-dot p2 sb cnt t exp2 (or sticky (not (fx= c 48))))))))))))
+
+  ;; Parses clamped explicit exponent digits [i..end) in O(n) without i64 overflow.
+  (def- parse-exp-clamped ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((d (fx- (byte s i) 48)))
+        (parse-exp-clamped s (fx+ i 1) end
+                           (if (fx>= acc 100000000) 1000000000 (fx+ (fx* acc 10) d))))))
+
+  ;; Strictly O(n) correctly rounded IEEE-754 binary64 conversion for arbitrary-length RFC-8259 numbers.
+  (def- parse-flt-bounded ((s str) (i i64) (p0 i64) (p1 i64) (has-dot bool) (p2 i64)
+                           (has-exp bool) (es0 i64) (es1 i64) (p3 i64) (neg bool)) -> (vec any)
+    (if (fx<= (fx- p3 i) 800)
+      (let ((v1 (f64 (sub s i p3))))
+        (if (and (f64= v1 v1) (f64= (- v1 v1) 0.0)) (vec t p3 (cons 'jflt v1)) (vec nil i 'jnull)))
+      (let ((r (scan-sig-digits s p0 p1 nil has-dot p2 (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 816) 48) 46) 0 nil 0 nil)))
+        (if (not (at r 0))
+          (vec t p3 (cons 'jflt (if neg -0.0 0.0)))
+          (let* ((eneg (and has-exp (fx< es0 es1) (fx= (byte s es0) 45)))
+                 (ev (if has-exp (parse-exp-clamped s es1 p3 0) 0))
+                 (tot (fx+ (at r 1) (if eneg (fx- 0 ev) ev))))
+            (cond
+              ((fx> tot 310) (vec nil i 'jnull))
+              ((fx< tot -330) (vec t p3 (cons 'jflt (if neg -0.0 0.0))))
+              (t
+               (let ((v1 (f64 (cat (if neg "-" "") (cat (at r 3) (cat "e" (str tot)))))))
+                 (if (and (f64= v1 v1) (f64= (- v1 v1) 0.0))
+                   (vec t p3 (cons 'jflt v1))
+                   (vec nil i 'jnull))))))))))
+
+  ;; Parses JSON array elements after '['.
+  (def- parse-arr-go ((s str) (i i64) (n i64) (depth i64) (acc (list any))) -> (vec any)
+    (let ((vr (parse-val s i n depth)))
+      (if (not (at vr 0)) (vec nil i 'jnull)
+        (let ((j (skip-ws s (at vr 1) n)) (acc2 (cons (at vr 2) acc)))
+          (if (fx>= j n) (vec nil j 'jnull)
+            (let ((c (byte s j)))
+              (cond
+                ((fx= c 93) (vec t (fx+ j 1) (cons 'jarr (reverse acc2))))
+                ((fx= c 44) (parse-arr-go s (skip-ws s (fx+ j 1) n) n depth acc2))
+                (t (vec nil j 'jnull)))))))))
+
+  ;; Parses JSON object members after '{', rejecting duplicate keys in O(1) via hash map seen.
+  (def- parse-obj-go ((s str) (i i64) (n i64) (depth i64) (acc (list any)) (seen any)) -> (vec any)
+    (let ((kr (parse-str s i n)))
+      (if (not (at kr 0)) (vec nil i 'jnull)
+        (let ((k (at kr 2)) (cpos (skip-ws s (at kr 1) n)))
+          (if (or (has seen k) (fx>= cpos n) (not (fx= (byte s cpos) 58))) (vec nil cpos 'jnull)
+            (let ((vr (parse-val s (skip-ws s (fx+ cpos 1) n) n depth)))
+              (if (not (at vr 0)) (vec nil cpos 'jnull)
+                (let ((j (skip-ws s (at vr 1) n))
+                      (acc2 (cons (cons k (at vr 2)) acc))
+                      (seen2 (put seen k (at vr 2))))
+                  (if (fx>= j n) (vec nil j 'jnull)
+                    (let ((c (byte s j)))
+                      (cond
+                        ((fx= c 125) (vec t (fx+ j 1) (cons 'jobj (cons (reverse acc2) seen2))))
+                        ((fx= c 44) (parse-obj-go s (skip-ws s (fx+ j 1) n) n depth acc2 seen2))
+                        (t (vec nil j 'jnull)))))))))))))
+
+  ;; Parses one JSON value with max depth 8.
+  (def- parse-val ((s str) (i i64) (n i64) (depth i64)) -> (vec any)
+    (let ((j (skip-ws s i n)))
+      (if (or (fx> depth 8) (fx>= j n)) (vec nil j 'jnull)
+        (let ((c (byte s j)))
+          (cond
+            ((fx= c 123)
+             (let ((k (skip-ws s (fx+ j 1) n)))
+               (if (and (fx< k n) (fx= (byte s k) 125)) (vec t (fx+ k 1) (cons 'jobj (cons '() (map))))
+                 (parse-obj-go s k n (fx+ depth 1) '() (map)))))
+            ((fx= c 91)
+             (let ((k (skip-ws s (fx+ j 1) n)))
+               (if (and (fx< k n) (fx= (byte s k) 93)) (vec t (fx+ k 1) (cons 'jarr '()))
+                 (parse-arr-go s k n (fx+ depth 1) '()))))
+            ((fx= c 34)
+             (let ((sr (parse-str s j n)))
+               (if (at sr 0) (vec t (at sr 1) (cons 'jstr (at sr 2))) (vec nil j 'jnull))))
+            ((and (fx= c 116) (fx<= (fx+ j 4) n) (equal (sub s j (fx+ j 4)) "true"))
+             (vec t (fx+ j 4) (cons 'jbool t)))
+            ((and (fx= c 102) (fx<= (fx+ j 5) n) (equal (sub s j (fx+ j 5)) "false"))
+             (vec t (fx+ j 5) (cons 'jbool nil)))
+            ((and (fx= c 110) (fx<= (fx+ j 4) n) (equal (sub s j (fx+ j 4)) "null"))
+             (vec t (fx+ j 4) 'jnull))
+            ((or (fx= c 45) (digit? c)) (parse-num s j n))
+            (t (vec nil j 'jnull)))))))
+
+  ;; Parses complete JSON document s; returns (cons t val) or (cons nil 'jnull).
+  (def ad-json-parse ((s str)) -> (pair bool any)
+    (if (not (ad-valid-utf8 s)) (cons nil 'jnull)
+      (let* ((n (len s)) (r (parse-val s 0 n 0)))
+        (if (and (at r 0) (fx= (skip-ws s (at r 1) n) n))
+          (cons t (at r 2))
+          (cons nil 'jnull)))))
+
+  ;; Returns ordered member (key . val) list of a 'jobj value for sequential iteration.
+  (def ad-jobj-pairs ((obj any)) -> (list any)
+    (if (and (pairp obj) (eq (car obj) 'jobj)) (car (cdr obj)) '()))
+
+  ;; O(1) hash-map lookup of key k in JSON object val.
+  (def ad-jobj-get ((obj any) (k str)) -> (pair bool any)
+    (if (and (pairp obj) (eq (car obj) 'jobj))
+      (let ((m (cdr (cdr obj))))
+        (if (has m k) (cons t (get m k)) (cons nil 'jnull)))
+      (cons nil 'jnull)))
+
+  ;; Reads required/optional i32 field k from JSON object (null treated as absent).
+  (def ad-jobj-i32 ((obj any) (k str) (req bool) (def-v i64)) -> (pair bool i64)
+    (let ((p (ad-jobj-get obj k)))
+      (if (or (not (car p)) (eq (cdr p) 'jnull))
+        (if req (cons nil 0) (cons t def-v))
+        (let ((v (cdr p)))
+          (if (and (pairp v) (eq (car v) 'jint) (fx>= (cdr v) -2147483648) (fx<= (cdr v) 2147483647))
+            (cons t (cdr v))
+            (cons nil 0))))))
+
+  ;; Reads required/optional finite f64 field k from JSON object (accepts jint or jflt).
+  (def ad-jobj-f64 ((obj any) (k str) (req bool) (def-v f64)) -> (pair bool f64)
+    (let ((p (ad-jobj-get obj k)))
+      (if (or (not (car p)) (eq (cdr p) 'jnull))
+        (if req (cons nil 0.0) (cons t def-v))
+        (let ((v (cdr p)))
+          (cond
+            ((and (pairp v) (eq (car v) 'jint)) (cons t (f64 (cdr v))))
+            ((and (pairp v) (eq (car v) 'jflt) (f64= (- (cdr v) (cdr v)) 0.0)) (cons t (cdr v)))
+            (t (cons nil 0.0)))))))
+
+  ;; Reads required/optional bool field k from JSON object as 0 or 1.
+  (def ad-jobj-bool ((obj any) (k str) (req bool) (def-v i64)) -> (pair bool i64)
+    (let ((p (ad-jobj-get obj k)))
+      (if (or (not (car p)) (eq (cdr p) 'jnull))
+        (if req (cons nil 0) (cons t def-v))
+        (let ((v (cdr p)))
+          (if (and (pairp v) (eq (car v) 'jbool)) (cons t (if (cdr v) 1 0)) (cons nil 0))))))
+
+  ;; Reads required string field k from JSON object.
+  (def ad-jobj-str ((obj any) (k str)) -> (pair bool str)
+    (let ((p (ad-jobj-get obj k)))
+      (if (and (car p) (pairp (cdr p)) (eq (car (cdr p)) 'jstr))
+        (cons t (cdr (cdr p)))
+        (cons nil "")))))

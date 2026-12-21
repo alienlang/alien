@@ -1,0 +1,47 @@
+;;; lib/diffusion_ptx_all.aln -- Pure-Alien PTX 7.0 (sm_80) & PTX 8.5 (sm_90a) Kernel Aggregators for AlienDiffusion.
+;;;
+;;; Aggregates all 67 zero-spill diffusion kernels into 4 PTX modules matching h100_cu_driver.c mod_id 1..4:
+;;;   mod1 (core):     38 sm_80 kernels (norm + ops + sched)
+;;;   mod2 (vae_text): 20 sm_80 kernels (vae + text)
+;;;   mod3 (flash):     5 sm_80 kernels (FA2 d128/d72/d64 + VAE softmax)
+;;;   mod4 (sm90):      4 sm_90a kernels (Hopper WGMMA probe + FA3 d128/d72)
+
+(module diffusion_ptx_all
+  (import diffusion_ptx_norm :as pnorm)
+  (import diffusion_ptx_ops :as pops)
+  (import diffusion_ptx_sched :as psched)
+  (import diffusion_ptx_text :as ptext)
+  (import diffusion_ptx_vae :as pvae)
+  (import diffusion_ptx_flash :as pflash)
+  (import diffusion_ptx_sm90 :as psm90)
+  (export diffusion-core-ptx-str diffusion-vae-text-ptx-str
+          diffusion-flash-ptx-str diffusion-sm90-ptx-str)
+
+  ;; Joins a list of PTX lines into one newline-terminated PTX string.
+  (def- join-lines ((xs (list str))) -> str
+    (cat (string-join xs "\n") "\n"))
+
+  ;; Standard PTX 7.0 sm_80 module header lines.
+  (def- sm80-hdr () -> (list str)
+    (list ".version 7.0" ".target sm_80" ".address_size 64" ""))
+
+  ;; Returns PTX 7.0 (sm_80) module string for all 38 core (norm + ops + sched) kernels (mod_id=1).
+  (def diffusion-core-ptx-str () -> str
+    (join-lines (append (sm80-hdr)
+                        (append (pnorm/emit-diff-norm-ptx)
+                                (append (pops/emit-diff-ops-ptx)
+                                        (psched/emit-diff-sched-ptx))))))
+
+  ;; Returns PTX 7.0 (sm_80) module string for all 20 VAE + text encoder kernels (mod_id=2).
+  (def diffusion-vae-text-ptx-str () -> str
+    (join-lines (append (sm80-hdr)
+                        (append (pvae/emit-diff-vae-ptx)
+                                (ptext/emit-diff-text-ptx)))))
+
+  ;; Returns PTX 7.0 (sm_80) module string for all 5 FlashAttention-2 + VAE softmax kernels (mod_id=3).
+  (def diffusion-flash-ptx-str () -> str
+    (join-lines (append (sm80-hdr) (pflash/emit-diff-flash-ptx))))
+
+  ;; Returns PTX 8.5 (sm_90a) module string for all 4 Hopper WGMMA FA3 + probe kernels (mod_id=4).
+  (def diffusion-sm90-ptx-str () -> str
+    (join-lines (psm90/emit-diff-sm90-ptx))))

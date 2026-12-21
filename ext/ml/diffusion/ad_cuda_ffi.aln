@@ -1,0 +1,480 @@
+;;; ext/ml/diffusion/ad_cuda_ffi.aln -- Pure-Alien CUDA Driver, cuBLASLt, & POSIX FFI for AlienDiffusion.
+;;;
+;;; Zero CUDA headers, zero nvcc, zero libcudart. Reuses shared ../hopper/h100_cu_driver.c
+;;; (-DALIEN_H100_DRV_ONLY) for CUlibrary PTX loading, >48KB SMEM opt-in, and static registry BSS.
+
+(module ad_cuda_ffi
+  (export AD_ABI_VERSION AD_OK AD_ERR_INVALID_ARG AD_ERR_IO AD_ERR_SAFETENSORS
+          AD_ERR_OOM AD_ERR_CUDA AD_ERR_GRAPH AD_ERR_UNSUPPORTED AD_ERR_STATE
+          AD_ARCH_FLUX AD_ARCH_DIT AD_SCHED_FLOW_EULER AD_SCHED_DDIM AD_SCHED_DPM2M
+          AD_QUANT_BF16 AD_QUANT_W4A16 AD_STATE_BF16 AD_STATE_FP32
+          AD_MAX_STEPS AD_GRAPH_UNROLL_MAX_STEPS AD_MAX_BATCH AD_MAX_TXT_LEN
+          AD_MAX_RESOLUTION AD_SLAB_ALIGN AD_MAX_SLAB_REGIONS AD_MAX_MODEL_FILE_BYTES
+          AD_PHASE_TEXT AD_PHASE_XFORM AD_PHASE_VAE AD_PHASE_ALL
+          AD_COND_BIT_Z0 AD_COND_BIT_FLUX_PAIR AD_COND_BIT_DIT_CLASS
+          AD_REG_Z0 AD_REG_LAT_F32 AD_REG_LAT_BF16 AD_REG_PROMPT_EMBEDS AD_REG_POOLED_EMBEDS
+          AD_REG_CLASS_IDS AD_REG_ROPE_COS AD_REG_ROPE_SIN AD_REG_POS_EMB AD_REG_SCHED_TABLES
+          AD_REG_STEP_IDX AD_REG_CUBLAS_WS AD_REG_GEMM_F32_STRIP AD_REG_RGB8_OUT
+          AD_REG_RAW_MODEL_OUT AD_REG_CFG_EPS AD_REG_DPM_PREV_X0
+          AD_REG_TXT_TOK_IDS AD_REG_TXT_HIDDEN AD_REG_TXT_QKV AD_REG_TXT_ATTN_OUT
+          AD_REG_TXT_FFN_A AD_REG_TXT_FFN_B AD_REG_T5_BUCKET_LUT
+          AD_REG_TXT_STREAM AD_REG_IMG_STREAM AD_REG_JOINT_HIDDEN AD_REG_NORM_TMP
+          AD_REG_QKV_BUF AD_REG_Q_PACK AD_REG_K_PACK AD_REG_V_PACK
+          AD_REG_ATTN_MLP_CAT AD_REG_FF_HIDDEN AD_REG_MOD_PARAMS AD_REG_TEMB
+          AD_REG_VAE_PING AD_REG_VAE_PONG AD_REG_VAE_RES AD_REG_VAE_IM2COL
+          AD_REG_VAE_ATTN_SCRATCH AD_REG_VAE_GN_STATS AD_REG_VAE_OUT AD_REG_COUNT
+          AD_SLOT_LAT_F32 AD_SLOT_RAW_MODEL_OUT AD_SLOT_CFG_EPS AD_SLOT_DPM_PREV_X0
+          AD_SLOT_PROMPT_EMBEDS AD_SLOT_POOLED_EMBEDS AD_SLOT_VAE_F32 AD_SLOT_RGB8 AD_SLOT_COUNT
+          AD_STAT_WEIGHT_BYTES AD_STAT_WORK_SLAB_BYTES AD_STAT_PEAK_DRIVER_VRAM_BYTES
+          AD_STAT_GRAPH_NODES AD_STAT_AUTOTUNE_SHAPES
+          AD_STAT_LOAD_MS AD_STAT_PLAN_SELECT_MS AD_STAT_GRAPH_CAPTURE_MS
+          AD_STAT_TEXT_ENCODE_MS AD_STAT_STEP_MS AD_STAT_DENOISE_MS AD_STAT_VAE_MS AD_STAT_E2E_MS
+          AD_EPI_NONE AD_EPI_BIAS AD_EPI_GELU_BIAS
+          ad-set-err-buf ad-align256 ad-add-u64-ok ad-mul-u64-ok ad-align256-ok
+          ad-is-sticky-cu ad-f32->u32 ad-u32->f32 ad-f32-finite? ad-f64-finite?
+          ad-f64->f32-ok ad-f32->bf16-rne ad-bf16->f32
+          c-calloc c-free c-memcpy c-memset c-strlen c-cstr->str c-write-cstr
+          c-open c-openat c-close c-pread c-fstat c-fstatat c-errno c-set-errno
+          c-arch-abi c-mono-ms c-mu-init c-mu-destroy c-mu-lock c-mu-unlock
+          c-cond-wait c-cond-bcast c-cancel-off c-cancel-on c-cos c-sin c-pow c-sqrt c-log
+          cu-init cu-dev-get cu-dev-attr cu-prim-retain cu-prim-release
+          cu-ctx-get cu-ctx-get-at cu-ctx-get-dev cu-ctx-set cu-ctx-push cu-ctx-pop cu-ctx-pop-at
+          cu-alloc cu-free cu-alloc-host cu-free-host
+          cu-htod cu-htod-async cu-dtoh-async cu-dtod-async cu-memset-async
+          cu-stream-new cu-stream-del cu-stream-sync cu-stream-wait-ev
+          cu-ev-new cu-ev-del cu-ev-rec cu-ev-sync cu-ev-ms cu-ev-ms-at
+          cu-graph-begin cu-graph-end cu-graph-end-at cu-graph-nodes cu-graph-node-type
+          cu-graph-inst cu-graph-inst-at cu-graph-upload cu-graph-launch cu-graph-exec-del cu-graph-del
+          ad-drv-pin-mod ad-drv-launch ad-reg-mu ad-reg-cv ad-reg-buf
+          c-lt-create c-lt-destroy c-lt-desc-new c-lt-desc-del c-lt-desc-set
+          c-lt-lay-new c-lt-lay-del c-lt-pref-new c-lt-pref-del c-lt-pref-set
+          c-lt-heur c-lt-algo-check c-lt-algo-cap c-lt-matmul)
+
+  ;; ABI & Status codes matching alien_diffusion_cuda.h.
+  (def AD_ABI_VERSION () -> i64 1)
+  (def AD_OK () -> i64 0)
+  (def AD_ERR_INVALID_ARG () -> i64 -1)
+  (def AD_ERR_IO () -> i64 -2)
+  (def AD_ERR_SAFETENSORS () -> i64 -3)
+  (def AD_ERR_OOM () -> i64 -4)
+  (def AD_ERR_CUDA () -> i64 -5)
+  (def AD_ERR_GRAPH () -> i64 -6)
+  (def AD_ERR_UNSUPPORTED () -> i64 -7)
+  (def AD_ERR_STATE () -> i64 -8)
+
+  ;; Architecture, Scheduler, Quantization, Dtype & Bound constants.
+  (def AD_ARCH_FLUX () -> i64 0)
+  (def AD_ARCH_DIT () -> i64 1)
+  (def AD_SCHED_FLOW_EULER () -> i64 0)
+  (def AD_SCHED_DDIM () -> i64 1)
+  (def AD_SCHED_DPM2M () -> i64 2)
+  (def AD_QUANT_BF16 () -> i64 0)
+  (def AD_QUANT_W4A16 () -> i64 1)
+  (def AD_STATE_BF16 () -> i64 0)
+  (def AD_STATE_FP32 () -> i64 1)
+  (def AD_MAX_STEPS () -> i64 256)
+  (def AD_GRAPH_UNROLL_MAX_STEPS () -> i64 64)
+  (def AD_MAX_BATCH () -> i64 16)
+  (def AD_MAX_TXT_LEN () -> i64 512)
+  (def AD_MAX_RESOLUTION () -> i64 2048)
+  (def AD_SLAB_ALIGN () -> i64 256)
+  (def AD_MAX_SLAB_REGIONS () -> i64 48)
+  (def AD_MAX_MODEL_FILE_BYTES () -> i64 67108864)
+  (def AD_PHASE_TEXT () -> i64 1)
+  (def AD_PHASE_XFORM () -> i64 2)
+  (def AD_PHASE_VAE () -> i64 4)
+  (def AD_PHASE_ALL () -> i64 7)
+  (def AD_COND_BIT_Z0 () -> i64 1)
+  (def AD_COND_BIT_FLUX_PAIR () -> i64 2)
+  (def AD_COND_BIT_DIT_CLASS () -> i64 4)
+
+  ;; Canonical 43 Slab Region IDs.
+  (def AD_REG_Z0 () -> i64 0)
+  (def AD_REG_LAT_F32 () -> i64 1)
+  (def AD_REG_LAT_BF16 () -> i64 2)
+  (def AD_REG_PROMPT_EMBEDS () -> i64 3)
+  (def AD_REG_POOLED_EMBEDS () -> i64 4)
+  (def AD_REG_CLASS_IDS () -> i64 5)
+  (def AD_REG_ROPE_COS () -> i64 6)
+  (def AD_REG_ROPE_SIN () -> i64 7)
+  (def AD_REG_POS_EMB () -> i64 8)
+  (def AD_REG_SCHED_TABLES () -> i64 9)
+  (def AD_REG_STEP_IDX () -> i64 10)
+  (def AD_REG_CUBLAS_WS () -> i64 11)
+  (def AD_REG_GEMM_F32_STRIP () -> i64 12)
+  (def AD_REG_RGB8_OUT () -> i64 13)
+  (def AD_REG_RAW_MODEL_OUT () -> i64 14)
+  (def AD_REG_CFG_EPS () -> i64 15)
+  (def AD_REG_DPM_PREV_X0 () -> i64 16)
+  (def AD_REG_TXT_TOK_IDS () -> i64 17)
+  (def AD_REG_TXT_HIDDEN () -> i64 18)
+  (def AD_REG_TXT_QKV () -> i64 19)
+  (def AD_REG_TXT_ATTN_OUT () -> i64 20)
+  (def AD_REG_TXT_FFN_A () -> i64 21)
+  (def AD_REG_TXT_FFN_B () -> i64 22)
+  (def AD_REG_T5_BUCKET_LUT () -> i64 23)
+  (def AD_REG_TXT_STREAM () -> i64 24)
+  (def AD_REG_IMG_STREAM () -> i64 25)
+  (def AD_REG_JOINT_HIDDEN () -> i64 26)
+  (def AD_REG_NORM_TMP () -> i64 27)
+  (def AD_REG_QKV_BUF () -> i64 28)
+  (def AD_REG_Q_PACK () -> i64 29)
+  (def AD_REG_K_PACK () -> i64 30)
+  (def AD_REG_V_PACK () -> i64 31)
+  (def AD_REG_ATTN_MLP_CAT () -> i64 32)
+  (def AD_REG_FF_HIDDEN () -> i64 33)
+  (def AD_REG_MOD_PARAMS () -> i64 34)
+  (def AD_REG_TEMB () -> i64 35)
+  (def AD_REG_VAE_PING () -> i64 36)
+  (def AD_REG_VAE_PONG () -> i64 37)
+  (def AD_REG_VAE_RES () -> i64 38)
+  (def AD_REG_VAE_IM2COL () -> i64 39)
+  (def AD_REG_VAE_ATTN_SCRATCH () -> i64 40)
+  (def AD_REG_VAE_GN_STATS () -> i64 41)
+  (def AD_REG_VAE_OUT () -> i64 42)
+  (def AD_REG_COUNT () -> i64 43)
+
+  ;; Tensor Slot IDs & Stat IDs.
+  (def AD_SLOT_LAT_F32 () -> i64 0)
+  (def AD_SLOT_RAW_MODEL_OUT () -> i64 1)
+  (def AD_SLOT_CFG_EPS () -> i64 2)
+  (def AD_SLOT_DPM_PREV_X0 () -> i64 3)
+  (def AD_SLOT_PROMPT_EMBEDS () -> i64 4)
+  (def AD_SLOT_POOLED_EMBEDS () -> i64 5)
+  (def AD_SLOT_VAE_F32 () -> i64 6)
+  (def AD_SLOT_RGB8 () -> i64 7)
+  (def AD_SLOT_COUNT () -> i64 8)
+  (def AD_STAT_WEIGHT_BYTES () -> i64 0)
+  (def AD_STAT_WORK_SLAB_BYTES () -> i64 1)
+  (def AD_STAT_PEAK_DRIVER_VRAM_BYTES () -> i64 2)
+  (def AD_STAT_GRAPH_NODES () -> i64 3)
+  (def AD_STAT_AUTOTUNE_SHAPES () -> i64 4)
+  (def AD_STAT_LOAD_MS () -> i64 100)
+  (def AD_STAT_PLAN_SELECT_MS () -> i64 101)
+  (def AD_STAT_GRAPH_CAPTURE_MS () -> i64 102)
+  (def AD_STAT_TEXT_ENCODE_MS () -> i64 103)
+  (def AD_STAT_STEP_MS () -> i64 104)
+  (def AD_STAT_DENOISE_MS () -> i64 105)
+  (def AD_STAT_VAE_MS () -> i64 106)
+  (def AD_STAT_E2E_MS () -> i64 107)
+  (def AD_EPI_NONE () -> i64 0)
+  (def AD_EPI_BIAS () -> i64 1)
+  (def AD_EPI_GELU_BIAS () -> i64 2)
+
+  ;; POSIX & C standard library externs.
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-strlen "strlen" ((s c-ptr)) -> u64)
+  (extern-c x-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c x-openat "openat" ((dirfd i32) (path c-str) (flags i32)) -> i32)
+  (extern-c x-close "close" ((fd i32)) -> i32)
+  (extern-c x-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c x-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c x-fstatat "fstatat" ((dirfd i32) (path c-str) (st c-ptr) (flags i32)) -> i32)
+  (extern-c x-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c x-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c x-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c x-mu-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+  (extern-c x-mu-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c x-mu-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c x-cond-wait "pthread_cond_wait" ((cv c-ptr) (mu c-ptr)) -> i32)
+  (extern-c x-cond-bcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+  (extern-c x-cos "cos" ((x f64)) -> f64)
+  (extern-c x-sin "sin" ((x f64)) -> f64)
+  (extern-c x-pow "pow" ((x f64) (y f64)) -> f64)
+  (extern-c x-sqrt "sqrt" ((x f64)) -> f64)
+  (extern-c x-log "log" ((x f64)) -> f64)
+
+  ;; CUDA Driver API externs (libcuda.so.1, zero libcudart).
+  (extern-c x-cu-init "cuInit" ((flags u32)) -> i32)
+  (extern-c x-cu-dev-get "cuDeviceGet" ((out c-ptr) (ord i32)) -> i32)
+  (extern-c x-cu-dev-attr "cuDeviceGetAttribute" ((out c-ptr) (attr i32) (dev i32)) -> i32)
+  (extern-c x-cu-prim-ret "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> i32)
+  (extern-c x-cu-prim-rel "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
+  (extern-c x-cu-ctx-get "cuCtxGetCurrent" ((out c-ptr)) -> i32)
+  (extern-c x-cu-ctx-get-dev "cuCtxGetDevice" ((out c-ptr)) -> i32)
+  (extern-c x-cu-ctx-set "cuCtxSetCurrent" ((ctx c-ptr)) -> i32)
+  (extern-c x-cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
+  (extern-c x-cu-ctx-pop "cuCtxPopCurrent_v2" ((out c-ptr)) -> i32)
+  (extern-c x-cu-alloc "cuMemAlloc_v2" ((out c-ptr) (bytes u64)) -> i32)
+  (extern-c x-cu-free "cuMemFree_v2" ((dptr u64)) -> i32)
+  (extern-c x-cu-alloc-host "cuMemAllocHost_v2" ((out c-ptr) (bytes u64)) -> i32)
+  (extern-c x-cu-free-host "cuMemFreeHost" ((p c-ptr)) -> i32)
+  (extern-c x-cu-htod "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (n u64)) -> i32)
+  (extern-c x-cu-htod-a "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-dtoh-a "cuMemcpyDtoHAsync_v2" ((dst c-ptr) (src u64) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-dtod-a "cuMemcpyDtoDAsync_v2" ((dst u64) (src u64) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-memset-a "cuMemsetD8Async" ((dst u64) (val u32) (n u64) (st c-ptr)) -> i32)
+  (extern-c x-cu-st-new "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-st-del "cuStreamDestroy_v2" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-sync "cuStreamSynchronize" ((st c-ptr)) -> i32)
+  (extern-c x-cu-st-wait-ev "cuStreamWaitEvent" ((st c-ptr) (ev c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-ev-new "cuEventCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c x-cu-ev-del "cuEventDestroy_v2" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-rec "cuEventRecord" ((ev c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-ev-sync "cuEventSynchronize" ((ev c-ptr)) -> i32)
+  (extern-c x-cu-ev-ms "cuEventElapsedTime" ((out c-ptr) (e0 c-ptr) (e1 c-ptr)) -> i32)
+  (extern-c x-cu-g-beg "cuStreamBeginCapture_v2" ((st c-ptr) (mode i32)) -> i32)
+  (extern-c x-cu-g-end "cuStreamEndCapture" ((st c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-g-nodes "cuGraphGetNodes" ((g c-ptr) (nodes c-ptr) (cnt c-ptr)) -> i32)
+  (extern-c x-cu-g-ntype "cuGraphNodeGetType" ((node c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-cu-g-inst "cuGraphInstantiateWithFlags" ((out c-ptr) (g c-ptr) (flags u64)) -> i32)
+  (extern-c x-cu-g-up "cuGraphUpload" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-g-run "cuGraphLaunch" ((ge c-ptr) (st c-ptr)) -> i32)
+  (extern-c x-cu-g-edel "cuGraphExecDestroy" ((ge c-ptr)) -> i32)
+  (extern-c x-cu-g-del "cuGraphDestroy" ((g c-ptr)) -> i32)
+
+  ;; Shared zero-overhead h100_cu_driver.c PTX loader, kernel launcher, & per-DSO static registry storage.
+  (extern-c x-h100-pin-mod "h100_cu_pin_mod" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i64)
+  (extern-c x-h100-launch "h100_cu_launch"
+            ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32)
+             (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
+  (extern-c x-h100-reg-mu "h100_cu_reg_mu" () -> c-ptr)
+  (extern-c x-h100-reg-cv "h100_cu_reg_cv" () -> c-ptr)
+  (extern-c x-h100-reg-buf "h100_cu_reg_buf" () -> c-ptr)
+  (extern-c x-h100-cancel-off "h100_cu_cancel_off" () -> i32)
+  (extern-c x-h100-cancel-on "h100_cu_cancel_on" ((old i32)) -> void)
+
+  ;; cuBLASLt externs (libcublasLt.so).
+  (extern-c x-lt-create "cublasLtCreate" ((out c-ptr)) -> i32)
+  (extern-c x-lt-destroy "cublasLtDestroy" ((h c-ptr)) -> i32)
+  (extern-c x-lt-desc-new "cublasLtMatmulDescCreate" ((out c-ptr) (ct i32) (st i32)) -> i32)
+  (extern-c x-lt-desc-del "cublasLtMatmulDescDestroy" ((d c-ptr)) -> i32)
+  (extern-c x-lt-desc-set "cublasLtMatmulDescSetAttribute" ((d c-ptr) (attr i32) (buf c-ptr) (sz u64)) -> i32)
+  (extern-c x-lt-lay-new "cublasLtMatrixLayoutCreate" ((out c-ptr) (dt i32) (r u64) (c u64) (ld i64)) -> i32)
+  (extern-c x-lt-lay-del "cublasLtMatrixLayoutDestroy" ((l c-ptr)) -> i32)
+  (extern-c x-lt-pref-new "cublasLtMatmulPreferenceCreate" ((out c-ptr)) -> i32)
+  (extern-c x-lt-pref-del "cublasLtMatmulPreferenceDestroy" ((p c-ptr)) -> i32)
+  (extern-c x-lt-pref-set "cublasLtMatmulPreferenceSetAttribute" ((p c-ptr) (attr i32) (buf c-ptr) (sz u64)) -> i32)
+  (extern-c x-lt-heur "cublasLtMatmulAlgoGetHeuristic"
+            ((h c-ptr) (d c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (dd c-ptr) (p c-ptr)
+             (req i32) (res c-ptr) (ret c-ptr)) -> i32)
+  (extern-c x-lt-acheck "cublasLtMatmulAlgoCheck"
+            ((h c-ptr) (d c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (dd c-ptr) (algo c-ptr) (res c-ptr)) -> i32)
+  (extern-c x-lt-acap "cublasLtMatmulAlgoCapGetAttribute"
+            ((algo c-ptr) (attr i32) (buf c-ptr) (sz u64) (wr c-ptr)) -> i32)
+  (extern-c x-lt-matmul "cublasLtMatmul"
+            ((h c-ptr) (d c-ptr) (al c-ptr) (a c-ptr) (ad c-ptr) (b c-ptr) (bd c-ptr)
+             (be c-ptr) (c c-ptr) (cd c-ptr) (dd c-ptr) (ddd c-ptr) (algo c-ptr)
+             (ws c-ptr) (wsz u64) (st c-ptr)) -> i32)
+
+  ;; Max positive Alien fixnum i64 (2^60 - 1) for overflow-guarded unsigned math.
+  (def- max-fix () -> i64 1152921504606846975)
+
+  ;; Copies string msg into C char buffer dst[0..cap-1] with NUL termination.
+  (def- write-cstr-go ((dst int) (msg str) (i i64) (lim i64)) -> i64 !ffi
+    (if (fx>= i lim) (progn (ffi-write-u8 dst i 0) i)
+      (progn (ffi-write-u8 dst i (byte msg i)) (write-cstr-go dst msg (fx+ i 1) lim))))
+
+  ;; Writes string msg safely into caller C buffer (no-op if dst==0 or cap<=0).
+  (def c-write-cstr ((dst int) (cap i64) (msg str)) -> i64 !ffi
+    (if (or (= dst 0) (fx<= cap 0)) 0
+      (let* ((n (len msg)) (lim (if (fx< n (fx- cap 1)) n (fx- cap 1))))
+        (write-cstr-go dst msg 0 lim))))
+
+  ;; Formats error message into optional C error buffer and returns status code rc.
+  (def ad-set-err-buf ((err int) (cap i64) (rc i64) (msg str)) -> i64 !ffi
+    (c-write-cstr err cap msg) rc)
+
+  ;; Reads a NUL-terminated C string pointer into an Alien str via O(n) strbuf.
+  (def- cstr-go ((p int) (i i64) (n i64) (b any)) -> str !ffi
+    (if (fx>= i n) (strbuf-to-str b)
+      (cstr-go p (fx+ i 1) n (strbuf-push-byte! b (ffi-read-u8 p i)))))
+
+  ;; Converts C char* pointer p to an Alien str (empty if NULL).
+  (def c-cstr->str ((p int)) -> str !ffi
+    (if (= p 0) "" (let ((n (x-strlen p))) (cstr-go p 0 n (strbuf-new n)))))
+
+  ;; 256-byte upward alignment (unchecked small positive values).
+  (def ad-align256 ((n i64)) -> i64 (fxand (fx+ n 255) -256))
+
+  ;; Overflow-checked non-negative u64 addition bounded by Alien fixnum max (2^60 - 1).
+  (def ad-add-u64-ok ((a i64) (b i64)) -> (pair bool i64)
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (max-fix) b))) (cons nil 0) (cons t (fx+ a b))))
+
+  ;; Overflow-checked non-negative u64 multiplication bounded by Alien fixnum max (2^60 - 1).
+  (def ad-mul-u64-ok ((a i64) (b i64)) -> (pair bool i64)
+    (cond
+      ((or (fx< a 0) (fx< b 0)) (cons nil 0))
+      ((or (fx= a 0) (fx= b 0)) (cons t 0))
+      ((fx> a (fx/ (max-fix) b)) (cons nil 0))
+      (t (cons t (fx* a b)))))
+
+  ;; Overflow-checked 256-byte upward alignment.
+  (def ad-align256-ok ((n i64)) -> (pair bool i64)
+    (let ((p (ad-add-u64-ok n 255)))
+      (if (car p) (cons t (fxand (cdr p) -256)) (cons nil 0))))
+
+  ;; True iff CUresult (positive or negative -CUresult from h100_cu_launch) is a fatal/sticky fault.
+  (def ad-is-sticky-cu ((rc i64)) -> bool
+    (let ((c (if (fx< rc 0) (fx- 0 rc) rc)))
+      (or (fx= c 3) (fx= c 4) (fx= c 201) (fx= c 214) (fx= c 700) (fx= c 702)
+          (fx= c 709) (fx= c 710) (fx= c 714) (fx= c 715) (fx= c 716) (fx= c 717)
+          (fx= c 718) (fx= c 719))))
+
+  ;; Zero-allocation IEEE-754 bit-reinterpretation and BF16 RNE helpers.
+  (def ad-f32->u32 ((v f64)) -> i64 (fxand (f64->f32-bits v) 4294967295))
+
+  (def ad-u32->f32 ((bits i64)) -> f64 (f32-bits->f64 (fxand bits 4294967295)))
+
+  (def ad-f32-finite? ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
+  (def ad-f64-finite? ((v f64)) -> bool (and (f64= v v) (f64= (- v v) 0.0)))
+
+  ;; Checked f64 -> f32 range validation (finite and |v| <= FLT_MAX).
+  (def ad-f64->f32-ok ((v f64)) -> bool
+    (and (ad-f64-finite? v) (not (f64> (if (f64< v 0.0) (- 0.0 v) v) 3.4028234663852886e38))))
+
+  ;; Converts IEEE-754 float32 bit pattern to BF16 u16 with round-to-nearest-even (RNE).
+  (def ad-f32->bf16-rne ((bits i64)) -> i64
+    (if (fx= (fxand bits 2139095040) 2139095040)
+      (if (fx= (fxand bits 8388607) 0) (fxand (fxshr bits 16) 65535) 32704)
+      (let* ((lsb (fxand (fxshr bits 16) 1)) (rnd (fx+ 32767 lsb)))
+        (fxand (fxshr (fx+ bits rnd) 16) 65535))))
+
+  ;; Widens BF16 u16 to f64.
+  (def ad-bf16->f32 ((bf i64)) -> f64 (ad-u32->f32 (fxshl (fxand bf 65535) 16)))
+
+  ;; Fail-closed Linux ABI query via uname(): returns (vec st_mode_off O_DIRECTORY O_NOFOLLOW) or (vec -1 0 0).
+  (def c-arch-abi () -> (vec i64) !ffi
+    (let ((u (x-calloc 1 512)))
+      (if (= u 0) (vec -1 0 0)
+        (let ((r (if (not (fx= (x-uname u) 0)) (vec -1 0 0)
+                   (let ((m (c-cstr->str (+ u 260))))
+                     (cond
+                       ((and (fx>= (len m) 5) (equal (sub m 0 5) "aarch")) (vec 16 16384 32768))
+                       ((and (fx>= (len m) 5) (equal (sub m 0 5) "x86_6")) (vec 24 65536 131072))
+                       (t (vec -1 0 0)))))))
+          (x-free u) r))))
+
+  ;; Returns monotonic wall time in milliseconds via CLOCK_MONOTONIC (1).
+  (def c-mono-ms () -> f64 !ffi
+    (let ((ts (x-calloc 1 16)))
+      (if (= ts 0) 0.0
+        (let ((v (if (fx= (x-clock 1 ts) 0)
+                   (+ (* (f64 (ffi-read-i64 ts 0)) 1000.0) (/ (f64 (ffi-read-i64 ts 8)) 1000000.0))
+                   0.0)))
+          (x-free ts) v))))
+
+  ;; Thin POSIX/libc wrappers.
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+  (def c-free ((p int)) -> i64 !ffi (if (not (= p 0)) (x-free p)) 0)
+  (def c-memcpy ((d int) (s int) (n i64)) -> int !ffi (x-memcpy d s n))
+  (def c-memset ((d int) (v i64) (n i64)) -> int !ffi (x-memset d v n))
+  (def c-strlen ((p int)) -> i64 !ffi (x-strlen p))
+  (def c-open ((p str) (f i64)) -> i64 !ffi (x-open p f))
+  (def c-openat ((dfd i64) (p str) (f i64)) -> i64 !ffi (x-openat dfd p f))
+  (def c-close ((fd i64)) -> i64 !ffi (x-close fd))
+  (def c-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi (x-pread fd buf n off))
+  (def c-fstat ((fd i64) (st int)) -> i64 !ffi (x-fstat fd st))
+  (def c-fstatat ((dfd i64) (p str) (st int) (fl i64)) -> i64 !ffi (x-fstatat dfd p st fl))
+  (def c-errno () -> i64 !ffi (ffi-read-i32 (x-errno-loc) 0))
+  (def c-set-errno ((e i64)) -> i64 !ffi (ffi-write-i32 (x-errno-loc) 0 e) 0)
+  (def c-mu-init ((mu int)) -> i64 !ffi (x-mu-init mu 0))
+  (def c-mu-destroy ((mu int)) -> i64 !ffi (x-mu-destroy mu))
+  (def c-mu-lock ((mu int)) -> i64 !ffi (x-mu-lock mu))
+  (def c-mu-unlock ((mu int)) -> i64 !ffi (x-mu-unlock mu))
+  (def c-cond-wait ((cv int) (mu int)) -> i64 !ffi (x-cond-wait cv mu))
+  (def c-cond-bcast ((cv int)) -> i64 !ffi (x-cond-bcast cv))
+  (def c-cancel-off () -> i64 !ffi (x-h100-cancel-off))
+  (def c-cancel-on ((old i64)) -> i64 !ffi (x-h100-cancel-on old) 0)
+  (def c-cos ((x f64)) -> f64 !ffi (x-cos x))
+  (def c-sin ((x f64)) -> f64 !ffi (x-sin x))
+  (def c-pow ((x f64) (y f64)) -> f64 !ffi (x-pow x y))
+  (def c-sqrt ((x f64)) -> f64 !ffi (x-sqrt x))
+  (def c-log ((x f64)) -> f64 !ffi (x-log x))
+
+  ;; Helper reading an out-pointer (u64) from a CUDA driver call returning (rc . val).
+  (def- cu-out-u64 ((f (fn (int) i64 !ffi))) -> (pair i64 int) !ffi
+    (let ((b (x-calloc 1 16)))
+      (if (= b 0) (cons 2 0)
+        (let* ((rc (f b)) (v (ffi-read-u64 b 0))) (x-free b) (cons rc v)))))
+
+  ;; Helper reading an out-i32 from a CUDA driver call returning (rc . val).
+  (def- cu-out-i32 ((f (fn (int) i64 !ffi))) -> (pair i64 i64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons 2 0)
+        (let* ((rc (f b)) (v (ffi-read-i32 b 0))) (x-free b) (cons rc v)))))
+
+  ;; CUDA Driver API wrappers.
+  (def cu-init () -> i64 !ffi (x-cu-init 0))
+  (def cu-dev-get ((ord i64)) -> (pair i64 i64) !ffi (cu-out-i32 (lambda ((b int)) (x-cu-dev-get b ord))))
+  (def cu-dev-attr ((attr i64) (dev i64)) -> (pair i64 i64) !ffi (cu-out-i32 (lambda ((b int)) (x-cu-dev-attr b attr dev))))
+  (def cu-prim-retain ((dev i64)) -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-prim-ret b dev))))
+  (def cu-prim-release ((dev i64)) -> i64 !ffi (x-cu-prim-rel dev))
+  (def cu-ctx-get () -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-ctx-get b))))
+  (def cu-ctx-get-at ((scr int)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0) (let ((rc (x-cu-ctx-get scr))) (cons rc (ffi-read-u64 scr 0))))
+  (def cu-ctx-get-dev () -> (pair i64 i64) !ffi (cu-out-i32 (lambda ((b int)) (x-cu-ctx-get-dev b))))
+  (def cu-ctx-set ((ctx int)) -> i64 !ffi (x-cu-ctx-set ctx))
+  (def cu-ctx-push ((ctx int)) -> i64 !ffi (x-cu-ctx-push ctx))
+  (def cu-ctx-pop () -> i64 !ffi (car (cu-out-u64 (lambda ((b int)) (x-cu-ctx-pop b)))))
+  (def cu-ctx-pop-at ((scr int)) -> i64 !ffi (ffi-write-u64 scr 0 0) (x-cu-ctx-pop scr))
+  (def cu-alloc ((bytes i64)) -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-alloc b bytes))))
+  (def cu-free ((d int)) -> i64 !ffi (if (= d 0) 0 (x-cu-free d)))
+  (def cu-alloc-host ((bytes i64)) -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-alloc-host b bytes))))
+  (def cu-free-host ((p int)) -> i64 !ffi (if (= p 0) 0 (x-cu-free-host p)))
+  (def cu-htod ((dst int) (src int) (n i64)) -> i64 !ffi (if (fx<= n 0) 0 (x-cu-htod dst src n)))
+  (def cu-htod-async ((dst int) (src int) (n i64) (st int)) -> i64 !ffi (if (fx<= n 0) 0 (x-cu-htod-a dst src n st)))
+  (def cu-dtoh-async ((dst int) (src int) (n i64) (st int)) -> i64 !ffi (if (fx<= n 0) 0 (x-cu-dtoh-a dst src n st)))
+  (def cu-dtod-async ((dst int) (src int) (n i64) (st int)) -> i64 !ffi (if (fx<= n 0) 0 (x-cu-dtod-a dst src n st)))
+  (def cu-memset-async ((dst int) (v i64) (n i64) (st int)) -> i64 !ffi (if (fx<= n 0) 0 (x-cu-memset-a dst v n st)))
+  (def cu-stream-new () -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-st-new b 1))))
+  (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-del st)))
+  (def cu-stream-sync ((st int)) -> i64 !ffi (if (= st 0) 0 (x-cu-st-sync st)))
+  (def cu-stream-wait-ev ((st int) (ev int)) -> i64 !ffi (x-cu-st-wait-ev st ev 0))
+  (def cu-ev-new ((flags i64)) -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-ev-new b flags))))
+  (def cu-ev-del ((ev int)) -> i64 !ffi (if (= ev 0) 0 (x-cu-ev-del ev)))
+  (def cu-ev-rec ((ev int) (st int)) -> i64 !ffi (x-cu-ev-rec ev st))
+  (def cu-ev-sync ((ev int)) -> i64 !ffi (x-cu-ev-sync ev))
+  (def cu-ev-ms ((e0 int) (e1 int)) -> (pair i64 f64) !ffi
+    (let ((b (x-calloc 1 8)))
+      (if (= b 0) (cons 2 0.0)
+        (let* ((rc (x-cu-ev-ms b e0 e1)) (ms (ffi-read-f32 b 0))) (x-free b) (cons rc ms)))))
+  (def cu-ev-ms-at ((scr int) (e0 int) (e1 int)) -> (pair i64 f64) !ffi
+    (ffi-write-i32 scr 0 0) (let ((rc (x-cu-ev-ms scr e0 e1))) (cons rc (ffi-read-f32 scr 0))))
+  (def cu-graph-begin ((st int)) -> i64 !ffi (x-cu-g-beg st 1))
+  (def cu-graph-end ((st int)) -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-g-end st b))))
+  (def cu-graph-end-at ((st int) (scr int)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0) (let ((rc (x-cu-g-end st scr))) (cons rc (ffi-read-u64 scr 0))))
+  (def cu-graph-nodes ((g int) (nodes int) (cnt-ptr int)) -> i64 !ffi (x-cu-g-nodes g nodes cnt-ptr))
+  (def cu-graph-node-type ((nd int)) -> (pair i64 i64) !ffi (cu-out-i32 (lambda ((b int)) (x-cu-g-ntype nd b))))
+  (def cu-graph-inst ((g int)) -> (pair i64 int) !ffi (cu-out-u64 (lambda ((b int)) (x-cu-g-inst b g 0))))
+  (def cu-graph-inst-at ((g int) (scr int)) -> (pair i64 int) !ffi
+    (ffi-write-u64 scr 0 0) (let ((rc (x-cu-g-inst scr g 0))) (cons rc (ffi-read-u64 scr 0))))
+  (def cu-graph-upload ((ge int) (st int)) -> i64 !ffi (x-cu-g-up ge st))
+  (def cu-graph-launch ((ge int) (st int)) -> i64 !ffi (x-cu-g-run ge st))
+  (def cu-graph-exec-del ((ge int)) -> i64 !ffi (if (= ge 0) 0 (x-cu-g-edel ge)))
+  (def cu-graph-del ((g int)) -> i64 !ffi (if (= g 0) 0 (x-cu-g-del g)))
+
+  ;; PTX loader & kernel launch wrappers via h100_cu_driver.c.
+  (def ad-drv-pin-mod ((mod-id i64) (ptx str) (st int)) -> i64 !ffi (x-h100-pin-mod mod-id ptx st))
+  (def ad-drv-launch ((tok i64) (fn str) (gx i64) (gy i64) (gz i64)
+                      (bx i64) (by i64) (bz i64) (sm i64) (st int) (pp int)) -> i64 !ffi
+    (let ((r (x-h100-launch tok fn gx gy gz bx by bz sm st pp)))
+      (if (fx< r 0) (fx- 0 r) r)))
+  (def ad-reg-mu () -> int !ffi (x-h100-reg-mu))
+  (def ad-reg-cv () -> int !ffi (x-h100-reg-cv))
+  (def ad-reg-buf () -> int !ffi (x-h100-reg-buf))
+
+  ;; cuBLASLt thin wrappers.
+  (def c-lt-create ((out int)) -> i64 !ffi (x-lt-create out))
+  (def c-lt-destroy ((h int)) -> i64 !ffi (if (= h 0) 0 (x-lt-destroy h)))
+  (def c-lt-desc-new ((out int) (ct i64) (st i64)) -> i64 !ffi (x-lt-desc-new out ct st))
+  (def c-lt-desc-del ((d int)) -> i64 !ffi (if (= d 0) 0 (x-lt-desc-del d)))
+  (def c-lt-desc-set ((d int) (a i64) (b int) (sz i64)) -> i64 !ffi (x-lt-desc-set d a b sz))
+  (def c-lt-lay-new ((out int) (dt i64) (r i64) (c i64) (ld i64)) -> i64 !ffi (x-lt-lay-new out dt r c ld))
+  (def c-lt-lay-del ((l int)) -> i64 !ffi (if (= l 0) 0 (x-lt-lay-del l)))
+  (def c-lt-pref-new ((out int)) -> i64 !ffi (x-lt-pref-new out))
+  (def c-lt-pref-del ((p int)) -> i64 !ffi (if (= p 0) 0 (x-lt-pref-del p)))
+  (def c-lt-pref-set ((p int) (a i64) (b int) (sz i64)) -> i64 !ffi (x-lt-pref-set p a b sz))
+  (def c-lt-heur ((h int) (d int) (a int) (b int) (c int) (dd int) (p int) (req i64) (res int) (ret int)) -> i64 !ffi
+    (x-lt-heur h d a b c dd p req res ret))
+  (def c-lt-algo-check ((h int) (d int) (a int) (b int) (c int) (dd int) (algo int) (res int)) -> i64 !ffi
+    (x-lt-acheck h d a b c dd algo res))
+  (def c-lt-algo-cap ((algo int) (a i64) (buf int) (sz i64) (wr int)) -> i64 !ffi (x-lt-acap algo a buf sz wr))
+  (def c-lt-matmul ((h int) (d int) (al int) (a int) (ad int) (b int) (bd int) (be int)
+                    (c int) (cd int) (dd int) (ddd int) (algo int) (ws int) (wsz i64) (st int)) -> i64 !ffi
+    (x-lt-matmul h d al a ad b bd be c cd dd ddd algo ws wsz st)))
