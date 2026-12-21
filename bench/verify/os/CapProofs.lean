@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract capability-table safety theorems (T1, T2, T7) proved over pinned AlienOSModel (zero concrete constants of its own; refined by extracted S1RefinementProofs.lean).
 /-
   CapProofs.lean -- Machine-Checked Proofs for T1, T2, and T7 (Init-only Lean 4)
 

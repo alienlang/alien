@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   AlienOsDesktopEndToEnd: Composed End-to-End Desktop Security Theorem for the AlienOS Desktop
   Shell. Unifies all 6 mechanically extracted Desktop safety modules:

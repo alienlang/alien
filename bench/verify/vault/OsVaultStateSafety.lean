@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsVaultStateSafety: universal & multi-step inductive Lean 4.36.0 safety proofs over the
   mechanically extracted stateful transition kernel OsVaultSmExtracted (generated from

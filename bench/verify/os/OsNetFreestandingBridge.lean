@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetFreestandingBridge.lean -- Init-only Lean 4.36.0 equivalence bridge (F1..F6)
   connecting the six freestanding Typed Alien-S scalar leaves in

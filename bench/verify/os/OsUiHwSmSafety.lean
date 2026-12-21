@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiHwSmSafety: universal Lean 4 safety, monotonicity, disjointness, and multi-step composition
   theorems for the R1+R2 AlienOS Desktop Shell wrapper state machines (P3 scanout & vblank custody,

@@ -159,7 +159,8 @@
       ((or (equal name "CC") (equal name "LEAN")) 'tool-bin)
       ((or (equal name "MLM_BUILD") (equal name "ML_RT_DIR") (equal name "ML_PTXZ_DIR") (equal name "ML_RT_BUILD")
            (equal name "ML_GEN_PTX_NAMES") (equal name "ML_GEN_PTX_HEADERS") (equal name "ML_GEN_PTX_STAMP")
-           (equal name "ML_GEN_SPIRV_HEADER") (equal name "ML_HSOC_PTX_C") (equal name "ML_PTXZ_STAMP")
+           (equal name "ML_GEN_SPIRV_HEADER") (equal name "ML_GEN_MSL_HEADER") (equal name "ML_SPV_LEAVES_O")
+           (equal name "ML_HSOC_PTX_C") (equal name "ML_PTXZ_STAMP")
            (equal name "ML_RECSYS_LEAF_TOOL_STAMP") (equal name "ML_RT_PACK_MODE"))
        'ml-target-path)
       (t 'none)))
@@ -376,10 +377,11 @@
            (i (norm-mk-target-idx tg 0 n)))
       (if (fx= i 0) tg (sub tg i n))))
 
-  ;; True iff nm is one of the 9 exact static ML build-path target macros permitted in `$`-expanded rule targets.
+  ;; True iff nm is one of the 11 exact static ML build-path target macros permitted in `$`-expanded rule targets.
   (def- allowed-ml-target-var-p ((nm str)) -> bool
     (or (equal nm "MLM_BUILD") (equal nm "ML_RT_BUILD") (equal nm "ML_HSOC_PTX_C")
         (equal nm "ML_GEN_PTX_STAMP") (equal nm "ML_GEN_PTX_HEADERS") (equal nm "ML_GEN_SPIRV_HEADER")
+        (equal nm "ML_GEN_MSL_HEADER") (equal nm "ML_SPV_LEAVES_O")
         (equal nm "ML_PTXZ_STAMP") (equal nm "ML_RT_PACK_MODE") (equal nm "ML_RECSYS_LEAF_TOOL_STAMP")))
 
   ;; Prefix each filename in fnames with pfx and prepend normalized target to acc.

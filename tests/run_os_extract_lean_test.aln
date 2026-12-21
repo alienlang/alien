@@ -22,9 +22,10 @@
         (vec "S1RefinementProofs" "AlienOSExtract")
         (vec "ConcurrentSmpProofs" "AlienOS.Smp")))
 
-;; Module stems only (for file coverage checks; unified_x64 modules are audited by tests/run_os_unified_extract_test.aln).
+;; Module stems only (for file coverage checks; unified_x64 and freestanding net modules are audited by their dedicated gates).
 (def- extract-module-stems () -> (list str)
-  (list "ExtractedS1" "S1RefinementProofs" "ConcurrentSmpProofs" "ExtractedUnified" "UnifiedRefinementProofs"))
+  (list "ExtractedS1" "S1RefinementProofs" "ConcurrentSmpProofs" "ExtractedUnified" "UnifiedRefinementProofs"
+        "ExtractedOsNetFreestanding"))
 
 ;; Allowed import targets inside bench/verify/os/extract/*.lean (strict Init + local modules).
 (def- allowed-imports () -> (list str)

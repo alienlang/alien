@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiSessionSmSafety: universal Lean 4.36.0 safety and multi-step inductive trace theorems for the
   AlienOS Desktop Shell session security state machine (boot nonce gate, re-boot token and sticky
