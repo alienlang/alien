@@ -3219,6 +3219,107 @@
       (check "l1 comp+random tail -into! & str no-OOB + expansion cap" ok-l1-cap)
       (check "l1 hc unseen-symbol mark-hc-retry! roundtrip" ok-l1-rt))))
 
+;; Reference byte-by-byte prefix oracle for dh/match-len regression checks.
+(def- ml-ref ((s str) (a i64) (b i64) (k i64) (mx i64)) -> i64
+  (cond
+    ((fx>= k mx) mx)
+    ((fx= (byte s (fx+ a k)) (byte s (fx+ b k))) (ml-ref s a b (fx+ k 1) mx))
+    (t k)))
+
+;; Checks dh/match-len against ml-ref across every starting offset k in ks for one (s, a, b, mx) case.
+(def- ml-check-ks ((s str) (a i64) (b i64) (mx i64) (ks (list i64))) -> bool
+  (cond
+    ((null ks) t)
+    ((fx= (dh/match-len s a b (car ks) mx) (ml-ref s a b (car ks) mx))
+     (ml-check-ks s a b mx (cdr ks)))
+    (t nil)))
+
+;; Sweeps mismatch offset m in 0..80 for dh/match-len against ml-ref with cap mx.
+(def- ml-sweep-m ((base str) (m i64) (mx i64)) -> bool
+  (if (fx> m 80)
+    t
+    (let* ((tail (if (fx< m (len base))
+                   (cat (sub base 0 m) "Z" (sub base (fx+ m 1) (len base)))
+                   base))
+           (s (cat base tail))
+           (a 0)
+           (b (len base)))
+      (if (ml-check-ks s a b mx (list 0 1 3 4 7 8 12 31 32 39 40 mx (fx+ mx 3)))
+        (ml-sweep-m base (fx+ m 1) mx)
+        nil))))
+
+;; Sweeps every cap mx in 0..80 on identical strings across short, word-boundary, and k>=mx offsets.
+(def- ml-sweep-mx ((s str) (b i64) (mx i64)) -> bool
+  (cond
+    ((fx> mx 80) t)
+    ((ml-check-ks s 0 b mx (list 0 1 4 7 8 12 31 32 mx (fx+ mx 2)))
+     (ml-sweep-mx s b (fx+ mx 1)))
+    (t nil)))
+
+;; Checks exact EOF windows (b + mx == len(s) and reversed a + mx == len(s)) for boundary k offsets.
+(def- ml-eof-case ((w i64)) -> bool
+  (let* ((half (sub (rep "abcdefgh01234567" 6) 0 w))
+         (s (cat half half))
+         (k8 (if (fx> w 8) (fx- w 8) 0))
+         (k7 (if (fx> w 7) (fx- w 7) 0))
+         (k1 (if (fx> w 1) (fx- w 1) 0))
+         (ks (list 0 1 k8 k7 k1 w (fx+ w 2))))
+    (and (ml-check-ks s 0 w w ks) (ml-check-ks s w 0 w ks))))
+
+;; Sweeps exact EOF boundary widths in ws for both a < b and a > b.
+(def- ml-sweep-eof ((ws (list i64))) -> bool
+  (cond
+    ((null ws) t)
+    ((ml-eof-case (car ws)) (ml-sweep-eof (cdr ws)))
+    (t nil)))
+
+;; Regression checks for dh/match-len 8B fast path + 4-param 32B/8B/1B match-len-rem scanner.
+(def- t-match-len-regress ((tl Tally)) -> Tally
+  (let* ((base (rep "abcdefgh01234567" 6))
+         (dup (cat base base))
+         (rle (cat (rep "abc" 100) "X"))
+         (b0 (rep (bytes-byte 0) 7))
+         (hi-a (cat b0 (bytes-byte 0) b0 (bytes-byte 127)))
+         (hi-b (cat b0 (bytes-byte 128) b0 (bytes-byte 255)))
+         (hi-s (cat hi-a hi-b))
+         (hi-s2 (cat (rep (bytes-byte 0) 8) hi-a (rep (bytes-byte 0) 8) hi-b))
+         (s40 (rep "a" 40))
+         (ok-m80 (ml-sweep-m base 0 80))
+         (ok-m39 (ml-sweep-m base 0 39))
+         (ok-m40 (ml-sweep-m base 0 40))
+         (ok-m41 (ml-sweep-m base 0 41))
+         (ok-m7 (ml-sweep-m base 0 7))
+         (ok-m8 (ml-sweep-m base 0 8))
+         (ok-mx (ml-sweep-mx dup (len base) 0))
+         (ok-eof (and (fx= (dh/match-len "" 0 0 0 0) 0)
+                      (fx= (dh/match-len dup 0 0 0 80) 80)
+                      (ml-sweep-eof (list 0 1 3 4 7 8 9 31 32 33 39 40 41 72))))
+         (ok-hi (and (fx= (dh/match-len hi-s 0 16 0 16) 7)
+                     (fx= (dh/match-len hi-s 16 0 0 16) 7)
+                     (fx= (dh/match-len hi-s 0 16 8 16) 15)
+                     (fx= (dh/match-len hi-s 16 0 8 16) 15)
+                     (fx= (dh/match-len hi-s2 0 24 0 24) 15)
+                     (fx= (dh/match-len hi-s2 24 0 0 24) 15)))
+         (ok-kwrap (and (fx= (dh/match-len s40 0 33 1152921504606846943 1) 1)
+                        (fx= (dh/match-len s40 0 32 1152921504606846936 4) 4)
+                        (fx= (dh/match-len s40 0 10 1152921504606846970 20) 20)))
+         (ok-ov (and (fx= (dh/match-len rle 0 3 0 258) 258)
+                     (fx= (dh/match-len rle 0 3 8 258) 258)
+                     (fx= (dh/match-len rle 0 3 0 298) 297)
+                     (fx= (dh/match-len rle 0 6 0 258) 258)
+                     (fx= (dh/match-len rle 0 33 0 258) 258)
+                     (fx= (dh/match-len (cat (rep "a" 260) "b") 0 1 0 258) 258)
+                     (fx= (dh/match-len (cat (rep "a" 260) "b") 0 1 0 260) 259))))
+    (->> tl
+      (check "match-len mismatch sweep 0..80 (mx=80)" ok-m80)
+      (check "match-len mismatch sweep 0..80 (mx=39/40/41)" (and ok-m39 ok-m40 ok-m41))
+      (check "match-len mismatch sweep 0..80 (mx=7/8)" (and ok-m7 ok-m8))
+      (check "match-len cap sweep mx=0..80 + k>=mx" ok-mx)
+      (check "match-len exact EOF & reversed a>b sweep" ok-eof)
+      (check "match-len high-bit MSB mismatch both orders" ok-hi)
+      (check "match-len large k>=mx fixnum wrap guard" ok-kwrap)
+      (check "match-len overlapping RLE up to 258..298B" ok-ov))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -3261,7 +3362,8 @@
               (t-round13-audit)
               (t-fused-inf-regress)
               (t-fused-inf-modes-regress)
-              (t-fused-inf-w4-regress))))
+              (t-fused-inf-w4-regress)
+              (t-match-len-regress))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
