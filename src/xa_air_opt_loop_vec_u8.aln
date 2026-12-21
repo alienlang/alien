@@ -2986,12 +2986,7 @@
                    ((or (and g0 (has r61 v0)) (and g1 (has r61 v1))) (cons (put r61 d0 t) r60))
                    (t fp))))
           (t fp))))))
-;; Extend `ge0` tracking through LICM-hoisted non-negative `(l.add k 0)` constants and `(l.and var var)` with a `ge0` operand.
+;; Extend `ge0` tracking through LICM-hoisted non-negative `(l.add k 0)` constants, `(l.and var var)`, `(l.val.bits nonneg)`, and `(l.sar ge0 k)`.
 (def xa-air-opt-sf-ge0-v (op args valtbl ge0-m fit60-m) -> bool
   (or (xa-air-opt-sf-inst-ge0-p op args valtbl ge0-m fit60-m)
-      (and (pairp args) (pairp (cdr args))
-           (or (and (equal op "l.add") (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i) (equal (nth 1 args) '(imm-i 0))
-                    (xa-air-opt-kb-word-p (xa-air-v-op-arg1 (nth 0 args))) (>= (xa-air-v-op-arg1 (nth 0 args)) 0))
-               (and (equal op "l.and")
-                    (or (and (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (get ge0-m (xa-air-v-op-arg1 (nth 0 args))) t))
-                        (and (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (get ge0-m (xa-air-v-op-arg1 (nth 1 args))) t))))))))
+      (xa-air-opt-sf-ge0-extra-p op args valtbl ge0-m)))
