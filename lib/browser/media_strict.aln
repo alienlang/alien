@@ -1,0 +1,230 @@
+;;; lib/browser/media_strict.aln -- Shared strict zero-cap media decoders (Zstd, WAV/FLAC, PDF wrap)
+;;; Pure library module (`--caps none --strict-types`) providing one single source of truth for
+;;; decompression bomb budgets, WAV/FLAC Lean-verified PCM decoding, and PDF text line wrapping
+;;; shared by `browser.decode`, `browser.web_v10`, and `examples/alien_browser/browser_wasm_media.aln`.
+
+(module browser.media_strict
+  (export
+    pre-decompress-cap
+    ZSTD-MAX-WINDOW ZSTD-MAX-SEQUENCES decode-zstd-body-strict
+    wrap-pdf-lines
+    flac-magic? decode-audio-strict decode-audio-json-strict decode-audio-pcm-strict)
+
+  (import result :as res)
+  (import common_util :as _cu)
+  (import wav :as wav)
+  (import flac :as flac)
+  (import flac_meta :as fm)
+  (import audio_pcm :as pcm)
+  (import zstd :as zs)
+  (import browser.limits :as lim)
+  (import browser.verify_sec :as vs)
+  (import browser.web_media_core :as wmc)
+
+  ;; Pre-decompression output ceiling matching Lean-verified budget guards:
+  ;; min(max-out, 64 MiB, max(256 KiB, 20 * raw-len)), overflow-safe so bombs never allocate beyond ratio budget.
+  (def pre-decompress-cap ((raw-len i64) (max-out i64)) -> i64
+    (let* ((mo (if (fx> max-out 67108864) 67108864 max-out))
+           (r20 (if (fx> raw-len 3355443) 67108864 (fx* raw-len 20)))
+           (rcap (if (fx> r20 262144) r20 262144)))
+      (if (fx< mo rcap) mo rcap)))
+
+  ;; Zstd sliding-window ceiling (8 MiB).
+  (def ZSTD-MAX-WINDOW () -> i64 8388608)
+
+  ;; Zstd sequence work ceiling (2M sequences).
+  (def ZSTD-MAX-SEQUENCES () -> i64 2000000)
+
+  ;; Decode RFC 8878 Zstandard body under unified pre-decompression bomb cap, 8 MiB window, and shared whole-body
+  ;; 2M sequence, 64 empty-block, and 64 frame budgets (blocks concatenated-frame & empty-Huffman-block DoS).
+  (def decode-zstd-body-strict ((raw str) (max-out i64)) -> (res/Result str str)
+    (if (fx< max-out 0)
+      (res/Err "ERR_DECOMPRESS_ZSTD: negative output budget")
+      (let ((cap (pre-decompress-cap (len raw) max-out)))
+        (match (zs/decompress-stream-budget raw cap (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES) 64 64)
+          ((res/Err err)
+           (match err
+             ((zs/ZstdOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds budget"))
+             ((zs/ZstdWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
+             ((zs/ZstdUnsupported why)
+              (if (fx>= (string-find why "window" 0) 0)
+                (res/Err (cat "ERR_DECOMPRESS_BOMB: " why))
+                (res/Err (cat "ERR_DECOMPRESS_ZSTD: " why))))
+             ((zs/ZstdCorrupt why) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " why)))
+             ((zs/ZstdTrailing) (res/Err "ERR_DECOMPRESS_ZSTD: trailing bytes"))))
+          ((res/Ok out)
+           (let* ((rl (let ((n (len raw))) (if (fx> n 100000000) 100000000 n)))
+                  (ol (len out))
+                  (olc (if (fx> ol 100000000) 100000000 ol)))
+             (if (or (fx> ol cap)
+                     (not (fx= (vs/sec-zstd-budget-ok rl olc (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES)) 1)))
+               (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
+               (res/Ok out))))))))
+
+  ;; Split extracted PDF page text into bounded lines of at most max-cols chars (at most max-lines lines).
+  (def wrap-pdf-lines ((s str) (pos i64) (n i64) (max-cols i64) (max-lines i64) (acc (list str))) -> (list str)
+    (if (or (fx>= pos n) (fx>= (len acc) max-lines))
+      (reverse acc)
+      (let* ((e0 (fx+ pos max-cols))
+             (lim-end (if (fx< e0 n) e0 n))
+             (nl (_cu/find-sse-eol s pos lim-end)))
+        (if (fx>= nl 0)
+          (let ((nxt (if (and (fx= (lim/lim-b-at s nl) 13) (fx< (fx+ nl 1) n) (fx= (lim/lim-b-at s (fx+ nl 1)) 10))
+                       (fx+ nl 2) (fx+ nl 1))))
+            (wrap-pdf-lines s nxt n max-cols max-lines (cons (sub s pos nl) acc)))
+          (wrap-pdf-lines s lim-end n max-cols max-lines (cons (sub s pos lim-end) acc))))))
+
+  ;; Strict audio decoding bounds: <= 2 channels, <= 4,800,000 frames, <= 9,600,000 samples.
+  (def- audio-strict-limits () -> pcm/AudioLimits
+    (pcm/make-audiolimits 2 4800000 9600000 65535))
+
+  ;; True when raw-bytes begins with the 4-byte RFC 9639 FLAC magic `"fLaC"`.
+  (def flac-magic? ((raw-bytes str)) -> bool
+    (and (fx>= (len raw-bytes) 4) (lim/lim-se? (sub raw-bytes 0 4) "fLaC")))
+
+  ;; Inspect and decode untrusted WAV or RFC 9639 FLAC bytes under strict limits
+  ;; (<= 8 MiB, rate 8000..96000 Hz, <= 2 ch, <= 4.8M frames, gated by Lean `sec-audio-pcm-ok`).
+  (def decode-audio-strict ((raw-bytes str)) -> (res/Result pcm/Pcm str)
+    (if (fx> (len raw-bytes) 8388608)
+      (res/Err "ERR_AUDIO_LIMIT: audio input exceeds 8 MiB")
+      (let ((al (audio-strict-limits)))
+        (if (flac-magic? raw-bytes)
+          (match (flac/flac-inspect raw-bytes)
+            ((res/Err e) (res/Err (cat "ERR_AUDIO_FLAC: " e)))
+            ((res/Ok meta)
+             (let* ((si (fm/flacmeta-info meta))
+                    (rate (fm/streaminfo-rate si))
+                    (ch (fm/streaminfo-channels si))
+                    (fr (fm/streaminfo-total si)))
+               (cond
+                 ((or (fx< rate 8000) (fx> rate 96000))
+                  (res/Err "ERR_AUDIO_LIMIT: FLAC sample rate must be 8000..96000 Hz"))
+                 ((or (fx< ch 1) (fx> ch 2))
+                  (res/Err "ERR_AUDIO_LIMIT: FLAC channel count must be 1..2"))
+                 ((or (fx< fr 0) (fx> fr 4800000)
+                      (not (fx= (vs/sec-audio-pcm-ok rate ch fr 4800000) 1)))
+                  (res/Err "ERR_AUDIO_LIMIT: FLAC PCM exceeds Lean budget"))
+                 (t (match (flac/flac-decode-opts raw-bytes (flac/flac-opts al t 1))
+                      ((res/Err e) (res/Err (cat "ERR_AUDIO_FLAC: " e)))
+                      ((res/Ok p)
+                       (let ((pr (pcm/pcm-rate p)) (pc (pcm/pcm-channels p)) (pf (pcm/pcm-frames p)))
+                         (if (or (fx< pr 8000) (fx> pr 96000) (fx< pc 1) (fx> pc 2) (fx< pf 0) (fx> pf 4800000)
+                                 (not (fx= (vs/sec-audio-pcm-ok pr pc pf 4800000) 1)))
+                           (res/Err "ERR_AUDIO_LIMIT: FLAC decoded PCM exceeds Lean budget")
+                           (res/Ok p))))))))))
+          (match (wav/wav-inspect-limits raw-bytes al)
+            ((res/Err e) (res/Err (cat "ERR_AUDIO_WAV: " e)))
+            ((res/Ok wi)
+             (let ((rate (wav/wavinfo-rate wi)) (ch (wav/wavinfo-channels wi)) (fr (wav/wavinfo-frames wi)))
+               (cond
+                 ((or (fx< rate 8000) (fx> rate 96000))
+                  (res/Err "ERR_AUDIO_LIMIT: sample rate must be 8000..96000 Hz"))
+                 ((or (fx< ch 1) (fx> ch 2))
+                  (res/Err "ERR_AUDIO_LIMIT: channel count must be 1..2"))
+                 ((or (fx< fr 0) (fx> fr 4800000)
+                      (not (fx= (vs/sec-audio-pcm-ok rate ch fr 4800000) 1)))
+                  (res/Err "ERR_AUDIO_LIMIT: audio PCM exceeds Lean budget"))
+                 (t (match (wav/wav-decode-limits raw-bytes al)
+                      ((res/Err e) (res/Err (cat "ERR_AUDIO_WAV: " e)))
+                      ((res/Ok p) (res/Ok p))))))))))))
+
+  ;; Clamp integer `x` to closed interval `[lo, hi]`.
+  (def- clamp-i ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+
+  ;; Scale one integer PCM sample of bit-depth bits to signed 16-bit [-32768, 32767].
+  (def- int-to-s16 ((v i64) (bits i64)) -> i64
+    (let ((s (cond ((fx= bits 16) v)
+                   ((fx< bits 16) (fxshl v (fx- 16 bits)))
+                   (t (fxshr v (fx- bits 16))))))
+      (clamp-i s -32768 32767)))
+
+  ;; Scale one float PCM sample in [-1.0, 1.0] to signed 16-bit [-32768, 32767] (NaN -> 0).
+  (def- float-to-s16 ((x f64)) -> i64
+    (if (not (f64= x x))
+      0
+      (let* ((c (cond ((f64< x -1.0) -1.0) ((f64> x 1.0) 1.0) (t x)))
+             (vi (f64->int (f64* c 32767.0))))
+        (if (fixnump vi) (clamp-i vi -32768 32767) 0))))
+
+  ;; Pack integer PCM samples into contiguous little-endian signed 16-bit interleaved bytes.
+  (def- pack-int-s16-go ((vs i64-vec) (i i64) (n i64) (bits i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pack-int-s16-go vs (fx+ i 1) n bits (strbuf-push-u16! sb (fxand (int-to-s16 (i64-vec-ref vs i) bits) 65535)))))
+
+  ;; Pack float PCM samples into contiguous little-endian signed 16-bit interleaved bytes.
+  (def- pack-float-s16-go ((fs f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pack-float-s16-go fs (fx+ i 1) n (strbuf-push-u16! sb (fxand (float-to-s16 (f64-vec-ref fs i)) 65535)))))
+
+  ;; Peak absolute integer sample amplitude normalized to [0.0, 1.0].
+  (def- peak-int-go ((vs i64-vec) (i i64) (n i64) (bits i64) (mx i64)) -> f64
+    (if (fx>= i n)
+      (f64/ (f64 mx) 32768.0)
+      (let* ((s (int-to-s16 (i64-vec-ref vs i) bits))
+             (a (if (fx< s 0) (fx- 0 s) s)))
+        (peak-int-go vs (fx+ i 1) n bits (if (fx> a mx) a mx)))))
+
+  ;; Peak absolute float sample amplitude clamped to [0.0, 1.0].
+  (def- peak-float-go ((fs f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      (if (f64> mx 1.0) 1.0 mx)
+      (let* ((x (f64-vec-ref fs i))
+             (a (cond ((not (f64= x x)) 0.0) ((f64< x 0.0) (f64* x -1.0)) (t x))))
+        (peak-float-go fs (fx+ i 1) n (if (f64> a mx) a mx)))))
+
+  ;; Pure range-reduced ln(x) for x in (0, 1] using halving/doubling + atanh series.
+  (def- ln-reduce ((x f64) (k i64)) -> (pair f64 i64)
+    (if (or (not (f64< x 0.5)) (fx>= k 64)) (cons x k) (ln-reduce (f64* x 2.0) (fx+ k 1))))
+
+  ;; Convert normalized peak amplitude in [0.0, 1.0] to dBFS (clamped to [-120.0, 0.0]).
+  (def- peak-to-dbfs ((pk f64)) -> f64
+    (if (not (f64> pk 0.000001))
+      -120.0
+      (let* ((rk (ln-reduce pk 0)) (u (car rk)) (k (cdr rk))
+             (t1 (f64/ (f64- u 1.0) (f64+ u 1.0)))
+             (t2 (f64* t1 t1))
+             (t3 (f64* t1 t2))
+             (t5 (f64* t3 t2))
+             (t7 (f64* t5 t2))
+             (ln-u (f64* 2.0 (f64+ t1 (f64+ (f64/ t3 3.0) (f64+ (f64/ t5 5.0) (f64/ t7 7.0))))))
+             (ln-x (f64- ln-u (f64* (f64 k) 0.6931471805599453)))
+             (db (f64* 8.685889638065037 ln-x)))
+        (cond ((f64> db 0.0) 0.0) ((f64< db -120.0) -120.0) (t db)))))
+
+  ;; Format a dBFS value in [-120.0, 0.0] to 1 decimal place as valid JSON number text.
+  (def- fmt-dbfs ((db f64)) -> str
+    (let* ((vi (f64->int (f64* db 10.0)))
+           (t10 (if (fixnump vi) vi -1200))
+           (neg (fx< t10 0))
+           (a (if neg (fx- 0 t10) t10)))
+      (cat (cat (cat (if neg "-" "") (str (lim/lim-fxd a 10))) ".") (str (lim/lim-fxmod a 10)))))
+
+  ;; Decode untrusted WAV/FLAC bytes under strict limits and return metadata JSON string.
+  (def decode-audio-json-strict ((raw-bytes str)) -> str
+    (match (decode-audio-strict raw-bytes)
+      ((res/Err e) (cat (cat "{\"ok\":false,\"error\":\"" (wmc/web-json-escape e)) "\"}"))
+      ((res/Ok p)
+       (let* ((rate (pcm/pcm-rate p)) (ch (pcm/pcm-channels p)) (fr (pcm/pcm-frames p))
+              (n (pcm/pcm-count p))
+              (dur-ms (lim/lim-fxd (fx* fr 1000) rate))
+              (pk (if (pcm/pcm-float p)
+                    (peak-float-go (pcm/pcm-fsamples p) 0 n 0.0)
+                    (peak-int-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) 0)))
+              (dbfs (fmt-dbfs (peak-to-dbfs pk))))
+         (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"format\":\"" (if (flac-magic? raw-bytes) "flac" "wav")) "\",\"rate\":") (str rate)) ",\"channels\":") (str ch)) ",\"frames\":") (str fr)) ",\"duration_ms\":") (str dur-ms)) ",\"peak_dbfs\":") dbfs) "}")))))
+
+  ;; Decode untrusted WAV/FLAC bytes under strict limits into contiguous little-endian signed 16-bit PCM bytes.
+  (def decode-audio-pcm-strict ((raw-bytes str)) -> (res/Result str str)
+    (match (decode-audio-strict raw-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let ((n (pcm/pcm-count p)))
+         (res/Ok (if (pcm/pcm-float p)
+                   (pack-float-s16-go (pcm/pcm-fsamples p) 0 n (strbuf-new (fx* n 2)))
+                   (pack-int-s16-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) (strbuf-new (fx* n 2))))))))))

@@ -11,8 +11,8 @@
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
   (import deflate :as z)
-  (import zstd :as zs)
   (import brotli :as br)
+  (import browser.media_strict :as ms)
   (import image :as img)
   (import image_codec :as ic)
   (import png :as png)
@@ -155,13 +155,9 @@
       ((br/BrotliCorrupt why) (res/Err (cat "ERR_BROTLI: corrupt stream " why)))
       ((br/BrotliTrailing) (res/Err "ERR_BROTLI: trailing bytes after final meta-block"))))
 
-  ;; Pre-decompression output ceiling matching Lean-verified budget guards:
-  ;; min(max-out, 64 MiB, max(256 KiB, 20 * raw-len)), overflow-safe so bombs never allocate beyond ratio budget.
+  ;; Pre-decompression output ceiling delegated to shared `browser.media_strict`.
   (def- pre-decompress-cap ((raw-len i64) (max-out i64)) -> i64
-    (let* ((mo (if (fx> max-out 67108864) 67108864 max-out))
-           (r20 (if (fx> raw-len 3355443) 67108864 (fx* raw-len 20)))
-           (rcap (if (fx> r20 262144) r20 262144)))
-      (if (fx< mo rcap) mo rcap)))
+    (ms/pre-decompress-cap raw-len max-out))
 
   ;; Decode one RFC 7932 Brotli body with at most `max-out` output bytes (ratio-capped pre-decode) and 4 MiB window cap.
   ;; Fails closed with ERR_BROTLI on dictionary self-check failure, corrupt, unsupported, or trailing input.
@@ -173,36 +169,10 @@
           ((res/Err e) (res/Err (cat "ERR_BROTLI: static dictionary self-check failed " e)))
           ((res/Ok d) (brotli-outcome-result (br/brotli-decompress-limits d raw eff (BROTLI-MAX-WINDOW)) (len raw) eff))))))
 
-  ;; Zstd sliding-window ceiling (8 MiB) and sequence work ceiling (2M sequences).
-  (def- ZSTD-MAX-WINDOW () -> i64 8388608)
-
-  (def- ZSTD-MAX-SEQUENCES () -> i64 2000000)
-
-  ;; Decode RFC 8878 Zstandard body under unified pre-decompression bomb cap, 8 MiB window, and shared whole-body
-  ;; 2M sequence, 64 empty-block, and 64 frame budgets (blocks concatenated-frame & empty-Huffman-block DoS).
+  ;; Decode RFC 8878 Zstandard body under shared strict pre-decompression bomb cap, 8 MiB window,
+  ;; and whole-body 2M sequence, 64 empty-block, and 64 frame budgets via `browser.media_strict`.
   (def decode-zstd-body ((raw str) (max-out i64)) -> (res/Result str str)
-    (if (fx< max-out 0)
-      (res/Err "ERR_DECOMPRESS_ZSTD: negative output budget")
-      (let ((cap (pre-decompress-cap (len raw) max-out)))
-        (match (zs/decompress-stream-budget raw cap (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES) 64 64)
-          ((res/Err err)
-           (match err
-             ((zs/ZstdOutputLimit) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds budget"))
-             ((zs/ZstdWorkBudget) (res/Err "ERR_DECOMPRESS_BOMB: zstd work budget exceeded"))
-             ((zs/ZstdUnsupported why)
-              (if (fx>= (string-find why "window" 0) 0)
-                (res/Err (cat "ERR_DECOMPRESS_BOMB: " why))
-                (res/Err (cat "ERR_DECOMPRESS_ZSTD: " why))))
-             ((zs/ZstdCorrupt why) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " why)))
-             ((zs/ZstdTrailing) (res/Err "ERR_DECOMPRESS_ZSTD: trailing bytes"))))
-          ((res/Ok out)
-           (let* ((rl (let ((n (len raw))) (if (fx> n 100000000) 100000000 n)))
-                  (ol (len out))
-                  (olc (if (fx> ol 100000000) 100000000 ol)))
-             (if (or (fx> ol cap)
-                     (not (fx= (vs/sec-zstd-budget-ok rl olc (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES)) 1)))
-               (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
-               (res/Ok out))))))))
+    (ms/decode-zstd-body-strict raw max-out))
 
   ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), RFC 8878 zstd, and RFC 7932 br.
   ;; Enforces input cap, overflow-safe inflation ratio cap (`max_decompress_ratio`), output byte ceiling, and
