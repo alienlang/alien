@@ -1,0 +1,36 @@
+{
+  global:
+    at_compute_plan;
+    at_engine_create;
+    at_engine_destroy;
+    at_engine_sync;
+    at_engine_get_vram_stats;
+    at_engine_get_last_metrics;
+    at_engine_init_weights;
+    at_engine_load_weights_f32;
+    at_engine_dump_weights_f32;
+    at_engine_load_base_bf16;
+    at_engine_load_lora_f32;
+    at_engine_dump_lora_f32;
+    at_engine_dump_grads_f32;
+    at_engine_step_pretrain;
+    at_engine_step_lora_sft;
+    at_engine_step_grpo;
+    at_engine_step_fwd_bwd_only;
+    at_engine_apply_optim_only;
+    at_engine_discard_grads;
+    at_ffi_create_preset;
+    at_ffi_create_preset_fp8;
+    at_ffi_destroy;
+    at_ffi_window_acquire;
+    at_ffi_window_abort;
+    at_ffi_window_buf_ptr;
+    at_ffi_window_buf_cap;
+    at_ffi_commit_window;
+    at_ffi_sync;
+    at_ffi_last_metric;
+    at_ffi_vram_stat;
+    at_ffi_init_weights;
+    at_ffi_step_synthetic;
+  local: *;
+};
