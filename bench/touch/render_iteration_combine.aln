@@ -1,0 +1,963 @@
+;;; bench/touch/render_iteration_combine.aln -- Dual-GIF lockstep combiner
+;;; supporting both --layout stack and --layout 3pane, built 100% on lib/gif
+;;; streaming decode, render_iteration_draw, and render_iteration_codec.
+
+(module render_iteration_combine
+  (export run-combine-stack run-combine-3pane)
+
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import gif :as gif)
+  (import render_iteration_draw :as dr)
+  (import render_iteration_codec :as cd)
+
+  ;; Crop rectangle inside a source GIF frame.
+  (struct CropRect (x i64) (y i64) (w i64) (h i64))
+
+  ;; Verified timing values loaded from iOS and Android JSONs for 3-pane mode.
+  (struct CombineTimings
+    (ios-scroll-ms f64) (ios-gest-ms f64) (ios-alien-ms f64) (ios-tot-s f64) (ios-ambc-kb f64)
+    (and-scroll-ms f64) (and-gest-ms f64) (and-alien-ms f64) (and-tot-s f64))
+
+  ;; Pass-1 timeline & histogram fold state.
+  (struct Pass1St
+    (frames i64) (total-cs i64) (min-cs i64) (w i64) (h i64) (overflow bool) (hist u8-vec))
+
+  ;; O(1)-memory sequential cursor over an unlinked-while-open top-panel delta spool fd.
+  (struct SpoolCur (fd i64) (off i64) (end i64) (next-slot i64) (next-dlen i64) (err bool))
+
+  ;; Pass-2a top-panel capture fold state spooling unique non-empty deltas to disk + warm RGB24 cache.
+  (struct TopCapSt
+    (fi i64) (end-cs i64) (slot i64) (prev-idx u8-vec) (spool-off i64) (io-err bool) (qcache u8-vec))
+
+  ;; Pass-2b streaming bottom-panel & GIF encoding fold state (O(1) RAM: 1 active panel + spool cursor + warm RGB24 cache).
+  (struct BotEncSt
+    (fi i64) (end-cs i64) (slot i64) (top-idx u8-vec) (prev-out u8-vec)
+    (out-frames i64) (out-total-cs i64) (bytes-written i64) (io-err bool)
+    (sc SpoolCur) (qcache u8-vec))
+
+  ;; Static geometry parameters for stack layout Pass 2b.
+  (struct StackSpec
+    (out-w i64) (top-h i64) (bot-h i64) (out-h i64) (gap i64) (diff-tol i64)
+    (total-cs i64) (dt-cs i64) (out-n i64) (bot-frames i64) (bot-total-cs i64)
+    (bot-plan dr/AreaPlan) (pq cd/PalQuant) (div-idx u8-vec) (fd i64) (fsize-lim i64))
+
+  ;; Static geometry parameters for 3-pane layout Pass 2b.
+  (struct Pane3Spec
+    (diff-tol i64) (total-cs i64) (dt-cs i64) (out-n i64) (bot-frames i64) (bot-total-cs i64)
+    (and-plan dr/AreaPlan) (pq cd/PalQuant) (ct CombineTimings) (fd i64) (fsize-lim i64))
+
+  ;; CodecLimits accommodating up to 8192x8192 GIF inputs up to 64 MiB and 4096 frames.
+  (def- gif-read-limits () -> ic/CodecLimits
+    (ic/codec-limits 8192 8192 8388608 33554432 67108864 4096 1048576))
+
+  ;; Scale a reference 840x630 crop rectangle proportionally to (src-w, src-h).
+  (def- scale-crop-from-840x630 ((sw i64) (sh i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> CropRect
+    (let* ((x0 (if (and (fx= sw 840) (fx= sh 630)) rx (dr/f64-round-i64 (f64/ (f64* (f64 rx) (f64 sw)) 840.0))))
+           (y0 (if (and (fx= sw 840) (fx= sh 630)) ry (dr/f64-round-i64 (f64/ (f64* (f64 ry) (f64 sh)) 630.0))))
+           (w0 (if (and (fx= sw 840) (fx= sh 630)) rw (dr/f64-round-i64 (f64/ (f64* (f64 rw) (f64 sw)) 840.0))))
+           (h0 (if (and (fx= sw 840) (fx= sh 630)) rh (dr/f64-round-i64 (f64/ (f64* (f64 rh) (f64 sh)) 630.0))))
+           (cx (dr/iclamp x0 0 (dr/imax 0 (fx- sw 1))))
+           (cy (dr/iclamp y0 0 (dr/imax 0 (fx- sh 1))))
+           (cw (dr/imax 1 (dr/imin (dr/imax 1 w0) (fx- sw cx))))
+           (ch (dr/imax 1 (dr/imin (dr/imax 1 h0) (fx- sh cy)))))
+      (make-croprect cx cy cw ch)))
+
+  ;; Bounded file read (enforcing byte cap via fd-size before allocating payload).
+  (def- read-file-res ((path str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !fs !try)
+    (dr/read-file-bounded path max-bytes))
+
+  ;; Write all bytes of string s[off..n) to open fd via sys-fd-write-bytes; returns bytes written or -1 on error/exception.
+  (def- write-str-loop ((fd i64) (s str) (off i64) (n i64)) -> i64 (!io !fs !try)
+    (if (fx>= off n)
+      n
+      (let ((tr (xa-try (lambda () -> i64 (sys-fd-write-bytes fd s off (fx- n off))))))
+        (if (not (eq (at tr 0) 'ok))
+          -1
+          (let ((w (at tr 1)))
+            (if (fx<= w 0) -1 (write-str-loop fd s (fx+ off w) n)))))))
+
+  ;; Write string s completely to fd honoring RLIMIT_FSIZE; returns bytes written (>= 0) or -1 on error/limit.
+  (def- write-all-str-lim ((fd i64) (s str) (written i64) (fsize-lim i64)) -> i64 (!io !fs !try)
+    (let ((n (len s)))
+      (cond
+        ((fx<= n 0) 0)
+        ((and (fx>= fsize-lim 0) (fx> (fx+ written n) fsize-lim)) -1)
+        (t (write-str-loop fd s 0 n)))))
+
+  ;; Open an unlinked-while-open O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW spool fd (fail-closed if unlink fails).
+  (def- open-spool-fd ((out-path str) (attempt i64)) -> (res/Result i64 str) (!io !fs !try)
+    (if (fx>= attempt 8)
+      (res/Err (cat "cannot create delta spool file for: " out-path))
+      (let* ((sp (cat out-path ".spool." (str (sys-time-ns)) "." (str attempt)))
+             (fd (fd-open sp 78 384)))
+        (if (fx>= fd 0)
+          (let ((ur (xa-try (lambda () -> bool (sys-unlink sp)))))
+            (if (and (eq (at ur 0) 'ok) (at ur 1))
+              (res/Ok fd)
+              (progn
+                (xa-try (lambda () -> i64 (fd-close fd)))
+                (res/Err (cat "cannot unlink delta spool file: " sp)))))
+          (open-spool-fd out-path (fx+ attempt 1))))))
+
+  ;; Positionally write u8-vec buf[boff..boff+rem) to fd at foff, retrying short writes.
+  (def- pwrite-u8-all ((fd i64) (buf u8-vec) (boff i64) (rem i64) (foff i64)) -> bool (!fs !try)
+    (if (fx<= rem 0)
+      t
+      (let ((tr (xa-try (lambda () -> i64 (fd-pwrite-u8 fd buf boff rem foff)))))
+        (if (not (eq (at tr 0) 'ok))
+          nil
+          (let ((w (at tr 1)))
+            (if (fx<= w 0) nil (pwrite-u8-all fd buf (fx+ boff w) (fx- rem w) (fx+ foff w))))))))
+
+  ;; Positionally write string s[0..n) to fd at foff, retrying short writes.
+  (def- pwrite-str-all ((fd i64) (s str) (foff i64)) -> bool (!fs !try)
+    (let ((n (len s)))
+      (if (fx<= n 0)
+        t
+        (let ((tr (xa-try (lambda () -> i64 (fd-pwrite fd s foff)))))
+          (if (not (eq (at tr 0) 'ok))
+            nil
+            (let ((w (at tr 1)))
+              (cond
+                ((fx<= w 0) nil)
+                ((fx>= w n) t)
+                (t (pwrite-str-all fd (sub s w n) (fx+ foff w))))))))))
+
+  ;; Append one [slot:u64, dlen:u64, delta:dlen B] record at off to spool fd honoring fsize-lim; returns new off or -1.
+  (def- spool-append-rec ((fd i64) (off i64) (slot i64) (delta str) (fsize-lim i64)) -> i64 (!fs !try)
+    (let* ((dlen (len delta))
+           (end (fx+ off (fx+ 16 dlen))))
+      (if (and (fx>= fsize-lim 0) (fx> end fsize-lim))
+        -1
+        (let* (((h0 !u8-vec) (u8-vec-make 16 0))
+               ((h1 !u8-vec) (u8-vec-set-u56 h0 0 slot))
+               (hdr (u8-vec-set-u56 h1 8 dlen)))
+          (if (and (pwrite-u8-all fd hdr 0 16 off)
+                   (pwrite-str-all fd delta (fx+ off 16)))
+            end
+            -1)))))
+
+  ;; Positionally read exactly rem bytes from fd at foff into str (retrying short preads).
+  (def- pread-str-loop ((fd i64) (rem i64) (foff i64) (sb !strbuf)) -> (res/Result str str) (!fs-ro !try)
+    (if (fx<= rem 0)
+      (res/Ok (strbuf-to-str sb))
+      (let ((tr (xa-try (lambda () -> str (fd-pread fd rem foff)))))
+        (if (not (eq (at tr 0) 'ok))
+          (res/Err "spool read failed")
+          (let* ((chunk (at tr 1)) (got (len chunk)))
+            (if (fx<= got 0)
+              (res/Err "unexpected EOF on delta spool")
+              (pread-str-loop fd (fx- rem got) (fx+ foff got) (strbuf-push-str! sb chunk))))))))
+
+  ;; Peek next 16-byte record header at off in spool fd [0..end) and return updated SpoolCur.
+  (def- spool-peek ((fd i64) (off i64) (end i64)) -> SpoolCur (!fs-ro !try)
+    (cond
+      ((fx>= off end) (make-spoolcur fd off end -1 0 nil))
+      ((fx> (fx+ off 16) end) (make-spoolcur fd off end -1 0 t))
+      (t
+       (let ((tr (xa-try (lambda () -> u8-vec (fd-pread-u8 fd 16 off)))))
+         (if (not (eq (at tr 0) 'ok))
+           (make-spoolcur fd off end -1 0 t)
+           (let ((h (at tr 1)))
+             (if (not (fx= (u8-vec-len h) 16))
+               (make-spoolcur fd off end -1 0 t)
+               (make-spoolcur fd off end (u8-vec-u56-at h 0) (u8-vec-u56-at h 8) nil))))))))
+
+  ;; Open a sibling temp file (out-path.tmp.<ns>) with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW; returns (fd . tmp) or Err.
+  (def- open-gif-temp ((out-path str) (attempt i64)) -> (res/Result (pair i64 str) str) (!io !fs)
+    (if (fx>= attempt 8)
+      (res/Err (cat "cannot create temp output file for: " out-path))
+      (let* ((tmp (cat out-path ".tmp." (str (sys-time-ns)) "." (str attempt)))
+             (fd (fd-open tmp 77 420)))
+        (if (fx>= fd 0)
+          (res/Ok (cons fd tmp))
+          (open-gif-temp out-path (fx+ attempt 1))))))
+
+  ;; Close temp fd and remove temp path on error/exception (never throws), returning Err msg.
+  (def- abort-gif-temp ((fd i64) (tmp str) (msg str)) -> (res/Result str str) (!fs !try)
+    (progn
+      (if (fx>= fd 0) (xa-try (lambda () -> i64 (fd-close fd))) (vec 'ok 0))
+      (xa-try (lambda () -> bool (sys-unlink tmp)))
+      (res/Err msg)))
+
+  ;; Finalize streaming GIF: write comment + trailer ';', close fd, and atomically rename tmp -> out-path.
+  (def- finish-gif-temp ((fd i64) (tmp str) (out-path str) (comment str) (written i64) (fsize-lim i64))
+      -> (res/Result i64 str) (!io !fs !try)
+    (let* ((cmt (cd/gif-comment-bytes comment))
+           (wc (write-all-str-lim fd cmt written fsize-lim))
+           (wt (if (fx>= wc 0) (write-all-str-lim fd ";" (fx+ written wc) fsize-lim) -1))
+           (tr-c (xa-try (lambda () -> i64 (fd-close fd))))
+           (crc (if (eq (at tr-c 0) 'ok) (at tr-c 1) -1)))
+      (cond
+        ((or (fx< wc 0) (fx< wt 0) (not (fx= crc 0)))
+         (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                (res/Err (cat "write failed for output file: " out-path))))
+        ((let ((tr-r (xa-try (lambda () -> bool (sys-rename tmp out-path)))))
+           (and (eq (at tr-r 0) 'ok) (at tr-r 1)))
+         (res/Ok (fx+ written (fx+ wc wt))))
+        (t
+         (progn (xa-try (lambda () -> bool (sys-unlink tmp)))
+                (res/Err (cat "atomic rename failed for: " out-path)))))))
+
+  ;; Draw the horizontal divider strip between stacked platform GIFs into RGB24 canvas.
+  (def- draw-divider-rgb! ((rgb !u8-vec) (w i64) (gap i64)) -> u8-vec
+    (cond
+      ((fx<= gap 0) rgb)
+      ((fx>= gap 12)
+       (let* (((r1 !u8-vec) (dr/fill-rect! rgb w gap 0 0 w gap 725280))
+              (mid (fxshr gap 1)))
+         (if (fx> w 48)
+           (dr/fill-rect! r1 w gap 24 (fx- mid 1) (fx- w 48) 2 4674921)
+           r1)))
+      ((fx>= gap 4)
+       (let* (((r1 !u8-vec) (dr/fill-rect! rgb w gap 0 0 w 1 725280))
+              ((r2 !u8-vec) (dr/fill-rect! r1 w gap 0 1 w (fx- gap 2) 3359061)))
+         (dr/fill-rect! r2 w gap 0 (fx- gap 1) w 1 725280)))
+      (t (dr/fill-rect! rgb w gap 0 0 w gap 3359061))))
+
+  ;; Seed fixed UI colors into affine ColorHist with high weight for crisp chrome reproduction.
+  (def- seed-ui-colors ((h !u8-vec) (cols (list i64)) (wt i64)) -> u8-vec
+    (if (null cols)
+      h
+      (let ((c (car cols)))
+        (seed-ui-colors (cd/hist-add-rgb! h (dr/hex-r c) (dr/hex-g c) (dr/hex-b c) wt)
+                        (cdr cols) wt))))
+
+  ;; Fold step for Pass 1 on stack mode: measure timeline and sample pixels into ColorHist.
+  (def- pass1-stack-step ((st Pass1St) (fr gif/GifFrame) (step i64)) -> Pass1St
+    (let* ((im (gif/gifframe-image fr))
+           (w (img/image-width im))
+           (h (img/image-height im))
+           (d0 (gif/gifframe-delay fr))
+           (d (if (fx> d0 0) d0 2))
+           (fi (pass1st-frames st))
+           (tcs (pass1st-total-cs st))
+           (ov (or (pass1st-overflow st) (fx> tcs (fx- 576460752303423487 d))))
+           (ntcs (if ov tcs (fx+ tcs d)))
+           (mcs (dr/imin (pass1st-min-cs st) d))
+           (h1 (if (fx= (fxmod fi step) 0)
+                 (cd/hist-add-rgba-crop! (cd/hist-clone-mut (pass1st-hist st)) (img/image-bytes im) w h 0 0 w h 2)
+                 (pass1st-hist st))))
+      (make-pass1st (fx+ fi 1) ntcs mcs w h ov h1)))
+
+  ;; Fold step for Pass 1 on 3-pane mode: sample cropped phone regions (1 or 2 crops) into ColorHist.
+  (def- pass1-3pane-step ((st Pass1St) (fr gif/GifFrame) (step i64) (both-sides bool)) -> Pass1St
+    (let* ((im (gif/gifframe-image fr))
+           (w (img/image-width im))
+           (h (img/image-height im))
+           (d0 (gif/gifframe-delay fr))
+           (d (if (fx> d0 0) d0 2))
+           (fi (pass1st-frames st))
+           (tcs (pass1st-total-cs st))
+           (ov (or (pass1st-overflow st) (fx> tcs (fx- 576460752303423487 d))))
+           (ntcs (if ov tcs (fx+ tcs d)))
+           (mcs (dr/imin (pass1st-min-cs st) d))
+           (h1 (if (fx= (fxmod fi step) 0)
+                 (let* ((cr-r (scale-crop-from-840x630 w h 510 127 230 388))
+                        ((ha !u8-vec)
+                         (cd/hist-add-rgba-crop! (cd/hist-clone-mut (pass1st-hist st)) (img/image-bytes im) w h
+                                                 (croprect-x cr-r) (croprect-y cr-r)
+                                                 (croprect-w cr-r) (croprect-h cr-r) 2)))
+                   (if both-sides
+                     (let ((cr-l (scale-crop-from-840x630 w h 100 127 230 388)))
+                       (cd/hist-add-rgba-crop! ha (img/image-bytes im) w h
+                                               (croprect-x cr-l) (croprect-y cr-l)
+                                               (croprect-w cr-l) (croprect-h cr-l) 2))
+                     ha))
+                 (pass1st-hist st))))
+      (make-pass1st (fx+ fi 1) ntcs mcs w h ov h1)))
+
+  ;; True when output frame slot k should consume source frame fi ending at cur-end.
+  (def- slot-matches-frame? ((k i64) (out-n i64) (dt-cs i64) (total-cs i64)
+                             (src-total-cs i64) (fi i64) (src-frames i64) (cur-end i64)) -> bool
+    (cond
+      ((fx>= k out-n) nil)
+      ((fx= fi (fx- src-frames 1)) t)
+      (t
+       (let* ((t-cs (fx* k dt-cs))
+              (rem (fx- total-cs t-cs))
+              (dly (if (fx<= dt-cs rem) dt-cs rem)))
+         (and (fx< (fx+ t-cs dly) src-total-cs) (fx> cur-end t-cs))))))
+
+  ;; Advance past any additional consecutive output slots sharing the same source frame (zero allocations).
+  (def- skip-held-slots ((k i64) (out-n i64) (dt-cs i64) (total-cs i64)
+                         (src-total-cs i64) (fi i64) (src-frames i64) (cur-end i64)) -> i64
+    (if (slot-matches-frame? k out-n dt-cs total-cs src-total-cs fi src-frames cur-end)
+      (skip-held-slots (fx+ k 1) out-n dt-cs total-cs src-total-cs fi src-frames cur-end)
+      k))
+
+  ;; Pass 2a fold step for stack layout: resize, quantize, and spool non-empty top deltas to disk in O(1) RAM.
+  (def- capture-top-stack-step ((st TopCapSt) (fr gif/GifFrame) (out-w i64) (top-h i64)
+                                (plan dr/AreaPlan) (pq cd/PalQuant) (out-n i64)
+                                (dt-cs i64) (total-cs i64) (top-frames i64) (top-total-cs i64)
+                                (sfd i64) (flim i64)) -> TopCapSt (!fs !try)
+    (if (topcapst-io-err st)
+      st
+      (let* ((d0 (gif/gifframe-delay fr))
+             (d (if (fx> d0 0) d0 2))
+             (fi (topcapst-fi st))
+             (cur-end (fx+ (topcapst-end-cs st) d))
+             (k (topcapst-slot st)))
+        (if (not (slot-matches-frame? k out-n dt-cs total-cs top-total-cs fi top-frames cur-end))
+          (make-topcapst (fx+ fi 1) cur-end k (topcapst-prev-idx st) (topcapst-spool-off st) nil (topcapst-qcache st))
+          (let* ((im (gif/gifframe-image fr))
+                 (npix (fx* out-w top-h))
+                 (rgb (dr/blit-area-rgba-crop! (u8-vec-make (fx* npix 3) 0) out-w top-h
+                                               (img/image-bytes im) (img/image-width im) (img/image-height im)
+                                               plan 0 0))
+                 (qr (cd/quantize-rgb24-cached! rgb pq npix (topcapst-qcache st) (u8-vec-make npix 0)))
+                 (cur-idx (car qr))
+                 (delta (cd/rle-encode-delta cur-idx (topcapst-prev-idx st)))
+                 (nk (skip-held-slots (fx+ k 1) out-n dt-cs total-cs top-total-cs fi top-frames cur-end))
+                 (off0 (topcapst-spool-off st)))
+            (if (fx= (len delta) 0)
+              (make-topcapst (fx+ fi 1) cur-end nk cur-idx off0 nil (cdr qr))
+              (let ((off1 (spool-append-rec sfd off0 k delta flim)))
+                (if (fx< off1 0)
+                  (make-topcapst (fx+ fi 1) cur-end nk cur-idx off0 t (cdr qr))
+                  (make-topcapst (fx+ fi 1) cur-end nk cur-idx off1 nil (cdr qr))))))))))
+
+  ;; Pass 2a fold step for 3-pane layout: crop, quantize, and spool non-empty ios_l+ios_r deltas in O(1) RAM.
+  (def- capture-top-3pane-step ((st TopCapSt) (fr gif/GifFrame) (pl-l dr/AreaPlan) (pl-r dr/AreaPlan)
+                                (pq cd/PalQuant) (out-n i64) (dt-cs i64) (total-cs i64)
+                                (top-frames i64) (top-total-cs i64) (sfd i64) (flim i64)) -> TopCapSt (!fs !try)
+    (if (topcapst-io-err st)
+      st
+      (let* ((d0 (gif/gifframe-delay fr))
+             (d (if (fx> d0 0) d0 2))
+             (fi (topcapst-fi st))
+             (cur-end (fx+ (topcapst-end-cs st) d))
+             (k (topcapst-slot st)))
+        (if (not (slot-matches-frame? k out-n dt-cs total-cs top-total-cs fi top-frames cur-end))
+          (make-topcapst (fx+ fi 1) cur-end k (topcapst-prev-idx st) (topcapst-spool-off st) nil (topcapst-qcache st))
+          (let* ((im (gif/gifframe-image fr))
+                 (ib (img/image-bytes im)) (iw (img/image-width im)) (ih (img/image-height im))
+                 (npix (fx* 230 776))
+                 ((r0 !u8-vec) (dr/blit-area-rgba-crop! (u8-vec-make (fx* npix 3) 0) 230 776 ib iw ih pl-l 0 0))
+                 (rgb (dr/blit-area-rgba-crop! r0 230 776 ib iw ih pl-r 0 388))
+                 (qr (cd/quantize-rgb24-cached! rgb pq npix (topcapst-qcache st) (u8-vec-make npix 0)))
+                 (cur-idx (car qr))
+                 (delta (cd/rle-encode-delta cur-idx (topcapst-prev-idx st)))
+                 (nk (skip-held-slots (fx+ k 1) out-n dt-cs total-cs top-total-cs fi top-frames cur-end))
+                 (off0 (topcapst-spool-off st)))
+            (if (fx= (len delta) 0)
+              (make-topcapst (fx+ fi 1) cur-end nk cur-idx off0 nil (cdr qr))
+              (let ((off1 (spool-append-rec sfd off0 k delta flim)))
+                (if (fx< off1 0)
+                  (make-topcapst (fx+ fi 1) cur-end nk cur-idx off0 t (cdr qr))
+                  (make-topcapst (fx+ fi 1) cur-end nk cur-idx off1 nil (cdr qr))))))))))
+
+  ;; Apply top-panel delta at slot k from O(1) spool cursor if next-slot == k; returns (new-top . next-cur).
+  (def- advance-top-panel ((top-idx u8-vec) (sc SpoolCur) (k i64)) -> (pair u8-vec SpoolCur) (!fs-ro !try)
+    (if (or (spoolcur-err sc) (not (fx= (spoolcur-next-slot sc) k)))
+      (cons top-idx sc)
+      (let* ((fd (spoolcur-fd sc))
+             (off (spoolcur-off sc))
+             (end (spoolcur-end sc))
+             (dlen (spoolcur-next-dlen sc))
+             (noff (fx+ off (fx+ 16 dlen))))
+        (if (or (fx< dlen 0) (fx> noff end))
+          (cons top-idx (make-spoolcur fd off end -1 0 t))
+          (match (pread-str-loop fd dlen (fx+ off 16) (strbuf-new dlen))
+            ((res/Err _) (cons top-idx (make-spoolcur fd off end -1 0 t)))
+            ((res/Ok tdelta)
+             (let ((ntop (cd/rle-apply-delta!
+                           (u8-vec-copy (u8-vec-make (u8-vec-len top-idx) 0) 0 top-idx 0 (u8-vec-len top-idx))
+                           tdelta)))
+               (cons ntop (spool-peek fd noff end)))))))))
+
+  ;; Stream all consecutive output slots k matched by current bottom panel bot-idx directly to fd.
+  (def- emit-stack-slots ((sp StackSpec) (bot-idx u8-vec) (fi i64) (cur-end i64) (k i64)
+                          (top-idx u8-vec) (prev-out u8-vec) (out-f i64) (out-cs i64)
+                          (bw i64) (io-err bool) (sc SpoolCur) (qcache u8-vec))
+      -> BotEncSt (!io !fs !fs-ro !try)
+    (if (or io-err (spoolcur-err sc)
+            (not (slot-matches-frame? k (stackspec-out-n sp) (stackspec-dt-cs sp) (stackspec-total-cs sp)
+                                      (stackspec-bot-total-cs sp) fi (stackspec-bot-frames sp) cur-end)))
+      (make-botencst (fx+ fi 1) cur-end k top-idx prev-out out-f out-cs bw (or io-err (spoolcur-err sc)) sc qcache)
+      (let* ((w (stackspec-out-w sp))
+             (th (stackspec-top-h sp))
+             (bh (stackspec-bot-h sp))
+             (oh (stackspec-out-h sp))
+             (gap (stackspec-gap sp))
+             (dt (stackspec-dt-cs sp))
+             (tcs (fx* k dt))
+             (rem (fx- (stackspec-total-cs sp) tcs))
+             (dly (if (fx<= dt rem) dt rem))
+             (adv (advance-top-panel top-idx sc k))
+             (ntop (car adv))
+             (nsc (cdr adv)))
+        (if (spoolcur-err nsc)
+          (make-botencst (fx+ fi 1) cur-end (fx+ k 1) ntop prev-out out-f out-cs bw t nsc qcache)
+          (let* ((top-n (fx* w th))
+                 (div-n (fx* w gap))
+                 (bot-n (fx* w bh))
+                 ((c0 !u8-vec) (u8-vec-make (fx* w oh) 0))
+                 ((c1 !u8-vec) (u8-vec-copy c0 0 ntop 0 top-n))
+                 ((c2 !u8-vec) (if (fx> div-n 0) (u8-vec-copy c1 top-n (stackspec-div-idx sp) 0 div-n) c1))
+                 ((cur !u8-vec) (u8-vec-copy c2 (fx+ top-n div-n) bot-idx 0 bot-n))
+                 (enc (if (fx= out-f 0)
+                        (let ((cf cur))
+                          (cons (cd/gif-frame-lzw-bytes cf w 0 0 0 0 w oh dly nil 0) cf))
+                        (cd/gif-delta-trans-frame! cur prev-out (cd/palquant-pal (stackspec-pq sp))
+                                                   w oh dly (stackspec-diff-tol sp))))
+                 (wr (write-all-str-lim (stackspec-fd sp) (car enc) bw (stackspec-fsize-lim sp))))
+            (if (fx< wr 0)
+              (make-botencst (fx+ fi 1) cur-end (fx+ k 1) ntop (cdr enc)
+                             (fx+ out-f 1) (fx+ out-cs dly) bw t nsc qcache)
+              (emit-stack-slots sp bot-idx fi cur-end (fx+ k 1) ntop (cdr enc)
+                                (fx+ out-f 1) (fx+ out-cs dly) (fx+ bw wr) nil nsc qcache)))))))
+
+  ;; Pass 2b fold step for stack layout: quantize needed bottom frames and stream combined GIF frames.
+  (def- encode-bot-stack-step ((st BotEncSt) (fr gif/GifFrame) (sp StackSpec)) -> BotEncSt (!io !fs !fs-ro !try)
+    (if (botencst-io-err st)
+      st
+      (let* ((d0 (gif/gifframe-delay fr))
+             (d (if (fx> d0 0) d0 2))
+             (fi (botencst-fi st))
+             (cur-end (fx+ (botencst-end-cs st) d))
+             (k (botencst-slot st)))
+        (if (not (slot-matches-frame? k (stackspec-out-n sp) (stackspec-dt-cs sp) (stackspec-total-cs sp)
+                                      (stackspec-bot-total-cs sp) fi (stackspec-bot-frames sp) cur-end))
+          (make-botencst (fx+ fi 1) cur-end k (botencst-top-idx st) (botencst-prev-out st)
+                         (botencst-out-frames st) (botencst-out-total-cs st)
+                         (botencst-bytes-written st) nil (botencst-sc st) (botencst-qcache st))
+          (let* ((im (gif/gifframe-image fr))
+                 (w (stackspec-out-w sp))
+                 (bh (stackspec-bot-h sp))
+                 (npix (fx* w bh))
+                 (rgb (dr/blit-area-rgba-crop! (u8-vec-make (fx* npix 3) 0) w bh
+                                               (img/image-bytes im) (img/image-width im) (img/image-height im)
+                                               (stackspec-bot-plan sp) 0 0))
+                 (qr (cd/quantize-rgb24-cached! rgb (stackspec-pq sp) npix (botencst-qcache st) (u8-vec-make npix 0))))
+            (emit-stack-slots sp (car qr) fi cur-end k (botencst-top-idx st) (botencst-prev-out st)
+                              (botencst-out-frames st) (botencst-out-total-cs st)
+                              (botencst-bytes-written st) nil (botencst-sc st) (cdr qr)))))))
+
+  ;; Validate & execute --combine --layout stack on two GIF paths, streaming combined GIF89a atomically to out-path.
+  (def run-combine-stack ((top-path str) (bot-path str) (out-path str) (step i64)
+                          (target-w i64) (gap i64) (diff-tol i64) (comment str))
+      -> (res/Result str str) (!io !fs-ro !fs !try)
+    (cond
+      ((or (fx< step 1) (fx> step 10000))
+       (res/Err (cat "render_iteration_gif: --step out of range (" (str step) ", expected 1..10000)")))
+      ((or (fx< gap 0) (fx> gap 8192))
+       (res/Err (cat "render_iteration_gif: --gap out of range (" (str gap) ", expected 0..8192)")))
+      ((and (not (fx= target-w 0)) (or (fx< target-w 1) (fx> target-w 8192)))
+       (res/Err (cat "render_iteration_gif: --width out of range (" (str target-w) ", expected 1..8192)")))
+      ((or (fx< diff-tol 0) (fx> diff-tol 1000000))
+       (res/Err (cat "render_iteration_gif: --diff-tol out of range (" (str diff-tol) ", expected 0..1000000)")))
+      (t
+       (match (read-file-res top-path 67108864)
+         ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+         ((res/Ok top-raw)
+          (if (equal top-path bot-path)
+            (run-combine-stack-mem top-raw top-raw top-path bot-path out-path
+                                   step target-w gap diff-tol comment)
+            (match (read-file-res bot-path 67108864)
+              ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+              ((res/Ok bot-raw)
+               (run-combine-stack-mem top-raw bot-raw top-path bot-path out-path
+                                      step target-w gap diff-tol comment)))))))))
+
+  ;; Core two-pass stack combiner over already-loaded GIF byte strings.
+  (def- run-combine-stack-mem ((top-raw str) (bot-raw str) (top-path str) (bot-path str)
+                               (out-path str) (step i64) (target-w i64) (gap i64)
+                               (diff-tol i64) (comment str)) -> (res/Result str str) (!io !fs !fs-ro !try)
+    (let* ((lim (gif-read-limits))
+           (h0 (seed-ui-colors (cd/hist-make) (list 725280 3359061 4674921) 50000))
+           (p1-top (gif/gif-decode-fold top-raw lim (make-pass1st 0 0 999999999 0 0 nil h0)
+                     (lambda ((st Pass1St) (fr gif/GifFrame)) -> Pass1St
+                       (pass1-stack-step st fr step)))))
+      (match p1-top
+        ((res/Err e) (res/Err (cat "render_iteration_gif: failed to decode " top-path ": " e)))
+        ((res/Ok pt-res)
+         (let ((t1 (car pt-res)))
+           (cond
+             ((pass1st-overflow t1) (res/Err (cat "render_iteration_gif: timeline duration overflow in " top-path)))
+             ((fx<= (pass1st-frames t1) 0) (res/Err (cat "render_iteration_gif: failed to decode " top-path)))
+             (t
+              (let ((p1-bot (gif/gif-decode-fold bot-raw lim
+                              (make-pass1st 0 0 (pass1st-min-cs t1) 0 0 nil (pass1st-hist t1))
+                              (lambda ((st Pass1St) (fr gif/GifFrame)) -> Pass1St
+                                (pass1-stack-step st fr step)))))
+                (match p1-bot
+                  ((res/Err e) (res/Err (cat "render_iteration_gif: failed to decode " bot-path ": " e)))
+                  ((res/Ok pb-res)
+                   (run-combine-stack-pass2 top-raw bot-raw bot-path out-path step target-w
+                                            gap diff-tol comment t1 (car pb-res))))))))))))
+
+  ;; Execute Pass 2a + streaming Pass 2b of stack combiner with O(1) delta spool and atomic temp-file output.
+  (def- run-combine-stack-pass2 ((top-raw str) (bot-raw str) (bot-path str) (out-path str)
+                                 (step i64) (target-w i64) (gap i64) (diff-tol i64)
+                                 (comment str) (t1 Pass1St) (b1 Pass1St)) -> (res/Result str str) (!io !fs !fs-ro !try)
+    (let* ((tw (pass1st-w t1)) (th0 (pass1st-h t1))
+           (bw (pass1st-w b1)) (bh0 (pass1st-h b1))
+           (out-w (if (fx> target-w 0) target-w (dr/imax tw bw)))
+           (top-h (dr/imax 1 (if (fx= out-w tw) th0 (dr/f64-round-i64 (f64/ (f64* (f64 th0) (f64 out-w)) (f64 tw))))))
+           (bot-h (dr/imax 1 (if (fx= out-w bw) bh0 (dr/f64-round-i64 (f64/ (f64* (f64 bh0) (f64 out-w)) (f64 bw))))))
+           (out-h (fx+ (fx+ top-h gap) bot-h))
+           (base-d (if (and (fx> (pass1st-min-cs b1) 0) (fx< (pass1st-min-cs b1) 999999999))
+                     (pass1st-min-cs b1) 2))
+           (dt-cs (fx* base-d step))
+           (total-cs (dr/imax (pass1st-total-cs t1) (pass1st-total-cs b1)))
+           (out-n (if (fx> dt-cs 0) (fx/ (fx+ total-cs (fx- dt-cs 1)) dt-cs) 0)))
+      (cond
+        ((pass1st-overflow b1) (res/Err (cat "render_iteration_gif: timeline duration overflow in " bot-path)))
+        ((fx<= (pass1st-frames b1) 0) (res/Err (cat "render_iteration_gif: failed to decode " bot-path)))
+        ((or (fx< out-w 1) (fx> out-w 8192)) (res/Err "render_iteration_gif: output width out of range (1..8192)"))
+        ((or (fx< out-h 1) (fx> out-h 16384)) (res/Err "render_iteration_gif: output height out of range (1..16384)"))
+        ((or (fx< dt-cs 1) (fx> dt-cs 65535))
+         (res/Err (cat "render_iteration_gif: combined frame delay " (str dt-cs)
+                       " cs exceeds GIF89a 16-bit max (65535 cs)")))
+        ((fx> out-n 16384)
+         (res/Err (cat "render_iteration_gif: output frame count " (str out-n) " exceeds limit 16384")))
+        (t
+         (let* ((lim (gif-read-limits))
+                (flim (dr/proc-fsize-limit))
+                (pq (cd/build-unified-palette (pass1st-hist b1)))
+                (top-plan (dr/area-plan-make 0 0 tw th0 out-w top-h))
+                (bot-plan (dr/area-plan-make 0 0 bw bh0 out-w bot-h))
+                (div-idx (if (fx> gap 0)
+                           (let ((drgb (draw-divider-rgb! (u8-vec-make (fx* (fx* out-w gap) 3) 0) out-w gap)))
+                             (cd/quantize-rgb24-exact! drgb pq (fx* out-w gap) (u8-vec-make (fx* out-w gap) 0)))
+                           (u8-vec-make 0 0))))
+           (match (open-spool-fd out-path 0)
+             ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+             ((res/Ok sfd)
+              (let ((res-all
+                      (let ((top-cap (gif/gif-decode-fold top-raw lim
+                                       (make-topcapst 0 0 0 (u8-vec-make (fx* out-w top-h) 0) 0 nil (cd/qcache-make))
+                                       (lambda ((st TopCapSt) (fr gif/GifFrame)) -> TopCapSt
+                                         (capture-top-stack-step st fr out-w top-h top-plan pq out-n dt-cs total-cs
+                                                                 (pass1st-frames t1) (pass1st-total-cs t1) sfd flim)))))
+                        (match top-cap
+                          ((res/Err e) (res/Err (cat "render_iteration_gif: top pass2 decode failed: " e)))
+                          ((res/Ok tc-pair)
+                           (let ((tc (car tc-pair)))
+                             (if (topcapst-io-err tc)
+                               (res/Err (cat "render_iteration_gif: write failed for " out-path))
+                               (match (open-gif-temp out-path 0)
+                                 ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+                                 ((res/Ok tf)
+                                  (let* ((fd (car tf))
+                                         (tmp (cdr tf))
+                                         (tr (xa-try
+                                               (lambda () -> (res/Result str str)
+                                                 (let* ((hdr (cd/gif-header-bytes out-w out-h (cd/palquant-pal pq) 255))
+                                                        (wh (write-all-str-lim fd hdr 0 flim)))
+                                                   (if (fx< wh 0)
+                                                     (abort-gif-temp fd tmp (cat "render_iteration_gif: write failed for " out-path))
+                                                     (let* ((sc0 (spool-peek sfd 0 (topcapst-spool-off tc)))
+                                                            (sp (make-stackspec out-w top-h bot-h out-h gap diff-tol total-cs dt-cs out-n
+                                                                                (pass1st-frames b1) (pass1st-total-cs b1) bot-plan pq div-idx fd flim))
+                                                            (bot-enc (gif/gif-decode-fold bot-raw lim
+                                                                       (make-botencst 0 0 0 (u8-vec-make (fx* out-w top-h) 0)
+                                                                                      (u8-vec-make 0 0) 0 0 wh nil sc0 (topcapst-qcache tc))
+                                                                       (lambda ((st BotEncSt) (fr gif/GifFrame)) -> BotEncSt
+                                                                         (encode-bot-stack-step st fr sp)))))
+                                                       (match bot-enc
+                                                         ((res/Err e) (abort-gif-temp fd tmp (cat "render_iteration_gif: bottom pass2 decode failed: " e)))
+                                                         ((res/Ok be-pair)
+                                                          (let ((be (car be-pair)))
+                                                            (if (botencst-io-err be)
+                                                              (abort-gif-temp fd tmp (cat "render_iteration_gif: write failed for " out-path))
+                                                              (match (finish-gif-temp fd tmp out-path comment (botencst-bytes-written be) flim)
+                                                                ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+                                                                ((res/Ok nbytes)
+                                                                 (res/Ok (cat "[OK] combined " out-path " (" (str out-w) "x" (str out-h) ", "
+                                                                              (str (botencst-out-frames be)) " frames, "
+                                                                              (dr/fmt-f2 (f64/ (f64 (botencst-out-total-cs be)) 100.0)) " s, "
+                                                                              (str (cd/palquant-ncolors pq)) " colors, " (str nbytes) " bytes)")))))))))))))))
+                                    (if (eq (at tr 0) 'ok)
+                                      (at tr 1)
+                                      (abort-gif-temp fd tmp (cat "render_iteration_gif: write failed for " out-path)))))))))))))
+                (xa-try (lambda () -> i64 (fd-close sfd)))
+                res-all))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3-Pane Horizontal Studio Combiner (968x620: AlienTouch | SwiftUI | Android)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse one platform timing JSON for 3-pane mode, returning (values edit-ms scroll-ms gest-ms tot-s ambc-b).
+  (def- parse-3pane-one ((txt str) (native-sec str) (label str)) -> (res/Result (vec f64) str)
+    (match (dr/json-parse-obj txt)
+      ((res/Err e) (res/Err (cat "invalid " label " JSON: " e)))
+      ((res/Ok root)
+       (match (dr/json-section root "alien")
+         ((res/Err e) (res/Err (cat "invalid " label " JSON: " e)))
+         ((res/Ok asec)
+          (match (dr/json-section root native-sec)
+            ((res/Err e) (res/Err (cat "invalid " label " JSON: " e)))
+            ((res/Ok nsec)
+             (let ((em (dr/json-opt-f64 asec "edit_to_patch_ms"))
+                   (sp (dr/json-opt-f64 asec "scroll_p50_us"))
+                   (gp (dr/json-opt-f64 asec "gesture_p50_us"))
+                   (ab (dr/json-opt-f64 asec "ambc_bytes"))
+                   (tm (dr/json-opt-f64 nsec "total_ms")))
+               (if (and (not (f64< em 0.01)) (f64> sp 0.0) (f64> gp 0.0) (f64> ab 0.0)
+                        (not (f64< tm 1.0)) (not (f64> tm 60000.0)))
+                 (res/Ok (vec em (f64/ sp 1000.0) (f64/ gp 1000.0) (f64/ tm 1000.0) ab))
+                 (res/Err (cat "invalid " label " JSON fields")))))))))))
+
+  ;; Load and validate both iOS and Android timing JSONs for 3-pane mode.
+  (def- load-combine-timings ((ios-json str) (and-json str)) -> (res/Result CombineTimings str) (!fs-ro !fs !try)
+    (if (or (fx= (len ios-json) 0) (fx= (len and-json) 0))
+      (res/Err "render_iteration_gif: 3pane mode requires both --timings-ios and --timings-android JSON files")
+      (match (read-file-res ios-json 1048576)
+        ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+        ((res/Ok ti)
+         (match (read-file-res and-json 1048576)
+           ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+           ((res/Ok ta)
+            (match (parse-3pane-one ti "swiftui" "--timings-ios")
+              ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+              ((res/Ok iv)
+               (match (parse-3pane-one ta "native" "--timings-android")
+                 ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+                 ((res/Ok av)
+                  (let* ((ib (at iv 4)) (ab (at av 4))
+                         (kb (f64/ (if (f64> ib ab) ib ab) 1024.0)))
+                    (res/Ok (make-combinetimings (at iv 1) (at iv 2) (at iv 0) (at iv 3) kb
+                                                 (at av 1) (at av 2) (at av 0) (at av 3))))))))))))))
+
+  ;; Draw one panel chrome (frame, title, pill, bottom status card) on 968x620 3-pane canvas.
+  (def- draw-3pane-panel! ((rgb !u8-vec) (px i64) (bd i64) (tcol i64) (title str)
+                           (pcol i64) (pill str) (bbg i64) (bbd i64)
+                           (c1 i64) (b1 str) (c2 i64) (b2 str)) -> !u8-vec
+    (let* ((pw 304) (py 100) (ph 470) (by 524) (bh 38)
+           ((r1 !u8-vec) (dr/fill-round-rect! rgb 968 620 px py pw ph 10 1120295))
+           ((r2 !u8-vec) (dr/stroke-rect! r1 968 620 px py pw ph 2 bd))
+           ((r3 !u8-vec) (dr/draw-text! r2 968 620 (fx+ px 10) (fx+ py 10) 2 tcol title))
+           ((r4 !u8-vec) (dr/fill-round-rect! r3 968 620 (fx+ px 194) (fx+ py 7) 102 20 5 pcol))
+           ((r5 !u8-vec) (dr/draw-text-centered! r4 968 620 (fx+ px 245) (fx+ py 14) 1 16777215 pill))
+           ((r6 !u8-vec) (dr/fill-round-rect! r5 968 620 (fx+ px 8) by 288 bh 5 bbg))
+           ((r7 !u8-vec) (dr/stroke-rect! r6 968 620 (fx+ px 8) by 288 bh 1 bbd))
+           ((r8 !u8-vec) (dr/draw-text-centered! r7 968 620 (fx+ px 152) (fx+ by 7) 1 c1 b1)))
+      (dr/draw-text-centered! r8 968 620 (fx+ px 152) (fx+ by 23) 1 c2 b2)))
+
+  ;; Draw the top header, unified Act bar, and footer on the 968x620 3-pane canvas.
+  (def- draw-3pane-chrome-hdr! ((rgb !u8-vec) (ct CombineTimings) (t-s f64) (all-done-t f64)) -> !u8-vec
+    (let* ((ios-ratio (f64/ (f64* (combinetimings-ios-tot-s ct) 1000.0) (combinetimings-ios-alien-ms ct)))
+           (and-ratio (f64/ (f64* (combinetimings-and-tot-s ct) 1000.0) (combinetimings-and-alien-ms ct)))
+           (act-text (cond
+                       ((f64< t-s 2.95) "ACT 1/3: FAST 60 FPS SCROLL ACROSS 10,000 ALIEN PHOTOS")
+                       ((f64< t-s 4.18) "ACT 2/3: SILKY 60 FPS PINCH-TO-ZOOM (1.0X -> 2.4X)")
+                       ((f64< t-s 5.38) "ACT 2/3: SMOOTH 60 FPS PAN ACROSS ZOOMED PHOTO (2.4X)")
+                       ((f64< t-s 7.00) "ACT 2/3: DOUBLE-TAP HEART BURST + 60 FPS FADE ANIMATION")
+                       ((f64< t-s all-done-t) "ACT 3/3: 1-LINE THEME EDIT SAVED!  NATIVE LIGHT -> NATIVE DARK (LIVE)")
+                       (t "RESULT: ALIEN KEPT 2.4X ZOOM + LIKES | SWIFTUI & ANDROID WIPED STATE!")))
+           (act-pill (cond
+                       ((f64< t-s 2.95) "60 FPS SCROLL")
+                       ((f64< t-s 4.18) "PINCH ZOOM")
+                       ((f64< t-s 5.38) "PAN 2.4X")
+                       ((f64< t-s 7.00) "HEART ANIM")
+                       ((f64< t-s all-done-t) "EDIT SAVED!")
+                       (t "DONE")))
+           (pcol (cond
+                   ((f64< t-s 2.95) 439988)
+                   ((f64< t-s 5.38) 366185)
+                   ((f64< t-s 7.00) 14753096)
+                   (t 366185)))
+           (foot1 (cat "1 ALIEN CODEBASE: " (dr/fmt-f2 (combinetimings-ios-gest-ms ct)) "/"
+                       (dr/fmt-f2 (combinetimings-and-gest-ms ct)) " MS TOUCH | HOT RELOAD "
+                       (dr/fmt-f0 ios-ratio) "X FASTER THAN SWIFTUI & "
+                       (dr/fmt-f0 and-ratio) "X FASTER THAN ANDROID"))
+           (foot2 (cat "LIVE APPLE SILICON IPHONE 17 PRO (IOS 26.2) & ANDROID 15 (SDK 35) | 240 ALIEN PHOTOS + 12 PORTRAITS | "
+                       (dr/fmt-f1 (combinetimings-ios-ambc-kb ct)) " KB AMBC"))
+           ((r1 !u8-vec) (dr/fill-rect! rgb 968 620 0 0 968 620 725280))
+           ((r2 !u8-vec) (dr/fill-rect! r1 968 620 0 0 968 56 988970))
+           ((r3 !u8-vec) (dr/fill-rect! r2 968 620 0 56 968 2 1976635))
+           ((r4 !u8-vec) (dr/draw-text-centered! r3 968 620 484 10 2 16777215
+                                                "ALIENPIC: 1 ALIEN CODEBASE VS NATIVE SWIFTUI & ANDROID 15"))
+           ((r5 !u8-vec) (dr/draw-text-centered! r4 968 620 484 36 1 9741240
+                                                "LIVE 60 FPS CAPTURES | 10K ALIEN PHOTO FEED: SCROLL + PINCH ZOOM + HEART ANIM + HOT RELOAD"))
+           ((r6 !u8-vec) (dr/fill-rect! r5 968 620 14 64 940 28 1976635))
+           ((r7 !u8-vec) (dr/stroke-rect! r6 968 620 14 64 940 28 1 3359061))
+           ((r8 !u8-vec) (dr/draw-text! r7 968 620 26 75 1 (if (not (f64< t-s 7.00)) 3462041 14870768) act-text))
+           ((r9 !u8-vec) (dr/fill-round-rect! r8 968 620 830 68 120 20 4 pcol))
+           ((r10 !u8-vec) (dr/draw-text-centered! r9 968 620 890 75 1 16777215 act-pill))
+           ((r11 !u8-vec) (dr/fill-rect! r10 968 620 0 576 968 44 988970))
+           ((r12 !u8-vec) (dr/fill-rect! r11 968 620 0 576 968 2 1976635))
+           ((r13 !u8-vec) (dr/draw-text-centered! r12 968 620 484 587 1 14870768 foot1)))
+      (dr/draw-text-centered! r13 968 620 484 603 1 6583435 foot2)))
+
+  ;; Render all 3 panel frames and headers/status cards onto the 968x620 RGB24 canvas.
+  (def- draw-3pane-chrome! ((rgb !u8-vec) (ct CombineTimings) (t-s f64)) -> u8-vec
+    (let* ((ios-done (f64+ 7.00 (combinetimings-ios-tot-s ct)))
+           (and-done (f64+ 7.00 (combinetimings-and-tot-s ct)))
+           (all-done (if (f64> and-done ios-done) and-done ios-done))
+           (ios-ratio (f64/ (f64* (combinetimings-ios-tot-s ct) 1000.0) (combinetimings-ios-alien-ms ct)))
+           (and-ratio (f64/ (f64* (combinetimings-and-tot-s ct) 1000.0) (combinetimings-and-alien-ms ct)))
+           ((r0 !u8-vec) (draw-3pane-chrome-hdr! rgb ct t-s all-done))
+           ;; Pane 1: AlienTouch
+           (p1-pill (cond ((f64< t-s 2.95) (cat "SCROLL " (dr/fmt-f2 (combinetimings-ios-scroll-ms ct)) " MS"))
+                          ((f64< t-s 7.00) (cat "TOUCH " (dr/fmt-f2 (combinetimings-ios-gest-ms ct)) " MS"))
+                          (t (cat "LIVE " (dr/fmt-f1 (combinetimings-ios-alien-ms ct)) " MS"))))
+           (p1-b1 (cond ((f64< t-s 2.95) (cat "10K FEED: " (dr/fmt-f2 (combinetimings-ios-scroll-ms ct)) " / "
+                                              (dr/fmt-f2 (combinetimings-and-scroll-ms ct)) " MS P50"))
+                        ((f64< t-s 7.00) (cat "TOUCH: " (dr/fmt-f2 (combinetimings-ios-gest-ms ct)) " / "
+                                              (dr/fmt-f2 (combinetimings-and-gest-ms ct)) " MS P50"))
+                        (t (cat "LIVE: " (dr/fmt-f1 (combinetimings-ios-alien-ms ct)) " MS IOS / "
+                                (dr/fmt-f1 (combinetimings-and-alien-ms ct)) " MS AND"))))
+           (p1-b2 (cond ((f64< t-s 2.95) "IOS / ANDROID | UNDER 8.33 MS 120HZ")
+                        ((f64< t-s 7.00) "GPU PINCH, PAN & HEART ANIM (1 CODEBASE)")
+                        (t (cat "2.4X ZOOM & LIKES KEPT | " (dr/fmt-f1 (combinetimings-ios-ambc-kb ct)) " KB AMBC"))))
+           ((r1 !u8-vec) (draw-3pane-panel! r0 14 1096065 3462041 "ALIENTOUCH"
+                                            (if (f64< t-s 2.95) 292951 366185) p1-pill
+                                            413243 1096065 15531509 p1-b1 13358561 p1-b2))
+           ;; Pane 2: Native SwiftUI
+           (el (if (f64> t-s 7.00) (f64- t-s 7.00) 0.0))
+           ((r2 !u8-vec)
+            (cond
+              ((f64< t-s 7.00)
+               (draw-3pane-panel! r1 332 3899894 6333946 "NATIVE SWIFTUI" 1920728
+                                  (if (f64< t-s 2.95) "NATIVE FEED" "NATIVE UI")
+                                  1976635 3359061 14870768 "NATIVE SWIFTUI (IOS 26.2)"
+                                  9741240 "MATCHED 60 FPS FEED & GESTURES"))
+              ((f64< t-s ios-done)
+               (draw-3pane-panel! r1 332 16096779 6333946 "NATIVE SWIFTUI" 11817737
+                                  (cat "WAIT " (dr/fmt-f2 el) " S")
+                                  4528643 16096779 16708551 "REBUILDING SWIFTC + REINSTALL"
+                                  13358561 "APP KILLED (ZOOM & SCROLL WIPED)"))
+              (t
+               (draw-3pane-panel! r1 332 15680580 6333946 "NATIVE SWIFTUI" 12131356
+                                  (cat (dr/fmt-f2 (combinetimings-ios-tot-s ct)) " S")
+                                  4524554 15680580 16704226
+                                  (cat "COLD RESTART: " (dr/fmt-f2 (combinetimings-ios-tot-s ct)) " S ("
+                                       (dr/fmt-f0 ios-ratio) "X SLOWER)")
+                                  13358561 "STATE WIPED -> RESET TO #0")))))
+      ;; Pane 3: Native Android
+      (cond
+        ((f64< t-s 7.00)
+         (draw-3pane-panel! r2 650 3899894 6333946 "NATIVE ANDROID" 1920728
+                            (if (f64< t-s 2.95) "NATIVE FEED" "NATIVE UI")
+                            1976635 3359061 14870768 "NATIVE ANDROID 15 (SDK 35)"
+                            9741240 "MATCHED 60 FPS FEED & GESTURES"))
+        ((f64< t-s and-done)
+         (draw-3pane-panel! r2 650 16096779 6333946 "NATIVE ANDROID" 11817737
+                            (cat "WAIT " (dr/fmt-f2 el) " S")
+                            4528643 16096779 16708551 "REBUILDING JAVAC + D8 + APK"
+                            13358561 "APP KILLED (ZOOM & SCROLL WIPED)"))
+        (t
+         (draw-3pane-panel! r2 650 15680580 6333946 "NATIVE ANDROID" 12131356
+                            (cat (dr/fmt-f2 (combinetimings-and-tot-s ct)) " S")
+                            4524554 15680580 16704226
+                            (cat "COLD RESTART: " (dr/fmt-f2 (combinetimings-and-tot-s ct)) " S ("
+                                 (dr/fmt-f0 and-ratio) "X SLOWER)")
+                            13358561 "STATE WIPED -> RESET TO #0")))))
+
+  ;; Blit a 230x388 indexed phone crop from src[soff..] into 968x620 index buffer dst at (dx, dy).
+  (def- blit-idx-230x388! ((dst !u8-vec) (src u8-vec) (soff i64) (dx i64) (dy i64) (y i64)) -> !u8-vec
+    (if (fx>= y 388)
+      dst
+      (let ((doff (fx+ (fx* (fx+ dy y) 968) dx)))
+        (blit-idx-230x388! (u8-vec-copy dst doff src (fx+ soff (fx* y 230)) 230)
+                           src soff dx dy (fx+ y 1)))))
+
+  ;; Stream all consecutive 3-pane output slots matched by current Android crop bot-idx directly to fd.
+  (def- emit-3pane-slots ((sp Pane3Spec) (bot-idx u8-vec) (fi i64) (cur-end i64) (k i64)
+                          (top-idx u8-vec) (prev-out u8-vec) (out-f i64) (out-cs i64)
+                          (bw i64) (io-err bool) (sc SpoolCur) (qcache u8-vec))
+      -> BotEncSt (!io !fs !fs-ro !try)
+    (if (or io-err (spoolcur-err sc)
+            (not (slot-matches-frame? k (pane3spec-out-n sp) (pane3spec-dt-cs sp) (pane3spec-total-cs sp)
+                                      (pane3spec-bot-total-cs sp) fi (pane3spec-bot-frames sp) cur-end)))
+      (make-botencst (fx+ fi 1) cur-end k top-idx prev-out out-f out-cs bw (or io-err (spoolcur-err sc)) sc qcache)
+      (let* ((dt (pane3spec-dt-cs sp))
+             (tcs (fx* k dt))
+             (rem (fx- (pane3spec-total-cs sp) tcs))
+             (dly (if (fx<= dt rem) dt rem))
+             (adv (advance-top-panel top-idx sc k))
+             (ntop (car adv))
+             (nsc (cdr adv)))
+        (if (spoolcur-err nsc)
+          (make-botencst (fx+ fi 1) cur-end (fx+ k 1) ntop prev-out out-f out-cs bw t nsc qcache)
+          (let* ((npix (fx* 968 620))
+                 (crgb (draw-3pane-chrome! (u8-vec-make (fx* npix 3) 0) (pane3spec-ct sp) (f64/ (f64 tcs) 100.0)))
+                 (qr (cd/quantize-rgb24-cached! crgb (pane3spec-pq sp) npix qcache (u8-vec-make npix 0)))
+                 ((c0 !u8-vec) (u8-vec-copy (u8-vec-make npix 0) 0 (car qr) 0 npix))
+                 ((c1 !u8-vec) (blit-idx-230x388! c0 ntop 0 51 132 0))
+                 ((c2 !u8-vec) (blit-idx-230x388! c1 ntop (fx* 230 388) 369 132 0))
+                 ((cur !u8-vec) (blit-idx-230x388! c2 bot-idx 0 687 132 0))
+                 (enc (if (fx= out-f 0)
+                        (let ((cf cur))
+                          (cons (cd/gif-frame-lzw-bytes cf 968 0 0 0 0 968 620 dly nil 0) cf))
+                        (cd/gif-delta-trans-frame! cur prev-out (cd/palquant-pal (pane3spec-pq sp))
+                                                   968 620 dly (pane3spec-diff-tol sp))))
+                 (wr (write-all-str-lim (pane3spec-fd sp) (car enc) bw (pane3spec-fsize-lim sp))))
+            (if (fx< wr 0)
+              (make-botencst (fx+ fi 1) cur-end (fx+ k 1) ntop (cdr enc)
+                             (fx+ out-f 1) (fx+ out-cs dly) bw t nsc (cdr qr))
+              (emit-3pane-slots sp bot-idx fi cur-end (fx+ k 1) ntop (cdr enc)
+                                (fx+ out-f 1) (fx+ out-cs dly) (fx+ bw wr) nil nsc (cdr qr))))))))
+
+  ;; Pass 2b fold step for 3-pane layout.
+  (def- encode-bot-3pane-step ((st BotEncSt) (fr gif/GifFrame) (sp Pane3Spec)) -> BotEncSt (!io !fs !fs-ro !try)
+    (if (botencst-io-err st)
+      st
+      (let* ((d0 (gif/gifframe-delay fr))
+             (d (if (fx> d0 0) d0 2))
+             (fi (botencst-fi st))
+             (cur-end (fx+ (botencst-end-cs st) d))
+             (k (botencst-slot st)))
+        (if (not (slot-matches-frame? k (pane3spec-out-n sp) (pane3spec-dt-cs sp) (pane3spec-total-cs sp)
+                                      (pane3spec-bot-total-cs sp) fi (pane3spec-bot-frames sp) cur-end))
+          (make-botencst (fx+ fi 1) cur-end k (botencst-top-idx st) (botencst-prev-out st)
+                         (botencst-out-frames st) (botencst-out-total-cs st)
+                         (botencst-bytes-written st) nil (botencst-sc st) (botencst-qcache st))
+          (let* ((im (gif/gifframe-image fr))
+                 (npix (fx* 230 388))
+                 (rgb (dr/blit-area-rgba-crop! (u8-vec-make (fx* npix 3) 0) 230 388
+                                               (img/image-bytes im) (img/image-width im) (img/image-height im)
+                                               (pane3spec-and-plan sp) 0 0))
+                 (qr (cd/quantize-rgb24-cached! rgb (pane3spec-pq sp) npix (botencst-qcache st) (u8-vec-make npix 0))))
+            (emit-3pane-slots sp (car qr) fi cur-end k (botencst-top-idx st) (botencst-prev-out st)
+                              (botencst-out-frames st) (botencst-out-total-cs st)
+                              (botencst-bytes-written st) nil (botencst-sc st) (cdr qr)))))))
+
+  ;; UI color list seeded with weight 80000 in 3-pane Pass 1.
+  (def- pane3-ui-colors () -> (list i64)
+    (list 725280 988970 1120295 1976635 3359061 6583435 9741240
+          13358561 14870768 16777215 292951 366185 413243 1096065
+          3462041 15531509 439988 1920728 3899894 6333946 4528643
+          11817737 16096779 16708551 4524554 12131356 14753096 15680580
+          16704226))
+
+  ;; Validate & execute --combine --layout 3pane on iOS + Android GIFs and timing JSONs.
+  (def run-combine-3pane ((ios-path str) (and-path str) (out-path str)
+                          (ios-json str) (and-json str) (step i64) (diff-tol i64) (comment str))
+      -> (res/Result str str) (!io !fs-ro !fs !try)
+    (cond
+      ((or (fx< step 1) (fx> step 10000))
+       (res/Err (cat "render_iteration_gif: --step out of range (" (str step) ", expected 1..10000)")))
+      ((or (fx< diff-tol 0) (fx> diff-tol 1000000))
+       (res/Err (cat "render_iteration_gif: --diff-tol out of range (" (str diff-tol) ", expected 0..1000000)")))
+      (t
+       (match (load-combine-timings ios-json and-json)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ct)
+          (match (read-file-res ios-path 67108864)
+            ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+            ((res/Ok top-raw)
+             (if (equal ios-path and-path)
+               (run-combine-3pane-mem top-raw top-raw ios-path and-path out-path
+                                      ct step diff-tol comment)
+               (match (read-file-res and-path 67108864)
+                 ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+                 ((res/Ok bot-raw)
+                  (run-combine-3pane-mem top-raw bot-raw ios-path and-path out-path
+                                         ct step diff-tol comment)))))))))))
+
+  ;; Pass 1 + Pass 2 driver for 3-pane studio combiner.
+  (def- run-combine-3pane-mem ((top-raw str) (bot-raw str) (ios-path str) (and-path str)
+                               (out-path str) (ct CombineTimings) (step i64) (diff-tol i64)
+                               (comment str)) -> (res/Result str str) (!io !fs !fs-ro !try)
+    (let* ((lim (gif-read-limits))
+           (h0 (seed-ui-colors (cd/hist-make) (pane3-ui-colors) 80000))
+           (p1-top (gif/gif-decode-fold top-raw lim (make-pass1st 0 0 999999999 0 0 nil h0)
+                     (lambda ((st Pass1St) (fr gif/GifFrame)) -> Pass1St
+                       (pass1-3pane-step st fr step t)))))
+      (match p1-top
+        ((res/Err e) (res/Err (cat "render_iteration_gif: failed to decode " ios-path ": " e)))
+        ((res/Ok pt-res)
+         (let ((t1 (car pt-res)))
+           (cond
+             ((pass1st-overflow t1) (res/Err (cat "render_iteration_gif: timeline duration overflow in " ios-path)))
+             ((fx<= (pass1st-frames t1) 0) (res/Err (cat "render_iteration_gif: failed to decode " ios-path)))
+             (t
+              (let ((p1-bot (gif/gif-decode-fold bot-raw lim
+                              (make-pass1st 0 0 (pass1st-min-cs t1) 0 0 nil (pass1st-hist t1))
+                              (lambda ((st Pass1St) (fr gif/GifFrame)) -> Pass1St
+                                (pass1-3pane-step st fr step nil)))))
+                (match p1-bot
+                  ((res/Err e) (res/Err (cat "render_iteration_gif: failed to decode " and-path ": " e)))
+                  ((res/Ok pb-res)
+                   (run-combine-3pane-pass2 top-raw bot-raw and-path out-path ct step diff-tol
+                                            comment t1 (car pb-res))))))))))))
+
+  ;; Execute Pass 2a + streaming Pass 2b for 3-pane studio combiner with O(1) delta spool and atomic temp-file output.
+  (def- run-combine-3pane-pass2 ((top-raw str) (bot-raw str) (and-path str) (out-path str)
+                                 (ct CombineTimings) (step i64) (diff-tol i64) (comment str)
+                                 (t1 Pass1St) (b1 Pass1St)) -> (res/Result str str) (!io !fs !fs-ro !try)
+    (let* ((base-d (if (and (fx> (pass1st-min-cs b1) 0) (fx< (pass1st-min-cs b1) 999999999))
+                     (pass1st-min-cs b1) 2))
+           (dt-cs (fx* base-d step))
+           (total-cs (dr/imax (pass1st-total-cs t1) (pass1st-total-cs b1)))
+           (out-n (if (fx> dt-cs 0) (fx/ (fx+ total-cs (fx- dt-cs 1)) dt-cs) 0)))
+      (cond
+        ((pass1st-overflow b1) (res/Err (cat "render_iteration_gif: timeline duration overflow in " and-path)))
+        ((fx<= (pass1st-frames b1) 0) (res/Err (cat "render_iteration_gif: failed to decode " and-path)))
+        ((or (fx< dt-cs 1) (fx> dt-cs 65535))
+         (res/Err (cat "render_iteration_gif: combined frame delay " (str dt-cs)
+                       " cs exceeds GIF89a 16-bit max (65535 cs)")))
+        ((fx> out-n 16384)
+         (res/Err (cat "render_iteration_gif: output frame count " (str out-n) " exceeds limit 16384")))
+        (t
+         (let* ((lim (gif-read-limits))
+                (flim (dr/proc-fsize-limit))
+                (pq (cd/build-unified-palette (pass1st-hist b1)))
+                (cr-il (scale-crop-from-840x630 (pass1st-w t1) (pass1st-h t1) 100 127 230 388))
+                (cr-ir (scale-crop-from-840x630 (pass1st-w t1) (pass1st-h t1) 510 127 230 388))
+                (cr-ar (scale-crop-from-840x630 (pass1st-w b1) (pass1st-h b1) 510 127 230 388))
+                (pl-il (dr/area-plan-make (croprect-x cr-il) (croprect-y cr-il)
+                                          (croprect-w cr-il) (croprect-h cr-il) 230 388))
+                (pl-ir (dr/area-plan-make (croprect-x cr-ir) (croprect-y cr-ir)
+                                          (croprect-w cr-ir) (croprect-h cr-ir) 230 388))
+                (pl-ar (dr/area-plan-make (croprect-x cr-ar) (croprect-y cr-ar)
+                                          (croprect-w cr-ar) (croprect-h cr-ar) 230 388)))
+           (match (open-spool-fd out-path 0)
+             ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+             ((res/Ok sfd)
+              (let ((res-all
+                      (let ((top-cap (gif/gif-decode-fold top-raw lim
+                                       (make-topcapst 0 0 0 (u8-vec-make (fx* 230 776) 0) 0 nil (cd/qcache-make))
+                                       (lambda ((st TopCapSt) (fr gif/GifFrame)) -> TopCapSt
+                                         (capture-top-3pane-step st fr pl-il pl-ir pq out-n dt-cs total-cs
+                                                                 (pass1st-frames t1) (pass1st-total-cs t1) sfd flim)))))
+                        (match top-cap
+                          ((res/Err e) (res/Err (cat "render_iteration_gif: top pass2 decode failed: " e)))
+                          ((res/Ok tc-pair)
+                           (let ((tc (car tc-pair)))
+                             (if (topcapst-io-err tc)
+                               (res/Err (cat "render_iteration_gif: write failed for " out-path))
+                               (match (open-gif-temp out-path 0)
+                                 ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+                                 ((res/Ok tf)
+                                  (let* ((fd (car tf))
+                                         (tmp (cdr tf))
+                                         (tr (xa-try
+                                               (lambda () -> (res/Result str str)
+                                                 (let* ((hdr (cd/gif-header-bytes 968 620 (cd/palquant-pal pq) 255))
+                                                        (wh (write-all-str-lim fd hdr 0 flim)))
+                                                   (if (fx< wh 0)
+                                                     (abort-gif-temp fd tmp (cat "render_iteration_gif: write failed for " out-path))
+                                                     (let* ((sc0 (spool-peek sfd 0 (topcapst-spool-off tc)))
+                                                            (sp (make-pane3spec diff-tol total-cs dt-cs out-n
+                                                                                (pass1st-frames b1) (pass1st-total-cs b1)
+                                                                                pl-ar pq ct fd flim))
+                                                            (bot-enc (gif/gif-decode-fold bot-raw lim
+                                                                       (make-botencst 0 0 0 (u8-vec-make (fx* 230 776) 0)
+                                                                                      (u8-vec-make 0 0) 0 0 wh nil sc0 (topcapst-qcache tc))
+                                                                       (lambda ((st BotEncSt) (fr gif/GifFrame)) -> BotEncSt
+                                                                         (encode-bot-3pane-step st fr sp)))))
+                                                       (match bot-enc
+                                                         ((res/Err e) (abort-gif-temp fd tmp (cat "render_iteration_gif: bottom pass2 decode failed: " e)))
+                                                         ((res/Ok be-pair)
+                                                          (let ((be (car be-pair)))
+                                                            (if (botencst-io-err be)
+                                                              (abort-gif-temp fd tmp (cat "render_iteration_gif: write failed for " out-path))
+                                                              (match (finish-gif-temp fd tmp out-path comment (botencst-bytes-written be) flim)
+                                                                ((res/Err e) (res/Err (cat "render_iteration_gif: " e)))
+                                                                ((res/Ok nbytes)
+                                                                 (res/Ok (cat "[OK] combined 3-pane " out-path " (968x620, "
+                                                                              (str (botencst-out-frames be)) " frames, "
+                                                                              (dr/fmt-f2 (f64/ (f64 (botencst-out-total-cs be)) 100.0)) " s, "
+                                                                              (str (cd/palquant-ncolors pq)) " colors, " (str nbytes) " bytes)")))))))))))))))
+                                    (if (eq (at tr 0) 'ok)
+                                      (at tr 1)
+                                      (abort-gif-temp fd tmp (cat "render_iteration_gif: write failed for " out-path)))))))))))))
+                (xa-try (lambda () -> i64 (fd-close sfd)))
+                res-all)))))))))
