@@ -795,12 +795,11 @@
                  0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05 -2.7557317271175225e-07
                  2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256 6.077100506506192e-11 1.0e-7))
 
-  ;; Value at quadrant q of the reduced argument r + dr (sin, cos, -sin, -cos for q = 0..3) without a quadrant
-  ;; branch: both kernels run and the weights select one.
+  ;; Value at quadrant q of the reduced argument r + dr (sin, cos, -sin, -cos for q = 0..3), running only the active kernel.
   (def- quad-kern ((q i64) (r f64) (dr f64)) -> f64
-    (let ((tab (trig-tab))
-          (o (fxshl (fxand q 3) 4)))
-      (f64+ (f64* (sin-kern tab r dr) (tab-f64 tab o)) (f64* (cos-kern tab r dr) (tab-f64 tab (fx+ o 8))))))
+    (let* ((tab (trig-tab))
+           (v (if (fx= (fxand q 1) 0) (sin-kern tab r dr) (cos-kern tab r dr))))
+      (if (fx= (fxand q 2) 0) v (f64* -1.0 v))))
 
   ;; sin (shift 0) or cos (shift 1) for 2^-27 <= |x| < 2^20 into a double-double r: 2-part Cody-Waite pi/2
   ;; unless r is tiny enough to need the 4-part tail; quadrant comes directly from low 2 bits of ks.
@@ -906,18 +905,27 @@
 
   ;; sin (shift 0) or cos (shift 1) of x: NaN for NaN and +-inf, sin keeps the sign of zero.
   (def- trig-k ((x f64) (shift i64)) -> f64
-    (cond
-      ((and (f64< x 1048576.0) (f64> x -1048576.0))
-       (let ((z (f64* x x)))
-         (cond
-           ((f64< z 5.551115123125783e-17) (if (fx= shift 0) x 1.0))
-           ((f64< z 0.6168502750680848)
-            (let ((tab (trig-tab)))
-              (if (fx= shift 0) (sin-kern tab x 0.0) (cos-kern tab x 0.0))))
-           (t (trig-mid x shift)))))
-      ((not (f64= (f64- x x) 0.0)) (f64/ 0.0 0.0))
-      ((f64< x 0.0) (ph-scale (f64* -1.0 x) shift (fx= shift 0)))
-      (t (ph-scale x shift nil))))
+    (let ((z (f64* x x)))
+      (cond
+        ((f64< z 0.6168502750680848)
+         (if (f64< z 5.551115123125783e-17) (if (fx= shift 0) x 1.0)
+           (let ((tab (trig-tab)) (z2 (f64* z z)))
+             (if (fx= shift 0)
+               (let* ((v (f64* z x))
+                      (p (f64+ (f64+ (trig-c tab 0) (f64* z (trig-c tab 1)))
+                               (f64* z2 (f64+ (f64+ (trig-c tab 2) (f64* z (trig-c tab 3)))
+                                              (f64* z2 (f64+ (trig-c tab 4) (f64* z (trig-c tab 5)))))))))
+                 (f64+ x (f64+ (f64* v (trig-c tab 6)) (f64* (f64* v z) p))))
+               (let* ((q (f64+ (f64+ (trig-c tab 9) (f64* (trig-c tab 10) z))
+                               (f64* (f64+ (f64+ (trig-c tab 11) (f64* (trig-c tab 12) z))
+                                           (f64* (f64+ (trig-c tab 13) (f64* (trig-c tab 14) z)) z2))
+                                     z2)))
+                      (hz (f64* (trig-c tab 8) z)) (w (f64- (trig-c tab 7) hz)))
+                 (f64+ w (f64+ (f64- (f64- (trig-c tab 7) w) hz) (f64* q z2))))))))
+        ((f64< z 1099511627776.0) (trig-mid x shift))
+        ((not (f64= (f64- x x) 0.0)) (f64/ 0.0 0.0))
+        ((f64< x 0.0) (ph-scale (f64* -1.0 x) shift (fx= shift 0)))
+        (t (ph-scale x shift nil)))))
 
   ;; Computes sine of x to <= 0.78 ULP in f64 for every finite x (Payne-Hanek from 2^20), preserving signed zero.
   (def sin ((x f64)) -> f64
