@@ -93,13 +93,13 @@
                (yl (f64* (f64-vec-ref diag (fx- n 1)) (f64-vec-ref y (fx- n 1)))))
           (sgs-bwd p ind dat diag y (fx- n 1) (fx- (i32-vec-ref p n) 1) (i32-vec-ref p (fx- n 1)) yl)))))
 
-  ;; Copies borrowed src[i..n) into reusable unique dst in place (single-store AVX2 loop).
-  (def- vec-copy-into! ((src &f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (vec-copy-into! src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+  ;; Copies borrowed src[i..n) into reusable unique dst in place (dst FIRST -> __pwf single-store AVX-512/AVX2 loop).
+  (def- vec-copy-into! ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (vec-copy-into! (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Computes dst[i] = a[i] * b[i] into reusable unique dst in place (single-store AVX2 loop).
-  (def- vec-mul-into! ((a &f64-vec) (b &f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (vec-mul-into! a b (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
+  ;; Computes dst[i] = a[i] * b[i] into reusable unique dst in place (dst FIRST -> __pwf single-store AVX-512/AVX2 loop).
+  (def- vec-mul-into! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (vec-mul-into! (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))
 
   ;; Scales unique dst[i..n) *= s in place (single-store AVX2 loop).
   (def- vec-scale-into! ((dst !f64-vec) (s f64) (i i64) (n i64)) -> !f64-vec
@@ -108,9 +108,9 @@
   ;; Applies preconditioner M^-1 r into reusable unique buffer z without allocating (kind 0 none, 1 Jacobi, 2 SGS).
   (def- precond-into! ((kind i64) (a sc/CsrMatrix) (diag f64-vec) (dinv f64-vec) (r &f64-vec) (z !f64-vec) (n i64)) -> !f64-vec
     (cond
-      ((fx= kind 1) (vec-mul-into! dinv r z 0 n))
-      ((fx= kind 2) (sgs-inplace a diag (vec-copy-into! r z 0 n)))
-      (t (vec-copy-into! r z 0 n))))
+      ((fx= kind 1) (vec-mul-into! z dinv r 0 n))
+      ((fx= kind 2) (sgs-inplace a diag (vec-copy-into! z r 0 n)))
+      (t (vec-copy-into! z r 0 n))))
 
   ;; Applies the preconditioner z = M^-1 r into a fresh vector (kind 0 identity, 1 Jacobi, 2 symmetric Gauss-Seidel);
   ;; it only reads r through builtins, so a unique r stays live in the caller.
@@ -506,7 +506,7 @@
              (let* ((beta (if (fx= it 0) 0.0 (f64* (f64/ rho rho0) (f64/ alpha omega))))
                     ((p1 !f64-vec)
                      (if (fx= it 0)
-                       (vec-copy-into! r p 0 n)
+                       (vec-copy-into! p r 0 n)
                        (f64-vec-axpy 1.0 r (vec-scale-into! (f64-vec-axpy (f64- 0.0 omega) v p) beta 0 n))))
                     ((ph1 !f64-vec) (precond-into! (bicgctx-kind cx) (sc/spop-a op) (bicgctx-diag cx) (bicgctx-dinv cx) p1 ph n))
                     ((v1 !f64-vec) (sc/spop-apply-into op ph1 v))

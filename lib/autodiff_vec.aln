@@ -77,10 +77,11 @@
                              8 4052191608598386.0)))
        (f64-vec-set (f64-vec-set v0# 9 1784742648641110.0) 10 127978824694132.0)))
 
-  ;; True when f64 x is an exact non-negative integer in [0 .. lim] (used for 52-bit / 48-bit digest slots).
+  ;; True when f64 x is an exact non-negative integer in [0 .. lim] with lim < 2^52 (zero-call IEEE-754 2^52 rounding check).
   (defmacro vt-sig-word-ok? (x lim)
     `(let ((x# ,x))
-       (and (vt-fin? x#) (not (f64< x# 0.0)) (not (f64> x# ,lim)) (f64= (f64 (f64->int x#)) x#))))
+       (and (not (f64< x# 0.0)) (not (f64> x# ,lim))
+            (f64= (f64- (f64+ x# 4503599627370496.0) 4503599627370496.0) x#))))
 
   ;; One full 4-word SipHash ARX round on u64 state (v0..v3) binding outputs into body.
   (defmacro vt-sipround (v0 v1 v2 v3 o0 o1 o2 o3 body)
@@ -156,13 +157,13 @@
          (f64= (f64-vec-ref a (fx+ ao 3)) (f64-vec-ref b (fx+ bo 3)))
          (f64= (f64-vec-ref a (fx+ ao 4)) (f64-vec-ref b (fx+ bo 4)))))
 
-  ;; True when 5 consecutive f64 digest slots a[ao..ao+4] equal i64 slots m[mo..mo+4].
+  ;; True when 5 consecutive f64 digest slots a[ao..ao+4] equal validated 52-bit i64 slots m[mo..mo+4] (inline cvtsi2sd).
   (def- vt-sig5-eq-i64? ((a &f64-vec) (ao i64) (m &i64-vec) (mo i64)) -> bool
-    (and (f64= (f64-vec-ref a ao) (f64 (i64-vec-ref m mo)))
-         (f64= (f64-vec-ref a (fx+ ao 1)) (f64 (i64-vec-ref m (fx+ mo 1))))
-         (f64= (f64-vec-ref a (fx+ ao 2)) (f64 (i64-vec-ref m (fx+ mo 2))))
-         (f64= (f64-vec-ref a (fx+ ao 3)) (f64 (i64-vec-ref m (fx+ mo 3))))
-         (f64= (f64-vec-ref a (fx+ ao 4)) (f64 (i64-vec-ref m (fx+ mo 4))))))
+    (and (f64= (f64-vec-ref a ao) (f64 (fxand (i64-vec-ref m mo) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 1)) (f64 (fxand (i64-vec-ref m (fx+ mo 1)) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 2)) (f64 (fxand (i64-vec-ref m (fx+ mo 2)) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 3)) (f64 (fxand (i64-vec-ref m (fx+ mo 3)) 4503599627370495)))
+         (f64= (f64-vec-ref a (fx+ ao 4)) (f64 (fxand (i64-vec-ref m (fx+ mo 4)) 281474976710655)))))
 
   ;; Zeroes 5 consecutive f64 digest slots dst[off..off+4].
   (def- vt-zero-sig5! ((dst !f64-vec) (off i64)) -> !f64-vec
@@ -300,8 +301,10 @@
       (if (or (fx< vl 17) (not (f64= (f64-vec-ref val 0) 3377699720527873.0))) nil
         (let ((vc (fx- vl 16)) (vcf (f64-vec-ref val 1)) (g (f64-vec-ref val 3)))
           (and (fx> vc 0) (fx<= vc 8388607) (f64= vcf (f64 vc))
-               (vt-fin? g) (not (f64< g 1.0)) (f64< g 9007199254740992.0)
-               (f64= (f64 (f64->int g)) g)
+               (not (f64< g 1.0)) (f64< g 9007199254740992.0)
+               (if (f64< g 4503599627370496.0)
+                 (f64= (f64- (f64+ g 4503599627370496.0) 4503599627370496.0) g)
+                 (f64= (f64 (f64->int g)) g))
                (vt-sig5-f64-ok? val 6))))))
 
   ;; True in O(1) when adj magic, adj_cap, max_nodes, page-table geometry, epoch, and total length are consistent.
@@ -562,7 +565,7 @@
     (let ((hi (fx+ lo n)))
       (f64= (vt-fin-8 v lo (fx+ lo (fxand n -8)) hi 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 0.0)))
 
-  ;; Single self-tail-recursive 256-bit SipHash/ARX+Mul leaf hasher (8 params, 0 call crossings, 0 B/pass, writes val[6..10]).
+  ;; Single self-tail-recursive 256-bit SipHash-1-4/ARX+Mul leaf hasher (1 SipRound per 4 words + 4 SipRounds/Mul finalizer).
   (def- vt-arx-hash! ((val !f64-vec) (i i64) (end i64) (idn i64)
                       (h0 int) (h1 int) (h2 int) (h3 int)) -> !f64-vec
     (cond
@@ -571,14 +574,14 @@
              (w1 (f64->bits (f64-vec-ref val (fx+ i 1))))
              (w2 (f64->bits (f64-vec-ref val (fx+ i 2))))
              (w3 (f64->bits (f64-vec-ref val (fx+ i 3)))))
-         (vt-sip2mul (u64-xor h0 w0) (u64+ h1 w1) (u64-xor h2 w2) (u64+ h3 w3) d0 d1 d2 d3
+         (vt-sipround (u64-xor h0 w0) (u64+ h1 w1) (u64-xor h2 w2) (u64+ h3 w3) d0 d1 d2 d3
            (vt-arx-hash! val (fx+ i 4) end idn
              (u64-xor (u64+ d0 h0) w2) (u64+ (u64-xor d1 h1) w3)
              (u64-xor (u64+ d2 h2) w0) (u64+ (u64-xor d3 h3) w1)))))
       ((fx< i end)
        (let* ((w (f64->bits (f64-vec-ref val i)))
               (a3 (u64* (u64-xor h3 w) 11400714819323198485)))
-         (vt-sip2mul h0 h1 h2 a3 b0 b1 b2 b3
+         (vt-sipround h0 h1 h2 a3 b0 b1 b2 b3
            (vt-arx-hash! val (fx+ i 1) end idn
              (u64+ (u64-xor b0 w) h0) (u64+ b1 h1) (u64+ b2 h2) (u64+ b3 h3)))))
       ((fx> i end)
@@ -749,50 +752,37 @@
 
   ;; True when all 8 lanes v[off..off+8) are finite and strictly inside (-pi/4, +pi/4).
   (def- vt-blk8-trig-ok? ((v &f64-vec) (off i64)) -> bool
-    (let ((x0 (f64-vec-ref v off)) (x1 (f64-vec-ref v (fx+ off 1)))
-          (x2 (f64-vec-ref v (fx+ off 2))) (x3 (f64-vec-ref v (fx+ off 3)))
-          (x4 (f64-vec-ref v (fx+ off 4))) (x5 (f64-vec-ref v (fx+ off 5)))
-          (x6 (f64-vec-ref v (fx+ off 6))) (x7 (f64-vec-ref v (fx+ off 7))))
-      (and (vt-trig-lane-ok? x0) (vt-trig-lane-ok? x1) (vt-trig-lane-ok? x2) (vt-trig-lane-ok? x3)
-           (vt-trig-lane-ok? x4) (vt-trig-lane-ok? x5) (vt-trig-lane-ok? x6) (vt-trig-lane-ok? x7))))
+    (and (vt-trig-lane-ok? (f64-vec-ref v off)) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 1)))
+         (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 2))) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 3)))
+         (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 4))) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 5)))
+         (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 6))) (vt-trig-lane-ok? (f64-vec-ref v (fx+ off 7)))))
 
   ;; True when all lanes v[i..end) are finite and strictly inside (-pi/4, +pi/4).
   (def- vt-tail-trig-ok? ((v &f64-vec) (i i64) (end i64)) -> bool
-    (if (fx>= i end) t
-      (let ((x (f64-vec-ref v i)))
-        (and (vt-trig-lane-ok? x) (vt-tail-trig-ok? v (fx+ i 1) end)))))
+    (if (fx>= i end) t (and (vt-trig-lane-ok? (f64-vec-ref v i)) (vt-tail-trig-ok? v (fx+ i 1) end))))
 
   ;; Advances i by 8 while every lane in each 8-lane block satisfies |x| < pi/4.
   (def- vt-scan-trig-run ((v &f64-vec) (aoff i64) (i i64) (end8 i64)) -> i64
-    (if (and (fx< i end8) (vt-blk8-trig-ok? v (fx+ aoff i)))
-      (vt-scan-trig-run v aoff (fx+ i 8) end8)
-      i))
+    (if (and (fx< i end8) (vt-blk8-trig-ok? v (fx+ aoff i))) (vt-scan-trig-run v aoff (fx+ i 8) end8) i))
 
   ;; Dispatches sin/cos per 8-lane block: maximal contiguous |x| < pi/4 runs use Estrin minimax, others ml.math_pure.
-  (def- vt-sincos-runs! ((v !f64-vec) (soff i64) (coff i64) (aoff i64)
-                         (i i64) (end8 i64) (n i64)) -> !f64-vec
+  (def- vt-sincos-runs! ((v !f64-vec) (soff i64) (coff i64) (aoff i64) (i i64) (end8 i64) (n i64)) -> !f64-vec
     (cond
       ((not (f64= (f64-vec-ref v 4) 0.0)) v)
       ((fx>= i end8)
-       (cond
-         ((fx>= i n) v)
-         ((vt-tail-trig-ok? v (fx+ aoff i) (fx+ aoff n))
-          (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- n i))
-            (fx+ coff i) (fx+ aoff i) 0 (fx- n i)))
-         (t (vt-sincos-slow! v soff coff aoff i n))))
+       (cond ((fx>= i n) v)
+             ((vt-tail-trig-ok? v (fx+ aoff i) (fx+ aoff n))
+              (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- n i)) (fx+ coff i) (fx+ aoff i) 0 (fx- n i)))
+             (t (vt-sincos-slow! v soff coff aoff i n))))
       (t
        (let ((r (vt-scan-trig-run v aoff i end8)))
          (cond
            ((and (fx= r end8) (vt-tail-trig-ok? v (fx+ aoff end8) (fx+ aoff n)))
-            (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- n i))
-              (fx+ coff i) (fx+ aoff i) 0 (fx- n i)))
+            (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- n i)) (fx+ coff i) (fx+ aoff i) 0 (fx- n i)))
            ((fx> r i)
-            (let (((v1 !f64-vec) (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- r i))
-                                   (fx+ coff i) (fx+ aoff i) 0 (fx- r i))))
-              (vt-sincos-runs! v1 soff coff aoff r end8 n)))
-           (t
-            (let (((v1 !f64-vec) (vt-sincos-slow! v soff coff aoff i (fx+ i 8))))
-              (vt-sincos-runs! v1 soff coff aoff (fx+ i 8) end8 n))))))))
+            (vt-sincos-runs! (vt-cos-small! (vt-sin-small! v (fx+ soff i) (fx+ aoff i) 0 (fx- r i)) (fx+ coff i) (fx+ aoff i) 0 (fx- r i))
+                             soff coff aoff r end8 n))
+           (t (vt-sincos-runs! (vt-sincos-slow! v soff coff aoff i (fx+ i 8)) soff coff aoff (fx+ i 8) end8 n)))))))
 
   ;; Elementwise exp(x) failing closed on overflow or nonfinite input.
   (def- vt-exp! ((v !f64-vec) (doff i64) (aoff i64) (i i64) (n i64)) -> !f64-vec
@@ -985,13 +975,13 @@
            (and (fx>= (fx- (f64-vec-len val) 16) vu)
                 (fx>= id 0) (fx< id nn)
                 (fx= (i64-vec-ref meta (vt-nb id)) want-op)
-                (let ((eh (vt-val-exec-hi val meta nn)))
-                  (and (fx>= eh -1) (fx< eh id)
-                       (if (fx= id 0)
-                         (and (fx= eh -1) (vt-sig5-zero? val 11))
-                         (and (fx>= eh 0)
-                              (fx= (i64-vec-ref meta (fx+ (vt-nb (fx- id 1)) 6)) eh)
-                              (vt-sig5-eq-i64? val 11 meta 7)))))))))
+                (if (fx= id 0)
+                  (and (f64= (f64-vec-ref val 2) -1.0) (vt-sig5-zero? val 11))
+                  (let ((eh (i64-vec-ref meta (fx+ (vt-nb (fx- id 1)) 6))))
+                    (and (fx>= eh 0) (fx< eh id)
+                         (not (fx= (i64-vec-ref meta (vt-nb eh)) 2))
+                         (f64= (f64-vec-ref val 2) (f64 (fxand eh 131071)))
+                         (vt-sig5-eq-i64? val 11 meta 7))))))))
 
   ;; Shared forward primal helper for leaf vector inputs and constant vectors (op 0 or 1).
   (def- vt-val-leaf ((v !f64-vec) (m &i64-vec) (id i64) (op i64) (x &f64-vec)) -> !f64-vec
