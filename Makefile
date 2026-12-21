@@ -2162,8 +2162,8 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
 verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	LEAN_BIN="$${LEAN_BIN:-}"; \
-	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
+	LEAN_BIN=""; \
+	if [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
 		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
 	fi; \
 	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
@@ -2174,9 +2174,9 @@ verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	$(CONTRACTS_FRESH_SH); \
-	./bench/verify/db_mobile/check-db-mobile-extraction.aln --self-test; \
-	./bench/verify/db_mobile/check-db-mobile-vectors.aln --check --lean "$$LEAN_BIN"; \
-	./bench/verify/db_mobile/check-db-mobile-vectors.aln --self-test --lean "$$LEAN_BIN"; \
+	./build/alien-run --lib-dir lib bench/verify/db_mobile/check-db-mobile-extraction.aln --self-test; \
+	./build/alien-run --lib-dir lib bench/verify/db_mobile/check-db-mobile-vectors.aln --check --lean "$$LEAN_BIN"; \
+	./build/alien-run --lib-dir lib bench/verify/db_mobile/check-db-mobile-vectors.aln --self-test --lean "$$LEAN_BIN"; \
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only --lean "$$LEAN_BIN"; \
 	printf '%s\n' $(VERIFY_DOMAIN_FILES) | LEAN_BIN="$$LEAN_BIN" xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 

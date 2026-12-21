@@ -305,9 +305,10 @@
          (_rs3 (sh/exec-in-dir tmp nil (list "git" "reset" "--hard" "-q" "HEAD~1") ""))
          ;; 4. Global wiring invalidation: removing diff-harness from Makefile (WITHOUT touching DiffProof.lean) caught!
          (_mk2 (write-file (sh/path-join tmp "Makefile")
-                 (cat "UNUSED = tests/demo_diff_harness.aln \\\n"
+                 (cat ".PHONY: verify verify-r12\n"
+                      "UNUSED = tests/demo_diff_harness.aln \\\n"
                       "\ttests/demo_diff_harness.aln\n"
-                      "verify:\n"
+                      "verify: verify-r12\n"
                       "\t@echo \\\n\ttests/demo_diff_harness.aln\n"
                       "\t@: \\\n\ttests/demo_diff_harness.aln\n"
                       "\t@false && build/alien-run tests/demo_diff_harness.aln\n"
@@ -423,8 +424,8 @@
 
 ;; Run provenance CLI tests: .lean diff-harness, header-only commit, .gitattributes export-ignore, & --head snapshot.
 (def- test-provenance-cli ((root str)) -> i64 (!io !fs !exec)
-  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (129/129)"
-               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "129/129"))
+  (let* ((f0 (check-cmd "run_verify --provenance-selftest passes (176/176)"
+               (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-selftest")) 0 "176/176"))
          (r-au (run-aln root root "bench/verify/run_verify.aln" (list "--provenance-audit")))
          (f1 (fx+ f0 (check-cmd "run_verify --provenance-audit exits 0 on live repo" r-au 0 "PROVENANCE_AUDIT_JSON=")))
          (f2 (fx+ f1 (verify-live-audit-invariants (at r-au 1))))
@@ -446,7 +447,8 @@
                     "(def rv-crypto-modules () (rv-crypto-modules-core))\n(def rv-crypto-modules-core () (list (vec \"DemoExt\" 'extracted \"bench/verify/demo/DemoExtracted.lean\" nil nil)))\n"))
              (_vt (write-file (sh/path-join tmp "bench/verify/verif_targets.aln") "; marker\n"))
              (_mk (write-file (sh/path-join tmp "Makefile")
-                    (cat "verify:\n"
+                    (cat ".PHONY: verify\n"
+                         "verify:\n"
                          "\tbuild/alien-run --lib-dir lib tests/demo_diff_harness.aln\n"
                          "\tlean bench/verify/demo/diff_arena_check.lean\n"
                          "\t./bench/verify/demo/check-demo-extraction.aln\n")))
