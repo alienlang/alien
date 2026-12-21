@@ -1,6 +1,7 @@
 /*
  * Private internal prototypes for Typed Alien-S zero-GC native leaves
- * (`lib/db_mobile/adm_core_leaf_s.aln`, compiled via `--alien-s --out-obj`).
+ * (`lib/db_mobile/adm_core_leaf_s.aln` and `lib/db_mobile/adm_store_leaf_s.aln`,
+ * compiled via `--alien-s --out-obj`).
  * NOT exposed in public iOS/SwiftPM module headers (`adm_types.h`/`adm_store.h`/`adm_core.h`).
  * Verified 1:1 against `--emit-header` under strict C11 in `tests/db_mobile/c_core_test.aln`.
  */
@@ -15,7 +16,6 @@ extern "C" {
 
 int64_t adm_s_cstr_eq(const uint8_t *buf_base, int64_t buf_len, int64_t off, int64_t cap, const uint8_t *s_base, int64_t s_len);
 int64_t adm_s_copy_cstr(uint8_t *dst_base, int64_t dst_len, int64_t off, int64_t max_ch, const uint8_t *src_base, int64_t src_len);
-int64_t adm_s_vec_names_eq_ci(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len);
 int64_t adm_s_check_io_span(int64_t off, int64_t n);
 int64_t adm_s_rotate_err_is_fatal(int64_t st);
 int64_t adm_s_mmap_seg_max_bytes(int64_t seg_kind);
@@ -50,7 +50,6 @@ int64_t adm_s_quar_has(const uint8_t *tab_base, int64_t tab_len, const uint8_t *
 int64_t adm_s_inproc_lock_op(uint8_t *locks_base, int64_t locks_len, const uint8_t *enc_name_base, int64_t enc_name_len, int64_t mode);
 int64_t adm_s_early_flush_op(uint8_t *tab_base, int64_t tab_len, const uint8_t *fname_base, int64_t fname_len, int64_t new_seq, int64_t mode);
 int64_t adm_s_log_ledger_op(uint8_t *logs_base, int64_t logs_len, int64_t log_seq, int64_t active_seq, int64_t init_off, int64_t mode);
-int64_t adm_s_destroy_compute_ed_req(int64_t flags, int64_t mc, int64_t s0_gen, int64_t s1_gen, int64_t strongest_cls);
 int64_t adm_s_vec_heap_op(uint8_t *entries_base, int64_t entries_len, int64_t cnt, int64_t sid, int64_t mode, uint64_t *out_old);
 int64_t adm_s_mapped_find_name(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, const uint8_t *name_base, int64_t name_len);
 int64_t adm_s_mapped_find_sid(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, int64_t sid, int64_t any_vec);
@@ -87,8 +86,6 @@ int64_t adm_s_path_next_comp(const uint8_t *rel_base, int64_t rel_len, int64_t p
 int64_t adm_s_path_split_parent(const uint8_t *path_base, int64_t path_len, int64_t leaf_cap, int64_t *out);
 int64_t adm_s_getdents64_next(const uint8_t *dbuf_base, int64_t dbuf_len, int64_t pos, int64_t *out);
 int64_t adm_s_ed_scan_classify_name(const uint8_t *dn_base, int64_t dn_len);
-int64_t adm_s_open_validate_edition(int64_t flags, const int64_t *vals, int64_t *out);
-int64_t adm_s_destroy_check_adp_cls(int64_t adp_cls, int64_t ed_cnt, const uint8_t *flags_arr, uint8_t *req_cls_arr);
 int64_t adm_s_seg_prefetch_spans(int64_t ssz, int64_t *out);
 int64_t adm_s_statvfs_avail_bytes(int64_t bavail, int64_t frsize);
 int64_t adm_s_admq_blob_frame(uint8_t *dst_base, int64_t dst_len, int64_t mode, int64_t *vals, const uint8_t *s_base, int64_t s_len);
@@ -100,6 +97,20 @@ int64_t adm_s_seal_pack_req(uint8_t *dst_base, int64_t dst_len, int64_t mode, co
 int64_t adm_s_admq_check_op(const uint8_t *buf_base, int64_t buf_len, int64_t mode, int64_t sealed, int64_t allow_sealed);
 int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
 int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);
+int64_t adm_s_store_fmt_name(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *avoid_base, int64_t avoid_len);
+int64_t adm_s_ed_scan_step(const uint8_t *dn_base, int64_t dn_len, uint8_t *eng_base, int64_t eng_len, int64_t *state);
+int64_t adm_s_ed_fast_slot_plan(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_open_ed_eval(const uint8_t *ed_base, int64_t ed_len, int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_destroy_plan_editions(const uint8_t *classes_base, int64_t classes_len, int64_t ed_cnt, int64_t adp_cls, int64_t strong_cls, uint8_t *out_mc);
+int64_t adm_s_store_handle_guard(int64_t mode, const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, const int64_t *vals);
+int64_t adm_s_map_status(int64_t kind, int64_t c);
+int64_t adm_s_admr_verify_hdr(const uint8_t *resp_base, int64_t resp_len, int64_t calc_crc, int64_t *out_st);
+int64_t adm_s_classify_abi_reply(int64_t mode, const int64_t *vals, int64_t *out);
+int64_t adm_s_serve_pack_cmd(uint8_t *cmd24_base, int64_t cmd24_len, uint8_t *scratch_base, int64_t scratch_len, const int64_t *vals, const uint8_t *meta);
+int64_t adm_s_ptr_table_op(uint8_t *tab_base, int64_t tab_len, int64_t val, int64_t mode);
+int64_t adm_s_open_flow_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
+int64_t adm_s_core_op_plan(int64_t mode, const uint8_t *buf_base, int64_t buf_len, const int64_t *vals, int64_t *out);
 
 #ifdef __cplusplus
 }
