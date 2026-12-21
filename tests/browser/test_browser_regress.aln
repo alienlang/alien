@@ -1240,7 +1240,13 @@
          (z-emp-rej (match (dec/decode-zstd-body z-emp-frame 65536)
                       ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
                       ((res/Ok _) nil)))
-         (p (check (and z-ok2 z-flush-ok z-many-frames z-emp-rej) "v10-zstd-multiframe-and-empty-block-budget" p0))
+         (z-small-rle (match (dec/decode-zstd-body (reg-unhex "28b52ffd6060e903530741" 0 22 (strbuf-new 11)) 1048576)
+                        ((res/Ok s) (and (fx= (len s) 60000) (fx= (byte s 0) 65) (fx= (byte s 59999) 65)))
+                        ((res/Err _) nil)))
+         (z-bomb-300k (match (dec/decode-zstd-body (reg-unhex "28b52ffda0e093040000350c4200350c4201350c42" 0 42 (strbuf-new 21)) 1048576)
+                        ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                        ((res/Ok _) nil)))
+         (p (check (and z-ok2 z-flush-ok z-many-frames z-emp-rej z-small-rle z-bomb-300k) "v10-zstd-multiframe-and-empty-block-budget" p0))
          ;; 2. PDF shared /Annots link-amplification (64,000 raw links across 32 pages) strictly capped & deduplicated,
          ;;    overlong >8 KiB URI rejected & clipped, and direct >32,768-element /Annots array rejected cleanly.
          (pdf-amp (make-annot-amp-pdf))
