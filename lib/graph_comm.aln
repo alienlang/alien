@@ -316,32 +316,46 @@
                (orient-simple-loop off adj n u1 (fx- hi end) end hi q (i32-vec-set d u1 q) a seen)))))))
 
   ;; BCE inner row loop fusing undirected unweighted bijection check, simplicity check, and degree-oriented DAG build.
-  ;; Forward arcs (q > p) verify a[q] == u & mates[q] == p; backward arcs (q < p) skip q-in-row check via bijection.
+  ;; Forward arcs (q > p) verify a[q]==u, mates[q]==p, and stamp sda[v]=u+1 (catches all loops/multi-edges by monotonicity of off!).
+  ;; Backward arcs (q < p) skip sda[v] seen-stamp reads/writes (halves random sda traffic; bit 0 is sticky across rows).
   (def- vo-row ((sda !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (udu i64) (qb i64)) -> !i32-vec
     (if (fx>= p end)
       (let ((m0 (fx- (len sda) 2)))
         (i32-vec-set (i32-vec-set sda m0 (fxshr qb 27)) (fx+ m0 1) (fxand qb 134217727)))
-      (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)) (n (fx- (len off) 1)))
-        (if (or (fx= q p) (fx< v 0) (fx>= v n))
-          (i32-vec-set sda (fx- (len sda) 2) -1)
-          (let* ((ov (i32-vec-ref off v)) (ov1 (i32-vec-ref off (fx+ v 1))) (u (fxshr udu 26))
-                 (qb1 (cond
-                        ((fx< q p) (if (and (fx>= q 0) (fx> (fxand qb 134217726) 0)) (fx- qb 2) -1))
-                        ((and (fx>= q ov) (fx< q ov1) (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p)) (fx+ qb 2))
-                        (t -1))))
-            (if (fx< qb1 0)
-              (i32-vec-set sda (fx- (len sda) 2) -1)
-              (let ((st (fx+ u 1)))
-                (if (or (fx= v u) (fx= (i32-vec-ref sda v) st))
-                  (vo-row sda off a mates (fx+ p 1) end udu (fxor qb1 1))
-                  (let* (((s1 !i32-vec) (i32-vec-set sda v st))
-                         (du (fxand udu 67108863)) (dv (fx- ov1 ov)))
-                    (if (and (fx= (fxand qb1 1) 0) (or (fx< du dv) (and (fx= du dv) (fx< u v))))
-                      (let ((qo (fxshr qb1 27)))
-                        (if (fx>= qo (fx- (len s1) 2))
-                          (i32-vec-set s1 (fx- (len s1) 2) -1)
-                          (vo-row (i32-vec-set s1 qo v) off a mates (fx+ p 1) end udu (fx+ qb1 134217728))))
-                      (vo-row s1 off a mates (fx+ p 1) end udu qb1)))))))))))
+      (let ((q (i32-vec-ref mates p))
+            (v (i32-vec-ref a p))
+            (n (fx- (len off) 1)))
+        (cond
+          ((or (fx= q p) (fx< v 0) (fx>= v n))
+           (i32-vec-set sda (fx- (len sda) 2) -1))
+          ((fx< q p)
+           (if (or (fx< q 0) (fx= (fxand qb 134217726) 0))
+             (i32-vec-set sda (fx- (len sda) 2) -1)
+             (let ((qb1 (fx- qb 2)))
+               (if (not (fx= (fxand qb1 1) 0))
+                 (vo-row sda off a mates (fx+ p 1) end udu qb1)
+                 (let ((du (fxand udu 67108863)) (dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v))))
+                   (if (fx< du dv)
+                     (let ((qo (fxshr qb1 27)))
+                       (if (fx>= qo (fx- (len sda) 2))
+                         (i32-vec-set sda (fx- (len sda) 2) -1)
+                         (vo-row (i32-vec-set sda qo v) off a mates (fx+ p 1) end udu (fx+ qb1 134217728))))
+                     (vo-row sda off a mates (fx+ p 1) end udu qb1)))))))
+          (t
+           (let* ((ov (i32-vec-ref off v)) (ov1 (i32-vec-ref off (fx+ v 1))) (u (fxshr udu 26)))
+             (if (not (and (fx>= q ov) (fx< q ov1) (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p)))
+               (i32-vec-set sda (fx- (len sda) 2) -1)
+               (let ((qb1 (fx+ qb 2)) (st (fx+ u 1)))
+                 (if (or (fx= v u) (fx= (i32-vec-ref sda v) st))
+                   (vo-row sda off a mates (fx+ p 1) end udu (fxor qb1 1))
+                   (let* (((s1 !i32-vec) (i32-vec-set sda v st))
+                          (du (fxand udu 67108863)) (dv (fx- ov1 ov)))
+                     (if (and (fx= (fxand qb1 1) 0) (or (fx< du dv) (and (fx= du dv) (fx< u v))))
+                       (let ((qo (fxshr qb1 27)))
+                         (if (fx>= qo (fx- (len s1) 2))
+                           (i32-vec-set s1 (fx- (len s1) 2) -1)
+                           (vo-row (i32-vec-set s1 qo v) off a mates (fx+ p 1) end udu (fx+ qb1 134217728))))
+                       (vo-row s1 off a mates (fx+ p 1) end udu qb1))))))))))))
 
   ;; Outer row loop for single-pass fused validation + simplicity check + degree-oriented DAG build into sda.
   (def- vo-rows ((sda !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (n i64) (lo i64) (qo i64) (bl i64)) -> !i32-vec
@@ -531,26 +545,28 @@
            (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))))
 
   ;; BCE inner row loop fusing undirected unweighted bijection check and simplicity check into ws[0..n] (zero extra seen!).
-  ;; Forward arcs (q > p) verify a[q] == u & mates[q] == p; backward arcs (q < p) skip off[v]/off[v+1] via bijection (bal == 0).
+  ;; Forward arcs (q > p) verify a[q]==u, mates[q]==p, and stamp ws[v]=u+1 (catches all loops/multi-edges by off monotonicity!).
+  ;; Backward arcs (q < p) skip a[p], off[v], and ws[v] completely (only decrement bal -> ~2x faster vs-row!).
   (def- vs-row ((ws !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (ubl i64)) -> !i32-vec
     (if (fx>= p end)
       (i32-vec-set ws (fx- (len ws) 1) (fxand ubl 134217727))
-      (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)) (n (fx- (len off) 1)))
-        (if (or (fx= q p) (fx< v 0) (fx>= v n))
-          (i32-vec-set ws (fx- (len ws) 1) -1)
-          (let* ((u (fxshr ubl 27))
-                 (ubl1 (cond
-                         ((fx< q p) (if (and (fx>= q 0) (fx> (fxand ubl 134217726) 0)) (fx- ubl 2) -1))
-                         ((and (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
-                               (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p))
-                          (fx+ ubl 2))
-                         (t -1))))
-            (if (fx< ubl1 0)
-              (i32-vec-set ws (fx- (len ws) 1) -1)
-              (let ((st (fx+ u 1)))
-                (if (or (fx= v u) (fx= (i32-vec-ref ws v) st))
-                  (vs-row ws off a mates (fx+ p 1) end (fxor ubl1 1))
-                  (vs-row (i32-vec-set ws v st) off a mates (fx+ p 1) end ubl1)))))))))
+      (let ((q (i32-vec-ref mates p)))
+        (cond
+          ((fx< q p)
+           (if (and (fx>= q 0) (fx> (fxand ubl 134217726) 0))
+             (vs-row ws off a mates (fx+ p 1) end (fx- ubl 2))
+             (i32-vec-set ws (fx- (len ws) 1) -1)))
+          ((fx> q p)
+           (let ((v (i32-vec-ref a p)) (u (fxshr ubl 27)))
+             (if (and (fx>= v 0) (fx< v (fx- (len off) 1))
+                      (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
+                      (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p))
+               (let ((ubl1 (fx+ ubl 2)) (st (fx+ u 1)))
+                 (if (or (fx= v u) (fx= (i32-vec-ref ws v) st))
+                   (vs-row ws off a mates (fx+ p 1) end (fxor ubl1 1))
+                   (vs-row (i32-vec-set ws v st) off a mates (fx+ p 1) end ubl1)))
+               (i32-vec-set ws (fx- (len ws) 1) -1))))
+          (t (i32-vec-set ws (fx- (len ws) 1) -1))))))
 
   ;; Outer row loop for fused bijection + simplicity validation over ws[0..n].
   (def- vs-rows ((ws !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (n i64) (lo i64) (bl i64)) -> !i32-vec
