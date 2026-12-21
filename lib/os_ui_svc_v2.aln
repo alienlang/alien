@@ -13,26 +13,27 @@
   (import os_ui_svc_state :as s)
   (import os_ui_v2_sm :as v2sm)
   (import os_wm :as wm)
-  (import os_consent :as con)
+  (import os_consent_state :as con)
+  (import os_consent_admit :as cad)
+  (import os_consent_ops :as cop)
   (import os_access :as acc)
+  (import os_access_profiles :as aprof)
   (import os_boot_access :as ba)
   (import os_ui_profiles :as prof)
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
-  (import os_display :as disp)
+  (import os_display_commit :as dcm)
   (import os_display_scene :as ds)
   (import os_input :as inp)
-  (import os_media :as med)
+  (import os_media_state :as med)
+  (import os_media_session :as mses)
 
   ;; Pinned deterministic demo Store hybrid anchor key ID (matches build_store_pkg.aln).
   (def- PINNED-STORE-ANCHOR-ID () -> str
     "4493b04500215161ec96b3cc0fc3a1e942dcb27431ab0cafa1c43dab88c0d605")
   ;; True iff op is a V2 WM 2.0, Capability Clipboard, Self-Info, or AlienStore kernel operation.
   (def os-ui-v2-op-p ((op str)) -> bool
-    (not (null (member op '("ui_wm_snap" "ui_wm_work_area" "ui_ptr_ingress" "ui_ptr_dispatch" "ui_ptr_drain"
-                            "ui_self_info" "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_paste_present" "ui_clip_grant_mint"
-                            "ui_store_chunk" "ui_store_stage" "ui_store_present" "ui_store_consent_decide" "ui_store_commit"
-                            "ui_store_relaunch" "ui_store_uninstall" "ui_store_list")))))
+    (s/in-pipe-set-p op "|ui_wm_snap|ui_wm_work_area|ui_ptr_ingress|ui_ptr_dispatch|ui_ptr_drain|ui_self_info|ui_clip_write|ui_clip_read|ui_clip_paste_prompt|ui_clip_paste_present|ui_clip_grant_mint|ui_store_chunk|ui_store_stage|ui_store_present|ui_store_consent_decide|ui_store_commit|ui_store_relaunch|ui_store_uninstall|ui_store_list|"))
   ;; Strictly decode JSON/Alien boolean: true ONLY for t, 'json-true, or integer 1 (never 'json-false).
   (def- json-true-p ((v any)) -> bool
     (or (eq v t) (eq v (json/json-true)) (and (fixnump v) (fx= v 1))))
@@ -40,6 +41,8 @@
   (def- b2i ((b bool)) -> i64 (if b 1 0))
   ;; Compact map integer accessor defaulting to 0.
   (def- ri ((m any) (k str)) -> i64 (s/m-i64 m k 0))
+  ;; Compact map integer accessor defaulting to 1 (fail-closed Store ceilings).
+  (def- ri1 ((m any) (k str)) -> i64 (s/m-i64 m k 1))
   ;; Compact map string accessor defaulting to "".
   (def- rs ((m any) (k str)) -> str (s/m-str m k ""))
   ;; Lowercase hex SHA-256 of raw byte string b.
@@ -50,19 +53,19 @@
   (def- live-p ((st s/UiKernelState)) -> bool
     (let ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))))
       (and (not (con/os-consent-locked-p sa)) (not (con/scanoutauthority-framed-ro sa)) (not (con/os-consent-quarantined-p sa)))))
-  ;; Update one key in fs-catalog on UiKernelState.
+  ;; Update ledger and one fs-catalog key on UiKernelState cleanly.
+  (def- put-fs-lg ((st s/UiKernelState) (lg con/UiConsentLedger) (k str) (v any)) -> s/UiKernelState
+    (put-fs (s/st-set-ledger st lg) k v))
   (def- put-fs ((st s/UiKernelState) (k str) (v any)) -> s/UiKernelState
     (s/st-set-fs st (put (s/uikernelstate-fs-catalog st) k v)))
   ;; Update focus record with new dom, gen, focus_epoch bump, and secure_mode.
   (def- foc-upd ((f s/KernelFocusRecord) (d i64) (g i64) (sec i64)) -> s/KernelFocusRecord
-    (s/make-kernelfocusrecord (s/kernelfocusrecord-display-epoch f) (fx+ (s/kernelfocusrecord-focus-epoch f) 1)
-      d g (s/kernelfocusrecord-surface f) (s/kernelfocusrecord-surf-epoch f)
-      (fx+ (s/kernelfocusrecord-route-ver f) 1) (s/kernelfocusrecord-accepted-evidence-gen f) sec))
+    (s/foc-bump f d g (s/kernelfocusrecord-surface f) (s/kernelfocusrecord-surf-epoch f)
+                (s/kernelfocusrecord-accepted-evidence-gen f) sec))
   ;; Update focus, ledger, domains, display, and one fs-catalog key in one helper.
-  (def- st-put ((st s/UiKernelState) (doms (map i64 acc/DomainState)) (d disp/UiDisplay) (lg con/UiConsentLedger)
+  (def- st-put ((st s/UiKernelState) (doms (map i64 acc/DomainState)) (d ds/UiDisplay) (lg con/UiConsentLedger)
                 (foc s/KernelFocusRecord) (k str) (v any)) -> s/UiKernelState
-    (put-fs (s/st-upd st doms (s/uikernelstate-caps st) d lg (s/uikernelstate-media st) foc
-                      (s/uikernelstate-queues st) (s/uikernelstate-gestures st) (s/uikernelstate-next-id st)) k v))
+    (put-fs (s/st-set-f (s/st-set-ledger (s/st-set-display (s/st-set-f st 10 doms) d) lg) 5 foc) k v))
   ;; Mint a single-use launch token bound to (boot_id, session_fence_gen, reg_rev, dom, endpoint_gen, wasm_sha256).
   (def- mk-tok ((st s/UiKernelState) (tid i64) (fg i64) (rev i64) (dom i64) (aid str) (epg i64) (wsha str)) -> (map str any)
     (map "token_id" tid "boot_id" (s/uikernelstate-boot-id st) "session_fence_gen" fg "reg_rev" rev
@@ -85,19 +88,7 @@
   ;; Update domain rows, live domains, capability table, and dom-names map on UiKernelState.
   (def- st-set-ep ((st s/UiKernelState) (rows (map i64 prof/UiDomRow)) (doms (map i64 acc/DomainState))
                    (ct caps/UiCapTable) (dnames (map str i64))) -> s/UiKernelState
-    (s/make-uikernelstate (s/uikernelstate-boot-id st) (s/uikernelstate-display-epoch st) (s/uikernelstate-now-ms st)
-      (s/uikernelstate-watchdog-ms st) (s/uikernelstate-wall-ms st) (s/uikernelstate-watchdog-wall-ms st)
-      (s/uikernelstate-page-visible st) (s/uikernelstate-pres-facts st) rows doms (s/uikernelstate-egress-epochs st)
-      ct (s/uikernelstate-display st) (s/uikernelstate-ring st) (s/uikernelstate-wm st) (s/uikernelstate-shell st)
-      (s/uikernelstate-ledger st) (s/uikernelstate-media st) (s/uikernelstate-focus st) (s/uikernelstate-queues st)
-      (s/uikernelstate-gestures st) (s/uikernelstate-pub-slots st) (s/uikernelstate-pubs st) (s/uikernelstate-pub-ver-seq st)
-      (s/uikernelstate-reservations st) (s/uikernelstate-next-ep-resv st) (s/uikernelstate-outbound st)
-      (s/uikernelstate-preps st) (s/uikernelstate-tile-jobs st) (s/uikernelstate-tile-resident st)
-      (s/uikernelstate-inspector-grants st) (s/uikernelstate-next-id st) dnames (s/uikernelstate-op-gens st)
-      (s/uikernelstate-ref-state st) (s/uikernelstate-effects st) (s/uikernelstate-pending-draw-id st)
-      (s/uikernelstate-pending-draw-written st) (s/uikernelstate-pending-draw-settled st)
-      (s/uikernelstate-recompose-needed st) (s/uikernelstate-is-hw st) (s/uikernelstate-takeover-qual st)
-      (s/uikernelstate-fs-catalog st)))
+    (s/st-set-f (s/st-set-f (s/st-set-f (s/st-set-f st 9 rows) 10 doms) 0 ct) 11 dnames))
   ;; Revoke every handle in handle-map hm belonging to domain dom.
   (def- revoke-inst-hs ((ct caps/UiCapTable) (dom i64) (hm (map i64 i64)) (hs (list i64))) -> caps/UiCapTable
     (if (null hs) ct
@@ -191,33 +182,18 @@
            (st1 (if (fx>= dom 64) (retire-store-ep st dom gen "") st)))
       (s/st-set-fs st1 (put (put (s/uikernelstate-fs-catalog st1) "v2_clip" cl1) "v2_store" ss1))))
   ;; Tail-recursive UTF-8 + control-byte validator (allows 0x09 tab and 0x0a LF; rejects other C0 & 0x7f).
-  (def- utf8-ok ((b str) (i i64) (n i64)) -> bool
+  ;; Verify all ASCII bytes in b[i..n) are printable or HT/LF (non-ASCII UTF-8 validated by aprof/os-prof-valid-utf8-p).
+  (def- ascii-ctrl-ok ((b str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((c (byte b i)))
-        (cond
-          ((fx< c 128) (if (or (fx= c 9) (fx= c 10) (and (fx>= c 32) (fx< c 127))) (utf8-ok b (fx+ i 1) n) nil))
-          ((and (fx>= c 194) (fx<= c 223) (fx< (fx+ i 1) n) (fx>= (byte b (fx+ i 1)) 128) (fx<= (byte b (fx+ i 1)) 191)) (utf8-ok b (fx+ i 2) n))
-          ((and (fx>= c 224) (fx<= c 239) (fx< (fx+ i 2) n))
-           (let ((c1 (byte b (fx+ i 1))) (c2 (byte b (fx+ i 2))))
-             (if (and (fx>= c1 128) (fx<= c1 191) (fx>= c2 128) (fx<= c2 191) (not (and (fx= c 224) (fx< c1 160))) (not (and (fx= c 237) (fx>= c1 160))))
-               (utf8-ok b (fx+ i 3) n) nil)))
-          ((and (fx>= c 240) (fx<= c 244) (fx< (fx+ i 3) n))
-           (let ((c1 (byte b (fx+ i 1))) (c2 (byte b (fx+ i 2))) (c3 (byte b (fx+ i 3))))
-             (if (and (fx>= c1 128) (fx<= c1 191) (fx>= c2 128) (fx<= c2 191) (fx>= c3 128) (fx<= c3 191)
-                      (not (and (fx= c 240) (fx< c1 144))) (not (and (fx= c 244) (fx>= c1 144))))
-               (utf8-ok b (fx+ i 4) n) nil)))
-          (t nil)))))
-  ;; Fill a pre-sized affine vector backwards from a reversed list in O(n) and O(1) stack.
-  (def- rev-list-to-vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
-    (if (null xs) v (rev-list-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
-  ;; Materialize a reversed list into a forward-ordered flat vector in one allocation.
-  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
-    (if (null xs) (vec)
-      (let ((n (len xs)))
-        (rev-list-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
+        (if (or (fx>= c 128) (fx= c 9) (fx= c 10) (and (fx>= c 32) (fx< c 127)))
+          (ascii-ctrl-ok b (fx+ i 1) n) nil))))
+  ;; Validate strict RFC 3629 UTF-8 with printable/HT/LF ASCII policy (delegates UTF-8 decoding to os_access_profiles).
+  (def- utf8-ok ((b str) (i i64) (n i64)) -> bool
+    (and (aprof/os-prof-valid-utf8-p b) (ascii-ctrl-ok b i n)))
   ;; Serialize UiWmHeldSeq list into vector of [btn, press_seq].
   (def- held-v ((hs (list wm/UiWmHeldSeq)) (acc (list any))) -> (vec any)
-    (if (null hs) (rev-list-to-vec acc)
+    (if (null hs) (s/rev-list-to-vec acc)
       (held-v (cdr hs) (cons (vec (wm/uiwmheldseq-btn (car hs)) (wm/uiwmheldseq-press-seq (car hs))) acc))))
   ;; Find press_seq for button btn in held-seqs list (0 when not held).
   (def- held-seq-for ((hs (list wm/UiWmHeldSeq)) (btn i64)) -> i64
@@ -226,7 +202,7 @@
   (def- ptrq-push ((evs (list wm/UiWmStampedEv)) (nseq i64) (q (list any)) (q-len i64) (q-add (list any)) (acc (list any)))
       -> (pair (map str any) (vec any))
     (if (or (null evs) (fx>= q-len 128))
-      (cons (map "nseq" nseq "q" (if (null q-add) q (append q (reverse q-add)))) (rev-list-to-vec acc))
+      (cons (map "nseq" nseq "q" (if (null q-add) q (append q (reverse q-add)))) (s/rev-list-to-vec acc))
       (let* ((e (car evs)) (qs nseq)
              (item (map "q_seq" qs "kind" (wm/uiwmstampedev-kind e) "pointer_id" (wm/uiwmstampedev-pointer-id e)
                         "ptr_type" (wm/uiwmstampedev-ptr-type e) "contact_btn" (wm/uiwmstampedev-contact-btn e)
@@ -239,14 +215,11 @@
     (if (null q) best
       (let ((ps (wm/uiwmstampedev-press-seq (cdr (car q)))))
         (ptrq-min-seq (cdr q) (if (and (fx> ps 0) (fx< ps best)) ps best)))))
-  ;; True iff every element in args[0..n-1] is a fixnum.
-  (def- all-fx ((args (vec any)) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((not (fixnump (vec-ref args i))) nil) (t (all-fx args (fx+ i 1) n))))
   ;; Live scene and exposure map derived from ring snapshot or live UiDisplay.
-  (def- live-sc-ex ((st s/UiKernelState) (d0 disp/UiDisplay)) -> (pair disp/UiScene (map str i64))
-    (let ((sn (disp/os-display-ring-latest (s/uikernelstate-ring st))))
-      (if (not (null sn)) (cons (disp/uisnapshot-scene sn) (disp/uisnapshot-exposure sn))
-        (let ((sc (disp/os-display-scene d0))) (cons sc (disp/os-display-expose sc sc (map) 0 nil))))))
+  (def- live-sc-ex ((st s/UiKernelState) (d0 ds/UiDisplay)) -> (pair dcm/UiScene (map str i64))
+    (let ((sn (dcm/os-display-ring-latest (s/uikernelstate-ring st))))
+      (if (not (null sn)) (cons (dcm/uisnapshot-scene sn) (dcm/uisnapshot-exposure sn))
+        (let ((sc (dcm/os-display-scene d0))) (cons sc (dcm/os-display-expose sc sc (map) 0 nil))))))
   ;; Handle ui_wm_snap (always checked via os-wm-snap-tile-checked + v2sm geometry/snap guards; requires explicit
   ;; presented hit coordinates and ev_us (never synthesizes hits) and ui_wm_work_area.
   (def- op-wm-geom ((st s/UiKernelState) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
@@ -257,48 +230,43 @@
         ((equal op "ui_wm_snap")
          (cond
            ((or (not (live-p st)) (not (fx= (s/kernelfocusrecord-secure-mode foc) 0))) (s/comm-err st "ERR_STATE"))
-           ((or (fx< (vec-len args) 5) (not (all-fx args 0 5)) (fx<= (vec-ref args 4) 0))
+           ((or (fx< (vec-len args) 5) (not (s/args-fx-p args 0 5)) (fx<= (vec-ref args 4) 0))
             (s/comm-err st "ERR_ARG"))
-           (t (let* ((sid (vec-ref args 0)) (sm (vec-ref args 1)) (surfs (disp/uidisplay-surfaces d0)))
+           (t (let* ((sid (vec-ref args 0)) (sm (vec-ref args 1)) (surfs (ds/uidisplay-surfaces d0)))
                 (if (not (has surfs sid)) (s/comm-err st "ERR_ARG")
                   (let* ((sf0 (get surfs sid)) (scex (live-sc-ex st d0))
                          (hx (vec-ref args 2)) (hy (vec-ref args 3)) (hus (vec-ref args 4))
                          (r (wm/os-wm-snap-tile-checked w0 d0 (car scex) (cdr scex) sid sm hx hy hus)))
                     (if (res/err-p r) (s/comm-err st (res/err-err r))
-                      (let* ((stp (res/ok-val r)) (w1 (wm/uiwmstep-wm stp)) (d1 (wm/uiwmstep-display stp)) (sf (get (disp/uidisplay-surfaces d1) sid))
-                             (gok (v2sm/os-ui-v2-wm-geom-ok (disp/uidisplay-screen-w d1) (disp/uidisplay-screen-h d1)
-                                    (disp/uidisplay-strip-h d1) (disp/UI-TITLE-H) (wm/uiwm-dock-h w1)
-                                    (disp/surface-x sf0) (disp/surface-y sf0) (disp/surface-x sf) (disp/surface-y sf)
-                                    (disp/surface-w sf) (disp/surface-h sf) 1 0 0 0 0))
+                      (let* ((stp (res/ok-val r)) (w1 (wm/uiwmstep-wm stp)) (d1 (wm/uiwmstep-display stp)) (sf (get (ds/uidisplay-surfaces d1) sid))
+                             (gok (v2sm/os-ui-v2-wm-geom-ok (ds/uidisplay-screen-w d1) (ds/uidisplay-screen-h d1)
+                                    (ds/uidisplay-strip-h d1) (ds/UI-TITLE-H) (wm/uiwm-dock-h w1)
+                                    (ds/surface-x sf0) (ds/surface-y sf0) (ds/surface-x sf) (ds/surface-y sf)
+                                    (ds/surface-w sf) (ds/surface-h sf) 1 0 0 0 0))
                              (sok (or (fx= sm 0)
-                                      (v2sm/os-ui-v2-wm-snap-rect-ok (disp/uidisplay-screen-w d1) (disp/uidisplay-screen-h d1)
-                                        (disp/uidisplay-strip-h d1) (disp/UI-TITLE-H) (wm/uiwm-dock-h w1) sm
-                                        (disp/surface-x sf) (disp/surface-y sf) (disp/surface-w sf) (disp/surface-h sf)))))
+                                      (v2sm/os-ui-v2-wm-snap-rect-ok (ds/uidisplay-screen-w d1) (ds/uidisplay-screen-h d1)
+                                        (ds/uidisplay-strip-h d1) (ds/UI-TITLE-H) (wm/uiwm-dock-h w1) sm
+                                        (ds/surface-x sf) (ds/surface-y sf) (ds/surface-w sf) (ds/surface-h sf)))))
                         (if (not (and gok sok)) (s/comm-err st "ERR_STATE")
                           (s/ok-out (s/st-set-wm (s/st-set-display st d1) w1)
                                     (map "sid" sid "snap_mode" sm "action" (wm/uiwmstep-action stp)
-                                         "x" (disp/surface-x sf) "y" (disp/surface-y sf) "w" (disp/surface-w sf) "h" (disp/surface-h sf))))))))))))
-        ((or (fx< (vec-len args) 3) (not (all-fx args 0 3))
+                                         "x" (ds/surface-x sf) "y" (ds/surface-y sf) "w" (ds/surface-w sf) "h" (ds/surface-h sf))))))))))))
+        ((or (fx< (vec-len args) 3) (not (s/args-fx-p args 0 3))
              (fx< (vec-ref args 0) 1) (fx> (vec-ref args 0) 16384)
              (fx< (vec-ref args 1) 1) (fx> (vec-ref args 1) 16384)
              (fx< (vec-ref args 2) 0) (fx> (vec-ref args 2) 512))
          (s/comm-err st "ERR_ARG"))
         (t
-         (let* ((d1 (disp/make-uidisplay (vec-ref args 0) (vec-ref args 1) (disp/uidisplay-strip-h d0) (disp/uidisplay-display-epoch d0)
-                      (disp/uidisplay-next-surface d0) (disp/uidisplay-next-stack d0) (disp/uidisplay-surfaces d0)
-                      (disp/uidisplay-dead-epochs d0) (disp/uidisplay-dom-counts d0) (disp/uidisplay-charges d0)
-                      (ds/uidisplay-frames d0) (ds/uidisplay-pending-cfg d0) (ds/uidisplay-acked d0) (ds/uidisplay-rates d0)))
+         (let* ((d1 (ds/os-display-with-size d0 (vec-ref args 0) (vec-ref args 1)))
                 (r (wm/os-wm-work-area-change w0 d1 (vec-ref args 2))))
            (if (res/err-p r) (s/comm-err st (res/err-err r))
              (let* ((stp (res/ok-val r)) (w1 (wm/uiwmstep-wm stp))
                     (foc1 (if (wm/uiwm-viewport-suspended w1) (foc-upd foc 0 0 (s/kernelfocusrecord-secure-mode foc)) foc)))
-               (s/ok-out (s/st-set-wm (s/st-upd st (s/uikernelstate-domains st) (s/uikernelstate-caps st) (wm/uiwmstep-display stp)
-                                                (s/uikernelstate-ledger st) (s/uikernelstate-media st) foc1 (s/uikernelstate-queues st)
-                                                (s/uikernelstate-gestures st) (s/uikernelstate-next-id st)) w1)
+               (s/ok-out (s/st-set-wm (s/st-set-f (s/st-set-display st (wm/uiwmstep-display stp)) 5 foc1) w1)
                          (map "viewport_suspended" (wm/uiwm-viewport-suspended w1) "ptr_fence_gen" (wm/uiwm-ptr-fence-gen w1)
                               "session_fence_gen" (sfgen st) "dock_h" (wm/uiwm-dock-h w1) "action" (wm/uiwmstep-action stp))))))))))
   ;; Evaluate v2sm grab-liveness predicate comparing active drag dr0 against stamped MOVE, UP, or CANCEL/RETIRE event.
-  (def- grab-match-p ((w0 wm/UiWm) (d0 disp/UiDisplay) (dr0 wm/UiWmDrag) (ev wm/UiWmStampedEv) (sid i64)
+  (def- grab-match-p ((w0 wm/UiWm) (d0 ds/UiDisplay) (dr0 wm/UiWmDrag) (ev wm/UiWmStampedEv) (sid i64)
                       (dep i64) (sec bool) (lk bool) (qr bool)) -> bool
     (let* ((k (wm/uiwmstampedev-kind ev)) (gbtn (wm/uiwmdrag-button-id dr0)) (gsid (wm/uiwmdrag-surface-id dr0))
            (gps (wm/uiwmdrag-press-seq dr0))
@@ -312,7 +280,7 @@
                      (is-can gbtn)
                      (t (wm/uiwmstampedev-contact-btn ev))))
            (ev-sid (if (and (not is-can) (fx> sid 0)) sid gsid))
-           (lg (if (has (disp/uidisplay-surfaces d0) gsid) (disp/surface-geom-ep (get (disp/uidisplay-surfaces d0) gsid)) 0)))
+           (lg (if (has (ds/uidisplay-surfaces d0) gsid) (ds/surface-geom-ep (get (ds/uidisplay-surfaces d0) gsid)) 0)))
       (v2sm/os-ui-v2-wm-grab-live-ok 1 gps ev-ps (wm/uiwm-ptr-fence-retired-seq w0)
         (b2i (wm/os-wm-contact-retired-p w0 (wm/uiwmstampedev-pointer-id ev) gbtn gps))
         (wm/uiwmdrag-pointer-id dr0) (wm/uiwmstampedev-pointer-id ev) gbtn ev-btn gsid ev-sid
@@ -324,7 +292,7 @@
     (let* ((w0 (s/uikernelstate-wm st)) (d0 (s/uikernelstate-display st)) (pq (get-ptrq st)))
       (cond
         ((equal op "ui_ptr_ingress")
-         (if (or (fx< (vec-len args) 7) (not (all-fx args 0 7)) (fx< (vec-ref args 6) 0)
+         (if (or (fx< (vec-len args) 7) (not (s/args-fx-p args 0 7)) (fx< (vec-ref args 6) 0)
                  (fx< (vec-ref args 1) 1) (fx> (vec-ref args 1) (v2sm/V2-MAX-ID))
                  (fx< (vec-ref args 2) 0) (fx> (vec-ref args 2) 2))
            (s/comm-err st "ERR_ARG")
@@ -343,7 +311,7 @@
                 (w1 (wm/os-wm-dispatch-drain w0 mls)))
            (s/ok-out (s/st-set-wm st w1) (map "drained" t "min_live_seq" mls "ptr_fence_gen" (wm/uiwm-ptr-fence-gen w1)
                                               "ptr_fence_retired_seq" (wm/uiwm-ptr-fence-retired-seq w1)))))
-        ((or (fx< (vec-len args) 3) (not (all-fx args 0 3))) (s/comm-err st "ERR_ARG"))
+        ((or (fx< (vec-len args) 3) (not (s/args-fx-p args 0 3))) (s/comm-err st "ERR_ARG"))
         (t (let ((q (get pq "q")) (qseq (vec-ref args 0)) (sid (vec-ref args 1)) (mode (vec-ref args 2)))
              (if (or (null q) (not (fx= (car (car q)) qseq))) (s/comm-err st "ERR_STALE")
                (let* ((ev (cdr (car q))) (pq1 (put pq "q" (cdr q))) (foc (s/uikernelstate-focus st))
@@ -351,7 +319,7 @@
                       (sec (not (fx= (s/kernelfocusrecord-secure-mode foc) 0))) (lk (con/os-consent-locked-p sa)) (qr (con/os-consent-quarantined-p sa))
                       (dr0 (wm/uiwm-drag w0)) (k (wm/uiwmstampedev-kind ev))
                       (need-ex (and (fx= k (wm/WM-EV-DOWN)) (fx> sid 0) (null dr0) (not (or sec lk qr))))
-                      (scex (if need-ex (live-sc-ex st d0) (cons (disp/os-display-scene d0) (map))))
+                      (scex (if need-ex (live-sc-ex st d0) (cons (dcm/os-display-scene d0) (map))))
                       (is-can (or (wm/uiwmstampedev-retired-all ev) (fx= k (wm/WM-EV-CANCEL)) (fx= k (wm/WM-EV-RETIRE))))
                       (mg (if (null dr0) t (grab-match-p w0 d0 dr0 ev sid dep sec lk qr)))
                       (r (if (and (fx= k (wm/WM-EV-MOVE)) (not (null dr0)) (not mg))
@@ -361,8 +329,8 @@
                    (let* ((stp (res/ok-val r)) (w1a (wm/uiwmstep-wm stp))
                           (keep-dr (if (null dr0) nil
                                      (let* ((dsid (wm/uiwmdrag-surface-id dr0))
-                                            (tgt-live (and (has (disp/uidisplay-surfaces d0) dsid)
-                                                           (fx= (disp/surface-geom-ep (get (disp/uidisplay-surfaces d0) dsid))
+                                            (tgt-live (and (has (ds/uidisplay-surfaces d0) dsid)
+                                                           (fx= (ds/surface-geom-ep (get (ds/uidisplay-surfaces d0) dsid))
                                                                 (wm/uiwmdrag-target-gen dr0))))
                                             (ends-dr (and (fx= (wm/uiwmstampedev-pointer-id ev) (wm/uiwmdrag-pointer-id dr0))
                                                           (or is-can
@@ -373,15 +341,7 @@
                                             (or (fx= k (wm/WM-EV-UP)) is-can)
                                             (fx= (wm/uiwmdrag-ptr-fence-gen dr0) (wm/uiwm-ptr-fence-gen w0))
                                             (fx= (wm/uiwmdrag-display-epoch dr0) dep)))))
-                          (w1 (if keep-dr
-                                (wm/make-uiwm (wm/uiwm-cascade-n w1a) (wm/uiwm-saved-geom w1a) dr0
-                                  (wm/uiwm-pending-closes w1a) (wm/uiwm-focused-sid w1a) (wm/uiwm-dock-h w1a)
-                                  (wm/uiwm-ptr-fence-gen w1a) (wm/uiwm-ptr-fence-retired-seq w1a)
-                                  (wm/uiwm-session-fence-gen w1a) (wm/uiwm-viewport-suspended w1a)
-                                  (wm/uiwm-suspended-sids w1a) (wm/uiwm-next-press-seq w1a)
-                                  (wm/uiwm-ingress-contacts w1a) (wm/uiwm-overflow-drops w1a)
-                                  (wm/uiwm-retired-contacts w1a) (wm/uiwm-retired-ptrs w1a))
-                                w1a))
+                          (w1 (if keep-dr (wm/os-wm-with-drag w1a dr0) w1a))
                           (st1 (put-fs (s/st-set-wm (s/st-set-display st (wm/uiwmstep-display stp)) w1) "v2_ptr_q" pq1)))
                      (s/ok-out st1 (map "action" (wm/uiwmstep-action stp) "drag_active" (not (null (wm/uiwm-drag w1)))
                                         "grab_matched" mg
@@ -389,7 +349,7 @@
   ;; Verify that cap record r is a live layer-1 WINDOW SurfaceCap with SINK-UI-RENDER (2) and valid slot/target epochs.
   (def- surf-cap-live-p ((st s/UiKernelState) (dom i64) (gen i64) (r caps/UiCapRecord)) -> bool
     (let* ((ct (s/uikernelstate-caps st)) (tgt (s/live-cap-target st r)) (lexp (caps/uicaprecord-lease-exp r))
-           (tid (caps/uicaprecord-target-id r)) (surfs (disp/uidisplay-surfaces (s/uikernelstate-display st)))
+           (tid (caps/uicaprecord-target-id r)) (surfs (ds/uidisplay-surfaces (s/uikernelstate-display st)))
            (lsep (get-or (caps/uicaptable-live-epochs ct) (caps/uicaprecord-slot-id r) -1)))
       (and (caps/uicaprecord-active r) (fx= (caps/uicaprecord-owner-dom r) dom) (fx= (caps/uicaprecord-owner-gen r) gen)
            (fx= (caps/uicaprecord-cap-kind r) (ui/CAP-SURFACE)) (fx= (fxand (caps/uicaprecord-sink-mask r) 2) 2)
@@ -401,7 +361,7 @@
            (or (fx= lexp 0) (fx<= (s/uikernelstate-now-ms st) lexp))
            (has surfs tid)
            (let ((sf (get surfs tid)))
-             (and (fx= (disp/surface-layer sf) (ui/LAYER-APP)) (fx= (disp/surface-kind sf) (ui/KIND-WINDOW)) (disp/surface-mapped sf))))))
+             (and (fx= (ds/surface-layer sf) (ui/LAYER-APP)) (fx= (ds/surface-kind sf) (ui/KIND-WINDOW)) (ds/surface-mapped sf))))))
   ;; Scan caller's active CAP-SURFACE slots for any live layer-1 WINDOW SurfaceCap.
   (def- find-surf-cap ((st s/UiKernelState) (dom i64) (gen i64) (ks (list i64))) -> bool
     (if (null ks) nil
@@ -474,7 +434,7 @@
   (def- cancel-matching-consent ((lg con/UiConsentLedger) (cid i64) (now i64)) -> con/UiConsentLedger
     (let ((act (con/uiconsentledger-active lg)))
       (if (and (fx> cid 0) (not (null act)) (fx= (con/consentrecord-consent-id act) cid))
-        (con/os-consent-cancel lg now 0)
+        (cop/os-consent-cancel lg now 0)
         lg)))
   ;; Revoke one unburned receipt rid in ledger lg (no-op if absent, already burned, or already revoked).
   (def- revoke-receipt-by-id ((lg con/UiConsentLedger) (rid i64)) -> con/UiConsentLedger
@@ -482,25 +442,7 @@
       (if (or (fx<= rid 0) (not (has rm rid))) lg
         (let ((r (get rm rid)))
           (if (or (con/uireceipt-burned r) (con/uireceipt-revoked r)) lg
-            (let ((r1 (con/make-uireceipt
-                        (con/uireceipt-receipt-id r) (con/uireceipt-boot-id r) (con/uireceipt-consent-id r)
-                        (con/uireceipt-kind r) (con/uireceipt-display-epoch r) (con/uireceipt-request-id r)
-                        (con/uireceipt-action-digest r) (con/uireceipt-row-decisions r)
-                        (con/uireceipt-target-kind r) (con/uireceipt-target-a r) (con/uireceipt-target-b r)
-                        (con/uireceipt-target-c r) (con/uireceipt-target-digest r)
-                        (con/uireceipt-consumer-dom r) (con/uireceipt-consumer-epoch r)
-                        (con/uireceipt-expires-ms r) nil t)))
-              (con/make-uiconsentledger
-                (con/uiconsentledger-boot-id lg) (con/uiconsentledger-display-epoch lg)
-                (con/uiconsentledger-cooldown-base-ms lg) (con/uiconsentledger-next-consent-id lg)
-                (con/uiconsentledger-next-ticket-id lg) (con/uiconsentledger-next-receipt-id lg)
-                (con/uiconsentledger-next-owner-handle lg) (con/uiconsentledger-next-ep-handles lg)
-                (con/uiconsentledger-active lg) (con/uiconsentledger-tiles lg) (con/uiconsentledger-selected-tile lg)
-                (con/uiconsentledger-tickets lg) (con/uiconsentledger-outcomes lg) (put rm rid r1)
-                (con/uiconsentledger-history lg) (con/uiconsentledger-cooldowns lg)
-                (con/uiconsentledger-streaks lg) (con/uiconsentledger-recent-admits lg)
-                (con/uiconsentledger-owner-handles lg) (con/uiconsentledger-req-handles lg)
-                (con/uiconsentledger-scanout lg))))))))
+            (con/lg-set lg 3 (put rm rid (con/receipt-set-flags r nil t))))))))
   ;; Confirm and decide an active presented Root 18 system consent record strictly via os-consent-confirm + decide.
   ;; Uses real kernel monotonic time (now * 1000 us) and enforces >= 400 ms Root 6 exposure delay (no synthetic clock!).
   (def- r18-confirm-decide ((lg con/UiConsentLedger) (pres-ms i64) (adg str) (fg i64) (vis bool) (now i64)) -> (res/Result con/UiDecideOut str)
@@ -508,9 +450,9 @@
       (res/Err "ERR_TOO_EARLY")
       (let* ((ev (inp/make-uievent (inp/EV-KEY-DOWN) (fx* now 1000) 0 0 0 0 13 0 ""))
              (en (inp/make-uientry 0 0 0 0 0 nil 0 0 0 0 0 0 nil nil))
-             (cf (con/os-consent-confirm lg 400000 1 1 vis t ev 2 0 (inp/os-input-quiet-new) en nil t 1 1 adg (vec 1) t now)))
+             (cf (cad/os-consent-confirm lg 400000 1 1 vis t ev 2 0 (inp/os-input-quiet-new) en nil t 1 1 adg (vec 1) t now)))
         (if (res/err-p cf) (res/Err (res/err-err cf))
-          (con/os-consent-decide (res/ok-val cf) t adg t 14 fg vis now)))))
+          (cop/os-consent-decide (res/ok-val cf) t adg t 14 fg vis now)))))
   ;; Handle TCB-only ui_clip_paste_prompt (uniform zero-oracle modal), ui_clip_paste_present (real presentation
   ;; timestamp), and ui_clip_grant_mint (explicit allow, >= 400 ms exposure delay, strict Root 18 req_id burn).
   (def- op-clip-tcb ((st s/UiKernelState) (did i64) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
@@ -536,7 +478,7 @@
               (s/comm-err st "ERR_PERM"))
              (t (let* ((w1 (wm/os-wm-bump-ptr-fence (s/uikernelstate-wm st))) (occ (ri cl "occ")) (sq (ri cl "seq")) (sd (ri cl "sd"))
                        (adg (shx (cat "AOSCLIP|" (str sq) "|" (str sd) "|" (str dd) "|" (rs cl "dg"))))
-                       (rad (if (fx= occ 1) (con/os-consent-admit-sys (s/uikernelstate-ledger st) (con/CONSENT-SYSTEM-ACTION) 14 sq adg
+                       (rad (if (fx= occ 1) (cad/os-consent-admit-sys (s/uikernelstate-ledger st) (con/CONSENT-SYSTEM-ACTION) 14 sq adg
                                               (con/SYSTGT-CLIPBOARD) sq sd dd (rs cl "dg") 14 fg 1 vis now 30000) (res/Err "")))
                        (ok-ad (and (fx= occ 1) (res/ok-p rad)))
                        (lg1 (if ok-ad (con/uiadmitout-ledger (res/ok-val rad)) (s/uikernelstate-ledger st)))
@@ -556,11 +498,11 @@
               (s/comm-err st "ERR_STATE"))
              (t (let* ((pres-us (fx* now 1000))
                        (rpr (if (and (fx= (ri pr "unc") 0) (fx> (ri pr "cid") 0))
-                              (con/os-consent-present lg0 pres-us 1 1 1 1 (rs pr "adg") t)
+                              (cad/os-consent-present lg0 pres-us 1 1 1 1 (rs pr "adg") t)
                               (res/Ok lg0))))
                   (if (res/err-p rpr) (s/comm-err st "ERR_STATE")
                     (let ((pr1 (put (put (put pr "presented" 1) "pres_ms" now) "pres_us" pres-us)))
-                      (s/ok-out (put-fs (s/st-set-ledger st (res/ok-val rpr)) "v2_clip" (put cl "pr" pr1))
+                      (s/ok-out (put-fs-lg st (res/ok-val rpr) "v2_clip" (put cl "pr" pr1))
                                 (map "presented" t "presented_ms" now)))))))))
         (t (let* ((pr (get cl "pr")) (sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st))) (lg0 (s/uikernelstate-ledger st))
                   (usr-ok (and (fx>= (vec-len args) 1) (json-true-p (vec-ref args 0))))
@@ -575,7 +517,7 @@
                               (r18-confirm-decide lg0 pms (rs pr "adg") fg vis now) (res/Err "")))
                        (rc (if (res/ok-p dec) (con/uidecideout-receipt (res/ok-val dec)) nil))
                        (rb (if (null rc) (res/Err "")
-                             (con/os-consent-receipt-burn (con/uidecideout-ledger (res/ok-val dec)) (con/uireceipt-receipt-id rc)
+                             (cop/os-consent-receipt-burn (con/uidecideout-ledger (res/ok-val dec)) (con/uireceipt-receipt-id rc)
                                sq 14 fg (rs pr "adg") (con/SYSTGT-CLIPBOARD) sq sd dd (rs cl "dg") now)))
                        (r18-ok (and (res/ok-p dec) (not (null rc)) (res/ok-p rb)))
                        (adm (v2sm/os-ui-v2-clip-grant-mint-ok (b2i (not (con/os-consent-locked-p sa))) (s/kernelfocusrecord-secure-mode foc)
@@ -623,10 +565,10 @@
           (let* ((u (fx+ p 11)) (udl (bytes-u16-at mw (fx+ u 13))) (d (fx+ (fx+ u 47) udl)))
             (and (fx<= (fx+ d 2) n)
                  (fx= (byte mw (fx+ u 1)) (ri rep "holder_req"))
-                 (fx= (byte mw (fx+ u 3)) (s/m-i64 rep "consent_mask" 1))
-                 (fx= (byte mw (fx+ u 4)) (s/m-i64 rep "media_mask" 1))
-                 (fx= (byte mw (fx+ u 5)) (s/m-i64 rep "cam_sinks" 1))
-                 (fx= (byte mw (fx+ u 6)) (s/m-i64 rep "mic_sinks" 1))
+                 (fx= (byte mw (fx+ u 3)) (ri1 rep "consent_mask"))
+                 (fx= (byte mw (fx+ u 4)) (ri1 rep "media_mask"))
+                 (fx= (byte mw (fx+ u 5)) (ri1 rep "cam_sinks"))
+                 (fx= (byte mw (fx+ u 6)) (ri1 rep "mic_sinks"))
                  (fx= (bytes-u16-at mw (fx+ u 7)) (ri rep "max_surfaces"))
                  (fx= (bytes-u32-at mw (fx+ u 9)) (ri rep "max_frame_bytes"))
                  (equal (sub mw (fx+ u 15) (fx+ (fx+ u 15) udl)) anm)
@@ -689,31 +631,24 @@
       (or (equal aid "host")
           (and (has dn aid) (let ((d (get dn aid))) (or (fx< d 64) (fx> d 99))))
           (builtin-row-aid-p (s/uikernelstate-rows st) (map-keys (s/uikernelstate-rows st)) aid))))
+  ;; Copy pipe-delimited i64 fields from src into dst with default defv (eliminates 25 inline put/m-i64 sites).
+  (def- copy-i64-pipe ((dst (map str any)) (src (map str any)) (ks str) (i i64) (n i64) (defv i64)) -> (map str any)
+    (if (fx>= i n) dst
+      (let* ((p (string-find ks "|" i))
+             (e (if (fx< p 0) n p))
+             (k (sub ks i e))
+             (dst1 (if (fx> (len k) 0) (put dst k (s/m-i64 src k defv)) dst)))
+        (if (fx< p 0) dst1 (copy-i64-pipe dst1 src ks (fx+ p 1) n defv)))))
   ;; Build a clean, closed kernel-owned staging record from validated fields only (zero untrusted rep key leakage).
   (def- mk-stg ((rep (map str any)) (oid i64) (rdom i64) (aid str) (anm str) (km str) (kw str)
                 (iso i64) (upd bool) (smw bool) (fg i64) (cid i64) (adg str)) -> (map str any)
-    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put
-      (map "op_id" oid "dom" rdom "app_id" aid "app_name" anm
-           "app_svn" (ri rep "app_svn") "min_os_svn" (ri rep "min_os_svn")
-           "tier_mask" (ri rep "tier_mask") "entry_mask" (ri rep "entry_mask")
-           "trust_class" (ri rep "trust_class") "sig_policy" (ri rep "sig_policy")
-           "pub_present" (s/m-i64 rep "pub_present" 1) "thr_store" (ri rep "thr_store")
-           "n_store" (ri rep "n_store") "anchor_id_ok" (ri rep "anchor_id_ok")
-           "anchor_key_id" (rs rep "anchor_key_id") "fixture_pin_ok" 1
-           "tc1_ok" (ri rep "tc1_ok") "holder_req" (ri rep "holder_req"))
-      "media_mask" (s/m-i64 rep "media_mask" 1)) "consent_mask" (s/m-i64 rep "consent_mask" 1))
-      "cam_sinks" (s/m-i64 rep "cam_sinks" 1)) "mic_sinks" (s/m-i64 rep "mic_sinks" 1))
-      "ui_len" (ri rep "ui_len")) "fs_len" (s/m-i64 rep "fs_len" 1))
-      "net_len" (s/m-i64 rep "net_len" 1)) "ipc_len" (s/m-i64 rep "ipc_len" 1))
-      "ks_len" (s/m-i64 rep "ks_len" 1)) "res_len" (s/m-i64 rep "res_len" 1))
-      "max_surfaces" (ri rep "max_surfaces")) "max_frame_bytes" (ri rep "max_frame_bytes"))
-      "dom_sinks_cap" (ri rep "dom_sinks_cap")) "manifest_sha256" km)
-      "wasm_sha256" kw) "isolation" iso))
-  ;; Attach dynamic staging lifecycle metadata (resetting decided/receipt/present fields to 0) onto base staging map.
-  (def- mk-stg-live ((base (map str any)) (upd bool) (smw bool) (fg i64) (cid i64) (adg str)) -> (map str any)
-    (put (put (put (put (put (put (put (put (put (put (put base "is_update" upd) "same_mw" smw)
-      "sess_fgen" fg) "consent_id" cid) "action_digest" adg)
-      "presented" 0) "pres_ms" 0) "pres_us" 0) "decided" 0) "receipt_id" 0) "receipt_unused" 0))
+    (let* ((k0 "app_svn|min_os_svn|tier_mask|entry_mask|trust_class|sig_policy|thr_store|n_store|anchor_id_ok|tc1_ok|holder_req|ui_len|max_surfaces|max_frame_bytes|dom_sinks_cap")
+           (k1 "pub_present|media_mask|consent_mask|cam_sinks|mic_sinks|fs_len|net_len|ipc_len|ks_len|res_len")
+           (m0 (map "op_id" oid "dom" rdom "app_id" aid "app_name" anm "anchor_key_id" (rs rep "anchor_key_id")
+                    "fixture_pin_ok" 1 "manifest_sha256" km "wasm_sha256" kw "isolation" iso
+                    "is_update" upd "same_mw" smw "sess_fgen" fg "consent_id" cid "action_digest" adg
+                    "presented" 0 "pres_ms" 0 "pres_us" 0 "decided" 0 "receipt_id" 0 "receipt_unused" 0)))
+      (copy-i64-pipe (copy-i64-pipe m0 rep k0 0 (len k0) 0) rep k1 0 (len k1) 1)))
   ;; Handle ui_store_stage: fail-closed report defaults, pinned anchor, AOSA1 field binding, Roots 8/13/15/18.
   (def- op-store-stage ((st s/UiKernelState) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
     (if (or (fx< (vec-len args) 3) (not (stringp (vec-ref args 0))) (not (stringp (vec-ref args 1))) (not (mapp (vec-ref args 2))))
@@ -737,7 +672,7 @@
                     (iso (aosa1-iso-if-ok mw aid anm rep))
                     (pin-ok (and (fx= (ri rep "anchor_id_ok") 1) (equal (rs rep "anchor_key_id") (PINNED-STORE-ANCHOR-ID))
                                  (or (not (has rep "fixture_pin_ok")) (fx= (ri rep "fixture_pin_ok") 1))))
-                    (pubp (s/m-i64 rep "pub_present" 1)))
+                    (pubp (ri1 rep "pub_present")))
                (cond
                  ((not (if upd t (and (ba/os-ba-dom-alloc-ok cand hwm) (fx<= cand 99)))) (s/comm-err st0 "ERR_LIMIT"))
                  ((or (fx< iso 0) (not pin-ok)) (s/comm-err st0 "ERR_PERM"))
@@ -750,9 +685,9 @@
                                  (b2i (con/os-consent-quarantined-p sa)) 1 (ri rep "trust_class") (ri rep "sig_policy") pubp
                                  (ri rep "thr_store") (ri rep "n_store") (b2i pin-ok) (b2i (equal (rs rep "manifest_sha256") km))
                                  (b2i (equal (rs rep "wasm_sha256") kw)) (b2i pin-ok) (ri rep "tc1_ok") (ri rep "app_svn") flr (b2i smw)
-                                 (ri rep "holder_req") (s/m-i64 rep "media_mask" 1) (s/m-i64 rep "consent_mask" 1) (s/m-i64 rep "cam_sinks" 1)
-                                 (s/m-i64 rep "mic_sinks" 1) (ri rep "ui_len") (s/m-i64 rep "fs_len" 1) (s/m-i64 rep "net_len" 1)
-                                 (s/m-i64 rep "ipc_len" 1) (s/m-i64 rep "ks_len" 1) (s/m-i64 rep "res_len" 1) (ri rep "max_surfaces")
+                                 (ri rep "holder_req") (ri1 rep "media_mask") (ri1 rep "consent_mask") (ri1 rep "cam_sinks")
+                                 (ri1 rep "mic_sinks") (ri rep "ui_len") (ri1 rep "fs_len") (ri1 rep "net_len")
+                                 (ri1 rep "ipc_len") (ri1 rep "ks_len") (ri1 rep "res_len") (ri rep "max_surfaces")
                                  (ri rep "max_frame_bytes") (ri rep "dom_sinks_cap") rdom (b2i upd) (b2i ol) (b2i aid-c) (b2i nm-ok) (b2i nm-c)))
                            (r13 (ba/os-ba-install-admit-core (ri rep "sig_policy") (ri rep "n_store") (ri rep "thr_store") 0 0
                                   (b2i hr) rst (if hr (ri old "trust_class") 0) 0 pubp 0 0 (ri rep "app_svn") flr 65535
@@ -760,26 +695,28 @@
                       (if (not (and c8 r13)) (s/comm-err st0 "ERR_PERM")
                         (let* ((oid (ri ss "nop")) (fg (sfgen st0)) (now (s/uikernelstate-now-ms st0))
                                (adg (shx (cat "AOSINST2|" (str oid) "|" (str rdom) "|" aid "|" km "|" kw "|" (str (ri rep "app_svn")))))
-                               (rad (con/os-consent-admit-sys (s/uikernelstate-ledger st0) (con/CONSENT-INSTALL) 14 oid adg
+                               (rad (cad/os-consent-admit-sys (s/uikernelstate-ledger st0) (con/CONSENT-INSTALL) 14 oid adg
                                       (con/SYSTGT-STAGING) oid rdom 0 kw 14 fg 1 (s/uikernelstate-page-visible st0) now 30000)))
                           (if (res/err-p rad) (s/comm-err st0 "ERR_STATE")
                             (let* ((w1 (wm/os-wm-bump-ptr-fence (s/uikernelstate-wm st0)))
                                    (cid (con/uiadmitout-consent-id (res/ok-val rad)))
                                    (r1 (if upd (put rows aid (put (put old "updating" t) "updating_op_id" oid)) rows))
-                                   (stg (mk-stg-live (mk-stg rep oid rdom aid anm km kw iso upd smw fg cid adg) upd smw fg cid adg))
+                                   (stg (mk-stg rep oid rdom aid anm km kw iso upd smw fg cid adg))
                                    (nhwm (if upd hwm cand))
                                    (ss1 (put (put (put (put (put ss "hwm" nhwm) "nop" (fx+ oid 1)) "ss" 2) "stg" stg) "rows" r1)))
                               (s/ok-out (put-fs (s/st-set-wm (s/st-set-ledger st0 (con/uiadmitout-ledger (res/ok-val rad))) w1) "v2_store" ss1)
                                         (map "op_id" oid "reserved_dom" rdom "dom_hwm" nhwm "consent_id" cid "action_digest" adg
                                              "ptr_fence_gen" (wm/uiwm-ptr-fence-gen w1) "session_fence_gen" fg)))))))))))))))
+  ;; Cancel matching active consent and revoke any unburned stage receipt for staging map stg.
+  (def- cancel-stg-consent ((lg con/UiConsentLedger) (stg (map str any)) (now i64)) -> con/UiConsentLedger
+    (revoke-receipt-by-id (cancel-matching-consent lg (ri stg "consent_id") now) (ri stg "receipt_id")))
   ;; Clear in-flight store staging slot, cancel matching Root 18 consent, revoke any unburned stage receipt, and clear row.updating.
   (def- clear-stage ((st s/UiKernelState) (ss (map str any)) (aid str) (now i64)) -> s/UiKernelState
     (let* ((stg (get ss "stg")) (rows (get ss "rows"))
            (r1 (if (has rows aid) (put rows aid (put (put (get rows aid) "updating" nil) "updating_op_id" 0)) rows))
            (ss1 (put (put (put ss "ss" 0) "stg" (map)) "rows" r1))
-           (lg1 (revoke-receipt-by-id (cancel-matching-consent (s/uikernelstate-ledger st) (ri stg "consent_id") now)
-                                      (ri stg "receipt_id"))))
-      (put-fs (s/st-set-ledger st lg1) "v2_store" ss1)))
+           (lg1 (cancel-stg-consent (s/uikernelstate-ledger st) stg now)))
+      (put-fs-lg st lg1 "v2_store" ss1)))
   ;; Handle ui_store_present (real presentation timestamp), ui_store_consent_decide (>= 400 ms exposure delay),
   ;; and ui_store_commit (explicit typed op_id/dom, matching-stage failure cleanup, strict Root 18 op_id burn).
   (def- op-store-decide-commit ((st s/UiKernelState) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
@@ -793,10 +730,10 @@
                 (not (fx= (ri stg "sess_fgen") fg)))
             (s/comm-err st "ERR_STATE"))
            (t (let* ((pres-us (fx* now 1000))
-                     (rpr (con/os-consent-present (s/uikernelstate-ledger st) pres-us 1 1 1 1 (rs stg "action_digest") t)))
+                     (rpr (cad/os-consent-present (s/uikernelstate-ledger st) pres-us 1 1 1 1 (rs stg "action_digest") t)))
                 (if (res/err-p rpr) (s/comm-err st "ERR_STATE")
                   (let ((stg1 (put (put (put stg "presented" 1) "pres_ms" now) "pres_us" pres-us)))
-                    (s/ok-out (put-fs (s/st-set-ledger st (res/ok-val rpr)) "v2_store" (put ss "stg" stg1))
+                    (s/ok-out (put-fs-lg st (res/ok-val rpr) "v2_store" (put ss "stg" stg1))
                               (map "presented" t "presented_ms" now "op_id" (ri stg "op_id")))))))))
         ((equal op "ui_store_consent_decide")
          (let ((allow (and (fx>= (vec-len args) 1) (json-true-p (vec-ref args 0))))
@@ -814,9 +751,9 @@
                   (if (null rc) (s/comm-err (clear-stage st ss aid now) "ERR_STALE")
                     (let* ((rid (con/uireceipt-receipt-id rc))
                            (ss1 (put ss "stg" (put (put (put stg "decided" 1) "receipt_id" rid) "receipt_unused" 1))))
-                      (s/ok-out (put-fs (s/st-set-ledger st (con/uidecideout-ledger (res/ok-val dec))) "v2_store" ss1)
+                      (s/ok-out (put-fs-lg st (con/uidecideout-ledger (res/ok-val dec)) "v2_store" ss1)
                                 (map "decided" t "receipt_id" rid "op_id" (ri stg "op_id"))))))))))
-        ((or (fx< (vec-len args) 2) (not (all-fx args 0 2))) (s/comm-err st "ERR_ARG"))
+        ((or (fx< (vec-len args) 2) (not (s/args-fx-p args 0 2))) (s/comm-err st "ERR_ARG"))
         (t (let* ((sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st)))
                   (rop (vec-ref args 0)) (rdom (vec-ref args 1))
                   (match-stg (and (fx= (ri ss "ss") 2) (fx= rop (ri stg "op_id")) (fx= rdom (ri stg "dom"))))
@@ -829,7 +766,7 @@
                          (b2i (and upd hr (not (null (get old "live"))))))))
              (if (not ok9)
                (s/comm-err (if match-stg (clear-stage st ss aid now) st) "ERR_STALE")
-               (let ((rb (con/os-consent-receipt-burn (s/uikernelstate-ledger st) (ri stg "receipt_id") (ri stg "op_id") 14 fg
+               (let ((rb (cop/os-consent-receipt-burn (s/uikernelstate-ledger st) (ri stg "receipt_id") (ri stg "op_id") 14 fg
                            (rs stg "action_digest") (con/SYSTGT-STAGING) (ri stg "op_id") (ri stg "dom") 0 (rs stg "wasm_sha256") now)))
                  (if (res/err-p rb) (s/comm-err (clear-stage st ss aid now) "ERR_STALE")
                    (let ((prop (put (put (put (put (put (put stg "state" 2) "display_name" (rs stg "app_name"))
@@ -841,7 +778,7 @@
                               (tks0 (retire-toks toks (map-keys toks) aid (ri stg "dom")))
                               (ss1 (put (put (put (put (put (put (put ss "rev" nrev) "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "ss" 0) "stg" (map))
                                              "rows" (put rows aid prop)) "toks" (put tks0 (str tid) tok))))
-                         (s/ok-out (put-fs (s/st-set-ledger st (res/ok-val rb)) "v2_store" ss1)
+                         (s/ok-out (put-fs-lg st (res/ok-val rb) "v2_store" ss1)
                                    (map "committed" t "dom" (ri stg "dom") "app_id" aid "reg_rev" nrev "launch_token" tok)))))))))))))
   ;; Handle ui_store_list, ui_store_uninstall (live-p + endpoint/cap retirement + stage/token cleanup),
   ;; and ui_store_relaunch/finalize (full 6-field launch tuple, single pending token, real endpoint bind).
@@ -858,19 +795,16 @@
                   (ss0 (get-store st0)) (nrev (fx+ (ri ss0 "rev") 1))
                   (clr-stg (equal (rs (get ss0 "stg") "app_id") aid))
                   (lg0 (s/uikernelstate-ledger st0))
-                  (lg1 (if clr-stg
-                         (revoke-receipt-by-id (cancel-matching-consent lg0 (ri (get ss0 "stg") "consent_id") (s/uikernelstate-now-ms st0))
-                                               (ri (get ss0 "stg") "receipt_id"))
-                         lg0))
+                  (lg1 (if clr-stg (cancel-stg-consent lg0 (get ss0 "stg") (s/uikernelstate-now-ms st0)) lg0))
                   (rws1 (put (get ss0 "rows") aid (put (put (put (put r "state" 5) "live" nil) "updating" nil) "updating_op_id" 0)))
                   (tks1 (retire-toks (get ss0 "toks") (map-keys (get ss0 "toks")) aid rdom))
                   (ss1 (put (put (put (put (put ss0 "rev" nrev) "rows" rws1) "toks" tks1) "ss" (if clr-stg 0 (ri ss0 "ss")))
                             "stg" (if clr-stg (map) (get ss0 "stg")))))
-             (s/ok-out (put-fs (s/st-set-ledger st0 lg1) "v2_store" ss1)
+             (s/ok-out (put-fs-lg st0 lg1 "v2_store" ss1)
                        (map "uninstalled" t "app_id" aid "dom" rdom "dom_hwm" (ri ss0 "hwm") "reg_rev" nrev)))))
         ((and (fx>= (vec-len args) 1) (equal (vec-ref args 0) "finalize"))
          (if (or (fx< (vec-len args) 8) (not (fixnump (vec-ref args 1)))
-                 (not (stringp (vec-ref args 2))) (fx<= (len (vec-ref args 2)) 0) (not (all-fx args 3 8)))
+                 (not (stringp (vec-ref args 2))) (fx<= (len (vec-ref args 2)) 0) (not (s/args-fx-p args 3 8)))
            (s/comm-err st "ERR_ARG")
            (let ((tk (str (vec-ref args 1))) (wsha (vec-ref args 2)))
              (if (not (has toks tk)) (s/comm-err st "ERR_STALE")
@@ -940,12 +874,12 @@
            (v (if (fx= (fxand m 32) 32) (vec-push v "CAP-SPEAKER") v)))
       (if has-clip (vec-push v "CLIP-CAP") v)))
   ;; Locate caller's own live WINDOW surface geometry for exact (dom, gen) (strictly (x, y, w, h)).
-  (def- own-win-geom ((surfs (map i64 disp/Surface)) (ks (list i64)) (did i64) (gen i64)) -> (map str i64)
+  (def- own-win-geom ((surfs (map i64 ds/Surface)) (ks (list i64)) (did i64) (gen i64)) -> (map str i64)
     (if (null ks) (map "x" 0 "y" 0 "w" 0 "h" 0)
       (let ((sf (get surfs (car ks))))
-        (if (and (fx= (disp/surface-owner-dom sf) did) (fx= (disp/surface-owner-gen sf) gen)
-                 (fx= (disp/surface-kind sf) (ui/KIND-WINDOW)))
-          (map "x" (disp/surface-x sf) "y" (disp/surface-y sf) "w" (disp/surface-w sf) "h" (disp/surface-h sf))
+        (if (and (fx= (ds/surface-owner-dom sf) did) (fx= (ds/surface-owner-gen sf) gen)
+                 (fx= (ds/surface-kind sf) (ui/KIND-WINDOW)))
+          (map "x" (ds/surface-x sf) "y" (ds/surface-y sf) "w" (ds/surface-w sf) "h" (ds/surface-h sf))
           (own-win-geom surfs (cdr ks) did gen)))))
   ;; Self-only kernel projection ui_self_info: strictly caller's own label, active caps, and window geometry
   ;; (ZERO boot_id, ZERO global generation counters, ZERO foreign domain state; preserves V1 WO11).
@@ -962,7 +896,7 @@
                 (cm (own-cap-mask (caps/uicaptable-slots ct) hm (map-keys hm)
                                   (s/uikernelstate-boot-id st) (s/uikernelstate-now-ms st) did gen 0))
                 (caps-v (cap-mask-names cm (fx= (prof/uidomrow-holder row) 3)))
-                (surfs (disp/uidisplay-surfaces (s/uikernelstate-display st)))
+                (surfs (ds/uidisplay-surfaces (s/uikernelstate-display st)))
                 (geom (own-win-geom surfs (map-keys surfs) did gen))
                 (lbl (cat (prof/uidomrow-app-id row) " (dom=" (str did) ")")))
            (s/ok-out st (map "self_label" lbl "active_caps" caps-v "own_window_geom" geom))))))
@@ -1013,16 +947,11 @@
   (def- close-sensor-sessions ((mb med/UiMediaBroker) (sensor i64)) -> med/UiMediaBroker
     (let ((sid (find-live-sensor-sess (map-keys (med/uimediabroker-sessions mb)) (med/uimediabroker-sessions mb) sensor)))
       (if (fx<= sid 0) mb
-        (let* ((st-step (med/os-media-stop mb sid))
+        (let* ((st-step (mses/os-media-stop mb sid))
                (mb1 (med/uimediasessionstep-broker st-step))
                (sm1 (del (med/uimediabroker-sessions mb1) sid)))
           (close-sensor-sessions
-            (med/make-uimediabroker (med/uimediabroker-boot-id mb1) (med/uimediabroker-display-epoch mb1)
-                                    (med/uimediabroker-next-sess-id mb1) (med/uimediabroker-next-cmd-id mb1)
-                                    (med/uimediabroker-next-item-id mb1) (med/uimediabroker-next-enable-ep mb1)
-                                    sm1 (med/uimediabroker-sensors mb1) (med/uimediabroker-permits mb1)
-                                    (del (med/uimediabroker-queues mb1) sid) (med/uimediabroker-dma-frozen mb1)
-                                    (med/uimediabroker-speaker mb1))
+            (med/mb-set (med/mb-set mb1 5 sm1) 8 (del (med/uimediabroker-queues mb1) sid))
             sensor)))))
 
   ;; Mint real CameraCap/MicCap + open real os_media session + issue real Root-15 CapturePermit on UiKernelState.
@@ -1050,7 +979,7 @@
                   (sa (con/uiconsentledger-scanout (s/uikernelstate-ledger st)))
                   (fgen (let ((fg (con/scanoutauthority-fence-gen sa))) (if (fx> fg 0) fg 1)))
                   (mb0 (close-sensor-sessions (s/uikernelstate-media st) sensor))
-                  (or1 (med/os-media-session-open mb0 sensor dom gen slot 1 1 1 sinks lexp 300000 1 fgen now-ms)))
+                  (or1 (mses/os-media-session-open mb0 sensor dom gen slot 1 1 1 sinks lexp 300000 1 fgen now-ms)))
              (if (res/err-p or1)
                (res/Err (res/err-err or1))
                (let* ((step (res/ok-val or1)) (mb1 (med/uimediasessionstep-broker step))
@@ -1059,26 +988,30 @@
                       (slot-ep (caps/uicaprecord-slot-epoch rec))
                       (pf (s/uikernelstate-pres-facts st))
                       (fseq (let ((fs0 (s/uipresfacts-fseq pf))) (if (fx> fs0 0) (fx+ fs0 1) 1)))
-                      (eo (med/os-media-enable-and-renew
+                      (eo (mses/os-media-enable-and-renew
                             mb1 sid t t gen slot-ep slot-ep fseq now-ms
                             (med/capturepermit-enable-epoch p0) (med/capturepermit-power-epoch p0)
                             t t t t (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa) nil fgen 1000 now-ms)))
                  (if (not (med/uimediaopout-ok eo))
                    (res/Err (med/uimediaopout-detail eo))
-                   (let ((st1 (s/st-upd st (s/uikernelstate-domains st) ct1 (s/uikernelstate-display st)
-                                        (s/uikernelstate-ledger st) (med/uimediaopout-broker eo)
-                                        (s/uikernelstate-focus st) (s/uikernelstate-queues st)
-                                        (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+                   (let ((st1 (s/st-set-f (s/st-set-f st 0 ct1) 4 (med/uimediaopout-broker eo))))
                      (res/Ok (cons st1 sid))))))))))))
+
+  ;; Build 24-key CapturePermit snapshot map shared across fail-closed and live paths.
+  (def- mk-permit-snap ((cap-ok bool) (r15-ok bool) (seq-ok bool) (pv i64) (pboot i64) (bid i64)
+                        (psens i64) (sensor i64) (psid i64) (lsid i64) (psep i64) (lsep i64)
+                        (pdep i64) (dep i64) (prgen i64) (ppe i64) (lpe i64) (pexp i64) (now-ms i64)) -> (map str any)
+    (let ((jf (json/json-false)))
+      (map "ok" t "cap_granted" (if cap-ok t jf) "root15_ok" (if r15-ok t jf)
+           "permit_seqlock_ok" (if seq-ok t jf) "permit_valid" pv
+           "permit_boot" pboot "live_boot" bid "permit_sensor" psens "live_sensor" sensor
+           "permit_sess" psid "live_sess" lsid "permit_sess_ep" psep "live_sess_ep" lsep
+           "permit_disp_ep" pdep "live_disp_ep" dep "permit_rev_gen" prgen "live_rev_gen" prgen
+           "permit_power_ep" ppe "live_power_ep" lpe "permit_expires_ms" pexp "now_ms" now-ms)))
 
   ;; Fail-closed snapshot map when no live permit or sensor is active.
   (def- fail-closed-permit-snap ((bid i64) (dep i64) (sensor i64) (now-ms i64)) -> (map str any)
-    (map "ok" t "cap_granted" (json/json-false) "root15_ok" (json/json-false)
-         "permit_seqlock_ok" (json/json-false) "permit_valid" 0
-         "permit_boot" 0 "live_boot" bid "permit_sensor" 0 "live_sensor" sensor
-         "permit_sess" 0 "live_sess" 0 "permit_sess_ep" 0 "live_sess_ep" 0
-         "permit_disp_ep" 0 "live_disp_ep" dep "permit_rev_gen" 0 "live_rev_gen" 0
-         "permit_power_ep" 0 "live_power_ep" 0 "permit_expires_ms" 0 "now_ms" now-ms))
+    (mk-permit-snap nil nil nil 0 0 bid 0 sensor 0 0 0 0 0 dep 0 0 0 0 now-ms))
 
   ;; Read REAL kernel CapturePermit + CapTable + live Root 15 directly from UiKernelState (zero fabrication).
   (def os-ui-v2-media-permit-snapshot ((st s/UiKernelState) (sensor i64) (framed bool) (view-qual bool)) -> (map str any)
@@ -1132,18 +1065,12 @@
                                 (med/mediasession-sess-epoch ms) (med/sensorhwstate-power-epoch hw) dep now-ms))
                    (perm-ok (and r15-ok seqlock-ok p-read-ok (med/capturepermit-renewal-enable p)
                                  (fx= (med/capturepermit-fence-gen p) live-fgen))))
-              (map "ok" t "cap_granted" (if cap-ok t (json/json-false))
-                   "root15_ok" (if r15-ok t (json/json-false))
-                   "permit_seqlock_ok" (if seqlock-ok t (json/json-false))
-                   "permit_valid" (if perm-ok 1 0)
-                   "permit_boot" (med/capturepermit-boot-id p) "live_boot" bid
-                   "permit_sensor" (med/capturepermit-sensor p) "live_sensor" sensor
-                   "permit_sess" psid "live_sess" (med/mediasession-sess-id ms)
-                   "permit_sess_ep" (med/capturepermit-sess-epoch p) "live_sess_ep" (med/mediasession-sess-epoch ms)
-                   "permit_disp_ep" (med/capturepermit-display-epoch p) "live_disp_ep" dep
-                   "permit_rev_gen" (med/capturepermit-revocation-gen p) "live_rev_gen" (med/capturepermit-revocation-gen p)
-                   "permit_power_ep" (med/capturepermit-power-epoch p) "live_power_ep" (med/sensorhwstate-power-epoch hw)
-                   "permit_expires_ms" (med/capturepermit-expires-ms p) "now_ms" now-ms)))))))
+              (mk-permit-snap cap-ok r15-ok seqlock-ok (if perm-ok 1 0) (med/capturepermit-boot-id p) bid
+                              (med/capturepermit-sensor p) sensor psid (med/mediasession-sess-id ms)
+                              (med/capturepermit-sess-epoch p) (med/mediasession-sess-epoch ms)
+                              (med/capturepermit-display-epoch p) dep (med/capturepermit-revocation-gen p)
+                              (med/capturepermit-power-epoch p) (med/sensorhwstate-power-epoch hw)
+                              (med/capturepermit-expires-ms p) now-ms)))))))
 
   ;; Route host MediaSlotController onAuthOn / onAuthOff / onQuarantine back into the real kernel os_media broker.
   (def os-ui-v2-media-slot-report ((st s/UiKernelState) (kind str) (sensor i64))
@@ -1156,14 +1083,10 @@
          (cons st (map "ok" t "kind" "on" "sensor" sensor "permit_valid" (ri snap "permit_valid")))))
       ((equal kind "off")
        (let* ((mb1 (close-sensor-sessions (s/uikernelstate-media st) sensor))
-              (st1 (s/st-upd st (s/uikernelstate-domains st) (s/uikernelstate-caps st) (s/uikernelstate-display st)
-                             (s/uikernelstate-ledger st) mb1 (s/uikernelstate-focus st) (s/uikernelstate-queues st)
-                             (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+              (st1 (s/st-set-media st mb1)))
          (cons st1 (map "ok" t "kind" "off" "sensor" sensor "permit_revoked" t))))
       ((equal kind "quarantine")
        (let* ((mb1 (med/os-media-revoke-all-permits (s/uikernelstate-media st)))
-              (st1 (s/st-upd st (s/uikernelstate-domains st) (s/uikernelstate-caps st) (s/uikernelstate-display st)
-                             (s/uikernelstate-ledger st) mb1 (s/uikernelstate-focus st) (s/uikernelstate-queues st)
-                             (s/uikernelstate-gestures st) (s/uikernelstate-next-id st))))
+              (st1 (s/st-set-media st mb1)))
          (cons st1 (map "ok" t "kind" "quarantine" "sensor" sensor "quarantined" t))))
       (t (cons st (map "ok" (json/json-false) "code" "ERR_ARG" "detail" "unknown slot report kind"))))))

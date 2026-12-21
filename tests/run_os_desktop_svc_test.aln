@@ -2576,7 +2576,47 @@
               (fx= (wm/uiwm-focused-sid (svc/uikernelstate-wm st-after)) 0))
          "WATCHDOG-MONO-AND-SUB-REVOKE-SCRUB: monotonic regression, 61-bit span, and supervised-tab focus/resv/outbound/WM scrub" t)))
 
-;; Entry point: runs all 21 osh-3 + V2 verification groups.
+;; Build a depth-n nested map {"a": ... "leaf40" ...} for delegated-response serialization testing.
+(def- mk-nested-map ((n i64)) -> any
+  (if (fx<= n 0) "leaf40" (map "a" (mk-nested-map (fx- n 1)))))
+
+;; Synthetic delegated OsDriver trap returning a depth-40 nested map.
+(def- deep-ref-trap ((st any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+  (y/os-ok st (mk-nested-map 40)))
+
+;; Synthetic delegated OsDriver drain returning empty effects.
+(def- deep-ref-drain ((st any)) -> (vec any)
+  (vec st (vec)))
+
+;; Regression: delegated OsDriver reply at depth 40 (> 32, < 128) is preserved without null truncation,
+;; and oversized op tokens (> 36 B) are cleanly rejected by in-pipe-set-p and os-ui-service-k-exec.
+(def- test-delegated-depth-and-pipe-cap () -> bool !io
+  (let* ((deep-ref (y/make-osdriver "deep-ref" 127 deep-ref-trap deep-ref-drain))
+         (st1 (svc/os-ui-svc-with-ref-state (unlocked-kst-bid 1 nil 1000) (cons deep-ref nil)))
+         (sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1)))
+         (sv1 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "ep-br" 1 5 1 8)))
+         (p5 (y/make-principal 1 "alien-browser" 1))
+         (ex1 (uisvc/os-ui-service-k-exec sv1 (uisvc/make-uienvelope "ep-br" 1 p5 1 "{\"op\":\"fs_stat\",\"args\":[]}" 0 nil)))
+         (js1 (uisvc/uiexecout-json ex1))
+         (long-op "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (ex2 (uisvc/os-ui-service-k-exec (uisvc/uiexecout-svc ex1)
+                                          (uisvc/make-uienvelope "ep-br" 1 p5 2 (cat "{\"op\":\"" long-op "\",\"args\":[]}") 0 nil)))
+         (js2 (uisvc/uiexecout-json ex2))
+         (st-v0 (svcs/st-set-draw st1 7 t nil nil))
+         (pr-vb (svc/os-ui-svc-host-prefilter st-v0 "host" "ui_host_vblank" (vec "rejected")))
+         (st-vb (car pr-vb)))
+    (chk (and (fx>= (string-find js1 "\"leaf40\"" 0) 0)
+              (fx< (string-find js1 "null" 0) 0)
+              (not (svcs/in-pipe-set-p long-op "|clock_now|sched_yield|"))
+              (fx>= (string-find js2 "ERR_RIGHTS" 0) 0)
+              (not (svc/uikernelstate-recompose-needed st-v0))
+              (svc/uikernelstate-recompose-needed st-vb)
+              (fx= (svc/uikernelstate-pending-draw-id st-vb) 7)
+              (svc/uikernelstate-pending-draw-written st-vb)
+              (not (svc/uikernelstate-pending-draw-settled st-vb)))
+         "DELEGATED-DEPTH40-AND-PIPE-CAP: depth-40 delegated reply preserved, oversized op rejected & vblank-rejected sets recompose-needed" t)))
+
+;; Entry point: runs all 22 osh-3 + V2 verification groups.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let* ((ok t)
          (ok (and (test-keystore-fixture) ok))
@@ -2599,8 +2639,9 @@
          (ok (and (test-v2-wm-media-hardening) ok))
          (ok (and (test-v2-seeded-property-fuzz) ok))
          (ok (and (test-v2-r472-security-regressions) ok))
-         (ok (and (test-watchdog-mono-regression-and-sub-revoke-scrub) ok)))
+         (ok (and (test-watchdog-mono-regression-and-sub-revoke-scrub) ok))
+         (ok (and (test-delegated-depth-and-pipe-cap) ok)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_svc_test: all 21 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11, V2-TERM-MIC, V2-WM-MEDIA-HARDENING, V2-SEEDED-FUZZ, V2-R472 and WATCHDOG-SUB-REVOKE groups OK")
+      (progn (print "[PASS] run_os_desktop_svc_test: all 22 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332, V2-WATCHDOG, V2-TERM-WO11, V2-TERM-MIC, V2-WM-MEDIA-HARDENING, V2-SEEDED-FUZZ, V2-R472, WATCHDOG-SUB-REVOKE and DELEGATED-DEPTH40 groups OK")
              0)
       1)))

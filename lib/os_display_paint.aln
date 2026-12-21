@@ -568,6 +568,18 @@
     (let* (((b1 !u8-vec) (fill-rect! buf bw bh x y w h 220080127 clip)))
       (stroke-rect! b1 bw bh x y w h 2 524703487 clip)))
 
+  ;; Draw one symmetric bracket pair (( )) around (cx, cy) clipped below strip-h.
+  (def- draw-bracket-pair! ((buf !u8-vec) (bw i64) (bh i64) (sh i64) (cx i64) (cy i64)
+                            (dx i64) (dy i64) (arm i64) (col i64)) -> !u8-vec
+    (let* ((lx (fx- cx dx)) (rx (fx+ cx (fx- dx 4))) (rx-arm (fx+ cx (fx- dx arm)))
+           (ty (fx- cy dy)) (by (fx+ cy (fx- dy 4))) (h (fx* dy 2))
+           ((b1 !u8-vec) (fill-rect-c! buf bw bh lx ty 4 h col 0 sh bw bh))
+           ((b2 !u8-vec) (fill-rect-c! b1 bw bh lx ty arm 4 col 0 sh bw bh))
+           ((b3 !u8-vec) (fill-rect-c! b2 bw bh lx by arm 4 col 0 sh bw bh))
+           ((b4 !u8-vec) (fill-rect-c! b3 bw bh rx ty 4 h col 0 sh bw bh))
+           ((b5 !u8-vec) (fill-rect-c! b4 bw bh rx-arm ty arm 4 col 0 sh bw bh)))
+      (fill-rect-c! b5 bw bh rx-arm by arm 4 col 0 sh bw bh)))
+
   ;; Draw zero-alloc Obsidian Bioluminescence wallpaper bands and subtle centered (( )) emblem below the strip.
   (def- draw-wallpaper-motif! ((buf !u8-vec) (bw i64) (bh i64) (sh i64)) -> !u8-vec
     (let* ((avail (fx- bh sh))
@@ -581,22 +593,16 @@
            ((b2 !u8-vec) (fill-rect-c! b1 bw bh 0 y1 bw bh0 135667711 0 sh bw bh))
            ((b3 !u8-vec) (fill-rect-c! b2 bw bh 0 y2 bw bh0 169682943 0 sh bw bh))
            ((b4 !u8-vec) (fill-rect-c! b3 bw bh 0 y3 bw (fx- bh y3) 203632639 0 sh bw bh))
-           ;; Outer (( )) brackets in #113440 (288637183)
-           ((b5 !u8-vec) (fill-rect-c! b4 bw bh (fx- cx 56) (fx- cy 42) 4 84 288637183 0 sh bw bh))
-           ((b6 !u8-vec) (fill-rect-c! b5 bw bh (fx- cx 56) (fx- cy 42) 16 4 288637183 0 sh bw bh))
-           ((b7 !u8-vec) (fill-rect-c! b6 bw bh (fx- cx 56) (fx+ cy 38) 16 4 288637183 0 sh bw bh))
-           ((b8 !u8-vec) (fill-rect-c! b7 bw bh (fx+ cx 52) (fx- cy 42) 4 84 288637183 0 sh bw bh))
-           ((b9 !u8-vec) (fill-rect-c! b8 bw bh (fx+ cx 40) (fx- cy 42) 16 4 288637183 0 sh bw bh))
-           ((b10 !u8-vec) (fill-rect-c! b9 bw bh (fx+ cx 40) (fx+ cy 38) 16 4 288637183 0 sh bw bh))
-           ;; Inner (( )) brackets in #164452 (373576447)
-           ((b11 !u8-vec) (fill-rect-c! b10 bw bh (fx- cx 34) (fx- cy 28) 4 56 373576447 0 sh bw bh))
-           ((b12 !u8-vec) (fill-rect-c! b11 bw bh (fx- cx 34) (fx- cy 28) 12 4 373576447 0 sh bw bh))
-           ((b13 !u8-vec) (fill-rect-c! b12 bw bh (fx- cx 34) (fx+ cy 24) 12 4 373576447 0 sh bw bh))
-           ((b14 !u8-vec) (fill-rect-c! b13 bw bh (fx+ cx 30) (fx- cy 28) 4 56 373576447 0 sh bw bh))
-           ((b15 !u8-vec) (fill-rect-c! b14 bw bh (fx+ cx 22) (fx- cy 28) 12 4 373576447 0 sh bw bh))
-           ((b16 !u8-vec) (fill-rect-c! b15 bw bh (fx+ cx 22) (fx+ cy 24) 12 4 373576447 0 sh bw bh)))
+           ((b5 !u8-vec) (draw-bracket-pair! b4 bw bh sh cx cy 56 42 16 288637183))
+           ((b6 !u8-vec) (draw-bracket-pair! b5 bw bh sh cx cy 34 28 12 373576447)))
       ;; Subtle glowing core dot in #1c5d6b (475884543)
-      (fill-rect-c! b16 bw bh (fx- cx 6) (fx- cy 6) 12 12 475884543 0 sh bw bh)))
+      (fill-rect-c! b6 bw bh (fx- cx 6) (fx- cy 6) 12 12 475884543 0 sh bw bh)))
+
+  ;; Draw one 24x24 TCB title-bar control button.
+  (def- draw-decor-btn! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (cy i64) (bg i64) (fg i64)
+                         (glyph str) (clip (vec i64))) -> !u8-vec
+    (let (((b1 !u8-vec) (fill-rect! buf bw bh x cy 24 24 bg clip)))
+      (draw-text! b1 bw bh (sat-add x 8) (sat-add cy 4) glyph fg clip)))
 
   ;; Draw a window's 28 px TCB title bar: trust mark, owner name and the three 24x24 controls matching
   ;; disp/os-display-decor-control-at (minimize at w-84, maximize at w-56, close at w-28).
@@ -612,16 +618,12 @@
              (cls-bg (if focused 2668771839 1276978431))
              (cy (sat-add ty 2))
              ((b1 !u8-vec) (fill-rect! buf bw bh wx ty ww (disp/UI-TITLE-H) bg clip))
-             ((b1a !u8-vec) (if focused
-                              (fill-rect! b1 bw bh wx (sat-add ty 26) ww 2 768917503 clip)
-                              (fill-rect! b1 bw bh wx (sat-add ty 27) ww 1 473845247 clip)))
+             ((b1a !u8-vec) (fill-rect! b1 bw bh wx (sat-add ty (if focused 26 27)) ww (if focused 2 1)
+                                        (if focused 768917503 473845247) clip))
              ((b2 !u8-vec) (draw-text! b1a bw bh (sat-add wx 8) (sat-add ty 6) (cat mark " " name) fg clip))
-             ((b3 !u8-vec) (fill-rect! b2 bw bh (sat-add wx-end -84) cy 24 24 btn-bg clip))
-             ((b4 !u8-vec) (draw-text! b3 bw bh (sat-add wx-end -76) (sat-add cy 4) "_" fg clip))
-             ((b5 !u8-vec) (fill-rect! b4 bw bh (sat-add wx-end -56) cy 24 24 btn-bg clip))
-             ((b6 !u8-vec) (draw-text! b5 bw bh (sat-add wx-end -48) (sat-add cy 4) "#" fg clip))
-             ((b7 !u8-vec) (fill-rect! b6 bw bh (sat-add wx-end -28) cy 24 24 cls-bg clip)))
-        (draw-text! b7 bw bh (sat-add wx-end -20) (sat-add cy 4) "X" fg clip))))
+             ((b3 !u8-vec) (draw-decor-btn! b2 bw bh (sat-add wx-end -84) cy btn-bg fg "_" clip))
+             ((b4 !u8-vec) (draw-decor-btn! b3 bw bh (sat-add wx-end -56) cy btn-bg fg "#" clip)))
+        (draw-decor-btn! b4 bw bh (sat-add wx-end -28) cy cls-bg fg "X" clip))))
 
   ;; Draw the 2 px border and top-left owner corner tag for a KIND-SUB owned by a different domain than its root
   ;; window (Section 5.2).
@@ -1422,15 +1424,14 @@
     (let ((bw (uiframebuffer-w fb)) (bh (uiframebuffer-h fb)) (px (uiframebuffer-pixels fb)))
       (if (or (not (dims-ok-p bw bh)) (not (fx= (u8-vec-len px) (fxshl (fx* bw bh) 2))))
         fb
-        (let* ((clip (vec 0 0 bw bh))
-               (tclip (vec (max-i 0 x) (max-i 0 y) (add-clamp-hi x 112 bw) (add-clamp-hi y 112 bh)))
+        (let* ((tclip (vec (max-i 0 x) (max-i 0 y) (add-clamp-hi x 112 bw) (add-clamp-hi y 112 bh)))
                (bg (if selected 256658687 220146175))
                (nlen (len name))
                (line1 (if (fx> nlen 12) (sub name 0 12) name))
                (line2 (if (fx> nlen 12) (sub name 12 nlen) ""))
                ((b0 !u8-vec) (u8-vec-make (u8-vec-len px) 255))
                ((b1 !u8-vec) (u8-vec-blit-2d b0 0 (fxshl bw 2) px 0 (fxshl bw 2) (fxshl bw 2) bh))
-               ((b2 !u8-vec) (fill-rect! b1 bw bh x y 112 112 bg clip))
+               ((b2 !u8-vec) (fill-rect! b1 bw bh x y 112 112 bg tclip))
                ((b2a !u8-vec) (stroke-rect! b2 bw bh x y 112 112 (if selected 2 1)
                                             (if selected 1592448255 524440319) tclip))
                ((b3 !u8-vec) (if (fx= (len icon-rgba) (fx* (fx* 96 96) 4))
