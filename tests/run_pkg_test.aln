@@ -3396,7 +3396,8 @@
     (run-modes repo-dir alien "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none"
       "tests/dw/dw_nimble_codec_test.aln" (list "--strict-types" "--caps" "none") "DW_NIMBLE_OK ALL_TESTS_PASSED"
       (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")
+    (run-modes-call repo-dir alien "dw GPU pure-aln Gate S PTX structure & ptxas" "tests/dw/dw_gpu_pure_aln_ptxas_test.aln" nil "xa-cli-main" nil "GATE_S_STRUCTURE_PASS:" (list 'o2))))
 
 ;; Section media: the mobile media runner, which builds and runs every tests/media suite itself, always in the fast tier
 ;; (--fast wins over an inherited MEDIA_TIER=full; the full tier runs through `MEDIA_TIER=full make test-media`). It

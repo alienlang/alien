@@ -1,0 +1,547 @@
+#!/usr/bin/env alien-run
+;;; Pure-Alien fail-closed OSS hygiene gate for Pure-Alien AlienDW-GPU.
+;;; Scans base-to-HEAD committed delta, working-tree diff, untracked files, AND every path
+;;; listed in optional --staging-manifest / --staging-dir (requiring SHA256SUMS), requiring
+;;; ALIEN_FORBIDDEN_TOKENS_FILE matching --denylist-sha256, and asserting 0 forbidden tokens,
+;;; 0 em dashes, 0 non-ASCII bytes (>= 128), 0 Markdown/HTML tables (including pipe-less GFM),
+;;; and 0 modifications/renames touching frozen paths (ext/, src/, lib/ml/, tools/, README.md).
+
+(import str :as s)
+(import sh :as sh)
+(import crypto :as sha)
+
+;; Helper for non-empty-lines.
+(def- non-empty-lines-go ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((tline (s/trim (car xs))))
+      (if (fx= (len tline) 0)
+        (non-empty-lines-go (cdr xs) acc)
+        (non-empty-lines-go (cdr xs) (cons tline acc))))))
+
+;; Splits non-empty trimmed lines from text.
+(def- non-empty-lines ((txt str)) -> (list str)
+  (non-empty-lines-go (s/split-lines txt) nil))
+
+;; Deduplicates a list of file paths preserving order.
+(def- dedup-paths ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((p (car xs)))
+      (if (not (null (get seen p)))
+        (dedup-paths (cdr xs) seen acc)
+        (dedup-paths (cdr xs) (put seen p t) (cons p acc))))))
+
+;; Checks whether flag name is supported.
+(def- known-flag-p ((k str)) -> bool
+  (or (equal k "--repo")
+      (equal k "--base")
+      (equal k "--denylist-sha256")
+      (equal k "--staging-manifest")
+      (equal k "--staging-dir")))
+
+;; Fail-closed CLI flag parser: rejects unknown flags and dangling flags without values.
+(def- parse-flags ((args (list str)) (m (map str str))) -> (map str str)
+  (if (null args)
+    m
+    (let ((k (car args)))
+      (cond
+        ((not (known-flag-p k))
+         (error (cat "check_dw_hygiene: unknown or unexpected argument: " k)))
+        ((null (cdr args))
+         (error (cat "check_dw_hygiene: missing value for flag " k " (fail-closed)")))
+        (t
+         (let ((v (car (cdr args))))
+           (if (or (fx= (len v) 0) (s/starts-with v "--"))
+             (error (cat "check_dw_hygiene: missing value for flag " k " (fail-closed)"))
+             (parse-flags (cdr (cdr args)) (put m k v)))))))))
+
+;; Runs a git subcommand inside repo-dir (with core.quotepath=false) and fails closed on non-zero exit.
+(def- run-git! ((repo str) (subargs (list (? str)))) -> str (!io !fs !exec !try)
+  (let* ((argv (cons "git" (cons "-C" (cons repo (cons "-c" (cons "core.quotepath=false" (cons "--no-optional-locks" subargs)))))))
+         (res (sh/exec-cmd argv nil))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (not (fx= rc 0))
+      (error (cat "check_dw_hygiene: git failed (" (str rc) "): " (str argv) "\n" err))
+      out)))
+
+;; Strips optional surrounding double quotes from a git path token.
+(def- unquote-path ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (fx>= n 2) (fx= (byte p 0) 34) (fx= (byte p (fx- n 1)) 34))
+      (sub p 1 (fx- n 1))
+      p)))
+
+;; Strips trailing CR from a raw line without trimming leading porcelain status columns.
+(def- strip-cr ((ln str)) -> str
+  (let ((n (len ln)))
+    (if (and (fx> n 0) (fx= (byte ln (fx- n 1)) 13))
+      (sub ln 0 (fx- n 1))
+      ln)))
+
+;; Extracts all paths from `git status --porcelain`, including BOTH endpoints of renames (`old -> new`).
+(def- parse-porcelain-paths ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (strip-cr (car lines))))
+      (if (fx<= (len ln) 3)
+        (parse-porcelain-paths (cdr lines) acc)
+        (let* ((rest (sub ln 3 (len ln)))
+               (arrow (string-find rest " -> " 0)))
+          (if (fx>= arrow 0)
+            (let ((old-p (unquote-path (sub rest 0 arrow)))
+                  (new-p (unquote-path (sub rest (fx+ arrow 4) (len rest)))))
+              (parse-porcelain-paths (cdr lines) (cons new-p (cons old-p acc))))
+            (parse-porcelain-paths (cdr lines) (cons (unquote-path rest) acc))))))))
+
+;; Checks whether a path violates the frozen directory allowlist.
+(def- frozen-path-p ((p str)) -> bool
+  (or (s/starts-with p "ext/")
+      (s/starts-with p "src/")
+      (s/starts-with p "lib/ml/")
+      (s/starts-with p "tools/")
+      (equal p "README.md")))
+
+;; Checks whether any forbidden token (case-insensitive) appears in lowercased content.
+(def- check-tokens ((path str) (low str) (toks (list str))) -> (list str)
+  (if (null toks)
+    nil
+    (let* ((tok (car toks))
+           (rest (check-tokens path low (cdr toks))))
+      (if (s/contains low tok)
+        (cons (cat path ": forbidden token '" tok "'") rest)
+        rest))))
+
+;; Returns the first byte offset with byte >= 128, or -1 when text is strictly 7-bit ASCII.
+(def- first-non-ascii ((txt str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx>= (byte txt i) 128) i)
+    (t (first-non-ascii txt (fx+ i 1) n))))
+
+;; Checks that bytes [i, end) consist exclusively of >= 1 hyphens ('-').
+(def- gfm-cell-dashes-p ((s str) (i i64) (end i64) (dashes i64)) -> bool
+  (cond
+    ((fx>= i end) (fx>= dashes 1))
+    ((fx= (byte s i) 45) (gfm-cell-dashes-p s (fx+ i 1) end (fx+ dashes 1)))
+    (t nil)))
+
+;; Checks whether one trimmed pipe-separated cell is a valid GFM delimiter cell (:?-+(:)?).
+(def- gfm-delim-cell-p ((cell str)) -> bool
+  (let* ((c (s/trim cell))
+         (n (len c)))
+    (if (fx= n 0)
+      nil
+      (let* ((lo (if (fx= (byte c 0) 58) 1 0))
+             (hi (if (and (fx> n lo) (fx= (byte c (fx- n 1)) 58)) (fx- n 1) n)))
+        (gfm-cell-dashes-p c lo hi 0)))))
+
+;; Checks all cells in a candidate GFM delimiter row.
+(def- all-gfm-delim-cells-p ((cells (list str))) -> bool
+  (cond
+    ((null cells) t)
+    ((gfm-delim-cell-p (car cells)) (all-gfm-delim-cells-p (cdr cells)))
+    (t nil)))
+
+;; Checks whether line is a GFM table delimiter row (with or without outer pipes).
+(def- gfm-delim-row-p ((tl str)) -> bool
+  (if (or (not (s/contains tl "|")) (not (s/contains tl "-")))
+    nil
+    (let* ((s1 (if (s/starts-with tl "|") (sub tl 1 (len tl)) tl))
+           (s2 (if (s/ends-with s1 "|") (sub s1 0 (fx- (len s1) 1)) s1))
+           (cells (s/split-str s2 "|")))
+      (and (not (null cells))
+           (all-gfm-delim-cells-p cells)))))
+
+;; Detects Markdown tables with outer pipes OR pipe-less GFM (header with '|' + delimiter row).
+(def- has-md-table-go ((lines (list str)) (prev-has-pipe bool)) -> bool
+  (if (null lines)
+    nil
+    (let* ((tl (s/trim (car lines)))
+           (outer-pipe (and (fx>= (len tl) 3) (s/starts-with tl "|") (s/ends-with tl "|")))
+           (gfm-pair (and prev-has-pipe (gfm-delim-row-p tl))))
+      (if (or outer-pipe gfm-pair)
+        t
+        (has-md-table-go (cdr lines) (and (fx> (len tl) 0) (s/contains tl "|")))))))
+
+;; Checks Markdown tables in .md files.
+(def- has-md-table-line ((lines (list str))) -> bool
+  (has-md-table-go lines nil))
+
+;; Checks whether a string is a 64-character lowercase/uppercase hex SHA-256 digest.
+(def- hex-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 70))
+      (and (fx>= b 97) (fx<= b 102))))
+
+(def- hex64-loop ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i 64) t)
+    ((hex-byte-p (byte s i)) (hex64-loop s (fx+ i 1)))
+    (t nil)))
+
+(def- hex64-p ((s str)) -> bool
+  (and (fx= (len s) 64) (hex64-loop s 0)))
+
+;; Strips trailing slashes (keeping "/" intact) so symlink checks cannot be bypassed via trailing "/".
+(def- strip-trailing-slashes ((p str)) -> str
+  (if (and (fx> (len p) 1) (s/ends-with p "/"))
+    (strip-trailing-slashes (sub p 0 (fx- (len p) 1)))
+    p))
+
+;; Splits NUL-separated output without trimming any filename bytes.
+(def- split-nul-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let ((z (string-find s (bytes-byte 0) pos)))
+      (if (fx< z 0)
+        (reverse (cons (sub s pos n) acc))
+        (split-nul-loop s (fx+ z 1) n (cons (sub s pos z) acc))))))
+
+;; Splits newline-separated lines preserving exact filename whitespace (only dropping empty lines and trailing CR).
+(def- raw-non-empty-lines-loop ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((t1 (strip-cr (car xs))))
+      (if (fx> (len t1) 0)
+        (raw-non-empty-lines-loop (cdr xs) (cons t1 acc))
+        (raw-non-empty-lines-loop (cdr xs) acc)))))
+
+(def- has-ctrl-byte-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((b (byte s i)))
+      (if (or (fx< b 32) (fx= b 127)) t (has-ctrl-byte-loop s (fx+ i 1) n)))))
+
+(def- ws-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Checks that a relative path is strictly canonical, has no control chars or outer whitespace, and cannot escape staging-dir.
+(def- safe-rel-path-p ((rel str)) -> bool
+  (let ((n (len rel)))
+    (and (fx> n 0)
+         (not (ws-byte-p (byte rel 0)))
+         (not (ws-byte-p (byte rel (fx- n 1))))
+         (not (has-ctrl-byte-loop rel 0 n))
+         (not (s/starts-with rel "/"))
+         (not (s/ends-with rel "/"))
+         (not (s/contains rel "//"))
+         (not (s/contains rel "\\"))
+         (not (equal rel "."))
+         (not (s/starts-with rel "./"))
+         (not (s/ends-with rel "/."))
+         (not (s/contains rel "/./"))
+         (not (equal rel ".."))
+         (not (s/starts-with rel "../"))
+         (not (s/ends-with rel "/.."))
+         (not (s/contains rel "/../")))))
+
+;; Walks staging-dir without following symlinks (`find -P -printf '%y\t%P\0'`), rejecting symlinks/special/unlisted/frozen paths.
+(def- walk-staging-entries! ((sdir str) (recs (list str)) (fset (map str bool)) (flist (list str))) -> (pair (map str bool) (list str)) (!try)
+  (if (null recs)
+    (cons fset (reverse flist))
+    (let* ((ln (car recs))
+           (tb (string-find ln "\t" 0)))
+      (if (fx< tb 1)
+        (error (cat "check_dw_hygiene: malformed find entry in " sdir ": " ln))
+        (let ((kind (sub ln 0 tb))
+              (rel (sub ln (fx+ tb 1) (len ln))))
+          (cond
+            ((equal kind "d")
+             (if (not (safe-rel-path-p rel))
+               (error (cat "check_dw_hygiene: unsafe directory in " sdir ": " rel))
+               (walk-staging-entries! sdir (cdr recs) fset flist)))
+            ((equal kind "f")
+             (cond
+               ((not (safe-rel-path-p rel))
+                (error (cat "check_dw_hygiene: unsafe staged file path in " sdir ": " rel)))
+               ((equal rel "SHA256SUMS")
+                (walk-staging-entries! sdir (cdr recs) fset flist))
+               ((frozen-path-p rel)
+                (error (cat "check_dw_hygiene: frozen path present in staging-dir " sdir ": " rel)))
+               (t
+                (walk-staging-entries! sdir (cdr recs) (put fset rel t) (cons rel flist)))))
+            (t
+             (error (cat "check_dw_hygiene: symlink or non-regular entry (" kind ") in staging-dir " sdir ": " rel)))))))))
+
+;; Checks that every regular file under staging-dir (other than SHA256SUMS) is listed in SHA256SUMS.
+(def- assert-all-listed! ((sdir str) (flist (list str)) (listed (map str bool))) -> bool (!try)
+  (cond
+    ((null flist) t)
+    ((null (get listed (car flist)))
+     (error (cat "check_dw_hygiene: unlisted file in staging-dir " sdir ": " (car flist))))
+    (t (assert-all-listed! sdir (cdr flist) listed))))
+
+;; Parses and verifies every entry in <staging-dir>/SHA256SUMS without trimming filenames (fail-closed).
+(def- verify-staging-sums! ((sdir str) (lines (list str)) (fset (map str bool))
+                            (listed (map str bool)) (acc (list str))) -> (pair (map str bool) (list str)) (!fs !try)
+  (if (null lines)
+    (cons listed (reverse acc))
+    (let ((ln (car lines)))
+      (if (fx< (len ln) 67)
+        (error (cat "check_dw_hygiene: malformed SHA256SUMS line in " sdir ": " ln))
+        (let* ((hex (sub ln 0 64))
+               (sep2 (sub ln 64 66))
+               (rel (sub ln 66 (len ln))))
+          (cond
+            ((not (or (equal sep2 "  ") (equal sep2 " *")))
+             (error (cat "check_dw_hygiene: malformed SHA256SUMS separator in " sdir ": " ln)))
+            ((not (hex64-p hex))
+             (error (cat "check_dw_hygiene: invalid SHA-256 digest in " sdir "/SHA256SUMS: " hex)))
+            ((not (safe-rel-path-p rel))
+             (error (cat "check_dw_hygiene: non-canonical or unsafe path in " sdir "/SHA256SUMS: " rel)))
+            ((frozen-path-p rel)
+             (error (cat "check_dw_hygiene: frozen path in " sdir "/SHA256SUMS: " rel)))
+            ((null (get fset rel))
+             (error (cat "check_dw_hygiene: SHA256SUMS entry is missing or not a confined regular file in " sdir ": " rel)))
+            ((not (null (get listed rel)))
+             (error (cat "check_dw_hygiene: duplicate SHA256SUMS entry in " sdir ": " rel)))
+            (t
+             (let* ((full (cat sdir "/" rel))
+                    (got (sha/sha256-hex (read-file full))))
+               (if (not (equal (string-downcase got) (string-downcase hex)))
+                 (error (cat "check_dw_hygiene: SHA-256 mismatch for " full ": got " got " expected " hex))
+                 (verify-staging-sums! sdir (cdr lines) fset (put listed rel t) (cons full acc)))))))))))
+
+(def- has-dot-seg-p ((p str)) -> bool
+  (or (equal p ".")
+      (equal p "..")
+      (s/starts-with p "./")
+      (s/starts-with p "../")
+      (s/ends-with p "/.")
+      (s/ends-with p "/..")
+      (s/contains p "/./")
+      (s/contains p "/../")))
+
+;; Validates --staging-dir is a canonical non-symlink directory (rejecting /., /.., or symlink ancestors),
+;; contains zero symlinks/unlisted/frozen/unsafe files, and matches SHA256SUMS.
+(def- load-staging-dir! ((raw-sdir str)) -> (list str) (!io !fs !exec !try)
+  (if (fx= (len raw-sdir) 0)
+    nil
+    (let ((sdir (strip-trailing-slashes raw-sdir)))
+      (if (has-dot-seg-p sdir)
+        (error (cat "check_dw_hygiene: --staging-dir must not contain '.' or '..' components: " raw-sdir))
+        (let* ((rchk (sh/exec-cmd (list "find" "-P" sdir "-maxdepth" "0" "-printf" "%y") nil))
+               (rrc (at rchk 0))
+               (rtype (at rchk 1))
+               (rpe (sh/exec-cmd (list "realpath" "-e" sdir) nil))
+               (rps (sh/exec-cmd (list "realpath" "-m" "-s" sdir) nil)))
+          (cond
+            ((or (not (fx= rrc 0)) (not (equal rtype "d")))
+             (error (cat "check_dw_hygiene: --staging-dir must be a real non-symlink directory (got type='" rtype "'): " raw-sdir)))
+            ((or (not (fx= (at rpe 0) 0)) (not (fx= (at rps 0) 0))
+                 (not (equal (s/trim (at rpe 1)) (s/trim (at rps 1)))))
+             (error (cat "check_dw_hygiene: --staging-dir resolves through a symlink: " raw-sdir)))
+            (t
+             (let* ((fres (sh/exec-cmd (list "find" "-P" sdir "-mindepth" "1" "-printf" "%y\t%P\\0") nil))
+                    (frc (at fres 0))
+                    (fout (at fres 1))
+                    (ferr (at fres 2)))
+               (if (not (fx= frc 0))
+                 (error (cat "check_dw_hygiene: find failed on --staging-dir " sdir ": " ferr))
+                 (let* ((recs (split-nul-loop fout 0 (len fout) nil))
+                        (walk (walk-staging-entries! sdir recs (map) nil))
+                        (fset (car walk))
+                        (flist (cdr walk))
+                        (sums-path (cat sdir "/SHA256SUMS")))
+                   (if (not (sh/file-p sums-path))
+                     (error (cat "check_dw_hygiene: missing SHA256SUMS in --staging-dir: " sdir " (fail-closed)"))
+                     (let ((lines (raw-non-empty-lines-loop (s/split-lines (read-file sums-path)) nil)))
+                       (if (null lines)
+                         (error (cat "check_dw_hygiene: empty SHA256SUMS in --staging-dir: " sdir " (fail-closed)"))
+                         (let* ((ver (verify-staging-sums! sdir lines fset (map) nil))
+                                (listed (car ver))
+                                (paths (cdr ver)))
+                           (assert-all-listed! sdir flist listed)
+                           paths))))))))))))))
+
+;; Builds a membership map from a list of strings.
+(def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))
+
+;; Checks added '+' lines in unified diff text for any non-ASCII byte (>= 128).
+(def- scan-added-diff-ascii ((rel str) (lines (list str))) -> (list str)
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln "+") (not (s/starts-with ln "+++ ")))
+        (let ((na (first-non-ascii ln 1 (len ln))))
+          (if (fx>= na 0)
+            (list (cat rel ": non-ASCII byte " (str (byte ln na)) " (>= 128) in added line"))
+            (scan-added-diff-ascii rel (cdr lines))))
+        (scan-added-diff-ascii rel (cdr lines))))))
+
+;; Scans one file for forbidden tokens, em dashes, non-ASCII bytes (>= 128), and Markdown/HTML tables.
+;; Enforces full-file byte-level ASCII on all new/untracked/staged files, and added-line ASCII on pre-existing modified files.
+(def- scan-file ((repo str) (base str) (rel str) (is-new bool) (toks (list str))) -> (list str) (!io !fs !exec !try)
+  (let* ((full (if (s/starts-with rel "/") rel (cat repo "/" rel))))
+    (if (not (sh/file-p full))
+      (list (cat rel ": unreadable or missing path"))
+      (let* ((txt (read-file full))
+             (low (string-downcase txt))
+             (e1 (check-tokens rel low toks))
+             (em (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148)))
+             (e2 (if (s/contains txt em)
+                   (cons (cat rel ": em dash U+2014 found") e1)
+                   e1))
+             (e3 (if is-new
+                   (let ((na (first-non-ascii txt 0 (len txt))))
+                     (if (fx>= na 0)
+                       (cons (cat rel ": non-ASCII byte " (str (byte txt na)) " (>= 128) at offset " (str na)) e2)
+                       e2))
+                   (let ((diff-txt (run-git! repo (list "diff" "-U0" base "--" rel))))
+                     (append (scan-added-diff-ascii rel (s/split-lines diff-txt)) e2))))
+             (is-md (s/ends-with (string-downcase rel) ".md"))
+             (html-tbl (cat "<" "table"))
+             (e4 (if (or (s/contains low html-tbl)
+                         (and is-md (has-md-table-line (s/split-lines txt))))
+                   (cons (cat rel ": Markdown/HTML table found") e3)
+                   e3)))
+        e4))))
+
+;; Collects all modified/renamed paths (both endpoints) for frozen-path enforcement.
+(def- collect-frozen-paths ((repo str) (base str) (manifest-files (list str))) -> (list str) (!io !fs !exec !try)
+  (let* ((c1 (non-empty-lines (run-git! repo (list "diff" "--no-renames" "--name-only" (cat base "..HEAD")))))
+         (c2 (non-empty-lines (run-git! repo (list "diff" "--no-renames" "--name-only" "HEAD"))))
+         (c3 (parse-porcelain-paths (s/split-lines (run-git! repo (list "status" "--porcelain"))) nil))
+         (all (append c1 (append c2 (append c3 manifest-files)))))
+    (dedup-paths all (map) nil)))
+
+;; Collects all new/untracked/staged paths that require full-file byte-level ASCII enforcement.
+(def- collect-new-set ((repo str) (base str) (manifest-files (list str)) (staged-files (list str))) -> (map str bool) (!io !fs !exec !try)
+  (let* ((a1 (non-empty-lines (run-git! repo (list "diff" "--name-only" "--diff-filter=A" (cat base "..HEAD")))))
+         (a2 (non-empty-lines (run-git! repo (list "diff" "--name-only" "--diff-filter=A" "HEAD"))))
+         (a3 (non-empty-lines (run-git! repo (list "ls-files" "--others" "--exclude-standard"))))
+         (all (append a1 (append a2 (append a3 (append manifest-files staged-files))))))
+    (list-to-set all (map))))
+
+;; Collects existing/changed/untracked/staged file list for content hygiene scanning.
+(def- collect-scan-files ((repo str) (base str) (manifest-files (list str)) (staged-files (list str))) -> (list str) (!io !fs !exec !try)
+  (let* ((c1 (non-empty-lines (run-git! repo (list "diff" "--name-only" "--diff-filter=ACMRTUXB" (cat base "..HEAD")))))
+         (c2 (non-empty-lines (run-git! repo (list "diff" "--name-only" "--diff-filter=ACMRTUXB" "HEAD"))))
+         (c3 (non-empty-lines (run-git! repo (list "ls-files" "--others" "--exclude-standard"))))
+         (all (append c1 (append c2 (append c3 (append manifest-files staged-files))))))
+    (dedup-paths all (map) nil)))
+
+;; Lowercases every string in a list.
+(def- downcase-all ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (string-downcase (car xs)) (downcase-all (cdr xs)))))
+
+;; Collects frozen-path violations from files.
+(def- collect-frozen ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((frozen-path-p (car xs))
+     (cons (cat (car xs) ": frozen path modified") (collect-frozen (cdr xs))))
+    (t (collect-frozen (cdr xs)))))
+
+;; Reads an environment variable from /proc/self/environ (safe under sanitized sys-exec).
+(def- read-proc-env-loop ((buf str) (pos i64) (n i64) (prefix str) (pn i64)) -> str
+  (if (fx>= pos n)
+    ""
+    (let* ((nul-pos (string-find buf (bytes-byte 0) pos))
+           (end (if (fx< nul-pos 0) n nul-pos)))
+      (if (and (fx>= (fx- end pos) pn) (equal (sub buf pos (fx+ pos pn)) prefix))
+        (sub buf (fx+ pos pn) end)
+        (read-proc-env-loop buf (fx+ end 1) n prefix pn)))))
+
+(def- read-env-var ((name str)) -> str (!fs !exec)
+  (let ((v (sh/getenv name)))
+    (cond
+      ((and (not (null v)) (fx> (len (str v)) 0)) (str v))
+      ((sh/file-p "/proc/self/environ")
+       (let* ((buf (read-file "/proc/self/environ"))
+              (prefix (cat name "=")))
+         (read-proc-env-loop buf 0 (len buf) prefix (len prefix))))
+      (t ""))))
+
+;; Verifies forbidden-token file exists, is non-empty, and matches --denylist-sha256.
+(def- load-denylist! ((expected-sha str)) -> (list str) (!io !fs !exec !try)
+  (let ((env-path (read-env-var "ALIEN_FORBIDDEN_TOKENS_FILE")))
+    (cond
+      ((fx= (len env-path) 0)
+       (error "check_dw_hygiene: ALIEN_FORBIDDEN_TOKENS_FILE is unset (fail-closed)"))
+      ((fx= (len expected-sha) 0)
+       (error "check_dw_hygiene: --denylist-sha256 is required (fail-closed)"))
+      ((not (sh/file-p env-path))
+       (error (cat "check_dw_hygiene: unreadable denylist: " env-path)))
+      (t
+       (let* ((raw (read-file env-path))
+              (got-sha (sha/sha256-hex raw))
+              (toks (downcase-all (non-empty-lines raw))))
+         (cond
+           ((not (equal (string-downcase got-sha) (string-downcase expected-sha)))
+            (error (cat "check_dw_hygiene: denylist SHA-256 mismatch: got " got-sha " expected " expected-sha)))
+           ((null toks)
+            (error "check_dw_hygiene: denylist is empty (fail-closed)"))
+           (t toks)))))))
+
+;; Scans every file in fs accumulating errors.
+(def- scan-all ((repo str) (base str) (fs (list str)) (new-set (map str bool)) (toks (list str)) (acc (list str))) -> (list str) (!io !fs !exec !try)
+  (if (null fs)
+    acc
+    (let* ((p (car fs))
+           (is-new (not (null (get new-set p)))))
+      (scan-all repo base (cdr fs) new-set toks (append (scan-file repo base p is-new toks) acc)))))
+
+;; Prints every error line cleanly without effectful closures.
+(def- print-errs ((es (list str))) -> bool !io
+  (if (null es)
+    t
+    (progn
+      (print (cat "HYGIENE_FAIL: " (car es) "\n"))
+      (print-errs (cdr es)))))
+
+;; Normalizes argv across both `alien-run` and `--out-elf --call main -- ...`.
+(def- normalize-args ((raw (list str))) -> (list str)
+  (cond
+    ((null raw) nil)
+    ((equal (car raw) "--") (cdr raw))
+    ((s/ends-with (car raw) ".aln")
+     (let ((rest (cdr raw)))
+       (if (and (not (null rest)) (equal (car rest) "--")) (cdr rest) rest)))
+    (t raw)))
+
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((sa (sys-argv))
+         (ca (cli-args))
+         (raw-args
+           (cond
+             ((not (null ca)) ca)
+             ((not (null sa)) (cdr sa))
+             (t nil)))
+         (flag-args (normalize-args raw-args))
+         (flags (parse-flags flag-args (map)))
+         (repo (let ((v (get flags "--repo"))) (if (null v) "." (str v))))
+         (base (let ((v (get flags "--base"))) (if (null v) "3df374e3" (str v))))
+         (exp-sha (let ((v (get flags "--denylist-sha256"))) (if (null v) "" (str v))))
+         (manifest (let ((v (get flags "--staging-manifest"))) (if (null v) "" (str v))))
+         (sdir (let ((v (get flags "--staging-dir"))) (if (null v) "" (str v))))
+         (toks (load-denylist! exp-sha))
+         (manifest-files
+           (cond
+             ((fx= (len manifest) 0) nil)
+             ((not (sh/file-p manifest))
+              (error (cat "check_dw_hygiene: unreadable staging manifest: " manifest)))
+             (t (non-empty-lines (read-file manifest)))))
+         (staged-files (load-staging-dir! sdir))
+         (frozen-paths (collect-frozen-paths repo base manifest-files))
+         (new-set (collect-new-set repo base manifest-files staged-files))
+         (files (collect-scan-files repo base manifest-files staged-files))
+         (frozen-errs (collect-frozen frozen-paths))
+         (scan-errs (scan-all repo base files new-set toks nil))
+         (all-errs (append frozen-errs scan-errs)))
+    (if (null all-errs)
+      (progn
+        (print (cat "HYGIENE_PASS: files=" (str (length files))
+                    " denylist_tokens=" (str (length toks))
+                    " denylist_sha256=" exp-sha " hits=0\n"))
+        0)
+      (progn
+        (print-errs all-errs)
+        1))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (main))
