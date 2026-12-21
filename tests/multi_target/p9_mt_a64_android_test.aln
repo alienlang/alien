@@ -4,6 +4,7 @@
 ;;; mismatch byte position, frameless LEB128/ZigZag codecs under qemu-aarch64 (-O1/-O2/-O2 GC64K), Android ELF64
 ;;; and Darwin Mach-O --lib object layouts, and SDK-free Vulkan ML Android C99 compilation.
 
+(import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
 
@@ -433,22 +434,27 @@
             (fx= (nth 0 pr) 0) "expected libvulkan.so without libvulkan.so.1"))))))
 
 ;; Entrypoint for the P9-MT1 AArch64 / Android / Darwin hardening verification suite.
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (print "=== P9-MT1 AArch64 Wave-11 FFI & Android/Darwin Hardening Suite ===")
-  (let ((tmp (sh/mktemp-dir "p9_mt1")))
-    (if (or (null tmp) (not (stringp tmp)) (fx= (len tmp) 0))
+  (let ((raw-tmp (sh/mktemp-dir "p9_mt1")))
+    (if (or (null raw-tmp) (not (stringp raw-tmp)) (fx= (len raw-tmp) 0))
       (error "P9-MT1 suite: failed to create temporary directory")
-      (let* ((qemu (mt-find-qemu))
-             (cc (mt-find-cc))
-             (st0 (list 0 0 0))
-             (st1 (mt-test-w11-a64 st0 qemu tmp))
-             (st2 (mt-test-android-darwin-lib st1 tmp))
-             (st3 (mt-test-vulkan-android st2 cc tmp))
-             (_rm (sh/rm-rf tmp))
-             (pass (nth 0 st3)) (fail (nth 1 st3)) (skip (nth 2 st3)))
-        (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
-        (cond
-          ((fx> fail 0) (error (cat "P9-MT1 suite failed with " (str fail) " failures")))
-          ((and (mt-no-skip-p) (fx> skip 0))
-           (error (cat "P9-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
-          (t 0))))))
+      (let ((cr (fs_safe/realpath-m raw-tmp)))
+        (if (not (car cr))
+          (progn (sh/rm-rf raw-tmp)
+                 (error (cat "P9-MT1 suite: failed to canonicalize temporary directory: " (cdr cr))))
+          (let* ((tmp (cdr cr))
+                 (qemu (mt-find-qemu))
+                 (cc (mt-find-cc))
+                 (st0 (list 0 0 0))
+                 (st1 (mt-test-w11-a64 st0 qemu tmp))
+                 (st2 (mt-test-android-darwin-lib st1 tmp))
+                 (st3 (mt-test-vulkan-android st2 cc tmp))
+                 (_rm (sh/rm-rf tmp))
+                 (pass (nth 0 st3)) (fail (nth 1 st3)) (skip (nth 2 st3)))
+            (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
+            (cond
+              ((fx> fail 0) (error (cat "P9-MT1 suite failed with " (str fail) " failures")))
+              ((and (mt-no-skip-p) (fx> skip 0))
+               (error (cat "P9-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
+              (t 0))))))))

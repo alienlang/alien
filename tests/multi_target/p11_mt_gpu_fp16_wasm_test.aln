@@ -7,6 +7,7 @@
 ;;;   4. Vulkan 15-kernel SPIR-V validation (spirv-val --target-env vulkan1.1) + live GPU parity for
 ;;;      cast_f32_to_f16, cast_f16_to_f32, copy_strided_f32, and q4_g32_gemm.
 
+(import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
 
@@ -828,15 +829,20 @@
 ;; Entrypoint for the P11-MT1 multi-target GPU FP16 + WASM E2E suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (print "=== P11-MT1 Multi-Target E2E Suite: Android + Apple + WebAssembly + Vulkan 15-Kernel Parity ===")
-  (let ((tmp (sh/mktemp-dir "p11_mt1")))
-    (if (or (null tmp) (not (stringp tmp)) (fx= (len tmp) 0))
+  (let ((raw-tmp (sh/mktemp-dir "p11_mt1")))
+    (if (or (null raw-tmp) (not (stringp raw-tmp)) (fx= (len raw-tmp) 0))
       (error "P11-MT1 suite: failed to create temporary directory")
-      (let* ((st (p11-run-all tmp))
-             (_rm (sh/rm-rf tmp))
-             (pass (nth 0 st)) (fail (nth 1 st)) (skip (nth 2 st)) (opt (nth 3 st)))
-        (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " OPTIONAL-SKIP=" (str opt)))
-        (cond
-          ((fx> fail 0) (error (cat "P11-MT1 suite failed with " (str fail) " failure(s)")))
-          ((and (p11-no-skip-p) (fx> skip 0))
-           (error (cat "P11-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
-          (t (print "P11_MT_GPU_FP16_WASM_PASSED") 0))))))
+      (let ((cr (fs_safe/realpath-m raw-tmp)))
+        (if (not (car cr))
+          (progn (sh/rm-rf raw-tmp)
+                 (error (cat "P11-MT1 suite: failed to canonicalize temporary directory: " (cdr cr))))
+          (let* ((tmp (cdr cr))
+                 (st (p11-run-all tmp))
+                 (_rm (sh/rm-rf tmp))
+                 (pass (nth 0 st)) (fail (nth 1 st)) (skip (nth 2 st)) (opt (nth 3 st)))
+            (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " OPTIONAL-SKIP=" (str opt)))
+            (cond
+              ((fx> fail 0) (error (cat "P11-MT1 suite failed with " (str fail) " failure(s)")))
+              ((and (p11-no-skip-p) (fx> skip 0))
+               (error (cat "P11-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
+              (t (print "P11_MT_GPU_FP16_WASM_PASSED") 0))))))))
