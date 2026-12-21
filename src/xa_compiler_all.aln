@@ -76103,12 +76103,16 @@
       ($x8
         (ns (tc-load nursery-start) ab (tc-load arena-base) lo (if (u< ns ab) ab ns) ne (tc-load nursery-end))
         (ret (if (and (u>= obj lo) (u< obj ne)) 1 0))))
+    ;; Wasm32 is single-threaded with no JIT or sandbox modes 1/2, so certified affine scalar packed vectors
+    ;; in [nursery-start, nursery-end) U [old-start, old-bump) are writable in place even under with-arena.
     (parse-s "rt_w1d_vec_writable" ((obj i64)) (i64) (attrs noguard)
-      "(routine\"rt_w1d_vec_writable\"((obj i64))i64($x8(ns(tc-load nursery-start)ab(tc-load arena-base)lo(
-  if(u< ns ab)ab ns)ne(tc-load nursery-end))($x14(and(u>= obj lo)(u< obj ne))1)($x14(or(!= ab 0)(!=(tc-load
-  arena-depth)0))0)(let((sb i64(tc-load sandbox)))($x14(and(!= sb 0)(!= sb 3))0)($x14(and(u>= obj(tc-load
-  old-start))(u< obj(tc-load old-bump)))1)($x14(!=(and obj 4095)48)0)(let((hdr i64($x6 obj 0)))(ret(if(and(
-  !=(and hdr 4)0)(==(load-acq i64(i64->ptr obj)-40)1)(==($x6(+ obj(shr hdr 8))0)0))1 0))))))")
+      "(routine\"rt_w1d_vec_writable\"((obj i64))i64(impl(wasm32(ret(if(and(!=(tc-load sandbox)2)(or(and(u>=
+  obj(tc-load nursery-start))(u< obj(tc-load nursery-end)))(and(u>= obj(tc-load old-start))(u< obj(tc-load
+  old-bump)))))1 0)))(portable($x8(ns(tc-load nursery-start)ab(tc-load arena-base)lo(if(u< ns ab)ab ns)ne(
+  tc-load nursery-end))($x14(and(u>= obj lo)(u< obj ne))1)($x14(or(!= ab 0)(!=(tc-load arena-depth)0))0)(
+  let((sb i64(tc-load sandbox)))($x14(and(!= sb 0)(!= sb 3))0)($x14(and(u>= obj(tc-load old-start))(u< obj(
+  tc-load old-bump)))1)($x14(!=(and obj 4095)48)0)(let((hdr i64($x6 obj 0)))(ret(if(and(!=(and hdr 4)0)(==(
+  load-acq i64(i64->ptr obj)-40)1)(==($x6(+ obj(shr hdr 8))0)0))1 0))))))))")
     (parse-s "rt_w1d_alloc_big2" (($x7 sign lo)) (val) nil
       "(routine\"rt_w1d_alloc_big2\"(($x7 sign lo))->(val)(let*((p i64(call\"rt_alloc\"32))(pp ptr(i64->ptr
   p)))($x3 pp 0 8240 8 sign 16 2)(store i32 pp 24(trunc i32 lo))(store i32 pp 28(trunc i32(shr lo 32)))(ret(
@@ -303776,10 +303780,11 @@ zI U2 ^ !zI0 xA8w
         "(lv i64 (- fin r_lo)) (cap_top i64 (select at_brk mem_top r_hi)) (av i64 (- cap_top r_lo)) "
         "(omin i64 (and (+ (+ lv en) 4095) -4096)) (nt0 i64 (+ omin 4096)) (l4k i64 (and (+ lv 4095) -4096)) "
         "(lv8 i64 (and (+ (+ lv (shr lv 1)) 8191) -4096)) (hlv i64 (select (u> lv hlv0) lv hlv0)) "
-        "(nc0 i64 (and (+ (select (!= (shr al0 24) 0) (shl hlv 2) hlv) 4095) -4096)) "
-        "(nh i64 (select tight 4096 917504)) "
+        (if fast-p
+          "(mc i64 (tc-load gc-major-cnt)) (al4 i64 (shr al0 4)) (nch0 i64 (load i64 sc 80)) (nch1 i64 (select (and (== tight 0) (and (>= mc 4) (u< (shr al0 19) mc))) (select (u> al4 131072) 131072 al4) 0)) (nch i64 (select (u> nch1 nch0) nch1 nch0)) (nlv i64 (select (!= (shr al0 25) 0) (shl hlv 2) hlv)) (nc0 i64 (and (+ (select (u> nch nlv) nch nlv) 4095) -4096)) (nh i64 (select tight 4096 (select (!= (shr al0 25) 0) 655360 524288))) "
+          "(nc0 i64 (and (+ (select (!= (shr al0 24) 0) (shl hlv 2) hlv) 4095) -4096)) (nh i64 (select tight 4096 524288)) ")
         "(nc1 i64 (select (u< nc0 16384) 16384 nc0)) (ncap i64 (select (u> nc1 nh) nh nc1)) (nsz2 i64 0) (osz2 i64 0)) "
-        "(set! live_o lv) "
+        (if fast-p "(if (u> nch nch0) (store i64 sc 80 nch)) " "") "(set! live_o lv) "
         "(if (and at_brk (== tight 0)) "
         "(let* ((tw i64 (select grow_ok (+ (select (== omin 0) 0 (+ lv8 (shl ncap 1))) ncap) 0)) "
         "(gw i64 (select (u> tw nt0) tw nt0))) "
@@ -303787,7 +303792,7 @@ zI U2 ^ !zI0 xA8w
         "(if (u< av nt0) "
         "(let ((of i64 (u<= omin av))) (set! ok (and (> en 0) of)) "
         "(set! osz2 (select of omin l4k)) (set! nsz2 (select (u>= (- av osz2) 4096) 4096 0))) "
-        "(let* ((fr i64 (- av omin)) (n0 i64 (and (select (!= (shr al0 25) 0) (+ (shr fr 2) (shr fr 3)) (shr fr 2)) -4096)) "
+        "(let* ((fr i64 (- av omin)) (n0 i64 (and (select " (if fast-p "(or (!= (shr al0 25) 0) (!= nch 0))" "(!= (shr al0 25) 0)") " (+ (shr fr 2) (shr fr 3)) (shr fr 2)) -4096)) "
         "(n2 i64 (select (u< n0 4096) 4096 (select (u> n0 ncap) ncap n0))) "
         "(av0 i64 (- av n2)) (avo i64 (select (u>= av0 nt0) (- av0 4096) av0)) "
         "(wsz i64 (select tight (+ l4k 8192) (+ lv8 (shl n2 1)))) "
@@ -320750,7 +320755,7 @@ zI U2 ^ !zI0 xA8w
             (t nil)))))))
 
 ;; Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery`, primitive `rt_ffi_*`, and hot allocs.
-;; Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+;; Semantics match Wasm32 runtime routines (`tc[sandbox] == 0`, single-threaded, no JIT); returns `(acc . mc)` or `nil`.
 (def xa-be-wasm-emit-call-inline (ins bi ii fx mc acc)
   (let* ((op (str (xa-air-inst-op ins)))
          (args (xa-air-inst-args ins))
@@ -320764,44 +320769,32 @@ zI U2 ^ !zI0 xA8w
       ((and (equal op "call.rt") (or vw-p in-p) (fx= (xa-list-len args) 2) (pairp ds) (null (cdr ds))
             (not (get fx "fn-compact")) (not (get fx "rt-p")))
        (let* ((ta (get fx "ta"))
-              (tb (get fx "tb"))
               (b0 (xa-be-wasm-tc-base))
               (caps (get mc "caps"))
               (no-ar (and (not (null caps)) (null (get caps "uses-arena"))))
               (ns (+ b0 (nth 0 (xa-air-tc-slot-info "nursery-start"))))
               (ab (+ b0 (nth 0 (xa-air-tc-slot-info "arena-base"))))
               (ne (+ b0 (nth 0 (xa-air-tc-slot-info "nursery-end"))))
-              (ad (+ b0 (nth 0 (xa-air-tc-slot-info "arena-depth"))))
               (os (+ b0 (nth 0 (xa-air-tc-slot-info "old-start"))))
               (ob (+ b0 (nth 0 (xa-air-tc-slot-info "old-bump"))))
               (r0 (xa-be-wasm-op (nth 1 args) 126 nil fx mc acc))
-              (a-nur (if no-ar
+              (a-nur (if (or vw-p no-ar)
                        (xa-be-wasm-asm (car r0)
                          (ltee ta) (i32 ns) (mem 41 3 0) (op 90)
                          (lget ta) (i32 ne) (mem 41 3 0) (op 84) (op 113))
                        (xa-be-wasm-asm (car r0)
                          (ltee ta) (i32 ns) (mem 41 3 0) (op 90)
-                         (lget ta) (i32 ab) (mem 41 3 0) (ltee tb) (op 90) (op 113)
+                         (lget ta) (i32 ab) (mem 41 3 0) (op 90) (op 113)
                          (lget ta) (i32 ne) (mem 41 3 0) (op 84) (op 113))))
-              (a-res (cond
-                       (in-p (xa-obj-wasm-op 173 a-nur))
-                       (no-ar
-                        (xa-be-wasm-asm a-nur
-                          (if 126) (i64 1)
-                          (else)
-                          (lget ta) (i32 os) (mem 41 3 0) (op 90)
-                          (lget ta) (i32 ob) (mem 41 3 0) (op 84) (op 113)
-                          (op 173)
-                          (end)))
-                       (t
-                        (xa-be-wasm-asm a-nur
-                          (if 126) (i64 1)
-                          (else)
-                          (lget tb) (i32 ad) (mem 41 3 0) (op 132) (op 80)
-                          (lget ta) (i32 os) (mem 41 3 0) (op 90) (op 113)
-                          (lget ta) (i32 ob) (mem 41 3 0) (op 84) (op 113)
-                          (op 173)
-                          (end))))))
+              (a-res (if in-p
+                       (xa-obj-wasm-op 173 a-nur)
+                       (xa-be-wasm-asm a-nur
+                         (if 126) (i64 1)
+                         (else)
+                         (lget ta) (i32 os) (mem 41 3 0) (op 90)
+                         (lget ta) (i32 ob) (mem 41 3 0) (op 84) (op 113)
+                         (op 173)
+                         (end)))))
          (cons (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx a-res) (cdr r0))))
       ((equal op "call.rt")
        (let ((fi (xa-be-wasm-emit-ffi-inline nm args ds bi ii fx mc acc)))
@@ -409190,7 +409183,7 @@ zI U2 ^ !zI0 xA8w
                       (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 iref-m (xa-air-r22-s61-blks blks0 0 nb0 vt (xa-air-r22-seed-s61-ps (xa-air-fn-params fn) (map))))))
                       (r (xa-air-r22-rpo rpo blks0 bi (nth 0 pri1) (nth 2 pri1) vt dm1 (if (not need-st) (map) (xa-air-r18-href-blks blks0 0 nb0 (map))) iref-m s61-m nb0 (map) (map) (map) nil)))
                  (if (not (nth 2 r)) fn (->> (if (fx= (map-len (nth 1 r)) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 nb0 (nth 1 r) nil)) (xa-air-opt-rebuild-fn fn) xa-air-opt-l-fn-core xa-air-opt-l-cfg-dce)))))
-         (f2 (if (or (fx< nb0 3) (fx= (fxand fl 2) 0)) f1 (xa-air-r22-za-rounds f1 2)))) (if (eq f2 fn) (list f2 pri1 dm1) (list f2 nil nil))))
+         (f2 (if (or (fx< nb0 3) (fx= (fxand fl 2) 0) (xa-air-v-has-attr-p (xa-air-fn-attrs f1) "tgt-wasm")) f1 (xa-air-r22-za-rounds f1 2)))) (if (eq f2 fn) (list f2 pri1 dm1) (list f2 nil nil))))
 ;; Entry wrapper for R22 combined pass (`xa-air-opt-r22-fn-cx`) without shared context.
 (def xa-air-opt-r22-fn (fn) (nth 0 (xa-air-opt-r22-fn-cx fn nil nil)))
 ;; Tail-recursive worklist walk over `br` condition conjuncts (`l.ne _ 0`, `l.and`, `l.zext`), recording

@@ -18,8 +18,8 @@
 
 ;; Target-safe upper bound on nb for unpacked i32-vec (480 blocks = K = 15,360, covering every AMPK
 ;; mobile model dimension including Llama 3.2 3B FFN 8,192 and Qwen2.5-3B FFN 11,008). Keeps unpacked
-;; i32-vec buffers (61,440 B) strictly inside Wasm32's 64 KiB nursery/arena slab so FBIP in-place
-;; updates avoid spilling into old-space (where rt_w1d_vec_writable returns 0 inside with-arena).
+;; i32-vec buffers (61,440 B) inside Wasm32's 64 KiB nursery/arena slab (the old-space arena-spill
+;; writability gap in rt_w1d_vec_writable is now resolved on Wasm32; guard retained pending validation).
 (def- max-nb-i32 () -> i64 480)
 
 ;; Exported query returning the target-safe nb upper bound for alien_q8_0_dot_row_i32.
