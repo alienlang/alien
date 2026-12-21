@@ -8,7 +8,7 @@
           hmmposterior-log-likelihood hmmposterior-gamma hmmposterior-xi HmmPath
           hmmpath-log-score hmmpath-states HmmFitStats hmmfitstats-log-likelihood hmmfitstats-pi
           hmmfitstats-xi hmmfitstats-sym dense-bw-estep
-          forward backward posterior state-posterior viterbi)
+          forward backward posterior state-posterior state-posterior-cat viterbi viterbi-cat)
 
   ;; Rows contain normalized log probabilities; the likelihood includes all row scales.
   (struct HmmForward (log-likelihood f64) (log-alpha f64-vec))
@@ -407,11 +407,11 @@
           (if (fx>= (fx+ i 1) n) (values next o1)
             (dense-fwd g pf (fx+ i 1) n next (f64- (f64- next ll) y) (tree-mv0! pf o1 off k pred) o1))))))
 
-  ;; Writes gamma for a frame from bounded linear alpha and beta messages (param-0 out, unit-stride AVX2 vmulpd).
-  (def- scaled-gamma! ((out !f64-vec) (a f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (inv-z f64)) -> !f64-vec
-    (if (fx>= i k) out
-      (let* ((q (fx+ off i)) (v (f64* (f64* (f64-vec-ref a q) (f64-vec-ref b i)) inv-z)))
-        (scaled-gamma! (f64-vec-set out q v) a b off k (fx+ i 1) inv-z))))
+  ;; Overwrites alpha[off..off+k) in place with normalized gamma[off..off+k) (unit-stride AVX2/AVX-512 RMW).
+  (def- scaled-gamma-ip! ((ag !f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (inv-z f64)) -> !f64-vec
+    (if (fx>= i k) ag
+      (let* ((q (fx+ off i)) (v (f64* (f64* (f64-vec-ref ag q) (f64-vec-ref b i)) inv-z)))
+        (scaled-gamma-ip! (f64-vec-set ag q v) b off k (fx+ i 1) inv-z))))
 
   ;; Multiplies a beta row by one frame's emissions into w (param-0 w, unit-stride AVX2 vmulpd).
   (def- weigh-in! ((w !f64-vec) (b &f64-vec) (e f64-vec) (eo i64) (i i64) (k i64)) -> !f64-vec
@@ -427,37 +427,47 @@
     (if (fx>= i k) buf
       (scale-in! (f64-vec-set buf i (f64* (f64-vec-ref buf i) inv-z)) inv-z (fx+ i 1) k)))
 
-  ;; Streams beta in reverse order through the transposed matrix; returns empty vector if z or bz <= 1e-50.
-  (def- dense-bwd ((g DenseHmm) (pb f64-vec) (a f64-vec) (i i64) (b !f64-vec) (w !f64-vec) (dst !f64-vec)
-                   (out !f64-vec)) -> f64-vec
-    (let* ((k (densehmm-states g)) (off (fx* i k)) (z (dot-row b a off 0 k 0.0)))
+  ;; Streams beta in reverse order and overwrites alpha in place with gamma (zero second n*k LOS allocation).
+  (def- dense-bwd ((g DenseHmm) (pb f64-vec) (ag !f64-vec) (i i64) (b !f64-vec) (w !f64-vec) (dst !f64-vec)) -> f64-vec
+    (let* ((k (densehmm-states g)) (off (fx* i k)) (z (dot-row b ag off 0 k 0.0)))
       (if (not (f64> z 1e-50)) (f64-vec-make 0 0.0)
-        (let (((v !f64-vec) (scaled-gamma! out a b off k 0 (f64/ 1.0 z))))
+        (let (((v !f64-vec) (scaled-gamma-ip! ag b off k 0 (f64/ 1.0 z))))
           (if (fx<= i 0) v
             (let* ((eo (fx* k (i32-vec-ref (densehmm-observed g) i)))
                    ((w1 !f64-vec) (weigh-in! w b (densehmm-emission g) eo 0 k))
                    ((d1 !f64-vec) (tree-mv0! pb w1 0 k dst))
                    (bz (total d1 0 k 0.0)))
               (if (not (f64> bz 1e-50)) (f64-vec-make 0 0.0)
-                (dense-bwd g pb a (fx- i 1) (scale-in! d1 (f64/ 1.0 bz) 0 k) w1 b v))))))))
+                (dense-bwd g pb v (fx- i 1) (scale-in! d1 (f64/ 1.0 bz) 0 k) w1 b))))))))
+
+  ;; Forward-then-in-place-backward dense smoother: hands affine alpha buffer directly into dense-bwd (zero copy).
+  (def- dense-fwd-bwd! ((g DenseHmm) (pf f64-vec) (i i64) (n i64) (ll f64) (err f64) (pred !f64-vec) (out !f64-vec))
+    -> (r/Option HmmPosterior)
+    (let* ((k (densehmm-states g)) (e (densehmm-emission g)) (eo (fx* k (i32-vec-ref (densehmm-observed g) i)))
+           (z (weigh-sum pred e eo 0 k 0.0)))
+      (if (not (f64> z 1e-50)) (r/None)
+        (let* ((y (f64- (m/log z) err)) (next (f64+ ll y)) (off (fx* i k)) (inv-z (f64/ 1.0 z))
+               ((o1 !f64-vec) (weigh-norm! out pred e eo inv-z off 0 k)))
+          (if (fx>= (fx+ i 1) n)
+            (if (not (fin? next)) (r/None)
+              (let* ((kk (fx* k k))
+                     (gamma (dense-bwd g (transpose-sq! (f64-vec-make kk 0.0) pf k 0 0) o1 (fx- n 1)
+                              (f64-vec-make k 1.0) (f64-vec-make k 0.0) pred)))
+                (if (fx= (f64-vec-len gamma) 0) (r/None)
+                  (r/Some (make-HmmPosterior next gamma (f64-vec-make 0 0.0))))))
+            (dense-fwd-bwd! g pf (fx+ i 1) n next (f64- (f64- next ll) y) (tree-mv0! pf o1 off k pred) o1))))))
 
   ;; Transposes the row-major categorical table into symbol-major order: out[s*k + j] = em[j*d + s].
   (def- by-symbol! ((em f64-vec) (d i64) (k i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i end) out
       (let ((s (fx/ i k))) (by-symbol! em d k (fx+ i 1) end (f64-vec-set out i (f64-vec-ref em (fx+ (fx* (fx- i (fx* s k)) d) s)))))))
 
-  ;; Runs both dense passes; returns None if any forward/backward normalizer falls to <= 1e-50 (caller uses log-space).
+  ;; Runs both dense passes in one shared n*k buffer (overwriting alpha with gamma in place); returns None on underflow.
   (def- dense-posterior ((d i64) (ids i32-vec) (em f64-vec) (a f64-vec) (pi f64-vec) (k i64) (n i64))
       -> (r/Option HmmPosterior)
-    (let* ((kk (fx* k k)) (nk (fx* n k))
+    (let* ((nk (fx* n k))
            (g (make-DenseHmm ids (by-symbol! em d k 0 (fx* k d) (f64-vec-make (fx* k d) 0.0)) a k)))
-      (bind (ll alpha) (dense-fwd g a 0 n 0.0 0.0
-                         (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0))
-        (if (not (fin? ll)) (r/None)
-          (let ((gamma (dense-bwd g (transpose-sq! (f64-vec-make kk 0.0) a k 0 0) alpha (fx- n 1) (f64-vec-make k 1.0)
-                         (f64-vec-make k 0.0) (f64-vec-make k 0.0) (f64-vec-make nk 0.0))))
-            (if (fx= (f64-vec-len gamma) 0) (r/None)
-              (r/Some (make-HmmPosterior ll gamma (f64-vec-make 0 0.0)))))))))
+      (dense-fwd-bwd! g a 0 n 0.0 0.0 (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0))))
 
   ;; Accumulates 4 outer-product rows simultaneously in step-1 BCE order (reads w1[j] once for 4 rows).
   (def- bw-outer4! ((outer !f64-vec) (w1 &f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
@@ -567,28 +577,41 @@
                   (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
                   (f64-vec-make kk 0.0) s0))))))))
 
-  ;; Uses an ordinary scaled lattice only when its probability lower bound proves no underflow.
+  ;; Direct dense categorical state-posterior on a validated model without materializing the n*k emission lattice.
+  (def- state-posterior-cat-valid ((model h/Hmm) (obs h/HmmObservations) (l p/ProbLimits)) -> (r/Option HmmPosterior)
+    (match (h/hmm-emission model)
+      ((h/Categorical d em)
+       (match obs
+         ((h/Symbols ids)
+          (let* ((pi (h/hmm-initial model)) (a (h/hmm-transition model))
+                 (k (f64-vec-len pi)) (n (i32-vec-len ids)))
+            (if (and (fx> k 0) (fx> n 0) (fx> d 0) (fx= (f64-vec-len a) (fx* k k))
+                     (p/fits? k d (f64-vec-len em)) (fx= (f64-vec-len em) (fx* k d))
+                     (p/fits? n k (p/problimits-max-cells l)) (obs-ids-valid? ids 0 n d)
+                     (dense? pi 0 k) (dense? a 0 (fx* k k)) (dense? em 0 (f64-vec-len em)))
+              (dense-posterior d ids em a pi k n)
+              (r/None))))
+         (_ (r/None))))
+      (_ (r/None))))
+
+  ;; Direct dense categorical state-posterior with full model/simplex validation without materializing the n*k emission lattice.
+  (def state-posterior-cat ((model h/Hmm) (obs h/HmmObservations) (l p/ProbLimits)) -> (r/Option HmmPosterior)
+    (match (h/validate-model model obs l)
+      ((r/Err _) (r/None))
+      ((r/Ok _) (state-posterior-cat-valid model obs l))))
+
+  ;; Uses an ordinary scaled lattice only when model matches in and probability lower bounds prove no underflow.
   (def state-posterior ((in h/HmmInput) (model h/Hmm) (obs h/HmmObservations)
                         (l p/ProbLimits)) -> (r/Result HmmPosterior str)
     (if (not (and (hmm-input-ok? in) (p/limits? l)))
       (r/Err "hmm: malformed HMM input or limits")
-      (match (h/hmm-emission model)
-        ((h/Categorical d em)
-         (match obs
-           ((h/Symbols ids)
-            (let* ((k (h/hmminput-states in)) (n (h/hmminput-frames in)) (a (h/hmm-transition model))
-                   (pi (h/hmm-initial model)))
-              (if (and (fx> d 0) (fx= (f64-vec-len pi) k) (fx= (i32-vec-len ids) n)
-                       (fx= (f64-vec-len a) (fx* k k)) (p/fits? k d (f64-vec-len em))
-                       (fx= (f64-vec-len em) (fx* k d)) (obs-ids-valid? ids 0 n d)
-                       (p/fits? n k (p/problimits-max-cells l))
-                       (dense? pi 0 k) (dense? a 0 (fx* k k)) (dense? em 0 (f64-vec-len em)))
-                (match (dense-posterior d ids em a pi k n)
-                  ((r/Some p) (r/Ok p))
-                  ((r/None) (posterior in l nil)))
-                (posterior in l nil))))
-           (_ (posterior in l nil))))
-        (_ (posterior in l nil)))))
+      (let* ((k (h/hmminput-states in)) (n (h/hmminput-frames in))
+             (pi (h/hmm-initial model))
+             (same (and (fx= (f64-vec-len pi) k)
+                        (match obs ((h/Symbols ids) (fx= (i32-vec-len ids) n)) (_ nil)))))
+        (match (if same (state-posterior-cat model obs l) (r/None))
+          ((r/Some p) (r/Ok p))
+          ((r/None) (posterior in l nil))))))
 
   ;; Unit-stride SIMD emission add: vs[i] = v[i] + em[eo + i] (8-wide AVX-512 / 4-wide AVX2 vaddpd).
   (def- vit-add-em! ((vs !f64-vec) (v &f64-vec) (em f64-vec) (eo i64) (k i64) (i i64)) -> !f64-vec
@@ -687,10 +710,11 @@
       (fx+ base d)
       (vit-find-d-loop lat vs lo base (fx+ d 1) m)))
 
-  ;; Zero-BCE 4-block (k == 32) argmax writer: hoisted lat[1023]/vs[31] + masked lo & b2 eliminate ALL 14 per-cell bounds checks!
-  (def- vit-argmax4-go! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec) (off i64) (j i64)) -> !i32-vec
+  ;; Zero-BCE 4-block (k == 32) u8 witness writer: 4x smaller witness table (1.6 MB vs 6.4 MB for n=50k, k=32).
+  (def- vit-argmax4-go-u8! ((w !u8-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec) (off i64) (j i64)) -> !u8-vec
     (if (fx>= j 32) w
-      (let* ((_l (f64-vec-ref lat 1023)) (_v (f64-vec-ref vs 31)) (m (f64-vec-ref sc j))
+      (let* ((_l (f64-vec-ref lat 1023)) (_v (f64-vec-ref vs 31)) (_b (f64-vec-ref bm 127))
+             (m (f64-vec-ref sc j))
              (base (cond
                      ((f64= (f64-vec-ref bm j) m) 0)
                      ((f64= (f64-vec-ref bm (fx+ j 32)) m) 8)
@@ -707,22 +731,17 @@
                     ((f64= (f64+ (f64-vec-ref lat (fx+ lo 5)) (f64-vec-ref vs (fx+ b2 5))) m) (fx+ b2 5))
                     ((f64= (f64+ (f64-vec-ref lat (fx+ lo 6)) (f64-vec-ref vs (fx+ b2 6))) m) (fx+ b2 6))
                     (t (fx+ b2 7)))))
-        (vit-argmax4-go! (i32-vec-set w (fx+ off j) idx) sc bm lat vs off (fx+ j 1)))))
+        (vit-argmax4-go-u8! (u8-vec-set w (fx+ off j) idx) sc bm lat vs off (fx+ j 1)))))
 
-  ;; Pre-hoists lat[1023] and vs[31] bounds proofs once per frame before entering vit-argmax4-go!.
-  (def- vit-argmax4! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec) (off i64)) -> !i32-vec
-    (let ((_l (f64-vec-ref lat 1023)) (_v (f64-vec-ref vs 31)))
-      (vit-argmax4-go! w sc bm lat vs off 0)))
-
-  ;; General argmax writer for other k >= 8 divisible by 8 (compact Wasm32 loop).
-  (def- vit-argmax-gen! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec)
-                         (off i64) (k i64) (lim i64) (j i64)) -> !i32-vec
+  ;; General u8 argmax writer for k <= 256 divisible by 8.
+  (def- vit-argmax-gen-u8! ((w !u8-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec)
+                            (off i64) (k i64) (lim i64) (j i64)) -> !u8-vec
     (if (fx>= j k) w
       (let* ((m (f64-vec-ref sc j))
              (base (vit-find-blk bm k j m 0 0 lim))
              (lo (fx+ (fx* j k) base))
              (idx (vit-find-d-loop lat vs lo base 0 m)))
-        (vit-argmax-gen! (i32-vec-set w (fx+ off j) idx) sc bm lat vs off k lim (fx+ j 1)))))
+        (vit-argmax-gen-u8! (u8-vec-set w (fx+ off j) idx) sc bm lat vs off k lim (fx+ j 1)))))
 
   ;; Adds the frame's emissions in place: sc[j] = sc[j] + em[off + j], giving the final score row.
   (def- vit-emit! ((sc !f64-vec) (em f64-vec) (off i64) (k i64) (j i64)) -> !f64-vec
@@ -739,6 +758,11 @@
   (def- trace! ((w i32-vec) (k i64) (i i64) (j i64) (out !i32-vec)) -> i32-vec
     (if (fx< i 0) out
       (trace! w k (fx- i 1) (i32-vec-ref w (fx+ (fx* i k) j)) (i32-vec-set out i j))))
+
+  ;; Follows a compact u8 witness table backward, writing the path in forward order.
+  (def- trace-u8! ((w u8-vec) (k i64) (i i64) (j i64) (out !i32-vec)) -> i32-vec
+    (if (fx< i 0) out
+      (trace-u8! w k (fx- i 1) (u8-vec-ref w (fx+ (fx* i k) j)) (i32-vec-set out i j))))
 
   ;; General scalar argmax over sources i=0..k-1 for one destination state j (exact lowest-index tie-break).
   (def- vit-col-gen ((lat f64-vec) (vs &f64-vec) (lo i64) (i i64) (k i64) (best-i i64) (best-m f64)) -> (values i64 f64)
@@ -758,57 +782,117 @@
   (def- vit-w-gen! ((w !i32-vec) (sc &f64-vec) (off i64) (k i64) (j i64)) -> !i32-vec
     (if (fx>= j k) w (vit-w-gen! (i32-vec-set w (fx+ off j) (f64->int (f64-vec-ref sc (fx+ k j)))) sc off k (fx+ j 1))))
 
-  ;; General zero-alloc Viterbi frame loop for k not divisible by 8.
-  (def- vit-frames-gen ((lat f64-vec) (em f64-vec) (k i64) (off i64) (end i64) (eo i64)
-                        (v !f64-vec) (sc !f64-vec) (vs !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
-    (if (fx>= off end)
-      (let (((last !f64-vec) (vit-emit! v em eo k 0)) (n (fx/ end k)))
+  ;; Unified SIMD Viterbi loop for 8 <= k <= 256 mult 8: uses symbol-indexed L1 table when ids non-empty, else frame-major em.
+  (def- vit-simd-u8 ((la f64-vec) (lat f64-vec) (em f64-vec) (ids i32-vec) (use-ids bool) (k i64) (lim i64)
+                     (t0 i64) (nf i64) (off i64) (v !f64-vec) (sc !f64-vec) (vs !f64-vec)
+                     (bm !f64-vec) (w !u8-vec)) -> (r/Result HmmPath str)
+    (if (fx>= t0 nf)
+      (let* ((eo (if use-ids (fx* k (i32-vec-ref ids (fx- nf 1))) (fx- off k)))
+             ((last !f64-vec) (vit-emit! v em eo k 0)))
         (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
           (if (fin? score)
-            (r/Ok (make-HmmPath score (trace! w k (fx- n 1) best (i32-vec-make n 0))))
+            (r/Ok (make-HmmPath score (trace-u8! w k (fx- nf 1) best (i32-vec-make nf 0))))
             (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
-      (let* (((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
-             ((s1 !f64-vec) (vit-row-gen! sc lat vs1 k 0))
-             ((w1 !i32-vec) (vit-w-gen! w s1 off k 0)))
-        (vit-frames-gen lat em k (fx+ off k) end off s1 v vs1 w1))))
-
-  ;; SIMD 8-row Viterbi frame loop for k >= 8 divisible by 8: AVX-512/AVX2 vmaxpd + direct i32 witness write!
-  (def- vit-frames-simd ((la f64-vec) (lat f64-vec) (em f64-vec) (k i64) (lim i64) (off i64) (end i64) (eo i64)
-                         (v !f64-vec) (sc !f64-vec) (vs !f64-vec) (bm !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
-    (if (fx>= off end)
-      (let (((last !f64-vec) (vit-emit! v em eo k 0)) (n (fx/ end k)))
-        (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
-          (if (fin? score)
-            (r/Ok (make-HmmPath score (trace! w k (fx- n 1) best (i32-vec-make n 0))))
-            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
-      (let* (((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
+      (let* ((eo (if use-ids (fx* k (i32-vec-ref ids (fx- t0 1))) (fx- off k)))
+             ((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
              ((bm1 !f64-vec) (vit-blocks! bm la vs1 k 0 0))
              ((s1 !f64-vec) (if (fx= k 32)
                               (vit-merge4! sc bm1 32 0)
                               (vit-merge-all! sc bm1 k 0 lim)))
-             ((w1 !i32-vec) (if (fx= k 32)
-                              (vit-argmax4! w s1 bm1 lat vs1 off)
-                              (vit-argmax-gen! w s1 bm1 lat vs1 off k lim 0))))
-        (vit-frames-simd la lat em k lim (fx+ off k) end off s1 v vs1 bm1 w1))))
+             ((w1 !u8-vec) (if (fx= k 32)
+                             (vit-argmax4-go-u8! w s1 bm1 lat vs1 off 0)
+                             (vit-argmax-gen-u8! w s1 bm1 lat vs1 off k lim 0))))
+        (vit-simd-u8 la lat em ids use-ids k lim (fx+ t0 1) nf (fx+ off k) s1 v vs1 bm1 w1))))
+
+  ;; Unified general Viterbi loop for k < 8 or k not divisible by 8.
+  (def- vit-gen ((lat f64-vec) (em f64-vec) (ids i32-vec) (use-ids bool) (k i64) (t0 i64) (nf i64) (off i64)
+                 (v !f64-vec) (sc !f64-vec) (vs !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
+    (if (fx>= t0 nf)
+      (let* ((eo (if use-ids (fx* k (i32-vec-ref ids (fx- nf 1))) (fx- off k)))
+             ((last !f64-vec) (vit-emit! v em eo k 0)))
+        (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
+          (if (fin? score)
+            (r/Ok (make-HmmPath score (trace! w k (fx- nf 1) best (i32-vec-make nf 0))))
+            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
+      (let* ((eo (if use-ids (fx* k (i32-vec-ref ids (fx- t0 1))) (fx- off k)))
+             ((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
+             ((s1 !f64-vec) (vit-row-gen! sc lat vs1 k 0))
+             ((w1 !i32-vec) (vit-w-gen! w s1 off k 0)))
+        (vit-gen lat em ids use-ids k (fx+ t0 1) nf (fx+ off k) s1 v vs1 w1))))
+
+  ;; General i32 argmax writer for k > 256 divisible by 8 (preserves full SIMD speed beyond u8 witness range).
+  (def- vit-argmax-gen-i32! ((w !i32-vec) (sc &f64-vec) (bm &f64-vec) (lat f64-vec) (vs &f64-vec)
+                             (off i64) (k i64) (lim i64) (j i64)) -> !i32-vec
+    (if (fx>= j k) w
+      (let* ((m (f64-vec-ref sc j))
+             (base (vit-find-blk bm k j m 0 0 lim))
+             (lo (fx+ (fx* j k) base))
+             (idx (vit-find-d-loop lat vs lo base 0 m)))
+        (vit-argmax-gen-i32! (i32-vec-set w (fx+ off j) idx) sc bm lat vs off k lim (fx+ j 1)))))
+
+  ;; Unified SIMD Viterbi loop for k > 256 divisible by 8 using i32 witness buffer.
+  (def- vit-simd-i32 ((la f64-vec) (lat f64-vec) (em f64-vec) (ids i32-vec) (use-ids bool) (k i64) (lim i64)
+                      (t0 i64) (nf i64) (off i64) (v !f64-vec) (sc !f64-vec) (vs !f64-vec)
+                      (bm !f64-vec) (w !i32-vec)) -> (r/Result HmmPath str)
+    (if (fx>= t0 nf)
+      (let* ((eo (if use-ids (fx* k (i32-vec-ref ids (fx- nf 1))) (fx- off k)))
+             ((last !f64-vec) (vit-emit! v em eo k 0)))
+        (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
+          (if (fin? score)
+            (r/Ok (make-HmmPath score (trace! w k (fx- nf 1) best (i32-vec-make nf 0))))
+            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
+      (let* ((eo (if use-ids (fx* k (i32-vec-ref ids (fx- t0 1))) (fx- off k)))
+             ((vs1 !f64-vec) (vit-add-em! vs v em eo k 0))
+             ((bm1 !f64-vec) (vit-blocks! bm la vs1 k 0 0))
+             ((s1 !f64-vec) (vit-merge-all! sc bm1 k 0 lim))
+             ((w1 !i32-vec) (vit-argmax-gen-i32! w s1 bm1 lat vs1 off k lim 0)))
+        (vit-simd-i32 la lat em ids use-ids k lim (fx+ t0 1) nf (fx+ off k) s1 v vs1 bm1 w1))))
+
+  ;; Shared Viterbi launcher for both frame-major HmmInput and symbol-major categorical models.
+  (def- viterbi-run ((nf i64) (k i64) (li f64-vec) (la f64-vec) (em f64-vec) (ids i32-vec) (use-ids bool))
+      -> (r/Result HmmPath str)
+    (if (fx= nf 1)
+      (let ((eo (if use-ids (fx* k (i32-vec-ref ids 0)) 0)))
+        (bind (best score) (terminal (vit-add-em! (f64-vec-make k 0.0) li em eo k 0) 0 0 k 0 (f64/ -1.0 0.0))
+          (if (fin? score)
+            (r/Ok (make-HmmPath score (i32-vec-make 1 best)))
+            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
+      (let* ((kk (fx* k k)) (nk (fx* nf k))
+             (lat (transpose-sq! (f64-vec-make kk 0.0) la k 0 0)))
+        (cond
+          ((and (fx>= k 8) (fx<= k 256) (fx= (fxand k 7) 0))
+           (let ((lim (fx* (fxshr k 3) k)))
+             (vit-simd-u8 la lat em ids use-ids k lim 1 nf k
+               (copy-vec! li 0 k (f64-vec-make k 0.0)) (f64-vec-make k 0.0)
+               (f64-vec-make k 0.0) (f64-vec-make lim 0.0) (u8-vec-make nk 0))))
+          ((and (fx> k 256) (fx= (fxand k 7) 0))
+           (let ((lim (fx* (fxshr k 3) k)))
+             (vit-simd-i32 la lat em ids use-ids k lim 1 nf k
+               (copy-vec! li 0 k (f64-vec-make k 0.0)) (f64-vec-make k 0.0)
+               (f64-vec-make k 0.0) (f64-vec-make lim 0.0) (i32-vec-make nk 0))))
+          (t
+           (vit-gen lat em ids use-ids k 1 nf k
+             (copy-vec! li 0 k (f64-vec-make (fx* 2 k) 0.0)) (f64-vec-make (fx* 2 k) 0.0)
+             (f64-vec-make k 0.0) (i32-vec-make nk 0)))))))
+
+  ;; Direct categorical Viterbi without materializing the n*k emission lattice; uses u8 witness table for k <= 256.
+  (def viterbi-cat ((model h/Hmm) (obs h/HmmObservations) (l p/ProbLimits)) -> (r/Result HmmPath str)
+    (match (h/validate-model model obs l)
+      ((r/Err s) (r/Err s))
+      ((r/Ok nf)
+       (match (h/hmm-emission model)
+         ((h/Categorical d em)
+          (match obs
+            ((h/Symbols ids)
+             (let* ((pi (h/hmm-initial model)) (a (h/hmm-transition model)) (k (f64-vec-len pi)) (kd (fx* k d))
+                    (lem (by-symbol! (h/log-table em) d k 0 kd (f64-vec-make kd 0.0))))
+               (viterbi-run nf k (h/log-table pi) (h/log-table a) lem ids t)))
+            (_ (r/Err "hmm: invalid probability table or observations"))))
+         (_ (r/Err "hmm: invalid probability table or observations"))))))
 
   ;; Computes exact max-product dynamic programming in log space with zero per-frame allocation.
   (def viterbi ((in h/HmmInput)) -> (r/Result HmmPath str)
     (if (not (hmm-input-ok? in))
       (r/Err "hmm: malformed or oversized HMM input")
-      (let* ((k (h/hmminput-states in)) (n (fx* k (h/hmminput-frames in))) (kk (fx* k k))
-             (li (h/hmminput-log-initial in)) (em (h/hmminput-emissions in)))
-        (if (fx= k n)
-          (bind (best score) (terminal (alpha-start! li em 0 k (f64-vec-make k 0.0)) 0 0 k 0 (f64/ -1.0 0.0))
-            (if (fin? score)
-              (r/Ok (make-HmmPath score (i32-vec-make 1 best)))
-              (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
-          (let* ((la (h/hmminput-log-transition in))
-                 (lat (transpose-sq! (f64-vec-make kk 0.0) la k 0 0)))
-            (if (and (fx>= k 8) (fx= (fxand k 7) 0))
-              (let ((lim (fx* (fxshr k 3) k)))
-                (vit-frames-simd la lat em k lim k n 0
-                  (copy-vec! li 0 k (f64-vec-make k 0.0)) (f64-vec-make k 0.0)
-                  (f64-vec-make k 0.0) (f64-vec-make lim 0.0) (i32-vec-make n 0)))
-              (vit-frames-gen lat em k k n 0
-                (copy-vec! li 0 k (f64-vec-make (fx* 2 k) 0.0)) (f64-vec-make (fx* 2 k) 0.0)
-                (f64-vec-make k 0.0) (i32-vec-make n 0)))))))))
+      (viterbi-run (h/hmminput-frames in) (h/hmminput-states in) (h/hmminput-log-initial in)
+        (h/hmminput-log-transition in) (h/hmminput-emissions in) (i32-vec-make 0 0) nil))))
