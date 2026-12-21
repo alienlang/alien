@@ -1,9 +1,10 @@
 ;;; tests/ml_mobile/rt_speech_e2e.aln -- Pure-Alien hosted Whisper & Silero VAD v5 E2E/state harness.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked against
-;;; libampk plus the minimal white-box bridge (`-DAMPK_SPEECH_WB_BRIDGE` in speech_harness.c) and optional
-;;; `alloc_interpose.c`. Replaces all hosted subcommands (`diff-ops`, `whisper-e2e`, `whisper-state`, `vad-e2e`).
+;;; libampk plus the minimal white-box bridge (speech_harness.c) and optional `alloc_interpose.c`.
+;;; Replaces all hosted subcommands (`diff-ops`, `whisper-e2e`, `whisper-state`, `vad-e2e`).
 
 (import rt_ffi_common :as fc)
+(import rt_mini_diff :as md)
 (import rt_speech_diff :as sdiff)
 
 ;; Public C API declarations mirrored from ext/ml_mobile/ampk.h.
@@ -25,17 +26,107 @@
 (extern-c c-xxh-init "ampk_xxh64_init" ((st c-ptr)) -> void)
 (extern-c c-xxh-update "ampk_xxh64_update" ((st c-ptr) (data c-ptr) (n u64)) -> void)
 (extern-c c-xxh-final "ampk_xxh64_final" ((st c-ptr)) -> u64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
 
-;; White-box struct getters & interposer bridge from speech_harness.c (-DAMPK_SPEECH_WB_BRIDGE).
-(extern-c wb-audio-window "ampk_wb_sp_audio_window" ((m c-ptr)) -> u32)
-(extern-c wb-vocab "ampk_wb_sp_vocab" ((m c-ptr)) -> u32)
-(extern-c wb-meta-info "ampk_wb_sp_meta_info" ((m c-ptr) (out-i32-9 c-ptr)) -> i32)
+;; White-box struct getters & Whisper grammar symbols from speech_harness.c / libampk.
+(extern-c c-kv-hash "ampk_test_model_kv_hash" ((m c-ptr)) -> u64)
+(extern-c c-sp-wm "ampk_wb_sp_wm" ((m c-ptr)) -> c-ptr)
 (extern-c wb-state "ampk_wb_sp_state" ((m c-ptr) (out-pos c-ptr) (out-st c-ptr) (out-enc c-ptr)) -> void)
-(extern-c wb-hashes "ampk_wb_sp_hashes" ((m c-ptr) (out-kv c-ptr) (out-mk c-ptr) (out-ekv c-ptr) (out-vad c-ptr)) -> void)
-(extern-c wb-grammar-oob "ampk_wb_sp_grammar_oob_ok" ((m c-ptr)) -> i32)
-(extern-c wb-ip-enabled "ampk_wb_sp_interpose_enabled" () -> i32)
-(extern-c wb-ip-arm "ampk_wb_sp_interpose_arm" ((on i32)) -> void)
-(extern-c wb-ip-total "ampk_wb_sp_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
+(extern-c c-grammar-step "ampk_whisper_grammar_step"
+          ((wm c-ptr) (st u32) (tok i32) (idx u32) (io-hl c-ptr) (io-hn c-ptr)) -> u32)
+(extern-c c-grammar-state "ampk_whisper_grammar_state"
+          ((wm c-ptr) (hist c-ptr) (len u32) (out-hl c-ptr) (out-hn c-ptr)) -> u32)
+(extern-c c-grammar-accept "ampk_whisper_grammar_accept"
+          ((wm c-ptr) (hist c-ptr) (cur-len u32) (add c-ptr) (n-add u32)) -> i32)
+
+;; Read AMPK_M_AUDIO_WINDOW (byte offset 92, pinned in speech_harness.c) from model META.
+(def- wb-audio-window ((m int)) -> i64 (!ffi) (md/model-meta32 m 92))
+
+;; Read AMPK_M_VOCAB (byte offset 64, pinned in speech_harness.c) from model META.
+(def- wb-vocab ((m int)) -> i64 (!ffi) (md/model-meta32 m 64))
+
+;; Read 9 Whisper special-token fields from m->wm (offsets pinned in speech_harness.c) into out-i32-9; returns 1 or 0.
+(def- wb-meta-info ((m int) (out9 int)) -> i64 (!ffi)
+  (let ((wm (if (or (= m 0) (= out9 0)) 0 (c-sp-wm m))))
+    (if (= wm 0)
+      0
+      (progn
+        (ffi-write-i32 out9 0 (ffi-read-u32 wm 8))
+        (ffi-write-i32 out9 4 (ffi-read-u32 wm 16))
+        (ffi-write-i32 out9 8 (ffi-read-u32 wm 12))
+        (ffi-write-i32 out9 12 (ffi-read-u32 wm 20))
+        (ffi-write-i32 out9 16 (ffi-read-u32 wm 24))
+        (ffi-write-i32 out9 20 (ffi-read-u32 wm 36))
+        (ffi-write-i32 out9 24 (ffi-read-u32 wm 32))
+        (ffi-write-i32 out9 28 (ffi-read-u32 wm 72))
+        (ffi-write-i32 out9 32 (ffi-read-u32 wm 4))
+        1))))
+
+;; Stream XXH64 over arbitrary-length native memory [p, p + n) using caller-owned 80-byte ampk_xxh64_state (no 256 MiB cap).
+(def- hash-bytes-st ((xxh int) (p int) (n int)) -> int (!ffi)
+  (c-xxh-init xxh)
+  (c-xxh-update xxh p n)
+  (c-xxh-final xxh))
+
+;; Compute XXH64 of a model role buffer (or 0 when absent/empty) via streaming ampk_xxh64 with zero C/libc heap allocation.
+(def- hash-role-u64 ((m int) (xxh int) (role i64)) -> int (!ffi)
+  (let* ((p (md/model-role m role))
+         (sz (md/model-role-size m role)))
+    (if (or (= p 0) (<= sz 0)) 0 (hash-bytes-st xxh p sz))))
+
+;; Compute selected model KV, LOGIT_MASK (role 13), ENCODER_KV (role 8), and VAD_STATE (role 9) hashes with zero C/libc heap allocation (caller-owned xxh scratch).
+(def- wb-hashes ((m int) (xxh int) (out-kv int) (out-mk int) (out-ekv int) (out-vad int)) -> i64 (!ffi)
+  (if (not (= out-kv 0))
+    (ffi-write-u64 out-kv 0 (if (= m 0) 0 (c-kv-hash m)))
+    0)
+  (if (not (= out-mk 0))
+    (let* ((mk (if (= m 0) 0 (md/model-role m 13)))
+           (sz (if (= m 0) 0 (md/model-role-size m 13)))
+           (voc (wb-vocab m))
+           (mb (fx/ (fx+ voc 7) 8)))
+      (ffi-write-u64 out-mk 0 (if (or (= mk 0) (= xxh 0) (> mb sz)) 0 (hash-bytes-st xxh mk mb))))
+    0)
+  (if (not (= out-ekv 0))
+    (ffi-write-u64 out-ekv 0 (if (or (= m 0) (= xxh 0)) 0 (hash-role-u64 m xxh 8)))
+    0)
+  (if (not (= out-vad 0))
+    (ffi-write-u64 out-vad 0 (if (or (= m 0) (= xxh 0)) 0 (hash-role-u64 m xxh 9)))
+    0)
+  0)
+
+;; Verify out-of-range Whisper token ids are rejected by grammar step/state/accept (pinned AMPK_WPG_* in speech_harness.c).
+(def- wb-grammar-oob ((m int)) -> i64 (!ffi)
+  (let* ((wm (if (= m 0) 0 (c-sp-wm m)))
+         (voc (if (= wm 0) 0 (ffi-read-u32 wm 4))))
+    (if (or (= wm 0) (fx<= voc 0))
+      0
+      (let ((buf (fc/xalloc 16)))
+        (if (= buf 0)
+          0
+          (let* ((prev-t (ffi-read-u32 wm 20))
+                 (hl buf)
+                 (hn (ffi-ptr-add buf 4))
+                 (seq (ffi-ptr-add buf 8))
+                 (_z (ffi-memset buf 0 16))
+                 (_s0 (ffi-write-i32 seq 0 prev-t))
+                 (_s1 (ffi-write-i32 seq 4 voc))
+                 (ok (and (fx= (c-grammar-step wm 1 voc 1 hl hn) 4294967295)
+                          (fx= (c-grammar-step wm 4 voc 1 hl hn) 4294967295)
+                          (fx= (c-grammar-step wm 5 2147483647 2 hl hn) 4294967295)
+                          (fx= (c-grammar-state wm seq 2 hl hn) 4294967295)
+                          (fx= (c-grammar-accept wm seq 1 (ffi-ptr-add seq 4) 1) 0))))
+            (fc/xfree buf)
+            (if ok 1 0)))))))
+
+;; Return 1 when alloc_interpose is compiled into this binary, else 0.
+(def- wb-ip-enabled () -> i64 (!ffi) (md/ip-enabled))
+
+;; Arm (on=1) or disarm (on=0) the hot-interval allocation interposer.
+(def- wb-ip-arm ((on i64)) -> i64 (!ffi) (md/ip-arm on))
+
+;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
+(def- wb-ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (md/ip-total ca cm ct))
 
 ;; AMPK_OK from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & speech_harness.c).
 (def- k-ok () -> i64 0)
@@ -200,7 +291,7 @@
                k2)))
     k3))
 
-;; Read white-box (kv, mk) hashes and logits XXH64 into hbuf (3 x u64); returns true iff ampk_logits succeeded.
+;; Read white-box (kv, mk) hashes and logits XXH64 into hbuf (3 x u64 + 80B xxh scratch); returns true iff ampk_logits succeeded.
 (def- snapshot-whisper ((m int) (vp int) (hbuf int)) -> bool (!ffi)
   (ffi-write-i32 vp 0 0)
   (let* ((lg (c-logits m vp))
@@ -208,8 +299,8 @@
     (if (or (= lg 0) (fx<= v 0))
       nil
       (progn
-        (wb-hashes m (+ hbuf 8) (+ hbuf 16) 0 0)
-        (ffi-write-u64 hbuf 0 (ffi-xxh64 lg (fx* v 4) 0))
+        (wb-hashes m (+ hbuf 24) (+ hbuf 8) (+ hbuf 16) 0 0)
+        (ffi-write-u64 hbuf 0 (hash-bytes-st (+ hbuf 24) lg (fx* v 4)))
         t))))
 
 ;; Append n tokens from toks sequentially via ampk_append; returns true iff all succeed.
@@ -360,8 +451,8 @@
          (vpcm (fc/xalloc 2048))
          (vprob (fc/xalloc 4))
          (vp (fc/xalloc 4))
-         (h1 (fc/xalloc 24))
-         (h2 (fc/xalloc 24))
+         (h1 (fc/xalloc 104))
+         (h2 (fc/xalloc 104))
          (tb-p (fc/xalloc 8))
          (tl-p (fc/xalloc 8))
          (err (fc/xalloc 16))
@@ -401,9 +492,9 @@
                              (voc (ffi-read-i32 vp 0)))
                         (if (or (= lg 0) (fx<= voc 0))
                           (progn (print-err "[FAIL] whisper ampk_logits null/empty") 1)
-                          (let* ((h-lg (u64-hex (ffi-xxh64 lg (fx* voc 4) 0)))
+                          (let* ((h-lg (u64-hex (hash-bytes-st (+ h1 24) lg (fx* voc 4))))
                                  (h-fnv (fnv-f32 lg voc))
-                                 (_h (wb-hashes m (+ h1 8) (+ h1 16) 0 0))
+                                 (_h (wb-hashes m (+ h1 24) (+ h1 8) (+ h1 16) 0 0))
                                  (h-kv (u64-hex (ffi-read-u64 h1 8)))
                                  (h-mk (u64-hex (ffi-read-u64 h1 16)))
                                  (dec-ok (verify-dec4-loop m sp dec dec-h tb-p tl-p 0 err))
@@ -444,11 +535,11 @@
 ;; Verify rejected 1-token prefill returns AMPK_ERR_ARG and leaves committed_pos, state, KV, and LOGIT_MASK unchanged.
 (def- check-reject-tok ((m int) (tok i64) (tbuf int) (s0 int) (s1 int) (h0 int) (h1 int) (err int)) -> bool (!ffi)
   (wb-state m s0 (+ s0 4) (+ s0 8))
-  (wb-hashes m h0 (+ h0 8) 0 0)
+  (wb-hashes m (+ h0 16) h0 (+ h0 8) 0 0)
   (ffi-write-i32 tbuf 0 tok)
   (let ((rc (c-prefill m tbuf 1 err)))
     (wb-state m s1 (+ s1 4) (+ s1 8))
-    (wb-hashes m h1 (+ h1 8) 0 0)
+    (wb-hashes m (+ h1 16) h1 (+ h1 8) 0 0)
     (and (fx= rc (k-err-arg))
          (fx= (ffi-read-i32 s0 0) (ffi-read-i32 s1 0))
          (fx= (ffi-read-i32 s0 4) (ffi-read-i32 s1 4))
@@ -525,7 +616,7 @@
 ;; Verify 30s -> 5s encode equality (long followed by short == fresh short) and invalid sample counts.
 (def- check-30s-to-5s ((path str) (n-long i64) (n-short i64)) -> bool (!io !ffi)
   (let* ((om1 (fc/xalloc 8)) (om2 (fc/xalloc 8)) (pl (fc/xalloc (fx* n-long 4))) (ps (fc/xalloc (fx* n-short 4)))
-         (info (fc/xalloc 36)) (hdr (fc/xalloc 32)) (h1 (fc/xalloc 16)) (h2 (fc/xalloc 16))
+         (info (fc/xalloc 36)) (hdr (fc/xalloc 32)) (h1 (fc/xalloc 96)) (h2 (fc/xalloc 96))
          (v1 (fc/xalloc 4)) (v2 (fc/xalloc 4)) (err (fc/xalloc 16))
          (a-ok (and (not (= om1 0)) (not (= om2 0)) (not (= pl 0)) (not (= ps 0))
                     (not (= info 0)) (not (= hdr 0)) (not (= h1 0)) (not (= h2 0))
@@ -547,15 +638,16 @@
                          (fx= (c-audio-encode m1 ps n-short err) (k-ok))
                          (fx= (c-audio-encode m2 ps n-short err) (k-ok)))
                   (progn
-                    (wb-hashes m1 0 0 h1 0)
-                    (wb-hashes m2 0 0 h2 0)
+                    (wb-hashes m1 (+ h1 16) 0 0 h1 0)
+                    (wb-hashes m2 (+ h2 16) 0 0 h2 0)
                     (if (and (= (ffi-read-u64 h1 0) (ffi-read-u64 h2 0))
                              (fx= (c-prefill m1 hdr nh err) (k-ok))
                              (fx= (c-prefill m2 hdr nh err) (k-ok)))
                       (let* ((l1 (c-logits m1 v1)) (l2 (c-logits m2 v2))
                              (n1 (ffi-read-i32 v1 0)) (n2 (ffi-read-i32 v2 0)))
                         (and (not (= l1 0)) (not (= l2 0)) (fx> n1 0) (fx= n1 n2)
-                             (= (ffi-xxh64 l1 (fx* n1 4) 0) (ffi-xxh64 l2 (fx* n2 4) 0))))
+                             (= (hash-bytes-st (+ h1 16) l1 (fx* n1 4))
+                                (hash-bytes-st (+ h2 16) l2 (fx* n2 4)))))
                       nil))
                   nil))))))
     (if a-ok (progn (fc/close-if-open om2) (fc/close-if-open om1)) 0)
@@ -567,7 +659,7 @@
 ;; Verify failed encode (NaN PCM + injected NaN mel weight) restores zero ENCODER_KV, sets ENC_NONE, and recovers cleanly.
 (def- check-failed-encode ((en-path str) (fault-path str)) -> bool (!io !ffi)
   (let* ((om (fc/xalloc 8)) (omf (fc/xalloc 8)) (info (fc/xalloc 36)) (sp (fc/xalloc 48))
-         (st (fc/xalloc 12)) (hb (fc/xalloc 24)) (tbuf (fc/xalloc 8)) (err (fc/xalloc 16))
+         (st (fc/xalloc 12)) (hb (fc/xalloc 104)) (tbuf (fc/xalloc 8)) (err (fc/xalloc 16))
          (a-ok (and (not (= om 0)) (not (= omf 0)) (not (= info 0)) (not (= sp 0))
                     (not (= st 0)) (not (= hb 0)) (not (= tbuf 0)) (not (= err 0))))
          (r1 (if a-ok (open-hosted en-path 2 om nil) -1))
@@ -581,19 +673,19 @@
             nil
             (let* ((_ (fc/write-sampling sp 0.0 0 1.0 0.0 1.0 0))
                    (_ (fill-det-pcm pcm aw 826366246))
-                   (_ (wb-hashes m 0 0 hb 0))
+                   (_ (wb-hashes m (+ hb 24) 0 0 hb 0))
                    (z-ekv (ffi-read-u64 hb 0))
                    (sot (ffi-read-i32 info 4))
                    (_ (ffi-write-i32 tbuf 0 sot))
                    (ok1 (fx= (c-audio-encode m pcm aw err) (k-ok)))
-                   (_ (wb-hashes m 0 0 (+ hb 8) 0))
+                   (_ (wb-hashes m (+ hb 24) 0 0 (+ hb 8) 0))
                    (g-ekv (ffi-read-u64 hb 8))
                    (mid (fx* (fxshr aw 1) 4))
                    (saved (ffi-read-u32 pcm mid))
                    (_ (ffi-write-i32 pcm mid 2143289344))
                    (ok2 (and ok1 (fx= (c-audio-encode m pcm aw err) (k-err-nonfinite))))
                    (_ (wb-state m st (+ st 4) (+ st 8)))
-                   (_ (wb-hashes m 0 0 (+ hb 16) 0))
+                   (_ (wb-hashes m (+ hb 24) 0 0 (+ hb 16) 0))
                    (_ (ffi-write-i32 tbuf 4 -1))
                    (ok3 (and ok2 (fx= (ffi-read-i32 st 8) (k-enc-none)) (= (ffi-read-u64 hb 16) z-ekv)
                              (fx= (c-prefill m tbuf 1 err) (k-err-arg))
@@ -602,15 +694,15 @@
                              (fx= (c-reset m 0 err) (k-err-arg))))
                    (_ (ffi-write-i32 pcm mid saved))
                    (ok4 (and ok3 (fx= (c-audio-encode m pcm aw err) (k-ok))))
-                   (_ (wb-hashes m 0 0 (+ hb 16) 0))
+                   (_ (wb-hashes m (+ hb 24) 0 0 (+ hb 16) 0))
                    (ok5 (and ok4 (= (ffi-read-u64 hb 16) g-ekv)))
                    (awf (wb-audio-window mf))
                    (nf (if (fx< awf aw) awf aw))
-                   (_ (wb-hashes mf 0 0 hb 0))
+                   (_ (wb-hashes mf (+ hb 24) 0 0 hb 0))
                    (zf (ffi-read-u64 hb 0))
                    (ok6 (and ok5 (fx= (c-audio-encode mf pcm nf err) (k-err-nonfinite))))
                    (_ (wb-state mf st (+ st 4) (+ st 8)))
-                   (_ (wb-hashes mf 0 0 (+ hb 16) 0)))
+                   (_ (wb-hashes mf (+ hb 24) 0 0 (+ hb 16) 0)))
               (and ok6 (fx= (ffi-read-i32 st 8) (k-enc-none)) (= (ffi-read-u64 hb 16) zf)
                    (fx= (c-prefill mf tbuf 1 err) (k-err-arg)))))))
     (fc/xfree pcm)
@@ -664,11 +756,46 @@
                                           (if (fx> (len want) 0) want "Whisper/META rejection") ")")))
            nil))))))
 
+;; Stream rem consecutive chunk-byte slices of buf starting at byte offset off into ampk_xxh64_state xxh.
+(def- xxh-update-chunks-loop ((xxh int) (buf int) (off i64) (chunk i64) (rem i64)) -> i64 (!ffi)
+  (if (fx<= rem 0)
+    0
+    (progn
+      (c-xxh-update xxh (ffi-ptr-add buf off) chunk)
+      (xxh-update-chunks-loop xxh buf (fx+ off chunk) chunk (fx- rem 1)))))
+
+;; Verify wb-hashes traverses and hashes a >256 MiB (276,480,000 B) ENCODER_KV role with sparse sentinels past 256 MiB.
+(def- check-large-role-hash ((h0 int)) -> bool (!ffi)
+  (let* ((big-len 276480000)
+         (map-flags (if (fc/is-darwin-p) 4098 34))
+         (e (md/mini-new))
+         (p (c-mmap 0 big-len 3 map-flags -1 0))
+         (map-ok (and (not (= p 0)) (not (= p -1)) (not (= p 18446744073709551615)))))
+    (if (or (= e 0) (not map-ok))
+      (progn
+        (if map-ok (c-munmap p big-len) 0)
+        (md/mini-free e)
+        nil)
+      (let* ((_ (md/mini-init e))
+             (_ (ffi-write-u8 p 0 90))
+             (_ (ffi-write-u8 p 268435456 165))
+             (_ (ffi-write-u8 p 276479999 60))
+             (sr (md/mini-set-role e 8 p big-len))
+             (_ (wb-hashes (md/mini-model e) (+ h0 16) 0 0 h0 0))
+             (got (ffi-read-u64 h0 0))
+             (_ (c-xxh-init (+ h0 16)))
+             (_ (xxh-update-chunks-loop (+ h0 16) p 0 576000 480))
+             (want (c-xxh-final (+ h0 16)))
+             (urc (c-munmap p big-len)))
+        (md/mini-free e)
+        (and (not (fx= sr 0)) (fx= urc 0) (not (= got 0))
+             (not (= got 14498345527113276275)) (= got 12742161155006803586) (= got want))))))
+
 ;; Execute `whisper-state <en> <multi> <30s> <fault> <bad1> ... <bad7>`.
 (def- cmd-whisper-state ((av (list str)) (ac i64)) -> i64 (!io !ffi)
   (let* ((omen (fc/xalloc 8)) (ommu (fc/xalloc 8)) (omb (fc/xalloc 8)) (info (fc/xalloc 36))
          (sp (fc/xalloc 48)) (tbuf (fc/xalloc 16)) (s0 (fc/xalloc 12)) (s1 (fc/xalloc 12))
-         (h0 (fc/xalloc 16)) (h1 (fc/xalloc 16)) (err (fc/xalloc 16))
+         (h0 (fc/xalloc 96)) (h1 (fc/xalloc 96)) (err (fc/xalloc 16))
          (opts (fc/xalloc 64)) (hdr4 (fc/xalloc 4))
          (a-ok (and (not (= omen 0)) (not (= ommu 0)) (not (= omb 0)) (not (= info 0))
                     (not (= sp 0)) (not (= tbuf 0)) (not (= s0 0)) (not (= s1 0))
@@ -691,6 +818,8 @@
              (progn (print-err "[FAIL] whisper 30s -> 5s encode equality failed") 1))
             ((not (check-failed-encode (nth 2 av) (nth 5 av)))
              (progn (print-err "[FAIL] whisper failed-encode recovery failed") 1))
+            ((not (check-large-role-hash h0))
+             (progn (print-err "[FAIL] whisper >256 MiB ENCODER_KV streaming XXH64 regression failed") 1))
             ((not (check-bad-metas-loop (drop-n 6 av) 0 omb opts err hdr4)) 1)
             (t (progn
                  (print (cat "[PASS] whisper-state: grammar negatives, 30s->5s equality, failed-encode recovery, and "
@@ -748,29 +877,29 @@
           (not (run-vad-stream mb pcm probp xxh out32 10 err)))
     nil
     (progn
-      (wb-hashes mb 0 0 0 hb)
+      (wb-hashes mb xxh 0 0 0 hb)
       (let ((st0 (ffi-read-u64 hb 0)))
         (fill-det-pcm pcm 512 77)
         (ffi-write-i32 pcm (fx* 123 4) 2143289344)
         (ffi-write-i32 probp 0 1048576000)
         (let* ((r-nan (c-vad-step mb pcm probp err))
                (p-nan (ffi-read-u32 probp 0)))
-          (wb-hashes mb 0 0 0 (+ hb 8))
+          (wb-hashes mb xxh 0 0 0 (+ hb 8))
           (cond
-            ((or (not (fx= r-nan (k-err-nonfinite))) (not (= (ffi-read-u64 hb 8) st0)) (not (fx= p-nan 1048576000)))
+            ((or (not (fx= r-nan (k-err-nonfinite))) (= st0 0) (not (= (ffi-read-u64 hb 8) st0)) (not (fx= p-nan 1048576000)))
              nil)
             ((fx< (vad-step-valid mo z512 probp err) 0) nil)
             (t
              (progn
-               (wb-hashes mo 0 0 0 hb)
+               (wb-hashes mo xxh 0 0 0 hb)
                (let ((so0 (ffi-read-u64 hb 0)))
                  (fill-det-pcm pcm 512 42)
                  (ffi-write-i32 probp 0 1056964608)
                  (let* ((r-ov (c-vad-step mo pcm probp err))
                         (p-ov (ffi-read-u32 probp 0)))
-                   (wb-hashes mo 0 0 0 (+ hb 8))
+                   (wb-hashes mo xxh 0 0 0 (+ hb 8))
                    (cond
-                     ((or (not (fx= r-ov (k-err-nonfinite))) (not (= (ffi-read-u64 hb 8) so0)) (not (fx= p-ov 1056964608)))
+                     ((or (not (fx= r-ov (k-err-nonfinite))) (= so0 0) (not (= (ffi-read-u64 hb 8) so0)) (not (fx= p-ov 1056964608)))
                       nil)
                      (t
                       (let ((p3 (vad-step-valid mo z512 probp err)))
