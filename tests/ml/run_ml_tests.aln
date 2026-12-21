@@ -2729,7 +2729,12 @@
       (list "/bin/sh" "-c"
             "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
       nil
-      "DIFFERENTIAL FUZZING COMPLETE")))
+      "DIFFERENTIAL FUZZING COMPLETE")
+    (run-marker-check repo-dir
+      "AMD ROCm 7.0 / HIP Pure-Alien + Typed Alien-S backend (5 pure modules, 20 Wave64 kernels, leaves)"
+      (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/rocm" "tests/ml/m35_rocm_pure_aln_test.aln")
+      nil
+      "M35_ROCM_PURE_ALN_OK")))
 
 ;; Run AlienTrain-GPU host whitebox, Pure-Alien control-plane tests, and ext/ml pinned async DMA mock tests.
 (def- run-train-host ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)

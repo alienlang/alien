@@ -1,0 +1,957 @@
+;;; ext/ml/rocm/rocm_loans.aln -- Pure 3-tree augmented AVL interval loan registry for ROCm/HIP.
+;;; Implements blocker_tree (max-end + q-max-end), async_raw_tree (max-end + e-max-output +
+;;; top-2 distinct-queue + top-2 distinct-session + per-queue cap=64 + reclamation), and
+;;; borrowed_tree (read-only O((1 + k) * log n) overlap collection + span overflow validation).
+;;; 100% pure Alien (--caps none), zero mutation during read-only traversals.
+
+(module rocm_loans
+  (export
+    ROCM-MAX-PENDING-ASYNC-RAW
+    loan-reg-new
+    loan-reg-insert-blocker
+    loan-reg-remove-blocker
+    loan-reg-quarantine-blocker
+    loan-reg-has-blocker?
+    loan-reg-has-quarantined?
+    loan-reg-has-quarantined-counted
+    loan-reg-insert-async-raw
+    loan-reg-remove-async-raw
+    loan-reg-collect-other-queues
+    loan-reg-collect-other-queues-counted
+    loan-reg-has-output-or-cross?
+    loan-reg-insert-borrowed
+    loan-reg-remove-borrowed
+    loan-reg-collect-borrowed
+    loan-reg-queue-count
+    loan-reg-size)
+
+  ;; Hard per-queue cap on pending async raw-pointer spans enforced before any GPU enqueue.
+  (def ROCM-MAX-PENDING-ASYNC-RAW () -> i64 64)
+
+  ;; Maximum unsigned 64-bit address bound used to reject lo + nbytes overflow.
+  (def- max-u64-addr () 18446744073709551615)
+
+  ;; Blocker interval AVL node tracking owned, retiring-tombstone, and quarantined spans.
+  (struct BNode
+    (dev i64)
+    (lo any)
+    (hi any)
+    (seq i64)
+    (kind sym)
+    (height i64)
+    (max-end any)
+    (q-max-end any)
+    (left any)
+    (right any))
+
+  ;; Async raw-pointer AVL node augmented with max-end, e-max-output, top-2 queues, and top-2 sessions.
+  (struct ANode
+    (dev i64)
+    (lo any)
+    (hi any)
+    (seq i64)
+    (qkey any)
+    (sid i64)
+    (is-output bool)
+    (height i64)
+    (max-end any)
+    (e-max-output any)
+    (qkey1 any)
+    (max1 any)
+    (qkey2 any)
+    (max2 any)
+    (sid1 i64)
+    (smax1 any)
+    (sid2 i64)
+    (smax2 any)
+    (left any)
+    (right any))
+
+  ;; Borrowed DLPack handle AVL node tracking active external device handle spans.
+  (struct BrNode
+    (dev i64)
+    (lo any)
+    (hi any)
+    (seq i64)
+    (sid i64)
+    (handle any)
+    (height i64)
+    (max-end any)
+    (left any)
+    (right any))
+
+  ;; Per-device container holding all three augmented AVL roots.
+  (struct DevTrees (blocker any) (async-raw any) (borrowed any))
+
+  ;; Top-level immutable 3-tree loan registry keyed per device with per-queue pending counts.
+  (struct LoanReg
+    (devs any)
+    (queue-counts any)
+    (next-seq i64)
+    (blocker-count i64)
+    (async-count i64)
+    (borrowed-count i64))
+
+  ;; ==========================================================================
+  ;; 1. Shared Key & Validation Helpers
+  ;; ==========================================================================
+
+  ;; Returns the maximum of two integers without boxing overhead.
+  (def- max2 (a b)
+    (if (> a b) a b))
+
+  ;; Validates a half-open [lo, hi) interval within unsigned 64-bit address space.
+  (def- valid-interval? (lo hi)
+    (and (>= lo 0) (> hi lo) (<= hi (max-u64-addr))))
+
+  ;; Compares two (dev, lo, hi, seq) keys lexicographically, returning -1, 0, or 1.
+  (def- cmp-key (d1 lo1 hi1 s1 d2 lo2 hi2 s2)
+    (cond
+      ((< d1 d2) -1)
+      ((> d1 d2) 1)
+      ((< lo1 lo2) -1)
+      ((> lo1 lo2) 1)
+      ((< hi1 hi2) -1)
+      ((> hi1 hi2) 1)
+      ((< s1 s2) -1)
+      ((> s1 s2) 1)
+      (t 0)))
+
+  ;; Checks whether a blocker kind symbol is one of owned, retiring-tombstone, or quarantined.
+  (def- valid-blocker-kind? (kind)
+    (or (eq kind 'owned)
+        (eq kind 'retiring-tombstone)
+        (eq kind 'quarantined)))
+
+  ;; Checks whether two queue keys (session-id, stream-id) are value-equal.
+  (def- qkey-eq? (a b)
+    (equal a b))
+
+  ;; Validates that qkey is a 2-element list (session-id stream-id) with integer elements.
+  (def- valid-qkey? (qkey)
+    (and (pairp qkey)
+         (pairp (cdr qkey))
+         (null (cddr qkey))
+         (numberp (car qkey))
+         (numberp (cadr qkey))))
+
+  ;; Builds the composite map key for per-device per-queue pending counts.
+  (def- dev-qkey (device-id qkey)
+    (list device-id (car qkey) (cadr qkey)))
+
+  ;; Looks up the DevTrees record for device-id, returning an empty DevTrees if absent.
+  (def- get-dev-trees (reg device-id)
+    (map-get-or (loanreg-devs reg) device-id (make-devtrees nil nil nil)))
+
+  ;; Stores an updated DevTrees record for device-id, deleting the entry when all trees are empty.
+  (def- put-dev-trees (devs device-id dt)
+    (if (and (null (devtrees-blocker dt))
+             (null (devtrees-async-raw dt))
+             (null (devtrees-borrowed dt)))
+      (map-del devs device-id)
+      (map-put devs device-id dt)))
+
+  ;; ==========================================================================
+  ;; 2. Blocker AVL Tree (max-end + q-max-end)
+  ;; ==========================================================================
+
+  ;; Returns the height of a blocker AVL node (0 for nil).
+  (def- b-height (n)
+    (if (null n) 0 (bnode-height n)))
+
+  ;; Returns the subtree max-end of a blocker AVL node (0 for nil).
+  (def- b-max-end (n)
+    (if (null n) 0 (bnode-max-end n)))
+
+  ;; Returns the quarantined-only subtree q-max-end of a blocker AVL node (0 for nil).
+  (def- b-q-max-end (n)
+    (if (null n) 0 (bnode-q-max-end n)))
+
+  ;; Constructs a blocker AVL node while recomputing height, max-end, and q-max-end.
+  (def- b-make (dev lo hi seq kind left right)
+    (let* ((h (+ 1 (max2 (b-height left) (b-height right))))
+           (me (max2 hi (max2 (b-max-end left) (b-max-end right))))
+           (self-q (if (eq kind 'quarantined) hi 0))
+           (qme (max2 self-q (max2 (b-q-max-end left) (b-q-max-end right)))))
+      (make-bnode dev lo hi seq kind h me qme left right)))
+
+  ;; Performs a right AVL rotation on blocker node y.
+  (def- b-rot-right (y)
+    (let* ((x (bnode-left y))
+           (t2 (bnode-right x))
+           (new-y (b-make (bnode-dev y) (bnode-lo y) (bnode-hi y) (bnode-seq y)
+                          (bnode-kind y) t2 (bnode-right y))))
+      (b-make (bnode-dev x) (bnode-lo x) (bnode-hi x) (bnode-seq x)
+              (bnode-kind x) (bnode-left x) new-y)))
+
+  ;; Performs a left AVL rotation on blocker node x.
+  (def- b-rot-left (x)
+    (let* ((y (bnode-right x))
+           (t2 (bnode-left y))
+           (new-x (b-make (bnode-dev x) (bnode-lo x) (bnode-hi x) (bnode-seq x)
+                          (bnode-kind x) (bnode-left x) t2)))
+      (b-make (bnode-dev y) (bnode-lo y) (bnode-hi y) (bnode-seq y)
+              (bnode-kind y) new-x (bnode-right y))))
+
+  ;; Rebalances a blocker AVL node after insertion or deletion.
+  (def- b-rebalance (n)
+    (let* ((l (bnode-left n))
+           (r (bnode-right n))
+           (bal (- (b-height l) (b-height r))))
+      (cond
+        ((> bal 1)
+         (if (< (b-height (bnode-left l)) (b-height (bnode-right l)))
+           (b-rot-right (b-make (bnode-dev n) (bnode-lo n) (bnode-hi n) (bnode-seq n)
+                                (bnode-kind n) (b-rot-left l) r))
+           (b-rot-right n)))
+        ((< bal -1)
+         (if (< (b-height (bnode-right r)) (b-height (bnode-left r)))
+           (b-rot-left (b-make (bnode-dev n) (bnode-lo n) (bnode-hi n) (bnode-seq n)
+                               (bnode-kind n) l (b-rot-right r)))
+           (b-rot-left n)))
+        (t n))))
+
+  ;; Inserts a blocker span keyed by (dev, lo, hi, seq) into the blocker AVL tree.
+  (def- b-insert (root dev lo hi seq kind)
+    (if (null root)
+      (b-make dev lo hi seq kind nil nil)
+      (let ((c (cmp-key dev lo hi seq
+                        (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root))))
+        (cond
+          ((< c 0)
+           (b-rebalance (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root)
+                                (bnode-kind root)
+                                (b-insert (bnode-left root) dev lo hi seq kind)
+                                (bnode-right root))))
+          ((> c 0)
+           (b-rebalance (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root)
+                                (bnode-kind root)
+                                (bnode-left root)
+                                (b-insert (bnode-right root) dev lo hi seq kind))))
+          (t
+           (b-make dev lo hi seq kind (bnode-left root) (bnode-right root)))))))
+
+  ;; Detaches and returns (list min-node remaining-tree) from a non-empty blocker subtree.
+  (def- b-detach-min (n)
+    (if (null (bnode-left n))
+      (list n (bnode-right n))
+      (let* ((res (b-detach-min (bnode-left n)))
+             (mn (car res))
+             (new-l (cadr res)))
+        (list mn
+              (b-rebalance (b-make (bnode-dev n) (bnode-lo n) (bnode-hi n) (bnode-seq n)
+                                   (bnode-kind n) new-l (bnode-right n)))))))
+
+  ;; Removes a blocker span by exact key, returning (list new-root removed?).
+  (def- b-remove (root dev lo hi seq)
+    (if (null root)
+      (list nil nil)
+      (let ((c (cmp-key dev lo hi seq
+                        (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root))))
+        (cond
+          ((< c 0)
+           (let* ((res (b-remove (bnode-left root) dev lo hi seq))
+                  (nl (car res))
+                  (rem (cadr res)))
+             (if rem
+               (list (b-rebalance (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root)
+                                          (bnode-seq root) (bnode-kind root)
+                                          nl (bnode-right root)))
+                     t)
+               (list root nil))))
+          ((> c 0)
+           (let* ((res (b-remove (bnode-right root) dev lo hi seq))
+                  (nr (car res))
+                  (rem (cadr res)))
+             (if rem
+               (list (b-rebalance (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root)
+                                          (bnode-seq root) (bnode-kind root)
+                                          (bnode-left root) nr))
+                     t)
+               (list root nil))))
+          (t
+           (let ((l (bnode-left root))
+                 (r (bnode-right root)))
+             (cond
+               ((null l) (list r t))
+               ((null r) (list l t))
+               (t
+                (let* ((dr (b-detach-min r))
+                       (s (car dr))
+                       (nr (cadr dr)))
+                  (list (b-rebalance (b-make (bnode-dev s) (bnode-lo s) (bnode-hi s)
+                                             (bnode-seq s) (bnode-kind s) l nr))
+                        t))))))))))
+
+  ;; Transitions an existing blocker node to quarantined in-place along its O(log n) search path.
+  (def- b-quarantine (root dev lo hi seq)
+    (if (null root)
+      nil
+      (let ((c (cmp-key dev lo hi seq
+                        (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root))))
+        (cond
+          ((< c 0)
+           (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root)
+                   (bnode-kind root)
+                   (b-quarantine (bnode-left root) dev lo hi seq)
+                   (bnode-right root)))
+          ((> c 0)
+           (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root)
+                   (bnode-kind root)
+                   (bnode-left root)
+                   (b-quarantine (bnode-right root) dev lo hi seq)))
+          (t
+           (b-make (bnode-dev root) (bnode-lo root) (bnode-hi root) (bnode-seq root)
+                   'quarantined (bnode-left root) (bnode-right root)))))))
+
+  ;; Strict O(log n) single-path overlap existence query over blocker_tree with visit counter.
+  (def- b-find-any (n lo hi only-quar? visits)
+    (if (null n)
+      (list nil visits)
+      (let* ((v1 (+ visits 1))
+             (sub-max (if only-quar? (bnode-q-max-end n) (bnode-max-end n))))
+        (if (<= sub-max lo)
+          (list nil v1)
+          (let ((hit (and (or (not only-quar?) (eq (bnode-kind n) 'quarantined))
+                          (< (bnode-lo n) hi)
+                          (< lo (bnode-hi n)))))
+            (if hit
+              (list t v1)
+              (let* ((l (bnode-left n))
+                     (lmax (if only-quar? (b-q-max-end l) (b-max-end l))))
+                (cond
+                  ((> lmax lo) (b-find-any l lo hi only-quar? v1))
+                  ((>= (bnode-lo n) hi) (list nil v1))
+                  (t (b-find-any (bnode-right n) lo hi only-quar? v1))))))))))
+
+  ;; ==========================================================================
+  ;; 3. Async Raw AVL Tree (max-end + e-max-output + top-2 queues + top-2 sessions)
+  ;; ==========================================================================
+
+  ;; Returns the height of an async-raw AVL node (0 for nil).
+  (def- a-height (n)
+    (if (null n) 0 (anode-height n)))
+
+  ;; Returns the subtree max-end of an async-raw AVL node (0 for nil).
+  (def- a-max-end (n)
+    (if (null n) 0 (anode-max-end n)))
+
+  ;; Returns the output-only subtree e-max-output of an async-raw AVL node (0 for nil).
+  (def- a-e-max-output (n)
+    (if (null n) 0 (anode-e-max-output n)))
+
+  ;; Top-2 distinct-key maximum accumulator using m == 0 as the empty sentinel.
+  (struct Top2 (k1 any) (m1 any) (k2 any) (m2 any))
+
+  ;; Merges candidate (ck, cm) into top-2 distinct keys (k1 m1 k2 m2) with m == 0 as empty sentinel.
+  (def- top2-merge (k1 m1 k2 m2 ck cm)
+    (cond
+      ((<= cm 0) (make-top2 k1 m1 k2 m2))
+      ((and (> m1 0) (qkey-eq? k1 ck))
+       (make-top2 k1 (max2 m1 cm) k2 m2))
+      ((and (> m2 0) (qkey-eq? k2 ck))
+       (cond
+         ((<= cm m2) (make-top2 k1 m1 k2 m2))
+         ((> cm m1) (make-top2 ck cm k1 m1))
+         (t (make-top2 k1 m1 ck cm))))
+      ((> cm m1)
+       (make-top2 ck cm k1 m1))
+      ((> cm m2)
+       (make-top2 k1 m1 ck cm))
+      (t
+       (make-top2 k1 m1 k2 m2))))
+
+  ;; Merges candidate integer session (cs, cm) into top-2 distinct sessions (s1 m1 s2 m2).
+  (def- top2-sid-merge (s1 m1 s2 m2 cs cm)
+    (cond
+      ((<= cm 0) (make-top2 s1 m1 s2 m2))
+      ((and (> m1 0) (= s1 cs))
+       (make-top2 s1 (max2 m1 cm) s2 m2))
+      ((and (> m2 0) (= s2 cs))
+       (cond
+         ((<= cm m2) (make-top2 s1 m1 s2 m2))
+         ((> cm m1) (make-top2 cs cm s1 m1))
+         (t (make-top2 s1 m1 cs cm))))
+      ((> cm m1)
+       (make-top2 cs cm s1 m1))
+      ((> cm m2)
+       (make-top2 s1 m1 cs cm))
+      (t
+       (make-top2 s1 m1 s2 m2))))
+
+  ;; Merges both top-2 queue slots from a child ANode into a Top2 accumulator.
+  (def- merge-child-queues (acc child)
+    (if (null child)
+      acc
+      (let* ((a1 (top2-merge (top2-k1 acc) (top2-m1 acc) (top2-k2 acc) (top2-m2 acc)
+                             (anode-qkey1 child) (anode-max1 child))))
+        (top2-merge (top2-k1 a1) (top2-m1 a1) (top2-k2 a1) (top2-m2 a1)
+                    (anode-qkey2 child) (anode-max2 child)))))
+
+  ;; Merges both top-2 session slots from a child ANode into a Top2 accumulator.
+  (def- merge-child-sids (acc child)
+    (if (null child)
+      acc
+      (let* ((a1 (top2-sid-merge (top2-k1 acc) (top2-m1 acc) (top2-k2 acc) (top2-m2 acc)
+                                 (anode-sid1 child) (anode-smax1 child))))
+        (top2-sid-merge (top2-k1 a1) (top2-m1 a1) (top2-k2 a1) (top2-m2 a1)
+                        (anode-sid2 child) (anode-smax2 child)))))
+
+  ;; Constructs an async-raw AVL node while recomputing all interval and top-2 augmentations.
+  (def- a-make (dev lo hi seq qkey sid is-output left right)
+    (let* ((h (+ 1 (max2 (a-height left) (a-height right))))
+           (me (max2 hi (max2 (a-max-end left) (a-max-end right))))
+           (self-out (if is-output hi 0))
+           (emo (max2 self-out (max2 (a-e-max-output left) (a-e-max-output right))))
+           (q0 (make-top2 qkey hi nil 0))
+           (q1 (merge-child-queues q0 left))
+           (q2 (merge-child-queues q1 right))
+           (s0 (make-top2 sid hi 0 0))
+           (s1 (merge-child-sids s0 left))
+           (s2 (merge-child-sids s1 right)))
+      (make-anode dev lo hi seq qkey sid is-output h me emo
+                  (top2-k1 q2) (top2-m1 q2) (top2-k2 q2) (top2-m2 q2)
+                  (top2-k1 s2) (top2-m1 s2) (top2-k2 s2) (top2-m2 s2)
+                  left right)))
+
+  ;; Performs a right AVL rotation on async-raw node y.
+  (def- a-rot-right (y)
+    (let* ((x (anode-left y))
+           (t2 (anode-right x))
+           (new-y (a-make (anode-dev y) (anode-lo y) (anode-hi y) (anode-seq y)
+                          (anode-qkey y) (anode-sid y) (anode-is-output y)
+                          t2 (anode-right y))))
+      (a-make (anode-dev x) (anode-lo x) (anode-hi x) (anode-seq x)
+              (anode-qkey x) (anode-sid x) (anode-is-output x)
+              (anode-left x) new-y)))
+
+  ;; Performs a left AVL rotation on async-raw node x.
+  (def- a-rot-left (x)
+    (let* ((y (anode-right x))
+           (t2 (anode-left y))
+           (new-x (a-make (anode-dev x) (anode-lo x) (anode-hi x) (anode-seq x)
+                          (anode-qkey x) (anode-sid x) (anode-is-output x)
+                          (anode-left x) t2)))
+      (a-make (anode-dev y) (anode-lo y) (anode-hi y) (anode-seq y)
+              (anode-qkey y) (anode-sid y) (anode-is-output y)
+              new-x (anode-right y))))
+
+  ;; Rebalances an async-raw AVL node after insertion or deletion.
+  (def- a-rebalance (n)
+    (let* ((l (anode-left n))
+           (r (anode-right n))
+           (bal (- (a-height l) (a-height r))))
+      (cond
+        ((> bal 1)
+         (if (< (a-height (anode-left l)) (a-height (anode-right l)))
+           (a-rot-right (a-make (anode-dev n) (anode-lo n) (anode-hi n) (anode-seq n)
+                                (anode-qkey n) (anode-sid n) (anode-is-output n)
+                                (a-rot-left l) r))
+           (a-rot-right n)))
+        ((< bal -1)
+         (if (< (a-height (anode-right r)) (a-height (anode-left r)))
+           (a-rot-left (a-make (anode-dev n) (anode-lo n) (anode-hi n) (anode-seq n)
+                               (anode-qkey n) (anode-sid n) (anode-is-output n)
+                               l (a-rot-right r)))
+           (a-rot-left n)))
+        (t n))))
+
+  ;; Inserts an async-raw span into the async-raw AVL tree.
+  (def- a-insert (root dev lo hi seq qkey sid is-output)
+    (if (null root)
+      (a-make dev lo hi seq qkey sid is-output nil nil)
+      (let ((c (cmp-key dev lo hi seq
+                        (anode-dev root) (anode-lo root) (anode-hi root) (anode-seq root))))
+        (cond
+          ((< c 0)
+           (a-rebalance (a-make (anode-dev root) (anode-lo root) (anode-hi root) (anode-seq root)
+                                (anode-qkey root) (anode-sid root) (anode-is-output root)
+                                (a-insert (anode-left root) dev lo hi seq qkey sid is-output)
+                                (anode-right root))))
+          ((> c 0)
+           (a-rebalance (a-make (anode-dev root) (anode-lo root) (anode-hi root) (anode-seq root)
+                                (anode-qkey root) (anode-sid root) (anode-is-output root)
+                                (anode-left root)
+                                (a-insert (anode-right root) dev lo hi seq qkey sid is-output))))
+          (t
+           (a-make dev lo hi seq qkey sid is-output (anode-left root) (anode-right root)))))))
+
+  ;; Detaches and returns (list min-node remaining-tree) from a non-empty async-raw subtree.
+  (def- a-detach-min (n)
+    (if (null (anode-left n))
+      (list n (anode-right n))
+      (let* ((res (a-detach-min (anode-left n)))
+             (mn (car res))
+             (new-l (cadr res)))
+        (list mn
+              (a-rebalance (a-make (anode-dev n) (anode-lo n) (anode-hi n) (anode-seq n)
+                                   (anode-qkey n) (anode-sid n) (anode-is-output n)
+                                   new-l (anode-right n)))))))
+
+  ;; Removes an async-raw span by exact key and matching qkey, returning (list removed? new-root).
+  (def- a-remove (root dev lo hi seq qkey)
+    (if (null root)
+      (list nil nil)
+      (let ((c (cmp-key dev lo hi seq
+                        (anode-dev root) (anode-lo root) (anode-hi root) (anode-seq root))))
+        (cond
+          ((< c 0)
+           (let* ((res (a-remove (anode-left root) dev lo hi seq qkey))
+                  (rem (car res))
+                  (nl (cadr res)))
+             (if rem
+               (list t
+                     (a-rebalance (a-make (anode-dev root) (anode-lo root) (anode-hi root)
+                                          (anode-seq root) (anode-qkey root) (anode-sid root)
+                                          (anode-is-output root) nl (anode-right root))))
+               (list nil root))))
+          ((> c 0)
+           (let* ((res (a-remove (anode-right root) dev lo hi seq qkey))
+                  (rem (car res))
+                  (nr (cadr res)))
+             (if rem
+               (list t
+                     (a-rebalance (a-make (anode-dev root) (anode-lo root) (anode-hi root)
+                                          (anode-seq root) (anode-qkey root) (anode-sid root)
+                                          (anode-is-output root) (anode-left root) nr)))
+               (list nil root))))
+          ((not (qkey-eq? (anode-qkey root) qkey))
+           (list nil root))
+          (t
+           (let ((l (anode-left root))
+                 (r (anode-right root)))
+             (cond
+               ((null l) (list t r))
+               ((null r) (list t l))
+               (t
+                (let* ((dr (a-detach-min r))
+                       (s (car dr))
+                       (nr (cadr dr)))
+                  (list t
+                        (a-rebalance (a-make (anode-dev s) (anode-lo s) (anode-hi s)
+                                             (anode-seq s) (anode-qkey s) (anode-sid s)
+                                             (anode-is-output s) l nr))))))))))))
+
+  ;; Returns subtree maximum end across all spans with qkey != caller-qkey (0 if none).
+  (def- a-other-q-max (n caller-qkey)
+    (cond
+      ((null n) 0)
+      ((= (anode-max1 n) 0) 0)
+      ((qkey-eq? (anode-qkey1 n) caller-qkey) (anode-max2 n))
+      (t (anode-max1 n))))
+
+  ;; Returns subtree maximum end across all spans with session-id != caller-sid (0 if none).
+  (def- a-other-sid-max (n caller-sid)
+    (cond
+      ((null n) 0)
+      ((= (anode-smax1 n) 0) 0)
+      ((= (anode-sid1 n) caller-sid) (anode-smax2 n))
+      (t (anode-smax1 n))))
+
+  ;; Returns subtree maximum end across all output OR cross-session spans for caller-sid.
+  (def- a-out-or-cross-max (n caller-sid)
+    (if (null n)
+      0
+      (max2 (anode-e-max-output n) (a-other-sid-max n caller-sid))))
+
+  ;; Read-only O((1 + k) * log n) collector returning (list seen-map out-list visits).
+  (def- a-collect-other-rec (n lo hi caller-qkey seen acc visits)
+    (if (or (null n) (<= (a-other-q-max n caller-qkey) lo))
+      (list seen acc visits)
+      (let* ((v1 (+ visits 1))
+             (l (anode-left n))
+             (res-l (if (and (not (null l)) (> (a-other-q-max l caller-qkey) lo))
+                      (a-collect-other-rec l lo hi caller-qkey seen acc v1)
+                      (list seen acc v1)))
+             (seen1 (car res-l))
+             (acc1 (cadr res-l))
+             (v2 (car (cddr res-l)))
+             (hit (and (< (anode-lo n) hi)
+                       (< lo (anode-hi n))
+                       (not (qkey-eq? (anode-qkey n) caller-qkey))))
+             (qk (anode-qkey n))
+             (seen2 (if (and hit (not (map-has seen1 qk))) (map-put seen1 qk t) seen1))
+             (acc2 (if (and hit (not (map-has seen1 qk))) (cons qk acc1) acc1))
+             (r (anode-right n)))
+        (if (and (< (anode-lo n) hi)
+                 (not (null r))
+                 (> (a-other-q-max r caller-qkey) lo))
+          (a-collect-other-rec r lo hi caller-qkey seen2 acc2 v2)
+          (list seen2 acc2 v2)))))
+
+  ;; Strict O(log n) single-path existence query for any overlapping output or cross-session span.
+  (def- a-has-out-or-cross (n lo hi caller-sid)
+    (cond
+      ((null n) nil)
+      ((<= (a-out-or-cross-max n caller-sid) lo) nil)
+      (t
+       (let ((hit (and (or (anode-is-output n) (not (= (anode-sid n) caller-sid)))
+                       (< (anode-lo n) hi)
+                       (< lo (anode-hi n)))))
+         (if hit
+           t
+           (let* ((l (anode-left n))
+                  (lmax (a-out-or-cross-max l caller-sid)))
+             (cond
+               ((> lmax lo) (a-has-out-or-cross l lo hi caller-sid))
+               ((>= (anode-lo n) hi) nil)
+               (t (a-has-out-or-cross (anode-right n) lo hi caller-sid)))))))))
+
+  ;; ==========================================================================
+  ;; 4. Borrowed AVL Tree (Read-Only Overlap Collection)
+  ;; ==========================================================================
+
+  ;; Returns the height of a borrowed AVL node (0 for nil).
+  (def- br-height (n)
+    (if (null n) 0 (brnode-height n)))
+
+  ;; Returns the subtree max-end of a borrowed AVL node (0 for nil).
+  (def- br-max-end (n)
+    (if (null n) 0 (brnode-max-end n)))
+
+  ;; Constructs a borrowed AVL node while recomputing height and max-end.
+  (def- br-make (dev lo hi seq sid handle left right)
+    (let* ((h (+ 1 (max2 (br-height left) (br-height right))))
+           (me (max2 hi (max2 (br-max-end left) (br-max-end right)))))
+      (make-brnode dev lo hi seq sid handle h me left right)))
+
+  ;; Performs a right AVL rotation on borrowed node y.
+  (def- br-rot-right (y)
+    (let* ((x (brnode-left y))
+           (t2 (brnode-right x))
+           (new-y (br-make (brnode-dev y) (brnode-lo y) (brnode-hi y) (brnode-seq y)
+                           (brnode-sid y) (brnode-handle y) t2 (brnode-right y))))
+      (br-make (brnode-dev x) (brnode-lo x) (brnode-hi x) (brnode-seq x)
+               (brnode-sid x) (brnode-handle x) (brnode-left x) new-y)))
+
+  ;; Performs a left AVL rotation on borrowed node x.
+  (def- br-rot-left (x)
+    (let* ((y (brnode-right x))
+           (t2 (brnode-left y))
+           (new-x (br-make (brnode-dev x) (brnode-lo x) (brnode-hi x) (brnode-seq x)
+                           (brnode-sid x) (brnode-handle x) (brnode-left x) t2)))
+      (br-make (brnode-dev y) (brnode-lo y) (brnode-hi y) (brnode-seq y)
+               (brnode-sid y) (brnode-handle y) new-x (brnode-right y))))
+
+  ;; Rebalances a borrowed AVL node after insertion or deletion.
+  (def- br-rebalance (n)
+    (let* ((l (brnode-left n))
+           (r (brnode-right n))
+           (bal (- (br-height l) (br-height r))))
+      (cond
+        ((> bal 1)
+         (if (< (br-height (brnode-left l)) (br-height (brnode-right l)))
+           (br-rot-right (br-make (brnode-dev n) (brnode-lo n) (brnode-hi n) (brnode-seq n)
+                                  (brnode-sid n) (brnode-handle n) (br-rot-left l) r))
+           (br-rot-right n)))
+        ((< bal -1)
+         (if (< (br-height (brnode-right r)) (br-height (brnode-left r)))
+           (br-rot-left (br-make (brnode-dev n) (brnode-lo n) (brnode-hi n) (brnode-seq n)
+                                 (brnode-sid n) (brnode-handle n) l (br-rot-right r)))
+           (br-rot-left n)))
+        (t n))))
+
+  ;; Inserts a borrowed span into the borrowed AVL tree.
+  (def- br-insert (root dev lo hi seq sid handle)
+    (if (null root)
+      (br-make dev lo hi seq sid handle nil nil)
+      (let ((c (cmp-key dev lo hi seq
+                        (brnode-dev root) (brnode-lo root) (brnode-hi root) (brnode-seq root))))
+        (cond
+          ((< c 0)
+           (br-rebalance (br-make (brnode-dev root) (brnode-lo root) (brnode-hi root)
+                                  (brnode-seq root) (brnode-sid root) (brnode-handle root)
+                                  (br-insert (brnode-left root) dev lo hi seq sid handle)
+                                  (brnode-right root))))
+          ((> c 0)
+           (br-rebalance (br-make (brnode-dev root) (brnode-lo root) (brnode-hi root)
+                                  (brnode-seq root) (brnode-sid root) (brnode-handle root)
+                                  (brnode-left root)
+                                  (br-insert (brnode-right root) dev lo hi seq sid handle))))
+          (t
+           (br-make dev lo hi seq sid handle (brnode-left root) (brnode-right root)))))))
+
+  ;; Detaches and returns (list min-node remaining-tree) from a non-empty borrowed subtree.
+  (def- br-detach-min (n)
+    (if (null (brnode-left n))
+      (list n (brnode-right n))
+      (let* ((res (br-detach-min (brnode-left n)))
+             (mn (car res))
+             (new-l (cadr res)))
+        (list mn
+              (br-rebalance (br-make (brnode-dev n) (brnode-lo n) (brnode-hi n) (brnode-seq n)
+                                     (brnode-sid n) (brnode-handle n)
+                                     new-l (brnode-right n)))))))
+
+  ;; Removes a borrowed span by exact key, returning (list new-root removed?).
+  (def- br-remove (root dev lo hi seq)
+    (if (null root)
+      (list nil nil)
+      (let ((c (cmp-key dev lo hi seq
+                        (brnode-dev root) (brnode-lo root) (brnode-hi root) (brnode-seq root))))
+        (cond
+          ((< c 0)
+           (let* ((res (br-remove (brnode-left root) dev lo hi seq))
+                  (nl (car res))
+                  (rem (cadr res)))
+             (if rem
+               (list (br-rebalance (br-make (brnode-dev root) (brnode-lo root) (brnode-hi root)
+                                            (brnode-seq root) (brnode-sid root)
+                                            (brnode-handle root) nl (brnode-right root)))
+                     t)
+               (list root nil))))
+          ((> c 0)
+           (let* ((res (br-remove (brnode-right root) dev lo hi seq))
+                  (nr (car res))
+                  (rem (cadr res)))
+             (if rem
+               (list (br-rebalance (br-make (brnode-dev root) (brnode-lo root) (brnode-hi root)
+                                            (brnode-seq root) (brnode-sid root)
+                                            (brnode-handle root) (brnode-left root) nr))
+                     t)
+               (list root nil))))
+          (t
+           (let ((l (brnode-left root))
+                 (r (brnode-right root)))
+             (cond
+               ((null l) (list r t))
+               ((null r) (list l t))
+               (t
+                (let* ((dr (br-detach-min r))
+                       (s (car dr))
+                       (nr (cadr dr)))
+                  (list (br-rebalance (br-make (brnode-dev s) (brnode-lo s) (brnode-hi s)
+                                               (brnode-seq s) (brnode-sid s)
+                                               (brnode-handle s) l nr))
+                        t))))))))))
+
+  ;; Read-only O((1 + k) * log n) collector of borrowed spans overlapping [lo, hi).
+  (def- br-collect-rec (n lo hi acc)
+    (if (or (null n) (<= (brnode-max-end n) lo))
+      acc
+      (let* ((l (brnode-left n))
+             (acc1 (if (and (not (null l)) (> (brnode-max-end l) lo))
+                     (br-collect-rec l lo hi acc)
+                     acc))
+             (acc2 (if (and (< (brnode-lo n) hi) (< lo (brnode-hi n)))
+                     (cons (list (brnode-lo n) (brnode-hi n) (brnode-seq n)
+                                 (brnode-sid n) (brnode-handle n))
+                           acc1)
+                     acc1))
+             (r (brnode-right n)))
+        (if (and (< (brnode-lo n) hi) (not (null r)) (> (brnode-max-end r) lo))
+          (br-collect-rec r lo hi acc2)
+          acc2))))
+
+  ;; ==========================================================================
+  ;; 5. Public 3-Tree Loan Registry API
+  ;; ==========================================================================
+
+  ;; Creates an empty immutable 3-tree ROCm/HIP loan registry.
+  (def loan-reg-new ()
+    (make-loanreg (map) (map) 1 0 0 0))
+
+  ;; Inserts a blocker span (owned, retiring-tombstone, or quarantined), returning (ok reg seq) or (err reason).
+  (def loan-reg-insert-blocker (reg device-id lo hi kind)
+    (cond
+      ((not (valid-interval? lo hi))
+       (list 'err 'invalid-span))
+      ((not (valid-blocker-kind? kind))
+       (list 'err 'invalid-kind))
+      (t
+       (let* ((seq (loanreg-next-seq reg))
+              (dt (get-dev-trees reg device-id))
+              (nb (b-insert (devtrees-blocker dt) device-id lo hi seq kind))
+              (ndt (make-devtrees nb (devtrees-async-raw dt) (devtrees-borrowed dt)))
+              (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt))
+              (nreg (make-loanreg ndevs
+                                  (loanreg-queue-counts reg)
+                                  (+ seq 1)
+                                  (+ (loanreg-blocker-count reg) 1)
+                                  (loanreg-async-count reg)
+                                  (loanreg-borrowed-count reg))))
+         (list 'ok nreg seq)))))
+
+  ;; Removes a blocker span by exact (device-id, lo, hi, seq) key, returning the updated registry.
+  (def loan-reg-remove-blocker (reg device-id lo hi seq)
+    (let* ((dt (get-dev-trees reg device-id))
+           (res (b-remove (devtrees-blocker dt) device-id lo hi seq))
+           (nb (car res))
+           (rem (cadr res)))
+      (if (not rem)
+        reg
+        (let* ((ndt (make-devtrees nb (devtrees-async-raw dt) (devtrees-borrowed dt)))
+               (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt)))
+          (make-loanreg ndevs
+                        (loanreg-queue-counts reg)
+                        (loanreg-next-seq reg)
+                        (- (loanreg-blocker-count reg) 1)
+                        (loanreg-async-count reg)
+                        (loanreg-borrowed-count reg))))))
+
+  ;; Transitions an existing blocker span to quarantined in O(log n), updating q-max-end augmentations.
+  (def loan-reg-quarantine-blocker (reg device-id lo hi seq)
+    (let* ((dt (get-dev-trees reg device-id))
+           (nb (b-quarantine (devtrees-blocker dt) device-id lo hi seq))
+           (ndt (make-devtrees nb (devtrees-async-raw dt) (devtrees-borrowed dt)))
+           (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt)))
+      (make-loanreg ndevs
+                    (loanreg-queue-counts reg)
+                    (loanreg-next-seq reg)
+                    (loanreg-blocker-count reg)
+                    (loanreg-async-count reg)
+                    (loanreg-borrowed-count reg))))
+
+  ;; Returns true iff any blocker span on device-id overlaps [lo, hi) in strict O(log n) time.
+  (def loan-reg-has-blocker? (reg device-id lo hi)
+    (if (not (valid-interval? lo hi))
+      nil
+      (let ((dt (get-dev-trees reg device-id)))
+        (car (b-find-any (devtrees-blocker dt) lo hi nil 0)))))
+
+  ;; Returns true iff any quarantined blocker span on device-id overlaps [lo, hi) in strict O(log n) time.
+  (def loan-reg-has-quarantined? (reg device-id lo hi)
+    (if (not (valid-interval? lo hi))
+      nil
+      (let ((dt (get-dev-trees reg device-id)))
+        (car (b-find-any (devtrees-blocker dt) lo hi t 0)))))
+
+  ;; Returns (list found? visits) for a quarantined-only blocker overlap query to verify O(log n) scaling.
+  (def loan-reg-has-quarantined-counted (reg device-id lo hi)
+    (if (not (valid-interval? lo hi))
+      (list nil 0)
+      (let ((dt (get-dev-trees reg device-id)))
+        (b-find-any (devtrees-blocker dt) lo hi t 0))))
+
+  ;; Inserts an in-flight async raw-pointer span, enforcing cap=64 per queue before enqueue.
+  (def loan-reg-insert-async-raw (reg device-id lo hi qkey is-output)
+    (cond
+      ((not (valid-interval? lo hi))
+       (list 'err 'invalid-span))
+      ((not (valid-qkey? qkey))
+       (list 'err 'invalid-qkey))
+      (t
+       (let* ((dqk (dev-qkey device-id qkey))
+              (qcnt (map-get-or (loanreg-queue-counts reg) dqk 0)))
+         (if (>= qcnt (ROCM-MAX-PENDING-ASYNC-RAW))
+           (list 'err 'busy)
+           (let* ((seq (loanreg-next-seq reg))
+                  (sid (car qkey))
+                  (dt (get-dev-trees reg device-id))
+                  (na (a-insert (devtrees-async-raw dt) device-id lo hi seq qkey sid
+                                (if is-output t nil)))
+                  (ndt (make-devtrees (devtrees-blocker dt) na (devtrees-borrowed dt)))
+                  (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt))
+                  (nqmap (map-put (loanreg-queue-counts reg) dqk (+ qcnt 1)))
+                  (nreg (make-loanreg ndevs
+                                      nqmap
+                                      (+ seq 1)
+                                      (loanreg-blocker-count reg)
+                                      (+ (loanreg-async-count reg) 1)
+                                      (loanreg-borrowed-count reg))))
+             (list 'ok nreg seq)))))))
+
+  ;; Removes an async raw-pointer span matching qkey and reclaims its queue map entry when pending count hits 0.
+  (def loan-reg-remove-async-raw (reg device-id lo hi seq qkey)
+    (if (not (valid-qkey? qkey))
+      reg
+      (let* ((dt (get-dev-trees reg device-id))
+             (res (a-remove (devtrees-async-raw dt) device-id lo hi seq qkey))
+             (rem (car res))
+             (na (cadr res)))
+        (if (not rem)
+          reg
+          (let* ((dqk (dev-qkey device-id qkey))
+                 (qcnt (map-get-or (loanreg-queue-counts reg) dqk 0))
+                 (nqmap (if (<= qcnt 1)
+                          (map-del (loanreg-queue-counts reg) dqk)
+                          (map-put (loanreg-queue-counts reg) dqk (- qcnt 1))))
+                 (ndt (make-devtrees (devtrees-blocker dt) na (devtrees-borrowed dt)))
+                 (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt)))
+            (make-loanreg ndevs
+                          nqmap
+                          (loanreg-next-seq reg)
+                          (loanreg-blocker-count reg)
+                          (- (loanreg-async-count reg) 1)
+                          (loanreg-borrowed-count reg)))))))
+
+  ;; Collects deduplicated distinct queues != caller-qkey overlapping [lo, hi) in O((1 + k) * log n) time.
+  (def loan-reg-collect-other-queues (reg device-id lo hi caller-qkey)
+    (car (loan-reg-collect-other-queues-counted reg device-id lo hi caller-qkey)))
+
+  ;; Returns (list distinct-queues visits) for overlapping spans from queues != caller-qkey.
+  (def loan-reg-collect-other-queues-counted (reg device-id lo hi caller-qkey)
+    (if (not (valid-interval? lo hi))
+      (list nil 0)
+      (let* ((dt (get-dev-trees reg device-id))
+             (res (a-collect-other-rec (devtrees-async-raw dt) lo hi caller-qkey (map) nil 0)))
+        (list (reverse (cadr res)) (car (cddr res))))))
+
+  ;; Returns true iff any overlapping async-raw span is an output span or belongs to another session.
+  (def loan-reg-has-output-or-cross? (reg device-id lo hi caller-sid)
+    (if (not (valid-interval? lo hi))
+      nil
+      (let ((dt (get-dev-trees reg device-id)))
+        (a-has-out-or-cross (devtrees-async-raw dt) lo hi caller-sid))))
+
+  ;; Inserts a borrowed DLPack handle span [lo, lo + nbytes), rejecting zero-length and u64 overflow.
+  (def loan-reg-insert-borrowed (reg device-id lo nbytes session-id handle-id)
+    (cond
+      ((< lo 0)
+       (list 'err 'invalid-span))
+      ((= nbytes 0)
+       (list 'err 'zero-length))
+      ((< nbytes 0)
+       (list 'err 'invalid-span))
+      ((> (+ lo nbytes) (max-u64-addr))
+       (list 'err 'overflow))
+      (t
+       (let* ((hi (+ lo nbytes))
+              (seq (loanreg-next-seq reg))
+              (dt (get-dev-trees reg device-id))
+              (nbr (br-insert (devtrees-borrowed dt) device-id lo hi seq session-id handle-id))
+              (ndt (make-devtrees (devtrees-blocker dt) (devtrees-async-raw dt) nbr))
+              (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt))
+              (nreg (make-loanreg ndevs
+                                  (loanreg-queue-counts reg)
+                                  (+ seq 1)
+                                  (loanreg-blocker-count reg)
+                                  (loanreg-async-count reg)
+                                  (+ (loanreg-borrowed-count reg) 1))))
+         (list 'ok nreg seq)))))
+
+  ;; Removes a borrowed span by exact (device-id, lo, hi, seq) key, returning the updated registry.
+  (def loan-reg-remove-borrowed (reg device-id lo hi seq)
+    (let* ((dt (get-dev-trees reg device-id))
+           (res (br-remove (devtrees-borrowed dt) device-id lo hi seq))
+           (nbr (car res))
+           (rem (cadr res)))
+      (if (not rem)
+        reg
+        (let* ((ndt (make-devtrees (devtrees-blocker dt) (devtrees-async-raw dt) nbr))
+               (ndevs (put-dev-trees (loanreg-devs reg) device-id ndt)))
+          (make-loanreg ndevs
+                        (loanreg-queue-counts reg)
+                        (loanreg-next-seq reg)
+                        (loanreg-blocker-count reg)
+                        (loanreg-async-count reg)
+                        (- (loanreg-borrowed-count reg) 1))))))
+
+  ;; Read-only O((1 + k) * log n) collector returning borrowed entries (lo hi seq sid handle) overlapping [lo, hi).
+  (def loan-reg-collect-borrowed (reg device-id lo hi)
+    (if (not (valid-interval? lo hi))
+      nil
+      (let ((dt (get-dev-trees reg device-id)))
+        (reverse (br-collect-rec (devtrees-borrowed dt) lo hi nil)))))
+
+  ;; Returns the current pending async-raw count for (device-id, qkey), or 0 if absent/reclaimed.
+  (def loan-reg-queue-count (reg device-id qkey)
+    (if (not (valid-qkey? qkey))
+      0
+      (map-get-or (loanreg-queue-counts reg) (dev-qkey device-id qkey) 0)))
+
+  ;; Returns the total number of live spans across all three trees in the registry.
+  (def loan-reg-size (reg)
+    (+ (loanreg-blocker-count reg)
+       (+ (loanreg-async-count reg)
+          (loanreg-borrowed-count reg)))))
