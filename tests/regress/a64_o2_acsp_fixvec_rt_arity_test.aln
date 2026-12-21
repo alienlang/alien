@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression: AArch64 -O2 [A-CSP] must preserve fix-vec immutability when an immutable all-fixnum vector literal
+;; stays in a dead scratch GPR (e.g. x4) across a fixed-arity rt_* call such as `rt_b_i32_vec_make` / `rt_b_u8_vec_make`
+;; (repro of `lib/deflate_enc.aln` / `lib/png_enc.aln` `deflate_huff/level-cfg` + `encode-raw-into!`).
+
+;; Static immutable all-fixnum tuning table modeled after `deflate_huff/level-table`.
+(def- tbl () -> (vec i64)
+  #(0 0 0 0 4 4 8 4 4 5 16 8 4 6 32 32 4 4 16 16 8 16 32 32 8 16 128 128 8 32 128 256))
+
+;; Packs 4 fixnum elements from `tbl` (models `deflate_huff/level-cfg` with `l.val.bits` live across cold `rt_b_vec_ref`).
+(def pack-cfg ((lv i64)) -> i64
+  (let ((tb (tbl)) (b (fx* 4 lv)))
+    (fxor (vec-ref tb (fx+ b 1))
+          (fxor (fxshl (vec-ref tb (fx+ b 2)) 10)
+                (fxor (fxshl (vec-ref tb b) 19) (fxshl (vec-ref tb (fx+ b 3)) 25))))))
+
+;; Loads `tbl` directly (matching `encode-raw-into!` / `batch-go`) then allocates via `i32-vec-make` and `u8-vec-make`.
+(def use-cfg-and-alloc ((lv i64) (n i64)) -> i64
+  (let* ((tb (tbl))
+         (b (fx* 4 lv))
+         (cfg (fxor (vec-ref tb (fx+ b 1))
+                    (fxor (fxshl (vec-ref tb (fx+ b 2)) 10)
+                          (fxor (fxshl (vec-ref tb b) 19) (fxshl (vec-ref tb (fx+ b 3)) 25)))))
+         (iv (i32-vec-make n 0))
+         (uv (u8-vec-make n 0)))
+    (fx+ (fxand cfg 1023) (fx+ (i32-vec-len iv) (u8-vec-len uv)))))
+
+;; Entry point returning 0 on exact match.
+(def main () -> i64
+  (let ((a (pack-cfg 6))
+        (b (use-cfg-and-alloc 6 8)))
+    (if (and (fx= a (fxor 16 (fxor (fxshl 128 10) (fxor (fxshl 8 19) (fxshl 128 25)))))
+             (fx= b 32))
+      0
+      1)))
