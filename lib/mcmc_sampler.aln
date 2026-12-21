@@ -8,7 +8,8 @@
     mcmcchain-divergent mcmcchain-step-size hmc-dim-ok? hmc hmc-chains hmc-chains-map hmc-chains-with
     hmc-chains-map-with mh HmcIpCfg hmcipcfg-n hmcipcfg-warm hmcipcfg-draws hmcipcfg-leaps hmcipcfg-adapt
     Adapt hmc-ip-check hmc-ip-init-state hmc-ip-copy! hmc-ip-grad-ok? hmc-ip-batch-draws hmc-ip-gather!
-    hmc-ip-bm! hmc-ip-kick-zb! hmc-ip-kick-direct! hmc-ip-drift-from! hmc-ip-drift-self! hmc-ip-kick!
+    hmc-ip-bm! hmc-ip-kick-zb! hmc-ip-kick-direct! hmc-ip-drift-from! hmc-ip-drift-self!
+    hmc-ip-drift-from-chk! hmc-ip-drift-self-chk! hmc-ip-kick!
     hmc-ip-decide hmc-ip-warm-adapt hmc-ip-store! hmc-ip-skip hmc-ip-adapt hmc-ip-make-chain
     hmc-ip-make-chain-yb all-finite?)
 
@@ -705,7 +706,7 @@
         (rk-bm-simd! (f64-vec-set zb i (f64* rd c)) (fx+ i 1) n scr))))
 
   ;; Out-of-line frameless nogc PTW batch normal consumer (not inlined -> keeps hmc-sample-10! compact for PWF & unbox-f64!).
-  (def- rk-kick-from-batch! ((v !f64-vec) (zb &f64-vec) (cg f64-vec) (heps f64) (boff i64)) -> !f64-vec
+  (def- rk-kick-from-batch! ((v !f64-vec) (zb &f64-vec) (cg &f64-vec) (heps f64) (boff i64)) -> !f64-vec
     (if (fx< boff 0) (rk-kick-from-batch! v zb cg heps 0)
       (let* ((b (fxand boff 255))
              (_a (f64-vec-ref cg 9)) (_z0 (f64-vec-ref zb b)) (_z9 (f64-vec-ref zb (fx+ b 9)))
@@ -732,7 +733,7 @@
                       0 (f64+ z0 (f64* (f64-vec-ref cg 0) heps))))))
 
   ;; Out-of-line frameless nogc PTW per-draw store (not inlined -> saves ~75 KiB ELF bloat, keeps hmc-sample-10! compact!).
-  (def- store-10! ((out !f64-vec) (x f64-vec) (base i64)) -> !f64-vec
+  (def- store-10! ((out !f64-vec) (x &f64-vec) (base i64)) -> !f64-vec
     (if (fx< base 0) (store-10! out x 0)
       (let* ((b (fxand base 1073741823)) (b8 (fxand (fx+ b 8) 1073741823))
              (_o0 (f64-vec-ref out b)) (_o7 (f64-vec-ref out (fx+ b 7))) (_o9 (f64-vec-ref out (fx+ b8 1)))
@@ -741,32 +742,31 @@
              ((o1 !f64-vec) (store-blk4 o0 x b 4)))
         (store-blk4 o1 x b 0))))
 
-  ;; Out-of-line frameless nogc PTW 10-lane drift (1 wr check instead of 10, zero rt_fbip_f64_vec_set in hmc-sample-10!).
-  ;; Returns the drifted q vector when all 10 lanes are finite, or xq as sentinel to trigger drift-check-cold!.
-  (def- drift-10-pwf! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64) (flag i64)) -> f64-vec
+  ;; Out-of-line frameless nogc PTW 10-lane drift shared by both closure and in-place HMC paths.
+  ;; Mode flag == 0: returns xq on non-finite sum (closure sentinel); flag == 1: writes NaN to q[0] (in-place sentinel).
+  (def- drift-10-pwf! ((q !f64-vec) (xq &f64-vec) (v &f64-vec) (eps f64) (flag i64)) -> !f64-vec
     (if (fx< flag 0) (drift-10-pwf! q xq v eps 0)
       (let* ((_q (f64-vec-ref q 9)) (_v (f64-vec-ref v 9)) (_x (f64-vec-ref xq 9))
              (q9 (f64+ (f64* (f64-vec-ref v 9) eps) (f64-vec-ref xq 9)))
              (q8 (f64+ (f64* (f64-vec-ref v 8) eps) (f64-vec-ref xq 8)))
              ((o0 !f64-vec) (f64-vec-set (f64-vec-set q 9 q9) 8 q8))
-             (a89 (f64+ q8 q9))
+             (f89 (f64+ (f64- q8 q8) (f64- q9 q9)))
              (q7 (f64+ (f64* (f64-vec-ref v 7) eps) (f64-vec-ref xq 7)))
              (q6 (f64+ (f64* (f64-vec-ref v 6) eps) (f64-vec-ref xq 6)))
              (q5 (f64+ (f64* (f64-vec-ref v 5) eps) (f64-vec-ref xq 5)))
              (q4 (f64+ (f64* (f64-vec-ref v 4) eps) (f64-vec-ref xq 4)))
              ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o0 7 q7) 6 q6) 5 q5) 4 q4))
-             (a47 (f64+ (f64+ q4 q5) (f64+ q6 q7)))
+             (f47 (f64+ (f64+ (f64- q4 q4) (f64- q5 q5)) (f64+ (f64- q6 q6) (f64- q7 q7))))
              (q3 (f64+ (f64* (f64-vec-ref v 3) eps) (f64-vec-ref xq 3)))
              (q2 (f64+ (f64* (f64-vec-ref v 2) eps) (f64-vec-ref xq 2)))
              (q1 (f64+ (f64* (f64-vec-ref v 1) eps) (f64-vec-ref xq 1)))
              (q0v (f64+ (f64* (f64-vec-ref v 0) eps) (f64-vec-ref xq 0)))
              ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 3 q3) 2 q2) 1 q1) 0 q0v))
-             (a03 (f64+ (f64+ q0v q1) (f64+ q2 q3)))
-             (s (f64+ (f64+ a89 a47) a03)))
-        (if (f64< (f64- s s) 1.0) o2 xq))))
+             (f03 (f64+ (f64+ (f64- q0v q0v) (f64- q1 q1)) (f64+ (f64- q2 q2) (f64- q3 q3)))))
+        (if (f64= (f64+ (f64+ f89 f47) f03) 0.0) o2 (f64-vec-set o2 0 (f64/ 0.0 0.0))))))
 
   ;; Out-of-line frameless nogc PTW 10-lane interior kick (1 wr check instead of 10, zero rt_fbip_f64_vec_set!).
-  (def- kick-10-pwf! ((v !f64-vec) (ng f64-vec) (eps f64) (flag i64)) -> !f64-vec
+  (def- kick-10-pwf! ((v !f64-vec) (ng &f64-vec) (eps f64) (flag i64)) -> !f64-vec
     (if (fx< flag 0) (kick-10-pwf! v ng eps 0)
       (let* ((_v (f64-vec-ref v 9)) (_g (f64-vec-ref ng 9))
              (u9 (f64+ (f64* (f64-vec-ref ng 9) eps) (f64-vec-ref v 9)))
@@ -775,16 +775,17 @@
              ((v1 !f64-vec) (kick-blk4 v0 ng eps 4)))
         (kick-blk4 v1 ng eps 0))))
 
-  ;; Direct nogc 10-lane drift wrapper delegating to PTW drift-10-pwf!.
+  ;; Direct nogc 10-lane drift wrapper delegating to PTW drift-10-pwf! (returns xq sentinel if non-finite).
   (def- drift-10! ((q !f64-vec) (xq f64-vec) (v &f64-vec) (eps f64)) -> f64-vec
-    (drift-10-pwf! q xq v eps 0))
+    (let ((o (drift-10-pwf! q xq v eps 0)))
+      (if (fin-p (f64-vec-ref o 0)) o xq)))
 
   ;; Direct nogc 10-lane interior kick wrapper delegating to PTW kick-10-pwf!.
   (def- kick-10! ((v !f64-vec) (ng f64-vec) (eps f64)) -> !f64-vec
     (kick-10-pwf! v ng eps 0))
 
   ;; Direct 10-lane final kick + kinetic energy using overflow-resistant (0.5 * x) * x matching kick-kinetic.
-  (def- kk-10 ((v &f64-vec) (g f64-vec) (heps f64)) -> f64
+  (def- kk-10 ((v &f64-vec) (g &f64-vec) (heps f64)) -> f64
     (let* ((_a (f64-vec-ref g 9)) (_b (f64-vec-ref v 9))
            (x0 (f64+ (f64* (f64-vec-ref g 0) heps) (f64-vec-ref v 0)))
            (x1 (f64+ (f64* (f64-vec-ref g 1) heps) (f64-vec-ref v 1)))
@@ -890,9 +891,9 @@
   (defmacro drift-10-inline (xq v eps q-out ok-out body)
     `(let ((q0# (drift-10-pwf! (f64-vec-make 10 0.0) ,xq ,v ,eps 0)))
        (bind (,q-out ,ok-out)
-         (if (not (eq q0# ,xq))
+         (if (fin-p (f64-vec-ref q0# 0))
            (values q0# t)
-           (drift-check-cold! (f64-vec-make 10 0.0) ,xq ,v 0 10 ,eps))
+           (values ,xq nil))
          ,body)))
 
   ;; Compact unboxed-f64 14-param v-reusing 10D HMC sampler (out-of-line store-10!/rk-kick-from-batch!, inlined drift/kick/kk!).
@@ -1104,8 +1105,10 @@
 
   ;; Gathers bd whole draws of Box-Muller inputs for arbitrary dimension n <= 160 into scr[0..959] (O(1) guarded).
   (def hmc-ip-gather! ((scr !f64-vec) (bd i64) (n i64) (h i64) (l i64)) -> !f64-vec
-    (if (or (fx<= bd 0) (fx<= n 0) (fx> n 160) (fx> bd 31) (fx> (fx* bd n) 160) (fx< (f64-vec-len scr) 960)) scr
-      (ip-gather-loop! scr 0 (fx* bd n) 0 n h l 8796093022208.0 6.975736996017264e-16 1.0)))
+    (cond
+      ((or (fx<= bd 0) (fx<= n 0) (fx> n 160) (fx> bd 31) (fx> (fx* bd n) 160) (fx< (f64-vec-len scr) 960)) scr)
+      ((fx= n 10) (rk-gather-batch! scr 0 (fx* bd 10) 0 h l 8796093022208.0 6.975736996017264e-16 1.0))
+      (t (ip-gather-loop! scr 0 (fx* bd n) 0 n h l 8796093022208.0 6.975736996017264e-16 1.0))))
 
   ;; Evaluates contiguous unit-stride SIMD Box-Muller over bc lanes from scr into zb (O(1) guarded).
   (def hmc-ip-bm! ((zb !f64-vec) (bc i64) (scr &f64-vec)) -> !f64-vec
@@ -1130,13 +1133,15 @@
       (ip-zb-vec! (f64-vec-set v i (f64+ (f64-vec-ref zb (fx+ boff i)) (f64* (f64-vec-ref cg i) heps)))
         (fx+ i 1) zb cg boff n heps)))
 
-  ;; Initializes momentum v[0..n-1] via AVX-512/AVX2 vector kick and stores exact k0 at v[n] (O(1) guarded).
+  ;; Initializes momentum v[0..n-1] via 10D fused kernel or vector kick and stores exact k0 at v[n] (O(1) guarded).
   (def hmc-ip-kick-zb! ((v !f64-vec) (zb &f64-vec) (cg &f64-vec) (boff i64) (n i64) (heps f64)) -> !f64-vec
-    (if (or (fx<= n 0) (fx< boff 0) (fx>= n (f64-vec-len v)) (fx> n (f64-vec-len cg))
-            (fx> n (fx- (f64-vec-len zb) boff))) v
-      (let* ((k0 (f64* 0.5 (ip-zb-sumsq zb boff (fx+ boff n) 0.0)))
-             ((v0 !f64-vec) (f64-vec-set v n k0)))
-        (ip-zb-vec! v0 0 zb cg boff n heps))))
+    (cond
+      ((or (fx<= n 0) (fx< boff 0) (fx>= n (f64-vec-len v)) (fx> n (f64-vec-len cg))
+           (fx> n (fx- (f64-vec-len zb) boff))) v)
+      ((and (fx= n 10) (fx<= boff 245)) (rk-kick-from-batch! v zb cg heps boff))
+      (t (let* ((k0 (f64* 0.5 (ip-zb-sumsq zb boff (fx+ boff n) 0.0)))
+                ((v0 !f64-vec) (f64-vec-set v n k0)))
+           (ip-zb-vec! v0 0 zb cg boff n heps)))))
 
   ;; Direct Box-Muller momentum refresh + initial half-step kick for high dimensions n > 160 (O(1) guarded).
   (def hmc-ip-kick-direct! ((v !f64-vec) (cg &f64-vec) (h i64) (l i64) (n i64) (heps f64)) -> !f64-vec
@@ -1154,16 +1159,54 @@
     (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len q)) (fx> n (f64-vec-len src)) (fx> n (f64-vec-len v))) q
       (ip-drift-from-loop! q i src v n eps)))
 
+  ;; Writes q[0..n-1] = src + eps*v in place and marks q[0] = NaN if any lane is non-finite (eliminates all-finite? pass).
+  (def hmc-ip-drift-from-chk! ((q !f64-vec) (src &f64-vec) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (cond
+      ((or (fx<= n 0) (fx> n (f64-vec-len q)) (fx> n (f64-vec-len src)) (fx> n (f64-vec-len v))) q)
+      ((fx= n 10) (drift-10-pwf! q src v eps 0))
+      (t (let (((q1 !f64-vec) (ip-drift-from-loop! q 0 src v n eps)))
+           (if (all-finite-loop? q1 0 n) q1 (f64-vec-set q1 0 (f64/ 0.0 0.0)))))))
+
   ;; Inner step-1 AVX-512/AVX2 auto-vectorized self-drift q[i] += eps*v[i].
   (def- ip-drift-self-loop! ((q !f64-vec) (i i64) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
     (if (fx>= i n) q
       (ip-drift-self-loop! (f64-vec-set q i (f64+ (f64* (f64-vec-ref v i) eps) (f64-vec-ref q i)))
         (fx+ i 1) v n eps)))
 
+  ;; Straight-line PTW 10-lane self-drift q[0..9] += eps*v with overflow-free finite check (writes NaN at q[0] if non-finite).
+  (def- drift-self-10-chk! ((q !f64-vec) (v &f64-vec) (eps f64) (flag i64)) -> !f64-vec
+    (if (fx< flag 0) (drift-self-10-chk! q v eps 0)
+      (let* ((_q (f64-vec-ref q 9)) (_v (f64-vec-ref v 9))
+             (q9 (f64+ (f64* (f64-vec-ref v 9) eps) (f64-vec-ref q 9)))
+             (q8 (f64+ (f64* (f64-vec-ref v 8) eps) (f64-vec-ref q 8)))
+             ((o0 !f64-vec) (f64-vec-set (f64-vec-set q 9 q9) 8 q8))
+             (f89 (f64+ (f64- q8 q8) (f64- q9 q9)))
+             (q7 (f64+ (f64* (f64-vec-ref v 7) eps) (f64-vec-ref o0 7)))
+             (q6 (f64+ (f64* (f64-vec-ref v 6) eps) (f64-vec-ref o0 6)))
+             (q5 (f64+ (f64* (f64-vec-ref v 5) eps) (f64-vec-ref o0 5)))
+             (q4 (f64+ (f64* (f64-vec-ref v 4) eps) (f64-vec-ref o0 4)))
+             ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o0 7 q7) 6 q6) 5 q5) 4 q4))
+             (f47 (f64+ (f64+ (f64- q4 q4) (f64- q5 q5)) (f64+ (f64- q6 q6) (f64- q7 q7))))
+             (q3 (f64+ (f64* (f64-vec-ref v 3) eps) (f64-vec-ref o1 3)))
+             (q2 (f64+ (f64* (f64-vec-ref v 2) eps) (f64-vec-ref o1 2)))
+             (q1 (f64+ (f64* (f64-vec-ref v 1) eps) (f64-vec-ref o1 1)))
+             (q0 (f64+ (f64* (f64-vec-ref v 0) eps) (f64-vec-ref o1 0)))
+             ((o2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set o1 3 q3) 2 q2) 1 q1) 0 q0))
+             (f03 (f64+ (f64+ (f64- q0 q0) (f64- q1 q1)) (f64+ (f64- q2 q2) (f64- q3 q3)))))
+        (if (f64= (f64+ (f64+ f89 f47) f03) 0.0) o2 (f64-vec-set o2 0 (f64/ 0.0 0.0))))))
+
   ;; Updates q[i..n-1] += eps*v in place after O(1) bounds validation.
   (def hmc-ip-drift-self! ((q !f64-vec) (i i64) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
     (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len q)) (fx> n (f64-vec-len v))) q
       (ip-drift-self-loop! q i v n eps)))
+
+  ;; Updates q[0..n-1] += eps*v in place and marks q[0] = NaN if any lane is non-finite (eliminates all-finite? pass).
+  (def hmc-ip-drift-self-chk! ((q !f64-vec) (v &f64-vec) (n i64) (eps f64)) -> !f64-vec
+    (cond
+      ((or (fx<= n 0) (fx> n (f64-vec-len q)) (fx> n (f64-vec-len v))) q)
+      ((fx= n 10) (drift-self-10-chk! q v eps 0))
+      (t (let (((q1 !f64-vec) (ip-drift-self-loop! q 0 v n eps)))
+           (if (all-finite-loop? q1 0 n) q1 (f64-vec-set q1 0 (f64/ 0.0 0.0)))))))
 
   ;; Inner step-1 AVX-512/AVX2 auto-vectorized interior momentum kick v[i] += eps*g[i].
   (def- ip-kick-loop! ((v !f64-vec) (i i64) (g &f64-vec) (n i64) (eps f64)) -> !f64-vec
@@ -1173,8 +1216,10 @@
 
   ;; Updates interior momentum v[i..n-1] += eps*g in place after O(1) bounds validation.
   (def hmc-ip-kick! ((v !f64-vec) (i i64) (g &f64-vec) (n i64) (eps f64)) -> !f64-vec
-    (if (or (fx< i 0) (fx< n i) (fx> n (f64-vec-len v)) (fx> n (f64-vec-len g))) v
-      (ip-kick-loop! v i g n eps)))
+    (cond
+      ((or (fx< i 0) (fx< n i) (fx> n (f64-vec-len v)) (fx> n (f64-vec-len g))) v)
+      ((and (fx= i 0) (fx= n 10)) (kick-10-pwf! v g eps 0))
+      (t (ip-kick-loop! v i g n eps))))
 
   ;; Inner step-1 AVX-512/AVX2 auto-vectorized draw store out[base+i] = x[i].
   (def- ip-store-loop! ((out !f64-vec) (i i64) (x &f64-vec) (base i64) (n i64)) -> !f64-vec
@@ -1183,15 +1228,17 @@
 
   ;; Copies retained draw x[i..n-1] into out[base+i..base+n-1] in place after O(1) bounds validation.
   (def hmc-ip-store! ((out !f64-vec) (i i64) (x &f64-vec) (base i64) (n i64)) -> !f64-vec
-    (if (or (fx< i 0) (fx< base 0) (fx< n i) (fx> n (f64-vec-len x)) (fx> n (fx- (f64-vec-len out) base))) out
-      (ip-store-loop! out i x base n)))
+    (cond
+      ((or (fx< i 0) (fx< base 0) (fx< n i) (fx> n (f64-vec-len x)) (fx> n (fx- (f64-vec-len out) base))) out)
+      ((and (fx= i 0) (fx= n 10) (fx<= base 1073741813)) (store-10! out x base))
+      (t (ip-store-loop! out i x base n))))
 
   ;; Fuses final half-step kinetic energy, log-acceptance ratio, and exact Metropolis decision into one unboxed i64
   ;; return (-1 divergent/non-finite/invalid, 0 rejected, 1 accepted), eliminating cross-module f64 boxing completely.
   (def hmc-ip-decide ((v &f64-vec) (g &f64-vec) (cg &f64-vec) (n i64) (h i64) (l i64)
                       (steps i64) (heps f64)) -> i64
     (if (or (fx<= n 0) (fx>= n (f64-vec-len v)) (fx>= n (f64-vec-len g)) (fx>= n (f64-vec-len cg))) -1
-      (let* ((ke1 (kick-kinetic v g heps 0 n 0.0))
+      (let* ((ke1 (if (fx= n 10) (kk-10 v g heps) (kick-kinetic v g heps 0 n 0.0)))
              (ratio (f64+ (f64- (f64-vec-ref g n) (f64-vec-ref cg n)) (f64- (f64-vec-ref v n) ke1))))
         (cond
           ((not (fin-p ratio)) -1)
