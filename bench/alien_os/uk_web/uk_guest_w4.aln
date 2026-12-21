@@ -1,40 +1,78 @@
 ;;; W4 auto-escaped SSR HTML handler of the pure Typed Alien-S web unikernel: `GET /table/:page` renders the
 ;;; bench/web 100-row table with real per-row HTML escaping of the generated user names and URL scheme
 ;;; validation (`java<TAB>script:` and other unsafe URLs become `#blocked-url`), matching the shared W4 checksum.
+;;; The page is rendered straight into the connection's response stream behind a fixed-length header, and the
+;;; escaping and URL checks scan 8 bytes per step (SWAR) between special bytes.
 
 ;; HTML escaping, URL validation and the page renderer.
 (def uk-w4-src () -> list
-  '(;; Copies q[src, src+n) to q[dst..] HTML-escaped (& < > " '); returns the bytes written.
+  '(;; Copies q[src, src+n) to q[dst..] HTML-escaped (& < > " '); returns the bytes written. Eight bytes per step:
+    ;; a zero-byte test of x XOR each special byte finds the first special byte of the word (the lowest flagged
+    ;; byte is exact), the clean prefix is stored with one 8-byte store (the bytes past it are overwritten by
+    ;; what follows) and the special byte is escaped. May write up to 8 bytes past the returned length.
     (def html_esc_copy ((q (slice u8 mut)) (dst i64) (src i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
-      (if (or (< src 0) (< n 0) (> n 256) (> (+ src n) K-QLEN) (< dst 0) (> (+ dst (* 6 n)) K-QLEN))
+      (if (or (< src 0) (< n 0) (> n 256) (> (+ src n) K-QLEN) (< dst 0) (> (+ dst (+ (* 6 n) 8)) K-QLEN))
         (return (at q -1)))
       (let ((i i64 0)
             (w i64 dst))
         (while (< i n)
-          (let ((ch i64 (at q (+ src i))))
-            (win! q w 8)
-            (if (= ch 38)
-              (progn (put-lit! q w "&amp;") (set! w (+ w 5)))
-              (if (= ch 60)
-                (progn (put-lit! q w "&lt;") (set! w (+ w 4)))
-                (if (= ch 62)
-                  (progn (put-lit! q w "&gt;") (set! w (+ w 4)))
-                  (if (= ch 34)
-                    (progn (put-lit! q w "&quot;") (set! w (+ w 6)))
-                    (if (= ch 39)
-                      (progn (put-lit! q w "&#x27;") (set! w (+ w 6)))
-                      (progn (put! q w ch) (set! w (+ w 1)))))))))
-          (set! i (+ i 1)))
+          (if (<= (+ i 8) n)
+            (let* ((x i64 (load-u64 q (+ src i)))
+                   (t1 i64 (bit-xor x 2748926567846913574))
+                   (t2 i64 (bit-xor x 4340410370284600380))
+                   (t3 i64 (bit-xor x 4485090715960753726))
+                   (t4 i64 (bit-xor x 2459565876494606882))
+                   (t5 i64 (bit-xor x 2821266740684990247))
+                   (m i64 (bit-and (bit-or (bit-or (bit-and (- t1 72340172838076673) (bit-not t1))
+                                                   (bit-and (- t2 72340172838076673) (bit-not t2)))
+                                           (bit-or (bit-or (bit-and (- t3 72340172838076673) (bit-not t3))
+                                                           (bit-and (- t4 72340172838076673) (bit-not t4)))
+                                                   (bit-and (- t5 72340172838076673) (bit-not t5))))
+                                   -9187201950435737472)))
+              (put-u64! q w x)
+              (if (= m 0)
+                (progn (set! w (+ w 8)) (set! i (+ i 8)))
+                (let ((p i64 (shr (ctz m) 3)))
+                  (set! w (+ w p))
+                  (set! i (+ i p))
+                  (set! w (+ w (call-leaf html_esc_byte q w (at q (+ src i)))))
+                  (set! i (+ i 1)))))
+            (progn
+              (set! w (+ w (call-leaf html_esc_byte q w (at q (+ src i)))))
+              (set! i (+ i 1)))))
         (return (- w dst))))
 
+    ;; Writes byte `ch` at q[w..], HTML-escaped when it is & < > " or '; returns the bytes written.
+    (def html_esc_byte ((q (slice u8 mut)) (w i64) (ch i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q w 8)
+      (if (= ch 38) (progn (put-lit! q w "&amp;") (return 5)))
+      (if (= ch 60) (progn (put-lit! q w "&lt;") (return 4)))
+      (if (= ch 62) (progn (put-lit! q w "&gt;") (return 4)))
+      (if (= ch 34) (progn (put-lit! q w "&quot;") (return 6)))
+      (if (= ch 39) (progn (put-lit! q w "&#x27;") (return 6)))
+      (put! q w ch)
+      (return 1))
+
     ;; 1 when the URL q[o, o+n) is safe for an href (http:, https:, mailto:, or a relative "/", "#", "?" form
-    ;; without control characters or backslashes; "//" is refused), else 0.
+    ;; without control characters or backslashes; "//" is refused), else 0. The control / DEL / backslash scan
+    ;; tests 8 bytes per step (any byte below 32, or equal to 127 or 92).
     (def safe_url ((q (slice u8)) (o i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (if (or (< o 0) (< n 0) (> (+ o (+ n 8)) K-QLEN)) (return (at q -1)))
       (if (= n 0) (return 0))
       (let ((i i64 0))
+        (while (<= (+ i 8) n)
+          (let* ((x i64 (load-u64 q (+ o i)))
+                 (t1 i64 (bit-xor x 9187201950435737471))
+                 (t2 i64 (bit-xor x 6655295901103053916))
+                 (m i64 (bit-and (bit-or (bit-and (- x 2314885530818453536) (bit-not x))
+                                         (bit-or (bit-and (- t1 72340172838076673) (bit-not t1))
+                                                 (bit-and (- t2 72340172838076673) (bit-not t2))))
+                                 -9187201950435737472)))
+            (if (!= m 0) (return 0)))
+          (set! i (+ i 8)))
         (while (< i n)
           (let ((b i64 (at q (+ o i))))
             (if (or (<= b 31) (= b 127) (= b 92)) (return 0)))
@@ -48,22 +86,27 @@
         (if (or (= c0 47) (= c0 35) (= c0 63)) (return 1))
         (return 0)))
 
-    ;; Writes one table row for user `uid` (row index `i`) at q[w..] using q[tmp..] for the raw strings;
-    ;; returns the bytes written.
+    ;; Writes one table row for user `uid` (row index `i`) at q[w..] using q[tmp..] for the raw strings (the
+    ;; decimal uid is formatted once at tmp+96 and copied as one 8-byte word); returns the bytes written.
     (def w4_row ((q (slice u8 mut)) (w i64) (tmp i64) (uid i64) (i i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q w 512)
       (win! q tmp 128)
-      (let ((o i64 w)
-            (n i64 0))
+      (if (or (< uid 0) (> uid 99999999)) (return (at q -1)))
+      (let* ((o i64 w)
+             (dl i64 (call-leaf put_dec q (+ tmp 96) uid))
+             (dw i64 (load-u64 q (+ tmp 96)))
+             (n i64 0))
         (put-lit! q w "<tr><td>")
         (set! w (+ w (lit-len "<tr><td>")))
-        (set! w (+ w (call-leaf put_dec q w uid)))
+        (put-u64! q w dw)
+        (set! w (+ w dl))
         (win! q w 16)
         (put-lit! q w "</td><td>")
         (set! w (+ w (lit-len "</td><td>")))
         (put-lit! q tmp "User <")
-        (set! n (+ (lit-len "User <") (call-leaf put_dec q (+ tmp (lit-len "User <")) uid)))
+        (put-u64! q (+ tmp (lit-len "User <")) dw)
+        (set! n (+ (lit-len "User <") dl))
         (win! q (+ tmp n) 32)
         (put-lit! q (+ tmp n) "> & \"quote\" 'x'")
         (set! n (+ n (lit-len "> & \"quote\" 'x'")))
@@ -75,7 +118,8 @@
           (progn (put-lit! q tmp "java\tscript:alert(1)") (set! n (lit-len "java\tscript:alert(1)")))
           (progn
             (put-lit! q tmp "https://example.com/u/")
-            (set! n (+ (lit-len "https://example.com/u/") (call-leaf put_dec q (+ tmp (lit-len "https://example.com/u/")) uid)))))
+            (put-u64! q (+ tmp (lit-len "https://example.com/u/")) dw)
+            (set! n (+ (lit-len "https://example.com/u/") dl))))
         (if (= (call-leaf safe_url q tmp n) 0)
           (progn (put-lit! q tmp "#blocked-url") (set! n (lit-len "#blocked-url"))))
         (set! w (+ w (call-leaf html_esc_copy q w tmp n)))
@@ -83,8 +127,12 @@
         (put-lit! q w "\">profile</a></td></tr>")
         (return (- (+ w (lit-len "\">profile</a></td></tr>")) o))))
 
-    ;; W4 `GET /table/:page` (page 0..99999): renders the page into the scratch area, then appends header and
-    ;; body. Returns bytes appended, -1 when the route does not match, or -2 without room.
+    ;; W4 `GET /table/:page` (page 0..99999): renders the page straight into the response stream behind a
+    ;; fixed-length header (the content-length value is space-padded, valid OWS, so the header is written first
+    ;; and rewritten with the real length). Before each row at least 512 bytes of the 15,600-byte reservation
+    ;; must remain (a row is at most 442 bytes even if every raw byte were escaped; the largest page, 99999, has
+    ;; 15,045 bytes before its last row). Returns bytes appended, -1 when the route does not match, or -2 without
+    ;; room.
     (def w4_render ((q (slice u8 mut)) (c i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -99,26 +147,28 @@
           (if (or (= dl 0) (> dl 5) (!= dl (- pe 7))) (return -1))
           (let* ((pg i64 (call-leaf digits_val q (+ tg 7) dl))
                  (o i64 (call-leaf tx_reserve q c 15600))
-                 (b i64 K-SCR)
                  (tmp i64 (+ K-SCR 24576))
-                 (w i64 K-SCR)
                  (i i64 0))
             (if (< o 0) (return -2))
-            (put-lit! q w "<!doctype html><html><head><title>Page ")
-            (set! w (+ w (lit-len "<!doctype html><html><head><title>Page ")))
-            (set! w (+ w (call-leaf put_dec q w pg)))
-            (win! q w 64)
-            (put-lit! q w "</title></head><body><table><tbody>")
-            (set! w (+ w (lit-len "</title></head><body><table><tbody>")))
-            (while (< i 100)
-              (set! w (+ w (call-leaf w4_row q w tmp (+ (* pg 100) i) i)))
-              (set! i (+ i 1)))
-            (win! q w 32)
-            (put-lit! q w "</tbody></table></body></html>")
-            (set! w (+ w (lit-len "</tbody></table></body></html>")))
-            (let* ((blen i64 (- w b))
-                   (h i64 (call-leaf http_hdr q o 4 blen (load-u64 q K-P-CLOSE))))
-              (if (> (+ h blen) 15600) (return (at q -1)))
-              (if (= (load-u64 q K-P-HEAD) 0) (call-leaf copy_fwd q (+ o h) b blen))
-              (call-leaf tx_commit q c (+ (+ o h) (if (= (load-u64 q K-P-HEAD) 1) 0 blen)))
-              (return (+ h blen))))))))))
+            (let* ((h i64 (call-leaf http_hdr q o 4 0 (load-u64 q K-P-CLOSE)))
+                   (b i64 (+ o h))
+                   (w i64 b))
+              (win! q w 128)
+              (put-lit! q w "<!doctype html><html><head><title>Page ")
+              (set! w (+ w (lit-len "<!doctype html><html><head><title>Page ")))
+              (set! w (+ w (call-leaf put_dec q w pg)))
+              (win! q w 64)
+              (put-lit! q w "</title></head><body><table><tbody>")
+              (set! w (+ w (lit-len "</title></head><body><table><tbody>")))
+              (while (< i 100)
+                (if (> (- w o) (- 15600 512)) (return (at q -1)))
+                (set! w (+ w (call-leaf w4_row q w tmp (+ (* pg 100) i) i)))
+                (set! i (+ i 1)))
+              (win! q w 32)
+              (put-lit! q w "</tbody></table></body></html>")
+              (set! w (+ w (lit-len "</tbody></table></body></html>")))
+              (let ((blen i64 (- w b)))
+                (if (or (> (- w o) 15600) (!= (call-leaf http_hdr q o 4 blen (load-u64 q K-P-CLOSE)) h))
+                  (return (at q -1)))
+                (call-leaf tx_commit q c (if (= (load-u64 q K-P-HEAD) 1) b w))
+                (return (- w o)))))))))))

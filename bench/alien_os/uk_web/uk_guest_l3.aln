@@ -1,7 +1,9 @@
 ;;; Ethernet, ARP, IPv4 and TCP segment framing of the pure Typed Alien-S web unikernel: RFC 1071 checksums,
 ;;; byte copies, ARP replies and announcements, IPv4 receive validation (version, IHL, lengths, fragments,
 ;;; destination, header checksum) and one shared Ethernet + IPv4 + TCP header emitter used by the connection
-;;; segment path and the RST-for-unknown-segment path, with full software checksums into a TX DMA slot.
+;;; segment path and the RST-for-unknown-segment path. Connection segments use the negotiated offloads (TCP
+;;; checksum completed by the device, TSO for segments longer than the MSS in a large TX slot) or full software
+;;; checksums; RSTs for unknown segments always carry a software checksum.
 
 ;; Checksums, copies and byte swaps.
 (def uk-csum-src () -> list
@@ -194,36 +196,58 @@
 
     ;; Frames one TCP segment of record `c` (offset in q): `sf` = (flags << 32) | seq, and `plen` payload bytes
     ;; taken from the record's unacknowledged response stream at offset `doff`. SYN segments carry an MSS option.
-    ;; Queues the TX descriptor; returns 0, or -1 when the TX ring is full.
+    ;; With VIRTIO_NET_F_CSUM the virtio_net_hdr asks the device to complete the TCP checksum (the field holds the
+    ;; pseudo-header sum); a payload longer than the peer MSS (HOST_TSO4 only, at most K-TSOMAX) goes out as one
+    ;; TCPv4 GSO segment in a large slot. Queues the TX descriptor; returns 0, -1 when the TX ring is full, or -2
+    ;; when a TSO segment finds no free large slot.
     (def tcp_emit ((q (slice u8 mut)) (c i64) (sf i64) (doff i64) (plen i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
-      (let ((seq i64 (bit-and sf 4294967295))
-            (flags i64 (bit-and (shr sf 32) 255))
-            (base i64 (+ (+ c K-CF-TXB) (load-u64 q (+ c K-CF-TXOFF)))))
-        (if (or (< plen 0) (> plen K-MSS) (< doff 0) (> (+ (+ doff plen) (load-u64 q (+ c K-CF-TXOFF))) K-CF-TXCAP))
+      (let* ((seq i64 (bit-and sf 4294967295))
+             (flags i64 (bit-and (shr sf 32) 255))
+             (base i64 (+ (+ c K-CF-TXB) (load-u64 q (+ c K-CF-TXOFF))))
+             (feat i64 (load-u64 q K-H-FEAT))
+             (mss i64 (load-u64 q (+ c K-CF-MSS)))
+             (tso i64 (if (> plen mss) 1 0)))
+        (if (or (< plen 0) (> plen (if (= (bit-and feat K-F-TSO4) 0) K-MSS K-TSOMAX)) (< doff 0)
+                (> (+ (+ doff plen) (load-u64 q (+ c K-CF-TXOFF))) K-CF-TXCAP)
+                (and (= tso 1) (or (= (bit-and feat K-F-TSO4) 0) (< mss K-MINMSS) (!= (bit-and flags K-TF-SYN) 0))))
           (return (at q -1)))
         (let ((id i64 (call-leaf tx_alloc q)))
           (if (< id 0) (return -1))
-          (let* ((tb i64 (+ K-TXB (shl id K-BUFSH)))
-                 (thl i64 (if (= (bit-and flags K-TF-SYN) 0) 20 24))
-                 (pip i64 (load-u64 q (+ c K-CF-PIP)))
-                 (space i64 (call-leaf rcv_wnd q c)))
-            (win! q tb 2048)
-            (call-leaf ip_hdr_emit q tb (load-u64 q (+ c K-CF-PMAC)) pip (+ (+ 20 thl) plen))
-            (put-u16! q (+ tb 46) (load-u64 q K-H-PORTBE))
-            (put-u16! q (+ tb 48) (load-u64 q (+ c K-CF-PPORT)))
-            (put-u32! q (+ tb 50) (call-leaf bswap32 seq))
-            (put-u32! q (+ tb 54) (if (= (bit-and flags K-TF-ACK) 0) 0
-                                    (call-leaf bswap32 (load-u64 q (+ c K-CF-RNXT)))))
-            (put! q (+ tb 58) (shl thl 2))
-            (put! q (+ tb 59) flags)
-            (put-u16! q (+ tb 60) (call-leaf bswap16 space))
-            (put-u32! q (+ tb 62) 0)
-            (if (= thl 24) (put-u32! q (+ tb 66) (le-word 2 4 5 180)))
-            (if (> plen 0) (call-leaf copy_fwd q (+ (+ tb 46) thl) (+ base doff) plen))
-            (call-leaf tcp_csum_put q tb pip (+ thl plen))
-            (return (call-leaf tx_queue q id (+ 12 (+ 34 (+ thl plen)))))))))
+          (let ((tb i64 (if (= tso 0) (+ K-TXB (shl id K-BUFSH)) (call-leaf big_attach q id))))
+            (if (< tb 0) (progn (call-leaf tx_unalloc q id) (return -2)))
+            (let* ((thl i64 (if (= (bit-and flags K-TF-SYN) 0) 20 24))
+                   (pip i64 (load-u64 q (+ c K-CF-PIP)))
+                   (space i64 (call-leaf rcv_wnd q c)))
+              (win! q tb 2048)
+              (call-leaf ip_hdr_emit q tb (load-u64 q (+ c K-CF-PMAC)) pip (+ (+ 20 thl) plen))
+              (put-u16! q (+ tb 46) (load-u64 q K-H-PORTBE))
+              (put-u16! q (+ tb 48) (load-u64 q (+ c K-CF-PPORT)))
+              (put-u32! q (+ tb 50) (call-leaf bswap32 seq))
+              (put-u32! q (+ tb 54) (if (= (bit-and flags K-TF-ACK) 0) 0
+                                      (call-leaf bswap32 (load-u64 q (+ c K-CF-RNXT)))))
+              (put! q (+ tb 58) (shl thl 2))
+              (put! q (+ tb 59) flags)
+              (put-u16! q (+ tb 60) (call-leaf bswap16 space))
+              (put-u32! q (+ tb 62) 0)
+              (if (= thl 24) (put-u32! q (+ tb 66) (le-word 2 4 5 180)))
+              (if (> plen 0) (call-leaf copy_fwd q (+ (+ tb 46) thl) (+ base doff) plen))
+              (if (= (bit-and feat K-F-CSUM) 0)
+                (call-leaf tcp_csum_put q tb pip (+ thl plen))
+                (progn
+                  ;; virtio_net_hdr: NEEDS_CSUM, GSO type (TCPv4 or none), header length, gso_size, csum_start 34,
+                  ;; csum_offset 16; the checksum field carries the folded pseudo-header sum.
+                  (put! q tb 1)
+                  (put! q (+ tb 1) tso)
+                  (put-u16! q (+ tb 2) (+ 34 thl))
+                  (put-u16! q (+ tb 4) (if (= tso 1) mss 0))
+                  (put-u16! q (+ tb 6) 34)
+                  (put-u16! q (+ tb 8) 16)
+                  (put-u16! q (+ tb 62) (call-leaf csum_fold (call-leaf tcp_pseudo (load-u64 q K-BP-IP) pip (+ thl plen))))
+                  (cnt! q K-S-TXOFF)))
+              (if (= tso 1) (progn (cnt! q K-S-TSO) (cnt+! q K-S-TSOB plen)))
+              (return (call-leaf tx_queue q id (+ 12 (+ 34 (+ thl plen))))))))))
 
     ;; Replies with RST to a segment that matches no connection (RFC 9293 3.10.7.1), built from the RX frame
     ;; at rb with the TCP header at th: seq = SEG.ACK if ACK was set, else seq 0 + ACK = SEG.SEQ + SEG.LEN.

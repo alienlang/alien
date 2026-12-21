@@ -17,7 +17,7 @@ See also:
 
 ### Core suite (`run_web_bench.sh`) and 14-stack suite (`run_stacks_bench.sh`)
 
-All four HTTP and RPC workloads share the raw-TCP `TCP_NODELAY` keep-alive load generator [`loadgen.go`](loadgen.go).
+All four HTTP and RPC workloads share the raw-TCP `TCP_NODELAY` keep-alive load generator [`loadgen.go`](loadgen.go). Its `bench` mode (used by [`bench/alien_os/uk_web`](../alien_os/uk_web/README.md)) spawns the server itself; it clears an inherited `PR_SET_THP_DISABLE` first, so every spawned server may use transparent huge pages, and reports the server's `THP_enabled` as `srv_thp`. The suites below start their servers themselves and are unaffected.
 
 - **W1 (Dynamic Routed JSON REST API, HTTP/1.1)**: `GET /users/:id/posts/:slug?fmt=short` (`64` clients x `500` varying requests = `32,000` requests) with security headers (`x-content-type-options: nosniff`, `x-frame-options: DENY`) and dynamic JSON output. No static wire caching.
 - **W3 (Typed Binary RPC, `ALNR` v1)**: `32` persistent TCP clients x `1,000` unary RPCs = `32,000` RPCs encoding 61-bit `i64` inputs and returning `x * 3 + 7` over the exact 16-byte little-endian `ALNR` v1 frame format.
