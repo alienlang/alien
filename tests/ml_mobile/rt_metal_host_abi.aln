@@ -7,9 +7,10 @@
   (export
     ;; Public + Metal C-ABI wrappers
     open-path open-fd open-reader budget-reader close-model prefill append-tok sample-tok reset-model
-    logits-ptr metal-active-profile metal-open-stats-get metal-plan-eligible metal-qual-table
-    metal-qual-table-valid set-env-hook set-max-buf-hook set-cmd-err-hook set-create-cb
+    logits-ptr metal-active-profile metal-open-stats-get metal-plan-eligible metal-init metal-close
+    metal-qual-table metal-qual-table-valid set-env-hook set-max-buf-hook set-cmd-err-hook set-create-cb
     set-footprint-hook set-avail-hook set-cgroup-hook ledger-totals
+    wb-model-size wb-has-msl wb-is-darwin wb-sec-info wb-model-set wb-model-get
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
     k-w-copy k-w-map k-be-auto k-be-cpu k-be-mtl-pref k-be-mtl-req
@@ -17,8 +18,8 @@
     k-ftz-tiny-before k-ftz-sign-signed
     k-fam-a8 k-fam-a9 k-cmd-none k-cmd-step k-cmd-sample k-pipe-cnt
     k-msl-lo k-msl-hi k-rej-ok k-rej-not-text k-rej-ios-mac k-rej-unqual-dev
-    k-rej-unqual-os k-rej-msl-hash k-rej-no-allow k-rej-budget k-rej-matrix-dt
-    k-rej-env-p k-rej-max-buf k-rej-probe k-rej-footprint k-rej-policy
+    k-rej-unqual-os k-rej-msl-hash k-rej-no-allow k-rej-budget k-rej-unsup-op k-rej-matrix-dt
+    k-rej-red-len k-rej-env-p k-rej-max-buf k-rej-probe k-rej-footprint k-rej-policy
     k-rej-bad-profile k-rej-dev-bind
     ;; String pool & test-state helpers
     make-str-pool free-str-pool sp-get make-create-box reset-create-box get-create-calls
@@ -40,6 +41,8 @@
   (extern-c c-mtl-active-prof "ampk_metal_active_profile" ((m c-ptr)) -> u32)
   (extern-c c-mtl-stats-get "ampk_metal_open_stats_get" ((m c-ptr) (out c-ptr)) -> i32)
   (extern-c c-mtl-plan-elig "ampk_metal_plan_eligible" ((m c-ptr) (env c-ptr) (dem c-ptr) (rej c-ptr)) -> i32)
+  (extern-c c-mtl-init "ampk_metal_init" ((m c-ptr) (qe c-ptr) (obj-c c-ptr) (e c-ptr)) -> i32)
+  (extern-c c-mtl-close "ampk_metal_close" ((m c-ptr)) -> void)
   (extern-c c-mtl-qual-table "ampk_metal_qual_table" ((out-cnt c-ptr)) -> c-ptr)
   (extern-c c-mtl-qual-table-valid "ampk_metal_qual_table_valid" ((tab c-ptr) (cnt u64)) -> i32)
   (extern-c c-mtl-set-env "ampk_metal_test_set_env_hook" ((env c-ptr)) -> void)
@@ -50,6 +53,11 @@
   (extern-c c-set-avail-hook "ampk_test_set_avail_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-set-cgroup-hook "ampk_test_set_cgroup_hook" ((cb c-ptr) (ctx c-ptr)) -> void)
   (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-b c-ptr) (out-cg c-ptr)) -> void)
+  (extern-c c-wb-model-size "mh_wb_model_size" () -> i64)
+  (extern-c c-wb-platform-flags "mh_wb_platform_flags" () -> i32)
+  (extern-c c-wb-sec-info "mh_wb_sec_info" ((m c-ptr) (sid u32) (op c-ptr) (os c-ptr)) -> i32)
+  (extern-c c-wb-model-set "mh_wb_model_set" ((m c-ptr) (fld u32) (uv u64) (pv c-ptr)) -> void)
+  (extern-c c-wb-model-get "mh_wb_model_get" ((m c-ptr) (fld u32)) -> u64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -121,8 +129,12 @@
   (def k-rej-no-allow () -> i64 6)
   ;; AMPK_MTL_REJ_BUDGET rejection code.
   (def k-rej-budget () -> i64 7)
+  ;; AMPK_MTL_REJ_UNSUPPORTED_OP rejection code.
+  (def k-rej-unsup-op () -> i64 8)
   ;; AMPK_MTL_REJ_MATRIX_DTYPE rejection code.
   (def k-rej-matrix-dt () -> i64 9)
+  ;; AMPK_MTL_REJ_REDUCTION_LEN rejection code.
+  (def k-rej-red-len () -> i64 10)
   ;; AMPK_MTL_REJ_ENV_P rejection code (base of contiguous envelope codes 11..19).
   (def k-rej-env-p () -> i64 11)
   ;; AMPK_MTL_REJ_MAX_BUF_LEN rejection code.
@@ -164,6 +176,22 @@
   (def metal-open-stats-get ((m int) (out int)) -> i64 (!ffi) (c-mtl-stats-get m out))
   ;; Evaluate Metal plan eligibility against envelope env and demand dem.
   (def metal-plan-eligible ((m int) (env int) (dem int) (rej int)) -> i64 (!ffi) (c-mtl-plan-elig m env dem rej))
+  ;; Call internal ampk_metal_init directly for white-box qualification/span-maxbuf guard tests.
+  (def metal-init ((m int) (qe int) (obj-c int) (e int)) -> i64 (!ffi) (c-mtl-init m qe obj-c e))
+  ;; Release only the Metal context on a shallow ampk_model copy without freeing model-owned buffers.
+  (def metal-close ((m int)) -> i64 (!ffi) (c-mtl-close m) 0)
+  ;; Query sizeof(ampk_model) from white-box C bridge.
+  (def wb-model-size () -> i64 (!ffi) (c-wb-model-size))
+  ;; Query whether MSL source is available for direct ampk_metal_init white-box checks.
+  (def wb-has-msl () -> i64 (!ffi) (fxand (c-wb-platform-flags) 1))
+  ;; Query compile-time Darwin host flag without heap allocation.
+  (def wb-is-darwin () -> bool (!ffi) (not (fx= (fxand (c-wb-platform-flags) 2) 0)))
+  ;; Query internal section pointer and byte size (0=META, 1=TENSORS, 2=PLAN).
+  (def wb-sec-info ((m int) (sid i64) (op int) (os int)) -> i64 (!ffi) (c-wb-sec-info m sid op os))
+  ;; Mutate one white-box field on a scratch ampk_model copy (0=eff_ctx, 1=tensors, 2=plan, 3=meta, 4=r5_off, 5=fallback_reason).
+  (def wb-model-set ((m int) (fld i64) (uv int) (pv int)) -> i64 (!ffi) (c-wb-model-set m fld uv pv) 0)
+  ;; Read one white-box field on an ampk_model (0=eff_ctx, 1=r5_off, 2=fallback_reason).
+  (def wb-model-get ((m int) (fld i64)) -> int (!ffi) (c-wb-model-get m fld))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
@@ -358,9 +386,9 @@
     (write-generous-env base (fx+ off 72))
     0)
 
-  ;; Write a 192-byte ampk_metal_test_env override matching metal_host_test.c make_override_env.
+  ;; Write a qualifying 192-byte ampk_metal_test_env override with footprint allowance allow.
   (def write-override-env ((te int) (sp (vec int)) (allow int)) -> i64 (!ffi)
-    (let ((is-mac (fc/is-darwin-p)))
+    (let ((is-mac (wb-is-darwin)))
       (ffi-memset te 0 192)
       (ffi-write-i32 te 0 1)
       (ffi-write-ptr te 8 (sp-get sp 1))
@@ -400,13 +428,16 @@
   ;; Verify the global admission ledger totals exactly match (want-b, want-cg).
   (def check-ledger-eq ((want-b int) (want-cg int)) -> bool (!ffi)
     (let ((rb (fc/xalloc 8)) (rcg (fc/xalloc 8)))
-      (ffi-write-u64 rb 0 1)
-      (ffi-write-u64 rcg 0 1)
-      (ledger-totals rb rcg)
-      (let ((ok (and (= (ffi-read-u64 rb 0) want-b) (= (ffi-read-u64 rcg 0) want-cg))))
-        (fc/xfree rb)
-        (fc/xfree rcg)
-        ok)))
+      (if (or (= rb 0) (= rcg 0))
+        (progn (fc/xfree rb) (fc/xfree rcg) nil)
+        (progn
+          (ffi-write-u64 rb 0 1)
+          (ffi-write-u64 rcg 0 1)
+          (ledger-totals rb rcg)
+          (let ((ok (and (= (ffi-read-u64 rb 0) want-b) (= (ffi-read-u64 rcg 0) want-cg))))
+            (fc/xfree rb)
+            (fc/xfree rcg)
+            ok)))))
 
   ;; Deterministic STRICT expectation: Apple Silicon FTZ hardware fails closed at Step 9 subnormal probe
   ;; retaining residual; Linux/non-arm64 stubs activate STRICT directly.
