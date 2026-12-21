@@ -2055,7 +2055,7 @@
                          (xa-air-lvb-find-bref-args (xa-air-term-args ltm) fnm 'none) 'bad)))
             (if (not (and (fx= (xa-list-len das) 3) (xa-air-opt-licm-var-p (nth 0 das))
                           (eq (xa-air-v-op-tag (nth 1 das)) 'blk-ref) (equal (str (nth 1 (nth 1 das))) fnm)
-                          (eq (xa-air-v-op-tag (nth 2 das)) 'blk-ref) (equal (str (nth 1 (nth 2 das))) s-hdr)
+                          (eq (xa-air-v-op-tag (nth 2 das)) 'blk-ref) (xa-air-disp-slow-ok-p blks bi (str (nth 1 (nth 2 das))) s-hdr)
                           (fx= (xa-list-len (nth 2 (nth 1 das))) nfp) (not (eq nxts 'bad)) (fx= (xa-list-len nxts) nfp)
                           (fx= (xa-list-len fas) 3) (eq (xa-air-v-op-tag (nth 1 fas)) 'blk-ref)
                           (eq (xa-air-v-op-tag (nth 2 fas)) 'blk-ref)))

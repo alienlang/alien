@@ -1648,7 +1648,7 @@
               nil
               (let* ((fnm (str (xa-air-blk-name fblk))) (r1 (nth 1 das)) (r2 (nth 2 das))
                      (s-hdr (str (cdr disp-at)))
-                     (sbid (if (and (equal (str (nth 1 r1)) fnm) (equal (str (nth 1 r2)) s-hdr)) (get bi s-hdr) nil))
+                     (sbid (if (and (equal (str (nth 1 r1)) fnm) (xa-air-disp-slow-ok-p bs bi (str (nth 1 r2)) s-hdr)) (get bi s-hdr) nil))
                      (sat (if (null sbid) nil (xa-air-blk-attrs (vec-ref bs sbid))))
                      (mode-ok (or (and (xa-air-v-has-attr-p fat "loop-header") (not (xa-air-v-has-attr-p sat "lv-bce-fh")))
                                   (and (xa-air-v-has-attr-p sat "lv-bce-fh")

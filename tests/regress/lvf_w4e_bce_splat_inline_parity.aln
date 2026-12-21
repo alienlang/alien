@@ -1,0 +1,232 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-4E cross-target regression test (x86-64, AArch64 NEON, Wasm32 SIMD128):
+;;   Pillar 1: Coalesced preheader-hoisted constant-offset invariant bounds checks (`off+0..off+11`, `off-2..off+5`)
+;;             with signed 64-bit overflow soundness (`off = FX_MAX` and `off = -1` must trap `bounds`, never UB).
+;;   Pillar 2: Direct memory-operand `vbroadcastss`/`vbroadcastsd` (`ldr+dup` / `v128.load32_splat` / `v128.load64_splat`)
+;;             for sNaN-quieting `'inv-ld` consumers (`v.fma`/`v.add`/`v.mul`) + exact preheader quieting for non-quieting
+;;             consumers (`v.select`/`v.min`/`v.max`), preserving 7-way IEEE-754 sNaN/qNaN2 bit parity.
+;;   Pillar 3: Inlining a `!f32-vec`-mutating `lv-avx2-sl` `ptw-wrap` helper (`w4e-aabb8-st!`) into a `> 128`-block
+;;             non-`__pwf` caller (`w4e-big-walk!`, testing both unique fast path and shared-vec fallback) +
+;;             an 18-param (`4 val + 14 f64`) unboxed `raw-f64-v2` `__pwf` worker (`w4e-f18-pwf!`).
+
+;; Branch-free IEEE-754 minimum matching scalar `(if (f64< a b) a b)`.
+(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+;; Branch-free IEEE-754 maximum matching scalar `(if (f64> a b) a b)`.
+(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+;; Convert `f64` to fixnum, clamping non-fixnum results to `0`.
+(defmacro f2i (x) `(let ((q# (f64->int ,x))) (if (fixnump q#) q# 0)))
+
+;; Pack 32-bit unsigned integer `u` in little-endian order into `b[off..off+3]`.
+(def- put-u32le! ((b !u8-vec) (off i64) (u i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set
+        (u8-vec-set b off (fxand u 255))
+        (fx+ off 1) (fxand (fxshr u 8) 255))
+      (fx+ off 2) (fxand (fxshr u 16) 255))
+    (fx+ off 3) (fxand (fxshr u 24) 255)))
+
+;; Build an `n`-element `f32-vec` whose lane `k` holds raw u32 bits cycling `(u0, u1, u2, u3)`.
+(def- mk-f32-raw ((n i64) (u0 i64) (u1 i64) (u2 i64) (u3 i64)) -> f32-vec
+  (let* (((b !u8-vec) (u8-vec-make (fx* n 4) 0))
+         ((b1 !u8-vec) (mk-f32-raw-lp 0 n u0 u1 u2 u3 b)))
+    (bytes-to-f32-vec (bytes-from-tvec b1 0 (fx* n 4)) 0 n)))
+
+;; Fill `b[4*i..4*i+3]` with cycling raw u32 patterns `(u0, u1, u2, u3)`.
+(def- mk-f32-raw-lp ((i i64) (n i64) (u0 i64) (u1 i64) (u2 i64) (u3 i64) (b !u8-vec)) -> !u8-vec
+  (if (fx>= i n) b
+    (let* ((r (fxand i 3))
+           (u (cond ((fx= r 0) u0) ((fx= r 1) u1) ((fx= r 2) u2) (t u3))))
+      (mk-f32-raw-lp (fx+ i 1) n u0 u1 u2 u3 (put-u32le! b (fx* i 4) u)))))
+
+;; Pillar 1: 12 preheader-hoisted invariant loads `fl[off+0..off+11]` coalesced into ONE `[off+0, off+11]` BCE check.
+(def- inv-bce-coalesce! ((i i64) (n i64) (s !f32-vec) (fl &f32-vec) (off i64)) -> !f32-vec
+  (if (fx>= i n) s
+    (let* ((vx (f32-vec-ref s i))
+           (vy (f32-vec-ref s (fx+ i 32)))
+           (a0 (f32-fma (f32-vec-ref fl off) vx (f32-vec-ref fl (fx+ off 1))))
+           (a1 (f32-fma (f32-vec-ref fl (fx+ off 2)) vy (f32-vec-ref fl (fx+ off 3))))
+           (a2 (f32-fma (f32-vec-ref fl (fx+ off 4)) vx (f32-vec-ref fl (fx+ off 5))))
+           (a3 (f32-fma (f32-vec-ref fl (fx+ off 6)) vy (f32-vec-ref fl (fx+ off 7))))
+           (a4 (f32-fma (f32-vec-ref fl (fx+ off 8)) vx (f32-vec-ref fl (fx+ off 9))))
+           (a5 (f32-fma (f32-vec-ref fl (fx+ off 10)) vy (f32-vec-ref fl (fx+ off 11))))
+           (t0 (fmax (fmin a0 a1) (fmin a2 a3)))
+           (t1 (fmin (fmax a4 a5) t0)))
+      (inv-bce-coalesce! (fx+ i 1) n (f32-vec-set s (fx+ i 64) t1) fl off))))
+
+;; Pillar 1 negative-offset check: `fl[off-2..off+3]` coalesced into `[off-2, off+3]`.
+(def- inv-bce-negoff! ((i i64) (n i64) (s !f32-vec) (fl &f32-vec) (off i64)) -> !f32-vec
+  (if (fx>= i n) s
+    (let* ((vx (f32-vec-ref s i))
+           (r0 (f32-fma (f32-vec-ref fl (fx- off 2)) vx (f32-vec-ref fl (fx- off 1))))
+           (r1 (f32-fma (f32-vec-ref fl off) vx (f32-vec-ref fl (fx+ off 3)))))
+      (inv-bce-negoff! (fx+ i 1) n (f32-vec-set s (fx+ i 64) (f64+ r0 r1)) fl off))))
+
+;; Pillar 2a: Mixed quieting (`f32-fma` -> direct `vbroadcastss` on x64; preheader-quieted on AArch64/Wasm32 for sNaN
+;; vs qNaN priority parity) + non-quieting (`v.select` -> preheader quiet).
+(def- splat-f32-mix! ((i i64) (n i64) (a &f32-vec) (b &f32-vec) (fl &f32-vec) (off i64) (d !f32-vec)) -> !f32-vec
+  (if (fx>= i n) d
+    (let* ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i))
+           (q0 (f32-fma (f32-vec-ref fl off) va vb))
+           (q1 (f32-fma va (f32-vec-ref fl (fx+ off 1)) (f32-vec-ref fl (fx+ off 2))))
+           (q2 (f32-fma va (f32-vec-ref fl off) vb))
+           (sel (if (f64< va 0.0) (f32-vec-ref fl (fx+ off 3)) (f32-vec-ref fl (fx+ off 4))))
+           ((d1 !f32-vec) (f32-vec-set d i q0))
+           ((d2 !f32-vec) (f32-vec-set d1 (fx+ i 16) q1))
+           ((d3 !f32-vec) (f32-vec-set d2 (fx+ i 32) sel)))
+      (splat-f32-mix! (fx+ i 1) n a b fl off (f32-vec-set d3 (fx+ i 48) q2)))))
+
+;; Pillar 2b: Direct `f64` invariant broadcasts (`vbroadcastsd` / `v128.load64_splat`).
+(def- splat-f64-direct! ((i i64) (n i64) (a &f64-vec) (fl &f64-vec) (off i64) (d !f64-vec)) -> !f64-vec
+  (if (fx>= i n) d
+    (let* ((x (f64-vec-ref a i))
+           (r0 (f64-fma (f64-vec-ref fl off) x (f64-vec-ref fl (fx+ off 1))))
+           (r1 (f64-fma (f64-vec-ref fl (fx+ off 2)) r0 (f64-vec-ref fl (fx+ off 3))))
+           (r2 (if (f64< r0 r1) (f64-vec-ref fl (fx+ off 4)) r1)))
+      (splat-f64-direct! (fx+ i 1) n a fl off (f64-vec-set d i r2)))))
+
+;; Pillar 3a: `!f32-vec`-mutating exact-8 `lv-avx2-sl` helper (`ptw-wrap` -> `w4e-aabb8-st!__pwf`).
+(def- w4e-aabb8-st! ((i i64) (off i64) (b8 &f32-vec) (pkf !f32-vec) (mask i64)
+                     (nox f64) (noy f64) (noz f64) (ix f64) (iy f64) (iz f64) (bt f64)) -> !f32-vec
+  (if (fx>= i 8) (f32-vec-set pkf 64 (f64 mask))
+    (let* ((k (fx+ off i))
+           (tx0 (f32-fma (f32-vec-ref b8 k) ix nox)) (tx1 (f32-fma (f32-vec-ref b8 (fx+ k 8)) ix nox))
+           (ty0 (f32-fma (f32-vec-ref b8 (fx+ k 16)) iy noy)) (ty1 (f32-fma (f32-vec-ref b8 (fx+ k 24)) iy noy))
+           (tz0 (f32-fma (f32-vec-ref b8 (fx+ k 32)) iz noz)) (tz1 (f32-fma (f32-vec-ref b8 (fx+ k 40)) iz noz))
+           (t0 (fmax (fmax (fmin tx0 tx1) (fmin ty0 ty1)) (fmin tz0 tz1)))
+           (te (fmin (fmin (fmax tx0 tx1) (fmax ty0 ty1)) (fmax tz0 tz1)))
+           (hit (f64< (fmax t0 0.0) (fmin te bt)))
+           (m1 (if hit (fxor mask (fxshl 1 i)) mask)))
+      (w4e-aabb8-st! (fx+ i 1) off b8 (f32-vec-set pkf i t0) m1 nox noy noz ix iy iz bt))))
+
+;; Pillar 3a caller: >128-block non-`__pwf` traversal loop calling `ptw-wrap` `w4e-aabb8-st!` + `f2i`.
+(def- w4e-big-walk! ((step i64) (n i64) (b8 &f32-vec) (pkf !f32-vec) (acc i64)
+                     (nox f64) (noy f64) (noz f64) (ix f64) (iy f64) (iz f64) (bt f64)) -> !f32-vec
+  (if (fx>= step n) (f32-vec-set pkf 65 (f64 acc))
+    (let* ((k (fxand step 7))
+           (adj (cond
+                  ((fx= k 0) (f64+ bt 0.125)) ((fx= k 1) (f64+ bt 0.25))
+                  ((fx= k 2) (f64+ bt 0.375)) ((fx= k 3) (f64+ bt 0.5))
+                  ((fx= k 4) (f64+ bt 0.625)) ((fx= k 5) (f64+ bt 0.75))
+                  ((fx= k 6) (f64+ bt 0.875)) (t (f64+ bt 1.0))))
+           (off (fx* 48 (fxand step 3)))
+           ((p1 !f32-vec) (w4e-aabb8-st! 0 off b8 pkf 0 nox noy noz ix iy iz adj))
+           (hm (f2i (f32-vec-ref p1 64)))
+           (s0 (if (fx= (fxand hm 1) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 0)))))
+           (s1 (if (fx= (fxand hm 2) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 1)))))
+           (s2 (if (fx= (fxand hm 4) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 2)))))
+           (s3 (if (fx= (fxand hm 8) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 3)))))
+           (s4 (if (fx= (fxand hm 16) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 4)))))
+           (s5 (if (fx= (fxand hm 32) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 5)))))
+           (s6 (if (fx= (fxand hm 64) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 6)))))
+           (s7 (if (fx= (fxand hm 128) 0) 0 (f2i (f64* 10.0 (f32-vec-ref p1 7)))))
+           (delta (fx+ hm (fx+ (fx+ (fx+ s0 s1) (fx+ s2 s3)) (fx+ (fx+ s4 s5) (fx+ s6 s7))))))
+      (w4e-big-walk! (fx+ step 1) n b8 p1 (fx+ acc delta) nox noy noz ix iy iz bt))))
+
+;; Pillar 3b: 18-parameter (`4 val + 14 f64`) unboxed `raw-f64-v2` `__pwf` worker mutating `!f32-vec`.
+(def- w4e-f18-pwf! ((i i64) (n i64) (s !f32-vec) (a &f32-vec)
+                    (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64)
+                    (f7 f64) (f8 f64) (f9 f64) (f10 f64) (f11 f64) (f12 f64) (f13 f64)) -> !f32-vec
+  (if (fx>= i n) s
+    (let* ((v (f32-vec-ref a i))
+           (r0 (f32-fma f0 v f1)) (r1 (f32-fma f2 v f3))
+           (r2 (f32-fma f4 v f5)) (r3 (f32-fma f6 v f7))
+           (r4 (f32-fma f8 v f9)) (r5 (f32-fma f10 v f11))
+           (r6 (f32-fma f12 v f13))
+           (tot (f64+ (f64+ (fmin r0 r1) (fmax r2 r3)) (f64+ (fmin r4 r5) r6))))
+      (w4e-f18-pwf! (fx+ i 1) n (f32-vec-set s i tot) a f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13))))
+
+;; Fill `v[i..n)` with deterministic `f32` ramp `base + i * step`.
+(def- fill-f32! ((i i64) (n i64) (base f64) (step f64) (v !f32-vec)) -> !f32-vec
+  (if (fx>= i n) v (fill-f32! (fx+ i 1) n base step (f32-vec-set v i (f64+ base (f64* (f64 i) step))))))
+
+;; Fill `v[i..n)` with deterministic `f64` ramp `base + i * step`.
+(def- fill-f64! ((i i64) (n i64) (base f64) (step f64) (v !f64-vec)) -> !f64-vec
+  (if (fx>= i n) v (fill-f64! (fx+ i 1) n base step (f64-vec-set v i (f64+ base (f64* (f64 i) step))))))
+
+;; Sum scaled integer bits of `v[i..n)` for compact checksum.
+(def- sum-f32-bits ((i i64) (n i64) (v &f32-vec) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-f32-bits (fx+ i 1) n v (fx+ acc (f2i (f64* 100.0 (f32-vec-ref v i)))))))
+
+;; Sum scaled integer bits of `f64-vec` `v[i..n)`.
+(def- sum-f64-bits ((i i64) (n i64) (v &f64-vec) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-f64-bits (fx+ i 1) n v (fx+ acc (f2i (f64* 100.0 (f64-vec-ref v i)))))))
+
+;; Populate 4 BVH8 nodes (`192` floats) with known slab bounds for `w4e-aabb8-st!`.
+(def- fill-b8! ((i i64) (n i64) (b !f32-vec)) -> !f32-vec
+  (if (fx>= i n) b
+    (let* ((lane (fxand i 7)) (slab (fx/ (fxmod i 48) 8))
+           (val (if (fx= (fxand slab 1) 0) (f64+ 0.25 (f64* 0.125 (f64 lane))) (f64+ 2.5 (f64* 0.25 (f64 lane))))))
+      (fill-b8! (fx+ i 1) n (f32-vec-set b i val)))))
+
+;; Scalar reference bits of `(f32-fma x y z)` stored through an `f32-vec` (exact target IEEE-754 FMA semantics).
+(def- ref-fma-bits ((x f64) (y f64) (z f64)) -> i64
+  (let ((v (f32-vec-set (f32-vec-make 1 0.0) 0 (f32-fma x y z))))
+    (bytes-u32-at (bytes-from-tvec v 0 1) 0)))
+
+;; True when `xa-try` result `r` is an `'err` tuple carrying an explicit bounds-error string payload.
+(def- is-oob-err-p (r) -> bool
+  (and (vecp r) (fx>= (vec-len r) 2) (eq (vec-ref r 0) 'err)
+       (stringp (vec-ref r 1)) (fx>= (string-find (vec-ref r 1) "out of bounds" 0) 0)))
+
+;; Run all Wave-4E Pillar 1-3 regression checks and return the canonical checksum line.
+(def main () -> str (!try)
+  (let* (((s0 !f32-vec) (fill-f32! 0 96 0.25 0.0625 (f32-vec-make 96 0.0)))
+         (fl0 (fill-f32! 0 32 0.5 0.125 (f32-vec-make 32 0.0)))
+         ((s1 !f32-vec) (inv-bce-coalesce! 0 16 s0 fl0 0))
+         (c1 (sum-f32-bits 64 80 s1 0))
+         ((s2 !f32-vec) (inv-bce-coalesce! 0 16 s1 fl0 4))
+         (c2 (sum-f32-bits 64 80 s2 0))
+         ((s3 !f32-vec) (inv-bce-negoff! 0 16 s2 fl0 2))
+         (c3 (sum-f32-bits 64 80 s3 0))
+         ;; Signed 64-bit overflow & true OOB negative tests (`off = FX_MAX` overflows I64_MAX; `off = -33` < -len traps).
+         (ovf-trap (let ((r (xa-try (lambda () (let (((st !f32-vec) (f32-vec-make 96 0.0)))
+                                                 (inv-bce-coalesce! 0 16 st fl0 1152921504606846975) 0)))))
+                     (if (is-oob-err-p r) 1 0)))
+         (neg-trap (let ((r (xa-try (lambda () (let (((st !f32-vec) (f32-vec-make 96 0.0)))
+                                                 (inv-bce-coalesce! 0 16 st fl0 -33) 0)))))
+                     (if (is-oob-err-p r) 1 0)))
+         (neg2-trap (let ((r (xa-try (lambda () (let (((st !f32-vec) (f32-vec-make 96 0.0)))
+                                                  (inv-bce-negoff! 0 16 st fl0 -31) 0)))))
+                      (if (is-oob-err-p r) 1 0)))
+         ;; Negative wrap-around parity (`off = -1` wraps to `len - 1`, must take scalar fallback and match `-O1`!).
+         ((sw !f32-vec) (inv-bce-coalesce! 0 16 (fill-f32! 0 96 0.25 0.0625 (f32-vec-make 96 0.0)) fl0 -1))
+         (cwrap (sum-f32-bits 64 80 sw 0))
+         ;; Pillar 2a: sNaN (0x7f800001 = 2139095041), qNaN1 (0x7fc00005 = 2143289349), qNaN2 (0x7fc00009 = 2143289353),
+         ;; qNaN3 (0x7fc00042 = 2143289410 for AArch64 FMLA sNaN-vs-qNaN addend priority), finite -1.5f / +2.0f.
+         (va (mk-f32-raw 16 3217031168 2143289349 1073741824 2139095041))
+         (vb (mk-f32-raw 16 1073741824 2143289353 2143289410 1073741824))
+         (vfl (mk-f32-raw 16 2139095041 2143289353 1073741824 2139095041))
+         (dm (splat-f32-mix! 0 16 va vb vfl 0 (f32-vec-make 64 0.0)))
+         (dbs (bytes-from-tvec dm 0 64))
+         ;; Verify exact bit-equality against scalar `f32-fma` on every NaN-payload lane + exact quieted payload on `sel`.
+         (m0 (if (fx= (bytes-u32-at dbs 0) (ref-fma-bits (f32-vec-ref vfl 0) (f32-vec-ref va 0) (f32-vec-ref vb 0))) 1 0))
+         (m1 (if (fx= (bytes-u32-at dbs 4) (ref-fma-bits (f32-vec-ref vfl 0) (f32-vec-ref va 1) (f32-vec-ref vb 1))) 1 0))
+         (m2 (if (fx= (bytes-u32-at dbs 68) (ref-fma-bits (f32-vec-ref va 1) (f32-vec-ref vfl 1) (f32-vec-ref vfl 2))) 1 0))
+         (m3 (if (fx= (bytes-u32-at dbs 76) (ref-fma-bits (f32-vec-ref va 3) (f32-vec-ref vfl 1) (f32-vec-ref vfl 2))) 1 0))
+         (m4 (if (fx= (bytes-u32-at dbs 200) (ref-fma-bits (f32-vec-ref va 2) (f32-vec-ref vfl 0) (f32-vec-ref vb 2))) 1 0))
+         (nb (cat (str m0) (cat "," (cat (str m1) (cat "," (cat (str m2) (cat "," (cat (str m3) (cat "," (cat (str m4)
+               (cat "," (cat (str (bytes-u32-at dbs 128)) (cat "," (str (bytes-u32-at dbs 136)))))))))))))))
+         ;; Pillar 2b: f64 direct mem-broadcast (`off = 2` and `off = 4` so `off` stays runtime!)
+         ((fa !f64-vec) (fill-f64! 0 16 0.5 0.25 (f64-vec-make 16 0.0)))
+         ((ffl !f64-vec) (fill-f64! 0 16 1.25 0.5 (f64-vec-make 16 0.0)))
+         ((fd1 !f64-vec) (splat-f64-direct! 0 16 fa ffl 2 (f64-vec-make 16 0.0)))
+         (cf64a (sum-f64-bits 0 16 fd1 0))
+         ((fd2 !f64-vec) (splat-f64-direct! 0 16 fa ffl 4 fd1))
+         (cf64 (fx+ cf64a (sum-f64-bits 0 16 fd2 0)))
+         ;; Pillar 3a: >128-block caller inlining `!f32-vec`-mutating `ptw-wrap` `w4e-aabb8-st!` (unique + shared fallback!)
+         ((b8 !f32-vec) (fill-b8! 0 192 (f32-vec-make 192 0.0)))
+         ((pk !f32-vec) (w4e-big-walk! 0 12 b8 (f32-vec-make 80 0.0) 0 -0.1 -0.1 -0.1 1.0 1.0 1.0 4.0))
+         (wk-u (f2i (f32-vec-ref pk 65)))
+         ;; Outer-allocated `!f32-vec` inside `(with-arena ...)`: `rt_w1d_vec_writable` returns 0 on x64/AArch64, exercising `b-slow`!
+         ((pk-out !f32-vec) (f32-vec-make 80 0.0))
+         ((pk-s2 !f32-vec) (with-arena (w4e-big-walk! 0 4 b8 pk-out 0 -0.1 -0.1 -0.1 1.0 1.0 1.0 4.0)))
+         (wk-s (f2i (f32-vec-ref pk-s2 65)))
+         ;; Pillar 3b: 18-param (`4 val + 14 f64`) unboxed `raw-f64-v2` `__pwf` worker
+         ((f18s !f32-vec) (w4e-f18-pwf! 0 16 (f32-vec-make 16 0.0) s3
+                            0.5 1.0 1.5 2.0 0.25 0.75 1.25 1.75 0.5 0.5 1.0 1.0 0.25 2.5))
+         (cf18 (sum-f32-bits 0 16 f18s 0)))
+    (cat (cat "p1=" (cat (str c1) (cat "," (cat (str c2) (cat "," (cat (str c3) (cat "," (cat (str cwrap)
+           (cat " tr=" (cat (str ovf-trap) (cat "," (cat (str neg-trap) (cat "," (str neg2-trap))))))))))))))
+         (cat (cat " p2=" (cat nb (cat " f64=" (str cf64))))
+              (cat " p3=" (cat (str wk-u) (cat "," (cat (str wk-s) (cat " f18=" (str cf18))))))))))

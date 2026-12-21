@@ -2146,20 +2146,19 @@
         t
         (xa-air-opt-loop-ffi-has-rt-p insts (fx+ i 1) n)))))
 ;; True when block id `bid` is a cold block containing a `call.rt rt_ffi_*`.
-(def- xa-air-opt-loop-ffi-cold-p (bid blocks)
+(def xa-air-opt-loop-ffi-cold-p (bid blocks)
   (if (not (numberp bid)) nil
     (let* ((blk (vec-ref blocks bid)) (insts (xa-air-blk-insts blk)))
       (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) "cold")
            (xa-air-opt-loop-ffi-has-rt-p insts 0 (vec-len insts))))))
-;; Returns `(op . need-fix-p)` when `a` is an invariant `i64` (already materializable, `need-fix-p = nil`) or
-;; `(l.val.bits pv)` for an invariant `val` var `pv` (`need-fix-p = t`), else nil.
-(def- xa-air-opt-loop-ffi-inv-wp (a lp fx)
+;; Returns `(op . need-fix-p)` when `a` is an invariant `i64` or `(l.val.bits pv)` for invariant `val` `pv`, using `id-am`.
+(def- xa-air-opt-loop-ffi-inv-wp (a lp fx id-am)
   (cond
-    ((xa-air-opt-loop-inv-i64-p a lp fx) (cons a nil))
+    ((xa-air-opt-loop-inv-i64-am-p a lp fx id-am) (cons a nil))
     ((and (equal (xa-air-opt-loop-def-op a fx) "l.val.bits")
           (let ((va (car (xa-air-opt-loop-def-args a fx))))
             (and (xa-air-opt-licm-var-p va) (equal (xa-air-opt-licm-type-of (nth 1 va) (vec-ref fx 2)) "val")
-                 (xa-air-opt-loop-inv-p va lp fx))))
+                 (not (null (xa-air-opt-loop-mat va lp fx id-am (xa-air-opt-loop-ms (map)) 0))))))
      (cons (car (xa-air-opt-loop-def-args a fx)) t))
     (t nil)))
 ;; True when operand `a` is `(l.tc.load (type i64) (sym sandbox))`.
@@ -2168,14 +2167,13 @@
     (and (not (null ins))
          (xa-air-opt-licm-sandbox-tc-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins)))))
 ;; Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
-(def- xa-air-opt-loop-ffi-sum-parts (a0 a1 lp iv sivs fx)
-  (let* ((w0 (xa-air-opt-loop-ffi-inv-wp a0 lp fx)) (s1 (if (null w0) nil (xa-air-opt-loop-idx a1 lp iv sivs fx))))
+(def- xa-air-opt-loop-ffi-sum-parts (a0 a1 lp iv sivs fx id-am)
+  (let* ((w0 (xa-air-opt-loop-ffi-inv-wp a0 lp fx id-am)) (s1 (if (null w0) nil (xa-air-opt-loop-idx-am a1 lp iv sivs fx id-am))))
     (if (and (not (null s1)) (not (nth 2 s1)) (fx<= (xa-list-len (nth 2 (nth 0 s1))) 1)) (cons w0 s1)
-      (let* ((w1 (xa-air-opt-loop-ffi-inv-wp a1 lp fx)) (s0 (if (null w1) nil (xa-air-opt-loop-idx a0 lp iv sivs fx))))
+      (let* ((w1 (xa-air-opt-loop-ffi-inv-wp a1 lp fx id-am)) (s0 (if (null w1) nil (xa-air-opt-loop-idx-am a0 lp iv sivs fx id-am))))
         (if (and (not (null s0)) (not (nth 2 s0)) (fx<= (xa-list-len (nth 2 (nth 0 s0))) 1)) (cons w1 s0) nil)))))
-;; Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
-;; wp-spec extra)` or nil.
-(def- xa-air-opt-loop-ffi-check (b lp iv sivs (fx vec))
+;; Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block using loop-level `id-am`.
+(def- xa-air-opt-loop-ffi-check (b lp iv sivs (fx vec) id-am)
   (let* ((blocks (vec-ref fx 0)) (blkidx (vec-ref fx 1))
          (term (xa-air-blk-term (vec-ref blocks b))) (targs (if (null term) nil (xa-air-term-args term)))
          (c (if (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
@@ -2198,30 +2196,30 @@
             (equal (xa-air-opt-loop-def-op (nth 0 ca) fx) "l.and")
             (let ((aa (xa-air-opt-loop-def-args (nth 0 ca) fx)))
               (and (fx= (xa-list-len aa) 2) (equal (xa-air-opt-loop-imm (nth 1 aa)) 7))))
-       (let ((ws (xa-air-opt-loop-ffi-inv-wp (nth 0 (xa-air-opt-loop-def-args (nth 0 ca) fx)) lp fx)))
+       (let ((ws (xa-air-opt-loop-ffi-inv-wp (nth 0 (xa-air-opt-loop-def-args (nth 0 ca) fx)) lp fx id-am)))
          (if (null ws) nil (list 'fix b 1 ws nil))))
       ((and (or (equal cop "l.gt") (equal cop "l.ge")) (equal (xa-air-opt-loop-imm (nth 1 ca)) 0))
-       (let* ((lhs (nth 0 ca)) (ge-p (equal cop "l.ge")) (ws (xa-air-opt-loop-ffi-inv-wp lhs lp fx)))
+       (let* ((lhs (nth 0 ca)) (ge-p (equal cop "l.ge")) (ws (xa-air-opt-loop-ffi-inv-wp lhs lp fx id-am)))
          (cond
            ((not (null ws)) (list 'pos b 1 ws ge-p))
            ((and (equal (xa-air-opt-loop-def-op lhs fx) "l.add")
                  (fx= (xa-list-len (xa-air-opt-loop-def-args lhs fx)) 2))
             (let* ((la (xa-air-opt-loop-def-args lhs fx))
-                   (sp (xa-air-opt-loop-ffi-sum-parts (nth 0 la) (nth 1 la) lp iv sivs fx)))
+                   (sp (xa-air-opt-loop-ffi-sum-parts (nth 0 la) (nth 1 la) lp iv sivs fx id-am)))
               (if (null sp) nil (list 'sum b 1 (car sp) (list (cdr sp) ge-p)))))
            (t nil))))
       (t nil))))
-;; Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-(def xa-air-opt-loop-ffi-checks (bids lp iv sivs (fx vec) acc)
+;; Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64), reusing `id-am`.
+(def xa-air-opt-loop-ffi-checks (bids lp iv sivs (fx vec) id-am acc)
   (cond
     ((or (null bids) (fx>= (xa-list-len acc) 64)) (reverse acc))
     ((or (fx= (car bids) (vec-ref lp 0))
          (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (car bids))) "cold")
          (not (xa-air-v-dom-p (get (vec-ref fx 1) (nth 1 (vec-ref iv 6))) (car bids) (vec-ref fx 5))))
-     (xa-air-opt-loop-ffi-checks (cdr bids) lp iv sivs fx acc))
+     (xa-air-opt-loop-ffi-checks (cdr bids) lp iv sivs fx id-am acc))
     (t
-     (let ((ck (xa-air-opt-loop-ffi-check (car bids) lp iv sivs fx)))
-       (xa-air-opt-loop-ffi-checks (cdr bids) lp iv sivs fx (if (null ck) acc (cons ck acc)))))))
+     (let ((ck (xa-air-opt-loop-ffi-check (car bids) lp iv sivs fx id-am)))
+       (xa-air-opt-loop-ffi-checks (cdr bids) lp iv sivs fx id-am (if (null ck) acc (cons ck acc)))))))
 ;; Record each FFI guard's forced pass arm in forcing map `m`.
 (def xa-air-opt-loop-ffi-fmap (fcks m)
   (if (null fcks) m (xa-air-opt-loop-ffi-fmap (cdr fcks) (put m (nth 1 (car fcks)) (nth 2 (car fcks))))))

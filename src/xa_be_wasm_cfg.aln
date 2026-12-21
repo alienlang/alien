@@ -1657,17 +1657,17 @@
   (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc))) (xa-be-wasm-chk-off-tail off nb fx (cdr r0) (car r0))))
 
 ;; Inline indexed address check (`base + idx*scale + off`) using `$tlim8` when hoisted and biased memarg offset.
-(def- xa-be-wasm-addrx-inline (base idx scale off nb fx mc acc)
+(def xa-be-wasm-addrx-inline (base idx scale off nb fx mc acc)
   (let ((r0 (xa-be-wasm-push-bidx base idx scale fx mc acc))) (xa-be-wasm-chk-off-tail off nb fx (cdr r0) (car r0))))
 
 ;; Push an already-proven-safe i32 address; when `0 <= k <= 4096`, `k` folds into the Wasm memarg offset (0 extra ops).
-(def- xa-be-wasm-unchecked-addr (base k fx mc acc)
+(def xa-be-wasm-unchecked-addr (base k fx mc acc)
   (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
          (a1 (xa-obj-wasm-op 167 (car r0))))
     (cons (if (and (>= k 0) (<= k 4096)) a1 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const k a1))) (cdr r0))))
 
 ;; Fold affine `(idx = root + d)` into Wasm memarg offset `k' = k + d*sc` when `0 <= k' <= 4096` for unchecked `loadx`/`storex`.
-(def- xa-be-wasm-unck-fold-idx (idx scale k fx)
+(def xa-be-wasm-unck-fold-idx (idx scale k fx)
   (let* ((sp (get fx "mchk-span")) (aff (if (null sp) nil (get sp "aff")))
          (sk (if (eq (xa-air-v-op-tag scale) 'imm-i) (xa-air-v-op-arg1 scale) 0))
          (ap (if (and (not (null aff)) (eq (xa-air-v-op-tag idx) 'var) (or (= sk 1) (= sk 2) (= sk 4) (= sk 8)))
@@ -1679,11 +1679,11 @@
           (xa-cl2 'var rsym k2) (cons idx k))))))
 
 ;; Memarg offset paired with `xa-be-wasm-unchecked-addr` / `xa-be-wasm-unchecked-addrx`.
-(def- xa-be-wasm-unchecked-moff (k) (if (and (>= k 0) (<= k 4096)) k 0))
+(def xa-be-wasm-unchecked-moff (k) (if (and (>= k 0) (<= k 4096)) k 0))
 
 ;; Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
 ;; Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
-(def- xa-be-wasm-unchecked-addrx (base idx scale k fx mc acc)
+(def xa-be-wasm-unchecked-addrx (base idx scale k fx mc acc)
   (let* ((bm (get fx "b32-map"))
          (r0 (xa-be-wasm-ea-get32 base bm fx mc acc))
          (r1 (xa-be-wasm-ea-get32 idx bm fx (cdr r0) (car r0)))
@@ -1696,15 +1696,15 @@
     (cons (if (and (>= k 0) (<= k 4096)) a3 (xa-obj-wasm-op 106 (xa-obj-wasm-i32-const k a3))) (cdr r1))))
 
 ;; Check coalesced span `[base + k-min, base + k-min + span)` once and return biased i32 `wrap(base + k-min - 4096)`.
-(def- xa-be-wasm-span-addr (base k-min span fx mc acc)
+(def xa-be-wasm-span-addr (base k-min span fx mc acc)
   (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc))) (cons (xa-be-wasm-chk-bias-tail k-min span fx (car r0)) (cdr r0))))
 
 ;; Check coalesced indexed span `[base + idx*scale + k-min, +span)` once, returning biased i32 `wrap(addr - 4096)`.
-(def- xa-be-wasm-span-addrx (base idx scale k-min span fx mc acc)
+(def xa-be-wasm-span-addrx (base idx scale k-min span fx mc acc)
   (let ((r0 (xa-be-wasm-push-bidx base idx scale fx mc acc))) (cons (xa-be-wasm-chk-bias-tail k-min span fx (car r0)) (cdr r0))))
 
 ;; Push an already-proven-safe i32 address `wrap(base) + off` (folding `0 <= imm <= 4096` into memarg offset).
-(def- xa-be-wasm-unchecked-addr-op (base off fx mc acc)
+(def xa-be-wasm-unchecked-addr-op (base off fx mc acc)
   (if (eq (xa-air-v-op-tag off) 'imm-i)
     (xa-be-wasm-unchecked-addr base (xa-air-v-op-arg1 off) fx mc acc)
     (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
@@ -1712,11 +1712,11 @@
       (cons (xa-obj-wasm-op 106 (xa-obj-wasm-op 167 (car r1))) (cdr r1)))))
 
 ;; Memarg offset paired with `xa-be-wasm-unchecked-addr-op` / `xa-be-wasm-unchecked-addrx-op`.
-(def- xa-be-wasm-unchecked-moff-op (off)
+(def xa-be-wasm-unchecked-moff-op (off)
   (if (eq (xa-air-v-op-tag off) 'imm-i) (xa-be-wasm-unchecked-moff (xa-air-v-op-arg1 off)) 0))
 
 ;; Push an already-proven-safe indexed i32 address `wrap(base) + wrap(idx)*scale + off` (folding `0 <= imm <= 4096`).
-(def- xa-be-wasm-unchecked-addrx-op (base idx scale off fx mc acc)
+(def xa-be-wasm-unchecked-addrx-op (base idx scale off fx mc acc)
   (if (eq (xa-air-v-op-tag off) 'imm-i)
     (xa-be-wasm-unchecked-addrx base idx scale (xa-air-v-op-arg1 off) fx mc acc)
     (let* ((r0 (xa-be-wasm-unchecked-addrx base idx scale 0 fx mc acc))
