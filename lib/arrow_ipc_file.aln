@@ -1682,15 +1682,6 @@
           nil
           (mat-fields-ok? flds (fx+ i 1) nf (put seen fi t))))))
 
-  ;; True when every chunk in dictionary chunks cs[i..len) has array-type equal to ty and is not itself dictionary-encoded.
-  (def- dict-chunks-type-ok? ((cs (vec m/Array)) (ty m/DType) (i i64)) -> bool
-    (if (fx>= i (len cs))
-      t
-      (let ((c (at cs i)))
-        (and (equal (m/array-type c) ty)
-             (null (m/array-dict c))
-             (dict-chunks-type-ok? cs ty (fx+ i 1))))))
-
   ;; True when plain array a has a valid DType and valid child count/shape for its type (no unexpected children on
   ;; leaf arrays, valid TMap entry struct with 2 children).
   (def- mat-plain-shape-ok? ((a m/Array)) -> bool
@@ -1736,7 +1727,7 @@
                 ((or (not (m/type-ok? ty)) (fx> (len cs) 0))
                  (r/Err "arrow: invalid array type, child shape, or dictionary chunk type"))
                 ((fx< dcnt 0) (r/Err "arrow: invalid dictionary chunk count"))
-                ((not (dict-chunks-type-ok? dcs ty start))
+                ((not (rd/dict-chunks-schema-ok? dcs ty start))
                  (r/Err "arrow: invalid array type, child shape, or dictionary chunk type"))
                 (t (ok-let ((_s (if in-dict? (rd/validate-array-nodict a) (rd/validate-array-structural-nodict a))))
                      (let* ((seen1 (if hit? seen (put seen id (rd/dict-cache-update prev dcs dcnt vf))))

@@ -15,7 +15,8 @@
           validate-array validate-array-nodict validate-array-structural validate-array-structural-nodict
           validate-array-full validate-array-full-nodict validate-tree validate-tree-full
           validate-batches-parallel validate-batches-parallel-full
-          DictSeen dict-total dict-chunks-sum dict-cache-check dict-cache-update schema-totals bitmap-bytes bit-set? index-at offset-at buf-ok?)
+          DictSeen dict-total dict-chunks-sum dict-cache-check dict-cache-update
+          same-array-schema? dict-chunks-schema-ok? schema-totals bitmap-bytes bit-set? index-at offset-at buf-ok?)
 
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)
@@ -1010,6 +1011,55 @@
   (def validate-array-nodict ((a m/Array)) -> (r/Result bool str)
     (validate-array-core a nil))
 
+  ;; Pushes aligned child array pairs (csa[j], csb[j], nd) onto stk in O(1) call stack.
+  (def- push-schema-pairs ((csa (vec m/Array)) (csb (vec m/Array)) (j i64) (nd i64)
+                           (stk (list (tuple m/Array m/Array i64)))) -> (list (tuple m/Array m/Array i64))
+    (if (fx< j 0) stk (push-schema-pairs csa csb (fx- j 1) nd (cons (vec (at csa j) (at csb j) nd) stk))))
+
+  ;; Iterative O(1)-stack structural schema comparison between two Array trees (depth <= 64): compares types,
+  ;; child counts/schemas, and nested dictionary id/index/value schemas while short-circuiting pointer-equal subtrees.
+  (def- same-array-schema-loop ((stk (list (tuple m/Array m/Array i64)))) -> bool
+    (if (null stk) t
+      (let* ((it (car stk)) (a (at it 0)) (b (at it 1)) (depth (at it 2)) (rest (cdr stk)))
+        (cond
+          ((fx> depth 64) nil)
+          ((eq a b) (same-array-schema-loop rest))
+          ((not (equal (m/array-type a) (m/array-type b))) nil)
+          (t
+           (let ((da (m/array-dict a)) (db (m/array-dict b)) (csa (m/array-children a)) (csb (m/array-children b)))
+             (cond
+               ((and (null da) (null db))
+                (if (not (fx= (len csa) (len csb))) nil
+                  (same-array-schema-loop (push-schema-pairs csa csb (fx- (len csa) 1) (fx+ depth 1) rest))))
+               ((or (null da) (null db)) nil)
+               ((or (not (= (m/dict-id da) (m/dict-id db)))
+                    (not (equal (m/dict-index da) (m/dict-index db)))
+                    (fx> (len csa) 0) (fx> (len csb) 0))
+                nil)
+               (t
+                (let ((ca (m/dict-chunks da)) (cb (m/dict-chunks db)))
+                  (if (or (fx= (len ca) 0) (fx= (len cb) 0)) nil
+                    (let ((ca0 (at ca 0)) (cb0 (at cb 0)))
+                      (if (or (not (null (m/array-dict ca0))) (not (null (m/array-dict cb0)))) nil
+                        (same-array-schema-loop (cons (vec ca0 cb0 depth) rest))))))))))))))
+
+  ;; True when two Arrays share the exact same recursive Arrow type, child shape, and nested dictionary schema.
+  (def same-array-schema? ((a m/Array) (b m/Array)) -> bool
+    (same-array-schema-loop (list (vec a b 1))))
+
+  ;; Checks dictionary chunks cs[j..len) match c0's recursive schema (which already requires non-dictionary c0).
+  (def- dict-chunks-schema-loop ((cs (vec m/Array)) (c0 m/Array) (j i64)) -> bool
+    (if (fx>= j (len cs)) t
+      (and (same-array-schema? c0 (at cs j)) (dict-chunks-schema-loop cs c0 (fx+ j 1)))))
+
+  ;; True when dictionary chunks cs are non-empty, cs[0] is a non-dictionary array of root type ty, and every
+  ;; chunk from start (clamped to >= 1) onward is a non-dictionary array matching cs[0]'s recursive schema.
+  (def dict-chunks-schema-ok? ((cs (vec m/Array)) (ty m/DType) (start i64)) -> bool
+    (if (fx= (len cs) 0) nil
+      (let ((c0 (at cs 0)))
+        (and (null (m/array-dict c0)) (equal (m/array-type c0) ty)
+             (dict-chunks-schema-loop cs c0 (if (fx< start 1) 1 start))))))
+
   ;; Validates an array vector and all descendants iteratively in O(1) Wasm32 stack (full? t adds UTF-8 & null-count checks).
   (def- validate-work ((xs (vec m/Array)) (i i64) (depth i64) (full? bool)
                        (stk (list (tuple (vec m/Array) i64 i64)))) -> (r/Result bool str)
@@ -1022,12 +1072,17 @@
        (let ((a (at xs i)) (i1 (fx+ i 1)))
          (ok-let ((_a (if full? (validate-array-full a) (validate-array a))))
            (let* ((d (m/array-dict a)) (cs (m/array-children a)) (nd (fx+ depth 1))
-                  (s1 (if (fx< i1 (len xs)) (cons (vec xs i1 depth) stk) stk))
-                  (s2 (if (or (null d) (fx= (len (m/dict-chunks d)) 0)) s1
-                        (cons (vec (m/dict-chunks d) 0 nd) s1))))
-             (if (fx> (len cs) 0)
-               (validate-work cs 0 nd full? s2)
-               (validate-work xs (len xs) depth full? s2))))))))
+                  (s1 (if (fx< i1 (len xs)) (cons (vec xs i1 depth) stk) stk)))
+             (cond
+               ((not (null d))
+                (cond
+                  ((fx> (len cs) 0) (r/Err "arrow: dictionary-encoded array with children"))
+                  ((not (dict-chunks-schema-ok? (m/dict-chunks d) (m/array-type a) 0))
+                   (r/Err "arrow: dictionary chunks have mismatched types"))
+                  (t (validate-work (m/dict-chunks d) 0 nd full? s1))))
+               ((fx> (len cs) 0)
+                (validate-work cs 0 nd full? s1))
+               (t (validate-work xs (len xs) depth full? s1)))))))))
 
   ;; Validates an array and all its descendants, including dictionary chunks (for arrays built outside the reader).
   (def validate-tree ((a m/Array) (depth i64)) -> (r/Result bool str)

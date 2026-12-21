@@ -1,10 +1,10 @@
 ;;; arrow_ipc_concat: concatenation of ranges of Arrow arrays in the zero-offset IPC layout. The writer uses it to
 ;;; send a dictionary whose values hold dictionaries as one dictionary batch, because Arrow C++ cannot read delta
 ;;; batches of such dictionaries. Inputs are validated arrays of one type; the result is validated, every buffer
-;;; stays under the 64 MiB string limit and the entry count under the vector cap (else an Err), and a nested
-;;; dictionary-encoded child takes the longest of its dictionary versions (callers check that they extend each other).
+;;; stays under the 64 MiB string limit and the entry count under the vector cap (else an Err), and a dictionary-
+;;; encoded array or child takes the longest of its mutually extending dictionary versions (refusing incompatible ones).
 (module arrow_ipc_concat
-  (export concat-chunks nested-dicts?)
+  (export concat-chunks nested-dicts? same-array? same-prefix? dict-extends?)
   (import result :as r)
   (import arrow_ipc_meta :as m)
   (import arrow_ipc_read :as rd)
@@ -155,16 +155,90 @@
   ;; True for the binary and utf8 types (offsets and value bytes, no child).
   (def- binary? ((ty m/DType)) -> bool (match ty ((m/TUtf8) t) ((m/TBinary) t) ((m/TLargeUtf8) t) ((m/TLargeBinary) t) (_ nil)))
 
+  ;; Zero-allocation byte-range equality over a[ao..ao+n) and b[bo..bo+n).
+  (def- span-eq? ((a str) (ao i64) (b str) (bo i64) (n i64)) -> bool
+    (cond ((fx>= n 4)
+           (and (fx= (bytes-u32-at a ao) (bytes-u32-at b bo))
+                (span-eq? a (fx+ ao 4) b (fx+ bo 4) (fx- n 4))))
+          ((fx<= n 0) t)
+          (t (and (fx= (byte a ao) (byte b bo))
+                  (span-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- n 1))))))
+
+  ;; True when two buffer views hold the same bytes.
+  (def- same-bytes? ((x m/Buf) (y m/Buf)) -> bool
+    (let ((n (m/buf-len x)))
+      (and (fx= n (m/buf-len y))
+           (or (fx= n 0)
+               (and (eq (m/buf-src x) (m/buf-src y)) (fx= (m/buf-off x) (m/buf-off y)))
+               (span-eq? (m/buf-src x) (m/buf-off x) (m/buf-src y) (m/buf-off y) n)))))
+
+  ;; Pushes aligned pairs (xs[j] . ys[j]) for j down to 0 onto stk in O(1) call stack.
+  (def- push-arr-pairs ((xs (vec m/Array)) (ys (vec m/Array)) (j i64)
+                        (stk (list (pair m/Array m/Array)))) -> (list (pair m/Array m/Array))
+    (if (fx< j 0) stk (push-arr-pairs xs ys (fx- j 1) (cons (cons (at xs j) (at ys j)) stk))))
+
+  ;; Iterative O(1)-stack content equality between Arrays (matching type, lengths, buffer bytes, children, and
+  ;; nested dictionaries where one chunk vector is a prefix of the other).
+  (def- same-array-work ((stk (list (pair m/Array m/Array)))) -> bool
+    (if (null stk) t
+      (let* ((it (car stk)) (x (car it)) (y (cdr it)) (rest (cdr stk)))
+        (cond
+          ((eq x y) (same-array-work rest))
+          ((not (and (equal (m/array-type x) (m/array-type y))
+                     (fx= (m/array-length x) (m/array-length y))
+                     (fx= (m/array-nulls x) (m/array-nulls y))
+                     (same-bytes? (m/array-validity x) (m/array-validity y))
+                     (same-bytes? (m/array-b1 x) (m/array-b1 y))
+                     (same-bytes? (m/array-b2 x) (m/array-b2 y))
+                     (fx= (len (m/array-children x)) (len (m/array-children y)))))
+           nil)
+          (t
+           (let* ((cx (m/array-children x)) (cy (m/array-children y))
+                  (s1 (push-arr-pairs cx cy (fx- (len cx) 1) rest))
+                  (dx (m/array-dict x)) (dy (m/array-dict y)))
+             (cond
+               ((and (null dx) (null dy)) (same-array-work s1))
+               ((or (null dx) (null dy)) nil)
+               ((eq dx dy) (same-array-work s1))
+               ((not (and (= (m/dict-id dx) (m/dict-id dy)) (equal (m/dict-index dx) (m/dict-index dy)))) nil)
+               (t
+                (let* ((dcx (m/dict-chunks dx)) (dcy (m/dict-chunks dy))
+                       (k (if (fx< (len dcx) (len dcy)) (len dcx) (len dcy))))
+                  (if (fx= k 0) nil
+                    (same-array-work (push-arr-pairs dcx dcy (fx- k 1) s1))))))))))))
+
+  ;; True when two arrays hold identical values (by identity, or by type, lengths, buffer bytes, children, and
+  ;; compatible nested dictionaries).
+  (def same-array? ((x m/Array) (y m/Array)) -> bool
+    (same-array-work (list (cons x y))))
+
+  ;; True when the first k chunks of xs and ys from index i are equal via same-array?.
+  (def same-prefix? ((xs (vec m/Array)) (ys (vec m/Array)) (i i64) (k i64)) -> bool
+    (or (fx>= i k) (and (same-array? (at xs i) (at ys i)) (same-prefix? xs ys (fx+ i 1) k))))
+
+  ;; True when dictionary d extends e: same id and index type, non-empty chunks, and d starts with all of e's chunks.
+  (def dict-extends? ((d m/Dict) (e m/Dict)) -> bool
+    (let ((nd (len (m/dict-chunks d))) (ne (len (m/dict-chunks e))))
+      (and (fx> ne 0)
+           (or (eq d e)
+               (and (= (m/dict-id d) (m/dict-id e)) (equal (m/dict-index d) (m/dict-index e))
+                    (fx>= nd ne)
+                    (or (eq (m/dict-chunks d) (m/dict-chunks e))
+                        (same-prefix? (m/dict-chunks d) (m/dict-chunks e) 0 ne)))))))
+
   ;; The longest dictionary among the ranges' arrays, nil when all are plain; an Err when plain and dictionary
-  ;; arrays are mixed in either order or when ids or index types differ.
+  ;; arrays are mixed in either order, when ids or index types differ, or when dictionaries do not extend each other.
   (def- latest-dict ((rs (list Rng)) (seen-plain bool) (best (? m/Dict))) -> (r/Result (? m/Dict) str)
     (if (null rs) (r/Ok best)
       (let ((d (m/array-dict (rng-a (car rs)))))
         (cond ((null d) (if (null best) (latest-dict (cdr rs) t best) (r/Err "arrow: cannot concatenate plain and dictionary-encoded arrays")))
               (seen-plain (r/Err "arrow: cannot concatenate plain and dictionary-encoded arrays"))
               ((null best) (latest-dict (cdr rs) nil d))
-              ((not (and (= (m/dict-id d) (m/dict-id best)) (equal (m/dict-index d) (m/dict-index best)))) (r/Err "arrow: cannot concatenate different dictionaries"))
-              (t (latest-dict (cdr rs) nil (if (fx> (len (m/dict-chunks d)) (len (m/dict-chunks best))) d best)))))))
+              ((not (and (= (m/dict-id d) (m/dict-id best)) (equal (m/dict-index d) (m/dict-index best))))
+               (r/Err "arrow: cannot concatenate different dictionaries"))
+              ((dict-extends? best d) (latest-dict (cdr rs) nil best))
+              ((dict-extends? d best) (latest-dict (cdr rs) nil d))
+              (t (r/Err "arrow: cannot concatenate incompatible dictionaries"))))))
 
   ;; Validates a concatenated array.
   (def- finish ((a m/Array)) -> (r/Result m/Array str) (ok-let ((_ok (rd/validate-array a))) (r/Ok a)))
