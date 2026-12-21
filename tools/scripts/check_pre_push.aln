@@ -23,7 +23,7 @@
 ;;;      designated 3-LLM panel enforcement (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol` or OpenAI frontier
 ;;;      sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol`) on 3-LLM paths +
 ;;;      allowlisted frontier IDs on standard code paths + exact `(0C/0H/0M[/<N>L])`
-;;;   8. Targeted zero-Lean extraction-drift enforcement (`tools/scripts/check-lean-extraction.aln`) whenever any
+;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
 ;;; Usage: tools/scripts/check_pre_push.aln [--base REV] [--head REV] [--trusted-ref REV] [--staged]
@@ -115,7 +115,7 @@
                (list "_access" "_vault" "_crypto" "_keystore" "_cert" "_policy"
                      "_tls" "_auth" "_kdf" "_sandbox" "_session" "_sig" "_tpm" "_entropy" "dns_sec")))
         (equal-any-p p (list "Makefile" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
-                "tools/scripts/check_perf_guard.aln" "tools/scripts/check-lean-extraction.aln"
+                "tools/scripts/check_perf_guard.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                 "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln")) (s/ends-with lo ".lean"))))
 ;; True when path p is a generated benchmark result/summary/chart/README artifact under bench/ (outside bench/perf_guard/ and bench/verify/). Uses a strict positive allowlist for canonical generated outputs (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json`) while rejecting specs, verifier metadata, oracle/pin/fixture/config paths (in BOTH directory and filename components), and SHA-256-audited ML parity scorecards (`bench/ml/results_*.json`) so all integrity inputs stay review-gated.
 (def- bench-data-doc-p ((p str)) -> bool (let* ((lo (ascii-lower p)) (base (path-base lo)))
@@ -408,7 +408,7 @@
     (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
         (starts-with-any-p p (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/" "tools/lean/" "tools/t9c/"
                                    "examples/alien_browser/" "examples/wasm_embedded/" "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
-        (equal-any-p p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "tools/scripts/check-lean-extraction.aln"
+        (equal-any-p p (list "tools/xa_lean.aln" "tools/verify/xa_verify_t21.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                              "tools/scripts/gen-w7-vectors.aln" "tools/scripts/gen-w8-vectors.aln" "tools/os_lean_extract.aln"
                              "tools/os_unified_extract.aln" "tools/os_whole_audit.aln" "tests/browser/check_browser_extraction.aln"
                              "tests/alien_s_os_selftest.aln" "src/xa_air_rt_w1_data_hamt_a.aln" "src/xa_air_rt_w1_data_pvec.aln" "src/xa_air_rt_w1_num.aln")))))
@@ -1183,9 +1183,13 @@
 ;; Prints any `[TRUST-DEFER]` or `[SKIP]` notices emitted by a passing check-lean-extraction invocation.
 (def- print-defer-notices ((lines (list str))) -> bool !io (if (null lines) t (let ((ln (s/trim (car lines))))
       (if (or (s/starts-with ln "[TRUST-DEFER]") (s/starts-with ln "[SKIP]")) (print ln) nil) (print-defer-notices (cdr lines)))))
+;; Resolves the trusted check-lean-extraction.aln path inside trusted snapshot dir tr, checking bench/verify/ first and falling back to legacy tools/scripts/ for older trusted refs.
+(def- resolve-trusted-lean-extract-script ((tr str)) -> str !fs-ro
+  (let ((p-new (cat tr "/bench/verify/check-lean-extraction.aln")))
+    (if (sh/file-p p-new) p-new (cat tr "/tools/scripts/check-lean-extraction.aln"))))
 ;; Queries trusted check-lean-extraction --has-triggers against the small trusted archive BEFORE materializing a full detached worktree (fails closed -> t).
 (def- trusted-lean-has-triggers-p ((env-pfx (list str)) (td str) (tr str) (lib-abs str) (run-abs str) (path-val str) (all-paths (list str))) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((tr-ext (cat tr "/tools/scripts/check-lean-extraction.aln"))) (if (not (sh/file-p tr-ext)) t
+  (let ((tr-ext (resolve-trusted-lean-extract-script tr))) (if (not (sh/file-p tr-ext)) t
       (let* ((ff-path (cat td "/trigger_files.txt")) (ff-ok (sh/write-atomic ff-path (cat (s/join-nonempty all-paths "\n") "\n") nil)))
         (if (not ff-ok) t (let ((r (clean-exec-in-dir env-pfx tr path-val (list run-abs "--lib-dir" lib-abs tr-ext
                                          "--trusted-mode" "--trusted-scripts-dir" tr "--root" tr "--has-triggers" "--files-file" ff-path))))
@@ -1193,9 +1197,9 @@
 ;; Runs targeted zero-Lean extraction-drift check inside detached worktree wt strictly from the trusted snapshot.
 (def- run-wt-lean-extract-check ((env-pfx (list str)) (td str) (wt str) (tr str) (lib-abs str) (run-abs str) (bin-dir str) (path-val str)
                                  (all-paths (list str)) (verify-lean bool) (label str) (trusted-sha str) (errs (list str))) -> (list str) (!io !fs !fs-ro !exec !try)
-  (let ((tr-ext (cat tr "/tools/scripts/check-lean-extraction.aln")))
+  (let ((tr-ext (resolve-trusted-lean-extract-script tr)))
     (if (not (sh/file-p tr-ext))
-      (progn (print (cat "[INFO] check_pre_push: trusted ref " trusted-sha " predates tools/scripts/check-lean-extraction.aln; skipping trusted extraction gate until landed on main")) errs)
+      (progn (print (cat "[INFO] check_pre_push: trusted ref " trusted-sha " predates bench/verify/check-lean-extraction.aln; skipping trusted extraction gate until landed on main")) errs)
       (let* ((_mk (sh/mkdir-p (cat wt "/build"))) (lok (link-wt-trusted-build wt bin-dir (list "alien-compiler" "alien" "alien-run" "alien-fmt" "alien-lean")))
              (ff-path (cat td "/changed_files.txt")) (ff-ok (sh/write-atomic ff-path (cat (s/join-nonempty all-paths "\n") "\n") nil)))
         (cond ((not lok) (cons "failed to link trusted toolchain into isolated worktree for Lean extraction check (ensure build/alien-lean exists or re-run make install-hooks)" errs))
@@ -1297,9 +1301,9 @@
            (env-pfx (git-unset-env-prefix)) (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
            (td (sh/mktemp-dir "precommit-lean-")) (tr (cat td "/trusted")) (wt (cat td "/wt")) (tok (extract-trusted-validators env-pfx tr-sha tr t)))
       (if (not tok) (let ((_rm (sh/rm-rf td))) (cons (cat "failed to archive trusted validators from " tr-sha " for staged Lean extraction check") errs))
-        (let ((tr-ext (cat tr "/tools/scripts/check-lean-extraction.aln")))
+        (let ((tr-ext (resolve-trusted-lean-extract-script tr)))
           (cond ((not (sh/file-p tr-ext)) (let ((_rm (sh/rm-rf td)))
-                   (print (cat "[INFO] check_pre_push: trusted ref " tr-sha " predates tools/scripts/check-lean-extraction.aln; skipping staged extraction gate until landed on main")) errs))
+                   (print (cat "[INFO] check_pre_push: trusted ref " tr-sha " predates bench/verify/check-lean-extraction.aln; skipping staged extraction gate until landed on main")) errs))
                 ((not (trusted-lean-has-triggers-p env-pfx td tr (cat tr "/lib") run-abs path-val all-paths)) (let ((_rm (sh/rm-rf td)))
                    (if (any-lean-extractor-src-p all-paths) (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)") nil) errs))
                 (t (let ((rw (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt "HEAD"))))
@@ -1483,7 +1487,7 @@
                  (any-lean-extract-trigger-p (list "bench/verify/db/AlienDbExtracted.lean"))
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
-                 (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (not (at raw-ok 1)) (at raw-sym 1) (at raw-exe 1)
+                 (three-llm-path-p "bench/verify/check-lean-extraction.aln") (three-llm-path-p "tools/scripts/check-lean-extraction.aln") (not (at raw-ok 1)) (at raw-sym 1) (at raw-exe 1)
                  (not (at (parse-cli (list "--require-3-llm" "--skip-review-trailer") "origin/main" "HEAD" "" nil nil nil nil nil nil) 0))
                  (at (parse-cli (list "--verify-affected-lean") "origin/main" "HEAD" "" nil nil nil nil nil nil) 9)
                  (fx> (len (check-review-trailer "a" "" nil t)) 0))
