@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsWholeSystemSafetyV3: universal Lean 4.36.0 theorems W5-V3 bridges, independent 2^k mask algebra,
   and W10..W12 cross-subsystem safety proofs of Whole-OS Composed Proven Access V3 (AOSW3), proved

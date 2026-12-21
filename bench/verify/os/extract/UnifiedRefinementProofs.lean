@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
 UnifiedRefinementProofs.lean -- machine-checked refinement proofs of the extracted AlienOS
 `unified_x64` Typed Alien-S leaves (`ExtractedUnified.lean`, generated directly from

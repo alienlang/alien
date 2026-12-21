@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract AOSEJ2 v2.6 restart-closure, torn-write budget, and commit-order protocol proofs (EJ1..EJ8).
 /-
   OsFsFlashJournalSafety.lean -- Mechanized Lean 4.36.0 abstract protocol proofs (EJ1..EJ8) for
   AlienOS HW-HAL Flash Journal AOSEJ2 v2.6 and AlienFS Hardware Storage Approved v4.13.

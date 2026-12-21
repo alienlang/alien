@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsInitSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS declarative
   os_init supervisor (lib/os_init.aln & lib/os_init_pkg.aln): live service state IDs (0=STOPPED,

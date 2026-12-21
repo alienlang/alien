@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiProtoSmSafety: universal Lean 4 safety, non-interference, deadlock-freedom, and
   multi-step inductive trace theorems for the AlienOS Desktop Shell Section 3.3

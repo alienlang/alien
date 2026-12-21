@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetWlObligations: exact-type obligation restatements for all 15 safety theorems in
   OsNetWlSafety (WL1..WL12 + WL5 first-accept companions) plus accepting and 1-field-mutated

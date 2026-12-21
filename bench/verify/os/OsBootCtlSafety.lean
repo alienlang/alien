@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsBootCtlSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS Boot Control
   (lib/os_boot_ctl.aln) A/B dual-mirror steering, trial countdown, bcb_write_frozen preservation,

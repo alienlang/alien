@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract lock-ordering DAG acyclicity specification for AlienKey Vault (zero concrete runtime constants; imported by extracted OsVaultObligations.lean).
 /-
   OsVaultLockDag: formal Lean 4 proof of strict acyclicity and non-inversion of the
   AlienKey Vault lock DAG, including dom=18 user-space VaultStoreLock (rank 1) strictly

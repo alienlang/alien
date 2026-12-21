@@ -2295,6 +2295,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os/OsFsFlashJournalSafety.lean; \
+	build/alien-run --lib-dir lib bench/verify/os/run_flash_journal_model_check.aln --check; \
 	build/alien-run --lib-dir lib tests/run_alienfs_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienfs_extensions_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienfs_wasm_test.aln; \
@@ -2503,8 +2504,13 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-ir-verify --lib-dir lib --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-ir-verify --lib-dir lib --arch aarch64 --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
-	build/alien-run --lib-dir lib bench/verify/run_verify.aln --audit-lean-file bench/verify/os/OsNetHardeningSafety.lean; \
-	lean -DwarningAsError=true bench/verify/os/OsNetHardeningSafety.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetHardeningExtracted.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os/OsNetHardeningSafety.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtracted.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln --require-lean; \
