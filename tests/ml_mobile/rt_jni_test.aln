@@ -2,7 +2,7 @@
 ;;; Exercises zero-copy direct ByteBuffer prefill/tokenize/sample/append/decode/reset/copyLogits/tokenBytes,
 ;;; misaligned & non-direct ByteBuffer refusal, jdouble sNaN FP-env preservation, stale-handle ABA safety,
 ;;; Whisper/Silero VAD speech entry points, Vision imageEmbed, and bit-exact parity with direct ampk_* calls.
-;;; Usage: rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
+;;; Usage: rt_jni_test --img-probe | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]
 
 (import rt_ffi_common :as fc)
 
@@ -44,6 +44,10 @@
 (extern-c c-vad-step "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (out-p c-ptr) (err c-ptr)) -> i32)
 (extern-c c-image-embed "ampk_image_embed"
           ((m c-ptr) (rgb c-ptr) (len u64) (w i32) (hpx i32) (st i32) (out-e c-ptr) (out-d c-ptr) (err c-ptr)) -> i32)
+
+;; Recording test-double getters from tests/ml_mobile/ampk_jni_test.c (-DAMPK_JNI_IMG_PROBE).
+(extern-c c-probe-last-len "jni_probe_last_len" () -> u64)
+(extern-c c-probe-closes "jni_probe_closes" () -> u64)
 
 ;; Standard C11 <fenv.h> functions for sNaN FP-environment cleanliness verification.
 (extern-c c-feclearexcept "feclearexcept" ((ex i32)) -> i32)
@@ -116,24 +120,29 @@
       (let ((s (ffi-read-cstr p 255)))
         (if (null s) "" s)))))
 
-;; Allocate a self-contained mock JNIEnv* (8 B pointer box -> 304 B vtable+string block); free via free-mock-env.
+;; Allocate a self-contained mock JNIEnv* (8 B pointer box -> 304 B vtable+string block); returns 0 on OOM.
 (def- make-mock-env () -> int (!ffi)
   (let ((blk (fc/xalloc 304))
         (env (fc/xalloc 8)))
-    (ffi-write-ptr blk 0 (ffi-callback cb-get-str ((env c-ptr) (s c-ptr) (ic c-ptr)) -> c-ptr))
-    (ffi-write-ptr blk 8 (ffi-callback cb-rel-str ((env c-ptr) (s c-ptr) (u c-ptr)) -> void))
-    (ffi-write-ptr blk 16 (ffi-callback cb-new-str ((env c-ptr) (u c-ptr)) -> c-ptr))
-    (ffi-write-ptr blk 24 (ffi-callback cb-buf-addr ((env c-ptr) (b c-ptr)) -> c-ptr))
-    (ffi-write-ptr blk 32 (ffi-callback cb-buf-cap ((env c-ptr) (b c-ptr)) -> i64))
-    (ffi-write-ptr blk 40 (ffi-callback cb-new-buf ((env c-ptr) (a c-ptr) (c i64)) -> c-ptr))
-    (ffi-write-ptr env 0 blk)
-    env))
+    (if (or (= blk 0) (= env 0))
+      (progn (fc/xfree blk) (fc/xfree env) 0)
+      (progn
+        (ffi-write-ptr blk 0 (ffi-callback cb-get-str ((env c-ptr) (s c-ptr) (ic c-ptr)) -> c-ptr))
+        (ffi-write-ptr blk 8 (ffi-callback cb-rel-str ((env c-ptr) (s c-ptr) (u c-ptr)) -> void))
+        (ffi-write-ptr blk 16 (ffi-callback cb-new-str ((env c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr blk 24 (ffi-callback cb-buf-addr ((env c-ptr) (b c-ptr)) -> c-ptr))
+        (ffi-write-ptr blk 32 (ffi-callback cb-buf-cap ((env c-ptr) (b c-ptr)) -> i64))
+        (ffi-write-ptr blk 40 (ffi-callback cb-new-buf ((env c-ptr) (a c-ptr) (c i64)) -> c-ptr))
+        (ffi-write-ptr env 0 blk)
+        env))))
 
-;; Free mock JNIEnv* and its backing vtable+string block.
+;; Free mock JNIEnv* and its backing vtable+string block (safe on 0/NULL).
 (def- free-mock-env ((env int)) -> i64 (!ffi)
-  (let ((blk (ffi-read-ptr env 0)))
-    (fc/xfree blk)
-    (fc/xfree env)))
+  (if (= env 0)
+    0
+    (let ((blk (ffi-read-ptr env 0)))
+      (fc/xfree blk)
+      (fc/xfree env))))
 
 ;; Populate a 24-byte mock_buf descriptor (ptr, cap, direct).
 (def- write-mbuf ((mb int) (p int) (cap i64) (dir i64)) -> i64 (!ffi)
@@ -580,18 +589,104 @@
                   (t "jni != C parity mismatch")))
           nil)))))
 
-;; Entry point: run Text JNI checks and optional Whisper/VAD/Vision JNI suites.
+;; Check that out holds exact IEEE-754 binary32 bits of g_fake_emb = {1.5f, -2.25f, 3.0f, 0.5f}.
+(def- probe-emb-ok-p ((out int)) -> bool (!ffi)
+  (and (= (ffi-read-u32 out 0) 1069547520)
+       (= (ffi-read-u32 out 4) 3222274048)
+       (= (ffi-read-u32 out 8) 1077936128)
+       (= (ffi-read-u32 out 12) 1056964608)))
+
+;; Run standalone recording test double proving ampk_jni forwards real direct-ByteBuffer extent
+;; (47 rejected, 48 and 64 forwarded verbatim without clamping), rejects misaligned/short dst buffers
+;; plus NULL/oversized (> INT32_MAX) tokenBytes results, and observes ampk_close exactly once.
+(def- run-img-probe ((env int)) -> bool (!io !ffi)
+  (let* ((dp (fc/xalloc-bytes "dummy"))
+         (rgb (fc/xalloc 64))
+         (out (fc/xalloc 16))
+         (mb-a (fc/xalloc 24))
+         (mb-b (fc/xalloc 24))
+         (neg-arg (fx- 0 (k-err-arg)))
+         (ok
+           (if (or (= dp 0) (= rgb 0) (= out 0) (= mb-a 0) (= mb-b 0))
+             (progn (fail "jni img probe alloc failed") nil)
+             (let* ((_ (ffi-memset rgb 7 64))
+                    (_ (write-mbuf mb-a dp 5 1))
+                    (h (jni-open-path env 0 mb-a 5 1 0 1024 0 1)))
+               (if (fx<= h 0)
+                 (progn (fail (cat "jni img probe nativeOpenPath failed h=" (str h))) nil)
+                 (let* ((_ (write-mbuf mb-a rgb 47 1))
+                        (_ (write-mbuf mb-b out 16 1))
+                        (r-sh (jni-image-embed env 0 h mb-a 4 4 12 mb-b))
+                        (l-sh (c-probe-last-len))
+                        (ok1 (and (fx= r-sh neg-arg) (= l-sh 47)))
+                        (_ (write-mbuf mb-a rgb 48 1))
+                        (_ (write-mbuf mb-b (ffi-ptr-add rgb 1) 16 1))
+                        (ok2 (and ok1 (fx= (jni-image-embed env 0 h mb-a 4 4 12 mb-b) neg-arg)))
+                        (_ (write-mbuf mb-b out 12 1))
+                        (ok3 (and ok2 (fx= (jni-image-embed env 0 h mb-a 4 4 12 mb-b) neg-arg)))
+                        (_ (write-mbuf mb-b out 16 1))
+                        (dim48 (if ok3 (jni-image-embed env 0 h mb-a 4 4 12 mb-b) -99))
+                        (l-48 (c-probe-last-len))
+                        (emb48 (if ok3 (probe-emb-ok-p out) nil))
+                        (_ (ffi-memset out 0 16))
+                        (_ (write-mbuf mb-a rgb 64 1))
+                        (dim64 (if ok3 (jni-image-embed env 0 h mb-a 4 4 12 mb-b) -99))
+                        (l-64 (c-probe-last-len))
+                        (emb64 (if ok3 (probe-emb-ok-p out) nil))
+                        (_ (write-mbuf mb-b rgb 64 1))
+                        (tb-null (if ok3 (jni-token-bytes env 0 h 77 mb-b) -99))
+                        (_ (write-mbuf mb-b rgb 2147483649 1))
+                        (tb-ovf (if ok3 (jni-token-bytes env 0 h 78 mb-b) -99))
+                        (ok4 (and ok3 (fx= dim48 4) (= l-48 48) emb48
+                                  (fx= dim64 4) (= l-64 64) emb64
+                                  (fx= tb-null neg-arg) (fx= tb-ovf neg-arg)))
+                        (cl-rc (jni-close env 0 h))
+                        (cl-cnt (c-probe-closes))
+                        (cl-ok (and (fx= cl-rc (k-ok)) (= cl-cnt 1))))
+                   (cond
+                     ((not ok1) (fail (cat "jni img probe short-buf len=" (str l-sh))) nil)
+                     ((not ok2) (fail "jni img probe accepted misaligned dst") nil)
+                     ((not ok3) (fail "jni img probe accepted short dst") nil)
+                     ((not ok4)
+                      (fail (cat "jni img probe valid dim="
+                                 (cat (str dim48) (cat "/" (cat (str dim64) (cat " len="
+                                      (cat (str l-48) (cat "/" (cat (str l-64)
+                                           (cat " tb=" (cat (str tb-null) (cat "," (str tb-ovf)))))))))))))
+                      nil)
+                     ((not cl-ok) (fail (cat "jni img probe nativeClose rc=" (cat (str cl-rc) (cat " closes=" (str cl-cnt))))) nil)
+                     (t (print "[PASS] ampk_jni imageEmbed probe: exact backing extent forwarded (47 rejected, 48/64 accepted + 4 floats copied)") t))))))))
+    (fc/xfree mb-b)
+    (fc/xfree mb-a)
+    (fc/xfree out)
+    (fc/xfree rgb)
+    (fc/xfree dp)
+    ok))
+
+;; Entry point: run standalone --img-probe or Text JNI checks and optional Whisper/VAD/Vision JNI suites.
 (def main () -> i64 (!io !ffi)
   (let* ((argv (sys-argv))
          (argc (len argv)))
-    (if (not (or (fx= argc 2) (fx= argc 4) (fx= argc 5)))
-      (progn (print-err "usage: rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]") 2)
-      (let* ((env (make-mock-env))
-             (ok1 (check-jni-text env (nth 1 argv)))
-             (ok2 (cond
-                    ((not ok1) nil)
-                    ((fx>= argc 4) (check-speech-and-vision env (nth 2 argv) (nth 3 argv)
-                                                            (fx= argc 5) (if (fx= argc 5) (nth 4 argv) "")))
-                    (t t))))
-        (free-mock-env env)
-        (if ok2 0 1)))))
+    (cond
+      ((and (fx= argc 2) (equal (nth 1 argv) "--img-probe"))
+       (let ((env (make-mock-env)))
+         (if (= env 0)
+           (progn (fail "mock JNIEnv alloc failed") 1)
+           (let ((ok (run-img-probe env)))
+             (free-mock-env env)
+             (if ok 0 1)))))
+      ((or (and (fx>= argc 2) (equal (nth 1 argv) "--img-probe"))
+           (not (or (fx= argc 2) (fx= argc 4) (fx= argc 5))))
+       (print-err "usage: rt_jni_test --img-probe | rt_jni_test <model.ampk> [whisper.ampk vad.ampk [vision.ampk]]")
+       2)
+      (t
+       (let ((env (make-mock-env)))
+         (if (= env 0)
+           (progn (fail "mock JNIEnv alloc failed") 1)
+           (let* ((ok1 (check-jni-text env (nth 1 argv)))
+                  (ok2 (cond
+                         ((not ok1) nil)
+                         ((fx>= argc 4) (check-speech-and-vision env (nth 2 argv) (nth 3 argv)
+                                                                 (fx= argc 5) (if (fx= argc 5) (nth 4 argv) "")))
+                         (t t))))
+             (free-mock-env env)
+             (if ok2 0 1))))))))
