@@ -948,6 +948,26 @@
            (soa-fix-loop! w1 (fx+ k 1) end st g tame)
            w1)))))
 
+  ;; 8-wide %zmm fold of (f0..f3, margin) finiteness into w[k+1088] (0.0 if finite, NaN else).
+  (def- soa-fin-fold-zmm! ((w !f64-vec) (k i64) (end i64)) -> !f64-vec
+    (if (fx>= k end) w
+      (let* ((s0 (f64+ (f64-vec-ref w (fx+ k 768)) (f64-vec-ref w (fx+ k 832))))
+             (s1 (f64+ (f64-vec-ref w (fx+ k 896)) (f64-vec-ref w (fx+ k 960))))
+             (s (f64+ (f64+ s0 s1) (f64-vec-ref w (fx+ k 1024)))))
+        (soa-fin-fold-zmm! (f64-vec-set w (fx+ k 1088) (f64- s s)) (fx+ k 1) end))))
+
+  ;; Fast 4-accumulator check that w[k+1088..end+1088) has no NaN (15 iters for 60 faces).
+  (def- soa-fin-chk ((w &f64-vec) (k i64) (end i64)
+                     (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> bool
+    (cond
+      ((fx<= (fx+ k 4) end)
+       (soa-fin-chk w (fx+ k 4) end
+         (f64+ a0 (f64-vec-ref w (fx+ k 1088))) (f64+ a1 (f64-vec-ref w (fx+ k 1089)))
+         (f64+ a2 (f64-vec-ref w (fx+ k 1090))) (f64+ a3 (f64-vec-ref w (fx+ k 1091)))))
+      ((fx< k end)
+       (soa-fin-chk w (fx+ k 1) end (f64+ a0 (f64-vec-ref w (fx+ k 1088))) a1 a2 a3))
+      (t (finite-m (f64+ (f64+ a0 a1) (f64+ a2 a3))))))
+
   ;; Direct zero-copy 8-wide %zmm HLLC on caller-populated 64-lane SoA planes at w[sb..sb+1294).
   ;; Input planes: +0(dl), +64(ul), +128(vl), +192(pl), +256(dr), +320(ur), +384(vr), +448(pr).
   ;; pre-tame = t skips per-chunk soa-tame? scan when caller certified stage-wide TVD tame bounds!
@@ -970,10 +990,12 @@
                       (t (let* (((wl !f64-vec) (hllc-f23-zmm! (hllc-f01-zmm! w4 sb end 0 512 768 832) sb end 0 512 896 960 gm))
                                 ((wr !f64-vec) (hllc-f23-zmm! (hllc-f01-zmm! wl sb end 256 576 1024 1088) sb end 256 576 1152 1216 gm)))
                            (hllc-merge-sm! wr sb end)))))
-                   ((w7 !f64-vec) (soa-subsonic-fill! w6 sb end igm)))
-              (if (f64< (vec-max-zmm w7 (fx+ sb 1024) (fx+ end 1024) -1.0) 0.0)
+                   ((w6b !f64-vec) (soa-subsonic-fill! w6 sb end igm))
+                   ((w7 !f64-vec) (soa-fin-fold-zmm! w6b sb end))
+                   (fin (soa-fin-chk w7 sb end 0.0 0.0 0.0 0.0)))
+              (if (and fin (f64< (vec-max-zmm w7 (fx+ sb 1024) (fx+ end 1024) -1.0) 0.0))
                 w7
-                (soa-fix-loop! w7 sb end st g t)))
+                (soa-fix-loop! w7 sb end st g fin)))
             (soa-fix-loop! w0 sb end st g nil))
           (f64-vec-set w0 st 0.0)))))
 
