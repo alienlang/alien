@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 ## Notable Landings (2026-12-21, In Progress)
 
+- **Four-Suite Scientific Stdlib Blowout (`eacdbd47ce`):** Accelerated `bench/econ` (`1.65x -> 3.72x #1` THP / `3.22x` 4K, `panel 8.69x #1`, `iv 3.04x`), `bench/fvm_euler` (`2.13x -> 3.28x #1`, `sod 6.51x`, `vortex 4.92x`), `bench/fmm_levelset` (`1.71x -> 2.83x #1` THP / `2.64x` 4K, `fsm 5.71x`), and `bench/physics2d` (`2.51x -> 3.17x #1` THP / `2.67x` 4K, `-7.36%` Wasm32).
 - **Cross-Target SIMD Broadcasts, Exact-Width Helper Inlining & `vfmadd132` (`258b5681e7`):** Hoisted loop-invariant `f32`/`f64`-vec-ref broadcasts, enabled exact-width straight-line SIMD helper inlining, and added x86-64 `vfmadd132` opcodes `406..409` preserving exact `(a, b, c)` NaN priority across x86-64, AArch64 NEON, and Wasm32 SIMD128 (clean-room ray-tracer SIMD benchmark inspiration: [anthropics/rattle](https://github.com/anthropics/rattle)).
 - **AIR/Backend Pareto Fix-Forward (`ccb71b9363`) & Test Hygiene (`adebd3329a`):** Sealed compile/size regressions and `r10` CFI hazard from `786ebb77f7` and removed a hardcoded `ptxas` path in `m35_vlm_cuda_pure_aln_test.aln`.
 
