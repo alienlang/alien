@@ -467,16 +467,18 @@
                (xa-air-opt-rebuild-bi blocks (fx+ b 1) nb is 0 (vec-len is)
                  (xa-air-opt-rb-bp-m bps b vid valtbl) (car ov) (cdr ov))))))))))
 
-;; Reconstructs an AIR function record with fresh valtbl, valord, and blkidx, reusing existing `valtbl`/`valord`
-;; in O(nb) when block instruction vectors and param lists are pointer-identical (`eq`, e.g. terminator/attr edits only).
+;; Reconstructs an AIR function record with fresh valtbl, valord, and blkidx, using incremental block-diff patching
+;; for localized or appended (`nb >= onb`) edits and falling back to full rebuild on block-shrinking or large rewrites.
 (def xa-air-opt-rebuild-fn (fn blocks)
-  (let* ((nb (vec-len blocks)) (oblks (xa-air-fn-blocks fn)) (obi (xa-air-fn-blkidx fn))
-         (same-bi (and (not (eq oblks blocks)) (mapp obi) (fx= (map-len obi) nb) (vecp oblks) (fx= (vec-len oblks) nb)
-                       (xa-air-opt-same-blkidx-p oblks blocks obi 0 nb))))
-    (if (and same-bi (mapp (xa-air-fn-valtbl fn)) (xa-air-opt-same-vt-blks-p oblks blocks 0 nb))
+  (let* ((nb (vec-len blocks)) (oblks (xa-air-fn-blocks fn)) (obi (xa-air-fn-blkidx fn)) (ovt (xa-air-fn-valtbl fn))
+         (df (if (and (not (eq oblks blocks)) (vecp oblks) (mapp obi) (mapp ovt))
+               (xa-air-opt-vt-diff-fn oblks blocks ovt (xa-air-fn-valord fn) obi t) 'full)))
+    (if (not (eq df 'full))
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-        (xa-air-fn-effects fn) (xa-air-fn-caps fn) blocks (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) obi (xa-air-fn-attrs fn))
-      (let* ((rb (if same-bi (cons blocks obi) (xa-air-opt-rb-renum-blks blocks 0 nb nil (map) nil)))
+        (xa-air-fn-effects fn) (xa-air-fn-caps fn) (nth 0 df) (nth 1 df) (nth 2 df) (nth 3 df) (xa-air-fn-attrs fn))
+      (let* ((same-bi (and (not (eq oblks blocks)) (mapp obi) (fx= (map-len obi) nb) (vecp oblks) (fx= (vec-len oblks) nb)
+                           (xa-air-opt-same-blkidx-p oblks blocks obi 0 nb)))
+             (rb (if same-bi (cons blocks obi) (xa-air-opt-rb-renum-blks blocks 0 nb nil (map) nil)))
              (nblks (car rb)) (vr (xa-air-opt-rebuild-bi nblks 0 nb (vec) 0 0 (map) nil 0)))
         (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (nth 0 vr) (nth 1 vr) (cdr rb) (xa-air-fn-attrs fn))))))
 
@@ -486,14 +488,15 @@
   (xa-air-opt-rebuild-bi blocks b nb (vec) 0 0
     (if (fx= (map-len valtbl) 0) (map) (xa-air-copy-to-umap (map-keys valtbl) valtbl (map))) valord-rev vid))
 
-;; xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: reuses
-;; `valtbl`/`valord` when block instruction vectors and param lists are pointer-identical (`eq`), else rebuilds them.
+;; xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: uses incremental
+;; block-diff patching first and falls back to full `rebuild-bi` only on large structural rewrites.
 (def xa-air-opt-rebuild-fn-bi (fn blocks blkidx)
-  (let* ((nb (vec-len blocks)) (oblks (xa-air-fn-blocks fn)) (ovt (xa-air-fn-valtbl fn)))
-    (if (and (not (eq oblks blocks)) (vecp oblks) (fx= (vec-len oblks) nb) (mapp ovt)
-             (xa-air-opt-same-vt-blks-p oblks blocks 0 nb))
+  (let* ((nb (vec-len blocks)) (oblks (xa-air-fn-blocks fn)) (ovt (xa-air-fn-valtbl fn))
+         (df (if (and (not (eq oblks blocks)) (vecp oblks) (mapp ovt))
+               (xa-air-opt-vt-diff-fn oblks blocks ovt (xa-air-fn-valord fn) nil t) 'full)))
+    (if (not (eq df 'full))
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-        (xa-air-fn-effects fn) (xa-air-fn-caps fn) blocks ovt (xa-air-fn-valord fn) blkidx (xa-air-fn-attrs fn))
+        (xa-air-fn-effects fn) (xa-air-fn-caps fn) (nth 0 df) (nth 1 df) (nth 2 df) blkidx (xa-air-fn-attrs fn))
       (let ((vr (xa-air-opt-rebuild-bi blocks 0 nb (vec) 0 0 (map) nil 0)))
         (if (null vr)
           (xa-air-opt-rebuild-fn fn blocks)
@@ -662,14 +665,16 @@
     ((has cs (car ks)) (xa-air-opt-efp-merge (cdr ks) cs (put ok (car ks) t)))
     (t (xa-air-opt-efp-merge (cdr ks) cs ok))))
 
-;; Checks in O(B) whether any block carries the "handler" attribute (required for h.catch.enter targets).
-(def xa-air-opt-has-handler-p (blocks b nb)
-  (cond
-    ((fx>= b nb) nil)
-    ((let ((blk (vec-ref blocks b)))
-       (xa-air-opt-tags-has-p (if (vecp blk) (vec-ref blk 6) (xa-air-blk-attrs blk)) "handler"))
-     t)
-    (t (xa-air-opt-has-handler-p blocks (fx+ b 1) nb))))
+;; True when any block in `blocks[b..nb)` carries the `"handler"` attribute (inlines null/single-attr fast path).
+(def xa-air-opt-has-handler-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blocks b)) (at (vec-ref blk 6)))
+      (if (and (pairp at)
+               (let ((h (car at)))
+                 (or (if (stringp h) (equal h "handler") (and (not (pairp h)) (equal (str h) "handler")))
+                     (and (pairp h) (equal (let ((h0 (car h))) (if (stringp h0) h0 (str h0))) "handler"))
+                     (and (pairp (cdr at)) (xa-air-opt-tags-has-p (cdr at) "handler")))))
+        t (xa-air-opt-has-handler-p blocks (fx+ b 1) nb)))))
 
 ;; Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
 ;; exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
@@ -838,11 +843,11 @@
          (idom (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) rpo-num)))
     (list cfg rpo rpo-num idom)))
 
-;; Successor-list vector and predecessor map of blocks `b` down to 0 (`nb <= 256` uses dense `!vec` -> 1 put/block).
+;; Successor-list vector and predecessor map of blocks `b` down to 0 (`nb <= 1024` uses dense `!vec` -> 1 put/block).
 (def xa-air-opt-pri-loop (blocks (b i64) blkidx has-hnd succ-acc (preds-m !map))
   (cond
     ((fx< b 0) (cons (xa-air-list-to-vec succ-acc) preds-m))
-    ((and (null succ-acc) (fx= (map-len preds-m) 0) (fx= (fx+ b 1) (vec-len blocks)) (fx<= (fx+ b 1) 256))
+    ((and (null succ-acc) (fx= (map-len preds-m) 0) (fx= (fx+ b 1) (vec-len blocks)) (fx<= (fx+ b 1) 1024))
      (let* ((nb (fx+ b 1)) (sp (xa-air-opt-pri-loop-v blocks b blkidx has-hnd nil (xa-air-mk-vec-fill nb nil))))
        (cons (car sp) (xa-air-opt-pv-to-map (cdr sp) 0 nb preds-m))))
     (t

@@ -1341,7 +1341,7 @@
         (let* ((term0 (if (fx= (map-len subst) 0) orig-term (xa-air-opt-subst-term orig-term subst)))
                (nterm (if (and (fx= (map-len not-b1-m) 0) (fx= (map-len cb1-m) 0)) term0 (xa-air-opt-l-sr-term term0 not-b1-m cb1-m)))
                (tchg (not (eq nterm term0))) (bchg (not (eq nterm orig-term)))
-               (nblks-m (if bchg (put blks-m b (xa-air-mk-blk b bname bparams insts nterm battrs)) blks-m)))
+               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams insts nterm battrs)) blks-m) blks-m)))
           (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst tmp-id nblks-m (or cfg-chg tchg) has-hcase))
         (let* ((ir (xa-air-opt-l-sr-insts insts 0 ni valtbl blocks
                      tag0-m ci64-m cb1-m not-b1-m def-m subst (list fit61-m nil nil) tmp-id nil nil))
@@ -1353,7 +1353,7 @@
                (term0 (if (fx= (map-len nsubst) 0) orig-term (xa-air-opt-subst-term orig-term nsubst)))
                (nterm (if (and (fx= (map-len nnotb1) 0) (fx= (map-len ncb1) 0)) term0 (xa-air-opt-l-sr-term term0 nnotb1 ncb1)))
                (tchg (not (eq nterm term0))) (bchg (or ichg (not (eq nterm orig-term))))
-               (nblks-m (if bchg (put blks-m b (xa-air-mk-blk b bname bparams (car ir) nterm battrs)) blks-m)))
+               (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams (car ir) nterm battrs)) blks-m) blks-m)))
           (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl nt0 nci ncb1 nnotb1 ndef nfit nsubst ntmp nblks-m (or cfg-chg tchg) nhcase))))))
 ;; Runs AIR-L strength reduction with optional precomputed RPO pair `rr-opt`, `has-hnd`, and `wasm-p` flags.
 (def xa-air-opt-l-sr-with-rr (blocks valtbl blkidx rr-opt has-hnd wasm-p)
@@ -1363,11 +1363,11 @@
                              ((fx= nb 1) (cons (list 0) (put (map) 0 0)))
                              (t (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd))))
              (rr (xa-air-opt-l-sr-rpo-loop (car rpo-pair) blocks valtbl
-                   (if wasm-p (put (map) "?tgt-wasm" t) (map)) (map) (map) (map) (map) (map) (map) 0 (map) nil nil))
+                   (if wasm-p (put (map) "?tgt-wasm" t) (map)) (map) (map) (map) (map) (map) (map) 0 nil nil nil))
              (subst (nth 0 rr)) (blks-m (nth 1 rr)) (cfg-chg (nth 2 rr)) (has-hcase (nth 3 rr)))
-        (if (and (fx= (map-len blks-m) 0) (fx= (map-len subst) 0))
+        (if (and (null blks-m) (fx= (map-len subst) 0))
           (list blocks nil rpo-pair has-hcase)
-          (let* ((blks0 (if (fx= (map-len blks-m) 0) blocks (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
+          (let* ((blks0 (if (null blks-m) blocks (xa-air-opt-apply-edits-list blocks blks-m)))
                  (blks1 (if (or (fx= (map-len subst) 0) (fx= (xa-air-opt-rn-count (cdr rpo-pair)) nb))
                           blks0 (xa-air-opt-apply-subst-blks blks0 0 (vec-len blks0) subst nil))))
             (list blks1 t (if cfg-chg nil rpo-pair) has-hcase)))))))
