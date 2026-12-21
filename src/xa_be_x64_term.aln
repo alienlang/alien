@@ -2304,10 +2304,14 @@
   (let ((pr (xa-be-x64-partition-cold-pair ord blks bjoin-m hot-acc cold-acc)))
     (xa-append-fast (car pr) (cdr pr))))
 
-;; Reserve one contiguous label range in block order, exactly as advancing xa-cmod-label once per block.
+;; Reserve one contiguous label range in block order, failing closed on negative or overflowing label cursor reservations.
 (def xa-be-x64-reserve-blk-lbls (n cmod)
   (let* ((rest (cdr cmod)) (ids (cdr rest)) (base (car ids)))
-    (cons base (cons (car cmod) (cons (car rest) (cons (fx+ base n) (cdr ids)))))))
+    (if (and (xa-air-s3-fixnum-p n) (fx>= n 0) (fx< n 1073741824)
+             (xa-air-s3-fixnum-p base) (fx>= base 0) (fx<= base 1073741824)
+             (fx<= n (fx- 1073741824 base)))
+      (cons base (cons (car cmod) (cons (car rest) (cons (fx+ base n) (cdr ids)))))
+      (error (cat "xa-be-x64-reserve-blk-lbls: invalid label reservation count " (str n))))))
 
 ;; Resolve a block id by addition on the native path; direct emitter fixtures may pass a label map.
 (def xa-be-x64-block-label (labels bid) (if (numberp labels) (if (null bid) nil (fx+ labels bid)) (get labels bid)))

@@ -757,8 +757,9 @@
                      (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm fpm-bare l2b rmask wmask code-lbls nhr-cs3)
                      ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
              (fpm1u (xav-amir-us-step ins op mkind base disp width rsp framed fpm fpm1))
-             (fpm1h (xav-amir-efx-step ins op mkind base framed fpm
-                      (xav-amir-nz-step ins prev-ins op wmask fpm (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u))))
+             (fpm1h (xav-amir-t2-step ins prev-ins op wmask mkind base disp width rsp framed amask aux1 code-lbls fpm
+                      (xav-amir-efx-step ins op mkind base framed fpm
+                        (xav-amir-nz-step ins prev-ins op wmask fpm (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u)))))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
                          0
                          (fxor (if (and (fx= (fxand nhr-cs0 1) 0) (not (fx= (fxand nhr-cs3 1) 0))) 4096 0)
@@ -1110,7 +1111,16 @@
                       (xav-amir-llbl-clr
                         (if is-wrs (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall)))
                         (cond (is-wrs wcall) ((equal tgt "rt_tail_guard_chk") 0) (t gclr)))))
-             (nfpm1 (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0)))
+             (ret-u (if (or is-wrs (not writes-rax)) 0
+                      (fxor (if (fx= ret-vk 1) 1 0)
+                        (cond
+                          ((and has-rmv-vm (not ipra-call-p)) (fxand rvm 262))
+                          ((and has-rmv-vm ipra-call-p) (fxand rvm (fxand ipra-clr 262)))
+                          ((and is-user-call (not ipra-call-p) (not (equal tgt "rt_b_funcall"))) 262)
+                          ((and is-user-call ipra-call-p) (fxand ipra-clr 262))
+                          (t 0)))))
+             (nfpm1 (xav-amir-t2-step-call (if is-wrs keep 49160) tgt ret-u fpm
+                      (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0))))
              (nfpm (let ((n43 (if (has nfpm1 43) (del nfpm1 43) nfpm1)))
                      (if (has n43 44) (del n43 44) n43)))
              (ncd (xav-amir-call-dead-cd (at st 13) tgt gset gclr))
@@ -2214,11 +2224,12 @@
                         (ub-edges2 (if (null (at desc 17)) ub-edges0 (xav-amir-mark-clo-edges ub-edges0 (at desc 17) nil)))
                         (ub-edges (bind (hp-blk hp-reg hp-d) (xav-amir-hp-prove-edge imap s e l2b nb1 (at out-st 10))
                                     (if (fx< hp-blk 0) ub-edges2 (xav-amir-mark-hp-edges ub-edges2 hp-blk hp-reg hp-d nil))))
-                        (nz-edges (bind (nz-blk nz-m)
-                                    (xav-nz-guard-edge imap s e l2b nb1
-                                      (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b))))
-                                        (if (pairp pre) (nth 0 pre) nil)))
-                                    (if (fx< nz-blk 0) ub-edges (xav-amir-mark-nz-edges ub-edges nz-blk nz-m nil))))
+                        (nz-edges (let* ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))
+                                         (eq0 (if (pairp pre) (nth 0 pre) nil)))
+                                    (bind (nz-blk nz-m) (xav-nz-guard-edge imap s e l2b nb1 eq0)
+                                      (let ((e1 (if (fx< nz-blk 0) ub-edges (xav-amir-mark-nz-edges ub-edges nz-blk nz-m nil))))
+                                        (bind (t2-blk t2-m) (xav-t2-guard-edge imap s e l2b nb1 eq0)
+                                          (if (fx< t2-blk 0) e1 (xav-amir-mark-t2-edges e1 t2-blk t2-m nil)))))))
                         (all-edges
                           (if (xav-fpm-bare-p (at out-st 10))
                             (if (null cedges) nz-edges (xav-append-fast nz-edges cedges))
@@ -2343,18 +2354,19 @@
          (rvm (xav-rt-tbl rt-tbls 23 nil))
          (rmex-m (xav-rt-tbl rt-tbls 24 nil))
          (rmex (if (and (not (null rmex-m)) (has rmex-m fn-name)) (get rmex-m fn-name) 0))
-         (fxp (xav-rt-tbl rt-tbls 25 nil)))
+         (fxp (xav-rt-tbl rt-tbls 25 nil))
+         (strp (xav-rt-tbl rt-tbls 27 nil)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4)
            mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
            (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14)
-           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp (xav-rt-tbl rt-tbls 26 nil))
+           t2m rm (at rt-tbls 17) in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp (xav-rt-tbl rt-tbls 26 nil) strp)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map))
            (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr (xav-rt-tbl rt-tbls 6 nil)
            (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil)
            (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil) (xav-rt-tbl rt-tbls 12 nil)
            mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil)
-           in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp (xav-rt-tbl rt-tbls 26 nil)))))
+           in-nhr in-rm t2b in-ip fxr rvm rmex-m rmex fxp (xav-rt-tbl rt-tbls 26 nil) strp))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2608,6 +2620,8 @@
                               (fn-fxpar (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                           (xav-amir-compute-fxpar mir-fns (nth 4 form) icache lmod)
                                           (map)))
+                              (fn-strpar (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                                           (xav-amir-compute-strpar mir-fns (nth 4 form) icache lmod code-lbls) (map)))
                               (dump-no-tc (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                             (xav-amir-dump-no-tc-p mir-fns)
                                             nil))
@@ -2619,7 +2633,8 @@
                                          (xav-t2-raw-mv-set (nth 4 form) lmod) nil nil nil 0 nil fn-fxret
                                          (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod)
                                          (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) fn-fxpar
-                                         (and (not (null mir-fns)) (null dup-err) (null b-err) (xav-amir-raw-alien-s-dump-p mode hmod lmod mir-fns llmaps fn-entries code-lbls rt-tbls)))))
+                                         (and (not (null mir-fns)) (null dup-err) (null b-err) (xav-amir-raw-alien-s-dump-p mode hmod lmod mir-fns llmaps fn-entries code-lbls rt-tbls))
+                                         fn-strpar)))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))
