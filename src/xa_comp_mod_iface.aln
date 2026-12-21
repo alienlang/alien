@@ -2672,18 +2672,19 @@
             (lpr (if compact-p
                    (cons (xa-air-opt-h-mv-stamp-fns-dk (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) room)
                    (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact"))
+                          (dk1 (if wc-p (put data-kinds 'wasm-compact t) data-kinds))
                           (os-p (or (xa-air-v-has-attr-p mattrs "opt-size") (xa-air-opt-h-any-opt-size-p funcs)))
                           (wasm-p (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "tgt-wasm")))
                           (can-shk (not (xa-air-v-has-attr-p mattrs "no-shake")))
                           (pmode (cond ((or (not allow-priv-p) wc-p (and os-p wasm-p) (not (xa-air-opt-par-any-loop-opt-p funcs))) nil)
                                        (os-p (if can-shk 'os nil)) (can-shk 'o2-shk) (t 'o2-noshk)))
-                          (f3 (xa-air-pcall-opt-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) data-kinds))
-                          (f3p (if pmode (xa-air-opt-h-inline-priv-fns-on f3 data-kinds pmode nil) f3))
-                          (pr (xa-air-opt-h-inline-local-fns-pgo-r f3p data-kinds pgo room)))
+                          (f3 (xa-air-pcall-opt-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs dk1) dk1) dk1))
+                          (f3p (if pmode (xa-air-opt-h-inline-priv-fns-on f3 dk1 pmode nil) f3))
+                          (pr (xa-air-opt-h-inline-local-fns-pgo-r f3p dk1 pgo room)))
                      (cons (xa-air-ipa-plist-mod
                              (xa-air-hfx-cse-fns (xa-air-opt-h-mv-stamp-fns-dk (xa-air-m4b-o1-unbox-rmv-fns (xa-air-opt-h-inline-mv-post-fns
                                (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-leaf-loops-fns (xa-air-ipa-spec-fixnum (car pr))
-                                 data-kinds) data-kinds) data-kinds) data-kinds) data-kinds) nil) data-kinds)
+                                 dk1) dk1) dk1) dk1) dk1) nil) dk1)
                            (cdr pr)))))
             (nfuns (car lpr)))
        (cons (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))

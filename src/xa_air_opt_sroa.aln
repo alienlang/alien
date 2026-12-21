@@ -1608,22 +1608,6 @@
 ;; Public per-function entry without module data kinds: scalar-replaces non-escaping fresh records of `-O2`
 ;; (`loop-opt`) functions and forwards their `f64` boxes (`xa-air-opt-sroa-fn-dk`), returning other functions unchanged.
 (def xa-air-opt-sroa-fn (fn) (xa-air-opt-sroa-fn-dk fn nil))
-;; True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
-(def- xa-air-sroa-bytes-rt-name-p (rn)
-  (or (xa-word-rt-f64-p rn) (equal rn "rt_b_bytes_u64_at") (equal rn "rt_b_bytes_i64_at")))
-;; True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
-(def- xa-air-sroa-insts-bytes-rt-p ((insts vec) (i i64) (n i64))
-  (if (fx>= i n) nil
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
-      (if (and (equal op "call.rt") (xa-air-sroa-bytes-rt-name-p (xa-air-v-callee-name (xa-air-inst-args ins))))
-        t
-        (xa-air-sroa-insts-bytes-rt-p insts (fx+ i 1) n)))))
-;; True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
-(def- xa-air-sroa-has-bytes-rt-p ((blocks vec) (b i64) (nb i64))
-  (if (fx>= b nb) nil
-    (let ((iv (xa-air-blk-insts (vec-ref blocks b))))
-      (if (xa-air-sroa-insts-bytes-rt-p iv 0 (vec-len iv)) t
-        (xa-air-sroa-has-bytes-rt-p blocks (fx+ b 1) nb)))))
 ;; Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
 (def xa-air-opt-sroa-inl-kinds-pack (data-kinds)
   (let* ((d1 (put data-kinds 'rt-ok t))
@@ -1640,11 +1624,15 @@
     (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
             (and (pairp p0) (equal (let ((pn (xa-air-v-param-name p0))) (if (stringp pn) pn (str pn))) "__xa_sv")))
       (vec-ref dk-pack off)
-      (let* ((not-sz (and (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+      (let* ((dk0 (vec-ref dk-pack 0))
+             (mod-wc-p (and (mapp dk0) (not (null (get dk0 'wasm-compact)))))
+             (not-sz (and (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+             (pure-p (equal (xa-air-fn-caps fn) 0))
              (sz-ok (and (fx<= nb 7) not-sz))
              (ni (if sz-ok (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) -1))
-             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-p blocks 0 nb)))
-             (fbip-p (and not-sz (xa-air-opt-h-inline-pvec-fbip-leaf-p blocks nb ni)))
+             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-ex-p blocks 0 nb (not mod-wc-p))))
+             (fbip-p (and not-sz (or (xa-air-opt-h-inline-pvec-fbip-leaf-p blocks nb ni)
+                                     (and (not mod-wc-p) pure-p sz-ok (fx<= nb 5) (fx<= ni 18) has-b (xa-air-opt-h-fn-leaf-only-p fn)))))
              (trap-p (or fbip-p (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
                          (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
              (b0 (vec-ref dk-pack (fx+ off (if trap-p 2 1))))
@@ -1658,11 +1646,14 @@
     (if (or (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
             (and (pairp p0) (equal (let ((pn (xa-air-v-param-name p0))) (if (stringp pn) pn (str pn))) "__xa_sv")))
       data-kinds
-      (let* ((not-sz (and (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+      (let* ((mod-wc-p (and (mapp data-kinds) (not (null (get data-kinds 'wasm-compact)))))
+             (not-sz (and (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+             (pure-p (equal (xa-air-fn-caps fn) 0))
              (sz-ok (and (fx<= nb 7) not-sz))
              (ni (if sz-ok (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0) -1))
-             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-p blocks 0 nb)))
-             (fbip-p (and not-sz (xa-air-opt-h-inline-pvec-fbip-leaf-p blocks nb ni)))
+             (has-b (and sz-ok (fx<= ni 75) (xa-air-sroa-has-bytes-rt-ex-p blocks 0 nb (not mod-wc-p))))
+             (fbip-p (and not-sz (or (xa-air-opt-h-inline-pvec-fbip-leaf-p blocks nb ni)
+                                     (and (not mod-wc-p) pure-p sz-ok (fx<= nb 5) (fx<= ni 18) has-b (xa-air-opt-h-fn-leaf-only-p fn)))))
              (trap-p (or fbip-p (xa-air-sroa-traps-cold-p blocks 0 nb) (xa-air-sroa-returns-fresh-p blocks 0 nb)
                          (fx<= (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0)) 40)))
              (d1 (put data-kinds 'rt-ok t))
@@ -1704,7 +1695,8 @@
 ;; `mv-rt` parser callees separately admit them via `xa-air-opt-h-inline-o2-rt-p`), plus `-O2` scalar boxing/accessors.
 (def xa-air-opt-sroa-inl-rt-p (rt-name data-kinds)
   (or (xa-air-opt-h-inline-leaf-rt-p rt-name)
-      (and (not (null (get data-kinds 'bytes-rt-ok))) (xa-air-sroa-bytes-rt-name-p rt-name))
+      (and (not (null (get data-kinds 'bytes-rt-ok)))
+           (xa-air-sroa-bytes-rt-name-p rt-name (null (get data-kinds 'wasm-compact))))
       (and (not (null (get data-kinds 'fbip-len-ok))) (xa-air-opt-h-inline-len-rt-p rt-name))
       (and (not (null (get data-kinds 'f64v-make-ok)))
            (or (equal rt-name "rt_b_f64_vec_make") (equal rt-name "rt_b_f64_vec_len") (equal rt-name "rt_b_f64_vec_set")))
@@ -2524,9 +2516,8 @@
                          (or (xa-air-opt-l-dp-nogc-call-p op (xa-air-inst-attrs ins))
                              (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                                   (let ((rn (str (xa-air-v-op-arg1 (car as)))))
-                                    (or (equal rn "rt_w1d_vec_writable") (equal rn "rt_w1f_u8_copy_fast")
-                                        (equal rn "rt_w1f_u8_fill_avx")
-                                        (equal rn "rt_x64_u8_copy_fast") (equal rn "rt_w1d_u8_move"))))))))
+                                    (or (xa-word-rt-nogc-p rn)
+                                        (xa-set-has rn " rt_w1d_vec_writable rt_w1f_u8_copy_fast rt_w1f_u8_fill_avx rt_x64_u8_copy_fast rt_w1d_u8_move rt_b_string_length rt_b_vec_len rt_b_char_code_at "))))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
 ;; Solve candidate unboxing fixpoint in O(D*P + |deps|) worst-case time via unsorted reverse-dependency worklist
 ;; and at most one lazy O(V + E) predecessor-count pass when any survivor requires `f60` induction.
