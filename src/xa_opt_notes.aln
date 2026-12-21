@@ -390,7 +390,7 @@
         (let* ((sr (xa-air-sroa-clo-fns-on funcs dk on-p)) (nfuns (xa-air-opt-h-mv-stamp-fns-dk (xa-on-v sr on-p) dk))
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (if on-p (xa-on-cat (xa-on-e sr on-p) (xa-on-wasm-compact-ipa-notes funcs nil)) nil) on-p))
-        (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact"))
+        (let* ((wc-p (xa-air-v-has-attr-p mattrs "wasm-compact")) (dk1 (if wc-p (put dk 'wasm-compact t) dk))
                (os-p (or (xa-air-v-has-attr-p mattrs "opt-size") (xa-air-opt-h-any-opt-size-p funcs)))
                (wasm-p (and (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "tgt-wasm")))
                (can-shk (not (xa-air-v-has-attr-p mattrs "no-shake")))
@@ -399,7 +399,7 @@
                             (os-p (if can-shk 'os nil))
                             (can-shk 'o2-shk)
                             (t 'o2-noshk)))
-               (rc (xa-air-opt-h-inline-fns-core funcs dk nil priv-mode on-p)) (nfuns (xa-on-v rc on-p))
+               (rc (xa-air-opt-h-inline-fns-core funcs dk1 nil priv-mode on-p)) (nfuns (xa-on-v rc on-p))
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (xa-on-e rc on-p) on-p))))))
 ;; Single implementation of `xa-air-opt-h-inline-mod` (relocated from `xa_air_opt_airh.aln`, honoring `keep-frames`, `-Os`, `--no-shake`, and `wasm-compact`).
