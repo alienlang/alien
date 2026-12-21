@@ -1241,7 +1241,7 @@
             (t (xa-air-m4b-rt-data-flat s (fx+ end 1) n (xa-air-m4b-data-z nm val acc)))))))))
 
 (def- xa-air-m4b-rt-data-scalars (acc)
-  (let* ((s1 "rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_hash_seed rt_semi_size:u33554432 rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id:u2 rt_ffi_handle_next_gen rt_actor_lock rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_done rt_pool_l0_scratch rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_listen_fd:m1 ")
+  (let* ((s1 "rt_cli_argc rt_cli_argv rt_cli_envp rt_main_stk_limit rt_const_frozen rt_perm_lock rt_perm_ptr rt_perm_end rt_sym_lock rt_hash_seed rt_semi_size:u33554432 rt_multicore_active rt_weak_swept rt_node_id rt_next_local_id:u2 rt_ffi_handle_next_gen rt_actor_lock rt_mon_fl_lock rt_mon_freelist rt_msg_slab_lock rt_msg_slab_head rt_msg_slab_cnt rt_xf_blk_lock rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock rt_dead_thr_head rt_pool_lock rt_pool_inited rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_lock rt_pool_l0_job rt_pool_l0_gen rt_pool_l0_scratch rt_pool_l1_lock rt_pool_l1_job rt_pool_l1_done rt_pool_l1_helpers rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_head rt_pool_fut_tail rt_peer_lock rt_listen_fd:m1 ")
          (a1 (xa-air-m4b-data-eb-reg (xa-air-m4b-rt-data-flat s1 0 (len s1) acc)))
          (s2 "rt_ext_bytes_reg_ptr rt_ext_bytes_state rt_mut_bytes_gen rt_listen_port rt_tcp_conn_cnt rt_remote_pend rt_cpend_next rt_hs_next rt_ux_fd_lock rt_ux_fd_generation rt_shm_generation rt_proc_lock rt_proc_generation rt_rl_stdin_poison rt_media_hw_flags rt_opt_sbworker m4b_opt_call_cstr m4b_opt_out_cstr m4b_opt_outelf_cstr m4b_opt_outelfhex_cstr m4b_opt_jit_cstr m4b_opt_bench m4b_opt_gcstats m4b_opt_raw m4b_opt_fmtprog m4b_opt_profile m4b_opt_profjson m4b_opt_compd m4b_opt_rinit m4b_opt_rstep m4b_opt_rreply m4b_opt_tsep m4b_opt_sfile ")
          (a2 (xa-air-m4b-rt-data-fpx-flags (xa-air-m4b-rt-data-flat s2 0 (len s2) a1)))
@@ -1481,7 +1481,7 @@
       (label "rt_cli_call_args") (quad-data 7) (label "rt_ffi_state_root") (quad-data 7) (label "rt_static_roots_end")
       (label "rt_str_empty") (quad-data 6160) (quad-data 0) (quad-data 0)
       (label "m4b_bench_ts0") (zero-bytes 16) (label "m4b_bench_ts1") (zero-bytes 16) (label "rt_sym_buckets") (zero-bytes 8)
-      (label "rt_actor_buckets") (zero-bytes 8192) (label "rt_pool_l0_inline_job") (zero-bytes 2112) (label "rt_pool_l1_inline_job") (zero-bytes 320)
+      (label "rt_actor_buckets") (zero-bytes 8192) (label "rt_pool_l0_done") (zero-bytes 64) (label "rt_pool_l0_inline_job") (zero-bytes 2112) (label "rt_pool_l1_inline_job") (zero-bytes 320)
       (label "rt_peer_buckets") (zero-bytes 2048) (label "rt_conn_pend") (zero-bytes 2048) (label "rt_hs_slots") (zero-bytes 256)
       (label "rt_unix_fd_tab") (zero-bytes 32768) (label "rt_shm_tab") (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
@@ -1585,7 +1585,9 @@
          (bssbase (fx+ datasz (xa-align8-pad datasz)))
          (bssend (fx+ bssbase bsssize))
          (rt-bss-size (cadr rt-split))
-         (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend))))
+         (rt-bss-base (if (fx= rt-bss-size 0) bssend
+                        (fx+ bssend (if (not (null (assoc "rt_pool_l0_done" (cddr rt-split))))
+                                      (xa-align64-pad bssend) (xa-align16-pad bssend)))))
          (u-bss-size (cadr u-split))
          (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" (cddr pud))))))
          (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))
