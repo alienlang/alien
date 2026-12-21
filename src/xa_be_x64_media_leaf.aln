@@ -2703,19 +2703,64 @@
   (if (or (null ir) (not (xa-be-x64-f64init-ok-p ir nil nil))) ir
     (xa-be-x64-f64init-rw ir 0 nil)))
 
-;; Rewrite `[rbp+off]` loads to `%r10` (folding `(2 11 5 off); (210 x 11 ...)` -> `(210 x 10 ...)`) and reload after calls.
+;; Rewrite `[rbp+off]` loads and `cmp-rm` to `%r10` (folding `(2 11 5 off); (210 x 11 ...)` -> `(210 x 10 ...)`) and reload after calls.
 (def xa-be-x64-rosp-rw (xs (off i64) lt-m no-mv-ret-p acc)
   (if (null xs) (reverse acc)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) off)) (xa-be-x64-rosp-rw r1 off lt-m no-mv-ret-p (cons (list 1 10 (nth 3 ins)) (cons ins acc))))
         ((and (fx= op 9) (not (xa-be-x64-noreturn-rt-p (nth 1 ins)))) (xa-be-x64-rosp-rw r1 off lt-m no-mv-ret-p (cons (list 2 10 5 off) (cons ins acc))))
+        ((and (fx= op 388) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off))
+         (xa-be-x64-rosp-rw r1 off lt-m no-mv-ret-p (cons (list 22 (nth 1 ins) 10) acc)))
         ((and (fx= op 2) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off))
          (if (and (fx= (nth 1 ins) 11) (pairp r1) (fx= (car (car r1)) 210) (fx= (nth 2 (car r1)) 11) (not (fx= (nth 3 (car r1)) 11))
                   (xa-be-x64-pp-r2-dead-sr-p 11 (cdr r1) lt-m no-mv-ret-p 32))
            (let ((v (car r1))) (xa-be-x64-rosp-rw (cdr r1) off lt-m no-mv-ret-p (cons (list 210 (nth 1 v) 10 (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v)) acc)))
            (xa-be-x64-rosp-rw r1 off lt-m no-mv-ret-p (cons (list 1 (nth 1 ins) 10) acc))))
         (t (xa-be-x64-rosp-rw r1 off lt-m no-mv-ret-p (cons ins acc)))))))
+
+;; Scan up to `rem` straight-line `d`-independent instructions after `(120 d b ix [disp])` for `(11|12 d k) (10 d bound) (5 "g"|"l" L) [Lmid] (43|136 ... d)`.
+(def- xa-be-x64-pp-i32-inc-idx-lp (i0 (d i64) xs (rem i64) mid lt-m ref-m (has-ind bool) no-mv-ret-p lv-ctx)
+  (if (or (null xs) (null (cdr xs)) (null (cddr xs)) (null (cdr (cddr xs))))
+    nil
+    (let* ((i1 (car xs))
+           (o1 (car i1))
+           (i2 (cadr xs))
+           (i3 (nth 2 xs))
+           (i4 (nth 3 xs))
+           (t4 (cddr (cddr xs))))
+      (cond
+        ((and (or (fx= o1 11) (fx= o1 12)) (fx= (nth 1 i1) d))
+         (let* ((k (if (and (numberp (nth 2 i1)) (not (f64p (nth 2 i1))) (>= (nth 2 i1) -128) (<= (nth 2 i1) 128)) (nth 2 i1) 0))
+                (dv (if (fx= o1 12) (fx- 0 k) k))
+                (pos (and (fx>= dv 1) (fx<= dv 127)))
+                (neg (and (fx>= dv -128) (fx<= dv -1)))
+                (skip-l (and (not has-ind) (pairp t4) (fx= (car i4) 0)
+                             (xa-be-x64-peep-local-lbl-p (nth 1 i4)) (not (has ref-m (nth 1 i4)))))
+                (st (if skip-l (car t4) i4)) (rest (if skip-l (cdr t4) t4)) (sop (car st))
+                (st-ok (or (and (fx= sop 43) (fx= (nth 3 st) d) (not (fx= (nth 1 st) d)) (not (fx= (nth 2 st) d)))
+                           (and (fx= sop 136) (fx= (nth 3 st) d) (not (fx= (nth 1 st) d))))))
+           (if (and (or pos neg) st-ok (equal i2 (list 10 d (if pos 2147483647 -2147483648)))
+                    (fx= (car i3) 5) (equal (nth 1 i3) (if pos "g" "l"))
+                    (xa-be-x64-pp-i32-trap-dead-p d (get lt-m (nth 2 i3)) lt-m no-mv-ret-p)
+                    (or (xa-be-x64-pp-r2-dead-sr-p d rest lt-m no-mv-ret-p 320)
+                        (and (not (null lv-ctx)) (not (fx= d (nth 3 lv-ctx))) (not (fx= d 11))
+                             (xa-be-x64-pp-hbm-reg-dead-p d rest (nth 0 lv-ctx) (nth 1 lv-ctx) (nth 2 lv-ctx))))
+                    (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16))
+             (cons (cons (cons 42 (cdr i0)) (xa-append-fast (reverse mid) (list (list 266 d dv) (list 5 "o" (nth 2 i3)) st))) rest)
+             nil)))
+        ((or (fx<= rem 0) (case o1 ((0 5 6 7 8 9 20 21 50 51 59 60 186 191 267) t) (else nil))
+             (let ((gm (xa-be-x64-ccw-ins-gpr-mask i1)))
+               (or (fx< gm 0) (not (fx= (fxand gm (fxshl 1 d)) 0)) (xa-be-x64-rosp-uses-p i1 d))))
+         nil)
+        (t
+         (xa-be-x64-pp-i32-inc-idx-lp i0 d (cdr xs) (fx- rem 1) (cons i1 mid) lt-m ref-m has-ind no-mv-ret-p lv-ctx))))))
+
+;; Fuse indexed `(120 d b ix [disp]) [0..6 d-indep insts] (11|12 d k) (10 d INT32_MAX/MIN) (5 "g"|"l" L) (43|136 ... d)` into `movl + addl + jo`.
+(def xa-be-x64-pp-i32-inc-idx-try (xs lt-m ref-m (has-ind bool) no-mv-ret-p lv-ctx)
+  (let* ((i0 (car xs)) (d (nth 1 i0)))
+    (if (or (fx= d 4) (fx= d 5)) nil
+      (xa-be-x64-pp-i32-inc-idx-lp i0 d (cdr xs) 6 nil lt-m ref-m has-ind no-mv-ret-p lv-ctx))))
 
 ;; True when `ir` is a SysV hosted function (`<= 3` FP params, `no-eh`, non-Win64 checked by caller) using only `xmm0..xmm2` (safe for AVX-512 `zmm3..zmm9`).
 (def xa-be-x64-f64init-ok-p (xs sg has-cvt)
