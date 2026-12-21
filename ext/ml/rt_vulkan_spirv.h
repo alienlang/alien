@@ -161,242 +161,97 @@ static inline bool rt_spv_emit_kernel(int k, RtSpvModule *out) {
 #endif
 
 /* ------------------------------------------------------------------------- */
-/* Structural & semantic verifier                                             */
+/* Structural & semantic verifier (Typed Alien-S: vulkan_spirv_leaves.aln)   */
 /* ------------------------------------------------------------------------- */
-
-/* O(1) SPIR-V 1.0 spec 2.4 section and operand-shape lookup via Pure-Alien LUT. */
-static inline int rt_spv_op_section(uint32_t op) {
-#ifdef RT_SPV_HAVE_GENERATED
-    uint8_t m = (op < 256u) ? rt_spv_gen_op_meta[op] : 15u;
-    return (m & 15u) == 15u ? -1 : (int)(m & 15u);
-#else
-    (void)op; return -1;
-#endif
-}
-
-static inline void rt_spv_op_shape(uint32_t op, bool *has_type, bool *has_result) {
-#ifdef RT_SPV_HAVE_GENERATED
-    uint8_t m = (op < 256u) ? rt_spv_gen_op_meta[op] : 0u;
-    *has_type = (m & 16u) != 0u;
-    *has_result = (m & 32u) != 0u;
-#else
-    (void)op; *has_type = false; *has_result = false;
-#endif
-}
-
-/* Marks which operand words (index >= 1) of instruction `ins` are id references via Pure-Alien LUT. */
-static inline void rt_spv_id_operands(const uint32_t *ins, uint32_t wc, uint8_t *is_id) {
-    uint32_t op = ins[0] & 0xFFFFu;
-    bool ht, hr;
-    rt_spv_op_shape(op, &ht, &hr);
-    memset(is_id, 0, wc);
-    uint32_t first = 1u + (ht ? 1u : 0u) + (hr ? 1u : 0u);
-    if (ht) is_id[1] = 1;
-#ifdef RT_SPV_HAVE_GENERATED
-    uint8_t mode = (op < 256u) ? rt_spv_gen_op_idmode[op] : 0u;
-    if (mode == 1u) return;
-    if (mode >= 2u && mode <= 5u) { if (wc > (uint32_t)(mode - 1u)) is_id[mode - 1u] = 1; return; }
-    if (mode == 6u) { if (wc > 2u) { is_id[1] = 1; is_id[2] = 1; } return; }
-    if (mode == 7u) { if (wc > 2u) is_id[2] = 1; uint32_t i = 3u; while (i < wc && (ins[i] >> 24) != 0u) ++i; for (++i; i < wc; ++i) is_id[i] = 1; return; }
-    if (mode == 8u) { if (wc > 3u) is_id[3] = 1; for (uint32_t i = 5u; i < wc; ++i) is_id[i] = 1; return; }
-    if (mode == 9u || mode == 10u) { for (uint32_t i = first; i < wc && i < first + (mode == 10u ? 2u : 1u); ++i) is_id[i] = 1; return; }
-    for (uint32_t i = first; i < wc; ++i) is_id[i] = 1;
-#else
-    (void)first;
-#endif
-}
 
 static inline int rt_spv_fail(char *err, size_t errsz, size_t at, const char *msg) {
     if (err && errsz) snprintf(err, errsz, "word %zu: %s", at, msg);
     return -1;
 }
 
-/* Per-id metadata gathered by the verifier. */
-typedef struct {
-    uint32_t op;     /* defining opcode (0 = undefined) */
-    uint32_t sc;     /* storage class for variables / pointers */
-    uint32_t pointee;
-    uint32_t decor;  /* bit0 Block, bit1 DescriptorSet, bit2 Binding, bit3 BuiltIn, bit4 ArrayStride, bit5 Offset(m0) */
-    uint32_t nmembers, offset_mask;
-    bool fn_local;
-} RtSpvIdInfo;
-
-/* Pass 1: header, word counts, section ordering, unique definitions and decoration bookkeeping. */
-static inline int rt_spv_verify_layout(const uint32_t *w, size_t n, RtSpvIdInfo *ids, uint32_t bound,
-                                       char *err, size_t errsz) {
-    int last_sec = 0, n_mem = 0, n_entry = 0, n_cap = 0;
-    bool in_fn = false;
-    for (size_t at = 5; at < n;) {
-        uint32_t wc = w[at] >> 16, op = w[at] & 0xFFFFu;
-        if (wc == 0 || wc > n - at) return rt_spv_fail(err, errsz, at, "bad instruction word count");
-        int sec = rt_spv_op_section(op);
-        if (sec < 0) return rt_spv_fail(err, errsz, at, "unsupported opcode");
-        if (op == SpvOpVariable && in_fn) sec = 10;
-        if (sec < last_sec && !(sec >= 9 && last_sec >= 9)) return rt_spv_fail(err, errsz, at, "section order violation (spec 2.4)");
-        if (sec == 10 && !in_fn) return rt_spv_fail(err, errsz, at, "function-body instruction outside function");
-        if (op == SpvOpFunction) { if (in_fn) return rt_spv_fail(err, errsz, at, "nested OpFunction"); in_fn = true; }
-        if (op == SpvOpFunctionEnd) { if (!in_fn) return rt_spv_fail(err, errsz, at, "unbalanced OpFunctionEnd"); in_fn = false; }
-        if (op == SpvOpMemoryModel) ++n_mem;
-        if (op == SpvOpEntryPoint) ++n_entry;
-        if (op == SpvOpCapability) ++n_cap;
-        last_sec = sec > last_sec ? sec : last_sec;
-        bool ht, hr;
-        rt_spv_op_shape(op, &ht, &hr);
-        uint32_t ri = ht ? 2u : 1u;
-        if (hr) {
-            if (wc <= ri) return rt_spv_fail(err, errsz, at, "missing result id");
-            uint32_t id = w[at + ri];
-            if (id == 0 || id >= bound) return rt_spv_fail(err, errsz, at, "result id out of bound");
-            if (ids[id].op != 0) return rt_spv_fail(err, errsz, at, "result id defined twice (SSA)");
-            ids[id].op = op;
-            ids[id].fn_local = in_fn;
-            if (op == SpvOpTypePointer) {
-                if (wc != 4u) return rt_spv_fail(err, errsz, at, "OpTypePointer must have 4 words");
-                ids[id].sc = w[at + 2];
-                ids[id].pointee = w[at + 3];
-            }
-            if (op == SpvOpVariable) {
-                if (wc < 4u) return rt_spv_fail(err, errsz, at, "OpVariable missing storage class");
-                ids[id].sc = w[at + 3];
-                ids[id].pointee = w[at + 1];
-            }
-            if (op == SpvOpTypeStruct) ids[id].nmembers = wc - 2u;
-        }
-        if (op == SpvOpDecorate || op == SpvOpMemberDecorate) {
-            uint32_t min_wc = (op == SpvOpDecorate) ? 3u : 4u;
-            if (wc < min_wc) return rt_spv_fail(err, errsz, at, "truncated decoration instruction");
-            uint32_t t = w[at + 1];
-            if (t == 0 || t >= bound) return rt_spv_fail(err, errsz, at, "decoration target out of bound");
-            uint32_t d = (op == SpvOpDecorate) ? w[at + 2] : w[at + 3];
-            if (op == SpvOpDecorate) {
-                if (d == SpvDecBlock) ids[t].decor |= 1u;
-                if (d == SpvDecDescriptorSet) ids[t].decor |= 2u;
-                if (d == SpvDecBinding) ids[t].decor |= 4u;
-                if (d == SpvDecBuiltIn) ids[t].decor |= 8u;
-                if (d == SpvDecArrayStride) ids[t].decor |= 16u;
-            } else if (d == SpvDecOffset && w[at + 2] < 32u) {
-                ids[t].offset_mask |= 1u << w[at + 2];
-            }
-        }
-        at += wc;
-    }
-    if (in_fn) return rt_spv_fail(err, errsz, n, "missing OpFunctionEnd");
-    if (n_mem != 1) return rt_spv_fail(err, errsz, 5, "exactly one OpMemoryModel required");
-    if (n_entry < 1 || n_cap < 1) return rt_spv_fail(err, errsz, 5, "missing OpEntryPoint / OpCapability");
-    return 0;
+/* O(1) SPIR-V 1.0 operand-shape lookup via Pure-Alien LUT (also used by SPIR-V interpreter tests). */
+static inline void rt_spv_op_shape(uint32_t op, bool *has_type, bool *has_result) {
+#ifdef RT_SPV_HAVE_GENERATED
+    uint8_t m = (op < 256u) ? rt_spv_gen_op_meta[op] : 0u;
+    *has_type = (m & 16u) != 0u; *has_result = (m & 32u) != 0u;
+#else
+    (void)op; *has_type = false; *has_result = false;
+#endif
 }
 
-/* Pass 2: id references in bound and defined (function-local defs before use), blocks balanced. */
-static inline int rt_spv_verify_flow(const uint32_t *w, size_t n, RtSpvIdInfo *ids, uint32_t bound,
-                                     char *err, size_t errsz) {
-    uint8_t is_id[64];
-    bool *seen = (bool *)calloc(bound, sizeof(bool));
-    if (!seen) return rt_spv_fail(err, errsz, 0, "verifier OOM");
-    bool in_block = false, in_fn = false, first_block = false, need_term = false;
-    int rc = 0;
-    for (size_t at = 5; at < n && rc == 0;) {
-        uint32_t wc = w[at] >> 16, op = w[at] & 0xFFFFu;
-        if (wc > 64u) { rc = rt_spv_fail(err, errsz, at, "instruction too long"); break; }
-        rt_spv_id_operands(w + at, wc, is_id);
-        bool fwd_ok = (op == SpvOpBranch || op == SpvOpBranchConditional || op == SpvOpLoopMerge ||
-                       op == SpvOpSelectionMerge || op == SpvOpEntryPoint || op == SpvOpExecutionMode ||
-                       op == SpvOpDecorate || op == SpvOpMemberDecorate || op == SpvOpName);
-        for (uint32_t i = 1; i < wc; ++i) {
-            if (!is_id[i]) continue;
-            uint32_t id = w[at + i];
-            if (id == 0 || id >= bound) { rc = rt_spv_fail(err, errsz, at, "operand id out of bound"); break; }
-            if (ids[id].op == 0) { rc = rt_spv_fail(err, errsz, at, "operand id never defined"); break; }
-            bool is_label = ids[id].op == SpvOpLabel;
-            if (is_label && op != SpvOpBranch && op != SpvOpBranchConditional && op != SpvOpLoopMerge &&
-                op != SpvOpSelectionMerge) { rc = rt_spv_fail(err, errsz, at, "label used as value"); break; }
-            if (!seen[id] && !fwd_ok) { rc = rt_spv_fail(err, errsz, at, "use before definition (SSA)"); break; }
-        }
-        if (rc) break;
-        bool ht, hr;
-        rt_spv_op_shape(op, &ht, &hr);
-        if (hr) seen[w[at + (ht ? 2u : 1u)]] = true;
-        if (op == SpvOpFunction) { in_fn = true; first_block = true; }
-        else if (op == SpvOpLabel) {
-            if (!in_fn || in_block) { rc = rt_spv_fail(err, errsz, at, "OpLabel inside open block"); break; }
-            in_block = true; need_term = false;
-        } else if (op == SpvOpFunctionEnd) {
-            if (in_block) { rc = rt_spv_fail(err, errsz, at, "block not terminated before OpFunctionEnd"); break; }
-            in_fn = false;
-        } else if (in_fn && rt_spv_op_section(op) == 10 && op != SpvOpVariable) {
-            first_block = false;
-            if (!in_block) { rc = rt_spv_fail(err, errsz, at, "instruction outside a block"); break; }
-            if (need_term && op != SpvOpBranch && op != SpvOpBranchConditional) {
-                rc = rt_spv_fail(err, errsz, at, "merge instruction not followed by branch"); break;
-            }
-            need_term = (op == SpvOpLoopMerge || op == SpvOpSelectionMerge);
-            if (op == SpvOpBranch || op == SpvOpBranchConditional || op == SpvOpReturn || op == SpvOpUnreachable) {
-                in_block = false;
-            }
-        } else if (op == SpvOpVariable && in_fn) {
-            if (!in_block || !first_block) { rc = rt_spv_fail(err, errsz, at, "Function OpVariable outside first block"); break; }
-            if (wc < 4u || w[at + 3] != SpvSCFunction) { rc = rt_spv_fail(err, errsz, at, "non-Function OpVariable in function"); break; }
-        }
-        at += wc;
-    }
-    free(seen);
-    return rc;
+#ifdef RT_SPV_HAVE_GENERATED
+/* Freestanding Typed Alien-S SPIR-V 1.0 verifier leaves (ext/ml/kernels/vulkan_spirv_leaves.aln). */
+extern int64_t spv_as_verify_layout(const uint8_t *words, int64_t wbytes, uint8_t *ids, int64_t ibytes,
+                                    const uint8_t *lut, int64_t lbytes);
+extern int64_t spv_as_verify_flow(const uint8_t *words, int64_t wbytes, uint8_t *ids, int64_t ibytes,
+                                  const uint8_t *lut, int64_t lbytes);
+extern int64_t spv_as_verify_interface(const uint8_t *ids, int64_t ibytes);
+
+static inline int rt_spv_map_err(int64_t rc, char *err, size_t errsz) {
+    if (rc == 0) return 0;
+    static const char *const msgs[37] = {
+        "ok",
+        "bad instruction word count", "unsupported opcode", "section order violation (spec 2.4)",
+        "function-body instruction outside function", "nested OpFunction", "unbalanced OpFunctionEnd",
+        "missing result id", "result id out of bound", "result id defined twice (SSA)",
+        "OpTypePointer must have 4 words", "OpVariable missing storage class",
+        "truncated decoration instruction", "decoration target out of bound",
+        "missing OpFunctionEnd", "exactly one OpMemoryModel required", "missing OpEntryPoint / OpCapability",
+        "instruction too long", "operand id out of bound", "operand id never defined",
+        "label used as value", "use before definition (SSA)", "OpLabel inside open block",
+        "block not terminated before OpFunctionEnd", "instruction outside a block",
+        "merge instruction not followed by branch", "Function OpVariable outside first block",
+        "non-Function OpVariable in function", "variable type is not a pointer",
+        "pointer pointee out of bound", "SSBO missing DescriptorSet/Binding",
+        "SSBO struct missing Block/Offset", "PushConstant block missing Block/Offset",
+        "Input variable without BuiltIn", "unsupported global storage class",
+        "runtime array missing ArrayStride", "more than one PushConstant block"
+    };
+    uint32_t code = (uint32_t)((uint64_t)rc >> 32), at = (uint32_t)(rc & 0xFFFFFFFFu);
+    return rt_spv_fail(err, errsz, (size_t)at, (code > 0u && code < 37u) ? msgs[code] : "verifier error");
 }
 
-/* Pass 3: resource interface rules (StorageBuffer / PushConstant / Input builtins). */
-static inline int rt_spv_verify_interface(const RtSpvIdInfo *ids, uint32_t bound, char *err, size_t errsz) {
-    int n_pc = 0;
-    for (uint32_t id = 1; id < bound; ++id) {
-        if (ids[id].op != SpvOpVariable || ids[id].fn_local) continue;
-        uint32_t pt = ids[id].pointee;
-        if (pt == 0 || pt >= bound || ids[pt].op != SpvOpTypePointer) return rt_spv_fail(err, errsz, id, "variable type is not a pointer");
-        uint32_t st = ids[pt].pointee;
-        if (st == 0 || st >= bound) return rt_spv_fail(err, errsz, id, "pointer pointee out of bound");
-        switch (ids[id].sc) {
-        case SpvSCStorageBuffer:
-            if ((ids[id].decor & 6u) != 6u) return rt_spv_fail(err, errsz, id, "SSBO missing DescriptorSet/Binding");
-            if (ids[st].op != SpvOpTypeStruct || !(ids[st].decor & 1u) || !(ids[st].offset_mask & 1u))
-                return rt_spv_fail(err, errsz, id, "SSBO struct missing Block/Offset");
-            break;
-        case SpvSCPushConstant: {
-            ++n_pc;
-            uint32_t need = ids[st].nmembers >= 32u ? 0xFFFFFFFFu : ((1u << ids[st].nmembers) - 1u);
-            if (ids[st].op != SpvOpTypeStruct || !(ids[st].decor & 1u) || (ids[st].offset_mask & need) != need)
-                return rt_spv_fail(err, errsz, id, "PushConstant block missing Block/Offset");
-            break;
-        }
-        case SpvSCInput:
-            if (!(ids[id].decor & 8u)) return rt_spv_fail(err, errsz, id, "Input variable without BuiltIn");
-            break;
-        case SpvSCWorkgroup:
-            break;
-        default:
-            return rt_spv_fail(err, errsz, id, "unsupported global storage class");
-        }
-    }
-    for (uint32_t id = 1; id < bound; ++id) {
-        if (ids[id].op == SpvOpTypeRuntimeArray && !(ids[id].decor & 16u))
-            return rt_spv_fail(err, errsz, id, "runtime array missing ArrayStride");
-    }
-    if (n_pc > 1) return rt_spv_fail(err, errsz, 0, "more than one PushConstant block");
-    return 0;
+static inline int rt_spv_verify_layout(const uint32_t *w, size_t n, uint8_t *ids, uint32_t bound,
+                                       const uint8_t lut[512], char *err, size_t errsz) {
+    return rt_spv_map_err(spv_as_verify_layout((const uint8_t *)w, (int64_t)(n * 4u),
+                                               ids, (int64_t)((size_t)bound * 32u), lut, 512), err, errsz);
 }
+
+static inline int rt_spv_verify_flow(const uint32_t *w, size_t n, uint8_t *ids, uint32_t bound,
+                                     const uint8_t lut[512], char *err, size_t errsz) {
+    return rt_spv_map_err(spv_as_verify_flow((const uint8_t *)w, (int64_t)(n * 4u),
+                                             ids, (int64_t)((size_t)bound * 32u), lut, 512), err, errsz);
+}
+
+static inline int rt_spv_verify_interface(const uint8_t *ids, uint32_t bound, char *err, size_t errsz) {
+    return rt_spv_map_err(spv_as_verify_interface(ids, (int64_t)((size_t)bound * 32u)), err, errsz);
+}
+#endif
 
 /* Verifies a SPIR-V 1.0 compute module; returns 0 on success, -1 with a message in err. */
 static inline int rt_spv_verify(const uint32_t *w, size_t n, char *err, size_t errsz) {
     if (err && errsz) err[0] = '\0';
     if (!w || n < 5u) return rt_spv_fail(err, errsz, 0, "module shorter than header");
+    if (n > (1u << 26)) return rt_spv_fail(err, errsz, 0, "module exceeds verifier word limit");
     if (w[0] != RT_SPV_MAGIC) return rt_spv_fail(err, errsz, 0, "bad magic");
     if (w[1] != RT_SPV_VERSION) return rt_spv_fail(err, errsz, 1, "not SPIR-V 1.0");
     if (w[4] != 0u) return rt_spv_fail(err, errsz, 4, "reserved schema word not 0");
     uint32_t bound = w[3];
     if (bound < 2u || bound > (1u << 20)) return rt_spv_fail(err, errsz, 3, "bad id bound");
-    RtSpvIdInfo *ids = (RtSpvIdInfo *)calloc(bound, sizeof(RtSpvIdInfo));
+#ifdef RT_SPV_HAVE_GENERATED
+    uint8_t *ids = (uint8_t *)calloc((size_t)bound, 32u);
     if (!ids) return rt_spv_fail(err, errsz, 0, "verifier OOM");
-    int rc = rt_spv_verify_layout(w, n, ids, bound, err, errsz);
-    if (rc == 0) rc = rt_spv_verify_flow(w, n, ids, bound, err, errsz);
+    uint8_t lut[512];
+    memcpy(lut, rt_spv_gen_op_meta, 256u);
+    memcpy(lut + 256u, rt_spv_gen_op_idmode, 256u);
+    int rc = rt_spv_verify_layout(w, n, ids, bound, lut, err, errsz);
+    if (rc == 0) rc = rt_spv_verify_flow(w, n, ids, bound, lut, err, errsz);
     if (rc == 0) rc = rt_spv_verify_interface(ids, bound, err, errsz);
     free(ids);
     return rc;
+#else
+    return rt_spv_fail(err, errsz, 0, "SPIR-V verifier requires ALIEN_ML_HAVE_GENERATED_SPIRV");
+#endif
 }
 
 #endif /* ALIEN_ML_RT_VULKAN_SPIRV_H */

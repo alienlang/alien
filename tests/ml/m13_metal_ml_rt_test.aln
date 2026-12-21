@@ -20,6 +20,7 @@
 (import ml.bin_codec :as bc)
 (import ml.math_pure :as m)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rtb)
 (import ml.metal_rt :as mtl)
 
 ;; ---------------------------------------------------------------------------
@@ -119,13 +120,14 @@
            (t (error "no C compiler (gcc or clang) found"))))))))
 
 ;; Builds the Darwin daemon: rt_metal_ops.m (ARC) + alien_ml_rt.c linked against Metal and Foundation.
-(def- build-darwin-metal! ((dir str) (timer str)) -> str (!io !fs-ro !exec)
+(def- build-darwin-metal! ((dir str) (timer str) (msl-flags (list str))) -> str (!io !fs-ro !exec)
   (let* ((clang (str (sh/which "clang")))
          (obj (sh/path-join dir "rt_metal_ops.o"))
          (exe (sh/path-join dir "alien_ml_rt_metal")))
-    (checked! timer "300" (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj))
-    (checked! timer "300" (append (list clang "-O2") (strict-flags)
+    (checked! timer "300"
+      (append (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+              msl-flags (list "-Iext/ml" "-c" "ext/ml/rt_metal_ops.m" "-o" obj)))
+    (checked! timer "300" (append (list clang "-O2") (strict-flags) msl-flags
                                   (list "ext/ml/alien_ml_rt.c" obj "-o" exe "-framework" "Metal" "-framework" "Foundation"
                                         "-pthread" "-ldl" "-lm")))
     (print "[PASS] clang -fobjc-arc rt_metal_ops.m + alien_ml_rt.c -framework Metal -framework Foundation (-Werror)")
@@ -613,11 +615,12 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Checks the daemon wiring, Darwin build helper and module markers in the sources.
-(def- audit-sources! () -> bool (!io !fs-ro)
+(def- audit-sources! ((msl-hdr-path str)) -> bool (!io !fs-ro)
   (let ((rtc (read-file "ext/ml/alien_ml_rt.c"))
         (disp (read-file "ext/ml/rt_metal_dispatch.h"))
         (cmn (read-file "ext/ml/rt_common.h"))
         (hdr (read-file "ext/ml/rt_metal_ops.h"))
+        (msl (read-file msl-hdr-path))
         (rta (read-file "lib/ml/runtime_build.aln")))
     (expect-contains! "alien_ml_rt.c" rtc "#include \"rt_metal_dispatch.h\"")
     (expect-contains! "alien_ml_rt.c" rtc "rt_mtl_handle_line(st, fd, req_id, verb, toks, ntoks)")
@@ -628,11 +631,12 @@
     (expect-contains! "rt_common.h" cmn "uint64_t metal_handle;")
     (expect-contains! "rt_metal_dispatch.h" disp "ERR_NO_METAL")
     (expect-contains! "rt_metal_dispatch.h" disp "RT_MTL_EXIT_NO_METAL 3")
-    (expect-contains! "rt_metal_ops.h" hdr "#include <metal_simdgroup_matrix>")
-    (expect-contains! "rt_metal_ops.h" hdr "simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);")
-    (expect-contains! "rt_metal_ops.h" hdr "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)")
-    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_gemm_f16_sg(")
-    (expect-contains! "rt_metal_ops.h" hdr "kernel void alien_embed_f32(")
+    (expect-contains! "rt_metal_ops.h" hdr "rt_metal_msl_gen.h")
+    (expect-contains! "rt_metal_msl_gen.h" msl "#include <metal_simdgroup_matrix>")
+    (expect-contains! "rt_metal_msl_gen.h" msl "simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);")
+    (expect-contains! "rt_metal_msl_gen.h" msl "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)")
+    (expect-contains! "rt_metal_msl_gen.h" msl "kernel void alien_gemm_f16_sg(")
+    (expect-contains! "rt_metal_msl_gen.h" msl "kernel void alien_embed_f32(")
     (expect-contains! "runtime_build.aln" rta "\"-framework\" \"Metal\"")
     (expect-contains! "runtime_build.aln" rta "rt_metal_ops.m failed to compile")
     (expect-contains! "rt_common.h" cmn "#if defined(__linux__)\n#include <linux/futex.h>")
@@ -663,28 +667,37 @@
 
 ;; Entrypoint: strict builds, ERR_NO_METAL (non-Apple), CPU suite, live Metal suite (Darwin), NEON/Metal gate.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !net !exec !try)
-  (let ((timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1))))
-    (audit-sources!)
-    (if (null timer)
-      (print "[SKIP] daemon builds and sessions: timeout not found")
-      (let ((tm (str timer)))
-        (sh/with-temp-dir "m13-metal-ml-rt"
-          (lambda ((dir str))
-            (let* ((darwin (darwin-host? tm))
-                   (pre (sh/getenv "ALIEN_ML_METAL_RT"))
-                   (bin (cond
-                          ((and (not (null pre)) (fx> (len pre) 0))
-                           (let ((_i (print (cat "[INFO] ALIEN_ML_METAL_RT=" pre ": testing a prebuilt daemon, builds skipped")))) pre))
-                          (darwin (build-darwin-metal! dir tm))
-                          (t (build-daemons! dir tm nil)))))
-              (if darwin
-                (print "[SKIP] ERR_NO_METAL contract: Darwin host has Metal")
-                (let ((_p (check-darwin-portability! dir tm)))
-                  (check-no-metal! bin tm)))
-              (cpu-suite! bin)
-              (if darwin
-                (check-metal-live! bin)
-                (print "[SKIP] Live Metal GPU Transformer parity + GFLOPS: non-Apple host")))))
-        (run-neon-metal-test! tm)))
-    (print "M13_METAL_ML_RT_PASSED")
-    0))
+  (let* ((timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1)))
+         (ov (rtb/emit-ptx-overlays "." "metal-msl")))
+    (if (not (eq (car ov) 'ok))
+      (error (cat "emit-ptx-overlays metal-msl failed: " (str (cdr ov))))
+      (let* ((msl-dir (car (cdr ov)))
+             (msl-flags (cdr (cdr ov)))
+             (tr (xa-try
+                   (lambda ()
+                     (audit-sources! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
+                     (if (null timer)
+                       (print "[SKIP] daemon builds and sessions: timeout not found")
+                       (let ((tm (str timer)))
+                         (sh/with-temp-dir "m13-metal-ml-rt"
+                           (lambda ((dir str))
+                             (let* ((darwin (darwin-host? tm))
+                                    (pre (sh/getenv "ALIEN_ML_METAL_RT"))
+                                    (bin (cond
+                                           ((and (not (null pre)) (fx> (len pre) 0))
+                                            (let ((_i (print (cat "[INFO] ALIEN_ML_METAL_RT=" pre ": testing a prebuilt daemon, builds skipped")))) pre))
+                                           (darwin (build-darwin-metal! dir tm msl-flags))
+                                           (t (build-daemons! dir tm nil)))))
+                               (if darwin
+                                 (print "[SKIP] ERR_NO_METAL contract: Darwin host has Metal")
+                                 (let ((_p (check-darwin-portability! dir tm)))
+                                   (check-no-metal! bin tm)))
+                               (cpu-suite! bin)
+                               (if darwin
+                                 (check-metal-live! bin)
+                                 (print "[SKIP] Live Metal GPU Transformer parity + GFLOPS: non-Apple host")))))
+                         (run-neon-metal-test! tm)))
+                     (print "M13_METAL_ML_RT_PASSED")
+                     0))))
+        (sh/rm-rf msl-dir)
+        (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))

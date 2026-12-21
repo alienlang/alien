@@ -353,11 +353,7 @@ static inline bool rt_dist_graph_pending_refuses(const RtState *st, const char *
 static bool rt_dist_graph_decl_ok(int pg_id, char *errcode, char *errbuf, size_t errsz) {
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "CGRAPH_BEGIN %d: a graph's declared group must be a live NCCL process group", pg_id);
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CGRAPH_BEGIN %d: a graph's declared group must be a live NCCL process group", pg_id);
     return true;
 }
 
@@ -1415,16 +1411,8 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
                           (int64_t)rt_dg_hash63(dg->hash, repeat), -1, (int32_t)dg->n };
     char ec[64] = {0}, eb[256] = {0};
     bool ok = dist_nccl_preflight(st, pg, &rec, true, NULL, ec, eb, sizeof(eb));
-    if (!local_ok) {
-        strcpy(errcode, lc);
-        snprintf(errbuf, errsz, "%s", lb);
-        return false;
-    }
-    if (!ok) {
-        strcpy(errcode, ec[0] ? ec : "ERR_INTERNAL");
-        snprintf(errbuf, errsz, "CUDA Graph %d replay header (%u collectives, verified on pg %d): %s", gid, dg->n, dg->pg, eb);
-        return false;
-    }
+    if (!local_ok) return rt_dist_errf(errcode, errbuf, errsz, lc, "%s", lb);
+    if (!ok) return rt_dist_errf(errcode, errbuf, errsz, ec[0] ? ec : "ERR_INTERNAL", "CUDA Graph %d replay header (%u collectives, verified on pg %d): %s", gid, dg->n, dg->pg, eb);
     pg->graph_seq++;
     rt_dg_streams_ensure(st); /* any abort below must be the bounded helper-thread one (review H1) */
     RtDistGroup *first = &g_dist_groups[rt_dg_coll_pg(dg, 0)];
@@ -1633,11 +1621,7 @@ static bool rt_dg_close_sparse_tail(RtState *st, RtDistGraph *dg) {
 static bool rt_dist_graph_pre_end(RtState *st, int gid, char *errcode, char *errbuf, size_t errsz) {
     if (gid <= 0 || gid >= RT_MAX_CGRAPHS || !rt_dist_graph_has(gid)) return true;
     RtDistGraph *dg = &g_dgraph[gid];
-    if (!rt_dg_close_sparse_tail(st, dg)) {
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "CUDA Graph %d: recording the sparse-marks tail event into the capture failed", gid);
-        return false;
-    }
+    if (!rt_dg_close_sparse_tail(st, dg)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "CUDA Graph %d: recording the sparse-marks tail event into the capture failed", gid);
     /* Re-review C CRITICAL-1 / review D H-1: every captured collective kind can complete on a late peer from data a failed
      * rank already posted: one-shot (publish-then-leave), NCCL all-gather / broadcast / reduce-scatter (a W = 2 broadcast
      * root's stale push), and NCCL all-reduces too under the Tree algorithm (a W = 2 chain: the leaf sends up before it
@@ -1663,11 +1647,7 @@ static bool rt_dist_graph_pre_end(RtState *st, int gid, char *errcode, char *err
     const bool anchored = rt_dg_anchor_begin(dg, s, tip, 66, &ntip, &ok);
     ok = ok && rt_os_launch(st, pg, c, 0, 0, 0, (int)DT_F32, 0, s);
     if (ok && anchored) ok = rt_dg_anchor_end(s, tip, ntip);
-    if (!ok) {
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "CUDA Graph %d: enqueueing the final one-shot barrier into the capture failed", gid);
-        return false;
-    }
+    if (!ok) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "CUDA Graph %d: enqueueing the final one-shot barrier into the capture failed", gid);
     dg->fin_barrier = true;
     return true;
 }

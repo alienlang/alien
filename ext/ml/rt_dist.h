@@ -12,6 +12,22 @@
 #include <immintrin.h>
 #endif
 
+/* Shared error-reporting helper for distributed/CUDA runtime headers (exact strcpy + vsnprintf + return false). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 5, 6)))
+#endif
+static bool rt_dist_errf(char *errcode, char *errbuf, size_t errsz,
+                         const char *code, const char *fmt, ...) {
+    if (errcode && code) strcpy(errcode, code);
+    if (errbuf && errsz > 0) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(errbuf, errsz, fmt, ap);
+        va_end(ap);
+    }
+    return false;
+}
+
 #define RT_MAX_DIST_GROUPS 16
 #define RT_DIST_MAGIC "AMLDIST1"
 #define RT_DIST_NCCL_MAGIC "AMLDIST2"
@@ -1102,9 +1118,7 @@ static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
                                 pg->recv_fd, &recv_pf, sizeof(recv_pf),
                                 deadline, &timed_out)) {
             rt_dist_abort_group(pg);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-            snprintf(errbuf, errsz, timed_out ? "preflight timed out" : "peer closed during preflight");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", timed_out ? "preflight timed out" : "peer closed during preflight");
         }
         if (recv_pf.pg_id != local->pg_id ||
             recv_pf.seq_num != local->seq_num ||
@@ -1114,10 +1128,7 @@ static bool dist_preflight_ring(RtDistGroup *pg, const DistPreflight *local,
             recv_pf.meta1 < 0 ||
             (check_meta1 && recv_pf.meta1 != local->meta1)) {
             rt_dist_abort_group(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)",
-                     local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)", local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
         }
         if (out_numels) {
             int src_r = (pg->rank - 1 - s + pg->world_size * 2) % pg->world_size;
@@ -1151,9 +1162,7 @@ static bool dist_preflight_ring_qcomms(RtDistGroup *pg, const DistPreflight *loc
                                 pg->recv_fd, &recv_pf, sizeof(recv_pf),
                                 deadline, &timed_out)) {
             rt_dist_abort_group(pg);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-            snprintf(errbuf, errsz, timed_out ? "preflight timed out" : "peer closed during preflight");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", timed_out ? "preflight timed out" : "peer closed during preflight");
         }
         int64_t rdim = (recv_pf.meta1 == INT64_MIN) ? -1
                        : (recv_pf.meta1 < 0 ? -recv_pf.meta1 : recv_pf.meta1);
@@ -1164,10 +1173,7 @@ static bool dist_preflight_ring_qcomms(RtDistGroup *pg, const DistPreflight *loc
             recv_pf.meta3 != local->meta3 ||
             rdim != expected_row_dim) {
             rt_dist_abort_group(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)",
-                     local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d)", local->seq_num, recv_pf.seq_num, local->op_code, recv_pf.op_code);
         }
         if (recv_pf.meta1 < 0) any_data_err = true;
         send_pf = recv_pf;
@@ -1182,18 +1188,10 @@ static bool dist_preflight_ring_qcomms(RtDistGroup *pg, const DistPreflight *loc
 
 static bool dist_slot_to_host(RtState *st, const RtSlot *s, void *dst, size_t nbytes,
                               char *errcode, char *errbuf, size_t errsz) {
-    if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_SESSION_POISONED");
-        snprintf(errbuf, errsz, "cuStreamSynchronize failed before dist read");
-        return false;
-    }
+    if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "cuStreamSynchronize failed before dist read");
     if (nbytes == 0) return true;
     if (s->is_cuda) {
-        if (st->cu.cuMemcpyDtoH_v2(dst, s->dev_ptr, nbytes) != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuMemcpyDtoH_v2 failed");
-            return false;
-        }
+        if (st->cu.cuMemcpyDtoH_v2(dst, s->dev_ptr, nbytes) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyDtoH_v2 failed");
     } else {
         memcpy(dst, s->host_ptr, nbytes);
     }
@@ -1204,11 +1202,7 @@ static bool dist_host_to_slot(RtState *st, RtSlot *s, const void *src, size_t nb
                               char *errcode, char *errbuf, size_t errsz) {
     if (nbytes == 0) return true;
     if (s->is_cuda) {
-        if (st->cu.cuMemcpyHtoD_v2(s->dev_ptr, src, nbytes) != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 failed");
-            return false;
-        }
+        if (st->cu.cuMemcpyHtoD_v2(s->dev_ptr, src, nbytes) != CUDA_SUCCESS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyHtoD_v2 failed");
     } else {
         memcpy(s->host_ptr, src, nbytes);
     }
@@ -1349,9 +1343,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
         if (st->cu.cuMemcpyHtoD_v2((CUdeviceptr)(uintptr_t)mine, local, rec) != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuMemcpyHtoD_v2 failed for NCCL preflight");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyHtoD_v2 failed for NCCL preflight");
         }
     } else {
         memcpy(mine, local, rec);
@@ -1360,9 +1352,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
     if (g_nccl.ncclAllGather(mine, base, rec, ncclUint8, pg->nccl_comm, stream) != ncclSuccess) {
         rt_free_slot_idx(st, slot);
         rt_nccl_abort_comm(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "NCCL preflight all-gather failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "NCCL preflight all-gather failed");
     }
     if (!dist_nccl_wait(st, pg, "NCCL preflight", errcode, errbuf, errsz)) {
         rt_free_slot_idx(st, slot);
@@ -1372,9 +1362,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
         if (st->cu.cuMemcpyDtoH_v2(all, s->dev_ptr, rec * (size_t)W) != CUDA_SUCCESS) {
             rt_free_slot_idx(st, slot);
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cuMemcpyDtoH_v2 failed for NCCL preflight");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuMemcpyDtoH_v2 failed for NCCL preflight");
         }
     } else {
         memcpy(all, base, rec * (size_t)W);
@@ -1387,11 +1375,7 @@ static bool dist_nccl_preflight(RtState *st, RtDistGroup *pg, const DistPrefligh
             p->meta3 != local->meta3 || p->meta1 < 0 ||
             (check_meta1 && p->meta1 != local->meta1)) {
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_DIST_SCHEDULE_MISMATCH");
-            snprintf(errbuf, errsz, "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64
-                     ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ")", i, local->seq_num, p->seq_num,
-                     local->op_code, p->op_code, local->meta1, p->meta1);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_SCHEDULE_MISMATCH", "collective schedule mismatch with rank %d (seq=%" PRId64 " vs %" PRId64 ", op=%d vs %d, numel=%" PRId64 " vs %" PRId64 ")", i, local->seq_num, p->seq_num, local->op_code, p->op_code, local->meta1, p->meta1);
         }
         if (out_numels) out_numels[i] = p->meta1;
     }
@@ -1422,48 +1406,20 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                          const char *auth_token, int timeout_ms,
                          char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "pg_id out of range 0..%d", RT_MAX_DIST_GROUPS - 1);
-        return false;
-    }
-    if (g_dist_groups[pg_id].active) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "pg_id %d already active", pg_id);
-        return false;
-    }
-    if (world_size < 1 || world_size > RT_DIST_MAX_WORLD || rank < 0 || rank >= world_size) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid rank/world_size (%d/%d)", rank, world_size);
-        return false;
-    }
-    if (!auth_token || auth_token[0] == '\0' || strlen(auth_token) >= sizeof(g_dist_groups[pg_id].auth_token)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "auth_token must be 1..%zu bytes", sizeof(g_dist_groups[pg_id].auth_token) - 1);
-        return false;
-    }
-    if (world_size > 1 && (master_port < 1 || master_port > 65535)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid master_port %d (must be 1..65535)", master_port);
-        return false;
-    }
+    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "pg_id out of range 0..%d", RT_MAX_DIST_GROUPS - 1);
+    if (g_dist_groups[pg_id].active) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "pg_id %d already active", pg_id);
+    if (world_size < 1 || world_size > RT_DIST_MAX_WORLD || rank < 0 || rank >= world_size) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid rank/world_size (%d/%d)", rank, world_size);
+    if (!auth_token || auth_token[0] == '\0' || strlen(auth_token) >= sizeof(g_dist_groups[pg_id].auth_token)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "auth_token must be 1..%zu bytes", sizeof(g_dist_groups[pg_id].auth_token) - 1);
+    if (world_size > 1 && (master_port < 1 || master_port > 65535)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid master_port %d (must be 1..65535)", master_port);
     if (timeout_ms <= 0) timeout_ms = 5000;
     int64_t deadline = dist_now_ms() + (int64_t)timeout_ms;
 
     bool is_nccl = false;
     if (strcmp(backend, "nccl") == 0) is_nccl = true;
-    else if (strcmp(backend, "tcp") != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unknown dist backend: %s", backend);
-        return false;
-    }
+    else if (strcmp(backend, "tcp") != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unknown dist backend: %s", backend);
     if (is_nccl && (!st || !st->is_cuda)) {
         const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
-        if (!allow_mock || strcmp(allow_mock, "1") != 0) {
-            strcpy(errcode, "ERR_NO_CUDA");
-            snprintf(errbuf, errsz, "nccl transport requires --backend cuda");
-            return false;
-        }
+        if (!allow_mock || strcmp(allow_mock, "1") != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "nccl transport requires --backend cuda");
     }
 
     RtDistGroup *pg = &g_dist_groups[pg_id];
@@ -1492,9 +1448,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         if (rank == 0 && world_size == 1) {
             if (g_nccl.ncclGetUniqueId(&uid) != ncclSuccess) {
                 rt_dist_init_cleanup_bf16(st, pg);
-                strcpy(errcode, "ERR_DIST_NCCL");
-                snprintf(errbuf, errsz, "ncclGetUniqueId failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "ncclGetUniqueId failed");
             }
         }
         if (world_size > 1) {
@@ -1580,9 +1534,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                 int cfd = dist_connect_retry(master_host, master_port, deadline, &timed_out);
                 if (cfd < 0) {
                     rt_dist_init_cleanup_bf16(st, pg);
-                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-                    snprintf(errbuf, errsz, "nccl bootstrap connect failed");
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "nccl bootstrap connect failed");
                 }
                 DistHello h;
                 memset(&h, 0, sizeof(h));
@@ -1596,24 +1548,18 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
                     !dist_recv_exact(cfd, &status, 1, deadline, &timed_out)) {
                     close(cfd);
                     rt_dist_init_cleanup_bf16(st, pg);
-                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-                    snprintf(errbuf, errsz, "nccl bootstrap handshake failed");
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "nccl bootstrap handshake failed");
                 }
                 if ((status & (uint8_t)(RT_DIST_CAP_VALID | 1u)) != (uint8_t)(RT_DIST_CAP_VALID | 1u)) {
                     close(cfd);
                     rt_dist_init_cleanup_bf16(st, pg);
-                    strcpy(errcode, "ERR_DIST_AUTH");
-                    snprintf(errbuf, errsz, "nccl bootstrap rejected or incompatible master protocol");
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "nccl bootstrap rejected or incompatible master protocol");
                 }
                 group_caps = (uint8_t)((status >> 1) & 0x3fu);
                 if (!dist_recv_exact(cfd, &uid, sizeof(uid), deadline, &timed_out)) {
                     close(cfd);
                     rt_dist_init_cleanup_bf16(st, pg);
-                    strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-                    snprintf(errbuf, errsz, "nccl bootstrap recv uid failed");
-                    return false;
+                    return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "nccl bootstrap recv uid failed");
                 }
                 close(cfd);
             }
@@ -1622,16 +1568,12 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         if (st && st->is_cuda && st->cu.loaded && st->cu.cuCtxSetCurrent && st->cu.ctx) {
             if (st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS) {
                 rt_dist_init_cleanup_bf16(st, pg);
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "cuCtxSetCurrent failed before ncclCommInitRank");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuCtxSetCurrent failed before ncclCommInitRank");
             }
         }
         if (g_nccl.ncclCommInitRank(&pg->nccl_comm, world_size, uid, rank) != ncclSuccess) {
             rt_dist_init_cleanup_bf16(st, pg);
-            strcpy(errcode, "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "ncclCommInitRank failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "ncclCommInitRank failed");
         }
         if (!rt_nccl_preconnect(st, pg, errcode, errbuf, errsz)) {
             rt_dist_init_cleanup_bf16(st, pg);
@@ -1736,9 +1678,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         int cfd = dist_connect_retry(master_host, master_port, deadline, &timed_out);
         if (cfd < 0) {
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "bootstrap connect to %s:%d failed", master_host, master_port);
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "bootstrap connect to %s:%d failed", master_host, master_port);
         }
         DistHello h;
         memset(&h, 0, sizeof(h));
@@ -1753,23 +1693,17 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             !dist_recv_exact(cfd, &status, 1, deadline, &timed_out)) {
             close(cfd);
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "bootstrap handshake failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "bootstrap handshake failed");
         }
         if (status != 1) {
             close(cfd);
             close(ring_listen_fd);
-            strcpy(errcode, "ERR_DIST_AUTH");
-            snprintf(errbuf, errsz, "bootstrap rejected by master (auth/rank/pg_id)");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "bootstrap rejected by master (auth/rank/pg_id)");
         }
         if (!dist_recv_exact(cfd, ring_ports, (size_t)world_size * sizeof(int32_t), deadline, &timed_out)) {
             close(cfd);
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "bootstrap recv ring_ports failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "bootstrap recv ring_ports failed");
         }
         close(cfd);
     }
@@ -1781,9 +1715,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
     int prev_rank = (rank - 1 + world_size) % world_size;
     if (ring_ports[next_rank] < 1 || ring_ports[next_rank] > 65535) {
         close(ring_listen_fd);
-        strcpy(errcode, "ERR_DIST_AUTH");
-        snprintf(errbuf, errsz, "invalid next_rank ring_port %d", (int)ring_ports[next_rank]);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "invalid next_rank ring_port %d", (int)ring_ports[next_rank]);
     }
     DistHello my_hello;
     memset(&my_hello, 0, sizeof(my_hello));
@@ -1799,9 +1731,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         if (pg->send_fd < 0 || !dist_send_exact(pg->send_fd, &my_hello, sizeof(my_hello), deadline, &timed_out)) {
             if (pg->send_fd >= 0) { close(pg->send_fd); pg->send_fd = -1; }
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "ring connect to next rank failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "ring connect to next rank failed");
         }
         pg->recv_fd = dist_accept_timeout(ring_listen_fd, deadline, &timed_out);
         DistHello peer_h;
@@ -1809,9 +1739,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
             close(pg->send_fd); pg->send_fd = -1;
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "ring accept from prev rank failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "ring accept from prev rank failed");
         }
         if (memcmp(peer_h.magic, RT_DIST_MAGIC, 8) != 0 ||
             peer_h.pg_id != pg_id || peer_h.rank != prev_rank ||
@@ -1819,9 +1747,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
             close(pg->recv_fd); pg->recv_fd = -1;
             close(pg->send_fd); pg->send_fd = -1;
             close(ring_listen_fd);
-            strcpy(errcode, "ERR_DIST_AUTH");
-            snprintf(errbuf, errsz, "ring peer auth verification failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "ring peer auth verification failed");
         }
     } else {
         pg->recv_fd = dist_accept_timeout(ring_listen_fd, deadline, &timed_out);
@@ -1829,27 +1755,21 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
         if (pg->recv_fd < 0 || !dist_recv_exact(pg->recv_fd, &peer_h, sizeof(peer_h), deadline, &timed_out)) {
             if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "ring accept from prev rank failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "ring accept from prev rank failed");
         }
         if (memcmp(peer_h.magic, RT_DIST_MAGIC, 8) != 0 ||
             peer_h.pg_id != pg_id || peer_h.rank != prev_rank ||
             !dist_ct_eq(peer_h.auth_token, pg->auth_token, sizeof(peer_h.auth_token))) {
             close(pg->recv_fd); pg->recv_fd = -1;
             close(ring_listen_fd);
-            strcpy(errcode, "ERR_DIST_AUTH");
-            snprintf(errbuf, errsz, "ring peer auth verification failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_AUTH", "ring peer auth verification failed");
         }
         pg->send_fd = dist_connect_retry("127.0.0.1", (int)ring_ports[next_rank], deadline, &timed_out);
         if (pg->send_fd < 0 || !dist_send_exact(pg->send_fd, &my_hello, sizeof(my_hello), deadline, &timed_out)) {
             if (pg->send_fd >= 0) { close(pg->send_fd); pg->send_fd = -1; }
             close(pg->recv_fd); pg->recv_fd = -1;
             close(ring_listen_fd);
-            strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO");
-            snprintf(errbuf, errsz, "ring connect to next rank failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_IO", "ring connect to next rank failed");
         }
     }
 
@@ -1866,11 +1786,7 @@ static bool rt_dist_init(RtState *st, int pg_id, int rank, int world_size,
  * caller drains the comm stream first, and ncclCommDestroy waits for device work. */
 static bool rt_dist_destroy(RtState *st, int pg_id, char *errcode, char *errbuf, size_t errsz) {
     if (dist_reject_capture(st, errcode, errbuf, errsz)) return false;
-    if (!rt_dist_group_live(pg_id)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
-        return false;
-    }
+    if (!rt_dist_group_live(pg_id)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id);
     char ec[64] = {0}, eb[256] = {0};
     (void)rt_p2p_ar_free_group(st, &g_dist_groups[pg_id], true, 0, ec, eb, sizeof(eb));
     rt_nccl_comm_free_group(st, &g_dist_groups[pg_id]);
@@ -1896,33 +1812,19 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale input handle");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale input handle");
     int red_op = -1;
     if (strcmp(op_str, "sum") == 0) red_op = 0;
     else if (strcmp(op_str, "mean") == 0) red_op = 1;
     else if (strcmp(op_str, "max") == 0) red_op = 2;
-    else {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported allreduce op: %s", op_str);
-        return false;
-    }
+    else return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported allreduce op: %s", op_str);
     ncclDataType_t ndt = ncclFloat32;
     if (pg->is_nccl) {
-        if (!rt_dtype_to_nccl(in->dtype, &ndt)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "unsupported NCCL dtype");
-            return false;
-        }
+        if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
     } else if (in->dtype != DT_F32 && in->dtype != DT_F64 &&
                in->dtype != DT_I32 && in->dtype != DT_I64 &&
                in->dtype != DT_F16 && in->dtype != DT_BF16) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported dtype for allreduce");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported dtype for allreduce");
     }
 
     int out_slot = -1;
@@ -1930,11 +1832,8 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     if (into_h) {
         out = rt_lookup_handle(st, into_h);
         if (!out || out->is_mmap || rt_slot_is_readonly(out) ||
-            out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) {
-            strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "bad DIST_ALLREDUCE into handle");
-            return false;
-        }
+            out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda)
+            return rt_dist_errf(errcode, errbuf, errsz, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE", "bad DIST_ALLREDUCE into handle");
         *out_h = into_h;
     } else {
         out_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
@@ -1973,9 +1872,7 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
         if (g_nccl.ncclAllReduce(sb, rb, (size_t)in->numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
             rt_nccl_abort_comm(pg);
             if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "ncclAllReduce failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "ncclAllReduce failed");
         }
         if (!dist_nccl_wait(st, pg, "ncclAllReduce", errcode, errbuf, errsz)) {
             if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
@@ -1997,9 +1894,7 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
     if (!buf) {
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        snprintf(errbuf, errsz, "host alloc failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "host alloc failed");
     }
     if (!dist_slot_to_host(st, in, buf, in->nbytes, errcode, errbuf, errsz)) {
         rt_dist_abort_group(pg);
@@ -2021,9 +1916,7 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
                 rt_dist_abort_group(pg);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "f32 accumulator size overflow");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator size overflow");
             }
             float *f32_acc = (float *)malloc(f32_bytes > 0 ? f32_bytes : 1);
             float *tmp_f32 = (float *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
@@ -2033,9 +1926,7 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
                 free(f32_acc);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "f32 accumulator alloc failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator alloc failed");
             }
             dist_lowp_to_f32(buf, f32_acc, in->numel, in->dtype);
             if (red_op == 1) dist_premul_mean_inplace(f32_acc, in->numel, DT_F32, W);
@@ -2075,18 +1966,14 @@ static bool rt_dist_allreduce_into(RtState *st, int pg_id, int64_t seq_num, cons
                 rt_dist_abort_group(pg);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "tmp size overflow");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp size overflow");
             }
             uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
             if (!tmp) {
                 rt_dist_abort_group(pg);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "tmp alloc failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp alloc failed");
             }
             if (red_op == 1) dist_premul_mean_inplace(buf, in->numel, in->dtype, W);
             /* Phase 1: Reduce-Scatter (W-1 steps) -> rank r holds reduced chunk r */
@@ -2165,11 +2052,7 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale input handle");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale input handle");
 
     int W = pg->world_size;
     int r = pg->rank;
@@ -2177,11 +2060,7 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
 
     if (pg->is_nccl) {
         ncclDataType_t ndt;
-        if (!rt_dtype_to_nccl(in->dtype, &ndt)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "unsupported NCCL dtype");
-            return false;
-        }
+        if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
         int64_t ag_numels[RT_DIST_MAX_WORLD];
         DistPreflight npf = { pg_id, 2, seq_num, in->numel, (int32_t)in->dtype, 0 };
         if (!dist_nccl_preflight(st, pg, &npf, false, ag_numels, errcode, errbuf, errsz)) {
@@ -2192,24 +2071,14 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
             int64_t total = 0;
             for (int i = 0; i < W; ++i) total += ag_numels[i];
             RtSlot *out = rt_lookup_handle(st, into_h);
-            if (!out || out->dtype != in->dtype || out->numel != total || !out->is_cuda || !in->is_cuda) {
-                strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-                snprintf(errbuf, errsz, "bad DIST_ALLGATHER into handle");
-                return false;
-            }
+            if (!out || out->dtype != in->dtype || out->numel != total || !out->is_cuda || !in->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE", "bad DIST_ALLGATHER into handle");
             bool even = true;
             for (int i = 0; i < W; ++i) if (ag_numels[i] != in->numel) even = false;
-            if (!even) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "DIST_ALLGATHER into requires equal counts");
-                return false;
-            }
+            if (!even) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DIST_ALLGATHER into requires equal counts");
             if (g_nccl.ncclAllGather((const void *)(uintptr_t)in->dev_ptr, (void *)(uintptr_t)out->dev_ptr,
                                      (size_t)in->numel, ndt, pg->nccl_comm, st->cu.stream) != ncclSuccess) {
                 rt_nccl_abort_comm(pg);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-                snprintf(errbuf, errsz, "ncclAllGather failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "ncclAllGather failed");
             }
             if (!dist_nccl_wait(st, pg, "ncclAllGather", errcode, errbuf, errsz)) return false;
             *out_h = into_h;
@@ -2235,17 +2104,13 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
             __builtin_mul_overflow((size_t)numels[i], es, &byte_lens[i]) ||
             __builtin_add_overflow(total_numel, numels[i], &total_numel)) {
             rt_dist_abort_group(pg);
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "allgather size overflow");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "allgather size overflow");
         }
     }
     size_t total_bytes = 0;
     if (__builtin_mul_overflow((size_t)total_numel, es, &total_bytes)) {
         rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "allgather total_bytes overflow");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "allgather total_bytes overflow");
     }
 
     int out_slot = rt_alloc_slot(st, in->dtype, total_numel, out_h, errbuf, errsz);
@@ -2260,9 +2125,7 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
     if (!buf) {
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        snprintf(errbuf, errsz, "host alloc failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "host alloc failed");
     }
     if (!dist_slot_to_host(st, in, buf + byte_offsets[r], in->nbytes, errcode, errbuf, errsz)) {
         rt_dist_abort_group(pg);
@@ -2314,32 +2177,18 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale input handle");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale input handle");
     int red_op = -1;
     if (strcmp(op_str, "sum") == 0) red_op = 0;
     else if (strcmp(op_str, "mean") == 0) red_op = 1;
-    else {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported reducescatter op: %s", op_str);
-        return false;
-    }
+    else return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported reducescatter op: %s", op_str);
     ncclDataType_t ndt = ncclFloat32;
     if (pg->is_nccl) {
-        if (!rt_dtype_to_nccl(in->dtype, &ndt)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "unsupported NCCL dtype");
-            return false;
-        }
+        if (!rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
     } else if (in->dtype != DT_F32 && in->dtype != DT_F64 &&
                in->dtype != DT_I32 && in->dtype != DT_I64 &&
                in->dtype != DT_F16 && in->dtype != DT_BF16) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported dtype for reducescatter");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported dtype for reducescatter");
     }
 
     int W = pg->world_size;
@@ -2353,11 +2202,7 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
     RtSlot *out = NULL;
     if (into_h) {
         out = rt_lookup_handle(st, into_h);
-        if (!out || out->dtype != in->dtype || out->numel != my_numel || out->is_cuda != in->is_cuda) {
-            strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "bad DIST_REDUCESCATTER into handle");
-            return false;
-        }
+        if (!out || out->dtype != in->dtype || out->numel != my_numel || out->is_cuda != in->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE", "bad DIST_REDUCESCATTER into handle");
         *out_h = into_h;
     } else {
         out_slot = rt_alloc_slot(st, in->dtype, my_numel, out_h, errbuf, errsz);
@@ -2390,9 +2235,7 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
         if (g_nccl.ncclReduceScatter(sb, rb, (size_t)my_numel, ndt, nop, pg->nccl_comm, stream) != ncclSuccess) {
             rt_nccl_abort_comm(pg);
             if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "ncclReduceScatter failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "ncclReduceScatter failed");
         }
         if (!dist_nccl_wait(st, pg, "ncclReduceScatter", errcode, errbuf, errsz)) {
             if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
@@ -2413,9 +2256,7 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
     if (!buf) {
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        snprintf(errbuf, errsz, "host alloc failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "host alloc failed");
     }
     if (!dist_slot_to_host(st, in, buf, in->nbytes, errcode, errbuf, errsz)) {
         rt_dist_abort_group(pg);
@@ -2435,9 +2276,7 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
                 rt_dist_abort_group(pg);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "f32 accumulator size overflow");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator size overflow");
             }
             float *f32_acc = (float *)malloc(f32_bytes > 0 ? f32_bytes : 1);
             float *tmp_f32 = (float *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
@@ -2447,9 +2286,7 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
                 free(f32_acc);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "f32 accumulator alloc failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "f32 accumulator alloc failed");
             }
             dist_lowp_to_f32(buf, f32_acc, in->numel, in->dtype);
             if (red_op == 1) dist_premul_mean_inplace(f32_acc, in->numel, DT_F32, W);
@@ -2486,18 +2323,14 @@ static bool rt_dist_reducescatter_into(RtState *st, int pg_id, int64_t seq_num, 
                 rt_dist_abort_group(pg);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "tmp size overflow");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp size overflow");
             }
             uint8_t *tmp = (uint8_t *)malloc(tmp_bytes > 0 ? tmp_bytes : 1);
             if (!tmp) {
                 rt_dist_abort_group(pg);
                 free(buf);
                 rt_free_slot_idx(st, out_slot);
-                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-                snprintf(errbuf, errsz, "tmp alloc failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "tmp alloc failed");
             }
             if (red_op == 1) dist_premul_mean_inplace(buf, in->numel, in->dtype, W);
             for (int s = 0; s < W - 1; ++s) {
@@ -2554,34 +2387,18 @@ static bool rt_dist_broadcast_into(RtState *st, int pg_id, int64_t seq_num, int 
     }
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (src_rank < 0 || src_rank >= pg->world_size) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid src_rank %d", src_rank);
-        return false;
-    }
+    if (src_rank < 0 || src_rank >= pg->world_size) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid src_rank %d", src_rank);
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "stale input handle");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale input handle");
 
     ncclDataType_t ndt = ncclFloat32;
-    if (pg->is_nccl && !rt_dtype_to_nccl(in->dtype, &ndt)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported NCCL dtype");
-        return false;
-    }
+    if (pg->is_nccl && !rt_dtype_to_nccl(in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
 
     int out_slot = -1;
     RtSlot *out = NULL;
     if (into_h) {
         out = rt_lookup_handle(st, into_h);
-        if (!out || out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) {
-            strcpy(errcode, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "bad DIST_BROADCAST into handle");
-            return false;
-        }
+        if (!out || out->dtype != in->dtype || out->numel != in->numel || out->is_cuda != in->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, out ? "ERR_INVALID_ARG" : "ERR_STALE_HANDLE", "bad DIST_BROADCAST into handle");
         *out_h = into_h;
     } else {
         out_slot = rt_alloc_slot(st, in->dtype, in->numel, out_h, errbuf, errsz);
@@ -2605,9 +2422,7 @@ static bool rt_dist_broadcast_into(RtState *st, int pg_id, int64_t seq_num, int 
         if (g_nccl.ncclBroadcast(sb, rb, (size_t)in->numel, ndt, src_rank, pg->nccl_comm, stream) != ncclSuccess) {
             rt_nccl_abort_comm(pg);
             if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "ncclBroadcast failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "ncclBroadcast failed");
         }
         if (!dist_nccl_wait(st, pg, "ncclBroadcast", errcode, errbuf, errsz)) {
             if (out_slot >= 0) rt_free_slot_idx(st, out_slot);
@@ -2628,9 +2443,7 @@ static bool rt_dist_broadcast_into(RtState *st, int pg_id, int64_t seq_num, int 
     if (!buf) {
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        snprintf(errbuf, errsz, "host alloc failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "host alloc failed");
     }
     if (pg->rank == src_rank || pg->world_size == 1) {
         if (!dist_slot_to_host(st, in, buf, in->nbytes, errcode, errbuf, errsz)) {
@@ -2723,16 +2536,12 @@ static bool rt_dist_barrier(RtState *st, int pg_id, int64_t seq_num,
         if (bs->is_cuda && st->cu.cuMemsetD32Async(bs->dev_ptr, 0u, 1, bstream) != CUDA_SUCCESS) {
             rt_free_slot_idx(st, bslot);
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "failed to zero CUDA barrier buffer");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_CUDA", "failed to zero CUDA barrier buffer");
         }
         if (g_nccl.ncclAllReduce(bbuf, bbuf, 1, ncclInt32, ncclSum, pg->nccl_comm, bstream) != ncclSuccess) {
             rt_free_slot_idx(st, bslot);
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "ncclAllReduce barrier failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "ncclAllReduce barrier failed");
         }
         bool bok = dist_nccl_wait(st, pg, "NCCL barrier", errcode, errbuf, errsz);
         rt_free_slot_idx(st, bslot);
@@ -2755,9 +2564,7 @@ static bool rt_dist_nccl_launch_on_stream(RtDistGroup *pg, int kind, const void 
     else if (kind == 4) nr = g_nccl.ncclBroadcast(sb, rb, count, ndt, root, pg->nccl_comm, stream);
     if (nr != ncclSuccess) {
         rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "async NCCL op %d failed: %d", kind, nr);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "async NCCL op %d failed: %d", kind, nr);
     }
     return true;
 }
@@ -2773,69 +2580,36 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "invalid input handle");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "invalid input handle");
     int W = pg->world_size;
     int r = pg->rank;
     if (W <= 0 || W > RT_DIST_MAX_WORLD || r < 0 || r >= W ||
-        n_splits != W || !send_splits || !recv_splits) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid all_to_all_v world/splits");
-        return false;
-    }
+        n_splits != W || !send_splits || !recv_splits)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid all_to_all_v world/splits");
     /* The split arrays hold exactly n_splits entries: fewer than the world size
      * would read past them, and more would silently drop splits for ranks that
      * do not exist. */
-    if (n_splits != W) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "all_to_all_v got %d splits for world size %d", n_splits, W);
-        return false;
-    }
+    if (n_splits != W) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all_v got %d splits for world size %d", n_splits, W);
     int64_t send_off[RT_DIST_MAX_WORLD];
     int64_t recv_off[RT_DIST_MAX_WORLD];
     int64_t send_tot = 0, recv_tot = 0;
     for (int i = 0; i < W; ++i) {
-        if (send_splits[i] < 0 || recv_splits[i] < 0) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "negative split in all_to_all_v");
-            return false;
-        }
+        if (send_splits[i] < 0 || recv_splits[i] < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "negative split in all_to_all_v");
         send_off[i] = send_tot;
         recv_off[i] = recv_tot;
         if (__builtin_add_overflow(send_tot, send_splits[i], &send_tot) ||
-            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "split sum overflow in all_to_all_v");
-            return false;
-        }
+            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot))
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "split sum overflow in all_to_all_v");
     }
-    if (send_tot != in->numel) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "send_splits sum (%" PRId64 ") != input numel (%" PRId64 ")", send_tot, in->numel);
-        return false;
-    }
-    if (send_splits[r] != recv_splits[r]) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "self send_split != self recv_split");
-        return false;
-    }
+    if (send_tot != in->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "send_splits sum (%" PRId64 ") != input numel (%" PRId64 ")", send_tot, in->numel);
+    if (send_splits[r] != recv_splits[r]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "self send_split != self recv_split");
     size_t es = rt_dtype_size(in->dtype);
-    if (es == 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported dtype for all_to_all_v");
-        return false;
-    }
+    if (es == 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported dtype for all_to_all_v");
     ncclDataType_t ndt = ncclFloat32;
     if (pg->is_nccl) {
         if (!rt_dtype_to_nccl(in->dtype, &ndt) || !g_nccl.ncclGroupStart || !g_nccl.ncclGroupEnd ||
-            !g_nccl.ncclSend || !g_nccl.ncclRecv) {
-            strcpy(errcode, "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "NCCL P2P symbols or dtype unavailable for all_to_all_v");
-            return false;
-        }
+            !g_nccl.ncclSend || !g_nccl.ncclRecv)
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "NCCL P2P symbols or dtype unavailable for all_to_all_v");
     }
     /* Each valid split is fully overwritten, including the local slice. */
     int out_slot = rt_alloc_slot_ex(st, in->dtype, recv_tot, false, out_h, errbuf, errsz);
@@ -2870,9 +2644,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
         if (nr != ncclSuccess) {
             rt_nccl_abort_comm(pg);
             rt_free_slot_idx(st, out_slot); *out_h = 0;
-            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-            snprintf(errbuf, errsz, "NCCL all_to_all_v failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "NCCL all_to_all_v failed");
         }
         if (!dist_nccl_wait(st, pg, "NCCL all_to_all_v", errcode, errbuf, errsz)) {
             rt_free_slot_idx(st, out_slot); *out_h = 0;
@@ -2901,9 +2673,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
         free(send_stage); free(recv_stage);
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "all_to_all_v buffer alloc failed");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v buffer alloc failed");
     }
     if (in->is_cuda && !dist_slot_to_host(st, in, send_stage, send_bytes, errcode, errbuf, errsz)) {
         free(send_stage); free(recv_stage);
@@ -2927,9 +2697,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
             free(send_stage); free(recv_stage);
             rt_dist_abort_group(pg);
             rt_free_slot_idx(st, out_slot); *out_h = 0;
-            strcpy(errcode, "ERR_OOM");
-            snprintf(errbuf, errsz, "all_to_all_v packet alloc failed");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v packet alloc failed");
         }
         memcpy(cur_pkt, send_splits, hdr_bytes);
         if (send_bytes > 0) memcpy(cur_pkt + hdr_bytes, sbuf, send_bytes);
@@ -2944,26 +2712,20 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "all_to_all_v length relay failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", "all_to_all_v length relay failed");
             }
             if (rlen64 < (uint64_t)hdr_bytes || rlen64 > (uint64_t)(RT_MAX_SLOT_BYTES + hdr_bytes)) {
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "all_to_all_v corrupt packet length");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "all_to_all_v corrupt packet length");
             }
             uint8_t *next_pkt = (uint8_t *)malloc((size_t)(rlen64 > 0 ? rlen64 : 1));
             if (!next_pkt) {
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, "ERR_OOM");
-                snprintf(errbuf, errsz, "all_to_all_v recv packet alloc failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v recv packet alloc failed");
             }
             if (!dist_ring_sendrecv(pg->send_fd, cur_pkt, cur_len,
                                     pg->recv_fd, next_pkt, (size_t)rlen64,
@@ -2971,9 +2733,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
                 free(next_pkt); free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "all_to_all_v payload relay failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", "all_to_all_v payload relay failed");
             }
             free(cur_pkt);
             cur_pkt = next_pkt;
@@ -2998,9 +2758,7 @@ static bool rt_dist_all_to_all_v(RtState *st, int pg_id, int64_t seq_num,
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, "ERR_DIST_MISMATCH");
-                snprintf(errbuf, errsz, "all_to_all_v split mismatch from rank %d", src);
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_MISMATCH", "all_to_all_v split mismatch from rank %d", src);
             }
             if (recv_splits[src] > 0) {
                 memcpy(rbuf + (size_t)recv_off[src] * es,
@@ -3028,17 +2786,9 @@ static bool rt_dist_all_to_all(RtState *st, int pg_id, int64_t seq_num, uint64_t
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "invalid input handle");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "invalid input handle");
     int W = pg->world_size;
-    if (W <= 0 || W > RT_DIST_MAX_WORLD || (in->numel % (int64_t)W) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "all_to_all requires input numel divisible by world_size");
-        return false;
-    }
+    if (W <= 0 || W > RT_DIST_MAX_WORLD || (in->numel % (int64_t)W) != 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all requires input numel divisible by world_size");
     int64_t chunk = in->numel / (int64_t)W;
     int64_t splits[RT_DIST_MAX_WORLD];
     for (int i = 0; i < W; ++i) splits[i] = chunk;
@@ -3300,11 +3050,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         RtDistGroup *pg0 = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
         if (!pg0) return false;
         RtSlot *in0 = rt_lookup_handle(st, in_h);
-        if (!in0) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "invalid input handle");
-            return false;
-        }
+        if (!in0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "invalid input handle");
         int W0 = pg0->world_size;
         int r0 = pg0->rank;
         size_t es0 = rt_dtype_size(in0->dtype);
@@ -3327,78 +3073,37 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
     RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
     RtSlot *in = rt_lookup_handle(st, in_h);
-    if (!in) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "invalid input handle");
-        return false;
-    }
-    if (in->dtype != DT_F32) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "DIST_ALLTOALLV_QUANT requires f32 input tensor");
-        return false;
-    }
-    if (pg->is_nccl) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "DIST_ALLTOALLV_QUANT is supported on TCP process groups");
-        return false;
-    }
+    if (!in) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "invalid input handle");
+    if (in->dtype != DT_F32) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DIST_ALLTOALLV_QUANT requires f32 input tensor");
+    if (pg->is_nccl) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "DIST_ALLTOALLV_QUANT is supported on TCP process groups");
     int W = pg->world_size;
     int r = pg->rank;
     if (W <= 0 || W > RT_DIST_MAX_WORLD || r < 0 || r >= W ||
-        n_splits != W || !send_splits || !recv_splits || row_dim <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid all_to_all_v_quant world, splits, or row_dim");
-        return false;
-    }
-    if (qmode == RT_DIST_Q_INT8 && row_dim < 3) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "int8 all_to_all_v_quant requires row_dim >= 3 (use bf16 or f16 for smaller rows)");
-        return false;
-    }
+        n_splits != W || !send_splits || !recv_splits || row_dim <= 0)
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid all_to_all_v_quant world, splits, or row_dim");
+    if (qmode == RT_DIST_Q_INT8 && row_dim < 3) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "int8 all_to_all_v_quant requires row_dim >= 3 (use bf16 or f16 for smaller rows)");
 
     int64_t send_off[RT_DIST_MAX_WORLD];
     int64_t recv_off[RT_DIST_MAX_WORLD];
     int64_t send_tot = 0, recv_tot = 0;
     for (int i = 0; i < W; ++i) {
-        if (send_splits[i] < 0 || recv_splits[i] < 0) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "negative split in all_to_all_v_quant");
-            return false;
-        }
+        if (send_splits[i] < 0 || recv_splits[i] < 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "negative split in all_to_all_v_quant");
         if (qmode == RT_DIST_Q_INT8 &&
-            ((send_splits[i] % row_dim) != 0 || (recv_splits[i] % row_dim) != 0)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "int8 all_to_all_v_quant splits must be divisible by row_dim");
-            return false;
-        }
+            ((send_splits[i] % row_dim) != 0 || (recv_splits[i] % row_dim) != 0))
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "int8 all_to_all_v_quant splits must be divisible by row_dim");
         send_off[i] = send_tot;
         recv_off[i] = recv_tot;
         if (__builtin_add_overflow(send_tot, send_splits[i], &send_tot) ||
-            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "split sum overflow in all_to_all_v_quant");
-            return false;
-        }
+            __builtin_add_overflow(recv_tot, recv_splits[i], &recv_tot))
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "split sum overflow in all_to_all_v_quant");
     }
-    if (send_tot != in->numel) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "send_splits sum (%" PRId64 ") != input numel (%" PRId64 ")", send_tot, in->numel);
-        return false;
-    }
-    if (send_splits[r] != recv_splits[r]) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "self send_split != self recv_split");
-        return false;
-    }
+    if (send_tot != in->numel) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "send_splits sum (%" PRId64 ") != input numel (%" PRId64 ")", send_tot, in->numel);
+    if (send_splits[r] != recv_splits[r]) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "self send_split != self recv_split");
 
     size_t send_bytes = in->nbytes;
     uint8_t *send_stage = in->is_cuda ? (uint8_t *)malloc(send_bytes ? send_bytes : 1u) : NULL;
     const float *sbuf = in->is_cuda ? (const float *)(const void *)send_stage : (const float *)in->host_ptr;
-    if (in->is_cuda && !send_stage) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "all_to_all_v_quant send stage OOM");
-        return false;
-    }
+    if (in->is_cuda && !send_stage) return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v_quant send stage OOM");
     if (in->is_cuda && !dist_slot_to_host(st, in, send_stage, send_bytes, errcode, errbuf, errsz)) {
         free(send_stage);
         return false;
@@ -3416,9 +3121,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         if (!rt_dist_quant_split_bytes(wire_splits[p], qmode, row_dim, &sb) ||
             __builtin_add_overflow(wire_payload_bytes, sb, &wire_payload_bytes)) {
             free(send_stage);
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "all_to_all_v_quant wire payload overflow");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all_v_quant wire payload overflow");
         }
     }
 
@@ -3434,17 +3137,13 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
     if (W >= 2) {
         if (__builtin_add_overflow(hdr_bytes, wire_payload_bytes, &cur_len)) {
             free(send_stage);
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "all_to_all_v_quant packet size overflow");
-            return false;
+            return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "all_to_all_v_quant packet size overflow");
         }
         if (local_finite_ok) {
             cur_pkt = (uint8_t *)malloc(cur_len > 0 ? cur_len : 1u);
             if (!cur_pkt) {
                 free(send_stage);
-                strcpy(errcode, "ERR_OOM");
-                snprintf(errbuf, errsz, "all_to_all_v_quant packet OOM");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v_quant packet OOM");
             }
             memcpy(cur_pkt, wire_splits, hdr_bytes);
             size_t woff = hdr_bytes;
@@ -3487,11 +3186,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         free(cur_pkt);
         free(send_stage);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, local_finite_ok
-                                    ? "all_to_all_v_quant peer non-finite value in int8 input"
-                                    : "all_to_all_v_quant non-finite value in int8 input");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", local_finite_ok ? "all_to_all_v_quant peer non-finite value in int8 input" : "all_to_all_v_quant non-finite value in int8 input");
     }
 
     size_t recv_bytes = out->nbytes;
@@ -3502,9 +3197,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
         free(send_stage);
         rt_dist_abort_group(pg);
         rt_free_slot_idx(st, out_slot); *out_h = 0;
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "all_to_all_v_quant recv stage OOM");
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v_quant recv stage OOM");
     }
 
     /* Copy self slice directly with zero quantization loss and zero wire traffic. */
@@ -3523,9 +3216,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "all_to_all_v_quant length relay failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", "all_to_all_v_quant length relay failed");
             }
             /* Since row_dim >= 3 for int8, (row_dim + 8) < 4 * row_dim and bf16/f16
              * is 0.5x f32, so every valid payload is strictly bounded by RT_MAX_SLOT_BYTES. */
@@ -3533,18 +3224,14 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "all_to_all_v_quant corrupt packet length");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "all_to_all_v_quant corrupt packet length");
             }
             uint8_t *next_pkt = (uint8_t *)malloc((size_t)(rlen64 > 0 ? rlen64 : 1u));
             if (!next_pkt) {
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, "ERR_OOM");
-                snprintf(errbuf, errsz, "all_to_all_v_quant recv packet OOM");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_OOM", "all_to_all_v_quant recv packet OOM");
             }
             if (!dist_ring_sendrecv(pg->send_fd, cur_pkt, cur_len,
                                     pg->recv_fd, next_pkt, (size_t)rlen64,
@@ -3552,9 +3239,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
                 free(next_pkt); free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED");
-                snprintf(errbuf, errsz, "all_to_all_v_quant payload relay failed");
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, timed_out ? "ERR_DIST_TIMEOUT" : "ERR_DIST_GROUP_ABORTED", "all_to_all_v_quant payload relay failed");
             }
             free(cur_pkt);
             cur_pkt = next_pkt;
@@ -3585,9 +3270,7 @@ static bool rt_dist_all_to_all_v_quant(RtState *st, int pg_id, int64_t seq_num,
                 free(cur_pkt); free(send_stage); free(recv_stage);
                 rt_dist_abort_group(pg);
                 rt_free_slot_idx(st, out_slot); *out_h = 0;
-                strcpy(errcode, "ERR_DIST_MISMATCH");
-                snprintf(errbuf, errsz, "all_to_all_v_quant split mismatch from rank %d", src);
-                return false;
+                return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_MISMATCH", "all_to_all_v_quant split mismatch from rank %d", src);
             }
             if (recv_splits[src] > 0) {
                 rt_dist_quant_unpack_buf(cur_pkt + hdr_bytes + peer_off_bytes,

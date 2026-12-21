@@ -286,14 +286,14 @@ int main() {
 }
 """
     with tempfile.TemporaryDirectory() as td:
-        src_p = f"{td}/test_fsm.cpp"
-        bin_p = f"{td}/test_fsm"
+        src_p, bin_p = f"{td}/test_fsm.cpp", f"{td}/test_fsm"
+        leaf_o = os.environ.get("AS_FSM_LEAVES_O") or f"{td}/as_fsm_leaves.o"
+        if not os.environ.get("AS_FSM_LEAVES_O"):
+            mk_dir = SRC if os.path.exists(f"{SRC}/Makefile") else os.path.abspath(f"{os.path.dirname(__file__)}/../../../ext/ml/serve")
+            subprocess.run(["make", "-C", mk_dir, f"HOST_BUILD_DIR={td}", leaf_o], check=True)
         open(src_p, "w").write(cpp)
-        subprocess.run(
-            ["g++", "-O2", "-std=c++17", f"-I{SRC}", f"-I{CU_INC}", src_p, "-o", bin_p,
-             f"-L{CU_LIB}", f"-Wl,-rpath,{CU_LIB}", "-lcudart", "-lpthread"],
-            check=True,
-        )
+        subprocess.run(["g++", "-O2", "-std=c++17", f"-I{SRC}", f"-I{CU_INC}", src_p, leaf_o, "-o", bin_p,
+                        f"-L{CU_LIB}", f"-Wl,-rpath,{CU_LIB}", "-lcudart", "-lpthread"], check=True)
         r = subprocess.run([bin_p], capture_output=True, text=True, check=True)
         print(r.stdout.strip())
         return {"passed": True, "detail": r.stdout.strip()}

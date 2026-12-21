@@ -16,7 +16,7 @@
 #define RT_METAL_NO_INLINE_STUBS 1
 #include "rt_metal_ops.h"
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && RT_METAL_HAVE_GENERATED_MSL
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -1237,14 +1237,18 @@ void *rt_metal_buffer_contents(RtMetalCtx *ctx, uint64_t handle, size_t *out_log
     return [RT_MTL_BORROW_BUF(s->buf_cf) contents];
 }
 
-#else /* !defined(__APPLE__): clean C11 unavailable stubs when compiled on Linux */
+#else /* !defined(__APPLE__) || !RT_METAL_HAVE_GENERATED_MSL: clean C11 unavailable stubs */
 
 bool rt_metal_is_available(void) { return false; }
 
 RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
     if (out_ctx) *out_ctx = NULL;
     if (errbuf && errsz > 0) {
+#if defined(__APPLE__)
+        const char *msg = "Metal backend built without generated MSL (ALIEN_ML_HAVE_GENERATED_MSL)";
+#else
         const char *msg = "Metal backend requires Apple Silicon / macOS (__APPLE__)";
+#endif
         size_t len = strlen(msg);
         if (len >= errsz) len = errsz - 1;
         memcpy(errbuf, msg, len);

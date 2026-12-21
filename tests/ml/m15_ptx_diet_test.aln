@@ -147,12 +147,21 @@
     (print (cat "  [PASS] deterministic re-pack: " (s/trim (at r3 1))))
     t))
 
-;; Compiles ext/ml/test_rt_ptx_codec.c with cc and flags into out; returns "" on success or the compiler output.
-(def- build-codec-test ((cc str) (flags (list str)) (out str)) -> str (!exec)
+;; Builds the freestanding Typed Alien-S CRC-32 & LZMA leaf object into tmp/rt_ptx_codec_leaves.o.
+(def- build-codec-leaf! ((tmp str)) -> str (!io !exec)
+  (let* ((obj (sh/path-join tmp "rt_ptx_codec_leaves.o"))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/rt_ptx_codec_leaves.aln" "--quoted-def" "xa-ptx-codec-leaves-src"
+                               "--out" obj "--alien" "build/alien" "--verifier" "build/alien-ir-verify") "")))
+    (check! (cat "build rt_ptx_codec_leaves.o: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    obj))
+
+;; Compiles ext/ml/test_rt_ptx_codec.c linked against leaf-obj with cc and flags into out; returns "" or output.
+(def- build-codec-test ((cc str) (flags (list str)) (leaf-obj str) (out str)) -> str (!exec)
   (let ((r (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                                                        "-fno-fast-math" "-rdynamic" "-Iext/ml")
                                                  flags))
-                                (list "ext/ml/test_rt_ptx_codec.c" "-o" out "-pthread" "-ldl"))
+                                (list "ext/ml/test_rt_ptx_codec.c" leaf-obj "-o" out "-pthread" "-ldl"))
                         "")))
     (if (fx= (at r 0) 0) "" (cat (at r 1) (at r 2) " "))))
 
@@ -164,45 +173,47 @@
 
 ;; Strict C11 builds of the codec test with every available compiler at -O2 and -O3 -march=native, all run on the
 ;; full corpus.
-(def- test-codec-builds! ((ccs (list str)) (tmp str) (corpus str) (n i64)) -> i64 (!io !exec)
+(def- test-codec-builds! ((ccs (list str)) (tmp str) (leaf-obj str) (corpus str) (n i64)) -> i64 (!io !exec)
   (if (null ccs) n
     (let* ((cc (car ccs)) (b2 (sh/path-join tmp "codec_o2")) (b3 (sh/path-join tmp "codec_o3"))
-           (e2 (build-codec-test cc (list "-O2") b2)) (e3 (build-codec-test cc (list "-O3" "-march=native") b3)))
+           (e2 (build-codec-test cc (list "-O2") leaf-obj b2))
+           (e3 (build-codec-test cc (list "-O3" "-march=native") leaf-obj b3)))
       (check! (cat cc " -O2 strict C11 build: " e2) (fx= (len e2) 0))
       (check! (cat cc " -O3 -march=native strict C11 build: " e3) (fx= (len e3) 0))
       (let ((l2 (run-codec-test! (cat cc " -O2") nil b2 corpus)))
         (run-codec-test! (cat cc " -O3") nil b3 corpus)
         (print (cat "  [PASS] " cc " -O2 / -O3 -march=native: " l2))
-        (test-codec-builds! (cdr ccs) tmp corpus (fx+ n 1))))))
+        (test-codec-builds! (cdr ccs) tmp leaf-obj corpus (fx+ n 1))))))
 
 ;; Sanitizer runs: ASan+UBSan and trapping UBSan with the first compiler that links them, Valgrind on a small corpus.
-(def- test-sanitizers! ((ccs (list str)) (tmp str) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- test-sanitizers! ((ccs (list str)) (tmp str) (leaf-obj str) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((asan (first-build ccs (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
-                           (sh/path-join tmp "codec_asan")))
-        (trap (first-build ccs (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=all") (sh/path-join tmp "codec_ubtrap"))))
+                           leaf-obj (sh/path-join tmp "codec_asan")))
+        (trap (first-build ccs (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=all")
+                           leaf-obj (sh/path-join tmp "codec_ubtrap"))))
     (if (fx= (len asan) 0)
       (tk/skip! "codec ASan+UBSan" "no compiler links the sanitizer runtimes on this host")
       (print (cat "  [PASS] ASan+UBSan: " (run-codec-test! "asan" nil asan corpus))))
     (if (fx= (len trap) 0)
       (tk/skip! "codec trapping UBSan" "no compiler supports -fsanitize-trap=all")
       (print (cat "  [PASS] trapping UBSan: " (run-codec-test! "ubsan-trap" nil trap corpus))))
-    (test-valgrind! ccs tmp corpus)))
+    (test-valgrind! ccs tmp leaf-obj corpus)))
 
 ;; Builds the codec test with the first compiler that accepts flags; returns the binary path or "".
-(def- first-build ((ccs (list str)) (flags (list str)) (out str)) -> str (!exec)
+(def- first-build ((ccs (list str)) (flags (list str)) (leaf-obj str) (out str)) -> str (!exec)
   (cond ((null ccs) "")
-        ((fx= (len (build-codec-test (car ccs) flags out)) 0) out)
-        (t (first-build (cdr ccs) flags out))))
+        ((fx= (len (build-codec-test (car ccs) flags leaf-obj out)) 0) out)
+        (t (first-build (cdr ccs) flags leaf-obj out))))
 
 ;; Valgrind memcheck (errors and every leak kind fail) of a baseline -O2 build on the four smallest packed images.
-(def- test-valgrind! ((ccs (list str)) (tmp str) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- test-valgrind! ((ccs (list str)) (tmp str) (leaf-obj str) (corpus str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((vg (tool "valgrind")) (small (sh/path-join tmp "corpus_small")) (bin (sh/path-join tmp "codec_vg")))
     (if (fx= (len vg) 0)
       (tk/skip! "codec Valgrind" "valgrind not found")
       (let* ((names (smallest (s/split-lines (read-file (sh/path-join corpus "list.txt"))) corpus 4))
              (_m (sh/mkdir-p small)))
         (copy-corpus corpus small names)
-        (check! "Valgrind codec build" (fx= (len (build-codec-test (car ccs) (list "-O2" "-g") bin)) 0))
+        (check! "Valgrind codec build" (fx= (len (build-codec-test (car ccs) (list "-O2" "-g") leaf-obj bin)) 0))
         (print (cat "  [PASS] Valgrind (0 errors, 0 leaks): "
                     (run-codec-test! "valgrind" (list vg "--error-exitcode=9" "--leak-check=full" "--errors-for-leak-kinds=all" "-q")
                                      bin small)))
@@ -426,8 +437,9 @@
     (test-sizes!)
     (test-ratchet!)
     (repack! (car ccs) tmp)
-    (test-codec-builds! ccs tmp (sh/path-join tmp "corpus") 0)
-    (test-sanitizers! ccs tmp (sh/path-join tmp "corpus"))
+    (let ((leaf-obj (build-codec-leaf! tmp)))
+      (test-codec-builds! ccs tmp leaf-obj (sh/path-join tmp "corpus") 0)
+      (test-sanitizers! ccs tmp leaf-obj (sh/path-join tmp "corpus")))
     (test-mock! (car ccs) tmp)
     (test-live!)
     (sh/rm-rf tmp)

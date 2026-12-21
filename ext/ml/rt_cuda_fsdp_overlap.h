@@ -25,48 +25,24 @@
 
 /* Checks that the session is valid for async FSDP collectives. */
 static bool rt_fsdp_check_session(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (!st || !st->is_cuda || !st->cu.loaded) {
-        strcpy(errcode, "ERR_NO_CUDA");
-        snprintf(errbuf, errsz, "FSDP async collective requires a CUDA session");
-        return false;
-    }
-    if (st->poisoned) {
-        strcpy(errcode, "ERR_SESSION_POISONED");
-        snprintf(errbuf, errsz, "session is poisoned");
-        return false;
-    }
-    if (st->cu.is_capturing) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "FSDP async collectives cannot run during CUDA Graph capture");
-        return false;
-    }
+    if (!st || !st->is_cuda || !st->cu.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_NO_CUDA", "FSDP async collective requires a CUDA session");
+    if (st->poisoned) return rt_dist_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "session is poisoned");
+    if (st->cu.is_capturing) return rt_dist_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "FSDP async collectives cannot run during CUDA Graph capture");
     /* sm_arch is a string like "sm_80" on RtState (not CudaApi). */
     {
         int sm_ver = 0;
         if (st->sm_arch[0] == 's' && st->sm_arch[1] == 'm' && st->sm_arch[2] == '_') {
             sm_ver = atoi(st->sm_arch + 3);
         }
-        if (sm_ver > 0 && sm_ver < 80) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "FSDP async collectives require sm_80+ (got %s)", st->sm_arch);
-            return false;
-        }
+        if (sm_ver > 0 && sm_ver < 80) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP async collectives require sm_80+ (got %s)", st->sm_arch);
     }
     return true;
 }
 
 /* Validates dtype is bf16 or f32 and that in/out match. */
 static bool rt_fsdp_check_dtype(RtSlot *s_in, RtSlot *s_out, char *errcode, char *errbuf, size_t errsz) {
-    if (s_in->dtype != s_out->dtype) {
-        strcpy(errcode, "ERR_DTYPE");
-        snprintf(errbuf, errsz, "FSDP async: input and output dtype must match");
-        return false;
-    }
-    if (s_in->dtype != DT_BF16 && s_in->dtype != DT_F32) {
-        strcpy(errcode, "ERR_DTYPE");
-        snprintf(errbuf, errsz, "FSDP async: only bf16 and f32 dtypes supported");
-        return false;
-    }
+    if (s_in->dtype != s_out->dtype) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DTYPE", "FSDP async: input and output dtype must match");
+    if (s_in->dtype != DT_BF16 && s_in->dtype != DT_F32) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DTYPE", "FSDP async: only bf16 and f32 dtypes supported");
     return true;
 }
 
@@ -88,29 +64,13 @@ static bool rt_fsdp_rs_async(RtState *st, int pg_id,
 
     RtSlot *s_in = rt_lookup_handle(st, in_h);
     RtSlot *s_out = rt_lookup_handle(st, out_h);
-    if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "FSDP_P2P_RS_ASYNC: stale or non-CUDA handle");
-        return false;
-    }
+    if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "FSDP_P2P_RS_ASYNC: stale or non-CUDA handle");
     if (!rt_fsdp_check_dtype(s_in, s_out, errcode, errbuf, errsz)) return false;
 
     int W = pg->world_size;
-    if (W <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FSDP_P2P_RS_ASYNC: world_size must be positive");
-        return false;
-    }
-    if ((s_in->numel % (int64_t)W) != 0 || s_out->numel != (s_in->numel / (int64_t)W)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FSDP_P2P_RS_ASYNC: in.numel must be divisible by W, out.numel == in.numel/W");
-        return false;
-    }
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FSDP_P2P_RS_ASYNC: requires active NCCL process group");
-        return false;
-    }
+    if (W <= 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP_P2P_RS_ASYNC: world_size must be positive");
+    if ((s_in->numel % (int64_t)W) != 0 || s_out->numel != (s_in->numel / (int64_t)W)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP_P2P_RS_ASYNC: in.numel must be divisible by W, out.numel == in.numel/W");
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP_P2P_RS_ASYNC: requires active NCCL process group");
 
     if (!rt_streams_ensure_comm(st, ss, errcode, errbuf, errsz)) return false;
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz)) return false;
@@ -118,11 +78,7 @@ static bool rt_fsdp_rs_async(RtState *st, int pg_id,
     if (!rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, errcode, errbuf, errsz)) return false;
 
     ncclDataType_t ndt = ncclFloat32;
-    if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) {
-        strcpy(errcode, "ERR_DTYPE");
-        snprintf(errbuf, errsz, "FSDP_P2P_RS_ASYNC: unsupported NCCL dtype");
-        return false;
-    }
+    if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DTYPE", "FSDP_P2P_RS_ASYNC: unsupported NCCL dtype");
 
     int64_t shard_count = s_out->numel;
     ncclResult_t nr = g_nccl.ncclReduceScatter(
@@ -131,9 +87,7 @@ static bool rt_fsdp_rs_async(RtState *st, int pg_id,
         (size_t)shard_count, ndt, ncclAvg, pg->nccl_comm, ss->comm_stream);
     if (nr != ncclSuccess) {
         rt_nccl_abort_comm(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "FSDP_P2P_RS_ASYNC NCCL ReduceScatter failed: %d", (int)nr);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "FSDP_P2P_RS_ASYNC NCCL ReduceScatter failed: %d", (int)nr);
     }
 
     return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz);
@@ -157,30 +111,14 @@ static bool rt_fsdp_ag_async(RtState *st, int pg_id,
 
     RtSlot *s_in = rt_lookup_handle(st, in_h);
     RtSlot *s_out = rt_lookup_handle(st, out_h);
-    if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) {
-        strcpy(errcode, "ERR_STALE_HANDLE");
-        snprintf(errbuf, errsz, "FSDP_P2P_AG_ASYNC: stale or non-CUDA handle");
-        return false;
-    }
+    if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) return rt_dist_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "FSDP_P2P_AG_ASYNC: stale or non-CUDA handle");
     if (!rt_fsdp_check_dtype(s_in, s_out, errcode, errbuf, errsz)) return false;
 
     int W = pg->world_size;
-    if (W <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FSDP_P2P_AG_ASYNC: world_size must be positive");
-        return false;
-    }
+    if (W <= 0) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP_P2P_AG_ASYNC: world_size must be positive");
     int64_t expected_out = 0;
-    if (__builtin_mul_overflow(s_in->numel, (int64_t)W, &expected_out) || s_out->numel != expected_out) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FSDP_P2P_AG_ASYNC: out.numel must equal in.numel * W");
-        return false;
-    }
-    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "FSDP_P2P_AG_ASYNC: requires active NCCL process group");
-        return false;
-    }
+    if (__builtin_mul_overflow(s_in->numel, (int64_t)W, &expected_out) || s_out->numel != expected_out) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP_P2P_AG_ASYNC: out.numel must equal in.numel * W");
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) return rt_dist_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "FSDP_P2P_AG_ASYNC: requires active NCCL process group");
 
     if (!rt_streams_ensure_comm(st, ss, errcode, errbuf, errsz)) return false;
     if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz)) return false;
@@ -188,11 +126,7 @@ static bool rt_fsdp_ag_async(RtState *st, int pg_id,
     if (!rt_streams_wait_event_on(st, ss, ss->comm_stream, wait_eid, errcode, errbuf, errsz)) return false;
 
     ncclDataType_t ndt = ncclFloat32;
-    if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) {
-        strcpy(errcode, "ERR_DTYPE");
-        snprintf(errbuf, errsz, "FSDP_P2P_AG_ASYNC: unsupported NCCL dtype");
-        return false;
-    }
+    if (!rt_dtype_to_nccl(s_in->dtype, &ndt)) return rt_dist_errf(errcode, errbuf, errsz, "ERR_DTYPE", "FSDP_P2P_AG_ASYNC: unsupported NCCL dtype");
 
     ncclResult_t nr = g_nccl.ncclAllGather(
         (const void *)(uintptr_t)s_in->dev_ptr,
@@ -200,9 +134,7 @@ static bool rt_fsdp_ag_async(RtState *st, int pg_id,
         (size_t)s_in->numel, ndt, pg->nccl_comm, ss->comm_stream);
     if (nr != ncclSuccess) {
         rt_nccl_abort_comm(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "FSDP_P2P_AG_ASYNC NCCL AllGather failed: %d", (int)nr);
-        return false;
+        return rt_dist_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "FSDP_P2P_AG_ASYNC NCCL AllGather failed: %d", (int)nr);
     }
 
     return rt_streams_record_event_on(st, ss, ss->comm_stream, done_eid, errcode, errbuf, errsz);
