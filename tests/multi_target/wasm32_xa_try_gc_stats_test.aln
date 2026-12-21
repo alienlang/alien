@@ -413,6 +413,12 @@
                   "  const { instance: oInst2 } = await WebAssembly.instantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
                   "  const oomMsg = oInst2.exports.test_oom_msg(maxCnt - 4n);\n"
                   "  if (oomMsg !== 66n) throw new Error(op + ': oomMsg=' + oomMsg + ' maxCnt=' + maxCnt);\n"
+                  "  if (op !== wOomEmb) {\n"
+                  "    const dv = new DataView(oInst2.exports.memory.buffer);\n"
+                  "    const remBuf = dv.getBigInt64(4096 + 120, true);\n"
+                  "    const isMaj = dv.getBigInt64(4096 + 96, true);\n"
+                  "    if (remBuf === 0n || isMaj !== 0n) throw new Error(op + ': healthy-remset OOM TC remBuf=' + remBuf + ' isMaj=' + isMaj);\n"
+                  "  }\n"
                   "}\n"
                   "console.log('PASS_ALL emb_pages=' + rEmb.initPages + ' peak=' + rEmb.s1.peak + ' min=' + rEmb.s1.min);\n")))
          (_c1 (run-ok "try_full EH compile" (list alien "--target" "wasm32-web" "--lib" "-O2" "--caps" "try,ffi,io" "--verify-ir" "--file" src "--out-obj" w-eh)))
