@@ -332,7 +332,7 @@
          (let ((end (bi/skip-optional-tail toks pos)))
            (if (fx< end 0) (fatal-syn "malformed optional chain" r)
              (with-fuel r (fx- end pos) 0 lims r1 (StepOk (JUndef) end r1)))))
-        ((and (se? punc "(") (or optional? (web? r) (callable? val)))
+        ((se? punc "(")
          (with-step (eval-args toks (fx+ p 1) r lims depth nil) av p1 r1
            (with-step (call-fn val av r1 lims (fx+ depth 1)) rv _ r2 (eval-postfix toks rv p1 r2 lims depth))))
         ((and (se? punc ".") (match val ((JEl _) t) (_ nil)))
@@ -392,7 +392,7 @@
                  (cond ((fx= (len hit) 0) (eval-postfix toks (JNull) p2 r2 lims depth))
                        ((or (web? r2) (se? (bi/tok-sym toks p2) ".") (se? (bi/tok-sym toks p2) "?."))
                         (eval-postfix toks (JEl hit) p2 r2 lims depth))
-                       (t (StepOk (JStr hit) p2 r2)))))))))))
+                       (t (eval-postfix toks (JStr hit) p2 r2 lims depth)))))))))))
   ;; Handle mediated document.getElementById(id)[.textContent | .setAttribute | .classList | .addEventListener].
   (def- eval-dom-by-id ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-expr toks pos r lims (fx+ depth 24)) vid p1 r1
@@ -402,7 +402,7 @@
             (if (not (tok-punc? toks p2 "."))
               (cond ((not (has (jsrealm-dom r1b) id-s)) (eval-postfix toks (JNull) p2 r1b lims depth))
                     ((or (web? r1b) (se? (bi/tok-sym toks p2) "?.")) (eval-postfix toks (JEl id-s) p2 r1b lims depth))
-                    (t (StepOk (JStr (jsdomnode-text (get (jsrealm-dom r1b) id-s))) p2 r1b)))
+                    (t (eval-postfix toks (JStr (jsdomnode-text (get (jsrealm-dom r1b) id-s))) p2 r1b lims depth)))
               (eval-dom-member toks id-s p2 r1b lims depth)))))))
   ;; Mediated DOM member access at `.` token p2 (never fabricates nodes; attribute allowlist, listener caps).
   (def- eval-dom-member ((toks (vec bi/JTok)) (id-s str) (p2 i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep

@@ -8366,6 +8366,138 @@
          test-rrect-isqrt-and-lim-div-total-pins
          test-sel-prefilter-p01-p05-parity-pins)))
 
+;; Return the raw IEEE-754 f64 bit pattern of numeric realm variable k, or -1 if absent/non-numeric.
+(def- realm-num-bits ((r js/JsRealm) (k str)) -> int
+  (match (get-or (js/jsrealm-vars r) k (js/JUndef))
+    ((js/JNum x) (f64->bits x))
+    (_ -1)))
+
+;; Verify JBC compiles src, js-exec-compiled either bails or succeeds as expected, and js-exec-fast matches js-exec-source bit-for-bit.
+(def- check-jbc-mul-parity ((src str) (r0 js/JsRealm) (lims lim/BrowserLimits)
+                            (k str) (exp-bits int) (exp-bail bool) (exp-inv str)) -> bool
+  (let ((prog (jc/js-compile src)))
+    (if (null prog)
+      nil
+      (let* ((comp-res (jc/js-exec-compiled prog r0 lims))
+             (comp-ok (if exp-bail
+                        (match comp-res ((res/Err e) (equal e "BAIL")) ((res/Ok _) nil))
+                        (match comp-res ((res/Ok _) t) ((res/Err _) nil)))))
+        (match (cons (js/js-exec-source src r0 lims) (jc/js-exec-fast src r0 lims))
+          ((cons (res/Ok p-int) (res/Ok p-jbc))
+           (let* ((bi (realm-num-bits (cdr p-int) k))
+                  (bj (realm-num-bits (cdr p-jbc) k))
+                  (inv-i (match (js/js-exec-source (cat "1 / " k) (cdr p-int) lims)
+                           ((res/Ok pr) (js/js-val-to-str (car pr)))
+                           ((res/Err _) "ERR")))
+                  (inv-j (match (js/js-exec-source (cat "1 / " k) (cdr p-jbc) lims)
+                           ((res/Ok pr) (js/js-val-to-str (car pr)))
+                           ((res/Err _) "ERR"))))
+             (and comp-ok (= bi exp-bits) (= bj exp-bits)
+                  (equal inv-i exp-inv) (equal inv-j exp-inv))))
+          (_ nil))))))
+
+;; Regressions for non-web non-callable call TypeError handling, DOM lookup calls, and JBC OP-MUL -0.0 parity.
+(def- test-js-noncallable-and-jbc-negzero-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (dom (map "out" (js/make-jsdomnode "out" "div" "hello" (map) nil)))
+         (r0 (js/js-realm-new dom))
+         (rw (js/js-realm-new-web dom))
+         (te? (lambda ((r js/JsRealm) (src str)) -> bool
+                (match (js/js-exec-source src r lims)
+                  ((res/Err e) (fx>= (string-find e "TypeError: value is not a function" 0) 0))
+                  ((res/Ok _) nil))))
+         (ok-str? (lambda ((r js/JsRealm) (src str) (exp str)) -> bool
+                    (match (js/js-exec-source src r lims)
+                      ((res/Ok pr) (equal (js/js-val-to-str (car pr)) exp))
+                      ((res/Err _) nil))))
+         ;; 1. Non-callable calls across all 8 non-callable types (num, str, null, undef, bool, obj, arr, el)
+         ;;    and direct/method/call/apply/constructor invocations must throw catchable TypeError in non-web realms.
+         (p (check (and (funcall te? r0 "let x = 1; x(42);")
+                        (funcall te? r0 "let s = 'hi'; s(1);")
+                        (funcall te? r0 "let n = null; n(1);")
+                        (funcall te? r0 "undefinedFn(1);")
+                        (funcall te? r0 "let u = undefined; u(1);")
+                        (funcall te? r0 "let b = true; b(1);")
+                        (funcall te? r0 "let b = false; b(1);")
+                        (funcall te? r0 "let o = {}; o(1);")
+                        (funcall te? r0 "let a = [1]; a(0);")
+                        (funcall te? r0 "let es = document.querySelectorAll('div'); es[0](1);")
+                        (funcall te? r0 "let o = {a: 10}; o.a(99);")
+                        (funcall te? r0 "let o = {}; o.m(1);")
+                        (funcall te? r0 "let o = {}; o.call(1);")
+                        (funcall te? r0 "let o = {}; o.apply(null, [1]);")
+                        (funcall te? r0 "let b = true; b.call(1);")
+                        (funcall te? r0 "let u = undefined; u.apply(null, [1]);")
+                        (funcall te? r0 "let x = 1; new x(42);")
+                        (funcall te? r0 "new Foo(1);")
+                        (funcall te? r0 "let o = {}; new o(1);")
+                        (funcall te? r0 "let a = [1]; new a(0);")
+                        (funcall te? r0 "let b = true; new b(1);")
+                        (funcall te? r0 "let n = null; new n(1);")
+                        (funcall te? r0 "let s = 'hi'; new s(1);")
+                        (funcall te? r0 "let es = document.querySelectorAll('div'); new es[0](1);")
+                        (funcall te? r0 "let x = 1; x(1, 2);")
+                        (funcall te? r0 "let x = 1; let y = x(42);")
+                        (funcall te? r0 "function id(x) { return x; } id(1)(42);")
+                        (funcall te? rw "let x = 1; x(42);")
+                        (funcall te? rw "undefinedFn(1);")
+                        (funcall ok-str? r0 "let c = ''; try { let x = 1; x(42); } catch (e) { c = e; } c;" "TypeError: value is not a function")
+                        (funcall ok-str? r0 "let c = 0; try { let x = 1; x(1, 2); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "let c = 0; try { let x = 1; let y = x(42); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "let c = 0; try { undefinedFn(1); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "let c = 0; try { let o = {}; o.m(1); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "let c = 0; try { let o = {}; o.apply(null, [1]); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "let c = 0; try { new Foo(1); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "let x = null; x?.(42);" "undefined")
+                        (funcall ok-str? r0 "let x = undefined; x?.(42);" "undefined")
+                        (funcall ok-str? r0 "let o = {}; o.m?.(42);" "undefined")
+                        (funcall ok-str? r0 "let c = 0; try { let x = 1; x?.(42); } catch (e) { c = 1; } c;" "1")
+                        (funcall ok-str? r0 "function add(a, b) { return a + b; } add(add(1, 2), 3);" "6")
+                        (funcall ok-str? r0 "function mk() { return function(x) { return x + 1; }; } mk()(5);" "6"))
+                   "js-noncallable-call-typeerror-nonweb-seals" p0))
+         ;; 2. Non-web getElementById / querySelector fallthroughs must route through eval-postfix so calling the result throws TypeError.
+         (p (check (and (funcall te? r0 "document.getElementById('out')(42);")
+                        (funcall te? r0 "document.querySelector('#out')(42);")
+                        (funcall te? r0 "document.querySelector('div')(42);")
+                        (funcall te? r0 "document.getElementById('missing')(42);")
+                        (funcall te? r0 "document.querySelector('#missing')(42);")
+                        (funcall te? r0 "document.getElementById('out')?.(42);")
+                        (funcall te? r0 "document.querySelector('#out')?.(42);")
+                        (funcall te? rw "document.getElementById('out')(42);")
+                        (funcall te? rw "document.querySelector('#out')(42);")
+                        (funcall te? rw "document.querySelector('div')(42);")
+                        (funcall ok-str? r0 "let c = ''; try { document.getElementById('out')(42); } catch (e) { c = e; } c;" "TypeError: value is not a function")
+                        (funcall ok-str? r0 "let c = ''; try { document.querySelector('#out')(42); } catch (e) { c = e; } c;" "TypeError: value is not a function")
+                        (funcall ok-str? r0 "let c = ''; try { document.querySelector('div')(42); } catch (e) { c = e; } c;" "TypeError: value is not a function")
+                        (funcall ok-str? r0 "document.getElementById('out');" "hello")
+                        (funcall ok-str? r0 "document.querySelector('#out');" "out")
+                        (funcall ok-str? r0 "document.querySelector('div');" "out")
+                        (funcall ok-str? r0 "document.getElementById('missing')?.(42);" "undefined")
+                        (funcall ok-str? r0 "document.querySelector('#missing')?.(42);" "undefined"))
+                   "js-dom-lookup-noncallable-nonweb-seals" p))
+         ;; 3. JBC OP-MUL must bail on 0 * neg and neg * 0 to preserve IEEE-754 -0.0, while keeping +0 and nonzero fast.
+         (neg0-bits 9223372036854775808)
+         (p (check (and (check-jbc-mul-parity "let a = 0; let b = 0 - 1; let c = a * b; document.getElementById('out').textContent = c;"
+                          r0 lims "c" neg0-bits t "-Infinity")
+                        (check-jbc-mul-parity "let a = 0 - 5; let b = 0; let c = a * b;"
+                          r0 lims "c" neg0-bits t "-Infinity")
+                        (check-jbc-mul-parity "let s = 1; let i = 0 - 1; while (i < 0) { s = i * (i + 1); i = i + 1; }"
+                          r0 lims "s" neg0-bits t "-Infinity")
+                        (check-jbc-mul-parity "let a = 0; let b = 0; let c = a * b;"
+                          r0 lims "c" 0 nil "Infinity")
+                        (check-jbc-mul-parity "let a = 0; let b = 5; let c = a * b;"
+                          r0 lims "c" 0 nil "Infinity")
+                        (check-jbc-mul-parity "let a = 5; let b = 0; let c = a * b;"
+                          r0 lims "c" 0 nil "Infinity")
+                        (check-jbc-mul-parity "let a = 0 - 3; let b = 4; let c = a * b;"
+                          r0 lims "c" (f64->bits -12.0) nil "-0.08333333333333333")
+                        (check-jbc-mul-parity "let a = 3; let b = 0 - 4; let c = a * b;"
+                          r0 lims "c" (f64->bits -12.0) nil "-0.08333333333333333")
+                        (check-jbc-mul-parity "let a = 0 - 3; let b = 0 - 4; let c = a * b;"
+                          r0 lims "c" (f64->bits 12.0) nil "0.08333333333333333"))
+                   "js-jbc-op-mul-negzero-parity-seals" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -8389,7 +8521,7 @@
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
          (p23 (test-css-sel-grid-fx-canvas-seals (test-js-num-math-parse-seals (test-cors-cache-chunk-rx-session-seals (test-quirks-paint-budget-patch-seals (test-paint-glyph-rich-bridge-seals (test-aml-dom-grid-audio-seals (test-es6-for-of-and-forged-struct-seals (test-linear-vec-and-a11y-o1-stack-seals (test-js-media-dos-and-wasm-stack-seals (test-deep-wasm-stack-and-i61-seals (test-css-nest-url-mq4-grid-seals (test-webkit-parity-swarm (test-r730-browser-seals (test-r677-browser-seals (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))))))))))))))))
-         (p24 (test-sel-glyph-and-mq4-regressions (test-js-fn-param-and-snap-join-seals (test-js-dom-handle-and-snapshot-seals (test-js-lexer-classlist-coll-and-heap-seals (test-js-spec-and-url-seals (test-js-fuel-metering-seals (test-js-num-lit-and-methods-seals (test-js-str-tpl-escape-seals (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23)))))))))))))))))))))))
+         (p24 (test-js-noncallable-and-jbc-negzero-seals (test-sel-glyph-and-mq4-regressions (test-js-fn-param-and-snap-join-seals (test-js-dom-handle-and-snapshot-seals (test-js-lexer-classlist-coll-and-heap-seals (test-js-spec-and-url-seals (test-js-fuel-metering-seals (test-js-num-lit-and-methods-seals (test-js-str-tpl-escape-seals (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23))))))))))))))))))))))))
     (if (< p24 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p24) "/" (str p24) " regression checks PASSED\n")) 0))))
