@@ -1423,14 +1423,21 @@
   (if (null cs) rev
     (let* ((c (car cs)) (old (get rev c)))
       (xa-air-pwf-ptw-add-rev (cdr cs) caller (put rev c (cons caller (if (null old) nil old)))))))
+;; True when AIR-H function `fn` may act as a reverse-call IPA caller in `xa-air-pwf-ptw-scan-all` (even if PTW-masked).
+(def- xa-air-pwf-ptw-caller-p (fn) -> bool
+  (let* ((nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn)))
+    (and (vecp bs) (fx>= (vec-len bs) 1) (xa-air-v-has-attr-p at "loop-opt") (not (xa-air-v-has-attr-p at "entry"))
+         (not (xa-air-v-has-attr-p at "acr-preempt")) (not (xa-air-v-has-attr-p at "ffi-export"))
+         (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wasm-compact"))
+         (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf"))))))
 ;; Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts).
 (def xa-air-pwf-ptw-scan-all (fns all-m rev seeds)
   (if (null fns) (list all-m rev seeds)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t)))
-      (if (not (xa-air-pwf-ptw-elig-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
-        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) 0 nil))
-               (fb (car sr))
-               (is-seed (or (fx< fb 0) (fx>= fb 6) (and (fx>= fb 3) (xa-air-ptw-has-loop-p bs 0 (vec-len bs))))))
+      (if (not (xa-air-pwf-ptw-caller-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
+        (let* ((elig (xa-air-pwf-ptw-elig-p fn)) (bs (xa-air-fn-blocks fn))
+               (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) 0 nil)) (fb (car sr))
+               (is-seed (and elig (or (fx< fb 0) (fx>= fb 6) (and (fx>= fb 3) (xa-air-ptw-has-loop-p bs 0 (vec-len bs)))))))
           (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if is-seed (cons nm seeds) seeds)))))))
 ;; Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
 (def xa-air-pwf-ptw-bfs (wl rev all-m flm0 sel)
