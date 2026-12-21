@@ -2751,19 +2751,22 @@
                     (xa-air-term-src tm0) (xa-air-term-attrs tm0)))))
       (xa-air-r2u64-f61-apply blocks (fx+ b 1) nb blkidx edits aps head0 prep-m eapp
         (cons (xa-air-mk-blk b (xa-air-blk-name b0) nps iv1 tm1 (xa-air-blk-attrs b0)) acc)))))
-;; Zero-alloc precheck for `fit61-unbox`: true iff `blocks` contains `l.mul.ovf` or `(l.shl _ 3)`.
-(def- xa-air-r2u64-f61-has-cand-p ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64)) -> bool
+;; Zero-alloc O(N) `vt` precheck for `fit61-unbox`: true iff `blocks` contains `l.mul.ovf` or `(l.shl (l.sext|l.zext) 3)`.
+(def- xa-air-r2u64-f61-has-cand-p ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) vt) -> bool
   (cond ((fx< i ni)
-         (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)) (op (if (stringp o) o (str o))))
+         (let* ((ins (vec-ref iv i)) (o (vec-ref ins 2)) (op (if (stringp o) o (str o))))
            (if (or (equal op "l.mul.ovf")
-                   (and (equal op "l.shl") (let ((as (xa-air-inst-args ins))) (and (fx= (xa-list-len as) 2) (equal (nth 1 as) '(imm-i 3))))))
-             t (xa-air-r2u64-f61-has-cand-p blocks b nb iv (fx+ i 1) ni))))
+                   (and (equal op "l.shl") (let ((as (vec-ref ins 3)))
+                          (and (pairp as) (pairp (cdr as)) (null (cddr as)) (eq (xa-air-v-op-tag (car as)) 'var) (equal (cadr as) '(imm-i 3))
+                               (let ((ve (get vt (xa-air-v-op-arg1 (car as)))))
+                                 (and (pairp ve) (let ((vo (nth 5 ve))) (or (eq vo 'l.sext) (eq vo 'l.zext) (and (stringp vo) (or (equal vo "l.sext") (equal vo "l.zext")))))))))))
+             t (xa-air-r2u64-f61-has-cand-p blocks b nb iv (fx+ i 1) ni vt))))
         ((fx>= b nb) nil)
-        (t (let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-r2u64-f61-has-cand-p blocks (fx+ b 1) nb is 0 (vec-len is))))))
+        (t (let ((is (vec-ref (vec-ref blocks b) 4))) (xa-air-r2u64-f61-has-cand-p blocks (fx+ b 1) nb is 0 (vec-len is) vt)))))
 ;; Sub-pass 3: dominator-scoped `fit61` raw-i64 unboxing of `l.mul.ovf x 8` & `i32`/`u8` compare, select, phi & store loops.
 (def- xa-air-r2u64-fit61-unbox-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))) (if (or (fx= nb 0) (not (xa-air-r2u64-f61-has-cand-p blocks 0 nb (vec) 0 0))) fn
-      (let* ((blkidx (xa-air-fn-blkidx fn)) (valtbl (xa-air-fn-valtbl fn))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (valtbl (xa-air-fn-valtbl fn))) (if (or (fx= nb 0) (not (xa-air-r2u64-f61-has-cand-p blocks 0 nb (vec) 0 0 valtbl))) fn
+      (let* ((blkidx (xa-air-fn-blkidx fn))
              (pre (xa-air-r2u64-f61-prescan blocks 0 nb blkidx valtbl (map) (map) (map) (map) (map) (map) (map) (map) nil nil)))
         (if (not (nth 5 pre)) fn
           (let* ((pri (if (fx= nb 1) (list (map) (list 0) (put (map) 0 0)) (xa-air-opt-blks-pri-iv blocks blkidx)))

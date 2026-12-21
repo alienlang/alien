@@ -576,7 +576,7 @@
             (xa-air-opt-licm-st-check (and (null (xa-air-v-get-attr bm "bmask"))
                                            (not (null (xa-air-v-get-attr bm "pure"))))
               "ipa-drop-bmask"))
-          (append (xa-air-ipa-ret-selftest) (xa-air-opt-ipa-inc-parity-selftest)))))))
+          (append (xa-air-ipa-ret-selftest) (append (xa-air-opt-ipa-inc-parity-selftest) (xa-air-opt-vt-budget-multi-dst-selftest))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -3736,5 +3736,78 @@
         (xa-air-opt-licm-st-check (and (pairp r-alt32) (cdr r-alt32) (null (xa-air-opt-ipa-inc-fn-rng (car r-alt32) "ev")))
           "ipa-inc-parity-astra-alt32-widen")
         (xa-air-opt-licm-st-check (and (pairp r-par) (cdr r-par) (equal sk-r (cons 10 20))) "ipa-inc-parity-par34-pmap"))
+      nil)))
+
+;; Build `n` 4-result call instructions `(d_{i}_0..3) = (call (sym f))` for multi-result `vt` budget regression.
+(def- xa-air-opt-st-mk-mdst-insts ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((s (str i))
+           (ds (list (list (cat "m" s "_0") "val") (list (cat "m" s "_1") "val")
+                     (list (cat "m" s "_2") "val") (list (cat "m" s "_3") "val"))))
+      (xa-air-opt-st-mk-mdst-insts (fx+ i 1) n (cons (xa-air-mk-inst ds "call" (list '(imm-sym "f")) nil nil nil) acc)))))
+
+;; Build `nb` trivial blocks `b0..b{nb-1}` (with `b0` holding `iv0`), returning `(vec-of-blocks)`.
+(def- xa-air-opt-st-mk-blks ((b i64) (nb i64) (iv0 vec) acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-opt-st-mk-blks (fx+ b 1) nb iv0
+      (cons (xa-air-mk-blk b (cat "b" (str b)) nil (if (fx= b 0) iv0 (vec)) (xa-air-mk-term "ret" nil nil nil) nil) acc))))
+
+;; Build a new block vector derived from `oblks` with block `0` replaced by `blk0` (preserving all other block identities).
+(def- xa-air-opt-st-replace-b0 ((oblks vec) blk0 (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-opt-st-replace-b0 oblks blk0 (fx+ i 1) n (cons (if (fx= i 0) blk0 (vec-ref oblks i)) acc))))
+
+;; Build `n` synthetic block parameters `p0..p{n-1}` for large-param-list early-exit budget verification.
+(def- xa-air-opt-st-mk-params ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (xa-air-opt-st-mk-params (fx+ i 1) n (cons (list (cat "p" (str i)) "val") acc))))
+
+;; Verify `xa-air-opt-vt-budget-ok-p`, `xa-air-opt-vt-diff-fn`, and `xa-air-opt-vt-diff-ex` accept below-budget multi-result
+;; edits and reject above-budget 64x4-result edits and oversized param lists (preserving block-name identity).
+;; Also verify `xa-pass2-raw-loop` (`.text`) emits executable NOPs and respects explicit `(267 k)` pad counts, while
+;; `xa-pass2-data-loop` (`.data`) zero-fills `align64` padding.
+(def xa-air-opt-vt-budget-multi-dst-selftest ()
+  (let* ((iv64 (xa-air-opt-st-mk-mdst-insts 0 64 nil))
+         (iv1 (xa-air-opt-st-mk-mdst-insts 0 1 nil))
+         (oblks (xa-air-opt-st-mk-blks 0 10 iv64 nil))
+         (b0 (vec-ref oblks 0))
+         (b0-name (vec-ref b0 2))
+         (b0-empty (xa-air-mk-blk 0 b0-name nil (vec) (vec-ref b0 5) nil))
+         (nblks-64 (xa-air-opt-st-replace-b0 oblks b0-empty 0 10 nil))
+         (fn64 (xa-air-opt-rebuild-fn (xa-air-mk-fn "f64" nil nil nil nil oblks nil nil nil nil) oblks))
+         (ovt64 (xa-air-fn-valtbl fn64)) (ovo64 (xa-air-fn-valord fn64)) (obi64 (xa-air-fn-blkidx fn64))
+         (chgd64 (list (list 0 b0 b0-empty)))
+         (rej64-p (not (xa-air-opt-vt-budget-ok-p chgd64 oblks nblks-64 10 10 10 1 12 256)))
+         (rej64-fn (eq (xa-air-opt-vt-diff-fn oblks nblks-64 ovt64 ovo64 obi64 t) 'full))
+         (rej64-ex (eq (xa-air-opt-vt-diff-ex oblks nblks-64 ovt64 obi64) 'full))
+         ;; Below-budget control: same block-name identity, replacing 1 four-result call (work = 5 <= 64) MUST be accepted.
+         (oblks1 (xa-air-opt-st-mk-blks 0 10 iv1 nil))
+         (b0-1 (vec-ref oblks1 0))
+         (b0-1e (xa-air-mk-blk 0 (vec-ref b0-1 2) nil (vec) (vec-ref b0-1 5) nil))
+         (nblks-1 (xa-air-opt-st-replace-b0 oblks1 b0-1e 0 10 nil))
+         (fn1 (xa-air-opt-rebuild-fn (xa-air-mk-fn "f1" nil nil nil nil oblks1 nil nil nil nil) oblks1))
+         (ovt1 (xa-air-fn-valtbl fn1)) (ovo1 (xa-air-fn-valord fn1)) (obi1 (xa-air-fn-blkidx fn1))
+         (chgd1 (list (list 0 b0-1 b0-1e)))
+         (acc1-p (xa-air-opt-vt-budget-ok-p chgd1 oblks1 nblks-1 10 10 10 1 12 4))
+         (acc1-fn (not (eq (xa-air-opt-vt-diff-fn oblks1 nblks-1 ovt1 ovo1 obi1 t) 'full)))
+         (acc1-ex (not (eq (xa-air-opt-vt-diff-ex oblks1 nblks-1 ovt1 obi1) 'full)))
+         ;; Oversized parameter list control: 150 params vs wlim=64 MUST reject via bounded list counter.
+         (b0-bigp (xa-air-mk-blk 0 b0-name (xa-air-opt-st-mk-params 0 150 nil) (vec) (vec-ref b0 5) nil))
+         (nblks-bp (xa-air-opt-st-replace-b0 oblks b0-bigp 0 10 nil))
+         (rej-bp (not (xa-air-opt-vt-budget-ok-p (list (list 0 b0-empty b0-bigp)) nblks-64 nblks-bp 10 10 10 1 12 0)))
+         ;; `.text` align64 (267) must emit NOPs (never 0x00) and honor explicit `(267 3)` pad count; `.data` must zero-fill.
+         (t-auto (xa-chunks-to-bytes (reverse (xa-pass2-raw-loop (list (list 267)) 16 4194304 nil nil))))
+         (t-exp3 (xa-chunks-to-bytes (reverse (xa-pass2-raw-loop (list (list 267 3)) 16 4194304 nil nil))))
+         (d-auto (xa-chunks-to-bytes (reverse (xa-pass2-data-loop (list (list 267)) 16 4194304 nil nil))))
+         (ok-a64 (and (fx= (len t-auto) 48) (not (fx= (byte t-auto 0) 0))
+                      (fx= (len t-exp3) 3) (fx= (byte t-exp3 0) 15) (fx= (byte t-exp3 1) 31) (fx= (byte t-exp3 2) 0)
+                      (fx= (len d-auto) 48) (fx= (byte d-auto 0) 0) (fx= (byte d-auto 47) 0))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check (and acc1-p acc1-fn acc1-ex) "vt-budget-multi-dst-accept-1x4")
+            (xa-air-opt-licm-st-check (and rej64-p rej64-fn rej64-ex) "vt-budget-multi-dst-reject-64x4")
+            (xa-air-opt-licm-st-check rej-bp "vt-budget-bounded-param-reject-150")
+            (xa-air-opt-licm-st-check ok-a64 "pass2-align64-text-nop-exp3-and-data-zero"))
       nil)))
 

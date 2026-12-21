@@ -762,7 +762,13 @@
 ;; returning raw `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
 (def- xa-be-a64-elf-rt-plan-ext (uses-jit-p refs u-all roots bclo-refs cmod cli-main-p daemon-p)
   (if uses-jit-p
-    (xa-air-rt-full-raw-and-lbl-map-for (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod)))
+    (let ((raw (xa-air-rt-full-raw-and-lbl-map-for (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod)))))
+      (if (and daemon-p (xa-cmod-compiler-host-p cmod))
+        (list (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 raw))
+              (cons (xa-comp-rt-host-crp-rform) (xa-comp-rt-drop-rform (nth 1 raw) "rt_w1s_compile_run_p" nil))
+              (nth 2 raw)
+              (nth 3 raw))
+        raw))
     (let* ((extra-roots0 (if cli-main-p roots (xa-air-m4b-unbacked-jit-roots refs bclo-refs roots t)))
            (extra-roots (if (xa-cmod-otel-p cmod)
                           (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") extra-roots0)
@@ -810,7 +816,9 @@
 ;; Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the
 ;; fused parallel pipeline for >=64 definitions.
 (def xa-be-a64-build-elf-from-cmod (cmod prof) (!jit !io !try)
-  (xa-be-a64-build-elf-from-cmod-tgt (xa-be-a64-cmod-with-tgt cmod) prof))
+  (xa-be-a64-build-elf-from-cmod-tgt
+    (xa-cmod-with-compiler-host (xa-be-a64-cmod-with-tgt cmod) (xa-cli-compiler-host-p))
+    prof))
 
 ;; `cmod` naming the AArch64 Linux target when its options name none, so target checks made while lowering (such as
 ;; the raw `f64` argument register budget of xa-air-l-rcc-fp-cap) see the ISA being compiled.
