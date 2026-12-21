@@ -1365,7 +1365,7 @@ verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-l
 
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
 SAN_STRICT_FLAG ?=
-test-sanitizers: build/alien-compiler build/alien build/alien-run
+test-sanitizers: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_sanitizers_test.aln $(SAN_STRICT_FLAG)
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.

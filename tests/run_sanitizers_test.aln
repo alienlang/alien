@@ -206,6 +206,15 @@
              "--out-obj" (sh/path-join wd "mlm_rt_speech_e2e.o"))
        nil nil 300))
 
+;; Compile job for the freestanding Typed Alien-S ml/train arena leaves (shared across sanitizer tiers).
+(def- at-arena-leaves-spec ((wd str)) -> any
+  (vec "ml/train at_arena_leaves.o build"
+       (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+             "--src" "ext/ml/train/at_arena_leaves.aln" "--quoted-def" "xa-at-arena-leaves-src"
+             "--out" (sh/path-join wd "at_arena_leaves.o")
+             "--alien" "build/alien" "--verifier" "build/alien-ir-verify")
+       nil nil 300))
+
 ;; The db_mobile native C11 core & POSIX conformance suite sources (linked with pure-Alien host_codec_native.o).
 (def- dbm-core-srcs ((wd str)) -> (list str)
   (list "ext/db_mobile/core/adm_crc32c_simd.c" "ext/db_mobile/core/adm_store_posix.c"
@@ -617,7 +626,8 @@
                   ((eq kind 'link)
                    (cons (vec (cat (tier-name t0) " ml/train host-whitebox build")
                               (append (tier-base t0)
-                                      (list "-pedantic" "-Iext/ml/train" "ext/ml/train/test_at_host_whitebox.c" "-lm"
+                                      (list "-pedantic" "-Iext/ml/train" "ext/ml/train/test_at_host_whitebox.c"
+                                            (sh/path-join wd "at_arena_leaves.o") "-lm"
                                             "-o" (art wd t0 "at_host_whitebox")))
                               nil nil 120)
                    (cons (vec (cat (tier-name t0) " db_mobile c_store_conformance_test build")
@@ -678,7 +688,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (cons (mlm-rt-vision-spec wd) (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil)))))))))))
+  (let ((cbad (run-phase (cons (at-arena-leaves-spec wd) (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (cons (mlm-rt-vision-spec wd) (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
