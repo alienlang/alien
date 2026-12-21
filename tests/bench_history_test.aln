@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import sjson :as j)
+(import bench_history_cohort_helpers :as bhc)
 
 ;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
 (def- ws-byte-p ((b i64)) -> bool
@@ -114,7 +115,7 @@
     ((fx> (byte a i) (byte b i)) nil)
     (t (str-le-loop a b (fx+ i 1) na nb))))
 
-;; Validates every JSONL line in lines for Schema v1 envelope, chronological order, and round-trip encode.
+;; Validates every JSONL line in lines for Schema v1 (or v2 for perf_guard) envelope, order, and round-trip encode.
 (def- verify-jsonl-lines ((lines (list str)) (want-kind str) (prev-ts str) (cnt i64)) -> i64
   (if (null lines)
     cnt
@@ -125,22 +126,29 @@
           (if (not (and (eq (car d) 'ok) (mapp (cdr d))))
             -1
             (let* ((m (cdr d))
-                   (sc (j/jget-int m "schema" -1))
+                   (sc-raw (get m "schema"))
+                   (sc (if (fixnump sc-raw) sc-raw -1))
                    (kd (j/jget-str m "kind" ""))
                    (ts (j/jget-str m "ts_utc" ""))
                    (sh (j/jget-str m "sha" ""))
                    (cm (j/jget-str m "commit" ""))
                    (hp (j/jget-str m "host_profile" ""))
-                   (rt (j/decode (j/encode m))))
-              (if (and (fx= sc 1)
+                   (rt (j/decode (j/encode m)))
+                   (sc-ok (or (fx= sc 1) (and (equal want-kind "perf_guard") (fx= sc 2))))
+                   (stats-ok (if (fx= sc 1)
+                               (and (mapp (get m "best"))
+                                    (mapp (get m "delta_vs_prev_pct"))
+                                    (mapp (get m "delta_vs_best_pct")))
+                               (and (or (not (has m "best")) (mapp (get m "best")))
+                                    (or (not (has m "delta_vs_prev_pct")) (mapp (get m "delta_vs_prev_pct")))
+                                    (or (not (has m "delta_vs_best_pct")) (mapp (get m "delta_vs_best_pct")))))))
+              (if (and sc-ok
                        (equal kd want-kind)
                        (fx>= (len ts) 19)
                        (fx= (len sh) 10)
                        (fx= (len cm) 40)
                        (fx> (len hp) 0)
-                       (mapp (get m "best"))
-                       (mapp (get m "delta_vs_prev_pct"))
-                       (mapp (get m "delta_vs_best_pct"))
+                       stats-ok
                        (str-le-loop prev-ts ts 0 (len prev-ts) (len ts))
                        (eq (car rt) 'ok)
                        (equal (j/encode (cdr rt)) (j/encode m)))
@@ -1068,14 +1076,6 @@
     (map)
     (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "metrics" (map)) mname (map))))
 
-;; Counts metrics in obj.debt_bank.metrics belonging to bucket bname.
-(def- (count-db-bucket-loop v) ((mmap (map str v)) (ks (list str)) (bname str) (acc i64)) -> i64
-  (if (null ks)
-    acc
-    (let* ((ent (j/jget-map mmap (car ks) (map)))
-           (b (j/jget-str ent "bucket" "")))
-      (count-db-bucket-loop mmap (cdr ks) bname (if (equal b bname) (fx+ acc 1) acc)))))
-
 ;; Tests Wave 3 R2 Debt-Bank: exact 5 buckets, exclusions, o2_emitted_size .bytes breach,
 ;; gc_alloc zero_locked + peak_live_bytes, fallback source, and 1e-200->1e200 overflow-safe ln.
 (def- test-debt-bank-buckets-and-math ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
@@ -1848,76 +1848,6 @@
       (chk "W3-41: tiny distinct user rebase ra=1.0000000000005 + rb=1.20 fails closed without op=merge_bridge (clean & dirty)"
            (and (fx= (at sc-tmc 0) 2) (fx= (at sc-tmd 0) 2))))))
 
-;; Tests Wave 3 R2 real budgets.json 5-bucket counts (57/3/37/21/8), workload_sha emission, and -O1 == -O2 == --gc-size 65536 parity.
-(def- test-debt-bank-coverage-and-parity ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
-  (let* (;; 1) Real budgets.json live_run row verifies exact 5-bucket coverage (57 / 3 / 37 / 21 / 8 = 126)
-         (pg-raw (or (sh/read-file-or (sh/path-join repo "bench/history/perf_guard.jsonl") "") ""))
-         (pg-lines (split-lines pg-raw))
-         (last-bf (last-nonempty-line pg-lines ""))
-         (dec-bf (j/decode last-bf))
-         (live-from-bf
-           (if (and (eq (car dec-bf) 'ok) (mapp (cdr dec-bf)))
-             (j/encode (put (put (put (cdr dec-bf) "schema" 2) "source" "live_run") "parent_shas" (vec)))
-             ""))
-         (sc-cov (run-scenario repo bin tmp "w3_cov126" "" (cat live-from-bf "\n") ""))
-         (cov-mm (j/jget-map (j/jget-map (at sc-cov 1) "debt_bank" (map)) "metrics" (map)))
-         (cov-ks (map-keys cov-mm))
-         ;; 2) Real workload_sha emission on --backfill (legacy vs workloads) and --record --perf-guard-json (schema 2)
-         (w-dir (sh/path-join tmp "w3_wsha_git"))
-         (_w0 (init-r5-repo repo w-dir))
-         (bg-leg "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000}}]}")
-         (bg-wl "{\"workloads\":{\"b.aln\":\"2222\",\"a.aln\":\"1111\"},\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000}}]}")
-         (_w1 (commit-r5-file repo w-dir "bench/perf_guard/budgets.json" bg-leg "2026-10-01T00:00:00Z" "c1 legacy"))
-         (_w2 (commit-r5-file repo w-dir "bench/perf_guard/budgets.json" bg-wl "2026-10-02T00:00:00Z" "c2 workloads"))
-         (bf-w (run-in repo w-dir (list bin "--backfill" "--force" "--root" w-dir)))
-         (rec-fb (rec-v2-at repo w-dir bin (sh/path-join tmp "w3_v2_fb.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
-         (_w5 (commit-r5-file repo w-dir "notes.txt" "x\n" "2026-10-03T00:00:00Z" "c3"))
-         (rec-ex (rec-v2-at repo w-dir bin (sh/path-join tmp "w3_v2_ex.json") "\"workload_sha\":\"deadbeef1234\",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":1000,\"new_base\":1000}}" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1020}]"))
-         (pg-wraw (or (sh/read-file-or (sh/path-join w-dir "bench/history/perf_guard.jsonl") "") ""))
-         (chk-wex (run-in repo w-dir (list bin "--check" "--report-only" "--root" w-dir "--json")))
-         (wex-m (get-db-metric (decode-stdout chk-wex) "compile.mini_o2_x64.insns"))
-         ;; 3) True -O1 == -O2 == --gc-size 65536 compiled binary parity on BOTH live repo and live_run Debt-Bank ledger
-         (bin-o2 (sh/path-join tmp "bench_history_o2"))
-         (bin-gc (sh/path-join tmp "bench_history_gc64k"))
-         (built-o2 (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O2" "--lib-dir" "lib"
-                                           "--file" "tools/scripts/bench_history.aln" "--bin" bin-o2)))
-         (built-gc (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O1" "--gc-size" "65536"
-                                           "--lib-dir" "lib" "--file" "tools/scripts/bench_history.aln" "--bin" bin-gc)))
-         (j-o1 (run-in repo repo (list bin "--check" "--report-only" "--root" repo "--json")))
-         (j-o2 (run-in repo repo (list bin-o2 "--check" "--report-only" "--root" repo "--json")))
-         (j-gc (run-in repo repo (list bin-gc "--check" "--report-only" "--root" repo "--json")))
-         (cov-dir (sh/path-join tmp "w3_cov126"))
-         (c-o1 (run-in repo repo (list bin "--check" "--report-only" "--root" cov-dir "--json")))
-         (c-o2 (run-in repo repo (list bin-o2 "--check" "--report-only" "--root" cov-dir "--json")))
-         (c-gc (run-in repo repo (list bin-gc "--check" "--report-only" "--root" cov-dir "--json")))
-         (live-db (let ((o (decode-stdout j-o1))) (if (null o) (map) (j/jget-map o "debt_bank" (map))))))
-    (->> fails
-      (chk "W3-16: exact 5-bucket partition against real budgets.json covers 57/3/37/21/8 = 126 Debt-Bank metrics"
-           (and (fx= (at sc-cov 0) 0)
-                (fx= (count-db-bucket-loop cov-mm cov-ks "o2_compile_time" 0) 57)
-                (fx= (count-db-bucket-loop cov-mm cov-ks "compiler_size" 0) 3)
-                (fx= (count-db-bucket-loop cov-mm cov-ks "o2_emitted_size" 0) 37)
-                (fx= (count-db-bucket-loop cov-mm cov-ks "peak_rss" 0) 21)
-                (fx= (count-db-bucket-loop cov-mm cov-ks "gc_alloc" 0) 8)
-                (fx= (len cov-mm) 126)))
-      (chk "W3-17: --backfill and --record emit exact SHA-256 workload_sha and schema 2 live_run rows"
-           (and (fx= (at bf-w 0) 0) (fx= (at rec-fb 0) 0) (fx= (at rec-ex 0) 0)
-                (str-contains pg-wraw "\"workload_sha\":\"legacy\"")
-                (str-contains pg-wraw "\"source\":\"budgets_backfill\",\"ts_utc\":\"2026-10-02T00:00:00Z\",\"workload_sha\":\"0bb1f1a16cbd\"")
-                (str-contains pg-wraw "\"schema\":2")
-                (str-contains pg-wraw "\"source\":\"live_run\",\"ts_utc\":\"2026-10-02T00:00:00Z\",\"workload_sha\":\"0bb1f1a16cbd\"")
-                (equal (j/jget-str wex-m "workload_sha" "") "deadbeef1234")))
-      (chk "W3-18: true -O1 == -O2 == --gc-size 65536 compiled binary parity on live repo and 126-metric live_run Debt-Bank"
-           (and (fx= (at built-o2 0) 0) (fx= (at built-gc 0) 0)
-                (fx= (at j-o1 0) 0) (fx= (at j-o2 0) 0) (fx= (at j-gc 0) 0)
-                (fx= (at c-o1 0) 0) (fx= (at c-o2 0) 0) (fx= (at c-gc 0) 0)
-                (fx= (j/jget-int live-db "schema" -1) 1)
-                (equal (j/jget-str live-db "debt_source" "") "fallback")
-                (equal (at j-o1 1) (at j-o2 1))
-                (equal (at j-o1 1) (at j-gc 1))
-                (equal (at c-o1 1) (at c-o2 1))
-                (equal (at c-o1 1) (at c-gc 1)))))))
-
 ;; Returns the last non-empty trimmed line in xs, or acc if none.
 (def- last-nonempty-line ((xs (list str)) (acc str)) -> str
   (if (null xs)
@@ -1943,8 +1873,9 @@
         (chk "bench_history.aln compiles cleanly with --strict-types --verify-ir -O1" (fx= (at built 0) 0))
         (chk "alien-run --help succeeds" (and (fx= (at help-run 0) 0) (str-contains (at help-run 1) "--backfill")))
         (chk "missing mode flag returns usage exit code 2" (fx= (at bad-cli 0) 2))
-        (chk "live bench/history/*.jsonl pass Schema v1 round-trip and chronological order"
-             (and (fx> c-live 0) (fx> s-live 0) (fx> p-live 0)))
+        (chk "live bench/history/*.jsonl pass Schema v1/v2 round-trip and chronological order"
+             (and (fx> c-live 0) (fx> s-live 0) (fx> p-live 0)
+                  (fx= (verify-jsonl-lines (list "{\"schema\":999999999999999999999999999999,\"kind\":\"perf_guard\"}") "perf_guard" "" 0) -1)))
         (chk "live --check exits 0 or 1 with valid JSON"
              (and (or (fx= (at live-chk 0) 0) (fx= (at live-chk 0) 1))
                   (mapp (decode-stdout live-chk))))
@@ -1969,7 +1900,8 @@
       (test-debt-bank-r5-seal repo bin tmp)
       (test-debt-bank-r6-seal repo bin tmp)
       (test-debt-bank-r7-seal repo bin tmp)
-      (test-debt-bank-coverage-and-parity repo bin tmp))))
+      (bhc/test-debt-bank-coverage-and-parity repo bin tmp)
+      (bhc/test-cohort-bridge-cli repo bin tmp))))
 
 ;; Entry point executing all bench_history verification checks inside an isolated temp directory.
 (def main () -> str (!io !fs !exec !try)
@@ -1979,7 +1911,7 @@
                     (run-all-checks repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 104 checks")
+        (print "BENCH_HISTORY_TESTS_PASSED 118 checks")
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
         (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))
