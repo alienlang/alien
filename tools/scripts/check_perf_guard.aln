@@ -1,17 +1,19 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/check_perf_guard.aln -- Alien Perf-Guard v3.0 CLI entrypoint and orchestrator.
 ;;;
-;;; Modularized across tools/scripts/perf_guard/{catalog,formats,bloat,measure,verdict,report,selftest}.aln.
+;;; Modularized across tools/scripts/perf_guard/{catalog,formats,bloat,measure,verdict,report,selftest,tradeoff,tradeoff_score,tradeoff_selftest}.aln.
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln [--quick | --full [--heavy]]
 ;;;     [--stage2-solo] [--ratchet] [--budgets <path>] [--json-out <path>] [--baseline <report.json>]
 ;;;     [--check-budget-diff <base-ref>] [--compare <base.json> <head.json>]
+;;;     [--score-tradeoff --tradeoff-base <base.json> --tradeoff-head <head.json>
+;;;       [--tradeoff-policy-ref <ref|WORKTREE>] [--debt-json <path>] [--scope <general|single-target|narrow>]
+;;;       [--flip-row <metric> --flip-pct <pct>] [--advisory] [--json-out <path>]]
 ;;;     [--strict-new] [--strict-profile | --require-profile] [--allow-unbudgeted]
 ;;;     [--cpus <list>] [--jobs <n>] [--only <substr>] [--no-perf] [--no-valgrind] [--keep-work]
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --self-test
 ;;;
 ;;; Exit status: 0 pass (warnings allowed), 1 regression/policy violation, 2 harness or config error.
-
 (import sh :as sh)
 (import str :as s)
 (import sjson :as js)
@@ -22,1576 +24,1181 @@
 (import perf_guard.verdict :as pgv)
 (import perf_guard.report :as pgr)
 (import perf_guard.selftest :as pgst)
-
+(import perf_guard.tradeoff :as pgt)
+(import perf_guard.tradeoff_score :as pgts)
+(import perf_guard.tradeoff_selftest :as pgtst)
 ;; ===========================================================================
 ;; CLI options and validation
 ;; ===========================================================================
-
 ;; Default CLI option map.
-(def- default-opts () -> any
-  (map "mode" "quick" "budgets" "bench/perf_guard/budgets.json" "ratchet" nil "json-out" ""
+(def- default-opts () -> any (map "mode" "quick" "budgets" "bench/perf_guard/budgets.json" "ratchet" nil "json-out" ""
        "baseline" "" "check-budget-diff" "" "compare-base" "" "compare-head" "" "awfy-dir" "" "mini-file" ""
+       "score-tradeoff" nil "tradeoff-base" "" "tradeoff-head" "" "tradeoff-policy" "bench/perf_guard/tradeoff.json"
+       "tradeoff-policy-ref" "origin/main" "head-budgets" "" "debt-json" "" "scope" "general" "subject" ""
+       "flip-row" "" "flip-pct" "" "advisory" nil "sec-xfer-proof" ""
+       "waive" "" "sec-xfer" "" "bkt-exempt" "" "g1-exempt" "" "has-tradeoff-trailer" nil "has-budget-raise" nil
+       "maint-approvals" nil "perf-exempts" nil "perf-confirms" nil "reviewed-bys" nil "budget-raises" nil
        "strict-new" nil "strict-profile" nil "strict-requested" nil "allow-unbudgeted" nil "skip-workload-check" nil
-       "cpus" "" "jobs" 0 "only" "" "no-perf" nil "no-valgrind" nil "keep" nil
-       "self-test" nil "heavy" nil "error" ""))
-
+       "cpus" "" "jobs" 0 "only" "" "no-perf" nil "no-valgrind" nil "keep" nil "self-test" nil "heavy" nil "error" ""))
 ;; True when t0 is a decimal integer in 1..32.
-(def- jobs-ok-p ((t0 str)) -> bool
-  (let ((a (pgm/scan-uint t0 0 0 0)))
+(def- jobs-ok-p ((t0 str)) -> bool (let ((a (pgm/scan-uint t0 0 0 0)))
     (and (fx> (len t0) 0) (fx<= (len t0) 2) (fx= (at a 2) (len t0)) (fx>= (at a 0) 1) (fx<= (at a 0) 32))))
-
 ;; Parses argv list into options map ("error" set on invalid CLI).
-(def- parse-args ((as (list str)) (o any)) -> any
-  (cond
-    ((null as) o)
-    ((equal (car as) "--quick") (parse-args (cdr as) (put o "mode" "quick")))
-    ((equal (car as) "--full") (parse-args (cdr as) (put o "mode" "full")))
-    ((equal (car as) "--heavy") (parse-args (cdr as) (put o "heavy" t)))
-    ((equal (car as) "--stage2-solo") (parse-args (cdr as) (put o "stage2-solo" t)))
-    ((equal (car as) "--ratchet") (parse-args (cdr as) (put o "ratchet" t)))
-    ((equal (car as) "--no-perf") (parse-args (cdr as) (put o "no-perf" t)))
-    ((equal (car as) "--no-valgrind") (parse-args (cdr as) (put o "no-valgrind" t)))
-    ((equal (car as) "--keep-work") (parse-args (cdr as) (put o "keep" t)))
-    ((equal (car as) "--self-test") (parse-args (cdr as) (put o "self-test" t)))
+(def- parse-args ((as (list str)) (o any)) -> any (cond ((null as) o) ((equal (car as) "--quick") (parse-args (cdr as) (put o "mode" "quick")))
+    ((equal (car as) "--full") (parse-args (cdr as) (put o "mode" "full"))) ((equal (car as) "--heavy") (parse-args (cdr as) (put o "heavy" t)))
+    ((equal (car as) "--stage2-solo") (parse-args (cdr as) (put o "stage2-solo" t))) ((equal (car as) "--ratchet") (parse-args (cdr as) (put o "ratchet" t)))
+    ((equal (car as) "--no-perf") (parse-args (cdr as) (put o "no-perf" t))) ((equal (car as) "--no-valgrind") (parse-args (cdr as) (put o "no-valgrind" t)))
+    ((equal (car as) "--keep-work") (parse-args (cdr as) (put o "keep" t))) ((equal (car as) "--self-test") (parse-args (cdr as) (put o "self-test" t)))
+    ((equal (car as) "--score-tradeoff") (parse-args (cdr as) (put o "score-tradeoff" t)))
+    ((equal (car as) "--advisory") (parse-args (cdr as) (put o "advisory" t)))
+    ((equal (car as) "--has-tradeoff-trailer") (parse-args (cdr as) (put o "has-tradeoff-trailer" t)))
+    ((equal (car as) "--has-budget-raise") (parse-args (cdr as) (put o "has-budget-raise" t)))
     ((equal (car as) "--strict-new") (parse-args (cdr as) (put (put o "strict-new" t) "strict-requested" t)))
     ((or (equal (car as) "--strict-profile") (equal (car as) "--require-profile"))
-     (parse-args (cdr as) (put (put (put o "strict-profile" t) "strict-new" t) "strict-requested" t)))
-    ((equal (car as) "--allow-unbudgeted")
+     (parse-args (cdr as) (put (put (put o "strict-profile" t) "strict-new" t) "strict-requested" t))) ((equal (car as) "--allow-unbudgeted")
      (parse-args (cdr as) (put (put (put o "allow-unbudgeted" t) "strict-profile" nil) "strict-new" nil)))
-    ((equal (car as) "--skip-workload-check")
-     (parse-args (cdr as) (put o "skip-workload-check" t)))
-    ((and (equal (car as) "--compare") (pairp (cdr as)) (pairp (cdr (cdr as))))
-     (let ((a1 (car (cdr as)))
-           (a2 (car (cdr (cdr as)))))
-       (if (or (equal a1 "") (equal a2 "") (s/starts-with a1 "--") (s/starts-with a2 "--"))
-         (put o "error" "--compare needs two non-empty report paths")
-         (parse-args (cdr (cdr (cdr as)))
-                     (put (put o "compare-base" a1) "compare-head" a2)))))
+    ((equal (car as) "--skip-workload-check") (parse-args (cdr as) (put o "skip-workload-check" t)))
+    ((and (equal (car as) "--compare") (pairp (cdr as)) (pairp (cdr (cdr as)))) (let ((a1 (car (cdr as))) (a2 (car (cdr (cdr as)))))
+       (if (or (equal a1 "") (equal a2 "") (s/starts-with a1 "--") (s/starts-with a2 "--")) (put o "error" "--compare needs two non-empty report paths")
+         (parse-args (cdr (cdr (cdr as))) (put (put o "compare-base" a1) "compare-head" a2)))))
     ((and (equal (car as) "--jobs") (pairp (cdr as)) (not (jobs-ok-p (car (cdr as)))))
      (put o "error" (cat "--jobs needs an integer in 1..32, got " (car (cdr as)))))
-    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir" "--mini-file"))
+    ((and (pgc/member-str (car as) (list "--maintainer-approval" "--perf-exempt" "--perf-exempt-confirmed" "--reviewed-by" "--budget-raise"))
+          (pairp (cdr as))) (let* ((fl (car as)) (v (car (cdr as))) (k (cond ((equal fl "--maintainer-approval") "maint-approvals")
+                     ((equal fl "--perf-exempt") "perf-exempts") ((equal fl "--perf-exempt-confirmed") "perf-confirms")
+                     ((equal fl "--budget-raise") "budget-raises") (t "reviewed-bys"))))
+       (if (or (equal v "") (s/starts-with v "--")) (put o "error" (cat fl " needs a non-empty value"))
+         (parse-args (cdr (cdr as)) (put o k (cons v (get o k)))))))
+    ((and (pgc/member-str (car as) (list "--budgets" "--head-budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only"
+                                         "--awfy-dir" "--mini-file" "--tradeoff-base" "--tradeoff-head" "--tradeoff-policy"
+                                         "--tradeoff-policy-ref" "--debt-json" "--scope" "--subject" "--flip-row" "--flip-pct"
+                                         "--sec-xfer-proof" "--waive" "--sec-xfer" "--bkt-exempt" "--g1-exempt"))
           (pairp (cdr as)) (or (equal (car (cdr as)) "") (s/starts-with (car (cdr as)) "--")))
      (put o "error" (cat (car as) " needs a non-empty value, got \"" (car (cdr as)) "\"")))
-    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir" "--mini-file" "--jobs"))
-          (pairp (cdr as)))
-     (let ((k (sub (car as) 2 (len (car as)))))
-       (parse-args (cdr (cdr as))
+    ((and (pgc/member-str (car as) (list "--budgets" "--head-budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only"
+                                         "--awfy-dir" "--mini-file" "--jobs" "--tradeoff-base" "--tradeoff-head"
+                                         "--tradeoff-policy" "--tradeoff-policy-ref" "--debt-json" "--scope" "--subject"
+                                         "--flip-row" "--flip-pct" "--sec-xfer-proof" "--waive" "--sec-xfer" "--bkt-exempt" "--g1-exempt"))
+          (pairp (cdr as))) (let ((k (sub (car as) 2 (len (car as))))) (parse-args (cdr (cdr as))
                    (put o k (if (equal k "jobs") (at (pgm/scan-uint (car (cdr as)) 0 0 0) 0) (car (cdr as)))))))
     (t (put o "error" (cat "unknown or incomplete argument: " (car as))))))
-
 ;; Canonical resolved path of p using realpath -m -z when available.
-(def- canon-path ((p str)) -> str (!fs-ro !exec !try)
-  (let* ((r (sh/exec-cmd (list "realpath" "-m" "-z" "--" p) ""))
-         (o (at r 1))
-         (n (len o)))
+(def- canon-path ((p str)) -> str (!fs-ro !exec !try) (let* ((r (sh/exec-cmd (list "realpath" "-m" "-z" "--" p) "")) (o (at r 1)) (n (len o)))
     (if (and (fx= (at r 0) 0) (fx> n 1) (fx= (at o (fx- n 1)) 0)) (sub o 0 (fx- n 1)) (sh/abs-path p))))
-
 ;; True when a and b refer to the same path.
-(def- same-file-p ((a str) (b str)) -> bool (!fs-ro !exec !try)
-  (and (not (equal a ""))
+(def- same-file-p ((a str) (b str)) -> bool (!fs-ro !exec !try) (and (not (equal a ""))
        (or (equal (sh/abs-path a) (sh/abs-path b)) (equal (canon-path a) (canon-path b)))))
-
 ;; Strictly resolves canonical existing path via realpath -e -z; returns "" on any error (ELOOP/EACCES/ENOENT).
-(def- strict-canon-path ((p str)) -> str (!fs-ro !exec !try)
-  (let ((tr (xa-try (lambda () -> any (sh/exec-cmd (list "realpath" "-e" "-z" "--" p) "")))))
-    (if (not (eq (at tr 0) 'ok))
-      ""
-      (let* ((r (at tr 1))
-             (o (at r 1))
-             (n (len o)))
+(def- strict-canon-path ((p str)) -> str (!fs-ro !exec !try) (let ((tr (xa-try (lambda () -> any (sh/exec-cmd (list "realpath" "-e" "-z" "--" p) "")))))
+    (if (not (eq (at tr 0) 'ok)) "" (let* ((r (at tr 1)) (o (at r 1)) (n (len o)))
         (if (and (fx= (at r 0) 0) (fx> n 1) (fx= (at o (fx- n 1)) 0)) (sub o 0 (fx- n 1)) "")))))
-
 ;; Caught directory / regular-file probes returning nil instead of throwing on ELOOP/EACCES.
-(def- safe-dir-p ((p str)) -> bool (!fs-ro !try)
-  (let ((tr (xa-try (lambda () -> bool (sh/dir-p p)))))
-    (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
-
-(def- safe-file-p ((p str)) -> bool (!fs-ro !try)
-  (let ((tr (xa-try (lambda () -> bool (sh/file-p p)))))
-    (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
-
+(def- safe-dir-p ((p str)) -> bool (!fs-ro !try) (let ((tr (xa-try (lambda () -> bool (sh/dir-p p))))) (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
+;; True when p exists and is a readable regular file.
+(def- safe-file-p ((p str)) -> bool (!fs-ro !try) (let ((tr (xa-try (lambda () -> bool (sh/file-p p))))) (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
 ;; True when jo aliases any path in ps (including .lock suffix for budgets paths when chk-lock is t).
-(def- aliases-any-p ((jo str) (ps (list str)) (chk-lock bool)) -> bool (!fs-ro !exec !try)
-  (cond
-    ((null ps) nil)
-    ((and (not (equal (car ps) ""))
-          (or (same-file-p jo (car ps))
-              (and chk-lock (same-file-p jo (cat (car ps) ".lock")))))
-     t)
-    (t (aliases-any-p jo (cdr ps) chk-lock))))
-
-;; True when --json-out path is safe to write (not budgets, .lock, .ratchet.*, --mini-file, or any
-;; raw-argv protected path recovered after a CLI parse error).
+(def- aliases-any-p ((jo str) (ps (list str)) (chk-lock bool)) -> bool (!fs-ro !exec !try) (cond ((null ps) nil)
+    ((and (not (equal (car ps) "")) (or (same-file-p jo (car ps))
+              (and chk-lock (same-file-p jo (cat (car ps) ".lock"))))) t) (t (aliases-any-p jo (cdr ps) chk-lock))))
+;; True when --json-out path is safe to write (not budgets, .lock, .ratchet.*, --mini-file, or any raw-argv protected path recovered after a CLI parse error).
 (def- safe-json-out-p ((jo str) (bpath str) (mpath str) (extra-b (list str)) (extra-m (list str))) -> bool (!fs-ro !exec !try)
-  (or (equal jo "")
-      (and (not (aliases-any-p jo (cons bpath extra-b) t))
-           (not (aliases-any-p jo (cons mpath extra-m) nil))
-           (not (s/ends-with jo ".lock"))
+  (or (equal jo "") (and (not (aliases-any-p jo (cons bpath extra-b) t)) (not (aliases-any-p jo (cons mpath extra-m) nil)) (not (s/ends-with jo ".lock"))
            (not (s/contains (sh/basename jo) ".ratchet.")))))
-
 ;; ===========================================================================
 ;; Selection and configuration
 ;; ===========================================================================
-
 ;; Filters catalog entries by tier and --only.
-(def- select-cat ((xs (list any)) (mode str) (only str) (acc (list any))) -> (list any)
-  (cond
-    ((null xs) (reverse acc))
-    ((and (pgc/tier-on-p (at (car xs) 1) mode) (pgc/only-p only (at (car xs) 0)))
-     (select-cat (cdr xs) mode only (cons (car xs) acc)))
-    (t (select-cat (cdr xs) mode only acc))))
-
+(def- select-cat ((xs (list any)) (mode str) (only str) (acc (list any))) -> (list any) (cond
+    ((null xs) (reverse acc)) ((and (pgc/tier-on-p (at (car xs) 1) mode) (pgc/only-p only (at (car xs) 0)))
+     (select-cat (cdr xs) mode only (cons (car xs) acc))) (t (select-cat (cdr xs) mode only acc))))
 ;; True when any selected runtime, RSS, or cachegrind entry uses binary key k.
-(def- any-uses-bin-p ((runs (list any)) (rsss (list any)) (cgs (list any)) (k str)) -> bool
-  (or (uses-key-p runs 2 k) (uses-key-p rsss 2 k) (uses-key-p cgs 2 k)
-      (and (equal k "lib_trim_mod") (uses-key-p rsss 2 "lib_trim_host"))
-      (and (equal k "lib_rss_mod") (uses-key-p rsss 2 "lib_rss_host"))))
-
+(def- any-uses-bin-p ((runs (list any)) (rsss (list any)) (cgs (list any)) (k str)) -> bool (or (uses-key-p runs 2 k) (uses-key-p rsss 2 k) (uses-key-p cgs 2 k)
+      (and (equal k "lib_trim_mod") (uses-key-p rsss 2 "lib_trim_host")) (and (equal k "lib_rss_mod") (uses-key-p rsss 2 "lib_rss_host"))))
 ;; True when some entry in xs has slot idx equal to k.
-(def- uses-key-p ((xs (list any)) (idx i64) (k str)) -> bool
-  (cond ((null xs) nil) ((equal (at (car xs) idx) k) t) (t (uses-key-p (cdr xs) idx k))))
-
+(def- uses-key-p ((xs (list any)) (idx i64) (k str)) -> bool (cond ((null xs) nil) ((equal (at (car xs) idx) k) t) (t (uses-key-p (cdr xs) idx k))))
 ;; Builds required by selected runtime, RSS, cachegrind, and leaf entries, minus reused compiles.
-(def- needed-builds ((runs (list any)) (rsss (list any)) (cgs (list any)) (only str)
-                     (cids (list str)) (bs (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null bs) (reverse acc))
-    ((and (not (equal (at (car bs) 4) "")) (pgc/member-str (at (car bs) 4) cids))
-     (needed-builds runs rsss cgs only cids (cdr bs) acc))
-    ((or (any-uses-bin-p runs rsss cgs (at (car bs) 0))
-         (and (equal (at (car bs) 0) "leaf") (pgc/only-p only "leaf_cabi")))
-     (needed-builds runs rsss cgs only cids (cdr bs) (cons (car bs) acc)))
+(def- needed-builds ((runs (list any)) (rsss (list any)) (cgs (list any)) (only str) (cids (list str)) (bs (list any)) (acc (list any))) -> (list any)
+  (cond ((null bs) (reverse acc)) ((and (not (equal (at (car bs) 4) "")) (pgc/member-str (at (car bs) 4) cids))
+     (needed-builds runs rsss cgs only cids (cdr bs) acc)) ((or (any-uses-bin-p runs rsss cgs (at (car bs) 0))
+         (and (equal (at (car bs) 0) "leaf") (pgc/only-p only "leaf_cabi"))) (needed-builds runs rsss cgs only cids (cdr bs) (cons (car bs) acc)))
     (t (needed-builds runs rsss cgs only cids (cdr bs) acc))))
-
 ;; True when --only selects no compile, runtime, RSS, cachegrind, devloop, leaf, or stage2 entry.
-(def- nothing-selected-p ((o any)) -> bool
-  (let ((only (get o "only"))
-        (sm (pgc/sel-mode o)))
-    (and (not (equal only ""))
-         (null (select-cat (pgc/compile-catalog) sm only nil))
-         (null (select-cat (pgc/runtime-catalog) sm only nil))
-         (null (select-cat (pgc/rss-runs) sm only nil))
-         (null (select-cat (pgc/cachegrind-runs) sm only nil))
-         (null (select-cat (pgc/devloop-runs) sm only nil))
-         (not (pgc/only-p only "leaf_cabi"))
+(def- nothing-selected-p ((o any)) -> bool (let ((only (get o "only")) (sm (pgc/sel-mode o)))
+    (and (not (equal only "")) (null (select-cat (pgc/compile-catalog) sm only nil))
+         (null (select-cat (pgc/runtime-catalog) sm only nil)) (null (select-cat (pgc/rss-runs) sm only nil))
+         (null (select-cat (pgc/cachegrind-runs) sm only nil)) (null (select-cat (pgc/devloop-runs) sm only nil)) (not (pgc/only-p only "leaf_cabi"))
          (not (and (equal (get o "mode") "full") (get o "heavy") (pgc/only-p only "stage2_self"))))))
-
 ;; Resolves host C compiler ($CC, else cc/gcc/clang).
-(def- find-cc () -> any (!io !fs-ro !exec !try)
-  (let ((e (sh/getenv "CC")))
+(def- find-cc () -> any (!io !fs-ro !exec !try) (let ((e (sh/getenv "CC")))
     (if (and (stringp e) (not (equal e ""))) e (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))))
-
 ;; True when any selected runtime or RSS workload uses multi-worker ACR (4 physical cores).
-(def- any-mw-selected-p ((rs (list any)) (rsss (list any))) -> bool
-  (cond
+(def- any-mw-selected-p ((rs (list any)) (rsss (list any))) -> bool (cond
     ((pairp rs) (if (pgc/multi-worker-env-p (pgc/run-env (car rs))) t (any-mw-selected-p (cdr rs) rsss)))
-    ((pairp rsss) (if (pgc/multi-worker-env-p (at (car rsss) 4)) t (any-mw-selected-p nil (cdr rsss))))
-    (t nil)))
-
+    ((pairp rsss) (if (pgc/multi-worker-env-p (at (car rsss) 4)) t (any-mw-selected-p nil (cdr rsss)))) (t nil)))
 ;; Takes up to n elements from xs preserving order.
-(def- take-n-list ((xs (list any)) (n i64) (acc (list any))) -> (list any)
-  (if (or (null xs) (fx<= n 0))
-    (reverse acc)
+(def- take-n-list ((xs (list any)) (n i64) (acc (list any))) -> (list any) (if (or (null xs) (fx<= n 0)) (reverse acc)
     (take-n-list (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
 ;; Constructs the runtime configuration map cfg.
-(def- make-cfg ((o any) (b any)) -> any (!io !fs-ro !fs !exec !try)
-  (let* ((root (or (sh/cwd) "."))
-         (work (sh/mktemp-dir "alien-perf-guard-"))
-         (mode (get o "mode"))
-         (sm (pgc/sel-mode o))
-         (only (get o "only"))
+(def- make-cfg ((o any) (b any)) -> any (!io !fs-ro !fs !exec !try) (let* ((root (or (sh/cwd) "."))
+         (work (sh/mktemp-dir "alien-perf-guard-")) (mode (get o "mode")) (sm (pgc/sel-mode o)) (only (get o "only"))
          (compiles (select-cat (pgc/compile-catalog) sm only nil))
-         (runs (select-cat (pgc/runtime-catalog) sm only nil))
-         (rsss (select-cat (pgc/rss-runs) sm only nil))
-         (cgs (select-cat (pgc/cachegrind-runs) sm only nil))
-         (devs (select-cat (pgc/devloop-runs) sm only nil))
-         (perf-bin (sh/which "perf"))
+         (runs (select-cat (pgc/runtime-catalog) sm only nil)) (rsss (select-cat (pgc/rss-runs) sm only nil))
+         (cgs (select-cat (pgc/cachegrind-runs) sm only nil)) (devs (select-cat (pgc/devloop-runs) sm only nil)) (perf-bin (sh/which "perf"))
          (pmu (if (and (not (get o "no-perf")) (stringp perf-bin)) (pgm/perf-ok-p perf-bin work) (vec nil nil)))
-         (perf (at pmu 0))
-         (pfull (at pmu 1))
-         (vg-bin0 (sh/which "valgrind"))
+         (perf (at pmu 0)) (pfull (at pmu 1)) (vg-bin0 (sh/which "valgrind"))
          (vg-ok (and (not (get o "no-valgrind")) (stringp vg-bin0) (pgm/valgrind-ok-p vg-bin0 work)))
          (jobs (if (fx> (get o "jobs") 0) (if (fx> (get o "jobs") 32) 32 (get o "jobs")) 32))
-         (mw-sel (any-mw-selected-p runs rsss))
-         (sample-n (if (and mw-sel (fx< jobs 4)) 4 jobs))
-         (pc (pgm/pick-cpus (get o "cpus") sample-n))
-         (sampled-cpus (at pc 0))
-         (cpus (take-n-list sampled-cpus jobs nil))
-         (quiet-ok (and (at pc 1) (or (not mw-sel) (fx>= (len sampled-cpus) 4))))
-         (hid (pgm/host-id))
-         (prof (pgv/profile-metrics b hid))
-         (s2-bud0 (if (mapp prof) (get prof "mem.stage2_self.max_rss_kb") nil))
-         (s2-bud (if (and (fixnump s2-bud0) (fx> s2-bud0 0)) s2-bud0 -1))
-         (s2-lim (if (fx> s2-bud 0) (pgv/limit-of s2-bud (pgv/tol-of b "rss")) -1))
+         (mw-sel (any-mw-selected-p runs rsss)) (sample-n (if (and mw-sel (fx< jobs 4)) 4 jobs))
+         (pc (pgm/pick-cpus (get o "cpus") sample-n)) (sampled-cpus (at pc 0)) (cpus (take-n-list sampled-cpus jobs nil))
+         (quiet-ok (and (at pc 1) (or (not mw-sel) (fx>= (len sampled-cpus) 4)))) (hid (pgm/host-id))
+         (prof (pgv/profile-metrics b hid)) (s2-bud0 (if (mapp prof) (get prof "mem.stage2_self.max_rss_kb") nil))
+         (s2-bud (if (and (fixnump s2-bud0) (fx> s2-bud0 0)) s2-bud0 -1)) (s2-lim (if (fx> s2-bud 0) (pgv/limit-of s2-bud (pgv/tol-of b "rss")) -1))
          (s2-tight (if (fx> s2-bud 0) (pgv/tighten-below s2-bud (pgv/floor-of b "rss")) -1))
          (s2-ib0 (if (mapp prof) (get prof "compile.stage2_self.insns") nil))
          (s2-ilim (if (and (fixnump s2-ib0) (fx> s2-ib0 0)) (pgv/limit-of s2-ib0 (pgv/tol-of b "compile_insns")) -1))
          (s2-bb0 (if (mapp prof) (get prof "compile.stage2_self.branches") nil))
          (s2-blim (if (and (fixnump s2-bb0) (fx> s2-bb0 0)) (pgv/limit-of s2-bb0 (pgv/tol-of b "branches")) -1))
-         (cc (find-cc))
-         (rss-h (pgm/build-rss-helper root work cc))
-         (reuse-ids (pgc/compile-ids (at (pgm/split-solo-rss-compiles compiles) 0)))
+         (cc (find-cc)) (rss-h (pgm/build-rss-helper root work cc)) (reuse-ids (pgc/compile-ids (at (pgm/split-solo-rss-compiles compiles) 0)))
          (p1-par (and (equal mode "full") (not (equal rss-h "no-cc")) (not (equal rss-h "failed"))
                       (not (equal rss-h "")) (fx>= (pgm/mem-available-kb) 33554432))))
     (map "root" root "work" work "mode" mode "perf" perf "perf-full" pfull "perf-bin" perf-bin
-         "no-valgrind" (if (get o "no-valgrind") t nil)
-         "valgrind-ok" vg-ok "valgrind-bin" (if vg-ok vg-bin0 nil)
+         "no-valgrind" (if (get o "no-valgrind") t nil) "valgrind-ok" vg-ok "valgrind-bin" (if vg-ok vg-bin0 nil)
          "taskset-bin" (sh/which "taskset") "cpus" cpus "mw-cpus" sampled-cpus "quiet" quiet-ok
-         "jobs" (if (pairp cpus) (len cpus) jobs) "host" hid "prof" prof
-         "ratchet" (if (get o "ratchet") t nil)
-         "has-baseline" (not (equal (get o "baseline") ""))
-         "stage2-solo" (if (get o "stage2-solo") t nil)
-         "stage2-rss-budget" s2-bud "stage2-rss-limit" s2-lim "stage2-rss-tight" s2-tight
-         "stage2-insns-limit" s2-ilim "stage2-branches-limit" s2-blim
+         "jobs" (if (pairp cpus) (len cpus) jobs) "host" hid "prof" prof "ratchet" (if (get o "ratchet") t nil)
+         "has-baseline" (not (equal (get o "baseline") "")) "stage2-solo" (if (get o "stage2-solo") t nil)
+         "stage2-rss-budget" s2-bud "stage2-rss-limit" s2-lim "stage2-rss-tight" s2-tight "stage2-insns-limit" s2-ilim "stage2-branches-limit" s2-blim
          "alien" (cat root "/build/alien") "compiler" (cat root "/build/alien-compiler") "cc" cc
-         "awfy-dir" (get o "awfy-dir")
-         "mini-file" (get o "mini-file")
-         "reps" (if (equal mode "full") 3 1)
-         "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self"))
-         "heavy" (and (equal mode "full") (get o "heavy"))
+         "awfy-dir" (get o "awfy-dir") "mini-file" (get o "mini-file") "reps" (if (equal mode "full") 3 1)
+         "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self")) "heavy" (and (equal mode "full") (get o "heavy"))
          "gzip-bin" (sh/which "gzip") "objdump-bin" (sh/which "objdump")
-         "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil
-         "compiles" compiles
-         "reuse-ids" reuse-ids
-         "runs" runs
-         "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs
-         "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
+         "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil "compiles" compiles "reuse-ids" reuse-ids
+         "runs" runs "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
          "leaf-bin" nil "lib-trim-bin" nil "lib-rss-bin" nil)))
-
 ;; ===========================================================================
 ;; Task builders (compile, build, runtime, RSS, devloop, cachegrind)
 ;; ===========================================================================
-
 ;; Compiler argv for one compile entry (remapping vendored AWFY/mini_alien when read-only bisect flags are set).
 (def- compile-argv ((cfg any) (src str) (opt str) (target str) (kind str) (extra (list str)) (out str)) -> (list str)
   (let ((src1 (pgm/remap-mini-path (get cfg "mini-file") (pgm/remap-awfy-path (get cfg "awfy-dir") src))))
     (append (list (get cfg "alien") "--no-macro-cache" "--file" src1 opt "--target" target)
             (append extra (list (if (equal kind "elf") "--out-elf" "--out-obj") out)))))
-
 ;; Output path of compile id at repetition rep.
-(def- compile-out ((cfg any) (id str) (rep i64)) -> str
-  (cond
-    ((equal id "stage2_self") (pgm/stage2-out-path cfg rep))
-    ((equal id "deltablue_o2_x64_par")
-     (cat (get cfg "work") "/" id ".r" (str rep) ".elf"))
-    ((equal id "deltablue_o2_x64_warm")
-     (cat (get cfg "work") "/" id ".elf"))
-    (t (let ((c (pgc/find-build (pgc/compile-catalog) id)))
+(def- compile-out ((cfg any) (id str) (rep i64)) -> str (cond ((equal id "stage2_self") (pgm/stage2-out-path cfg rep))
+    ((equal id "deltablue_o2_x64_par") (cat (get cfg "work") "/" id ".r" (str rep) ".elf"))
+    ((equal id "deltablue_o2_x64_warm") (cat (get cfg "work") "/" id ".elf")) (t (let ((c (pgc/find-build (pgc/compile-catalog) id)))
          (pgm/compile-out-path (get cfg "work") id rep (at c 5) (at c 4))))))
-
 ;; Repetition-1 output path of compile id.
 (def- out1 ((cfg any) (id str)) -> str (compile-out cfg id 1))
-
 ;; Estimated task cost in microseconds so longest jobs launch first.
-(def- est-cost ((prof any) (base str) (wsfx str)) -> i64
-  (let ((wid (cat base wsfx))
-        (iid (cat base ".insns")))
-    (cond
-      ((and (mapp prof) (fixnump (get prof wid))) (get prof wid))
-      ((and (mapp prof) (fixnump (get prof iid))) (fx/ (get prof iid) 3000))
-      (t 1000000))))
-
-;; Builds a dynamic-pool task vector #(cost id argv env cwd measured pinned rss-f perf-f ns-f).
-;; pinned may be t (worker's 1 CPU), nil (unpinned), or a CPU-list string like "2,4,6,8".
-(def- make-task ((cfg any) (cost i64) (tid str) (argv (list str)) (env (list any))
-                 (cwd str) (measured bool) (pinned any) (want-rss bool)) -> (vec any)
-  (vec cost tid argv env cwd measured pinned
-       (if want-rss (pgm/rss-file cfg tid) "")
-       (if measured (pgm/perf-file cfg tid) "")
-       (if measured (pgm/ns-file cfg tid) "")))
-
+(def- est-cost ((prof any) (base str) (wsfx str)) -> i64 (let ((wid (cat base wsfx)) (iid (cat base ".insns"))) (cond
+      ((and (mapp prof) (fixnump (get prof wid))) (get prof wid)) ((and (mapp prof) (fixnump (get prof iid))) (fx/ (get prof iid) 3000)) (t 1000000))))
+;; Builds a dynamic-pool task vector #(cost id argv env cwd measured pinned rss-f perf-f ns-f). pinned may be t (worker's 1 CPU), nil (unpinned), or a CPU-list string like "2,4,6,8".
+(def- make-task ((cfg any) (cost i64) (tid str) (argv (list str)) (env (list any)) (cwd str) (measured bool) (pinned any) (want-rss bool)) -> (vec any)
+  (vec cost tid argv env cwd measured pinned (if want-rss (pgm/rss-file cfg tid) "")
+       (if measured (pgm/perf-file cfg tid) "") (if measured (pgm/ns-file cfg tid) "")))
 ;; Formats the first n CPUs from cpus as a comma-separated taskset mask (e.g. "2,4,6,8"), or nil when absent.
-(def- multi-cpu-mask ((cpus (list any)) (n i64) (acc str)) -> any
-  (cond
-    ((or (null cpus) (fx<= n 0)) (if (equal acc "") nil acc))
+(def- multi-cpu-mask ((cpus (list any)) (n i64) (acc str)) -> any (cond ((or (null cpus) (fx<= n 0)) (if (equal acc "") nil acc))
     (t (multi-cpu-mask (cdr cpus) (fx- n 1) (cat acc (if (equal acc "") "" ",") (str (car cpus)))))))
-
 ;; Filters multi-worker ACR entries out of runtime catalog list rs.
-(def- filter-mw-runs ((rs (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null rs) (reverse acc))
-    ((pgc/multi-worker-env-p (pgc/run-env (car rs))) (filter-mw-runs (cdr rs) acc))
-    (t (filter-mw-runs (cdr rs) (cons (car rs) acc)))))
-
+(def- filter-mw-runs ((rs (list any)) (acc (list any))) -> (list any) (cond ((null rs) (reverse acc))
+    ((pgc/multi-worker-env-p (pgc/run-env (car rs))) (filter-mw-runs (cdr rs) acc)) (t (filter-mw-runs (cdr rs) (cons (car rs) acc)))))
 ;; Filters multi-worker ACR entries out of RSS scenario list rs.
-(def- filter-mw-rss ((rs (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null rs) (reverse acc))
-    ((pgc/multi-worker-env-p (at (car rs) 4)) (filter-mw-rss (cdr rs) acc))
-    (t (filter-mw-rss (cdr rs) (cons (car rs) acc)))))
-
+(def- filter-mw-rss ((rs (list any)) (acc (list any))) -> (list any) (cond ((null rs) (reverse acc))
+    ((pgc/multi-worker-env-p (at (car rs) 4)) (filter-mw-rss (cdr rs) acc)) (t (filter-mw-rss (cdr rs) (cons (car rs) acc)))))
 ;; Removes 4-worker ACR runs/RSS scenarios when fewer than 4 usable physical cores exist, setting mw-skipped.
-(def- apply-mw-core-filter ((cfg any)) -> any
-  (if (pgc/mw-ok-p cfg)
-    (put cfg "mw-skipped" nil)
-    (let* ((rs0 (get cfg "runs"))
-           (rr0 (get cfg "rss-runs"))
-           (rs1 (filter-mw-runs rs0 nil))
-           (rr1 (filter-mw-rss rr0 nil))
-           (dropped (or (fx< (len rs1) (len rs0)) (fx< (len rr1) (len rr0)))))
+(def- apply-mw-core-filter ((cfg any)) -> any (if (pgc/mw-ok-p cfg) (put cfg "mw-skipped" nil)
+    (let* ((rs0 (get cfg "runs")) (rr0 (get cfg "rss-runs")) (rs1 (filter-mw-runs rs0 nil))
+           (rr1 (filter-mw-rss rr0 nil)) (dropped (or (fx< (len rs1) (len rs0)) (fx< (len rr1) (len rr0)))))
       (put (put (put cfg "runs" rs1) "rss-runs" rr1) "mw-skipped" dropped))))
-
-;; Measured compile tasks for repetition rep with explicit priority-band base (higher band dispatches first,
-;; preserving longest-first order within each band; e.g. Band 2 = 10^9 for rep-1 & full1 RSS, Band 1 = 1 for backfill).
-(def- compile-tasks-band ((cfg any) (cs (list any)) (rep i64) (band i64) (acc (list any))) -> (list any)
-  (if (null cs)
-    (reverse acc)
-    (let* ((c (car cs))
-           (id (at c 0))
-           (tid (cat "c:" id ":" (str rep)))
-           (out (compile-out cfg id rep))
-           (argv (compile-argv cfg (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) out))
-           (rss (pgc/member-str id (pgc/rss-compiles)))
-           (raw-c (est-cost (get cfg "prof") (cat "compile." id) ".wall_us")))
-      (compile-tasks-band cfg (cdr cs) rep band
-                          (cons (make-task cfg (pgm/band-cost raw-c band) tid argv (pgm/single-compile-env)
-                                           (get cfg "root") t t rss)
-                                acc)))))
-
+;; Measured compile tasks for repetition rep with explicit priority-band base (higher band dispatches first, preserving longest-first order within each band; e.g. Band 2 = 10^9 for rep-1 & full1 RSS, Band 1 = 1 for backfill).
+(def- compile-tasks-band ((cfg any) (cs (list any)) (rep i64) (band i64) (acc (list any))) -> (list any) (if (null cs)
+    (reverse acc) (let* ((c (car cs)) (id (at c 0)) (tid (cat "c:" id ":" (str rep))) (out (compile-out cfg id rep))
+           (argv (compile-argv cfg (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) out)) (rss (pgc/member-str id (pgc/rss-compiles)))
+           (raw-c (est-cost (get cfg "prof") (cat "compile." id) ".wall_us"))) (compile-tasks-band cfg (cdr cs) rep band
+                          (cons (make-task cfg (pgm/band-cost raw-c band) tid argv (pgm/single-compile-env) (get cfg "root") t t rss) acc)))))
 ;; Measured compile tasks for repetition rep in primary priority band (10^9 + est-cost).
-(def- compile-tasks ((cfg any) (cs (list any)) (rep i64) (acc (list any))) -> (list any)
-  (compile-tasks-band cfg cs rep 1000000000 acc))
-
-;; Unmeasured runtime build tasks. When backfill is true (pinning active), runs pinned 1-core with single-compile-env
-;; at cost 0 (Band 0) so builds dispatch only on idle cores after all Band 2/1 measured compiles are handed out,
-;; never sharing a physical core with any measured compile.
-(def- build-tasks ((cfg any) (bs (list any)) (backfill bool) (acc (list any))) -> (list any)
-  (if (null bs)
-    (reverse acc)
-    (let* ((b (car bs))
-           (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux"))
+(def- compile-tasks ((cfg any) (cs (list any)) (rep i64) (acc (list any))) -> (list any) (compile-tasks-band cfg cs rep 1000000000 acc))
+;; Unmeasured runtime build tasks. When backfill is true (pinning active), runs pinned 1-core with single-compile-env at cost 0 (Band 0) so builds dispatch only on idle cores after all Band 2/1 measured compiles are handed out, never sharing a physical core with any measured compile.
+(def- build-tasks ((cfg any) (bs (list any)) (backfill bool) (acc (list any))) -> (list any) (if (null bs) (reverse acc)
+    (let* ((b (car bs)) (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux"))
            (argv (compile-argv cfg (at b 1) (pgc/build-opt b) "x86-64-linux" (at b 3) (at b 2) out)))
-      (build-tasks cfg (cdr bs) backfill
-                   (cons (make-task cfg (if backfill 0 2000000) (cat "b:" (at b 0)) argv
-                                    (if backfill (pgm/single-compile-env) (pgm/cold-env))
-                                    (get cfg "root") nil backfill nil)
-                         acc)))))
-
+      (build-tasks cfg (cdr bs) backfill (cons (make-task cfg (if backfill 0 2000000) (cat "b:" (at b 0)) argv
+                                    (if backfill (pgm/single-compile-env) (pgm/cold-env)) (get cfg "root") nil backfill nil) acc)))))
 ;; True when build entry b reuses a repetition-1 compile output.
-(def- reuse-p ((cfg any) (b any)) -> bool
-  (and (not (null b)) (not (equal (at b 4) "")) (pgc/member-str (at b 4) (get cfg "reuse-ids"))))
-
+(def- reuse-p ((cfg any) (b any)) -> bool (and (not (null b)) (not (equal (at b 4) "")) (pgc/member-str (at b 4) (get cfg "reuse-ids"))))
 ;; Resolves argv[0] for runtime key k (relative inside work dir, or absolute when running from root).
-(def- run-bin ((cfg any) (k str) (from-root bool)) -> str
-  (let ((pfx (if from-root (cat (get cfg "work") "/") "./")))
-    (cond
-      ((equal k "lib_trim_host") (cat pfx "lib_trim_host"))
-      ((equal k "lib_rss_host") (cat pfx "lib_rss_host"))
-      ((s/starts-with k "tool:") (cat pfx "tool_" (sub k 5 (len k))))
-      (t (let ((b (pgc/find-build (pgc/runtime-builds) k)))
-           (if (reuse-p cfg b)
-             (cat pfx (sh/basename (pgf/out-path (get cfg "work") (at b 4) "elf" "x86-64-linux")))
-             (cat pfx "rt_" k ".elf")))))))
-
+(def- run-bin ((cfg any) (k str) (from-root bool)) -> str (let ((pfx (if from-root (cat (get cfg "work") "/") "./")))
+    (cond ((equal k "lib_trim_host") (cat pfx "lib_trim_host")) ((equal k "lib_rss_host") (cat pfx "lib_rss_host"))
+      ((s/starts-with k "tool:") (cat pfx "tool_" (sub k 5 (len k)))) (t (let ((b (pgc/find-build (pgc/runtime-builds) k))) (if (reuse-p cfg b)
+             (cat pfx (sh/basename (pgf/out-path (get cfg "work") (at b 4) "elf" "x86-64-linux"))) (cat pfx "rt_" k ".elf")))))))
 ;; True when emit entry id must run with cwd = root (Swift/Kotlin eject reads examples/touch/native_eject_fs.c).
-(def- emit-needs-root-p ((id str)) -> bool
-  (or (equal id "app_alienpic_swift") (equal id "app_alienpic_kotlin")))
-
+(def- emit-needs-root-p ((id str)) -> bool (or (equal id "app_alienpic_swift") (equal id "app_alienpic_kotlin")))
 ;; Links build/ tools referenced by selected runtime entries into work/tool_<name>.
-(def- link-tools ((cfg any) (rs (list any))) -> bool (!io !fs-ro !exec !try)
-  (cond
-    ((null rs) t)
-    ((s/starts-with (at (car rs) 2) "tool:")
-     (let* ((name (sub (at (car rs) 2) 5 (len (at (car rs) 2))))
-            (dst (cat (get cfg "work") "/tool_" name)))
+(def- link-tools ((cfg any) (rs (list any))) -> bool (!io !fs-ro !exec !try) (cond ((null rs) t)
+    ((s/starts-with (at (car rs) 2) "tool:") (let* ((name (sub (at (car rs) 2) 5 (len (at (car rs) 2)))) (dst (cat (get cfg "work") "/tool_" name)))
        (progn (if (sh/exists-p dst) nil (sh/exec-cmd (list "ln" "-s" (cat (get cfg "root") "/build/" name) dst) ""))
-              (link-tools cfg (cdr rs)))))
-    (t (link-tools cfg (cdr rs)))))
-
+              (link-tools cfg (cdr rs))))) (t (link-tools cfg (cdr rs)))))
 ;; Links a C host binary against an Alien .o object with optional extra C flags; returns #(bin-or-nil st).
 (def- link-c-host ((cfg any) (st any) (obj-name str) (c-rel str) (bin-name str) (extra-cc (list str)) (skip-label str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((obj (cat (get cfg "work") "/" obj-name))
-         (cc (get cfg "cc"))
-         (bin (cat (get cfg "work") "/" bin-name)))
-    (cond
-      ((not (and (sh/file-p obj) (fx> (sh/file-size obj) 0))) (vec nil st))
+  (let* ((obj (cat (get cfg "work") "/" obj-name)) (cc (get cfg "cc")) (bin (cat (get cfg "work") "/" bin-name)))
+    (cond ((not (and (sh/file-p obj) (fx> (sh/file-size obj) 0))) (vec nil st))
       ((not (stringp cc)) (vec nil (put st "skips" (cons (cat skip-label ": no C compiler (set CC)") (get st "skips")))))
-      (t (let ((r (sh/exec-cmd (append (s/split-ws cc)
-                                       (append extra-cc (list "-O2" "-o" bin (cat (get cfg "root") "/" c-rel) obj "-lm" "-pthread")))
-                               "")))
-           (if (fx= (at r 0) 0)
-             (vec bin st)
-             (vec nil (pgm/add-err st (cat bin-name " link failed: " (pgm/tail-text (at r 2)))))))))))
-
+      (t (let ((r (sh/exec-cmd (append (s/split-ws cc) (append extra-cc (list "-O2" "-o" bin (cat (get cfg "root") "/" c-rel) obj "-lm" "-pthread")))
+                               ""))) (if (fx= (at r 0) 0) (vec bin st) (vec nil (pgm/add-err st (cat bin-name " link failed: " (pgm/tail-text (at r 2)))))))))))
 ;; Measured runtime tasks for repetition rep (plus leafA/leafC when leaf-bin is linked).
-(def- run-tasks ((cfg any) (rep i64)) -> (list any)
-  (let ((base (run-tasks-loop (get cfg "runs") cfg rep nil)))
-    (if (get cfg "leaf-bin")
-      (append base
-              (list (make-task cfg 100000 (cat "r:leafA:" (str rep))
+(def- run-tasks ((cfg any) (rep i64)) -> (list any) (let ((base (run-tasks-loop (get cfg "runs") cfg rep nil)))
+    (if (get cfg "leaf-bin") (append base (list (make-task cfg 100000 (cat "r:leafA:" (str rep))
                                (list "./leaf_call" (str (pgc/leaf-calls)) "alien") nil (get cfg "work") t t nil)
-                    (make-task cfg 100000 (cat "r:leafC:" (str rep))
-                               (list "./leaf_call" (str (pgc/leaf-calls)) "c") nil (get cfg "work") t t nil)))
-      base)))
-
+                    (make-task cfg 100000 (cat "r:leafC:" (str rep)) (list "./leaf_call" (str (pgc/leaf-calls)) "c") nil (get cfg "work") t t nil))) base)))
 ;; Loop of run-tasks (multi-worker ACR entries pin to 4 distinct physical cores).
-(def- run-tasks-loop ((rs (list any)) (cfg any) (rep i64) (acc (list any))) -> (list any)
-  (if (null rs)
-    (reverse acc)
-    (let* ((r (car rs))
-           (id (at r 0))
-           (from-root (emit-needs-root-p id))
-           (bin (run-bin cfg (at r 2) from-root))
-           (env (append (pgc/run-env r)
+(def- run-tasks-loop ((rs (list any)) (cfg any) (rep i64) (acc (list any))) -> (list any) (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (id (at r 0)) (from-root (emit-needs-root-p id)) (bin (run-bin cfg (at r 2) from-root)) (env (append (pgc/run-env r)
                         (if (pgc/member-str id (pgc/gc-runs)) (list (cons "ALIEN_GC_STATS" "1")) nil)))
            (mw-cpus (cond ((fx>= (len (get cfg "mw-cpus")) 4) (get cfg "mw-cpus"))
-                          ((fx>= (len (get cfg "cpus")) 4) (get cfg "cpus"))
-                          (t (get cfg "phys-cpus"))))
-           (pin (if (pgc/multi-worker-env-p env) (multi-cpu-mask mw-cpus 4 "") t))
-           (wsfx (if (equal (pgc/run-mode r) "result") ".median_us" ".wall_us")))
-      (run-tasks-loop (cdr rs) cfg rep
-                      (cons (make-task cfg (est-cost (get cfg "prof") (pgc/run-base id) wsfx)
-                                       (cat "r:" id ":" (str rep))
-                                       (cons bin (pgm/remap-awfy-args (get cfg "awfy-dir") (get cfg "root")
-                                                                      (pgc/subst-args cfg (at r 3) rep nil)))
-                                       env (if from-root (get cfg "root") (get cfg "work")) t pin nil)
-                            acc)))))
-
+                          ((fx>= (len (get cfg "cpus")) 4) (get cfg "cpus")) (t (get cfg "phys-cpus"))))
+           (pin (if (pgc/multi-worker-env-p env) (multi-cpu-mask mw-cpus 4 "") t)) (wsfx (if (equal (pgc/run-mode r) "result") ".median_us" ".wall_us")))
+      (run-tasks-loop (cdr rs) cfg rep (cons (make-task cfg (est-cost (get cfg "prof") (pgc/run-base id) wsfx) (cat "r:" id ":" (str rep))
+                                       (cons bin (pgm/remap-awfy-args (get cfg "awfy-dir") (get cfg "root") (pgc/subst-args cfg (at r 3) rep nil)))
+                                       env (if from-root (get cfg "root") (get cfg "work")) t pin nil) acc)))))
 ;; RSS scenario tasks (unmeasured by perf; multi-worker ACR pins to 4 physical cores).
-(def- rss-tasks ((cfg any) (rs (list any)) (acc (list any))) -> (list any)
-  (if (null rs)
-    (reverse acc)
-    (let* ((r (car rs))
-           (id (at r 0))
-           (bk (at r 2))
+(def- rss-tasks ((cfg any) (rs (list any)) (acc (list any))) -> (list any) (if (null rs) (reverse acc) (let* ((r (car rs)) (id (at r 0)) (bk (at r 2))
            (mw-cpus (cond ((fx>= (len (get cfg "mw-cpus")) 4) (get cfg "mw-cpus"))
-                          ((fx>= (len (get cfg "cpus")) 4) (get cfg "cpus"))
-                          (t (get cfg "phys-cpus"))))
+                          ((fx>= (len (get cfg "cpus")) 4) (get cfg "cpus")) (t (get cfg "phys-cpus"))))
            (pin (if (pgc/multi-worker-env-p (at r 4)) (multi-cpu-mask mw-cpus 4 "") t)))
       (if (or (and (equal bk "lib_trim_host") (null (get cfg "lib-trim-bin")))
-              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin"))))
-        (rss-tasks cfg (cdr rs) acc)
-        (rss-tasks cfg (cdr rs)
-                   (cons (make-task cfg 500000 (cat "r:rss_" id) (cons (run-bin cfg bk nil) (at r 3))
-                                    (at r 4) (get cfg "work") nil pin nil)
-                         acc))))))
-
+              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) (rss-tasks cfg (cdr rs) acc)
+        (rss-tasks cfg (cdr rs) (cons (make-task cfg 500000 (cat "r:rss_" id) (cons (run-bin cfg bk nil) (at r 3))
+                                    (at r 4) (get cfg "work") nil pin nil) acc))))))
 ;; ===========================================================================
 ;; Result absorption (PMU, GC, RSS, Cachegrind, DevLoop, Sizes, Formats, Invariants)
 ;; ===========================================================================
-
 ;; True when path exists as a non-empty regular file.
-(def- nonempty-p ((path str)) -> bool (!fs-ro !try)
-  (and (sh/file-p path) (fx> (sh/file-size path) 0)))
-
+(def- nonempty-p ((path str)) -> bool (!fs-ro !try) (and (sh/file-p path) (fx> (sh/file-size path) 0)))
 ;; Reads file or returns "".
-(def- read-or-empty ((path str)) -> str (!fs-ro !try)
-  (if (sh/file-p path) (read-file path) ""))
-
+(def- read-or-empty ((path str)) -> str (!fs-ro !try) (if (sh/file-p path) (read-file path) ""))
 ;; Absorbs PMU counters (insns, cycles, branches, branch_misses) + wall_us (when want-wall) + maxrss (when want-rss).
-(def- absorb-pmu ((cfg any) (st any) (tid str) (mbase str) (r any) (want-wall bool) (want-rss bool)) -> any (!fs-ro !try)
-  (let* ((pf (pgm/perf-file cfg tid))
+(def- absorb-pmu ((cfg any) (st any) (tid str) (mbase str) (r any) (want-wall bool) (want-rss bool)) -> any (!fs-ro !try) (let* ((pf (pgm/perf-file cfg tid))
          (pp (if (and (get cfg "perf") (sh/file-p pf)) (pgm/parse-perf-v3 (read-file pf)) (vec -1 -1 -1 -1 -1)))
-         (nf (pgm/ns-file cfg tid))
-         (ns (if (sh/file-p nf) (at (pgm/scan-uint (s/trim (read-file nf)) 0 0 0) 0) 0))
+         (nf (pgm/ns-file cfg tid)) (ns (if (sh/file-p nf) (at (pgm/scan-uint (s/trim (read-file nf)) 0 0 0) 0) 0))
          (us0 (cond ((fx>= (at pp 4) 50) (at pp 4)) ((fx>= ns 50000) (fx/ ns 1000)) (t (fx* (at r 4) 1000))))
-         (us (if (fx>= us0 50) us0 -1))
-         (st1 (cond
-                ((not (get cfg "perf")) st)
-                ((fx<= (at pp 0) 0) (pgm/add-err st (cat mbase ": perf produced no instruction count (" tid ")")))
-                ((not (pgm/perf-sample-ok-p cfg pp))
-                 (pgm/add-err st (cat mbase ": perf produced incomplete 4-counter PMU sample (" tid ")")))
-                (t st)))
-         (sm0 (get st1 "samples"))
-         (sm1 (pgm/add-sample sm0 (cat mbase ".insns") (if (fx> (at pp 0) 0) (at pp 0) -1)))
-         (sm2 (if (and (get cfg "perf") (get cfg "perf-full"))
-                (pgm/add-sample (pgm/add-sample (pgm/add-sample sm1 (cat mbase ".cycles")
+         (us (if (fx>= us0 50) us0 -1)) (st1 (cond ((not (get cfg "perf")) st)
+                ((fx<= (at pp 0) 0) (pgm/add-err st (cat mbase ": perf produced no instruction count (" tid ")"))) ((not (pgm/perf-sample-ok-p cfg pp))
+                 (pgm/add-err st (cat mbase ": perf produced incomplete 4-counter PMU sample (" tid ")"))) (t st)))
+         (sm0 (get st1 "samples")) (sm1 (pgm/add-sample sm0 (cat mbase ".insns") (if (fx> (at pp 0) 0) (at pp 0) -1)))
+         (sm2 (if (and (get cfg "perf") (get cfg "perf-full")) (pgm/add-sample (pgm/add-sample (pgm/add-sample sm1 (cat mbase ".cycles")
                                                                 (if (fx> (at pp 1) 0) (at pp 1) -1))
-                                                (cat mbase ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1))
-                                (cat mbase ".branch_misses") (at pp 3))
-                sm1))
-         (sm3 (if want-wall (pgm/add-sample sm2 (cat mbase ".wall_us") us) sm2))
-         (st2 (put st1 "samples" sm3)))
-    (if (and want-rss (pgm/rss-ok-p cfg))
-      (let ((kb (pgm/parse-rss-kb (read-or-empty (pgm/rss-file cfg tid)))))
-        (if (fx> kb 0)
+                                                (cat mbase ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1)) (cat mbase ".branch_misses") (at pp 3)) sm1))
+         (sm3 (if want-wall (pgm/add-sample sm2 (cat mbase ".wall_us") us) sm2)) (st2 (put st1 "samples" sm3)))
+    (if (and want-rss (pgm/rss-ok-p cfg)) (let ((kb (pgm/parse-rss-kb (read-or-empty (pgm/rss-file cfg tid))))) (if (fx> kb 0)
           (put st2 "samples" (pgm/add-sample (get st2 "samples") (cat "mem." (sub mbase 8 (len mbase)) ".max_rss_kb") kb))
-          (pgm/add-err st2 (cat "mem." (sub mbase 8 (len mbase)) ": no peak RSS recorded"))))
-      st2)))
-
+          (pgm/add-err st2 (cat "mem." (sub mbase 8 (len mbase)) ": no peak RSS recorded")))) st2)))
 ;; Absorbs ALIEN_GC_STATS=1 into budgeted .alloc_bytes, .gc_count, and .peak_live_bytes.
-(def- absorb-gc ((st any) (id str) (out str)) -> any
-  (if (not (pgc/member-str id (pgc/gc-runs)))
-    st
-    (let* ((lines (pgm/gc-lines (s/split-lines out) nil))
-           (ln (if (fx= (len lines) 1) (car lines) ""))
-           (a (pgm/gc-field ln "ALLOC_BYTES"))
-           (g (pgm/gc-field ln "GC_COLLECTIONS"))
-           (p (pgm/gc-field ln "PEAK_LIVE")))
-      (if (or (fx< a 0) (fx< g 0) (fx< p 0))
-        (pgm/add-err st (cat "mem." id ": expected one well-formed GC stats line, found " (str (len lines))))
-        (put st "samples"
+(def- absorb-gc ((st any) (id str) (out str)) -> any (if (not (pgc/member-str id (pgc/gc-runs))) st
+    (let* ((lines (pgm/gc-lines (s/split-lines out) nil)) (ln (if (fx= (len lines) 1) (car lines) ""))
+           (a (pgm/gc-field ln "ALLOC_BYTES")) (g (pgm/gc-field ln "GC_COLLECTIONS")) (p (pgm/gc-field ln "PEAK_LIVE"))) (if (or (fx< a 0) (fx< g 0) (fx< p 0))
+        (pgm/add-err st (cat "mem." id ": expected one well-formed GC stats line, found " (str (len lines)))) (put st "samples"
              (pgm/add-sample (pgm/add-sample (pgm/add-sample (get st "samples") (cat "mem." id ".alloc_bytes") a)
-                                             (cat "mem." id ".gc_count") g)
-                             (cat "mem." id ".peak_live_bytes") p))))))
-
+                                             (cat "mem." id ".gc_count") g) (cat "mem." id ".peak_live_bytes") p))))))
 ;; Checks unmeasured builds.
-(def- check-builds ((cfg any) (st any) (res any) (bs (list any))) -> any (!fs-ro !try)
-  (if (null bs)
-    st
-    (let* ((b (car bs))
-           (r (get res (cat "b:" (at b 0))))
+(def- check-builds ((cfg any) (st any) (res any) (bs (list any))) -> any (!fs-ro !try) (if (null bs) st (let* ((b (car bs)) (r (get res (cat "b:" (at b 0))))
            (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux")))
-      (check-builds cfg
-                    (cond
-                      ((null r) (pgm/add-err st (cat "build " (at b 0) ": no result")))
+      (check-builds cfg (cond ((null r) (pgm/add-err st (cat "build " (at b 0) ": no result")))
                       ((not (fx= (at r 1) 0)) (pgm/add-err st (cat "build " (at b 0) " failed: " (pgm/tail-text (at r 3)))))
-                      ((not (nonempty-p out)) (pgm/add-err st (cat "build " (at b 0) " wrote no output " out)))
-                      (t st))
-                    res (cdr bs)))))
-
+                      ((not (nonempty-p out)) (pgm/add-err st (cat "build " (at b 0) " wrote no output " out))) (t st)) res (cdr bs)))))
 ;; Absorbs compile results for repetition rep, verifying SHA-256 identity across repetitions.
-(def- absorb-compiles ((cfg any) (st any) (res any) (ids (list str)) (rep i64)) -> any (!fs-ro !try)
-  (if (null ids)
-    st
-    (let* ((id (car ids))
-           (tid (cat "c:" id ":" (str rep)))
-           (r (get res tid))
-           (out (compile-out cfg id rep))
-           (out1p (compile-out cfg id 1))
-           (rss (pgc/member-str id (pgc/rss-compiles))))
-      (absorb-compiles cfg
-                       (cond
-                         ((null r) (pgm/add-err st (cat "compile " id ": no result")))
-                         ((not (fx= (at r 1) 0))
-                          (pgm/add-err st (cat "compile " id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (at r 3)))))
-                         ((not (nonempty-p out))
-                          (pgm/add-err st (cat "compile " id " exited 0 without writing " out)))
-                         ((and (fx> rep 1) (not (nonempty-p out1p)))
+(def- absorb-compiles ((cfg any) (st any) (res any) (ids (list str)) (rep i64)) -> any (!fs-ro !try) (if (null ids) st
+    (let* ((id (car ids)) (tid (cat "c:" id ":" (str rep))) (r (get res tid)) (out (compile-out cfg id rep))
+           (out1p (compile-out cfg id 1)) (rss (pgc/member-str id (pgc/rss-compiles))))
+      (absorb-compiles cfg (cond ((null r) (pgm/add-err st (cat "compile " id ": no result"))) ((not (fx= (at r 1) 0))
+                          (pgm/add-err st (cat "compile " id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (at r 3))))) ((not (nonempty-p out))
+                          (pgm/add-err st (cat "compile " id " exited 0 without writing " out))) ((and (fx> rep 1) (not (nonempty-p out1p)))
                           (pgm/add-err st (cat "compile " id ": repetition 1 output missing for comparison")))
-                         ((and (fx> rep 1)
-                               (not (if (equal id "stage2_self")
-                                      (sh/files-equal-p out out1p)
+                         ((and (fx> rep 1) (not (if (equal id "stage2_self") (sh/files-equal-p out out1p)
                                       (equal (pgf/file-sha256 out) (pgf/file-sha256 out1p)))))
                           (pgm/add-err st (cat "compile " id ": repetition " (str rep) " output differs from rep 1")))
-                         (t (absorb-pmu cfg st tid (cat "compile." id) r t rss)))
-                       res (cdr ids) rep))))
-
+                         (t (absorb-pmu cfg st tid (cat "compile." id) r t rss))) res (cdr ids) rep))))
 ;; Absorbs an emit runtime result (magic, structural check, SHA-256 rep equality, PMU, and rep-1 size).
 (def- absorb-emit ((cfg any) (st any) (tid str) (mb str) (r any) (id str) (rep i64)) -> any (!fs-ro !try)
-  (let* ((eo (pgc/emit-out id rep))
-         (path (cat (get cfg "work") "/" (at eo 0)))
-         (p1 (cat (get cfg "work") "/" (at (pgc/emit-out id 1) 0)))
-         (raw (read-or-empty path)))
-    (cond
-      ((not (nonempty-p path)) (pgm/add-err st (cat id " exited 0 without writing " (at eo 0))))
+  (let* ((eo (pgc/emit-out id rep)) (path (cat (get cfg "work") "/" (at eo 0)))
+         (p1 (cat (get cfg "work") "/" (at (pgc/emit-out id 1) 0))) (raw (read-or-empty path)))
+    (cond ((not (nonempty-p path)) (pgm/add-err st (cat id " exited 0 without writing " (at eo 0))))
       ((or (fx< (len raw) 4) (not (equal (sub raw 0 4) (pgf/magic-bytes (at eo 2)))))
        (pgm/add-err st (cat id ": " (at eo 0) " does not start with expected format magic")))
       ((not (pgf/emit-valid-p id raw)) (pgm/add-err st (cat id ": " (at eo 0) " failed structural validation")))
       ((and (fx> rep 1) (not (nonempty-p p1))) (pgm/add-err st (cat id ": repetition 1 wrote no output")))
       ((and (fx> rep 1) (not (equal (pgf/file-sha256 path) (pgf/file-sha256 p1))))
        (pgm/add-err st (cat id ": repetition " (str rep) " SHA-256 differs from repetition 1")))
-      (t (let ((st1 (absorb-pmu cfg st tid mb r t nil)))
-           (if (fx= rep 1)
-             (put st1 "samples" (pgm/add-sample (get st1 "samples") (at eo 1) (sh/file-size path)))
-             st1))))))
-
+      (t (let ((st1 (absorb-pmu cfg st tid mb r t nil))) (if (fx= rep 1)
+             (put st1 "samples" (pgm/add-sample (get st1 "samples") (at eo 1) (sh/file-size path))) st1))))))
 ;; Absorbs runtime results for repetition rep.
-(def- absorb-runs ((cfg any) (st any) (res any) (ids (list str)) (rep i64)) -> any (!fs-ro !try)
-  (if (null ids)
-    st
-    (let* ((id (car ids))
-           (tid (cat "r:" id ":" (str rep)))
-           (r (get res tid))
-           (mb (pgc/run-base id))
-           (mode (pgc/run-mode (pgc/find-build (pgc/runtime-catalog) id))))
-      (absorb-runs cfg
-                   (cond
-                     ((null r) (pgm/add-err st (cat "runtime " id ": no result")))
+(def- absorb-runs ((cfg any) (st any) (res any) (ids (list str)) (rep i64)) -> any (!fs-ro !try) (if (null ids) st
+    (let* ((id (car ids)) (tid (cat "r:" id ":" (str rep))) (r (get res tid)) (mb (pgc/run-base id))
+           (mode (pgc/run-mode (pgc/find-build (pgc/runtime-catalog) id)))) (absorb-runs cfg (cond ((null r) (pgm/add-err st (cat "runtime " id ": no result")))
                      ((and (pgc/member-str mode (list "plain" "emit")) (not (fx= (at r 1) 0)))
                       (pgm/add-err st (cat id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3))))))
-                     ((equal mode "emit") (absorb-emit cfg st tid mb r id rep))
-                     ((equal mode "plain") (absorb-pmu cfg st tid mb r t nil))
+                     ((equal mode "emit") (absorb-emit cfg st tid mb r id rep)) ((equal mode "plain") (absorb-pmu cfg st tid mb r t nil))
                      ((or (not (fx= (at r 1) 0)) (not (pgm/verified-p (at r 2))))
                       (pgm/add-err st (cat "runtime " id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3))))))
-                     ((fx<= (pgm/result-field (at r 2) "median_us") 0)
-                      (pgm/add-err st (cat "runtime " id ": missing or zero median_us in output")))
+                     ((fx<= (pgm/result-field (at r 2) "median_us") 0) (pgm/add-err st (cat "runtime " id ": missing or zero median_us in output")))
                      (t (let ((st2 (absorb-gc (absorb-pmu cfg st tid mb r nil nil) id (cat (at r 2) "\n" (at r 3)))))
-                          (put st2 "samples" (pgm/add-sample (get st2 "samples") (cat mb ".median_us")
-                                                             (pgm/result-field (at r 2) "median_us"))))))
+                          (put st2 "samples" (pgm/add-sample (get st2 "samples") (cat mb ".median_us") (pgm/result-field (at r 2) "median_us"))))))
                    res (cdr ids) rep))))
-
 ;; Absorbs live /proc/self RSS scenario results.
-(def- absorb-rss-runs ((cfg any) (st any) (res any) (rs (list any))) -> any
-  (if (null rs)
-    st
-    (let* ((e (car rs))
-           (id (at e 0))
-           (bk (at e 2))
-           (fields (at e 5))
-           (r (get res (cat "r:rss_" id))))
-      (absorb-rss-runs cfg
-                       (cond
-                         ((or (and (equal bk "lib_trim_host") (null (get cfg "lib-trim-bin")))
-                              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) st)
-                         ((null r) (pgm/add-err st (cat "mem." id ": no result")))
+(def- absorb-rss-runs ((cfg any) (st any) (res any) (rs (list any))) -> any (if (null rs) st (let* ((e (car rs))
+           (id (at e 0)) (bk (at e 2)) (fields (at e 5)) (r (get res (cat "r:rss_" id))))
+      (absorb-rss-runs cfg (cond ((or (and (equal bk "lib_trim_host") (null (get cfg "lib-trim-bin")))
+                              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) st) ((null r) (pgm/add-err st (cat "mem." id ": no result")))
                          ((or (not (fx= (at r 1) 0)) (not (pgm/verified-p (at r 2))))
                           (pgm/add-err st (cat "mem." id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3))))))
-                         (t (absorb-rss-fields st id (at r 2) fields)))
-                       res (cdr rs)))))
-
+                         (t (absorb-rss-fields st id (at r 2) fields))) res (cdr rs)))))
 ;; Extracts each RSS RESULT field into samples.
-(def- absorb-rss-fields ((st any) (id str) (out str) (fs (list str))) -> any
-  (if (null fs)
-    st
-    (let* ((f (car fs))
-           (v (pgm/result-field out f)))
-      (absorb-rss-fields
-        (if (fx> v 0)
-          (put st "samples" (pgm/add-sample (get st "samples") (cat "mem." id "." f) v))
-          (pgm/add-err st (cat "mem." id "." f ": missing or zero RSS field")))
-        id out (cdr fs)))))
-
+(def- absorb-rss-fields ((st any) (id str) (out str) (fs (list str))) -> any (if (null fs) st (let* ((f (car fs)) (v (pgm/result-field out f)))
+      (absorb-rss-fields (if (fx> v 0) (put st "samples" (pgm/add-sample (get st "samples") (cat "mem." id "." f) v))
+          (pgm/add-err st (cat "mem." id "." f ": missing or zero RSS field"))) id out (cdr fs)))))
 ;; Runs and absorbs Cachegrind copy/hot kernels.
-(def- run-and-absorb-cg ((cfg any) (st any)) -> any (!io !fs-ro !exec !actors !try)
-  (let ((cgs (get cfg "cg-runs")))
-    (cond
-      ((null cgs) st)
-      ((get cfg "no-valgrind")
-       (put st "notes" (cons "runtime.*.cg_ir/cg_d1m: disabled by --no-valgrind" (get st "notes"))))
-      ((not (stringp (get cfg "valgrind-bin")))
-       (put st "skips" (cons "runtime.*.cg_ir/cg_d1m: valgrind unavailable" (get st "skips"))))
-      (t (let* ((tasks (cg-task-specs cfg cgs nil))
-                (res (pgm/run-cachegrind-tasks cfg tasks)))
-           (absorb-cg-loop st cgs res))))))
-
+(def- run-and-absorb-cg ((cfg any) (st any)) -> any (!io !fs-ro !exec !actors !try) (let ((cgs (get cfg "cg-runs")))
+    (cond ((null cgs) st) ((get cfg "no-valgrind") (put st "notes" (cons "runtime.*.cg_ir/cg_d1m: disabled by --no-valgrind" (get st "notes"))))
+      ((not (stringp (get cfg "valgrind-bin"))) (put st "skips" (cons "runtime.*.cg_ir/cg_d1m: valgrind unavailable" (get st "skips"))))
+      (t (let* ((tasks (cg-task-specs cfg cgs nil)) (res (pgm/run-cachegrind-tasks cfg tasks))) (absorb-cg-loop st cgs res))))))
 ;; Converts catalog cachegrind entries into measure/run-cachegrind-tasks specs.
-(def- cg-task-specs ((cfg any) (cgs (list any)) (acc (list any))) -> (list any)
-  (if (null cgs)
-    (reverse acc)
-    (let ((e (car cgs)))
-      (cg-task-specs cfg (cdr cgs)
+(def- cg-task-specs ((cfg any) (cgs (list any)) (acc (list any))) -> (list any) (if (null cgs) (reverse acc) (let ((e (car cgs))) (cg-task-specs cfg (cdr cgs)
                      (cons (vec (at e 0) (run-bin cfg (at e 2) nil) (at e 3) nil (get cfg "work")) acc)))))
-
 ;; Absorbs cachegrind results into .cg_ir and .cg_d1m samples.
-(def- absorb-cg-loop ((st any) (cgs (list any)) (res any)) -> any
-  (if (null cgs)
-    st
-    (let* ((id (at (car cgs) 0))
-           (v (get res id)))
-      (absorb-cg-loop
-        (cond
-          ((null v) (pgm/add-err st (cat "cachegrind " id ": no result")))
-          ((or (not (fx= (at v 2) 0)) (fx<= (at v 0) 0) (fx< (at v 1) 0))
-           (pgm/add-err st (cat "cachegrind " id " failed: " (at v 3))))
-          (t (put st "samples"
+(def- absorb-cg-loop ((st any) (cgs (list any)) (res any)) -> any (if (null cgs) st (let* ((id (at (car cgs) 0))
+           (v (get res id))) (absorb-cg-loop (cond ((null v) (pgm/add-err st (cat "cachegrind " id ": no result")))
+          ((or (not (fx= (at v 2) 0)) (fx<= (at v 0) 0) (fx< (at v 1) 0)) (pgm/add-err st (cat "cachegrind " id " failed: " (at v 3)))) (t (put st "samples"
                   (pgm/add-sample (pgm/add-sample (get st "samples") (cat "runtime." id ".cg_ir") (at v 0))
-                                  (cat "runtime." id ".cg_d1m") (at v 1)))))
-        (cdr cgs) res))))
-
-;; Runs an unpinned solo parallel-compile probe across 1..max-reps (3 in --full, 1 in --quick) with an
-;; 8-thread worker-pool cap (par-compile-env), enforcing bit-for-bit ELF SHA-256 identity across repetitions.
+                                  (cat "runtime." id ".cg_d1m") (at v 1))))) (cdr cgs) res))))
+;; Runs an unpinned solo parallel-compile probe across 1..max-reps (3 in --full, 1 in --quick) with an 8-thread worker-pool cap (par-compile-env), enforcing bit-for-bit ELF SHA-256 identity across repetitions.
 (def- run-par-compile-reps ((cfg any) (st any) (d any) (rep i64) (max-reps i64)) -> any (!io !fs-ro !fs !exec !try)
-  (if (fx> rep max-reps)
-    st
-    (let* ((id (at d 0))
-           (out (compile-out cfg id rep))
-           (out1p (compile-out cfg id 1))
-           (tid (cat "c:" id ":" (str rep)))
-           (argv (compile-argv cfg (at d 3) (at d 4) (at d 5) "elf" (at d 6) out))
-           (want-rss (pgc/member-str id (pgc/rss-compiles)))
-           (tk (make-task cfg 4000000 tid argv (pgm/par-compile-env) (get cfg "root") t nil want-rss))
-           (r (pgm/run-solo-task cfg tk))
-           (st1 (cond
-                  ((or (not (fx= (at r 1) 0)) (not (nonempty-p out)))
-                   (pgm/add-err st (cat "devloop " id " rep " (str rep) " failed: " (pgm/tail-text (at r 3)))))
-                  ((and (fx> rep 1) (not (nonempty-p out1p)))
+  (if (fx> rep max-reps) st (let* ((id (at d 0)) (out (compile-out cfg id rep)) (out1p (compile-out cfg id 1))
+           (tid (cat "c:" id ":" (str rep))) (argv (compile-argv cfg (at d 3) (at d 4) (at d 5) "elf" (at d 6) out))
+           (want-rss (pgc/member-str id (pgc/rss-compiles))) (tk (make-task cfg 4000000 tid argv (pgm/par-compile-env) (get cfg "root") t nil want-rss))
+           (r (pgm/run-solo-task cfg tk)) (st1 (cond ((or (not (fx= (at r 1) 0)) (not (nonempty-p out)))
+                   (pgm/add-err st (cat "devloop " id " rep " (str rep) " failed: " (pgm/tail-text (at r 3))))) ((and (fx> rep 1) (not (nonempty-p out1p)))
                    (pgm/add-err st (cat "devloop " id ": rep 1 ELF missing before repetition " (str rep) " SHA-256 check")))
-                  ((and (fx> rep 1)
-                        (not (equal (pgf/file-sha256 out) (pgf/file-sha256 out1p))))
+                  ((and (fx> rep 1) (not (equal (pgf/file-sha256 out) (pgf/file-sha256 out1p))))
                    (pgm/add-err st (cat "devloop " id ": repetition " (str rep) " SHA-256 differs from rep 1")))
-                  (t (absorb-pmu cfg st tid (cat "compile." id) r t want-rss)))))
-      (run-par-compile-reps cfg st1 d (fx+ rep 1) max-reps))))
-
+                  (t (absorb-pmu cfg st tid (cat "compile." id) r t want-rss))))) (run-par-compile-reps cfg st1 d (fx+ rep 1) max-reps))))
 ;; Runs and absorbs developer-loop solo/warm compile probes.
-(def- run-and-absorb-devloop ((cfg any) (st any) (ds (list any))) -> any (!io !fs-ro !fs !exec !try)
-  (if (null ds)
-    st
-    (let* ((d (car ds))
-           (id (at d 0))
-           (kind (at d 2))
-           (out (compile-out cfg id 1))
-           (tid (cat "c:" id ":1")))
-      (if (equal kind "par-compile")
+(def- run-and-absorb-devloop ((cfg any) (st any) (ds (list any))) -> any (!io !fs-ro !fs !exec !try) (if (null ds) st
+    (let* ((d (car ds)) (id (at d 0)) (kind (at d 2)) (out (compile-out cfg id 1)) (tid (cat "c:" id ":1"))) (if (equal kind "par-compile")
         (run-and-absorb-devloop cfg (run-par-compile-reps cfg st d 1 (get cfg "reps")) (cdr ds))
         ;; warm-compile: seed cache dir, hash seed ELF, remove seed ELF, then measure 2nd compile and verify hash.
-        (let* ((cdir (cat (get cfg "work") "/warm_cache_" id))
-               (_mk (sh/mkdir-p cdir))
-               (wenv (pgm/warm-env cdir))
-               (argv (append (list (get cfg "alien") "--file"
-                                   (pgm/remap-mini-path (get cfg "mini-file")
-                                                        (pgm/remap-awfy-path (get cfg "awfy-dir") (at d 3)))
-                                   (at d 4) "--target" (at d 5))
-                             (append (at d 6) (list "--out-elf" out))))
+        (let* ((cdir (cat (get cfg "work") "/warm_cache_" id)) (_mk (sh/mkdir-p cdir)) (wenv (pgm/warm-env cdir))
+               (argv (append (list (get cfg "alien") "--file" (pgm/remap-mini-path (get cfg "mini-file") (pgm/remap-awfy-path (get cfg "awfy-dir") (at d 3)))
+                                   (at d 4) "--target" (at d 5)) (append (at d 6) (list "--out-elf" out))))
                (tk0 (make-task cfg 4000000 (cat "b:warm_" id) argv wenv (get cfg "root") nil t nil))
-               (r0 (pgm/run-solo-task cfg tk0))
-               (ok0 (and (fx= (at r0 1) 0) (nonempty-p out)))
-               (h0 (if ok0 (pgf/file-sha256 out) ""))
-               (_rm (if ok0 (sh/rm-rf out) nil))
-               (tk1 (make-task cfg 2000000 tid argv wenv (get cfg "root") t t nil))
-               (r1 (if ok0 (pgm/run-solo-task cfg tk1) r0))
-               (st1 (cond
+               (r0 (pgm/run-solo-task cfg tk0)) (ok0 (and (fx= (at r0 1) 0) (nonempty-p out)))
+               (h0 (if ok0 (pgf/file-sha256 out) "")) (_rm (if ok0 (sh/rm-rf out) nil)) (tk1 (make-task cfg 2000000 tid argv wenv (get cfg "root") t t nil))
+               (r1 (if ok0 (pgm/run-solo-task cfg tk1) r0)) (st1 (cond
                       ((not ok0) (pgm/add-err st (cat "devloop " id " seed build failed: " (pgm/tail-text (at r0 3)))))
                       ((or (not (fx= (at r1 1) 0)) (not (nonempty-p out)))
-                       (pgm/add-err st (cat "devloop " id " warm build failed: " (pgm/tail-text (at r1 3)))))
-                      ((not (equal (pgf/file-sha256 out) h0))
+                       (pgm/add-err st (cat "devloop " id " warm build failed: " (pgm/tail-text (at r1 3))))) ((not (equal (pgf/file-sha256 out) h0))
                        (pgm/add-err st (cat "devloop " id " warm build ELF SHA-256 differs from seed build")))
-                      (t (absorb-pmu cfg st tid (cat "compile." id) r1 t nil)))))
-          (run-and-absorb-devloop cfg st1 (cdr ds)))))))
-
+                      (t (absorb-pmu cfg st tid (cat "compile." id) r1 t nil))))) (run-and-absorb-devloop cfg st1 (cdr ds)))))))
 ;; ===========================================================================
 ;; Format inspection, size matrix, and invariants
 ;; ===========================================================================
-
 ;; Adds ELF 4-bucket + rela + dirty_pages breakdown for one file (include-rela nil for compiler).
-(def- absorb-elf-bd ((st any) (name str) (path str) (include-rela bool)) -> any (!fs-ro !try)
-  (let ((bd (pgf/elf-breakdown (read-or-empty path))))
-    (if (null bd)
-      (pgm/add-err st (cat "size." name ": " path " is not a readable ELF64 file"))
-      (let* ((sm0 (get st "samples"))
+(def- absorb-elf-bd ((st any) (name str) (path str) (include-rela bool)) -> any (!fs-ro !try) (let ((bd (pgf/elf-breakdown (read-or-empty path)))) (if (null bd)
+      (pgm/add-err st (cat "size." name ": " path " is not a readable ELF64 file")) (let* ((sm0 (get st "samples"))
              (sm1 (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample sm0
-                    (cat "size." name ".text") (at bd 0))
-                    (cat "size." name ".rodata") (at bd 1))
-                    (cat "size." name ".data") (at bd 2))
-                    (cat "size." name ".bss") (at bd 3))
-                    (cat "size." name ".dirty_pages") (at bd 5)))
-             (sm2 (if include-rela (pgm/add-sample sm1 (cat "size." name ".rela") (at bd 4)) sm1)))
-        (put st "samples" sm2)))))
-
+                    (cat "size." name ".text") (at bd 0)) (cat "size." name ".rodata") (at bd 1))
+                    (cat "size." name ".data") (at bd 2)) (cat "size." name ".bss") (at bd 3)) (cat "size." name ".dirty_pages") (at bd 5)))
+             (sm2 (if include-rela (pgm/add-sample sm1 (cat "size." name ".rela") (at bd 4)) sm1))) (put st "samples" sm2)))))
 ;; Loop over ELF segment-outputs.
 (def- absorb-elf-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try)
   (if (null ids) st (absorb-elf-loop cfg (absorb-elf-bd st (car ids) (out1 cfg (car ids)) t) (cdr ids))))
-
 ;; Loop over Mach-O64 outputs.
-(def- absorb-macho-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try)
-  (if (null ids)
-    st
-    (let* ((id (car ids))
-           (bd (pgf/macho-breakdown (read-or-empty (out1 cfg id)))))
-      (absorb-macho-loop cfg
-                         (if (null bd)
-                           (pgm/add-err st (cat "size." id ": not a readable Mach-O64 object"))
-                           (put st "samples"
+(def- absorb-macho-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try) (if (null ids) st
+    (let* ((id (car ids)) (bd (pgf/macho-breakdown (read-or-empty (out1 cfg id))))) (absorb-macho-loop cfg
+                         (if (null bd) (pgm/add-err st (cat "size." id ": not a readable Mach-O64 object")) (put st "samples"
                                 (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (get st "samples")
-                                  (cat "size." id ".text") (at bd 0))
-                                  (cat "size." id ".const") (at bd 1))
-                                  (cat "size." id ".data") (at bd 2))
-                                  (cat "size." id ".data_const") (at bd 3))))
-                         (cdr ids)))))
-
+                                  (cat "size." id ".text") (at bd 0)) (cat "size." id ".const") (at bd 1))
+                                  (cat "size." id ".data") (at bd 2)) (cat "size." id ".data_const") (at bd 3)))) (cdr ids)))))
 ;; Loop over COFF/PE64 outputs.
-(def- absorb-coff-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try)
-  (if (null ids)
-    st
-    (let* ((id (car ids))
-           (bd (pgf/coff-breakdown (read-or-empty (out1 cfg id)))))
-      (absorb-coff-loop cfg
-                        (if (null bd)
+(def- absorb-coff-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try) (if (null ids) st
+    (let* ((id (car ids)) (bd (pgf/coff-breakdown (read-or-empty (out1 cfg id))))) (absorb-coff-loop cfg (if (null bd)
                           (pgm/add-err st (cat "size." id ": not a readable COFF/PE64 object"))
-                          (put st "samples"
-                               (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample
-                                 (pgm/add-sample (pgm/add-sample (get st "samples")
-                                   (cat "size." id ".text") (at bd 0))
-                                   (cat "size." id ".rdata") (at bd 1))
-                                   (cat "size." id ".data") (at bd 2))
-                                   (cat "size." id ".pdata") (at bd 3))
-                                   (cat "size." id ".xdata") (at bd 4))
-                                   (cat "size." id ".bss") (at bd 5))))
-                        (cdr ids)))))
-
+                          (put st "samples" (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (get st "samples")
+                                   (cat "size." id ".text") (at bd 0)) (cat "size." id ".rdata") (at bd 1))
+                                   (cat "size." id ".data") (at bd 2)) (cat "size." id ".pdata") (at bd 3))
+                                   (cat "size." id ".xdata") (at bd 4)) (cat "size." id ".bss") (at bd 5)))) (cdr ids)))))
 ;; Loop over Wasm32 .code/.data/.custom section outputs.
-(def- absorb-wasm-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try)
-  (if (null ids)
-    st
-    (let* ((id (car ids))
-           (bd (pgf/wasm-breakdown (read-or-empty (out1 cfg id)))))
-      (absorb-wasm-loop cfg
-                        (if (null bd)
+(def- absorb-wasm-loop ((cfg any) (st any) (ids (list str))) -> any (!fs-ro !try) (if (null ids) st
+    (let* ((id (car ids)) (bd (pgf/wasm-breakdown (read-or-empty (out1 cfg id))))) (absorb-wasm-loop cfg (if (null bd)
                           (pgm/add-err st (cat "size." id ": not a valid Wasm32 module"))
-                          (put st "samples"
-                               (pgm/add-sample (pgm/add-sample (pgm/add-sample (get st "samples")
-                                 (cat "size." id ".code") (at bd 0))
-                                 (cat "size." id ".data") (at bd 1))
-                                 (cat "size." id ".custom") (at bd 2))))
-                        (cdr ids)))))
-
+                          (put st "samples" (pgm/add-sample (pgm/add-sample (pgm/add-sample (get st "samples")
+                                 (cat "size." id ".code") (at bd 0)) (cat "size." id ".data") (at bd 1)) (cat "size." id ".custom") (at bd 2)))) (cdr ids)))))
 ;; Loop over Wasm32 gzip -9 outputs.
-(def- absorb-gz-loop ((cfg any) (st any) (ids (list str))) -> any (!io !fs-ro !exec !try)
-  (cond
-    ((null ids) st)
+(def- absorb-gz-loop ((cfg any) (st any) (ids (list str))) -> any (!io !fs-ro !exec !try) (cond ((null ids) st)
     ((not (stringp (get cfg "gzip-bin"))) (put st "skips" (cons "size.*.gz9: gzip not found" (get st "skips"))))
-    (t (let ((r (sh/exec-cmd (list (get cfg "gzip-bin") "-9" "-n" "-c" (out1 cfg (car ids))) "")))
-         (absorb-gz-loop cfg
+    (t (let ((r (sh/exec-cmd (list (get cfg "gzip-bin") "-9" "-n" "-c" (out1 cfg (car ids))) ""))) (absorb-gz-loop cfg
                          (if (and (fx= (at r 0) 0) (fx> (len (at r 1)) 0))
                            (put st "samples" (pgm/add-sample (get st "samples") (cat "size." (car ids) ".gz9") (len (at r 1))))
-                           (pgm/add-err st (cat "size." (car ids) ".gz9: gzip failed")))
-                         (cdr ids))))))
-
+                           (pgm/add-err st (cat "size." (car ids) ".gz9: gzip failed"))) (cdr ids))))))
 ;; Validates every selected sized compile output structurally and records its byte size.
-(def- absorb-sized-valid ((cfg any) (st any) (cs (list any))) -> any (!fs-ro !try)
-  (if (null cs)
-    st
-    (let* ((c (car cs))
-           (id (at c 0))
-           (out (out1 cfg id)))
-      (absorb-sized-valid cfg
-                          (if (not (sh/file-p out))
-                            st
+(def- absorb-sized-valid ((cfg any) (st any) (cs (list any))) -> any (!fs-ro !try) (if (null cs) st
+    (let* ((c (car cs)) (id (at c 0)) (out (out1 cfg id))) (absorb-sized-valid cfg (if (not (sh/file-p out)) st
                             (let ((st1 (put st "samples" (pgm/add-sample (get st "samples") (cat "size." id ".bytes") (sh/file-size out)))))
-                              (if (pgf/output-valid-p (read-or-empty out) (at c 4))
-                                st1
-                                (pgm/add-err st1 (cat "size." id ": " out " failed structural format check")))))
-                          (cdr cs)))))
-
+                              (if (pgf/output-valid-p (read-or-empty out) (at c 4)) st1
+                                (pgm/add-err st1 (cat "size." id ": " out " failed structural format check"))))) (cdr cs)))))
 ;; Collects ELF executable paths for binary-hygiene invariants.
-(def- elf-hygiene-paths ((cfg any)) -> (list str)
-  (let ((c-elfs (collect-elf-out1 cfg (get cfg "compiles") nil))
-        (b-elfs (collect-rt-elfs cfg (get cfg "builds") nil))
-        (t-elfs (collect-tool-elfs cfg (get cfg "runs") nil)))
+(def- elf-hygiene-paths ((cfg any)) -> (list str) (let ((c-elfs (collect-elf-out1 cfg (get cfg "compiles") nil))
+        (b-elfs (collect-rt-elfs cfg (get cfg "builds") nil)) (t-elfs (collect-tool-elfs cfg (get cfg "runs") nil)))
     (cons (get cfg "compiler") (append c-elfs (append b-elfs t-elfs)))))
-
 ;; Selected compile ELF paths.
-(def- collect-elf-out1 ((cfg any) (cs (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((null cs) (reverse acc))
-    ((equal (at (car cs) 5) "elf") (collect-elf-out1 cfg (cdr cs) (cons (out1 cfg (at (car cs) 0)) acc)))
-    (t (collect-elf-out1 cfg (cdr cs) acc))))
-
+(def- collect-elf-out1 ((cfg any) (cs (list any)) (acc (list str))) -> (list str) (cond ((null cs) (reverse acc))
+    ((equal (at (car cs) 5) "elf") (collect-elf-out1 cfg (cdr cs) (cons (out1 cfg (at (car cs) 0)) acc))) (t (collect-elf-out1 cfg (cdr cs) acc))))
 ;; Unmeasured runtime build ELF paths.
-(def- collect-rt-elfs ((cfg any) (bs (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((null bs) (reverse acc))
-    ((equal (at (car bs) 3) "elf")
+(def- collect-rt-elfs ((cfg any) (bs (list any)) (acc (list str))) -> (list str) (cond ((null bs) (reverse acc)) ((equal (at (car bs) 3) "elf")
      (collect-rt-elfs cfg (cdr bs) (cons (pgf/out-path (get cfg "work") (cat "rt_" (at (car bs) 0)) "elf" "x86-64-linux") acc)))
     (t (collect-rt-elfs cfg (cdr bs) acc))))
-
 ;; Build tool ELF paths used by runtime entries.
-(def- collect-tool-elfs ((cfg any) (rs (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((null rs) (reverse acc))
-    ((s/starts-with (at (car rs) 2) "tool:")
+(def- collect-tool-elfs ((cfg any) (rs (list any)) (acc (list str))) -> (list str) (cond ((null rs) (reverse acc)) ((s/starts-with (at (car rs) 2) "tool:")
      (collect-tool-elfs cfg (cdr rs) (cons (cat (get cfg "root") "/build/" (sub (at (car rs) 2) 5 (len (at (car rs) 2)))) acc)))
     (t (collect-tool-elfs cfg (cdr rs) acc))))
-
 ;; Sums ELF hygiene violations across segment lists.
 (def- sum-elf-viol ((segl (list any)) (kind i64) (acc i64)) -> i64
   (if (null segl) acc (sum-elf-viol (cdr segl) kind (fx+ acc (pgf/seg-violations (car segl) kind 0)))))
-
 ;; Counts nil segment lists (unreadable ELFs).
-(def- count-nil ((xs (list any)) (acc i64)) -> i64
-  (if (null xs) acc (count-nil (cdr xs) (if (null (car xs)) (fx+ acc 1) acc))))
-
+(def- count-nil ((xs (list any)) (acc i64)) -> i64 (if (null xs) acc (count-nil (cdr xs) (if (null (car xs)) (fx+ acc 1) acc))))
 ;; Counts readable ELFs missing PT_GNU_STACK.
-(def- count-no-gnu-stack ((segl (list any)) (acc i64)) -> i64
-  (cond
-    ((null segl) acc)
-    ((and (pairp (car segl)) (not (pgf/has-seg-type (car segl) 1685382481)))
-     (count-no-gnu-stack (cdr segl) (fx+ acc 1)))
-    (t (count-no-gnu-stack (cdr segl) acc))))
-
+(def- count-no-gnu-stack ((segl (list any)) (acc i64)) -> i64 (cond ((null segl) acc) ((and (pairp (car segl)) (not (pgf/has-seg-type (car segl) 1685382481)))
+     (count-no-gnu-stack (cdr segl) (fx+ acc 1))) (t (count-no-gnu-stack (cdr segl) acc))))
 ;; Reads ELF segments for each path in files.
 (def- map-elf-segs ((files (list str))) -> (list any) (!fs-ro !try)
   (if (null files) nil (cons (pgf/elf-segments (read-or-empty (car files))) (map-elf-segs (cdr files)))))
-
 ;; Builds #(codec-name path) pairs for selected isolated single-codec targets.
-(def- sel-codec-pairs ((cfg any) (cids (list str)) (ts (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null ts) (reverse acc))
-    ((pgc/member-str (at (car ts) 0) cids)
-     (sel-codec-pairs cfg cids (cdr ts) (cons (vec (at (car ts) 1) (out1 cfg (at (car ts) 0))) acc)))
-    (t (sel-codec-pairs cfg cids (cdr ts) acc))))
-
+(def- sel-codec-pairs ((cfg any) (cids (list str)) (ts (list any)) (acc (list any))) -> (list any) (cond
+    ((null ts) (reverse acc)) ((pgc/member-str (at (car ts) 0) cids)
+     (sel-codec-pairs cfg cids (cdr ts) (cons (vec (at (car ts) 1) (out1 cfg (at (car ts) 0))) acc))) (t (sel-codec-pairs cfg cids (cdr ts) acc))))
 ;; Adds each metric id -> int sample present in map bm into samples map sm.
-(def- add-bloat-samples ((ks (list str)) (bm any) (sm any)) -> any
-  (if (null ks)
-    sm
-    (let ((v (get bm (car ks))))
+(def- add-bloat-samples ((ks (list str)) (bm any) (sm any)) -> any (if (null ks) sm (let ((v (get bm (car ks))))
       (add-bloat-samples (cdr ks) bm (if (fixnump v) (pgm/add-sample sm (car ks) v) sm)))))
-
 ;; Absorbs all size, format breakdown, and zero-tolerance invariant metrics.
 (def- absorb-sizes-and-invariants ((cfg any) (st any)) -> any (!io !fs-ro !exec !try)
-  (let* ((cids (pgc/compile-ids (get cfg "compiles")))
-         (fc (pgf/check-file-caps (get cfg "root")))
-         (src-loc (at fc 0))
-         (lib-loc (at fc 3))
-         (fc-errs (at fc 7))
-         (tools-loc (at fc 8))
-         (lib-recs (at fc 9))
-         (rb (pgb/collect-repo-bloat (get cfg "root") tools-loc lib-recs))
-         (rt-tb (pgf/rt-templates-bytes (get cfg "root")))
-         (sm00 (pgm/add-sample (get st "samples") "size.compiler.bytes" (sh/file-size (get cfg "compiler"))))
+  (let* ((cids (pgc/compile-ids (get cfg "compiles"))) (fc (pgf/check-file-caps (get cfg "root"))) (src-loc (at fc 0))
+         (lib-loc (at fc 3)) (fc-errs (at fc 7)) (tools-loc (at fc 8)) (lib-recs (at fc 9)) (rb (pgb/collect-repo-bloat (get cfg "root") tools-loc lib-recs))
+         (rt-tb (pgf/rt-templates-bytes (get cfg "root"))) (sm00 (pgm/add-sample (get st "samples") "size.compiler.bytes" (sh/file-size (get cfg "compiler"))))
          (sm0a (if (fx> src-loc 0) (pgm/add-sample sm00 "size.src.loc" src-loc) sm00))
          (sm0b (if (fx> lib-loc 0) (pgm/add-sample sm0a "size.lib.loc" lib-loc) sm0a))
          (sm0c (if (fx> rt-tb 0) (pgm/add-sample sm0b "size.rt_templates.bytes" rt-tb) sm0b))
          (sm0 (add-bloat-samples (append (pgc/repo-bloat-size-ids) (list "info.ext_ml.loc" "info.ext_ml.bytes"))
-                                 (at rb 0) sm0c))
-         (st00 (add-errs (put st "samples" sm0) (append fc-errs (at rb 1))))
+                                 (at rb 0) sm0c)) (st00 (add-errs (put st "samples" sm0) (append fc-errs (at rb 1))))
          (st0a (if (or (fx> src-loc 0) (fx< src-loc 0)) st00 (pgm/add-err st00 "size.src.loc: no src/*.aln files found")))
          (st0b (if (or (fx> lib-loc 0) (fx< lib-loc 0)) st0a (pgm/add-err st0a "size.lib.loc: no lib/*.aln files found")))
-         (st0 (if (fx> rt-tb 0)
-                st0b
-                (pgm/add-err st0b (if (fx< rt-tb 0)
-                                    "size.rt_templates.bytes: failed to scan runtime template shards under src/"
+         (st0 (if (fx> rt-tb 0) st0b (pgm/add-err st0b (if (fx< rt-tb 0) "size.rt_templates.bytes: failed to scan runtime template shards under src/"
                                     "size.rt_templates.bytes: no runtime template shards found under src/"))))
-         (st1 (absorb-sized-valid cfg st0 (get cfg "compiles")))
-         (st2 (absorb-elf-bd st1 "compiler" (get cfg "compiler") nil))
+         (st1 (absorb-sized-valid cfg st0 (get cfg "compiles"))) (st2 (absorb-elf-bd st1 "compiler" (get cfg "compiler") nil))
          (st3 (absorb-elf-loop cfg st2 (pgc/keep-strs (pgc/segment-outputs) cids nil)))
          (st4 (absorb-macho-loop cfg st3 (pgc/keep-strs (pgc/macho-outputs) cids nil)))
          (st5 (absorb-coff-loop cfg st4 (pgc/keep-strs (pgc/coff-outputs) cids nil)))
          (st6 (absorb-wasm-loop cfg st5 (pgc/keep-strs (pgc/wasm-section-outputs) cids nil)))
-         (st7 (absorb-gz-loop cfg st6 (pgc/keep-strs (pgc/gz-outputs) cids nil)))
-         (segl (map-elf-segs (elf-hygiene-paths cfg)))
-         (sm (get st7 "samples"))
-         (smi0 (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample sm
-                  "invariant.elf_wx_segments" (sum-elf-viol segl 1 0))
-                  "invariant.elf_exec_stack" (sum-elf-viol segl 2 0))
-                  "invariant.elf_dynamic" (sum-elf-viol segl 3 0))
-                  "invariant.elf_unreadable" (count-nil segl 0))
-                  "info.elf_missing_gnu_stack" (count-no-gnu-stack segl 0)))
-         (smi1 (if (fx>= (at fc 1) 0)
-                 (pgm/add-sample (pgm/add-sample smi0 "invariant.src_files_over_cap" (at fc 1))
-                                 "info.src.max_file_loc" (at fc 2))
-                 smi0))
+         (st7 (absorb-gz-loop cfg st6 (pgc/keep-strs (pgc/gz-outputs) cids nil))) (segl (map-elf-segs (elf-hygiene-paths cfg))) (sm (get st7 "samples"))
+         (smi0 (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample (pgm/add-sample sm "invariant.elf_wx_segments" (sum-elf-viol segl 1 0))
+                  "invariant.elf_exec_stack" (sum-elf-viol segl 2 0)) "invariant.elf_dynamic" (sum-elf-viol segl 3 0))
+                  "invariant.elf_unreadable" (count-nil segl 0)) "info.elf_missing_gnu_stack" (count-no-gnu-stack segl 0)))
+         (smi1 (if (fx>= (at fc 1) 0) (pgm/add-sample (pgm/add-sample smi0 "invariant.src_files_over_cap" (at fc 1)) "info.src.max_file_loc" (at fc 2)) smi0))
          (smi2 (if (fx>= (at fc 4) 0) (pgm/add-sample smi1 "invariant.lib_files_over_cap" (at fc 4)) smi1))
          (smi (if (fx>= (at fc 5) 0) (pgm/add-sample smi2 "invariant.tools_files_over_cap" (at fc 5)) smi2))
-         (st8 (put (put st7 "samples" smi) "notes" (append (get st7 "notes") (at fc 6))))
-         (st9 (absorb-extra-invariants cfg st8 cids)))
-    st9))
-
+         (st8 (put (put st7 "samples" smi) "notes" (append (get st7 "notes") (at fc 6)))) (st9 (absorb-extra-invariants cfg st8 cids))) st9))
 ;; Browser 1 MiB ceiling, codec tree-shaking leaks, disassembly hygiene, and Stage-2 fixed point.
 (def- absorb-extra-invariants ((cfg any) (st any) (cids (list str))) -> any (!io !fs-ro !exec !try)
   (let* ((st1 (if (and (pgc/member-str "browser_web_wasm32" cids) (nonempty-p (out1 cfg "browser_web_wasm32")))
-                (put st "samples" (pgm/add-sample (get st "samples") "invariant.browser_web_over_1mib"
-                                                  (if (fx>= (sh/file-size (out1 cfg "browser_web_wasm32"))
-                                                            (pgc/browser-web-ceiling)) 1 0)))
-                st))
-         (cpairs (sel-codec-pairs cfg cids (pgc/codec-targets) nil))
-         (st2 (if (pairp cpairs)
-                (let ((ck (pgf/check-codec-shake-leaks cpairs)))
+                (put st "samples" (pgm/add-sample (get st "samples") "invariant.browser_web_over_1mib" (if (fx>= (sh/file-size (out1 cfg "browser_web_wasm32"))
+                                                            (pgc/browser-web-ceiling)) 1 0))) st)) (cpairs (sel-codec-pairs cfg cids (pgc/codec-targets) nil))
+         (st2 (if (pairp cpairs) (let ((ck (pgf/check-codec-shake-leaks cpairs)))
                   (put (put st1 "samples" (pgm/add-sample (get st1 "samples") "invariant.codec_shake_leaks" (at ck 0)))
-                       "notes" (append (get st1 "notes") (at ck 1))))
-                st1))
-         (dis-ids (pgc/keep-strs (pgc/disasm-outputs) cids nil))
-         (st3 (cond
-                ((null dis-ids) st2)
-                ((not (stringp (get cfg "objdump-bin")))
+                       "notes" (append (get st1 "notes") (at ck 1)))) st1)) (dis-ids (pgc/keep-strs (pgc/disasm-outputs) cids nil))
+         (st3 (cond ((null dis-ids) st2) ((not (stringp (get cfg "objdump-bin")))
                  (put st2 "skips" (cons "invariant.disasm_bad: objdump not found" (get st2 "skips"))))
-                (t (let ((dr (pgf/disasm-bad-count (get cfg "objdump-bin") (map-out1 cfg dis-ids))))
-                     (if (at dr 0)
+                (t (let ((dr (pgf/disasm-bad-count (get cfg "objdump-bin") (map-out1 cfg dis-ids)))) (if (at dr 0)
                        (put st2 "samples" (pgm/add-sample (get st2 "samples") "invariant.disasm_bad" (at dr 1)))
-                       (pgm/add-err st2 (at dr 2)))))))
-         (s2o (compile-out cfg "stage2_self" 1)))
-    (if (and (get cfg "stage2") (nonempty-p s2o))
-      (put st3 "samples" (pgm/add-sample (get st3 "samples") "invariant.stage2_fixed_point"
-                                         (if (sh/files-equal-p s2o (get cfg "compiler")) 0 1)))
-      st3)))
-
+                       (pgm/add-err st2 (at dr 2))))))) (s2o (compile-out cfg "stage2_self" 1))) (if (and (get cfg "stage2") (nonempty-p s2o))
+      (put st3 "samples" (pgm/add-sample (get st3 "samples") "invariant.stage2_fixed_point" (if (sh/files-equal-p s2o (get cfg "compiler")) 0 1))) st3)))
 ;; Maps compile ids to their repetition-1 output paths.
-(def- map-out1 ((cfg any) (ids (list str))) -> (list str)
-  (if (null ids) nil (cons (out1 cfg (car ids)) (map-out1 cfg (cdr ids)))))
-
+(def- map-out1 ((cfg any) (ids (list str))) -> (list str) (if (null ids) nil (cons (out1 cfg (car ids)) (map-out1 cfg (cdr ids)))))
 ;; ===========================================================================
 ;; 3-Phase Dynamic Measurement Driver
 ;; ===========================================================================
-
 ;; Compiles that repeat in repetitions 2..reps (all except full1 and heavy1).
-(def- rep-compiles ((cs (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null cs) (reverse acc))
-    ((pgc/member-str (at (car cs) 1) (list "full1" "heavy1")) (rep-compiles (cdr cs) acc))
-    (t (rep-compiles (cdr cs) (cons (car cs) acc)))))
-
+(def- rep-compiles ((cs (list any)) (acc (list any))) -> (list any) (cond ((null cs) (reverse acc))
+    ((pgc/member-str (at (car cs) 1) (list "full1" "heavy1")) (rep-compiles (cdr cs) acc)) (t (rep-compiles (cdr cs) (cons (car cs) acc)))))
 ;; Non-RSS repeating compiles (safe to backfill reps 2..reps onto idle Phase-1 cores).
-(def- rep-nonrss-compiles ((cs (list any))) -> (list any)
-  (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 0))
-
+(def- rep-nonrss-compiles ((cs (list any))) -> (list any) (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 0))
 ;; RSS repeating compiles that stay in extra-reps (deltablue_o2_x64; pc_lib_os runs solo in Phase 2).
-(def- rep-rss-compiles ((cs (list any))) -> (list any)
-  (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 1))
-
+(def- rep-rss-compiles ((cs (list any))) -> (list any) (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 1))
 ;; Full1/heavy1 compiles tracked by compiler peak RSS (scheduled concurrently in Phase 1 for reps 2..reps).
-(def- full1-rss-compiles ((cs (list any)) (acc (list any))) -> (list any)
-  (cond
-    ((null cs) (reverse acc))
+(def- full1-rss-compiles ((cs (list any)) (acc (list any))) -> (list any) (cond ((null cs) (reverse acc))
     ((and (pgc/member-str (at (car cs) 1) (list "full1" "heavy1"))
-          (pgc/member-str (at (car cs) 0) (pgc/rss-compiles)))
-     (full1-rss-compiles (cdr cs) (cons (car cs) acc)))
-    (t (full1-rss-compiles (cdr cs) acc))))
-
-;; Extra Phase-1 tasks for reps 2..reps at explicit priority band (Band 2 = 10^9 for full1 RSS,
-;; Band 1 = 1 for non-RSS backfill so backfill never jumps ahead of queued rep-1 work).
+          (pgc/member-str (at (car cs) 0) (pgc/rss-compiles))) (full1-rss-compiles (cdr cs) (cons (car cs) acc))) (t (full1-rss-compiles (cdr cs) acc))))
+;; Extra Phase-1 tasks for reps 2..reps at explicit priority band (Band 2 = 10^9 for full1 RSS, Band 1 = 1 for non-RSS backfill so backfill never jumps ahead of queued rep-1 work).
 (def- phase1-extra-tasks ((cfg any) (ecs (list any)) (rep i64) (band i64) (acc (list any))) -> (list any)
-  (if (or (null ecs) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss")))
-    acc
+  (if (or (null ecs) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss"))) acc
     (phase1-extra-tasks cfg ecs (fx+ rep 1) band (append acc (compile-tasks-band cfg ecs rep band nil)))))
-
 ;; Absorbs Phase-1 extra compile repetitions 2..reps (verifying SHA-256 identity with rep 1).
 (def- absorb-phase1-extra ((cfg any) (st any) (res any) (ids (list str)) (rep i64)) -> any (!fs-ro !try)
-  (if (or (null ids) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss")))
-    st
+  (if (or (null ids) (fx> rep (get cfg "reps")) (not (get cfg "p1-par-rss"))) st
     (absorb-phase1-extra cfg (absorb-compiles cfg st res ids rep) res ids (fx+ rep 1))))
-
 ;; Formats integer list xs as comma-separated values (e.g. "927712, 935020, 1129596").
-(def- fmt-int-csv ((xs (list i64)) (acc str)) -> str
-  (if (null xs)
-    acc
-    (fmt-int-csv (cdr xs) (cat acc (if (equal acc "") "" ", ") (str (car xs))))))
-
-;; Dedicated stage2_self phase (v3.0.7): quiet 3-core batch with automatic adaptive 3->5 solo re-confirm on FAIL,
-;; IMPROVED beyond RSS floor, or >10% 3-core RSS spread (strict adaptive 3->5 solo directly under --ratchet,
-;; --baseline, --stage2-solo, unbudgeted, low-RAM, or <3 cores).
-;; Records "stage2 RSS: <mode> (reps: ... KiB[; prior 3-core: ... KiB])" in report notes and guarantees stop-err once.
+(def- fmt-int-csv ((xs (list i64)) (acc str)) -> str (if (null xs) acc (fmt-int-csv (cdr xs) (cat acc (if (equal acc "") "" ", ") (str (car xs))))))
+;; Dedicated stage2_self phase (v3.0.7): quiet 3-core batch with automatic adaptive 3->5 solo re-confirm on FAIL, IMPROVED beyond RSS floor, or >10% 3-core RSS spread (strict adaptive 3->5 solo directly under --ratchet, --baseline, --stage2-solo, unbudgeted, low-RAM, or <3 cores). Records "stage2 RSS: <mode> (reps: ... KiB[; prior 3-core: ... KiB])" in report notes and guarantees stop-err once.
 (def- run-and-absorb-stage2 ((cfg any) (st any)) -> any (!io !fs-ro !fs !exec !actors !try)
-  (let* ((n-in (len (get st "errors")))
-         (sr (pgm/run-stage2-phase cfg st))
-         (st0 (at sr 0))
-         (st1 (pgm/absorb-stage2-reps cfg st0 (at sr 1) 1 (at sr 2)))
-         (serr (at sr 3))
-         (mode (at sr 4))
-         (prior (at sr 5))
-         (st2 (if (and (not (equal serr "")) (fx= (len (get st1 "errors")) n-in))
-                (pgm/add-err st1 serr)
-                st1)))
-    (if (equal mode "")
-      st2
-      (let* ((raw-rs (get (get st2 "samples") "mem.stage2_self.max_rss_kb"))
-             (rs (if (pairp raw-rs) (reverse raw-rs) nil))
-             (short-n (and (pairp rs) (fx< (len rs) 3)))
+  (let* ((n-in (len (get st "errors"))) (sr (pgm/run-stage2-phase cfg st)) (st0 (at sr 0))
+         (st1 (pgm/absorb-stage2-reps cfg st0 (at sr 1) 1 (at sr 2))) (serr (at sr 3)) (mode (at sr 4)) (prior (at sr 5))
+         (st2 (if (and (not (equal serr "")) (fx= (len (get st1 "errors")) n-in)) (pgm/add-err st1 serr) st1)))
+    (if (equal mode "") st2 (let* ((raw-rs (get (get st2 "samples") "mem.stage2_self.max_rss_kb"))
+             (rs (if (pairp raw-rs) (reverse raw-rs) nil)) (short-n (and (pairp rs) (fx< (len rs) 3)))
              (wide (and (pairp rs) (fx>= (len rs) 3) (not (pgm/rss-spread-within-p rs 21 20))))
              (prior-s (if (pairp prior) (cat "; prior 3-core: " (fmt-int-csv prior "") " KiB") ""))
-             (why-s (cond (short-n "; <3 reps, ratchet blocked")
-                          (wide "; >5% spread, ratchet blocked")
-                          (t "")))
-             (rep-s (if (pairp rs)
-                      (cat " (reps: " (fmt-int-csv rs "") " KiB" prior-s why-s ")")
-                      (cat " (reps: none" prior-s ")"))))
-        (put (put st2 "stage2-mode" mode) "notes"
-             (cons (cat "stage2 RSS: " mode rep-s) (get st2 "notes")))))))
-
+             (why-s (cond (short-n "; <3 reps, ratchet blocked") (wide "; >5% spread, ratchet blocked") (t "")))
+             (rep-s (if (pairp rs) (cat " (reps: " (fmt-int-csv rs "") " KiB" prior-s why-s ")") (cat " (reps: none" prior-s ")"))))
+        (put (put st2 "stage2-mode" mode) "notes" (cons (cat "stage2 RSS: " mode rep-s) (get st2 "notes")))))))
 ;; Checks maxrss helper build status when any RSS-tracked compile is selected.
-(def- rss-helper-status ((cfg any) (st any)) -> any
-  (let* ((cids (append (pgc/compile-ids (get cfg "compiles"))
-                       (append (if (get cfg "stage2") (list "stage2_self") nil)
-                               (pgc/compile-ids (get cfg "devloop-runs")))))
-         (sel (pairp (pgc/keep-strs (pgc/rss-compiles) cids nil))))
-    (cond
-      ((not sel) st)
+(def- rss-helper-status ((cfg any) (st any)) -> any (let* ((cids (append (pgc/compile-ids (get cfg "compiles"))
+                       (append (if (get cfg "stage2") (list "stage2_self") nil) (pgc/compile-ids (get cfg "devloop-runs")))))
+         (sel (pairp (pgc/keep-strs (pgc/rss-compiles) cids nil)))) (cond ((not sel) st)
       ((equal (get cfg "rss-helper") "failed") (pgm/add-err st "mem.*.max_rss_kb: building maxrss.c failed"))
-      ((equal (get cfg "rss-helper") "no-cc") (put st "skips" (cons "mem.*.max_rss_kb: no C compiler (set CC)" (get st "skips"))))
-      (t st))))
-
+      ((equal (get cfg "rss-helper") "no-cc") (put st "skips" (cons "mem.*.max_rss_kb: no C compiler (set CC)" (get st "skips")))) (t st))))
 ;; Runs tasks: single-core tasks via dynamic pool, multi-worker ACR tasks solo on 4 dedicated cores.
 (def- run-task-batch ((cfg any) (tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
-  (let* ((split (split-mw-tasks tasks nil nil))
-         (r1 (pgm/run-dynamic-pool cfg (car split))))
-    (run-solo-list cfg (cdr split) r1)))
-
+  (let* ((split (split-mw-tasks tasks nil nil)) (r1 (pgm/run-dynamic-pool cfg (car split)))) (run-solo-list cfg (cdr split) r1)))
 ;; Splits tasks into (single-core-tasks . multi-core-tasks) by inspecting slot 6 (string CPU mask = multi-core).
-(def- split-mw-tasks ((ts (list any)) (sc (list any)) (mc (list any))) -> (pair (list any) (list any))
-  (cond
-    ((null ts) (cons (reverse sc) (reverse mc)))
-    ((stringp (at (car ts) 6)) (split-mw-tasks (cdr ts) sc (cons (car ts) mc)))
-    (t (split-mw-tasks (cdr ts) (cons (car ts) sc) mc))))
-
+(def- split-mw-tasks ((ts (list any)) (sc (list any)) (mc (list any))) -> (pair (list any) (list any)) (cond ((null ts) (cons (reverse sc) (reverse mc)))
+    ((stringp (at (car ts) 6)) (split-mw-tasks (cdr ts) sc (cons (car ts) mc))) (t (split-mw-tasks (cdr ts) (cons (car ts) sc) mc))))
 ;; Executes multi-core tasks solo one at a time so their 4 threads never share cores with other workers.
-(def- run-solo-list ((cfg any) (ts (list any)) (acc any)) -> any (!io !fs-ro !exec !try)
-  (if (null ts)
-    acc
-    (let ((r (pgm/run-solo-task cfg (car ts))))
-      (run-solo-list cfg (cdr ts) (put acc (at r 0) r)))))
-
-;; Runs repetitions 2..reps: RSS repeating compiles (plus non-RSS repeating compiles when Phase-1 backfill
-;; was not active, and serial full1 RSS compiles on < 32 GiB runners), then runtimes. Solo RSS compiles
-;; (pc_lib_os) are excluded here and measured in pgm/run-and-absorb-solo-rss.
-(def- extra-reps ((cfg any) (st any) (rep i64)) -> any (!io !fs-ro !exec !actors !try)
-  (if (fx> rep (get cfg "reps"))
-    st
-    (let* ((ser-rss (and (not (get cfg "p1-par-rss")) (pgm/rss-ok-p cfg)))
-           (par-cs (at (pgm/split-solo-rss-compiles (get cfg "compiles")) 0))
-           (rcs (if (get cfg "p1-nonrss-reps")
-                  (rep-rss-compiles par-cs)
-                  (rep-compiles par-cs nil)))
+(def- run-solo-list ((cfg any) (ts (list any)) (acc any)) -> any (!io !fs-ro !exec !try) (if (null ts) acc
+    (let ((r (pgm/run-solo-task cfg (car ts)))) (run-solo-list cfg (cdr ts) (put acc (at r 0) r)))))
+;; Runs repetitions 2..reps: RSS repeating compiles (plus non-RSS repeating compiles when Phase-1 backfill was not active, and serial full1 RSS compiles on < 32 GiB runners), then runtimes. Solo RSS compiles (pc_lib_os) are excluded here and measured in pgm/run-and-absorb-solo-rss.
+(def- extra-reps ((cfg any) (st any) (rep i64)) -> any (!io !fs-ro !exec !actors !try) (if (fx> rep (get cfg "reps"))
+    st (let* ((ser-rss (and (not (get cfg "p1-par-rss")) (pgm/rss-ok-p cfg))) (par-cs (at (pgm/split-solo-rss-compiles (get cfg "compiles")) 0))
+           (rcs (if (get cfg "p1-nonrss-reps") (rep-rss-compiles par-cs) (rep-compiles par-cs nil)))
            (rc0 (pgm/run-dynamic-pool cfg (compile-tasks cfg rcs rep nil)))
-           (f1s (if ser-rss (full1-rss-compiles par-cs nil) nil))
-           (heavy-ts (compile-tasks cfg f1s rep nil))
+           (f1s (if ser-rss (full1-rss-compiles par-cs nil) nil)) (heavy-ts (compile-tasks cfg f1s rep nil))
            (rc (if (pairp heavy-ts) (run-solo-list cfg heavy-ts rc0) rc0))
-           (cids (append (pgc/compile-ids rcs) (pgc/compile-ids f1s)))
-           (st1 (absorb-compiles cfg st rc cids rep))
-           (rr (run-task-batch cfg (run-tasks cfg rep)))
-           (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg st1 rr (pgc/run-ids (get cfg "runs")) rep) rr rep)))
-      (extra-reps cfg st2 (fx+ rep 1)))))
-
+           (cids (append (pgc/compile-ids rcs) (pgc/compile-ids f1s))) (st1 (absorb-compiles cfg st rc cids rep)) (rr (run-task-batch cfg (run-tasks cfg rep)))
+           (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg st1 rr (pgc/run-ids (get cfg "runs")) rep) rr rep))) (extra-reps cfg st2 (fx+ rep 1)))))
 ;; Copies all entries from src into dst.
-(def- merge-map-all ((dst any) (src any) (ks (list any))) -> any
-  (if (null ks) dst (merge-map-all (put dst (car ks) (get src (car ks))) src (cdr ks))))
-
-;; Executes clean isolated phases: (1) measured compiles (Band 2) + non-RSS rep backfill (Band 1) + pinned cost-0
-;; builds (Band 0, only when CPU pinning is active; otherwise build-before-compile barrier), (2) link C hosts & run
-;; rep-1..reps runtimes + RSS rep-compiles + RSS scenarios + cachegrind + solo devloop + isolated stage2_self,
-;; (3) sizes, formats, and invariants.
+(def- merge-map-all ((dst any) (src any) (ks (list any))) -> any (if (null ks) dst (merge-map-all (put dst (car ks) (get src (car ks))) src (cdr ks))))
+;; Executes clean isolated phases: (1) measured compiles (Band 2) + non-RSS rep backfill (Band 1) + pinned cost-0 builds (Band 0, only when CPU pinning is active; otherwise build-before-compile barrier), (2) link C hosts & run rep-1..reps runtimes + RSS rep-compiles + RSS scenarios + cachegrind + solo devloop + isolated stage2_self, (3) sizes, formats, and invariants.
 (def- measure-all ((cfg0 any)) -> (vec any) (!io !fs-ro !fs !exec !actors !try)
   (let* ((st0a (rss-helper-status cfg0 (map "samples" (make-map) "errors" nil "skips" nil "notes" nil)))
-         (st0b (if (and (get cfg0 "perf") (not (get cfg0 "perf-full")))
-                 (put st0a "skips"
+         (st0b (if (and (get cfg0 "perf") (not (get cfg0 "perf-full"))) (put st0a "skips"
                       (cons "perf 4-counter PMU unavailable (cycles/branches/branch_misses skipped)"
-                            (get st0a "skips")))
-                 st0a))
-         (st0 (if (get cfg0 "mw-skipped")
-                (put st0b "skips"
-                     (cons "runtime.acr_*_mw / mem.rss_acr_churn: fewer than 4 distinct physical cores"
-                           (get st0b "skips")))
-                st0b))
+                            (get st0a "skips"))) st0a)) (st0 (if (get cfg0 "mw-skipped") (put st0b "skips"
+                     (cons "runtime.acr_*_mw / mem.rss_acr_churn: fewer than 4 distinct physical cores" (get st0b "skips"))) st0b))
          ;; Phase 1: Band 2 (rep-1 parallel compiles + full1 RSS reps), Band 1 (non-RSS rep 2..3 backfill),
          ;; Band 0 (pinned cost-0 builds when CPU pinning is active; else separate build-before-compile barrier).
          ;; Solo RSS compiles (v3.0.8: pc_lib_os) stay out of Phase 1 and run strictly solo in Phase 2.
-         (cs-split (pgm/split-solo-rss-compiles (get cfg0 "compiles")))
-         (par-cs (at cs-split 0))
-         (solo-cs (at cs-split 1))
-         (f1-rss (if (pgm/rss-ok-p cfg0) (full1-rss-compiles par-cs nil) nil))
-         (p1-nonrss (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss"))
-                      (rep-nonrss-compiles par-cs)
-                      nil))
-         (p1-extra-ts (append (phase1-extra-tasks cfg0 f1-rss 2 1000000000 nil)
-                              (phase1-extra-tasks cfg0 p1-nonrss 2 1 nil)))
-         (p1-extra-ids (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss"))
-                         (pgc/compile-ids (append f1-rss p1-nonrss))
-                         nil))
-         (ct1 (append (compile-tasks cfg0 par-cs 1 nil) p1-extra-ts))
-         (can-backfill-builds (pgm/can-backfill-builds-p cfg0 ct1))
-         (res1 (if can-backfill-builds
+         (cs-split (pgm/split-solo-rss-compiles (get cfg0 "compiles"))) (par-cs (at cs-split 0))
+         (solo-cs (at cs-split 1)) (f1-rss (if (pgm/rss-ok-p cfg0) (full1-rss-compiles par-cs nil) nil))
+         (p1-nonrss (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss")) (rep-nonrss-compiles par-cs) nil))
+         (p1-extra-ts (append (phase1-extra-tasks cfg0 f1-rss 2 1000000000 nil) (phase1-extra-tasks cfg0 p1-nonrss 2 1 nil)))
+         (p1-extra-ids (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss")) (pgc/compile-ids (append f1-rss p1-nonrss)) nil))
+         (ct1 (append (compile-tasks cfg0 par-cs 1 nil) p1-extra-ts)) (can-backfill-builds (pgm/can-backfill-builds-p cfg0 ct1)) (res1 (if can-backfill-builds
                  (pgm/run-dynamic-pool cfg0 (append ct1 (build-tasks cfg0 (get cfg0 "builds") t nil)))
                  (let* ((rb (pgm/run-dynamic-pool cfg0 (build-tasks cfg0 (get cfg0 "builds") nil nil)))
-                        (rc (pgm/run-dynamic-pool cfg0 ct1)))
-                   (merge-map-all rc rb (map-keys rb)))))
+                        (rc (pgm/run-dynamic-pool cfg0 ct1))) (merge-map-all rc rb (map-keys rb)))))
          (st1a (absorb-compiles cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) res1
-                                (pgc/compile-ids par-cs) 1))
-         (st1 (absorb-phase1-extra cfg0 st1a res1 p1-extra-ids 2))
+                                (pgc/compile-ids par-cs) 1)) (st1 (absorb-phase1-extra cfg0 st1a res1 p1-extra-ids 2))
          ;; Link C hosts (leaf_call, lib_trim_host, and lib_rss_host) and symlink build/ tools.
          (lk-leaf (if (not (null (pgc/find-build (get cfg0 "builds") "leaf")))
                     (link-c-host cfg0 st1 "rt_leaf.o" "bench/perf_guard/leaf_call.c" "leaf_call" nil "runtime.leaf_cabi")
-                    (vec nil st1)))
-         (lk-trim (if (not (null (pgc/find-build (get cfg0 "builds") "lib_trim_mod")))
+                    (vec nil st1))) (lk-trim (if (not (null (pgc/find-build (get cfg0 "builds") "lib_trim_mod")))
                     (link-c-host cfg0 (at lk-leaf 1) "rt_lib_trim_mod.o" "bench/perf_guard/lib_rss_host.c"
-                                 "lib_trim_host" (list "-DTRIM_ONLY") "mem.rss_lib_trim")
-                    (vec nil (at lk-leaf 1))))
+                                 "lib_trim_host" (list "-DTRIM_ONLY") "mem.rss_lib_trim") (vec nil (at lk-leaf 1))))
          (lk-rss (if (not (null (pgc/find-build (get cfg0 "builds") "lib_rss_mod")))
                    (link-c-host cfg0 (at lk-trim 1) "rt_lib_rss_mod.o" "bench/perf_guard/lib_rss_host.c"
-                                "lib_rss_host" nil "mem.rss_jpeg_12mp")
-                   (vec nil (at lk-trim 1))))
-         (_lt (link-tools cfg0 (get cfg0 "runs")))
-         (cfg (put (put (put (put cfg0 "p1-nonrss-reps" (pairp p1-nonrss))
-                             "leaf-bin" (at lk-leaf 0))
-                        "lib-trim-bin" (at lk-trim 0))
-                   "lib-rss-bin" (at lk-rss 0)))
+                                "lib_rss_host" nil "mem.rss_jpeg_12mp") (vec nil (at lk-trim 1)))) (_lt (link-tools cfg0 (get cfg0 "runs")))
+         (cfg (put (put (put (put cfg0 "p1-nonrss-reps" (pairp p1-nonrss)) "leaf-bin" (at lk-leaf 0))
+                        "lib-trim-bin" (at lk-trim 0)) "lib-rss-bin" (at lk-rss 0)))
          ;; Phase 2: rep-1 runtimes, extra reps, RSS scenarios, cachegrind, solo RSS compiles, solo devloop, and stage2_self.
          (res2 (run-task-batch cfg (run-tasks cfg 1)))
          (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg (at lk-rss 1) res2 (pgc/run-ids (get cfg "runs")) 1) res2 1))
-         (st3 (extra-reps cfg st2 2))
-         (res-rss (run-task-batch cfg (rss-tasks cfg (get cfg "rss-runs") nil)))
-         (st4 (absorb-rss-runs cfg st3 res-rss (get cfg "rss-runs")))
-         (st5 (run-and-absorb-cg cfg st4))
+         (st3 (extra-reps cfg st2 2)) (res-rss (run-task-batch cfg (rss-tasks cfg (get cfg "rss-runs") nil)))
+         (st4 (absorb-rss-runs cfg st3 res-rss (get cfg "rss-runs"))) (st5 (run-and-absorb-cg cfg st4))
          (st5b (pgm/run-and-absorb-solo-rss cfg st5 solo-cs 1 (get cfg "reps")))
-         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs")))
-         (st7 (run-and-absorb-stage2 cfg st6)))
+         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg st6)))
     ;; Phase 3: sizes, multi-target format validation, and invariants.
     (vec cfg (absorb-sizes-and-invariants cfg st7))))
-
 ;; ===========================================================================
 ;; Coverage, stability, orphans, wall confirmation, and finalization
 ;; ===========================================================================
-
 ;; Verifies every expected metric has samples and instruction counts spread <= 10%.
-(def- check-coverage ((st any) (ids (list str))) -> any
-  (cond
-    ((null ids) st)
+(def- check-coverage ((st any) (ids (list str))) -> any (cond ((null ids) st)
     ((has (get st "samples") (car ids)) (check-coverage (check-stable st (car ids)) (cdr ids)))
     (t (check-coverage (pgm/add-err st (cat "no measurement for " (car ids))) (cdr ids)))))
-
 ;; Flags > 10% instruction spread across repetitions for deterministic single-thread metrics.
-(def- check-stable ((st any) (id str)) -> any
-  (let ((xs (get (get st "samples") id)))
-    (if (and (s/ends-with id ".insns")
-             (not (equal (pgv/metric-cat id) "info"))
-             (not (pgm/insns-stable-p xs)))
-      (pgm/add-err st (cat id ": unstable instruction counts " (str (s/sort-ints xs))))
-      st)))
-
+(def- check-stable ((st any) (id str)) -> any (let ((xs (get (get st "samples") id)))
+    (if (and (s/ends-with id ".insns") (not (equal (pgv/metric-cat id) "info")) (not (pgm/insns-stable-p xs)))
+      (pgm/add-err st (cat id ": unstable instruction counts " (str (s/sort-ints xs)))) st)))
 ;; Computes orphan-check exemptions for metrics disabled by mode or missing optional tools.
-(def- orphan-exempt-ids ((cfg any) (b any)) -> (list str)
-  (let ((all (append (map-keys (js/jget-map b "sizes" (make-map)))
-                     (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil))))
-    (exempt-loop cfg all nil)))
-
+(def- orphan-exempt-ids ((cfg any) (b any)) -> (list str) (let ((all (append (map-keys (js/jget-map b "sizes" (make-map)))
+                     (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil)))) (exempt-loop cfg all nil)))
 ;; Loop of orphan-exempt-ids.
-(def- exempt-loop ((cfg any) (ids (list any)) (acc (list str))) -> (list str)
-  (if (null ids)
-    acc
-    (let* ((id (str (car ids)))
+(def- exempt-loop ((cfg any) (ids (list any)) (acc (list str))) -> (list str) (if (null ids) acc (let* ((id (str (car ids)))
            (ex (or (and (not (get cfg "stage2")) (or (s/contains id "stage2_self") (equal id "invariant.stage2_fixed_point")))
                    (and (not (stringp (get cfg "gzip-bin"))) (s/ends-with id ".gz9"))
-                   (and (not (stringp (get cfg "objdump-bin"))) (equal id "invariant.disasm_bad"))
-                   (and (not (pgm/rss-ok-p cfg)) (s/ends-with id ".max_rss_kb"))
+                   (and (not (stringp (get cfg "objdump-bin"))) (equal id "invariant.disasm_bad")) (and (not (pgm/rss-ok-p cfg)) (s/ends-with id ".max_rss_kb"))
                    (and (null (get cfg "lib-trim-bin")) (s/starts-with id "mem.rss_lib_trim."))
                    (and (null (get cfg "lib-rss-bin")) (s/starts-with id "mem.rss_jpeg_12mp."))
-                   (and (not (pgc/mw-ok-p cfg))
-                        (or (s/starts-with id "runtime.acr_ring_mw.")
-                            (s/starts-with id "runtime.acr_fanout_mw.")
-                            (s/starts-with id "runtime.acr_spawn_mw.")
-                            (s/starts-with id "mem.rss_acr_churn.")))
-                   (and (not (get cfg "perf-full"))
+                   (and (not (pgc/mw-ok-p cfg)) (or (s/starts-with id "runtime.acr_ring_mw.")
+                            (s/starts-with id "runtime.acr_fanout_mw.") (s/starts-with id "runtime.acr_spawn_mw.")
+                            (s/starts-with id "mem.rss_acr_churn."))) (and (not (get cfg "perf-full"))
                         (or (s/ends-with id ".cycles") (s/ends-with id ".branches") (s/ends-with id ".branch_misses")))
                    (and (not (stringp (get cfg "valgrind-bin"))) (or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m"))))))
       (exempt-loop cfg (cdr ids) (if ex (cons id acc) acc)))))
-
 ;; Builds once-wall-ids and warn-only-wall-ids lists from sampled keys.
-(def- filter-keys-by ((ks (list any)) (pred any) (acc (list str))) -> (list str)
-  (cond
-    ((null ks) acc)
-    ((funcall pred (str (car ks))) (filter-keys-by (cdr ks) pred (cons (str (car ks)) acc)))
-    (t (filter-keys-by (cdr ks) pred acc))))
-
-;; Blocks ratcheting/seeding mem.stage2_self.max_rss_kb unless >= 3 reps were collected and all agree within 5%
-;; (max * 20 <= min * 21), preventing bimodal stage2_self RSS readings from ever tightening or seeding a budget.
-(def- stage2-no-ratchet-ids ((sm any)) -> (list str)
-  (let ((xs (if (mapp sm) (get sm "mem.stage2_self.max_rss_kb") nil)))
-    (if (and (pairp xs) (not (and (fx>= (len xs) 3) (pgm/rss-spread-within-p xs 21 20))))
-      (list "mem.stage2_self.max_rss_kb")
-      nil)))
-
+(def- filter-keys-by ((ks (list any)) (pred any) (acc (list str))) -> (list str) (cond ((null ks) acc)
+    ((funcall pred (str (car ks))) (filter-keys-by (cdr ks) pred (cons (str (car ks)) acc))) (t (filter-keys-by (cdr ks) pred acc))))
+;; Blocks ratcheting/seeding mem.stage2_self.max_rss_kb unless >= 3 reps were collected and all agree within 5% (max * 20 <= min * 21), preventing bimodal stage2_self RSS readings from ever tightening or seeding a budget.
+(def- stage2-no-ratchet-ids ((sm any)) -> (list str) (let ((xs (if (mapp sm) (get sm "mem.stage2_self.max_rss_kb") nil)))
+    (if (and (pairp xs) (not (and (fx>= (len xs) 3) (pgm/rss-spread-within-p xs 21 20)))) (list "mem.stage2_self.max_rss_kb") nil)))
 ;; Evaluates verdict rows from samples sm.
-(def- evaluate-rows ((cfg any) (b any) (sm any) (base-m any)) -> (list any)
-  (let* ((ks (map-keys sm))
-         (opts (map "perf-ok" (get cfg "perf")
-                    "quiet-ok" (get cfg "quiet")
-                    "baseline" base-m
-                    "once-wall-ids" (filter-keys-by ks pgc/once-wall-p nil)
+(def- evaluate-rows ((cfg any) (b any) (sm any) (base-m any)) -> (list any) (let* ((ks (map-keys sm))
+         (opts (map "perf-ok" (get cfg "perf") "quiet-ok" (get cfg "quiet") "baseline" base-m "once-wall-ids" (filter-keys-by ks pgc/once-wall-p nil)
                     "warn-only-wall-ids" (filter-keys-by ks pgc/warn-only-wall-p nil)
-                    "no-ratchet-ids" (stage2-no-ratchet-ids sm))))
-    (pgv/build-rows b (get cfg "prof") sm opts)))
-
+                    "no-ratchet-ids" (stage2-no-ratchet-ids sm)))) (pgv/build-rows b (get cfg "prof") sm opts)))
 ;; Confirms non-warn-only wall regressions when perf is off on quiet cores with < 3 samples (fixes Bug B).
 (def- confirm-walls ((cfg any) (st any) (rows (list any))) -> any (!io !fs-ro !exec !actors !try)
-  (if (or (get cfg "perf") (not (get cfg "quiet")) (fx>= (get cfg "reps") 3))
-    st
-    (let ((bad (confirm-bad-walls rows nil)))
-      (if (null bad)
-        st
-        (let* ((bad-m (str-list-to-set bad (make-map)))
+  (if (or (get cfg "perf") (not (get cfg "quiet")) (fx>= (get cfg "reps") 3)) st
+    (let ((bad (confirm-bad-walls rows nil))) (if (null bad) st (let* ((bad-m (str-list-to-set bad (make-map)))
                (c-sub (keep-wall-entries (get cfg "compiles") "compile." bad-m nil))
-               (c-sp (pgm/split-solo-rss-compiles c-sub))
-               (par-sub (at c-sp 0))
-               (solo-sub (at c-sp 1))
+               (c-sp (pgm/split-solo-rss-compiles c-sub)) (par-sub (at c-sp 0)) (solo-sub (at c-sp 1))
                (r-sub (keep-wall-entries (get cfg "runs") "runtime." bad-m nil))
-               (need-leaf (or (has bad-m "runtime.leaf_cabi.ps_per_call")
-                              (has bad-m "runtime.leaf_cabi.add1_ps")
-                              (has bad-m "runtime.leaf_cabi.mix_ps")))
+               (need-leaf (or (has bad-m "runtime.leaf_cabi.ps_per_call") (has bad-m "runtime.leaf_cabi.add1_ps") (has bad-m "runtime.leaf_cabi.mix_ps")))
                (cfg3 (put (put (put (put (put (put cfg "reps" 3) "compiles" par-sub) "runs" r-sub) "stage2" nil)
-                               "p1-par-rss" t)
-                          "leaf-bin" (if need-leaf (get cfg "leaf-bin") nil))))
+                               "p1-par-rss" t) "leaf-bin" (if need-leaf (get cfg "leaf-bin") nil))))
           (progn (print "[INFO] perf unavailable and a wall budget regressed: re-measuring those jobs 2 more times")
                  (pgm/run-and-absorb-solo-rss cfg3 (extra-reps cfg3 st 2) solo-sub 2 3)))))))
-
 ;; Indexes a list of strings into a hash map set in O(k) for O(1) membership lookups.
-(def- str-list-to-set ((xs (list str)) (acc any)) -> any
-  (if (null xs) acc (str-list-to-set (cdr xs) (put acc (car xs) t))))
-
+(def- str-list-to-set ((xs (list str)) (acc any)) -> any (if (null xs) acc (str-list-to-set (cdr xs) (put acc (car xs) t))))
 ;; Non-warn-only wall rows that failed or warned on < 3 samples.
-(def- confirm-bad-walls ((rows (list any)) (acc (list str))) -> (list str)
-  (cond
-    ((null rows) acc)
-    ((let ((r (car rows)))
-       (and (equal (at r 1) "wall")
-            (not (pgc/warn-only-wall-p (at r 0)))
-            (not (pgc/once-wall-p (at r 0)))
+(def- confirm-bad-walls ((rows (list any)) (acc (list str))) -> (list str) (cond ((null rows) acc)
+    ((let ((r (car rows))) (and (equal (at r 1) "wall") (not (pgc/warn-only-wall-p (at r 0))) (not (pgc/once-wall-p (at r 0)))
             (or (equal (at r 5) "FAIL") (and (equal (at r 5) "WARN") (fx< (at r 7) 3)))))
-     (confirm-bad-walls (cdr rows) (cons (at (car rows) 0) acc)))
-    (t (confirm-bad-walls (cdr rows) acc))))
-
+     (confirm-bad-walls (cdr rows) (cons (at (car rows) 0) acc))) (t (confirm-bad-walls (cdr rows) acc))))
 ;; Filters catalog entries whose wall metric is in bad-m in strictly O(|xs|) time.
-(def- keep-wall-entries ((xs (list any)) (pfx str) (bad-m any) (acc (list any))) -> (list any)
-  (cond
-    ((null xs) (reverse acc))
+(def- keep-wall-entries ((xs (list any)) (pfx str) (bad-m any) (acc (list any))) -> (list any) (cond ((null xs) (reverse acc))
     ((let ((base (if (equal pfx "runtime.") (pgc/run-base (at (car xs) 0)) (cat pfx (at (car xs) 0)))))
        (or (has bad-m (cat base ".wall_us")) (has bad-m (cat base ".median_us"))))
-     (keep-wall-entries (cdr xs) pfx bad-m (cons (car xs) acc)))
-    (t (keep-wall-entries (cdr xs) pfx bad-m acc))))
-
+     (keep-wall-entries (cdr xs) pfx bad-m (cons (car xs) acc))) (t (keep-wall-entries (cdr xs) pfx bad-m acc))))
 ;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, pc_lib_os_rss_solo, and tools_loc_scope.
-(def- enrich-provenance ((prov0 any) (st any)) -> any
-  (let* ((s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
-         (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
-         (prov2 (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
-                  (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples"))))
-                  prov1))
-         (prov3 (if (has (get st "samples") "mem.pc_lib_os.max_rss_kb")
-                  (put prov2 "pc_lib_os_rss_solo" t)
-                  prov2)))
-    (if (has (get st "samples") "size.tools.loc")
-      (put prov3 "tools_loc_scope" "multi-lang")
-      prov3)))
-
+(def- enrich-provenance ((prov0 any) (st any)) -> any (let* ((s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
+         (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m))) (prov2 (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
+                  (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples")))) prov1))
+         (prov3 (if (has (get st "samples") "mem.pc_lib_os.max_rss_kb") (put prov2 "pc_lib_os_rss_solo" t) prov2)))
+    (if (has (get st "samples") "size.tools.loc") (put prov3 "tools_loc_scope" "multi-lang") prov3)))
+;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, pc_lib_os_rss_solo, tools_loc_scope, workloads_verified, and verified workload pins (omitting pins when --skip-workload-check is active so unchecked inputs are never stamped as verified!).
+(def- attach-wl-prov ((prov0 any) (st any) (b any) (skip-wl bool)) -> any
+  (let* ((p1 (enrich-provenance prov0 st)) (p2 (put p1 "workloads_verified" (not skip-wl))))
+    (put p2 "workloads" (if skip-wl (make-map) (js/jget-map b "workloads" (make-map))))))
 ;; Prints summary, writes JSON v2 report with provenance (when not already written), and returns exit status.
-(def- finish ((cfg any) (b any) (o any) (st any) (rows (list any)) (t0 i64) (exp-n i64)
-              (argv (list str)) (pre-wrote bool)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((nf (pgr/count-verdict rows "FAIL" 0))
-         (errs (get st "errors"))
-         (status (cond ((pairp errs) "ERROR") ((fx> nf 0) "FAIL") (t "PASS")))
-         (json-ok (or (equal (get o "json-out") "")
-                      pre-wrote
-                      (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
+(def- finish ((cfg any) (b any) (o any) (st any) (rows (list any)) (t0 i64) (exp-n i64) (argv (list str)) (pre-wrote bool)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((nf (pgr/count-verdict rows "FAIL" 0)) (errs (get st "errors")) (status (cond ((pairp errs) "ERROR") ((fx> nf 0) "FAIL") (t "PASS")))
+         (json-ok (or (equal (get o "json-out") "") pre-wrote (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
                                                             (get cfg "host") argv exp-n (len rows)))
-                             (prov (enrich-provenance prov0 st)))
-                        (sh/write-atomic (get o "json-out")
-                                         (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
-                                                             status errs rows pgc/app-row-p)
-                                         nil))))
-         (shown (if json-ok status "ERROR"))
-         (nerr (if json-ok (len errs) (fx+ (len errs) 1)))
-         (secs (fx/ (fx- (sys-time-ns) t0) 1000000000)))
-    (progn
-      (pgr/print-rows rows (js/jget-map b "goals" (make-map)) pgc/app-row-p)
-      (pgr/print-msgs "[SKIP] " (get st "skips"))
-      (pgr/print-msgs "[INFO] " (get st "notes"))
-      (pgr/print-msgs "[ERROR] " (reverse errs))
-      (if (null (get cfg "prof"))
+                                                                     (prov (attach-wl-prov prov0 st b (get o "skip-workload-check"))))
+                        (sh/write-atomic (get o "json-out") (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf") status errs rows pgc/app-row-p) nil))))
+         (shown (if json-ok status "ERROR")) (nerr (if json-ok (len errs) (fx+ (len errs) 1))) (secs (fx/ (fx- (sys-time-ns) t0) 1000000000)))
+    (progn (pgr/print-rows rows (js/jget-map b "goals" (make-map)) pgc/app-row-p)
+      (pgr/print-msgs "[SKIP] " (get st "skips")) (pgr/print-msgs "[INFO] " (get st "notes"))
+      (pgr/print-msgs "[ERROR] " (reverse errs)) (if (null (get cfg "prof"))
         (print (cat "[INFO] no budget profile for host \"" (get cfg "host") "\": host metrics are NEW")) 0)
       (if json-ok 0 (print (cat "[ERROR] could not write --json-out " (get o "json-out"))))
-      (print (cat "PERF GUARD (" (get cfg "mode") "): " shown " -- "
-                  (str (pgr/count-verdict rows "PASS" 0)) " pass, "
-                  (str (pgr/count-verdict rows "IMPROVED" 0)) " improved, "
-                  (str (pgr/count-verdict rows "WARN" 0)) " warn, "
-                  (str nf) " fail, "
-                  (str (pgr/count-verdict rows "NEW" 0)) " new, "
-                  (str (pgr/count-verdict rows "INFO" 0)) " info, "
-                  (str nerr) " errors in " (str secs) " s"))
-      (if (fx> (pgr/count-ratchetable rows 0) 0)
+      (print (cat "PERF GUARD (" (get cfg "mode") "): " shown " -- " (str (pgr/count-verdict rows "PASS" 0)) " pass, "
+                  (str (pgr/count-verdict rows "IMPROVED" 0)) " improved, " (str (pgr/count-verdict rows "WARN" 0)) " warn, " (str nf) " fail, "
+                  (str (pgr/count-verdict rows "NEW" 0)) " new, " (str (pgr/count-verdict rows "INFO" 0)) " info, "
+                  (str nerr) " errors in " (str secs) " s")) (if (fx> (pgr/count-ratchetable rows 0) 0)
         (print "[HINT] improvements found: lock them in with `make check-perf-guard RATCHET=1` (budgets only tighten)")
-        0)
-      (cond ((or (pairp errs) (not json-ok)) 2) ((fx> nf 0) 1) (t 0)))))
-
+        0) (cond ((or (pairp errs) (not json-ok)) 2) ((fx> nf 0) 1) (t 0)))))
 ;; Writes an ERROR JSON report on early/fatal config failure and prints the watchdog status line.
 (def- fail-early ((o any) (argv (list str)) (msg str)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((jo (get o "json-out"))
-         (bpath (get o "budgets"))
-         (mode (get o "mode"))
-         (root (or (sh/cwd) ".")))
-    (progn
-      (print (cat "check_perf_guard: " msg))
-      (if (and (not (equal jo ""))
-               (safe-json-out-p jo bpath (get o "mini-file")
-                                (if (pairp (get o "extra-budgets")) (get o "extra-budgets") nil)
+  (let* ((jo (get o "json-out")) (bpath (get o "budgets")) (mode (get o "mode")) (root (or (sh/cwd) "."))) (progn (print (cat "check_perf_guard: " msg))
+      (if (and (not (equal jo "")) (safe-json-out-p jo bpath (get o "mini-file") (if (pairp (get o "extra-budgets")) (get o "extra-budgets") nil)
                                 (if (pairp (get o "extra-minis")) (get o "extra-minis") nil)))
         (let ((prov (pgr/collect-provenance root (cat root "/build/alien-compiler") (pgm/host-id) argv 0 0)))
-          (pgr/write-error-report jo prov mode nil (list msg) nil pgc/app-row-p))
-        nil)
-      (print (cat "PERF GUARD (" mode "): ERROR -- 0 pass, 0 improved, 0 warn, 0 fail, 0 new, 0 info, 1 errors in 0 s"))
-      2)))
-
+          (pgr/write-error-report jo prov mode nil (list msg) nil pgc/app-row-p)) nil)
+      (print (cat "PERF GUARD (" mode "): ERROR -- 0 pass, 0 improved, 0 warn, 0 fail, 0 new, 0 info, 1 errors in 0 s")) 2)))
 ;; Appends list of error strings onto st["errors"].
-(def- add-errs ((st any) (es (list str))) -> any
-  (if (null es) st (add-errs (pgm/add-err st (car es)) (cdr es))))
-
+(def- add-errs ((st any) (es (list str))) -> any (if (null es) st (add-errs (pgm/add-err st (car es)) (cdr es))))
 ;; Collects all non-empty values following flag in raw argv (used only on parse errors to protect every supplied path).
-(def- raw-flag-vals ((as (list str)) (flag str) (acc (list str))) -> (list str)
-  (cond
-    ((or (null as) (null (cdr as))) (reverse acc))
+(def- raw-flag-vals ((as (list str)) (flag str) (acc (list str))) -> (list str) (cond ((or (null as) (null (cdr as))) (reverse acc))
     ((and (equal (car as) flag) (not (equal (car (cdr as)) "")) (not (s/starts-with (car (cdr as)) "--")))
-     (raw-flag-vals (cdr (cdr as)) flag (cons (car (cdr as)) acc)))
-    (t (raw-flag-vals (cdr as) flag acc))))
-
+     (raw-flag-vals (cdr (cdr as)) flag (cons (car (cdr as)) acc))) (t (raw-flag-vals (cdr as) flag acc))))
 ;; Returns the last non-empty value following flag in raw argv, or "" if absent (ignoring trailing empty values).
-(def- raw-flag-last ((as (list str)) (flag str) (cur str)) -> str
-  (cond
-    ((or (null as) (null (cdr as))) cur)
+(def- raw-flag-last ((as (list str)) (flag str) (cur str)) -> str (cond ((or (null as) (null (cdr as))) cur)
     ((and (equal (car as) flag) (not (equal (car (cdr as)) "")) (not (s/starts-with (car (cdr as)) "--")))
-     (raw-flag-last (cdr (cdr as)) flag (car (cdr as))))
-    (t (raw-flag-last (cdr as) flag cur))))
-
-;; Evaluates measurements, writes --json-out atomically BEFORE mutating budgets via CAS ratchet,
-;; and emits final summary (re-writing --json-out as ERROR only if ratcheting fails).
+     (raw-flag-last (cdr (cdr as)) flag (car (cdr as)))) (t (raw-flag-last (cdr as) flag cur))))
+;; Evaluates measurements, writes --json-out atomically BEFORE mutating budgets via CAS ratchet, and emits final summary (re-writing --json-out as ERROR only if ratcheting fails).
 (def- finalize-guard ((cfg0 any) (b1 any) (o any) (bpath str) (ks (list str)) (kh (list str))
                       (base-m any) (argv (list str)) (t0 i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((m (measure-all cfg0))
-         (cfg (at m 0))
-         (st0 (at m 1))
-         (rows0 (evaluate-rows cfg b1 (get st0 "samples") base-m))
-         (st1 (confirm-walls cfg st0 rows0))
-         (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m)))
-         (exp (pgc/expected-metrics cfg))
-         (st2 (check-coverage st1 exp))
+  (let* ((m (measure-all cfg0)) (cfg (at m 0)) (st0 (at m 1)) (rows0 (evaluate-rows cfg b1 (get st0 "samples") base-m)) (st1 (confirm-walls cfg st0 rows0))
+         (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m))) (exp (pgc/expected-metrics cfg)) (st2 (check-coverage st1 exp))
          (st2b (add-errs st2 (pgv/check-baseline-coverage base-m rows nil)))
          (st3 (if (get o "skip-workload-check") st2b (add-errs st2b (pgv/check-workloads (get cfg "root") b1))))
-         (st4 (add-errs st3 (pgv/check-orphans (equal (get cfg "mode") "full") (get o "only")
-                                               (get cfg "perf") (not (null (get cfg "leaf-bin")))
-                                               b1 (get cfg "prof") (get st3 "samples")
-                                               (orphan-exempt-ids cfg b1))))
+         (st4 (add-errs st3 (pgv/check-orphans (equal (get cfg "mode") "full") (get o "only") (get cfg "perf") (not (null (get cfg "leaf-bin")))
+                                               b1 (get cfg "prof") (get st3 "samples") (orphan-exempt-ids cfg b1))))
          (vg-eff (or (get o "no-valgrind") (null (get cfg "cg-runs")) (get cfg "valgrind-ok")))
          (errs5 (pgv/strict-check (get o "strict-new") (get o "strict-profile") (get o "no-perf")
-                                  (get cfg "perf") vg-eff (get cfg "prof")
-                                  rows (get st4 "skips") (get st4 "errors")))
-         (st5 (put st4 "errors" errs5))
-         (nf5 (pgr/count-verdict rows "FAIL" 0))
-         (pre-status (cond ((pairp errs5) "ERROR") ((fx> nf5 0) "FAIL") (t "PASS")))
-         (jo (get o "json-out"))
-         (wrote-pre (if (equal jo "")
-                      t
-                      (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
-                                                            (get cfg "host") argv (len exp) (len rows)))
-                             (prov (enrich-provenance prov0 st5)))
-                        (sh/write-atomic jo
-                                         (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
-                                                             pre-status errs5 rows pgc/app-row-p)
-                                         nil))))
-         (st5b (if wrote-pre st5 (pgm/add-err st5 (cat "cannot write --json-out " jo))))
-         (pre-rc (cond ((pairp (get st5b "errors")) 2) ((fx> nf5 0) 1) (t 0)))
-         (warn-ids (filter-keys-by (map-keys (get st5b "samples")) pgc/warn-only-wall-p nil))
-         (no-rat-ids (stage2-no-ratchet-ids (get st5b "samples")))
+                                  (get cfg "perf") vg-eff (get cfg "prof") rows (get st4 "skips") (get st4 "errors")))
+         (st5 (put st4 "errors" errs5)) (nf5 (pgr/count-verdict rows "FAIL" 0))
+         (pre-status (cond ((pairp errs5) "ERROR") ((fx> nf5 0) "FAIL") (t "PASS"))) (jo (get o "json-out"))
+         (wrote-pre (if (equal jo "") t (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler") (get cfg "host") argv (len exp) (len rows)))
+                             (prov (attach-wl-prov prov0 st5 b1 (get o "skip-workload-check"))))
+                             (sh/write-atomic jo (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf") pre-status errs5 rows pgc/app-row-p) nil))))
+         (st5b (if wrote-pre st5 (pgm/add-err st5 (cat "cannot write --json-out " jo)))) (pre-rc (cond ((pairp (get st5b "errors")) 2) ((fx> nf5 0) 1) (t 0)))
+         (warn-ids (filter-keys-by (map-keys (get st5b "samples")) pgc/warn-only-wall-p nil)) (no-rat-ids (stage2-no-ratchet-ids (get st5b "samples")))
          (rrc (pgv/maybe-ratchet (get o "ratchet") bpath (get cfg "host") (get cfg "reps") pre-rc
                                  (get st5b "errors") rows ks kh (get cfg "perf") (get cfg "quiet")
-                                 warn-ids no-rat-ids))
-         (st6 (if (fx= rrc 2) (pgm/add-err st5b "ratchet failed") st5b))
-         (rc (finish cfg b1 o st6 rows t0 (len exp) argv (and wrote-pre (not (fx= rrc 2))))))
-    (if (fx> rrc rc) rrc rc)))
-
+                                 warn-ids no-rat-ids)) (st6 (if (fx= rrc 2) (pgm/add-err st5b "ratchet failed") st5b))
+         (rc (finish cfg b1 o st6 rows t0 (len exp) argv (and wrote-pre (not (fx= rrc 2)))))) (if (fx> rrc rc) rrc rc)))
 ;; Runs the main guard measurement, verdict, report, and optional CAS ratchet (always cleaning work dir).
 (def- run-guard ((o any) (argv (list str)) (t0 i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((bpath (get o "budgets"))
-         (ks (pgc/all-size-ids))
-         (kh (pgc/all-host-ids))
-         (b (pgv/load-budgets bpath ks kh))
+  (let* ((bpath (get o "budgets")) (ks (pgc/all-size-ids)) (kh (pgc/all-host-ids)) (b (pgv/load-budgets bpath ks kh))
          (base-m (if (equal (get o "baseline") "") nil (pgv/load-baseline-map (get o "baseline"))))
-         (root (or (sh/cwd) "."))
-         (wl-errs (if (or (has b "error") (get o "skip-workload-check"))
-                    nil
+         (root (or (sh/cwd) ".")) (wl-errs (if (or (has b "error") (get o "skip-workload-check")) nil
                     (pgv/check-workloads-complete root b (pgc/frozen-workloads) (pgc/abs-limit-defaults)))))
-    (cond
-      ((not (safe-json-out-p (get o "json-out") bpath (get o "mini-file") nil nil))
+    (cond ((not (safe-json-out-p (get o "json-out") bpath (get o "mini-file") nil nil))
        (progn (print "check_perf_guard: --json-out must not alias budgets, .lock, .ratchet.*, or --mini-file")
               (print (cat "PERF GUARD (" (get o "mode") "): ERROR -- 0 pass, 0 improved, 0 warn, 0 fail, 0 new, 0 info, 1 errors in 0 s"))
-              2))
-      ((and (get o "skip-workload-check")
-            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")))
+              2)) ((and (get o "skip-workload-check") (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")))
        (fail-early o argv "--skip-workload-check is read-only bisect-only and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
-      ((and (has b "error") (not (and (get o "ratchet") (s/starts-with (get b "error") "missing"))))
-       (fail-early o argv (get b "error")))
-      ((and (mapp base-m) (has base-m "error"))
-       (fail-early o argv (get base-m "error")))
-      ((and (mapp base-m)
-            (equal (get o "mode") "full") (get o "heavy") (pgc/only-p (get o "only") "stage2_self")
-            (has base-m "mem.stage2_self.max_rss_kb")
-            (equal (pgv/baseline-mode-of base-m) "3-core"))
+      ((and (has b "error") (not (and (get o "ratchet") (s/starts-with (get b "error") "missing")))) (fail-early o argv (get b "error")))
+      ((and (mapp base-m) (has base-m "error")) (fail-early o argv (get base-m "error")))
+      ((and (mapp base-m) (equal (get o "mode") "full") (get o "heavy") (pgc/only-p (get o "only") "stage2_self")
+            (has base-m "mem.stage2_self.max_rss_kb") (equal (pgv/baseline-mode-of base-m) "3-core"))
        (fail-early o argv "--baseline report used stage2_rss_mode=3-core; re-generate baseline with --stage2-solo for solo Stage-2 RSS comparison"))
-      ((pairp wl-errs)
-       (fail-early o argv (car wl-errs)))
-      ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler")))
+      ((pairp wl-errs) (fail-early o argv (car wl-errs))) ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler")))
        (fail-early o argv "build/alien or build/alien-compiler missing; run `make` first"))
       ((and (get o "strict-profile") (or (has b "error") (null (pgv/profile-metrics b (pgm/host-id)))))
        (fail-early o argv (cat "--strict-profile: no budget profile for host \"" (pgm/host-id) "\"")))
-      ((and (not (equal (get o "cpus") ""))
-            (or (not (pgm/cpu-syntax-p (s/trim (get o "cpus")) 0))
-                (null (pgm/parse-cpu-list (get o "cpus")))
-                (null (pgm/resolve-explicit-cpus (get o "cpus") 32))))
+      ((and (not (equal (get o "cpus") "")) (or (not (pgm/cpu-syntax-p (s/trim (get o "cpus")) 0))
+                (null (pgm/parse-cpu-list (get o "cpus"))) (null (pgm/resolve-explicit-cpus (get o "cpus") 32))))
        (fail-early o argv (cat "--cpus " (get o "cpus") " must name at least one allowed online CPU (e.g. 4,6,8-11)")))
-      ((nothing-selected-p o)
-       (fail-early o argv (cat "--only " (get o "only") " matches no workload")))
-      (t
-       (let* ((b1 (if (has b "error") (map "schema" "alien-perf-guard/v3" "profiles" (vec)) b))
-              (cfg-raw (make-cfg o b1))
+      ((nothing-selected-p o) (fail-early o argv (cat "--only " (get o "only") " matches no workload")))
+      (t (let* ((b1 (if (has b "error") (map "schema" "alien-perf-guard/v3" "profiles" (vec)) b)) (cfg-raw (make-cfg o b1))
               (phys (if (equal (get o "cpus") "") (pgm/all-phys-cpus) (pgm/resolve-explicit-cpus (get o "cpus") 32)))
               (cfg0 (apply-mw-core-filter (put cfg-raw "phys-cpus" phys)))
               (_p (print (cat "PERF GUARD (" (get cfg0 "mode") "): host \"" (get cfg0 "host") "\", perf "
                               (if (get cfg0 "perf") (if (get cfg0 "perf-full") "on(4pmu)" "on(insns)") "off")
-                              ", valgrind " (if (get cfg0 "valgrind-ok") "on" "off") ", "
-                              (str (len (get cfg0 "cpus")))
+                              ", valgrind " (if (get cfg0 "valgrind-ok") "on" "off") ", " (str (len (get cfg0 "cpus")))
                               (if (get cfg0 "quiet") " quiet" " least-busy (host loaded)") " pinned cores "
-                              (str (get cfg0 "cpus")) ", " (str (get cfg0 "reps")) " rep(s)")))
-              (ftr (if (not (pgm/baseline-pc-lib-os-compat-p cfg0 base-m))
+                              (str (get cfg0 "cpus")) ", " (str (get cfg0 "reps")) " rep(s)"))) (ftr (if (not (pgm/baseline-pc-lib-os-compat-p cfg0 base-m))
                      (vec 'ok (fail-early o argv "--baseline report used legacy/parallel pc_lib_os RSS; regenerate baseline on v3.0.8+ for solo pc_lib_os RSS comparison"))
                      (xa-try (lambda () -> i64 (finalize-guard cfg0 b1 o bpath ks kh base-m argv t0)))))
               (_cl (if (get o "keep") (print (cat "[INFO] work dir kept: " (get cfg0 "work"))) (sh/rm-rf (get cfg0 "work")))))
-         (if (eq (at ftr 0) 'ok)
-           (at ftr 1)
-           (fail-early o argv (cat "harness error: " (str (at ftr 1))))))))))
-
+         (if (eq (at ftr 0) 'ok) (at ftr 1) (fail-early o argv (cat "harness error: " (str (at ftr 1))))))))))
 ;; True when any error string in es carries the HARNESS: prefix (exit 2).
-(def- any-harness-err-p ((es (list str))) -> bool
-  (cond
-    ((null es) nil)
-    ((s/starts-with (car es) "HARNESS: ") t)
-    (t (any-harness-err-p (cdr es)))))
-
+(def- any-harness-err-p ((es (list str))) -> bool (cond ((null es) nil) ((s/starts-with (car es) "HARNESS: ") t) (t (any-harness-err-p (cdr es)))))
+;; Splits comma-separated CLI flag string into a (map str bool) set.
+(def- csv-to-set ((t0 str)) -> (map str bool) (if (fx= (len t0) 0) (make-map) (csv-to-set-loop t0 0 (len t0) (make-map))))
+;; Tail-recursive helper splitting comma-separated keys into set map acc.
+(def- csv-to-set-loop ((t0 str) (i i64) (n i64) (acc (map str bool))) -> (map str bool) (if (fx>= i n) acc
+    (let* ((c (string-find t0 "," i)) (end (if (fx< c 0) n c)) (k (s/trim (sub t0 i end)))
+           (nacc (if (fx> (len k) 0) (put acc k t) acc))) (csv-to-set-loop t0 (if (fx< c 0) n (fx+ c 1)) n nacc))))
+;; Strictly loads protected-base tradeoff policy from git ref `pref` (`<pref>:bench/perf_guard/tradeoff.json`); reads `--tradeoff-policy` worktree path ONLY when `pref` is explicitly `"WORKTREE"`. Fails closed on any ref or read error.
+(def- load-protected-tradeoff-policy ((pref str) (ppath str)) -> any (!fs-ro !exec !try) (if (equal pref "WORKTREE")
+    (if (sh/file-p ppath) (let ((tr (xa-try (lambda () -> str (read-file ppath)))))
+        (if (eq (at tr 0) 'ok) (pgt/policy-from-text (at tr 1)) (map "error" (cat "cannot read policy file: " ppath))))
+      (map "error" (cat "missing policy file: " ppath)))
+    (let ((r (sh/exec-cmd (list "git" "show" (cat pref ":bench/perf_guard/tradeoff.json")) ""))) (if (fx= (at r 0) 0) (pgt/policy-from-text (at r 1))
+        (map "error" (cat "fail-closed: cannot read protected tradeoff.json from ref " pref " (pass --tradeoff-policy-ref WORKTREE explicitly for local bootstrap)"))))))
+;; Loads protected-base `budgets.json` from `<pref>:bench/perf_guard/budgets.json` when `pref != "WORKTREE"`, else from `--budgets`.
+(def- load-protected-budgets ((pref str) (bpath str)) -> any (!fs-ro !exec !try) (if (equal pref "WORKTREE")
+    (pgv/load-budgets (canon-path bpath) (pgc/all-size-ids) (pgc/all-host-ids))
+    (let ((r (sh/exec-cmd (list "git" "show" (cat pref ":bench/perf_guard/budgets.json")) ""))) (if (fx= (at r 0) 0)
+        (pgv/budgets-from-text (cat pref ":bench/perf_guard/budgets.json") (at r 1) (pgc/all-size-ids) (pgc/all-host-ids))
+        (map "error" (cat "fail-closed: cannot read protected budgets.json from ref " pref))))))
+;; Loads optional `--debt-json` file fail-closed; returns `(cons ok map-or-err)`.
+(def- load-debt-json-strict ((dp str)) -> (pair bool any) (!fs-ro !try) (cond ((equal dp "") (cons t (make-map)))
+    ((not (sh/file-p dp)) (cons nil (cat "--debt-json file not found: " dp))) (t (let ((tr (xa-try (lambda () -> str (read-file dp)))))
+       (if (not (eq (at tr 0) 'ok)) (cons nil (cat "cannot read --debt-json: " dp)) (let ((d (js/decode (at tr 1))))
+           (if (or (not (eq (car d) 'ok)) (not (mapp (cdr d)))) (cons nil (cat "malformed --debt-json (expected JSON object): " dp)) (let ((m (cdr d)))
+               (if (or (has m "debt_bank") (has m "metrics") (has m "buckets")) (cons t m)
+                 (cons nil (cat "unrecognized --debt-json shape (expected debt_bank/metrics/buckets): " dp)))))))))))
+;; True when `s0` is a 64-character lowercase hexadecimal SHA-256 digest string.
+(def- sha256-hex-p ((s0 str)) -> bool (and (fx= (len s0) 64) (sha256-hex-loop s0 0 64)))
+;; Tail-recursive character scan for `sha256-hex-p`.
+(def- sha256-hex-loop ((s0 str) (i i64) (n i64)) -> bool (if (fx>= i n) t
+    (let ((b (at s0 i))) (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (sha256-hex-loop s0 (fx+ i 1) n) nil))))
+;; Extracts non-INFO `(id -> numeric value)`, `(id -> samples)`, and `(id -> workload_sha)` maps from an `alien-perf-guard-report/v2` `rows` array, skipping `verdict == "INFO"` / `cat == "info"` informational rows and rejecting duplicate IDs or malformed `workload_sha`.
+(def- extract-report-metrics-vec ((v any) (i i64) (n i64) (acc (map str any)) (smp (map str i64)) (wsh (map str str))) -> (vec any)
+  (if (fx>= i n) (vec t acc smp wsh "") (let* ((e (at v i)) (id (js/jget-str e "id" "")) (vd (js/jget-str e "verdict" "")) (ct (js/jget-str e "cat" ""))
+           (is-info (or (equal vd "INFO") (equal ct "info") (s/starts-with id "info.")))
+           (val (if (and (mapp e) (has e "value")) (get e "value") nil)) (has-s (and (mapp e) (has e "samples")))
+           (s0 (if has-s (js/jget-int e "samples" -1) 3)) (ws0 (js/jget-str e "workload_sha" "")))
+      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) (is-info (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh))
+            ((has acc id) (vec nil acc smp wsh (cat "duplicate metric id in report: " id)))
+            ((not (or (numberp val) (f64p val))) (vec nil acc smp wsh (cat "non-numeric value for report row: " id)))
+            ((and (fx> (len ws0) 0) (not (sha256-hex-p ws0))) (vec nil acc smp wsh (cat "malformed non-sha256 workload_sha for report row: " id)))
+            (t (extract-report-metrics-vec v (fx+ i 1) n (put acc id val) (if has-s (put smp id s0) smp) (if (fx> (len ws0) 0) (put wsh id ws0) wsh)))))))
+;; True when JSON flags array `fv` contains any subset, bisect, or alternate-input flag disallowed in non-advisory scoring (`--only`, `--no-perf`, `--no-valgrind`, `--quick`, `--skip-workload-check`, `--awfy-dir`, `--mini-file`, `--budgets`, `--allow-unbudgeted`).
+(def- report-has-partial-flag-p ((fv any) (i i64) (n i64)) -> bool (if (fx>= i n) nil (let ((el (at fv i)))
+      (if (and (stringp el) (pgc/member-str el (list "--only" "--no-perf" "--no-valgrind" "--quick" "--skip-workload-check"
+                                                     "--awfy-dir" "--mini-file" "--budgets" "--allow-unbudgeted")))
+        t (report-has-partial-flag-p fv (fx+ i 1) n)))))
+;; Loads an `alien-perf-guard-report/v2` JSON report for `--score-tradeoff` (explicit `has-pcs` & `workloads_verified` tracking, fail-closed defaults on missing `mode`, `perf`, `stage2_rss_mode`, `stage2_rss_ratchet_ok`, plus `host_toolchain_sha` and per-row `workload_sha`).
+(def- load-tradeoff-report ((path str)) -> (vec any) (!fs-ro !try)
+  (let ((bad (lambda ((msg str)) -> (vec any)
+(vec nil "" (make-map) "" nil nil "" nil 0 0 nil (make-map) (make-map) "" (make-map) msg nil nil))))
+    (if (not (sh/file-p path))
+      (bad (cat "report not found: " path))
+      (let ((tr (xa-try (lambda () -> str (read-file path)))))
+        (if (not (eq (at tr 0) 'ok))
+          (bad (cat "cannot read report: " path))
+          (let ((d (js/decode (at tr 1))))
+            (if (or (not (eq (car d) 'ok)) (not (mapp (cdr d))))
+              (bad (cat "malformed report JSON: " path))
+              (let* ((r (cdr d))
+                     (sc (js/jget-str r "schema" ""))
+                     (st (js/jget-str r "status" ""))
+                     (errs (js/jget-vec r "errors" (vec)))
+                     (prov (js/jget-map r "provenance" (make-map)))
+                     (host (js/jget-str r "host" (js/jget-str prov "host" "")))
+                     (mode (js/jget-str r "mode" (js/jget-str prov "mode" "")))
+                     (perf-ok (if (has r "perf") (js/jget-bool r "perf" nil) (js/jget-bool prov "perf" nil)))
+                     (bad-wlv (or (and (has r "workloads_verified") (not (js/json-bool-p (get r "workloads_verified"))))
+                                  (and (has prov "workloads_verified") (not (js/json-bool-p (get prov "workloads_verified"))))))
+                     (wlv-ok
+                       (cond
+                         ((has r "workloads_verified")
+                          (js/jget-bool r "workloads_verified" nil))
+                         ((has prov "workloads_verified")
+                          (js/jget-bool prov "workloads_verified" nil))
+                         (t nil)))
+                     (s2m (js/jget-str r "stage2_rss_mode" (js/jget-str prov "stage2_rss_mode" "")))
+                     (s2r (if (has r "stage2_rss_ratchet_ok") (js/jget-bool r "stage2_rss_ratchet_ok" nil) (js/jget-bool prov "stage2_rss_ratchet_ok" nil)))
+                     (has-pcs (or (has r "pc_lib_os_rss_solo") (has prov "pc_lib_os_rss_solo")))
+                     (bad-pcs (or (and (has r "pc_lib_os_rss_solo") (not (js/json-bool-p (get r "pc_lib_os_rss_solo"))))
+                                  (and (has prov "pc_lib_os_rss_solo") (not (js/json-bool-p (get prov "pc_lib_os_rss_solo"))))))
+                     (pcs (if (has r "pc_lib_os_rss_solo") (js/jget-bool r "pc_lib_os_rss_solo" nil) (js/jget-bool prov "pc_lib_os_rss_solo" nil)))
+                     (htsha (js/jget-str r "host_toolchain_sha" (js/jget-str prov "host_toolchain_sha" "")))
+                     (exp-c (js/jget-int r "expected_count" 0))
+                     (meas-c (js/jget-int r "measured_count" 0))
+                     (flgs (js/jget-vec r "flags" (vec)))
+                     (part-f (report-has-partial-flag-p flgs 0 (len flgs)))
+                     (tvers (js/jget-map r "tool_versions" (js/jget-map prov "tool_versions" (make-map))))
+                     (has-rows (has r "rows"))
+                     (has-mets (has r "metrics"))
+                     (raw-m (cond (has-rows (get r "rows")) (has-mets (get r "metrics")) (t nil))))
+                (cond
+((not (pgc/member-str sc (list "alien-perf-guard-report/v1" "alien-perf-guard-report/v2")))
+(bad (cat "unsupported report schema in " path ": " sc))) (bad-pcs (bad (cat "malformed non-boolean pc_lib_os_rss_solo in " path)))
+(bad-wlv (bad (cat "malformed non-boolean workloads_verified in " path)))
+((or (not (pgc/member-str st (list "PASS" "FAIL"))) (fx> (len errs) 0))
+(bad (cat "report must have status PASS/FAIL and empty errors: " path)))
+((null raw-m) (bad (cat "missing rows/metrics in report: " path))) ((vecp raw-m)
+(let ((ex (extract-report-metrics-vec raw-m 0 (len raw-m) (make-map) (make-map) (make-map)))) (cond
+((not (at ex 0)) (bad (cat path ": " (at ex 4)))) ((fx= (map-len (at ex 1)) 0) (bad (cat "report has 0 measured rows: " path)))
+(t (vec t host (at ex 1) s2m pcs s2r mode perf-ok exp-c
+(if (fx> meas-c 0) meas-c (map-len (at ex 1))) part-f tvers (at ex 2) htsha (at ex 3) "" has-pcs wlv-ok)))))
+((mapp raw-m) (if (fx= (map-len raw-m) 0) (bad (cat "report has 0 measured metrics: " path))
+(vec t host raw-m s2m pcs s2r mode perf-ok exp-c (if (fx> meas-c 0) meas-c (map-len raw-m)) part-f tvers (make-map) htsha (make-map) "" has-pcs wlv-ok)))
+(t (bad (cat "invalid rows/metrics in report: " path))))))))))))
+;; Resolves default canonical commit `subject=` from git HEAD via `pgt/format-subject` (handles 1- and 2-parent merges, rejects octopus merges).
+(def- resolve-head-subject () -> (pair bool str) (!fs-ro !exec !try) (let ((r (sh/exec-cmd (list "git" "show" "-s" "--format=%P|%T" "HEAD") "")))
+    (if (not (fx= (at r 0) 0)) (cons nil "cannot read git HEAD parents/tree for subject=") (let* ((ln (s/trim (at r 1))) (bp (string-find ln "|" 0)))
+        (if (fx< bp 0) (cons nil "malformed git show output for subject=") (let* ((ps-s (s/trim (sub ln 0 bp))) (tr-s (s/trim (sub ln (fx+ bp 1) (len ln))))
+                 (ps (if (fx= (len ps-s) 0) nil (s/split-ws ps-s)))) (pgt/format-subject ps tr-s)))))))
+;; True when `host` is a registered host profile in `budgets.json`.
+(def- host-registered-p ((bud any) (host str)) -> bool
+  (and (fx> (len host) 0) (mapp (pgv/profile-metrics bud host)) (fx> (map-len (pgv/profile-metrics bud host)) 0)))
+;; True when map `m` carries every required key in `ks` as a non-empty string.
+(def- map-has-nonempty-strs-p ((m any) (ks (list str))) -> bool (cond ((null ks) t)
+        ((and (has m (car ks)) (stringp (get m (car ks))) (fx> (len (s/trim (get m (car ks)))) 0)) (map-has-nonempty-strs-p m (cdr ks))) (t nil)))
+;; True when two `tool_versions` maps carry all core keys (all 7 in non-advisory mode, 4 core in advisory) as non-empty strings and match identically.
+(def- tool-versions-match-p ((a any) (b any) (adv-mode bool)) -> bool (if (or (not (mapp a)) (not (mapp b))) nil
+    (let ((req (if adv-mode (list "cc" "gzip" "perf" "valgrind") (list "cc" "gzip" "kernel" "ld" "microcode" "perf" "valgrind"))))
+      (and (map-has-nonempty-strs-p a req) (fx= (map-len a) (map-len b)) (map-fold (lambda ((ok bool) (k str) (v any)) -> bool
+                       (and ok (stringp v) (fx> (len (s/trim v)) 0) (has b k) (equal v (str (get b k))))) t a)))))
+;; True when `host_toolchain_sha` strings match and (if non-empty) are valid 64-char SHA-256 hex digests.
+(def- toolchain-shas-ok-p ((a str) (b str)) -> bool (and (equal a b) (or (fx= (len a) 0) (sha256-hex-p a))))
+;; True when per-row `workload_sha` maps match identically across base and head (rejecting absent vs populated or differing hashes).
+(def- workload-shas-match-p ((a any) (b any)) -> bool (and (fx= (map-len a) (map-len b))
+       (map-fold (lambda ((ok bool) (k str) (v str)) -> bool (and ok (has b k) (equal v (get b k)))) t a)))
+;; Computes canonical SHA-256 hex digest over sorted `tool_versions` entries so v2 reports have a deterministic `host_toolchain_sha` for Debt-Bank cohort binding.
+(def- derive-toolchain-sha ((tvers any)) -> str (let* ((ks (s/sort-strings (map-keys tvers)))
+         (body (string-join (map-k-v-lines ks tvers nil) "\n"))) (s/bytes-to-hex (sha256 body))))
+;; Tail-recursively formats sorted key=value lines for `derive-toolchain-sha`.
+(def- map-k-v-lines ((ks (list str)) (m any) (acc (list str))) -> (list str) (if (null ks) (reverse acc)
+    (let ((k (car ks))) (map-k-v-lines (cdr ks) m (cons (cat k "=" (str (get m k))) acc)))))
+;; O(rows) check binding EVERY pinned benchmark metric in `mmap` against canonical catalog pin index `wl-idx` (returns first missing or mismatched metric error string, or `""`).
+(def- first-bad-workload-sha ((wl-idx (map str str)) (mmap any) (wsh any) (lbl str)) -> str (if (fx= (map-len wl-idx) 0) ""
+    (map-fold (lambda ((cur str) (id str) (_v any)) -> str (if (fx> (len cur) 0) cur
+                  (let ((want (pgr/lookup-workload-sha wl-idx id))) (cond ((fx= (len want) 0) "")
+                          ((not (has wsh id)) (cat lbl " report missing required per-row workload_sha for pinned workload metric: " id))
+                          ((not (equal (get wsh id) want)) (cat lbl " report workload_sha mismatch against protected budgets.workloads pin for " id)) (t "")))))
+              "" mmap)))
+;; Returns exact non-advisory cohort failure reason for base/head report pair, or `""` when all full-cohort provenance preconditions hold (requiring all 7 `tool_versions`, canonical matching `host_toolchain_sha`, explicit boolean `pc_lib_os_rss_solo`, and catalog-pinned per-row `workload_sha`).
+(def- non-advisory-cohort-err ((bud any) (br (vec any)) (hr (vec any))) -> str (let* ((wls (js/jget-map bud "workloads" (make-map)))
+         (wl-idx (pgr/build-workload-sha-index wls)) (tv7-ok (map-has-nonempty-strs-p (at br 11) (list "cc" "gzip" "kernel" "ld" "microcode" "perf" "valgrind")))
+         (want-tc (if tv7-ok (derive-toolchain-sha (at br 11)) ""))
+         (tc-ok (and tv7-ok (equal (at br 13) want-tc) (equal (at hr 13) want-tc)))
+         (bad-wb (first-bad-workload-sha wl-idx (at br 2) (at br 14) "base")) (bad-wh (first-bad-workload-sha wl-idx (at hr 2) (at hr 14) "head")))
+    (cond ((or (not (equal (at br 6) "full")) (not (equal (at hr 6) "full")))
+           (cat "both base and head reports must be mode=full (got base=" (at br 6) ", head=" (at hr 6) ")"))
+          ((or (not (at br 7)) (not (at hr 7))) "both base and head reports must have perf=true")
+          ((or (not (at br 17)) (not (at hr 17))) "both base and head reports must have workloads_verified=true (re-run without --skip-workload-check)")
+          ((not (pgc/member-str (at br 3) (list "solo" "3-core" "solo-confirm")))
+           (cat "invalid or missing stage2_rss_mode (expected solo, 3-core, or solo-confirm, got \"" (at br 3) "\")")) ((or (not (at br 5)) (not (at hr 5)))
+           "stage2_rss_ratchet_ok must be true on both base and head reports (re-run with --stage2-solo)") ((or (not (at br 16)) (not (at hr 16)))
+           "both base and head reports must explicitly include boolean pc_lib_os_rss_solo in non-advisory mode")
+          ((not tv7-ok) "non-advisory scoring requires complete 7-key tool_versions (cc/gzip/kernel/ld/microcode/perf/valgrind)")
+          ((not tc-ok) (cat "host_toolchain_sha must equal canonical SHA-256 of sorted 7-key tool_versions (" want-tc ") on both base and head reports"))
+          ((fx> (len bad-wb) 0) bad-wb) ((fx> (len bad-wh) 0) bad-wh)
+          ((or (at br 10) (at hr 10)) "reports generated with partial/bisect/alternate-input flags (--only/--quick/--no-perf/--no-valgrind/--skip-workload-check/--awfy-dir/--mini-file/--budgets/--allow-unbudgeted) cannot authorize push")
+          ((or (and (fx> (at br 8) 0) (fx< (at br 9) (at br 8))) (and (fx> (at hr 8) 0) (fx< (at hr 9) (at hr 8))))
+           "measured_count < expected_count in base or head report") (t ""))))
+;; Returns first missing required non-INFO metric ID from protected `budgets.json` (sizes + host profile, skipping INFO-category rows such as `size.tests.loc`) absent from `mmap`, or `""` when complete.
+(def- first-missing-cohort-id ((bud any) (host str) (mmap any)) -> str (let* ((szm (js/jget-map bud "sizes" (make-map))) (pm (pgv/profile-metrics bud host))
+         (m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
+                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")) cur (if (has mmap k) "" k))) "" szm)))
+    (if (fx> (len m1) 0) m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
+                  (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")) cur (if (has mmap k) "" k))) "" pm))))
+;; Sums verified byte-range vector entries (`{section, start, end}` or `{section, offset, bytes}`) returning `(cons ok total-bytes)`.
+(def- sum-sec-xfer-ranges ((rv any) (i i64) (n i64) (tot i64)) -> (pair bool i64) (if (fx>= i n) (cons (fx> n 0) tot)
+    (let ((r (at rv i))) (if (not (mapp r)) (cons nil 0) (let* ((sec (js/jget-str r "section" ""))
+               (len-r (cond ((and (has r "start") (has r "end") (fixnump (get r "start")) (fixnump (get r "end"))) (fx- (get r "end") (get r "start")))
+                            ((and (has r "offset") (has r "bytes") (fixnump (get r "offset")) (fixnump (get r "bytes")))
+                             (get r "bytes")) (t -1)))) (if (or (fx= (len sec) 0) (fx<= len-r 0)) (cons nil 0)
+            (sum-sec-xfer-ranges rv (fx+ i 1) n (fx+ tot len-r))))))))
+;; Validates `--sec-xfer` metrics against a `--sec-xfer-proof <json>` format byte-range proof file: opens actual `artifact` file on disk, verifies real SHA-256 against `artifact_sha256`, verifies non-empty `ranges` summing strictly to `padding_bytes`, checks `unaccounted_bytes == 0` and optional `subject` match; returns `(cons ok map(k->proved_padding_bytes))`.
+(def- load-sec-xfer-verified ((sx-csv str) (proof-path str) (max-pad f64) (subj str)) -> (pair bool any) (!fs-ro !exec !try)
+  (let ((sx (csv-to-set sx-csv))) (cond ((fx= (map-len sx) 0) (cons t (make-map))) ((or (equal proof-path "") (not (sh/file-p proof-path)))
+       (cons nil "--sec-xfer requires a valid --sec-xfer-proof <proof.json> byte-range proof file (bare --sec-xfer refused fail-closed)"))
+      (t (let ((tr (xa-try (lambda () -> str (read-file proof-path)))))
+         (if (not (eq (at tr 0) 'ok)) (cons nil (cat "cannot read --sec-xfer-proof: " proof-path))
+           (let ((d (js/decode (at tr 1)))) (if (or (not (eq (car d) 'ok)) (not (mapp (cdr d))))
+               (cons nil (cat "malformed --sec-xfer-proof JSON: " proof-path)) (let* ((pm (cdr d))
+                      (res (map-fold (lambda ((st (pair str any)) (k str) (_v bool)) -> (pair str any)
+                                       (if (fx> (len (car st)) 0) st (if (not (and (has pm k) (mapp (get pm k))))
+                                           (cons (cat "--sec-xfer-proof missing entry for metric: " k) (cdr st))
+                                           (let* ((ent (get pm k)) (unacc (js/jget-int ent "unaccounted_bytes" -1)) (pad (js/jget-f64 ent "padding_bytes" -1.0))
+                                                  (fmt (js/jget-str ent "format" "")) (art (js/jget-str ent "artifact" ""))
+                                                  (asha (js/jget-str ent "artifact_sha256" "")) (psubj (js/jget-str ent "subject" ""))
+                                                  (rngs (if (and (has ent "ranges") (vecp (get ent "ranges"))) (get ent "ranges") (vec)))
+                                                  (rs (sum-sec-xfer-ranges rngs 0 (len rngs) 0)) (f-ok (and (fx> (len art) 0) (sh/file-p art)))
+                                                  (real-sha (if f-ok (let ((trf (xa-try (lambda () -> str (s/bytes-to-hex (sha256 (read-file art)))))))
+                                                                       (if (eq (at trf 0) 'ok) (at trf 1) "")) "")))
+                                             (cond ((not (pgc/member-str fmt (list "elf" "macho" "pe" "wasm")))
+                                                    (cons (cat "--sec-xfer-proof missing/invalid format (expected elf|macho|pe|wasm) for " k) (cdr st)))
+                                                   ((not f-ok) (cons (cat "--sec-xfer-proof artifact file missing/unreadable for " k ": " art) (cdr st)))
+                                                   ((or (not (sha256-hex-p asha)) (not (equal real-sha asha)))
+                                                    (cons (cat "--sec-xfer-proof artifact_sha256 mismatch for " k " (expected " real-sha ")") (cdr st)))
+                                                   ((and (fx> (len subj) 0) (fx> (len psubj) 0) (not (equal psubj subj)))
+                                                    (cons (cat "--sec-xfer-proof subject mismatch for " k " (" psubj " != " subj ")") (cdr st)))
+                                                   ((not (fx= unacc 0)) (cons (cat "--sec-xfer-proof unaccounted_bytes != 0 for " k) (cdr st)))
+                                                   ((or (pgt/f64-le pad 0.0) (f64> pad max-pad))
+                                                    (cons (cat "--sec-xfer-proof padding_bytes out of (0," (pgt/fmt-f64-2 max-pad) "] for " k) (cdr st)))
+                                                   ((or (not (car rs)) (not (f64= (f64 (cdr rs)) pad)))
+                                                    (cons (cat "--sec-xfer-proof ranges byte sum (" (str (cdr rs)) ") != padding_bytes for " k) (cdr st)))
+                                                   (t (cons "" (put (cdr st) k pad)))))))) (cons "" (make-map)) sx)))
+                 (if (fx> (len (car res)) 0) (cons nil (car res)) (cons t (cdr res))))))))))))
+;; Parses `subject=<p1_12>[,<p2_12>]:<tree12>` into `(cons parents-list tree-sha)` for local CLI `Maintainer-Approval:` verification.
+(def- split-subject-parts ((subj str)) -> (pair (list str) str) (let ((cp (string-find subj ":" 0))) (if (fx<= cp 0) (cons nil "")
+      (let* ((lhs (sub subj 0 cp)) (tr (sub subj (fx+ cp 1) (len subj))) (cm (string-find lhs "," 0)))
+        (cons (if (fx>= cm 0) (list (sub lhs 0 cm) (sub lhs (fx+ cm 1) (len lhs))) (list lhs)) tr)))))
+;; Verifies that every metric in `wset` is covered by a validated `--maintainer-approval` in `approved` (non-advisory mode).
+(def- check-waived-covered ((wset (map str bool)) (approved (map str bool))) -> str
+  (map-fold (lambda ((err str) (m str) (_v bool)) -> str (if (fx> (len err) 0) err
+                (if (has approved m) "" (cat "--waive " m " requires a matching --maintainer-approval in non-advisory mode")))) "" wset))
+;; Parses repeatable CLI `--budget-raise "<metric> <old>-><new> <reason>"` entries into `(vec ok (map metric -> (vec old new reason)) err-msg)`.
+(def- parse-cli-budget-raises ((ls (list str)) (acc (map str any))) -> (vec any) (if (null ls) (vec t acc "")
+    (let* ((ln (s/trim (car ls))) (sp1 (string-find ln " " 0)) (m (if (fx> sp1 0) (sub ln 0 sp1) ""))
+           (rest1 (if (fx> sp1 0) (s/trim (sub ln (fx+ sp1 1) (len ln))) "")) (sp2 (string-find rest1 " " 0)) (trn (if (fx> sp2 0) (sub rest1 0 sp2) ""))
+           (rsn (if (fx> sp2 0) (s/trim (sub rest1 (fx+ sp2 1) (len rest1))) "")) (ar (string-find trn "->" 0)) (os (if (fx> ar 0) (sub trn 0 ar) ""))
+           (ns (if (fx> ar 0) (sub trn (fx+ ar 2) (len trn)) "")) (op (if (fx> (len os) 0) (pgt/parse-nonneg-i64 os) (cons nil 0)))
+           (np (if (fx> (len ns) 0) (pgt/parse-nonneg-i64 ns) (cons nil 0))))
+      (cond ((or (fx= (len m) 0) (fx= (len rsn) 0) (not (car op)) (not (car np)) (fx<= (cdr np) (cdr op)))
+             (vec nil acc (cat "malformed --budget-raise (expected <metric> <old>-><new> <reason>): " ln)))
+            ((has acc m) (vec nil acc (cat "duplicate --budget-raise for metric: " m)))
+            (t (parse-cli-budget-raises (cdr ls) (put acc m (vec (cdr op) (cdr np) rsn))))))))
+;; Converts a numeric JSON map value to f64 (or `-1.0` if absent/non-numeric).
+(def- rep-val-f64 ((m any) (k str)) -> f64 (if (and (mapp m) (has m k))
+    (let ((v (get m k))) (cond ((f64p v) v) ((numberp v) (f64 v)) (t -1.0))) -1.0))
+;; Verifies ALL measurable conditions of the 2026-12-20 Maintainer Compiler-Size Policy Amendment across complete `(before, after)` reports: zero runtime instruction regressions (`runtime.*.insns`), zero `-O0`/`-O1` compile regressions (Rule 3), and `o2_compile_time <= +epsilon_bp` (`+0.10%`)!
+(def- compiler-size-amendment-holds-p ((pol any) (before any) (after any)) -> bool
+  (and (mapp before) (mapp after) (map-fold (lambda ((ok bool) (k str) (_v any)) -> bool (if (not ok) nil
+          (let ((bv (rep-val-f64 before k)) (av (rep-val-f64 after k)))
+            (if (or (pgt/f64-le bv 0.0) (pgt/f64-le av 0.0)) ok
+              (let* ((cl (pgt/classify-metric pol k)) (rule (at cl 0)) (bkt (at cl 1)))
+                (cond ((and (s/starts-with k "runtime.") (s/ends-with k ".insns")) (pgt/f64-le av bv))
+                      ((equal rule "rule3") (pgt/f64-le av bv))
+                      ((and (equal rule "rule5") (equal bkt "o2_compile_time"))
+                       (pgt/f64-le av (f64* bv (f64+ 1.0 (f64/ (f64 (pgt/metric-eps-bp pol k)) 10000.0))))) (t ok))))))) t after)))
+;; Verifies CLI `--budget-raise` entries against protected `bud` vs `hbud` ceilings AND measured `(before, after)` deltas for `host`, returning `(vec ok g2-auth-map step2-allow-map reb-br-map err-msg)` (rejects Rule 1/2a/`abs_limit_bytes`, enforces scoped `--maintainer-approval` + 3-LLM `--reviewed-by` on Rule 2b/3, checks measured `(before, after)` deltas against `pgt/priced-raise-needs-tf-p`, and verifies full `compiler-size-amendment-holds-p` before honoring `compiler-size-policy:`!).
+(def- verify-cli-budget-raises ((pol any) (bud any) (hbud any) (host str) (before any) (after any) (br-ls (list str))
+                                (w-eff (map str bool)) (ex-g1 (map str bool)) (has-3llm bool)) -> (vec any)
+  (let ((pr (parse-cli-budget-raises br-ls (make-map)))) (if (not (at pr 0)) (vec nil (make-map) (make-map) (make-map) (at pr 2))
+      (let* ((brm (at pr 1)) (bsz (js/jget-map bud "sizes" (make-map))) (hsz (js/jget-map hbud "sizes" (make-map)))
+             (bp (pgv/profile-metrics bud host)) (hp (pgv/profile-metrics hbud host))
+             (babs (js/jget-map bud "abs_limit_bytes" (make-map))) (habs (js/jget-map hbud "abs_limit_bytes" (make-map)))
+             (csa-ok (compiler-size-amendment-holds-p pol before after))
+             (res (map-fold (lambda ((st (vec any)) (k str) (ent any)) -> (vec any) (if (not (at st 0)) st
+                                (let* ((ov (at ent 0)) (nv (at ent 1)) (rsn (at ent 2)) (rule (pgt/metric-rule pol k)) (in-abs (or (has babs k) (has habs k)))
+                                       (cur-o (cond ((has bsz k) (js/jget-int bsz k -1)) ((has bp k) (js/jget-int bp k -1)) (t -1)))
+                                       (cur-n (cond ((has hsz k) (js/jget-int hsz k -1)) ((has hp k) (js/jget-int hp k -1)) (t -1)))
+                                       (is-r2b3 (or (equal rule "rule2b") (equal rule "rule3")))
+                                       (is-mig (or (s/contains rsn "migration") (s/contains rsn "baseline-sync")
+                                                   (s/contains rsn "redefinition") (s/contains rsn "workload-update")))
+                                       (mb-f (rep-val-f64 before k)) (ma-f (rep-val-f64 after k))
+                                       (meas-ok (and (f64> mb-f 0.0) (f64> ma-f 0.0)))
+                                       (mb (if meas-ok (f64->int (f64-floor (f64+ mb-f 0.5))) 0))
+                                       (ma (if meas-ok (f64->int (f64-floor (f64+ ma-f 0.5))) 0))
+                                       (is-csp (and (pgt/compiler-self-size-metric-p k) (s/contains rsn "compiler-size-policy:")))
+                                       (qual-s2 (and (equal rule "rule5") has-3llm (not is-mig)
+                                                     (if is-csp csa-ok
+                                                       (and meas-ok (not (pgt/priced-raise-needs-tf-p pol k ov nv rsn nil ex-g1))
+                                                            (not (pgt/priced-raise-needs-tf-p pol k mb ma rsn nil ex-g1)))))))
+                                  (cond ((or (equal rule "rule1") (equal rule "rule2a") in-abs)
+                                         (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise cannot authorize protected " rule "/abs_limit_bytes key: " k)))
+                                        ((or (not (fx= cur-o ov)) (not (fx= cur-n nv)))
+                                         (vec nil (at st 1) (at st 2) (at st 3) (cat "--budget-raise " k " (" (str ov) "->" (str nv) ") does not match actual budgets transition (" (str cur-o) "->" (str cur-n) ")")))
+                                        ((and is-r2b3 (not (and (has w-eff k) has-3llm)))
+                                         (vec nil (at st 1) (at st 2) (at st 3) (cat "protected " rule " --budget-raise on " k " requires scoped --maintainer-approval and 3-LLM --reviewed-by")))
+                                        (t (vec t (put (at st 1) k t) (if qual-s2 (put (at st 2) k t) (at st 2))
+                                                (if qual-s2 (put (at st 3) k t) (at st 3)) ""))))))
+                            (vec t (make-map) (make-map) (make-map) "") brm))) res))))
+;; Merges two `(map str bool)` sets.
+(def- merge-bool-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
+  (map-fold (lambda ((acc (map str bool)) (k str) (v bool)) -> (map str bool) (if v (put acc k t) acc)) a b))
+;; Builds Debt-Bank `rebase-map` (`metric -> after/before` factor) ONLY for metric-scoped non-migration `feature`/`correctness` Rule 5 exemptions in `reb-elig`.
+(def- build-rebase-map ((reb-elig (map str bool)) (before any) (after any)) -> (map str f64)
+  (map-fold (lambda ((acc (map str f64)) (k str) (ok bool)) -> (map str f64) (if (and ok (mapp before) (mapp after) (has before k) (has after k))
+                (let* ((bv0 (get before k)) (av0 (get after k)) (bv (if (f64p bv0) bv0 (if (numberp bv0) (f64 bv0) 0.0)))
+                       (av (if (f64p av0) av0 (if (numberp av0) (f64 av0) 0.0)))) (if (and (f64> bv 0.0) (f64> av bv)) (put acc k (f64/ av bv)) acc)) acc))
+            (make-map) reb-elig))
+;; Runs `--score-tradeoff` against two `alien-perf-guard-report/v2` JSON reports, protected `budgets.json` + head `budgets.json`, optional `--debt-json`, and protected-base `tradeoff.json`.
+(def- run-score-tradeoff ((o any)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((bp (get o "tradeoff-base"))
+         (hp (get o "tradeoff-head")) (dp (get o "debt-json")) (jo (get o "json-out")) (pref (get o "tradeoff-policy-ref")) (pp (get o "tradeoff-policy"))
+         (hb-p (if (fx> (len (get o "head-budgets")) 0) (get o "head-budgets") (get o "budgets")))
+         (sxp (get o "sec-xfer-proof")) (adv-mode (get o "advisory")) (pol (load-protected-tradeoff-policy pref pp))
+         (bud (load-protected-budgets pref (get o "budgets"))) (hbud (pgv/load-budgets (canon-path hb-p) (pgc/all-size-ids) (pgc/all-host-ids)))
+         (dj-r (load-debt-json-strict dp)) (fp-s (get o "flip-pct")) (fp-p (if (fx= (len fp-s) 0) (vec t 0.0 0) (pgt/parse-dec-f64 fp-s)))) (cond
+      ((or (equal bp "") (equal hp "")) (progn (print "[ERROR] --score-tradeoff requires --tradeoff-base <base.json> and --tradeoff-head <head.json>") 2))
+      ((and (not (equal jo "")) (or (not (safe-json-out-p jo (get o "budgets") (get o "mini-file") nil nil))
+                (aliases-any-p jo (list bp hp pp dp sxp hb-p) nil)))
+       (progn (print (cat "[ERROR] --json-out refuses to overwrite score input or protected file: " jo)) 2))
+      ((not (pgt/policy-valid-p pol)) (progn (print (cat "[ERROR] " (get pol "error"))) 2))
+      ((has bud "error") (progn (print (cat "[ERROR] " (get bud "error"))) 2))
+      ((has hbud "error") (progn (print (cat "[ERROR] --head-budgets: " (get hbud "error"))) 2))
+      ((not (car dj-r)) (progn (print (cat "[ERROR] " (cdr dj-r))) 2)) ((not (at fp-p 0)) (progn (print (cat "[ERROR] invalid --flip-pct: " fp-s)) 2))
+      ((and (not adv-mode) (or (fx> (len (get o "g1-exempt")) 0) (fx> (len (get o "bkt-exempt")) 0)))
+       (progn (print "[ERROR] --score-tradeoff: bare --g1-exempt / --bkt-exempt cannot authorize non-advisory scoring (pass --perf-exempt + --perf-exempt-confirmed + --reviewed-by, or --advisory for preview)") 2))
+      ((and (not adv-mode) (fx> (len (get o "sec-xfer")) 0))
+       (progn (print "[ERROR] --score-tradeoff: --sec-xfer is advisory-only in Wave 2 until Wave 3 binary section-layout proof verifier lands (pass --advisory for preview)") 2))
+      (t (let* ((subj-r (if (not (equal (get o "subject") "")) (cons t (get o "subject")) (resolve-head-subject))) (subj (if (car subj-r) (cdr subj-r) ""))
+              (sx-r (load-sec-xfer-verified (get o "sec-xfer") sxp (js/jget-f64 pol "section_transfer_max_bytes" 256.0) subj))
+              (br (load-tradeoff-report bp)) (hr (load-tradeoff-report hp))
+              (na-err (if (and (not adv-mode) (at br 0) (at hr 0)) (non-advisory-cohort-err bud br hr) "")) (sp (split-subject-parts subj))
+              (ma-r (pgt/parse-maint-approvals pol (reverse (get o "maint-approvals")) (car sp) (cdr sp) (make-map) (make-map)))
+              (wset-raw (csv-to-set (get o "waive"))) (w-err (cond (adv-mode "") ((not (at ma-r 0)) (at ma-r 3))
+                           ((fx> (map-len wset-raw) 0) (check-waived-covered wset-raw (at ma-r 1))) (t "")))
+              (pe-ls (reverse (get o "perf-exempts"))) (rb-ls (reverse (get o "reviewed-bys"))) (pe-r (if (null pe-ls)
+                      (let ((rbr (pgt/validate-perf-exempts-cli pol nil nil rb-ls (make-map))))
+                        (if (or (null rb-ls) (at rbr 0)) (vec t (make-map) (make-map) "" (make-map) (and (pairp rb-ls) (at rbr 5))) rbr))
+                      (pgt/validate-perf-exempts-cli pol pe-ls (reverse (get o "perf-confirms")) rb-ls
+                                                     (pgts/registered-host-budget-ids bud (if (at hr 0) (at hr 1) "")))))
+              (w-eff0 (cond (adv-mode wset-raw) ((fx> (map-len wset-raw) 0) wset-raw) (t (at ma-r 1)))) (br-ls (reverse (get o "budget-raises")))
+              (vbr-r (if (or adv-mode (not (at br 0)) (not (at hr 0)) (null br-ls)) (vec t (make-map) (make-map) (make-map) "")
+                       (verify-cli-budget-raises pol bud hbud (at hr 1) (at br 2) (at hr 2) br-ls w-eff0 (at pe-r 1) (at pe-r 5)))))
+         (cond ((not (car subj-r)) (progn (print (cat "[ERROR] --score-tradeoff: " (cdr subj-r))) 2))
+           ((not (car sx-r)) (progn (print (cat "[ERROR] " (cdr sx-r))) 2)) ((fx> (len w-err) 0) (progn (print (cat "[ERROR] --score-tradeoff: " w-err)) 2))
+           ((not (at pe-r 0)) (progn (print (cat "[ERROR] --score-tradeoff: " (at pe-r 3))) 2))
+           ((not (at vbr-r 0)) (progn (print (cat "[ERROR] --score-tradeoff: " (at vbr-r 4))) 2))
+           ((not (at br 0)) (progn (print (cat "[ERROR] --tradeoff-base: " (at br 15))) 2))
+           ((not (at hr 0)) (progn (print (cat "[ERROR] --tradeoff-head: " (at hr 15))) 2))
+           ((or (fx= (len (at br 1)) 0) (fx= (len (at hr 1)) 0) (not (equal (at br 1) (at hr 1))))
+            (progn (print "[ERROR] --score-tradeoff: missing or incompatible host profiles between base and head reports") 2))
+           ((not (host-registered-p bud (at hr 1))) (progn (print (cat "[ERROR] --score-tradeoff: unregistered host profile in budgets.json: " (at hr 1))) 2))
+           ((not (tool-versions-match-p (at br 11) (at hr 11) adv-mode))
+            (progn (print "[ERROR] --score-tradeoff: missing, empty, or incompatible tool_versions between base and head reports") 2))
+           ((not (toolchain-shas-ok-p (at br 13) (at hr 13)))
+            (progn (print "[ERROR] --score-tradeoff: malformed or incompatible host_toolchain_sha between base and head reports") 2))
+           ((not (workload-shas-match-p (at br 14) (at hr 14)))
+            (progn (print "[ERROR] --score-tradeoff: incompatible per-row workload_sha provenance between base and head reports") 2))
+           ((not (equal (at br 3) (at hr 3))) (progn (print "[ERROR] --score-tradeoff: incompatible stage2_rss_mode between base and head reports") 2))
+           ((not (eq (at br 4) (at hr 4))) (progn (print "[ERROR] --score-tradeoff: incompatible pc_lib_os_rss_solo between base and head reports") 2))
+           ((fx> (len na-err) 0)
+            (progn (print (cat "[ERROR] --score-tradeoff: non-advisory precondition failed: " na-err " (pass --advisory for non-accepting preview)")) 2))
+           ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at br 2))) 0))
+            (progn (print (cat "[ERROR] --score-tradeoff: base report missing required cohort metric: "
+                               (first-missing-cohort-id bud (at hr 1) (at br 2)) " (pass --advisory for partial preview)")) 2))
+           ((and (not adv-mode) (fx> (len (first-missing-cohort-id bud (at hr 1) (at hr 2))) 0))
+            (progn (print (cat "[ERROR] --score-tradeoff: head report missing required cohort metric: "
+                               (first-missing-cohort-id bud (at hr 1) (at hr 2)) " (pass --advisory for partial preview)")) 2)) (t (let* ((w-eff w-eff0)
+                   (has-tf (get o "has-tradeoff-trailer"))
+                   (g1-eff (if adv-mode (csv-to-set (get o "g1-exempt")) (merge-bool-maps (at pe-r 1) (at vbr-r 2))))
+                   (bkt-eff (if adv-mode (csv-to-set (get o "bkt-exempt")) (at pe-r 2)))
+                   (reb-elig (if (or adv-mode has-tf) (make-map) (merge-bool-maps (at pe-r 4) (at vbr-r 3))))
+                   (reb-m (build-rebase-map reb-elig (at br 2) (at hr 2)))
+                   (eff-tc (if (fx> (len (at hr 13)) 0) (at hr 13) (derive-toolchain-sha (at hr 11))))
+                   (any-br (if adv-mode (get o "has-budget-raise") (fx> (map-len (at vbr-r 1)) 0)))
+                   (opts (map "host" (at hr 1) "scope" (get o "scope") "subject" subj
+                              "advisory" adv-mode "strict-debt-cohort" (not adv-mode) "head-budgets" hbud
+                              "stage2-rss-mode" (at hr 3) "has-pc-lib-os-rss-solo" (at hr 16) "pc-lib-os-rss-solo" (at hr 4)
+                              "host-toolchain-sha" eff-tc "workload-shas" (at hr 14) "has-tradeoff-trailer" has-tf
+                              "has-budget-raise" (and adv-mode (get o "has-budget-raise"))
+                              "approved-budget-raises" (if adv-mode (get o "has-budget-raise") (at vbr-r 1))
+                              "any-budget-raised" any-br
+                              "rebase-map" reb-m "require-registered" t "debt-supplied" (not (equal dp ""))
+                              "flip-row" (get o "flip-row") "before-samples" (at br 12) "after-samples" (at hr 12)
+                              "waived" w-eff "sec-xfer" (cdr sx-r) "bkt-exempt" bkt-eff "g1-exempt" g1-eff))
+                   (res0 (pgts/score-tradeoff pol bud (at br 2) (at hr 2) (cdr dj-r) opts)) (is-adv-acc (and adv-mode (not (equal (get res0 "verdict") "ERROR"))
+                                    (not (equal (get res0 "verdict") "REJECT_RED_LINE")) (not (equal (get res0 "verdict") "ESCALATE_DEBT_CAP"))
+                                    (not (equal (get res0 "verdict") "REJECT_LOW_ROI")))) (res (if is-adv-acc
+(let ((t0 (get res0 "trailer"))) (put (put (put res0 "verdict" (cat "ADVISORY_" (get res0 "verdict")))
+"trailer" (if (fx> (len t0) 0) (cat "# ADVISORY ONLY: " t0) ""))
+"advisory" (cons "ADVISORY_ONLY: quick/partial report cannot authorize push" (get res0 "advisory")))) res0))
+                   (verd (get res "verdict")) (trl (get res "trailer")) (w-ok (if (equal jo "") t (sh/write-atomic jo (pgts/format-tradeoff-json res) nil))))
+              (if (not w-ok) (progn (print (cat "[ERROR] --score-tradeoff: failed to write --json-out: " jo)) 2) (progn (print (cat "TRADEOFF VERDICT: " verd
+                              (if (fx> (len (get res "tier")) 0) (cat " (tier=" (get res "tier") ")") "")
+                              (if (fx> (len (get res "roi_str")) 0) (cat " roi=" (get res "roi_str")) ""))) (if (fx> (len trl) 0) (print trl) nil)
+                  (if (pairp (get res "advisory")) (pgr/print-msgs "[ADVISORY] " (get res "advisory")) nil)
+                  (if (pairp (get res "errors")) (pgr/print-msgs "[FAIL] " (get res "errors")) nil) (cond ((equal verd "ERROR") 2)
+                        ((or (equal verd "REJECT_RED_LINE") (equal verd "ESCALATE_DEBT_CAP") (equal verd "REJECT_LOW_ROI")) 1) (t 0))))))))))))
 ;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((t0 (sys-time-ns))
-         (argv (cdr (sys-argv)))
-         (o0 (parse-args argv (default-opts)))
-         (parse-err (not (equal (get o0 "error") "")))
-         (o (if (not parse-err)
-              o0
-              (let ((rjo (raw-flag-last argv "--json-out" ""))
-                    (rbs (cons "bench/perf_guard/budgets.json" (raw-flag-vals argv "--budgets" nil)))
-                    (rms (raw-flag-vals argv "--mini-file" nil)))
-                (put (put (if (and (equal (get o0 "json-out") "") (not (equal rjo ""))) (put o0 "json-out" rjo) o0)
-                          "extra-budgets" rbs)
-                     "extra-minis" rms))))
-         (aw-raw (get o "awfy-dir"))
-         (mi-raw (get o "mini-file"))
-         (aw-c (if (or parse-err (equal aw-raw "")) "" (strict-canon-path aw-raw)))
-         (mi-c (if (or parse-err (equal mi-raw "")) "" (strict-canon-path mi-raw)))
-         (o-can (put (put o "awfy-dir" aw-c) "mini-file" mi-c)))
-    (cond
-      ((not (equal (get o "error") "")) (fail-early o argv (get o "error")))
-      ((and (get o "skip-workload-check")
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try) (let* ((t0 (sys-time-ns)) (argv (cdr (sys-argv)))
+         (o0 (parse-args argv (default-opts))) (parse-err (not (equal (get o0 "error") ""))) (rjo (raw-flag-last argv "--json-out" ""))
+         (rbs (cons "bench/perf_guard/budgets.json" (raw-flag-vals argv "--budgets" nil)))
+         (rms (append (raw-flag-vals argv "--mini-file" nil) (append (raw-flag-vals argv "--tradeoff-base" nil)
+                              (append (raw-flag-vals argv "--tradeoff-head" nil) (append (raw-flag-vals argv "--tradeoff-policy" nil)
+                                              (append (raw-flag-vals argv "--debt-json" nil) (cons "bench/perf_guard/tradeoff.json"
+                                                            (raw-flag-vals argv "--sec-xfer-proof" nil))))))))
+         (o1 (if (and parse-err (equal (get o0 "json-out") "") (not (equal rjo ""))) (put o0 "json-out" rjo) o0))
+         (o (put (put o1 "extra-budgets" rbs) "extra-minis" rms)) (aw-raw (get o "awfy-dir"))
+         (mi-raw (get o "mini-file")) (aw-c (if (or parse-err (equal aw-raw "")) "" (strict-canon-path aw-raw)))
+         (mi-c (if (or parse-err (equal mi-raw "")) "" (strict-canon-path mi-raw))) (o-can (put (put o "awfy-dir" aw-c) "mini-file" mi-c)))
+    (cond ((not (equal (get o "error") "")) (fail-early o argv (get o "error"))) ((and (get o "skip-workload-check")
             (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")))
        (fail-early o argv "--skip-workload-check is read-only bisect-only and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
-      ((and (not (equal aw-raw ""))
-            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")
+      ((and (not (equal aw-raw "")) (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")
                 (not (get o "skip-workload-check"))))
        (fail-early o argv "--awfy-dir is read-only bisect-only, requires --skip-workload-check, and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
       ((and (not (equal aw-raw "")) (or (equal aw-c "") (not (safe-dir-p aw-c))))
-       (fail-early o argv (cat "--awfy-dir does not name an existing readable directory: " aw-raw)))
-      ((and (not (equal mi-raw ""))
-            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")
-                (not (get o "skip-workload-check"))))
+       (fail-early o argv (cat "--awfy-dir does not name an existing readable directory: " aw-raw))) ((and (not (equal mi-raw ""))
+            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested") (not (get o "skip-workload-check"))))
        (fail-early o argv "--mini-file is read-only bisect-only, requires --skip-workload-check, and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
       ((and (not (equal mi-raw "")) (or (equal mi-c "") (not (safe-file-p mi-c))))
        (fail-early o argv (cat "--mini-file does not name an existing readable file: " mi-raw)))
-      ((and (get o "heavy") (not (equal (get o "mode") "full")))
-       (fail-early o argv "--heavy needs --full"))
-      ((get o "self-test") (if (fx= (pgst/self-test) 0) 0 2))
-      ((not (equal (get o "compare-base") ""))
-       (let ((tr (xa-try (lambda () -> i64
+      ((and (get o "heavy") (not (equal (get o "mode") "full"))) (fail-early o argv "--heavy needs --full"))
+      ((get o "self-test") (let ((r1 (pgst/self-test)) (r2 (pgtst/self-test))) (if (and (fx= r1 0) (fx= r2 0)) 0 2)))
+      ((get o "score-tradeoff") (run-score-tradeoff o)) ((not (equal (get o "compare-base") "")) (let ((tr (xa-try (lambda () -> i64
                            (pgr/compare-reports (get o "compare-base") (get o "compare-head"))))))
-         (cond
-           ((not (eq (at tr 0) 'ok)) (fail-early o argv (cat "compare-reports error: " (str (at tr 1)))))
-           ((fx= (at tr 1) 2) (fail-early o argv "compare-reports failed"))
-           (t (at tr 1)))))
-      ((not (equal (get o "check-budget-diff") ""))
-       (let ((tr (xa-try (lambda () -> (list str)
+         (cond ((not (eq (at tr 0) 'ok)) (fail-early o argv (cat "compare-reports error: " (str (at tr 1)))))
+           ((fx= (at tr 1) 2) (fail-early o argv "compare-reports failed")) (t (at tr 1)))))
+      ((not (equal (get o "check-budget-diff") "")) (let ((tr (xa-try (lambda () -> (list str)
                            (pgv/check-budget-diff (get o "check-budget-diff") (canon-path (get o "budgets")) "")))))
-         (if (not (eq (at tr 0) 'ok))
-           (fail-early o argv (cat "check-budget-diff error: " (str (at tr 1))))
-           (let ((errs (at tr 1)))
-             (cond
+         (if (not (eq (at tr 0) 'ok)) (fail-early o argv (cat "check-budget-diff error: " (str (at tr 1)))) (let ((errs (at tr 1))) (cond
                ((null errs) (progn (print (cat "PERF GUARD (budget-diff): PASS against " (get o "check-budget-diff"))) 0))
-               ((any-harness-err-p errs)
-                (progn (pgr/print-msgs "[ERROR] " errs)
-                       (fail-early o argv (car errs))))
-               (t (progn (pgr/print-msgs "[FAIL] " errs)
-                         (let ((jo (get o "json-out"))
-                               (bpath (get o "budgets"))
-                               (root (or (sh/cwd) ".")))
+               ((any-harness-err-p errs) (progn (pgr/print-msgs "[ERROR] " errs) (fail-early o argv (car errs))))
+               (t (progn (pgr/print-msgs "[FAIL] " errs) (let ((jo (get o "json-out")) (bpath (get o "budgets")) (root (or (sh/cwd) ".")))
                            (if (and (not (equal jo "")) (safe-json-out-p jo bpath (get o "mini-file") nil nil))
-                             (let ((prov (pgr/collect-provenance root (cat root "/build/alien-compiler")
-                                                                 (pgm/host-id) argv 0 0)))
-                               (sh/write-atomic jo
-                                                (pgr/report-json-v2 prov "budget-diff" nil "FAIL" errs nil pgc/app-row-p)
-                                                nil))
-                             nil))
-                         (print (cat "PERF GUARD (budget-diff): FAIL -- " (str (len errs)) " violation(s)")) 1)))))))
-      (t (let ((tr (xa-try (lambda () -> i64
+                             (let ((prov (pgr/collect-provenance root (cat root "/build/alien-compiler") (pgm/host-id) argv 0 0))) (sh/write-atomic jo
+                                                (pgr/report-json-v2 prov "budget-diff" nil "FAIL" errs nil pgc/app-row-p) nil)) nil))
+                         (print (cat "PERF GUARD (budget-diff): FAIL -- " (str (len errs)) " violation(s)")) 1))))))) (t (let ((tr (xa-try (lambda () -> i64
                              (run-guard (put o-can "budgets" (canon-path (get o-can "budgets"))) argv t0)))))
-           (if (eq (at tr 0) 'ok)
-             (at tr 1)
-             (fail-early o argv (cat "harness error: " (str (at tr 1))))))))))
+           (if (eq (at tr 0) 'ok) (at tr 1) (fail-early o argv (cat "harness error: " (str (at tr 1))))))))))
