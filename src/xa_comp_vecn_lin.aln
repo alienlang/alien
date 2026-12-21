@@ -1457,7 +1457,7 @@
        (and (numberp k) (not (f64p k)) (>= k -1152921504606846976) (<= k 1152921504606846975))))
     (t nil)))
 
-;; Scan all blocks for `i64`/`b1`/`val` definitions + `(attr k0/k1 "fix")` tag-0 witnesses needed by `xa-air-opt-dom-span-bce-fn`.
+;; Scan all blocks for `i64`-only arithmetic/bitwise defs, `b1` compares, `val` fix-words/consts/selects, and `fix` witnesses.
 (def xa-air-dsb-scan-iv ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (n i64) vt (def-m !map) (len-m !map) fit-m (t0-m !map))
   (if (fx>= i n) (xa-air-dsb-scan-blks blks (fx+ b 1) nb vt def-m len-m fit-m t0-m)
     (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
@@ -1466,9 +1466,10 @@
            (one-raw (and (pairp ds) (null (cdr ds))))
            (one (and one-raw (xa-air-r2jt-attrs-ok-p iat)))
            (dn (if one-raw (xa-air-v-dst-name (car ds)) nil))
+           (dty (if one-raw (str (xa-air-v-param-type (car ds))) ""))
+           (is64 (equal dty "i64"))
            (is-len (and one (equal op "l.load") (xa-air-opt-licm-vec-len-args-p as vt)))
-           (is-zext (and one (equal op "l.zext") (pairp as)
-                         (equal (str (xa-air-v-param-type (car ds))) "i64")
+           (is-zext (and one is64 (equal op "l.zext") (pairp as)
                          (let* ((has-ty (eq (xa-air-v-op-tag (car as)) 'imm-type))
                                 (ty-ok (or (not has-ty) (equal (str (xa-air-v-op-arg1 (car as))) "i64")))
                                 (s (if has-ty (if (pairp (cdr as)) (nth 1 as) nil) (car as)))
@@ -1480,13 +1481,16 @@
                     (cond ((equal sty "b1") 1) ((equal sty "i8") 255) (t -1))) -1))
            ((dm1a !map) (if (or (and one-raw (or (equal op "l.fix.word")
                                                 (and (equal op "h.const") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i))))
-                               (and one (or is-len is-zext (equal op "l.or") (equal op "l.sub") (equal op "l.add") (equal op "l.and") (equal op "l.xor") (equal op "l.ctz")
-                                            (equal op "l.ge") (equal op "l.le") (equal op "l.gt") (equal op "l.lt") (equal op "l.ult") (equal op "l.uge")
-                                            (equal op "l.sar") (equal op "l.shr") (equal op "l.shl") (equal op "l.sext") (equal op "l.select") (equal op "l.val.bits"))))
+                               (and one (or is-len is-zext (equal op "l.ge") (equal op "l.le") (equal op "l.gt") (equal op "l.lt")
+                                            (equal op "l.ult") (equal op "l.uge")
+                                            (and (or is64 (equal dty "val")) (equal op "l.select"))
+                                            (and is64 (or (equal op "l.or") (equal op "l.sub") (equal op "l.add") (equal op "l.and")
+                                                          (equal op "l.xor") (equal op "l.ctz") (equal op "l.sar") (equal op "l.shr")
+                                                          (equal op "l.shl") (equal op "l.sext") (equal op "l.val.bits"))))))
                          (put def-m dn (cons op as)) def-m))
            ((dm1 !map) (if (fx> z8m 0) (put dm1a (cat "zm|" dn) z8m) dm1a))
            ((lm1 !map) (if is-len (put len-m dn (cat (xa-air-v-op-arg1 (nth 1 as)) (cat ":" (str (xa-air-v-op-arg1 (nth 2 as)))))) len-m))
-           (fm1 (if (and one (equal (str (xa-air-v-param-type (car ds))) "i64")
+           (fm1 (if (and one is64
                          (or is-zext
                              (and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
                                   (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))))

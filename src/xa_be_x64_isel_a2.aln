@@ -29,7 +29,7 @@
          (disp-val (xa-be-x64-sib-disp-val op-disp))
          (sib-both (xa-be-x64-sib-regs-ok-p bg ig))
          (sib-load-idx (and (not sib-both) (fx>= bg 0) (not (fx= bg 11)) (fx< ig 0) (fx>= vg 0) (not (fx= vg 11))))
-         (sib-load-base (and (not sib-both) (fx< bg 0) (fx>= ig 0) (not (fx= ig 11)) (not (fx= (fxand ig 7) 4)) (fx>= vg 0) (not (fx= vg 11))))
+         (sib-load-base (and (not sib-both) (fx< bg 0) (fx>= ig 0) (not (fx= ig 11)) (not (fx= ig 4)) (fx>= vg 0) (not (fx= vg 11))))
          (sib-ok (and (not (null disp-val)) (or sib-both sib-load-idx sib-load-base)))
          (sib-op (cond
                    ((and sib-ok (fx= sc-val 8) (or (equal mty "i64") (equal mty "val") (equal mty "ptr"))) 45)

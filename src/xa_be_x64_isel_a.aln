@@ -1417,6 +1417,17 @@
     ((fx= sc 16) (->> st (xa-be-x64-emit (list 148 11 ig ig 0 0)) (xa-be-x64-emit (list 148 11 bg 11 3 0))))
     (t (xa-be-x64-emit (list 148 11 bg ig (cond ((fx= sc 1) 0) ((fx= sc 2) 1) ((fx= sc 4) 2) (t 3)) 0) st))))
 
+;; Prepare spilled base/index GPR operands before a direct x86-64 SIB `l.loadx` (including double-spilled via `dg` + `r11`).
+(def- xa-be-x64-loadx-sib-prep (sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st)
+  (cond
+    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
+    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
+    (sib-load-both
+     (->> st
+       (xa-be-x64-load-op-gpr op-base dg loc-map vmap fr nil data-map)
+       (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map)))
+    (t st)))
+
 ;; Lower indexed l.loadx using direct x86-64 SIB loads (scales 1/4/8) when legal, else clean address calc.
 (def xa-be-x64-emit-loadx-ex (dst-xloc args dty zext-p loc-map vmap fr data-map st)
   (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -1439,25 +1450,20 @@
          (sib-both (xa-be-x64-sib-regs-ok-p bg ig))
          (sib-load-idx (and (not sib-both) (fx>= bg 0) (not (fx= bg 11)) (fx< ig 0)))
          (sib-load-base (and (not sib-both) (fx< bg 0) (fx>= ig 0) (not (fx= ig 11)) (not (fx= ig 4))))
-         (sib-ok (and (not (null disp-val)) (or sib-both sib-load-idx sib-load-base)))
-         (sib-b (if sib-load-base 11 bg))
-         (sib-i (if sib-load-idx 11 ig)))
+         (sib-load-both (and (not sib-both) (fx< bg 0) (fx< ig 0) (fx>= dg 0) (not (fx= dg 11)) (not (fx= dg 4))))
+         (sib-ok (and (not (null disp-val)) (or sib-both sib-load-idx sib-load-base sib-load-both)))
+         (sib-b (cond (sib-load-base 11) (sib-load-both dg) (t bg)))
+         (sib-i (if (or sib-load-idx sib-load-both) 11 ig)))
     (cond
       ((and sib-ok (fx= sc-val 8) (or (equal mty "i64") (equal mty "val") (equal mty "ptr")))
        (let ((rd (if (fx>= dg 0) dg 11))
-             (st0 (cond
-                    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
-                    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
-                    (t st))))
+             (st0 (xa-be-x64-loadx-sib-prep sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st)))
          (->> st0
            (xa-be-x64-emit (if (fx= disp-val 0) (list 44 rd sib-b sib-i) (list 44 rd sib-b sib-i disp-val)))
            (xa-be-x64-store-gpr dst-xloc rd))))
       ((and sib-ok (fx= sc-val 1) (xa-be-x64-w64-p mty))
        (let ((rd (if (fx>= dg 0) dg 11))
-             (st0 (cond
-                    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
-                    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
-                    (t st))))
+             (st0 (xa-be-x64-loadx-sib-prep sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st)))
          (->> st0
            (xa-be-x64-emit (if (fx= disp-val 0) (list 187 rd sib-b sib-i) (list 187 rd sib-b sib-i disp-val)))
            (xa-be-x64-store-gpr dst-xloc rd))))
@@ -1465,29 +1471,20 @@
        ;; Opcode 42 = zero-extending mov r32, [b+i*4+d]; opcode 120 = sign-extending movsxd r64, [b+i*4+d].
        (let ((rd (if (fx>= dg 0) dg 11))
              (opc (if zext-p 42 120))
-             (st0 (cond
-                    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
-                    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
-                    (t st))))
+             (st0 (xa-be-x64-loadx-sib-prep sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st)))
          (->> st0
            (xa-be-x64-emit (if (fx= disp-val 0) (list opc rd sib-b sib-i) (list opc rd sib-b sib-i disp-val)))
            (xa-be-x64-store-gpr dst-xloc rd))))
       ((and sib-ok (fx= sc-val 1) (or (equal mty "i32") (and zext-p (equal mty "i16"))))
        (let* ((rd (if (fx>= dg 0) dg 11))
               (opc (if (equal mty "i16") 246 247))
-              (st0 (cond
-                     (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
-                     (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
-                     (t st)))
+              (st0 (xa-be-x64-loadx-sib-prep sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st))
               (st1 (xa-be-x64-emit (if (fx= disp-val 0) (list opc rd sib-b sib-i) (list opc rd sib-b sib-i disp-val)) st0))
               (st2 (if zext-p st1 (xa-be-x64-wrap-reg-width rd "i32" t st1))))
          (xa-be-x64-store-gpr dst-xloc rd st2)))
       ((and sib-ok (fx= sc-val 1) (equal mty "i8"))
        (let ((rd (if (fx>= dg 0) dg 11))
-             (st0 (cond
-                    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
-                    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
-                    (t st))))
+             (st0 (xa-be-x64-loadx-sib-prep sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st)))
          (if zext-p
            (->> st0
              (xa-be-x64-emit (if (fx= disp-val 0) (list 40 rd sib-b sib-i) (list 40 rd sib-b sib-i disp-val)))
@@ -1497,10 +1494,7 @@
              (xa-be-x64-wrap-reg-width rd "i8" t)
              (xa-be-x64-store-gpr dst-xloc rd)))))
       ((and sib-ok (fx= sc-val 1) (equal mty "b1") (fx>= dg 0))
-       (let ((st0 (cond
-                    (sib-load-idx (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map st))
-                    (sib-load-base (xa-be-x64-load-op-gpr op-base 11 loc-map vmap fr nil data-map st))
-                    (t st))))
+       (let ((st0 (xa-be-x64-loadx-sib-prep sib-load-idx sib-load-base sib-load-both dg op-base op-idx loc-map vmap fr data-map st)))
          (->> st0
            (xa-be-x64-emit (if (fx= disp-val 0) (list 40 dg sib-b sib-i) (list 40 dg sib-b sib-i disp-val)))
            (xa-be-x64-emit (list 28 dg dg))

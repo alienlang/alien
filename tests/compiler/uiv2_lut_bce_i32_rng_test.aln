@@ -22,12 +22,17 @@
       (cons t out)
       (cons nil (cat tag " failed (rc=" (str rc) "): " (s/trim (cat (at r 2) " " (at r 1))))))))
 
-;; Runs command `argv` expecting a non-zero trap exit, returning 0 on trap or 1 on unexpected success.
-(def- expect-trap ((argv (list str)) (tag str)) -> i64 (!exec !io)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (not (fx= (at r 0) 0))
-      0
-      (fail (cat tag " unexpectedly succeeded with output: " (s/trim (at r 1)))))))
+;; Runs command `argv` expecting trap exit code 1 and exact stderr substring `want-msg` (SIGSEGV/other crashes FAIL).
+(def- expect-trap ((argv (list str)) (tag str) (want-msg str)) -> i64 (!exec !io)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (err (at r 2)))
+    (cond
+      ((fx= rc 0) (fail (cat tag " unexpectedly succeeded with output: " (s/trim (at r 1)))))
+      ((not (fx= rc 1)) (fail (cat tag " crashed with rc=" (str rc) " (expected trap rc=1): " (s/trim (cat err "\n" (at r 1))))))
+      ((fx< (string-find err want-msg 0) 0)
+       (fail (cat tag " missing expected stderr trap msg '" want-msg "', got stderr: " (s/trim err))))
+      (t 0))))
 
 ;; Builds Wave-5 regression helpers (align-refill uiv2_bc, m61 uivm_bc + wrap61 cmp, redundant/live mask60 shr, dsb u8-copy, select-vbits uiv2_i, fp0 k32 hoist).
 (def- guest-src-w5 () -> str
@@ -108,11 +113,190 @@
     "             (neg (if (fx< (fxshl bc 29) 0) 1 0)))\n"
     "        (align-shl-chain s (fx+ pos 1) end8 (u64-fx-m w0 1152921504606846975) bc1 (fxxor (fx+ acc neg) (fxxor s1 (fxxor s2 s3)))))))\n"))
 
+;; Appends Wave-6A general-purpose compiler regressions + H1..H7 soundness tests + off-by-one traps.
+(def- guest-src-w6-h17 () -> str
+  (cat
+    "  ;; 18. H1 regression: backedge x >= 0 guard must NOT prove x >= 0 on first entry.\n"
+    "  (def- w6-h1-backedge! ((out !u8-vec) (idx i64) (n i64)) -> !u8-vec\n"
+    "    (if (fx<= n 0) out\n"
+    "      (let (((o1 !u8-vec) (u8-vec-set-u32 out idx n)))\n"
+    "        (if (fx>= idx 0) (w6-h1-backedge! o1 (fx+ idx 4) (fx- n 1)) o1))))\n"
+    "  ;; 19. H2 regression: LUT store safety with scaled/shifted index must trap on OOB/negative.\n"
+    "  (def- w6-h2-store! ((tab !i32-vec) (idx i64) (n i64)) -> !i32-vec\n"
+    "    (if (fx<= n 0) tab\n"
+    "      (w6-h2-store! (i32-vec-set tab (fxshr idx 0) n) (fx+ idx 1) (fx- n 1))))\n"
+    "  ;; 20. H3 regression: negative lo50 y in (60 - y) >> 3 exceeds 7 and must still bounds-trap.\n"
+    "  (def- w6-h3-lo50! ((src str) (pos i64) (end8 i64) (seed i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< pos 0) (fx> pos end8)) acc\n"
+    "      (let* ((y (fxshr seed 16))\n"
+    "             (adv (fxshr (fx- 60 y) 3))\n"
+    "             (p1 (fx+ pos adv))\n"
+    "             (w (bytes-u64-at src p1)))\n"
+    "        (w6-h3-lo50! src (fx+ pos 1) end8 seed (fxxor acc (u64-fx-m w 255))))))\n"
+    "  ;; 21. H4 regression: masked phi with 2^60-1 mask must not over-claim f57 or drop wraparound.\n"
+    "  (def- w6-h4-mask-hi ((n i64) (m i64) (acc i64)) -> i64\n"
+    "    (if (fx<= n 0) acc\n"
+    "      (let* ((m1 (fxand (fx+ m 1152921504606846975) 1152921504606846975))\n"
+    "             (w (fx+ m 16)))\n"
+    "        (w6-h4-mask-hi (fx- n 1) m1 (fxxor acc (fxand w 65535))))))\n"
+    "  ;; 22. H5/H6 regression: uiv2_-named param with large values + select-sar3 (_ss3t_) loop.\n"
+    "  (def- w6-h6-uiv2-name ((uiv2_x i64)) -> i64\n"
+    "    (let* ((mc (if (fx> uiv2_x 32767) (fx- uiv2_x 32767) 1))\n"
+    "           (w (fxshl (fx+ uiv2_x 1) 1)))\n"
+    "      (fxxor (fxand mc 65535) (fxand w 65535))))\n"
+    "  (def- w6-ss3-loop ((s str) (w &i32-vec) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< i 0) (fx>= i lim)) acc\n"
+    "      (let* ((a (i32-vec-ref w (fxand i 15)))\n"
+    "             (mc (if (fx> a 32767) (fx- a 32767) 1))\n"
+    "             (d (byte s mc))\n"
+    "             (c (byte s (fxand mc 31))))\n"
+    "        (w6-ss3-loop s w (fx+ i 1) lim (fx+ acc (fx+ c (fx+ d mc)))))))\n"
+    "  ;; 23. M1 OR-guard ipa-ub + M2 clamp-caller ipa-ub + H7 non-string u8-vec guard.\n"
+    "  (def- w6-or-leaf ((s str) (e i64) (acc i64)) -> i64\n"
+    "    (if (fx<= e 0) acc (w6-or-leaf s (fx- e 1) (fx+ acc (byte s (fx- e 1))))))\n"
+    "  (def w6-or-call ((s str) (e i64)) -> i64\n"
+    "    (if (fx< (fxor (fx- (len s) e) e) 0) 0 (w6-or-leaf s e 0)))\n"
+    "  (def- w6-clamp-leaf ((s str) (i i64) (lim i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< i 0) (fx>= i lim)) acc\n"
+    "      (w6-clamp-leaf s (fx+ i 1) lim (fxxor acc (u64-fx-m (bytes-u64-at s i) 255)))))\n"
+    "  (def- w6-clamp-call ((s str) (i i64) (cap i64)) -> i64\n"
+    "    (let* ((l0 (fx- (len s) 16)) (l1 (if (fx> 0 l0) 0 l0)))\n"
+    "      (if (fx> l1 0) (w6-clamp-leaf s i (if (fx< l1 cap) l1 cap) 0) 0)))\n"
+    "  (def- w6-clamp-neg-wrap ((s str) (i i64) (cap i64)) -> i64\n"
+    "    (let* ((l0 (fx- (len s) 16)) (l1 (if (fx> 0 l0) 0 l0)) (lim (if (fx< l1 cap) l1 cap)))\n"
+    "      (byte s lim)))\n"
+    "  (def- w6-h7-u8v ((v &u8-vec) (idx i64)) -> i64 (u8-vec-ref v idx))\n"
+    "  ;; 24. R2-H1 regression: hi bounded only from above (hi <= len s) via ub-m in (fx< (fxor (fx- hi e) e) 0).\n"
+    "  (def- w6-r2h1-leaf ((s str) (e i64) (acc i64)) -> i64\n"
+    "    (if (fx<= e 0) acc (w6-r2h1-leaf s (fx- e 1) (fx+ acc (byte s (fx- e 1))))))\n"
+    "  (def w6-r2h1-probe ((s str) (hi i64) (e i64)) -> i64\n"
+    "    (if (fx> hi (len s)) 0\n"
+    "      (if (fx< (fxor (fx- hi e) e) 0) 0 (w6-r2h1-leaf s e 0))))\n"
+    "  ;; Opaque exported pass-throughs preventing -O2 constant folding or singleton range inference of negative trap inputs.\n"
+    "  (def w6-id ((x i64)) -> i64 (if (fx= (len (str x)) 999999) 0 x))\n"
+    "  (def w6-id-any ((x any)) -> any (if (fx= (len (str (stringp x))) 999999) nil x))\n"
+    "  ;; 25. R2-H2 regression: LUT store-safety l.shr + post-shift l.add wrap + H2 fxshr idx 1 check (non-constant inputs).\n"
+    "  (def- w6-r2h2-wrap! ((tab &i32-vec) (out !u8-vec) (y i64) (n i64)) -> !u8-vec\n"
+    "    (if (or (fx<= n 0) (fx< y 0)) out\n"
+    "      (let* ((e (i32-vec-ref tab (fxand n 15)))\n"
+    "             (sh1 (u64-fx-m (u64-shr (u64 y) 1) 1152921504606846975))\n"
+    "             (s2 (fx+ sh1 sh1))\n"
+    "             (idx (fx+ s2 (fx+ 2 (fxand e 1)))))\n"
+    "        (w6-r2h2-wrap! tab (u8-vec-set-u32 out idx (fxand e 255)) y (fx- n 1)))))\n"
+    "  (def- w6-h2-shr1! ((tab !i32-vec) (idx i64) (n i64)) -> !i32-vec\n"
+    "    (if (fx<= n 0) tab (w6-h2-shr1! (i32-vec-set tab (fxshr idx 1) n) (fx+ idx 1) (fx- n 1))))\n"
+    "  ;; 26. R2-H3 regression: large non-constant y >= 2^58 in (K - y) >> 1 chained addition must retain bounds check.\n"
+    "  (def- w6-r2h3-large-y ((src str) (pos i64) (end16 i64) (y i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< pos 0) (fx> pos end16) (fx< y 0)) acc\n"
+    "      (let* ((b (fxshr (fx- 4 y) 1))\n"
+    "             (p1 (fx+ (fx+ (fx+ pos b) b) b))\n"
+    "             (w (bytes-u64-at src p1)))\n"
+    "        (w6-r2h3-large-y src (fx+ pos 1) end16 y (fxxor acc (u64-fx-m w 255))))))\n"
+    "  ;; 27. H5 narrow truncation parity (i8/i16/i32) + H7 polymorphic (any) non-string check.\n"
+    "  (def- w6-h5-narrow ((x i64)) -> i64\n"
+    "    (let* ((d (fx+ (fxshl (fxshr (w6-id x) 3) 3) 5))\n"
+    "           ((o0 !u8-vec) (u8-vec-make 16 0))\n"
+    "           ((o1 !u8-vec) (u8-vec-set (u8-vec-set-u16 (u8-vec-set-u32 o0 0 (fxand d 2147483647)) 4 (fxand d 65535)) 8 (fxand d 255))))\n"
+    "      (fxxor (u8-vec-u32-at o1 0) (fxxor (u8-vec-u16-at o1 4) (u8-vec-ref o1 8)))))\n"
+    "  (def- w6-h7-poly-leaf ((v any) (idx i64)) -> i64\n"
+    "    (if (stringp v) (byte v idx) (u8-vec-ref v idx)))\n"
+    "  (def- w6-h7-poly ((v any) (idx i64)) -> i64\n"
+    "    (let ((x (w6-id-any v)))\n"
+    "      (if (and (stringp x) (fx< idx (len x)))\n"
+    "        (w6-h7-poly-leaf x idx)\n"
+    "        (w6-h7-poly-leaf x idx))))\n"
+    "  (def trap-w6-h1-backedge () -> i64\n"
+    "    (u8-vec-ref (w6-h1-backedge! (u8-vec-make 16 0) (w6-id -4) (w6-id 2)) 0))\n"
+    "  (def trap-w6-h2-store-oob () -> i64\n"
+    "    (i32-vec-ref (w6-h2-store! (i32-vec-make 4 0) (w6-id -100) (w6-id 2)) 0))\n"
+    "  (def trap-w6-h2-shr1-oob () -> i64\n"
+    "    (i32-vec-ref (w6-h2-shr1! (i32-vec-make 4 0) (w6-id -200) (w6-id 2)) 0))\n"
+    "  (def trap-w6-h3-lo50-oob () -> i64\n"
+    "    (w6-h3-lo50! \"0123456789abcdef0123456789abcdef\" (w6-id 0) (w6-id 24) (w6-id -65536000) 0))\n"
+    "  (def trap-w6-clamp-neg () -> i64\n"
+    "    (w6-clamp-neg-wrap \"0123456789abcdef0123456789abcdef\" (w6-id 0) (w6-id -100)))\n"
+    "  (def trap-w6-h7-u8v-oob () -> i64\n"
+    "    (w6-h7-u8v (u8-vec-make 8 1) (w6-id 16)))\n"
+    "  (def trap-w6-r2h1-or-ub () -> i64\n"
+    "    (w6-r2h1-probe \"01234567\" (w6-id -1152921504606846976) (w6-id 64)))\n"
+    "  (def trap-w6-r2h2-add-wrap () -> i64\n"
+    "    (u8-vec-ref (w6-r2h2-wrap! (i32-vec-make 16 7) (u8-vec-make 16 0) (w6-id 1152921504606846975) (w6-id 4)) 0))\n"
+    "  (def trap-w6-r2h3-large-y () -> i64\n"
+    "    (let ((s \"0123456789abcdef0123456789abcdef\"))\n"
+    "      (w6-r2h3-large-y s (w6-id 0) (fx- (len s) 16) (w6-id 1152921504606846975) 0)))\n"
+    "  (def trap-w6-h7-poly-oob () -> i64\n"
+    "    (w6-h7-poly (u8-vec-make 8 1) (w6-id 16)))\n"))
+
+;; Appends Wave-6A general-purpose compiler regressions (multi-pred LCSSA LUT-BCE, dsb masked-phi + sub-sar ub,
+;; ipa-ub min/max/sub/add, select-sar3 + trunc-sar-shl, and double-spilled l.loadx / r12 l.storex) + off-by-one traps.
+(def- guest-src-w6 () -> str
+  (cat
+    "  ;; 15. Wave-6A: multi-pred exit LCSSA LUT-BCE + dsb masked-phi + (60-bc)>>3 ub -> l.ge 0.\n"
+    "  (def- w6-lut-mp! ((src str) (pos i64) (end16 i64) (bb i64) (bc i64) (out !u8-vec) (olen i64) (ocap i64) (tab &i32-vec)) -> !u8-vec\n"
+    "    (if (or (fx< pos 0) (fx> pos end16) (fx< olen 4) (fx> olen ocap))\n"
+    "      (u8-vec-set-u32 (u8-vec-set-u32 out 0 pos) 4 olen)\n"
+    "      (let* ((e0 (i32-vec-ref tab (fxand bb 1023)))\n"
+    "             (w0 (bytes-u64-at src pos))\n"
+    "             (b1 (u64-or (u64 bb) (u64-shl w0 (u64 bc))))\n"
+    "             (adv (fxshr (fx- 60 bc) 3)) (p1 (fx+ pos adv)) (c1 (fx+ bc (fxshl adv 3)))\n"
+    "             (e1 (i32-vec-ref tab (u64-fx-m (u64-shr b1 4) 1023)))\n"
+    "             (w1 (bytes-u64-at src p1))\n"
+    "             (v (fxand (fx+ e0 e1) 255))\n"
+    "             ((o1 !u8-vec) (u8-vec-set-u32 out olen (fxor v (u64-fx-m w1 255)))))\n"
+    "        (w6-lut-mp! src (fx+ p1 1) end16 (u64-fx-m (u64-shr b1 7) 1152921504606846975) (fxand (fx- c1 7) 63) o1 (fx+ olen 1) ocap tab))))\n"
+    "  (def- w6-lut-entry ((src str) (out !u8-vec) (tab &i32-vec) (pos0 i64) (bb0 i64) (bc0 i64)) -> i64\n"
+    "    (let ((end16 (fx- (len src) 16)) (ocap (fx- (u8-vec-len out) 32)))\n"
+    "      (if (and (fx<= end16 (fx- (len src) 16)) (fx<= ocap (fx- (u8-vec-len out) 32)))\n"
+    "        (let (((o1 !u8-vec) (w6-lut-mp! src pos0 end16 bb0 bc0 out 4 ocap tab)))\n"
+    "          (fx+ (u8-vec-u32-at o1 0) (u8-vec-u32-at o1 4)))\n"
+    "        0)))\n"
+    "  ;; 16. Wave-6A: ipa-ub min/max/sub/add propagation + select-sar3 + trunc-sar-shl.\n"
+    "  (def- w6-min-leaf ((s str) (w !i32-vec) (i i64) (lim i64) (out !u8-vec) (op i64)) -> !u8-vec\n"
+    "    (if (fx>= i lim) out\n"
+    "      (let* ((mc (if (fx> i 32767) (fx- i 32767) 1))\n"
+    "             (v (fxand (u64-fx-m (bytes-u64-at s i) 65535) 65535))\n"
+    "             (d (if (fx< v mc) (cold-tag-use mc) v))\n"
+    "             (b1 (fxor (fxand d 255) (fxshl (fxand i 255) 8)))\n"
+    "             ((o1 !u8-vec) (u8-vec-set-u32 out (fxand op 255) b1)))\n"
+    "        (w6-min-leaf s w (fx+ i 1) lim o1 (fx+ op 4)))))\n"
+    "  (def- w6-min-call ((s str) (n i64) (cap i64)) -> i64\n"
+    "    (let* ((l0 (fx- n 16)) (l1 (if (fx> 0 l0) 0 l0)) (lim (if (fx< l1 cap) l1 cap))\n"
+    "           ((w !i32-vec) (i32-vec-make 16 0))\n"
+    "           ((o !u8-vec) (w6-min-leaf s w 0 lim (u8-vec-make 512 0) 0)))\n"
+    "      (fx+ (u8-vec-u32-at o 0) (u8-vec-u32-at o 4))))\n"
+    "  ;; 17. Wave-6A: high-pressure double-spilled l.loadx + r12-indexed l.storex.\n"
+    "  (def- w6-spill-sib! ((a &i32-vec) (b &i32-vec) (c &i32-vec) (d &i32-vec) (dst !u8-vec)\n"
+    "                       (i i64) (n i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> i64\n"
+    "    (if (fx>= i n) (fx+ (fx+ s0 s1) (fx+ (fx+ s2 s3) (fx+ s4 (fx+ s5 (u8-vec-u32-at dst 0)))))\n"
+    "      (let* ((i0 (fxand (fx+ i s0) 15)) (i1 (fxand (fx+ i s1) 15))\n"
+    "             (i2 (fxand (fx+ i s2) 15)) (i3 (fxand (fx+ i s3) 15))\n"
+    "             (v0 (i32-vec-ref a i0)) (v1 (i32-vec-ref b i1))\n"
+    "             (v2 (i32-vec-ref c i2)) (v3 (i32-vec-ref d i3))\n"
+    "             ((d1 !u8-vec) (u8-vec-set-u32 dst (fxand (fxshl i 2) 60) (fx+ v0 (fx+ v1 (fx+ v2 v3))))))\n"
+    "        (w6-spill-sib! a b c d d1 (fx+ i 1) n (fx+ s0 v0) (fx+ s1 v1) (fx+ s2 v2) (fx+ s3 v3) (fx+ s4 i0) (fx+ s5 i1)))))\n"
+    "  (def trap-w6-lut-mp-oob () -> i64\n"
+    "    (let ((s \"0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+    "      (w6-lut-entry s (u8-vec-make 128 0) (i32-vec-make 1023 1) 0 1023 49)))\n"
+    "  (def trap-w6-dsb-neg-oob () -> i64\n"
+    "    (let ((s \"0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+    "      (w6-lut-entry s (u8-vec-make 128 0) (i32-vec-make 1024 1) 0 7 63)))\n"
+    "  (def trap-w6-ipa-max-oob () -> i64\n"
+    "    (let* ((s \"short\") ((w !i32-vec) (i32-vec-make 16 0))\n"
+    "           ((o !u8-vec) (w6-min-leaf s w 0 1 (u8-vec-make 512 0) 0)))\n"
+    "      (u8-vec-u32-at o 0)))\n"
+    "  (def trap-w6-sib-oob () -> i64\n"
+    "    (let (((a !i32-vec) (i32-vec-make 8 3)) ((b !i32-vec) (i32-vec-make 16 5)))\n"
+    "      (w6-spill-sib! a b b b (u8-vec-make 64 0) 0 16 1 2 3 4 5 6)))\n"
+    (guest-src-w6-h17)))
+
 ;; Builds the pure guest module exercising uiv2+ipa-ub, Mode 3C >65536 LUT BCE, i32 bounds, wraparound, (!i32-vec 7168), and Wave-5 opts.
 (def- guest-src () -> str
   (cat
     "(module c2_opt_reg\n"
-    "  (export main run-inf trap-lut-oob trap-i32-hi trap-i32-lo trap-i32-add-ovf trap-i32-sub-ovf trap-dsb-oob cold-tag-use)\n"
+    "  (export main run-inf trap-lut-oob trap-i32-hi trap-i32-lo trap-i32-add-ovf trap-i32-sub-ovf trap-dsb-oob cold-tag-use\n"
+    "          w6-id w6-id-any w6-or-call w6-r2h1-probe trap-w6-lut-mp-oob trap-w6-dsb-neg-oob trap-w6-ipa-max-oob trap-w6-sib-oob\n"
+    "          trap-w6-h1-backedge trap-w6-h2-store-oob trap-w6-h2-shr1-oob trap-w6-h3-lo50-oob trap-w6-clamp-neg\n"
+    "          trap-w6-h7-u8v-oob trap-w6-r2h1-or-ub trap-w6-r2h2-add-wrap trap-w6-r2h3-large-y trap-w6-h7-poly-oob)\n"
     "  (defmacro u64-fx-m (x m) `(let ((__v (u64-and ,x ,m))) (if (fixnump __v) __v 0)))\n"
     "  ;; 1. Multi-latch loop with ipa-ub (end8 <= len(src)-8, ocap <= len(out)-328) unboxing bp & olen.\n"
     "  (def- inf-like! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ocap i64) (tab &i32-vec)) -> !u8-vec\n"
@@ -184,6 +368,7 @@
     "             (nb (fxand (fxshr bb1 3) 7)))\n"
     "        (bb-mask-loop s (fx+ i 1) lim (fxshr bb1 nb) (fxand (fx+ bc 11) 31)))))\n"
     (guest-src-w5)
+    (guest-src-w6)
     "  (def main () -> i64\n"
     "    (let* ((s \"the quick brown fox jumps over the lazy dog 0123456789 the quick brown fox!\")\n"
     "           (r1 (run-inf s 512))\n"
@@ -205,9 +390,20 @@
     "           (r13 (sel-vbits-loop s w 0 (fx- (len s) 8) 113 0))\n"
     "           (r14 (align-wrap-loop \"0123456789abcdef\" 0 8 0 61 0))\n"
     "           (r15 (sel-vbits-gc-loop 10 0))\n"
-    "           (r16 (align-shl-chain \"0123456789abcdef\" 0 8 0 49 0)))\n"
+    "           (r16 (align-shl-chain \"0123456789abcdef\" 0 8 0 49 0))\n"
+    "           (r17 (w6-lut-entry s (u8-vec-make 128 0) (i32-vec-make 1024 13) 0 7 49))\n"
+    "           (r18 (fx+ (w6-min-call s (len s) 32) (w6-min-call \"tiny\" 4 32)))\n"
+    "           ((sa !i32-vec) (i32-vec-make 16 7)) ((sb !i32-vec) (i32-vec-make 16 11))\n"
+    "           (r19 (w6-spill-sib! sa sb sa sb (u8-vec-make 64 0) 0 16 1 2 3 4 5 6))\n"
+    "           (r20 (fxxor (w6-h4-mask-hi 8 0 0) (fxxor (w6-h6-uiv2-name 1152921504606846975) (w6-h6-uiv2-name -1152921504606846976))))\n"
+    "           ((sw !i32-vec) (i32-vec-make 16 32770))\n"
+    "           (r21 (fxxor (w6-ss3-loop s sw 0 16 0) (fxxor (w6-or-call s 16) (fxxor (w6-clamp-call s 0 32) (w6-clamp-call s 1 24)))))\n"
+    "           (r22 (fxxor (u8-vec-ref (w6-h1-backedge! (u8-vec-make 16 0) 0 4) 0)\n"
+    "                       (fxxor (w6-h7-u8v (u8-vec-make 8 9) 3) (fxxor (w6-h7-poly (u8-vec-make 8 5) 2)\n"
+    "                       (fxxor (w6-h5-narrow -32768) (fxxor (w6-h5-narrow 305419896) (w6-r2h1-probe s 4 4))))))))\n"
     "      (fxxor r1 (fxxor r2 (fxxor r3 (fxxor r4 (fxxor r5 (fxxor r6 (fxxor (fxand r7 65535)\n"
-    "        (fxxor r8 (fxxor r9 (fxxor r10 (fxxor r11 (fxxor r12 (fxxor r13 (fxxor r14 (fxxor (fxshl r15 8) r16))))))))))))))))))\n"))
+    "        (fxxor r8 (fxxor r9 (fxxor r10 (fxxor r11 (fxxor r12 (fxxor r13 (fxxor r14 (fxxor (fxshl r15 8)\n"
+    "          (fxxor r16 (fxxor r17 (fxxor r18 (fxxor r19 (fxxor r20 (fxxor r21 r22))))))))))))))))))))))))\n"))
 
 ;; Extracts the AIR-L text slice for function `fn-name` from `txt`, or "" when absent.
 (def- airl-fn-slice ((txt str) (fn-name str)) -> str
@@ -216,7 +412,13 @@
       (let ((en (string-find txt "\n  (func " (fx+ st 1))))
         (if (fx< en 0) (sub txt st (len txt)) (sub txt st en))))))
 
-;; Checks AIR-L emission proves Mode 3C LUT BCE, uiv2 unboxing (bc/i/bb), redundant mask60 elimination, dsb, and fp0 hoisting.
+;; Counts non-overlapping occurrences of `needle` in `hay` starting at `pos`.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Checks AIR-L emission proves Mode 3C LUT BCE, uiv2 unboxing, redundant mask60 elim, LUT-BCE _lut0 + reduced checks,
+;; select-sar3 (_ss3t_), and ipa-ub on BOTH OR-guard and clamp-caller.
 (def- check-airl ((alien str) (src-path str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((airl (cat dir "/c2_opt_reg.airl"))
          (r (run-out (list alien "-O2" "--emit-air-l" "--file" src-path "--out" airl) "emit-air-l")))
@@ -225,7 +427,18 @@
       (let* ((txt (read-file airl))
              (f-al (airl-fn-slice txt "c2_opt_reg/align-bc-loop"))
              (f-rm (airl-fn-slice txt "c2_opt_reg/red-mask60-loop"))
-             (f-sv (airl-fn-slice txt "c2_opt_reg/sel-vbits-loop")))
+             (f-sv (airl-fn-slice txt "c2_opt_reg/sel-vbits-loop"))
+             (f-w6 (airl-fn-slice txt "c2_opt_reg/w6-lut-mp!__pwf"))
+             (f-s3 (airl-fn-slice txt "c2_opt_reg/w6-ss3-loop"))
+             (f-or (airl-fn-slice txt "c2_opt_reg/w6-or-leaf"))
+             (f-cl (airl-fn-slice txt "c2_opt_reg/w6-clamp-leaf"))
+             (f-r1 (airl-fn-slice txt "c2_opt_reg/w6-r2h1-leaf"))
+             (f-r2 (airl-fn-slice txt "c2_opt_reg/w6-r2h2-wrap!"))
+             (f-r3 (airl-fn-slice txt "c2_opt_reg/w6-r2h3-large-y"))
+             (f-h7 (airl-fn-slice txt "c2_opt_reg/w6-h7-poly-leaf"))
+             (lut-pos (string-find f-w6 "(block entry_lut0 " 0))
+             (orig-ult (if (fx< lut-pos 0) 0 (count-sub (sub f-w6 0 lut-pos) "(l.ult " 0 0)))
+             (fast-ult (if (fx< lut-pos 0) 999 (count-sub (sub f-w6 lut-pos (len f-w6)) "(l.ult " 0 0))))
         (cond
           ((fx< (string-find txt "uiv2_i_lh0_r3l0_" 0) 0) (fail "AIR-L missing uiv2_i_lh0_r3l0_ in lut-scan!"))
           ((fx< (string-find txt "uiv2_bb_lh0" 0) 0) (fail "AIR-L missing uiv2_bb_lh0 in bb-mask-loop"))
@@ -237,26 +450,48 @@
            (fail "AIR-L did not unbox i_lh0 in sel-vbits-loop"))
           ((fx>= (string-find f-sv "val) (l.select " 0) 0)
            (fail "AIR-L did not push l.val.bits through val l.select in sel-vbits-loop"))
+          ((fx< lut-pos 0) (fail "AIR-L missing multi-pred LCSSA LUT-BCE _lut0 in w6-lut-mp!__pwf"))
+          ((fx>= fast-ult orig-ult)
+           (fail (cat "AIR-L _lut0 did not reduce bounds checks in w6-lut-mp!__pwf: fast=" (str fast-ult) " orig=" (str orig-ult))))
+          ((fx< (string-find f-s3 "_ss3t_" 0) 0) (fail "AIR-L missing select-sar3 _ss3t_ in w6-ss3-loop"))
+          ((fx< (string-find f-or "\"ipa-ub\"" 0) 0) (fail "AIR-L missing ipa-ub on OR-guard callee w6-or-leaf"))
+          ((fx< (string-find f-cl "\"ipa-ub\"" 0) 0) (fail "AIR-L missing ipa-ub on clamp-caller callee w6-clamp-leaf"))
+          ((fx= (len f-r1) 0) (fail "AIR-L missing function c2_opt_reg/w6-r2h1-leaf"))
+          ((fx>= (string-find f-r1 "\"ipa-ub\"" 0) 0) (fail "AIR-L falsely emitted ipa-ub on unguarded-hi OR callee w6-r2h1-leaf"))
+          ((fx= (len f-r2) 0) (fail "AIR-L missing function c2_opt_reg/w6-r2h2-wrap!"))
+          ((fx>= (string-find f-r2 "(block entry_lut0 " 0) 0) (fail "AIR-L falsely LUT-cloned w6-r2h2-wrap! across l.add wrap"))
+          ((fx= (len f-r3) 0) (fail "AIR-L missing function c2_opt_reg/w6-r2h3-large-y"))
+          ((fx< (string-find f-r3 "(l.ult " 0) 0) (fail "AIR-L falsely eliminated bounds check in w6-r2h3-large-y"))
+          ((fx= (len f-h7) 0) (fail "AIR-L missing function c2_opt_reg/w6-h7-poly-leaf"))
+          ((fx>= (string-find f-h7 "\"ipa-ub\"" 0) 0) (fail "AIR-L falsely emitted ipa-ub on polymorphic w6-h7-poly-leaf"))
           (t 0))))))
 
-;; Verifies all 6 OOB/i32-overflow traps fire on both -O1 and -O2 binaries.
-(def- check-traps ((b-o1 str) (b-o2 str)) -> i64 (!exec !io)
-  (cond
-    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-lut-oob") "O1 trap-lut-oob") 0)) 1)
-    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-lut-oob") "O2 trap-lut-oob") 0)) 1)
-    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-hi") "O1 trap-i32-hi") 0)) 1)
-    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-hi") "O2 trap-i32-hi") 0)) 1)
-    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-lo") "O1 trap-i32-lo") 0)) 1)
-    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-lo") "O2 trap-i32-lo") 0)) 1)
-    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-add-ovf") "O1 trap-i32-add-ovf") 0)) 1)
-    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-add-ovf") "O2 trap-i32-add-ovf") 0)) 1)
-    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-sub-ovf") "O1 trap-i32-sub-ovf") 0)) 1)
-    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-sub-ovf") "O2 trap-i32-sub-ovf") 0)) 1)
-    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-dsb-oob") "O1 trap-dsb-oob") 0)) 1)
-    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-dsb-oob") "O2 trap-dsb-oob") 0)) 1)
-    (t 0)))
+;; Runs a list of `(fn-name . want-msg)` traps against `cmd-prefix` (e.g. `(list bin)` or `(list qemu bin)`).
+(def- run-trap-list ((cmd-prefix (list str)) (pfx str) (cases (list (pair str str)))) -> i64 (!exec !io)
+  (if (null cases)
+    0
+    (let* ((c (car cases))
+           (argv (append cmd-prefix (list "--call" (cat "c2_opt_reg/" (car c)))))
+           (rc (expect-trap argv (cat pfx " " (car c)) (cdr c))))
+      (if (fx= rc 0) (run-trap-list cmd-prefix pfx (cdr cases)) rc))))
 
-;; Verifies AArch64 -O2 execution parity under qemu-aarch64 (or prints [SKIP] if absent).
+;; Full list of OOB and i32-range traps verified on -O1, -O2, and AArch64.
+(def- trap-cases () -> (list (pair str str))
+  (let ((oob "Index out of bounds") (i32m "i32 element out of range"))
+    (list (cons "trap-lut-oob" oob) (cons "trap-i32-hi" i32m) (cons "trap-i32-lo" i32m)
+          (cons "trap-i32-add-ovf" i32m) (cons "trap-i32-sub-ovf" i32m) (cons "trap-dsb-oob" oob)
+          (cons "trap-w6-lut-mp-oob" oob) (cons "trap-w6-dsb-neg-oob" oob) (cons "trap-w6-ipa-max-oob" oob)
+          (cons "trap-w6-sib-oob" oob) (cons "trap-w6-h1-backedge" oob) (cons "trap-w6-h2-store-oob" oob)
+          (cons "trap-w6-h2-shr1-oob" oob) (cons "trap-w6-h3-lo50-oob" oob) (cons "trap-w6-clamp-neg" oob)
+          (cons "trap-w6-h7-u8v-oob" oob) (cons "trap-w6-r2h1-or-ub" oob) (cons "trap-w6-r2h2-add-wrap" oob)
+          (cons "trap-w6-r2h3-large-y" oob) (cons "trap-w6-h7-poly-oob" oob))))
+
+;; Verifies all 20 OOB/i32-overflow traps fire with exact error messages (rc=1) on both -O1 and -O2 binaries.
+(def- check-traps ((b-o1 str) (b-o2 str)) -> i64 (!exec !io)
+  (let ((cs (trap-cases)))
+    (if (not (fx= (run-trap-list (list b-o1) "O1" cs) 0)) 1 (run-trap-list (list b-o2) "O2" cs))))
+
+;; Verifies AArch64 -O2 execution parity and all 20 exact traps under qemu-aarch64 (or prints [SKIP] if absent).
 (def- check-aarch64 ((alien str) (src-path str) (dir str) (want str)) -> i64 (!fs !exec !io)
   (let ((qemu (sh/which "qemu-aarch64")))
     (if (null qemu)
@@ -267,11 +502,17 @@
         (cond
           ((not (car r)) (fail (cdr r)))
           ((not (equal (cdr r) want)) (fail (cat "AArch64 parity mismatch: got=" (cdr r) " want=" want)))
-          ((not (fx= (expect-trap (list qemu b-a64 "--call" "c2_opt_reg/trap-lut-oob") "AArch64 trap-lut-oob") 0)) 1)
-          ((not (fx= (expect-trap (list qemu b-a64 "--call" "c2_opt_reg/trap-i32-hi") "AArch64 trap-i32-hi") 0)) 1)
-          (t 0))))))
+          (t (run-trap-list (list qemu b-a64) "AArch64" (trap-cases))))))))
 
-;; Verifies Wasm32-WASI -O1/-O2 execution parity under node (or prints [SKIP] if absent).
+;; Runs Wasm32 OOB trap check for `fn-name` under node, verifying rc=1 and exact stderr substring.
+(def- check-wasm-trap ((alien str) (node str) (dir str) (js str) (fn-name str) (want-msg str)) -> i64 (!fs !exec !io)
+  (let* ((tsrc (cat dir "/wt_" fn-name ".aln"))
+         (twasm (cat dir "/wt_" fn-name ".wasm"))
+         (_ (write-file tsrc (cat (guest-src) "(import c2_opt_reg)\n(print (c2_opt_reg/" fn-name "))\n")))
+         (c (run-out (list alien "--target" "wasm32-wasi" "-O2" "--file" tsrc "--out-obj" twasm) (cat "compile wasm32 " fn-name))))
+    (if (not (car c)) (fail (cdr c)) (expect-trap (list node "-e" js twasm) (cat "Wasm32 " fn-name) want-msg))))
+
+;; Verifies Wasm32-WASI -O1/-O2 execution parity and key Wave-6A/H1/H3/clamp OOB traps under node (or prints [SKIP]).
 (def- check-wasm32 ((alien str) (dir str) (want str)) -> i64 (!fs !exec !io)
   (let ((node (sh/which "node")))
     (if (null node)
@@ -293,6 +534,13 @@
           ((not (car r2)) (fail (cdr r2)))
           ((not (and (equal (cdr r1) want) (equal (cdr r2) want)))
            (fail (cat "Wasm32 parity mismatch: O1=" (cdr r1) " O2=" (cdr r2) " want=" want)))
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-lut-mp-oob" "Index out of bounds") 0)) 1)
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-h1-backedge" "Index out of bounds") 0)) 1)
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-h3-lo50-oob" "Index out of bounds") 0)) 1)
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-clamp-neg" "Index out of bounds") 0)) 1)
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-r2h1-or-ub" "Index out of bounds") 0)) 1)
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-r2h2-add-wrap" "Index out of bounds") 0)) 1)
+          ((not (fx= (check-wasm-trap alien node dir js "trap-w6-r2h3-large-y" "Index out of bounds") 0)) 1)
           (t 0))))))
 
 ;; Runs all x86-64, AIR-L, trap, AArch64, and Wasm32 checks inside isolated temp directory `dir`.
