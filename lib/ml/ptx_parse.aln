@@ -352,13 +352,16 @@
          (parse-u64-oct-loop t0 1 n (num/u64-make 0 0)))
         (t (parse-u64-dec-loop t0 0 n (num/u64-make 0 0))))))
 
-  ;; Parses a decimal/octal/binary/hex PTX integer literal (optional '+'/'-', optional trailing 'U') into U64.
+  ;; Parses a decimal/octal/binary/hex PTX integer literal (optional sign, unsigned 'U').
   (def- parse-u64-lit ((s str)) -> (pair sym any)
     (let* ((n0 (len s))
-           (n (if (and (fx> n0 1) (fx= (byte s (fx- n0 1)) 85)) (fx- n0 1) n0))
-           (t0 (if (fx< n n0) (sub s 0 n) s)))
+           (has-u (and (fx> n0 1) (fx= (byte s (fx- n0 1)) 85)))
+           (n (if has-u (fx- n0 1) n0))
+           (t0 (if has-u (sub s 0 n) s)))
       (cond
         ((fx= n 0) (err "empty integer literal"))
+        ((and has-u (fx= (byte t0 0) 45))
+         (err (cat "negative unsigned integer literal: " s)))
         ((fx= (byte t0 0) 43)
          (if (fx<= n 1) (err (cat "invalid positive literal: " s))
            (parse-u64-unsigned (sub t0 1 n) s)))

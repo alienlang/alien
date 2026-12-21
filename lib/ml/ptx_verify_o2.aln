@@ -564,93 +564,161 @@
       ((str-in-p root '("mad" "fma" "selp" "prmt" "dp4a" "bfe" "lop3" "mma")) 4)
       ((equal root "shfl") (if (str-in-p "sync" mods) 5 4))
       ((equal root "bfi") 5) (t 1)))
-  ;; Strips trailing ASCII digits from a register token "%name12" -> "%name" to look up its .reg bank type.
-  (def- reg-bank-base ((tok str) (j i64)) -> str
-    (if (and (fx> j 1) (fx>= (byte tok (fx- j 1)) 48) (fx<= (byte tok (fx- j 1)) 57))
-      (reg-bank-base tok (fx- j 1)) (sub tok 0 j)))
-  ;; Returns t iff every byte in s[i..n) is an ASCII hex digit.
-  (def- hex-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102)))
-          (hex-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff every byte in s[i..n) is an ASCII octal digit '0'..'7'.
-  (def- oct-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 55)) (oct-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff every byte in s[i..n) is an ASCII binary digit '0'..'1'.
-  (def- bin-digits-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (or (fx= b 48) (fx= b 49)) (bin-digits-p s (fx+ i 1) n) nil))))
-  ;; Returns t iff s is a valid PTX integer literal (optional '+'/'-', hex/octal/binary/decimal, optional trailing 'U').
+  ;; Returns index of first trailing ASCII digit in tok (at least 2 so prefix has >= 2 chars).
+  (def- reg-digit-start ((tok str) (j i64)) -> i64
+    (if (and (fx> j 2) (fx>= (byte tok (fx- j 1)) 48) (fx<= (byte tok (fx- j 1)) 57))
+      (reg-digit-start tok (fx- j 1)) j))
+  ;; Returns t iff tok[k..n) is a canonical non-negative decimal index (no leading zero).
+  (def- canon-idx-p ((tok str) (k i64) (n i64)) -> bool
+    (or (fx= (fx- n k) 1) (not (fx= (byte tok k) 48))))
+  ;; Parses ASCII digit in base (2, 8, 10, 16), returning 0..base-1 or -1.
+  (def- digit-val ((b i64) (base i64)) -> i64
+    (let ((d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                   ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+                   ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+                   (t -1))))
+      (if (and (fx>= d 0) (fx< d base)) d -1)))
+  ;; Parses non-empty base-b unsigned integer in s[i..end) bounded by <= lim, or -1.
+  (def- parse-base-lim ((s str) (i i64) (end i64) (base i64) (acc i64) (lim i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((d (digit-val (byte s i) base)))
+        (if (or (fx< d 0) (fx> acc (fx/ (fx- lim d) base))) -1
+          (parse-base-lim s (fx+ i 1) end base (fx+ (fx* acc base) d) lim)))))
+  ;; Returns t iff s is a valid 32-bit PTX int immediate ([-2^31..2^32-1], no negative 'U').
   (def- int-imm-p ((s str)) -> bool
     (let* ((n0 (len s))
-           (st (if (and (fx> n0 1) (or (fx= (byte s 0) 45) (fx= (byte s 0) 43))) 1 0))
-           (en (if (and (fx> n0 (fx+ st 1)) (fx= (byte s (fx- n0 1)) 85)) (fx- n0 1) n0))
-           (m (fx- en st)))
-      (cond ((fx<= m 0) nil)
-            ((fx= (byte s st) 48)
-             (cond ((fx= m 1) t)
-                   ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 120) (fx= (byte s (fx+ st 1)) 88)))
-                    (hex-digits-p s (fx+ st 2) en))
-                   ((and (fx> m 2) (or (fx= (byte s (fx+ st 1)) 98) (fx= (byte s (fx+ st 1)) 66)))
-                    (bin-digits-p s (fx+ st 2) en))
-                   (t (oct-digits-p s (fx+ st 1) en))))
-            (t (digits-p s st en)))))
-  ;; Records one declarator item ("%name" or "%name<N>") of a ".reg .<ty>" line with O(1) bank/scalar overlap tracking.
+           (neg (and (fx> n0 1) (fx= (byte s 0) 45)))
+           (pos (and (fx> n0 1) (fx= (byte s 0) 43)))
+           (st (if (or neg pos) 1 0))
+           (has-u (and (fx> n0 (fx+ st 1)) (fx= (byte s (fx- n0 1)) 85)))
+           (en (if has-u (fx- n0 1) n0))
+           (m (fx- en st))
+           (lim (if neg 2147483648 4294967295)))
+      (cond
+        ((or (fx<= m 0) (and neg has-u)) nil)
+        ((fx= (byte s st) 48)
+         (cond ((fx= m 1) t)
+               ((and (fx> m 2)
+                     (or (fx= (byte s (fx+ st 1)) 120) (fx= (byte s (fx+ st 1)) 88)))
+                (fx>= (parse-base-lim s (fx+ st 2) en 16 0 lim) 0))
+               ((and (fx> m 2)
+                     (or (fx= (byte s (fx+ st 1)) 98) (fx= (byte s (fx+ st 1)) 66)))
+                (fx>= (parse-base-lim s (fx+ st 2) en 2 0 lim) 0))
+               (t (fx>= (parse-base-lim s (fx+ st 1) en 8 0 lim) 0))))
+        (t (fx>= (parse-base-lim s st en 10 0 lim) 0)))))
+  ;; Finds matching .reg bank type for tok over all canonical trailing-digit splits in O(1).
+  (def- find-bank-ty ((tok str) (k i64) (n i64) (rtypes any)) -> str
+    (if (fx>= k n) ""
+      (let* ((hit (if (canon-idx-p tok k n)
+                    (let* ((bnk (get-or rtypes (cat "B:" (sub tok 0 k)) nil))
+                           (idx (if (null bnk) -1 (parse-uint tok k n 0))))
+                      (if (and (not (null bnk)) (fx>= idx 0) (fx< idx (cdr bnk)))
+                        (car bnk) ""))
+                    "")))
+        (if (fx> (len hit) 0) hit (find-bank-ty tok (fx+ k 1) n rtypes)))))
+  ;; Records minimum canonical index under SMIN:<prefix> for every trailing-digit split of nm.
+  (def- record-scalar-smin ((nm str) (k i64) (n i64) (rtypes any)) -> any
+    (if (fx>= k n) rtypes
+      (let ((rt1 (if (canon-idx-p nm k n)
+                   (let ((idx (parse-uint nm k n 0)))
+                     (if (fx< idx 0) rtypes
+                       (let* ((mk (cat "SMIN:" (sub nm 0 k)))
+                              (prev (get-or rtypes mk -1)))
+                         (put rtypes mk
+                              (if (or (fx< prev 0) (fx< idx prev)) idx prev)))))
+                   rtypes)))
+        (record-scalar-smin nm (fx+ k 1) n rt1))))
+  ;; Returns t iff bank nm<cnt> overlaps any previously declared shorter bank nm[0..k)<N1>.
+  (def- bank-overlap-prev-p ((nm str) (k i64) (n i64) (rtypes any)) -> bool
+    (if (fx>= k n) nil
+      (let* ((hit (if (not (fx= (byte nm k) 48))
+                    (let* ((bnk (get-or rtypes (cat "B:" (sub nm 0 k)) nil))
+                           (mv (if (null bnk) -1 (parse-uint nm k n 0))))
+                      (and (not (null bnk)) (fx> mv 0) (fx< (fx* mv 10) (cdr bnk))))
+                    nil)))
+        (if hit t (bank-overlap-prev-p nm (fx+ k 1) n rtypes)))))
+  ;; Records min generated index (mid*10) under SMIN:nm[0..k) so later shorter banks detect it.
+  (def- record-bank-smin ((nm str) (k i64) (n i64) (rtypes any)) -> any
+    (if (fx>= k n) rtypes
+      (let ((rt1 (if (not (fx= (byte nm k) 48))
+                   (let ((mv (parse-uint nm k n 0)))
+                     (if (fx<= mv 0) rtypes
+                       (let* ((mval (fx* mv 10))
+                              (mk (cat "SMIN:" (sub nm 0 k)))
+                              (prev (get-or rtypes mk -1)))
+                         (put rtypes mk
+                              (if (or (fx< prev 0) (fx< mval prev)) mval prev)))))
+                   rtypes)))
+        (record-bank-smin nm (fx+ k 1) n rt1))))
+  ;; Returns t iff ty is a valid PTX .reg scalar type name (without leading dot).
+  (def- ptx-reg-ty-p ((ty str)) -> bool
+    (str-in-p ty '("pred" "b8" "b16" "b32" "b64" "b128" "u8" "u16" "u32" "u64"
+                   "s8" "s16" "s32" "s64" "f16" "f16x2" "bf16" "bf16x2" "f32" "f64")))
+  ;; Records one declarator ("%name" or "%name<N>") with exact O(1) bank/scalar overlap checks.
   (def- record-reg-item ((ty str) (item str) (rtypes any)) -> any
     (let ((it (trim-s item)))
       (cond ((fx= (len it) 0) (put rtypes "__ERR__" "Oracle 2: empty .reg declarator"))
-            ((not (pfx-p it "%")) (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg declarator: " it)))
+            ((not (pfx-p it "%"))
+             (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg declarator: " it)))
             (t (let* ((ne (scan-reg-tok-end it 1 (len it))) (nm (sub it 0 ne))
-                      (rest (trim-s (sub it ne (len it)))))
+                      (rest (trim-s (sub it ne (len it))))
+                      (d0 (imax (reg-digit-start nm ne) (imax 2 (fx- ne 10)))))
                  (cond
-                   ((fx<= ne 1) (put rtypes "__ERR__" (cat "Oracle 2: empty .reg name: " it)))
+                   ((fx<= ne 1)
+                    (put rtypes "__ERR__" (cat "Oracle 2: empty .reg name: " it)))
                    ((fx= (len rest) 0)
-                    (let* ((sk (cat "S:" nm)) (base (reg-bank-base nm (len nm)))
-                           (bnk (get-or rtypes (cat "B:" base) nil))
-                           (has-idx (fx< (len base) (len nm)))
-                           (idx (if has-idx (parse-uint nm (len base) (len nm) 0) -1))
-                           (hits-bank (and (not (null bnk)) has-idx (fx>= idx 0) (fx< idx (cdr bnk)))))
-                      (if (or (has rtypes sk) hits-bank)
-                        (put rtypes "__ERR__" (cat "Oracle 2: overlapping or duplicate .reg scalar: " nm))
-                        (let ((rt1 (put rtypes sk ty)))
-                          (if (and has-idx (fx>= idx 0))
-                            (let* ((mk (cat "SMIN:" base)) (prev (get-or rt1 mk -1)))
-                              (put rt1 mk (if (or (fx< prev 0) (fx< idx prev)) idx prev)))
-                            rt1)))))
-                   ((and (fx= (byte rest 0) 60) (fx= (byte rest (fx- (len rest) 1)) 62) (fx> (len rest) 2))
-                    (let* ((cnt (parse-uint rest 1 (fx- (len rest) 1) 0)) (bk (cat "B:" nm))
+                    (let ((sk (cat "S:" nm)))
+                      (if (or (has rtypes sk)
+                              (fx> (len (find-bank-ty nm d0 ne rtypes)) 0))
+                        (put rtypes "__ERR__"
+                             (cat "Oracle 2: overlapping or duplicate .reg scalar: " nm))
+                        (record-scalar-smin nm d0 ne (put rtypes sk ty)))))
+                   ((and (fx= (byte rest 0) 60)
+                         (fx= (byte rest (fx- (len rest) 1)) 62) (fx> (len rest) 2))
+                    (let* ((cnt (parse-uint rest 1 (fx- (len rest) 1) 0))
+                           (bk (cat "B:" nm))
                            (smin (get-or rtypes (cat "SMIN:" nm) -1)))
-                      (cond ((fx<= cnt 0) (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg bank size: " it)))
-                            ((or (has rtypes bk) (and (fx>= smin 0) (fx< smin cnt)))
-                             (put rtypes "__ERR__" (cat "Oracle 2: overlapping or duplicate .reg bank: " nm)))
-                            (t (put rtypes bk (cons ty cnt))))))
-                   (t (put rtypes "__ERR__" (cat "Oracle 2: malformed .reg declarator: " it)))))))))
+                      (cond ((fx<= cnt 0)
+                             (put rtypes "__ERR__"
+                                  (cat "Oracle 2: invalid .reg bank size: " it)))
+                            ((or (has rtypes bk)
+                                 (and (fx>= smin 0) (fx< smin cnt))
+                                 (bank-overlap-prev-p nm d0 ne rtypes))
+                             (put rtypes "__ERR__"
+                                  (cat "Oracle 2: overlapping or duplicate .reg bank: " nm)))
+                            (t (record-bank-smin nm d0 ne
+                                                 (put rtypes bk (cons ty cnt)))))))
+                   (t (put rtypes "__ERR__"
+                           (cat "Oracle 2: malformed .reg declarator: " it)))))))))
   ;; Parses comma-separated declarators on a ".reg .<ty> %a, %b<N>;" line in linear time.
   (def- record-reg-items ((ty str) (s str) (pos i64) (end i64) (rtypes any)) -> any
     (let ((cm (string-find s "," pos)))
       (if (or (fx< cm 0) (fx>= cm end))
         (record-reg-item ty (sub s pos end) rtypes)
-        (record-reg-items ty s (fx+ cm 1) end (record-reg-item ty (sub s pos cm) rtypes)))))
-  ;; Records one ".reg .<ty> %a[, %b<N>]*;" declaration in map rtypes, flagging duplicate/overlapping names under "__ERR__".
+        (record-reg-items ty s (fx+ cm 1) end
+                          (record-reg-item ty (sub s pos cm) rtypes)))))
+  ;; Records one ".reg [.v2|.v4] .<ty> %a[, %b<N>]*;" declaration, failing closed on errors.
   (def- record-reg-decl ((line str) (rtypes any)) -> any
-    (let* ((r1 (trim-s (sub line 5 (len line)))) (te (tok-end r1 0 (len r1)))
+    (let* ((r0 (trim-s (sub line 4 (len line)))) (t0e (tok-end r0 0 (len r0)))
+           (tok0 (sub r0 0 t0e))
+           (vec-p (or (equal tok0 ".v2") (equal tok0 ".v4")))
+           (r1 (if vec-p (trim-s (sub r0 t0e (len r0))) r0))
+           (te (tok-end r1 0 (len r1)))
            (ty (if (and (fx> te 1) (fx= (byte r1 0) 46)) (sub r1 1 te) ""))
-           (r2 (trim-s (sub r1 te (len r1)))) (semi (string-find r2 ";" 0)))
-      (if (or (fx= (len ty) 0) (fx<= semi 0)) rtypes
-        (record-reg-items ty r2 0 semi rtypes))))
-  ;; Resolves declared PTX register type for tok from rtypes (scalar "S:" first, else bounded bank "B:"), or "".
+           (r2 (trim-s (sub r1 te (len r1))))
+           (semi (string-find r2 ";" 0)))
+      (cond
+        ((not (ptx-reg-ty-p ty))
+         (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg type: " line)))
+        ((fx<= semi 0)
+         (put rtypes "__ERR__" (cat "Oracle 2: malformed .reg decl: " line)))
+        (t (record-reg-items (if vec-p (cat "v:" ty) ty) r2 0 semi rtypes)))))
+  ;; Resolves declared PTX register type for tok from rtypes (scalar "S:" else bounded bank).
   (def- lookup-reg-ty ((tok str) (rtypes any)) -> str
     (let ((sc (get-or rtypes (cat "S:" tok) nil)))
       (if (not (null sc)) sc
-        (let* ((base (reg-bank-base tok (len tok)))
-               (bnk (get-or rtypes (cat "B:" base) nil)))
-          (if (or (null bnk) (fx= (len base) (len tok))) ""
-            (let ((idx (parse-uint tok (len base) (len tok) 0)))
-              (if (and (fx>= idx 0) (fx< idx (cdr bnk))) (car bnk) "")))))))
+        (let* ((n (len tok)) (d0 (imax (reg-digit-start tok n) (imax 2 (fx- n 10)))))
+          (find-bank-ty tok d0 n rtypes)))))
   ;; Splits top-level comma-separated operands in s[pos..end) into a list of trimmed operand strings.
   (def- split-ops-csv ((s str) (pos i64) (end i64) (acc (list str))) -> (list str)
     (let ((cm (string-find s "," pos)))
@@ -814,7 +882,7 @@
                            (cons 'ok (if (fx= d 1)
                                        (ptxhdr-with-cur (ptxhdr-with-entries s1 (cons (list nt (ptxhdr-rtypes s1) (reverse (ptxhdr-cur s1))) (ptxhdr-entries s1))) nil)
                                        s1)))))
-                      ((and (fx> d 0) (pfx-p line ".reg "))
+                      ((and (fx> d 0) (dir-match-p line ".reg"))
                        (cons 'ok (ptxhdr-with-rtypes st (record-reg-decl line (ptxhdr-rtypes st)))))
                       ((or (fx= d 0) (pfx-p line ".reg ") (pfx-p line ".shared ") (pfx-p line ".param ")
                            (pfx-p line ".pragma ") (pfx-p line ".loc "))

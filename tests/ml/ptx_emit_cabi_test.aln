@@ -503,6 +503,112 @@
                  (fx= bad-rhs -2)
                  (fx= bad-st -2)))))
 
+;; Verifies PTX .reg bank/scalar overlap, malformed .reg, int32 literals, and CABI types.
+(def- test-ptx-soundness-guards () -> bool !io
+  (let* ((hdr ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
+         (ovl-bs (cat hdr "    .reg .b32 %r1<4>;\n    .reg .f32 %r10;\n    ret;\n}\n"))
+         (ovl-sb (cat hdr "    .reg .f32 %r10;\n    .reg .b32 %r1<4>;\n    ret;\n}\n"))
+         (ovl-smin (cat hdr "    .reg .f32 %r15, %r12;\n    .reg .b32 %r1<3>;\n    ret;\n}\n"))
+         (ovl-bb1 (cat hdr "    .reg .b32 %r<20>;\n    .reg .f32 %r1<4>;\n    ret;\n}\n"))
+         (ovl-bb2 (cat hdr "    .reg .f32 %r1<4>;\n    .reg .b32 %r<20>;\n    ret;\n}\n"))
+         (ovl-bb3 (cat hdr "    .reg .b32 %r1<20>;\n    .reg .f32 %r11<4>;\n    ret;\n}\n"))
+         (ovl-bb4 (cat hdr "    .reg .f32 %r11<4>;\n    .reg .b32 %r1<20>;\n    ret;\n}\n"))
+         (ovl-bmin (cat hdr "    .reg .f32 %r2<4>, %r1<4>;\n"
+                        "    .reg .b32 %r<15>;\n    ret;\n}\n"))
+         (ovl-d9 (cat hdr "    .reg .b32 %r<10>;\n    .reg .f32 %r9;\n    ret;\n}\n"))
+         (ovl-z0 (cat hdr "    .reg .b32 %r0<4>;\n    .reg .f32 %r00;\n    ret;\n}\n"))
+         (ok-bb1 (cat hdr "    .reg .b32 %r<10>;\n    .reg .f32 %r1<4>;\n    ret;\n}\n"))
+         (ok-bb2 (cat hdr "    .reg .f32 %r1<4>;\n    .reg .b32 %r<10>;\n    ret;\n}\n"))
+         (ok-bbz1 (cat hdr "    .reg .b32 %r<20>;\n    .reg .f32 %r01<4>;\n    ret;\n}\n"))
+         (ok-bbz2 (cat hdr "    .reg .f32 %r01<4>;\n    .reg .b32 %r<20>;\n    ret;\n}\n"))
+         (ok-lz (cat hdr "    .reg .b32 %r<4>;\n    .reg .f32 %r00;\n    ret;\n}\n"))
+         (ok-dp4a-d (cat hdr "    .reg .b32 %r1<4>;\n"
+                         "    dp4a.s32.s32 %r10, %r11, %r12, %r13;\n    ret;\n}\n"))
+         (ok-warp-d (cat hdr "    .reg .u32 %r1<4>;\n    bar.warp.sync %r10;\n    ret;\n}\n"))
+         (bad-dp4a-d (cat hdr "    .reg .b32 %r1<4>;\n"
+                          "    dp4a.s32.s32 %r14, %r10, %r11, %r12;\n    ret;\n}\n"))
+         (bad-reg-ns (cat hdr "    .reg .b32 %r0\n    ret;\n}\n"))
+         (bad-reg-ty (cat hdr "    .reg .bogus %r0;\n    ret;\n}\n"))
+         (bad-reg-nd (cat hdr "    .reg b32 %r0;\n    ret;\n}\n"))
+         (ok-reg-tab (cat hdr "    .reg\t.b32 %r0;\n    bar.warp.sync %r0;\n    ret;\n}\n"))
+         (bad-vec-w (cat hdr "    .reg .v2 .u32 %vu;\n    bar.warp.sync %vu;\n    ret;\n}\n"))
+         (ok-vec-r (cat hdr "    .reg .v2 .f32 %vf;\n    .reg .v4 .b32 %vq;\n    ret;\n}\n"))
+         (bad-negu-p (cat hdr "    .reg .u32 %r0;\n    mov.u32 %r0, -1U;\n    ret;\n}\n"))
+         (bad-negu-w (cat hdr "    bar.warp.sync -1U;\n    ret;\n}\n"))
+         (bad-bin-w (cat hdr "    bar.warp.sync 0b12;\n    ret;\n}\n"))
+         (bad-ovf-w1 (cat hdr "    bar.warp.sync 0x100000000;\n    ret;\n}\n"))
+         (bad-ovf-w2 (cat hdr "    bar.warp.sync -2147483649;\n    ret;\n}\n"))
+         (bad-ovf-dp (cat hdr "    .reg .u32 %r<4>;\n"
+                          "    dp4a.s32.s32 %r0, 4294967296, %r2, %r3;\n    ret;\n}\n"))
+         (ok-lim-w (cat hdr "    bar.warp.sync -2147483648;\n    bar.warp.sync 4294967295;\n"
+                        "    bar.warp.sync 0XFFFFFFFF;\n    bar.warp.sync 0B10;\n"
+                        "    bar.warp.sync 0U;\n    ret;\n}\n"))
+         (ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "u" 'u32)))
+         (k-cast-v (cg/make-cabikernel "k_cv" ps 32 nil nil
+                     (list (cg/c-let "y" 'f32 (cg/c-cast 'f32 'u32 (cg/c-var 'u32 "out"))))))
+         (k-cast-l (cg/make-cabikernel "k_cl" ps 32 nil nil
+                     (list (cg/c-let "y" 'f32 (cg/c-cast 'f32 'u32 (cg/c-lit 'u64 5))))))
+         (k-var-m (cg/make-cabikernel "k_vm" ps 32 nil nil
+                    (list (cg/c-let "d" 'i32
+                            (cg/c-dp4a (cg/c-var 'u32 "out")
+                                       (cg/c-lit 'u32 1) (cg/c-lit 'i32 0))))))
+         (k-ra-g (cg/make-cabikernel "k_rg" ps 32 nil nil
+                   (list (cg/c-reg-array "ra" 'u64 2)
+                         (cg/c-let "d" 'u32 (cg/c-popc (cg/c-ra-get 'u32 "ra" 0))))))
+         (k-set-m (cg/make-cabikernel "k_sm" ps 32 nil nil
+                    (list (cg/c-set "out" 'u32 (cg/c-var 'u32 "u")))))
+         (k-ra-s (cg/make-cabikernel "k_rs" ps 32 nil nil
+                   (list (cg/c-reg-array "ra" 'u64 2)
+                         (cg/c-ra-set "ra" 'u32 0 (cg/c-var 'u32 "u"))))))
+    (check! "O2+CABI reject digit-suffixed .reg bank/scalar and bank/bank overlaps"
+            (and (eq (car (o2/verify-lowered-ptx-isa ovl-bs)) 'err)
+                 (eq (car (cg/verify-cabi-ptx ovl-bs)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-sb)) 'err)
+                 (eq (car (cg/verify-cabi-ptx ovl-sb)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-smin)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-bb1)) 'err)
+                 (eq (car (cg/verify-cabi-ptx ovl-bb1)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-bb2)) 'err)
+                 (eq (car (cg/verify-cabi-ptx ovl-bb2)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-bb3)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-bb4)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-bmin)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-d9)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ovl-z0)) 'err)))
+    (check! "O2+CABI accept disjoint digit banks, leading-zero scalar, and dp4a/warp"
+            (and (eq (car (o2/verify-lowered-ptx-isa ok-bb1)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-bb2)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-bbz1)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-bbz2)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-lz)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-dp4a-d)) 'ok)
+                 (equal (cg/verify-cabi-ptx ok-dp4a-d) '(ok . 1))
+                 (eq (car (o2/verify-lowered-ptx-isa ok-warp-d)) 'ok)
+                 (equal (cg/verify-cabi-ptx ok-warp-d) '(ok . 1))
+                 (eq (car (o2/verify-lowered-ptx-isa bad-dp4a-d)) 'err)))
+    (check! "O2+CABI fail closed on malformed .reg decls and vector regs in warp mask"
+            (and (eq (car (o2/verify-lowered-ptx-isa bad-reg-ns)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-ty)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-nd)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-reg-tab)) 'ok)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-vec-w)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-vec-r)) 'ok)))
+    (check! "ptx_parse+O2 reject negative-U and >32b dp4a/warp immediates, accept 32b bounds"
+            (and (eq (car (pp/ptx-parse bad-negu-p)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-negu-w)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-bin-w)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-ovf-w1)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-ovf-w2)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa bad-ovf-dp)) 'err)
+                 (eq (car (o2/verify-lowered-ptx-isa ok-lim-w)) 'ok)))
+    (check! "ptx_emit_cabi rejects c-cast, c-var, c-ra-get, c-set, and c-ra-set mismatches"
+            (and (eq (car (cg/emit-cabi-module 'sm_80 (list k-cast-v))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-cast-l))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-var-m))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-ra-g))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-set-m))) 'err)
+                 (eq (car (cg/emit-cabi-module 'sm_80 (list k-ra-s))) 'err)))))
+
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.
 (def xa-cli-main () -> i64 !io
   (test-shadowing)
@@ -512,6 +618,7 @@
   (test-w3b-ops)
   (test-w3b-neg-and-ieee)
   (test-w3b-r3-guards)
+  (test-ptx-soundness-guards)
   (test-logf-ieee-regression)
   (test-gelu-overflow-safety)
   (test-negative-validation)
