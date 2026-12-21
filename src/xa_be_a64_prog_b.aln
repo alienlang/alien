@@ -2725,9 +2725,9 @@
       (->> a2
         (xa-rev-prepend '((ubfm 4 0 0 15) (ubfm 5 0 16 31) (movz 8 65521 0) (lbl ".La_adl_out") (ubfm 6 2 4 63) (cmp-i 6 128) (bcond "ls" ".La_adl_k") (movz 6 128 0) (lbl ".La_adl_k") (movz 7 16 0) (mul 7 6 7) (sub-r 2 2 7) (fmov-dx 0 4) (fmov-dx 1 5) (v-movi0 2) (lbl ".La_adl_in") (ldr-q 3 1 0) (v-add s4 2 2 0) (v-and b16 7 3 4) (v-ushr h8 16 3 8) (v-add h8 17 7 16) (v-saddlp-s4 17 17) (v-add s4 0 0 17) (v-mul h8 18 7 5) (v-mla h8 18 16 6) (v-saddlp-s4 18 18) (v-add s4 1 1 18) (add-i 1 1 16) (sub-i 6 6 1) (cbnz 6 ".La_adl_in") (v-shl-s4 2 2 4) (v-add s4 1 1 2) (v-addv s4 0 0) (v-umov-s 4 0 0) (v-addv s4 1 1) (v-umov-s 5 1 0) (udiv 9 4 8) (msub 4 9 8 4) (udiv 9 5 8) (msub 5 9 8 5) (cbnz 2 ".La_adl_out") (movz 9 1 1) (madd 0 5 9 4) (str-x 31 28 224) (ret)))))))
 
-;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
-(def xa-a64-media-leaf-ir (fname lbl)
-  (let ((r4 (xa-a64-r4-media-leaf-ir fname lbl)))
+;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name (forwards `os-p` for `-Os` size gating).
+(def xa-a64-media-leaf-ir (fname lbl os-p)
+  (let ((r4 (xa-a64-r4-media-leaf-ir fname lbl os-p)))
     (cond
       ((not (null r4)) r4)
       ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
