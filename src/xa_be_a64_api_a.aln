@@ -2250,6 +2250,35 @@
     ((equal (car attrs) "lv-avx2") (xa-be-a64-w256-drop-avx2-attr (cdr attrs) acc))
     (t (xa-be-a64-w256-drop-avx2-attr (cdr attrs) (cons (car attrs) acc)))))
 
+;; Validate a direct-to-scalar `lv-avx2` select (`sel -> (p4 | h4) vs (href | bridge->href)` where `h4 -> vz -> href`):
+;; returns `(list b ent4 -1 t2i vzi h0nm hv h4vs 'direct)` or nil.
+(def- xa-be-a64-w256-one-sel-scalar ((b i64) (t1i i64) (t2i i64) a1 ent4 (blocks vec) blkidx preds-m)
+  (let* ((b1 (vec-ref blocks t1i))
+         (b2 (vec-ref blocks t2i))
+         (j2 (xa-be-a64-w256-jmp-ref b2))
+         (pre4 (and (null a1) (null (xa-air-blk-params b1)) (equal (get preds-m t1i) (list b))))
+         (j4 (if pre4 (xa-be-a64-w256-jmp-ref b1) nil))
+         (thr4 (and (not pre4) (xa-air-opt-licm-tag-p (xa-air-blk-attrs b1) "loop-header")))
+         (h4i0 (cond ((not (null j4)) (get blkidx (car j4))) (thr4 t1i) (t nil)))
+         (h40 (if (and (numberp h4i0) (not (fx= h4i0 t2i))) (vec-ref blocks h4i0) nil))
+         (j4b (if (null h40) nil (xa-be-a64-w256-jmp-ref h40)))
+         (h4i (if (not (null j4b)) (get blkidx (car j4b)) h4i0))
+         (h4 (if (and (numberp h4i) (not (fx= h4i t2i))) (vec-ref blocks h4i) nil))
+         (ht (if (null h4) nil (xa-air-blk-term h4)))
+         (ha (if (null ht) nil (xa-air-term-args ht)))
+         (vzi (if (and (not (null ht)) (equal (xa-air-opt-licm-opstr (xa-air-term-op ht)) "br")
+                       (fx= (xa-list-len ha) 3) (xa-air-opt-loop-ref-p (nth 2 ha)) (null (nth 2 (nth 2 ha))))
+                (get blkidx (nth 1 (nth 2 ha))) nil))
+         (vz (if (and (numberp vzi) (equal (get preds-m vzi) (list h4i))) (vec-ref blocks vzi) nil))
+         (vzi-ok (and (not (null vz)) (null (xa-air-blk-params vz))
+                      (xa-be-a64-w256-vz-ovl-insts-p (xa-air-blk-insts vz) 0 (vec-len (xa-air-blk-insts vz)) nil)))
+         (jvz (if vzi-ok (xa-be-a64-w256-jmp-ref vz) nil)))
+    (if (and (not (null jvz))
+             (or (equal (car jvz) (xa-air-blk-name b2))
+                 (and (not (null j2)) (equal (car jvz) (car j2)))))
+      (list b ent4 -1 t2i vzi (car jvz) (cdr jvz) (xa-air-sroa-param-vars (xa-air-blk-params h4) nil) 'direct)
+      nil)))
+
 ;; Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 ;; returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 (def- xa-be-a64-w256-one-sel ((b i64) (blocks vec) blkidx preds-m)
@@ -2293,7 +2322,9 @@
              (jvz (if (and (not (null vz)) (null (xa-air-blk-params vz)) (xa-be-a64-w256-vz-insts-p (xa-air-blk-insts vz)))
                     (xa-be-a64-w256-jmp-ref vz) nil)))
         (if (or (null h2) (null jvz))
-          (xa-be-a64-w256-one-sel-ovl b t1i t2i a1 a2 (nth 1 targs) blocks blkidx preds-m)
+          (let ((ovl (xa-be-a64-w256-one-sel-ovl b t1i t2i a1 a2 (nth 1 targs) blocks blkidx preds-m)))
+            (if (not (null ovl)) ovl
+              (xa-be-a64-w256-one-sel-scalar b t1i t2i a1 (nth 1 targs) blocks blkidx preds-m)))
           (let* ((lim4 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h4) 0 (vec-len (xa-air-blk-insts h4)) nil))
                  (lim2 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h2) 0 (vec-len (xa-air-blk-insts h2)) nil))
                  (same-lim (and (not (null lim4)) (equal lim4 lim2)))
@@ -2313,7 +2344,7 @@
             (cond
               (same-lim (list b ent4 (if pre-p t2i -1) h2i vzi (car jvz) (cdr jvz) h4vs 'direct))
               (chain-ok (list b ent4 (if pre-p t2i -1) h2i vzi (car jvz) (cdr jvz) h4vs (if pre-p 'pre2 'hdr2)))
-              (t nil))))))))
+              (t (xa-be-a64-w256-one-sel-scalar b t1i t2i a1 ent4 blocks blkidx preds-m)))))))))
 
 ;; Collect validated `lv-avx2` select plans across `blocks[b..nb)`, returning `'bad` on any malformed select.
 (def- xa-be-a64-w256-sels (blocks blkidx preds-m (b i64) (nb i64) acc)

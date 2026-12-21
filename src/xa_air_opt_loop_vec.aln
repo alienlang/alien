@@ -246,13 +246,13 @@
 ;;; A map or SLP rewrite whose lanes also fit 256-bit vectors (`f64`, `f32`, `i64`, `i32`, `u8`) emits two vector loops
 ;;; after its dispatch: an `lv-avx2` select block branches on `(l.cpu.has (sym avx2-fma))` (x86-64: the cached
 ;;; `rt_has_avx2_fma` startup flag, AVX2 + FMA + OS-enabled YMM state) to a 256-bit loop, whose own preheader holds its
-;;; 256-bit broadcasts and whose header exits through a `v.zeroupper` block, or to the unchanged 128-bit loop. Each lane
+;;; 256-bit broadcasts and whose header exits through a `v.zeroupper` block, or to its fallback arm (the 128-bit loop
+;;; for map/SLP/u8 rewrites, or directly to the scalar loop for `xa-lvf` rewrites with `min_dc >= w256`). Each lane
 ;;; of the vector ops used (`v.add`, `v.sub`, `v.mul`, `v.div`, `v.sqrt`, `v.xor`, `v.or`) is exact at either width (no
-;;; FMA contraction), so both arms and the scalar loop agree bit for bit. On AArch64, `xa-be-a64-neon-w256-fn` statically
-;;; legalizes each dual-width arm into an unconditional baseline ARMv8.0 2x128-bit NEON loop (chaining into the 128-bit
-;;; tail arm when the trip bounds differ) with paired `ldp`/`stp q` (and `xa-be-a64-neon-f32-quiet-fn` preserves exact
-;;; `f32` `(qNaN, sNaN)` priority). `wasm32` rewrites each select to its 128-bit target (xa-air-opt-lv-avx2-strip-fn),
-;;; and x86-64 does the same when allocation would spill a 256-bit value.
+;;; FMA contraction), so both arms and the scalar loop agree bit for bit. On AArch64 and Wasm32 SIMD128,
+;;; `xa-be-a64-neon-w256-fn` / `xa-be-wasm-w256-fn` statically legalize each `lv-avx2` arm into paired 2x128-bit vector
+;;; loops (including direct-to-scalar `xa-lvf` arms); x86-64 strips `lv-avx2` to its fallback arm via
+;;; `xa-air-opt-lv-avx2-strip-fn` when allocation would spill a 256-bit value.
 
 ;; Select block `sel-nm` of a dual-width rewrite: `(l.cpu.has (sym avx2-fma))` picks the 256-bit arm `t-nm` or the
 ;; 128-bit arm `f-nm`; marked `lv-avx2` for xa-air-opt-lv-avx2-strip-fn. Returns (blk . taken).
