@@ -10,9 +10,60 @@
 (extern-c x-vad-step "ampk_vad_step" ((m c-ptr) (pcm c-ptr) (out-p c-ptr) (err c-ptr)) -> i32)
 (extern-c x-vad-reset "ampk_vad_reset" ((m c-ptr) (err c-ptr)) -> i32)
 
-;; White-box Whisper struct helpers from tests/ml_mobile/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_SPEECH).
-(extern-c x-whisper-hdr "a64_whisper_hdr" ((m c-ptr) (use-prev i32) (use-nots i32) (out c-ptr) (cap i32)) -> i32)
-(extern-c x-whisper-mask-hash "a64_whisper_mask_hash" ((m c-ptr) (out8 c-ptr)) -> void)
+;; White-box Whisper struct/role getters from tests/ml_mobile/mlm_a64_bridge.c (-DAMPK_A64_BRIDGE_SPEECH).
+(extern-c x-whisper-wm "a64_whisper_wm" ((m c-ptr)) -> c-ptr)
+(extern-c x-role-ptr "a64_role_ptr" ((m c-ptr) (role u32)) -> c-ptr)
+(extern-c x-role-size "a64_role_size" ((m c-ptr) (role u32)) -> u64)
+
+;; Build Whisper prompt header tokens from ampk_whisper_meta pointer wm (offsets pinned in mlm_a64_bridge.c).
+(def- whisper-hdr-wm ((wm int) (use-prev bool) (use-nots bool) (out int) (cap i64)) -> i64 !ffi
+  (if (or (= wm 0) (= out 0) (fx< cap 7) (fx= (ffi-read-u32 wm 0) 0))
+    -1
+    (let* ((k0 (if use-prev
+                 (progn
+                   (ffi-write-i32 out 0 (ffi-read-u32 wm 20))
+                   (ffi-write-i32 out 4 1)
+                   (ffi-write-i32 out 8 2)
+                   3)
+                 0))
+           (_sot (ffi-write-i32 out (fx* k0 4) (ffi-read-u32 wm 16)))
+           (k1 (fx+ k0 1))
+           (multi (not (fx= (ffi-read-u32 wm 8) 0)))
+           (k2 (cond
+                 ((not multi) k1)
+                 ((fx= (ffi-read-u32 wm 64) 0) -1)
+                 (t
+                  (ffi-write-i32 out (fx* k1 4) (ffi-read-u32 wm 72))
+                  (ffi-write-i32 out (fx* (fx+ k1 1) 4) (ffi-read-u32 wm 36))
+                  (fx+ k1 2)))))
+      (cond
+        ((fx< k2 0) -1)
+        (use-nots
+         (ffi-write-i32 out (fx* k2 4) (ffi-read-u32 wm 24))
+         (fx+ k2 1))
+        (t k2)))))
+
+;; Build Whisper prompt header tokens from model m->wm; returns count or -1.
+(def- whisper-hdr ((m int) (use-prev bool) (use-nots bool) (out int) (cap i64)) -> i64 !ffi
+  (if (= m 0) -1 (whisper-hdr-wm (x-whisper-wm m) use-prev use-nots out cap)))
+
+;; Hash AMPK_ROLE_LOGIT_MASK (role 13) into 8-byte little-endian buffer out8 using caller 128B xxh scratch st.
+(def- whisper-mask-hash ((m int) (st int) (out8 int)) -> i64 !ffi
+  (if (not (= out8 0))
+    (progn
+      (ffi-write-u64 out8 0 0)
+      (if (and (not (= m 0)) (not (= st 0)))
+        (let ((mask (x-role-ptr m 13))
+              (sz (x-role-size m 13)))
+          (if (and (not (= mask 0)) (> sz 0))
+            (progn
+              (a/c-xxh-init st)
+              (a/c-xxh-update st mask sz)
+              (a/c-xxh-final st out8)
+              0)
+            0))
+        0))
+    0))
 
 ;; Exact binary32 literal 0.00125f (0x3aa3d70a).
 (def- f32-00125 () -> i64 983815946)
@@ -51,10 +102,10 @@
        (progn (print-err "[FAIL] alloc") 1))
       ((progn (fill-det-pcm pcm 0 aw 324508639) (not (fx= (x-audio-encode m pcm aw 0) 0)))
        (progn (print-err "[FAIL] enc") 1))
-      ((let ((nh (x-whisper-hdr m 0 0 hdr 8))) (or (fx<= nh 0) (not (fx= (a/c-prefill m hdr nh) 0))))
+      ((let ((nh (whisper-hdr m nil nil hdr 8))) (or (fx<= nh 0) (not (fx= (a/c-prefill m hdr nh) 0))))
        (progn (print-err "[FAIL] prefill") 1))
       ((not (fx= (a/c-logits-hash m st v4 h-lg) 0)) (progn (print-err "[FAIL] logits") 1))
-      ((progn (a/c-kv-hash m h-kv) (x-whisper-mask-hash m h-mk) (not (decode4-greedy m cfg dec4 0)))
+      ((progn (a/c-kv-hash m h-kv) (whisper-mask-hash m st h-mk) (not (decode4-greedy m cfg dec4 0)))
        (progn (print-err "[FAIL] dec") 1))
       (t
        (let* ((d0 (str (ffi-read-i32 dec4 0)))
@@ -92,6 +143,70 @@
       ((progn (a/c-xxh-final st h2) (not (a/eq-u64-buf h1 h2))) (progn (print-err "[FAIL] vad repeat") 1))
       (t (print (cat "[PASS] a64-vad sig=" (a/hex64-buf h1))) 0))))
 
+;; Exercise optional Whisper prompt-header branches (invalid META, short cap, use-prev, use-nots, zero-lang partial
+;; write, high-bit u32 token) and null-model mask-hash zeroing on guarded AArch64 buffers.
+(def- check-whisper-hdr-branches ((st int) (out8 int)) -> bool !ffi
+  (let ((wm (a/c-guarded 80))
+        (out (a/c-guarded 32)))
+    (if (or (= wm 0) (= out 0))
+      nil
+      (progn
+        (ffi-write-i32 wm 0 0)
+        (ffi-write-i32 wm 8 0)
+        (ffi-write-i32 wm 16 50258)
+        (ffi-write-i32 wm 20 50361)
+        (ffi-write-i32 wm 24 50363)
+        (ffi-write-i32 wm 36 50359)
+        (ffi-write-i32 wm 64 0)
+        (ffi-write-i32 wm 72 50259)
+        (ffi-write-i32 out 0 999)
+        (let ((ok-inv (and (fx= (whisper-hdr-wm wm nil nil out 8) -1)
+                           (fx= (ffi-read-u32 out 0) 999))))
+          (ffi-write-i32 wm 0 1)
+          (let* ((ok-arg (and (fx= (whisper-hdr 0 nil nil out 8) -1)
+                              (fx= (whisper-hdr-wm wm nil nil 0 8) -1)
+                              (fx= (whisper-hdr-wm wm nil nil out 6) -1)
+                              (fx= (ffi-read-u32 out 0) 999)))
+                 (k-en (whisper-hdr-wm wm nil nil out 7))
+                 (ok-en (and (fx= k-en 1) (fx= (ffi-read-u32 out 0) 50258)))
+                 (k-pn (whisper-hdr-wm wm t t out 7))
+                 (ok-pn (and (fx= k-pn 5)
+                             (fx= (ffi-read-u32 out 0) 50361)
+                             (fx= (ffi-read-u32 out 4) 1)
+                             (fx= (ffi-read-u32 out 8) 2)
+                             (fx= (ffi-read-u32 out 12) 50258)
+                             (fx= (ffi-read-u32 out 16) 50363))))
+            (ffi-write-i32 wm 8 1)
+            (ffi-write-i32 out 0 700)
+            (ffi-write-i32 out 4 701)
+            (ffi-write-i32 out 8 702)
+            (ffi-write-i32 out 12 703)
+            (ffi-write-i32 out 16 777)
+            (let* ((k-zlang (whisper-hdr-wm wm t t out 7))
+                   (ok-zlang (and (fx= k-zlang -1)
+                                  (fx= (ffi-read-u32 out 0) 50361)
+                                  (fx= (ffi-read-u32 out 4) 1)
+                                  (fx= (ffi-read-u32 out 8) 2)
+                                  (fx= (ffi-read-u32 out 12) 50258)
+                                  (fx= (ffi-read-u32 out 16) 777))))
+              (ffi-write-i32 wm 16 2147483653)
+              (ffi-write-i32 wm 64 2)
+              (let* ((k-ml (whisper-hdr-wm wm t t out 7))
+                     (ok-ml (and (fx= k-ml 7)
+                                 (fx= (ffi-read-u32 out 0) 50361)
+                                 (fx= (ffi-read-u32 out 4) 1)
+                                 (fx= (ffi-read-u32 out 8) 2)
+                                 (fx= (ffi-read-u32 out 12) 2147483653)
+                                 (fx= (ffi-read-u32 out 16) 50259)
+                                 (fx= (ffi-read-u32 out 20) 50359)
+                                 (fx= (ffi-read-u32 out 24) 50363))))
+                (ffi-write-i32 out8 0 123456)
+                (ffi-write-i32 out8 4 654321)
+                (whisper-mask-hash 0 st out8)
+                (and ok-inv ok-arg ok-en ok-pn ok-zlang ok-ml
+                     (fx= (ffi-read-u32 out8 0) 0)
+                     (fx= (ffi-read-u32 out8 4) 0))))))))))
+
 ;; Verify Whisper & VAD PCM golden XXH64 digests under default and hostile FPCR (RZ|FZ) + FPCR restoration.
 (def- run-check-fpcr () -> i64 (!io !ffi)
   (let* ((pcm (a/c-guarded 2048))
@@ -100,31 +215,33 @@
          (want-w "4ac72a394015630d")
          (want-v "86e22d61734b1252")
          (hostile 29360128))
-    (if (or (= pcm 0) (= st 0) (= out8 0))
-      (progn (print-err "[FAIL] speech fpcr alloc") 1)
-      (let* ((orig (a/c-fpcr-get))
-             (_ (fill-det-pcm pcm 0 512 324508639))
-             (hw-def (a/hash-buf-hex st out8 pcm 2048))
-             (_ (fill-det-pcm pcm 0 512 2654435769))
-             (hv-def (a/hash-buf-hex st out8 pcm 2048))
-             (_ (a/c-fpcr-set hostile))
-             (_ (fill-det-pcm pcm 0 512 324508639))
-             (fpcr-w (a/c-fpcr-get))
-             (hw-rz (a/hash-buf-hex st out8 pcm 2048))
-             (_ (fill-det-pcm pcm 0 512 2654435769))
-             (fpcr-v (a/c-fpcr-get))
-             (hv-rz (a/hash-buf-hex st out8 pcm 2048)))
-        (a/c-fpcr-set orig)
-        (cond
-          ((not (and (equal hw-def want-w) (equal hw-rz want-w)))
-           (progn (print-err (cat "[FAIL] a64 whisper pcm digest " (cat hw-def (cat "/" hw-rz)))) 1))
-          ((not (and (equal hv-def want-v) (equal hv-rz want-v)))
-           (progn (print-err (cat "[FAIL] a64 vad pcm digest " (cat hv-def (cat "/" hv-rz)))) 1))
-          ((not (and (fx= fpcr-w hostile) (fx= fpcr-v hostile)))
-           (progn (print-err "[FAIL] a64 speech FPCR not restored") 1))
-          (t
-           (print (cat "[PASS] a64-speech-fpcr w512=" (cat hw-rz (cat " v512=" (cat hv-rz " fpcr-restored=1")))))
-           0))))))
+    (cond
+      ((or (= pcm 0) (= st 0) (= out8 0)) (progn (print-err "[FAIL] speech fpcr alloc") 1))
+      ((not (check-whisper-hdr-branches st out8)) (progn (print-err "[FAIL] a64 whisper hdr self-check") 1))
+      (t
+       (let* ((orig (a/c-fpcr-get))
+              (_ (fill-det-pcm pcm 0 512 324508639))
+              (hw-def (a/hash-buf-hex st out8 pcm 2048))
+              (_ (fill-det-pcm pcm 0 512 2654435769))
+              (hv-def (a/hash-buf-hex st out8 pcm 2048))
+              (_ (a/c-fpcr-set hostile))
+              (_ (fill-det-pcm pcm 0 512 324508639))
+              (fpcr-w (a/c-fpcr-get))
+              (hw-rz (a/hash-buf-hex st out8 pcm 2048))
+              (_ (fill-det-pcm pcm 0 512 2654435769))
+              (fpcr-v (a/c-fpcr-get))
+              (hv-rz (a/hash-buf-hex st out8 pcm 2048)))
+         (a/c-fpcr-set orig)
+         (cond
+           ((not (and (equal hw-def want-w) (equal hw-rz want-w)))
+            (progn (print-err (cat "[FAIL] a64 whisper pcm digest " (cat hw-def (cat "/" hw-rz)))) 1))
+           ((not (and (equal hv-def want-v) (equal hv-rz want-v)))
+            (progn (print-err (cat "[FAIL] a64 vad pcm digest " (cat hv-def (cat "/" hv-rz)))) 1))
+           ((not (and (fx= fpcr-w hostile) (fx= fpcr-v hostile)))
+            (progn (print-err "[FAIL] a64 speech FPCR not restored") 1))
+           (t
+            (print (cat "[PASS] a64-speech-fpcr w512=" (cat hw-rz (cat " v512=" (cat hv-rz " fpcr-restored=1")))))
+            0)))))))
 
 ;; Freestanding AArch64 speech E2E entry point (usage: speech_a64 <whisper|vad> <pkg> <tier> | --check-fpcr).
 (def main () -> i64 (!io !ffi)
