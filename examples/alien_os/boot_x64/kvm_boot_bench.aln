@@ -306,9 +306,9 @@
   ;; Run warm checkpoint init, rotated 31-round samples, teardown, and report emission.
   (def- run-bench-after-warmup ((kvm-dev str) (kern str) (disk str) (base str) (json-path str) (un-bin str)
                                 (cpu0 i64) (cpu1 i64) (cpu-fb bool)
-                                (do-cold bool) (do-warm bool) (has-base bool)
+                                (do-cold bool) (do-warm bool) (has-base bool) (warm-fault i64)
                                 (sm1 SuiteMeta) (buf int) (scratch int)) -> i64 (!io !fs-ro !fs !try !ffi)
-    (let ((winit (if do-warm (warm/warm-init-all kvm-dev kern disk (if cpu-fb 0 1)) (cons 0 (warm/empty-warm-pool)))))
+    (let ((winit (if do-warm (warm/warm-init-all kvm-dev kern disk (if cpu-fb 0 1) warm-fault) (cons 0 (warm/empty-warm-pool)))))
       (if (not (fx= (car winit) 0))
         (progn (ffi-free-buf buf 160) (car winit))
         (let* ((pool0 (cdr winit))
@@ -335,7 +335,7 @@
 
   ;; Execute the pinned cold-boot / warm-VM / Linux-baseline benchmark suite.
   (def run-bench-suite ((kvm-dev str) (kern str) (disk str) (base str) (json-path str)
-                        (do-cold bool) (do-warm bool)) -> i64 (!io !fs-ro !fs !try !ffi)
+                        (do-cold bool) (do-warm bool) (warm-fault i64)) -> i64 (!io !fs-ro !fs !try !ffi)
     (let ((has-base (fx> (len base) 0)))
       (cond
         ((and do-warm (ksys/same-inode-p disk json-path))
@@ -372,7 +372,7 @@
                (if (not (fx= (car wres) 0))
                  (progn (ffi-free-buf buf 160) (car wres))
                  (run-bench-after-warmup kvm-dev kern disk base json-path un-bin cpu0 cpu1 cpu-fb
-                   do-cold do-warm has-base (cdr wres) buf scratch)))))))))
+                   do-cold do-warm has-base warm-fault (cdr wres) buf scratch)))))))))
 
   ;; Execute the 4-CPU pinned user-ELF benchmark (--bench-user / --bench-user-fallback).
   (def run-user-bench ((kvm-dev str) (kern str) (disk str) (json-path str) (allow-fb bool)) -> i64 (!io !fs-ro !fs !try !ffi)

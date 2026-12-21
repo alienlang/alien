@@ -85,7 +85,81 @@
                     (scan-phdrs-loop img sz phoff (fx+ i 1) phnum (NoteScan-found nr) (NoteScan-entry nr)))))
                (t (scan-phdrs-loop img sz phoff (fx+ i 1) phnum found entry)))))))))
 
-  ;; Validate ELF64 LSB x86-64 ET_EXEC header, Xen PVH note, and delegate formal-anchored PT_LOAD checks to C.
+  ;; Check whether [lo, hi) overlaps any earlier PT_LOAD span in kimg.spans[0..j-1].
+  (def- span-overlap-p ((spans int) (lo int) (hi int) (k i64) (j i64)) -> bool !ffi
+    (if (fx>= k j) nil
+      (let* ((o (fx* k 56))
+             (slo (ffi-read-u64 spans o))
+             (shi (ffi-read-u64 spans (fx+ o 8))))
+        (if (and (< lo shi) (< slo hi)) t
+          (span-overlap-p spans lo hi (fx+ k 1) j)))))
+
+  ;; Verify non-anchored PT_LOAD invariants (filesz<=memsz, flags/W^X, align/congruence, >=0x1000, identity, PVH).
+  (def- check-loads-phdrs ((img int) (phoff i64) (i i64) (phnum i64)) -> str !ffi
+    (if (fx>= i phnum) ""
+      (let* ((off (fx+ phoff (fx* i 56)))
+             (ptype (ffi-read-u32 img off)))
+        (if (not (fx= ptype 1))
+          (check-loads-phdrs img phoff (fx+ i 1) phnum)
+          (let ((pf (ffi-read-u32 img (fx+ off 4)))
+                (poff (ffi-read-u64 img (fx+ off 8)))
+                (pva (ffi-read-u64 img (fx+ off 16)))
+                (ppa (ffi-read-u64 img (fx+ off 24)))
+                (pfsz (ffi-read-u64 img (fx+ off 32)))
+                (pmsz (ffi-read-u64 img (fx+ off 40)))
+                (pal (ffi-read-u64 img (fx+ off 48))))
+            (cond
+              ((> pfsz pmsz) "PT_LOAD filesz > memsz")
+              ((not (fx= (fxand pf -8) 0)) "PT_LOAD has unsupported p_flags bits")
+              ((fx= (fxand pf 3) 3) "W+X PT_LOAD segment")
+              ((= pmsz 0) (check-loads-phdrs img phoff (fx+ i 1) phnum))
+              ((or (< pal 4096) (not (= (u64-and pal (- pal 1)) 0)))
+               "PT_LOAD p_align is not a power of two >= 4096")
+              ((not (= (u64-and (u64-xor poff pva) (- pal 1)) 0))
+               "PT_LOAD p_offset not congruent to p_vaddr modulo p_align")
+              ((< ppa 4096) "PT_LOAD below page 0x1000")
+              ((not (= pva ppa)) "PT_LOAD not identity-linked (p_vaddr != p_paddr)")
+              ((and (< ppa 28672) (> (+ ppa pmsz) 24576))
+               "PT_LOAD overlaps the PVH start_info page")
+              (t (check-loads-phdrs img phoff (fx+ i 1) phnum))))))))
+
+  ;; Verify pairwise disjointness of recorded PT_LOAD spans and that PVH entry lies in an executable file span.
+  (def- check-spans-and-entry ((spans int) (j i64) (n i64) (entry int) (exec-ok bool)) -> str !ffi
+    (if (fx>= j n)
+      (cond
+        ((fx= n 0) "no loadable PT_LOAD segment")
+        ((not exec-ok) "PVH entry not executable")
+        (t ""))
+      (let* ((o (fx* j 56))
+             (lo (ffi-read-u64 spans o))
+             (hi (ffi-read-u64 spans (fx+ o 8)))
+             (fhi (ffi-read-u64 spans (fx+ o 16)))
+             (fl (ffi-read-u32 spans (fx+ o 48))))
+        (if (span-overlap-p spans lo hi 0 j)
+          "overlapping PT_LOAD segments"
+          (let ((eok (or exec-ok (and (not (fx= (fxand fl 1) 0)) (>= entry lo) (< entry fhi)))))
+            (check-spans-and-entry spans (fx+ j 1) n entry eok))))))
+
+  ;; Run C formal-anchored PT_LOAD validator followed by Pure-Alien PT_LOAD & entry checks.
+  (def- validate-all-loads ((img int) (sz i64) (phoff i64) (phnum i64) (entry i64)) -> (pair str i64) !ffi
+    (let ((err-p (c-elf-validate-loads img sz entry)))
+      (if (not (= err-p 0))
+        (let ((es (ffi-read-cstr err-p 128)))
+          (cons (if (stringp es) es "invalid PT_LOAD") 0))
+        (let ((pe (check-loads-phdrs img phoff 0 phnum)))
+          (if (fx> (len pe) 0)
+            (cons pe 0)
+            (let ((ptrs (ffi-alloc-buf 136)))
+              (if (= ptrs 0) (cons "out of memory" 0)
+                (progn
+                  (c-get-ptrs ptrs)
+                  (let* ((spans (ffi-read-u64 ptrs 32))
+                         (nspans (as-fx (ffi-read-u64 ptrs 40)))
+                         (_ (ffi-free-buf ptrs 136))
+                         (se (check-spans-and-entry spans 0 nspans entry nil)))
+                    (if (fx> (len se) 0) (cons se 0) (cons "" entry)))))))))))
+
+  ;; Validate ELF64 LSB x86-64 ET_EXEC header, Xen PVH note, and PT_LOAD invariants.
   (def- validate-elf-buf ((img int) (sz i64)) -> (pair str i64) !ffi
     (cond
       ((or (not (fx= (ffi-read-u8 img 0) 127)) (not (fx= (ffi-read-u8 img 1) 69))
@@ -109,12 +183,7 @@
                 ((fx> (len (NoteScan-err sr)) 0) (cons (NoteScan-err sr) 0))
                 ((not (NoteScan-found sr)) (cons "missing PVH entry note" 0))
                 ((not (= e-entry (NoteScan-entry sr))) (cons "e_entry does not match the PVH entry note" 0))
-                (t
-                 (let ((err-p (c-elf-validate-loads img sz (NoteScan-entry sr))))
-                   (if (= err-p 0)
-                     (cons "" (NoteScan-entry sr))
-                     (let ((es (ffi-read-cstr err-p 128)))
-                       (cons (if (stringp es) es "invalid PT_LOAD") 0)))))))))))))
+                (t (validate-all-loads img sz phoff phnum (NoteScan-entry sr)))))))))))
 
   ;; Read and validate the ELF64 PVH kernel before /dev/kvm opens; returns #(ok_code img sz entry).
   (def prepare-elf ((path str)) -> (vec int) (!io !ffi)

@@ -1,0 +1,418 @@
+;;; Pure-Alien direct-call leaf benchmark harness comparing the freestanding Typed Alien-S
+;;; blob (smp-net-leaves.elf) against the C -O3 twin (net_c.o) over a simulated in-order
+;;; VirtIO-Net device and 7-domain scheduler table, asserting byte-identical reply hashes.
+;;;
+;;; Usage: leaf_bench LEAVES_ELF LEAVES_S ITERS CPU [ROUND]
+
+(import kvm_smp_net_frames :as fr)
+
+(extern-c c-timed-call5 "lb_timed_call5"
+  ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (out-ret c-ptr)) -> u64)
+(extern-c c-call5 "lb_call5"
+  ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64)
+(extern-c c-call6 "lb_call6"
+  ((fn u64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64)
+(extern-c c-fn-ptr "lb_c_fn" ((which i32)) -> u64)
+(extern-c c-fnv1a "vmm_aln_fnv1a" ((buf c-ptr) (blen i64) (n i64) (h u64)) -> u64)
+(extern-c c-aligned-alloc "aligned_alloc" ((al u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+(extern-c c-setaffinity "sched_setaffinity" ((pid i32) (sz u64) (mask c-ptr)) -> i32)
+
+;; Convert int to fixnum i64 safely.
+(def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; Parse strict non-negative base-10 integer in [lo, hi], returning -1 on error.
+(def- parse-int-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((ch (byte s i)))
+      (if (or (fx< ch 48) (fx> ch 57) (fx> acc 214748364)) -1
+        (parse-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- ch 48)))))))
+
+;; Parse integer argument bounded to [lo, hi]; returns -1 on invalid input.
+(def- parse-arg ((s str) (lo i64) (hi i64)) -> i64
+  (let* ((n (len s))
+         (v (if (fx= n 0) -1 (parse-int-loop s 0 n 0))))
+    (if (or (fx< v lo) (fx> v hi)) -1 v)))
+
+;; Parse decimal digits starting at i in s up to a non-digit character; returns -1 if empty.
+(def- parse-dec-at ((s str) (i i64) (n i64) (acc i64) (got bool)) -> i64
+  (if (fx>= i n)
+    (if got acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        (got acc)
+        (t -1)))))
+
+;; Parse integer immediately following marker pat in wrapper text w, or -1 if absent.
+(def- parse-after ((w str) (pat str)) -> i64
+  (let ((p (string-find w pat 0)))
+    (if (fx< p 0) -1 (parse-dec-at w (fx+ p (len pat)) (len w) 0 nil))))
+
+;; Map Alien-S leaves ELF executable and resolve #(poll tick oinit mint), or nil on error.
+(def- load-aos ((elf-path str) (wrap-path str)) -> (? (vec int)) (!fs-ro !io !ffi)
+  (let* ((w (read-file wrap-path))
+         (elf (read-file elf-path))
+         (inc (string-find w ".incbin \"" 0))
+         (comma (if (fx>= inc 0) (string-find w "\"," inc) -1))
+         (base (if (fx>= comma 0) (parse-dec-at w (fx+ comma 2) (len w) 0 nil) -1))
+         (p-off (parse-after w ".set net_poll, smp_net_leaves+"))
+         (t-off (parse-after w ".set sched_tick, smp_net_leaves+"))
+         (o-off (parse-after w ".set obj_init, smp_net_leaves+"))
+         (m-off (parse-after w ".set cap_mint, smp_net_leaves+"))
+         (sz (len elf)))
+    (if (or (fx< base 0) (fx< p-off 0) (fx< t-off 0) (fx< o-off 0) (fx< m-off 0) (fx<= sz base))
+      (progn (print-err "leaf_bench: bad leaves ELF or wrapper") nil)
+      (let ((mm (c-mmap 0 sz 3 34 -1 0)))
+        (if (or (= mm 0) (= mm -1) (= mm 18446744073709551615))
+          (progn (print-err "leaf_bench: mmap leaves failed") nil)
+          (progn
+            (ffi-write-bytes mm sz elf)
+            (if (not (fx= (as-fx (c-mprotect mm sz 5)) 0))
+              (progn (print-err "leaf_bench: mprotect leaves failed") nil)
+              (let ((code (ffi-ptr-add mm base)))
+                (vec (ffi-ptr-add code p-off) (ffi-ptr-add code t-off)
+                     (ffi-ptr-add code o-off) (ffi-ptr-add code m-off))))))))))
+
+;; Pin process to CPU core cpu; returns t on success.
+(def- pin-cpu ((cpu i64)) -> bool (!io !ffi)
+  (let ((mask (ffi-alloc-buf 128)))
+    (if (= mask 0) nil
+      (progn
+        (ffi-memset mask 0 128)
+        (ffi-write-u8 mask (fxshr cpu 3) (fxshl 1 (fxand cpu 7)))
+        (let ((rc (as-fx (c-setaffinity 0 128 mask))))
+          (ffi-free-buf mask 128)
+          (if (fx= rc 0) t (progn (print-err "leaf_bench: cannot pin CPU") nil)))))))
+
+;; Initialize 64-entry RX/TX descriptor rings inside net region at base.
+(def- init-rings-loop ((net int) (i i64)) -> bool !ffi
+  (if (fx>= i 64) t
+    (progn
+      (ffi-write-u64 net (fx+ 4096 (fx* 16 i)) (u64 (+ net 12288 (fx* i 2048))))
+      (ffi-write-i32 net (fx+ 4104 (fx* 16 i)) 2048)
+      (ffi-write-u16 net (fx+ 4108 (fx* 16 i)) 2)
+      (ffi-write-u64 net (fx+ 8192 (fx* 16 i)) (u64 (+ net 143360 (fx* i 2048))))
+      (ffi-write-u16 net (fx+ 5124 (fx* 2 i)) i)
+      (init-rings-loop net (fx+ i 1)))))
+
+;; Initialize simulated VirtIO-Net region, port table, and S1 service capabilities.
+(def- dev-init ((net int) (mmio int) (oinit int) (mint int)) -> bool !ffi
+  (ffi-memset net 0 274432)
+  (ffi-memset mmio 0 4096)
+  (ffi-write-u64 net 0 net)
+  (ffi-write-u8 net 48 10) (ffi-write-u8 net 49 0) (ffi-write-u8 net 50 2) (ffi-write-u8 net 51 15)
+  (ffi-write-u8 net 40 82) (ffi-write-u8 net 41 84) (ffi-write-u8 net 42 0)
+  (ffi-write-u8 net 43 18) (ffi-write-u8 net 44 52) (ffi-write-u8 net 45 86)
+  (init-rings-loop net 0)
+  (ffi-write-u64 net 16 64)
+  (ffi-write-i32 net 5120 (fxor 1 (fxshl 64 16)))
+  (ffi-write-i32 net 9216 1)
+  (ffi-write-u16 net 6144 1)
+  (ffi-write-u16 net 10240 1)
+  (let ((ports (vec 7 80 9000)))
+    (dev-init-svcs net ports oinit mint 0)))
+
+;; Register the 3 service ports (echo, http, rpc) and mint their capabilities.
+(def- dev-init-svcs ((net int) (ports (vec i64)) (oinit int) (mint int) (i i64)) -> bool !ffi
+  (if (fx>= i 3) t
+    (let ((pe (fx+ 256 (fx* 16 i)))
+          (objs (ffi-ptr-add net 768))
+          (caps (ffi-ptr-add net 512))
+          (slot-obj (fxor i (fxshl i 32))))
+      (ffi-write-u16 net pe (at ports i))
+      (ffi-write-u16 net (fx+ pe 2) i)
+      (ffi-write-i32 net (fx+ pe 4) (fx+ i 1))
+      (if (or (not (fx= (as-fx (c-call5 oinit objs 128 i (fx+ i 1) 3)) 0))
+              (not (fx= (as-fx (c-call6 mint caps 256 objs 128 slot-obj 3)) 0)))
+        nil
+        (dev-init-svcs net ports oinit mint (fx+ i 1))))))
+
+;; Post batch copies of frame f[0..flen) into consecutive RX used slots starting at rx-used.
+(def- dev-rx-batch ((net int) (f int) (flen i64) (rx-used i64) (rem i64)) -> i64 !ffi
+  (if (fx<= rem 0) rx-used
+    (let* ((id (fxand rx-used 63))
+           (b (ffi-ptr-add net (fx+ 12288 (fx* id 2048))))
+           (uoff (fx+ 6148 (fx* 8 id)))
+           (nu (fxand (fx+ rx-used 1) 65535)))
+      (ffi-memset b 0 12)
+      (ffi-write-u8 b 10 1)
+      (ffi-memcpy (ffi-ptr-add b 12) f flen)
+      (ffi-write-i32 net uoff id)
+      (ffi-write-i32 net (fx+ uoff 4) (fx+ 12 flen))
+      (ffi-write-u16 net 6146 nu)
+      (dev-rx-batch net f flen nu (fx- rem 1)))))
+
+;; Drain TX avail ring, fold each reply frame into FNV-1a hash h, return #(count tx-seen h).
+(def- dev-tx-loop ((net int) (tx-seen i64) (avail i64) (n i64) (h int)) -> (vec int) !ffi
+  (if (fx= tx-seen avail) (vec n tx-seen h)
+    (let ((slot (ffi-read-u16 net (fx+ 9220 (fx* 2 (fxand tx-seen 63))))))
+      (if (fx>= slot 64) (vec -1 tx-seen h)
+        (let ((dlen (ffi-read-u32 net (fx+ 8200 (fx* 16 slot)))))
+          (if (or (fx< dlen 12) (fx> dlen 2048)) (vec -1 tx-seen h)
+            (let* ((rep (ffi-ptr-add net (fx+ 143360 (fx* slot 2048))))
+                   (h1 (c-fnv1a rep 2048 dlen h))
+                   (uoff (fx+ 10244 (fx* 8 (fxand tx-seen 63))))
+                   (nt (fxand (fx+ tx-seen 1) 65535)))
+              (ffi-write-i32 net uoff slot)
+              (ffi-write-u16 net 10242 nt)
+              (dev-tx-loop net nt avail (fx+ n 1) h1))))))))
+
+;; Single-pass O(n) minimum scan over n 64-bit cycle samples in buf[0..n).
+(def- min-scan-u64 ((buf int) (i i64) (n i64) (best i64)) -> i64 !ffi
+  (if (fx>= i n) best
+    (let ((v (as-fx (ffi-read-i64 buf (fx* i 8)))))
+      (min-scan-u64 buf (fx+ i 1) n (if (fx< v best) v best)))))
+
+;; Median-of-three pivot for 64-bit cycle samples.
+(def- med3 ((a i64) (b i64) (c i64)) -> i64
+  (cond
+    ((fx< a b)
+     (cond
+       ((fx< b c) b)
+       ((fx< a c) c)
+       (t a)))
+    ((fx< a c) a)
+    ((fx< b c) c)
+    (t b)))
+
+;; 3-way Dutch-National-Flag partition of buf[lo..hi] around piv, recursing into the k subrange.
+(def- qsel-part ((buf int) (lo i64) (hi i64) (k i64) (piv i64) (lt i64) (i i64) (gt i64)) -> i64 !ffi
+  (if (fx> i gt)
+    (cond
+      ((fx< k lt) (qsel-u64 buf lo (fx- lt 1) k))
+      ((fx> k gt) (qsel-u64 buf (fx+ gt 1) hi k))
+      (t (as-fx (ffi-read-i64 buf (fx* k 8)))))
+    (let ((v (as-fx (ffi-read-i64 buf (fx* i 8)))))
+      (cond
+        ((fx< v piv)
+         (let ((t0 (as-fx (ffi-read-i64 buf (fx* lt 8)))))
+           (ffi-write-u64 buf (fx* lt 8) v)
+           (ffi-write-u64 buf (fx* i 8) t0)
+           (qsel-part buf lo hi k piv (fx+ lt 1) (fx+ i 1) gt)))
+        ((fx> v piv)
+         (let ((t1 (as-fx (ffi-read-i64 buf (fx* gt 8)))))
+           (ffi-write-u64 buf (fx* gt 8) v)
+           (ffi-write-u64 buf (fx* i 8) t1)
+           (qsel-part buf lo hi k piv lt i (fx- gt 1))))
+        (t (qsel-part buf lo hi k piv lt (fx+ i 1) gt))))))
+
+;; Expected O(n) 3-way quickselect partitioning buf[lo..hi] around the k-th order statistic.
+(def- qsel-u64 ((buf int) (lo i64) (hi i64) (k i64)) -> i64 !ffi
+  (if (fx>= lo hi)
+    (as-fx (ffi-read-i64 buf (fx* k 8)))
+    (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+           (a (as-fx (ffi-read-i64 buf (fx* lo 8))))
+           (b (as-fx (ffi-read-i64 buf (fx* mid 8))))
+           (c (as-fx (ffi-read-i64 buf (fx* hi 8)))))
+      (qsel-part buf lo hi k (med3 a b c) lo lo hi))))
+
+;; Sum samples in buf[lo..hi) for 10th-90th percentile trimmed mean.
+(def- sum-range ((buf int) (i i64) (hi i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i hi) acc
+    (sum-range buf (fx+ i 1) hi (fx+ acc (as-fx (ffi-read-i64 buf (fx* i 8)))))))
+
+;; Compute #(median min trimmed_mean_x100) in expected O(n) via linear min scan + 3-way quickselect.
+(def- stats-u64 ((buf int) (n i64)) -> (vec i64) !ffi
+  (let* ((mn (min-scan-u64 buf 1 n (as-fx (ffi-read-i64 buf 0))))
+         (lo (fx/ n 10))
+         (hi (fx- n lo))
+         (_lo (if (fx> lo 0) (qsel-u64 buf 0 (fx- n 1) lo) 0))
+         (_hi (if (fx< hi n) (qsel-u64 buf lo (fx- n 1) hi) 0))
+         (tm (fx/ (fx* (sum-range buf lo hi 0) 100) (fx- hi lo)))
+         (med (qsel-u64 buf lo (fx- hi 1) (fx/ n 2))))
+    (vec med mn tm)))
+
+;; Drive iters timed net_poll calls with batch frames per call; returns FNV-1a hash or -1 on error.
+(def- frames-loop ((poll int) (net int) (mmio int) (f int) (flen i64) (batch i64) (s-buf int)
+                   (ret-p int) (i i64) (iters i64) (rx-u i64) (tx-s i64) (h int)) -> int !ffi
+  (if (fx>= i iters) h
+    (let* ((rx-u1 (dev-rx-batch net f flen rx-u batch))
+           (cyc (as-fx (c-timed-call5 poll mmio 512 net 274432 32 ret-p)))
+           (r (as-fx (ffi-read-i64 ret-p 0)))
+           (avail (ffi-read-u16 net 9218))
+           (tr (dev-tx-loop net tx-s avail 0 h)))
+      (ffi-write-u64 s-buf (fx* i 8) cyc)
+      (if (or (not (fx= r batch)) (not (fx= (as-fx (at tr 0)) batch))) -1
+        (frames-loop poll net mmio f flen batch s-buf ret-p (fx+ i 1) iters rx-u1 (as-fx (at tr 1)) (at tr 2))))))
+
+;; Time one network frame workload and return its reply+header FNV-1a hash (or -1 on error).
+(def- bench-frames ((im-name str) (im (vec int)) (wname str) (f int) (flen i64)
+                    (iters i64) (batch i64) (quiet bool)) -> int (!io !ffi)
+  (let ((net (c-aligned-alloc 4096 274432))
+        (mmio (c-aligned-alloc 4096 4096))
+        (s-buf (ffi-alloc-buf (fx* iters 8)))
+        (ret-p (ffi-alloc-buf 8)))
+    (if (or (= net 0) (= mmio 0) (= s-buf 0) (= ret-p 0)
+            (not (dev-init net mmio (at im 2) (at im 3))))
+      (progn (print-err "leaf_bench: dev_init failed") -1)
+      (let ((h0 (frames-loop (at im 0) net mmio f flen batch s-buf ret-p 0 iters 0 0 14695981039346656037)))
+        (if (or (= h0 -1) (not (= (ffi-read-u64 net 0) net)))
+          (progn (print-err "leaf_bench: net_poll mismatch") -1)
+          (progn
+            (ffi-write-u64 net 0 0)
+            (let ((h (c-fnv1a net 274432 256 h0)))
+              (if (not quiet)
+                (let* ((st (stats-u64 s-buf iters))
+                       (med (fx/ (at st 0) batch))
+                       (mn (fx/ (at st 1) batch))
+                       (tm (fx/ (at st 2) batch)))
+                  (print (cat "LEAF impl=" im-name " name=" wname " frames=" (str batch)
+                              " cyc_med=" (str med) " cyc_min=" (str mn) " cyc_tmean_x100=" (str tm))))
+                nil)
+              (ffi-free-buf ret-p 8)
+              (ffi-free-buf s-buf (fx* iters 8))
+              (c-free mmio)
+              (c-free net)
+              h)))))))
+
+;; Initialize 7 runnable domains on CPU 0 in scheduler table st.
+(def- init-sched-table ((st int) (c i64) (d i64)) -> bool !ffi
+  (cond
+    ((fx< c 4)
+     (let ((pc (fx+ 4096 (fx* c 256))))
+       (ffi-write-i64 st pc -1)
+       (ffi-write-i64 st (fx+ pc 8) -1)
+       (init-sched-table st (fx+ c 1) d)))
+    ((fx< d 7)
+     (let ((off (fx* d 256)))
+       (ffi-write-i32 st off 1)
+       (ffi-write-i32 st (fx+ off 4) 1)
+       (init-sched-table st c (fx+ d 1))))
+    (t t)))
+
+;; Drive iters timed sched_tick calls over 7 runnable domains; returns hash or -1.
+(def- tick-loop ((tick int) (st int) (frame int) (s-buf int) (ret-p int)
+                 (i i64) (iters i64) (h int)) -> int !ffi
+  (if (fx>= i iters) h
+    (progn
+      (ffi-write-u8 frame 0 (fxand i 255))
+      (let* ((cyc (as-fx (c-timed-call5 tick st 8192 frame 176 0 ret-p)))
+             (r (as-fx (ffi-read-i64 ret-p 0))))
+        (ffi-write-u64 s-buf (fx* i 8) cyc)
+        (if (fx< r 0) -1
+          (tick-loop tick st frame s-buf ret-p (fx+ i 1) iters
+                     (u64 (* (u64-xor h (u64 r)) 1099511628211))))))))
+
+;; Time sched_tick over 7 runnable domains and return combined FNV-1a hash.
+(def- bench-tick ((im-name str) (im (vec int)) (iters i64) (quiet bool)) -> int (!io !ffi)
+  (let ((st (c-aligned-alloc 64 8192))
+        (frame (ffi-alloc-buf 176))
+        (s-buf (ffi-alloc-buf (fx* iters 8)))
+        (ret-p (ffi-alloc-buf 8)))
+    (if (or (= st 0) (= frame 0) (= s-buf 0) (= ret-p 0)) -1
+      (progn
+        (ffi-memset st 0 8192)
+        (ffi-memset frame 90 176)
+        (init-sched-table st 0 0)
+        (let ((h0 (tick-loop (at im 1) st frame s-buf ret-p 0 iters 14695981039346656037)))
+          (if (= h0 -1) (progn (print-err "leaf_bench: sched_tick failed") -1)
+            (let* ((h1 (c-fnv1a frame 176 176 h0))
+                   (h2 (c-fnv1a st 8192 8192 h1)))
+              (if (not quiet)
+                (let ((st (stats-u64 s-buf iters)))
+                  (print (cat "LEAF impl=" im-name " name=sched_tick frames=1 cyc_med=" (str (at st 0))
+                              " cyc_min=" (str (at st 1)) " cyc_tmean_x100=" (str (at st 2)))))
+                nil)
+              (ffi-free-buf ret-p 8)
+              (ffi-free-buf s-buf (fx* iters 8))
+              (ffi-free-buf frame 176)
+              (c-free st)
+              h2)))))))
+
+;; Fill 1472-byte payload pl[i] = (i * 13 + 1) & 255.
+(def- fill-pl ((pl int) (i i64)) -> bool !ffi
+  (if (fx>= i 1472) t
+    (progn (ffi-write-u8 pl i (fxand (fx+ (fx* i 13) 1) 255)) (fill-pl pl (fx+ i 1)))))
+
+;; Run 7 rotated workloads for implementation w (0=aos, 1=c), recording hashes into h-out[w*8 + b].
+(def- run-workloads ((im-name str) (im (vec int)) (w i64) (names (vec str)) (fbufs int) (flens (vec i64))
+                     (batches (vec i64)) (iters i64) (round i64) (quiet bool) (h-out int) (j i64)) -> bool (!io !ffi)
+  (if (fx>= j 7) t
+    (let* ((b (mod (fx+ (mod round 7) j) 7))
+           (batch (at batches b))
+           (h (if (fx= batch 0)
+                (bench-tick im-name im iters quiet)
+                (bench-frames im-name im (at names b) (ffi-ptr-add fbufs (fx* b 1600)) (at flens b)
+                              (if (fx= batch 1) iters (fx/ iters 4)) batch quiet))))
+      (if (= h -1) nil
+        (progn
+          (ffi-write-u64 h-out (fx* (fx+ (fx* w 8) b) 8) h)
+          (run-workloads im-name im w names fbufs flens batches iters round quiet h-out (fx+ j 1)))))))
+
+;; Compare all 7 hashes between aos (slots 0..6) and c (slots 8..14).
+(def- hashes-equal-p ((h-out int) (b i64)) -> bool !ffi
+  (cond
+    ((fx>= b 7) t)
+    ((not (= (ffi-read-u64 h-out (fx* b 8)) (ffi-read-u64 h-out (fx* (fx+ 8 b) 8))))
+     nil)
+    (t (hashes-equal-p h-out (fx+ b 1)))))
+
+;; Execute warmup + measured rounds across both implementations and verify reply hash parity.
+(def- run-bench ((aos (vec int)) (iters i64) (round i64)) -> i64 (!io !ffi)
+  (let* ((cim (vec (c-fn-ptr 0) (c-fn-ptr 1) (c-fn-ptr 2) (c-fn-ptr 3)))
+         (st (ffi-alloc-buf 8))
+         (pl (ffi-alloc-buf 1472))
+         (rpc (ffi-alloc-buf 64))
+         (get-s "GET /bench HTTP/1.0\r\n\r\n")
+         (get-b (ffi-alloc-buf 32))
+         (fbufs (ffi-alloc-buf (fx* 7 1600)))
+         (h-out (ffi-alloc-buf 128)))
+    (ffi-write-i64 st 0 0)
+    (fill-pl pl 0)
+    (ffi-write-bytes get-b (len get-s) get-s)
+    (let* ((rn (fr/w-rpc rpc 1 7 40 2 0 0))
+           (l0 (fr/w-udp-frame st fbufs 40000 7 pl 64 0))
+           (l1 (fr/w-udp-frame st (ffi-ptr-add fbufs 1600) 40000 9000 rpc rn 0))
+           (l2 (fr/w-udp-frame st (ffi-ptr-add fbufs 3200) 40000 80 get-b (len get-s) 0))
+           (l3 (fr/w-udp-frame st (ffi-ptr-add fbufs 4800) 40000 7 pl 1472 0))
+           (l4 (fr/w-arp-frame (ffi-ptr-add fbufs 6400) 15))
+           (l5 (fr/w-udp-frame st (ffi-ptr-add fbufs 8000) 40000 7 pl 64 0))
+           (names (vec "udp_echo_64" "rpc_add" "http_get" "udp_echo_1472" "arp" "udp_echo_64_x32" "sched_tick"))
+           (flens (vec l0 l1 l2 l3 l4 l5 0))
+           (batches (vec 1 1 1 1 1 32 0))
+           (r0 (fxand round 1))
+           (w00 (fxxor 1 r0))
+           (w01 (fxxor 0 r0))
+           (w10 r0)
+           (w11 (fxxor 1 r0))
+           (ok (and (run-workloads (if (fx= w00 0) "aos" "c") (if (fx= w00 0) aos cim) w00
+                                   names fbufs flens batches iters round t h-out 0)
+                    (run-workloads (if (fx= w01 0) "aos" "c") (if (fx= w01 0) aos cim) w01
+                                   names fbufs flens batches iters round t h-out 0)
+                    (run-workloads (if (fx= w10 0) "aos" "c") (if (fx= w10 0) aos cim) w10
+                                   names fbufs flens batches iters round nil h-out 0)
+                    (run-workloads (if (fx= w11 0) "aos" "c") (if (fx= w11 0) aos cim) w11
+                                   names fbufs flens batches iters round nil h-out 0)))
+           (same (and ok (hashes-equal-p h-out 0))))
+      (ffi-free-buf h-out 128)
+      (ffi-free-buf fbufs (fx* 7 1600))
+      (ffi-free-buf get-b 32)
+      (ffi-free-buf rpc 64)
+      (ffi-free-buf pl 1472)
+      (ffi-free-buf st 8)
+      (if (not ok) 1
+        (progn
+          (print (cat "LEAF-CHECK replies=" (if same "identical" "DIFFERENT")))
+          (if same 0 1))))))
+
+;; Entry point: parse CLI, pin CPU, map Alien-S blob, run alternating benchmark rounds.
+(def main () -> i64 (!fs-ro !io !ffi)
+  (let* ((argv (sys-argv))
+         (args (if (pairp argv) (cdr argv) nil))
+         (n (length args)))
+    (if (not (or (fx= n 4) (fx= n 5)))
+      (progn (print-err "usage: leaf_bench LEAVES_ELF LEAVES_S ITERS CPU [ROUND]") 2)
+      (let* ((iters (parse-arg (nth 2 args) 100 2147483647))
+             (cpu (parse-arg (nth 3 args) 0 1023))
+             (round (if (fx= n 5) (parse-arg (nth 4 args) 0 2147483647) 0)))
+        (cond
+          ((or (fx< iters 0) (fx< cpu 0) (fx< round 0))
+           (progn (print-err "leaf_bench: invalid ITERS, CPU or ROUND") 1))
+          ((not (pin-cpu cpu)) 1)
+          (t
+           (let ((aos (load-aos (nth 0 args) (nth 1 args))))
+             (if (null aos) 1 (run-bench aos iters round)))))))))

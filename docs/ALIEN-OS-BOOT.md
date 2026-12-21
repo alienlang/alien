@@ -183,7 +183,7 @@ Test-only quirks (interactive and `--script` modes only; rejected in benchmark m
 - **`--blk-stall`:** Never completes a request. At shutdown, `kvm_boot` fails unless the guest reset the device after the stall, otherwise printing how many stalled requests were reset.
 - **`--no-start-info`:** Enters the PVH entry point with `EBX = 0` to test boot-protocol rejection.
 
-Backing disk behavior (`kvm_boot_virtio.h`):
+Backing disk behavior (`kvm_boot_virtio.aln` for `kvm_boot`; `kvm_boot_virtio.h` for `warm_kvm_bench.c`):
 
 - Interactive, scripted, and standalone cold-boot (`--bench-boot`) modes create or extend a missing or empty `--disk FILE` to 1 MiB (2,048 sectors of 512 bytes).
 - Combined (`--bench` / `--bench-boot --bench-warm`) and warm-only (`--bench-warm`) modes open an existing image `O_RDONLY` and reject report paths aliasing the disk or kernel ELF. The volume must be a clean AlienFS disk of at least 256 sectors with free log space and no `warm-reset-probe` key; guest writes are rejected.
@@ -292,14 +292,14 @@ Both `kvm_boot` and the standalone harness validate the private RAM checkpoint a
   - `alienos_kvm_warm_ps_delta` (`timing_scope: "banner-to-ps"`): `t_ps - t_banner` per sample.
 - **Selective dirty-page warm-reset arms:**
   - `kernel.ld` splits hot file-backed `.data` + `.bss` into a 92 KiB `:data` `PT_LOAD` (Slot 0, bulk-copied without dirty logging) and cold `SHT_NOBITS` `.bss.cold` into a 488 KiB `:cold` `PT_LOAD` inside dirty-logged Slots 1 and 2.
-  - Slots 1 and 2 restore only pages dirtied by `KVM_MEM_LOG_DIRTY_PAGES` or VirtIO write sites (`vblk_mark_dirty` in `kvm_boot_virtio.h`).
+  - Slots 1 and 2 restore only pages dirtied by `KVM_MEM_LOG_DIRTY_PAGES` or VirtIO write sites (`vm-mark-host-dirty` in `kvm_boot_virtio.aln` / `vblk_mark_dirty` in `kvm_boot_virtio.h`).
   - `alienos_kvm_warm_dirty_banner` (`timing_scope: "pre-banner-reset-to-banner"`): 31 samples of selective restore to pre-banner plus live boot through prompt.
   - `alienos_kvm_warm_dirty_reset` (`timing_scope: "ready-reset"`): 31 samples of selective restore to shell-ready (RAM, vCPU, MSRs, devices).
   - `alienos_kvm_warm_dirty_ps` (`timing_scope: "ready-reset-to-ps"`): 31 samples of selective restore to shell-ready plus live `ps\n` reply (strictly exceeds `ready-reset` on every sample).
 - **Out-of-band isolation witness (`meta.warm_witness = "ring0-ring3-alienfs-read-only"`):**
   - Every warmup and measured round pairs with an untimed dirty/restore audit (32 per checkpoint, 96 total). Timed restores check four canary words; the paired audit verifies full 8 MiB SHA-256 and byte equality against the immutable snapshot and confirms the IPC secret is absent.
   - The witness spawns a Ring-0 domain, sends an IPC secret, runs Ring-3 `kv-svc` and `mover-worker`, mounts AlienFS, confirms `warm-reset-probe` is absent, requires `kv-put` to fail on the read-only disk, and verifies clean `ps`, `mem`, `elf-ps`, and re-execution after restore.
-  - State replay runs through shared [`kvm_boot_warm_cpu.h`](../examples/alien_os/boot_x64/kvm_boot_warm_cpu.h) (shared with [`bench/alien_os/warm_kvm/warm_kvm_bench.c`](../bench/alien_os/warm_kvm/warm_kvm_bench.c) alongside [`kvm_boot_elf.h`](../examples/alien_os/boot_x64/kvm_boot_elf.h)), invalidating MMU state (skipping `flat_sregs` flush when `CR0.PG == 0`).
+  - State replay runs through Pure-Alien [`kvm_boot_warm_cpu.aln`](../examples/alien_os/boot_x64/kvm_boot_warm_cpu.aln) in `kvm_boot` (and [`kvm_boot_warm_cpu.h`](../examples/alien_os/boot_x64/kvm_boot_warm_cpu.h) for standalone [`bench/alien_os/warm_kvm/warm_kvm_bench.c`](../bench/alien_os/warm_kvm/warm_kvm_bench.c) alongside [`kvm_boot_elf.h`](../examples/alien_os/boot_x64/kvm_boot_elf.h)), invalidating MMU state (skipping `flat_sregs` flush when `CR0.PG == 0`).
   - Under strict pinning with Invariant TSC (`CPUID 0x80000007:EDX[8]`) and a verified capture match, `warm_rewind_tsc` rewinds vCPU TSC in one `KVM_SET_DEVICE_ATTR` ioctl.
   - Warm VMs mask paravirtual CPUID, hide nested virt and PMU, probe MSRs on a disposable vCPU, fail closed if required syscall/SYSENTER/EFER/PAT/APICBASE/TSC_AUX/MISC_ENABLE/events/debug/XCR/MP/XSAVE/TSC controls are missing, and dirty `TSC_AUX`, `DR0`, `XMM0`, and a 2 s TSC offset during audits.
   - Disk length and SHA-256 are verified unchanged by both the VMM and the E2E runner.
