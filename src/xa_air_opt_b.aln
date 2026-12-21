@@ -2861,8 +2861,10 @@
         (xa-air-opt-sf-uiv-greedy fn f60-m (fx+ p 1) np best-c pass hits)
         (let* ((ur (xa-air-opt-uiv2-one-fn-ex fn p f60-m)) (fu (car ur)) (f60-1 (cdr ur)))
           (if (eq fu fn) (xa-air-opt-sf-uiv-greedy fn f60-m (fx+ p 1) np best-c pass hits)
-            (let* ((fc (xa-air-opt-sf-clean fu f60-1)) (nc (xa-air-opt-sf-loop-cost fc)))
-              (if (fx< nc best-c) (xa-air-opt-sf-uiv-greedy fc f60-1 (fx+ p 1) np nc pass (fx+ hits 1))
+            (let* ((fc (xa-air-opt-sf-clean fu f60-1)) (nc (xa-air-opt-sf-loop-cost fc))
+                   (fblks (xa-air-fn-blocks fc))
+                   (more (and (fx< nc best-c) (fx< hits 16) (xa-air-opt-sf-has-val-slot-p fblks 0 (vec-len fblks) p (fx> pass 0)))))
+              (if (fx< nc best-c) (xa-air-opt-sf-uiv-greedy fc f60-1 (if more p (fx+ p 1)) np nc pass (fx+ hits 1))
                 (xa-air-opt-sf-uiv-greedy fn f60-m (fx+ p 1) np best-c pass hits)))))))))
 ;; `-O2` post-PTW AIR-L cost-guarded `val (fix)` loop-header unboxing + 2-round cross-block shift factoring + pure cold/exit code sinking.
 (def xa-air-opt-l-shl-factor-fn (fn0)
@@ -2898,7 +2900,8 @@
                    (let* ((c-base (xa-air-opt-sf-loop-cost f-base))
                           (fc (xa-air-opt-sf-clean fu f60-all))
                           (c-all (xa-air-opt-sf-loop-cost fc))
-                          (has-ipa (not (null (xa-air-v-get-attr fb-at "ipa-ub"))))
+                          (ub-r (xa-air-v-get-attr fb-at "ipa-ub"))
+                          (has-ipa (and (pairp ub-r) (stringp (cdr ub-r)) (xa-air-ipa-ub-has-span-p (cdr ub-r) 0 (len (cdr ub-r)))))
                           (bads (if has-ipa (xa-air-opt-sf-be-cast-slots fc f-base) (map)))
                           (clean-all (and (fx< c-all c-base) (fx= (map-len bads) 0))))
                      (if clean-all

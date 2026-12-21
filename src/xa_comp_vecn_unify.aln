@@ -2639,8 +2639,12 @@
             (not (xa-air-r10-has-i64-lh-p blks0 0 nb0))
             (not (xa-air-r10-has-or-sar-p blks0 0 nb0)))
       fn
-      (let ((f1 (xa-air-opt-dom-span-bce-fn fn)))
-        (if (eq f1 fn) fn (xa-air-opt-l-sink-single-use-fn f1))))))
+      (let* ((f0 (xa-air-opt-sf-sel-sar3-fn fn))
+             (f1 (xa-air-opt-dom-span-bce-fn f0)))
+        (if (and (eq f0 fn) (eq f1 f0))
+          fn
+          (let ((f2 (if (eq f1 f0) f1 (xa-air-opt-l-lut-bce-ex-fn f1 t))))
+            (xa-air-opt-l-sink-single-use-fn f2)))))))
 
 ;; Shift-factoring helper for `(l.and x m)` with `-8` or 8-aligned `m` (immediate or hoisted `c64`) under `sar3` demand.
 (def xa-air-opt-sf-and-c64 (d0 dsts args ins blocks valtbl uses-m sar3-m c64-m shl0 fit1 fit01 ge01 (tid i64))
