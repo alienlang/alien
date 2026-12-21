@@ -1,0 +1,1983 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/pure_aln_gpu_sm90a_bridge_test.aln -- Pure Lean 4 + Alien Hopper sm_90a bridge test (P2-W2).
+;;;
+;;; ZERO C11, ZERO CUDA dependency; ptxas is opt-in (--with-ptxas only) with [SKIP] when absent.
+;;; Verifies:
+;;;   1. .pins manifest integrity (live normalized-LF SHA-256 of PureAlnGpuSm90aProofs.lean,
+;;;      97 theorems, lean-version 4.36.0 pin + live 4.36+/4.37+ parity, all 25 pinned-constants,
+;;;      and exact unique 10-key model-constants bound to verbatim Lean `def <name>` lines).
+;;;   2. Oracle 1: live Lean 4 #eval differential parity (106 vectors across all 6 buckets H1..H6)
+;;;      against Alien gpu_verify_sm90a, gpu_bank_sm90a, and ptx_emit_sm90a.
+;;;   3. End-to-end compilation of 6 hardware-sound positive Hopper sm_90a kernels (.aln -> PTX 8.0/8.1/8.5)
+;;;      through pe/emit-ptx-sm90a, pe/emit-ptx dispatch, Oracle 2 (gv90/verify-lowered-sm90a-ptx + full
+;;;      ml.ptx_parse), and gb90/analyze-sm90a-kernel-banks.
+;;;   4. Comprehensive negative mutation suite (Hopper IR/ISA + lowered PTX mutants M1..M89).
+;;;   5. Extra regressions: depth-22/33 s-while, gir-format K3/K4/K6, cp.async.v2, N=50 scaling, 8B banks,
+;;;      Reg 9 positive f16-accumulator WGMMA, Reg 10 s-nanosleep(e-cvt-fp8x2) ISA floor, & ptxas-zero-stat-p.
+;;;   6. Opt-in --with-ptxas --gpu-name sm_90a -O3 --verbose exact zero-spill & zero-warning check (opt-in only).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as pe)
+(import ml.num :as num)
+(import ptx_emit_sm90a :as pe90)
+(import gpu_verify_sm90a :as gv90)
+(import gpu_bank_sm90a :as gb90)
+
+;; Runs a list of (ok . label) checks, printing any failures and returning updated (pass . fail).
+(def- run-checks! ((cs (list (pair bool str))) (tally (pair i64 i64))) -> (pair i64 i64) !io
+  (if (null cs)
+    tally
+    (let* ((c (car cs)) (p (car tally)) (f (cdr tally)))
+      (if (car c)
+        (run-checks! (cdr cs) (cons (fx+ p 1) f))
+        (progn (print (cat "  [FAIL] " (cdr c))) (run-checks! (cdr cs) (cons p (fx+ f 1))))))))
+
+;; Returns t iff needle occurs inside hay.
+(def- has-sub-p ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Replaces the first occurrence of old inside hay with rep, or returns hay if not found.
+(def- replace-first ((hay str) (old str) (rep str)) -> str
+  (let ((idx (string-find hay old 0)))
+    (if (fx< idx 0) hay (cat (sub hay 0 idx) rep (sub hay (fx+ idx (len old)) (len hay))))))
+
+;; Executes a trace of SMEM proxy operations (0=st.shared, 1=proxy.fence, 2=release.sync) via gv90/smem-proxy-step.
+(def- smem-proxy-run ((st i64) (ops (list i64))) -> i64
+  (if (null ops) st (smem-proxy-run (gv90/smem-proxy-step st (car ops)) (cdr ops))))
+
+;; Converts a boolean or exact integer value to its canonical Lean #eval output string.
+(def- val-to-lean-str ((v any)) -> str
+  (cond ((eq v t) "true") ((null v) "false") (t (str v))))
+
+;; Normalizes CRLF line endings to LF for deterministic .pins SHA-256 checking.
+(def- normalize-lf ((txt str) (pos i64) (n i64) (acc (list str))) -> str
+  (let ((cr (string-find txt "\r\n" pos)))
+    (if (fx< cr 0)
+      (string-join (reverse (cons (sub txt pos n) acc)) "")
+      (normalize-lf txt (fx+ cr 2) n (cons "\n" (cons (sub txt pos cr) acc))))))
+
+;; Looks up a keyed entry (key val...) inside an s-expression association list.
+(def- sexp-assoc ((key sym) (xs (list any))) -> any
+  (cond ((null xs) nil)
+        ((and (pairp (car xs)) (eq (car (car xs)) key)) (car xs))
+        (t (sexp-assoc key (cdr xs)))))
+
+;; Recursively scans CLI args for --lean <path> or --lean=<path>, returning path or nil.
+(def- parse-lean-cli ((args (list str))) -> any
+  (cond ((null args) nil)
+        ((and (equal (car args) "--lean") (not (null (cdr args)))) (car (cdr args)))
+        ((and (fx>= (len (car args)) 7) (equal (sub (car args) 0 7) "--lean=")) (sub (car args) 7 (len (car args))))
+        (t (parse-lean-cli (cdr args)))))
+
+;; Parses CLI --lean override, falling back to the LEAN environment variable when unset.
+(def- parse-lean-arg ((args (list str))) -> any !exec
+  (let ((cli (parse-lean-cli args)))
+    (if (not (null cli)) cli (let ((ev (sh/getenv "LEAN"))) (if (and (stringp ev) (fx> (len ev) 0)) ev nil)))))
+
+;; Returns t iff line is a canonical Lean #eval scalar result ("true", "false", or unsigned decimal digits).
+(def- lean-scalar-line-p ((line str) (i i64) (n i64)) -> bool
+  (cond ((or (equal line "true") (equal line "false")) t)
+        ((fx= n 0) nil)
+        ((fx>= i n) t)
+        (t (let ((b (byte line i))) (if (and (fx>= b 48) (fx<= b 57)) (lean-scalar-line-p line (fx+ i 1) n) nil)))))
+
+;; Parses Lean #eval stdout lines into canonical scalar output strings ("true", "false", or Nat digits).
+(def- parse-lean-vals ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((nl (string-find txt "\n" pos)) (end (if (fx< nl 0) n nl))
+           (line (s/trim (sub txt pos end))) (next (if (fx< nl 0) n (fx+ nl 1))))
+      (parse-lean-vals txt next n (if (lean-scalar-line-p line 0 (len line)) (cons line acc) acc)))))
+
+;; Converts Lean expressions into "#eval <expr>" lines.
+(def- mk-eval-lines ((exprs (list str)) (acc (list str))) -> (list str)
+  (if (null exprs) (reverse acc) (mk-eval-lines (cdr exprs) (cons (cat "#eval " (car exprs)) acc))))
+
+;; Extracts the Lean expression string (nth 1) from each Oracle 1 fixture tuple.
+(def- fx-exprs ((fxs (list any)) (acc (list str))) -> (list str)
+  (if (null fxs) (reverse acc) (fx-exprs (cdr fxs) (cons (nth 1 (car fxs)) acc))))
+
+;; Runs Lean on body inside tmpd and always removes tmpd before returning.
+(def- eval-lean-in-dir! ((lean-bin str) (tmpd str) (body str)) -> (pair sym any) (!io !fs !exec)
+  (let* ((fp (cat tmpd "/eval_sm90a_batch.lean"))
+         (_w (write-file fp body))
+         (res (sh/exec-timeout 180 nil (list lean-bin fp) nil))
+         (_rm (sh/rm-rf tmpd))
+         (rc (at res 0)) (out (at res 1)) (err-s (at res 2)))
+    (if (fx= rc 0) (cons 'ok (parse-lean-vals out 0 (len out) nil))
+      (cons 'err (cat "lean rc=" (str rc) ": " out "\n" err-s)))))
+
+;; Evaluates a batch of AlienML.PureAlnGpuSm90a expressions in live Lean 4 via a private /tmp directory.
+(def- eval-lean-batch! ((lean-bin str) (exprs (list str))) -> (pair sym any) (!io !fs !exec)
+  (let* ((body (cat (read-file "bench/verify/ml/PureAlnGpuSm90aProofs.lean")
+                    "\n\nopen AlienML.PureAlnGpuSm90a\n"
+                    (string-join (mk-eval-lines exprs nil) "\n") "\n"))
+         (tmpd (sh/mktemp-dir "sm90a_lean_")))
+    (if (not (stringp tmpd))
+      (cons 'err "failed to create temp dir for lean eval")
+      (eval-lean-in-dir! lean-bin tmpd body))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: .pins manifest integrity checks
+;; ---------------------------------------------------------------------------
+
+;; Parses an unsigned decimal integer from s[i..n), returning -1 on invalid characters.
+(def- parse-uint-str ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) (if (fx= n 0) -1 acc)
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57)) (parse-uint-str s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
+
+;; Parses "M.N..." into (major . minor) or (-1 . -1) if malformed.
+(def- parse-lean-maj-min ((ver str)) -> (pair i64 i64)
+  (let ((d1 (string-find ver "." 0)))
+    (if (fx<= d1 0) (cons -1 -1)
+      (let* ((d2 (string-find ver "." (fx+ d1 1))) (end (if (fx< d2 0) (len ver) d2))
+             (ms (sub ver (fx+ d1 1) end)))
+        (cons (parse-uint-str (sub ver 0 d1) 0 d1 0) (parse-uint-str ms 0 (len ms) 0))))))
+
+;; Returns t iff version string ver parses to Lean 4.36+ (4.36.x / 4.37.x / higher).
+(def- lean-ver-ge-436-p ((ver str)) -> bool
+  (let* ((mm (parse-lean-maj-min ver)) (maj (car mm)) (mn (cdr mm)))
+    (or (fx> maj 4) (and (fx= maj 4) (fx>= mn 36)))))
+
+;; Extracts the version token after "version " from `lean --version` output, or "".
+(def- extract-lean-ver ((out str)) -> str
+  (let ((vp (string-find out "version " 0)))
+    (if (fx< vp 0) ""
+      (let* ((st (fx+ vp 8)) (cm (string-find out "," st)) (sp (string-find out " " st))
+             (end (cond ((and (fx>= cm 0) (fx>= sp 0)) (if (fx< cm sp) cm sp))
+                        ((fx>= cm 0) cm) ((fx>= sp 0) sp) (t (len out)))))
+        (s/trim (sub out st end))))))
+
+;; Probes live `lean --version` and returns its extracted version string (or "" on failure).
+(def- probe-lean-version! ((lean-bin str)) -> str (!io !fs !exec)
+  (let ((res (sh/exec-timeout 30 nil (list lean-bin "--version") nil)))
+    (if (fx= (at res 0) 0) (extract-lean-ver (at res 1)) "")))
+
+;; Looks up a numeric constant value by symbol name inside pinned-constants, returning nil if absent.
+(def- pin-val ((pcs (list any)) (k sym)) -> any
+  (let ((e (sexp-assoc k pcs))) (if (and (pairp e) (pairp (cdr e))) (nth 1 e) nil)))
+
+;; Counts occurrences of needle inside hay starting at pos.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle pos)))
+    (if (fx< idx 0) acc (count-sub hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; Returns the expected (pin-key . lean-def-name) table for PureAlnGpuSm90aProofs.pins model-constants.
+(def- expected-model-const-defs () -> (list (pair sym str))
+  '((sm90a-target-code . "sm90aTargetCode") (hopper-subp-regs . "hopperSubpRegs")
+    (hopper-max-ctas-per-sm . "hopperMaxCtasPerSm") (hopper-max-warps-per-sm . "hopperMaxWarpsPerSm")
+    (hopper-smem-optin-max . "hopperSmemOptinMax") (wgmma-desc-addr-limit . "wgmmaDescAddrLimit")
+    (wgmma-max-wait-group . "wgmmaMaxWaitGroup") (max-barrier-id . "maxBarrierId")
+    (full-warp-mask . "fullWarpMask") (max-i64-extent . "maxI64Extent")))
+
+;; Looks up the expected Lean def name for model-constant symbol k, or "" if unknown.
+(def- lookup-model-def ((tbl (list (pair sym str))) (k sym)) -> str
+  (cond ((null tbl) "") ((eq (car (car tbl)) k) (cdr (car tbl))) (t (lookup-model-def (cdr tbl) k))))
+
+;; Returns t iff every expected model-constant key in tbl is present in seen map.
+(def- all-expected-mc-seen-p ((tbl (list (pair sym str))) (seen (map str bool))) -> bool
+  (cond ((null tbl) t) ((has seen (str (car (car tbl)))) (all-expected-mc-seen-p (cdr tbl) seen)) (t nil)))
+
+;; Validates that .pins top-level clauses are a proper list of exact 6 unique allowed keys.
+(def- pins-schema-ok-p ((xs any) (seen (map str bool))) -> bool
+  (cond
+    ((null xs) (fx= (len seen) 6))
+    ((not (pairp xs)) nil)
+    (t (let ((c (car xs)))
+         (if (not (and (pairp c) (symbolp (car c)))) nil
+           (let ((k (str (car c))))
+             (if (and (or (equal k "lean-version") (equal k "prefix-sha256") (equal k "lean-file")
+                          (equal k "vector-harness") (equal k "pinned-constants") (equal k "model-constants"))
+                      (not (has seen k)))
+               (pins-schema-ok-p (cdr xs) (put seen k t))
+               nil)))))))
+
+;; Verifies exact unique model-constant keys, verbatim Lean `def <name> : Nat := <val>` lines, and pin parity.
+(def- check-model-constants ((mcs (list any)) (pcs (list any)) (lean-lf str) (tbl (list (pair sym str)))
+                             (seen (map str bool)) (acc (list (pair bool str)))) -> (list (pair bool str))
+  (if (null mcs)
+    (let ((exact-ok (and (fx= (len seen) (length tbl)) (all-expected-mc-seen-p tbl seen))))
+      (reverse (cons (cons exact-ok (cat "Pins: exact unique model-constants key set (" (str (len seen)) "/" (str (length tbl)) ")")) acc)))
+    (let* ((mc (car mcs))
+           (ok-shape (and (pairp mc) (fx= (length mc) 3) (symbolp (nth 0 mc))
+                          (numberp (nth 1 mc)) (not (f64p (nth 1 mc))) (stringp (nth 2 mc))))
+           (ks (if ok-shape (nth 0 mc) 'unknown)) (nm (str ks))
+           (mv (if ok-shape (nth 1 mc) -1)) (lit (if ok-shape (nth 2 mc) ""))
+           (exp-def (if ok-shape (lookup-model-def tbl ks) ""))
+           (exp-decl (if (fx> (len exp-def) 0) (cat "def " exp-def " : Nat := " (str mv)) ""))
+           (dup (has seen nm)) (pv (if ok-shape (pin-val pcs ks) nil))
+           (line-ok (and (fx> (len exp-decl) 0) (equal lit exp-decl)
+                         (has-sub-p (cat "\n" lean-lf "\n") (cat "\n" exp-decl "\n"))))
+           (entry-ok (and ok-shape (not dup) (not (null pv)) (= pv mv) line-ok)))
+      (check-model-constants (cdr mcs) pcs lean-lf tbl
+        (if (and ok-shape (not dup) (fx> (len exp-def) 0)) (put seen nm t) seen)
+        (cons (cons entry-ok (cat "Pins model-constant exact Lean def & pin: " nm
+                                  (cond (dup " (DUPLICATE)") ((fx= (len exp-def) 0) " (UNKNOWN)") (t "")))) acc)))))
+
+;; Verifies all 25 pinned-constants in PureAlnGpuSm90aProofs.pins against live Alien values and boundary predicates.
+(def- check-all-pinned-constants ((pcs (list any))) -> (list (pair bool str))
+  (let* ((k-safe (mk-inplace-safe-kernel))
+         (v-tgt (pin-val pcs 'sm90a-target-code)) (v-nmin (pin-val pcs 'wgmma-n-min))
+         (v-nmax (pin-val pcs 'wgmma-n-max)) (v-nstp (pin-val pcs 'wgmma-n-step))
+         (v-dlim (pin-val pcs 'wgmma-desc-addr-limit)) (v-wait (pin-val pcs 'wgmma-max-wait-group))
+         (v-isa0 (pin-val pcs 'sm90a-min-ptx-isa-base)) (v-isa5 (pin-val pcs 'sm90a-min-ptx-isa-fp8-tma))
+         (v-subp (pin-val pcs 'hopper-subp-regs)) (v-scnt (pin-val pcs 'hopper-subp-count))
+         (v-rtot (pin-val pcs 'hopper-sm-regs-total)) (v-mcta (pin-val pcs 'hopper-max-ctas-per-sm))
+         (v-mwrp (pin-val pcs 'hopper-max-warps-per-sm)) (v-mthr (pin-val pcs 'hopper-max-threads-per-cta))
+         (v-wgt (pin-val pcs 'hopper-warpgroup-threads)) (v-srlo (pin-val pcs 'setmaxnreg-min))
+         (v-srhi (pin-val pcs 'setmaxnreg-max)) (v-srst (pin-val pcs 'setmaxnreg-step))
+         (v-bid (pin-val pcs 'max-barrier-id)) (v-mask (pin-val pcs 'full-warp-mask))
+         (v-trlo (pin-val pcs 'tma-rank-min)) (v-trhi (pin-val pcs 'tma-rank-max))
+         (v-smem (pin-val pcs 'hopper-smem-optin-max)) (v-tier (pin-val pcs 'v1-route-tier-count))
+         (v-i64m (pin-val pcs 'max-i64-extent)))
+    (list
+      (cons (fx= (length pcs) 25) (cat "Pins: pinned-constants count == 25 (got " (str (length pcs)) ")"))
+      (cons (and (fixnump v-tgt) (fx= v-tgt 4) (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90a 128)
+                 (not (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90 128))) "Pins[1]: sm90a-target-code (4 -> sm_90a exclusive)")
+      (cons (and (fixnump v-nmin) (not (null (gv90/wgmma-shape-dims (sym (cat "m64n" (str v-nmin) "k16")))))
+                 (null (gv90/wgmma-shape-dims (sym (cat "m64n" (str (fx- v-nmin 1)) "k16"))))) "Pins[2]: wgmma-n-min boundary matches gv90/wgmma-shape-dims")
+      (cons (and (fixnump v-nmax) (not (null (gv90/wgmma-shape-dims (sym (cat "m64n" (str v-nmax) "k16")))))
+                 (null (gv90/wgmma-shape-dims (sym (cat "m64n" (str (fx+ v-nmax 8)) "k16"))))) "Pins[3]: wgmma-n-max boundary matches gv90/wgmma-shape-dims")
+      (cons (and (fixnump v-nstp) (not (null (gv90/wgmma-shape-dims (sym (cat "m64n" (str (fx+ 8 v-nstp)) "k16")))))
+                 (null (gv90/wgmma-shape-dims (sym (cat "m64n" (str (fx+ 8 (fx- v-nstp 1))) "k16"))))) "Pins[4]: wgmma-n-step boundary matches gv90/wgmma-shape-dims")
+      (cons (and (fixnump v-dlim) (gv90/verify-wgmma-desc-p (fx- v-dlim 16) 0 128 0 'none)
+                 (not (gv90/verify-wgmma-desc-p v-dlim 0 128 0 'none))) "Pins[5]: wgmma-desc-addr-limit boundary matches gv90/verify-wgmma-desc-p")
+      (cons (and (fixnump v-wait) (gv90/verify-wgmma-ownership-p 0 v-wait v-wait 0 nil nil nil)
+                 (not (gv90/verify-wgmma-ownership-p 0 (fx+ v-wait 1) (fx+ v-wait 1) 0 nil nil nil))) "Pins[6]: wgmma-max-wait-group boundary matches gv90/verify-wgmma-ownership-p")
+      (cons (and (fixnump v-isa0) (fx= v-isa0 (pe90/sm90a-min-ptx-version-code (mk-k1-bf16-ss)))) "Pins[7]: sm90a-min-ptx-isa-base == pe90/sm90a-min-ptx-version-code(K1)")
+      (cons (and (fixnump v-isa5) (fx= v-isa5 (pe90/sm90a-min-ptx-version-code (mk-k3-fp8-tma-wgmma)))) "Pins[8]: sm90a-min-ptx-isa-fp8-tma == pe90/sm90a-min-ptx-version-code(K3)")
+      (cons (and (fixnump v-subp) (fx= v-subp (gb90/hopper-regs-per-subp))) "Pins[9]: hopper-subp-regs == gb90/hopper-regs-per-subp (16384)")
+      (cons (and (fixnump v-scnt) (fx= v-scnt (gb90/hopper-subpartitions))) "Pins[10]: hopper-subp-count == gb90/hopper-subpartitions (4)")
+      (cons (and (fixnump v-rtot) (fx= v-rtot (fx* (gb90/hopper-regs-per-subp) (gb90/hopper-subpartitions)))) "Pins[11]: hopper-sm-regs-total == regs-per-subp * subpartitions (65536)")
+      (cons (and (fixnump v-mcta) (fx= v-mcta (gb90/hopper-ctas-per-sm 24 32))) "Pins[12]: hopper-max-ctas-per-sm == gb90/hopper-ctas-per-sm(24, 32) (32)")
+      (cons (and (fixnump v-mwrp) (fx= v-mwrp (fx* (gb90/hopper-ctas-per-sm 24 128) 4))) "Pins[13]: hopper-max-warps-per-sm == ctas(24, 128) * 4 (64)")
+      (cons (and (fixnump v-mthr) (fx> (gb90/hopper-ctas-per-sm 32 v-mthr) 0)
+                 (fx= (gb90/hopper-ctas-per-sm 32 (fx+ v-mthr 1)) 0)) "Pins[14]: hopper-max-threads-per-cta boundary matches gb90/hopper-ctas-per-sm")
+      (cons (and (fixnump v-wgt) (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90a v-wgt)
+                 (not (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90a (fx- v-wgt 32)))) "Pins[15]: hopper-warpgroup-threads boundary matches gv90/verify-wgmma-form-p")
+      (cons (and (fixnump v-srlo) (gv90/verify-setmaxnreg-op-p 'dec v-srlo 128 nil nil nil)
+                 (not (gv90/verify-setmaxnreg-op-p 'dec (fx- v-srlo 8) 128 nil nil nil))) "Pins[16]: setmaxnreg-min boundary matches gv90/verify-setmaxnreg-op-p")
+      (cons (and (fixnump v-srhi) (gv90/verify-setmaxnreg-op-p 'inc v-srhi 128 nil nil nil)
+                 (not (gv90/verify-setmaxnreg-op-p 'inc (fx+ v-srhi 8) 128 nil nil nil))) "Pins[17]: setmaxnreg-max boundary matches gv90/verify-setmaxnreg-op-p")
+      (cons (and (fixnump v-srst) (gv90/verify-setmaxnreg-op-p 'dec (fx+ 24 v-srst) 128 nil nil nil)
+                 (not (gv90/verify-setmaxnreg-op-p 'dec (fx+ 24 (fx- v-srst 1)) 128 nil nil nil))) "Pins[18]: setmaxnreg-step boundary matches gv90/verify-setmaxnreg-op-p")
+      (cons (and (fixnump v-bid) (gv90/verify-bar-cta-p (fx- v-bid 1) 128 128 t)
+                 (not (gv90/verify-bar-cta-p v-bid 128 128 t))) "Pins[19]: max-barrier-id exclusive boundary matches gv90/verify-bar-cta-p")
+      (cons (and (numberp v-mask) (gv90/verify-warp-collective-uniform-p v-mask 32 nil)
+                 (not (gv90/verify-warp-collective-uniform-p (- v-mask 1) 32 nil))) "Pins[20]: full-warp-mask matches gv90/verify-warp-collective-uniform-p")
+      (cons (and (fixnump v-trlo) (gv90/verify-tma-mbar-p v-trlo t t 1024 1024 1 1 t t)
+                 (not (gv90/verify-tma-mbar-p (fx- v-trlo 1) t t 1024 1024 1 1 t t))) "Pins[21]: tma-rank-min boundary matches gv90/verify-tma-mbar-p")
+      (cons (and (fixnump v-trhi) (gv90/verify-tma-mbar-p v-trhi t t 1024 1024 1 1 t t)
+                 (not (gv90/verify-tma-mbar-p (fx+ v-trhi 1) t t 1024 1024 1 1 t t))) "Pins[22]: tma-rank-max boundary matches gv90/verify-tma-mbar-p")
+      (cons (and (fixnump v-smem) (fx= v-smem (gb90/hopper-max-smem-optin))) "Pins[23]: hopper-smem-optin-max == gb90/hopper-max-smem-optin (232448)")
+      (cons (and (fixnump v-tier) (fx= v-tier (gv90/v1-route-tier nil nil nil nil))) "Pins[24]: v1-route-tier-count == default gv90/v1-route-tier (5)")
+      (cons (and (numberp v-i64m)
+                 (let ((q (/ v-i64m 16)) (r (mod v-i64m 16)))
+                   (and (gv90/verify-in-place-and-phys-alias-p k-safe 1 1 r q 1 16 1 2 0 1 1 1 t)
+                        (not (gv90/verify-in-place-and-phys-alias-p k-safe 1 1 (+ r 1) q 1 16 1 2 0 1 1 1 t)))))
+            "Pins[25]: max-i64-extent boundary matches gv90/verify-in-place-and-phys-alias-p"))))
+
+;; Verifies PureAlnGpuSm90aProofs.pins SHA-256, strict unique schema, lean-version, paths, & constants.
+(def- collect-pins-checks! ((actual-lean-ver str) (has-lean bool)) -> (list (pair bool str)) !fs-ro
+  (let* ((pins-path "bench/verify/ml/PureAlnGpuSm90aProofs.pins")
+         (lean-path "bench/verify/ml/PureAlnGpuSm90aProofs.lean")
+         (lean-raw (read-file lean-path)) (lean-lf (normalize-lf lean-raw 0 (len lean-raw) nil))
+         (live-sha (s/bytes-to-hex (sha256 lean-lf)))
+         (parsed (parse-lisp (read-file pins-path)))
+         (root (if (and (pairp parsed) (null (cdr parsed)) (pairp (car parsed))
+                        (eq (car (car parsed)) 'pure-aln-gpu-sm90a-pin))
+                 (cdr (car parsed)) nil))
+         (schema-ok (and (not (null root)) (pins-schema-ok-p root (map))))
+         (e-lv (sexp-assoc 'lean-version root)) (e-sha (sexp-assoc 'prefix-sha256 root))
+         (e-lf (sexp-assoc 'lean-file root)) (e-vh (sexp-assoc 'vector-harness root))
+         (e-pc (sexp-assoc 'pinned-constants root)) (e-mc (sexp-assoc 'model-constants root))
+         (pin-ver (if (and (pairp e-lv) (pairp (cdr e-lv)) (stringp (nth 1 e-lv))) (nth 1 e-lv) ""))
+         (pin-sha (if (and (pairp e-sha) (pairp (cdr e-sha))) (nth 1 e-sha) ""))
+         (pin-lf (if (and (pairp e-lf) (pairp (cdr e-lf))) (nth 1 e-lf) ""))
+         (pin-vh (if (and (pairp e-vh) (pairp (cdr e-vh))) (nth 1 e-vh) ""))
+         (pcs (if (pairp e-pc) (cdr e-pc) nil)) (mcs (if (pairp e-mc) (cdr e-mc) nil))
+         (mc-tbl (expected-model-const-defs))
+         (thm-cnt (count-sub (cat "\n" lean-lf) "\ntheorem " 0 0))
+         (ver-ok (if has-lean
+                   (and (equal pin-ver "4.36.0") (lean-ver-ge-436-p actual-lean-ver)
+                        (fx= (car (parse-lean-maj-min pin-ver)) (car (parse-lean-maj-min actual-lean-ver))))
+                   (equal pin-ver "4.36.0"))))
+    (append
+      (list
+        (cons (not (null root)) "Pins: parsed pure-aln-gpu-sm90a-pin manifest")
+        (cons schema-ok "Pins: strict unique 6-key top-level clause schema (no duplicates or unknown keys)")
+        (cons ver-ok (cat "Pins: lean-version " pin-ver " == 4.36.0 & live lean "
+                          (if has-lean actual-lean-ver "(not run)") " (Lean 4.36+/4.37+)"))
+        (cons (equal pin-sha live-sha) (cat "Pins: live SHA-256 matches prefix-sha256 (" live-sha ")"))
+        (cons (fx= thm-cnt 97) (cat "Pins: PureAlnGpuSm90aProofs.lean theorem count == 97 (got " (str thm-cnt) ")"))
+        (cons (equal pin-lf lean-path) "Pins: lean-file points to PureAlnGpuSm90aProofs.lean")
+        (cons (equal pin-vh "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln")
+              "Pins: vector-harness points to pure_aln_gpu_sm90a_bridge_test.aln")
+        (cons (and (pairp mcs) (fx= (length mcs) (length mc-tbl)))
+              (cat "Pins: model-constants count == " (str (length mc-tbl)) " (got " (str (length mcs)) ")")))
+      (append (check-all-pinned-constants pcs) (check-model-constants mcs pcs lean-lf mc-tbl (map) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Kernel construction helpers
+;; ---------------------------------------------------------------------------
+
+;; Constructs a compact GirKernel with by=1, bz=1, and no extra launch metadata.
+(def- mk-k ((name str) (ps any) (bx i64) (smems any) (body (list any))) -> ir/GirKernel
+  (ir/make-girkernel name ps bx 1 1 smems nil nil body))
+
+;; Constructs compact literal, coordinate predicate, and Oracle 1 fixture helpers.
+(def- u0 () -> any (ir/e-lit 'u32 0))
+
+;; Constructs an i32 literal 0 expression.
+(def- i0 () -> any (ir/e-lit 'i32 0))
+
+;; Constructs a u32 literal n expression.
+(def- u32 ((n i64)) -> any (ir/e-lit 'u32 n))
+
+;; Constructs an i32 literal n expression.
+(def- i32 ((n i64)) -> any (ir/e-lit 'i32 n))
+
+;; Constructs boolean predicate tid.x < n.
+(def- tid-lt ((n i64)) -> any (ir/e-binop 'bool 'lt (ir/e-coord 'tid-x) (i32 n)))
+
+;; Constructs boolean predicate tid.x >= n.
+(def- tid-ge ((n i64)) -> any (ir/e-binop 'bool 'ge (ir/e-coord 'tid-x) (i32 n)))
+
+;; Constructs boolean predicate tid.x == n.
+(def- tid-eq ((n i64)) -> any (ir/e-binop 'bool 'eq (ir/e-coord 'tid-x) (i32 n)))
+
+;; Constructs boolean predicate bid.x == n.
+(def- bid-eq ((n i64)) -> any (ir/e-binop 'bool 'eq (ir/e-coord 'bid-x) (i32 n)))
+
+;; Builds a BF16 SS m64n64k16 WGMMA statement over accumulator prefix pfx and descriptors da-nm/db-nm.
+(def- mk-mma64 ((pfx str) (da-nm str) (db-nm str)) -> any
+  (ir/s-wgmma-mma-async 'ss 'm64n64k16 'f32 'bf16 'bf16 (mk-reg-names pfx 32)
+                        (ir/e-var 'u64 da-nm) (ir/e-var 'u64 db-nm) 1 1 1 0 0))
+
+;; Returns t iff wgmma.fence.sync.aligned; precedes wgmma.mma_async with zero mov.b32 between them.
+(def- no-mov-b32-in-fence-window-p ((ptx str)) -> bool
+  (let* ((f (string-find ptx "wgmma.fence.sync.aligned;" 0))
+         (m (if (fx>= f 0) (string-find ptx "wgmma.mma_async" f) -1)))
+    (and (fx>= f 0) (fx> m f) (not (has-sub-p (sub ptx f m) "mov.b32")))))
+
+;; Extracts the full line containing needle inside txt, or "" if absent.
+(def- extract-line-with ((txt str) (needle str)) -> str
+  (let ((pos (string-find txt needle 0)))
+    (if (fx< pos 0)
+      ""
+      (let* ((nl (string-find txt "\n" pos))
+             (end (if (fx< nl 0) (len txt) nl))
+             (pre (sub txt 0 pos))
+             (pn (len pre))
+             (st (let ((idx (string-find pre "\n" 0)))
+                   (if (fx< idx 0) 0 (find-last-nl pre idx pn)))))
+        (sub txt st end)))))
+
+;; Finds the index just after the last newline in s starting from first-nl.
+(def- find-last-nl ((s str) (cur i64) (n i64)) -> i64
+  (let ((nxt (string-find s "\n" (fx+ cur 1))))
+    (if (fx< nxt 0) (fx+ cur 1) (find-last-nl s nxt n))))
+
+;; Returns t iff mut differs from orig and Oracle 2 rejects mut.
+(def- o2-err-p ((orig str) (mut str)) -> bool
+  (and (not (equal mut orig)) (eq (car (gv90/verify-lowered-sm90a-ptx mut)) 'err)))
+
+;; Packs one Oracle 1 differential parity fixture tuple (label lean-expr alien-val expected-val).
+(def- o1 ((lbl str) (ex str) (av any) (ev any)) -> (list any) (list lbl ex av ev))
+
+;; Constructs single-lane thread-0 predicate let statement.
+(def- mk-is-t0 () -> any
+  (ir/s-let "is_t0" 'bool (tid-eq 0)))
+
+;; Wraps statement list ss inside an elected thread-0 guard (if is_t0).
+(def- if-t0 ((ss (list any))) -> any
+  (ir/s-if (ir/e-var 'bool "is_t0") ss nil nil))
+
+;; Builds elected mbarrier init + cluster init fence + CTA sync sequence for mb[0].
+(def- mk-tma-init-seq ((cnt i64)) -> (list any)
+  (list (mk-is-t0) (if-t0 (list (ir/s-mbar-init "mb" (u0) cnt))) (ir/s-mbar-fence-init) (ir/s-sync)))
+
+;; Builds mbarrier try-wait (phase 0) + CTA sync + elected invalidation tail for mb[0].
+(def- mbar-end0 () -> (list any)
+  (list (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-sync) (if-t0 (list (ir/s-mbar-inval "mb" (u0))))))
+
+;; Builds Cluster DSM mbarrier try-wait + cluster barrier exit + elected invalidation tail for mb[0].
+(def- dsm-end0 () -> (list any)
+  (list (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-cluster-arrive) (ir/s-cluster-wait)
+        (if-t0 (list (ir/s-mbar-inval "mb" (u0))))))
+
+;; Builds a sw128 SBO=1024 WGMMA descriptor s-let binding nm over SMEM sn at offset 0.
+(def- mk-desc-let ((nm str) (sn str)) -> any
+  (ir/s-let nm 'u64 (ir/e-wgmma-desc sn (u0) 128 1024 'sw128)))
+
+;; Builds a BF16 SS m64n16k16 WGMMA statement over accumulator prefix pfx and descriptors da-nm/db-nm.
+(def- mk-mma16 ((pfx str) (da-nm str) (db-nm str)) -> any
+  (ir/s-wgmma-mma-async 'ss 'm64n16k16 'f32 'bf16 'bf16 (mk-reg-names pfx 8)
+                        (ir/e-var 'u64 da-nm) (ir/e-var 'u64 db-nm) 1 1 1 0 0))
+
+;; Builds race-free peer CTA rank (cluster_ctarank ^ 1) and remote DSM/mbarrier mapa addresses.
+(def- mk-peer-rank-stmts () -> (list any)
+  (list (ir/s-let "peer_rank" 'u32 (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (ir/e-lit 'u32 1)))
+        (ir/s-let "peer_dst" 'u32 (ir/e-mapa-cluster "dsm" (u0) (ir/e-var 'u32 "peer_rank")))
+        (ir/s-let "peer_mb" 'u32 (ir/e-mapa-cluster "mb" (u0) (ir/e-var 'u32 "peer_rank")))))
+
+;; Generates variable names pfx0, pfx1, ..., pfx(n-1) in ascending order.
+(def- mk-reg-names-go ((pfx str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-reg-names-go pfx (fx+ i 1) n (cons (cat pfx (str i)) acc))))
+
+;; Returns n local variable names prefixed with pfx.
+(def- mk-reg-names ((pfx str) (n i64)) -> (list str)
+  (mk-reg-names-go pfx 0 n nil))
+
+;; Generates s-let declarations for n local variables of type ty initialized to init-e.
+(def- mk-let-regs-go ((pfx str) (i i64) (n i64) (ty sym) (init-e any) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-let-regs-go pfx (fx+ i 1) n ty init-e
+                    (cons (ir/s-let (cat pfx (str i)) ty init-e) acc))))
+
+;; Returns n s-let statements initializing pfx0..pfx(n-1) to init-e.
+(def- mk-let-regs ((pfx str) (n i64) (ty sym) (init-e any)) -> (list any)
+  (mk-let-regs-go pfx 0 n ty init-e nil))
+
+;; Builds a bijective 1:1 global elementwise kernel proven :in-place-safe.
+(def- mk-inplace-safe-kernel () -> ir/GirKernel
+  (let* ((p-in (ir/make-girparam "in" 'slice-ro 'f32))
+         (p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (gid (ir/e-binop 'i32 'add
+                          (ir/e-binop 'i32 'mul (ir/e-coord 'bid-x) (ir/e-coord 'bdim-x))
+                          (ir/e-coord 'tid-x))))
+    (ir/make-girkernel "k_ip_safe_sm90a" (list p-in p-out) 128 1 1 nil nil nil
+      (list (ir/s-let "g" 'i32 gid)
+            (ir/s-let "v" 'f32 (ir/e-load-global 'f32 "in" (ir/e-var 'i32 "g")))
+            (ir/s-store-global "out" 'f32 (ir/e-var 'i32 "g") (ir/e-var 'f32 "v"))))))
+
+;; Builds a non-injective constant-index kernel that is NOT :in-place-safe.
+(def- mk-inplace-unsafe-kernel () -> ir/GirKernel
+  (let ((p-in (ir/make-girparam "in" 'slice-ro 'f32))
+        (p-out (ir/make-girparam "out" 'slice-mut 'f32)))
+    (ir/make-girkernel "k_ip_unsafe_sm90a" (list p-in p-out) 128 1 1 nil nil nil
+      (list (ir/s-let "v" 'f32 (ir/e-load-global 'f32 "in" (ir/e-lit 'i32 0)))
+            (ir/s-store-global "out" 'f32 (ir/e-lit 'i32 0) (ir/e-var 'f32 "v"))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Oracle 1 -- Live Lean 4 #eval Differential Bridge (100 vectors, H1..H6)
+;; ---------------------------------------------------------------------------
+
+;; Builds Bucket H1 Oracle 1 fixtures: WGMMA form legality, transpose rules, acc regs, & 64-bit descriptor packing.
+(def- mk-o1-h1-fixtures () -> (list any)
+  (let* ((d128 (cdr (pe90/wgmma-desc-encode-u64 1024 256 1024 3 'sw128)))
+         (d64 (cdr (pe90/wgmma-desc-encode-u64 64 128 512 5 'sw64)))
+         (d32 (cdr (pe90/wgmma-desc-encode-u64 32 64 256 7 'sw32))))
+    (list
+      (o1 "H1_01_pos_bf16_ss_m64n64k16" "wgmmaFormValid 0 64 16 5 1 1 4 128" (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90a 128) t)
+      (o1 "H1_02_pos_f16_rs_m64n16k16_f16acc" "wgmmaFormValid 1 16 16 0 0 0 4 256" (gv90/verify-wgmma-form-p 'rs 'm64n16k16 'f16 'f16 'f16 'sm_90a 256) t)
+      (o1 "H1_03_pos_fp8_e4m3_e5m2_ss_k32" "wgmmaFormValid 0 32 32 5 3 4 4 128" (gv90/verify-wgmma-form-p 'ss 'm64n32k32 'f32 'e4m3 'e5m2 'sm_90a 128) t)
+      (o1 "H1_04_pos_tf32_ss_m64n64k8" "wgmmaFormValid 0 64 8 5 2 2 4 128" (gv90/verify-wgmma-form-p 'ss 'm64n64k8 'f32 'tf32 'tf32 'sm_90a 128) t)
+      (o1 "H1_05_neg_target_sm80" "wgmmaFormValid 0 64 16 5 1 1 0 128" (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_80 128) nil)
+      (o1 "H1_06_neg_target_sm90_unsuffixed" "wgmmaFormValid 0 64 16 5 1 1 3 128" (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90 128) nil)
+      (o1 "H1_07_neg_non128_ntid_96" "wgmmaFormValid 0 64 16 5 1 1 4 96" (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f32 'bf16 'bf16 'sm_90a 96) nil)
+      (o1 "H1_08_neg_bf16_f16_acc_invalid" "wgmmaFormValid 0 64 16 0 1 1 4 128" (gv90/verify-wgmma-form-p 'ss 'm64n64k16 'f16 'bf16 'bf16 'sm_90a 128) nil)
+      (o1 "H1_09_exact_acc_reg_count_f32" "wgmmaAccRegCount 64 5" (gv90/wgmma-acc-reg-count 'm64n64k16 'f32) 32)
+      (o1 "H1_10_exact_acc_reg_count_f16" "wgmmaAccRegCount 16 0" (gv90/wgmma-acc-reg-count 'm64n16k16 'f16) 4)
+      (o1 "H1_11_pos_desc_valid_sw128" "wgmmaDescValid 1024 128 1024 3 1" (gv90/verify-wgmma-desc-p 1024 128 1024 3 'sw128) t)
+      (o1 "H1_12_neg_desc_sw128_sbo_too_small" "wgmmaDescValid 0 128 64 0 1" (gv90/verify-wgmma-desc-p 0 128 64 0 'sw128) nil)
+      (o1 "H1_13_exact_desc_encode_lo_sw128" "wgmmaDescEncodeLo 1024 256" (num/u64-lo d128) 1048640)
+      (o1 "H1_14_exact_desc_encode_hi_sw128" "wgmmaDescEncodeHi 1024 3 1" (num/u64-hi d128) 1074135104)
+      (o1 "H1_15_exact_desc_encode_hi_sw64" "wgmmaDescEncodeHi 512 5 2" (num/u64-hi d64) 2148139040)
+      (o1 "H1_16_exact_desc_encode_hi_sw32" "wgmmaDescEncodeHi 256 7 3" (num/u64-hi d32) 3222142992)
+      (o1 "H1_17_pos_trans_ss_f16_1_1" "wgmmaTransValid 0 16 1 1" (gv90/verify-wgmma-trans-p 'ss 'm64n64k16 1 1) t)
+      (o1 "H1_18_pos_trans_rs_f16_0_1" "wgmmaTransValid 1 16 0 1" (gv90/verify-wgmma-trans-p 'rs 'm64n64k16 0 1) t)
+      (o1 "H1_19_neg_trans_rs_f16_1_0" "wgmmaTransValid 1 16 1 0" (gv90/verify-wgmma-trans-p 'rs 'm64n64k16 1 0) nil)
+      (o1 "H1_20_neg_trans_fp8_1_0" "wgmmaTransValid 0 32 1 0" (gv90/verify-wgmma-trans-p 'ss 'm64n32k32 1 0) nil)
+      (o1 "H1_21_neg_trans_fp8_0_1" "wgmmaTransValid 0 32 0 1" (gv90/verify-wgmma-trans-p 'ss 'm64n32k32 0 1) nil)
+      (o1 "H1_22_neg_trans_tf32_1_0" "wgmmaTransValid 0 8 1 0" (gv90/verify-wgmma-trans-p 'ss 'm64n64k8 1 0) nil)
+      (o1 "H1_23_neg_trans_tf32_0_1" "wgmmaTransValid 0 8 0 1" (gv90/verify-wgmma-trans-p 'ss 'm64n64k8 0 1) nil)
+      (o1 "H1_24_pos_trans_fp8_0_0" "wgmmaTransValid 0 32 0 0" (gv90/verify-wgmma-trans-p 'ss 'm64n32k32 0 0) t)
+      (o1 "H1_25_neg_trans_invalid_mode" "wgmmaTransValid 2 16 0 0" (gv90/verify-wgmma-trans-p 'invalid 'm64n64k16 0 0) nil))))
+
+;; Builds Bucket H2 Oracle 1 fixtures: proxy-fence handoff, SMEM proxy FSM, WGMMA reg-fence, & ownership.
+(def- mk-o1-h2-fixtures () -> (list any)
+  (list
+    (o1 "H2_01_pos_proxy_two_sided" "proxyHandoffValid true true true true false true" (gv90/verify-proxy-handoff-p t t t t nil t) t)
+    (o1 "H2_02_neg_proxy_missing_prod_fence" "proxyHandoffValid true false true true false true" (gv90/verify-proxy-handoff-p t nil t t nil t) nil)
+    (o1 "H2_03_neg_proxy_consumer_only_fence" "proxyHandoffValid true false true true true true" (gv90/verify-proxy-handoff-p t nil t t t t) nil)
+    (o1 "H2_04_neg_proxy_missing_release" "proxyHandoffValid true true false true true true" (gv90/verify-proxy-handoff-p t t nil t t t) nil)
+    (o1 "H2_05_pos_reg_fence_clean" "wgmmaRegFenceValid true false false false true" (gv90/verify-wgmma-reg-fence-p t nil nil nil t) t)
+    (o1 "H2_06_neg_reg_fence_ord_read_unfenced" "wgmmaRegFenceValid true true false false true" (gv90/verify-wgmma-reg-fence-p t t nil nil t) nil)
+    (o1 "H2_07_neg_reg_fence_ord_write_unfenced" "wgmmaRegFenceValid true false true false true" (gv90/verify-wgmma-reg-fence-p t nil t nil t) nil)
+    (o1 "H2_08_neg_reg_fence_rs_access_unfenced" "wgmmaRegFenceValid true false false true true" (gv90/verify-wgmma-reg-fence-p t nil nil t t) nil)
+    (o1 "H2_09_neg_reg_fence_mixed_shape" "wgmmaRegFenceValid true false false false false" (gv90/verify-wgmma-reg-fence-p t nil nil nil nil) nil)
+    (o1 "H2_10_pos_ownership_wait0_drained" "wgmmaOwnershipValid 2 2 0 0 false false false" (gv90/verify-wgmma-ownership-p 2 2 0 0 nil nil nil) t)
+    (o1 "H2_11_neg_ownership_uncommitted" "wgmmaOwnershipValid 1 2 0 1 false false false" (gv90/verify-wgmma-ownership-p 1 2 0 1 nil nil nil) nil)
+    (o1 "H2_12_neg_ownership_smem_overwrite" "wgmmaOwnershipValid 1 2 0 0 true false false" (gv90/verify-wgmma-ownership-p 1 2 0 0 t nil nil) nil)
+    (o1 "H2_13_pos_ownership_wait7_boundary" "wgmmaOwnershipValid 0 7 7 0 false false false" (gv90/verify-wgmma-ownership-p 0 7 7 0 nil nil nil) t)
+    (o1 "H2_14_neg_ownership_wait8_oob" "wgmmaOwnershipValid 0 8 8 0 false false false" (gv90/verify-wgmma-ownership-p 0 8 8 0 nil nil nil) nil)
+    (o1 "H2_15_exact_proxy_fsm_consumer_only_state" "smemProxyRun 0 [0, 2, 1]" (smem-proxy-run 0 '(0 2 1)) 4)
+    (o1 "H2_16_neg_proxy_fsm_consumer_only_read" "smemProxyCanAsyncRead (smemProxyRun 0 [0, 2, 1])" (gv90/smem-proxy-can-async-read-p (smem-proxy-run 0 '(0 2 1))) nil)
+    (o1 "H2_17_exact_proxy_fsm_producer_handoff_state" "smemProxyRun 0 [0, 1, 2]" (smem-proxy-run 0 '(0 1 2)) 3)
+    (o1 "H2_18_pos_proxy_fsm_producer_handoff_read" "smemProxyCanAsyncRead (smemProxyRun 0 [0, 1, 2])" (gv90/smem-proxy-can-async-read-p (smem-proxy-run 0 '(0 1 2))) t)
+    (o1 "H2_19_exact_proxy_fsm_fenced_no_release_state" "smemProxyRun 0 [0, 1]" (smem-proxy-run 0 '(0 1)) 2)
+    (o1 "H2_20_neg_proxy_fsm_fenced_no_release_read" "smemProxyCanAsyncRead (smemProxyRun 0 [0, 1])" (gv90/smem-proxy-can-async-read-p (smem-proxy-run 0 '(0 1))) nil)
+    (o1 "H2_21_exact_proxy_fsm_second_store_state" "smemProxyRun 0 [0, 1, 2, 0]" (smem-proxy-run 0 '(0 1 2 0)) 1)
+    (o1 "H2_22_neg_proxy_fsm_second_store_read" "smemProxyCanAsyncRead (smemProxyRun 0 [0, 1, 2, 0])" (gv90/smem-proxy-can-async-read-p (smem-proxy-run 0 '(0 1 2 0))) nil)
+    (o1 "H2_23_exact_proxy_step_0_3" "smemProxyStep 0 3" (gv90/smem-proxy-step 0 3) 0)
+    (o1 "H2_24_exact_proxy_step_1_3" "smemProxyStep 1 3" (gv90/smem-proxy-step 1 3) 4)
+    (o1 "H2_25_exact_proxy_step_2_3" "smemProxyStep 2 3" (gv90/smem-proxy-step 2 3) 4)
+    (o1 "H2_26_exact_proxy_step_3_3" "smemProxyStep 3 3" (gv90/smem-proxy-step 3 3) 3)
+    (o1 "H2_27_exact_proxy_step_4_3" "smemProxyStep 4 3" (gv90/smem-proxy-step 4 3) 4)))
+
+;; Builds Bucket H3 Oracle 1 fixtures: 4-subp occupancy, setmaxnreg op/ledger, bar.cta, & warp collectives.
+(def- mk-o1-h3-fixtures () -> (list any)
+  (list
+    (o1 "H3_01_exact_ctas_129_416" "hopperCtasPerSm 129 416" (gb90/hopper-ctas-per-sm 129 416) 0)
+    (o1 "H3_02_exact_ctas_176_320" "hopperCtasPerSm 176 320" (gb90/hopper-ctas-per-sm 176 320) 0)
+    (o1 "H3_03_exact_ctas_112_192" "hopperCtasPerSm 112 192" (gb90/hopper-ctas-per-sm 112 192) 2)
+    (o1 "H3_04_exact_ctas_128_256" "hopperCtasPerSm 128 256" (gb90/hopper-ctas-per-sm 128 256) 2)
+    (o1 "H3_05_pos_4subp_occ_fa3" "hopper4SubpOccupancyValid 168 24 384 1 40 232" (gb90/verify-hopper-4subp-occupancy-p 168 24 384 1 40 232) t)
+    (o1 "H3_06_neg_4subp_r_actual_gt_min_inc" "hopper4SubpOccupancyValid 168 24 384 1 40 160" (gb90/verify-hopper-4subp-occupancy-p 168 24 384 1 40 160) nil)
+    (o1 "H3_07_neg_4subp_r_actual_lt_max_dec" "hopper4SubpOccupancyValid 128 24 256 1 136 232" (gb90/verify-hopper-4subp-occupancy-p 128 24 256 1 136 232) nil)
+    (o1 "H3_08_neg_4subp_bad_residency_129_416" "hopper4SubpOccupancyValid 129 24 416 1 40 232" (gb90/verify-hopper-4subp-occupancy-p 129 24 416 1 40 232) nil)
+    (o1 "H3_09_pos_setmaxnreg_op_dec" "setmaxnregOpValid 0 40 128 false false false" (gv90/verify-setmaxnreg-op-p 'dec 40 128 nil nil nil) t)
+    (o1 "H3_10_neg_setmaxnreg_96_threads" "setmaxnregOpValid 1 232 96 false false false" (gv90/verify-setmaxnreg-op-p 'inc 232 96 nil nil nil) nil)
+    (o1 "H3_11_neg_setmaxnreg_regcount_228" "setmaxnregOpValid 1 228 128 false false false" (gv90/verify-setmaxnreg-op-p 'inc 228 128 nil nil nil) nil)
+    (o1 "H3_12_neg_setmaxnreg_maxnreg_coexist" "setmaxnregOpValid 0 40 128 true false false" (gv90/verify-setmaxnreg-op-p 'dec 40 128 t nil nil) nil)
+    (o1 "H3_13_neg_setmaxnreg_unsynced_double" "setmaxnregOpValid 1 232 128 false true false" (gv90/verify-setmaxnreg-op-p 'inc 232 128 nil t nil) nil)
+    (o1 "H3_14_pos_setmaxnreg_ledger_fa3" "setmaxnregLedgerValid 168 384 1 128 40 256 232" (gv90/verify-setmaxnreg-ledger-p 168 384 1 128 40 256 232) t)
+    (o1 "H3_15_neg_setmaxnreg_ledger_overclaim" "setmaxnregLedgerValid 168 384 1 128 40 256 240" (gv90/verify-setmaxnreg-ledger-p 168 384 1 128 40 256 240) nil)
+    (o1 "H3_16_pos_bar_cta_valid" "barCtaValid 1 128 384 true" (gv90/verify-bar-cta-p 1 128 384 t) t)
+    (o1 "H3_17_neg_bar_cta_non_warp_aligned" "barCtaValid 1 48 384 true" (gv90/verify-bar-cta-p 1 48 384 t) nil)
+    (o1 "H3_18_neg_shfl_half_warp_mask" "warpCollectiveUniformValid 65535 16 false" (gv90/verify-warp-collective-uniform-p 65535 16 nil) nil)
+    (o1 "H3_19_neg_shfl_divergent_ctrl" "warpCollectiveUniformValid 4294967295 32 true" (gv90/verify-warp-collective-uniform-p 4294967295 32 t) nil)
+    (o1 "H3_20_pos_4subp_zero_dec_inc" "hopper4SubpOccupancyValid 128 1 128 1 0 0" (gb90/verify-hopper-4subp-occupancy-p 128 1 128 1 0 0) t)
+    (o1 "H3_21_neg_4subp_non_mult8_dec" "hopper4SubpOccupancyValid 128 1 128 1 30 0" (gb90/verify-hopper-4subp-occupancy-p 128 1 128 1 30 0) nil)
+    (o1 "H3_22_neg_4subp_non_mult8_inc" "hopper4SubpOccupancyValid 128 1 128 1 0 130" (gb90/verify-hopper-4subp-occupancy-p 128 1 128 1 0 130) nil)
+    (o1 "H3_23_pos_setmaxnreg_ledger_zero_roles" "setmaxnregLedgerValid 168 384 1 0 0 0 0" (gv90/verify-setmaxnreg-ledger-p 168 384 1 0 0 0 0) t)
+    (o1 "H3_24_neg_setmaxnreg_ledger_inc_without_dec" "setmaxnregLedgerValid 168 384 1 0 0 128 256" (gv90/verify-setmaxnreg-ledger-p 168 384 1 0 0 128 256) nil)))
+
+;; Builds Bucket H4 & H5 Oracle 1 fixtures: TMA, mbarrier, store visibility, Cluster DSM, swizzle, & SMEM.
+(def- mk-o1-h4-h5-fixtures () -> (list any)
+  (list
+    (o1 "H4_01_pos_tma_mbar_2d" "tmaMbarValid 2 true true 4096 4096 1 1 true true" (gv90/verify-tma-mbar-p 2 t t 4096 4096 1 1 t t) t)
+    (o1 "H4_02_neg_tma_mbar_expect_tx_mismatch" "tmaMbarValid 2 true true 4096 2048 1 1 true true" (gv90/verify-tma-mbar-p 2 t t 4096 2048 1 1 t t) nil)
+    (o1 "H4_03_neg_tma_mbar_missing_fence_init" "tmaMbarValid 3 true false 4096 4096 1 1 true true" (gv90/verify-tma-mbar-p 3 t nil 4096 4096 1 1 t t) nil)
+    (o1 "H4_04_neg_tma_store_read_only_for_peer" "tmaStoreVisValid true false true true" (gv90/verify-tma-store-visibility-p t nil t t) nil)
+    (o1 "H4_05_pos_tma_store_bulk_and_peer_fence" "tmaStoreVisValid false true true true" (gv90/verify-tma-store-visibility-p nil t t t) t)
+    (o1 "H4_06_pos_cluster_dsm_rank2" "clusterDsmValid true true true true false 2" (gv90/verify-cluster-dsm-p t t t t nil 2) t)
+    (o1 "H4_07_neg_cluster_dsm_missing_dest_mbar" "clusterDsmValid true true false true false 2" (gv90/verify-cluster-dsm-p t t nil t nil 2) nil)
+    (o1 "H4_08_neg_cluster_dsm_early_return_bypass" "clusterDsmValid true true true true true 4" (gv90/verify-cluster-dsm-p t t t t t 4) nil)
+    (o1 "H4_09_neg_tma_mbar_zero_tx_and_arr" "tmaMbarValid 2 true true 0 0 0 0 true true" (gv90/verify-tma-mbar-p 2 t t 0 0 0 0 t t) nil)
+    (o1 "H4_10_pos_tma_store_both_read_and_bulk_peer" "tmaStoreVisValid true true true true" (gv90/verify-tma-store-visibility-p t t t t) t)
+    (o1 "H5_01_exact_swizzle_atom_sw128" "hopperSwizzleAtom 1 5 3" (gb90/hopper-swizzle-atom 'sw128 5 3) 6)
+    (o1 "H5_02_exact_swizzle_atom_sw64" "hopperSwizzleAtom 2 7 2" (gb90/hopper-swizzle-atom 'sw64 7 2) 1)
+    (o1 "H5_03_exact_swizzle_atom_sw32" "hopperSwizzleAtom 3 3 1" (gb90/hopper-swizzle-atom 'sw32 3 1) 0)
+    (o1 "H5_04_pos_swizzle_involution_and_bijection"
+        "(hopperSwizzleAtom 1 5 (hopperSwizzleAtom 1 5 3) == 3 && hopperSwizzleAtom 2 3 (hopperSwizzleAtom 2 3 2) == 2 && hopperSwizzleAtom 3 1 (hopperSwizzleAtom 3 1 1) == 1)"
+        (and (gb90/verify-hopper-swizzle-bijection-p 'sw128 8 8)
+             (gb90/verify-hopper-swizzle-bijection-p 'sw64 8 8)
+             (gb90/verify-hopper-swizzle-bijection-p 'sw32 8 8)) t)
+    (o1 "H5_05_pos_smem_optin_232448" "hopperSmemOptinOk 232448" (<= 232448 (gb90/hopper-max-smem-optin)) t)
+    (o1 "H5_06_neg_smem_optin_232449" "hopperSmemOptinOk 232449" (<= 232449 (gb90/hopper-max-smem-optin)) nil)))
+
+;; Builds Bucket H6 Oracle 1 fixtures: PAG-5..PAG-7 route precedence, pre-staging, DLPack, & phys-alias.
+(def- mk-o1-h6-fixtures () -> (list any)
+  (let ((k-safe (mk-inplace-safe-kernel)) (k-unsafe (mk-inplace-unsafe-kernel)))
+    (list
+      (o1 "H6_01_pos_v1_route_tier1_retains_bind_streak" "v1RoutePrecedenceValid 1 true false false false true" (gv90/verify-v1-route-precedence-p 1 t nil nil nil t) t)
+      (o1 "H6_02_neg_v1_route_tier5_retires_bind_streak" "v1RoutePrecedenceValid 5 false false false false true" (gv90/verify-v1-route-precedence-p 5 nil nil nil nil t) nil)
+      (o1 "H6_03_exact_v1_route_tier4_cg_patch" "v1RouteTier false false false true" (gv90/v1-route-tier nil nil nil t) 4)
+      (o1 "H6_04_neg_prestaging_cross_stream_no_wait" "prestagingOrderValid 2 1 1 false" (gv90/verify-prestaging-order-p 2 1 1 nil) nil)
+      (o1 "H6_05_pos_prestaging_cross_stream_with_wait" "prestagingOrderValid 2 1 1 true" (gv90/verify-prestaging-order-p 2 1 1 t) t)
+      (o1 "H6_06_neg_prestaging_pending_syncing_unknown"
+          "(prestagingOrderValid 1 1 2 true || prestagingOrderValid 1 1 3 true || prestagingOrderValid 1 1 4 true)"
+          (or (gv90/verify-prestaging-order-p 1 1 2 t) (gv90/verify-prestaging-order-p 1 1 3 t) (gv90/verify-prestaging-order-p 1 1 4 t)) nil)
+      (o1 "H6_07_pos_dlpack_retire_clean" "dlpackRetireValid 0 true true false false true 1" (gv90/verify-dlpack-retire-p 0 t t nil nil t 1) t)
+      (o1 "H6_08_neg_dlpack_retire_fork_exit_lock_cb2"
+          "(dlpackRetireValid 0 true true true false true 1 || dlpackRetireValid 0 true true false true true 1 || dlpackRetireValid 0 true true false false false 1 || dlpackRetireValid 0 true true false false true 2)"
+          (or (gv90/verify-dlpack-retire-p 0 t t t nil t 1) (gv90/verify-dlpack-retire-p 0 t t nil t t 1)
+              (gv90/verify-dlpack-retire-p 0 t t nil nil nil 1) (gv90/verify-dlpack-retire-p 0 t t nil nil t 2)) nil)
+      (o1 "H6_09_pos_inplace_exact_alias_safe_kernel" "inPlacePhysAliasValid 1 77 0 64 1 4 1 77 0 64 1 4 true false"
+          (gv90/verify-in-place-and-phys-alias-p k-safe 1 77 0 64 1 4 1 77 0 64 1 4 nil) t)
+      (o1 "H6_10_neg_inplace_exact_alias_unsafe_kernel" "inPlacePhysAliasValid 1 77 0 64 1 4 1 77 0 64 1 4 false false"
+          (gv90/verify-in-place-and-phys-alias-p k-unsafe 1 77 0 64 1 4 1 77 0 64 1 4 nil) nil)
+      (o1 "H6_11_neg_inplace_shifted_overlap_and_unknown_dom"
+          "(inPlacePhysAliasValid 1 77 0 64 1 4 1 77 16 64 1 4 true false || inPlacePhysAliasValid 2 77 0 64 1 4 1 77 512 64 1 4 true false)"
+          (or (gv90/verify-in-place-and-phys-alias-p k-safe 1 77 0 64 1 4 1 77 16 64 1 4 nil)
+              (gv90/verify-in-place-and-phys-alias-p k-safe 2 77 0 64 1 4 1 77 512 64 1 4 nil)) nil)
+      (o1 "H6_12_neg_v1_route_tier2_rejects_bind_streak" "v1RoutePrecedenceValid 2 false true false false true" (gv90/verify-v1-route-precedence-p 2 nil t nil nil t) nil)
+      (o1 "H6_13_neg_v1_route_tier3_rejects_bind_streak" "v1RoutePrecedenceValid 3 false false true false true" (gv90/verify-v1-route-precedence-p 3 nil nil t nil t) nil)
+      (o1 "H6_14_neg_v1_route_tier4_rejects_bind_streak" "v1RoutePrecedenceValid 4 false false false true true" (gv90/verify-v1-route-precedence-p 4 nil nil nil t t) nil))))
+
+;; Concatenates all 106 Oracle 1 differential fixtures across Buckets H1..H6.
+(def- mk-oracle1-fixtures () -> (list any)
+  (append (mk-o1-h1-fixtures)
+          (append (mk-o1-h2-fixtures)
+                  (append (mk-o1-h3-fixtures)
+                          (append (mk-o1-h4-h5-fixtures) (mk-o1-h6-fixtures))))))
+
+;; Collects Oracle 1 parity checks (3-way Lean == Alien == Expected when Lean ran, else Alien == Expected).
+(def- collect-oracle1-checks ((fxs (list any)) (lvals any) (has-lean bool)
+                              (acc (list (pair bool str)))) -> (list (pair bool str))
+  (if (null fxs)
+    (reverse acc)
+    (let* ((fx (car fxs))
+           (lbl (nth 0 fx))
+           (av (val-to-lean-str (nth 2 fx)))
+           (ev (val-to-lean-str (nth 3 fx)))
+           (lv (if (and has-lean (pairp lvals)) (car lvals) nil))
+           (ok (if has-lean (and (equal lv av) (equal av ev)) (equal av ev)))
+           (msg (if has-lean
+                  (cat "Oracle1 " lbl " (lean=" (str lv) " aln=" av " exp=" ev ")")
+                  (cat "Oracle1-aln " lbl " (aln=" av " exp=" ev ")"))))
+      (collect-oracle1-checks (cdr fxs) (if (pairp lvals) (cdr lvals) nil) has-lean
+                              (cons (cons ok msg) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: 6 Positive Hopper sm_90a Kernels (.aln -> PTX 8.0/8.5 + Oracle 2)
+;; ---------------------------------------------------------------------------
+
+;; Kernel 1: BF16 SS WGMMA (m64n64k16) + s-store-shared + proxy fence + s-sync release/acquire + 128B swizzle.
+(def- mk-k1-bf16-ss () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+        (sm-a (ir/make-girsmem "sa" 'bf16 4096))
+        (sm-b (ir/make-girsmem "sb" 'bf16 4096)))
+    (ir/make-girkernel "k1_bf16_ss_wgmma" (list p-out) 128 1 1 (list sm-a sm-b) nil nil
+      (append (mk-let-regs "d" 32 'f32 (ir/e-lit 'f32 0.0))
+              (list (ir/s-store-shared "sa" 'bf16 (i0) (ir/e-lit 'bf16 0))
+                    (ir/s-store-shared "sb" 'bf16 (i0) (ir/e-lit 'bf16 0))
+                    (ir/s-fence-proxy-async 'cta)
+                    (ir/s-sync)
+                    (ir/s-let "da" 'u64 (ir/e-wgmma-desc "sa" (u0) 128 1024 'sw128))
+                    (ir/s-let "db" 'u64 (ir/e-wgmma-desc "sb" (u0) 128 1024 'sw128))
+                    (ir/s-wgmma-fence)
+                    (ir/s-wgmma-mma-async 'ss 'm64n64k16 'f32 'bf16 'bf16
+                                          (mk-reg-names "d" 32)
+                                          (ir/e-var 'u64 "da") (ir/e-var 'u64 "db")
+                                          1 1 1 0 0)
+                    (ir/s-wgmma-commit)
+                    (ir/s-wgmma-wait 0)
+                    (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "d0")))))))
+
+;; Kernel 2: FP16 RS WGMMA (m64n16k16) with 4 b32 RS A-regs, proxy fence + s-sync release/acquire, and 64B swizzle.
+(def- mk-k2-f16-rs () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+        (sm-b (ir/make-girsmem "sb" 'f16 1024)))
+    (mk-k "k2_f16_rs_wgmma" (list p-out) 128 (list sm-b)
+      (append (mk-let-regs "c" 8 'f32 (ir/e-lit 'f32 0.0))
+              (append (mk-let-regs "a" 4 'b32 (ir/e-lit 'b32 0))
+                      (list (ir/s-store-shared "sb" 'f16 (i0) (ir/e-lit 'f16 0))
+                            (ir/s-fence-proxy-async 'cta) (ir/s-sync)
+                            (ir/s-let "db" 'u64 (ir/e-wgmma-desc "sb" (u0) 64 512 'sw64))
+                            (ir/s-wgmma-fence)
+                            (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f32 'f16 'f16
+                                                  (mk-reg-names "c" 8) (mk-reg-names "a" 4)
+                                                  (ir/e-var 'u64 "db") 1 1 1 0 0)
+                            (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                            (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "c0"))))))))
+
+;; Kernel 3: FP8 E4M3 x E5M2 SS WGMMA (m64n32k32) + PTX 8.5 + single-thread elected TMA 2D + mbarrier + hints.
+(def- mk-k3-fp8-tma-wgmma () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+        (sm-a (ir/make-girsmem "sa" 'u8 8192))
+        (sm-b (ir/make-girsmem "sb" 'u8 4096))
+        (sm-m (ir/make-girsmem "mb" 'u64 2)))
+    (mk-k "k3_fp8_tma_wgmma" (list p-out) 128 (list sm-a sm-b sm-m)
+      (append (list (ir/s-sm90a-hints 2 0) (ir/s-tma-param "tmap_a") (ir/s-tma-param "tmap_b"))
+        (append (mk-let-regs "d" 16 'f32 (ir/e-lit 'f32 0.0))
+          (list (ir/s-let "el" 'bool (ir/e-elect-sync (u32 4294967295))) (mk-is-t0)
+                (ir/s-let "elected" 'bool (ir/e-binop 'bool 'bit-and (ir/e-var 'bool "is_t0") (ir/e-var 'bool "el")))
+                (ir/s-if (ir/e-var 'bool "elected") (list (ir/s-mbar-init "mb" (u0) 1)) nil nil)
+                (ir/s-mbar-fence-init) (ir/s-sync)
+                (ir/s-if (ir/e-var 'bool "elected")
+                  (list (ir/s-mbar-expect-tx "mb" (u0) 4096)
+                        (ir/s-tma-load 2 "sa" (u0) "tmap_a" (list (i0) (i0)) "mb" (u0) 2048 nil)
+                        (ir/s-tma-load 2 "sb" (u0) "tmap_b" (list (i0) (i0)) "mb" (u0) 2048 nil))
+                  nil nil)
+                (ir/s-mbar-try-wait "mb" (u0) (u0))
+                (mk-desc-let "da" "sa") (mk-desc-let "db" "sb") (ir/s-wgmma-fence)
+                (ir/s-wgmma-mma-async 'ss 'm64n32k32 'f32 'e4m3 'e5m2 (mk-reg-names "d" 16)
+                                      (ir/e-var 'u64 "da") (ir/e-var 'u64 "db") 1 1 1 0 0)
+                (ir/s-wgmma-commit) (ir/s-wgmma-wait 0) (ir/s-sync)
+                (ir/s-if (ir/e-var 'bool "elected") (list (ir/s-mbar-inval "mb" (u0))) nil nil)
+                (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "d0"))))))))
+
+;; Kernel 4: TMA 1D/2D/3D load + s-store-shared + proxy fence + s-sync + single-thread elected TMA store drain.
+(def- mk-k4-tma-1d2d3d-store () -> ir/GirKernel
+  (let ((sm-t (ir/make-girsmem "tile" 'u8 4096)) (sm-m (ir/make-girsmem "mb" 'u64 2)))
+    (mk-k "k4_tma_1d2d3d_store" nil 128 (list sm-t sm-m)
+      (append (list (ir/s-tma-param "tm1") (ir/s-tma-param "tm2") (ir/s-tma-param "tm3") (ir/s-tma-param "tm_out"))
+        (append (mk-tma-init-seq 1)
+          (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 3072)
+                             (ir/s-tma-load 1 "tile" (u0) "tm1" (list (i0)) "mb" (u0) 1024 nil)
+                             (ir/s-tma-load 2 "tile" (u32 1024) "tm2" (list (i0) (i0)) "mb" (u0) 1024 nil)
+                             (ir/s-tma-load 3 "tile" (u32 2048) "tm3" (list (i0) (i0) (i0)) "mb" (u0) 1024 nil)))
+                (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-sync)
+                (if-t0 (list (ir/s-mbar-inval "mb" (u0))))
+                (ir/s-store-shared "tile" 'u8 (i0) (ir/e-lit 'u8 7))
+                (ir/s-fence-proxy-async 'cta) (ir/s-sync)
+                (if-t0 (list (ir/s-tma-store 2 "tm_out" (list (i0) (i0)) "tile" (u0))
+                             (ir/s-tma-commit) (ir/s-tma-wait-read 0) (ir/s-tma-wait 0)))))))))
+
+;; Kernel 5: Warp-specialized setmaxnreg.dec/inc + bar.cta.{arrive,sync} + nanosleep.
+(def- mk-k5-warp-spec () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'i32)) (sm-b (ir/make-girsmem "buf" 'i32 64)))
+    (mk-k "k5_warp_spec_setmaxnreg" (list p-out) 384 (list sm-b)
+      (list (ir/s-if (tid-lt 128)
+              (list (ir/s-setmaxnreg 'dec 40 128) (ir/s-bar-cta-arrive 1 384)
+                    (ir/s-nanosleep (u32 64)) (ir/s-bar-cta-sync 2 384))
+              (list (ir/s-setmaxnreg 'inc 232 256) (ir/s-bar-cta-sync 1 384) (ir/s-bar-cta-sync 2 384))
+              nil)
+            (ir/s-store-global "out" 'i32 (ir/e-coord 'tid-x) (i32 1))))))
+
+;; Kernel 6: Race-free Cluster DSM with peer_rank=(cluster_ctarank^1), mapa, expect_tx, st.async (4B), & cluster barriers.
+(def- mk-k6-cluster-dsm () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'u32))
+        (sm-d (ir/make-girsmem "dsm" 'u32 64)) (sm-m (ir/make-girsmem "mb" 'u64 2)))
+    (mk-k "k6_cluster_dsm" (list p-out) 128 (list sm-d sm-m)
+      (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+        (append (list (ir/s-cluster-arrive) (ir/s-cluster-wait))
+          (append (mk-peer-rank-stmts)
+            (append (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                                       (ir/s-st-async-cluster (ir/e-var 'u32 "peer_dst") (u32 42)
+                                                              (ir/e-var 'u32 "peer_mb") 4))))
+                    (append (dsm-end0)
+                            (list (ir/s-store-global "out" 'u32 (ir/e-coord 'tid-x)
+                                                     (ir/e-var 'u32 "peer_dst")))))))))))
+
+;; Checks that all substrings in needles appear in ptx.
+(def- all-subs-p ((ptx str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((has-sub-p ptx (car needles)) (all-subs-p ptx (cdr needles)))
+    (t nil)))
+
+;; Verifies one positive sm_90a kernel end-to-end and returns (checks . emitted-ptx).
+(def- verify-pos-kernel ((lbl str) (k ir/GirKernel) (r-act i64) (min-ctas i64)
+                         (sw sym) (want-subs (list str))) -> (pair (list (pair bool str)) str)
+  (let* ((r-sm90 (pe/emit-ptx-sm90a k 'sm_90a nil))
+         (r-disp (pe/emit-ptx k 'sm_90a))
+         (ptx (if (eq (car r-sm90) 'ok) (cdr r-sm90) ""))
+         (r-o2 (if (fx> (len ptx) 0) (gv90/verify-lowered-sm90a-ptx ptx) (cons 'err "empty")))
+         (r-bk (gb90/analyze-sm90a-kernel-banks k r-act min-ctas sw))
+         (bk-ok (and (eq (car r-bk) 'ok)
+                     (eq (get (cdr r-bk) "hopper-4subp-ok") t)
+                     (fx= (get (cdr r-bk) "max-smem-optin") 232448)))
+         (clean-ptx (and (fx> (len ptx) 0)
+                         (has-sub-p ptx ".target sm_90a")
+                         (has-sub-p ptx ".reqntid")
+                         (not (has-sub-p ptx ".local"))
+                         (not (has-sub-p ptx "bra.uni"))
+                         (not (has-sub-p ptx ".maxnreg"))
+                         (all-subs-p ptx want-subs))))
+    (cons
+      (list
+        (cons (and (eq (car r-sm90) 'ok) (eq (car r-disp) 'ok) (equal ptx (cdr r-disp)))
+              (cat "Pos " lbl ": emit-ptx-sm90a & emit-ptx dispatch succeed identically"))
+        (cons clean-ptx
+              (cat "Pos " lbl ": .target sm_90a, .reqntid, required ops, zero .local/bra.uni/.maxnreg"))
+        (cons (and (eq (car r-o2) 'ok) (eq (get (cdr r-o2) "sm90a-verified") t))
+              (cat "Pos " lbl ": Oracle 2 verify-lowered-sm90a-ptx + ml.ptx_parse passed"))
+        (cons bk-ok
+              (cat "Pos " lbl ": gb90/analyze-sm90a-kernel-banks 4-subp & 232448B cap passed")))
+      ptx)))
+
+;; Runs all 6 positive Hopper sm_90a kernels and returns (checks . list-of-(name . ptx)).
+(def- collect-positive-kernel-checks () -> (pair (list (pair bool str)) (list (pair str str)))
+  (let* ((v1 (verify-pos-kernel "K1_bf16_ss_wgmma" (mk-k1-bf16-ss) 128 1 'sw128
+               (list "fence.proxy.async.shared::cta;" "bar.sync 0;" "wgmma.fence.sync.aligned;"
+                     "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16"
+                     "wgmma.commit_group.sync.aligned;" "wgmma.wait_group.sync.aligned 0;")))
+         (v2 (verify-pos-kernel "K2_f16_rs_wgmma" (mk-k2-f16-rs) 128 1 'sw64
+               (list "fence.proxy.async.shared::cta;" "bar.sync 0;"
+                     "wgmma.mma_async.sync.aligned.m64n16k16.f32.f16.f16"
+                     "wgmma.commit_group.sync.aligned;" "wgmma.wait_group.sync.aligned 0;")))
+         (v3 (verify-pos-kernel "K3_fp8_tma_mbar_wgmma" (mk-k3-fp8-tma-wgmma) 128 2 'sw128
+               (list ".version 8.5" ".minnctapersm 2" "elect.sync" "mbarrier.init.shared::cta.b64"
+                     "fence.mbarrier_init.release.cluster;" "bar.sync 0;"
+                     "mbarrier.arrive.expect_tx.shared::cta.b64" "cp.async.bulk.tensor.2d.shared::cluster.global"
+                     "mbarrier.try_wait.parity.shared::cta.b64" "wgmma.mma_async.sync.aligned.m64n32k32.f32.e4m3.e5m2"
+                     "mbarrier.inval.shared::cta.b64")))
+         (v4 (verify-pos-kernel "K4_tma_1d2d3d_store" (mk-k4-tma-1d2d3d-store) 128 1 'none
+               (list ".version 8.5" "bar.sync 0;" "cp.async.bulk.tensor.1d.shared::cluster.global"
+                     "cp.async.bulk.tensor.2d.shared::cluster.global" "cp.async.bulk.tensor.3d.shared::cluster.global"
+                     "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
+                     "cp.async.bulk.commit_group;" "cp.async.bulk.wait_group.read 0;" "cp.async.bulk.wait_group 0;")))
+         (v5 (verify-pos-kernel "K5_warp_spec_setmaxnreg" (mk-k5-warp-spec) 168 1 'none
+               (list ".reqntid 384, 1, 1" "setmaxnreg.dec.sync.aligned.u32 40;" "setmaxnreg.inc.sync.aligned.u32 232;"
+                     "barrier.cta.arrive 1, 384;" "barrier.cta.sync 2, 384;" "nanosleep.u32 64;")))
+         (v6 (verify-pos-kernel "K6_cluster_dsm" (mk-k6-cluster-dsm) 128 1 'none
+               (list ".version 8.1" ".reqnctapercluster 2, 1, 1" "fence.mbarrier_init.release.cluster;"
+                     "barrier.cluster.arrive;" "barrier.cluster.wait;" "mapa.shared::cluster.u32"
+                     "mbarrier.arrive.expect_tx.shared::cta.b64" "st.async.shared::cluster.mbarrier::complete_tx::bytes.u32"
+                     "mbarrier.try_wait.parity.shared::cta.b64" "mbarrier.inval.shared::cta.b64")))
+         (v2-extra (list (cons (no-mov-b32-in-fence-window-p (cdr v2))
+                               "Pos K2_f16_rs_wgmma: zero mov.b32 between wgmma.fence.sync.aligned; and wgmma.mma_async"))))
+    (cons (append (car v1) (append (car v2) (append v2-extra (append (car v3)
+            (append (car v4) (append (car v5) (car v6)))))))
+          (list (cons "k1_bf16_ss" (cdr v1)) (cons "k2_f16_rs" (cdr v2)) (cons "k3_fp8_tma" (cdr v3))
+                (cons "k4_tma_store" (cdr v4)) (cons "k5_warp_spec" (cdr v5)) (cons "k6_cluster_dsm" (cdr v6))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Comprehensive Negative Mutation Suite (mutants M1..M81)
+;; ---------------------------------------------------------------------------
+
+;; Builds a minimal BF16 SS WGMMA kernel body for clean single-defect mutation tests.
+(def- mk-wgmma-mutant ((name str) (bx i64) (stmts (list any))) -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+        (sm-a (ir/make-girsmem "sa" 'bf16 4096))
+        (sm-b (ir/make-girsmem "sb" 'bf16 4096)))
+    (mk-k name (list p-out) bx (list sm-a sm-b)
+      (append (mk-let-regs "d" 32 'f32 (ir/e-lit 'f32 0.0)) stmts))))
+
+;; Emits a clean BF16 SS WGMMA PTX string (no st.shared) for lowered Oracle 2 mutants.
+(def- mk-clean-wg-ptx ((name str)) -> str
+  (cdr (pe/emit-ptx-sm90a
+         (mk-wgmma-mutant name 128
+           (list (mk-desc-let "da" "sa") (mk-desc-let "db" "sb") (ir/s-wgmma-fence)
+                 (mk-mma64 "d" "da" "db") (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))
+         'sm_90a nil)))
+
+;; Returns t iff both verify-sm90a-kernel and emit-ptx-sm90a reject kernel k on sm_90a.
+(def- rejected-sm90a-p ((k ir/GirKernel)) -> bool
+  (and (eq (car (gv90/verify-sm90a-kernel k 'sm_90a 85)) 'err)
+       (eq (car (pe/emit-ptx-sm90a k 'sm_90a nil)) 'err)))
+
+;; Collects negative mutants M1..M10 (target, ntid, proxy fences, reg fences, ownership, & drain).
+(def- collect-mutants-m1-m10 () -> (list (pair bool str))
+  (let* ((k1 (mk-k1-bf16-ss))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb"))
+         (mma (mk-mma64 "d" "da" "db"))
+         (st-a (ir/s-store-shared "sa" 'bf16 (i0) (ir/e-lit 'bf16 0)))
+         (k-m2 (mk-wgmma-mutant "m2_bx96" 96 (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m3 (mk-wgmma-mutant "m3_no_proxy" 128 (list st-a da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m5 (mk-wgmma-mutant "m5_no_wg_fence" 128 (list da db mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m6 (mk-wgmma-mutant "m6_acc_wr_unfenced" 128
+                 (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                       (ir/s-set "d0" 'f32 (ir/e-lit 'f32 1.0)) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m7 (mk-wgmma-mutant "m7_acc_rd_unfenced" 128
+                 (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                       (ir/s-store-global "out" 'f32 (i0) (ir/e-var 'f32 "d0")) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m8r (mk-wgmma-mutant "m8_acc_rd_before_wait" 128
+                  (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit)
+                        (ir/s-store-global "out" 'f32 (i0) (ir/e-var 'f32 "d0")) (ir/s-wgmma-wait 0))))
+         (k-m8w (mk-wgmma-mutant "m8_acc_wr_before_wait" 128
+                  (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit)
+                        (ir/s-set "d0" 'f32 (ir/e-lit 'f32 2.0)) (ir/s-wgmma-wait 0))))
+         (k-m9 (mk-wgmma-mutant "m9_smem_ow_before_wait" 128
+                 (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) st-a (ir/s-wgmma-wait 0))))
+         (k-m10u (mk-wgmma-mutant "m10_uncommitted" 128 (list da db (ir/s-wgmma-fence) mma)))
+         (k-m10w (mk-wgmma-mutant "m10_undrained" 128 (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit)))))
+    (list
+      (cons (and (eq (car (gv90/verify-sm90a-kernel k1 'sm_80 85)) 'err)
+                 (eq (car (pe/emit-ptx k1 'sm_80)) 'err)
+                 (eq (car (gv90/verify-sm90a-kernel k1 'sm_90 85)) 'err)
+                 (eq (car (pe/emit-ptx k1 'sm_90)) 'err))
+            "Mutant M1: WGMMA targeting sm_80 or unsuffixed sm_90 rejected")
+      (cons (rejected-sm90a-p k-m2) "Mutant M2: WGMMA with non-128-multiple .reqntid (bx=96) rejected")
+      (cons (rejected-sm90a-p k-m3) "Mutant M3: WGMMA missing fence.proxy.async after s-store-shared rejected")
+      (cons (not (gv90/verify-proxy-handoff-p t nil t t t t))
+            "Mutant M4: consumer-only fence.proxy.async without producer proxy fence rejected")
+      (cons (rejected-sm90a-p k-m5) "Mutant M5: missing wgmma.fence.sync.aligned before first WGMMA rejected")
+      (cons (rejected-sm90a-p k-m6) "Mutant M6: missing wgmma.fence after ordinary accumulator WRITE rejected")
+      (cons (rejected-sm90a-p k-m7) "Mutant M7: missing wgmma.fence after ordinary accumulator READ rejected")
+      (cons (and (rejected-sm90a-p k-m8r) (rejected-sm90a-p k-m8w))
+            "Mutant M8: accumulator read and write before covering wgmma.wait_group rejected")
+      (cons (rejected-sm90a-p k-m9) "Mutant M9: SMEM tile overwrite before covering wgmma.wait_group rejected")
+      (cons (and (rejected-sm90a-p k-m10u) (rejected-sm90a-p k-m10w))
+            "Mutant M10: uncommitted and undrained WGMMA at kernel exit rejected"))))
+
+;; Collects negative mutants M11..M19 (setmaxnreg, 4-subp occupancy, TMA, Cluster DSM, & shfl.sync).
+(def- collect-mutants-m11-m19 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'i32)) (sm-d (ir/make-girsmem "dsm" 'u32 64))
+         (sm-t (ir/make-girsmem "tile" 'u8 4096)) (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (k-m11 (mk-k "m11_dbl_claim" nil 128 nil (list (ir/s-setmaxnreg 'dec 40 128) (ir/s-setmaxnreg 'inc 232 128))))
+         (k-m12 (mk-k "m12_rc228" nil 128 nil (list (ir/s-setmaxnreg 'inc 228 128))))
+         (k-m13 (mk-k "m13_role96" nil 128 nil (list (ir/s-setmaxnreg 'dec 40 96))))
+         (r-occ (gb90/analyze-sm90a-kernel-banks (mk-k "m14_occ416" nil 416 nil nil) 129 1 'none))
+         (k-m16 (mk-k "m16_tma_tx_mismatch" nil 128 (list sm-t sm-m)
+                  (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                          (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4096)
+                                             (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 2048 nil))) (mbar-end0)))))
+         (k-m17 (mk-k "m17_tma_no_fence_init" nil 128 (list sm-t sm-m)
+                  (append (list (ir/s-tma-param "tm") (mk-is-t0) (if-t0 (list (ir/s-mbar-init "mb" (u0) 1))) (ir/s-sync)
+                                (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                             (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)))) (mbar-end0))))
+         (k-m18 (mk-k "m18_dsm_no_dest_wait" nil 128 (list sm-d sm-m)
+                  (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+                    (append (list (ir/s-cluster-arrive) (ir/s-cluster-wait))
+                      (append (mk-peer-rank-stmts)
+                        (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                                           (ir/s-st-async-cluster (ir/e-var 'u32 "peer_dst") (u32 1) (ir/e-var 'u32 "peer_mb") 4)))
+                              (ir/s-cluster-arrive) (ir/s-cluster-wait) (if-t0 (list (ir/s-mbar-inval "mb" (u0))))))))))
+         (k-m18r (mk-k "m18_dsm_early_ret" nil 128 (list sm-d sm-m)
+                   (append (list (ir/s-sm90a-hints 1 2) (ir/s-cluster-arrive) (ir/s-cluster-wait))
+                           (append (mk-peer-rank-stmts) (list (ir/s-return) (ir/s-cluster-arrive) (ir/s-cluster-wait))))))
+         (k-m19 (mk-k "m19_div_shfl" (list p-out) 128 nil
+                  (list (ir/s-if (tid-lt 16)
+                          (list (ir/s-let "v" 'i32 (ir/e-shfl-sync 'i32 'bfly (u32 4294967295) (i32 1) (i32 1) (i32 31)))
+                                (ir/s-store-global "out" 'i32 (ir/e-coord 'tid-x) (ir/e-var 'i32 "v"))) nil nil)))))
+    (list
+      (cons (rejected-sm90a-p k-m11) "Mutant M11: setmaxnreg double-claim without intervening sync rejected")
+      (cons (rejected-sm90a-p k-m12) "Mutant M12: setmaxnreg invalid regcount=228 (non-multiple of 8) rejected")
+      (cons (rejected-sm90a-p k-m13) "Mutant M13: setmaxnreg 96-thread role (non-128-multiple) rejected")
+      (cons (and (not (gb90/verify-hopper-4subp-occupancy-p 129 24 416 1 40 232))
+                 (not (gb90/verify-hopper-4subp-occupancy-p 176 24 320 1 40 232))
+                 (eq (car r-occ) 'ok) (null (get (cdr r-occ) "hopper-4subp-ok")))
+            "Mutant M14: Hopper 4-subpartition occupancy failure (129,416) & (176,320) rejected")
+      (cons (and (not (gb90/verify-hopper-4subp-occupancy-p 168 24 384 1 40 160))
+                 (not (gv90/verify-setmaxnreg-ledger-p 168 384 1 128 40 256 160)))
+            "Mutant M15: R_actual > min_initial_inc inequality violation rejected")
+      (cons (rejected-sm90a-p k-m16) "Mutant M16: TMA expect_tx != issued_tx mismatch rejected")
+      (cons (rejected-sm90a-p k-m17) "Mutant M17: TMA missing fence.mbarrier_init.release.cluster rejected")
+      (cons (and (rejected-sm90a-p k-m18) (rejected-sm90a-p k-m18r))
+            "Mutant M18: Cluster DSM peer CTA exit before dest mbarrier wait & early-return bypass rejected")
+      (cons (rejected-sm90a-p k-m19) "Mutant M19: divergent half-warp shfl.sync under non-uniform s-if rejected"))))
+
+;; Collects lowered PTX Oracle 2 mutants M20a..M20e (.local, bra.uni, .maxnreg, & misordered proxy fence).
+(def- collect-mutants-m20 ((ptx-k1 str) (ptx-k5 str)) -> (list (pair bool str))
+  (let* ((m20a (replace-first ptx-k1 "\n{\n" "\n{\n    .local .align 4 .b8 loc_spill[4];\n"))
+         (m20b (replace-first ptx-k5 " bra " " bra.uni "))
+         (m20c (replace-first ptx-k5 ".reqntid 384, 1, 1" ".reqntid 384, 1, 1\n.maxnreg 128"))
+         (m20d-tmp (replace-first ptx-k1 "    fence.proxy.async.shared::cta;\n" ""))
+         (m20d (replace-first m20d-tmp "    wgmma.commit_group.sync.aligned;"
+                              "    fence.proxy.async.shared::cta;\n    wgmma.commit_group.sync.aligned;"))
+         (ptx-clean (mk-clean-wg-ptx "m20e_base"))
+         (m20e (replace-first ptx-clean "    wgmma.commit_group.sync.aligned;"
+                              "    fence.proxy.async.shared::cta;\n    wgmma.commit_group.sync.aligned;")))
+    (list
+      (cons (o2-err-p ptx-k1 m20a) "Mutant M20a: lowered PTX containing .local rejected by verify-lowered-sm90a-ptx")
+      (cons (o2-err-p ptx-k5 m20b) "Mutant M20b: lowered PTX containing bra.uni rejected by verify-lowered-sm90a-ptx")
+      (cons (o2-err-p ptx-k5 m20c) "Mutant M20c: lowered PTX with .maxnreg alongside setmaxnreg rejected")
+      (cons (o2-err-p ptx-k1 m20d) "Mutant M20d: lowered PTX moving fence.proxy.async after wgmma.mma_async (with st.shared) rejected")
+      (cons (o2-err-p ptx-clean m20e) "Mutant M20e: lowered PTX with fence.proxy.async placed after wgmma.mma_async rejected"))))
+
+;; Collects executable GIR mutants M21..M28 (slice-ro, type mismatch, proxy FSM, divergent joins, & fence-before-first).
+(def- collect-mutants-m21-m28 () -> (list (pair bool str))
+  (let* ((p-ro (ir/make-girparam "ro" 'slice-ro 'f32))
+         (p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb"))
+         (mma (mk-mma64 "d" "da" "db"))
+         (st-a (ir/s-store-shared "sa" 'bf16 (i0) (ir/e-lit 'bf16 0)))
+         (k-m21 (mk-k "m21_nonhopper_ro" (list p-ro) 128 nil (list (ir/s-store-global "ro" 'f32 (ir/e-coord 'tid-x) (ir/e-lit 'f32 1.0)))))
+         (k-m22 (mk-k "m22_hopper_ro" (list p-ro) 128 nil
+                  (list (ir/s-sm90a-hints 1 0) (ir/s-store-global "ro" 'f32 (ir/e-coord 'tid-x) (ir/e-lit 'f32 1.0)))))
+         (k-m23 (mk-k "m23_hopper_let_ty" (list p-out) 128 nil
+                  (list (ir/s-sm90a-hints 1 0) (ir/s-let "x" 'f32 (i32 3))
+                        (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "x")))))
+         (k-m24 (mk-wgmma-mutant "m24_cons_only_proxy" 128
+                  (list st-a (ir/s-sync) (ir/s-fence-proxy-async 'cta) da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m25 (mk-wgmma-mutant "m25_no_rel_proxy" 128
+                  (list st-a (ir/s-fence-proxy-async 'cta) da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m26 (mk-k "m26_div_var_join" nil 128 nil
+                  (list (ir/s-sm90a-hints 1 0) (ir/s-let "flag" 'i32 (i0))
+                        (ir/s-if (tid-lt 16) (list (ir/s-set "flag" 'i32 (i32 1))) nil nil)
+                        (ir/s-if (ir/e-binop 'bool 'eq (ir/e-var 'i32 "flag") (i32 1)) (list (ir/s-sync)) nil nil))))
+         (k-m27w (mk-wgmma-mutant "m27_warp_unif_wgmma" 128
+                   (list da db (ir/s-if (tid-lt 64) (list (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)) nil nil))))
+         (k-m27s (mk-k "m27_warp_unif_setreg" nil 128 nil (list (ir/s-if (tid-lt 64) (list (ir/s-setmaxnreg 'dec 40 128)) nil nil))))
+         (k-m28 (mk-wgmma-mutant "m28_ord_rd_after_fence_before_first" 128
+                  (list da db (ir/s-wgmma-fence) (ir/s-store-global "out" 'f32 (i0) (ir/e-var 'f32 "d0"))
+                        mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+    (list
+      (cons (eq (car (pe/emit-ptx k-m21 'sm_90a)) 'err)
+            "Mutant M21: non-Hopper kernel storing to slice-ro on sm_90a rejected by pe/emit-ptx")
+      (cons (rejected-sm90a-p k-m22) "Mutant M22: mixed Hopper kernel storing to slice-ro rejected")
+      (cons (rejected-sm90a-p k-m23) "Mutant M23: mixed Hopper kernel with s-let f32 <- i32 type mismatch rejected")
+      (cons (rejected-sm90a-p k-m24) "Mutant M24: GIR consumer-only proxy fence (st.shared -> sync -> fence.proxy -> wgmma) rejected")
+      (cons (rejected-sm90a-p k-m25) "Mutant M25: GIR missing-release proxy fence (st.shared -> fence.proxy -> wgmma) rejected")
+      (cons (rejected-sm90a-p k-m26) "Mutant M26: divergent branch variable join gating s-sync rejected")
+      (cons (and (rejected-sm90a-p k-m27w) (rejected-sm90a-p k-m27s))
+            "Mutant M27: warp-uniform (tid < 64) WGMMA & setmaxnreg rejected (requires 128T warpgroup-uniform)")
+      (cons (rejected-sm90a-p k-m28) "Mutant M28: s-wgmma-fence -> ordinary read of d0 -> first s-wgmma-mma-async rejected"))))
+
+;; Collects executable GIR mutants M29..M36 (desc arith, TMA/WGMMA alias, early return, wait 8, trans, tx=8, ledger, branch mbar).
+(def- collect-mutants-m29-m36 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-d (ir/make-girsmem "dsm" 'u32 64)) (sm-t (ir/make-girsmem "tile" 'u8 4096))
+         (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb"))
+         (mma (mk-mma64 "d" "da" "db"))
+         (st-a (ir/s-store-shared "sa" 'bf16 (i0) (ir/e-lit 'bf16 0)))
+         (k-m29 (mk-wgmma-mutant "m29_desc_arith_ow" 128
+                  (list da (ir/s-let "da2" 'u64 (ir/e-binop 'u64 'add (ir/e-var 'u64 "da") (ir/e-lit 'u64 2)))
+                        db (ir/s-wgmma-fence) (mk-mma64 "d" "da2" "db") (ir/s-wgmma-commit) st-a (ir/s-wgmma-wait 0))))
+         (k-m30 (mk-k "m30_tma_ow_inflight_wgmma" (list p-out) 128 (list sm-a sm-b sm-m)
+                  (append (mk-let-regs "d" 32 'f32 (ir/e-lit 'f32 0.0))
+                    (append (cons (ir/s-tma-param "tmap_a") (mk-tma-init-seq 1))
+                      (append (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit)
+                                    (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 2048)
+                                                 (ir/s-tma-load 2 "sa" (u0) "tmap_a" (list (i0) (i0)) "mb" (u0) 2048 nil)))
+                                    (ir/s-wgmma-wait 0))
+                              (mbar-end0))))))
+         (k-m31 (mk-k "m31_tma_store_early_ret" nil 128 (list sm-t)
+                  (list (ir/s-tma-param "tm_out") (mk-is-t0)
+                        (if-t0 (list (ir/s-tma-store 2 "tm_out" (list (i0) (i0)) "tile" (u0))
+                                     (ir/s-return) (ir/s-tma-commit) (ir/s-tma-wait 0))))))
+         (k-m32 (mk-wgmma-mutant "m32_wait8" 128 (list da db (ir/s-wgmma-fence) mma (ir/s-wgmma-commit) (ir/s-wgmma-wait 8))))
+         (k-m33-fp8 (mk-k "m33_fp8_trans" (list p-out) 128 (list sm-a sm-b)
+                      (append (mk-let-regs "d" 16 'f32 (ir/e-lit 'f32 0.0))
+                              (list da db (ir/s-wgmma-fence)
+                                    (ir/s-wgmma-mma-async 'ss 'm64n32k32 'f32 'e4m3 'e5m2 (mk-reg-names "d" 16)
+                                                          (ir/e-var 'u64 "da") (ir/e-var 'u64 "db") 1 1 1 1 0)
+                                    (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+         (k-m33-tf32 (mk-wgmma-mutant "m33_tf32_trans" 128
+                       (list da db (ir/s-wgmma-fence)
+                             (ir/s-wgmma-mma-async 'ss 'm64n64k8 'f32 'tf32 'tf32 (mk-reg-names "d" 32)
+                                                   (ir/e-var 'u64 "da") (ir/e-var 'u64 "db") 1 1 1 0 1)
+                             (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m33-rs (mk-k "m33_rs_trans_a" (list p-out) 128 (list sm-b)
+                     (append (mk-let-regs "c" 8 'f32 (ir/e-lit 'f32 0.0))
+                             (append (mk-let-regs "a" 4 'b32 (ir/e-lit 'b32 0))
+                                     (list db (ir/s-wgmma-fence)
+                                           (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f32 'f16 'f16
+                                                                 (mk-reg-names "c" 8) (mk-reg-names "a" 4)
+                                                                 (ir/e-var 'u64 "db") 1 1 1 1 0)
+                                           (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))))
+         (k-m34 (mk-k "m34_st_async_tx8" nil 128 (list sm-d sm-m)
+                  (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+                    (append (list (ir/s-cluster-arrive) (ir/s-cluster-wait))
+                      (append (mk-peer-rank-stmts)
+                        (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                                           (ir/s-st-async-cluster (ir/e-var 'u32 "peer_dst") (u32 1)
+                                                                  (ir/e-var 'u32 "peer_mb") 8)))
+                              (dsm-end0)))))))
+         (k-m35 (mk-k "m35_setreg_inc_no_dec" nil 384 nil
+                  (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'inc 256 128)) nil nil))))
+         (k-m36 (mk-k "m36_branch_split_mbar" nil 128 (list sm-t sm-m)
+                  (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                    (cons (ir/s-if (bid-eq 0)
+                            (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024))))
+                            (list (if-t0 (list (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)))) t)
+                          (mbar-end0))))))
+    (list
+      (cons (rejected-sm90a-p k-m29) "Mutant M29: descriptor arithmetic (da2 = da + 2) SMEM overwrite before wait_group rejected")
+      (cons (rejected-sm90a-p k-m30) "Mutant M30: s-tma-load overwriting in-flight WGMMA SMEM tile before wait_group rejected")
+      (cons (rejected-sm90a-p k-m31) "Mutant M31: s-tma-store -> s-return before s-tma-commit/wait rejected")
+      (cons (rejected-sm90a-p k-m32) "Mutant M32: s-wgmma-wait 8 (outside Hopper 0..7) rejected by verifier and emitter")
+      (cons (and (rejected-sm90a-p k-m33-fp8) (rejected-sm90a-p k-m33-tf32) (rejected-sm90a-p k-m33-rs)
+                 (eq (car (pe90/emit-wgmma-mma-async-line 'ss 'm64n32k32 'f32 'e4m3 'e5m2
+                            (mk-reg-names "%f" 16) "%rd0" "%rd1" 1 1 1 1 0)) 'err)
+                 (eq (car (pe90/emit-wgmma-mma-async-line 'rs 'm64n16k16 'f32 'f16 'f16
+                            (mk-reg-names "%f" 8) (mk-reg-names "%r" 4) "%rd1" 1 1 1 1 0)) 'err))
+            "Mutant M33: illegal trans-a/trans-b on FP8, TF32, and RS FP16 rejected by verifier and emitter")
+      (cons (rejected-sm90a-p k-m34) "Mutant M34: s-st-async-cluster with tx-bytes=8 (!= 4) rejected by verifier and emitter")
+      (cons (rejected-sm90a-p k-m35) "Mutant M35: s-setmaxnreg inc 256 128 without matching dec credits rejected by ledger")
+      (cons (rejected-sm90a-p k-m36) "Mutant M36: branch-split mbarrier (if bid.x==0 expect_tx else tma_load) rejected"))))
+
+;; Extracts the first PTX accumulator register name from the first wgmma.mma_async line in ptx.
+(def- first-wgmma-acc-reg ((ptx str)) -> str
+  (let* ((wg (string-find ptx "wgmma.mma_async" 0))
+         (lb (if (fx>= wg 0) (string-find ptx "{" wg) -1))
+         (cm (if (fx>= lb 0) (string-find ptx "," lb) -1)))
+    (if (and (fx>= lb 0) (fx> cm (fx+ lb 1)))
+      (s/trim (sub ptx (fx+ lb 1) cm))
+      "%f0")))
+
+;; Collects lowered PTX Oracle 2 mutants M37..M40 (TMA store no proxy, consumer-only proxy, in-flight acc touch, FP8 arity).
+(def- collect-mutants-m37-m40 ((ptx-k1 str) (ptx-k3 str) (ptx-k4 str)) -> (list (pair bool str))
+  (let* ((m37 (replace-first ptx-k4 "    fence.proxy.async.shared::cta;\n" ""))
+         (m38 (replace-first ptx-k1
+                             "    fence.proxy.async.shared::cta;\n    bar.sync 0;\n"
+                             "    bar.sync 0;\n    fence.proxy.async.shared::cta;\n"))
+         (acc-r (first-wgmma-acc-reg ptx-k1))
+         (m39 (replace-first ptx-k1
+                             "    wgmma.commit_group.sync.aligned;"
+                             (cat "    mov.f32 " acc-r ", " acc-r ";\n    wgmma.commit_group.sync.aligned;")))
+         (m40 (replace-first ptx-k3 ", 1, 1, 1;" ";")))
+    (list
+      (cons (and (not (equal m37 ptx-k4)) (eq (car (gv90/verify-lowered-sm90a-ptx m37)) 'err))
+            "Mutant M37: lowered PTX st.shared -> TMA bulk store without fence.proxy.async rejected")
+      (cons (and (not (equal m38 ptx-k1)) (eq (car (gv90/verify-lowered-sm90a-ptx m38)) 'err))
+            "Mutant M38: lowered PTX consumer-only st.shared -> bar.sync -> fence.proxy.async -> wgmma rejected")
+      (cons (and (not (equal m39 ptx-k1)) (eq (car (gv90/verify-lowered-sm90a-ptx m39)) 'err))
+            "Mutant M39: lowered PTX mov.f32 touching in-flight WGMMA acc reg before wait_group rejected")
+      (cons (and (not (equal m40 ptx-k3)) (eq (car (gv90/verify-lowered-sm90a-ptx m40)) 'err))
+            "Mutant M40: lowered PTX FP8 WGMMA with dropped scale operands (3 ops vs 6) rejected"))))
+
+;; Collects negative mutants M41..M48 (asymmetric commits, dirty early ret, loop proxy/div, concurrent arms, cluster var, mbar count/split).
+(def- collect-mutants-m41-m48 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-c (ir/make-girsmem "sc" 'bf16 4096)) (sm-t (ir/make-girsmem "tile" 'u8 4096))
+         (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb")) (dc (mk-desc-let "dc" "sc"))
+         (m-d (mk-mma16 "d" "da" "db")) (m-e (mk-mma16 "e" "dc" "db"))
+         (st-a (ir/s-store-shared "sa" 'bf16 (i0) (ir/e-lit 'bf16 0)))
+         (asym-if (ir/s-if (bid-eq 0)
+                    (list m-d (ir/s-wgmma-commit) m-e (ir/s-wgmma-commit) m-e (ir/s-wgmma-commit))
+                    (list m-d (ir/s-wgmma-commit)) t))
+         (m41-pre (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                          (append (mk-let-regs "e" 8 'f32 (ir/e-lit 'f32 0.0))
+                                  (list da db dc (ir/s-wgmma-fence) asym-if (ir/s-wgmma-wait 1)))))
+         (k-m41a (ir/make-girkernel "m41_asym_acc" (list p-out) 128 1 1 (list sm-a sm-b sm-c) nil nil
+                   (append m41-pre (list (ir/s-store-global "out" 'f32 (i0) (ir/e-var 'f32 "d0")) (ir/s-wgmma-wait 0)))))
+         (k-m41b (ir/make-girkernel "m41_asym_smem" (list p-out) 128 1 1 (list sm-a sm-b sm-c) nil nil
+                   (append m41-pre (list st-a (ir/s-wgmma-wait 0)))))
+         (k-m42 (ir/make-girkernel "m42_dirty_early_ret" nil 256 1 1 (list sm-a) nil nil
+                  (list (ir/s-if (tid-lt 128) (list st-a (ir/s-return)) nil nil))))
+         (k-m43 (ir/make-girkernel "m43_loop_proxy_3_to_1" (list p-out) 128 1 1 (list sm-a sm-b) nil nil
+                  (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                          (list st-a (ir/s-fence-proxy-async 'cta) (ir/s-sync) da db (ir/s-let "i" 'i32 (i0))
+                                (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 2))
+                                  (list (ir/s-wgmma-fence) m-d (ir/s-wgmma-commit) (ir/s-wgmma-wait 0) st-a
+                                        (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                                  t)))))
+         (k-m44 (ir/make-girkernel "m44_3step_loop_div" (list p-out) 128 1 1 (list sm-a sm-b) nil nil
+                  (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                          (list da db (ir/s-let "x" 'i32 (i0)) (ir/s-let "y" 'i32 (i0)) (ir/s-let "z" 'i32 (i0))
+                                (ir/s-let "i" 'i32 (i0))
+                                (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 4))
+                                  (list (ir/s-if (ir/e-binop 'bool 'ne (ir/e-var 'i32 "z") (i0))
+                                          (list (ir/s-wgmma-fence) m-d (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)) nil nil)
+                                        (ir/s-set "z" 'i32 (ir/e-var 'i32 "x")) (ir/s-set "x" 'i32 (ir/e-var 'i32 "y"))
+                                        (ir/s-set "y" 'i32 (ir/e-coord 'tid-x))
+                                        (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                                  t)))))
+         (k-m45 (ir/make-girkernel "m45_concurrent_ws" (list p-out) 256 1 1 (list sm-a sm-b) nil nil
+                  (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                          (list da db (ir/s-if (tid-lt 128) (list st-a)
+                                        (list (ir/s-wgmma-fence) m-d (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)) nil)))))
+         (k-m46 (ir/make-girkernel "m46_cluster_unif_launder" nil 128 1 1 nil nil nil
+                  (list (ir/s-sm90a-hints 1 2)
+                        (ir/s-let "leader" 'bool (ir/e-binop 'bool 'eq (ir/e-coord 'cluster-ctarank) (u0)))
+                        (ir/s-if (ir/e-var 'bool "leader") (list (ir/s-cluster-arrive) (ir/s-cluster-wait)) nil t))))
+         (k-m47 (ir/make-girkernel "m47_mbar_cnt4_arr1" nil 128 1 1 (list sm-t sm-m) nil nil
+                  (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 4))
+                          (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                             (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)))
+                                (mbar-end0)))))
+         (k-m48 (ir/make-girkernel "m48_div_split_mbar" nil 128 1 1 (list sm-t sm-m) nil nil
+                  (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                          (cons (ir/s-if (ir/e-var 'bool "is_t0")
+                                  (list (ir/s-mbar-expect-tx "mb" (u0) 1024))
+                                  (list (ir/s-if (tid-eq 1)
+                                          (list (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)) nil nil))
+                                  nil)
+                                (mbar-end0))))))
+    (list
+      (cons (and (rejected-sm90a-p k-m41a) (rejected-sm90a-p k-m41b))
+            "Mutant M41: branch-asymmetric WGMMA commits (3 vs 1) + wait 1 + acc/SMEM touch rejected")
+      (cons (rejected-sm90a-p k-m42) "Mutant M42: early-returning divergent branch leaving dirty SMEM rejected")
+      (cons (rejected-sm90a-p k-m43)
+            "Mutant M43: single-loop s-while tail s-store-shared (proxy 3->1) before next-iter WGMMA rejected")
+      (cons (rejected-sm90a-p k-m44) "Mutant M44: 3-step loop divergence chain (z=x; x=y; y=tid.x) gating WGMMA rejected")
+      (cons (rejected-sm90a-p k-m45) "Mutant M45: concurrent warp-specialized st.shared vs WGMMA on same SMEM rejected")
+      (cons (rejected-sm90a-p k-m46) "Mutant M46: cluster uniformity laundered via CTA-uniform cluster_ctarank var rejected")
+      (cons (rejected-sm90a-p k-m47) "Mutant M47: s-mbar-init count 4 with only 1 arrival (expect-tx) rejected")
+      (cons (rejected-sm90a-p k-m48) "Mutant M48: divergent split mbarrier (tid==0 expect-tx else tid==1 tma-load) rejected"))))
+
+;; Collects negative mutants M49..M57 (phase reuse, double TMA, setreg pool/monotone, bar.cta, shr32, ro atomic, cp.async proxy, tile/desc, align).
+(def- collect-mutants-m49-m57 () -> (list (pair bool str))
+  (let* ((p-ro (ir/make-girparam "ro" 'slice-ro 'i32)) (p-in (ir/make-girparam "in" 'slice-ro 'bf16))
+         (p-out (ir/make-girparam "out" 'slice-mut 'f32)) (p-oi (ir/make-girparam "out" 'slice-mut 'i32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-tiny (ir/make-girsmem "sa" 'bf16 8)) (sm-t (ir/make-girsmem "tile" 'u8 4096))
+         (sm-m (ir/make-girsmem "mb" 'u64 4))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb")) (m8 (mk-mma16 "d" "da" "db"))
+         (k-m49 (mk-k "m49_mbar_const_phase0" nil 128 (list sm-t sm-m)
+                  (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                          (list (ir/s-let "i" 'i32 (i0))
+                                (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (i32 2))
+                                  (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                                     (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)))
+                                        (ir/s-mbar-try-wait "mb" (u0) (u0))
+                                        (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (i32 1)))) t)
+                                (ir/s-sync) (if-t0 (list (ir/s-mbar-inval "mb" (u0))))))))
+         (k-m50a (mk-k "m50_dbl_tma_2mbar" nil 128 (list sm-t sm-m)
+                   (list (ir/s-tma-param "tm") (mk-is-t0)
+                         (if-t0 (list (ir/s-mbar-init "mb" (u0) 1) (ir/s-mbar-init "mb" (u32 8) 1)))
+                         (ir/s-mbar-fence-init) (ir/s-sync)
+                         (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024) (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)
+                                      (ir/s-mbar-expect-tx "mb" (u32 8) 1024) (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u32 8) 1024 nil)))
+                         (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-mbar-try-wait "mb" (u32 8) (u0))
+                         (ir/s-sync) (if-t0 (list (ir/s-mbar-inval "mb" (u0)) (ir/s-mbar-inval "mb" (u32 8)))))))
+         (k-m50b (mk-k "m50_store_pending_tma" nil 128 (list sm-t sm-m)
+                   (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                           (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                              (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil)))
+                                 (cons (ir/s-store-shared "tile" 'u8 (i0) (ir/e-lit 'u8 1)) (mbar-end0))))))
+         (k-m51a (mk-k "m51_2wg_inc_no_dec" nil 256 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'inc 128 128)) (list (ir/s-setmaxnreg 'inc 256 128)) nil))))
+         (k-m51b (mk-k "m51_dec_non_monotone" nil 128 nil (list (ir/s-setmaxnreg 'dec 40 128) (ir/s-sync) (ir/s-setmaxnreg 'dec 48 128))))
+         (k-m52a (mk-k "m52_partial_bar_proxy" (list p-out) 256 (list sm-a sm-b)
+                   (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                           (list (ir/s-store-shared "sa" 'bf16 (i0) (ir/e-lit 'bf16 0)) (ir/s-fence-proxy-async 'cta) da db
+                                 (ir/s-if (tid-lt 128) (list (ir/s-bar-cta-sync 1 128) (ir/s-wgmma-fence) m8 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)) nil nil)))))
+         (k-m52b (mk-k "m52_partial_cohort" nil 128 nil (list (ir/s-if (tid-lt 32) (list (ir/s-bar-cta-sync 1 128)) nil nil))))
+         (k-m53 (mk-k "m53_shr32_div" (list p-out) 128 (list sm-a sm-b)
+                  (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                          (list da db (ir/s-if (ir/e-binop 'bool 'eq (ir/e-binop 'i32 'shr (ir/e-coord 'tid-x) (i32 32)) (i0))
+                                        (list (ir/s-wgmma-fence) m8 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)) nil nil)))))
+         (k-m54 (mk-k "m54_atomic_ro" (list p-ro p-oi) 128 nil
+                  (list (ir/s-nanosleep (u32 32)) (ir/s-let "v" 'i32 (ir/e-atomic-add 'i32 "ro" (ir/e-coord 'tid-x) (i32 1)))
+                        (ir/s-store-global "out" 'i32 (ir/e-coord 'tid-x) (ir/e-var 'i32 "v")))))
+         (k-m55 (mk-k "m55_cp_async_no_proxy" (list p-in p-out) 128 (list sm-a sm-b)
+                  (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                          (list (ir/s-cp-async-v2 'ca 16 "sa" (i0) "in" (i0)) (ir/s-cp-async-commit) (ir/s-cp-async-wait-all) (ir/s-sync)
+                                da db (ir/s-wgmma-fence) m8 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+         (k-m56a (mk-k "m56_tile_oob" (list p-out) 128 (list sm-tiny sm-b)
+                   (append (mk-let-regs "d" 4 'f32 (ir/e-lit 'f32 0.0))
+                           (list da db (ir/s-wgmma-fence)
+                                 (ir/s-wgmma-mma-async 'ss 'm64n8k16 'f32 'bf16 'bf16 (mk-reg-names "d" 4)
+                                                       (ir/e-var 'u64 "da") (ir/e-var 'u64 "db") 1 1 1 0 0)
+                                 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+         (k-m56b (mk-k "m56_lane_div_desc" (list p-out) 128 (list sm-a sm-b)
+                   (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                           (list (ir/s-let "da" 'u64 (ir/e-wgmma-desc "sa" (ir/e-binop 'u32 'mul (ir/e-coord 'tid-x) (u32 16)) 128 1024 'sw128))
+                                 db (ir/s-wgmma-fence) m8 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+         (k-m57 (mk-k "m57_unaligned_tma_off8" nil 128 (list sm-t sm-m)
+                  (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                          (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                             (ir/s-tma-load 1 "tile" (u32 8) "tm" (list (i0)) "mb" (u0) 1024 nil))) (mbar-end0))))))
+    (list
+      (cons (rejected-sm90a-p k-m49) "Mutant M49: mbarrier constant phase-0 reuse in s-while loop (2nd iter expects phase 1) rejected")
+      (cons (and (rejected-sm90a-p k-m50a) (rejected-sm90a-p k-m50b))
+            "Mutant M50: double TMA load to same SMEM with 2 mbarriers & store into pending TMA SMEM rejected")
+      (cons (and (rejected-sm90a-p k-m51a) (rejected-sm90a-p k-m51b))
+            "Mutant M51: 2-warpgroup inc 128+256 with zero dec credits & dec 40; sync; dec 48 rejected")
+      (cons (and (rejected-sm90a-p k-m52a) (rejected-sm90a-p k-m52b))
+            "Mutant M52: partial bar.cta.sync 1 128 proxy leak & partial cohort (tid<32 vs 128) rejected")
+      (cons (rejected-sm90a-p k-m53) "Mutant M53: tid.x >> 32 shift-mask divergence around WGMMA rejected")
+      (cons (rejected-sm90a-p k-m54) "Mutant M54: e-atomic-add on slice-ro inside Hopper kernel (s-nanosleep) rejected")
+      (cons (rejected-sm90a-p k-m55) "Mutant M55: cp.async -> WGMMA without fence.proxy.async rejected")
+      (cons (and (rejected-sm90a-p k-m56a) (rejected-sm90a-p k-m56b))
+            "Mutant M56: WGMMA tile footprint > SMEM (16B vs 8192B) & lane-divergent descriptor rejected")
+      (cons (rejected-sm90a-p k-m57) "Mutant M57: unaligned TMA SMEM byte offset (+8, not 16B aligned) rejected"))))
+
+;; Replaces the braced accumulator vector "{...}" on the first wgmma.mma_async line in ptx with new-vec.
+(def- replace-wgmma-acc-vec ((ptx str) (new-vec str)) -> str
+  (let* ((wg (string-find ptx "wgmma.mma_async" 0))
+         (lb (if (fx>= wg 0) (string-find ptx "{" wg) -1))
+         (rb (if (fx>= lb 0) (string-find ptx "}" lb) -1)))
+    (if (and (fx>= lb 0) (fx> rb lb))
+      (cat (sub ptx 0 lb) new-vec (sub ptx (fx+ rb 1) (len ptx)))
+      ptx)))
+
+;; Collects lowered PTX Oracle 2 CFG & shape mutants M58..M62.
+(def- collect-mutants-m58-m62 ((ptx-k1 str) (ptx-k6 str)) -> (list (pair bool str))
+  (let* ((acc-r (first-wgmma-acc-reg ptx-k1))
+         (m58 (replace-first ptx-k6 ".version 8.1" ".version 8.0"))
+         (k1-with-p (replace-first ptx-k1 "\n{\n" "\n{\n    .reg .pred %p_m<2>;\n"))
+         (m59 (replace-first k1-with-p "    wgmma.wait_group.sync.aligned 0;"
+                             (cat "    setp.eq.s32 %p_m0, 0, 0;\n    @%p_m0 wgmma.wait_group.sync.aligned 0;\n"
+                                  "    mov.f32 " acc-r ", " acc-r ";")))
+         (m60 (replace-first k1-with-p "    wgmma.wait_group.sync.aligned 0;"
+                             (cat "    setp.eq.s32 %p_m0, 0, 0;\n    @%p_m0 bra L_USE;\n"
+                                  "    wgmma.wait_group.sync.aligned 0;\nL_USE:\n"
+                                  "    mov.f32 " acc-r ", " acc-r ";")))
+         (m61 (replace-wgmma-acc-vec
+                (replace-first ptx-k1 ".m64n64k16.f32." ".m64n8k16.f32.") (cat "{" acc-r "}")))
+         (ptx-clean (mk-clean-wg-ptx "m62_base"))
+         (m62 (replace-first
+                (replace-first ptx-clean "\n{\n" "\n{\n    .reg .u32 %r_stm;\n")
+                "    wgmma.fence.sync.aligned;"
+                "    mov.u32 %r_stm, 0;\n    stmatrix.sync.aligned.m8n8.x1.shared.b16 [%r_stm], {%r_stm};\n    wgmma.fence.sync.aligned;")))
+    (list
+      (cons (o2-err-p ptx-k6 m58) "Mutant M58: lowered PTX DSM st.async kernel with .version 8.0 (< 8.1) rejected by Oracle 2")
+      (cons (o2-err-p ptx-k1 m59) "Mutant M59: lowered PTX predicated @%p wgmma.wait_group 0 followed by mov.f32 acc rejected by CFG Oracle 2")
+      (cons (o2-err-p ptx-k1 m60) "Mutant M60: lowered PTX forward @%p bra L_USE bypassing wgmma.wait_group 0 rejected by CFG Oracle 2")
+      (cons (o2-err-p ptx-k1 m61) "Mutant M61: lowered PTX single-reg WGMMA acc {%f0} for m64n8k16.f32 (needs 4) rejected by Oracle 2")
+      (cons (o2-err-p ptx-clean m62) "Mutant M62: lowered PTX stmatrix before WGMMA without fence.proxy.async rejected by CFG Oracle 2"))))
+
+;; Collects Round-3 negative mutants M63..M67 (single-lane clobber, reg-array acc, setmaxnreg credit/double-dec, mbar arrive/sync).
+(def- collect-mutants-m63-m67 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb"))
+         (m-ra (mk-mma16 "acc_" "da" "db"))
+         (ra-wr (ir/s-reg-array-set "acc" 'f32 (i0) (ir/e-lit 'f32 1.0)))
+         (t-true (ir/e-binop 'bool 'eq (ir/e-lit 'i32 1) (ir/e-lit 'i32 1)))
+         (k-m63 (ir/make-girkernel "m63_sl_clobber" nil 128 1 1 (list sm-m) nil nil
+                  (list (ir/s-let "p" 'bool (tid-eq 0))
+                        (ir/s-if t-true (list (ir/s-set "p" 'bool t-true)) nil t)
+                        (ir/s-if (ir/e-var 'bool "p") (list (ir/s-mbar-init "mb" (u0) 1)) nil nil)
+                        (ir/s-mbar-fence-init) (ir/s-sync)
+                        (ir/s-if (tid-eq 0) (list (ir/s-mbar-inval "mb" (u0))) nil nil))))
+         (k-m64a (ir/make-girkernel "m64_ra_inflight_wr" (list p-out) 128 1 1 (list sm-a sm-b) nil nil
+                   (list (ir/s-reg-array "acc" 'f32 8) da db (ir/s-wgmma-fence) m-ra
+                         (ir/s-wgmma-commit) ra-wr (ir/s-wgmma-wait 0))))
+         (k-m64b (ir/make-girkernel "m64_ra_post_fence_wr" (list p-out) 128 1 1 (list sm-a sm-b) nil nil
+                   (list (ir/s-reg-array "acc" 'f32 8) da db (ir/s-wgmma-fence) ra-wr m-ra
+                         (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))
+         (k-m65a (ir/make-girkernel "m65_cu_credit_forgery" nil 384 1 1 nil nil nil
+                   (list (ir/s-if (bid-eq 0)
+                           (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'dec 40 128)) nil nil))
+                           (list (ir/s-if (tid-ge 128) (list (ir/s-setmaxnreg 'inc 232 256)) nil nil)) t))))
+         (k-m65b (ir/make-girkernel "m65_same_wg_dbl_dec" nil 512 1 1 nil nil nil
+                   (list (ir/s-if (tid-lt 256) (list (ir/s-setmaxnreg 'dec 80 256)) nil nil) (ir/s-sync)
+                         (ir/s-if (tid-lt 256) (list (ir/s-setmaxnreg 'dec 40 256)) nil nil) (ir/s-sync)
+                         (ir/s-if (tid-ge 256) (list (ir/s-setmaxnreg 'inc 224 256)) nil nil))))
+         (k-m66a (ir/make-girkernel "m66_div_even_arrive" nil 256 1 1 (list sm-m) nil nil
+                   (append (mk-tma-init-seq 128)
+                           (cons (ir/s-if (ir/e-binop 'bool 'eq
+                                            (ir/e-binop 'i32 'bit-and (ir/e-coord 'tid-x) (ir/e-lit 'i32 1)) (i0))
+                                   (list (ir/s-mbar-arrive "mb" (u0))) nil nil)
+                                 (mbar-end0)))))
+         (k-m66b (ir/make-girkernel "m66_both_arms_over_arrive" nil 256 1 1 (list sm-m) nil nil
+                   (append (mk-tma-init-seq 128)
+                           (cons (ir/s-if (tid-lt 128) (list (ir/s-mbar-arrive "mb" (u0)))
+                                   (list (ir/s-mbar-arrive "mb" (u0))) nil)
+                                 (mbar-end0)))))
+         (k-m67 (ir/make-girkernel "m67_mbar_arrive_no_sync" nil 128 1 1 (list sm-m) nil nil
+                  (append (list (mk-is-t0) (if-t0 (list (ir/s-mbar-init "mb" (u0) 128)))
+                                (ir/s-mbar-fence-init) (ir/s-mbar-arrive "mb" (u0)))
+                          (mbar-end0)))))
+    (list
+      (cons (rejected-sm90a-p k-m63) "Mutant M63: single-lane-vars clobbered in s-if before s-mbar-init rejected")
+      (cons (and (rejected-sm90a-p k-m64a) (rejected-sm90a-p k-m64b))
+            "Mutant M64: s-reg-array WGMMA acc in-flight write & post-fence write before mma rejected")
+      (cons (and (rejected-sm90a-p k-m65a) (rejected-sm90a-p k-m65b))
+            "Mutant M65: setmaxnreg CTA-uniform credit forgery & same-warpgroup double-dec rejected")
+      (cons (and (rejected-sm90a-p k-m66a) (rejected-sm90a-p k-m66b))
+            "Mutant M66: divergent (tid&1)==0 mbar arrive & both-arms over-arrival (256!=128) rejected")
+      (cons (rejected-sm90a-p k-m67)
+            "Mutant M67: missing s-sync after elected s-mbar-init before non-elected s-mbar-arrive rejected"))))
+
+;; Collects Round-3 negative mutants M68..M71 (concurrent load/store, DSM bad mbar/2-mbar, loop div ret, sw128 tile/off).
+(def- collect-mutants-m68-m71 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-2k (ir/make-girsmem "sa" 'bf16 1024)) (sm-f (ir/make-girsmem "sa" 'f32 64))
+         (sm-d (ir/make-girsmem "dsm" 'u32 64)) (sm-m4 (ir/make-girsmem "mb" 'u64 4))
+         (da (mk-desc-let "da" "sa")) (db (mk-desc-let "db" "sb")) (m8 (mk-mma16 "d" "da" "db"))
+         (k-m68 (ir/make-girkernel "m68_ws_store_vs_load" (list p-out) 256 1 1 (list sm-f) nil nil
+                  (list (ir/s-sm90a-hints 1 0)
+                        (ir/s-if (tid-lt 128)
+                          (list (ir/s-store-shared "sa" 'f32 (i0) (ir/e-lit 'f32 1.0)))
+                          (list (ir/s-let "v" 'f32 (ir/e-load-shared 'f32 "sa" (i0)))
+                                (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "v")))
+                          nil))))
+         (k-m69a (ir/make-girkernel "m69_dsm_data_as_mbar" nil 128 1 1 (list sm-d sm-m4) nil nil
+                   (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+                           (append (list (ir/s-cluster-arrive) (ir/s-cluster-wait)
+                                         (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (ir/e-lit 'u32 1)))
+                                         (ir/s-let "pd" 'u32 (ir/e-mapa-cluster "dsm" (u0) (ir/e-var 'u32 "pr")))
+                                         (ir/s-let "pm" 'u32 (ir/e-mapa-cluster "dsm" (ir/e-lit 'u32 4) (ir/e-var 'u32 "pr")))
+                                         (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                                                      (ir/s-st-async-cluster (ir/e-var 'u32 "pd") (ir/e-lit 'u32 42)
+                                                                             (ir/e-var 'u32 "pm") 4))))
+                                   (dsm-end0)))))
+         (k-m69b (ir/make-girkernel "m69_dsm_2mbar_1tx" nil 128 1 1 (list sm-d sm-m4) nil nil
+                   (append (list (ir/s-sm90a-hints 1 2) (mk-is-t0)
+                                 (if-t0 (list (ir/s-mbar-init "mb" (u0) 1) (ir/s-mbar-init "mb" (ir/e-lit 'u32 8) 1)))
+                                 (ir/s-mbar-fence-init) (ir/s-sync) (ir/s-cluster-arrive) (ir/s-cluster-wait))
+                           (append (mk-peer-rank-stmts)
+                                   (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                                                      (ir/s-mbar-expect-tx "mb" (ir/e-lit 'u32 8) 4)
+                                                      (ir/s-st-async-cluster (ir/e-var 'u32 "peer_dst") (ir/e-lit 'u32 42)
+                                                                             (ir/e-var 'u32 "peer_mb") 4)))
+                                         (ir/s-mbar-try-wait "mb" (u0) (u0)) (ir/s-mbar-try-wait "mb" (ir/e-lit 'u32 8) (u0))
+                                         (ir/s-cluster-arrive) (ir/s-cluster-wait)
+                                         (if-t0 (list (ir/s-mbar-inval "mb" (u0)) (ir/s-mbar-inval "mb" (ir/e-lit 'u32 8)))))))))
+         (k-m70 (ir/make-girkernel "m70_loop_sync_div_ret" nil 128 1 1 nil nil nil
+                  (list (ir/s-sm90a-hints 1 0) (ir/s-let "i" 'i32 (i0))
+                        (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 4))
+                          (list (ir/s-sync) (ir/s-if (tid-eq 5) (list (ir/s-return)) nil nil)
+                                (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (ir/e-lit 'i32 1))))
+                          t))))
+         (k-m71a (ir/make-girkernel "m71_sw128_2k_oob" (list p-out) 128 1 1 (list sm-2k sm-b) nil nil
+                   (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                           (list da db (ir/s-wgmma-fence) m8 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+         (k-m71b (ir/make-girkernel "m71_nonlit_desc_off" (list p-out) 128 1 1 (list sm-a sm-b) nil nil
+                   (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                           (list (ir/s-let "off" 'u32 (ir/e-binop 'u32 'mul (ir/e-coord 'bid-x) (ir/e-lit 'u32 16)))
+                                 (ir/s-let "da" 'u64 (ir/e-wgmma-desc "sa" (ir/e-var 'u32 "off") 128 1024 'sw128))
+                                 db (ir/s-wgmma-fence) m8 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))))
+    (list
+      (cons (rejected-sm90a-p k-m68) "Mutant M68: concurrent warp-specialized s-store-shared vs e-load-shared on same SMEM rejected")
+      (cons (and (rejected-sm90a-p k-m69a) (rejected-sm90a-p k-m69b))
+            "Mutant M69: Cluster DSM st.async targeting data SMEM as mbar & 2 pending mbars with 1 tx rejected")
+      (cons (rejected-sm90a-p k-m70) "Mutant M70: loop while { s-sync; if (tid==5) s-return; i++ } rejected across back-edge")
+      (cons (and (rejected-sm90a-p k-m71a) (rejected-sm90a-p k-m71b))
+            "Mutant M71: sw128 SBO=1024 M=64 tile > 2048B SMEM & non-literal desc offset rejected"))))
+
+;; Collects Round-4 negative mutants M72..M76 (single-lane, shadow/e2m1, mbar lane/join/div-loop, WGMMA LBO/RS/u32/slot).
+(def- collect-mutants-m72-m76 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-512 (ir/make-girsmem "sa" 'bf16 256)) (sm-fb (ir/make-girsmem "sb" 'f16 1024))
+         (sm-t (ir/make-girsmem "tile" 'u8 4096)) (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (k-m72a (mk-k "m72_div_sl_join" nil 128 (list sm-m)
+                   (list (ir/s-let "p" 'bool (tid-eq 0))
+                         (ir/s-if (tid-lt 64) (list (ir/s-set "p" 'bool (tid-eq 0)))
+                                  (list (ir/s-set "p" 'bool (tid-eq 64))) nil)
+                         (ir/s-if (ir/e-var 'bool "p") (list (ir/s-mbar-init "mb" (u0) 1)) nil nil)
+                         (ir/s-mbar-fence-init) (ir/s-sync) (ir/s-if (tid-eq 0) (list (ir/s-mbar-inval "mb" (u0))) nil nil))))
+         (k-m72b (mk-k "m72_div_sl_set" nil 256 (list sm-m)
+                   (list (ir/s-let "p" 'bool (tid-eq 0))
+                         (ir/s-if (tid-ge 128) (list (ir/s-set "p" 'bool (tid-eq 129))) nil nil)
+                         (ir/s-if (ir/e-var 'bool "p") (list (ir/s-mbar-init "mb" (u0) 1)) nil nil)
+                         (ir/s-mbar-fence-init) (ir/s-sync) (ir/s-if (tid-eq 0) (list (ir/s-mbar-inval "mb" (u0))) nil nil))))
+         (k-m73a (mk-k "m73_lex_shadow" nil 128 nil
+                   (list (ir/s-sm90a-hints 1 0) (ir/s-let "x" 'i32 (ir/e-coord 'tid-x))
+                         (ir/s-if (bid-eq 0) (list (ir/s-let "x" 'i32 (i0)) (ir/s-set "x" 'i32 (i0)))
+                                  (list (ir/s-let "x" 'i32 (i0)) (ir/s-set "x" 'i32 (i0))) t)
+                         (ir/s-if (ir/e-binop 'bool 'eq (ir/e-var 'i32 "x") (i0)) (list (ir/s-sync)) nil nil))))
+         (k-m73b (mk-k "m73_e2m1_clobber" nil 128 nil
+                   (append (cons (ir/s-sm90a-hints 1 0) (mk-let-regs "u" 4 'f32 (ir/e-lit 'f32 0.0)))
+                           (list (ir/s-e2m1-decode4 "u0" "u1" "u2" "u3" (ir/e-cast 'u32 'i32 (ir/e-coord 'tid-x)))
+                                 (ir/s-if (ir/e-binop 'bool 'eq (ir/e-var 'f32 "u0") (ir/e-lit 'f32 0.0))
+                                   (list (ir/s-sync)) nil nil)))))
+         (k-m74a (mk-k "m74_lane0_lane1_nosync" nil 128 (list sm-m)
+                   (append (list (mk-is-t0) (if-t0 (list (ir/s-mbar-init "mb" (u0) 1))) (ir/s-mbar-fence-init)
+                                 (ir/s-if (tid-eq 1) (list (ir/s-mbar-arrive "mb" (u0))) nil nil))
+                           (mbar-end0))))
+         (k-m74b (mk-k "m74_cu_cnt_mismatch" nil 128 (list sm-m)
+                   (append (list (mk-is-t0)
+                                 (ir/s-if (bid-eq 0) (list (if-t0 (list (ir/s-mbar-init "mb" (u0) 1))))
+                                          (list (if-t0 (list (ir/s-mbar-init "mb" (u0) 128)))) t)
+                                 (ir/s-mbar-fence-init) (ir/s-sync) (if-t0 (list (ir/s-mbar-arrive "mb" (u0)))))
+                           (mbar-end0))))
+         (k-m74c (mk-k "m74_cu_partial_init" nil 128 (list sm-m)
+                   (append (list (mk-is-t0) (ir/s-if (bid-eq 0) (list (if-t0 (list (ir/s-mbar-init "mb" (u0) 1)))) nil t)
+                                 (ir/s-mbar-fence-init) (ir/s-sync) (if-t0 (list (ir/s-mbar-arrive "mb" (u0)))))
+                           (mbar-end0))))
+         (k-m75a (mk-k "m75_div_sum_expect_tx" nil 128 (list sm-t sm-m)
+                   (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 2))
+                           (cons (ir/s-if (tid-lt 64)
+                                   (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                                      (ir/s-tma-load 1 "tile" (u0) "tm" (list (i0)) "mb" (u0) 1024 nil))))
+                                   (list (ir/s-if (tid-eq 64) (list (ir/s-mbar-expect-tx "mb" (u0) 1024)) nil nil)) nil)
+                                 (mbar-end0)))))
+         (k-m75b (mk-k "m75_div_while_arrive" nil 128 (list sm-m)
+                   (append (mk-tma-init-seq 64)
+                           (append (list (ir/s-let "i" 'i32 (i0))
+                                         (ir/s-while (ir/e-binop 'bool 'bit-and (tid-lt 64)
+                                                                 (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (i32 1)))
+                                           (list (ir/s-mbar-arrive "mb" (u0))
+                                                 (ir/s-set "i" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "i") (i32 1))))
+                                           nil))
+                                   (mbar-end0)))))
+         (k-m76a (mk-k "m76_lbo65536_oob" (list p-out) 128 (list sm-512 sm-b)
+                   (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                           (list (ir/s-let "da" 'u64 (ir/e-wgmma-desc "sa" (u0) 65536 128 'none))
+                                 (mk-desc-let "db" "sb") (ir/s-wgmma-fence) (mk-mma16 "d" "da" "db")
+                                 (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+         (k-m76b (mk-k "m76_rs_reused_as_acc" nil 128 (list sm-fb)
+                   (append (mk-let-regs "d" 4 'b32 (ir/e-lit 'b32 0))
+                     (append (mk-let-regs "a" 4 'b32 (ir/e-lit 'b32 0))
+                       (append (mk-let-regs "b" 4 'b32 (ir/e-lit 'b32 0))
+                         (list (ir/s-let "db" 'u64 (ir/e-wgmma-desc "sb" (u0) 64 512 'sw64)) (ir/s-wgmma-fence)
+                               (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f16 'f16 'f16 (mk-reg-names "d" 4)
+                                                     (mk-reg-names "a" 4) (ir/e-var 'u64 "db") 1 1 1 0 0)
+                               (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f16 'f16 'f16 (mk-reg-names "a" 4)
+                                                     (mk-reg-names "b" 4) (ir/e-var 'u64 "db") 1 1 1 0 0)
+                               (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))))
+         (k-m76c (mk-k "m76_rs_u32_rejected" (list p-out) 128 (list sm-fb)
+                   (append (mk-let-regs "c" 8 'f32 (ir/e-lit 'f32 0.0))
+                     (append (mk-let-regs "a" 4 'u32 (u0))
+                       (list (ir/s-let "db" 'u64 (ir/e-wgmma-desc "sb" (u0) 64 512 'sw64)) (ir/s-wgmma-fence)
+                             (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f32 'f16 'f16 (mk-reg-names "c" 8)
+                                                   (mk-reg-names "a" 4) (ir/e-var 'u64 "db") 1 1 1 0 0)
+                             (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))))
+         (k-m76d (mk-k "m76_noncanon_acc00" (list p-out) 128 (list sm-a sm-b)
+                   (list (ir/s-reg-array "acc" 'f32 8) (mk-desc-let "da" "sa") (mk-desc-let "db" "sb") (ir/s-wgmma-fence)
+                         (ir/s-wgmma-mma-async 'ss 'm64n16k16 'f32 'bf16 'bf16
+                                               (cons "acc_00" (cdr (mk-reg-names "acc_" 8)))
+                                               (ir/e-var 'u64 "da") (ir/e-var 'u64 "db") 1 1 1 0 0)
+                         (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)))))
+    (list
+      (cons (and (rejected-sm90a-p k-m72a) (rejected-sm90a-p k-m72b))
+            "Mutant M72: divergent single-lane-vars join & divergent s-set on single-lane var rejected")
+      (cons (and (rejected-sm90a-p k-m73a) (rejected-sm90a-p k-m73b))
+            "Mutant M73: lexical s-let shadow keeping outer divergence & s-e2m1-decode4 clobber rejected")
+      (cons (and (rejected-sm90a-p k-m74a) (rejected-sm90a-p k-m74b) (rejected-sm90a-p k-m74c))
+            "Mutant M74: lane0-init/lane1-arrive without sync & CTA-uniform mbar count/partial-init mismatch rejected")
+      (cons (and (rejected-sm90a-p k-m75a) (rejected-sm90a-p k-m75b))
+            "Mutant M75: divergent mbar expect_tx sum (2048!=1024) & divergent s-while mbar arrive rejected")
+      (cons (and (rejected-sm90a-p k-m76a) (rejected-sm90a-p k-m76b) (rejected-sm90a-p k-m76c) (rejected-sm90a-p k-m76d))
+            "Mutant M76: WGMMA LBO=65536 OOB, live RS reused as acc, u32 RS operand, & non-canonical acc_00 rejected"))))
+
+;; Builds a Cluster DSM mutant kernel with custom cluster rank cr and custom peer-rank/mapa statement list.
+(def- mk-dsm-mutant ((name str) (cr i64) (peer-ss (list any))) -> ir/GirKernel
+  (let ((sm-d (ir/make-girsmem "dsm" 'u32 64)) (sm-m (ir/make-girsmem "mb" 'u64 2)))
+    (mk-k name nil 128 (list sm-d sm-m)
+      (append (cons (ir/s-sm90a-hints 1 cr) (mk-tma-init-seq 1))
+        (append (list (ir/s-cluster-arrive) (ir/s-cluster-wait))
+          (append peer-ss
+            (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                               (ir/s-st-async-cluster (ir/e-var 'u32 "pd") (u32 7) (ir/e-var 'u32 "pm") 4)))
+                  (dsm-end0))))))))
+
+;; Collects Round-4 negative mutants M77..M80 (setmaxnreg overlap/infeas/deadlock, bar.cta, DSM rank/overlap, cluster/TMA).
+(def- collect-mutants-m77-m80 () -> (list (pair bool str))
+  (let* ((sm-t (ir/make-girsmem "tile" 'u8 4096)) (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (k-m77a (mk-k "m77_wg_overlap_dec" nil 512 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'dec 80 128)) nil nil) (ir/s-sync)
+                         (ir/s-if (tid-lt 256) (list (ir/s-setmaxnreg 'dec 40 256)) nil nil) (ir/s-sync)
+                         (ir/s-if (tid-ge 256) (list (ir/s-setmaxnreg 'inc 232 256)) nil nil))))
+         (k-m77b (mk-k "m77_cu_inc_infeas" nil 384 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'dec 200 128))
+                                  (list (ir/s-if (bid-eq 0) (list (ir/s-setmaxnreg 'inc 192 256))
+                                                 (list (ir/s-setmaxnreg 'inc 232 256)) t)) nil))))
+         (k-m77c (mk-k "m77_inc_sync_dec_deadlock" nil 384 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'inc 216 128)) nil nil) (ir/s-sync)
+                         (ir/s-if (tid-ge 128) (list (ir/s-setmaxnreg 'dec 40 256)) nil nil))))
+         (k-m78a (mk-k "m78_bar_empty_div_dbl" nil 256 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-bar-cta-arrive 1 256)) nil nil)
+                         (ir/s-if (tid-lt 128) nil nil nil))))
+         (k-m78b (mk-k "m78_bar_conflict_cnt" nil 256 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-bar-cta-sync 1 256))
+                                  (list (ir/s-bar-cta-sync 1 128)) nil))))
+         (k-m79a1 (mk-dsm-mutant "m79_rank_and0" 2
+                    (list (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-and (ir/e-coord 'cluster-ctarank) (u0)))
+                          (ir/s-let "pd" 'u32 (ir/e-mapa-cluster "dsm" (u0) (ir/e-var 'u32 "pr")))
+                          (ir/s-let "pm" 'u32 (ir/e-mapa-cluster "mb" (u0) (ir/e-var 'u32 "pr"))))))
+         (k-m79a2 (mk-dsm-mutant "m79_rank_xor5_cr2" 2
+                    (list (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 5)))
+                          (ir/s-let "pd" 'u32 (ir/e-mapa-cluster "dsm" (u0) (ir/e-var 'u32 "pr")))
+                          (ir/s-let "pm" 'u32 (ir/e-mapa-cluster "mb" (u0) (ir/e-var 'u32 "pr"))))))
+         (k-m79b (mk-dsm-mutant "m79_rank_mismatch" 4
+                   (list (ir/s-let "pr1" 'u32 (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 1)))
+                         (ir/s-let "pr3" 'u32 (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 3)))
+                         (ir/s-let "pd" 'u32 (ir/e-mapa-cluster "dsm" (u0) (ir/e-var 'u32 "pr1")))
+                         (ir/s-let "pm" 'u32 (ir/e-mapa-cluster "mb" (u0) (ir/e-var 'u32 "pr3"))))))
+         (k-m79c (mk-dsm-mutant "m79_4b_8b_overlap" 2
+                   (list (ir/s-let "pr" 'u32 (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 1)))
+                         (ir/s-let "pd" 'u32 (ir/e-mapa-cluster "mb" (u32 4) (ir/e-var 'u32 "pr")))
+                         (ir/s-let "pm" 'u32 (ir/e-mapa-cluster "mb" (u0) (ir/e-var 'u32 "pr"))))))
+         (k-m79d (mk-k "m79_store_over_mbar" nil 128 (list sm-m)
+                   (append (mk-tma-init-seq 1)
+                           (list (ir/s-store-shared "mb" 'u64 (i0) (ir/e-lit 'u64 0))
+                                 (ir/s-sync) (if-t0 (list (ir/s-mbar-inval "mb" (u0))))))))
+         (k-m80a (mk-k "m80_bid0_cluster_arrive" nil 128 nil
+                   (list (ir/s-sm90a-hints 1 2)
+                         (ir/s-if (bid-eq 0) (list (ir/s-cluster-arrive)) nil t)
+                         (ir/s-cluster-wait))))
+         (k-m80b (mk-k "m80_div_tma_st_nosync" nil 128 (list sm-t)
+                   (list (ir/s-tma-param "tm") (mk-is-t0)
+                         (if-t0 (list (ir/s-tma-store 2 "tm" (list (i0) (i0)) "tile" (u0))
+                                      (ir/s-tma-commit) (ir/s-tma-wait 0)))
+                         (ir/s-store-shared "tile" 'u8 (i0) (ir/e-lit 'u8 1))))))
+    (list
+      (cons (and (rejected-sm90a-p k-m77a) (rejected-sm90a-p k-m77b) (rejected-sm90a-p k-m77c))
+            "Mutant M77: setmaxnreg overlapping WG credits, CTA-uniform inc 192/232 vs dec 200, & inc-sync-dec deadlock rejected")
+      (cons (and (rejected-sm90a-p k-m78a) (rejected-sm90a-p k-m78b))
+            "Mutant M78: named barrier.cta empty divergent s-if double-count & conflicting counts (256 vs 128) rejected")
+      (cons (and (rejected-sm90a-p k-m79a1) (rejected-sm90a-p k-m79a2) (rejected-sm90a-p k-m79b)
+                 (rejected-sm90a-p k-m79c) (rejected-sm90a-p k-m79d))
+            "Mutant M79: DSM non-perm rank (&0, ^5@cr2), mismatched ranks, 4B-vs-8B mb+4 overlap, & st.shared mb rejected")
+      (cons (and (rejected-sm90a-p k-m80a) (rejected-sm90a-p k-m80b))
+            "Mutant M80: bid==0 cluster-arrive + cluster-wait & divergent TMA-store without full-CTA s-sync rejected"))))
+
+;; Collects Round-4 Oracle 2 lowered PTX mutants M81a..M81d.
+(def- collect-mutants-m81 ((ptx-k1 str) (ptx-k5 str)) -> (list (pair bool str))
+  (let* ((acc-r (first-wgmma-acc-reg ptx-k1))
+         (mma-ln (extract-line-with ptx-k1 "wgmma.mma_async"))
+         (m81a (replace-first ptx-k1 "    bar.sync 0;" "    barrier.cta.sync 1, 32;"))
+         (m81b (replace-first
+                 (replace-first ptx-k1 "\n{\n" "\n{\n    .reg .u32 %r_m81;\n    .reg .u16 %rh_m81;\n")
+                 "    wgmma.commit_group.sync.aligned;"
+                 "    mov.u32 %r_m81, 0;\n    mov.u16 %rh_m81, 0;\n    st.shared.u16 [%r_m81], %rh_m81;\n    wgmma.commit_group.sync.aligned;"))
+         (m81c (replace-first ptx-k1 "    wgmma.wait_group.sync.aligned 0;"
+                              (cat "    wgmma.wait_group.sync.aligned 0;\n    mov.f32 " acc-r ", " acc-r ";\n"
+                                   mma-ln "\n    wgmma.commit_group.sync.aligned;\n    wgmma.wait_group.sync.aligned 0;")))
+         (m81d (replace-first ptx-k5 "\n.minnctapersm 1" "")))
+    (list
+      (cons (and (o2-err-p ptx-k1 m81a) (o2-err-p ptx-k1 m81b)
+                 (fx> (len mma-ln) 0) (o2-err-p ptx-k1 m81c) (o2-err-p ptx-k5 m81d))
+            "Mutant M81: Oracle 2 rejects partial barrier.cta.sync 1,32 proxy, in-flight st.shared, post-wait unfenced WGMMA, & setmaxnreg without .minnctapersm"))))
+
+;; Collects Round-5 negative mutants M82..M86 (WGMMA unif kill, early-ret/flag, cluster DSM div/cast, TMA off/17B, named-bar race/dup).
+(def- collect-mutants-m82-m86 () -> (list (pair bool str))
+  (let* ((sm-t (ir/make-girsmem "tile" 'u8 4096)) (sm-17 (ir/make-girsmem "tile" 'u8 17))
+         (sm-d (ir/make-girsmem "dsm" 'u32 64)) (sm-m (ir/make-girsmem "mb" 'u64 2))
+         (k-m82 (mk-wgmma-mutant "m82_acc_unif_kill" 128
+                  (list (mk-desc-let "da" "sa") (mk-desc-let "db" "sb") (ir/s-wgmma-fence)
+                        (mk-mma64 "d" "da" "db") (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                        (ir/s-if (ir/e-binop 'bool 'eq (ir/e-var 'f32 "d0") (ir/e-lit 'f32 0.0))
+                          (list (ir/s-sync)) nil nil))))
+         (k-m83a (mk-k "m83_early_ret_cohort" nil 128 nil
+                   (list (ir/s-sm90a-hints 1 0) (ir/s-if (tid-ge 64) (list (ir/s-return)) nil nil)
+                         (ir/s-bar-cta-sync 1 128))))
+         (k-m83b (mk-k "m83_tid0_and_flag" nil 128 (list sm-m)
+                   (list (ir/s-let "flag" 'bool (bid-eq 0))
+                         (ir/s-if (ir/e-binop 'bool 'bit-and (tid-eq 0) (ir/e-var 'bool "flag"))
+                           (list (ir/s-mbar-init "mb" (u0) 1)) nil nil)
+                         (ir/s-mbar-fence-init) (ir/s-sync)
+                         (ir/s-if (tid-eq 0) (list (ir/s-mbar-inval "mb" (u0))) nil nil))))
+         (k-m84a (mk-k "m84_cluster_div_st" nil 128 (list sm-d sm-m)
+                   (append (cons (ir/s-sm90a-hints 1 2) (mk-tma-init-seq 1))
+                     (append (list (ir/s-cluster-arrive) (ir/s-cluster-wait))
+                       (append (mk-peer-rank-stmts)
+                         (cons (ir/s-if (ir/e-binop 'bool 'eq (ir/e-coord 'cluster-ctarank) (u0))
+                                 (list (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 4)
+                                                    (ir/s-st-async-cluster (ir/e-var 'u32 "peer_dst") (u32 42)
+                                                                           (ir/e-var 'u32 "peer_mb") 4))))
+                                 nil t)
+                               (dsm-end0)))))))
+         (k-m84b (mk-dsm-mutant "m84_bool_rank" 2
+                   (list (ir/s-let "pr" 'u32 (ir/e-cast 'u32 'bool (ir/e-cast 'bool 'u32
+                                               (ir/e-binop 'u32 'bit-xor (ir/e-coord 'cluster-ctarank) (u32 1)))))
+                         (ir/s-let "pd" 'u32 (ir/e-mapa-cluster "dsm" (u0) (ir/e-var 'u32 "pr")))
+                         (ir/s-let "pm" 'u32 (ir/e-mapa-cluster "mb" (u0) (ir/e-var 'u32 "pr"))))))
+         (k-m85a (mk-k "m85_dyn_tma_off" nil 128 (list sm-t sm-m)
+                   (append (cons (ir/s-tma-param "tm") (mk-tma-init-seq 1))
+                     (cons (ir/s-let "off" 'u32 (ir/e-binop 'u32 'mul (ir/e-coord 'bid-x) (u32 16)))
+                       (cons (if-t0 (list (ir/s-mbar-expect-tx "mb" (u0) 1024)
+                                          (ir/s-tma-load 1 "tile" (ir/e-var 'u32 "off") "tm" (list (i0)) "mb" (u0) 1024 nil)))
+                             (mbar-end0))))))
+         (k-m85b (mk-k "m85_17b_tma_st16" nil 128 (list sm-17)
+                   (list (ir/s-tma-param "tm") (mk-is-t0)
+                         (if-t0 (list (ir/s-tma-store 2 "tm" (list (i0) (i0)) "tile" (u32 16))
+                                      (ir/s-tma-commit) (ir/s-tma-wait-read 0) (ir/s-tma-wait 0))))))
+         (k-m86a (mk-k "m86_conc_bar_race" nil 256 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-bar-cta-sync 1 128)) (list (ir/s-bar-cta-sync 1 128)) nil))))
+         (k-m86b (mk-k "m86_dup_warp_arr" nil 128 nil
+                   (list (ir/s-if (tid-lt 32) (list (ir/s-bar-cta-arrive 1 64) (ir/s-bar-cta-sync 1 64)) nil nil)))))
+    (list
+      (cons (rejected-sm90a-p k-m82) "Mutant M82: WGMMA accumulator uniformity kill gating s-sync rejected")
+      (cons (and (rejected-sm90a-p k-m83a) (rejected-sm90a-p k-m83b))
+            "Mutant M83: partial early s-return stale cohort & (tid==0 && flag) mbar.init rejected")
+      (cons (and (rejected-sm90a-p k-m84a) (rejected-sm90a-p k-m84b))
+            "Mutant M84: cluster-divergent s-st-async-cluster & e-cast 'bool DSM peer rank rejected")
+      (cons (and (rejected-sm90a-p k-m85a) (rejected-sm90a-p k-m85b))
+            "Mutant M85: dynamic TMA SMEM offset & 17B TMA store at offset 16 rejected")
+      (cons (and (rejected-sm90a-p k-m86a) (rejected-sm90a-p k-m86b))
+            "Mutant M86: concurrent named-barrier race & duplicate same-warp arrival rejected"))))
+
+;; Extracts the first accumulator register name from the second wgmma.mma_async line in ptx.
+(def- second-wgmma-acc-reg ((ptx str)) -> str
+  (let* ((w1 (string-find ptx "wgmma.mma_async" 0))
+         (w2 (if (fx>= w1 0) (string-find ptx "wgmma.mma_async" (fx+ w1 15)) -1))
+         (lb (if (fx>= w2 0) (string-find ptx "{" w2) -1))
+         (cm (if (fx>= lb 0) (string-find ptx "," lb) -1)))
+    (if (and (fx>= lb 0) (fx> cm (fx+ lb 1))) (s/trim (sub ptx (fx+ lb 1) cm)) "%f8")))
+
+;; Collects Round-5 negative mutants M87..M89 (split bar setreg/late hints, fp8x2 isa80/RS e-var u32, Oracle 2 cross-arm & disjoint acc).
+(def- collect-mutants-m87-m89 () -> (list (pair bool str))
+  (let* ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+         (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096))
+         (sm-fb (ir/make-girsmem "sb" 'f16 1024))
+         (k-m87a (mk-k "m87_split_bar_deadlock" nil 256 nil
+                   (list (ir/s-sm90a-hints 2 0)
+                         (ir/s-if (tid-lt 128)
+                           (list (ir/s-setmaxnreg 'inc 216 128) (ir/s-bar-cta-sync 1 256))
+                           (list (ir/s-bar-cta-sync 1 256) (ir/s-setmaxnreg 'dec 40 128)) nil))))
+         (k-m87b (mk-k "m87_late_hints_2_0" nil 256 nil
+                   (list (ir/s-if (tid-lt 128) (list (ir/s-setmaxnreg 'inc 216 128)) nil nil) (ir/s-sync)
+                         (ir/s-if (tid-ge 128) (list (ir/s-setmaxnreg 'dec 40 128)) nil nil) (ir/s-sm90a-hints 2 0))))
+         (k-m88b (mk-k "m88_rs_evar_u32" (list p-out) 128 (list sm-fb)
+                   (append (mk-let-regs "c" 8 'f32 (ir/e-lit 'f32 0.0))
+                     (append (mk-let-regs "a" 4 'b32 (ir/e-lit 'b32 0))
+                       (list (ir/s-let "db" 'u64 (ir/e-wgmma-desc "sb" (u0) 64 512 'sw64)) (ir/s-wgmma-fence)
+                             (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f32 'f16 'f16 (mk-reg-names "c" 8)
+                                                   (list (ir/e-var 'u32 "a0") "a1" "a2" "a3")
+                                                   (ir/e-var 'u64 "db") 1 1 1 0 0)
+                             (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))))
+         (ptx-cl (mk-clean-wg-ptx "m89a_base"))
+         (m89a (replace-first
+                 (replace-first ptx-cl "\n{\n" "\n{\n    .reg .pred %p_m89;\n    .reg .u32 %r_m89;\n    .reg .u16 %rh_m89;\n")
+                 "    wgmma.fence.sync.aligned;"
+                 (cat "    setp.eq.s32 %p_m89, 0, 0;\n    @%p_m89 bra L_M89_WG;\n"
+                      "    mov.u32 %r_m89, 0;\n    mov.u16 %rh_m89, 0;\n    st.shared.u16 [%r_m89], %rh_m89;\n"
+                      "    bra L_M89_END;\nL_M89_WG:\n    wgmma.fence.sync.aligned;")))
+         (m89a2 (replace-first m89a "    wgmma.wait_group.sync.aligned 0;"
+                               "    wgmma.wait_group.sync.aligned 0;\nL_M89_END:"))
+         (k-two (mk-k "m89b_two_acc" (list p-out) 128 (list sm-a sm-b)
+                  (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+                    (append (mk-let-regs "e" 8 'f32 (ir/e-lit 'f32 0.0))
+                      (list (mk-desc-let "da" "sa") (mk-desc-let "db" "sb") (ir/s-wgmma-fence)
+                            (mk-mma16 "d" "da" "db") (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                            (ir/s-wgmma-fence) (mk-mma16 "e" "da" "db") (ir/s-wgmma-commit) (ir/s-wgmma-wait 0))))))
+         (ptx-two (cdr (pe/emit-ptx-sm90a k-two 'sm_90a nil)))
+         (acc-b (second-wgmma-acc-reg ptx-two))
+         (m89b (replace-first ptx-two
+                              "    wgmma.wait_group.sync.aligned 0;\n    wgmma.fence.sync.aligned;"
+                              (cat "    wgmma.wait_group.sync.aligned 0;\n    mov.f32 " acc-b ", " acc-b ";"))))
+    (list
+      (cons (and (rejected-sm90a-p k-m87a) (rejected-sm90a-p k-m87b))
+            "Mutant M87: split named-barrier setmaxnreg deadlock & late s-sm90a-hints 2 0 after inc;sync;dec rejected")
+      (cons (and (eq (car (gv90/verify-sm90a-kernel (mk-pos-nanosleep-fp8-cvt) 'sm_90a 80)) 'err)
+                 (rejected-sm90a-p k-m88b))
+            "Mutant M88: e-cvt-fp8x2 at max-ptx-isa=80 & mismatched RS e-var 'u32 on 'b32 rejected")
+      (cons (and (eq (car (gv90/verify-lowered-sm90a-ptx ptx-two)) 'ok)
+                 (o2-err-p ptx-cl m89a2) (o2-err-p ptx-two m89b))
+            "Mutant M89: Oracle 2 rejects cross-arm st.shared/wgmma race & unfenced mov to disjoint acc set B"))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4b: Additional Regressions (O(N) nested s-while, gir-format, & bank checker)
+;; ---------------------------------------------------------------------------
+
+;; Builds a chain of depth nested CTA-uniform s-while loops around body.
+(def- mk-nested-while-body ((depth i64) (body (list any))) -> (list any)
+  (if (fx<= depth 0)
+    body
+    (mk-nested-while-body (fx- depth 1)
+      (list (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "i") (ir/e-lit 'i32 0)) body t)))))
+
+;; Builds a Hopper sm_90a kernel with depth nested CTA-uniform s-while loops.
+(def- mk-nested-while-kernel ((name str) (depth i64)) -> ir/GirKernel
+  (ir/make-girkernel name nil 128 1 1 nil nil nil
+    (append (list (ir/s-sm90a-hints 1 0)
+                  (ir/s-let "i" 'i32 (ir/e-lit 'i32 0)))
+            (mk-nested-while-body depth (list (ir/s-set "i" 'i32 (ir/e-lit 'i32 1)))))))
+
+;; Generates n e-wgmma-desc s-let declarations named d0..d(n-1) over SMEM "sa".
+(def- mk-desc-lets-go ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-desc-lets-go (fx+ i 1) n
+      (cons (ir/s-let (cat "desc_" (str i)) 'u64
+                      (ir/e-wgmma-desc "sa" (ir/e-lit 'u32 0) 128 1024 'sw128)) acc))))
+
+;; Generates n sequential CTA-uniform scalar s-if branches updating local accumulator "acc".
+(def- mk-scalar-ifs-go ((i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-scalar-ifs-go (fx+ i 1) n
+      (cons (ir/s-if (ir/e-binop 'bool 'eq (ir/e-coord 'bid-x) (ir/e-lit 'i32 i))
+              (list (ir/s-set "acc" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "acc") (ir/e-lit 'i32 1))))
+              nil t)
+            acc))))
+
+;; Builds a valid Hopper sm_90a kernel exercising s-cp-async-v2 + proxy fence + s-sync + WGMMA.
+(def- mk-pos-cp-async-v2-hopper () -> ir/GirKernel
+  (let ((p-in (ir/make-girparam "in" 'slice-ro 'bf16)) (p-out (ir/make-girparam "out" 'slice-mut 'f32))
+        (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096)))
+    (mk-k "k_pos_cp_async_v2_hopper" (list p-in p-out) 128 (list sm-a sm-b)
+      (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+              (list (ir/s-cp-async-v2 'ca 16 "sa" (i0) "in" (i0)) (ir/s-cp-async-commit) (ir/s-cp-async-wait-all)
+                    (ir/s-fence-proxy-async 'cta) (ir/s-sync) (mk-desc-let "da" "sa") (mk-desc-let "db" "sb")
+                    (ir/s-wgmma-fence) (mk-mma16 "d" "da" "db") (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                    (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "d0")))))))
+
+;; Builds a Hopper sm_90a kernel with 50 descriptor variables and 50 scalar branches for linear-time scaling verification.
+(def- mk-scaling-50-kernel () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'f32))
+        (sm-a (ir/make-girsmem "sa" 'bf16 4096)) (sm-b (ir/make-girsmem "sb" 'bf16 4096)))
+    (mk-k "k_scaling_50_desc_50_if" (list p-out) 128 (list sm-a sm-b)
+      (append (mk-let-regs "d" 8 'f32 (ir/e-lit 'f32 0.0))
+              (append (cons (ir/s-let "acc" 'i32 (i0)) (mk-desc-lets-go 0 50 nil))
+                      (append (mk-scalar-ifs-go 0 50 nil)
+                              (list (mk-desc-let "db" "sb") (ir/s-wgmma-fence) (mk-mma16 "d" "desc_0" "db")
+                                    (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                                    (ir/s-store-global "out" 'f32 (ir/e-coord 'tid-x) (ir/e-var 'f32 "d0")))))))))
+
+;; Builds Reg 9 positive f16-accumulator WGMMA kernel (m64n16k16, d-ty='f16, 4 packed b32 acc regs).
+(def- mk-pos-f16-acc-wgmma () -> ir/GirKernel
+  (let ((p-out (ir/make-girparam "out" 'slice-mut 'b32)) (sm-b (ir/make-girsmem "sb" 'f16 1024)))
+    (mk-k "k_pos_f16_acc_wgmma" (list p-out) 128 (list sm-b)
+      (append (mk-let-regs "d" 4 'b32 (ir/e-lit 'b32 0))
+              (append (mk-let-regs "a" 4 'b32 (ir/e-lit 'b32 0))
+                      (list (ir/s-store-shared "sb" 'f16 (i0) (ir/e-lit 'f16 0)) (ir/s-fence-proxy-async 'cta) (ir/s-sync)
+                            (ir/s-let "db" 'u64 (ir/e-wgmma-desc "sb" (u0) 64 512 'sw64)) (ir/s-wgmma-fence)
+                            (ir/s-wgmma-mma-async 'rs 'm64n16k16 'f16 'f16 'f16 (mk-reg-names "d" 4)
+                                                  (mk-reg-names "a" 4) (ir/e-var 'u64 "db") 1 1 1 0 0)
+                            (ir/s-wgmma-commit) (ir/s-wgmma-wait 0)
+                            (ir/s-store-global "out" 'b32 (ir/e-coord 'tid-x) (ir/e-var 'b32 "d0"))))))))
+
+;; Builds Reg 10 positive kernel: s-nanosleep containing e-cvt-fp8x2 requiring PTX ISA 8.1.
+(def- mk-pos-nanosleep-fp8-cvt () -> ir/GirKernel
+  (mk-k "k_pos_nanosleep_fp8_cvt" nil 128 nil
+    (list (ir/s-nanosleep (ir/e-cvt-fp8x2 'u32 'f32-to-e4m3x2 (ir/e-lit 'f32 1.0) (ir/e-lit 'f32 2.0))))))
+
+;; Returns t iff ir/gir-format produces a non-empty string without "unknown-expr" on kernel k.
+(def- gir-fmt-clean-p ((k ir/GirKernel)) -> bool
+  (let ((fs (ir/gir-format k)))
+    (and (stringp fs) (fx> (len fs) 0) (not (has-sub-p fs "unknown-expr")))))
+
+;; Collects extra regressions (Reg 1..Reg 10) and returns (checks . list-of-(name . ptx)).
+(def- collect-extra-regressions ((k1 ir/GirKernel) (ptx-k1 str) (ptx-k3 str) (ptx-k6 str))
+      -> (pair (list (pair bool str)) (list (pair str str)))
+  (let* ((k-w22 (mk-nested-while-kernel "k_while_d22" 22))
+         (k-w33 (mk-nested-while-kernel "k_while_d33" 33))
+         (r-w22 (gv90/verify-sm90a-kernel k-w22 'sm_90a 85))
+         (r-w33 (gv90/verify-sm90a-kernel k-w33 'sm_90a 85))
+         (k-wait0 (mk-k "k_fmt_wait" nil 128 nil (list (ir/s-wgmma-wait 0))))
+         (k-wait1 (mk-k "k_fmt_wait" nil 128 nil (list (ir/s-wgmma-wait 1))))
+         (r-bad-sw (gb90/analyze-sm90a-kernel-banks k1 128 1 'sw_unknown))
+         (deg-8b-none (gb90/hopper-smem-bank-conflict-degree 'none 8 256 0))
+         (deg-8b-sw128 (gb90/hopper-smem-bank-conflict-degree 'sw128 8 256 0))
+         (deg-bad-sw (gb90/hopper-smem-bank-conflict-degree 'sw_bogus 8 256 0))
+         (k-cpv2 (mk-pos-cp-async-v2-hopper))
+         (r-cpv2-v (gv90/verify-sm90a-kernel k-cpv2 'sm_90a 85))
+         (r-cpv2-e (pe/emit-ptx-sm90a k-cpv2 'sm_90a nil))
+         (r-cpv2-o2 (if (eq (car r-cpv2-e) 'ok) (gv90/verify-lowered-sm90a-ptx (cdr r-cpv2-e)) (cons 'err "emit")))
+         (k-sc50 (mk-scaling-50-kernel))
+         (r-sc50 (gv90/verify-sm90a-kernel k-sc50 'sm_90a 85))
+         (k-f16 (mk-pos-f16-acc-wgmma))
+         (r-f16-v (gv90/verify-sm90a-kernel k-f16 'sm_90a 85))
+         (r-f16-e (pe/emit-ptx-sm90a k-f16 'sm_90a nil))
+         (ptx-f16 (if (eq (car r-f16-e) 'ok) (cdr r-f16-e) ""))
+         (r-f16-o2 (if (fx> (len ptx-f16) 0) (gv90/verify-lowered-sm90a-ptx ptx-f16) (cons 'err "emit")))
+         (k-ns (mk-pos-nanosleep-fp8-cvt))
+         (r-ns-v (gv90/verify-sm90a-kernel k-ns 'sm_90a 85))
+         (r-ns-e (pe/emit-ptx-sm90a k-ns 'sm_90a nil))
+         (ptx-ns (if (eq (car r-ns-e) 'ok) (cdr r-ns-e) ""))
+         (r-ns-o2 (if (fx> (len ptx-ns) 0) (gv90/verify-lowered-sm90a-ptx ptx-ns) (cons 'err "emit")))
+         (floor-ok (and (fx= (pe90/sm90a-min-ptx-version-code k1) 80) (has-sub-p ptx-k1 ".version 8.0")
+                        (fx= (pe90/sm90a-min-ptx-version-code k-ns) 81) (has-sub-p ptx-ns ".version 8.1")
+                        (fx= (pe90/sm90a-min-ptx-version-code (mk-k6-cluster-dsm)) 81) (has-sub-p ptx-k6 ".version 8.1")
+                        (fx= (pe90/sm90a-min-ptx-version-code (mk-k3-fp8-tma-wgmma)) 85) (has-sub-p ptx-k3 ".version 8.5"))))
+    (cons
+      (list
+        (cons (eq (car r-w22) 'ok) "Regress: depth-22 nested s-while verifies cleanly in O(N) linear time")
+        (cons (eq (car r-w33) 'err) "Regress: depth-33 nested s-while fails closed (> 32 limit)")
+        (cons (not (equal (ir/gir-format k-wait0) (ir/gir-format k-wait1)))
+              "Regress: canonical ir/gir-format distinguishes s-wgmma-wait 0 vs s-wgmma-wait 1")
+        (cons (and (gir-fmt-clean-p (mk-k3-fp8-tma-wgmma))
+                   (gir-fmt-clean-p (mk-k4-tma-1d2d3d-store))
+                   (gir-fmt-clean-p (mk-k6-cluster-dsm)))
+              "Regress: ir/gir-format on K3, K4, K6 succeeds non-empty with zero unknown-expr")
+        (cons (and (eq (car r-bad-sw) 'err) (fx= deg-bad-sw 0))
+              "Regress: bank checker fails closed on unknown Hopper swizzle mode")
+        (cons (and (fx= deg-8b-none 1) (fx= deg-8b-sw128 1))
+              "Regress: 32-lane 8B contiguous SMEM access is conflict-free (degree 1 across two 128B tx)")
+        (cons (and (eq (car r-cpv2-v) 'ok) (eq (car r-cpv2-e) 'ok) (eq (car r-cpv2-o2) 'ok))
+              "Regress: valid s-cp-async-v2 inside Hopper kernel accepted by verifier, emitter, & Oracle 2")
+        (cons (eq (car r-sc50) 'ok)
+              "Regress: N=50 descriptor vars + N=50 scalar branches verifies cleanly in linear time")
+        (cons (and (eq (car r-f16-v) 'ok) (eq (car r-f16-e) 'ok) (eq (car r-f16-o2) 'ok)
+                   (has-sub-p ptx-f16 "wgmma.mma_async.sync.aligned.m64n16k16.f16.f16.f16"))
+              "Regress 9: f16-accumulator WGMMA (m64n16k16, packed b32 acc regs) accepted by verifier, emitter, & Oracle 2")
+        (cons (and (eq (car r-ns-v) 'ok) (eq (car r-ns-e) 'ok) (eq (car r-ns-o2) 'ok)
+                   (has-sub-p ptx-ns "nanosleep.u32") floor-ok)
+              "Regress 10: s-nanosleep(e-cvt-fp8x2) emits .version 8.1, passes Oracle 2, & satisfies 8.0/8.1/8.5 floor matrix")
+        (cons (and (not (ptxas-zero-stat-p "80 bytes stack frame" "0 bytes stack frame"))
+                   (ptxas-zero-stat-p "0 bytes stack frame" "0 bytes stack frame")
+                   (not (ptxas-zero-stat-p "ptxas info : 40 bytes spill stores, 40 bytes spill loads" "0 bytes spill stores"))
+                   (ptxas-zero-stat-p "ptxas info : 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" "0 bytes spill loads"))
+              "Regress 11: ptxas-zero-stat-p rejects 80/40 bytes stack/spill and accepts exact token-delimited 0 bytes"))
+      (list (cons "k_f16_acc_wgmma" ptx-f16) (cons "k_nanosleep_fp8_cvt" ptx-ns)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Optional ptxas --gpu-name sm_90a cross-check
+;; ---------------------------------------------------------------------------
+
+;; Scans hay from pos for needle preceded by start-of-string, space, comma, tab, CR, or LF (never a digit).
+(def- ptxas-zero-stat-go ((hay str) (needle str) (pos i64)) -> bool
+  (let ((idx (string-find hay needle pos)))
+    (cond
+      ((fx< idx 0) nil)
+      ((or (fx= idx 0)
+           (let ((p (byte hay (fx- idx 1))))
+             (or (fx= p 32) (fx= p 44) (fx= p 10) (fx= p 13) (fx= p 9))))
+       t)
+      (t (ptxas-zero-stat-go hay needle (fx+ idx 1))))))
+
+;; Returns t iff ptxas output hay reports exact token-delimited zero stat needle (e.g. "0 bytes stack frame").
+(def- ptxas-zero-stat-p ((hay str) (needle str)) -> bool
+  (ptxas-zero-stat-go hay needle 0))
+
+;; Assembles one PTX module with ptxas --gpu-name sm_90a -O3 --verbose and verifies exact zero stack/spill and zero warnings.
+(def- ptxas-check-one! ((ptxas-bin str) (tmpd str) (name str) (ptx str)) -> (pair bool str) (!io !fs !exec)
+  (let ((ptx-p (cat tmpd "/" name ".ptx")) (cubin-p (cat tmpd "/" name ".cubin")))
+    (write-file ptx-p ptx)
+    (let* ((res (sh/exec-timeout 60 nil
+                  (list ptxas-bin "--gpu-name" "sm_90a" "-O3" "--verbose" "-o" cubin-p ptx-p) nil))
+           (rc (at res 0)) (comb (cat (at res 1) "\n" (at res 2)))
+           (zero-spill (and (ptxas-zero-stat-p comb "0 bytes stack frame")
+                            (ptxas-zero-stat-p comb "0 bytes spill stores")
+                            (ptxas-zero-stat-p comb "0 bytes spill loads")))
+           (zero-warn (and (not (has-sub-p comb "warning")) (not (has-sub-p comb "Warning"))
+                           (not (has-sub-p comb "WARNING")) (not (has-sub-p comb "C7508")))))
+      (cons (and (fx= rc 0) zero-spill zero-warn)
+            (cat "ptxas --gpu-name sm_90a -O3 --verbose " name " (rc=" (str rc)
+                 ", zero-spill=" (if zero-spill "t" "nil")
+                 ", zero-warnings=" (if zero-warn "t" "nil") ")")))))
+
+;; Loops over (name . ptx) pairs running ptxas-check-one! inside tmpd.
+(def- ptxas-check-loop! ((ptxas-bin str) (tmpd str) (mods (list (pair str str)))
+                         (acc (list (pair bool str)))) -> (list (pair bool str)) (!io !fs !exec)
+  (if (null mods) (reverse acc)
+    (let ((m (car mods)))
+      (ptxas-check-loop! ptxas-bin tmpd (cdr mods)
+                         (cons (ptxas-check-one! ptxas-bin tmpd (car m) (cdr m)) acc)))))
+
+;; Runs opt-in ptxas --gpu-name sm_90a assembly on all positive kernels (invoked ONLY with --with-ptxas).
+(def- run-optional-ptxas! ((mods (list (pair str str)))) -> (list (pair bool str)) (!io !fs !exec)
+  (let ((ptxas-bin (sh/which "ptxas")))
+    (if (null ptxas-bin)
+      (progn (print "  [SKIP] --with-ptxas: ptxas not found") nil)
+      (let ((tmpd (sh/mktemp-dir "sm90a_ptxas_")))
+        (if (not (stringp tmpd))
+          (list (cons nil "ptxas: failed to create temp dir"))
+          (let* ((res (ptxas-check-loop! ptxas-bin tmpd mods nil)) (_rm (sh/rm-rf tmpd))) res))))))
+
+;; ---------------------------------------------------------------------------
+;; Suite orchestration & CLI entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Flattens a list of check lists into a single check list in order.
+(def- flatten-checks ((groups (list (list (pair bool str)))) (acc (list (pair bool str)))) -> (list (pair bool str))
+  (if (null groups) acc (flatten-checks (cdr groups) (append acc (car groups)))))
+
+;; Runs all verification sections, prints exact pass/fail summary, and emits the final marker.
+(def- run-all-suites! ((fxs (list any)) (lvals any) (has-lean bool)
+                       (actual-lean-ver str) (with-ptxas bool)) -> i64 (!io !fs !exec)
+  (let* ((pins-cs (collect-pins-checks! actual-lean-ver has-lean))
+         (t0 (run-checks! pins-cs (cons 0 0)))
+         (t1 (if has-lean
+               (run-checks! (list (cons (fx= (length lvals) (length fxs))
+                                        (cat "Oracle1 Lean returned " (str (length lvals)) "/"
+                                             (str (length fxs)) " scalar outputs"))) t0)
+               t0))
+         (o1-cs (collect-oracle1-checks fxs lvals has-lean nil))
+         (t2 (run-checks! o1-cs t1))
+         (pos-pair (collect-positive-kernel-checks))
+         (pos-mods (cdr pos-pair))
+         (t3 (run-checks! (car pos-pair) t2))
+         (ptx-k1 (cdr (nth 0 pos-mods))) (ptx-k3 (cdr (nth 2 pos-mods)))
+         (ptx-k4 (cdr (nth 3 pos-mods))) (ptx-k5 (cdr (nth 4 pos-mods))) (ptx-k6 (cdr (nth 5 pos-mods)))
+         (all-m (flatten-checks
+                  (list (collect-mutants-m1-m10) (collect-mutants-m11-m19) (collect-mutants-m20 ptx-k1 ptx-k5)
+                        (collect-mutants-m21-m28) (collect-mutants-m29-m36) (collect-mutants-m37-m40 ptx-k1 ptx-k3 ptx-k4)
+                        (collect-mutants-m41-m48) (collect-mutants-m49-m57) (collect-mutants-m58-m62 ptx-k1 ptx-k6)
+                        (collect-mutants-m63-m67) (collect-mutants-m68-m71) (collect-mutants-m72-m76)
+                        (collect-mutants-m77-m80) (collect-mutants-m81 ptx-k1 ptx-k5)
+                        (collect-mutants-m82-m86) (collect-mutants-m87-m89))
+                  nil))
+         (t4 (run-checks! all-m t3))
+         (reg-pair (collect-extra-regressions (mk-k1-bf16-ss) ptx-k1 ptx-k3 ptx-k6))
+         (reg-cs (car reg-pair))
+         (t5 (run-checks! reg-cs t4))
+         (ptxas-cs (if with-ptxas (run-optional-ptxas! (append pos-mods (cdr reg-pair))) nil))
+         (t6 (run-checks! ptxas-cs t5))
+         (p (car t6)) (f (cdr t6)))
+    (print (cat "=== Hopper sm_90a Bridge Summary: " (str p) " passed, " (str f) " failed "
+                "(pins=" (str (length pins-cs)) ", oracle1=" (str (length o1-cs))
+                ", pos_kernels=" (str (length pos-mods)) ", mutants=" (str (length all-m))
+                ", regressions=" (str (length reg-cs)) ") ==="))
+    (if (fx= f 0) (progn (print "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED") 0) 1)))
+
+;; Returns t iff flag occurs in CLI argument list args using string value equality.
+(def- has-flag-p ((flag str) (args (list str))) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag-p flag (cdr args)))))
+
+;; Main entry point for the pure Lean 4 + Alien Hopper sm_90a verify-ml bridge test.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((argv (sys-argv))
+         (args (if (null argv) (cli-args) (cdr argv)))
+         (req-lean (has-flag-p "--require-lean" args))
+         (with-ptxas (has-flag-p "--with-ptxas" args))
+         (lean-override (parse-lean-arg args))
+         (lean-bin (cond
+                     ((and (stringp lean-override) (sh/safe-exe-p lean-override)) lean-override)
+                     ((and (stringp lean-override) (not (null (sh/which lean-override)))) (sh/which lean-override))
+                     ((not (null lean-override)) nil)
+                     (t (sh/find-lean))))
+         (fxs (mk-oracle1-fixtures))
+         (exprs (fx-exprs fxs nil)))
+    (print "=== Pure-Alien GPU P2-W2 Hopper sm_90a Pure Lean + Alien Bridge Test ===")
+    (if (null lean-bin)
+      (if (or req-lean (not (null lean-override)))
+        (progn
+          (print (if (not (null lean-override))
+                   (cat "ERROR: --lean path not found: " (str lean-override))
+                   "ERROR: --require-lean set but lean not found"))
+          1)
+        (progn
+          (print "  [SKIP] Oracle 1 Lean #eval: lean not found; running Alien-side checks")
+          (run-all-suites! fxs nil nil "" with-ptxas)))
+      (let ((lver (probe-lean-version! lean-bin))
+            (lres (eval-lean-batch! lean-bin exprs)))
+        (if (not (eq (car lres) 'ok))
+          (progn (print (cat "ERROR: Lean batch eval failed: " (str (cdr lres)))) 1)
+          (run-all-suites! fxs (cdr lres) t lver with-ptxas))))))

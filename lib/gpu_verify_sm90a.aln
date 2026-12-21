@@ -1,0 +1,1905 @@
+;;; lib/gpu_verify_sm90a.aln -- Pure-Alien Hopper sm_90a static verifier & Oracle 2 lowered-PTX checker.
+;;;
+;;; 100% pure (--caps none). Zero lambda. Verifies Hopper WGMMA shapes/forms/descriptors/fences/ownership,
+;;; two-sided producer-side generic->async SMEM proxy handoffs, TMA 1D-5D & mbarrier lifecycle, physical
+;;; warpgroup setmaxnreg ledger, named barrier.cta, Cluster DSM permutation & 8B mbarrier isolation,
+;;; warp-collective uniformity, v1 route precedence, pre-staging order, DLPack retirement, single-pass
+;;; O(|body|+|params|) physical aliasing, full GirKernel sm_90a static walk, and Oracle 2 Hopper PTX.
+
+(module gpu_verify_sm90a
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_verify_v2 :as gv2)
+  (import gpu_bank_sm90a :as gb90)
+  (import gpu_join_sm90a :as gj90)
+  (import gpu_o2_sm90a :as o290)
+  (export wgmma-shape-dims wgmma-acc-reg-count verify-wgmma-form-p verify-wgmma-trans-p
+          verify-wgmma-desc-p smem-proxy-step smem-proxy-can-async-read-p verify-proxy-handoff-p
+          verify-wgmma-reg-fence-p verify-wgmma-ownership-p verify-tma-mbar-p
+          verify-tma-store-visibility-p verify-setmaxnreg-op-p verify-setmaxnreg-ledger-p
+          verify-bar-cta-p verify-cluster-dsm-p verify-warp-collective-uniform-p v1-route-tier
+          verify-v1-route-precedence-p verify-prestaging-order-p verify-dlpack-retire-p
+          verify-in-place-and-phys-alias-p verify-sm90a-kernel verify-lowered-sm90a-ptx)
+
+  ;; ---------------------------------------------------------------------------
+  ;; WGMMA shape, accumulator count, form, transpose, descriptor, proxy, fence, & ownership
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses canonical positive decimal integer (> 0, no leading zero), or -1 if malformed.
+  (def- parse-pos-canon ((s str)) -> i64
+    (let ((v (gb90/parse-canon-uint s)))
+      (if (fx> v 0) v -1)))
+
+  ;; Parses dense Hopper WGMMA shape symbol m64n<N>k<K> into (64 N K) or nil.
+  (def wgmma-shape-dims ((shape sym)) -> any
+    (if (not (symbolp shape))
+      nil
+      (let* ((s (str shape)) (n (len s)))
+        (if (or (fx< n 6) (not (gj90/pfx-p s "m64n")))
+          nil
+          (let ((kp (string-find s "k" 4)))
+            (if (or (fx<= kp 4) (fx>= (fx+ kp 1) n))
+              nil
+              (let ((nv (parse-pos-canon (sub s 4 kp))) (kv (parse-pos-canon (sub s (fx+ kp 1) n))))
+                (if (and (fx>= nv 8) (fx<= nv 256) (fx= (fxand nv 7) 0) (or (fx= kv 8) (fx= kv 16) (fx= kv 32)))
+                  (list 64 nv kv)
+                  nil))))))))
+
+  ;; Computes per-thread WGMMA accumulator register count for (shape, d-ty), or 0 if invalid.
+  (def wgmma-acc-reg-count ((shape sym) (d-ty sym)) -> i64
+    (let ((dims (wgmma-shape-dims shape)))
+      (if (null dims)
+        0
+        (let ((nv (nth 1 dims)))
+          (cond ((eq d-ty 'f32) (fx/ nv 2))
+                ((and (eq d-ty 'f16) (fx= (fxand nv 3) 0)) (fx/ nv 4))
+                (t 0))))))
+
+  ;; Validates Hopper WGMMA mode, shape, dtype-to-K match, sm_90a target, and 128-thread warpgroup alignment.
+  (def verify-wgmma-form-p ((mode sym) (shape sym) (d-ty sym) (a-ty sym) (b-ty sym) (target sym) (ntid i64)) -> bool
+    (let ((dims (wgmma-shape-dims shape)))
+      (if (or (null dims) (not (or (eq mode 'ss) (eq mode 'rs))) (not (eq target 'sm_90a))
+              (fx<= ntid 0) (fx> ntid 1024) (not (fx= (fxand ntid 127) 0)))
+        nil
+        (let ((kv (nth 2 dims)))
+          (cond ((fx= kv 8) (and (eq a-ty 'tf32) (eq b-ty 'tf32) (eq d-ty 'f32)))
+                ((fx= kv 16) (or (and (eq a-ty 'f16) (eq b-ty 'f16) (or (eq d-ty 'f32) (eq d-ty 'f16)))
+                                 (and (eq a-ty 'bf16) (eq b-ty 'bf16) (eq d-ty 'f32))))
+                ((fx= kv 32) (and (or (eq a-ty 'e4m3) (eq a-ty 'e5m2))
+                                  (or (eq b-ty 'e4m3) (eq b-ty 'e5m2)) (eq d-ty 'f32)))
+                (t nil))))))
+
+  ;; Validates WGMMA transpose flags against mode and shape K (rejects trans on FP8/TF32 and trans-a on RS).
+  (def verify-wgmma-trans-p ((mode sym) (shape sym) (trans-a i64) (trans-b i64)) -> bool
+    (let ((dims (wgmma-shape-dims shape)))
+      (if (or (null dims) (not (or (eq mode 'ss) (eq mode 'rs)))
+              (not (or (fx= trans-a 0) (fx= trans-a 1))) (not (or (fx= trans-b 0) (fx= trans-b 1))))
+        nil
+        (let ((kv (nth 2 dims)))
+          (if (fx= kv 16)
+            (or (eq mode 'ss) (fx= trans-a 0))
+            (and (fx= trans-a 0) (fx= trans-b 0)))))))
+
+  ;; Validates Hopper 64-bit GMMA SMEM matrix descriptor fields and swizzle-dependent SBO minimum.
+  (def verify-wgmma-desc-p ((start-addr i64) (lbo i64) (sbo i64) (base-off i64) (swizzle sym)) -> bool
+    (let ((sw (gb90/hopper-swizzle-code swizzle)))
+      (and (fx>= sw 0) (fx>= start-addr 0) (fx= (fxand start-addr 15) 0) (fx< start-addr 262144)
+           (fx>= lbo 0) (fx= (fxand lbo 15) 0) (fx< lbo 262144)
+           (fx> sbo 0) (fx= (fxand sbo 15) 0) (fx< sbo 262144) (fx>= base-off 0) (fx<= base-off 7)
+           (or (fx= sw 0) (and (fx= sw 1) (fx>= sbo 128)) (and (fx= sw 2) (fx>= sbo 64)) (and (fx= sw 3) (fx>= sbo 32))))))
+
+  ;; Steps the 5-state SMEM generic->async proxy machine (delegates to gpu_join_sm90a).
+  (def smem-proxy-step ((st i64) (op i64)) -> i64
+    (gj90/smem-proxy-step st op))
+
+  ;; Returns t iff SMEM proxy state st permits an async-proxy read (clean=0 or producer-released=3).
+  (def smem-proxy-can-async-read-p ((st i64)) -> bool
+    (gj90/smem-proxy-can-async-read-p st))
+
+  ;; Enforces two-sided producer-side generic->async SMEM proxy handoff (cons-proxy-fence never discharges prod).
+  (def verify-proxy-handoff-p ((prod-st-smem bool) (prod-proxy-fence bool) (prod-released bool)
+                               (cons-acquired bool) (cons-proxy-fence bool) (cons-async-read bool)) -> bool
+    (cond ((not cons-async-read) t)
+          ((not prod-st-smem) t)
+          (t (and prod-proxy-fence prod-released cons-acquired))))
+
+  ;; Enforces WGMMA register fence ordering and same-shape chaining invariants.
+  (def verify-wgmma-reg-fence-p ((fenced-before-first bool) (acc-ord-read-unfenced bool)
+                                 (acc-ord-write-unfenced bool) (rs-ord-access-unfenced bool)
+                                 (chained-same-shape bool)) -> bool
+    (and fenced-before-first (not acc-ord-read-unfenced) (not acc-ord-write-unfenced)
+         (not rs-ord-access-unfenced) chained-same-shape))
+
+  ;; Enforces WGMMA commit/wait_group drain (wait-n in [0..7]) and in-flight SMEM/RS/accumulator non-hazards.
+  (def verify-wgmma-ownership-p ((seq i64) (committed i64) (wait-n i64) (uncommitted i64)
+                                 (smem-overwrite-before-wait bool) (rs-read-before-wait bool)
+                                 (acc-access-before-wait bool)) -> bool
+    (and (fx>= seq 0) (fx>= committed 0) (fx>= wait-n 0) (fx<= wait-n 7) (fx= uncommitted 0)
+         (fx<= wait-n committed) (fx<= seq (fx- committed wait-n))
+         (not smem-overwrite-before-wait) (not rs-read-before-wait) (not acc-access-before-wait)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; TMA, mbarrier, setmaxnreg, named barrier, Cluster DSM, warp, & runtime gates
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verifies 1D-5D TMA mbarrier initialization, cluster init fence, tx byte balance, arrival, wait, and inval.
+  (def verify-tma-mbar-p ((rank i64) (mbar-inited bool) (fence-mbar-init bool) (expect-tx i64)
+                          (issued-tx i64) (arrived-cnt i64) (expected-cnt i64) (waited bool) (invaled bool)) -> bool
+    (and (fx>= rank 1) (fx<= rank 5) mbar-inited fence-mbar-init
+         (fx> expect-tx 0) (fx= expect-tx issued-tx) (fx> arrived-cnt 0) (fx= arrived-cnt expected-cnt) waited invaled))
+
+  ;; Verifies TMA bulk store visibility: peer-visible stores require full bulk drain plus peer fence (1-to-1 with Lean).
+  (def verify-tma-store-visibility-p ((wait-read-only bool) (wait-bulk-drained bool)
+                                      (has-peer-fence bool) (peer-visible-req bool)) -> bool
+    (if peer-visible-req (and wait-bulk-drained has-peer-fence) (or wait-read-only wait-bulk-drained)))
+
+  ;; Verifies a single setmaxnreg.{inc,dec} op: bounds, 8-reg & 128-thread multiples, no .maxnreg, and no unsynced double-claim.
+  (def verify-setmaxnreg-op-p ((dir sym) (regcount i64) (role-threads i64) (has-maxnreg-dir bool)
+                               (double-claim bool) (synced-between bool)) -> bool
+    (and (or (eq dir 'inc) (eq dir 'dec)) (fx>= regcount 24) (fx<= regcount 256) (fx= (fxand regcount 7) 0)
+         (fx> role-threads 0) (fx<= role-threads 1024) (fx= (fxand role-threads 127) 0)
+         (not has-maxnreg-dir) (or (not double-claim) synced-between)))
+
+  ;; Verifies Hopper 4-subpartition occupancy plus stepwise register-pool balance across producer dec and consumer inc roles.
+  (def verify-setmaxnreg-ledger-p ((r-actual i64) (n-threads i64) (min-ctas i64)
+                                   (dec-threads i64) (dec-regs i64) (inc-threads i64) (inc-regs i64)) -> bool
+    (let ((d-bound (if (fx> dec-threads 0) dec-regs 0))
+          (i-bound (if (fx> inc-threads 0) inc-regs 0)))
+      (and (gb90/verify-hopper-4subp-occupancy-p r-actual 24 n-threads min-ctas d-bound i-bound)
+           (fx>= dec-threads 0) (fx>= inc-threads 0) (fx= (fxand dec-threads 127) 0) (fx= (fxand inc-threads 127) 0)
+           (fx<= (fx+ dec-threads inc-threads) n-threads)
+           (or (fx= dec-threads 0) (and (fx>= dec-regs 24) (fx<= dec-regs r-actual)))
+           (or (fx= inc-threads 0) (and (fx>= inc-regs 24) (fx<= r-actual inc-regs)))
+           (or (fx= inc-threads 0) (>= (* (- r-actual dec-regs) dec-threads) (* (- inc-regs r-actual) inc-threads))))))
+
+  ;; Verifies non-aligned barrier.cta.{sync,arrive} barrier id [0..15], warp-aligned thread count, and cohort conservation.
+  (def verify-bar-cta-p ((bar-id i64) (threads i64) (cta-threads i64) (cohort-conserved bool)) -> bool
+    (and (fx>= bar-id 0) (fx<= bar-id 15) (fx> threads 0) (fx<= threads cta-threads) (fx<= cta-threads 1024)
+         (fx= (fxand threads 31) 0) cohort-conserved))
+
+  ;; Verifies Cluster DSM protocol: init fence, entry/exit cluster barriers, destination mbarrier wait, no bypass, power-of-2 rank.
+  (def verify-cluster-dsm-p ((fence-mbar-init bool) (entry-cluster-bar bool) (dest-mbar-waited bool)
+                             (exit-cluster-bar bool) (early-return-bypass bool) (cluster-rank i64)) -> bool
+    (and fence-mbar-init entry-cluster-bar dest-mbar-waited exit-cluster-bar (not early-return-bypass)
+         (or (fx= cluster-rank 1) (fx= cluster-rank 2) (fx= cluster-rank 4) (fx= cluster-rank 8) (fx= cluster-rank 16))))
+
+  ;; Verifies full-warp uniform execution for warp-collective instructions (0xffffffff mask, 32 active lanes, non-divergent).
+  (def verify-warp-collective-uniform-p ((mask i64) (active-threads i64) (divergent-ctrl bool)) -> bool
+    (and (fx> mask 0) (fx<= mask 4294967295) (fx= active-threads 32) (fx= mask 4294967295) (not divergent-ctrl)))
+
+  ;; Computes the v1 runtime dispatch route tier (1..5) in strict precedence order.
+  (def v1-route-tier ((is-runtime-or-owned-dlpack bool) (is-eager bool) (is-arg-static bool) (is-cg-patch-eligible bool)) -> i64
+    (cond (is-runtime-or-owned-dlpack 1) (is-eager 2) (is-arg-static 3) (is-cg-patch-eligible 4) (t 5)))
+
+  ;; Verifies route tier precedence and permits raw bind-streak reuse only on tier 1 (1-to-1 with Lean).
+  (def verify-v1-route-precedence-p ((tier i64) (is-runtime-or-owned-dlpack bool) (is-eager bool)
+                                     (is-arg-static bool) (is-cg-patch-eligible bool) (raw-bind-streak-used bool)) -> bool
+    (and (fx= tier (v1-route-tier is-runtime-or-owned-dlpack is-eager is-arg-static is-cg-patch-eligible))
+         (or (not raw-bind-streak-used) (fx= tier 1))))
+
+  ;; Verifies pre-staging stream/event ordering (rejects PENDING/SYNCING/SYNC_UNKNOWN; requires wait_event across streams or stream 0).
+  (def verify-prestaging-order-p ((eff-stream-id i64) (last-stream-id i64) (last-ce-state i64) (has-wait-event bool)) -> bool
+    (cond ((or (fx< eff-stream-id 0) (fx< last-stream-id 0) (fx< last-ce-state 0) (fx>= last-ce-state 2)) nil)
+          ((fx= last-ce-state 0) t)
+          ((or (fx= eff-stream-id 0) (fx= last-stream-id 0) (not (fx= eff-stream-id last-stream-id))) has-wait-event)
+          (t t)))
+
+  ;; Verifies DLPack tensor retirement safety: zero host refs, completed snaps, non-fork/exit, outside lock, single callback.
+  (def verify-dlpack-retire-p ((host-refs i64) (all-pending-completed bool) (all-retire-snap-completed bool)
+                               (in-forked-child bool) (process-exiting bool) (outside-lock bool) (callback-count i64)) -> bool
+    (and (fx= host-refs 0) all-pending-completed all-retire-snap-completed
+         (not in-forked-child) (not process-exiting) outside-lock (fx= callback-count 1)))
+
+  ;; Combines single-pass O(|body|+|params|) kernel-wide in-place safety with PAG-6 physical view alias verification.
+  (def verify-in-place-and-phys-alias-p ((k ir/GirKernel) (dom1 i64) (id1 i64) (off1 i64) (len1 i64)
+                                         (s1 i64) (e1 i64) (dom2 i64) (id2 i64) (off2 i64) (len2 i64)
+                                         (s2 i64) (e2 i64) (staged bool)) -> bool
+    (gv2/verify-phys-alias-p dom1 id1 off1 len1 s1 e1 dom2 id2 off2 len2 s2 e2 (gj90/kernel-in-place-safe-p k) staged))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Full static Hopper sm_90a GirKernel verifier state & uniformity helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable kernel context for the sm_90a static walk.
+  (struct Sm90Ctx (target sym) (max-isa i64) (bx i64) (by i64) (bz i64) (ntid i64) (pmap any))
+
+  ;; Threaded state for the Hopper sm_90a static kernel verifier.
+  (struct Sm90State
+    (smem-map any) (smem-bytes any) (decl-vars any) (reg-arrs any) (reg-arr-tys any) (arm-lets any)
+    (clu-unif-vars any) (unif-vars any) (wg-unif-vars any) (wunif-vars any) (mod-vars any)
+    (tma-params any) (desc-smem any) (mapa-prov any) (rank-perm-vars any) (mbar-map any)
+    (cluster-div i64) (cta-cluster-div i64) (cta-div i64) (wg-div i64) (warp-div i64)
+    (single-lane bool) (cur-single-lane i64) (single-lane-vars any) (elect-vars any)
+    (cohort-threads i64) (cohort-lo i64) (cohort-hi i64) (bar-cohorts any) (loop-depth i64)
+    (terminated bool) (saw-cldiv-ret bool) (saw-div-ret bool) (saw-wgdiv-ret bool) (saw-wdiv-ret bool)
+    (smem-proxy any) (smem-wr-arm any) (smem-rd-arm any)
+    (wg-fenced bool) (wg-uncomm i64) (wg-comm-min i64) (wg-comm i64) (wg-shape any)
+    (wg-if-acc any) (wg-if-rs any) (wg-if-smem any) (wg-acc-ever any) (wg-rs-ever any) (ord-dirty any)
+    (tma-st-uncomm bool) (tma-st-inflight i64) (tma-st-src any) (tma-st-pend-sync any)
+    (tma-st-issuer sym) (tma-peer-fenced bool) (tma-ld-dst any)
+    (cp-uncomm i64) (cp-inflight i64)
+    (setreg-claimed bool) (setreg-claims any) (setreg-infeasible bool)
+    (bar-sync-inc any) (bar-arr-claims any)
+    (cluster-must-arrived bool) (cluster-may-arrived bool) (cluster-bars i64)
+    (cluster-rank-hint i64) (min-ctas-hint i64)
+    (dsm-used bool) (dsm-st-async bool) (dsm-mbar-waited bool) (dsm-exited bool)
+    (used-wgmma bool) (used-fp8-wgmma bool) (used-tma bool) (used-st-async bool) (used-setreg bool) (saw-hints bool))
+
+  ;; Threads state st through (updater value) pairs in order without any lambda/closure.
+  (defmacro sm90-thread (st &rest steps)
+    (if (null steps) st
+      (cons 'sm90-thread (cons (list (car (car steps)) st (car (cdr (car steps)))) (cdr steps)))))
+
+  ;; Returns t iff w is a cluster-uniform SIMT coordinate (identical across every CTA in a cluster).
+  (def- cluster-unif-coord-p ((w any)) -> bool
+    (gj90/mem-sym-p w '(bdim-x bdim-y bdim-z gdim-x gdim-y gdim-z
+                        ntid-x ntid-y ntid-z nctaid-x nctaid-y nctaid-z cluster-nctarank)))
+
+  ;; Returns t iff w is a CTA-uniform SIMT coordinate (identical across all threads in a CTA).
+  (def- cta-unif-coord-p ((w any)) -> bool
+    (or (cluster-unif-coord-p w) (gj90/mem-sym-p w '(bid-x bid-y bid-z cluster-ctarank))))
+
+  ;; Returns exact integer literal value if e is an integer e-lit, else nil.
+  (def- lit-int ((e any)) -> any
+    (if (and (gj90/node-p e) (fx= (length e) 3) (eq (car e) 'e-lit) (gj90/int-p (nth 2 e))) (nth 2 e) nil))
+
+  ;; Returns t iff expression e is cluster-uniform (depends only on cluster-uniform coords/literals).
+  (def- expr-cluster-unif-p ((e any) (uv any)) -> bool
+    (and (gj90/node-p e)
+         (let ((tag (car e)))
+           (cond
+             ((gj90/mem-sym-p tag '(e-lit e-slice-len)) t)
+             ((eq tag 'e-coord) (cluster-unif-coord-p (nth 2 e)))
+             ((eq tag 'e-var) (eq (get-or uv (nth 2 e) nil) t))
+             ((gj90/mem-sym-p tag '(e-unop e-cast)) (expr-cluster-unif-p (nth 3 e) uv))
+             ((eq tag 'e-binop) (and (expr-cluster-unif-p (nth 3 e) uv) (expr-cluster-unif-p (nth 4 e) uv)))
+             ((gj90/mem-sym-p tag '(e-fma e-select))
+              (and (expr-cluster-unif-p (nth 2 e) uv) (expr-cluster-unif-p (nth 3 e) uv) (expr-cluster-unif-p (nth 4 e) uv)))
+             (t nil)))))
+
+  ;; Returns t iff expression e is CTA-uniform under uniform variable map uv.
+  (def- expr-cta-unif-p ((e any) (uv any)) -> bool
+    (and (gj90/node-p e)
+         (let ((tag (car e)))
+           (cond
+             ((gj90/mem-sym-p tag '(e-lit e-slice-len)) t)
+             ((eq tag 'e-coord) (cta-unif-coord-p (nth 2 e)))
+             ((eq tag 'e-var) (eq (get-or uv (nth 2 e) nil) t))
+             ((gj90/mem-sym-p tag '(e-unop e-cast)) (expr-cta-unif-p (nth 3 e) uv))
+             ((eq tag 'e-binop) (and (expr-cta-unif-p (nth 3 e) uv) (expr-cta-unif-p (nth 4 e) uv)))
+             ((gj90/mem-sym-p tag '(e-fma e-select))
+              (and (expr-cta-unif-p (nth 2 e) uv) (expr-cta-unif-p (nth 3 e) uv) (expr-cta-unif-p (nth 4 e) uv)))
+             (t nil)))))
+
+  ;; Returns t iff (op a b) splits tid-x strictly on mult-thread boundaries (tid<K, tid>=K, K>tid, K<=tid).
+  (def- tid-mult-cmp-p ((op sym) (a any) (b any) (bx i64) (mult i64)) -> bool
+    (and (fx> mult 0) (fx= (fxand bx (fx- mult 1)) 0)
+         (or (and (gj90/mem-sym-p op '(lt ge)) (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'tid-x)
+                  (let ((v (lit-int b))) (and (not (null v)) (= (mod v mult) 0))))
+             (and (gj90/mem-sym-p op '(gt le)) (gj90/node-p b) (eq (car b) 'e-coord) (eq (nth 2 b) 'tid-x)
+                  (let ((v (lit-int a))) (and (not (null v)) (= (mod v mult) 0)))))))
+
+  ;; Returns t iff expression e is uniform across every mult-thread cohort (128 for warpgroup, 32 for warp).
+  (def- expr-cohort-unif-p ((e any) (cuv any) (bx i64) (mult i64) (shift-min i64)) -> bool
+    (and (gj90/node-p e)
+         (let ((tag (car e)))
+           (cond
+             ((gj90/mem-sym-p tag '(e-lit e-slice-len)) t)
+             ((eq tag 'e-coord) (or (cta-unif-coord-p (nth 2 e)) (and (fx= mult 32) (eq (nth 2 e) 'warp-id))))
+             ((eq tag 'e-var) (eq (get-or cuv (nth 2 e) nil) t))
+             ((gj90/mem-sym-p tag '(e-unop e-cast)) (expr-cohort-unif-p (nth 3 e) cuv bx mult shift-min))
+             ((eq tag 'e-binop)
+              (let ((op (nth 2 e)) (a (nth 3 e)) (b (nth 4 e)))
+                (cond
+                  ((and (gj90/mem-sym-p op '(lt le gt ge)) (tid-mult-cmp-p op a b bx mult)) t)
+                  ((and (eq op 'shr) (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'tid-x)
+                        (fx= (fxand bx (fx- mult 1)) 0)
+                        (let ((v (lit-int b))) (and (not (null v)) (>= v shift-min) (< v 32)))) t)
+                  ((and (eq op 'div) (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'tid-x)
+                        (fx= (fxand bx (fx- mult 1)) 0)
+                        (let ((v (lit-int b))) (and (not (null v)) (> v 0) (= (mod v mult) 0)))) t)
+                  (t (and (expr-cohort-unif-p a cuv bx mult shift-min) (expr-cohort-unif-p b cuv bx mult shift-min))))))
+             ((gj90/mem-sym-p tag '(e-fma e-select))
+              (and (expr-cohort-unif-p (nth 2 e) cuv bx mult shift-min)
+                   (expr-cohort-unif-p (nth 3 e) cuv bx mult shift-min)
+                   (expr-cohort-unif-p (nth 4 e) cuv bx mult shift-min)))
+             (t nil)))))
+
+  ;; Returns t iff expression e has GIR scalar result type compatible with declared type want.
+  (def- expr-type-ok-p ((e any) (want sym)) -> bool
+    (if (not (gj90/node-p e))
+      nil
+      (let ((tag (car e)) (ty (if (fx>= (length e) 2) (nth 1 e) nil)))
+        (cond
+          ((gj90/mem-sym-p tag '(e-lit e-var e-unop e-binop e-cast e-load-global e-load-shared
+                                 e-atomic-add e-ld-mem e-atom-mem e-reg-array-get
+                                 e-shfl-sync e-vote-sync e-redux-sync e-cvt-fp8x2))
+           (eq ty want))
+          ((eq tag 'e-coord) (gj90/mem-sym-p want '(i32 u32 i64 u64)))
+          ((eq tag 'e-slice-len) (gj90/mem-sym-p want '(i64 u64 i32 u32)))
+          ((eq tag 'e-wgmma-desc) (gj90/mem-sym-p want '(u64 i64)))
+          ((eq tag 'e-elect-sync) (eq want 'bool))
+          ((eq tag 'e-mapa-cluster) (gj90/mem-sym-p want '(u32 i32 u64)))
+          (t t)))))
+
+  ;; Checks producer-side proxy handoff for SMEM array sn using both smem-proxy-can-async-read-p and verify-proxy-handoff-p.
+  (def- check-smem-proxy-read-p ((pm any) (sn str)) -> bool
+    (let* ((ps (get-or pm sn 0))
+           (prod-st (not (fx= ps 0)))
+           (prod-fenced (or (fx= ps 2) (fx= ps 3)))
+           (prod-rel (fx= ps 3))
+           (cons-acq (fx= ps 3))
+           (cons-fenced (fx= ps 4)))
+      (and (gj90/smem-proxy-can-async-read-p ps)
+           (verify-proxy-handoff-p prod-st prod-fenced prod-rel cons-acq cons-fenced t))))
+
+  ;; Builds canonical mbarrier key "smem:const_off", or nil if off-e is not a non-negative 8B-aligned literal within SMEM.
+  (def- mbar-key ((mb any) (off-e any) (st Sm90State)) -> any
+    (let* ((ov (lit-int off-e))
+           (sz (if (stringp mb) (get-or (sm90state-smem-bytes st) mb -1) -1)))
+      (if (and (stringp mb) (has (sm90state-smem-map st) mb) (not (null ov)) (>= ov 0)
+               (= (mod ov 8) 0) (or (fx< sz 0) (fx<= (fx+ ov 8) sz)))
+        (cat mb ":" (str ov))
+        nil)))
+
+  ;; Returns t iff mask-e is a literal full-warp mask (-1 or 4294967295) accepted by verify-warp-collective-uniform-p.
+  (def- full-warp-mask-ok-p ((mask-e any) (st Sm90State) (cx Sm90Ctx)) -> bool
+    (let* ((v (lit-int mask-e))
+           (m (cond ((null v) 0) ((= v -1) 4294967295) (t v)))
+           (act (if (fx= (fxand (sm90ctx-ntid cx) 31) 0) 32 (fxand (sm90ctx-ntid cx) 31)))
+           (div (or (fx> (sm90state-warp-div st) 0) (sm90state-saw-wdiv-ret st))))
+      (verify-warp-collective-uniform-p m act div)))
+
+  ;; Checks whether SMEM array sn has an active WGMMA, TMA store/pend-sync, TMA load, or active mbarrier hazard.
+  (def- check-smem-write-hazard ((sn str) (st Sm90State)) -> any
+    (let ((wg-act (or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))))
+      (cond
+        ((and wg-act (or (has (sm90state-wg-if-smem st) sn) (has (sm90state-wg-if-smem st) "__any__")))
+         (cat "sm90a: SMEM overwrite of '" sn "' while WGMMA in-flight before wait_group"))
+        ((has (sm90state-tma-st-src st) sn)
+         (cat "sm90a: SMEM overwrite of '" sn "' while TMA store source read is in-flight"))
+        ((has (sm90state-tma-st-pend-sync st) sn)
+         (cat "sm90a: SMEM overwrite of '" sn "' after divergent TMA store wait without full-CTA s-sync"))
+        ((has (sm90state-tma-ld-dst st) sn)
+         (cat "sm90a: SMEM write-write race on '" sn "' while TMA load is unwaited"))
+        ((gj90/smem-has-active-mbar-p sn (sm90state-mbar-map st))
+         (cat "sm90a: SMEM write to '" sn "' overlaps active mbarrier storage"))
+        (t nil))))
+
+  ;; Resolves declared scalar or canonical s-reg-array slot "<arr>_<idx>" to its GIR type symbol, or nil.
+  (def- reg-slot-type ((nm str) (decl any) (arrs any) (atys any)) -> any
+    (if (has decl nm)
+      (get decl nm)
+      (let ((us (gj90/rfind-byte nm 95 (fx- (len nm) 1))))
+        (if (or (fx<= us 0) (fx>= (fx+ us 1) (len nm)))
+          nil
+          (let* ((an (sub nm 0 us)) (cnt (get-or arrs an 0))
+                 (iv (gb90/parse-canon-uint (sub nm (fx+ us 1) (len nm)))))
+            (if (and (fx> cnt 0) (fx>= iv 0) (fx< iv cnt)) (get-or atys an nil) nil))))))
+
+  ;; Kills uniformity, provenance, and single-lane facts on variable nm and records it in mod-vars.
+  (def- kill-var-facts ((nm str) (st Sm90State)) -> Sm90State
+    (sm90-thread st
+      (sm90state-with-clu-unif-vars (gj90/map-del-if (sm90state-clu-unif-vars st) nm))
+      (sm90state-with-unif-vars (gj90/map-del-if (sm90state-unif-vars st) nm))
+      (sm90state-with-wg-unif-vars (gj90/map-del-if (sm90state-wg-unif-vars st) nm))
+      (sm90state-with-wunif-vars (gj90/map-del-if (sm90state-wunif-vars st) nm))
+      (sm90state-with-desc-smem (gj90/map-del-if (sm90state-desc-smem st) nm))
+      (sm90state-with-mapa-prov (gj90/map-del-if (sm90state-mapa-prov st) nm))
+      (sm90state-with-rank-perm-vars (gj90/map-del-if (sm90state-rank-perm-vars st) nm))
+      (sm90state-with-single-lane-vars (gj90/map-del-if (sm90state-single-lane-vars st) nm))
+      (sm90state-with-elect-vars (gj90/map-del-if (sm90state-elect-vars st) nm))
+      (sm90state-with-mod-vars
+        (if (has (sm90state-arm-lets st) nm) (sm90state-mod-vars st) (put (sm90state-mod-vars st) nm t)))))
+
+  ;; Kills uniformity, provenance, and single-lane facts on every variable in nms without touching ord-dirty or wg-fenced.
+  (def- kill-var-facts-list ((nms (list str)) (st Sm90State)) -> Sm90State
+    (if (null nms) st (kill-var-facts-list (cdr nms) (kill-var-facts (car nms) st))))
+
+  ;; Checks ordinary register write to scalar var or reg-array slot nm, kills stale facts, and marks ord-dirty.
+  (def- check-ord-reg-write ((nm str) (st Sm90State)) -> (pair sym any)
+    (let ((wg-act (or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))))
+      (cond
+        ((null (reg-slot-type nm (sm90state-decl-vars st) (sm90state-reg-arrs st) (sm90state-reg-arr-tys st)))
+         (cons 'err (cat "sm90a: write to undeclared variable '" nm "'")))
+        ((and wg-act (has (sm90state-wg-if-acc st) nm))
+         (cons 'err (cat "sm90a: ordinary write to in-flight WGMMA accumulator '" nm "' before wait_group")))
+        ((and wg-act (has (sm90state-wg-if-rs st) nm))
+         (cons 'err (cat "sm90a: ordinary write to in-flight WGMMA RS operand '" nm "' before wait_group")))
+        (t
+         (let* ((s1 (kill-var-facts nm st))
+                (wf (if (or (has (sm90state-wg-acc-ever s1) nm) (has (sm90state-wg-rs-ever s1) nm))
+                      nil (sm90state-wg-fenced s1))))
+           (cons 'ok (sm90-thread s1 (sm90state-with-wg-fenced wf)
+                       (sm90state-with-ord-dirty (put (sm90state-ord-dirty s1) nm t)))))))))
+
+  ;; Applies check-ord-reg-write across a list of destination variable names.
+  (def- check-ord-reg-writes ((nms any) (st Sm90State)) -> (pair sym any)
+    (cond ((null nms) (cons 'ok st))
+          ((not (and (pairp nms) (stringp (car nms)))) (cons 'err "sm90a: malformed destination register list"))
+          (t (let ((r (check-ord-reg-write (car nms) st)))
+               (if (eq (car r) 'ok) (check-ord-reg-writes (cdr nms) (cdr r)) r)))))
+
+  ;; Extracts proven bijective XOR peer-rank mask K (> 0, < cluster-rank-hint) from expression e, or -1.
+  (def- rank-perm-xor-k ((e any) (st Sm90State)) -> i64
+    (let ((cr (sm90state-cluster-rank-hint st)))
+      (if (or (not (gj90/node-p e)) (not (or (fx= cr 2) (fx= cr 4) (fx= cr 8) (fx= cr 16))))
+        -1
+        (let ((tag (car e)))
+          (cond
+            ((and (eq tag 'e-var) (fx= (length e) 3) (stringp (nth 2 e)))
+             (let ((k (get-or (sm90state-rank-perm-vars st) (nth 2 e) -1)))
+               (if (and (fx> k 0) (fx< k cr)) k -1)))
+            ((and (eq tag 'e-binop) (fx= (length e) 5) (eq (nth 2 e) 'bit-xor))
+             (let ((a (nth 3 e)) (b (nth 4 e)))
+               (cond
+                 ((and (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'cluster-ctarank))
+                  (let ((v (lit-int b))) (if (and (not (null v)) (fx> v 0) (fx< v cr)) v -1)))
+                 ((and (gj90/node-p b) (eq (car b) 'e-coord) (eq (nth 2 b) 'cluster-ctarank))
+                  (let ((v (lit-int a))) (if (and (not (null v)) (fx> v 0) (fx< v cr)) v -1)))
+                 (t -1))))
+            ((and (eq tag 'e-cast) (fx= (length e) 4)
+                  (gj90/mem-sym-p (nth 1 e) '(u8 i8 s8 u16 i16 s16 u32 i32 s32 u64 i64)))
+             (rank-perm-xor-k (nth 3 e) st))
+            (t -1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Expression verification & provenance extraction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks expression list es, threading Sm90State.
+  (def- sm90-check-exprs ((es (list any)) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (if (null es) (cons 'ok st)
+      (let ((r (sm90-check-expr (car es) cx st))) (if (eq (car r) 'ok) (sm90-check-exprs (cdr es) cx (cdr r)) r))))
+
+  ;; Returns immediate child expressions of a GIR v1/v2/sm_90a expression node, or 'bad if malformed.
+  (def- sm90-expr-kids ((e any)) -> any
+    (let ((tag (car e)) (n (length e)))
+      (cond
+        ((gj90/mem-sym-p tag '(e-lit e-var e-coord e-slice-len)) (if (fx= n 3) nil 'bad))
+        ((gj90/mem-sym-p tag '(e-unop e-cast e-load-global e-load-shared)) (if (fx= n 4) (list (nth 3 e)) 'bad))
+        ((eq tag 'e-reg-array-get) (if (fx= n 4) (if (gj90/node-p (nth 3 e)) (list (nth 3 e)) nil) 'bad))
+        ((gj90/mem-sym-p tag '(e-binop e-atomic-add e-vote-sync e-redux-sync)) (if (fx= n 5) (list (nth 3 e) (nth 4 e)) 'bad))
+        ((gj90/mem-sym-p tag '(e-fma e-select)) (if (fx= n 5) (list (nth 2 e) (nth 3 e) (nth 4 e)) 'bad))
+        ((gj90/mem-sym-p tag '(e-shfl-down e-shfl-xor)) (if (fx= n 4) (list (nth 2 e) (nth 3 e)) 'bad))
+        ((eq tag 'e-shfl-sync) (if (fx= n 7) (list (nth 3 e) (nth 4 e) (nth 5 e) (nth 6 e)) 'bad))
+        ((eq tag 'e-cvt-fp8x2) (if (fx= n 5) (if (null (nth 4 e)) (list (nth 3 e)) (list (nth 3 e) (nth 4 e))) 'bad))
+        ((eq tag 'e-e2m1-decode4) (if (fx= n 3) (list (nth 2 e)) 'bad))
+        ((eq tag 'e-e2m1-decode4-lane) (if (fx= n 4) (list (nth 2 e)) 'bad))
+        ((eq tag 'e-ld-mem) (if (fx= n 6) (list (nth 5 e)) 'bad))
+        ((eq tag 'e-atom-mem) (if (fx= n 8) (list (nth 6 e) (nth 7 e)) 'bad))
+        ((eq tag 'e-wgmma-desc) (if (fx= n 7) (list (nth 3 e)) 'bad))
+        ((eq tag 'e-elect-sync) (if (fx= n 3) (list (nth 2 e)) 'bad))
+        ((eq tag 'e-mapa-cluster) (if (fx= n 5) (list (nth 3 e) (nth 4 e)) 'bad))
+        (t 'bad))))
+
+  ;; Validates one expression node for sm_90a hazards: WGMMA read hazards, pending TMA loads, descriptors,
+  ;; warp-collective uniformity, and Cluster DSM bijective peer-rank mapa provenance.
+  (def- sm90-check-expr ((e any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (if (not (gj90/node-p e)) (cons 'err "sm90a: malformed expression node")
+      (let ((tag (car e)) (kids (sm90-expr-kids e)))
+        (if (eq kids 'bad) (cons 'err (cat "sm90a: malformed or unknown expression " (str tag)))
+          (let ((wg-act (or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))))
+            (cond
+              ((eq tag 'e-var)
+               (let ((nm (nth 2 e)))
+                 (cond
+                   ((not (stringp nm)) (cons 'err "sm90a: malformed e-var name"))
+                   ((and wg-act (has (sm90state-wg-if-acc st) nm))
+                    (cons 'err (cat "sm90a: ordinary read of in-flight WGMMA accumulator '" nm "' before wait_group")))
+                   ((and wg-act (has (sm90state-wg-if-rs st) nm))
+                    (cons 'err (cat "sm90a: ordinary read of in-flight WGMMA RS operand '" nm "' before wait_group")))
+                   (t (let ((wf (if (or (has (sm90state-wg-acc-ever st) nm) (has (sm90state-wg-rs-ever st) nm))
+                                  nil (sm90state-wg-fenced st))))
+                        (cons 'ok (sm90-thread st (sm90state-with-wg-fenced wf)
+                                    (sm90state-with-ord-dirty (put (sm90state-ord-dirty st) nm t)))))))))
+              ((gj90/mem-sym-p tag '(e-load-global e-ld-mem))
+               (let ((gn (if (eq tag 'e-load-global) (nth 2 e) (nth 4 e))))
+                 (if (not (and (stringp gn) (has (sm90ctx-pmap cx) gn)))
+                   (cons 'err (cat "sm90a: " (str tag) " references undeclared global slice"))
+                   (sm90-check-exprs kids cx st))))
+              ((gj90/mem-sym-p tag '(e-atomic-add e-atom-mem))
+               (let* ((gn (if (eq tag 'e-atomic-add) (nth 2 e) (nth 5 e)))
+                      (pi (if (stringp gn) (get-or (sm90ctx-pmap cx) gn nil) nil)))
+                 (if (or (null pi) (not (eq (car pi) 'slice-mut)))
+                   (cons 'err (cat "sm90a: " (str tag) " targets read-only or undeclared global slice '" (str gn) "'"))
+                   (sm90-check-exprs kids cx st))))
+              ((eq tag 'e-reg-array-get)
+               (let* ((an (nth 2 e)) (cnt (if (stringp an) (get-or (sm90state-reg-arrs st) an 0) 0))
+                      (idx (gv2/static-reg-idx (nth 3 e)))
+                      (slot (if (and (stringp an) (not (null idx))) (cat an "_" (str idx)) "")))
+                 (cond ((fx<= cnt 0) (cons 'err "sm90a: e-reg-array-get references undeclared reg-array"))
+                       ((or (null idx) (fx< idx 0) (fx>= idx cnt))
+                        (cons 'err "sm90a: e-reg-array-get index must be a static integer in bounds"))
+                       ((and wg-act (has (sm90state-wg-if-acc st) slot))
+                        (cons 'err (cat "sm90a: ordinary read of in-flight WGMMA reg-array accumulator '" slot "' before wait_group")))
+                       ((and wg-act (has (sm90state-wg-if-rs st) slot))
+                        (cons 'err (cat "sm90a: ordinary read of in-flight WGMMA reg-array RS operand '" slot "' before wait_group")))
+                       (t (let ((re (sm90-check-exprs kids cx st)))
+                            (if (not (eq (car re) 'ok)) re
+                              (let* ((s1 (cdr re))
+                                     (wf (if (or (has (sm90state-wg-acc-ever s1) slot) (has (sm90state-wg-rs-ever s1) slot))
+                                           nil (sm90state-wg-fenced s1))))
+                                (cons 'ok (sm90-thread s1 (sm90state-with-wg-fenced wf)
+                                            (sm90state-with-ord-dirty (put (sm90state-ord-dirty s1) slot t)))))))))))
+              ((eq tag 'e-load-shared)
+               (let ((sn (nth 2 e)))
+                 (cond ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
+                        (cons 'err "sm90a: e-load-shared references undeclared shared memory"))
+                       ((has (sm90state-tma-ld-dst st) sn)
+                        (cons 'err (cat "sm90a: ordinary SMEM read of '" sn "' before TMA mbarrier wait")))
+                       (t (let ((re (sm90-check-exprs kids cx st)))
+                            (if (not (eq (car re) 'ok)) re
+                              (let ((s1 (cdr re)))
+                                (cons 'ok (sm90state-with-smem-rd-arm s1 (put (sm90state-smem-rd-arm s1) sn t))))))))))
+              ((eq tag 'e-wgmma-desc)
+               (let* ((sn (nth 2 e)) (off-v (lit-int (nth 3 e))) (sa (if (null off-v) 0 off-v))
+                      (sz (get-or (sm90state-smem-bytes st) sn -1))
+                      (bo (if (or (null off-v) (eq (nth 6 e) 'none)) 0 (fxand (fxshr off-v 7) 7))))
+                 (cond
+                   ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
+                    (cons 'err "sm90a: e-wgmma-desc references undeclared shared memory"))
+                   ((and (not (null off-v)) (fx>= sz 0) (or (< off-v 0) (>= off-v sz)))
+                    (cons 'err "sm90a: e-wgmma-desc constant byte offset out of static SMEM bounds"))
+                   ((not (and (gj90/int-p (nth 4 e)) (gj90/int-p (nth 5 e)) (symbolp (nth 6 e))
+                              (verify-wgmma-desc-p sa (nth 4 e) (nth 5 e) bo (nth 6 e))))
+                    (cons 'err "sm90a: invalid WGMMA SMEM descriptor parameters"))
+                   (t (sm90-check-exprs kids cx st)))))
+              ((eq tag 'e-elect-sync)
+               (if (not (full-warp-mask-ok-p (nth 2 e) st cx))
+                 (cons 'err "sm90a: e-elect-sync requires full-warp mask and warp-uniform control flow")
+                 (sm90-check-exprs kids cx st)))
+              ((gj90/mem-sym-p tag '(e-shfl-sync e-vote-sync e-redux-sync))
+               (if (not (full-warp-mask-ok-p (nth 3 e) st cx))
+                 (cons 'err (cat "sm90a: " (str tag) " requires full-warp mask and warp-uniform control flow"))
+                 (sm90-check-exprs kids cx st)))
+              ((gj90/mem-sym-p tag '(e-shfl-down e-shfl-xor))
+               (if (or (fx> (sm90state-warp-div st) 0) (sm90state-saw-wdiv-ret st)
+                       (not (fx= (fxand (sm90ctx-ntid cx) 31) 0)))
+                 (cons 'err (cat "sm90a: divergent warp collective " (str tag)))
+                 (sm90-check-exprs kids cx st)))
+              ((eq tag 'e-mapa-cluster)
+               (let* ((sn (nth 2 e)) (ov (lit-int (nth 3 e))) (rk (rank-perm-xor-k (nth 4 e) st))
+                      (sz (if (stringp sn) (get-or (sm90state-smem-bytes st) sn -1) -1)))
+                 (cond
+                   ((or (fx> (sm90state-cta-cluster-div st) 0) (sm90state-saw-cldiv-ret st))
+                    (cons 'err "sm90a: e-mapa-cluster requires cluster-symmetric control flow across all CTAs in the cluster"))
+                   ((fx< (sm90state-cluster-bars st) 1) (cons 'err "sm90a: e-mapa-cluster requires entry cluster barrier first"))
+                   ((gj90/any-mbar-unfenced-p (sm90state-mbar-map st))
+                    (cons 'err "sm90a: fence.mbarrier_init.release.cluster required before e-mapa-cluster"))
+                   ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
+                    (cons 'err "sm90a: e-mapa-cluster references undeclared shared memory"))
+                   ((or (null ov) (< ov 0) (and (fx>= sz 0) (fx> (fx+ ov 4) sz)))
+                    (cons 'err "sm90a: e-mapa-cluster requires non-negative literal byte offset within static SMEM bounds"))
+                   ((fx<= rk 0)
+                    (cons 'err "sm90a: e-mapa-cluster target CTA rank must be a bijective permutation (bit-xor cluster_ctarank K, 0 < K < max-cluster-rank)"))
+                   (t (sm90-check-exprs kids cx (sm90-thread st (sm90state-with-dsm-used t) (sm90state-with-dsm-exited nil)))))))
+              ((eq tag 'e-cvt-fp8x2)
+               (if (fx< (sm90ctx-max-isa cx) 81)
+                 (cons 'err "sm90a: e-cvt-fp8x2 requires max-ptx-isa >= 81")
+                 (sm90-check-exprs kids cx st)))
+              ((eq tag 'e-load-local) (cons 'err "sm90a: .local load is forbidden"))
+              (t (sm90-check-exprs kids cx st))))))))
+
+  ;; Extracts proven WGMMA descriptor provenance (list smem-name const-off lbo sbo sw), or nil.
+  (def- wgmma-desc-prov ((op any) (st Sm90State)) -> any
+    (if (not (gj90/node-p op))
+      nil
+      (let ((tag (car op)) (n (length op)))
+        (cond
+          ((and (eq tag 'e-wgmma-desc) (fx= n 7) (stringp (nth 2 op))
+                (gj90/int-p (nth 4 op)) (gj90/int-p (nth 5 op)) (symbolp (nth 6 op)))
+           (list (nth 2 op) (lit-int (nth 3 op)) (nth 4 op) (nth 5 op) (nth 6 op)))
+          ((and (eq tag 'e-var) (fx= n 3) (stringp (nth 2 op))) (get-or (sm90state-desc-smem st) (nth 2 op) nil))
+          (t nil)))))
+
+  ;; Extracts proven Cluster DSM mapa provenance (list smem-name const-off xor-k), or nil.
+  (def- mapa-expr-prov ((op any) (st Sm90State)) -> any
+    (if (not (gj90/node-p op))
+      nil
+      (let ((tag (car op)) (n (length op)))
+        (cond
+          ((and (eq tag 'e-mapa-cluster) (fx= n 5) (stringp (nth 2 op))
+                (not (null (lit-int (nth 3 op)))) (fx> (rank-perm-xor-k (nth 4 op) st) 0))
+           (list (nth 2 op) (lit-int (nth 3 op)) (rank-perm-xor-k (nth 4 op) st)))
+          ((and (eq tag 'e-var) (fx= n 3) (stringp (nth 2 op))) (get-or (sm90state-mapa-prov st) (nth 2 op) nil))
+          (t nil)))))
+
+  ;; Checks whether WGMMA descriptor expression op is warpgroup-uniform across all 128 threads.
+  (def- wgmma-desc-wg-unif-p ((op any) (cx Sm90Ctx) (st Sm90State)) -> bool
+    (if (not (gj90/node-p op))
+      nil
+      (let ((tag (car op)))
+        (cond
+          ((eq tag 'e-wgmma-desc)
+           (expr-cohort-unif-p (nth 3 op) (sm90state-wg-unif-vars st) (sm90ctx-bx cx) 128 7))
+          ((eq tag 'e-var) (eq (get-or (sm90state-wg-unif-vars st) (nth 2 op) nil) t))
+          (t nil)))))
+
+  ;; Verifies exact Hopper WGMMA tile byte footprint (LBO + SBO + swizzle + literal offset <= SMEM) via shared gb90 helper.
+  (def- check-wgmma-tile-bounds ((pv any) (rows i64) (kv i64) (ty sym) (trans i64) (st Sm90State)) -> any
+    (let* ((sn (nth 0 pv)) (ov (nth 1 pv)) (lbo (nth 2 pv)) (sbo (nth 3 pv)) (sw (nth 4 pv))
+           (sz (get-or (sm90state-smem-bytes st) sn -1))
+           (eb (gb90/wgmma-elem-bytes ty)))
+      (cond
+        ((or (null ov) (< ov 0))
+         (cat "sm90a: WGMMA descriptor for '" sn "' requires a non-negative literal byte offset"))
+        ((fx<= eb 0) (cat "sm90a: unsupported WGMMA tile element type '" (str ty) "'"))
+        (t
+         (let ((tb (gb90/wgmma-tile-bytes rows kv eb (fx= trans 1) lbo sbo sw)))
+           (cond
+             ((not (eq (car tb) 'ok)) (cat "sm90a: " (cdr tb) " for '" sn "'"))
+             ((and (fx>= sz 0) (fx> (fx+ ov (cdr tb)) sz))
+              (cat "sm90a: WGMMA tile footprint (" (str (cdr tb)) "B at +" (str ov) ") exceeds SMEM '" sn "' (" (str sz) "B)"))
+             (t nil)))))))
+
+  ;; Resolves a WGMMA register operand item (string, e-var, or static e-reg-array-get) to (cons slot-name expr-ty-or-nil).
+  (def- resolve-wgmma-reg-item ((it any)) -> any
+    (cond
+      ((stringp it) (cons it nil))
+      ((and (gj90/node-p it) (eq (car it) 'e-var) (fx= (length it) 3) (symbolp (nth 1 it)) (stringp (nth 2 it)))
+       (cons (nth 2 it) (nth 1 it)))
+      ((and (gj90/node-p it) (eq (car it) 'e-reg-array-get) (fx= (length it) 4)
+            (symbolp (nth 1 it)) (stringp (nth 2 it)))
+       (let ((idx (gv2/static-reg-idx (nth 3 it))))
+         (if (and (not (null idx)) (fx>= idx 0))
+           (cons (cat (nth 2 it) "_" (str idx)) (nth 1 it))
+           nil)))
+      (t nil)))
+
+  ;; Checks WGMMA register list for canonical declaration, exact acc/RS type parity, distinctness, fence, and non-overlap.
+  (def- check-wgmma-reg-names ((xs any) (st Sm90State) (forbid any) (d-ty sym) (is-rs bool)
+                               (seen any) (acc (list str))) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok (reverse acc))
+      (let* ((res (resolve-wgmma-reg-item (car xs)))
+             (nm (if (null res) nil (car res)))
+             (ety (if (null res) nil (cdr res)))
+             (rty (if (null nm) nil
+                    (reg-slot-type nm (sm90state-decl-vars st) (sm90state-reg-arrs st) (sm90state-reg-arr-tys st)))))
+        (cond ((null nm) (cons 'err "sm90a: WGMMA register operand must be a local variable or static reg-array slot"))
+              ((null rty) (cons 'err (cat "sm90a: undeclared or non-canonical WGMMA register variable '" nm "'")))
+              ((and (not (null ety)) (not (eq ety rty)))
+               (cons 'err (cat "sm90a: WGMMA register operand '" nm "' type '" (str ety) "' does not match declared type '" (str rty) "'")))
+              ((and (not is-rs) (not (gb90/wgmma-acc-ty-ok-p d-ty rty)))
+               (cons 'err (cat "sm90a: WGMMA accumulator '" nm "' type '" (str rty) "' incompatible with d-ty '" (str d-ty) "'")))
+              ((and is-rs (not (gb90/wgmma-rs-a-ty-ok-p rty)))
+               (cons 'err (cat "sm90a: RS-mode WGMMA A operand '" nm "' requires .b32-backed type (b32/f16x2/bf16x2), got '" (str rty) "'")))
+              ((has seen nm) (cons 'err (cat "sm90a: duplicate WGMMA register variable '" nm "'")))
+              ((has forbid nm) (cons 'err (cat "sm90a: WGMMA operand '" nm "' overlaps accumulator or in-flight RS register")))
+              ((has (sm90state-ord-dirty st) nm)
+               (cons 'err (cat "sm90a: ordinary access to WGMMA register '" nm "' without intervening wgmma.fence")))
+              (t (check-wgmma-reg-names (cdr xs) st forbid d-ty is-rs (put seen nm t) (cons nm acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; WGMMA, TMA, mbarrier, sync, & hints statement verifiers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates s-wgmma-mma-async warpgroup-uniformity, descriptor LBO/SBO tile bounds, proxy handoff, fence, and ownership.
+  (def- sm90-check-wgmma-mma ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (if (not (fx= (length s) 14))
+      (cons 'err "sm90a: malformed s-wgmma-mma-async")
+      (let* ((mode (nth 1 s)) (shape (nth 2 s)) (d-ty (nth 3 s)) (a-ty (nth 4 s)) (b-ty (nth 5 s))
+             (acc-vars (nth 6 s)) (a-op (nth 7 s)) (b-desc (nth 8 s))
+             (sd (nth 9 s)) (sa (nth 10 s)) (sb (nth 11 s)) (ta (nth 12 s)) (tb (nth 13 s))
+             (dims (wgmma-shape-dims shape)) (nv (if (null dims) 0 (nth 1 dims))) (kv (if (null dims) 0 (nth 2 dims)))
+             (want-acc (wgmma-acc-reg-count shape d-ty))
+             (same-sh (or (null (sm90state-wg-shape st)) (eq (sm90state-wg-shape st) shape))))
+        (cond
+          ((or (fx> (sm90state-wg-div st) 0) (sm90state-saw-wgdiv-ret st))
+           (cons 'err "sm90a: s-wgmma-mma-async requires 128-thread warpgroup-uniform control flow"))
+          ((not (and (symbolp mode) (symbolp shape) (symbolp d-ty) (symbolp a-ty) (symbolp b-ty)
+                     (verify-wgmma-form-p mode shape d-ty a-ty b-ty (sm90ctx-target cx) (sm90ctx-ntid cx))))
+           (cons 'err "sm90a: illegal WGMMA mode, shape, dtype, target, or ntid"))
+          ((not (and (gj90/int-p sd) (or (= sd 0) (= sd 1)) (gj90/int-p sa) (or (= sa -1) (= sa 1))
+                     (gj90/int-p sb) (or (= sb -1) (= sb 1)) (gj90/int-p ta) (gj90/int-p tb)
+                     (verify-wgmma-trans-p mode shape ta tb)))
+           (cons 'err "sm90a: illegal WGMMA scale or unsupported transpose flags"))
+          ((not (verify-wgmma-reg-fence-p (sm90state-wg-fenced st) nil nil nil same-sh))
+           (cons 'err "sm90a: s-wgmma-fence required before WGMMA or mismatched chained shape"))
+          ((not (and (gj90/plist-p acc-vars) (fx= (length acc-vars) want-acc)))
+           (cons 'err (cat "sm90a: WGMMA accumulator count mismatch (expected " (str want-acc) ")")))
+          ((or (not (wgmma-desc-wg-unif-p b-desc cx st)) (and (eq mode 'ss) (not (wgmma-desc-wg-unif-p a-op cx st))))
+           (cons 'err "sm90a: WGMMA SMEM descriptors must be warpgroup-uniform and directly derived from e-wgmma-desc"))
+          (t
+           (let ((ra (check-wgmma-reg-names acc-vars st (sm90state-wg-if-rs st) d-ty nil (map) nil)))
+             (if (not (eq (car ra) 'ok)) ra
+               (let ((rb (sm90-check-expr b-desc cx st)))
+                 (if (not (eq (car rb) 'ok)) rb
+                   (let* ((s1 (cdr rb)) (acc-set (gj90/keys-into (cdr ra) (map)))
+                          (raop (cond ((eq mode 'ss) (sm90-check-expr a-op cx s1))
+                                      ((and (gj90/plist-p a-op) (fx= (length a-op) 4))
+                                       (check-wgmma-reg-names a-op s1 (gj90/set-union acc-set (sm90state-wg-if-acc s1))
+                                                              d-ty t (map) nil))
+                                      (t (cons 'err "sm90a: RS-mode WGMMA requires exactly 4 register operands for a-op")))))
+                     (if (not (eq (car raop) 'ok)) raop
+                       (let* ((s2 (if (eq mode 'ss) (cdr raop) s1))
+                              (rs-nms (if (eq mode 'rs) (cdr raop) nil))
+                              (bpv (wgmma-desc-prov b-desc s2))
+                              (apv (if (eq mode 'ss) (wgmma-desc-prov a-op s2) nil))
+                              (berr (if (null bpv) nil (check-wgmma-tile-bounds bpv nv kv b-ty tb s2)))
+                              (aerr (if (or (not (eq mode 'ss)) (null apv)) nil (check-wgmma-tile-bounds apv 64 kv a-ty ta s2)))
+                              (pm (sm90state-smem-proxy s2)))
+                         (cond
+                           ((or (null bpv) (and (eq mode 'ss) (null apv)))
+                            (cons 'err "sm90a: WGMMA descriptor lacks proven SMEM provenance (no untyped descriptor arithmetic)"))
+                           ((not (null berr)) (cons 'err berr))
+                           ((not (null aerr)) (cons 'err aerr))
+                           ((or (not (check-smem-proxy-read-p pm (car bpv)))
+                                (and (eq mode 'ss) (not (check-smem-proxy-read-p pm (car apv)))))
+                            (cons 'err "sm90a: producer-side fence.proxy.async + full-CTA release required before WGMMA SS read"))
+                           ((or (has (sm90state-tma-ld-dst s2) (car bpv))
+                                (and (eq mode 'ss) (has (sm90state-tma-ld-dst s2) (car apv))))
+                            (cons 'err "sm90a: WGMMA descriptor reads SMEM tile with unwaited TMA load"))
+                           (t
+                            (let* ((s3 (kill-var-facts-list (cdr ra) s2))
+                                   (bsn (car bpv))
+                                   (sm1 (put (sm90state-wg-if-smem s3) bsn 0))
+                                   (sm2 (if (eq mode 'ss) (put sm1 (car apv) 0) sm1))
+                                   (rd1 (put (sm90state-smem-rd-arm s3) bsn t))
+                                   (rd2 (if (eq mode 'ss) (put rd1 (car apv) t) rd1))
+                                   (is-fp8 (or (gj90/mem-sym-p a-ty '(e4m3 e5m2)) (gj90/mem-sym-p b-ty '(e4m3 e5m2)))))
+                              (cons 'ok
+                                    (sm90-thread s3
+                                      (sm90state-with-smem-rd-arm rd2)
+                                      (sm90state-with-wg-uncomm (fx+ (sm90state-wg-uncomm s3) 1))
+                                      (sm90state-with-wg-shape shape)
+                                      (sm90state-with-wg-if-acc (gj90/keys-into-val (cdr ra) 0 (sm90state-wg-if-acc s3)))
+                                      (sm90state-with-wg-if-rs (gj90/keys-into-val rs-nms 0 (sm90state-wg-if-rs s3)))
+                                      (sm90state-with-wg-if-smem sm2)
+                                      (sm90state-with-wg-acc-ever (gj90/keys-into (cdr ra) (sm90state-wg-acc-ever s3)))
+                                      (sm90state-with-wg-rs-ever (gj90/keys-into rs-nms (sm90state-wg-rs-ever s3)))
+                                      (sm90state-with-used-wgmma t)
+                                      (sm90state-with-used-fp8-wgmma (or (sm90state-used-fp8-wgmma s3) is-fp8)))))))))))))))))))
+
+  ;; Validates WGMMA fence, commit_group, and wait_group [0..7] using exact shortest-path age draining.
+  (def- sm90-check-wgmma-ctrl ((s any) (st Sm90State)) -> (pair sym any)
+    (let ((tag (car s)) (n (length s)))
+      (cond
+        ((or (fx> (sm90state-wg-div st) 0) (sm90state-saw-wgdiv-ret st))
+         (cons 'err (cat "sm90a: " (str tag) " requires 128-thread warpgroup-uniform control flow")))
+        ((eq tag 's-wgmma-fence)
+         (if (not (fx= n 1)) (cons 'err "sm90a: malformed s-wgmma-fence")
+           (cons 'ok (sm90-thread st (sm90state-with-wg-fenced t) (sm90state-with-ord-dirty (map))
+                       (sm90state-with-used-wgmma t)))))
+        ((eq tag 's-wgmma-commit)
+         (if (not (fx= n 1)) (cons 'err "sm90a: malformed s-wgmma-commit")
+           (let ((has-u (fx> (sm90state-wg-uncomm st) 0)))
+             (cons 'ok (sm90-thread st
+                         (sm90state-with-wg-uncomm 0)
+                         (sm90state-with-wg-comm-min (if has-u (fx+ (sm90state-wg-comm-min st) 1) (sm90state-wg-comm-min st)))
+                         (sm90state-with-wg-comm (if has-u (fx+ (sm90state-wg-comm st) 1) (sm90state-wg-comm st)))
+                         (sm90state-with-wg-if-acc (if has-u (gj90/age-map-inc (sm90state-wg-if-acc st)) (sm90state-wg-if-acc st)))
+                         (sm90state-with-wg-if-rs (if has-u (gj90/age-map-inc (sm90state-wg-if-rs st)) (sm90state-wg-if-rs st)))
+                         (sm90state-with-wg-if-smem (if has-u (gj90/age-map-inc (sm90state-wg-if-smem st)) (sm90state-wg-if-smem st)))
+                         (sm90state-with-used-wgmma t))))))
+        (t (let ((wn (if (fx= n 2) (nth 1 s) -1)))
+             (if (or (not (gj90/int-p wn)) (< wn 0) (> wn 7))
+               (cons 'err "sm90a: s-wgmma-wait count must be in [0, 7]")
+               (let* ((cmin (sm90state-wg-comm-min st)) (cmax (sm90state-wg-comm st))
+                      (no-u (fx= (sm90state-wg-uncomm st) 0))
+                      (own-ok (and no-u (fx<= wn cmin) (verify-wgmma-ownership-p (fx- cmin wn) cmin wn 0 nil nil nil)))
+                      (cmin1 (gj90/imin cmin wn)) (cmax1 (gj90/imin cmax wn))
+                      (ifa (if no-u (gj90/age-map-drain (sm90state-wg-if-acc st) wn) (sm90state-wg-if-acc st)))
+                      (ifr (if no-u (gj90/age-map-drain (sm90state-wg-if-rs st) wn) (sm90state-wg-if-rs st)))
+                      (ifs (if no-u (gj90/age-map-drain (sm90state-wg-if-smem st) wn) (sm90state-wg-if-smem st)))
+                      (all-clear (and own-ok (fx= cmax1 0) no-u)))
+                 (cons 'ok (sm90-thread st
+                             (sm90state-with-wg-comm-min cmin1) (sm90state-with-wg-comm cmax1)
+                             (sm90state-with-wg-if-acc (if all-clear (map) ifa))
+                             (sm90state-with-wg-if-rs (if all-clear (map) ifr))
+                             (sm90state-with-wg-if-smem (if all-clear (map) ifs))
+                             (sm90state-with-wg-shape (if all-clear nil (sm90state-wg-shape st)))
+                             (sm90state-with-used-wgmma t))))))))))
+
+  ;; Validates TMA param, 1D-5D load/store (elected single-lane, 16B alignment, SMEM byte span, divergent wait sync).
+  (def- sm90-check-tma ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (let ((tag (car s)) (n (length s)))
+      (cond
+        ((eq tag 's-tma-param)
+         (if (or (not (fx= n 2)) (not (stringp (nth 1 s))) (fx= (len (nth 1 s)) 0))
+           (cons 'err "sm90a: malformed s-tma-param")
+           (cons 'ok (sm90state-with-tma-params st (put (sm90state-tma-params st) (nth 1 s) t)))))
+        ((not (sm90state-single-lane st))
+         (cons 'err (cat "sm90a: " (str tag) " must be guarded by a single-lane CTA predicate (e.g., tid.x == 0)")))
+        ((eq tag 's-tma-load)
+         (if (not (fx= n 10)) (cons 'err "sm90a: malformed s-tma-load")
+           (let* ((rank (nth 1 s)) (sn (nth 2 s)) (soff (nth 3 s)) (tm (nth 4 s)) (coords (nth 5 s))
+                  (mb (nth 6 s)) (moff (nth 7 s)) (eb (nth 8 s)) (mc (nth 9 s))
+                  (sov (lit-int soff)) (sz (if (stringp sn) (get-or (sm90state-smem-bytes st) sn -1) -1))
+                  (mk (mbar-key mb moff st))
+                  (mi (if (null mk) nil (get-or (sm90state-mbar-map st) mk nil)))
+                  (wg-act (or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))))
+             (cond
+               ((or (not (gj90/int-p rank)) (< rank 1) (> rank 5)) (cons 'err "sm90a: TMA load rank must be in [1, 5]"))
+               ((not (and (gj90/plist-p coords) (fx= (length coords) rank)))
+                (cons 'err "sm90a: TMA load coordinate count must match rank"))
+               ((not (and (stringp tm) (has (sm90state-tma-params st) tm)))
+                (cons 'err "sm90a: TMA load references undeclared tensor map param"))
+               ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
+                (cons 'err "sm90a: TMA load references undeclared shared memory"))
+               ((or (null sov) (< sov 0) (not (= (mod sov 16) 0)))
+                (cons 'err "sm90a: TMA load SMEM byte offset must be a non-negative 16-byte-aligned literal"))
+               ((or (not (gj90/int-p eb)) (<= eb 0) (> eb 1048575))
+                (cons 'err "sm90a: TMA load expect-bytes must be in [1, 1048575]"))
+               ((and (fx>= sz 0) (fx> (fx+ sov eb) sz))
+                (cons 'err (cat "sm90a: TMA load (" (str eb) "B at +" (str sov) ") exceeds SMEM '" sn "' (" (str sz) "B)")))
+               ((or (and wg-act (or (has (sm90state-wg-if-smem st) sn) (has (sm90state-wg-if-smem st) "__any__")))
+                    (has (sm90state-tma-st-src st) sn)
+                    (has (sm90state-tma-st-pend-sync st) sn)
+                    (gj90/smem-has-active-mbar-p sn (sm90state-mbar-map st))
+                    (and (not (null mk)) (gj90/tma-ld-conflict-p (sm90state-tma-ld-dst st) sn mk)))
+                (cons 'err (cat "sm90a: TMA load hazard on '" sn "' (in-flight WGMMA, TMA store, active mbarrier, or conflicting mbarrier)")))
+               ((or (null mi) (not (gj90/mbarinfo-inited mi)) (gj90/mbarinfo-invaled mi))
+                (cons 'err "sm90a: TMA load requires an initialized, non-invalidated mbarrier at constant 8B offset"))
+               ((not (gj90/mbar-sync-ok-p mi (sm90state-cur-single-lane st)))
+                (cons 'err "sm90a: TMA load requires CTA s-sync after init by a different lane"))
+               ((not (gj90/mbarinfo-fenced mi)) (cons 'err "sm90a: s-mbar-fence-init must precede TMA load on mbarrier"))
+               (t (let ((re (sm90-check-exprs (append (list soff moff) (append coords (if (null mc) nil (list mc)))) cx st)))
+                    (if (not (eq (car re) 'ok)) re
+                      (let* ((s1 (cdr re))
+                             (mi1 (gj90/mbarinfo-with-rank
+                                    (gj90/mbarinfo-with-issued-tx mi (fx+ (gj90/mbarinfo-issued-tx mi) eb))
+                                    (gj90/imax (gj90/mbarinfo-rank mi) rank)))
+                             (ld0 (sm90state-tma-ld-dst s1))
+                             (ld1 (put ld0 sn (gj90/str-list-add mk (get-or ld0 sn nil)))))
+                        (cons 'ok (sm90-thread s1
+                                    (sm90state-with-mbar-map (put (sm90state-mbar-map s1) mk mi1))
+                                    (sm90state-with-tma-ld-dst ld1)
+                                    (sm90state-with-smem-wr-arm (put (sm90state-smem-wr-arm s1) sn t))
+                                    (sm90state-with-used-tma t)))))))))))
+        ((eq tag 's-tma-store)
+         (if (not (fx= n 6)) (cons 'err "sm90a: malformed s-tma-store")
+           (let* ((rank (nth 1 s)) (tm (nth 2 s)) (coords (nth 3 s)) (sn (nth 4 s)) (soff (nth 5 s))
+                  (sov (lit-int soff)) (sz (if (stringp sn) (get-or (sm90state-smem-bytes st) sn -1) -1)))
+             (cond
+               ((or (not (gj90/int-p rank)) (< rank 1) (> rank 5)) (cons 'err "sm90a: TMA store rank must be in [1, 5]"))
+               ((not (and (gj90/plist-p coords) (fx= (length coords) rank)))
+                (cons 'err "sm90a: TMA store coordinate count must match rank"))
+               ((not (and (stringp tm) (has (sm90state-tma-params st) tm)))
+                (cons 'err "sm90a: TMA store references undeclared tensor map param"))
+               ((not (and (stringp sn) (has (sm90state-smem-map st) sn)))
+                (cons 'err "sm90a: TMA store references undeclared shared memory"))
+               ((or (null sov) (< sov 0) (not (= (mod sov 16) 0))
+                    (and (fx>= sz 0) (fx> (fx+ sov 16) sz)))
+                (cons 'err "sm90a: TMA store SMEM byte offset must be a non-negative 16-byte-aligned literal with >= 16B in static SMEM"))
+               ((not (check-smem-proxy-read-p (sm90state-smem-proxy st) sn))
+                (cons 'err "sm90a: producer-side fence.proxy.async + full-CTA release must precede s-tma-store after s-store-shared"))
+               ((has (sm90state-tma-ld-dst st) sn)
+                (cons 'err "sm90a: s-tma-store reads SMEM tile with unwaited TMA load"))
+               (t (let ((re (sm90-check-exprs (cons soff coords) cx st)))
+                    (if (not (eq (car re) 'ok)) re
+                      (let ((s1 (cdr re)))
+                        (cons 'ok (sm90-thread s1
+                                    (sm90state-with-tma-st-uncomm t)
+                                    (sm90state-with-tma-st-src (put (sm90state-tma-st-src s1) sn t))
+                                    (sm90state-with-tma-st-issuer 'elected)
+                                    (sm90state-with-tma-peer-fenced nil)
+                                    (sm90state-with-smem-rd-arm (put (sm90state-smem-rd-arm s1) sn t))
+                                    (sm90state-with-used-tma t)))))))))))
+        ((eq tag 's-tma-commit)
+         (if (not (fx= n 1)) (cons 'err "sm90a: malformed s-tma-commit")
+           (let ((c1 (if (sm90state-tma-st-uncomm st) (gj90/imin 17 (fx+ (sm90state-tma-st-inflight st) 1))
+                       (sm90state-tma-st-inflight st))))
+             (cons 'ok (sm90-thread st (sm90state-with-tma-st-uncomm nil) (sm90state-with-tma-st-inflight c1))))))
+        ((eq tag 's-tma-wait-read)
+         (let ((wn (if (fx= n 2) (nth 1 s) -1)))
+           (cond ((or (not (gj90/int-p wn)) (< wn 0) (> wn 16))
+                  (cons 'err "sm90a: s-tma-wait-read count must be in [0, 16]"))
+                 ((and (fx= wn 0) (not (sm90state-tma-st-uncomm st)) (eq (sm90state-tma-st-issuer st) 'elected))
+                  (let ((ps1 (if (fx> (sm90state-cta-div st) 0)
+                               (gj90/set-union (sm90state-tma-st-pend-sync st) (sm90state-tma-st-src st))
+                               (sm90state-tma-st-pend-sync st))))
+                    (cons 'ok (sm90-thread st (sm90state-with-tma-st-src (map)) (sm90state-with-tma-st-pend-sync ps1)))))
+                 (t (cons 'ok st)))))
+        (t (let ((wn (if (fx= n 2) (nth 1 s) -1)))
+             (cond ((or (not (gj90/int-p wn)) (< wn 0) (> wn 16))
+                    (cons 'err "sm90a: s-tma-wait count must be in [0, 16]"))
+                   ((not (eq (sm90state-tma-st-issuer st) 'elected)) (cons 'ok st))
+                   (t (let* ((c1 (gj90/imin (sm90state-tma-st-inflight st) wn))
+                             (drained (and (fx= c1 0) (not (sm90state-tma-st-uncomm st))))
+                             (ps1 (if (and drained (fx> (sm90state-cta-div st) 0))
+                                    (gj90/set-union (sm90state-tma-st-pend-sync st) (sm90state-tma-st-src st))
+                                    (sm90state-tma-st-pend-sync st))))
+                        (cons 'ok (sm90-thread st
+                                    (sm90state-with-tma-st-inflight c1)
+                                    (sm90state-with-tma-st-src (if drained (map) (sm90state-tma-st-src st)))
+                                    (sm90state-with-tma-st-pend-sync ps1)))))))))))
+
+  ;; Validates mbarrier init (recording init-lane), fence-init, expect_tx, arrive, try_wait, and inval.
+  (def- sm90-check-mbar ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (let ((tag (car s)) (n (length s)) (mm (sm90state-mbar-map st))
+          (sl (sm90state-single-lane st)) (cl (sm90state-cur-single-lane st)))
+      (cond
+        ((eq tag 's-mbar-fence-init)
+         (if (not (fx= n 1)) (cons 'err "sm90a: malformed s-mbar-fence-init")
+           (cons 'ok (sm90state-with-mbar-map st (gj90/fence-all-mbars mm (sm90state-cta-div st) cl)))))
+        ((eq tag 's-mbar-init)
+         (let* ((mk (if (fx= n 4) (mbar-key (nth 1 s) (nth 2 s) st) nil))
+                (prev (if (null mk) nil (get-or mm mk nil))))
+           (cond
+             ((not sl) (cons 'err "sm90a: s-mbar-init must be guarded by a single-lane CTA predicate (e.g., tid.x == 0)"))
+             ((or (null mk) (not (gj90/int-p (nth 3 s))) (<= (nth 3 s) 0) (> (nth 3 s) 1048575))
+              (cons 'err "sm90a: s-mbar-init requires declared smem, constant 8B-aligned in-bounds offset, and count in [1, 1048575]"))
+             ((and (not (null prev)) (gj90/mbarinfo-inited prev) (not (gj90/mbarinfo-invaled prev)))
+              (cons 'err (cat "sm90a: re-init of active non-invalidated mbarrier '" mk "'")))
+             (t (let ((re (sm90-check-expr (nth 2 s) cx st)))
+                  (if (not (eq (car re) 'ok)) re
+                    (let ((s1 (cdr re)))
+                      (cons 'ok (sm90state-with-mbar-map s1
+                                  (put (sm90state-mbar-map s1) mk
+                                       (gj90/make-mbarinfo t nil cl nil 0 0 (nth 3 s) 0 0 1 nil nil nil nil)))))))))))
+        ((eq tag 's-mbar-expect-tx)
+         (let* ((mk (if (fx= n 4) (mbar-key (nth 1 s) (nth 2 s) st) nil))
+                (mi (if (null mk) nil (get-or mm mk nil))))
+           (cond ((not sl) (cons 'err "sm90a: s-mbar-expect-tx must be guarded by a single-lane CTA predicate"))
+                 ((or (null mi) (not (gj90/mbarinfo-inited mi)) (gj90/mbarinfo-invaled mi))
+                  (cons 'err "sm90a: s-mbar-expect-tx requires an initialized, active mbarrier"))
+                 ((not (gj90/mbar-sync-ok-p mi cl))
+                  (cons 'err "sm90a: CTA s-sync required after s-mbar-init before s-mbar-expect-tx from another lane"))
+                 ((or (not (gj90/int-p (nth 3 s))) (<= (nth 3 s) 0) (> (nth 3 s) 1048575))
+                  (cons 'err "sm90a: s-mbar-expect-tx requires tx-bytes in [1, 1048575]"))
+                 (t (let ((re (sm90-check-expr (nth 2 s) cx st)))
+                      (if (not (eq (car re) 'ok)) re
+                        (let* ((s1 (cdr re))
+                               (mi1 (gj90/mbarinfo-with-arrived-cnt
+                                      (gj90/mbarinfo-with-expect-tx mi (fx+ (gj90/mbarinfo-expect-tx mi) (nth 3 s)))
+                                      (fx+ (gj90/mbarinfo-arrived-cnt mi) 1))))
+                          (cons 'ok (sm90state-with-mbar-map s1 (put (sm90state-mbar-map s1) mk mi1))))))))))
+        ((eq tag 's-mbar-arrive)
+         (let* ((mk (if (fx= n 3) (mbar-key (nth 1 s) (nth 2 s) st) nil))
+                (mi (if (null mk) nil (get-or mm mk nil)))
+                (delta (if sl 1 (sm90state-cohort-threads st))))
+           (cond
+             ((or (null mi) (not (gj90/mbarinfo-inited mi)) (gj90/mbarinfo-invaled mi))
+              (cons 'err "sm90a: s-mbar-arrive requires an initialized, active mbarrier"))
+             ((not (gj90/mbar-sync-ok-p mi cl))
+              (cons 'err "sm90a: CTA s-sync required after elected s-mbar-init before s-mbar-arrive from another lane"))
+             ((and (not sl) (fx<= delta 0))
+              (cons 'err "sm90a: s-mbar-arrive inside divergent branch or loop with unknown active thread count"))
+             (t (let ((re (sm90-check-expr (nth 2 s) cx st)))
+                  (if (not (eq (car re) 'ok)) re
+                    (let* ((s1 (cdr re)) (mi1 (gj90/mbarinfo-with-arrived-cnt mi (fx+ (gj90/mbarinfo-arrived-cnt mi) delta))))
+                      (cons 'ok (sm90state-with-mbar-map s1 (put (sm90state-mbar-map s1) mk mi1))))))))))
+        ((eq tag 's-mbar-try-wait)
+         (let* ((mk (if (fx= n 4) (mbar-key (nth 1 s) (nth 2 s) st) nil))
+                (mi (if (null mk) nil (get-or mm mk nil)))
+                (pv (if (fx= n 4) (lit-int (nth 3 s)) nil)))
+           (cond ((or (null mi) (not (gj90/mbarinfo-inited mi)) (gj90/mbarinfo-invaled mi))
+                  (cons 'err "sm90a: s-mbar-try-wait requires an initialized, active mbarrier"))
+                 ((not (gj90/mbar-sync-ok-p mi cl))
+                  (cons 'err "sm90a: CTA s-sync required after elected s-mbar-init before s-mbar-try-wait from another lane"))
+                 ((and (not (null pv)) (not (or (= pv 0) (= pv 1))))
+                  (cons 'err "sm90a: s-mbar-try-wait phase parity must be 0 or 1"))
+                 ((and (not (null pv)) (not (= pv (gj90/mbarinfo-phase mi))))
+                  (cons 'err (cat "sm90a: s-mbar-try-wait phase parity mismatch (expected " (str (gj90/mbarinfo-phase mi)) ")")))
+                 ((gj90/mbarinfo-mismatch mi) (cons 'err "sm90a: s-mbar-try-wait on mbarrier with branch state mismatch"))
+                 ((not (gj90/mbarinfo-fenced mi)) (cons 'err "sm90a: s-mbar-fence-init must precede s-mbar-try-wait"))
+                 ((not (fx= (gj90/mbarinfo-expect-tx mi) (gj90/mbarinfo-issued-tx mi)))
+                  (cons 'err "sm90a: s-mbar-try-wait expect_tx does not match issued TMA/DSM tx bytes"))
+                 ((not (fx= (gj90/mbarinfo-arrived-cnt mi) (gj90/mbarinfo-expected-cnt mi)))
+                  (cons 'err (cat "sm90a: s-mbar-try-wait arrived count (" (str (gj90/mbarinfo-arrived-cnt mi))
+                                  ") does not match init count (" (str (gj90/mbarinfo-expected-cnt mi)) ")")))
+                 ((and (fx> (gj90/mbarinfo-expect-tx mi) 0)
+                       (not (verify-tma-mbar-p (gj90/mbarinfo-rank mi) t (gj90/mbarinfo-fenced mi)
+                                               (gj90/mbarinfo-expect-tx mi) (gj90/mbarinfo-issued-tx mi)
+                                               (gj90/mbarinfo-arrived-cnt mi) (gj90/mbarinfo-expected-cnt mi) t t)))
+                  (cons 'err "sm90a: TMA mbarrier protocol check failed"))
+                 (t (let ((re (sm90-check-exprs (list (nth 2 s) (nth 3 s)) cx st)))
+                      (if (not (eq (car re) 'ok)) re
+                        (let* ((s1 (cdr re))
+                               (ld1 (gj90/clear-tma-ld-for (sm90state-tma-ld-dst s1) mk))
+                               (dsm-w (or (sm90state-dsm-mbar-waited s1) (gj90/mbarinfo-has-dsm mi)))
+                               (next-ph (fx- 1 (gj90/mbarinfo-phase mi))))
+                          (cons 'ok (sm90-thread s1
+                                      (sm90state-with-mbar-map
+                                        (put (sm90state-mbar-map s1) mk
+                                             (gj90/make-mbarinfo t t (gj90/mbarinfo-init-lane mi) t 0 0
+                                                                 (gj90/mbarinfo-expected-cnt mi) 0 next-ph 1 t nil nil nil)))
+                                      (sm90state-with-tma-ld-dst ld1)
+                                      (sm90state-with-dsm-mbar-waited dsm-w))))))))))
+        (t (let* ((mk (if (fx= n 3) (mbar-key (nth 1 s) (nth 2 s) st) nil))
+                  (mi (if (null mk) nil (get-or mm mk nil))))
+             (cond ((not sl) (cons 'err "sm90a: s-mbar-inval must be guarded by a single-lane CTA predicate"))
+                   ((or (null mi) (not (gj90/mbarinfo-inited mi)) (gj90/mbarinfo-invaled mi))
+                    (cons 'err "sm90a: s-mbar-inval requires an initialized, active mbarrier"))
+                   ((not (gj90/mbar-sync-ok-p mi cl))
+                    (cons 'err "sm90a: CTA s-sync required after s-mbar-init before s-mbar-inval from another lane"))
+                   ((gj90/mbarinfo-mismatch mi) (cons 'err "sm90a: s-mbar-inval on mbarrier with branch state mismatch"))
+                   ((not (fx= (gj90/mbarinfo-expect-tx mi) (gj90/mbarinfo-issued-tx mi)))
+                    (cons 'err "sm90a: s-mbar-inval with mismatched expect_tx vs issued_tx"))
+                   ((or (fx> (gj90/mbarinfo-expect-tx mi) 0) (fx> (gj90/mbarinfo-issued-tx mi) 0))
+                    (cons 'err "sm90a: s-mbar-inval before mbarrier wait completed"))
+                   (t (let ((re (sm90-check-expr (nth 2 s) cx st)))
+                        (if (not (eq (car re) 'ok)) re
+                          (let ((s1 (cdr re)))
+                            (cons 'ok (sm90state-with-mbar-map s1
+                                        (put (sm90state-mbar-map s1) mk (gj90/mbarinfo-with-invaled mi t))))))))))))))
+
+  ;; Checks credit availability at any full-CTA synchronization barrier whenever setmaxnreg.inc claims exist.
+  (def- check-setreg-before-sync ((cx Sm90Ctx) (st Sm90State)) -> any
+    (if (and (sm90state-used-setreg st) (gj90/claims-has-inc-p (sm90state-setreg-claims st))
+             (not (gj90/setreg-ledger-feasible-p (sm90state-setreg-claims st) (sm90state-setreg-infeasible st)
+                                                 (sm90ctx-ntid cx) (sm90state-min-ctas-hint st))))
+      "sm90a: setmaxnreg.inc cannot reach sync barrier before matching setmaxnreg.dec releases registers"
+      nil))
+
+  ;; Validates Hopper proxy fence, physical-WG setmaxnreg, named barrier.cta, Cluster DSM, nanosleep, & hints.
+  (def- sm90-check-sync-and-hints ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (let ((tag (car s))
+          (n (length s)))
+      (cond
+        ((eq tag 's-fence-proxy-async)
+         (if (or (not (fx= n 2)) (not (gj90/mem-sym-p (nth 1 s) '(cta cluster))))
+           (cons 'err "sm90a: s-fence-proxy-async requires scope 'cta or 'cluster")
+           (cons 'ok (sm90state-with-smem-proxy st (gj90/step-all-proxy (sm90state-smem-proxy st) 1)))))
+        ((eq tag 's-setmaxnreg)
+         (if (not (fx= n 4)) (cons 'err "sm90a: malformed s-setmaxnreg")
+           (let* ((dir (nth 1 s)) (rc (nth 2 s)) (rt (nth 3 s))
+                  (lo (sm90state-cohort-lo st)) (hi (sm90state-cohort-hi st)))
+             (cond
+               ((fx> (sm90state-loop-depth st) 0)
+                (cons 'err "sm90a: s-setmaxnreg is forbidden inside s-while loops"))
+               ((or (fx> (sm90state-wg-div st) 0) (sm90state-saw-wgdiv-ret st))
+                (cons 'err "sm90a: s-setmaxnreg requires 128-thread warpgroup-uniform control flow"))
+               ((or (fx< lo 0) (fx<= hi lo) (not (fx= (fxand lo 127) 0)) (not (fx= (fxand hi 127) 0)))
+                (cons 'err "sm90a: s-setmaxnreg requires a statically identified 128-thread-aligned warpgroup range"))
+               ((not (and (symbolp dir) (gj90/int-p rc) (gj90/int-p rt)
+                          (verify-setmaxnreg-op-p dir rc rt nil (sm90state-setreg-claimed st) nil)
+                          (<= rt (sm90ctx-ntid cx)) (fx= (fxand (sm90ctx-ntid cx) 127) 0)))
+                (cons 'err "sm90a: invalid s-setmaxnreg bounds, double claim without sync, or ntid not multiple of 128"))
+               ((not (fx= rt (fx- hi lo)))
+                (cons 'err (cat "sm90a: s-setmaxnreg role-threads (" (str rt)
+                                ") does not match active warpgroup range (" (str (fx- hi lo)) ")")))
+               (t (let ((rcm (gj90/apply-wg-setreg-claims (fx/ lo 128) (fx/ hi 128) dir rc (sm90state-setreg-claims st))))
+                    (if (not (eq (car rcm) 'ok)) rcm
+                      (cons 'ok (sm90-thread st (sm90state-with-setreg-claimed t) (sm90state-with-used-setreg t)
+                                  (sm90state-with-setreg-claims (cdr rcm)))))))))))
+        ((gj90/mem-sym-p tag '(s-bar-cta-sync s-bar-cta-arrive))
+         (let* ((bid (if (fx= n 3) (nth 1 s) -1))
+                (bthr (if (fx= n 3) (nth 2 s) -1))
+                (in-div (fx> (sm90state-cta-div st) 0))
+                (full-cta (and (not in-div) (not (sm90state-saw-div-ret st))
+                               (fx= bthr (sm90ctx-ntid cx))))
+                (sr-err (if (and (eq tag 's-bar-cta-sync) (not in-div)) (check-setreg-before-sync cx st) nil)))
+           (cond
+             ((not (and (fx= n 3) (gj90/int-p bid) (gj90/int-p bthr)
+                        (verify-bar-cta-p bid bthr (sm90ctx-ntid cx)
+                                          (and (fx= (sm90state-warp-div st) 0) (not (sm90state-saw-wdiv-ret st))))))
+              (cons 'err (cat "sm90a: invalid " (str tag) " barrier id, thread count, or divergent cohort")))
+             ((not (null sr-err)) (cons 'err sr-err))
+             (t
+              (let ((rb (gj90/step-bar-cohort (sm90state-bar-cohorts st) bid bthr
+                                              (sm90state-cohort-threads st) (sm90state-cohort-lo st) (sm90state-cohort-hi st))))
+                (if (not (eq (car rb) 'ok))
+                  rb
+                  (let* ((bac0 (sm90state-bar-arr-claims st))
+                         (bac1 (if (and in-div (not (has bac0 bid))) (put bac0 bid (sm90state-setreg-claims st)) bac0))
+                         (bsi0 (sm90state-bar-sync-inc st))
+                         (bsi1 (if (and in-div (eq tag 's-bar-cta-sync) (sm90state-used-setreg st)
+                                        (gj90/claims-has-inc-p (sm90state-setreg-claims st)))
+                                 (put bsi0 bid t) bsi0)))
+                    (if (eq tag 's-bar-cta-sync)
+                      (cons 'ok (sm90-thread st
+                                  (sm90state-with-bar-cohorts (cdr rb))
+                                  (sm90state-with-bar-arr-claims bac1)
+                                  (sm90state-with-bar-sync-inc bsi1)
+                                  (sm90state-with-smem-proxy
+                                    (if full-cta (gj90/step-all-proxy (sm90state-smem-proxy st) 2) (sm90state-smem-proxy st)))
+                                  (sm90state-with-mbar-map
+                                    (if full-cta (gj90/sync-all-mbars (sm90state-mbar-map st)) (sm90state-mbar-map st)))
+                                  (sm90state-with-tma-st-pend-sync
+                                    (if full-cta (map) (sm90state-tma-st-pend-sync st)))
+                                  (sm90state-with-setreg-claimed (if full-cta nil (sm90state-setreg-claimed st)))))
+                      (cons 'ok (sm90-thread st
+                                  (sm90state-with-bar-cohorts (cdr rb))
+                                  (sm90state-with-bar-arr-claims bac1)))))))))))
+        ((eq tag 's-cluster-arrive)
+         (let ((sr-err (check-setreg-before-sync cx st)))
+           (cond ((not (fx= n 1)) (cons 'err "sm90a: malformed s-cluster-arrive"))
+                 ((or (fx> (sm90state-cta-div st) 0) (fx> (sm90state-cluster-div st) 0)
+                      (sm90state-saw-div-ret st) (sm90state-saw-cldiv-ret st))
+                  (cons 'err "sm90a: divergent s-cluster-arrive"))
+                 ((gj90/any-mbar-unfenced-p (sm90state-mbar-map st))
+                  (cons 'err "sm90a: fence.mbarrier_init.release.cluster required before s-cluster-arrive"))
+                 ((not (null sr-err)) (cons 'err sr-err))
+                 (t (cons 'ok (sm90-thread st (sm90state-with-cluster-must-arrived t)
+                                (sm90state-with-cluster-may-arrived t)))))))
+        ((eq tag 's-cluster-wait)
+         (cond ((not (fx= n 1)) (cons 'err "sm90a: malformed s-cluster-wait"))
+               ((or (fx> (sm90state-cta-div st) 0) (fx> (sm90state-cluster-div st) 0)
+                    (sm90state-saw-div-ret st) (sm90state-saw-cldiv-ret st))
+                (cons 'err "sm90a: divergent s-cluster-wait"))
+               ((not (sm90state-cluster-must-arrived st))
+                (cons 'err "sm90a: s-cluster-wait without guaranteed preceding s-cluster-arrive on all reaching paths"))
+               (t (cons 'ok (sm90-thread st
+                              (sm90state-with-cluster-must-arrived nil) (sm90state-with-cluster-may-arrived nil)
+                              (sm90state-with-cluster-bars (fx+ (sm90state-cluster-bars st) 1))
+                              (sm90state-with-dsm-exited t))))))
+        ((eq tag 's-st-async-cluster)
+         (let* ((dpv (if (fx= n 5) (mapa-expr-prov (nth 1 s) st) nil))
+                (mpv (if (fx= n 5) (mapa-expr-prov (nth 3 s) st) nil))
+                (mk (if (not (null mpv)) (cat (nth 0 mpv) ":" (str (nth 1 mpv))) nil))
+                (mi (if (null mk) nil (get-or (sm90state-mbar-map st) mk nil))))
+           (cond ((or (fx> (sm90state-cta-cluster-div st) 0) (sm90state-saw-cldiv-ret st))
+                  (cons 'err "sm90a: s-st-async-cluster requires cluster-symmetric control flow across all CTAs in the cluster"))
+                 ((not (sm90state-single-lane st))
+                  (cons 'err "sm90a: s-st-async-cluster must be guarded by a single-lane CTA predicate"))
+                 ((or (not (fx= n 5)) (not (gj90/int-p (nth 4 s))) (not (= (nth 4 s) 4)))
+                  (cons 'err "sm90a: s-st-async-cluster (.u32) requires exact tx-bytes == 4"))
+                 ((fx< (sm90state-cluster-bars st) 1) (cons 'err "sm90a: s-st-async-cluster requires entry cluster barrier first"))
+                 ((gj90/any-mbar-unfenced-p (sm90state-mbar-map st))
+                  (cons 'err "sm90a: fence.mbarrier_init.release.cluster required before s-st-async-cluster"))
+                 ((null dpv) (cons 'err "sm90a: s-st-async-cluster destination must come from e-mapa-cluster on declared SMEM"))
+                 ((or (null mpv) (null mi) (not (gj90/mbarinfo-inited mi)) (gj90/mbarinfo-invaled mi) (not (gj90/mbarinfo-fenced mi)))
+                  (cons 'err "sm90a: s-st-async-cluster remote mbarrier must come from e-mapa-cluster targeting an initialized, fenced mbarrier"))
+                 ((not (fx= (nth 2 dpv) (nth 2 mpv)))
+                  (cons 'err "sm90a: s-st-async-cluster data and remote mbarrier must target the exact same peer CTA rank"))
+                 ((or (and (equal (nth 0 dpv) (nth 0 mpv))
+                           (fx< (nth 1 dpv) (fx+ (nth 1 mpv) 8)) (fx< (nth 1 mpv) (fx+ (nth 1 dpv) 4)))
+                      (gj90/smem-range-overlaps-active-mbar-p (nth 0 dpv) (nth 1 dpv) 4 (sm90state-mbar-map st)))
+                  (cons 'err "sm90a: s-st-async-cluster 4-byte data destination overlaps an active 8-byte mbarrier"))
+                 (t (let ((re (sm90-check-exprs (list (nth 1 s) (nth 2 s) (nth 3 s)) cx st)))
+                      (if (not (eq (car re) 'ok)) re
+                        (let* ((s1 (cdr re))
+                               (mi1 (gj90/mbarinfo-with-has-dsm
+                                      (gj90/mbarinfo-with-issued-tx mi (fx+ (gj90/mbarinfo-issued-tx mi) 4)) t))
+                               (mm1 (put (sm90state-mbar-map s1) mk mi1)))
+                          (cons 'ok (sm90-thread s1 (sm90state-with-mbar-map mm1)
+                                      (sm90state-with-dsm-used t) (sm90state-with-dsm-st-async t)
+                                      (sm90state-with-used-st-async t)
+                                      (sm90state-with-dsm-mbar-waited nil) (sm90state-with-dsm-exited nil))))))))))
+        ((eq tag 's-nanosleep)
+         (if (not (fx= n 2)) (cons 'err "sm90a: malformed s-nanosleep") (sm90-check-expr (nth 1 s) cx st)))
+        (t (cons 'ok st)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Branch join, lexical shadow restoration, s-let/s-set, s-if, & s-while fixpoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Restores outer lexical variable facts for any s-let declarations introduced inside a branch arm or loop body.
+  (def- restore-arm-shadows ((arm Sm90State) (base Sm90State)) -> Sm90State
+    (let ((al (sm90state-arm-lets arm)))
+      (if (fx= (len al) 0)
+        (sm90state-with-arm-lets arm (sm90state-arm-lets base))
+        (let ((ks (map-keys al)) (mm (sm90state-mod-vars arm)))
+          (sm90-thread arm
+            (sm90state-with-arm-lets (sm90state-arm-lets base))
+            (sm90state-with-decl-vars (gj90/restore-var-map ks (sm90state-decl-vars arm) (sm90state-decl-vars base) mm t))
+            (sm90state-with-clu-unif-vars (gj90/restore-var-map ks (sm90state-clu-unif-vars arm) (sm90state-clu-unif-vars base) mm nil))
+            (sm90state-with-unif-vars (gj90/restore-var-map ks (sm90state-unif-vars arm) (sm90state-unif-vars base) mm nil))
+            (sm90state-with-wg-unif-vars (gj90/restore-var-map ks (sm90state-wg-unif-vars arm) (sm90state-wg-unif-vars base) mm nil))
+            (sm90state-with-wunif-vars (gj90/restore-var-map ks (sm90state-wunif-vars arm) (sm90state-wunif-vars base) mm nil))
+            (sm90state-with-desc-smem (gj90/restore-var-map ks (sm90state-desc-smem arm) (sm90state-desc-smem base) mm nil))
+            (sm90state-with-mapa-prov (gj90/restore-var-map ks (sm90state-mapa-prov arm) (sm90state-mapa-prov base) mm nil))
+            (sm90state-with-rank-perm-vars (gj90/restore-var-map ks (sm90state-rank-perm-vars arm) (sm90state-rank-perm-vars base) mm nil))
+            (sm90state-with-single-lane-vars (gj90/restore-var-map ks (sm90state-single-lane-vars arm) (sm90state-single-lane-vars base) mm nil))
+            (sm90state-with-elect-vars (gj90/restore-var-map ks (sm90state-elect-vars arm) (sm90state-elect-vars base) mm nil)))))))
+
+  ;; Merges sticky return/feature flags when one CTA-uniform arm terminated via s-return.
+  (def- join-surviving-arm ((surv Sm90State) (dead Sm90State) (base Sm90State) (mods any)) -> Sm90State
+    (sm90-thread surv
+      (sm90state-with-mod-vars (gj90/set-union (sm90state-mod-vars base) mods))
+      (sm90state-with-saw-cldiv-ret (or (sm90state-saw-cldiv-ret surv) (sm90state-saw-cldiv-ret dead)))
+      (sm90state-with-saw-div-ret (or (sm90state-saw-div-ret surv) (sm90state-saw-div-ret dead)))
+      (sm90state-with-saw-wgdiv-ret (or (sm90state-saw-wgdiv-ret surv) (sm90state-saw-wgdiv-ret dead)))
+      (sm90state-with-saw-wdiv-ret (or (sm90state-saw-wdiv-ret surv) (sm90state-saw-wdiv-ret dead)))
+      (sm90state-with-used-wgmma (or (sm90state-used-wgmma surv) (sm90state-used-wgmma dead)))
+      (sm90state-with-used-fp8-wgmma (or (sm90state-used-fp8-wgmma surv) (sm90state-used-fp8-wgmma dead)))
+      (sm90state-with-used-tma (or (sm90state-used-tma surv) (sm90state-used-tma dead)))
+      (sm90state-with-used-st-async (or (sm90state-used-st-async surv) (sm90state-used-st-async dead)))
+      (sm90state-with-used-setreg (or (sm90state-used-setreg surv) (sm90state-used-setreg dead)))
+      (sm90state-with-saw-hints (or (sm90state-saw-hints surv) (sm90state-saw-hints dead)))))
+
+  ;; Merges per-barrier arrival-time setreg-claims maps across branch arms for nested divergent checks.
+  (def- merge-bar-arr-claims-go ((ks (list any)) (ba any) (bb any) (ca-def any) (cb-def any) (cbase any) (cu bool) (acc any)) -> any
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (ca (get-or ba k ca-def))
+             (cb (get-or bb k cb-def))
+             (mr (gj90/merge-claims-maps ca cb cbase cu)))
+        (merge-bar-arr-claims-go (cdr ks) ba bb ca-def cb-def cbase cu (put acc k (car mr))))))
+
+  ;; Merges per-barrier arrival-time setreg-claims maps (O(1) fast path when both maps are empty).
+  (def- merge-bar-arr-claims ((ba any) (bb any) (ca-def any) (cb-def any) (cbase any) (cu bool)) -> any
+    (if (and (fx= (len ba) 0) (fx= (len bb) 0))
+      ba
+      (merge-bar-arr-claims-go (map-keys (gj90/set-union ba bb)) ba bb ca-def cb-def cbase cu (map))))
+
+  ;; Joins two Sm90States across s-if/s-while branches: cu=t means THIS branch is mutually exclusive per CTA.
+  (def- sm90-join ((a0 Sm90State) (b0 Sm90State) (base Sm90State) (cu bool)) -> Sm90State
+    (let* ((a (restore-arm-shadows a0 base)) (b (restore-arm-shadows b0 base))
+           (pa (sm90state-smem-proxy a)) (pb (sm90state-smem-proxy b))
+           (pm (if (eq pa pb) pa (gj90/proxy-join-go (map-keys pa) pa pb)))
+           (mm (gj90/merge-mbars-both (sm90state-mbar-map a) (sm90state-mbar-map b) (sm90state-mbar-map base) cu))
+           (sa (sm90state-wg-shape a)) (sb (sm90state-wg-shape b))
+           (wsh (cond ((null sa) sb) ((null sb) sa) ((eq sa sb) sa) (t '__mismatch__)))
+           (cm-r (gj90/merge-claims-maps (sm90state-setreg-claims a) (sm90state-setreg-claims b) (sm90state-setreg-claims base) cu))
+           (mods (gj90/set-union (sm90state-mod-vars a) (sm90state-mod-vars b)))
+           (mod-ks (if (fx= (len mods) 0) nil (map-keys mods)))
+           (iss (if (or (eq (sm90state-tma-st-issuer a) 'elected) (eq (sm90state-tma-st-issuer b) 'elected)) 'elected 'none))
+           (new-div-ret (and (not cu)
+                             (or (sm90state-terminated a) (sm90state-terminated b)
+                                 (and (sm90state-saw-div-ret a) (not (sm90state-saw-div-ret base)))
+                                 (and (sm90state-saw-div-ret b) (not (sm90state-saw-div-ret base)))
+                                 (and (sm90state-saw-wdiv-ret a) (not (sm90state-saw-wdiv-ret base)))
+                                 (and (sm90state-saw-wdiv-ret b) (not (sm90state-saw-wdiv-ret base))))))
+           (surv-b (and new-div-ret (sm90state-terminated a) (not (sm90state-terminated b)) (not (sm90state-saw-div-ret b))))
+           (surv-a (and new-div-ret (sm90state-terminated b) (not (sm90state-terminated a)) (not (sm90state-saw-div-ret a))))
+           (sl-j (cond ((not new-div-ret) (sm90state-single-lane base))
+                       (surv-b (sm90state-single-lane b)) (surv-a (sm90state-single-lane a)) (t nil)))
+           (cl-j (cond ((not new-div-ret) (sm90state-cur-single-lane base))
+                       (surv-b (sm90state-cur-single-lane b)) (surv-a (sm90state-cur-single-lane a)) (t -1)))
+           (ct-j (cond ((not new-div-ret) (sm90state-cohort-threads base))
+                       (surv-b (sm90state-cohort-threads b)) (surv-a (sm90state-cohort-threads a)) (t -1)))
+           (lo-j (cond ((not new-div-ret) (sm90state-cohort-lo base))
+                       (surv-b (sm90state-cohort-lo b)) (surv-a (sm90state-cohort-lo a)) (t -1)))
+           (hi-j (cond ((not new-div-ret) (sm90state-cohort-hi base))
+                       (surv-b (sm90state-cohort-hi b)) (surv-a (sm90state-cohort-hi a)) (t -1))))
+      (cond
+        ((and cu (sm90state-terminated a) (not (sm90state-terminated b))) (join-surviving-arm b a base mods))
+        ((and cu (sm90state-terminated b) (not (sm90state-terminated a))) (join-surviving-arm a b base mods))
+        (t
+         (make-sm90state
+           (gj90/set-union (sm90state-smem-map a) (sm90state-smem-map b)) (sm90state-smem-bytes base)
+           (sm90state-decl-vars base) (sm90state-reg-arrs base) (sm90state-reg-arr-tys base) (sm90state-arm-lets base)
+           (gj90/unif-intersect (sm90state-clu-unif-vars a) (sm90state-clu-unif-vars b) (sm90state-clu-unif-vars base) mod-ks)
+           (gj90/unif-intersect (sm90state-unif-vars a) (sm90state-unif-vars b) (sm90state-unif-vars base) mod-ks)
+           (gj90/unif-intersect (sm90state-wg-unif-vars a) (sm90state-wg-unif-vars b) (sm90state-wg-unif-vars base) mod-ks)
+           (gj90/unif-intersect (sm90state-wunif-vars a) (sm90state-wunif-vars b) (sm90state-wunif-vars base) mod-ks)
+           (gj90/set-union (sm90state-mod-vars base) mods)
+           (gj90/set-union (sm90state-tma-params a) (sm90state-tma-params b))
+           (gj90/desc-intersect (sm90state-desc-smem a) (sm90state-desc-smem b) (sm90state-desc-smem base) mod-ks)
+           (gj90/desc-intersect (sm90state-mapa-prov a) (sm90state-mapa-prov b) (sm90state-mapa-prov base) mod-ks)
+           (gj90/desc-intersect (sm90state-rank-perm-vars a) (sm90state-rank-perm-vars b) (sm90state-rank-perm-vars base) mod-ks)
+           mm
+           (sm90state-cluster-div base) (sm90state-cta-cluster-div base)
+           (sm90state-cta-div base) (sm90state-wg-div base) (sm90state-warp-div base)
+           sl-j cl-j
+           (gj90/desc-intersect (sm90state-single-lane-vars a) (sm90state-single-lane-vars b) (sm90state-single-lane-vars base) mod-ks)
+           (gj90/unif-intersect (sm90state-elect-vars a) (sm90state-elect-vars b) (sm90state-elect-vars base) mod-ks)
+           ct-j lo-j hi-j
+           (gj90/merge-bar-cohorts (sm90state-bar-cohorts a) (sm90state-bar-cohorts b) (sm90state-bar-cohorts base) cu)
+           (sm90state-loop-depth base)
+           (and (sm90state-terminated a) (sm90state-terminated b))
+           (or (sm90state-saw-cldiv-ret a) (sm90state-saw-cldiv-ret b))
+           (or (sm90state-saw-div-ret a) (sm90state-saw-div-ret b))
+           (or (sm90state-saw-wgdiv-ret a) (sm90state-saw-wgdiv-ret b))
+           (or (sm90state-saw-wdiv-ret a) (sm90state-saw-wdiv-ret b))
+           pm (gj90/set-union (sm90state-smem-wr-arm a) (sm90state-smem-wr-arm b))
+           (gj90/set-union (sm90state-smem-rd-arm a) (sm90state-smem-rd-arm b))
+           (and (sm90state-wg-fenced a) (sm90state-wg-fenced b))
+           (gj90/imax (sm90state-wg-uncomm a) (sm90state-wg-uncomm b))
+           (gj90/imin (sm90state-wg-comm-min a) (sm90state-wg-comm-min b))
+           (gj90/imax (sm90state-wg-comm a) (sm90state-wg-comm b)) wsh
+           (gj90/age-map-union (sm90state-wg-if-acc a) (sm90state-wg-if-acc b))
+           (gj90/age-map-union (sm90state-wg-if-rs a) (sm90state-wg-if-rs b))
+           (gj90/age-map-union (sm90state-wg-if-smem a) (sm90state-wg-if-smem b))
+           (gj90/set-union (sm90state-wg-acc-ever a) (sm90state-wg-acc-ever b))
+           (gj90/set-union (sm90state-wg-rs-ever a) (sm90state-wg-rs-ever b))
+           (gj90/set-union (sm90state-ord-dirty a) (sm90state-ord-dirty b))
+           (or (sm90state-tma-st-uncomm a) (sm90state-tma-st-uncomm b))
+           (gj90/imax (sm90state-tma-st-inflight a) (sm90state-tma-st-inflight b))
+           (gj90/set-union (sm90state-tma-st-src a) (sm90state-tma-st-src b))
+           (gj90/set-union (sm90state-tma-st-pend-sync a) (sm90state-tma-st-pend-sync b))
+           iss (and (sm90state-tma-peer-fenced a) (sm90state-tma-peer-fenced b))
+           (gj90/tma-ld-join (sm90state-tma-ld-dst a) (sm90state-tma-ld-dst b))
+           (gj90/imax (sm90state-cp-uncomm a) (sm90state-cp-uncomm b))
+           (gj90/imax (sm90state-cp-inflight a) (sm90state-cp-inflight b))
+           (or (sm90state-setreg-claimed a) (sm90state-setreg-claimed b))
+           (car cm-r)
+           (or (sm90state-setreg-infeasible a) (sm90state-setreg-infeasible b) (cdr cm-r))
+           (gj90/set-union (sm90state-bar-sync-inc a) (sm90state-bar-sync-inc b))
+           (merge-bar-arr-claims (sm90state-bar-arr-claims a) (sm90state-bar-arr-claims b)
+                                 (sm90state-setreg-claims a) (sm90state-setreg-claims b) (sm90state-setreg-claims base) cu)
+           (if cu (and (sm90state-cluster-must-arrived a) (sm90state-cluster-must-arrived b))
+             (or (sm90state-cluster-must-arrived a) (sm90state-cluster-must-arrived b)))
+           (or (sm90state-cluster-may-arrived a) (sm90state-cluster-may-arrived b))
+           (if cu (gj90/imin (sm90state-cluster-bars a) (sm90state-cluster-bars b))
+             (gj90/imax (sm90state-cluster-bars a) (sm90state-cluster-bars b)))
+           (gj90/imax (sm90state-cluster-rank-hint a) (sm90state-cluster-rank-hint b))
+           (gj90/imax (sm90state-min-ctas-hint a) (sm90state-min-ctas-hint b))
+           (or (sm90state-dsm-used a) (sm90state-dsm-used b))
+           (or (sm90state-dsm-st-async a) (sm90state-dsm-st-async b))
+           (and (sm90state-dsm-mbar-waited a) (sm90state-dsm-mbar-waited b))
+           (and (sm90state-dsm-exited a) (sm90state-dsm-exited b))
+           (or (sm90state-used-wgmma a) (sm90state-used-wgmma b))
+           (or (sm90state-used-fp8-wgmma a) (sm90state-used-fp8-wgmma b))
+           (or (sm90state-used-tma a) (sm90state-used-tma b))
+           (or (sm90state-used-st-async a) (sm90state-used-st-async b))
+           (or (sm90state-used-setreg a) (sm90state-used-setreg b))
+           (or (sm90state-saw-hints a) (sm90state-saw-hints b)))))))
+
+  ;; Returns t iff expression e is a proven full-warp elect.sync predicate (always true on warp lane 0).
+  (def- expr-full-elect-p ((e any) (cx Sm90Ctx) (st Sm90State)) -> bool
+    (if (not (gj90/node-p e))
+      nil
+      (let ((tag (car e)))
+        (cond
+          ((and (eq tag 'e-elect-sync) (fx= (length e) 3)) (full-warp-mask-ok-p (nth 2 e) st cx))
+          ((and (eq tag 'e-var) (fx= (length e) 3) (stringp (nth 2 e)))
+           (eq (get-or (sm90state-elect-vars st) (nth 2 e) nil) t))
+          ((and (eq tag 'e-cast) (fx= (length e) 4)
+                (gj90/mem-sym-p (nth 1 e) '(bool u8 i8 s8 u16 i16 s16 u32 i32 s32 u64 i64)))
+           (expr-full-elect-p (nth 3 e) cx st))
+          (t nil)))))
+
+  ;; Extracts exact CTA-unique single-lane ID >= 0 from expression ce (tid.x == k, or (tid.x == 32*w) & full-warp elect.sync).
+  (def- single-lane-cond-id ((ce any) (cx Sm90Ctx) (st Sm90State)) -> i64
+    (if (not (gj90/node-p ce))
+      -1
+      (let ((tag (car ce)))
+        (cond
+          ((and (eq tag 'e-var) (fx= (length ce) 3) (stringp (nth 2 ce)))
+           (get-or (sm90state-single-lane-vars st) (nth 2 ce) -1))
+          ((and (eq tag 'e-binop) (fx= (length ce) 5) (eq (nth 2 ce) 'eq)
+                (fx= (sm90ctx-by cx) 1) (fx= (sm90ctx-bz cx) 1))
+           (let ((a (nth 3 ce)) (b (nth 4 ce)))
+             (cond
+               ((and (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'tid-x))
+                (let ((v (lit-int b))) (if (and (not (null v)) (fx>= v 0) (fx< v (sm90ctx-ntid cx))) v -1)))
+               ((and (gj90/node-p b) (eq (car b) 'e-coord) (eq (nth 2 b) 'tid-x))
+                (let ((v (lit-int a))) (if (and (not (null v)) (fx>= v 0) (fx< v (sm90ctx-ntid cx))) v -1)))
+               (t -1))))
+          ((and (eq tag 'e-binop) (fx= (length ce) 5) (gj90/mem-sym-p (nth 2 ce) '(bit-and log-and and)))
+           (let ((a (nth 3 ce)) (b (nth 4 ce)))
+             (let ((l1 (single-lane-cond-id a cx st)) (l2 (single-lane-cond-id b cx st)))
+               (cond
+                 ((and (fx>= l1 0) (fx= (fxand l1 31) 0) (expr-full-elect-p b cx st)) l1)
+                 ((and (fx>= l2 0) (fx= (fxand l2 31) 0) (expr-full-elect-p a cx st)) l2)
+                 (t -1)))))
+          ((and (eq tag 'e-cast) (fx= (length ce) 4)
+                (gj90/mem-sym-p (nth 1 ce) '(bool u8 i8 s8 u16 i16 s16 u32 i32 s32 u64 i64)))
+           (single-lane-cond-id (nth 3 ce) cx st))
+          (t -1)))))
+
+  ;; Checks s-let / s-set bindings: scalar type match, lexical arm-lets tracking, single-lane identity, & provenance.
+  (def- sm90-check-let-set ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (if (not (and (fx= (length s) 4) (stringp (nth 1 s)) (symbolp (nth 2 s))))
+      (cons 'err (cat "sm90a: malformed " (str (car s))))
+      (let* ((is-let (eq (car s) 's-let)) (nm (nth 1 s)) (ty (nth 2 s)) (rhs (nth 3 s))
+             (wg-act (or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))))
+        (cond
+          ((and (not is-let) (not (has (sm90state-decl-vars st) nm)))
+           (cons 'err (cat "sm90a: s-set to undeclared variable '" nm "'")))
+          ((not (expr-type-ok-p rhs ty))
+           (cons 'err (cat "sm90a: T1 " (str (car s)) " value type mismatch for '" nm "'")))
+          ((and (not is-let) wg-act (has (sm90state-wg-if-acc st) nm))
+           (cons 'err (cat "sm90a: ordinary write to in-flight WGMMA accumulator '" nm "' before wait_group")))
+          ((and (not is-let) wg-act (has (sm90state-wg-if-rs st) nm))
+           (cons 'err (cat "sm90a: ordinary write to in-flight WGMMA RS operand '" nm "' before wait_group")))
+          (t (let ((re (sm90-check-expr rhs cx st)))
+               (if (not (eq (car re) 'ok)) re
+                 (let* ((s1 (cdr re))
+                        (clu (and (fx= (sm90state-cluster-div s1) 0) (expr-cluster-unif-p rhs (sm90state-clu-unif-vars s1))))
+                        (cu (and (fx= (sm90state-cta-div s1) 0) (expr-cta-unif-p rhs (sm90state-unif-vars s1))))
+                        (wgu (and (fx= (sm90state-wg-div s1) 0)
+                                  (if (and (gj90/node-p rhs) (eq (car rhs) 'e-wgmma-desc))
+                                    (wgmma-desc-wg-unif-p rhs cx s1)
+                                    (expr-cohort-unif-p rhs (sm90state-wg-unif-vars s1) (sm90ctx-bx cx) 128 7))))
+                        (wu (and (fx= (sm90state-warp-div s1) 0)
+                                 (expr-cohort-unif-p rhs (sm90state-wunif-vars s1) (sm90ctx-bx cx) 32 5)))
+                        (dpv (wgmma-desc-prov rhs s1))
+                        (ds1 (if (not (null dpv)) (put (sm90state-desc-smem s1) nm dpv)
+                               (gj90/map-del-if (sm90state-desc-smem s1) nm)))
+                        (mpv (mapa-expr-prov rhs s1))
+                        (mp1 (if (not (null mpv)) (put (sm90state-mapa-prov s1) nm mpv)
+                               (gj90/map-del-if (sm90state-mapa-prov s1) nm)))
+                        (rpk (rank-perm-xor-k rhs s1))
+                        (rp1 (if (fx> rpk 0) (put (sm90state-rank-perm-vars s1) nm rpk)
+                               (gj90/map-del-if (sm90state-rank-perm-vars s1) nm)))
+                        (sl-id (if (or is-let (fx= (sm90state-cta-div s1) 0))
+                                 (single-lane-cond-id rhs cx s1) -1))
+                        (slv1 (if (fx>= sl-id 0) (put (sm90state-single-lane-vars s1) nm sl-id)
+                                (gj90/map-del-if (sm90state-single-lane-vars s1) nm)))
+                        (el-ok (and (or is-let (fx= (sm90state-warp-div s1) 0)) (expr-full-elect-p rhs cx s1)))
+                        (elv1 (if el-ok (put (sm90state-elect-vars s1) nm t)
+                                (gj90/map-del-if (sm90state-elect-vars s1) nm)))
+                        (clu0 (sm90state-clu-unif-vars s1)) (cu0 (sm90state-unif-vars s1))
+                        (wgu0 (sm90state-wg-unif-vars s1)) (wu0 (sm90state-wunif-vars s1))
+                        (al1 (if is-let (put (sm90state-arm-lets s1) nm t) (sm90state-arm-lets s1)))
+                        (mv1 (if (or is-let (has (sm90state-arm-lets s1) nm))
+                               (sm90state-mod-vars s1) (put (sm90state-mod-vars s1) nm t)))
+                        (wf (if (and (not is-let) (or (has (sm90state-wg-acc-ever s1) nm) (has (sm90state-wg-rs-ever s1) nm)))
+                              nil (sm90state-wg-fenced s1))))
+                   (cons 'ok
+                         (sm90-thread s1
+                           (sm90state-with-decl-vars (if is-let (put (sm90state-decl-vars s1) nm ty) (sm90state-decl-vars s1)))
+                           (sm90state-with-arm-lets al1)
+                           (sm90state-with-clu-unif-vars (if (and (has clu0 nm) (eq (get clu0 nm) clu)) clu0 (put clu0 nm clu)))
+                           (sm90state-with-unif-vars (if (and (has cu0 nm) (eq (get cu0 nm) cu)) cu0 (put cu0 nm cu)))
+                           (sm90state-with-wg-unif-vars (if (and (has wgu0 nm) (eq (get wgu0 nm) wgu)) wgu0 (put wgu0 nm wgu)))
+                           (sm90state-with-wunif-vars (if (and (has wu0 nm) (eq (get wu0 nm) wu)) wu0 (put wu0 nm wu)))
+                           (sm90state-with-mod-vars mv1)
+                           (sm90state-with-single-lane-vars slv1)
+                           (sm90state-with-elect-vars elv1)
+                           (sm90state-with-desc-smem ds1)
+                           (sm90state-with-mapa-prov mp1)
+                           (sm90state-with-rank-perm-vars rp1)
+                           (sm90state-with-wg-fenced wf)
+                           (sm90state-with-ord-dirty (put (sm90state-ord-dirty s1) nm t))))))))))))
+
+  ;; Computes exact (list then-thr then-lo then-hi else-thr else-lo else-hi) for CTA-uniform or tid.x splits.
+  (def- split-cohort-info ((ce any) (cx Sm90Ctx) (cu bool) (cur i64) (lo i64) (hi i64)) -> (list i64)
+    (cond
+      (cu (list cur lo hi cur lo hi))
+      ((and (gj90/node-p ce) (eq (car ce) 'e-binop) (fx= (sm90ctx-by cx) 1) (fx= (sm90ctx-bz cx) 1)
+            (fx>= lo 0) (fx> hi lo) (fx= cur (fx- hi lo)))
+       (let ((op (nth 2 ce)) (a (nth 3 ce)) (b (nth 4 ce)))
+         (cond
+           ((and (eq op 'lt) (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'tid-x)
+                 (let ((v (lit-int b))) (and (not (null v)) (fx> v lo) (fx< v hi))))
+            (let ((v (lit-int b))) (list (fx- v lo) lo v (fx- hi v) v hi)))
+           ((and (eq op 'ge) (gj90/node-p a) (eq (car a) 'e-coord) (eq (nth 2 a) 'tid-x)
+                 (let ((v (lit-int b))) (and (not (null v)) (fx> v lo) (fx< v hi))))
+            (let ((v (lit-int b))) (list (fx- hi v) v hi (fx- v lo) lo v)))
+           (t (list -1 -1 -1 -1 -1 -1)))))
+      (t (list -1 -1 -1 -1 -1 -1))))
+
+  ;; Enters a branch or loop body updating cluster, CTA-level cluster, CTA, warpgroup (128T), and warp (32T) divergence depths.
+  (def- sm90-enter-ctrl ((ce any) (cx Sm90Ctx) (s0 Sm90State)) -> Sm90State
+    (let ((clu (and (fx= (sm90state-cluster-div s0) 0) (expr-cluster-unif-p ce (sm90state-clu-unif-vars s0))))
+          (ccd (and (expr-cta-unif-p ce (sm90state-unif-vars s0)) (not (expr-cluster-unif-p ce (sm90state-clu-unif-vars s0)))))
+          (cu (and (fx= (sm90state-cta-div s0) 0) (expr-cta-unif-p ce (sm90state-unif-vars s0))))
+          (wgu (and (fx= (sm90state-wg-div s0) 0) (expr-cohort-unif-p ce (sm90state-wg-unif-vars s0) (sm90ctx-bx cx) 128 7)))
+          (wu (and (fx= (sm90state-warp-div s0) 0) (expr-cohort-unif-p ce (sm90state-wunif-vars s0) (sm90ctx-bx cx) 32 5))))
+      (sm90-thread s0
+        (sm90state-with-cluster-div (fx+ (sm90state-cluster-div s0) (if clu 0 1)))
+        (sm90state-with-cta-cluster-div (fx+ (sm90state-cta-cluster-div s0) (if ccd 1 0)))
+        (sm90state-with-cta-div (fx+ (sm90state-cta-div s0) (if cu 0 1)))
+        (sm90state-with-wg-div (fx+ (sm90state-wg-div s0) (if wgu 0 1)))
+        (sm90state-with-warp-div (fx+ (sm90state-warp-div s0) (if wu 0 1))))))
+
+  ;; Returns first overlapping SMEM name between key-set map ks-m and target map m2, or nil.
+  (def- first-overlap-go ((ks (list any)) (m2 any)) -> any
+    (cond ((null ks) nil) ((has m2 (car ks)) (car ks)) (t (first-overlap-go (cdr ks) m2))))
+
+  ;; Checks concurrent cross-arm SMEM non-interference for divergent warp-specialized s-if branches.
+  (def- check-concurrent-arms ((ta Sm90State) (ea Sm90State)) -> any
+    (let* ((w-a (sm90state-smem-wr-arm ta)) (r-a (sm90state-smem-rd-arm ta))
+           (w-b (sm90state-smem-wr-arm ea)) (r-b (sm90state-smem-rd-arm ea))
+           (h1 (if (fx= (len w-a) 0) nil (first-overlap-go (map-keys w-a) r-b)))
+           (h2 (if (fx= (len w-b) 0) nil (first-overlap-go (map-keys w-b) r-a)))
+           (h3 (if (fx= (len w-a) 0) nil (first-overlap-go (map-keys w-a) w-b))))
+      (cond ((not (null h1)) (cat "sm90a: concurrent divergent branch race: then-arm writes SMEM '" h1 "' read by else-arm"))
+            ((not (null h2)) (cat "sm90a: concurrent divergent branch race: else-arm writes SMEM '" h2 "' read by then-arm"))
+            ((not (null h3)) (cat "sm90a: concurrent divergent branch write-write race on SMEM '" h3 "'"))
+            (t nil))))
+
+  ;; Verifies that every divergent arm's s-bar-cta-sync holding an 'inc claim has matching 'dec credits at that barrier.
+  (def- check-div-bar-setreg-go ((ks (list any)) (cx Sm90Ctx) (ta Sm90State) (ea Sm90State) (s0 Sm90State)) -> any
+    (if (null ks)
+      nil
+      (let* ((bid (car ks))
+             (ca (get-or (sm90state-bar-arr-claims ta) bid (sm90state-setreg-claims ta)))
+             (cb (get-or (sm90state-bar-arr-claims ea) bid (sm90state-setreg-claims ea)))
+             (cm-r (gj90/merge-claims-maps ca cb (sm90state-setreg-claims s0) nil))
+             (inf (or (sm90state-setreg-infeasible ta) (sm90state-setreg-infeasible ea) (cdr cm-r))))
+        (if (not (gj90/setreg-ledger-feasible-p (car cm-r) inf (sm90ctx-ntid cx) (sm90state-min-ctas-hint s0)))
+          "sm90a: setmaxnreg.inc cannot reach sync barrier before matching setmaxnreg.dec releases registers"
+          (check-div-bar-setreg-go (cdr ks) cx ta ea s0)))))
+
+  ;; Checks concurrent divergent s-bar-cta-sync setmaxnreg ledger feasibility at the top-level divergent s-if join.
+  (def- check-div-bar-setreg ((cx Sm90Ctx) (ta Sm90State) (ea Sm90State) (s0 Sm90State)) -> any
+    (if (fx> (sm90state-cta-div s0) 0)
+      nil
+      (let ((bsi (gj90/set-union (sm90state-bar-sync-inc ta) (sm90state-bar-sync-inc ea))))
+        (if (fx= (len bsi) 0) nil (check-div-bar-setreg-go (map-keys bsi) cx ta ea s0)))))
+
+  ;; Checks s-if with separate branch-exclusivity (cu-this) vs enclosing divergence, exact lane IDs, & shadow restore.
+  (def- sm90-check-if ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (if (not (and (fx= (length s) 5) (gj90/plist-p (nth 2 s)) (gj90/plist-p (nth 3 s))))
+      (cons 'err "sm90a: malformed s-if")
+      (let ((rc (sm90-check-expr (nth 1 s) cx st)))
+        (if (not (eq (car rc) 'ok)) rc
+          (let* ((s0 (cdr rc))
+                 (cu-this (expr-cta-unif-p (nth 1 s) (sm90state-unif-vars s0)))
+                 (sl-cid (single-lane-cond-id (nth 1 s) cx s0))
+                 (sl-t (or (sm90state-single-lane s0) (fx>= sl-cid 0)))
+                 (cl-t (if (sm90state-single-lane s0) (sm90state-cur-single-lane s0) sl-cid))
+                 (coh (split-cohort-info (nth 1 s) cx cu-this
+                                         (sm90state-cohort-threads s0) (sm90state-cohort-lo s0) (sm90state-cohort-hi s0)))
+                 (bin0 (sm90-thread (sm90-enter-ctrl (nth 1 s) cx s0)
+                         (sm90state-with-arm-lets (map)) (sm90state-with-mod-vars (map))
+                         (sm90state-with-smem-wr-arm (map)) (sm90state-with-smem-rd-arm (map))
+                         (sm90state-with-bar-sync-inc (map)) (sm90state-with-bar-arr-claims (map))))
+                 (bt (sm90-thread bin0 (sm90state-with-single-lane sl-t) (sm90state-with-cur-single-lane cl-t)
+                       (sm90state-with-cohort-threads (nth 0 coh))
+                       (sm90state-with-cohort-lo (nth 1 coh)) (sm90state-with-cohort-hi (nth 2 coh))))
+                 (be (sm90-thread bin0 (sm90state-with-single-lane (sm90state-single-lane s0))
+                       (sm90state-with-cur-single-lane (sm90state-cur-single-lane s0))
+                       (sm90state-with-cohort-threads (nth 3 coh))
+                       (sm90state-with-cohort-lo (nth 4 coh)) (sm90state-with-cohort-hi (nth 5 coh))))
+                 (rt (sm90-check-stmts (nth 2 s) cx bt)))
+            (if (not (eq (car rt) 'ok)) rt
+              (let ((re (sm90-check-stmts (nth 3 s) cx be)))
+                (if (not (eq (car re) 'ok)) re
+                  (let* ((cr (if cu-this nil (check-concurrent-arms (cdr rt) (cdr re))))
+                         (sr-div (if (or cu-this (not (null cr))) nil (check-div-bar-setreg cx (cdr rt) (cdr re) s0))))
+                    (cond
+                      ((not (null cr)) (cons 'err cr))
+                      ((not (null sr-div)) (cons 'err sr-div))
+                      (t
+                       (let* ((j (sm90-join (cdr rt) (cdr re) s0 cu-this))
+                              (out-div (fx> (sm90state-cta-div s0) 0))
+                              (bsi1 (if out-div (gj90/set-union (sm90state-bar-sync-inc s0) (sm90state-bar-sync-inc j)) (map)))
+                              (bac1 (if out-div
+                                      (merge-bar-arr-claims (sm90state-bar-arr-claims s0) (sm90state-bar-arr-claims j)
+                                                            (sm90state-setreg-claims s0) (sm90state-setreg-claims j)
+                                                            (sm90state-setreg-claims s0) nil)
+                                      (map))))
+                         (cons 'ok (sm90-thread j
+                                     (sm90state-with-smem-wr-arm (gj90/set-union (sm90state-smem-wr-arm s0) (sm90state-smem-wr-arm j)))
+                                     (sm90state-with-smem-rd-arm (gj90/set-union (sm90state-smem-rd-arm s0) (sm90state-smem-rd-arm j)))
+                                     (sm90state-with-bar-sync-inc bsi1)
+                                     (sm90state-with-bar-arr-claims bac1)))))))))))))))
+
+  ;; Returns t iff every hazard, provenance, and uniformity fact consumed across a loop back edge matches.
+  (def- while-state-eq-p ((a Sm90State) (b Sm90State)) -> bool
+    (and (gj90/map-kv-eq-p (sm90state-smem-proxy a) (sm90state-smem-proxy b))
+         (gj90/map-kv-eq-p (sm90state-mbar-map a) (sm90state-mbar-map b))
+         (gj90/map-kv-eq-p (sm90state-ord-dirty a) (sm90state-ord-dirty b))
+         (gj90/map-kv-eq-p (sm90state-wg-if-acc a) (sm90state-wg-if-acc b))
+         (gj90/map-kv-eq-p (sm90state-wg-if-rs a) (sm90state-wg-if-rs b))
+         (gj90/map-kv-eq-p (sm90state-wg-if-smem a) (sm90state-wg-if-smem b))
+         (gj90/map-kv-eq-p (sm90state-wg-acc-ever a) (sm90state-wg-acc-ever b))
+         (gj90/map-kv-eq-p (sm90state-wg-rs-ever a) (sm90state-wg-rs-ever b))
+         (gj90/map-kv-eq-p (sm90state-tma-st-src a) (sm90state-tma-st-src b))
+         (gj90/map-kv-eq-p (sm90state-tma-st-pend-sync a) (sm90state-tma-st-pend-sync b))
+         (gj90/map-kv-eq-p (sm90state-tma-ld-dst a) (sm90state-tma-ld-dst b))
+         (gj90/map-kv-eq-p (sm90state-desc-smem a) (sm90state-desc-smem b))
+         (gj90/map-kv-eq-p (sm90state-mapa-prov a) (sm90state-mapa-prov b))
+         (gj90/map-kv-eq-p (sm90state-rank-perm-vars a) (sm90state-rank-perm-vars b))
+         (gj90/map-kv-eq-p (sm90state-single-lane-vars a) (sm90state-single-lane-vars b))
+         (gj90/map-kv-eq-p (sm90state-elect-vars a) (sm90state-elect-vars b))
+         (gj90/bar-cohorts-eq-p (sm90state-bar-cohorts a) (sm90state-bar-cohorts b))
+         (gj90/map-kv-eq-p (sm90state-setreg-claims a) (sm90state-setreg-claims b))
+         (gj90/map-kv-eq-p (sm90state-clu-unif-vars a) (sm90state-clu-unif-vars b))
+         (gj90/map-kv-eq-p (sm90state-unif-vars a) (sm90state-unif-vars b))
+         (gj90/map-kv-eq-p (sm90state-wg-unif-vars a) (sm90state-wg-unif-vars b))
+         (gj90/map-kv-eq-p (sm90state-wunif-vars a) (sm90state-wunif-vars b))
+         (eq (sm90state-saw-cldiv-ret a) (sm90state-saw-cldiv-ret b))
+         (eq (sm90state-saw-div-ret a) (sm90state-saw-div-ret b))
+         (eq (sm90state-saw-wgdiv-ret a) (sm90state-saw-wgdiv-ret b))
+         (eq (sm90state-saw-wdiv-ret a) (sm90state-saw-wdiv-ret b))
+         (fx= (sm90state-cur-single-lane a) (sm90state-cur-single-lane b))
+         (fx= (sm90state-wg-uncomm a) (sm90state-wg-uncomm b))
+         (fx= (sm90state-wg-comm-min a) (sm90state-wg-comm-min b))
+         (fx= (sm90state-wg-comm a) (sm90state-wg-comm b))
+         (eq (sm90state-wg-fenced a) (sm90state-wg-fenced b))
+         (eq (sm90state-wg-shape a) (sm90state-wg-shape b))
+         (eq (sm90state-tma-st-uncomm a) (sm90state-tma-st-uncomm b))
+         (fx= (sm90state-tma-st-inflight a) (sm90state-tma-st-inflight b))
+         (fx= (sm90state-cp-uncomm a) (sm90state-cp-uncomm b))
+         (fx= (sm90state-cp-inflight a) (sm90state-cp-inflight b))
+         (eq (sm90state-setreg-claimed a) (sm90state-setreg-claimed b))
+         (eq (sm90state-setreg-infeasible a) (sm90state-setreg-infeasible b))
+         (eq (sm90state-cluster-must-arrived a) (sm90state-cluster-must-arrived b))
+         (eq (sm90state-cluster-may-arrived a) (sm90state-cluster-may-arrived b))
+         (fx= (sm90state-cluster-bars a) (sm90state-cluster-bars b))
+         (eq (sm90state-dsm-mbar-waited a) (sm90state-dsm-mbar-waited b))
+         (eq (sm90state-dsm-exited a) (sm90state-dsm-exited b))))
+
+  ;; Iterates s-while body to a true value-equal fixpoint, resetting active cohort on divergent loop conditions.
+  (def- sm90-while-fix ((ce any) (body (list any)) (cx Sm90Ctx) (cur Sm90State) (base Sm90State) (rem i64)) -> (pair sym any)
+    (if (fx<= rem 0)
+      (cons 'err "sm90a: s-while dataflow state did not converge to a safe fixpoint")
+      (let ((rc (sm90-check-expr ce cx cur)))
+        (if (not (eq (car rc) 'ok)) rc
+          (let* ((s0 (cdr rc))
+                 (cu-this (expr-cta-unif-p ce (sm90state-unif-vars s0)))
+                 (bin (sm90-thread (sm90-enter-ctrl ce cx s0)
+                        (sm90state-with-arm-lets (map)) (sm90state-with-mod-vars (map))
+                        (sm90state-with-cohort-threads (if cu-this (sm90state-cohort-threads s0) -1))
+                        (sm90state-with-cohort-lo (if cu-this (sm90state-cohort-lo s0) -1))
+                        (sm90state-with-cohort-hi (if cu-this (sm90state-cohort-hi s0) -1))
+                        (sm90state-with-cur-single-lane (if cu-this (sm90state-cur-single-lane s0) -1))
+                        (sm90state-with-loop-depth (fx+ (sm90state-loop-depth base) 1))))
+                 (rb (sm90-check-stmts body cx bin)))
+            (if (not (eq (car rb) 'ok)) rb
+              (let ((nxt (sm90-join (cdr rb) (sm90state-with-arm-lets s0 (map)) s0 cu-this)))
+                (if (while-state-eq-p s0 nxt)
+                  (cons 'ok (sm90state-with-loop-depth nxt (sm90state-loop-depth base)))
+                  (sm90-while-fix ce body cx nxt base (fx- rem 1))))))))))
+
+  ;; Checks s-while to a sound fixpoint (depth <= 32, value-equal convergence).
+  (def- sm90-check-while ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (cond
+      ((not (and (fx= (length s) 4) (gj90/plist-p (nth 2 s)))) (cons 'err "sm90a: malformed s-while"))
+      ((fx>= (sm90state-loop-depth st) 32) (cons 'err "sm90a: loop nesting depth exceeds limit (32)"))
+      (t (sm90-while-fix (nth 1 s) (nth 2 s) cx st st 8))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Global write, cp.async, exit checks, & statement dispatcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks mutable global slice write statements (s-store-global, s-st-mem, s-atomic-add-void) against pmap.
+  (def- sm90-check-global-write ((sn any) (es (list any)) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (let ((pi (if (stringp sn) (get-or (sm90ctx-pmap cx) sn nil) nil)))
+      (if (or (null pi) (not (eq (car pi) 'slice-mut)))
+        (cons 'err (cat "sm90a: write to read-only or undeclared global slice '" (str sn) "'"))
+        (sm90-check-exprs es cx st))))
+
+  ;; Checks legacy cp.async v1/v2 statements (generic proxy dirtying, active mbarrier protection, commit/wait drain).
+  (def- sm90-check-cp-async ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (let ((tag (car s)) (n (length s)))
+      (cond
+        ((or (eq tag 's-cp-async) (eq tag 's-cp-async-v2))
+         (let* ((is-v2 (eq tag 's-cp-async-v2))
+                (want (if is-v2 7 6))
+                (sn (if (fx= n want) (nth (if is-v2 3 1) s) nil))
+                (gn (if (fx= n want) (nth (if is-v2 5 4) s) nil))
+                (es (if (fx= n want) (list (nth (if is-v2 4 3) s) (nth (if is-v2 6 5) s)) nil))
+                (hz (if (stringp sn) (check-smem-write-hazard sn st) nil)))
+           (cond ((not (fx= n want)) (cons 'err (cat "sm90a: malformed " (str tag))))
+                 ((not (and (stringp sn) (has (sm90state-smem-map st) sn))) (cons 'err (cat "sm90a: " (str tag) " undeclared smem")))
+                 ((not (and (stringp gn) (has (sm90ctx-pmap cx) gn))) (cons 'err (cat "sm90a: " (str tag) " undeclared global slice")))
+                 ((not (null hz)) (cons 'err hz))
+                 (t (let ((re (sm90-check-exprs es cx st)))
+                      (if (not (eq (car re) 'ok)) re
+                        (let* ((s1 (cdr re)) (pm (sm90state-smem-proxy s1)))
+                          (cons 'ok (sm90-thread s1 (sm90state-with-cp-uncomm 1)
+                                      (sm90state-with-smem-proxy (put (put pm sn 1) "__any__" 1))
+                                      (sm90state-with-smem-wr-arm (put (sm90state-smem-wr-arm s1) sn t)))))))))))
+        ((eq tag 's-cp-async-commit)
+         (let ((c1 (if (fx> (sm90state-cp-uncomm st) 0) (gj90/imin 17 (fx+ (sm90state-cp-inflight st) 1)) (sm90state-cp-inflight st))))
+           (cons 'ok (sm90-thread st (sm90state-with-cp-uncomm 0) (sm90state-with-cp-inflight c1)))))
+        ((eq tag 's-cp-async-wait-all)
+         (cons 'ok (sm90-thread st (sm90state-with-cp-uncomm 0) (sm90state-with-cp-inflight 0))))
+        (t (let ((wn (if (fx= n 2) (nth 1 s) -1)))
+             (if (or (not (gj90/int-p wn)) (< wn 0) (> wn 16)) (cons 'err "sm90a: malformed s-cp-async-wait")
+               (cons 'ok (sm90state-with-cp-inflight st (gj90/imin (sm90state-cp-inflight st) wn)))))))))
+
+  ;; Final exit/return invariant checks for sm_90a ISA floors, warpgroup ntid, WGMMA/TMA/cp.async drain,
+  ;; mbarriers, barrier.cta cohorts, physical-WG setmaxnreg ledger, and Cluster DSM.
+  (def- sm90-check-exit-state ((cx Sm90Ctx) (st Sm90State)) -> any
+    (let* ((mb-err (gj90/check-mbars-exit (sm90state-mbar-map st)))
+           (bc-err (gj90/check-bar-cohorts-exit (sm90state-bar-cohorts st)))
+           (tma-drained (and (not (sm90state-tma-st-uncomm st)) (fx= (sm90state-tma-st-inflight st) 0)))
+           (tma-vis-ok (verify-tma-store-visibility-p nil tma-drained (sm90state-tma-peer-fenced st) nil))
+           (cr (sm90state-cluster-rank-hint st))
+           (dsm-ok (if (not (sm90state-dsm-used st)) t
+                     (and (fx>= cr 2)
+                          (verify-cluster-dsm-p (not (gj90/any-mbar-unfenced-p (sm90state-mbar-map st)))
+                                                (fx>= (sm90state-cluster-bars st) 1)
+                                                (or (not (sm90state-dsm-st-async st)) (sm90state-dsm-mbar-waited st))
+                                                (sm90state-dsm-exited st) (sm90state-saw-cldiv-ret st) cr)))))
+      (cond
+        ((and (or (sm90state-used-fp8-wgmma st) (sm90state-used-tma st)) (fx< (sm90ctx-max-isa cx) 85))
+         "sm90a: FP8 WGMMA or TMA 1D-5D requires max-ptx-isa >= 85")
+        ((and (sm90state-used-st-async st) (fx< (sm90ctx-max-isa cx) 81))
+         "sm90a: st.async.shared::cluster requires max-ptx-isa >= 81")
+        ((and (or (sm90state-used-wgmma st) (sm90state-used-setreg st)) (not (fx= (fxand (sm90ctx-ntid cx) 127) 0)))
+         "sm90a: WGMMA and setmaxnreg require ntid to be a multiple of 128")
+        ((or (fx> (sm90state-wg-uncomm st) 0) (fx> (sm90state-wg-comm st) 0))
+         "sm90a: undrained WGMMA group at kernel exit")
+        ((not tma-vis-ok) "sm90a: undrained TMA bulk store at kernel exit")
+        ((or (fx> (sm90state-cp-uncomm st) 0) (fx> (sm90state-cp-inflight st) 0))
+         "sm90a: undrained cp.async group at kernel exit")
+        ((not (null mb-err)) mb-err)
+        ((not (null bc-err)) bc-err)
+        ((sm90state-cluster-may-arrived st) "sm90a: unmatched s-cluster-arrive at kernel exit")
+        ((not dsm-ok)
+         "sm90a: Cluster DSM requires explicit s-sm90a-hints max-cluster-rank >= 2, init fence, entry/exit cluster barriers, and dest mbarrier wait")
+        ((and (sm90state-used-setreg st)
+              (not (gj90/setreg-ledger-feasible-p (sm90state-setreg-claims st) (sm90state-setreg-infeasible st)
+                                                  (sm90ctx-ntid cx) (sm90state-min-ctas-hint st))))
+         "sm90a: setmaxnreg register-pool ledger infeasible or inc without matching dec credits")
+        (t nil))))
+
+  ;; Dispatches one GIR statement for Hopper sm_90a static verification.
+  (def- sm90-check-stmt ((s any) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (cond
+      ((sm90state-terminated st) (cons 'ok st))
+      ((not (gj90/node-p s)) (cons 'err "sm90a: malformed GIR statement"))
+      (t (let ((tag (car s)) (n (length s)))
+           (cond
+             ((gj90/mem-sym-p tag '(s-local s-store-local)) (cons 'err "sm90a: .local is forbidden"))
+             ((gj90/mem-sym-p tag '(s-let s-set)) (sm90-check-let-set s cx st))
+             ((eq tag 's-extern-smem)
+              (if (and (fx= n 3) (gj90/int-p (nth 1 s)) (or (= (nth 1 s) 16) (= (nth 1 s) 128) (= (nth 1 s) 1024)) (stringp (nth 2 s)))
+                (cons 'ok (sm90state-with-smem-map st (put (sm90state-smem-map st) (nth 2 s) t)))
+                (cons 'err "sm90a: malformed s-extern-smem")))
+             ((eq tag 's-store-shared)
+              (let ((hz (if (and (fx= n 5) (stringp (nth 1 s))) (check-smem-write-hazard (nth 1 s) st) nil)))
+                (cond ((or (not (fx= n 5)) (not (stringp (nth 1 s))) (not (has (sm90state-smem-map st) (nth 1 s))))
+                       (cons 'err "sm90a: s-store-shared targets undeclared shared memory"))
+                      ((not (null hz)) (cons 'err hz))
+                      (t (let ((re (sm90-check-exprs (list (nth 3 s) (nth 4 s)) cx st)))
+                           (if (not (eq (car re) 'ok)) re
+                             (let* ((s1 (cdr re)) (pm (sm90state-smem-proxy s1)))
+                               (cons 'ok (sm90-thread s1
+                                           (sm90state-with-smem-proxy (put (put pm (nth 1 s) 1) "__any__" 1))
+                                           (sm90state-with-smem-wr-arm (put (sm90state-smem-wr-arm s1) (nth 1 s) t)))))))))))
+             ((eq tag 's-wgmma-mma-async) (sm90-check-wgmma-mma s cx st))
+             ((gj90/mem-sym-p tag '(s-wgmma-fence s-wgmma-commit s-wgmma-wait)) (sm90-check-wgmma-ctrl s st))
+             ((gj90/mem-sym-p tag '(s-tma-param s-tma-load s-tma-store s-tma-commit s-tma-wait-read s-tma-wait)) (sm90-check-tma s cx st))
+             ((gj90/mem-sym-p tag '(s-mbar-init s-mbar-fence-init s-mbar-expect-tx s-mbar-arrive s-mbar-try-wait s-mbar-inval))
+              (sm90-check-mbar s cx st))
+             ((gj90/mem-sym-p tag '(s-fence-proxy-async s-setmaxnreg s-bar-cta-sync s-bar-cta-arrive
+                                    s-cluster-arrive s-cluster-wait s-st-async-cluster s-nanosleep s-sm90a-hints))
+              (sm90-check-sync-and-hints s cx st))
+             ((eq tag 's-sync)
+              (let ((sr-err (check-setreg-before-sync cx st)))
+                (cond ((or (fx> (sm90state-cta-div st) 0) (sm90state-saw-div-ret st)) (cons 'err "sm90a: divergent s-sync barrier"))
+                      ((or (fx> (sm90state-cp-uncomm st) 0) (fx> (sm90state-cp-inflight st) 0))
+                       (cons 'err "sm90a: undrained cp.async before s-sync"))
+                      ((not (null sr-err)) (cons 'err sr-err))
+                      (t (cons 'ok (sm90-thread st
+                                     (sm90state-with-smem-proxy (gj90/step-all-proxy (sm90state-smem-proxy st) 2))
+                                     (sm90state-with-mbar-map (gj90/sync-all-mbars (sm90state-mbar-map st)))
+                                     (sm90state-with-tma-st-pend-sync (map))
+                                     (sm90state-with-setreg-claimed nil)))))))
+             ((eq tag 's-return)
+              (let ((er (sm90-check-exit-state cx st)))
+                (cond
+                  ((not (null er)) (cons 'err er))
+                  ((and (fx> (sm90state-cta-div st) 0) (gj90/any-proxy-unreleased-p (sm90state-smem-proxy st)))
+                   (cons 'err "sm90a: divergent s-return with dirty/unfenced shared-memory proxy write"))
+                  (t (cons 'ok (sm90-thread st (sm90state-with-terminated t)
+                                 (sm90state-with-saw-cldiv-ret (or (sm90state-saw-cldiv-ret st) (fx> (sm90state-cluster-div st) 0)))
+                                 (sm90state-with-saw-div-ret (or (sm90state-saw-div-ret st) (fx> (sm90state-cta-div st) 0)))
+                                 (sm90state-with-saw-wgdiv-ret (or (sm90state-saw-wgdiv-ret st) (fx> (sm90state-wg-div st) 0)))
+                                 (sm90state-with-saw-wdiv-ret (or (sm90state-saw-wdiv-ret st) (fx> (sm90state-warp-div st) 0)))))))))
+             ((eq tag 's-if) (sm90-check-if s cx st))
+             ((eq tag 's-while) (sm90-check-while s cx st))
+             ((gj90/mem-sym-p tag '(s-store-global s-atomic-add-void))
+              (if (fx= n 5) (sm90-check-global-write (nth 1 s) (list (nth 3 s) (nth 4 s)) cx st)
+                (cons 'err (cat "sm90a: malformed " (str tag)))))
+             ((eq tag 's-st-mem)
+              (if (fx= n 7) (sm90-check-global-write (nth 4 s) (list (nth 5 s) (nth 6 s)) cx st)
+                (cons 'err "sm90a: malformed s-st-mem")))
+             ((gj90/mem-sym-p tag '(s-cp-async s-cp-async-v2 s-cp-async-commit s-cp-async-wait s-cp-async-wait-all))
+              (sm90-check-cp-async s cx st))
+             ((eq tag 's-reg-array)
+              (if (and (fx= n 4) (stringp (nth 1 s)) (symbolp (nth 2 s)) (gj90/int-p (nth 3 s)) (> (nth 3 s) 0))
+                (cons 'ok (sm90-thread st
+                            (sm90state-with-reg-arrs (put (sm90state-reg-arrs st) (nth 1 s) (nth 3 s)))
+                            (sm90state-with-reg-arr-tys (put (sm90state-reg-arr-tys st) (nth 1 s) (nth 2 s)))))
+                (cons 'err "sm90a: malformed s-reg-array")))
+             ((eq tag 's-reg-array-set)
+              (let* ((an (if (fx= n 5) (nth 1 s) nil)) (cnt (if (stringp an) (get-or (sm90state-reg-arrs st) an 0) 0))
+                     (idx (if (fx= n 5) (gv2/static-reg-idx (nth 3 s)) nil))
+                     (slot (if (and (stringp an) (not (null idx))) (cat an "_" (str idx)) "")))
+                (cond ((or (not (fx= n 5)) (fx<= cnt 0)) (cons 'err "sm90a: malformed or undeclared s-reg-array-set"))
+                      ((or (null idx) (fx< idx 0) (fx>= idx cnt))
+                       (cons 'err "sm90a: s-reg-array-set index must be a static integer in bounds"))
+                      (t (let ((rw (check-ord-reg-write slot st)))
+                           (if (not (eq (car rw) 'ok)) rw (sm90-check-expr (nth 4 s) cx (cdr rw))))))))
+             ((eq tag 's-fence-mem)
+              (let ((pf (and (not (sm90state-tma-st-uncomm st)) (fx= (sm90state-tma-st-inflight st) 0))))
+                (cons 'ok (sm90state-with-tma-peer-fenced st (or (sm90state-tma-peer-fenced st) pf)))))
+             ((eq tag 's-ldmatrix)
+              (cond ((not (fx= n 6)) (cons 'err "sm90a: malformed s-ldmatrix"))
+                    ((or (fx> (sm90state-warp-div st) 0) (sm90state-saw-wdiv-ret st)) (cons 'err "sm90a: divergent s-ldmatrix"))
+                    ((and (stringp (nth 3 s)) (has (sm90state-tma-ld-dst st) (nth 3 s)))
+                     (cons 'err "sm90a: s-ldmatrix reads SMEM tile with unwaited TMA load"))
+                    (t (let ((re (sm90-check-expr (nth 4 s) cx st)))
+                         (if (not (eq (car re) 'ok)) re
+                           (let* ((s1 (cdr re))
+                                  (s2 (if (stringp (nth 3 s))
+                                        (sm90state-with-smem-rd-arm s1 (put (sm90state-smem-rd-arm s1) (nth 3 s) t)) s1)))
+                             (check-ord-reg-writes (nth 5 s) s2)))))))
+             ((eq tag 's-e2m1-decode4)
+              (if (not (fx= n 6)) (cons 'err "sm90a: malformed s-e2m1-decode4")
+                (let ((re (sm90-check-expr (nth 5 s) cx st)))
+                  (if (eq (car re) 'ok) (check-ord-reg-writes (list (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)) (cdr re)) re))))
+             ((eq tag 's-mma-m16n8k16)
+              (cond ((not (fx= n 5)) (cons 'err "sm90a: malformed s-mma-m16n8k16"))
+                    ((or (fx> (sm90state-warp-div st) 0) (sm90state-saw-wdiv-ret st)) (cons 'err "sm90a: divergent s-mma-m16n8k16"))
+                    (t (let ((re (sm90-check-exprs (append (nth 1 s) (append (nth 2 s) (nth 3 s))) cx st)))
+                         (if (eq (car re) 'ok) (check-ord-reg-writes (nth 4 s) (cdr re)) re)))))
+             ((eq tag 's-mma-sync)
+              (cond ((not (fx= n 12)) (cons 'err "sm90a: malformed s-mma-sync"))
+                    ((or (fx> (sm90state-warp-div st) 0) (sm90state-saw-wdiv-ret st)) (cons 'err "sm90a: divergent s-mma-sync"))
+                    (t (let ((re (sm90-check-exprs
+                                   (append (nth 6 s) (append (nth 7 s) (append (nth 8 s) (if (nth 10 s) (list (nth 11 s)) nil))))
+                                   cx st)))
+                         (if (eq (car re) 'ok) (check-ord-reg-writes (nth 9 s) (cdr re)) re)))))
+             (t (cons 'err (cat "sm90a: unknown GIR statement tag " (str tag)))))))))
+
+  ;; Walks statement list ss sequentially, threading Sm90State.
+  (def- sm90-check-stmts ((ss (list any)) (cx Sm90Ctx) (st Sm90State)) -> (pair sym any)
+    (if (null ss) (cons 'ok st)
+      (let ((r (sm90-check-stmt (car ss) cx st))) (if (eq (car r) 'ok) (sm90-check-stmts (cdr ss) cx (cdr r)) r))))
+
+  ;; Builds initial (pmap decl-vars unif-vars) from GirParam list, or an error string.
+  (def- sm90-init-params ((ps any) (pm any) (dm any) (uv any)) -> any
+    (cond ((null ps) (list pm dm uv))
+          ((not (and (pairp ps) (ir/girparam-p (car ps)))) "sm90a: malformed parameter list")
+          ((has pm (ir/girparam-name (car ps))) (cat "sm90a: duplicate parameter " (ir/girparam-name (car ps))))
+          (t (let* ((p (car ps)) (nm (ir/girparam-name p)) (kd (ir/girparam-kind p)) (et (ir/girparam-elem-ty p)))
+               (sm90-init-params (cdr ps) (put pm nm (cons kd et))
+                                 (if (eq kd 'scalar) (put dm nm et) dm) (if (eq kd 'scalar) (put uv nm t) uv))))))
+
+  ;; Returns byte size of a GIR shared-memory element type, or 0 if invalid.
+  (def- smem-elem-bytes ((ty sym)) -> i64
+    (cond ((gj90/mem-sym-p ty '(u8 i8 e4m3 e5m2)) 1) ((gj90/mem-sym-p ty '(u16 i16 f16 bf16)) 2)
+          ((gj90/mem-sym-p ty '(u32 i32 f32 tf32)) 4) ((gj90/mem-sym-p ty '(u64 i64 f64)) 8) (t 0)))
+
+  ;; Builds (smem-set smem-bytes-map aligned-total-bytes) from GirSmem list with 1024B alignment matching emitter, or nil.
+  (def- sm90-init-smems ((ss any) (smap any) (bmap any) (tot i64)) -> any
+    (cond ((null ss) (list smap bmap tot))
+          ((not (and (pairp ss) (ir/girsmem-p (car ss)) (stringp (ir/girsmem-name (car ss))))) nil)
+          (t (let* ((m (car ss)) (eb (smem-elem-bytes (ir/girsmem-elem-ty m))) (cnt (ir/girsmem-count m))
+                    (raw (fx* eb cnt)) (aln (fx* (fx/ (fx+ raw 1023) 1024) 1024)))
+               (if (or (fx<= eb 0) (fx<= cnt 0)) nil
+                 (sm90-init-smems (cdr ss) (put smap (ir/girsmem-name m) t)
+                                  (put bmap (ir/girsmem-name m) raw) (fx+ tot aln)))))))
+
+  ;; Pre-scans kernel body for s-sm90a-hints to validate uniqueness and range before seeding initial Sm90State.
+  (def- prescan-sm90a-hints ((ss any) (saw bool) (mc i64) (cr i64)) -> (pair sym any)
+    (cond
+      ((null ss) (cons 'ok (list saw mc cr)))
+      ((not (pairp ss)) (cons 'err "sm90a: kernel body must be a proper list"))
+      (t
+       (let* ((s (car ss)) (tag (if (gj90/node-p s) (car s) nil)) (n (if (gj90/node-p s) (length s) 0)))
+         (cond
+           ((eq tag 's-sm90a-hints)
+            (let ((h-mc (if (fx= n 3) (nth 1 s) -1)) (h-cr (if (fx= n 3) (nth 2 s) -1)))
+              (cond
+                (saw (cons 'err "sm90a: duplicate s-sm90a-hints"))
+                ((not (and (gj90/int-p h-mc) (>= h-mc 0) (<= h-mc 32)
+                           (gj90/int-p h-cr) (or (= h-cr 0) (= h-cr 1) (= h-cr 2) (= h-cr 4) (= h-cr 8) (= h-cr 16))))
+                 (cons 'err "sm90a: invalid s-sm90a-hints min-ctas-per-sm or max-cluster-rank"))
+                (t (prescan-sm90a-hints (cdr ss) t h-mc h-cr)))))
+           ((and (eq tag 's-if) (fx= n 5) (gj90/plist-p (nth 2 s)) (gj90/plist-p (nth 3 s)))
+            (let ((r1 (prescan-sm90a-hints (nth 2 s) saw mc cr)))
+              (if (not (eq (car r1) 'ok)) r1
+                (let ((r2 (prescan-sm90a-hints (nth 3 s) (nth 0 (cdr r1)) (nth 1 (cdr r1)) (nth 2 (cdr r1)))))
+                  (if (not (eq (car r2) 'ok)) r2
+                    (prescan-sm90a-hints (cdr ss) (nth 0 (cdr r2)) (nth 1 (cdr r2)) (nth 2 (cdr r2))))))))
+           ((and (eq tag 's-while) (fx= n 4) (gj90/plist-p (nth 2 s)))
+            (let ((r1 (prescan-sm90a-hints (nth 2 s) saw mc cr)))
+              (if (not (eq (car r1) 'ok)) r1
+                (prescan-sm90a-hints (cdr ss) (nth 0 (cdr r1)) (nth 1 (cdr r1)) (nth 2 (cdr r1))))))
+           (t (prescan-sm90a-hints (cdr ss) saw mc cr)))))))
+
+  ;; Full static Hopper sm_90a kernel verifier walking GirKernel and enforcing all Hopper safety invariants.
+  (def verify-sm90a-kernel ((k ir/GirKernel) (target sym) (max-ptx-isa i64)) -> (pair sym any)
+    (cond
+      ((not (ir/girkernel-p k)) (cons 'err "verify-sm90a-kernel: expected GirKernel"))
+      ((not (eq target 'sm_90a)) (cons 'err (cat "sm90a: target must be sm_90a, got " (str target))))
+      ((fx< max-ptx-isa 80) (cons 'err "sm90a: max-ptx-isa must be >= 80 for sm_90a"))
+      ((ir/girkernel-checked k) (cons 'err "sm90a: checked kernels are rejected on sm_90a"))
+      (t
+       (let* ((bx (ir/girkernel-bx k)) (by (ir/girkernel-by k)) (bz (ir/girkernel-bz k))
+              (ntid (fx* (fx* bx by) bz))
+              (pr (sm90-init-params (ir/girkernel-params k) (map) (map) (map)))
+              (smi (sm90-init-smems (ir/girkernel-smem k) (map) (map) 0)))
+         (cond
+           ((or (fx<= bx 0) (fx> bx 1024) (fx<= by 0) (fx> by 1024)
+                (fx<= bz 0) (fx> bz 64) (fx<= ntid 0) (fx> ntid 1024))
+            (cons 'err "sm90a: invalid CTA block dimensions"))
+           ((stringp pr) (cons 'err pr))
+           ((null smi) (cons 'err "sm90a: malformed shared memory list"))
+           ((fx> (nth 2 smi) (gb90/hopper-max-smem-optin))
+            (cons 'err "sm90a: aligned static shared memory exceeds Hopper 232448B opt-in limit"))
+           ((not (gj90/plist-p (ir/girkernel-body k))) (cons 'err "sm90a: kernel body must be a proper list"))
+           (t
+            (let ((hr (prescan-sm90a-hints (ir/girkernel-body k) nil 0 0)))
+              (if (not (eq (car hr) 'ok))
+                hr
+                (let* ((h-saw (nth 0 (cdr hr))) (h-mc (nth 1 (cdr hr))) (h-cr (nth 2 (cdr hr)))
+                       (cx (make-sm90ctx target max-ptx-isa bx by bz ntid (nth 0 pr)))
+                       (st0 (make-sm90state (nth 0 smi) (nth 1 smi) (nth 1 pr) (map) (map) (map)
+                                            (nth 2 pr) (nth 2 pr) (nth 2 pr) (nth 2 pr) (map)
+                                            (map) (map) (map) (map) (map)
+                                            0 0 0 0 0 nil -1 (map) (map) ntid 0 ntid (map) 0
+                                            nil nil nil nil nil
+                                            (map) (map) (map)
+                                            nil 0 0 0 nil (map) (map) (map) (map) (map) (map)
+                                            nil 0 (map) (map) 'none nil (map)
+                                            0 0 nil (map) nil (map) (map)
+                                            nil nil 0 h-cr h-mc nil nil nil nil
+                                            nil nil nil nil nil h-saw))
+                       (rw (sm90-check-stmts (ir/girkernel-body k) cx st0)))
+                  (cond
+                    ((not (eq (car rw) 'ok)) rw)
+                    ((sm90state-terminated (cdr rw)) (cons 'ok k))
+                    (t (let ((er (sm90-check-exit-state cx (cdr rw))))
+                         (if (null er) (cons 'ok k) (cons 'err er))))))))))))))
+
+  ;; Oracle 2 Hopper lowered-PTX structural, CFG proxy/WGMMA-reg-ownership, & operand-arity verifier.
+  (def verify-lowered-sm90a-ptx ((ptx-text str)) -> (pair sym any)
+    (o290/verify-lowered-sm90a-ptx ptx-text)))
