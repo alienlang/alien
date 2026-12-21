@@ -2228,10 +2228,11 @@
         (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom pc valtbl fn alive dead-m av-m dep-m edv only-pos acc)
         (let* ((any-v (xa-air-uiv2-any-val-p (get dep-m pn) alive dead-m (has av-m pn)))
                (rg (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
-               (f60-r (cond ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) (cons 'f57 pc))
+               (f60-r (cond ((and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871)) (cons 'nn57 pc))
+                            ((and (pairp rg) (>= (car rg) -144115188075855871) (<= (cdr rg) 144115188075855871)) (cons 'f57 pc))
                             ((and (pairp rg) (>= (car rg) -288230376151711744) (<= (cdr rg) 288230376151711743)) (cons t pc))
                             (t (let ((r (xa-air-uiv2-infer-f60-pc (vec-ref edv j) pn hbid body-set blocks idom pc valtbl fn)))
-                                 (cons (if (car r) (if (xa-air-uiv2-all-align-p (vec-ref edv j) body-set blocks valtbl nil nil) 'f30 'f57) nil) (cdr r)))))))
+                                 (cons (if (car r) (if (xa-air-uiv2-all-align-p (vec-ref edv j) body-set blocks valtbl nil nil) 'f30 (car r)) nil) (cdr r)))))))
           (xa-air-uiv2-wl-emit (cdr ps) (fx+ j 1) hbid body-set blocks idom (cdr f60-r) valtbl fn alive dead-m av-m dep-m edv only-pos
             (cons (list j pn any-v (car f60-r)) acc)))))))
 ;; Returns true when every incoming edge argument in `eds` is a `'var` operand.
@@ -2444,13 +2445,13 @@
       (cond ((not (null hit)) (xa-air-uiv2-strip-vbits iv (fx+ i 1) n shl-by-p (put sub dn (xa-air-vop hit)) acc))
             ((and (not (null dn)) (has sub dn)) (xa-air-uiv2-strip-vbits iv (fx+ i 1) n shl-by-p sub acc))
             (t (xa-air-uiv2-strip-vbits iv (fx+ i 1) n shl-by-p sub (cons ins acc)))))))
-;; Check whether a non-loop join block param `p` (`val`) has ALL incoming edges from `(l.fix.word w)` dominating each pred
-;; and ALL uses across `fn` strictly `(l.val.bits p)` (proving `p` is `fix` even when `bw` omitted `(facts fix)`).
-(def- xa-air-uiv2-join-eds-fw-p (eds blocks valtbl idom)
+;; Check whether a non-loop join block param `p` (`val`) has ALL incoming edges from `l.fix.word`, `val (fix)`, or nested fix joins.
+(def- xa-air-uiv2-join-eds-fw-p (eds blocks valtbl idom inc-m (d i64))
   (cond ((null eds) t)
         ((not (eq (xa-air-v-op-tag (cdr (car eds))) 'var)) nil)
-        ((null (xa-air-uiv2-fixword-src (xa-air-v-op-arg1 (cdr (car eds))) (car (car eds)) valtbl blocks idom)) nil)
-        (t (xa-air-uiv2-join-eds-fw-p (cdr eds) blocks valtbl idom))))
+        ((xa-air-uiv2-join-var-fix-p (xa-air-v-op-arg1 (cdr (car eds))) (car (car eds)) blocks valtbl idom inc-m d)
+         (xa-air-uiv2-join-eds-fw-p (cdr eds) blocks valtbl idom inc-m d))
+        (t nil)))
 ;; Collect eligible `val` non-loop join parameter names `pn -> j` into `m`.
 (def- xa-air-uiv2-jnm-map (ps (j i64) frefs valtbl (m !map)) -> !map
   (if (null ps) m
@@ -2459,24 +2460,25 @@
                     (not (has valtbl (cat "uiv2_" pn))) (not (has valtbl (cat "uiv2s_" pn))))))
       (xa-air-uiv2-jnm-map (cdr ps) (fx+ j 1) frefs valtbl (if ok (put m pn j) m)))))
 ;; Filter join candidates using single-pass pre-scanned `(vb-p, bad-m, av-m)` and pre-transposed `edv`.
-(def- xa-air-uiv2-pick-join-lp (ps (j i64) blocks valtbl idom pnm-m vb-p bad-m av-m (edv vec) acc)
+(def- xa-air-uiv2-pick-join-lp (ps (j i64) blocks valtbl idom pnm-m vb-p bad-m av-m (edv vec) inc-m lh-fed acc)
   (if (null ps) (reverse acc)
     (let* ((p (car ps)) (pn (xa-air-v-param-name p))
-           (ok0 (and (has pnm-m pn) (has vb-p pn) (not (has bad-m pn)) (not (has av-m pn))))
+           (ok0 (and (has pnm-m pn) (or (has vb-p pn) (has lh-fed pn)) (not (has bad-m pn)) (or (has lh-fed pn) (not (has av-m pn)))))
            (eds (if ok0 (vec-ref edv j) nil))
-           (ok1 (and ok0 (pairp eds) (pairp (cdr eds)) (xa-air-uiv2-join-eds-fw-p eds blocks valtbl idom))))
-      (xa-air-uiv2-pick-join-lp (cdr ps) (fx+ j 1) blocks valtbl idom pnm-m vb-p bad-m av-m edv
+           (ok1 (and ok0 (pairp eds) (pairp (cdr eds)) (xa-air-uiv2-join-eds-fw-p eds blocks valtbl idom inc-m 2))))
+      (xa-air-uiv2-pick-join-lp (cdr ps) (fx+ j 1) blocks valtbl idom pnm-m vb-p bad-m av-m edv inc-m lh-fed
         (if ok1 (cons (list j pn nil nil) acc) acc)))))
-;; Picks non-loop `val` join parameters fed strictly by `l.fix.word` and consumed strictly by `l.val.bits` in O(I + D*P).
-(def- xa-air-uiv2-pick-join (ps (j i64) (jbid i64) jname all-ks (blocks vec) (nb i64) valtbl idom frefs inc-m acc)
+;; Picks non-loop `val` join parameters fed strictly by `l.fix.word`/`val (fix)` and consumed by `l.val.bits` or loop-header fix slots.
+;; Uses round-level precomputed `vb-all` and `lh-fed` so rejected joins fast-skip in O(|ps|) instead of scanning all B blocks.
+(def- xa-air-uiv2-pick-join (ps (j i64) (jbid i64) jname all-ks (blocks vec) (nb i64) valtbl idom frefs inc-m vb-all lh-fed acc)
   (let ((pnm-m (xa-air-uiv2-jnm-map ps 0 frefs valtbl (map))))
-    (if (fx= (map-len pnm-m) 0) nil
-      (let* ((vbr (xa-air-uiv2-scan-vb all-ks blocks pnm-m (map) (map)))
-             (vb-p (cdr vbr)))
-        (if (fx= (map-len vb-p) 0) nil
-          (let* ((su (xa-air-uiv2-su-blks blocks 0 nb jname (map) pnm-m (map) (map) (map) (map)))
-                 (edv (xa-air-uiv2-join-inc-v (get inc-m jname) (xa-list-len ps))))
-            (xa-air-uiv2-pick-join-lp ps 0 blocks valtbl idom pnm-m vb-p (nth 0 su) (nth 1 su) edv nil)))))))
+    (if (or (fx= (map-len pnm-m) 0)
+            (and (not (xa-air-uiv2-any-in-m-p ps pnm-m vb-all))
+                 (not (xa-air-uiv2-any-in-m-p ps pnm-m lh-fed))))
+      nil
+      (let* ((su (xa-air-uiv2-su-blks blocks 0 nb jname (map) pnm-m (map) (map) (map) (map)))
+             (edv (xa-air-uiv2-join-inc-v (get inc-m jname) (xa-list-len ps))))
+        (xa-air-uiv2-pick-join-lp ps 0 blocks valtbl idom pnm-m vb-all (nth 0 su) (nth 1 su) edv inc-m lh-fed nil)))))
 ;; True when any non-cold block in `bks` contains a GC-capable call (skip `uiv2` when a hot call forces raw-`i64` spills).
 (def- xa-air-uiv2-body-hot-gc-p (bks (blocks vec))
   (if (null bks) nil
@@ -2526,7 +2528,7 @@
       (if (has seen x) (xa-air-uiv2-loop-bfs (cdr wl) preds-m seen ks)
         (xa-air-uiv2-loop-bfs (xa-append-fast (xa-air-opt-dp-preds-at preds-m x) (cdr wl)) preds-m (put seen x t) (cons x ks))))))
 ;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
-(def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom euler be-m valtbl frefs inst-tgts (only-pos i64) excl-m f60-m inc-m)
+(def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom euler be-m valtbl frefs inst-tgts (only-pos i64) excl-m f60-m inc-m vb-all lh-fed)
   (if (null rpo)
     nil
     (let* ((h (car rpo))
@@ -2547,13 +2549,13 @@
                 (hot-gc (and raw-gc (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))))
                 (cm0 (if hot-gc (map) (xa-air-uiv2-cand-pos bps 0 frefs valtbl only-pos excl-m (map))))
                 (sel (xa-air-uiv2-pick-hdr bps h bn body-set all-ks blocks idom valtbl fn cm0 only-pos inc-m raw-gc)))
-           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m)
+           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed)
              (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom euler f60-m))))
         (is-join
-         (let ((sel (xa-air-uiv2-pick-join bps 0 h bn all-ks blocks (vec-len blocks) valtbl euler frefs inc-m nil)))
-           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m)
+         (let ((sel (xa-air-uiv2-pick-join bps 0 h bn all-ks blocks (vec-len blocks) valtbl euler frefs inc-m vb-all lh-fed nil)))
+           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed)
              (xa-air-uiv2-apply-hdr fn blocks h bn nil sel valtbl idom euler f60-m))))
-        (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m))))))
+        (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed))))))
 ;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, excluding slots in `excl-m`.
 (def xa-air-uiv2-rounds-ex (fn (rem i64) (only-pos i64) excl-m f60-m)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
@@ -2569,7 +2571,9 @@
                  (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))))
                  (it (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
                  (inc-m (xa-air-sroa-inc-src blocks 0 nb (map)))
-                 (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m)))
+                 (vb-all (if (fx< only-pos 0) (xa-air-uiv2-vb-all-map rpo blocks (map)) (map)))
+                 (lh-fed (if (and (fx< only-pos 0) (xa-air-r2-has-lh-p blocks 0 nb)) (xa-air-uiv2-lh-fed-map blocks nb) (map)))
+                 (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m vb-all lh-fed)))
             (if (null hit) (cons fn f60-m) (xa-air-uiv2-rounds-ex (car hit) (fx- rem 1) only-pos excl-m (cdr hit)))))))))
 (def- xa-air-uiv2-rounds (fn (rem i64) (only-pos i64) f60-m) (xa-air-uiv2-rounds-ex fn rem only-pos (map) f60-m))
 ;; Generalized `-O2` `val (fix)` loop-header + fixnum-join unboxing returning `(new-fn . f60-seed)`.

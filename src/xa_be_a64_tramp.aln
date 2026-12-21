@@ -749,7 +749,7 @@
            (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
            (rl1 (xa-air-opt-l-fn-pre-ex-on afn2 t on-p))
            (rl2 (xa-air-opt-l-fn-post-ro-on (xa-on-v rl1 on-p) nil on-p))
-           (afn3 (xa-air-rt-r5-split-fn (xa-on-v rl2 on-p)))
+           (afn3 (xa-air-rt-r5-split-fn (xa-air-m4b-fused-loop-polish-fn (xa-on-v rl2 on-p))))
            (afn4 (if (null prof) afn3 (xa-air-attach-prof-fid-one afn3 funs top-fn)))
            (blks (xa-air-fn-blocks afn4))
            (nb (xa-air-v-nblks blks))

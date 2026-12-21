@@ -2846,10 +2846,10 @@
             (xa-air-opt-licm-has-retreat-p blks 0 nb (xa-air-fn-blkidx fn))
             (xa-air-r8-pure-2f64ldx-p blks 0 nb 0 0 0))
        (let* ((fu (xa-air-opt-r5-unbox-bits-lh-fn fn)) (fc0 (xa-air-r8-cd-strided-bce-fn fu)))
-         (if (eq fc0 fu) fn
+         (if (eq fc0 fu) (xa-air-m4b-fused-loop-polish-fn fn)
            (let* ((fp (xa-air-opt-r5-post-fn fn)) (fc (xa-air-r8-cd-strided-bce-fn fp)))
-             (if (eq fc fp) fc0 fc)))))
-      (t fn))))
+             (xa-air-m4b-fused-loop-polish-fn (if (eq fc fp) fc0 fc))))))
+      (t (xa-air-m4b-fused-loop-polish-fn fn)))))
 
 ;; Emits the vector body for an `i32t` postorder op list: returns `(list res nil nil ms)`.
 (def xa-air-opt-lv-i32t-body (ops mdst msrcs ramp vscs xv iv off vty ms env iv-v last fx)
