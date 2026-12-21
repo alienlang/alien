@@ -296,7 +296,9 @@
   '(;; Validate fixed-size kv_request reply at buf[rep_off..+32) against buf[req_off..+32) for SYS_FS_*.
     (def ud_aln_kv_reply_ok ((buf (slice u8)) (req_off i64) (rep_off i64) (op i64)) -> i64
       (let* ((blen i64 (len buf)))
-        (if (or (< req_off 0) (< rep_off 0) (> (+ req_off 32) blen) (> (+ rep_off 32) blen)) (return 0))
+        (if (or (< req_off 0) (< rep_off 0)
+                (> req_off (- blen 32)) (> rep_off (- blen 32)))
+          (return 0))
         (let* ((rk i64 (load-u64 buf req_off)) (rv i64 (load-u64 buf (+ req_off 8)))
                (rc i64 (load-u64 buf (+ req_off 16)))
                (pk i64 (load-u64 buf rep_off)) (pv i64 (load-u64 buf (+ rep_off 8)))
@@ -372,7 +374,9 @@
     ;; Exercise all 12 kv_reply_ok positive/negative boundary cases using buf[req_off..+32) and buf[rep_off..+32).
     (def ud_aln_verify_kv_bounds ((buf (slice u8 mut)) (req_off i64) (rep_off i64)) -> i64
       (let* ((blen i64 (len buf)))
-        (if (or (< req_off 0) (< rep_off 0) (> (+ req_off 32) blen) (> (+ rep_off 32) blen)) (return 0))
+        (if (or (< req_off 0) (< rep_off 0)
+                (> req_off (- blen 32)) (> rep_off (- blen 32)))
+          (return 0))
         (let* ((i i64 0))
           (while (< i 32)
             (put-u64! buf (+ req_off i) 0)
@@ -1109,7 +1113,7 @@
       (xa-boot-extra-mir-defs (cdr fns) (put acc nm (cat "xfn_" nm))))))
 
 ;; Compiles, AIR-verifies, optimizes, and emits boot-extra-leaves.elf, wrapper, map, and x64+AArch64 MIR dumps.
-(def xa-boot-emit-extra (raw wrapper mir-x64 mir-a64) !fs-rw
+(def xa-boot-emit-extra (raw wrapper mir-x64 mir-a64) (!fs-rw !io !try)
   (let* ((src (xa-boot-extra-src))
          (routines (xa-air-rt-s-expand-mod src))
          (m (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))

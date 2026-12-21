@@ -35,7 +35,8 @@
 
 ;; Zeroes n bytes inside s1 starting at off (8-byte aligned).
 (def aos_a64_s1_zero_in ((s1 (slice u8 mut)) (off i64) (n i64)) -> i64
-  (if (or (< off 0) (< n 0) (> off (- (len s1) n))) (return -1))
+  (if (or (< off 0) (< n 0) (!= (bit-and n 7) 0) (> off (- (len s1) n)))
+    (return -1))
   (let ((i i64 0))
     (while (< i n) (put-u64! s1 (+ off i) 0) (set! i (+ i 8))))
   (return 0))
@@ -103,6 +104,7 @@
   (let ((sub i64 (load-u64 s1 608))
         (res i64 (load-u64 s1 560))
         (slen i64 (load-u64 s1 704)))
+    (if (u> slen 55296) (return (call-leaf aos_a64_s1_done s1 -14 0)))
     (if (= sub 0)
       (let ((_c i64 (call-leaf aos_a64_s1_copy_in s1 2160 1344 32)))
         (put-u64! s1 2096 0)
@@ -278,9 +280,12 @@
       (if (!= res 1) (return (call-leaf aos_a64_s1_done s1 -21 0))
         (progn (put-u64! s1 1408 5) (put-u64! s1 1416 (load-u64 s1 664)) (put-u64! s1 592 32)
                (put-u64! s1 600 18) (return (call-leaf aos_a64_s1_ret s1 20 28848 (load-u64 s1 632) 1312)))))
-    (if (!= res 0) (return (call-leaf aos_a64_s1_done s1 res 0)))
-    (put-u64! s1 600 20)
-    (return (call-leaf aos_a64_s1_ret s1 15 0 0 0))))
+    (if (= fsm 18)
+      (progn
+        (if (!= res 0) (return (call-leaf aos_a64_s1_done s1 res 0)))
+        (put-u64! s1 600 20)
+        (return (call-leaf aos_a64_s1_ret s1 15 0 0 0))))
+    (return (call-leaf aos_a64_s1_done s1 -1 0))))
 
 ;; Dispatches one step of authoritative aos_a64_s1_bundle_step (fsm=25).
 (def aos_a64_s1_bnd_handle ((s1 (slice u8 mut)) (sact i64)) -> i64
@@ -355,7 +360,9 @@
           (atomic-store-rel-u64! ks 64 1)
           (put-u64! s1 600 31)
           (return (call-leaf aos_a64_s1_ret s1 17 2 0 0)))))
-    (return (call-leaf aos_a64_s1_done s1 (if (>= res 0) 0 -41) 0))))
+    (if (= fsm 31)
+      (return (call-leaf aos_a64_s1_done s1 (if (>= res 0) 0 -41) 0)))
+    (return (call-leaf aos_a64_s1_done s1 -1 0))))
 
 ;; Top-level Stage-1/Floor/Hybrid-PQ orchestrator entrypoint called by a64_s1_exec in kernel_a64.c.
 (def aos_a64_s1_orch_step ((s1 (slice u8 mut)) (ks (slice u8 mut)) (doms (slice u8 mut))) -> i64
