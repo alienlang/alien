@@ -246,16 +246,11 @@
 (def- xav-a64-csp-alist ((k any) (xs any)) -> any
   (cond ((null xs) nil) ((equal (car (car xs)) k) (car xs)) (t (xav-a64-csp-alist k (cdr xs)))))
 
-;; `xb` without register `r` when the write mask `wm` (-1: unconditionally) covers it.
-(def- xav-a64-csp-xb-drop ((r i64) (xb any) (wm i64)) -> any
-  (if (fx= (fxand wm (xav-bit r)) 0)
-    xb
-    (reverse (xav-list-fold (lambda ((acc list) e) -> list (if (equal (car e) r) acc (cons e acc))) nil xb))))
-
-;; Straight-line x29-relative address registers `xb` (`(reg . off)`, `off` nil when x29-derived with an unknown
-;; offset) after `ins`, over every GPR: moves, `add`/`sub` immediates (`i12` forms shifted by 12) and register adds of
-;; a known `movz` constant (`kb`: constant registers) keep exact offsets; any other write of an x29-derived source makes
-;; the destination unknown; other writes drop the register.
+;; Straight-line x29-relative address registers `xb` (`(reg . off)`, `off` nil when x29-derived
+;; with an unknown offset) after `ins`, over every GPR: every GPR in `xav-a64-gpr-write-mask`
+;; is cleared first (`xav-a64-csp-xb-drop-mask`); moves, `add`/`sub` immediates (`i12` shifted
+;; by 12), and register adds of a known `movz` constant (`kb`) keep exact offsets when `d` is
+;; written; any other non-call write of an x29-derived source marks written `d` unknown.
 (def- xav-a64-csp-xb-step ((ins list) (xb any) (kb any)) -> any
   (let* ((op (car ins))
          (wm (xav-a64-gpr-write-mask ins))
@@ -278,11 +273,14 @@
                      ((or (not (null b2)) (not (null b3))) 'unk)
                      (t nil))))
                 (else (if (xav-a64-csp-any-fb-p src xb) 'unk nil)))))
-    (cond
-      ((or (eq op 'bl) (eq op 'blr)) (xav-a64-csp-xb-drop-mask xb wm))
-      ((or (fx= wm 0) (not (fixnump d)) (fx>= d 31)) xb)
-      ((null off) (xav-a64-csp-xb-drop d xb -1))
-      (t (cons (cons d (if (eq off 'unk) nil off)) (xav-a64-csp-xb-drop d xb -1))))))
+    (if (fx= wm 0)
+      xb
+      (let ((xb1 (xav-a64-csp-xb-drop-mask xb wm)))
+        (if (or (eq op 'blr) (eq op 'hvc) (eq op 'smc) (null off)
+                (not (fixnump d)) (fx< d 0) (fx>= d 31)
+                (fx= (fxand wm (xav-bit d)) 0))
+          xb1
+          (cons (cons d (if (eq off 'unk) nil off)) xb1))))))
 
 ;; x29 offset of address register `r` under `xb`: 0 for x29 itself, the recorded offset, `unk` for an x29-derived
 ;; register of unknown offset, else nil.

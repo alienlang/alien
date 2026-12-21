@@ -1312,10 +1312,389 @@
          (f16 (check-r9-regressions irv comp work))
          (f17 (check-r10-regressions alien irv comp qemu work))
          (f18 (check-mv-inline-regressions alien irv comp qemu work))
-         (f19 (check-w62-csp-ev-pins comp))
+         (f19 (fx+ (check-w62-csp-ev-pins comp)
+                (fx+ (check-csp-ev-nogpr-pins comp)
+                  (fx+ (check-csp-ev-nth2-pins comp)
+                    (fx+ (check-csp-ev-far-pins comp)
+                      (fx+ (check-csp-ev-pro-pins comp)
+                        (fx+ (check-csp-ev-axb-pins comp)
+                             (check-csp-ev-real-pins irv comp work))))))))
          (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 f19))))))))))))))))))))))))
     (print (if (fx= fails 0) "w13b_mv_f64_abi_test: PASS" (cat "w13b_mv_f64_abi_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))
+
+;; Helper calling `xa-be-a64-csp-ev-text` on MIR instruction sequence `body` inside `comp`.
+(def- csp-ev-run ((comp str) (body str)) -> vec (!io !exec)
+  (sh/exec-cmd (list comp "--call" "xa-be-a64-csp-ev-text" "--args"
+                     (cat "(#(" body "))")) ""))
+
+;; True when `csp-ev-run` exits 0 and `(s/contains out needle)` matches `want`.
+(def- csp-ev-has? ((comp str) (body str) (needle str) (want bool)) -> bool (!io !exec)
+  (let ((r (csp-ev-run comp body)))
+    (and (fx= (vec-ref r 0) 0) (equal (s/contains (vec-ref r 1) needle) want))))
+
+;; Check every zero-write opcode in `ops` preserves a tracked far-frame address in `x17`.
+(def- check-csp-ev-nogpr-loop ((comp str) (pre str) (post str) (ops list) (bad list)) -> list
+  (!io !exec)
+  (if (null ops)
+    (reverse bad)
+    (let* ((op (car ops))
+           (body (cat pre "(" op " 17 0 0 0) " post))
+           (ok (csp-ev-has? comp body "(\\\"x0\\\" val -304)" t)))
+      (check-csp-ev-nogpr-loop comp pre post (cdr ops) (if ok bad (cons op bad))))))
+
+;; Pin all 196 non-`lbl` zero-GPR-write opcodes in `xa-be-a64-csp-ev-nogpr-op-p`.
+(def- check-csp-ev-nogpr-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((pre (cat "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544) "
+                   "(movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2) (movz 0 0 0) "
+                   "(sub-i 17 29 304) "))
+         (post (cat "(stur-x 0 17 0) (bl \"rt_b_funcall\") (movz 16 7 0) "
+                    "(sub-i 17 29 304) (ldur-x 0 17 0) (stur-x 16 17 0) (ret)"))
+         (ops (list
+                "stp-off" "stur-x" "str-x" "bcond" "cmp-i" "b" "cmp-r" "cbz" "cbnz"
+                "tst-bm" "ret" "brk" "b-far" "bcond-far" "cbz-far" "cbnz-far" "tbz"
+                "tbz-far" "tbnz" "tbnz-far" "br" "nop" "align32" "dmb-ish" "dmb-ishld"
+                "dmb-oshld" "dmb-osh" "dsb-ish" "dsb-ishst" "dsb-sy" "isb" "wfi" "yield"
+                "clrex" "msr-sysreg" "dc-cvac" "dc-civac" "dc-ivac" "ic-ivau"
+                "tlbi-aside1is" "tlbi-vae1is" "msr-daifset" "msr-daifclr" "cmp-sp"
+                "cmp-r-asr63" "cmp-r-lsl" "cmp-r-lsr" "cmp-r-asr" "cmp-i12" "cmn-i"
+                "cmn-i12" "ccmp-i" "tst-r" "tst-r-lsl" "tst-r-lsr" "tst-r-asr" "tst-bm0"
+                "str-w" "str-h" "str-b" "str-d" "str-s" "str-q" "stur-w" "stur-h"
+                "stur-b" "stur-d" "stur-s" "stur-q" "str-rx" "str-rw" "str-rh" "str-rb"
+                "str-rd" "str-rs" "str-rq" "stp-d-off" "stp-q-off" "stlr-x" "stlr-w"
+                "stlr-h" "stlr-b" "ldr-d" "ldr-s" "ldr-q" "ldur-d" "ldur-s" "ldur-q"
+                "ldr-rd" "ldr-rs" "ldr-rq" "ldp-d-off" "ldp-q-off" "fadd-d" "fsub-d"
+                "fmul-d" "fdiv-d" "fsqrt-d" "frintm-d" "frintp-d" "frintz-d" "fmadd-d"
+                "fmsub-d" "fcmp-d" "fcsel-d" "fmov-dd" "fmov-dx" "scvtf-dx" "fadd-s"
+                "fsub-s" "fmul-s" "fdiv-s" "fsqrt-s" "fmadd-s" "fmsub-s" "fcmp-s"
+                "fmov-ss" "fmov-sx" "fcvt-ds" "fcvt-sd" "fcvt-sh" "fcvt-hs" "cnt-8b"
+                "addv-8b" "v-add" "v-sub" "v-mul" "v-mla" "v-smin" "v-smax" "v-umin"
+                "v-umax" "v-uabd" "v-cmeq" "v-cmgt" "v-fadd" "v-fsub" "v-fmul" "v-fdiv"
+                "v-fsqrt" "v-fmla" "v-fmls" "v-fcmeq" "v-fcmgt" "v-orr" "v-and" "v-eor"
+                "v-bsl" "v-mov" "v-fcvtl" "v-fcvtl2" "v-sxtl" "v-ushr" "v-usra" "v-sshr"
+                "v-shl" "v-addv" "v-sminv" "v-smaxv" "v-addp-d" "v-faddp-d" "v-dup-gpr"
+                "v-dup-elt" "v-dup-s" "v-dup-d" "v-movi0" "v-movi-b16" "fmov-di"
+                "v-smull-h8" "v-smull2-h8" "v-smull-s4" "v-smull2-s4" "v-addp-s4"
+                "v-saddlp-s4" "v-uaddlp-h8" "v-uaddlp-s4" "v-uaddlp-d2" "v-sdot-s4"
+                "v-zip1-d" "v-tbl1-16b" "v-fcvtl-h" "v-fcvtl2-h" "v-fcvtn-h" "v-fcvtn2-h"
+                "v-ins-b1-8" "v-rev32" "v-sha1c" "v-sha1p" "v-sha1m" "v-sha1su0"
+                "v-sha1h" "v-sha1su1" "v-sha256h" "v-sha256h2" "v-sha256su0"
+                "v-sha256su1"))
+         (bad (check-csp-ev-nogpr-loop comp pre post ops nil)))
+    (ck (null bad)
+      "A64 csp-v1 nogpr: all 196 zero-GPR-write opcodes preserve far-frame address x17"
+      (format-sexp bad))))
+
+;; Check every `(op tail)` in `ops` clobbers `nth 2` (x17) while preserving `nth 1` (x17).
+(def- check-csp-ev-nth2-loop ((comp str) (pre str) (end str) (ops list) (bad list)) -> list
+  (!io !exec)
+  (if (null ops)
+    (reverse bad)
+    (let* ((e (car ops))
+           (op (car e))
+           (tl (cdr e))
+           (ok-drop (csp-ev-has? comp (cat pre "(" op " 1 17 " tl ")" end)
+                      "(\\\"x0\\\" val -304)" nil))
+           (ok-keep (csp-ev-has? comp (cat pre "(" op " 17 1 " tl ")" end)
+                      "(\\\"x0\\\" val -304)" t)))
+      (check-csp-ev-nth2-loop comp pre end (cdr ops)
+        (if (and ok-drop ok-keep) bad (cons op bad))))))
+
+;; Pin all 17 LSE atomic and PC-relative `nth 2` GPR writers (`adr-str-*`, `adrp-str-lbl`).
+(def- check-csp-ev-nth2-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((pre (cat "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544) "
+                   "(movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2) "
+                   "(sub-i 17 29 304) (stur-x 0 17 0) (bl \"rt_b_funcall\") "
+                   "(movz 16 7 0) (sub-i 17 29 304) (ldur-x 0 17 0) "))
+         (end " (stur-x 16 17 0) (ret)")
+         (ops (list
+                (cons "adr-str-x" "\"x\"") (cons "adr-str-w" "\"x\"")
+                (cons "adr-str-h" "\"x\"") (cons "adr-str-b" "\"x\"")
+                (cons "adrp-str-lbl" "\"x\"") (cons "ldaddal-x" "29")
+                (cons "ldaddal-w" "29") (cons "ldaddal-h" "29") (cons "ldaddal-b" "29")
+                (cons "swpal-x" "29") (cons "swpal-w" "29") (cons "swpal-h" "29")
+                (cons "swpal-b" "29") (cons "ldsetal-x" "29") (cons "ldsetal-w" "29")
+                (cons "ldclral-x" "29") (cons "ldclral-w" "29")))
+         (bad (check-csp-ev-nth2-loop comp pre end ops nil)))
+    (ck (null bad)
+      "A64 csp-v1 nth2: all 17 LSE/adr-str-*/adrp-str-lbl ops clobber nth2 and keep nth1"
+      (format-sexp bad))))
+
+;; Pin far-frame writeback, pair, hvc/smc bounds, FP-to-GPR, multi-slot, and nil-src cases.
+(def- check-csp-ev-far-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((f-pro "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544) ")
+         (f-hdr "(movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2) ")
+         (f-pre (cat f-pro f-hdr "(sub-i 17 29 304) (stur-x 0 17 0) (stp-d-off 17 7 29 -6)"))
+         (f-mid " (bl \"rt_b_funcall\") (movz 16 7 0) (sub-i 17 29 304) (ldur-x 0 17 0) ")
+         (f-end " (stur-x 16 17 0) (ret)")
+         (mk-c (lambda ((reg str) (op str)) -> str
+                 (cat f-pro f-hdr "(sub-i " reg " 29 304) (stur-x 0 " reg " 0) "
+                      "(bl \"rt_b_funcall\") (sub-i " reg " 29 304) (ldur-x 0 " reg " 0) "
+                      op " (movz 16 7 0) (stur-x 16 " reg " 0) (ret)")))
+         (r-fpd (csp-ev-run comp (cat f-pre f-mid "(ldp-d-off 17 7 29 -6)" f-end)))
+         (n-pre (cat "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) "
+                     "(movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16) "
+                     "(bl \"rt_b_funcall\") (movz 16 7 0) (ldur-x 0 29 -16) "))
+         (n-end " (stur-x 16 29 -16) (ret)")
+         (r-ms (csp-ev-run comp
+                 (cat f-pro f-hdr "(stur-x 0 29 -16) (stur-x 1 29 -24) "
+                      "(sub-i 17 29 304) (str-x 2 17 0) (sub-i 17 29 312) (str-x 3 17 0) "
+                      "(stp-off 4 5 29 -6) (bl \"rt_b_funcall\") (movz 16 7 0) "
+                      "(ldur-x 0 29 -16) (ldur-x 1 29 -24) (stur-x 16 29 -16) "
+                      "(stur-x 16 29 -24) (sub-i 17 29 304) (ldr-x 2 17 0) (str-x 16 17 0) "
+                      "(sub-i 17 29 312) (ldr-x 3 17 0) (str-x 16 17 0) "
+                      "(ldp-off 4 5 29 -6) (stp-off 16 16 29 -6) (ret)")))
+         (ok-far (and (fx= (vec-ref r-fpd 0) 0)
+                      (s/contains (vec-ref r-fpd 1) "(\\\"x0\\\" val -304)")
+                      (s/contains (vec-ref r-fpd 1) "(\\\"d17\\\" fp -48)")
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-off 17 1 29 -4)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-off 1 17 29 -4)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-off 1 2 29 -4)" f-end)
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-post 17 1 31 2)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-post 1 17 31 2)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-post 1 2 17 2)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(ldp-post 1 2 31 2)" f-end)
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (cat f-pre f-mid "(stp-pre 1 2 17 -2)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(stp-pre 17 2 31 -2)" f-end)
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (cat f-pre f-mid "(stp-pre 1 17 31 -2)" f-end)
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (funcall mk-c "17" "(hvc 0)")
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (funcall mk-c "17" "(smc 0)")
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (funcall mk-c "18" "(hvc 0)")
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (funcall mk-c "18" "(smc 0)")
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (funcall mk-c "19" "(hvc 0)")
+                        "(\\\"x0\\\" val -304)" t)
+                      (csp-ev-has? comp (cat f-pre f-mid "(v-umov-d 17 0 0)" f-end)
+                        "(\\\"x0\\\" val -304)" nil)
+                      (csp-ev-has? comp (cat f-pre f-mid "(v-umov-d 1 0 0)" f-end)
+                        "(\\\"x0\\\" val -304)" t)))
+         (ok-nil (and (csp-ev-has? comp (cat n-pre "(fmov-dd 16 0)" n-end)
+                        "(\\\"x0\\\" val -16)" t)
+                      (csp-ev-has? comp (cat n-pre "(v-dup-gpr d2 16 17)" n-end)
+                        "(\\\"x0\\\" val -16)" t)
+                      (csp-ev-has? comp (cat n-pre "(cmp-i 16 0)" n-end)
+                        "(\\\"x0\\\" val -16)" t)
+                      (csp-ev-has? comp (cat n-pre "(str-rx 16 1 2 0)" n-end)
+                        "(\\\"x0\\\" val -16)" t)
+                      (csp-ev-has? comp (cat n-pre "(fmov-xd 16 0)" n-end)
+                        "(\\\"x0\\\" val -16)" nil)
+                      (csp-ev-has? comp (cat n-pre "(adr-str-w 1 16 \"x\")" n-end)
+                        "(\\\"x0\\\" val -16)" nil)
+                      (csp-ev-has? comp (cat n-pre "(adr-str-h 1 16 \"x\")" n-end)
+                        "(\\\"x0\\\" val -16)" nil)
+                      (csp-ev-has? comp (cat n-pre "(adr-str-b 1 16 \"x\")" n-end)
+                        "(\\\"x0\\\" val -16)" nil)
+                      (csp-ev-has? comp (cat n-pre "(adrp-str-lbl 1 16 \"x\")" n-end)
+                        "(\\\"x0\\\" val -16)" nil)
+                      (fx= (vec-ref r-ms 0) 0)
+                      (s/contains (vec-ref r-ms 1) "(\\\"x0\\\" val -16)")
+                      (s/contains (vec-ref r-ms 1) "(\\\"x1\\\" val -24)")
+                      (s/contains (vec-ref r-ms 1) "(\\\"x2\\\" val -304)")
+                      (s/contains (vec-ref r-ms 1) "(\\\"x3\\\" val -312)")
+                      (s/contains (vec-ref r-ms 1) "(\\\"x4\\\" val -48)")
+                      (s/contains (vec-ref r-ms 1) "(\\\"x5\\\" val -40)"))))
+    (fx+ (ck ok-far
+           "A64 csp-v1 far: ldp-off/post, stp-pre, hvc/smc x17..x19 bounds, umov"
+           (vec-ref r-fpd 1))
+         (ck ok-nil
+           "A64 csp-v1 nil-src & multi-slot: fmov/vdup/cmp/str-rx, adr-str-*, stur/str/stp"
+           (vec-ref r-ms 1)))))
+
+;; Pin prologue `const` (`movk`/clobber) and `xb-step` (`sub-i12`/`add-i`/clobber/`v-dup-gpr`).
+(def- check-csp-ev-pro-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((f-pro "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544) ")
+         (f-hdr "(movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2) ")
+         (big-p "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 2) ")
+         (big-h "(movz 16 565 0) (movz 17 7 0) (stp-off 17 16 29 -2) ")
+         (ok-pro (and
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 16 29 304) "
+                                          "(v-dup-gpr d2 16 17) (stur-x 17 16 0) (ret)")
+                     "(csp-v1 60 9 " t)
+                   (csp-ev-has? comp (cat f-pro "(movz 16 1 0) (movk 16 1 1) "
+                                          "(movz 17 7 0) (stp-off 17 16 29 -2) (ret)")
+                     "(csp-v1 65537 7 " t)
+                   (csp-ev-has? comp (cat f-pro "(movk 16 1 3) (movz 17 7 0) "
+                                          "(stp-off 17 16 29 -2) (ret)")
+                     "(csp-v1 0 -1 " t)
+                   (csp-ev-has? comp (cat f-pro "(movz 16 5 0) (sub-i 16 29 16) "
+                                          "(movz 17 7 0) (stp-off 17 16 29 -2) (ret)")
+                     "(csp-v1 0 -1 " t)
+                   (csp-ev-has? comp (cat f-pro "(movz 16 5 0) (add-i 16 29 -16) "
+                                          "(movz 17 7 0) (stp-off 17 16 29 -2) (ret)")
+                     "(csp-v1 0 -1 " t)
+                   (csp-ev-has? comp (cat big-p "(movz 16 5 0) (sub-i12 16 29 1) "
+                                          "(movz 17 7 0) (stp-off 17 16 29 -2) (ret)")
+                     "(csp-v1 0 -1 " t)
+                   (csp-ev-has? comp (cat big-p big-h "(sub-i12 16 29 1) "
+                                          "(stur-x 17 16 0) (ret)") "(csp-v1 565 8 " t)
+                   (csp-ev-has? comp (cat big-p "(movz 17 565 0) (movz 16 7 0) "
+                                          "(stp-off 16 17 29 -2) (sub-i12 17 29 1) "
+                                          "(stur-x 16 17 0) (ret)") "(csp-v1 565 8 " t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(add-i 16 29 -304) "
+                                          "(stur-x 17 16 0) (ret)") "(csp-v1 60 8 " t)
+                   (csp-ev-has? comp (cat f-pro "(movz 17 60 0) (movz 16 7 0) "
+                                          "(stp-off 16 17 29 -2) (add-i 17 29 -304) "
+                                          "(stur-x 16 17 0) (ret)") "(csp-v1 60 8 " t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 16 29 304) (movz 16 7 0) "
+                                          "(stur-x 17 16 0) (ret)") "(csp-v1 60 6 " t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 16 29 304) (movz 17 7 0) "
+                                          "(stur-x 17 16 0) (ret)") "(csp-v1 60 9 " t))))
+    (ck ok-pro
+      "A64 csp-v1 prologue: xb-step sub-i12/add-i/clob, const movk/clob, vdup d2"
+      "prologue xb-step/const failed")))
+
+;; Pin body `axb` and `xb-clob` multi-register clobber/keep and address computation paths.
+(def- check-csp-ev-axb-pins ((comp str)) -> i64 (!io !exec)
+  (let* ((f-pro "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544) ")
+         (f-hdr "(movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2) ")
+         (big-p "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 2) ")
+         (big-h "(movz 16 565 0) (movz 17 7 0) (stp-off 17 16 29 -2) ")
+         (r-two-clob (csp-ev-run comp
+                       (cat f-pro f-hdr "(sub-i 17 29 304) (stur-x 0 17 0) "
+                            "(sub-i 16 29 312) (stur-x 1 16 0) (bl \"rt_b_funcall\") "
+                            "(sub-i 17 29 304) (ldur-x 0 17 0) (sub-i 16 29 312) "
+                            "(ldur-x 1 16 0) (ldp-off 16 17 29 -4) (movz 16 7 0) "
+                            "(stur-x 16 17 0) (ret)")))
+         (r-two-a (csp-ev-run comp
+                    (cat f-pro f-hdr "(sub-i 17 29 304) (stur-x 0 17 0) "
+                         "(sub-i 19 29 312) (stur-x 1 19 0) (bl \"rt_b_funcall\") "
+                         "(sub-i 17 29 304) (sub-i 19 29 312) (ldur-x 0 17 0) "
+                         "(ldur-x 1 19 0) (movz 17 5 0) (movz 16 7 0) "
+                         "(stur-x 16 17 0) (stur-x 16 19 0) (ret)")))
+         (r-two-b (csp-ev-run comp
+                    (cat f-pro f-hdr "(sub-i 19 29 312) (stur-x 1 19 0) "
+                         "(sub-i 17 29 304) (stur-x 0 17 0) (bl \"rt_b_funcall\") "
+                         "(sub-i 19 29 312) (sub-i 17 29 304) (ldur-x 1 19 0) "
+                         "(ldur-x 0 17 0) (movz 17 5 0) (movz 16 7 0) "
+                         "(stur-x 16 17 0) (stur-x 16 19 0) (ret)")))
+         (ok-axb (and
+                   (fx= (vec-ref r-two-clob 0) 0)
+                   (not (s/contains (vec-ref r-two-clob 1) "(\\\"x0\\\" val -304)"))
+                   (not (s/contains (vec-ref r-two-clob 1) "(\\\"x1\\\" val -312)"))
+                   (fx= (vec-ref r-two-a 0) 0)
+                   (not (s/contains (vec-ref r-two-a 1) "(\\\"x0\\\" val -304)"))
+                   (s/contains (vec-ref r-two-a 1) "(\\\"x1\\\" val -312)")
+                   (fx= (vec-ref r-two-b 0) 0)
+                   (not (s/contains (vec-ref r-two-b 1) "(\\\"x0\\\" val -304)"))
+                   (s/contains (vec-ref r-two-b 1) "(\\\"x1\\\" val -312)")
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 19 29 304) (mov-rr 17 19) "
+                                          "(stur-x 0 17 0) (bl \"rt_b_funcall\") "
+                                          "(movz 16 7 0) (sub-i 17 29 304) "
+                                          "(ldur-x 0 17 0) (stur-x 16 17 0) (ret)")
+                     "(\\\"x0\\\" val -304)" t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(add-i 17 29 -304) (stur-x 0 17 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(add-i 17 29 -304) (ldur-x 0 17 0) "
+                                          "(stur-x 16 17 0) (ret)")
+                     "(\\\"x0\\\" val -304)" t)
+                   (csp-ev-has? comp (cat big-p big-h "(sub-i12 17 29 2) "
+                                          "(add-i12 17 17 1) (stur-x 0 17 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(sub-i12 17 29 1) (ldur-x 0 17 0) "
+                                          "(stur-x 16 17 0) (ret)")
+                     "(\\\"x0\\\" val -4096)" t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(add-i 28 29 -304) (stur-x 0 28 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(add-i 28 29 -304) (ldur-x 0 28 0) "
+                                          "(stur-x 16 28 0) (ret)")
+                     "(\\\"x0\\\" val -304)" t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(add-i 30 29 -304) (stur-x 0 30 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(add-i 30 29 -304) (ldur-x 0 30 0) "
+                                          "(stur-x 16 30 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 0 29 304) (stur-x 1 0 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(sub-i 0 29 304) (ldur-x 1 0 0) (movz 0 5 0) "
+                                          "(stur-x 16 0 0) (ret)")
+                     "(\\\"x1\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 17 29 304) (sub-i 17 1 0) "
+                                          "(stur-x 0 17 0) (bl \"rt_b_funcall\") "
+                                          "(movz 16 7 0) (sub-i 17 29 304) "
+                                          "(ldur-x 0 17 0) (stur-x 16 17 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 28 29 304) (stur-x 0 28 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(sub-i 28 29 304) (ldur-x 0 28 0) "
+                                          "(stur-x 16 28 0) (ret)")
+                     "(\\\"x0\\\" val -304)" t)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 30 29 304) (stur-x 0 30 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(sub-i 30 29 304) (ldur-x 0 30 0) "
+                                          "(stur-x 16 30 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 17 29 304) (add-i 17 1 0) "
+                                          "(stur-x 0 17 0) (bl \"rt_b_funcall\") "
+                                          "(movz 16 7 0) (sub-i 17 29 304) "
+                                          "(ldur-x 0 17 0) (stur-x 16 17 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 17 29 304) "
+                                          "(lbl \".Lmvsng_0\") (stur-x 0 17 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(sub-i 17 29 304) (ldur-x 0 17 0) "
+                                          "(stur-x 16 17 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 19 29 304) (stur-x 0 19 0) "
+                                          "(bl \"rt_b_funcall\") (movz 16 7 0) "
+                                          "(ldur-x 0 19 0) (stur-x 16 19 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil)
+                   (csp-ev-has? comp (cat f-pro f-hdr "(sub-i 19 29 304) (blr 1) "
+                                          "(stur-x 0 19 0) (bl \"rt_b_funcall\") "
+                                          "(movz 16 7 0) (sub-i 19 29 304) "
+                                          "(ldur-x 0 19 0) (stur-x 16 19 0) (ret)")
+                     "(\\\"x0\\\" val -304)" nil))))
+    (ck ok-axb
+      "A64 csp-v1 axb/xb-clob: two-reg clobber/keep, mov-rr/add-i/add-i12/lbl/bl/blr"
+      (cat (vec-ref r-two-clob 1) " | " (vec-ref r-two-a 1) " | " (vec-ref r-two-b 1)))))
+
+;; Generate `n` `let*` `cons` bindings `(v0 (cons 0 a)) ...` for a >4 KiB real-code frame pin.
+(def- csp-ev-big-binds ((i i64) (n i64) (acc list)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (csp-ev-big-binds (fx+ i 1) n
+      (cons (cat " (v" (str i) " (cons " (str i) " a))") acc))))
+
+;; Generate `n` variable references `v0 v1 ...` matching `csp-ev-big-binds`.
+(def- csp-ev-big-uses ((i i64) (n i64) (acc list)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (csp-ev-big-uses (fx+ i 1) n (cons (cat " v" (str i)) acc))))
+
+;; Real-code AArch64 IRV pins: >4 KiB `sub-i12` prologue frame + `lib/os_power.aln` multi-slot
+;; `stur-x` scrubs (catches `sub-i12` and `stur-x` mutants on real compiled AArch64 MIR).
+(def- check-csp-ev-real-pins ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((fsrc (join-path work "csp_big_frame.aln"))
+         (fdmp (join-path work "csp_big_frame.a64dump"))
+         (src (cat "(def bigf (a b) (let* (" (csp-ev-big-binds 0 530 nil)
+                   " (s (+ b (* b 3)))) (list " (csp-ev-big-uses 0 530 nil) " s)))\n"
+                   "(def main () !io (print (len (bigf 1 4611686018427387000))) 0)\n(main)\n"))
+         (_w (write-file fsrc src))
+         (dd (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to"
+                            "--aln-file-arg" fsrc "--arg" fdmp) ""))
+         (vf (if (fx= (vec-ref dd 0) 0)
+               (sh/exec-cmd (list irv "--air-file" fdmp "--compiler" comp) "")
+               (vec 1 "" "big-frame dump failed")))
+         (vo (sh/exec-cmd (list irv "--arch" "aarch64" "--compiler" comp
+                            "--file" "lib/os_power.aln") "")))
+    (fx+ (ck (and (fx= (vec-ref dd 0) 0) (fx= (vec-ref vf 0) 0))
+           "A64 csp-v1 real-code >4 KiB frame (sub-i12) IRV PASS"
+           (cat (vec-ref dd 2) (vec-ref vf 1) (vec-ref vf 2)))
+         (ck (fx= (vec-ref vo 0) 0)
+           "A64 csp-v1 real-code lib/os_power.aln multi-slot stur-x scrub IRV PASS"
+           (cat (vec-ref vo 1) (vec-ref vo 2))))))
 
 ;; Wave 62 pins: AArch64 `xa-be-a64-csp-ev-nil-src-p` must ignore FP loads writing `d16` (`ldp-d-off 16 7`) while
 ;; failing closed on `ldp-off`, `stp-pre` base writeback, or GPR ALU clobbering `x16` before the nil scrub.
