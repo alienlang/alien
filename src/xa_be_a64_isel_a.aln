@@ -2340,8 +2340,27 @@
       (xa-be-a64-e2 'bl "rt_w1f_u8_copy_fast")
       (xa-be-a64-e2 'lbl ldone))))
 
-;; Lower `call.rt` via inline small-n vec-make / nursery-window fast paths (when `fast-p` is true), GC-staged `(argc, argv)`, or fixed AAPCS64 call.
-(def xa-be-a64-emit-call-rt-opts (dsts args loc-map vmap fr valtbl data-map use-cnt-m fast-p st)
+;; Count inline-expandable `rt_w1d_vec_writable`/`rt_w1f_u8_copy_fast` sites in `insts[i..n)` up to `lim+1`.
+(def- xa-be-a64-vw-cnt-iv ((insts vec) (i i64) (n i64) (cnt i64) (lim i64)) -> i64
+  (if (or (fx>= i n) (fx> cnt lim)) cnt
+    (let ((ins (vec-ref insts i)))
+      (xa-be-a64-vw-cnt-iv insts (fx+ i 1) n
+        (if (and (equal (str (xa-air-inst-op ins)) "call.rt")
+                 (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
+                   (or (equal cn "rt_w1d_vec_writable") (equal cn "rt_w1f_u8_copy_fast"))))
+          (fx+ cnt 1) cnt)
+        lim))))
+
+;; True when `blks[b..nb)` has at most `lim` `rt_w1d_vec_writable`/`rt_w1f_u8_copy_fast` sites (bounds AArch64 inline expansion).
+(def xa-be-a64-vw-le-p ((blks vec) (b i64) (nb i64) (cnt i64) (lim i64)) -> bool
+  (cond
+    ((fx> cnt lim) nil)
+    ((fx>= b nb) t)
+    (t (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks b))))
+         (xa-be-a64-vw-le-p blks (fx+ b 1) nb (xa-be-a64-vw-cnt-iv iv 0 (vec-len iv) cnt lim) lim)))))
+
+;; Lower `call.rt` via inline small-n vec-make / `-O2` nursery-window & 64B copy fast paths (when `fast-p` / `vw-ok-p`), GC-staged `(argc, argv)`, or fixed AAPCS64 call.
+(def xa-be-a64-emit-call-rt-opts (dsts args loc-map vmap fr valtbl data-map use-cnt-m fast-p vw-ok-p st)
   (let* ((rt-name (xa-air-v-callee-name args))
          (cargs (cdr args))
          (var-p (xa-be-a64-rt-variadic-p rt-name))
@@ -2354,11 +2373,11 @@
               (and (pairp dl) (eq (car dl) 'gpr)))
             (not (xa-cmod-sandbox-p (nth 2 st))))
        (xa-be-a64-emit-vec-make-fast dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st0))
-      ((and fast-p (not need-mv-p) (not (xa-cmod-opt-size-p (nth 2 st)))
+      ((and fast-p vw-ok-p (not need-mv-p) (xa-cmod-o2-p (nth 2 st)) (not (xa-cmod-opt-size-p (nth 2 st)))
             (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1)
             (equal rt-name "rt_w1d_vec_writable"))
        (xa-be-a64-emit-vec-writable-fast t dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st0))
-      ((and fast-p (not need-mv-p) (not (xa-cmod-opt-size-p (nth 2 st)))
+      ((and fast-p vw-ok-p (not need-mv-p) (xa-cmod-o2-p (nth 2 st)) (not (xa-cmod-opt-size-p (nth 2 st)))
             (equal rt-name "rt_w1f_u8_copy_fast")
             (fx= (xa-list-len cargs) 3) (null dsts))
        (xa-be-a64-emit-u8-copy-fast64 cargs loc-map vmap fr valtbl data-map st0))
