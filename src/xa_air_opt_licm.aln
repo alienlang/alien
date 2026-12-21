@@ -2134,7 +2134,7 @@
                         (let ((nt (xa-air-mk-term "jump" (list (xa-air-bref (xa-air-v-op-arg1 tr) (list (xa-air-vop jidx))))
                                     (xa-air-term-src tm) (xa-air-term-attrs tm))))
                           (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                         (xa-air-blk-insts blk) nt (xa-air-blk-attrs blk)))))
+                                         (xa-air-blk-insts blk) nt (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))))))
                        ;; Case 2: dominated *-vec-set fast-store + cold ptw_neg chain
                        ((and (eq (xa-air-v-op-tag tr) 'blk-ref) (null (xa-air-v-op-arg2 tr))
                              (eq (xa-air-v-op-tag fr) 'blk-ref) (null (xa-air-v-op-arg2 fr)))
@@ -2149,7 +2149,7 @@
                                         (xa-air-term-src tm) (xa-air-term-attrs tm))))
                               (put (put edits tid (xa-air-ni-rw-fast-blk fblk (nth 0 finfo) jidx (nth 4 finfo)))
                                 b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                    (xa-air-blk-insts blk) nt (xa-air-blk-attrs blk))))
+                                    (xa-air-blk-insts blk) nt (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
                             edits)))
                        (t edits))))))))
       (xa-air-ni-rpo (cdr rpo) blocks blkidx pred-cnt idom valtbl join-m (put env-m b env) nedits))))

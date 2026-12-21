@@ -1623,7 +1623,8 @@
               (eq (xa-air-v-op-tag (nth 1 ta)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 ta)) 'blk-ref))
          (let* ((cn (xa-air-v-op-arg1 (nth 0 ta)))
                 (bt (xa-be-leaf-ut-cmp-bound cn t fdef p-al))
-                (bf (xa-be-leaf-ut-cmp-bound cn nil fdef p-al)))
+                (bf (if (let ((ba (vec-ref blk 6))) (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))) nil
+                      (xa-be-leaf-ut-cmp-bound cn nil fdef p-al))))
            (->> db
              (xa-be-leaf-ut-prop-edge (get bi (nth 1 (nth 1 ta))) bt cur ic)
              (xa-be-leaf-ut-prop-edge (get bi (nth 1 (nth 2 ta))) bf cur ic)
