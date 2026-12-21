@@ -51,6 +51,7 @@
     vlt-generate-password vlt-audit-health vlt-totp-interval-ok-p vlt-compute-totp-code
     vlt-b64url-encode vlt-passkey-create vlt-passkey-create-ed25519
     vlt-passkey-assert vlt-passkey-assert-ex vlt-passkey-assert-ed25519
+    vlt-store-prepare-ed25519-pub vlt-store-cache-ed25519-pub vlt-store-cached-ed25519-pub
     vlt-ssh-sign vlt-ssh-sign-ed25519)
 
   ;; Backend status: uninitialized.
@@ -108,10 +109,86 @@
     (vaultslotbackend-with-status be (STORE-UNCERTAIN)))
 
   ;; Live unlocked vault session inside dom = 18 vaultd (SecretSlot VMK wiped on lock).
-  (struct VaultUnlockedSession
+  ;; ed25519-pubs is a strictly bounded (<= 16 entries, O(1) bounded work, zero HAMT bloat in T3-Wasm)
+  ;; public-only LRU cache storing zero private key material (only 32 B pubkey + keyed SHA-256 commitment).
+  ;; Private struct encapsulates internal fields (vlt-store-cache-ed25519-pub is the public bounded-16
+  ;; insertion path while internal miss recovery and MRU promotion call pub-cache-put directly; every
+  ;; cached entry is verified against (salt32, seed32, pub32) at sign time, and pub-cache-get-n /
+  ;; pub-cache-prune cap traversal at <= 16 steps even on forged runtime vectors).
+  (struct VaultUnlockedSessionRec
     (vmk-slot cs/GcmSiv256SlotKey) (reuse-hmac-key str) (active-slot i64)
     (img abi/VaultWireImage) (img-sha256 str) (dir (list ui/VaultEntrySummary))
-    (policy abi/VaultPolicy) (wiped bool))
+    (policy abi/VaultPolicy) (wiped bool) (ed25519-pubs (list (pair i64 cs/Ed25519BoundPub))))
+  (type VaultUnlockedSession VaultUnlockedSessionRec)
+
+  ;; Backward-compatible 8-argument public constructor initializing an empty bounded Ed25519BoundPub cache.
+  (def make-vaultunlockedsession ((vmk-slot cs/GcmSiv256SlotKey) (reuse-hmac-key str) (active-slot i64)
+                                  (img abi/VaultWireImage) (img-sha256 str) (dir (list ui/VaultEntrySummary))
+                                  (policy abi/VaultPolicy) (wiped bool)) -> VaultUnlockedSession
+    (make-vaultunlockedsessionrec vmk-slot reuse-hmac-key active-slot img img-sha256 dir policy wiped nil))
+
+  ;; Return active A/B slot index (0 or 1) of an unlocked vault session.
+  (def vaultunlockedsession-active-slot ((s VaultUnlockedSession)) -> i64 (vaultunlockedsessionrec-active-slot s))
+
+  ;; Return decoded wire image held by an unlocked vault session.
+  (def vaultunlockedsession-img ((s VaultUnlockedSession)) -> abi/VaultWireImage (vaultunlockedsessionrec-img s))
+
+  ;; Return SHA-256 digest of the active slot wire image.
+  (def vaultunlockedsession-img-sha256 ((s VaultUnlockedSession)) -> str (vaultunlockedsessionrec-img-sha256 s))
+
+  ;; Return redacted directory summary list for UI views.
+  (def vaultunlockedsession-dir ((s VaultUnlockedSession)) -> (list ui/VaultEntrySummary) (vaultunlockedsessionrec-dir s))
+
+  ;; Return active AOSVP1 vault policy bound to the unlocked session.
+  (def vaultunlockedsession-policy ((s VaultUnlockedSession)) -> abi/VaultPolicy (vaultunlockedsessionrec-policy s))
+
+  ;; Return session wiped flag (true after vlt-store-lock-wipe!).
+  (def vaultunlockedsession-wiped ((s VaultUnlockedSession)) -> bool (vaultunlockedsessionrec-wiped s))
+
+  ;; True iff session flag is wiped OR the shared VMK SecretSlot has been wiped (catches retained aliases).
+  (def- session-wiped-p ((s VaultUnlockedSession)) -> bool
+    (or (vaultunlockedsessionrec-wiped s)
+        (not (cs/gcm-siv256-slot-key-live-p (vaultunlockedsessionrec-vmk-slot s)))))
+
+  ;; Strict O(1) constant ceiling on per-session Ed25519BoundPub cache entries (zero HAMT pull-in for T3-Wasm).
+  (def- ED25519-PUB-CACHE-CAP () -> i64 16)
+
+  ;; Bounded lookup (<= rem steps, strict O(16) ceiling).
+  (def- pub-cache-get-n ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64) (rem i64)) -> (? cs/Ed25519BoundPub)
+    (cond ((or (null xs) (fx<= rem 0)) nil)
+          ((fx= (car (car xs)) eid) (cdr (car xs)))
+          (t (pub-cache-get-n (cdr xs) eid (fx- rem 1)))))
+
+  ;; Look up entry eid in the bounded-16 public-only Ed25519BoundPub cache.
+  (def- pub-cache-get ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64)) -> (? cs/Ed25519BoundPub)
+    (pub-cache-get-n xs eid (ED25519-PUB-CACHE-CAP)))
+
+  ;; Bounded prune visiting at most steps nodes and retaining at most keep entries (preserves all 16 entries on LRU hit).
+  (def- pub-cache-prune ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64) (keep i64) (steps i64))
+      -> (list (pair i64 cs/Ed25519BoundPub))
+    (cond ((or (null xs) (fx<= keep 0) (fx<= steps 0)) nil)
+          ((fx= (car (car xs)) eid) (pub-cache-prune (cdr xs) eid keep (fx- steps 1)))
+          (t (cons (car xs) (pub-cache-prune (cdr xs) eid (fx- keep 1) (fx- steps 1))))))
+
+  ;; Remove entry eid from the bounded-16 public-only Ed25519BoundPub cache.
+  (def- pub-cache-del ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64)) -> (list (pair i64 cs/Ed25519BoundPub))
+    (pub-cache-prune xs eid (ED25519-PUB-CACHE-CAP) (ED25519-PUB-CACHE-CAP)))
+
+  ;; Insert or promote (eid . bp) at the MRU head of the bounded-16 LRU cache without dropping the 16th entry on hit.
+  (def- pub-cache-put ((xs (list (pair i64 cs/Ed25519BoundPub))) (eid i64) (bp cs/Ed25519BoundPub))
+      -> (list (pair i64 cs/Ed25519BoundPub))
+    (cons (cons eid bp) (pub-cache-prune xs eid (fx- (ED25519-PUB-CACHE-CAP) 1) (ED25519-PUB-CACHE-CAP))))
+
+  ;; Evict eid from the committed session's Ed25519BoundPub cache on successful update/delete.
+  (def- evict-pub-res ((r (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)) (eid i64))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
+    (match r
+      ((res/Err ce) (res/Err ce))
+      ((res/Ok p)
+       (let ((s1 (cdr p)))
+         (res/Ok (cons (car p)
+                       (vaultunlockedsessionrec-with-ed25519-pubs s1
+                         (pub-cache-del (vaultunlockedsessionrec-ed25519-pubs s1) eid))))))))
 
   ;; Result of WebAuthn resident passkey registration (CS-V5).
   (struct VaultWebAuthnCreateResult
@@ -128,13 +205,16 @@
     (total-entries i64) (weak-count i64) (reused-count i64) (legacy-totp-count i64)
     (per-entry-flags (list (pair i64 i64))))
 
-  ;; Encode 16-bit big-endian integer.
-  (def- u16-be ((v i64)) -> str (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+  ;; Encode 16-bit big-endian integer into one pre-sized buffer.
+  (def- u16-be ((v i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand (fxshr v 8) 255)) (fxand v 255))))
 
-  ;; Encode 32-bit big-endian integer.
+  ;; Encode 32-bit big-endian integer into one pre-sized buffer.
   (def- u32-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+    (let* (((s0 !strbuf) (strbuf-push-byte! (strbuf-new 4) (fxand (fxshr v 24) 255)))
+           ((s1 !strbuf) (strbuf-push-byte! s0 (fxand (fxshr v 16) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255))))
+      (strbuf-to-str (strbuf-push-byte! s2 (fxand v 255)))))
 
   ;; Allocate an n-byte all-zero byte string.
   (def- zero-bytes-loop ((n i64) (acc (list str))) -> str
@@ -273,28 +353,42 @@
   (def- entry-aad ((uuid str) (entry-id i64) (policy-ver i64)) -> str
     (cat "AOSVLT1-ENTRY" (bytes-byte 0) uuid (bytes-u64 entry-id) (bytes-u64 policy-ver)))
 
+  ;; CS-V3: Seal pre-validated canonical entry TLV bytes into VaultWireRecord; wipes dek_slot immediately.
+  (def- seal-entry-tlv ((vmk cs/GcmSiv256SlotKey) (uuid str) (entry-id i64) (policy-ver i64)
+                        (sign-count i64) (nonce12 str) (tlv str)) -> (res/Result abi/VaultWireRecord str)
+    (match (derive-and-seal vmk (entry-dek-domain entry-id policy-ver sign-count) nonce12
+                            (entry-aad uuid entry-id policy-ver) tlv "dek derive" "entry seal")
+      ((res/Err e) (res/Err e))
+      ((res/Ok ct) (res/Ok (abi/make-vaultwirerecord entry-id policy-ver sign-count nonce12 ct)))))
+
   ;; CS-V3: Seal one VaultPlainEntry into VaultWireRecord; wipes dek_slot immediately.
   (def- seal-entry-record ((vmk cs/GcmSiv256SlotKey) (uuid str) (entry-id i64) (policy-ver i64)
                            (sign-count i64) (nonce12 str) (ent abi/VaultPlainEntry))
       -> (res/Result abi/VaultWireRecord str)
     (match (abi/vlt-encode-entry-tlv ent)
       ((res/Err e) (res/Err e))
-      ((res/Ok tlv)
-       (match (derive-and-seal vmk (entry-dek-domain entry-id policy-ver sign-count) nonce12
-                               (entry-aad uuid entry-id policy-ver) tlv "dek derive" "entry seal")
-         ((res/Err e) (res/Err e))
-         ((res/Ok ct) (res/Ok (abi/make-vaultwirerecord entry-id policy-ver sign-count nonce12 ct)))))))
+      ((res/Ok tlv) (seal-entry-tlv vmk uuid entry-id policy-ver sign-count nonce12 tlv))))
 
-  ;; CS-V3: Open one VaultWireRecord into VaultPlainEntry; wipes dek_slot immediately.
-  (def- open-entry-record ((vmk cs/GcmSiv256SlotKey) (uuid str) (rec abi/VaultWireRecord))
-      -> (res/Result abi/VaultPlainEntry str)
+  ;; CS-V3: Open one VaultWireRecord returning BOTH decoded VaultPlainEntry and its canonical TLV bytes.
+  (def- open-entry-record-tlv ((vmk cs/GcmSiv256SlotKey) (uuid str) (rec abi/VaultWireRecord))
+      -> (res/Result (pair abi/VaultPlainEntry str) str)
     (let ((eid (abi/vaultwirerecord-entry-id rec)) (pv (abi/vaultwirerecord-policy-ver rec))
           (sc (abi/vaultwirerecord-sign-count rec)))
       (match (derive-and-open vmk (entry-dek-domain eid pv sc) (abi/vaultwirerecord-nonce rec)
                               (entry-aad uuid eid pv) (abi/vaultwirerecord-ct rec)
                               "dek derive" "ERR_CORRUPT: entry AEAD authentication failed")
         ((res/Err e) (res/Err e))
-        ((res/Ok tlv) (abi/vlt-decode-entry-tlv tlv)))))
+        ((res/Ok tlv)
+         (match (abi/vlt-decode-entry-tlv tlv)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ent) (res/Ok (cons ent tlv))))))))
+
+  ;; CS-V3: Open one VaultWireRecord into VaultPlainEntry; wipes dek_slot immediately.
+  (def- open-entry-record ((vmk cs/GcmSiv256SlotKey) (uuid str) (rec abi/VaultWireRecord))
+      -> (res/Result abi/VaultPlainEntry str)
+    (match (open-entry-record-tlv vmk uuid rec)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (res/Ok (car p)))))
 
   ;; CS-V4: Encrypt dir_pt under ephemeral dir_slot and wipe immediately.
   (def- seal-dir-ct ((vmk cs/GcmSiv256SlotKey) (uuid str) (vault-gen i64) (dir-nonce str)
@@ -313,14 +407,17 @@
       ((res/Err e) (res/Err e))
       ((res/Ok dpt) (abi/vlt-decode-dir-pt dpt))))
 
-  ;; Single-pass record serialization + per-record SHA-256 hashing.
+  ;; Single-pass record serialization + per-record SHA-256 hashing directly into two pre-sized !strbufs.
   (def- encode-records-and-hashes-loop ((recs (list abi/VaultWireRecord))
-                                        (h-acc (list str)) (b-acc (list str))) -> (res/Result (pair str str) str)
+                                        (h-sb !strbuf) (b-sb !strbuf)) -> (res/Result (pair str str) str)
     (if (null recs)
-      (res/Ok (cons (bytes-concat (reverse h-acc)) (bytes-concat (reverse b-acc))))
+      (res/Ok (cons (strbuf-to-str h-sb) (strbuf-to-str b-sb)))
       (match (abi/vlt-encode-record (car recs))
         ((res/Err e) (res/Err e))
-        ((res/Ok rb) (encode-records-and-hashes-loop (cdr recs) (cons (cr/sha256 rb) h-acc) (cons rb b-acc))))))
+        ((res/Ok rb)
+         (let* (((h1 !strbuf) (strbuf-push-str! h-sb (cr/sha256 rb)))
+                ((b1 !strbuf) (strbuf-push-str! b-sb rb)))
+           (encode-records-and-hashes-loop (cdr recs) h1 b1))))))
 
   ;; CS-V4: Compute 16-byte SecretSlot-native header_tag directly from pre-encoded canonical hdr/dir/rec hashes.
   (def- compute-header-tag-raw ((vmk cs/GcmSiv256SlotKey) (hnonce str)
@@ -544,21 +641,23 @@
                 ((res/Ok rhmac)
                  (res/Ok (make-vaultunlockedsession vslot rhmac sl img (vaultstoreanchor-img-sha256 anc) rows pol nil)))))))))))
 
-  ;; Wipe VMK SecretSlot and ephemeral reuse HMAC key on lock / cancel / rotation.
+  ;; Wipe the shared VMK SecretSlot in place (causing all retained session aliases to fail closed via
+  ;; session-wiped-p) and drop reuse-hmac-key, dir, and ed25519-pubs references from the returned session.
   (def vlt-store-lock-wipe! ((sess VaultUnlockedSession)) -> VaultUnlockedSession
-    (let ((_w (cs/gcm-siv256-slot-key-wipe! (vaultunlockedsession-vmk-slot sess))))
-      (vaultunlockedsession-with-wiped
-        (vaultunlockedsession-with-dir (vaultunlockedsession-with-reuse-hmac-key sess "") nil)
-        t)))
+    (let ((_w (cs/gcm-siv256-slot-key-wipe! (vaultunlockedsessionrec-vmk-slot sess))))
+      (make-vaultunlockedsession
+        (vaultunlockedsessionrec-vmk-slot sess) "" (vaultunlockedsessionrec-active-slot sess)
+        (vaultunlockedsessionrec-img sess) (vaultunlockedsessionrec-img-sha256 sess) nil
+        (vaultunlockedsessionrec-policy sess) t)))
 
   ;; True iff the unlocked session has not been locked/wiped (vmk_slot still live).
   (def vlt-store-session-slot-live-p ((sess VaultUnlockedSession)) -> bool
-    (not (vaultunlockedsession-wiped sess)))
+    (not (session-wiped-p sess)))
 
-  ;; Ensure session is live (not wiped) and backend is STORE-READY.
+  ;; Ensure session is live (not wiped, VMK SecretSlot live) and backend is STORE-READY.
   (def- check-live-session ((be VaultSlotBackend) (sess VaultUnlockedSession)) -> (res/Result bool str)
     (cond
-      ((vaultunlockedsession-wiped sess) (res/Err "ERR_STATE: vault session locked/wiped"))
+      ((session-wiped-p sess) (res/Err "ERR_STATE: vault session locked/wiped"))
       ((not (fx= (vaultslotbackend-status be) (STORE-READY))) (res/Err "ERR_STATE: vault backend not STORE-READY"))
       (t (res/Ok t))))
 
@@ -576,7 +675,7 @@
           ((res/Ok n24)
            (let* ((hnonce (sub n24 0 12)) (dnonce (sub n24 12 24)) (new-gen (fx+ old-gen 1))
                   (new-audit (cr/sha256 (cat (abi/vaultheader-audit-head oh) audit-tag)))
-                  (vslot (vaultunlockedsession-vmk-slot sess)))
+                  (vslot (vaultunlockedsessionrec-vmk-slot sess)))
              (match (seal-dir-ct vslot (abi/vaultheader-vault-uuid oh) new-gen dnonce rows)
                ((res/Err e) (ce-err be sess e))
                ((res/Ok dct)
@@ -589,7 +688,7 @@
                   (match (abi/vlt-canonical-hdr-bytes nh)
                     ((res/Err e) (ce-err be sess e))
                     ((res/Ok hb)
-                     (match (encode-records-and-hashes-loop recs nil nil)
+                     (match (encode-records-and-hashes-loop recs (strbuf-new (fx* (len recs) 32)) (strbuf-new (fx* (len recs) 320)))
                        ((res/Err e) (ce-err be sess e))
                        ((res/Ok rh-rb)
                         (match (compute-header-tag-raw vslot hnonce hb dct (car rh-rb))
@@ -624,14 +723,14 @@
                         (make-vaultstoreanchor next-sl new-gen new-dig)) 0)))
            (res/Err (make-vaultstorecommiterr be2 sess t "ERR_STATE: STORE-UNCERTAIN (post-anchor)"))))
         (t
-         (let ((be2 (vaultslotbackend-with-anchor
-                      (vaultslotbackend-with-status (backend-write-slot be next-sl raw) (STORE-READY))
-                      (make-vaultstoreanchor next-sl new-gen new-dig)))
-               (nsess (vaultunlockedsession-with-wiped
-                        (vaultunlockedsession-with-dir
-                          (vaultunlockedsession-with-img-sha256
-                            (vaultunlockedsession-with-img
-                              (vaultunlockedsession-with-active-slot sess next-sl) nimg) new-dig) rows) nil)))
+         (let ((be2 (make-vaultslotbackend (STORE-READY) (make-vaultstoreanchor next-sl new-gen new-dig)
+                      (if (fx= next-sl 0) raw (vaultslotbackend-slot0 be))
+                      (if (fx= next-sl 1) raw (vaultslotbackend-slot1 be))
+                      (vaultslotbackend-vault-uuid be) mode))
+               (nsess (make-vaultunlockedsessionrec
+                        (vaultunlockedsessionrec-vmk-slot sess) (vaultunlockedsessionrec-reuse-hmac-key sess)
+                        next-sl nimg new-dig rows (vaultunlockedsessionrec-policy sess) nil
+                        (vaultunlockedsessionrec-ed25519-pubs sess))))
            (res/Ok (cons be2 nsess)))))))
 
   ;; Thin string-error adapter around commit-ab-cas-ex for internal callers that propagate str.
@@ -746,7 +845,7 @@
            (old-gen (abi/vaultheader-vault-gen oh)))
       (if (fx>= old-gen (ui/VLT-MAX-ID))
         (ce-err be sess "ERR_LIMIT: vault_gen exhausted")
-        (match (reencrypt-records-loop (vaultunlockedsession-vmk-slot sess) nvslot uuid
+        (match (reencrypt-records-loop (vaultunlockedsessionrec-vmk-slot sess) nvslot uuid
                                        (abi/vaultwireimage-records oimg) rng nil)
           ((res/Err e) (ce-err be sess e))
           ((res/Ok nrecs)
@@ -788,7 +887,7 @@
 
   ;; Return redacted directory summaries for UI list views (no secrets).
   (def vlt-store-list-entries ((sess VaultUnlockedSession)) -> (res/Result (list ui/VaultEntrySummary) str)
-    (if (vaultunlockedsession-wiped sess) (res/Err "ERR_STATE: vault locked") (res/Ok (vaultunlockedsession-dir sess))))
+    (if (session-wiped-p sess) (res/Err "ERR_STATE: vault locked") (res/Ok (vaultunlockedsession-dir sess))))
 
   ;; Find outer record by entry_id.
   (def- find-record ((recs (list abi/VaultWireRecord)) (eid i64)) -> (? abi/VaultWireRecord)
@@ -797,15 +896,9 @@
   ;; Open ONE authenticated entry record directly (never trusts dir_pt alone; CS-V4).
   (def vlt-store-open-entry ((sess VaultUnlockedSession) (eid i64))
       -> (res/Result (pair abi/VaultWireRecord abi/VaultPlainEntry) str)
-    (if (vaultunlockedsession-wiped sess)
-      (res/Err "ERR_STATE: vault locked")
-      (let* ((img (vaultunlockedsession-img sess)) (rec (find-record (abi/vaultwireimage-records img) eid)))
-        (if (null rec)
-          (res/Err "ERR_NOENT: entry not found")
-          (match (open-entry-record (vaultunlockedsession-vmk-slot sess)
-                                    (abi/vaultheader-vault-uuid (abi/vaultwireimage-hdr img)) rec)
-            ((res/Err e) (res/Err e))
-            ((res/Ok ent) (res/Ok (cons rec ent))))))))
+    (match (open-entry-with-tlv sess eid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ret) (res/Ok (cons (car ret) (car (cdr ret)))))))
 
   ;; Create a new entry preserving authoritative STORE-UNCERTAIN backend on indeterminate CAS.
   (def vlt-store-create-entry-ex ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -823,7 +916,7 @@
             (match (rng-exact rng 12 (cat "create-n12:" (bytes-u64 eid)))
               ((res/Err e) (ce-err be sess e))
               ((res/Ok n12)
-               (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
+               (match (seal-entry-record (vaultunlockedsessionrec-vmk-slot sess)
                                          (abi/vaultheader-vault-uuid hdr) eid 1 0 n12 ent)
                  ((res/Err e) (ce-err be sess e))
                  ((res/Ok nrec)
@@ -896,7 +989,7 @@
            ((and (not meta-only) (fx>= expected-policy-ver (ui/VLT-MAX-ID)))
             (ce-err be sess "ERR_LIMIT: policy_ver exhausted"))
            (t
-            (match (open-entry-record (vaultunlockedsession-vmk-slot sess) (abi/vaultheader-vault-uuid hdr) old)
+            (match (open-entry-record (vaultunlockedsessionrec-vmk-slot sess) (abi/vaultheader-vault-uuid hdr) old)
               ((res/Err e) (ce-err be sess e))
               ((res/Ok old-ent)
                (cond
@@ -911,15 +1004,17 @@
                                                   (bytes-u64 (abi/vaultheader-vault-gen hdr))))
                       ((res/Err e) (ce-err be sess e))
                       ((res/Ok n12)
-                       (match (seal-entry-record (vaultunlockedsession-vmk-slot sess) (abi/vaultheader-vault-uuid hdr)
+                       (match (seal-entry-record (vaultunlockedsessionrec-vmk-slot sess) (abi/vaultheader-vault-uuid hdr)
                                                  eid new-pv (abi/vaultwirerecord-sign-count old) n12 ent)
                          ((res/Err e) (ce-err be sess e))
                          ((res/Ok nrec)
-                          (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
-                                            (replace-record recs eid nrec nil)
-                                            (replace-summary (vaultunlockedsession-dir sess) eid
-                                                             (summary-of-entry eid new-pv ent) nil)
-                                            (cat "UPD:" (bytes-u64 eid) ":" (bytes-u64 new-pv)) rng))))))))))))))))
+                          (evict-pub-res
+                            (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
+                                              (replace-record recs eid nrec nil)
+                                              (replace-summary (vaultunlockedsession-dir sess) eid
+                                                               (summary-of-entry eid new-pv ent) nil)
+                                              (cat "UPD:" (bytes-u64 eid) ":" (bytes-u64 new-pv)) rng)
+                            eid))))))))))))))))
 
   ;; Update an existing entry checking exact base policy_ver and carrying forward live sign_count.
   (def vlt-store-update-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -957,9 +1052,12 @@
            ((null old) (ce-err be sess "ERR_NOENT: entry not found"))
            ((not (fx= (abi/vaultwirerecord-policy-ver old) expected-policy-ver))
             (ce-err be sess "ERR_CONFLICT: stale base policy_ver"))
-           (t (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
+           (t
+            (evict-pub-res
+              (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
                                 (remove-record recs eid nil) (remove-summary (vaultunlockedsession-dir sess) eid nil)
-                                (cat "DEL:" (bytes-u64 eid)) rng)))))))
+                                (cat "DEL:" (bytes-u64 eid)) rng)
+              eid)))))))
 
   ;; Delete an entry checking exact expected policy_ver; preserves monotonic next_entry_id.
   (def vlt-store-delete-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -1051,11 +1149,11 @@
 
   ;; CS-V8: Perform RAM-only health and password reuse audit using session's ephemeral HMAC key.
   (def vlt-audit-health ((sess VaultUnlockedSession)) -> (res/Result VaultHealthReport str)
-    (if (vaultunlockedsession-wiped sess)
+    (if (session-wiped-p sess)
       (res/Err "ERR_STATE: vault locked")
       (let* ((img (vaultunlockedsession-img sess)) (uuid (abi/vaultheader-vault-uuid (abi/vaultwireimage-hdr img))))
-        (match (audit-collect-loop (vaultunlockedsession-vmk-slot sess) uuid
-                                   (vaultunlockedsession-reuse-hmac-key sess)
+        (match (audit-collect-loop (vaultunlockedsessionrec-vmk-slot sess) uuid
+                                   (vaultunlockedsessionrec-reuse-hmac-key sess)
                                    (abi/vaultwireimage-records img) nil nil)
           ((res/Err e) (res/Err e))
           ((res/Ok p) (res/Ok (audit-fold-loop (car p) (cdr p) 0 0 0 nil)))))))
@@ -1086,31 +1184,37 @@
                   ((fx= alg (abi/VLT-TOTP-LEGACY)) (wa/totp-sha1 seed now-sec per dig))
                   (t (res/Err "ERR_FORMAT: unknown totp_alg"))))))))))
 
-  ;; Encode bytes b[i..n) into unpadded RFC 4648 base64url chunks.
-  (def- b64u-loop ((alpha str) (b str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Encode bytes b[i..n) directly into one pre-sized !strbuf as unpadded RFC 4648 base64url.
+  (def- b64u-loop ((alpha str) (b str) (i i64) (n i64) (sb !strbuf)) -> str
     (let ((rem (fx- n i)))
       (cond
-        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx<= rem 0) (strbuf-to-str sb))
         ((fx>= rem 3)
-         (let ((x (fxor (fxor (fxshl (byte b i) 16) (fxshl (byte b (fx+ i 1)) 8)) (byte b (fx+ i 2)))))
-           (b64u-loop alpha b (fx+ i 3) n
-             (cons (cat (bytes-byte (byte alpha (fxand (fxshr x 18) 63)))
-                        (bytes-byte (byte alpha (fxand (fxshr x 12) 63)))
-                        (bytes-byte (byte alpha (fxand (fxshr x 6) 63)))
-                        (bytes-byte (byte alpha (fxand x 63)))) acc))))
+         (let* ((x (fxor (fxor (fxshl (byte b i) 16) (fxshl (byte b (fx+ i 1)) 8)) (byte b (fx+ i 2))))
+                ((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr x 18) 63))))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (byte alpha (fxand (fxshr x 12) 63))))
+                ((s3 !strbuf) (strbuf-push-byte! s2 (byte alpha (fxand (fxshr x 6) 63))))
+                ((s4 !strbuf) (strbuf-push-byte! s3 (byte alpha (fxand x 63)))))
+           (b64u-loop alpha b (fx+ i 3) n s4)))
         ((fx= rem 2)
-         (let ((x (fxor (fxshl (byte b i) 16) (fxshl (byte b (fx+ i 1)) 8))))
-           (bytes-concat (reverse (cons (cat (bytes-byte (byte alpha (fxand (fxshr x 18) 63)))
-                                             (bytes-byte (byte alpha (fxand (fxshr x 12) 63)))
-                                             (bytes-byte (byte alpha (fxand (fxshr x 6) 63)))) acc)))))
+         (let* ((x (fxor (fxshl (byte b i) 16) (fxshl (byte b (fx+ i 1)) 8)))
+                ((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr x 18) 63))))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (byte alpha (fxand (fxshr x 12) 63))))
+                ((s3 !strbuf) (strbuf-push-byte! s2 (byte alpha (fxand (fxshr x 6) 63)))))
+           (strbuf-to-str s3)))
         (t
-         (let ((x (fxshl (byte b i) 16)))
-           (bytes-concat (reverse (cons (cat (bytes-byte (byte alpha (fxand (fxshr x 18) 63)))
-                                             (bytes-byte (byte alpha (fxand (fxshr x 12) 63)))) acc))))))))
+         (let* ((x (fxshl (byte b i) 16))
+                ((s1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxand (fxshr x 18) 63))))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (byte alpha (fxand (fxshr x 12) 63)))))
+           (strbuf-to-str s2))))))
 
-  ;; Base64url (RFC 4648 Section 5, unpadded) encoder for WebAuthn clientDataJSON challenges.
+  ;; Base64url (RFC 4648 Section 5, unpadded) encoder for WebAuthn clientDataJSON challenges (64 MiB output cap).
   (def vlt-b64url-encode ((b str)) -> str
-    (b64u-loop "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" b 0 (len b) nil))
+    (let* ((n (len b)) (out-len (fx/ (fx+ (fx* n 4) 2) 3)))
+      (if (fx> out-len 67108864)
+        (error "String length limit exceeded (limit 67108864 bytes)\n")
+        (b64u-loop "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                   b 0 n (strbuf-new out-len)))))
 
   ;; Encode canonical CBOR byte-string header (major type 2).
   (def- cbor-bstr ((b str)) -> str
@@ -1142,23 +1246,33 @@
         ((res/Err e) (res/Err e))
         ((res/Ok sc) (if (p256/p256-scalar-ok? sc) (res/Ok sc) (gen-p256-scalar rng ctx (fx- tries 1)))))))
 
-  ;; Generate Ed25519 passkey material (seed, pub32, cose-pub) without touching P-256 (preserves T3-Wasm DCE).
-  (def- gen-ed25519-material ((ctx str) (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair str (pair str str)) str)
+  ;; Derive Ed25519 (pub32 . opt-bound-pub) from seed; uses bound cache when rhk is 32 B, else uncached fallback.
+  (def- derive-ed25519-pub-opt ((rhk str) (seed str)) -> (res/Result (pair str (? cs/Ed25519BoundPub)) str)
+    (if (fx= (len rhk) 32)
+      (match (cs/ed25519-bind-pub rhk seed)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+        ((res/Ok bp) (res/Ok (cons (cs/ed25519-bound-pub-bytes bp) bp))))
+      (match (cs/ed25519-sign-key seed)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+        ((res/Ok sk) (res/Ok (cons (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk)) nil))))))
+
+  ;; Generate Ed25519 passkey material (seed, (pub32, (cose-pub, opt-bound-pub))) without touching P-256.
+  (def- gen-ed25519-material ((rhk str) (ctx str) (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair str (pair str (pair str (? cs/Ed25519BoundPub)))) str)
     (match (rng-exact rng 32 (cat "ed25519:" ctx))
       ((res/Err e) (res/Err e))
       ((res/Ok seed)
-       (match (cs/ed25519-sign-key seed)
-         ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
-         ((res/Ok sk)
-          (let ((pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))))
-            (res/Ok (cons seed (cons pub (cose-pub-key-ed25519 pub))))))))))
+       (match (derive-ed25519-pub-opt rhk seed)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pbp)
+          (let ((pub (car pbp)))
+            (res/Ok (cons seed (cons pub (cons (cose-pub-key-ed25519 pub) (cdr pbp)))))))))))
 
-  ;; Generate keypair bytes (priv32, pub-raw, cose-pub) for passkey_alg 1 (Ed25519) or 2 (P-256).
-  (def- gen-passkey-material ((alg i64) (ctx str) (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair str (pair str str)) str)
+  ;; Generate keypair bytes (priv32, (pub-raw, (cose-pub, opt-bound-pub))) for passkey_alg 1 (Ed25519) or 2 (P-256).
+  (def- gen-passkey-material ((rhk str) (alg i64) (ctx str) (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair str (pair str (pair str (? cs/Ed25519BoundPub)))) str)
     (cond
-      ((fx= alg (abi/VLT-PK-ED25519)) (gen-ed25519-material ctx rng))
+      ((fx= alg (abi/VLT-PK-ED25519)) (gen-ed25519-material rhk ctx rng))
       ((fx= alg (abi/VLT-PK-ES256))
        (match (gen-p256-scalar rng ctx 32)
          ((res/Err e) (res/Err e))
@@ -1167,7 +1281,7 @@
             ((res/Err e) (res/Err (cat "ERR_CRYPTO: p256: " e)))
             ((res/Ok sk)
              (let ((pub (p256/p256-verify-key-bytes (p256/p256-verify-key-of sk))))
-               (res/Ok (cons priv (cons pub (cose-pub-key-p256 pub))))))))))
+               (res/Ok (cons priv (cons pub (cons (cose-pub-key-p256 pub) nil))))))))))
       (t (res/Err "ERR_ARG: passkey_alg must be 1 (Ed25519) or 2 (P-256)"))))
 
   ;; True iff active policy enables dev-loopback origins.
@@ -1185,27 +1299,31 @@
           (and (has-dot-loop rp-id 0 nr) (fx> nh (fx+ nr 1))
                (fx= (byte host (fx- nh (fx+ nr 1))) 46) (equal (sub host (fx- nh nr) nh) rp-id)))))
 
-  ;; Validate origin + rp_id and draw 32-byte credential ID for passkey enrollment (zero P-256 ref).
+  ;; Validate live session (including shared VMK slot), origin + rp_id, and draw 32-byte credential ID (zero P-256 ref).
   (def- passkey-create-prep ((sess VaultUnlockedSession) (label str) (origin-str str) (rp-id str)
                              (now-ms i64) (rng (fn (i64 str) (res/Result str str)))) -> (res/Result (pair str str) str)
-    (let ((dev-lb (policy-dev-loopback-p sess)))
-      (match (abi/vlt-origin-parse origin-str dev-lb)
-        ((res/Err e) (res/Err e))
-        ((res/Ok org)
-         (if (not (and (or (abi/vlt-host-dns-valid-p rp-id) (and dev-lb (equal rp-id "127.0.0.1")))
-                       (rp-id-matches-host-p rp-id (abi/vaultorigin-host org))))
-           (res/Err "ERR_ARG: invalid or mismatched rp_id")
-           (match (rng-exact rng 32 (cat "pk-cred:" rp-id ":" label ":" (bytes-u64 now-ms)))
-             ((res/Err e) (res/Err e))
-             ((res/Ok cred-id) (res/Ok (cons (abi/vlt-origin-display org) cred-id)))))))))
+    (if (session-wiped-p sess)
+      (res/Err "ERR_STATE: vault session locked/wiped")
+      (let ((dev-lb (policy-dev-loopback-p sess)))
+        (match (abi/vlt-origin-parse origin-str dev-lb)
+          ((res/Err e) (res/Err e))
+          ((res/Ok org)
+           (if (not (and (or (abi/vlt-host-dns-valid-p rp-id) (and dev-lb (equal rp-id "127.0.0.1")))
+                         (rp-id-matches-host-p rp-id (abi/vaultorigin-host org))))
+             (res/Err "ERR_ARG: invalid or mismatched rp_id")
+             (match (rng-exact rng 32 (cat "pk-cred:" rp-id ":" label ":" (bytes-u64 now-ms)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok cred-id) (res/Ok (cons (abi/vlt-origin-display org) cred-id))))))))))
 
   ;; Persist generated passkey material and build attestationObject (zero P-256 ref).
   (def- passkey-create-commit ((be VaultSlotBackend) (sess VaultUnlockedSession)
                                (label str) (username str) (disp-org str) (rp-id str) (cred-id str)
                                (user-handle str) (passkey-alg i64) (delegable bool) (now-ms i64)
-                               (mat (pair str (pair str str))) (rng (fn (i64 str) (res/Result str str))))
+                               (mat (pair str (pair str (pair str (? cs/Ed25519BoundPub)))))
+                               (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair (pair VaultWebAuthnCreateResult VaultSlotBackend) VaultUnlockedSession) str)
-    (let* ((priv32 (car mat)) (pub-raw (car (cdr mat))) (cose (cdr (cdr mat)))
+    (let* ((priv32 (car mat)) (pub-raw (car (cdr mat))) (cose-bp (cdr (cdr mat)))
+           (cose (car cose-bp)) (bp (cdr cose-bp))
            (ent (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY) 3 (if delegable 1 0)
                   0 0 now-ms 0 0 0 passkey-alg 0 0 0 0 0 label username disp-org "" rp-id cred-id user-handle priv32)))
       (match (vlt-store-create-entry be sess ent rng)
@@ -1213,8 +1331,10 @@
         ((res/Ok created)
          (let* ((eid (car (car created))) (attested (cat (zero-bytes 16) (u16-be (len cred-id)) cred-id cose))
                 (auth-data (cat (cr/sha256 rp-id) (bytes-byte 65) (u32-be 0) attested))
-                (cres (make-vaultwebauthncreateresult eid cred-id pub-raw cose attested (build-attestation-object auth-data))))
-           (res/Ok (cons (cons cres (cdr (car created))) (cdr created))))))))
+                (cres (make-vaultwebauthncreateresult eid cred-id pub-raw cose attested (build-attestation-object auth-data)))
+                (s1 (cdr created))
+                (s2 (if (null bp) s1 (vlt-store-cache-ed25519-pub s1 eid bp))))
+           (res/Ok (cons (cons cres (cdr (car created))) s2)))))))
 
   ;; CS-V5: Enroll a resident WebAuthn Passkey (sign_count=0, UP=1/AT=1/UV=0) & commit durably.
   (def vlt-passkey-create ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -1225,7 +1345,7 @@
     (match (passkey-create-prep sess label origin-str rp-id now-ms rng)
       ((res/Err e) (res/Err e))
       ((res/Ok oc)
-       (match (gen-passkey-material passkey-alg (cdr oc) rng)
+       (match (gen-passkey-material (vaultunlockedsessionrec-reuse-hmac-key sess) passkey-alg (cdr oc) rng)
          ((res/Err e) (res/Err e))
          ((res/Ok mat)
           (passkey-create-commit be sess label username (car oc) rp-id (cdr oc)
@@ -1240,24 +1360,70 @@
     (match (passkey-create-prep sess label origin-str rp-id now-ms rng)
       ((res/Err e) (res/Err e))
       ((res/Ok oc)
-       (match (gen-ed25519-material (cdr oc) rng)
+       (match (gen-ed25519-material (vaultunlockedsessionrec-reuse-hmac-key sess) (cdr oc) rng)
          ((res/Err e) (res/Err e))
          ((res/Ok mat)
           (passkey-create-commit be sess label username (car oc) rp-id (cdr oc)
                                  user-handle (abi/VLT-PK-ED25519) delegable now-ms mat rng))))))
 
+  ;; Derive, cache (public-only Ed25519BoundPub when rhk is 32 B), and sign with Ed25519 seed on miss/mismatch.
+  (def- bind-and-sign-ed25519 ((sess VaultUnlockedSession) (eid i64) (rhk str)
+                               (pubs (list (pair i64 cs/Ed25519BoundPub))) (priv32 str) (sig-base str))
+      -> (res/Result (pair str VaultUnlockedSession) str)
+    (if (fx= (len rhk) 32)
+      (match (cs/ed25519-bind-pub rhk priv32)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+        ((res/Ok bp)
+         (match (cs/sign-ed25519-bound bp rhk priv32 sig-base)
+           ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+           ((res/Ok sig)
+            (res/Ok (cons sig (vaultunlockedsessionrec-with-ed25519-pubs sess (pub-cache-put pubs eid bp))))))))
+      (match (cs/ed25519-sign-key priv32)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+        ((res/Ok sk) (res/Ok (cons (cs/sign-ed25519 sk sig-base) sess))))))
+
+  ;; Sign sig-base with Ed25519 seed priv32 reusing session's bounded-16 LRU public-only Ed25519BoundPub cache.
+  ;; Avoids rebuilding the cache list on hit when eid is already at the MRU head; promotes to MRU head otherwise.
+  (def- sign-ed25519-with-session ((sess VaultUnlockedSession) (eid i64) (priv32 str) (sig-base str))
+      -> (res/Result (pair str VaultUnlockedSession) str)
+    (let* ((rhk (vaultunlockedsessionrec-reuse-hmac-key sess))
+           (pubs (vaultunlockedsessionrec-ed25519-pubs sess))
+           (cached (pub-cache-get pubs eid)))
+      (if (not (null cached))
+        (match (cs/sign-ed25519-bound cached rhk priv32 sig-base)
+          ((res/Ok sig)
+           (if (and (not (null pubs)) (fx= (car (car pubs)) eid))
+             (res/Ok (cons sig sess))
+             (res/Ok (cons sig (vaultunlockedsessionrec-with-ed25519-pubs sess (pub-cache-put pubs eid cached))))))
+          ((res/Err _e) (bind-and-sign-ed25519 sess eid rhk pubs priv32 sig-base)))
+        (bind-and-sign-ed25519 sess eid rhk pubs priv32 sig-base))))
+
   ;; Sign raw sig_base via Ed25519 (COSE -8) or P-256 low-S ASN.1 DER (COSE -7).
-  (def- sign-passkey-payload ((alg i64) (priv32 str) (sig-base str)) -> (res/Result str str)
+  (def- sign-passkey-payload ((sess VaultUnlockedSession) (eid i64) (alg i64) (priv32 str) (sig-base str))
+      -> (res/Result (pair str VaultUnlockedSession) str)
     (cond
-      ((fx= alg (abi/VLT-PK-ED25519))
-       (match (cs/ed25519-sign-key priv32)
-         ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
-         ((res/Ok sk) (res/Ok (cs/sign-ed25519 sk sig-base)))))
+      ((fx= alg (abi/VLT-PK-ED25519)) (sign-ed25519-with-session sess eid priv32 sig-base))
       ((fx= alg (abi/VLT-PK-ES256))
        (match (p256/p256-sign-key priv32)
          ((res/Err e) (res/Err (cat "ERR_CRYPTO: p256: " e)))
-         ((res/Ok sk) (p256/sign-p256-der sk sig-base))))
+         ((res/Ok sk)
+          (match (p256/sign-p256-der sk sig-base)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sig) (res/Ok (cons sig sess)))))))
       (t (res/Err "ERR_FORMAT: unsupported passkey_alg"))))
+
+  ;; Open ONE authenticated entry record returning (rec, (ent, canonical-tlv)) without re-encoding on re-seal.
+  (def- open-entry-with-tlv ((sess VaultUnlockedSession) (eid i64))
+      -> (res/Result (pair abi/VaultWireRecord (pair abi/VaultPlainEntry str)) str)
+    (if (session-wiped-p sess)
+      (res/Err "ERR_STATE: vault locked")
+      (let* ((img (vaultunlockedsessionrec-img sess)) (rec (find-record (abi/vaultwireimage-records img) eid)))
+        (if (null rec)
+          (res/Err "ERR_NOENT: entry not found")
+          (match (open-entry-record-tlv (vaultunlockedsessionrec-vmk-slot sess)
+                                        (abi/vaultheader-vault-uuid (abi/vaultwireimage-hdr img)) rec)
+            ((res/Err e) (res/Err e))
+            ((res/Ok et) (res/Ok (cons rec et))))))))
 
   ;; Validate assertion preconditions, commit sign_count+1 via A/B CAS, and return (be1, s1, ent, new-sc, ad, cdj, cdh).
   ;; Pure of P-256 so vlt-passkey-assert-ed25519 stays slim for T3-Wasm DCE.
@@ -1277,10 +1443,11 @@
           (match (abi/vlt-origin-parse origin-str (policy-dev-loopback-p sess))
             ((res/Err e) (ce-err be sess e))
             ((res/Ok org)
-             (match (vlt-store-open-entry sess eid)
+             (match (open-entry-with-tlv sess eid)
                ((res/Err e) (ce-err be sess e))
-               ((res/Ok re)
-                (let* ((rec (car re)) (ent (cdr re)) (disp-org (abi/vlt-origin-display org))
+               ((res/Ok ret)
+                (let* ((rec (car ret)) (ent (car (cdr ret))) (tlv (cdr (cdr ret)))
+                       (disp-org (abi/vlt-origin-display org))
                        (sc (abi/vaultwirerecord-sign-count rec)) (pv (abi/vaultwirerecord-policy-ver rec))
                        (img (vaultunlockedsession-img sess)) (hdr (abi/vaultwireimage-hdr img)))
                   (cond
@@ -1298,8 +1465,8 @@
                        (match (rng-exact rng 12 (cat "pk-n12:" (bytes-u64 eid) ":" (bytes-u32 new-sc)))
                          ((res/Err e) (ce-err be sess e))
                          ((res/Ok n12)
-                          (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
-                                                    (abi/vaultheader-vault-uuid hdr) eid pv new-sc n12 ent)
+                          (match (seal-entry-tlv (vaultunlockedsessionrec-vmk-slot sess)
+                                                 (abi/vaultheader-vault-uuid hdr) eid pv new-sc n12 tlv)
                             ((res/Err e) (ce-err be sess e))
                             ((res/Ok nrec)
                              (match (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
@@ -1324,10 +1491,11 @@
       ((res/Ok committed)
        (let* ((p (car committed)) (ec (car (cdr committed))) (ent (car ec)) (new-sc (cdr ec))
               (pl (cdr (cdr committed))) (ad (car pl)) (cdj (car (cdr pl))) (cdh (cdr (cdr pl))))
-         (match (sign-passkey-payload (abi/vaultplainentry-passkey-alg ent) (abi/vaultplainentry-secret ent) (cat ad cdh))
+         (match (sign-passkey-payload (cdr p) eid (abi/vaultplainentry-passkey-alg ent)
+                                      (abi/vaultplainentry-secret ent) (cat ad cdh))
            ((res/Err e) (ce-err (car p) (cdr p) e))
-           ((res/Ok sig)
-            (res/Ok (cons (cons (make-vaultwebauthnassertresult eid new-sc ad cdj cdh sig) (car p)) (cdr p)))))))))
+           ((res/Ok ss)
+            (res/Ok (cons (cons (make-vaultwebauthnassertresult eid new-sc ad cdj cdh (car ss)) (car p)) (cdr ss)))))))))
 
   ;; CS-V5: WebAuthn assertion -- refuses UV=required, commits sign_count+1 FIRST, then signs.
   (def vlt-passkey-assert ((be VaultSlotBackend) (sess VaultUnlockedSession) (eid i64)
@@ -1348,17 +1516,55 @@
       ((res/Ok committed)
        (let* ((p (car committed)) (ec (car (cdr committed))) (ent (car ec)) (new-sc (cdr ec))
               (pl (cdr (cdr committed))) (ad (car pl)) (cdj (car (cdr pl))) (cdh (cdr (cdr pl))))
-         (match (cs/ed25519-sign-key (abi/vaultplainentry-secret ent))
+         (match (sign-ed25519-with-session (cdr p) eid (abi/vaultplainentry-secret ent) (cat ad cdh))
+           ((res/Err e) (res/Err e))
+           ((res/Ok ss)
+            (res/Ok (cons (cons (make-vaultwebauthnassertresult eid new-sc ad cdj cdh (car ss)) (car p)) (cdr ss)))))))))
+
+  ;; Pre-commit: derive (pub32 . opt-bound-pub) for seed; fails closed if locked or VMK slot wiped.
+  ;; Falls back to uncached pub derivation when caller built a legacy 8-arg session with non-32 B reuse-hmac-key.
+  (def vlt-store-prepare-ed25519-pub ((sess VaultUnlockedSession) (seed str))
+      -> (res/Result (pair str (? cs/Ed25519BoundPub)) str)
+    (if (session-wiped-p sess)
+      (res/Err "ERR_STATE: vault locked")
+      (derive-ed25519-pub-opt (vaultunlockedsessionrec-reuse-hmac-key sess) seed)))
+
+  ;; Post-commit (infallible): store a public-only Ed25519BoundPub in sess's bounded-16 LRU cache for eid.
+  (def vlt-store-cache-ed25519-pub ((sess VaultUnlockedSession) (eid i64) (bp (? cs/Ed25519BoundPub))) -> VaultUnlockedSession
+    (if (or (null bp) (session-wiped-p sess)) sess
+      (vaultunlockedsessionrec-with-ed25519-pubs sess
+        (pub-cache-put (vaultunlockedsessionrec-ed25519-pubs sess) eid bp))))
+
+  ;; Read-only lookup of a cached public-only Ed25519BoundPub for entry eid (nil if locked, slot wiped, or uncached).
+  (def vlt-store-cached-ed25519-pub ((sess VaultUnlockedSession) (eid i64)) -> (? cs/Ed25519BoundPub)
+    (if (session-wiped-p sess) nil
+      (pub-cache-get (vaultunlockedsessionrec-ed25519-pubs sess) eid)))
+
+  ;; Cold/uncached Ed25519 SSH signing fallback (avoids allocating a closure on the cache-hit hot path).
+  (def- sign-ssh-ed25519-fresh ((rhk str) (priv str) (msg str)) -> (res/Result (pair str str) str)
+    (if (fx= (len rhk) 32)
+      (match (cs/ed25519-bind-pub rhk priv)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+        ((res/Ok bp)
+         (match (cs/sign-ed25519-bound bp rhk priv msg)
            ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
-           ((res/Ok sk)
-            (res/Ok (cons (cons (make-vaultwebauthnassertresult eid new-sc ad cdj cdh (cs/sign-ed25519 sk (cat ad cdh)))
-                                (car p)) (cdr p)))))))))
+           ((res/Ok sig) (res/Ok (cons (cs/ed25519-bound-pub-bytes bp) sig))))))
+      (match (cs/ed25519-sign-key priv)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+        ((res/Ok sk) (res/Ok (cons (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))
+                                   (cs/sign-ed25519 sk msg)))))))
 
   ;; Sign msg with raw 32-byte Ed25519 SSH private seed returning (pub . sig).
-  (def- sign-ssh-ed25519 ((priv str) (msg str)) -> (res/Result (pair str str) str)
-    (match (cs/ed25519-sign-key priv)
-      ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
-      ((res/Ok sk) (res/Ok (cons (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk)) (cs/sign-ed25519 sk msg))))))
+  ;; Reuses session's public-only Ed25519BoundPub when cached (warmed on create); falls back to fresh derivation on
+  ;; miss or mismatch (immutable vlt-ssh-sign does not return an updated session, so cold unlocks do not mutate cache).
+  (def- sign-ssh-ed25519 ((sess VaultUnlockedSession) (eid i64) (priv str) (msg str)) -> (res/Result (pair str str) str)
+    (let* ((rhk (vaultunlockedsessionrec-reuse-hmac-key sess))
+           (cached (pub-cache-get (vaultunlockedsessionrec-ed25519-pubs sess) eid)))
+      (if (null cached)
+        (sign-ssh-ed25519-fresh rhk priv msg)
+        (match (cs/sign-ed25519-bound cached rhk priv msg)
+          ((res/Ok sig) (res/Ok (cons (cs/ed25519-bound-pub-bytes cached) sig)))
+          ((res/Err _e) (sign-ssh-ed25519-fresh rhk priv msg))))))
 
   ;; CS-V5: Sign message with CRED-OS-SSH-KEY (Ed25519 or ML-DSA-65); never reveals privkey.
   (def vlt-ssh-sign ((sess VaultUnlockedSession) (eid i64) (msg str)
@@ -1370,7 +1576,7 @@
          (cond
            ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH)))
             (res/Err "ERR_ARG: entry is not CRED-OS-SSH-KEY"))
-           ((fx= alg (abi/VLT-SSH-ED25519)) (sign-ssh-ed25519 priv msg))
+           ((fx= alg (abi/VLT-SSH-ED25519)) (sign-ssh-ed25519 sess eid priv msg))
            ((fx= alg (abi/VLT-SSH-MLDSA65))
             (match (rng-exact rng 32 (cat "ssh-pq:" (bytes-u64 eid) ":" (cr/sha256 msg)))
               ((res/Err e) (res/Err e))
@@ -1394,4 +1600,4 @@
             (res/Err "ERR_ARG: entry is not CRED-OS-SSH-KEY"))
            ((not (fx= (abi/vaultplainentry-ssh-alg ent) (abi/VLT-SSH-ED25519)))
             (res/Err "ERR_ARG: entry is not Ed25519 SSH key"))
-           (t (sign-ssh-ed25519 (abi/vaultplainentry-secret ent) msg))))))))
+           (t (sign-ssh-ed25519 sess eid (abi/vaultplainentry-secret ent) msg))))))))
