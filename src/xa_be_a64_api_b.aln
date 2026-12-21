@@ -2560,7 +2560,7 @@
 (def- xa-be-a64-w256-preds2-p (ps (a i64) (b i64)) (or (equal ps (list a b)) (equal ps (list b a))))
 
 ;; True when `insts[i..n)` contains at least one `v.zeroupper` and no other `v.*` ops (allows scalar `_r5ub_*` unbox).
-(def- xa-be-a64-w256-vz-ovl-insts-p (insts (i i64) (n i64) seen)
+(def xa-be-a64-w256-vz-ovl-insts-p (insts (i i64) (n i64) seen)
   (if (fx>= i n)
     seen
     (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))

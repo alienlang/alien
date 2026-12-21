@@ -2265,7 +2265,10 @@
                   (fx= (xa-air-opt-st-count-callee fc "h_fix") 1)
                   (fx= (xa-air-opt-st-count-callee fc "id_i") 1)
                   (fx= (xa-air-opt-st-count-callee fc "lp_fix") 1))))
-    (append (xa-air-opt-licm-st-fails (list (xa-air-opt-licm-st-check ok "c3-sl-fix-imm-loop-guards")) nil)
+    (append (xa-air-opt-licm-st-fails
+              (list (xa-air-opt-licm-st-check ok "c3-sl-fix-imm-loop-guards")
+                    (xa-air-opt-licm-st-check (xa-air-opt-lvf-w4c-ok-p) "lvf-w4c-hoist-cap-multimask-slim-a64-wasm-tagged"))
+              nil)
       (append (xa-air-opt-core-guards-selftest) (xa-air-opt-r2-selftest)))))
 
 
@@ -2811,3 +2814,148 @@
 (def xa-air-opt-st-w1-crf-fp-op86-p ()
   (let ((ins (list 86 0 1)))
     (and (not (xa-be-x64-crf-bad-ins-p ins)) (fx= (xa-be-x64-crf-ins-cs-mask ins) 0))))
+
+;; Count non-overlapping occurrences of `pat` inside `s` starting at `pos`.
+(def- xa-air-opt-lvf-w4c-cnt ((s str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find s pat pos)))
+    (if (fx< i 0) acc (xa-air-opt-lvf-w4c-cnt s pat (fx+ i (len pat)) (fx+ acc 1)))))
+
+;; Build a minimal Wasm32 lowering context with FMA + OOB helpers for `xa-be-wasm-w256-fn-on` checks.
+(def- xa-air-opt-lvf-w4c-wmc ()
+  (let ((infos (put (put (put (put (put (put (map) "rt_wasm_oob_trap" '(0)) "__wasm_chk16" '(1))
+                                   "__wasm_chk32" '(2)) "__wasm_chk32_off" '(3))
+                         "rt_fma_soft_f32" '(4)) "rt_fma_soft_f64" '(5))))
+    (put (put (map) "nogc" (map)) "fns" infos)))
+
+;; [Wave-4C] Verify single-arm 256-bit `lv-avx2` (no `_lp2`/`_vb2`), 4-mask shared-load `v.movemask`,
+;; preheader splat hoisting capped at <= 8 with left-to-right tie stability (`tie9!`), untyped tagged-fixnum
+;; `lim=56` + `lvf_b3` shift fold, non-silent zero x86-64 wide-SIMD fallback (`xa-be-x64-ra-remat-ipra-on`) on
+;; high-pressure 10-param multi-broadcast (`splat10hi!` & `cap10!`), and zero-fallback AArch64 + Wasm32 2x128 legalization.
+(def xa-air-opt-lvf-w4c-ok-p () -> bool
+  (let* ((src (cat
+                "(def m4! ((i i64) (n i64) (a &f32-vec) (out !i64-vec) (m0 i64) (m1 i64) (m2 i64) (m3 i64)\n"
+                "          (k0 f64) (k1 f64) (k2 f64) (k3 f64)) -> !i64-vec\n"
+                "  (if (fx>= i n) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 m0) 1 m1) 2 m2) 3 m3)\n"
+                "    (let ((v (f32-vec-ref a i)) (b (fxshl 1 i)))\n"
+                "      (m4! (fx+ i 1) n a out (if (f64> v k0) (fxor m0 b) m0) (if (f64> v k1) (fxor m1 b) m1)\n"
+                "           (if (f64> v k2) (fxor m2 b) m2) (if (f64> v k3) (fxor m3 b) m3) k0 k1 k2 k3))))\n"
+                "(def cap10! ((i i64) (n i64) (a &f32-vec) (dst !f32-vec)\n"
+                "             (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f32-vec\n"
+                "  (if (fx>= i n) dst\n"
+                "    (let* ((v (f32-vec-ref a i))\n"
+                "           (r (f32-fma k9 (f32-fma k8 (f32-fma k7 (f32-fma k6 (f32-fma k5 (f32-fma k4 (f32-fma k3 (f32-fma k2 (f32-fma k1 v k0) k0) k1) k2) k3) k4) k5) k6) k7)))\n"
+                "      (cap10! (fx+ i 1) n a (f32-vec-set dst i r) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))\n"
+                "(def tie9! ((i i64) (n i64) (a &f32-vec) (dst !f32-vec)) -> !f32-vec\n"
+                "  (if (fx>= i n) dst\n"
+                "    (let* ((v (f32-vec-ref a i))\n"
+                "           (r (f32-fma 9.0 (f32-fma 8.0 (f32-fma 7.0 (f32-fma 6.0 (f32-fma 5.0 (f32-fma 4.0 (f32-fma 3.0 (f32-fma 2.0 (f32-fma 1.0 v v) v) v) v) v) v) v) v) v)))\n"
+                "      (tie9! (fx+ i 1) n a (f32-vec-set dst i r)))))\n"
+                "(def splat10hi! ((i i64) (n i64) (p &f32-vec) (dst !f32-vec)\n"
+                "                 (k0 f64) (k1 f64) (k2 f64) (k3 f64) (k4 f64) (k5 f64) (k6 f64) (k7 f64) (k8 f64) (k9 f64)) -> !f32-vec\n"
+                "  (if (fx>= i n) dst\n"
+                "    (let* ((v0 (f32-vec-ref p i)) (v1 (f32-vec-ref p (fx+ i 64))) (v2 (f32-vec-ref p (fx+ i 128)))\n"
+                "           (v3 (f32-vec-ref p (fx+ i 192))) (v4 (f32-vec-ref p (fx+ i 256))) (v5 (f32-vec-ref p (fx+ i 320)))\n"
+                "           (v6 (f32-vec-ref p (fx+ i 384)))\n"
+                "           (a (f32-fma v0 k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1))\n"
+                "           (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1))\n"
+                "           (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1))\n"
+                "           (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1)) (a (f32-fma a k0 k1))\n"
+                "           (b (f32-fma v1 k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3))\n"
+                "           (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3))\n"
+                "           (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3))\n"
+                "           (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3)) (b (f32-fma b k2 k3))\n"
+                "           (c (f32-fma v2 k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5))\n"
+                "           (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5))\n"
+                "           (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5))\n"
+                "           (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5)) (c (f32-fma c k4 k5))\n"
+                "           (d (f32-fma v3 k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7))\n"
+                "           (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7))\n"
+                "           (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7))\n"
+                "           (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7)) (d (f32-fma d k6 k7))\n"
+                "           (e (f32-fma v4 k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9))\n"
+                "           (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9))\n"
+                "           (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9))\n"
+                "           (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9)) (e (f32-fma e k8 k9))\n"
+                "           (r0 (f32-fma (f32-fma a b c) (f32-fma d e v5) v6))\n"
+                "           (r1 (f32-fma (f32-fma v0 v1 v2) (f32-fma v3 v4 r0) 0.5)))\n"
+                "      (splat10hi! (fx+ i 1) n p (f32-vec-set dst i r1) k0 k1 k2 k3 k4 k5 k6 k7 k8 k9))))\n"
+                "(def tmask ((i i64) (n i64) (base i64) (a &f32-vec) (m i64) (th f64)) -> i64\n"
+                "  (if (fx>= i n) m\n"
+                "    (let ((v (f32-vec-ref a i)))\n"
+                "      (tmask (fx+ i 1) n base a (if (f64> v th) (fxor m (fxshl 1 (fx- i base))) m) th))))\n"
+                "(def main ((n i64) (b i64)) -> i64\n"
+                "  (let* ((a (f32-vec-make 512 1.0)) (o (m4! 0 n a (i64-vec-make 4 0) 0 0 0 0 0.0 0.5 1.0 2.0))\n"
+                "         (d (cap10! 0 n a (f32-vec-make 64 0.0) 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 4.5 5.0))\n"
+                "         (dt (tie9! 0 n a (f32-vec-make 64 0.0)))\n"
+                "         (ds (splat10hi! 0 n a (f32-vec-make 64 0.0) 0.5 1.0 1.5 2.0 2.5 3.0 3.5 4.0 4.5 5.0))\n"
+                "         (tm (tmask b n b a 0 0.5)))\n"
+                "    (fx+ (fx+ (fx+ (i64-vec-ref o 0) (f32-vec-len d)) (fx+ (f32-vec-len dt) (f32-vec-len ds))) tm)))\n"))
+         (cmod (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp src) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil))
+         (lr (xa-air-l-lower-mod-cmod-opts cmod "main" (list "module" t nil))))
+    (if (xa-air-err-p lr) nil
+      (let* ((lm (xa-air-opt-verify-hmod nil (cdr lr)))
+             (find-f (lambda ((nm str))
+                       (let ((f1 (xa-air-opt-licm-st-find-fn lm (cat "__air_lam_" (cat nm "_f64__pwf")))))
+                         (if (not (null f1)) f1
+                           (let ((f2 (xa-air-opt-licm-st-find-fn lm (cat "__air_lam_" (cat nm "_f64")))))
+                             (if (not (null f2)) f2 (xa-air-opt-licm-st-find-fn lm nm)))))))
+             (fm4 (funcall find-f "m4!"))
+             (fc10 (funcall find-f "cap10!"))
+             (ftie (funcall find-f "tie9!"))
+             (fsp10 (funcall find-f "splat10hi!"))
+             (ftm (funcall find-f "tmask"))
+             (wmc (xa-air-opt-lvf-w4c-wmc))
+             (tm4 (if (null fm4) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list fm4) nil))))
+             (tc10 (if (null fc10) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list fc10) nil))))
+             (ttie (if (null ftie) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list ftie) nil))))
+             (tsp10 (if (null fsp10) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list fsp10) nil))))
+             (ttm (if (null ftm) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list ftm) nil))))
+             (ra64 (if (null fm4) nil (xa-be-a64-neon-w256-fn-on fm4 t)))
+             (ta64 (if (null ra64) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list (car ra64)) nil))))
+             (rwm4 (if (null fm4) nil (xa-be-wasm-w256-fn-on fm4 wmc t)))
+             (twm4 (if (null rwm4) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list (car rwm4)) nil))))
+             (rwc10 (if (null fc10) nil (xa-be-wasm-w256-fn-on fc10 wmc t)))
+             (twc10 (if (null rwc10) "" (xa-air-print-mod (xa-air-mk-mod "t" nil (list (car rwc10)) nil))))
+             (xtgt (xa-air-ra-target-x64))
+             (rxc10 (if (null fc10) nil (xa-be-x64-ra-remat-ipra-on fc10 nil nil xtgt (map) (map) (map) t)))
+             (rxsp10 (if (null fsp10) nil (xa-be-x64-ra-remat-ipra-on fsp10 nil nil xtgt (map) (map) (map) t)))
+             (lp4-i (string-find tc10 "_lp40" 0))
+             (lp4-e (if (fx>= lp4-i 0) (string-find tc10 "(jump " lp4-i) -1))
+             (lp4-s (if (and (fx>= lp4-i 0) (fx> lp4-e lp4-i)) (sub tc10 lp4-i lp4-e) ""))
+             (nh10 (xa-air-opt-lvf-w4c-cnt lp4-s "v.broadcast" 0 0))
+             (tp-i (string-find ttie "_lp40" 0))
+             (tp-e (if (fx>= tp-i 0) (string-find ttie "(jump " tp-i) -1))
+             (tp-s (if (and (fx>= tp-i 0) (fx> tp-e tp-i)) (sub ttie tp-i tp-e) ""))
+             (tb-i (string-find ttie "_vb40" 0))
+             (tb-e (if (fx>= tb-i 0) (string-find ttie "(jump " tb-i) -1))
+             (tb-s (if (and (fx>= tb-i 0) (fx> tb-e tb-i)) (sub ttie tb-i tb-e) "")))
+        (and (not (null fm4)) (not (null fc10)) (not (null ftie)) (not (null fsp10)) (not (null ftm))
+             (not (null ra64)) (null (cdr ra64))
+             (not (null rwm4)) (null (cdr rwm4))
+             (not (null rwc10)) (null (cdr rwc10))
+             (not (null rxc10)) (not (null (nth 0 rxc10))) (null (nth 3 rxc10))
+             (not (null rxsp10)) (not (null (nth 0 rxsp10))) (null (nth 3 rxsp10))
+             (fx>= (string-find tsp10 "lv-avx2" 0) 0)
+             (fx>= (string-find tm4 "lv-avx2" 0) 0)
+             (fx< (string-find tm4 "_lp2" 0) 0)
+             (fx< (string-find tm4 "_vb2" 0) 0)
+             (fx>= (xa-air-opt-lvf-w4c-cnt tm4 "v.movemask" 0 0) 4)
+             (fx= (xa-air-opt-lvf-w4c-cnt tm4 "v.load" 0 0) 1)
+             (fx< (string-find ta64 "lv-avx2" 0) 0)
+             (fx< (string-find ta64 "(v f32 8)" 0) 0)
+             (fx>= (xa-air-opt-lvf-w4c-cnt ta64 "v.movemask (type (v f32 4))" 0 0) 8)
+             (fx< (string-find twm4 "lv-avx2" 0) 0)
+             (fx< (string-find twm4 "(v f32 8)" 0) 0)
+             (fx>= (xa-air-opt-lvf-w4c-cnt twm4 "v.movemask (type (v f32 4))" 0 0) 8)
+             (fx< (string-find twc10 "lv-avx2" 0) 0)
+             (fx< (string-find twc10 "(v f32 8)" 0) 0)
+             (fx>= (xa-air-opt-lvf-w4c-cnt twc10 "v.load (type (v f32 4))" 0 0) 2)
+             (fx>= (string-find ttm "lvf_b3" 0) 0)
+             (fx>= (string-find ttm "(i 56)" 0) 0)
+             (fx>= nh10 1) (fx<= nh10 8)
+             (fx< (string-find tc10 "_lp2" 0) 0)
+             (fx= (xa-air-opt-lvf-w4c-cnt tp-s "v.broadcast" 0 0) 8)
+             (fx>= (string-find tp-s "lvf_bc_lv0" 0) 0)
+             (fx>= (string-find tp-s "lvf_bc_lv7" 0) 0)
+             (fx< (string-find tp-s "lvf_bc_lv8" 0) 0)
+             (fx>= (string-find tb-s "lvf_bc_lv8" 0) 0))))))
