@@ -3714,6 +3714,87 @@
       (check "fused-inf w7 Mode-0 fused bit-31 is_match dist=17..29 (tot<=12) & rec-dist min-s=8" ok-m0)
       (check "deflate l6 w7 chunk-refill ring-wrap boundary (B=65536, x=32766, y=98302) into! & str" ok-ring))))
 
+;; Builds edge buffer with >= 1024 B incompressible LCG prefix (guaranteeing compressed size >= 1024 B > 512 B
+;; so deflate always enters fused inflate rather than the small-block compact decoder) + reps matches at (dist, ln).
+(def- w8-edge-buf ((dist i64) (ln i64) (reps i64) (lit-gap i64)) -> str
+  (let* ((seed-len (if (fx> dist 1024) dist 1024))
+         (step (fx+ ln lit-gap))
+         (tot (fx+ seed-len (fx* reps step)))
+         ((u0 !u8-vec) (u8-vec-make tot 0))
+         ((u1 !u8-vec) (w8-fill-seed u0 0 seed-len (fx+ 1234567 (fx* dist 997)))))
+    (bytes-from-tvec (w8-fill-reps u1 seed-len dist ln reps 0 lit-gap (fx+ 7654321 (fx* ln 131))) 0 tot)))
+
+;; Fills incompressible LCG pseudorandom bytes [i..n) inside u so compressed blocks exceed 512 B.
+(def- w8-fill-seed ((u !u8-vec) (i i64) (n i64) (st i64)) -> !u8-vec
+  (if (fx>= i n) u
+    (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (w8-fill-seed (u8-vec-set u i (fxand (fxshr ns 16) 255)) (fx+ i 1) n ns))))
+
+;; Appends reps copies of (ln bytes from o-dist + lit-gap pseudorandom marker bytes) starting at offset o.
+(def- w8-fill-reps ((u !u8-vec) (o i64) (dist i64) (ln i64) (reps i64) (r i64) (lg i64) (st i64)) -> !u8-vec
+  (if (fx>= r reps) u
+    (let* (((u1 !u8-vec) (w8-copy-step u o dist ln 0))
+           ((u2 !u8-vec) (w8-fill-seed u1 (fx+ o ln) (fx+ (fx+ o ln) lg) (fx+ st (fx* r 65537)))))
+      (w8-fill-reps u2 (fx+ (fx+ o ln) lg) dist ln reps (fx+ r 1) lg (fx+ st 999983)))))
+
+;; Byte-by-byte overlap-safe backref copy of ln bytes from o-dist to o.
+(def- w8-copy-step ((u !u8-vec) (o i64) (dist i64) (ln i64) (k i64)) -> !u8-vec
+  (if (fx>= k ln) u
+    (w8-copy-step (u8-vec-set u (fx+ o k) (u8-vec-ref u (fx+ (fx- o dist) k))) o dist ln (fx+ k 1))))
+
+;; Verifies roundtrip of buf across levels 1 and 6 via both str and into!, asserting compressed sizes >= 512 B (fused entry).
+(def- w8-rt-ok? ((buf str)) -> bool
+  (let* ((c1 (z/deflate-compress-level buf 1))
+         (c6 (z/deflate-compress-level buf 6))
+         ((o1 !u8-vec) (z/deflate-decompress-into! c1 (u8-vec-make (fx+ (len buf) 328) 0) (fx+ (len buf) 1024)))
+         ((o6 !u8-vec) (z/deflate-decompress-into! c6 (u8-vec-make (fx+ (len buf) 328) 0) (fx+ (len buf) 1024)))
+         (n1 (z/deflate-into-len o1))
+         (n6 (z/deflate-into-len o6)))
+    (and (fx>= (len c1) 512) (fx>= (len c6) 512)
+         (ok-is (z/deflate-decompress c1) buf)
+         (ok-is (z/deflate-decompress c6) buf)
+         (fx= n1 (len buf)) (equal (dh/tvec->str o1 n1) buf)
+         (fx= n6 (len buf)) (equal (dh/tvec->str o6 n6) buf))))
+
+;; Direct unit regression for tail-step! rejecting unfilled secondary litlen entry (e0 == 0) with st == 7 (invalid litlen).
+(def- w8-e0-zero-reject? () -> bool
+  (let* (((l3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 259 0) 256 1) 65 13) 257 1) 258 1))
+         ((cl3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 16 0) 1 1) 13 1))
+         ((cd !i32-vec) (i32-vec-set (i32-vec-make 16 0) 1 2))
+         ((tab !i32-vec) (dinf/fused-build-tab! l3 257 2 cl3 cd 100 0 (i32-vec-make 7168 0)))
+         (src (cat (bytes-byte 1) (bytes-byte 16) (bytes-byte 0) (bytes-byte 0)))
+         ((out !u8-vec) (u8-vec-make 512 0))
+         ((res !u8-vec) (dinf/fused-run-block! src (len src) 0 0 0 out 5 100 tab (i32-vec-ref tab 7133)))
+         (st (u8-vec-u32-at res (fx+ (fx- (u8-vec-len res) 40) 24))))
+    (fx= st 7)))
+
+;; Wave-8B-Inf regressions: Mode-0 1x32B ymm ln<=min(31,dist) & overlap boundaries (all >= 512 B compressed -> fused entry),
+;; Mode-1 10-bit 0-and shrx + db 17..64 clamp + 64/128/144/145/192/193/258B zmm copies, multi-block transitions, & e0==0 reject.
+(def- t-fused-inf-w8-regress ((tl Tally)) -> Tally
+  (let* ((ok-m0-edge (and (w8-rt-ok? (w8-edge-buf 3 3 120 4))
+                          (w8-rt-ok? (w8-edge-buf 3 4 120 4))
+                          (w8-rt-ok? (w8-edge-buf 17 17 120 4))
+                          (w8-rt-ok? (w8-edge-buf 17 18 120 4))
+                          (w8-rt-ok? (w8-edge-buf 25 25 120 4))
+                          (w8-rt-ok? (w8-edge-buf 31 31 120 4))
+                          (w8-rt-ok? (w8-edge-buf 31 32 120 4))))
+         (ok-m1-zmm (and (w8-rt-ok? (w8-edge-buf 40 40 60 1))
+                         (w8-rt-ok? (w8-edge-buf 40 130 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 64 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 128 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 144 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 145 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 192 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 193 60 1))
+                         (w8-rt-ok? (w8-edge-buf 65 258 60 1))))
+         (ok-mix (w8-rt-ok? (cat (w8-edge-buf 250 18 1800 12) (w8-edge-buf 200 144 350 1) (w8-edge-buf 6 6 2000 1))))
+         (ok-e0 (w8-e0-zero-reject?)))
+    (->> tl
+      (check "fused-inf w8 Mode-0 1x32B ymm ln<=min(31,dist) & overlap boundaries (>=512B fused entry)" ok-m0-edge)
+      (check "fused-inf w8 Mode-1 10b 0-and shrx, db 17..64 clamp & 64..258B zmm boundaries (>=512B fused entry)" ok-m1-zmm)
+      (check "fused-inf w8 Mode-0/1/2 multi-block combined roundtrip (str & into!)" ok-mix)
+      (check "fused-inf w8 tail-step! rejects incomplete secondary litlen e0==0 with st=7" ok-e0))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -3760,7 +3841,8 @@
               (t-match-len-regress)
               (t-fused-inf-w5-regress)
               (t-fused-inf-w6-regress)
-              (t-fused-inf-w7-regress))))
+              (t-fused-inf-w7-regress)
+              (t-fused-inf-w8-regress))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
