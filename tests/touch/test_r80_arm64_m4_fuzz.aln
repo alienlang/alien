@@ -624,11 +624,28 @@
          0
          (progn (print (cat "[FAIL] TBZ reach: text bytes=" (str (len text)) " tbz=" (str tbz))) 1))))))
 
-;; Dispatch with unmetered integer comparisons to isolate the tested operation's work.
+;; Build a balanced O(log N)-depth binary decision tree for n >= 1 ops at indices i..i+n-1
+;; in one O(N) pass, returning (tree . remaining-ops) with zero list re-scans or copies.
+(def- m5-dispatch-tree ((ops (list fe/MirExpr)) (i i64) (n i64))
+    -> (pair fe/MirExpr (list fe/MirExpr))
+  (if (<= n 1)
+    (cons (car ops) (cdr ops))
+    (let* ((half (/ n 2))
+           (mid (+ i (- half 1)))
+           (lt (m5-dispatch-tree ops i half))
+           (rt (m5-dispatch-tree (cdr lt) (+ i half) (- n half))))
+      (cons (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt mid))
+              (car lt) (car rt))
+            (cdr rt)))))
+
+;; Dispatch with a balanced tree of unmetered integer comparisons (O(log N) nesting depth)
+;; so the 71-op oracle stays well within aot_arm64 (<= 20) and aot_c11 (<= 32) depth guards.
 (def- m5-dispatch ((ops (list fe/MirExpr)) (i i64)) -> fe/MirExpr
-  (if (null ops) (fe/MENil)
-    (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt i))
-      (car ops) (m5-dispatch (cdr ops) (+ i 1)))))
+  (let ((n (len ops)))
+    (if (= n 0) (fe/MENil)
+      (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt (+ i (- n 1))))
+        (car (m5-dispatch-tree ops i n))
+        (fe/MENil)))))
 
 ;; Use distinct elements and alternate between stack and rodata source vectors.
 (def- m7-copy-ops ((n i64)) -> (list fe/MirExpr)
