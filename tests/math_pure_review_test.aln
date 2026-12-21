@@ -184,9 +184,26 @@
                     (cons (cons 0.5 7.378697629483821e+19) 0) (cons (cons 123.456 -7.25) 4379955508251662738)
                     (cons (cons 0.001 99.5) 141068938741246250))))
 
+;; Verifies exp/exp2 accuracy across the 128-entry table boundaries and the ki-fused |x| = 670.13 fast/slow guard seam.
+(def- exp-128-guard-seam () -> bool
+  (and (near "exp(670.0)" (mp/exp 670.0) 8960009155571170533 1)
+       (near "exp(670.12)" (mp/exp 670.12) 8960882903780465274 1)
+       (near "exp(670.14)" (mp/exp 670.14) 8961038996394915558 1)
+       (near "exp(-670.0)" (mp/exp -670.0) 253617175308928667 1)
+       (near "exp(-670.12)" (mp/exp -670.12) 252947835232477418 1)
+       (near "exp(-670.14)" (mp/exp -670.14) 252843881124132800 1)
+       (same-bits "exp(+0.0)" (mp/exp 0.0) 4607182418800017408)
+       (same-bits "exp(-0.0)" (mp/exp -0.0) 4607182418800017408)
+       (same-bits "exp(5e-324)" (mp/exp 5e-324) 4607182418800017408)
+       (f64= (mp/exp (f64/ 1.0 0.0)) (f64/ 1.0 0.0))
+       (f64= (mp/exp (f64/ -1.0 0.0)) 0.0)
+       (f64= (mp/exp -9.1e12) 0.0)
+       (near "exp2(1/128)" (mp/exp2 0.0078125) 4607206872900645685 1)
+       (near "exp2(127/128)" (mp/exp2 0.9921875) 4611637374358614513 1)))
+
 ;; Runs every group and returns the marker.
 (def main () -> str
   (if (and (gelu-tanh-cliff) (gelu-tanh-tails) (silu-tail) (pow-near-one) (gelu-exact-bound) (snan-all)
-           (exp-wide-range) (trig-paths) (odd-and-root) (pow-paths))
+           (exp-wide-range) (trig-paths) (odd-and-root) (pow-paths) (exp-128-guard-seam))
     "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED"
     "FAIL math_pure review"))
