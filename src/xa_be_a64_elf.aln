@@ -2382,7 +2382,9 @@
     (xa-be-a64-par-merge-packed-parts code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
 
 ;; Count `(list all-refs uncond-b-refs uncond-b-pos)` per label across an AArch64 IR list (including inline data refs).
-(def- xa-be-a64-rot-count-refs (xs (pos i64) all-m b-m b-pos)
+;; Excludes `(b tgt)` inside short cold-call rejoin stubs `(lbl ...) (bl ...) [0..3 ops] (b tgt)` from `b-m` so cold
+;; rejoin labels are never misidentified as single-predecessor loop headers by `xa-be-a64-rot-collect`.
+(def- xa-be-a64-rot-count-refs (xs (pos i64) (st-bl i64) all-m b-m b-pos)
   (if (null xs)
     (list all-m b-m b-pos)
     (let* ((ins (car xs))
@@ -2392,11 +2394,17 @@
                   ((bcond bcond-far cbz cbz-far cbnz cbnz-far adr-lbl adr-lbl-add adr-ldr-x) (nth 2 ins))
                   ((tbz tbz-far tbnz tbnz-far adr-str-x) (nth 3 ins))
                   (else nil)))
-           (is-b (and (eq op 'b) (not (null tgt)))))
-      (xa-be-a64-rot-count-refs (cdr xs) (fx+ pos 1)
+           (is-b (and (eq op 'b) (not (null tgt))))
+           (rot-b (and is-b (not (and (fx>= st-bl 1) (fx<= st-bl 4)))))
+           (st-bl1 (cond
+                     ((eq op 'lbl) 0)
+                     ((eq op 'bl) 1)
+                     ((and (fx>= st-bl 1) (fx<= st-bl 4)) (fx+ st-bl 1))
+                     (t 0))))
+      (xa-be-a64-rot-count-refs (cdr xs) (fx+ pos 1) st-bl1
         (if (null tgt) all-m (put all-m tgt (fx+ (if (has all-m tgt) (get all-m tgt) 0) 1)))
-        (if is-b (put b-m tgt (fx+ (if (has b-m tgt) (get b-m tgt) 0) 1)) b-m)
-        (if is-b (put b-pos tgt pos) b-pos)))))
+        (if rot-b (put b-m tgt (fx+ (if (has b-m tgt) (get b-m tgt) 0) 1)) b-m)
+        (if rot-b (put b-pos tgt pos) b-pos)))))
 
 ;; True when `ins` is a side-effect-free single-instruction flag setter safe to rotate to a loop back-edge.
 (def- xa-be-a64-rot-cmp-p (ins)
@@ -2411,9 +2419,12 @@
 ;; True when `op` is an unconditional terminator so the next `(lbl ...)` is NOT entered by fallthrough.
 (def- xa-be-a64-rot-uncond-term-p (op) (case op ((b b-far br ret brk) t) (else nil)))
 
-;; True when `lh` is a single-pred local loop header referenced solely by one unconditional `(b lh)` back-edge.
+;; True when `lh` is a single-pred local AIR loop header referenced solely by one unconditional `(b lh)` back-edge
+;; (excludes synthetic `.La_*` cold-rejoin labels whose lone `(b lh)` originates in the out-of-line cold section).
 (def- xa-be-a64-rot-hdr-ok-p (lh all-refs b-refs)
-  (and (xa-be-x64-peep-local-lbl-p lh) (has all-refs lh) (fx= (get all-refs lh) 1) (has b-refs lh)
+  (and (xa-be-x64-peep-local-lbl-p lh)
+       (not (and (stringp lh) (fx>= (len lh) 4) (string-eq-at lh 0 ".La_")))
+       (has all-refs lh) (fx= (get all-refs lh) 1) (has b-refs lh)
        (fx= (get b-refs lh) 1)))
 
 ;; Rotate single-pred top-tested loops into bottom-tested form: handles both `CMP + bcond` and 1-insn
@@ -2499,7 +2510,7 @@
 (def xa-be-a64-rot-run (ir)
   (if (not (xa-be-a64-rot-has-local-b-p ir))
     ir
-    (let* ((refs (xa-be-a64-rot-count-refs ir 0 (map) (map) (map)))
+    (let* ((refs (xa-be-a64-rot-count-refs ir 0 0 (map) (map) (map)))
            (rc (xa-be-a64-rot-collect ir 0 (nth 0 refs) (nth 1 refs) (nth 2 refs) (map) nil)))
       (if (fx= (map-len (cdr rc)) 0) ir (xa-be-a64-rot-apply (car rc) (cdr rc) nil)))))
 

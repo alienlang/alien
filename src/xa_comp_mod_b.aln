@@ -2506,3 +2506,257 @@
                     (xa-on-private-guard-ev pc-skip (fx+ (nth 2 sel) (nth 3 sel)) (nth 4 sel) (nth 5 sel) ev0)
                     ev0)))
         (xa-on-ret out-fns ev1 on-p)))))
+
+;; True when x86-64 MIR instruction `ins` is safe inside a deduplicated tail-jump suffix (allows local `jcc` ops 5/6).
+(def- xa-be-x64-dtlj-safe-op-p (ins) -> bool
+  (let ((op (car ins)))
+    (if (or (fx= op 5) (fx= op 6))
+      (xa-be-x64-peep-local-lbl-p (nth 2 ins))
+      (not (or (fx= op 0) (fx= op 9) (fx= op 18) (fx= op 19) (fx= op 20) (fx= op 21)
+               (fx= op 46) (fx= op 47) (fx= op 48) (fx= op 49) (fx= op 50) (fx= op 51) (fx= op 53) (fx= op 59)
+               (fx= op 60) (fx= op 75) (fx= op 150) (fx= op 186) (fx= op 191) (fx= op 237) (fx= op 267)
+               (and (or (fx= op 1) (fx= op 2) (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 14) (fx= op 23) (fx= op 24))
+                    (equal (nth 1 ins) 4)))))))
+
+;; Canonicalize short/long local branches (`6->5`, `8->7`) for `xa-be-x64-dedup-tail-jcc` suffix keys.
+(def- xa-be-x64-dtlj-norm (ins)
+  (let ((op (car ins)))
+    (cond ((fx= op 6) (list 5 (nth 1 ins) (nth 2 ins))) ((fx= op 8) (list 7 (nth 1 ins))) (t ins))))
+
+;; Build canonical suffix key for `iv[s..e]` (`1..6` insts ending in local `jmp`), rejecting unsafe ops or jumps to `forbid`.
+(def- xa-be-x64-dtlj-key ((iv vec) (s i64) (e i64) forbid acc)
+  (if (fx> s e) (xa-join-rev acc)
+    (let* ((ins (vec-ref iv s)) (op (car ins))
+           (bad (or (not (xa-be-x64-dtlj-safe-op-p ins))
+                    (and (fx< s e) (or (fx= op 7) (fx= op 8)))
+                    (and (not (null forbid)) (or (and (or (fx= op 5) (fx= op 6)) (equal (nth 2 ins) forbid))
+                                                 (and (or (fx= op 7) (fx= op 8)) (equal (nth 1 ins) forbid)))))))
+      (if bad nil (xa-be-x64-dtlj-key iv (fx+ s 1) e forbid (cons (cat (str (xa-be-x64-dtlj-norm ins)) ";") acc))))))
+
+;; True when `ins` is an unconditional local `jmp` (`7` or `8`).
+(def- xa-be-x64-dtlj-jmp-p (ins) -> bool
+  (let ((op (car ins))) (and (or (fx= op 7) (fx= op 8)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
+
+;; Record earliest occurrence index `k` of every clean `1..6`-inst suffix ending at `iv[j]` (`jmp`).
+(def- xa-be-x64-dtlj-rec-suf ((iv vec) (j i64) (k i64) seen)
+  (if (or (fx< k 0) (fx< k (fx- j 5))) seen
+    (let ((key (xa-be-x64-dtlj-key iv k j nil nil)))
+      (if (null key) seen
+        (xa-be-x64-dtlj-rec-suf iv j (fx- k 1) (if (has seen key) seen (put seen key k)))))))
+
+;; Return index of first local `jmp` in `iv[i..lim)` if all preceding ops are safe, else `-1`.
+(def- xa-be-x64-dtlj-find-jmp ((iv vec) (i i64) (lim i64)) -> i64
+  (if (fx>= i lim) -1
+    (let ((ins (vec-ref iv i)))
+      (cond ((xa-be-x64-dtlj-jmp-p ins) i)
+            ((not (xa-be-x64-dtlj-safe-op-p ins)) -1)
+            (t (xa-be-x64-dtlj-find-jmp iv (fx+ i 1) lim))))))
+
+;; Mark inclusive index range `[s..e]` for deletion in `m`.
+(def- xa-be-x64-dtlj-mark-drop ((s i64) (e i64) m)
+  (if (fx> s e) m (xa-be-x64-dtlj-mark-drop (fx+ s 1) e (put m s t))))
+
+;; Walk `iv[0..n)` matching duplicate short local tail blocks (including local `jcc` suffixes) to earliest identical suffixes.
+(def- xa-be-x64-dtlj-scan ((iv vec) (i i64) (n i64) prev-nf addr-m pfx seen redir ins-lbl drop-m (nk i64))
+  (if (fx>= i n) (list redir ins-lbl drop-m)
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (cond
+        ((and (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has addr-m (nth 1 ins))))
+         (let* ((clbl (nth 1 ins))
+                (ej (xa-be-x64-dtlj-find-jmp iv (fx+ i 1) (let ((m (fx+ i 7))) (if (fx< m n) m n))))
+                (key (if (fx> ej i) (xa-be-x64-dtlj-key iv (fx+ i 1) ej clbl nil) nil))
+                (k0 (if (stringp key) (get seen key) nil)))
+           (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)))
+             (let* ((has-ex (and (fx> k0 0) (fx= (car (vec-ref iv (fx- k0 1))) 0)
+                                 (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
+                    (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
+                                ((has ins-lbl k0) (get ins-lbl k0))
+                                (prev-nf clbl)
+                                (t (cat pfx (str nk)))))
+                    (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
+                    (nk1 (if (or has-ex (has ins-lbl k0) prev-nf) nk (fx+ nk 1)))
+                    (dm1 (if prev-nf (xa-be-x64-dtlj-mark-drop i ej drop-m) drop-m)))
+               (xa-be-x64-dtlj-scan iv (if prev-nf (fx+ ej 1) (fx+ i 1)) n prev-nf addr-m pfx seen (put redir clbl tlbl) il1 dm1 nk1))
+             (xa-be-x64-dtlj-scan iv (fx+ i 1) n nil addr-m pfx seen redir ins-lbl drop-m nk))))
+        ((xa-be-x64-dtlj-jmp-p ins)
+         (xa-be-x64-dtlj-scan iv (fx+ i 1) n t addr-m pfx (xa-be-x64-dtlj-rec-suf iv i i seen) redir ins-lbl drop-m nk))
+        (t
+         (let ((nf (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))))
+           (xa-be-x64-dtlj-scan iv (fx+ i 1) n nf addr-m pfx seen redir ins-lbl drop-m nk)))))))
+
+;; Apply `redir`, `ins-lbl`, and `drop-m` to `iv`, widening redirected short jumps (`6->5`, `8->7`).
+(def- xa-be-x64-dtlj-apply ((iv vec) (i i64) (n i64) redir ins-lbl drop-m acc)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((has drop-m i) (xa-be-x64-dtlj-apply iv (fx+ i 1) n redir ins-lbl drop-m acc))
+    (t
+     (let* ((a0 (if (has ins-lbl i) (cons (list 0 (get ins-lbl i)) acc) acc))
+            (ins (vec-ref iv i)) (op (car ins))
+            (ni (cond
+                  ((and (or (fx= op 5) (fx= op 6)) (has redir (nth 2 ins))) (list 5 (nth 1 ins) (get redir (nth 2 ins))))
+                  ((and (or (fx= op 7) (fx= op 8)) (has redir (nth 1 ins))) (list 7 (get redir (nth 1 ins))))
+                  (t ins))))
+       (xa-be-x64-dtlj-apply iv (fx+ i 1) n redir ins-lbl drop-m (cons ni a0))))))
+
+;; Zero-alloc list length >= `k` check.
+(def- xa-be-x64-dtlj-len-ge-p (xs (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null xs) nil) (t (xa-be-x64-dtlj-len-ge-p (cdr xs) (fx- k 1)))))
+
+;; Deduplicate short local tail-jump blocks (including local `jcc` suffixes) in x86-64 MIR functions >= 256 insns.
+(def xa-be-x64-dedup-tail-jcc (ir fn-lbl)
+  (if (not (xa-be-x64-dtlj-len-ge-p ir 256)) ir
+    (let* ((iv (xa-air-list-to-vec ir)) (n (vec-len iv))
+           (addr-m (xa-be-x64-dts-addr-only ir (map)))
+           (pfx (cat ".Ldt_" (str fn-lbl) "_"))
+           (r (xa-be-x64-dtlj-scan iv 0 n nil addr-m pfx (map) (map) (map) (map) 0)))
+      (if (fx= (map-len (nth 0 r)) 0) ir
+        (xa-be-x64-dtlj-apply iv 0 n (nth 0 r) (nth 1 r) (nth 2 r) nil)))))
+
+;; True when straight-line MIR instruction `ins` neither reads nor writes register `d` and is not a branch/call/label.
+(def- xa-be-x64-pp-i32-mid-ok-p ((d i64) ins) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 43) (fx= op 248))
+       (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d)) (not (fx= (nth 3 ins) d))))
+      ((or (fx= op 3) (fx= op 39) (fx= op 136) (fx= op 144))
+       (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 3 ins) d))))
+      ((or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 135) (fx= op 261))
+       (and (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d))))
+      ((or (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 11) (fx= op 12))
+       (not (fx= (nth 1 ins) d)))
+      (t nil))))
+
+;; Scan `0..k` non-`d`-touching mid instructions after `(120|261 d ...)` for `(11|12 d dv) (10 d INT32_MAX|MIN) (5 g|l L) [ulbl] (43|136 ... d)`.
+(def xa-be-x64-pp-i32-straddle-try ((d i64) ld-z xs (k i64) mid-r lt-m ref-m (has-ind bool) no-mv-ret-p lv-ctx)
+  (cond
+    ((or (null xs) (null (cdr xs)) (null (cddr xs)) (null (cdr (cddr xs)))) nil)
+    ((let* ((i1 (car xs)) (i2 (cadr xs)) (i3 (nth 2 xs)) (t3 (cddr (cdr xs)))
+            (o1 (car i1))
+            (kv (if (and (or (fx= o1 11) (fx= o1 12)) (fx= (nth 1 i1) d)
+                         (numberp (nth 2 i1)) (not (f64p (nth 2 i1)))
+                         (>= (nth 2 i1) -128) (<= (nth 2 i1) 128)) (nth 2 i1) 0))
+            (dv (if (fx= o1 12) (fx- 0 kv) kv))
+            (pos (and (fx>= dv 1) (fx<= dv 127)))
+            (neg (and (fx>= dv -128) (fx<= dv -1)))
+            (skip-l (and (not has-ind) (pairp t3) (pairp (cdr t3)) (fx= (car (car t3)) 0)
+                         (xa-be-x64-peep-local-lbl-p (nth 1 (car t3))) (not (has ref-m (nth 1 (car t3))))))
+            (t4 (if skip-l (cdr t3) t3))
+            (skip-sx (and (pairp t4) (pairp (cdr t4)) (equal (car t4) (list 145 32 d d))))
+            (t5 (if skip-sx (cdr t4) t4))
+            (st (if (pairp t5) (car t5) nil))
+            (rest (if (pairp t5) (cdr t5) nil))
+            (sto (if (pairp st) (car st) -1)))
+       (and (or pos neg)
+            (equal i2 (list 10 d (if pos 2147483647 -2147483648)))
+            (fx= (car i3) 5) (equal (nth 1 i3) (if pos "g" "l"))
+            (or (and (fx= sto 43) (fx= (nth 3 st) d) (not (fx= (nth 1 st) d)) (not (fx= (nth 2 st) d)))
+                (and (fx= sto 136) (fx= (nth 3 st) d) (not (fx= (nth 1 st) d))))
+            (xa-be-x64-pp-i32-trap-dead-p d (get lt-m (nth 2 i3)) lt-m no-mv-ret-p)
+            (or (xa-be-x64-pp-r2-dead-sr-p d rest lt-m no-mv-ret-p 96)
+                (and (not (null lv-ctx)) (not (fx= d (nth 3 lv-ctx))) (not (fx= d 11))
+                     (xa-be-x64-pp-hbm-reg-dead-p d rest (nth 0 lv-ctx) (nth 1 lv-ctx) (nth 2 lv-ctx))))
+            (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16)))
+     (let* ((i1 (car xs)) (i3 (nth 2 xs)) (t3 (cddr (cdr xs)))
+            (dv (if (fx= (car i1) 12) (fx- 0 (nth 2 i1)) (nth 2 i1)))
+            (skip-l (and (not has-ind) (pairp t3) (pairp (cdr t3)) (fx= (car (car t3)) 0)
+                         (xa-be-x64-peep-local-lbl-p (nth 1 (car t3))) (not (has ref-m (nth 1 (car t3))))))
+            (t4 (if skip-l (cdr t3) t3))
+            (skip-sx (and (pairp t4) (pairp (cdr t4)) (equal (car t4) (list 145 32 d d))))
+            (t5 (if skip-sx (cdr t4) t4))
+            (st (car t5)) (rest (cdr t5)))
+       (cons (cons ld-z (xa-rev-prepend mid-r (list (list 266 d dv) (list 5 "o" (nth 2 i3)) st))) rest)))
+    ((and (fx> k 0) (xa-be-x64-pp-i32-mid-ok-p d (car xs)))
+     (xa-be-x64-pp-i32-straddle-try d ld-z (cdr xs) (fx- k 1) (cons (car xs) mid-r) lt-m ref-m has-ind no-mv-ret-p lv-ctx))
+    (t nil)))
+
+;; True when any instruction in `insts[i..n)` invokes `rt_fbip_*` (or primitive flat-vector `rt_fbip_*_vec_set*` when `pvec-only`).
+(def- xa-air-opt-h-inline-has-fbip-insts-p ((insts vec) (i i64) (n i64) (pvec-only bool)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins))))
+      (if (and (equal op "call.rt")
+               (let ((rn (xa-air-v-callee-name (xa-air-inst-args ins))))
+                 (if pvec-only
+                   (xa-set-has rn " rt_fbip_i64_vec_set rt_fbip_i32_vec_set rt_fbip_f64_vec_set rt_fbip_f32_vec_set rt_fbip_u8_vec_set rt_fbip_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 ")
+                   (and (stringp rn) (fx>= (len rn) 8) (string-eq-at rn 0 "rt_fbip_")))))
+        t
+        (xa-air-opt-h-inline-has-fbip-insts-p insts (fx+ i 1) n pvec-only)))))
+
+;; True when any block in `blocks[b..nb)` calls an `rt_fbip_*` runtime helper (or primitive-vector setter when `pvec-only`).
+(def xa-air-opt-h-inline-has-fbip-p ((blocks vec) (b i64) (nb i64) (pvec-only bool)) -> bool
+  (if (fx>= b nb)
+    nil
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (if (xa-air-opt-h-inline-has-fbip-insts-p insts 0 (vec-len insts) pvec-only)
+        t
+        (xa-air-opt-h-inline-has-fbip-p blocks (fx+ b 1) nb pvec-only)))))
+
+;; Defense-in-depth aliasing check: reject inlining an `rt_fbip_*` callee when the call site aliases two arg vars.
+(def xa-air-opt-h-inline-fbip-args-ok-p (cargs callee)
+  (if (not (xa-air-opt-h-inline-has-dup-var-p cargs))
+    t
+    (let ((cblocks (xa-air-fn-blocks callee)))
+      (not (xa-air-opt-h-inline-has-fbip-p cblocks 0 (vec-len cblocks) nil)))))
+
+;; Count `(nc, ucalls, pvec-fbips)` across `insts[i..n)` for AIR-H `!T` small-leaf trap-inlining size budgeting.
+(def- xa-air-opt-h-inline-nc-insts ((insts vec) (i i64) (n i64) (nc i64) (uc i64) (fb i64))
+  (if (fx>= i n)
+    (list nc uc fb)
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
+           (nc1 (if (equal op "h.const") nc (fx+ nc 1)))
+           (uc1 (if (or (equal op "call") (equal op "call.u") (equal op "call.clo") (equal op "h.mv.call"))
+                  (fx+ uc 1) uc))
+           (fb1 (if (and (equal op "call.rt")
+                         (xa-set-has (xa-air-v-callee-name (xa-air-inst-args ins))
+                           " rt_fbip_i64_vec_set rt_fbip_i32_vec_set rt_fbip_f64_vec_set rt_fbip_f32_vec_set rt_fbip_u8_vec_set rt_fbip_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 "))
+                  (fx+ fb 1) fb)))
+      (xa-air-opt-h-inline-nc-insts insts (fx+ i 1) n nc1 uc1 fb1))))
+
+;; Count `(nc, ucalls, pvec-fbips)` across `blocks[b..nb)` for AIR-H `!T` small-leaf trap-inlining budgeting.
+(def- xa-air-opt-h-inline-nc-blks ((blocks vec) (b i64) (nb i64) (nc i64) (uc i64) (fb i64))
+  (if (fx>= b nb)
+    (list nc uc fb)
+    (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (r (xa-air-opt-h-inline-nc-insts insts 0 (vec-len insts) nc uc fb))
+           (tc (if (and (not (null tm))
+                        (let ((to (str (xa-air-term-op tm))))
+                          (or (equal to "tailcall") (equal to "tailcall.u") (equal to "tailcall.clo"))))
+                 1 0)))
+      (xa-air-opt-h-inline-nc-blks blocks (fx+ b 1) nb (nth 0 r) (fx+ (nth 1 r) tc) (nth 2 r)))))
+
+;; Size gate for `'trap-ok` AIR-H inlining: keeps <= 40 insts generally, and allows <= 44 non-const insts for true
+;; small primitive-vector `!T` FBIP leaves (`<= 8` blocks, `1..2` primitive-vector setters, `<= 1` user call).
+(def xa-air-opt-h-inline-trap-sz-ok-p ((blocks vec) (nb i64) (ni i64)) -> bool
+  (let ((n0 (if (fx>= ni 0) ni (xa-air-opt-h-inline-count-insts-blks blocks 0 nb 0))))
+    (cond
+      ((fx<= n0 40) t)
+      ((and (fx<= nb 8) (fx<= n0 72) (xa-air-opt-h-inline-has-fbip-p blocks 0 nb t))
+       (let ((c (xa-air-opt-h-inline-nc-blks blocks 0 nb 0 0 0)))
+         (and (fx<= (nth 0 c) 44) (fx<= (nth 1 c) 1) (fx>= (nth 2 c) 1) (fx<= (nth 2 c) 2))))
+      (t nil))))
+
+;; True when `attrs` on an M4b direct call contains only inline-safe metadata (`mv-exact` and `bmask`).
+(def xa-air-m4b-inline-call-attrs-ok-p (attrs)
+  (cond
+    ((null attrs) t)
+    ((and (pairp (car attrs))
+          (or (equal (car attrs) '("mv-exact" t))
+              (and (equal (str (car (car attrs))) "bmask") (pairp (cdr (car attrs))) (numberp (nth 1 (car attrs))))))
+     (xa-air-m4b-inline-call-attrs-ok-p (cdr attrs)))
+    (t nil)))
+
+;; True when AIR `call.rt` on x86-64 invokes `rt_w1f_u8_copy_fast` with 3 args and 0 dsts (preserves `rcx/r8/r9/r10`).
+(def xa-air-ra-u8-cf-p (x64-p opstr raw-args def-vids) -> bool
+  (and x64-p (equal opstr "call.rt")
+       (equal (xa-air-v-callee-name raw-args) "rt_w1f_u8_copy_fast")
+       (fx= (xa-list-len raw-args) 4) (null def-vids)))
+
+;; Clobber list for x86-64 `rt_w1f_u8_copy_fast` (preserves `rcx`, `r8`, `r9`, `r10` across both 64 B fast path and cold fallback).
+(def xa-air-ra-u8-cf-clobs ()
+  '("rax" "rdx" "rsi" "rdi" "xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7"
+    "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15" "flags"))
+
+;; True when runtime helper `rn` mutates a boxed container or freezes a buffer in place and must block M4b inlining.
+(def xa-air-m4b-inline-forbid-fbip-p (rn)
+  (or (xa-air-v-fbip-rt-p rn) (equal rn "rt_fbip_strbuf_to_str") (equal rn "rt_fbip_bytes_from_tvec")))

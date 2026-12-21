@@ -2285,7 +2285,62 @@
                 (xa-be-a64-e2 'lbl lret))))
     (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st2)))
 
-;; Lower `call.rt` via inline small-n vec-make fast path (when `fast-p` is true), GC-staged `(argc, argv)`, or fixed AAPCS64 call.
+;; Inline AArch64 nursery-window fast path for `rt_w1d_vec_writable`: tests
+;; `x0 >=u [x28,#16]` (nursery-start), `x0 >=u [x28,#65488]` (arena-base), and `x0 <u x26` (hl), offloading
+;; `bl rt_w1d_vec_writable` to the cold stream so hot primitive-vector stores stay frameless. When `dst` is `x0`,
+;; joins through `x1` -> `(mov-rr 0 1)` after `(lbl ldone)` so `(lbl ldone)` always lies strictly inside `[hs, he)`.
+(def- xa-be-a64-emit-vec-writable-fast (vw-p dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st)
+  (let* ((st0 (xa-be-a64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st))
+         (lslow-r (xa-be-a64-new-lbl ".La_vw_o_" st0)) (lslow (car lslow-r))
+         (ldone-r (xa-be-a64-new-lbl ".La_vw_d_" (cdr lslow-r))) (ldone (car ldone-r))
+         (dl (xa-be-a64-vreg-loc (xa-air-v-dst-name (car dsts)) loc-map vmap fr))
+         (dst-x0-p (and (pairp dl) (eq (car dl) 'gpr) (fx= (cdr dl) 0)))
+         (st1 (->> (cdr ldone-r)
+                (xa-be-a64-e4 'ldr-x 16 28 16)
+                (xa-be-a64-e3 'cmp-r 0 16)
+                (xa-be-a64-e3 'bcond "cc" lslow)
+                (xa-be-a64-e4 'add-i12 16 28 15)
+                (xa-be-a64-e4 'ldr-x 16 16 4048)
+                (xa-be-a64-e3 'cmp-r 0 16)
+                (xa-be-a64-e3 'bcond "cc" lslow)
+                (xa-be-a64-e3 'cmp-r 0 26)
+                (xa-be-a64-e3 'bcond "cs" lslow)
+                (xa-be-a64-e4 'movz (if dst-x0-p 1 0) 1 0)
+                (xa-be-a64-e2 'b ldone)))
+         (st2 (if dst-x0-p
+                (->> st1
+                  (xa-be-a64-ec2 'lbl lslow)
+                  (xa-be-a64-ec2 'bl "rt_w1d_vec_writable")
+                  (xa-be-a64-ec3 'mov-rr 1 0)
+                  (xa-be-a64-ec2 'b ldone)
+                  (xa-be-a64-e2 'lbl ldone)
+                  (xa-be-a64-e3 'mov-rr 0 1))
+                (->> st1
+                  (xa-be-a64-ec2 'lbl lslow)
+                  (xa-be-a64-ec2 'bl "rt_w1d_vec_writable")
+                  (xa-be-a64-ec2 'b ldone)
+                  (xa-be-a64-e2 'lbl ldone)))))
+    (if dst-x0-p st2 (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st2))))
+
+;; Inline AArch64 NEON 64-byte fast path for `call.rt rt_w1f_u8_copy_fast(x0=dst, x1=src, x2=len)`:
+;; executes 2x32B `ldp-q`/`stp-q` pairs on `len == 64` (zero `bl`/`ret`) with local inline fallback for other lengths.
+(def- xa-be-a64-emit-u8-copy-fast64 (cargs loc-map vmap fr valtbl data-map st)
+  (let* ((st0 (xa-be-a64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st))
+         (lslow-r (xa-be-a64-new-lbl ".La_cf64_s_" st0)) (lslow (car lslow-r))
+         (ldone-r (xa-be-a64-new-lbl ".La_cf64_d_" (cdr lslow-r))) (ldone (car ldone-r)))
+    (->> (cdr ldone-r)
+      (xa-be-a64-e3 'cmp-i 2 64)
+      (xa-be-a64-e3 'bcond "ne" lslow)
+      (xa-be-a64-e5 'ldp-q-off 0 1 1 0)
+      (xa-be-a64-e5 'ldp-q-off 2 3 1 2)
+      (xa-be-a64-e5 'stp-q-off 0 1 0 0)
+      (xa-be-a64-e5 'stp-q-off 2 3 0 2)
+      (xa-be-a64-e2 'b ldone)
+      (xa-be-a64-e2 'lbl lslow)
+      (xa-be-a64-e2 'bl "rt_w1f_u8_copy_fast")
+      (xa-be-a64-e2 'lbl ldone))))
+
+;; Lower `call.rt` via inline small-n vec-make / nursery-window fast paths (when `fast-p` is true), GC-staged `(argc, argv)`, or fixed AAPCS64 call.
 (def xa-be-a64-emit-call-rt-opts (dsts args loc-map vmap fr valtbl data-map use-cnt-m fast-p st)
   (let* ((rt-name (xa-air-v-callee-name args))
          (cargs (cdr args))
@@ -2299,6 +2354,14 @@
               (and (pairp dl) (eq (car dl) 'gpr)))
             (not (xa-cmod-sandbox-p (nth 2 st))))
        (xa-be-a64-emit-vec-make-fast dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st0))
+      ((and fast-p (not need-mv-p) (not (xa-cmod-opt-size-p (nth 2 st)))
+            (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1)
+            (equal rt-name "rt_w1d_vec_writable"))
+       (xa-be-a64-emit-vec-writable-fast t dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st0))
+      ((and fast-p (not need-mv-p) (not (xa-cmod-opt-size-p (nth 2 st)))
+            (equal rt-name "rt_w1f_u8_copy_fast")
+            (fx= (xa-list-len cargs) 3) (null dsts))
+       (xa-be-a64-emit-u8-copy-fast64 cargs loc-map vmap fr valtbl data-map st0))
       (var-p
        (let* ((argc (xa-list-len cargs))
               (st1 (xa-be-a64-stage-argv-loop cargs 0 argc fr loc-map vmap data-map st0)))

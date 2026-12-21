@@ -2095,6 +2095,22 @@
         (if (pairp per-slot-facts) (cdr per-slot-facts) nil)
         (cons (list (xa-air-v-dst-name d0) (xa-air-v-param-type d0) sf) acc)))))
 
+;; True when `v` matches any `(var x)` in operand list `args`.
+(def- xa-air-opt-h-inline-var-in-p (v args)
+  (cond
+    ((null args) nil)
+    ((and (eq (xa-air-v-op-tag (car args)) 'var) (equal (xa-air-v-op-arg1 (car args)) v)) t)
+    (t (xa-air-opt-h-inline-var-in-p v (cdr args)))))
+
+;; True when operand list `args` passes the same SSA variable at two distinct argument positions.
+(def xa-air-opt-h-inline-has-dup-var-p (args)
+  (cond
+    ((null args) nil)
+    ((and (eq (xa-air-v-op-tag (car args)) 'var)
+          (xa-air-opt-h-inline-var-in-p (xa-air-v-op-arg1 (car args)) (cdr args)))
+     t)
+    (t (xa-air-opt-h-inline-has-dup-var-p (cdr args)))))
+
 ;; Splices eligible direct calls or splits the caller block around a cloned DAG, enforcing call guards,
 ;; types and a caller growth budget of 360 for pure callees or 200 for impure ones.
 (def- xa-air-opt-h-inline-insts (insts i n caller-name caller-caps cand-map fn-fix-m
@@ -2147,6 +2163,7 @@
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
                       (fx<= (fx+ added est-max) caller-budget)
                       (xa-air-opt-h-inline-args-match-p cargs cparams cur-vt)
+                      (xa-air-opt-h-inline-fbip-args-ok-p cargs callee)
                       (xa-air-opt-h-inline-dsts-match-p dsts (xa-air-fn-rets callee))
                       ;; W6A soundness: never clone a callee whose tailcall targets the caller (would
                       ;; convert mutual tail recursion into non-tail self recursion and overflow the stack).
