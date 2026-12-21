@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   AlienOsVaultCert: pinned AOSVP1 vault demo policy SHA-256 digests (cross-checked live against
   vlt-policy-digest-hex in tests/run_os_vault_access_test.aln) and whole-OS 12-profile matrix /

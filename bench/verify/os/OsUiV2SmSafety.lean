@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiV2SmSafety: universal Lean 4.36.0 safety, isolation, monotonicity, and cross-subsystem
   composition theorems for AlienOS Desktop Shell V2 (WM 2.0 snap-tiling & pointer/session fences,

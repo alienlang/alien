@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsWholeSystemSafetyV4: universal Lean 4.36.0 theorems W5-V4 bridges, 40-bit mask algebra (W13a),
   and W13..W16 cross-subsystem safety proofs of Whole-OS Composed Proven Access V4 (AOSW4, Approved v13.1),

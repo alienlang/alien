@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsDevAccessSafety: universal Lean 4 safety theorems (H1..H27) over the mechanically extracted
   HW-HAL Proven Device Access roots OsDevAccessExtracted (generated from lib/os_dev_access.aln by

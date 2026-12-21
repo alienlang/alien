@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
 OsCapstoneBridge.lean -- Compositional Lean 4.36.0 bridge proofs (C1..C13) for the
 AlienOS Capstone (`CAPSTONE-KVM-V1`, `CAPSTONE-V2.1`, `CAPSTONE-A64-V1`), directly over the

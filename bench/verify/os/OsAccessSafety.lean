@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsAccessSafety: Universal Lean 4 safety theorems (A1..A16) and non-vacuity / mode witnesses
   (W1..W6c) proved directly over the mechanically extracted AlienFS Proven Access kernel

@@ -1,3 +1,6 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: bench/verify/os/AlienOSModel.pins
+-- @alien-diff-harness: tests/run_os_formal_test.aln
 /-
   AlienOSModel.lean -- Layer-0 AlienOS Microkernel Formal Model (Init-only Lean 4)
 
@@ -40,22 +43,32 @@ abbrev CapWord := BitVec 64
 abbrev PteWord := BitVec 64
 abbrev Pfn     := BitVec 40
 
+/-- Canonical 8-bit capability right bitmasks pinned to `lib/os_sys.aln` (`os-right-*`) via `AlienOSModel.pins`. -/
+def RIGHT_R_NAT : Nat := 1
+def RIGHT_W_NAT : Nat := 2
+def RIGHT_X_NAT : Nat := 4
+def RIGHT_S_NAT : Nat := 8
+def RIGHT_V_NAT : Nat := 16
+def RIGHT_G_NAT : Nat := 32
+def RIGHT_K_NAT : Nat := 64
+def RIGHT_I_NAT : Nat := 128
+
 /-- Read right (bit 0), matching `os-right-r` in `lib/os_sys.aln`. -/
-def RIGHT_R : Rights := 1#8
+def RIGHT_R : Rights := BitVec.ofNat 8 RIGHT_R_NAT
 /-- Write right (bit 1), matching `os-right-w`. -/
-def RIGHT_W : Rights := 2#8
+def RIGHT_W : Rights := BitVec.ofNat 8 RIGHT_W_NAT
 /-- Execute right (bit 2), matching `os-right-x`. -/
-def RIGHT_X : Rights := 4#8
+def RIGHT_X : Rights := BitVec.ofNat 8 RIGHT_X_NAT
 /-- IPC send right (bit 3), matching `os-right-s`. -/
-def RIGHT_S : Rights := 8#8
+def RIGHT_S : Rights := BitVec.ofNat 8 RIGHT_S_NAT
 /-- IPC receive right (bit 4), matching `os-right-v`. -/
-def RIGHT_V : Rights := 16#8
+def RIGHT_V : Rights := BitVec.ofNat 8 RIGHT_V_NAT
 /-- Grant / derive right (bit 5), matching `os-right-g`. -/
-def RIGHT_G : Rights := 32#8
+def RIGHT_G : Rights := BitVec.ofNat 8 RIGHT_G_NAT
 /-- Revoke-object / kill-domain right (bit 6), matching `os-right-k`. -/
-def RIGHT_K : Rights := 64#8
+def RIGHT_K : Rights := BitVec.ofNat 8 RIGHT_K_NAT
 /-- Interrupt right (bit 7), matching `os-right-i`. -/
-def RIGHT_I : Rights := 128#8
+def RIGHT_I : Rights := BitVec.ofNat 8 RIGHT_I_NAT
 
 /-- Bitfield masks partitioning a 64-bit capability word:
     bits 0..7 = rights (8b), bits 8..31 = obj_id (24b),
@@ -1058,3 +1071,5 @@ def RefSlotRetiredAt (s : RefSlotState) (id : Nat) : Prop :=
     c.epoch = refSlotEpochMax ∧ c.retired = true ∧ c.active = false
 
 end AlienOS
+-- BEGIN ALIENOSMODEL PINNED FOOTER
+-- END ALIENOSMODEL PINNED FOOTER

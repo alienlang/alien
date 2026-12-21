@@ -1,12 +1,12 @@
 # Lean 4 Proof Provenance Audit & 3-Tier Ratchet
 
-This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, toolchain pin, reusable `.pins` compatibility checker, and audit across all 312 `.lean` files in [`bench/verify/`](../bench/verify/) and [`lib/`](../lib/) (enumerating all 207 audited proof files individually and summarizing the 105 exempt generated/negative-fixture files by category and explicit manifest).
+This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, toolchain pin, reusable `.pins` compatibility checker, and audit across all 318 `.lean` files in [`bench/verify/`](../bench/verify/) and [`lib/`](../lib/) (enumerating all 210 audited proof files individually and summarizing the 108 exempt generated/negative-fixture files by category and explicit manifest).
 
 ## Toolchain Pin & Enforcement Tooling
 
 - **Repo-wide Lean 4 toolchain pin**: [`lean-toolchain`](../lean-toolchain) pins the default Elan toolchain to `leanprover/lean4:v4.36.0` (exact commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`), unifying default `make verify-*` runs under Lean 4.36.0 while keeping `LEAN=` overrides optional in `Makefile`.
-- **Reusable `.pins` verifier**: [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) verifies Wave 7/8 prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)` manifests (`MlMobile{Layout,Plan,Quant}Proofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured `(lean-pins ...)` or `key = value` manifests pinning live constants, struct offsets, enum tags, file SHA-256 digests, and wired differential harnesses across `.aln`, `.h`, `.c`, `.cu`, `.cuh`, and `.lean` files (enforcing repo containment, C whole-file `#ifndef` include guards, lexical comment/string/char/guillemet/raw-string masking, C octal/unsigned/width rules, Lean balanced expressions and inner/declared integer width bounds, `O(N+K)` cached per-file symbol indexing, strict clause kinds, proof-binding `--expect-lean-file`, and failing closed on any 1-value mismatch or missing symbol).
-  - Run all repo `.pins` checks (`DbMobileProofs.pins` + `MlMobile{Layout,Plan,Quant}Proofs.pins` + `AlienWebWave{7,8}Safety.pins`, 6/6 verified): `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
+- **Reusable `.pins` verifier**: [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) verifies Wave 7/8 prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)` manifests (`MlMobile{Layout,Plan,Quant}Proofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured `(lean-pins ...)` (`AlienOSModel.pins`) or `key = value` manifests pinning live constants, struct offsets, enum tags, whole-prefix SHA-256 digests, and wired differential harnesses across `.aln`, `.h`, `.c`, `.cu`, `.cuh`, and `.lean` files (enforcing repo containment, C whole-file `#ifndef` include guards, lexical comment/string/char/guillemet/raw-string masking, C octal/unsigned/width rules, Lean balanced expressions and inner/declared integer width bounds, `O(N+K)` cached per-file symbol indexing, strict clause kinds, proof-binding `--expect-lean-file`, and failing closed on any 1-value mismatch or missing symbol).
+  - Run all repo `.pins` checks (`DbMobileProofs.pins` + `MlMobile{Layout,Plan,Quant}Proofs.pins` + `AlienOSModel.pins` + `verify_touch_theorems.pins` + `AlienWebWave{7,8}Safety.pins`, 8/8 verified): `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
   - Run built-in 137-case positive and negative tamper tests: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --self-test`
   - Fail closed when no `lean` binary is installed: pass `--require-lean` (default emits an explicit `[SKIP]` line when `lean` is absent while still verifying `lean-toolchain`)
 - **3-tier provenance checker, auditor, and ratchet**: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) (implemented in [`bench/verify/rv_provenance.aln`](../bench/verify/rv_provenance.aln)) provides:
@@ -30,32 +30,32 @@ Every non-generated, non-negative-fixture `.lean` proof file under `bench/verify
   - Used for abstract protocol theorems, mathematical reference specs imported by extracted proofs, or machine-model comparison benchmarks.
   - Must never contain `-- BEGIN EXTRACTED` blocks or mechanical extraction generator headers (negated prose explaining a model is not extracted is allowed).
 - **Strict exemption rules (zero basename wildcards)**:
-  - Generated files (`91` files): either in the explicit static prelude/contract manifest (`AlienPrelude.lean`, `AlienSModel.lean`, `alien_extracted.lean`, `contracts_demo.lean`, `AdspCertificates.lean`, `MlMobile*Contracts.lean`) OR carrying a verified mechanical generator header in lines 1..10 (never hybrid files with inline `-- BEGIN EXTRACTED`) AND wired in live extraction runners.
+  - Generated files (`94` files): either in the explicit static prelude/contract manifest (`AlienPrelude.lean`, `AlienSModel.lean`, `alien_extracted.lean`, `contracts_demo.lean`, `AdspCertificates.lean`, `MlMobile*Contracts.lean`) OR carrying a verified mechanical generator header in lines 1..10 (never hybrid files with inline `-- BEGIN EXTRACTED`) AND wired in live extraction runners.
   - Negative fixtures (`14` files): strictly enumerated by exact repo-relative path in the 14-file negative-fixture manifest inside [`bench/verify/rv_provenance.aln`](../bench/verify/rv_provenance.aln) (new files named `*Neg.lean` or `*_neg_*.lean` cannot bypass provenance checks).
   - Invalid, duplicate, or misplaced (`> line 30`) `-- @alien-proof:` headers fail closed even on exempt files.
 
 ## Snapshot Inventory Summary
 
-- **Total `.lean` files scanned across `bench/verify/` and `lib/`**: `312`
-  - **Exempt generated outputs, preludes, and emitted certificates**: `91`
+- **Total `.lean` files scanned across `bench/verify/` and `lib/`**: `318`
+  - **Exempt generated outputs, preludes, and emitted certificates**: `94`
   - **Exempt negative test and mutant-refutation fixtures**: `14`
-  - **Audited non-generated, non-negative proof files**: `207`
-- **Baseline inventory vs tagged evidence across the 207 proof files** (reproducible via `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`):
-  - **Currently tagged with `-- @alien-proof:`**: `7` (`0` invalid tags; `3` `extracted`: `bench/verify/db_mobile/DbMobileExtractedProof.lean`, `bench/verify/jwt_checked/JwtCheckedProof.lean`, `bench/verify/msgpack_checked/MsgpackCheckedProof.lean`; `4` `pinned-model`: `bench/verify/db_mobile/DbMobileProofs.lean` + `bench/verify/ml_mobile/MlMobile{Layout,Plan,Quant}Proofs.lean`)
-  - **Untagged legacy baseline inventory**: `200` (classified below using the same extraction-wiring and pin/harness predicates enforced once files are tagged; full live `check-lean-pins.aln` execution runs on every file once tagged `-- @alien-proof: pinned-model`)
-    - **Currently Extracted** (imports live subsystem `*Extracted*.lean` or inline block with verified extraction script wiring): `90` (plus `3` already tagged above = `93` total extracted)
-    - **Currently Pinned-Model** (paired with live `.pins`, elaborated obligation manifest, or differential trace harness): `11` (plus `4` already tagged above = `15` total pinned-model)
-    - **Currently Unpinned Hand-Written Model / Design-Spec** (legacy burn-down backlog): `99`
-- **Counts by owning Domain Sub-Orchestrator** (207 proof files):
+  - **Audited non-generated, non-negative proof files**: `210`
+- **Baseline inventory vs tagged evidence across the 210 proof files** (reproducible via `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`):
+  - **Currently tagged with `-- @alien-proof:`**: `83` (`0` invalid tags; `62` `extracted` including all 55 OS/Vault/Whole extracted proofs [52 existing + 3 dedicated `OsNet{Hardening,WlSm,WlV4Sm}ExtractionProofs.lean`] + `AdspHelpers`, `MediaProofs`, `TouchExtractedProof`, `TouchKitExtractedProof`, `db_mobile`, `jwt_checked`, `msgpack_checked`; `6` `pinned-model` covering `AlienOSModel.lean` [8 live `os-right-*` constants, whole-prefix SHA-256, and live `lib/os_ref.aln` <-> Lean 4 `AlienOS.cap_derive`/`cap_revoke` differential harness + escalation mutant kill], `lib/touch/verify_touch_theorems.lean`, `DbMobileProofs.lean`, and `MlMobile{Layout,Plan,Quant}Proofs.lean`; `15` `design-spec` covering the 11 OS/Vault protocol & architecture spec modules, 3 `audio_rt` `Adsp{Phase2,Phase3,Wave345}.lean` modules, and `lib/browser/verify_sec_theorems.lean`)
+  - **Untagged legacy baseline inventory**: `127` (`0` untagged files remaining in `bench/verify/os/`, `bench/verify/os_net_extract/`, `bench/verify/vault/`, `bench/verify/whole_v2/`, `bench/verify/whole_v3/`, `bench/verify/whole_v4/`, `bench/verify/audio_rt/`, `bench/verify/media/`, `bench/verify/touch/`, `bench/verify/touch_kit/`, `lib/browser/`, and `lib/touch/`; remaining 127 classified below)
+    - **Currently Extracted** (imports live subsystem `*Extracted*.lean` or inline block with verified extraction script wiring): `34` untagged (plus `62` tagged above = `96` total extracted)
+    - **Currently Pinned-Model** (paired with live `.pins`, elaborated obligation manifest, or differential trace harness): `10` untagged (plus `6` tagged above = `16` total pinned-model)
+    - **Currently Unpinned Hand-Written Model / Design-Spec** (legacy burn-down backlog): `83` untagged (plus `15` tagged `design-spec` above = `98`)
+- **Counts by owning Domain Sub-Orchestrator** (210 proof files):
   - **Core/ACR & Compiler**: `55` total (`10` extracted, `0` pinned-model, `45` unpinned backlog)
   - **Quality/Crypto**: `32` total (`22` extracted, `0` pinned-model, `10` unpinned backlog)
   - **ML/GPU**: `32` total (`0` extracted, `11` pinned-model, `21` unpinned backlog)
-  - **OS/XR**: `70` total (`54` extracted, `1` pinned-model, `15` unpinned backlog)
-  - **Mobile/Web/DB**: `18` total (`7` extracted, `3` pinned-model, `8` unpinned backlog)
+  - **OS/XR**: `73` total (`57` extracted [56 tagged + 1 untagged `EmbeddedKitProofs.lean`], `1` pinned-model [tagged `AlienOSModel.lean`], `14` tagged `design-spec` [`CapProofs`, `FrameProofs`, `IpcProofs`, `MovePageProofs`, `KernelInvariants`, `ConcurrentSmpProofs`, `OsFsFlashJournalSafety`, `OsNetHardeningSafety`, `OsNetWlSmSafety`, `OsNetWlV4SmSafety`, `OsVaultLockDag`, `AdspPhase2`, `AdspPhase3`, `AdspWave345`], `1` remaining untagged [`InterlockFsm.lean`]; **0 untagged** in `os/`, `os_net_extract/`, `vault/`, `whole_v2..4/`, `audio_rt/`)
+  - **Mobile/Web/DB**: `18` total (`7` extracted [4 tagged + 3 untagged], `4` pinned-model [2 tagged + 2 untagged], `1` tagged `design-spec` [`lib/browser/verify_sec_theorems.lean`], `6` unpinned backlog)
 
-## Currently Extracted Proof Files (93)
+## Currently Extracted Proof Files (96)
 
-These proof files already prove theorems directly over mechanically extracted code with a live extraction check. During legacy header burn-down, each domain adds `-- @alien-proof: extracted` to the top of these files.
+These proof files prove theorems directly over mechanically extracted code with a live extraction check (62 tagged `-- @alien-proof: extracted`, 34 untagged legacy). During legacy header burn-down, each domain adds `-- @alien-proof: extracted` to the remaining untagged files.
 
 - **Core/ACR & Compiler** (10 files)
   - [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean): imports `alien_extracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) (live `alien-lean` Workload 5 extraction)
@@ -91,8 +91,8 @@ These proof files already prove theorems directly over mechanically extracted co
   - [`bench/verify/tls13_checked/Tls13CheckedProof.lean`](../bench/verify/tls13_checked/Tls13CheckedProof.lean): imports `Tls13CheckedExtracted`; extraction check: [`bench/verify/tls13_checked/check-tls13-extraction.aln`](../bench/verify/tls13_checked/check-tls13-extraction.aln)
   - [`bench/verify/wire_checked/WireCheckedProof.lean`](../bench/verify/wire_checked/WireCheckedProof.lean): imports `WireCheckedExtracted`; extraction check: [`bench/verify/wire_checked/check-wire-extraction.aln`](../bench/verify/wire_checked/check-wire-extraction.aln)
   - [`bench/verify/ws_checked/WsCheckedProof.lean`](../bench/verify/ws_checked/WsCheckedProof.lean): imports `WsCheckedExtracted`; extraction check: [`bench/verify/ws_checked/check-ws-extraction.aln`](../bench/verify/ws_checked/check-ws-extraction.aln)
-- **OS/XR** (54 files)
-  - [`bench/verify/audio_rt/AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean): inline `-- BEGIN EXTRACTED` / `-- END EXTRACTED` block; extraction check: `Makefile` `verify-audio-rt` (`alien-lean --roots` byte-check)
+- **OS/XR** (57 files: 56 tagged `-- @alien-proof: extracted`, 1 untagged in `interlock`)
+  - [`bench/verify/audio_rt/AdspHelpers.lean`](../bench/verify/audio_rt/AdspHelpers.lean): tagged `-- @alien-proof: extracted`, inline `-- BEGIN EXTRACTED` / `-- END EXTRACTED` block; extraction check: `Makefile` `verify-audio-rt` (`alien-lean --roots` byte-check)
   - [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean): imports `DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`; extraction check: `Makefile` `verify-interlock` (`tests/run_interlock_verify_test.aln`)
   - [`bench/verify/os/AlienOsDesktopEndToEnd.lean`](../bench/verify/os/AlienOsDesktopEndToEnd.lean): imports `OsUiAccessExtracted`, `OsUiHwSmExtracted`, `OsUiProtoSmExtracted`, `OsUiMediaSmExtracted`, `OsUiCompositorExtracted`, `OsUiSessionSmExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean): imports `OsNetWlExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
@@ -113,16 +113,19 @@ These proof files already prove theorems directly over mechanically extracted co
   - [`bench/verify/os/OsNetAccessSafety.lean`](../bench/verify/os/OsNetAccessSafety.lean): imports `OsNetAccessExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetBrowserTabSafety.lean`](../bench/verify/os/OsNetBrowserTabSafety.lean): imports `OsNetBrowserTabExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetFreestandingBridge.lean`](../bench/verify/os/OsNetFreestandingBridge.lean): imports `OsNetAccessExtracted`, `ExtractedOsNetFreestanding`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
-  - [`bench/verify/os/OsNetH3Safety.lean`](../bench/verify/os/OsNetH3Safety.lean): imports `OsNetH3Extracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  - [`bench/verify/os/OsNetH3Safety.lean`](../bench/verify/os/OsNetH3Safety.lean): tagged `-- @alien-proof: extracted`, imports `OsNetH3Extracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  - [`bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean`](../bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean): tagged `-- @alien-proof: extracted`, imports `OsNetHardeningExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) + [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`NHE1..NHE4`)
   - [`bench/verify/os/OsNetIpv6Safety.lean`](../bench/verify/os/OsNetIpv6Safety.lean): imports `OsNetIpv6Extracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetQuicSafety.lean`](../bench/verify/os/OsNetQuicSafety.lean): imports `OsNetQuicExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetTcpSafety.lean`](../bench/verify/os/OsNetTcpSafety.lean): imports `OsNetTcpExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetTcpSrvSafety.lean`](../bench/verify/os/OsNetTcpSrvSafety.lean): imports `OsNetTcpSrvExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetTlsNativeSafety.lean`](../bench/verify/os/OsNetTlsNativeSafety.lean): imports `OsNetTlsNativeExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsNetWlObligations.lean`](../bench/verify/os/OsNetWlObligations.lean): imports `OsNetWlExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
-  - [`bench/verify/os/OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean): imports `OsNetWlExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
-  - [`bench/verify/os/OsNetWlV4CompSafety.lean`](../bench/verify/os/OsNetWlV4CompSafety.lean): imports `OsNetWlV4CompExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
-  - [`bench/verify/os/OsNetWlV4Safety.lean`](../bench/verify/os/OsNetWlV4Safety.lean): imports `OsNetWlExtracted`, `OsNetWlV4Extracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  - [`bench/verify/os/OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean): tagged `-- @alien-proof: extracted`, imports `OsNetWlExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  - [`bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean`](../bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean): tagged `-- @alien-proof: extracted`, imports `OsNetWlSmExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) + [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`WSME1..WSME4`)
+  - [`bench/verify/os/OsNetWlV4CompSafety.lean`](../bench/verify/os/OsNetWlV4CompSafety.lean): tagged `-- @alien-proof: extracted`, imports `OsNetWlV4CompExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  - [`bench/verify/os/OsNetWlV4Safety.lean`](../bench/verify/os/OsNetWlV4Safety.lean): tagged `-- @alien-proof: extracted`, imports `OsNetWlExtracted`, `OsNetWlV4Extracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
+  - [`bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean`](../bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean): tagged `-- @alien-proof: extracted`, imports `OsNetWlV4SmExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) + [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`WSM4E1..WSM4E4`)
   - [`bench/verify/os/OsUiAccessObligations.lean`](../bench/verify/os/OsUiAccessObligations.lean): imports `OsUiAccessExtracted`, `OsAccessExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsUiAccessSafety.lean`](../bench/verify/os/OsUiAccessSafety.lean): imports `OsUiAccessExtracted`, `OsAccessExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
   - [`bench/verify/os/OsUiCompositorSafety.lean`](../bench/verify/os/OsUiCompositorSafety.lean): imports `OsUiCompositorExtracted`; extraction check: [`bench/verify/os/os_spec_extract.aln`](../bench/verify/os/os_spec_extract.aln) + [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
@@ -150,14 +153,14 @@ These proof files already prove theorems directly over mechanically extracted co
   - [`bench/verify/db/AlienDbExtractedProof.lean`](../bench/verify/db/AlienDbExtractedProof.lean): imports `AlienDbExtracted`; extraction check: [`bench/verify/db/check-db-extraction.aln`](../bench/verify/db/check-db-extraction.aln)
   - [`bench/verify/db_mobile/DbMobileExtractedProof.lean`](../bench/verify/db_mobile/DbMobileExtractedProof.lean): tagged `-- @alien-proof: extracted`, imports `DbMobileExtracted`; extraction check: [`bench/verify/db_mobile/check-db-mobile-extraction.aln`](../bench/verify/db_mobile/check-db-mobile-extraction.aln)
   - [`bench/verify/game/GameProofs.lean`](../bench/verify/game/GameProofs.lean): imports `GameExtracted`; extraction check: [`bench/verify/game/check-game-extraction.aln`](../bench/verify/game/check-game-extraction.aln)
-  - [`bench/verify/media/MediaProofs.lean`](../bench/verify/media/MediaProofs.lean): imports `MediaExtracted`; extraction check: [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln)
+  - [`bench/verify/media/MediaProofs.lean`](../bench/verify/media/MediaProofs.lean): tagged `-- @alien-proof: extracted`, imports `MediaExtracted`; extraction check: [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln)
   - [`bench/verify/privacy/PrivacySafety.lean`](../bench/verify/privacy/PrivacySafety.lean): imports `PrivacyPolicyExtracted`; extraction check: `Makefile` `verify-mvc` (live privacy cert re-emission)
-  - [`bench/verify/touch/TouchExtractedProof.lean`](../bench/verify/touch/TouchExtractedProof.lean): imports `TouchExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) (`--touch-extract`)
-  - [`bench/verify/touch_kit/TouchKitExtractedProof.lean`](../bench/verify/touch_kit/TouchKitExtractedProof.lean): imports `TouchKitExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) (`--touch-kit-extract`)
+  - [`bench/verify/touch/TouchExtractedProof.lean`](../bench/verify/touch/TouchExtractedProof.lean): tagged `-- @alien-proof: extracted`, imports `TouchExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) (`--touch-extract`)
+  - [`bench/verify/touch_kit/TouchKitExtractedProof.lean`](../bench/verify/touch_kit/TouchKitExtractedProof.lean): tagged `-- @alien-proof: extracted`, imports `TouchKitExtracted`; extraction check: [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) (`--touch-kit-extract`)
 
-## Currently Pinned-Model Proof Files (15)
+## Currently Pinned-Model Proof Files (16)
 
-These proof files already pair hand-written models with a live `.pins` file, elaborated obligation manifest, or differential planner/conformance harness. During legacy header burn-down, each domain adds `-- @alien-proof: pinned-model` plus explicit `-- @alien-pins:` / `-- @alien-diff-harness:` tags.
+These proof files already pair hand-written models with a live `.pins` file, elaborated obligation manifest, or differential planner/conformance harness (6 tagged `-- @alien-proof: pinned-model`, 10 untagged legacy). During legacy header burn-down, each domain adds `-- @alien-proof: pinned-model` plus explicit `-- @alien-pins:` / `-- @alien-diff-harness:` tags.
 
 - **ML/GPU** (11 files)
   - [`bench/verify/dw_gpu/DwArenaProofs.lean`](../bench/verify/dw_gpu/DwArenaProofs.lean): covered by [`bench/verify/dw_gpu/diff_planner_check.lean`](../bench/verify/dw_gpu/diff_planner_check.lean)
@@ -171,14 +174,37 @@ These proof files already pair hand-written models with a live `.pins` file, ela
   - [`bench/verify/vlm/VlmArenaProofs.lean`](../bench/verify/vlm/VlmArenaProofs.lean): 3-way live conformance via [`bench/verify/vlm/check_vlm_conformance.aln`](../bench/verify/vlm/check_vlm_conformance.aln) + [`bench/verify/vlm/diff_planner_check.lean`](../bench/verify/vlm/diff_planner_check.lean)
   - [`bench/verify/vlm/VlmGeometryProofs.lean`](../bench/verify/vlm/VlmGeometryProofs.lean): 3-way live conformance via [`bench/verify/vlm/check_vlm_conformance.aln`](../bench/verify/vlm/check_vlm_conformance.aln) + [`bench/verify/vlm/diff_planner_check.lean`](../bench/verify/vlm/diff_planner_check.lean)
   - [`bench/verify/vlm/diff_planner_check.lean`](../bench/verify/vlm/diff_planner_check.lean): live differential planner check (`rfl`) + [`bench/verify/vlm/check_vlm_conformance.aln`](../bench/verify/vlm/check_vlm_conformance.aln)
-- **OS/XR** (1 file)
-  - [`bench/verify/os/OsFsFlashJournalSafety.lean`](../bench/verify/os/OsFsFlashJournalSafety.lean): paired with [`bench/verify/os/run_flash_journal_model_check.aln`](../bench/verify/os/run_flash_journal_model_check.aln)
-- **Mobile/Web/DB** (3 files)
+- **OS/XR** (1 file: tagged `-- @alien-proof: pinned-model`)
+  - [`bench/verify/os/AlienOSModel.lean`](../bench/verify/os/AlienOSModel.lean): tagged `-- @alien-proof: pinned-model`, [`bench/verify/os/AlienOSModel.pins`](../bench/verify/os/AlienOSModel.pins) (8 live `lib/os_sys.aln` `os-right-*` constants + whole-prefix SHA-256) + [`tests/run_os_formal_test.aln`](../tests/run_os_formal_test.aln) (40-case live `lib/os_ref.aln` `ref-cap-derive`/`ref-cap-revoke` <-> Lean 4 `AlienOSModel.lean` `#eval` differential parity + real `cap_derive` escalation source-mutant kill)
+- **Mobile/Web/DB** (4 files)
   - [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean): tagged `-- @alien-proof: pinned-model`, [`bench/verify/db_mobile/DbMobileProofs.pins`](../bench/verify/db_mobile/DbMobileProofs.pins) + [`bench/verify/db_mobile/check-db-mobile-vectors.aln`](../bench/verify/db_mobile/check-db-mobile-vectors.aln)
+  - [`lib/touch/verify_touch_theorems.lean`](../lib/touch/verify_touch_theorems.lean): tagged `-- @alien-proof: pinned-model`, [`lib/touch/verify_touch_theorems.pins`](../lib/touch/verify_touch_theorems.pins) + [`tests/touch/test_wave1c_verify.aln`](../tests/touch/test_wave1c_verify.aln)
   - [`bench/verify/web/AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean): [`bench/verify/web/AlienWebWave7Safety.pins`](../bench/verify/web/AlienWebWave7Safety.pins) + generated differential vectors
   - [`bench/verify/web/AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean): [`bench/verify/web/AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins) + generated differential vectors
 
-## Currently Unpinned Hand-Written Models & Design-Specs (99)
+## Tagged Design-Spec Proof Files (15)
+
+These proof files are explicitly tagged `-- @alien-proof: design-spec` because they formalize abstract protocol, architecture, or model-level security specifications rather than extracted `.aln` implementations or runtime-pinned hardware models:
+
+- **OS/XR** (14 files)
+  - [`bench/verify/os/CapProofs.lean`](../bench/verify/os/CapProofs.lean): abstract capability attenuation, revocation, and confinement proofs (T1/T2) over pinned `AlienOSModel`
+  - [`bench/verify/os/FrameProofs.lean`](../bench/verify/os/FrameProofs.lean): abstract physical-frame ownership and W^X exclusivity proofs (T4/T5) over pinned `AlienOSModel`
+  - [`bench/verify/os/IpcProofs.lean`](../bench/verify/os/IpcProofs.lean): abstract IPC channel capability and message-delivery proofs (T6/T7) over pinned `AlienOSModel`
+  - [`bench/verify/os/MovePageProofs.lean`](../bench/verify/os/MovePageProofs.lean): abstract zero-copy move-page atomic transfer and detachment proofs (T8..T14) over pinned `AlienOSModel`
+  - [`bench/verify/os/KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean): abstract whole-kernel inductive safety, partition isolation, and runtime invariant specs (T3, T15..T38) over pinned `AlienOSModel`
+  - [`bench/verify/os/extract/ConcurrentSmpProofs.lean`](../bench/verify/os/extract/ConcurrentSmpProofs.lean): abstract concurrent SMP spinlock, IPI TLB shootdown, and page-table invariants
+  - [`bench/verify/os/OsFsFlashJournalSafety.lean`](../bench/verify/os/OsFsFlashJournalSafety.lean): abstract AOSEJ2 v2.6 restart-closure, torn-write budget, and commit-order protocol proofs (EJ1..EJ8; companion BFS model check in `run_flash_journal_model_check.aln`)
+  - [`bench/verify/os/OsNetHardeningSafety.lean`](../bench/verify/os/OsNetHardeningSafety.lean): protocol-level QUIC OOO reassembly, HPACK Huffman/header/dynamic-table, and SYN-cookie state-machine specs (NH1..NH18; extracted runtime constant/helper correspondence is proved separately in `OsNetHardeningExtractionProofs.lean`)
+  - [`bench/verify/os/OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean): protocol-level wireless v3 RadioGate, BLE handle/TX-gate, WPAN counter, and WWAN sequence state-machine specs (WSM1..WSM20; extracted runtime constant/helper correspondence is proved separately in `OsNetWlSmExtractionProofs.lean`)
+  - [`bench/verify/os/OsNetWlV4SmSafety.lean`](../bench/verify/os/OsNetWlV4SmSafety.lean): protocol-level wireless v4 multi-peripheral BLE, vault bond, and failover state-machine specs (WSM4_1..WSM4_10; extracted runtime constant/helper correspondence is proved separately in `OsNetWlV4SmExtractionProofs.lean`)
+  - [`bench/verify/vault/OsVaultLockDag.lean`](../bench/verify/vault/OsVaultLockDag.lean): abstract Vault 5-lock DAG acyclicity and deadlock-freedom theorem
+  - [`bench/verify/audio_rt/AdspPhase2.lean`](../bench/verify/audio_rt/AdspPhase2.lean): standalone parametric RT audio ring and DSP scheduler contract proofs
+  - [`bench/verify/audio_rt/AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean): standalone parametric RNNoise, Opus, Win64, CLAP, MPE, and GEMV ABI contract proofs
+  - [`bench/verify/audio_rt/AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean): standalone parametric RT audio Wave 3-5 scheduler and lock-free contract proofs
+- **Mobile/Web/DB** (1 file)
+  - [`lib/browser/verify_sec_theorems.lean`](../lib/browser/verify_sec_theorems.lean): companion model-level security proofs for AlienBrowser capability lattice, pixel budget, BIPC stream bounds, and V12 admission invariants
+
+## Currently Unpinned Legacy Hand-Written Models & Design-Specs (83)
 
 Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier (`extracted` for pure `.aln` logic, `pinned-model` for runtime/C11/hardware/GPU models, or `design-spec` for abstract protocol/math/architecture theorems):
 
@@ -419,55 +445,17 @@ Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier
   - Target tier: `pinned-model`
   - Rationale: multi-GPU TP shard VRAM arena partitioning constants
 
-### OS/XR (15 files: 3 `extracted`, 3 `pinned-model`, 9 `design-spec`)
+### OS/XR Remaining Legacy Backlog (1 file in `interlock`; 0 untagged in `os/`, `os_net_extract/`, `vault/`, `whole_v2..4/`, `audio_rt/`)
 
-- [`bench/verify/audio_rt/AdspPhase2.lean`](../bench/verify/audio_rt/AdspPhase2.lean)
-  - Target tier: `pinned-model`
-  - Rationale: RT audio ring and DSP scheduler transition bounds
-- [`bench/verify/audio_rt/AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean)
-  - Target tier: `pinned-model`
-  - Rationale: RNNoise, Opus, Win64, CLAP, MPE, and GEMV ABI layout bounds
-- [`bench/verify/audio_rt/AdspWave345.lean`](../bench/verify/audio_rt/AdspWave345.lean)
-  - Target tier: `pinned-model`
-  - Rationale: RT audio Wave 3-5 scheduler and lock-free bounds
+All 67 proof files across `bench/verify/os/` (52), `bench/verify/os_net_extract/` (3), `bench/verify/vault/` (9), and `bench/verify/whole_v2..4/` (3) are now explicitly tagged with `-- @alien-proof:` (55 `extracted` incl. dedicated `bench/verify/os_net_extract/OsNet{Hardening,WlSm,WlV4Sm}ExtractionProofs.lean`; 1 `pinned-model`: `AlienOSModel.lean` + `AlienOSModel.pins`; 11 `design-spec`: `CapProofs.lean`, `FrameProofs.lean`, `IpcProofs.lean`, `MovePageProofs.lean`, `KernelInvariants.lean`, `ConcurrentSmpProofs.lean`, `OsFsFlashJournalSafety.lean`, `OsNetHardeningSafety.lean`, `OsNetWlSmSafety.lean`, `OsNetWlV4SmSafety.lean`, and `OsVaultLockDag.lean`; note `OsAccessSafety.lean` has a pre-existing `AValModel` synthesis error on `main` tracked separately). The 4 `audio_rt` files are also explicitly tagged (`AdspHelpers.lean` `extracted`; `Adsp{Phase2,Phase3,Wave345}.lean` `design-spec`). Only 1 `interlock` file remains in the OS/XR untagged unpinned backlog:
+
 - [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean)
   - Target tier: `design-spec`
   - Rationale: abstract sensor-interlock FSM reference spec refined by `EmbeddedKitProofs.lean`
-- [`bench/verify/os/AlienOSModel.lean`](../bench/verify/os/AlienOSModel.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract microkernel state model imported by `S1RefinementProofs.lean`
-- [`bench/verify/os/CapProofs.lean`](../bench/verify/os/CapProofs.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract capability-table safety theorems over `AlienOSModel`
-- [`bench/verify/os/FrameProofs.lean`](../bench/verify/os/FrameProofs.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract physical-frame isolation theorems over `AlienOSModel`
-- [`bench/verify/os/IpcProofs.lean`](../bench/verify/os/IpcProofs.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract IPC channel isolation theorems over `AlienOSModel`
-- [`bench/verify/os/KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract whole-kernel invariant composition over `AlienOSModel`
-- [`bench/verify/os/MovePageProofs.lean`](../bench/verify/os/MovePageProofs.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract zero-copy page-move transfer theorems over `AlienOSModel`
-- [`bench/verify/os/OsNetHardeningSafety.lean`](../bench/verify/os/OsNetHardeningSafety.lean)
-  - Target tier: `extracted`
-  - Rationale: pure `.aln` AlienNet hardening guards
-- [`bench/verify/os/OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean)
-  - Target tier: `extracted`
-  - Rationale: pure `.aln` wireless state-machine logic
-- [`bench/verify/os/OsNetWlV4SmSafety.lean`](../bench/verify/os/OsNetWlV4SmSafety.lean)
-  - Target tier: `extracted`
-  - Rationale: pure `.aln` wireless v4 state-machine logic
-- [`bench/verify/os/extract/ConcurrentSmpProofs.lean`](../bench/verify/os/extract/ConcurrentSmpProofs.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract SMP lock and memory-ordering concurrency model
-- [`bench/verify/vault/OsVaultLockDag.lean`](../bench/verify/vault/OsVaultLockDag.lean)
-  - Target tier: `design-spec`
-  - Rationale: abstract lock-ordering DAG acyclicity spec imported by `OsVaultObligations.lean`
 
-### Mobile/Web/DB (8 files: 6 `extracted`, 2 `pinned-model`, 0 `design-spec`)
+### Mobile/Web/DB Remaining Legacy Backlog (6 files: 5 `extracted`, 1 `pinned-model`, 0 `design-spec`)
+
+Note: [`lib/browser/verify_sec_theorems.lean`](../lib/browser/verify_sec_theorems.lean) is explicitly tagged `-- @alien-proof: design-spec`, and [`lib/touch/verify_touch_theorems.lean`](../lib/touch/verify_touch_theorems.lean) is explicitly tagged `-- @alien-proof: pinned-model` (both listed above).
 
 - [`bench/verify/db/AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean)
   - Target tier: `extracted`
@@ -487,9 +475,3 @@ Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier
 - [`bench/verify/web/AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean)
   - Target tier: `pinned-model`
   - Rationale: AlienWeb Wave 7.5 protocol guards (align with Wave 7/8 `.pins` + vector harness)
-- [`lib/browser/verify_sec_theorems.lean`](../lib/browser/verify_sec_theorems.lean)
-  - Target tier: `extracted`
-  - Rationale: pure `.aln` AlienBrowser security policy and tab isolation
-- [`lib/touch/verify_touch_theorems.lean`](../lib/touch/verify_touch_theorems.lean)
-  - Target tier: `pinned-model`
-  - Rationale: C11 `AMBP`/`AMEV`/`AMBC` mobile UI slab and host runtime invariants

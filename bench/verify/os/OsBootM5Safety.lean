@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsBootM5Safety: universal & multi-step inductive Lean 4.36.0 safety proofs for all 4 AlienOS Wave M5
   post-v1 state machines directly over the mechanically extracted kernel OsBootM5SmExtracted:

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiCompositorSafety: universal Lean 4.36.0 geometry, clip-confinement, strip-immunity,
   and hit-test / paint-order agreement theorems for the AlienOS Desktop Shell Section 5

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   AlienOsWlCert: certified AOSWL1 wireless demo policy digests and profile/isolation
   invariants proved directly over OsNetWlExtracted (Init-only Lean 4.36.0, 0 sorry,

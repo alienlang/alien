@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetAccessObligations: the N19 relational-clause obligations of the AlienNet decision kernel. For every
   boolean decision root, one lemma per clause of its Appendix A.7 right column proves that the root returning

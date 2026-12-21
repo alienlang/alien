@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsWholeSystemSafety: universal Lean 4 theorems W1..W6 of the Whole-OS composed access layer, proved directly over
   the mechanically extracted composition OsWholeSystemExtracted (generated from lib/os_whole_access.aln by

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetWlV4CompSafety: Init-only Lean 4.36.0 proofs for Wave M3 AlienOS Wireless v4
   OS composition modules:

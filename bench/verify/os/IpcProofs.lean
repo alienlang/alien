@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract SPSC power-of-2 IPC ring FIFO refinement theorems (T6) proved over pinned AlienOSModel (zero concrete constants of its own; refined by extracted S1RefinementProofs.lean).
 /-
   IpcProofs.lean -- Machine-Checked Proofs for T6: SPSC Power-of-2 IPC Ring FIFO Refinement
   (Init-only Lean 4)

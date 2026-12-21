@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsDevAccessObligations: statement-type obligations for the HW-HAL Proven Device Access theorems.
   Every Obl_H* restates the exact statement of OsDevAccessSafety.H* (design Section 4.5), so weakening a

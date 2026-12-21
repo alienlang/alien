@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Protocol-level wireless v3 RadioGate, BLE handle/TX-gate, WPAN counter, and WWAN sequence state-machine specs (WSM1..WSM20); extracted runtime constant/helper correspondence is proved in OsNetWlSmExtractionProofs.lean.
 /-
   OsNetWlSmSafety: Init-only Lean 4.36.0 sequential state-machine safety proofs for
   the four AlienOS Wireless Networking v3 trusted broker engines:

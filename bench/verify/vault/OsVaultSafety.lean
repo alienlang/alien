@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsVaultSafety: universal Lean 4 safety theorems (V1..V14) of the AlienKey Vault
   decision kernel, proved directly over the `_typed` companions of the mechanically
