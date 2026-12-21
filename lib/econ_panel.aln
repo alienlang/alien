@@ -48,27 +48,55 @@
     (if (fx= i (fx* k k)) out
       (transpose-sq a k (fx+ i 1) (f64-vec-set out i (f64-vec-ref a (fx+ (fx* (fxmod i k) k) (fx/ i k)))))))
 
-  ;; QR supplies both the solve and the influence map Q R^-T, without forming X'X. The covariance of the influence
-  ;; directions Q R^-T comes from econ-covariance-map on the columns of Q, which forms them only when the
-  ;; basis-space shortcut is not provably accurate.
+  ;; Shared finisher for fit: computes covariance (via uniform grid fast path or econ-covariance-map) and EconFit.
+  (def- (finish-fit a) ((basis (vec f64-vec)) (u f64-vec) (adj f64-vec) (beta f64-vec) (mm f64-vec)
+                        (k i64) (df i64) (absorbed i64) (mode sym) (lag i64) (ids i64-vec) (other i64-vec)
+                        (grid-nu i64) (grid-nt i64) (lim a)) -> (r/Result EconFit str)
+    (mac/let-result (r/Ok r/Err)
+      ((vc (if (and (eq mode 'cluster) (fx> grid-nt 0))
+             (c/econ-cluster-grid-cov basis adj mm grid-nu grid-nt k df)
+             (c/econ-covariance-map basis adj mm k df mode lag ids other lim))))
+      (r/Ok (make-econfit beta u vc (standard-errors vc k 0 nil) df absorbed))))
+
+  ;; Fast Cholesky normal-equations fit without materializing Q (n >= 256, k <= 32, kappa_F(R) < 30, non-HC2/HC3).
+  (def- (fit-chol-try a) ((xc (vec f64-vec)) (y f64-vec) (n i64) (k i64) (df i64) (absorbed i64)
+                          (mode sym) (lag i64) (ids i64-vec) (other i64-vec) (peak f64)
+                          (grid-nu i64) (grid-nt i64) (lim a)) -> (r/Result EconFit str)
+    (mac/let-result (r/Ok r/Err)
+      ((rr (e/econ-chol-gram-try xc n k peak))
+       (ri (r/Ok (m/make-matrix k k (cdr rr))))
+       (rit (m/mat-transpose ri))
+       (xtxi (m/mat-mul ri rit))
+       (beta (m/mat-vec-mul xtxi (e/econ-col-dots xc y))))
+      (let ((u (e/econ-gemv-into! (f64-vec-scale y 1.0) xc (f64-vec-scale beta -1.0) nil)))
+        (if (not (and (m/f64-vec-all-finite-p beta) (m/f64-vec-all-finite-p u))) (r/Err "fallback")
+          (finish-fit xc u u beta (m/matrix-data xtxi) k df absorbed mode lag ids other grid-nu grid-nt lim)))))
+
+  ;; QR supplies both the solve and the influence map Q R^-T, without forming X'X. When well-conditioned (kappa_F(R) < 30)
+  ;; and not HC2/HC3, fit-chol-try solves directly from X^T X without materializing Q, falling back to full QR otherwise.
   (def- (fit a) ((xc (vec f64-vec)) (y f64-vec) (k i64) (absorbed i64) (mode sym) (lag i64)
-                 (ids i64-vec) (other i64-vec) (peak f64) (lim a)) -> (r/Result EconFit str)
+                 (ids i64-vec) (other i64-vec) (peak f64) (grid-nu i64) (grid-nt i64) (lim a)) -> (r/Result EconFit str)
     (let* ((n (len y)) (df (fx- (fx- n k) absorbed))
            (hc (or (eq mode 'hc2) (eq mode 'hc3))))
       (if (not (and (fx> df 0) (c/econ-cov-inputs? n k (if hc 'hc0 mode) lag ids other lim)))
         (r/Err "econ: invalid covariance inputs or no residual degrees of freedom")
-        (mac/let-result (r/Ok r/Err) ((q (e/econ-qr-cols-fast xc n k peak lim))
-                                     (ri (d/mat-inv (m/make-matrix k k (e/econqr-r q))))
-                                     (rhs (qt-vec (e/econqr-q q) y))
-                                     (beta (m/mat-vec-mul ri rhs))
-                                     (pred (e/econ-gemv-cols xc beta lim)))
-          (let ((u (f64-vec-axpy -1.0 pred y)) (qc (e/econqr-q q)))
-            (mac/let-result (r/Ok r/Err)
-              ((adj (if hc (hc-adjust (f64-vec-make n 0.0) (leverages qc 0 (f64-vec-make n 0.0)) u 0 n (eq mode 'hc3))
-                      (r/Ok u)))
-               (vc (c/econ-covariance-map qc adj (transpose-sq (m/matrix-data ri) k 0 (f64-vec-make (fx* k k) 0.0)) k df
-                     (if hc 'hc0 mode) lag ids other lim)))
-              (r/Ok (make-econfit beta u vc (standard-errors vc k 0 nil) df absorbed))))))))
+        (let ((fast (if (and (not hc) (fx>= n 256) (fx<= k 32))
+                      (fit-chol-try xc y n k df absorbed mode lag ids other peak grid-nu grid-nt lim)
+                      (r/Err "skip"))))
+          (match fast
+            ((r/Ok ok) (r/Ok ok))
+            ((r/Err _)
+             (mac/let-result (r/Ok r/Err) ((q (e/econ-qr-cols-fast xc n k peak lim))
+                                          (ri (d/mat-inv (m/make-matrix k k (e/econqr-r q))))
+                                          (rhs (qt-vec (e/econqr-q q) y))
+                                          (beta (m/mat-vec-mul ri rhs))
+                                          (pred (e/econ-gemv-cols xc beta lim)))
+               (let ((u (f64-vec-axpy -1.0 pred y)) (qc (e/econqr-q q)))
+                 (mac/let-result (r/Ok r/Err)
+                   ((adj (if hc (hc-adjust (f64-vec-make n 0.0) (leverages qc 0 (f64-vec-make n 0.0)) u 0 n (eq mode 'hc3))
+                           (r/Ok u))))
+                   (finish-fit qc u adj beta (transpose-sq (m/matrix-data ri) k 0 (f64-vec-make (fx* k k) 0.0))
+                     k df absorbed (if hc 'hc0 mode) lag ids other 0 0 lim))))))))))
 
   ;; Fit a row-major design as supplied; callers include an intercept column when desired.
   (def (econ-ols a) ((x f64-vec) (y f64-vec) (k int) (mode sym) (lag int)
@@ -76,7 +104,7 @@
     (let ((n (len y)))
       (if (and (fixnump k) (fixnump lag) (e/econ-fits? n k lag lim) (fx> n k)
                (fx= (len x) (fx* n k)) (m/f64-vec-all-finite-p y))
-        (fit (e/econ-cols x n k) y k 0 mode lag clusters other -1.0 lim)
+        (fit (e/econ-cols x n k) y k 0 mode lag clusters other -1.0 0 0 lim)
         (r/Err "econ: invalid OLS data, dimension or limit"))))
 
   ;; Walk one union-by-size tree to its root without mutual recursion (O(1) Wasm32 stack).
@@ -125,11 +153,6 @@
              (fin (f64= (f64- z z) 0.0)))
         (means-in! (f64-vec-set sums i z) cf (fx+ i 1) g (if (f64> a peak) a peak) (and ok fin)))))
 
-  ;; First-pass projection writing x[i] - mu[g[i]] (param 0 = !f64-vec).
-  (def- subtract-means ((v !f64-vec) (g i64-vec) (mu &f64-vec) (x f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (subtract-means (f64-vec-set v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i64-vec-ref g i)))) g mu x (fx+ i 1) n)))
-
   ;; In-place projection over i64 labels (param 0 = !f64-vec).
   (def- subtract-own ((v !f64-vec) (g i64-vec) (mu &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v
@@ -166,44 +189,23 @@
           ((and (not (f64> pa tol)) (not (f64> pb tol))) (r/Ok bx))
           (t (within-loop bx sa1 sb1 a b tol (fx- steps 1) n ga gb))))))
 
-  ;; Alternate orthogonal projections: first pass writes fresh v, then reuses sa/sb with zero per-step allocations.
+  ;; Alternate orthogonal projections on a fresh copy of x, reusing sa/sb scratch buffers with zero per-step allocations.
   (def- within ((x f64-vec) (a Partition) (b Partition) (tol f64) (steps i64)) -> (r/Result f64-vec str)
-    (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
-      (let* ((n (len x)) (ga (len (partition-counts a))) (gb (len (partition-counts b)))
-             ((sa !f64-vec) (group-means-into! (f64-vec-make (fx+ ga 1) 0.0) x a n))
-             (pa (f64-vec-ref sa ga))
-             ((ax !f64-vec) (subtract-means (f64-vec-make n 0.0) (partition-labels a) sa x 0 n))
-             ((sb !f64-vec) (group-means-into! (f64-vec-make (fx+ gb 1) 0.0) ax b n))
-             (pb (f64-vec-ref sb gb))
-             ((bx !f64-vec) (subtract-own ax (partition-labels b) sb 0 n)))
-        (cond
-          ((not (and (f64= (f64- pa pa) 0.0) (f64= (f64- pb pb) 0.0)))
-           (r/Err "econ: group projection overflow"))
-          ((and (not (f64> pa tol)) (not (f64> pb tol))) (r/Ok bx))
-          (t (within-loop bx sa sb a b tol (fx- steps 1) n ga gb))))))
+    (let ((n (len x)) (ga (len (partition-counts a))) (gb (len (partition-counts b))))
+      (within-loop (f64-vec-scale x 1.0) (f64-vec-make (fx+ ga 1) 0.0) (f64-vec-make (fx+ gb 1) 0.0) a b tol steps n ga gb)))
 
-  ;; Checks whether compressed unit labels a[i] == i / nt and time labels b[i] == i mod nt (exact balanced grid).
-  (def- regular-grid? ((a i64-vec) (b i64-vec) (nt i64) (u i64) (t0 i64) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((and (fx= (i64-vec-ref a i) u) (fx= (i64-vec-ref b i) t0))
-       (let ((t1 (fx+ t0 1)))
-         (if (fx= t1 nt) (regular-grid? a b nt (fx+ u 1) 0 (fx+ i 1) n)
-           (regular-grid? a b nt u t1 (fx+ i 1) n))))
-      (t nil)))
-
-  ;; 8-wide %zmm anchored slice sum sum_{k=lo..hi-1} (x[k] - a) for one balanced-grid unit row.
+  ;; Anchored slice sum sum_{k=lo..hi-1} (x[k] - a) for one balanced-grid unit row.
   (def- sum-diff-zmm ((x &f64-vec) (k i64) (hi i64) (a f64) (acc f64)) -> f64
     (if (fx>= k hi) acc (sum-diff-zmm x (fx+ k 1) hi a (f64+ acc (f64- (f64-vec-ref x k) a)))))
 
   ;; 8-wide %zmm anchored unit-centered row accumulation col[t] += (x[base + t] - a) - m over t in [0..nt).
-  (def- add-row-zmm! ((col !f64-vec) (x f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
+  (def- add-row-zmm! ((col !f64-vec) (x &f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
     (if (fx>= t0 nt) col
       (add-row-zmm! (f64-vec-set col t0 (f64+ (f64-vec-ref col t0) (f64- (f64- (f64-vec-ref x (fx+ base t0)) a) m)))
         x base (fx+ t0 1) nt a m)))
 
   ;; Accumulates anchored row means (rmu[u]) and unit-centered time sums (csum[0..nt)) across all nu rows in 8-wide %zmm.
-  (def- grid-accum! ((x f64-vec) (rmu !f64-vec) (csum !f64-vec) (u i64) (nu i64) (nt i64) (inv-nt f64) (base i64))
+  (def- grid-accum! ((x &f64-vec) (rmu !f64-vec) (csum !f64-vec) (u i64) (nu i64) (nt i64) (inv-nt f64) (base i64))
       -> (pair f64-vec f64-vec)
     (if (fx>= u nu) (cons rmu csum)
       (let* ((a (f64-vec-ref x base))
@@ -212,65 +214,99 @@
              ((c1 !f64-vec) (add-row-zmm! csum x base 0 nt a m)))
         (grid-accum! x r1 c1 (fx+ u 1) nu nt inv-nt (fx+ base nt)))))
 
-  ;; Scales unit-centered time sums into time means cmu[t] = csum[t] * inv-nu (zero unit-FE cancellation or overflow).
+  ;; Scales unit-centered time sums into time means cmu[t] = csum[t] * inv-nu.
   (def- center-cmu! ((cmu !f64-vec) (csum f64-vec) (t0 i64) (nt i64) (inv-nu f64)) -> f64-vec
-    (if (fx= t0 nt) cmu
+    (if (fx>= t0 nt) cmu
       (center-cmu! (f64-vec-set cmu t0 (f64* (f64-vec-ref csum t0) inv-nu)) csum (fx+ t0 1) nt inv-nu)))
 
-  ;; 8-wide %zmm balanced-grid two-way subtract: out[base + t] = ((x[base + t] - a) - m) - cmu[t].
-  (def- grid-sub-row! ((out !f64-vec) (x f64-vec) (cmu f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
-    (if (fx>= t0 nt) out
-      (grid-sub-row!
-        (f64-vec-set out (fx+ base t0) (f64- (f64- (f64- (f64-vec-ref x (fx+ base t0)) a) m) (f64-vec-ref cmu t0)))
-        x cmu base (fx+ t0 1) nt a m)))
+  ;; In-place 8-wide %zmm balanced-grid two-way subtract: v[base + t] = ((v[base + t] - a) - m) - cmu[t].
+  (def- grid-sub-row-ip! ((v !f64-vec) (cmu f64-vec) (base i64) (t0 i64) (nt i64) (a f64) (m f64)) -> !f64-vec
+    (if (fx>= t0 nt) v
+      (grid-sub-row-ip!
+        (f64-vec-set v (fx+ base t0) (f64- (f64- (f64- (f64-vec-ref v (fx+ base t0)) a) m) (f64-vec-ref cmu t0)))
+        cmu base (fx+ t0 1) nt a m)))
 
-  ;; Applies grid-sub-row! over all nu rows in one 8-wide %zmm pass, hoisting each row anchor a = x[base] outside the loop.
-  (def- grid-sub-all! ((out !f64-vec) (x f64-vec) (rmu f64-vec) (cmu f64-vec) (u i64) (nu i64) (nt i64) (base i64))
-      -> f64-vec
-    (if (fx>= u nu) out
-      (grid-sub-all! (grid-sub-row! out x cmu base 0 nt (f64-vec-ref x base) (f64-vec-ref rmu u))
-        x rmu cmu (fx+ u 1) nu nt (fx+ base nt))))
+  ;; Applies grid-sub-row-ip! in place across all nu rows (eliminating 8 MB second copy for panel X!).
+  (def- grid-sub-all-ip! ((v !f64-vec) (rmu f64-vec) (cmu f64-vec) (u i64) (nu i64) (nt i64) (base i64)) -> f64-vec
+    (if (fx>= u nu) v
+      (let ((a (f64-vec-ref v base)))
+        (grid-sub-all-ip! (grid-sub-row-ip! v cmu base 0 nt a (f64-vec-ref rmu u))
+          rmu cmu (fx+ u 1) nu nt (fx+ base nt)))))
 
-  ;; Exact one-shot two-way within projection on a verified regular balanced grid: measures each row's deviations from its
-  ;; first sample before summing time means so huge unit effects never overflow or cancel O(1) time effects.
-  (def- within-grid ((x f64-vec) (nu i64) (nt i64)) -> (r/Result f64-vec str)
-    (let* ((n (fx* nu nt)) (inv-nt (f64/ 1.0 (f64 nt))) (inv-nu (f64/ 1.0 (f64 nu)))
-           (rc (grid-accum! x (f64-vec-make nu 0.0) (f64-vec-make nt 0.0) 0 nu nt inv-nt 0))
-           (rmu (car rc)) (csum (cdr rc))
-           (cmu (center-cmu! (f64-vec-make nt 0.0) csum 0 nt inv-nu))
-           (out (grid-sub-all! (f64-vec-make n 0.0) x rmu cmu 0 nu nt 0)))
-      (if (m/f64-vec-all-finite-p out) (r/Ok out)
-        (r/Err "econ: group projection overflow"))))
+  ;; Exact one-shot two-way within projection in place on uniquely owned !f64-vec v (zero n-lane copy!).
+  (def- within-grid-ip! ((v !f64-vec) (nu i64) (nt i64)) -> (r/Result f64-vec str)
+    (let* ((inv-nt (f64/ 1.0 (f64 nt))) (inv-nu (f64/ 1.0 (f64 nu)))
+           (rc (grid-accum! v (f64-vec-make nu 0.0) (f64-vec-make nt 0.0) 0 nu nt inv-nt 0))
+           (cmu (center-cmu! (f64-vec-make nt 0.0) (cdr rc) 0 nt inv-nu))
+           (w (grid-sub-all-ip! v (car rc) cmu 0 nu nt 0)))
+      (if (m/f64-vec-all-finite-p w) (r/Ok w) (r/Err "econ: group projection overflow"))))
 
-  ;; Center every design column independently (using 1-shot %zmm within-grid on regular balanced panels).
-  (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64) (peak f64)
-                     (grid bool) (nu i64) (nt i64)) -> (r/Result (pair (vec f64-vec) f64) str)
+  ;; Gather and demean all k columns of row-major x in place on a regular nu x nt grid (compact, zero 8 MB second copy!).
+  (def- within-cols-grid-ip ((x f64-vec) (j i64) (k i64) (n i64) (nu i64) (nt i64) (peak f64) (acc (list f64-vec)))
+      -> (r/Result (pair (vec f64-vec) f64) str)
+    (if (fx>= j k) (r/Ok (cons (apply vec (reverse acc)) peak))
+      (let* (((col !f64-vec) (e/econ-gather-col! x k j 0 n (f64-vec-make n 0.0)))
+             (s (e/econ-max-abs col)))
+        (mac/let-result (r/Ok r/Err) ((w (within-grid-ip! col nu nt)))
+          (let ((wm (e/econ-max-abs w)))
+            (if (not (f64> wm (f64* s 2.0e-13))) (r/Err "econ: regressor absorbed by the fixed effects")
+              (within-cols-grid-ip x (fx+ j 1) k n nu nt (if (f64> wm peak) wm peak) (cons w acc))))))))
+
+  ;; Center every design column independently on general unbalanced panels.
+  (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64) (peak f64))
+      -> (r/Result (pair (vec f64-vec) f64) str)
     (if (fx= j k) (r/Ok (cons cols peak))
       (let* ((x (at cols j)) (s (e/econ-max-abs x)))
-        (match (if grid (within-grid x nu nt) (within x a b (f64* s 2.0e-15) steps))
-          ((r/Err err) (r/Err err))
-          ((r/Ok w)
-           (let ((wm (e/econ-max-abs w)))
-             (if (not (f64> wm (f64* s 2.0e-13)))
-               (r/Err "econ: regressor absorbed by the fixed effects")
-               (within-cols (put cols j w) (fx+ j 1) k a b steps (if (f64> wm peak) wm peak) grid nu nt))))))))
+        (mac/let-result (r/Ok r/Err) ((w (within x a b (f64* s 2.0e-15) steps)))
+          (let ((wm (e/econ-max-abs w)))
+            (if (not (f64> wm (f64* s 2.0e-13))) (r/Err "econ: regressor absorbed by the fixed effects")
+              (within-cols (put cols j w) (fx+ j 1) k a b steps (if (f64> wm peak) wm peak))))))))
 
-  ;; Fit on projected rows but use the degrees of freedom of the full dummy regression.
+  ;; Measures nt from row 0 of raw unit/time vectors: returns nt when unit[0..nt-1]==0, time[0..nt-1]==0..nt-1, unit[nt]==1.
+  (def- raw-row0-nt ((unit i64-vec) (time i64-vec) (t0 i64) (n i64)) -> i64
+    (if (fx>= t0 n) -1
+      (let ((u (i64-vec-ref unit t0)) (tm (i64-vec-ref time t0)))
+        (cond
+          ((not (and (fixnump u) (fixnump tm))) -1)
+          ((and (fx= u 0) (fx= tm t0)) (raw-row0-nt unit time (fx+ t0 1) n))
+          ((and (fx= u 1) (fx= tm 0)) t0)
+          (t -1)))))
+
+  ;; Verifies raw unit[i]==i/nt and time[i]==i%nt for all i in [i..n) (skips econ-labels and DSU on regular panels!).
+  (def- raw-grid-rest? ((unit i64-vec) (time i64-vec) (nt i64) (u i64) (t0 i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((ux (i64-vec-ref unit i)) (tx (i64-vec-ref time i)))
+        (if (and (fixnump ux) (fixnump tx) (fx= ux u) (fx= tx t0))
+          (let ((t1 (fx+ t0 1)))
+            (if (fx= t1 nt) (raw-grid-rest? unit time nt (fx+ u 1) 0 (fx+ i 1) n)
+              (raw-grid-rest? unit time nt u t1 (fx+ i 1) n)))
+          nil))))
+
+  ;; Fit on projected rows using either verified regular balanced grid or general alternating projections.
   (def- (fit-within a) ((x f64-vec) (y f64-vec) (k i64) (unit i64-vec) (time i64-vec) (mode sym)
-                        (steps i64) (lim a) (ue (pair i64-vec int)) (te (pair i64-vec int))) -> (r/Result EconFit str)
-    (let ((n (len y)) (nu (cdr ue)) (nt (cdr te)))
+                        (steps i64) (lim a) (ue (pair i64-vec int)) (te (pair i64-vec int)) (known-grid bool)) -> (r/Result EconFit str)
+    (let ((n (len y))
+          (nu (cdr ue))
+          (nt (cdr te)))
       (if (not (and (fixnump nu) (fixnump nt) (e/econ-fits? (fx+ nu nt) 1 0 lim)))
         (r/Err "econ: fixed-effect graph exceeds workspace limit")
-        (let ((rank (absorbed-rank (car ue) (car te) nu 0 0 (i64-vec-make (fx+ nu nt) -1))))
-          (if (fx<= n (fx+ k rank)) (r/Err "econ: no within residual degrees of freedom")
-            (let* ((grid (and (fx>= nt 8) (fx= (fx* nu nt) n) (regular-grid? (car ue) (car te) nt 0 0 0 n)))
-                   (a (if grid (make-partition (car ue) (f64-vec-make 0 0.0)) (partition (car ue) nu)))
-                   (b (if grid (make-partition (car te) (f64-vec-make 0 0.0)) (partition (car te) nt)))
-                   (z (e/econ-max-abs y)))
-              (mac/let-result (r/Ok r/Err)
-                ((yc (if grid (within-grid y nu nt) (within y a b (f64* z 2.0e-15) steps)))
-                 (xc (within-cols (e/econ-cols x n k) 0 k a b steps 0.0 grid nu nt)))
-                (fit (car xc) yc k rank mode 0 unit time (cdr xc) lim))))))))
+        (let* ((grid (or known-grid (and (fx>= nt 8) (fx= (fx* nu nt) n) (raw-grid-rest? (car ue) (car te) nt 0 0 0 n))))
+               (rank (if grid (fx- (fx+ nu nt) 1)
+                       (absorbed-rank (car ue) (car te) nu 0 0 (i64-vec-make (fx+ nu nt) -1)))))
+          (cond
+            ((fx<= n (fx+ k rank))
+             (r/Err "econ: no within residual degrees of freedom"))
+            (grid
+             (mac/let-result (r/Ok r/Err)
+               ((yc (within-grid-ip! (f64-vec-scale y 1.0) nu nt))
+                (xc (within-cols-grid-ip x 0 k n nu nt 0.0 nil)))
+               (fit (car xc) yc k rank mode 0 unit time (cdr xc) nu nt lim)))
+            (t
+             (let ((a (partition (car ue) nu)) (b (partition (car te) nt)) (z (e/econ-max-abs y)))
+               (mac/let-result (r/Ok r/Err)
+                 ((yc (within y a b (f64* z 2.0e-15) steps))
+                  (xc (within-cols (e/econ-cols x n k) 0 k a b steps 0.0)))
+                 (fit (car xc) yc k rank mode 0 unit time (cdr xc) 0 0 lim)))))))))
 
   ;; Absorb unit and time effects on balanced, unbalanced or disconnected incidence graphs. A NaN or infinite lane of
   ;; x or y makes its group means non-finite, a projection error, so the data are scanned only when the fit fails, to
@@ -281,9 +317,16 @@
       (if (and (fixnump k) (fixnump steps) (fx> steps 0) (e/econ-fits? n k steps lim) (fx> n k)
                (fx= (len x) (fx* n k)) (fx= (len unit) n) (fx= (len time) n)
                (or (eq mode 'iid) (eq mode 'hc0) (eq mode 'hc1) (eq mode 'cluster) (eq mode 'cluster2)))
-        (let ((empty (i64-vec-make 0 0)))
-          (match (mac/let-result (r/Ok r/Err) ((ue (c/econ-labels unit empty lim)) (te (c/econ-labels time empty lim)))
-                   (fit-within x y k unit time mode steps lim ue te))
+        (let* ((nt0 (if (fx>= n 16) (raw-row0-nt unit time 0 n) -1))
+               (raw-ok (and (fx>= nt0 8) (fx= (fxmod n nt0) 0) (fx>= (fx/ n nt0) 2)
+                            (raw-grid-rest? unit time nt0 1 0 nt0 n)))
+               (res
+                 (if raw-ok
+                   (fit-within x y k unit time mode steps lim (cons unit (fx/ n nt0)) (cons time nt0) t)
+                   (let ((empty (i64-vec-make 0 0)))
+                     (mac/let-result (r/Ok r/Err) ((ue (c/econ-labels unit empty lim)) (te (c/econ-labels time empty lim)))
+                       (fit-within x y k unit time mode steps lim ue te nil))))))
+          (match res
             ((r/Ok f) (r/Ok f))
             ((r/Err err) (if (and (m/f64-vec-all-finite-p x) (m/f64-vec-all-finite-p y)) (r/Err err)
                            (r/Err "econ: invalid fixed-effect data, mode or limit")))))

@@ -4,8 +4,10 @@
   (import linalg_core :as m)
   (import linalg_decomp :as d)
   (export EconLimits econ-limits econ-default-limits econ-fits? econ-qr econ-gemv
-          EconQR econqr-q econqr-r econ-qr-cols econ-qr-cols-peak econ-qr-cols-fast econ-cols econ-cols-finite? econ-col-dots
-          econ-cols-t-mul econ-gemv-cols econ-max-abs econ-gram-cols econ-wgram-cols econ-cross-dots econ-dot-range)
+          EconQR econqr-q econqr-r econ-qr-cols econ-qr-cols-peak econ-qr-cols-fast econ-cols econ-gather-col!
+          econ-cols-finite? econ-cols-len? econ-col-dots econ-cols-t-mul econ-gemv-cols econ-gemv-into! econ-mul-into!
+          econ-max-abs econ-all-finite? econ-gram-cols econ-wgram-cols econ-w2gram-cols econ-cross-dots econ-dot-range
+          econ-chol-gram-try econ-tri-q-cols)
 
   ;; Cap individual packed allocations, model width, and iterative solver steps.
   (struct EconLimits (cells int) (width int) (steps int))
@@ -88,10 +90,20 @@
                 (t (r/Err "econ: invalid predictor data or shape"))))
         (r/Err "econ: invalid predictor data or shape"))))
 
-  ;; Largest magnitude in v via shared linalg_core/vec-max-abs (zero Wasm32 duplication).
-  (def econ-max-abs ((v f64-vec)) -> f64 (m/vec-max-abs v 0 (len v) 0.0))
+  ;; Single-pass 8-wide %zmm min+max over v[i..n); (f64+ mx 0.0) prevents boxed-cache retention so loop_vec emits %zmm!
+  (def- maxabs-zmm ((v &f64-vec) (i i64) (n i64) (mn f64) (mx f64)) -> f64
+    (if (fx>= i n) (let ((nmn (f64- 0.0 mn)) (pmx (f64+ mx 0.0))) (if (f64> nmn pmx) nmn pmx))
+      (let ((x (f64-vec-ref v i)))
+        (maxabs-zmm v (fx+ i 1) n (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
 
-  ;; Inner zero-allocation range dot loop over validated [lo, hi).
+  ;; Largest magnitude in borrowed v via single-pass 8-wide %zmm min+max reduction.
+  (def econ-max-abs ((v &f64-vec)) -> f64 (maxabs-zmm v 0 (len v) 0.0 0.0))
+
+  ;; Fast 8-wide %zmm finiteness check on borrowed v (a finite SIMD sum proves every lane is finite).
+  (def econ-all-finite? ((v &f64-vec)) -> bool
+    (let ((s (f64-vec-sum v))) (if (f64= (f64- s s) 0.0) t (vec-finite-b? v 0 (len v)))))
+
+  ;; Scalar tail range dot loop over validated [lo, hi).
   (def- dot-range-k ((a &f64-vec) (b &f64-vec) (lo i64) (hi i64) (acc f64)) -> f64
     (if (fx>= lo hi) acc
       (dot-range-k a b (fx+ lo 1) hi (f64+ acc (f64* (f64-vec-ref a lo) (f64-vec-ref b lo))))))
@@ -102,31 +114,48 @@
       (dot-range-k a b lo hi acc)
       acc))
 
-  ;; Verifies that cols[0..k) all have exact length n.
-  (def- cols-exact-n? ((cols (vec f64-vec)) (n i64) (j i64) (k i64)) -> bool
-    (or (fx>= j k) (and (fx= (len (at cols j)) n) (cols-exact-n? cols n (fx+ j 1) k))))
+  ;; True when every column in cols[j..k) has exact length n (shared across econ_*).
+  (def econ-cols-len? ((cols (vec f64-vec)) (n i64) (j i64) (k i64)) -> bool
+    (or (fx>= j k) (and (fx= (len (at cols j)) n) (econ-cols-len? cols n (fx+ j 1) k))))
 
-  ;; Computes A^T B (l by k, symmetric when sym is true) via zero-write SIMD f64-vec-dot; when wt is true, computes
-  ;; aw = a[i] * w^2 via builtin f64-vec-mul once per row i (zero k*n score-column allocations!).
-  (def- cross-dot-loop! ((a (vec f64-vec)) (b (vec f64-vec)) (w2 f64-vec) (wt bool) (n i64) (l i64) (k i64)
-                         (sym bool) (i i64) (j i64) (ai f64-vec) (out !f64-vec)) -> f64-vec
+  ;; In-place 8-wide %zmm elementwise product dst[i] = a[i] * b[i] (param 0 = !f64-vec).
+  (def- mul-into! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (mul-into! (f64-vec-set dst i (f64* (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))
+
+  ;; Zero-alloc unweighted cross-dot loop A^T B (l by k, symmetric when sym is true) via SIMD f64-vec-dot.
+  (def- cross-dot-plain! ((out !f64-vec) (a (vec f64-vec)) (b (vec f64-vec)) (l i64) (k i64)
+                          (sym bool) (i i64) (j i64) (ai f64-vec)) -> f64-vec
     (cond
       ((fx>= i l) out)
       ((fx>= j k)
        (let ((ni (fx+ i 1)))
          (if (fx>= ni l) out
-           (let ((nai (if wt (f64-vec-mul (at a ni) w2) (at a ni))))
-             (cross-dot-loop! a b w2 wt n l k sym ni (if sym ni 0) nai out)))))
+           (cross-dot-plain! out a b l k sym ni (if sym ni 0) (at a ni)))))
       (t (let* ((v (f64-vec-dot ai (at b j)))
                 ((o1 !f64-vec) (f64-vec-set out (fx+ (fx* i k) j) v))
                 ((o2 !f64-vec) (if (and sym (not (fx= i j))) (f64-vec-set o1 (fx+ (fx* j k) i) v) o1)))
-           (cross-dot-loop! a b w2 wt n l k sym i (fx+ j 1) ai o2)))))
+           (cross-dot-plain! o2 a b l k sym i (fx+ j 1) ai)))))
+
+  ;; Weighted symmetric Gram A^T diag(w2) A reusing ONE single !f64-vec scratch buffer aw across all k rows!
+  (def- wgram-loop! ((out !f64-vec) (aw !f64-vec) (a (vec f64-vec)) (w2 &f64-vec) (n i64) (k i64)
+                     (i i64) (j i64)) -> f64-vec
+    (cond
+      ((fx>= i k) out)
+      ((fx>= j k)
+       (let ((ni (fx+ i 1)))
+         (if (fx>= ni k) out
+           (wgram-loop! out (mul-into! aw (at a ni) w2 0 n) a w2 n k ni ni))))
+      (t (let* ((v (f64-vec-dot aw (at a j)))
+                ((o1 !f64-vec) (f64-vec-set out (fx+ (fx* i k) j) v))
+                ((o2 !f64-vec) (if (not (fx= i j)) (f64-vec-set o1 (fx+ (fx* j k) i) v) o1)))
+           (wgram-loop! o2 aw a w2 n k i (fx+ j 1))))))
 
   ;; Checked symmetric X^T X over k equal-length n-lane columns via SIMD dot products.
   (def econ-gram-cols ((cols (vec f64-vec)) (n i64) (k i64)) -> f64-vec
-    (if (not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (cols-exact-n? cols n 0 k)))
+    (if (not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (econ-cols-len? cols n 0 k)))
       (f64-vec-make 0 0.0)
-      (cross-dot-loop! cols cols (f64-vec-make 0 0.0) nil n k k t 0 0 (at cols 0) (f64-vec-make (fx* k k) 0.0))))
+      (cross-dot-plain! (f64-vec-make (fx* k k) 0.0) cols cols k k t 0 0 (at cols 0))))
 
   ;; Builds k scaled columns w * cols[j] using SIMD f64-vec-mul without squaring w.
   (def- scale-cols-w ((cols (vec f64-vec)) (w &f64-vec) (j i64) (k i64) (out (list f64-vec))) -> (vec f64-vec)
@@ -137,10 +166,6 @@
   (def- w-min-zmm ((w &f64-vec) (i i64) (n i64) (mn f64)) -> f64
     (if (fx>= i n) mn (let ((x (f64-vec-ref w i))) (w-min-zmm w (fx+ i 1) n (if (f64< x mn) x mn)))))
 
-  ;; 8-wide %zmm maximum reduction over w[i..n).
-  (def- w-max-zmm ((w &f64-vec) (i i64) (n i64) (mx f64)) -> f64
-    (if (fx>= i n) mx (let ((x (f64-vec-ref w i))) (w-max-zmm w (fx+ i 1) n (if (f64> x mx) x mx)))))
-
   ;; Scalar fallback check allowing signed or zero weights while ensuring every nonzero |w[i]| lies in (1e-40, 1e40).
   (def- borrowed-w-tame-slow? ((w &f64-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
@@ -149,35 +174,54 @@
           (borrowed-w-tame-slow? w (fx+ i 1) n)
           nil))))
 
-  ;; Fast 8-wide %zmm certification for positive tame weights (logit/WLS), falling back to signed/zero scan otherwise.
+  ;; Fast 8-wide %zmm certification for positive tame weights (logit/WLS), reusing maxabs-zmm for the upper bound.
   (def- borrowed-w-tame? ((w &f64-vec) (n i64)) -> bool
     (let ((s (f64-vec-sum w)))
       (if (and (f64= (f64- s s) 0.0) (fx> n 0))
-        (let ((mn (w-min-zmm w 0 n (f64-vec-ref w 0))) (mx (w-max-zmm w 0 n (f64-vec-ref w 0))))
+        (let ((mn (w-min-zmm w 0 n (f64-vec-ref w 0))) (mx (maxabs-zmm w 0 n 0.0 0.0)))
           (if (and (f64> mn 1.0e-40) (f64< mx 1.0e40)) t (borrowed-w-tame-slow? w 0 n)))
         (borrowed-w-tame-slow? w 0 n))))
 
-  ;; Checked weighted Gram (diag(w) X)^T (diag(w) X) over k n-lane columns borrowing w; uses exact w * cols[j]
-  ;; when k <= 2 or any nonzero |w[i]| falls outside (1e-40, 1e40) to prevent w^2 underflow/overflow.
+  ;; Exported checked in-place 8-wide %zmm elementwise product dst[i] = a[i] * b[i] reusing caller's !f64-vec dst.
+  (def econ-mul-into! ((dst !f64-vec) (a &f64-vec) (b &f64-vec) (n i64)) -> !f64-vec
+    (if (and (fx>= n 0) (fx<= n (len dst)) (fx<= n (len a)) (fx<= n (len b)))
+      (mul-into! dst a b 0 n)
+      dst))
+
+  ;; Checked weighted Gram X^T diag(w2) X directly from pre-squared weights w2 reusing ONE single aw scratch!
+  (def econ-w2gram-cols ((cols (vec f64-vec)) (w2 &f64-vec) (n i64) (k i64)) -> f64-vec
+    (if (not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (fx= (len w2) n) (econ-cols-len? cols n 0 k)))
+      (f64-vec-make 0 0.0)
+      (wgram-loop! (f64-vec-make (fx* k k) 0.0) (mul-into! (f64-vec-make n 0.0) (at cols 0) w2 0 n) cols w2 n k 0 0)))
+
+  ;; Checked weighted Gram (diag(w) X)^T (diag(w) X) over k n-lane columns borrowing w; reuses one scratch aw
+  ;; (eliminating k*n score-vector allocations) when k >= 3 and |w[i]| is tame.
   (def econ-wgram-cols ((cols (vec f64-vec)) (w &f64-vec) (n i64) (k i64)) -> f64-vec
     (cond
-      ((not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (fx= (len w) n) (cols-exact-n? cols n 0 k)))
+      ((not (and (fx> k 0) (fx>= n 0) (fx<= k (len cols)) (fx= (len w) n) (econ-cols-len? cols n 0 k)))
        (f64-vec-make 0 0.0))
       ((and (fx>= k 3) (borrowed-w-tame? w n))
-       (let ((w2 (f64-vec-mul w w)))
-         (cross-dot-loop! cols cols w2 t n k k t 0 0 (f64-vec-mul (at cols 0) w2) (f64-vec-make (fx* k k) 0.0))))
+       (let ((w2 (mul-into! (f64-vec-make n 0.0) w w 0 n)))
+         (econ-w2gram-cols cols w2 n k)))
       (t (econ-gram-cols (scale-cols-w cols w 0 k nil) n k))))
 
   ;; Checked cross Gram A^T B (row-major l by k) over n-lane column-split A and B.
   (def econ-cross-dots ((a (vec f64-vec)) (b (vec f64-vec)) (n i64) (l i64) (k i64)) -> f64-vec
     (if (not (and (fx> l 0) (fx> k 0) (fx>= n 0) (fx<= l (len a)) (fx<= k (len b))
-                  (cols-exact-n? a n 0 l) (cols-exact-n? b n 0 k)))
+                  (econ-cols-len? a n 0 l) (econ-cols-len? b n 0 k)))
       (f64-vec-make 0 0.0)
-      (cross-dot-loop! a b (f64-vec-make 0 0.0) nil n l k nil 0 0 (at a 0) (f64-vec-make (fx* l k) 0.0))))
+      (cross-dot-plain! (f64-vec-make (fx* l k) 0.0) a b l k nil 0 0 (at a 0))))
 
-  ;; Gather column j of the row-major n-by-k data into a zeroed n-lane column.
-  (def- gather-col ((x f64-vec) (k i64) (p i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (gather-col x k (fx+ p k) (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x p)))))
+  ;; Inner checked gather loop for column j of row-major n-by-k data.
+  (def- gather-col-go! ((x f64-vec) (k i64) (p i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (gather-col-go! x k (fx+ p k) (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x p)))))
+
+  ;; Gather column j of the row-major n-by-k data into a uniquely owned !f64-vec (fail-closed bounds guard).
+  (def econ-gather-col! ((x f64-vec) (k i64) (p i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (and (fx>= k 0) (fx>= p 0) (fx>= i 0) (fx>= n i) (fx<= n (len out))
+             (or (fx= i n) (and (fx< p (len x)) (fx<= (fx+ p (fx* (fx- (fx- n i) 1) k)) (fx- (len x) 1)))))
+      (gather-col-go! x k p i n out)
+      out))
 
   ;; Gather columns j..j+3 in one pass over the rows (their lanes share each row's cache line), returning
   ;; the updated reversed column list so split-cols stays strictly self-tail-recursive (O(1) Wasm32 stack).
@@ -195,7 +239,7 @@
       ((fx<= (fx+ j 4) k)
        (split-cols x (fx+ j 4) k n
          (gather4 x k j 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) acc)))
-      ((fx< j k) (split-cols x (fx+ j 1) k n (cons (gather-col x k j 0 n (f64-vec-make n 0.0)) acc)))
+      ((fx< j k) (split-cols x (fx+ j 1) k n (cons (econ-gather-col! x k j 0 n (f64-vec-make n 0.0)) acc)))
       (t (apply vec (reverse acc)))))
 
   ;; Split a row-major n-by-k design into its k contiguous columns (the lanes of linalg_core/mat-to-cols, gathered
@@ -213,7 +257,7 @@
 
   ;; Dot products of every column with borrowed v (one SIMD dot per column).
   (def econ-col-dots ((cols (vec f64-vec)) (v &f64-vec)) -> f64-vec
-    (if (cols-len? cols (len v) 0) (col-dots (f64-vec-make (len cols) 0.0) cols v 0) (f64-vec-make 0 0.0)))
+    (if (econ-cols-len? cols (len v) 0 (len cols)) (col-dots (f64-vec-make (len cols) 0.0) cols v 0) (f64-vec-make 0 0.0)))
 
   ;; Tail loop of econ-col-dots (param 0 = !f64-vec).
   (def- col-dots ((out !f64-vec) (cols (vec f64-vec)) (v &f64-vec) (j i64)) -> f64-vec
@@ -221,7 +265,7 @@
 
   ;; X^T v for a column-split X borrowing v (zero copy when caller reuses a !f64-vec workspace).
   (def econ-cols-t-mul ((cols (vec f64-vec)) (v &f64-vec)) -> (r/Result f64-vec str)
-    (if (and (fx> (len cols) 0) (cols-len? cols (len v) 0))
+    (if (and (fx> (len cols) 0) (econ-cols-len? cols (len v) 0 (len cols)))
       (let ((out (col-dots (f64-vec-make (len cols) 0.0) cols v 0)))
         (if (m/f64-vec-all-finite-p out) (r/Ok out) (cols-t-mul-checked cols v)))
       (cols-t-mul-checked cols v)))
@@ -233,7 +277,7 @@
   ;; econ-cols-t-mul with every input check first, in the order that picks its error.
   (def- cols-t-mul-checked ((cols (vec f64-vec)) (v &f64-vec)) -> (r/Result f64-vec str)
     (cond ((not (econ-cols-finite? cols)) (r/Err "linalg: matrix contains non-finite values"))
-          ((not (cols-len? cols (len v) 0)) (r/Err "linalg: mat-vec-mul dimension mismatch"))
+          ((not (econ-cols-len? cols (len v) 0 (len cols))) (r/Err "linalg: mat-vec-mul dimension mismatch"))
           ((not (vec-finite-b? v 0 (len v))) (r/Err "linalg: vector contains non-finite values"))
           (t (let ((out (col-dots (f64-vec-make (len cols) 0.0) cols v 0)))
                (if (m/f64-vec-all-finite-p out) (r/Ok out) (r/Err "linalg: overflow in mat-vec-mul"))))))
@@ -255,63 +299,48 @@
                 (f64* (f64-vec-ref c3 i) b3)))
         c0 c1 c2 c3 b0 b1 b2 b3 (fx+ i 1) n)))
 
-  ;; Steps j and j+1 of every row's sum in one 8-wide %zmm pass (zero f64-fma, param 0 = !f64-vec).
-  (def- gemv-col2 ((out !f64-vec) (c0 f64-vec) (c1 f64-vec) (b0 f64) (b1 f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (gemv-col2
-        (f64-vec-set out i
-          (f64+ (f64+ (f64-vec-ref out i) (f64* (f64-vec-ref c0 i) b0)) (f64* (f64-vec-ref c1 i) b1)))
-        c0 c1 b0 b1 (fx+ i 1) n)))
+  ;; Zeroes lanes [i..n) of out in place (8-wide %zmm).
+  (def- zero-f64-into! ((out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (zero-f64-into! (f64-vec-set out i 0.0) (fx+ i 1) n)))
 
-  ;; Accumulate the columns in ascending order, four at a time while four remain, then two, then one.
-  (def- gemv-cols ((out !f64-vec) (cols (vec f64-vec)) (b f64-vec) (j i64) (n i64)) -> f64-vec
+  ;; Accumulate the columns in ascending order into unique !f64-vec out, four at a time then singly.
+  (def- gemv-cols-mut! ((out !f64-vec) (cols (vec f64-vec)) (b f64-vec) (j i64) (n i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) (len cols))
-       (gemv-cols
+       (gemv-cols-mut!
          (gemv-col4 out (at cols j) (at cols (fx+ j 1)) (at cols (fx+ j 2)) (at cols (fx+ j 3)) (f64-vec-ref b j)
            (f64-vec-ref b (fx+ j 1)) (f64-vec-ref b (fx+ j 2)) (f64-vec-ref b (fx+ j 3)) 0 n)
          cols b (fx+ j 4) n))
-      ((fx<= (fx+ j 2) (len cols))
-       (gemv-cols
-         (gemv-col2 out (at cols j) (at cols (fx+ j 1)) (f64-vec-ref b j) (f64-vec-ref b (fx+ j 1)) 0 n)
-         cols b (fx+ j 2) n))
-      ((fx< j (len cols)) (gemv-cols (gemv-col out (at cols j) (f64-vec-ref b j) 0 n) cols b (fx+ j 1) n))
+      ((fx< j (len cols)) (gemv-cols-mut! (gemv-col out (at cols j) (f64-vec-ref b j) 0 n) cols b (fx+ j 1) n))
       (t out)))
+
+  ;; In-place column-split gemv writing X * b into reusable !f64-vec out (zeroes out first when zero? is true).
+  (def econ-gemv-into! ((out !f64-vec) (cols (vec f64-vec)) (b f64-vec) (zero? bool)) -> !f64-vec
+    (let ((n (len out)) (k (len cols)))
+      (if (and (fx> k 0) (fx= (len b) k) (econ-cols-len? cols n 0 k))
+        (gemv-cols-mut! (if zero? (zero-f64-into! out 0 n) out) cols b 0 n) out)))
 
   ;; econ-gemv on a column-split design (same values, checks and errors; finite result proves columns finite).
   (def (econ-gemv-cols a) ((cols (vec f64-vec)) (b f64-vec) (lim a)) -> (r/Result f64-vec str)
     (let* ((k (len b)) (n (if (fx> (len cols) 0) (len (at cols 0)) 0)))
-      (if (and (fx> k 0) (fx= (len cols) k) (cols-len? cols n 0) (econ-fits? n k 0 lim) (m/f64-vec-all-finite-p b))
-        (let ((out (gemv-cols (f64-vec-make n 0.0) cols b 0 n)))
+      (if (and (fx> k 0) (fx= (len cols) k) (econ-cols-len? cols n 0 k) (econ-fits? n k 0 lim) (m/f64-vec-all-finite-p b))
+        (let ((out (gemv-cols-mut! (f64-vec-make n 0.0) cols b 0 n)))
           (cond ((m/f64-vec-all-finite-p out) (r/Ok out))
                 ((econ-cols-finite? cols) (r/Err "econ: predictor overflow"))
                 (t (r/Err "econ: invalid predictor data or shape"))))
         (r/Err "econ: invalid predictor data or shape"))))
 
-  ;; True when every column has n lanes.
-  (def- cols-len? ((cols (vec f64-vec)) (n i64) (j i64)) -> bool
-    (or (fx= j (len cols)) (and (fx= (len (at cols j)) n) (cols-len? cols n (fx+ j 1)))))
-
   ;; Thin QR as orthonormal columns of Q (n lanes each) and row-major upper-triangular R (k by k).
   (struct EconQR (q (vec f64-vec)) (r f64-vec))
 
-  ;; Apply reflectors i..limit-1 to a working column (cold fallback for n < 256 or ill-conditioned designs).
-  (def- reflect-up ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
-    (if (fx>= i limit) col
+  ;; Apply reflectors i..limit-1 to a working column (step = +1 upward or -1 downward; unified to halve Wasm32 code!).
+  (def- reflect-dir ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64) (stop i64) (step i64)) -> !f64-vec
+    (if (fx= i stop) col
       (let ((tau (f64-vec-ref taus i)))
-        (if (f64= tau 0.0) (reflect-up col vs taus (fx+ i 1) limit)
+        (if (f64= tau 0.0) (reflect-dir col vs taus (fx+ i step) stop step)
           (let* ((vi (at vs i)) (sc (f64* tau (f64-vec-dot vi col))))
-            (if (f64= sc 0.0) (reflect-up col vs taus (fx+ i 1) limit)
-              (reflect-up (f64-vec-axpy sc vi col) vs taus (fx+ i 1) limit)))))))
-
-  ;; Apply reflectors i down to 0, turning a unit vector into a column of Q (cold fallback).
-  (def- reflect-down ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64)) -> !f64-vec
-    (if (fx< i 0) col
-      (let ((tau (f64-vec-ref taus i)))
-        (if (f64= tau 0.0) (reflect-down col vs taus (fx- i 1))
-          (let* ((vi (at vs i)) (sc (f64* tau (f64-vec-dot vi col))))
-            (if (f64= sc 0.0) (reflect-down col vs taus (fx- i 1))
-              (reflect-down (f64-vec-axpy sc vi col) vs taus (fx- i 1))))))))
+            (if (f64= sc 0.0) (reflect-dir col vs taus (fx+ i step) stop step)
+              (reflect-dir (f64-vec-axpy sc vi col) vs taus (fx+ i step) stop step)))))))
 
   ;; Copy lanes i..n-1 of col into a zero vector: the reflector seed of column i.
   (def- tail-into ((col f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
@@ -324,18 +353,15 @@
   ;; Q columns 0..k-1 from the stored reflectors.
   (def- q-columns ((vs (vec f64-vec)) (taus f64-vec) (j i64) (n i64) (k i64) (out (list f64-vec))) -> (vec f64-vec)
     (if (fx= j k) (apply vec (reverse out))
-      (q-columns vs taus (fx+ j 1) n k (cons (reflect-down (f64-vec-set (f64-vec-make n 0.0) j 1.0) vs taus j) out))))
+      (q-columns vs taus (fx+ j 1) n k (cons (reflect-dir (f64-vec-set (f64-vec-make n 0.0) j 1.0) vs taus j -1 -1) out))))
 
-  ;; Left-looking Householder columns of linalg_decomp/qr (k <= 64 columns, so every reflector spans all n
-  ;; rows), replaying its SIMD dot and axpy calls on the same operands in the same order, so Q and R match it bit
-  ;; for bit. A reflector outside the ordinary squared-norm range or a nonfinite diagonal returns Err, and the
-  ;; caller then runs the library factorization itself.
+  ;; Left-looking Householder columns of linalg_decomp/qr (low-alloc fast path for small/ill-conditioned designs).
   (def- qr-loop ((cols (vec f64-vec)) (vs (vec f64-vec)) (r !f64-vec) (taus f64-vec) (j i64) (n i64) (k i64))
       -> (r/Result EconQR str)
     (if (fx= j k)
       (let ((q (q-columns vs taus 0 n k nil)) (rr r))
         (if (and (econ-cols-finite? q) (m/f64-vec-all-finite-p rr)) (r/Ok (make-econqr q rr)) (r/Err "replay")))
-      (let* (((c0 !f64-vec) (f64-vec-scale (at cols j) 1.0)) (c1 (reflect-up c0 vs taus 0 j))
+      (let* (((c0 !f64-vec) (f64-vec-scale (at cols j) 1.0)) (c1 (reflect-dir c0 vs taus 0 j 1))
              ((r1 !f64-vec) (r-column c1 r 0 j k)) ((v0 !f64-vec) (tail-into c1 j n (f64-vec-make n 0.0)))
              (ss (f64-vec-dot v0 v0)))
         (if (not (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))) (r/Err "replay")
@@ -346,35 +372,20 @@
               (qr-loop cols (vec-set vs j v1) (f64-vec-set r1 (fx+ (fx* j k) j) rjj) (f64-vec-set taus j tau)
                 (fx+ j 1) n k)))))))
 
-  ;; The library QR of the row-major form, returned as columns (used outside the replayed range).
+  ;; The library QR of the row-major form, returned as columns.
   (def- (qr-library a) ((cols (vec f64-vec)) (n i64) (k i64) (lim a)) -> (r/Result EconQR str)
     (match (qr-checked (m/matrix-data (m/cols-to-mat cols n k)) n k lim)
       ((r/Err e) (r/Err e))
       ((r/Ok f) (r/Ok (make-econqr (m/mat-to-cols (d/qrfactor-q f)) (m/matrix-data (d/qrfactor-r f)))))))
 
-  ;; econ-qr of a column-split design without row-major round trips: the replayed factorization for finite
-  ;; columns whose peak needs no power-of-two prescaling and k <= 64, else the library path. Both give the
-  ;; same Q and R as econ-qr on the row-major data, and the same rank test.
+  ;; econ-qr of a column-split design without row-major round trips on well-conditioned fast paths.
   (def (econ-qr-cols a) ((cols (vec f64-vec)) (n int) (k int) (lim a)) -> (r/Result EconQR str)
     (econ-qr-cols-peak cols n k -1.0 lim))
 
-  ;; Cholesky-QR upper-triangular apply: Q[:, j] = sum_{m=0..j} X[:, m] * ri[m*k + j] using 4-col 8-wide %zmm gemv.
+  ;; Cholesky-QR upper-triangular apply: Q[:, j] = sum_{m=0..j} X[:, m] * ri[m*k + j] (cold fallback; compact 1-col loop).
   (def- tri-col-step ((out !f64-vec) (cols (vec f64-vec)) (ri f64-vec) (k i64) (j i64) (m i64) (hi i64) (n i64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ m 4) hi)
-       (tri-col-step
-         (gemv-col4 out (at cols m) (at cols (fx+ m 1)) (at cols (fx+ m 2)) (at cols (fx+ m 3))
-           (f64-vec-ref ri (fx+ (fx* m k) j)) (f64-vec-ref ri (fx+ (fx* (fx+ m 1) k) j))
-           (f64-vec-ref ri (fx+ (fx* (fx+ m 2) k) j)) (f64-vec-ref ri (fx+ (fx* (fx+ m 3) k) j)) 0 n)
-         cols ri k j (fx+ m 4) hi n))
-      ((fx<= (fx+ m 2) hi)
-       (tri-col-step
-         (gemv-col2 out (at cols m) (at cols (fx+ m 1))
-           (f64-vec-ref ri (fx+ (fx* m k) j)) (f64-vec-ref ri (fx+ (fx* (fx+ m 1) k) j)) 0 n)
-         cols ri k j (fx+ m 2) hi n))
-      ((fx< m hi)
-       (tri-col-step (gemv-col out (at cols m) (f64-vec-ref ri (fx+ (fx* m k) j)) 0 n) cols ri k j (fx+ m 1) hi n))
-      (t out)))
+    (if (fx>= m hi) out
+      (tri-col-step (gemv-col out (at cols m) (f64-vec-ref ri (fx+ (fx* m k) j)) 0 n) cols ri k j (fx+ m 1) hi n)))
 
   ;; Builds all k columns of Q = X * R^{-1} for upper-triangular R^{-1}.
   (def- tri-q-cols ((cols (vec f64-vec)) (ri f64-vec) (n i64) (k i64) (j i64) (acc (list f64-vec))) -> (vec f64-vec)
@@ -389,59 +400,53 @@
       ((fx>= j k) (transpose-lt l k (fx+ i 1) (fx+ i 1) out))
       (t (transpose-lt l k i (fx+ j 1) (f64-vec-set out (fx+ (fx* i k) j) (f64-vec-ref l (fx+ (fx* j k) i)))))))
 
-  ;; Certifies full orthogonality ||Q^T Q - I||_max < 1e-13 across ALL diagonal AND off-diagonal entries of Q^T Q.
-  (def- orth-gram-ok? ((g f64-vec) (k i64) (i i64) (j i64)) -> bool
-    (cond
-      ((fx>= i k) t)
-      ((fx>= j k) (orth-gram-ok? g k (fx+ i 1) (fx+ i 1)))
-      (t (let* ((d (f64- (f64-vec-ref g (fx+ (fx* i k) j)) (if (fx= i j) 1.0 0.0)))
-                (a (if (f64< d 0.0) (f64- 0.0 d) d)))
-           (and (f64= (f64- a a) 0.0) (f64< a 1.0e-13) (orth-gram-ok? g k i (fx+ j 1)))))))
+  ;; Exported upper-triangular basis materializer Q = X * R^{-1} for lazy callers (LIML / ill-conditioned fallback).
+  (def econ-tri-q-cols ((cols (vec f64-vec)) (ri f64-vec) (n i64) (k i64)) -> (vec f64-vec)
+    (if (and (fx> k 0) (fx>= n 0) (fx= (len cols) k) (fx= (len ri) (fx* k k)) (econ-cols-len? cols n 0 k))
+      (tri-q-cols cols ri n k 0 nil)
+      (vec)))
 
-  ;; Certified CholeskyQR for sign-invariant callers (n >= 256, k <= 32, kappa_F(R1) <= 30, full ||Q^T Q - I||_max < 1e-13).
-  (def- chol-qr-try ((cols (vec f64-vec)) (n i64) (k i64)) -> (r/Result EconQR str)
-    (let ((g1 (econ-gram-cols cols n k)))
-      (if (not (m/f64-vec-all-finite-p g1)) (r/Err "fallback")
-        (match (d/chol (m/make-matrix k k g1))
-          ((r/Err _) (r/Err "fallback"))
-          ((r/Ok l1)
-           (let ((r1 (transpose-lt (m/matrix-data l1) k 0 0 (f64-vec-make (fx* k k) 0.0))))
-             (match (d/mat-inv (m/make-matrix k k r1))
-               ((r/Err _) (r/Err "fallback"))
-               ((r/Ok ri1)
-                (let* ((ri1d (m/matrix-data ri1))
-                       (kf (f64* (f64sqrt (f64-vec-dot r1 r1)) (f64sqrt (f64-vec-dot ri1d ri1d)))))
-                  (if (and (f64= (f64- kf kf) 0.0) (f64< kf 30.0))
-                    (let* ((q1 (tri-q-cols cols ri1d n k 0 nil))
-                           (qg (econ-gram-cols q1 n k)))
-                      (if (orth-gram-ok? qg k 0 0) (r/Ok (make-econqr q1 r1)) (r/Err "fallback")))
-                    (r/Err "fallback")))))))))))
+  ;; Certified Cholesky factor (R, R^{-1}) of X^T X without materializing Q (n >= 256, k <= 32, kappa_F(R) < 30.0, rank-ok).
+  (def econ-chol-gram-try ((cols (vec f64-vec)) (n i64) (k i64) (known f64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (not (and (fx>= n 256) (fx>= k 1) (fx<= k 32) (fx= (len cols) k) (econ-cols-len? cols n 0 k)))
+      (r/Err "fallback")
+      (let ((peak (if (and (not (f64< known 0.0)) (f64= (f64- known known) 0.0)) known (cols-peak cols 0 0.0))))
+        (if (not (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60)) (f64= (f64- peak peak) 0.0)))
+          (r/Err "fallback")
+          (let ((g1 (econ-gram-cols cols n k)))
+            (if (not (m/f64-vec-all-finite-p g1)) (r/Err "fallback")
+              (match (d/chol (m/make-matrix k k g1))
+                ((r/Err _) (r/Err "fallback"))
+                ((r/Ok l1)
+                 (let ((r1 (transpose-lt (m/matrix-data l1) k 0 0 (f64-vec-make (fx* k k) 0.0))))
+                   (match (d/mat-inv (m/make-matrix k k r1))
+                     ((r/Err _) (r/Err "fallback"))
+                     ((r/Ok ri1)
+                      (let* ((ri1d (m/matrix-data ri1))
+                             (kf (f64* (f64sqrt (f64-vec-dot r1 r1)) (f64sqrt (f64-vec-dot ri1d ri1d)))))
+                        (if (and (f64= (f64- kf kf) 0.0) (f64< kf 30.0) (rank-ok? r1 k 0))
+                          (r/Ok (cons r1 ri1d))
+                          (r/Err "fallback"))))))))))))))
 
-  ;; Internal QR driver: exact Householder when allow-chol is nil (preserves linalg_decomp/qr signs); certified
-  ;; CholeskyQR (||Q^T Q - I||_max < 1e-13) with exact Householder fallback when allow-chol is true.
-  (def- (qr-cols-core a) ((cols (vec f64-vec)) (n int) (k int) (known f64) (allow-chol bool) (lim a)) -> (r/Result EconQR str)
-    (if (not (and (fixnump n) (fixnump k) (econ-fits? n k 0 lim) (fx>= n k) (fx= (len cols) k) (cols-len? cols n 0)))
+  ;; Internal QR driver: left-looking Householder qr-loop for ordinary designs, else full library QR.
+  (def- (qr-cols-core a) ((cols (vec f64-vec)) (n int) (k int) (known f64) (lim a)) -> (r/Result EconQR str)
+    (if (not (and (fixnump n) (fixnump k) (econ-fits? n k 0 lim) (fx>= n k) (fx= (len cols) k) (econ-cols-len? cols n 0 k)))
       (r/Err "econ: invalid QR shape")
       (let ((peak (if (and (not (f64< known 0.0)) (f64= (f64- known known) 0.0)) known (cols-peak cols 0 0.0))))
-        (if (and (fx<= k 64) (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))
-                 (f64= (f64- peak peak) 0.0))
-          (let ((fast (if (and allow-chol (fx>= n 256) (fx<= k 32)) (chol-qr-try cols n k) (r/Err "skip"))))
-            (match fast
-              ((r/Ok f) (if (rank-ok? (econqr-r f) k 0) (r/Ok f) (r/Err "econ: rank-deficient design")))
-              ((r/Err _)
-               (match (qr-loop cols (vec-make k (f64-vec-make 0 0.0)) (f64-vec-make (fx* k k) 0.0) (f64-vec-make k 0.0)
-                        0 n k)
-                 ((r/Ok f) (if (rank-ok? (econqr-r f) k 0) (r/Ok f) (r/Err "econ: rank-deficient design")))
-                 ((r/Err _) (qr-library cols n k lim))))))
+        (if (and (fx<= k 64) (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60)) (f64= (f64- peak peak) 0.0))
+          (match (qr-loop cols (vec-make k (f64-vec-make 0 0.0)) (f64-vec-make (fx* k k) 0.0) (f64-vec-make k 0.0)
+                   0 n k)
+            ((r/Ok f) (if (rank-ok? (econqr-r f) k 0) (r/Ok f) (r/Err "econ: rank-deficient design")))
+            ((r/Err _) (qr-library cols n k lim)))
           (qr-library cols n k lim)))))
 
   ;; econ-qr-cols for a caller that already holds the largest column magnitude (preserves Householder QR sign convention).
   (def (econ-qr-cols-peak a) ((cols (vec f64-vec)) (n int) (k int) (known f64) (lim a)) -> (r/Result EconQR str)
-    (qr-cols-core cols n k known nil lim))
+    (qr-cols-core cols n k known lim))
 
-  ;; Sign-invariant thin QR for internal solvers (OLS/panel/IV) where only Q Q^T and R^{-1} Q^T matter (positive diag R).
+  ;; Sign-invariant thin QR for internal solvers (OLS/panel/IV) falling back when econ-chol-gram-try declines.
   (def (econ-qr-cols-fast a) ((cols (vec f64-vec)) (n int) (k int) (known f64) (lim a)) -> (r/Result EconQR str)
-    (qr-cols-core cols n k known t lim))
+    (qr-cols-core cols n k known lim))
 
   ;; Peak magnitude over all columns (the prescaling decision of linalg_decomp/qr).
   (def- cols-peak ((cols (vec f64-vec)) (j i64) (best f64)) -> f64
