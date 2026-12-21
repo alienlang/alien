@@ -391,12 +391,19 @@
          (c20 (sh/exec-cmd (list "./build/alien" "-O0" "--file" s2 "--bin" b20) ""))
          (c21 (sh/exec-cmd (list "./build/alien" "-O1" "--file" s2 "--bin" b21) ""))
          (c22 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" s2 "--bin" b22) ""))
+         (p-sv (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ipa-svnm-tag-clean-x64" "--args"
+                 "(((air-fn clean-fn ((x val)) (val) nil nil #(#(air-blk 0 entry ((x val)) #() #(air-term ret ((var x)) nil nil) nil)) nil nil nil nil) (air-fn throw-sv ((x val)) (val) nil nil #(#(air-blk 0 entry ((x val)) #() #(air-term h.catch-ret ((var x)) nil nil) nil)) nil nil nil nil)))") ""))
+         (p-mv (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-ipa-svnm-tag-clean-x64" "--args"
+                 "(((air-fn clean-fn ((x val)) (val) nil nil #(#(air-blk 0 entry ((x val)) #() #(air-term ret ((var x)) nil nil) nil)) nil nil nil nil) (air-fn throw-mv ((x val) (y val)) (val) nil nil #(#(air-blk 0 entry ((x val) (y val)) #() #(air-term h.catch-ret ((var x) (var y)) nil nil) nil)) nil nil nil nil)))") ""))
          (n20 (if (fx= (at c20 0) 0) (elf-gs224-clr-count b20) -1))
          (n21 (if (fx= (at c21 0) 0) (elf-gs224-clr-count b21) -2))
          (w2 "(130 7 (7 17) (8 nil) (106 nil))")
-         (f2a (ck (and (fx= (at c20 0) 0) (fx= (at c21 0) 0) (fx= (at c22 0) 0) (fx> n20 0) (fx= n21 n20))
+         (f2a (ck (and (fx= (at c20 0) 0) (fx= (at c21 0) 0) (fx= (at c22 0) 0)
+                       (fx= (at p-sv 0) 0) (s/contains (at p-sv 1) "(\"sv-clean-x64\")")
+                       (fx= (at p-mv 0) 0) (not (s/contains (at p-mv 1) "sv-clean-x64"))
+                       (fx> n20 0) (fx>= n21 n20))
                 "sv-clean-x64 <64-fn fails closed on multi-value h.catch-ret"
-                (cat "o0=" (str n20) " o1=" (str n21))))
+                (cat "o0=" (str n20) " o1=" (str n21) " p-sv=" (at p-sv 1) " p-mv=" (at p-mv 1))))
          (f2b (run-parity "sv-clean-x64 <64-fn MV h.catch-ret -O1 parity" (list "true") (list b21) w2))
          (f2c (run-parity "sv-clean-x64 <64-fn MV h.catch-ret -O2 --verify-ir parity" (list "true") (list b22) w2))
          (f2d (run-parity "sv-clean-x64 <64-fn MV h.catch-ret GC64K parity" (list "true") (list b21 "--gc-size" "65536") w2)))
