@@ -24,42 +24,42 @@
 (def- xa-air-r22-s61-blks ((blks vec) (b i64) (nb i64) vt m)
   (if (fx>= b nb) m (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (m1 (xa-air-r22-seed-s61-ps (xa-air-blk-params blk) m)))
       (xa-air-r22-s61-blks blks (fx+ b 1) nb vt (xa-air-r22-s61-iv iv 0 (vec-len iv) vt m1)))))
-;; Collect instruction-level `blk-ref` targets across `ops`.
-(def- xa-air-r22-iref-ops (ops m)
-  (cond ((null ops) m) ((eq (xa-air-v-op-tag (car ops)) 'blk-ref)
-         (xa-air-r22-iref-ops (cdr ops) (put m (str (xa-air-v-op-arg1 (car ops))) t))) (t (xa-air-r22-iref-ops (cdr ops) m))))
-;; Record block labels referenced by instruction operands (such as handler refs) in `m`.
-(def- xa-air-r22-iref-iv ((iv vec) (i i64) (n i64) m)
-  (if (fx>= i n) m (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins))) (xa-air-r22-iref-iv iv (fx+ i 1) n
-        (if (or (eq o 'h.catch.enter) (and (stringp o) (equal o "h.catch.enter"))) (xa-air-r22-iref-ops (xa-air-inst-args ins) m) m)))))
-;; Collect instruction-level `blk-ref` targets across all blocks.
-(def xa-air-r22-iref-blks ((blks vec) (b i64) (nb i64) m)
-  (if (fx>= b nb) m (let ((iv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r22-iref-blks blks (fx+ b 1) nb (xa-air-r22-iref-iv iv 0 (vec-len iv) m)))))
-;; Check whether every incoming terminator edge to `(bnm, pidx)` passes a value in `s61-m` (or fixnum imm or self `pnm`).
-;; Returns `(cons ok-p non-self-p)`.
-(def- xa-air-r22-in-ops (ops (bnm str) (pidx i64) (pnm str) s61-m ok nself)
-  (if (or (not ok) (null ops)) (cons ok nself) (let ((a (car ops))) (cond ((and (eq (xa-air-v-op-tag a) 'blk-ref) (equal (str (xa-air-v-op-arg1 a)) bnm))
-         (let ((ea (xa-air-v-op-arg2 a))) (if (fx<= (xa-list-len ea) pidx) (cons nil nil) (let* ((v (nth pidx ea)) (tg (xa-air-v-op-tag v))) (cond
-                 ((and (eq tg 'var) (equal (xa-air-v-op-arg1 v) pnm)) (xa-air-r22-in-ops (cdr ops) bnm pidx pnm s61-m ok nself))
-                 ((and (eq tg 'var) (has s61-m (xa-air-v-op-arg1 v))) (xa-air-r22-in-ops (cdr ops) bnm pidx pnm s61-m ok t))
-                 ((and (eq tg 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 v))) (xa-air-r22-in-ops (cdr ops) bnm pidx pnm s61-m ok t))
-                 (t (cons nil nil))))))) ((eq (xa-air-v-op-tag a) 'sw-arm)
-         (xa-air-r22-in-ops (cons (nth 2 a) (cdr ops)) bnm pidx pnm s61-m ok nself)) (t (xa-air-r22-in-ops (cdr ops) bnm pidx pnm s61-m ok nself))))))
-;; Walk all blocks' terminators checking incoming args for param `(bnm, pidx, pnm)`.
-(def- xa-air-r22-param-s61-p ((blks vec) (b i64) (nb i64) (bnm str) (pidx i64) (pnm str) s61-m nself) -> bool
-  (if (fx>= b nb) nself (let* ((tm (xa-air-blk-term (vec-ref blks b)))
-           (r (if (null tm) (cons t nself) (xa-air-r22-in-ops (xa-air-term-args tm) bnm pidx pnm s61-m t nself))))
-      (if (not (car r)) nil (xa-air-r22-param-s61-p blks (fx+ b 1) nb bnm pidx pnm s61-m (cdr r))))))
-;; Promote block params of `blk` whose every incoming edge is already in `s61-m`.
-(def- xa-air-r22-s61-blk-ps (ps (pidx i64) (bnm str) (blks vec) (nb i64) s61-m)
-  (if (null ps) s61-m (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (ty (str (xa-air-v-param-type p))))
-      (xa-air-r22-s61-blk-ps (cdr ps) (fx+ pidx 1) bnm blks nb (if (and (equal ty "i64") (not (has s61-m nm))
-                 (xa-air-r22-param-s61-p blks 0 nb bnm pidx nm s61-m nil)) (put s61-m nm t) s61-m)))))
-;; Promote `s61-m` across all non-handler blocks without instruction-level `blk-ref`s.
-(def- xa-air-r22-s61-params ((blks vec) (b i64) (nb i64) iref-m s61-m)
-  (if (fx>= b nb) s61-m (let* ((blk (vec-ref blks b)) (bnm (str (xa-air-blk-name blk)))
-           (s1 (if (or (fx= b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has iref-m bnm))
-                 s61-m (xa-air-r22-s61-blk-ps (xa-air-blk-params blk) 0 bnm blks nb s61-m)))) (xa-air-r22-s61-params blks (fx+ b 1) nb iref-m s1))))
+;; Collect instruction-level `blk-ref` targets (`h.catch.enter` and `h.case`) across all blocks.
+(def xa-air-r22-iref-blks ((blks vec) (b i64) (nb i64) m) (xa-air-dbp-inst-tgts-blks blks b nb m))
+;; Index every terminator `blk-ref` arg list by destination block name in one O(deg) operand walk.
+(def- xa-air-r22-ie-ops (ops m)
+  (if (null ops) m (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond ((eq tg 'blk-ref) (let ((k (str (xa-air-v-op-arg1 a)))) (xa-air-r22-ie-ops (cdr ops) (put m k (cons (xa-air-v-op-arg2 a) (get m k))))))
+            ((eq tg 'sw-arm) (xa-air-r22-ie-ops (cons (nth 2 a) (cdr ops)) m)) (t (xa-air-r22-ie-ops (cdr ops) m))))))
+;; Build incoming terminator edge-arg index `bnm -> list-of-arg-lists` across `blks[b..nb)` in O(B+E).
+(def- xa-air-r22-ie-blks ((blks vec) (b i64) (nb i64) m)
+  (if (fx>= b nb) m (let ((tm (xa-air-blk-term (vec-ref blks b))))
+      (xa-air-r22-ie-blks blks (fx+ b 1) nb (if (null tm) m (xa-air-r22-ie-ops (xa-air-term-args tm) m))))))
+;; Check one param column across all incoming edges `es` in lockstep, advancing every edge's arg tail into `next`.
+(def- xa-air-r22-col-chk (es (pnm str) s61-m ok nself next)
+  (if (null es)
+    (list ok nself next)
+    (let* ((ea (car es))
+           (n1 (cons (if (pairp ea) (cdr ea) nil) next)))
+      (cond
+        ((not ok) (xa-air-r22-col-chk (cdr es) pnm s61-m nil nil n1))
+        ((null ea) (xa-air-r22-col-chk (cdr es) pnm s61-m nil nil n1))
+        (t
+         (let* ((v (car ea)) (tg (xa-air-v-op-tag v)))
+           (cond ((and (eq tg 'var) (equal (xa-air-v-op-arg1 v) pnm)) (xa-air-r22-col-chk (cdr es) pnm s61-m t nself n1))
+                 ((and (eq tg 'var) (has s61-m (xa-air-v-op-arg1 v))) (xa-air-r22-col-chk (cdr es) pnm s61-m t t n1))
+                 ((and (eq tg 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 v))) (xa-air-r22-col-chk (cdr es) pnm s61-m t t n1))
+                 (t (xa-air-r22-col-chk (cdr es) pnm s61-m nil nil n1)))))))))
+;; Walk block params `ps` and incoming edge arg lists `es` in lockstep in O(sum(|args|)), promoting `s61-m`.
+(def- xa-air-r22-s61-cols (ps es s61-m)
+  (if (null ps) s61-m (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (chk (and (equal (str (xa-air-v-param-type p)) "i64") (not (has s61-m nm))))
+           (r (xa-air-r22-col-chk es nm s61-m chk nil nil)))
+      (xa-air-r22-s61-cols (cdr ps) (nth 2 r) (if (and (nth 0 r) (nth 1 r)) (put s61-m nm t) s61-m)))))
+;; Promote `s61-m` across all non-handler blocks without instruction-level `blk-ref`s using pre-indexed `in-m`.
+(def- xa-air-r22-s61-params ((blks vec) (b i64) (nb i64) in-m iref-m s61-m)
+  (if (fx>= b nb) s61-m (let* ((blk (vec-ref blks b)) (bnm (str (xa-air-blk-name blk))) (ps (xa-air-blk-params blk))
+           (es (if (or (fx= b 0) (null ps) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has iref-m bnm)) nil (get in-m bnm))))
+      (xa-air-r22-s61-params blks (fx+ b 1) nb in-m iref-m (if (null es) s61-m (xa-air-r22-s61-cols ps es s61-m))))))
 ;; True when `T` is a scalar memory type supported by alias-free `l.store -> l.load` forwarding / self-store DSE.
 (def- xa-air-r22-mty-p ((ty str)) -> bool
   (or (equal ty "i8") (equal ty "i16") (equal ty "i32") (equal ty "i64") (equal ty "f64") (equal ty "val")))
@@ -274,7 +274,7 @@
       (if (or (fx< nb 3) (not (xa-air-r22-za-cand-p blks 0 nb 0))) fn
         (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi)) (rpo (nth 1 pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn (let ((r (xa-air-r22-za-rpo rpo fn blks bi (nth 0 pri) (nth 2 pri) vt (xa-air-r4d3-all-defs blks 0 nb (map))
-                       (xa-air-opt-count-uses-blks blks 0 nb (map)) (if (xa-air-opt-has-handler-p blks 0 nb) (xa-air-r22-iref-blks blks 0 nb (map)) (map))
+                       (xa-air-opt-count-uses-blks blks 0 nb (map)) (xa-air-r22-iref-blks blks 0 nb (map))
                        (if (xa-air-opt-sf-has-bp-p blks 1 nb) (xa-air-r18rf-build-eidx blks 0 nb (map) (map)) (cons (map) (map))) nb
                        (xa-air-r18rf-seed-params (xa-air-fn-params fn) (map)) (map) (map) (map) 0 nil)))
               (if (not (cdr r)) fn (xa-air-r22-za-rounds (xa-air-opt-l-cfg-dce (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car r)))) (fx- rem 1))))))))))
@@ -302,8 +302,8 @@
          (dm1 (if (or (not do-rpo) (not (null dm0)) (not (fx= (xa-list-len (nth 1 pri1)) nb0))) dm0 (xa-air-r4d3-all-defs blks0 0 nb0 (map))))
          (f1 (if (or (not do-rpo) (not (fx= (xa-list-len (nth 1 pri1)) nb0))) fn
                (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (rpo (nth 1 pri1))
-                      (iref-m (if (or (fx= nb0 1) (not (xa-air-opt-has-handler-p blks0 0 nb0))) (map) (xa-air-r22-iref-blks blks0 0 nb0 (map))))
-                      (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 iref-m (xa-air-r22-s61-blks blks0 0 nb0 vt (xa-air-r22-seed-s61-ps (xa-air-fn-params fn) (map))))))
+                      (iref-m (if (fx= nb0 1) (map) (xa-air-r22-iref-blks blks0 0 nb0 (map))))
+                      (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 (xa-air-r22-ie-blks blks0 0 nb0 (map)) iref-m (xa-air-r22-s61-blks blks0 0 nb0 vt (xa-air-r22-seed-s61-ps (xa-air-fn-params fn) (map))))))
                       (r (xa-air-r22-rpo rpo blks0 bi (nth 0 pri1) (nth 2 pri1) vt dm1 (if (not need-st) (map) (xa-air-r18-href-blks blks0 0 nb0 (map))) iref-m s61-m nb0 (map) (map) (map) nil)))
                  (if (not (nth 2 r)) fn (->> (if (fx= (map-len (nth 1 r)) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 nb0 (nth 1 r) nil)) (xa-air-opt-rebuild-fn fn) xa-air-opt-l-fn-core xa-air-opt-l-cfg-dce)))))
          (f2 (if (or (fx< nb0 3) (fx= (fxand fl 2) 0) (xa-air-v-has-attr-p (xa-air-fn-attrs f1) "tgt-wasm")) f1 (xa-air-r22-za-rounds f1 2)))) (if (eq f2 fn) (list f2 pri1 dm1) (list f2 nil nil))))

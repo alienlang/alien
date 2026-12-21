@@ -1,0 +1,31 @@
+;; regress: modes=o1,noa64
+;; Wave 3 audit M2/R2-M1/R3-M1: `sys-exec` must not promote its 2 KiB stack buffer at exact-2048 B EOF,
+;; must grow 2 KiB -> 4 KiB -> 8 KiB inside Tier-1 sandbox so 2049 B / 4096 B stdout & stderr fit a 32 KiB budget,
+;; must reject growth-overlap and live-capture+result-string budget overflows, and must preserve exact-65536 B EOF.
+
+;; Generates stdout (`no`) and stderr (`ne`) streams (`'A'..'B'`, `'C'..'D'`) and validates inside `xa-jit-sandbox`.
+(def- mk-sb-src () -> str
+  (string-join
+    (list
+      "(def- run-both ((no i64) (ne i64) (lim i64)) -> list !jit"
+      "  (let* ((co (if (fx> no 0) (cat \"{ head -c \" (str (fx- no 1)) \" /dev/zero | tr '\\\\0' 'A'; printf 'B'; }; \") \"\"))"
+      "         (ce (if (fx> ne 0) (cat \"{ head -c \" (str (fx- ne 1)) \" /dev/zero | tr '\\\\0' 'C'; printf 'D'; } >&2\") \"\"))"
+      "         (r (xa-jit-sandbox"
+      "              (list (list 'def 'g () '!exec"
+      "                      (list 'let (list (list 'x (list 'sys-exec (list 'list \"/bin/sh\" \"-c\" (cat co ce)) \"\")))"
+      "                        (list 'list (list 'at 'x 0)"
+      "                          (list 'len (list 'at 'x 1)) (if (fx> no 0) (list 'byte (list 'at 'x 1) (fx- no 1)) 0)"
+      "                          (list 'len (list 'at 'x 2)) (if (fx> ne 0) (list 'byte (list 'at 'x 2) (fx- ne 1)) 0)))))"
+      "              \"g\" nil \"exec\" lim 5000000)))"
+      "    (list (at r 0) (at r 1))))"
+      "(def run () !jit (list (run-both 2048 0 32768) (run-both 2049 0 32768) (run-both 4096 0 32768) (run-both 4096 4096 32768) (run-both 16384 0 32768) (run-both 16385 0 32768) (run-both 65536 0 196608)))"
+      "")
+    "\n"))
+
+;; Invokes `build/alien-compiler --jit-aln` on the Tier-1 sandbox `sys-exec` boundary and rejection checks.
+(def main () (!io !exec !fs-rw)
+  (let* ((p (cat "/tmp/alien_w3_sysexec_2048_sb_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p (mk-sb-src)))
+         (r (sys-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "run") ""))
+         (_u (sys-unlink p)))
+    (list (car r) (cadr r))))
