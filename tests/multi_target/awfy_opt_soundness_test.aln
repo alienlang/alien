@@ -371,16 +371,6 @@
 (def- aos-qsv2b-nums ((sb strbuf) (cur i64) (end i64)) -> strbuf
   (if (fx>= cur end) sb (aos-qsv2b-nums (strbuf-push-str! (strbuf-push-byte! sb 32) (str cur)) (fx+ cur 1) end)))
 
-;; Append `ng` `(q_i '(...))` bindings (each 1000 distinct ints, total `ng*1000` cells) onto `sb`.
-(def- aos-qsv2b-groups ((sb strbuf) (g i64) (ng i64)) -> strbuf
-  (if (fx>= g ng)
-    sb
-    (let* ((base (fx+ 100000 (fx* g 1000)))
-           (s1 (strbuf-push-str! sb (cat "    (q" (str g) " '(")))
-           (s2 (aos-qsv2b-nums s1 base (fx+ base 1000)))
-           (s3 (strbuf-push-str! s2 "))\n")))
-      (aos-qsv2b-groups s3 (fx+ g 1) ng))))
-
 ;; Build a live summation `(fx+ (car q0) ... (car q65))` keeping every `q0..q65` quote reachable.
 (def- aos-qsv2b-sum ((g i64) (ng i64)) -> str
   (if (fx= (fx+ g 1) ng) (cat "(car q" (str g) ")") (cat "(fx+ (car q" (str g) ") " (aos-qsv2b-sum (fx+ g 1) ng) ")")))
@@ -389,41 +379,267 @@
 (def- aos-elf-rw-bss ((elf str)) -> i64
   (if (fx< (len elf) 176) -1 (fx- (bytes-u64-at elf 160) (bytes-u64-at elf 152))))
 
+;; Append `ng` `(100000+g*1000 ...)` sublists inside one single-root quote onto `sb` (`ng*1000` distinct cells).
+(def- aos-qsv2b-single-groups ((sb strbuf) (g i64) (ng i64)) -> strbuf
+  (if (fx>= g ng)
+    sb
+    (let* ((base (fx+ 100000 (fx* g 1000)))
+           (s1 (strbuf-push-str! sb "    ("))
+           (s2 (aos-qsv2b-nums s1 base (fx+ base 1000)))
+           (s3 (strbuf-push-str! s2 ")\n")))
+      (aos-qsv2b-single-groups s3 (fx+ g 1) ng))))
+
+;; Read a little-endian signed 32-bit integer from byte string `s` at offset `off`.
+(def- aos-read-i32 ((s str) (off i64)) -> i64
+  (let ((u (fxor (byte s off)
+             (fxor (fxshl (byte s (fx+ off 1)) 8)
+               (fxor (fxshl (byte s (fx+ off 2)) 16)
+                 (fxshl (byte s (fx+ off 3)) 24))))))
+    (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Read a little-endian unsigned 16-bit integer from byte string `s` at offset `off`.
+(def- aos-read-u16 ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+;; Read a little-endian unsigned 32-bit integer from byte string `s` at offset `off`.
+(def- aos-read-u32 ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+    (fxor (fxshl (byte s (fx+ off 1)) 8)
+      (fxor (fxshl (byte s (fx+ off 2)) 16)
+        (fxshl (byte s (fx+ off 3)) 24)))))
+
+;; Exact byte length of one `xqp_all` v2b record given header byte `hdr`.
+(def- aos-xqp-rec-len ((hdr i64)) -> i64
+  (let* ((cc (fxand hdr 63))
+         (dm (fxshr hdr 6))
+         (clen (cond ((or (fx= cc 57) (fx= cc 59) (fx= cc 61)) 1)
+                     ((or (fx= cc 31) (fx= cc 58) (fx= cc 60) (fx= cc 62)) 2)
+                     ((fx= cc 63) 3)
+                     (t 0)))
+         (dlen (cond ((fx= dm 2) 2) ((fx= dm 3) 3) (t 0))))
+    (fx+ 1 (fx+ clen dlen))))
+
+;; Walk `xqp_all` v2b records from `(idx, off)` to `target`, returning exact byte offset of cell `target` or `-1`.
+(def- aos-xqp-walk-to ((buf str) (off i64) (lim i64) (idx i64) (target i64)) -> i64
+  (cond
+    ((fx= idx target) off)
+    ((fx>= off lim) -1)
+    (t (aos-xqp-walk-to buf (fx+ off (aos-xqp-rec-len (byte buf off))) lim (fx+ idx 1) target))))
+
+;; Verify exact `xqp_all` v2b record forms at cell 66000 (`abs16+abs15`) and cell 66004 (`rel16+u24`) starting at `base`.
+(def- aos-xqp-verify-66k ((buf str) (base i64)) -> bool
+  (let* ((lim (len buf))
+         (o66000 (if (and (fx>= base 0) (fx< base lim)) (aos-xqp-walk-to buf base lim 0 66000) -1))
+         (o66004 (if (and (fx>= o66000 0) (fx<= (fx+ o66000 5) lim))
+                   (aos-xqp-walk-to buf o66000 lim 66000 66004) -1)))
+    (and (fx>= o66000 0) (fx<= (fx+ o66000 5) lim)
+         (fx= (byte buf o66000) 159) (fx= (byte buf (fx+ o66000 1)) 0)
+         (fx= (byte buf (fx+ o66000 2)) 0) (fx= (byte buf (fx+ o66000 3)) 0)
+         (fx= (byte buf (fx+ o66000 4)) 128)
+         (fx>= o66004 0) (fx<= (fx+ o66004 6) lim)
+         (fx= (byte buf o66004) 252) (fx= (byte buf (fx+ o66004 1)) 235)
+         (fx= (byte buf (fx+ o66004 2)) 128) (fx= (byte buf (fx+ o66004 3)) 65)
+         (fx= (byte buf (fx+ o66004 4)) 7) (fx= (byte buf (fx+ o66004 5)) 4))))
+
+;; Locate monolithic `xa_qs_fix` (`lea rsi,[rip+d1]; mov rdx,rsi; lea rdi,[rip+d2]; mov rcx,[rbx+24]`) in ELF `.text`,
+;; returning exact file offset of `xqp_all` in PT_LOAD[1] or `-1`.
+(def- aos-elf-find-mono-xqp-off ((elf str) (i i64) (lim i64) (tva i64) (dva i64) (doff i64)) -> i64
+  (cond
+    ((fx> i lim) -1)
+    ((and (fx= (byte elf i) 72) (fx= (byte elf (fx+ i 1)) 141) (fx= (byte elf (fx+ i 2)) 53)
+          (fx= (byte elf (fx+ i 7)) 72) (fx= (byte elf (fx+ i 8)) 137) (fx= (byte elf (fx+ i 9)) 242)
+          (fx= (byte elf (fx+ i 10)) 72) (fx= (byte elf (fx+ i 11)) 141) (fx= (byte elf (fx+ i 12)) 61)
+          (fx= (byte elf (fx+ i 17)) 72) (fx= (byte elf (fx+ i 18)) 139) (fx= (byte elf (fx+ i 19)) 75)
+          (fx= (byte elf (fx+ i 20)) 24))
+     (let ((va (fx+ (fx+ tva (fx+ i 17)) (aos-read-i32 elf (fx+ i 13)))))
+       (fx+ doff (fx- va dva))))
+    (t (aos-elf-find-mono-xqp-off elf (fx+ i 1) lim tva dva doff))))
+
+;; Locate `"xqp_all"` symbol in a Win64 COFF `.obj` symbol table and return its exact raw file offset or `-1`.
+(def- aos-coff-find-xqp-off ((obj str) (sym-base i64) (si i64) (nsyms i64) (nsec i64)) -> i64
+  (if (fx>= si nsyms)
+    -1
+    (let* ((so (fx+ sym-base (fx* si 18)))
+           (aux (byte obj (fx+ so 17)))
+           (hit (and (fx= (byte obj so) 120) (fx= (byte obj (fx+ so 1)) 113)
+                     (fx= (byte obj (fx+ so 2)) 112) (fx= (byte obj (fx+ so 3)) 95)
+                     (fx= (byte obj (fx+ so 4)) 97) (fx= (byte obj (fx+ so 5)) 108)
+                     (fx= (byte obj (fx+ so 6)) 108) (fx= (byte obj (fx+ so 7)) 0))))
+      (if hit
+        (let* ((val (aos-read-u32 obj (fx+ so 8)))
+               (sec (aos-read-u16 obj (fx+ so 12))))
+          (if (and (fx>= sec 1) (fx<= sec nsec))
+            (fx+ (aos-read-u32 obj (fx+ (fx+ 20 (fx* (fx- sec 1) 40)) 20)) val)
+            -1))
+        (aos-coff-find-xqp-off obj sym-base (fx+ (fx+ si 1) aux) nsyms nsec)))))
+
+;; Locate sharded `xa_qs_fix` (`lea rsi,[rip+d]; mov rax,[rbx+16]; add rsi,rax; mov rdx,rsi; lea rdi,[rip+...]`) in ELF `.text`,
+;; returning exact virtual address of `xa_qs_cells` or `-1`.
+(def- aos-elf-find-sh-cells-va ((elf str) (i i64) (lim i64) (tva i64)) -> i64
+  (cond
+    ((fx> i lim) -1)
+    ((and (fx= (byte elf i) 72) (fx= (byte elf (fx+ i 1)) 141) (fx= (byte elf (fx+ i 2)) 53)
+          (fx= (byte elf (fx+ i 7)) 72) (fx= (byte elf (fx+ i 8)) 139) (fx= (byte elf (fx+ i 9)) 67)
+          (fx= (byte elf (fx+ i 10)) 16) (fx= (byte elf (fx+ i 11)) 72) (fx= (byte elf (fx+ i 12)) 1)
+          (fx= (byte elf (fx+ i 13)) 198) (fx= (byte elf (fx+ i 14)) 72) (fx= (byte elf (fx+ i 15)) 137)
+          (fx= (byte elf (fx+ i 16)) 242) (fx= (byte elf (fx+ i 17)) 72) (fx= (byte elf (fx+ i 18)) 141)
+          (fx= (byte elf (fx+ i 19)) 61))
+     (fx+ (fx+ tva (fx+ i 7)) (aos-read-i32 elf (fx+ i 3))))
+    (t (aos-elf-find-sh-cells-va elf (fx+ i 1) lim tva))))
+
+;; Collect virtual addresses of `xa_qs_st_0..` referenced by `pushfq; push rax; mov rax,[rip+d]; test rax,rax` stubs in ELF `.text`.
+(def- aos-elf-find-sh-st-vas ((elf str) (i i64) (lim i64) (tva i64) acc)
+  (cond
+    ((fx> i lim) (reverse acc))
+    ((and (fx= (byte elf i) 156) (fx= (byte elf (fx+ i 1)) 80)
+          (fx= (byte elf (fx+ i 2)) 72) (fx= (byte elf (fx+ i 3)) 139) (fx= (byte elf (fx+ i 4)) 5)
+          (fx= (byte elf (fx+ i 9)) 72) (fx= (byte elf (fx+ i 10)) 133) (fx= (byte elf (fx+ i 11)) 192))
+     (let ((va (fx+ (fx+ tva (fx+ i 9)) (aos-read-i32 elf (fx+ i 5)))))
+       (aos-elf-find-sh-st-vas elf (fx+ i 12) lim tva (cons va acc))))
+    (t (aos-elf-find-sh-st-vas elf (fx+ i 1) lim tva acc))))
+
+;; Append `nr` distinct 500-int quoted roots `q0..q{nr-1}` onto `sb` to exercise multi-shard ELF alignment.
+(def- aos-qs-distinct-roots ((sb strbuf) (r i64) (nr i64)) -> strbuf
+  (if (fx>= r nr)
+    sb
+    (let* ((base (fx+ 200000 (fx* r 500)))
+           (s1 (strbuf-push-str! sb (cat "    (q" (str r) " '(")))
+           (s2 (aos-qsv2b-nums s1 base (fx+ base 500)))
+           (s3 (strbuf-push-str! s2 "))\n")))
+      (aos-qs-distinct-roots s3 (fx+ r 1) nr))))
+
+;; Verify final ELF64 virtual addresses of a multi-shard quote binary: 64B cache-line-aligned `xa_qs_st_0..M-1`
+;; and 4096B page-aligned `xa_qs_cells` + every shard slab `xa_qs_cells + cell_off`.
+(def- aos-check-qs-shard-align ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/qs_shard_align.aln"))
+         (bin (cat tmp "/qs_shard_align_x64"))
+         (sb0 (aos-qsv2b-helpers (strbuf-new 262144) 0 64))
+         (sb1 (aos-qs-distinct-roots (strbuf-push-str! sb0 "(def main () -> i64 !io\n  (let* (\n") 0 16))
+         (sb2 (strbuf-push-str! sb1
+                (cat "    (s " (aos-qsv2b-sum 0 16) "))\n"
+                     "    (print (str s)) 0))\n")))
+         (_ (write-file src (strbuf-to-str sb2)))
+         (c (sh/exec-cmd (list "./build/alien" "-O1" "--file" src "--bin" bin) ""))
+         (elf (if (= (at c 0) 0) (read-file bin) ""))
+         (tva (if (fx>= (len elf) 176) (bytes-u64-at elf 80) 0))
+         (tsz (if (fx>= (len elf) 176) (bytes-u64-at elf 96) 0))
+         (doff (if (fx>= (len elf) 176) (bytes-u64-at elf 128) 0))
+         (dva (if (fx>= (len elf) 176) (bytes-u64-at elf 136) 0))
+         (cells-va (if (fx> tsz 24) (aos-elf-find-sh-cells-va elf 0 (fx- tsz 24) tva) -1))
+         (st-vas (if (fx> tsz 20) (aos-elf-find-sh-st-vas elf 0 (fx- tsz 20) tva nil) nil))
+         (st0 (if (pairp st-vas) (car st-vas) -1))
+         (st1 (if (and (pairp st-vas) (pairp (cdr st-vas))) (car (cdr st-vas)) -1))
+         (off0 (if (fx>= st0 dva) (bytes-u64-at elf (fx+ (fx+ doff (fx- st0 dva)) 16)) -1))
+         (off1 (if (fx>= st1 dva) (bytes-u64-at elf (fx+ (fx+ doff (fx- st1 dva)) 16)) -1)))
+    (aos-check "sharded ELF final VAs: xa_qs_st_0/1 64B-aligned, xa_qs_cells & shard-1 slab 4096B-aligned"
+      (and (= (at c 0) 0)
+           (fx>= st0 0) (fx>= st1 0)
+           (fx= (fxand st0 63) 0) (fx= (fxand st1 63) 0) (fx= (fx- st1 st0) 64)
+           (fx>= cells-va 0) (fx= (fxand cells-va 4095) 0)
+           (fx= off0 0) (fx> off1 0) (fx= (fxand (fx+ cells-va off1) 4095) 0)
+           (aos-run-eq (list bin "--call" "main") "3260000")))))
+
+;; Append `nr` separate quoted roots `q0..q{nr-1}` sharing an identical 1000-element tail `(100000..100999)` onto `sb`.
+(def- aos-qs-shared-roots ((sb strbuf) (r i64) (nr i64) (tail str)) -> strbuf
+  (if (fx>= r nr)
+    sb
+    (let ((s1 (strbuf-push-str! sb (cat "    (q" (str r) " '(" (str r) tail "))\n"))))
+      (aos-qs-shared-roots s1 (fx+ r 1) nr tail))))
+
+;; Verify 16 roots sharing a 4,100-cell tail (`g-ncells > 4096`, 16x cross-shard overlap) fall back to the monolithic DAG
+;; with zero size/BSS blowup at -Os, -O1, and -O2.
+(def- aos-check-qs-shared-tail ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/qs_shared_tail.aln"))
+         (bs (cat tmp "/qs_st_os"))
+         (b1 (cat tmp "/qs_st_o1"))
+         (b2 (cat tmp "/qs_st_o2"))
+         (tail (strbuf-to-str (aos-qsv2b-nums (strbuf-new 32768) 100000 104100)))
+         (sb0 (aos-qsv2b-helpers (strbuf-new 524288) 0 64))
+         (sb1 (aos-qs-shared-roots (strbuf-push-str! sb0 "(def main () -> i64 !io\n  (let* (\n") 0 16 tail))
+         (sb2 (strbuf-push-str! sb1
+                (cat "    (s " (aos-qsv2b-sum 0 16) "))\n"
+                     "    (print (str s)) 0))\n")))
+         (_ (write-file src (strbuf-to-str sb2)))
+         (cs (sh/exec-cmd (list "./build/alien" "-Os" "--file" src "--bin" bs) ""))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" src "--bin" b2) ""))
+         (es (if (= (at cs 0) 0) (read-file bs) ""))
+         (e1 (if (= (at c1 0) 0) (read-file b1) ""))
+         (e2 (if (= (at c2 0) 0) (read-file b2) "")))
+    (aos-check "16-root 4.1K shared-tail DAG stays monolithic (-Os/-O1/-O2 file < 140K, RW .bss < 120K, output 120)"
+      (and (= (at cs 0) 0) (= (at c1 0) 0) (= (at c2 0) 0)
+           (fx< (len es) 140000) (fx< (aos-elf-rw-bss es) 120000)
+           (fx< (len e1) 140000) (fx< (aos-elf-rw-bss e1) 120000)
+           (fx< (len e2) 140000) (fx< (aos-elf-rw-bss e2) 120000)
+           (aos-run-eq (list bs "--call" "main") "120")
+           (aos-run-eq (list b1 "--call" "main") "120")
+           (aos-run-eq (list b2 "--call" "main") "120")))))
+
 ;; Verify `xqp_all` v2b `car_code 31` (`abs_cell16`, delta > 65536), `cdr_mode 2` bit15 (`abs15`, delta > 32768),
-;; and `cdr_mode 3` (`u24`, cell >= 32768 with delta > 32768) non-vacuously across x86-64, Win64 COFF, and AArch64.
+;; and `cdr_mode 3` (`u24`, cell >= 32768 with delta > 32768) non-vacuously in ONE single-root >66K-cell shard
+;; across x86-64 (including exact packed byte-form checks), Win64 COFF, and AArch64.
 (def- aos-check-qsv2b-abs ((tmp str) (q (? str))) -> bool (!io !fs !exec !try)
   (let* ((src (cat tmp "/qsv2b_abs.aln"))
          (xbin (cat tmp "/qsv2b_abs_x64"))
          (abin (cat tmp "/qsv2b_abs_a64"))
          (wobj (cat tmp "/qsv2b_abs_win.obj"))
          (sb0 (aos-qsv2b-helpers (strbuf-new 65536) 0 64))
-         (sb1 (aos-qsv2b-groups (strbuf-push-str! sb0 "(def main () -> i64 !io\n  (let* (\n") 0 66))
-         (sb2 (strbuf-push-str! sb1
-                (cat "    (z1 '(1 2 3 (100999) . (100999)))\n"
-                     "    (z2 '(4 5 6 (133999) . (133999)))\n"
-                     "    (qs " (aos-qsv2b-sum 0 66) "))\n"
+         (sb1 (strbuf-push-str! sb0
+                (cat "(def- aos-sum-hd (xs (n i64) (acc i64)) -> i64\n"
+                     "  (if (fx<= n 0) acc (aos-sum-hd (cdr xs) (fx- n 1) (fx+ acc (car (car xs))))))\n"
+                     "(def- aos-nth-tl (xs (n i64))\n"
+                     "  (if (fx<= n 0) xs (aos-nth-tl (cdr xs) (fx- n 1))))\n"
+                     "(def main () -> i64 !io\n  (let* (\n    (big '(\n")))
+         (sb2 (aos-qsv2b-single-groups sb1 0 66))
+         (sb3 (strbuf-push-str! sb2
+                (cat "    (1 2 3 (100999) . (100999))\n"
+                     "    (4 5 6 (133999) . (133999))))\n"
+                     "    (tl (aos-nth-tl big 66))\n"
+                     "    (z1 (car tl))\n"
+                     "    (z2 (car (cdr tl)))\n"
+                     "    (qs (aos-sum-hd big 66 0)))\n"
                      "    (print (cat (str (car (car (cdr (cdr (cdr z1)))))) \":\" (str (car (cdr (cdr (cdr (cdr z1))))))"
                      " \":\" (str (car (cdr (cdr (cdr (cdr z2)))))) \":\" (str qs)))\n"
                      "    0))\n")))
-         (_ (write-file src (strbuf-to-str sb2)))
+         (_ (write-file src (strbuf-to-str sb3)))
          (want "100999:100999:133999:8745000")
          (cx (sh/exec-cmd (list "./build/alien" "-O1" "--file" src "--bin" xbin) ""))
          (elf-x (if (= (at cx 0) 0) (read-file xbin) ""))
          (bss-x (aos-elf-rw-bss elf-x))
-         (ok-x (aos-check "xqp_all v2b >66K-cell non-vacuous (RW .bss >= 1.58M, file < 450K, abs16+abs15+u24) on x86-64"
+         (xqp-x (if (fx>= (len elf-x) 176)
+                  (aos-elf-find-mono-xqp-off elf-x 0 (fx- (bytes-u64-at elf-x 96) 24)
+                    (bytes-u64-at elf-x 80) (bytes-u64-at elf-x 136) (bytes-u64-at elf-x 128))
+                  -1))
+         (ok-x (aos-check "xqp_all v2b single-root >66K-cell non-vacuous (RW .bss >= 1.58M, file < 450K, exact cell 66000/66004 records) on x86-64"
                  (and (= (at cx 0) 0)
                       (fx>= bss-x 1584000)
                       (fx< (len elf-x) 450000)
+                      (aos-xqp-verify-66k elf-x xqp-x)
                       (aos-run-eq (list xbin "--call" "main") want))))
          (cw (sh/exec-cmd (list "./build/alien" "-O1" "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" wobj) ""))
-         (ok-w (aos-check "xqp_all v2b >66K-cell abs16 + abs15 + u24 compiles cleanly on Win64 COFF (non-compact decoder)"
-                 (= (at cw 0) 0)))
+         (obj-w (if (= (at cw 0) 0) (read-file wobj) ""))
+         (xqp-w (if (fx>= (len obj-w) 20)
+                  (aos-coff-find-xqp-off obj-w (aos-read-u32 obj-w 8) 0 (aos-read-u32 obj-w 12) (aos-read-u16 obj-w 2))
+                  -1))
+         (ok-w (aos-check "xqp_all v2b single-root >66K-cell exact cell 66000/66004 records in Win64 COFF symbol xqp_all"
+                 (and (= (at cw 0) 0) (aos-xqp-verify-66k obj-w xqp-w))))
+         (wgcc (sh/which "x86_64-w64-mingw32-gcc"))
+         (wine (let ((w64 (sh/which "wine64"))) (if (null w64) (sh/which "wine") w64)))
+         (ok-wr (if (or (null wgcc) (null wine))
+                  (aos-skip "xqp_all v2b single-root >66K-cell Win64 execution" "x86_64-w64-mingw32-gcc+wine")
+                  (let* ((wexe (cat tmp "/qsv2b_abs_win.exe"))
+                         (wl (sh/exec-cmd (list wgcc "-o" wexe wobj "-lkernel32" "-lws2_32" "-lbcrypt") ""))
+                         (_ (if (not (= (at wl 0) 0)) (print (cat "Win64 link stderr: " (at wl 2))) nil)))
+                    (aos-check "xqp_all v2b single-root >66K-cell executes under wine"
+                      (and (= (at wl 0) 0) (aos-run-eq (list wine wexe "--call" "main") want))))))
          (ok-a (if (null q)
-                 (aos-skip "xqp_all v2b >66K-cell abs16 + abs15 + u24 on AArch64" "qemu-aarch64")
+                 (aos-skip "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64" "qemu-aarch64")
                  (let ((ca (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" abin) "")))
-                   (aos-check "xqp_all v2b >66K-cell abs16 + abs15 + u24 on AArch64 under qemu-aarch64"
-                     (and (= (at ca 0) 0) (aos-run-eq (list q abin "--call" "main") want)))))))
-    (and ok-x ok-w ok-a)))
+                   (aos-check "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64 under qemu-aarch64"
+                     (and (= (at ca 0) 0) (aos-run-eq (list q abin "--call" "main") want))))))
+         (ok-st (aos-check-qs-shared-tail tmp))
+         (ok-al (aos-check-qs-shard-align tmp)))
+    (and ok-x ok-w ok-wr ok-a ok-st ok-al)))
 
 ;; Direct MIR regression pinning spilled-dest `l.uge; l.sub; l.select` `(76 "b" 11 g0)` + `(3 5 off 11)` fusion.
 (def- aos-check-satsub-spilled-mir () -> bool (!io !fs-ro !exec !try)
@@ -748,8 +964,126 @@
          (ok-rgp (aos-check-rgp-raw-f64-v2 tmp))
          (ok-cd4 (aos-check-compact-data4 tmp))
          (ok-vlin (aos-check-vlin-fbip tmp (sh/which "objdump") q nd))
-         (ok-ch (aos-check-cd-havlak-invariants tmp)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch)))
+         (ok-ch (aos-check-cd-havlak-invariants tmp))
+         (ok-crp (aos-check-acr-crp-scope tmp)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4 ok-vlin ok-ch ok-crp)))
+
+;; Helper extracting the leading `GC_COLLECTIONS=<N>` token from `--gc-stats` stderr.
+(def- aos-gc-coll-tok ((s str)) -> str
+  (let ((p (string-find s " " 0))) (if (fx> p 0) (sub s 0 p) "")))
+
+;; Regression for compiler-host-only `rt_w1s_compile_run_p` scoping:
+;; 1) Cross-target `-Os --acr` (x86-64 and AArch64) binaries must not contain `--out-obj` and must ignore `-- --out-obj`.
+;; 2) Cross-target user binaries defining `xa-daemon-prefix`, `xa-daemon-compile`, and `xa-jit-compile` must NOT receive
+;;    the compiler-host override without explicit `--compiler-host` (including when `--compiler-host` is passed as the
+;;    value of `--verify-ir-tv-dir` on x86-64 or AArch64), while explicit `-- --compiler-host` links & runs on CPU.
+;; 3) Plain `--call` dispatch on the `--compiler-host` binary honors last `--call` overwrite (`--call xa-compile-air-obj-cli
+;;    --call main -- --out-obj` stays at normal GC while `--call xa-compile-air-obj-cli -- --out-obj` activates compile
+;;    nursery `GC_COLLECTIONS=0`), and `alien-compiler --jit-aln` suppresses post-`--` `--out-obj` / `--out-elf` even when
+;;    a JIT function is named `xa-compile-air-obj-cli`.
+(def- aos-check-acr-crp-scope ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((bx (cat tmp "/hello_acr_x64"))
+         (ba (cat tmp "/hello_acr_a64"))
+         (dsrc (cat tmp "/user_dmn_jit.aln"))
+         (dbx (cat tmp "/user_dmn_jit_x64"))
+         (dba (cat tmp "/user_dmn_jit_a64"))
+         (tvx (cat tmp "/user_dmn_tv_x64"))
+         (tva (cat tmp "/user_dmn_tv_a64"))
+         (tvdx (cat tmp "/tv_x64"))
+         (tvda (cat tmp "/tv_a64"))
+         (hbx (cat tmp "/host_dmn_jit_x64"))
+         (src (cat tmp "/crp_probe.aln"))
+         (src2 (cat tmp "/crp_probe_objcli.aln"))
+         (pwd-r (sh/exec-cmd (list "pwd") ""))
+         (cwd (let ((s (at pwd-r 1))) (if (and (fx> (len s) 0) (= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s)))
+         (albin (cat cwd "/build/alien"))
+         (allib (cat cwd "/lib"))
+         (lp "(def- lp ((i i64) (acc i64)) -> i64 (if (fx>= i 120000) acc (let ((v (vec i 1 2 3))) (lp (fx+ i 1) (fx+ acc (vec-ref v 0))))))\n")
+         (_ (write-file dsrc (cat "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n(def xa-jit-compile (x) x)\n" lp "(def xa-compile-air-obj-cli () -> i64 (lp 0 0))\n(def main () -> i64 (lp 0 0))\n")))
+         (_ (write-file src (cat lp "(def main () -> i64 (lp 0 0))\n")))
+         (_ (write-file src2 (cat lp "(def xa-compile-air-obj-cli () -> i64 (lp 0 0))\n")))
+         (_ (sh/exec-cmd (list "mkdir" "-p" "--" (cat tvdx "/--compiler-host") (cat tvda "/--compiler-host")) ""))
+         (cx (sh/exec-cmd (list "./build/alien" "--no-macro-cache" "-Os" "--acr" "--file" "examples/hello_pure.aln" "--bin" bx) ""))
+         (ca (sh/exec-cmd (list "./build/alien" "--no-macro-cache" "-Os" "--acr" "--target" "aarch64-linux" "--file" "examples/hello_pure.aln" "--bin" ba) ""))
+         (cdx (sh/exec-cmd (list "./build/alien" "--no-macro-cache" "-O1" "--file" dsrc "--bin" dbx) ""))
+         (cda (sh/exec-cmd (list "./build/alien" "--no-macro-cache" "-O1" "--target" "aarch64-linux" "--file" dsrc "--bin" dba) ""))
+         (ctvx (sh/exec-cmd (list "env" "-C" tvdx albin "--lib-dir" allib "--no-macro-cache" "-O1" "--verify-ir" "--verify-ir-tv-dir" "--compiler-host" "--file" dsrc "--bin" tvx) ""))
+         (ctva (sh/exec-cmd (list "env" "-C" tvda albin "--lib-dir" allib "--no-macro-cache" "-O1" "--target" "aarch64-linux" "--verify-ir" "--verify-ir-tv-dir" "--compiler-host" "--file" dsrc "--bin" tva) ""))
+         (chx (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" dsrc "--out-elf" hbx "--" "--compiler-host") ""))
+         (_ (if (= (at chx 0) 0) (sh/exec-cmd (list "chmod" "+x" hbx) "") (list 1 "" "")))
+         (h0 (if (= (at chx 0) 0) (sh/exec-cmd (list hbx "--gc-stats" "--call" "main") "") (list 1 "" "")))
+         (h1 (if (= (at chx 0) 0) (sh/exec-cmd (list hbx "--gc-stats" "--call" "main" "--" "--out-obj" "/tmp/ignored") "") (list 1 "" "")))
+         (h2 (if (= (at chx 0) 0) (sh/exec-cmd (list hbx "--gc-stats" "--call" "xa-compile-air-obj-cli" "--call" "main" "--" "--out-obj" "/tmp/ignored") "") (list 1 "" "")))
+         (h3 (if (= (at chx 0) 0) (sh/exec-cmd (list hbx "--gc-stats" "--call" "xa-compile-air-obj-cli" "--" "--out-obj" "/tmp/ignored") "") (list 1 "" "")))
+         (bxb (if (= (at cx 0) 0) (sh/read-file-or bx "") ""))
+         (bab (if (= (at ca 0) 0) (sh/read-file-or ba "") ""))
+         (dbxb (if (= (at cdx 0) 0) (sh/read-file-or dbx "") ""))
+         (dbab (if (= (at cda 0) 0) (sh/read-file-or dba "") ""))
+         (tvxb (if (= (at ctvx 0) 0) (sh/read-file-or tvx "") ""))
+         (tvab (if (= (at ctva 0) 0) (sh/read-file-or tva "") ""))
+         (tvmx (if (= (at ctvx 0) 0) (sh/read-file-or (cat tvdx "/--compiler-host/tv_meta.sexp") "") ""))
+         (tvma (if (= (at ctva 0) 0) (sh/read-file-or (cat tvda "/--compiler-host/tv_meta.sexp") "") ""))
+         (hbxb (if (= (at chx 0) 0) (sh/read-file-or hbx "") ""))
+         (rx0 (if (= (at cx 0) 0) (sh/exec-cmd (list bx) "") (list 1 "" "")))
+         (rx1 (if (= (at cx 0) 0) (sh/exec-cmd (list bx "--" "--out-obj" "/tmp/ignored") "") (list 1 "" "")))
+         (j0 (sh/exec-cmd (list "./build/alien-compiler" "--gc-stats" "--jit-aln" src "--call" "main") ""))
+         (j1 (sh/exec-cmd (list "./build/alien-compiler" "--gc-stats" "--jit-aln" src "--call" "main" "--" "--out-obj" "/tmp/ignored") ""))
+         (j2 (sh/exec-cmd (list "./build/alien-compiler" "--gc-stats" "--jit-aln" src "--call" "main" "--" "--out-elf" "/tmp/ignored") ""))
+         (j3 (sh/exec-cmd (list "./build/alien-compiler" "--gc-stats" "--jit-aln" src "--call" "xa-compile-air-obj-cli" "--call" "main" "--" "--out-obj" "/tmp/ignored") ""))
+         (j4a (sh/exec-cmd (list "./build/alien-compiler" "--gc-stats" "--jit-aln" src2 "--call" "xa-compile-air-obj-cli") ""))
+         (j4b (sh/exec-cmd (list "./build/alien-compiler" "--gc-stats" "--jit-aln" src2 "--call" "xa-compile-air-obj-cli" "--" "--out-obj" "/tmp/ignored") ""))
+         (hg0 (aos-gc-coll-tok (at h0 2)))
+         (hg1 (aos-gc-coll-tok (at h1 2)))
+         (hg2 (aos-gc-coll-tok (at h2 2)))
+         (hg3 (aos-gc-coll-tok (at h3 2)))
+         (g0 (aos-gc-coll-tok (at j0 2)))
+         (g1 (aos-gc-coll-tok (at j1 2)))
+         (g2 (aos-gc-coll-tok (at j2 2)))
+         (g3 (aos-gc-coll-tok (at j3 2)))
+         (g4a (aos-gc-coll-tok (at j4a 2)))
+         (g4b (aos-gc-coll-tok (at j4b 2)))
+         (ok-acr (aos-check "cross-target -Os --acr (x64 & AArch64) omit --out-obj and ignore positional -- --out-obj"
+                   (and (= (at cx 0) 0) (= (at ca 0) 0)
+                        (fx> (len bxb) 0) (fx> (len bab) 0)
+                        (fx< (string-find bxb "--out-obj" 0) 0)
+                        (fx< (string-find bab "--out-obj" 0) 0)
+                        (= (at rx0 0) 0) (= (at rx1 0) 0)
+                        (equal (at rx0 1) (at rx1 1)))))
+         (ok-dmn (aos-check "cross-target user daemon-hook+JIT (x64 & AArch64) omits --out-obj without --compiler-host and with --verify-ir --verify-ir-tv-dir --compiler-host (TV bundle emitted)"
+                   (and (= (at cdx 0) 0) (= (at cda 0) 0) (= (at ctvx 0) 0) (= (at ctva 0) 0)
+                        (fx> (len dbxb) 0) (fx> (len dbab) 0) (fx> (len tvxb) 0) (fx> (len tvab) 0)
+                        (fx> (len tvmx) 0) (fx> (len tvma) 0)
+                        (fx< (string-find dbxb "--out-obj" 0) 0)
+                        (fx< (string-find dbab "--out-obj" 0) 0)
+                        (fx< (string-find tvxb "--out-obj" 0) 0)
+                        (fx< (string-find tvab "--out-obj" 0) 0))))
+         (ok-hst (aos-check "plain --call on --compiler-host sequential ELF honors last --call overwrite and obj-CLI compile nursery"
+                   (and (= (at chx 0) 0) (= (at h0 0) 0) (= (at h1 0) 0) (= (at h2 0) 0) (= (at h3 0) 0)
+                        (fx>= (string-find hbxb "--out-obj" 0) 0)
+                        (equal (at h0 1) "7199940000\n")
+                        (equal (at h0 1) (at h1 1))
+                        (equal (at h0 1) (at h2 1))
+                        (equal (at h0 1) (at h3 1))
+                        (fx>= (string-find hg0 "GC_COLLECTIONS=" 0) 0)
+                        (not (equal hg0 "GC_COLLECTIONS=0"))
+                        (equal hg0 hg1)
+                        (equal hg0 hg2)
+                        (equal hg3 "GC_COLLECTIONS=0"))))
+         (ok-pos (aos-check "alien-compiler --jit-aln honors dispatch mode & last --call (positional --out-obj/elf, overwritten --call, JIT fn named xa-compile-air-obj-cli)"
+                   (and (= (at j0 0) 0) (= (at j1 0) 0) (= (at j2 0) 0) (= (at j3 0) 0) (= (at j4a 0) 0) (= (at j4b 0) 0)
+                        (equal (at j0 1) (at j1 1))
+                        (equal (at j0 1) (at j2 1))
+                        (equal (at j0 1) (at j3 1))
+                        (equal (at j4a 1) (at j4b 1))
+                        (fx>= (string-find g0 "GC_COLLECTIONS=" 0) 0)
+                        (not (equal g0 "GC_COLLECTIONS=0"))
+                        (equal g0 g1)
+                        (equal g0 g2)
+                        (equal g0 g3)
+                        (fx>= (string-find g4a "GC_COLLECTIONS=" 0) 0)
+                        (not (equal g4a "GC_COLLECTIONS=0"))
+                        (equal g4a g4b)))))
+    (and ok-acr ok-dmn ok-hst ok-pos)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

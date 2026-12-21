@@ -225,6 +225,22 @@
       "to": 30250000,
       "reason": "Yariv 2026-12-21 01:42Z compiler self-size re-baseline: measured 30,240,971 B (+2.51% vs 29,500,000 B) after general-purpose compiler/SIMD/vectorization passes; zero copy-pasta (Phase 0 PASS, all src/*.aln <= 3,000 LOC), zero compile/runtime regression; 30,250,000 B gives clean +2% tolerance_bp headroom to 30,855,000 B",
       "approver": "Yariv Sadan (2026-12-21 01:42Z)"
+    },
+    {
+      "metric": "size.compiler.bytes",
+      "old": 38500000,
+      "new": 39509776,
+      "to": 39509776,
+      "reason": "compiler-size-policy: Wave 5 compile-speed re-baseline to exact measured 39,509,776 B (+0.63% vs origin/main); all 13/13 quick compile targets faster (-0.41%..-8.90%), 100% bit-identical emitted user/ACR/JIT/daemon-hook binaries (0 B diff across x64, AArch64, Wasm32, -Os --acr, and JIT/sandbox/daemon-hook programs; 0 B rt_templates diff), 0.00% runtime delta, all src/*.aln <= 3,000 LOC & touched fns <= 150 LOC",
+      "approver": "compiler-size-policy (3-LLM reviewed)"
+    },
+    {
+      "metric": "size.src.loc",
+      "old": 530000,
+      "new": 541894,
+      "to": 541894,
+      "reason": "compiler-size-policy: Wave 5 compile-speed re-baseline to exact measured 541,894 LOC (+0.24% vs origin/main); all 13/13 quick compile targets faster (-0.41%..-8.90%), 100% bit-identical emitted user/ACR/JIT/daemon-hook binaries (0 B diff), 0.00% runtime delta, zero copy-pasta (shared xa-qs-hc-shared walker, all src/*.aln <= 3,000 LOC & touched fns <= 150 LOC)",
+      "approver": "compiler-size-policy (3-LLM reviewed)"
     }
   ],
   "goals": {
@@ -469,7 +485,7 @@
     "size.codec_yuv_only_a64.rodata": 5640,
     "size.codec_yuv_only_a64.text": 78472,
     "size.compiler.bss": 7534528,
-    "size.compiler.bytes": 38500000,
+    "size.compiler.bytes": 39509776,
     "size.compiler.data": 7599360,
     "size.compiler.dirty_pages": 3700,
     "size.compiler.rodata": 0,
@@ -628,7 +644,7 @@
     "size.queens_o1_wasm32.data": 2340,
     "size.richards_o2_x64.bytes": 129040,
     "size.rt_templates.bytes": 1420000,
-    "size.src.loc": 530000,
+    "size.src.loc": 541894,
     "size.symbolic_lisp_o1_x64.bytes": 216736,
     "size.symbolic_lisp_o2_wasm32.bytes": 200155,
     "size.symbolic_lisp_o2_wasm32.code": 177481,

@@ -140,16 +140,13 @@
         (t nil)))))
 ;; Predicate matching the ten signed and unsigned AIR-L integer comparison opcodes.
 (def xa-air-opt-l-cmp-op-p (opstr)
-  (if (or (fx< (len opstr) 3) (not (fx= (char-code-at opstr 0) 108)))
-    nil
-    (let ((c2 (char-code-at opstr 2)))
-      (cond
-        ((fx= c2 101) (equal opstr "l.eq"))
-        ((fx= c2 103) (or (equal opstr "l.gt") (equal opstr "l.ge")))
-        ((fx= c2 108) (or (equal opstr "l.lt") (equal opstr "l.le")))
-        ((fx= c2 110) (equal opstr "l.ne"))
-        ((fx= c2 117) (or (equal opstr "l.ult") (equal opstr "l.ule") (equal opstr "l.ugt") (equal opstr "l.uge")))
-        (t nil)))))
+  (let ((n (len opstr)))
+    (if (or (fx< n 4) (fx> n 5) (not (fx= (byte opstr 0) 108))) nil
+      (case (byte opstr 2)
+        (101 (equal opstr "l.eq")) (103 (or (equal opstr "l.gt") (equal opstr "l.ge")))
+        (108 (or (equal opstr "l.lt") (equal opstr "l.le"))) (110 (equal opstr "l.ne"))
+        (117 (or (equal opstr "l.ult") (equal opstr "l.ule") (equal opstr "l.ugt") (equal opstr "l.uge")))
+        (else nil)))))
 ;; Identify comparison results that the native backends already materialize as full-width 0 or 1.
 (def xa-air-opt-l-cmp-result-p (op valtbl)
   (and (eq (xa-air-v-op-tag op) 'var)
@@ -520,24 +517,36 @@
   (cond (chg (cons ins acc)) (new-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil)))
 ;; Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 ;; tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
+;; Caches a self-validating `(subst-len . sbm)` Bloom mask in `ext`'s optional 4th slot so `subst` probes skip ~90% of HAMT lookups.
 (def xa-air-opt-l-sr-insts ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg)
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) tag0-m ci64-m cb1-m not-b1-m def-m subst (nth 0 ext) tmp-id chg
       (and (not (null (nth 1 ext))) (has (nth 1 ext) "__hcase__")))
     (let* ((orig (vec-ref insts i))
-           (ins (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
+           (sn (map-len subst))
+           (ext-s (if (fx= sn 0) ext
+                    (let ((t3 (cddr (cdr ext))))
+                      (if (and (pairp t3) (fx= sn (car (car t3)))) ext
+                        (list (car ext) (cadr ext) (car (cddr ext)) (cons sn (xa-air-opt-map-bm subst)))))))
+           (ins (if (fx= sn 0) orig (xa-air-opt-subst-inst-bm orig subst (cdr (car (cddr (cdr ext-s)))))))
            (sub-chg (not (eq ins orig)))
-           (dsts (vec-ref ins 1)) (iop (vec-ref ins 2)) (iargs (vec-ref ins 3))
+           (dsts (vec-ref ins 1))
+           (iop (vec-ref ins 2))
+           (iargs (vec-ref ins 3))
            (d0 (if (pairp dsts) (car (car dsts)) nil))
-           (fit61-m (nth 0 ext)) (alloc-m (nth 1 ext)) (fstore-m (nth 2 ext)))
+           (fit61-m (car ext-s))
+           (alloc-m (cadr ext-s))
+           (fstore-m (car (cddr ext-s))))
       (if (not (stringp d0))
         (if (and (null fstore-m) (stringp iop) (not (equal iop "l.store")) (not (equal iop "l.storex")) (not (equal iop "h.case")))
-          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id
+          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext-s tmp-id
             (xa-air-opt-l-sr-acc insts i ins acc chg sub-chg) (or chg sub-chg))
-          (xa-air-opt-l-sr-void-inst insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext tmp-id acc chg
+          (xa-air-opt-l-sr-void-inst insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext-s tmp-id acc chg
             iop iargs (vec-ref ins 4) (vec-ref ins 5) (vec-ref ins 6) ins sub-chg fit61-m alloc-m fstore-m))
-        (let* ((opstr (if (stringp iop) iop (str iop))) (olen (len opstr))
-               (c0 (if (fx>= olen 3) (byte opstr 0) 0)) (c2 (if (fx>= olen 3) (byte opstr 2) 0))
+        (let* ((opstr (if (stringp iop) iop (str iop)))
+               (olen (len opstr))
+               (c0 (if (fx>= olen 3) (byte opstr 0) 0))
+               (c2 (if (fx>= olen 3) (byte opstr 2) 0))
                (count0 (if (and (fx= c0 108) (fx= c2 115) (fx= olen 5)
                                 (or (equal opstr "l.shl") (equal opstr "l.shr") (equal opstr "l.sar"))
                                 (pairp (cdr iargs)) (pairp (cadr iargs)) (eq (car (cadr iargs)) 'var))
@@ -547,7 +556,11 @@
                (sub-chg (or sub-chg (not (eq args iargs))))
                (ins (if (eq args iargs) ins (xa-air-mk-inst dsts iop args (vec-ref ins 4) (vec-ref ins 5) (vec-ref ins 6))))
                (fstore1 (if (and (not (null fstore-m)) (xa-air-opt-l-sr-kills-mem-p ins)) nil fstore-m))
-               (ext1 (if (eq fstore1 fstore-m) ext (list fit61-m alloc-m fstore1)))
+               (ext1
+                 (cond
+                   ((eq fstore1 fstore-m) ext-s)
+                   ((fx= sn 0) (list fit61-m alloc-m fstore1))
+                   (t (list fit61-m alloc-m fstore1 (car (cddr (cdr ext-s)))))))
                (acc-keep (cond (chg (cons ins acc)) (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil)))
                (nchg-keep (or chg sub-chg)))
           (cond
@@ -1331,33 +1344,35 @@
                 term))
             term)))
     (xa-air-opt-cfold-term t1 cb1-m)))
-;; Drives AIR-L strength reduction across blocks in RPO order while keeping alloc/fstore tracking block-local.
-;; Cold helper for `xa-air-opt-l-sr-rpo-loop`: drop `(lv-bce-disp ...)` when a terminator rewrite fires.
-(def- xa-air-opt-l-sr-drop-disp (battrs)
-  (if (and (pairp battrs) (or (pairp (car battrs)) (pairp (cdr battrs)))) (xa-air-drop-attr-key battrs "lv-bce-disp" nil) battrs))
-(def- xa-air-opt-l-sr-rpo-loop (rpo blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst tmp-id blks-m cfg-chg has-hcase)
+;; Drives AIR-L strength reduction across blocks in RPO order while keeping alloc/fstore tracking block-local
+;; and caching `(subst-len . sbm)` in `bm-c` across blocks.
+(def- xa-air-opt-l-sr-rpo-loop (rpo blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst bm-c tmp-id blks-m cfg-chg has-hcase)
   (if (null rpo)
     (list subst blks-m cfg-chg has-hcase)
     (let* ((b (car rpo)) (blk (vec-ref blocks b)) (bname (vec-ref blk 2)) (bparams (vec-ref blk 3))
-           (insts (vec-ref blk 4)) (ni (vec-len insts)) (orig-term (vec-ref blk 5)) (battrs (vec-ref blk 6)))
+           (insts (vec-ref blk 4)) (ni (vec-len insts)) (orig-term (vec-ref blk 5)) (battrs (vec-ref blk 6))
+           (sn0 (map-len subst))
+           (bm0 (cond ((fx= sn0 0) nil) ((and (pairp bm-c) (fx= sn0 (car bm-c))) bm-c) (t (cons sn0 (xa-air-opt-map-bm subst))))))
       (if (fx= ni 0)
-        (let* ((term0 (if (fx= (map-len subst) 0) orig-term (xa-air-opt-subst-term orig-term subst)))
+        (let* ((term0 (if (fx= sn0 0) orig-term (xa-air-opt-subst-term-bm orig-term subst (cdr bm0))))
                (nterm (if (and (fx= (map-len not-b1-m) 0) (fx= (map-len cb1-m) 0)) term0 (xa-air-opt-l-sr-term term0 not-b1-m cb1-m)))
                (tchg (not (eq nterm term0))) (bchg (not (eq nterm orig-term)))
                (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams insts nterm (if tchg (xa-air-opt-l-sr-drop-disp battrs) battrs))) blks-m) blks-m)))
-          (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst tmp-id nblks-m (or cfg-chg tchg) has-hcase))
+          (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl tag0-m ci64-m cb1-m not-b1-m def-m fit61-m subst bm0 tmp-id nblks-m (or cfg-chg tchg) has-hcase))
         (let* ((ir (xa-air-opt-l-sr-insts insts 0 ni valtbl blocks
-                     tag0-m ci64-m cb1-m not-b1-m def-m subst (list fit61-m nil nil) tmp-id nil nil))
+                     tag0-m ci64-m cb1-m not-b1-m def-m subst (if (null bm0) (list fit61-m nil nil) (list fit61-m nil nil bm0)) tmp-id nil nil))
                ;; Walk the 11-slot result once (a constant `nth` above 3 is a runtime call).
                (ir1 (cdr ir)) (nt0 (car ir1)) (ir2 (cdr ir1)) (nci (car ir2)) (ir3 (cdr ir2)) (ncb1 (car ir3))
                (ir4 (cdr ir3)) (nnotb1 (car ir4)) (ir5 (cdr ir4)) (ndef (car ir5)) (ir6 (cdr ir5)) (nsubst (car ir6))
                (ir7 (cdr ir6)) (nfit (car ir7)) (ir8 (cdr ir7)) (ntmp (car ir8)) (ir9 (cdr ir8)) (ichg (car ir9))
                (nhcase (or has-hcase (car (cdr ir9))))
-               (term0 (if (fx= (map-len nsubst) 0) orig-term (xa-air-opt-subst-term orig-term nsubst)))
+               (sn1 (map-len nsubst))
+               (bm1 (cond ((fx= sn1 0) nil) ((and (pairp bm0) (fx= sn1 (car bm0))) bm0) (t (cons sn1 (xa-air-opt-map-bm nsubst)))))
+               (term0 (if (fx= sn1 0) orig-term (xa-air-opt-subst-term-bm orig-term nsubst (cdr bm1))))
                (nterm (if (and (fx= (map-len nnotb1) 0) (fx= (map-len ncb1) 0)) term0 (xa-air-opt-l-sr-term term0 nnotb1 ncb1)))
                (tchg (not (eq nterm term0))) (bchg (or ichg (not (eq nterm orig-term))))
                (nblks-m (if bchg (cons (cons b (xa-air-mk-blk b bname bparams (car ir) nterm (if tchg (xa-air-opt-l-sr-drop-disp battrs) battrs))) blks-m) blks-m)))
-          (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl nt0 nci ncb1 nnotb1 ndef nfit nsubst ntmp nblks-m (or cfg-chg tchg) nhcase))))))
+          (xa-air-opt-l-sr-rpo-loop (cdr rpo) blocks valtbl nt0 nci ncb1 nnotb1 ndef nfit nsubst bm1 ntmp nblks-m (or cfg-chg tchg) nhcase))))))
 ;; Runs AIR-L strength reduction with optional precomputed RPO pair `rr-opt`, `has-hnd`, and `wasm-p` flags.
 (def xa-air-opt-l-sr-with-rr (blocks valtbl blkidx rr-opt has-hnd wasm-p)
   (let ((nb (vec-len blocks)))
@@ -1366,7 +1381,7 @@
                              ((fx= nb 1) (cons (list 0) (put (map) 0 0)))
                              (t (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd))))
              (rr (xa-air-opt-l-sr-rpo-loop (car rpo-pair) blocks valtbl
-                   (if wasm-p (put (map) "?tgt-wasm" t) (map)) (map) (map) (map) (map) (map) (map) 0 nil nil nil))
+                   (if wasm-p (put (map) "?tgt-wasm" t) (map)) (map) (map) (map) (map) (map) (map) nil 0 nil nil nil))
              (subst (nth 0 rr)) (blks-m (nth 1 rr)) (cfg-chg (nth 2 rr)) (has-hcase (nth 3 rr)))
         (if (and (null blks-m) (fx= (map-len subst) 0))
           (list blocks nil rpo-pair has-hcase)
@@ -2972,11 +2987,12 @@
 ;; True when reachable CFG has any edge `b -> s` with `rn[s] <= rn[b]` (necessary for any cycle/natural loop).
 (def- xa-air-opt-cfg-cyclic-p (rpo (succs vec) (rn i64-vec)) -> bool
   (cond ((null rpo) nil) ((xa-air-opt-succ-be-p (vec-ref succs (car rpo)) (i64-vec-ref rn (car rpo)) rn) t) (t (xa-air-opt-cfg-cyclic-p (cdr rpo) succs rn))))
+;; `xa-air-opt-vt-ex-same-iv-p` and `xa-air-opt-vt-ex-dcnt` live in `src/xa_comp_modexp_x64.aln`.
 ;; Builds `(list pv rpo idom-v rn)` only when CFG has a cycle, else returns nil (skipping `idom` and `pv-to-map`).
 (def xa-air-opt-pri-if-cyclic ((blocks vec) blkidx)
   (let ((nb (vec-len blocks)))
     (if (fx> nb (xa-air-opt-dense-cap))
       (let ((cr (xa-air-opt-blks-cfg-rpo blocks blkidx))) (list (nth 2 (nth 0 cr)) (nth 1 cr) (nth 3 cr) (nth 2 cr)))
-      (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb)) (sp (xa-air-opt-pri-loop-v blocks (fx- nb 1) blkidx has-hnd nil (xa-air-mk-vec-fill nb nil)))
+      (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb)) (sp (xa-air-opt-pri-loop-v blocks (fx- nb 1) blkidx has-hnd nil (xa-air-opt-nil-vec nb)))
              (succs (car sp)) (pv (cdr sp)) (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd succs)) (rn (xa-air-opt-rpo-rank rpo nb)))
         (if (not (xa-air-opt-cfg-cyclic-p rpo succs rn)) nil (list pv rpo (xa-air-opt-idom-dense-pv-v rpo pv nb rn) rn))))))

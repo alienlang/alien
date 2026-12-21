@@ -1017,10 +1017,11 @@
     (t (vec-ref insts i))))
 ;; Safely extracts the SSA name from a (name type [facts]) parameter entry.
 (def xa-air-v-param-name (p) (if (pairp p) (car p) nil))
-;; Safely extracts the AIR type from a parameter entry.
-(def xa-air-v-param-type (p) (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil))
-;; Safely extracts the refinement fact list from a parameter entry.
-(def xa-air-v-param-facts (p) (if (and (pairp p) (pairp (cdr p)) (pairp (cdr (cdr p)))) (nth 2 p) nil))
+;; Safely extracts the AIR type from a parameter entry (0-call inline cadr).
+(def xa-air-v-param-type (p) (if (pairp p) (let ((d (cdr p))) (if (pairp d) (car d) nil)) nil))
+;; Safely extracts the refinement fact list from a parameter entry (0-call inline caddr).
+(def xa-air-v-param-facts (p)
+  (if (pairp p) (let ((d (cdr p))) (if (pairp d) (let ((d2 (cdr d))) (if (pairp d2) (car d2) nil)) nil)) nil))
 ;; Safely extracts the SSA variable name from a (name type) instruction destination.
 (def xa-air-v-dst-name (d) (if (pairp d) (car d) nil))
 ;; Safely extracts the leading tag symbol (var, imm-i, blk-ref, etc.) from a parsed operand.
@@ -1043,27 +1044,37 @@
         (xa-air-v-dedup-ints-loop (cdr xs) seen acc)))))
 ;; Removes duplicate integer IDs from a list while preserving order.
 (def- xa-air-v-dedup-ints (xs) (xa-air-v-dedup-ints-loop xs nil nil))
-;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
-(def- xa-air-v-has-tag-p ((items list) (key str) (klen i64)) -> bool
+;; Loop worker for `xa-air-v-has-tag-p` with pointer-identity and precomputed first-byte fast paths.
+(def- xa-air-v-has-tag-go (items (key str) (klen i64) (k0 i64)) -> bool
   (if (null items)
     nil
     (let* ((it (car items)) (p (pairp it)) (h (if p (car it) it)))
-      (if (or (if (stringp h) (and (fx= (len h) klen) (equal h key)) (equal (str h) key))
-              (and p (fx> klen 0)
-                   (let ((c0 (char-code-at key 0))) (or (fx= c0 40) (fx= c0 39)))
-                   (equal (str it) key)))
+      (if (or (eq h key)
+              (if (stringp h)
+                (and (fx= (len h) klen) (or (fx= klen 0) (fx= (char-code-at h 0) k0)) (equal h key))
+                (equal (str h) key))
+              (and p (or (fx= k0 40) (fx= k0 39)) (equal (str it) key)))
         t
-        (xa-air-v-has-tag-p (cdr items) key klen)))))
-;; Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
-(def- xa-air-v-get-tag-val ((items list) (key str) (klen i64))
+        (xa-air-v-has-tag-go (cdr items) key klen k0)))))
+;; Tests bare tags and pair heads without formatting the whole pair for a normal tag key.
+(def- xa-air-v-has-tag-p (items (key str)) -> bool
+  (let ((kl (len key))) (xa-air-v-has-tag-go items key kl (if (fx> kl 0) (char-code-at key 0) -1))))
+;; Loop worker for `xa-air-v-get-tag-val` with pointer-identity and precomputed first-byte fast paths.
+(def- xa-air-v-get-tag-go (items (key str) (klen i64) (k0 i64))
   (if (null items)
     nil
     (let* ((it (car items)) (tail (if (pairp it) (cdr it) nil)))
       (if (and (pairp tail)
                (let ((h (car it)))
-                 (if (stringp h) (and (fx= (len h) klen) (equal h key)) (equal (str h) key))))
+                 (or (eq h key)
+                     (if (stringp h)
+                       (and (fx= (len h) klen) (or (fx= klen 0) (fx= (char-code-at h 0) k0)) (equal h key))
+                       (equal (str h) key)))))
         (cons t (car tail))
-        (xa-air-v-get-tag-val (cdr items) key klen)))))
+        (xa-air-v-get-tag-go (cdr items) key klen k0)))))
+;; Looks up a (key val) pair in an attribute or fact list, returning (t . val) or nil.
+(def- xa-air-v-get-tag-val (items (key str))
+  (let ((kl (len key))) (xa-air-v-get-tag-go items key kl (if (fx> kl 0) (char-code-at key 0) -1))))
 ;; Counts how many (key ...) pair entries in a list match a given tag name.
 (def xa-air-v-count-tag ((items list) (key str) (acc i64)) -> i64
   (if (null items)
@@ -1073,17 +1084,13 @@
         (xa-air-v-count-tag (cdr items) key (fx+ acc 1))
         (xa-air-v-count-tag (cdr items) key acc)))))
 ;; Tests whether an attribute list contains a given attribute key.
-(def xa-air-v-has-attr-p ((attrs list) (key str)) -> bool
-  (if (null attrs) nil (xa-air-v-has-tag-p attrs key (len key))))
+(def xa-air-v-has-attr-p (attrs key) (if (null attrs) nil (xa-air-v-has-tag-p attrs key)))
 ;; Retrieves the value associated with a key in an attribute list as (t . val) or nil.
-(def xa-air-v-get-attr ((attrs list) (key str))
-  (if (null attrs) nil (xa-air-v-get-tag-val attrs key (len key))))
+(def xa-air-v-get-attr (attrs key) (if (null attrs) nil (xa-air-v-get-tag-val attrs key)))
 ;; Tests whether a refinement fact list contains a given fact name.
-(def xa-air-v-has-fact-p ((facts list) (fname str)) -> bool
-  (if (null facts) nil (xa-air-v-has-tag-p facts fname (len fname))))
+(def xa-air-v-has-fact-p (facts fname) (if (null facts) nil (xa-air-v-has-tag-p facts fname)))
 ;; Retrieves the payload of a structured refinement fact as (t . val) or nil.
-(def xa-air-v-get-fact ((facts list) (fname str))
-  (if (null facts) nil (xa-air-v-get-tag-val facts fname (len fname))))
+(def xa-air-v-get-fact (facts fname) (if (null facts) nil (xa-air-v-get-tag-val facts fname)))
 ;; Removes a key from a map-backed verifier set, treating nil as the empty set.
 (def xa-air-v-set-del (k m) (if (null m) nil (del m k)))
 ;; Removes all block parameter SSA names from a map set (killing block-entry definitions).
@@ -1191,10 +1198,10 @@
 
 ;; Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
 (def xa-air-v-val-entry (vname valtbl) (if (null valtbl) nil (get valtbl vname)))
-;; Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
-(def xa-air-v-val-type (vname valtbl) (nth 1 (if (null valtbl) nil (get valtbl vname))))
-;; Looks up an SSA variable's declared refinement facts from valtbl.
-(def xa-air-v-val-facts (vname valtbl) (nth 2 (if (null valtbl) nil (get valtbl vname))))
+;; Looks up an SSA variable's declared AIR type from valtbl (inline cadr, zero `rt_b_nth` call).
+(def xa-air-v-val-type (vname valtbl) (if (null valtbl) nil (cadr (get valtbl vname))))
+;; Looks up an SSA variable's declared refinement facts from valtbl (inline caddr, zero `rt_b_nth` call).
+(def xa-air-v-val-facts (vname valtbl) (if (null valtbl) nil (car (cddr (get valtbl vname)))))
 ;; Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
 (def xa-air-v-op-type (op valtbl)
   (let ((tag (xa-air-v-op-tag op)))
@@ -1905,10 +1912,10 @@
     ((fx= b 0) nil)
     ((pairp idom)
      (let* ((tin (car idom)) (tout (cdr idom)) (nb (i64-vec-len tin)))
-       (if (or (fx< a 0) (fx>= a nb) (fx< b 0) (fx>= b nb))
+       (if (or (fx< a 0) (fx< b 0) (fx>= a nb) (fx>= b nb))
          nil
          (let ((ta (i64-vec-ref tin a)) (tb (i64-vec-ref tin b)))
-           (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))))
+           (and (fx>= ta 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))))
     ((i64-vecp idom)
      (let ((p (if (and (fx>= b 0) (fx< b (i64-vec-len idom))) (i64-vec-ref idom b) -1)))
        (if (or (fx< p 0) (fx= p b)) nil (xa-air-v-dom-p a p idom))))
@@ -2497,10 +2504,8 @@
                      (xa-air-v-p1-bs-chk-call tvars dout pmap nw tc-op (vec-ref ctx 8) bname (xa-air-term-src term) e2)
                      e2)))
           (xa-air-v-p1-bs-emit blocks (fx+ b 1) nb rpo-num din pin seen ctx e3))))))
-;; Builds an `n`-element list repeating `v`, tail-recursively.
-(def- xa-air-rep-val ((n i64) v acc) -> list (if (fx<= n 0) acc (xa-air-rep-val (fx- n 1) v (cons v acc))))
-;; Allocates a fresh unique `n`-element vector filled with `v` (Stage-0 safe alternative to `vec-make`).
-(def xa-air-mk-vec-fill ((n i64) v) -> !vec (apply vec (xa-air-rep-val n v nil)))
+;; Allocates a fresh unique `n`-element vector filled with `v` via native `vec-make` (zero intermediate cons list).
+(def xa-air-mk-vec-fill ((n i64) v) -> !vec (vec-make n v))
 ;;; ============================================================================
 ;;; AIR-L sbpos Prescan & Edge/Branch Refinement Helpers
 ;;; ============================================================================
@@ -2770,9 +2775,12 @@
       (cond
         ((eq tag 'var) (let* ((v (cadr op)) (c0 (get uses-m v))) (xa-air-opt-count-uses-ops-u rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
         ((eq tag 'imm-i) (xa-air-opt-count-uses-ops-u rem uses-m))
-        ((eq tag 'blk-ref) (let ((as (nth 2 op))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
-        ((and (eq tag 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref))
-         (let ((as (nth 2 (nth 2 op)))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
+        ((eq tag 'blk-ref)
+         (let ((as (car (cddr op))))
+           (xa-air-opt-count-uses-ops-u (cond ((null as) rem) ((null rem) as) (t (xa-rev-prepend as rem))) uses-m)))
+        ((and (eq tag 'sw-arm) (let ((a2 (car (cddr op)))) (and (pairp a2) (eq (car a2) 'blk-ref))))
+         (let ((as (car (cddr (car (cddr op))))))
+           (xa-air-opt-count-uses-ops-u (cond ((null as) rem) ((null rem) as) (t (xa-rev-prepend as rem))) uses-m)))
         ((eq tag 'imm-fact) (xa-air-opt-count-uses-ops-u (xa-air-opt-fact-peers-wl (cadr op) rem) uses-m))
         (t (xa-air-opt-count-uses-ops-u rem uses-m))))))
 ;; In-place `!map` whole-function SSA use-counter over instructions and terminators.
@@ -2783,3 +2791,167 @@
     (t (let* ((blk (vec-ref blocks b)) (is (vec-ref blk 4)) (tm (vec-ref blk 5))
               ((u1 !map) (if (null tm) uses-m (xa-air-opt-count-uses-ops-u (vec-ref tm 2) uses-m))))
          (xa-air-opt-count-uses-blks-u blocks (fx+ b 1) nb is 0 (vec-len is) u1)))))
+
+;; Count elements of list `xs` into `acc`, stopping immediately once `acc > wlim` (at most `wlim - acc + 1` steps).
+(def- xa-air-opt-vt-list-work (xs (acc i64) (wlim i64)) -> i64
+  (if (or (null xs) (fx> acc wlim))
+    acc
+    (xa-air-opt-vt-list-work (cdr xs) (fx+ acc 1) wlim)))
+
+;; Accumulate instruction visits plus actual destination counts across `iv[i..n)`, stopping immediately once `acc > wlim`.
+(def- xa-air-opt-vt-iv-work ((iv vec) (i i64) (n i64) (acc i64) (wlim i64)) -> i64
+  (if (or (fx>= i n) (fx> acc wlim))
+    acc
+    (let ((a1 (xa-air-opt-vt-list-work (vec-ref (vec-ref iv i) 1) (fx+ acc 1) wlim)))
+      (xa-air-opt-vt-iv-work iv (fx+ i 1) n a1 wlim))))
+
+;; Charge params, instruction visits, and actual destinations of block `blk`, stopping immediately once `acc > wlim`.
+(def- xa-air-opt-vt-blk-work (blk (acc i64) (wlim i64)) -> i64
+  (if (fx> acc wlim)
+    acc
+    (let ((a1 (xa-air-opt-vt-list-work (vec-ref blk 3) acc wlim)))
+      (if (fx> a1 wlim)
+        a1
+        (let ((iv (vec-ref blk 4)))
+          (xa-air-opt-vt-iv-work iv 0 (vec-len iv) a1 wlim))))))
+
+;; Sum param, instruction-visit, and actual destination work across changed-block triples `chgd` with early exit.
+(def- xa-air-opt-vt-chgd-work (chgd (acc i64) (wlim i64)) -> i64
+  (if (or (null chgd) (fx> acc wlim))
+    acc
+    (let* ((e (car chgd))
+           (a1 (xa-air-opt-vt-blk-work (cadr e) acc wlim))
+           (a2 (xa-air-opt-vt-blk-work (car (cddr e)) a1 wlim)))
+      (xa-air-opt-vt-chgd-work (cdr chgd) a2 wlim))))
+
+;; Sum param, instruction-visit, and actual destination work over block slice `blks[b..end)` with early exit.
+(def- xa-air-opt-vt-rng-work ((blks vec) (b i64) (end i64) (acc i64) (wlim i64)) -> i64
+  (if (or (fx>= b end) (fx> acc wlim))
+    acc
+    (xa-air-opt-vt-rng-work blks (fx+ b 1) end (xa-air-opt-vt-blk-work (vec-ref blks b) acc wlim) wlim)))
+
+;; Unified incremental `valtbl` patch preflight: charges both old/new suffixes AND actual param+inst+dst work with early exit.
+(def xa-air-opt-vt-budget-ok-p (chgd (oblks vec) (blocks vec) (p i64) (onb i64) (nb i64) (k i64) (lim i64) (tot-defs i64)) -> bool
+  (let ((blk-work (fx+ (fx+ k (fx- onb p)) (fx- nb p))))
+    (if (fx> blk-work lim) nil
+      (let* ((wlim (let ((h (fxshr tot-defs 1))) (if (fx> h 64) h 64)))
+             (w0 (xa-air-opt-vt-chgd-work chgd 0 wlim))
+             (w1 (xa-air-opt-vt-rng-work oblks p onb w0 wlim))
+             (w2 (xa-air-opt-vt-rng-work blocks p nb w1 wlim)))
+        (fx<= w2 wlim)))))
+
+;; Collect `(dnm . src-vn)` fact-transfer edges from `call`/`call.u`/`call.rt`/`h.refine`/`l.copy` once in O(N).
+(def- xa-air-r3lp-edges-iv ((iv vec) (i i64) (n i64) lp-m acc)
+  (if (fx>= i n) acc
+    (let* ((ins (vec-ref iv i)) (o (vec-ref ins 2)) (op (if (stringp o) o (str o))) (c0 (if (fx> (len op) 0) (byte op 0) 0)))
+      (if (and (not (fx= c0 99)) (not (fx= c0 104)) (not (equal op "l.copy")))
+        (xa-air-r3lp-edges-iv iv (fx+ i 1) n lp-m acc)
+        (let* ((ds (vec-ref ins 1)) (as (vec-ref ins 3))
+               (src-vn (cond
+                         ((not (and (pairp ds) (null (cdr ds)))) nil)
+                         ((and (or (equal op "call") (equal op "call.u")) (pairp as) (pairp (cdr as))
+                               (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                               (has lp-m (str (xa-air-v-op-arg1 (car as)))) (eq (xa-air-v-op-tag (cadr as)) 'var))
+                          (xa-air-v-op-arg1 (cadr as)))
+                         ((and (equal op "call.rt") (pairp as) (pairp (cdr as)) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                               (xa-air-opt-dp-len-pres-rt-p (str (xa-air-v-op-arg1 (car as))))
+                               (eq (xa-air-v-op-tag (cadr as)) 'var))
+                          (xa-air-v-op-arg1 (cadr as)))
+                         ((and (or (equal op "h.refine") (equal op "l.copy")) (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
+                          (xa-air-v-op-arg1 (car as)))
+                         (t nil))))
+          (xa-air-r3lp-edges-iv iv (fx+ i 1) n lp-m
+            (if (null src-vn) acc (cons (cons (car (car ds)) src-vn) acc))))))))
+
+;; Scan blocks `b..nb` once collecting `(dnm . src-vn)` transfer edges in block order.
+(def xa-air-r3lp-edges-blks ((blks vec) (b i64) (nb i64) lp-m acc)
+  (if (fx>= b nb) (reverse acc)
+    (let ((iv (vec-ref (vec-ref blks b) 4)))
+      (xa-air-r3lp-edges-blks blks (fx+ b 1) nb lp-m (xa-air-r3lp-edges-iv iv 0 (vec-len iv) lp-m acc)))))
+
+;; Propagate `lmap` facts across pre-collected transfer edges `es` in O(|es|).
+(def xa-air-r3lp-prop-edges (es lmap chg)
+  (if (null es) (cons lmap chg)
+    (let* ((e (car es)) (dnm (car e)) (lf (if (has lmap dnm) nil (get lmap (cdr e)))))
+      (if (null lf) (xa-air-r3lp-prop-edges (cdr es) lmap chg)
+        (xa-air-r3lp-prop-edges (cdr es) (put lmap dnm lf) t)))))
+
+;; Fast 2-map single-dst definition & position scan for `r3wg-once` (skips unused `s3e-m`/`s3a-m` maps).
+(def xa-air-r3wg-scan-defs ((blocks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (def-m !map) (dpos-m !map))
+  (cond ((fx< i ni)
+         (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)))
+           (if (and (pairp ds) (null (cdr ds)))
+             (let ((dn (car (car ds))))
+               (xa-air-r3wg-scan-defs blocks b nb iv (fx+ i 1) ni (put def-m dn ins) (put dpos-m dn (cons (fx- b 1) i))))
+             (xa-air-r3wg-scan-defs blocks b nb iv (fx+ i 1) ni def-m dpos-m))))
+        ((fx>= b nb) (cons def-m dpos-m))
+        (t (let ((nis (vec-ref (vec-ref blocks b) 4)))
+             (xa-air-r3wg-scan-defs blocks (fx+ b 1) nb nis 0 (vec-len nis) def-m dpos-m)))))
+
+;; Tail-recursive deterministic merge of two ascending `(key . arm-ref)` runs.
+(def- xa-air-opt-l-af-merge-arms (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((<= (car (car a)) (car (car b))) (xa-air-opt-l-af-merge-arms (cdr a) b (cons (car a) acc)))
+    (t (xa-air-opt-l-af-merge-arms a (cdr b) (cons (car b) acc)))))
+
+;; One pairwise merge pass over sorted arm runs `runs`.
+(def- xa-air-opt-l-af-msort-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-air-opt-l-af-msort-pass (cddr runs) (cons (xa-air-opt-l-af-merge-arms (car runs) (cadr runs) nil) acc)))))
+
+;; Reduce sorted arm runs via bottom-up O(K log K) merge sort until one sorted run remains.
+(def- xa-air-opt-l-af-msort-runs (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-air-opt-l-af-msort-runs (xa-air-opt-l-af-msort-pass runs nil)))))
+
+;; Wrap each arm in `xs` as a singleton run preserving input order.
+(def- xa-air-opt-l-af-msort-seed (xs acc)
+  (if (null xs) (reverse acc) (xa-air-opt-l-af-msort-seed (cdr xs) (cons (list (car xs)) acc))))
+
+;; Deterministic O(K log K) tail-recursive bottom-up merge sort for `(key . arm-ref)` pairs.
+(def xa-air-opt-l-af-msort-arms (xs)
+  (xa-air-opt-l-af-msort-runs (xa-air-opt-l-af-msort-seed xs nil)))
+
+;; Single-pass O(K) unsorted scan checking same-target equality, `(kmin, kmax)`, and `all-m8` for bitmask fold.
+(def- xa-air-opt-l-af-bmask-scan (arms tref kmin kmax all-m8)
+  (if (null arms)
+    (list kmin kmax all-m8)
+    (let ((a (car arms)))
+      (if (not (equal (cdr a) tref))
+        nil
+        (let* ((k (car a))
+               (mn (if (< k kmin) k kmin))
+               (mx (if (> k kmax) k kmax))
+               (m8 (and all-m8 (fx= (fxand k 7) 0))))
+          (xa-air-opt-l-af-bmask-scan (cdr arms) tref mn mx m8))))))
+
+;; Single-pass O(K) bitmask fold eligibility & descriptor builder on unsorted `arms` (no sorting required).
+(def xa-air-opt-l-af-bmask-fast (arms (na i64) dref scrut fdef vt)
+  (if (or (fx< na 3) (null arms))
+    nil
+    (let ((tref (cdr (car arms))))
+      (if (equal tref dref)
+        nil
+        (let* ((k0 (car (car arms)))
+               (sc (xa-air-opt-l-af-bmask-scan (cdr arms) tref k0 k0 (fx= (fxand k0 7) 0))))
+          (if (null sc)
+            nil
+            (let* ((kmin (car sc)) (kmax (cadr sc)) (all-m8 (car (cddr sc)))
+                   (raw-ok (< (- kmax kmin) 64))
+                   (m8-ok (and (not raw-ok) all-m8 (< (/ (- kmax kmin) 8) 64))))
+              (if (and (not raw-ok) (not m8-ok))
+                nil
+                (let* ((scale (if raw-ok 1 8))
+                       (need-tag (and m8-ok (not (xa-air-opt-af-scrut-m8-p scrut fdef vt))))
+                       (umin (if raw-ok kmin (/ kmin 8)))
+                       (umax (if raw-ok kmax (/ kmax 8)))
+                       (lo (if (and (>= umin 0) (<= umax 62)) 0 umin))
+                       (span (- umax lo))
+                       (mask (xa-air-opt-af-build-mask arms lo scale 0)))
+                  (list lo span mask scale tref need-tag))))))))))

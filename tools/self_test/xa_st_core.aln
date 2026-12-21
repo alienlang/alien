@@ -687,7 +687,7 @@
         "bytes-byte" "bytes-u32" "bytes-u64" "bytes-concat"
         "len" "at" "put" "str" "sym" "int"
         "cat" "sub" "byte" "get" "has" "del" "map"
-        "i64-vec-make" "i64-vec-from-list" "i64-vec-len" "i64-vec-ref"
+        "vec-make" "i64-vec-make" "i64-vec-from-list" "i64-vec-len" "i64-vec-ref"
         "i64-vec-set" "i64-vec-sum" "i64-vecp"
         "f64-vec-len" "f64-vec-ref" "f64-vec-add" "f64-vec-mul" "f64-vec-scale" "f64-vec-sum" "f64-vec-axpy" "f64-vec-set"
         "f64" "f64->int" "f64->str" "f64p" "f64+" "f64-" "f64*" "f64/" "f64sqrt" "f64<" "f64>" "f64="
