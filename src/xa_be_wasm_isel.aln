@@ -324,7 +324,7 @@
       (let ((r (xa-be-wasm-addr base off 16 fx mc acc))) (list (car r) (cdr r) 0)))))
 ;; Load/store addressing: like xa-be-wasm-addr, but a nonzero immediate offset k is pushed as k - 4096 and checked
 ;; biased (xa-be-wasm-chk-addr-b), saving the separate bias subtraction; pair with memarg offset xa-be-wasm-moff.
-(def- xa-be-wasm-addr-b (base off nb fx mc acc)
+(def xa-be-wasm-addr-b (base off nb fx mc acc)
   (if (xa-be-wasm-bias-p off)
     (let ((r0 (xa-be-wasm-op base 126 nil fx mc acc)))
       (cons (xa-be-wasm-chk-addr-b nb fx (cdr r0)

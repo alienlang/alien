@@ -787,7 +787,7 @@
 
 ;; NEON arrangement of an AIR vector type: the Q form for vectors over 8 bytes, the 64-bit form otherwise (i64/f64
 ;; lanes are always 2D, whose second lane a narrower vector ignores).
-(def- xa-be-a64-v-arr-of (vty)
+(def xa-be-a64-v-arr-of (vty)
   (let* ((vi (xa-be-x64-vec-info vty)) (eb (nth 2 vi)) (q (fx> (nth 3 vi) 8)))
     (cond ((fx= eb 1) (if q 'b16 'b8)) ((fx= eb 2) (if q 'h8 'h4)) ((fx= eb 4) (if q 's4 's2)) (t 'd2))))
 
@@ -801,10 +801,10 @@
     (if (fx>= r 0) (cons r st) (cons scratch (xa-be-a64-load-op-fpr op scratch loc-map vmap fr data-map st)))))
 
 ;; Register a vector result is computed into: its allocated V register, else `scratch` (see xa-be-a64-v-put).
-(def- xa-be-a64-v-dst-reg (d0-xloc scratch) (let ((dx (xa-be-a64-op-fpr-id d0-xloc))) (if (fx>= dx 0) dx scratch)))
+(def xa-be-a64-v-dst-reg (d0-xloc scratch) (let ((dx (xa-be-a64-op-fpr-id d0-xloc))) (if (fx>= dx 0) dx scratch)))
 
 ;; Move a result computed in V register `reg` to its destination unless it already is that register.
-(def- xa-be-a64-v-put (d0-xloc reg fr st)
+(def xa-be-a64-v-put (d0-xloc reg fr st)
   (if (fx= (xa-be-a64-op-fpr-id d0-xloc) reg) st (xa-be-a64-store-fpr d0-xloc reg fr st)))
 
 ;; GPR id of an AIR operand when it is a GPR-resident variable, else -1.

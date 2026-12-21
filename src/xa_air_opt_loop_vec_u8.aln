@@ -2043,16 +2043,14 @@
         (xa-air-opt-rebuild-fn fn bl1)))))
 ;; Post-loop-pass cleanup driver with optional opt-notes (`on-p`): commits inner LICM notes ONLY if `out` passes `xa-air-opt-loop-fn-ok-p`.
 (def xa-word-loop-post-opt-on (fn on-p)
-  (let* ((f1 (xa-word-loop-pair-add-k-fn (xa-word-loop-post-iter fn 4)))
+  (let* ((cp-p (and (xa-air-o2-only-fn-p fn) (xa-air-opt-loop-has-inv-cp-p fn)))
+         (f1 (xa-word-loop-pair-add-k-fn (xa-word-loop-post-iter (if cp-p (xa-air-opt-r3-sink-dom-fn fn) fn) 4)))
          (rl (xa-air-opt-licm-fn-on f1 on-p))
-         (out (xa-word-loop-zero-iv-fn (xa-word-loop-remat-iv-fn (xa-on-v rl on-p)))))
-    (if (xa-air-opt-loop-fn-ok-p out)
-      (xa-on-ret out (xa-on-e rl on-p) on-p)
-      (xa-on-ret fn nil on-p))))
-
+         (f2 (xa-word-loop-zero-iv-fn (xa-word-loop-remat-iv-fn (xa-on-v rl on-p))))
+         (out (if cp-p (xa-air-opt-r3-sink-dom-fn f2) f2)))
+    (if (xa-air-opt-loop-fn-ok-p out) (xa-on-ret out (xa-on-e rl on-p) on-p) (xa-on-ret fn nil on-p))))
 ;; Public post-loop-pass cleanup driver (wrapper over `xa-word-loop-post-opt-on`).
-(def xa-word-loop-post-opt (fn)
-  (xa-word-loop-post-opt-on fn nil))
+(def xa-word-loop-post-opt (fn) (xa-word-loop-post-opt-on fn nil))
 
 ;;; ============================================================================
 ;;; Static Data Metadata & Exact `+0.0` `f64` Data Tagging (-O2 `fabs` Soundness)

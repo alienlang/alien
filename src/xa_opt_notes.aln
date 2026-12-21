@@ -457,7 +457,7 @@
                  (xa-air-hmod-apply-no-shake hmod5 cmod0)))
          (mod-data (xa-air-mod-data hmod)) (data-map (xa-air-build-data-map-loop mod-data (map)))
          (pre-set (xa-air-fn-name-set (xa-air-mod-funcs hmod) (map)))
-         (or-res (xa-air-opt-compile-hmod-cw-on-pgo o0-p hmod nil nil on-p (xa-cmod-pgo cmod0))) (lmod0 (xa-on-v or-res on-p))
+         (or-res (xa-air-opt-compile-hmod-cw-on-pgo o0-p hmod (not (null (xa-air-m4b-no-inline-p cmod0 nil))) nil on-p (xa-cmod-pgo cmod0))) (lmod0 (xa-on-v or-res on-p))
          (lmod (if (xa-tgt-wasm-p td) (xa-obj-wasm-unspec-print-mod lmod0) lmod0)) (lfuncs (xa-air-mod-funcs lmod))
          (cmod0s (xa-air-filter-shaken-funord-set cmod0 pre-set lfuncs))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0)) (fn-lbl-map (if on-p (put fn-lbl-map1 '__on-p t) fn-lbl-map1))
@@ -1560,7 +1560,7 @@
 
 ;; Split fused `(br (ne (and (zext c1) (zext c2)) 0) fast slow)` into `(br c1 chk2 slow)` + `chk2: (br c2 fast slow)`.
 ;; Skips `lv-wdisp` blocks so ACR revocation (`xa-air-opt-loop-unforce-fn`) always finds the single `br` to `lv-wfh`.
-(def- xa-air-sab-blks ((blocks vec) (b i64) (nb i64) vt um pfx acc extra (n-extra i64) chg)
+(def- xa-air-sab-blks ((blocks vec) (b i64) (nb i64) bi vt um pfx acc extra (n-extra i64) chg)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (xa-append-fast (reverse acc) (reverse extra))) chg)
     (let* ((blk (vec-ref blocks b)) (ba (xa-air-blk-attrs blk)) (tm (xa-air-blk-term blk))
            (tas (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")
@@ -1575,7 +1575,7 @@
            (dm (if ok-ne (xa-air-vsu-bdefs iv 0 n (map)) nil))
            (m (if ok-ne (xa-air-sab-match blk dm vt um) nil)))
       (if (null m)
-        (xa-air-sab-blks blocks (fx+ b 1) nb vt um pfx (cons blk acc) extra n-extra chg)
+        (xa-air-sab-blks blocks (fx+ b 1) nb bi vt um pfx (cons blk acc) extra n-extra chg)
         (let* ((c1 (nth 0 m)) (c2 (nth 1 m)) (i2 (nth 2 m)) (tj (nth 3 m)) (fj (nth 4 m))
                (ss (xa-air-sab-subsat i2 dm um (nth 5 m))) (sk (car ss))
                (tsrc (xa-air-term-src tm)) (tat (xa-air-term-attrs tm))
@@ -1583,21 +1583,21 @@
                (ld (xa-air-v-get-attr ba "lv-bce-disp"))
                (b1a (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba))
                (b2a1 (let ((a0 (if (xa-air-v-has-attr-p ba "pwf-cold") (list "pwf-cold") nil))) (if (xa-air-v-has-attr-p ba "cold") (cons "cold" a0) a0)))
-               (b2a (if (and (pairp ld) (equal (str (xa-air-v-op-arg1 fj)) (str (cdr ld)))) (cons (list "lv-bce-disp" (str (cdr ld))) b2a1) b2a1))
+               (b2a (if (and (pairp ld) (xa-air-disp-slow-ok-p blocks bi (str (xa-air-v-op-arg1 fj)) (str (cdr ld)))) (cons (list "lv-bce-disp" (str (cdr ld))) b2a1) b2a1))
                (b1 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
                      (xa-air-sab-filter-iv iv 0 n sk nil)
                      (xa-air-mk-term "br" (list (xa-air-vop c1) (xa-air-bref lbl nil) fj) tsrc tat) b1a))
                (b2 (xa-air-mk-blk (fx+ nb n-extra) lbl nil (xa-air-list-to-vec (cdr ss))
                      (xa-air-mk-term "br" (list (xa-air-vop c2) tj fj) tsrc tat) b2a)))
-          (xa-air-sab-blks blocks (fx+ b 1) nb vt um pfx (cons b1 acc) (cons b2 extra) (fx+ n-extra 1) t))))))
+          (xa-air-sab-blks blocks (fx+ b 1) nb bi vt um pfx (cons b1 acc) (cons b2 extra) (fx+ n-extra 1) t))))))
 
 ;; Rewrite `(br (ne (and (zext c1) (zext c2)) 0) fast slow)` branches into short-circuit `cmp; jcc` pairs.
 (def- xa-air-opt-split-and-br-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn)))
     (if (not (xa-air-sab-has-cand-p blocks 0 nb vt)) fn
-      (let* ((um (xa-air-opt-count-uses-blks blocks 0 nb (map)))
-             (pfx (xa-air-opt-ll-pick-pfx 0 (xa-air-fn-blkidx fn) vt))
-             (r (xa-air-sab-blks blocks 0 nb vt um pfx nil nil 0 nil)))
+      (let* ((um (xa-air-opt-count-uses-blks blocks 0 nb (map))) (bi (xa-air-fn-blkidx fn))
+             (pfx (xa-air-opt-ll-pick-pfx 0 bi vt))
+             (r (xa-air-sab-blks blocks 0 nb bi vt um pfx nil nil 0 nil)))
         (if (not (cdr r)) fn
           (let ((nfn (xa-air-opt-rebuild-fn fn (car r))))
             (if (xa-air-opt-loop-fn-ok-p nfn) (xa-air-opt-l-fn-core nfn) fn)))))))
