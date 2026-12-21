@@ -2144,36 +2144,65 @@
     ((fx= (byte s (fx- i 1)) b) (fx- i 1))
     (t (sh-rfind-byte s b (fx- i 1)))))
 
-;; Extract hostname from HTTP authority (stripping optional userinfo@ and :port, preserving [ipv6]).
-(def- sh-auth-host ((auth str)) -> str
-  (let* ((at-i (sh-rfind-byte auth 64 (len auth)))
-         (hp (if (fx>= at-i 0) (sub auth (fx+ at-i 1) (len auth)) auth))
-         (hn (len hp)))
-    (if (and (fx> hn 0) (fx= (byte hp 0) 91))
-      (let ((rb (sh-find-byte hp 93 1 hn)))
-        (if (fx>= rb 0) (sub hp 0 (fx+ rb 1)) hp))
-      (let ((col (sh-find-byte hp 58 0 hn)))
-        (if (fx>= col 0) (sub hp 0 col) hp)))))
+;; Normalize WHATWG special-scheme path separators ('\\' -> '/') over s[i..end) in strict O(n) time.
+(def- sh-norm-slashes-go ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (sh-norm-slashes-go s (fx+ i 1) end (strbuf-push-byte! sb (if (fx= b 92) 47 b))))))
 
-;; Extract (scheme . (host . path)) from an http/https URL string in strict O(n) time.
-(def- sh-split-http-url ((u str)) -> (pair str (pair str str))
+;; Strip optional userinfo@ from HTTP authority, returning host[:port].
+(def- sh-auth-hostport ((auth str)) -> str
+  (let ((at-i (sh-rfind-byte auth 64 (len auth))))
+    (if (fx>= at-i 0) (sub auth (fx+ at-i 1) (len auth)) auth)))
+
+;; Parse decimal TCP port in s[i..end) (0..65535); returns -1 on non-digit or overflow.
+(def- sh-parse-port ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        -1
+        (let ((nacc (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> nacc 65535) -1 (sh-parse-port s (fx+ i 1) end nacc)))))))
+
+;; Split HTTP host[:port] into (host . port), rejecting non-numeric or >65535 ports (-2 = absent/empty, -1 = invalid).
+(def- sh-auth-host-port ((hp str)) -> (pair str i64)
+  (let* ((hn (len hp)) (col (sh-find-byte hp 58 0 hn)))
+    (cond
+      ((fx< col 0) (cons hp -2))
+      ((fx= (fx+ col 1) hn) (cons (sub hp 0 col) -2))
+      (t (let ((p (sh-parse-port hp (fx+ col 1) hn 0)))
+           (if (fx< p 0) (cons "" -1) (cons (sub hp 0 col) p)))))))
+
+;; Extract (scheme . (host . (path . (port . tail)))) from an http/https URL.
+;; Treats both '/' and '\\' as authority terminators, validates optional port (0..65535), and normalizes path '\\' -> '/'.
+(def- sh-split-http-url ((u str)) -> (pair str (pair str (pair str (pair i64 str))))
   (let* ((is-https (sh-starts-ci? u "https://" 0))
          (is-http (sh-starts-ci? u "http://" 0))
          (off (cond (is-https 8) (is-http 7) (t -1))))
     (if (fx< off 0)
-      (cons "" (cons "" ""))
+      (cons "" (cons "" (cons "" (cons -1 ""))))
       (let* ((n (len u))
              (sl (sh-find-byte u 47 off n))
+             (bsl (sh-find-byte u 92 off n))
              (q (sh-find-byte u 63 off n))
              (h (sh-find-byte u 35 off n))
-             (end0 (if (and (fx>= sl 0) (fx< sl n)) sl n))
-             (end1 (if (and (fx>= q 0) (fx< q end0)) q end0))
-             (auth-end (if (and (fx>= h 0) (fx< h end1)) h end1))
-             (host (sh-auth-host (sub u off auth-end)))
+             (p0 (if (and (fx>= sl 0) (fx< sl n)) sl n))
+             (p-start (if (and (fx>= bsl 0) (fx< bsl p0)) bsl p0))
              (p-end0 (if (and (fx>= q 0) (fx< q n)) q n))
              (p-end (if (and (fx>= h 0) (fx< h p-end0)) h p-end0))
-             (path (if (and (fx>= sl 0) (fx< sl p-end)) (sub u sl p-end) "/")))
-        (cons (if is-https "https" "http") (cons host path))))))
+             (auth-end (if (fx< p-start p-end) p-start p-end))
+             (hp (sh-auth-host-port (sh-auth-hostport (sub u off auth-end))))
+             (host (car hp))
+             (port (cdr hp))
+             (path (cond
+                     ((fx>= p-start p-end) "/")
+                     ((and (fx>= bsl 0) (fx< bsl p-end))
+                      (sh-norm-slashes-go u p-start p-end (strbuf-new (fx- p-end p-start))))
+                     (t (sub u p-start p-end))))
+             (tail (if (fx< p-end n) (sub u p-end n) "")))
+        (cons (if is-https "https" "http") (cons host (cons path (cons port tail))))))))
 
 ;; Plan direct & proxy fetch attempts for an http(s) URL (Wikipedia REST, direct, allorigins, Jina, info.cern.ch).
 (def browser-media-plan-fetch-json ((url-ptr any) (url-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -2183,7 +2212,8 @@
      (with-arena
        (let* ((raw (ffi-read-str url-ptr url-len))
               (sp (sh-split-http-url raw))
-              (scheme (car sp)) (host (car (cdr sp))) (path (cdr (cdr sp))))
+              (scheme (car sp)) (sp1 (cdr sp)) (host (car sp1))
+              (sp2 (cdr sp1)) (path (car sp2)) (port (car (cdr sp2))) (tail (cdr (cdr sp2))))
          (if (fx= (len scheme) 0)
            (write-out "{\"ok\":false}" out-buf out-cap)
            (let* ((wiki (sh-wikipedia-rest-url host path))
@@ -2201,7 +2231,10 @@
                   (p2 (cat "{\"via\":\"proxy:jina-reader\",\"kind\":\"jina\",\"url\":" (json/quote-str jina-url)
                            ",\"pageUrl\":" (json/quote-str raw) ",\"ms\":10000}"))
                   (cern (if (and (equal scheme "https") (equal (sh-lower host) "info.cern.ch"))
-                          (let ((hu (cat "http://" (sub raw 8 (len raw)))))
+                          (let* ((chp (if (or (fx< port 0) (fx= port 443))
+                                        "info.cern.ch"
+                                        (cat "info.cern.ch:" (str port))))
+                                 (hu (cat "http://" chp path tail)))
                             (cat ",{\"via\":\"proxy:jina-reader\",\"kind\":\"jina\",\"url\":"
                                  (json/quote-str (cat "https://r.jina.ai/" hu))
                                  ",\"pageUrl\":" (json/quote-str hu)
