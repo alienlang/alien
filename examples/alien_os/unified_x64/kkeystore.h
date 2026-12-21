@@ -38,29 +38,8 @@
 #define AOSK_PEND_STAGED            2u
 #define AOSK_PEND_GENESIS_RESERVED  3u
 
-/* Extracted Typed Alien-S V2.1 decision leaves (capstone_v21_leaves.aln). */
-extern i64 cap_ks_op_admit(const u8 *args, u64 len);
-extern i64 cap_aosk_fresh_admit(const u8 *args, u64 len);
-extern i64 cap_hybrid_sig_count(const u8 *args, u64 len);
-extern i64 cap_classical_sig_count(const u8 *args, u64 len);
-
-/* Ring-0 bounce & PQ scratch buffers (zeroed on exit; DMA-protected). */
-extern u8 g_ks_req_buf[4096];
-extern u8 g_ks_rsp_buf[4096];
+/* Ring-0 PQ scratch buffer (zeroed on exit; DMA-protected). */
 extern u8 cap_pq_scratch[65536];
-
-/* Constant-time freestanding AES-256-GCM-SIV (RFC 8452, zero SSE/AVX). */
-int cap_aes256_gcm_siv_seal(const u8 key[32], const u8 nonce[12],
-                            const u8 *aad, u64 aad_len,
-                            const u8 *pt, u64 pt_len,
-                            u8 *ct_out, u8 tag_out[16]);
-int cap_aes256_gcm_siv_open(const u8 key[32], const u8 nonce[12],
-                            const u8 *aad, u64 aad_len,
-                            const u8 *ct, u64 ct_len,
-                            const u8 tag[16], u8 *pt_out);
-
-/* Canonical 112-byte TPM_H_FRESH anchor validator (Section 2.4). */
-int aosk_anchor_wellformed(const u8 a[112]);
 
 /* Initialize root KeystoreCap for init (dom=2) after Stage-1 TPM init. */
 void kkeystore_init_root(u64 aosu1_svn);
@@ -79,8 +58,6 @@ int kkeystore_reap_step(void);
 /* Region-3 SYS_BLK_IO atomic write admission / completion & superblock tracking hooks. */
 int kkeystore_r3_write_admit_locked(u32 lba);
 void kkeystore_r3_write_done_locked(void);
-int kkeystore_r3_write_admit(u32 lba);
-void kkeystore_r3_write_done(void);
 u32 kkeystore_r3_inflight_count(void);
 void kkeystore_r3_on_blk_write(u32 rel_lba, const u8 sec4k[4096]);
 void kkeystore_r3_on_blk_flush(void);
@@ -97,16 +74,8 @@ i64 kkeystore_stage1_verify_sigs(int frame_ok, u64 n_entries, u64 thr_release,
 #ifdef CAPSTONE_W1_TESTS
 /* Wave V2.1-W2/W3 in-guest test & CAP-B4 benchmark runner (unified_test.elf ONLY). */
 void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn);
-void kkeystore_run_v21_genesis_crash_setup(u64 rel_svn);
-void kkeystore_run_v21_gen1_sb_crash_setup(u64 rel_svn);
-int kkeystore_test_r3_tx_write_valid(u32 rel_lba);
-int kkeystore_test_r3_disk_slot_valid(u32 slot_idx);
-u64 kkeystore_test_cur_gen(void);
-void kkeystore_test_reset_bitmap_ready(void);
+u64 kkeystore_test_q(i64 op, i64 arg);
 u64 kkeystore_test_mint_files_cap(u64 fgen);
-u64 kkeystore_test_reap_pending(void);
-u64 kkeystore_test_tx_token(void);
-int kkeystore_test_bitmap_ready(void);
 #endif
 
 #endif

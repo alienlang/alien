@@ -441,9 +441,87 @@
           (if (= act 12) (progn (put-u64! tc 568 12) (put-u64! tc 576 0) (return 12)))
           (return -1))))))
 
-;; Combined test-only TPM leaf definitions (14 leaves).
+;; Part 5: W1 test status formatter and unified CRB+test step.
+(def xa-tpm-test-src-p5 ()
+  '(;; Formats W1 test pass/fail/spike status line into tc[1800..1920) (kind: 0=PASS, 1=FAIL, 2=SPIKE). Returns len.
+    (def ktpm_test_fmt ((tc (slice u8 mut)) (kind i64)) -> i64
+      (if (< (len tc) 2048) (return 0))
+      (let ((p i64 1800))
+        (if (= kind 2)
+          (progn
+            (put-u64! tc p 5424955545154040406) (put-u64! tc (+ p 8) 4428004257772544069)
+            (set! p (+ p 16))
+            (let ((v i64 (load-u64 tc 584)))
+              (if (= v 0) (progn (put! tc p 48) (set! p (+ p 1)))
+                (let ((n i64 0))
+                  (while (!= v 0)
+                    (let* ((q i64 (shr (umulh v -3689348814741910323) 3)) (rem i64 (- v (* q 10))))
+                      (put! tc (+ p n) (+ 48 rem)) (set! n (+ n 1)) (set! v q)))
+                  (let ((l i64 0) (r i64 (- n 1)))
+                    (while (< l r)
+                      (let ((tl i64 (at tc (+ p l))))
+                        (put! tc (+ p l) (at tc (+ p r))) (put! tc (+ p r) tl))
+                      (set! l (+ l 1)) (set! r (- r 1))))
+                  (set! p (+ p n)))))
+            (put! tc p 10) (return (- (+ p 1) 1800))))
+        ;; "V21_W1_TEST_" (12 B) + "PASS " / "FAIL " (5 B)
+        (put-u64! tc p 6079632273302434390) (put-u32! tc (+ p 8) 1599361861)
+        (if (= kind 0)
+          (progn
+            (put-u32! tc (+ p 12) 1397965136) (put! tc (+ p 16) 32) (set! p (+ p 17))
+            (let ((i i64 0))
+              (while (and (< i 48) (!= (at tc (+ 104 i)) 0))
+                (put! tc p (at tc (+ 104 i))) (set! p (+ p 1)) (set! i (+ i 1)))))
+          (progn
+            (put-u32! tc (+ p 12) 1279869254) (put! tc (+ p 16) 32) (set! p (+ p 17))
+            ;; "ktpm_w1_script_fail" (19 B)
+            (put-u64! tc p 6859394959203660907) (put-u64! tc (+ p 8) 7376742740810425203)
+            (put! tc (+ p 16) 97) (put! tc (+ p 17) 105) (put! tc (+ p 18) 108) (set! p (+ p 19))))
+        (put! tc p 10) (return (- (+ p 1) 1800))))
+
+    ;; Prepares CRB mode=2 header for HMAC tx (is_post=0, arg=clen) or maps verify_rsp_hmac result v (is_post=1, arg=v).
+    (def ktpm_test_hmac_io ((tc (slice u8 mut)) (io (slice u8 mut)) (is_post i64) (arg i64)) -> i64
+      (if (or (< (len tc) 2048) (< (len io) 8000)) (return -119))
+      (let ((so i64 (+ 648 (* (bit-and (load-u64 tc 616) 1) 96))))
+        (if (= is_post 0)
+          (progn
+            (put-u64! io 7936 2) (put-u64! io 7952 (load-u64 tc 1952))
+            (put-u64! io 7960 arg) (put-u64! io 7984 0) (return so)))
+        (if (= is_post 2)
+          (progn (put-u32! tc (+ so 8) (load-u64 io 7976)) (return so)))
+        (put-u64! tc 592 (if (= arg 0) 0 (if (= arg -1) -119 (if (= arg -2) -120 arg))))
+        (return (load-u32 tc (+ so 84)))))
+
+    ;; Unified W1 test step combining ktpm_test_run_step, ktpm_test_crb_step, CRB header prep, and formatting.
+    ;; Reads now_ns@tc[1960], frozen@tc[1952]; prepares io[7936..7984) directly before returning 1 (crb_poll).
+    (def ktpm_test_all ((regs (slice u8 mut)) (tc (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (if (or (< (len regs) 4096) (< (len tc) 2048) (< (len io) 8000)) (return 0))
+      (let ((frz i64 (load-u64 tc 1952)))
+        (if (= (load-u64 tc 568) 12)
+          (let ((ca i64 (call-leaf ktpm_test_crb_step regs tc (load-u64 tc 1960))))
+            (if (= ca 0) (return 8))
+            (if (= ca 6) (progn (put-u64! tc 1968 (call-leaf ktpm_test_fmt tc 2)) (return 6)))
+            (if (or (= ca 5) (= ca 7)) (return ca))
+            (put-u64! io 7936 (if (= ca 10) 1 0)) (put-u64! io 7952 frz)
+            (put-u64! io 7960 0) (put-u64! io 7984 0) (return 1)))
+        (let ((act i64 (call-leaf ktpm_test_run_step tc io)))
+          (if (<= act 0) (progn (put-u64! tc 1968 (call-leaf ktpm_test_fmt tc (if (= act 0) 0 1))) (return 0)))
+          (if (= act 1)
+            (progn (put-u64! io 7936 2) (put-u64! io 7952 frz)
+                   (put-u64! io 7960 (load-u64 tc 608)) (put-u64! io 7984 0) (return 1)))
+          (if (= act 12)
+            (let ((ca i64 (call-leaf ktpm_test_crb_step regs tc (load-u64 tc 1960))))
+              (if (= ca 0) (return 8))
+              (if (= ca 6) (progn (put-u64! tc 1968 (call-leaf ktpm_test_fmt tc 2)) (return 6)))
+              (if (or (= ca 5) (= ca 7)) (return ca))
+              (put-u64! io 7936 (if (= ca 10) 1 0)) (put-u64! io 7952 frz)
+              (put-u64! io 7960 0) (put-u64! io 7984 0) (return 1)))
+          (return act))))))
+
+;; Combined test-only TPM leaf definitions (17 leaves).
 (def xa-tpm-test-mod-src ()
-  (append (xa-tpm-test-src-p1) (xa-tpm-test-src-p2) (xa-tpm-test-src-p3) (xa-tpm-test-src-p4)))
+  (append (xa-tpm-test-src-p1) (xa-tpm-test-src-p2) (xa-tpm-test-src-p3)
+          (xa-tpm-test-src-p4) (xa-tpm-test-src-p5)))
 
 ;; Emits the test-only TPM leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
 (def xa-tpm-test-emit (raw wrapper dump) !fs-rw

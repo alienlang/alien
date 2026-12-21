@@ -190,30 +190,66 @@ _Static_assert(U_HEAP == 0x40100000ull && U_HEAP_END == 0x40180000ull &&
                    G_BOOT_INFO_FLAG_CAPSTONE == 1u && G_BOOT_INFO_FLAG_TPM == 4u,
                "Boot/heap constants ABI mismatch with capstone_boot_leaves.aln");
 
-/* Freestanding Typed Alien-S Capstone Kernel leaves (capstone_kcap{,2,3,4}_leaves.aln + capstone_boot_leaves.aln). */
+/* Freestanding Typed Alien-S Capstone Kernel leaves (capstone_kcap{,2,3,4,5,6}_leaves.aln + capstone_boot_leaves.aln). */
 extern i64 kcap_boot_s1_slot_all(const u8 *sec0, i64 slen, u8 *vbuf, i64 vlen, u8 *aosu1, i64 alen);
 extern i64 kcap2_stage1_reset_tables(u8 *c32, i64 clen, u8 *binds, i64 blen, u8 *ctk, i64 klen);
-extern i64 kcap4_s1_boot_fsm(u8 *kcs, i64 klen, u8 *aosu1, i64 alen, u8 *ctx, i64 clen);
-extern i64 kcap4_misc_op(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
-extern i64 kcap4_fsm_step(u8 *kcs, i64 klen, u8 *doms, i64 dlen, u8 *vm, i64 vmlen);
+extern i64 kcap5_misc_op(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
+extern i64 kcap6_s1_boot_fsm(u8 *kcs, i64 klen, u8 *aosu1, i64 alen, u8 *ctx, i64 clen);
+extern i64 kcap6_fsm_step(u8 *kcs, i64 klen, u8 *doms, i64 dlen, u8 *vm, i64 vmlen);
+
+struct kcap_state {
+    volatile u64 health_state, health_dirty, svc_inval_epoch, next_dom_gen;
+    u64 aosu1_svn, floor_svn, multi_caller, wave2_mode;
+    volatile u64 last_pic_exit_status, init_done;
+    volatile i64 init_exit_code;
+    i64 init_slot;
+    volatile i64 deferred_files_slot;
+    volatile u64 deferred_files_requeue_gen;
+    u64 b1_boot_ns, b1_stage1_done_ns;
+    volatile u64 b1_spawn_done_ns, b1_seen_client, b1_logged;
+    i64 b1_s1_us, b1_sp_us, b1_ff_us;
+    u64 next_consent_tid, ev_m_gen;
+    volatile u64 reaper_head, reaper_tail;
+    u64 blk_inflight_r3_write, blk_inflight_r3_lba, blk_inflight_r3_phys, blk_inflight_r3_flush;
+    u64 blk_probe_st[3];
+    /* Extended shared Capstone/NetBroker state (offsets 264..336). */
+    u64 boot_id;
+    u64 next_reply_tok;
+    u64 live_egress_epoch;
+    u64 space_epoch[4];
+    u8 space_needs_reconcile[4];
+    int wave3_mode;
+    int neg_probe_mode;
+    u32 res_pad;
+};
+_Static_assert(sizeof(struct kcap_state) == 336 && offsetof(struct kcap_state, boot_id) == 264 &&
+                   offsetof(struct kcap_state, next_reply_tok) == 272 &&
+                   offsetof(struct kcap_state, live_egress_epoch) == 280 &&
+                   offsetof(struct kcap_state, space_epoch) == 288 &&
+                   offsetof(struct kcap_state, space_needs_reconcile) == 320 &&
+                   offsetof(struct kcap_state, wave3_mode) == 324 &&
+                   offsetof(struct kcap_state, neg_probe_mode) == 328,
+               "kcap_state ABI mismatch with capstone_kcap4/5_leaves.aln / capstone_nb4_leaves.aln");
 
 /* Shared Capstone state & helpers exported by kcapstone.c for knetbroker.c. */
 extern volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
-extern u64 g_boot_id, g_next_reply_tok, g_live_egress_epoch;
-extern u64 g_space_epoch[4];
-extern u8 g_space_needs_reconcile[4];
+extern struct kcap_state kcs;
+#define g_boot_id (kcs.boot_id)
+#define g_next_reply_tok (kcs.next_reply_tok)
+#define g_live_egress_epoch (kcs.live_egress_epoch)
+#define g_space_epoch (kcs.space_epoch)
+#define g_space_needs_reconcile (kcs.space_needs_reconcile)
+#define g_wave3_mode (kcs.wave3_mode)
+#define g_neg_probe_mode (kcs.neg_probe_mode)
 extern u8 g_cap32_tbl[CAP32_LEN];
 extern struct consent_bind g_consent_bind[32];
 extern struct reply_ticket g_tickets[REPLY_TICKET_CAP];
 extern u64 g_ticket_slot_ep[REPLY_TICKET_CAP];
-extern int g_wave3_mode, g_neg_probe_mode;
 
 int cap_dom_is_live_slot(unsigned s);
 int cap_find_live_slot_by_dom_id(u32 dom_id);
 void cap_wake_slot_under_framelock(unsigned s);
 void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks);
-void cap_merge_ticket_pending_prov_locked(unsigned slot, const struct reply_ticket *t);
-u64 cap_ticket_ttl_ns(u32 dst_dom_id, u16 opcode);
 int capstone_afs_store_open(void);
 int capstone_afs_halt_serialized(void);
 int capstone_afs_halted_schedlocked(void);
@@ -227,6 +263,8 @@ void cap_health_finish_advance(int ok);
 
 #ifdef CAPSTONE_W1_TESTS
 extern i64 kcap_test_all_op(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
+extern i64 kcap_test_v21_drv(u8 *kcs_p, i64 klen, u8 *doms_p, i64 dlen, u8 *fc, i64 flen);
+extern i64 kcap_test_v21_loop(u8 *kcs_p, i64 klen, u8 *doms_p, i64 dlen, u8 *fc, i64 flen);
 u32 cap_test_set_health_state(u32 state);
 extern volatile int g_lifecycle_lock_owner;
 /* Wave-3 NetBroker test-only inspection & fault-injection helpers (defined in knetbroker.c

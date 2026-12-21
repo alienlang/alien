@@ -9,23 +9,7 @@
 #include "desktop_hw_guest_leaves.elf.h"
 #include "desktop_hw_hal_leaves.h"
 #include "desktop_hw_isa_leaves.h"
-
-/* ---- Freestanding Alien-compiled Ring-0 decision, compositor & strip kernels (desktop_hw_leaves.o) ---- */
-extern int64_t dhw_aln_ptr_route(const uint8_t *args, uint64_t args_len);
-extern int64_t dhw_aln_layer_allowed(int64_t kind, int64_t layer, int64_t holder, int64_t quarantined);
-extern int64_t dhw_aln_burn_allowed(const uint8_t *args, uint64_t args_len);
-extern int64_t dhw_aln_dag_acquire_ok(int64_t held_max_rank, int64_t hal_held, int64_t next_lock);
-extern int64_t dhw_aln_commit_check(const uint8_t *args, uint64_t args_len);
-extern int64_t dhw_aln_app_fill_rect(uint8_t *fb, uint64_t fb_len, const uint8_t *args, uint64_t args_len);
-extern int64_t dhw_aln_app_blit(uint8_t *fb, uint64_t fb_len, const uint8_t *src, uint64_t src_len,
-                                const uint8_t *args, uint64_t args_len);
-extern int64_t dhw_aln_app_dim_blank(uint8_t *fb, uint64_t fb_len, int64_t mode);
-extern int64_t dhw_aln_draw_text_app(uint8_t *fb, uint64_t fb_len, const uint8_t *targs, uint64_t targs_len,
-                                     const uint8_t *font, uint64_t font_len);
-extern int64_t dhw_aln_paint_strip(uint8_t *fb, uint64_t fb_len, const uint8_t *state, uint64_t state_len,
-                                   const uint8_t *font, uint64_t font_len);
-extern int64_t dhw_aln_verify_strip(const uint8_t *fb, uint64_t fb_len, uint8_t *state, uint64_t state_len,
-                                    const uint8_t *font, uint64_t font_len);
+#include "desktop_hw_r3_leaves.h"
 
 /* ---- Hardware Ring-0 / Ring-3 Isolation Structures ---- */
 typedef struct {
@@ -85,17 +69,8 @@ void serial_emit_fmt(int bank, int64_t kind, const uint64_t *vals, size_t nvals)
 int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0,
                         uint32_t commit_blocked, uint32_t preempt_ticks);
 
-/* ---- Ring-3 apps & 1280x800 Alien compositor dispatch (desktop_hw_guest_r3.c) ---- */
-void ring3_app_alienpic(uint64_t surf_va);
-void ring3_rogue_app_strip(uint64_t strip_gpa);
-void ring3_rogue_app_tpm(uint64_t tpm_gpa);
-void ring3_rogue_app_ss(uint64_t unused);
-void ring3_rogue_app_std(uint64_t unused);
-void ring3_app_write_canary(uint64_t surf_va);
-void ring3_app_read_canary(uint64_t surf_va);
-void ring3_rogue_app_clip(uint64_t surf_va);
-void ring3_rogue_app_commit_blocked(uint64_t surf_va);
-void ring3_rogue_app_hang(uint64_t unused);
+/* ---- Unified Ring-3 .user_text entry & 1280x800 Alien compositor dispatch (desktop_hw_guest_r3.c) ---- */
+void ring3_app_entry(uint64_t packed_arg);
 uint64_t dhw_dispatch_draw_eff(uint64_t kind, uint64_t arg);
 
 /* ---- Freestanding Alien-S guest orchestrator loop (desktop_hw_guest_scens.c) ---- */

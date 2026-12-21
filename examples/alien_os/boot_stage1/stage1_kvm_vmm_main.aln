@@ -5,15 +5,236 @@
 (import stage1_kvm_vmm_elf :as elf)
 (import stage1_kvm_vmm_tpm :as tpm)
 
-(extern-c c-unsetenv-tpm "s1_unsetenv_tpm_path" () -> void)
-(extern-c c-chdir "s1_chdir" ((dir c-str)) -> i32)
-(extern-c c-kvm-open "s1_kvm_open" () -> i32)
-(extern-c c-kvm-close "s1_kvm_close" ((fd i32)) -> void)
-(extern-c c-vm-alloc "s1_vm_alloc" ((kvm-fd i32)) -> c-ptr)
-(extern-c c-vm-ram "s1_vm_ram" ((ctx c-ptr)) -> c-ptr)
-(extern-c c-vm-free "s1_vm_free" ((ctx c-ptr)) -> void)
-(extern-c c-vm-run-free "s1_vm_run_and_free"
-  ((ctx c-ptr) (kvm-fd i32) (entry u64) (ser c-ptr) (ser-cap u32) (crb c-ptr) (meta c-ptr) (us c-ptr)) -> i32)
+(export-c "s1_aln_nvram_load" aln-nvram-load
+  ((data c-ptr) (length c-ptr) (tpm-num u32) (name c-ptr)) -> u32)
+(export-c "s1_aln_nvram_store" aln-nvram-store
+  ((data c-ptr) (length u32) (tpm-num u32) (name c-ptr)) -> u32)
+(export-c "s1_aln_nvram_delete" aln-nvram-delete
+  ((tpm-num u32) (name c-ptr) (must-exist u32)) -> u32)
+
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-chdir "chdir" ((dir c-str)) -> i32)
+(extern-c c-open-nv "s1_open_nv" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-ioctl "s1_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
+(extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-memset "memset" ((dst c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-setitimer "setitimer" ((which i32) (nv c-ptr) (ov c-ptr)) -> i32)
+(extern-c c-install-sigalrm "s1_install_sigalrm" () -> void)
+(extern-c c-timed-out "s1_timed_out" () -> i32)
+(extern-c c-errno-loc "__errno_location" () -> c-ptr)
+(extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
+
+;; Narrow fixnum-safe int to i64.
+(def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; C-ABI callback forwarder for libtpms nvram_loaddata.
+(def aln-nvram-load ((data int) (length int) (tpm-num i64) (name int)) -> i64 !ffi
+  (tpm/nvram-load data length name))
+
+;; C-ABI callback forwarder for libtpms nvram_storedata.
+(def aln-nvram-store ((data int) (length i64) (tpm-num i64) (name int)) -> i64 !ffi
+  (tpm/nvram-store data length name))
+
+;; C-ABI callback forwarder for libtpms nvram_deletename.
+(def aln-nvram-delete ((tpm-num i64) (name int) (must-exist i64)) -> i64 !ffi
+  (tpm/nvram-delete name must-exist))
+
+;; True when mmap returned MAP_FAILED or NULL.
+(def- map-failed? ((p int)) -> bool (or (= p 0) (= p -1) (= p 18446744073709551615)))
+
+;; Read monotonic clock in nanoseconds using caller-owned 16B timespec buffer ts.
+(def- mono-ns ((ts int)) -> int !ffi
+  (c-clock-gettime 1 ts)
+  (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+;; Read big-endian u32 from raw buffer ptr at byte offset off.
+(def- rd-be32-ptr ((p int) (off i64)) -> i64 !ffi
+  (fxor (fxor (fxshl (ffi-read-u8 p off) 24) (fxshl (ffi-read-u8 p (fx+ off 1)) 16))
+        (fxor (fxshl (ffi-read-u8 p (fx+ off 2)) 8) (ffi-read-u8 p (fx+ off 3)))))
+
+;; Open /dev/kvm read-write with O_CLOEXEC, printing [SKIP] diagnostic on error.
+(def- kvm-open () -> i64 (!io !ffi)
+  (let ((fd (as-fx (c-open-nv "/dev/kvm" 524290 0))))
+    (if (fx< fd 0)
+      (let* ((e (as-fx (ffi-read-i32 (c-errno-loc) 0)))
+             (es (ffi-read-cstr (c-strerror e) 128)))
+        (print-err (cat "[SKIP] stage1_kvm_vmm: /dev/kvm unavailable (" (if (stringp es) es "error") ")"))
+        -1)
+      fd)))
+
+;; Write one flat 64-bit kvm_segment descriptor (24B) at sregs+off (is-cs=t for 0x08 code, nil for 0x10 data).
+(def- write-kvm-seg! ((sregs int) (off i64) (is-cs bool)) -> bool !ffi
+  (ffi-write-u64 sregs off 0)
+  (ffi-write-i32 sregs (fx+ off 8) -1)
+  (ffi-write-u16 sregs (fx+ off 12) (if is-cs 8 16))
+  (ffi-write-u8 sregs (fx+ off 14) (if is-cs 11 3))
+  (ffi-write-u8 sregs (fx+ off 15) 1)
+  (ffi-write-u8 sregs (fx+ off 16) 0)
+  (ffi-write-u8 sregs (fx+ off 17) 0)
+  (ffi-write-u8 sregs (fx+ off 18) 1)
+  (ffi-write-u8 sregs (fx+ off 19) (if is-cs 1 0))
+  (ffi-write-u8 sregs (fx+ off 20) 1)
+  (ffi-write-u8 sregs (fx+ off 21) 0)
+  (ffi-write-u8 sregs (fx+ off 22) 0)
+  (ffi-write-u8 sregs (fx+ off 23) 0)
+  t)
+
+;; Configure vCPU 64-bit long-mode sregs (CR3=0x2000, PAE, PE|ET|PG, LME|LMA) and entry RIP.
+(def- setup-long-mode ((vcpu-fd i64) (entry int)) -> bool !ffi
+  (let* ((sregs (ffi-alloc-buf 312))
+         (gok (and (not (= sregs 0)) (fx= (as-fx (c-ioctl vcpu-fd 2167975555 sregs)) 0))))
+    (if (not gok)
+      (progn (if (not (= sregs 0)) (ffi-free-buf sregs 312) nil) nil)
+      (progn
+        (ffi-write-u64 sregs 240 8192)
+        (ffi-write-u64 sregs 248 32)
+        (ffi-write-u64 sregs 224 2147483665)
+        (ffi-write-u64 sregs 264 1280)
+        (write-kvm-seg! sregs 0 t)
+        (write-kvm-seg! sregs 24 nil)
+        (write-kvm-seg! sregs 48 nil)
+        (write-kvm-seg! sregs 72 nil)
+        (write-kvm-seg! sregs 96 nil)
+        (write-kvm-seg! sregs 120 nil)
+        (let ((sok (fx= (as-fx (c-ioctl vcpu-fd 1094233732 sregs)) 0)))
+          (ffi-free-buf sregs 312)
+          (if (not sok)
+            nil
+            (let ((regs (ffi-alloc-buf 144)))
+              (if (= regs 0)
+                nil
+                (progn
+                  (ffi-memset regs 0 144)
+                  (ffi-write-u64 regs 128 entry)
+                  (ffi-write-u64 regs 136 2)
+                  (let ((rok (fx= (as-fx (c-ioctl vcpu-fd 1083223682 regs)) 0)))
+                    (ffi-free-buf regs 144)
+                    rok))))))))))
+
+;; Copy COM1 0x3F8 I/O-OUT bytes from kvm_run into sbuf[slen..scap) and return updated slen.
+(def- copy-io-serial ((sp int) (stride i64) (i i64) (cnt i64) (sbuf int) (slen i64) (scap i64)) -> i64 !ffi
+  (if (or (fx>= i cnt) (fx>= slen scap))
+    slen
+    (progn
+      (ffi-write-u8 sbuf slen (ffi-read-u8 sp (fx* i stride)))
+      (copy-io-serial sp stride (fx+ i 1) cnt sbuf (fx+ slen 1) scap))))
+
+;; Handle one KVM_EXIT_MMIO access inside TPM 2.0 CRB [0xFED40000..0xFED41000); returns t to continue.
+(def- handle-crb-mmio ((run int) (crb int) (rsp-tmp int)) -> bool !ffi
+  (let* ((addr (ffi-read-u64 run 32))
+         (mlen (as-fx (ffi-read-u32 run 48)))
+         (is-wr (not (fx= (ffi-read-u8 run 52) 0))))
+    (if (or (fx< mlen 1) (fx> mlen 8) (< addr 4275306496) (> (- addr 4275306496) (fx- 4096 mlen)))
+      nil
+      (let ((off (as-fx (- addr 4275306496))))
+        (if (not is-wr)
+          (progn (c-memcpy (ffi-ptr-add run 40) (ffi-ptr-add crb off) mlen) t)
+          (progn
+            (c-memcpy (ffi-ptr-add crb off) (ffi-ptr-add run 40) mlen)
+            (if (and (fx= off 76) (fx= mlen 4) (fx= (ffi-read-u32 crb 76) 1))
+              (let* ((data-p (ffi-ptr-add crb 128))
+                     (clen (rd-be32-ptr crb 130))
+                     (rlen (if (and (fx>= clen 10) (fx<= clen 3968))
+                             (tpm/tpm-process-raw data-p clen rsp-tmp 3968)
+                             -1)))
+                (c-memset data-p 0 3968)
+                (if (and (fx>= rlen 10) (fx<= rlen 3968) (fx= (rd-be32-ptr rsp-tmp 2) rlen))
+                  (progn
+                    (c-memcpy data-p rsp-tmp rlen)
+                    (ffi-write-i32 crb 68 0))
+                  (ffi-write-i32 crb 68 1))
+                (ffi-write-i32 crb 76 0))
+              nil)
+            t))))))
+
+;; Execute KVM_RUN loop up to 200,000 exits; returns (cons halted slen).
+(def- kvm-run-loop ((vcpu-fd i64) (run int) (run-sz i64) (crb int) (rsp-tmp int)
+                    (sbuf int) (scap i64) (slen i64) (iters i64)) -> (pair bool i64) !ffi
+  (if (or (fx>= iters 200000) (not (fx= (as-fx (c-timed-out)) 0))
+          (fx< (as-fx (c-ioctl vcpu-fd 44672 0)) 0))
+    (cons nil slen)
+    (let ((reason (as-fx (ffi-read-u32 run 8))))
+      (cond
+        ((fx= reason 5) (cons t slen))
+        ((fx= reason 2)
+         (let* ((dir (ffi-read-u8 run 32))
+                (sz (ffi-read-u8 run 33))
+                (port (ffi-read-u16 run 34))
+                (cnt (as-fx (ffi-read-u32 run 36)))
+                (doff (ffi-read-u64 run 40))
+                (nslen (if (and (not (= sbuf 0)) (fx= dir 1) (fx= port 1016)
+                                (fx>= sz 1) (fx>= cnt 1)
+                                (<= doff run-sz) (<= (* sz cnt) (- run-sz doff)))
+                         (copy-io-serial (ffi-ptr-add run (as-fx doff)) sz 0 cnt sbuf slen scap)
+                         slen)))
+           (kvm-run-loop vcpu-fd run run-sz crb rsp-tmp sbuf scap nslen (fx+ iters 1))))
+        ((fx= reason 6)
+         (if (handle-crb-mmio run crb rsp-tmp)
+           (kvm-run-loop vcpu-fd run run-sz crb rsp-tmp sbuf scap slen (fx+ iters 1))
+           (cons nil slen)))
+        (t (cons nil slen))))))
+
+;; Result of vm-run-and-free: halt status, captured serial byte length, and elapsed microseconds.
+(struct VmOut (ok bool) (slen i64) (us f64))
+
+;; Bind guest RAM, create vCPU, execute Stage 1 guest under 10s SIGALRM watchdog, and tear down VM.
+(def- vm-run-and-free ((vm-fd i64) (ram int) (kvm-fd i64) (entry int) (crb int) (sbuf int) (scap i64))
+  -> VmOut !ffi
+  (let* ((reg (ffi-alloc-buf 32))
+         (m-ok (if (= reg 0)
+                 nil
+                 (progn
+                   (ffi-memset reg 0 32)
+                   (ffi-write-u64 reg 16 4194304)
+                   (ffi-write-u64 reg 24 ram)
+                   (let ((rc (as-fx (c-ioctl vm-fd 1075883590 reg))))
+                     (ffi-free-buf reg 32)
+                     (fx>= rc 0))))))
+    (if (not m-ok)
+      (progn (c-munmap ram 4194304) (c-close vm-fd) (make-VmOut nil 0 0.0))
+      (let* ((vcpu-fd (as-fx (c-ioctl vm-fd 44609 0)))
+             (run-sz (if (fx>= vcpu-fd 0) (as-fx (c-ioctl kvm-fd 44548 0)) -1))
+             (run (if (fx> run-sz 0) (c-mmap 0 run-sz 3 1 vcpu-fd 0) -1)))
+        (if (or (fx< vcpu-fd 0) (fx<= run-sz 0) (map-failed? run) (not (setup-long-mode vcpu-fd entry)))
+          (progn
+            (if (and (not (map-failed? run)) (fx> run-sz 0)) (c-munmap run run-sz) nil)
+            (if (fx>= vcpu-fd 0) (c-close vcpu-fd) nil)
+            (c-munmap ram 4194304)
+            (c-close vm-fd)
+            (make-VmOut nil 0 0.0))
+          (let* ((rsp-tmp (ffi-alloc-buf 3968))
+                 (ts (ffi-alloc-buf 16))
+                 (itv (ffi-alloc-buf 32))
+                 (ztv (ffi-alloc-buf 32)))
+            (c-memset crb 0 4096)
+            (c-memset ztv 0 32)
+            (ffi-write-i64 itv 0 0)
+            (ffi-write-i64 itv 8 100000)
+            (ffi-write-i64 itv 16 10)
+            (ffi-write-i64 itv 24 0)
+            (c-install-sigalrm)
+            (let* ((t0 (mono-ns ts))
+                   (_arm (c-setitimer 0 itv 0))
+                   (res (if (or (= rsp-tmp 0) (= ts 0) (= itv 0) (= ztv 0))
+                          (cons nil 0)
+                          (kvm-run-loop vcpu-fd run run-sz crb rsp-tmp sbuf scap 0 0)))
+                   (_dis (c-setitimer 0 ztv 0))
+                   (t1 (mono-ns ts))
+                   (us (f64/ (f64 (- t1 t0)) 1000.0))
+                   (ok (and (car res) (fx= (as-fx (c-timed-out)) 0))))
+              (if (not (= rsp-tmp 0)) (ffi-free-buf rsp-tmp 3968) nil)
+              (if (not (= ts 0)) (ffi-free-buf ts 16) nil)
+              (if (not (= itv 0)) (ffi-free-buf itv 32) nil)
+              (if (not (= ztv 0)) (ffi-free-buf ztv 32) nil)
+              (c-munmap run run-sz)
+              (c-close vcpu-fd)
+              (c-munmap ram 4194304)
+              (c-close vm-fd)
+              (make-VmOut ok (cdr res) us))))))))
 
 ;; Verify all bytes in CRB data buffer [128..4096) are zero (SPINE-9 (n)).
 (def- crb-data-zero-p ((crb int) (off i64)) -> bool !ffi
@@ -93,40 +314,38 @@
                         (tpm/tpm-provision-ctr-boot 20971521 (if (fx> use-fl 0) use-fl 1)))))
         (if (not prov-ok)
           (progn (tpm/tpm-terminate) fail-res)
-          (let ((vm-ctx (c-vm-alloc kvm-fd)))
-            (if (ffi-ptr-null? vm-ctx)
-              (progn (tpm/tpm-terminate) fail-res)
-              (let* ((ram (c-vm-ram vm-ctx))
-                     (entry (elf/load-guest-elf img ram)))
+          (let* ((vm-fd (as-fx (c-ioctl kvm-fd 44545 0)))
+                 (ram (if (fx>= vm-fd 0) (c-mmap 0 4194304 3 34 -1 0) -1)))
+            (if (or (fx< vm-fd 0) (map-failed? ram))
+              (progn
+                (if (fx>= vm-fd 0) (c-close vm-fd) nil)
+                (tpm/tpm-terminate)
+                fail-res)
+              (let ((entry (elf/load-guest-elf img ram)))
                 (if (fx< entry 0)
-                  (progn (c-vm-free vm-ctx) (tpm/tpm-terminate) fail-res)
+                  (progn (c-munmap ram 4194304) (c-close vm-fd) (tpm/tpm-terminate) fail-res)
                   (let* ((_pt (elf/init-long-mode-pt ram))
                          (_bm (elf/populate-boot-media
                                 ram tamper-ma tamper-both tamper-conflict tamper-rb tamper-ho
                                 tamper-dup-sec m5-mode custom-ma custom-mb rel-svn))
                          (sbuf (ffi-alloc-buf 512))
-                         (crbbuf (ffi-alloc-buf 4096))
-                         (meta (ffi-alloc-buf 16))
-                         (usbuf (ffi-alloc-buf 8)))
-                    (if (or (= sbuf 0) (= crbbuf 0) (= meta 0) (= usbuf 0))
+                         (crbbuf (ffi-alloc-buf 4096)))
+                    (if (or (= sbuf 0) (= crbbuf 0))
                       (progn
                         (if (not (= sbuf 0)) (ffi-free-buf sbuf 512) nil)
                         (if (not (= crbbuf 0)) (ffi-free-buf crbbuf 4096) nil)
-                        (if (not (= meta 0)) (ffi-free-buf meta 16) nil)
-                        (if (not (= usbuf 0)) (ffi-free-buf usbuf 8) nil)
-                        (c-vm-free vm-ctx)
+                        (c-munmap ram 4194304)
+                        (c-close vm-fd)
                         (tpm/tpm-terminate)
                         fail-res)
-                      (let* ((_rc (c-vm-run-free vm-ctx kvm-fd entry sbuf 511 crbbuf meta usbuf))
-                             (ok0 (not (fx= (ffi-read-u32 meta 0) 0)))
+                      (let* ((rv (vm-run-and-free vm-fd ram kvm-fd entry crbbuf sbuf 511))
+                             (ok0 (VmOut-ok rv))
                              (crb-z (if ok0 (crb-data-zero-p crbbuf 128) nil))
-                             (slen (ffi-read-u32 meta 4))
-                             (us (ffi-read-f64 usbuf 0))
+                             (slen (VmOut-slen rv))
+                             (us (VmOut-us rv))
                              (ser (if (fx> slen 0) (ffi-read-str sbuf slen) ""))
                              (_f1 (ffi-free-buf sbuf 512))
                              (_f1b (ffi-free-buf crbbuf 4096))
-                             (_f2 (ffi-free-buf meta 16))
-                             (_f3 (ffi-free-buf usbuf 8))
                              (ok1 (if clean-shutdown
                                     (if (tpm/tpm-shutdown-clear) ok0 nil)
                                     ok0))
@@ -205,7 +424,7 @@
 ;; K11: Multi-reboot /dev/kvm + callback-backed persistent libtpms NV (CTR-BOOT) power-cut soak across 5 boots.
 (def- run-soak-reboots ((kvm-fd i64) (img str)) -> i64 (!io !ffi)
   (let ((ctr-idx 20971521))
-    (c-unsetenv-tpm)
+    (c-unsetenv "TPM_PATH")
     (tpm/tpm-set-power-cut 0)
     (tpm/tpm-reset-cuts)
     (let ((ctr1 (soak-provision-nv ctr-idx)))
@@ -325,10 +544,10 @@
         (cond
           ((null img)
            (progn (print-err (cat "failed to read guest ELF: " (cli/VmmCli-guest-path cfg))) 1))
-          ((and (cli/VmmCli-has-state-dir cfg) (not (fx= (c-chdir (cli/VmmCli-state-dir cfg)) 0)))
-           1)
+          ((and (cli/VmmCli-has-state-dir cfg) (not (fx= (as-fx (c-chdir (cli/VmmCli-state-dir cfg))) 0)))
+           (progn (print-err "chdir failed") 1))
           (t
-           (let ((kvm-fd (c-kvm-open)))
+           (let ((kvm-fd (kvm-open)))
              (if (fx< kvm-fd 0)
                77
                (let ((rc (cond
@@ -336,5 +555,5 @@
                            ((fx> (cli/VmmCli-bench-n cfg) 0)
                             (run-bench kvm-fd img (cli/VmmCli-bench-n cfg)))
                            (t (run-single kvm-fd img cfg)))))
-                 (c-kvm-close kvm-fd)
+                 (c-close kvm-fd)
                  rc)))))))))

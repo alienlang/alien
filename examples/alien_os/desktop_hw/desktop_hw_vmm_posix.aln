@@ -5,11 +5,11 @@
   (export get-errno now-ns now-ns-into close-fd path-exists? open-dir open-kvm-dev validate-safe-dir
           read-reg-nofollow read-exact-nofollow blk-load-at atomic-write-at
           write-ppm-p6 write-stdout-raw err-str unlink-at raise-sigalrm
-          sock-accept! sock-read! sock-send-all! sock-bind-in-dir!)
+          sock-accept! sock-read! sock-send-all! sock-bind-in-dir! openat-excl write-all-fd)
 
-  (extern-c c-openat-nv "dhw_openat_nv" ((dirfd i32) (path c-str) (kind i32) (err-out c-ptr)) -> i32)
-  (extern-c c-fstat-info "dhw_fstat_info" ((fd i32) (sz-out c-ptr) (err-out c-ptr)) -> i32)
-  (extern-c c-lstat-exists "dhw_lstat_exists" ((path c-str)) -> i32)
+  (extern-c c-openat4 "dhw_openat4" ((dirfd i32) (path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-lstat "lstat" ((path c-str) (st c-ptr)) -> i32)
   (extern-c c-socket "socket" ((dom i32) (ty i32) (proto i32)) -> i32)
   (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (alen u32)) -> i32)
   (extern-c c-listen "listen" ((fd i32) (backlog i32)) -> i32)
@@ -59,7 +59,55 @@
 
   ;; Return true when path exists via lstat (does not follow symlinks).
   (def path-exists? ((path str)) -> bool !ffi
-    (and (fx> (len path) 0) (not (fx= (c-lstat-exists path) 0))))
+    (if (fx= (len path) 0)
+      nil
+      (let* ((st (ffi-alloc-buf 144))
+             (ok (and (not (= st 0)) (fx= (c-lstat path st) 0))))
+        (if (not (= st 0)) (ffi-free-buf st 144) nil)
+        ok)))
+
+  ;; Open path relative to dirfd (or AT_FDCWD when dirfd < 0) with kind-selected flags; returns (cons fd errno).
+  (def- openat-kind ((dirfd i64) (path str) (kind i64)) -> (pair i64 i64) !ffi
+    (if (fx= (len path) 0)
+      (cons -1 22)
+      (let* ((dfd (if (fx< dirfd 0) -100 dirfd))
+             (fl (cond
+                   ((fx= kind 1) 657410)
+                   ((fx= kind 2) 720896)
+                   ((fx= kind 3) 655553)
+                   ((fx= kind 4) 655937)
+                   ((fx= kind 5) 524290)
+                   (t 655360)))
+             (md (if (or (fx= kind 3) (fx= kind 4)) 384 0))
+             (fd (c-openat4 dfd path fl md)))
+        (if (fx< fd 0) (cons -1 (get-errno)) (cons fd 0)))))
+
+  ;; Open exclusive 0600 file at dirfd/path with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC.
+  (def openat-excl ((dirfd i64) (path str)) -> i64 !ffi
+    (car (openat-kind dirfd path 3)))
+
+  ;; Inspect open fd via fstat: returns (vec kind size errno) where kind is -1=err, 0=other, 1=reg, 2=safe-dir.
+  (def- fstat-info ((fd i64)) -> (vec int) !ffi
+    (let ((st (ffi-alloc-buf 144)))
+      (cond
+        ((= st 0) (vec -1 0 12))
+        ((not (fx= (c-fstat fd st) 0))
+         (let ((e (get-errno)))
+           (ffi-free-buf st 144)
+           (vec -1 0 e)))
+        (t
+         (let* ((mode (ffi-read-u32 st 24))
+                (uid (ffi-read-u32 st 28))
+                (sz (ffi-read-i64 st 48))
+                (ft (fxand mode 61440)))
+           (ffi-free-buf st 144)
+           (cond
+             ((fx= ft 32768) (if (< sz 0) (vec 0 0 0) (vec 1 sz 0)))
+             ((fx= ft 16384)
+              (if (and (= uid (c-geteuid)) (fx= (fxand mode 18) 0))
+                (vec 2 0 0)
+                (vec 0 0 0)))
+             (t (vec 0 0 0))))))))
 
   ;; Unlink entry name relative to dirfd when both are valid.
   (def unlink-at ((dirfd i64) (name str)) -> bool !ffi
@@ -71,30 +119,19 @@
 
   ;; Open directory path with O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC; returns fd or -errno.
   (def open-dir ((dir str)) -> i64 !ffi
-    (let* ((eb (ffi-alloc-buf 4))
-           (fd (c-openat-nv -1 dir 2 eb))
-           (e (ffi-read-i32 eb 0)))
-      (ffi-free-buf eb 4)
-      (if (fx< fd 0) (fx- 0 (if (fx> e 0) e 1)) fd)))
+    (let ((r (openat-kind -1 dir 2)))
+      (if (fx< (car r) 0) (fx- 0 (if (fx> (cdr r) 0) (cdr r) 1)) (car r))))
 
   ;; Open KVM device node with O_RDWR|O_CLOEXEC (kind=5); returns (cons fd errno).
   (def open-kvm-dev ((dev str)) -> (pair i64 i64) !ffi
-    (let* ((eb (ffi-alloc-buf 4))
-           (fd (c-openat-nv -1 dev 5 eb))
-           (e (ffi-read-i32 eb 0)))
-      (ffi-free-buf eb 4)
-      (cons fd e)))
+    (openat-kind -1 dev 5))
 
   ;; Validate path is a real directory owned by current euid and not group/world-writable; returns fd or -1.
   (def validate-safe-dir ((path str)) -> i64 !ffi
     (if (fx= (len path) 0)
       -1
-      (let* ((eb (ffi-alloc-buf 4))
-             (sb (ffi-alloc-buf 8))
-             (fd (c-openat-nv -1 path 2 eb))
-             (ok (if (fx>= fd 0) (fx= (c-fstat-info fd sb eb) 2) nil)))
-        (ffi-free-buf eb 4)
-        (ffi-free-buf sb 8)
+      (let* ((fd (car (openat-kind -1 path 2)))
+             (ok (if (fx>= fd 0) (= (at (fstat-info fd) 0) 2) nil)))
         (if ok fd (progn (close-fd fd) -1)))))
 
   ;; Bind and listen on an anchored AF_UNIX socket inside validated directory fd dfd; returns lfd or -1.
@@ -143,21 +180,20 @@
           ((and (< w 0) (fx= (get-errno) 4)) (write-all-loop fd buf off n))
           (t -1)))))
 
+  ;; Write all n bytes from buf to fd retrying on EINTR; returns 0 on success else -1.
+  (def write-all-fd ((fd i64) (buf int) (n i64)) -> i64 !ffi
+    (write-all-loop fd buf 0 n))
+
   ;; Read regular file with O_NOFOLLOW up to max-sz bytes; returns (cons size-or-neg errno).
   (def read-reg-nofollow ((path str) (buf int) (max-sz i64)) -> (pair int i64) !ffi
-    (let* ((eb (ffi-alloc-buf 4))
-           (sb (ffi-alloc-buf 8))
-           (fd (c-openat-nv -1 path 0 eb)))
+    (let* ((r (openat-kind -1 path 0))
+           (fd (car r)))
       (if (fx< fd 0)
-        (let ((e (ffi-read-i32 eb 0)))
-          (ffi-free-buf eb 4)
-          (ffi-free-buf sb 8)
-          (cons -2 e))
-        (let* ((kind (c-fstat-info fd sb eb))
-               (sz (ffi-read-u64 sb 0)))
-          (ffi-free-buf eb 4)
-          (ffi-free-buf sb 8)
-          (if (or (not (fx= kind 1)) (> sz max-sz))
+        (cons -2 (cdr r))
+        (let* ((st (fstat-info fd))
+               (kind (at st 0))
+               (sz (at st 1)))
+          (if (or (not (= kind 1)) (> sz max-sz))
             (progn (c-close fd) (cons -1 0))
             (let* ((sz-fx (if (fixnump sz) sz 0))
                    (rc (if (fx> sz-fx 0) (read-all-loop fd buf 0 sz-fx) 0)))
@@ -173,22 +209,18 @@
   (def blk-load-at ((dirfd i64) (base str) (buf int) (max-bytes i64)) -> i64 !ffi
     (if (fx< dirfd 0)
       -1
-      (let* ((eb (ffi-alloc-buf 4))
-             (sb (ffi-alloc-buf 8))
-             (fd (c-openat-nv dirfd base 1 eb)))
+      (let* ((r (openat-kind dirfd base 1))
+             (fd (car r)))
         (if (fx< fd 0)
-          (let ((e (ffi-read-i32 eb 0)))
-            (ffi-free-buf eb 4)
-            (ffi-free-buf sb 8)
+          (let ((e (cdr r)))
             (if (fx= e 2) 0 (fx- 0 (fx+ 100 (if (fx> e 0) e 1)))))
-          (let* ((kind (c-fstat-info fd sb eb))
-                 (fe (ffi-read-i32 eb 0))
-                 (sz (ffi-read-u64 sb 0)))
-            (ffi-free-buf eb 4)
-            (ffi-free-buf sb 8)
+          (let* ((st (fstat-info fd))
+                 (kind (at st 0))
+                 (sz (at st 1))
+                 (fe (let ((x (at st 2))) (if (fixnump x) x 1))))
             (cond
-              ((fx< kind 0) (c-close fd) (fx- 0 (fx+ 100 (if (fx> fe 0) fe 1))))
-              ((or (not (fx= kind 1)) (> sz max-bytes) (not (= (mod sz 512) 0)))
+              ((< kind 0) (c-close fd) (fx- 0 (fx+ 100 (if (fx> fe 0) fe 1))))
+              ((or (not (= kind 1)) (> sz max-bytes) (not (= (mod sz 512) 0)))
                (c-close fd) -1)
               (t
                (let* ((sz-fx (if (fixnump sz) sz 0))
@@ -201,9 +233,7 @@
     (if (or (fx< dirfd 0) (fx= (len base) 0))
       nil
       (let* ((tmp (cat base ".tmp." (str (c-getpid)) "." (str seq)))
-             (eb (ffi-alloc-buf 4))
-             (fd (c-openat-nv dirfd tmp 3 eb)))
-        (ffi-free-buf eb 4)
+             (fd (car (openat-kind dirfd tmp 3))))
         (if (fx< fd 0)
           nil
           (let* ((wrc (write-all-loop fd buf 0 nbytes))
@@ -216,10 +246,8 @@
 
   ;; Write a binary P6 PPM header + RGB buffer to path with O_NOFOLLOW|O_CREAT|O_TRUNC 0600.
   (def write-ppm-p6 ((path str) (hdr str) (rgb int) (rlen i64)) -> bool !ffi
-    (let* ((eb (ffi-alloc-buf 4))
-           (fd (c-openat-nv -1 path 4 eb))
+    (let* ((fd (car (openat-kind -1 path 4)))
            (hlen (len hdr)))
-      (ffi-free-buf eb 4)
       (if (fx< fd 0)
         nil
         (let* ((hbuf (ffi-alloc-buf hlen))
