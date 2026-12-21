@@ -1488,7 +1488,7 @@
                               ir-pp1))
                     (ir-pp (if (and (xa-cmod-o2-p cmod1) (not leaf-cabi-p) (not dt-unsafe) (not has-eh)
                                     (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "loop-opt"))
-                             (xa-be-x64-dedup-tail-blks ir-pp2 fn-lbl)
+                             (xa-be-x64-dedup-tail-jcc ir-pp2 fn-lbl)
                              ir-pp2)))
                (if (and noguard-p (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size")))
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
@@ -2426,7 +2426,11 @@
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (case op
         ((135 261)
-         (let ((hit (xa-be-x64-pp-i32-inc-try xs lt-m ref-m has-ind no-mv-ret-p)))
+         (let* ((h0 (xa-be-x64-pp-i32-inc-try xs lt-m ref-m has-ind no-mv-ret-p))
+                (hit (if (or (not (null h0)) (not (fx= op 261))) h0
+                       (let ((d (nth 1 ins)))
+                         (if (or (fx= d 4) (fx= d 5)) nil
+                           (xa-be-x64-pp-i32-straddle-try d (list 135 d (nth 2 ins) (nth 3 ins)) r1 6 nil lt-m ref-m has-ind no-mv-ret-p lv-ctx))))))
            (cond
              ((not (null hit))
               (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx
@@ -2443,7 +2447,11 @@
              (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg)))))
         (120
          (let* ((d0 (xa-be-x64-pp-i32-dec-try xs lt-m no-mv-ret-p))
-                (hit (if (not (null d0)) d0 (xa-be-x64-pp-i32-inc-idx-try xs lt-m ref-m has-ind no-mv-ret-p lv-ctx))))
+                (d1 (if (not (null d0)) d0 (xa-be-x64-pp-i32-inc-idx-try xs lt-m ref-m has-ind no-mv-ret-p lv-ctx)))
+                (hit (if (not (null d1)) d1
+                       (let ((d (nth 1 ins)))
+                         (if (or (fx= d 4) (fx= d 5)) nil
+                           (xa-be-x64-pp-i32-straddle-try d (list 42 d (nth 2 ins) (nth 3 ins) (xa-idx-disp ins)) r1 6 nil lt-m ref-m has-ind no-mv-ret-p lv-ctx))))))
            (cond
              ((not (null hit))
               (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx

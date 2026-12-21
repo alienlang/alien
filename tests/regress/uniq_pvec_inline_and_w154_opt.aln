@@ -1,0 +1,220 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; Regression for !T unique-param small-leaf inlining, frameless primitive-vector stores across x86-64/AArch64,
+;; inline 64-byte u8-vec-copy register preservation, dominated l.ult/cold-call-arm/cold-sinking passes,
+;; sext32->zext32 negative-i32 soundness, and straddled i32 addl/jo overflow checks.
+
+;; Small !i64-vec leaf exercising !T inlining and frameless hot-path store.
+(def set-i64-leaf ((v !i64-vec) (idx i64) (val i64)) -> !i64-vec
+  (i64-vec-set v idx val))
+
+;; Small !u8-vec leaf exercising !T inlining and frameless hot-path store.
+(def set-u8-leaf ((v !u8-vec) (idx i64) (b i64)) -> !u8-vec
+  (u8-vec-set v idx b))
+
+;; Small !f64-vec leaf exercising !T inlining and counted-frame shrink-wrap.
+(def set-f64-leaf ((v !f64-vec) (idx i64) (x f64)) -> !f64-vec
+  (f64-vec-set v idx x))
+
+;; Two-arg helper testing duplicate-var aliasing defense when callee performs FBIP update on one arg.
+(def- alias-update-and-read ((a i64-vec) (b i64-vec) (idx i64)) -> (values i64-vec i64)
+  (let ((a1 (i64-vec-set a idx (fx+ (i64-vec-ref b idx) 10))))
+    (values a1 (i64-vec-ref b idx))))
+
+;; Cold helper called from the slow arm of a loop diamond to exercise cold-call-arm marking and cold sinking.
+(def- slow-bump ((v !i64-vec) (k i64)) -> !i64-vec
+  (i64-vec-set v 0 (fx+ (i64-vec-ref v 0) (fx+ k 100))))
+
+;; Loop updating a unique !i64-vec through an inlined !T leaf with a rare slow-call diamond arm.
+(def- test-uniq-loop ((v !i64-vec) (i i64) (n i64) (acc i64)) -> (values i64-vec i64)
+  (if (fx>= i n)
+    (values v acc)
+    (let* (((v1 !i64-vec) (if (fx= (fxand i 63) 63) (slow-bump v i) (set-i64-leaf v (fxand i 7) (fx+ i acc))))
+           (rd (i64-vec-ref v1 (fxand i 7))))
+      (test-uniq-loop v1 (fx+ i 1) n (fx+ acc (fxand rd 255))))))
+
+;; Stress u8-vec-copy across 1..1220 B (including exact 64 B fast path) with 8 live loop accumulators.
+(def- copy-live-loop ((src u8-vec) (dst !u8-vec) (n i64) (it i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (if (fx<= it 0)
+    (fx+ (fx+ a b) (fx+ c d))
+    (let* (((d1 !u8-vec) (set-u8-leaf dst 0 (fxxor (u8-vec-ref src 0) 255)))
+           ((d2 !u8-vec) (u8-vec-copy d1 0 src 0 n))
+           (b0 (u8-vec-ref d2 0))
+           (b1 (u8-vec-ref d2 (fx- n 1))))
+      (copy-live-loop src d2 n (fx- it 1) (fx+ a b0) (fx+ b b1) (fx+ c n) (fx+ d it)))))
+
+;; Exercise u8-vec-copy at lengths below, equal to, and above 64 bytes.
+(def- test-u8-copies () -> i64
+  (let* ((src (u8-vec-make 1280 0))
+         (src1 (u8-vec-set (u8-vec-set (u8-vec-set src 0 37) 63 91) 1219 143)))
+    (fx+ (fx+ (copy-live-loop src1 (u8-vec-make 1280 0) 1 4 1 2 3 4)
+              (copy-live-loop src1 (u8-vec-make 1280 0) 7 4 5 6 7 8))
+      (fx+ (fx+ (copy-live-loop src1 (u8-vec-make 1280 0) 33 4 9 10 11 12)
+                (copy-live-loop src1 (u8-vec-make 1280 0) 64 16 13 14 15 16))
+        (fx+ (copy-live-loop src1 (u8-vec-make 1280 0) 65 4 17 18 19 20)
+             (copy-live-loop src1 (u8-vec-make 1280 0) 1220 6 21 22 23 24))))))
+
+;; Verify sext32->zext32 soundness on negative i32 elements, K!=0 indexed offsets, and constant-eq demotion.
+(def- test-sext-zext-soundness () -> i64
+  (let* ((v (i32-vec-make 8 0))
+         (v1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set v 0 -1) 1 -2147483648) 2 7) 3 -1))
+         (x0 (i32-vec-ref v1 0))
+         (x1 (i32-vec-ref v1 1))
+         (x2 (i32-vec-ref v1 2))
+         (x3 (i32-vec-ref v1 3))
+         ;; Negative index -1 + 2 = 1 must legally read v1[1] = -2147483648, never treat x0 as 0xffffffff!
+         (k2 (i32-vec-ref v1 (fx+ x0 2)))
+         ;; Negative index -1 on i32-vec-ref wraps to last element v1[7] = 0.
+         (wrap (i32-vec-ref v1 x0))
+         ;; Separate negative loads whose sole use is constant eq/ne in [0, 2^31-1] so sext->zext actively fires!
+         (dn0 (i32-vec-ref v1 0))
+         (dn1 (i32-vec-ref v1 1))
+         (deq0 (if (fx= dn0 7) 0 16))
+         (deq1 (if (fx= dn1 0) 0 32))
+         ;; Equality comparisons on negative i32 values.
+         (eq1 (if (fx= x0 x3) 1 0))
+         (eq2 (if (fx= x0 -1) 2 0))
+         (eq3 (if (fx= x1 -2147483648) 4 0))
+         (eq4 (if (fx= x2 7) 8 0)))
+    (fx+ (fx+ (if (fx= k2 -2147483648) 100 0) (if (fx= wrap 0) 200 0))
+      (fx+ (fx+ (fx+ eq1 eq2) (fx+ eq3 eq4)) (fx+ deq0 deq1)))))
+
+;; Non-inline allocating helper exercising cmp-sink safepoint barrier (Rule P1).
+(def- alloc-barrier ((n i64)) -> i64
+  (let ((xs (list n (fx+ n 1) (fx+ n 2))))
+    (fx+ (car xs) (cadr xs))))
+
+;; H1 regression: self tail-call looping back to block 0 on `(and (fx>= i 0) (fx< i lim))` while exiting with negative `i`.
+(def- h1-self-tc ((v i32-vec) (i i64) (acc i64)) -> i64
+  (let ((n (i32-vec-len v)))
+    (cond
+      ((and (fx>= i 0) (fx< i n))
+       (h1-self-tc v (fx- i 3) (fx+ acc (i32-vec-ref v i))))
+      ((fx< i 0) (fx+ acc (fx- 0 i)))
+      (t acc))))
+
+;; Multi-pred ult-dom join + string +6 length + safepoint cmp-sink check.
+(def- test-ult-dom-and-safepoint ((v i32-vec) (s str) (i i64) (flag bool)) -> i64
+  (let* ((sl (string-length s))
+         (c0 (fx< i sl))
+         (b0 (alloc-barrier i))
+         (r0 (if c0 (fx+ b0 sl) b0))
+         (m0
+           (cond
+             (flag
+              (if (and (fx>= i 0) (fx< i (i32-vec-len v))) (i32-vec-ref v i) -1))
+             ((and (fx>= i 0) (fx< i (i32-vec-len v)))
+              (fx+ (i32-vec-ref v i) 1))
+             (t -1)))
+         (m1 (if (and (fx>= i 0) (fx< i (i32-vec-len v))) (i32-vec-ref v i) 0)))
+    (fx+ (fx+ r0 m0) m1)))
+
+;; Large >256-insn multi-branch function exercising x86-64 dedup-tail-jcc and AArch64 dedup-tail-blks on conditional jumps.
+(def- dedup-jcc-kernel ((v i64-vec) (k i64) (flag bool)) -> i64
+  (let ((n (i64-vec-len v)))
+    (cond
+      ((fx= k 0) (if flag (fx+ (i64-vec-ref v 0) n) (fx+ (i64-vec-ref v 1) 1)))
+      ((fx= k 1) (if flag (fx+ (i64-vec-ref v 0) n) (fx+ (i64-vec-ref v 1) 1)))
+      ((fx= k 2) (if (not flag) (fx+ (i64-vec-ref v 2) n) (fx+ (i64-vec-ref v 3) 2)))
+      ((fx= k 3) (if (not flag) (fx+ (i64-vec-ref v 2) n) (fx+ (i64-vec-ref v 3) 2)))
+      ((fx= k 4) (if flag (fx+ (i64-vec-ref v 0) n) (fx+ (i64-vec-ref v 1) 1)))
+      ((fx= k 5) (if (not flag) (fx+ (i64-vec-ref v 2) n) (fx+ (i64-vec-ref v 3) 2)))
+      ((fx= k 6) (if (fx> n 2) (fx+ (i64-vec-ref v 0) 7) (fx+ (i64-vec-ref v 1) 9)))
+      ((fx= k 7) (if (fx> n 2) (fx+ (i64-vec-ref v 0) 7) (fx+ (i64-vec-ref v 1) 9)))
+      ((fx= k 8) (if (fx> n 2) (fx+ (i64-vec-ref v 0) 7) (fx+ (i64-vec-ref v 1) 9)))
+      ((fx= k 9) (if flag (fx+ (i64-vec-ref v 2) 11) (fx+ (i64-vec-ref v 3) 13)))
+      ((fx= k 10) (if flag (fx+ (i64-vec-ref v 2) 11) (fx+ (i64-vec-ref v 3) 13)))
+      ((fx= k 11) (if flag (fx+ (i64-vec-ref v 2) 11) (fx+ (i64-vec-ref v 3) 13)))
+      ((fx= k 12) (if (not flag) (fx+ (i64-vec-ref v 0) 17) (fx+ (i64-vec-ref v 1) 19)))
+      ((fx= k 13) (if (not flag) (fx+ (i64-vec-ref v 0) 17) (fx+ (i64-vec-ref v 1) 19)))
+      (t (if flag (fx+ (i64-vec-ref v 0) n) (fx+ (i64-vec-ref v 1) 1))))))
+
+;; Exercise H1/M1/M3/dedup-tail-jcc across negative and positive paths.
+(def- test-audit-regressions () -> i64
+  (let* ((iv (i32-vec-set (i32-vec-set (i32-vec-make 6 3) 2 10) 5 20))
+         (h1a (h1-self-tc iv 5 0))
+         (h1b (h1-self-tc iv -5 0))
+         (u1 (test-ult-dom-and-safepoint iv "abcdef" 2 t))
+         (u2 (test-ult-dom-and-safepoint iv "abcdef" -3 nil))
+         (jv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 5) 1 8) 2 12) 3 15))
+         (dj (fx+ (fx+ (dedup-jcc-kernel jv 1 t) (dedup-jcc-kernel jv 3 nil))
+               (fx+ (dedup-jcc-kernel jv 8 t) (dedup-jcc-kernel jv 13 nil)))))
+    (fx+ (fx+ h1a h1b) (fx+ (fx+ u1 u2) dj))))
+
+;; Straddled i32 in-place +8 update separated by intervening i32-vec stores to exercise addl+jo fusion.
+(def- straddled-i32-add8 ((v !i32-vec) (idx i64)) -> !i32-vec
+  (let* ((cur (i32-vec-ref v idx))
+         ((v1 !i32-vec) (i32-vec-set v 0 11))
+         ((v2 !i32-vec) (i32-vec-set v1 1 22))
+         ((v3 !i32-vec) (i32-vec-set v2 2 33))
+         ((v4 !i32-vec) (i32-vec-set v3 3 44)))
+    (i32-vec-set v4 idx (fx+ cur 8))))
+
+;; Straddled i32 in-place -8 update separated by intervening i32-vec stores to exercise addl(-8)+jo fusion.
+(def- straddled-i32-sub8 ((v !i32-vec) (idx i64)) -> !i32-vec
+  (let* ((cur (i32-vec-ref v idx))
+         ((v1 !i32-vec) (i32-vec-set v 0 55))
+         ((v2 !i32-vec) (i32-vec-set v1 1 66)))
+    (i32-vec-set v2 idx (fx- cur 8))))
+
+;; Verify straddled i32 +8 / -8 succeed right at INT32_MAX-8 / INT32_MIN+8 and trap on overflow.
+(def- test-straddled-i32-ovf () -> i64 !try
+  (let* (((v0 !i32-vec) (i32-vec-set (i32-vec-make 6 0) 4 2147483639))
+         (v1 (straddled-i32-add8 v0 4))
+         (ok-hi (if (fx= (i32-vec-ref v1 4) 2147483647) 1 0))
+         (r-hi (xa-try (lambda () (let (((bad !i32-vec) (i32-vec-set (i32-vec-make 6 0) 4 2147483640)))
+                                    (i32-vec-ref (straddled-i32-add8 bad 4) 4)))))
+         (ovf-hi (if (eq (vec-ref r-hi 0) 'err) 2 0))
+         ((v2 !i32-vec) (i32-vec-set (i32-vec-make 6 0) 4 -2147483640))
+         (v3 (straddled-i32-sub8 v2 4))
+         (ok-lo (if (fx= (i32-vec-ref v3 4) -2147483648) 4 0))
+         (r-lo (xa-try (lambda () (let (((bad !i32-vec) (i32-vec-set (i32-vec-make 6 0) 4 -2147483641)))
+                                    (i32-vec-ref (straddled-i32-sub8 bad 4) 4)))))
+         (ovf-lo (if (eq (vec-ref r-lo 0) 'err) 8 0)))
+    (fx+ (fx+ ok-hi ovf-hi) (fx+ ok-lo ovf-lo))))
+
+;; Verify shared (non-unique) primitive-vector COW fallback, OOB trap, and f64 setter parity.
+(def- test-cow-and-f64 () -> i64 !try
+  (let* ((orig (i64-vec-set (i64-vec-make 4 10) 0 42))
+         (copy1 (i64-vec-set orig 0 99))
+         (cow-ok (if (and (fx= (i64-vec-ref orig 0) 42) (fx= (i64-vec-ref copy1 0) 99)) 1 0))
+         (f0 (f64-vec-make 4 1.5))
+         (f1 (f64-vec-set f0 2 3.25))
+         (f2 (set-f64-leaf (f64-vec-make 4 1.5) 2 3.25))
+         (f64-ok (if (and (f64= (f64-vec-ref f0 2) 1.5) (f64= (f64-vec-ref f1 2) 3.25) (f64= (f64-vec-ref f2 2) 3.25)) 2 0))
+         (r-oob (xa-try (lambda () (set-i64-leaf (i64-vec-make 2 0) 9 1))))
+         (oob-ok (if (eq (vec-ref r-oob 0) 'err) 4 0))
+         (sh (i64-vec-set (i64-vec-make 4 7) 1 13)))
+    (bind (sh2 old-rd) (alias-update-and-read sh sh 1)
+      (let ((al-ok (if (and (fx= old-rd 13) (fx= (i64-vec-ref sh 1) 13) (fx= (i64-vec-ref sh2 1) 23)) 8 0)))
+        (fx+ (fx+ cow-ok f64-ok) (fx+ oob-ok al-ok))))))
+
+;; Neon HIGH regression: 64-bit BigInt `imm-i` limits in `u64<` and `i32` equality checks must never crash `fx>=`/`fx<=`
+;; at `-O2` nor derive false non-negativity when the unsigned limit is `>= 2^63` (negative signed 64-bit BigInt).
+(def- check-u64-bigint ((x int) (y i64) (v i32-vec)) -> i64
+  (let* ((a
+           (if (and (u64< x 4611686018427387904) (u64< x 4611686018427387904))
+             1
+             0))
+         (b (if (u64< x 9223372036854775807) (if (fx>= y 0) 2 4) 0))
+         (c (if (u64< x -9223372036854775808) (if (fx< y 0) 8 16) 0))
+         (d (if (u64< x -1152921504606846977) (if (fx< y 0) 32 64) 0))
+         (e (if (equal (i32-vec-ref v 0) 4611686018427387904) 0 128)))
+    (fx+ (fx+ (fx+ a b) (fx+ c d)) e)))
+
+;; Run Neon HIGH 64-bit BigInt limit checks with both small non-negative and large/negative inputs.
+(def- test-u64-bigint-limits () -> i64
+  (let ((v (i32-vec-set (i32-vec-make 4 0) 0 -1)))
+    (fx+ (check-u64-bigint 5 5 v)
+      (check-u64-bigint -2000000000000000000 -5 v))))
+
+;; Run all regression subtests and print deterministic results.
+(def main () -> (list i64) !try
+  (bind (v1 acc) (test-uniq-loop (i64-vec-make 8 0) 0 200 0)
+    (let ((r1 (fx+ acc (i64-vec-ref v1 0)))
+          (r2 (test-u8-copies))
+          (r3 (test-sext-zext-soundness))
+          (r4 (test-straddled-i32-ovf))
+          (r5 (test-cow-and-f64))
+          (r6 (test-audit-regressions))
+          (r7 (test-u64-bigint-limits)))
+      (list r1 r2 r3 r4 r5 r6 r7))))
