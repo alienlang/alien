@@ -224,7 +224,7 @@
              "\n.size " name ", " (str fn-len) "\n")))))
 
 ;; Dumps each privileged D4a leaf individually to `<work>/hal_priv_<name>.a64.airdump` for per-leaf policy checks.
-(def xa-hal-dump-priv-each (work forms) !fs-rw
+(def xa-hal-dump-priv-each (work forms) (!fs-rw !io !try)
   (if (null forms) "ok"
     (let* ((form (car forms))
            (name (str (nth 1 form))))
@@ -459,7 +459,7 @@
 
 ;; Compiles host/unit mock leaves (a64_mock_leaves.aln) for x86-64 ONLY (never linked into Tier-2 AArch64 EL1),
 ;; verifying --strict-unpriv MIR on BOTH AArch64 and x86-64 before returning x86-64 assembly directives.
-(def xa-a64-mock-x64-emit (work) (!fs-rw !exec)
+(def xa-a64-mock-x64-emit (work) (!fs-rw !exec !io !try)
   (let* ((src (parse-lisp (read-file "examples/alien_os/unified_a64/a64_mock_leaves.aln")))
          (rt (xa-air-rt-s-expand-mod src))
          (names (xa-hal-names rt nil))
@@ -514,7 +514,7 @@
 
 ;; Compiles all 13 HW-HAL AArch64 leaves (8 unpriv + 5 priv) plus all OS auxiliary leaves, dumps MIRs,
 ;; builds a64_hal_runner, x64_hal_leaves.S, and Tier-2 a64_hal_leaves.S, and checks byte provenance.
-(def xa-a64-hal-emit-all (work) (!fs-rw !exec)
+(def xa-a64-hal-emit-all (work) (!fs-rw !exec !io !try)
   (let* ((unpriv-src (xa-a64-hal-unpriv-src))
          (priv-src (xa-a64-hal-priv-src))
          (all-src (xa-a64-hal-all-src))

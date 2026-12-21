@@ -332,7 +332,7 @@
   '("uex_kv_step" "uex_mover_step" "uex_rogue_step"))
 
 ;; Emit freestanding Ring-3 user-extra-leaves.elf, wrapper, map, and x64+AArch64 MIR dumps.
-(def xa-boot-emit-user-extra (raw wrapper mir-x64 mir-a64) !fs-rw
+(def xa-boot-emit-user-extra (raw wrapper mir-x64 mir-a64) (!fs-rw !io !try)
   (let* ((src (xa-boot-user-extra-src))
          (routines (xa-air-rt-s-expand-mod src))
          (m (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))
