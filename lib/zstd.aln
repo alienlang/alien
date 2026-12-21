@@ -51,12 +51,12 @@
                       (dictionary-tail s start tree of ml ll)))))))))))
 
   ;; Zero length disables dictionary decoding; a nonempty unformatted dictionary needs eight bytes.
-  ;; Pads raw dictionaries <= 8 MiB (or <= 16 MiB when `eager-pad` is set) into `content-u8` for fast SIMD leaf execution.
-  (def- dict-of ((s str) (eager-pad bool)) -> (res/Result Dictionary str)
+  ;; Pads raw dictionaries up to `pad-cap` bytes into `content-u8` for fast SIMD leaf execution while keeping large one-shot dicts zero-copy.
+  (def- dict-of ((s str) (pad-cap i64)) -> (res/Result Dictionary str)
     (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))))
           ((fx< (len s) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
           ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
-          ((or eager-pad (fx<= (len s) 8388608))
+          ((fx<= (len s) pad-cap)
            (let* ((du8 (seq/pad-dict-range s 0 (len s)))
                   (content (if (fx> (u8-vec-len du8) 0) "" s)))
              (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy)))))
@@ -264,7 +264,7 @@
     (let* ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
            (budget (if (fx< sequence-limit 0) 0 (b/min-size sequence-limit 22369621))))
       (if (fx= (len s) 0) (res/Err "zstd: missing frame")
-        (match (dict-of dictionary nil)
+        (match (dict-of dictionary (b/min-size 8388608 (let ((m (fxshl (len s) 4))) (if (fx> m 65536) m 65536))))
           ((res/Err err) (res/Err err))
           ((res/Ok dict) (frames-start s (len s) 0 cap win (b/limit-message cap) dict budget))))))
 
@@ -372,7 +372,7 @@
 
   ;; Parses and pre-warms a raw or formatted dictionary once so repeated frames avoid rebuilding entropy tables.
   (def prepare-dict ((dictionary str)) -> (res/Result Dictionary str)
-    (dict-of dictionary t))
+    (dict-of dictionary 16777216))
 
   ;; Decodes standard and skippable frames using a pre-parsed Dictionary without re-parsing entropy tables.
   (def decompress-prepared-dict ((s str) (dict Dictionary) (output-limit i64) (window-limit i64)) -> (res/Result str str)

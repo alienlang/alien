@@ -1256,7 +1256,8 @@
                                         (xa-air-h2l-u8copy-nz dv cnt-op jblk src (cdr sb))))))))))
                  (xa-air-h2l-finish-local-trap-blk "bounds" tb src s5))))
          (ret (xa-air-h2l-emit-fresh "val" "call.rt" args (xa-air-h2l-open-blk fail nil (list "cold") s6))))
-    (xa-air-h2l-ob1 jblk (list dst "val" nil) nil (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car ret) src) (cdr ret)))))
+    (xa-air-h2l-ob1 jblk (list dst "val" (if (xa-air-h2l-st-o2-p st) '(("kind" "u8-vec")) nil)) nil
+      (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car ret) src) (cdr ret)))))
 
 ;; Resolve byte-buffer `bv` (`u8-vec` or `str`) to `(list len-var poff-op st)`, branching non-bytes to `fail`.
 (def- xa-air-h2l-swz-resolve (bv k-u8 k-str fail src st)
@@ -1361,11 +1362,13 @@
       (t
        (let ((cdo (xa-air-h2l-u8-cidx (nth 2 args) valtbl blocks)) (cso (xa-air-h2l-u8-cidx (nth 4 args) valtbl blocks))
              (ccn (xa-air-h2l-u8-cidx (nth 5 args) valtbl blocks)))
-         (xa-air-h2l-word-emit-u8copy args (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "u8-vec")
-           (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "u8-vec")
-           (or (not (null cdo)) (xa-air-h2l-arg-fix-p 2 ak2 orig-args args kmap valtbl blocks))
-           (or (not (null cso)) (xa-air-h2l-arg-fix-p 4 nil orig-args args kmap valtbl blocks))
-           (or (not (null ccn)) (xa-air-h2l-arg-fix-p 5 nil orig-args args kmap valtbl blocks)) cdo cso ccn dst st))))))
+         (if (xa-air-h2l-u8copy-defer-p args ccn valtbl st)
+           (xa-air-h2l-emit-facts (list (list dst "val")) "call.rt" args '(("kind" "u8-vec")) nil st)
+           (xa-air-h2l-word-emit-u8copy args (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap "u8-vec")
+             (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "u8-vec")
+             (or (not (null cdo)) (xa-air-h2l-arg-fix-p 2 ak2 orig-args args kmap valtbl blocks))
+             (or (not (null cso)) (xa-air-h2l-arg-fix-p 4 nil orig-args args kmap valtbl blocks))
+             (or (not (null ccn)) (xa-air-h2l-arg-fix-p 5 nil orig-args args kmap valtbl blocks)) cdo cso ccn dst st)))))))
 
 ;; True when parameter guard list `gs` carries at least one packed-vector guard and at least three non-nil guards total.
 (def xa-air-l-dual-tvec-p (gs n has-v)

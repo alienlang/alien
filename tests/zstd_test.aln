@@ -1088,8 +1088,13 @@
          (bad-hdr (w15-le-u24 (fxor 2 (fxor (fxshl 1 4) (fxshl (len bad-lbody) 14)))))
          (bad-bbody (cat bad-hdr (cat bad-lbody (hex "00"))))
          (bad-fr (cat (hex "28b52ffd0040") (cat (w15-le-u24 (fxor (fxshl (len bad-bbody) 3) 5)) bad-bbody)))
-         (ok-floor-reject (match (z/decompress bad-fr) ((res/Err _) t) (_ nil))))
-    (and ok-multi ok-iso ok-floor-reject (w16-guards-and-fse-ok?) (w16-err6-limit-ok?) (w16-dict-edges-ok?))))
+         (ok-floor-reject (match (z/decompress bad-fr) ((res/Err _) t) (_ nil)))
+         ;; 4. Adaptive one-shot raw-dict pad-cap keeps tiny frames with >64 KiB raw dicts zero-copy while decoding accurately.
+         (big-raw-dict (b/repeat-byte 65 131072))
+         (tiny-lit (cat (hex "28b52ffd2004") (cat (w15-le-u24 33) "ABCD")))
+         (ok-adapt-dict (equal (z/decompress-dict tiny-lit big-raw-dict 4096 65536) (res/Ok "ABCD"))))
+    (and ok-multi ok-iso ok-floor-reject ok-adapt-dict
+         (w16-guards-and-fse-ok?) (w16-err6-limit-ok?) (w16-dict-edges-ok?))))
 
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
