@@ -1265,7 +1265,7 @@ test-dw: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln dw
 
 # Run AlienTouch consolidated mobile/Wasm/AOT test suite (including opt-in AlienTouch Kit).
-test-touch: build/alien-compiler build/alien build/alien-run build/alien-verify build/alien-fmt build/alien-lean
+test-touch: build/alien-compiler build/alien build/alien-ir-verify build/alien-run build/alien-verify build/alien-fmt build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/touch/run_touch_tests.aln "$$TD"
 	@$(MAKE) test-touch-kit
 
@@ -1336,6 +1336,9 @@ check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
 # -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
+MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(filter x86_64 amd64,$(HOST_ARCH)),x86-64-none,unsupported))
+MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
+MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
 MLM_ISA_I8MM :=
@@ -1391,21 +1394,24 @@ check-diffusion: build/alien-compiler build/alien build/alien-run
 .PHONY: ml-mobile-runtime test-ml-mobile verify-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
-$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
+$(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
+	@if [ "$(MLM_FS_TARGET)" = unsupported ]; then echo "ERROR: ml-mobile-runtime unsupported host arch: $(HOST_ARCH)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
 	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/open_native.aln --quoted-def xa-mlm-open-fits-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/open_native_fits.o
+	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/open_native.aln --quoted-def xa-mlm-open-proc-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/open_native_proc.o
 	rm -f $@
-	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o
+	$(AR) rcs $@ $(MLM_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_COLD_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/ampk_tier_dotprod.o $(MLM_BUILD)/ampk_tier_i8mm.o $(MLM_BUILD)/ampk_fenv.o $(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o
 
 # Run the Alien-ML mobile (ml_mobile) domain gate: every suite of tests/ml_mobile/manifest.txt in parallel
 # (manifest, strict pure builds, alien-fmt, size caps, bit-exact kernels, build audits, container). MLM_TEST_ARGS=--fast
 # builds -O2 only. AArch64 runs need qemu-aarch64 and ld.lld (or LLD=path), wasm32 runs wasm-ld (or WASM_LD),
 # and the AArch64 decoded-object canaries llvm-objdump (or LLVM_OBJDUMP) on non-AArch64 hosts.
-test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
+test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/alien-run build/alien-fmt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
 
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):

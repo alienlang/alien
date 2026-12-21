@@ -2,7 +2,7 @@
 ;;; bench/ml_mobile/size_report.aln -- Section 7.11 component & shipping profile footprint report
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
 ;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
-;;; hosted x86-64 -Os object sizes of ampk_open.c + ampk_pool.c + ampk_ffi.c, real Apple -dead_strip
+;;; hosted -Os object sizes of ampk_open.c + ampk_pool.c + ampk_ffi.c, real Apple -dead_strip
 ;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
 ;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
@@ -192,7 +192,16 @@
             (parse-size-sum (cdr lines) acc seen)))
         (parse-size-sum (cdr lines) acc seen)))))
 
-;; Measure hosted x86-64 -Os `.text+.data` of ampk_open.c + ampk_pool.c + ampk_ffi.c; returns (ok . bytes).
+;; Build one freestanding Typed Alien-S open_native leaf object via build_fs_leaf_obj.aln
+;; (--strict-unpriv --verify-ir --visibility hidden); returns sh/exec-cmd vec.
+(def- build-open-leaf-obj ((qdef str) (tgt str) (fmt str) (plat str) (minos str) (out str)) -> (vec any) (!io !fs-ro !exec)
+  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                     "--src" "lib/ml_mobile/open_native.aln" "--quoted-def" qdef
+                     "--target" tgt "--format" fmt "--visibility" "hidden"
+                     "--platform" plat "--minos" minos "--out" out) ""))
+
+;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c + ampk_ffi.c (POSIX units without
+;; freestanding AArch64 sysroot); freestanding open_native.aln is linked directly into AArch64 .so profiles.
 (def- measure-hosted-open-pool-ffi ((cl str) (dir str)) -> (pair bool i64) (!io !fs-ro !exec)
   (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o")) (o3 (cat dir "/ffi_h.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" o1))) ""))
@@ -208,7 +217,7 @@
                  (tot (if (fx= (at r 0) 0) (parse-size-sum (s/split-lines (at r 1)) 0 0) -1)))
             (if (fx<= tot 0)
               (progn (print-err "[FAIL] size_report failed to parse 'size' output") (cons nil -1))
-              (progn (print (cat "[INFO] hosted x86-64 open+pool+ffi (-Os .text+.data): " (cat (str tot) " bytes")))
+              (progn (print (cat "[INFO] hosted open+pool+ffi (-Os .text+.data): " (cat (str tot) " bytes")))
                      (cons t tot)))))))))
 
 ;; Compile wasm32 freestanding objects with SIMD128 and optional relaxed-SIMD isolation.
@@ -397,6 +406,19 @@
               (sk-sz (if (and (car hm) (fx= (cdr hm) 0)) 1 0))
               (hosted-cal (fx/ (fx* (cdr hm) 125) 100))
               (hosted-res (if (fx> hosted-cal 22000) hosted-cal 22000))
+              (op-fits (cat dir "/open_native_fits_a64.o"))
+              (op-proc (cat dir "/open_native_proc_a64.o"))
+              (cf (build-open-leaf-obj "xa-mlm-open-fits-src" "aarch64-none" "elf64" "macos" "14.0" op-fits))
+              (cp (if (fx= (at cf 0) 0)
+                    (build-open-leaf-obj "xa-mlm-open-proc-src" "aarch64-none" "elf64" "macos" "14.0" op-proc)
+                    cf))
+              (op-ok (fx= (at cp 0) 0))
+              (op-objs (list op-fits op-proc))
+              (op-so-sz (if op-ok (link-a64-so lld op-objs (cat dir "/a64_open_native.so")) -1))
+              (_ (if (fx> op-so-sz 0)
+                   (print (cat "[INFO] component linux-aarch64 open-native: " (cat (str op-so-sz) " bytes (stripped .so)")))
+                   (print-err (cat "[FAIL] size_report a64 open_native.aln build: " (at cp 2)))))
+              (f-op (if (fx> op-so-sz 0) 0 1))
               (text-us (flatten-a64 (a64-components)))
               (attn-us (append text-us (a64-attn-units)))
               (speech-us (append attn-us (a64-speech-units)))
@@ -406,16 +428,16 @@
               (speech-objs (compile-a64-units cl speech-us dir 150 nil))
               (full-objs (compile-a64-units cl full-us dir 200 nil))
               (vision-objs (compile-a64-units cl vision-us dir 250 nil))
-              (landed-text (if (null text-objs) -1 (link-a64-so lld text-objs (cat dir "/all_text.so"))))
-              (landed-speech (if (null speech-objs) -1 (link-a64-so lld speech-objs (cat dir "/all_speech.so"))))
-              (landed-full (if (null full-objs) -1 (link-a64-so lld full-objs (cat dir "/all_full.so"))))
-              (landed-vision (if (null vision-objs) -1 (link-a64-so lld vision-objs (cat dir "/all_vision.so"))))
-              ;; Honest reserves: measured hosted open+pool+ffi + glue (4K); speech, Whisper and vision are landed and measured.
+              (landed-text (if (or (null text-objs) (not op-ok)) -1 (link-a64-so lld (append op-objs text-objs) (cat dir "/all_text.so"))))
+              (landed-speech (if (or (null speech-objs) (not op-ok)) -1 (link-a64-so lld (append op-objs speech-objs) (cat dir "/all_speech.so"))))
+              (landed-full (if (or (null full-objs) (not op-ok)) -1 (link-a64-so lld (append op-objs full-objs) (cat dir "/all_full.so"))))
+              (landed-vision (if (or (null vision-objs) (not op-ok)) -1 (link-a64-so lld (append op-objs vision-objs) (cat dir "/all_vision.so"))))
+              ;; Honest reserves: measured hosted POSIX open+pool+ffi + glue (4K); open_native, speech, Whisper and vision are landed and measured.
               (text-tot (fx+ landed-text (fx+ hosted-res 4000)))
               (speech-tot (fx+ landed-speech (fx+ hosted-res 4000)))
               (vision-tot (fx+ landed-vision (fx+ hosted-res 4000)))
               (full-tot (fx+ landed-full (fx+ hosted-res 4000))))
-         (if (and (fx= f1 0) (fx= f2 0) (fx> landed-text 0) (fx> landed-speech 0) (fx> landed-full landed-speech)
+         (if (and (fx= f1 0) (fx= f2 0) (fx= f-op 0) (fx> landed-text 0) (fx> landed-speech 0) (fx> landed-full landed-speech)
                   (fx> landed-vision landed-text) (fx< landed-vision landed-full)
                   (fx< text-tot 200000) (fx< speech-tot 200000) (fx< vision-tot 200000) (fx< full-tot 200000))
            (progn (print (bytes-concat (list "[PASS] size_report linux-aarch64: text=" (str text-tot) " B (landed=" (str landed-text)
@@ -543,9 +565,19 @@
          (v-objs (compile-apple-units cl sdk-flags (shipping-vision-c-units) nil nil t dir (cat tag "v") 0 nil))
          (ap-obj (cat dir (cat "/ampk_apple_" (cat tag ".o"))))
          (mtl-obj (cat dir (cat "/ampk_metal_" (cat tag ".o"))))
-         (ca (sh/exec-cmd (cons cl (append sdk-flags
-                                           (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
-                                                 "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-obj))) ""))
+         (op-fits (cat dir (cat "/open_native_fits_" (cat tag ".o"))))
+         (op-proc (cat dir (cat "/open_native_proc_" (cat tag ".o"))))
+         (op-plat (if (equal tag "ios") "ios" "macos"))
+         (op-min (if (equal tag "ios") "15.0" "14.0"))
+         (cf (build-open-leaf-obj "xa-mlm-open-fits-src" "aarch64-none" "macho64" op-plat op-min op-fits))
+         (cop (if (fx= (at cf 0) 0)
+                (build-open-leaf-obj "xa-mlm-open-proc-src" "aarch64-none" "macho64" op-plat op-min op-proc)
+                cf))
+         (ca (if (fx= (at cop 0) 0)
+               (sh/exec-cmd (cons cl (append sdk-flags
+                                             (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
+                                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-obj))) "")
+               cop))
          (cm (if (fx= (at ca 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags
                                              (list "-Oz" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
@@ -557,16 +589,16 @@
          (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
          (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
          (ar-t (if (and (not (null t-objs)) (fx= (at cm 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj) t-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj op-fits op-proc) t-objs)) "")
                  (vec 1 "" "apple text compile fail")))
          (ar-s (if (and (not (null s-objs)) (fx= (at ar-t 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj) s-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj op-fits op-proc) s-objs)) "")
                  (vec 1 "" "apple speech compile fail")))
          (ar-v (if (and (not (null v-objs)) (fx= (at ar-s 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj) v-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj op-fits op-proc) v-objs)) "")
                  (vec 1 "" "apple vision compile fail")))
          (ar-f (if (and (not (null f-objs)) (fx= (at ar-v 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj) f-objs)) "")
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj op-fits op-proc) f-objs)) "")
                  (vec 1 "" "apple full ar fail")))
          (e-empty (cat dir (cat "/gate_empty_" tag)))
          (l0 (if (fx= (at ar-f 0) 0)
@@ -711,16 +743,25 @@
                 (s-objs (compile-android-units acc-cc (shipping-speech-c-units) dir 40 nil))
                 (f-objs (compile-android-units acc-cc (shipping-full-c-units) dir 80 nil))
                 (v-objs (compile-android-units acc-cc (shipping-vision-c-units) dir 120 nil))
+                (op-fits (cat dir "/open_native_fits_android.o"))
+                (op-proc (cat dir "/open_native_proc_android.o"))
+                (cf (build-open-leaf-obj "xa-mlm-open-fits-src" "aarch64-none" "elf64" "macos" "14.0" op-fits))
+                (cop (if (fx= (at cf 0) 0)
+                       (build-open-leaf-obj "xa-mlm-open-proc-src" "aarch64-none" "elf64" "macos" "14.0" op-proc)
+                       cf))
+                (op-objs (list op-fits op-proc))
                 (jni-obj (cat dir "/ampk_jni.o"))
-                (cj (sh/exec-cmd (cons acc-cc (append (base-flags)
-                                                      (list "-mcpu=generic" "-march=armv8-a" "-Os" "-fPIC"
-                                                            "-mno-outline-atomics" "-ffunction-sections" "-fdata-sections"
-                                                            "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" jni-obj))) ""))
-                (sz-t (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj t-objs (cat dir "/libampk_text.so")) -1))
-                (sz-s (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj s-objs (cat dir "/libampk_speech.so")) -1))
+                (cj (if (fx= (at cop 0) 0)
+                      (sh/exec-cmd (cons acc-cc (append (base-flags)
+                                                        (list "-mcpu=generic" "-march=armv8-a" "-Os" "-fPIC"
+                                                              "-mno-outline-atomics" "-ffunction-sections" "-fdata-sections"
+                                                              "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" jni-obj))) "")
+                      cop))
+                (sz-t (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj (append op-objs t-objs) (cat dir "/libampk_text.so")) -1))
+                (sz-s (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj (append op-objs s-objs) (cat dir "/libampk_speech.so")) -1))
                 ;; The full Android profile links the landed W6 vision unit too (no Metal on Android).
-                (sz-f (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj f-objs (cat dir "/libampk_full.so")) -1))
-                (sz-v (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj v-objs (cat dir "/libampk_vision.so")) -1)))
+                (sz-f (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj (append op-objs f-objs) (cat dir "/libampk_full.so")) -1))
+                (sz-v (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj (append op-objs v-objs) (cat dir "/libampk_vision.so")) -1)))
            (if (and (fx> sz-t 0) (fx> sz-s 0) (fx> sz-v 0) (fx> sz-f 0) (fx< sz-t 200000) (fx< sz-s 200000) (fx< sz-v 200000) (fx< sz-f 200000))
              (progn (print (bytes-concat (list "[PASS] size_report android-arm64 (libampk.so + JNI, all LOAD >= 16KiB): text=" (str sz-t)
                                                " B, speech=" (str sz-s) " B, vision=" (str sz-v) " B, full=" (str sz-f) " B (< 200000)")))
