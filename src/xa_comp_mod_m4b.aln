@@ -879,7 +879,11 @@
 (def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target ptw-nogc nhr-ctx
                                         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx meta)
   (cond
-    ((null hfuncs) (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc meta))
+    ((null hfuncs)
+     (let ((mout (if (and (pairp meta) (eq (car meta) 'pgo-cap))
+                   (list (reverse (nth 1 meta)) (nth 2 meta) (nth 3 meta) (nth 4 meta))
+                   meta)))
+       (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc mout)))
     ((and jit-p (null meta))
      (xa-air-m4b-par-fused-stream-jit-loop hfuncs data-kinds fn-lbl-map data-map mod sst sdefs target ptw-nogc nhr-ctx
        bclo-seen bclo-acc rt-acc pctx kd-ctx))
@@ -887,11 +891,12 @@
      (let* ((on-p (xa-on-cmod-on-p mod))
             (it (car hfuncs))
             (ptw-p (eq (car it) 'ptw-l))
+            (pgo-cap-m (or (equal meta '(pgo-overcap)) (and (pairp meta) (eq (car meta) 'pgo-cap))))
             (rh (if ptw-p (xa-on-ret nil nil on-p) (xa-air-opt-h-fn-dk-on it data-kinds on-p)))
             (afn2 (if ptw-p
                     (xa-air-opt-kd-apply-one (cdr it) kd-ctx)
                     (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-on-v rh on-p) data-kinds) kd-ctx)))
-            (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-ctx meta)))
+            (meta1a (if (or (null meta) pgo-cap-m) meta (xa-air-m4b-hrel-meta-push afn2 kd-ctx meta)))
             (rl (xa-air-m4b-opt-l-fn-fused-on ptw-p afn2 kd-ctx on-p))
             (afn3 (xa-air-rt-r5-split-fn (xa-on-v rl on-p)))
             (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
@@ -909,6 +914,7 @@
                       (xa-air-m4b-any-full-rt-until-p nb-acc bclo-acc)))
             (rr (if jit1 (cons rt-seen rt-acc) (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
             (afn4b (if (and (not jit-p) (not jit1) (not (null kd-ctx)) (null (xa-cmod-sandbox-p mod))) (xa-air-opt-no-sb2-fn afn4) afn4))
+            (meta1 (if pgo-cap-m (xa-pgo-cap-acc-push meta1a afn4b (xa-cmod-pgo mod)) meta1a))
             (flm (if on-p (put fn-lbl-map '__on-p t) fn-lbl-map))
             (res (xa-air-m4b-compile-fused-fn afn4b flm data-map mod target ptw-nogc nhr-ctx)))
        (if (xa-air-err-p res)
@@ -942,23 +948,25 @@
 ;; Fused M4b worker inner loop with optional precomputed whole-PTW facts and optional `hrel` metadata capture (`want-meta`).
 (def xa-air-m4b-par-fused-chunk-loop-meta (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
                                            jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx ptw-facts want-meta)
-  (let ((ptw-nogc (if (pairp ptw-facts) (car ptw-facts) nil))
-        (ptw-nhr (if (pairp ptw-facts) (cdr ptw-facts) nil))
-        (meta0 (if want-meta (list 'meta) nil)))
+  (let* ((ptw-nogc (if (pairp ptw-facts) (car ptw-facts) nil))
+         (ptw-nhr (if (pairp ptw-facts) (cdr ptw-facts) nil))
+         (pgo-cap-p (eq want-meta 'pgo-cap))
+         (meta0 (cond (pgo-cap-p (list 'pgo-cap nil 0 0 0)) (want-meta (list 'meta)) (t nil))))
     (if (fx> (xa-list-len hfuncs) 128)
       (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target ptw-nogc
         (if (null ptw-nhr) (cons 'local (xa-air-ra-target-x64-for-nhr target))
           (cons ptw-nhr (xa-air-ra-target-x64-for-nhr target)))
         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx meta0)
       (let* ((on-p (xa-on-cmod-on-p mod))
-             (lr (xa-air-m4b-par-fused-lower-loop-on hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx meta0 nil on-p nil))
+             (lr (xa-air-m4b-par-fused-lower-loop-on hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx (if pgo-cap-p nil meta0) nil on-p nil))
              (lfuncs0 (nth 0 lr))
              (lfuncs (if (and (not jit-p) (not (nth 1 lr)) (not (null kd-ctx)) (null (xa-cmod-sandbox-p mod))) (xa-air-opt-no-sb2-fns lfuncs0 nil) lfuncs0))
              (mod1 (if on-p (xa-on-cmod-add-ev mod (nth 6 lr)) mod))
              (nogc-fns (xa-air-m4b-union-sets (xa-be-x64-compute-nogc-fns lfuncs) ptw-nogc))
              (nhr-ctx (xa-air-m4b-merge-nhr-ctx (xa-be-x64-mk-nhr-ctx lfuncs target) ptw-nhr target))
-             (br (xa-air-m4b-par-fused-be-loop lfuncs fn-lbl-map data-map mod1 sst sdefs target nogc-fns nhr-ctx)))
-        (list (nth 0 br) (nth 1 br) (nth 2 br) (nth 1 lr) (nth 2 lr) (nth 3 lr) (nth 4 lr) (nth 5 lr))))))
+             (br (xa-air-m4b-par-fused-be-loop lfuncs fn-lbl-map data-map mod1 sst sdefs target nogc-fns nhr-ctx))
+             (hmeta (if pgo-cap-p (xa-pgo-fn-mark-rows-bounded lfuncs (xa-cmod-pgo mod1)) (nth 5 lr))))
+        (list (nth 0 br) (nth 1 br) (nth 2 br) (nth 1 lr) (nth 2 lr) (nth 3 lr) (nth 4 lr) hmeta)))))
 
 ;; Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
 (def- xa-air-m4b-par-fused-chunk-loop-ex (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
@@ -975,52 +983,8 @@
 ;; Whether source-level instrumentation requires preserving M4b calls as written.
 (def xa-air-m4b-no-inline-p (cmod prof) (or prof (xa-cmod-trace-fn cmod) (xa-cmod-contracts-p cmod)))
 
-;; Find private inlinees using the -O2 inliner's 95-node AST screen, without admitting a self-recursive peel.
-(def- xa-air-m4b-inline-candidates (names funs counts utbl acc)
-  (if (null names)
-    acc
-    (let* ((name (car names))
-           (count (xa-o2-cc-get name counts))
-           (rec (xa-sb-get-val name funs))
-           (body (nth 3 rec))
-           (uniq (cdr (xa-uq-utbl-get name utbl)))
-           (cost (if (and (fx> count 0) (fx<= count 3) (fx<= (nth 1 rec) 6)
-                          (pairp body) (null (cdr body)) (null uniq))
-                   (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
-      (xa-air-m4b-inline-candidates (cdr names) funs counts utbl
-        (if (and cost (fx= (nth 1 cost) 0) (or (fx= count 1) (fx<= (car cost) 35)))
-          (put acc name count) acc)))))
-
-;; Thin inlinee screen (non-recursive, <= 8 params, <= 16/28 AST nodes, incl. small `!T`/`&T` packed-vector leaves).
-;; Maps private to 0, others to -1; lowered body must fit `xa-air-m4b-thin-fits-p` and `xa-air-m4b-inline-safe-insts`.
-(def- xa-air-m4b-inline-thin-cands (names funs counts utbl privs acc)
-  (if (null names)
-    acc
-    (let* ((name (car names))
-           (rec (xa-sb-get-val name funs))
-           (body (nth 3 rec))
-           (cost (if (and (not (has acc name)) (fx> (xa-o2-cc-get name counts) 0) (numberp (nth 1 rec))
-                          (fx<= (nth 1 rec) 8) (pairp body) (null (cdr body)) (null (cdr (xa-uq-utbl-get name utbl))))
-                   (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
-      (xa-air-m4b-inline-thin-cands (cdr names) funs counts utbl privs
-        (if (and cost (fx= (nth 1 cost) 0) (fx<= (car cost) (if (xa-sb-has-p name privs) 28 16)))
-          (put acc name (if (xa-sb-has-p name privs) 0 -1)) acc)))))
-
-;; Reuse the -O2 inliner's call-site cost estimate for private callees (count >= 1) and add the thin screen's entries
-;; (0 for private, -1 for exported names). Dead-definition removal separately proves there are no references.
-(def xa-air-m4b-inline-plan (cmod)
-  (let* ((locals (xa-cmod-xcmlocals cmod))
-         (names (xa-cmod-xcmfunord cmod))
-         (exports (xa-air-l-rcc-name-set (xa-cmod-xcmexports cmod) nil))
-         (private (xa-air-m4b-inline-private names locals exports nil))
-         (funs (xa-cmod-xcmfuns cmod))
-         (utbl (xa-cmod-utbl cmod))
-         (counts (xa-o2-cc-defuns names funs (xa-o2-cc-scan (xa-cmod-xcmtops cmod) "" funs (map)))))
-    (xa-air-m4b-inline-thin-cands names funs counts utbl (xa-air-l-rcc-name-set private nil)
-      (if (null private) (map) (xa-air-m4b-inline-candidates private funs counts utbl (map))))))
-
 ;; Collect only private definitions which are not named in an explicit export list.
-(def- xa-air-m4b-inline-private (names locals exports acc)
+(def xa-air-m4b-inline-private (names locals exports acc)
   (if (null names) (reverse acc)
     (let ((name (car names)))
       (xa-air-m4b-inline-private (cdr names) locals exports
@@ -1661,9 +1625,10 @@
 ;; Keep just the codegen flags and literal IDs that M4b fused workers consume; the parent retains analysis state.
 (def xa-air-m4b-worker-cmod (mod prof)
   (let* ((o2-p (xa-cmod-o2-p mod))
-         (o2-slot (if (xa-cmod-otel-p mod)
-                    (list o2-p nil nil (xa-cflags-put12 nil 0 t nil) nil nil)
-                    o2-p))
+         (otel-p (xa-cmod-otel-p mod)) (pgo (xa-cmod-pgo mod))
+         (wcf0 (if otel-p (xa-cflags-put12 nil 0 t nil) nil))
+         (wcf (if pgo (xa-cflags-put13 wcf0 0 pgo nil) wcf0))
+         (o2-slot (if (or otel-p pgo) (list o2-p nil nil wcf nil nil) o2-p))
          (w (make-xa-cmod nil nil (xa-cmod-xcmid mod) (if prof (xa-cmod-xcmfuns mod) nil)
               nil nil nil nil nil (xa-cmod-xcmsyms mod) nil (xa-cmod-xcmstrs mod) nil (xa-cmod-xcmbigs mod) nil
               nil nil nil nil nil nil (xa-cmod-xcmprof mod) (xa-cmod-xcmobjpfx mod) (xa-cmod-xcmpure mod)

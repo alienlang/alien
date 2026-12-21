@@ -655,7 +655,7 @@
          (rt-fn-lbl-map (if raw-p (nth 3 rt-pr) (cdr rt-pr)))
          (rt-mod-data (if raw-p (car rt-pr) (xa-air-mod-data rt-mod)))
          (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
-         (cmod0p (xa-air-preintern-data-loop rt-mod-data cmod0c))
+         (cmod0p (xa-cmod-without-pgo (xa-air-preintern-data-loop rt-mod-data cmod0c)))
          (no-sb2-p (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0p))))
          (rt-sv-p (and no-mv-p (not uses-jit-p)))
          (rt-res (if raw-p
@@ -780,17 +780,21 @@
 
 ;; End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 ;; honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
-;; Strictly `!fs-ro` core of `xa-be-a64-build-elf-from-air-opts` with inline opt-notes (`on-p`).
-(def xa-be-a64-build-elf-from-air-opts-core (forms caps-str shk prof pure o2 contracts trace-fn on-p) (!jit !io !fs-ro !try)
+;; Strictly `!fs-ro` core of `xa-be-a64-build-elf-from-air-opts` with inline opt-notes (`on-p`) and optional PGO sidecar (`pgo`).
+(def- xa-be-a64-build-elf-from-air-opts-core-pgo (forms caps-str shk prof pure o2 contracts trace-fn on-p pgo) (!jit !io !fs-ro !try)
   (let* ((cmod0 (xa-be-a64-cmod-with-dotprod
-                  (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+                  (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts-pgo forms caps-str shk prof pure o2 contracts trace-fn t pgo)
                     (xa-be-a64-cli-lse-p))
                   (xa-be-a64-cli-dotprod-p)))
          (cmod (if on-p (xa-on-cmod-enable cmod0) cmod0)))
     (xa-be-a64-build-elf-from-cmod cmod prof)))
-;; Build AArch64 ELF from AIR with optional `--opt-notes-raw` and `--verify-ir-tv-dir` capture.
+;; Strictly `!fs-ro` core of `xa-be-a64-build-elf-from-air-opts` with inline opt-notes (`on-p`).
+(def xa-be-a64-build-elf-from-air-opts-core (forms caps-str shk prof pure o2 contracts trace-fn on-p) (!jit !io !fs-ro !try)
+  (xa-be-a64-build-elf-from-air-opts-core-pgo forms caps-str shk prof pure o2 contracts trace-fn on-p nil))
+;; Build AArch64 ELF from AIR with optional `--pgo-profile`, `--opt-notes-raw`, and `--verify-ir-tv-dir` capture.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
-  (let* ((on-p (xa-on-cli-raw-path))
+  (let* ((pgo (xa-cli-pgo-load-checked (eq o2 t) (and (null prof) (null trace-fn)) 'verify-first))
+         (on-p (xa-on-cli-raw-path))
          (_tv (if (and (xa-cli-verify-ir-p) (xa-tv-dump-dir))
                 (let ((cm0 (xa-be-a64-cmod-with-tgt
                              (xa-be-a64-cmod-with-dotprod
@@ -799,7 +803,7 @@
                                (xa-be-a64-cli-dotprod-p)))))
                   (xa-tv-dump-hmod-ref cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0) "tgt-a64"))
                 nil))
-         (core-res (xa-be-a64-build-elf-from-air-opts-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p))))
+         (core-res (xa-be-a64-build-elf-from-air-opts-core-pgo forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p)) pgo))
          (res (xa-tv-finish-a64-res core-res)))
     (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path) res (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))
 
@@ -827,7 +831,8 @@
          (sb (xa-cmod-sandbox-p cmod0))
          (bclo-tbl (xa-air-rt-bclo-table)))
     (if (and (not (eq prof 'o0)) (null verify-ir) (null sb) (null (xa-cmod-o2-p cmod0)) (fx>= n-f0 64)
-             (null (xa-air-wproof-module-proposals-p cmod0)))
+             (null (xa-air-wproof-module-proposals-p cmod0))
+             (not (xa-pgo-active-p (xa-cmod-pgo cmod0))))
       (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
         (if (xa-air-err-p sr)
           (error (cdr sr))
@@ -883,7 +888,7 @@
              (prof-real (if o0-p nil prof))
              (no-inl (or o0-p (not (null prof-real)) (not (null (xa-cmod-trace-fn cmod0)))))
              (on-p (xa-on-cmod-on-p cmod0))
-             (rlmod (xa-air-opt-compile-hmod-cw-on o0-p hmod no-inl (xa-air-cwclo-cmod-ok-p cmod0) on-p))
+             (rlmod (xa-air-opt-compile-hmod-cw-on-pgo o0-p hmod no-inl (xa-air-cwclo-cmod-ok-p cmod0) on-p (xa-cmod-pgo cmod0)))
              (lmod (xa-on-v rlmod on-p))
              (_verify (if verify-ir (xa-air-m4b-verify-user lmod) t))
              (lfuncs0 (xa-air-mod-funcs lmod))
@@ -897,7 +902,9 @@
              (lfuncs (if (null prof-real)
                        lfuncs0
                        (xa-air-attach-prof-fids-loop lfuncs0 (xa-cmod-xcmfuns cmod0p) top-fn nil)))
-             (f-sp (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
+             (_pgo-cap (if (xa-pgo-capture-p (xa-cmod-pgo cmod0p)) (xa-pgo-cap-raise-fns (xa-cmod-pgo cmod0p) lfuncs) nil))
+             (f-sp0 (xa-air-split-top-fn lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
+             (f-sp (cons (xa-pgo-order-air-fns (car f-sp0) (xa-cmod-pgo cmod0p) nil) (cdr f-sp0)))
              (u-nhr (xa-be-a64-user-nhr-fns (car f-sp) cmod0p))
              (tv-on (and verify-ir (not (null (xa-tv-dump-dir)))))
              (u-res (if tv-on
@@ -938,16 +945,17 @@
 ;; Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
 ;; stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
 (def xa-be-a64-compile-elf-eval (forms) (!jit !io !fs !try)
-  (let* ((on-p (xa-on-cli-raw-path))
-         (tc-mode (cond ((xa-cli-no-typecheck-p) t) ((xa-cli-strict-types-p) 'strict) (t nil)))
-         (cmod0 (xa-be-a64-cmod-with-dotprod
-                  (xa-be-a64-cmod-with-lse
-                    (xa-air-prep-cmod-core forms "all" t nil t nil nil nil t tc-mode nil t nil)
-                    (xa-be-a64-cli-lse-p))
-                  (xa-be-a64-cli-dotprod-p)))
-         (cmod (if (null on-p) cmod0 (xa-on-cmod-enable cmod0))))
-    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
-      (xa-be-a64-build-elf-from-cmod cmod nil) "O1" "aarch64-linux" "a64-elf")))
+  (progn (xa-cli-pgo-reject-if-present)
+    (let* ((on-p (xa-on-cli-raw-path))
+           (tc-mode (cond ((xa-cli-no-typecheck-p) t) ((xa-cli-strict-types-p) 'strict) (t nil)))
+           (cmod0 (xa-be-a64-cmod-with-dotprod
+                    (xa-be-a64-cmod-with-lse
+                      (xa-air-prep-cmod-core forms "all" t nil t nil nil nil t tc-mode nil t nil)
+                      (xa-be-a64-cli-lse-p))
+                    (xa-be-a64-cli-dotprod-p)))
+           (cmod (if (null on-p) cmod0 (xa-on-cmod-enable cmod0))))
+      (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
+        (xa-be-a64-build-elf-from-cmod cmod nil) "O1" "aarch64-linux" "a64-elf"))))
 
 ;;; ============================================================================
 ;;; 9b. AArch64 In-Process W^X JIT & XAO1 Emitters

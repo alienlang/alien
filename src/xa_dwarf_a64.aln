@@ -494,11 +494,12 @@
       (vec 'xa-on-elf out (xa-on-cmod-get-fns cmod) (xa-on-cmod-get-ev cmod))
       out)))
 
-;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof` with inline opt-notes capture (zero replay).
+;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof` with inline opt-notes capture (zero replay) and optional PGO sidecar.
 (def xa-compile-air-a64-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs !try)
   (let* ((on-p (xa-on-cli-raw-path))
+         (pgo (xa-cli-pgo-load-checked (eq o2 t) (and (null prof) (null trace-fn)) 'verify-first))
          (cmod0 (xa-be-a64-cmod-with-dotprod
-                  (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+                  (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts-pgo forms caps-str shk prof pure o2 contracts trace-fn t pgo)
                     (xa-be-a64-cli-lse-p))
                   (xa-be-a64-cli-dotprod-p)))
          (cmod1 (xa-cmod-upd cmod0 :dbg (xa-dws-ctx (nth 1 dbg))))

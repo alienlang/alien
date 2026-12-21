@@ -669,14 +669,15 @@
                (m2 (if (and (fx= (fxand m1 2) 0) (xa-air-opt-licm-tag-p at "lv-avx2")) (fxor m1 2) m1)))
           (xa-be-x64-lv-dual-bits blocks (fx+ b 1) nb m2))))))
 
-(def xa-be-x64-ra-remat-ipra-on (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p)
+;; Single implementation of `xa-be-x64-ra-remat-ipra` with optional opt-notes (`on-p`) and explicit `fn-pgo` hints.
+(def- xa-be-x64-ra-remat-ipra-on-pgo (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p fn-pgo)
   (let* ((blks00 (xa-air-fn-blocks air-fn00))
          (dmask (if (vecp blks00) (xa-be-x64-lv-dual-bits blks00 0 (vec-len blks00) 0) 0))
          (a512 (not (fx= (fxand dmask 1) 0)))
          (a256 (not (fx= (fxand dmask 2) 0)))
          (dual (not (fx= dmask 0)))
          (r0a (if (and dual fast-ra-p) nil
-                (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
+                (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
          (wc-bid0 (if (or dual (null r0a) (not (xa-air-opt-loop-enabled-p air-fn00))
                           (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc)))
                     nil (xa-be-x64-wc-guard-ent-bid air-fn00 (nth 0 r0a))))
@@ -684,7 +685,7 @@
                       (xa-be-x64-wide-unlowered-p (nth 0 r0a) (nth 1 (nth 1 r0a)) (xa-air-ra-res-loc-map (nth 2 r0a)))))
          (flm-nwc (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-no-wc t))
          (r0 (if wc-bad
-               (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m flm-nwc)
+               (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m flm-nwc fn-pgo)
                r0a))
          (rsn0
            (if (and dual (not (null r0)))
@@ -697,7 +698,7 @@
              nil))
          (bad0 (and dual (or (null r0) (not (null rsn0)))))
          (r1 (if (and bad0 a512 (not fast-ra-p))
-               (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx512-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m flm-nwc)
+               (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx512-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m flm-nwc fn-pgo)
                r0))
          (rsn1
            (if (and bad0 (not (null r1)))
@@ -710,7 +711,7 @@
              nil))
          (bad1 (and bad0 (or (null r1) (not (null rsn1)))))
          (res (if bad1
-                (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m flm-nwc)
+                (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m flm-nwc fn-pgo)
                 r1)))
     (if (not on-p)
       res
@@ -741,9 +742,13 @@
                  (t nil))))
         (list (nth 0 res) (nth 1 res) (nth 2 res) ev0)))))
 
-;; Wrapper over `xa-be-x64-ra-remat-ipra-on` with opt-notes disabled.
+;; Wrapper over `xa-be-x64-ra-remat-ipra-on-pgo` with PGO disabled.
+(def xa-be-x64-ra-remat-ipra-on (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p)
+  (xa-be-x64-ra-remat-ipra-on-pgo air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p nil))
+
+;; Wrapper over `xa-be-x64-ra-remat-ipra-on-pgo` with opt-notes and PGO disabled.
 (def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-  (xa-be-x64-ra-remat-ipra-on air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map nil))
+  (xa-be-x64-ra-remat-ipra-on-pgo air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map nil nil))
 ;; Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
 (def- xa-be-x64-r1w-fix-params (params (acc !map)) -> !map
   (if (null params)
@@ -1491,21 +1496,21 @@
                 (xa-air-fn-caps fn) nbs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                 (xa-air-fn-attrs fn)))))))))
 ;; Single RA (+ optional remat) pass returning `(list air-fn mir ra)`.
-(def- xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+(def- xa-be-x64-ra-remat-once (air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)
   (let* ((mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm air-fn target nogc-fns fn-lbl-map) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
-                (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
+                (xa-air-ra-allocate-opts-pgo (nth 0 mir0) target check-p (xa-pgo-project-fn-pgo fn-pgo air-fn))))
          (fn1a (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target)))
          (fn1 (if (null fn1a) nil (xa-air-l-r1w-fn fn1a))))
     (if (null fn1)
       (list air-fn mir0 ra0)
       (let* ((mir1 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc-flm fn1 target nogc-fns fn-lbl-map) fn1 ipra-m))
-             (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
+             (ra1 (xa-air-ra-allocate-opts-pgo (nth 0 mir1) target check-p (xa-pgo-project-fn-pgo fn-pgo fn1))))
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 ;; Bounded post-RA fixpoint applying `xa-be-x64-r1w-param-ra-fn` until verified clean; fails closed by stripping all
 ;; remaining `val`-param-derived `tag0` sites and re-allocating once if the iteration bound `rem` is exhausted.
-(def- xa-be-x64-r1w-post-ra-fix (air-fn mir ra fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map rem)
+(def- xa-be-x64-r1w-post-ra-fix (air-fn mir ra fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map rem fn-pgo)
   (let ((nfn (xa-be-x64-r1w-param-ra-fn air-fn (nth 0 mir) (nth 1 mir) ra fn-lbl-map ipra-m)))
     (cond
       ((null nfn) (list air-fn mir ra))
@@ -1513,15 +1518,15 @@
        (let ((ffn (xa-be-x64-r1w-strip-all-fn air-fn)))
          (if (null ffn)
            (list air-fn mir ra)
-           (xa-be-x64-ra-remat-once ffn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))))
+           (xa-be-x64-ra-remat-once ffn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo))))
       (t
-       (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
+       (let ((r (xa-be-x64-ra-remat-once nfn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)))
          (xa-be-x64-r1w-post-ra-fix (nth 0 r) (nth 1 r) (nth 2 r) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map
-           (fx- rem 1)))))))
+           (fx- rem 1) fn-pgo))))))
 ;; xa-be-x64-ra-remat-ipra without the AVX2 retry: vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn)
 ;; first so newly adjacent `mul`/`mulh` pairs are legalized for GC-root rule R1 (xa-air-l-r1w-fn-ex), RA runs, and
 ;; post-RA unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
-(def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+(def- xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo)
   (let* ((bmi2-ok (and (not fast-ra-p) (xa-air-opt-loop-enabled-p air-fn00) (xa-be-x64-bmi2-enabled-p fn-lbl-map)))
          (allow-wc (not (and (mapp fn-lbl-map) (has fn-lbl-map 'xa-no-wc))))
          (air-fn00a (if bmi2-ok (xa-be-x64-bmi2-ver-ext-fn-ex (xa-be-x64-bmi2-ver-fn-ex air-fn00 allow-wc) target allow-wc) air-fn00))
@@ -1530,10 +1535,10 @@
          (air-fn0 (xa-air-l-r1w-fn-ex air-fn0a (not fast-ra-p)))
          (air-fn1 (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (air-fn (if (eq air-fn1 air-fn0) air-fn1 (xa-air-l-r1w-fn-ex air-fn1 (not fast-ra-p))))
-         (r0a (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))
+         (r0a (xa-be-x64-ra-remat-once air-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo))
          (sc-fn (xa-be-x64-sink-spilled-cpuhas-fn (nth 0 r0a) (nth 1 (nth 1 r0a)) (xa-air-ra-res-loc-map (nth 2 r0a))))
-         (r0 (if (null sc-fn) r0a (xa-be-x64-ra-remat-once sc-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map))))
-    (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3)))
+         (r0 (if (null sc-fn) r0a (xa-be-x64-ra-remat-once sc-fn fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map fn-pgo))))
+    (xa-be-x64-r1w-post-ra-fix (nth 0 r0) (nth 1 r0) (nth 2 r0) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map 3 fn-pgo)))
 ;; Lower one ABI-checked AIR-L function with optional module-wide `sv-m`, target descriptor `td`, `nogc-fns`, and
 ;; `nhr-ctx` (`(nhr-fns . nhr-target)`, `('local . nhr-target)` / `'local` for self-only check, or `nil`).
 (def xa-be-x64-compile-fn-ra-sv-td-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx)
@@ -1547,9 +1552,11 @@
   (let* ((mv-m (if (and (not (null fn-lbl-map)) (has fn-lbl-map 'xa-mv-excl-map)) (get fn-lbl-map 'xa-mv-excl-map) nil))
          (air-l-fn0 (if (not (null mv-m)) (xa-air-ipa-svnm-tag-one-x64 air-l-fn00 mv-m) air-l-fn00))
          (rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
-         (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions)))))
-    (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx air-l-fn0 p (not (null rt)))
-      fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)))
+         (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions))))
+         (pgo (xa-cmod-pgo cmod))
+         (fn-pgo (if (or rt (not (xa-pgo-active-p pgo))) nil (xa-pgo-match-fn-blocks pgo air-l-fn00 "x64-m4b"))))
+    (xa-be-x64-compile-fn-legalized-b (xa-be-x64-legalize-fpx air-l-fn0 p (not (null rt)))
+      fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m (not fast-ra-p) fn-pgo)))
 ;; True when x86-64 MIR op `op` reads or writes the thread context (`gs:` / pinned-`r15` TC slot, `rd/wrgsbase`).
 (def- xa-be-x64-r15b-tc-op-p ((op i64)) -> bool
   (or (fx= op 70) (fx= op 71) (fx= op 150) (fx= op 177) (fx= op 178)))
@@ -1669,9 +1676,9 @@
   (let ((flm (if (and (not (null td)) (xa-tgt-freestanding-p td) (mapp fn-lbl-map) (not (has fn-lbl-map 'xa-no-bmi2)))
                (put fn-lbl-map 'xa-no-bmi2 t) fn-lbl-map)))
     (xa-be-x64-compile-fn-legalized-b air-l-fn0 flm data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m
-      (not fast-ra-p))))
-;; xa-be-x64-compile-fn-legalized with `r15` borrowing allowed only when `r15b-ok`.
-(def- xa-be-x64-compile-fn-legalized-b (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m r15b-ok)
+      (not fast-ra-p) nil)))
+;; xa-be-x64-compile-fn-legalized with `r15` borrowing allowed only when `r15b-ok` and explicit `fn-pgo` hints.
+(def- xa-be-x64-compile-fn-legalized-b (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m r15b-ok fn-pgo)
   (cond
     ((and (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "x64-hw-leaf") (or (null td) (not (xa-tgt-windows-p td)))) (xa-x64-compile-media-leaf (xa-air-fn-name air-l-fn0) cmod))
     ((and (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani") (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "hw-sha1") (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "noguard") (or (null td) (not (xa-tgt-windows-p td)))) (let ((bl (xa-be-x64-reserve-blk-lbls 2 cmod))) (xa-air-ok (list (xa-be-x64-sha1-hw-ir (xa-be-x64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map) (car bl) (fx+ (car bl) 1)) (cdr bl) (list 0 0 0 'fast (if check-p (list nil 0 t 0) nil))))))
@@ -1698,7 +1705,7 @@
                      (t (put nogc-fns fn0-name t))))
          (air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-x64-mark-os-direct-allocs air-l-fn0)))
          (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
-         (rm (xa-be-x64-ra-remat-ipra-on air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m fn-lbl-map on-p))
+         (rm (xa-be-x64-ra-remat-ipra-on-pgo air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m fn-lbl-map on-p fn-pgo))
          (on-ev (if on-p (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
@@ -1730,10 +1737,15 @@
              (loc-map (xa-air-ra-res-loc-map ra-res))
              (use-cnt-m (xa-be-x64-count-fn-uses blks nblks vmap (vec-len (xa-air-ra-mfn-vregs mfn))))
              (bjoin-m (if fast-ra-p nil (xa-be-x64-map-or-nil (xa-be-x64-build-bool-joins blks 0 nblks use-cnt-m (map)))))
-             (emit-ord0 (if fast-ra-p (xa-air-ra-res-order ra-res)
-                          (xa-be-x64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil)))
-             (emit-ord (if fast-ra-p emit-ord0
-                         (xa-be-x64-r3-latch-fallthrough (xa-be-x64-order-shallow-dag emit-ord0 blks air-l-fn) blks air-l-fn)))
+             (cand-pgo (if fast-ra-p nil (xa-pgo-project-fn-pgo fn-pgo air-l-fn)))
+             (cpr (if (null cand-pgo) nil (xa-be-x64-partition-cold-pair (xa-air-ra-res-order ra-res) blks bjoin-m nil nil)))
+             (pgo-lo (if (null cpr) nil (xa-pgo-native-block-layout air-l-fn (car cpr) (cdr cpr) cand-pgo)))
+             (emit-ord0 (cond (fast-ra-p (xa-air-ra-res-order ra-res))
+                              ((not (null pgo-lo)) nil)
+                              (t (xa-be-x64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))))
+             (emit-ord (cond (fast-ra-p emit-ord0)
+                             ((not (null pgo-lo)) pgo-lo)
+                             (t (xa-be-x64-r3-latch-fallthrough (xa-be-x64-order-shallow-dag emit-ord0 blks air-l-fn) blks air-l-fn))))
              (leaf-plan (xa-be-leaf-c-abi-plan data-map))
              (xcands (if (and (not (null td)) (xa-tgt-win64-abi-p td) (not (null (xa-be-leaf-ctx-of data-map)))) '(5 4 3 2 1 0) nil))
              (fmode0 (if (not (null leaf-plan)) 'force-frame 'try-frameless))
@@ -1775,12 +1787,12 @@
         (cond
           ((and (numberp wc-bid) (not (xa-be-x64-wc-vzu-ok-p ir-list wc-bid blk-lbl-map)))
            (xa-be-x64-compile-fn-legalized-b air-l-fn0 (put (if (null fn-lbl-map) (map) fn-lbl-map) 'xa-no-wc t)
-             data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m r15b-p))
+             data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m r15b-p fn-pgo))
           ((and r15b-p (or (not (xa-be-x64-r15b-ir-ok-p ir-list t (xa-be-x64-r15b-lbls ir-list (map)) nil nil))
                            (and (xa-be-x64-r15b-uses-r15-p ir-list) (not (xa-be-x64-r15b-frame-ok-p ir-list)))
                            (not (eq (xa-cmod-xcmquos new-cmod) (xa-cmod-xcmquos cmod)))))
            (xa-be-x64-compile-fn-legalized-b air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns
-             nhr-ctx ipra-m nil))
+             nhr-ctx ipra-m nil fn-pgo))
           ((null (car chk))
           (xa-air-err (cat "Post-emission IR check failed in "
                         (cat fname (cat ": " (xa-be-x64-join-errs (cdr chk)))))))
@@ -1873,7 +1885,8 @@
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def- xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (let ((nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
-    (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod fast-ra-p check-p target sv-m
+    (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map
+      (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target sv-m
       (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) nil acc)))
 ;; Compile every function in an AIR-L module sequentially while threading updated cmod intern tables.
 (def xa-be-x64-compile-mod-loop-opts (funcs fn-lbl-map data-map cmod fast-ra-p check-p acc)
@@ -1890,7 +1903,8 @@
              (target (xa-air-ra-target-x64))
              (sv-m (xa-be-x64-compute-sv-lbls funcs fn-lbl-map))
              (nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
-        (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) dm cmod fast-ra-p check-p target
+        (xa-be-x64-compile-mod-loop-facts-ex funcs (xa-be-x64-fpx-label-map fn-lbl-map) dm
+          (xa-pgo-cmod-with-noguard cmod funcs) fast-ra-p check-p target
           sv-m (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx))
           keep-call-trap-p nil)))))
 ;; Verify and compile an entire AIR-L module to x86-64 IR lists with explicit privilege and check flags.
