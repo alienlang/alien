@@ -18,7 +18,7 @@ Status: approved and implemented (unanimous 3-reviewer adversarial design review
 
 - **Pillar 1 (`R3-1`, `S1-5`, `O3-2`):**
   - **Exclude x86-64 `v.fma` (`'fused` and SLP `v.fma`) from Overlapping-Lap Tails:** Historically (v5-v6) [`xa-be-x64-v-fast-fma`](../src/xa_be_x64_isel_b.aln#L2226) could swap multiplicand NaN priority when tied to `ax`; Wave-4D updated `xa-be-x64-v-fast-fma` to emit `vfmadd132` (`dx == ax`), `vfmadd213` (`dx == bx`), and `vfmadd231` (`dx == cx`) preserving strict `(a, b, c)` NaN order, while overlapping-lap tails conservatively keep `v.fma` excluded (and Gate 7 pins raw-byte NaN identity at `N = W + 1`). Binary FP ops in [`xa-be-x64-v-fast-binop`](../src/xa_be_x64_isel_b.aln#L2174) also refuse operand swapping on floating-point lanes so their NaN priority is fixed across x86-64 and AArch64.
-  - **Hot-Loop Liveness & AArch64 `xa-be-a64-fq-pre-id` Return Contract (`S1-5`, `O3-2`):** Recomputes `ml_end = lim_W + W*S` and `iv_end` inside the cold 1-block tail `_vtb` (avoiding explicit `ml` threading into `_vtb`, while noting [`xa-air-opt-l-sr-binop`](../src/xa_air_opt_airl_a.aln#L1121) may fold `(ml - W*S) + W*S` back to `ml` on plain `l.sub` arms). Fixed [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_b.aln#L2801) so it checks whether the **returned hoist target** (not `(car ps)`) is a `"loop-header"` and returns **`b` (the current block ID, never `-1`)** for local quieting in `_vtb` while preserving `vbody_W -> pre_W` hoisting.
+  - **Hot-Loop Liveness & AArch64 `xa-be-a64-fq-pre-id` Return Contract (`S1-5`, `O3-2`):** Recomputes `ml_end = lim_W + W*S` and `iv_end` inside the cold 1-block tail `_vtb` (avoiding explicit `ml` threading into `_vtb`, while noting [`xa-air-opt-l-sr-binop`](../src/xa_air_opt_airl_a.aln#L1086) may fold `(ml - W*S) + W*S` back to `ml` on plain `l.sub` arms). Fixed [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_b.aln#L2801) so it checks whether the **returned hoist target** (not `(car ps)`) is a `"loop-header"` and returns **`b` (the current block ID, never `-1`)** for local quieting in `_vtb` while preserving `vbody_W -> pre_W` hoisting.
 - **Pillar 2 (`N3-1`, `O3-1`, `S2-5`):**
   - Corrected the writability-probe builder citation from `xa-air-opt-lv-mat-srcs` to [`xa-air-opt-lv-map-wr-chks`](../src/xa_air_opt_loop_vec.aln#L1091).
 - **Pillar 3 (`O2-2`, `R2-2`, `S3-5`, `R3-2`, `O3-3`, `R2-4`):**
@@ -204,7 +204,7 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
 
 ### 4.1 Motivation & Scope
 
-In loops operating on multiple packed typed vectors of the same kind (for example `acc[0] = acc[0] + v` alongside `out[i] = v * 2.0`, or `out[i] = coeff[0] * x[i] + coeff[1]`), LICM's disjoint-subtag write mask ([`xa-air-licm-wmask-blks`](../src/xa_comp_vecn.aln#L2962)) cannot prove `&acc != &out` or `&coeff != &out`. Consequently, `coeff[0]`/`coeff[1]` are reloaded every iteration (AND block downstream SIMD auto-vectorization), while `acc[0]` suffers per-iteration load-hit-store stalls.
+In loops operating on multiple packed typed vectors of the same kind (for example `acc[0] = acc[0] + v` alongside `out[i] = v * 2.0`, or `out[i] = coeff[0] * x[i] + coeff[1]`), LICM's disjoint-subtag write mask ([`xa-air-licm-wmask-blks`](../src/xa_comp_vecn.aln#L2960)) cannot prove `&acc != &out` or `&coeff != &out`. Consequently, `coeff[0]`/`coeff[1]` are reloaded every iteration (AND block downstream SIMD auto-vectorization), while `acc[0]` suffers per-iteration load-hit-store stalls.
 
 **Wave-2 Scope (Fail-Closed & Verifier-Clean):**
 

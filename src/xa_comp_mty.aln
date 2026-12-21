@@ -2602,13 +2602,20 @@
         (if (and (stringp mx) (has ub-m (cat "|pos|" mx)))
           (xa-air-ipa-ub-res1 mx ub-m bnd-m vb-m fw-m) nil)))))
 
-;; Seed `|ge0|` entries in `ub-m` for entry params carrying `(range lo _)` (`lo >= 0`) or converged `ub-res` `g:` facts.
+;; Seed `|ge0|`, `'g0`, `'gm30`, and `'l30` entries in `ub-m` for entry params from `(range lo hi)` or converged `ub-res`.
 (def xa-air-ipa-ub-seed-ge0 (nm bps (j i64) ub-res ub-m)
   (if (null bps) ub-m
     (let* ((p (car bps)) (pn (xa-air-v-param-name p)) (rng (xa-air-opt-kb-param-rng (xa-air-v-param-facts p)))
-           (gk (cat nm ":g:" (str j))) (gv (get ub-res gk))
-           (ok (or (eq gv t) (and (pairp rng) (numberp (car rng)) (>= (car rng) 0)))))
-      (xa-air-ipa-ub-seed-ge0 nm (cdr bps) (fx+ j 1) ub-res (if ok (put ub-m (cat "|ge0|" pn) t) ub-m)))))
+           (gv (get ub-res (cat nm ":g:" (str j))))
+           (mv (get ub-res (cat nm ":m:" (str j))))
+           (lv (get ub-res (cat nm ":l:" (str j))))
+           (g-ok (or (eq gv t) (and (pairp rng) (numberp (car rng)) (>= (car rng) 0))))
+           (m-ok (or g-ok (eq mv t) (and (pairp rng) (numberp (car rng)) (>= (car rng) -1073741823))))
+           (l-ok (or (eq lv t) (and (pairp rng) (numberp (car rng)) (numberp (cdr rng)) (>= (car rng) 0) (<= (cdr rng) 1073741823))))
+           (u1 (if g-ok (put (put (put ub-m (cat "|ge0|" pn) t) (cons 'g0 pn) t) (cons 'gm30 pn) t) ub-m))
+           (u2 (if m-ok (put u1 (cons 'gm30 pn) t) u1))
+           (u3 (if l-ok (put u2 (cons 'l30 pn) t) u2)))
+      (xa-air-ipa-ub-seed-ge0 nm (cdr bps) (fx+ j 1) ub-res u3))))
 
 ;; Unwrap `and`-chain `(l.select cond t-val nil) != nil` into proven true condition facts in `ub-m`.
 (def xa-air-ipa-ub-nnil-wl (wl cmp-m sub-m ub-m (fuel i64))
@@ -2728,7 +2735,7 @@
            (sc (if (fx< c3 0) n (let ((p (string-find s ";" (fx+ c3 1)))) (if (fx< p 0) n p)))))
       (if (fx< c3 0) nil
         (let ((ks (sub s (fx+ c2 1) c3)) (ss (sub s (fx+ c3 1) sc)))
-          (if (and (not (equal ss "200")) (or (not (or (equal ks "0") (equal ks "1") (equal ks "2") (equal ks "3"))) (not (equal ss "0")))) t
+          (if (and (not (equal ss "200")) (or (not (or (equal ks "0") (equal ks "1") (equal ks "2") (equal ks "3"))) (not (or (equal ss "0") (equal ss "300"))))) t
             (xa-air-ipa-ub-has-span-p s (fx+ sc 1) n)))))))
 
 ;; True when serialized `ipa-ub` attr string `"pi:pj:K:sh;..."` contains any non-`len-ge` (`sh != 200`) bound (including unshifted `K=0..3` entries).

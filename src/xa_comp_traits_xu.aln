@@ -1879,6 +1879,22 @@
         f1
         (xa-air-opt-dom-span-bce-fn (xa-air-opt-r1-bce-win-fn (xa-air-opt-unbox-tag-iv-fn f1)))))))
 
+;; Apply `xa-air-opt-dom-span-bce-fn` + `xa-air-opt-r2-rel-bce-fn` across `fns` for standalone AIR-L pass verification.
+(def- xa-air-dsb-r2-opt-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-dsb-r2-opt-fns (cdr fns) (cons (xa-air-opt-r2-rel-bce-fn (xa-air-opt-dom-span-bce-fn (car fns))) acc))))
+
+;; Standalone `--call` driver running `ipa-len-range-l-mod` + `dom-span-bce` + `r2-rel-bce` + `xa-air-verify-mod`.
+(def xa-air-dsb-opt-airl-file (in-path out-path) (!fs !try)
+  (let* ((pr (xa-air-parse-str (read-file in-path)))
+         (m0 (if (car pr) (cdr pr) (error (cat "air-parse: " (cdr pr)))))
+         (f1 (xa-air-ipa-len-range-l-mod (xa-air-mod-funcs m0) (xa-air-mod-data m0)))
+         (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+               (xa-air-dsb-r2-opt-fns f1 nil) (xa-air-mod-attrs m0)))
+         (vr (xa-air-verify-mod m1)))
+    (if (null (car vr)) (error (cat "air-verify: " (car (cadr vr))))
+      (progn (write-file out-path (xa-air-print-mod m1)) t))))
+
 ;; Refine half-bounded interval `rm` along true (`pol=t`) or false (`pol=nil`) branch edge of `(op a b)`.
 ;; Under `-O2` (`bidir-p = t`), refines both LHS and RHS; under `-O1`/`-Os`, refines LHS else RHS (zero extra cost).
 (def xa-air-ipa-lr-edge-rm-opt (ci pol rm addk-m bidir-p)
