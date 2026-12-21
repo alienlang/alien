@@ -1030,6 +1030,13 @@
         "tests/bench_history_test.aln"
         (list "--strict-types" "--verify-ir")
         "BENCH_HISTORY_TESTS_PASSED"
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "perf_guard_tradeoff --verify-ir"
+        "tests/perf_guard_tradeoff_test.aln"
+        (list "--verify-ir")
+        "PERF_GUARD_TRADEOFF_TESTS_PASSED"
         (all-modes)))))
 
 ;; Builds tests/prop_test.aln for aarch64-linux at -O2 and runs it under qemu-aarch64, or prints [SKIP] when
