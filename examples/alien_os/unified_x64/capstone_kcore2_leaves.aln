@@ -931,9 +931,31 @@
          (put-u64! out 24 (bit-or (shl rx 16) ry))
          (put-u64! out 32 (bit-or (shl rw 16) rh))
          (put-u64! out 40 1280)
+         (return 0)))
+
+    ;; Unified formatter dispatcher over (a, b, out) selecting formatter by kind = out[0..8):
+    ;; 0=kern_msg(percpu,meta,out) 1=prot(percpu,meta,out) 2=gpuinput(v,evt,out) 3=dom_report(doms,st,out[d@0])
+    ;; 4=sched(st,cnts,out[hdr@0..48]) 5=spawn(doms,d_in_b0,out) 6=cpu_row(st,percpu,out[c_tag@0])
+    ;; 7=witness(st,meta,out) 8=shell_msg(mid_in_b0,out) 9=val(v_in_b0,kind_in_b8,out).
+    ;; For kinds 3,4,6: caller places payload at out[8..56) and kind at out[0]; shifted down to out[0..48) before call.
+    '(def kc2_fmt_dispatch ((a (slice u8)) (b (slice u8)) (out (slice u8 mut))) -> i64
+       (if (< (len out) 64) (return 0))
+       (let ((kind i64 (load-u64 out 0)))
+         (if (= kind 0) (return (call-leaf kc2_fmt_kern_msg a b out)))
+         (if (= kind 1) (return (call-leaf kc2_fmt_prot a b out)))
+         (if (= kind 2) (return (call-leaf kc2_fmt_gpuinput a b out)))
+         (if (= kind 7) (return (call-leaf kc2_fmt_witness a b out)))
+         (if (= kind 5) (return (if (< (len b) 8) 0 (call-leaf kc2_fmt_spawn a (load-u64 b 0) out))))
+         (if (= kind 8) (return (if (< (len b) 8) 0 (call-leaf kc2_fmt_shell_msg out (load-u64 b 0)))))
+         (if (= kind 9) (return (if (< (len b) 16) 0 (call-leaf kc2_fmt_val out (load-u64 b 0) (load-u64 b 8)))))
+         (let ((j i64 0))
+           (while (< j 48) (put-u64! out j (load-u64 out (+ j 8))) (set! j (+ j 8))))
+         (if (= kind 3) (return (call-leaf kc2_fmt_dom_report a b out)))
+         (if (= kind 4) (return (call-leaf kc2_fmt_sched a b out)))
+         (if (= kind 6) (return (call-leaf kc2_fmt_cpu_row a b out)))
          (return 0)))))
 
-;; Full Unified Kernel Core Wave-16C Typed Alien-S leaf module (33 leaves).
+;; Full Unified Kernel Core Wave-16C Typed Alien-S leaf module (34 leaves).
 (def xa-kcore2-mod-src ()
   (append (xa-kc2-prim-src) (xa-kc2-fmt-shell-p1) (xa-kc2-fmt-shell-p2)
           (xa-kc2-fmt-dom-src) (xa-kc2-fmt-kern-p1) (xa-kc2-fmt-kern-p2)
