@@ -8,12 +8,16 @@
 
   (import kvm_boot_com1 :as com1)
   (import kvm_boot_sys :as ksys)
+  (import kvm_boot_virtio :as vblk)
 
-  (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
-  (extern-c c-stop-signal "kb_stop_signal" () -> i32)
-  (extern-c c-set-stop-signal "kb_set_stop_signal" ((sig i32)) -> void)
-  (extern-c c-vblk-mmio "kb_vblk_mmio" ((vm c-ptr) (off u64) (len u32) (wr i32)) -> i32)
-  (extern-c c-check-io "kb_check_io" ((vm c-ptr) (out5 c-ptr)) -> i32)
+  (extern-c c-stop-ctl "kb_stop_ctl" ((op i32) (val u64)) -> u64)
+  (extern-c c-check-io "kb_check_io" ((vm c-ptr)) -> u64)
+
+  ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds.
+  (def- c-now-ns () -> int !ffi (ksys/monotonic-ns))
+
+  ;; Read current async stop signal number (0 if none).
+  (def- stop-sig () -> i64 !ffi (as-fx (c-stop-ctl 0 0)))
 
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
@@ -24,21 +28,9 @@
   ;; Read backing disk byte length from Vm+40.
   (def vm-disk-size ((vm int)) -> int !ffi (ffi-read-u64 vm 40))
 
-  ;; Mark guest physical pages [first..last] dirty in Vm.host_dirty (Vm+88, 256 B).
-  (def- mark-dirty-loop ((vm int) (p i64) (last i64)) -> bool !ffi
-    (if (fx> p last)
-      t
-      (let* ((off (fx+ 88 (fxshl (fxshr p 5) 2)))
-             (old (ffi-read-u32 vm off)))
-        (ffi-write-i32 vm off (fxor old (fxshl 1 (fxand p 31))))
-        (mark-dirty-loop vm (fx+ p 1) last))))
-
   ;; Mark host-written guest RAM span [addr, addr+n) dirty when hybrid warm reset is active.
   (def vm-mark-host-dirty ((vm int) (addr int) (n int)) -> bool !ffi
-    (let ((rw-end (ffi-read-u64 vm 56)))
-      (if (and (not (= rw-end 0)) (> n 0) (<= addr 8388608) (<= n (- 8388608 addr)))
-        (mark-dirty-loop vm (fxshr (as-fx addr) 12) (fxshr (as-fx (- (+ addr n) 1)) 12))
-        t)))
+    (vblk/vm-mark-host-dirty vm addr n))
 
   ;; Write one struct kvm_segment descriptor (24 B) at sr+off.
   (def- write-seg ((sr int) (off i64) (lim i64) (sel i64) (typ i64)
@@ -262,7 +254,7 @@
 
   ;; Retry KVM_RUN across EINTR while checking async stop signals and blocked SIGUSR1 kicks.
   (def- kvm-run-retry ((vm int) (run int) (sig-buf int)) -> i64 (!io !ffi)
-    (let ((st0 (c-stop-signal)))
+    (let ((st0 (stop-sig)))
       (if (not (fx= st0 0))
         (fx+ 128 st0)
         (let ((rc (ksys/kvm-ioctl vm 10 0)))
@@ -271,13 +263,13 @@
             (let ((err (ksys/errno-val)))
               (if (not (fx= err 4))
                 (progn (print-err (cat "kvm_boot: KVM_RUN: " (ksys/err-str err))) 1)
-                (let ((st1 (c-stop-signal)))
+                (let ((st1 (stop-sig)))
                   (if (not (fx= st1 0))
                     (fx+ 128 st1)
                     (let ((sig (ksys/sigtimedwait-usr1 sig-buf)))
                       (if (fx> sig 0)
                         (progn
-                          (c-set-stop-signal sig)
+                          (c-stop-ctl 1 sig)
                           (ffi-write-u8 run 1 1)
                           (fx+ 128 sig))
                         (kvm-run-retry vm run sig-buf))))))))))))
@@ -305,8 +297,8 @@
                    (ffi-write-u64 evt 16 addr)
                    (ffi-write-u64 evt 24 mlen)
                    6)
-                 (let ((off (- addr 4272947200)))
-                   (if (not (fx= (c-vblk-mmio vm off mlen wr) 0))
+                 (let ((off (as-fx (- addr 4272947200))))
+                   (if (not (fx= (vblk/vblk-window-access vm off wr (ffi-ptr-add run 40) mlen) 0))
                      (progn
                        (ffi-write-u64 evt 0 1)
                        (ffi-write-u64 evt 8 wr)
@@ -315,9 +307,17 @@
                        6)
                      (vcpu-step-loop vm evt sig-buf 1))))))
             ((fx= reason 2)
-             (if (not (fx= (c-check-io vm evt) 0))
-               1
-               (progn (ffi-write-u64 evt 40 mmio-seen) 0)))
+             (let ((data (c-check-io vm)))
+               (if (= data 0)
+                 1
+                 (progn
+                   (ffi-write-u64 evt 0 (ffi-read-u16 run 34))
+                   (ffi-write-u64 evt 8 (ffi-read-u8 run 32))
+                   (ffi-write-u64 evt 16 (ffi-read-u8 run 33))
+                   (ffi-write-u64 evt 24 (ffi-read-u32 run 36))
+                   (ffi-write-u64 evt 32 data)
+                   (ffi-write-u64 evt 40 mmio-seen)
+                   0))))
             ((fx= reason 5) 2)
             ((fx= reason 8) 3)
             ((fx= reason 17) (ffi-write-u64 evt 0 (ffi-read-u32 run 32)) 4)
@@ -348,7 +348,7 @@
                     (run-until-loop vm u1 stop sample-buf evt sig-buf poll-buf)))
                  ((fx= crc 1) (print-err "kvm_boot: EOF on input before guest halt") (cons 1 u1))
                  ((fx= crc 2) (print-err (cat "kvm_boot: bench mismatch: " (com1/Com1-bench-err u1))) (cons 1 u1))
-                 ((fx= crc 4) (cons (fx+ 128 (c-stop-signal)) u1))
+                 ((fx= crc 4) (cons (fx+ 128 (stop-sig)) u1))
                  (t (print-err "kvm_boot: COM1 host I/O error") (cons 1 u1)))))))
         ((fx>= rc 128) (cons rc u))
         ((fx= rc 1) (cons 1 u))
@@ -546,7 +546,7 @@
                                    (car rr))))))
                        (ffi-free-buf vm 512)
                        (if has-script (ksys/clear-alarm) nil)
-                       (let ((rc2 (if (and (fx= (c-stop-signal) 14) (not (fx= rc1 0)))
+                       (let ((rc2 (if (and (fx= (stop-sig) 14) (not (fx= rc1 0)))
                                     (progn
                                       (print-err (cat "kvm_boot: watchdog: guest did not shut down within "
                                                       (str eff-to) " s"))

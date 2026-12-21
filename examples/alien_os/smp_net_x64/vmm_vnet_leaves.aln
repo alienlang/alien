@@ -1,0 +1,269 @@
+;;; examples/alien_os/smp_net_x64/vmm_vnet_leaves.aln -- Freestanding dual-arch (x86-64 + AArch64)
+;;; --strict-unpriv Typed Alien-S leaves for vmm_vnet.h VirtIO-MMIO v2 device emulation:
+;;; ring placement, pairwise disjointness, GPA aperture check, MMIO register read/write,
+;;; status transition validation, and atomic used-ring publication.
+
+;; Freestanding Typed Alien-S VirtIO-MMIO v2 ring-overlap & validation leaves.
+(def xa-vnet-ring-src ()
+  '(;; Non-zero half-open unsigned range overlap test for [a0, a0+alen) and [b0, b0+blen).
+    (def vnet_aln_ranges_overlap ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64
+      (if (or (= alen 0) (= blen 0)) (return 0))
+      (if (u< a0 b0)
+        (return (if (u< (- b0 a0) alen) 1 0))
+        (return (if (u< (- a0 b0) blen) 1 0))))
+
+    ;; True (1) iff [a, a+n) lies within the Vnet DMA aperture [dma_base, dma_base+dma_size).
+    (def vnet_aln_gpa_ok ((v (slice u8 mut)) (a i64) (n i64)) -> i64
+      (let* ((base i64 (load-u64 v 48))
+             (dsz i64 (load-u64 v 56)))
+        (if (u< a base) (return 0))
+        (let* ((off i64 (- a base)))
+          (if (or (u> off dsz) (u> n (- dsz off))) (return 0) (return 1)))))
+
+    ;; True (1) iff ready queue qi's desc/avail/used rings overlap [addr, addr+len).
+    (def vnet_aln_q_overlaps ((v (slice u8 mut)) (qi i64) (addr i64) (n i64)) -> i64
+      (let* ((qoff i64 (+ 104 (* qi 40))))
+        (if (= (load-u32 v (+ qoff 4)) 0) (return 0))
+        (let* ((num i64 (load-u32 v qoff))
+               (dsz i64 (* 16 num))
+               (asz i64 (+ 6 (* 2 num)))
+               (usz i64 (+ 6 (* 8 num))))
+          (if (!= (call-leaf vnet_aln_ranges_overlap addr n (load-u64 v (+ qoff 8)) dsz) 0) (return 1))
+          (if (!= (call-leaf vnet_aln_ranges_overlap addr n (load-u64 v (+ qoff 16)) asz) 0) (return 1))
+          (return (call-leaf vnet_aln_ranges_overlap addr n (load-u64 v (+ qoff 24)) usz)))))
+
+    ;; True (1) iff [addr, addr+len) overlaps any ring of either ready queue (0 or 1).
+    (def vnet_aln_overlaps_rings ((v (slice u8 mut)) (addr i64) (n i64)) -> i64
+      (if (!= (call-leaf vnet_aln_q_overlaps v 0 addr n) 0) (return 1))
+      (return (call-leaf vnet_aln_q_overlaps v 1 addr n)))
+
+    ;; Validate queue qi placement, power-of-two size <=256, alignment, DMA bounds, and ring disjointness.
+    (def vnet_aln_queue_ok ((v (slice u8 mut)) (qi i64) (force_ready i64)) -> i64
+      (if (u>= qi 2) (return 0))
+      (let* ((qoff i64 (+ 104 (* qi 40)))
+             (num i64 (load-u32 v qoff))
+             (rdy i64 (if (!= force_ready 0) 1 (load-u32 v (+ qoff 4)))))
+        (if (or (= rdy 0) (= num 0) (u> num 256) (!= (bit-and num (- num 1)) 0)) (return 0))
+        (let* ((desc i64 (load-u64 v (+ qoff 8)))
+               (avail i64 (load-u64 v (+ qoff 16)))
+               (used i64 (load-u64 v (+ qoff 24)))
+               (dsz i64 (* 16 num))
+               (asz i64 (+ 6 (* 2 num)))
+               (usz i64 (+ 6 (* 8 num))))
+          (if (or (!= (bit-and desc 15) 0) (!= (bit-and avail 1) 0) (!= (bit-and used 3) 0)) (return 0))
+          (if (= (call-leaf vnet_aln_gpa_ok v desc dsz) 0) (return 0))
+          (if (= (call-leaf vnet_aln_gpa_ok v avail asz) 0) (return 0))
+          (if (= (call-leaf vnet_aln_gpa_ok v used usz) 0) (return 0))
+          (if (!= (call-leaf vnet_aln_ranges_overlap desc dsz avail asz) 0) (return 0))
+          (if (!= (call-leaf vnet_aln_ranges_overlap desc dsz used usz) 0) (return 0))
+          (if (!= (call-leaf vnet_aln_ranges_overlap avail asz used usz) 0) (return 0))
+          (return 1))))
+
+    ;; Validate queue qi as ready plus pairwise disjointness from the other ready queue.
+    (def vnet_aln_queue_pair_ok ((v (slice u8 mut)) (qi i64)) -> i64
+      (if (= (call-leaf vnet_aln_queue_ok v qi 1) 0) (return 0))
+      (let* ((other i64 (- 1 qi))
+             (qoff i64 (+ 104 (* qi 40)))
+             (num i64 (load-u32 v qoff))
+             (dsz i64 (* 16 num))
+             (asz i64 (+ 6 (* 2 num)))
+             (usz i64 (+ 6 (* 8 num))))
+        (if (!= (call-leaf vnet_aln_q_overlaps v other (load-u64 v (+ qoff 8)) dsz) 0) (return 0))
+        (if (!= (call-leaf vnet_aln_q_overlaps v other (load-u64 v (+ qoff 16)) asz) 0) (return 0))
+        (if (!= (call-leaf vnet_aln_q_overlaps v other (load-u64 v (+ qoff 24)) usz) 0) (return 0))
+        (return 1)))))
+
+;; Freestanding Typed Alien-S VirtIO-MMIO v2 register read/write and status-transition leaves.
+(def xa-vnet-mmio-src ()
+  '(;; Read one 32-bit VirtIO-MMIO v2 register at offset off.
+    (def vnet_aln_read_reg ((v (slice u8 mut)) (off i64)) -> i64
+      (let* ((qsel i64 (load-u32 v 84))
+             (hasq i64 (if (u< qsel 2) 1 0)))
+        (if (= off 0) (return 1953655158))
+        (if (= off 4) (return 2))
+        (if (= off 8) (return 1))
+        (if (= off 12) (return 1313620224))
+        (if (= off 16)
+          (let* ((df i64 (load-u32 v 76)))
+            (if (= df 0) (return 32))
+            (if (= df 1) (return 9))
+            (return 0)))
+        (if (= off 52) (return (if (!= hasq 0) 256 0)))
+        (if (= off 68) (return (if (!= hasq 0) (load-u32 v (+ 108 (* qsel 40))) 0)))
+        (if (= off 96) (return (load-u32 v 88)))
+        (if (= off 112) (return (load-u32 v 72)))
+        (if (= off 252) (return 0))
+        (if (= off 256) (return (load-u32 v 184)))
+        (if (= off 260) (return (load-u16 v 188)))
+        (return 0)))
+
+    ;; Write one queue-configuration register (VM_QUEUE_NUM..VM_QUEUE_DEVICE+4).
+    ;; Returns -1 on violation, 0 ok, 1 ready updated (set used flags), 2 tx ready->0 (clear tx_pending + flags).
+    (def vnet_aln_write_queue ((v (slice u8 mut)) (off i64) (val i64)) -> i64
+      (let* ((qsel i64 (load-u32 v 84))
+             (v32 i64 (bit-and val 4294967295)))
+        (if (u>= qsel 2) (return -1))
+        (let* ((qoff i64 (+ 104 (* qsel 40)))
+               (rdy i64 (load-u32 v (+ qoff 4))))
+          (if (and (!= rdy 0) (!= off 68)) (return -1))
+          (if (= off 56) (progn (put-u32! v qoff v32) (return 0)))
+          (if (= off 68)
+            (progn
+              (if (u> v32 1) (return -1))
+              (if (= v32 1)
+                (let* ((st i64 (load-u32 v 72)))
+                  (if (!= rdy 0) (return -1))
+                  (if (or (!= (bit-and st 11) 11) (!= (bit-and st 192) 0)) (return -1))
+                  (if (= (call-leaf vnet_aln_queue_pair_ok v qsel) 0) (return -1))))
+              (put-u32! v (+ qoff 4) v32)
+              (put-u16! v (+ qoff 32) 0)
+              (put-u16! v (+ qoff 34) 0)
+              (return (if (and (= qsel 1) (= v32 0)) 2 1))))
+          (if (= off 128) (progn (put-u32! v (+ qoff 8) v32) (return 0)))
+          (if (= off 132) (progn (put-u32! v (+ qoff 12) v32) (return 0)))
+          (if (= off 144) (progn (put-u32! v (+ qoff 16) v32) (return 0)))
+          (if (= off 148) (progn (put-u32! v (+ qoff 20) v32) (return 0)))
+          (if (= off 160) (progn (put-u32! v (+ qoff 24) v32) (return 0)))
+          (if (= off 164) (progn (put-u32! v (+ qoff 28) v32) (return 0)))
+          (return -1))))
+
+    ;; Write one non-status/non-notify VirtIO-MMIO v2 register; returns -1, 0, 1, or 2.
+    (def vnet_aln_write_reg ((v (slice u8 mut)) (off i64) (val i64)) -> i64
+      (let* ((v32 i64 (bit-and val 4294967295)))
+        (if (= off 20) (progn (put-u32! v 76 v32) (return 0)))
+        (if (= off 36) (progn (put-u32! v 80 v32) (return 0)))
+        (if (= off 32)
+          (let* ((gf i64 (load-u32 v 80))
+                 (st i64 (load-u32 v 72)))
+            (if (or (u> gf 1) (!= (bit-and st 143) 3) (!= (bit-and st 64) 0)) (return -1))
+            (put-u32! v (+ 96 (* gf 4)) v32)
+            (return 0)))
+        (if (= off 48) (progn (put-u32! v 84 v32) (return 0)))
+        (if (= off 100)
+          (progn (put-u32! v 88 (bit-and (load-u32 v 88) (bit-not v32))) (return 0)))
+        (if (and (u>= off 56) (u<= off 164))
+          (return (call-leaf vnet_aln_write_queue v off v32)))
+        (return -1)))
+
+    ;; Validate non-zero VirtIO 1.2 status write val with sticky DEVICE_NEEDS_RESET bit; returns next or -1.
+    (def vnet_aln_status_next ((v (slice u8 mut)) (val i64) (sticky i64)) -> i64
+      (let* ((v32 i64 (bit-and val 4294967295))
+             (st32 i64 (bit-and sticky 4294967295)))
+        (if (!= (bit-and v32 (bit-not 143)) 0) (return -1))
+        (let* ((prev i64 (bit-and (load-u32 v 72) 143))
+               (next i64 (bit-or v32 st32)))
+          (if (!= (bit-and v32 prev) prev) (return -1))
+          (if (= (bit-and next 128) 0)
+            (progn
+              (if (and (!= (bit-and next 2) 0) (= (bit-and next 1) 0)) (return -1))
+              (if (!= (bit-and next 8) 0)
+                (let* ((gfeat i64 (load-u64 v 96)))
+                  (if (or (!= (bit-and prev 3) 3)
+                          (= (bit-and gfeat 4294967296) 0)
+                          (!= (bit-and gfeat (bit-not 38654705696)) 0))
+                    (set! next (bit-and next (bit-not 8))))))
+              (if (and (!= (bit-and next 4) 0) (= (bit-and prev 4) 0))
+                (if (or (!= (bit-and prev 11) 11)
+                        (= (load-u32 v 108) 0)
+                        (= (load-u32 v 148) 0)
+                        (!= st32 0))
+                  (return -1)))))
+          (return next))))))
+
+;; Freestanding Typed Alien-S VirtIO-MMIO dispatch & atomic used-ring publication leaves.
+(def xa-vnet-op-src ()
+  '(;; Unified VirtIO-MMIO control/validation entry point:
+    ;; op: 0=queue_ok(qi) 1=overlaps_rings(addr,len) 2=read_reg(off) 3=write_reg(off,val) 4=status_next(val,sticky).
+    (def vnet_aln_reg_op ((v (slice u8 mut)) (op i64) (a0 i64) (a1 i64)) -> i64
+      (if (< (len v) 400) (return -1))
+      (if (= op 0) (return (call-leaf vnet_aln_queue_ok v a0 0)))
+      (if (= op 1) (return (call-leaf vnet_aln_overlaps_rings v a0 a1)))
+      (if (= op 2) (return (call-leaf vnet_aln_read_reg v a0)))
+      (if (= op 3) (return (call-leaf vnet_aln_write_reg v a0 a1)))
+      (if (= op 4) (return (call-leaf vnet_aln_status_next v a0 a1)))
+      (return -1))
+
+    ;; Publish one used-ring element and advance used_idx/last_avail/frame counter; qi_id = (qi<<32)|id.
+    (def vnet_aln_push_used ((v (slice u8 mut)) (dma (slice u8 mut)) (qi_id i64) (ulen i64)) -> i64
+      (let* ((qi i64 (shr qi_id 32))
+             (id i64 (bit-and qi_id 4294967295))
+             (qoff i64 (+ 104 (* qi 40)))
+             (num i64 (load-u32 v qoff))
+             (base i64 (load-u64 v 48))
+             (used i64 (load-u64 v (+ qoff 24))))
+        (if (or (= num 0) (u> num 256) (!= (bit-and num (- num 1)) 0) (u< used base)) (return -1))
+        (let* ((uoff i64 (- used base))
+               (uidx i64 (load-u16 v (+ qoff 34)))
+               (slot i64 (bit-and uidx (- num 1)))
+               (rel i64 (+ 4 (* 8 slot)))
+               (nuidx i64 (bit-and (+ uidx 1) 65535))
+               (lav i64 (bit-and (+ (load-u16 v (+ qoff 32)) 1) 65535))
+               (dlen i64 (len dma)))
+          (if (or (!= (bit-and uoff 3) 0) (u> uoff dlen) (u> (+ rel 8) (- dlen uoff))) (return -1))
+          (let* ((eoff i64 (+ uoff rel)))
+            (put-u32! dma eoff (bit-and id 4294967295))
+            (put-u32! dma (+ eoff 4) (bit-and ulen 4294967295))
+            (put-u16! v (+ qoff 34) nuidx)
+            (fence-rel)
+            (mmio-put-u16! dma (+ uoff 2) nuidx)
+            (put-u16! v (+ qoff 32) lav)
+            (let* ((coff i64 (if (= qi 1) 368 376)))
+              (put-u64! v coff (+ (load-u64 v coff) 1)))
+            (return 0)))))
+
+    ;; Unified DMA ring-write entry point:
+    ;; op: 0=set_used_flags 1=tx_complete(a0=head) 2=rx_complete(a0=(head<<32)|used_len).
+    (def vnet_aln_ring_op ((v (slice u8 mut)) (dma (slice u8 mut)) (op i64) (a0 i64)) -> i64
+      (if (< (len v) 400) (return -1))
+      (if (= op 0)
+        (let* ((base i64 (load-u64 v 48))
+               (dlen i64 (len dma)))
+          (if (!= (call-leaf vnet_aln_queue_ok v 0 0) 0)
+            (let* ((u0 i64 (- (load-u64 v 128) base)))
+              (if (and (= (bit-and u0 1) 0) (u<= u0 dlen) (u>= (- dlen u0) 2))
+                (progn (fence-rel) (mmio-put-u16! dma u0 1)))))
+          (if (!= (call-leaf vnet_aln_queue_ok v 1 0) 0)
+            (let* ((u1 i64 (- (load-u64 v 168) base))
+                   (fl i64 (if (!= (load-u32 v 68) 0) 1 0)))
+              (if (and (= (bit-and u1 1) 0) (u<= u1 dlen) (u>= (- dlen u1) 2))
+                (progn (fence-rel) (mmio-put-u16! dma u1 fl)))))
+          (return 0)))
+      (if (= op 1) (return (call-leaf vnet_aln_push_used v dma (bit-or (shl 1 32) (bit-and a0 65535)) 0)))
+      (if (= op 2) (return (call-leaf vnet_aln_push_used v dma (shr a0 32) (bit-and a0 4294967295))))
+      (return -1))))
+
+;; Combined freestanding VirtIO-MMIO v2 leaf source list (13 leaves).
+(def xa-vnet-leaves-src ()
+  (append (xa-vnet-ring-src) (append (xa-vnet-mmio-src) (xa-vnet-op-src))))
+
+;; Public exported ABI symbols of vmm-vnet-leaves.o.
+(def xa-vnet-exports ()
+  '("vnet_aln_reg_op" "vnet_aln_ring_op"))
+
+;; Compiles, AIR-verifies, optimizes, and emits vmm-vnet-leaves.elf, wrapper, map, and x86-64 MIR dump.
+(def xa-sn-emit-vnet (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-vnet-leaves-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 vnet text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "vmm_vnet leaves need no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-sn-asm-symbols-at (xa-vnet-exports) "vmm_vnet_leaves" tbl base size
+        (cat ".section .text.alien_vnet,\"ax\",@progbits\n.balign 16\nvmm_vnet_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Dumps the same VirtIO-MMIO v2 leaf module through the AArch64 Typed Alien-S MIR path for --strict-unpriv.
+(def xa-sn-emit-vnet-a64 (out) (!fs-rw !jit !io !try)
+  (xa-dump-air-a64-s-mir-to (xa-vnet-leaves-src) out))

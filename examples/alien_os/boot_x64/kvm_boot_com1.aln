@@ -11,7 +11,8 @@
 
   (import kvm_boot_sys :as ksys)
 
-  (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
+  ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds.
+  (def- c-now-ns () -> int !ffi (ksys/monotonic-ns))
 
   ;; One step in a benchmark or warm-audit serial exchange plan.
   (struct ExchangeStep

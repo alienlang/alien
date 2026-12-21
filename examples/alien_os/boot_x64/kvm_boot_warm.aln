@@ -7,23 +7,18 @@
   (import kvm_boot_com1 :as com1)
   (import kvm_boot_sys :as ksys)
   (import kvm_boot_vmm :as vmm)
+  (import kvm_boot_warm_cpu :as wcpu)
 
-  (extern-c c-now-ns "kb_monotonic_ns" () -> u64)
-  (extern-c c-stop-signal "kb_stop_signal" () -> i32)
-  (extern-c c-warm-fault "kb_warm_fault" ((op i32) (val i32)) -> i32)
-  (extern-c c-warm-msr-discover "kb_warm_msr_discover" ((vm c-ptr)) -> i64)
-  (extern-c c-warm-vm "kb_warm_slot_vm" ((idx i32)) -> c-ptr)
-  (extern-c c-warm-op "kb_warm_slot_op" ((idx i32) (op i32)) -> i32)
-  (extern-c c-hybrid-span-valid "kb_hybrid_span_valid" ((start u64) (end u64)) -> i32)
-  (extern-c c-snapshot-ram-valid "kb_snapshot_ram_valid" ((guest c-ptr) (clean c-ptr) (clean-bytes u64)) -> i32)
-  (extern-c c-dirty-bitmap-valid "kb_dirty_bitmap_valid"
-    ((base-page u64) (pages u64) (bits c-ptr) (words u64)) -> i32)
+  (extern-c c-stop-ctl "kb_stop_ctl" ((op i32) (val u64)) -> u64)
+
+  ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds.
+  (def- c-now-ns () -> int !ffi (ksys/monotonic-ns))
 
   ;; Pure-Alien metadata and snapshot buffers for one warm checkpoint slot (0=PVH, 1=PRE_BANNER, 2=READY).
   (struct WarmSlot
     (idx i64) (vm int) (clean-ram int) (clean-vblk int) (apic-base int)
     (clean-com1 com1/Com1) (clean-bytes str) (ram-sha str) (disk-sha str)
-    (disk-size int) (max-pages i64))
+    (disk-size int) (max-pages i64) (cpu wcpu/WarmCpuSnap) (fault i64))
 
   ;; All three warm checkpoint slots plus discovered restorable MSR count and verified round counter.
   (struct WarmPool
@@ -31,7 +26,7 @@
 
   ;; Construct a sentinel empty WarmSlot for error returns.
   (def- empty-slot () -> WarmSlot
-    (make-WarmSlot -1 0 0 0 0 (com1/com1-init 2 "" t t) "" "" "" 0 0))
+    (make-WarmSlot -1 0 0 0 0 (com1/com1-init 2 "" t t) "" "" "" 0 0 (wcpu/empty-cpu-snap) 0))
 
   ;; Construct an empty WarmPool sentinel when warm benchmarking is disabled or fails.
   (def empty-warm-pool () -> WarmPool
@@ -40,17 +35,44 @@
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-  ;; Delegate hybrid-span, snapshot-RAM, and dirty-bitmap validation to anchored kvm_boot_policy.h.
-  (def- hybrid-span-valid-p ((start i64) (end i64)) -> bool !ffi
-    (not (fx= (c-hybrid-span-valid start end) 0)))
+  ;; Pure-Alien warm reset policy checks matching anchored kvm_boot_policy.h invariants.
+  (def- hybrid-span-valid-p ((start i64) (end i64)) -> bool
+    (and (fx> start 28672) (fx<= end 8380416) (fx< start end)
+         (fx= (fxand (fxor start end) 4095) 0)))
 
-  ;; Validate distinct 8 MiB guest/clean RAM mappings via anchored boot_snapshot_ram_valid.
-  (def- snapshot-ram-valid-p ((guest int) (clean int) (clean-bytes i64)) -> bool !ffi
-    (not (fx= (c-snapshot-ram-valid guest clean clean-bytes) 0)))
+  ;; Validate distinct 8 MiB guest/clean RAM mappings (non-null, non-MAP_FAILED, distinct, exact 8 MiB).
+  (def- snapshot-ram-valid-p ((guest int) (clean int) (clean-bytes i64)) -> bool
+    (let ((map-failed 18446744073709551615))
+      (and (not (= guest 0)) (not (= guest map-failed)) (not (= guest -1))
+           (not (= clean 0)) (not (= clean map-failed)) (not (= clean -1))
+           (not (= guest clean)) (fx= clean-bytes 8388608))))
 
-  ;; Validate a KVM slot-relative dirty bitmap via anchored boot_dirty_bitmap_valid.
+  ;; Check that every 64-bit word in bits[i..words) is zero.
+  (def- words-zero-p ((bits int) (i i64) (words i64)) -> bool !ffi
+    (cond
+      ((fx>= i words) t)
+      ((not (= (ffi-read-u64 bits (fxshl i 3)) 0)) nil)
+      (t (words-zero-p bits (fx+ i 1) words))))
+
+  ;; Validate a KVM slot-relative dirty bitmap (reject truncated buffers or stray bits past slot).
   (def- dirty-bitmap-valid-p ((base-page i64) (pages i64) (bits int) (words i64)) -> bool !ffi
-    (not (fx= (c-dirty-bitmap-valid base-page pages bits words) 0)))
+    (cond
+      ((or (= bits 0) (fx<= pages 0) (fx< base-page 0) (fx>= base-page 2048)
+           (fx> pages (fx- 2048 base-page)) (fx> words 32))
+       nil)
+      (t
+       (let* ((used (fxshr (fx+ pages 63) 6))
+              (tail (fxand pages 63)))
+         (cond
+           ((fx< words used) nil)
+           ((and (not (fx= tail 0))
+                 (let ((wlo (ffi-read-u32 bits (fxshl (fx- used 1) 3)))
+                       (whi (ffi-read-u32 bits (fx+ (fxshl (fx- used 1) 3) 4))))
+                   (if (fx< tail 32)
+                     (or (not (fx= (fxshr wlo tail) 0)) (not (fx= whi 0)))
+                     (not (fx= (fxshr whi (fx- tail 32)) 0)))))
+            nil)
+           (t (words-zero-p bits used words)))))))
 
   ;; Drain any pending emulated KVM I/O via immediate_exit before capturing or restoring CPU state.
   (def- warm-drain-io ((vm int)) -> i64 (!io !ffi)
@@ -60,7 +82,7 @@
              (_ (ffi-write-u8 run 1 1))
              (rc (ksys/kvm-ioctl vm 10 0))
              (err (ksys/errno-val)))
-        (if (fx= (c-stop-signal) 0) (ffi-write-u8 run 1 0) nil)
+        (if (= (c-stop-ctl 0 0) 0) (ffi-write-u8 run 1 0) nil)
         (ffi-write-u8 run 0 0)
         (if (and (fx< rc 0) (fx= err 4))
           (progn (ffi-write-i32 vm 72 0) 0)
@@ -170,7 +192,7 @@
             (t
              (let* ((rw-len (fx- rw-e rw-s))
                     (_ (ffi-copy-at ram rw-s clean rw-s rw-len))
-                    (flt (c-warm-fault 1 0))
+                    (flt (WarmSlot-fault slot))
                     (p0 (fxshr rw-len 12))
                     (p1 (if (fx= flt 1) p0
                           (fx+ p0 (copy-bitmap-loop ram clean low hd rw-s rw-e 0 low-p 0
@@ -191,16 +213,23 @@
            (clean (WarmSlot-clean-ram slot)))
       (cond
         ((or (not (snapshot-ram-valid-p ram clean (len (WarmSlot-clean-bytes slot))))
-             (not (fx= (c-warm-op idx 2) 0)))
+             (not (wcpu/warm-cpu-valid-p (WarmSlot-cpu slot))))
          (print-err "kvm_boot: invalid warm checkpoint") (cons -1 slot))
         ((not (fx= (warm-drain-io vm) 0)) (cons -1 slot))
         ((fx= idx 0)
          (ffi-memset ram 0 8388608)
-         (c-warm-op 0 1)
+         (ksys/vm-copy-elf 0 ram)
          (ffi-copy-at ram 24576 clean 24576 4096)
-         (if (not (fx= (c-warm-op 0 3) 0))
-           (cons -1 slot)
-           (progn (ffi-memcpy (ffi-ptr-add vm 344) (WarmSlot-clean-vblk slot) 152) (cons 0 slot))))
+         (let ((rr (wcpu/warm-cpu-restore vm (WarmSlot-cpu slot) (WarmSlot-fault slot))))
+           (if (not (fx= (car rr) 0))
+             (cons -1 slot)
+             (progn
+               (ffi-memcpy (ffi-ptr-add vm 344) (WarmSlot-clean-vblk slot) 152)
+               (cons 0 (make-WarmSlot idx vm clean (WarmSlot-clean-vblk slot)
+                         (WarmSlot-apic-base slot) (WarmSlot-clean-com1 slot)
+                         (WarmSlot-clean-bytes slot) (WarmSlot-ram-sha slot)
+                         (WarmSlot-disk-sha slot) (WarmSlot-disk-size slot)
+                         (WarmSlot-max-pages slot) (cdr rr) (WarmSlot-fault slot)))))))
         (t
          (let ((scr (ffi-alloc-buf 832)))
            (if (= scr 0)
@@ -213,17 +242,20 @@
                         (_ (ffi-write-u64 sr 272 (WarmSlot-apic-base slot)))
                         (fok (fx= (ksys/kvm-ioctl vm 3 sr) 0))
                         (_ (ffi-free-buf scr 832)))
-                   (cond
-                     ((not fok) (print-err "kvm_boot: discard warm vCPU MMU context failed") (cons -1 slot))
-                     ((not (fx= (c-warm-op idx 3) 0)) (cons -1 slot))
-                     (t
-                      (ffi-memcpy (ffi-ptr-add vm 344) (WarmSlot-clean-vblk slot) 152)
-                      (let* ((mp (WarmSlot-max-pages slot))
-                             (nmp (if (fx> pages mp) pages mp)))
-                        (cons 0 (make-WarmSlot idx vm clean (WarmSlot-clean-vblk slot)
-                                  (WarmSlot-apic-base slot) (WarmSlot-clean-com1 slot)
-                                  (WarmSlot-clean-bytes slot) (WarmSlot-ram-sha slot)
-                                  (WarmSlot-disk-sha slot) (WarmSlot-disk-size slot) nmp))))))))))))))
+                   (if (not fok)
+                     (progn (print-err "kvm_boot: discard warm vCPU MMU context failed") (cons -1 slot))
+                     (let ((rr (wcpu/warm-cpu-restore vm (WarmSlot-cpu slot) (WarmSlot-fault slot))))
+                       (if (not (fx= (car rr) 0))
+                         (cons -1 slot)
+                         (progn
+                           (ffi-memcpy (ffi-ptr-add vm 344) (WarmSlot-clean-vblk slot) 152)
+                           (let* ((mp (WarmSlot-max-pages slot))
+                                  (nmp (if (fx> pages mp) pages mp)))
+                             (cons 0 (make-WarmSlot idx vm clean (WarmSlot-clean-vblk slot)
+                                       (WarmSlot-apic-base slot) (WarmSlot-clean-com1 slot)
+                                       (WarmSlot-clean-bytes slot) (WarmSlot-ram-sha slot)
+                                       (WarmSlot-disk-sha slot) (WarmSlot-disk-size slot) nmp (cdr rr)
+                                       (WarmSlot-fault slot)))))))))))))))))
 
   ;; Hash the opened backing disk inode via pread + Pure-Alien builtin SHA-256 (empty string on error).
   ;; Caps single-shot read at 64 MiB so oversized disks fail closed instead of trapping.
@@ -243,9 +275,9 @@
 
   ;; Execute the untimed dirty tenant workload and plant host-only low/high canaries.
   (def- dirty-tenant ((slot WarmSlot) (u com1/Com1)) -> (pair bool com1/Com1) (!io !ffi)
-    (let ((idx (WarmSlot-idx slot))
-          (vm (WarmSlot-vm slot)))
-      (if (or (not (fx= (warm-drain-io vm) 0)) (not (fx= (c-warm-op idx 4) 0)))
+    (let ((vm (WarmSlot-vm slot)))
+      (if (or (not (fx= (warm-drain-io vm) 0))
+              (not (fx= (wcpu/warm-cpu-dirty-witness vm (WarmSlot-cpu slot)) 0)))
         (progn (print-err "kvm_boot: cannot seed warm vCPU witness") (cons nil u))
         (let ((qr (com1/com1-with-exchanges u (warm-work-steps) t)))
           (if (not (car qr))
@@ -272,9 +304,9 @@
 
   ;; Verify post-reset vCPU, RAM SHA-256 + byte equality, clean canaries, absent secret, and disk SHA-256.
   (def- verify-clean ((slot WarmSlot)) -> bool (!io !ffi)
-    (let* ((idx (WarmSlot-idx slot))
-           (ram (vmm/vm-ram (WarmSlot-vm slot))))
-      (if (not (fx= (c-warm-op idx 5) 0))
+    (let* ((vm (WarmSlot-vm slot))
+           (ram (vmm/vm-ram vm)))
+      (if (not (fx= (wcpu/warm-cpu-verify vm (WarmSlot-cpu slot)) 0))
         nil
         (let ((rbytes (ffi-read-str ram 8388608)))
           (cond
@@ -290,30 +322,34 @@
             (t t))))))
 
   ;; Probe restorable KVM MSRs using a disposable warm-CPUID-configured vCPU.
-  (def- probe-msrs ((kvm-dev str) (kern str) (disk str)) -> (pair i64 i64) (!io !ffi)
+  (def- probe-msrs ((kvm-dev str) (kern str) (disk str)) -> (pair i64 (vec i64)) (!io !ffi)
     (let ((vm (ffi-alloc-buf 512)))
       (if (= vm 0)
-        (cons 1 0)
+        (cons 1 (vec))
         (let ((rc0 (ksys/vm-create-mode vm kvm-dev kern disk -1 9)))
           (cond
-            ((not (fx= rc0 0)) (progn (ffi-free-buf vm 512) (cons rc0 0)))
+            ((not (fx= rc0 0)) (progn (ffi-free-buf vm 512) (cons rc0 (vec))))
             ((not (vmm/vm-init-vcpu vm t nil nil nil))
-             (progn (ksys/vm-destroy vm) (ffi-free-buf vm 512) (cons 1 0)))
+             (progn (ksys/vm-destroy vm) (ffi-free-buf vm 512) (cons 1 (vec))))
             (t
-             (let ((n (c-warm-msr-discover vm)))
+             (let ((plan (wcpu/warm-msr-discover vm)))
                (ksys/vm-destroy vm)
                (ffi-free-buf vm 512)
-               (if (fx< n 0) (cons 1 0) (cons 0 n)))))))))
+               (if (fx= (len plan) 0) (cons 1 (vec)) (cons 0 plan)))))))))
 
   ;; Capture CPU/RAM/VirtIO snapshot for one initialized slot and discard initial dirty logs.
-  (def- capture-slot-state ((idx i64) (vm int) (u-at com1/Com1) (allow-tsc-dir i64)) -> (pair i64 WarmSlot) (!io !ffi)
-    (let* ((cap-ok (and (fx= (warm-drain-io vm) 0)
-                        (fx= (c-warm-op idx (if (fx= allow-tsc-dir 0) 7 8)) 0)))
-           (clean-ram (if cap-ok (ksys/warm-capture-ram (vmm/vm-ram vm)) 0))
+  (def- capture-slot-state ((idx i64) (vm int) (u-at com1/Com1) (plan (vec i64)) (allow-tsc-dir i64) (flt i64))
+    -> (pair i64 WarmSlot) (!io !ffi)
+    (let* ((cap (if (fx= (warm-drain-io vm) 0)
+                  (wcpu/warm-cpu-capture vm plan (not (fx= allow-tsc-dir 0)))
+                  (cons -1 (wcpu/empty-cpu-snap))))
+           (cpu (cdr cap))
+           (clean-ram (if (fx= (car cap) 0) (ksys/warm-capture-ram (vmm/vm-ram vm)) 0))
            (vblk-buf (if (= clean-ram 0) 0 (ffi-alloc-buf 152)))
            (scr (if (= vblk-buf 0) 0 (ffi-alloc-buf 312))))
       (cond
         ((or (= clean-ram 0) (= vblk-buf 0) (= scr 0))
+         (wcpu/warm-cpu-free cpu)
          (if (not (= clean-ram 0)) (ksys/unmap-guest-ram clean-ram) nil)
          (if (not (= vblk-buf 0)) (ffi-free-buf vblk-buf 152) nil)
          (if (not (= scr 0)) (ffi-free-buf scr 312) nil)
@@ -334,57 +370,61 @@
            (cond
              ((or (not sok) (not dok) (fx= (len rsha) 0) (fx= (len dsha) 0))
               (print-err "kvm_boot: cannot capture warm RAM/disk checkpoint")
+              (wcpu/warm-cpu-free cpu)
               (ksys/unmap-guest-ram clean-ram)
               (ffi-free-buf vblk-buf 152)
               (cons 1 (empty-slot)))
              ((or (not (canaries-match-p clean-ram nil)) (fx>= (string-find cbytes (warm-secret) 0) 0))
               (print-err "kvm_boot: warm checkpoint does not have clean witness locations")
+              (wcpu/warm-cpu-free cpu)
               (ksys/unmap-guest-ram clean-ram)
               (ffi-free-buf vblk-buf 152)
               (cons 1 (empty-slot)))
              (t
               (cons 0 (make-WarmSlot idx vm clean-ram vblk-buf apic
-                        (com1/com1-snapshot-clean u-at) cbytes rsha dsha dsize 0)))))))))
+                        (com1/com1-snapshot-clean u-at) cbytes rsha dsha dsize 0 cpu flt)))))))))
 
   ;; Initialize one warm checkpoint slot (0=PVH, 1=PRE_BANNER, 2=READY) through capture and dirty seeding.
-  (def- init-one-slot ((idx i64) (kvm-dev str) (kern str) (disk str) (allow-tsc-dir i64)) -> (pair i64 WarmSlot) (!io !ffi)
-    (let* ((vm (c-warm-vm idx))
-           (_ (c-warm-op idx 9))
-           (flags (fxor 9 (if (fx= idx 0) 0 2)))
-           (rc0 (ksys/vm-create-mode vm kvm-dev kern disk idx flags)))
-      (cond
-        ((not (fx= rc0 0)) (cons rc0 (empty-slot)))
-        ((< (vmm/vm-disk-size vm) 131072)
-         (print-err "kvm_boot: warm AlienFS disk must contain at least 256 sectors")
-         (ksys/vm-destroy vm) (c-warm-op idx 6) (cons 1 (empty-slot)))
-        ((fx= (ksys/kvm-ioctl vm 6 0) 0)
-         (print-err "kvm_boot: KVM_CAP_IMMEDIATE_EXIT is required for warm reset")
-         (ksys/vm-destroy vm) (c-warm-op idx 6) (cons 1 (empty-slot)))
-        ((not (vmm/vm-init-vcpu vm t nil nil nil))
-         (ksys/vm-destroy vm) (c-warm-op idx 6) (cons 1 (empty-slot)))
-        (t
-         (let* ((_ (vmm/write-pvh-start-info vm "alienfs.defer alienos.packed-com1"))
-                (u0 (com1/com1-init 2 "" t t))
-                (_ (com1/com1-sync-c-flags vm u0))
-                (r1 (if (fx= idx 0) (cons 0 u0) (vmm/vm-run-until vm u0 (if (fx= idx 2) 2 1) 0))))
-           (if (not (fx= (car r1) 0))
-             (progn
-               (print-err (cat "kvm_boot: warm checkpoint " (str idx) " initialization failed"))
-               (ksys/vm-destroy vm) (c-warm-op idx 6) (cons 1 (empty-slot)))
-             (let ((cap (capture-slot-state idx vm (cdr r1) allow-tsc-dir)))
-               (if (not (fx= (car cap) 0))
+  (def- init-one-slot ((idx i64) (kvm-dev str) (kern str) (disk str) (plan (vec i64)) (allow-tsc-dir i64) (flt i64))
+    -> (pair i64 WarmSlot) (!io !ffi)
+    (let ((vm (ffi-alloc-buf 512)))
+      (if (= vm 0)
+        (cons 1 (empty-slot))
+        (let* ((flags (fxor 9 (if (fx= idx 0) 0 2)))
+               (rc0 (ksys/vm-create-mode vm kvm-dev kern disk idx flags)))
+          (cond
+            ((not (fx= rc0 0)) (ffi-free-buf vm 512) (cons rc0 (empty-slot)))
+            ((< (vmm/vm-disk-size vm) 131072)
+             (print-err "kvm_boot: warm AlienFS disk must contain at least 256 sectors")
+             (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+            ((fx= (ksys/kvm-ioctl vm 6 0) 0)
+             (print-err "kvm_boot: KVM_CAP_IMMEDIATE_EXIT is required for warm reset")
+             (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+            ((not (vmm/vm-init-vcpu vm t nil nil nil))
+             (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+            (t
+             (let* ((_ (vmm/write-pvh-start-info vm "alienfs.defer alienos.packed-com1"))
+                    (u0 (com1/com1-init 2 "" t t))
+                    (_ (com1/com1-sync-c-flags vm u0))
+                    (r1 (if (fx= idx 0) (cons 0 u0) (vmm/vm-run-until vm u0 (if (fx= idx 2) 2 1) 0))))
+               (if (not (fx= (car r1) 0))
                  (progn
                    (print-err (cat "kvm_boot: warm checkpoint " (str idx) " initialization failed"))
-                   (ksys/vm-destroy vm) (c-warm-op idx 6) (cons 1 (empty-slot)))
-                 (let* ((slot (cdr cap))
-                        (r2 (vmm/vm-run-until vm (cdr r1) 3 0))
-                        (dr (if (fx= (car r2) 0) (dirty-tenant slot (cdr r2)) (cons nil (cdr r2)))))
-                   (if (and (fx= (car r2) 0) (car dr))
-                     (cons 0 slot)
+                   (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+                 (let ((cap (capture-slot-state idx vm (cdr r1) plan allow-tsc-dir flt)))
+                   (if (not (fx= (car cap) 0))
                      (progn
                        (print-err (cat "kvm_boot: warm checkpoint " (str idx) " initialization failed"))
-                       (destroy-slot slot)
-                       (cons 1 (empty-slot)))))))))))))
+                       (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+                     (let* ((slot (cdr cap))
+                            (r2 (vmm/vm-run-until vm (cdr r1) 3 0))
+                            (dr (if (fx= (car r2) 0) (dirty-tenant slot (cdr r2)) (cons nil (cdr r2)))))
+                       (if (and (fx= (car r2) 0) (car dr))
+                         (cons 0 slot)
+                         (progn
+                           (print-err (cat "kvm_boot: warm checkpoint " (str idx) " initialization failed"))
+                           (destroy-slot slot)
+                           (cons 1 (empty-slot)))))))))))))))
 
   ;; Check pre-replay guest and host RAM canaries immediately after a timed reset.
   (def- check-reset-canaries ((ram int)) -> bool (!io !ffi)
@@ -455,12 +495,15 @@
                                     (cons -1 pool)
                                     (cons 0 (update-pool pool idx slot2))))))))))))))))))))
 
-  ;; Release one WarmSlot's foreign vblk snapshot, RAM mapping, and native KVM slot resources.
+  ;; Release one WarmSlot's foreign vblk snapshot, CPU snap, RAM mapping, and VM buffer.
   (def- destroy-slot ((s WarmSlot)) -> i64 !ffi
+    (wcpu/warm-cpu-free (WarmSlot-cpu s))
     (if (not (= (WarmSlot-clean-vblk s) 0)) (ffi-free-buf (WarmSlot-clean-vblk s) 152) nil)
     (ksys/unmap-guest-ram (WarmSlot-clean-ram s))
-    (ksys/vm-destroy (WarmSlot-vm s))
-    (c-warm-op (WarmSlot-idx s) 6)
+    (if (not (= (WarmSlot-vm s) 0))
+      (progn (ksys/vm-destroy (WarmSlot-vm s)) (ffi-free-buf (WarmSlot-vm s) 512))
+      nil)
+    (ksys/vm-free-elf (WarmSlot-idx s))
     (WarmSlot-max-pages s))
 
   ;; Run one untimed warmup round on each checkpoint slot 0..2.
@@ -476,18 +519,19 @@
           (run-warmups (cdr rr) (fx+ i 1) scr)))))
 
   ;; Discover restorable MSRs, initialize all 3 warm checkpoints, and run 1 warmup round each.
-  (def warm-init-all ((kvm-dev str) (kern str) (disk str) (allow-tsc-dir i64)) -> (pair i64 WarmPool) (!io !ffi)
+  (def warm-init-all ((kvm-dev str) (kern str) (disk str) (allow-tsc-dir i64) (flt i64)) -> (pair i64 WarmPool) (!io !ffi)
     (let ((pr (probe-msrs kvm-dev kern disk)))
       (if (not (fx= (car pr) 0))
         (cons (car pr) (empty-warm-pool))
-        (let* ((nmsrs (cdr pr))
-               (s0 (init-one-slot 0 kvm-dev kern disk allow-tsc-dir)))
+        (let* ((plan (cdr pr))
+               (nmsrs (len plan))
+               (s0 (init-one-slot 0 kvm-dev kern disk plan allow-tsc-dir flt)))
           (if (not (fx= (car s0) 0))
             (cons (car s0) (empty-warm-pool))
-            (let ((s1 (init-one-slot 1 kvm-dev kern disk allow-tsc-dir)))
+            (let ((s1 (init-one-slot 1 kvm-dev kern disk plan allow-tsc-dir flt)))
               (if (not (fx= (car s1) 0))
                 (progn (destroy-slot (cdr s0)) (cons (car s1) (empty-warm-pool)))
-                (let ((s2 (init-one-slot 2 kvm-dev kern disk allow-tsc-dir)))
+                (let ((s2 (init-one-slot 2 kvm-dev kern disk plan allow-tsc-dir flt)))
                   (if (not (fx= (car s2) 0))
                     (progn (destroy-slot (cdr s0)) (destroy-slot (cdr s1)) (cons (car s2) (empty-warm-pool)))
                     (let* ((w0 (cdr s0))

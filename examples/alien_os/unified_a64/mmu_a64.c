@@ -1,21 +1,29 @@
 /* examples/alien_os/unified_a64/mmu_a64.c -- Thin EL1 sysreg/TLBI/BBM hardware boundary;
- * 4-level EL0 page-table init/zeroing, Cut-1 atomic CAS health transitions, and monotonic dom_gen
- * allocation live in MIR-verified --strict-unpriv Typed Alien-S leaves (a64_os_ipc_leaves.aln). */
+ * 4-level EL0 page-table init/zeroing, Cut-1 atomic CAS health transitions, and PTE planning
+ * live in MIR-verified --strict-unpriv Typed Alien-S leaves (a64_os_{ipc,mmu}_leaves.aln). */
 #include "unified_a64.h"
 
-extern int64_t aos_a64_mmu_va_to_l3_idx(int64_t va);
-extern int64_t aos_a64_mmu_init_tables(uint8_t *pt_pool, uint64_t plen, int64_t slot, int64_t slot_pa, int64_t do_link);
-extern int64_t aos_a64_mmu_l3_load_acq(const uint8_t *l3, uint64_t llen, int64_t idx);
-extern int64_t aos_a64_cut1_end_locked(uint8_t *ks, uint64_t klen, uint8_t *doms, uint64_t dlen,
-                                       int64_t slot, int64_t expected_gen);
+extern int64_t aos_a64_mmu_pte_step(const uint8_t *l3, uint64_t llen, uint8_t *io, uint64_t ilen);
+extern int64_t aos_a64_mmu_init_tables(uint8_t *pt_pool, uint64_t plen, int64_t slot,
+                                       int64_t slot_pa, int64_t do_link);
+
+typedef struct {
+  uint64_t op, fsm, va, asid, arg0, arg1, idx_or_ret, new_pte;
+} a64_mmu_io_t;
+
+_Static_assert(sizeof(a64_mmu_io_t) == 64U && offsetof(a64_mmu_io_t, op) == 0U &&
+                   offsetof(a64_mmu_io_t, arg0) == 32U && offsetof(a64_mmu_io_t, arg1) == 40U &&
+                   offsetof(a64_mmu_io_t, idx_or_ret) == 48U &&
+                   offsetof(a64_mmu_io_t, new_pte) == 56U,
+               "a64_mmu_io_t layout must match a64_os_mmu_leaves.aln");
 
 a64_dom_t g_doms[ST_ND];
 a64_percpu_t g_percpu[A64_MAX_CPUS];
 a64_kstate_t g_kstate = {
-  .health_state = HEALTH_LIVE,
-  .next_dom_gen = 1ULL,
-  .boot_flags = G_A64_BOOT_INFO_FLAG_CAPSTONE,
-  .floor_ver = 1ULL,
+    .health_state = HEALTH_LIVE,
+    .next_dom_gen = 1ULL,
+    .boot_flags = G_A64_BOOT_INFO_FLAG_CAPSTONE,
+    .floor_ver = 1ULL,
 };
 
 #ifdef A64_HOST_TEST
@@ -42,7 +50,7 @@ void a64_el1_init_cpu_id(void) {
       __asm__ volatile("wfe");
     }
   }
-  __asm__ volatile("msr tpidr_el1, %0\nisb\n" :: "r"(cpu_id) : "memory");
+  __asm__ volatile("msr tpidr_el1, %0\nisb\n" ::"r"(cpu_id) : "memory");
 #endif
 }
 
@@ -68,8 +76,11 @@ void a64_ttbr0_activate(uint64_t pt_pa, uint16_t asid) {
 #else
   uint64_t ttbr0 = (((uint64_t)asid & 0xffULL) << 48) | (pt_pa & 0x0000fffffffff000ULL);
   uint64_t tcr = 0ULL;
-  __asm__ volatile("msr ttbr0_el1, %1\nmrs %0, tcr_el1\nbic %0, %0, #(1 << 7)\nmsr tcr_el1, %0\nisb\n"
-                   : "=&r"(tcr) : "r"(ttbr0) : "memory");
+  __asm__ volatile(
+      "msr ttbr0_el1, %1\nmrs %0, tcr_el1\nbic %0, %0, #(1 << 7)\nmsr tcr_el1, %0\nisb\n"
+      : "=&r"(tcr)
+      : "r"(ttbr0)
+      : "memory");
 #endif
 }
 
@@ -79,8 +90,11 @@ void a64_mmu_switch_ttbr0_idle(void) {
 #else
   uint64_t idle_pa = a64_kva_to_pa(g_idle_ttbr0_pg);
   uint64_t tcr = 0ULL;
-  __asm__ volatile("msr ttbr0_el1, %1\nmrs %0, tcr_el1\norr %0, %0, #(1 << 7)\nmsr tcr_el1, %0\nisb\n"
-                   : "=&r"(tcr) : "r"(idle_pa) : "memory");
+  __asm__ volatile(
+      "msr ttbr0_el1, %1\nmrs %0, tcr_el1\norr %0, %0, #(1 << 7)\nmsr tcr_el1, %0\nisb\n"
+      : "=&r"(tcr)
+      : "r"(idle_pa)
+      : "memory");
 #endif
 }
 
@@ -91,13 +105,17 @@ void a64_mmu_init_el1(void) {
   uint64_t mair = A64_MAIR_VALUE;
   uint64_t tcr = A64_TCR_VALUE | (1ULL << 7);
   uint64_t idle_pa = a64_kva_to_pa(g_idle_ttbr0_pg);
-  __asm__ volatile("msr mair_el1, %0\nmsr tcr_el1, %1\nmsr ttbr0_el1, %2\nisb\ntlbi vmalle1is\ndsb ish\nisb\n"
-                   :: "r"(mair), "r"(tcr), "r"(idle_pa) : "memory");
+  __asm__ volatile(
+      "msr mair_el1, %0\nmsr tcr_el1, %1\nmsr ttbr0_el1, %2\nisb\ntlbi vmalle1is\ndsb ish\nisb\n" ::
+          "r"(mair),
+      "r"(tcr), "r"(idle_pa)
+      : "memory");
 #endif
 }
 
 /* Strict ARMv8 Break-Before-Make (BBM) L3 update:
- * invalidate PTE -> DSB ISHST -> TLBI VAE1IS (ASID, VA) -> DSB ISH -> ISB -> install new PTE -> DSB ISHST. */
+ * invalidate PTE -> DSB ISHST -> TLBI VAE1IS (ASID, VA) -> DSB ISH -> ISB -> install new PTE -> DSB
+ * ISHST. */
 static void a64_bbm_update_pte(uint64_t *pte_ptr, uint64_t va, uint16_t asid, uint64_t new_pte) {
 #ifdef A64_HOST_TEST
   (void)va;
@@ -107,13 +125,14 @@ static void a64_bbm_update_pte(uint64_t *pte_ptr, uint64_t va, uint16_t asid, ui
 #else
   uint64_t vae = ((uint64_t)asid << 48) | ((va >> 12) & 0x0000000fffffffffULL);
   __atomic_store_n(pte_ptr, 0ULL, __ATOMIC_RELAXED);
-  __asm__ volatile("dsb ishst\ntlbi vae1is, %0\ndsb ish\nisb\n" :: "r"(vae) : "memory");
+  __asm__ volatile("dsb ishst\ntlbi vae1is, %0\ndsb ish\nisb\n" ::"r"(vae) : "memory");
   __atomic_store_n(pte_ptr, new_pte, __ATOMIC_RELAXED);
   __asm__ volatile("dsb ishst" ::: "memory");
 #endif
 }
 
-/* Invalidates all EL0 TLB entries for pinned ASID = (slot + 1) across the inner-shareable domain. */
+/* Invalidates all EL0 TLB entries for pinned ASID = (slot + 1) across the inner-shareable domain.
+ */
 void a64_tlbi_asid(uint32_t slot) {
   if (slot >= ST_ND) {
     return;
@@ -122,82 +141,53 @@ void a64_tlbi_asid(uint32_t slot) {
   __atomic_fetch_add(&g_host_tlbi_asid_cnt[slot], 1U, __ATOMIC_SEQ_CST);
 #else
   uint64_t asid = ((uint64_t)(slot + 1U) & 0xffULL) << 48;
-  __asm__ volatile("dsb ishst\ntlbi aside1is, %0\ndsb ish\nisb\n" :: "r"(asid) : "memory");
+  __asm__ volatile("dsb ishst\ntlbi aside1is, %0\ndsb ish\nisb\n" ::"r"(asid) : "memory");
 #endif
 }
 
-/* Maps one 4 KiB EL0 page using the MIR-verified a64_pte_encode & a64_pte_classify leaves and
- * strict Break-Before-Make. Enforces W^X and rejects invalid/out-of-window addresses. */
-int64_t a64_mmu_map_page(uint64_t *l3_pt, uint64_t va, uint16_t asid, uint64_t phys, int64_t pte_flags) {
-  int64_t idx = aos_a64_mmu_va_to_l3_idx((int64_t)va);
-  if (l3_pt == NULL || asid == 0U || asid > ST_ND || idx < 0LL) {
-    return AOS_EINVAL;
+/* Maps (op=0, enforcing W^X), tombstones (op=1, moved-page 1ULL<<55), or classifies (op=2) one
+ * 4 KiB EL0 L3 PTE using MIR-verified a64_pte_{encode,tombstone,classify} leaves and strict BBM. */
+int64_t a64_mmu_pte_op(uint64_t *l3_pt, uint64_t op, uint64_t va, uint32_t asid, uint64_t phys,
+                       int64_t flags) {
+  static const uint8_t dummy[1] = {0U};
+  a64_mmu_io_t io = {op, 0ULL, va, (uint64_t)asid, phys, (uint64_t)flags, 0ULL, 0ULL};
+  for (;;) {
+    int64_t act =
+        aos_a64_mmu_pte_step(l3_pt != NULL ? (const uint8_t *)l3_pt : dummy,
+                             l3_pt != NULL ? A64_PG_SZ : 0ULL, (uint8_t *)&io, sizeof(io));
+    if (act == 0LL) {
+      return (int64_t)io.idx_or_ret;
+    }
+    if (act == 1LL) {
+      int64_t pte = a64_pte_encode((int64_t)io.arg0, (int64_t)io.arg1);
+      io.arg0 = (uint64_t)pte;
+      io.arg1 = (uint64_t)((pte >= 0LL) ? a64_pte_classify(pte) : -1LL);
+    } else if (act == 2LL) {
+      io.arg1 = (uint64_t)a64_pte_classify((int64_t)io.arg0);
+    } else if (act == 3LL) {
+      int64_t tomb = a64_pte_tombstone();
+      io.arg0 = (uint64_t)tomb;
+      io.arg1 = (uint64_t)a64_pte_classify(tomb);
+    } else if (act == 4LL) {
+      a64_bbm_update_pte(&l3_pt[(uint32_t)io.idx_or_ret], va, (uint16_t)asid, io.new_pte);
+    }
   }
-  int64_t pte = a64_pte_encode((int64_t)phys, pte_flags);
-  if (pte < 0LL || a64_pte_classify(pte) != 1LL) {
-    return AOS_EINVAL;
-  }
-  a64_bbm_update_pte(&l3_pt[(uint32_t)idx], va, asid, (uint64_t)pte);
-  return AOS_OK;
 }
 
-/* Atomically replaces a live EL0 mapping with the canonical moved-page tombstone (1ULL << 55)
- * using a64_pte_classify + a64_pte_tombstone + strict Break-Before-Make. */
-int64_t a64_mmu_tombstone_page(uint64_t *l3_pt, uint64_t va, uint16_t asid) {
-  int64_t idx = aos_a64_mmu_va_to_l3_idx((int64_t)va);
-  if (l3_pt == NULL || asid == 0U || asid > ST_ND || idx < 0LL) {
-    return AOS_EINVAL;
-  }
-  int64_t cur_cls = a64_pte_classify(aos_a64_mmu_l3_load_acq((const uint8_t *)l3_pt, A64_PG_SZ, idx));
-  if (cur_cls == -2LL) {
-    return AOS_ESTALE;
-  }
-  if (cur_cls != 1LL) {
-    return AOS_EFAULT;
-  }
-  int64_t tomb = a64_pte_tombstone();
-  if (a64_pte_classify(tomb) != -2LL) {
-    return AOS_EINVAL;
-  }
-  a64_bbm_update_pte(&l3_pt[(uint32_t)idx], va, asid, (uint64_t)tomb);
-  return AOS_OK;
-}
-
-/* Classifies an EL0 L3 PTE via the verified a64_pte_classify leaf (0=invalid, -2=tombstone, 1=valid). */
-int64_t a64_mmu_classify_page(const uint64_t *l3_pt, uint64_t va) {
-  int64_t idx = aos_a64_mmu_va_to_l3_idx((int64_t)va);
-  return (l3_pt == NULL || idx < 0LL)
-           ? -1LL
-           : a64_pte_classify(aos_a64_mmu_l3_load_acq((const uint8_t *)l3_pt, A64_PG_SZ, idx));
-}
-
-/* Clears all 4 levels of TTBR0 page tables for domain slot (0..ST_ND-1). */
-void a64_mmu_clear_dom_tables(uint32_t slot) {
-  (void)aos_a64_mmu_init_tables((uint8_t *)g_dom_pt, sizeof(g_dom_pt), (int64_t)slot, 0LL, 0LL);
-}
-
-/* Initializes the 4-level TTBR0 page table hierarchy for domain slot (0..ST_ND-1) covering
- * low user-space [A64_U_LO=0x00400000, A64_U_HI=0x00600000), clearing all 512 L3 entries first. */
+/* Clears (out_l0_pa == NULL) or initializes the 4-level TTBR0 page table hierarchy for domain slot
+ * (0..ST_ND-1) covering low user-space [A64_U_LO=0x00400000, A64_U_HI=0x00600000). */
 int a64_mmu_init_dom_tables(uint32_t slot, uint64_t *out_l0_pa, uint64_t **out_l3_pt) {
-  if (slot >= ST_ND || out_l0_pa == NULL || out_l3_pt == NULL) {
+  if (slot >= ST_ND) {
     return -1;
   }
+  if (out_l0_pa == NULL || out_l3_pt == NULL) {
+    (void)aos_a64_mmu_init_tables((uint8_t *)g_dom_pt, sizeof(g_dom_pt), (int64_t)slot, 0LL, 0LL);
+    return 0;
+  }
   uint64_t pa = a64_kva_to_pa(g_dom_pt[slot]);
-  (void)aos_a64_mmu_init_tables((uint8_t *)g_dom_pt, sizeof(g_dom_pt), (int64_t)slot, (int64_t)pa, 1LL);
+  (void)aos_a64_mmu_init_tables((uint8_t *)g_dom_pt, sizeof(g_dom_pt), (int64_t)slot, (int64_t)pa,
+                                1LL);
   *out_l0_pa = pa;
   *out_l3_pt = g_dom_pt[slot][3];
   return 0;
-}
-
-/* Single-owner Cut-1 close primitive (A64-R9-01): must be called under SchedLock.
- * Returns 1 iff this call performed the unique transition to DS_DYING for (slot, expected_gen). */
-int cut1_end_locked(uint32_t slot, uint64_t expected_gen) {
-  return (int)aos_a64_cut1_end_locked((uint8_t *)&g_kstate, sizeof(g_kstate),
-                                      (uint8_t *)g_doms, sizeof(g_doms),
-                                      (int64_t)slot, (int64_t)expected_gen);
-}
-
-/* Monotonic boot-wide 52-bit domain generation allocator (A64-R12-01); fails closed with AOS_ENOMEM. */
-int64_t a64_alloc_dom_gen(void) {
-  return KS_OP(A64_KS_OP_ALLOC_DOM_GEN, 0LL, 0LL);
 }
