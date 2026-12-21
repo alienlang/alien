@@ -2752,6 +2752,7 @@
     (let* ((op (car wl)) (rem (cdr wl)) (tag (if (pairp op) (car op) nil)))
       (cond
         ((eq tag 'var) (let* ((v (cadr op)) (c0 (get uses-m v))) (xa-air-opt-count-uses-ops-u rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
+        ((eq tag 'imm-i) (xa-air-opt-count-uses-ops-u rem uses-m))
         ((eq tag 'blk-ref) (let ((as (nth 2 op))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
         ((and (eq tag 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref))
          (let ((as (nth 2 (nth 2 op)))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))

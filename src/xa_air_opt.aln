@@ -343,24 +343,22 @@
         ((eq tag 'imm-fact) (xa-air-opt-subst-imm-fact opnd subst))
         (t opnd)))))
 
-;; Reuses unchanged operands, copying the prefix only at the first replacement (inlines common `'var` miss fast-path).
+;; Reuses unchanged operands, copying the prefix only at the first replacement (inlines `'var`/`'imm-i` fast-paths).
 (def- xa-air-opt-subst-ops-if-changed (ops orig subst)
   (if (null ops) orig
-    (let ((op (car ops)))
-      (if (not (pairp op))
-        (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
-        (let ((tag (car op)))
-          (cond
-            ((eq tag 'var)
-             (let ((rep (get subst (cadr op))))
-               (if (null rep) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
-                 (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
-            ((or (eq tag 'blk-ref) (eq tag 'sw-arm) (eq tag 'imm-fact))
-             (let ((next (xa-air-opt-subst-op op subst)))
-               (if (eq op next) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
-                 (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
-            (t (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))))))))
-
+    (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tg 'var)
+         (let ((rep (get subst (cadr op))))
+           (if (null rep) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+             (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
+        ((eq tg 'imm-i) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))
+        ((or (eq tg 'blk-ref) (eq tg 'sw-arm)
+             (and (eq tg 'imm-fact) (let ((f (cadr op))) (and (pairp f) (stringp (car f)) (fx>= (len (car f)) 6) (fx= (char-code-at (car f) 0) 108)))))
+         (let ((next (xa-air-opt-subst-op op subst)))
+           (if (eq op next) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
+             (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
+        (t (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst))))))
 ;; Applies operand substitution across an instruction or terminator operand list in order.
 (def xa-air-opt-subst-ops (ops subst acc)
   (if (null ops)
@@ -1131,7 +1129,7 @@
     (let ((ins (vec-ref insts i)))
       (if (xa-air-opt-dce-droppable-p ins uses-m)
         (xa-air-opt-dce-filter-rev insts (fx- i 1)
-          (xa-air-opt-dec-uses-ops (xa-air-inst-args ins) uses-m)
+          (xa-air-opt-dce-dec-inst ins uses-m)
           (if changed acc (xa-air-opt-dce-copy-suffix insts (fx+ i 1) (fx- (vec-len insts) 1) nil)) t)
         (xa-air-opt-dce-filter-rev insts (fx- i 1) uses-m (if changed (cons ins acc) nil) changed)))))
 
