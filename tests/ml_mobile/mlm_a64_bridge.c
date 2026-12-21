@@ -13,18 +13,30 @@
 #include "harness_io.h"
 
 _Static_assert(AMPK_OK == 0, "AMPK_OK must remain 0 for rt_*_a64.aln");
-_Static_assert(AMPK_M_VOCAB == 64u, "AMPK_M_VOCAB offset mismatch");
-_Static_assert(AMPK_M_AUDIO_WINDOW == 92u, "AMPK_M_AUDIO_WINDOW offset mismatch");
-_Static_assert(AMPK_M_IMAGE_SIZE == 96u, "AMPK_M_IMAGE_SIZE offset mismatch");
-_Static_assert(AMPK_A8_32_BYTES == 36u, "AMPK_A8_32_BYTES size mismatch");
-_Static_assert(sizeof(ampk_xxh64_state) <= 128u, "ampk_xxh64_state exceeds Alien 128-byte buffer");
-_Static_assert(sizeof(ampk_sampling) == 48u, "ampk_sampling size mismatch");
-_Static_assert(offsetof(ampk_sampling, temperature) == 0u, "temperature offset");
-_Static_assert(offsetof(ampk_sampling, top_k) == 8u, "top_k offset");
-_Static_assert(offsetof(ampk_sampling, top_p) == 16u, "top_p offset");
-_Static_assert(offsetof(ampk_sampling, min_p) == 24u, "min_p offset");
-_Static_assert(offsetof(ampk_sampling, repetition_penalty) == 32u, "repetition_penalty offset");
-_Static_assert(offsetof(ampk_sampling, seed) == 40u, "seed offset");
+_Static_assert(AMPK_M_VOCAB == 64u && AMPK_M_AUDIO_WINDOW == 92u && AMPK_M_IMAGE_SIZE == 96u &&
+               AMPK_META_PREFIX_BYTES == 512u && AMPK_A8_32_BYTES == 36u && AMPK_ROLE_MAX == 13u &&
+               AMPK_ROLE_LOGIT_MASK == 13u && sizeof(void *) == 8u && sizeof(uintptr_t) == 8u &&
+               __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(ampk_xxh64_state) <= 128u &&
+               _Alignof(ampk_xxh64_state) <= 8u,
+               "a64 META, role, XXH64, and LP64 little-endian ABI pin");
+_Static_assert(sizeof(ampk_sampling) == 48u && offsetof(ampk_sampling, temperature) == 0u &&
+               offsetof(ampk_sampling, top_k) == 8u && offsetof(ampk_sampling, top_p) == 16u &&
+               offsetof(ampk_sampling, min_p) == 24u && offsetof(ampk_sampling, repetition_penalty) == 32u &&
+               offsetof(ampk_sampling, seed) == 40u,
+               "ampk_sampling ABI pin");
+_Static_assert(sizeof(ampk_tier) == 176u && offsetof(ampk_tier, name) == 0u &&
+               offsetof(ampk_tier, quant_a8_32) == 8u && offsetof(ampk_tier, quant_a8_256) == 16u &&
+               offsetof(ampk_tier, dot_q8_0) == 24u && offsetof(ampk_tier, dot_q8_0_4r) == 32u &&
+               offsetof(ampk_tier, dot_q4_0) == 40u && offsetof(ampk_tier, dot_q8_0_l1) == 48u &&
+               offsetof(ampk_tier, dot_q8_0_l1_mt) == 56u && offsetof(ampk_tier, dot_q4_0_l1) == 64u &&
+               offsetof(ampk_tier, dot_q4_0_l1_mt) == 72u && offsetof(ampk_tier, dot_q8_0_l2) == 80u &&
+               offsetof(ampk_tier, dot_q8_0_l2_rg) == 88u && offsetof(ampk_tier, dot_q4_0_l2) == 96u &&
+               offsetof(ampk_tier, dot_q4_k) == 104u && offsetof(ampk_tier, dot_q4_k_l3) == 112u &&
+               offsetof(ampk_tier, dot_q4_k_mt) == 120u && offsetof(ampk_tier, dot_q6_k) == 128u &&
+               offsetof(ampk_tier, dot_q6_k_l3) == 136u && offsetof(ampk_tier, dot_q6_k_mt) == 144u &&
+               offsetof(ampk_tier, dot_q4_k_4r) == 152u && offsetof(ampk_tier, dot_q6_k_4r) == 160u &&
+               offsetof(ampk_tier, dot_f32) == 168u,
+               "ampk_tier 22-slot LP64 vtable ABI pin");
 
 #ifndef MLM_A64_SLAB_BYTES
 #define MLM_A64_SLAB_BYTES (4u * 1024u * 1024u)
@@ -39,15 +51,6 @@ static void store_u64_le(void *out8, uint64_t v) {
     }
 }
 
-static int str_eq(const char *a, const char *b) {
-    if (!a || !b) return 0;
-    while (*a && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
-
 typedef struct {
     int32_t v;
     uint32_t scale_bits;
@@ -60,8 +63,7 @@ static int a64_scale_cb(void *arg) {
     return AMPK_OK;
 }
 
-int32_t a64_tier_valid(const void *vp, const char *want);
-int32_t a64_tier_self_check(void);
+const void *a64_tier_canon(uint32_t idx);
 uint32_t a64_fpcr_get(void);
 void a64_fpcr_set(uint32_t v);
 uint32_t a64_scale_f32(int32_t v, uint32_t scale_bits);
@@ -70,78 +72,14 @@ uint32_t a64_meta32(const void *m, uint32_t key);
 void a64_xxh_final(const void *st, void *out8);
 void a64_kv_hash(const void *m, void *out8);
 
-static int tier_diff_all_l12(const ampk_tier *t, const ampk_tier *lo) {
-    return t != lo
-        && t->dot_q8_0 != lo->dot_q8_0 && t->dot_q4_0 != lo->dot_q4_0
-        && t->dot_q8_0_l1 != lo->dot_q8_0_l1 && t->dot_q8_0_l1_mt != lo->dot_q8_0_l1_mt
-        && t->dot_q4_0_l1 != lo->dot_q4_0_l1 && t->dot_q4_0_l1_mt != lo->dot_q4_0_l1_mt
-        && t->dot_q8_0_l2 != lo->dot_q8_0_l2 && t->dot_q4_0_l2 != lo->dot_q4_0_l2
-        && t->dot_q4_k != lo->dot_q4_k && t->dot_q4_k_l3 != lo->dot_q4_k_l3
-        && t->dot_q4_k_mt != lo->dot_q4_k_mt && t->dot_q6_k != lo->dot_q6_k
-        && t->dot_q6_k_l3 != lo->dot_q6_k_l3 && t->dot_q6_k_mt != lo->dot_q6_k_mt;
-}
-
-int32_t a64_tier_valid(const void *vp, const char *want) {
-    const ampk_tier *t = (const ampk_tier *)vp;
-    if (!t || !t->name || !want || t->name[0] == '\0' || !str_eq(t->name, want)) {
-        return 0;
-    }
-    if (!t->quant_a8_32 || !t->quant_a8_256 || !t->dot_q8_0 || !t->dot_q4_0
-        || !t->dot_q8_0_l1 || !t->dot_q8_0_l1_mt || !t->dot_q4_0_l1 || !t->dot_q4_0_l1_mt
-        || !t->dot_q8_0_l2 || !t->dot_q4_0_l2 || !t->dot_q4_k || !t->dot_q4_k_l3
-        || !t->dot_q4_k_mt || !t->dot_q6_k || !t->dot_q6_k_l3 || !t->dot_q6_k_mt
-        || !t->dot_f32) {
-        return 0;
-    }
-    if (str_eq(want, "scalar")) return 1;
-    const ampk_tier *sc = &ampk_tier_scalar;
-    if (t->quant_a8_32 == sc->quant_a8_32 || t->quant_a8_256 == sc->quant_a8_256
-        || t->dot_f32 == sc->dot_f32 || !tier_diff_all_l12(t, sc)) {
-        return 0;
-    }
+const void *a64_tier_canon(uint32_t idx) {
+    if (idx == 0u) return &ampk_tier_scalar;
 #if defined(__aarch64__)
-    if (str_eq(want, "dotprod") || str_eq(want, "i8mm")) {
-        if (!t->dot_q8_0_4r || !tier_diff_all_l12(t, &ampk_tier_neon)) return 0;
-    }
-    if (str_eq(want, "i8mm")) {
-        const ampk_tier *dp = &ampk_tier_dotprod;
-        if (t == dp || t->dot_q8_0_l2 == dp->dot_q8_0_l2 || t->dot_q4_0_l2 == dp->dot_q4_0_l2
-            || !t->dot_q8_0_l2_rg || t->dot_q8_0_l2_rg == dp->dot_q8_0_l2_rg
-            || !t->dot_q4_k_4r || t->dot_q4_k_4r == dp->dot_q4_k_4r
-            || !t->dot_q6_k_4r || t->dot_q6_k_4r == dp->dot_q6_k_4r) {
-            return 0;
-        }
-    }
+    if (idx == 1u) return &ampk_tier_neon;
+    if (idx == 2u) return &ampk_tier_dotprod;
+    if (idx == 3u) return &ampk_tier_i8mm;
 #endif
-    return 1;
-}
-
-int32_t a64_tier_self_check(void) {
-    if (!a64_tier_valid(&ampk_tier_scalar, "scalar")) return 0;
-#if defined(__aarch64__)
-    if (!a64_tier_valid(&ampk_tier_neon, "neon")
-        || !a64_tier_valid(&ampk_tier_dotprod, "dotprod")
-        || !a64_tier_valid(&ampk_tier_i8mm, "i8mm")) {
-        return 0;
-    }
-    ampk_tier f1 = ampk_tier_neon;
-    f1.dot_q8_0_l1_mt = ampk_tier_scalar.dot_q8_0_l1_mt;
-    ampk_tier f2 = ampk_tier_dotprod;
-    f2.dot_q4_0_l1_mt = ampk_tier_scalar.dot_q4_0_l1_mt;
-    f2.dot_q8_0_l1_mt = ampk_tier_scalar.dot_q8_0_l1_mt;
-    ampk_tier f3 = ampk_tier_i8mm;
-    f3.dot_q8_0_l2 = ampk_tier_neon.dot_q8_0_l2;
-    ampk_tier f4 = ampk_tier_i8mm;
-    f4.dot_q8_0_l2_rg = ampk_tier_dotprod.dot_q8_0_l2_rg;
-    ampk_tier f5 = ampk_tier_i8mm;
-    f5.dot_q4_0_l2 = ampk_tier_dotprod.dot_q4_0_l2;
-    if (a64_tier_valid(&f1, "neon") || a64_tier_valid(&f2, "dotprod")
-        || a64_tier_valid(&f3, "i8mm") || a64_tier_valid(&f4, "i8mm")
-        || a64_tier_valid(&f5, "i8mm")) {
-        return 0;
-    }
-#endif
-    return 1;
+    return NULL;
 }
 
 uint32_t a64_fpcr_get(void) {
@@ -352,42 +290,27 @@ int32_t a64_rt_op(int32_t op, const void *t, const void *p0, const void *p1, con
 #endif
 
 #if defined(AMPK_A64_BRIDGE_SPEECH)
-int32_t a64_whisper_hdr(const void *vp, int32_t use_prev, int32_t use_nots,
-                        void *out_p, int32_t out_cap);
-void a64_whisper_mask_hash(const void *vp, void *out8);
+_Static_assert(offsetof(ampk_whisper_meta, valid) == 0u && offsetof(ampk_whisper_meta, multilingual) == 8u &&
+               offsetof(ampk_whisper_meta, sot) == 16u && offsetof(ampk_whisper_meta, prev) == 20u &&
+               offsetof(ampk_whisper_meta, nots) == 24u && offsetof(ampk_whisper_meta, transcribe) == 36u &&
+               offsetof(ampk_whisper_meta, lang_count) == 64u && offsetof(ampk_whisper_meta, langs) == 72u &&
+               sizeof(((ampk_whisper_meta *)0)->valid) == 4u && sizeof(((ampk_whisper_meta *)0)->multilingual) == 4u &&
+               sizeof(((ampk_whisper_meta *)0)->sot) == 4u && sizeof(((ampk_whisper_meta *)0)->prev) == 4u &&
+               sizeof(((ampk_whisper_meta *)0)->nots) == 4u && sizeof(((ampk_whisper_meta *)0)->transcribe) == 4u &&
+               sizeof(((ampk_whisper_meta *)0)->lang_count) == 4u && sizeof(((ampk_whisper_meta *)0)->langs[0]) == 4u &&
+               sizeof(((ampk_model *)0)->role_ptr) / sizeof(((ampk_model *)0)->role_ptr[0]) == AMPK_ROLE_MAX + 1u &&
+               sizeof(((ampk_model *)0)->role_size) / sizeof(((ampk_model *)0)->role_size[0]) == AMPK_ROLE_MAX + 1u,
+               "a64 speech ampk_whisper_meta and role-table ABI pin");
 
-int32_t a64_whisper_hdr(const void *vp, int32_t use_prev, int32_t use_nots,
-                        void *out_p, int32_t out_cap) {
-    const ampk_model *m = (const ampk_model *)vp;
-    int32_t *out = (int32_t *)out_p;
-    if (!m || !out || out_cap < 7 || !m->wm.valid) return -1;
-    int32_t k = 0;
-    if (use_prev) {
-        out[k++] = (int32_t)m->wm.prev;
-        out[k++] = 1;
-        out[k++] = 2;
-    }
-    out[k++] = (int32_t)m->wm.sot;
-    if (m->wm.multilingual) {
-        if (m->wm.lang_count == 0u) return -1;
-        out[k++] = (int32_t)m->wm.langs[0];
-        out[k++] = (int32_t)m->wm.transcribe;
-    }
-    if (use_nots) out[k++] = (int32_t)m->wm.nots;
-    return k;
+const void *a64_whisper_wm(const void *vp);
+const uint8_t *a64_role_ptr(const void *vp, uint32_t role);
+uint64_t a64_role_size(const void *vp, uint32_t role);
+
+const void *a64_whisper_wm(const void *vp) { return vp ? (const void *)&((const ampk_model *)vp)->wm : NULL; }
+const uint8_t *a64_role_ptr(const void *vp, uint32_t role) {
+    return (vp && role <= AMPK_ROLE_MAX) ? ((const ampk_model *)vp)->role_ptr[role] : NULL;
 }
-
-void a64_whisper_mask_hash(const void *vp, void *out8) {
-    const ampk_model *m = (const ampk_model *)vp;
-    if (!out8) return;
-    store_u64_le(out8, 0u);
-    if (!m) return;
-    const uint8_t *mask = m->role_ptr[AMPK_ROLE_LOGIT_MASK];
-    size_t sz = (size_t)m->role_size[AMPK_ROLE_LOGIT_MASK];
-    if (!mask || sz == 0u) return;
-    ampk_xxh64_state st;
-    ampk_xxh64_init(&st);
-    ampk_xxh64_update(&st, mask, sz);
-    store_u64_le(out8, ampk_xxh64_final(&st));
+uint64_t a64_role_size(const void *vp, uint32_t role) {
+    return (vp && role <= AMPK_ROLE_MAX) ? ((const ampk_model *)vp)->role_size[role] : 0u;
 }
 #endif
