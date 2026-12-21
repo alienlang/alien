@@ -330,14 +330,14 @@
     (if (or (fx< n 0) (fx> n (max-entries))) (r/Err "arrow: invalid struct length")
       (ok-let ((v (validity valid n))) (built (m/TStruct) n v (m/empty-buf) (m/empty-buf) (apply vec children)))))
 
-  ;; Validates dictionary chunks: uniform DType, valid trees, and total entries within 2^31 - 1.
-  (def- validate-dict-chunks ((cs (list m/Array)) (ty m/DType) (acc i64)) -> (r/Result i64 str)
+  ;; Validates dictionary chunks: uniform recursive schema, valid trees, and total entries within 2^31 - 1.
+  (def- validate-dict-chunks ((cs (list m/Array)) (base m/Array) (acc i64)) -> (r/Result i64 str)
     (if (null cs) (r/Ok acc)
       (let ((c (car cs)))
-        (cond ((not (equal (m/array-type c) ty)) (r/Err "arrow: dictionary chunks have mismatched types"))
-              ((not (null (m/array-dict c))) (r/Err "arrow: dictionary chunk cannot itself be dictionary-encoded"))
+        (cond ((not (null (m/array-dict c))) (r/Err "arrow: dictionary chunk cannot itself be dictionary-encoded"))
+              ((not (rd/same-array-schema? base c)) (r/Err "arrow: dictionary chunks have mismatched types"))
               ((fx> (m/array-length c) (fx- 2147483647 acc)) (r/Err "arrow: dictionary exceeds 2^31 - 1 entries"))
-              (t (ok-let ((_ok (rd/validate-tree c 0))) (validate-dict-chunks (cdr cs) ty (fx+ acc (m/array-length c)))))))))
+              (t (ok-let ((_ok (rd/validate-tree c 0))) (validate-dict-chunks (cdr cs) base (fx+ acc (m/array-length c)))))))))
 
   ;; A dictionary-encoded array: indices of index-ty (a TInt) into the concatenation of dictionary chunks (the
   ;; first chunk is the base dictionary, later chunks are written as deltas).
@@ -349,7 +349,7 @@
                ((not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64))) (r/Err "arrow: invalid dictionary index width"))
                ((fx> n (max-entries)) (r/Err "arrow: too many entries"))
                ((fx> n (fx/ 67108864 w)) (r/Err "arrow: dictionary indices exceed the 64 MiB string limit"))
-               (t (ok-let ((total (validate-dict-chunks chunks (m/array-type (car chunks)) 0))
+               (t (ok-let ((total (validate-dict-chunks chunks (car chunks) 0))
                            (v (validity valid n)) (d (pack-ints indices w signed (strbuf-new (fx* w n)))))
                     (let ((a (m/make-array (m/array-type (car chunks)) n (cdr v) (car v) (whole d) (m/empty-buf) (vec)
                                            (m/make-dict id index-ty (apply vec chunks) total))))
@@ -706,57 +706,6 @@
   ;; Dictionaries
   ;; ---------------------------------------------------------------------------
 
-  ;; Zero-allocation byte-range equality over a[ao..ao+n) and b[bo..bo+n).
-  (def- span-eq? ((a str) (ao i64) (b str) (bo i64) (n i64)) -> bool
-    (cond ((fx>= n 4)
-           (and (fx= (bytes-u32-at a ao) (bytes-u32-at b bo))
-                (span-eq? a (fx+ ao 4) b (fx+ bo 4) (fx- n 4))))
-          ((fx<= n 0) t)
-          (t (and (fx= (byte a ao) (byte b bo))
-                  (span-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- n 1))))))
-
-  ;; True when two views hold the same bytes.
-  (def- same-bytes? ((x m/Buf) (y m/Buf)) -> bool
-    (let ((n (m/buf-len x)))
-      (and (fx= n (m/buf-len y))
-           (or (fx= n 0)
-               (and (eq (m/buf-src x) (m/buf-src y)) (fx= (m/buf-off x) (m/buf-off y)))
-               (span-eq? (m/buf-src x) (m/buf-off x) (m/buf-src y) (m/buf-off y) n)))))
-
-  ;; True when two dictionary chunks are the same array (by identity, or by type, lengths, buffer bytes, children and
-  ;; nested dictionaries).
-  (def- same-array? ((x m/Array) (y m/Array)) -> bool
-    (or (eq x y)
-        (and (equal (m/array-type x) (m/array-type y)) (fx= (m/array-length x) (m/array-length y)) (fx= (m/array-nulls x) (m/array-nulls y))
-             (same-bytes? (m/array-validity x) (m/array-validity y)) (same-bytes? (m/array-b1 x) (m/array-b1 y))
-             (same-bytes? (m/array-b2 x) (m/array-b2 y)) (fx= (len (m/array-children x)) (len (m/array-children y)))
-             (same-children? (m/array-children x) (m/array-children y) 0) (same-dict? (m/array-dict x) (m/array-dict y)))))
-
-  ;; True when two arrays index the same dictionary contents: both plain, or the same id and index type with one
-  ;; chunk vector starting with the other (an extended dictionary keeps every earlier index's value).
-  (def- same-dict? ((x (? m/Dict)) (y (? m/Dict))) -> bool
-    (cond
-      ((null x) (null y))
-      ((null y) nil)
-      (t
-       (or (eq x y)
-           (and (= (m/dict-id x) (m/dict-id y)) (equal (m/dict-index x) (m/dict-index y))
-                (let ((n (if (fx< (len (m/dict-chunks x)) (len (m/dict-chunks y))) (len (m/dict-chunks x)) (len (m/dict-chunks y)))))
-                  (same-prefix? (m/dict-chunks x) (m/dict-chunks y) 0 n)))))))
-
-  ;; Pairwise same-array? over children.
-  (def- same-children? ((xs (vec m/Array)) (ys (vec m/Array)) (i i64)) -> bool
-    (or (fx= i (len xs)) (and (same-array? (at xs i) (at ys i)) (same-children? xs ys (fx+ i 1)))))
-
-  ;; True when the first k chunks of two chunk vectors are the same.
-  (def- same-prefix? ((xs (vec m/Array)) (ys (vec m/Array)) (i i64) (k i64)) -> bool
-    (or (fx= i k) (and (same-array? (at xs i) (at ys i)) (same-prefix? xs ys (fx+ i 1) k))))
-
-  ;; True when dictionary d extends e: the same index type, and d's chunks start with all of e's.
-  (def- extends? ((d m/Dict) (e m/Dict)) -> bool
-    (and (equal (m/dict-index d) (m/dict-index e)) (fx>= (len (m/dict-chunks d)) (len (m/dict-chunks e)))
-         (same-prefix? (m/dict-chunks d) (m/dict-chunks e) 0 (len (m/dict-chunks e)))))
-
   ;; Explicit work item for O(1)-stack Wasm32 depth-first dictionary ordering.
   (data OrdWork
     (OWArrs (as (vec m/Array)) (i i64))
@@ -777,9 +726,9 @@
                 (if (fx> (len cs) 0) (collect-dicts-loop cs 0 s2 (put seen id d))
                   (collect-dicts-loop as (len as) s2 (put seen id d))))
               (let ((old (get-or seen id d)))
-                (cond ((or (eq old d) (extends? old d))
+                (cond ((cc/dict-extends? old d)
                        (if (fx> (len cs) 0) (collect-dicts-loop cs 0 s1 seen) (collect-dicts-loop as i1 stk seen)))
-                      ((extends? d old)
+                      ((cc/dict-extends? d old)
                        (let ((s2 (if (fx< (len (m/dict-chunks old)) (len (m/dict-chunks d)))
                                    (cons (cons (m/dict-chunks d) (len (m/dict-chunks old))) s1) s1)))
                          (if (fx> (len cs) 0) (collect-dicts-loop cs 0 s2 (put seen id d))
@@ -824,8 +773,8 @@
   ;; because Arrow C++ cannot read delta batches of such dictionaries.
   (def- dict-plan ((d m/Dict) (written (vec m/Array)) (file? bool)) -> (r/Result (list (pair m/Array bool)) str)
     (let* ((cs (m/dict-chunks d)) (w (len written)) (nested (cc/nested-dicts? cs)))
-      (cond ((and (fx> w 0) (fx<= (len cs) w) (same-prefix? cs written 0 (len cs))) (r/Ok nil))
-            ((and (fx> w 0) (not nested) (same-prefix? cs written 0 w)) (r/Ok (plan-from cs w nil)))
+      (cond ((and (fx> w 0) (fx<= (len cs) w) (cc/same-prefix? cs written 0 (len cs))) (r/Ok nil))
+            ((and (fx> w 0) (not nested) (cc/same-prefix? cs written 0 w)) (r/Ok (plan-from cs w nil)))
             ((and (fx> w 0) file?) (r/Err "arrow: dictionary replacement is not supported in IPC files"))
             (nested (ok-let ((c (cc/concat-chunks cs))) (r/Ok (list (cons c nil)))))
             (t (r/Ok (plan-from cs 0 nil))))))
