@@ -1,0 +1,24 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/diffusion/emit_diffusion_ptx.aln -- Build-time CLI emitting AlienDiffusion PTX 7.0 & 8.5 modules.
+
+(import diffusion_ptx_all :as dptx)
+
+;; Emits selected AlienDiffusion PTX module: emit_diffusion_ptx.aln (core|vae_text|flash|sm90) <out-path>.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (sys-argv)))
+    (if (fx< (len args) 3)
+      (progn (print "usage: emit_diffusion_ptx.aln (core|vae_text|flash|sm90) <out-path>") 1)
+      (let* ((mode (at args 1))
+             (out (at args 2))
+             (ptx (cond
+                    ((equal mode "core") (dptx/diffusion-core-ptx-str))
+                    ((equal mode "vae_text") (dptx/diffusion-vae-text-ptx-str))
+                    ((equal mode "flash") (dptx/diffusion-flash-ptx-str))
+                    ((equal mode "sm90") (dptx/diffusion-sm90-ptx-str))
+                    (t ""))))
+        (if (fx= (len ptx) 0)
+          (progn (print (cat "unknown mode: " mode)) 1)
+          (progn
+            (write-file out ptx)
+            (print (cat "EMITTED " mode " -> " out " (" (str (len ptx)) " B)"))
+            0))))))

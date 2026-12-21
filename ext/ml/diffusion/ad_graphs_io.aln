@@ -1,0 +1,553 @@
+;;; ext/ml/diffusion/ad_graphs_io.aln -- Pure-Alien CUDA Graphs Capture, Slot I/O, & Conditioning API.
+;;;
+;;; Mirrors ad_graphs_io.cuh & ad_c_api_exec.cuh: 2D sincos pos_embed upload, MemAlloc/MemFree graph
+;;; node rejection, 3-tier CUDA Graph capture, and host/safetensors conditioning + slot readback.
+
+(module ad_graphs_io
+  (import ad_cuda_ffi :as cu)
+  (import ad_safetensors :as stf)
+  (import ad_state :as st)
+  (import ad_cublaslt :as lt)
+  (import ad_forward_dit :as fdit)
+  (import ad_forward_vae_text :as fvt)
+  (export ad-check-ready-locked ad-launch-step-init ad-staged-htod ad-upload-dit-pos-embed ad-capture-all-graphs
+          ad-set-class-ids-impl ad-set-latents-host-impl ad-set-step-state-impl
+          ad-encode-text-impl ad-load-cond-st-impl ad-copy-tensor-out-impl)
+
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- grid256 ((n i64)) -> i64 (min2 (fx/ (fx+ n 255) 256) 65535))
+
+  ;; Verifies engine is not destroyed, not FAILED, and in READY state (caller holds ENG_MU).
+  (def ad-check-ready-locked ((eng int)) -> i64 !ffi
+    (cond
+      ((not (fx= (ffi-read-i32 eng (st/ENG_DESTROYED)) 0)) (cu/AD_ERR_INVALID_ARG))
+      ((fx= (ffi-read-i32 eng (st/ENG_STATE)) (st/ST_FAILED))
+       (st/ad-eng-set-err eng "engine is in terminal FAILED state") (cu/AD_ERR_CUDA))
+      ((not (fx= (ffi-read-i32 eng (st/ENG_STATE)) (st/ST_READY)))
+       (st/ad-eng-set-err eng "engine not READY") (cu/AD_ERR_STATE))
+      (t (cu/AD_OK))))
+
+  ;; Launches ad_step_init_e2e_kernel to copy z0 -> lat_bf16/lat_f32 and zero dpm_prev_x0/step_idx.
+  (def ad-launch-step-init ((eng int) (lat-el i64) (stream int)) -> i64 !ffi
+    (st/ad-karg-u64 eng 0 (st/ad-reg-ptr eng (cu/AD_REG_Z0)))
+    (st/ad-karg-u64 eng 1 (st/ad-reg-ptr eng (cu/AD_REG_LAT_BF16)))
+    (st/ad-karg-u64 eng 2 (st/ad-reg-ptr eng (cu/AD_REG_LAT_F32)))
+    (st/ad-karg-u64 eng 3 (st/ad-reg-ptr eng (cu/AD_REG_DPM_PREV_X0)))
+    (st/ad-karg-u64 eng 4 (st/ad-reg-ptr eng (cu/AD_REG_STEP_IDX)))
+    (st/ad-karg-u64 eng 5 lat-el)
+    (st/ad-karg-u32 eng 6 (ffi-read-i32 eng (fx+ (st/ENG_RC) 28)))
+    (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "ad_step_init_e2e_kernel"
+                   (fx/ (fx+ lat-el 255) 256) 1 1 256 1 1 0 stream))
+
+  ;; Fills 1D sincos [576] BF16 for coord=0..15 directly into row (y=0, x=coord) first half (16x288 sin/cos, zero alloc).
+  (def- precomp-1d-i ((buf int) (coord i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 288) 0
+      (let* ((omega (/ 1.0 (cu/c-pow 10000.0 (/ (f64 i) 288.0))))
+             (ang (* (f64 coord) omega))
+             (sb (cu/ad-f32->bf16-rne (cu/ad-f32->u32 (cu/c-sin ang))))
+             (cb (cu/ad-f32->bf16-rne (cu/ad-f32->u32 (cu/c-cos ang))))
+             (base (fx* coord 1152)))
+        (ffi-write-u16 buf (fx* (fx+ base i) 2) sb)
+        (ffi-write-u16 buf (fx* (fx+ (fx+ base 288) i) 2) cb)
+        (precomp-1d-i buf coord (fx+ i 1)))))
+
+  (def- precomp-1d ((buf int) (c i64)) -> i64 !ffi
+    (if (fx>= c 16) 0 (progn (precomp-1d-i buf c 0) (precomp-1d buf (fx+ c 1)))))
+
+  ;; Builds DiT 2D sincos positional embedding [256, 1152] BF16 from row-0 separable slices via zero-alloc memcpy.
+  (def- fill-pos-x ((buf int) (y i64) (x i64)) -> i64 !ffi
+    (if (fx>= x 16) 0
+      (let ((row-b (fx* (fx* (fx+ (fx* y 16) x) 1152) 2))
+            (sx-b (fx* (fx* x 1152) 2))
+            (sy-b (fx* (fx* y 1152) 2)))
+        (if (fx> y 0) (cu/c-memcpy (+ buf row-b) (+ buf sx-b) 1152))
+        (cu/c-memcpy (+ buf (fx+ row-b 1152)) (+ buf sy-b) 1152)
+        (fill-pos-x buf y (fx+ x 1)))))
+
+  (def- fill-pos-y ((buf int) (y i64)) -> i64 !ffi
+    (if (fx< y 0) 0 (progn (fill-pos-x buf y 0) (fill-pos-y buf (fx- y 1)))))
+
+  ;; Uploads host buffer safely via quarantined engine-owned pinned staging on eng->stream (bounds-checked, zero pageable DMA).
+  (def ad-staged-htod ((eng int) (dptr int) (src int) (nb i64)) -> i64 !ffi
+    (if (or (fx< nb 0) (fx> nb (ffi-read-i64 eng (st/ENG_H_STAGE_B))))
+      (progn (st/ad-eng-set-err eng "staging upload exceeds pinned staging capacity") (cu/AD_ERR_INVALID_ARG))
+      (let ((dr (st/ad-drain-staging eng)))
+        (if (not (fx= dr 0)) dr
+          (let* ((hs (ffi-read-u64 eng (st/ENG_H_STAGE)))
+                 (_ (cu/c-memcpy hs src nb))
+                 (c0 (cu/cu-htod-async dptr hs nb (ffi-read-u64 eng (st/ENG_STREAM)))))
+            (if (not (fx= c0 0))
+              (progn (st/ad-classify-cu-fault eng c0) (cu/AD_ERR_CUDA))
+              (st/ad-wait-stage-event eng)))))))
+
+  (def- staged-htod ((eng int) (dptr int) (src int) (nb i64)) -> i64 !ffi
+    (ad-staged-htod eng dptr src nb))
+
+  ;; Builds DiT 2D sin-cos pos_embed directly inside pinned ENG_H_STAGE and uploads asynchronously on eng->stream.
+  (def ad-upload-dit-pos-embed ((eng int)) -> i64 !ffi
+    (let ((nb (fx* (fx* 256 1152) 2)))
+      (if (fx> nb (ffi-read-i64 eng (st/ENG_H_STAGE_B)))
+        (progn (st/ad-eng-set-err eng "DiT pos_embed exceeds pinned staging capacity") (cu/AD_ERR_INVALID_ARG))
+        (let ((dr (st/ad-drain-staging eng)))
+          (if (not (fx= dr 0)) dr
+            (let* ((hs (ffi-read-u64 eng (st/ENG_H_STAGE)))
+                   (_ (precomp-1d hs 0))
+                   (_ (fill-pos-y hs 15))
+                   (c0 (cu/cu-htod-async (st/ad-reg-ptr eng (cu/AD_REG_POS_EMB)) hs nb (ffi-read-u64 eng (st/ENG_STREAM)))))
+              (if (not (fx= c0 0))
+                (progn (st/ad-classify-cu-fault eng c0) (cu/AD_ERR_CUDA))
+                (st/ad-wait-stage-event eng))))))))
+
+  ;; Verifies captured CUDA graph contains ZERO MemAlloc (10) / MemFree (11) nodes.
+  (def- check-nodes-go ((nodes int) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((tr (cu/cu-graph-node-type (ffi-read-u64 nodes (fx* i 8)))))
+        (if (or (not (fx= (car tr) 0)) (fx= (cdr tr) 10) (fx= (cdr tr) 11)) nil
+          (check-nodes-go nodes (fx+ i 1) n)))))
+
+  (def- validate-graph-no-alloc ((eng int) (g int)) -> (pair i64 i64) !ffi
+    (let ((cp (cu/c-calloc 1 8)))
+      (if (= cp 0) (cons (cu/AD_ERR_OOM) 0)
+        (let ((r0 (cu/cu-graph-nodes g 0 cp)))
+          (if (not (fx= r0 0))
+            (progn (cu/c-free cp) (st/ad-eng-set-err eng "cuGraphGetNodes count failed") (cons (cu/AD_ERR_GRAPH) 0))
+            (let ((n (ffi-read-i64 cp 0)))
+              (if (fx<= n 0) (progn (cu/c-free cp) (cons (cu/AD_OK) 0))
+                (let ((nb (cu/c-calloc n 8)))
+                  (if (= nb 0) (progn (cu/c-free cp) (cons (cu/AD_ERR_OOM) 0))
+                    (let* ((r1 (cu/cu-graph-nodes g nb cp))
+                           (ok (and (fx= r1 0) (check-nodes-go nb 0 n))))
+                      (cu/c-free nb) (cu/c-free cp)
+                      (if ok (cons (cu/AD_OK) n)
+                        (progn (st/ad-eng-set-err eng "forbidden MemAlloc/MemFree node in captured graph")
+                               (cons (cu/AD_ERR_GRAPH) 0)))))))))))))
+
+  ;; Captures, validates, instantiates, and uploads one CUDA graph into (g-off, ge-off, n-off).
+  ;; Records g / ge ownership in eng immediately upon acquisition so ad-destroy-graphs retains any handle
+  ;; whose rollback destroy fails for retry by a subsequent prepare_run or destroy.
+  (def- capture-one ((eng int) (g-off i64) (ge-off i64) (n-off i64) (body (fn () i64 !ffi))) -> i64 !ffi
+    (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+           (brc (cu/cu-graph-begin stream)))
+      (if (not (fx= brc 0))
+        (progn
+          (st/ad-classify-cu-fault eng brc)
+          (st/ad-eng-set-err eng "cuStreamBeginCapture failed")
+          (if (fx= (ffi-read-i32 eng (st/ENG_STATE)) (st/ST_FAILED)) (cu/AD_ERR_CUDA) (cu/AD_ERR_GRAPH)))
+        (let* ((body-rc (body))
+               (er (cu/cu-graph-end-at stream (+ eng (st/ENG_EV_SCR)))) (erc (car er)) (g (cdr er)))
+          (if (not (= g 0)) (ffi-write-u64 eng g-off g))
+          (if (or (not (fx= body-rc 0)) (not (fx= erc 0)) (= g 0))
+            (progn
+              (st/ad-destroy-graphs eng)
+              (let ((sre (st/ad-sync-all-streams eng)))
+                (if (or (not (fx= sre 0)) (cu/ad-is-sticky-cu body-rc) (cu/ad-is-sticky-cu erc))
+                  (ffi-write-i32 eng (st/ENG_STATE) (st/ST_FAILED))
+                  (ffi-write-i32 eng (st/ENG_STATE) (st/ST_UNPREPARED))))
+              (st/ad-eng-set-err eng "CUDA graph capture failed")
+              (if (fx= (ffi-read-i32 eng (st/ENG_STATE)) (st/ST_FAILED)) (cu/AD_ERR_CUDA) (cu/AD_ERR_GRAPH)))
+            (let ((vr (validate-graph-no-alloc eng g)))
+              (if (not (fx= (car vr) 0)) (progn (st/ad-destroy-graphs eng) (car vr))
+                (let* ((ir (cu/cu-graph-inst-at g (+ eng (st/ENG_EV_SCR)))) (ge (cdr ir)))
+                  (if (not (= ge 0)) (ffi-write-u64 eng ge-off ge))
+                  (let ((ur (if (and (fx= (car ir) 0) (not (= ge 0))) (cu/cu-graph-upload ge stream) (car ir))))
+                    (if (not (fx= ur 0))
+                      (progn
+                        (st/ad-destroy-graphs eng)
+                        (st/ad-classify-cu-fault eng ur)
+                        (st/ad-eng-set-err eng "cuGraphInstantiate/Upload failed")
+                        (if (fx= (ffi-read-i32 eng (st/ENG_STATE)) (st/ST_FAILED)) (cu/AD_ERR_CUDA) (cu/AD_ERR_GRAPH)))
+                      (progn
+                        (ffi-write-i64 eng n-off (cdr vr))
+                        (cu/AD_OK))))))))))))
+
+  ;; Unrolled step loop for Tier-1 graph_e2e capture.
+  (def- unroll-steps ((eng int) (s i64) (ns i64) (is-flux bool) (stream int)) -> i64 !ffi
+    (if (fx>= s ns) 0
+      (let ((rc (if is-flux
+                  (fdit/ad-launch-flux-step eng s 0 1 stream t)
+                  (fdit/ad-launch-dit-step eng s 0 1 nil stream t))))
+        (if (not (fx= rc 0)) rc (unroll-steps eng (fx+ s 1) ns is-flux stream)))))
+
+  ;; Warms up cuBLASLt plan cache and captures Tier 1 (e2e <= 64), Tier 2 (step), and Tier 3 (vae) graphs.
+  (def ad-capture-all-graphs ((eng int)) -> i64 !ffi
+    (st/ad-destroy-graphs eng)
+    (let* ((mc (+ eng (st/ENG_MC))) (rc (+ eng (st/ENG_RC)))
+           (is-flux (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_FLUX)))
+           (B (ffi-read-i32 rc 12)) (H (ffi-read-i32 rc 4)) (W (ffi-read-i32 rc 8))
+           (ns (ffi-read-i32 rc 20)) (tl (ffi-read-i32 rc 16))
+           (lat-el (if is-flux (fx* (fx* B 16) (fx* (fx/ H 8) (fx/ W 8))) (fx* B 4096)))
+           (stream (ffi-read-u64 eng (st/ENG_STREAM)))
+           (t0 (cu/c-mono-ms)))
+      (ffi-write-i32 eng (st/ENG_LT_CLOB) 1)
+      (let* ((w0 (if is-flux
+                   (fdit/ad-launch-flux-step eng 0 0 1 stream nil)
+                   (fdit/ad-launch-dit-step eng 0 0 1 nil stream nil)))
+             (w1 (if (fx= w0 0) (fvt/ad-launch-vae-decode eng stream nil) w0))
+             (w2 (if (and (fx= w1 0) is-flux (not (fx= (ffi-read-i32 eng (st/ENG_TEXT_LOADED)) 0))
+                          (fx= (ffi-read-i32 rc 40) 0))
+                   (let ((z0 (cu/cu-memset-async (st/ad-reg-ptr eng (cu/AD_REG_TXT_TOK_IDS)) 0
+                                                 (st/ad-reg-bytes eng (cu/AD_REG_TXT_TOK_IDS)) stream)))
+                     (if (fx= z0 0) (fvt/ad-launch-text-encoders eng 77 tl stream) z0))
+                   w1)))
+        (ffi-write-i32 eng (st/ENG_LT_CLOB) 0)
+        (let ((ws (if (fx= w2 0) (st/ad-sync-all-streams eng) (progn (st/ad-classify-cu-fault eng w2) w2))))
+          (ffi-write-f64 eng (st/ENG_PLAN_MS) (- (cu/c-mono-ms) t0))
+          (if (not (fx= ws 0))
+            (progn (st/ad-eng-set-err eng "warmup pass before graph capture failed") (cu/AD_ERR_CUDA))
+            (let* ((g0 (cu/c-mono-ms))
+                   (r1 (if (fx<= ns (cu/AD_GRAPH_UNROLL_MAX_STEPS))
+                         (capture-one eng (st/ENG_G_E2E) (st/ENG_GE_E2E) (st/ENG_N_E2E)
+                           (lambda ()
+                             (let* ((a0 (ad-launch-step-init eng lat-el stream))
+                                    (a1 (if (fx= a0 0) (unroll-steps eng 0 ns is-flux stream) a0)))
+                               (if (fx= a1 0) (fvt/ad-launch-vae-decode eng stream t) a1))))
+                         (cu/AD_OK)))
+                   (r2 (if (fx= r1 0)
+                         (capture-one eng (st/ENG_G_STEP) (st/ENG_GE_STEP) (st/ENG_N_STEP)
+                           (lambda ()
+                             (let* ((dsi (st/ad-reg-ptr eng (cu/AD_REG_STEP_IDX)))
+                                    (a0 (if is-flux
+                                          (fdit/ad-launch-flux-step eng 0 dsi 1 stream t)
+                                          (fdit/ad-launch-dit-step eng 0 dsi 1 nil stream t))))
+                               (if (not (fx= a0 0)) a0
+                                 (progn
+                                   (st/ad-karg-u64 eng 0 dsi)
+                                   (st/ad-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1))
+                                                  "ad_inc_step_idx_kernel" 1 1 1 1 1 1 0 stream))))))
+                         r1))
+                   (r3 (if (fx= r2 0)
+                         (capture-one eng (st/ENG_G_VAE) (st/ENG_GE_VAE) (st/ENG_N_VAE)
+                           (lambda () (fvt/ad-launch-vae-decode eng stream t)))
+                         r2)))
+              (if (not (fx= r3 0)) (progn (st/ad-destroy-graphs eng) r3)
+                (progn (ffi-write-f64 eng (st/ENG_GCAP_MS) (- (cu/c-mono-ms) g0)) (cu/AD_OK)))))))))
+
+  ;; Returns expected latent element count for eng.
+  (def- expected-lat-elems ((eng int)) -> i64 !ffi
+    (let* ((mc (+ eng (st/ENG_MC))) (rc (+ eng (st/ENG_RC))) (B (ffi-read-i32 rc 12)))
+      (if (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_FLUX))
+        (fx* (fx* B 16) (fx* (fx/ (ffi-read-i32 rc 4) 8) (fx/ (ffi-read-i32 rc 8) 8)))
+        (fx* B 4096))))
+
+  ;; Validates and duplicates DiT class_ids[0..B-1] with null-class unconditional tail.
+  (def- fill-cfg-cls ((src int) (dst int) (i i64) (B i64) (nc i64)) -> bool !ffi
+    (if (fx>= i B) t
+      (let ((c (ffi-read-i32 src (fx* i 4))))
+        (if (or (fx< c 0) (fx>= c nc)) nil
+          (progn
+            (ffi-write-i32 dst (fx* i 4) c)
+            (ffi-write-i32 dst (fx* (fx+ B i) 4) nc)
+            (fill-cfg-cls src dst (fx+ i 1) B nc))))))
+
+  (def ad-set-class-ids-impl ((eng int) (cids int) (bs i64)) -> i64 !ffi
+    (if (or (= eng 0) (= cids 0))
+      (cu/AD_ERR_INVALID_ARG)
+      (let ((r0 (ad-check-ready-locked eng)))
+        (if (not (fx= r0 0))
+          r0
+          (let ((mc (+ eng (st/ENG_MC)))
+                (rc (+ eng (st/ENG_RC))))
+            (if (or (not (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_DIT))) (not (fx= bs (ffi-read-i32 rc 12))))
+              (progn (st/ad-eng-set-err eng "invalid arch or batch_size for set_class_ids") (cu/AD_ERR_INVALID_ARG))
+              (let ((buf (cu/c-calloc (fx* 2 bs) 4)))
+                (cond
+                  ((= buf 0) (cu/AD_ERR_OOM))
+                  ((not (fill-cfg-cls cids buf 0 bs (ffi-read-i32 mc 76)))
+                   (progn (cu/c-free buf) (st/ad-eng-set-err eng "class_id out of range") (cu/AD_ERR_INVALID_ARG)))
+                  (t
+                   (progn
+                     (ffi-write-i32 eng (st/ENG_HAS_DIT) 0)
+                     (st/ad-invalidate-outputs eng) (st/ad-invalidate-dpm eng)
+                     (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+                            (c0 (cu/cu-htod-async (st/ad-reg-ptr eng (cu/AD_REG_CLASS_IDS)) buf (fx* (fx* 2 bs) 4) stream))
+                            (c1 (if (fx= c0 0) (cu/cu-stream-sync stream) c0)))
+                       (cu/c-free buf)
+                       (if (not (fx= c1 0))
+                         (progn (st/ad-classify-cu-fault eng c1) (st/ad-eng-set-err eng "set_class_ids CUDA failed") (cu/AD_ERR_CUDA))
+                         (progn (ffi-write-i32 eng (st/ENG_HAS_DIT) 1) (cu/AD_OK))))))))))))))
+
+  ;; Uploads initial z0_f32 and initializes LAT_BF16 / LAT_F32.
+  (def ad-set-latents-host-impl ((eng int) (z0 int) (nel i64)) -> i64 !ffi
+    (if (or (= eng 0) (= z0 0)) (cu/AD_ERR_INVALID_ARG)
+      (let ((r0 (ad-check-ready-locked eng)))
+        (if (not (fx= r0 0)) r0
+          (let ((exp (expected-lat-elems eng)))
+            (if (not (fx= nel exp))
+              (progn (st/ad-eng-set-err eng "z0_f32 num_elems mismatch") (cu/AD_ERR_INVALID_ARG))
+              (progn
+                (ffi-write-i32 eng (st/ENG_HAS_Z0) 0)
+                (st/ad-set-slot-valid eng (cu/AD_SLOT_LAT_F32) nil)
+                (st/ad-invalidate-outputs eng) (st/ad-invalidate-dpm eng)
+                (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+                       (c0 (staged-htod eng (st/ad-reg-ptr eng (cu/AD_REG_Z0)) z0 (fx* exp 4)))
+                       (c1 (if (fx= c0 0) (ad-launch-step-init eng exp stream) c0))
+                       (c2 (if (fx= c1 0) (cu/cu-stream-sync stream) c1)))
+                  (if (not (fx= c2 0))
+                    (progn (if (fx> c2 0) (st/ad-classify-cu-fault eng c2))
+                           (st/ad-eng-set-err eng "set_latents_host CUDA failed") (cu/AD_ERR_CUDA))
+                    (progn
+                      (ffi-write-i32 eng (st/ENG_HAS_Z0) 1) (ffi-write-i32 eng (st/ENG_EXP_STEP) 0)
+                      (st/ad-set-slot-valid eng (cu/AD_SLOT_LAT_F32) t) (cu/AD_OK)))))))))))
+
+  ;; Injects step latent state x_t_f32 (and optional DPM2M prev_x0_f32) for single-step oracle verification.
+  (def ad-set-step-state-impl ((eng int) (si i64) (xt int) (xel i64) (px int) (pel i64)) -> i64 !ffi
+    (if (or (= eng 0) (= xt 0)) (cu/AD_ERR_INVALID_ARG)
+      (let ((r0 (ad-check-ready-locked eng)))
+        (if (not (fx= r0 0)) r0
+          (let* ((mc (+ eng (st/ENG_MC))) (rc (+ eng (st/ENG_RC))) (exp (expected-lat-elems eng))
+                 (ns (ffi-read-i32 rc 20)))
+            (cond
+              ((or (fx< si 0) (fx>= si ns) (not (fx= xel exp)))
+               (st/ad-eng-set-err eng "invalid step_idx or x_t_f32 elems") (cu/AD_ERR_INVALID_ARG))
+              ((and (not (= px 0))
+                    (or (not (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_DIT)))
+                        (not (fx= (ffi-read-i32 eng (fx+ (st/ENG_SCHED) 8)) (cu/AD_SCHED_DPM2M)))
+                        (not (fx= pel exp))))
+               (st/ad-eng-set-err eng "invalid prev_x0_f32 argument") (cu/AD_ERR_INVALID_ARG))
+              (t
+               (ffi-write-i32 eng (st/ENG_HAS_STEP) 0)
+               (st/ad-set-slot-valid eng (cu/AD_SLOT_LAT_F32) nil)
+               (st/ad-invalidate-outputs eng) (st/ad-invalidate-dpm eng)
+               (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM))) (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+                      (lf (st/ad-reg-ptr eng (cu/AD_REG_LAT_F32))) (lb (st/ad-reg-ptr eng (cu/AD_REG_LAT_BF16)))
+                      (c0 (staged-htod eng lf xt (fx* exp 4)))
+                      (c1 (if (fx= c0 0)
+                            (progn (st/ad-karg-u64 eng 0 lf) (st/ad-karg-u64 eng 1 lb) (st/ad-karg-u64 eng 2 exp)
+                                   (st/ad-klaunch eng m1 "ad_f32_to_bf16_kernel" (fx/ (fx+ exp 255) 256) 1 1 256 1 1 0 stream)) c0))
+                      (c2 (if (and (fx= c1 0) (fx= (ffi-read-i32 rc 28) (cu/AD_STATE_BF16)))
+                            (progn (st/ad-karg-u64 eng 0 lb) (st/ad-karg-u64 eng 1 lf) (st/ad-karg-u64 eng 2 exp)
+                                   (st/ad-klaunch eng m1 "ad_bf16_to_f32_kernel" (fx/ (fx+ exp 255) 256) 1 1 256 1 1 0 stream)) c1))
+                      (c3 (if (and (fx= c2 0) (not (= px 0)))
+                            (staged-htod eng (st/ad-reg-ptr eng (cu/AD_REG_DPM_PREV_X0)) px (fx* exp 4)) c2))
+                      (c4 (if (fx= c3 0) (cu/cu-stream-sync stream) c3)))
+                 (if (not (fx= c4 0))
+                   (progn (if (fx> c4 0) (st/ad-classify-cu-fault eng c4))
+                          (st/ad-eng-set-err eng "set_step_state CUDA failed") (cu/AD_ERR_CUDA))
+                   (progn
+                     (ffi-write-i32 eng (st/ENG_HAS_STEP) 1) (ffi-write-i32 eng (st/ENG_EXP_STEP) si)
+                     (st/ad-set-slot-valid eng (cu/AD_SLOT_LAT_F32) t)
+                     (if (not (= px 0))
+                       (progn (ffi-write-i32 eng (st/ENG_DPM_STEP) si) (st/ad-set-slot-valid eng (cu/AD_SLOT_DPM_PREV_X0) t)))
+                     (cu/AD_OK)))))))))))
+
+  ;; Checks all token ids in [0..n-1] are in [0, vocab).
+  (def- check-tok-range ((p int) (i i64) (n i64) (v i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((id (ffi-read-i32 p (fx* i 4))))
+        (if (or (fx< id 0) (fx>= id v)) nil (check-tok-range p (fx+ i 1) n v)))))
+
+  ;; Encodes CLIP-L and T5-XXL token IDs into POOLED_EMBEDS and PROMPT_EMBEDS.
+  (def ad-encode-text-impl ((eng int) (bs i64) (cids int) (clen i64) (tids int) (tlen i64)) -> i64 !ffi
+    (if (or (= eng 0) (= cids 0) (= tids 0)) (cu/AD_ERR_INVALID_ARG)
+      (let ((r0 (ad-check-ready-locked eng)))
+        (if (not (fx= r0 0)) r0
+          (let ((mc (+ eng (st/ENG_MC))) (rc (+ eng (st/ENG_RC))))
+            (cond
+              ((or (not (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_FLUX))) (fx= (ffi-read-i32 eng (st/ENG_TEXT_LOADED)) 0))
+               (st/ad-eng-set-err eng "text encoders not loaded") (cu/AD_ERR_STATE))
+              ((or (not (fx= bs (ffi-read-i32 rc 12))) (not (fx= clen 77)) (not (fx= tlen (ffi-read-i32 rc 16))))
+               (st/ad-eng-set-err eng "encode_text shape mismatch") (cu/AD_ERR_INVALID_ARG))
+              ((or (not (check-tok-range cids 0 (fx* bs clen) (ffi-read-i32 mc 112)))
+                   (not (check-tok-range tids 0 (fx* bs tlen) (ffi-read-i32 mc 136))))
+               (st/ad-eng-set-err eng "token id out of range") (cu/AD_ERR_INVALID_ARG))
+              (t
+               (ffi-write-i32 eng (st/ENG_HAS_FLUX) 0)
+               (st/ad-set-slot-valid eng (cu/AD_SLOT_PROMPT_EMBEDS) nil)
+               (st/ad-set-slot-valid eng (cu/AD_SLOT_POOLED_EMBEDS) nil)
+               (st/ad-invalidate-outputs eng)
+               (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+                      (dtok (st/ad-reg-ptr eng (cu/AD_REG_TXT_TOK_IDS)))
+                      (t0 (ffi-read-u64 eng (st/ENG_T_START))) (t1 (ffi-read-u64 eng (st/ENG_T_END)))
+                      (c0 (staged-htod eng dtok cids (fx* (fx* bs clen) 4)))
+                      (c1 (if (fx= c0 0) (staged-htod eng (+ dtok (fx* (fx* bs 77) 4)) tids (fx* (fx* bs tlen) 4)) c0))
+                      (c2 (if (fx= c1 0) (cu/cu-ev-rec t0 stream) c1))
+                      (c3 (if (fx= c2 0) (fvt/ad-launch-text-encoders eng clen tlen stream) c2))
+                      (c4 (if (fx= c3 0) (cu/cu-ev-rec t1 stream) c3))
+                      (c5 (if (fx= c4 0) (cu/cu-ev-sync t1) c4)))
+                 (if (not (fx= c5 0))
+                   (progn (if (fx> c5 0) (st/ad-classify-cu-fault eng c5))
+                          (st/ad-eng-set-err eng "encode_text CUDA failed") (cu/AD_ERR_CUDA))
+                   (let ((ms (cu/cu-ev-ms-at (+ eng (st/ENG_EV_SCR)) t0 t1)))
+                     (if (fx= (car ms) 0) (ffi-write-f64 eng (st/ENG_TEXT_MS) (cdr ms)))
+                     (ffi-write-i32 eng (st/ENG_HAS_FLUX) 1)
+                     (st/ad-set-slot-valid eng (cu/AD_SLOT_PROMPT_EMBEDS) t)
+                     (st/ad-set-slot-valid eng (cu/AD_SLOT_POOLED_EMBEDS) t) (cu/AD_OK)))))))))))
+
+  ;; Compares shape list from st entry with expected shape list.
+  (def- sh-eq? ((a (list i64)) (b (list i64))) -> bool
+    (cond ((and (null a) (null b)) t) ((or (null a) (null b)) nil)
+          ((not (fx= (car a) (car b))) nil) (t (sh-eq? (cdr a) (cdr b)))))
+
+  ;; Converts n F32 elements to BF16 RNE.
+  (def- f32->bf16-buf ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-u16 dst (fx* i 2) (cu/ad-f32->bf16-rne (ffi-read-u32 src (fx* i 4))))
+             (f32->bf16-buf src dst (fx+ i 1) n))))
+
+  ;; Reads BF16 or F32 tensor from standalone safetensors file into newly allocated BF16 buffer -> (cons rc buf).
+  (def- read-cond-bf16 ((sf any) (entry any) (exp-sh (list i64)) (nel i64) (err int) (cap i64)) -> (pair i64 int) !ffi
+    (if (not (sh-eq? (at entry 3) exp-sh))
+      (cons (cu/ad-set-err-buf err cap (cu/AD_ERR_SAFETENSORS) "cond shape mismatch") 0)
+      (let ((dt (at entry 1))
+            (out (cu/c-calloc nel 2)))
+        (cond
+          ((= out 0) (cons (cu/AD_ERR_OOM) 0))
+          ((fx= dt (stf/ST_BF16))
+           (let ((rc (stf/ad-read-tensor-bytes sf entry out err cap)))
+             (if (fx= rc 0) (cons 0 out) (progn (cu/c-free out) (cons rc 0)))))
+          ((fx= dt (stf/ST_F32))
+           (let ((tmp (cu/c-calloc nel 4)))
+             (if (= tmp 0) (progn (cu/c-free out) (cons (cu/AD_ERR_OOM) 0))
+               (let ((rc (stf/ad-read-tensor-bytes sf entry tmp err cap)))
+                 (if (fx= rc 0) (f32->bf16-buf tmp out 0 nel))
+                 (cu/c-free tmp)
+                 (if (fx= rc 0) (cons 0 out) (progn (cu/c-free out) (cons rc 0)))))))
+          (t (cu/c-free out) (cons (cu/AD_ERR_SAFETENSORS) 0))))))
+
+  ;; Loads z0, FLUX prompt/pooled embeds, or DiT class_ids from a standalone safetensors file atomically.
+  (def ad-load-cond-st-impl ((eng int) (path-p int) (mask i64)) -> i64 !ffi
+    (if (or (= eng 0) (= path-p 0)) (cu/AD_ERR_INVALID_ARG)
+      (let ((r0 (ad-check-ready-locked eng)))
+        (if (not (fx= r0 0)) r0
+          (let* ((mc (+ eng (st/ENG_MC))) (rc (+ eng (st/ENG_RC)))
+                 (wz (not (fx= (fxand mask (cu/AD_COND_BIT_Z0)) 0)))
+                 (wf (not (fx= (fxand mask (cu/AD_COND_BIT_FLUX_PAIR)) 0)))
+                 (wc (not (fx= (fxand mask (cu/AD_COND_BIT_DIT_CLASS)) 0)))
+                 (is-f (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_FLUX)))
+                 (eb (+ eng (st/ENG_ERR_BUF))))
+            (cond
+              ((or (fx= mask 0) (not (fx= (fxand mask -8) 0)))
+               (st/ad-eng-set-err eng "invalid required_mask") (cu/AD_ERR_INVALID_ARG))
+              ((and wf (not is-f)) (st/ad-eng-set-err eng "FLUX_PAIR invalid for DiT") (cu/AD_ERR_INVALID_ARG))
+              ((and wc is-f) (st/ad-eng-set-err eng "DIT_CLASS invalid for FLUX") (cu/AD_ERR_INVALID_ARG))
+              (t
+               (let ((sr (stf/ad-open-safetensors-standalone (cu/c-cstr->str path-p) eb 512)))
+                 (if (not (fx= (at sr 0) 0)) (at sr 0)
+                   (let* ((sf (at sr 1)) (B (ffi-read-i32 rc 12)) (H (ffi-read-i32 rc 4)) (W (ffi-read-i32 rc 8))
+                          (tl (ffi-read-i32 rc 16)) (znel (expected-lat-elems eng))
+                          (zres
+                            (if (not wz) (cons 0 0)
+                              (let ((f (stf/ad-st-find sf "z0"))
+                                    (esh (if is-f (list B 16 (fx/ H 8) (fx/ W 8)) (list B 4 32 32))))
+                                (if (or (not (car f)) (not (fx= (at (cdr f) 1) (stf/ST_F32))) (not (sh-eq? (at (cdr f) 3) esh)))
+                                  (cons (cu/ad-set-err-buf eb 512 (cu/AD_ERR_SAFETENSORS) "z0 missing or mismatch") 0)
+                                  (let ((zb (cu/c-calloc znel 4)))
+                                    (if (= zb 0) (cons (cu/AD_ERR_OOM) 0)
+                                      (let ((rr (stf/ad-read-tensor-bytes sf (cdr f) zb eb 512)))
+                                        (if (fx= rr 0) (cons 0 zb) (progn (cu/c-free zb) (cons rr 0))))))))))
+                          (cres
+                            (if (or (not (fx= (car zres) 0)) (not wf)) (cons (car zres) 0)
+                              (let* ((f0 (stf/ad-st-find sf "pooled_prompt_embeds"))
+                                     (f (if (car f0) f0 (stf/ad-st-find sf "clip_pooled"))))
+                                (if (not (car f)) (cons (cu/ad-set-err-buf eb 512 (cu/AD_ERR_SAFETENSORS) "missing pooled_prompt_embeds") 0)
+                                  (read-cond-bf16 sf (cdr f) (list B 768) (fx* B 768) eb 512)))))
+                          (tres
+                            (if (or (not (fx= (car cres) 0)) (not wf)) (cons (car cres) 0)
+                              (let* ((f0 (stf/ad-st-find sf "prompt_embeds"))
+                                     (f (if (car f0) f0 (stf/ad-st-find sf "t5_hidden"))))
+                                (if (not (car f)) (cons (cu/ad-set-err-buf eb 512 (cu/AD_ERR_SAFETENSORS) "missing prompt_embeds") 0)
+                                  (read-cond-bf16 sf (cdr f) (list B tl 4096) (fx* (fx* B tl) 4096) eb 512)))))
+                          (clres
+                            (if (or (not (fx= (car tres) 0)) (not wc)) (cons (car tres) 0)
+                              (let ((f (stf/ad-st-find sf "class_ids")))
+                                (if (or (not (car f)) (not (fx= (at (cdr f) 1) (stf/ST_I32))) (not (sh-eq? (at (cdr f) 3) (list B))))
+                                  (cons (cu/ad-set-err-buf eb 512 (cu/AD_ERR_SAFETENSORS) "class_ids missing or mismatch") 0)
+                                  (let ((cb (cu/c-calloc (fx* 2 B) 4)))
+                                    (if (= cb 0) (cons (cu/AD_ERR_OOM) 0)
+                                      (let ((rr (stf/ad-read-tensor-bytes sf (cdr f) cb eb 512)))
+                                        (if (or (not (fx= rr 0)) (not (fill-cfg-cls cb cb 0 B (ffi-read-i32 mc 76))))
+                                          (progn (cu/c-free cb)
+                                                 (cons (cu/ad-set-err-buf eb 512 (cu/AD_ERR_SAFETENSORS) "class_id out of range") 0))
+                                          (cons 0 cb)))))))))
+                          (_ (stf/ad-close-st-file sf))
+                          (final-rc
+                            (if (not (fx= (car clres) 0)) (car clres)
+                              (progn
+                                (st/ad-invalidate-outputs eng) (st/ad-invalidate-dpm eng)
+                                (if wz (progn (ffi-write-i32 eng (st/ENG_HAS_Z0) 0) (st/ad-set-slot-valid eng (cu/AD_SLOT_LAT_F32) nil)))
+                                (if wf (progn (ffi-write-i32 eng (st/ENG_HAS_FLUX) 0)
+                                              (st/ad-set-slot-valid eng (cu/AD_SLOT_POOLED_EMBEDS) nil)
+                                              (st/ad-set-slot-valid eng (cu/AD_SLOT_PROMPT_EMBEDS) nil)))
+                                (if wc (ffi-write-i32 eng (st/ENG_HAS_DIT) 0))
+                                (let* ((stream (ffi-read-u64 eng (st/ENG_STREAM)))
+                                       (c0 (if wz
+                                             (let ((h0 (staged-htod eng (st/ad-reg-ptr eng (cu/AD_REG_Z0)) (cdr zres) (fx* znel 4))))
+                                               (if (fx= h0 0) (ad-launch-step-init eng znel stream) h0)) 0))
+                                       (c1 (if (and (fx= c0 0) wf)
+                                             (let ((h1 (staged-htod eng (st/ad-reg-ptr eng (cu/AD_REG_POOLED_EMBEDS)) (cdr cres) (fx* (fx* B 768) 2))))
+                                               (if (fx= h1 0) (staged-htod eng (st/ad-reg-ptr eng (cu/AD_REG_PROMPT_EMBEDS)) (cdr tres) (fx* (fx* (fx* B tl) 4096) 2)) h1)) c0))
+                                       (c2 (if (and (fx= c1 0) wc)
+                                             (staged-htod eng (st/ad-reg-ptr eng (cu/AD_REG_CLASS_IDS)) (cdr clres) (fx* (fx* 2 B) 4)) c1))
+                                       (c3 (if (fx= c2 0) (cu/cu-stream-sync stream) c2)))
+                                  (if (not (fx= c3 0))
+                                    (progn (if (fx> c3 0) (st/ad-classify-cu-fault eng c3))
+                                           (st/ad-eng-set-err eng "load_cond CUDA failed") (cu/AD_ERR_CUDA))
+                                    (progn
+                                      (if wz (progn (ffi-write-i32 eng (st/ENG_HAS_Z0) 1) (ffi-write-i32 eng (st/ENG_EXP_STEP) 0) (st/ad-set-slot-valid eng (cu/AD_SLOT_LAT_F32) t)))
+                                      (if wf (progn (ffi-write-i32 eng (st/ENG_HAS_FLUX) 1)
+                                                    (st/ad-set-slot-valid eng (cu/AD_SLOT_POOLED_EMBEDS) t)
+                                                    (st/ad-set-slot-valid eng (cu/AD_SLOT_PROMPT_EMBEDS) t)))
+                                      (if wc (ffi-write-i32 eng (st/ENG_HAS_DIT) 1))
+                                      (cu/AD_OK))))))))
+                     (cu/c-free (cdr zres)) (cu/c-free (cdr cres)) (cu/c-free (cdr tres)) (cu/c-free (cdr clres))
+                     final-rc))))))))))
+
+  ;; Widens n BF16 elements from src to F32 in dst.
+  (def- bf16->f32-buf ((src int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-i32 dst (fx* i 4) (fxshl (ffi-read-u16 src (fx* i 2)) 16))
+             (bf16->f32-buf src dst (fx+ i 1) n))))
+
+  ;; Resolves slot_id -> (vec rc dev_ptr expected_bytes is_bf16_to_f32).
+  (def- slot-info ((eng int) (slot i64)) -> (vec any) !ffi
+    (let* ((mc (+ eng (st/ENG_MC))) (rc (+ eng (st/ENG_RC)))
+           (is-f (fx= (ffi-read-i32 mc 4) (cu/AD_ARCH_FLUX)))
+           (B (ffi-read-i32 rc 12)) (H (ffi-read-i32 rc 4)) (W (ffi-read-i32 rc 8))
+           (Hl (fx/ H 8)) (Wl (fx/ W 8)) (tl (ffi-read-i32 rc 16)))
+      (cond
+        ((fx= slot (cu/AD_SLOT_LAT_F32))
+         (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_LAT_F32)) (if is-f (fx* (fx* (fx* B 16) (fx* Hl Wl)) 4) (fx* B 16384)) 0))
+        ((fx= slot (cu/AD_SLOT_RAW_MODEL_OUT))
+         (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_RAW_MODEL_OUT)) (if is-f (fx* (fx* (fx* B 16) (fx* Hl Wl)) 4) (fx* (fx* 2 B) 32768)) 0))
+        ((fx= slot (cu/AD_SLOT_CFG_EPS))
+         (if is-f (vec (cu/AD_ERR_INVALID_ARG) 0 0 0) (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_CFG_EPS)) (fx* B 16384) 0)))
+        ((fx= slot (cu/AD_SLOT_DPM_PREV_X0))
+         (if is-f (vec (cu/AD_ERR_INVALID_ARG) 0 0 0) (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_DPM_PREV_X0)) (fx* B 16384) 0)))
+        ((fx= slot (cu/AD_SLOT_PROMPT_EMBEDS))
+         (if (not is-f) (vec (cu/AD_ERR_INVALID_ARG) 0 0 0) (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_PROMPT_EMBEDS)) (fx* (fx* B tl) 16384) 1)))
+        ((fx= slot (cu/AD_SLOT_POOLED_EMBEDS))
+         (if (not is-f) (vec (cu/AD_ERR_INVALID_ARG) 0 0 0) (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_POOLED_EMBEDS)) (fx* B 3072) 1)))
+        ((fx= slot (cu/AD_SLOT_VAE_F32))
+         (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_VAE_OUT)) (fx* (fx* (fx* B H) W) 12) 1))
+        ((fx= slot (cu/AD_SLOT_RGB8))
+         (vec 0 (st/ad-reg-ptr eng (cu/AD_REG_RGB8_OUT)) (fx* (fx* (fx* B H) W) 3) 0))
+        (t (vec (cu/AD_ERR_INVALID_ARG) 0 0 0)))))
+
+  ;; Downloads a validated output tensor slot to caller host memory via pinned staging buffer.
+  (def ad-copy-tensor-out-impl ((eng int) (slot i64) (dst int) (dst-b i64)) -> i64 !ffi
+    (if (or (= eng 0) (= dst 0))
+      (cu/AD_ERR_INVALID_ARG)
+      (let ((r0 (ad-check-ready-locked eng)))
+        (cond
+          ((not (fx= r0 0)) r0)
+          ((or (fx< slot 0) (fx>= slot (cu/AD_SLOT_COUNT)) (not (st/ad-slot-valid? eng slot)))
+           (progn (st/ad-eng-set-err eng "tensor slot not valid") (cu/AD_ERR_STATE)))
+          (t
+           (let ((si (slot-info eng slot)))
+             (cond
+               ((not (fx= (at si 0) 0)) (st/ad-eng-set-err eng "invalid slot for arch") (at si 0))
+               ((not (fx= dst-b (at si 2))) (st/ad-eng-set-err eng "dst_bytes mismatch") (cu/AD_ERR_INVALID_ARG))
+               (t
+                (let ((dr (st/ad-drain-staging eng)))
+                  (if (not (fx= dr 0)) dr
+                    (let* ((bf (not (fx= (at si 3) 0)))
+                           (cb (if bf (fx/ (at si 2) 2) (at si 2)))
+                           (hs (ffi-read-u64 eng (st/ENG_H_STAGE)))
+                           (c0 (cu/cu-dtoh-async hs (at si 1) cb (ffi-read-u64 eng (st/ENG_STREAM)))))
+                      (if (not (fx= c0 0))
+                        (progn (st/ad-classify-cu-fault eng c0) (st/ad-eng-set-err eng "D2H slot failed") (cu/AD_ERR_CUDA))
+                        (let ((wr (st/ad-wait-stage-event eng)))
+                          (if (not (fx= wr 0)) wr
+                            (progn
+                              (if bf (bf16->f32-buf hs dst 0 (fx/ (at si 2) 4)) (cu/c-memcpy dst hs cb))
+                              (cu/AD_OK)))))))))))))))))
