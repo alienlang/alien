@@ -974,6 +974,60 @@
          (r/err-p (l/comp-first-ply-factors (list qa fg qb qb qb qb fg qa) u8 env s -0.4 lim))
          (r/err-p (l/comp-first-ply-factors (list qa qb fg qb qb fg qb qa) u8 env s -0.4 lim)))))
 
+;; Verifies every lane 1..6 of adj(A) in is-sym=2.0 SymPack rejects +-1 ULP relay forgery on both matrix and solve.
+(def- (adj-ulp-forgeries-rejected? a b c) ((gm a) (gd b) (relay c) (ld f64-vec) (fi i64)) -> bool
+  (if (fx> fi 6) t
+    (let* ((sp-p (vec '__struct_comp_laminate/compabd gm (forge-put gd 3 (ulp-forge (raw-slot gd 3) fi 1)) relay))
+           (sp-m (vec '__struct_comp_laminate/compabd gm (forge-put gd 3 (ulp-forge (raw-slot gd 3) fi -1)) relay)))
+      (and (r/err-p (l/comp-abd-matrix sp-p)) (r/err-p (l/comp-laminate-solve sp-p ld))
+           (r/err-p (l/comp-abd-matrix sp-m)) (r/err-p (l/comp-laminate-solve sp-m ld))
+           (adj-ulp-forgeries-rejected? gm gd relay ld (fx+ fi 1))))))
+
+;; Pins 16-ply pal8-tail boundaries (ply-15 mismatch, 17-ply extra tail, cap=15 rejection), all-6 adj(A) ULP forgeries, and z=0.16 trig seam.
+(def- pal8-and-hot-kernel-pins-ok? ((fx Fixtures)) -> bool
+  (let* ((lim (fixtures-lim fx)) (env (fixtures-env fx)) (s (fixtures-s fx))
+         (lim15 (ok (l/comp-limits 15 16 16)))
+         (m (ok (l/comp-lamina 12.1 3.0 1.1 0.2)))
+         (p0 (ok (l/comp-ply m -0.24 0.05 0.0 0.0 0.0 0.0)))
+         (p1 (ok (l/comp-ply m -0.16 0.05 0.0 0.0 0.0 0.0)))
+         (p2 (ok (l/comp-ply m -0.08 0.05 0.0 0.0 0.0 0.0)))
+         (p3 (ok (l/comp-ply m 0.0 0.05 0.0 0.0 0.0 0.0)))
+         (p4 (ok (l/comp-ply m 0.08 0.05 0.0 0.0 0.0 0.0)))
+         (p5 (ok (l/comp-ply m 0.16 0.05 0.0 0.0 0.0 0.0)))
+         (p6 (ok (l/comp-ply m 0.24 0.05 0.0 0.0 0.0 0.0)))
+         (p7 (ok (l/comp-ply m 0.32 0.05 0.0 0.0 0.0 0.0)))
+         (p-alt (ok (l/comp-ply m 0.75 0.05 0.0 0.0 0.0 0.0)))
+         (st16 (list p0 p1 p2 p3 p4 p5 p6 p7 p7 p6 p5 p4 p3 p2 p1 p0))
+         (st16-bad15 (list p0 p1 p2 p3 p4 p5 p6 p7 p7 p6 p5 p4 p3 p2 p1 p-alt))
+         (st17 (list p0 p1 p2 p3 p4 p5 p6 p7 p7 p6 p5 p4 p3 p2 p1 p0 p-alt))
+         (abd16 (ok (l/comp-abd st16 env lim)))
+         (abd16-b15 (ok (l/comp-abd st16-bad15 env lim)))
+         (abd17 (ok (l/comp-abd st17 env lim)))
+         (m16 (ok (l/comp-abd-matrix abd16)))
+         (m16-b15 (ok (l/comp-abd-matrix abd16-b15)))
+         (m17 (ok (l/comp-abd-matrix abd17)))
+         (ld (f64-vec-from-list '(0.75 0.25 0.433 0.0 0.0 0.0)))
+         (u16 (ok (l/comp-laminate-solve abd16 ld)))
+         (f16 (ok (l/comp-first-ply-factors st16 u16 env s -0.4 lim)))
+         (f16-b15 (ok (l/comp-first-ply-factors st16-bad15 u16 env s -0.4 lim)))
+         (f17 (ok (l/comp-first-ply-factors st17 u16 env s -0.4 lim)))
+         (gm (raw-slot abd16 1)) (gd (raw-slot abd16 2)) (relay (make-relay (raw-slot abd16 3) gm gd)))
+    (and (r/err-p (l/comp-abd st16 env lim15))
+         (r/err-p (l/comp-first-ply-factors st16 u16 env s -0.4 lim15))
+         ;; Ply-15 mismatch breaks symmetry -> nonzero B11 coupling (lane 3) and distinct first-ply factors.
+         (not (f64= (f64-vec-ref m16-b15 3) 0.0))
+         (f64= (f64-vec-ref m16 3) 0.0)
+         (not (equal f16 f16-b15))
+         ;; 17-ply stack with 16-ply palindrome prefix must not be truncated by pal8-tail -> nonzero B11 and distinct A11.
+         (not (f64= (f64-vec-ref m17 3) 0.0))
+         (f64> (f64-vec-ref m17 0) (f64-vec-ref m16 0))
+         (not (equal f16 f17))
+         ;; All 6 adj(A) cofactor lanes reject +-1 ULP forgery behind a relay seal on both matrix and solve.
+         (adj-ulp-forgeries-rejected? gm gd relay ld 1)
+         ;; Bit-exact comp-ply vs comp-qbar agreement on both sides of the z=0.16 fast-trig seam.
+         (ply-qbar-same? m lim env 0.3999) (ply-qbar-same? m lim env -0.3999)
+         (ply-qbar-same? m lim env 0.4001) (ply-qbar-same? m lim env -0.4001))))
+
 ;; Completes only after every trial returned without raising or publishing a nonfinite success.
 (def main () -> str
   (let* ((lim (l/comp-default-limits)) (short (ok (l/comp-limits 1 1 1)))
@@ -989,6 +1043,7 @@
              (fast-trig-abd-scan-boundaries-ok? fx) (reciprocity-trig-subnormal-ok?) (low-hu-and-pal-forgery-ok? fx)
              (swing203-forgery-regressions-ok? fx) (ulp-strength-forgeries-rejected?) (swing216-parity-ok? fx)
              (swing236-abd-relay-forgery-ok? fx) (pal-unroll-and-cold-gates-ok? fx)
-             (pal-second-ply-and-tier-pins-ok? fx) (pal-r3-audit-pins-ok? fx))
+             (pal-second-ply-and-tier-pins-ok? fx) (pal-r3-audit-pins-ok? fx)
+             (pal8-and-hot-kernel-pins-ok? fx))
       "COMP_LAM_EDGE_OK trials=51200 finite=4800 rejected=46400 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED"
       (error (cat "unexpected finite control count " (str n))))))
