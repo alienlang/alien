@@ -1,5 +1,7 @@
-;;; Pure-Alien host-side policy checks exercising kvm_boot_policy.h via extern-c.
-;;; No guest instructions or KVM ioctls are needed.
+;;; Pure-Alien host-side policy and COM1 state-machine checks exercising kvm_boot_policy.h
+;;; and kvm_boot_com1.aln via extern-c. No guest instructions or KVM ioctls are needed.
+
+(import kvm_boot_com1 :as com1)
 
 (extern-c c-io-allowed "boot_policy_io_allowed"
   ((port u32) (dir u32) (sz u32) (cnt u32) (packed-tx i32) (dlab i32)) -> i32)
@@ -155,8 +157,102 @@
     (ffi-free-buf clean-buf 16)
     ok))
 
-;; Entry point executing all VMM I/O and warm-restore policy assertions.
+;; Feed guest TX string s through COM1 THR OUT (port 0x3f8=1016, dir=1).
+(def- com1-tx ((u com1/Com1) (s str) (buf int)) -> (pair i64 com1/Com1) (!io !ffi)
+  (ffi-write-bytes buf (len s) s)
+  (com1/com1-handle-io 0 u 1016 1 1 (len s) buf 0 0))
+
+;; Pop n RX bytes through COM1 RBR IN (port 0x3f8=1016, dir=0).
+(def- com1-rx-n ((u com1/Com1) (n i64) (buf int)) -> (pair i64 com1/Com1) (!io !ffi)
+  (if (fx<= n 0) (cons 0 u)
+    (let ((r (com1/com1-handle-io 0 u 1016 0 1 1 buf 0 0)))
+      (if (not (fx= (car r) 0)) r (com1-rx-n (cdr r) (fx- n 1) buf)))))
+
+;; Poll COM1 LSR IN (port 0x3fd=1021, dir=0) n times until non-zero rc or done.
+(def- com1-poll-lsr-n ((u com1/Com1) (n i64) (buf int)) -> (pair i64 com1/Com1) (!io !ffi)
+  (if (fx<= n 0) (cons 0 u)
+    (let ((r (com1/com1-handle-io 0 u 1021 0 1 1 buf 0 0)))
+      (if (not (fx= (car r) 0)) r (com1-poll-lsr-n (cdr r) (fx- n 1) buf)))))
+
+;; Verify COM1 hold-after-ps RX drain, command-less EOF retention, and queue-first=nil gating.
+(def- check-com1-edge-cases ((buf int) (c4-eof com1/Com1) (r3-warm com1/Com1)
+                             (exs (vec com1/ExchangeStep))) -> bool (!io !ffi)
+  (let* (;; hold-after-ps=t: guest replies to ps before draining "ps\n" -> draining must NOT latch EOF.
+         (h0 (com1/com1-init 2 "" t t))
+         (h1 (com1-tx h0 "AlienOS x86-64 blk=ok\nos> " buf))
+         (h2 (com1-tx (cdr h1) "ps active=0\nos> " buf))
+         (h3 (com1-rx-n (cdr h2) 3 buf))
+         (h-rbr (com1/com1-handle-io 0 (cdr h3) 1016 0 1 1 buf 0 0))
+         ;; Command-less exchange plans (0-step and has-cmd=nil) must retain existing rx-eof.
+         (q-nocmd (com1/com1-with-exchanges c4-eof (vec (com1/make-ExchangeStep "end" "" nil "" nil 0 0)) t))
+         (q-nocmd-rbr (com1/com1-handle-io 0 (cdr q-nocmd) 1016 0 1 1 buf 0 0))
+         (q-empty (com1/com1-with-exchanges c4-eof (vec) t))
+         (q-empty-rbr (com1/com1-handle-io 0 (cdr q-empty) 1016 0 1 1 buf 0 0))
+         ;; queue-first=nil with command-bearing plan must NOT queue step 0 into RX (LSR=0x60=96, not 97).
+         (q-noq (com1/com1-with-exchanges r3-warm exs nil))
+         (q-noq-lsr (com1/com1-handle-io 0 (cdr q-noq) 1021 0 1 1 buf 0 0))
+         (lsr-val (ffi-read-u8 buf 0)))
+    (and (check! (and (fx= (car h1) 0) (fx= (car h2) 0) (fx= (car h3) 0) (fx= (car h-rbr) 0))
+                 "com1 hold-after-ps drain after early ps reply must not latch rx-eof")
+         (check! (and (car q-nocmd) (fx= (car q-nocmd-rbr) 1))
+                 "com1-with-exchanges command-less plan must retain rx-eof")
+         (check! (and (car q-empty) (fx= (car q-empty-rbr) 1))
+                 "com1-with-exchanges empty plan must retain rx-eof")
+         (check! (and (car q-noq) (fx= (car q-noq-lsr) 0) (fx= lsr-val 96))
+                 "com1-with-exchanges queue-first=nil must not pre-queue step 0 command"))))
+
+;; Verify COM1 exchange plans do not latch rx-eof prematurely when stage==2 (warm dirty tenant)
+;; and still latch rx-eof at cold-bench halt and exchange termination.
+(def- check-com1-exchange-eof () -> bool (!io !ffi)
+  (let* ((buf (ffi-alloc-buf 256))
+         (u0 (com1/com1-init 2 "" t t))
+         (r1 (com1-tx u0 "AlienOS x86-64 blk=ok\nos> " buf))
+         (r2 (com1-rx-n (cdr r1) 3 buf))
+         (r3 (com1-tx (cdr r2) "ps active=0\nos> " buf))
+         (exs (vec (com1/make-ExchangeStep "step0" "mem\n" t "ok0\nos> " nil 0 0)
+                   (com1/make-ExchangeStep "step1" "elf-ps\n" t "ok1\nos> " nil 0 0)
+                   (com1/make-ExchangeStep "end" "" nil "" nil 0 0)))
+         (q (com1/com1-with-exchanges (cdr r3) exs t))
+         (r4 (com1-rx-n (cdr q) 4 buf))
+         (r-rbr (com1/com1-handle-io 0 (cdr r4) 1016 0 1 1 buf 0 0))
+         (r-lsr (com1-poll-lsr-n (cdr r4) 64 buf))
+         (r5 (com1-tx (cdr r4) "ok0\nos> " buf))
+         (r6 (com1-rx-n (cdr r5) 7 buf))
+         (r7 (com1-tx (cdr r6) "ok1\nos> " buf))
+         (r-end-rbr (com1/com1-handle-io 0 (cdr r7) 1016 0 1 1 buf 0 0))
+         ;; Cold-bench control: hold-after-ps=nil must still latch rx-eof after "halt\n" is consumed,
+         ;; and attaching a new command-bearing exchange plan must clear rx-eof.
+         (c0 (com1/com1-init 2 "" t nil))
+         (c1 (com1-tx c0 "AlienOS x86-64 blk=ok\nos> " buf))
+         (c2 (com1-rx-n (cdr c1) 3 buf))
+         (c3 (com1-tx (cdr c2) "ps active=0\nos> " buf))
+         (c4 (com1-rx-n (cdr c3) 5 buf))
+         (c-eof (com1/com1-handle-io 0 (cdr c4) 1016 0 1 1 buf 0 0))
+         (q2 (com1/com1-with-exchanges (cdr c4) exs t))
+         (q2-dr (com1-rx-n (cdr q2) 4 buf))
+         (q2-rbr (com1/com1-handle-io 0 (cdr q2-dr) 1016 0 1 1 buf 0 0))
+         (ok (and (check! (and (fx= (car r1) 0) (fx= (car r2) 0) (fx= (car r3) 0) (car q) (fx= (car r4) 0))
+                          "warm com1 banner->ps->step0 setup")
+                  (check! (fx= (car r-rbr) 0)
+                          "com1 mid-exchange RBR read after step0 cmd must not return premature EOF")
+                  (check! (and (fx= (car r-lsr) 2)
+                               (equal (com1/Com1-bench-err (cdr r-lsr))
+                                      "guest stalled polling RX during step0 stage (seen='')"))
+                          "com1 mid-exchange 64x LSR stall must report bench mismatch on step0")
+                  (check! (and (fx= (car r5) 0) (fx= (car r6) 0) (fx= (car r7) 0)
+                               (com1/com1-cur-ex-done-p (cdr r7))
+                               (fx= (car r-end-rbr) 1))
+                          "com1 exchange termination must latch rx-eof")
+                  (check! (and (fx= (car c4) 0) (fx= (car c-eof) 1))
+                          "cold bench com1 must still latch rx-eof after halt command")
+                  (check! (and (car q2) (fx= (car q2-dr) 0) (fx= (car q2-rbr) 0))
+                          "com1-with-exchanges must clear stale rx-eof for new command-bearing plan")
+                  (check-com1-edge-cases buf (cdr c4) (cdr r3) exs))))
+    (ffi-free-buf buf 256)
+    ok))
+
+;; Entry point executing all VMM I/O, warm-restore policy, and COM1 state-machine assertions.
 (def main () -> i64 (!io !ffi)
-  (if (and (check-io-ports-and-acpi) (check-io-com1-and-payload) (check-restore))
+  (if (and (check-io-ports-and-acpi) (check-io-com1-and-payload) (check-restore) (check-com1-exchange-eof))
     (progn (print "VMM-POLICY PASS") 0)
     1))

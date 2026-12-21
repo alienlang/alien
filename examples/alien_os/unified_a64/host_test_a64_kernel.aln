@@ -5,6 +5,7 @@
 (import host_test_a64_abi :as a)
 (import host_test_a64_part1 :as p1)
 (import host_test_a64_part2 :as p2)
+(import host_test_a64_part3 :as p3)
 
 ;; Populate a valid 4 KiB AOSKBLK1 sector header in sec with given flags, plen, fgen, bgen.
 (def- init-aosk-sec ((sec int) (flags i64) (plen i64) (fgen int) (bgen int)) -> bool !ffi
@@ -450,7 +451,8 @@
          (n (test-19-trunc-and-aba disk-a disk-sz ksha n))
          (n (test-20a-ipc-and-move disk-a disk-sz ksha aosk x12 n))
          (n (test-20b-live-read-and-taint aosk f-rep f-sinks n))
-         (n (test-21-reap-toctou-and-launder disk-a disk-sz ksha aosk x12 f-rep f-sinks n)))
+         (n (test-21-reap-toctou-and-launder disk-a disk-sz ksha aosk x12 f-rep f-sinks n))
+         (n (p3/run-test-22-leaf-guards n)))
     (ffi-free-buf f-sinks 8)
     (ffi-free-buf f-rep 8)
     (ffi-free-buf x12 16)

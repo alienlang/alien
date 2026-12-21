@@ -273,7 +273,7 @@
 (def xa-bpk-s1-guest-tpm-src ()
   '(;; Reads big-endian u32 from buf at byte offset off; returns -1 on out-of-bounds.
     (def s1_be32_at ((buf (slice u8)) (off i64)) -> i64
-      (if (or (< off 0) (> (+ off 4) (len buf))) (return -1))
+      (if (or (< off 0) (< (len buf) 4) (> off (- (len buf) 4))) (return -1))
       (return (bit-or (bit-or (shl (at buf off) 24) (shl (at buf (+ off 1)) 16))
                       (bit-or (shl (at buf (+ off 2)) 8) (at buf (+ off 3))))))
 
@@ -337,7 +337,7 @@
 
     ;; Validates TPM2_NV_ReadPublic(0x01400001) response at wb[512..512+rlen) for written 8-byte counter.
     (def s1_tpm_check_nv_pub ((wb (slice u8)) (rlen i64)) -> i64
-      (if (or (< rlen 26) (> (+ 512 rlen) (len wb))) (return 0))
+      (if (or (< rlen 26) (> rlen (- (len wb) 512))) (return 0))
       (let* ((ptag i64 (bit-or (shl (at wb 512) 8) (at wb 513)))
              (psize i64 (call-leaf s1_be32_at wb 514))
              (pcode i64 (call-leaf s1_be32_at wb 518))
@@ -430,6 +430,7 @@
             (rlen i64 (load-u64 arena 1040))
             (rc i64 (load-u64 arena 1048))
             (rok i64 (load-u64 arena 1056)))
+        (if (or (< step 0) (> step 7)) (return -7))
         (put-u64! arena 1032 (+ step 1))
         (if (= step 0) (return 257))
         (if (= step 1)
@@ -444,7 +445,7 @@
         (if (= step 3) (return 259))
         (if (= step 6) (return (if (= rc 0) 4 -5)))
         (let ((minl i64 (if (= step 4) 44 62)))
-          (if (or (!= rc 0) (< rlen minl) (> (+ 512 rlen) (len arena)))
+          (if (or (!= rc 0) (< rlen minl) (> rlen 512))
             (return (if (= step 4) -2 (if (= step 5) -4 -6))))
           (let ((src i64 (+ 512 (if (= step 4) 12 (- rlen 32))))
                 (dst i64 (+ 1064 (if (= step 4) 0 32)))
@@ -488,6 +489,7 @@
 (def xa-bpk-s1-guest-boot-src ()
   '(;; Copies 128-byte AOSC into mut, applies single-field mutation (kind 1=flags, 2=tries, 3=state), updates CRC.
     (def s1_m5_k8_mut_neg ((win (slice u8)) (mut (slice u8 mut)) (kind i64)) -> i64
+      (if (or (< (len win) 128) (< (len mut) 128)) (return 0))
       (let ((i i64 0))
         (while (< i 128) (put! mut i (at win i)) (set! i (+ i 1))))
       (if (= kind 1) (progn (put! mut 6 0) (put! mut 7 0)))
@@ -781,7 +783,8 @@
             (set! i (+ i 1))))
         (let ((tot i64 (+ base_used sp)))
           (put-u64! h 48 tot)
-          (return (if (u<= tot 458752) 1 0)))))
+          (if (or (u> base_used 458752) (u> sp (- 458752 base_used))) (return 0))
+          (return 1))))
 
     ;; Returns 1 iff every 64-bit word in buf[0..len) is 0 (using volatile mmio-load-u64 reads), else 0.
     (def s1_is_zero_u64 ((buf (slice u8))) -> i64
