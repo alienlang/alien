@@ -969,6 +969,49 @@
       (let ((tval (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
         (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tval))) (cdr tval))))))
 
+;; Guard null base (`base == 0`), negative/overflowing element index (`idx < 0` or `idx * w > INT64_MAX`), and
+;; any `extra-specs`, then compute element-indexed byte address `ptr + idx * w` (matching C `p[idx]`).
+(def- xa-air-rt-s-ptr-elem-addr (w ptr base idx extra-specs st)
+  (let* ((sh (cond ((= w 1) 0) ((= w 2) 1) ((= w 4) 2) (t 3)))
+         (max-idx (cond ((= w 1) 9223372036854775807) ((= w 2) 4611686018427387903)
+                        ((= w 4) 2305843009213693951) (t 1152921504606846975)))
+         (imm-p (eq (xa-air-v-op-tag idx) 'imm-i))
+         (imm-k (if imm-p (xa-air-v-op-arg1 idx) 0))
+         (imm-ok (and imm-p (>= imm-k 0) (<= imm-k max-idx)))
+         (idx-specs (cond
+                      (imm-ok nil)
+                      (imm-p (list (list "l.eq" (xa-air-iop 0) (xa-air-iop 0))))
+                      ((= w 1) (list (list "l.lt" idx (xa-air-iop 0))))
+                      (t (list (list "l.ugt" idx (xa-air-iop max-idx))))))
+         (specs (cons (list "l.eq" base (xa-air-iop 0)) (xa-append-fast idx-specs extra-specs)))
+         (st1 (xa-air-rt-s-guarded specs st)))
+    (cond
+      (imm-p (xa-air-rt-s-addr ptr (xa-air-iop (if imm-ok (* imm-k w) 0)) 0 st1))
+      ((= sh 0) (xa-air-rt-s-addr ptr idx 0 st1))
+      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop sh)) st1)))
+           (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
+
+;; Checked non-null, element-indexed multi-width little-endian load for typed Alien-S `(ptr T)` parameters.
+;; Fails closed with `trap bounds` on null base (`base == 0`) or negative/overflowing element index, and zero-extends sub-64-bit loads.
+(def- xa-air-rt-s-ptr-load-w (w ptr base idx st)
+  (let* ((ad (xa-air-rt-s-ptr-elem-addr w ptr base idx nil st))
+         (mty (xa-air-rt-s-width-ty w))
+         (ld (xa-air-rt-emit1 "ld_" mty "l.load" (list (xa-air-top mty) (car (car ad)) (cdr (car ad))) (cdr ad))))
+    (if (= w 8) ld (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (xa-air-top "i64") (car (car ld))) (cdr ld)))))
+
+;; Checked non-null, element-indexed multi-width little-endian store for typed Alien-S `(ptr T mut)` parameters.
+;; Fails closed with `trap bounds` on null base (`base == 0`), negative/overflowing element index, or sub-64-bit unsigned value overflow.
+(def- xa-air-rt-s-ptr-put-w (w ptr base idx val st)
+  (let* ((vmax (cond ((= w 1) 255) ((= w 2) 65535) ((= w 4) 4294967295) (t -1)))
+         (lit-p (and (>= vmax 0) (xa-air-rt-s-imm-fits-p val vmax)))
+         (vspecs (if (and (>= vmax 0) (not lit-p)) (list (list "l.ugt" val (xa-air-iop vmax))) nil))
+         (ad (xa-air-rt-s-ptr-elem-addr w ptr base idx vspecs st))
+         (mty (xa-air-rt-s-width-ty w)))
+    (if (= w 8)
+      (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) val) (cdr ad))
+      (let ((tval (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
+        (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tval))) (cdr tval))))))
+
 ;; Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 ;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
 ;; offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
@@ -1132,6 +1175,8 @@
     ((equal kind 's-load-w)
      (xa-air-rt-s-load-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((equal kind 's-ptr-load-w)
+     (xa-air-rt-s-ptr-load-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((equal kind 's-mmio-load) (xa-air-rt-s-mmio-load extra vals st))
     ((equal kind 's-atomic-load) (xa-air-rt-s-atomic-load extra vals st))
     ((equal kind 's-atomic-cas) (xa-air-rt-s-atomic-cas extra vals st))
@@ -1233,6 +1278,8 @@
     ((equal kind 's-put-w)
      (xa-air-rt-s-put-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((equal kind 's-ptr-put-w)
+     (xa-air-rt-s-ptr-put-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((equal kind 's-mmio-put) (xa-air-rt-s-mmio-put extra vals st))
     ((equal kind 's-atomic-store) (xa-air-rt-s-atomic-store extra vals st))
     ((equal kind 's-atomic-cas-void) (cdr (xa-air-rt-s-atomic-cas extra vals st)))
@@ -1878,6 +1925,8 @@
     ((equal hd "xa-s-load-w")
      (xa-air-rt-eval-args 's-load-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
        (cdr (cdr (cdr (cdr form)))) nil kstk st))
+    ((equal hd "xa-s-ptr-load-w")
+     (xa-air-rt-eval-args 's-ptr-load-w (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-mmio-load") (xa-air-rt-eval-args 's-mmio-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-load") (xa-air-rt-eval-args 's-atomic-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-cas") (xa-air-rt-eval-args 's-atomic-cas (nth 1 form) (cdr (cdr form)) nil kstk st))
@@ -2130,6 +2179,8 @@
     ((equal hd "xa-s-put-w")
      (xa-air-rt-eval-args 's-put-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
        (cdr (cdr (cdr (cdr form)))) t kstk st))
+    ((equal hd "xa-s-ptr-put-w")
+     (xa-air-rt-eval-args 's-ptr-put-w (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-mmio-put") (xa-air-rt-eval-args 's-mmio-put (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-store") (xa-air-rt-eval-args 's-atomic-store (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-cas") (xa-air-rt-eval-args 's-atomic-cas-void (nth 1 form) (cdr (cdr form)) t kstk st))

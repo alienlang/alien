@@ -293,7 +293,7 @@
      (xac-print-help))
     ((not (null (xac-on-conflict-err opts)))
      (xac-err-opts opts "cli" (xac-on-conflict-err opts) 1 t0))
-    ((and (xac-freestanding-target-p opts) (not (get opts "lean")))
+    ((xac-alien-s-compile-p opts)
      (xac-dispatch-freestanding opts self-dir t0))
     ((and (get opts "native") (null (get opts "verify")) (null (get opts "verify-native")))
      (xac-err-opts opts "cli" "--native is only valid with --verify (use --verify --native or --verify-native)" 1 t0))
@@ -314,7 +314,7 @@
 ;; Dispatch parsed CLI options with optional cached sys-stat tuple for --file.
 (def- xac-dispatch-build-st ((opts xac-Opts) (self-dir str) (t0 i64) (file-st any)) -> i64 (!io !fs !net !exec !try)
   (cond
-    ((and (xac-freestanding-target-p opts) (not (get opts "lean")))
+    ((xac-alien-s-compile-p opts)
      (xac-dispatch-freestanding opts self-dir t0))
     ((get opts "reader-self-test")
      (xac-reader-self-test))
@@ -902,7 +902,7 @@
            (not (get opts "check-only"))
            (not (get opts "assemble"))
            (not (get opts "help"))
-           (not (xac-freestanding-target-p opts))
+           (not (xac-alien-s-compile-p opts))
            (xac-any-a64-target-p opts))
     (let ((lse-env (xac-getenv "ALIEN_A64_LSE")))
       (cond
@@ -967,7 +967,7 @@
                     (xac-lean-alien-s-pre-err opts0))
                    ((and (xac-freestanding-target-p opts0) (get opts0 "lean"))
                     (cons "lean" (cat "--lean on freestanding target " (get opts0 "target") " requires --alien-s")))
-                   ((xac-freestanding-target-p opts0)
+                   ((xac-alien-s-compile-p opts0)
                     (xac-fs-pre-err opts0))
                    ((not (null (xac-hosted-fs-flag-err opts0)))
                     (xac-hosted-fs-flag-err opts0))

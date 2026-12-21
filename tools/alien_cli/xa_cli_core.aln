@@ -1194,8 +1194,8 @@
     (print "  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols")
     (print "  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header")
     (print "  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)")
-    (print "  --minos <ver>             Apple LC_BUILD_VERSION minos (major.minor[.patch], Apple targets only)")
-    (print "  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (major.minor[.patch], Apple targets only)")
+    (print "  --minos <ver>             Apple LC_BUILD_VERSION minos (<major>[.<minor>[.<patch>]], Apple targets only)")
+    (print "  --sdk-version <ver>       Apple LC_BUILD_VERSION sdk (<major>[.<minor>[.<patch>]], Apple targets only)")
     (print "  --link-exe <path>         Emit temp .o and link native executable via host cc")
     (print "  --link-shared <path>      Emit temp .o (--lib) and link shared library (.so/.dylib) via host cc")
     (print "                            Android: <arch>-linux-android<N>-clang (NDK); Windows: lld-link or link.exe")
@@ -1479,7 +1479,8 @@
         (list "wasm32-unknown-unknown" "wasm32" "wasm32-web")
         (list "wasm32-wasi" "wasm32-wasip1")
         (list "x86-64-none" "x86_64-none" "x86_64-unknown-none" "x86-64-unknown-none" "x86_64-none-elf")
-        (list "aarch64-none" "arm64-none" "aarch64-unknown-none" "aarch64-none-elf")))
+        (list "aarch64-none" "arm64-none" "aarch64-unknown-none" "aarch64-none-elf")
+        (list "aarch64-apple-none" "arm64-apple-none" "aarch64-apple-none-macho")))
 
 ;; Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil.
 (def xac-normalize-target-loop ((rows any) (tgt str)) -> any
@@ -1492,9 +1493,9 @@
 (def xac-normalize-target ((tgt str)) -> any
   (xac-normalize-target-loop (xac-target-table) tgt))
 
-;; Human-readable list of the 12 canonical --target triples for diagnostics.
+;; Human-readable list of the 13 canonical --target triples for diagnostics.
 (def xac-target-expected-msg () -> str
-  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none")
+  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, aarch64-none, or aarch64-apple-none")
 
 ;; Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1535,10 +1536,11 @@
   (or (equal (get opts "target") "wasm32-unknown-unknown")
       (equal (get opts "target") "wasm32-wasi")))
 
-;; Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none or aarch64-none).
+;; Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none, aarch64-none, or aarch64-apple-none).
 (def xac-freestanding-target-p ((opts xac-Opts)) -> bool
   (or (equal (get opts "target") "x86-64-none")
-      (equal (get opts "target") "aarch64-none")))
+      (equal (get opts "target") "aarch64-none")
+      (equal (get opts "target") "aarch64-apple-none")))
 
 ;; Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
 ;; -import-memory/-min-pages/-max-pages/-stack-size) is set.
@@ -1631,35 +1633,33 @@
      (xac-split-dots-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
     (t (xac-split-dots-loop s (fx+ i 1) n start acc))))
 
-;; Parse a numeric Apple version component and check that it lies within [0, maxv].
-(def xac-apple-ver-part-ok-p ((part str) (maxv i64)) -> bool
+;; Parse a numeric Apple version component and check that it lies within [minv, maxv].
+(def xac-apple-ver-part-ok-p ((part str) (minv i64) (maxv i64)) -> bool
   (let ((v (xac-parse-uint part)))
-    (and (not (null v)) (>= v 0) (<= v maxv))))
+    (and (not (null v)) (>= v minv) (<= v maxv))))
 
-;; Validate an Apple version string major.minor[.patch] against Mach-O LC_BUILD_VERSION ranges.
+;; Validate an Apple version string <major>[.<minor>[.<patch>]] (major 1..999, minor/patch 0..255).
 (def xac-valid-apple-ver-p ((s str)) -> bool
   (if (or (fx= (len s) 0) (xac-has-bad-path-ctrl-p s))
     nil
-    (let* ((parts (xac-split-dots-loop s 0 (len s) 0 nil))
-           (cnt (len parts)))
+    (let* ((parts (xac-split-dots-loop s 0 (len s) 0 nil)) (cnt (len parts)))
       (cond
+        ((fx= cnt 1) (xac-apple-ver-part-ok-p (nth 0 parts) 1 999))
         ((fx= cnt 2)
-         (and (xac-apple-ver-part-ok-p (nth 0 parts) 65535)
-              (xac-apple-ver-part-ok-p (nth 1 parts) 255)))
+         (and (xac-apple-ver-part-ok-p (nth 0 parts) 1 999) (xac-apple-ver-part-ok-p (nth 1 parts) 0 255)))
         ((fx= cnt 3)
-         (and (xac-apple-ver-part-ok-p (nth 0 parts) 65535)
-              (xac-apple-ver-part-ok-p (nth 1 parts) 255)
-              (xac-apple-ver-part-ok-p (nth 2 parts) 255)))
+         (and (xac-apple-ver-part-ok-p (nth 0 parts) 1 999) (xac-apple-ver-part-ok-p (nth 1 parts) 0 255)
+              (xac-apple-ver-part-ok-p (nth 2 parts) 0 255)))
         (t nil)))))
 
-;; Consume and validate --minos or --sdk-version as major.minor[.patch].
+;; Consume and validate --minos or --sdk-version as <major>[.<minor>[.<patch>]].
 (def xac-take-apple-ver ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
   (if (null rest)
-    (cons nil (cat "missing value for " flag " (expected major.minor[.patch])"))
+    (cons nil (cat "missing value for " flag " (expected <major>[.<minor>[.<patch>]])"))
     (let ((ver (car rest)))
       (if (xac-valid-apple-ver-p ver)
         (xac-parse-args-loop (cdr rest) (put opts key ver))
-        (cons nil (cat "invalid " flag " value: " ver " (expected numeric major.minor[.patch])"))))))
+        (cons nil (cat "invalid " flag " value: " ver " (expected numeric <major>[.<minor>[.<patch>]], major 1..999, minor/patch 0..255)"))))))
 
 ;; Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 (def xac-take-link-arg ((flag str) (rest xac-StrList) (opts xac-Opts) (key str)) -> (xac-Result any)
