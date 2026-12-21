@@ -1567,285 +1567,157 @@
 ;; Negative AArch64 fixtures pinning `fp5`/`fp3` non-lane-0 replication, `tsink-mask` `nowc` `hn`, `tc-read-info`
 ;; probe-4 `w=8`, `tc-arg-hi` untouched/one-edge `ib`, `oc-wr` drop `ts-n==ts-r`, `sum-or` `ta=0`, and probe-4 `trh`.
 (def- xav-a64-neg-sa-ind-pub-k ((s64 str)) -> list
-  (list
-    ;; Pins `ind-oc-effect` `fp5` replication into `d1..d4` (`d0` and `d5..d7` cleared after `blr`, `d3` sink).
-    (list "a64-neg-sa-pin-fp5-lanes" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_oc_d3" '((lbl "xfn_oc_d3") (fmov-dx 3 0) (movz 0 7 0) (ret)))
-          (list "xfn_fs3" '((lbl "xfn_fs3") (fcvtzs-xd 1 3) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w1"
-            '((lbl "xfn_w1") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 9 "xclo_oc_d3" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16)
-              (v-movi0 0) (v-movi0 1) (v-movi0 2) (v-movi0 4) (v-movi0 5) (v-movi0 6) (v-movi0 7)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
-              (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (bl "xfn_w1") (bl "xfn_fs3")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in fp to xfn_fs3 (stores through parameter)")
-    ;; Pins `ind-oc-effect` `fp3` replication into `d6..d7` (`d0..d6` cleared after `blr`, `d7` sink).
-    (list "a64-neg-sa-pin-fp3-lanes" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_oc_d7" '((lbl "xfn_oc_d7") (fmov-dx 7 0) (movz 0 7 0) (ret)))
-          (list "xfn_fs7" '((lbl "xfn_fs7") (fcvtzs-xd 1 7) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w1"
-            '((lbl "xfn_w1") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 9 "xclo_oc_d7" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16)
-              (v-movi0 0) (v-movi0 1) (v-movi0 2) (v-movi0 3) (v-movi0 4) (v-movi0 5) (v-movi0 6)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
-              (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (bl "xfn_w1") (bl "xfn_fs7")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in fp to xfn_fs7 (stores through parameter)")
-    ;; Pins `tsink-mask` keeping `hn` (`[x28 + 768]`, slot 32) under `nowc`.
-    (list "a64-neg-sa-pin-nowc-hn" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g" '((lbl "xfn_g") (ldr-w 6 28 600) (ldr-x 1 28 768)
-              (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 768) (bl "xfn_g") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `tc-read-info` probe-4 `(fx= w 8)` check (`ldr-w` at aligned 512 reaching store must not set `nowc`).
-    (list "a64-neg-sa-pin-probe4-w8" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-w 1 28 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_g")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `tc-arg-hi` untouched-slot `ib` propagation (slot 32 `[x28 + 768]` behind `bl` wrapper).
-    (list "a64-neg-sa-pin-arg-hi-ib" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 1 28 768) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_g") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 768) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_w (stores through parameter)")
-    ;; Pins `tc-arg-hi` one-edge (bit 12) `ib` propagation (slot 32 overwritten on one branch behind `bl` wrapper).
-    (list "a64-neg-sa-pin-arg-hi-oneedge" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 1 28 768) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 1 ".Lj") (movz 2 7 0) (str-x 2 28 768)
-              (lbl ".Lj") (bl "xfn_g") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 768) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_w (stores through parameter)")
-    ;; Pins `eval-fn` `oc-wr` TC bit-29 drop `(fx= ts-n ts-r)` guard (shifted static in slot 512 with sink on slot 520).
-    (list "a64-neg-sa-pin-ocwr-drop-guard" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 1 28 520) (movz 5 7 0) (str-x 5 1 0) (ldr-x 2 28 512) (ldur-x 3 2 6) (str-x 5 3 0) (movz 0 7 0) (ret)))
-          (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (add-i 2 2 8) (str-x 2 28 512) (bl "xfn_g")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `sum-or` `((fx= ta 0) tb)` when a `blr` wrapper transitions from `tr=0` to `tr!=0` after closure discovery.
-    (list "a64-neg-sa-pin-sumor-ta0" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (mov-rr 9 1) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
-              (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16) (movz 0 7 0)
-              (lbl ".Le") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_tc_c"
-            '((lbl "xfn_tc_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Ls") (bl "xfn_w") (b ".Le")
-              (lbl ".Ls") (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0)
-              (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 1 "xclo_tc_c" 4) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_w (stores through parameter)")
-    ;; Pins `refine-tr` probe-4 `nowc` omitting bit 50 so probe 2 still refines `tsink[8..15]` (slot 8 `[x28 + 576]`).
-    (list "a64-neg-sa-pin-probe4-hi" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g" '((lbl "xfn_g") (ldr-w 6 28 600) (ldr-x 1 28 576)
-              (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 576) (bl "xfn_g") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")))
+  (xav-a64-sa-neg-rows s64
+    '(("pin-fp5-lanes" ;; Pins `ind-oc-effect` `fp5` replication into `d1..d4` (`d0` and `d5..d7` cleared after `blr`, `d3` sink).
+        (("xfn_oc_d3" (l0 (fmov-dx 3 0)))
+         ("xfn_fs3" (l0 (fcvtzs-xd 1 3) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_w1" (fr0 (adr-lbl-add 9 "xclo_oc_d3" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4) (movz 1 7 0)
+                    (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16) (v-movi0 0) (v-movi0 1)
+                    (v-movi0 2) (v-movi0 4) (v-movi0 5) (v-movi0 6) (v-movi0 7) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl ".Le")))
+         ("xfn_d" (fr0 (adr-lbl-add 0 "xstr_0" 2) (bl "xfn_w1") (bl "xfn_fs3")))) (p "fp" "xfn_fs3"))
+      ("pin-fp3-lanes" ;; Pins `ind-oc-effect` `fp3` replication into `d6..d7` (`d0..d6` cleared after `blr`, `d7` sink).
+        (("xfn_oc_d7" (l0 (fmov-dx 7 0)))
+         ("xfn_fs7" (l0 (fcvtzs-xd 1 7) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_w1" (fr0 (adr-lbl-add 9 "xclo_oc_d7" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4) (movz 1 7 0)
+                    (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16) (v-movi0 0) (v-movi0 1)
+                    (v-movi0 2) (v-movi0 3) (v-movi0 4) (v-movi0 5) (v-movi0 6) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl ".Le")))
+         ("xfn_d" (fr0 (adr-lbl-add 0 "xstr_0" 2) (bl "xfn_w1") (bl "xfn_fs7")))) (p "fp" "xfn_fs7"))
+      ("pin-nowc-hn" (("xfn_g" (l0 (ldr-w 6 28 600) (ldr-x 1 28 768) (movz 5 7 0) (str-x 5 1 0))) (tcd 768 "xfn_g")) (tc "xfn_g")) ;; Pins `tsink-mask` keeping `hn` (`[x28 + 768]`, slot 32) under `nowc`.
+      ("pin-probe4-w8" (("xfn_g" (l0 (ldr-w 1 28 512) (movz 5 7 0) (str-x 5 1 0))) (tcd 512 "xfn_g")) (tc "xfn_g")) ;; Pins `tc-read-info` probe-4 `(fx= w 8)` check (`ldr-w` at aligned 512 reaching store must not set `nowc`).
+      ("pin-arg-hi-ib" ;; Pins `tc-arg-hi` untouched-slot `ib` propagation (slot 32 `[x28 + 768]` behind `bl` wrapper).
+        (("xfn_g" (l0 (ldr-x 1 28 768) (movz 5 7 0) (str-x 5 1 0))) ("xfn_w" (fr0 (bl "xfn_g"))) (tcd 768 "xfn_w")) (tc "xfn_w"))
+      ("pin-arg-hi-oneedge" ;; Pins `tc-arg-hi` one-edge (bit 12) `ib` propagation (slot 32 overwritten on one branch behind `bl` wrapper).
+        (("xfn_g" (l0 (ldr-x 1 28 768) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_w" (fr0 (cbz 1 ".Lj") (movz 2 7 0) (str-x 2 28 768) (lbl ".Lj") (bl "xfn_g")))
+         (tcd 768 "xfn_w")) (tc "xfn_w"))
+      ("pin-ocwr-drop-guard" ;; Pins `eval-fn` `oc-wr` TC bit-29 drop `(fx= ts-n ts-r)` guard (shifted static in slot 512 with sink on slot 520).
+        (("xfn_g" (l0 (ldr-x 1 28 520) (movz 5 7 0) (str-x 5 1 0) (ldr-x 2 28 512) (ldur-x 3 2 6) (str-x 5 3 0)))
+         ("xfn_d" (fr0 (adr-lbl-add 2 "xstr_0" 2) (add-i 2 2 8) (str-x 2 28 512) (bl "xfn_g")))) (tc "xfn_g"))
+      ("pin-sumor-ta0" ;; Pins `sum-or` `((fx= ta 0) tb)` when a `blr` wrapper transitions from `tr=0` to `tr!=0` after closure discovery.
+        (("xfn_w" (fr (mov-rr 9 1) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0)
+                   (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16) (movz 0 7 0) (lbl ".Le")))
+         ("xfn_tc_c" (fr0 (cbz 0 ".Ls") (bl "xfn_w") (b ".Le") (lbl ".Ls") (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0) (lbl ".Le")))
+         ("xfn_d" (fr0 (adr-lbl-add 1 "xclo_tc_c" 4) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_w")))) (tc "xfn_w"))
+      ("pin-probe4-hi" (("xfn_g" (l0 (ldr-w 6 28 600) (ldr-x 1 28 576) (movz 5 7 0) (str-x 5 1 0))) (tcd 576 "xfn_g")) (tc "xfn_g")) ;; Pins `refine-tr` probe-4 `nowc` omitting bit 50 so probe 2 still refines `tsink[8..15]` (slot 8 `[x28 + 576]`).
+      ) nil))
 
 ;; Negative AArch64 fixtures pinning `tsink-mask` `nowc` slots 24..31, probe-4 `s8` lo bits, `ind-oc-ch-prov`
 ;; TC `tc-out`, `ind-oc-effect` `gp5` lanes 1..4, `tc-join` one-edge bit-12 markers (both edges), and `add-i` dst inval.
 (def- xav-a64-neg-sa-ind-pub-l ((s64 str)) -> list
-  (list
-    ;; Pins `tsink-mask` keeping raw slots 24..31 (`[x28 + 760]`, slot 31) under `nowc`.
-    (list "a64-neg-sa-pin-nowc-slot31" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-w 6 28 600) (ldr-x 1 28 760) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 760) (bl "xfn_g")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `refine-tr` probe-4 `nowc` keeping probe-1 lo `s8 << 33` bits (lo slot 0 + hi slot 8 sink + wildcard decoy).
-    (list "a64-neg-sa-pin-probe4-lo-s8" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-w 6 28 600) (ldr-x 1 28 512) (ldr-x 2 28 576)
-              (movz 5 7 0) (str-x 5 1 0) (str-x 5 2 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_g")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `ind-oc-ch-prov` TC-channel `tc-out` term (wrapper stores static in TC 512 then `blr`s TC-returning closure).
-    (list "a64-neg-sa-pin-ind-oc-tc-out" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_tc_r" '((lbl "xfn_tc_r") (ldr-x 0 28 512) (ret))) (list "xfn_w" '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512)
-              (adr-lbl-add 9 "xclo_tc_r" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16)
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) "forbidden store through static code/data label address x0")
-    ;; Pins `ind-oc-effect` `gp5` replication into GPR lanes 1..4 (MV `x1` return across `blr`).
-    (list "a64-neg-sa-pin-ind-oc-gp5-x1" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_mv_c"
-            '((lbl "xfn_mv_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
-              (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 9 "xclo_mv_c" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 0 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (str-x 31 28 224) (blr 16)
-              (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (str-x 31 28 224)
-              (movz 5 7 0) (str-x 5 1 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (adr-lbl-add 1 "xstr_0" 2) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in x1 to xfn_w (stores through parameter)")
-    ;; Pins `tc-join` `ub` one-edge bit-12 (`4096`) marker: clean exact 512 on fall-through, clean exact 520 on taken edge.
-    (list "a64-neg-sa-pin-tc-join-ub-4096" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_w" '((lbl "xfn_w") (cbz 1 ".Lb")
-              (movz 2 7 0) (str-x 2 28 512) (b ".Lj") (lbl ".Lb") (movz 2 7 0) (str-x 2 28 520)
-              (lbl ".Lj") (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_w (stores through parameter)")
-    ;; Pins `tc-join` `ua` one-edge bit-12 (`4096`) marker: clean exact 520 on fall-through, clean exact 512 on taken edge.
-    (list "a64-neg-sa-pin-tc-join-ua-4096" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_w" '((lbl "xfn_w") (cbz 1 ".Lb")
-              (movz 2 7 0) (str-x 2 28 520) (b ".Lj") (lbl ".Lb") (movz 2 7 0) (str-x 2 28 512)
-              (lbl ".Lj") (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_w (stores through parameter)")
-    ;; Pins `spoff-del-addk` destination-register invalidation: overwriting `x2` before `cmp-i 2 64` drops `5100+2`.
-    (list "a64-neg-sa-cross-blk-addk-clob-dst" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_ak_drv"
-            '((lbl "xfn_ak_drv") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_ak_rd") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_ak_rd"
-            '((lbl "xfn_ak_rd") (cmp-i 1 64) (bcond "cs" ".Le") (add-i 2 1 7) (movz 2 0 0) (b ".L2")
-              (lbl ".L2") (cmp-i 2 64) (bcond "cs" ".Le") (adr-lbl-add 4 "xstr_0" 2) (add-i 16 4 14) (ldr-rx 0 16 1 0) (ret)
-              (lbl ".Le") (movz 0 7 0) (ret))))) "forbidden store through static code/data label address x0")))
+  (xav-a64-sa-neg-rows s64
+    '(("pin-nowc-slot31" (("xfn_g" (l0 (ldr-w 6 28 600) (ldr-x 1 28 760) (movz 5 7 0) (str-x 5 1 0))) (tcd 760 "xfn_g")) (tc "xfn_g")) ;; Pins `tsink-mask` keeping raw slots 24..31 (`[x28 + 760]`, slot 31) under `nowc`.
+      ("pin-probe4-lo-s8" ;; Pins `refine-tr` probe-4 `nowc` keeping probe-1 lo `s8 << 33` bits (lo slot 0 + hi slot 8 sink + wildcard decoy).
+        (("xfn_g" (l0 (ldr-w 6 28 600) (ldr-x 1 28 512) (ldr-x 2 28 576) (movz 5 7 0) (str-x 5 1 0) (str-x 5 2 0))) (tcd 512 "xfn_g")) (tc "xfn_g"))
+      ("pin-ind-oc-tc-out" ;; Pins `ind-oc-ch-prov` TC-channel `tc-out` term (wrapper stores static in TC 512 then `blr`s TC-returning closure).
+        (("xfn_tc_r" ((ldr-x 0 28 512)))
+         ("xfn_w" (fr0 (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (adr-lbl-add 9 "xclo_tc_r" 4) (and-bm 16 9 0 2) (cmp-i 16 4)
+                   (bcond "ne" ".Le") (ldur-x 16 9 4) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0)
+                   (movz 6 7 0) (movz 7 7 0) (blr 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl ".Le")))
+         (drv "xfn_w")) x0)
+      ("pin-ind-oc-gp5-x1" ;; Pins `ind-oc-effect` `gp5` replication into GPR lanes 1..4 (MV `x1` return across `blr`).
+        (("xfn_mv_c" (fr (movz 0 7 0) (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)))
+         ("xfn_w" (fr0 (adr-lbl-add 9 "xclo_mv_c" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4) (movz 0 7 0)
+                   (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (str-x 31 28 224) (blr 16)
+                   (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (str-x 31 28 224) (movz 5 7 0)
+                   (str-x 5 1 0) (lbl ".Le")))
+         ("xfn_d" (fr0 (movz 0 7 0) (adr-lbl-add 1 "xstr_0" 2) (bl "xfn_w")))) (p "x1" "xfn_w"))
+      ("pin-tc-join-ub-4096" ;; Pins `tc-join` `ub` one-edge bit-12 (`4096`) marker: clean exact 512 on fall-through, clean exact 520 on taken edge.
+        (("xfn_w" (l0 (cbz 1 ".Lb") (movz 2 7 0) (str-x 2 28 512) (b ".Lj") (lbl ".Lb") (movz 2 7 0) (str-x 2 28 520) (lbl ".Lj") (ldr-x 1 28 512)
+                   (movz 5 7 0) (str-x 5 1 0)))
+         (tcd 512 "xfn_w")) (tc "xfn_w"))
+      ("pin-tc-join-ua-4096" ;; Pins `tc-join` `ua` one-edge bit-12 (`4096`) marker: clean exact 520 on fall-through, clean exact 512 on taken edge.
+        (("xfn_w" (l0 (cbz 1 ".Lb") (movz 2 7 0) (str-x 2 28 520) (b ".Lj") (lbl ".Lb") (movz 2 7 0) (str-x 2 28 512) (lbl ".Lj") (ldr-x 1 28 512)
+                   (movz 5 7 0) (str-x 5 1 0)))
+         (tcd 512 "xfn_w")) (tc "xfn_w"))
+      ("cross-blk-addk-clob-dst" ;; Pins `spoff-del-addk` destination-register invalidation: overwriting `x2` before `cmp-i 2 64` drops `5100+2`.
+        (("xfn_ak_drv" (fr0 (bl "xfn_ak_rd") (movz 5 7 0) (str-x 5 0 0)))
+         ("xfn_ak_rd" (l0 (cmp-i 1 64) (bcond "cs" ".Le") (add-i 2 1 7) (movz 2 0 0) (b ".L2") (lbl ".L2") (cmp-i 2 64) (bcond "cs" ".Le")
+                       (adr-lbl-add 4 "xstr_0" 2) (add-i 16 4 14) (ldr-rx 0 16 1 0) (ret) (lbl ".Le")))) x0)) nil))
 
 ;; Negative AArch64 fixtures pinning `tc-arg-for` bit-32 `tc-out` and probe-1 `ib`, `tc-join` `unk` union,
 ;; `tc-read-info` probe-1/probe-2 upper slot bounds (7 and 15), and `refine-tr` multi-slot `tr8 & u8`.
 (def- xav-a64-neg-sa-ind-pub-m ((s64 str)) -> list
-  (list
-    ;; Pins `tc-arg-for` bit-32 `512 | tc-out(tc)` (wrapper stores static in TC 2808, callee wildcard-reads and returns it).
-    (list "a64-neg-sa-pin-tc-arg-wc-tcout" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g" '((lbl "xfn_g") (ldr-x 0 28 2808) (ret)))
-          (list "xfn_w" '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 2808) (bl "xfn_g")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")
-    ;; Pins `tc-join` `unk` union `(fxor (cdr a) (cdr b))` (callee TC-out on taken edge read from unmapped slot 520).
-    (list "a64-neg-sa-pin-tc-join-unk-union" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_tco"
-            '((lbl "xfn_tco") (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 520) (movz 0 7 0) (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 1 ".Lb") (movz 2 7 0) (str-x 2 28 512) (b ".Lj")
-              (lbl ".Lb") (bl "xfn_tco") (lbl ".Lj") (ldr-x 0 28 520) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) "forbidden store through static code/data label address x0")
-    ;; Pins `tc-read-info` probe-1 upper bound `(fx< lo 576)` (slot 7 `[x28 + 568]` sink with multi-slot `tr8`).
-    (list "a64-neg-sa-pin-probe1-slot7" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 6 28 512) (ldr-x 1 28 568) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 568) (bl "xfn_g")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `tc-read-info` probe-2 upper bound `(fx< lo 640)` (slot 15 `[x28 + 632]` sink).
-    (list "a64-neg-sa-pin-probe2-slot15" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 1 28 632) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 632) (bl "xfn_g")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g (stores through parameter)")
-    ;; Pins `tc-arg-for` probe-1 `ib` `(xav-bit k)` propagation across a wrapper with multi-slot `tr8`.
-    (list "a64-neg-sa-pin-tc-arg-probe1-ib" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (ldr-x 6 28 520) (bl "xfn_g") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_w")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_w (stores through parameter)")
-    ;; Pins `refine-tr` multi-slot `(fxand tr8 u8)` read-bit preservation (reads 520 decoy + returns 512 in `x0`).
-    (list "a64-neg-sa-pin-refine-tr8-u8" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g"
-            '((lbl "xfn_g") (ldr-x 6 28 520) (ldr-x 0 28 512) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_g") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) "forbidden store through static code/data label address x0")))
+  (xav-a64-sa-neg-rows s64
+    '(("pin-tc-arg-wc-tcout" ;; Pins `tc-arg-for` bit-32 `512 | tc-out(tc)` (wrapper stores static in TC 2808, callee wildcard-reads and returns it).
+        (("xfn_g" ((ldr-x 0 28 2808))) ("xfn_w" (fr (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 2808) (bl "xfn_g"))) (drv "xfn_w")) x0)
+      ("pin-tc-join-unk-union" ;; Pins `tc-join` `unk` union `(fxor (cdr a) (cdr b))` (callee TC-out on taken edge read from unmapped slot 520).
+        (("xfn_tco" (l0 (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 520)))
+         ("xfn_w" (fr (cbz 1 ".Lb") (movz 2 7 0) (str-x 2 28 512) (b ".Lj") (lbl ".Lb") (bl "xfn_tco") (lbl ".Lj") (ldr-x 0 28 520)))
+         (drv "xfn_w")) x0)
+      ("pin-probe1-slot7" (("xfn_g" (l0 (ldr-x 6 28 512) (ldr-x 1 28 568) (movz 5 7 0) (str-x 5 1 0))) (tcd 568 "xfn_g")) (tc "xfn_g")) ;; Pins `tc-read-info` probe-1 upper bound `(fx< lo 576)` (slot 7 `[x28 + 568]` sink with multi-slot `tr8`).
+      ("pin-probe2-slot15" (("xfn_g" (l0 (ldr-x 1 28 632) (movz 5 7 0) (str-x 5 1 0))) (tcd 632 "xfn_g")) (tc "xfn_g")) ;; Pins `tc-read-info` probe-2 upper bound `(fx< lo 640)` (slot 15 `[x28 + 632]` sink).
+      ("pin-tc-arg-probe1-ib" ;; Pins `tc-arg-for` probe-1 `ib` `(xav-bit k)` propagation across a wrapper with multi-slot `tr8`.
+        (("xfn_g" (l0 (ldr-x 1 28 512) (movz 5 7 0) (str-x 5 1 0))) ("xfn_w" (fr0 (ldr-x 6 28 520) (bl "xfn_g"))) (tcd 512 "xfn_w")) (tc "xfn_w"))
+      ("pin-refine-tr8-u8" ;; Pins `refine-tr` multi-slot `(fxand tr8 u8)` read-bit preservation (reads 520 decoy + returns 512 in `x0`).
+        (("xfn_g" ((ldr-x 6 28 520) (ldr-x 0 28 512)))
+         ("xfn_d" (fr0 (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_g") (movz 5 7 0) (str-x 5 0 0)))) x0)) nil))
 
 ;; Negative regression AArch64 fixtures pinning mirrored `tc-join` `unk` union, staged `rt_b_apply`
 ;; provenance/TC-in, `ind-nt5` raw-static preservation (`blr` + `rt_call_clo`), `cbnz 17` arity-0 `clo-agen`,
 ;; `sclo` `param-arity` escape/conflict fail-closed, `rt_b_at` param preservation, and `is-dtg` `bl` exclusion.
 (def- xav-a64-neg-sa-ind-pub-n ((s64 str)) -> list
-  (list
-    ;; Pins `tc-join` `unk` union `(fxor (cdr a) (cdr b))` mirrored order (callee TC-out on fall-through edge).
-    (list "a64-neg-sa-pin-tc-join-unk-union-ft" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_tco"
-            '((lbl "xfn_tco") (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 520) (movz 0 7 0) (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 1 ".Lb") (bl "xfn_tco") (b ".Lj")
-              (lbl ".Lb") (movz 2 7 0) (str-x 2 28 512) (lbl ".Lj") (ldr-x 0 28 520) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) "forbidden store through static code/data label address x0")
-    ;; Pins `xav-a64-sa-apply-prov` propagating a static label stored in `argv[1]` when `k = 2` and `sp-off[1]` is known.
-    (list "a64-neg-sa-pin-apply-staged-arg" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_id" '((lbl "xfn_id") (ret)))
-          (list "xfn_xb_iw" '((lbl "xfn_xb_iw") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-              (adr-lbl-add 2 "xclo_id" 4) (adr-lbl-add 3 "xstr_0" 2) (stp-off 2 3 29 -4) (movz 0 2 0) (sub-i 1 29 32) (bl "rt_b_apply")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (bl "xfn_xb_iw") (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")
-    ;; Pins `rt_b_apply` with `k = 2` preserving `t-in` (`512 | tc-out`) when `clo-oc` has TC bit `512`.
-    (list "a64-neg-sa-pin-apply-tcin" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_tc" '((lbl "xfn_tc") (ldr-x 0 28 512) (ret)))
-          (list "xfn_xb_iw" '((lbl "xfn_xb_iw") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-              (adr-lbl-add 2 "xclo_tc" 4) (movz 3 7 0) (stp-off 2 3 29 -4) (movz 0 2 0) (sub-i 1 29 32) (bl "rt_b_apply")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_xb_iw") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) "forbidden store through static code/data label address x0")
-    ;; Pins `ind-nt5` + `gpr-prov-mask` bit 12 (`may-t5`) on `blr`: raw `adr-lbl-add + 5` passed through identity closure
-    ;; sets bit 41 on wrapper return so a caller tag-5 check CANNOT clear `sa-m`.
-    (list "a64-neg-sa-pin-ind-nt5-raw-blr" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_id" '((lbl "xfn_id") (ret))) (list "xfn_w"
-            '((lbl "xfn_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 9 "xclo_id" 4) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-              (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le") (adr-lbl-add 0 "xstr_0" 5) (ldur-x 16 9 4) (blr 16)
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-          (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_w") (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Le")
-              (movz 5 7 0) (str-x 5 0 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")
-    ;; Pins `xav-a64-sa-st-val` + `stk-read-raw` + `staged-loop-raw` bit 12 (`may-t5`) on `rt_call_clo`: raw `adr-lbl-add + 5`
-    ;; spilled for `rt_call_clo` sets bit 41 on wrapper return so a caller tag-5 check CANNOT clear `sa-m`.
-    (list "a64-neg-sa-pin-ind-nt5-raw-callclo" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_id" '((lbl "xfn_id") (ret)))
-          (list "xfn_xb_iw" '((lbl "xfn_xb_iw") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-              (adr-lbl-add 3 "xstr_0" 5) (stur-x 3 29 -32) (adr-lbl-add 0 "xclo_id" 4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")
-              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (bl "xfn_xb_iw") (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Le") (movz 5 7 0) (str-x 5 0 0)
-              (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")))
+  (xav-a64-sa-neg-rows s64
+    '(("pin-tc-join-unk-union-ft" ;; Pins `tc-join` `unk` union `(fxor (cdr a) (cdr b))` mirrored order (callee TC-out on fall-through edge).
+        (("xfn_tco" (l0 (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 520)))
+         ("xfn_w" (fr (cbz 1 ".Lb") (bl "xfn_tco") (b ".Lj") (lbl ".Lb") (movz 2 7 0) (str-x 2 28 512) (lbl ".Lj") (ldr-x 0 28 520)))
+         (drv "xfn_w")) x0)
+      ("pin-apply-staged-arg" ;; Pins `xav-a64-sa-apply-prov` propagating a static label stored in `argv[1]` when `k = 2` and `sp-off[1]` is known.
+        (("xfn_id" ())
+         ("xfn_xb_iw" (fr (sub-i 31 31 32) (adr-lbl-add 2 "xclo_id" 4) (adr-lbl-add 3 "xstr_0" 2) (stp-off 2 3 29 -4) (movz 0 2 0)
+                       (sub-i 1 29 32) (bl "rt_b_apply")))
+         (drv "xfn_xb_iw")) x0)
+      ("pin-apply-tcin" ;; Pins `rt_b_apply` with `k = 2` preserving `t-in` (`512 | tc-out`) when `clo-oc` has TC bit `512`.
+        (("xfn_tc" ((ldr-x 0 28 512)))
+         ("xfn_xb_iw" (fr (sub-i 31 31 32) (adr-lbl-add 2 "xclo_tc" 4) (movz 3 7 0) (stp-off 2 3 29 -4) (movz 0 2 0) (sub-i 1 29 32)
+                       (bl "rt_b_apply")))
+         ("xfn_d" (fr0 (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 512) (bl "xfn_xb_iw") (movz 5 7 0) (str-x 5 0 0)))) x0)
+      ("pin-ind-nt5-raw-blr" ;; Pins `ind-nt5` + `gpr-prov-mask` bit 12 (`may-t5`) on `blr`: raw `adr-lbl-add + 5` passed through identity closure sets bit 41 on wrapper return so a caller tag-5 check CANNOT clear `sa-m`.
+        (("xfn_id" ())
+         ("xfn_w" (fr0 (adr-lbl-add 9 "xclo_id" 4) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cmp-i 17 1)
+                   (bcond "ne" ".Le") (adr-lbl-add 0 "xstr_0" 5) (ldur-x 16 9 4) (blr 16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                   (lbl ".Le")))
+         ("xfn_d" (fr0 (bl "xfn_w") (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Le") (movz 5 7 0) (str-x 5 0 0) (lbl ".Le")))) x0)
+      ("pin-ind-nt5-raw-callclo" ;; Pins `xav-a64-sa-st-val` + `stk-read-raw` + `staged-loop-raw` bit 12 (`may-t5`) on `rt_call_clo`: raw `adr-lbl-add + 5` spilled for `rt_call_clo` sets bit 41 on wrapper return so a caller tag-5 check CANNOT clear `sa-m`.
+        (("xfn_id" ())
+         ("xfn_xb_iw" (fr (sub-i 31 31 32) (adr-lbl-add 3 "xstr_0" 5) (stur-x 3 29 -32) (adr-lbl-add 0 "xclo_id" 4) (movz 1 1 0)
+                       (sub-i 2 29 32) (bl "rt_call_clo")))
+         ("xfn_d" (fr0 (bl "xfn_xb_iw") (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Le") (movz 5 7 0) (str-x 5 0 0) (lbl ".Le")))) x0)) nil))
 
 ;; Additional negative pins for `cbnz 17` arity-0 `clo-agen`, `sclo` `param-arity` escape/conflict fail-closed,
 ;; `rt_b_at` parameter preservation, and `is-dtg` `bl` exclusion.
 (def- xav-a64-neg-sa-ind-pub-o ((s64 str)) -> list
-  (list
-    ;; Pins `cbnz 17` arity-0 detection + `clo-agen[0]` propagation in summary pass (`br`) and main pass (`blr`).
-    (list "a64-neg-sa-pin-cbnz-ar0-agen" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_g0" '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-              (mov-rr 9 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cbnz 17 ".Le") (ldur-x 16 9 4) (blr 16)
-              (movz 5 7 0) (str-x 5 0 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")
-    ;; Pins `xav-a64-sa-param-arity` failing closed to `-1` when `xclo_*` escapes by return (while also called at arity 1).
-    (list "a64-neg-sa-pin-sclo-pa-escape" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_g2" '((lbl "xfn_g2") (adr-lbl-add 0 "xstr_0" 2) (ret))) (list "xfn_esc"
-            '((lbl "xfn_esc") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbnz 1 ".Lret")
-              (mov-rr 9 0) (movz 0 7 0) (movz 1 7 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-              (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (lbl ".Le") (movz 9 7 0) (movz 0 7 0)
-              (lbl ".Lret") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xclo_g2" 4) (movz 1 1 0) (bl "xfn_esc")
-              (mov-rr 9 0) (movz 0 7 0) (movz 1 7 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
-              (ldur-x 17 9 12) (cmp-i 17 2) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (movz 5 7 0) (str-x 5 0 0)
-              (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")
-    ;; Pins `xav-a64-sa-pa-join-ar` failing closed to `-1` when a helper calls its closure param at conflicting arities 1 and 2.
-    (list "a64-neg-sa-pin-sclo-pa-conflict" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_id" '((lbl "xfn_id") (ret))) (list "xfn_h"
-            '((lbl "xfn_h") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (mov-rr 9 0) (movz 0 7 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (cbz 1 ".La2")
-              (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (b ".Le")
-              (lbl ".La2") (ldur-x 17 9 12) (cmp-i 17 2) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16)
-              (lbl ".Le") (movz 9 7 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (adr-lbl-add 0 "xclo_id" 4) (bl "xfn_h")
-              (movz 0 7 0) (adr-lbl-add 2 "xstr_0" 2) (movz 3 7 0) (stp-off 0 2 29 -6) (stp-off 3 3 29 -4)
-              (movz 0 4 0) (sub-i 1 29 48) (bl "rt_b_funcall") (movz 5 7 0) (str-x 5 0 0)
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) "forbidden store through static code/data label address x0")
-    ;; Pins `rt_b_at` bit-1024 clear preserving parameter provenance (`x0` has both `1024` and param `x0`).
-    (list "a64-neg-sa-pin-rt-at-keep-param" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_xb_iw"
-            '((lbl "xfn_xb_iw") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 1 ".Ls") (b ".Lj") (lbl ".Ls") (adr-lbl-add 0 "xstr_0" 2)
-              (lbl ".Lj") (movz 1 0 0) (bl "rt_b_at") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 5) (movz 1 1 0) (bl "xfn_xb_iw")
-              (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")
-    ;; Pins `is-dtg` skipping only tail `b "rt_tail_guard"` (not `bl "rt_tail_guard"`).
-    (list "a64-neg-sa-pin-dtg-bl-not-skipped" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_id" '((lbl "xfn_id") (ret)))
-          (list "xfn_reg" '((lbl "xfn_reg") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 10 "xfn_id") (movz 11 1 0) (bl "rt_tail_guard")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-              (movz 2 7 0) (adr-lbl-add 3 "xstr_0" 2) (stp-off 2 3 29 -4) (movz 0 2 0) (sub-i 1 29 32) (bl "rt_b_funcall")
-              (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden store through static code/data label address x0")))
+  (xav-a64-sa-neg-rows s64
+    '(("pin-cbnz-ar0-agen" ;; Pins `cbnz 17` arity-0 detection + `clo-agen[0]` propagation in summary pass (`br`) and main pass (`blr`).
+        (("xfn_g0" ((adr-lbl-add 0 "xstr_0" 2)))
+         ("xfn_d" (fr0 (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo") (mov-rr 9 0) (and-bm 17 9 0 2)
+                   (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cbnz 17 ".Le") (ldur-x 16 9 4) (blr 16) (movz 5 7 0) (str-x 5 0 0)
+                   (lbl ".Le")))) x0)
+      ("pin-sclo-pa-escape" ;; Pins `xav-a64-sa-param-arity` failing closed to `-1` when `xclo_*` escapes by return (while also called at arity 1).
+        (("xfn_g2" ((adr-lbl-add 0 "xstr_0" 2)))
+         ("xfn_esc" (fr (cbnz 1 ".Lret") (mov-rr 9 0) (movz 0 7 0) (movz 1 7 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                     (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (lbl ".Le") (movz 9 7 0) (movz 0 7 0)
+                     (lbl ".Lret")))
+         ("xfn_d" (fr0 (adr-lbl-add 0 "xclo_g2" 4) (movz 1 1 0) (bl "xfn_esc") (mov-rr 9 0) (movz 0 7 0) (movz 1 7 0) (and-bm 17 9 0 2)
+                   (cmp-i 17 4) (bcond "ne" ".Le") (ldur-x 17 9 12) (cmp-i 17 2) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (movz 5 7 0)
+                   (str-x 5 0 0) (lbl ".Le")))) x0)
+      ("pin-sclo-pa-conflict" ;; Pins `xav-a64-sa-pa-join-ar` failing closed to `-1` when a helper calls its closure param at conflicting arities 1 and 2.
+        (("xfn_id" ())
+         ("xfn_h" (fr0 (mov-rr 9 0) (movz 0 7 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le") (cbz 1 ".La2") (ldur-x 17 9 12)
+                   (cmp-i 17 1) (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (b ".Le") (lbl ".La2") (ldur-x 17 9 12) (cmp-i 17 2)
+                   (bcond "ne" ".Le") (ldur-x 16 9 4) (blr 16) (lbl ".Le") (movz 9 7 0)))
+         ("xfn_d" (fr0 (sub-i 31 31 48) (adr-lbl-add 0 "xclo_id" 4) (bl "xfn_h") (movz 0 7 0) (adr-lbl-add 2 "xstr_0" 2) (movz 3 7 0)
+                   (stp-off 0 2 29 -6) (stp-off 3 3 29 -4) (movz 0 4 0) (sub-i 1 29 48) (bl "rt_b_funcall") (movz 5 7 0) (str-x 5 0 0))))
+        x0)
+      ("pin-rt-at-keep-param" ;; Pins `rt_b_at` bit-1024 clear preserving parameter provenance (`x0` has both `1024` and param `x0`).
+        (("xfn_xb_iw" (fr (cbz 1 ".Ls") (b ".Lj") (lbl ".Ls") (adr-lbl-add 0 "xstr_0" 2) (lbl ".Lj") (movz 1 0 0) (bl "rt_b_at")))
+         ("xfn_d" (fr0 (adr-lbl-add 0 "xstr_0" 5) (movz 1 1 0) (bl "xfn_xb_iw") (movz 5 7 0) (str-x 5 0 0)))) x0)
+      ("pin-dtg-bl-not-skipped" ;; Pins `is-dtg` skipping only tail `b "rt_tail_guard"` (not `bl "rt_tail_guard"`).
+        (("xfn_id" ())
+         ("xfn_reg" (fr0 (adr-lbl 10 "xfn_id") (movz 11 1 0) (bl "rt_tail_guard")))
+         ("xfn_d" (fr0 (sub-i 31 31 32) (movz 2 7 0) (adr-lbl-add 3 "xstr_0" 2) (stp-off 2 3 29 -4) (movz 0 2 0) (sub-i 1 29 32)
+                   (bl "rt_b_funcall") (movz 5 7 0) (str-x 5 0 0)))) x0)) nil))
 
 ;; Negative pins for `xav-a64-sa-pa-blk` callee-saved `x19` escapes across `bl`/`blr`/`rt_call_clo`
 ;; and `param-ubs` `all-adr` coverage of `is-dtg` and `rt_b_map_fold`.
@@ -2441,54 +2313,35 @@
 ;; Negative AArch64 fixtures pinning `sum-or` `nowc` AND, closure `ind-sv` bit 46, `param-ubs` failed-caller-scan,
 ;; `has-at = nil` fold (`ext-entry` and AIR-free), and `nowc` high-slot preservation.
 (def- xav-a64-neg-sa-ind-pub-h ((s64 str)) -> list
-  (list
-    ;; Pins `xav-a64-sa-sum-or` `nowc` AND under mutual recursion (`xfn_g1` reads TC 232, `xfn_g2` stores or tails `g1`).
-    (list "a64-neg-sa-pin-sum-or-nowc-and" t (xav-a64-v2-sa-multi-dump s64 (list (list "xfn_g2"
-            '((lbl "xfn_g2") (cbz 1 ".Ls") (b "xfn_g1") (lbl ".Ls") (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (ret)))
-          (list "xfn_g1" '((lbl "xfn_g1") (ldr-x 0 28 232) (b "xfn_g2"))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (str-x 2 28 232) (bl "xfn_g2")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in tc to xfn_g2 (stores through parameter)")
-    ;; Pins closure `ind-sv` bit 46 (`rt_b_funcall` after `v-movi0 0` with `d1`-sink closure).
-    (list "a64-neg-sa-pin-clo-ind-bit46-fc" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_fs1" '((lbl "xfn_fs1") (fcvtzs-xd 1 1) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_xb_iw"
-            '((lbl "xfn_xb_iw") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-              (v-movi0 0) (adr-lbl-add 2 "xclo_fs1" 4) (movz 3 7 0) (stp-off 2 3 29 -4) (movz 0 2 0) (sub-i 1 29 32) (bl "rt_b_funcall")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (fmov-dx 1 2) (movz 2 7 0) (v-movi0 0)
-              (bl "xfn_xb_iw") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in fp to xfn_xb_iw (stores through parameter)")
-    ;; Pins closure `isv` bit 46 on guarded `blr` (`v-movi0 0` + `blr` to `d1`-sink closure).
-    (list "a64-neg-sa-pin-clo-ind-bit46-blr" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_fs1" '((lbl "xfn_fs1") (fcvtzs-xd 1 1) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w1"
-            '((lbl "xfn_w1") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (v-movi0 0) (adr-lbl-add 9 "xclo_fs1" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le")
-              (ldur-x 16 9 4) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
-              (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16)
-              (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_d"
-            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 2 "xstr_0" 2) (fmov-dx 1 2) (movz 2 7 0) (v-movi0 0)
-              (bl "xfn_w1") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in fp to xfn_w1 (stores through parameter)")
-    ;; Pins closure `isv` bit 46 on guarded tail `br` (`v-movi0 0` + `br` to `d1`-sink closure).
-    (list "a64-neg-sa-pin-clo-ind-bit46-br" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_fs1" '((lbl "xfn_fs1") (fcvtzs-xd 1 1) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_w1"
-            '((lbl "xfn_w1") (v-movi0 0) (adr-lbl-add 9 "xclo_fs1" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (br 16)
-              (lbl ".Le") (movz 0 7 0) (ret))) (list "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-              (adr-lbl-add 2 "xstr_0" 2) (fmov-dx 1 2) (movz 2 7 0) (v-movi0 0)
-              (bl "xfn_w1") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
-      "forbidden static code/data label address passed in fp to xfn_w1 (stores through parameter)")
-    ;; Pins `xav-a64-pub-merge-callers` fail-closed on failed caller scan (second caller ends in guarded tail `br`).
-    (list "a64-neg-sa-pin-pub-failed-caller" t (xav-a64-v2-sa-multi-dump s64 (list
-          (list "xfn_ip_fs" '((lbl "xfn_ip_fs") (fcvtzs-xd 1 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret))) (list "xfn_ro"
-            '((lbl "xfn_ro") (adr-lbl-add 1 "xstr_0" 2) (add-i 16 1 14) (ldr-rd 0 16 0 0) (movz 0 7 0) (ret))) (list "xfn_c1"
-            '((lbl "xfn_c1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 0 0 61 1) (bl "xfn_ro")
-              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))) (list "xfn_c2"
-            '((lbl "xfn_c2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_ro") (bl "xfn_ip_fs")
-              (mov-rr 9 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
-              (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (br 16)
-              (lbl ".Le") (movz 0 7 0) (ret)))))
-      "forbidden static code/data label address passed in fp to xfn_ip_fs (stores through parameter)")))
+  (xav-a64-sa-neg-rows s64
+    '(("pin-sum-or-nowc-and" ;; Pins `xav-a64-sa-sum-or` `nowc` AND under mutual recursion (`xfn_g1` reads TC 232, `xfn_g2` stores or tails `g1`).
+        (("xfn_g2" (l0 (cbz 1 ".Ls") (b "xfn_g1") (lbl ".Ls") (movz 5 7 0) (str-x 5 0 0)))
+         ("xfn_g1" ((lbl "xfn_g1") (ldr-x 0 28 232) (b "xfn_g2")))
+         (tcd 232 "xfn_g2")) (tc "xfn_g2"))
+      ("pin-clo-ind-bit46-fc" ;; Pins closure `ind-sv` bit 46 (`rt_b_funcall` after `v-movi0 0` with `d1`-sink closure).
+        (("xfn_fs1" (l0 (fcvtzs-xd 1 1) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_xb_iw" (fr0 (sub-i 31 31 32) (v-movi0 0) (adr-lbl-add 2 "xclo_fs1" 4) (movz 3 7 0) (stp-off 2 3 29 -4) (movz 0 2 0)
+                       (sub-i 1 29 32) (bl "rt_b_funcall")))
+         ("xfn_d" (fr0 (adr-lbl-add 2 "xstr_0" 2) (fmov-dx 1 2) (movz 2 7 0) (v-movi0 0) (bl "xfn_xb_iw")))) (p "fp" "xfn_xb_iw"))
+      ("pin-clo-ind-bit46-blr" ;; Pins closure `isv` bit 46 on guarded `blr` (`v-movi0 0` + `blr` to `d1`-sink closure).
+        (("xfn_fs1" (l0 (fcvtzs-xd 1 1) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_w1" (fr0 (v-movi0 0) (adr-lbl-add 9 "xclo_fs1" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
+                    (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (blr 16)
+                    (lbl ".Le")))
+         ("xfn_d" (fr0 (adr-lbl-add 2 "xstr_0" 2) (fmov-dx 1 2) (movz 2 7 0) (v-movi0 0) (bl "xfn_w1")))) (p "fp" "xfn_w1"))
+      ("pin-clo-ind-bit46-br" ;; Pins closure `isv` bit 46 on guarded tail `br` (`v-movi0 0` + `br` to `d1`-sink closure).
+        (("xfn_fs1" (l0 (fcvtzs-xd 1 1) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_w1" (l0 (v-movi0 0) (adr-lbl-add 9 "xclo_fs1" 4) (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4)
+                    (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (br 16)
+                    (lbl ".Le")))
+         ("xfn_d" (fr0 (adr-lbl-add 2 "xstr_0" 2) (fmov-dx 1 2) (movz 2 7 0) (v-movi0 0) (bl "xfn_w1")))) (p "fp" "xfn_w1"))
+      ("pin-pub-failed-caller" ;; Pins `xav-a64-pub-merge-callers` fail-closed on failed caller scan (second caller ends in guarded tail `br`).
+        (("xfn_ip_fs" (l0 (fcvtzs-xd 1 0) (movz 5 7 0) (str-x 5 1 0)))
+         ("xfn_ro" (l0 (adr-lbl-add 1 "xstr_0" 2) (add-i 16 1 14) (ldr-rd 0 16 0 0)))
+         ("xfn_c1" (fr0 (and-bm 0 0 61 1) (bl "xfn_ro")))
+         ("xfn_c2" (l0 (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_ro") (bl "xfn_ip_fs") (mov-rr 9 0) (mov-rr 31 29) (ldp-post 29 30 31 2)
+                    (and-bm 16 9 0 2) (cmp-i 16 4) (bcond "ne" ".Le") (ldur-x 16 9 4) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                    (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (br 16) (lbl ".Le")))) (p "fp" "xfn_ip_fs"))) nil))
 
 ;; Negative AArch64 fixtures pinning `has-at = nil` fold (`ext-entry` and AIR-free), `tc-join` one-edge bit 12,
 ;; `tcin-oc`, and `nowc` high-slot preservation.

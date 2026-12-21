@@ -16,6 +16,97 @@
 (def- xav-pol-dump ((fname str) (ngc i64) (insts list)) -> list
   (list 'xa-air-mir-dump "v1pol" nil nil (list (list fname ngc 80 t insts))))
 
+;; Validate an explicit boolean strictness override in a policy fixture row.
+(def- xav-pol-chk-strict (v) -> bool
+  (if (or (eq v t) (null v)) v (error (cat "xav-pol-rows: invalid strict flag: " (str v)))))
+
+;; Expand a compact x86-64 policy fixture body spec (`fr`/`fr1`/`raw`/leaf) into a full MIR instruction list.
+(def- xav-pol-mk-insts ((nm str) (spec list)) -> list
+  (let ((ep '((1 4 5) (19 5) (21))))
+    (cond
+      ((and (pairp spec) (eq (car spec) 'fr))
+       (append (list (list 0 nm) '(18 5) '(1 5 4) '(20 0)) (append (cdr spec) ep)))
+      ((and (pairp spec) (eq (car spec) 'fr1))
+       (append (list (list 0 nm) '(18 5) '(1 5 4) '(20 1)) (append (cdr spec) ep)))
+      ((and (pairp spec) (eq (car spec) 'raw)) (cdr spec))
+      ((and (pairp spec) (pairp (car spec)) (equal (car (car spec)) 0) (equal (cadr (car spec)) nm)) spec)
+      (t (cons (list 0 nm) (append spec '((21))))))))
+
+;; Expand a table of single-function x86-64 policy negative rows `(sfx [strict] fname [ngc] body err)`.
+(def xav-pol-neg-rows ((pfx str) (def-s bool) (rows list) (acc list)) -> list
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (has-s (and (pairp (cdr r)) (not (stringp (cadr r)))))
+           (st (if has-s (xav-pol-chk-strict (cadr r)) def-s))
+           (r1 (if has-s (cddr r) (cdr r)))
+           (fn (car r1))
+           (has-g (numberp (cadr r1)))
+           (ngc (if has-g (cadr r1) 0))
+           (r2 (if has-g (cddr r1) (cdr r1))))
+      (xav-pol-neg-rows pfx def-s (cdr rows)
+        (cons (list (cat pfx (car r)) st (xav-pol-dump fn ngc (xav-pol-mk-insts fn (car r2))) (cadr r2)) acc)))))
+
+;; Expand a table of single-function x86-64 policy positive rows `(sfx [strict] fname [ngc] body)`.
+(def xav-pol-pos-rows ((pfx str) (def-s bool) (rows list) (acc list)) -> list
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (has-s (and (pairp (cdr r)) (not (stringp (cadr r)))))
+           (st (if has-s (xav-pol-chk-strict (cadr r)) def-s))
+           (r1 (if has-s (cddr r) (cdr r)))
+           (fn (car r1))
+           (has-g (numberp (cadr r1)))
+           (ngc (if has-g (cadr r1) 0))
+           (body (if has-g (nth 2 r1) (cadr r1))))
+      (xav-pol-pos-rows pfx def-s (cdr rows)
+        (cons (list (cat pfx (car r)) st (xav-pol-dump fn ngc (xav-pol-mk-insts fn body))) acc)))))
+
+;; Expand compact multi-function specs `((nm body) | (nm ngc body) | (nm ngc sz flg body) ...)` into x86-64 MIR entries.
+(def- xav-pol-mdump-fns ((specs list) (acc list)) -> list
+  (if (null specs)
+    (reverse acc)
+    (let* ((s (car specs)) (n (len s)))
+      (xav-pol-mdump-fns (cdr specs)
+        (cons (cond
+                ((fx= n 2) (list (car s) 0 80 t (xav-pol-mk-insts (car s) (cadr s))))
+                ((fx= n 3) (list (car s) (cadr s) 80 t (xav-pol-mk-insts (car s) (nth 2 s))))
+                ((fx= n 5) (list (car s) (cadr s) (nth 2 s) (nth 3 s) (xav-pol-mk-insts (car s) (nth 4 s))))
+                (t (error (cat "xav-pol-mdump-fns: bad spec arity: " (str s)))))
+              acc)))))
+
+;; Build a multi-function x86-64 policy MIR dump fixture from non-empty compact function specs.
+(def- xav-pol-mdump ((specs list)) -> list
+  (if (null specs)
+    (error "xav-pol-mdump: empty function spec list")
+    (list 'xa-air-mir-dump "v1pol" nil nil (xav-pol-mdump-fns specs nil))))
+
+;; Expand a table of multi-function x86-64 policy negative rows `(sfx fn-specs err)` or `(sfx strict fn-specs err)` (arity-dispatched).
+(def xav-pol-mneg-rows ((pfx str) (def-s bool) (rows list) (acc list)) -> list
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (n (len r))
+           (has-s (cond ((fx= n 4) t) ((fx= n 3) nil) (t (error (cat "xav-pol-mneg-rows: bad row arity: " (str (car r)))))))
+           (st (if has-s (xav-pol-chk-strict (cadr r)) def-s))
+           (rest (if has-s (cddr r) (cdr r)))
+           (err (cadr rest)))
+      (if (not (stringp err))
+        (error (cat "xav-pol-mneg-rows: non-string expected error: " (str (car r))))
+        (xav-pol-mneg-rows pfx def-s (cdr rows)
+          (cons (list (cat pfx (car r)) st (xav-pol-mdump (car rest)) err) acc))))))
+
+;; Expand a table of multi-function x86-64 policy positive rows `(sfx fn-specs)` or `(sfx strict fn-specs)` (arity-dispatched).
+(def xav-pol-mpos-rows ((pfx str) (def-s bool) (rows list) (acc list)) -> list
+  (if (null rows)
+    (reverse acc)
+    (let* ((r (car rows))
+           (has-s (pairp (cddr r)))
+           (st (if has-s (xav-pol-chk-strict (cadr r)) def-s))
+           (rest (if has-s (cddr r) (cdr r))))
+      (xav-pol-mpos-rows pfx def-s (cdr rows)
+        (cons (list (cat pfx (car r)) st (xav-pol-mdump (car rest))) acc)))))
+
 ;; Pin representative public ACR labels and their argument counts for both MIR backends.
 (def- xav-pol-acr-public () -> (list (pair str i64))
   '(("rt_acr_io_fd_flock" . 2) ("rt_acr_io_fd_fdatasync" . 1) ("rt_acr_io_fd_fsync_dir" . 1)
@@ -64,56 +155,40 @@
 
 ;; Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
 (def- xav-pol-pos-cases () -> list
-  (list
-    ;; P1: cmp+jae proven 0 <= rax < 2 into 2-slot jump table
-    (list "v1-pos-jtbl-cmp-jae" t
-      (xav-pol-jtbl-dump "xfn_v1p1" 0
-        (list (list 0 "xfn_v1p1") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 10 0 2) (list 5 "ae" "xjtd_v1p1")
-              (list 15 11 "xjtbl_v1p1") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v1p1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v1p1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v1p1" "xjta_v1p1" "xjtd_v1p1"))))
-    ;; P2: and-ri (op 31) mask=3 proves 0 <= rax < 4 into 4-slot jump table (with duplicate default slots)
-    (list "v1-pos-jtbl-and-mask" t
-      (xav-pol-jtbl-dump "xfn_v1p2" 0
-        (list (list 0 "xfn_v1p2") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 31 0 3) (list 15 11 "xjtbl_v1p2") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v1p2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v1p2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v1p2" "xjta_v1p2" "xjtd_v1p2" "xjtd_v1p2" "xjtd_v1p2"))))
-    ;; P3: shr-ri (op 35) logical right shift by 63 proves 0 <= rax < 2 into 2-slot jump table
-    (list "v1-pos-jtbl-shr-63" t
-      (xav-pol-jtbl-dump "xfn_v1p3" 0
-        (list (list 0 "xfn_v1p3") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 35 0 63) (list 15 11 "xjtbl_v1p3") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v1p3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v1p3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v1p3" "xjta_v1p3" "xjtd_v1p3"))))
-    ;; P4: valid staged-array call to rt_b_vec (argc=2, argv=rbp-24 inside 2-slot window [rbp-24..rbp-8))
-    (list "v1-pos-staged-vec-window" t
-      (xav-pol-dump "xfn_v1p4" 2
-        (list (list 0 "xfn_v1p4") (list 18 5) (list 1 5 4) (list 20 2) (list 12 4 16)
-              (list 142 5 -16 7) (list 142 5 -24 7)
-              (list 4 7 2) (list 14 6 5 -24) (list 9 "rt_b_vec")
-              (list 1 4 5) (list 19 5) (list 21))))
-    ;; P5: pure builtin closure rt_clo_car allowed under --strict-unpriv
-    (list "v1-pos-strict-pure-clo" t
-      (xav-pol-dump "xfn_v1p5" 0
-        (list (list 0 "xfn_v1p5") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 15 0 "rt_clo_car") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21))))
-    ;; P6: FFI builtin rt_ffi_read_u8 allowed under Tier A (strict=nil), tested rejected under Tier B below
-    (list "v1-pos-tierA-ffi" nil
-      (xav-pol-dump "xfn_v1p6" 0
-        (list (list 0 "xfn_v1p6") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
-              (list 1 4 5) (list 19 5) (list 21))))
-    ;; P7: pure u64 unboxing/boxing helpers and builtin closure allowed under --strict-unpriv
-    (list "v1-pos-strict-u64-helpers" t
-      (xav-pol-dump "xfn_v1p7" 0
-        (list (list 0 "xfn_v1p7") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 9 "rt_w1d_val_to_low_u64") (list 1 7 0) (list 9 "rt_w1d_u64_to_val")
-              (list 15 0 "rt_clo_u64_add") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21))))))
+  (append
+    (list
+      ;; P1: cmp+jae proven 0 <= rax < 2 into 2-slot jump table
+      (list "v1-pos-jtbl-cmp-jae" t
+        (xav-pol-jtbl-dump "xfn_v1p1" 0
+          (list (list 0 "xfn_v1p1") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 10 0 2) (list 5 "ae" "xjtd_v1p1")
+                (list 15 11 "xjtbl_v1p1") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v1p1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v1p1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v1p1" "xjta_v1p1" "xjtd_v1p1"))))
+      ;; P2: and-ri (op 31) mask=3 proves 0 <= rax < 4 into 4-slot jump table (with duplicate default slots)
+      (list "v1-pos-jtbl-and-mask" t
+        (xav-pol-jtbl-dump "xfn_v1p2" 0
+          (list (list 0 "xfn_v1p2") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 31 0 3) (list 15 11 "xjtbl_v1p2") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v1p2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v1p2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v1p2" "xjta_v1p2" "xjtd_v1p2" "xjtd_v1p2" "xjtd_v1p2"))))
+      ;; P3: shr-ri (op 35) logical right shift by 63 proves 0 <= rax < 2 into 2-slot jump table
+      (list "v1-pos-jtbl-shr-63" t
+        (xav-pol-jtbl-dump "xfn_v1p3" 0
+          (list (list 0 "xfn_v1p3") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 35 0 63) (list 15 11 "xjtbl_v1p3") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v1p3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v1p3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v1p3" "xjta_v1p3" "xjtd_v1p3")))))
+    (xav-pol-pos-rows "v1-pos-" t
+      '(("staged-vec-window" "xfn_v1p4" 2 ;; P4: valid staged-array call to rt_b_vec (argc=2, argv=rbp-24 inside 2-slot window [rbp-24..rbp-8))
+          ((18 5) (1 5 4) (20 2) (12 4 16) (142 5 -16 7) (142 5 -24 7) (4 7 2) (14 6 5 -24) (9 "rt_b_vec") (1 4 5) (19 5)))
+        ("strict-pure-clo" "xfn_v1p5" (fr (15 0 "rt_clo_car") (11 0 4))) ;; P5: pure builtin closure rt_clo_car allowed under --strict-unpriv
+        ("tierA-ffi" nil "xfn_v1p6" (fr (4 7 0) (4 6 0) (9 "rt_ffi_read_u8"))) ;; P6: FFI builtin rt_ffi_read_u8 allowed under Tier A (strict=nil), tested rejected under Tier B below
+        ("strict-u64-helpers" "xfn_v1p7" (fr (9 "rt_w1d_val_to_low_u64") (1 7 0) (9 "rt_w1d_u64_to_val") (15 0 "rt_clo_u64_add") (11 0 4))) ;; P7: pure u64 unboxing/boxing helpers and builtin closure allowed under --strict-unpriv
+        ) nil)))
 
 ;; Jump-table fixture (Opus R107): `pre` leaves the index in rax, then `cmp r11, 2; jae` bounds r11 and the table load
 ;; indexes with rax. The x86-64 peephole leaves this shape after forwarding a spilled switch scrutinee into
@@ -220,144 +295,56 @@
 
 ;; Negative Phase V1.2 call.rt allowlist, --strict-unpriv, and argument provenance fixtures.
 (def- xav-pol-neg-call-cases () -> list
-  (list
-    ;; N8: raw PAL wrapper rt_pal_mprotect rejected in Tier A
-    (list "v1-neg-call-rt-pal-mprotect" nil
-      (xav-pol-dump "xfn_v1n8" 0
-        (list (list 0 "xfn_v1n8") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 0) (list 4 6 4096) (list 4 2 7) (list 9 "rt_pal_mprotect")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_pal_mprotect")
-    ;; N9: internal GC runner rt_gc_run rejected in Tier A
-    (list "v1-neg-call-rt-gc-run" nil
-      (xav-pol-dump "xfn_v1n9" 0
-        (list (list 0 "xfn_v1n9") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 9 "rt_gc_run") (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_gc_run")
-    ;; N10: internal ACR reactor routine rejected in Tier A
-    (list "v1-neg-call-rt-acr-reactor" nil
-      (xav-pol-dump "xfn_v1n10" 0
-        (list (list 0 "xfn_v1n10") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 9 "rt_acr_reactor_poll") (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_acr_reactor_poll")
-    ;; N11: Tier B --strict-unpriv rejects rt_ffi_read_u8
-    (list "v1-neg-strict-ffi" t
-      (xav-pol-dump "xfn_v1n11" 0
-        (list (list 0 "xfn_v1n11") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_read_u8")
-    ;; N12: Tier B --strict-unpriv rejects rt_b_write_file
-    (list "v1-neg-strict-write-file" t
-      (xav-pol-dump "xfn_v1n12" 0
-        (list (list 0 "xfn_v1n12") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 7) (list 4 6 7) (list 9 "rt_b_write_file")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden effectful runtime routine under --strict-unpriv: rt_b_write_file")
-    ;; N13: Tier B --strict-unpriv rejects materializing effectful builtin closure rt_clo_write_file (Codex HIGH!)
-    (list "v1-neg-strict-clo-write-file" t
-      (xav-pol-dump "xfn_v1n13" 0
-        (list (list 0 "xfn_v1n13") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 15 0 "rt_clo_write_file") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_write_file")
-    ;; N14: TC pointer passed in rdi to rt_b_cons rejected
-    (list "v1-neg-prov-tc-to-cons" nil
-      (xav-pol-dump "xfn_v1n14" 0
-        (list (list 0 "xfn_v1n14") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 70 7 0) (list 4 6 7) (list 9 "rt_b_cons")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "thread-context pointer passed in rdi to rt_b_cons")
-    ;; N15: frame pointer passed in rdi to rt_b_cons rejected
-    (list "v1-neg-prov-frame-to-cons" nil
-      (xav-pol-dump "xfn_v1n15" 1
-        (list (list 0 "xfn_v1n15") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
-              (list 142 5 -16 7) (list 14 7 5 -16) (list 4 6 7) (list 9 "rt_b_cons")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "frame pointer passed in rdi to rt_b_cons")
-    ;; N16: staged-array footprint overrun rt_b_vec(argc=2, argv=rbp-16) overlaps protected rbp-8 (Codex #2 PoC!)
-    (list "v1-neg-prov-staged-overrun" nil
-      (xav-pol-dump "xfn_v1n16" 1
-        (list (list 0 "xfn_v1n16") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
-              (list 142 5 -16 7) (list 4 7 2) (list 14 6 5 -16) (list 9 "rt_b_vec")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "overlaps protected frame header for rt_b_vec")
-    ;; N17: TC pointer jumped/called directly via indirect call-r rejected
-    (list "v1-neg-prov-tc-callr" nil
-      (xav-pol-dump "xfn_v1n17" 0
-        (list (list 0 "xfn_v1n17") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 70 11 0) (list 59 11)
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden indirect transfer to thread-context pointer in r11")
-    ;; N17b: frame pointer called directly via indirect call-r rejected
-    (list "v1-neg-prov-frame-callr" nil
-      (xav-pol-dump "xfn_v1n17b" 0
-        (list (list 0 "xfn_v1n17b") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 14 11 5 -16) (list 59 11)
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden indirect transfer to frame pointer in r11")
-    ;; N18: local code label passed in r10 to rt_call_clo rejected
-    (list "v1-neg-prov-llbl-r10-callclo" nil
-      (xav-pol-dump "xfn_v1n18" 0
-        (list (list 0 "xfn_v1n18") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 7) (list 4 6 0) (list 4 2 0) (list 15 10 12) (list 9 "rt_call_clo")
-              (list 1 4 5) (list 19 5) (list 21) (list 0 12) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "local code label passed in r10 to rt_call_clo")
-    ;; N19: unbounded staged-array count (2147483647) fails closed (Neon #1 + Opus #6 PoC!)
-    (list "v1-neg-prov-staged-unbounded-cnt" nil
-      (xav-pol-dump "xfn_v1n19" 1
-        (list (list 0 "xfn_v1n19") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
-              (list 142 5 -16 7) (list 4 7 2147483647) (list 14 6 5 -16) (list 9 "rt_b_vec")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "has no proven upper bound for rt_b_vec")
-    ;; N20: forged non-frame argv pointer (4096) with nonzero count fails closed (Neon #1 PoC!)
-    (list "v1-neg-prov-staged-forged-base" nil
-      (xav-pol-dump "xfn_v1n20" 1
-        (list (list 0 "xfn_v1n20") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
-              (list 142 5 -16 7) (list 4 7 4) (list 4 6 4096) (list 9 "rt_b_vec")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "is not a counted frame pointer for rt_b_vec")
-    ;; N21: standalone direct call to rt_arena_unwind_to rejected (Neon #2 + Opus #9 PoC!)
-    (list "v1-neg-call-rt-arena-unwind" nil
-      (xav-pol-dump "xfn_v1n21" 0
-        (list (list 0 "xfn_v1n21") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 1 7 5) (list 70 6 0) (list 9 "rt_arena_unwind_to")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden standalone call to rt_arena_unwind_to")
-    ;; N22: Tier B --strict-unpriv rejects parallel thread-spawning builtins (Neon #7 + Opus #5)
-    (list "v1-neg-strict-par-run" t
-      (xav-pol-dump "xfn_v1n22" 0
-        (list (list 0 "xfn_v1n22") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 7) (list 9 "rt_b_par_run")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden effectful runtime routine under --strict-unpriv: rt_b_par_run")
-    ;; N23: Tier B --strict-unpriv rejects cross-unit call to unverified external xfn (Opus #3 PoC!)
-    (list "v1-neg-strict-cross-unit" t
-      (xav-pol-dump "xfn_v1n23" 0
-        (list (list 0 "xfn_v1n23") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 9 "std_xfn:print_line") (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden cross-unit call/jump under --strict-unpriv: std_xfn:print_line")
-    ;; N24: Tier B --strict-unpriv rejects op 47 quad-label naming cross-unit xfn (Opus merge review!)
-    (list "v1-neg-strict-cross-unit-quad" t
-      (xav-pol-dump "xfn_v1n24" 0
-        (list (list 0 "xfn_v1n24") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5) (list 21)
-              (list 47 "xfn_other_unit")))
-      "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit")
-    ;; N25: pre-call unsigned upper bound on rax MUST NOT survive a call to rt_b_car into a jump-table dispatch
-    (list "v1-neg-ubnd-post-call" nil
-      (xav-pol-jtbl-dump "xfn_v1n25" 0
-        (list (list 0 "xfn_v1n25") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 0) (list 4 7 7) (list 9 "rt_b_car")
-              (list 15 11 "xjtbl_v1n25") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v1n25") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v1n25") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v1n25" "xjta_v1n25" "xjtd_v1n25")))
-      "not proven in [0, 2)")
-    ;; N26: xchg [rdi+0], rbp with empty fpm MUST be rejected as a frame-pointer escape
-    (list "v1-neg-escape-xchg-rbp" nil
-      (xav-pol-dump "xfn_v1n26" 0
-        (list (list 0 "xfn_v1n26") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 73 7 0 5) (list 1 4 5) (list 19 5) (list 21)))
-      "frame-derived address escapes through a memory store")))
+  (append
+    (xav-pol-neg-rows "v1-neg-" nil
+      '(("call-rt-pal-mprotect" "xfn_v1n8" ;; N8: raw PAL wrapper rt_pal_mprotect rejected in Tier A
+          (fr (4 7 0) (4 6 4096) (4 2 7) (9 "rt_pal_mprotect")) "non-user-callable runtime routine: rt_pal_mprotect")
+        ("call-rt-gc-run" "xfn_v1n9" (fr (9 "rt_gc_run")) "non-user-callable runtime routine: rt_gc_run") ;; N9: internal GC runner rt_gc_run rejected in Tier A
+        ("call-rt-acr-reactor" "xfn_v1n10" (fr (9 "rt_acr_reactor_poll")) "non-user-callable runtime routine: rt_acr_reactor_poll") ;; N10: internal ACR reactor routine rejected in Tier A
+        ("strict-ffi" t "xfn_v1n11" ;; N11: Tier B --strict-unpriv rejects rt_ffi_read_u8
+          (fr (4 7 0) (4 6 0) (9 "rt_ffi_read_u8")) "forbidden effectful runtime routine under --strict-unpriv: rt_ffi_read_u8")
+        ("strict-write-file" t "xfn_v1n12" ;; N12: Tier B --strict-unpriv rejects rt_b_write_file
+          (fr (4 7 7) (4 6 7) (9 "rt_b_write_file")) "forbidden effectful runtime routine under --strict-unpriv: rt_b_write_file")
+        ("strict-clo-write-file" t "xfn_v1n13" ;; N13: Tier B --strict-unpriv rejects materializing effectful builtin closure rt_clo_write_file (Codex HIGH!)
+          (fr (15 0 "rt_clo_write_file") (11 0 4)) "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_write_file")
+        ("prov-tc-to-cons" "xfn_v1n14" (fr (70 7 0) (4 6 7) (9 "rt_b_cons")) "thread-context pointer passed in rdi to rt_b_cons") ;; N14: TC pointer passed in rdi to rt_b_cons rejected
+        ("prov-frame-to-cons" "xfn_v1n15" 1 ;; N15: frame pointer passed in rdi to rt_b_cons rejected
+          (fr1 (12 4 8) (142 5 -16 7) (14 7 5 -16) (4 6 7) (9 "rt_b_cons")) "frame pointer passed in rdi to rt_b_cons")
+        ("prov-staged-overrun" "xfn_v1n16" 1 ;; N16: staged-array footprint overrun rt_b_vec(argc=2, argv=rbp-16) overlaps protected rbp-8 (Codex #2 PoC!)
+          (fr1 (12 4 8) (142 5 -16 7) (4 7 2) (14 6 5 -16) (9 "rt_b_vec")) "overlaps protected frame header for rt_b_vec")
+        ("prov-tc-callr" "xfn_v1n17" (fr (70 11 0) (59 11)) "forbidden indirect transfer to thread-context pointer in r11") ;; N17: TC pointer jumped/called directly via indirect call-r rejected
+        ("prov-frame-callr" "xfn_v1n17b" (fr (14 11 5 -16) (59 11)) "forbidden indirect transfer to frame pointer in r11") ;; N17b: frame pointer called directly via indirect call-r rejected
+        ("prov-llbl-r10-callclo" "xfn_v1n18" ;; N18: local code label passed in r10 to rt_call_clo rejected
+          (fr (4 7 7) (4 6 0) (4 2 0) (15 10 12) (9 "rt_call_clo") (1 4 5) (19 5) (21) (0 12) (4 0 7)) "local code label passed in r10 to rt_call_clo")
+        ("prov-staged-unbounded-cnt" "xfn_v1n19" 1 ;; N19: unbounded staged-array count (2147483647) fails closed (Neon #1 + Opus #6 PoC!)
+          (fr1 (12 4 8) (142 5 -16 7) (4 7 2147483647) (14 6 5 -16) (9 "rt_b_vec")) "has no proven upper bound for rt_b_vec")
+        ("prov-staged-forged-base" "xfn_v1n20" 1 ;; N20: forged non-frame argv pointer (4096) with nonzero count fails closed (Neon #1 PoC!)
+          (fr1 (12 4 8) (142 5 -16 7) (4 7 4) (4 6 4096) (9 "rt_b_vec")) "is not a counted frame pointer for rt_b_vec")
+        ("call-rt-arena-unwind" "xfn_v1n21" ;; N21: standalone direct call to rt_arena_unwind_to rejected (Neon #2 + Opus #9 PoC!)
+          (fr (1 7 5) (70 6 0) (9 "rt_arena_unwind_to")) "forbidden standalone call to rt_arena_unwind_to")
+        ("strict-par-run" t "xfn_v1n22" ;; N22: Tier B --strict-unpriv rejects parallel thread-spawning builtins (Neon #7 + Opus #5)
+          (fr (4 7 7) (9 "rt_b_par_run")) "forbidden effectful runtime routine under --strict-unpriv: rt_b_par_run")
+        ("strict-cross-unit" t "xfn_v1n23" ;; N23: Tier B --strict-unpriv rejects cross-unit call to unverified external xfn (Opus #3 PoC!)
+          (fr (9 "std_xfn:print_line")) "forbidden cross-unit call/jump under --strict-unpriv: std_xfn:print_line")
+        ("strict-cross-unit-quad" t "xfn_v1n24" ;; N24: Tier B --strict-unpriv rejects op 47 quad-label naming cross-unit xfn (Opus merge review!)
+          ((0 "xfn_v1n24") (18 5) (1 5 4) (20 0) (1 4 5) (19 5) (21) (47 "xfn_other_unit")) "quad-label data word names a non-entry code label or forbidden runtime label: xfn_other_unit")) nil)
+    (list
+      ;; N25: pre-call unsigned upper bound on rax MUST NOT survive a call to rt_b_car into a jump-table dispatch
+      (list "v1-neg-ubnd-post-call" nil
+        (xav-pol-jtbl-dump "xfn_v1n25" 0
+          (list (list 0 "xfn_v1n25") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 4 0 0) (list 4 7 7) (list 9 "rt_b_car")
+                (list 15 11 "xjtbl_v1n25") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v1n25") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v1n25") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v1n25" "xjta_v1n25" "xjtd_v1n25")))
+        "not proven in [0, 2)")
+      ;; N26: xchg [rdi+0], rbp with empty fpm MUST be rejected as a frame-pointer escape
+      (list "v1-neg-escape-xchg-rbp" nil
+        (xav-pol-dump "xfn_v1n26" 0
+          (list (list 0 "xfn_v1n26") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 73 7 0 5) (list 1 4 5) (list 19 5) (list 21)))
+        "frame-derived address escapes through a memory store"))))
 
 ;; Unit checks for 19-lane bit-packed rslots (slots 18, 19, 37, 38, 39, unknown tag overflow, ov-merge)
 ;; and standalone `xav-amir-step-inst` call ubnd clearing.
@@ -502,233 +489,136 @@
 
 ;; Negative V2 jump-table & bounds hardening regressions.
 (def- xav-pol-neg-v2-jtbl-cases () -> list
-  (list
-    ;; V2-N1: op 183 (ror-ri64) clobbers proven upper bound before jump-table load
-    (list "v2-neg-jtbl-clobber-ror64" nil
-      (xav-pol-jtbl-dump "xfn_v2n1" 0
-        (list (list 0 "xfn_v2n1") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 10 0 2) (list 5 "ae" "xjtd_v2n1") (list 183 0 1)
-              (list 15 11 "xjtbl_v2n1") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v2n1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v2n1" "xjta_v2n1" "xjtd_v2n1")))
-      "not proven in [0, 2)")
-    ;; V2-N2: op 145 (movsx-rr) clobbers proven upper bound
-    (list "v2-neg-jtbl-clobber-movsx" nil
-      (xav-pol-jtbl-dump "xfn_v2n2" 0
-        (list (list 0 "xfn_v2n2") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 31 0 1) (list 145 8 0 0)
-              (list 15 11 "xjtbl_v2n2") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v2n2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v2n2" "xjta_v2n2" "xjtd_v2n2")))
-      "not proven in [0, 2)")
-    ;; V2-N3: op 22 (cmp-rr) does not grant an unsigned upper bound
-    (list "v2-neg-jtbl-cmp-rr" nil
-      (xav-pol-jtbl-dump "xfn_v2n3" 0
-        (list (list 0 "xfn_v2n3") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 1 2) (list 22 0 1) (list 5 "ae" "xjtd_v2n3")
-              (list 15 11 "xjtbl_v2n3") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v2n3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v2n3" "xjta_v2n3" "xjtd_v2n3")))
-      "not proven in [0, 2)")
-    ;; V2-N4: negative cmp-ri immediate (-1) does not grant an upper bound
-    (list "v2-neg-jtbl-neg-cmp-imm" nil
-      (xav-pol-jtbl-dump "xfn_v2n4" 0
-        (list (list 0 "xfn_v2n4") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 10 0 -1) (list 5 "ae" "xjtd_v2n4")
-              (list 15 11 "xjtbl_v2n4") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n4") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v2n4") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v2n4" "xjta_v2n4" "xjtd_v2n4")))
-      "not proven in [0, 2)")
-    ;; V2-N5: loop back-edge widening drops initial ub=1 to unbounded
-    (list "v2-neg-jtbl-loop-widen" nil
-      (xav-pol-jtbl-dump "xfn_v2n5" 0
-        (list (list 0 "xfn_v2n5") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 0) (list 0 10) (list 15 11 "xjtbl_v2n5") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n5") (list 11 0 1) (list 7 10)
-              (list 0 "xjtd_v2n5") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v2n5" "xjta_v2n5" "xjtd_v2n5")))
-      "not proven in [0, 2)")
-    ;; V2-N6: multi-table stale bound (ub=4 from table A fails on span-2 table B)
-    (list "v2-neg-jtbl-multi-stale" nil
-      (xav-pol-jtbl-dump "xfn_v2n6" 0
-        (list (list 0 "xfn_v2n6") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 31 0 3) (list 15 11 "xjtbl_v2n6a") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n6a") (list 15 11 "xjtbl_v2n6b") (list 44 11 11 0) (list 60 11)
-              (list 0 "xjta_v2n6b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 "xjtd_v2n6b") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
-        '(("xjtbl_v2n6a" "xjta_v2n6a" "xjta_v2n6a" "xjtd_v2n6b" "xjtd_v2n6b")
-          ("xjtbl_v2n6b" "xjta_v2n6b" "xjtd_v2n6b")))
-      "exceeds table span 2")
-    ;; V2-N7: OOB jump-table load without op 60 dispatch rejected
-    (list "v2-neg-jtbl-oob-load-no-jmp" nil
-      (xav-pol-dump "xfn_v2n7" 0
-        (list (list 0 "xfn_v2n7") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 15 11 "xjtbl_v2n7") (list 44 0 11 7) (list 4 0 7)
-              (list 1 4 5) (list 19 5) (list 21)))
-      "missing jump-table metadata")
-    ;; V2-N8: op 47 quad-label naming a jump table rejected
-    (list "v2-neg-jtbl-quad-label" nil
-      (xav-pol-dump "xfn_v2n8" 0
-        (list (list 0 "xfn_v2n8") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 47 "xjtbl_v2n8")))
-      "quad-label data word names a non-entry code label or forbidden runtime label")
-    ;; V2-N9: float immediate in mov-ri rejected
-    (list "v2-neg-float-imm-mov" nil
-      (xav-pol-dump "xfn_v2n9" 0
-        (list (list 0 "xfn_v2n9") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 1.5) (list 1 4 5) (list 19 5) (list 21)))
-      "invalid mov-ri operand/imm64")))
+  (append
+    (list
+      ;; V2-N1: op 183 (ror-ri64) clobbers proven upper bound before jump-table load
+      (list "v2-neg-jtbl-clobber-ror64" nil
+        (xav-pol-jtbl-dump "xfn_v2n1" 0
+          (list (list 0 "xfn_v2n1") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 10 0 2) (list 5 "ae" "xjtd_v2n1") (list 183 0 1)
+                (list 15 11 "xjtbl_v2n1") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n1") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v2n1") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v2n1" "xjta_v2n1" "xjtd_v2n1")))
+        "not proven in [0, 2)")
+      ;; V2-N2: op 145 (movsx-rr) clobbers proven upper bound
+      (list "v2-neg-jtbl-clobber-movsx" nil
+        (xav-pol-jtbl-dump "xfn_v2n2" 0
+          (list (list 0 "xfn_v2n2") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 31 0 1) (list 145 8 0 0)
+                (list 15 11 "xjtbl_v2n2") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n2") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v2n2") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v2n2" "xjta_v2n2" "xjtd_v2n2")))
+        "not proven in [0, 2)")
+      ;; V2-N3: op 22 (cmp-rr) does not grant an unsigned upper bound
+      (list "v2-neg-jtbl-cmp-rr" nil
+        (xav-pol-jtbl-dump "xfn_v2n3" 0
+          (list (list 0 "xfn_v2n3") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 4 1 2) (list 22 0 1) (list 5 "ae" "xjtd_v2n3")
+                (list 15 11 "xjtbl_v2n3") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n3") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v2n3") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v2n3" "xjta_v2n3" "xjtd_v2n3")))
+        "not proven in [0, 2)")
+      ;; V2-N4: negative cmp-ri immediate (-1) does not grant an upper bound
+      (list "v2-neg-jtbl-neg-cmp-imm" nil
+        (xav-pol-jtbl-dump "xfn_v2n4" 0
+          (list (list 0 "xfn_v2n4") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 10 0 -1) (list 5 "ae" "xjtd_v2n4")
+                (list 15 11 "xjtbl_v2n4") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n4") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v2n4") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v2n4" "xjta_v2n4" "xjtd_v2n4")))
+        "not proven in [0, 2)")
+      ;; V2-N5: loop back-edge widening drops initial ub=1 to unbounded
+      (list "v2-neg-jtbl-loop-widen" nil
+        (xav-pol-jtbl-dump "xfn_v2n5" 0
+          (list (list 0 "xfn_v2n5") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 4 0 0) (list 0 10) (list 15 11 "xjtbl_v2n5") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n5") (list 11 0 1) (list 7 10)
+                (list 0 "xjtd_v2n5") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v2n5" "xjta_v2n5" "xjtd_v2n5")))
+        "not proven in [0, 2)")
+      ;; V2-N6: multi-table stale bound (ub=4 from table A fails on span-2 table B)
+      (list "v2-neg-jtbl-multi-stale" nil
+        (xav-pol-jtbl-dump "xfn_v2n6" 0
+          (list (list 0 "xfn_v2n6") (list 18 5) (list 1 5 4) (list 20 0)
+                (list 31 0 3) (list 15 11 "xjtbl_v2n6a") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n6a") (list 15 11 "xjtbl_v2n6b") (list 44 11 11 0) (list 60 11)
+                (list 0 "xjta_v2n6b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 "xjtd_v2n6b") (list 4 0 15) (list 1 4 5) (list 19 5) (list 21))
+          '(("xjtbl_v2n6a" "xjta_v2n6a" "xjta_v2n6a" "xjtd_v2n6b" "xjtd_v2n6b")
+            ("xjtbl_v2n6b" "xjta_v2n6b" "xjtd_v2n6b")))
+        "exceeds table span 2"))
+    (append
+      (xav-pol-neg-rows "v2-neg-jtbl-" nil
+        '(("oob-load-no-jmp" "xfn_v2n7" (fr (15 11 "xjtbl_v2n7") (44 0 11 7) (4 0 7)) "missing jump-table metadata") ;; V2-N7: OOB jump-table load without op 60 dispatch rejected
+          ("quad-label" "xfn_v2n8" ;; V2-N8: op 47 quad-label naming a jump table rejected
+            ((0 "xfn_v2n8") (18 5) (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21) (47 "xjtbl_v2n8")) "quad-label data word names a non-entry code label or forbidden runtime label")) nil)
+      (list
+        ;; V2-N9: float immediate in mov-ri rejected
+        (list "v2-neg-float-imm-mov" nil
+          (xav-pol-dump "xfn_v2n9" 0
+            (list (list 0 "xfn_v2n9") (list 18 5) (list 1 5 4) (list 20 0)
+                  (list 4 0 1.5) (list 1 4 5) (list 19 5) (list 21)))
+          "invalid mov-ri operand/imm64")))))
 
 ;; Negative V2 Tier A/B allowlist, staged-array, NHR unwind, and inter-procedural provenance regressions.
 (def- xav-pol-neg-v2-policy-cases () -> list
-  (list
-    ;; V2-N10: --strict-unpriv rejects raw op 53 syscall
-    (list "v2-neg-strict-syscall" t
-      (xav-pol-dump "xfn_v2n10" 0
-        (list (list 0 "xfn_v2n10") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 39) (list 53) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden raw syscall under --strict-unpriv")
-    ;; V2-N11: --strict-unpriv rejects cross-unit closure lea-rip (std_xclo:write_file)
-    (list "v2-neg-strict-cross-xclo-lrip" t
-      (xav-pol-dump "xfn_v2n11" 0
-        (list (list 0 "xfn_v2n11") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 15 0 "std_xclo:write_file") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file")
-    ;; V2-N12: --strict-unpriv rejects bare unverified exported closure xclo:write_file
-    (list "v2-neg-strict-bare-xclo-lrip" t
-      (xav-pol-dump "xfn_v2n12" 0
-        (list (list 0 "xfn_v2n12") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 15 0 "xclo:write_file") (list 11 0 4) (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file")
-    ;; V2-N13: --strict-unpriv rejects cross-unit closure in op 47 quad-label
-    (list "v2-neg-strict-cross-xclo-quad" t
-      (xav-pol-dump "xfn_v2n13" 0
-        (list (list 0 "xfn_v2n13") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 47 "std_xclo:write_file")))
-      "quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file")
-    ;; V2-N14: --strict-unpriv rejects cross-unit mov-rrip (std_xq_1)
-    (list "v2-neg-strict-cross-rrip" t
-      (xav-pol-dump "xfn_v2n14" 0
-        (list (list 0 "xfn_v2n14") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 16 0 "std_xq_1") (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1")
-    ;; V2-N15: Tier A rejects raw-pointer rt_sha256_blocks_shani
-    (list "v2-neg-tierA-sha256-shani" nil
-      (xav-pol-dump "xfn_v2n15" 0
-        (list (list 0 "xfn_v2n15") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 4096) (list 4 6 8192) (list 4 2 1) (list 9 "rt_sha256_blocks_shani")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_sha256_blocks_shani")
-    ;; V2-N16: Tier A rejects internal ACR raw helper rt_acr_tcp_read_core
-    (list "v2-neg-tierA-acr-tcp-read-core" nil
-      (xav-pol-dump "xfn_v2n16" 0
-        (list (list 0 "xfn_v2n16") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 4096) (list 9 "rt_acr_tcp_read_core") (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_acr_tcp_read_core")
-    ;; V2-N17: Tier A rejects internal FFI raw helper rt_ffi_memcpy_raw
-    (list "v2-neg-tierA-ffi-memcpy-raw" nil
-      (xav-pol-dump "xfn_v2n17" 0
-        (list (list 0 "xfn_v2n17") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 4096) (list 4 6 8192) (list 4 2 8) (list 9 "rt_ffi_memcpy_raw")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_ffi_memcpy_raw")
-    ;; V2-N18: rt_b_error enforces staged-array window & provenance (no trap-label bypass)
-    (list "v2-neg-rt-b-error-staged" nil
-      (xav-pol-dump "xfn_v2n18" 0
-        (list (list 0 "xfn_v2n18") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 999999) (list 70 6 0) (list 9 "rt_b_error")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "is not a counted frame pointer for rt_b_error")
-    ;; V2-N19: noalloc variadic rt_b_fx_sub_v rejects staged-array base below allocated rsp
-    (list "v2-neg-staged-below-rsp" nil
-      (xav-pol-dump "xfn_v2n19" 0
-        (list (list 0 "xfn_v2n19") (list 18 5) (list 1 5 4) (list 20 1000)
-              (list 4 7 100) (list 14 6 5 -8000) (list 9 "rt_b_fx_sub_v")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "below allocated stack rsp for rt_b_fx_sub_v")
-    ;; V2-N20: staged-array rejects raw/uninit slot inside footprint
-    (list "v2-neg-staged-raw-slot" nil
-      (xav-pol-dump "xfn_v2n20" 1
-        (list (list 0 "xfn_v2n20") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
-              (list 4 0 1) (list 3 5 -16 0) (list 4 7 1) (list 14 6 5 -16) (list 9 "rt_b_fx_sub_v")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "contains raw/uninit slot for rt_b_fx_sub_v")
-    ;; V2-N21: 0-arg variadic call rejects frame pointer smuggled in base register
-    (list "v2-neg-staged-zero-cnt-frame" nil
-      (xav-pol-dump "xfn_v2n21" 1
-        (list (list 0 "xfn_v2n21") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8)
-              (list 142 5 -16 7) (list 4 7 0) (list 14 6 5 8) (list 9 "rt_b_vec")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "frame pointer passed in rsi to rt_b_vec")
-    ;; V2-N22: no-heap-regs function corrupting r12/r13 and unwinding via catch-ret tail rejected
-    (list "v2-neg-nhr-catch-ret-r12" nil
-      (xav-pol-dump "xfn_v2n22" 0
-        (list (list 0 "xfn_v2n22") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 32)
-              (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 4096) (list 4 13 8192)
-              (list 4 7 7) (list 4 2 7) (list 70 9 208) (list 10 9 0) (list 5 "e" "rt_unwind_return")
-              (list 4 11 2) (list 71 216 11) (list 2 10 9 16) (list 71 224 10)
-              (list 2 10 9 0) (list 71 208 10) (list 2 5 9 8) (list 2 4 9 16)
-              (list 2 11 9 24) (list 1 0 7) (list 60 11)))
-      "xfn_v2n22@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")
-    ;; V2-N23: 2-function TC pointer laundering across user call rejected
-    (list "v2-neg-user-call-tc-launder" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v2n23a" 0 80 t
-                (list (list 0 "xfn_v2n23a") (list 18 5) (list 1 5 4) (list 20 0)
-                      (list 70 7 0) (list 9 "xfn_v2n23b") (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v2n23b" 0 80 t
-                (list (list 0 "xfn_v2n23b") (list 4 0 0) (list 3 7 320 0) (list 4 0 7) (list 21)))))
-      "thread-context pointer passed in rdi to xfn_v2n23b")
-    ;; V2-N24: 2-function return-address frame pointer laundering across user call rejected
-    (list "v2-neg-user-call-frame-launder" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v2n24a" 0 80 t
-                (list (list 0 "xfn_v2n24a") (list 18 5) (list 1 5 4) (list 20 0)
-                      (list 14 7 5 8) (list 9 "xfn_v2n24b") (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v2n24b" 0 80 t
-                (list (list 0 "xfn_v2n24b") (list 4 0 0) (list 3 7 0 0) (list 4 0 7) (list 21)))))
-      "frame pointer passed in rdi to xfn_v2n24b")
-    ;; V2-N25: 2-function TC pointer laundering via return value rax rejected
-    (list "v2-neg-ret-tc-launder" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v2n25a" 0 80 t
-                (list (list 0 "xfn_v2n25a") (list 70 0 0) (list 21)))
-              (list "xfn_v2n25b" 0 80 t
-                (list (list 0 "xfn_v2n25b") (list 18 5) (list 1 5 4) (list 20 0)
-                      (list 9 "xfn_v2n25a") (list 4 6 0) (list 3 0 320 6) (list 4 0 7)
-                      (list 1 4 5) (list 19 5) (list 21)))))
-      "thread-context pointer passed in rax to <return>")
-    ;; V2-N26: 2-function TC pointer laundering via published MV return rdx rejected
-    (list "v2-neg-ret-mv-tc-launder" nil
-      (xav-pol-dump "xfn_v2n26" 0
-        (list (list 0 "xfn_v2n26") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 0 7) (list 70 2 0) (list 4 11 2) (list 71 216 11)
-              (list 14 11 5 16) (list 71 224 11) (list 1 4 5) (list 19 5) (list 21)))
-      "thread-context pointer passed in rdx to <mv-return>")
-    ;; V2-N27: caller dereferencing dead call-clobbered rdx after 1-value user call rejected
-    (list "v2-neg-clob-dead-rdx-deref" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v2n27a" 0 80 t
-                (list (list 0 "xfn_v2n27a") (list 18 5) (list 1 5 4) (list 20 0)
-                      (list 9 "xfn_v2n27b") (list 4 6 0) (list 3 2 320 6) (list 4 0 7)
-                      (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v2n27b" 0 80 t
-                (list (list 0 "xfn_v2n27b") (list 70 2 0) (list 4 0 7) (list 21)))))
-      "memory access through call-clobbered register rdx")
-    ;; V2-N28: caller spilling dead rsi to frame slot and reloading to dereference rejected
-    (list "v2-neg-clob-dead-spill-reload" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v2n28a" 0 80 t
-                (list (list 0 "xfn_v2n28a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-                      (list 9 "xfn_v2n28b") (list 3 5 -16 6) (list 2 10 5 -16) (list 4 7 0)
-                      (list 3 10 320 7) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v2n28b" 0 80 t
-                (list (list 0 "xfn_v2n28b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "memory access through call-clobbered register r10")))
+  (append
+    (xav-pol-neg-rows "v2-neg-" nil
+      '(("strict-syscall" t "xfn_v2n10" (fr (4 0 39) (53) (4 0 7)) "forbidden raw syscall under --strict-unpriv") ;; V2-N10: --strict-unpriv rejects raw op 53 syscall
+        ("strict-cross-xclo-lrip" t "xfn_v2n11" ;; V2-N11: --strict-unpriv rejects cross-unit closure lea-rip (std_xclo:write_file)
+          (fr (15 0 "std_xclo:write_file") (11 0 4)) "forbidden cross-unit lea-rip under --strict-unpriv: std_xclo:write_file")
+        ("strict-bare-xclo-lrip" t "xfn_v2n12" ;; V2-N12: --strict-unpriv rejects bare unverified exported closure xclo:write_file
+          (fr (15 0 "xclo:write_file") (11 0 4)) "forbidden cross-unit lea-rip under --strict-unpriv: xclo:write_file")
+        ("strict-cross-xclo-quad" t "xfn_v2n13" ;; V2-N13: --strict-unpriv rejects cross-unit closure in op 47 quad-label
+          ((0 "xfn_v2n13") (18 5) (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21) (47 "std_xclo:write_file")) "quad-label data word names a non-entry code label or forbidden runtime label: std_xclo:write_file")
+        ("strict-cross-rrip" t "xfn_v2n14" (fr (16 0 "std_xq_1")) "forbidden cross-unit mov-rrip under --strict-unpriv: std_xq_1") ;; V2-N14: --strict-unpriv rejects cross-unit mov-rrip (std_xq_1)
+        ("tierA-sha256-shani" "xfn_v2n15" ;; V2-N15: Tier A rejects raw-pointer rt_sha256_blocks_shani
+          (fr (4 7 4096) (4 6 8192) (4 2 1) (9 "rt_sha256_blocks_shani")) "non-user-callable runtime routine: rt_sha256_blocks_shani")
+        ("tierA-acr-tcp-read-core" "xfn_v2n16" ;; V2-N16: Tier A rejects internal ACR raw helper rt_acr_tcp_read_core
+          (fr (4 7 4096) (9 "rt_acr_tcp_read_core")) "non-user-callable runtime routine: rt_acr_tcp_read_core")
+        ("tierA-ffi-memcpy-raw" "xfn_v2n17" ;; V2-N17: Tier A rejects internal FFI raw helper rt_ffi_memcpy_raw
+          (fr (4 7 4096) (4 6 8192) (4 2 8) (9 "rt_ffi_memcpy_raw")) "non-user-callable runtime routine: rt_ffi_memcpy_raw")
+        ("rt-b-error-staged" "xfn_v2n18" (fr (4 7 999999) (70 6 0) (9 "rt_b_error")) "is not a counted frame pointer for rt_b_error") ;; V2-N18: rt_b_error enforces staged-array window & provenance (no trap-label bypass)
+        ("staged-below-rsp" "xfn_v2n19" ;; V2-N19: noalloc variadic rt_b_fx_sub_v rejects staged-array base below allocated rsp
+          ((18 5) (1 5 4) (20 1000) (4 7 100) (14 6 5 -8000) (9 "rt_b_fx_sub_v") (1 4 5) (19 5)) "below allocated stack rsp for rt_b_fx_sub_v")
+        ("staged-raw-slot" "xfn_v2n20" 1 ;; V2-N20: staged-array rejects raw/uninit slot inside footprint
+          (fr1 (12 4 8) (4 0 1) (3 5 -16 0) (4 7 1) (14 6 5 -16) (9 "rt_b_fx_sub_v")) "contains raw/uninit slot for rt_b_fx_sub_v")
+        ("staged-zero-cnt-frame" "xfn_v2n21" 1 ;; V2-N21: 0-arg variadic call rejects frame pointer smuggled in base register
+          (fr1 (12 4 8) (142 5 -16 7) (4 7 0) (14 6 5 8) (9 "rt_b_vec")) "frame pointer passed in rsi to rt_b_vec")
+        ("nhr-catch-ret-r12" "xfn_v2n22" ;; V2-N22: no-heap-regs function corrupting r12/r13 and unwinding via catch-ret tail rejected
+          ((0 "xfn_v2n22") (18 5) (1 5 4) (20 1515870755) (12 4 32) (3 5 -16 12) (3 5 -24 13) (4 12 4096) (4 13 8192) (4 7 7) (4 2 7)
+           (70 9 208) (10 9 0) (5 "e" "rt_unwind_return") (4 11 2) (71 216 11) (2 10 9 16) (71 224 10) (2 10 9 0) (71 208 10) (2 5 9 8)
+           (2 4 9 16) (2 11 9 24) (1 0 7) (60 11)) "xfn_v2n22@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")) nil)
+    (append
+      (xav-pol-mneg-rows "v2-neg-" nil
+        '(("user-call-tc-launder" ;; V2-N23: 2-function TC pointer laundering across user call rejected
+            (("xfn_v2n23a" (fr (70 7 0) (9 "xfn_v2n23b"))) ("xfn_v2n23b" ((4 0 0) (3 7 320 0) (4 0 7))))
+            "thread-context pointer passed in rdi to xfn_v2n23b")
+          ("user-call-frame-launder" ;; V2-N24: 2-function return-address frame pointer laundering across user call rejected
+            (("xfn_v2n24a" (fr (14 7 5 8) (9 "xfn_v2n24b"))) ("xfn_v2n24b" ((4 0 0) (3 7 0 0) (4 0 7)))) "frame pointer passed in rdi to xfn_v2n24b")
+          ("ret-tc-launder" ;; V2-N25: 2-function TC pointer laundering via return value rax rejected
+            (("xfn_v2n25a" ((70 0 0))) ("xfn_v2n25b" (fr (9 "xfn_v2n25a") (4 6 0) (3 0 320 6) (4 0 7))))
+            "thread-context pointer passed in rax to <return>")) nil)
+      (append
+        (list
+          ;; V2-N26: 2-function TC pointer laundering via published MV return rdx rejected
+          (list "v2-neg-ret-mv-tc-launder" nil
+            (xav-pol-dump "xfn_v2n26" 0
+              (list (list 0 "xfn_v2n26") (list 18 5) (list 1 5 4) (list 20 0)
+                    (list 4 0 7) (list 70 2 0) (list 4 11 2) (list 71 216 11)
+                    (list 14 11 5 16) (list 71 224 11) (list 1 4 5) (list 19 5) (list 21)))
+            "thread-context pointer passed in rdx to <mv-return>"))
+        (xav-pol-mneg-rows "v2-neg-clob-dead-" nil
+          '(("rdx-deref" ;; V2-N27: caller dereferencing dead call-clobbered rdx after 1-value user call rejected
+              (("xfn_v2n27a" (fr (9 "xfn_v2n27b") (4 6 0) (3 2 320 6) (4 0 7))) ("xfn_v2n27b" ((70 2 0) (4 0 7))))
+              "memory access through call-clobbered register rdx")
+            ("spill-reload" ;; V2-N28: caller spilling dead rsi to frame slot and reloading to dereference rejected
+              (("xfn_v2n28a" (fr (12 4 16) (9 "xfn_v2n28b") (3 5 -16 6) (2 10 5 -16) (4 7 0) (3 10 320 7) (4 0 7)))
+               ("xfn_v2n28b" ((70 6 0) (4 0 7)))) "memory access through call-clobbered register r10")) nil)))))
 
 ;; Build a chain of `n` functions `xfn_v3c<i>` (i = 0..n-1, caller first) where each calls the next and the last
 ;; reads rsi on entry, so rsi is live into `xfn_v3c0` only through n - 1 inter-procedural propagation steps.
@@ -746,208 +636,124 @@
 
 ;; Positive Opus review regressions: dead call-clobbered registers a tail callee never reads may be forwarded.
 (def- xav-pol-pos-v3-cases () -> list
-  (list
-    ;; V3-P1: rt_tail_guard forwards a dead rsi to a callee that reads only rdi
-    (list "v3-pos-tg-dead-unread" t
-      (xav-pol-fns-dump
-        (list (list "xfn_v3p1a" 0 80 t
-                (list (list 0 "xfn_v3p1a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p1h")
-                      (list 1 4 5) (list 19 5) (list 4 7 7) (list 15 11 "xfn_v3p1g") (list 7 "rt_tail_guard")))
-              (list "xfn_v3p1h" 0 80 t (list (list 0 "xfn_v3p1h") (list 70 6 0) (list 4 0 7) (list 21)))
-              (list "xfn_v3p1g" 0 80 t (list (list 0 "xfn_v3p1g") (list 1 0 7) (list 21))))))
-    ;; V3-P2: a direct tail jump forwards dead registers its callee never reads
-    (list "v3-pos-tailjmp-dead-unread" t
-      (xav-pol-fns-dump
-        (list (list "xfn_v3p2a" 0 80 t
-                (list (list 0 "xfn_v3p2a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p2h")
-                      (list 1 4 5) (list 19 5) (list 4 7 7) (list 7 "xfn_v3p2g")))
-              (list "xfn_v3p2h" 0 80 t (list (list 0 "xfn_v3p2h") (list 70 6 0) (list 70 1 0) (list 4 0 7) (list 21)))
-              (list "xfn_v3p2g" 0 80 t (list (list 0 "xfn_v3p2g") (list 1 0 7) (list 21))))))
-    ;; V3-P3: a closure call behind the tag-4 and exact arity guards (load, cmp, jne) takes only its proven arguments, so a dead
-    ;; rsi may reach its caller's call site
-    (list "v3-pos-clo-arity-guarded" t
-      (xav-pol-fns-dump
-        (list (list "xfn_v3p3a" 0 80 t
-                (list (list 0 "xfn_v3p3a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p3h")
-                      (list 4 7 7) (list 9 "xfn_v3p3f") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3p3h" 0 80 t (list (list 0 "xfn_v3p3h") (list 70 6 0) (list 4 0 7) (list 21)))
-              (list "xfn_v3p3f" 0 80 t
-                (list (list 0 "xfn_v3p3f") (list 18 5) (list 1 5 4) (list 20 0) (list 14 10 7 -4) (list 13 10 7)
-                      (list 5 "ne" "rt_type_err") (list 2 10 7 12) (list 10 10 0)
-                      (list 5 "ne" "rt_type_err") (list 1 10 7) (list 2 0 10 4) (list 59 0) (list 4 0 7) (list 1 4 5)
-                      (list 19 5) (list 21))))))
-    ;; V3-P4: Tier A allows an exact compiler-emitted FFI entrypoint
-    (list "v3-pos-ffi-allowlisted" nil
-      (xav-pol-dump "xfn_v3p4" 0
-        (list (list 0 "xfn_v3p4") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_null_ptr") (list 1 4 5)
-              (list 19 5) (list 21))))
-    ;; V3-P5: exact SysV GPR arity for rt_ffi_read_u8 (2) & rt_ffi_write_u8 (3) allows dead unused arg regs (rdx/rcx/r8)
-    (list "v3-pos-ffi-exact-arity-dead-unused" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3p5" 0 80 t
-                (list (list 0 "xfn_v3p5") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p5h")
-                      (list 4 7 0) (list 4 6 0) (list 9 "rt_ffi_read_u8")
-                      (list 4 7 0) (list 4 6 0) (list 4 2 0) (list 9 "rt_ffi_write_u8")
-                      (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3p5h" 0 80 t
-                (list (list 0 "xfn_v3p5h") (list 70 6 0) (list 70 2 0) (list 70 1 0) (list 70 8 0)
-                      (list 4 0 7) (list 21))))))
-    ;; V3-P6: exact GPR arity 1 for the IEEE-754 bit casts rt_b_f64_to_bits & rt_b_bits_to_f64 allows dead unused
-    ;; argument registers (rsi..r9), so a `def-` wrapper of `f64->bits` called twice verifies
-    (list "v3-pos-bitcast-exact-arity-dead-unused" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3p6" 0 80 t
-                (list (list 0 "xfn_v3p6") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3p6h")
-                      (list 4 7 0) (list 9 "rt_b_f64_to_bits") (list 4 7 0) (list 9 "rt_b_bits_to_f64")
-                      (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3p6h" 0 80 t
-                (list (list 0 "xfn_v3p6h") (list 70 6 0) (list 70 2 0) (list 70 1 0) (list 70 8 0) (list 70 9 0)
-                      (list 4 0 7) (list 21))))))))
+  (append
+    (xav-pol-mpos-rows "v3-pos-" t
+      '(("tg-dead-unread" ;; V3-P1: rt_tail_guard forwards a dead rsi to a callee that reads only rdi
+          (("xfn_v3p1a" ((0 "xfn_v3p1a") (18 5) (1 5 4) (20 0) (4 7 7) (9 "xfn_v3p1h") (1 4 5) (19 5) (4 7 7) (15 11 "xfn_v3p1g") (7 "rt_tail_guard")))
+           ("xfn_v3p1h" ((70 6 0) (4 0 7)))
+           ("xfn_v3p1g" ((1 0 7)))))
+        ("tailjmp-dead-unread" ;; V3-P2: a direct tail jump forwards dead registers its callee never reads
+          (("xfn_v3p2a" ((0 "xfn_v3p2a") (18 5) (1 5 4) (20 0) (4 7 7) (9 "xfn_v3p2h") (1 4 5) (19 5) (4 7 7) (7 "xfn_v3p2g")))
+           ("xfn_v3p2h" ((70 6 0) (70 1 0) (4 0 7)))
+           ("xfn_v3p2g" ((1 0 7)))))
+        ("clo-arity-guarded" ;; V3-P3: a closure call behind the tag-4 and exact arity guards (load, cmp, jne) takes only its proven arguments, so a dead rsi may reach its caller's call site
+          (("xfn_v3p3a" (fr (4 7 7) (9 "xfn_v3p3h") (4 7 7) (9 "xfn_v3p3f") (4 0 7)))
+           ("xfn_v3p3h" ((70 6 0) (4 0 7)))
+           ("xfn_v3p3f" (fr (14 10 7 -4) (13 10 7) (5 "ne" "rt_type_err") (2 10 7 12) (10 10 0) (5 "ne" "rt_type_err") (1 10 7) (2 0 10 4)
+                         (59 0) (4 0 7)))))) nil)
+    (append
+      (list
+        ;; V3-P4: Tier A allows an exact compiler-emitted FFI entrypoint
+        (list "v3-pos-ffi-allowlisted" nil
+          (xav-pol-dump "xfn_v3p4" 0
+            (list (list 0 "xfn_v3p4") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_null_ptr") (list 1 4 5)
+                  (list 19 5) (list 21)))))
+      (xav-pol-mpos-rows "v3-pos-" nil
+        '(("ffi-exact-arity-dead-unused" ;; V3-P5: exact SysV GPR arity for rt_ffi_read_u8 (2) & rt_ffi_write_u8 (3) allows dead unused arg regs (rdx/rcx/r8)
+            (("xfn_v3p5" (fr (4 7 7) (9 "xfn_v3p5h") (4 7 0) (4 6 0) (9 "rt_ffi_read_u8") (4 7 0) (4 6 0) (4 2 0) (9 "rt_ffi_write_u8") (4 0 0)))
+             ("xfn_v3p5h" ((70 6 0) (70 2 0) (70 1 0) (70 8 0) (4 0 7)))))
+          ("bitcast-exact-arity-dead-unused" ;; V3-P6: exact GPR arity 1 for the IEEE-754 bit casts rt_b_f64_to_bits & rt_b_bits_to_f64 allows dead unused argument registers (rsi..r9), so a `def-` wrapper of `f64->bits` called twice verifies
+            (("xfn_v3p6" (fr (4 7 7) (9 "xfn_v3p6h") (4 7 0) (9 "rt_b_f64_to_bits") (4 7 0) (9 "rt_b_bits_to_f64") (4 0 0)))
+             ("xfn_v3p6h" ((70 6 0) (70 2 0) (70 1 0) (70 8 0) (70 9 0) (4 0 7)))))) nil))))
 
 ;; Negative Opus review regressions over the ported V2 soundness fixes (holes left open by the original port).
 (def- xav-pol-neg-v3-cases () -> list
-  (list
-    ;; V3-N1: rt_b_bytes_xxh64 takes 4 arguments (s, start, end, seed), so a TC pointer in rcx is an argument
-    (list "v3-neg-arity-xxh64-rcx" nil
-      (xav-pol-dump "xfn_v3n1" 0
-        (list (list 0 "xfn_v3n1") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 4 6 7) (list 4 2 7)
-              (list 70 1 0) (list 9 "rt_b_bytes_xxh64") (list 1 4 5) (list 19 5) (list 21)))
-      "thread-context pointer passed in rcx to rt_b_bytes_xxh64")
-    ;; V3-N2: a spill feeding a trap block that reloads it through rsp and stores through it is a use of rdi
-    (list "v3-neg-trap-leaf-rsp-reload" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n2a" 0 80 t
-                (list (list 0 "xfn_v3n2a") (list 18 5) (list 1 5 4) (list 20 0) (list 70 7 0) (list 9 "xfn_v3n2b")
-                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n2b" 1 80 t
-                (list (list 0 "xfn_v3n2b") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
-                      (list 7 ".Lv3n2") (list 0 ".Lv3n2") (list 2 0 4 0) (list 3 0 0 0) (list 9 "rt_type_err")))))
-      "thread-context pointer passed in rdi to xfn_v3n2b")
-    ;; V3-N3: rsi stays live into the head of a 20-function call chain whose last function reads it
-    (list "v3-neg-long-chain-liveness" nil
-      (xav-pol-fns-dump
-        (cons (list "xfn_v3n3" 0 80 t
-                (list (list 0 "xfn_v3n3") (list 18 5) (list 1 5 4) (list 20 0) (list 70 6 0) (list 9 "xfn_v3c0")
-                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (xav-pol-v3-chain 19 20 nil)))
-      "thread-context pointer passed in rsi to xfn_v3c0")
-    ;; V3-N4: an indirect tail jump proves no multi-value count, so the caller may not read rdx after the call (the
-    ;; jump sets r10 first, so xfn_v3n4b is no closure body a direct call may not enter)
-    (list "v3-neg-mvmin-indirect-tail" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n4a" 0 80 t
-                (list (list 0 "xfn_v3n4a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 0) (list 9 "xfn_v3n4b")
-                      (list 1 0 2) (list 150 224 0) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n4b" 0 80 t
-                (list (list 0 "xfn_v3n4b") (list 18 5) (list 1 5 4) (list 20 0) (list 10 7 0) (list 5 "e" ".Lv3n4")
-                      (list 4 0 8) (list 4 2 16) (list 4 11 2) (list 71 216 11) (list 14 11 5 16) (list 71 224 11)
-                      (list 1 4 5) (list 19 5) (list 21)
-                      (list 0 ".Lv3n4") (list 1 4 5) (list 19 5) (list 2 11 7 8) (list 4 10 7) (list 60 11)))))
-      "call-clobbered register passed in rax to <return>")
-    ;; V3-N5: a multi-value publication followed by a call cannot reach `ret` (the callee leaves rdx garbage)
-    (list "v3-neg-mv-publish-then-call" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n5a" 0 80 t
-                (list (list 0 "xfn_v3n5a") (list 18 5) (list 1 5 4) (list 20 0)
-                      (list 4 0 8) (list 4 2 16) (list 4 11 2) (list 71 216 11) (list 14 11 5 16) (list 71 224 11)
-                      (list 9 "xfn_v3n5b") (list 4 0 8) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n5b" 0 80 t (list (list 0 "xfn_v3n5b") (list 4 0 7) (list 21)))))
-      "call-clobbered register returned via published MV return")
-    ;; V3-N6: rt_unwind_return may not deliver a dead rdi left by a user callee
-    (list "v3-neg-unwind-deliver-dead-rdi" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n6a" 0 80 t
-                (list (list 0 "xfn_v3n6a") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "xfn_v3n6b")
-                      (list 1 4 5) (list 19 5) (list 7 "rt_unwind_return")))
-              (list "xfn_v3n6b" 0 80 t (list (list 0 "xfn_v3n6b") (list 70 7 0) (list 4 0 7) (list 21)))))
-      "catch-return value rdi is a call-clobbered dead register")
-    ;; V3-N7: a catch handler entered from a runtime trap may not dereference the rsi the unwinder left
-    (list "v3-neg-handler-dead-rsi" nil
-      (xav-pol-dump "xfn_v3n7" 0
-        (append (list (list 0 "xfn_v3n7") (list 18 5) (list 1 5 4) (list 20 0))
-                (append (xav-amir-catch-enter-seq 12 9 11)
-                        (list (list 4 7 7) (list 4 6 7) (list 9 "rt_type_err") (list 0 12) (list 2 0 6 0)
-                              (list 9 "rt_type_err")))))
-      "memory access through call-clobbered register rsi")
-    ;; V3-N8: rt_tail_guard may not forward a dead rsi its user tail callee reads
-    (list "v3-neg-tg-forward-dead" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n8a" 0 80 t
-                (list (list 0 "xfn_v3n8a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3n8h")
-                      (list 1 4 5) (list 19 5) (list 4 7 7) (list 15 11 "xfn_v3n8g") (list 7 "rt_tail_guard")))
-              (list "xfn_v3n8h" 0 80 t (list (list 0 "xfn_v3n8h") (list 70 6 0) (list 4 0 7) (list 21)))
-              (list "xfn_v3n8g" 0 80 t (list (list 0 "xfn_v3n8g") (list 1 0 6) (list 21)))))
-      "call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g")
-    ;; V3-N9: rep movs may not take a dead count in rcx
-    (list "v3-neg-rep-movs-dead-rcx" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n9a" 0 80 t
-                (list (list 0 "xfn_v3n9a") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "xfn_v3n9b")
-                      (list 4 6 4096) (list 4 7 8192) (list 54) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n9b" 0 80 t (list (list 0 "xfn_v3n9b") (list 4 0 7) (list 21)))))
-      "rep movs through call-clobbered rcx/rsi/rdi")
-    ;; V3-N10: a byte reload of a call-clobbered spill could rebuild the dead value unmarked
-    (list "v3-neg-clob-partial-reload" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n10a" 0 80 t
-                (list (list 0 "xfn_v3n10a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16) (list 9 "xfn_v3n10b")
-                      (list 3 5 -16 6) (list 38 0 5 -16) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n10b" 0 80 t (list (list 0 "xfn_v3n10b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "partial, vector or atomic access to a call-clobbered spill slot")
-    ;; V3-N11: xchg loads the spilled dead value into a register without the dead mark
-    (list "v3-neg-clob-xchg-reload" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n11a" 0 80 t
-                (list (list 0 "xfn_v3n11a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16) (list 9 "xfn_v3n11b")
-                      (list 3 5 -16 6) (list 4 0 7) (list 73 5 -16 0) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n11b" 0 80 t (list (list 0 "xfn_v3n11b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "partial, vector or atomic access to a call-clobbered spill slot")
-    ;; V3-N12: an arity load and compare with no guarding branch proves nothing: the closure may read all six arguments
-    (list "v3-neg-clo-arity-unguarded" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n12a" 0 80 t
-                (list (list 0 "xfn_v3n12a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 70 6 0)
-                      (list 9 "xfn_v3n12f") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n12f" 0 80 t
-                (list (list 0 "xfn_v3n12f") (list 18 5) (list 1 5 4) (list 20 0) (list 2 10 7 12) (list 10 10 0)
-                      (list 2 0 7 4) (list 59 0) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))))
-      "thread-context pointer passed in rsi to xfn_v3n12f")
-    ;; V3-N13: a gs:[216] count write closer to `ret` than the proven one withdraws the static multi-value proof
-    (list "v3-neg-mv-count-overwritten" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n13a" 0 80 t
-                (list (list 0 "xfn_v3n13a") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "xfn_v3n13b")
-                      (list 4 6 0) (list 3 2 320 6) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n13b" 0 80 t
-                (list (list 0 "xfn_v3n13b") (list 18 5) (list 1 5 4) (list 20 0) (list 4 0 8) (list 70 2 0)
-                      (list 4 1 16) (list 4 8 16) (list 150 216 4) (list 14 11 5 16) (list 71 224 11) (list 150 216 1)
-                      (list 1 4 5) (list 19 5) (list 21)))))
-      "memory access through call-clobbered register rdx")
-    ;; V3-N14: Tier A rejects an internal `rt_ffi_*` helper the compiler never emits directly
-    (list "v3-neg-ffi-not-allowlisted" nil
-      (xav-pol-dump "xfn_v3n14" 0
-        (list (list 0 "xfn_v3n14") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_trap_msg") (list 1 4 5)
-              (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_ffi_trap_msg")
-    ;; V3-N15: dead call-clobbered live argument register (rsi) to rt_ffi_read_u8 (arity 2) is still rejected
-    (list "v3-neg-ffi-dead-live-arg" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n15" 0 80 t
-                (list (list 0 "xfn_v3n15") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3n15h")
-                      (list 4 7 0) (list 9 "rt_ffi_read_u8") (list 4 0 0) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_v3n15h" 0 80 t
-                (list (list 0 "xfn_v3n15h") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "call-clobbered register passed in rsi to rt_ffi_read_u8")
-    ;; V3-N16: rt_b_f64_vec_dot_sel takes 3 arguments, so a dead call-clobbered rdx is an argument (an `rt_b_f64_*`
-    ;; prefix default of 2 would never check it)
-    (list "v3-neg-arity-dot-sel-dead-rdx" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_v3n16" 0 80 t
-                (list (list 0 "xfn_v3n16") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_v3n16h")
-                      (list 4 7 0) (list 4 6 0) (list 9 "rt_b_f64_vec_dot_sel") (list 4 0 0) (list 1 4 5) (list 19 5)
-                      (list 21)))
-              (list "xfn_v3n16h" 0 80 t (list (list 0 "xfn_v3n16h") (list 70 2 0) (list 4 0 7) (list 21)))))
-      "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")))
+  (append
+    (list
+      ;; V3-N1: rt_b_bytes_xxh64 takes 4 arguments (s, start, end, seed), so a TC pointer in rcx is an argument
+      (list "v3-neg-arity-xxh64-rcx" nil
+        (xav-pol-dump "xfn_v3n1" 0
+          (list (list 0 "xfn_v3n1") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 4 6 7) (list 4 2 7)
+                (list 70 1 0) (list 9 "rt_b_bytes_xxh64") (list 1 4 5) (list 19 5) (list 21)))
+        "thread-context pointer passed in rcx to rt_b_bytes_xxh64")
+      ;; V3-N2: a spill feeding a trap block that reloads it through rsp and stores through it is a use of rdi
+      (list "v3-neg-trap-leaf-rsp-reload" nil
+        (xav-pol-fns-dump
+          (list (list "xfn_v3n2a" 0 80 t
+                  (list (list 0 "xfn_v3n2a") (list 18 5) (list 1 5 4) (list 20 0) (list 70 7 0) (list 9 "xfn_v3n2b")
+                        (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_v3n2b" 1 80 t
+                  (list (list 0 "xfn_v3n2b") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
+                        (list 7 ".Lv3n2") (list 0 ".Lv3n2") (list 2 0 4 0) (list 3 0 0 0) (list 9 "rt_type_err")))))
+        "thread-context pointer passed in rdi to xfn_v3n2b")
+      ;; V3-N3: rsi stays live into the head of a 20-function call chain whose last function reads it
+      (list "v3-neg-long-chain-liveness" nil
+        (xav-pol-fns-dump
+          (cons (list "xfn_v3n3" 0 80 t
+                  (list (list 0 "xfn_v3n3") (list 18 5) (list 1 5 4) (list 20 0) (list 70 6 0) (list 9 "xfn_v3c0")
+                        (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+                (xav-pol-v3-chain 19 20 nil)))
+        "thread-context pointer passed in rsi to xfn_v3c0"))
+    (append
+      (xav-pol-mneg-rows "v3-neg-" nil
+        '(("mvmin-indirect-tail" ;; V3-N4: an indirect tail jump proves no multi-value count, so the caller may not read rdx after the call (the jump sets r10 first, so xfn_v3n4b is no closure body a direct call may not enter)
+            (("xfn_v3n4a" (fr (4 7 0) (9 "xfn_v3n4b") (1 0 2) (150 224 0)))
+             ("xfn_v3n4b" ((0 "xfn_v3n4b") (18 5) (1 5 4) (20 0) (10 7 0) (5 "e" ".Lv3n4") (4 0 8) (4 2 16) (4 11 2) (71 216 11)
+                           (14 11 5 16) (71 224 11) (1 4 5) (19 5) (21) (0 ".Lv3n4") (1 4 5) (19 5) (2 11 7 8) (4 10 7) (60 11))))
+            "call-clobbered register passed in rax to <return>")
+          ("mv-publish-then-call" ;; V3-N5: a multi-value publication followed by a call cannot reach `ret` (the callee leaves rdx garbage)
+            (("xfn_v3n5a" (fr (4 0 8) (4 2 16) (4 11 2) (71 216 11) (14 11 5 16) (71 224 11) (9 "xfn_v3n5b") (4 0 8)))
+             ("xfn_v3n5b" ((4 0 7)))) "call-clobbered register returned via published MV return")
+          ("unwind-deliver-dead-rdi" ;; V3-N6: rt_unwind_return may not deliver a dead rdi left by a user callee
+            (("xfn_v3n6a" ((0 "xfn_v3n6a") (18 5) (1 5 4) (20 0) (9 "xfn_v3n6b") (1 4 5) (19 5) (7 "rt_unwind_return")))
+             ("xfn_v3n6b" ((70 7 0) (4 0 7)))) "catch-return value rdi is a call-clobbered dead register")) nil)
+      (append
+        (list
+          ;; V3-N7: a catch handler entered from a runtime trap may not dereference the rsi the unwinder left
+          (list "v3-neg-handler-dead-rsi" nil
+            (xav-pol-dump "xfn_v3n7" 0
+              (append (list (list 0 "xfn_v3n7") (list 18 5) (list 1 5 4) (list 20 0))
+                      (append (xav-amir-catch-enter-seq 12 9 11)
+                              (list (list 4 7 7) (list 4 6 7) (list 9 "rt_type_err") (list 0 12) (list 2 0 6 0)
+                                    (list 9 "rt_type_err")))))
+            "memory access through call-clobbered register rsi"))
+        (append
+          (xav-pol-mneg-rows "v3-neg-" nil
+            '(("tg-forward-dead" ;; V3-N8: rt_tail_guard may not forward a dead rsi its user tail callee reads
+                (("xfn_v3n8a" ((0 "xfn_v3n8a") (18 5) (1 5 4) (20 0) (4 7 7) (9 "xfn_v3n8h") (1 4 5) (19 5) (4 7 7) (15 11 "xfn_v3n8g") (7 "rt_tail_guard")))
+                 ("xfn_v3n8h" ((70 6 0) (4 0 7)))
+                 ("xfn_v3n8g" ((1 0 6)))) "call-clobbered register rsi forwarded through rt_tail_guard to xfn_v3n8g")
+              ("rep-movs-dead-rcx" ;; V3-N9: rep movs may not take a dead count in rcx
+                (("xfn_v3n9a" (fr (9 "xfn_v3n9b") (4 6 4096) (4 7 8192) (54) (4 0 7))) ("xfn_v3n9b" ((4 0 7))))
+                "rep movs through call-clobbered rcx/rsi/rdi")
+              ("clob-partial-reload" ;; V3-N10: a byte reload of a call-clobbered spill could rebuild the dead value unmarked
+                (("xfn_v3n10a" (fr (12 4 16) (9 "xfn_v3n10b") (3 5 -16 6) (38 0 5 -16) (4 0 7))) ("xfn_v3n10b" ((70 6 0) (4 0 7))))
+                "partial, vector or atomic access to a call-clobbered spill slot")
+              ("clob-xchg-reload" ;; V3-N11: xchg loads the spilled dead value into a register without the dead mark
+                (("xfn_v3n11a" (fr (12 4 16) (9 "xfn_v3n11b") (3 5 -16 6) (4 0 7) (73 5 -16 0) (4 0 7))) ("xfn_v3n11b" ((70 6 0) (4 0 7))))
+                "partial, vector or atomic access to a call-clobbered spill slot")
+              ("clo-arity-unguarded" ;; V3-N12: an arity load and compare with no guarding branch proves nothing: the closure may read all six arguments
+                (("xfn_v3n12a" (fr (4 7 7) (70 6 0) (9 "xfn_v3n12f") (4 0 7)))
+                 ("xfn_v3n12f" (fr (2 10 7 12) (10 10 0) (2 0 7 4) (59 0) (4 0 7)))) "thread-context pointer passed in rsi to xfn_v3n12f")
+              ("mv-count-overwritten" ;; V3-N13: a gs:[216] count write closer to `ret` than the proven one withdraws the static multi-value proof
+                (("xfn_v3n13a" (fr (9 "xfn_v3n13b") (4 6 0) (3 2 320 6) (4 0 7)))
+                 ("xfn_v3n13b" (fr (4 0 8) (70 2 0) (4 1 16) (4 8 16) (150 216 4) (14 11 5 16) (71 224 11) (150 216 1))))
+                "memory access through call-clobbered register rdx")) nil)
+          (append
+            (list
+              ;; V3-N14: Tier A rejects an internal `rt_ffi_*` helper the compiler never emits directly
+              (list "v3-neg-ffi-not-allowlisted" nil
+                (xav-pol-dump "xfn_v3n14" 0
+                  (list (list 0 "xfn_v3n14") (list 18 5) (list 1 5 4) (list 20 0) (list 9 "rt_ffi_trap_msg") (list 1 4 5)
+                        (list 19 5) (list 21)))
+                "non-user-callable runtime routine: rt_ffi_trap_msg"))
+            (xav-pol-mneg-rows "v3-neg-" nil
+              '(("ffi-dead-live-arg" ;; V3-N15: dead call-clobbered live argument register (rsi) to rt_ffi_read_u8 (arity 2) is still rejected
+                  (("xfn_v3n15" (fr (4 7 7) (9 "xfn_v3n15h") (4 7 0) (9 "rt_ffi_read_u8") (4 0 0))) ("xfn_v3n15h" ((70 6 0) (4 0 7))))
+                  "call-clobbered register passed in rsi to rt_ffi_read_u8")
+                ("arity-dot-sel-dead-rdx" ;; V3-N16: rt_b_f64_vec_dot_sel takes 3 arguments, so a dead call-clobbered rdx is an argument (an `rt_b_f64_*` prefix default of 2 would never check it)
+                  (("xfn_v3n16" (fr (4 7 7) (9 "xfn_v3n16h") (4 7 0) (4 6 0) (9 "rt_b_f64_vec_dot_sel") (4 0 0)))
+                   ("xfn_v3n16h" ((70 2 0) (4 0 7)))) "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")) nil)))))))
 
 ;;; ---- Deterministic Adversarial MIR Property Fuzzer (5 Families, 160 Seeds) ----
 
@@ -1168,50 +974,30 @@
 ;; Positive regressions for exact arity-1 runtime routines previously over-checked (f64_to_bits, bits_to_f64,
 ;; sys_random_bytes).
 (def- xav-pol-pos-arity-cases () -> list
-  (list
-    (list "arity-pos-f64-to-bits-1" t
-      (xav-pol-fns-dump
-        (list (list "xfn_artp1" 0 80 t
-                (list (list 0 "xfn_artp1") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artp1h")
-                      (list 4 7 7) (list 9 "rt_b_f64_to_bits") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_artp1h" 0 80 t (list (list 0 "xfn_artp1h") (list 70 6 0) (list 4 0 7) (list 21))))))
-    (list "arity-pos-bits-to-f64-1" t
-      (xav-pol-fns-dump
-        (list (list "xfn_artp2" 0 80 t
-                (list (list 0 "xfn_artp2") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artp2h")
-                      (list 4 7 7) (list 9 "rt_b_bits_to_f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_artp2h" 0 80 t (list (list 0 "xfn_artp2h") (list 70 6 0) (list 70 8 0) (list 4 0 7) (list 21))))))
-    (list "arity-pos-sys-random-bytes-1" nil
-      (xav-pol-fns-dump
-        (list (list "xfn_artp3" 0 80 t
-                (list (list 0 "xfn_artp3") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artp3h")
-                      (list 4 7 7) (list 9 "rt_b_sys_random_bytes") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_artp3h" 0 80 t (list (list 0 "xfn_artp3h") (list 70 1 0) (list 4 0 7) (list 21))))))))
+  (xav-pol-mpos-rows "arity-pos-" t
+    '(("f64-to-bits-1"
+        (("xfn_artp1" (fr (4 7 7) (9 "xfn_artp1h") (4 7 7) (9 "rt_b_f64_to_bits") (4 0 7))) ("xfn_artp1h" ((70 6 0) (4 0 7)))))
+      ("bits-to-f64-1"
+        (("xfn_artp2" (fr (4 7 7) (9 "xfn_artp2h") (4 7 7) (9 "rt_b_bits_to_f64") (4 0 7))) ("xfn_artp2h" ((70 6 0) (70 8 0) (4 0 7)))))
+      ("sys-random-bytes-1" nil
+        (("xfn_artp3" (fr (4 7 7) (9 "xfn_artp3h") (4 7 7) (9 "rt_b_sys_random_bytes") (4 0 7))) ("xfn_artp3h" ((70 1 0) (4 0 7)))))) nil))
 
 ;; Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards.
 (def- xav-pol-neg-arity-cases () -> list
-  (list
-    (list "arity-neg-strbuf-push-slice-arg4-frame" t
-      (xav-pol-dump "xfn_artn1" 0
-        (list (list 0 "xfn_artn1") (list 18 5) (list 1 5 4) (list 20 0) (list 14 1 5 -16) (list 4 7 7)
-              (list 4 6 7) (list 4 2 7) (list 9 "rt_b_strbuf_push_slice") (list 1 4 5) (list 19 5) (list 21)))
-      "frame pointer passed in rcx to rt_b_strbuf_push_slice")
-    (list "arity-neg-f64-vec-dot-sel-arg3-dead" t
-      (xav-pol-fns-dump
-        (list (list "xfn_artn2" 0 80 t
-                (list (list 0 "xfn_artn2") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artn2h")
-                      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_f64_vec_dot_sel") (list 4 0 7) (list 1 4 5)
-                      (list 19 5) (list 21)))
-              (list "xfn_artn2h" 0 80 t (list (list 0 "xfn_artn2h") (list 70 2 0) (list 4 0 7) (list 21)))))
-      "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")
-    (list "arity-neg-i64-vec-hash-sum-arg4-dead" t
-      (xav-pol-fns-dump
-        (list (list "xfn_artn3" 0 80 t
-                (list (list 0 "xfn_artn3") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 9 "xfn_artn3h")
-                      (list 4 7 7) (list 4 6 7) (list 4 2 7) (list 9 "rt_b_i64_vec_hash_sum") (list 4 0 7)
-                      (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_artn3h" 0 80 t (list (list 0 "xfn_artn3h") (list 70 1 0) (list 4 0 7) (list 21)))))
-      "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum")))
+  (append
+    (list
+      (list "arity-neg-strbuf-push-slice-arg4-frame" t
+        (xav-pol-dump "xfn_artn1" 0
+          (list (list 0 "xfn_artn1") (list 18 5) (list 1 5 4) (list 20 0) (list 14 1 5 -16) (list 4 7 7)
+                (list 4 6 7) (list 4 2 7) (list 9 "rt_b_strbuf_push_slice") (list 1 4 5) (list 19 5) (list 21)))
+        "frame pointer passed in rcx to rt_b_strbuf_push_slice"))
+    (xav-pol-mneg-rows "arity-neg-" t
+      '(("f64-vec-dot-sel-arg3-dead"
+          (("xfn_artn2" (fr (4 7 7) (9 "xfn_artn2h") (4 7 7) (4 6 7) (9 "rt_b_f64_vec_dot_sel") (4 0 7))) ("xfn_artn2h" ((70 2 0) (4 0 7))))
+          "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel")
+        ("i64-vec-hash-sum-arg4-dead"
+          (("xfn_artn3" (fr (4 7 7) (9 "xfn_artn3h") (4 7 7) (4 6 7) (4 2 7) (9 "rt_b_i64_vec_hash_sum") (4 0 7)))
+           ("xfn_artn3h" ((70 1 0) (4 0 7)))) "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum")) nil)))
 
 ;; Closure-arity fixture: `<p>a` calls helper `<p>h`, sets the argument registers with `args`, then calls `<p>f`, so
 ;; every caller-saved argument register `args` does not set stays dead from the helper call and the dump passes
@@ -1439,373 +1225,230 @@
 (def- xav-pol-pos-s1-cases () -> list
   (let ((leaf-ok (list "xfn_s1p_leaf" 0 80 t
                    (list (list 0 "xfn_s1p_leaf") (list 1 0 7) (list 11 0 1) (list 21)))))
-    (list
-      ;; S1-P1: shrink-wrapped compact push/pop rbx + local nogc IPRA call + SIB store using preserved r10 and rbx
-      (list "s1-pos-compact-cs-local-ipra-sib" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p1" 0 80 t
-                  (list (list 0 "xfn_s1p1") (list 1 10 7) (list 28 6 6) (list 5 "e" 90)
-                        (list 18 3) (list 1 3 2) (list 9 "xfn_s1p_leaf") (list 188 10 3 0)
-                        (list 19 3) (list 21) (list 0 90) (list 4 0 -1) (list 21)))
-                leaf-ok)))
-      ;; S1-P2: compact 4-register push/pop frame including r12 + sub rsp, 8 alignment + local nogc call
-      (list "s1-pos-compact-4cs-r12-sub8" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p2" 0 80 t
-                  (list (list 0 "xfn_s1p2") (list 18 3) (list 18 14) (list 18 15) (list 18 12) (list 12 4 8)
-                        (list 1 3 7) (list 1 14 6) (list 1 15 2) (list 1 12 1)
-                        (list 9 "xfn_s1p_leaf") (list 23 0 12) (list 23 0 3) (list 23 0 14) (list 23 0 15)
-                        (list 11 4 8) (list 19 12) (list 19 15) (list 19 14) (list 19 3) (list 21)))
-                leaf-ok)))
-      ;; S1-P3: unframed sub rsp, 8 alignment pad + local nogc IPRA call preserving untouched r9
-      (list "s1-pos-unframed-sub8-local-call" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p3" 0 80 t
-                  (list (list 0 "xfn_s1p3") (list 12 4 8) (list 1 9 6) (list 9 "xfn_s1p_leaf")
-                        (list 23 0 9) (list 11 4 8) (list 21)))
-                leaf-ok)))
-      ;; S1-P4: framed 0x5A5A5A__ NHR caller calling a compact push/pop r12 sibling leaf
-      ;; (stack depth at call: push rbp -8, push-i -8, sub rsp 24 -> rsp = -40 == -8 mod 16, 16B SysV aligned)
-      (list "s1-pos-framed-nhr-calls-compact-r12" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p4" 0 80 t
-                  (list (list 0 "xfn_s1p4") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 40) (list 4 13 8)
-                        (list 9 "xfn_s1p4_sub") (list 23 0 12) (list 23 0 13)
-                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
-                (list "xfn_s1p4_sub" 0 80 t
-                  (list (list 0 "xfn_s1p4_sub") (list 18 12) (list 1 12 7) (list 1 0 12) (list 19 12) (list 21))))))
-      ;; S1-P4b: stack-guarded framed 0x5A5A5A__ NHR caller calling a stack-guarded framed 0x5A5A5A__ NHR callee
-      (list "s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p4b" 0 112 nil
-                  (list (list 0 "xfn_s1p4b") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
-                        (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24)
-                        (list 3 5 -16 12) (list 4 12 40)
-                        (list 9 "xfn_s1p4b_sub") (list 23 0 12)
-                        (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-                (list "xfn_s1p4b_sub" 0 112 nil
-                  (list (list 0 "xfn_s1p4b_sub") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
-                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2)
-                        (list 1 0 12) (list 23 0 13)
-                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
-      ;; S1-P4c: stack-guarded framed 0x5A5A5A__ NHR function initializing saved r13 via setcc (140) + movzx-rb (141)
-      (list "s1-pos-guarded-framed-nhr-setcc-zext" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p4c" 0 112 nil
-                  (list (list 0 "xfn_s1p4c") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
-                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-                        (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
-                        (list 140 "e" 13) (list 141 13) (list 1 0 13)
-                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
-      ;; S1-P4d (positive twin for N25d/N25e): both arms fully write saved r13 before the join that reads it
-      (list "s1-pos-guarded-framed-nhr-join-both-write" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p4d" 0 112 nil
-                  (list (list 0 "xfn_s1p4d") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
-                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-                        (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
-                        (list 5 "e" 91) (list 140 "ne" 13) (list 141 13) (list 7 92) (list 0 91) (list 4 13 2) (list 7 92)
-                        (list 0 92) (list 1 0 13)
-                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
-      ;; S1-P5 (positive twin for N16/N20): clean IPRA leaf preserves r8 for plain op-2 load
-      (list "s1-pos-ipra-clean-preserves-r8-load" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p5" 0 80 t
-                  (list (list 0 "xfn_s1p5") (list 12 4 8) (list 1 8 7) (list 9 "xfn_s1p5_clean")
-                        (list 2 0 8 0) (list 11 4 8) (list 21)))
-                (list "xfn_s1p5_clean" 0 80 t (list (list 0 "xfn_s1p5_clean") (list 4 0 2) (list 21))))))
-      ;; S1-P6 (exact positive twin for N22/N39): same caller+leaf minus gs: read / vzeroupper preserves r8
-      (list "s1-pos-ipra-no-tc-leaf-preserves-r8" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p6" 0 80 t
-                  (list (list 0 "xfn_s1p6") (list 12 4 8) (list 1 8 7) (list 9 "xfn_s1p6_leaf")
-                        (list 2 0 8 0) (list 11 4 8) (list 21)))
-                (list "xfn_s1p6_leaf" 0 80 t (list (list 0 "xfn_s1p6_leaf") (list 4 0 7) (list 21))))))
-      ;; S1-P7 (exact positive twin for N41): same 6-element jtbl entry via xav-pol-fns-dump WITHOUT IPRA call passes
-      (list "s1-pos-jtbl-ubnd-without-ipra-call" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1p7" 0 80 t
-                  (list (list 0 "xfn_s1p7") (list 12 4 8) (list 1 8 7) (list 31 8 1)
-                        (list 15 11 "xjtbl_s1p7") (list 44 11 11 8) (list 60 11)
-                        (list 0 "xjta_s1p7") (list 11 4 8) (list 4 0 1) (list 21)
-                        (list 0 "xjtd_s1p7") (list 11 4 8) (list 4 0 2) (list 21))
-                  '(("xjtbl_s1p7" "xjta_s1p7" "xjtd_s1p7")))))))))
+    (append
+      (list
+        ;; S1-P1: shrink-wrapped compact push/pop rbx + local nogc IPRA call + SIB store using preserved r10 and rbx
+        (list "s1-pos-compact-cs-local-ipra-sib" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1p1" 0 80 t
+                    (list (list 0 "xfn_s1p1") (list 1 10 7) (list 28 6 6) (list 5 "e" 90)
+                          (list 18 3) (list 1 3 2) (list 9 "xfn_s1p_leaf") (list 188 10 3 0)
+                          (list 19 3) (list 21) (list 0 90) (list 4 0 -1) (list 21)))
+                  leaf-ok)))
+        ;; S1-P2: compact 4-register push/pop frame including r12 + sub rsp, 8 alignment + local nogc call
+        (list "s1-pos-compact-4cs-r12-sub8" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1p2" 0 80 t
+                    (list (list 0 "xfn_s1p2") (list 18 3) (list 18 14) (list 18 15) (list 18 12) (list 12 4 8)
+                          (list 1 3 7) (list 1 14 6) (list 1 15 2) (list 1 12 1)
+                          (list 9 "xfn_s1p_leaf") (list 23 0 12) (list 23 0 3) (list 23 0 14) (list 23 0 15)
+                          (list 11 4 8) (list 19 12) (list 19 15) (list 19 14) (list 19 3) (list 21)))
+                  leaf-ok)))
+        ;; S1-P3: unframed sub rsp, 8 alignment pad + local nogc IPRA call preserving untouched r9
+        (list "s1-pos-unframed-sub8-local-call" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1p3" 0 80 t
+                    (list (list 0 "xfn_s1p3") (list 12 4 8) (list 1 9 6) (list 9 "xfn_s1p_leaf")
+                          (list 23 0 9) (list 11 4 8) (list 21)))
+                  leaf-ok))))
+      (append
+        (xav-pol-mpos-rows "s1-pos-" t
+          '(("framed-nhr-calls-compact-r12" ;; S1-P4: framed 0x5A5A5A__ NHR caller calling a compact push/pop r12 sibling leaf (stack depth at call: push rbp -8, push-i -8, sub rsp 24 -> rsp = -40 == -8 mod 16, 16B SysV aligned)
+              (("xfn_s1p4" ((18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12) (3 5 -24 13) (4 12 40) (4 13 8) (9 "xfn_s1p4_sub") (23 0 12) (23 0 13)
+                            (2 12 5 -16) (2 13 5 -24) (1 4 5) (19 5)))
+               ("xfn_s1p4_sub" ((18 12) (1 12 7) (1 0 12) (19 12)))))
+            ("guarded-framed-nhr-calls-guarded-framed-nhr" ;; S1-P4b: stack-guarded framed 0x5A5A5A__ NHR caller calling a stack-guarded framed 0x5A5A5A__ NHR callee
+              (("xfn_s1p4b" 0 112 nil
+                 ((70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (4 12 40)
+                  (9 "xfn_s1p4b_sub") (23 0 12) (2 12 5 -16) (1 4 5) (19 5)))
+               ("xfn_s1p4b_sub" 0 112 nil
+                 ((70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12) (3 5 -24 13)
+                  (4 12 1) (4 13 2) (1 0 12) (23 0 13) (2 12 5 -16) (2 13 5 -24) (1 4 5) (19 5)))))
+            ("guarded-framed-nhr-setcc-zext" ;; S1-P4c: stack-guarded framed 0x5A5A5A__ NHR function initializing saved r13 via setcc (140) + movzx-rb (141)
+              (("xfn_s1p4c" 0 112 nil
+                 ((70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12) (3 5 -24 13)
+                  (28 7 7) (140 "e" 13) (141 13) (1 0 13) (2 12 5 -16) (2 13 5 -24) (1 4 5) (19 5)))))
+            ("guarded-framed-nhr-join-both-write" ;; S1-P4d (positive twin for N25d/N25e): both arms fully write saved r13 before the join that reads it
+              (("xfn_s1p4d" 0 112 nil
+                 ((70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12) (3 5 -24 13)
+                  (28 7 7) (5 "e" 91) (140 "ne" 13) (141 13) (7 92) (0 91) (4 13 2) (7 92) (0 92) (1 0 13) (2 12 5 -16) (2 13 5 -24) (1 4 5)
+                  (19 5)))))
+            ("ipra-clean-preserves-r8-load" ;; S1-P5 (positive twin for N16/N20): clean IPRA leaf preserves r8 for plain op-2 load
+              (("xfn_s1p5" ((12 4 8) (1 8 7) (9 "xfn_s1p5_clean") (2 0 8 0) (11 4 8))) ("xfn_s1p5_clean" ((4 0 2)))))
+            ("ipra-no-tc-leaf-preserves-r8" ;; S1-P6 (exact positive twin for N22/N39): same caller+leaf minus gs: read / vzeroupper preserves r8
+              (("xfn_s1p6" ((12 4 8) (1 8 7) (9 "xfn_s1p6_leaf") (2 0 8 0) (11 4 8))) ("xfn_s1p6_leaf" ((4 0 7)))))) nil)
+        (list
+          ;; S1-P7 (exact positive twin for N41): same 6-element jtbl entry via xav-pol-fns-dump WITHOUT IPRA call passes
+          (list "s1-pos-jtbl-ubnd-without-ipra-call" t
+            (xav-pol-fns-dump
+              (list (list "xfn_s1p7" 0 80 t
+                      (list (list 0 "xfn_s1p7") (list 12 4 8) (list 1 8 7) (list 31 8 1)
+                            (list 15 11 "xjtbl_s1p7") (list 44 11 11 8) (list 60 11)
+                            (list 0 "xjta_s1p7") (list 11 4 8) (list 4 0 1) (list 21)
+                            (list 0 "xjtd_s1p7") (list 11 4 8) (list 4 0 2) (list 21))
+                      '(("xjtbl_s1p7" "xjta_s1p7" "xjtd_s1p7")))))))))))
 
 ;; Negative security regressions attacking compact callee-save frames and unframed local-call rules.
 ;; Field 2 (`t`) runs each case in Tier B (`--strict-unpriv`) to match the S1 positive controls (`S1-P1..S1-P7`).
 (def- xav-pol-neg-s1-frame-cases () -> list
   (let ((leaf-ok (list "xfn_s1nf_leaf" 0 80 t (list (list 0 "xfn_s1nf_leaf") (list 4 0 1) (list 21)))))
-    (list
-      ;; S1-N1: swapped pop order in compact frame (push rbx; push r14; ... pop rbx; pop r14)
-      (list "s1-neg-compact-mismatched-pop-order" t
-        (xav-pol-dump "xfn_s1n1" 0
-          (list (list 0 "xfn_s1n1") (list 18 3) (list 18 14) (list 4 3 1) (list 4 14 2)
-                (list 19 3) (list 19 14) (list 21)))
-        "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
-      ;; S1-N2: popping a compact callee-save slot into the wrong register (rax)
-      (list "s1-neg-compact-pop-wrong-reg" t
-        (xav-pol-dump "xfn_s1n2" 0
-          (list (list 0 "xfn_s1n2") (list 18 3) (list 4 3 1) (list 19 0) (list 21)))
-        "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
-      ;; S1-N3: overwriting a compact callee-save slot through [rsp]
-      (list "s1-neg-compact-overwrite-save-slot" t
-        (xav-pol-dump "xfn_s1n3" 0
-          (list (list 0 "xfn_s1n3") (list 18 3) (list 3 4 0 7) (list 4 3 1) (list 19 3) (list 21)))
-        "R3/R4 write overwrites saved callee-saved register slot")
-      ;; S1-N4: add rsp, 8 skipping past a compact callee-save slot
-      (list "s1-neg-compact-add-rsp-skip-save" t
-        (xav-pol-dump "xfn_s1n4" 0
-          (list (list 0 "xfn_s1n4") (list 18 3) (list 4 3 1) (list 11 4 8) (list 21)))
-        "invalid add rsp, 8")
-      ;; S1-N5: stack underflow (extra pop) in compact frame
-      (list "s1-neg-compact-stack-underflow" t
-        (xav-pol-dump "xfn_s1n5" 0
-          (list (list 0 "xfn_s1n5") (list 18 3) (list 19 3) (list 19 0) (list 21)))
-        "pop underflow (rsp > 0)")
-      ;; S1-N6: returning without popping compact callee-save slot
-      (list "s1-neg-compact-unpopped-ret" t
-        (xav-pol-dump "xfn_s1n6" 0
-          (list (list 0 "xfn_s1n6") (list 18 3) (list 4 3 1) (list 21)))
-        "R3 violation: ret with non-zero rsp=-8")
-      ;; S1-N7: writing callee-saved rbx after compact pop rbx cleared its save status
-      (list "s1-neg-compact-write-after-pop" t
-        (xav-pol-dump "xfn_s1n7" 0
-          (list (list 0 "xfn_s1n7") (list 18 3) (list 19 3) (list 4 3 1) (list 21)))
-        "R3/R4 violation: write to unsaved callee-saved reg rbx")
-      ;; S1-N8: CFG merge of push rbx vs push rax (same rsp=-8, clean pop rax on merge, sole fault is CS-save mismatch)
-      (list "s1-neg-compact-merge-mismatch" t
-        (xav-pol-dump "xfn_s1n8" 0
-          (list (list 0 "xfn_s1n8") (list 28 7 7) (list 5 "e" 80) (list 18 3) (list 7 81)
-                (list 0 80) (list 18 0) (list 0 81) (list 19 0) (list 21)))
-        "MIR frame state mismatch at merge")
-      ;; S1-N9: push rbp after compact push rbx with valid NHR marker (push order is the sole fault)
-      (list "s1-neg-compact-push-rbp-after-cs" t
-        (xav-pol-dump "xfn_s1n9" 0
-          (list (list 0 "xfn_s1n9") (list 18 3) (list 18 5) (list 1 5 4) (list 20 1515870755)
-                (list 1 4 5) (list 19 5) (list 19 3) (list 21)))
-        "non-canonical push rbp")
-      ;; S1-N10: non-NHR function calling rt_alloc cannot push r12 in an unframed frame
-      (list "s1-neg-compact-r12-alloc-before-dirty" t
-        (xav-pol-dump "xfn_s1n10" 0
-          (list (list 0 "xfn_s1n10") (list 18 12) (list 4 12 9) (list 4 7 16) (list 9 "rt_alloc") (list 19 12) (list 21)))
-        "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
-      ;; S1-N10b: framed 0x5A5A5A23 NHR caller calling rt_alloc (rsp=-40 == -8 mod 16; isolates r12/r13-borrowed rule)
-      (list "s1-neg-framed-nhr-alloc-before-dirty" t
-        (xav-pol-dump "xfn_s1n10b" 0
-          (list (list 0 "xfn_s1n10b") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-                (list 3 5 -16 12) (list 3 5 -24 13) (list 4 7 16) (list 9 "rt_alloc")
-                (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
-        "xfn_s1n10b@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")
-      ;; S1-N11: unsaved nursery bump in an explicit compact-r12 mir-nhr function is rejected
-      (list "s1-neg-compact-r12-nursery-bump-before-save" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1n11" 0 80 t
-                  (list (list 0 "xfn_s1n11") (list 11 12 16) (list 18 12) (list 19 12) (list 21)))))
-        "unauthorized write to nursery pointer r12")
-      ;; S1-N12: unaligned rsp=0 at unframed module-local call
-      (list "s1-neg-unframed-unaligned-call-0" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1n12" 0 80 t (list (list 0 "xfn_s1n12") (list 9 "xfn_s1nf_leaf") (list 21)))
-                leaf-ok))
-        "unaligned rsp=0 at unframed call")
-      ;; S1-N13: unaligned rsp=-16 (2 pushes without sub rsp, 8) at unframed module-local call
-      (list "s1-neg-unframed-unaligned-call-16" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1n13" 0 80 t
-                  (list (list 0 "xfn_s1n13") (list 18 3) (list 18 14) (list 9 "xfn_s1nf_leaf")
-                        (list 19 14) (list 19 3) (list 21)))
-                leaf-ok))
-        "unaligned rsp=-16 at unframed call")
-      ;; S1-N14: unverified/external target pretending to be module-local under --strict-unpriv
-      (list "s1-neg-unframed-external-call-strict" t
-        (xav-pol-dump "xfn_s1n14" 0
-          (list (list 0 "xfn_s1n14") (list 12 4 8) (list 9 "xfn_s1n14_ext") (list 11 4 8) (list 21)))
-        "forbidden cross-unit call/jump under --strict-unpriv: xfn_s1n14_ext")
-      ;; S1-N15: unframed call to an allocating module-local function still requires counted GC frame
-      (list "s1-neg-unframed-alloc-local-call" t
-        (xav-pol-fns-dump
-          (list (list "xfn_s1n15" 0 80 t
-                  (list (list 0 "xfn_s1n15") (list 12 4 8) (list 9 "xfn_s1n15_alloc") (list 11 4 8) (list 21)))
-                (list "xfn_s1n15_alloc" 1 80 t
-                  (list (list 0 "xfn_s1n15_alloc") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-                        (list 4 7 24) (list 9 "rt_alloc") (list 1 4 5) (list 19 5) (list 21)))))
-        "R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header"))))
+    (append
+      (xav-pol-neg-rows "s1-neg-" t
+        '(("compact-mismatched-pop-order" "xfn_s1n1" ;; S1-N1: swapped pop order in compact frame (push rbx; push r14; ... pop rbx; pop r14)
+            ((18 3) (18 14) (4 3 1) (4 14 2) (19 3) (19 14)) "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
+          ("compact-pop-wrong-reg" "xfn_s1n2" ;; S1-N2: popping a compact callee-save slot into the wrong register (rax)
+            ((18 3) (4 3 1) (19 0)) "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
+          ("compact-overwrite-save-slot" "xfn_s1n3" ;; S1-N3: overwriting a compact callee-save slot through [rsp]
+            ((18 3) (3 4 0 7) (4 3 1) (19 3)) "R3/R4 write overwrites saved callee-saved register slot")
+          ("compact-add-rsp-skip-save" "xfn_s1n4" ((18 3) (4 3 1) (11 4 8)) "invalid add rsp, 8") ;; S1-N4: add rsp, 8 skipping past a compact callee-save slot
+          ("compact-stack-underflow" "xfn_s1n5" ((18 3) (19 3) (19 0)) "pop underflow (rsp > 0)") ;; S1-N5: stack underflow (extra pop) in compact frame
+          ("compact-unpopped-ret" "xfn_s1n6" ((18 3) (4 3 1)) "R3 violation: ret with non-zero rsp=-8") ;; S1-N6: returning without popping compact callee-save slot
+          ("compact-write-after-pop" "xfn_s1n7" ((18 3) (19 3) (4 3 1)) "R3/R4 violation: write to unsaved callee-saved reg rbx") ;; S1-N7: writing callee-saved rbx after compact pop rbx cleared its save status
+          ("compact-merge-mismatch" "xfn_s1n8" ;; S1-N8: CFG merge of push rbx vs push rax (same rsp=-8, clean pop rax on merge, sole fault is CS-save mismatch)
+            ((28 7 7) (5 "e" 80) (18 3) (7 81) (0 80) (18 0) (0 81) (19 0)) "MIR frame state mismatch at merge")
+          ("compact-push-rbp-after-cs" "xfn_s1n9" ((18 3) (18 5) (1 5 4) (20 1515870755) (1 4 5) (19 5) (19 3)) "non-canonical push rbp") ;; S1-N9: push rbp after compact push rbx with valid NHR marker (push order is the sole fault)
+          ("compact-r12-alloc-before-dirty" "xfn_s1n10" ;; S1-N10: non-NHR function calling rt_alloc cannot push r12 in an unframed frame
+            ((18 12) (4 12 9) (4 7 16) (9 "rt_alloc") (19 12)) "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
+          ("framed-nhr-alloc-before-dirty" "xfn_s1n10b" ;; S1-N10b: framed 0x5A5A5A23 NHR caller calling rt_alloc (rsp=-40 == -8 mod 16; isolates r12/r13-borrowed rule)
+            ((18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12) (3 5 -24 13) (4 7 16) (9 "rt_alloc") (2 12 5 -16) (2 13 5 -24) (1 4 5)
+             (19 5)) "xfn_s1n10b@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")) nil)
+      (list
+        ;; S1-N11: unsaved nursery bump in an explicit compact-r12 mir-nhr function is rejected
+        (list "s1-neg-compact-r12-nursery-bump-before-save" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1n11" 0 80 t
+                    (list (list 0 "xfn_s1n11") (list 11 12 16) (list 18 12) (list 19 12) (list 21)))))
+          "unauthorized write to nursery pointer r12")
+        ;; S1-N12: unaligned rsp=0 at unframed module-local call
+        (list "s1-neg-unframed-unaligned-call-0" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1n12" 0 80 t (list (list 0 "xfn_s1n12") (list 9 "xfn_s1nf_leaf") (list 21)))
+                  leaf-ok))
+          "unaligned rsp=0 at unframed call")
+        ;; S1-N13: unaligned rsp=-16 (2 pushes without sub rsp, 8) at unframed module-local call
+        (list "s1-neg-unframed-unaligned-call-16" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1n13" 0 80 t
+                    (list (list 0 "xfn_s1n13") (list 18 3) (list 18 14) (list 9 "xfn_s1nf_leaf")
+                          (list 19 14) (list 19 3) (list 21)))
+                  leaf-ok))
+          "unaligned rsp=-16 at unframed call")
+        ;; S1-N14: unverified/external target pretending to be module-local under --strict-unpriv
+        (list "s1-neg-unframed-external-call-strict" t
+          (xav-pol-dump "xfn_s1n14" 0
+            (list (list 0 "xfn_s1n14") (list 12 4 8) (list 9 "xfn_s1n14_ext") (list 11 4 8) (list 21)))
+          "forbidden cross-unit call/jump under --strict-unpriv: xfn_s1n14_ext")
+        ;; S1-N15: unframed call to an allocating module-local function still requires counted GC frame
+        (list "s1-neg-unframed-alloc-local-call" t
+          (xav-pol-fns-dump
+            (list (list "xfn_s1n15" 0 80 t
+                    (list (list 0 "xfn_s1n15") (list 12 4 8) (list 9 "xfn_s1n15_alloc") (list 11 4 8) (list 21)))
+                  (list "xfn_s1n15_alloc" 1 80 t
+                    (list (list 0 "xfn_s1n15_alloc") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
+                          (list 4 7 24) (list 9 "rt_alloc") (list 1 4 5) (list 19 5) (list 21)))))
+          "R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header")))))
 
 ;; Negative security regressions attacking IPRA clobber summaries, SIB provenance, and call-clobber soundness.
 (def- xav-pol-neg-s1-ipra-cases () -> list
-  (list
-    ;; S1-N16 (negative twin of S1-P5): caller dereferences r8 across an IPRA leaf that clobbers r8
-    (list "s1-neg-ipra-clobbered-ptr-deref" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n16" 0 80 t
-                (list (list 0 "xfn_s1n16") (list 12 4 8) (list 1 8 7) (list 9 "xfn_s1n16_leaf")
-                      (list 2 0 8 0) (list 11 4 8) (list 21)))
-              (list "xfn_s1n16_leaf" 0 80 t
-                (list (list 0 "xfn_s1n16_leaf") (list 4 8 0) (list 4 0 1) (list 21)))))
-      "memory access through call-clobbered register r8")
-    ;; S1-N17: transitive tail-jump clobber of r8 poisons SIB store index across call
-    (list "s1-neg-ipra-transitive-clobber-sib" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n17" 0 80 t
-                (list (list 0 "xfn_s1n17") (list 12 4 8) (list 1 10 7) (list 1 8 6)
-                      (list 9 "xfn_s1n17_a") (list 188 10 8 0) (list 11 4 8) (list 21)))
-              (list "xfn_s1n17_a" 0 80 t (list (list 0 "xfn_s1n17_a") (list 7 "xfn_s1n17_b")))
-              (list "xfn_s1n17_b" 0 80 t (list (list 0 "xfn_s1n17_b") (list 4 8 99) (list 4 0 1) (list 21)))))
-      "SIB store through call-clobbered register")
-    ;; S1-N18: implicit rdx clobber from 1-op mul (op 63) poisons SIB load index across call
-    (list "s1-neg-ipra-implicit-rdx-clobber-sib" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n18" 0 80 t
-                (list (list 0 "xfn_s1n18") (list 12 4 8) (list 1 10 7) (list 1 2 6)
-                      (list 9 "xfn_s1n18_mul") (list 187 0 10 2) (list 11 4 8) (list 21)))
-              (list "xfn_s1n18_mul" 0 80 t
-                (list (list 0 "xfn_s1n18_mul") (list 1 0 7) (list 63 7) (list 21)))))
-      "SIB load through call-clobbered register")
-    ;; S1-N19: frame-derived index in r10 survives untouched IPRA leaf and is still rejected in SIB store
-    (list "s1-neg-ipra-frame-ptr-sib-launder" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n19" 0 80 t
-                (list (list 0 "xfn_s1n19") (list 18 3) (list 1 3 7) (list 1 10 4)
-                      (list 9 "xfn_s1n19_leaf") (list 188 3 10 0) (list 19 3) (list 21)))
-              (list "xfn_s1n19_leaf" 0 80 t (list (list 0 "xfn_s1n19_leaf") (list 4 0 1) (list 21)))))
-      "forbidden SIB store with frame-derived index")
-    ;; S1-N20 (negative twin of S1-P5): initialized r8 clobbered by first leaf is NOT revived by second clean leaf
-    (list "s1-neg-ipra-dead-not-revived-by-leaf" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n20" 0 80 t
-                (list (list 0 "xfn_s1n20") (list 12 4 8) (list 1 8 7) (list 9 "xfn_s1n20_clob")
-                      (list 9 "xfn_s1n20_clean") (list 2 0 8 0) (list 11 4 8) (list 21)))
-              (list "xfn_s1n20_clob" 0 80 t (list (list 0 "xfn_s1n20_clob") (list 4 8 1) (list 4 0 1) (list 21)))
-              (list "xfn_s1n20_clean" 0 80 t (list (list 0 "xfn_s1n20_clean") (list 4 0 2) (list 21)))))
-      "memory access through call-clobbered register r8")
-    ;; S1-N21: empty noop leaf (does not write rax) cannot launder frame pointer in rax
-    (list "s1-neg-ipra-noop-leaf-rax-frame-launder" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n21" 0 80 t
-                (list (list 0 "xfn_s1n21") (list 12 4 8) (list 1 0 4) (list 9 "xfn_s1n21_noop")
-                      (list 11 4 8) (list 21)))
-              (list "xfn_s1n21_noop" 0 80 t (list (list 0 "xfn_s1n21_noop") (list 21)))))
-      "frame pointer passed in rax to xfn_s1n21_noop")
-    ;; S1-N22 (negative twin of S1-P6): gs:-reading callee disqualifies IPRA narrowing and clobbers untouched r8
-    (list "s1-neg-ipra-tc-callee-no-narrow" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n22" 0 80 t
-                (list (list 0 "xfn_s1n22") (list 12 4 8) (list 1 8 7) (list 9 "xfn_s1n22_tc")
-                      (list 2 0 8 0) (list 11 4 8) (list 21)))
-              (list "xfn_s1n22_tc" 0 80 t
-                (list (list 0 "xfn_s1n22_tc") (list 70 11 0) (list 4 0 7) (list 21)))))
-      "memory access through call-clobbered register r8")
-    ;; S1-N39 (negative twin of S1-P6): vzeroupper (op 105) callee disqualifies IPRA narrowing and clobbers r8
-    (list "s1-neg-ipra-vzeroupper-no-narrow" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n39" 0 80 t
-                (list (list 0 "xfn_s1n39") (list 12 4 8) (list 1 8 7) (list 9 "xfn_s1n39_vz")
-                      (list 2 0 8 0) (list 11 4 8) (list 21)))
-              (list "xfn_s1n39_vz" 0 80 t
-                (list (list 0 "xfn_s1n39_vz") (list 105) (list 4 0 7) (list 21)))))
-      "memory access through call-clobbered register r8")
-    ;; S1-N40: cross-block op 60 jump-table load (label between op 44 and op 60) is rejected
-    (list "s1-neg-ipra-cross-block-jtbl" t
-      (xav-pol-jtbl-dump "xfn_s1n40" 0
-        (list (list 0 "xfn_s1n40") (list 31 7 1)
-              (list 15 11 "xjtbl_s1n40") (list 44 11 11 7) (list 0 90) (list 60 11)
-              (list 0 "xjta_s1n40") (list 4 0 1) (list 21)
-              (list 0 "xjtd_s1n40") (list 4 0 2) (list 21))
-        '(("xjtbl_s1n40" "xjta_s1n40" "xjtd_s1n40")))
-      "forbidden indirect jmp-r to local code label")
-    ;; S1-N41 (negative twin of S1-P7): ubnds are invalidated across an IPRA leaf call even on untouched r8
-    (list "s1-neg-ipra-ubnds-cleared-across-call" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n41" 0 80 t
-                (list (list 0 "xfn_s1n41") (list 12 4 8) (list 1 8 7) (list 31 8 1)
-                      (list 9 "xfn_s1n41_leaf")
-                      (list 15 11 "xjtbl_s1n41") (list 44 11 11 8) (list 60 11)
-                      (list 0 "xjta_s1n41") (list 11 4 8) (list 4 0 1) (list 21)
-                      (list 0 "xjtd_s1n41") (list 11 4 8) (list 4 0 2) (list 21))
-                '(("xjtbl_s1n41" "xjta_s1n41" "xjtd_s1n41")))
-              (list "xfn_s1n41_leaf" 0 80 t (list (list 0 "xfn_s1n41_leaf") (list 4 0 7) (list 21)))))
-      "not proven in [0, 2)")))
+  (append
+    (xav-pol-mneg-rows "s1-neg-ipra-" t
+      '(("clobbered-ptr-deref" ;; S1-N16 (negative twin of S1-P5): caller dereferences r8 across an IPRA leaf that clobbers r8
+          (("xfn_s1n16" ((12 4 8) (1 8 7) (9 "xfn_s1n16_leaf") (2 0 8 0) (11 4 8))) ("xfn_s1n16_leaf" ((4 8 0) (4 0 1))))
+          "memory access through call-clobbered register r8")
+        ("transitive-clobber-sib" ;; S1-N17: transitive tail-jump clobber of r8 poisons SIB store index across call
+          (("xfn_s1n17" ((12 4 8) (1 10 7) (1 8 6) (9 "xfn_s1n17_a") (188 10 8 0) (11 4 8)))
+           ("xfn_s1n17_a" ((0 "xfn_s1n17_a") (7 "xfn_s1n17_b")))
+           ("xfn_s1n17_b" ((4 8 99) (4 0 1)))) "SIB store through call-clobbered register")
+        ("implicit-rdx-clobber-sib" ;; S1-N18: implicit rdx clobber from 1-op mul (op 63) poisons SIB load index across call
+          (("xfn_s1n18" ((12 4 8) (1 10 7) (1 2 6) (9 "xfn_s1n18_mul") (187 0 10 2) (11 4 8))) ("xfn_s1n18_mul" ((1 0 7) (63 7))))
+          "SIB load through call-clobbered register")
+        ("frame-ptr-sib-launder" ;; S1-N19: frame-derived index in r10 survives untouched IPRA leaf and is still rejected in SIB store
+          (("xfn_s1n19" ((18 3) (1 3 7) (1 10 4) (9 "xfn_s1n19_leaf") (188 3 10 0) (19 3))) ("xfn_s1n19_leaf" ((4 0 1))))
+          "forbidden SIB store with frame-derived index")
+        ("dead-not-revived-by-leaf" ;; S1-N20 (negative twin of S1-P5): initialized r8 clobbered by first leaf is NOT revived by second clean leaf
+          (("xfn_s1n20" ((12 4 8) (1 8 7) (9 "xfn_s1n20_clob") (9 "xfn_s1n20_clean") (2 0 8 0) (11 4 8)))
+           ("xfn_s1n20_clob" ((4 8 1) (4 0 1)))
+           ("xfn_s1n20_clean" ((4 0 2)))) "memory access through call-clobbered register r8")
+        ("noop-leaf-rax-frame-launder" ;; S1-N21: empty noop leaf (does not write rax) cannot launder frame pointer in rax
+          (("xfn_s1n21" ((12 4 8) (1 0 4) (9 "xfn_s1n21_noop") (11 4 8))) ("xfn_s1n21_noop" ())) "frame pointer passed in rax to xfn_s1n21_noop")
+        ("tc-callee-no-narrow" ;; S1-N22 (negative twin of S1-P6): gs:-reading callee disqualifies IPRA narrowing and clobbers untouched r8
+          (("xfn_s1n22" ((12 4 8) (1 8 7) (9 "xfn_s1n22_tc") (2 0 8 0) (11 4 8))) ("xfn_s1n22_tc" ((70 11 0) (4 0 7))))
+          "memory access through call-clobbered register r8")
+        ("vzeroupper-no-narrow" ;; S1-N39 (negative twin of S1-P6): vzeroupper (op 105) callee disqualifies IPRA narrowing and clobbers r8
+          (("xfn_s1n39" ((12 4 8) (1 8 7) (9 "xfn_s1n39_vz") (2 0 8 0) (11 4 8))) ("xfn_s1n39_vz" ((105) (4 0 7))))
+          "memory access through call-clobbered register r8")) nil)
+    (list
+      ;; S1-N40: cross-block op 60 jump-table load (label between op 44 and op 60) is rejected
+      (list "s1-neg-ipra-cross-block-jtbl" t
+        (xav-pol-jtbl-dump "xfn_s1n40" 0
+          (list (list 0 "xfn_s1n40") (list 31 7 1)
+                (list 15 11 "xjtbl_s1n40") (list 44 11 11 7) (list 0 90) (list 60 11)
+                (list 0 "xjta_s1n40") (list 4 0 1) (list 21)
+                (list 0 "xjtd_s1n40") (list 4 0 2) (list 21))
+          '(("xjtbl_s1n40" "xjta_s1n40" "xjtd_s1n40")))
+        "forbidden indirect jmp-r to local code label")
+      ;; S1-N41 (negative twin of S1-P7): ubnds are invalidated across an IPRA leaf call even on untouched r8
+      (list "s1-neg-ipra-ubnds-cleared-across-call" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n41" 0 80 t
+                  (list (list 0 "xfn_s1n41") (list 12 4 8) (list 1 8 7) (list 31 8 1)
+                        (list 9 "xfn_s1n41_leaf")
+                        (list 15 11 "xjtbl_s1n41") (list 44 11 11 8) (list 60 11)
+                        (list 0 "xjta_s1n41") (list 11 4 8) (list 4 0 1) (list 21)
+                        (list 0 "xjtd_s1n41") (list 11 4 8) (list 4 0 2) (list 21))
+                  '(("xjtbl_s1n41" "xjta_s1n41" "xjtd_s1n41")))
+                (list "xfn_s1n41_leaf" 0 80 t (list (list 0 "xfn_s1n41_leaf") (list 4 0 7) (list 21)))))
+        "not proven in [0, 2)"))))
 
 ;; R2 adversarial hardening negatives covering H-new-1 (compact tk=2 traps), C1 (push/pop/push and dead-block pop),
 ;; R2-H1 (compact calling rt-nhr-safe helpers directly/transitively), and R2-M1 (arbitrary framed spill & compact read).
 (def- xav-pol-neg-s1-r2-cases () -> list
-  (list
-    ;; S1-N42 (R2 Part1 H-new-1): compact push r12 function directly calling tk=2 rt_type_err is disqualified from mir-nhr
-    (list "s1-neg-r2-compact-direct-tk2-trap" t
-      (xav-pol-dump "xfn_s1n42" 0
-        (list (list 0 "xfn_s1n42") (list 18 12) (list 4 12 9) (list 9 "rt_type_err") (list 19 12) (list 21)))
-      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
-    ;; S1-N42b (R2 Part1 H-new-1 + R3 B1): compact push r12 caller calling clean sibling that jumps to tk=2 rt_type_err
-    ;; is pruned from mir-nhr by the joint GFP+LFP compact-tk2 fixpoint before entering compact r12-borrowed state
-    (list "s1-neg-r2-compact-calls-tk2-sibling" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n42b" 0 80 t
-                (list (list 0 "xfn_s1n42b") (list 18 12) (list 4 12 9) (list 9 "xfn_s1n42b_te") (list 19 12) (list 21)))
-              (list "xfn_s1n42b_te" 0 80 t (list (list 0 "xfn_s1n42b_te") (list 7 "rt_type_err")))))
-      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
-    ;; S1-N42c (R3 B1): framed NHR caller calling compact push-r12 middle callee that calls framed tk=2 helper:
-    ;; joint fixpoint prunes middle (compact tk=2) from mir-nhr, so framed top rejects the call immediately
-    (list "s1-neg-r3-b1-framed-calls-compact-tk2-pruned" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n42c_top" 0 80 t
-                (list (list 0 "xfn_s1n42c_top") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
-                      (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 9 "xfn_s1n42c_mid")
-                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_s1n42c_mid" 0 80 t
-                (list (list 0 "xfn_s1n42c_mid") (list 18 12) (list 4 12 2) (list 9 "xfn_s1n42c_bot") (list 19 12) (list 21)))
-              (list "xfn_s1n42c_bot" 0 80 t
-                (list (list 0 "xfn_s1n42c_bot") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24)
-                      (list 3 5 -16 12) (list 7 "rt_type_err")))))
-      "xfn_s1n42c_top@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")
-    ;; S1-N43 (R2/R3 Part1 C1): stack-balanced push r12; pop r12; push r12; mov r12, 1; pop rax; ret (rsp=0 at ret)
-    ;; proves soffs dataflow rejects unbalanced re-push even though compact-mask saw push+pop
-    (list "s1-neg-r2-compact-push-pop-push-r12" t
-      (xav-pol-dump "xfn_s1n43" 0
-        (list (list 0 "xfn_s1n43") (list 18 12) (list 19 12) (list 18 12) (list 4 12 1) (list 19 0) (list 21)))
-      "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
-    ;; S1-N44 (R2/R3/R4 Part1 C1): dead-block pop r12 with stack-balanced live path (pop rax -> rsp=0 at ret)
-    ;; proves dead-block pop cannot satisfy live restore; R3/R4 compact-save rule rejects pop rax at r12 slot
-    (list "s1-neg-r2-compact-dead-block-pop-r12" t
-      (xav-pol-dump "xfn_s1n44" 0
-        (list (list 0 "xfn_s1n44") (list 18 12) (list 4 12 1) (list 19 0) (list 21) (list 0 90) (list 19 12) (list 21)))
-      "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
-    ;; S1-N45 (R2 Part2 R2-H1 + R3 B1): compact push r12 caller calling clean sibling that calls rt-nhr-safe rt_b_car (tk=2)
-    ;; is pruned from mir-nhr by the joint compact-tk2 fixpoint before entering compact r12-borrowed state
-    (list "s1-neg-r2-compact-calls-rt-nhr-safe-sibling" t
-      (xav-pol-fns-dump
-        (list (list "xfn_s1n45" 0 80 t
-                (list (list 0 "xfn_s1n45") (list 18 12) (list 4 12 9) (list 9 "xfn_s1n45_car") (list 19 12) (list 21)))
-              (list "xfn_s1n45_car" 0 80 t
-                (list (list 0 "xfn_s1n45_car") (list 12 4 8) (list 9 "rt_b_car") (list 11 4 8) (list 21)))))
-      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
-    ;; S1-N45b (R2 Part2 R2-H1): compact push r12 function directly calling rt-nhr-safe rt_b_car is disqualified
-    (list "s1-neg-r2-compact-direct-rt-nhr-safe" t
-      (xav-pol-dump "xfn_s1n45b" 0
-        (list (list 0 "xfn_s1n45b") (list 18 12) (list 4 12 9) (list 9 "rt_b_car") (list 19 12) (list 21)))
-      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
-    ;; S1-N46 (R2 Part2 R2-M1): framed NHR function spilling live r12 to arbitrary local [rbp-32] (declared -16)
-    (list "s1-neg-r2-framed-arbitrary-r12-spill" t
-      (xav-pol-dump "xfn_s1n46" 0
-        (list (list 0 "xfn_s1n46") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 40)
-              (list 3 5 -32 12) (list 2 0 5 -32) (list 1 4 5) (list 19 5) (list 21)))
-      "R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
-    ;; S1-N47 (R2 Part2 R2-M1): compact frame reading saved r12 slot directly via mov rax, [rsp+0]
-    (list "s1-neg-r2-compact-read-saved-r12-slot" t
-      (xav-pol-dump "xfn_s1n47" 0
-        (list (list 0 "xfn_s1n47") (list 18 12) (list 2 0 4 0) (list 19 12) (list 21)))
-      "R4 violation: unframed read of saved heap-register slot")
-    ;; S1-N47b (R3 Part3): compact frame reading saved r13 slot at non-zero displacement [rsp+8] under push rbx
-    (list "s1-neg-r3-compact-read-saved-r13-slot-off8" t
-      (xav-pol-dump "xfn_s1n47b" 0
-        (list (list 0 "xfn_s1n47b") (list 18 13) (list 18 3) (list 2 0 4 8) (list 19 3) (list 19 13) (list 21)))
-      "R4 violation: unframed read of saved heap-register slot")
-    ;; S1-N48 (R2 Part2 R2-L1): unframed non-NHR push r12; pop rax cannot leak raw nursery pointer into rax
-    (list "s1-neg-r2-unframed-push-r12-pop-rax-leak" t
-      (xav-pol-dump "xfn_s1n48" 0
-        (list (list 0 "xfn_s1n48") (list 18 12) (list 19 0) (list 21)))
-      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")))
+  (append
+    (list
+      ;; S1-N42 (R2 Part1 H-new-1): compact push r12 function directly calling tk=2 rt_type_err is disqualified from mir-nhr
+      (list "s1-neg-r2-compact-direct-tk2-trap" t
+        (xav-pol-dump "xfn_s1n42" 0
+          (list (list 0 "xfn_s1n42") (list 18 12) (list 4 12 9) (list 9 "rt_type_err") (list 19 12) (list 21)))
+        "R4 violation: unframed push of heap register r12 outside no-heap-regs function"))
+    (append
+      (xav-pol-mneg-rows "s1-neg-" t
+        '(("r2-compact-calls-tk2-sibling" ;; S1-N42b (R2 Part1 H-new-1 + R3 B1): compact push r12 caller calling clean sibling that jumps to tk=2 rt_type_err is pruned from mir-nhr by the joint GFP+LFP compact-tk2 fixpoint before entering compact r12-borrowed state
+            (("xfn_s1n42b" ((18 12) (4 12 9) (9 "xfn_s1n42b_te") (19 12))) ("xfn_s1n42b_te" ((0 "xfn_s1n42b_te") (7 "rt_type_err"))))
+            "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
+          ("r3-b1-framed-calls-compact-tk2-pruned" ;; S1-N42c (R3 B1): framed NHR caller calling compact push-r12 middle callee that calls framed tk=2 helper: joint fixpoint prunes middle (compact tk=2) from mir-nhr, so framed top rejects the call immediately
+            (("xfn_s1n42c_top" ((18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12) (3 5 -24 13) (4 12 1) (9 "xfn_s1n42c_mid") (2 12 5 -16)
+                                (2 13 5 -24) (1 4 5) (19 5)))
+             ("xfn_s1n42c_mid" ((18 12) (4 12 2) (9 "xfn_s1n42c_bot") (19 12)))
+             ("xfn_s1n42c_bot" ((0 "xfn_s1n42c_bot") (18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (7 "rt_type_err"))))
+            "xfn_s1n42c_top@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")) nil)
+      (append
+        (xav-pol-neg-rows "s1-neg-r2-compact-" t
+          '(("push-pop-push-r12" "xfn_s1n43" ;; S1-N43 (R2/R3 Part1 C1): stack-balanced push r12; pop r12; push r12; mov r12, 1; pop rax; ret (rsp=0 at ret) proves soffs dataflow rejects unbalanced re-push even though compact-mask saw push+pop
+              ((18 12) (19 12) (18 12) (4 12 1) (19 0)) "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")
+            ("dead-block-pop-r12" "xfn_s1n44" ;; S1-N44 (R2/R3/R4 Part1 C1): dead-block pop r12 with stack-balanced live path (pop rax -> rsp=0 at ret) proves dead-block pop cannot satisfy live restore; R3/R4 compact-save rule rejects pop rax at r12 slot
+              ((18 12) (4 12 1) (19 0) (21) (0 90) (19 12)) "R3/R4 violation: compact pop reg mismatch for saved callee-saved slot")) nil)
+        (append
+          (list
+            ;; S1-N45 (R2 Part2 R2-H1 + R3 B1): compact push r12 caller calling clean sibling that calls rt-nhr-safe rt_b_car (tk=2)
+            ;; is pruned from mir-nhr by the joint compact-tk2 fixpoint before entering compact r12-borrowed state
+            (list "s1-neg-r2-compact-calls-rt-nhr-safe-sibling" t
+              (xav-pol-fns-dump
+                (list (list "xfn_s1n45" 0 80 t
+                        (list (list 0 "xfn_s1n45") (list 18 12) (list 4 12 9) (list 9 "xfn_s1n45_car") (list 19 12) (list 21)))
+                      (list "xfn_s1n45_car" 0 80 t
+                        (list (list 0 "xfn_s1n45_car") (list 12 4 8) (list 9 "rt_b_car") (list 11 4 8) (list 21)))))
+              "R4 violation: unframed push of heap register r12 outside no-heap-regs function"))
+          (xav-pol-neg-rows "s1-neg-" t
+            '(("r2-compact-direct-rt-nhr-safe" "xfn_s1n45b" ;; S1-N45b (R2 Part2 R2-H1): compact push r12 function directly calling rt-nhr-safe rt_b_car is disqualified
+                ((18 12) (4 12 9) (9 "rt_b_car") (19 12)) "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
+              ("r2-framed-arbitrary-r12-spill" "xfn_s1n46" ;; S1-N46 (R2 Part2 R2-M1): framed NHR function spilling live r12 to arbitrary local [rbp-32] (declared -16)
+                ((18 5) (1 5 4) (20 1515870752) (12 4 40) (3 5 -32 12) (2 0 5 -32) (1 4 5) (19 5)) "R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
+              ("r2-compact-read-saved-r12-slot" "xfn_s1n47" ;; S1-N47 (R2 Part2 R2-M1): compact frame reading saved r12 slot directly via mov rax, [rsp+0]
+                ((18 12) (2 0 4 0) (19 12)) "R4 violation: unframed read of saved heap-register slot")
+              ("r3-compact-read-saved-r13-slot-off8" "xfn_s1n47b" ;; S1-N47b (R3 Part3): compact frame reading saved r13 slot at non-zero displacement [rsp+8] under push rbx
+                ((18 13) (18 3) (2 0 4 8) (19 3) (19 13)) "R4 violation: unframed read of saved heap-register slot")
+              ("r2-unframed-push-r12-pop-rax-leak" "xfn_s1n48" ;; S1-N48 (R2 Part2 R2-L1): unframed non-NHR push r12; pop rax cannot leak raw nursery pointer into rax
+                ((18 12) (19 0)) "R4 violation: unframed push of heap register r12 outside no-heap-regs function")) nil))))))
 
 ;; Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
 ;; entry block / epilogue tail does not mark those registers live-on-entry for callers.
@@ -1850,41 +1493,17 @@
 ;; pointers across all 8 exempt GPRs must never bypass liveness checks.
 (def- xav-pol-neg-isr-cases () -> list
   (append
-    (list
-      ;; Saving/reloading rax in callee must still mark rax live-on-entry (blocks frame-pointer laundering).
-      (list "isr-neg-save-reload-rax" t
-        (xav-pol-fns-dump
-          (list (list "xfn_isrn1a" 0 80 t
-                  (list (list 0 "xfn_isrn1a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
-                        (list 1 0 4) (list 9 "xfn_isrn1b") (list 1 7 0) (list 1 6 0) (list 9 "rt_b_cons")
-                        (list 1 4 5) (list 19 5) (list 21)))
-                (list "xfn_isrn1b" 0 80 t
-                  (list (list 0 "xfn_isrn1b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
-                        (list 3 5 -16 0) (list 2 0 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
-        "frame pointer passed in rax to xfn_isrn1b")
-      ;; Saving/reloading rdx in a multi-value callee (gs:[216] store) must still mark rdx live-on-entry.
-      (list "isr-neg-save-reload-mv-rdx" t
-        (xav-pol-fns-dump
-          (list (list "xfn_isrn2a" 0 80 t
-                  (list (list 0 "xfn_isrn2a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
-                        (list 1 2 4) (list 9 "xfn_isrn2b") (list 1 7 0) (list 1 6 2) (list 9 "rt_b_cons")
-                        (list 1 4 5) (list 19 5) (list 21)))
-                (list "xfn_isrn2b" 0 80 t
-                  (list (list 0 "xfn_isrn2b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
-                        (list 3 5 -16 2) (list 4 2 8) (list 4 0 8) (list 4 11 2) (list 71 216 11)
-                        (list 14 11 5 16) (list 71 224 11) (list 2 2 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
-        "frame pointer passed in rdx to xfn_isrn2b")
-      ;; Laundering saved r10 closure-environment via `pop rcx` must still flag r10 closure-env read.
-      (list "isr-neg-pop-r10-clo" t
-        (xav-pol-fns-dump
-          (list (list "xfn_isrn3a" 0 80 t
-                  (list (list 0 "xfn_isrn3a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 10 4096)
-                        (list 9 "xfn_isrn3b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-                (list "xfn_isrn3b" 0 80 t
-                  (list (list 0 "xfn_isrn3b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-                        (list 3 5 -16 10) (list 19 1) (list 2 2 1 36)
-                        (list 4 0 7) (list 2 10 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
-        "reads r10"))
+    (xav-pol-mneg-rows "isr-neg-" t
+      '(("save-reload-rax" ;; Saving/reloading rax in callee must still mark rax live-on-entry (blocks frame-pointer laundering).
+          (("xfn_isrn1a" (fr (12 4 8) (1 0 4) (9 "xfn_isrn1b") (1 7 0) (1 6 0) (9 "rt_b_cons")))
+           ("xfn_isrn1b" (fr (12 4 8) (3 5 -16 0) (2 0 5 -16)))) "frame pointer passed in rax to xfn_isrn1b")
+        ("save-reload-mv-rdx" ;; Saving/reloading rdx in a multi-value callee (gs:[216] store) must still mark rdx live-on-entry.
+          (("xfn_isrn2a" (fr (12 4 8) (1 2 4) (9 "xfn_isrn2b") (1 7 0) (1 6 2) (9 "rt_b_cons")))
+           ("xfn_isrn2b" (fr (12 4 8) (3 5 -16 2) (4 2 8) (4 0 8) (4 11 2) (71 216 11) (14 11 5 16) (71 224 11) (2 2 5 -16))))
+          "frame pointer passed in rdx to xfn_isrn2b")
+        ("pop-r10-clo" ;; Laundering saved r10 closure-environment via `pop rcx` must still flag r10 closure-env read.
+          (("xfn_isrn3a" (fr (4 10 4096) (9 "xfn_isrn3b") (4 0 7)))
+           ("xfn_isrn3b" (fr (12 4 16) (3 5 -16 10) (19 1) (2 2 1 36) (4 0 7) (2 10 5 -16)))) "reads r10")) nil)
     (xav-pol-neg-isr-pop-fp-cases
       '((1 . "rcx") (2 . "rdx") (6 . "rsi") (7 . "rdi") (8 . "r8") (9 . "r9") (10 . "r10") (11 . "r11")))))
 
@@ -1892,239 +1511,111 @@
 ;; (b) aligned 8-byte `movsd` store overwriting a `'clob` spill slot, and (c) signed `cmp r, imm; jcc` proving `r != 7`
 ;; clearing nil-only `nfx` (when `cd.ptr60` is clear).
 (def- xav-pol-pos-fp3-cases () -> list
-  (list
-    (list "fp3-pos-and-ri-je-zero" t
-      (xav-pol-dump "xfn_fp3p1" 2
-        (list (list 0 "xfn_fp3p1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 6 7) (list 31 6 7) (list 5 "e" 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
-    (list "fp3-pos-movsd-overwrite-clob" t
-      (xav-pol-fns-dump
-        (list (list "xfn_fp3p2a" 0 80 t
-                (list (list 0 "xfn_fp3p2a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-                      (list 9 "xfn_fp3p2b") (list 3 5 -16 6) (list 96 5 -16 0) (list 95 1 5 -16)
-                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_fp3p2b" 0 80 t (list (list 0 "xfn_fp3p2b") (list 70 6 0) (list 4 0 7) (list 21))))))
-    (list "fp3-pos-nonnil-cmp-lea-extra-arg" t
-      (xav-pol-dump "xfn_fp3p3" 0
-        (list (list 0 "xfn_fp3p3") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 8) (list 5 "l" 9) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
-              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    ;; Edge-table boundary positives: rcx is fixnum 2 or nil (7) at the compare, so each named edge holds rcx != 7.
-    ;; (c) `cmp rcx, 7; je` fallthrough holds rcx != 7.
-    (list "fp3-pos-nonnil-je7-fall" t
-      (xav-pol-dump "xfn_fp3p4" 0
-        (list (list 0 "xfn_fp3p4") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 7) (list 5 "e" 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    ;; (c) `cmp rcx, 6; jg` fallthrough holds rcx <= 6.
-    (list "fp3-pos-nonnil-jg6-fall" t
-      (xav-pol-dump "xfn_fp3p5" 0
-        (list (list 0 "xfn_fp3p5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 6) (list 5 "g" 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    ;; (c) `cmp rcx, 7; je <trap>`: the fallthrough (the only edge) holds rcx != 7.
-    (list "fp3-pos-nonnil-je7-trap-target" t
-      (xav-pol-dump "xfn_fp3p6" 0
-        (list (list 0 "xfn_fp3p6") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 7) (list 5 "e" "rt_fx_ovf") (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    ;; (a) `and rsi, 7; jne` fallthrough is the ZF=1 edge: rsi is fixnum 0 there.
-    (list "fp3-pos-and-ri-jne-fall" t
-      (xav-pol-dump "xfn_fp3p7" 2
-        (list (list 0 "xfn_fp3p7") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 6 7) (list 31 6 7) (list 5 "ne" 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 4 0 7)
-              (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
-    ;; (a) `mov rdx, rcx; and rdx, 7; je` proves pre-`and` copy rcx is fixnum on ZF=1 (t50 fan-sum shape).
-    (list "fp3-pos-and-ri-copy-fx7" t
-      (xav-pol-dump "xfn_fp3p8" 2
-        (list (list 0 "xfn_fp3p8") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 1 7) (list 1 2 1) (list 31 2 7) (list 5 "e" 9)
-              (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 23 1 1) (list 3 5 -24 1) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
-    ;; (a) `mov rdx, rcx; and rdx, 7; sete sil; movzx rsi, sil; jne` proves rcx fixnum on fallthrough and rsi=0 at target.
-    (list "fp3-pos-and-ri-setcc-movzx-jne" t
-      (xav-pol-dump "xfn_fp3p9" 2
-        (list (list 0 "xfn_fp3p9") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 1 7) (list 1 2 1) (list 31 2 7) (list 140 "e" 6) (list 141 6) (list 5 "ne" 9)
-              (list 23 1 1) (list 3 5 -24 1) (list 4 6 7) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
-    ;; (d) `mov rcx, [rbp-56]; mov rdx, [rbp-48]; test rcx, 7; jne` refines slot [rbp-56] across the unrelated load (t29 shape).
-    (list "fp3-pos-fx-guard-slot-intervening-load" t
-      (xav-pol-dump "xfn_fp3p10" 2
-        (list (list 0 "xfn_fp3p10") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 3 5 -48 6) (list 3 5 -56 7) (list 2 1 5 -56) (list 2 2 5 -48) (list 13 1 7) (list 5 "ne" 9)
-              (list 9 "rt_b_cons") (list 2 0 5 -56) (list 12 0 8) (list 3 5 -24 0) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons")
-              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
+  (append
+    (list
+      (list "fp3-pos-and-ri-je-zero" t
+        (xav-pol-dump "xfn_fp3p1" 2
+          (list (list 0 "xfn_fp3p1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
+                (list 1 6 7) (list 31 6 7) (list 5 "e" 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
+                (list 0 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+      (list "fp3-pos-movsd-overwrite-clob" t
+        (xav-pol-fns-dump
+          (list (list "xfn_fp3p2a" 0 80 t
+                  (list (list 0 "xfn_fp3p2a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
+                        (list 9 "xfn_fp3p2b") (list 3 5 -16 6) (list 96 5 -16 0) (list 95 1 5 -16)
+                        (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_fp3p2b" 0 80 t (list (list 0 "xfn_fp3p2b") (list 70 6 0) (list 4 0 7) (list 21)))))))
+    (xav-pol-pos-rows "fp3-pos-" t
+      '(("nonnil-cmp-lea-extra-arg" "xfn_fp3p3"
+          (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 8) (5 "l" 9) (14 0 1 -8) (71 512 0) (150 200 1) (0 9) (4 0 7)))
+        ("nonnil-je7-fall" "xfn_fp3p4" ;; Edge-table boundary positives: rcx is fixnum 2 or nil (7) at the compare, so each named edge holds rcx != 7. (c) `cmp rcx, 7; je` fallthrough holds rcx != 7.
+          (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 7) (5 "e" 10) (14 0 1 -8) (71 512 0) (150 200 1) (4 0 7) (1 4 5)
+           (19 5) (21) (0 10) (4 0 7)))
+        ("nonnil-jg6-fall" "xfn_fp3p5" ;; (c) `cmp rcx, 6; jg` fallthrough holds rcx <= 6.
+          (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 6) (5 "g" 10) (14 0 1 -8) (71 512 0) (150 200 1) (4 0 7) (1 4 5)
+           (19 5) (21) (0 10) (4 0 7)))
+        ("nonnil-je7-trap-target" "xfn_fp3p6" ;; (c) `cmp rcx, 7; je <trap>`: the fallthrough (the only edge) holds rcx != 7.
+          (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 7) (5 "e" "rt_fx_ovf") (14 0 1 -8) (71 512 0) (150 200 1) (4 0 7)))
+        ("and-ri-jne-fall" "xfn_fp3p7" 2 ;; (a) `and rsi, 7; jne` fallthrough is the ZF=1 edge: rsi is fixnum 0 there.
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (1 6 7) (31 6 7) (5 "ne" 9) (3 5 -24 6) (9 "rt_b_cons") (4 0 7) (2 3 5 -16) (1 4 5)
+           (19 5) (21) (0 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5)))
+        ("and-ri-copy-fx7" "xfn_fp3p8" 2 ;; (a) `mov rdx, rcx; and rdx, 7; je` proves pre-`and` copy rcx is fixnum on ZF=1 (t50 fan-sum shape).
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (1 1 7) (1 2 1) (31 2 7) (5 "e" 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5) (21) (0 9)
+           (23 1 1) (3 5 -24 1) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5)))
+        ("and-ri-setcc-movzx-jne" "xfn_fp3p9" 2 ;; (a) `mov rdx, rcx; and rdx, 7; sete sil; movzx rsi, sil; jne` proves rcx fixnum on fallthrough and rsi=0 at target.
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (1 1 7) (1 2 1) (31 2 7) (140 "e" 6) (141 6) (5 "ne" 9) (23 1 1) (3 5 -24 1)
+           (4 6 7) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5) (21) (0 9) (3 5 -24 6) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5)))
+        ("fx-guard-slot-intervening-load" "xfn_fp3p10" 2 ;; (d) `mov rcx, [rbp-56]; mov rdx, [rbp-48]; test rcx, 7; jne` refines slot [rbp-56] across the unrelated load (t29 shape).
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (3 5 -48 6) (3 5 -56 7) (2 1 5 -56) (2 2 5 -48) (13 1 7) (5 "ne" 9) (9 "rt_b_cons")
+           (2 0 5 -56) (12 0 8) (3 5 -24 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (0 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5)))) nil)))
 
 ;; Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
 ;; store / register-clobber boundaries.
 (def- xav-pol-neg-fp3b-cases () -> list
-  (list
-    ;; (a4) `and rdx, 7; sete cl; movzx rcx, cl; jne`: setcc overwrites copy rcx with raw 1 on ZF=1 -> MUST reject.
-    (list "fp3-neg-and-ri-setcc-clobbers-copy" t
-      (xav-pol-dump "xfn_fp3n3b" 2
-        (list (list 0 "xfn_fp3n3b") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 1 7) (list 1 2 1) (list 31 2 7) (list 140 "e" 1) (list 141 1) (list 5 "ne" 9)
-              (list 3 5 -24 1) (list 9 "rt_b_cons")
-              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation")
-    ;; (d1) intervening store overwrites [rbp-56] between reload and `test rcx, 7; jne` -> slot MUST NOT be refined.
-    (list "fp3-neg-fx-guard-slot-intervening-store" t
-      (xav-pol-dump "xfn_fp3n3c" 2
-        (list (list 0 "xfn_fp3n3c") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 4 6 7) (list 3 5 -56 7) (list 2 1 5 -56) (list 3 5 -56 6) (list 13 1 7) (list 5 "ne" 9)
-              (list 2 0 5 -56) (list 12 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
-              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation")
-    ;; (d2) intervening reload into `tr` (rcx) from [rbp-64] clobbers the [rbp-56] reload -> [rbp-56] MUST NOT be refined.
-    (list "fp3-neg-fx-guard-slot-intervening-clobber-tr" t
-      (xav-pol-dump "xfn_fp3n3d" 2
-        (list (list 0 "xfn_fp3n3d") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 4 6 7) (list 3 5 -56 6) (list 3 5 -64 7) (list 2 1 5 -56) (list 2 1 5 -64) (list 13 1 7) (list 5 "ne" 9)
-              (list 2 0 5 -56) (list 12 0 8) (list 3 5 -24 0) (list 9 "rt_b_cons")
-              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation")))
+  (xav-pol-neg-rows "fp3-neg-" t
+    '(("and-ri-setcc-clobbers-copy" "xfn_fp3n3b" 2 ;; (a4) `and rdx, 7; sete cl; movzx rcx, cl; jne`: setcc overwrites copy rcx with raw 1 on ZF=1 -> MUST reject.
+        ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (1 1 7) (1 2 1) (31 2 7) (140 "e" 1) (141 1) (5 "ne" 9) (3 5 -24 1) (9 "rt_b_cons")
+         (0 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5)) "R1 violation")
+      ("fx-guard-slot-intervening-store" "xfn_fp3n3c" 2 ;; (d1) intervening store overwrites [rbp-56] between reload and `test rcx, 7; jne` -> slot MUST NOT be refined.
+        ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (4 6 7) (3 5 -56 7) (2 1 5 -56) (3 5 -56 6) (13 1 7) (5 "ne" 9) (2 0 5 -56) (12 0 8)
+         (3 5 -24 0) (9 "rt_b_cons") (0 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5)) "R1 violation")
+      ("fx-guard-slot-intervening-clobber-tr" "xfn_fp3n3d" 2 ;; (d2) intervening reload into `tr` (rcx) from [rbp-64] clobbers the [rbp-56] reload -> [rbp-56] MUST NOT be refined.
+        ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (4 6 7) (3 5 -56 6) (3 5 -64 7) (2 1 5 -56) (2 1 5 -64) (13 1 7) (5 "ne" 9)
+         (2 0 5 -56) (12 0 8) (3 5 -24 0) (9 "rt_b_cons") (0 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5)) "R1 violation")) nil))
 
 ;; Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed.
 (def- xav-pol-neg-fp3-cases () -> list
-  (list
-    ;; (a1) `and r, 7; je` must NOT refine the ZF=0 fallthrough edge (r in 1..7 is raw, not fixnum 0).
-    (list "fp3-neg-and-ri-wrong-polarity" t
-      (xav-pol-dump "xfn_fp3n1" 2
-        (list (list 0 "xfn_fp3n1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 6 7) (list 31 6 7) (list 5 "e" 9) (list 3 5 -24 6) (list 9 "rt_b_cons")
-              (list 0 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation")
-    ;; (a2) `and r1, 8; je` (non-tag mask) overwrites r1, so a pre-`and` copy r2 (raw 3, where 3 & 8 == 0) must NOT be
-    ;;      refined on ZF=1 (mask 7 is a full fixnum tag guard proven by xav-fx-guard-edge).
-    (list "fp3-neg-and-ri-copy-not-refined" t
-      (xav-pol-dump "xfn_fp3n2" 2
-        (list (list 0 "xfn_fp3n2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 4 2 8) (list 31 2 1) (list 1 6 2) (list 31 6 8) (list 5 "e" 9)
-              (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 3 5 -24 2) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation")
-    ;; (a3) `and rax, -8; je` on a return-address word (`cd.adr`) must still stay denied by R2-03.
-    (list "fp3-neg-and-ri-retaddr-adr" t
-      (xav-pol-dump "xfn_fp3n3" 2
-        (list (list 0 "xfn_fp3n3") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 2 0 5 8) (list 31 0 -8) (list 5 "e" 9)
-              (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 3 5 -24 0) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation")
-    ;; (b1) `movsd xmm0, [rbp-16]` load from a `'clob` spill slot must remain rejected.
-    (list "fp3-neg-clob-movsd-load" t
-      (xav-pol-fns-dump
-        (list (list "xfn_fp3n4a" 0 80 t
-                (list (list 0 "xfn_fp3n4a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-                      (list 9 "xfn_fp3n4b") (list 3 5 -16 6) (list 95 0 5 -16)
-                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_fp3n4b" 0 80 t (list (list 0 "xfn_fp3n4b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "partial, vector or atomic access to a call-clobbered spill slot")
-    ;; (b2) Unaligned `movsd [rbp-20], xmm0` overlapping a `'clob` spill slot must remain rejected.
-    (list "fp3-neg-clob-movsd-unaligned" t
-      (xav-pol-fns-dump
-        (list (list "xfn_fp3n5a" 0 80 t
-                (list (list 0 "xfn_fp3n5a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-                      (list 9 "xfn_fp3n5b") (list 3 5 -24 6) (list 96 5 -20 0)
-                      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_fp3n5b" 0 80 t (list (list 0 "xfn_fp3n5b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "partial, vector or atomic access to a call-clobbered spill slot")
-    ;; (b3) `movsd` overwrite of `'clob` leaves the slot raw (t), never GC-safe.
-    (list "fp3-neg-clob-movsd-reload-gpr-root" t
-      (xav-pol-fns-dump
-        (list (list "xfn_fp3n6a" 2 80 t
-                (list (list 0 "xfn_fp3n6a") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-                      (list 9 "xfn_fp3n6b") (list 3 5 -40 6) (list 96 5 -40 0) (list 2 0 5 -40)
-                      (list 3 5 -24 0) (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_fp3n6b" 0 80 t (list (list 0 "xfn_fp3n6b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "R1 violation")
-    ;; (b4) With `cd.k57` set (address in XMM), `movsd` overwrite of `'clob` still marks `'adr` so shifts cannot re-tag it.
-    (list "fp3-neg-clob-movsd-k57-adr" t
-      (xav-pol-fns-dump
-        (list (list "xfn_fp3n7a" 2 80 t
-                (list (list 0 "xfn_fp3n7a") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-                      (list 9 "xfn_fp3n7b") (list 3 5 -40 6) (list 2 1 5 8) (list 79 0 1) (list 96 5 -40 0)
-                      (list 2 0 5 -40) (list 35 0 3) (list 34 0 3) (list 3 5 -24 0) (list 9 "rt_b_cons")
-                      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_fp3n7b" 0 80 t (list (list 0 "xfn_fp3n7b") (list 70 6 0) (list 4 0 7) (list 21)))))
-      "R1 violation")
-    ;; (c1) Heap pointer (`rt_b_cons` sets `cd.ptr60`) must NOT have `nfx` cleared by `cmp r, 8; jl`.
-    (list "fp3-neg-nonnil-heap-ptr-cmp8" t
-      (xav-pol-dump "xfn_fp3n8" 0
-        (list (list 0 "xfn_fp3n8") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 9 "rt_b_cons") (list 10 0 8) (list 5 "l" 9) (list 14 1 0 -8) (list 71 512 1) (list 150 200 1)
-              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (c2) Static symbol (`mov-rrip` sets `cd.ptr60`) must NOT have `nfx` cleared by `cmp r, 8; jl`.
-    (list "fp3-neg-nonnil-sym-ptr-cmp8" t
-      (xav-pol-dump "xfn_fp3n9" 0
-        (list (list 0 "xfn_fp3n9") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 16 0 "xsym_1") (list 10 0 8) (list 5 "l" 9) (list 14 1 0 -8) (list 71 512 1) (list 150 200 1)
-              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (c3) Wrong bound `cmp r, 7; jl` leaves `r == 7` possible on fallthrough (`r >= 7`), so `nfx` must stay set.
-    (list "fp3-neg-nonnil-wrong-bound-cmp7" t
-      (xav-pol-dump "xfn_fp3n10" 0
-        (list (list 0 "xfn_fp3n10") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 0 7) (list 10 0 7) (list 5 "l" 9) (list 14 1 0 -8) (list 71 512 1) (list 150 200 1)
-              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (c4) Wrong polarity `cmp r, 8; jge` leaves `r == 7` possible on fallthrough (`r < 8`), so `nfx` must stay set.
-    (list "fp3-neg-nonnil-wrong-polarity-jge" t
-      (xav-pol-dump "xfn_fp3n11" 0
-        (list (list 0 "xfn_fp3n11") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 0 7) (list 10 0 8) (list 5 "ge" 9) (list 14 1 0 -8) (list 71 512 1) (list 150 200 1)
-              (list 0 9) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; Edge-table boundaries at imm 7 (rcx is fixnum 2 or nil at the compare): each named edge admits rcx == 7, so the
-    ;; `lea rax, [rcx-8]` stored into gs:[512] must stay raw. Each one kills one unsound arm of xav-nonnil-guard-edge.
-    ;; (c5) `cmp rcx, 7; je` target holds rcx == 7 (an e arm that always refines its target).
-    (list "fp3-neg-nonnil-je7-target" t
-      (xav-pol-dump "xfn_fp3n12" 0
-        (list (list 0 "xfn_fp3n12") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 7) (list 5 "e" 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (c6) `cmp rcx, 7; jle` target holds rcx <= 7 (an le arm testing imm > 7 instead of imm >= 7).
-    (list "fp3-neg-nonnil-jle7-target" t
-      (xav-pol-dump "xfn_fp3n13" 0
-        (list (list 0 "xfn_fp3n13") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 7) (list 5 "le" 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (c7) `cmp rcx, 7; jg` fallthrough holds rcx <= 7 (a g arm testing imm > 7 instead of imm >= 7).
-    (list "fp3-neg-nonnil-jg7-fall" t
-      (xav-pol-dump "xfn_fp3n14" 0
-        (list (list 0 "xfn_fp3n14") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 7) (list 5 "g" 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1)
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21) (list 0 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (c8) `cmp rcx, 7; jge` target holds rcx >= 7 (a ge arm testing imm >= 7 instead of imm > 7).
-    (list "fp3-neg-nonnil-jge7-target" t
-      (xav-pol-dump "xfn_fp3n15" 0
-        (list (list 0 "xfn_fp3n15") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-              (list 4 1 16) (list 10 7 0) (list 5 "e" 8) (list 4 1 7) (list 0 8)
-              (list 10 1 7) (list 5 "ge" 10) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 10) (list 14 0 1 -8) (list 71 512 0) (list 150 200 1) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "raw word stored into the GC-scanned extra-args gs:[512..8704)")
-    ;; (a4) `and rsi, 7; jne` target is the ZF=0 edge (rsi in 1..7): never refined (an and-ri shape forced to "e").
-    (list "fp3-neg-and-ri-jne-target" t
-      (xav-pol-dump "xfn_fp3n16" 2
-        (list (list 0 "xfn_fp3n16") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-              (list 1 6 7) (list 31 6 7) (list 5 "ne" 9) (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)
-              (list 0 9) (list 3 5 -24 6) (list 9 "rt_b_cons") (list 4 0 7) (list 2 3 5 -16) (list 1 4 5) (list 19 5)
-              (list 21)))
-      "R1 violation")))
+  (append
+    (xav-pol-neg-rows "fp3-neg-and-ri-" t
+      '(("wrong-polarity" "xfn_fp3n1" 2 ;; (a1) `and r, 7; je` must NOT refine the ZF=0 fallthrough edge (r in 1..7 is raw, not fixnum 0).
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (1 6 7) (31 6 7) (5 "e" 9) (3 5 -24 6) (9 "rt_b_cons") (0 9) (4 0 7) (2 3 5 -16)
+           (1 4 5) (19 5)) "R1 violation")
+        ("copy-not-refined" "xfn_fp3n2" 2 ;; (a2) `and r1, 8; je` (non-tag mask) overwrites r1, so a pre-`and` copy r2 (raw 3, where 3 & 8 == 0) must NOT be refined on ZF=1 (mask 7 is a full fixnum tag guard proven by xav-fx-guard-edge).
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (4 2 8) (31 2 1) (1 6 2) (31 6 8) (5 "e" 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5) (21)
+           (0 9) (3 5 -24 2) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5)) "R1 violation")
+        ("retaddr-adr" "xfn_fp3n3" 2 ;; (a3) `and rax, -8; je` on a return-address word (`cd.adr`) must still stay denied by R2-03.
+          ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (2 0 5 8) (31 0 -8) (5 "e" 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5) (21) (0 9)
+           (3 5 -24 0) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5)) "R1 violation")) nil)
+    (append
+      (xav-pol-mneg-rows "fp3-neg-clob-movsd-" t
+        '(("load" ;; (b1) `movsd xmm0, [rbp-16]` load from a `'clob` spill slot must remain rejected.
+            (("xfn_fp3n4a" (fr (12 4 32) (9 "xfn_fp3n4b") (3 5 -16 6) (95 0 5 -16) (4 0 7))) ("xfn_fp3n4b" ((70 6 0) (4 0 7))))
+            "partial, vector or atomic access to a call-clobbered spill slot")
+          ("unaligned" ;; (b2) Unaligned `movsd [rbp-20], xmm0` overlapping a `'clob` spill slot must remain rejected.
+            (("xfn_fp3n5a" (fr (12 4 32) (9 "xfn_fp3n5b") (3 5 -24 6) (96 5 -20 0) (4 0 7))) ("xfn_fp3n5b" ((70 6 0) (4 0 7))))
+            "partial, vector or atomic access to a call-clobbered spill slot")
+          ("reload-gpr-root" ;; (b3) `movsd` overwrite of `'clob` leaves the slot raw (t), never GC-safe.
+            (("xfn_fp3n6a" 2 ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (9 "xfn_fp3n6b") (3 5 -40 6) (96 5 -40 0) (2 0 5 -40) (3 5 -24 0)
+                              (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5)))
+             ("xfn_fp3n6b" ((70 6 0) (4 0 7)))) "R1 violation")
+          ("k57-adr" ;; (b4) With `cd.k57` set (address in XMM), `movsd` overwrite of `'clob` still marks `'adr` so shifts cannot re-tag it.
+            (("xfn_fp3n7a" 2 ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (9 "xfn_fp3n7b") (3 5 -40 6) (2 1 5 8) (79 0 1) (96 5 -40 0) (2 0 5 -40)
+                              (35 0 3) (34 0 3) (3 5 -24 0) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5)))
+             ("xfn_fp3n7b" ((70 6 0) (4 0 7)))) "R1 violation")) nil)
+      (xav-pol-neg-rows "fp3-neg-" t
+        '(("nonnil-heap-ptr-cmp8" "xfn_fp3n8" ;; (c1) Heap pointer (`rt_b_cons` sets `cd.ptr60`) must NOT have `nfx` cleared by `cmp r, 8; jl`.
+            (fr (12 4 16) (9 "rt_b_cons") (10 0 8) (5 "l" 9) (14 1 0 -8) (71 512 1) (150 200 1) (0 9) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-sym-ptr-cmp8" "xfn_fp3n9" ;; (c2) Static symbol (`mov-rrip` sets `cd.ptr60`) must NOT have `nfx` cleared by `cmp r, 8; jl`.
+            (fr (12 4 16) (16 0 "xsym_1") (10 0 8) (5 "l" 9) (14 1 0 -8) (71 512 1) (150 200 1) (0 9) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-wrong-bound-cmp7" "xfn_fp3n10" ;; (c3) Wrong bound `cmp r, 7; jl` leaves `r == 7` possible on fallthrough (`r >= 7`), so `nfx` must stay set.
+            (fr (12 4 16) (4 0 7) (10 0 7) (5 "l" 9) (14 1 0 -8) (71 512 1) (150 200 1) (0 9) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-wrong-polarity-jge" "xfn_fp3n11" ;; (c4) Wrong polarity `cmp r, 8; jge` leaves `r == 7` possible on fallthrough (`r < 8`), so `nfx` must stay set.
+            (fr (12 4 16) (4 0 7) (10 0 8) (5 "ge" 9) (14 1 0 -8) (71 512 1) (150 200 1) (0 9) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-je7-target" "xfn_fp3n12" ;; Edge-table boundaries at imm 7 (rcx is fixnum 2 or nil at the compare): each named edge admits rcx == 7, so the `lea rax, [rcx-8]` stored into gs:[512] must stay raw. Each one kills one unsound arm of xav-nonnil-guard-edge. (c5) `cmp rcx, 7; je` target holds rcx == 7 (an e arm that always refines its target).
+            (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 7) (5 "e" 10) (4 0 7) (1 4 5) (19 5) (21) (0 10) (14 0 1 -8)
+             (71 512 0) (150 200 1) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-jle7-target" "xfn_fp3n13" ;; (c6) `cmp rcx, 7; jle` target holds rcx <= 7 (an le arm testing imm > 7 instead of imm >= 7).
+            (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 7) (5 "le" 10) (4 0 7) (1 4 5) (19 5) (21) (0 10) (14 0 1 -8)
+             (71 512 0) (150 200 1) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-jg7-fall" "xfn_fp3n14" ;; (c7) `cmp rcx, 7; jg` fallthrough holds rcx <= 7 (a g arm testing imm > 7 instead of imm >= 7).
+            (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 7) (5 "g" 10) (14 0 1 -8) (71 512 0) (150 200 1) (4 0 7) (1 4 5)
+             (19 5) (21) (0 10) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("nonnil-jge7-target" "xfn_fp3n15" ;; (c8) `cmp rcx, 7; jge` target holds rcx >= 7 (a ge arm testing imm >= 7 instead of imm > 7).
+            (fr (12 4 16) (4 1 16) (10 7 0) (5 "e" 8) (4 1 7) (0 8) (10 1 7) (5 "ge" 10) (4 0 7) (1 4 5) (19 5) (21) (0 10) (14 0 1 -8)
+             (71 512 0) (150 200 1) (4 0 7)) "raw word stored into the GC-scanned extra-args gs:[512..8704)")
+          ("and-ri-jne-target" "xfn_fp3n16" 2 ;; (a4) `and rsi, 7; jne` target is the ZF=0 edge (rsi in 1..7): never refined (an and-ri shape forced to "e").
+            ((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (1 6 7) (31 6 7) (5 "ne" 9) (4 0 7) (2 3 5 -16) (1 4 5) (19 5) (21) (0 9)
+             (3 5 -24 6) (9 "rt_b_cons") (4 0 7) (2 3 5 -16) (1 4 5) (19 5)) "R1 violation")) nil))))
 
 ;; A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
 ;; `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
@@ -2207,54 +1698,39 @@
 ;; Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
 ;; leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
 (def- xav-pol-pos-tsv-cases () -> list
-  (list
-    ;; rcx parked around a product computed in rcx, reloaded dead before the epilogue.
-    (list "tsv-pos-park-around-temp" t
-      (xav-pol-tsv-pair "xfn_tsvp1a" "xfn_tsvp1b"
-        (list (list 1 1 7) (list 37 1 7) (list 3 5 -24 1) (list 2 1 5 -16))))
-    ;; The R131 `lib/sat_gen.aln` `shuffle` shape: after the stack-guard block, a GC-tagged frame parks rcx around a
-    ;; hoisted product; past the dead reload a loop rewrites rcx before every read and a runtime call follows, and
-    ;; `perm` tail-calls it with rcx clobbered by its own calls.
-    (list "tsv-pos-guarded-loop-preheader" t
-      (xav-pol-fns-dump
-        (list (list "xfn_tsvp2a" 0 80 t
-                (list (list 0 "xfn_tsvp2a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 4 7 7)
-                      (list 9 "xfn_tsv_clob") (list 4 7 7) (list 4 6 8) (list 4 2 16)
-                      (list 1 4 5) (list 19 5) (list 7 "xfn_tsvp2b")))
-              (list "xfn_tsv_clob" 0 80 t (list (list 0 "xfn_tsv_clob") (list 70 6 0) (list 4 0 7) (list 21)))
-              (list "xfn_tsvp2b" 1 80 nil
-                (list (list 0 "xfn_tsvp2b") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
-                      (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 40) (list 3 5 -16 7)
-                      (list 3 5 -48 1) (list 1 1 6) (list 37 1 6) (list 3 5 -40 1) (list 2 1 5 -48)
-                      (list 4 2 16) (list 7 9201)
-                      (list 0 9200) (list 2 1 5 -40) (list 11 1 8) (list 3 5 -40 1) (list 11 2 -8)
-                      (list 0 9201) (list 10 2 8) (list 5 "g" 9200)
-                      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 2 0 5 -16) (list 1 4 5) (list 19 5)
-                      (list 21))))))
-    ;; Formerly isr-neg-post-save-sub-rsp: a later `sub rsp` cannot reach the slot, and the dead reload means the
-    ;; callee never reads the frame pointer its caller passes in rdx.
-    (list "tsv-pos-post-save-sub-rsp" t
-      (xav-pol-fns-dump
-        (list (list "xfn_isrn4a" 0 80 t
-                (list (list 0 "xfn_isrn4a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
-                      (list 1 2 4) (list 9 "xfn_isrn4b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-              (list "xfn_isrn4b" 0 80 t
-                (list (list 0 "xfn_isrn4b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
-                      (list 3 5 -16 2) (list 12 4 8) (list 4 0 7) (list 2 2 5 -16)
-                      (list 1 4 5) (list 19 5) (list 21))))))
-    ;; A framed no-heap-regs caller borrowing r12 calls a framed no-heap-regs callee whose prologue follows the
-    ;; sunk stack guard, and whose setcc + movzx of borrowed r12 observes no heap-pointer bit (acr_crdt -O2).
-    (list "nhr-pos-calls-guarded-framed-nhr" nil (xav-pol-nhr-guard-pair "xfn_nhrgp" nil nil))
-    ;; ... and a callee whose -O2 shrink-wrapped prologue tests its arguments and may return before the frame.
-    (list "nhr-pos-calls-shrink-wrapped-nhr" nil (xav-pol-nhr-shrink-pair "xfn_nhrsp" (list (list 22 6 2))))
-    ;; The header binds wherever its prologue runs (xav-amir-nhr-pro-hdr): an instruction between the stack guard and
-    ;; the frame push or a balanced rsp move in the prefix touches no heap register before the borrow. A header pushed
-    ;; anywhere but in prologue position (rsp -8 after `push rbp; mov rbp, rsp`) is refused, and so is a call or trap
-    ;; before it (xav-amir-fp-hdr-err), so words the prefix leaves below rsp never reach rt_restore_heap_regs; a read of
-    ;; r12/r13 there, compares included, is refused too (nhr-neg-shrink-prefix-reads-r12, nhr-neg-guard-pre-reads-r12).
-    (list "nhr-pos-guard-not-before-frame" nil (xav-pol-nhr-guard-pair "xfn_nhrgp2" (list (list 4 0 7)) nil))
-    (list "nhr-pos-shrink-prefix-moves-rsp" nil
-      (xav-pol-nhr-shrink-pair "xfn_nhrsp2" (list (list 12 4 8) (list 11 4 8) (list 22 6 2))))))
+  (append
+    (list
+      ;; rcx parked around a product computed in rcx, reloaded dead before the epilogue.
+      (list "tsv-pos-park-around-temp" t
+        (xav-pol-tsv-pair "xfn_tsvp1a" "xfn_tsvp1b"
+          (list (list 1 1 7) (list 37 1 7) (list 3 5 -24 1) (list 2 1 5 -16)))))
+    (append
+      (xav-pol-mpos-rows "tsv-pos-" t
+        '(("guarded-loop-preheader" ;; The R131 `lib/sat_gen.aln` `shuffle` shape: after the stack-guard block, a GC-tagged frame parks rcx around a hoisted product; past the dead reload a loop rewrites rcx before every read and a runtime call follows, and `perm` tail-calls it with rcx clobbered by its own calls.
+            (("xfn_tsvp2a" ((0 "xfn_tsvp2a") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 7) (9 "xfn_tsv_clob") (4 7 7) (4 6 8) (4 2 16) (1 4 5) (19 5)
+                            (7 "xfn_tsvp2b")))
+             ("xfn_tsv_clob" ((70 6 0) (4 0 7)))
+             ("xfn_tsvp2b" 1 80 nil
+               ((70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err") (18 5) (1 5 4) (20 1) (12 4 40) (3 5 -16 7) (3 5 -48 1) (1 1 6) (37 1 6)
+                (3 5 -40 1) (2 1 5 -48) (4 2 16) (7 9201) (0 9200) (2 1 5 -40) (11 1 8) (3 5 -40 1) (11 2 -8) (0 9201) (10 2 8) (5 "g" 9200)
+                (4 7 7) (4 6 7) (9 "rt_b_cons") (2 0 5 -16) (1 4 5) (19 5)))))
+          ("post-save-sub-rsp" ;; Formerly isr-neg-post-save-sub-rsp: a later `sub rsp` cannot reach the slot, and the dead reload means the callee never reads the frame pointer its caller passes in rdx.
+            (("xfn_isrn4a" (fr (12 4 8) (1 2 4) (9 "xfn_isrn4b") (4 0 7)))
+             ("xfn_isrn4b" (fr (12 4 16) (3 5 -16 2) (12 4 8) (4 0 7) (2 2 5 -16)))))) nil)
+      (list
+        ;; A framed no-heap-regs caller borrowing r12 calls a framed no-heap-regs callee whose prologue follows the
+        ;; sunk stack guard, and whose setcc + movzx of borrowed r12 observes no heap-pointer bit (acr_crdt -O2).
+        (list "nhr-pos-calls-guarded-framed-nhr" nil (xav-pol-nhr-guard-pair "xfn_nhrgp" nil nil))
+        ;; ... and a callee whose -O2 shrink-wrapped prologue tests its arguments and may return before the frame.
+        (list "nhr-pos-calls-shrink-wrapped-nhr" nil (xav-pol-nhr-shrink-pair "xfn_nhrsp" (list (list 22 6 2))))
+        ;; The header binds wherever its prologue runs (xav-amir-nhr-pro-hdr): an instruction between the stack guard and
+        ;; the frame push or a balanced rsp move in the prefix touches no heap register before the borrow. A header pushed
+        ;; anywhere but in prologue position (rsp -8 after `push rbp; mov rbp, rsp`) is refused, and so is a call or trap
+        ;; before it (xav-amir-fp-hdr-err), so words the prefix leaves below rsp never reach rt_restore_heap_regs; a read of
+        ;; r12/r13 there, compares included, is refused too (nhr-neg-shrink-prefix-reads-r12, nhr-neg-guard-pre-reads-r12).
+        (list "nhr-pos-guard-not-before-frame" nil (xav-pol-nhr-guard-pair "xfn_nhrgp2" (list (list 4 0 7)) nil))
+        (list "nhr-pos-shrink-prefix-moves-rsp" nil
+          (xav-pol-nhr-shrink-pair "xfn_nhrsp2" (list (list 12 4 8) (list 11 4 8) (list 22 6 2))))))))
 
 ;; Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
 ;; return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
@@ -2739,196 +2215,80 @@
 ;; Positive cases for raw-pointer vector software helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`,
 ;; `rt_f16_widen_v`) and exact boxed FMA/FP16 arities (`rt_b_f32_to_f16_bits`, `rt_b_f16_bits_to_f32`).
 (def- xav-pol-pos-vscr-cases () -> list
-  (list
-    (list "vscr-pos-fma-v2f64" t
-      (xav-pol-dump "xfn_vscrp1" 0
-        (list (list 0 "xfn_vscrp1") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
-              (list 14 7 5 -64) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v2f64")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    (list "vscr-pos-fma-v4f32" t
-      (xav-pol-dump "xfn_vscrp2" 0
-        (list (list 0 "xfn_vscrp2") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
-              (list 14 7 5 -64) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v4f32")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    (list "vscr-pos-f16-narrow" t
-      (xav-pol-dump "xfn_vscrp3" 0
-        (list (list 0 "xfn_vscrp3") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 48)
-              (list 14 7 5 -48) (list 98 7 0 0) (list 98 7 16 0) (list 9 "rt_f16_narrow_v")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    (list "vscr-pos-f16-widen-01" t
-      (xav-pol-dump "xfn_vscrp4" 0
-        (list (list 0 "xfn_vscrp4") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-              (list 14 7 5 -32) (list 98 7 0 0) (list 163 6 6) (list 9 "rt_f16_widen_v")
-              (list 14 7 5 -32) (list 98 7 0 0) (list 4 8 1) (list 1 6 8) (list 9 "rt_f16_widen_v")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    (list "vscr-pos-rsp-base-fma" t
-      (xav-pol-dump "xfn_vscrp5" 0
-        (list (list 0 "xfn_vscrp5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 48)
-              (list 14 7 4 0) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v2f64")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
-    (list "vscr-pos-f32-to-f16-dead-rsi" t
-      (xav-pol-dump "xfn_vscrp6" 0
-        (list (list 0 "xfn_vscrp6") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 7) (list 14 6 5 -16) (list 9 "rt_b_f32_to_f16_bits")
-              (list 1 4 5) (list 19 5) (list 21))))))
+  (xav-pol-pos-rows "vscr-pos-" t
+    '(("fma-v2f64" "xfn_vscrp1" (fr (12 4 64) (14 7 5 -64) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 "rt_fma_soft_v2f64") (4 0 7)))
+      ("fma-v4f32" "xfn_vscrp2" (fr (12 4 64) (14 7 5 -64) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 "rt_fma_soft_v4f32") (4 0 7)))
+      ("f16-narrow" "xfn_vscrp3" (fr (12 4 48) (14 7 5 -48) (98 7 0 0) (98 7 16 0) (9 "rt_f16_narrow_v") (4 0 7)))
+      ("f16-widen-01" "xfn_vscrp4"
+        (fr (12 4 32) (14 7 5 -32) (98 7 0 0) (163 6 6) (9 "rt_f16_widen_v") (14 7 5 -32) (98 7 0 0) (4 8 1) (1 6 8) (9 "rt_f16_widen_v")
+         (4 0 7)))
+      ("rsp-base-fma" "xfn_vscrp5" (fr (12 4 48) (14 7 4 0) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 "rt_fma_soft_v2f64") (4 0 7)))
+      ("f32-to-f16-dead-rsi" "xfn_vscrp6" (fr (4 7 7) (14 6 5 -16) (9 "rt_b_f32_to_f16_bits")))) nil))
 
 ;; Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
 ;; half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.
 (def- xav-pol-neg-vscr-cases () -> list
-  (list
-    (list "vscr-neg-fma-forged-int" t
-      (xav-pol-dump "xfn_vscrn1" 0
-        (list (list 0 "xfn_vscrn1") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 4096) (list 9 "rt_fma_soft_v2f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "is not a known-offset frame pointer for rt_fma_soft_v2f64")
-    (list "vscr-neg-fma-retaddr" t
-      (xav-pol-dump "xfn_vscrn2" 0
-        (list (list 0 "xfn_vscrn2") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 14 7 5 8) (list 9 "rt_fma_soft_v4f32") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "overlaps protected frame header for rt_fma_soft_v4f32")
-    (list "vscr-neg-f16n-tc" t
-      (xav-pol-dump "xfn_vscrn3" 0
-        (list (list 0 "xfn_vscrn3") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 70 7 0) (list 9 "rt_f16_narrow_v") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "thread-context pointer passed in rdi to rt_f16_narrow_v")
-    (list "vscr-neg-f16w-half-oob" t
-      (xav-pol-dump "xfn_vscrn4" 0
-        (list (list 0 "xfn_vscrn4") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-              (list 14 7 5 -32) (list 98 7 0 0) (list 4 6 2) (list 9 "rt_f16_widen_v")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
-    (list "vscr-neg-f16w-half-neg" t
-      (xav-pol-dump "xfn_vscrn5" 0
-        (list (list 0 "xfn_vscrn5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-              (list 14 7 5 -32) (list 98 7 0 0) (list 4 6 -1) (list 9 "rt_f16_widen_v")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
-    (list "vscr-neg-f16w-half-tc" t
-      (xav-pol-dump "xfn_vscrn6" 0
-        (list (list 0 "xfn_vscrn6") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-              (list 14 7 5 -32) (list 98 7 0 0) (list 70 6 0) (list 9 "rt_f16_widen_v")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
-    (list "vscr-neg-fma-below-rsp" t
-      (xav-pol-dump "xfn_vscrn7" 0
-        (list (list 0 "xfn_vscrn7") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
-              (list 14 7 5 -64) (list 9 "rt_fma_soft_v2f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "below allocated stack rsp for rt_fma_soft_v2f64")
-    (list "vscr-neg-fma-gc-overlap" t
-      (xav-pol-dump "xfn_vscrn8" 1
-        (list (list 0 "xfn_vscrn8") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7) (list 12 4 48)
-              (list 14 7 5 -56) (list 98 7 0 0) (list 9 "rt_fma_soft_v2f64")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "overlaps GC-root slots for rt_fma_soft_v2f64")
-    (list "vscr-neg-fma-soffs-overlap" t
-      (xav-pol-dump "xfn_vscrn9" 0
-        (list (list 0 "xfn_vscrn9") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 56)
-              (list 3 5 -16 3) (list 14 7 5 -56) (list 98 7 0 0) (list 9 "rt_fma_soft_v2f64")
-              (list 2 3 5 -16) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "overlaps saved callee-saved register slot for rt_fma_soft_v2f64")
-    (list "vscr-neg-fma-uninit-out" t
-      (xav-pol-dump "xfn_vscrn10" 0
-        (list (list 0 "xfn_vscrn10") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
-              (list 14 7 5 -64) (list 9 "rt_fma_soft_v2f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "is not pre-initialized raw scratch for rt_fma_soft_v2f64")
-    (list "vscr-neg-fma-fx-out" t
-      (xav-pol-dump "xfn_vscrn11" 0
-        (list (list 0 "xfn_vscrn11") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
-              (list 142 5 -64 8) (list 142 5 -56 8) (list 14 7 5 -64) (list 9 "rt_fma_soft_v2f64")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "is not pre-initialized raw scratch for rt_fma_soft_v2f64")
-    (list "vscr-neg-fma-cfi-reload" t
-      (xav-pol-dump "xfn_vscrn12" 0
-        (list (list 0 "xfn_vscrn12") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
-              (list 14 7 5 -64) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v2f64")
-              (list 2 10 5 -64) (list 14 11 10 -4) (list 13 11 7) (list 5 "ne" "rt_err_notfn")
-              (list 2 11 10 4) (list 59 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "unverified call-r target r11")
-    (list "vscr-neg-err-i64-msg" t
-      (xav-pol-dump "xfn_vscrn13" 0
-        (list (list 0 "xfn_vscrn13") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 0) (list 9 "rt_err_i64_msg") (list 70 11 0) (list 4 0 999999999)
-              (list 3 11 328 0) (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_err_i64_msg")
-    (list "vscr-neg-f64-fma-rdx-tc" t
-      (xav-pol-dump "xfn_vscrn14" 0
-        (list (list 0 "xfn_vscrn14") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 7) (list 4 6 7) (list 70 2 0) (list 9 "rt_b_f64_fma")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "thread-context pointer passed in rdx to rt_b_f64_fma")
-    (list "vscr-neg-f32-fma-rdx-fp" t
-      (xav-pol-dump "xfn_vscrn15" 0
-        (list (list 0 "xfn_vscrn15") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 7) (list 4 6 7) (list 14 2 5 -16) (list 9 "rt_b_f32_fma")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "frame pointer passed in rdx to rt_b_f32_fma")))
+  (xav-pol-neg-rows "vscr-neg-" t
+    '(("fma-forged-int" "xfn_vscrn1"
+        (fr (4 7 4096) (9 "rt_fma_soft_v2f64") (4 0 7)) "is not a known-offset frame pointer for rt_fma_soft_v2f64")
+      ("fma-retaddr" "xfn_vscrn2" (fr (14 7 5 8) (9 "rt_fma_soft_v4f32") (4 0 7)) "overlaps protected frame header for rt_fma_soft_v4f32")
+      ("f16n-tc" "xfn_vscrn3" (fr (70 7 0) (9 "rt_f16_narrow_v") (4 0 7)) "thread-context pointer passed in rdi to rt_f16_narrow_v")
+      ("f16w-half-oob" "xfn_vscrn4"
+        (fr (12 4 32) (14 7 5 -32) (98 7 0 0) (4 6 2) (9 "rt_f16_widen_v") (4 0 7)) "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+      ("f16w-half-neg" "xfn_vscrn5"
+        (fr (12 4 32) (14 7 5 -32) (98 7 0 0) (4 6 -1) (9 "rt_f16_widen_v") (4 0 7)) "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+      ("f16w-half-tc" "xfn_vscrn6"
+        (fr (12 4 32) (14 7 5 -32) (98 7 0 0) (70 6 0) (9 "rt_f16_widen_v") (4 0 7)) "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+      ("fma-below-rsp" "xfn_vscrn7"
+        (fr (12 4 32) (14 7 5 -64) (9 "rt_fma_soft_v2f64") (4 0 7)) "below allocated stack rsp for rt_fma_soft_v2f64")
+      ("fma-gc-overlap" "xfn_vscrn8" 1
+        (fr1 (20 7) (12 4 48) (14 7 5 -56) (98 7 0 0) (9 "rt_fma_soft_v2f64") (4 0 7)) "overlaps GC-root slots for rt_fma_soft_v2f64")
+      ("fma-soffs-overlap" "xfn_vscrn9"
+        (fr (12 4 56) (3 5 -16 3) (14 7 5 -56) (98 7 0 0) (9 "rt_fma_soft_v2f64") (2 3 5 -16) (4 0 7)) "overlaps saved callee-saved register slot for rt_fma_soft_v2f64")
+      ("fma-uninit-out" "xfn_vscrn10"
+        (fr (12 4 64) (14 7 5 -64) (9 "rt_fma_soft_v2f64") (4 0 7)) "is not pre-initialized raw scratch for rt_fma_soft_v2f64")
+      ("fma-fx-out" "xfn_vscrn11"
+        (fr (12 4 64) (142 5 -64 8) (142 5 -56 8) (14 7 5 -64) (9 "rt_fma_soft_v2f64") (4 0 7)) "is not pre-initialized raw scratch for rt_fma_soft_v2f64")
+      ("fma-cfi-reload" "xfn_vscrn12"
+        (fr (12 4 64) (14 7 5 -64) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 "rt_fma_soft_v2f64") (2 10 5 -64) (14 11 10 -4) (13 11 7)
+         (5 "ne" "rt_err_notfn") (2 11 10 4) (59 11) (4 0 7)) "unverified call-r target r11")
+      ("err-i64-msg" "xfn_vscrn13"
+        (fr (4 7 0) (9 "rt_err_i64_msg") (70 11 0) (4 0 999999999) (3 11 328 0)) "non-user-callable runtime routine: rt_err_i64_msg")
+      ("f64-fma-rdx-tc" "xfn_vscrn14"
+        (fr (4 7 7) (4 6 7) (70 2 0) (9 "rt_b_f64_fma")) "thread-context pointer passed in rdx to rt_b_f64_fma")
+      ("f32-fma-rdx-fp" "xfn_vscrn15" (fr (4 7 7) (4 6 7) (14 2 5 -16) (9 "rt_b_f32_fma")) "frame pointer passed in rdx to rt_b_f32_fma")) nil))
 
 ;; Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
 ;; capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
 (def- xav-pol-neg-r360-cases () -> list
-  (list
-    (list "r360-neg-i64-bit-raw-gc-forge" nil
-      (xav-pol-dump "xfn_r360n1" 1
-        (list (list 0 "xfn_r360n1") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-              (list 4 7 16) (list 9 "rt_b_i64_bit_raw") (list 3 5 -16 0)
-              (list 4 7 7) (list 9 "rt_b_str") (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation: raw/uninit value live in GC-root slot")
-    (list "r360-neg-cmp-gc-forge" nil
-      (xav-pol-dump "xfn_r360n2" 1
-        (list (list 0 "xfn_r360n2") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-              (list 4 7 8) (list 4 6 16) (list 9 "rt_cmp") (list 3 5 -16 0)
-              (list 4 7 7) (list 9 "rt_b_str") (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation: raw/uninit value live in GC-root slot")
-    (list "r360-neg-f64-unbox-gc-forge" nil
-      (xav-pol-dump "xfn_r360n3" 1
-        (list (list 0 "xfn_r360n3") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-              (list 4 7 8) (list 9 "rt_f64_unbox") (list 3 5 -16 0)
-              (list 4 7 7) (list 9 "rt_b_str") (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation: raw/uninit value live in GC-root slot")
-    (list "r360-neg-arena-enter-gc-forge" nil
-      (xav-pol-dump "xfn_r360n4" 1
-        (list (list 0 "xfn_r360n4") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7)
-              (list 9 "rt_arena_enter") (list 3 5 -16 0)
-              (list 4 7 7) (list 9 "rt_b_str") (list 1 4 5) (list 19 5) (list 21)))
-      "R1 violation: raw/uninit value live in GC-root slot")
-    (list "r360-neg-strict-secret-slot-random" t
-      (xav-pol-dump "xfn_r360n5" 0
-        (list (list 0 "xfn_r360n5") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 256) (list 9 "rt_b_secret_slot_random")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random")
-    (list "r360-neg-strict-make-pid" t
-      (xav-pol-dump "xfn_r360n6" 0
-        (list (list 0 "xfn_r360n6") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 8) (list 9 "rt_b_make_pid")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid")
-    (list "r360-neg-strict-clo-pal-mmap" t
-      (xav-pol-dump "xfn_r360n7" 0
-        (list (list 0 "xfn_r360n7") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 15 0 "rt_clo_pal_mmap") (list 1 4 5) (list 19 5) (list 21)))
-      "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap")
-    (list "r360-neg-tiera-fbip-lib" nil
-      (xav-pol-dump "xfn_r360n8" 0
-        (list (list 0 "xfn_r360n8") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 0) (list 9 "rt_fbip_lib_init")
-              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
-      "non-user-callable runtime routine: rt_fbip_lib_init")
-    (list "r360-neg-raw-map-get-raw" nil
-      (xav-pol-dump "xfn_r360n9" 0
-        (list (list 0 "xfn_r360n9") (list 18 5) (list 1 5 4) (list 20 0)
-              (list 4 7 4098) (list 4 6 7) (list 9 "rt_b_map_get_raw")
-              (list 1 4 5) (list 19 5) (list 21)))
-      "raw/unboxed value passed in rdi to rt_b_map_get_raw")
-    ;; R17 bt-rr (op 263) bit-57 preservation across xav-amir-clob-dead-step (`mov rdx, 0` clearing dead bit after call).
-    (list "r956-neg-bt-clob-dead-je" nil
-      (xav-pol-fns-dump (list (list "xfn_r956c" 0 0 t '((0 "xfn_r956c") (4 2 99) (4 0 7) (21)))
-                              (list "xfn_r956a" 0 80 t '((0 "xfn_r956a") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_r956c") (4 7 15) (4 6 3) (263 7 6) (4 2 0) (5 "e" ".Lb") (4 0 7) (1 4 5) (19 5) (21) (0 ".Lb") (4 0 15) (1 4 5) (19 5) (21)))))
-      "condition code 'e' reads non-CF flag after bt-rr (op 263)")
-    (list "r956-neg-bt-clob-dead-cmove" nil
-      (xav-pol-fns-dump (list (list "xfn_r956c2" 0 0 t '((0 "xfn_r956c2") (4 2 99) (4 0 7) (21)))
-                              (list "xfn_r956b" 0 80 t '((0 "xfn_r956b") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_r956c2") (4 7 15) (4 6 3) (263 7 6) (4 2 0) (76 "e" 0 7) (4 0 7) (1 4 5) (19 5) (21)))))
-      "condition code 'e' reads non-CF flag after bt-rr (op 263)")))
+  (append
+    (xav-pol-neg-rows "r360-neg-" nil
+      '(("i64-bit-raw-gc-forge" "xfn_r360n1" 1
+          (fr1 (20 7) (4 7 16) (9 "rt_b_i64_bit_raw") (3 5 -16 0) (4 7 7) (9 "rt_b_str")) "R1 violation: raw/uninit value live in GC-root slot")
+        ("cmp-gc-forge" "xfn_r360n2" 1
+          (fr1 (20 7) (4 7 8) (4 6 16) (9 "rt_cmp") (3 5 -16 0) (4 7 7) (9 "rt_b_str")) "R1 violation: raw/uninit value live in GC-root slot")
+        ("f64-unbox-gc-forge" "xfn_r360n3" 1
+          (fr1 (20 7) (4 7 8) (9 "rt_f64_unbox") (3 5 -16 0) (4 7 7) (9 "rt_b_str")) "R1 violation: raw/uninit value live in GC-root slot")
+        ("arena-enter-gc-forge" "xfn_r360n4" 1
+          (fr1 (20 7) (9 "rt_arena_enter") (3 5 -16 0) (4 7 7) (9 "rt_b_str")) "R1 violation: raw/uninit value live in GC-root slot")
+        ("strict-secret-slot-random" t "xfn_r360n5"
+          (fr (4 7 256) (9 "rt_b_secret_slot_random")) "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random")
+        ("strict-make-pid" t "xfn_r360n6"
+          (fr (4 7 8) (9 "rt_b_make_pid")) "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid")
+        ("strict-clo-pal-mmap" t "xfn_r360n7"
+          (fr (15 0 "rt_clo_pal_mmap")) "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap")
+        ("tiera-fbip-lib" "xfn_r360n8" (fr (4 7 0) (9 "rt_fbip_lib_init") (4 0 7)) "non-user-callable runtime routine: rt_fbip_lib_init")
+        ("raw-map-get-raw" "xfn_r360n9"
+          (fr (4 7 4098) (4 6 7) (9 "rt_b_map_get_raw")) "raw/unboxed value passed in rdi to rt_b_map_get_raw")) nil)
+    (xav-pol-mneg-rows "r956-neg-bt-clob-dead-" nil
+      '(("je" ;; R17 bt-rr (op 263) bit-57 preservation across xav-amir-clob-dead-step (`mov rdx, 0` clearing dead bit after call).
+          (("xfn_r956c" 0 0 t ((4 2 99) (4 0 7)))
+           ("xfn_r956a" (fr (12 4 8) (9 "xfn_r956c") (4 7 15) (4 6 3) (263 7 6) (4 2 0) (5 "e" ".Lb") (4 0 7) (1 4 5) (19 5) (21) (0 ".Lb")
+                         (4 0 15)))) "condition code 'e' reads non-CF flag after bt-rr (op 263)")
+        ("cmove"
+          (("xfn_r956c2" 0 0 t ((4 2 99) (4 0 7)))
+           ("xfn_r956b" (fr (12 4 8) (9 "xfn_r956c2") (4 7 15) (4 6 3) (263 7 6) (4 2 0) (76 "e" 0 7) (4 0 7))))
+          "condition code 'e' reads non-CF flag after bt-rr (op 263)")) nil)))
 
 ;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 ;; the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
