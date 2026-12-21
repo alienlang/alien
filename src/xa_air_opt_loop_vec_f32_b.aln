@@ -1107,22 +1107,32 @@
 (def- xa-air-w154-var-in-ops-p (v ops) -> bool
   (xa-air-w154-var-in-ops-wl v ops nil))
 
-;; Fast zero-alloc pre-check: true iff block `iv` contains a non-adjacent `l.<cmp>` before an `l.select` or `br`.
-(def- xa-air-w154-blk-cmp-cand-p ((iv vec) (i i64) (n i64) seen-cmp has-br) -> bool
+;; Fast zero-alloc pre-check: true iff block `iv` contains a non-adjacent `l.<cmp>` before an `l.select` or matching `br-v`.
+(def- xa-air-w154-blk-cmp-cand-p ((iv vec) (i i64) (n i64) seen-cmp br-v) -> bool
   (if (fx>= i n) nil
-    (let ((op (str (xa-air-inst-op (vec-ref iv i)))))
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))))
       (cond
         ((and seen-cmp (equal op "l.select")) t)
         ((xa-air-w154-cmp-op-p op)
-         (if (and has-br (fx< i (fx- n 1))) t (xa-air-w154-blk-cmp-cand-p iv (fx+ i 1) n t has-br)))
-        (t (xa-air-w154-blk-cmp-cand-p iv (fx+ i 1) n seen-cmp has-br))))))
+         (if (and (not (null br-v)) (fx< i (fx- n 1)) (equal (xa-air-sroa-dst1 ins) br-v))
+           t
+           (xa-air-w154-blk-cmp-cand-p iv (fx+ i 1) n t br-v)))
+        (t (xa-air-w154-blk-cmp-cand-p iv (fx+ i 1) n seen-cmp br-v))))))
+
+;; Return the single condition SSA var of a `br` terminator (nil if not `br` or non-var condition).
+(def- xa-air-w154-br-cond-var (tm)
+  (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br"))
+    (let ((tas (xa-air-term-args tm)))
+      (if (and (fx= (xa-list-len tas) 3) (eq (xa-air-v-op-tag (car tas)) 'var))
+        (xa-air-v-op-arg1 (car tas)) nil))
+    nil))
 
 ;; True iff any block in `blks[b..nb)` has a potential non-adjacent `l.<cmp>` -> `l.select`/`br` co-location site.
 (def- xa-air-w154-has-cmp-sink-p ((blks vec) (b i64) (nb i64)) -> bool
   (if (fx>= b nb) nil
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv)) (tm (xa-air-blk-term blk))
-           (has-br (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br"))))
-      (if (and (fx>= n 2) (xa-air-w154-blk-cmp-cand-p iv 0 n nil has-br))
+    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (n (vec-len iv))
+           (br-v (xa-air-w154-br-cond-var (xa-air-blk-term blk))))
+      (if (and (fx>= n 2) (xa-air-w154-blk-cmp-cand-p iv 0 n nil br-v))
         t
         (xa-air-w154-has-cmp-sink-p blks (fx+ b 1) nb)))))
 
@@ -1182,7 +1192,7 @@
                             (and (fx= (xa-list-len tas) 3) (eq (xa-air-v-op-tag (car tas)) 'var)
                                  (not (xa-air-w154-var-in-ops-p (xa-air-v-op-arg1 (car tas)) (cdr tas))))))
                    (xa-air-v-op-arg1 (car (xa-air-term-args tm))) nil)))
-      (if (or (fx< n 2) (not (xa-air-w154-blk-cmp-cand-p iv 0 n nil (not (null br-v)))))
+      (if (or (fx< n 2) (not (xa-air-w154-blk-cmp-cand-p iv 0 n nil br-v)))
         (xa-air-w154-cmp-blks blks (fx+ b 1) nb uc (cons blk acc) chg)
         (let* ((sel-m (xa-air-w154-sel-map iv 0 n (map)))
                (pl (xa-air-w154-cmp-plan iv (fx- n 1) n n uc sel-m br-v (map) (map) nil nil)))
@@ -1455,14 +1465,16 @@
          (xa-air-w154-ud-pre-iv iv (fx+ i 1) n nu t))
         (t (xa-air-w154-ud-pre-iv iv (fx+ i 1) n nu has-z))))))
 
-;; True iff `blks` contains either `>= 2` `l.ult` ops or both `l.ult` and `l.ge`/`l.lt _ 0`.
+;; True iff `blks` contains `br`-terminating blocks with either `>= 2` `l.ult` ops or both `l.ult` and `l.ge`/`l.lt _ 0`.
 (def- xa-air-w154-ud-has-p ((blks vec) (b i64) (nb i64) (nu i64) has-z) -> bool
   (cond
     ((or (and (fx>= nu 1) has-z) (fx>= nu 2)) t)
     ((fx>= b nb) nil)
-    (t (let* ((iv (xa-air-blk-insts (vec-ref blks b)))
-              (r (xa-air-w154-ud-pre-iv iv 0 (vec-len iv) nu has-z)))
-         (xa-air-w154-ud-has-p blks (fx+ b 1) nb (car r) (cdr r))))))
+    (t (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)))
+         (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br"))
+           (let* ((iv (xa-air-blk-insts blk)) (r (xa-air-w154-ud-pre-iv iv 0 (vec-len iv) nu has-z)))
+             (xa-air-w154-ud-has-p blks (fx+ b 1) nb (car r) (cdr r)))
+           (xa-air-w154-ud-has-p blks (fx+ b 1) nb nu has-z))))))
 
 ;; Pre-scan all blocks mapping every SSA `(l.sub (var v) (imm-i K))` to expression key `(sub v K)` for order-independent matching.
 (def- xa-air-w154-ud-precan-iv ((iv vec) (i i64) (n i64) m)
@@ -1761,12 +1773,39 @@
                 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 tm1 (xa-air-blk-attrs blk))
                 blk) acc)))))
 
-;; Fast zero-alloc pre-check: true iff any block in `blks[b..nb)` carries `(attrs cold)`.
-(def- xa-air-w154-has-cold-blk-p ((blks vec) (b i64) (nb i64)) -> bool
+;; Tail-recursive linear check: true iff any `'var` operand occurs in `ops` or pending lists `wl`.
+(def- xa-air-w154-ops-has-var-wl (ops wl) -> bool
   (cond
-    ((fx>= b nb) nil)
-    ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks b)) "cold") t)
-    (t (xa-air-w154-has-cold-blk-p blks (fx+ b 1) nb))))
+    ((null ops) (if (null wl) nil (xa-air-w154-ops-has-var-wl (car wl) (cdr wl))))
+    ((eq (xa-air-v-op-tag (car ops)) 'var) t)
+    ((eq (xa-air-v-op-tag (car ops)) 'blk-ref)
+     (xa-air-w154-ops-has-var-wl (xa-air-v-op-arg2 (car ops)) (if (null (cdr ops)) wl (cons (cdr ops) wl))))
+    ((eq (xa-air-v-op-tag (car ops)) 'sw-arm)
+     (let ((br (nth 2 (car ops))))
+       (if (eq (xa-air-v-op-tag br) 'blk-ref)
+         (xa-air-w154-ops-has-var-wl (xa-air-v-op-arg2 br) (if (null (cdr ops)) wl (cons (cdr ops) wl)))
+         (xa-air-w154-ops-has-var-wl (cdr ops) wl))))
+    (t (xa-air-w154-ops-has-var-wl (cdr ops) wl))))
+
+;; True iff any instruction in `iv[i..n)` references a `'var` operand.
+(def- xa-air-w154-iv-has-var-p ((iv vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-w154-ops-has-var-wl (xa-air-inst-args (vec-ref iv i)) nil) t)
+    (t (xa-air-w154-iv-has-var-p iv (fx+ i 1) n))))
+
+;; Fast linear pre-check: true iff any sink-eligible `(attrs cold)` block in `blks[b..nb)` references a `'var` operand.
+(def- xa-air-w154-has-cold-blk-p ((blks vec) (b i64) (nb i64)) -> bool
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blks b)) (at (xa-air-blk-attrs blk)))
+      (if (and (xa-air-v-has-attr-p at "cold")
+               (not (xa-air-v-has-attr-p at "handler"))
+               (not (xa-air-v-has-attr-p at "loop-header"))
+               (let ((iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
+                 (or (xa-air-w154-iv-has-var-p iv 0 (vec-len iv))
+                     (and (not (null tm)) (xa-air-w154-ops-has-var-wl (xa-air-term-args tm) nil)))))
+        t
+        (xa-air-w154-has-cold-blk-p blks (fx+ b 1) nb)))))
 
 ;; Sink pure ALU/`l.fix.word` instructions whose uses all lie in dominated `"cold"` blocks (up to `rem` rounds).
 (def- xa-air-w154-sink-rounds ((rem i64) fn)
