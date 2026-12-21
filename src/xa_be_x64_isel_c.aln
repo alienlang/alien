@@ -970,8 +970,7 @@
       ((equal opstr "l.le")
        (xa-be-x64-emit-cmp-b1 "le" d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
       ((or (equal opstr "l.load.vol") (equal opstr "l.load.acq") (equal opstr "l.load.sc"))
-       (xa-be-x64-emit-load-ex d0-xloc args d0-ty
-         (or (equal opstr "l.load.acq") (equal opstr "l.load.sc")) zp
+       (xa-be-x64-emit-load-ex d0-xloc args d0-ty t zp
          loc-map vmap fr data-map st))
       (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
 )

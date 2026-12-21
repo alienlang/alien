@@ -2870,3 +2870,91 @@
             (->> st (xa-be-x64-load-op-xmm-typed src-op "f32" dx loc-map vmap fr nil) (xa-be-x64-emit (list 155 dx dx 0))))
            (t nil))))
       (t nil))))
+
+;; True when `cc` depends solely on SF or ZF (identical between `add`/`sub` and `test r, r`).
+(def- xa-be-x64-pp-sz-cc-p (cc) (or (equal cc "s") (equal cc "ns") (equal cc "e") (equal cc "ne")))
+
+;; True when `ins` preserves RFLAGS, does not write `r`, and (when `forbid >= 0`) neither reads nor writes `forbid`.
+(def- xa-be-x64-pp-fsafe-ok-p (ins (r i64) (forbid i64))
+  (let* ((op (car ins)) (ok (case op ((1 2 4 14 38 40 42 44 56 120 135 143 145 148 187 245 261) t) (else nil))))
+    (if (not ok) nil
+      (and (not (fx= (if (fx= op 145) (nth 2 ins) (nth 1 ins)) r))
+           (or (fx< forbid 0) (let ((m (xa-be-x64-ccw-ins-gpr-mask ins))) (and (fx>= m 0) (fx= (fxand m (fxshl 1 forbid)) 0))))))))
+
+;; Rule 30: fold `(58|67|385|386 dst [src bit]); (13 dst 1); (5|6 "e"|"ne" tgt)` into `(263 src bit); (5|6 "ae"|"b" tgt)`.
+(def xa-be-x64-pp-try-sh-bt-jcc (ins (op i64) r1 lt-m no-mv-ret-p)
+  (if (or (null r1) (null (cdr r1))) nil
+    (let* ((dst (nth 1 ins)) (bmi (or (fx= op 385) (fx= op 386))) (src (if bmi (nth 2 ins) dst)) (bit (if bmi (nth 3 ins) 1))
+           (j0 (cadr r1)) (rest (cddr r1)) (jop (car j0)) (tl (if (or (fx= jop 5) (fx= jop 6)) (get lt-m (nth 2 j0)) nil)))
+      (if (and (not (fx= dst 4)) (not (fx= dst 5)) (not (fx= src 4)) (not (fx= src 5)) (not (fx= bit 4)) (not (fx= bit 5))
+               (equal (car r1) (list 13 dst 1)) (not (null tl)) (or (equal (nth 1 j0) "e") (equal (nth 1 j0) "ne"))
+               (xa-be-x64-pp-r2-dead-sr-p dst (cdr r1) lt-m no-mv-ret-p 64)
+               (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16))
+        (cons (list (list jop (if (equal (nth 1 j0) "e") "ae" "b") (nth 2 j0)) (list 263 src bit)) rest) nil))))
+
+;; Scan up to 2 independent `(1|56 a b)` ops before `(1 r d); (28 d d); (5|6 sz-cc tgt)` for Rule 31.
+(def- xa-be-x64-pp-lea-add-scan (xs (d i64) (r i64) (disp i64) (k i64) mid lt-m no-mv-ret-p)
+  (cond
+    ((null xs) nil)
+    ((and (equal (car xs) (list 1 r d)) (pairp (cdr xs)) (equal (cadr xs) (list 28 d d)) (pairp (cddr xs)))
+     (let* ((j0 (car (cddr xs))) (rest (cdr (cddr xs))) (jop (car j0)) (tl (if (or (fx= jop 5) (fx= jop 6)) (get lt-m (nth 2 j0)) nil)))
+       (if (and (not (null tl)) (xa-be-x64-pp-sz-cc-p (nth 1 j0)) (xa-be-x64-pp-r2-dead-sr-p d tl lt-m no-mv-ret-p 64)
+                (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16))
+         (let ((em (cons j0 (cons (list 11 r disp) mid))))
+           (cons (if (xa-be-x64-pp-r2-dead-sr-p d rest lt-m no-mv-ret-p 64) em (cons (list 1 d r) em)) rest)) nil)))
+    ((and (fx< k 2) (or (fx= (car (car xs)) 1) (fx= (car (car xs)) 56))
+          (xa-be-x64-pp-fsafe-ok-p (car xs) r d) (xa-be-x64-pp-fsafe-ok-p (car xs) d r))
+     (xa-be-x64-pp-lea-add-scan (cdr xs) d r disp (fx+ k 1) (cons (car xs) mid) lt-m no-mv-ret-p))
+    (t nil)))
+
+;; Rule 31: fold `(14 d r disp); [0..2 indep mov]; (1 r d); (28 d d); (5|6 sz-cc tgt)` into `[mov]; (11 r disp); jcc; [cold (1 d r)]`.
+(def xa-be-x64-pp-try-lea-add-jcc (ins r1 lt-m no-mv-ret-p)
+  (let ((d (nth 1 ins)) (r (nth 2 ins)) (disp (nth 3 ins)))
+    (if (and (not (fx= d r)) (not (fx= d 4)) (not (fx= d 5)) (not (fx= r 4)) (not (fx= r 5)) (numberp disp) (not (fx= disp 0)) (xa-be-x64-i32-fits disp))
+      (xa-be-x64-pp-lea-add-scan r1 d r disp 0 nil lt-m no-mv-ret-p) nil)))
+
+;; Scan post-copy ops `(0..2)` before `(28 d d); (5|6 sz-cc tgt)` for Rule 32.
+(def- xa-be-x64-pp-acj-p2 (xs (d i64) (r i64) (k i64) pre lt-m no-mv-ret-p)
+  (cond
+    ((null xs) nil)
+    ((and (equal (car xs) (list 28 d d)) (pairp (cdr xs)))
+     (let* ((j0 (cadr xs)) (rest (cddr xs)) (jop (car j0)) (tl (if (or (fx= jop 5) (fx= jop 6)) (get lt-m (nth 2 j0)) nil)))
+       (if (and (not (null tl)) (xa-be-x64-pp-sz-cc-p (nth 1 j0)) (xa-be-x64-pp-r2-dead-sr-p d tl lt-m no-mv-ret-p 64)
+                (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16))
+         (let ((em (cons j0 pre)))
+           (cons (if (xa-be-x64-pp-r2-dead-sr-p d rest lt-m no-mv-ret-p 64) em (cons (list 1 d r) em)) rest)) nil)))
+    ((and (fx< k 2) (xa-be-x64-pp-fsafe-ok-p (car xs) r d))
+     (xa-be-x64-pp-acj-p2 (cdr xs) d r (fx+ k 1) (cons (car xs) pre) lt-m no-mv-ret-p))
+    (t nil)))
+
+;; Scan pre-copy flag-preserving ops `(0..5)` before `(1 d r)` for Rule 32.
+(def- xa-be-x64-pp-acj-p1 (xs (r i64) (k i64) pre lt-m no-mv-ret-p)
+  (cond
+    ((null xs) nil)
+    ((and (fx= (car (car xs)) 1) (fx= (nth 2 (car xs)) r) (not (fx= (nth 1 (car xs)) r)) (not (fx= (nth 1 (car xs)) 4)) (not (fx= (nth 1 (car xs)) 5)))
+     (let ((m (xa-be-x64-pp-acj-p2 (cdr xs) (nth 1 (car xs)) r 0 pre lt-m no-mv-ret-p)))
+       (cond
+         ((not (null m)) m)
+         ((fx< k 5)
+          (xa-be-x64-pp-acj-p1 (cdr xs) r (fx+ k 1) (cons (car xs) pre) lt-m no-mv-ret-p))
+         (t nil))))
+    ((and (fx< k 5) (xa-be-x64-pp-fsafe-ok-p (car xs) r -1)) (xa-be-x64-pp-acj-p1 (cdr xs) r (fx+ k 1) (cons (car xs) pre) lt-m no-mv-ret-p))
+    (t nil)))
+
+;; Rule 32: drop redundant `(1 d r); (28 d d)` after `(11|12 r disp)` + flag-safe ops before `(5|6 sz-cc tgt)`.
+(def xa-be-x64-pp-try-add-copy-jcc (ins r1 lt-m no-mv-ret-p)
+  (let ((r (nth 1 ins))) (if (or (fx= r 4) (fx= r 5)) nil (xa-be-x64-pp-acj-p1 r1 r 0 (list ins) lt-m no-mv-ret-p))))
+
+;; Rule 33: fold `(34 a k); [0..1 indep op]; (23 d a)` (`k in 1..3`, `a != d`, `a` dead) into `[indep]; (148 d d a k 0)`.
+(def xa-be-x64-pp-try-shl-add (ins r1 lt-m no-mv-ret-p)
+  (let ((a (nth 1 ins)) (k (nth 2 ins)))
+    (if (or (null r1) (fx= a 4) (fx= a 5) (not (numberp k)) (fx< k 1) (fx> k 3)) nil
+      (let* ((n0 (car r1)) (op0 (car n0))
+             (hm (and (not (fx= op0 23)) (pairp (cdr r1)) (fx= (car (cadr r1)) 23)
+                      (or (fx= op0 11) (fx= op0 12) (fx= op0 1) (fx= op0 56))
+                      (let ((m (xa-be-x64-ccw-ins-gpr-mask n0))) (and (fx>= m 0) (fx= (fxand m (fxshl 1 a)) 0)))))
+             (ad (if hm (cadr r1) n0)) (rest (if hm (cddr r1) (cdr r1))) (d (if (fx= (car ad) 23) (nth 1 ad) -1)))
+        (if (and (fx= (car ad) 23) (fx= (nth 2 ad) a) (not (fx= d a)) (not (fx= d 4)) (not (fx= d 5))
+                 (or (not hm) (fx= (fxand (xa-be-x64-ccw-ins-gpr-mask n0) (fxshl 1 d)) 0))
+                 (xa-be-x64-pp-r2-dead-sr-p a rest lt-m no-mv-ret-p 64) (xa-be-x64-pp-r2-flags-dead-lt-p rest lt-m 16))
+          (cons (if hm (list (list 148 d d a k 0) n0) (list (list 148 d d a k 0))) rest) nil)))))
