@@ -635,13 +635,29 @@
       (if (or (fx< cm 0) (fx>= cm end))
         (record-reg-item ty (sub s pos end) rtypes)
         (record-reg-items ty s (fx+ cm 1) end (record-reg-item ty (sub s pos cm) rtypes)))))
-  ;; Records one ".reg .<ty> %a[, %b<N>]*;" declaration in map rtypes, flagging duplicate/overlapping names under "__ERR__".
+  ;; Returns max allowed .reg vector lanes for PTX type ty (4, 2, 1 scalar-only, 0 invalid).
+  (def- ptx-reg-max-lanes ((ty str)) -> i64
+    (cond ((str-in-p ty '("b8" "u8" "s8" "b16" "u16" "s16" "f16"
+                          "b32" "u32" "s32" "f32" "f16x2")) 4)
+          ((str-in-p ty '("b64" "u64" "s64" "f64")) 2)
+          ((str-in-p ty '("pred" "b128")) 1)
+          (t 0)))
+  ;; Records one ".reg [.v2|.v4] .<ty> %a[, %b<N>]*;" declaration, failing closed on errors.
   (def- record-reg-decl ((line str) (rtypes any)) -> any
-    (let* ((r1 (trim-s (sub line 5 (len line)))) (te (tok-end r1 0 (len r1)))
+    (let* ((r0 (trim-s (sub line 4 (len line)))) (t0e (tok-end r0 0 (len r0)))
+           (tok0 (sub r0 0 t0e))
+           (lanes (cond ((equal tok0 ".v2") 2) ((equal tok0 ".v4") 4) (t 1)))
+           (r1 (if (fx> lanes 1) (trim-s (sub r0 t0e (len r0))) r0))
+           (te (tok-end r1 0 (len r1)))
            (ty (if (and (fx> te 1) (fx= (byte r1 0) 46)) (sub r1 1 te) ""))
-           (r2 (trim-s (sub r1 te (len r1)))) (semi (string-find r2 ";" 0)))
-      (if (or (fx= (len ty) 0) (fx<= semi 0)) rtypes
-        (record-reg-items ty r2 0 semi rtypes))))
+           (r2 (trim-s (sub r1 te (len r1))))
+           (semi (string-find r2 ";" 0)))
+      (cond
+        ((fx> lanes (ptx-reg-max-lanes ty))
+         (put rtypes "__ERR__" (cat "Oracle 2: invalid .reg type: " line)))
+        ((fx<= semi 0)
+         (put rtypes "__ERR__" (cat "Oracle 2: malformed .reg decl: " line)))
+        (t (record-reg-items (if (fx> lanes 1) (cat "v:" ty) ty) r2 0 semi rtypes)))))
   ;; Resolves declared PTX register type for tok from rtypes (scalar "S:" first, else bounded bank "B:"), or "".
   (def- lookup-reg-ty ((tok str) (rtypes any)) -> str
     (let ((sc (get-or rtypes (cat "S:" tok) nil)))
@@ -814,7 +830,7 @@
                            (cons 'ok (if (fx= d 1)
                                        (ptxhdr-with-cur (ptxhdr-with-entries s1 (cons (list nt (ptxhdr-rtypes s1) (reverse (ptxhdr-cur s1))) (ptxhdr-entries s1))) nil)
                                        s1)))))
-                      ((and (fx> d 0) (pfx-p line ".reg "))
+                      ((and (fx> d 0) (dir-match-p line ".reg"))
                        (cons 'ok (ptxhdr-with-rtypes st (record-reg-decl line (ptxhdr-rtypes st)))))
                       ((or (fx= d 0) (pfx-p line ".reg ") (pfx-p line ".shared ") (pfx-p line ".param ")
                            (pfx-p line ".pragma ") (pfx-p line ".loc "))
