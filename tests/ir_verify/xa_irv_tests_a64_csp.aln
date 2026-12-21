@@ -2653,7 +2653,12 @@
             "without a nil scrub")
           (list "a64-csp-real-neg-far-wrong-reload"
             (funcall ins-f (lambda ((xs list)) -> list (xav-a64-csp-set-nth xs ri (list 'sub-i r 29 (fx+ no 8)))))
-            "differs from the machine saves"))))))
+            "differs from the machine saves")
+          (list "a64-csp-real-neg-far-ldp-clob-scrub"
+            (xav-a64-csp-upd-ent form e
+              (lambda ((x list)) -> list
+                (xav-a64-csp-insert x (fx+ sc 1) '(ldp-off 1 17 29 -4))))
+            "without a nil scrub"))))))
 
 ;; `xs` with element `i` replaced by `x`.
 (def- xav-a64-csp-set-nth ((xs list) (i i64) x) -> list
@@ -2978,16 +2983,192 @@
     (bind (ok msg) (xav-run-cmd (list comp "--call" fn "--aln-file-arg" sp "--arg" dp) (cat "dump-a64 " nm))
       (if (not ok) msg (car (parse-lisp (read-file dp)))))))
 
-;; Run the real-dump csp fixtures (xav-a64-csp-real-cases) under Tier A with `--strict-binding` and without
-;; `--legacy-dump` (the -v1 root case): the number of cases, or the first failure.
+;; Verify `xav-a64-gpr-write-mask`, `xav-a64-gpr-val-read-mask`, and `xav-a64-csp-xb-step`
+;; on every `adr-str-*`/`adrp-str-lbl` form and multi-register/call clobber edge case.
+(def- xav-a64-csp-xb-unit-err () -> (? str)
+  (let* ((a-ops '(adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl))
+         (m-ok (xav-list-fold
+                 (lambda ((ok bool) op) -> bool
+                   (and ok
+                        (fx= (xav-a64-gpr-write-mask (list op 1 17 "x")) (xav-bit 17))
+                        (fx= (xav-a64-gpr-write-mask (list op 1 30 "x")) (xav-bit 30))
+                        (fx= (xav-a64-gpr-write-mask (list op 1 31 "x")) 0)
+                        (fx= (xav-a64-gpr-val-read-mask (list op 1 17 "x")) 2)
+                        (fx= (xav-a64-gpr-val-read-mask (list op 31 17 "x")) 0)
+                        (equal (xav-a64-csp-xb-step (list op 1 17 "x")
+                                 '((1 . -16) (17 . -304)) nil)
+                               '((1 . -16)))))
+                 t a-ops))
+         (xb-ok (and
+                  (equal (xav-a64-csp-xb-step '(ldp-off 1 17 29 -4)
+                           '((1 . -16) (17 . -288) (19 . -304)) nil)
+                         '((19 . -304)))
+                  (equal (xav-a64-csp-xb-step '(ldp-post 1 2 17 2)
+                           '((1 . -16) (2 . -24) (17 . -288) (19 . -304)) nil)
+                         '((19 . -304)))
+                  (equal (xav-a64-csp-xb-step '(stp-pre 1 2 17 -2)
+                           '((1 . -16) (17 . -304)) nil)
+                         '((1 . -16)))
+                  (equal (xav-a64-csp-xb-step '(ldaddal-x 1 17 29)
+                           '((1 . -16) (17 . -304)) nil)
+                         '((1 . -16)))
+                  (equal (xav-a64-csp-xb-step '(blr 1)
+                           '((1 . -16) (19 . -304)) nil)
+                         '((19 . -304)))
+                  (equal (xav-a64-csp-xb-step '(hvc 0)
+                           '((0 . -16) (17 . -304) (18 . -304)) nil)
+                         '((18 . -304)))
+                  (equal (xav-a64-csp-xb-step '(smc 0)
+                           '((0 . -16) (17 . -304) (18 . -304)) nil)
+                         '((18 . -304)))
+                  (equal (xav-a64-csp-xb-step '(movz 17 5 0)
+                           '((17 . -304) (19 . -304)) nil)
+                         '((19 . -304)))
+                  (equal (xav-a64-csp-xb-step '(add-i 17 29 -304) '((16 . -16)) nil)
+                         '((17 . -304) (16 . -16)))
+                  (equal (xav-a64-csp-xb-step '(add-i 30 29 -16) nil nil) '((30 . -16)))
+                  (equal (xav-a64-csp-xb-step '(add-i 0 29 -16) nil nil) '((0 . -16)))
+                  (equal (xav-a64-csp-xb-step '(and-r 17 29 1) nil nil) '((17 . nil)))
+                  (equal (xav-a64-csp-xb-step '(ldp-d-off 17 7 29 -6) '((17 . -304)) nil)
+                         '((17 . -304)))
+                  (equal (xav-a64-csp-xb-step '(bl "rt_b_funcall")
+                           '((17 . -304) (19 . -304)) nil)
+                         '((19 . -304))))))
+    (cond
+      ((not m-ok) "A64 csp unit: adr-str-*/adrp-str-lbl mask or xb-step mismatch")
+      ((not xb-ok) "A64 csp unit: xav-a64-csp-xb-step clobber/drop mismatch")
+      (t nil))))
+
+;; Build `(name insts)` parity cases checking 1:1 agreement between `xa-be-a64-csp-ev-text`
+;; and verifier `xav-a64-csp-frame`/`xav-a64-csp-spans`/`xav-a64-csp-recognize`.
+(def- xav-a64-csp-parity-cases () -> list
+  (let* ((f-pro '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544)
+                  (movz 16 60 0) (movz 17 7 0) (stp-off 17 16 29 -2)))
+         (f-pre (append f-pro '((sub-i 17 29 304) (stur-x 0 17 0) (stp-d-off 17 7 29 -6)
+                                (bl "rt_b_funcall") (movz 16 7 0) (sub-i 17 29 304)
+                                (ldur-x 0 17 0))))
+         (f-end '((stur-x 16 17 0) (ret)))
+         (mk-f (lambda ((nm str) (ins list)) -> list
+                 (list nm (append f-pre (cons ins f-end)))))
+         (n-pre '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                  (movz 16 1 0) (movz 17 7 0) (stp-off 17 16 29 -2) (stur-x 0 29 -16)
+                  (bl "rt_b_funcall") (movz 16 7 0) (ldur-x 0 29 -16)))
+         (n-end '((stur-x 16 29 -16) (ret)))
+         (mk-n (lambda ((nm str) (ins list)) -> list
+                 (list nm (append n-pre (cons ins n-end))))))
+    (list
+      (funcall mk-f "fpd" '(ldp-d-off 17 7 29 -6))
+      (funcall mk-f "ldp2" '(ldp-off 1 17 29 -4))
+      (funcall mk-f "ldp1" '(ldp-off 17 1 29 -4))
+      (funcall mk-f "lpo1" '(ldp-post 17 1 31 2))
+      (funcall mk-f "lpo2" '(ldp-post 1 17 31 2))
+      (funcall mk-f "lpo3" '(ldp-post 1 2 17 2))
+      (funcall mk-f "stp" '(stp-pre 1 2 17 -2))
+      (funcall mk-f "atm" '(ldaddal-x 1 17 29))
+      (funcall mk-f "adr-x" '(adr-str-x 1 17 "x"))
+      (funcall mk-f "adr-w" '(adr-str-w 1 17 "x"))
+      (funcall mk-f "adr-h" '(adr-str-h 1 17 "x"))
+      (funcall mk-f "adr-b" '(adr-str-b 1 17 "x"))
+      (funcall mk-f "adrp-lbl" '(adrp-str-lbl 1 17 "x"))
+      (funcall mk-f "adr-w-keep" '(adr-str-w 17 1 "x"))
+      (funcall mk-f "adr-h-keep" '(adr-str-h 17 1 "x"))
+      (funcall mk-f "adr-b-keep" '(adr-str-b 17 1 "x"))
+      (funcall mk-f "adrp-keep" '(adrp-str-lbl 17 1 "x"))
+      (funcall mk-f "hvc" '(hvc 0))
+      (funcall mk-f "smc" '(smc 0))
+      (funcall mk-f "umov" '(v-umov-d 17 0 0))
+      (list "hvc-x18"
+        (append f-pro '((sub-i 18 29 304) (stur-x 0 18 0) (bl "rt_b_funcall")
+                        (sub-i 18 29 304) (ldur-x 0 18 0) (hvc 0)
+                        (movz 16 7 0) (stur-x 16 18 0) (ret))))
+      (list "pxb-d2"
+        (append f-pro '((sub-i 16 29 304) (v-dup-gpr d2 16 17) (stur-x 17 16 0) (ret))))
+      (list "pcs"
+        '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 544)
+          (movz 16 5 0) (sub-i 16 29 16) (movz 17 7 0) (stp-off 17 16 29 -2) (ret)))
+      (list "sub-i12-pro"
+        '((lbl "f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 2)
+          (movz 16 565 0) (movz 17 7 0) (stp-off 17 16 29 -2)
+          (sub-i12 16 29 1) (stur-x 17 16 0) (ret)))
+      (funcall mk-n "fmv-dd" '(fmov-dd 16 0))
+      (funcall mk-n "vdup-d2" '(v-dup-gpr d2 16 17))
+      (funcall mk-n "cmp-i" '(cmp-i 16 0))
+      (funcall mk-n "str-rx" '(str-rx 16 1 2 0))
+      (funcall mk-n "fmov-xd" '(fmov-xd 16 0)))))
+
+;; Compare compiler `xa-be-a64-csp-ev-text` output with verifier `frame`/`spans`/`recognize`
+;; across all `cases`: returns the count checked, or the first mismatch diagnostic.
+(def- xav-a64-csp-parity-loop ((comp str) (cases list) (n i64)) -> any (!exec !try)
+  (if (null cases)
+    n
+    (let* ((c (car cases))
+           (nm (nth 0 c))
+           (insts (nth 1 c))
+           (v (apply vec insts))
+           (v-fr (xav-a64-csp-frame v))
+           (v-sp (xav-a64-csp-spans v 0 (vec-len v) nil nil nil nil))
+           (arg (cat "(#" (format-sexp insts) ")")))
+      (bind (ok out) (xav-run-cmd (list comp "--call" "xa-be-a64-csp-ev-text" "--args" arg)
+                       (cat "csp-parity " nm))
+        (if (not ok)
+          out
+          (let* ((ev (car (parse-lisp (car (parse-lisp out)))))
+                 (c-nn (nth 1 ev))
+                 (c-pend (nth 2 ev))
+                 (c-sites (xav-a64-csp-drop-n ev 7))
+                 (v-sites (xav-a64-csp-parity-vsites v v-sp 0 (vec-len v) (car v-fr) nil)))
+            (cond
+              ((not (and (fx= c-nn (car v-fr)) (fx= c-pend (cdr v-fr))))
+               (cat "A64 csp parity (" nm "): frame comp=(" (str c-nn) " " (str c-pend)
+                    ") vs irv=(" (str (car v-fr)) " " (str (cdr v-fr)) ")"))
+              ((not (xav-a64-csp-parity-sites-eq c-sites v-sites))
+               (cat "A64 csp parity (" nm "): sites comp=" (format-sexp c-sites)
+                    " vs irv=" (format-sexp v-sites)))
+              (t (xav-a64-csp-parity-loop comp (cdr cases) (fx+ n 1))))))))))
+
+;; Collect non-empty verifier `(k . norm-plan)` site pairs for every `bl` in `v[i, n)`.
+(def- xav-a64-csp-parity-vsites ((v vec) (sp vec) (i i64) (n i64) (nn i64) (acc list)) -> list
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((eq (car (at v i)) 'bl)
+     (let ((pl (car (xav-a64-csp-recognize v sp i nn))))
+       (xav-a64-csp-parity-vsites v sp (fx+ i 1) n nn
+         (if (null pl) acc (cons (cons i pl) acc)))))
+    (t (xav-a64-csp-parity-vsites v sp (fx+ i 1) n nn acc))))
+
+;; True when compiler `(site k (plan ...))` list matches verifier `(k . norm-plan)` pairs 1:1.
+(def- xav-a64-csp-parity-sites-eq ((cs list) (vs list)) -> bool
+  (cond
+    ((and (null cs) (null vs)) t)
+    ((or (null cs) (null vs)) nil)
+    (t
+     (let* ((ce (car cs))
+            (ve (car vs))
+            (cp (xav-a64-csp-lmap (lambda (e) (xav-a64-csp-norm-ent e)) (cdr (nth 2 ce)))))
+       (and (equal (nth 1 ce) (car ve))
+            (xav-a64-csp-set-eq-p cp (cdr ve))
+            (xav-a64-csp-parity-sites-eq (cdr cs) (cdr vs)))))))
+
+;; Run the real-dump csp fixtures (xav-a64-csp-real-cases), `xb-step`/`gpr-write-mask` unit
+;; pins, and compiler-vs-verifier 1:1 parity suite under Tier A with `--strict-binding`.
 (def- xav-a64-csp-run-real ((comp str) (td str) (rt-a list)) -> any (!fs !exec !try)
-  (let ((rc (xav-a64-csp-real-cases comp td)))
-    (if (stringp rc)
-      (cat "A64 csp real-dump fixtures: " rc)
-      (bind (okp np errp) (xav-a64-run-pos-loop (nth 0 rc) (xav-a64-csp-strict-tbls rt-a) rt-a 0)
-        (if (null okp)
-          errp
-          (bind (okn nn errn) (xav-a64-run-neg-loop (xav-a64-csp-lmap (lambda (c) (list (nth 0 c) nil (nth 1 c) (nth 2 c)))
-                                                      (append (nth 1 rc) (nth 2 rc)))
-                                (xav-a64-csp-strict-tbls rt-a) rt-a 0)
-            (if (null okn) errn (fx+ np nn))))))))
+  (let ((ue (xav-a64-csp-xb-unit-err)))
+    (if (not (null ue))
+      ue
+      (let ((pc (xav-a64-csp-parity-loop comp (xav-a64-csp-parity-cases) 0)))
+        (if (stringp pc)
+          pc
+          (let ((rc (xav-a64-csp-real-cases comp td)))
+            (if (stringp rc)
+              (cat "A64 csp real-dump fixtures: " rc)
+              (bind (okp np errp)
+                (xav-a64-run-pos-loop (nth 0 rc) (xav-a64-csp-strict-tbls rt-a) rt-a 0)
+                (if (null okp)
+                  errp
+                  (bind (okn nn errn)
+                    (xav-a64-run-neg-loop
+                      (xav-a64-csp-lmap
+                        (lambda (c) (list (nth 0 c) nil (nth 1 c) (nth 2 c)))
+                        (append (nth 1 rc) (nth 2 rc)))
+                      (xav-a64-csp-strict-tbls rt-a) rt-a 0)
+                    (if (null okn) errn (fx+ pc (fx+ np nn)))))))))))))
