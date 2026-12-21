@@ -264,21 +264,15 @@ static bool read_linux_boot_id(char *out, size_t cap) {
 
 AdmStatus adm_store_init(AdmStore *store, const char *root_path, const char *container_path) {
     if (store == NULL || root_path == NULL || root_path[0] == '\0') return ADM_ERR_BAD_ARG;
-    size_t rlen = strlen(root_path);
-    if (rlen >= sizeof(store->root_path)) return ADM_ERR_BAD_ARG;
+    size_t rlen = strlen(root_path), clen = (container_path != NULL) ? strlen(container_path) : 0u;
+    if (rlen >= sizeof(store->root_path) || clen >= sizeof(store->container_path)) return ADM_ERR_BAD_ARG;
     memset(store, 0, sizeof(*store));
     memcpy(store->root_path, root_path, rlen + 1u);
-    while (rlen > 1u && store->root_path[rlen - 1u] == '/') store->root_path[--rlen] = '\0';
-    if (container_path != NULL && container_path[0] != '\0') {
-        size_t clen = strlen(container_path);
-        if (clen >= sizeof(store->container_path)) return ADM_ERR_BAD_ARG;
-        memcpy(store->container_path, container_path, clen + 1u);
-        while (clen > 1u && store->container_path[clen - 1u] == '/') store->container_path[--clen] = '\0';
-        if (clen > rlen || strncmp(store->root_path, store->container_path, clen) != 0 ||
-            (clen > 1u && store->root_path[clen] != '\0' && store->root_path[clen] != '/')) {
-            memset(store, 0, sizeof(*store));
-            return ADM_ERR_BAD_ARG;
-        }
+    if (clen > 0u) memcpy(store->container_path, container_path, clen + 1u);
+    if (adm_s_path_norm_and_contain((uint8_t *)store->root_path, (int64_t)sizeof(store->root_path), (int64_t)rlen,
+                                    (uint8_t *)store->container_path, (int64_t)sizeof(store->container_path), (int64_t)clen) == 0) {
+        memset(store, 0, sizeof(*store));
+        return ADM_ERR_BAD_ARG;
     }
     if (pthread_mutex_init(&store->mu, NULL) != 0) return ADM_ERR_IO;
     store->slot_scratch = (uint8_t *)calloc(1u, ADM_SLOT_FRAME_HEAD + ADM_ADMN_SLOT_BYTES + ADM_SLOT_FRAME_TAIL);
@@ -383,13 +377,11 @@ static bool find_nearest_existing_dir(const char *path, char *out, size_t out_ca
     for (;;) {
         struct stat st;
         if (stat(out, &st) == 0 && S_ISDIR(st.st_mode)) return true;
-        char *slash = strrchr(out, '/');
-        if (slash == NULL) return false;
-        if (slash == out) {
-            out[1] = '\0';
-            return stat(out, &st) == 0 && S_ISDIR(st.st_mode);
-        }
-        *slash = '\0';
+        int64_t nl = 0;
+        if (adm_s_path_split_parent((const uint8_t *)out, (int64_t)n, 0, &nl) == 0) return false;
+        n = (size_t)nl;
+        out[n] = '\0';
+        if (n == 1u && out[0] == '/') return stat(out, &st) == 0 && S_ISDIR(st.st_mode);
     }
 }
 
@@ -432,8 +424,7 @@ uint8_t adm_store_detect_class(AdmStore *store) {
 static bool statvfs_fd_bytes(int fd, uint64_t *out) {
     struct statvfs vfs;
     if (fstatvfs(fd, &vfs) != 0 || vfs.f_frsize == 0u) return false;
-    uint64_t avail = (uint64_t)vfs.f_bavail, frsize = (uint64_t)vfs.f_frsize;
-    *out = (avail > ADM_U60_MAX / frsize) ? ADM_U60_MAX : (avail * frsize);
+    *out = (uint64_t)adm_s_statvfs_avail_bytes((int64_t)(uint64_t)vfs.f_bavail, (int64_t)(uint64_t)vfs.f_frsize);
     return true;
 }
 
@@ -466,6 +457,9 @@ uint64_t adm_store_handle_free_space(const AdmStoreHandle *h) {
 _Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
 _Static_assert(sizeof(AdmQuarEntry) == 259u && offsetof(AdmQuarEntry, enc_name) == 1u && offsetof(AdmQuarEntry, ed_id) == 242u, "AdmQuarEntry layout");
 _Static_assert(sizeof(AdmLockEntry) == 242u && offsetof(AdmLockEntry, enc_name) == 1u, "AdmLockEntry layout");
+_Static_assert(sizeof(AdmCacheSlot) == 88u && offsetof(AdmCacheSlot, fd) == 4u &&
+               offsetof(AdmCacheSlot, lru_tick) == 16u && offsetof(AdmCacheSlot, name) == 24u &&
+               ADM_HANDLE_CACHE_CAP == 16u, "AdmCacheSlot layout");
 _Static_assert(ADM_QUAR_CAP == 64u && ADM_MAX_INPROC_LOCKS == 128u && ADM_EARLY_FLUSH_CAP == 448u &&
                ADM_MAX_LOGS == 16u && ADM_MMAP_FLAG_V2_CAP == 0x0100 &&
                ADM_ADMS_MAX_FILE_BYTES == 67108948u && ADM_ADMS_V2_MAX_FILE_BYTES == 67113060u &&
@@ -755,15 +749,14 @@ static int walk_dir_entries(int dirfd, bool rewind_first, AdmDirVisitFn fn, void
         long nread = syscall(SYS_getdents64, dirfd, dbuf, (size_t)sizeof(dbuf));
         if (nread < 0) { if (errno == EINTR) continue; return -1; }
         if (nread == 0) return 0;
-        for (size_t pos = 0u; pos + 19u <= (size_t)nread; ) {
-            uint16_t reclen = 0u;
-            memcpy(&reclen, dbuf + pos + 16u, sizeof(reclen));
-            if (reclen <= 19u || pos + (size_t)reclen > (size_t)nread) return -2;
-            const char *dn = (const char *)(dbuf + pos + 19u);
-            if (memchr(dn, '\0', (size_t)reclen - 19u) == NULL) return -2;
-            int rc = fn(dn, ctx);
+        for (int64_t pos = 0; ; ) {
+            int64_t ge[3] = {0};
+            int64_t gr = adm_s_getdents64_next(dbuf, (int64_t)nread, pos, ge);
+            if (gr == 0) break;
+            if (gr < 0) return (int)gr;
+            int rc = fn((const char *)(dbuf + (size_t)ge[0]), ctx);
             if (rc != 0) return (rc > 0) ? 0 : rc;
-            pos += (size_t)reclen;
+            pos = ge[2];
         }
     }
 #else
@@ -795,23 +788,22 @@ typedef struct EdScanVisitCtx {
 static int ed_scan_visit(const char *dn, void *vctx) {
     EdScanVisitCtx *c = (EdScanVisitCtx *)vctx;
     AdmEdScanCache *sc = c->sc;
-    if (dn[0] == '.') {
-        if (strcmp(dn, ".destroying") == 0) sc->saw_destroying = true;
-        else if (strcmp(dn, ".created") == 0) sc->saw_created = true;
-        else if (strcmp(dn, ".stable") == 0) sc->saw_stable = true;
-        else if (strcmp(dn, ".write-failed") == 0) sc->saw_wf = true;
-    } else if (strcmp(dn, "vec_staging") == 0) {
-        sc->saw_vec_staging = true;
-    } else if (adm_engine_file_name_valid(dn)) {
-        if (strcmp(dn, "manifest.0") == 0) sc->saw_m0 = true;
-        else if (strcmp(dn, "manifest.1") == 0) sc->saw_m1 = true;
-        else if (strcmp(dn, "log-1.adml") == 0) sc->saw_log1 = true;
+    size_t dlen = strlen(dn);
+    int64_t k = adm_s_ed_scan_classify_name((const uint8_t *)dn, (int64_t)dlen);
+    if (k == 1) sc->saw_destroying = true;
+    else if (k == 2) sc->saw_created = true;
+    else if (k == 3) sc->saw_stable = true;
+    else if (k == 4) sc->saw_wf = true;
+    else if (k == 5) sc->saw_vec_staging = true;
+    else if (adm_engine_file_name_valid(dn)) {
+        if (k == 6) sc->saw_m0 = true;
+        else if (k == 7) sc->saw_m1 = true;
+        else if (k == 8) sc->saw_log1 = true;
         else if (c->hint_lazy_v2 && dn[0] == 's') {
             uint64_t cid = adm_hc_parse_seq_name(1, dn);
-            if (cid > c->best_row_cid && strlen(dn) < 64u) { c->best_row_cid = cid; strcpy(c->best_row_seg, dn); }
+            if (cid > c->best_row_cid && dlen < 64u) { c->best_row_cid = cid; memcpy(c->best_row_seg, dn, dlen + 1u); }
         }
         if (!c->eng_full) {
-            size_t dlen = strlen(dn);
             if (sc->eng_cnt < 32u && dlen < 64u) memcpy(sc->eng_files[sc->eng_cnt++], dn, dlen + 1u);
             else c->eng_full = true;
         }
@@ -894,17 +886,16 @@ static void ed_prefetch_manifest_and_seg(int ed_fd, bool scan_ok, bool saw_m0, b
                     if (mincore(pm, 4096u, &p0) == 0 && (((unsigned char)p0) & 1u) != 0u) seg_is_warm = true;
                     bool adapt_rand = false;
                     if (!seg_is_warm) {
+                        int64_t sp[5] = {0};
+                        (void)adm_s_seg_prefetch_spans((int64_t)ssz, sp);
 #if defined(POSIX_FADV_WILLNEED)
                         fadvise_manifest_pair(p->fd0, p->fd1, p->m1_newer);
-                        size_t head_len = (ssz < 65616u) ? ssz : 65616u;
-                        (void)posix_fadvise(sfd, 0, (off_t)head_len, POSIX_FADV_WILLNEED);
-                        size_t ft_max = (ssz > 4116u) ? 4116u : ssz;
-                        size_t tail_off = (ssz - ft_max) & ~(size_t)4095u;
-                        if (tail_off >= head_len) (void)posix_fadvise(sfd, (off_t)tail_off, (off_t)(ssz - tail_off), POSIX_FADV_WILLNEED);
-                        if (ssz >= 262144u) { p->idx_sfd = sfd; p->idx_sfd_sz = ssz; sfd = -1; }
+                        (void)posix_fadvise(sfd, 0, (off_t)sp[0], POSIX_FADV_WILLNEED);
+                        if (sp[2] > 0) (void)posix_fadvise(sfd, (off_t)sp[1], (off_t)sp[2], POSIX_FADV_WILLNEED);
+                        if (sp[3] != 0) { p->idx_sfd = sfd; p->idx_sfd_sz = ssz; sfd = -1; }
 #endif
 #if defined(MADV_RANDOM)
-                        if (ssz >= 262144u) { (void)madvise(pm, ssz, MADV_RANDOM); adapt_rand = true; }
+                        if (sp[4] != 0) { (void)madvise(pm, ssz, MADV_RANDOM); adapt_rand = true; }
 #endif
                     }
                     strcpy(out_scan->premmap_name, best_row_seg);
@@ -1142,20 +1133,19 @@ static AdmStatus ancestry_flush(AdmStore *store, uint8_t cls) {
 
     if (store->container_path[0] == '\0' || strcmp(store->root_path, store->container_path) != 0) {
         char cur[1024];
-        strcpy(cur, store->root_path);
-        char *slash = strrchr(cur, '/');
-        if (slash == NULL) return ADM_OK;
-        if (slash == cur) cur[1] = '\0'; else *slash = '\0';
+        size_t clen = strlen(store->root_path);
+        memcpy(cur, store->root_path, clen + 1u);
+        int64_t nl = 0;
+        if (adm_s_path_split_parent((const uint8_t *)cur, (int64_t)clen, 0, &nl) == 0) return ADM_OK;
+        clen = (size_t)nl; cur[clen] = '\0';
         bool reached = false;
         for (int depth = 0; depth < 32; depth++) {
             if (flush_dir_path(store, cur, NULL) < 0) return ADM_ERR_PERSIST_FAILED;
             if (store->container_path[0] == '\0' || strcmp(cur, store->container_path) == 0 || strcmp(cur, "/") == 0) {
-                reached = true;
-                break;
+                reached = true; break;
             }
-            slash = strrchr(cur, '/');
-            if (slash == NULL) { reached = true; break; }
-            if (slash == cur) cur[1] = '\0'; else *slash = '\0';
+            if (adm_s_path_split_parent((const uint8_t *)cur, (int64_t)clen, 0, &nl) == 0) { reached = true; break; }
+            clen = (size_t)nl; cur[clen] = '\0';
         }
         if (!reached) return ADM_ERR_PERSIST_FAILED;
     }
@@ -1334,18 +1324,16 @@ static AdmStatus list_edition_dirs(AdmStore *store, int name_fd, char dirs[][ADM
 /* Walk a relative/absolute path component-by-component with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC. */
 static AdmStatus walk_components_nofollow(int start_fd, const char *rel, bool create_missing, int *out_fd) {
     int cur_fd = start_fd;
-    while (*rel == '/') rel++;
-    while (*rel != '\0') {
-        const char *slash = strchr(rel, '/');
-        size_t clen = (slash != NULL) ? (size_t)(slash - rel) : strlen(rel);
-        if (clen == 0u || clen >= 256u || (clen == 1u && rel[0] == '.') ||
-            (clen == 2u && rel[0] == '.' && rel[1] == '.')) {
-            close(cur_fd);
-            return ADM_ERR_BAD_ARG;
-        }
+    size_t rlen = strlen(rel);
+    int64_t pos = 0;
+    for (;;) {
+        int64_t cv[3] = {0};
+        int64_t cr = adm_s_path_next_comp((const uint8_t *)rel, (int64_t)rlen, pos, cv);
+        if (cr == 0) break;
+        if (cr < 0) { close(cur_fd); return ADM_ERR_BAD_ARG; }
         char comp[256];
-        memcpy(comp, rel, clen);
-        comp[clen] = '\0';
+        memcpy(comp, rel + (size_t)cv[0], (size_t)cv[1]);
+        comp[(size_t)cv[1]] = '\0';
         int next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next_fd < 0 && errno == ENOENT && create_missing) {
             if (mkdirat(cur_fd, comp, 0700) != 0 && errno != EEXIST) {
@@ -1354,18 +1342,13 @@ static AdmStatus walk_components_nofollow(int start_fd, const char *rel, bool cr
             next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         }
         if (next_fd < 0) {
-            int err = errno;
-            close(cur_fd);
+            int err = errno; close(cur_fd);
             if (err == ENOENT && !create_missing) return ADM_ERR_NOT_FOUND;
             return (err == ELOOP || err == ENOTDIR) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;
         }
         struct stat st;
         if (fstat(next_fd, &st) < 0 || !S_ISDIR(st.st_mode)) { close(next_fd); close(cur_fd); return ADM_ERR_CORRUPT; }
-        close(cur_fd);
-        cur_fd = next_fd;
-        if (slash == NULL) break;
-        rel = slash + 1;
-        while (*rel == '/') rel++;
+        close(cur_fd); cur_fd = next_fd; pos = cv[2];
     }
     *out_fd = cur_fd;
     return ADM_OK;
@@ -1406,15 +1389,10 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
 }
 
 static AdmStatus generate_edition_id(char out[ADM_EDITION_ID_BYTES + 1]) {
-    static const char k_hex[17] = "0123456789abcdef";
     uint8_t rnd[8];
     AdmStatus st = adm_store_random_bytes(rnd, sizeof(rnd));
     if (st != ADM_OK) return st;
-    for (size_t i = 0; i < 8u; i++) {
-        out[i * 2u] = k_hex[(rnd[i] >> 4) & 0x0Fu];
-        out[i * 2u + 1u] = k_hex[rnd[i] & 0x0Fu];
-    }
-    out[ADM_EDITION_ID_BYTES] = '\0';
+    (void)adm_s_hex16_encode(rnd, 8, (uint8_t *)out, ADM_EDITION_ID_BYTES + 1, 0);
     return ADM_OK;
 }
 
@@ -1699,14 +1677,13 @@ AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const
         goto fail;
     }
 
-    if (ed->has_stable && (ed->created_rec.mode != ed->stable_rec.mode || ed->created_rec.cls != ed->stable_rec.cls ||
-                           ed->created_rec.heap_budget != ed->stable_rec.heap_budget)) { st = ADM_ERR_CORRUPT; goto fail_ed; }
-    if (!ed->slot0_valid && !ed->slot1_valid) { st = ADM_ERR_CORRUPT; goto fail_ed; }
-    const AdmSlotHeader *sh = (ed->slot0_valid && ed->slot1_valid)
-        ? ((ed->slot1_hdr.generation > ed->slot0_hdr.generation) ? &ed->slot1_hdr : &ed->slot0_hdr)
-        : (ed->slot0_valid ? &ed->slot0_hdr : &ed->slot1_hdr);
-    if (sh->dur_mode != ed->created_rec.mode || sh->dur_class != ed->created_rec.cls ||
-        sh->heap_budget < 1 || (uint64_t)sh->heap_budget != ed->created_rec.heap_budget) { st = ADM_ERR_CORRUPT; goto fail_ed; }
+    int64_t ev_fl = (ed->has_stable ? 1 : 0) | (ed->slot0_valid ? 2 : 0) | (ed->slot1_valid ? 4 : 0) | 8;
+    int64_t ev_v[14] = { (int64_t)ed->created_rec.mode, (int64_t)ed->created_rec.cls, (int64_t)ed->created_rec.heap_budget,
+                         (int64_t)ed->stable_rec.mode, (int64_t)ed->stable_rec.cls, (int64_t)ed->stable_rec.heap_budget,
+                         (int64_t)ed->slot0_hdr.generation, (int64_t)ed->slot0_hdr.dur_mode, (int64_t)ed->slot0_hdr.dur_class, ed->slot0_hdr.heap_budget,
+                         (int64_t)ed->slot1_hdr.generation, (int64_t)ed->slot1_hdr.dur_mode, (int64_t)ed->slot1_hdr.dur_class, ed->slot1_hdr.heap_budget };
+    int64_t ev_out[3] = {0};
+    if (adm_s_open_validate_edition(ev_fl, ev_v, ev_out) != 0) { st = ADM_ERR_CORRUPT; goto fail_ed; }
 
     if (sel.ed_fd >= 0 && (ed->ed_stat_valid || ed_cnt == 1u)) {
         struct stat chk_st;
@@ -1741,7 +1718,7 @@ AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const
     out->heap_budget = ed->created_rec.heap_budget;
     out->was_unstable = (ed->state == ADM_ED_UNSTABLE);
     out->stable_valid = ed->has_stable;
-    out->selected_manifest_gen = sh->generation;
+    out->selected_manifest_gen = (uint64_t)ev_out[0];
 
     bool cls_ok = (out->dur_mode == ADM_DUR_MODE_NONE) || (adm_store_detect_class(store) >= out->dur_class);
     bool diff_boot_wf = false;
@@ -1899,36 +1876,32 @@ static AdmStatus cache_evict_slot(AdmStoreHandle *h, size_t idx) {
 static AdmStatus cache_get_fd(AdmStoreHandle *h, const char *fname, bool for_write, bool create_if_missing,
                               int *out_fd, AdmCacheSlot **out_slot) {
     if (out_slot != NULL) *out_slot = NULL;
-    if (strcmp(fname, "manifest.0") == 0 && h->m0_fd >= 0) { *out_fd = h->m0_fd; return ADM_OK; }
-    if (strcmp(fname, "manifest.1") == 0 && h->m1_fd >= 0) { *out_fd = h->m1_fd; return ADM_OK; }
-    if (h->active_log_fd >= 0 && h->active_log_seq > 0u) {
-        char aname[64];
-        snprintf(aname, sizeof(aname), "log-%llu.adml", (unsigned long long)h->active_log_seq);
-        if (strcmp(fname, aname) == 0) { *out_fd = h->active_log_fd; return ADM_OK; }
+    size_t flen = strlen(fname);
+    int64_t fk = adm_s_ed_scan_classify_name((const uint8_t *)fname, (int64_t)flen);
+    if (fk == 6 && h->m0_fd >= 0) { *out_fd = h->m0_fd; return ADM_OK; }
+    if (fk == 7 && h->m1_fd >= 0) { *out_fd = h->m1_fd; return ADM_OK; }
+    if (h->active_log_fd >= 0 && h->active_log_seq > 0u &&
+        adm_s_log_name_eq((const uint8_t *)fname, (int64_t)flen, (int64_t)h->active_log_seq) != 0) {
+        *out_fd = h->active_log_fd; return ADM_OK;
     }
-    size_t victim = ADM_HANDLE_CACHE_CAP;
-    uint64_t oldest = UINT64_MAX;
-    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
-        if (h->cache[i].used) {
-            if (strcmp(h->cache[i].name, fname) == 0) {
-                if (for_write && !h->cache[i].writable) {
-                    int nfd = -1;
-                    AdmStatus ost = open_reg_in_ed(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, false, &nfd, NULL);
-                    if (ost != ADM_OK) return ost;
-                    close(h->cache[i].fd);
-                    h->cache[i].fd = nfd;
-                    h->cache[i].writable = true;
-                }
-                h->cache[i].lru_tick = ++h->lru_clock;
-                *out_fd = h->cache[i].fd;
-                if (out_slot != NULL) *out_slot = &h->cache[i];
-                return ADM_OK;
-            }
-            if (h->cache[i].lru_tick < oldest) { oldest = h->cache[i].lru_tick; victim = i; }
-        } else if (oldest != 0u) {
-            oldest = 0u; victim = i;
+    int64_t sidx = 0;
+    int64_t hit = adm_s_lru_cache_op((const uint8_t *)h->cache, (int64_t)sizeof(h->cache),
+                                     (const uint8_t *)fname, (int64_t)flen, 0, &sidx);
+    if (hit < 0) return ADM_ERR_IO;
+    if (hit == 1) {
+        AdmCacheSlot *sl = &h->cache[(size_t)sidx];
+        if (for_write && !sl->writable) {
+            int nfd = -1;
+            AdmStatus ost = open_reg_in_ed(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, false, &nfd, NULL);
+            if (ost != ADM_OK) return ost;
+            close(sl->fd); sl->fd = nfd; sl->writable = true;
         }
+        sl->lru_tick = ++h->lru_clock;
+        *out_fd = sl->fd;
+        if (out_slot != NULL) *out_slot = sl;
+        return ADM_OK;
     }
+    size_t victim = (size_t)sidx;
     if (h->cache[victim].used) {
         AdmStatus est = cache_evict_slot(h, victim);
         if (est != ADM_OK) return est;
@@ -2123,12 +2096,14 @@ static AdmLogLedger *alloc_log_ledger(AdmStoreHandle *h, uint64_t log_seq, uint6
 }
 
 static void close_lru_slot_by_name(AdmStoreHandle *h, const char *fname) {
-    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
-        if (h->cache[i].used && strcmp(h->cache[i].name, fname) == 0) {
-            close(h->cache[i].fd);
-            memset(&h->cache[i], 0, sizeof(h->cache[i]));
-            h->cache[i].fd = -1;
-        }
+    size_t flen = strlen(fname);
+    for (;;) {
+        int64_t idx = adm_s_lru_cache_op((const uint8_t *)h->cache, (int64_t)sizeof(h->cache),
+                                         (const uint8_t *)fname, (int64_t)flen, 1, NULL);
+        if (idx < 0) break;
+        close(h->cache[(size_t)idx].fd);
+        memset(&h->cache[(size_t)idx], 0, sizeof(h->cache[(size_t)idx]));
+        h->cache[(size_t)idx].fd = -1;
     }
 }
 
@@ -2136,7 +2111,7 @@ static void close_lru_slot_by_name(AdmStoreHandle *h, const char *fname) {
 static AdmStatus activate_log_fd(AdmStoreHandle *h, uint64_t log_seq, bool create_if_missing,
                                  AdmLogLedger **out_lg) {
     char fname[64];
-    snprintf(fname, sizeof(fname), "log-%llu.adml", (unsigned long long)log_seq);
+    (void)adm_s_fmt_log_name((int64_t)log_seq, (uint8_t *)fname, (int64_t)sizeof(fname));
     if (h->active_log_fd >= 0 && h->active_log_seq == log_seq) {
         AdmLogLedger *lg = find_log_ledger(h, log_seq);
         if (lg == NULL) {
@@ -2180,7 +2155,7 @@ AdmStatus adm_store_handle_append_log(AdmStoreHandle *h, uint64_t log_seq, uint6
     if (st != ADM_OK) return st;
     if (!check_io_span(lg->end_offset, frame_len)) return ADM_ERR_BAD_ARG;
     char fname[64];
-    snprintf(fname, sizeof(fname), "log-%llu.adml", (unsigned long long)log_seq);
+    (void)adm_s_fmt_log_name((int64_t)log_seq, (uint8_t *)fname, (int64_t)sizeof(fname));
     int werr = 0;
     if (pwrite_all(h->store, h->active_log_fd, fname, frame, frame_len, lg->end_offset, &werr) < 0) {
         h->poisoned = true;
@@ -2211,7 +2186,7 @@ AdmStatus adm_store_handle_flush_log(AdmStoreHandle *h, uint64_t log_seq, uint64
     if (h->poisoned) return ADM_ERR_POISONED;
     AdmLogLedger *lg = find_log_ledger(h, log_seq);
     char fname[64];
-    snprintf(fname, sizeof(fname), "log-%llu.adml", (unsigned long long)log_seq);
+    (void)adm_s_fmt_log_name((int64_t)log_seq, (uint8_t *)fname, (int64_t)sizeof(fname));
     bool is_active = (h->active_log_fd >= 0 && h->active_log_seq == log_seq);
     int fd = -1;
     bool transient_fd = false;
@@ -2330,22 +2305,18 @@ AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname) {
     if (h == NULL || fname == NULL || !adm_engine_file_name_valid(fname)) return ADM_ERR_BAD_ARG;
     if (h->poisoned) return ADM_ERR_POISONED;
     if (!h->writable || !h->mutation_prepared) return ADM_ERR_DURABILITY_DEGRADED;
-    if (strcmp(fname, "manifest.0") == 0 || strcmp(fname, "manifest.1") == 0 ||
-        strcmp(fname, "genesis.adms") == 0) return ADM_ERR_BAD_ARG;
-    if (h->active_log_seq > 0u) {
-        char aname[64];
-        snprintf(aname, sizeof(aname), "log-%llu.adml", (unsigned long long)h->active_log_seq);
-        if (strcmp(fname, aname) == 0) return ADM_ERR_BAD_ARG;
+    size_t flen = strlen(fname);
+    int64_t fk = adm_s_ed_scan_classify_name((const uint8_t *)fname, (int64_t)flen);
+    if (fk == 6 || fk == 7 || fk == 9) return ADM_ERR_BAD_ARG;
+    if (h->active_log_seq > 0u && adm_s_log_name_eq((const uint8_t *)fname, (int64_t)flen, (int64_t)h->active_log_seq) != 0) {
+        return ADM_ERR_BAD_ARG;
     }
     close_lru_slot_by_name(h, fname);
     early_flush_retire(h, fname);
     if (strncmp(fname, "log-", 4u) == 0) {
-        for (size_t i = 0; i < ADM_MAX_LOGS; i++) {
-            if (h->logs[i].active) {
-                char lname[64];
-                snprintf(lname, sizeof(lname), "log-%llu.adml", (unsigned long long)h->logs[i].log_seq);
-                if (strcmp(fname, lname) == 0) h->logs[i].active = false;
-            }
+        uint64_t dseq = adm_hc_parse_seq_name(0, fname);
+        if (dseq > 0u && adm_s_log_name_eq((const uint8_t *)fname, (int64_t)flen, (int64_t)dseq) != 0) {
+            (void)adm_s_log_ledger_op((uint8_t *)h->logs, (int64_t)sizeof(h->logs), (int64_t)dseq, 0, 0, 2);
         }
     }
     return safe_unlinkat(h->store, h->ed_fd, fname, false, NULL);
@@ -2383,12 +2354,10 @@ AdmStatus adm_store_handle_list_engine_files(AdmStoreHandle *h, char names[][64]
 
 uint32_t adm_store_handle_open_fd_count(const AdmStoreHandle *h) {
     if (h == NULL) return 0u;
-    uint32_t n = (uint32_t)(h->root_fd >= 0) + (uint32_t)(h->name_fd >= 0) + (uint32_t)(h->ed_fd >= 0) +
-                 (uint32_t)(h->m0_fd >= 0) + (uint32_t)(h->m1_fd >= 0) + (uint32_t)(h->active_log_fd >= 0);
-    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
-        if (h->cache[i].used && h->cache[i].fd >= 0) n++;
-    }
-    return n;
+    int64_t cn = adm_s_lru_cache_op((const uint8_t *)h->cache, (int64_t)sizeof(h->cache), NULL, 0, 2, NULL);
+    return (uint32_t)(h->root_fd >= 0) + (uint32_t)(h->name_fd >= 0) + (uint32_t)(h->ed_fd >= 0) +
+           (uint32_t)(h->m0_fd >= 0) + (uint32_t)(h->m1_fd >= 0) + (uint32_t)(h->active_log_fd >= 0) +
+           ((cn > 0) ? (uint32_t)cn : 0u);
 }
 
 static inline void close_fd_p(int *fd) { if (*fd >= 0) { close(*fd); *fd = -1; } }
@@ -2498,15 +2467,15 @@ AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name) {
     }
 
     if (any_needs_cls) {
-        uint8_t adp_cls = adm_store_detect_class(store);
+        uint8_t dflags[64] = {0};
         for (size_t i = 0; i < ed_cnt; i++) {
-            if (!need_cls[i]) continue;
             const AdmEdClass *ed = &classes[i];
-            if (adp_cls > req_cls[i] && ed->state != ADM_ED_DESTROYING &&
-                !ed->slot0_unreadable && !ed->slot1_unreadable &&
-                !ed->slot0_valid && !ed->slot1_valid) req_cls[i] = adp_cls;
-            if (adp_cls < req_cls[i]) { st = ADM_ERR_DURABILITY_UNAVAILABLE; goto out; }
+            dflags[i] = (uint8_t)((need_cls[i] ? 1u : 0u) |
+                                  ((ed->state != ADM_ED_DESTROYING && !ed->slot0_unreadable && !ed->slot1_unreadable &&
+                                    !ed->slot0_valid && !ed->slot1_valid) ? 2u : 0u));
         }
+        int64_t dst = adm_s_destroy_check_adp_cls((int64_t)adm_store_detect_class(store), (int64_t)ed_cnt, dflags, req_cls);
+        if (dst != 0) { st = (AdmStatus)dst; goto out; }
     }
     if (any_unr_dest) { st = ADM_ERR_PERSIST_FAILED; goto out; }
     for (size_t i = 0; i < ed_cnt; i++) {
@@ -2564,10 +2533,11 @@ static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int p
     char p_canon[PATH_MAX], e_canon[PATH_MAX];
     if (fcntl(pfd, F_GETPATH, p_canon) < 0 || fcntl(h->ed_fd, F_GETPATH, e_canon) < 0) return ADM_ERR_BAD_ARG;
     size_t plen = strlen(p_canon), elen = strlen(e_canon);
-    while (plen > 1u && p_canon[plen - 1u] == '/') p_canon[--plen] = '\0';
-    while (elen > 1u && e_canon[elen - 1u] == '/') e_canon[--elen] = '\0';
-    if (strcmp(p_canon, e_canon) == 0 ||
-        (elen > 0u && plen > elen && strncmp(p_canon, e_canon, elen) == 0 && p_canon[elen] == '/')) return ADM_ERR_BAD_ARG;
+    if (plen == 0u || elen == 0u || (elen == 1u && e_canon[0] == '/') ||
+        adm_s_path_norm_and_contain((uint8_t *)p_canon, (int64_t)sizeof(p_canon), (int64_t)plen,
+                                    (uint8_t *)e_canon, (int64_t)sizeof(e_canon), (int64_t)elen) != 0) {
+        return ADM_ERR_BAD_ARG;
+    }
     return ADM_OK;
 #else
     bool has_ed = h->ed_stat_valid, has_vs = false;
@@ -2639,21 +2609,20 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
     *out_parent_fd = -1;
     out_leaf[0] = '\0';
 
-    const char *slash = strrchr(path, '/');
-    const char *leaf = (slash != NULL) ? (slash + 1) : path;
-    size_t llen = strlen(leaf);
-    if (llen == 0u || llen >= leaf_cap || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return ADM_ERR_BAD_ARG;
-
+    int64_t pv[4] = {0};
+    if (adm_s_path_split_parent((const uint8_t *)path, (int64_t)strlen(path), (int64_t)leaf_cap, pv) == 0) {
+        return ADM_ERR_BAD_ARG;
+    }
     uint32_t open_fds = adm_store_handle_open_fd_count(h);
     if (open_fds > 23u || reserve_fds > 23u - open_fds) return ADM_ERR_CAPACITY_EXCEEDED;
 
     int pfd = -1, open_err = 0;
-    if (slash == NULL) {
+    if (pv[0] == 0) {
         pfd = open_dir_with_opath(".", allow_opath_fallback, &open_err);
-    } else if (slash == path) {
+    } else if (pv[0] == 1) {
         pfd = open_dir_with_opath("/", false, &open_err);
     } else {
-        size_t dlen = (size_t)(slash - path);
+        size_t dlen = (size_t)pv[1];
         char *pdir = (char *)malloc(dlen + 1u);
         if (pdir == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
         memcpy(pdir, path, dlen);
@@ -2667,7 +2636,7 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
     }
     AdmStatus ast = vec_check_parent_outside_managed(h, pfd);
     if (ast != ADM_OK) { close(pfd); return ast; }
-    memcpy(out_leaf, leaf, llen + 1u);
+    memcpy(out_leaf, path + (size_t)pv[2], (size_t)pv[3] + 1u);
     *out_parent_fd = pfd;
     return ADM_OK;
 }
