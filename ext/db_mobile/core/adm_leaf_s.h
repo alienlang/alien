@@ -74,7 +74,7 @@ int64_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int
 int64_t adm_s_admit_check(int64_t cur_s, int64_t add_s, int64_t max_s, int64_t cur_b, int64_t add_b, int64_t budget);
 int64_t adm_s_abi_short_buf_need(int64_t rc, int64_t bias, int64_t max_bytes);
 int64_t adm_s_mapped_collect_staged(const uint8_t *segs_base, int64_t segs_len, int64_t cnt, uint8_t *out_base, int64_t out_len);
-int64_t adm_s_vec_check_retired(const uint8_t *segs_base, int64_t segs_len, const uint8_t *ret_id_base, int64_t ret_id_len, const uint8_t *exp_old_base, int64_t exp_old_len);
+int64_t adm_s_vec_check_retired(const uint8_t *segs_base, int64_t segs_len, const uint8_t *ret_id_base, int64_t ret_id_len, const uint8_t *exp_old, int64_t exp_old_len);
 int64_t adm_s_open_can_defer(int64_t flags, const int64_t *vals);
 int64_t adm_s_vec_heap_budget_check(int64_t fsz, int64_t max_b, int64_t res_b, int64_t ret_b, int64_t *out);
 int64_t adm_s_pk_args_ok(int64_t tid, int64_t lo, int64_t hi, int64_t lim, int64_t is_range);
@@ -91,6 +91,15 @@ int64_t adm_s_open_validate_edition(int64_t flags, const int64_t *vals, int64_t 
 int64_t adm_s_destroy_check_adp_cls(int64_t adp_cls, int64_t ed_cnt, const uint8_t *flags_arr, uint8_t *req_cls_arr);
 int64_t adm_s_seg_prefetch_spans(int64_t ssz, int64_t *out);
 int64_t adm_s_statvfs_avail_bytes(int64_t bavail, int64_t frsize);
+int64_t adm_s_admq_blob_frame(uint8_t *dst_base, int64_t dst_len, int64_t mode, int64_t *vals, const uint8_t *s_base, int64_t s_len);
+int64_t adm_s_admq_enc_inspect_dir(uint8_t *dst_base, int64_t dst_len, const uint8_t *fnames_base, int64_t fnames_len, int64_t fcnt, int64_t dir_cnt);
+int64_t adm_s_admq_enc_inspect_susp(uint8_t *dst_base, int64_t dst_len, const int64_t *vals, const uint8_t *sbuf_base, int64_t sbuf_len);
+int64_t adm_s_ckpt_state_op(uint8_t *st_base, int64_t st_len, int64_t mode);
+int64_t adm_s_mapped_put_entry(uint8_t *segs_base, int64_t segs_len, const int64_t *vals, const uint8_t *name_base, int64_t name_len, const uint8_t *stage);
+int64_t adm_s_seal_pack_req(uint8_t *dst_base, int64_t dst_len, int64_t mode, const int64_t *vals, const uint8_t *src_base, int64_t src_len);
+int64_t adm_s_admq_check_op(const uint8_t *buf_base, int64_t buf_len, int64_t mode, int64_t sealed, int64_t allow_sealed);
+int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
+int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
 
 #ifdef __cplusplus
 }
