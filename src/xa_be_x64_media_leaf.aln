@@ -2801,7 +2801,7 @@
       (cond ((or (fx= op 60) (fx= op 59) (fx= op 47) (equal ins '(18 6)) (equal ins '(18 7))) nil)
             ((and (fx= op 70) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 504)) (xa-be-x64-f64init-ok-p (cdr xs) t has-cvt))
             ((case op ((86 87 88 89 90 91 94 168) (and (fx<= (nth 1 ins) 2) (fx<= (nth 2 ins) 2))) ((92 95 180) (fx<= (nth 1 ins) 2)) (96 (fx<= (nth 3 ins) 2))
-                      ((5 6 7 8 9 21 50 189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392) t)
+                      ((5 6 7 8 9 21 50 189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392 410) t)
                       (else (fx= (xa-be-x64-xs-class op) 0))) (xa-be-x64-f64init-ok-p (cdr xs) sg (or has-cvt (fx= op 92))))
             (t nil)))))
 ;; O(n) bounded list-length check (`len(xs) >= n`) without walking past `n` cells.
@@ -2868,7 +2868,7 @@
                     (t (nth 1 ins))))
                 (x2 (if (or (fx= op 82) (fx= op 83) (fx= op 152) (fx= op 155) (fx= op 168) (fx= op 218)) (nth 2 ins) -1)))
             (if (or (fx= x1 5) (fx= x2 5)) nil (xa-be-x64-pshufb-scan r1 sg lp bc seen (fx+ n 1)))))
-         ((case op ((7 8 9 21 50 189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392) t) (else (fx= (xa-be-x64-xs-class op) 0)))
+         ((case op ((7 8 9 21 50 189 191 207 245 246 247 248 261 263 266 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388 389 390 391 392 410) t) (else (fx= (xa-be-x64-xs-class op) 0)))
           (xa-be-x64-pshufb-scan r1 sg lp bc seen (fx+ n 1)))
          (t nil))))))
 ;; Count FP/SIMD parameters (`f32`/`f64`/`vec`) in AIR param list `ps` (guards SysV `xmm` entry liveness).
