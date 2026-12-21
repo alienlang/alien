@@ -1430,27 +1430,24 @@
                4294967295))
       -1))
 
-  ;; Frameless 5-arg GF(2) + slice-by-16 IEEE CRC-32 for 113B AppendReq encode (off=0) and decode (off=97).
+  ;; Frameless 5-arg GF(2) + balanced-tree slice-by-16 IEEE CRC-32 for 113B AppendReq encode (off=0) and decode (off=97).
   (def- crc-req113 ((tbl i32-vec) (ftm i64) (pli i64) (s str) (off i64)) -> i64
     (if (and (fx>= (i32-vec-len tbl) 7168) (fx>= off 0) (fx<= (fx+ off 16) (len s)))
       (let* ((acc (fxxor 650917247
-                    (fxxor (i32-vec-ref tbl (fx+ 5632 (fxand ftm 255)))
-                      (fxxor (i32-vec-ref tbl (fx+ 5888 (fxand (fxshr ftm 8) 255)))
-                        (fxxor (i32-vec-ref tbl (fx+ 6144 (fxand (fxshr ftm 16) 255)))
-                          (fxxor (i32-vec-ref tbl (fx+ 6400 (fxand pli 255)))
-                            (fxxor (i32-vec-ref tbl (fx+ 6656 (fxand (fxshr pli 8) 255)))
-                                   (i32-vec-ref tbl (fx+ 6912 (fxand (fxshr pli 16) 255))))))))))
+                    (fxxor (fxxor (i32-vec-ref tbl (fx+ 5632 (fxand ftm 255))) (i32-vec-ref tbl (fx+ 5888 (fxand (fxshr ftm 8) 255))))
+                           (fxxor (fxxor (i32-vec-ref tbl (fx+ 6144 (fxand (fxshr ftm 16) 255))) (i32-vec-ref tbl (fx+ 6400 (fxand pli 255))))
+                                  (fxxor (i32-vec-ref tbl (fx+ 6656 (fxand (fxshr pli 8) 255))) (i32-vec-ref tbl (fx+ 6912 (fxand (fxshr pli 16) 255))))))))
              (w3 (bytes-u32-at s (fx+ off 12))) (w2 (bytes-u32-at s (fx+ off 8)))
              (w1 (bytes-u32-at s (fx+ off 4))) (w0 (fxxor acc (bytes-u32-at s off)))
              (a1 (fxxor (fxxor (i32-vec-ref tbl (fx+ 3840 (fxand w0 255))) (i32-vec-ref tbl (fx+ 3584 (fxand (fxshr w0 8) 255))))
                         (fxxor (i32-vec-ref tbl (fx+ 3328 (fxand (fxshr w0 16) 255))) (i32-vec-ref tbl (fx+ 3072 (fxand (fxshr w0 24) 255))))))
-             (a2 (fxxor a1 (fxxor (fxxor (i32-vec-ref tbl (fx+ 2816 (fxand w1 255))) (i32-vec-ref tbl (fx+ 2560 (fxand (fxshr w1 8) 255))))
-                                  (fxxor (i32-vec-ref tbl (fx+ 2304 (fxand (fxshr w1 16) 255))) (i32-vec-ref tbl (fx+ 2048 (fxand (fxshr w1 24) 255)))))))
-             (a3 (fxxor a2 (fxxor (fxxor (i32-vec-ref tbl (fx+ 1792 (fxand w2 255))) (i32-vec-ref tbl (fx+ 1536 (fxand (fxshr w2 8) 255))))
-                                  (fxxor (i32-vec-ref tbl (fx+ 1280 (fxand (fxshr w2 16) 255))) (i32-vec-ref tbl (fx+ 1024 (fxand (fxshr w2 24) 255)))))))
-             (a4 (fxxor a3 (fxxor (fxxor (i32-vec-ref tbl (fx+ 768 (fxand w3 255))) (i32-vec-ref tbl (fx+ 512 (fxand (fxshr w3 8) 255))))
-                                  (fxxor (i32-vec-ref tbl (fx+ 256 (fxand (fxshr w3 16) 255))) (i32-vec-ref tbl (fxand (fxshr w3 24) 255)))))))
-        (fxand (fxxor a4 4294967295) 4294967295))
+             (a2 (fxxor (fxxor (i32-vec-ref tbl (fx+ 2816 (fxand w1 255))) (i32-vec-ref tbl (fx+ 2560 (fxand (fxshr w1 8) 255))))
+                        (fxxor (i32-vec-ref tbl (fx+ 2304 (fxand (fxshr w1 16) 255))) (i32-vec-ref tbl (fx+ 2048 (fxand (fxshr w1 24) 255))))))
+             (a3 (fxxor (fxxor (i32-vec-ref tbl (fx+ 1792 (fxand w2 255))) (i32-vec-ref tbl (fx+ 1536 (fxand (fxshr w2 8) 255))))
+                        (fxxor (i32-vec-ref tbl (fx+ 1280 (fxand (fxshr w2 16) 255))) (i32-vec-ref tbl (fx+ 1024 (fxand (fxshr w2 24) 255))))))
+             (a4 (fxxor (fxxor (i32-vec-ref tbl (fx+ 768 (fxand w3 255))) (i32-vec-ref tbl (fx+ 512 (fxand (fxshr w3 8) 255))))
+                        (fxxor (i32-vec-ref tbl (fx+ 256 (fxand (fxshr w3 16) 255))) (i32-vec-ref tbl (fxand (fxshr w3 24) 255))))))
+        (fxand (fxxor (fxxor (fxxor a1 a2) (fxxor a3 a4)) 4294967295) 4294967295))
       -1))
 
   ;; Un-inverted IEEE CRC-32 state after 97B AppendReq header for arbitrary seq < 2^24, pli < 2^24-1, dl < 65536.
@@ -1489,7 +1486,7 @@
     (let ((seed (fxand (fxxor acc 4294967295) 4294967295)))
       (if (fx= dl 0) seed (crc32-ieee-str seed s off dl))))
 
-  ;; Minimal-root emitter for validated GF(2) 1-entry AppendReq wire frames (arbitrary seq and payload length).
+  ;; Minimal-root emitter for validated GF(2) 1-entry AppendReq wire frames (inline 16B u56+u56+u16 push, zero C-ABI call).
   (def- encode-req-emit-gf2 ((ftm i64) (pli i64) (seq i64) (d str) (dl i64) (crc i64)) -> (r/Result str str)
     (let* (((sb0 !strbuf) (strbuf-new (fx+ 101 dl))) (eidx (fx+ pli 1))
            (from (fxand ftm 255)) (to (fxand (fxshr ftm 8) 255)) (tm (fxand (fxshr ftm 16) 255))
@@ -1497,8 +1494,15 @@
                             (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
                               (strbuf-push-u64! sb0 5503200675410) from) to) tm) from) pli) tm) pli) seq))
            ((sb2 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64!
-                            (strbuf-push-u32! sb1 1) tm) eidx) 0) dl)))
-      (r/Ok (strbuf-to-str (strbuf-push-u32! (if (fx= dl 0) sb2 (strbuf-push-str! sb2 d)) crc)))))
+                            (strbuf-push-u32! sb1 1) tm) eidx) 0) dl))
+           ((sb3 !strbuf)
+            (cond
+              ((fx= dl 16)
+               (let ((p2 (bytes-u16-at d 14)) (p0 (bytes-u56-at d 0)) (p1 (bytes-u56-at d 7)))
+                 (strbuf-push-u16! (strbuf-push-u56! (strbuf-push-u56! sb2 p0) p1) p2)))
+              ((fx= dl 0) sb2)
+              (t (strbuf-push-str! sb2 d)))))
+      (r/Ok (strbuf-to-str (strbuf-push-u32! sb3 crc)))))
 
   ;; General 1-entry fast path for AppendReq encoding (arbitrary lid, plt, lc, seq, etm, kind!=ConfChange, payload len).
   (def- encode-append-req-gen ((from i64) (to i64) (req AppendReq) (e LogEntry) (lim RaftLimits)) -> (r/Result str str)
@@ -1821,21 +1825,25 @@
             (decode-rpc-general raw 65 1537 lim)))
         (decode-rpc-general raw 65 1537 lim))))
 
-  ;; Unified GF(2) + slice-by-16 AppendReq decoder (arbitrary seq < 2^24, pli < 2^24-1, payload < 64 KiB; fast 16B path).
+  ;; Unified GF(2) + native CRC-32 AppendReq decoder (single-branch XOR equality folding for 16B hot path).
   (def- decode-append-req-gf2 ((raw str) (end i64) (lim RaftLimits) (tbl i32-vec)) -> (r/Result RaftRpc str)
     (let ((dl (fx- end 97)))
-      (if (and (fx= (bytes-u32-at raw 72) 1) (fx= (byte raw 92) 0) (fx= (bytes-u32-at raw 93) dl))
+      (if (fx= (fxor (fxxor (bytes-u32-at raw 72) 1)
+                 (fxor (byte raw 92) (fxxor (bytes-u32-at raw 93) dl))) 0)
         (let ((hi-or (fxor (bytes-u32-at raw 88) (fxor (bytes-u32-at raw 80) (fxor (bytes-u32-at raw 68)
                        (fxor (bytes-u32-at raw 60) (fxor (bytes-u32-at raw 52) (fxor (bytes-u32-at raw 44)
                          (fxor (bytes-u32-at raw 36) (fxor (bytes-u32-at raw 28)
                            (fxor (bytes-u32-at raw 20) (bytes-u32-at raw 12))))))))))))
           (if (fx= hi-or 0)
             (let* ((from (bytes-u32-at raw 8)) (to (bytes-u32-at raw 16))
-                   (tm (bytes-u32-at raw 24)) (pli (bytes-u32-at raw 40)) (eidx (fx+ pli 1)) (seq (bytes-u32-at raw 64)))
-              (if (and (fx= (bytes-u32-at raw 32) from) (fx= (bytes-u32-at raw 48) tm)
-                       (fx= (bytes-u32-at raw 76) tm) (fx= (bytes-u32-at raw 56) pli)
-                       (fx= (bytes-u32-at raw 84) eidx) (fx= (fxshr (fxor from (fxor to tm)) 8) 0)
-                       (fx< pli 16777215) (fx= (fxshr seq 24) 0))
+                   (tm (bytes-u32-at raw 24)) (pli (bytes-u32-at raw 40)) (eidx (fx+ pli 1)) (seq (bytes-u32-at raw 64))
+                   (eq-chk (fxor (fxxor (bytes-u32-at raw 32) from)
+                             (fxor (fxxor (bytes-u32-at raw 48) tm)
+                               (fxor (fxxor (bytes-u32-at raw 76) tm)
+                                 (fxor (fxxor (bytes-u32-at raw 56) pli)
+                                   (fxor (fxxor (bytes-u32-at raw 84) eidx)
+                                     (fxor (fxshr (fxor from (fxor to tm)) 8) (fxshr seq 24)))))))))
+              (if (and (fx= eq-chk 0) (fx< pli 16777215))
                 (let* ((ftm (fxor from (fxor (fxshl to 8) (fxshl tm 16))))
                        (exp (if (and (fx= dl 16) (fx= seq eidx) (fx< (fxand pli 255) 255))
                               (crc-req113 tbl ftm pli raw 97)
