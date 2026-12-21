@@ -32,19 +32,6 @@
       (put! dst (+ off i) 0)
       (return i))))
 
-;; Compare two byte slices for ASCII case-insensitive equality (replacing vec_names_eq_ci).
-(def adm_s_vec_names_eq_ci ((a (slice u8)) (b (slice u8))) -> i64
-  (let* ((na i64 (len a)) (nb i64 (len b)))
-    (if (or (< na 0) (< nb 0) (!= na nb)) (return 0))
-    (let ((i i64 0))
-      (while (< i na)
-        (let ((ca i64 (at a i)) (cb i64 (at b i)))
-          (if (and (>= ca 65) (<= ca 90)) (set! ca (+ ca 32)))
-          (if (and (>= cb 65) (<= cb 90)) (set! cb (+ cb 32)))
-          (if (!= ca cb) (return 0)))
-        (set! i (+ i 1)))
-      (return 1))))
-
 ;; Return 1 iff unsigned [off, off + len) fits within [0, INT64_MAX] without overflow.
 (def adm_s_check_io_span ((off i64) (n i64)) -> i64
   (if (or (< off 0) (< n 0)) (return 0))
@@ -751,59 +738,6 @@
       (put-u64! logs (+ sb 24) 0)
       (put-u64! logs (+ sb 32) 0)
       (return slot))))
-
-;; Compute S9 destroy durability requirement; returns packed (need_cls<<16)|(out_cls<<8)|out_mode.
-;; flags: b0=is_destroying, b1=s0v, b2=s1v, b3=s0u, b4=s1u, b5=has_c, b6=has_s.
-;; modes_cls: nibbles 0..9 = dm,dc, s0m,s0c, s1m,s1c, cm,cc, sm,sc.
-(def adm_s_destroy_compute_ed_req ((flags i64) (mc i64) (s0_gen i64) (s1_gen i64) (strongest_cls i64)) -> i64
-  (if (!= (bit-and flags 1) 0)
-    (let ((dm i64 (bit-and mc 15))
-          (dc i64 (bit-and (shr mc 4) 15)))
-      (return (bit-or (bit-or dm (shl dc 8)) (if (!= dm 0) 65536 0)))))
-  (let* ((s0v i64 (bit-and (shr flags 1) 1))
-         (s1v i64 (bit-and (shr flags 2) 1))
-         (s0u i64 (bit-and (shr flags 3) 1))
-         (s1u i64 (bit-and (shr flags 4) 1))
-         (has_c i64 (bit-and (shr flags 5) 1))
-         (has_s i64 (bit-and (shr flags 6) 1))
-         (cm i64 (bit-and (shr mc 24) 15))
-         (cc i64 (bit-and (shr mc 28) 15))
-         (sm i64 (bit-and (shr mc 32) 15))
-         (sc i64 (bit-and (shr mc 36) 15)))
-    (if (and (= s0u 0) (= s1u 0) (= s0v 0) (= s1v 0))
-      (let ((says_none i64 (if (or (and (= has_c 1) (= cm 0) (not (and (= has_s 1) (!= sm 0))))
-                                   (and (= has_s 1) (= sm 0) (not (and (= has_c 1) (!= cm 0)))))
-                             1 0)))
-        (return (if (= says_none 0) 65794 0))))
-    (if (and (or (= s0u 1) (= s1u 1)) (= has_c 0) (= has_s 0) (= s0v 0) (= s1v 0))
-      (return (bit-or (bit-or 2 (shl strongest_cls 8)) 65536)))
-    (let ((best_cls i64 0)
-          (best_mode i64 0)
-          (s0m i64 (bit-and (shr mc 8) 15))
-          (s0c i64 (bit-and (shr mc 12) 15))
-          (s1m i64 (bit-and (shr mc 16) 15))
-          (s1c i64 (bit-and (shr mc 20) 15)))
-      (if (= s0v 1)
-        (progn
-          (if (> s0c best_cls) (set! best_cls s0c))
-          (set! best_mode s0m)))
-      (if (= s1v 1)
-        (progn
-          (if (or (= s0v 0) (= s0u 1) (= s1u 1) (u> s1_gen s0_gen))
-            (set! best_mode s1m))
-          (if (> s1c best_cls) (set! best_cls s1c))))
-      (if (= has_c 1)
-        (progn
-          (if (> cc best_cls) (set! best_cls cc))
-          (if (and (or (= s0u 1) (= s1u 1)) (= best_mode 0)) (set! best_mode cm))))
-      (if (= has_s 1)
-        (progn
-          (if (> sc best_cls) (set! best_cls sc))
-          (if (and (or (= s0u 1) (= s1u 1)) (= best_mode 0)) (set! best_mode sm))))
-      (if (!= best_cls 0)
-        (let ((om i64 (if (= best_mode 0) 2 best_mode)))
-          (return (bit-or (bit-or om (shl best_cls 8)) 65536))))
-      (return 0))))
 
 ;; Find (mode=0: retained_bytes) or swap-drop (mode=1: writes *out_old, returns new cnt or -1) in 16 B AdmVecHeapEntry[].
 (def adm_s_vec_heap_op ((entries (slice u8 mut)) (cnt i64) (sid i64) (mode i64) (out_old (ptr u64 mut))) -> i64
@@ -1633,46 +1567,6 @@
       (if (and (= c0 103) (= n 12) (= (load-u64 dn 0) 3347134892410299751)
                (= (load-u32 dn 8) 1936548961)) (return 9))
       (return 0))))
-
-;; Validate edition metadata/slot consistency & open writability; out={sel_gen,dur_degraded,writable}; ret 0/-6/-8.
-(def adm_s_open_validate_edition ((flags i64) (vals (ptr i64)) (out (ptr i64 mut))) -> i64
-  (if (or (ptr-null? vals) (ptr-null? out)) (return -6))
-  (let* ((has_st i64 (bit-and flags 1)) (s0v i64 (bit-and (shr flags 1) 1)) (s1v i64 (bit-and (shr flags 2) 1))
-         (cm i64 (ptr-load-i64 vals 0)) (cc i64 (ptr-load-i64 vals 1)) (chb i64 (ptr-load-i64 vals 2)))
-    (if (and (= has_st 1)
-             (or (!= cm (ptr-load-i64 vals 3)) (!= cc (ptr-load-i64 vals 4)) (!= chb (ptr-load-i64 vals 5))))
-      (return -6))
-    (if (and (= s0v 0) (= s1v 0)) (return -6))
-    (let* ((use1 i64 (if (and (= s0v 1) (= s1v 1))
-                       (if (u> (ptr-load-i64 vals 10) (ptr-load-i64 vals 6)) 1 0)
-                       (if (= s1v 1) 1 0)))
-           (sgen i64 (if (= use1 1) (ptr-load-i64 vals 10) (ptr-load-i64 vals 6)))
-           (sm i64 (if (= use1 1) (ptr-load-i64 vals 11) (ptr-load-i64 vals 7)))
-           (sc i64 (if (= use1 1) (ptr-load-i64 vals 12) (ptr-load-i64 vals 8)))
-           (shb i64 (if (= use1 1) (ptr-load-i64 vals 13) (ptr-load-i64 vals 9))))
-      (if (or (!= sm cm) (!= sc cc) (< shb 1) (!= shb chb)) (return -6))
-      (let* ((cls_ok i64 (bit-and (shr flags 3) 1)) (quar i64 (bit-and (shr flags 4) 1))
-             (ro_req i64 (bit-and (shr flags 5) 1)) (req_w i64 (bit-and (shr flags 6) 1))
-             (was_un i64 (bit-and (shr flags 7) 1))
-             (deg i64 (if (or (= cls_ok 0) (!= quar 0)) 1 0))
-             (wr i64 (if (and (= ro_req 0) (= deg 0)) 1 0)))
-        (ptr-put-i64! out 0 sgen) (ptr-put-i64! out 1 deg) (ptr-put-i64! out 2 wr)
-        (if (and (or (!= req_w 0) (!= was_un 0)) (= wr 0)) (return -8))
-        (return 0)))))
-
-;; Check/upgrade S9 destroy edition durability classes against detected adp_cls; returns 0 or -8.
-(def adm_s_destroy_check_adp_cls ((adp_cls i64) (ed_cnt i64) (flags_arr (ptr u8)) (req_cls_arr (ptr u8 mut))) -> i64
-  (if (or (ptr-null? flags_arr) (ptr-null? req_cls_arr) (< ed_cnt 0) (> ed_cnt 64)) (return -1))
-  (let ((i i64 0))
-    (while (< i ed_cnt)
-      (let ((fl i64 (ptr-load-u8 flags_arr i)))
-        (if (!= (bit-and fl 1) 0)
-          (let ((rc i64 (ptr-load-u8 req_cls_arr i)))
-            (if (and (> adp_cls rc) (!= (bit-and fl 2) 0))
-              (progn (set! rc adp_cls) (ptr-put-u8! req_cls_arr i (bit-and adp_cls 255))))
-            (if (< adp_cls rc) (return -8)))))
-      (set! i (+ i 1)))
-    (return 0)))
 
 ;; Compute cold lazy-v2 segment prefetch spans into out[0..4]={head_len,tail_off,tail_len,want_idx,want_rand}.
 (def adm_s_seg_prefetch_spans ((ssz i64) (out (ptr i64 mut))) -> i64
