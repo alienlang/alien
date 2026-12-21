@@ -745,6 +745,81 @@
               (fx+ (ck (and (car r2) (s/contains (cdr r2) exp)) "cwclo e2e x86-64 -O2 --verify-ir eq-escape/catch-return parity" (cdr r2))
                    (fx+ fa (fx+ fsl fst)))))))
 
+;; Build synthetic descending-IV AIR-L module parameterized by `l.shl` result width (`sh-ty`) and limit var (`lim-v`).
+(def- desc-bce-air-fixture ((sh-ty str) (lim-v str)) -> str
+  (cat "(air-module m (func f ((v val (kind i32-vec)) (n i64) (bd i64)) -> (i64) "
+       "(attrs (effects read div) loop-opt) "
+       "(block entry ((v val (kind i32-vec)) (n i64) (bd i64)) "
+       "(= (len i64) (l.load (type i64) v (i 3))) "
+       "(= (s1 i64) (l.shl len (i 3))) "
+       "(= (s2 i64) (l.shl s1 (i 3))) "
+       "(jump (hdr n (i 0)))) "
+       "(block hdr ((idx i64) (acc i64)) (attrs loop-header) "
+       "(= (c b1) (l.gt idx bd)) (br c body (done acc))) "
+       "(block body () "
+       "(= (sh " (cat sh-ty ") (l.shl idx (i 1))) "
+       "(= (ok b1) (l.ult sh " (cat lim-v ")) "
+       "(br ok cont trap)) "
+       "(block cont () "
+       "(= (nidx i64) (l.sub idx (i 1))) "
+       "(= (nacc i64) (l.add acc (i 1))) "
+       "(jump (hdr nidx nacc))) "
+       "(block trap () (ret (i -1))) "
+       "(block done ((rv i64)) (ret rv))))"))))
+
+;; Direct AIR-L unit assertions for descending-IV BCE `i64`-width and single-step `shl 3` limit guards,
+;; plus Wasm32-WASI `-O1`/`-O2`/`GC64K` parity for `tests/regress/air_desc_bce_and_i32_range_fold.aln`.
+(def- check-desc-bce-and-wasi ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
+         (f-air
+          (if (not (sh/exec-p st))
+            (progn (print (cat "[SKIP] desc-BCE AIR-L unit checks: " (cat st " not found"))) 0)
+            (let* ((run-ir (lambda (ir) (sh/exec-cmd (list st "--call" "xa-air-opt-r2h-loop-bce-text" "--args" (cat "(\"" (cat ir "\")"))) "")))
+                   (r-i8 (run-ir (desc-bce-air-fixture "i8" "len")))
+                   (r-i64 (run-ir (desc-bce-air-fixture "i64" "len")))
+                   (r-s2 (run-ir (desc-bce-air-fixture "i64" "s2")))
+                   (r-s1 (run-ir (desc-bce-air-fixture "i64" "s1")))
+                   (o-i8 (at r-i8 1)) (o-i64 (at r-i64 1)) (o-s2 (at r-s2 1)) (o-s1 (at r-s1 1))
+                   (ok-i8 (and (fx= (at r-i8 0) 0) (s/contains o-i8 "(l.ult sh len)") (not (s/contains o-i8 "_r2hd_"))))
+                   (ok-i64 (and (fx= (at r-i64 0) 0) (s/contains o-i64 "_r2hd_")))
+                   (ok-s2 (and (fx= (at r-s2 0) 0) (s/contains o-s2 "(l.ult sh s2)") (not (s/contains o-s2 "_r2hd_"))))
+                   (ok-s1 (and (fx= (at r-s1 0) 0) (s/contains o-s1 "_r2hd_"))))
+              (fx+ (fx+ (ck ok-i8 "AIR-L desc-BCE rejects narrowed i8 l.shl index" (cat o-i8 (at r-i8 2)))
+                        (ck ok-i64 "AIR-L desc-BCE accepts i64 l.shl positive control" (cat o-i64 (at r-i64 2))))
+                   (fx+ (ck ok-s2 "AIR-L desc-BCE rejects chained (l.shl (l.shl len 3) 3) limit" (cat o-s2 (at r-s2 2)))
+                        (ck ok-s1 "AIR-L desc-BCE accepts single-step (l.shl len 3) positive control" (cat o-s1 (at r-s1 2))))))))
+         (node (find-tool "node"))
+         (reg-p "tests/regress/air_desc_bce_and_i32_range_fold.aln")
+         (exp-p "tests/regress/air_desc_bce_and_i32_range_fold.expected")
+         (f-wasi
+          (cond
+            ((or (not (sh/file-p reg-p)) (not (sh/file-p exp-p)))
+             (ck nil "air_desc_bce checked-in fixture and .expected present" (cat reg-p (cat " / " exp-p))))
+            ((fx= (len node) 0)
+             (progn (print "[SKIP] air_desc_bce_and_i32_range_fold wasm32-wasi parity: node not found") 0))
+            (t
+             (let* ((exp (s/trim (read-file exp-p)))
+                    (wsrc (join-path dir "desc_bce_wasi.aln"))
+                    (w1 (join-path dir "desc_bce_w1.wasm"))
+                    (w2 (join-path dir "desc_bce_w2.wasm"))
+                    (wgc (join-path dir "desc_bce_wgc.wasm"))
+                    (_ (write-file wsrc (cat (read-file reg-p)
+                                             "\n(def xa-cli-main () -> i64 (!io !try) (let ((_ (print (main)))) 0))\n")))
+                    (c1 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" wsrc "--out-obj" w1) ""))
+                    (c2 (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--verify-ir" "--file" wsrc "--out-obj" w2) ""))
+                    (cgc (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--verify-ir" "--file" wsrc "--out-obj" wgc) ""))
+                    (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                             "const wasi=new WASI({version:'preview1',args:['t']});"
+                             "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                             ".then(({instance})=>wasi.start(instance));"))
+                    (r1 (if (fx= (at c1 0) 0) (run-bin (list node "-e" js w1)) (cons nil (cat (at c1 1) (at c1 2)))))
+                    (r2 (if (fx= (at c2 0) 0) (run-bin (list node "-e" js w2)) (cons nil (cat (at c2 1) (at c2 2)))))
+                    (rgc (if (fx= (at cgc 0) 0) (run-bin (list node "-e" js wgc)) (cons nil (cat (at cgc 1) (at cgc 2))))))
+               (fx+ (fx+ (ck (and (car r1) (equal (cdr r1) exp)) "air_desc_bce wasm32-wasi -O1 --verify-ir parity" (cdr r1))
+                         (ck (and (car r2) (equal (cdr r2) exp)) "air_desc_bce wasm32-wasi -O2 --verify-ir parity" (cdr r2)))
+                    (ck (and (car rgc) (equal (cdr rgc) exp)) "air_desc_bce wasm32-wasi -O2 GC64K --verify-ir parity" (cdr rgc))))))))
+    (fx+ f-air f-wasi)))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (cli-args))
@@ -762,7 +837,8 @@
            (f2 (check-other alien comp ev dir full-p pure-p (cdr r1)))
            (f3 (check-r1-sole-handler))
            (f4 (check-cwclo-soundness alien comp dir))
-           (fails (fx+ (fx+ (car r1) f2) (fx+ f3 f4))))
+           (f5 (check-desc-bce-and-wasi alien comp dir))
+           (fails (fx+ (fx+ (fx+ (car r1) f2) (fx+ f3 f4)) f5)))
       (if own (sh/rm-rf dir) nil)
       (if (fx= fails 0)
         (progn (print "[OK] o2_air_rel_bce_uiv_test: ALL PASSED") 0)

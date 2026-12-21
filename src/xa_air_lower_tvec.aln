@@ -2747,3 +2747,159 @@
               (rvr (xa-air-h2l-fresh-val st4))
               (st5 (xa-air-h2l-open-blk jblk (list (list (car rvr) "i64" nil)) nil (cdr rvr))))
          (xa-air-h2l-word-f32b2f-finish (car rvr) dst facts attrs st5))))))
+
+;; True when `opnd` is a var proven `'i32` in `rm` or an `imm-i` within signed 32-bit `[-2^31, 2^31-1]`.
+(def xa-air-r2h-i32-op-p (opnd rm) -> bool
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tg 'var) (eq (get rm (xa-air-v-op-arg1 opnd)) 'i32))
+      ((eq tg 'imm-i)
+       (let ((k (xa-air-v-op-arg1 opnd)))
+         (and (xa-air-s3-fixnum-p k) (fx>= k -2147483648) (fx<= k 2147483647))))
+      (t nil))))
+
+;; Extra `'i32` range seeding for `l.or`/`l.xor` (both operands `'i32`) and `l.select` (both arms `'i32`).
+(def xa-air-r2h-seed-i32-extra ((op str) as rm)
+  (cond
+    ((and (or (equal op "l.or") (equal op "l.xor")) (fx= (xa-list-len as) 2)
+          (xa-air-r2h-i32-op-p (nth 0 as) rm) (xa-air-r2h-i32-op-p (nth 1 as) rm)) 'i32)
+    ((and (equal op "l.select") (fx= (xa-list-len as) 3)
+          (xa-air-r2h-i32-op-p (nth 1 as) rm) (xa-air-r2h-i32-op-p (nth 2 as) rm)) 'i32)
+    (t nil)))
+
+;; True when AIR instruction `ins` defines exactly one `i64` result (rejects narrowed `i8`/`i16`/`i32` results).
+(def- xa-air-r2hb-i64-ret-p (ins) -> bool
+  (let ((rs (xa-air-inst-dsts ins)))
+    (and (pairp rs) (null (cdr rs)) (equal (str (cadr (car rs))) "i64"))))
+
+;; Extend `lm` (for `r2hb` BCE limits only) with single-step `i64` byte-scaled `(l.shl base-lm 3)` and clamped-sub `max(0, L - d)`.
+;; Checking `base-lm` (not `lm`) for `(l.shl _ 3)` forbids transitive shift chaining so shifted limits stay strictly `<= 2^31`.
+(def- xa-air-r2hb-ext-lm-iv ((iv vec) (i i64) (n i64) def-m base-lm lm)
+  (if (fx>= i n) lm
+    (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)) (d (xa-air-sroa-dst1 ins))
+           (hit (and (not (null d)) (not (has lm d)) (xa-air-r2hb-i64-ret-p ins)
+                     (cond
+                       ((or (eq o 'l.shl) (and (stringp o) (equal o "l.shl")))
+                        (let ((as (xa-air-inst-args ins)))
+                          (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                               (has base-lm (xa-air-v-op-arg1 (nth 0 as))) (equal (nth 1 as) '(imm-i 3)))))
+                       ((or (eq o 'l.select) (and (stringp o) (equal o "l.select")))
+                        (let ((mc (xa-air-r3-match-clamped ins def-m)))
+                          (and (not (null mc)) (has lm (car mc)))))
+                       (t nil)))))
+      (xa-air-r2hb-ext-lm-iv iv (fx+ i 1) n def-m base-lm (if hit (put lm d t) lm)))))
+
+;; RPO wrapper extending `r2hb` limit map with single-step `base-lm << 3` and clamped-sub limits.
+(def xa-air-r2hb-ext-lm-rpo (rpo (blks vec) def-m base-lm lm)
+  (if (null rpo) lm
+    (let ((iv (xa-air-blk-insts (vec-ref blks (car rpo)))))
+      (xa-air-r2hb-ext-lm-rpo (cdr rpo) blks def-m base-lm (xa-air-r2hb-ext-lm-iv iv 0 (vec-len iv) def-m base-lm lm)))))
+
+;; Verify all stepping back-edges for `'down-gt` IV `idx` share one power-of-2 step `S` in `1..64`, returning `S` or `0`.
+(def xa-air-r2hb-down-step (backs hnm idx (ip i64) (tbid i64) (blocks vec) idom (nb i64) def-m (step i64)) -> i64
+  (if (null backs) step
+    (let* ((pb (car backs)) (ea (xa-air-opt-loop-edge-args (vec-ref blocks pb) hnm))
+           (st (if (and (pairp ea) (fx< ip (xa-list-len ea))) (xa-air-r2hb-step (nth ip ea) idx def-m) 999))
+           (in-t (xa-air-r1-dom-p tbid pb idom nb)) (ps (fx- 0 st)))
+      (cond
+        ((fx= st 0) (xa-air-r2hb-down-step (cdr backs) hnm idx ip tbid blocks idom nb def-m step))
+        ((and in-t (fx> ps 0) (fx<= ps 64) (fx= (fxand ps (fx- ps 1)) 0) (or (fx= step 0) (fx= step ps)))
+         (xa-air-r2hb-down-step (cdr backs) hnm idx ip tbid blocks idom nb def-m ps))
+        (t 0)))))
+
+;; Match `i64` `(idx + c-off) << sh` (`0 <= sh <= 3`, `c-off` in `{0, -S}`), returning `(cons c-off sh)` or nil.
+(def- xa-air-r2hb-desc-term (opnd idx (step i64) def-m vt)
+  (if (or (not (eq (xa-air-v-op-tag opnd) 'var)) (not (equal (str (xa-air-v-op-type opnd vt)) "i64"))) nil
+    (let* ((k0 (xa-air-r2hb-step opnd idx def-m)) (ns (fx- 0 step)))
+      (if (or (fx= k0 0) (fx= k0 ns)) (cons k0 0)
+        (let* ((di (get def-m (xa-air-v-op-arg1 opnd)))
+               (as (if (and (not (null di)) (xa-air-r2hb-i64-ret-p di) (equal (str (xa-air-inst-op di)) "l.shl")) (xa-air-inst-args di) nil)))
+          (if (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
+                   (equal (str (xa-air-v-op-type (nth 0 as) vt)) "i64")
+                   (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
+                   (fx>= (xa-air-v-op-arg1 (nth 1 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 3))
+            (let ((k1 (xa-air-r2hb-step (nth 0 as) idx def-m)))
+              (if (or (fx= k1 0) (fx= k1 ns)) (cons k1 (xa-air-v-op-arg1 (nth 1 as))) nil))
+            nil))))))
+
+;; Resolve loop-invariant dispatch operand, also unwrapping pure `(l.val.bits p)` on a dominating `val` operand.
+(def xa-air-r2hb-base-dp (opnd hp-m inv-ps (h i64) idom (nb i64) def-m vt)
+  (let ((d0 (xa-air-r2hb-to-dp opnd hp-m inv-ps h idom nb vt)))
+    (cond
+      ((not (null d0)) d0)
+      ((not (eq (xa-air-v-op-tag opnd) 'var)) nil)
+      (t
+       (let* ((di (get def-m (xa-air-v-op-arg1 opnd)))
+              (as (if (and (not (null di)) (equal (str (xa-air-inst-op di)) "l.val.bits")) (xa-air-inst-args di) nil))
+              (p0 (if (and (pairp as) (null (cdr as))) (xa-air-r2hb-to-dp (car as) hp-m inv-ps h idom nb vt) nil)))
+         (if (null p0) nil (cons 'vbits p0)))))))
+
+;; Decompose `i64` descending-IV index `a0 = base + ((idx + c-off) << sh) + off` into a `'down-gt` BCE spec or nil.
+(def xa-air-r2hb-match-desc-idx (a0 ldp iv hp-m inv-ps (h i64) idom (nb i64) def-m vt)
+  (if (or (not (eq (xa-air-v-op-tag a0) 'var)) (not (equal (str (xa-air-v-op-type a0 vt)) "i64"))) nil
+    (let* ((idx (nth 1 iv)) (bd (nth 2 iv)) (step (nth 3 iv))
+           (bo (xa-air-r3wg-base-off (xa-air-v-op-arg1 a0) def-m))
+           (off (if (and (not (null bo)) (fx>= (cdr bo) 0) (fx<= (cdr bo) 1024)) (cdr bo) 0))
+           (core (if (and (not (null bo)) (fx> off 0)) (xa-air-vop (car bo)) a0))
+           (t0 (if (equal (str (xa-air-v-op-type core vt)) "i64") (xa-air-r2hb-desc-term core idx step def-m vt) nil)))
+      (if (not (null t0))
+        (list 'down-gt (get hp-m idx) (car t0) ldp bd step nil (cdr t0) off)
+        (let* ((di (if (and (eq (xa-air-v-op-tag core) 'var) (equal (str (xa-air-v-op-type core vt)) "i64"))
+                     (get def-m (xa-air-v-op-arg1 core)) nil))
+               (as (if (and (not (null di)) (xa-air-r2hb-i64-ret-p di) (equal (str (xa-air-inst-op di)) "l.add")) (xa-air-inst-args di) nil)))
+          (if (not (fx= (xa-list-len as) 2)) nil
+            (let* ((b0 (xa-air-r2hb-base-dp (nth 0 as) hp-m inv-ps h idom nb def-m vt))
+                   (r1 (if (null b0) nil (xa-air-r2hb-desc-term (nth 1 as) idx step def-m vt))))
+              (if (not (null r1))
+                (list 'down-gt (get hp-m idx) (car r1) ldp bd step b0 (cdr r1) off)
+                (let* ((b1 (xa-air-r2hb-base-dp (nth 1 as) hp-m inv-ps h idom nb def-m vt))
+                       (r0 (if (null b1) nil (xa-air-r2hb-desc-term (nth 0 as) idx step def-m vt))))
+                  (if (not (null r0))
+                    (list 'down-gt (get hp-m idx) (car r0) ldp bd step b1 (cdr r0) off) nil))))))))))
+
+;; Emit overflow-proof preheader dispatch clauses for a `'down-gt` descending-IV BCE spec, returning `(cons cls seq)`.
+(def xa-air-r2hb-mk-desc-cls (sp vt (seq i64))
+  (let* ((c0 (nth 1 sp)) (coff (nth 2 sp)) (lim (nth 3 sp)) (bd0 (nth 4 sp))
+         (step (nth 5 sp)) (base0 (nth 6 sp)) (sh (nth 7 sp)) (off (nth 8 sp))
+         (f0 (xa-air-opt-fresh-var "_r2hd_" seq vt)) (f1 (xa-air-opt-fresh-var "_r2hd_" (cdr f0) vt))
+         (f2 (xa-air-opt-fresh-var "_r2hd_" (cdr f1) vt)) (f3 (xa-air-opt-fresh-var "_r2hd_" (cdr f2) vt))
+         (f4 (xa-air-opt-fresh-var "_r2hd_" (cdr f3) vt)) (f5 (xa-air-opt-fresh-var "_r2hd_" (cdr f4) vt))
+         (f6 (xa-air-opt-fresh-var "_r2hd_" (cdr f5) vt)) (f7 (xa-air-opt-fresh-var "_r2hd_" (cdr f6) vt))
+         (f8 (xa-air-opt-fresh-var "_r2hd_" (cdr f7) vt)) (f9 (xa-air-opt-fresh-var "_r2hd_" (cdr f8) vt))
+         (fa (xa-air-opt-fresh-var "_r2hd_" (cdr f9) vt)) (fb (xa-air-opt-fresh-var "_r2hd_" (cdr fa) vt))
+         (fc (xa-air-opt-fresh-var "_r2hd_" (cdr fb) vt)) (fd (xa-air-opt-fresh-var "_r2hd_" (cdr fc) vt))
+         (bd-vb (and (pairp bd0) (eq (car bd0) 'vbits))) (bd (if bd-vb (xa-air-vop (car fb)) bd0))
+         (bs-vb (and (pairp base0) (eq (car base0) 'vbits))) (base (if bs-vb (xa-air-vop (car fc)) base0))
+         (pre-dec (fx< coff 0)) (hi-op (if pre-dec (xa-air-vop (car f0)) c0))
+         (hi-is (if pre-dec (list (xa-air-mk-i2 (car f0) "i64" "l.sub" c0 (xa-air-iop step))) nil))
+         (bs-is (if bs-vb (list (xa-air-mk-i1 (car fc) "i64" "l.val.bits" (list (cdr base0)))) nil))
+         (c1 (if (eq (xa-air-v-op-tag bd0) 'imm-i) nil
+               (let ((bi (if bd-vb (list (xa-air-mk-i1 (car fb) "i64" "l.val.bits" (list (cdr bd0)))) nil)))
+                 (list (cons (xa-append-fast bi (list (xa-air-mk-i2 (car f2) "b1" "l.ge" bd '(imm-i 0)))) (car f2))))))
+         (c2 (if (not (and pre-dec (fx> step 1))) c1
+               (let ((mk (fx- step 1)))
+                 (xa-append-fast c1
+                   (list (if (equal bd0 '(imm-i 0))
+                           (cons (list (xa-air-mk-i2 (car f3) "i64" "l.and" c0 (xa-air-iop mk))
+                                       (xa-air-mk-i2 (car f4) "b1" "l.eq" (xa-air-vop (car f3)) '(imm-i 0))) (car f4))
+                           (cons (list (xa-air-mk-i2 (car f3) "i64" "l.xor" c0 bd)
+                                       (xa-air-mk-i2 (car f4) "i64" "l.and" (xa-air-vop (car f3)) (xa-air-iop mk))
+                                       (xa-air-mk-i2 (car f5) "b1" "l.eq" (xa-air-vop (car f4)) '(imm-i 0))) (car f5))))))))
+         (i-sh (if (fx= sh 0) nil (list (xa-air-mk-i2 (car f7) "i64" "l.shl" hi-op (xa-air-iop sh)))))
+         (o-sh (if (fx= sh 0) hi-op (xa-air-vop (car f7))))
+         (i-bs (if (null base0) nil (list (xa-air-mk-i2 (car f8) "i64" "l.add" base o-sh))))
+         (o-bs (if (null base0) o-sh (xa-air-vop (car f8))))
+         (i-of (if (fx= off 0) nil (list (xa-air-mk-i2 (car f9) "i64" "l.add" o-bs (xa-air-iop off)))))
+         (o-of (if (fx= off 0) o-bs (xa-air-vop (car f9))))
+         (ov-is (if (null base0)
+                  (list (xa-air-mk-i2 (car f1) "i64" "l.and" hi-op '(imm-i -2147483648))
+                        (xa-air-mk-i2 (car f6) "i64" "l.or" o-of (xa-air-vop (car f1)))
+                        (xa-air-mk-i2 (car fa) "b1" "l.ult" (xa-air-vop (car f6)) lim))
+                  (list (xa-air-mk-i2 (car f1) "i64" "l.or" hi-op base)
+                        (xa-air-mk-i2 (car f6) "i64" "l.and" (xa-air-vop (car f1)) '(imm-i -2147483648))
+                        (xa-air-mk-i2 (car fa) "i64" "l.or" o-of (xa-air-vop (car f6)))
+                        (xa-air-mk-i2 (car fd) "b1" "l.ult" (xa-air-vop (car fa)) lim))))
+         (cl-u (cons (xa-append-fast (xa-append-fast hi-is bs-is)
+                       (xa-append-fast (xa-append-fast i-sh (xa-append-fast i-bs i-of)) ov-is))
+                     (if (null base0) (car fa) (car fd)))))
+    (cons (reverse (xa-append-fast c2 (list cl-u))) (cdr fd))))
