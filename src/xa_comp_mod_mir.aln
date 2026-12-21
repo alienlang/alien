@@ -91,14 +91,16 @@
                (new-cmod0 (nth 1 payload))
                (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
                (new-cmod (if (null on-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 on-ev)))
-               (opt (xa-peephole-for-mod ir-list new-cmod))
+               (o0-ep (and (not fast-ra-p) (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-ra-p)))))
+               (opt (if o0-ep (xa-peephole-o2 ir-list) (xa-peephole-for-mod ir-list new-cmod)))
                (nsst (xa-stream-add-fn-ir-user-mode opt 4194304 sst (xa-air-fn-user-stream-mode afn))))
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
 
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
 (def- xa-air-compile-fns-tgt-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst target)
   (xa-air-compile-fns-tgt-facts-loop funcs fn-lbl-map data-map cmod fast-ra-p sst target
-    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs target)))
+    (if fast-ra-p nil (xa-be-x64-compute-nogc-fns funcs))
+    (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx funcs target))))
 
 ;; Sequentially compile AIR-L functions using the default x86-64 RA target.
 (def xa-air-compile-fns-loop (funcs fn-lbl-map data-map cmod fast-ra-p sst)
@@ -199,7 +201,8 @@
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
              (tgt0 (xa-air-ra-target-x64))
-             (facts (cons (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs tgt0)))
+             (facts (if fast-ra-p (cons nil nil)
+                      (cons (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs tgt0))))
              (tasks (xa-air-split-chunks-rr funcs nworkers id0 10000000 cmodw fn-lbl-map data-map fast-ra-p facts))
              (res-vec (pmap-vec xa-air-par-compile-chunk tasks))
              (pos0 (car sst0))
@@ -1076,12 +1079,15 @@
 (def xa-air-compile-top-irs (funcs fn-lbl-map data-map cmod fast-ra-p acc)
   (if (null funcs)
     (cons cmod (reverse acc))
-    (let ((res (xa-be-x64-compile-fn-opts (car funcs) fn-lbl-map data-map cmod fast-ra-p (not (null (xa-cmod-sandbox-p cmod))))))
+    (let* ((afn (car funcs))
+           (res (xa-be-x64-compile-fn-opts afn fn-lbl-map data-map cmod fast-ra-p (not (null (xa-cmod-sandbox-p cmod))))))
       (if (xa-air-err-p res)
         (error (cdr res))
-        (let* ((payload (cdr res)) (ir-list (nth 0 payload)) (new-cmod (nth 1 payload)))
+        (let* ((payload (cdr res)) (ir-list (nth 0 payload)) (new-cmod (nth 1 payload))
+               (o0-ep (and (not fast-ra-p) (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-ra-p)))))
+               (opt (if o0-ep (xa-peephole-o2 ir-list) (xa-peephole-for-mod ir-list new-cmod))))
           (xa-air-compile-top-irs (cdr funcs) fn-lbl-map data-map (xa-cmod-upd new-cmod :code nil) fast-ra-p
-            (cons (xa-peephole-for-mod ir-list new-cmod) acc)))))))
+            (cons opt acc)))))))
 
 ;; Stream a list of compiled x86-64 IR functions into the ELF stream state `sst`.
 (def xa-air-stream-irs (irs sst)

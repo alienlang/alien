@@ -1411,21 +1411,26 @@
          (call-ar-m (if (fx= (fxand (if (null fscan-fl) 17 fscan-fl) 17) 0)
                       nil
                       (xa-be-x64-collect-fn-arities blks 0 (xa-air-v-nblks blks) fn-lbl-map (map))))
-         ;; ISR leaves and `-O0` fast-RA functions (`fast-p`) skip optional peephole/remap/shrink-wrap/compact passes
-         ;; (all pseudo-ops lower before peepholes) so ISR saves/reloads are untouched and `-O0` stays fast.
+         ;; ISR leaves skip all post-emit peepholes; `-O0` AOT and user `xa-jit-sandbox` (`fast-peep-p`) use single-pass
+         ;; `peephole-fast` + `strip-sv-nomv` + `dedup-trap-stubs`, while macro-expansion scratch JIT skips peepholes.
          ;; Leaf C-ABI clones (register-arg and Wave 4A-3 `"leaf-c-abi"` stack-arg) skip frame-stripping/shrink-wrap/
          ;; compact passes while keeping peepholes so `xa-be-x64-leaf-ra-unframe` sees the canonical entry frame.
-         (isr-p (or fast-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr")))
+         (isr-attr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+         (fast-peep-p (and (not isr-attr-p) fast-p (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-peep-p)))))
+         (isr-p (or fast-p isr-attr-p))
          (sz-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "opt-size"))
          (leaf-cabi-p (not (null (xa-be-leaf-ctx-of data-map))))
          (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
          (no-stk11-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk11-fwd)))
          (wc-bid (if (and (xa-air-opt-loop-enabled-p air-l-fn) (mapp fn-lbl-map)) (get fn-lbl-map 'xa-wc-ent-bid) nil))
-         (ir-sv0 (if isr-p ir-raw (xa-be-x64-strip-sv-nomv ir-raw air-l-fn)))
+         (ir-sv0 (if (and isr-p (not fast-peep-p)) ir-raw (xa-be-x64-strip-sv-nomv ir-raw air-l-fn)))
          (ir-vzu (if (numberp wc-bid) (xa-be-x64-wc-vzu-mir ir-sv0 wc-bid blk-lbl-map fn-lbl) ir-sv0))
          (fsl-opt (let ((o2p (and (not sz-p) (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "loop-opt"))))
                     (cond ((and o2p no-stk11-p) 'o2-nostk11) (o2p 'o2) (no-stk11-p t) (t nil))))
-         (ir-peep (if isr-p ir-vzu (xa-be-x64-peephole-sv-ex2 ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p fsl-opt)))
+         (ir-peep (cond
+                    (fast-peep-p (xa-be-x64-peephole-fast ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) mv-ret-p))
+                    (isr-p ir-vzu)
+                    (t (xa-be-x64-peephole-sv-ex2 ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p fsl-opt))))
          (ir-rcs (if (or isr-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
          (dt-unsafe (if (null fscan-fl)
                       (xa-air-dt-unsafe-p blks 0 (xa-air-v-nblks blks))
@@ -1434,7 +1439,7 @@
                    (xa-air-ra-blocks-have-handler-p blks 0 (xa-air-v-nblks blks))
                    (not (fx= (fxand fscan-fl 256) 0))))
          (rt-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
-         (ir-dts (if (or isr-p leaf-cabi-p dt-unsafe)
+         (ir-dts (if (or (and isr-p (not fast-peep-p)) leaf-cabi-p dt-unsafe)
                    (xa-be-x64-trim-frame ir-rcs fr)
                    (xa-be-x64-dedup-trap-stubs (xa-be-x64-trim-frame ir-rcs fr))))
          (ir-gcd (if isr-p ir-dts (xa-be-x64-gcd-opts ir-dts fr cmod1 (nth 2 st3) gcd-cold-m sz-p)))
