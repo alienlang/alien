@@ -1,0 +1,394 @@
+;;; ext/ml/kernels/emit_tts_gemv.aln -- Pure-Alien (--caps none) GIR emitter for
+;;; the 3 BF16 GEMV kernels in RT_TTS_PTX: tts_gemv_bf16_m1, tts_gemv_bf16, tts_gemv1_bf16.
+
+(module emit_tts_gemv
+  (import ptx_emit_cabi :as cg)
+  (import emit_tts_common :as c)
+  (export emit-tts-gemv-kernels)
+
+  ;; Standard 16-parameter C-ABI layout for all 3 BF16 GEMV kernels.
+  (def- gv-params () -> (list any)
+    (list (cg/cparam-ptr "X") (cg/cparam-ptr "idx")
+          (cg/cparam-scalar "idx_stride" 'i32) (cg/cparam-scalar "idx_rows" 'i32)
+          (cg/cparam-ptr "W") (cg/cparam-ptr "bias")
+          (cg/cparam-ptr "res") (cg/cparam-ptr "nw")
+          (cg/cparam-ptr "Y") (cg/cparam-scalar "M" 'i32)
+          (cg/cparam-scalar "N" 'i32) (cg/cparam-scalar "K" 'i32)
+          (cg/cparam-scalar "ldy" 'i32) (cg/cparam-scalar "mode" 'i32)
+          (cg/cparam-scalar "eps" 'f32) (cg/cparam-ptr "ctl")))
+
+  ;; Declares reusable 8-wide unpack/pack scratch registers for GEMV inner loops.
+  (def- gv-scratch-decls () -> (list any)
+    (list
+      (cg/c-let "u0" 'u32 (c/lu 0)) (cg/c-let "u1" 'u32 (c/lu 0))
+      (cg/c-let "u2" 'u32 (c/lu 0)) (cg/c-let "u3" 'u32 (c/lu 0))
+      (cg/c-let "f0" 'f32 (c/f-zero)) (cg/c-let "f1" 'f32 (c/f-zero))
+      (cg/c-let "f2" 'f32 (c/f-zero)) (cg/c-let "f3" 'f32 (c/f-zero))
+      (cg/c-let "f4" 'f32 (c/f-zero)) (cg/c-let "f5" 'f32 (c/f-zero))
+      (cg/c-let "f6" 'f32 (c/f-zero)) (cg/c-let "f7" 'f32 (c/f-zero))
+      (cg/c-let "w0" 'f32 (c/f-zero)) (cg/c-let "w1" 'f32 (c/f-zero))
+      (cg/c-let "w2" 'f32 (c/f-zero)) (cg/c-let "w3" 'f32 (c/f-zero))
+      (cg/c-let "w4" 'f32 (c/f-zero)) (cg/c-let "w5" 'f32 (c/f-zero))
+      (cg/c-let "w6" 'f32 (c/f-zero)) (cg/c-let "w7" 'f32 (c/f-zero))
+      (cg/c-let "g0" 'f32 (c/f-zero)) (cg/c-let "g1" 'f32 (c/f-zero))
+      (cg/c-let "g2" 'f32 (c/f-zero)) (cg/c-let "g3" 'f32 (c/f-zero))
+      (cg/c-let "g4" 'f32 (c/f-zero)) (cg/c-let "g5" 'f32 (c/f-zero))
+      (cg/c-let "g6" 'f32 (c/f-zero)) (cg/c-let "g7" 'f32 (c/f-zero))
+      (cg/c-let "n0" 'f32 (c/f-zero)) (cg/c-let "n1" 'f32 (c/f-zero))
+      (cg/c-let "n2" 'f32 (c/f-zero)) (cg/c-let "n3" 'f32 (c/f-zero))
+      (cg/c-let "n4" 'f32 (c/f-zero)) (cg/c-let "n5" 'f32 (c/f-zero))
+      (cg/c-let "n6" 'f32 (c/f-zero)) (cg/c-let "n7" 'f32 (c/f-zero))))
+
+  ;; Emits 8-element FMA dot accumulation into f32 variable acc-name from wnames * fnames.
+  (def- dot8-stmts ((acc-name str) (wnames (list str)) (fnames (list str))) -> (list any)
+    (c/unroll-stmts 0 8 1
+      (lambda ((i i64)) -> (list any)
+        (list (cg/c-set acc-name 'f32 (c/f-fma (c/vf (nth i wnames)) (c/vf (nth i fnames)) (c/vf acc-name)))))))
+
+  ;; Emits row-pointer table setup and optional RMSNorm + shared-memory staging for gemv_impl.
+  (def- gemv-prologue-stmts () -> (list any)
+    (let ((fns '("f0" "f1" "f2" "f3" "f4" "f5" "f6" "f7"))
+          (nns '("n0" "n1" "n2" "n3" "n4" "n5" "n6" "n7")))
+      (list
+        (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "tid") (c/lu 8))
+          (list
+            (cg/c-let "rp" 'u64 (c/v64 "X"))
+            (cg/c-if (cg/c-cmp 'lt 'i32 (c/u2i (c/vu "tid")) (c/vi "M"))
+              (list
+                (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "idx") (c/l64 0))
+                  (list
+                    (cg/c-let "ir" 'i32
+                              (cg/c-ld 'i32 'global-nc
+                                       (c/iptr-u64 (c/v64 "idx") (c/u64-mulw (c/vu "tid") (c/i2u (c/vi "idx_stride"))))))
+                    (cg/c-set "ir" 'i32 (c/clamp-i32-e (c/vi "ir") (c/vi "idx_rows")))
+                    (cg/c-set "rp" 'u64 (c/hptr-u64 (c/v64 "X") (c/u64-mulw (c/i2u (c/vi "ir")) (c/i2u (c/vi "K"))))))
+                  (list
+                    (cg/c-set "rp" 'u64 (c/hptr-u64 (c/v64 "X") (c/u64-mulw (c/vu "tid") (c/i2u (c/vi "K"))))))))
+              nil)
+            (cg/c-st 'shared 'u64 (c/u-add (c/u-add (c/vu "sb") (c/lu 160)) (c/u-shl (c/vu "tid") (c/lu 3))) (c/v64 "rp")))
+          nil)
+        (cg/c-sync 0)
+        (cg/c-if (c/vp "has_nw")
+          (list
+            (cg/c-for "pm" 'i32 (c/li 0) (c/vi "M") (c/li 1)
+              (list
+                (cg/c-let "xr" 'u64 (cg/c-ld 'u64 'shared (c/u-add (c/u-add (c/vu "sb") (c/lu 160)) (c/u-shl (c/i2u (c/vi "pm")) (c/lu 3)))))
+                (cg/c-let "ss" 'f32 (c/f-zero))
+                (cg/c-for "pk" 'i32 (c/u2i (c/u-shl (c/vu "tid") (c/lu 3))) (c/vi "K") (c/li 1024)
+                  (append
+                    (list (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/hptr-u64 (c/v64 "xr") (c/u64-u32 (c/i2u (c/vi "pk"))))))
+                    (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") fns)
+                    (c/unroll-stmts 0 8 1
+                      (lambda ((i i64)) -> (list any)
+                        (list (cg/c-set "ss" 'f32 (c/f-add (c/vf "ss") (c/f-mul (c/vf (nth i fns)) (c/vf (nth i fns))))))))))
+                (cg/c-warp-sum-f32 "ss")
+                (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0)) 'shared 'f32
+                              (c/u-add (c/vu "sb") (c/u-shl (c/vu "warp") (c/lu 5))) (c/vf "ss"))
+                (cg/c-sync 0)
+                (cg/c-if (cg/c-cmp 'eq 'u32 (c/vu "tid") (c/lu 0))
+                  (list
+                    (cg/c-let "rt" 'f32
+                              (c/f-add (c/f-add (cg/c-ld 'f32 'shared (c/vu "sb"))
+                                                (cg/c-ld 'f32 'shared (c/u-add (c/vu "sb") (c/lu 32))))
+                                       (c/f-add (cg/c-ld 'f32 'shared (c/u-add (c/vu "sb") (c/lu 64)))
+                                                (cg/c-ld 'f32 'shared (c/u-add (c/vu "sb") (c/lu 96))))))
+                    (cg/c-st 'shared 'f32 (c/u-add (c/u-add (c/vu "sb") (c/lu 128)) (c/u-shl (c/i2u (c/vi "pm")) (c/lu 2)))
+                             (c/f-div (c/f-one) (c/f-sqrt (c/f-add (c/f-div (c/vf "rt") (cg/c-cast 'f32 'i32 (c/vi "K"))) (c/vf "eps"))))))
+                  nil)
+                (cg/c-sync 0)
+                (cg/c-if (c/vp "cached")
+                  (list
+                    (cg/c-let "rr" 'f32 (cg/c-ld 'f32 'shared (c/u-add (c/u-add (c/vu "sb") (c/lu 128)) (c/u-shl (c/i2u (c/vi "pm")) (c/lu 2)))))
+                    (cg/c-for "pk2" 'i32 (c/u2i (c/u-shl (c/vu "tid") (c/lu 3))) (c/vi "K") (c/li 1024)
+                      (c/flat-concat
+                        (list
+                          (list (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/hptr-u64 (c/v64 "xr") (c/u64-u32 (c/i2u (c/vi "pk2"))))))
+                          (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") fns)
+                          (list (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/hptr-u64 (c/v64 "nw") (c/u64-u32 (c/i2u (c/vi "pk2"))))))
+                          (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") nns)
+                          (c/pack8-norm-stmts fns nns (c/vf "rr") '("u0" "u1" "u2" "u3"))
+                          (list
+                            (cg/c-stv 'shared 'u32 4
+                                      (c/u-add (c/u-add (c/vu "sb") (c/lu 224))
+                                               (c/u-shl (c/u-add (c/u-mul (c/i2u (c/vi "pm")) (c/i2u (c/vi "K")))
+                                                                 (c/i2u (c/vi "pk2"))) (c/lu 1)))
+                                      (list (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3"))))))))
+                  nil)))
+            (cg/c-if (c/vp "cached") (list (cg/c-sync 0)) nil))
+          nil))))
+
+  ;; Builds tts_gemv_bf16_m1 (maxm=1) or tts_gemv_bf16 (maxm=8).
+  (def- make-gemv-kernel ((nm str) (maxm i64)) -> any
+    (let ((fns '("f0" "f1" "f2" "f3" "f4" "f5" "f6" "f7"))
+          (wns '("w0" "w1" "w2" "w3" "w4" "w5" "w6" "w7"))
+          (gns '("g0" "g1" "g2" "g3" "g4" "g5" "g6" "g7"))
+          (nns '("n0" "n1" "n2" "n3" "n4" "n5" "n6" "n7")))
+      (cg/make-cabikernel
+        nm (gv-params) 128 nil
+        (list (cg/csmem-static "gv_s" 16 16608))
+        (c/flat-concat
+          (list
+            (list
+              (cg/c-reg-array "acc" 'f32 maxm)
+              (cg/c-reg-array "acc2" 'f32 maxm)
+              (c/ctl-skip-stmt (c/v64 "ctl"))
+              (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+              (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+              (cg/c-let "warp" 'u32 (c/u-shr (c/vu "tid") (c/lu 5)))
+              (cg/c-let "sb" 'u32 (cg/c-smem-base "gv_s"))
+              (cg/c-let "has_nw" 'bool (cg/c-cmp 'ne 'u64 (c/v64 "nw") (c/l64 0)))
+              (cg/c-let "cached" 'bool (c/p-and (c/vp "has_nw") (cg/c-cmp 'le 'i32 (c/i-mul (c/vi "M") (c/vi "K")) (c/li 8192)))))
+            (gv-scratch-decls)
+            (gemv-prologue-stmts)
+            (list
+              (cg/c-let "nn" 'i32 (c/u2i (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 2)) (c/vu "warp"))))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (c/vi "nn") (c/vi "N")) (list (cg/c-return)) nil)
+              (cg/c-let "m2" 'bool (cg/c-cmp 'eq 'i32 (c/vi "mode") (c/li 2)))
+              (cg/c-let "wr" 'u64 (c/hptr-u64 (c/v64 "W") (c/u64-mulw (c/i2u (c/vi "nn")) (c/i2u (c/vi "K")))))
+              (cg/c-let "wr2" 'u64 (c/hptr-u64 (c/v64 "W") (c/u64-mulw (c/i2u (c/i-add (c/vi "nn") (c/vi "N"))) (c/i2u (c/vi "K")))))
+              (cg/c-let "ta" 'f32 (c/f-zero)))
+            (c/unroll-stmts 0 maxm 1
+              (lambda ((m i64)) -> (list any)
+                (list (cg/c-ra-set "acc" 'f32 m (c/f-zero)) (cg/c-ra-set "acc2" 'f32 m (c/f-zero)))))
+            (list
+              (cg/c-for "kk" 'i32 (c/u2i (c/u-shl (c/vu "lane") (c/lu 3))) (c/vi "K") (c/li 256)
+                (c/flat-concat
+                  (list
+                    (list
+                      (cg/c-let "ko" 'u64 (c/u64-shl (c/u64-u32 (c/i2u (c/vi "kk"))) 1))
+                      (cg/c-ldv 'global 'u32 4 '("u0" "u1" "u2" "u3") (c/u64-add (c/v64 "wr") (c/v64 "ko"))))
+                    (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") wns)
+                    (list
+                      (cg/c-if (c/vp "m2")
+                        (append (list (cg/c-ldv 'global 'u32 4 '("u0" "u1" "u2" "u3") (c/u64-add (c/v64 "wr2") (c/v64 "ko"))))
+                                (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") gns))
+                        nil)
+                      (cg/c-if (c/p-and (c/vp "has_nw") (c/p-not (c/vp "cached")))
+                        (append (list (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/u64-add (c/v64 "nw") (c/v64 "ko"))))
+                                (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") nns))
+                        nil))
+                    (c/unroll-stmts 0 maxm 1
+                      (lambda ((m i64)) -> (list any)
+                        (list
+                          (cg/c-if (cg/c-cmp 'lt 'i32 (c/li m) (c/vi "M"))
+                            (c/flat-concat
+                              (list
+                                (list
+                                  (cg/c-if (c/vp "cached")
+                                    (list (cg/c-ldv 'shared 'u32 4 '("u0" "u1" "u2" "u3")
+                                                    (c/u-add (c/u-add (c/vu "sb") (c/lu 224))
+                                                             (c/u-shl (c/u-add (c/u-mul (c/lu m) (c/i2u (c/vi "K")))
+                                                                               (c/i2u (c/vi "kk"))) (c/lu 1)))))
+                                    (list
+                                      (cg/c-let "xrm" 'u64 (cg/c-ld 'u64 'shared (c/u-add (c/vu "sb") (c/lu (fx+ 160 (fx* m 8))))))
+                                      (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/u64-add (c/v64 "xrm") (c/v64 "ko"))))))
+                                (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") fns)
+                                (list
+                                  (cg/c-if (c/p-and (c/vp "has_nw") (c/p-not (c/vp "cached")))
+                                    (append
+                                      (list (cg/c-let "rm" 'f32 (cg/c-ld 'f32 'shared (c/u-add (c/vu "sb") (c/lu (fx+ 128 (fx* m 4)))))))
+                                      (c/unroll-stmts 0 8 1
+                                        (lambda ((i i64)) -> (list any)
+                                          (list (cg/c-set (nth i fns) 'f32
+                                                          (c/rbf-e (c/f-mul (c/vf (nth i nns)) (c/rbf-e (c/f-mul (c/vf (nth i fns)) (c/vf "rm"))))))))))
+                                    nil)
+                                  (cg/c-set "ta" 'f32 (cg/c-ra-get 'f32 "acc" m)))
+                                (dot8-stmts "ta" wns fns)
+                                (list
+                                  (cg/c-ra-set "acc" 'f32 m (c/vf "ta"))
+                                  (cg/c-if (c/vp "m2")
+                                    (append (list (cg/c-set "ta" 'f32 (cg/c-ra-get 'f32 "acc2" m)))
+                                            (append (dot8-stmts "ta" gns fns)
+                                                    (list (cg/c-ra-set "acc2" 'f32 m (c/vf "ta")))))
+                                    nil))))
+                            nil))))))))
+            (c/unroll-stmts 0 maxm 1
+              (lambda ((m i64)) -> (list any)
+                (list
+                  (cg/c-if (cg/c-cmp 'lt 'i32 (c/li m) (c/vi "M"))
+                    (list
+                      (cg/c-let "ea" 'f32 (cg/c-ra-get 'f32 "acc" m))
+                      (cg/c-warp-sum-f32 "ea")
+                      (cg/c-let "ea2" 'f32 (c/f-zero))
+                      (cg/c-if (c/vp "m2")
+                        (list (cg/c-set "ea2" 'f32 (cg/c-ra-get 'f32 "acc2" m)) (cg/c-warp-sum-f32 "ea2"))
+                        nil)
+                      (cg/c-if (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0))
+                        (list
+                          (cg/c-let "yo" 'u64 (c/u64-add (c/u64-mulw (c/lu m) (c/i2u (c/vi "ldy"))) (c/u64-u32 (c/i2u (c/vi "nn")))))
+                          (cg/c-let "ov" 'f32 (c/f-zero))
+                          (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi "mode") (c/li 0))
+                            (list
+                              (cg/c-let "bv" 'f32 (c/f-zero))
+                              (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "bias") (c/l64 0))
+                                (list (cg/c-set "bv" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "bias") (c/u64-u32 (c/i2u (c/vi "nn"))))))))
+                                nil)
+                              (cg/c-set "ov" 'f32 (c/f-add (c/vf "ea") (c/vf "bv"))))
+                            (list
+                              (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi "mode") (c/li 1))
+                                (list (cg/c-set "ov" 'f32
+                                                (c/f-add (c/bf2f-e (cg/c-ld 'u16 'global (c/hptr-u64 (c/v64 "res") (c/v64 "yo"))))
+                                                         (c/rbf-e (c/vf "ea")))))
+                                (list (cg/c-set "ov" 'f32 (c/f-mul (c/rbf-e (c/silu-e (c/rbf-e (c/vf "ea")))) (c/rbf-e (c/vf "ea2"))))))))
+                          (cg/c-st 'global 'u16 (c/hptr-u64 (c/v64 "Y") (c/v64 "yo")) (c/f2bf-e (c/vf "ov"))))
+                        nil))
+                    nil)))))))))
+
+  ;; Loads up to 8 x 16B weight chunks into reg-array wv[32] (and wv2[32] when mode == 2).
+  (def- gemv1-load-batch-stmts ((b0-e any) (guard-live bool)) -> (list any)
+    (c/unroll-stmts 0 8 1
+      (lambda ((c_ i64)) -> (list any)
+        (let* ((k-e (c/u-add b0-e (c/lu c_)))
+               (cond-e (if guard-live (c/p-and (c/vp "live") (cg/c-cmp 'lt 'u32 k-e (c/vu "nc")))
+                         (cg/c-cmp 'lt 'u32 k-e (c/vu "nc"))))
+               (bo (c/u64-shl (c/u64-u32 k-e) 9))
+               (s0 (fx* c_ 4)))
+          (list
+            (cg/c-if cond-e
+              (list
+                (cg/c-ldv 'global 'u32 4
+                          (list (cg/c-ra-slot "wv" s0) (cg/c-ra-slot "wv" (fx+ s0 1))
+                                (cg/c-ra-slot "wv" (fx+ s0 2)) (cg/c-ra-slot "wv" (fx+ s0 3)))
+                          (c/u64-add (c/v64 "wr") bo))
+                (cg/c-if (c/vp "m2")
+                  (list
+                    (cg/c-ldv 'global 'u32 4
+                              (list (cg/c-ra-slot "wv2" s0) (cg/c-ra-slot "wv2" (fx+ s0 1))
+                                    (cg/c-ra-slot "wv2" (fx+ s0 2)) (cg/c-ra-slot "wv2" (fx+ s0 3)))
+                              (c/u64-add (c/v64 "wr2") bo)))
+                  nil))
+              nil))))))
+
+  ;; Builds latency-optimized single-row GEMV kernel tts_gemv1_bf16.
+  (def- make-gemv1-kernel () -> any
+    (let ((fns '("f0" "f1" "f2" "f3" "f4" "f5" "f6" "f7"))
+          (wns '("w0" "w1" "w2" "w3" "w4" "w5" "w6" "w7"))
+          (nns '("n0" "n1" "n2" "n3" "n4" "n5" "n6" "n7")))
+      (cg/make-cabikernel
+        "tts_gemv1_bf16" (gv-params) 128 nil
+        (list (cg/csmem-static "s_x" 16 16384) (cg/csmem-static "s_red" 4 16))
+        (c/flat-concat
+          (list
+            (list
+              (cg/c-reg-array "wv" 'u32 32)
+              (cg/c-reg-array "wv2" 'u32 32)
+              (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+              (cg/c-let "lane" 'u32 (c/u-and (c/vu "tid") (c/lu 31)))
+              (cg/c-let "warp" 'u32 (c/u-shr (c/vu "tid") (c/lu 5)))
+              (cg/c-let "nn" 'i32 (c/u2i (c/u-add (c/u-shl (cg/c-coord 'bid-x) (c/lu 2)) (c/vu "warp"))))
+              (cg/c-let "live" 'bool (cg/c-cmp 'lt 'i32 (c/vi "nn") (c/vi "N")))
+              (cg/c-let "m2" 'bool (cg/c-cmp 'eq 'i32 (c/vi "mode") (c/li 2)))
+              (cg/c-let "nc" 'u32 (c/u-shr (c/i2u (c/vi "K")) (c/lu 8)))
+              (cg/c-let "nl" 'u32 (cg/c-select 'u32 (c/vp "live") (c/i2u (c/vi "nn")) (c/lu 0)))
+              (cg/c-let "nl2" 'u32 (cg/c-select 'u32 (c/vp "live") (c/i2u (c/i-add (c/vi "nn") (c/vi "N"))) (c/lu 0)))
+              (cg/c-let "wr" 'u64 (c/hptr-u64 (c/v64 "W") (c/u64-add (c/u64-mulw (c/vu "nl") (c/i2u (c/vi "K")))
+                                                                    (c/u64-u32 (c/u-shl (c/vu "lane") (c/lu 3))))))
+              (cg/c-let "wr2" 'u64 (c/hptr-u64 (c/v64 "W") (c/u64-add (c/u64-mulw (c/vu "nl2") (c/i2u (c/vi "K")))
+                                                                     (c/u64-u32 (c/u-shl (c/vu "lane") (c/lu 3)))))))
+            (gv-scratch-decls)
+            (gemv1-load-batch-stmts (c/lu 0) t)
+            (list
+              (c/ctl-skip-stmt (c/v64 "ctl"))
+              (cg/c-let "sx_b" 'u32 (cg/c-smem-base "s_x"))
+              (cg/c-let "sr_b" 'u32 (cg/c-smem-base "s_red"))
+              (cg/c-let "xr" 'u64 (c/v64 "X"))
+              (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "idx") (c/l64 0))
+                (list
+                  (cg/c-let "ir" 'i32 (c/clamp-i32-e (cg/c-ld 'i32 'global-nc (c/v64 "idx")) (c/vi "idx_rows")))
+                  (cg/c-set "xr" 'u64 (c/hptr-u64 (c/v64 "X") (c/u64-mulw (c/i2u (c/vi "ir")) (c/i2u (c/vi "K"))))))
+                nil)
+              (cg/c-let "has_nw" 'bool (cg/c-cmp 'ne 'u64 (c/v64 "nw") (c/l64 0)))
+              (cg/c-let "rs" 'f32 (c/f-one))
+              (cg/c-if (c/vp "has_nw")
+                (list
+                  (cg/c-let "ss" 'f32 (c/f-zero))
+                  (cg/c-for "pk" 'i32 (c/u2i (c/u-shl (c/vu "tid") (c/lu 3))) (c/vi "K") (c/li 1024)
+                    (append
+                      (list (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/hptr-u64 (c/v64 "xr") (c/u64-u32 (c/i2u (c/vi "pk"))))))
+                      (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") fns)
+                      (c/unroll-stmts 0 8 1
+                        (lambda ((i i64)) -> (list any)
+                          (list (cg/c-set "ss" 'f32 (c/f-add (c/vf "ss") (c/f-mul (c/vf (nth i fns)) (c/vf (nth i fns))))))))))
+                  (cg/c-warp-sum-f32 "ss")
+                  (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0)) 'shared 'f32
+                                (c/u-add (c/vu "sr_b") (c/u-shl (c/vu "warp") (c/lu 2))) (c/vf "ss"))
+                  (cg/c-sync 0)
+                  (cg/c-let "rt" 'f32
+                            (c/f-add (c/f-add (cg/c-ld 'f32 'shared (c/vu "sr_b"))
+                                              (cg/c-ld 'f32 'shared (c/u-add (c/vu "sr_b") (c/lu 4))))
+                                     (c/f-add (cg/c-ld 'f32 'shared (c/u-add (c/vu "sr_b") (c/lu 8)))
+                                              (cg/c-ld 'f32 'shared (c/u-add (c/vu "sr_b") (c/lu 12))))))
+                  (cg/c-set "rs" 'f32 (c/f-div (c/f-one) (c/f-sqrt (c/f-add (c/f-div (c/vf "rt") (cg/c-cast 'f32 'i32 (c/vi "K"))) (c/vf "eps"))))))
+                nil)
+              (cg/c-for "pk2" 'i32 (c/u2i (c/u-shl (c/vu "tid") (c/lu 3))) (c/vi "K") (c/li 1024)
+                (list
+                  (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/hptr-u64 (c/v64 "xr") (c/u64-u32 (c/i2u (c/vi "pk2")))))
+                  (cg/c-if (c/vp "has_nw")
+                    (c/flat-concat
+                      (list
+                        (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") fns)
+                        (list (cg/c-ldv 'global-nc 'u32 4 '("u0" "u1" "u2" "u3") (c/hptr-u64 (c/v64 "nw") (c/u64-u32 (c/i2u (c/vi "pk2"))))))
+                        (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") nns)
+                        (c/pack8-norm-stmts fns nns (c/vf "rs") '("u0" "u1" "u2" "u3"))))
+                    nil)
+                  (cg/c-stv 'shared 'u32 4 (c/u-add (c/vu "sx_b") (c/u-shl (c/i2u (c/vi "pk2")) (c/lu 1)))
+                            (list (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3")))))
+              (cg/c-sync 0)
+              (cg/c-if (c/p-not (c/vp "live")) (list (cg/c-return)) nil)
+              (cg/c-let "aa" 'f32 (c/f-zero))
+              (cg/c-let "aa2" 'f32 (c/f-zero))
+              (cg/c-for "b0" 'u32 (c/lu 0) (c/vu "nc") (c/lu 8)
+                (c/flat-concat
+                  (list
+                    (list (cg/c-if (cg/c-cmp 'gt 'u32 (c/vu "b0") (c/lu 0)) (gemv1-load-batch-stmts (c/vu "b0") nil) nil))
+                    (c/unroll-stmts 0 8 1
+                      (lambda ((c_ i64)) -> (list any)
+                        (let ((s0 (fx* c_ 4)))
+                          (list
+                            (cg/c-if (cg/c-cmp 'lt 'u32 (c/u-add (c/vu "b0") (c/lu c_)) (c/vu "nc"))
+                              (c/flat-concat
+                                (list
+                                  (list
+                                    (cg/c-ldv 'shared 'u32 4 '("u0" "u1" "u2" "u3")
+                                              (c/u-add (c/vu "sx_b")
+                                                       (c/u-shl (c/u-add (c/u-shl (c/u-add (c/vu "b0") (c/lu c_)) (c/lu 8))
+                                                                         (c/u-shl (c/vu "lane") (c/lu 3)))
+                                                                (c/lu 1)))))
+                                  (c/unpack8-stmts (c/vu "u0") (c/vu "u1") (c/vu "u2") (c/vu "u3") fns)
+                                  (c/unpack8-stmts (cg/c-ra-get 'u32 "wv" s0) (cg/c-ra-get 'u32 "wv" (fx+ s0 1))
+                                                   (cg/c-ra-get 'u32 "wv" (fx+ s0 2)) (cg/c-ra-get 'u32 "wv" (fx+ s0 3)) wns)
+                                  (dot8-stmts "aa" wns fns)
+                                  (list
+                                    (cg/c-if (c/vp "m2")
+                                      (append
+                                        (c/unpack8-stmts (cg/c-ra-get 'u32 "wv2" s0) (cg/c-ra-get 'u32 "wv2" (fx+ s0 1))
+                                                         (cg/c-ra-get 'u32 "wv2" (fx+ s0 2)) (cg/c-ra-get 'u32 "wv2" (fx+ s0 3)) wns)
+                                        (dot8-stmts "aa2" wns fns))
+                                      nil))))
+                              nil))))))))
+              (cg/c-warp-sum-f32 "aa")
+              (cg/c-if (c/vp "m2") (list (cg/c-warp-sum-f32 "aa2")) nil)
+              (cg/c-if (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/lu 0))
+                (list
+                  (cg/c-let "ov" 'f32 (c/f-zero))
+                  (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi "mode") (c/li 0))
+                    (list
+                      (cg/c-let "bv" 'f32 (c/f-zero))
+                      (cg/c-if (cg/c-cmp 'ne 'u64 (c/v64 "bias") (c/l64 0))
+                        (list (cg/c-set "bv" 'f32 (c/bf2f-e (cg/c-ld 'u16 'global-nc (c/hptr-u64 (c/v64 "bias") (c/u64-u32 (c/i2u (c/vi "nn"))))))))
+                        nil)
+                      (cg/c-set "ov" 'f32 (c/f-add (c/vf "aa") (c/vf "bv"))))
+                    (list
+                      (cg/c-if (cg/c-cmp 'eq 'i32 (c/vi "mode") (c/li 1))
+                        (list (cg/c-set "ov" 'f32
+                                        (c/f-add (c/bf2f-e (cg/c-ld 'u16 'global (c/hptr-u64 (c/v64 "res") (c/u64-u32 (c/i2u (c/vi "nn"))))))
+                                                 (c/rbf-e (c/vf "aa")))))
+                        (list (cg/c-set "ov" 'f32 (c/f-mul (c/rbf-e (c/silu-e (c/rbf-e (c/vf "aa")))) (c/rbf-e (c/vf "aa2"))))))))
+                  (cg/c-st 'global 'u16 (c/hptr-u64 (c/v64 "Y") (c/u64-u32 (c/i2u (c/vi "nn")))) (c/f2bf-e (c/vf "ov"))))
+                nil)))))))
+
+  ;; Returns all 3 BF16 GEMV CabiKernel definitions.
+  (def emit-tts-gemv-kernels () -> (list any)
+    (list (make-gemv-kernel "tts_gemv_bf16_m1" 1)
+          (make-gemv-kernel "tts_gemv_bf16" 8)
+          (make-gemv1-kernel))))

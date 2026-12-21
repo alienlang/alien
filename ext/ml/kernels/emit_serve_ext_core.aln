@@ -1,0 +1,689 @@
+;;; ext/ml/kernels/emit_serve_ext_core.aln -- Pure-Alien GIR emitters for core serving
+;;; kernels: sv_prep, sv_rmsnorm, sv_rope_kv, sv_argmax, sv_sample, sv_spec_accept.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage).
+
+(module emit_serve_ext_core
+  (import ptx_emit_cabi :as cg)
+  (import emit_serve_ext_util :as u)
+  (export k-sv-prep k-sv-rmsnorm k-sv-rope-kv k-sv-argmax k-sv-sample k-sv-spec-accept)
+
+  ;; Emits segment-loading phase (mode 0 host or mode 1/2/3 speculative) for sv_prep.
+  (def- prep-load-segs-stmts () -> (list any)
+    (let ((tid (u/v-u32 "tid")) (nseg (u/v-u32 "nseg")) (K (u/v-u32 "K")) (step (u/v-u32 "step"))
+          (srow (cg/c-smem-base "s_row")) (sp0 (cg/c-smem-base "s_pos0"))
+          (sn (cg/c-smem-base "s_n")) (st0 (cg/c-smem-base "s_tok0")))
+      (list
+        (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "mode") (u/u32-lit 0))
+          (list
+            (cg/c-for "s" 'u32 tid nseg (u/u32-lit 1024)
+              (let ((su (u/u32-to-u64 (u/v-u32 "s"))))
+                (list
+                  (cg/c-st 'shared 'i32 (u/smem-off srow (u/v-u32 "s") 4) (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "seg_row") su 4)))
+                  (cg/c-st 'shared 'i32 (u/smem-off sp0 (u/v-u32 "s") 4) (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "seg_pos0") su 4)))
+                  (cg/c-st 'shared 'i32 (u/smem-off sn (u/v-u32 "s") 4) (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "seg_n") su 4)))
+                  (cg/c-st 'shared 'i32 (u/smem-off st0 (u/v-u32 "s") 4) (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "seg_tok0") su 4)))))))
+          (list
+            (cg/c-for "b" 'u32 tid nseg (u/u32-lit 1024)
+              (let ((bv (u/v-u32 "b")) (bu (u/u32-to-u64 (u/v-u32 "b"))))
+                (list
+                  (cg/c-let "p" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_pos") bu 4)))
+                  (cg/c-st 'shared 'i32 (u/smem-off srow bv 4) (u/u32-to-i32 bv))
+                  (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "mode") (u/u32-lit 1))
+                    (let ((b2 (u/u32-shl bv (u/u32-lit 1))))
+                      (list
+                        (cg/c-st 'shared 'i32 (u/smem-off sp0 bv 4) (u/i32-sub (u/v-i32 "p") (u/i32-lit 1)))
+                        (cg/c-st 'shared 'i32 (u/smem-off sn bv 4) (u/i32-lit 2))
+                        (cg/c-st 'shared 'i32 (u/smem-off st0 bv 4) (u/u32-to-i32 b2))
+                        (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "ids") (u/u32-to-u64 b2) 4)
+                                 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_prev") bu 4)))
+                        (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "ids") (u/u32-to-u64 (u/u32-add b2 (u/u32-lit 1))) 4)
+                                 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_cur") bu 4)))
+                        (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "lidx") bu 4) (u/u32-to-i32 (u/u32-add b2 (u/u32-lit 1))))))
+                    (list
+                      (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "mode") (u/u32-lit 2))
+                        (list
+                          (cg/c-st 'shared 'i32 (u/smem-off sp0 bv 4) (u/i32-sub (u/i32-add (u/v-i32 "p") (u/u32-to-i32 step)) (u/i32-lit 1)))
+                          (cg/c-st 'shared 'i32 (u/smem-off sn bv 4) (u/i32-lit 1))
+                          (cg/c-st 'shared 'i32 (u/smem-off st0 bv 4) (u/u32-to-i32 bv))
+                          (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "ids") bu 4)
+                                   (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_draft")
+                                                                    (u/u64-add (u/u64-mul bu (u/u32-to-u64 K)) (u/u32-to-u64 (u/u32-sub step (u/u32-lit 2)))) 4)))
+                          (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "lidx") bu 4) (u/u32-to-i32 bv)))
+                        (list
+                          (cg/c-let "nv" 'u32 (u/u32-add K (u/u32-lit 1)))
+                          (cg/c-let "bn" 'u32 (u/u32-mul bv (u/v-u32 "nv")))
+                          (cg/c-st 'shared 'i32 (u/smem-off sp0 bv 4) (u/v-i32 "p"))
+                          (cg/c-st 'shared 'i32 (u/smem-off sn bv 4) (u/u32-to-i32 (u/v-u32 "nv")))
+                          (cg/c-st 'shared 'i32 (u/smem-off st0 bv 4) (u/u32-to-i32 (u/v-u32 "bn")))
+                          (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "ids") (u/u32-to-u64 (u/v-u32 "bn")) 4)
+                                   (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_cur") bu 4)))
+                          (cg/c-for "ii" 'u32 (u/u32-lit 1) (u/v-u32 "nv") (u/u32-lit 1)
+                            (list
+                              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "ids") (u/u32-to-u64 (u/u32-add (u/v-u32 "bn") (u/v-u32 "ii"))) 4)
+                                       (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_draft")
+                                                                        (u/u64-add (u/u64-mul bu (u/u32-to-u64 K)) (u/u32-to-u64 (u/u32-sub (u/v-u32 "ii") (u/u32-lit 1)))) 4)))))
+                          (cg/c-for "ii" 'u32 (u/u32-lit 0) (u/v-u32 "nv") (u/u32-lit 1)
+                            (list
+                              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "lidx") (u/u32-to-u64 (u/u32-add (u/v-u32 "bn") (u/v-u32 "ii"))) 4)
+                                       (u/u32-to-i32 (u/u32-add (u/v-u32 "bn") (u/v-u32 "ii"))))))))))))))))))
+
+  ;; Emits output population (slots, RoPE rows, logits bookkeeping, tile table) for sv_prep.
+  (def- prep-emit-outputs-stmts () -> (list any)
+    (let ((tid (u/v-u32 "tid")) (T (u/v-u32 "T")) (nseg (u/v-u32 "nseg")) (R (u/v-u32 "R"))
+          (mbps (u/v-u32 "mbps")) (nblocks (u/v-u32 "nblocks")) (half (u/v-u32 "half")) (P (u/v-u32 "P"))
+          (srow (cg/c-smem-base "s_row")) (sp0 (cg/c-smem-base "s_pos0"))
+          (sn (cg/c-smem-base "s_n")) (st0 (cg/c-smem-base "s_tok0"))
+          (stpos (cg/c-smem-base "s_tpos")) (stseg (cg/c-smem-base "s_tseg")))
+      (list
+        (cg/c-for "t" 'u32 tid T (u/u32-lit 1024)
+          (let ((tv (u/v-u32 "t")))
+            (list
+              (cg/c-let "sg" 'i32 (cg/c-ld 'i32 'shared (u/smem-off stseg tv 4)))
+              (cg/c-let "pos" 'i32 (cg/c-ld 'i32 'shared (u/smem-off stpos tv 4)))
+              (cg/c-let "slot" 'i32 (u/i32-lit -1))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "sg") (u/i32-lit 0))
+                (list
+                  (cg/c-if (cg/c-binop 'bool 'bit-or
+                                       (cg/c-cmp 'lt 'i32 (u/v-i32 "pos") (u/i32-lit 0))
+                                       (cg/c-binop 'bool 'bit-or
+                                                   (cg/c-cmp 'ge 'u32 (u/i32-to-u32 (u/v-i32 "pos")) (u/u32-shl mbps (u/u32-lit 4)))
+                                                   (cg/c-cmp 'ge 'u32 (u/i32-to-u32 (u/v-i32 "pos")) P)))
+                    (list (cg/c-set "e" 'u32 (u/u32-or (u/v-u32 "e") (u/u32-lit 2)))
+                          (cg/c-set "pos" 'i32 (u/i32-lit 0)))
+                    (list
+                      (cg/c-let "sr" 'i32 (cg/c-ld 'i32 'shared (u/smem-off srow (u/i32-to-u32 (u/v-i32 "sg")) 4)))
+                      (cg/c-let "blk" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "bt")
+                                                                            (u/u64-add (u/u64-mul (u/i32-to-u64 (u/v-i32 "sr")) (u/u32-to-u64 mbps))
+                                                                                       (u/u32-to-u64 (u/u32-shr (u/i32-to-u32 (u/v-i32 "pos")) (u/u32-lit 4)))) 4)))
+                      (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "blk") (u/i32-lit 0))
+                                           (cg/c-cmp 'ge 'u32 (u/i32-to-u32 (u/v-i32 "blk")) nblocks))
+                        (list (cg/c-set "e" 'u32 (u/u32-or (u/v-u32 "e") (u/u32-lit 4))))
+                        (list (cg/c-set "slot" 'i32 (u/i32-add (u/i32-shl (u/v-i32 "blk") (u/u32-lit 4))
+                                                               (u/i32-and (u/v-i32 "pos") (u/i32-lit 15)))))))))
+                nil)
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "tpos") (u/u32-to-u64 tv) 4) (u/v-i32 "pos"))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "slots") (u/u32-to-u64 tv) 4) (u/v-i32 "slot")))))
+        (cg/c-for "t" 'u32 (u/u32-add T tid) (u/v-u32 "tcap") (u/u32-lit 1024)
+          (list
+            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "tpos") (u/u32-to-u64 (u/v-u32 "t")) 4) (u/i32-lit 0))
+            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "slots") (u/u32-to-u64 (u/v-u32 "t")) 4) (u/i32-lit -1))))
+        (cg/c-for "i" 'u32 tid (u/u32-mul T half) (u/u32-lit 1024)
+          (let ((iv (u/v-u32 "i")))
+            (list
+              (cg/c-let "tt" 'u32 (u/u32-div iv half))
+              (cg/c-let "jj" 'u32 (u/u32-sub iv (u/u32-mul (u/v-u32 "tt") half)))
+              (cg/c-let "rp" 'i32 (cg/c-ld 'i32 'shared (u/smem-off stpos (u/v-u32 "tt") 4)))
+              (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "rp") (u/i32-lit 0))
+                                   (cg/c-cmp 'ge 'u32 (u/i32-to-u32 (u/v-i32 "rp")) P))
+                (list (cg/c-set "rp" 'i32 (u/i32-lit 0))) nil)
+              (cg/c-let "toff" 'u64 (u/u64-add (u/u64-mul (u/i32-to-u64 (u/v-i32 "rp")) (u/u32-to-u64 half)) (u/u32-to-u64 (u/v-u32 "jj"))))
+              (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "cos_rows") (u/u32-to-u64 iv) 4)
+                       (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "cos_tab") (u/v-u64 "toff") 4)))
+              (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "sin_rows") (u/u32-to-u64 iv) 4)
+                       (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "sin_tab") (u/v-u64 "toff") 4))))))
+        (cg/c-for "r" 'u32 tid R (u/u32-lit 1024)
+          (let ((rv (u/v-u32 "r")))
+            (list
+              (cg/c-let "li" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "lidx") (u/u32-to-u64 rv) 4)))
+              (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "li") (u/i32-lit 0))
+                                   (cg/c-cmp 'ge 'u32 (u/i32-to-u32 (u/v-i32 "li")) T))
+                (list (cg/c-set "li" 'i32 (u/i32-lit 0))) nil)
+              (cg/c-let "sg" 'i32 (cg/c-ld 'i32 'shared (u/smem-off stseg (u/i32-to-u32 (u/v-i32 "li")) 4)))
+              (cg/c-let "rsq" 'i32 (u/i32-lit 0))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (u/v-i32 "sg") (u/i32-lit 0))
+                (list (cg/c-set "rsq" 'i32 (cg/c-ld 'i32 'shared (u/smem-off srow (u/i32-to-u32 (u/v-i32 "sg")) 4)))) nil)
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "rseq") (u/u32-to-u64 rv) 4) (u/v-i32 "rsq"))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "rpos") (u/u32-to-u64 rv) 4)
+                       (u/i32-add (cg/c-ld 'i32 'shared (u/smem-off stpos (u/i32-to-u32 (u/v-i32 "li")) 4)) (u/i32-lit 1))))))
+        (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+          (list
+            (cg/c-let "nt" 'u32 (u/u32-lit 0))
+            (cg/c-for "s" 'u32 (u/u32-lit 0) nseg (u/u32-lit 1)
+              (let ((sv (u/v-u32 "s")))
+                (list
+                  (cg/c-let "sns" 'i32 (cg/c-ld 'i32 'shared (u/smem-off sn sv 4)))
+                  (cg/c-for "oo" 'i32 (u/i32-lit 0) (u/v-i32 "sns") (u/i32-lit 16)
+                    (list
+                      (cg/c-let "cnt" 'i32 (u/i32-min (u/i32-lit 16) (u/i32-sub (u/v-i32 "sns") (u/v-i32 "oo"))))
+                      (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 "nt") (u/v-u32 "maxtiles"))
+                        (let ((tb (u/u64-add (u/u64-lit 1) (u/u64-shl (u/u32-to-u64 (u/v-u32 "nt")) (u/u32-lit 2)))))
+                          (list
+                            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "tiles") tb 4)
+                                     (u/i32-add (cg/c-ld 'i32 'shared (u/smem-off st0 sv 4)) (u/v-i32 "oo")))
+                            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "tiles") (u/u64-add tb (u/u64-lit 1)) 4) (u/v-i32 "cnt"))
+                            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "tiles") (u/u64-add tb (u/u64-lit 2)) 4)
+                                     (cg/c-ld 'i32 'shared (u/smem-off srow sv 4)))
+                            (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "tiles") (u/u64-add tb (u/u64-lit 3)) 4)
+                                     (u/i32-sub (u/i32-add (u/i32-add (cg/c-ld 'i32 'shared (u/smem-off sp0 sv 4)) (u/v-i32 "oo")) (u/v-i32 "cnt")) (u/i32-lit 1)))
+                            (cg/c-set "nt" 'u32 (u/u32-add (u/v-u32 "nt") (u/u32-lit 1)))))
+                        (list (cg/c-set "e" 'u32 (u/u32-or (u/v-u32 "e") (u/u32-lit 8))))))))))
+            (cg/c-st 'global 'i32 (u/v-u64 "tiles") (u/u32-to-i32 (u/v-u32 "nt"))))
+          nil)
+        (cg/c-if (cg/c-cmp 'ne 'u32 (u/v-u32 "e") (u/u32-lit 0))
+          (list (cg/c-atom "" 'global 'or 'b32 (u/v-u64 "err") (cg/c-bitcast 'b32 'u32 (u/v-u32 "e"))))
+          nil))))
+
+  ;; Kernel 1: Per-step unified token metadata builder (host or speculative modes).
+  (def k-sv-prep () -> any
+    (let ((tid (u/v-u32 "tid")) (T (u/v-u32 "T")) (nseg (u/v-u32 "nseg"))
+          (srow (cg/c-smem-base "s_row")) (sp0 (cg/c-smem-base "s_pos0"))
+          (sn (cg/c-smem-base "s_n")) (st0 (cg/c-smem-base "s_tok0"))
+          (stpos (cg/c-smem-base "s_tpos")) (stseg (cg/c-smem-base "s_tseg")))
+      (cg/make-cabikernel
+        "sv_prep"
+        (list (cg/cparam-scalar "mode" 'u32) (cg/cparam-scalar "T" 'u32) (cg/cparam-scalar "nseg" 'u32)
+              (cg/cparam-scalar "R" 'u32) (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "step" 'u32)
+              (cg/cparam-ptr "seg_row") (cg/cparam-ptr "seg_pos0") (cg/cparam-ptr "seg_n") (cg/cparam-ptr "seg_tok0")
+              (cg/cparam-ptr "sp_pos") (cg/cparam-ptr "sp_prev") (cg/cparam-ptr "sp_cur") (cg/cparam-ptr "sp_draft")
+              (cg/cparam-ptr "ids") (cg/cparam-ptr "lidx") (cg/cparam-ptr "bt")
+              (cg/cparam-scalar "btrows" 'u32) (cg/cparam-scalar "mbps" 'u32) (cg/cparam-scalar "nblocks" 'u32)
+              (cg/cparam-ptr "cos_tab") (cg/cparam-ptr "sin_tab")
+              (cg/cparam-scalar "half" 'u32) (cg/cparam-scalar "P" 'u32)
+              (cg/cparam-ptr "tpos") (cg/cparam-ptr "slots") (cg/cparam-ptr "cos_rows") (cg/cparam-ptr "sin_rows")
+              (cg/cparam-ptr "rseq") (cg/cparam-ptr "rpos") (cg/cparam-ptr "tiles")
+              (cg/cparam-scalar "maxtiles" 'u32) (cg/cparam-ptr "err") (cg/cparam-scalar "tcap" 'u32))
+        1024 nil
+        (list (cg/csmem-static "s_row" 4 1024) (cg/csmem-static "s_pos0" 4 1024)
+              (cg/csmem-static "s_n" 4 1024) (cg/csmem-static "s_tok0" 4 1024)
+              (cg/csmem-static "s_tpos" 4 4096) (cg/csmem-static "s_tseg" 4 4096))
+        (u/flat-stmts
+          (list
+            (list (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x)))
+            (prep-load-segs-stmts)
+            (list
+              (cg/c-for "t" 'u32 tid T (u/u32-lit 1024)
+                (list
+                  (cg/c-st 'shared 'i32 (u/smem-off stpos (u/v-u32 "t") 4) (u/i32-lit 0))
+                  (cg/c-st 'shared 'i32 (u/smem-off stseg (u/v-u32 "t") 4) (u/i32-lit -1))))
+              (cg/c-sync 0)
+              (cg/c-let "e" 'u32 (u/u32-lit 0))
+              (cg/c-let "lim" 'i32 (u/u32-to-i32 (u/u32-min (u/u32-shl (u/v-u32 "mbps") (u/u32-lit 4)) (u/v-u32 "P"))))
+              (cg/c-for "s" 'u32 tid nseg (u/u32-lit 1024)
+                (let ((sv (u/v-u32 "s")))
+                  (list
+                    (cg/c-let "nv" 'i32 (cg/c-ld 'i32 'shared (u/smem-off sn sv 4)))
+                    (cg/c-let "rv" 'i32 (cg/c-ld 'i32 'shared (u/smem-off srow sv 4)))
+                    (cg/c-let "tv" 'i32 (cg/c-ld 'i32 'shared (u/smem-off st0 sv 4)))
+                    (cg/c-let "pv" 'i32 (cg/c-ld 'i32 'shared (u/smem-off sp0 sv 4)))
+                    (cg/c-let "ok1" 'bool
+                              (cg/c-binop 'bool 'bit-and
+                                          (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (u/v-i32 "nv") (u/i32-lit 0))
+                                                      (cg/c-cmp 'ge 'i32 (u/v-i32 "rv") (u/i32-lit 0)))
+                                          (cg/c-binop 'bool 'bit-and (cg/c-cmp 'lt 'u32 (u/i32-to-u32 (u/v-i32 "rv")) (u/v-u32 "btrows"))
+                                                      (cg/c-cmp 'ge 'i32 (u/v-i32 "tv") (u/i32-lit 0)))))
+                    (cg/c-let "ok2" 'bool
+                              (cg/c-binop 'bool 'bit-and
+                                          (cg/c-binop 'bool 'bit-and (cg/c-cmp 'le 'i32 (u/i32-add (u/v-i32 "tv") (u/v-i32 "nv")) (u/u32-to-i32 T))
+                                                      (cg/c-cmp 'ge 'i32 (u/v-i32 "pv") (u/i32-lit 0)))
+                                          (cg/c-cmp 'le 'i32 (u/i32-add (u/v-i32 "pv") (u/v-i32 "nv")) (u/v-i32 "lim"))))
+                    (cg/c-if (cg/c-unop 'bool 'not (cg/c-binop 'bool 'bit-and (u/v-bool "ok1") (u/v-bool "ok2")))
+                      (list
+                        (cg/c-st 'shared 'i32 (u/smem-off sn sv 4) (u/i32-lit 0))
+                        (cg/c-if (cg/c-cmp 'ne 'i32 (u/v-i32 "nv") (u/i32-lit 0))
+                          (list (cg/c-set "e" 'u32 (u/u32-or (u/v-u32 "e") (u/u32-lit 2)))) nil))
+                      nil))))
+              (cg/c-sync 0)
+              (cg/c-for "s" 'u32 tid nseg (u/u32-lit 1024)
+                (let ((sv (u/v-u32 "s")))
+                  (list
+                    (cg/c-let "sns" 'i32 (cg/c-ld 'i32 'shared (u/smem-off sn sv 4)))
+                    (cg/c-let "st0s" 'i32 (cg/c-ld 'i32 'shared (u/smem-off st0 sv 4)))
+                    (cg/c-let "sp0s" 'i32 (cg/c-ld 'i32 'shared (u/smem-off sp0 sv 4)))
+                    (cg/c-for "ii" 'i32 (u/i32-lit 0) (u/v-i32 "sns") (u/i32-lit 1)
+                      (list
+                        (cg/c-let "tk" 'i32 (u/i32-add (u/v-i32 "st0s") (u/v-i32 "ii")))
+                        (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (u/v-i32 "tk") (u/i32-lit 0))
+                                             (cg/c-cmp 'lt 'u32 (u/i32-to-u32 (u/v-i32 "tk")) T))
+                          (list
+                            (cg/c-st 'shared 'i32 (u/smem-off stpos (u/i32-to-u32 (u/v-i32 "tk")) 4) (u/i32-add (u/v-i32 "sp0s") (u/v-i32 "ii")))
+                            (cg/c-st 'shared 'i32 (u/smem-off stseg (u/i32-to-u32 (u/v-i32 "tk")) 4) (u/u32-to-i32 sv)))
+                          nil))))))
+              (cg/c-sync 0))
+            (prep-emit-outputs-stmts))))))
+
+  ;; Accumulates sum of squares from 4 bf16x2 words at reg-array cache[base..base+3].
+  (def- rmsnorm-accum-k ((k i64)) -> (list any)
+    (let ((b (* k 4)) (vk (cat "v_" (str k))))
+      (list
+        (cg/c-let vk 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (* k 256))))
+        (cg/c-ra-set "cache" 'u32 b (u/u32-lit 0))
+        (cg/c-ra-set "cache" 'u32 (+ b 1) (u/u32-lit 0))
+        (cg/c-ra-set "cache" 'u32 (+ b 2) (u/u32-lit 0))
+        (cg/c-ra-set "cache" 'u32 (+ b 3) (u/u32-lit 0))
+        (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 vk) (u/v-u32 "nv"))
+          (list
+            (cg/c-ldv 'global 'u32 4
+                      (list (cg/c-ra-slot "cache" b) (cg/c-ra-slot "cache" (+ b 1))
+                            (cg/c-ra-slot "cache" (+ b 2)) (cg/c-ra-slot "cache" (+ b 3)))
+                      (u/ptr-off (u/v-u64 "xr") (u/u32-to-u64 (u/v-u32 vk)) 16))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" b))
+                                           (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" b)) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" b))
+                                           (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" b)) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 1)))
+                                           (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 1))) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 1)))
+                                           (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 1))) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 2)))
+                                           (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 2))) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 2)))
+                                           (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 2))) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 3)))
+                                           (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 3))) (u/v-f32 "ss")))
+            (cg/c-set "ss" 'f32 (u/f32-fma (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 3)))
+                                           (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 3))) (u/v-f32 "ss"))))
+          nil))))
+
+  ;; Scales cached bf16x2 words at cache[base..base+3] by inv*w and stores vector to y.
+  (def- rmsnorm-store-k ((k i64)) -> (list any)
+    (let ((b (* k 4)) (vk (cat "vs_" (str k))) (inv (u/v-f32 "inv")))
+      (list
+        (cg/c-let vk 'u32 (u/u32-add (u/v-u32 "tid") (u/u32-lit (* k 256))))
+        (cg/c-if (cg/c-cmp 'lt 'u32 (u/v-u32 vk) (u/v-u32 "nv"))
+          (list
+            (cg/c-ldv 'global 'u32 4 (list "w0" "w1" "w2" "w3")
+                      (u/ptr-off (u/v-u64 "w") (u/u32-to-u64 (u/v-u32 vk)) 16))
+            (cg/c-set "o0" 'u32 (cg/c-pack-bf16x2
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" b)) inv) (cg/c-bf16x2-lo-f32 (u/v-u32 "w0")))
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" b)) inv) (cg/c-bf16x2-hi-f32 (u/v-u32 "w0")))))
+            (cg/c-set "o1" 'u32 (cg/c-pack-bf16x2
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 1))) inv) (cg/c-bf16x2-lo-f32 (u/v-u32 "w1")))
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 1))) inv) (cg/c-bf16x2-hi-f32 (u/v-u32 "w1")))))
+            (cg/c-set "o2" 'u32 (cg/c-pack-bf16x2
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 2))) inv) (cg/c-bf16x2-lo-f32 (u/v-u32 "w2")))
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 2))) inv) (cg/c-bf16x2-hi-f32 (u/v-u32 "w2")))))
+            (cg/c-set "o3" 'u32 (cg/c-pack-bf16x2
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-lo-f32 (cg/c-ra-get 'u32 "cache" (+ b 3))) inv) (cg/c-bf16x2-lo-f32 (u/v-u32 "w3")))
+                                  (u/f32-mul (u/f32-mul (cg/c-bf16x2-hi-f32 (cg/c-ra-get 'u32 "cache" (+ b 3))) inv) (cg/c-bf16x2-hi-f32 (u/v-u32 "w3")))))
+            (cg/c-stv 'global 'u32 4 (u/ptr-off (u/v-u64 "yr") (u/u32-to-u64 (u/v-u32 vk)) 16)
+                      (list (u/v-u32 "o0") (u/v-u32 "o1") (u/v-u32 "o2") (u/v-u32 "o3"))))
+          nil))))
+
+  ;; Kernel 2: Batch-invariant RMSNorm with optional row gather (BF16, f32 math).
+  (def k-sv-rmsnorm () -> any
+    (let ((D (u/v-u32 "D")))
+      (cg/make-cabikernel
+        "sv_rmsnorm"
+        (list (cg/cparam-ptr "x") (cg/cparam-ptr "rowidx") (cg/cparam-ptr "w") (cg/cparam-ptr "y")
+              (cg/cparam-scalar "D" 'u32) (cg/cparam-scalar "eps" 'f32))
+        256 nil (list (cg/csmem-static "sh" 4 288))
+        (u/flat-stmts
+          (list
+            (list
+              (cg/c-reg-array "cache" 'u32 16)
+              (cg/c-let "r" 'u32 (cg/c-coord 'bid-x))
+              (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+              (cg/c-let "src" 'u32 (u/v-u32 "r"))
+              (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "rowidx") (u/u64-lit 0))
+                (list (cg/c-set "src" 'u32 (u/i32-to-u32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "rowidx") (u/u32-to-u64 (u/v-u32 "r")) 4)))))
+                nil)
+              (cg/c-let "xr" 'u64 (u/ptr-off (u/v-u64 "x") (u/u64-mul (u/u32-to-u64 (u/v-u32 "src")) (u/u32-to-u64 D)) 2))
+              (cg/c-let "nv" 'u32 (u/u32-shr D (u/u32-lit 3)))
+              (cg/c-let "ss" 'f32 (u/f32-lit 0.0)))
+            (rmsnorm-accum-k 0) (rmsnorm-accum-k 1) (rmsnorm-accum-k 2) (rmsnorm-accum-k 3)
+            (list (cg/c-let "tot" 'f32 (u/f32-lit 0.0)))
+            (u/sv-block-sum-stmts (u/v-f32 "ss") "sh" "tot" "rms")
+            (list
+              (cg/c-let "inv" 'f32 (u/f32-div (u/f32-lit 1.0) (cg/c-math 'sqrt-rn (u/f32-add (u/f32-div (u/v-f32 "tot") (u/u32-to-f32 D)) (u/v-f32 "eps")))))
+              (cg/c-let "yr" 'u64 (u/ptr-off (u/v-u64 "y") (u/u64-mul (u/u32-to-u64 (u/v-u32 "r")) (u/u32-to-u64 D)) 2))
+              (cg/c-let "w0" 'u32 (u/u32-lit 0)) (cg/c-let "w1" 'u32 (u/u32-lit 0))
+              (cg/c-let "w2" 'u32 (u/u32-lit 0)) (cg/c-let "w3" 'u32 (u/u32-lit 0))
+              (cg/c-let "o0" 'u32 (u/u32-lit 0)) (cg/c-let "o1" 'u32 (u/u32-lit 0))
+              (cg/c-let "o2" 'u32 (u/u32-lit 0)) (cg/c-let "o3" 'u32 (u/u32-lit 0)))
+            (rmsnorm-store-k 0) (rmsnorm-store-k 1) (rmsnorm-store-k 2) (rmsnorm-store-k 3))))))
+
+  ;; Kernel 3: Fused QKV NeoX rotate_half RoPE + paged KV cache write.
+  (def k-sv-rope-kv () -> any
+    (let ((Hq (u/v-u32 "Hq")) (Hkv (u/v-u32 "Hkv")) (D (u/v-u32 "D"))
+          (t-v (u/v-u32 "t")) (h (u/v-u32 "h")) (half (u/v-u32 "half")))
+      (cg/make-cabikernel
+        "sv_rope_kv"
+        (list (cg/cparam-ptr "qkv") (cg/cparam-scalar "Hq" 'u32) (cg/cparam-scalar "Hkv" 'u32)
+              (cg/cparam-scalar "D" 'u32) (cg/cparam-ptr "cos_rows") (cg/cparam-ptr "sin_rows")
+              (cg/cparam-ptr "slots") (cg/cparam-ptr "q_out") (cg/cparam-ptr "kc") (cg/cparam-ptr "vc")
+              (cg/cparam-ptr "knew") (cg/cparam-ptr "vnew") (cg/cparam-scalar "nblk" 'u32))
+        256 nil nil
+        (list
+          (cg/c-let "t" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-let "half" 'u32 (u/u32-shr D (u/u32-lit 1)))
+          (cg/c-let "W" 'u32 (u/u32-mul (u/u32-add Hq (u/u32-shl Hkv (u/u32-lit 1))) D))
+          (cg/c-let "h" 'u32 (u/u32-add (u/u32-shl (cg/c-coord 'bid-y) (u/u32-lit 3)) (u/u32-shr (cg/c-coord 'tid-x) (u/u32-lit 5))))
+          (cg/c-if (cg/c-cmp 'ge 'u32 h (u/u32-add Hq (u/u32-shl Hkv (u/u32-lit 1)))) (list (cg/c-return)) nil)
+          (cg/c-let "row" 'u64 (u/ptr-off (u/v-u64 "qkv") (u/u64-mul (u/u32-to-u64 t-v) (u/u32-to-u64 (u/v-u32 "W"))) 2))
+          (cg/c-let "cr" 'u64 (u/ptr-off (u/v-u64 "cos_rows") (u/u64-mul (u/u32-to-u64 t-v) (u/u32-to-u64 half)) 4))
+          (cg/c-let "sr" 'u64 (u/ptr-off (u/v-u64 "sin_rows") (u/u64-mul (u/u32-to-u64 t-v) (u/u32-to-u64 half)) 4))
+          (cg/c-let "rsl" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "slots") (u/u32-to-u64 t-v) 4)))
+          (cg/c-let "slot" 'i32
+                    (cg/c-select 'i32
+                                 (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (u/v-i32 "rsl") (u/i32-lit 0))
+                                             (cg/c-cmp 'lt 'u32 (u/u32-shr (u/i32-to-u32 (u/v-i32 "rsl")) (u/u32-lit 4)) (u/v-u32 "nblk")))
+                                 (u/v-i32 "rsl") (u/i32-lit -1)))
+          (cg/c-for "j" 'u32 (u/u32-and (cg/c-coord 'tid-x) (u/u32-lit 31)) half (u/u32-lit 32)
+            (let ((jv (u/v-u32 "j")) (hd (u/u32-mul h D)))
+              (list
+                (cg/c-let "x0" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (u/ptr-off (u/v-u64 "row") (u/u32-to-u64 (u/u32-add hd jv)) 2))))
+                (cg/c-let "x1" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (u/ptr-off (u/v-u64 "row") (u/u32-to-u64 (u/u32-add (u/u32-add hd jv) half)) 2))))
+                (cg/c-let "y0" 'f32 (u/v-f32 "x0"))
+                (cg/c-let "y1" 'f32 (u/v-f32 "x1"))
+                (cg/c-if (cg/c-cmp 'lt 'u32 h (u/u32-add Hq Hkv))
+                  (list
+                    (cg/c-let "cv" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "cr") (u/u32-to-u64 jv) 4)))
+                    (cg/c-let "sv" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "sr") (u/u32-to-u64 jv) 4)))
+                    (cg/c-set "y0" 'f32 (u/f32-sub (u/f32-mul (u/v-f32 "x0") (u/v-f32 "cv")) (u/f32-mul (u/v-f32 "x1") (u/v-f32 "sv"))))
+                    (cg/c-set "y1" 'f32 (u/f32-add (u/f32-mul (u/v-f32 "x1") (u/v-f32 "cv")) (u/f32-mul (u/v-f32 "x0") (u/v-f32 "sv")))))
+                  nil)
+                (cg/c-let "b0" 'u16 (cg/c-f32-to-bf16 (u/v-f32 "y0")))
+                (cg/c-let "b1" 'u16 (cg/c-f32-to-bf16 (u/v-f32 "y1")))
+                (cg/c-if (cg/c-cmp 'lt 'u32 h Hq)
+                  (list
+                    (cg/c-let "qo" 'u64 (u/ptr-off (u/v-u64 "q_out") (u/u64-mul (u/u64-add (u/u64-mul (u/u32-to-u64 t-v) (u/u32-to-u64 Hq)) (u/u32-to-u64 h)) (u/u32-to-u64 D)) 2))
+                    (cg/c-st 'global 'u16 (u/ptr-off (u/v-u64 "qo") (u/u32-to-u64 jv) 2) (u/v-u16 "b0"))
+                    (cg/c-st 'global 'u16 (u/ptr-off (u/v-u64 "qo") (u/u32-to-u64 (u/u32-add jv half)) 2) (u/v-u16 "b1")))
+                  (list
+                    (cg/c-let "isk" 'bool (cg/c-cmp 'lt 'u32 h (u/u32-add Hq Hkv)))
+                    (cg/c-let "hk" 'u32 (cg/c-select 'u32 (u/v-bool "isk") (u/u32-sub h Hq) (u/u32-sub (u/u32-sub h Hq) Hkv)))
+                    (cg/c-let "nw" 'u64 (cg/c-select 'u64 (u/v-bool "isk") (u/v-u64 "knew") (u/v-u64 "vnew")))
+                    (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "nw") (u/u64-lit 0))
+                      (list
+                        (cg/c-let "np" 'u64 (u/ptr-off (u/v-u64 "nw") (u/u64-mul (u/u64-add (u/u64-mul (u/u32-to-u64 t-v) (u/u32-to-u64 Hkv)) (u/u32-to-u64 (u/v-u32 "hk"))) (u/u32-to-u64 D)) 2))
+                        (cg/c-st 'global 'u16 (u/ptr-off (u/v-u64 "np") (u/u32-to-u64 jv) 2) (u/v-u16 "b0"))
+                        (cg/c-st 'global 'u16 (u/ptr-off (u/v-u64 "np") (u/u32-to-u64 (u/u32-add jv half)) 2) (u/v-u16 "b1")))
+                      nil)
+                    (cg/c-let "cc" 'u64 (cg/c-select 'u64 (u/v-bool "isk") (u/v-u64 "kc") (u/v-u64 "vc")))
+                    (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 (u/v-u64 "cc") (u/u64-lit 0))
+                                         (cg/c-cmp 'ge 'i32 (u/v-i32 "slot") (u/i32-lit 0)))
+                      (let* ((blk (u/u32-to-u64 (u/u32-shr (u/i32-to-u32 (u/v-i32 "slot")) (u/u32-lit 4))))
+                             (off (u/u32-to-u64 (u/u32-and (u/i32-to-u32 (u/v-i32 "slot")) (u/u32-lit 15))))
+                             (bo (u/u64-mul (u/u64-add (u/u64-shl (u/u64-add (u/u64-mul blk (u/u32-to-u64 Hkv)) (u/u32-to-u64 (u/v-u32 "hk"))) (u/u32-lit 4)) off) (u/u32-to-u64 D))))
+                        (list
+                          (cg/c-let "cp" 'u64 (u/ptr-off (u/v-u64 "cc") bo 2))
+                          (cg/c-st 'global 'u16 (u/ptr-off (u/v-u64 "cp") (u/u32-to-u64 jv) 2) (u/v-u16 "b0"))
+                          (cg/c-st 'global 'u16 (u/ptr-off (u/v-u64 "cp") (u/u32-to-u64 (u/u32-add jv half)) 2) (u/v-u16 "b1"))))
+                      nil))))))))))
+
+  ;; Emits one warp butterfly argmax step for sv_argmax.
+  (def- am256-warp-step ((m i64)) -> (list any)
+    (let ((vn (cat "v2_" (str m))) (in (cat "i2_" (str m))))
+      (u/flat-stmts
+        (list
+          (list
+            (cg/c-let vn 'f32 (u/shfl-bfly-f32 (u/v-f32 "bv") m))
+            (cg/c-let in 'i32 (u/shfl-bfly-i32 (u/v-i32 "bi") m)))
+          (u/sv-am-merge-stmts "bv" "bi" (u/v-f32 vn) (u/v-i32 in) (cat "am_" (str m)))))))
+
+  ;; Kernel 17: Multi-CTA split-vocabulary greedy argmax (exact lowest index on ties).
+  (def k-sv-argmax () -> any
+    (let ((shv (cg/c-smem-base "shv")) (shi (cg/c-smem-base "shi")) (slast (cg/c-smem-base "s_last"))
+          (tid (u/v-u32 "tid")) (rv (u/v-u32 "r")) (cv (u/v-u32 "c")) (cn (u/v-u32 "cn")) (V (u/v-u32 "V")))
+      (cg/make-cabikernel
+        "sv_argmax"
+        (list (cg/cparam-ptr "logits") (cg/cparam-scalar "V" 'u32) (cg/cparam-ptr "pv")
+              (cg/cparam-ptr "pi") (cg/cparam-ptr "sem") (cg/cparam-ptr "out")
+              (cg/cparam-scalar "ostride" 'u32) (cg/cparam-scalar "ooff" 'u32))
+        256 nil (list (cg/csmem-static "shv" 4 132) (cg/csmem-static "shi" 4 132) (cg/csmem-static "s_last" 4 4))
+        (u/flat-stmts
+          (list
+            (list
+              (cg/c-let "r" 'u32 (cg/c-coord 'bid-x))
+              (cg/c-let "c" 'u32 (cg/c-coord 'bid-y))
+              (cg/c-let "cn" 'u32 (cg/c-coord 'gdim-y))
+              (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+              (cg/c-let "per" 'u32 (u/u32-div (u/u32-sub (u/u32-add V cn) (u/u32-lit 1)) cn))
+              (cg/c-let "b0" 'u32 (u/u32-min (u/u32-mul cv (u/v-u32 "per")) V))
+              (cg/c-let "b1" 'u32 (u/u32-min (u/u32-add (u/v-u32 "b0") (u/v-u32 "per")) V))
+              (cg/c-let "lg" 'u64 (u/ptr-off (u/v-u64 "logits") (u/u64-mul (u/u32-to-u64 rv) (u/u32-to-u64 V)) 4))
+              (cg/c-let "bv" 'f32 (u/neg-inf-f32))
+              (cg/c-let "bi" 'i32 (u/i32-lit 2147483647))
+              (cg/c-for "i" 'u32 (u/u32-add (u/v-u32 "b0") tid) (u/v-u32 "b1") (u/u32-lit 256)
+                (list
+                  (cg/c-let "lv" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "lg") (u/u32-to-u64 (u/v-u32 "i")) 4)))
+                  (cg/c-set "lv" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 (u/v-f32 "lv") (u/v-f32 "lv")) (u/v-f32 "lv") (u/neg-inf-f32)))
+                  (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'i32 (u/v-i32 "bi") (u/i32-lit 2147483647))
+                                       (cg/c-cmp 'gt 'f32 (u/v-f32 "lv") (u/v-f32 "bv")))
+                    (list (cg/c-set "bv" 'f32 (u/v-f32 "lv")) (cg/c-set "bi" 'i32 (u/u32-to-i32 (u/v-u32 "i"))))
+                    nil))))
+            (am256-warp-step 16) (am256-warp-step 8) (am256-warp-step 4) (am256-warp-step 2) (am256-warp-step 1)
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u32 (u/u32-and tid (u/u32-lit 31)) (u/u32-lit 0))
+                (list
+                  (cg/c-st 'shared 'f32 (u/smem-off shv (u/u32-shr tid (u/u32-lit 5)) 4) (u/v-f32 "bv"))
+                  (cg/c-st 'shared 'i32 (u/smem-off shi (u/u32-shr tid (u/u32-lit 5)) 4) (u/v-i32 "bi")))
+                nil)
+              (cg/c-sync 0)
+              (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+                (list
+                  (cg/c-let "mv" 'f32 (cg/c-ld 'f32 'shared shv))
+                  (cg/c-let "mi" 'i32 (cg/c-ld 'i32 'shared shi))
+                  (cg/c-for "k" 'u32 (u/u32-lit 1) (u/u32-lit 8) (u/u32-lit 1)
+                    (u/sv-am-merge-stmts "mv" "mi"
+                                         (cg/c-ld 'f32 'shared (u/smem-off shv (u/v-u32 "k") 4))
+                                         (cg/c-ld 'i32 'shared (u/smem-off shi (u/v-u32 "k") 4)) "wk"))
+                  (cg/c-let "po" 'u64 (u/u64-add (u/u64-mul (u/u32-to-u64 rv) (u/u32-to-u64 cn)) (u/u32-to-u64 cv)))
+                  (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "pv") (u/v-u64 "po") 4) (u/v-f32 "mv"))
+                  (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "pi") (u/v-u64 "po") 4) (u/v-i32 "mi"))
+                  (cg/c-membar 'gl)
+                  (cg/c-let "prev" 'u32 (u/u32-lit 0))
+                  (cg/c-atom "prev" 'global 'add 'u32 (u/ptr-off (u/v-u64 "sem") (u/u32-to-u64 rv) 4) (u/u32-lit 1))
+                  (cg/c-let "is_l" 'u32 (cg/c-select 'u32 (cg/c-cmp 'eq 'u32 (u/v-u32 "prev") (u/u32-sub cn (u/u32-lit 1))) (u/u32-lit 1) (u/u32-lit 0)))
+                  (cg/c-st 'shared 'u32 slast (u/v-u32 "is_l"))
+                  (cg/c-if (cg/c-cmp 'ne 'u32 (u/v-u32 "is_l") (u/u32-lit 0)) (list (cg/c-membar 'gl)) nil))
+                nil)
+              (cg/c-sync 0)
+              (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'u32 (cg/c-ld 'u32 'shared slast) (u/u32-lit 0))
+                                   (cg/c-cmp 'ne 'u32 tid (u/u32-lit 0)))
+                (list (cg/c-return)) nil)
+              (cg/c-let "fv" 'f32 (u/neg-inf-f32))
+              (cg/c-let "fi" 'i32 (u/i32-lit 2147483647))
+              (cg/c-for "k" 'u32 (u/u32-lit 0) cn (u/u32-lit 1)
+                (let ((ko (u/u64-add (u/u64-mul (u/u32-to-u64 rv) (u/u32-to-u64 cn)) (u/u32-to-u64 (u/v-u32 "k")))))
+                  (u/sv-am-merge-stmts "fv" "fi"
+                                       (cg/c-ld 'f32 'global-acquire (u/ptr-off (u/v-u64 "pv") ko 4))
+                                       (cg/c-ld 'i32 'global-acquire (u/ptr-off (u/v-u64 "pi") ko 4)) "fn")))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "out") (u/u64-add (u/u64-mul (u/u32-to-u64 rv) (u/u32-to-u64 (u/v-u32 "ostride"))) (u/u32-to-u64 (u/v-u32 "ooff"))) 4)
+                       (cg/c-select 'i32 (cg/c-cmp 'eq 'i32 (u/v-i32 "fi") (u/i32-lit 2147483647)) (u/i32-lit 0) (u/v-i32 "fi")))
+              (cg/c-st 'global 'u32 (u/ptr-off (u/v-u64 "sem") (u/u32-to-u64 rv) 4) (u/u32-lit 0))))))))
+
+  ;; Kernel 18: Greedy argmax or top-p softmax + Philox inverse-CDF sampling.
+  (def k-sv-sample () -> any
+    (let ((tid (u/v-u32 "tid")) (rv (u/v-u32 "r")) (V (u/v-u32 "V")) (sv (u/v-u32 "s")))
+      (cg/make-cabikernel
+        "sv_sample"
+        (list (cg/cparam-ptr "logits") (cg/cparam-scalar "V" 'u32) (cg/cparam-ptr "rseq")
+              (cg/cparam-scalar "nseq" 'u32) (cg/cparam-ptr "temp") (cg/cparam-ptr "topp")
+              (cg/cparam-ptr "seeds") (cg/cparam-ptr "rpos") (cg/cparam-scalar "purpose" 'u32)
+              (cg/cparam-ptr "probs") (cg/cparam-scalar "pstride" 'u64) (cg/cparam-scalar "poff" 'u64)
+              (cg/cparam-ptr "out") (cg/cparam-scalar "ostride" 'u32) (cg/cparam-scalar "ooff" 'u32))
+        1024 nil (list (cg/csmem-static "sh" 4 288) (cg/csmem-static "shi" 4 132) (cg/csmem-static "s_pick" 4 4))
+        (list
+          (cg/c-let "r" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "s" 'u32 rv)
+          (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "rseq") (u/u64-lit 0))
+            (list (cg/c-set "s" 'u32 (u/i32-to-u32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "rseq") (u/u32-to-u64 rv) 4))))) nil)
+          (cg/c-let "lg" 'u64 (u/ptr-off (u/v-u64 "logits") (u/u64-mul (u/u32-to-u64 rv) (u/u32-to-u64 V)) 4))
+          (cg/c-let "tval" 'f32 (u/f32-lit 0.0))
+          (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ne 'u64 (u/v-u64 "temp") (u/u64-lit 0))
+                               (cg/c-cmp 'lt 'u32 sv (u/v-u32 "nseq")))
+            (list (cg/c-set "tval" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "temp") (u/u32-to-u64 sv) 4)))) nil)
+          (cg/c-let "tok" 'i32 (u/i32-lit 0))
+          (cg/c-if (cg/c-unop 'bool 'not (cg/c-cmp 'gt 'f32 (u/v-f32 "tval") (u/f32-lit 0.0)))
+            (u/flat-stmts
+              (list
+                (list
+                  (cg/c-let "bv" 'f32 (u/neg-inf-f32))
+                  (cg/c-let "bi" 'i32 (u/i32-lit 2147483647))
+                  (cg/c-for "i" 'u32 tid V (u/u32-lit 1024)
+                    (list
+                      (cg/c-let "lv" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "lg") (u/u32-to-u64 (u/v-u32 "i")) 4)))
+                      (cg/c-set "lv" 'f32 (cg/c-select 'f32 (cg/c-cmp 'eq 'f32 (u/v-f32 "lv") (u/v-f32 "lv")) (u/v-f32 "lv") (u/neg-inf-f32)))
+                      (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'eq 'i32 (u/v-i32 "bi") (u/i32-lit 2147483647))
+                                           (cg/c-cmp 'gt 'f32 (u/v-f32 "lv") (u/v-f32 "bv")))
+                        (list (cg/c-set "bv" 'f32 (u/v-f32 "lv")) (cg/c-set "bi" 'i32 (u/u32-to-i32 (u/v-u32 "i"))))
+                        nil))))
+                (u/sv-block-argmax-stmts (u/v-f32 "bv") (u/v-i32 "bi") "sh" "shi" "tok" "sam")
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'i32 (u/v-i32 "tok") (u/i32-lit 2147483647))
+                    (list (cg/c-set "tok" 'i32 (u/i32-lit 0))) nil))))
+            (u/flat-stmts
+              (list
+                (list
+                  (cg/c-let "pr" 'u64 (u/ptr-off (u/v-u64 "probs") (u/u64-add (u/u64-mul (u/u32-to-u64 rv) (u/v-u64 "pstride")) (u/v-u64 "poff")) 4))
+                  (cg/c-let "tpv" 'f32 (u/f32-lit 1.0))
+                  (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "topp") (u/u64-lit 0))
+                    (list (cg/c-set "tpv" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "topp") (u/u32-to-u64 sv) 4)))) nil))
+                (u/sv-filtered-probs-stmts (u/v-u64 "lg") (u/v-u64 "pr") V (u/v-f32 "tval") (u/v-f32 "tpv") "sh")
+                (list
+                  (cg/c-let "s0" 'u32 (u/u32-lit 0)) (cg/c-let "s1" 'u32 (u/u32-lit 0))
+                  (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "seeds") (u/u64-lit 0))
+                    (list
+                      (cg/c-set "s0" 'u32 (cg/c-ld 'u32 'global (u/ptr-off (u/v-u64 "seeds") (u/u32-to-u64 (u/u32-shl sv (u/u32-lit 1))) 4)))
+                      (cg/c-set "s1" 'u32 (cg/c-ld 'u32 'global (u/ptr-off (u/v-u64 "seeds") (u/u32-to-u64 (u/u32-add (u/u32-shl sv (u/u32-lit 1)) (u/u32-lit 1))) 4))))
+                    nil)
+                  (cg/c-let "rpv" 'u32 (u/u32-lit 0))
+                  (cg/c-if (cg/c-cmp 'ne 'u64 (u/v-u64 "rpos") (u/u64-lit 0))
+                    (list (cg/c-set "rpv" 'u32 (u/i32-to-u32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "rpos") (u/u32-to-u64 rv) 4))))) nil)
+                  (cg/c-let "uv" 'f32 (u/f32-lit 0.0)))
+                (u/sv-uniform-stmts (u/v-u32 "s0") (u/v-u32 "s1") (u/v-u32 "rpv") (u/v-u32 "purpose") "uv" "su")
+                (u/sv-sample-row-stmts (u/v-u64 "pr") V (u/v-f32 "uv") "sh" "s_pick" "tok" "sr"))))
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+            (list (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "out") (u/u64-add (u/u64-mul (u/u32-to-u64 rv) (u/u32-to-u64 (u/v-u32 "ostride"))) (u/u32-to-u64 (u/v-u32 "ooff"))) 4) (u/v-i32 "tok")))
+            nil)))))
+
+  ;; Emits stochastic Leviathan/Chen rejection sampling branch for sv_spec_accept.
+  (def- spec-stochastic-stmts () -> (list any)
+    (let ((tid (u/v-u32 "tid")) (bv (u/v-u32 "b")) (K (u/v-u32 "K")) (V (u/v-u32 "V"))
+          (sn (cg/c-smem-base "s_n")) (sbon (cg/c-smem-base "s_bonus")))
+      (u/flat-stmts
+        (list
+          (list
+            (cg/c-let "s0" 'u32 (cg/c-ld 'u32 'global (u/ptr-off (u/v-u64 "seeds") (u/u32-to-u64 (u/u32-shl bv (u/u32-lit 1))) 4)))
+            (cg/c-let "s1" 'u32 (cg/c-ld 'u32 'global (u/ptr-off (u/v-u64 "seeds") (u/u32-to-u64 (u/u32-add (u/u32-shl bv (u/u32-lit 1)) (u/u32-lit 1))) 4)))
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+              (list
+                (cg/c-let "nn" 'u32 (u/u32-lit 0))
+                (cg/c-let "go" 'bool (cg/c-lit 'bool t))
+                (cg/c-let "uj" 'f32 (u/f32-lit 0.0))
+                (cg/c-while (cg/c-binop 'bool 'bit-and (u/v-bool "go") (cg/c-cmp 'lt 'u32 (u/v-u32 "nn") K))
+                  (u/flat-stmts
+                    (list
+                      (list
+                        (cg/c-let "xv" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "d") (u/u32-to-u64 (u/v-u32 "nn")) 4)))
+                        (cg/c-if (cg/c-binop 'bool 'bit-or (cg/c-cmp 'lt 'i32 (u/v-i32 "xv") (u/i32-lit 0))
+                                             (cg/c-cmp 'ge 'u32 (u/i32-to-u32 (u/v-i32 "xv")) V))
+                          (list (cg/c-set "go" 'bool (cg/c-lit 'bool nil)))
+                          (u/flat-stmts
+                            (list
+                              (list
+                                (cg/c-let "pj" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "pprob")
+                                                                                     (u/u64-add (u/u64-mul (u/u64-add (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 (u/u32-add K (u/u32-lit 1)))) (u/u32-to-u64 (u/v-u32 "nn"))) (u/u32-to-u64 V))
+                                                                                                (u/i32-to-u64 (u/v-i32 "xv"))) 4)))
+                                (cg/c-let "qj" 'f32 (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "qprob")
+                                                                                     (u/u64-add (u/u64-mul (u/u64-add (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 K)) (u/u32-to-u64 (u/v-u32 "nn"))) (u/u32-to-u64 V))
+                                                                                                (u/i32-to-u64 (u/v-i32 "xv"))) 4))))
+                              (u/sv-uniform-stmts (u/v-u32 "s0") (u/v-u32 "s1")
+                                                  (u/i32-to-u32 (u/i32-add (u/i32-add (u/v-i32 "pos") (u/u32-to-i32 (u/v-u32 "nn"))) (u/i32-lit 1)))
+                                                  (u/u32-lit 2) "uj" "ac")
+                              (list
+                                (cg/c-if (cg/c-unop 'bool 'not (cg/c-cmp 'lt 'f32 (u/f32-mul (u/v-f32 "uj") (u/v-f32 "qj")) (u/v-f32 "pj")))
+                                  (list (cg/c-set "go" 'bool (cg/c-lit 'bool nil)))
+                                  (list (cg/c-set "nn" 'u32 (u/u32-add (u/v-u32 "nn") (u/u32-lit 1)))))))))))))
+                (cg/c-st 'shared 'i32 sn (u/u32-to-i32 (u/v-u32 "nn"))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "na" 'u32 (u/i32-to-u32 (cg/c-ld 'i32 'shared sn)))
+            (cg/c-let "pr" 'u64 (u/ptr-off (u/v-u64 "pprob") (u/u64-mul (u/u64-add (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 (u/u32-add K (u/u32-lit 1)))) (u/u32-to-u64 (u/v-u32 "na"))) (u/u32-to-u64 V)) 4))
+            (cg/c-let "ub" 'f32 (u/f32-lit 0.0)))
+          (u/sv-uniform-stmts (u/v-u32 "s0") (u/v-u32 "s1")
+                              (u/i32-to-u32 (u/i32-add (u/i32-add (u/v-i32 "pos") (u/u32-to-i32 (u/v-u32 "na"))) (u/i32-lit 1)))
+                              (u/u32-lit 3) "ub" "bn")
+          (list
+            (cg/c-let "tok" 'i32 (u/i32-lit 0))
+            (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "na") K)
+              (u/sv-sample-row-stmts (u/v-u64 "pr") V (u/v-f32 "ub") "sh" "s_pick" "tok" "sb")
+              (u/flat-stmts
+                (list
+                  (list
+                    (cg/c-let "qr" 'u64 (u/ptr-off (u/v-u64 "qprob") (u/u64-mul (u/u64-add (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 K)) (u/u32-to-u64 (u/v-u32 "na"))) (u/u32-to-u64 V)) 4))
+                    (cg/c-let "loc" 'f32 (u/f32-lit 0.0))
+                    (cg/c-for "i" 'u32 tid V (u/u32-lit 1024)
+                      (let ((iu (u/u32-to-u64 (u/v-u32 "i"))))
+                        (list
+                          (cg/c-let "rv" 'f32 (u/f32-max-ieee (u/f32-sub (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "pr") iu 4))
+                                                                         (cg/c-ld 'f32 'global (u/ptr-off (u/v-u64 "qr") iu 4)))
+                                                              (u/f32-lit 0.0)))
+                          (cg/c-st 'global 'f32 (u/ptr-off (u/v-u64 "qr") iu 4) (u/v-f32 "rv"))
+                          (cg/c-set "loc" 'f32 (u/f32-add (u/v-f32 "loc") (u/v-f32 "rv"))))))
+                    (cg/c-let "rtot" 'f32 (u/f32-lit 0.0)))
+                  (u/sv-block-sum-stmts (u/v-f32 "loc") "sh" "rtot" "rs")
+                  (list (cg/c-let "srcp" 'u64 (cg/c-select 'u64 (cg/c-cmp 'gt 'f32 (u/v-f32 "rtot") (u/f32-lit 0.0)) (u/v-u64 "qr") (u/v-u64 "pr"))))
+                  (u/sv-sample-row-stmts (u/v-u64 "srcp") V (u/v-f32 "ub") "sh" "s_pick" "tok" "sr"))))
+            (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0)) (list (cg/c-st 'shared 'i32 sbon (u/v-i32 "tok"))) nil)
+            (cg/c-sync 0))))))
+
+  ;; Kernel 19: Lossless speculative acceptance (greedy mode 0 and Leviathan/Chen mode 1).
+  (def k-sv-spec-accept () -> any
+    (let ((tid (u/v-u32 "tid")) (bv (u/v-u32 "b")) (K (u/v-u32 "K"))
+          (sn (cg/c-smem-base "s_n")) (sbon (cg/c-smem-base "s_bonus")))
+      (cg/make-cabikernel
+        "sv_spec_accept"
+        (list (cg/cparam-scalar "mode" 'u32) (cg/cparam-scalar "K" 'u32) (cg/cparam-scalar "V" 'u32)
+              (cg/cparam-ptr "sp_pos") (cg/cparam-ptr "sp_prev") (cg/cparam-ptr "sp_cur")
+              (cg/cparam-ptr "draft") (cg/cparam-ptr "ytok") (cg/cparam-ptr "pprob")
+              (cg/cparam-ptr "qprob") (cg/cparam-ptr "seeds") (cg/cparam-ptr "active")
+              (cg/cparam-scalar "cap" 'i32) (cg/cparam-ptr "out") (cg/cparam-ptr "nout") (cg/cparam-ptr "stats"))
+        1024 nil (list (cg/csmem-static "sh" 4 288) (cg/csmem-static "s_n" 4 4) (cg/csmem-static "s_bonus" 4 4) (cg/csmem-static "s_pick" 4 4))
+        (list
+          (cg/c-let "b" 'u32 (cg/c-coord 'bid-x))
+          (cg/c-let "tid" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "pos" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_pos") (u/u32-to-u64 bv) 4)))
+          (cg/c-if (cg/c-cmp 'eq 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "active") (u/u32-to-u64 bv) 4)) (u/i32-lit 0))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+                (list (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "nout") (u/u32-to-u64 bv) 4) (u/i32-lit 0))) nil)
+              (cg/c-return))
+            nil)
+          (cg/c-let "d" 'u64 (u/ptr-off (u/v-u64 "draft") (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 K)) 4))
+          (cg/c-if (cg/c-cmp 'eq 'u32 (u/v-u32 "mode") (u/u32-lit 0))
+            (list
+              (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+                (list
+                  (cg/c-let "y" 'u64 (u/ptr-off (u/v-u64 "ytok") (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 (u/u32-add K (u/u32-lit 1)))) 4))
+                  (cg/c-let "nn" 'u32 (u/u32-lit 0))
+                  (cg/c-let "go" 'bool (cg/c-lit 'bool t))
+                  (cg/c-while (cg/c-binop 'bool 'bit-and (u/v-bool "go") (cg/c-cmp 'lt 'u32 (u/v-u32 "nn") K))
+                    (list
+                      (cg/c-if (cg/c-cmp 'eq 'i32
+                                         (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "d") (u/u32-to-u64 (u/v-u32 "nn")) 4))
+                                         (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "y") (u/u32-to-u64 (u/v-u32 "nn")) 4)))
+                        (list (cg/c-set "nn" 'u32 (u/u32-add (u/v-u32 "nn") (u/u32-lit 1))))
+                        (list (cg/c-set "go" 'bool (cg/c-lit 'bool nil))))))
+                  (cg/c-st 'shared 'i32 sn (u/u32-to-i32 (u/v-u32 "nn")))
+                  (cg/c-st 'shared 'i32 sbon (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "y") (u/u32-to-u64 (u/v-u32 "nn")) 4))))
+                nil)
+              (cg/c-sync 0))
+            (spec-stochastic-stmts))
+          (cg/c-if (cg/c-cmp 'eq 'u32 tid (u/u32-lit 0))
+            (list
+              (cg/c-let "n" 'i32 (cg/c-ld 'i32 'shared sn))
+              (cg/c-let "bon" 'i32 (cg/c-ld 'i32 'shared sbon))
+              (cg/c-let "op" 'u64 (u/ptr-off (u/v-u64 "out") (u/u64-mul (u/u32-to-u64 bv) (u/u32-to-u64 (u/u32-add K (u/u32-lit 2)))) 4))
+              (cg/c-for "j" 'i32 (u/i32-lit 0) (u/v-i32 "n") (u/i32-lit 1)
+                (list (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "op") (u/i32-to-u64 (u/v-i32 "j")) 4)
+                               (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "d") (u/i32-to-u64 (u/v-i32 "j")) 4)))))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "op") (u/i32-to-u64 (u/v-i32 "n")) 4) (u/v-i32 "bon"))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "nout") (u/u32-to-u64 bv) 4) (u/i32-add (u/v-i32 "n") (u/i32-lit 1)))
+              (cg/c-let "prv" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "sp_cur") (u/u32-to-u64 bv) 4)))
+              (cg/c-if (cg/c-cmp 'ne 'i32 (u/v-i32 "n") (u/i32-lit 0))
+                (list (cg/c-set "prv" 'i32 (cg/c-ld 'i32 'global (u/ptr-off (u/v-u64 "d") (u/i32-to-u64 (u/i32-sub (u/v-i32 "n") (u/i32-lit 1))) 4)))) nil)
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "sp_prev") (u/u32-to-u64 bv) 4) (u/v-i32 "prv"))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "sp_cur") (u/u32-to-u64 bv) 4) (u/v-i32 "bon"))
+              (cg/c-let "np" 'i32 (u/i32-add (u/i32-add (u/v-i32 "pos") (u/v-i32 "n")) (u/i32-lit 1)))
+              (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "sp_pos") (u/u32-to-u64 bv) 4) (u/v-i32 "np"))
+              (cg/c-if (cg/c-cmp 'ge 'i32 (u/i32-add (u/i32-add (u/v-i32 "np") (u/u32-to-i32 K)) (u/i32-lit 1)) (u/v-i32 "cap"))
+                (list (cg/c-st 'global 'i32 (u/ptr-off (u/v-u64 "active") (u/u32-to-u64 bv) 4) (u/i32-lit 0))) nil)
+              (cg/c-let "st0" 'u64 (u/ptr-off (u/v-u64 "stats") (u/u32-to-u64 (u/u32-shl bv (u/u32-lit 1))) 4))
+              (cg/c-let "st1" 'u64 (u/ptr-off (u/v-u64 "stats") (u/u32-to-u64 (u/u32-add (u/u32-shl bv (u/u32-lit 1)) (u/u32-lit 1))) 4))
+              (cg/c-st 'global 'u32 (u/v-u64 "st0") (u/u32-add (cg/c-ld 'u32 'global (u/v-u64 "st0")) (u/i32-to-u32 (u/v-i32 "n"))))
+              (cg/c-st 'global 'u32 (u/v-u64 "st1") (u/u32-add (cg/c-ld 'u32 'global (u/v-u64 "st1")) K)))
+            nil))))))
