@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-provenance test-moe bench-moe
+.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-tv test-tv verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg test-os-uk-web verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs record-bench-history check-bench-regressions sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-lean-extraction check-pre-push install-hooks check-perf-guard check-perf-guard-quick check-perf-guard-diff score-tradeoff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-ml-train test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-tv-x86 test-tv-x86 verify-tv-validators verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel test-pgo verify-otel verify-train verify-vlm verify-moe verify-dw-gpu verify-provenance test-moe bench-moe
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -2039,6 +2039,50 @@ verify-uri-checked: build/alien-compiler build/alien build/alien-lean build/alie
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/uri_checked/UriCheckedProof.lean; \
 	./bench/verify/uri_checked/test-uri-mutants.aln --lean "$$LEAN_BIN" --jobs $(URI_MUTANT_JOBS)
 
+# Checked RFC 7468 PEM armor & non-malleable RFC 4648 Base64 codec Lean 4.36.0 files (74-root mechanical alien-lean extraction + PEM proofs; referenced by verify-pem-checked).
+PEM_CHECKED_LEAN_FILES := bench/verify/pem_checked/PemCheckedExtracted.lean bench/verify/pem_checked/PemCheckedProof.lean
+
+# Verify lib/pem_checked Lean 4.36.0 proofs (zero-drift 74-root extraction + universal Base64 bijection/non-malleable trailing-bit/label-match/allowlist/flags/reused-meta/61-bit/cap-monotonicity/error-unchanged theorems + concrete witnesses + 73 real-production mutants).
+PEM_MUTANT_JOBS ?= 16
+verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	LEAN_BIN="$${LEAN_BIN:-}"; \
+	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
+		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
+	fi; \
+	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
+	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-pem-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
+	for req in $(PEM_CHECKED_LEAN_FILES) bench/verify/pem_checked/pem_roots.txt bench/verify/pem_checked/check-pem-extraction.aln bench/verify/pem_checked/test-pem-mutants.aln; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/pem_checked/check-pem-extraction.aln --check; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pem_checked/PemCheckedExtracted.lean; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/pem_checked/PemCheckedProof.lean; \
+	./bench/verify/pem_checked/test-pem-mutants.aln --lean "$$LEAN_BIN" --jobs $(PEM_MUTANT_JOBS)
+
+# Checked RFC 5280 X.509 v3 DER certificate anti-CVE codec Lean 4.36.0 files (125-root mechanical alien-lean extraction + X.509 proofs; referenced by verify-x509-checked).
+X509_CHECKED_LEAN_FILES := bench/verify/x509_checked/X509CheckedExtracted.lean bench/verify/x509_checked/X509CheckedProof.lean
+
+# Verify lib/x509_checked Lean 4.36.0 proofs (zero-drift 125-root extraction + universal DER non-malleability/no-constructed-primitives/reserved-0x0F/schema-less-DER-primitives-T61-diacritic-BMP-Universal-ENUMERATED-REL-OID-Numeric/alg-substitution/strict-Name-RDN-SET-order-UTF8/version-gating/serial-20B/validity-calendar/canonical-KeyUsage-bits-0..8/pathLen-keyCertSign/4-validated-critical-exts/deep-DER-SAN-CVE-2009-2408/61-bit theorems + concrete witnesses + 102 real-production mutants).
+X509_MUTANT_JOBS ?= 16
+verify-x509-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	LEAN_BIN="$${LEAN_BIN:-}"; \
+	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
+		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
+	fi; \
+	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
+	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	"$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)' || { echo "ERROR: verify-x509-checked requires Lean 4.36.0, found $$("$$LEAN_BIN" --version)" >&2; exit 1; }; \
+	for req in $(X509_CHECKED_LEAN_FILES) bench/verify/x509_checked/x509_roots.txt bench/verify/x509_checked/check-x509-extraction.aln bench/verify/x509_checked/test-x509-mutants.aln; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/x509_checked/check-x509-extraction.aln --check; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/x509_checked/X509CheckedExtracted.lean; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/x509_checked/X509CheckedProof.lean; \
+	./bench/verify/x509_checked/test-x509-mutants.aln --lean "$$LEAN_BIN" --jobs $(X509_MUTANT_JOBS)
+
 # Alien TV Stage-3 x86-64 subset semantics & packed ELF64 Lean 4.36.0 files (referenced by verify-tv-x86 and check-test-hygiene).
 TV_X86_LEAN_FILES := bench/verify/tv/x86/X64Syntax.lean bench/verify/tv/x86/X64Decode.lean \
 	bench/verify/tv/x86/X64Encode.lean bench/verify/tv/x86/X64Sem.lean \
@@ -2895,7 +2939,7 @@ check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync check-diffusion
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
 	@set -eu; _miss=""; \
 	for _t in as ld objdump qemu-aarch64 node; do \
 		PATH="$$PATH:$$HOME/bin:/usr/local/bin" command -v "$$_t" >/dev/null 2>&1 || _miss="$$_miss $$_t"; \
@@ -3190,7 +3234,7 @@ verify-provenance: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \
 	build/alien-run --lib-dir lib tests/lean_provenance_test.aln
 
-verify: all verify-acr verify-tv verify-ml verify-moe verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm verify-dw-gpu verify-provenance
+verify: all verify-acr verify-tv verify-ml verify-moe verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm verify-dw-gpu verify-provenance
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

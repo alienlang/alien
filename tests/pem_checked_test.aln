@@ -1,0 +1,234 @@
+;;; tests/pem_checked_test.aln -- RFC 7468 strict PEM armor, non-malleable RFC 4648
+;;; Standard Base64, streaming zero-alloc DER decoder, canonical 64-col LF PEM encoder,
+;;; 61-bit overflow, multi-PEM chaining, and Wasm32/AArch64/O2 test suite
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import result :as res)
+(import pem_checked :as pem)
+
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+(def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+(def- u8-seq-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (u8-seq-loop (u8-vec-set out i (fxmod (fx+ (fx* i 37) 13) 256)) (fx+ i 1) n)))
+
+(def- val ((s str) (flags i64) (mask i64)) -> i64
+  (let ((b (u8-str s))) (pem/pem-validate b 0 (u8-vec-len b) flags mask 65536 65536)))
+
+(def- b64-bijection-loop ((v i64)) -> bool
+  (cond
+    ((fx>= v 64) t)
+    ((not (fx= (pem/b64-std-val (pem/b64-std-char v)) v)) nil)
+    (t (b64-bijection-loop (fx+ v 1)))))
+
+(def- test-b64-and-labels () -> bool
+  (and
+    (b64-bijection-loop 0)
+    (fx= (pem/b64-std-val 61) -1) (fx= (pem/b64-std-val 45) -1) (fx= (pem/b64-std-val 95) -1)
+    (fx= (pem/b64-std-val 32) -1) (fx= (pem/b64-std-val 9) -1) (fx= (pem/b64-std-char -1) 0)
+    (fx= (pem/b64-std-char 64) 0)
+    (pem/b64-pad-bits-ok? 1 0) (pem/b64-pad-bits-ok? 1 60) (not (pem/b64-pad-bits-ok? 1 1))
+    (pem/b64-pad-bits-ok? 2 0) (pem/b64-pad-bits-ok? 2 48) (not (pem/b64-pad-bits-ok? 2 4))
+    ;; Label syntax & all 9 canonical label IDs
+    (fx= (pem/pem-classify-label (u8-str "CERTIFICATE") 0 11) 1)
+    (fx= (pem/pem-classify-label (u8-str "PRIVATE KEY") 0 11) 2)
+    (fx= (pem/pem-classify-label (u8-str "PUBLIC KEY") 0 10) 3)
+    (fx= (pem/pem-classify-label (u8-str "CERTIFICATE REQUEST") 0 19) 4)
+    (fx= (pem/pem-classify-label (u8-str "X509 CRL") 0 8) 5)
+    (fx= (pem/pem-classify-label (u8-str "ENCRYPTED PRIVATE KEY") 0 21) 6)
+    (fx= (pem/pem-classify-label (u8-str "RSA PRIVATE KEY") 0 15) 7)
+    (fx= (pem/pem-classify-label (u8-str "EC PRIVATE KEY") 0 14) 8)
+    (fx= (pem/pem-classify-label (u8-str "PKCS7") 0 5) 9)
+    (fx= (pem/pem-classify-label (u8-str "A-B") 0 3) 9)
+    (pem/pem-label-valid? (u8-str "A-B") 0 3)
+    (pem/pem-label-valid? (u8-str "X-509 CERT") 0 10)
+    (not (pem/pem-label-valid? (u8-str "") 0 0))
+    (not (pem/pem-label-valid? (u8-str " CERT") 0 5))
+    (not (pem/pem-label-valid? (u8-str "CERT ") 0 5))
+    (not (pem/pem-label-valid? (u8-str "A  B") 0 4))
+    (not (pem/pem-label-valid? (u8-str "cert") 0 4))
+    (not (pem/pem-label-valid? (u8-str "--") 0 2))
+    (not (pem/pem-label-valid? (u8-str "-A") 0 2))
+    (not (pem/pem-label-valid? (u8-str "A-") 0 2))
+    (not (pem/pem-label-valid? (u8-str "A--B") 0 4))
+    (not (pem/pem-label-valid? (u8-str "A -B") 0 4))
+    (not (pem/pem-label-valid? (u8-str "A- B") 0 4))
+    (not (pem/pem-label-valid? (u8-str "A:B") 0 3))
+    (pem/pem-flags-valid? 0) (pem/pem-flags-valid? 15)
+    (not (pem/pem-flags-valid? -1)) (not (pem/pem-flags-valid? 16))
+    (fx= (pem/pem-label-mask 1) 1) (fx= (pem/pem-label-mask 9) 256) (fx= (pem/pem-label-mask 10) 0)
+    (pem/pem-label-allowed? 511 1) (pem/pem-label-allowed? 511 9) (not (pem/pem-label-allowed? -1 1))))
+
+(def- check-max-pem-mono ((buf u8-vec) (mp i64) (n i64)) -> bool
+  (cond
+    ((fx>= mp n) t)
+    ((not (fx= (pem/pem-validate buf 0 n 2 511 mp 1000) -13)) nil)
+    (t (check-max-pem-mono buf (fx+ mp 1) n))))
+
+(def- test-all-13-errors () -> bool
+  (let ((ok-pem "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
+        (nul-pem (u8-of (list 45 45 45 45 45 66 69 71 73 78 32 67 69 82 84 45 45 45 45 45 10
+                              65 81 0 68 10 45 45 45 45 45 69 78 68 32 67 69 82 84 45 45 45 45 45 10)))
+        (cr-pem (u8-of (list 45 45 45 45 45 66 69 71 73 78 32 67 69 82 84 45 45 45 45 45 13
+                             65 81 73 68 10 45 45 45 45 45 69 78 68 32 67 69 82 84 45 45 45 45 45 10)))
+        (crlf-pem (u8-str "-----BEGIN CERTIFICATE-----\r\nAQID\r\n-----END CERTIFICATE-----\r\n"))
+        (line68 "-----BEGIN CERTIFICATE-----\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n-----END CERTIFICATE-----\n"))
+    (and
+      ;; -1 bad bounds/flags/caps/undersized meta
+      (fx= (val ok-pem -1 511) -1) (fx= (val ok-pem 16 511) -1)
+      (fx= (pem/pem-validate (u8-str ok-pem) -1 10 0 511 100 100) -1)
+      (fx= (pem/pem-validate (u8-str ok-pem) 10 5 0 511 100 100) -1)
+      (fx= (pem/pem-validate (u8-str ok-pem) 0 10 0 511 -1 100) -1)
+      (fx= (pem/pem-validate (u8-str ok-pem) 0 10 0 511 100 -1) -1)
+      (fx= (pem/pem-meta-rc (pem/pem-validate-into (u8-str ok-pem) 0 (len ok-pem) 0 511 100 100 (i64-vec-make 4 0))) -1)
+      ;; -2 unexpected EOF / missing BEGIN or END
+      (fx= (val "" 0 511) -2) (fx= (val "hello\nworld\n" 1 511) -2)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQID\n" 0 511) -2)
+      ;; -3 disallowed pre-encapsulation text (anti-smuggling)
+      (fx= (val (cat "Comment\n" ok-pem) 0 511) -3)
+      (fx= (val (cat "\n" ok-pem) 0 511) -3)
+      (fx> (val (cat "Comment line\n" ok-pem) 1 511) 0)
+      ;; -4 bare CR, CRLF under LF-only (4), NUL/CTL everywhere
+      (fx= (pem/pem-validate nul-pem 0 (u8-vec-len nul-pem) 0 511 4096 4096) -4)
+      (fx= (pem/pem-validate cr-pem 0 (u8-vec-len cr-pem) 0 511 4096 4096) -4)
+      (fx> (pem/pem-validate crlf-pem 0 (u8-vec-len crlf-pem) 0 511 4096 4096) 0)
+      (fx= (pem/pem-validate crlf-pem 0 (u8-vec-len crlf-pem) 4 511 4096 4096) -4)
+      ;; -5 bad BEGIN boundary / label (interior single hyphen allowed, edge/consecutive rejected)
+      (fx= (val "-----BEGIN -----\nAQID\n-----END -----\n" 0 511) -5)
+      (fx= (val "-----BEGIN cert-----\nAQID\n-----END cert-----\n" 0 511) -5)
+      (fx= (val "-----BEGIN -- -----\nAQID\n-----END -- -----\n" 0 511) -5)
+      (fx= (val "-----BEGIN -A-----\nAQID\n-----END -A-----\n" 0 511) -5)
+      (fx= (val "-----BEGIN A-----\nAQID\n-----END A-----\n" 0 511) 39)
+      (fx= (val "-----BEGIN A------\nAQID\n-----END A------\n" 0 511) -5)
+      (fx= (val "-----BEGIN A -B-----\nAQID\n-----END A -B-----\n" 0 511) -5)
+      (fx= (val "-----BEGIN A-B-----\nAQID\n-----END A-B-----\n" 0 511) 43)
+      (fx= (val "-----BEGIN CERTIFICATE----- \nAQID\n-----END CERTIFICATE-----\n" 0 511) -5)
+      (fx= (val "-----BEGIN CERTIFICATE----\nAQID\n-----END CERTIFICATE-----\n" 0 511) -5)
+      ;; -6 bad END boundary, -7 label mismatch, -8 disallowed label mask
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE----\n" 0 511) -6)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE----- \n" 0 511) -6)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQID\n-----END PRIVATE KEY-----\n" 0 511) -7)
+      (fx= (val ok-pem 0 2) -8)
+      ;; -9 bad Base64 char (incl space/tab), empty body, bad framing, bad padding
+      (fx= (val "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n" 0 511) -9)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQI \n-----END CERTIFICATE-----\n" 0 511) -9)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQI\t\n-----END CERTIFICATE-----\n" 0 511) -9)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAQI\n-----END CERTIFICATE-----\n" 0 511) -9)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nA===\n-----END CERTIFICATE-----\n" 0 511) -9)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAA==\nAAAA\n-----END CERTIFICATE-----\n" 0 511) -9)
+      ;; -10 non-malleable non-zero trailing pad bits
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAB==\n-----END CERTIFICATE-----\n" 0 511) -10)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAAB=\n-----END CERTIFICATE-----\n" 0 511) -10)
+      (fx> (val "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n" 0 511) 0)
+      (fx> (val "-----BEGIN CERTIFICATE-----\nAAA=\n-----END CERTIFICATE-----\n" 0 511) 0)
+      ;; -11 non-canonical 64-col line length under FLAG-REQUIRE-CANONICAL-64 (8)
+      (fx= (val line68 8 511) -11) (fx> (val line68 0 511) 0)
+      (fx= (val "-----BEGIN CERTIFICATE-----\nAAAA\nBBBB\n-----END CERTIFICATE-----\n" 8 511) -11)
+      ;; -12 trailing post-text without FLAG-ALLOW-POST-TEXT (2)
+      (fx= (val (cat ok-pem "trailing") 0 511) -12)
+      (fx= (val (cat ok-pem "trailing") 2 511) (len ok-pem))
+      ;; -13 max-pem / max-der caps (including FLAG-ALLOW-POST-TEXT=2 splitting -----END)
+      (fx= (pem/pem-validate (u8-str ok-pem) 0 (len ok-pem) 0 511 10 100) -13)
+      (fx= (pem/pem-validate (u8-str ok-pem) 0 (len ok-pem) 0 511 1000 2) -13)
+      (check-max-pem-mono (u8-str ok-pem) 0 (len ok-pem))
+      (fx= (pem/pem-validate (u8-str ok-pem) 0 (len ok-pem) 2 511 (len ok-pem) 1000) (len ok-pem))
+      (pem/pem-valid? (u8-str ok-pem) 0 (len ok-pem) 12 511 1000 3)
+      (res/ok-p (pem/pem-validate-checked (u8-str ok-pem) 0 (len ok-pem) 12 511 1000 3))
+      (res/err-p (pem/pem-validate-checked (u8-str ok-pem) 0 (len ok-pem) 12 2 1000 3)))))
+
+(def- spin-validate ((i i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= i 1000)
+    meta
+    (spin-validate (fx+ i 1) buf (pem/pem-validate-into buf 0 (u8-vec-len buf) 12 511 4096 4096 meta))))
+
+(def- roundtrip-len? ((lbl u8-vec) (n i64)) -> bool
+  (let* ((der (u8-seq-loop (u8-vec-make n 0) 0 n))
+         (enc-r (pem/pem-encode-checked lbl der 0 n))
+         (enc (if (res/ok-p enc-r) (res/ok-val enc-r) (u8-of nil)))
+         (dec-r (pem/pem-decode-checked enc 0 (u8-vec-len enc) 12 511 65536 65536)))
+    (and (res/ok-p enc-r)
+         (fx= (u8-vec-len enc) (pem/pem-encode-size (u8-vec-len lbl) n))
+         (fx= (pem/pem-validate enc 0 (u8-vec-len enc) 12 511 65536 65536) (u8-vec-len enc))
+         (res/ok-p dec-r)
+         (u8-eq? (res/ok-val dec-r) der))))
+
+(def- test-chain-decode-encode-overflow () -> bool
+  (let* ((lbl1 (u8-str "CERTIFICATE"))
+         (lbl2 (u8-str "PRIVATE KEY"))
+         (p1-s "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n")
+         (p2-s "-----BEGIN PRIVATE KEY-----\nBAUGBw==\n-----END PRIVATE KEY-----\n")
+         (chain (u8-str (cat p1-s p2-s)))
+         ((m0 !i64-vec) (pem/pem-validate-into chain 0 (u8-vec-len chain) 2 511 4096 4096 (pem/pem-meta-new)))
+         (next1 (pem/pem-meta-rc m0))
+         (lid1 (i64-vec-ref m0 1)) (der1 (i64-vec-ref m0 6))
+         ((m1 !i64-vec) (pem/pem-validate-into chain next1 (u8-vec-len chain) 2 511 4096 4096 m0))
+         (next2 (pem/pem-meta-rc m1))
+         (lid2 (i64-vec-ref m1 1)) (der2 (i64-vec-ref m1 6))
+         ;; Reused meta spin + error clears stale slots
+         ((m2 !i64-vec) (spin-validate 0 (u8-str p1-s) m1))
+         (rc2 (pem/pem-meta-rc m2))
+         ((m3 !i64-vec) (pem/pem-validate-into (u8-str "bad") 0 3 0 511 4096 4096 m2))
+         (err-rc (pem/pem-meta-rc m3)) (err-s6 (i64-vec-ref m3 6))
+         ;; Streaming pem-decode-into exact recovery + dst untouched on genuine bad-pad (-10) / undersize
+         (d1 (pem/pem-decode-into chain 0 (u8-vec-len chain) 2 511 4096 4096 (u8-vec-make 3 99) 0))
+         (d2 (pem/pem-decode-into chain next1 (u8-vec-len chain) 2 511 4096 4096 (u8-vec-make 4 99) 0))
+         (bad-pad-b (u8-str "-----BEGIN CERTIFICATE-----\nAB==\n-----END CERTIFICATE-----\n"))
+         (bad-pad-rc (pem/pem-decode-check bad-pad-b 0 (u8-vec-len bad-pad-b) 0 511 4096 4096 4 0))
+         (d-untouch (pem/pem-decode-into bad-pad-b 0 (u8-vec-len bad-pad-b) 0 511 4096 4096 (u8-vec-make 4 77) 0))
+         (d-small (pem/pem-decode-into (u8-str p1-s) 0 (len p1-s) 0 511 4096 4096 (u8-vec-make 2 88) 0))
+         (e-untouch (pem/pem-encode-into (u8-str "bad") (u8-of (list 1)) 0 1 (u8-vec-make 4 55) 0))
+         (hyphen-m (pem/pem-validate-into (u8-str "-----BEGIN A-B-----\nAQID\n-----END A-B-----\n")
+                                          0 43 0 511 4096 4096 (pem/pem-meta-new))))
+    (and
+      (fx= next1 (len p1-s)) (fx= lid1 1) (fx= der1 3)
+      (fx= next2 (u8-vec-len chain)) (fx= lid2 2) (fx= der2 4)
+      (fx= rc2 (len p1-s)) (fx= err-rc -3) (fx= err-s6 -1)
+      (fx= (pem/pem-meta-rc hyphen-m) 43) (fx= (i64-vec-ref hyphen-m 1) 9)
+      (fx= bad-pad-rc -10)
+      (u8-eq? d1 (u8-of (list 1 2 3)))
+      (u8-eq? d2 (u8-of (list 4 5 6 7)))
+      (u8-eq? d-untouch (u8-of (list 77 77 77 77)))
+      (u8-eq? d-small (u8-of (list 88 88)))
+      (u8-eq? e-untouch (u8-of (list 55 55 55 55)))
+      ;; Canonical 64-col encode -> validate(flags=12) -> decode roundtrips across pad & line boundaries
+      (roundtrip-len? lbl1 1) (roundtrip-len? lbl1 2) (roundtrip-len? lbl1 3)
+      (roundtrip-len? lbl1 47) (roundtrip-len? lbl1 48) (roundtrip-len? lbl1 49)
+      (roundtrip-len? lbl2 100)
+      (roundtrip-len? (u8-str "A-B") 5)
+      ;; 61-bit fixnum boundary overflow checks (`max-fixnum = 1152921504606846975`, zero crash)
+      (fx= (pem/b64-decoded-len 1152921504606846972 0) 864691128455135229)
+      (fx= (pem/b64-decoded-len 1152921504606846972 2) 864691128455135227)
+      (fx= (pem/b64-decoded-len 1152921504606846975 0) -1)
+      (fx= (pem/b64-decoded-len 0 0) -1) (fx= (pem/b64-decoded-len 4 3) -1)
+      (fx= (pem/pem-encode-size 11 851388188017363878) 1152921504606846973)
+      (fx= (pem/pem-encode-size 11 851388188017363879) -1)
+      (fx= (pem/pem-encode-size 11 1152921504606846975) -1)
+      (fx= (pem/pem-encode-size 0 10) -1) (fx= (pem/pem-encode-size 65 10) -1)
+      (fx= (pem/pem-encode-size 11 0) -1))))
+
+(def main () -> str
+  (cond
+    ((not (test-b64-and-labels)) (error "pem_checked_test: b64/labels failed"))
+    ((not (test-all-13-errors)) (error "pem_checked_test: all 13 errors failed"))
+    ((not (test-chain-decode-encode-overflow)) (error "pem_checked_test: chain/decode/encode/overflow failed"))
+    (t "PEM_CHECKED_OK ALL_TESTS_PASSED")))

@@ -205,7 +205,17 @@
       (list "bench/verify/uri_checked/UriCheckedExtracted.lean")
       (list "lib/uri_checked.aln" "bench/verify/uri_checked/uri_roots.txt")
       (list "bench/verify/uri_checked/UriCheckedProof.lean")
-      "./bench/verify/uri_checked/check-uri-extraction.aln --update")))
+      "./bench/verify/uri_checked/check-uri-extraction.aln --update")
+    (script-entry "pem-checked" "bench/verify/pem_checked/check-pem-extraction.aln" (list "--check")
+      (list "bench/verify/pem_checked/PemCheckedExtracted.lean")
+      (list "lib/pem_checked.aln" "bench/verify/pem_checked/pem_roots.txt")
+      (list "bench/verify/pem_checked/PemCheckedProof.lean")
+      "./bench/verify/pem_checked/check-pem-extraction.aln --update")
+    (script-entry "x509-checked" "bench/verify/x509_checked/check-x509-extraction.aln" (list "--check")
+      (list "bench/verify/x509_checked/X509CheckedExtracted.lean")
+      (list "lib/x509_checked.aln" "bench/verify/x509_checked/x509_roots.txt")
+      (list "bench/verify/x509_checked/X509CheckedProof.lean")
+      "./bench/verify/x509_checked/check-x509-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
