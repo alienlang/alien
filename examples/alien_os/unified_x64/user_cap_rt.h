@@ -8,64 +8,36 @@
 typedef uint16_t u16;
 #define sys5(n, a, b, c, d, e) sys6((n), (a), (b), (c), (d), (e))
 
-static inline void u_memset(void *dst, u8 val, size_t n) {
-    u8 *p = (u8 *)dst;
-    for (size_t i = 0; i < n; ++i) p[i] = val;
-}
-static inline void u_memcpy(void *dst, const void *src, size_t n) {
-    u8 *d = (u8 *)dst;
-    const u8 *s = (const u8 *)src;
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
-}
-static inline int u_memeq(const void *a, const void *b, size_t n) {
-    const u8 *x = (const u8 *)a, *y = (const u8 *)b;
-    u8 diff = 0;
-    for (size_t i = 0; i < n; ++i) diff |= (u8)(x[i] ^ y[i]);
-    return diff == 0;
-}
-static inline uint16_t u_g16(const u8 *p, size_t o) { return (uint16_t)(p[o] | ((uint16_t)p[o + 1] << 8)); }
-static inline u32 u_g32(const u8 *p, size_t o) {
-    return (u32)p[o] | ((u32)p[o + 1] << 8) | ((u32)p[o + 2] << 16) | ((u32)p[o + 3] << 24);
-}
-static inline u64 u_g64(const u8 *p, size_t o) { return (u64)u_g32(p, o) | ((u64)u_g32(p, o + 4) << 32); }
-static inline void u_p16(u8 *p, size_t o, uint16_t v) {
-    p[o] = (u8)(v & 0xff);
-    p[o + 1] = (u8)(v >> 8);
-}
-static inline void u_p32(u8 *p, size_t o, u32 v) {
-    p[o] = (u8)(v & 0xff);
-    p[o + 1] = (u8)((v >> 8) & 0xff);
-    p[o + 2] = (u8)((v >> 16) & 0xff);
-    p[o + 3] = (u8)(v >> 24);
-}
-static inline void u_p64(u8 *p, size_t o, u64 v) {
-    u_p32(p, o, (u32)v);
-    u_p32(p, o + 4, (u32)(v >> 32));
-}
+extern i64 uapp2_mem_op(u8 *a, i64 al, const u8 *b, i64 bl, i64 op_arg);
+static inline void u_memset(void *d, u8 v, size_t n) { (void)uapp2_mem_op((u8 *)d, (i64)n, 0, 0, (i64)((u64)v << 8)); }
+static inline void u_memcpy(void *d, const void *s, size_t n) { (void)uapp2_mem_op((u8 *)d, (i64)n, (const u8 *)s, (i64)n, 1); }
+static inline int u_memeq(const void *a, const void *b, size_t n) { return (int)uapp2_mem_op((u8 *)a, (i64)n, (const u8 *)b, (i64)n, 2); }
+static inline uint16_t u_g16(const u8 *p, size_t o) { uint16_t v; u_memcpy(&v, p + o, 2); return v; }
+static inline u32 u_g32(const u8 *p, size_t o) { u32 v; u_memcpy(&v, p + o, 4); return v; }
+static inline u64 u_g64(const u8 *p, size_t o) { u64 v; u_memcpy(&v, p + o, 8); return v; }
+static inline void u_p16(u8 *p, size_t o, uint16_t v) { u_memcpy(p + o, &v, 2); }
+static inline void u_p32(u8 *p, size_t o, u32 v) { u_memcpy(p + o, &v, 4); }
+static inline void u_p64(u8 *p, size_t o, u64 v) { u_memcpy(p + o, &v, 8); }
 
+/* Generic Ring-3 SYSCALL returning RAX and optional secondary output in RDX. */
+static inline i64 cap_sys_rdx(i64 nr, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 *out_rdx) {
+    register u64 r10 __asm__("r10") = d;
+    register u64 r8 __asm__("r8") = e;
+    register u64 r9 __asm__("r9") = f;
+    u64 rdx = c;
+    i64 ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret), "+d"(rdx), "+r"(r8), "+r"(r9)
+                     : "a"(nr), "D"(a), "S"(b), "r"(r10)
+                     : "rcx", "r11", "memory");
+    if (out_rdx) *out_rdx = rdx;
+    return ret;
+}
 static inline i64 cap_sys_send(u64 cap, u64 msg, u64 page_va, u64 rtok, u64 *out_tok) {
-    register u64 r10 __asm__("r10") = rtok;
-    u64 rdx = page_va;
-    i64 ret;
-    __asm__ volatile("syscall"
-                     : "=a"(ret), "+d"(rdx)
-                     : "a"((i64)SYS_IPC_SEND_MOVE), "D"(cap), "S"(msg), "r"(r10)
-                     : "rcx", "r11", "r8", "r9", "memory");
-    if (out_tok) *out_tok = rdx;
-    return ret;
+    return cap_sys_rdx((i64)SYS_IPC_SEND_MOVE, cap, msg, page_va, rtok, 0, 0, out_tok);
 }
-
-/* SYS_IPC_SEND_MOVE carrying a Files reply policy descriptor in R8 (interpreted by the kernel for Files replies only). */
 static inline i64 cap_sys_send_desc(u64 cap, u64 msg, u64 page_va, u64 rtok, u64 desc) {
-    register u64 r10 __asm__("r10") = rtok;
-    register u64 r8 __asm__("r8") = desc;
-    u64 rdx = page_va;
-    i64 ret;
-    __asm__ volatile("syscall"
-                     : "=a"(ret), "+d"(rdx), "+r"(r8)
-                     : "a"((i64)SYS_IPC_SEND_MOVE), "D"(cap), "S"(msg), "r"(r10)
-                     : "rcx", "r11", "r9", "memory");
-    return ret;
+    return cap_sys_rdx((i64)SYS_IPC_SEND_MOVE, cap, msg, page_va, rtok, desc, 0, 0);
 }
 
 static inline i64 cap_sys_recv(int wait, u64 *out_rdx, u64 *out_page, u64 *out_src_gen, u64 *out_rtok) {
@@ -109,35 +81,18 @@ static inline i64 cap_sys_recv(int wait, u64 *out_rdx, u64 *out_page, u64 *out_s
 #define BOOT_COMMITTED_REPAIR 3u
 
 static inline i64 cap_sys_floor(u64 cap, u64 op, u64 *out_outcome) {
-    u64 rdx = 0;
-    i64 ret;
-    __asm__ volatile("syscall"
-                     : "=a"(ret), "+d"(rdx)
-                     : "a"((i64)SYS_FLOOR_OP), "D"(cap), "S"(op)
-                     : "rcx", "r11", "r8", "r9", "r10", "memory");
-    if (out_outcome) *out_outcome = rdx;
-    return ret;
+    return cap_sys_rdx((i64)SYS_FLOOR_OP, cap, op, 0, 0, 0, 0, out_outcome);
 }
-
 static inline i64 cap_sys_keystore(u64 ks_cap, u64 op, u64 buf_va, u64 buf_len, u64 *out_outcome) {
-    register u64 r10 __asm__("r10") = 0;
-    register u64 r8 __asm__("r8") = buf_va;
-    register u64 r9 __asm__("r9") = buf_len;
-    u64 rdx = 0;
-    i64 ret;
-    __asm__ volatile("syscall"
-                     : "=a"(ret), "+d"(rdx)
-                     : "a"((i64)SYS_KEYSTORE_OP), "D"(ks_cap), "S"(op), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
-    if (out_outcome) *out_outcome = rdx;
-    return ret;
+    return cap_sys_rdx((i64)SYS_KEYSTORE_OP, ks_cap, op, 0, 0, buf_va, buf_len, out_outcome);
 }
 
 /* Freestanding Typed Alien-S Ring-3 service utility leaves (capstone_uapp_leaves.aln). */
 _Static_assert(sizeof(struct cap_ipc_env) == 72 && sizeof(struct dom_ident_out) == 136 &&
                    offsetof(struct dom_ident_out, dep_count) == 32 && offsetof(struct dom_ident_out, deps) == 40 &&
                    sizeof(struct svc_ready_obs) == 104 && offsetof(struct svc_ready_obs, deps) == 8 &&
-                   U_HEAP == 0x40100000ull && U_DMA == 0x40190000ull &&
+                   U_HEAP == 0x40100000ull && U_HEAP_END == 0x40180000ull && U_MOVE == 0x40180000ull &&
+                   U_MOVE_END == 0x40190000ull && U_DMA == 0x40190000ull && U_DMA_END == 0x401a0000ull &&
                    SYS_MEM_ALLOC_PAGES == 0 && SYS_MEM_UNMAP == 1 && SYS_DMA_ALLOC_PINNED == 2 &&
                    SYS_CAP_INSPECT == 5 && SYS_IRQ_REGISTER == 11 && SYS_IRQ_ACK == 12 &&
                    SYS_CLOCK_NS == 13 && SYS_YIELD == 14 && SYS_CONSOLE_WRITE == 15 &&
@@ -148,80 +103,33 @@ _Static_assert(sizeof(struct cap_ipc_env) == 72 && sizeof(struct dom_ident_out) 
                    DOM_BLK_DRV == 40u && DOM_NIC_DRV == 46u,
                "Ring-3 ABI constants mismatch with capstone_uapp/usvc/disp_leaves.aln");
 typedef i64 (*uapp_step_fn)(u8 *st, i64 sl, u8 *io, i64 il, u8 *mem, i64 ml);
+extern i64 uapp2_rt_guard(u8 *io, i64 il, u8 *meta, i64 ml);
 
-/* Fail-closed Ring-3 pointer allowlist: state buffer, U_HEAP, U_DMA, or kernel-received U_MOVE slot. */
-static inline int uapp_range_ok(uintptr_t addr, size_t n, uintptr_t st_base, size_t st_len, u32 rx_mask) {
-    if (n == 0) return 1;
-    if (addr + n < addr) return 0;
-    if (addr >= st_base && addr <= st_base + st_len && n <= (st_base + st_len) - addr) return 1;
-    if (addr >= (uintptr_t)U_HEAP && addr < (uintptr_t)U_HEAP_END && n <= (uintptr_t)U_HEAP_END - addr) return 1;
-    if (addr >= (uintptr_t)U_DMA && addr < (uintptr_t)U_DMA_END && n <= (uintptr_t)U_DMA_END - addr) return 1;
-    if (addr >= (uintptr_t)U_MOVE && addr < (uintptr_t)U_MOVE_END) {
-        u32 slot = (u32)((addr - (uintptr_t)U_MOVE) >> 12);
-        uintptr_t slot_end = (uintptr_t)U_MOVE + ((uintptr_t)(slot + 1u) << 12);
-        if (slot < 16u && (rx_mask & (1u << slot)) != 0u && n <= slot_end - addr) return 1;
-    }
-    return 0;
-}
-
-/* Shared Ring-3 effect-handler trampoline driving MIR-verified Typed Alien-S service state machines. */
+/* Shared Ring-3 effect-handler trampoline driving MIR-verified Typed Alien-S service state machines
+ * with fail-closed pointer/rx_mask validation in Typed Alien-S (capstone_uapp2_leaves.aln). */
 static inline i64 uapp_run_machine(uapp_step_fn step, u8 *st, i64 sl, u64 a0, u64 a1, u64 a2) {
-    u64 io[16] = {a0, a1, a2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    u32 rx_mask = 0;
-    uintptr_t st_base = (uintptr_t)st;
-    size_t st_len = sl > 0 ? (size_t)sl : 0;
+    u64 io[16] = {a0, a1, a2}, meta[4] = {(u64)(uintptr_t)st, sl > 0 ? (u64)sl : 0, 0, 0};
     for (;;) {
-        u8 *mem = st;
-        i64 mlen = 0;
-        if (io[11] != 0) {
-            if ((i64)io[12] < 0 || !uapp_range_ok((uintptr_t)io[11], (size_t)io[12], st_base, st_len, rx_mask))
-                return AOS_EFAULT;
-            mem = (u8 *)(uintptr_t)io[11];
-            mlen = (i64)io[12];
-        }
-        i64 act = step(st, sl, (u8 *)io, sizeof io, mem, mlen);
+        meta[3] = 0;
+        if (!uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta)) return AOS_EFAULT;
+        i64 act = step(st, sl, (u8 *)io, sizeof io, io[11] ? (u8 *)(uintptr_t)io[11] : st, io[11] ? (i64)io[12] : 0);
         if (act == 0) return (i64)io[0];
         if (act == 1) {
-            i64 r = sys6((i64)io[0], io[1], io[2], io[3], io[4], io[5]);
-            io[6] = (u64)r;
-            if ((i64)io[0] == SYS_MEM_UNMAP && r > 0 && (io[1] & 4095ull) == 0) {
-                u64 u_lo = io[1];
-                u64 u_hi = u_lo + ((u64)r << 12);
-                if (u_lo >= U_MOVE && u_lo < U_MOVE_END) {
-                    u32 base = (u32)((u_lo - U_MOVE) >> 12);
-                    for (i64 k = 0; k < r && base + (u32)k < 16u; ++k) rx_mask &= ~(1u << (base + (u32)k));
-                }
-                if (io[11] >= u_lo && io[11] < u_hi) {
-                    io[11] = 0;
-                    io[12] = 0;
-                }
-            }
-        } else if (act == 2) {
-            io[6] = (u64)cap_sys_send(io[0], io[1], io[2], io[3], &io[7]);
-        } else if (act == 3) {
-            i64 r = cap_sys_recv((int)io[0], &io[7], &io[8], &io[9], &io[10]);
-            io[6] = (u64)r;
-            if (r >= 0 && io[8] >= U_MOVE && io[8] < U_MOVE_END && (io[8] & 4095ull) == 0)
-                rx_mask |= (1u << (u32)((io[8] - U_MOVE) >> 12));
-        } else if (act == 4) {
-            io[6] = (u64)cap_sys_floor(io[0], io[1], &io[7]);
-        } else if (act == 5) {
-            io[6] = (u64)cap_sys_keystore(io[0], io[1], io[2], io[3], &io[7]);
-        } else if (act == 6) {
-            for (int p = 0; p < 512; ++p) __asm__ volatile("pause");
-            (void)sys0(SYS_YIELD);
-        } else if (act == 7) {
-            if (!uapp_range_ok((uintptr_t)io[0], (size_t)io[2], st_base, st_len, rx_mask) ||
-                !uapp_range_ok((uintptr_t)io[1], (size_t)io[2], st_base, st_len, rx_mask))
-                return AOS_EFAULT;
-            u_memcpy((void *)(uintptr_t)io[0], (const void *)(uintptr_t)io[1], (size_t)io[2]);
-        } else if (act == 8) {
-            if (!uapp_range_ok((uintptr_t)io[0], (size_t)io[2], st_base, st_len, rx_mask))
-                return AOS_EFAULT;
-            u_memset((void *)(uintptr_t)io[0], (u8)io[1], (size_t)io[2]);
-        } else if (act != 9) {
-            return AOS_EINVAL;
-        }
+            io[6] = (u64)sys6((i64)io[0], io[1], io[2], io[3], io[4], io[5]);
+            meta[3] = 1; (void)uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta);
+        } else if (act == 2) io[6] = (u64)cap_sys_send(io[0], io[1], io[2], io[3], &io[7]);
+        else if (act == 3) {
+            io[6] = (u64)cap_sys_recv((int)io[0], &io[7], &io[8], &io[9], &io[10]);
+            meta[3] = 3; (void)uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta);
+        } else if (act == 4) io[6] = (u64)cap_sys_floor(io[0], io[1], &io[7]);
+        else if (act == 5) io[6] = (u64)cap_sys_keystore(io[0], io[1], io[2], io[3], &io[7]);
+        else if (act == 6) { for (int p = 0; p < 512; ++p) __asm__ volatile("pause"); (void)sys0(SYS_YIELD); }
+        else if (act == 7 || act == 8) {
+            meta[3] = (u64)act;
+            if (!uapp2_rt_guard((u8 *)io, sizeof io, (u8 *)meta, sizeof meta)) return AOS_EFAULT;
+            if (act == 7) u_memcpy((void *)(uintptr_t)io[0], (const void *)(uintptr_t)io[1], (size_t)io[2]);
+            else u_memset((void *)(uintptr_t)io[0], (u8)io[1], (size_t)io[2]);
+        } else if (act != 9) return AOS_EINVAL;
     }
 }
 

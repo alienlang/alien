@@ -672,7 +672,42 @@
         (if (= kind 4) (return (call-leaf uprog_step_irqio st io mem)))
         (if (= kind 5) (return (call-leaf uprog_step_mover st io mem)))
         (if (= kind 6) (return (call-leaf uprog_step_rogue st io)))
-        (put-u64! io 0 98) (return 0)))))
+        (put-u64! io 0 98) (return 0)))
+
+    ;; Validates U_MOVE rx_mask updates (st[1256]=rx_mask, st[1264]=prev_act), validates io[11] memory
+    ;; selector into io[10] (0..3 static table, 4..19 U_MOVE slot, or returns 0 with io[0]=AOS_EFAULT),
+    ;; and validates act==3 console slice bounds before delegating to uprog_leaf_step.
+    (def uprog_leaf_run ((st (slice u8 mut)) (io (slice u8 mut)) (mem (slice u8 mut))) -> i64
+      (if (or (< (len st) 1280) (< (len io) 96)) (progn (put-u64! io 0 -14) (return 0)))
+      (let ((rx i64 (load-u64 st 1256)) (pa i64 (load-u64 st 1264)))
+        (if (= pa 1)
+          (let ((nr i64 (load-u64 io 0)) (va i64 (load-u64 io 8)) (r i64 (load-u64 io 48)))
+            (if (and (= nr 1) (> r 0) (= (bit-and va 4095) 0) (u>= va 1075314688) (u< va 1075380224))
+              (let ((base i64 (shr (- va 1075314688) 12)) (k i64 0))
+                (while (and (< k r) (< (+ base k) 16))
+                  (set! rx (bit-and rx (bit-xor (shl 1 (+ base k)) -1)))
+                  (set! k (+ k 1)))
+                (put-u64! st 1256 rx)
+                (let ((mva i64 (load-u64 io 88)))
+                  (if (and (u>= mva va) (u< mva (+ va (shl r 12)))) (put-u64! io 88 0)))))))
+        (if (= pa 2)
+          (let ((r i64 (load-u64 io 48)) (pg i64 (load-u64 io 64)))
+            (if (and (>= r 0) (u>= pg 1075314688) (u< pg 1075380224) (= (bit-and pg 4095) 0))
+              (progn (set! rx (bit-or rx (shl 1 (shr (- pg 1075314688) 12)))) (put-u64! st 1256 rx)))))
+        (let ((act i64 (call-leaf uprog_leaf_step st io mem)))
+          (put-u64! st 1264 act)
+          (let ((m i64 (load-u64 io 88)))
+            (if (u< m 4) (put-u64! io 80 m)
+              (if (and (u>= m 1075314688) (u< m 1075380224) (= (bit-and m 4095) 0))
+                (let ((sl i64 (shr (- m 1075314688) 12)))
+                  (if (or (>= sl 16) (= (bit-and rx (shl 1 sl)) 0)) (progn (put-u64! io 0 -14) (return 0)))
+                  (put-u64! io 80 (+ 4 sl)))
+                (progn (put-u64! io 0 -14) (return 0)))))
+          (if (and (= act 1) (= (load-u64 io 0) 1)) (put-u64! io 80 0))
+          (if (= act 3)
+            (let ((off i64 (load-u64 io 0)) (n i64 (load-u64 io 8)))
+              (if (or (u> off 1280) (u> n (- 1280 off))) (return 9))))
+          (return act))))))
 
 ;; Full Ring-3 Test Program Typed Alien-S leaf module (20 leaves).
 (def xa-uprog-mod-src ()

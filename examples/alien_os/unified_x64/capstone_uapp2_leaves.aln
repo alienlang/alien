@@ -1,0 +1,217 @@
+;;; AlienOS Capstone Ring-3 Files Service & Shared Ring-3 Guard Wave-22C Leaves (capstone_uapp2_leaves.aln).
+;;; Combined with capstone_uapp_leaves.aln via xa-uapp2-all-emit into .text.alien_uapp (cap_files.elf),
+;;; plus tiny 2-leaf shared Ring-3 pointer/rx_mask guard (xa-uapp-rt-emit into .text.alien_uapp_rt for
+;;; cap_{init,blk,display,alienpic,nic,probe,alienai}.elf). Preserves capstone_uapp_leaves.aln and
+;;; uapp_leaf_files_replay_check single-source & intact. Dual-arch --strict-unpriv, 0 SIMD/x87, <= 6 ABI words.
+
+;; Shared Ring-3 fail-closed pointer allowlist & U_MOVE rx_mask guard leaves for user_cap_rt.h.
+(def xa-uapp-rt-mod-src ()
+  '(;; Unified Ring-3 byte-buffer helper: op=0 memset(a, val=arg, len(a)), op=1 memcpy(a, b, len(a)),
+    ;; op=2 memeq(a, b, len(a)) -> 1 iff equal.
+    (def uapp2_mem_op ((a (slice u8 mut)) (b (slice u8)) (op_arg i64)) -> i64
+      (let ((op i64 (bit-and op_arg 3)) (val i64 (bit-and (shr op_arg 8) 255))
+            (n i64 (len a)) (i i64 0) (diff i64 0))
+        (if (= op 0)
+          (progn (while (< i n) (put! a i val) (set! i (+ i 1))) (return 0)))
+        (if (< (len b) n) (return 0))
+        (if (= op 1)
+          (progn (while (< i n) (put! a i (at b i)) (set! i (+ i 1))) (return 0)))
+        (while (< i n) (set! diff (bit-or diff (bit-xor (at a i) (at b i)))) (set! i (+ i 1)))
+        (return (if (= diff 0) 1 0))))
+
+    ;; Fail-closed Ring-3 pointer allowlist: state buffer, U_HEAP, U_DMA, or kernel-received U_MOVE slot.
+    (def uapp2_range_ok ((addr i64) (n i64) (st_base i64) (st_len i64) (rx i64)) -> i64
+      (if (= n 0) (return 1))
+      (if (u< (+ addr n) addr) (return 0))
+      (if (and (u>= addr st_base) (u<= addr (+ st_base st_len)) (u<= n (- (+ st_base st_len) addr))) (return 1))
+      (if (and (u>= addr 1074790400) (u< addr 1075314688) (u<= n (- 1075314688 addr))) (return 1))
+      (if (and (u>= addr 1075380224) (u< addr 1075445760) (u<= n (- 1075445760 addr))) (return 1))
+      (if (and (u>= addr 1075314688) (u< addr 1075380224))
+        (let* ((sl i64 (shr (- addr 1075314688) 12))
+               (se i64 (+ 1075314688 (shl (+ sl 1) 12))))
+          (if (and (< sl 16) (!= (bit-and rx (shl 1 sl)) 0) (u<= n (- se addr))) (return 1))))
+      (return 0))
+
+    ;; Drives Ring-3 U_MOVE rx_mask tracking and pointer range validation over io[128] and meta[32].
+    ;; meta[0]=st_base, [8]=st_len, [16]=rx_mask, [24]=op (0=pre_step, 1=post_sys6, 3=post_recv, 7=memcpy, 8=memset).
+    (def uapp2_rt_guard ((io (slice u8 mut)) (meta (slice u8 mut))) -> i64
+      (if (or (< (len io) 128) (< (len meta) 32)) (return 0))
+      (let ((sb i64 (load-u64 meta 0)) (sl i64 (load-u64 meta 8))
+            (rx i64 (load-u64 meta 16)) (op i64 (load-u64 meta 24)))
+        (if (= op 1)
+          (let ((nr i64 (load-u64 io 0)) (va i64 (load-u64 io 8)) (r i64 (load-u64 io 48)))
+            (if (and (= nr 1) (> r 0) (= (bit-and va 4095) 0))
+              (progn
+                (if (and (u>= va 1075314688) (u< va 1075380224))
+                  (let ((base i64 (shr (- va 1075314688) 12)) (k i64 0))
+                    (while (and (< k r) (< (+ base k) 16))
+                      (set! rx (bit-and rx (bit-xor (shl 1 (+ base k)) -1)))
+                      (set! k (+ k 1)))
+                    (put-u64! meta 16 rx)))
+                (let ((mva i64 (load-u64 io 88)))
+                  (if (and (u>= mva va) (u< mva (+ va (shl r 12))))
+                    (progn (put-u64! io 88 0) (put-u64! io 96 0))))))
+            (return 1)))
+        (if (= op 3)
+          (let ((r i64 (load-u64 io 48)) (pg i64 (load-u64 io 64)))
+            (if (and (>= r 0) (u>= pg 1075314688) (u< pg 1075380224) (= (bit-and pg 4095) 0))
+              (put-u64! meta 16 (bit-or rx (shl 1 (shr (- pg 1075314688) 12)))))
+            (return 1)))
+        (if (= op 0)
+          (let ((mva i64 (load-u64 io 88)) (ml i64 (load-u64 io 96)))
+            (if (= mva 0) (return 1))
+            (if (< ml 0) (return 0))
+            (return (call-leaf uapp2_range_ok mva ml sb sl rx))))
+        (if (= op 7)
+          (let ((n i64 (load-u64 io 16)))
+            (if (and (= (call-leaf uapp2_range_ok (load-u64 io 0) n sb sl rx) 1)
+                     (= (call-leaf uapp2_range_ok (load-u64 io 8) n sb sl rx) 1))
+              (return 1) (return 0))))
+        (return (call-leaf uapp2_range_ok (load-u64 io 0) (load-u64 io 16) sb sl rx))))))
+
+;; Files service policy-view, superblock unpack, evaluation, and coroutine wrapper leaves for user_cap_files.c.
+(def xa-uapp2-src ()
+  '(;; Verifies kernel policy info (pol[72]) against expected grants_len@0, digest1@4, digest2@36, hash1@68, hash2@100.
+    (def uapp2_policy_check ((pol (slice u8)) (dh (slice u8))) -> i64
+      (if (or (< (len pol) 72) (< (len dh) 132)) (return 0))
+      (if (or (= (load-u32 pol 0) 0) (!= (load-u32 pol 4) (load-u32 dh 0))) (return 0))
+      (let ((i i64 0))
+        (while (< i 32)
+          (if (or (!= (at dh (+ 68 i)) (at dh (+ 4 i))) (!= (at dh (+ 100 i)) (at dh (+ 36 i)))
+                  (!= (at pol (+ 8 i)) (at dh (+ 4 i))) (!= (at pol (+ 40 i)) (at dh (+ 36 i))))
+            (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Unpacks 100-byte V1 superblock at sb_st[224..324) into packed array out[112] (12 u64 scalars + 16B uuid@96).
+    (def uapp2_sb_unpack ((sb_st (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len sb_st) 324) (< (len out) 112)) (return -1))
+      (put-u64! out 0 (load-u64 sb_st 232)) (put-u64! out 8 (load-u64 sb_st 240))
+      (put-u64! out 16 (load-u64 sb_st 248)) (put-u64! out 24 (load-u64 sb_st 256))
+      (put-u64! out 32 (load-u64 sb_st 264)) (put-u64! out 40 (load-u64 sb_st 272))
+      (put-u64! out 48 (load-u64 sb_st 280)) (put-u64! out 56 (load-u16 sb_st 230))
+      (put-u64! out 64 (load-u32 sb_st 288)) (put-u64! out 72 (load-u32 sb_st 292))
+      (put-u64! out 80 (load-u32 sb_st 312)) (put-u64! out 88 (load-u32 sb_st 316))
+      (let ((i i64 0)) (while (< i 16) (put! out (+ 96 i) (at sb_st (+ 296 i))) (set! i (+ i 1))))
+      (return 0))
+
+    ;; Pops head entry from circular pending message ring pend into io[48..88); returns 1 if popped, 0 if empty.
+    (def uapp2_pend_pop ((pend (slice u8)) (io (slice u8 mut)) (head i64) (n i64)) -> i64
+      (if (or (<= n 0) (< (len io) 88) (< (len pend) (+ (* head 40) 40))) (return 0))
+      (let ((src i64 (* head 40)) (i i64 0))
+        (while (< i 40) (put! io (+ 48 i) (at pend (+ src i))) (set! i (+ i 1))))
+      (return 1))
+
+    ;; Unified AlienFS evaluation wrapper over S(core), aux, io (handles eff_policy zero-fallback and enc_commit clamp).
+    (def uapp2_eval ((core (slice u8)) (aux (slice u8)) (io (slice u8 mut))) -> i64
+      (if (< (len io) 32) (return -1))
+      (let* ((m i64 (bit-and (load-u64 io 24) 255))
+             (r i64 (call-leaf uapp_leaf_files_eval core aux io)))
+        (if (and (= m 2) (< r 0))
+          (progn (put-u64! io 0 0) (put-u64! io 8 0) (put-u64! io 16 0) (put-u64! io 24 0) (return 0)))
+        (if (= m 9) (return (if (< r 0) 0 r)))
+        (return r)))
+
+    ;; Expands compact 15-word mutate input in a[0..120) plus S->sp[3].min_cls and grant row g[16] into
+    ;; the 22-word afs_mutate_ok argument vector at a[0..176).
+    (def uapp2_mutate_pack ((core (slice u8)) (g (slice u8)) (a (slice u8 mut))) -> i64
+      (if (or (< (len core) 656) (< (len g) 16) (< (len a) 176)) (return -1))
+      (let ((ncls i64 (load-u64 a 32)) (os i64 (load-u64 a 40)) (ns i64 (load-u64 a 48))
+            (ofg i64 (load-u64 a 56)) (nfg i64 (load-u64 a 64)) (hwm i64 (load-u64 a 72))
+            (fhwm i64 (load-u64 a 80)) (sc i64 (load-u64 a 88)) (rq i64 (load-u64 a 96))
+            (oty i64 (load-u64 a 104)) (oid i64 (load-u64 a 112)))
+        (put-u64! a 32 (at g 9)) (put-u64! a 40 (at g 12)) (put-u64! a 48 (at g 15))
+        (put-u64! a 56 (at g 14)) (put-u64! a 64 ncls) (put-u64! a 72 0)
+        (put-u64! a 80 os) (put-u64! a 88 ns) (put-u64! a 96 ofg) (put-u64! a 104 nfg)
+        (put-u64! a 112 (at core 650)) (put-u64! a 120 hwm) (put-u64! a 128 fhwm)
+        (put-u64! a 136 sc) (put-u64! a 144 rq) (put-u64! a 152 (load-u16 g 10))
+        (put-u64! a 160 oty) (put-u64! a 168 oid)
+        (return 0)))
+
+    ;; Coroutine wrapper around uapp_leaf_files_pub_step handling Space-3 root copy (act 4, io[0]==12),
+    ;; policy-info syscall (act 4, io[0]==9), plan metadata packing, and inline reply framing via st[144..208)/st[448..496).
+    (def uapp2_files_step ((st (slice u8 mut)) (io (slice u8 mut)) (mem (slice u8 mut))) -> i64
+      (if (or (< (len st) 208) (< (len io) 112)) (return 0))
+      (if (< (len st) 512)
+        (let ((rs i64 (load-u64 st 168)))
+          (if (and (= (load-u64 st 0) 0) (< (load-u64 io 0) 3))
+            (progn (put-u64! st 144 (load-u64 io 48)) (put-u64! st 152 (load-u64 io 56))
+                   (put-u64! st 160 (load-u64 io 64))))
+          (if (= rs 1)
+            (progn
+              (put-u64! st 168 0)
+              (put-u64! io 48 (load-u64 st 144)) (put-u64! io 56 (load-u64 io 104))
+              (put-u64! io 64 (load-u64 st 160))))
+          (if (= rs 2)
+            (progn
+              (let ((w2 i64 (load-u64 st 160)) (rty i64 (load-u64 st 176))
+                    (err i64 (load-u64 st 184)) (out i64 (load-u64 st 192)))
+                (put-u64! st 176 (load-u64 st 0)) (put-u64! st 184 (load-u64 st 8))
+                (put-u64! st 0 100) (put-u64! st 168 3)
+                (put-u64! io 8 (bit-and (shr w2 32) 65535)) (put-u64! io 16 err) (put-u64! io 24 out)
+                (put-u64! io 32 (load-u64 st 152)) (put-u64! io 40 (if (= rty 1) (bit-and (shr w2 48) 65535) 0))
+                (put-u64! io 48 0) (put-u64! io 56 0) (put-u64! io 64 (load-u64 st 144)) (put-u64! io 72 rty)
+                (set! rs 3))))
+          (if (= rs 3)
+            (let ((ra i64 (call-leaf uapp_files_reply_step st io mem)))
+              (if (!= ra 0) (return ra))
+              (put-u64! st 0 (load-u64 st 176)) (put-u64! st 8 (load-u64 st 184))
+              (put-u64! st 168 0) (put-u64! io 96 (load-u64 st 200)) (return 9)))))
+      (if (and (>= (len st) 512) (= (load-u64 st 480) 1))
+        (progn
+          (if (< (len mem) 864) (progn (put-u64! io 96 1) (return 9)))
+          (let ((i i64 0)) (while (< i 32) (put! st (+ 448 i) (at mem (+ 832 i))) (set! i (+ i 1))))
+          (put-u64! st 480 2) (put-u64! io 96 2) (return 9)))
+      (if (and (>= (len st) 512) (= (load-u64 st 480) 2))
+        (progn
+          (if (< (len mem) 648) (progn (put-u64! io 96 2) (return 9)))
+          (let ((i i64 0)) (while (< i 32) (put! mem (+ 616 i) (at st (+ 448 i))) (set! i (+ i 1))))
+          (put-u64! st 480 0) (put-u64! io 96 (load-u64 st 488))
+          (put-u64! io 56 (load-u64 io 104)) (return 9)))
+      (if (and (>= (len st) 512) (= (load-u64 st 480) 3))
+        (progn
+          (put-u64! st 480 0)
+          (if (!= (load-u64 io 48) 0) (progn (put-u64! io 48 0) (return 9)))
+          (put-u64! io 0 (load-u64 st 488)) (put-u64! io 8 (load-u64 st 496)) (return 4)))
+      (let ((act i64 (call-leaf uapp_leaf_files_pub_step st io mem)))
+        (if (and (< (len st) 512) (= act 5))
+          (let ((op i64 (load-u64 io 0)))
+            (if (= op 1) (progn (put-u64! st 168 1) (return 5)))
+            (if (or (= op 5) (= op 8))
+              (progn
+                (put-u64! st 168 2) (put-u64! st 176 (if (= op 5) 1 0))
+                (put-u64! st 184 (if (= op 5) 0 (load-u64 io 16)))
+                (put-u64! st 192 (if (= op 5) 1 (load-u64 io 24)))
+                (put-u64! st 200 (load-u64 io 96))
+                (if (= op 5) (return 5))
+                (if (!= (bit-and (load-u64 io 8) 1) 0) (progn (put-u64! io 0 11) (return 4)))
+                (return 9)))))
+        (if (and (= act 4) (= (load-u64 io 0) 12) (>= (len st) 512))
+          (progn (put-u64! st 480 1) (put-u64! st 488 (load-u64 io 96)) (put-u64! io 96 1) (return 9)))
+        (if (and (= act 4) (or (= (load-u64 io 0) 9) (= (load-u64 io 0) 3)) (>= (len st) 512))
+          (progn (put-u64! st 480 3) (put-u64! st 488 (load-u64 io 0)) (put-u64! st 496 (load-u64 io 8))
+                 (put-u64! io 0 20) (put-u64! io 8 10)
+                 (put-u64! io 16 1074791936) (put-u64! io 24 0) (put-u64! io 32 0) (put-u64! io 40 0) (return 1)))
+        (return act)))))
+
+;; Combined Wave-22C Ring-3 Files Service Utility leaf module (uapp + uapp2).
+(def xa-uapp2-all-mod-src ()
+  (append (xa-uapp-mod-src) (xa-uapp2-src)))
+
+;; Emits combined Ring-3 Files Service Utility leaf blob (.text.alien_uapp) and x86-64 MIR dump.
+(def xa-uapp2-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-uapp2-all-mod-src))
+                        "capstone_uapp_leaves" ".text.alien_uapp" raw wrapper dump))
+
+;; Emits combined Ring-3 Files Service Utility AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-uapp2-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-uapp2-all-mod-src)) out))
+
+;; Emits shared Ring-3 runtime guard leaf blob (.text.alien_uapp_rt) and x86-64 MIR dump.
+(def xa-uapp-rt-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-uapp-rt-mod-src))
+                        "capstone_uapp_rt_leaves" ".text.alien_uapp_rt" raw wrapper dump))
+
+;; Emits shared Ring-3 runtime guard AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-uapp-rt-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-uapp-rt-mod-src)) out))

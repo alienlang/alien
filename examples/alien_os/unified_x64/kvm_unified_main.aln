@@ -12,7 +12,15 @@
 (import kvm_unified_tpm :as tpm)
 
 (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
-(extern-c c-vm-finish-join "ku_vm_finish_and_join" () -> i32)
+(extern-c c-sync-ptr "ku_sync_ptr" ((kind i32) (idx i32)) -> c-ptr)
+(extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i64)
+(extern-c c-vmm-fmt-dump "vmm_fmt_vcpu_dump"
+  ((out c-ptr) (ol i64) (rs c-ptr) (rsl i64) (ram c-ptr) (rml i64)) -> i64)
+(extern-c c-th-join "pthread_join" ((t u64) (ret c-ptr)) -> i32)
+(extern-c c-cond-sig "pthread_cond_signal" ((c c-ptr)) -> i32)
+(extern-c c-cond-bcast "pthread_cond_broadcast" ((c c-ptr)) -> i32)
+(extern-c c-mtx-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+(extern-c c-fflush "fflush" ((f c-ptr)) -> i32)
 (extern-c c-vmm-com1-step "vmm_com1_step"
   ((cb c-ptr) (cl i64) (d c-ptr) (dl i64) (io c-ptr) (il i64)) -> i64)
 (extern-c c-vmm-vtpm-take "vmm_vtpm_take_state"
@@ -341,9 +349,80 @@
             (ffi-free-buf cio 48)
             (if (fx> n 0) (host/host-write-all 1 (+ ctrl 1624) n) 0)))))))
 
+;; Join vCPU pthreads 0..ncpu-1.
+(def- join-vcpus ((i i64) (ncpu i64)) -> i64 !ffi
+  (if (fx>= i ncpu)
+    0
+    (progn
+      (c-th-join (ffi-read-u64 (c-sync-ptr 4 i) 0) 0)
+      (join-vcpus (fx+ i 1) ncpu))))
+
+;; Dump one vCPU's KVM_GET_REGS/SREGS snapshot and guest stack to stderr in Pure Alien.
+(def- dump-one-vcpu ((att int) (i i64) (why str)) -> i64 (!io !ffi)
+  (let* ((vfd (ffi-read-i32 att (fx+ 48 (fx* i 4))))
+         (ram (ffi-read-u64 att 32))
+         (rb (ffi-alloc-buf 144))
+         (sb (ffi-alloc-buf 312))
+         (rs (ffi-alloc-buf 48))
+         (out (ffi-alloc-buf 512)))
+    (if (or (= rb 0) (= sb 0) (= rs 0) (= out 0))
+      0
+      (progn
+        (ffi-zeroize! rb 144)
+        (ffi-zeroize! sb 312)
+        (if (or (< (c-ioctl vfd 2156965505 rb) 0) (< (c-ioctl vfd 2167975555 sb) 0))
+          (print-err (cat "kvm_unified: vcpu " (str i) " " why " (KVM_GET_REGS/SREGS failed)"))
+          (progn
+            (ffi-write-u64 rs 0 i)
+            (ffi-write-u64 rs 8 (ffi-read-u64 rb 128))
+            (ffi-write-u64 rs 16 (ffi-read-u64 rb 48))
+            (ffi-write-u64 rs 24 (ffi-read-u64 sb 232))
+            (ffi-write-u64 rs 32 (ffi-read-u64 sb 240))
+            (ffi-write-u64 rs 40 (ffi-read-u64 sb 248))
+            (let ((n (as-fx (c-vmm-fmt-dump out 512 rs 48 ram 67108864))))
+              (print-err (cat "kvm_unified: (" why ")"))
+              (if (fx> n 0) (host/host-write-all 2 out n) 0))))
+        (ffi-free-buf rb 144) (ffi-free-buf sb 312) (ffi-free-buf rs 48) (ffi-free-buf out 512) 0))))
+
+;; Dump all vCPU register snapshots on watchdog timeout.
+(def- dump-all-vcpus ((att int) (i i64) (ncpu i64)) -> i64 (!io !ffi)
+  (if (fx>= i ncpu)
+    0
+    (progn
+      (dump-one-vcpu att i "at timeout")
+      (dump-all-vcpus att (fx+ i 1) ncpu))))
+
+;; Join all vCPU and worker pthreads, dump state on timeout/fault, destroy vTPM mutex, and return exit code.
+(def- finish-and-join ((c cli/UniCfg) (vh VtpmHost) (att int) (mem int)) -> i64 (!io !ffi)
+  (let ((ncpu (cli/UniCfg-cpus c)))
+    (join-vcpus 0 ncpu)
+    (let ((why (host/read-cstr mem 2424 160))
+          (dv (as-fx (c-sync-op 2 14 0))))
+      (cond
+        ((equal why "timeout") (dump-all-vcpus att 0 ncpu))
+        ((fx> dv 0) (dump-one-vcpu att (fx- dv 1) why))
+        (t 0)))
+    (let ((bt (ffi-read-u64 (c-sync-ptr 5 0) 0))
+          (rt (ffi-read-u64 (c-sync-ptr 5 1) 0))
+          (ct (ffi-read-u64 (c-sync-ptr 5 2) 0)))
+      (if (not (= bt 0))
+        (progn
+          (c-sync-op 0 0 0)
+          (c-cond-sig (c-sync-ptr 2 0))
+          (c-cond-bcast (c-sync-ptr 1 0))
+          (c-sync-op 1 0 0)
+          (c-th-join bt 0))
+        0)
+      (if (not (= ct 0)) (c-th-join ct 0) 0)
+      (c-th-join rt 0)
+      (if (VtpmHost-present vh) (c-mtx-destroy (c-sync-ptr 0 4)) 0)
+      (c-fflush 0)
+      (as-fx (c-sync-op 2 13 0)))))
+
 ;; Join VM threads, flush COM1 tail, build VmSummary via leaves, free VmmMem, close host fds, and report telemetry.
-(def- finish-and-report ((c cli/UniCfg) (vh VtpmHost) (stop-fd i64) (hnet-fd i64) (mem int) (st LoopSt)) -> i64 (!io !ffi)
-  (let* ((code (c-vm-finish-join))
+(def- finish-and-report ((c cli/UniCfg) (vh VtpmHost) (att int) (stop-fd i64) (hnet-fd i64) (mem int) (st LoopSt)) -> i64 (!io !ffi)
+  (let* ((code (finish-and-join c vh att mem))
+         (_ (ffi-free-buf att 160))
          (_ (flush-com1-tail c mem))
          (sbuf (ffi-alloc-buf 328)))
     (if (= sbuf 0)
@@ -407,10 +486,9 @@
                      (elf/ElfImg-ptr kimg) (elf/ElfImg-sz kimg) (elf/ElfImg-plan kimg)
                      opt-buf bi-flags (if (FloorHost-present fl) (FloorHost-svn fl) 0)
                      att (FloorHost-path fl) (FloorHost-tmp-path fl) ppm ppm-tmp))
-               (_ (ffi-free-buf att 160))
                (_ (ffi-free-buf opt-buf 448)))
           (if (not (fx= (kvm/KvmStartRes-rc kr) 0))
-            (progn (close-vtpm vh) (kvm/KvmStartRes-rc kr))
+            (progn (ffi-free-buf att 160) (close-vtpm vh) (kvm/KvmStartRes-rc kr))
             (let* ((start-ns (sys-time-ns))
                    (stop-fd (kvm/KvmStartRes-stop-fd kr))
                    (hnet-fd (kvm/KvmStartRes-host-net-fd kr))
@@ -422,6 +500,7 @@
                   (if (not (= nbuf 0)) (ffi-free-buf nbuf 2048) nil)
                   (if (not (= tbuf 0)) (ffi-free-buf tbuf 4096) nil)
                   (print-err "kvm_unified: out of memory allocating host buffers")
+                  (ffi-free-buf att 160)
                   (host/free-buf ctrl)
                   (host/host-close stop-fd) (host/host-close hnet-fd) (close-vtpm vh) 1)
                 (let* ((st0 (make-LoopSt (VtpmHost-dev vh) 0 0 nil 0 0 ""))
@@ -429,7 +508,7 @@
                   (ffi-zeroize! tbuf 4096)
                   (ffi-free-buf nbuf 2048)
                   (ffi-free-buf tbuf 4096)
-                  (finish-and-report cfg vh stop-fd hnet-fd ctrl stf))))))))))
+                  (finish-and-report cfg vh att stop-fd hnet-fd ctrl stf))))))))))
 
 ;; Entry point for kvm_unified (CPU_SETSIZE=1024 _Static_assert locked in kvm_unified.c).
 (def main () -> i64 (!io !ffi)
