@@ -2328,7 +2328,7 @@
 ;;; ============================================================================
 
 ;; Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
-(def- xa-be-x64-fpx-cold (ins ds ptr raw ret)
+(def xa-be-x64-fpx-cold (ins ds ptr raw ret)
   (let* ((op (xa-air-inst-op ins)) (ty (xa-air-v-param-type (car ds))) (packed (xa-air-v-vec-type-p ty))
          (nm (xa-air-fpx-soft-helper op (if packed (str (nth 1 ty)) (str ty)) (if packed (nth 2 ty) 1)))
          (_ok (if nm t (error (cat "no x64 FP software helper for " op)))))
@@ -2355,7 +2355,8 @@
          (test (xa-air-mk-inst (list (list (car r) "b1")) "l.ne" (list (list 'var (car g)) '(imm-i 0)) nil nil nil))
          (tm (xa-air-mk-term "br" (list (list 'var (car r)) (list 'blk-ref (car h) nil) (list 'blk-ref (car c) nil)) src nil))
          (entry (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk)
-                   (xa-air-list-to-vec (reverse (cons test (cons (xa-be-x64-fpx-read (car g) feature) rev)))) tm attrs))
+                   (xa-air-list-to-vec (reverse (cons test (cons (xa-be-x64-fpx-read (car g) feature) rev)))) tm
+                   (xa-air-drop-attr-key attrs "lv-bce-disp" nil)))
          (hot (xa-air-mk-blk -1 (car h) nil
                 (vec (xa-air-mk-inst ha (xa-air-inst-op ins) (xa-air-inst-args ins) nil src (list (list marker))))
                 (xa-be-x64-fpx-jump (car j) (car hv)) nil))
@@ -2365,56 +2366,39 @@
                  (if (xa-air-v-has-attr-p attrs "cold") '("cold") nil))))
     (vec join n1 (cons cold (cons hot (cons entry out))))))
 
-;; Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
-(def- xa-be-x64-fpx-lanes (ins fn lane ety nb p n rev stores)
-  (if (fx>= (fx* lane nb) (xa-be-x64-fpx-width ins)) (vec n rev stores)
-    (let* ((a (xa-be-x64-fpx-fresh "w13a_" n fn)) (b (xa-be-x64-fpx-fresh "w13b_" (cdr a) fn))
-           (c (xa-be-x64-fpx-fresh "w13d_" (cdr b) fn)) (r (xa-be-x64-fpx-fresh "w13r_" (cdr c) fn))
-           (args (xa-air-inst-args ins)) (ty (list 'imm-type ety)) (idx (list 'imm-i lane))
-           (ia (xa-air-mk-inst (list (list (car a) ety)) "v.extract" (list ty (car args) idx) nil nil nil))
-           (ib (xa-air-mk-inst (list (list (car b) ety)) "v.extract" (list ty (nth 1 args) idx) nil nil nil))
-           (ic (xa-air-mk-inst (list (list (car c) ety)) "v.extract" (list ty (nth 2 args) idx) nil nil nil))
-           (rv (list 'var (car r)))
-           (f (xa-air-mk-inst (list (list (car r) ety)) "l.fma"
-                (list (list 'var (car a)) (list 'var (car b)) (list 'var (car c))) nil (xa-air-inst-src ins) nil))
-           (s (xa-air-mk-inst nil "l.store" (list ty p (list 'imm-i (fx* lane nb)) rv) nil nil nil)))
-      (xa-be-x64-fpx-lanes ins fn (fx+ lane 1) ety nb p (cdr r) (cons f (cons ic (cons ib (cons ia rev)))) (cons s stores)))))
-
-;; Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
-;; is taken after every lane is fused, so its address never lives across a lane's software fallback call.
-(def- xa-be-x64-fpx-scalarize (ins fn n)
-  (let* ((ds (xa-air-inst-dsts ins)) (ty (xa-air-v-param-type (car ds))) (ety (str (nth 1 ty)))
-         (p (xa-be-x64-fpx-fresh "w13p_" n fn)) (v (list 'var (car p)))
-         (alloc (xa-air-mk-inst (list (list (car p) "ptr")) "l.alloca" '((imm-i 16)) nil nil nil))
-         (r (xa-be-x64-fpx-lanes ins fn 0 ety (if (equal ety "f32") 4 8) v (cdr p) nil nil))
-         (ld (xa-air-mk-inst ds "v.load" (list (list 'imm-type ty) v '(imm-i 0)) nil nil nil)))
-    (cons (at r 0) (xa-append-fast (reverse (at r 1)) (cons alloc (xa-append-fast (reverse (at r 2)) (list ld)))))))
-
 ;; Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
-(def- xa-be-x64-fpx-rewrite (is fn blk (orig-id i64) (pos i64) (srem i64) use-m flags n rev out)
+(def- xa-be-x64-fpx-rewrite (is fn blk (bid i64) (pos i64) (srem i64) use-m flags n proven sw-m rev out sw-chg)
   (if (null is)
     (vec n (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (xa-air-blk-params blk)
-                   (xa-air-list-to-vec (reverse rev)) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) out))
+                   (xa-air-list-to-vec (reverse rev)) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) out) sw-chg)
     (let* ((ins (car is)) (op (xa-air-inst-op ins)) (w (xa-be-x64-fpx-width ins))
            (marker (xa-be-x64-fpx-marker op w))
+           (fi (cond ((equal marker "f16c") 1) ((equal marker "sse41") 2) (t 0)))
            (npos (if (fx> srem 0) pos (fx+ pos 1)))
            (nsrem (if (fx> srem 0) (fx- srem 1) 0)))
       (cond
+        ((and marker (not (null proven)) (has (at proven fi) bid))
+         (xa-be-x64-fpx-rewrite (cdr is) fn blk bid npos nsrem use-m flags n proven sw-m
+           (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op (xa-air-inst-args ins) (xa-air-inst-facts ins)
+                   (xa-air-inst-src ins) (cons (list marker) (xa-air-inst-attrs ins))) rev) out sw-chg))
+        ((and marker (not (null sw-m)) (equal (get sw-m bid) marker))
+         (let ((r (xa-be-x64-fpx-sw-emit ins fn n rev)))
+           (xa-be-x64-fpx-rewrite (cdr is) fn blk bid npos nsrem use-m flags (car r) proven sw-m (cdr r) out t)))
         (marker
-         (let* ((feat (at flags (cond ((equal marker "f16c") 1) ((equal marker "sse41") 2) (t 0))))
+         (let* ((feat (at flags fi))
                 (cr (if (and (equal marker "fma3") (fx= w 0) (fx= srem 0))
-                      (xa-be-x64-fpx-try-coalesce is fn blk orig-id pos use-m rev out feat n)
+                      (xa-be-x64-fpx-try-coalesce is fn blk bid pos use-m rev out feat n)
                       nil)))
            (if (not (null cr))
-             (xa-be-x64-fpx-rewrite (at cr 3) fn (at cr 0) orig-id (fx+ pos (at cr 4)) 0 use-m flags (at cr 1) nil (at cr 2))
+             (xa-be-x64-fpx-rewrite (at cr 3) fn (at cr 0) bid (fx+ pos (at cr 4)) 0 use-m flags (at cr 1) proven sw-m nil (at cr 2) sw-chg)
              (let ((r (xa-be-x64-fpx-split ins marker fn n blk rev out feat)))
-               (xa-be-x64-fpx-rewrite (cdr is) fn (at r 0) orig-id npos nsrem use-m flags (at r 1) nil (at r 2))))))
+               (xa-be-x64-fpx-rewrite (cdr is) fn (at r 0) bid npos nsrem use-m flags (at r 1) proven sw-m nil (at r 2) sw-chg)))))
         ((and (fx> w 0) (fx< w 16))
          (let ((r (xa-be-x64-fpx-scalarize ins fn n)))
-           (xa-be-x64-fpx-rewrite (xa-append-fast (cdr r) (cdr is)) fn blk orig-id npos
-             (fx+ nsrem (xa-list-len (cdr r))) use-m flags (car r) rev out)))
+           (xa-be-x64-fpx-rewrite (xa-append-fast (cdr r) (cdr is)) fn blk bid npos
+             (fx+ nsrem (xa-list-len (cdr r))) use-m flags (car r) proven sw-m rev out sw-chg)))
         ((and (fx> w 0) (not (fx= w 32)) (not (fx= w 64))) (error "x64 FP FMA vector width is not representable"))
-        (t (xa-be-x64-fpx-rewrite (cdr is) fn blk orig-id npos nsrem use-m flags n (cons ins rev) out))))))
+        (t (xa-be-x64-fpx-rewrite (cdr is) fn blk bid npos nsrem use-m flags n proven sw-m (cons ins rev) out sw-chg))))))
 
 ;; Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load.
 (def- xa-be-x64-fpx-defs (bs b i defs mask)
@@ -2673,14 +2657,15 @@
     (xa-be-x64-fpx-fix-batches (cdr cur) prev (cons (car (xa-air-opt-l-coalesce-blk (car cur))) acc))))
 
 ;; Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
-(def- xa-be-x64-fpx-rewrite-blocks (bs b fn use-m flags n rev)
+(def- xa-be-x64-fpx-rewrite-blocks (bs b fn use-m flags n proven sw-m rev)
   (if (fx>= b (xa-air-v-nblks bs)) (xa-air-list-to-vec (reverse rev))
     (let* ((blk (xa-air-v-blk-at bs b)) (is (xa-air-blk-insts blk))
-           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk b 0 0 use-m flags n nil rev))
+           (r (xa-be-x64-fpx-rewrite (xa-be-x64-vec-to-list is) fn blk b 0 0 use-m flags n proven sw-m nil rev nil))
            (rev1 (at r 1))
-           (rev2 (if (and (pairp rev1) (not (eq (cdr rev1) rev)) (xa-air-opt-l-has-batch-attr-p is 0 (vec-len is)))
+           (rev2 (if (and (pairp rev1) (or (not (eq (cdr rev1) rev)) (at r 2))
+                          (xa-air-opt-l-has-batch-attr-p is 0 (vec-len is)))
                    (xa-be-x64-fpx-fix-batches rev1 rev nil) rev1)))
-      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn use-m flags (at r 0) rev2))))
+      (xa-be-x64-fpx-rewrite-blocks bs (fx+ b 1) fn use-m flags (at r 0) proven sw-m rev2))))
 
 ;; Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
 (def- xa-be-x64-fpx-read (dst feature)
@@ -2794,10 +2779,18 @@
                         (xa-air-fn-caps fn) bs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
                         (cons '("fpre" "avx2-fma") (xa-air-fn-attrs fn))) fn)))
         (if (fx= mask 0) marked
-          (let ((use-m (if (xa-be-x64-fpxc-has-2fma-p bs 0 (xa-air-v-nblks bs))
-                         (xa-be-x64-fpxc-use-blks bs 0 (xa-air-v-nblks bs) (map)) nil)))
-            (xa-air-opt-rebuild-fn marked
-              (xa-be-x64-fpx-rewrite-blocks bs 0 fn use-m (vec "avx2-fma" "f16c" "sse41") 1 nil))))))))
+          (let* ((nbs (xa-be-x64-fpx-norm-blks bs))
+                 (mfn (if (and (eq nbs bs) (mapp (xa-air-fn-blkidx marked)) (mapp (xa-air-fn-valtbl marked)))
+                        marked
+                        (xa-air-opt-rebuild-fn marked nbs)))
+                 (hr (if runtime (list mfn nil nil) (xa-be-x64-fpx-hoist-fn mfn)))
+                 (fn1 (nth 0 hr))
+                 (bs1 (xa-air-fn-blocks fn1))
+                 (use-m (if (xa-be-x64-fpxc-has-2fma-p bs1 0 (xa-air-v-nblks bs1))
+                          (xa-be-x64-fpxc-use-blks bs1 0 (xa-air-v-nblks bs1) (map)) nil)))
+            (xa-air-opt-rebuild-fn fn1
+              (xa-be-x64-fpx-rewrite-blocks bs1 0 fn1 use-m (vec "avx2-fma" "f16c" "sse41")
+                1 (nth 1 hr) (nth 2 hr) nil))))))))
 
 ;; Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
 ;; context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
