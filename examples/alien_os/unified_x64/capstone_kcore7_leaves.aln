@@ -1,0 +1,462 @@
+;;; AlienOS Unified x86-64 Kernel Core Wave-23C Leaves (capstone_kcore7_leaves.aln).
+;;; Combined with capstone_kcore{,2,3,4,5,6}_leaves.aln via xa-kcore7-all-emit into .alien.kern and
+;;; linked into k_kdomain.o (shared by kernel.c, kdomain.c, kdev.c, kshell.c).
+;;; Absorbs slice descriptor resolution, metadata packing, kdev MMIO/leaf dispatch, kdomain 2-level
+;;; nested sub-FSMs, and kernel act=4/act=6 routing into dual-arch --strict-unpriv Typed Alien-S.
+
+;; Part 1: kdev Wave-23C wrapper (kc7_kdev_step) eliminating C auxp[8]/pa[4]/pb[4]/act=5 dispatch.
+(def xa-kc7-kdev-src ()
+  '(;; Resolves kdev base/off/len into ctx[out..out+24).
+    ;; Base IDs: 0=&kd 1=ctx 2=buf4k 3=cap32_tbl 4=objs 5=percpu 6=phys.
+    (def kc7_kdev_set ((ctx (slice u8 mut)) (out i64) (b i64) (o i64) (l i64)) -> i64
+      (put-u64! ctx out b) (put-u64! ctx (+ out 8) o) (put-u64! ctx (+ out 16) l)
+      (return 0))
+
+    ;; Sets ctx[512..536) aux descriptor for sel=ctx[408] (0..7).
+    (def kc7_kdev_aux_desc ((ctx (slice u8 mut))) -> i64
+      (let ((sel i64 (load-u64 ctx 408)))
+        (if (= sel 0) (return (call-leaf kc7_kdev_set ctx 512 6 37249024 4096)))
+        (if (= sel 1) (return (call-leaf kc7_kdev_set ctx 512 6 4273995776 4096)))
+        (if (= sel 2) (return (call-leaf kc7_kdev_set ctx 512 6 3489665024 512)))
+        (if (= sel 3) (return (call-leaf kc7_kdev_set ctx 512 6 3489660928 512)))
+        (if (= sel 4) (return (call-leaf kc7_kdev_set ctx 512 6 3489669120 512)))
+        (if (= sel 5) (return (call-leaf kc7_kdev_set ctx 512 6 3489673216 512)))
+        (if (= sel 6) (return (call-leaf kc7_kdev_set ctx 512 2 0 32)))
+        (return (call-leaf kc7_kdev_set ctx 512 6 37584896 16))))
+
+    ;; Translates kdev act=5 into (fn_kind@536: 0=tri 1=leaf 2=blk_done 3=vdev_reset, post_bool@544)
+    ;; and 3 slice descriptors at ctx[552..624).
+    (def kc7_kdev_xlat5 ((kd (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+      (let ((c0 i64 (load-u64 ctx 416)) (c1 i64 (load-u64 ctx 424)) (_ i64 0))
+        (put-u64! ctx 544 0)
+        (if (u<= c0 2)
+          (let ((qpa i64 (if (= c0 0) 33554432 (if (= c0 1) 36978688 37244928)))
+                (mpa i64 (if (= c0 0) 3489665024 (if (= c0 1) 3489660928 3489669120))))
+            (put-u64! kd 216 (bit-or (load-u64 kd 216) (shl (+ c0 1) 56)))
+            (put-u64! ctx 536 0)
+            (set! _ (call-leaf kc7_kdev_set ctx 552 0 0 1464))
+            (set! _ (call-leaf kc7_kdev_set ctx 576 6 qpa (if (= c0 1) 2048 1024)))
+            (set! _ (call-leaf kc7_kdev_set ctx 600 6 mpa 512))
+            (return 5)))
+        (if (= c0 3)
+          (let ((qpa i64 (if (= c1 0) 33554432 (if (= c1 1) 36978688 (if (= c1 2) 37244928 37580800))))
+                (mpa i64 (if (= c1 0) 3489665024 (if (= c1 1) 3489660928 (if (= c1 2) 3489669120 3489673216)))))
+            (put-u64! ctx 536 0)
+            (set! _ (call-leaf kc7_kdev_set ctx 552 0 0 1464))
+            (set! _ (call-leaf kc7_kdev_set ctx 576 6 mpa 512))
+            (set! _ (call-leaf kc7_kdev_set ctx 600 6 qpa (if (= c1 1) 2048 1024)))
+            (return 5)))
+        (if (or (= c0 4) (= c0 8))
+          (progn
+            (put-u64! ctx 624 (if (= c0 4) c1 6))
+            (put-u64! ctx 632 (if (and (= c0 4) (!= c1 0)) 37584896 0))
+            (put-u64! ctx 640 (if (= c0 4) 118 109))
+            (put-u64! ctx 536 1)
+            (if (= c0 4)
+              (progn (set! _ (call-leaf kc7_kdev_set ctx 552 6 37580800 1024))
+                     (set! _ (call-leaf kc7_kdev_set ctx 576 6 3489673216 512)))
+              (progn (set! _ (call-leaf kc7_kdev_set ctx 552 6 4276092928 4096))
+                     (set! _ (call-leaf kc7_kdev_set ctx 576 5 0 1024))))
+            (set! _ (call-leaf kc7_kdev_set ctx 600 1 624 24))
+            (return 5)))
+        (if (= c0 5)
+          (progn
+            (put-u64! ctx 536 1)
+            (put-u64! ctx 544 (if (= c1 1) 1 0))
+            (if (= c1 0) (progn (set! _ (call-leaf kc7_kdev_set ctx 552 6 3489665024 512))
+                                (set! _ (call-leaf kc7_kdev_set ctx 576 6 33554432 1024))))
+            (if (= c1 1) (progn (set! _ (call-leaf kc7_kdev_set ctx 552 6 3489660928 512))
+                                (set! _ (call-leaf kc7_kdev_set ctx 576 6 36978688 2048))))
+            (if (= c1 2) (progn (set! _ (call-leaf kc7_kdev_set ctx 552 6 37253120 256000))
+                                (set! _ (call-leaf kc7_kdev_set ctx 576 6 37515264 40960))))
+            (if (= c1 3) (progn (set! _ (call-leaf kc7_kdev_set ctx 552 3 0 1024))
+                                (set! _ (call-leaf kc7_kdev_set ctx 576 4 0 1024))))
+            (set! _ (call-leaf kc7_kdev_set ctx 600 1 (if (= c1 3) 128 280) (if (= c1 3) 248 40)))
+            (return 5)))
+        (put-u64! ctx 536 (if (= c0 6) 2 3))
+        (return 5)))
+
+    ;; Top-level Wave-23C kdev FSM wrapper over kd[1464], ctx[656] (82 x u64), aux.
+    (def kc7_kdev_step ((kd (slice u8 mut)) (ctx (slice u8 mut)) (aux (slice u8 mut))) -> i64
+      (if (or (< (len kd) 1464) (< (len ctx) 656)) (return 0))
+      (if (and (= (load-u64 ctx 384) 12) (!= (load-u64 ctx 448) 0))
+        (let ((w i64 (load-u64 ctx 448)))
+          (put-u64! ctx 464 (if (= w 1) (load-u32 kd 96) (if (= w 2) (load-u32 kd 100) (load-u32 kd 104))))
+          (return 0)))
+      (let ((_ i64 0))
+        (if (!= (load-u64 ctx 544) 0)
+          (progn (put-u64! ctx 544 0) (put-u64! ctx 464 (if (= (load-u64 ctx 464) 0) 1 0))))
+        (let ((act i64 (call-leaf kc5_kdev_step kd ctx aux)))
+          (set! _ (call-leaf kc7_kdev_aux_desc ctx))
+          (if (= act 5) (return (call-leaf kc7_kdev_xlat5 kd ctx)))
+          (return act))))))
+
+;; Part 2: kdomain Wave-23C wrapper (kc7_dom_step) eliminating tabs[17]/tl[17] and 5 recursive kdom_run calls.
+(def xa-kc7-dom-src ()
+  '(;; Resolves kdomain table index ti (0..16) into (base_id, off, len) at vm[out..out+24).
+    ;; Base IDs: 0=NULL 1=doms 2=st 3=caps_all 4=objs 5=fown 6=down 7=percpu 8=mbox 9=f 10=vm 11=phys.
+    (def kc7_dom_tab ((doms (slice u8)) (vm (slice u8 mut)) (ti_out i64) (a5 i64)) -> i64
+      (let* ((ti i64 (bit-and ti_out 65535)) (out i64 (shr ti_out 16))
+             (b i64 0) (o i64 0) (l i64 0))
+        (if (= ti 1) (progn (set! b 1) (set! l 20096)))
+        (if (= ti 2) (progn (set! b 2) (set! l 8192)))
+        (if (= ti 3) (progn (set! b 3) (set! l 16384)))
+        (if (= ti 4) (progn (set! b 4) (set! l 1024)))
+        (if (= ti 5) (progn (set! b 5) (set! l 4096)))
+        (if (= ti 6) (progn (set! b 6) (set! l 768)))
+        (if (= ti 7) (progn (set! b 7) (set! l 1024)))
+        (if (= ti 8) (progn (set! b 8) (set! l 512)))
+        (if (= ti 9) (progn (set! b 11) (set! o 4276092928) (set! l 4096)))
+        (if (= ti 10) (progn (set! b 9) (set! l 176)))
+        (if (= ti 11) (progn (set! b 11) (set! o (load-u64 doms (+ (* (bit-and a5 15) 1256) 24))) (set! l 4096)))
+        (if (= ti 12) (progn (set! b 11) (set! o (load-u64 doms (+ (* (bit-and (shr a5 8) 15) 1256) 24))) (set! l 4096)))
+        (if (= ti 13) (progn (set! b 11) (set! o (load-u64 vm 496)) (set! l (load-u64 vm 504))))
+        (if (= ti 14) (progn (set! b 11) (set! o a5) (set! l 4096)))
+        (if (= ti 15) (progn (set! b 10) (set! o 576) (set! l 64)))
+        (if (= ti 16) (progn (set! b 10) (set! o 720) (set! l 520)))
+        (put-u64! vm out b) (put-u64! vm (+ out 8) o) (put-u64! vm (+ out 16) l)
+        (return 0)))
+
+    ;; Pushes active kdomain frame [0..1280) to [1280..2560) for nested sub-calls (depth 0 -> 1).
+    (def kc7_dom_push ((vm (slice u8 mut)) (fid i64) (dm i64) (d i64) (kind i64)) -> i64
+      (let ((i i64 0) (pcid i64 (load-u64 vm 2568)) (v62 i64 (load-u64 vm 496)) (v63 i64 (load-u64 vm 504))
+            (a2 i64 (load-u64 vm 48)) (a3 i64 (load-u64 vm 56)) (a4 i64 (load-u64 vm 64)))
+        (while (< i 1280) (put-u64! vm (+ 1280 i) (load-u64 vm i)) (put-u64! vm i 0) (set! i (+ i 8)))
+        (put-u64! vm 0 fid) (put-u64! vm 16 d) (put-u64! vm 512 dm)
+        (if (= kind 0)
+          (put-u64! vm 528 pcid)
+          (progn
+            (put-u64! vm 80 a2) (put-u64! vm 88 a3) (put-u64! vm 96 a4)
+            (put-u64! vm 496 v62) (put-u64! vm 504 v63)))
+        (put-u64! vm 2560 1)
+        (return 15)))
+
+    ;; Top-level Wave-23C kdomain FSM wrapper over doms[20096], st[8192], vm[2720] (340 x u64).
+    ;; vm[2560]=depth, vm[2568]=pcid_on, vm[2576..2648)=act3 descriptors (b0,o0,l0,b1,o1,l1,a3_off,a4_len,a0_op).
+    (def kc7_dom_step ((doms (slice u8 mut)) (st (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 8192) (< (len vm) 2720)) (return 0))
+      (let ((act i64 (call-leaf kc5_dom_step doms st vm)) (_ i64 0))
+        (if (= act 0)
+          (if (!= (load-u64 vm 2560) 0)
+            (let ((res i64 (load-u64 vm 24)) (i i64 0))
+              (while (< i 1280) (put-u64! vm i (load-u64 vm (+ 1280 i))) (set! i (+ i 8)))
+              (put-u64! vm 24 res) (put-u64! vm 2560 0) (return 15))
+            (return 0)))
+        (if (or (= act 1) (= act 2))
+          (progn
+            (if (!= (load-u64 vm 40) 0)
+              (put-u64! vm 48 (+ (* (load-u64 vm 2560) 4) (load-u64 vm 48))))
+            (return act)))
+        (if (= act 3)
+          (let ((a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48)) (a5 i64 (load-u64 vm 72)))
+            (set! _ (call-leaf kc7_dom_tab doms vm (bit-or a1 (shl 2576 16)) a5))
+            (set! _ (call-leaf kc7_dom_tab doms vm (bit-or a2 (shl 2600 16)) a5))
+            (return 3)))
+        (if (= act 5)
+          (let ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)))
+            (if (or (= a0 10) (= a0 11))
+              (return (call-leaf kc7_dom_push vm (if (= a0 11) 258 0) (if (= a0 10) 1 0) a1 0)))))
+        (if (= act 6)
+          (let ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48)))
+            (if (or (= a0 0) (= a0 1) (= a0 2))
+              (progn
+                (put-u64! vm 32 1)
+                (put-u64! vm 40 (bit-or (if (= a0 0) 6 (if (= a0 1) 2 3)) (shl a1 8)))
+                (put-u64! vm 48 a2)
+                (put-u64! vm 56 (if (= a0 0) 3 (if (= a0 1) 1 0)))
+                (return 6)))
+            (if (or (= a0 11) (= a0 12) (= a0 18))
+              (return (call-leaf kc7_dom_push vm (if (= a0 12) 256 0) (if (= a0 18) 3 0) a1 1)))))
+        (return act)))))
+
+;; Part 3: kernel.c Wave-23C wrapper (kc7_kern_step) eliminating tp[15]/tl[15]/ltab/smap/act=4 boilerplate.
+(def xa-kc7-kern-src ()
+  '(;; Packs kernel-map/GDT/TSS/prot metadata from ctx[1024..1144) (km[15]) into ctx[256..704).
+    (def kc7_pack_meta_in ((ctx (slice u8 mut)) (ka i64)) -> i64
+      (let ((k i64 (bit-and ka 255)) (arg i64 (shr ka 8)))
+        (if (= k 0)
+          (let ((i i64 0) (pt0 i64 (load-u64 ctx 1064)))
+            (while (< i 5) (put-u64! ctx (+ 256 (shl i 3)) (load-u64 ctx (+ 1024 (shl i 3)))) (set! i (+ i 1)))
+            (put-u64! ctx 296 (load-u64 ctx 456))
+            (put-u64! ctx 304 pt0) (put-u64! ctx 312 (+ pt0 4096))
+            (put-u64! ctx 320 (+ pt0 8192)) (put-u64! ctx 328 arg) (put-u64! ctx 336 101) (return 0)))
+        (if (= k 1)
+          (let ((pt0 i64 (load-u64 ctx 1064)))
+            (put-u64! ctx 256 (load-u64 ctx 1104)) (put-u64! ctx 264 (load-u64 ctx 1112))
+            (put-u64! ctx 272 (load-u64 ctx 1088)) (put-u64! ctx 280 (load-u64 ctx 1096))
+            (put-u64! ctx 288 pt0) (put-u64! ctx 296 (+ pt0 4096))
+            (put-u64! ctx 304 (+ pt0 8192)) (put-u64! ctx 312 102) (return 0)))
+        (if (= k 2)
+          (let ((ks i64 (+ (load-u64 ctx 1128) (shl (+ arg 1) 14))))
+            (put-u64! ctx 256 ks) (put-u64! ctx 264 (+ (load-u64 ctx 1120) (* arg 40960)))
+            (put-u64! ctx 272 8192) (put-u64! ctx 280 (+ (load-u64 ctx 1136) (* arg 104)))
+            (put-u64! ctx 288 103) (return ks)))
+        (let ((z i64 512)) (while (< z 688) (put-u64! ctx z 0) (set! z (+ z 8))))
+        (put-u64! ctx 512 (load-u64 ctx 1120)) (put-u64! ctx 520 (load-u64 ctx 416))
+        (put-u64! ctx 688 104) (return 0)))
+
+    ;; Resolves kernel tp index ti (0..14) or smap index into (base_id, off, len) at ctx[out..out+24).
+    ;; Base IDs: 0=&kctl 1=st 2=mbox 3=LAPIC(phys) 4=doms 5=f 6=line 7=percpu 8=caps_all 9=objs
+    ;;   10=ctx 11=gdt 12=tss 13=idt 14=kernel_pt 15=kernel_pd 16=kernel_pd_mmio.
+    (def kc7_kern_tp ((ctx (slice u8 mut)) (ti i64) (out i64)) -> i64
+      (let ((b i64 0) (o i64 0) (l i64 0))
+        (if (= ti 0) (progn (set! b 0) (set! l 128)))
+        (if (= ti 1) (progn (set! b 1) (set! l 8192)))
+        (if (= ti 2) (progn (set! b 2) (set! l 512)))
+        (if (= ti 3) (progn (set! b 3) (set! l 4096)))
+        (if (= ti 4) (progn (set! b 4) (set! l 20096)))
+        (if (= ti 5) (progn (set! b 5) (set! l (load-u64 ctx 1152))))
+        (if (= ti 6) (progn (set! b 6) (set! l (load-u64 ctx 1160))))
+        (if (= ti 7) (progn (set! b 7) (set! l 1024)))
+        (if (= ti 8) (progn (set! b 10) (set! o 256) (set! l 104)))
+        (if (= ti 9) (progn (set! b 10) (set! o 320) (set! l 48)))
+        (if (= ti 10) (progn (set! b 8) (set! l 16384)))
+        (if (= ti 11) (progn (set! b 9) (set! l 1024)))
+        (if (= ti 12) (progn (set! b 10) (set! o 512) (set! l 256)))
+        (if (= ti 13) (progn (set! b 10) (set! o 0) (set! l 512)))
+        (if (= ti 14) (progn (set! b 10) (set! o 768) (set! l 64)))
+        (put-u64! ctx out b) (put-u64! ctx (+ out 8) o) (put-u64! ctx (+ out 16) l)
+        (return 0)))
+
+    ;; Maps smap[0..8] -> tp index {4, 1, 7, 10, 11, 12, 13, 14, 9}.
+    (def kc7_smap ((idx i64)) -> i64
+      (if (= idx 0) (return 4)) (if (= idx 1) (return 1)) (if (= idx 2) (return 7))
+      (if (= idx 3) (return 10)) (if (= idx 4) (return 11)) (if (= idx 5) (return 12))
+      (if (= idx 6) (return 13)) (if (= idx 7) (return 14)) (return 9))))
+
+;; Part 3b: kernel.c act=4/act=5/act=6 routers (kc7_kern_xlat4, kc7_kern_step, kc7_shell_kern).
+(def xa-kc7-kern-src-p2 ()
+  '(;; Translates kernel act=4 (c0 = 3,4,9,10..24) into unified descriptor at ctx[1168..1264).
+    ;; ctx[1168]=fn_kind (0=kc6_leaf_call, 1=kc6_tri_call, 2=pass_c_act4), ctx[1176]=post_mode (0=raw, 1=ne0, 2=eq0, 3=eq1, 4=sq_copy).
+    ;; ctx[1184..1256)=(b0,o0,l0, b1,o1,l1, b2,o2,l2). Reads sh from ctx[1144] and percpu_va from ctx[1280].
+    (def kc7_kern_xlat4 ((pc (slice u8 mut)) (kctl (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+      (let* ((sh i64 (load-u64 ctx 1144)) (co i64 (if (!= sh 0) 848 40)) (c0 i64 (load-u64 ctx co))
+             (c1 i64 (load-u64 ctx (+ co 8))) (c2 i64 (load-u64 ctx (+ co 16))) (_ i64 0))
+        (put-u64! ctx 1168 2) (put-u64! ctx 1176 0)
+        (if (or (= c0 0) (= c0 1) (= c0 5) (= c0 6) (= c0 7) (= c0 8))
+          (progn (if (= c0 0) (put-u64! ctx 280 106)) (return 4)))
+        (put-u64! ctx 1168 0)
+        (if (= c0 24)
+          (progn
+            (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c1) 1184))
+            (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c2) 1208))
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 (+ co 24)) (put-u64! ctx 1248 32)
+            (return 4)))
+        (if (= c0 3)
+          (let ((ks i64 (call-leaf kc7_pack_meta_in ctx (bit-or 2 (shl c1 8)))))
+            (put-u64! pc (shl c1 8) (+ (load-u64 ctx 1280) (shl c1 8)))
+            (put-u64! pc (+ (shl c1 8) 16) ks)
+            (put-u64! ctx 1184 11) (put-u64! ctx 1192 (* c1 72)) (put-u64! ctx 1200 72)
+            (put-u64! ctx 1208 12) (put-u64! ctx 1216 (* c1 104)) (put-u64! ctx 1224 104)
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 256) (put-u64! ctx 1248 40)
+            (return 4)))
+        (if (= c0 4)
+          (progn
+            (set! _ (call-leaf kc7_pack_meta_in ctx 3))
+            (put-u64! ctx 1184 13) (put-u64! ctx 1192 0) (put-u64! ctx 1200 4096)
+            (put-u64! ctx 1208 12) (put-u64! ctx 1216 0) (put-u64! ctx 1224 416)
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 512) (put-u64! ctx 1248 184)
+            (return 4)))
+        (if (= c0 21)
+          (progn
+            (set! _ (call-leaf kc7_pack_meta_in ctx (shl c1 8)))
+            (put-u64! ctx 1176 1)
+            (put-u64! ctx 1184 14) (put-u64! ctx 1192 0) (put-u64! ctx 1200 12288)
+            (put-u64! ctx 1208 15) (put-u64! ctx 1216 0) (put-u64! ctx 1224 4096)
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 256) (put-u64! ctx 1248 88)
+            (return 4)))
+        (if (= c0 22)
+          (progn
+            (put-u64! ctx 1176 2)
+            (put-u64! ctx 1256 4) (put-u64! ctx 1264 0) (put-u64! ctx 1272 105)
+            (put-u64! ctx 1184 16) (put-u64! ctx 1192 0) (put-u64! ctx 1200 4096)
+            (put-u64! ctx 1208 0) (put-u64! ctx 1216 0) (put-u64! ctx 1224 0)
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 1256) (put-u64! ctx 1248 24)
+            (return 4)))
+        (if (= c0 23)
+          (progn
+            (set! _ (call-leaf kc7_pack_meta_in ctx 1))
+            (put-u64! ctx 1176 3)
+            (put-u64! ctx 1184 15) (put-u64! ctx 1192 0) (put-u64! ctx 1200 4096)
+            (put-u64! ctx 1208 16) (put-u64! ctx 1216 0) (put-u64! ctx 1224 4096)
+            (put-u64! ctx 1232 10) (put-u64! ctx 1240 256) (put-u64! ctx 1248 64)
+            (return 4)))
+        (if (or (= c0 9) (= c0 11))
+          (progn
+            (if (= c0 9) (progn (put-u64! kctl 112 c1) (put-u64! kctl 120 c2)))
+            (put-u64! ctx 1168 1)
+            (put-u64! ctx 1184 0) (put-u64! ctx 1192 0) (put-u64! ctx 1200 128)
+            (put-u64! ctx 1208 7) (put-u64! ctx 1216 (if (= c0 11) (shl c1 8) 0))
+            (put-u64! ctx 1224 (if (= c0 11) 256 1024))
+            (put-u64! ctx 1232 3) (put-u64! ctx 1240 0) (put-u64! ctx 1248 4096)
+            (return 4)))
+        ;; c0 in 10..20 via ltab: 10:(3,7,109) 12:(7,3,111) 13:(4,7,110) 14:(2,7,112)
+        ;;   15:(0,8,114) 17:(0,1,115) 18:(9,8,116) 19:(7,8,108) 20:(7,8,107)
+        (let ((t0 i64 (if (= c0 10) 3 (if (or (= c0 12) (= c0 19) (= c0 20)) 7
+                        (if (= c0 13) 4 (if (= c0 14) 2 (if (= c0 18) 9 0))))))
+              (t1 i64 (if (or (= c0 10) (= c0 13) (= c0 14)) 7
+                        (if (= c0 12) 3 (if (= c0 17) 1 8))))
+              (op i64 (if (= c0 10) 109 (if (= c0 12) 111 (if (= c0 13) 110
+                        (if (= c0 14) 112 (if (= c0 15) 114 (if (= c0 17) 115
+                          (if (= c0 18) 116 (if (= c0 19) 108 107))))))))))
+          (set! _ (call-leaf kc7_kern_tp ctx t0 1184))
+          (set! _ (call-leaf kc7_kern_tp ctx t1 1208))
+          (if (= op 112)
+            (progn
+              (put-u64! ctx 1176 4)
+              (put-u64! ctx 1256 c1) (put-u64! ctx 1264 112)
+              (put-u64! ctx 1232 10) (put-u64! ctx 1240 1256) (put-u64! ctx 1248 16))
+            (progn
+              (put-u64! ctx 1256 c1)
+              (put-u64! ctx 1264 (if (= op 110) (load-u64 ctx 488) c2))
+              (put-u64! ctx 1272 op)
+              (put-u64! ctx 1232 10) (put-u64! ctx 1240 1256) (put-u64! ctx 1248 24)))
+          (return 4))))))
+
+;; Part 3c: kernel.c top-level step wrappers (kc7_kern_step, kc7_shell_kern).
+(def xa-kc7-kern-src-p3 ()
+  '(;; Top-level Wave-23C kernel.c wrapper driving kc6_kern_step (sh=0).
+    ;; ctx[164 * 8 = 1312 B]: 0..1024 base ctx, 1024..1144 km[15], 1144 sh, 1152 flen, 1160 clen,
+    ;;   1168 fn_kind, 1176 post_mode, 1184..1256 descriptors, 1256..1280 w[3], 1280 percpu_va, 1288 pend_x4.
+    (def kc7_kern_step ((pc (slice u8 mut)) (ctx (slice u8 mut)) (aux (slice u8 mut))) -> i64
+      (if (or (< (len pc) 1024) (< (len ctx) 1312)) (return 0))
+      (if (!= (load-u64 ctx 1288) 0)
+        (progn (put-u64! ctx 1288 0) (return (call-leaf kc7_kern_xlat4 pc aux ctx))))
+      (let* ((sh i64 (load-u64 ctx 1144)) (rvo i64 (if (!= sh 0) 904 96))
+             (pm i64 (load-u64 ctx 1176)) (_ i64 0))
+        (if (!= pm 0)
+          (let ((rv i64 (load-u64 ctx rvo)))
+            (put-u64! ctx 1176 0)
+            (if (= pm 1) (put-u64! ctx rvo (if (!= rv 0) 1 0)))
+            (if (= pm 2) (put-u64! ctx rvo (if (= rv 0) 1 0)))
+            (if (= pm 3) (put-u64! ctx rvo (if (= rv 1) 1 0)))
+            (if (= pm 4) (put-u64! ctx 256 (load-u64 ctx 1256)))))
+        (let ((act i64 (call-leaf kc6_kern_step pc ctx aux)))
+          (if (= act 4)
+            (if (and (= (load-u64 ctx 40) 9) (!= (load-u64 ctx 32) 0))
+              (progn (put-u64! ctx 32 0) (put-u64! ctx 1288 1) (return 15))
+              (return (call-leaf kc7_kern_xlat4 pc aux ctx))))
+          (if (= act 5)
+            (let ((c0 i64 (load-u64 ctx 40)) (c1 i64 (load-u64 ctx 48)))
+              (if (= c0 0) (progn (put-u64! ctx 48 8) (return 5)))
+              (if (= c0 6)
+                (progn
+                  (if (= c1 2)
+                    (put-u64! ctx 304
+                      (if (and (= (load-u64 ctx 264) 6)
+                               (u>= (load-u64 ctx 280) (load-u64 ctx 1048))
+                               (u< (load-u64 ctx 280) (load-u64 ctx 1056))) 1 0)))
+                  (put-u64! ctx 40 (if (= c1 1) 1 0))
+                  (put-u64! ctx 1184 7) (put-u64! ctx 1192 0) (put-u64! ctx 1200 1024)
+                  (put-u64! ctx 1208 10) (put-u64! ctx 1216 256) (put-u64! ctx 1224 (if (= c1 1) 96 56))
+                  (put-u64! ctx 1232 0) (put-u64! ctx 1240 0) (put-u64! ctx 1248 0)
+                  (return 6)))
+              (if (or (= c0 1) (= c0 12))
+                (progn (put-u64! ctx 40 1) (put-u64! ctx 48 (if (= c0 1) 2 14))
+                       (put-u64! ctx 56 0) (put-u64! ctx 64 0) (put-u64! ctx 72 0) (put-u64! ctx 80 0) (return 5)))
+              (if (= c0 4)
+                (progn (put-u64! ctx 40 1) (put-u64! ctx 48 16) (put-u64! ctx 56 5)
+                       (put-u64! ctx 64 c1) (put-u64! ctx 72 0) (put-u64! ctx 80 (load-u64 ctx 456)) (return 5)))))
+          (return act))))
+
+    ;; Shell-mode wrapper (sh=1) over ctx[1344] (168 x u64): derives ctx[119..123] from kglob,
+    ;; expands act=5 c0=14/17/18 sub-steps into unified act=5/act=6 calls, and resolves act=4/6 descriptors.
+    (def kc7_shell_kern ((doms (slice u8 mut)) (st (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+      (if (or (< (len doms) 20096) (< (len st) 8192) (< (len ctx) 1344)) (return 0))
+      (if (= (load-u64 ctx 952) 0)
+        (progn
+          (put-u64! ctx 952 (load-u64 ctx 416)) (put-u64! ctx 960 (load-u64 ctx 408))
+          (put-u64! ctx 968 (load-u64 ctx 400))
+          (put-u64! ctx 976 (bit-or (if (!= (bit-and (load-u64 ctx 432) 4) 0) 1 0)
+                                    (if (!= (load-u64 ctx 424) 0) 2 0)))
+          (put-u64! ctx 984 (load-u64 ctx 448))))
+      (let ((sw i64 (load-u64 ctx 1312)) (_ i64 0))
+        (if (= sw 1)
+          (progn (put-u64! ctx 1312 0) (put-u64! ctx 848 7) (put-u64! ctx 856 0) (return 5)))
+        (if (= sw 2)
+          (progn (put-u64! ctx 1312 0) (put-u64! ctx 848 14) (return 5)))
+        (if (= sw 3)
+          (progn (put-u64! ctx 1312 0) (put-u64! ctx 848 16) (put-u64! ctx 856 14)
+                 (put-u64! ctx 864 0) (put-u64! ctx 872 0) (return 5)))
+        (if (= sw 4)
+          (let ((d i64 (load-u64 ctx 904)) (c1 i64 (load-u64 ctx 1320)) (c4 i64 (load-u64 ctx 1328)))
+            (put-u64! ctx 1312 0)
+            (if (= c1 1)
+              (if (or (< d 0) (and (!= c4 0) (!= d (- c4 1))))
+                (progn (put-u64! ctx 256 7575175452474838884) (put-u32! ctx 264 2019910766)
+                       (put! ctx 268 0) (put-u64! ctx 848 8) (return 5))
+                (return 15)))
+            (put-u64! ctx 848 5)
+            (put-u64! ctx 1184 4) (put-u64! ctx 1192 0) (put-u64! ctx 1200 20096)
+            (put-u64! ctx 1208 10) (put-u64! ctx 1216 904) (put-u64! ctx 1224 8)
+            (put-u64! ctx 1232 0) (put-u64! ctx 1240 0) (put-u64! ctx 1248 0) (return 6))))
+      (let ((act i64 (call-leaf kc5_shell_kern doms st ctx)) (_ i64 0))
+        (if (= act 4) (return (call-leaf kc7_kern_xlat4 st doms ctx)))
+        (if (= act 5)
+          (let ((c0 i64 (load-u64 ctx 848)) (c1 i64 (load-u64 ctx 856)) (c2 i64 (load-u64 ctx 864))
+                (c3 i64 (load-u64 ctx 872)) (c4 i64 (load-u64 ctx 880)))
+            (if (= c0 8) (set! _ (call-leaf kc6_put_err ctx 256 c1)))
+            (if (= c0 14)
+              (progn
+                (put-u64! ctx 1312 (if (= c1 1) 1 (if (= c1 2) 2 0)))
+                (put-u64! ctx 848 18)
+                (put-u64! ctx 1184 0) (put-u64! ctx 1192 0) (put-u64! ctx 1200 0)
+                (put-u64! ctx 1208 0) (put-u64! ctx 1216 0) (put-u64! ctx 1224 0)
+                (put-u64! ctx 1232 10) (put-u64! ctx 1240 856) (put-u64! ctx 1248 8) (return 6)))
+            (if (and (= c0 17) (= c1 0))
+              (progn (put-u64! ctx 1312 3) (put-u64! ctx 848 0) (put-u64! ctx 856 10) (return 5)))
+            (if (and (= c0 17) (or (= c1 9) (= c1 10)))
+              (progn (put-u64! ctx 848 1) (put-u64! ctx 856 (if (= c1 9) 11 15))
+                     (put-u64! ctx 864 0) (put-u64! ctx 872 0) (put-u64! ctx 880 0) (put-u64! ctx 888 0) (return 5)))
+            (if (and (= c0 17) (or (= c1 1) (= c1 2) (= c1 3)))
+              (progn
+                (put-u64! ctx 1312 4) (put-u64! ctx 1320 c1) (put-u64! ctx 1328 c4)
+                (put-u64! ctx 1184 (if (= c1 1) c2 (load-u64 ctx 800)))
+                (put-u64! ctx 1192 (if (= c1 1) 0 (load-u64 ctx 808)))
+                (put-u64! ctx 1200 (if (= c1 1) 0 (load-u64 ctx 816)))
+                (put-u64! ctx 1208 (if (and (= c1 3) (u< (load-u64 ctx 824) 16)) (load-u64 ctx 824) -1))
+                (put-u64! ctx 1216 (if (= c1 1) 0 (load-u64 ctx 784)))
+                (put-u64! ctx 1224 (if (= c1 1) c3 (load-u64 ctx 792)))
+                (return 5)))
+            (if (and (= c0 18) (= c1 8))
+              (let ((nl i64 (shl (load-u64 ctx 56) 3)))
+                (put-u64! ctx 848 17)
+                (put-u64! ctx 1184 17) (put-u64! ctx 1192 0) (put-u64! ctx 1200 nl)
+                (put-u64! ctx 1208 18) (put-u64! ctx 1216 0) (put-u64! ctx 1224 nl)
+                (put-u64! ctx 1232 10) (put-u64! ctx 1240 512) (put-u64! ctx 1248 56) (return 6)))
+            (if (and (= c0 18) (= c1 9))
+              (progn
+                (put-u64! ctx 1168 0) (put-u64! ctx 1176 0)
+                (put-u64! ctx 256 c2) (put-u64! ctx 264 c3) (put-u64! ctx 272 c4) (put-u64! ctx 280 39)
+                (put-u64! ctx 1184 17) (put-u64! ctx 1192 0) (put-u64! ctx 1200 4096)
+                (put-u64! ctx 1208 18) (put-u64! ctx 1216 0) (put-u64! ctx 1224 4096)
+                (put-u64! ctx 1232 10) (put-u64! ctx 1240 256) (put-u64! ctx 1248 32) (return 4)))))
+        (if (= act 6)
+          (let ((c0 i64 (load-u64 ctx 848)) (c1 i64 (load-u64 ctx 856)) (c2 i64 (load-u64 ctx 864))
+                (c3 i64 (load-u64 ctx 872)) (c4 i64 (load-u64 ctx 880)) (c5 i64 (load-u64 ctx 888))
+                (c6 i64 (load-u64 ctx 896)))
+            (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c1) 1184))
+            (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c2) 1208))
+            (set! _ (call-leaf kc7_kern_tp ctx (call-leaf kc7_smap c5) 1232))
+            (if (= c0 8) (put-u64! ctx 1200 0))
+            (put-u64! ctx 1216 (+ (load-u64 ctx 1216) c3))
+            (if (!= c4 0) (put-u64! ctx 1224 c4))
+            (put-u64! ctx 1248 c6)
+            (return 6)))
+        (return act)))))
+
+;; Wave-23C Kernel Core leaves (11 leaves, strictly topological order).
+(def xa-kcore7-mod-src ()
+  (append (xa-kc7-kdev-src) (xa-kc7-dom-src) (xa-kc7-kern-src) (xa-kc7-kern-src-p2) (xa-kc7-kern-src-p3)))
+
+;; Combined Unified Kernel Core release module (kcore + kcore2..kcore7).
+(def xa-kcore7-all-mod-src ()
+  (append (xa-kcore6-all-mod-src) (xa-kcore7-mod-src)))
+
+;; Emits the combined Unified Kernel Core leaf blob (.alien.kern) and x86-64 MIR dump.
+(def xa-kcore7-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (xa-kcore7-all-mod-src)) "capstone_kcore_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits the combined Unified Kernel Core AArch64 MIR dump for dual-architecture --strict-unpriv verification.
+(def xa-kcore7-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (xa-kcore7-all-mod-src)) out))

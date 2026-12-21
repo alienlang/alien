@@ -1,0 +1,123 @@
+;;; AlienOS Unified Host VMM Wave-23C Coroutine Wrapper Leaves (kvm_unified_vmm4_leaves.aln).
+;;; Combined with kvm_unified_vmm{,2,3}_leaves.aln via xa-vmm4-all-emit into .text.alien_vmm so
+;;; vmm4_step owns all VmmMem/stack/RAM slice descriptor resolution, disk/file/net buffer offsets,
+;;; pread/pwrite/fdatasync result semantics, and COM1/op16 packing inside MIR-verified dual-arch
+;;; --strict-unpriv Typed Alien-S (0 SIMD/x87, <= 6 ABI words).
+
+;; Wave-23C VMM4 descriptor resolver and coroutine wrapper.
+(def xa-vmm4-mod-src ()
+  '(;; Resolves legacy slot index q (0..24) into packed (tag=(off<<3)|base, len) at io[out_off..out_off+16).
+    ;; Base IDs: 0=vm.mem, 1=st, 2=io, 3=vm.ram, 4=run, 5=scr, 6=NULL.
+    (def vmm4_slot_desc ((st (slice u8 mut)) (io (slice u8 mut)) (q i64) (out_off i64)) -> i64
+      (let ((tag i64 6) (ln i64 0))
+        (if (= q 0) (progn (set! tag 1) (set! ln 0)))
+        (if (and (>= q 1) (<= q 4)) (progn (set! tag (shl (+ 448 (* (- q 1) 160)) 3)) (set! ln 160)))
+        (if (= q 5) (progn (set! tag 0) (set! ln 3600)))
+        (if (= q 6) (progn (set! tag (shl 276224 3)) (set! ln 1048736)))
+        (if (= q 7) (progn (set! tag (shl 1324992 3)) (set! ln 1048736)))
+        (if (= q 8) (progn (set! tag (shl 11584 3)) (set! ln 4224)))
+        (if (= q 9) (progn (set! tag (shl 15808 3)) (set! ln 256320)))
+        (if (= q 10) (progn (set! tag (shl 1088 3)) (set! ln 512)))
+        (if (= q 11) (progn (set! tag 4) (set! ln 96)))
+        (if (= q 12) (progn (set! tag (shl 2184 3)) (set! ln 32)))
+        (if (= q 13) (progn (set! tag (bit-or (shl 280 3) 1)) (set! ln 40)))
+        (if (= q 14) (progn (set! tag (shl 2216 3)) (set! ln 32)))
+        (if (= q 15) (progn (set! tag 2) (set! ln 96)))
+        (if (= q 16) (progn (set! tag 3) (set! ln 67108864)))
+        (if (= q 17) (progn (set! tag (bit-or (shl 320 3) 1)) (set! ln 56)))
+        (if (= q 18) (progn (set! tag 4) (set! ln (load-u64 st 392))))
+        (if (= q 19) (progn (set! tag (shl 2136 3)) (set! ln 48)))
+        (if (= q 20) (progn (set! tag (shl 3648 3)) (set! ln 7936)))
+        (if (= q 23) (progn (set! tag 5) (set! ln (load-u64 st 400))))
+        (if (= q 24) (progn (set! tag (bit-or (shl 376 3) 1)) (set! ln 16)))
+        (put-u64! io out_off tag)
+        (put-u64! io (+ out_off 8) ln)
+        (return 0)))
+
+    ;; Translates raw disk I/O result from C back into vmm3_step return semantics (c[6]@144).
+    ;; Saved disk tag at st[256]: 0=none, 1=expect_sz_bool (r != sz), 2=expect_sz_len (r == sz ? sz : -1), 3=zero_bool (r != 0).
+    (def vmm4_disk_post ((st (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((tag i64 (load-u64 st 256)) (sz i64 (load-u64 st 264)) (r i64 (load-u64 io 144)))
+        (put-u64! st 256 0)
+        (if (= tag 1) (put-u64! io 144 (if (!= r sz) 1 0)))
+        (if (= tag 2) (put-u64! io 144 (if (= r sz) sz -1)))
+        (if (= tag 3) (put-u64! io 144 (if (!= r 0) 1 0)))
+        (return 0)))
+
+    ;; Rewrites act=6 (disk), act=7 (net send), and act=8 (atomic file write) offsets in io[96..160).
+    (def vmm4_xlat_io ((st (slice u8 mut)) (io (slice u8 mut)) (act i64)) -> i64
+      (let ((c0 i64 (load-u64 io 96)) (c1 i64 (load-u64 io 104))
+            (c2 i64 (load-u64 io 112)) (c3 i64 (load-u64 io 120)))
+        (if (= act 6)
+          (if (= c0 2)
+            (progn (put-u64! st 256 3) (put-u64! io 96 2) (return 6))
+            (let ((moff i64 (if (<= c0 1) (+ (if (!= c3 0) 1324992 276224) 160)
+                              (+ 272128 (if (= c0 5) c1 0))))
+                  (sz i64 (if (= c0 5) 512 c2))
+                  (doff i64 (if (= c0 5) (+ c2 c1) c1))
+                  (is_wr i64 (if (or (= c0 0) (= c0 3)) 0 1)))
+              (put-u64! st 256 (if (= c0 3) 2 1))
+              (put-u64! st 264 sz)
+              (put-u64! io 96 is_wr) (put-u64! io 104 moff)
+              (put-u64! io 112 sz) (put-u64! io 120 doff)
+              (return 6))))
+        (if (and (= act 7) (= c0 0))
+          (progn (put-u64! io 104 13772) (put-u64! io 112 (- c1 12)) (return 7)))
+        (if (and (= act 8) (<= c0 6))
+          (let ((doff i64 (+ 2374016 (* c1 2048))))
+            (put-u64! io 144 doff)
+            (put-u64! io 152 (+ doff 1024))
+            (if (= c0 3)
+              (put-u64! io 120 (if (= c1 0) (+ 2184 c3) c3)))
+            (return 8)))
+        (return act)))
+
+    ;; Advances one Host VMM4 coroutine step over st[416], io[256] (vmm3_io@0..192, args@192..240, sel_desc@240..256), and mem.
+    ;; Resolves all VmmMem/stack/RAM descriptors, COM1 cio, op16, disk/net/file offsets, and raw pread/pwrite/fdatasync results.
+    (def vmm4_step ((st (slice u8 mut)) (io (slice u8 mut)) (mem (slice u8 mut))) -> i64
+      (if (or (< (len st) 416) (< (len io) 256)) (progn (put-u64! io 0 1) (return 0)))
+      (let ((_ i64 0))
+        (if (!= (load-u64 st 256) 0) (set! _ (call-leaf vmm4_disk_post st io)))
+        (if (!= (load-u64 st 272) 0)
+          (progn
+            (put-u64! st 272 0)
+            (put-u64! io 152 (load-u64 io 232))))
+        (let ((act i64 (call-leaf vmm3_step st io mem))
+              (sel i64 (load-u64 io 184)))
+          (set! _ (call-leaf vmm4_slot_desc st io (if (u< sel 15) sel 0) 240))
+          (if (= act 3)
+            (let ((c0 i64 (load-u64 io 96)))
+              (if (< c0 21)
+                (progn
+                  (put-u64! st 376 (load-u64 io 120))
+                  (put-u64! st 384 0)
+                  (set! _ (call-leaf vmm4_slot_desc st io c0 192))
+                  (set! _ (call-leaf vmm4_slot_desc st io (load-u64 io 104) 208))
+                  (set! _ (call-leaf vmm4_slot_desc st io (load-u64 io 112) 224))))
+              (if (= c0 21)
+                (progn
+                  (put-u64! io 192 (load-u64 io 112))
+                  (put-u64! io 200 (load-u64 io 120))
+                  (put-u64! io 208 (load-u64 io 128))
+                  (put-u64! io 216 (load-u64 io 136))
+                  (put-u64! io 224 0)
+                  (put-u64! io 232 0)
+                  (put-u64! st 272 1)))
+              (return 3)))
+          (if (or (= act 6) (= act 7) (= act 8))
+            (return (call-leaf vmm4_xlat_io st io act)))
+          (return act))))))
+
+;; Emits unified Host VMM leaf blob (vmm + vmm2 + vmm3 + vmm4) into .text.alien_vmm and x86-64 MIR dump.
+(def xa-vmm4-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob
+    (xa-air-rt-s-expand-mod
+      (append (xa-vmm-mod-src) (xa-vmm2-mod-src) (xa-vmm3-mod-src) (xa-vmm4-mod-src)))
+    "kvm_vmm_leaves" ".text.alien_vmm" raw wrapper dump))
+
+;; Emits unified Host VMM AArch64 MIR dump (vmm + vmm2 + vmm3 + vmm4) for dual-arch --strict-unpriv verification.
+(def xa-vmm4-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump
+    (xa-air-rt-s-expand-mod
+      (append (xa-vmm-mod-src) (xa-vmm2-mod-src) (xa-vmm3-mod-src) (xa-vmm4-mod-src)))
+    out))

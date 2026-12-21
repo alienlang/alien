@@ -1,0 +1,403 @@
+;;; examples/alien_os/unified_a64/a64_el0_emit.aln -- Pure-Alien EM_AARCH64 relocatable object
+;;; emitter for the 4 freestanding Capstone EL0 services (cap_{init,blk,files,nic}_a64.elf) and the
+;;; qemu-aarch64 EL0 unit-test runtime shim (replaces user_a64_rt.h, user_a64_unit_shim.c, and the
+;;; bare-metal C main loop of user_a64_files.c with zero FP/SIMD instructions).
+
+(module a64_el0_emit
+  (export emit-el0-svc-obj emit-unit-shim-obj)
+
+  ;; Encode a 16-bit little-endian integer as 2 bytes.
+  (def- u16le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode a 32-bit little-endian integer as 4 bytes.
+  (def- u32le ((v i64)) -> str
+    (cat (u16le v) (u16le (fxshr v 16))))
+
+  ;; Encode a 64-bit little-endian integer as 8 bytes.
+  (def- u64le ((v i64)) -> str
+    (cat (u32le v) (u32le (fxshr v 32))))
+
+  ;; Binary-exponentiation zero-byte padding helper.
+  (def- rep-zero ((chunk str) (n i64) (acc str)) -> str
+    (cond
+      ((fx<= n 0) acc)
+      ((fx= (fxand n 1) 1) (rep-zero (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+      (t (rep-zero (cat chunk chunk) (fxshr n 1) acc))))
+
+  ;; Return a string of n zero bytes.
+  (def- zero-bytes ((n i64)) -> str (rep-zero (bytes-byte 0) n ""))
+
+  ;; Encode a list of 32-bit AArch64 instruction words into little-endian bytes.
+  (def- encode-insns-loop ((ws (list i64)) (acc (list str))) -> str
+    (if (null ws) (bytes-concat (reverse acc))
+      (encode-insns-loop (cdr ws) (cons (u32le (car ws)) acc))))
+
+  ;; Encode a list of 32-bit AArch64 instruction words as a byte string.
+  (def- encode-insns ((ws (list i64))) -> str (encode-insns-loop ws nil))
+
+  ;; AArch64 MOVZ Xd, #imm16, LSL #(hw*16).
+  (def- i-movz ((rd i64) (imm16 i64) (hw i64)) -> i64
+    (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl imm16 5) rd))))
+
+  ;; AArch64 MOVN Xd, #imm16.
+  (def- i-movn ((rd i64) (imm16 i64)) -> i64
+    (fxor 2457862144 (fxor (fxshl imm16 5) rd)))
+
+  ;; AArch64 MOV Xd, Xm (ORR Xd, XZR, Xm).
+  (def- i-mov ((rd i64) (rm i64)) -> i64
+    (fxor 2852127712 (fxor (fxshl rm 16) rd)))
+
+  ;; AArch64 MOV Wd, Wm (zero-extends 32-bit argument into 64-bit register).
+  (def- i-movw ((rd i64) (rm i64)) -> i64
+    (fxor 704644064 (fxor (fxshl rm 16) rd)))
+
+  ;; AArch64 ADD Xd, Xn, #imm12 (supports SP=31).
+  (def- i-add-i ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 2432696320 (fxor (fxshl imm12 10) (fxor (fxshl rn 5) rd))))
+
+  ;; AArch64 SUB Xd, Xn, #imm12 (supports SP=31).
+  (def- i-sub-i ((rd i64) (rn i64) (imm12 i64)) -> i64
+    (fxor 3506438144 (fxor (fxshl imm12 10) (fxor (fxshl rn 5) rd))))
+
+  ;; AArch64 CMP Xn, #imm12 (SUBS XZR, Xn, #imm12).
+  (def- i-cmp-i ((rn i64) (imm12 i64)) -> i64
+    (fxor 4043309087 (fxor (fxshl imm12 10) (fxshl rn 5))))
+
+  ;; AArch64 LDR Xt, [Xn, #off] (off must be a non-negative multiple of 8).
+  (def- i-ldr ((rt i64) (rn i64) (off i64)) -> i64
+    (fxor 4181721088 (fxor (fxshl (fxshr off 3) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; AArch64 STR Xt, [Xn, #off] (off must be a non-negative multiple of 8).
+  (def- i-str ((rt i64) (rn i64) (off i64)) -> i64
+    (fxor 4177526784 (fxor (fxshl (fxshr off 3) 10) (fxor (fxshl rn 5) rt))))
+
+  ;; AArch64 STR Xt, [Xn, Xm] (unscaled 64-bit register offset store).
+  (def- i-str-rr ((rt i64) (rn i64) (rm i64)) -> i64
+    (fxor 4162873344 (fxor (fxshl rm 16) (fxor (fxshl rn 5) rt))))
+
+  ;; AArch64 STP Xt1, Xt2, [SP, #off]! (pre-index, signed off multiple of 8).
+  (def- i-stp-pre ((rt1 i64) (rt2 i64) (off i64)) -> i64
+    (fxor 2843738112 (fxor (fxshl (fxand (fxshr off 3) 127) 15)
+                           (fxor (fxshl rt2 10) (fxor (fxshl 31 5) rt1)))))
+
+  ;; AArch64 STP Xt1, Xt2, [SP, #off] (signed offset multiple of 8).
+  (def- i-stp ((rt1 i64) (rt2 i64) (off i64)) -> i64
+    (fxor 2835349504 (fxor (fxshl (fxand (fxshr off 3) 127) 15)
+                           (fxor (fxshl rt2 10) (fxor (fxshl 31 5) rt1)))))
+
+  ;; AArch64 LDP Xt1, Xt2, [SP, #off] (signed offset multiple of 8).
+  (def- i-ldp ((rt1 i64) (rt2 i64) (off i64)) -> i64
+    (fxor 2839543808 (fxor (fxshl (fxand (fxshr off 3) 127) 15)
+                           (fxor (fxshl rt2 10) (fxor (fxshl 31 5) rt1)))))
+
+  ;; AArch64 LDP Xt1, Xt2, [SP], #off (post-index, signed off multiple of 8).
+  (def- i-ldp-post ((rt1 i64) (rt2 i64) (off i64)) -> i64
+    (fxor 2831155200 (fxor (fxshl (fxand (fxshr off 3) 127) 15)
+                           (fxor (fxshl rt2 10) (fxor (fxshl 31 5) rt1)))))
+
+  ;; AArch64 ADRP Xd, 0 (paired with R_AARCH64_ADR_PREL_PG_HI21=275).
+  (def- i-adrp ((rd i64)) -> i64 (fxor 2415919104 rd))
+
+  ;; AArch64 B #rel_words (26-bit signed word displacement).
+  (def- i-b ((rel i64)) -> i64 (fxor 335544320 (fxand rel 67108863)))
+
+  ;; AArch64 BL #rel_words (0 when paired with R_AARCH64_CALL26=283).
+  (def- i-bl ((rel i64)) -> i64 (fxor 2483027968 (fxand rel 67108863)))
+
+  ;; AArch64 CBZ Xt, #rel_words (19-bit signed word displacement).
+  (def- i-cbz ((rt i64) (rel i64)) -> i64
+    (fxor 3019898880 (fxor (fxshl (fxand rel 524287) 5) rt)))
+
+  ;; AArch64 CBNZ Xt, #rel_words (19-bit signed word displacement).
+  (def- i-cbnz ((rt i64) (rel i64)) -> i64
+    (fxor 3036676096 (fxor (fxshl (fxand rel 524287) 5) rt)))
+
+  ;; AArch64 B.cond #rel_words (cond: 1=NE, 11=LT).
+  (def- i-bcond ((cond-c i64) (rel i64)) -> i64
+    (fxor 1409286144 (fxor (fxshl (fxand rel 524287) 5) cond-c)))
+
+  ;; Encode one ELF64 section header (64 B).
+  (def- enc-shdr ((nm i64) (ty i64) (fl i64) (off i64) (sz i64)
+                  (lnk i64) (inf i64) (al i64) (es i64)) -> str
+    (bytes-concat (list (u32le nm) (u32le ty) (u64le fl) (u64le 0)
+                        (u64le off) (u64le sz) (u32le lnk) (u32le inf)
+                        (u64le al) (u64le es))))
+
+  ;; Encode one ELF64 symbol entry (24 B).
+  (def- enc-sym ((nm i64) (bind i64) (ty i64) (shndx i64) (val i64) (sz i64)) -> str
+    (bytes-concat (list (u32le nm) (bytes-byte (fxor (fxshl bind 4) ty)) (bytes-byte 0)
+                        (u16le shndx) (u64le val) (u64le sz))))
+
+  ;; Encode one ELF64 RELA entry (24 B: r_offset, r_info=(sym<<32)|rtype, r_addend).
+  (def- enc-rela ((off i64) (sym i64) (rtype i64) (add i64)) -> str
+    (bytes-concat (list (u64le off) (u64le (fxor (fxshl sym 32) rtype)) (u64le add))))
+
+  ;; Encode ELF64 relocatable header (64 B, EM_AARCH64=183, ET_REL=1).
+  (def- enc-ehdr ((shoff i64) (shnum i64) (shstr i64)) -> str
+    (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1)
+                        (zero-bytes 9) (u16le 1) (u16le 183) (u32le 1)
+                        (u64le 0) (u64le 0) (u64le shoff) (u32le 0) (u16le 64)
+                        (u16le 0) (u16le 0) (u16le 64) (u16le shnum) (u16le shstr))))
+
+  ;; Build NUL-terminated string table bytes and return (bytes . offset-map).
+  (def- build-strtab-loop ((names (list str)) (off i64) (acc (list str))
+                           (m (map str i64))) -> (pair str (map str i64))
+    (if (null names) (cons (bytes-concat (reverse acc)) m)
+      (let ((nm (car names)))
+        (build-strtab-loop (cdr names) (fx+ off (fx+ (len nm) 1))
+                           (cons (cat nm (bytes-byte 0)) acc) (put m nm off)))))
+
+  ;; Build NUL-prefixed ELF string table from names.
+  (def- build-strtab ((names (list str))) -> (pair str (map str i64))
+    (build-strtab-loop names 1 (list (bytes-byte 0)) (map)))
+
+  ;; Serialize a list of symbol tuples #(name bind type shndx val sz) using strtab map sm.
+  (def- encode-syms ((syms (list (vec any))) (sm (map str i64)) (acc (list str))) -> str
+    (if (null syms) (bytes-concat (reverse acc))
+      (let* ((s (car syms))
+             (nm (str (at s 0)))
+             (noff (if (equal nm "") 0 (get sm nm))))
+        (encode-syms (cdr syms) sm
+          (cons (enc-sym noff (int (at s 1)) (int (at s 2)) (int (at s 3))
+                         (int (at s 4)) (int (at s 5))) acc)))))
+
+  ;; Serialize a list of RELA tuples #(off sym-idx rtype addend).
+  (def- encode-relas ((rs (list (vec i64))) (acc (list str))) -> str
+    (if (null rs) (bytes-concat (reverse acc))
+      (let ((r (car rs)))
+        (encode-relas (cdr rs) (cons (enc-rela (at r 0) (at r 1) (at r 2) (at r 3)) acc)))))
+
+  ;; Align byte offset up to multiple of 8.
+  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+
+  ;; Write a 12-section EM_AARCH64 ET_REL object:
+  ;; 0:null 1:.text.start 2:.text 3:.rodata 4:.data 5:.bss 6:.rela.text.start 7:.rela.text
+  ;; 8:.rela.data 9:.symtab 10:.strtab 11:.shstrtab.
+  (def- write-rel-obj ((out-path str) (tstart str) (text str) (rodata str) (data str)
+                       (bss-sz i64) (r-ts str) (r-tx str) (r-da str)
+                       (symtab str) (first-globl i64) (strtab str)) -> bool !fs
+    (let* ((sh-names (list ".text.start" ".text" ".rodata" ".data" ".bss"
+                           ".rela.text.start" ".rela.text" ".rela.data"
+                           ".symtab" ".strtab" ".shstrtab"))
+           (sh-pr (build-strtab sh-names))
+           (shstr (car sh-pr))
+           (shm (cdr sh-pr))
+           (o-ts 64)
+           (o-tx (align8 (fx+ o-ts (len tstart))))
+           (o-ro (align8 (fx+ o-tx (len text))))
+           (o-da (align8 (fx+ o-ro (len rodata))))
+           (o-rts (align8 (fx+ o-da (len data))))
+           (o-rtx (align8 (fx+ o-rts (len r-ts))))
+           (o-rda (align8 (fx+ o-rtx (len r-tx))))
+           (o-sym (align8 (fx+ o-rda (len r-da))))
+           (o-str (align8 (fx+ o-sym (len symtab))))
+           (o-shs (align8 (fx+ o-str (len strtab))))
+           (shoff (align8 (fx+ o-shs (len shstr))))
+           (body (bytes-concat
+                   (list (enc-ehdr shoff 12 11)
+                         tstart (zero-bytes (fx- o-tx (fx+ o-ts (len tstart))))
+                         text (zero-bytes (fx- o-ro (fx+ o-tx (len text))))
+                         rodata (zero-bytes (fx- o-da (fx+ o-ro (len rodata))))
+                         data (zero-bytes (fx- o-rts (fx+ o-da (len data))))
+                         r-ts (zero-bytes (fx- o-rtx (fx+ o-rts (len r-ts))))
+                         r-tx (zero-bytes (fx- o-rda (fx+ o-rtx (len r-tx))))
+                         r-da (zero-bytes (fx- o-sym (fx+ o-rda (len r-da))))
+                         symtab (zero-bytes (fx- o-str (fx+ o-sym (len symtab))))
+                         strtab (zero-bytes (fx- o-shs (fx+ o-str (len strtab))))
+                         shstr (zero-bytes (fx- shoff (fx+ o-shs (len shstr))))
+                         (enc-shdr 0 0 0 0 0 0 0 0 0)
+                         (enc-shdr (get shm ".text.start") 1 6 o-ts (len tstart) 0 0 4 0)
+                         (enc-shdr (get shm ".text") 1 6 o-tx (len text) 0 0 4 0)
+                         (enc-shdr (get shm ".rodata") 1 2 o-ro (len rodata) 0 0 8 0)
+                         (enc-shdr (get shm ".data") 1 3 o-da (len data) 0 0 8 0)
+                         (enc-shdr (get shm ".bss") 8 3 o-rts bss-sz 0 0 8 0)
+                         (enc-shdr (get shm ".rela.text.start") 4 64 o-rts (len r-ts) 9 1 8 24)
+                         (enc-shdr (get shm ".rela.text") 4 64 o-rtx (len r-tx) 9 2 8 24)
+                         (enc-shdr (get shm ".rela.data") 4 64 o-rda (len r-da) 9 4 8 24)
+                         (enc-shdr (get shm ".symtab") 2 0 o-sym (len symtab) 10 first-globl 8 24)
+                         (enc-shdr (get shm ".strtab") 3 0 o-str (len strtab) 0 0 1 0)
+                         (enc-shdr (get shm ".shstrtab") 3 0 o-shs (len shstr) 0 0 1 0)))))
+      (write-file out-path body)
+      t))
+
+  ;; Build initialized g_fs[2424] .data image with store_fenced=1 (@36) and io_sec_mapped=1 (@40).
+  (def- make-files-data () -> str
+    (bytes-concat (list (zero-bytes 36) (u32le 1) (u32le 1) (zero-bytes 2380))))
+
+  ;; Emit the per-service step-call instructions and return (insns . relas) starting at byte off0.
+  ;; Symbol indices in symtab: 1=g_svc_buf, 2=g_tx_frame, 4=step_leaf, 7=aos_a64_el0_files_req_step.
+  (def- el0-step-call ((svc-id i64) (off0 i64)) -> (pair (list i64) (list (vec i64)))
+    (cond
+      ((fx= svc-id 0)
+       (cons (list (i-mov 0 19) (i-movz 1 192 0) (i-bl 0))
+             (list (vec (fx+ off0 8) 4 283 0))))
+      ((fx= svc-id 1)
+       (cons (list (i-adrp 0) (i-add-i 0 0 0) (i-movz 1 64 0)
+                   (i-mov 2 19) (i-movz 3 192 0) (i-bl 0))
+             (list (vec off0 1 275 0) (vec (fx+ off0 4) 1 277 0) (vec (fx+ off0 20) 4 283 0))))
+      ((fx= svc-id 3)
+       (cons (list (i-adrp 0) (i-add-i 0 0 0) (i-movz 1 1536 0)
+                   (i-adrp 2) (i-add-i 2 2 0) (i-movz 3 64 0)
+                   (i-mov 4 19) (i-movz 5 192 0) (i-bl 0))
+             (list (vec off0 2 275 0) (vec (fx+ off0 4) 2 277 0)
+                   (vec (fx+ off0 12) 1 275 0) (vec (fx+ off0 16) 1 277 0)
+                   (vec (fx+ off0 32) 4 283 0))))
+      (t
+       (let* ((o-m (fx+ off0 8))
+              (o-ra (fx+ off0 80))
+              (o-rq (fx+ off0 108)))
+         (cons (list (i-ldr 9 19 192) (i-cbnz 9 10)
+                     ;; main_step path (insns 2..10):
+                     (i-adrp 0) (i-add-i 0 0 0) (i-movz 1 2424 0)
+                     (i-mov 2 20) (i-movz 3 4096 0)
+                     (i-mov 4 19) (i-movz 5 192 0) (i-bl 0) (i-b 32)
+                     ;; req_branch (insns 11..12): cmp x9, #2; b.ne call_req (+15 -> insn 27)
+                     (i-cmp-i 9 2) (i-bcond 1 15)
+                     ;; restore_outer (insns 13..26): clear in_req, restore io_va/sdom/x2/last_rep/fsm=8
+                     (i-str 31 19 192)
+                     (i-ldr 10 19 216) (i-str 10 19 88)
+                     (i-ldr 10 19 200) (i-str 10 19 96)
+                     (i-ldr 10 19 208) (i-str 10 19 112)
+                     (i-adrp 10) (i-add-i 10 10 0) (i-ldr 10 10 24) (i-str 10 19 48)
+                     (i-movz 10 8 0) (i-str 10 19 72) (i-b -26)
+                     ;; call_req (insns 27..41): call aos_a64_el0_files_req_step, cbz -> restore (-22)
+                     (i-adrp 0) (i-add-i 0 0 0) (i-movz 1 2424 0)
+                     (i-mov 2 20) (i-movz 3 4096 0)
+                     (i-mov 4 19) (i-movz 5 192 0) (i-bl 0)
+                     (i-cbz 0 -22)
+                     (i-cmp-i 0 5) (i-bcond 1 5)
+                     (i-movz 10 2 0) (i-str 10 19 192)
+                     (i-ldr 10 19 208) (i-str 10 19 24))
+               (list (vec o-m 1 275 0) (vec (fx+ o-m 4) 1 277 0) (vec (fx+ o-m 28) 4 283 0)
+                     (vec o-ra 1 275 0) (vec (fx+ o-ra 4) 1 277 0)
+                     (vec o-rq 1 275 0) (vec (fx+ o-rq 4) 1 277 0) (vec (fx+ o-rq 28) 7 283 0)))))))
+
+  ;; Emit the EL0 main() instruction stream and .rela.text entries for service svc-id (0..3).
+  (def- build-el0-main ((svc-id i64)) -> (pair str (list (vec i64)))
+    (let* ((is-files (fx= svc-id 2))
+           (pro (append
+                  (list (i-stp-pre 29 30 -32) (i-add-i 29 31 0) (i-stp 19 20 16)
+                        (i-sub-i 31 31 224) (i-add-i 19 31 0)
+                        (i-movz 9 0 0)
+                        (i-str-rr 31 19 9) (i-add-i 9 9 8) (i-cmp-i 9 224) (i-bcond 11 -3))
+                  (if is-files (list (i-movz 20 80 1) (i-str 20 19 88)) nil)))
+           (loop-idx (len pro))
+           (sc (el0-step-call svc-id (fx* loop-idx 4)))
+           (sc-ws (car sc))
+           (sc-rs (cdr sc))
+           (after-sc (fx+ loop-idx (len sc-ws)))
+           (exit-ws (list (i-ldr 9 19 0) (i-cbnz 9 6)
+                          (i-ldr 0 19 8) (i-add-i 31 31 224)
+                          (i-ldp 19 20 16) (i-ldp-post 29 30 32) 3596551104))
+           (svc-idx (fx+ after-sc (len exit-ws)))
+           (svc-ws (list (i-cmp-i 9 1) (i-bcond 1 13)
+                         (i-ldr 8 19 8) (i-ldr 0 19 16) (i-ldr 1 19 24)
+                         (i-ldr 2 19 32) (i-ldr 3 19 40) (i-movz 4 0 0) (i-movz 5 0 0)
+                         3556769793
+                         (i-str 0 19 48) (i-str 1 19 56) (i-str 2 19 64)
+                         (i-b (fx- loop-idx (fx+ svc-idx 13)))))
+           (yld-idx (fx+ svc-idx (len svc-ws)))
+           (yld-ws (list (i-cmp-i 9 2) (i-bcond 1 3) 3573751871
+                         (i-b (fx- loop-idx (fx+ yld-idx 3)))))
+           (zro-idx (fx+ yld-idx (len yld-ws)))
+           (zro-ws (list (i-cmp-i 9 3) (i-bcond 1 6)
+                         (i-ldr 0 19 8) (i-cbz 0 (fx- loop-idx (fx+ zro-idx 3)))
+                         (i-movz 1 4096 0) (i-bl 0)
+                         (i-b (fx- loop-idx (fx+ zro-idx 6)))))
+           (zro-bl-off (fx* (fx+ zro-idx 5) 4))
+           (ctl-idx (fx+ zro-idx (len zro-ws)))
+           (tail-ws (if is-files
+                      (list ;; act == 4: enter nested files_req_step sub-loop (insns 0..18)
+                            (i-cmp-i 9 4) (i-bcond 1 18)
+                            (i-ldr 10 19 8) (i-str 10 19 200)
+                            (i-ldr 11 19 32) (i-str 11 19 208)
+                            (i-ldr 12 19 88) (i-str 12 19 216)
+                            (i-ldr 13 19 16) (i-ldr 14 19 24)
+                            (i-movz 15 1 0) (i-str 15 19 192)
+                            (i-str 31 19 72) (i-str 15 19 80) (i-str 12 19 88)
+                            (i-str 10 19 96) (i-str 13 19 104) (i-str 14 19 112)
+                            (i-b (fx- loop-idx (fx+ ctl-idx 18)))
+                            ;; act == 5: call aos_a64_files_handle_ctl (insns 19..31)
+                            (i-cmp-i 9 5) (i-bcond 1 (fx- loop-idx (fx+ ctl-idx 20)))
+                            (i-ldr 2 19 24) (i-cbnz 2 2) (i-mov 2 20)
+                            (i-adrp 0) (i-add-i 0 0 0) (i-movz 1 2424 0)
+                            (i-movz 3 4096 0) (i-ldr 4 19 8) (i-ldr 5 19 16)
+                            (i-bl 0) (i-b (fx- loop-idx (fx+ ctl-idx 31))))
+                      (list (i-b (fx- loop-idx ctl-idx)))))
+           (tail-rs (if is-files
+                      (list (vec (fx* (fx+ ctl-idx 24) 4) 1 275 0)
+                            (vec (fx* (fx+ ctl-idx 25) 4) 1 277 0)
+                            (vec (fx* (fx+ ctl-idx 30) 4) 6 283 0))
+                      nil))
+           (all-ws (append pro (append sc-ws (append exit-ws (append svc-ws (append yld-ws (append zro-ws tail-ws)))))))
+           (all-rs (append sc-rs (cons (vec zro-bl-off 5 283 0) tail-rs))))
+      (cons (encode-insns all-ws) all-rs)))
+
+  ;; Emit relocatable EM_AARCH64 EL0 service main object for svc-id (0=init,1=blk,2=files,3=nic).
+  (def emit-el0-svc-obj ((svc-id i64) (out-path str)) -> bool !fs
+    (let* ((step-nm (cond ((fx= svc-id 0) "aos_a64_el0_init_step")
+                          ((fx= svc-id 1) "aos_a64_el0_blk_step")
+                          ((fx= svc-id 3) "aos_a64_el0_nic_step")
+                          (t "aos_a64_el0_files_main_step")))
+           (is-files (fx= svc-id 2))
+           (is-nic (fx= svc-id 3))
+           (built (build-el0-main svc-id))
+           (text (car built))
+           (r-tx (encode-relas (cdr built) nil))
+           (data (if is-files (make-files-data) ""))
+           (bss-sz (cond (is-nic 1600) (is-files 0) (t 64)))
+           (names (list "g_svc_buf" "g_tx_frame" "main" step-nm
+                        "aos_a64_zero_page" "aos_a64_files_handle_ctl"
+                        "aos_a64_el0_files_req_step"))
+           (st-pr (build-strtab names))
+           (strtab (car st-pr))
+           (sm (cdr st-pr))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "g_svc_buf" 0 1 (if is-files 4 5) 0 (if is-files 2424 64))
+                       (vec "g_tx_frame" 0 1 5 (if is-nic 64 0) (if is-nic 1536 0))
+                       (vec "main" 1 2 2 0 (len text))
+                       (vec step-nm 1 2 0 0 0)
+                       (vec "aos_a64_zero_page" 1 2 0 0 0)
+                       (vec "aos_a64_files_handle_ctl" 1 2 0 0 0)
+                       (vec "aos_a64_el0_files_req_step" 1 2 0 0 0)))
+           (symtab (encode-syms syms sm nil)))
+      (write-rel-obj out-path "" text "" data bss-sz "" r-tx "" symtab 3 strtab)))
+
+  ;; Emit relocatable EM_AARCH64 unit-test runtime shim object (_start, u_shim_arena, u_shim_exit,
+  ;; pthread stubs) replacing user_a64_unit_shim.c with 0 FP/SIMD instructions.
+  (def emit-unit-shim-obj ((out-path str)) -> bool !fs
+    (let* ((tstart (encode-insns (list (i-movz 0 1 0) (i-adrp 1) (i-add-i 1 1 0) (i-bl 0) (i-b 0))))
+           (text (encode-insns
+                   (list (i-adrp 0) (i-add-i 0 0 0) 3596551104
+                         (i-movz 0 0 0) 3596551104
+                         (i-movn 0 0) 3596551104
+                         (i-movn 0 0) 3596551104
+                         (i-movz 0 0 0) 3596551104
+                         (i-movw 0 0) (i-movz 8 94 0) 3556769793 (i-b 0))))
+           (rodata (cat "user_a64_unit_test" (bytes-byte 0)))
+           (data (zero-bytes 16))
+           (names (list "g_u_slots" "g_u_arg0" "g_u_argv" "_start" "u_shim_arena"
+                        "pthread_self" "pthread_getattr_np" "pthread_attr_getstack"
+                        "pthread_attr_destroy" "u_shim_exit" "main"))
+           (st-pr (build-strtab names))
+           (strtab (car st-pr))
+           (sm (cdr st-pr))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "g_u_slots" 0 1 5 0 128)
+                       (vec "g_u_arg0" 0 1 3 0 (len rodata))
+                       (vec "g_u_argv" 0 1 4 0 16)
+                       (vec "_start" 1 2 1 0 20)
+                       (vec "u_shim_arena" 1 2 2 0 12)
+                       (vec "pthread_self" 1 2 2 12 8)
+                       (vec "pthread_getattr_np" 1 2 2 20 8)
+                       (vec "pthread_attr_getstack" 1 2 2 28 8)
+                       (vec "pthread_attr_destroy" 1 2 2 36 8)
+                       (vec "u_shim_exit" 1 2 2 44 16)
+                       (vec "main" 1 2 0 0 0)))
+           (symtab (encode-syms syms sm nil))
+           (r-ts (encode-relas (list (vec 4 3 275 0) (vec 8 3 277 0)
+                                     (vec 12 11 283 0) (vec 16 10 282 0)) nil))
+           (r-tx (encode-relas (list (vec 0 1 275 0) (vec 4 1 277 0)) nil))
+           (r-da (encode-relas (list (vec 0 2 257 0)) nil)))
+      (write-rel-obj out-path tstart text rodata data 128 r-ts r-tx r-da symtab 4 strtab))))

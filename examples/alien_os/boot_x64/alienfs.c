@@ -8,7 +8,7 @@ extern void os_blk_disable(void);
 extern int64_t boot_blk_read8k(void *, size_t, void *, size_t, uintptr_t, uint64_t);
 extern int64_t boot_blk_request(void *, size_t, void *, size_t, uintptr_t, uint64_t);
 extern int64_t boot_blk_ack_isr(void *, size_t);
-extern int64_t afs4_step(uint8_t *, uint64_t, const uint8_t *, uint64_t, uint8_t *, uint64_t);
+extern int64_t afs4_step(uint8_t *, uint64_t, uint8_t *, uint64_t, uint8_t *, uint64_t);
 
 #define AFS_VOL_BYTES 39504u
 #define AFS_REQ_OFF 2096u
@@ -39,7 +39,6 @@ static int64_t afs_run(uint64_t phase, uint64_t a0, struct kv_request *r) {
             a[1] = (uint64_t)boot_blk_read8k(mmio, 512, dma, 8704, (uintptr_t)dma, a[2]);
         } else if (act == 2) {
             mmio = os_blk_mmio(&dma);
-            if (mmio) memcpy(dma + 512, vol + a[3], 512);
             int64_t rc = mmio ? boot_blk_request(mmio, 512, dma, 8704, (uintptr_t)dma, (a[2] << 2) | 1u) : -1;
             if (rc == -2 || rc == -3) os_blk_disable();
             a[1] = rc == 0 ? 0u : (uint64_t)(int64_t)-5;

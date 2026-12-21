@@ -705,10 +705,103 @@
         (put-u64! fc 224 (call-leaf kcap_test_leaf_v21_fmt fc))
         (return 0)))))
 
-;; Full Ring-0 Capstone Kernel TEST-ONLY Typed Alien-S leaf module (16 leaves).
+;; Part 6b: Top-level V2.1 post-test wrapper unifying kkeystore_op/query and lock/teardown sequences.
+(def xa-kcap-test-src-p6b ()
+  '(;; Wrapper around kcap_test_v21_loop folding direct kcap_test_v21_drv calls and unifying all
+    ;; kkeystore_op / kkeystore_test_q invocations into op=1 (a0<20: kkeystore_op, a0>=20: test_q(a0-20)).
+    ;; Uses fc[4560..4608) for wrap state (ws@4560, sv0@4568, sv1@4576, sv2@4584).
+    (def kcap_test_v21_loop2 ((kcs (slice u8 mut)) (doms (slice u8 mut)) (fc (slice u8 mut))) -> i64
+      (if (or (< (len kcs) 336) (< (len doms) 20096) (< (len fc) 4608)) (return 0))
+      (let ((ws i64 (load-u64 fc 4560)) (res i64 (load-u64 fc 224)) (_ i64 0))
+        (if (= ws 10)
+          (progn
+            (put-u64! fc 176 8) (put-u64! fc 184 (load-u64 fc 4584)) (put-u64! fc 192 0) (put-u64! fc 200 0)
+            (put-u64! fc 4560 1) (return 1)))
+        (if (= ws 1)
+          (progn
+            (put-u64! fc 4568 res)
+            (if (!= res 0)
+              (progn
+                (put-u64! fc 176 0) (put-u64! fc 200 (load-u64 fc 4576)) (put-u64! fc 208 0) (put-u64! fc 248 9)
+                (let ((r i64 (call-leaf kcap_test_v21_drv kcs doms fc)))
+                  (if (!= (bit-and r 1) 0)
+                    (progn
+                      (put-u64! fc 176 7) (put-u64! fc 184 (shr r 8)) (put-u64! fc 192 0) (put-u64! fc 200 0)
+                      (put-u64! fc 4560 12) (return 1))))))
+            (put-u64! fc 4560 3) (return 18)))
+        (if (= ws 12)
+          (progn
+            (put-u64! fc 176 9) (put-u64! fc 184 0) (put-u64! fc 192 0) (put-u64! fc 200 0)
+            (put-u64! fc 4560 2) (return 1)))
+        (if (= ws 2) (progn (put-u64! fc 4560 3) (return 18)))
+        (if (= ws 3) (progn (put-u64! fc 4560 0) (put-u64! fc 224 (load-u64 fc 4568)) (return 99)))
+        (if (= ws 13) (progn (put-u64! fc 4560 4) (return 16)))
+        (if (= ws 4)
+          (progn
+            (put-u64! fc 176 (load-u64 fc 4568)) (put-u64! fc 200 0) (put-u64! fc 208 0) (put-u64! fc 248 2)
+            (set! _ (call-leaf kcap_test_v21_drv kcs doms fc))
+            (put-u64! fc 4560 5) (return 19)))
+        (if (= ws 5)
+          (progn
+            (put-u64! fc 4560 0)
+            (if (!= (load-u64 fc 4576) 2) (progn (put-u64! fc 176 9) (return 9)) (return 99))))
+        (if (= ws 14)
+          (progn
+            (put-u64! fc 176 4) (put-u64! fc 184 (load-u64 fc 4568)) (put-u64! fc 192 0) (put-u64! fc 200 1)
+            (put-u64! fc 4560 15) (return 1)))
+        (if (= ws 15)
+          (progn
+            (put-u64! fc 176 6) (put-u64! fc 184 0) (put-u64! fc 192 0) (put-u64! fc 200 0)
+            (put-u64! fc 4560 16) (return 1)))
+        (if (= ws 16) (progn (put-u64! fc 4560 0) (return 99)))
+        (if (= ws 20)
+          (let ((tl0 i64 (load-u64 fc 4568)) (fs i64 (load-u64 fc 16)))
+            (if (or (!= res 2) (!= (load-u64 kcs 200) (bit-and (+ tl0 1) 31))
+                    (!= (load-u64 fc 200) fs) (!= (load-u64 fc 208) (load-u64 doms (+ (* fs 1256) 400))))
+              (put-u64! fc 152 99))
+            (put-u64! fc 176 1) (put-u64! fc 4560 16) (return 3)))
+        (if (= ws 21) (progn (put-u64! fc 4560 22) (return 6)))
+        (if (= ws 22) (progn (put-u64! fc 4568 res) (put-u64! fc 4576 (load-u64 fc 232)) (put-u64! fc 4560 23) (return 19)))
+        (if (= ws 23)
+          (let ((sp i64 (load-u64 fc 4568)) (fs3 i64 (load-u64 fc 4576)))
+            (put-u64! fc 224 sp) (put-u64! fc 232 fs3) (put-u64! fc 4560 0)
+            (if (and (>= sp 0) (>= fs3 0))
+              (progn (put-u64! fc 176 fs3) (put-u64! fc 4560 16) (return 11)))
+            (put-u64! fc 200 -1) (return 99)))
+        (let ((op i64 (call-leaf kcap_test_v21_loop kcs doms fc)) (a0 i64 (load-u64 fc 176)) (a1 i64 (load-u64 fc 184)))
+          (if (and (= op 3) (= a0 2))
+            (let ((tl0 i64 (bit-and (load-u64 kcs 200) 31)))
+              (put-u64! fc 4568 tl0) (put-u64! fc 176 tl0) (put-u64! fc 4560 20) (return 9)))
+          (if (= op 6) (progn (put-u64! fc 4560 21) (return 16)))
+          (if (= op 1)
+            (progn
+              (if (= a0 99)
+                (progn (put-u64! fc 176 11) (put-u64! fc 184 0) (put-u64! fc 192 0) (put-u64! fc 200 0))
+                (put-u64! fc 176 (+ a0 20)))
+              (return 1)))
+          (if (= op 7)
+            (progn
+              (put-u64! fc 4560 10) (put-u64! fc 4576 (shr a0 16)) (put-u64! fc 4584 (bit-and a0 65535))
+              (return 7)))
+          (if (and (= op 9) (!= a0 0))
+            (progn
+              (put-u64! fc 4568 (if (= a0 1) 2 3)) (put-u64! fc 4576 a0)
+              (if (= a0 1)
+                (progn
+                  (put-u64! fc 176 5) (put-u64! fc 184 3) (put-u64! fc 192 a1) (put-u64! fc 200 0)
+                  (put-u64! fc 4560 13) (return 1)))
+              (put-u64! fc 4560 4) (return 16)))
+          (if (and (= op 10) (!= a0 0))
+            (progn
+              (put-u64! fc 4568 a1) (put-u64! fc 176 4) (put-u64! fc 184 200) (put-u64! fc 192 0) (put-u64! fc 200 1)
+              (put-u64! fc 4560 14) (return 1)))
+          (return op))))))
+
+;; Full Ring-0 Capstone Kernel TEST-ONLY Typed Alien-S leaf module (17 leaves).
 (def xa-kcap-test-mod-src ()
   (append (xa-kcap-test-src-p1) (xa-kcap-test-src-p2) (xa-kcap-test-src-p3)
-          (xa-kcap-test-src-p4) (xa-kcap-test-src-p5) (xa-kcap-test-src-p6)))
+          (xa-kcap-test-src-p4) (xa-kcap-test-src-p5) (xa-kcap-test-src-p6)
+          (xa-kcap-test-src-p6b)))
 
 ;; Emits the Ring-0 Capstone Kernel TEST-ONLY leaf blob (.alien.kern) and x86-64 MIR dump.
 (def xa-kcap-test-emit (raw wrapper dump) !fs-rw

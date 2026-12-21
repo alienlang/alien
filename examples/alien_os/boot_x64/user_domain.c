@@ -50,8 +50,8 @@ _Static_assert(offsetof(struct entry_data, user_sp) == 8, "SWAPGS entry layout")
 struct cap { uint64_t handle, parent, generation; unsigned rights, target; };
 enum state { UNUSED = 0, READY = 1, WAITING = 2, EXITED = 3, FAULTED = 4 };
 enum ud_act {
-    UD_ACT_DONE = 0, UD_ACT_LOAD = 1, UD_ACT_ENTER = 2, UD_ACT_DROP = 3, UD_ACT_PT = 4,
-    UD_ACT_NEG_ELF = 6, UD_ACT_RX_ALIAS = 7, UD_ACT_BOX = 8, UD_ACT_ARCH = 9, UD_ACT_VALID_RET = 10
+    UD_ACT_DONE = 0, UD_ACT_BUF = 1, UD_ACT_ENTER = 2, UD_ACT_DROP = 3, UD_ACT_INVLPG = 4,
+    UD_ACT_BOX = 8, UD_ACT_ARCH = 9, UD_ACT_VALID_RET = 10
 };
 struct process {
     struct entry_data entry;
@@ -88,6 +88,7 @@ static int sep, amd_syscall;
 extern int64_t boot_wrmsr(int64_t, int64_t), hal_cpuid_decode(uint8_t *, uint64_t);
 extern int64_t hal_init_msrs(int64_t, int64_t, int64_t), hal_read_arch_msrs(uint8_t *, uint64_t, int64_t, int64_t);
 extern int64_t ud5_buf_op(uint8_t *, uint64_t, uint8_t *, uint64_t, uint8_t *, uint64_t);
+extern int64_t ud5_note_flags(uint8_t *, uint64_t, uint64_t, int64_t);
 extern int64_t ud5_fs_copy(uint8_t *, uint64_t, uint8_t *, uint64_t, int64_t);
 extern int64_t ud5_syscall_step(uint8_t *, uint64_t, uint8_t *, uint64_t, int64_t);
 extern int64_t ud5_cmd_init(const uint8_t *, uint64_t, const uint8_t *, uint64_t, uint8_t *, uint64_t);
@@ -135,15 +136,8 @@ static int64_t buf_op(void *b1, size_t n1, void *b2, size_t n2, void *b3, size_t
     return ud5_buf_op(b1, n1, b2, n2, b3, n3);
 }
 
-void os_note_entry_flag_leak(void) { ++uctx.flag_leaks; }
-
-void os_note_dirty_trap(uint64_t saved_rflags) {
-    uint64_t bits = saved_rflags & ((UINT64_C(1) << 10) | (UINT64_C(1) << 18));
-    if (bits != 0u) {
-        ++uctx.dirty_traps;
-        uctx.dirty_flag_bits |= bits;
-    }
-}
+void os_note_entry_flag_leak(void) { (void)ud5_note_flags((uint8_t *)&uctx, sizeof uctx, 0, 1); }
+void os_note_dirty_trap(uint64_t f) { (void)ud5_note_flags((uint8_t *)&uctx, sizeof uctx, f, 0); }
 
 /* NX and SYSCALL are mandatory; a guest without PCID falls back to flushing whole CR3. */
 void os_user_init(void) {
@@ -186,28 +180,6 @@ static void release_pages(unsigned pid) {
         if (rbuf[i] >> 8) invlpg((uintptr_t)pages[idx]);
         memset(pages[idx], 0, PAGE);
     }
-}
-
-static int load(unsigned pid, unsigned roles, uint64_t arg, unsigned im) {
-    size_t elen = (uintptr_t)imgs[im].end - (uintptr_t)imgs[im].start;
-    if (buf_op((void *)imgs[im].start, elen, pbuf, sizeof pbuf, pbuf, sizeof pbuf, 1) != 0)
-        return 0;
-    uint64_t meta[7] = {(uintptr_t)pages, pid + 1u, 0, 0, (uintptr_t)table[pid],
-                        (uintptr_t)pd_low, (uintptr_t)pd_mmio};
-    memcpy(pbuf + 960, meta, sizeof meta);
-    int64_t icnt = -1;
-    if (buf_op(table[pid], sizeof(table[0]), owners, sizeof owners, pbuf, sizeof pbuf, 2) >= 0 &&
-        buf_op(pages, sizeof pages, (void *)imgs[im].start, elen, pbuf, sizeof pbuf, 3) == 0)
-        icnt = buf_op(table[pid][3], sizeof(table[0][3]), kernel_pt, sizeof kernel_pt, pbuf, sizeof pbuf, 7);
-    if (icnt < 0) {
-        release_pages(pid);
-        return 0;
-    }
-    for (int64_t i = 0; i < icnt; ++i) invlpg(((const uint64_t *)pbuf)[i]);
-    uint64_t hdr[5] = {(uintptr_t)stacks[pid] + sizeof(stacks[0]), roles, arg, (uintptr_t)imgs[im].name, pid};
-    memcpy(pbuf, hdr, sizeof hdr);
-    (void)buf_op(proc, sizeof proc, pbuf, sizeof pbuf, pbuf, sizeof pbuf, 12);
-    return 1;
 }
 
 /* Check a complete one-page user span before doing any I/O, then use its supervisor alias. */
@@ -281,6 +253,20 @@ int os_user_debug_entry_fault(void) {
 
 static int ud_run(uint64_t phase, uint64_t op) {
     uint64_t *a = uctx.act;
+    const uint64_t kptrs[8] = {(uintptr_t)pages, (uintptr_t)table, (uintptr_t)pd_low, (uintptr_t)pd_mmio,
+                               (uintptr_t)stacks, (uintptr_t)imgs[0].name, (uintptr_t)imgs[1].name,
+                               (uintptr_t)imgs[2].name};
+    struct { void *p; size_t n; } b[23] = {
+        {(void *)imgs[0].start, (uintptr_t)(imgs[0].end - imgs[0].start)},
+        {(void *)imgs[1].start, (uintptr_t)(imgs[1].end - imgs[1].start)},
+        {(void *)imgs[2].start, (uintptr_t)(imgs[2].end - imgs[2].start)},
+        {table[0], sizeof(table[0])}, {table[1], sizeof(table[0])}, {table[2], sizeof(table[0])},
+        {table[3], sizeof(table[0])}, {table[0][3], PAGE}, {table[1][3], PAGE}, {table[2][3], PAGE},
+        {table[3][3], PAGE}, {table, sizeof table}, {pages, sizeof pages}, {owners, sizeof owners},
+        {kernel_pt, sizeof kernel_pt}, {proc, sizeof proc}, {pbuf, sizeof pbuf},
+        {elf_test_copy, sizeof elf_test_copy}, {&uctx.req, 56}, {uctx.out, sizeof uctx.out},
+        {uctx.args, sizeof uctx.args}, {(void *)kptrs, sizeof kptrs}, {&uctx, sizeof uctx},
+    };
     if (phase) {
         uctx.phase = phase;
         uctx.op = op;
@@ -291,8 +277,13 @@ static int ud_run(uint64_t phase, uint64_t op) {
         if (act == UD_ACT_DONE) {
             if ((int64_t)a[1] > 0) os_write((const char *)uctx.out, (size_t)a[1]);
             return (int)a[2];
-        } else if (act == UD_ACT_LOAD) {
-            a[1] = a[6] ? 0u : (uint64_t)load((unsigned)a[2], (unsigned)a[3], a[4], (unsigned)a[5]);
+        } else if (act == UD_ACT_BUF) {
+            if (a[2] >= 23u || a[3] >= 23u || a[4] >= 23u) os_panic("ud buf index");
+            a[1] = (uint64_t)buf_op(b[a[2]].p, b[a[2]].n, b[a[3]].p, b[a[3]].n, b[a[4]].p, b[a[4]].n, a[5]);
+        } else if (act == UD_ACT_INVLPG) {
+            int64_t lim = (int64_t)(sizeof pbuf / sizeof(uint64_t));
+            int64_t cnt = (int64_t)a[2] < lim ? (int64_t)a[2] : lim;
+            for (int64_t i = 0; i < cnt; ++i) invlpg(((const uint64_t *)pbuf)[i]);
         } else if (act == UD_ACT_ENTER) {
             unsigned i = (unsigned)a[2];
             running = &proc[i];
@@ -308,18 +299,6 @@ static int ud_run(uint64_t phase, uint64_t op) {
             if (proc[i].state != READY && proc[i].state != WAITING) release_pages(i);
         } else if (act == UD_ACT_DROP) {
             if (a[3]) release_pages((unsigned)a[2]);
-        } else if (act == UD_ACT_PT) {
-            a[1] = (uint64_t)ud5_buf_op(a[3] == 4 ? (uint8_t *)table : (uint8_t *)table[a[2]][3],
-                                        a[3] == 4 ? sizeof table : sizeof(table[0][3]),
-                                        owners, sizeof owners, (uint8_t *)&uctx.req, 56);
-            if (a[3] == 1 && (int64_t)a[1] >= 0) memset(pages[a[1]], 0, PAGE);
-        } else if (act == UD_ACT_NEG_ELF) {
-            unsigned im = a[2] ? 0u : 2u;
-            pbuf[0] = (uint8_t)a[2];
-            a[1] = (uint64_t)buf_op((void *)imgs[im].start, (uintptr_t)(imgs[im].end - imgs[im].start),
-                                    elf_test_copy, sizeof elf_test_copy, pbuf, sizeof pbuf, 4);
-        } else if (act == UD_ACT_RX_ALIAS) {
-            a[1] = (uint64_t)buf_op(table[3][3], sizeof(table[0][3]), kernel_pt, sizeof kernel_pt, uctx.out, 8, 9);
         } else if (act == UD_ACT_VALID_RET) {
             a[1] = (uint64_t)valid_return(&proc[3], a[2] ? a[2] : proc[3].regs.rip, a[3]);
         } else if (act == UD_ACT_BOX) {
@@ -328,15 +307,12 @@ static int ud_run(uint64_t phase, uint64_t op) {
             if (box && a[2] == 0) memcpy(box, &uctx.req, sizeof(uctx.req));
             else if (box && a[2] == 1) memcpy(&uctx.rep, box, sizeof(uctx.rep));
         } else if (act == UD_ACT_ARCH) {
-            uint16_t s[5];
-            __asm__ volatile("mov %%ds,%0; mov %%es,%1; mov %%ss,%2; mov %%fs,%3; mov %%gs,%4; mov %%cr0,%5; mov %%cr4,%6"
-                             : "=r"(s[0]), "=r"(s[1]), "=r"(s[2]), "=r"(s[3]), "=r"(s[4]),
+            __asm__ volatile("mov %%ds,%w0; mov %%es,%w1; mov %%ss,%w2; mov %%fs,%w3; mov %%gs,%w4; mov %%cr0,%5; mov %%cr4,%6"
+                             : "+r"(uctx.args[8]), "+r"(uctx.args[9]), "+r"(uctx.args[10]),
+                               "+r"(uctx.args[11]), "+r"(uctx.args[12]),
                                "=r"(uctx.args[13]), "=r"(uctx.args[14]));
-            for (int i = 0; i < 5; ++i) uctx.args[8 + i] = s[i];
             uctx.args[35] = uctx.args[35] ? (uint64_t)os_debug_gate_ok() : 1u;
             (void)hal_read_arch_msrs((uint8_t *)uctx.args, sizeof uctx.args, amd_syscall, sep);
-            a[1] = (uint64_t)buf_op(kernel_pt, sizeof kernel_pt, uctx.args, sizeof uctx.args,
-                                    uctx.out, sizeof uctx.out, 5);
         }
     }
 }

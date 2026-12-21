@@ -2,8 +2,8 @@
 ;;; --strict-unpriv Typed Alien-S leaves for smp_kernel.c: per-CPU table accessors, acquire-ordered
 ;;; scheduler stop/CR3 decision, atomic flag-leak & CR4 mask sync, and BSP context helpers.
 
-;; Freestanding dual-arch --strict-unpriv auxiliary kernel leaves (5 leaves).
-(def xa-sk2-leaves-src ()
+;; Freestanding dual-arch --strict-unpriv auxiliary kernel leaves part 1 (5 leaves).
+(def xa-sk2-leaves-a-src ()
   '(;; Per-CPU table op: c = cmd & 3, op = cmd >> 2.
     ;; op 0: set percpu[c].self = a0; op 1: set gs_ok = (a1==a0 && a2==c); op 2: return percpu[c].scratch[1].
     (def sk2_aln_percpu_op ((pcs (slice u8 mut)) (cmd i64) (a0 i64) (a1 i64) (a2 i64)) -> i64
@@ -28,6 +28,7 @@
                                     (!= (atomic-load-acq-u64 pcs (+ off 40)) 0))
                              1 0))
              (need_cr3 i64 (if (!= (load-u64 pcs (+ off 24)) cr3) 1 0)))
+        (if (!= need_cr3 0) (put-u64! pcs (+ off 24) cr3))
         (return (bit-or need_cr3 (shl stopping 1)))))
 
     ;; Kernel sync op on ksync[0..64):
@@ -68,9 +69,53 @@
           (put-u64! ctx 448 (+ (load-u64 ctx 448) 1))))
       (if (!= (atomic-load-acq-u64 net 64) 0) (return 1) (return 0)))))
 
+;; Freestanding dual-arch --strict-unpriv auxiliary kernel leaves part 2 (2 leaves).
+(def xa-sk2-leaves-b-src ()
+  '(;; Populate BSP kctx[58..95] boot symbol/page-table metadata from kboot_syms[10] and misc[7].
+    (def sk2_aln_init_kctx ((ctx (slice u8 mut)) (syms (slice u8)) (misc (slice u8))) -> i64
+      (if (or (< (len ctx) 1088) (< (len syms) 80) (< (len misc) 56)) (return -1))
+      (let* ((i i64 0))
+        (while (< i 40) (put-u64! ctx (+ 464 i) (load-u64 syms i)) (set! i (+ i 8)))
+        (set! i 0)
+        (while (< i 32) (put-u64! ctx (+ 520 i) (load-u64 syms (+ 40 i))) (set! i (+ i 8)))
+        (put-u64! ctx 576 (load-u64 syms 72))
+        (put-u64! ctx 584 16793600)
+        (put-u64! ctx 504 (load-u64 misc 0))
+        (put-u64! ctx 512 (load-u64 misc 8))
+        (put-u64! ctx 552 (load-u64 misc 16))
+        (put-u64! ctx 560 (load-u64 misc 24))
+        (put-u64! ctx 568 (load-u64 misc 32))
+        (put-u64! ctx 648 (load-u64 misc 40))
+        (put-u64! ctx 760 (load-u64 misc 48))
+        (return 0)))
+
+    ;; Format "kernel panic: <why>\n" into out[0..cap) and return byte count.
+    (def sk2_aln_panic_fmt ((out (slice u8 mut)) (why (slice u8))) -> i64
+      (if (< (len out) 32) (return 0))
+      (put! out 0 107) (put! out 1 101) (put! out 2 114) (put! out 3 110)
+      (put! out 4 101) (put! out 5 108) (put! out 6 32) (put! out 7 112)
+      (put! out 8 97) (put! out 9 110) (put! out 10 105) (put! out 11 99)
+      (put! out 12 58) (put! out 13 32)
+      (let* ((i i64 0)
+             (lim i64 (- (len out) 15))
+             (wn i64 (len why)))
+        (if (< wn lim) (set! lim wn))
+        (while (< i lim)
+          (let* ((b i64 (at why i)))
+            (if (= b 0) (break))
+            (put! out (+ 14 i) b)
+            (set! i (+ i 1))))
+        (put! out (+ 14 i) 10)
+        (return (+ 15 i))))))
+
+;; Combined freestanding dual-arch --strict-unpriv auxiliary kernel leaves (7 leaves).
+(def xa-sk2-leaves-src ()
+  (append (xa-sk2-leaves-a-src) (xa-sk2-leaves-b-src)))
+
 ;; Public exported ABI symbols of smp-kernel-leaves-2.o.
 (def xa-sk2-exports ()
-  '("sk2_aln_percpu_op" "sk2_aln_sched_finish" "sk2_aln_ksync_op" "sk2_aln_ctx_op" "sk2_aln_net_step"))
+  '("sk2_aln_percpu_op" "sk2_aln_sched_finish" "sk2_aln_ksync_op" "sk2_aln_ctx_op" "sk2_aln_net_step"
+    "sk2_aln_init_kctx" "sk2_aln_panic_fmt"))
 
 ;; Compiles, AIR-verifies, optimizes, and emits smp-kernel-leaves-2.elf, wrapper, map, and x86-64 MIR dump.
 (def xa-sn-emit-sk2 (raw wrapper dump) !fs-rw

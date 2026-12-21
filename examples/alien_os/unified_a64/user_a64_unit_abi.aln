@@ -21,6 +21,8 @@
           shim-set-bad-reply shim-get-svc-calls
           shim-scratch-ptr shim-fix-ptr shim-fix-len shim-exit)
 
+  (import pq_a64_fixture :as pqf)
+
   (extern-c c-init-fault "aos_a64_init_fault_policy"
     ((fault-dom i64) (nic-respawns i64) (max-respawns i64)) -> i64)
   (extern-c c-blk-admit "aos_a64_blk_admit_request"
@@ -38,9 +40,12 @@
     ((sec c-ptr) (slen u64) (fgen i64) (pflags i64) (out c-ptr) (olen u64)) -> i64)
   (extern-c c-files-init "aos_a64_files_state_init" ((st c-ptr) (slen u64)) -> i64)
   (extern-c c-zero-page "aos_a64_zero_page" ((buf c-ptr) (blen u64)) -> i64)
-  (extern-c c-files-buf "a64_files_buf" ((which i32)) -> u64)
-  (extern-c c-files-req "a64_files_handle_req"
-    ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
+  (extern-c c-files-ctl "aos_a64_files_handle_ctl"
+    ((st c-ptr) (slen u64) (sec c-ptr) (seclen u64) (hdr i64) (arg i64)) -> i64)
+  (extern-c c-el0-files-req "aos_a64_el0_files_req_step"
+    ((st c-ptr) (slen u64) (io c-ptr) (ilen u64) (cmd c-ptr) (clen u64)) -> i64)
+  (extern-c c-mock-svc "aos_a64_mock_svc_hook"
+    ((ctl c-ptr) (clen u64) (dst c-ptr) (dlen u64) (bsec c-ptr) (blen u64)) -> i64)
   (extern-c c-nic-admit "aos_a64_nic_admit_ipc" ((src-dom i64) (op i64)) -> i64)
   (extern-c c-nic-cksum "aos_a64_nic_ipv4_checksum" ((hdr c-ptr) (hlen u64)) -> i64)
   (extern-c c-nic-cksum-at "aos_a64_nic_ipv4_checksum_at" ((buf c-ptr) (blen u64) (off i64) (n i64)) -> i64)
@@ -69,7 +74,7 @@
     ((ha c-ptr) (hl u64) (idx i64) (ord i64) (fl i64)) -> i64)
   (extern-c c-sb-eq32 "aos_a64_sigblk_eq32_at" ((sb c-ptr) (n u64) (oa i64) (ob i64)) -> i64)
   (extern-c c-sb-lt32 "aos_a64_sigblk_lt32_at" ((sb c-ptr) (n u64) (oa i64) (ob i64)) -> i64)
-  (extern-c c-shim-info "u_shim_info" ((id i32)) -> u64)
+  (extern-c c-shim-arena "u_shim_arena" () -> u64)
   (extern-c c-shim-exit "u_shim_exit" ((code i32)) -> void)
 
   ;; Narrow an exact integer known to fit in a fixnum to i64.
@@ -211,32 +216,149 @@
             nil)
           (ffi-free-buf ob 40)
           err))))
+  ;; Decode one lowercase ASCII hex nibble byte to 0..15.
+  (def- hex-nib ((b i64)) -> i64
+    (if (and (fx>= b 48) (fx<= b 57)) (fx- b 48) (fx- b 87)))
+
+  ;; Decode hex string hs into raw bytes at dst.
+  (def- write-hex-loop ((dst int) (hs str) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((v (fx+ (fxshl (hex-nib (byte hs i)) 4) (hex-nib (byte hs (fx+ i 1))))))
+        (ffi-write-u8 dst (fxshr i 1) v)
+        (write-hex-loop dst hs (fx+ i 2) n))))
+
+  ;; Allocate a 4096-byte-aligned zeroed buffer of n bytes via ffi-alloc-buf.
+  (def- alloc-aligned-4k ((n i64)) -> int !ffi
+    (let* ((raw (ffi-alloc-buf (fx+ n 4096)))
+           (rem (mod raw 4096))
+           (al (if (= rem 0) raw (+ raw (- 4096 rem)))))
+      (ffi-memset al 0 n)
+      al))
+
+  ;; Decode fixture id into a freshly allocated buffer and store its pointer at slots[4 + id].
+  (def- init-fix-slot! ((slots int) (id i64)) -> bool !ffi
+    (let* ((hs (pqf/pq-fix-hex id))
+           (n (fxshr (len hs) 1))
+           (buf (ffi-alloc-buf n)))
+      (write-hex-loop buf hs 0 (len hs))
+      (wr64 slots (fx* (fx+ 4 id) 8) buf)))
+
+  ;; Lazily allocate scratch/io_sec/g_fs/g_sctl and decoded PQ fixture buffers into g_u_slots[16].
+  (def- ensure-arena! () -> int !ffi
+    (let ((slots (c-shim-arena)))
+      (if (not (= (rd64 slots 120) 5787481475617353777))
+        (let ((fs (ffi-alloc-buf 2424))
+              (sc (ffi-alloc-buf 96)))
+          (ffi-memset fs 0 2424)
+          (wr32 fs 36 1)
+          (wr32 fs 40 1)
+          (ffi-memset sc 0 96)
+          (wr32 sc 24 1024)
+          (wr64 slots 0 (alloc-aligned-4k 65536))
+          (wr64 slots 8 (alloc-aligned-4k 4096))
+          (wr64 slots 16 fs)
+          (wr64 slots 24 sc)
+          (init-fix-slot! slots 0)
+          (init-fix-slot! slots 1)
+          (init-fix-slot! slots 2)
+          (init-fix-slot! slots 3)
+          (init-fix-slot! slots 4)
+          (init-fix-slot! slots 5)
+          (init-fix-slot! slots 6)
+          (wr64 slots 120 5787481475617353777))
+        nil)
+      slots))
+
+  ;; Return pointer to Files state (0), 4 KiB io_sec (1), or 96 B mock SVC ctl (2) via g_u_slots.
+  (def- files-buf ((which i64)) -> int !ffi
+    (let ((slots (ensure-arena!)))
+      (cond
+        ((fx= which 0) (rd64 slots 16))
+        ((fx= which 1) (rd64 slots 8))
+        (t (rd64 slots 24)))))
+
+  ;; Invoke aos_a64_mock_svc_hook for a Pure-Alien unit EL0 SVC command in cmd[192].
+  (def- unit-mock-svc ((cmd int) (dummy int)) -> bool !ffi
+    (let* ((sctl (files-buf 2))
+           (nr (rd64 cmd 8))
+           (a0 (rd64 cmd 16))
+           (a1 (rd64 cmd 24))
+           (a2 (rd64 cmd 32))
+           (a3 (rd64 cmd 40))
+           (bsec (rd64 sctl 16))
+           (has-dst (and (= nr 6) (= a0 40) (not (= a2 0))))
+           (dst (if has-dst a2 dummy))
+           (dlen (if has-dst 4096 0))
+           (bp (if (not (= bsec 0)) bsec dummy))
+           (blen (if (not (= bsec 0)) 4096 0)))
+      (wr64 sctl 40 nr)
+      (wr64 sctl 48 a0)
+      (wr64 sctl 56 a1)
+      (wr64 sctl 64 a2)
+      (wr64 sctl 72 a3)
+      (let ((rc (c-mock-svc sctl 96 dst dlen bp blen)))
+        (wr64 cmd 48 (if (< rc 0) (+ rc 18446744073709551616) rc))
+        (wr64 cmd 56 (rd64 sctl 80))
+        (wr64 cmd 64 (rd64 sctl 88))
+        t)))
+
+  ;; Drive aos_a64_el0_files_req_step to completion in Pure Alien with mock SVC dispatch.
+  (def- files-req-loop ((fs int) (io-sec int) (cmd int) (sec int) (slen i64) (dummy int)) -> i64 !ffi
+    (c-el0-files-req fs 2424 io-sec 4096 cmd 192)
+    (let ((act (rd64 cmd 0)))
+      (cond
+        ((= act 0) (as-i64 (rd64 cmd 8)))
+        ((= act 5)
+         (let ((sp (if (not (= sec 0)) sec dummy))
+               (sl (if (not (= sec 0)) slen 0)))
+           (c-files-ctl fs 2424 sp sl (as-i64 (rd64 cmd 8)) (as-i64 (rd64 cmd 16)))))
+        (t
+         (cond
+           ((= act 1) (unit-mock-svc cmd dummy))
+           ((and (= act 3) (not (= (rd64 cmd 8) 0))) (progn (c-zero-page (rd64 cmd 8) 4096) t))
+           (t t))
+         (files-req-loop fs io-sec cmd sec slen dummy)))))
+
   ;; Reset Files service metadata and per-domain IFC state directly via Alien-S leaves.
   (def files-state-init () -> bool !ffi
-    (c-files-init (c-files-buf 0) 2424)
-    (c-zero-page (c-files-buf 1) 4096)
+    (c-files-init (files-buf 0) 2424)
+    (c-zero-page (files-buf 1) 4096)
     t)
   ;; Read Files per-domain high-water mark from g_fs.dom_hwm (@ 888).
   (def files-get-dom-hwm ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 888 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (files-buf 0) (fx+ 888 (fx* dom 4))) 0))
   ;; Read Files per-domain effective sink mask from g_fs.dom_eff_sinks (@ 1912).
   (def files-get-dom-eff-sinks ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 1912 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (files-buf 0) (fx+ 1912 (fx* dom 4))) 0))
   ;; Read Files per-domain last-granted sink mask from g_fs.dom_last_sinks (@ 2168).
   (def files-get-dom-last-sinks ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 2168 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (files-buf 0) (fx+ 2168 (fx* dom 4))) 0))
   ;; Return pointer to Files 4 KiB sector I/O buffer.
-  (def files-io-sec-buf () -> int !ffi (c-files-buf 1))
+  (def files-io-sec-buf () -> int !ffi (files-buf 1))
   ;; Return 1 when Files io_sec page is mapped (g_fs.io_sec_mapped @ 40).
-  (def files-get-io-sec-mapped () -> i64 !ffi (rd32 (c-files-buf 0) 40))
+  (def files-get-io-sec-mapped () -> i64 !ffi (rd32 (files-buf 0) 40))
   ;; Return 1 when Files store fence is latched (g_fs.store_fenced @ 36).
-  (def files-get-store-fenced () -> i64 !ffi (rd32 (c-files-buf 0) 36))
+  (def files-get-store-fenced () -> i64 !ffi (rd32 (files-buf 0) 36))
   ;; Return 1 when Files store is mount-sealed (g_fs.mounted @ 32).
-  (def files-get-mounted () -> i64 !ffi (rd32 (c-files-buf 0) 32))
-  ;; Dispatch one live request through a64_files_handle_req.
+  (def files-get-mounted () -> i64 !ffi (rd32 (files-buf 0) 32))
+  ;; Dispatch one live request through aos_a64_el0_files_req_step & aos_a64_files_handle_ctl.
   (def files-handle-req ((src i64) (gen int) (msg int) (sec int) (slen i64)
                          (orep int) (osinks int)) -> i64 !ffi
-    (c-files-req src gen msg sec slen orep osinks))
+    (let* ((fs (files-buf 0))
+           (io-sec (files-buf 1))
+           (cmd (ffi-alloc-buf 200))
+           (dummy (ffi-ptr-add cmd 192)))
+      (ffi-memset cmd 0 200)
+      (wr64 cmd 80 (if (not (= sec 0)) 1 0))
+      (wr64 cmd 88 io-sec)
+      (wr64 cmd 96 src)
+      (wr64 cmd 104 gen)
+      (wr64 cmd 112 msg)
+      (let ((err (files-req-loop fs io-sec cmd sec slen dummy)))
+        (if (not (= orep 0)) (wr64 orep 0 (rd64 fs 24)) nil)
+        (if (not (= osinks 0)) (wr32 osinks 0 (rd32 fs 44)) nil)
+        (ffi-free-buf cmd 200)
+        err)))
   ;; Evaluate user_a64_nic IPC caller admission leaf directly.
   (def nic-admit-ipc ((sdom i64) (op i64)) -> i64 !ffi (c-nic-admit sdom op))
   ;; Compute RFC 791 IPv4 header checksum leaf directly.
@@ -297,30 +419,31 @@
   ;; Call compiled SigBlock 32-byte less-than leaf at explicit offsets.
   (def sigblk-lt32-at ((sb int) (n i64) (oa int) (ob int)) -> i64 !ffi (c-sb-lt32 sb n oa ob))
 
-  ;; Configure mock blk_drv reply sector pointer and status code in g_ctl.
+  ;; Configure mock blk_drv reply sector pointer and status code in g_sctl.
   (def shim-set-blk-reply ((sec int) (err i64)) -> bool !ffi
-    (let ((p (c-shim-info 0)))
+    (let ((p (files-buf 2)))
       (wr64 p 16 sec)
       (wr32 p 4 err)))
-  ;; Configure transient EBUSY reply count in g_ctl.
-  (def shim-set-ebusy ((n i64)) -> bool !ffi (wr32 (c-shim-info 0) 8 n))
-  ;; Return remaining transient EBUSY replies in g_ctl.
-  (def shim-get-ebusy-left () -> i64 !ffi (rd32 (c-shim-info 0) 8))
-  ;; Configure bad-reply injection mode (0..4) in g_ctl.
-  (def shim-set-bad-reply ((mode i64)) -> bool !ffi (wr32 (c-shim-info 0) 12 mode))
-  ;; Return total SVC hook invocations from g_ctl.
-  (def shim-get-svc-calls () -> i64 !ffi (rd32 (c-shim-info 0) 0))
+  ;; Configure transient EBUSY reply count in g_sctl.
+  (def shim-set-ebusy ((n i64)) -> bool !ffi (wr32 (files-buf 2) 8 n))
+  ;; Return remaining transient EBUSY replies in g_sctl.
+  (def shim-get-ebusy-left () -> i64 !ffi (rd32 (files-buf 2) 8))
+  ;; Configure bad-reply injection mode (0..4) in g_sctl.
+  (def shim-set-bad-reply ((mode i64)) -> bool !ffi (wr32 (files-buf 2) 12 mode))
+  ;; Return total SVC hook invocations from g_sctl.
+  (def shim-get-svc-calls () -> i64 !ffi (rd32 (files-buf 2) 0))
   ;; Return pointer to page-aligned 64 KiB ML-DSA-65 scratch buffer.
-  (def shim-scratch-ptr () -> int !ffi (c-shim-info 1))
-  ;; Return pointer to fixture buffer id (0..6).
-  (def shim-fix-ptr ((id i64)) -> int !ffi (c-shim-info (fx+ 2 id)))
+  (def shim-scratch-ptr () -> int !ffi (rd64 (ensure-arena!) 0))
+  ;; Return pointer to decoded fixture buffer id (0..6) via g_u_slots.
+  (def shim-fix-ptr ((id i64)) -> int !ffi
+    (if (and (fx>= id 0) (fx< id 7)) (rd64 (ensure-arena!) (fx* (fx+ 4 id) 8)) 0))
   ;; Return byte length of fixture buffer id (0..6); fixed protocol sizes live in Pure Alien.
   (def shim-fix-len ((id i64)) -> i64 !ffi
     (cond
       ((fx= id 0) 1952)
       ((or (fx= id 1) (fx= id 2) (fx= id 6)) 32)
-      ((fx= id 3) (as-i64 (c-shim-info 9)))
-      ((fx= id 4) (as-i64 (c-shim-info 10)))
+      ((fx= id 3) (pqf/pq-fix-aosu1-len))
+      ((fx= id 4) (pqf/pq-fix-sigblk-len))
       ((fx= id 5) 3309)
       (t 0)))
   ;; Terminate immediately via Linux exit_group(code).

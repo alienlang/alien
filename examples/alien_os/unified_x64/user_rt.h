@@ -1,5 +1,4 @@
-/* Freestanding Ring-3 runtime for the unified kernel test programs: raw SYSCALL wrappers over unified_abi.h
- * and tiny formatting helpers (no libc, general registers only; vector code lives in user_fpu.S). */
+/* Freestanding Ring-3 raw SYSCALL wrappers over unified_abi.h (general registers only). */
 #ifndef ALIENOS_USER_RT_H
 #define ALIENOS_USER_RT_H
 #include <stddef.h>
@@ -23,28 +22,9 @@ static inline i64 sys6(i64 n, u64 a, u64 b, u64 c, u64 d, u64 e) {
 #define sys1(n, a) sys6((n), (a), 0, 0, 0, 0)
 #define sys2(n, a, b) sys6((n), (a), (b), 0, 0, 0)
 #define sys3(n, a, b, c) sys6((n), (a), (b), (c), 0, 0)
-#define sys4(n, a, b, c, d) sys6((n), (a), (b), (c), (d), 0)
 
-/* IPC receive: returns the message (or a negative error) with the sender in *src and the moved page in *page. */
-static inline i64 sys_recv(i64 n, u64 self, u64 *src, u64 *page) {
-    register u64 r8 __asm__("r8") = 0;
-    u64 rdx = 0;
-    i64 ret;
-    __asm__ volatile("syscall" : "=a"(ret), "+d"(rdx), "+r"(r8) : "a"(n), "D"(self) : "rcx", "r11", "rsi", "r10", "memory");
-    *src = rdx;
-    *page = r8;
-    return ret;
-}
-static inline _Noreturn void sys_exit(i64 code) {
-    sys1(SYS_EXIT, (u64)code);
-    for (;;) __asm__ volatile("ud2");
-}
-
-/* FPU state captured by user_start.S before the first user instruction touches it. */
-struct entry_fpu {
-    u64 xmm[16][2], ymm_hi[16][2];
-    u32 mxcsr, fcw;
-    u64 hw;
-};
-extern struct entry_fpu entry_fpu;
+_Static_assert(U_LO == 0x40000000ULL && U_CTRL == 0x40080000ULL && U_HEAP == 0x40100000ULL &&
+                   U_MOVE == 0x40180000ULL && U_DMA == 0x40190000ULL && U_SHARED == 0x401a0000ULL &&
+                   AOS_EPERM == -1 && AOS_EAGAIN == -11 && AOS_ERR_MOVED == -116,
+               "Ring-3 user VA window / errno mismatch with x64_el0_emit.aln");
 #endif
