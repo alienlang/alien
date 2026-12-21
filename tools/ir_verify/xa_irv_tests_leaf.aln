@@ -2863,7 +2863,7 @@
 ;; All 28 strictly 61-bit fixnum-returning `rt_ffi_*` helpers proven by `xav-rt-ffi-fx-ret-p`.
 (def xav-ffi-fx-ret-27-names () -> list
   '("rt_ffi_copy_at" "rt_ffi_crc32" "rt_ffi_crc32c" "rt_ffi_crc32c_update" "rt_ffi_find_byte" "rt_ffi_find_json_special"
-    "rt_ffi_memcpy" "rt_ffi_memset" "rt_ffi_parse_f64_to" "rt_ffi_parse_i64_to" "rt_ffi_read_i32"
+    "rt_ffi_memcpy" "rt_ffi_memmove" "rt_ffi_memset" "rt_ffi_parse_f64_to" "rt_ffi_parse_i64_to" "rt_ffi_read_i32"
     "rt_ffi_read_i64_fx" "rt_ffi_read_leb128_to" "rt_ffi_read_u16" "rt_ffi_read_u32" "rt_ffi_read_u32_be"
     "rt_ffi_read_u8" "rt_ffi_read_zigzag_array" "rt_ffi_read_zigzag_to" "rt_ffi_scan_copy_json_str"
     "rt_ffi_skip_json_ws" "rt_ffi_write_bytes" "rt_ffi_write_i32_vec" "rt_ffi_write_i64_dec"

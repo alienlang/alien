@@ -2064,6 +2064,7 @@
 (def xa-air-ptw-forbid-attr-p (fn)
   (let ((attrs (xa-air-fn-attrs fn)) (fname (xa-air-fn-name fn)))
     (or (xa-air-v-has-attr-p attrs "raw-f64-v2")
+        (xa-air-v-has-attr-p attrs "fs-stack")
         (xa-air-v-has-attr-p attrs "raw-mv")
         (xa-air-v-has-attr-p attrs "wproof-body")
         (xa-air-v-has-attr-p attrs "wproof-calls")
@@ -2759,7 +2760,10 @@
 ;; True when symbol `s` is an FFI/FP16/bit-cast runtime helper requiring zero-lifecycle freestanding.
 (def xa-fsc-h-rt-trig-p (s)
   (and (stringp s) (or (string-eq-at s 0 "rt_ffi_") (string-eq-at s 0 "rt_f16_") (string-eq-at s 0 "rt_f32_")
-                       (equal s "rt_b_f64_to_f32_bits") (equal s "rt_w1d_val_to_low_u64"))))
+                       (string-eq-at s 0 "rt_b_u64_") (equal s "rt_b_u64")
+                       (equal s "rt_b_f64_to_f32_bits") (equal s "rt_w1d_val_to_low_u64")
+                       (equal s "rt_w1d_u64_to_val") (equal s "rt_w1d_i64_to_val")
+                       (equal s "rt_u64_to_val") (equal s "rt_i64_to_val") (equal s "rt_w1d_val_to_low_u64"))))
 
 ;; True when any parameter or return type in `(ps, rs)` is `"f64"`.
 (def- xa-fsc-hfn-f64-sig-p (ps rs)
@@ -2812,12 +2816,124 @@
               (if (nth 2 r) 'hard
                 (xa-fsc-hmod-need-p (cdr exps) fmap (xa-append-fast (nth 0 r) hwl) s1)))))))))
 
-;; Stamp `"freestanding"` and pre-opt `"fsc-need"` (hard FFI/FP16/FP32) or `"fsc-f64-h"` (optional pure `f64` helper) onto `hmod`.
+;; Collect non-self direct `tailcall`/`tailcall.u` callee names from blocks `blks[b..nb)` of `fnm`.
+(def- xa-fsc-tc-edges-blks ((blks vec) (b i64) (nb i64) fnm seen acc)
+  (if (fx>= b nb) acc
+    (let* ((tm (xa-air-blk-term (vec-ref blks b))) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (cn (if (xa-fsc-tc-p top) (xa-air-v-callee-name (xa-air-term-args tm)) nil)))
+      (if (and (stringp cn) (not (equal cn fnm)) (not (has seen cn)))
+        (xa-fsc-tc-edges-blks blks (fx+ b 1) nb fnm (put seen cn t) (cons cn acc))
+        (xa-fsc-tc-edges-blks blks (fx+ b 1) nb fnm seen acc)))))
+
+;; Assign sequential IDs `0..nv-1` to functions in `fns`, returning `(cons id-map nv)`.
+(def- xa-fsc-tc-id-map (fns (i i64) idm)
+  (if (null fns) (cons idm i)
+    (xa-fsc-tc-id-map (cdr fns) (fx+ i 1) (put idm (xa-air-fn-name (car fns)) i))))
+
+;; Map non-self callee names `ns` through `idm` into integer vertex IDs.
+(def- xa-fsc-tc-ids-of (ns idm acc)
+  (if (null ns) acc
+    (let ((id (get idm (car ns))))
+      (xa-fsc-tc-ids-of (cdr ns) idm (if (numberp id) (cons id acc) acc)))))
+
+;; Populate adjacency vector `adj-v` (`i -> (callee-id ...)`) for `fns[i..)`.
+(def- xa-fsc-tc-build-adj (fns (i i64) idm (adj-v !vec)) -> !vec
+  (if (null fns) adj-v
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (blks (xa-air-fn-blocks fn))
+           (es (xa-fsc-tc-ids-of (xa-fsc-tc-edges-blks blks 0 (vec-len blks) nm (map) nil) idm nil)))
+      (xa-fsc-tc-build-adj (cdr fns) (fx+ i 1) idm (vec-set adj-v i es)))))
+
+;; Populate stack-arg bitmask vector `stk-v` (`1` iff `fn` is in `stk-m`) for `fns[i..)`.
+(def- xa-fsc-tc-build-stk (fns (i i64) stk-m (stk-v !i64-vec)) -> !i64-vec
+  (if (null fns) stk-v
+    (xa-fsc-tc-build-stk (cdr fns) (fx+ i 1) stk-m
+      (if (has stk-m (xa-air-fn-name (car fns))) (i64-vec-set stk-v i 1) stk-v))))
+
+;; Pop one SCC down to root `u`, clearing `on-v` flags and failing closed if `|SCC| >= 2` contains a stack-arg fn.
+(def- xa-fsc-scc-pop-on (tarj (u i64) (on-v !i64-vec) (stk-v i64-vec) (cnt i64) has-stk) -> !i64-vec
+  (if (null tarj) on-v
+    (let* ((w (car tarj)) ((on1 !i64-vec) (i64-vec-set on-v w 0))
+           (c1 (fx+ cnt 1)) (hs1 (or has-stk (fx= (i64-vec-ref stk-v w) 1))))
+      (if (fx= w u)
+        (if (and (fx>= c1 2) hs1)
+          (error "--freestanding: mutual tailcall to >6-GPR/>8-FP stack-arg function not supported; convert to loop or <=6 GPR / <=8 FP args")
+          on1)
+        (xa-fsc-scc-pop-on (cdr tarj) u on1 stk-v c1 hs1)))))
+
+;; Drop SCC members from Tarjan stack `tarj` down to and including root `u`.
+(def- xa-fsc-scc-drop (tarj (u i64))
+  (cond ((null tarj) nil) ((fx= (car tarj) u) (cdr tarj)) (t (xa-fsc-scc-drop (cdr tarj) u))))
+
+;; Single-pass O(V + E) iterative Tarjan SCC check over direct non-self tailcall graph `(adj-v, stk-v)`.
+(def- xa-fsc-scc-step ((r i64) (nv i64) (adj-v vec) (stk-v i64-vec) frames tarj (tm i64) (idx-v !i64-vec) (low-v !i64-vec) (on-v !i64-vec))
+  (if (null frames)
+    (cond
+      ((fx>= r nv) t)
+      ((fx>= (i64-vec-ref idx-v r) 0)
+       (xa-fsc-scc-step (fx+ r 1) nv adj-v stk-v nil tarj tm idx-v low-v on-v))
+      (t
+       (xa-fsc-scc-step (fx+ r 1) nv adj-v stk-v (list (cons r (vec-ref adj-v r))) (cons r tarj) (fx+ tm 1)
+         (i64-vec-set idx-v r tm) (i64-vec-set low-v r tm) (i64-vec-set on-v r 1))))
+    (let* ((fr (car frames)) (u (car fr)) (nbrs (cdr fr)))
+      (if (pairp nbrs)
+        (let* ((v (car nbrs)) (f1 (cons (cons u (cdr nbrs)) (cdr frames))) (iv (i64-vec-ref idx-v v)))
+          (cond
+            ((fx< iv 0)
+             (xa-fsc-scc-step r nv adj-v stk-v (cons (cons v (vec-ref adj-v v)) f1) (cons v tarj) (fx+ tm 1)
+               (i64-vec-set idx-v v tm) (i64-vec-set low-v v tm) (i64-vec-set on-v v 1)))
+            ((and (fx= (i64-vec-ref on-v v) 1) (fx< iv (i64-vec-ref low-v u)))
+             (xa-fsc-scc-step r nv adj-v stk-v f1 tarj tm idx-v (i64-vec-set low-v u iv) on-v))
+            (t (xa-fsc-scc-step r nv adj-v stk-v f1 tarj tm idx-v low-v on-v))))
+        (let* ((f1 (cdr frames)) (lu (i64-vec-ref low-v u))
+               (p (if (pairp f1) (car (car f1)) -1))
+               ((low1 !i64-vec) (if (and (fx>= p 0) (fx< lu (i64-vec-ref low-v p))) (i64-vec-set low-v p lu) low-v)))
+          (if (fx= lu (i64-vec-ref idx-v u))
+            (xa-fsc-scc-step r nv adj-v stk-v f1 (xa-fsc-scc-drop tarj u) tm idx-v low1
+              (xa-fsc-scc-pop-on tarj u on-v stk-v 0 nil))
+            (xa-fsc-scc-step r nv adj-v stk-v f1 tarj tm idx-v low1 on-v)))))))
+
+;; Fail closed if any function in `stk-m` participates in a mutual (`length >= 2`) tailcall cycle across `fns` (O(V + E) Tarjan SCC).
+(def xa-fsc-check-tc-cycles (fns stk-m)
+  (if (fx= (map-len stk-m) 0) t
+    (let* ((ip (xa-fsc-tc-id-map fns 0 (map))) (idm (car ip)) (nv (cdr ip))
+           (adj-v (xa-fsc-tc-build-adj fns 0 idm (xa-air-mk-vec-fill nv nil)))
+           (stk-v (xa-fsc-tc-build-stk fns 0 stk-m (i64-vec-make nv 0))))
+      (xa-fsc-scc-step 0 nv adj-v stk-v nil nil 0 (i64-vec-make nv -1) (i64-vec-make nv 0) (i64-vec-make nv 0)))))
+
+;; Count GPR and FP params of AIR-H function `fn` (recognizing `"f64"`/`"f32"` reps and `(kind f64)` facts).
+(def- xa-fsc-hfn-cnt-ps (ps (ng i64) (nf i64))
+  (if (null ps) (cons ng nf)
+    (let* ((p (car ps)) (ty (str (xa-air-v-param-type p)))
+           (fs (if (pairp (cdr (cdr p))) (nth 2 p) nil))
+           (fp-p (or (equal ty "f64") (equal ty "f32") (xa-air-opt-loop-kind-p fs "f64"))))
+      (xa-fsc-hfn-cnt-ps (cdr ps) (if fp-p ng (fx+ ng 1)) (if fp-p (fx+ nf 1) nf)))))
+
+;; Collect pre-opt AIR-H functions that will require `"fs-stack"` (`> gcap` GPR or `> 8` FP params).
+(def- xa-fsc-hmod-stk-cands (fns emap (gcap i64) m)
+  (if (null fns) m
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (ed (get emap nm))
+           (ac (if (pairp ed)
+                 (xa-be-x64-count-param-tys (xa-ffi-exp-params ed) 0 0)
+                 (xa-fsc-hfn-cnt-ps (xa-air-fn-params fn) 0 0))))
+      (xa-fsc-hmod-stk-cands (cdr fns) emap gcap
+        (if (or (fx> (car ac) gcap) (fx> (cdr ac) 8)) (put m nm t) m)))))
+
+;; Build simple map `alien-fn-name -> export-decl` for pre-opt signature classification.
+(def- xa-fsc-hmod-exp-map (exps m)
+  (if (null exps) m
+    (let ((d (car exps)))
+      (xa-fsc-hmod-exp-map (cdr exps) (put m (string-downcase (str (xa-ffi-exp-alien-fn d))) d)))))
+
+;; Stamp `"freestanding"` and pre-opt `"fsc-need"` (hard FFI/FP16/FP32) or `"fsc-f64-h"` (optional pure `f64` helper) onto `hmod`,
+;; and fail closed on any mutual tailcall cycle through a `>gcap`-GPR / `>8`-FP stack-arg function (preserving `-O1 == -O2 == -Os` parity).
 (def xa-fsc-mark-hmod (exps hmod)
-  (let* ((at0 (cons "freestanding" (xa-air-mod-attrs hmod)))
-         (kd (xa-fsc-hmod-need-p exps (xa-be-wasm-fn-map (xa-air-mod-funcs hmod) (map)) nil (map)))
+  (let* ((fns (xa-air-mod-funcs hmod))
+         (gcap (if (and (pairp fns) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "tgt-a64")) 8 6))
+         (_tc (xa-fsc-check-tc-cycles fns (xa-fsc-hmod-stk-cands fns (xa-fsc-hmod-exp-map exps (map)) gcap (map))))
+         (at0 (cons "freestanding" (xa-air-mod-attrs hmod)))
+         (kd (xa-fsc-hmod-need-p exps (xa-be-wasm-fn-map fns (map)) nil (map)))
          (at1 (cond ((eq kd 'hard) (cons "fsc-need" at0)) ((eq kd 'f64) (cons "fsc-f64-h" at0)) (t at0))))
-    (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-air-mod-funcs hmod) at1)))
+    (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns at1)))
 
 ;; Build `(alien_wasm_alloc alien_wasm_free)` helper entries for `xa-be-wasm-gen-helpers`.
 (def xa-be-wasm-gen-alloc-helpers (mcu emb-ng init mc)
