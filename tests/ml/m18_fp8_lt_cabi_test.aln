@@ -1,0 +1,1202 @@
+;;; tests/ml/m18_fp8_lt_cabi_test.aln
+;;; Pure-Alien FFI C-ABI verification suite for ext/ml/rt_cublaslt_fp8.h and ext/ml/rt_ffi_fp8_lt.h
+;;; (replaces ext/ml/test_rt_fp8_lt.c with 100% parity across all CPU codec, 13-case GEMM matrix,
+;;; NaN isolation, validation/aliasing, Mock CUDA sm_80/sm_90 capture, and --missing-lt checks).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+
+;; ---------------------------------------------------------------------------
+;; C ABI imports (ext/ml/rt_ffi_api.h + rt_dlpack.h + POSIX helpers)
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+
+(extern-c c-ffi-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+(extern-c c-ffi-gpu-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+(extern-c c-ffi-gpu-is-cuda "alien_ml_ffi_gpu_is_cuda" ((st c-ptr)) -> i32)
+(extern-c c-ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c c-ffi-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c c-ffi-upload "alien_ml_ffi_upload"
+          ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+(extern-c c-ffi-download "alien_ml_ffi_download"
+          ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c c-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+(extern-c c-ffi-stats "alien_ml_ffi_stats"
+          ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+(extern-c c-ffi-exec-cmd "alien_ml_ffi_exec_cmd"
+          ((st c-ptr) (cmd c-ptr) (cmd-len u64) (resp c-ptr) (resp-cap u64)) -> i64)
+(extern-c c-ffi-cuda-sync "alien_ml_ffi_cuda_sync" ((st c-ptr)) -> i32)
+(extern-c c-ffi-cg-begin "alien_ml_ffi_cgraph_begin" ((st c-ptr)) -> i32)
+(extern-c c-ffi-cg-end "alien_ml_ffi_cgraph_end" ((st c-ptr) (out-gid c-ptr)) -> i32)
+(extern-c c-ffi-cg-launch-fast "alien_ml_ffi_cgraph_launch_fast" ((st c-ptr) (gid i32)) -> i32)
+(extern-c c-ffi-cg-launch-ex "alien_ml_ffi_cgraph_launch_ex"
+          ((st c-ptr) (gid i32) (do-sync i32) (repeat i32)) -> i32)
+(extern-c c-ffi-cg-free "alien_ml_ffi_cgraph_free" ((st c-ptr) (gid i32)) -> i32)
+(extern-c c-ffi-fp8-prepare "alien_ml_ffi_fp8_lt_prepare" ((st c-ptr) (scratch i64)) -> i32)
+(extern-c c-ffi-fp8-gemm-ex "alien_ml_ffi_fp8_lt_gemm_ex" ((st c-ptr) (desc c-ptr)) -> i32)
+(extern-c c-dlp-wrap-cuda "alien_ml_dlpack_wrap_cuda"
+          ((st c-ptr) (dtype i32) (dev-ptr u64) (numel i64) (out-h c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Constants and low-level helpers
+;; ---------------------------------------------------------------------------
+
+(def- rt-ok () -> i64 0)
+(def- rt-e-inval () -> i64 -1)
+(def- rt-e-stale () -> i64 -7)
+(def- rt-e-dtype () -> i64 -8)
+(def- rt-e-unsupported () -> i64 -9)
+(def- rt-e-poisoned () -> i64 -10)
+
+(def- dt-f32 () -> i64 0)
+(def- dt-f16 () -> i64 7)
+(def- dt-bf16 () -> i64 8)
+(def- dt-u8 () -> i64 9)
+
+(def- fp8-e4m3 () -> i64 0)
+(def- fp8-e5m2 () -> i64 1)
+(def- fp8-bf16 () -> i64 2)
+(def- fp8-fp16 () -> i64 3)
+(def- fp8-f32 () -> i64 4)
+
+(def- epi-none () -> i64 0)
+(def- epi-bias () -> i64 1)
+(def- epi-relu () -> i64 2)
+(def- epi-relu-bias () -> i64 3)
+(def- epi-gelu () -> i64 4)
+(def- epi-gelu-bias () -> i64 5)
+(def- epi-silu () -> i64 6)
+(def- epi-silu-bias () -> i64 7)
+
+(def- sc-none () -> i64 0)
+(def- sc-tensor () -> i64 1)
+(def- sc-rowwise () -> i64 2)
+
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- isnan-f64? ((x f64)) -> bool (not (f64= x x)))
+
+(def- last-err () -> str !ffi
+  (let ((p (c-ffi-last-error)))
+    (if (fx= p 0) "" (let ((m (ffi-read-cstr p 4096))) (if (null m) "" m)))))
+
+(def- check! ((msg str) (ok bool)) -> bool (!io !ffi)
+  (if ok t (error (cat "[FAIL] " msg " (last_err='" (last-err) "')"))))
+
+(def- put-u32-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  (ffi-write-u8 p (fx+ off 2) (fxand (fxshr u 16) 255))
+  (ffi-write-u8 p (fx+ off 3) (fxand (fxshr u 24) 255))
+  t)
+
+(def- put-u16-le! ((p i64) (off i64) (u i64)) -> bool !ffi
+  (ffi-write-u8 p off (fxand u 255))
+  (ffi-write-u8 p (fx+ off 1) (fxand (fxshr u 8) 255))
+  t)
+
+(def- put-i32-le! ((p i64) (off i64) (v i64)) -> bool !ffi
+  (put-u32-le! p off (fxand v 4294967295)))
+
+(def- zero-buf-loop! ((p i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx<= (fx+ i 8) n) (progn (ffi-write-i64 p i 0) (zero-buf-loop! p (fx+ i 8) n)))
+    ((fx< i n) (progn (ffi-write-u8 p i 0) (zero-buf-loop! p (fx+ i 1) n)))
+    (t t)))
+
+(def- copy-buf-loop! ((dst i64) (src i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx<= (fx+ i 8) n) (progn (ffi-write-i64 dst i (ffi-read-i64 src i)) (copy-buf-loop! dst src (fx+ i 8) n)))
+    ((fx< i n) (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (copy-buf-loop! dst src (fx+ i 1) n)))
+    (t t)))
+
+;; ---------------------------------------------------------------------------
+;; Independent IEEE FP16 / BF16 / OFP8 E4M3FN / E5M2 & activation reference
+;; ---------------------------------------------------------------------------
+
+(def- ref-bf16-to-f32 ((b i64)) -> f64
+  (bc/bits-to-f32 (fxshl (fxand b 65535) 16)))
+
+(def- ref-f32-to-bf16 ((f f64)) -> i64
+  (let ((u (bc/f32-to-bits f)))
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxand (fxor (fxshr u 16) 64) 65535)
+      (fxand (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16) 65535))))
+
+(def- ref-f16-to-f32 ((h i64)) -> f64
+  (let* ((sign (fxshl (fxand h 32768) 16))
+         (ex (fxand (fxshr h 10) 31))
+         (mant (fxand h 1023)))
+    (cond
+      ((fx= ex 0)
+       (if (fx= mant 0)
+         (bc/bits-to-f32 sign)
+         (let ((v (f64* (f64 mant) (f64/ 1.0 16777216.0))))
+           (if (not (fx= sign 0)) (f64- 0.0 v) v))))
+      ((fx= ex 31)
+       (bc/bits-to-f32 (fxor sign (fxor 2139095040 (if (not (fx= mant 0)) (fxor 4194304 (fxshl mant 13)) 0)))))
+      (t
+       (bc/bits-to-f32 (fxor sign (fxor (fxshl (fx+ ex 112) 23) (fxshl mant 13))))))))
+
+(def- ref-f32-to-f16 ((f f64)) -> i64
+  (let* ((u (bc/f32-to-bits f))
+         (sign (fxand (fxshr u 16) 32768))
+         (mag (fxand u 2147483647)))
+    (cond
+      ((fx> mag 2139095040) (fxor sign (fxor 32256 (fxand (fxshr mag 13) 511))))
+      ((fx>= mag 1199570944) (fxor sign 31744))
+      ((fx< mag 947912704)
+       (let ((ex (fxshr mag 23)))
+         (if (fx< ex 102)
+           sign
+           (let* ((sig (fxor (fxand mag 8388607) 8388608))
+                  (sh (fx- 126 ex))
+                  (m (fxshr sig sh))
+                  (rem (fxand (fxshl sig (fx- 32 sh)) 4294967295))
+                  (m2 (if (or (fx> rem 2147483648) (and (fx= rem 2147483648) (not (fx= (fxand m 1) 0))))
+                        (fx+ m 1) m)))
+             (fxor sign m2)))))
+      (t
+       (let* ((ex (fxshl (fx- (fxshr mag 23) 112) 10))
+              (mant (fxshr (fxand mag 8388607) 13))
+              (res (fxor ex mant))
+              (rem (fxand mag 8191))
+              (res2 (if (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand res 1) 0))))
+                      (fx+ res 1) res)))
+         (fxor sign res2))))))
+
+(def- ref-e4m3-to-f32 ((b i64)) -> f64
+  (let* ((sign (fxshl (fxand b 128) 24))
+         (mag (fxand b 127)))
+    (cond
+      ((fx= mag 127) (bc/bits-to-f32 2143289344))
+      ((fx= mag 0) (bc/bits-to-f32 sign))
+      ((fx< mag 8)
+       (let ((v (f64* (f64 mag) (f64/ 1.0 512.0))))
+         (if (not (fx= sign 0)) (f64- 0.0 v) v)))
+      (t
+       (bc/bits-to-f32 (fxor sign (fxor (fxshl (fx+ (fxshr mag 3) 120) 23) (fxshl (fxand mag 7) 20))))))))
+
+(def- ref-e5m2-to-f32 ((b i64)) -> f64
+  (ref-f16-to-f32 (fxshl (fxand b 255) 8)))
+
+(def- search-e4m3 ((ax f64) (c i64) (best i64) (best-d f64)) -> i64
+  (if (fx> c 126)
+    best
+    (let* ((v (fabs (ref-e4m3-to-f32 c)))
+           (df (fabs (f64- ax v)))
+           (better (or (f64< df best-d) (and (f64= df best-d) (fx= (fxand c 1) 0)))))
+      (search-e4m3 ax (fx+ c 1) (if better c best) (if better df best-d)))))
+
+(def- ref-f32-to-e4m3-exact ((x f64)) -> i64
+  (if (isnan-f64? x)
+    127
+    (let* ((u (bc/f32-to-bits x))
+           (sign (if (not (fx= (fxand u 2147483648) 0)) 128 0))
+           (ax (fabs (bc/bits-to-f32 u))))
+      (if (f64<= 448.0 ax)
+        (fxor sign 126)
+        (fxor sign (search-e4m3 ax 0 0 1.0e300))))))
+
+(def- search-e5m2 ((ax f64) (c i64) (best i64) (best-d f64)) -> i64
+  (if (fx> c 123)
+    best
+    (let* ((v (fabs (ref-e5m2-to-f32 c)))
+           (df (fabs (f64- ax v)))
+           (better (or (f64< df best-d) (and (f64= df best-d) (fx= (fxand c 1) 0)))))
+      (search-e5m2 ax (fx+ c 1) (if better c best) (if better df best-d)))))
+
+(def- ref-f32-to-e5m2-exact ((x f64)) -> i64
+  (if (isnan-f64? x)
+    127
+    (let* ((u (bc/f32-to-bits x))
+           (sign (if (not (fx= (fxand u 2147483648) 0)) 128 0))
+           (ax (fabs (bc/bits-to-f32 u))))
+      (if (f64<= 57344.0 ax)
+        (fxor sign 123)
+        (fxor sign (search-e5m2 ax 0 0 1.0e300))))))
+
+(def- ref-act ((v f64) (epi i64)) -> f64
+  (let ((act (fxshr epi 1)))
+    (cond
+      ((or (fx= act 0) (isnan-f64? v)) v)
+      ((fx= act 1) (if (f64< v 0.0) 0.0 v))
+      ((fx= act 2)
+       (cond
+         ((f64< v -12.0) 0.0)
+         ((f64> v 12.0) v)
+         (t (f64* (f64* 0.5 v)
+                  (f64+ 1.0 (mp/tanh (f64* 0.7978845608028654 (f64+ v (f64* 0.044715 (f64* v (f64* v v)))))))))))
+      (t
+       (if (f64< v -88.0) 0.0 (f64/ v (f64+ 1.0 (mp/exp (f64- 0.0 v)))))))))
+
+(def- fp8-dt-to-rt ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt (fp8-e4m3)) (fx= dt (fp8-e5m2))) (dt-u8))
+    ((fx= dt (fp8-bf16)) (dt-bf16))
+    ((fx= dt (fp8-fp16)) (dt-f16))
+    (t (dt-f32))))
+
+(def- fp8-dt-bytes ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt (fp8-e4m3)) (fx= dt (fp8-e5m2))) 1)
+    ((or (fx= dt (fp8-bf16)) (fx= dt (fp8-fp16))) 2)
+    (t 4)))
+
+;; ---------------------------------------------------------------------------
+;; Upload / download / descriptor helpers
+;; ---------------------------------------------------------------------------
+
+(def- up-buf ((st i64) (dt i64) (src i64) (numel i64)) -> i64 (!io !ffi)
+  (let* ((out-h (c-calloc 1 8))
+         (rc (c-ffi-upload st dt src numel out-h))
+         (h (ffi-read-i64 out-h 0)))
+    (c-free out-h)
+    (check! "alien_ml_ffi_upload" (and (fx= rc (rt-ok)) (not (fx= h 0))))
+    h))
+
+(def- up-zeros ((st i64) (dt i64) (numel i64) (eb i64)) -> i64 (!io !ffi)
+  (let* ((nb (fx* numel eb))
+         (z (c-calloc (if (fx> nb 0) nb 1) 1))
+         (h (up-buf st dt z numel)))
+    (c-free z)
+    h))
+
+(def- write-u8-loop! ((buf i64) (xs (vec i64)) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (ffi-write-u8 buf i (at xs i)) (write-u8-loop! buf xs (fx+ i 1) n))))
+
+(def- up-u8-vec ((st i64) (xs (vec i64))) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (buf (c-calloc (if (fx> n 0) n 1) 1))
+         (_w (write-u8-loop! buf xs 0 n))
+         (h (up-buf st (dt-u8) buf n)))
+    (c-free buf)
+    h))
+
+(def- write-u32-loop! ((buf i64) (xs (vec i64)) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (put-u32-le! buf (fx* i 4) (at xs i)) (write-u32-loop! buf xs (fx+ i 1) n))))
+
+(def- up-f32-bits-vec ((st i64) (xs (vec i64))) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (buf (c-calloc (if (fx> n 0) n 1) 4))
+         (_w (write-u32-loop! buf xs 0 n))
+         (h (up-buf st (dt-f32) buf n)))
+    (c-free buf)
+    h))
+
+(def- write-f32-loop! ((buf i64) (xs (vec f64)) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn (put-u32-le! buf (fx* i 4) (bc/f32-to-bits (at xs i))) (write-f32-loop! buf xs (fx+ i 1) n))))
+
+(def- up-f32-vec ((st i64) (xs (vec f64))) -> i64 (!io !ffi)
+  (let* ((n (len xs))
+         (buf (c-calloc (if (fx> n 0) n 1) 4))
+         (_w (write-f32-loop! buf xs 0 n))
+         (h (up-buf st (dt-f32) buf n)))
+    (c-free buf)
+    h))
+
+(def- dl-into! ((st i64) (h i64) (dst i64) (nbytes i64)) -> bool (!io !ffi)
+  (let* ((out-n (c-calloc 1 8))
+         (rc (c-ffi-download st h dst nbytes out-n))
+         (got (ffi-read-i64 out-n 0)))
+    (c-free out-n)
+    (check! "alien_ml_ffi_download" (and (fx= rc (rt-ok)) (fx= got nbytes)))))
+
+(def- free-handles! ((st i64) (hs (list i64))) -> bool (!io !ffi)
+  (if (null hs)
+    t
+    (let ((h (car hs)))
+      (if (not (fx= h 0)) (check! "alien_ml_ffi_free" (fx= (c-ffi-free st h) (rt-ok))) t)
+      (free-handles! st (cdr hs)))))
+
+(def- free-handles-ignore! ((st i64) (hs (list i64))) -> bool !ffi
+  (if (null hs)
+    t
+    (progn (if (not (fx= (car hs) 0)) (c-ffi-free st (car hs)) 0) (free-handles-ignore! st (cdr hs)))))
+
+;; Writes a 160-byte RtFfiFp8LtGemmDesc buffer.
+(def- set-fp8-desc! ((p i64) (ah i64) (bh i64) (ch i64) (dh i64) (biash i64)
+                     (scah i64) (scbh i64) (scch i64) (scdh i64) (amaxh i64) (ramaxh i64)
+                     (m i64) (n i64) (k i64) (alpha-b i64) (beta-b i64)
+                     (adt i64) (bdt i64) (ddt i64) (biasdt i64) (epi i64) (sm i64)
+                     (ta i64) (tb i64) (fa i64) (rsv i64)) -> bool !ffi
+  (zero-buf-loop! p 0 160)
+  (ffi-write-i64 p 0 ah)
+  (ffi-write-i64 p 8 bh)
+  (ffi-write-i64 p 16 ch)
+  (ffi-write-i64 p 24 dh)
+  (ffi-write-i64 p 32 biash)
+  (ffi-write-i64 p 40 scah)
+  (ffi-write-i64 p 48 scbh)
+  (ffi-write-i64 p 56 scch)
+  (ffi-write-i64 p 64 scdh)
+  (ffi-write-i64 p 72 amaxh)
+  (ffi-write-i64 p 80 ramaxh)
+  (ffi-write-i64 p 88 m)
+  (ffi-write-i64 p 96 n)
+  (ffi-write-i64 p 104 k)
+  (put-u32-le! p 112 alpha-b)
+  (put-u32-le! p 116 beta-b)
+  (put-u32-le! p 120 adt)
+  (put-u32-le! p 124 bdt)
+  (put-u32-le! p 128 ddt)
+  (put-u32-le! p 132 biasdt)
+  (put-u32-le! p 136 epi)
+  (put-u32-le! p 140 sm)
+  (put-u32-le! p 144 ta)
+  (put-u32-le! p 148 tb)
+  (put-u32-le! p 152 fa)
+  (put-u32-le! p 156 rsv)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: Exhaustive 256-pattern E4M3FN & E5M2 decode + 43-edge encode
+;; ---------------------------------------------------------------------------
+
+(def- make-seq-u8 ((i i64) (n i64) (acc (vec i64))) -> (vec i64)
+  (if (fx>= i n) acc (make-seq-u8 (fx+ i 1) n (vec-push acc i))))
+
+(def- check-decode-256! ((buf i64) (mode i64) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 256)
+    t
+    (let* ((bg (ffi-read-u32 buf (fx* i 4)))
+           (got (bc/bits-to-f32 bg))
+           (ref (if (fx= mode 0) (ref-e4m3-to-f32 i) (ref-e5m2-to-f32 i)))
+           (br (bc/f32-to-bits ref)))
+      (cond
+        ((isnan-f64? ref) (check! "fp8 decode NaN" (isnan-f64? got)))
+        ((f64= ref 0.0) (check! "fp8 decode zero" (f64= got 0.0)))
+        (t (check! (cat "fp8 decode bit exact mode=" (str mode) " i=" (str i)) (fx= bg br))))
+      (check-decode-256! buf mode (fx+ i 1)))))
+
+(def- check-encode-edges! ((buf i64) (edges (vec i64)) (mode i64) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let* ((eb (at edges i))
+           (got (ffi-read-u8 buf i))
+           (xv (bc/bits-to-f32 eb))
+           (ref (if (fx= mode 0) (ref-f32-to-e4m3-exact xv) (ref-f32-to-e5m2-exact xv))))
+      (if (fx= eb 2147483648)
+        (check! "edge -0.0 magnitude 0" (fx= (fxand got 127) 0))
+        (check! (cat "fp8 encode mismatch mode=" (str mode) " i=" (str i)) (fx= got ref)))
+      (check-encode-edges! buf edges mode (fx+ i 1) n))))
+
+(def- test-cpu-fp8-codecs! ((st i64)) -> bool (!io !ffi)
+  (let* ((one-e4 (ref-f32-to-e4m3-exact 1.0))
+         (_c1 (check! "1.0 in E4M3 == 0x38" (fx= one-e4 56)))
+         (ha (up-u8-vec st (make-seq-u8 0 256 (vec))))
+         (hb (up-u8-vec st (vec one-e4)))
+         (hd-f32 (up-zeros st (dt-f32) 256 4))
+         (gd (c-calloc 1 160))
+         (got-f32 (c-calloc 256 4))
+         (one-b (bc/f32-to-bits 1.0)))
+    ;; Decode all 256 E4M3FN and E5M2 codes
+    (set-fp8-desc! gd ha hb 0 hd-f32 0 0 0 0 0 0 0 256 1 1 one-b 0
+                   (fp8-e4m3) (fp8-e4m3) (fp8-f32) 0 (epi-none) (sc-none) 0 1 0 0)
+    (check! "decode E4M3 gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+    (dl-into! st hd-f32 got-f32 1024)
+    (check-decode-256! got-f32 0 0)
+    (put-u32-le! gd 120 (fp8-e5m2))
+    (check! "decode E5M2 gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+    (dl-into! st hd-f32 got-f32 1024)
+    (check-decode-256! got-f32 1 0)
+    (c-free got-f32)
+    ;; Encode 43 edge values via bias -> FP8 D
+    (let* ((edges
+             (vec 0 2147483648
+                  (bc/f32-to-bits 1.0e-30) (bc/f32-to-bits -1.0e-30)
+                  (bc/f32-to-bits (f64/ 1.0 131072.0)) (bc/f32-to-bits (f64/ 1.0 65536.0))
+                  (bc/f32-to-bits (f64/ 1.5 65536.0)) (bc/f32-to-bits (f64/ 1.0 32768.0))
+                  (bc/f32-to-bits (f64/ 1.0 16384.0))
+                  (bc/f32-to-bits (f64/ 1.0 1024.0)) (bc/f32-to-bits (f64/ 1.5 1024.0))
+                  (bc/f32-to-bits (f64/ 1.0 512.0)) (bc/f32-to-bits (f64/ 1.0 256.0))
+                  (bc/f32-to-bits (f64/ 1.0 128.0)) (bc/f32-to-bits (f64/ 1.0 64.0))
+                  (bc/f32-to-bits 0.0625) (bc/f32-to-bits 0.125) (bc/f32-to-bits 0.25)
+                  (bc/f32-to-bits 0.5) (bc/f32-to-bits 1.0) (bc/f32-to-bits -1.0)
+                  (bc/f32-to-bits 1.0625) (bc/f32-to-bits 1.125) (bc/f32-to-bits 1.1875)
+                  (bc/f32-to-bits 1.25) (bc/f32-to-bits 1.375) (bc/f32-to-bits 1.5)
+                  (bc/f32-to-bits 1.75) (bc/f32-to-bits 1.875)
+                  (bc/f32-to-bits 240.0) (bc/f32-to-bits 448.0) (bc/f32-to-bits 464.0)
+                  (bc/f32-to-bits 480.0) (bc/f32-to-bits -448.0) (bc/f32-to-bits -480.0)
+                  (bc/f32-to-bits 57344.0) (bc/f32-to-bits 61440.0) (bc/f32-to-bits 65536.0)
+                  (bc/f32-to-bits -57344.0) (bc/f32-to-bits -65536.0)
+                  2139095040 4286578688 2143289344))
+           (ne (len edges))
+           (hz (up-u8-vec st (vec 0)))
+           (hbias (up-f32-bits-vec st edges))
+           (hd-fp8 (up-zeros st (dt-u8) ne 1))
+           (hbz (up-zeros st (dt-u8) ne 1))
+           (got-u8 (c-calloc ne 1)))
+      (set-fp8-desc! gd hz hbz 0 hd-fp8 hbias 0 0 0 0 0 0 1 ne 1 one-b 0
+                     (fp8-e4m3) (fp8-e4m3) (fp8-e4m3) (fp8-f32) (epi-bias) (sc-none) 0 1 0 0)
+      (check! "encode E4M3 gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+      (dl-into! st hd-fp8 got-u8 ne)
+      (check-encode-edges! got-u8 edges 0 0 ne)
+      (put-u32-le! gd 128 (fp8-e5m2))
+      (check! "encode E5M2 gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+      (dl-into! st hd-fp8 got-u8 ne)
+      (check-encode-edges! got-u8 edges 1 0 ne)
+      (c-free got-u8)
+      ;; Direct -0.0f encode via alpha=-0.0, beta=1.0, c=-0.0 -> 0x80
+      (let ((hc-nz (up-u8-vec st (vec 128)))
+            (hd-nz (up-zeros st (dt-u8) 1 1))
+            (b1 (c-calloc 1 1)))
+        (set-fp8-desc! gd hz hz hc-nz hd-nz 0 0 0 0 0 0 0 1 1 1 2147483648 one-b
+                       (fp8-e4m3) (fp8-e4m3) (fp8-e4m3) 0 (epi-none) (sc-none) 0 1 0 0)
+        (check! "-0.0 E4M3" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+        (dl-into! st hd-nz b1 1)
+        (check! "-0.0 E4M3 == 0x80" (fx= (ffi-read-u8 b1 0) 128))
+        (put-u32-le! gd 128 (fp8-e5m2))
+        (check! "-0.0 E5M2" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+        (dl-into! st hd-nz b1 1)
+        (check! "-0.0 E5M2 == 0x80" (fx= (ffi-read-u8 b1 0) 128))
+        (c-free b1)
+        (free-handles! st (list hc-nz hd-nz)))
+      (free-handles! st (list ha hb hd-f32 hz hbias hd-fp8 hbz)))
+    (c-free gd)
+    (print "[PASS] Bit-exact 256-pattern E4M3FN & E5M2 decode + edge/tie/saturation encode")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: 13-case CPU GEMM parity matrix + NaN isolation
+;; ---------------------------------------------------------------------------
+
+(def- lcg-step ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+(def- lcg-rand-f ((s i64) (lo f64) (hi f64)) -> (pair i64 f64)
+  (let* ((s2 (lcg-step s))
+         (u (f64* (f64 (fxshr s2 8)) (f64/ 1.0 16777216.0)))
+         (v (bc/bits-to-f32 (bc/f32-to-bits (f64+ lo (f64* u (f64- hi lo)))))))
+    (cons s2 v)))
+
+(def- fill-rand-fp8-vec ((rng i64) (dt i64) (i i64) (n i64) (acc (vec i64))) -> (pair i64 (vec i64))
+  (if (fx>= i n)
+    (cons rng acc)
+    (let* ((r (lcg-rand-f rng -1.5 1.5))
+           (q (if (fx= dt (fp8-e4m3)) (ref-f32-to-e4m3-exact (cdr r)) (ref-f32-to-e5m2-exact (cdr r)))))
+      (fill-rand-fp8-vec (car r) dt (fx+ i 1) n (vec-push acc q)))))
+
+(def- fill-rand-f32-vec ((rng i64) (lo f64) (hi f64) (i i64) (n i64) (acc (vec f64))) -> (pair i64 (vec f64))
+  (if (fx>= i n)
+    (cons rng acc)
+    (let ((r (lcg-rand-f rng lo hi)))
+      (fill-rand-f32-vec (car r) lo hi (fx+ i 1) n (vec-push acc (cdr r))))))
+
+(def- fill-c-raw! ((buf i64) (rng i64) (ddt i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    rng
+    (let* ((r (lcg-rand-f rng -2.0 2.0))
+           (v (cdr r)))
+      (cond
+        ((fx= ddt (fp8-f32)) (put-u32-le! buf (fx* i 4) (bc/f32-to-bits v)))
+        ((fx= ddt (fp8-bf16)) (put-u16-le! buf (fx* i 2) (ref-f32-to-bf16 v)))
+        ((fx= ddt (fp8-fp16)) (put-u16-le! buf (fx* i 2) (ref-f32-to-f16 v)))
+        ((fx= ddt (fp8-e4m3)) (ffi-write-u8 buf i (ref-f32-to-e4m3-exact v)))
+        (t (ffi-write-u8 buf i (ref-f32-to-e5m2-exact v))))
+      (fill-c-raw! buf (car r) ddt (fx+ i 1) n))))
+
+(def- fill-bias-raw! ((buf i64) (rng i64) (bdt i64) (j i64) (n i64) (acc (vec f64))) -> (pair i64 (vec f64)) !ffi
+  (if (fx>= j n)
+    (cons rng acc)
+    (let* ((r (lcg-rand-f rng -0.5 0.5))
+           (v (cdr r))
+           (bf (cond
+                 ((fx= bdt (fp8-f32))
+                  (progn (put-u32-le! buf (fx* j 4) (bc/f32-to-bits v)) v))
+                 ((fx= bdt (fp8-bf16))
+                  (let ((bv (ref-f32-to-bf16 v)))
+                    (put-u16-le! buf (fx* j 2) bv)
+                    (ref-bf16-to-f32 bv)))
+                 (t
+                  (let ((fv (ref-f32-to-f16 v)))
+                    (put-u16-le! buf (fx* j 2) fv)
+                    (ref-f16-to-f32 fv))))))
+      (fill-bias-raw! buf (car r) bdt (fx+ j 1) n (vec-push acc bf)))))
+
+(def- read-c-val ((c-raw i64) (ddt i64) (idx i64)) -> f64 !ffi
+  (cond
+    ((fx= ddt (fp8-f32)) (bc/bits-to-f32 (ffi-read-u32 c-raw (fx* idx 4))))
+    ((fx= ddt (fp8-bf16)) (ref-bf16-to-f32 (ffi-read-u16 c-raw (fx* idx 2))))
+    ((fx= ddt (fp8-fp16)) (ref-f16-to-f32 (ffi-read-u16 c-raw (fx* idx 2))))
+    ((fx= ddt (fp8-e4m3)) (ref-e4m3-to-f32 (ffi-read-u8 c-raw idx)))
+    (t (ref-e5m2-to-f32 (ffi-read-u8 c-raw idx)))))
+
+(def- dot-k-loop ((a-u8 (vec i64)) (b-u8 (vec i64)) (adt i64) (bdt i64) (ta i64) (tb i64)
+                  (m i64) (n i64) (k i64) (r i64) (c i64) (p i64) (acc f64)) -> f64
+  (if (fx>= p k)
+    acc
+    (let* ((ai (if (not (fx= ta 0)) (fx+ (fx* p m) r) (fx+ (fx* r k) p)))
+           (bi (if (not (fx= tb 0)) (fx+ (fx* c k) p) (fx+ (fx* p n) c)))
+           (av (if (fx= adt (fp8-e4m3)) (ref-e4m3-to-f32 (at a-u8 ai)) (ref-e5m2-to-f32 (at a-u8 ai))))
+           (bv (if (fx= bdt (fp8-e4m3)) (ref-e4m3-to-f32 (at b-u8 bi)) (ref-e5m2-to-f32 (at b-u8 bi)))))
+      (dot-k-loop a-u8 b-u8 adt bdt ta tb m n k r c (fx+ p 1) (f64+ acc (f64* av bv))))))
+
+(def- verify-cols! ((a-u8 (vec i64)) (b-u8 (vec i64)) (c-raw i64) (got-raw i64) (bias-f (vec f64))
+                    (sca (vec f64)) (scb (vec f64)) (m i64) (n i64) (k i64) (ta i64) (tb i64)
+                    (adt i64) (bdt i64) (ddt i64) (epi i64) (sm i64) (alpha f64) (beta f64)
+                    (use-scc bool) (use-scd bool) (r i64) (c i64) (rm f64)) -> f64 (!io !ffi)
+  (if (fx>= c n)
+    rm
+    (let* ((acc (dot-k-loop a-u8 b-u8 adt bdt ta tb m n k r c 0 0.0))
+           (v0 (f64* acc alpha))
+           (v1 (cond
+                 ((fx= sm (sc-tensor)) (f64* v0 (f64* (at sca 0) (at scb 0))))
+                 ((fx= sm (sc-rowwise)) (f64* v0 (f64* (at sca r) (at scb c))))
+                 (t v0)))
+           (idx (fx+ (fx* r n) c))
+           (d-fp8 (or (fx= ddt (fp8-e4m3)) (fx= ddt (fp8-e5m2))))
+           (v2 (if (not (f64= beta 0.0))
+                 (let* ((cv0 (read-c-val c-raw ddt idx))
+                        (cv (if (and d-fp8 use-scc) (f64* cv0 0.75) cv0)))
+                   (f64+ v1 (f64* beta cv)))
+                 v1))
+           (v3 (if (not (fx= (fxand epi 1) 0)) (f64+ v2 (at bias-f c)) v2))
+           (vf (bc/bits-to-f32 (bc/f32-to-bits (ref-act v3 epi))))
+           (av (fabs vf))
+           (rm2 (if (f64> av rm) av rm)))
+      (cond
+        ((fx= ddt (fp8-f32))
+         (let ((g (bc/bits-to-f32 (ffi-read-u32 got-raw (fx* idx 4)))))
+           (check! "matrix F32 parity" (f64<= (fabs (f64- g vf)) (f64* 1.0e-5 (f64+ 1.0 av))))))
+        ((fx= ddt (fp8-bf16))
+         (let ((g (ffi-read-u16 got-raw (fx* idx 2)))
+               (rb (ref-f32-to-bf16 vf)))
+           (check! "matrix BF16 parity"
+                   (f64<= (fabs (f64- (ref-bf16-to-f32 g) (ref-bf16-to-f32 rb)))
+                          (f64* 1.0e-5 (f64+ 1.0 av))))))
+        ((fx= ddt (fp8-fp16))
+         (let ((g (ffi-read-u16 got-raw (fx* idx 2)))
+               (rh (ref-f32-to-f16 vf)))
+           (check! "matrix FP16 parity"
+                   (f64<= (fabs (f64- (ref-f16-to-f32 g) (ref-f16-to-f32 rh)))
+                          (f64* 1.0e-4 (f64+ 1.0 av))))))
+        (t
+         (let* ((scd (if use-scd 1.5 1.0))
+                (vsc (bc/bits-to-f32 (bc/f32-to-bits (f64* vf scd))))
+                (rq (if (fx= ddt (fp8-e4m3)) (ref-f32-to-e4m3-exact vsc) (ref-f32-to-e5m2-exact vsc))))
+           (check! "matrix FP8 parity" (fx= (ffi-read-u8 got-raw idx) rq)))))
+      (verify-cols! a-u8 b-u8 c-raw got-raw bias-f sca scb m n k ta tb adt bdt ddt epi sm alpha beta
+                    use-scc use-scd r (fx+ c 1) rm2))))
+
+(def- verify-rows! ((a-u8 (vec i64)) (b-u8 (vec i64)) (c-raw i64) (got-raw i64) (bias-f (vec f64))
+                    (sca (vec f64)) (scb (vec f64)) (m i64) (n i64) (k i64) (ta i64) (tb i64)
+                    (adt i64) (bdt i64) (ddt i64) (epi i64) (sm i64) (alpha f64) (beta f64)
+                    (use-scc bool) (use-scd bool) (r i64) (gamax f64) (ramax (vec f64))) -> (pair f64 (vec f64)) (!io !ffi)
+  (if (fx>= r m)
+    (cons gamax ramax)
+    (let ((rm (verify-cols! a-u8 b-u8 c-raw got-raw bias-f sca scb m n k ta tb adt bdt ddt epi sm alpha beta
+                            use-scc use-scd r 0 0.0)))
+      (verify-rows! a-u8 b-u8 c-raw got-raw bias-f sca scb m n k ta tb adt bdt ddt epi sm alpha beta
+                    use-scc use-scd (fx+ r 1) (if (f64> rm gamax) rm gamax) (vec-push ramax rm)))))
+
+(def- check-ramax-loop! ((buf i64) (ref (vec f64)) (r i64) (m i64)) -> bool (!io !ffi)
+  (if (fx>= r m)
+    t
+    (let ((g (bc/bits-to-f32 (ffi-read-u32 buf (fx* r 4))))
+          (rv (at ref r)))
+      (check! "row_amax parity" (f64<= (fabs (f64- g rv)) (f64* 1.0e-5 (f64+ 1.0 rv))))
+      (check-ramax-loop! buf ref (fx+ r 1) m))))
+
+(def- make-const-f64-vec ((v f64) (i i64) (n i64) (acc (vec f64))) -> (vec f64)
+  (if (fx>= i n) acc (make-const-f64-vec v (fx+ i 1) n (vec-push acc v))))
+
+(def- run-parity-case! ((st i64) (gd i64) (rng i64) (tc (vec any))) -> i64 (!io !ffi)
+  (let* ((m (at tc 0)) (n (at tc 1)) (k (at tc 2))
+         (ta (at tc 3)) (tb (at tc 4))
+         (adt (at tc 5)) (bdt (at tc 6)) (ddt (at tc 7)) (bias-dt (at tc 8))
+         (epi (at tc 9)) (sm (at tc 10))
+         (alpha (bc/bits-to-f32 (bc/f32-to-bits (at tc 11))))
+         (beta (bc/bits-to-f32 (bc/f32-to-bits (at tc 12))))
+         (inplace-c (at tc 13)) (use-amax (at tc 14)) (use-ramax (at tc 15))
+         (use-scc (at tc 16)) (use-scd (at tc 17))
+         (mk (fx* m k)) (nk (fx* n k)) (mn (fx* m n))
+         (ra (fill-rand-fp8-vec rng adt 0 mk (vec)))
+         (rb (fill-rand-fp8-vec (car ra) bdt 0 nk (vec)))
+         (a-u8 (cdr ra)) (b-u8 (cdr rb))
+         (ha (up-u8-vec st a-u8)) (hb (up-u8-vec st b-u8))
+         (d-eb (fp8-dt-bytes ddt)) (d-rt (fp8-dt-to-rt ddt))
+         (c-raw (c-calloc mn d-eb))
+         (rng2 (fill-c-raw! c-raw (car rb) ddt 0 mn))
+         (hd (if inplace-c (up-buf st d-rt c-raw mn) (up-zeros st d-rt mn d-eb)))
+         (hc (if (not (f64= beta 0.0)) (if inplace-c hd (up-buf st d-rt c-raw mn)) 0))
+         (has-bias (not (fx= (fxand epi 1) 0)))
+         (b-raw (if has-bias (c-calloc n (fp8-dt-bytes bias-dt)) 0))
+         (rbi (if has-bias (fill-bias-raw! b-raw rng2 bias-dt 0 n (vec)) (cons rng2 (vec))))
+         (rng3 (car rbi))
+         (bias-f (cdr rbi))
+         (hbias (if has-bias (up-buf st (fp8-dt-to-rt bias-dt) b-raw n) 0))
+         (_fb (if (not (fx= b-raw 0)) (c-free b-raw) nil))
+         (rsca (cond
+                 ((fx= sm (sc-tensor)) (cons rng3 (vec (bc/bits-to-f32 (bc/f32-to-bits 0.8)))))
+                 ((fx= sm (sc-rowwise)) (fill-rand-f32-vec rng3 0.25 1.75 0 m (vec)))
+                 (t (cons rng3 (vec)))))
+         (rscb (cond
+                 ((fx= sm (sc-tensor)) (cons (car rsca) (vec (bc/bits-to-f32 (bc/f32-to-bits 1.25)))))
+                 ((fx= sm (sc-rowwise)) (fill-rand-f32-vec (car rsca) 0.25 1.75 0 n (vec)))
+                 (t (cons (car rsca) (vec)))))
+         (rng4 (car rscb))
+         (sca (cdr rsca)) (scb (cdr rscb))
+         (hsca (if (fx> (len sca) 0) (up-f32-vec st sca) 0))
+         (hscb (if (fx> (len scb) 0) (up-f32-vec st scb) 0))
+         (hscc (if use-scc (up-f32-vec st (vec 0.75)) 0))
+         (hscd (if use-scd (up-f32-vec st (vec 1.5)) 0))
+         (hamax (if use-amax (up-f32-vec st (vec 99999.0)) 0))
+         (hramax (if use-ramax (up-f32-vec st (make-const-f64-vec 99999.0 0 m (vec))) 0)))
+    (set-fp8-desc! gd ha hb hc hd hbias hsca hscb hscc hscd hamax hramax
+                   m n k (bc/f32-to-bits alpha) (bc/f32-to-bits beta)
+                   adt bdt ddt (if has-bias bias-dt 0) epi sm ta tb 1 0)
+    (check! "matrix gemm_ex" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+    (let* ((got-raw (c-calloc mn d-eb))
+           (_dl (dl-into! st hd got-raw (fx* mn d-eb)))
+           (res (verify-rows! a-u8 b-u8 c-raw got-raw bias-f sca scb m n k ta tb adt bdt ddt epi sm
+                              alpha beta use-scc use-scd 0 0.0 (vec))))
+      (if use-amax
+        (let ((abuf (c-calloc 1 4)))
+          (dl-into! st hamax abuf 4)
+          (let ((ga (bc/bits-to-f32 (ffi-read-u32 abuf 0)))
+                (ra-v (car res)))
+            (c-free abuf)
+            (check! "global amax parity" (f64<= (fabs (f64- ga ra-v)) (f64* 1.0e-5 (f64+ 1.0 ra-v))))))
+        nil)
+      (if use-ramax
+        (let ((rbuf (c-calloc m 4)))
+          (dl-into! st hramax rbuf (fx* m 4))
+          (check-ramax-loop! rbuf (cdr res) 0 m)
+          (c-free rbuf))
+        nil)
+      (c-free got-raw)
+      (c-free c-raw)
+      (free-handles! st (list ha hb (if (fx= hc hd) 0 hc) hd hbias hsca hscb hscc hscd hamax hramax))
+      rng4)))
+
+(def- run-parity-list! ((st i64) (gd i64) (rng i64) (cases (list (vec any)))) -> i64 (!io !ffi)
+  (if (null cases)
+    rng
+    (run-parity-list! st gd (run-parity-case! st gd rng (car cases)) (cdr cases))))
+
+(def- test-cpu-gemm-matrix! ((st i64)) -> bool (!io !ffi)
+  (let* ((gd (c-calloc 1 160))
+         (cases
+           (list
+             (vec 7 9 11 0 1 0 0 4 4 0 0 1.0 0.0 nil t t nil nil)
+             (vec 6 8 10 0 1 0 0 2 2 1 1 1.25 0.0 nil t nil nil nil)
+             (vec 5 7 9 0 1 0 0 3 3 2 1 0.75 0.0 nil nil t nil nil)
+             (vec 6 10 8 0 1 0 0 4 2 3 2 1.1 0.0 nil t t nil nil)
+             (vec 8 6 7 0 1 0 0 2 3 4 2 0.9 0.0 nil t t nil nil)
+             (vec 5 9 6 0 1 0 0 3 4 5 1 1.0 0.0 nil t t nil nil)
+             (vec 7 8 5 0 1 0 0 0 2 6 2 1.0 0.0 nil t t nil t)
+             (vec 6 7 8 0 1 0 0 1 4 7 1 0.8 0.0 nil t t nil t)
+             (vec 6 8 12 0 0 1 0 2 2 0 1 1.0 0.0 nil t t nil nil)
+             (vec 8 7 9 1 0 1 0 4 4 0 1 1.0 0.5 nil t nil nil nil)
+             (vec 5 6 8 1 1 0 1 2 2 2 1 1.0 0.25 t nil t nil nil)
+             (vec 6 6 8 0 1 0 0 0 2 1 1 0.5 0.5 t t t t t)
+             (vec 5 7 6 0 0 0 1 1 3 7 2 0.6 0.4 nil t t t t))))
+    (run-parity-list! st gd 305419896 cases)
+    ;; NaN isolation & propagation into amax_d and row_amax_d[2] only
+    (let* ((a-nan (vec 0 0 0 0 0 0 0 0 0 127 0 0 0 0 0 0))
+           (b-one (vec 56 56 56 56 56 56 56 56 56 56 56 56 56 56 56 56))
+           (ha (up-u8-vec st a-nan))
+           (hb (up-u8-vec st b-one))
+           (hd (up-zeros st (dt-f32) 16 4))
+           (ham (up-zeros st (dt-f32) 1 4))
+           (hrm (up-zeros st (dt-f32) 4 4))
+           (ab (c-calloc 1 4))
+           (rb (c-calloc 4 4)))
+      (set-fp8-desc! gd ha hb 0 hd 0 0 0 0 0 ham hrm 4 4 4 (bc/f32-to-bits 1.0) 0
+                     (fp8-e4m3) (fp8-e4m3) (fp8-f32) 0 (epi-silu) (sc-none) 0 1 0 0)
+      (check! "NaN isolation gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+      (dl-into! st ham ab 4)
+      (dl-into! st hrm rb 16)
+      (let ((am (bc/bits-to-f32 (ffi-read-u32 ab 0)))
+            (r0 (bc/bits-to-f32 (ffi-read-u32 rb 0)))
+            (r1 (bc/bits-to-f32 (ffi-read-u32 rb 4)))
+            (r2 (bc/bits-to-f32 (ffi-read-u32 rb 8)))
+            (r3 (bc/bits-to-f32 (ffi-read-u32 rb 12))))
+        (check! "NaN isolated to row 2"
+                (and (isnan-f64? am) (isnan-f64? r2)
+                     (not (isnan-f64? r0)) (not (isnan-f64? r1)) (not (isnan-f64? r3)))))
+      (c-free ab)
+      (c-free rb)
+      (free-handles! st (list ha hb hd ham hrm)))
+    (c-free gd)
+    (let* ((cell (c-calloc 1 8))
+           (rc (c-ffi-stats st cell 0 0))
+           (active (ffi-read-i64 cell 0)))
+      (c-free cell)
+      (check! "matrix active == 0" (and (fx= rc (rt-ok)) (fx= active 0))))
+    (print "[PASS] CPU GEMM parity matrix (13 cases: E4M3/E5M2, NT/NN/TN/TT, 5 out dtypes, 8 epilogues, scales, amax, NaN)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: Validation, aliasing, overflow, dtype, reserved/flag, zero-leak
+;; ---------------------------------------------------------------------------
+
+(def- test-validation-and-aliasing! ((st i64)) -> bool (!io !ffi)
+  (check! "prepare -1 -> INVAL" (fx= (c-ffi-fp8-prepare st -1) (rt-e-inval)))
+  (check! "prepare 0 -> OK" (fx= (c-ffi-fp8-prepare st 0) (rt-ok)))
+  (check! "prepare 4096 -> OK" (fx= (c-ffi-fp8-prepare st 4096) (rt-ok)))
+  (check! "gemm NULL -> INVAL" (fx= (c-ffi-fp8-gemm-ex st 0) (rt-e-inval)))
+  (let* ((ha (up-zeros st (dt-u8) 16 1))
+         (hb (up-zeros st (dt-u8) 16 1))
+         (hd-f32 (up-zeros st (dt-f32) 16 4))
+         (hd-u8 (up-zeros st (dt-u8) 16 1))
+         (hbias-f32 (up-zeros st (dt-f32) 4 4))
+         (hbias-bf16 (up-zeros st (dt-bf16) 4 2))
+         (hsc1 (up-zeros st (dt-f32) 1 4))
+         (hsc4 (up-zeros st (dt-f32) 4 4))
+         (hamax (up-zeros st (dt-f32) 1 4))
+         (hramax (up-zeros st (dt-f32) 4 4))
+         (base (c-calloc 1 160))
+         (d (c-calloc 1 160))
+         (one-b (bc/f32-to-bits 1.0)))
+    (set-fp8-desc! base ha hb 0 hd-f32 0 0 0 0 0 0 0 4 4 4 one-b 0
+                   (fp8-e4m3) (fp8-e4m3) (fp8-f32) 0 (epi-none) (sc-none) 0 1 1 0)
+    (check! "base valid" (fx= (c-ffi-fp8-gemm-ex st base) (rt-ok)))
+    ;; Reserved & binary flags
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 156 1)
+    (check! "reserved=1" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 144 2)
+    (check! "trans_a=2" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 148 2)
+    (check! "trans_b=2" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 152 2)
+    (check! "fast_accum=2" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    ;; Bad dims & overflow
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 88 0)
+    (check! "M=0" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 96 -1)
+    (check! "N=-1" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 104 2147483648)
+    (check! "K=INT_MAX+1" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 88 2147483647) (ffi-write-i64 d 96 2147483647)
+    (check! "M*N overflow" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    ;; Non-finite alpha / beta
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 112 2143289344)
+    (check! "alpha=NaN" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 116 2139095040)
+    (check! "beta=Inf" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    ;; Dtype guards
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 120 (fp8-e5m2)) (put-u32-le! d 124 (fp8-e5m2))
+    (check! "E5M2 x E5M2" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-dtype)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 120 (fp8-f32))
+    (check! "a_dtype=F32" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-dtype)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 128 99)
+    (check! "d_dtype=99" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-dtype)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 128 (fp8-bf16))
+    (check! "d_dtype BF16 vs F32 buf" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-dtype)))
+    ;; Epilogue & bias guards
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 136 8)
+    (check! "epilogue=8" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 32 hbias-f32)
+    (check! "non-bias forbids bias_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 136 (epi-bias)) (put-u32-le! d 132 (fp8-f32)) (ffi-write-i64 d 32 0)
+    (check! "bias epi requires bias_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 136 (epi-bias)) (put-u32-le! d 132 (fp8-e4m3)) (ffi-write-i64 d 32 hbias-f32)
+    (check! "bias_dtype E4M3" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-dtype)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 136 (epi-bias)) (put-u32-le! d 132 (fp8-f32)) (ffi-write-i64 d 32 hbias-bf16)
+    (check! "bias_dtype F32 vs BF16 buf" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-dtype)))
+    ;; Scale guards
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 140 3)
+    (check! "scale_mode=3" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 40 hsc1)
+    (check! "NONE forbids scale_a_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 140 (sc-rowwise)) (ffi-write-i64 d 40 hsc4) (ffi-write-i64 d 48 0)
+    (check! "ROWWISE needs scale_b_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 140 (sc-rowwise)) (ffi-write-i64 d 40 hsc1) (ffi-write-i64 d 48 hsc4)
+    (check! "ROWWISE scale_a wrong len" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 64 hsc1)
+    (check! "scale_d needs FP8 D" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 56 hsc1)
+    (check! "scale_c needs FP8 D" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    ;; Residual & stale handle
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 116 one-b) (ffi-write-i64 d 16 0)
+    (check! "beta=1 needs c_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 116 0) (ffi-write-i64 d 16 hd-f32)
+    (check! "beta=0 forbids c_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 128 (fp8-e4m3)) (ffi-write-i64 d 24 hd-u8)
+    (put-u32-le! d 116 0) (ffi-write-i64 d 56 hsc1)
+    (check! "beta=0 forbids scale_c_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 0 3735928559)
+    (check! "stale a_h" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-stale)))
+    ;; Aliasing guards
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 128 (fp8-e4m3)) (ffi-write-i64 d 24 ha)
+    (check! "D == A forbidden" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 128 (fp8-e4m3)) (ffi-write-i64 d 24 hb)
+    (check! "D == B forbidden" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 140 (sc-tensor)) (ffi-write-i64 d 40 hsc1) (ffi-write-i64 d 72 hsc1)
+    (check! "amax == scale_a forbidden" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 140 (sc-rowwise))
+    (ffi-write-i64 d 40 hsc4) (ffi-write-i64 d 48 hramax) (ffi-write-i64 d 80 hramax)
+    (check! "row_amax == scale_b forbidden" (fx= (c-ffi-fp8-gemm-ex st d) (rt-e-inval)))
+    (copy-buf-loop! d base 0 160) (ffi-write-i64 d 24 hd-u8) (put-u32-le! d 128 (fp8-e4m3))
+    (ffi-write-i64 d 0 ha) (ffi-write-i64 d 8 ha)
+    (check! "A == B allowed" (fx= (c-ffi-fp8-gemm-ex st d) (rt-ok)))
+    (copy-buf-loop! d base 0 160) (put-u32-le! d 116 (bc/f32-to-bits 0.5)) (ffi-write-i64 d 16 hd-f32)
+    (check! "C == D allowed" (fx= (c-ffi-fp8-gemm-ex st d) (rt-ok)))
+    (c-free base)
+    (c-free d)
+    (free-handles! st (list ha hb hd-f32 hd-u8 hbias-f32 hbias-bf16 hsc1 hsc4 hamax hramax))
+    (let* ((cell (c-calloc 1 8))
+           (rc (c-ffi-stats st cell 0 0))
+           (active (ffi-read-i64 cell 0)))
+      (c-free cell)
+      (check! "validation active == 0" (and (fx= rc (rt-ok)) (fx= active 0))))
+    (print "[PASS] Validation, aliasing, overflow, dtype, reserved/flag, and zero-leak checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4 & 5: Mock CUDA sm_80 & sm_90 + CUDA Graph capture + STREAM_FREE
+;; ---------------------------------------------------------------------------
+
+(def- count-lines-loop ((lines (list str)) (needle str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (count-lines-loop (cdr lines) needle
+                      (if (fx>= (string-find (car lines) needle 0) 0) (fx+ acc 1) acc))))
+
+(def- file-count-substr ((path str) (needle str)) -> i64 !fs-ro
+  (if (not (sh/file-p path))
+    0
+    (let ((txt (read-file path)))
+      (if (fx= (len txt) 0) 0 (count-lines-loop (s/split-lines txt) needle 0)))))
+
+(def- cgraph-end! ((st i64) (label str)) -> i64 (!io !ffi)
+  (let* ((cell (c-calloc 1 4))
+         (_z (put-i32-le! cell 0 -1))
+         (rc (c-ffi-cg-end st cell))
+         (u (ffi-read-u32 cell 0))
+         (gid (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+    (c-free cell)
+    (check! label (and (fx= rc (rt-ok)) (fx>= gid 0)))
+    gid))
+
+(def- cgraph-end-ignore! ((st i64)) -> bool !ffi
+  (let ((cell (c-calloc 1 4)))
+    (put-i32-le! cell 0 -1)
+    (c-ffi-cg-end st cell)
+    (c-free cell)
+    t))
+
+(def- rpc-ok! ((st i64) (cmd str)) -> str (!io !ffi)
+  (let* ((clen (len cmd))
+         (cbuf (c-calloc (fx+ clen 1) 1))
+         (rbuf (c-calloc 256 1))
+         (_w (ffi-write-bytes cbuf clen cmd))
+         (n (c-ffi-exec-cmd st cbuf clen rbuf 256))
+         (resp (if (fx> n 0) (ffi-read-str rbuf n) "")))
+    (c-free cbuf)
+    (c-free rbuf)
+    (check! (cat "rpc_ok: " cmd " -> " resp) (and (fx> n 0) (s/starts-with resp "OK")))
+    resp))
+
+(def- stream-free-cycles! ((st i64) (gd i64) (si i64)) -> bool (!io !ffi)
+  (if (fx>= si 40)
+    t
+    (let* ((resp (rpc-ok! st "STREAM_CREATE"))
+           (toks (s/split-ws (s/trim resp)))
+           (sid (if (fx>= (len toks) 3) (s/parse-int-strict (nth 2 toks)) nil)))
+      (check! "STREAM_CREATE sid > 0" (and (not (null sid)) (fx> sid 0)))
+      (rpc-ok! st (cat "STREAM_SET " (str sid)))
+      (check! "stream gemm_ex" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+      (rpc-ok! st (cat "STREAM_FREE " (str sid)))
+      (stream-free-cycles! st gd (fx+ si 1)))))
+
+(def- test-mock-cuda-sm80! ((mock-cuda str) (cu-log str)) -> bool (!io !fs-ro !ffi)
+  (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+  (c-setenv "ALIEN_ML_CUDA_LIB" mock-cuda 1)
+  (c-unsetenv "ALIEN_ML_MOCK_CC_MAJOR")
+  (c-unsetenv "ALIEN_ML_MOCK_CC_MINOR")
+  (c-unlink cu-log)
+  (let ((st (c-ffi-gpu-create "cuda" 0 2)))
+    (check! "sm80 gpu_create" (and (not (fx= st 0)) (fx= (c-ffi-gpu-is-cuda st) 1)))
+    (let* ((m 16) (n 32) (k 32)
+           (ha (up-zeros st (dt-u8) (fx* m k) 1))
+           (hb (up-zeros st (dt-u8) (fx* n k) 1))
+           (hd (up-zeros st (dt-bf16) (fx* m n) 2))
+           (hbias (up-zeros st (dt-bf16) n 2))
+           (hsca (up-zeros st (dt-f32) m 4))
+           (hscb (up-zeros st (dt-f32) n 4))
+           (hamax (up-zeros st (dt-f32) 1 4))
+           (hramax (up-zeros st (dt-f32) m 4))
+           (gd (c-calloc 1 160))
+           (one-b (bc/f32-to-bits 1.0)))
+      (set-fp8-desc! gd ha hb 0 hd hbias hsca hscb 0 0 hamax hramax m n k one-b 0
+                     (fp8-e4m3) (fp8-e4m3) (fp8-bf16) (fp8-bf16) (epi-silu-bias) (sc-rowwise) 0 1 1 0)
+      ;; 4a. Unprepared prepare inside capture fails closed
+      (check! "4a cg begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "4a prepare unsupported" (fx= (c-ffi-fp8-prepare st 65536) (rt-e-unsupported)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "4a 0 modload" (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0))
+      (check! "4a 0 alloc" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+      (check! "4a 0 streamsync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+      (check! "4a 0 ctxsync" (fx= (file-count-substr cu-log "cuCtxSynchronize") 0))
+      ;; 4b. Unprepared gemm_ex inside capture fails closed
+      (check! "4b cg begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "4b gemm unsupported" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-e-unsupported)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "4b 0 modload" (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0))
+      (check! "4b 0 alloc" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+      (check! "4b 0 streamsync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+      (check! "4b 0 ctxsync" (fx= (file-count-substr cu-log "cuCtxSynchronize") 0))
+      ;; 4c. Prepare & warm cache
+      (check! "4c prepare 65536" (fx= (c-ffi-fp8-prepare st 65536) (rt-ok)))
+      (check! "4c warm gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+      ;; 4d. Capture two independent graphs
+      (check! "4d cg1 begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "4d cg1 gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "4d cg1 0 modload" (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0))
+      (check! "4d cg1 0 alloc" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+      (check! "4d cg1 0 free" (fx= (file-count-substr cu-log "cuMemFree_v2") 0))
+      (check! "4d cg1 0 streamsync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+      (check! "4d cg1 0 ctxsync" (fx= (file-count-substr cu-log "cuCtxSynchronize") 0))
+      (check! "4d cg1 >=3 launches" (fx>= (file-count-substr cu-log "cuLaunchKernel") 3))
+      (let ((gid1 (cgraph-end! st "4d cg1 end")))
+        (check! "4d cg2 begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+        (c-unlink cu-log)
+        (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+        (check! "4d cg2 gemm" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-ok)))
+        (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+        (check! "4d cg2 0 alloc" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+        (check! "4d cg2 0 free" (fx= (file-count-substr cu-log "cuMemFree_v2") 0))
+        (check! "4d cg2 0 streamsync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+        (let* ((gid2 (cgraph-end! st "4d cg2 end"))
+               (_neq (check! "gid2 != gid1" (not (fx= gid2 gid1))))
+               ;; 4e. Oversized shape (> 64 KiB scratch) during capture fails closed
+               (ba (up-zeros st (dt-u8) (fx* 128 128) 1))
+               (bb (up-zeros st (dt-u8) (fx* 128 128) 1))
+               (bd-h (up-zeros st (dt-bf16) (fx* 128 128) 2))
+               (gd-big (c-calloc 1 160)))
+          (set-fp8-desc! gd-big ba bb 0 bd-h 0 0 0 0 0 0 0 128 128 128 one-b 0
+                         (fp8-e5m2) (fp8-e4m3) (fp8-bf16) 0 (epi-none) (sc-none) 1 0 1 0)
+          (check! "4e cg begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+          (c-unlink cu-log)
+          (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+          (check! "4e oversized unsupported" (fx= (c-ffi-fp8-gemm-ex st gd-big) (rt-e-unsupported)))
+          (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+          (check! "4e 0 alloc" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+          (check! "4e 0 streamsync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+          (cgraph-end-ignore! st)
+          ;; 4f. Eager scratch regrowth + replay gid1 & gid2
+          (check! "4f eager big gemm" (fx= (c-ffi-fp8-gemm-ex st gd-big) (rt-ok)))
+          (check! "4f launch gid1" (fx= (c-ffi-cg-launch-fast st gid1) (rt-ok)))
+          (check! "4f launch gid2" (fx= (c-ffi-cg-launch-ex st gid2 1 2) (rt-ok)))
+          (check! "4f sync" (fx= (c-ffi-cuda-sync st) (rt-ok)))
+          (check! "4f free gid1" (fx= (c-ffi-cg-free st gid1) (rt-ok)))
+          (check! "4f free gid2" (fx= (c-ffi-cg-free st gid2) (rt-ok)))
+          ;; 4g. 40x STREAM_CREATE/SET/GEMM/FREE cycles
+          (stream-free-cycles! st gd 0)
+          ;; 4h. Capture-query driver fault poisons session
+          (c-setenv "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY" "1" 1)
+          (check! "4h poisoned rc" (fx= (c-ffi-fp8-gemm-ex st gd) (rt-e-poisoned)))
+          (check! "4h poisoned err" (fx>= (string-find (last-err) "ERR_SESSION_POISONED" 0) 0))
+          (c-unsetenv "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY")
+          (c-free gd-big)
+          (free-handles-ignore! st (list ha hb hd hbias hsca hscb hamax hramax ba bb bd-h))))
+      (c-free gd))
+    (check! "sm80 destroy" (fx= (c-ffi-destroy st) (rt-ok))))
+  (c-unlink cu-log)
+  (print "[PASS] Mock CUDA sm_80 + per-graph private scratch + 40x STREAM_FREE + capture safety")
+  t)
+
+(def- test-mock-cuda-sm90! ((mock-cuda str) (cu-log str)) -> bool (!io !fs-ro !ffi)
+  (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+  (c-setenv "ALIEN_ML_CUDA_LIB" mock-cuda 1)
+  (c-setenv "ALIEN_ML_MOCK_CC_MAJOR" "9" 1)
+  (c-setenv "ALIEN_ML_MOCK_CC_MINOR" "0" 1)
+  (c-unlink cu-log)
+  (let ((st (c-ffi-gpu-create "cuda" 0 2)))
+    (check! "sm90 gpu_create" (and (not (fx= st 0)) (fx= (c-ffi-gpu-is-cuda st) 1)))
+    (check! "sm90 prepare" (fx= (c-ffi-fp8-prepare st 65536) (rt-ok)))
+    (let* ((m 16) (n 32) (k 32)
+           (ha (up-zeros st (dt-u8) (fx* m k) 1))
+           (hb (up-zeros st (dt-u8) (fx* n k) 1))
+           (hd-bf16 (up-zeros st (dt-bf16) (fx* m n) 2))
+           (hd-fp16 (up-zeros st (dt-f16) (fx* m n) 2))
+           (hd-e4m3 (up-zeros st (dt-u8) (fx* m n) 1))
+           (hbias-bf16 (up-zeros st (dt-bf16) n 2))
+           (hbias-fp16 (up-zeros st (dt-f16) n 2))
+           (hsca-m (up-zeros st (dt-f32) m 4))
+           (hscb-n (up-zeros st (dt-f32) n 4))
+           (hsc1 (up-zeros st (dt-f32) 1 4))
+           (hamax (up-zeros st (dt-f32) 1 4))
+           (hramax (up-zeros st (dt-f32) m 4))
+           (gd-direct (c-calloc 1 160))
+           (gd-tn (c-calloc 1 160))
+           (gd-fp8 (c-calloc 1 160))
+           (gd-fp3 (c-calloc 1 160))
+           (one-b (bc/f32-to-bits 1.0)))
+      ;; 5a. Direct Path 1: 0 auxiliary launches
+      (set-fp8-desc! gd-direct ha hb 0 hd-bf16 hbias-bf16 hsca-m hscb-n 0 0 0 0 m n k one-b 0
+                     (fp8-e4m3) (fp8-e4m3) (fp8-bf16) (fp8-bf16) (epi-relu-bias) (sc-rowwise) 0 1 1 0)
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "5a direct" (fx= (c-ffi-fp8-gemm-ex st gd-direct) (rt-ok)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "5a 0 launches" (fx= (file-count-substr cu-log "cuLaunchKernel") 0))
+      ;; 5b. Direct Path 1 + TN transpose: 2 launches
+      (copy-buf-loop! gd-tn gd-direct 0 160)
+      (put-u32-le! gd-tn 120 (fp8-e5m2))
+      (put-u32-le! gd-tn 136 (epi-none))
+      (ffi-write-i64 gd-tn 32 0)
+      (put-u32-le! gd-tn 140 (sc-none))
+      (ffi-write-i64 gd-tn 40 0)
+      (ffi-write-i64 gd-tn 48 0)
+      (put-u32-le! gd-tn 144 1)
+      (put-u32-le! gd-tn 148 0)
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "5b tn" (fx= (c-ffi-fp8-gemm-ex st gd-tn) (rt-ok)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "5b 2 launches" (fx= (file-count-substr cu-log "cuLaunchKernel") 2))
+      ;; 5c. Direct Path 1 + native FP8 amax_d: 0 launches
+      (set-fp8-desc! gd-fp8 ha hb 0 hd-e4m3 0 hsc1 hsc1 0 hsc1 hamax 0 m n k one-b 0
+                     (fp8-e4m3) (fp8-e4m3) (fp8-e4m3) 0 (epi-none) (sc-tensor) 0 1 1 0)
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "5c fp8 amax" (fx= (c-ffi-fp8-gemm-ex st gd-fp8) (rt-ok)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "5c 0 launches" (fx= (file-count-substr cu-log "cuLaunchKernel") 0))
+      ;; 5d. Fast Path 3 (FP16 + SILU_BIAS + amax + row_amax): 1 launch
+      (set-fp8-desc! gd-fp3 ha hb 0 hd-fp16 hbias-fp16 0 0 0 0 hamax hramax m n k one-b 0
+                     (fp8-e4m3) (fp8-e4m3) (fp8-fp16) (fp8-fp16) (epi-silu-bias) (sc-none) 0 1 1 0)
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "5d fp3" (fx= (c-ffi-fp8-gemm-ex st gd-fp3) (rt-ok)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "5d 1 launch" (fx= (file-count-substr cu-log "cuLaunchKernel") 1))
+      ;; 5e. Capture all 4 sm_90 paths in one CUDA Graph: 3 launches total, 0 alloc/free/load/sync
+      (check! "5e cg begin" (fx= (c-ffi-cg-begin st) (rt-ok)))
+      (c-unlink cu-log)
+      (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+      (check! "5e direct" (fx= (c-ffi-fp8-gemm-ex st gd-direct) (rt-ok)))
+      (check! "5e tn" (fx= (c-ffi-fp8-gemm-ex st gd-tn) (rt-ok)))
+      (check! "5e fp8" (fx= (c-ffi-fp8-gemm-ex st gd-fp8) (rt-ok)))
+      (check! "5e fp3" (fx= (c-ffi-fp8-gemm-ex st gd-fp3) (rt-ok)))
+      (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+      (check! "5e 0 modload" (fx= (file-count-substr cu-log "cuModuleLoadDataEx") 0))
+      (check! "5e 0 alloc" (fx= (file-count-substr cu-log "cuMemAlloc_v2") 0))
+      (check! "5e 0 free" (fx= (file-count-substr cu-log "cuMemFree_v2") 0))
+      (check! "5e 0 streamsync" (fx= (file-count-substr cu-log "cuStreamSynchronize") 0))
+      (check! "5e 0 ctxsync" (fx= (file-count-substr cu-log "cuCtxSynchronize") 0))
+      (check! "5e 3 launches" (fx= (file-count-substr cu-log "cuLaunchKernel") 3))
+      (let ((gid (cgraph-end! st "5e cg end")))
+        (check! "5e launch fast" (fx= (c-ffi-cg-launch-fast st gid) (rt-ok)))
+        (check! "5e sync" (fx= (c-ffi-cuda-sync st) (rt-ok)))
+        (check! "5e free" (fx= (c-ffi-cg-free st gid) (rt-ok))))
+      ;; 5f. Non-16B-aligned bias (2B-aligned) & rowwise scale_a (4B-aligned) bypass Direct Path -> 1 launch
+      (let* ((raw-b (c-calloc 160 1))
+             (raw-s (c-calloc 320 1))
+             (al-b (fxand (fx+ raw-b 15) -16))
+             (al-s (fxand (fx+ raw-s 15) -16))
+             (oh (c-calloc 1 8))
+             (rc1 (c-dlp-wrap-cuda st (dt-bf16) (fx+ al-b 2) n oh))
+             (hbias-u2 (ffi-read-i64 oh 0))
+             (rc2 (c-dlp-wrap-cuda st (dt-f32) (fx+ al-s 4) m oh))
+             (hsca-u4 (ffi-read-i64 oh 0))
+             (gd-tmp (c-calloc 1 160)))
+        (c-free oh)
+        (check! "5f wrap unaligned bias" (fx= rc1 (rt-ok)))
+        (check! "5f wrap unaligned scale_a" (fx= rc2 (rt-ok)))
+        (copy-buf-loop! gd-tmp gd-direct 0 160)
+        (ffi-write-i64 gd-tmp 32 hbias-u2)
+        (put-u32-le! gd-tmp 140 (sc-none))
+        (ffi-write-i64 gd-tmp 40 0)
+        (ffi-write-i64 gd-tmp 48 0)
+        (c-unlink cu-log)
+        (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+        (check! "5f unaligned bias gemm" (fx= (c-ffi-fp8-gemm-ex st gd-tmp) (rt-ok)))
+        (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+        (check! "5f unaligned bias 1 launch" (fx= (file-count-substr cu-log "cuLaunchKernel") 1))
+        (copy-buf-loop! gd-tmp gd-direct 0 160)
+        (put-u32-le! gd-tmp 136 (epi-none))
+        (ffi-write-i64 gd-tmp 32 0)
+        (ffi-write-i64 gd-tmp 40 hsca-u4)
+        (c-unlink cu-log)
+        (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" cu-log 1)
+        (check! "5f unaligned scale_a gemm" (fx= (c-ffi-fp8-gemm-ex st gd-tmp) (rt-ok)))
+        (c-unsetenv "ALIEN_ML_MOCK_CUDA_LOG")
+        (check! "5f unaligned scale_a 1 launch" (fx= (file-count-substr cu-log "cuLaunchKernel") 1))
+        (c-free gd-tmp)
+        (free-handles! st (list hbias-u2 hsca-u4))
+        (c-free raw-b)
+        (c-free raw-s))
+      (c-free gd-direct)
+      (c-free gd-tn)
+      (c-free gd-fp8)
+      (c-free gd-fp3)
+      (free-handles! st (list ha hb hd-bf16 hd-fp16 hd-e4m3 hbias-bf16 hbias-fp16
+                              hsca-m hscb-n hsc1 hamax hramax)))
+    (check! "sm90 destroy" (fx= (c-ffi-destroy st) (rt-ok))))
+  (c-unlink cu-log)
+  (c-unsetenv "ALIEN_ML_MOCK_CC_MAJOR")
+  (c-unsetenv "ALIEN_ML_MOCK_CC_MINOR")
+  (c-unsetenv "ALIEN_ML_CUDA_LIB")
+  (c-unsetenv "ALIEN_ML_ALLOW_MOCK")
+  (print "[PASS] Mock CUDA sm_90 HW FP8 paths (Direct, TN Transpose, Native Amax, Fast Path 3, Graph capture)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 6: Missing libcublasLt regression (--missing-lt)
+;; ---------------------------------------------------------------------------
+
+(def- test-mock-cuda-missing-lt! ((mock-cuda str)) -> bool (!io !ffi)
+  (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+  (c-setenv "ALIEN_ML_CUDA_LIB" mock-cuda 1)
+  (c-setenv "ALIEN_ML_CUBLASLT_LIB" "/nonexistent/alien_missing_libcublasLt.so.12" 1)
+  (let ((st (c-ffi-gpu-create "cuda" 0 2)))
+    (check! "missing-lt gpu_create" (and (not (fx= st 0)) (fx= (c-ffi-gpu-is-cuda st) 1)))
+    (check! "missing-lt 1st prepare" (fx= (c-ffi-fp8-prepare st 65536) (rt-e-unsupported)))
+    (check! "missing-lt 2nd prepare" (fx= (c-ffi-fp8-prepare st 65536) (rt-e-unsupported)))
+    (check! "missing-lt destroy" (fx= (c-ffi-destroy st) (rt-ok))))
+  (c-unsetenv "ALIEN_ML_CUBLASLT_LIB")
+  (c-unsetenv "ALIEN_ML_CUDA_LIB")
+  (c-unsetenv "ALIEN_ML_ALLOW_MOCK")
+  (print "[PASS] Missing libcublasLt fails with RT_FFI_E_UNSUPPORTED without clobbering st->cublaslt")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Entrypoint
+;; ---------------------------------------------------------------------------
+
+(def main () -> i64 (!io !fs-ro !ffi !exec)
+  (let* ((av (sys-argv))
+         (args (if (null av) nil (cdr av))))
+    (if (and (not (null args)) (not (null (cdr args))) (equal (car args) "--missing-lt"))
+      (progn
+        (test-mock-cuda-missing-lt! (car (cdr args)))
+        (print "[PASS] test_rt_fp8_lt --missing-lt PASSED")
+        0)
+      (let ((st (c-ffi-create "cpu" 2)))
+        (check! "cpu create" (not (fx= st 0)))
+        (test-cpu-fp8-codecs! st)
+        (test-cpu-gemm-matrix! st)
+        (test-validation-and-aliasing! st)
+        (check! "cpu destroy" (fx= (c-ffi-destroy st) (rt-ok)))
+        (if (and (not (null args)) (fx> (len (car args)) 0))
+          (let* ((log-dir (if (and (not (null (cdr args))) (fx> (len (car (cdr args))) 0))
+                            (car (cdr args))
+                            (sh/getenv-or "TMPDIR" "/tmp")))
+                 (cu-log (cat log-dir "/test_fp8_lt_cu_" (str (c-getpid)) ".log")))
+            (test-mock-cuda-sm80! (car args) cu-log)
+            (test-mock-cuda-sm90! (car args) cu-log))
+          (print "[SKIP] Mock CUDA FP8 Lt checks: no mock_libcuda.so argument provided"))
+        (print "[PASS] test_rt_fp8_lt ALL PASSED")
+        0))))

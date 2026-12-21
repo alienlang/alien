@@ -1576,11 +1576,7 @@ static bool rt_lt_entry_prepare_acc(RtState *st, const RtLtStreamBufs *bufs, RtL
                                     RtSlot *bias, RtSlot *aux, int64_t aux_ld,
                                     char *errcode, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt;
-    if (!lt->handle) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
-        return false;
-    }
+    if (!lt->handle) return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuBLASLt is unavailable on this driver");
     key = rt_lt_packed_defaults(key);
     RtLtEntry fresh = {.key = key};
     uint32_t epilogue = rt_lt_native_epilogue(key.ep);
@@ -1624,15 +1620,8 @@ static bool rt_lt_entry_prepare_acc(RtState *st, const RtLtStreamBufs *bufs, RtL
         }
     }
     rt_lt_entry_destroy(lt, &fresh);
-    if (st->poisoned) {
-        strcpy(errcode, "ERR_SESSION_POISONED");
-        snprintf(errbuf, errsz, "CUDA synchronization failed while tuning cuBLASLt");
-        return false;
-    }
-    strcpy(errcode, "ERR_UNSUPPORTED");
-    snprintf(errbuf, errsz, "no cuBLASLt heuristic for %dx%dx%d, transposes %d%d, dtype %d, epilogue %u (status=%d)",
-             key.m, key.n, key.k, key.ta, key.tb, key.dtype, epilogue, status);
-    return false;
+    if (st->poisoned) return rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA synchronization failed while tuning cuBLASLt");
+    return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "no cuBLASLt heuristic for %dx%dx%d, transposes %d%d, dtype %d, epilogue %u (status=%d)", key.m, key.n, key.k, key.ta, key.tb, key.dtype, epilogue, status);
 }
 
 static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLtEntry *e, RtLtKey key,
@@ -2814,20 +2803,14 @@ static int rt_lt_sym_verb(RtState *st, const char *verb, char **toks, int ntoks,
                           char *errcode, char *errbuf, size_t errsz) {
     struct RtCublasLt *lt = st->cublaslt;
     if (strcmp(verb, "LT_SYM_PREPARE") == 0) {
-        if (ntoks != 3 || !st->is_cuda || !lt || !rt_sym_gemm_ensure(st, &lt->sym)) {
-            strcpy(errcode, ntoks != 3 ? "ERR_PARSE" : "ERR_UNSUPPORTED");
-            snprintf(errbuf, errsz, "LT_SYM_PREPARE: symbolic GEMM kernels unavailable (needs CUDA sm_80+, outside capture)");
-            return -1;
-        }
+        if (ntoks != 3 || !st->is_cuda || !lt || !rt_sym_gemm_ensure(st, &lt->sym)) { rt_op_errf(errcode, errbuf, errsz, ntoks != 3 ? "ERR_PARSE" : "ERR_UNSUPPORTED", "LT_SYM_PREPARE: symbolic GEMM kernels unavailable (needs CUDA sm_80+, outside capture)"); return -1; }
         return 1;
     }
     uint64_t h = 0;
     int reset = 0;
     if ((ntoks != 4 && ntoks != 5) || !rt_parse_u64(toks[3], &h) ||
         (ntoks == 5 && (!rt_parse_int(toks[4], &reset) || (reset & ~1)))) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "LT_SYM_STATS expects <i64 handle> [0|1]");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "LT_SYM_STATS expects <i64 handle> [0|1]"); return -1;
     }
     RtSlot *s = rt_lookup_handle(st, h);
     int64_t v[RT_SYM_STATS_N];
@@ -2891,11 +2874,7 @@ static bool rt_lt_resolve_slot_view(RtState *st, uint64_t h, int64_t off, bool h
     }
     RtSlot *s = rt_lookup_handle(st, h);
     if (!s) {
-        if (has_off) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "cuBLASLt view references stale or unknown handle");
-            return false;
-        }
+        if (has_off) return rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "cuBLASLt view references stale or unknown handle");
         *ptr_out = NULL;
         return true;
     }
@@ -2903,23 +2882,11 @@ static bool rt_lt_resolve_slot_view(RtState *st, uint64_t h, int64_t off, bool h
         *ptr_out = s;
         return true;
     }
-    if (!s->is_cuda || off > s->numel) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "cuBLASLt slot +off requires a CUDA slot with 0 <= off <= numel");
-        return false;
-    }
+    if (!s->is_cuda || off > s->numel) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cuBLASLt slot +off requires a CUDA slot with 0 <= off <= numel");
     size_t esz = rt_dtype_size(s->dtype);
-    if (esz == 0 || (uint64_t)off > UINT64_MAX / (uint64_t)esz) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "cuBLASLt slot +off byte offset overflow");
-        return false;
-    }
+    if (esz == 0 || (uint64_t)off > UINT64_MAX / (uint64_t)esz) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cuBLASLt slot +off byte offset overflow");
     uint64_t byte_off = (uint64_t)off * (uint64_t)esz;
-    if (byte_off > (uint64_t)s->nbytes || byte_off > UINT64_MAX - (uint64_t)s->dev_ptr) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "cuBLASLt slot +off exceeds slot size or pointer range");
-        return false;
-    }
+    if (byte_off > (uint64_t)s->nbytes || byte_off > UINT64_MAX - (uint64_t)s->dev_ptr) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cuBLASLt slot +off exceeds slot size or pointer range");
     *view_out = *s;
     view_out->dev_ptr = (CUdeviceptr)((uint64_t)s->dev_ptr + byte_off);
     view_out->numel = s->numel - off;
@@ -2934,16 +2901,10 @@ static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, 
                                 RtSlot *bias, RtSlot *aux, bool bias_given, bool aux_given, int64_t *aux_ld_out,
                                 char *errcode, char *errbuf, size_t errsz) {
     RtLtKey key = *kp;
-    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
-        return false;
-    }
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuBLASLt requires a physical CUDA backend");
     if (key.m <= 0 || key.n <= 0 || key.k <= 0 || (key.ta & ~1) || (key.tb & ~1) ||
         !a || (a->dtype != DT_F32 && a->dtype != DT_F16 && a->dtype != DT_BF16)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "cuBLASLt requires positive dimensions, 0/1 transpose flags and f32/f16/bf16 slots");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cuBLASLt requires positive dimensions, 0/1 transpose flags and f32/f16/bf16 slots");
     }
     key.dtype = a->dtype;
     if (key.dtype == DT_F32) {
@@ -2967,9 +2928,7 @@ static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, 
         (c_in && (!rt_lt_ep_forward(key.ep) || !rt_lt_slot_fits(c_in, key.dtype, (int64_t)key.m * key.n))) ||
         (rt_lt_ep_takes_bias(key.ep) ? !rt_lt_slot_fits(bias, key.dtype, key.n) : bias_given) ||
         (aux_ld ? !rt_lt_slot_fits(aux, relu_aux ? DT_U8 : key.dtype, aux_len) : aux_given)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
     }
     uint64_t esz = (uint64_t)rt_dtype_size(key.dtype);
     uint64_t a_bytes = (uint64_t)key.m * (uint64_t)key.k * esz;
@@ -2993,9 +2952,7 @@ static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, 
                      rt_lt_dev_overlap(aux->dev_ptr, aux_bytes, b->dev_ptr, b_bytes) ||
                      (bias && rt_lt_dev_overlap(aux->dev_ptr, aux_bytes, bias->dev_ptr, bias_bytes)) ||
                      aux->is_kv_pool || rt_slot_is_readonly(aux)))) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
     }
     *kp = key;
     *aux_ld_out = aux_ld;
@@ -3034,9 +2991,7 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     if (st->cu.is_capturing && run_ws && !hit->has_no_workspace_algo &&
         !rt_lt_claim_graph_workspace(st)) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "cuBLASLt graph workspace is cold; prepare it before capture");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "cuBLASLt graph workspace is cold; prepare it before capture"); return -1;
     }
     const void *first = (const void *)(uintptr_t)b->dev_ptr;
     if (launched) *launched = true;
@@ -3047,9 +3002,7 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
                                               &beta0, NULL, NULL, transposed, hit->first, st->cu.stream);
         if (status != CUBLAS_STATUS_SUCCESS) {
             rt_cgraph_mark_failed(st);
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "cublasLtMatrixTransform failed: status=%d", status);
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cublasLtMatrixTransform failed: status=%d", status); return -1;
         }
         st->cuda_launches++;
         first = transposed;
@@ -3065,9 +3018,7 @@ static int rt_lt_exec_launch(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "cublasLtMatmul failed: status=%d", status);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cublasLtMatmul failed: status=%d", status); return -1;
     }
     st->cublas_calls++;
     if (rt_lt_ep_has_silu(key.ep) &&
@@ -3095,11 +3046,7 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
         return -1;
     }
     struct RtCublasLt *lt = st->cublaslt;
-    if (lt && !lt->handle) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuBLASLt is unavailable on this driver");
-        return -1;
-    }
+    if (lt && !lt->handle) { rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuBLASLt is unavailable on this driver"); return -1; }
     if (lt && lt->reap_pending) rt_cublaslt_reap_retired(st);
     int silu_tile = 0;
     unsigned int silu_gx = 0, silu_gy = 0;
@@ -3122,9 +3069,7 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
     }
     if (!hit && st->cu.is_capturing) {
         rt_cgraph_mark_failed(st);
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "cuBLASLt shape is cold; prepare or run it before CUDA Graph capture");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "cuBLASLt shape is cold; prepare or run it before CUDA Graph capture"); return -1;
     }
     RtLtScratch *transpose = NULL;
     if (key.ep == RT_LT_BGRADB && key.tb) {
@@ -3133,9 +3078,7 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
             transpose = rt_lt_claim_graph_transpose(st, bytes);
             if (!transpose) {
                 rt_cgraph_mark_failed(st);
-                strcpy(errcode, "ERR_CAPTURE");
-                snprintf(errbuf, errsz, "cuBLASLt transpose scratch is cold; prepare it before capture");
-                return -1;
+                rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "cuBLASLt transpose scratch is cold; prepare it before capture"); return -1;
             }
         } else {
             if (!rt_lt_prepare_transpose(st, bufs, bytes, errbuf, errsz) ||
@@ -3214,21 +3157,11 @@ RT_NOINLINE static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, c
             !rt_parse_int(toks[8], &key.m) || !rt_parse_int(toks[9], &key.n) || !rt_parse_int(toks[10], &key.k) ||
             !rt_parse_int(toks[11], &key.ta) || !rt_parse_int(toks[12], &key.tb) ||
             !rt_lt_parse_handle_off(toks[13], &hbias, &obias, &has_off_bias)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "%s expects ep A[+off] B[+off] C[+off] D[+off] M N K ta tb bias[+off] (256B-aligned +off)", verb);
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "%s expects ep A[+off] B[+off] C[+off] D[+off] M N K ta tb bias[+off] (256B-aligned +off)", verb); return -1;
         }
         /* Preserve legacy LT_GEMM_ACC[_PREPARE] error precedence: missing plain C handle -> ERR_STALE_HANDLE. */
-        if (!has_off_c && !rt_lookup_handle(st, hc)) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "%s: unknown accumulator C handle", verb);
-            return -1;
-        }
-        if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-            strcpy(errcode, "ERR_UNSUPPORTED");
-            snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
-            return -1;
-        }
+        if (!has_off_c && !rt_lookup_handle(st, hc)) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "%s: unknown accumulator C handle", verb); return -1; }
+        if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) { rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuBLASLt requires a physical CUDA backend"); return -1; }
         RtSlot va, vb, vc, vd, vbias;
         RtSlot *sa = NULL, *sb = NULL, *sc = NULL, *sd = NULL, *sbias = NULL;
         bool bias_given = (hbias != 0 || has_off_bias);
@@ -3239,11 +3172,7 @@ RT_NOINLINE static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, c
             !rt_lt_resolve_slot_view(st, hbias, obias, has_off_bias, true, &vbias, &sbias, errcode, errbuf, errsz)) {
             return -1;
         }
-        if (!sc) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "%s: unknown accumulator C handle", verb);
-            return -1;
-        }
+        if (!sc) { rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "%s: unknown accumulator C handle", verb); return -1; }
         return rt_cublaslt_gemm_acc(st, key, acc_prepare, sa, sb, sc, sd, sbias, bias_given,
                                     NULL, errcode, errbuf, errsz);
     }
@@ -3262,15 +3191,9 @@ RT_NOINLINE static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, c
         !rt_parse_int(toks[10], &key.ta) || !rt_parse_int(toks[11], &key.tb) ||
         !rt_lt_parse_handle_off(toks[12], &hbias, &obias, &has_off_bias) ||
         !rt_lt_parse_handle_off(toks[13], &haux, &oaux, &has_off_aux)) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "%s expects ep A[+off] B[+off] D[+off] M N K ta tb bias[+off] aux[+off] (256B-aligned +off)", verb);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "%s expects ep A[+off] B[+off] D[+off] M N K ta tb bias[+off] aux[+off] (256B-aligned +off)", verb); return -1;
     }
-    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
-        return -1;
-    }
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) { rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "cuBLASLt requires a physical CUDA backend"); return -1; }
     RtSlot va, vb, vd, vbias, vaux;
     RtSlot *sa = NULL, *sb = NULL, *sd = NULL, *sbias = NULL, *saux = NULL;
     bool bias_given = (hbias != 0 || has_off_bias);

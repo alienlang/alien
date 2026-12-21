@@ -1044,10 +1044,12 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m15_wave3_fs_leaves_test.aln
 	build/alien --acr -O2 --lib-dir lib --file tests/ml/alien_serve_e2e_test.aln --run main
 
 test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	$(MAKE) -C ext/ml test-bmm-ex; \
 	$(MAKE) -C ext/ml test-pinned-async-lt; \
 	$(MAKE) -C ext/ml/train c11-check host-whitebox ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" ALIEN_IR_VERIFY="$$PWD/build/alien-ir-verify" test-pure-aln
 
@@ -1059,6 +1061,7 @@ ptx-check: build/alien-run
 	exit $$status
 
 test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m15_wave3_fs_leaves_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
 
