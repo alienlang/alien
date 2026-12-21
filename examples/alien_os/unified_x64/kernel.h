@@ -71,7 +71,6 @@ extern i64 capstone_export_admit(void *tbl, i64 tbl_len, const void *objs, i64 o
 /* ---- Privileged D4a x86-64 ISA leaves (kernel_emit.aln xa-uk-isa-src) ---- */
 extern i64 uk_in8(i64 port);
 extern i64 uk_out8(i64 port, i64 val);
-extern i64 uk_out16(i64 port, i64 val);
 extern i64 uk_rdtsc(void);
 extern i64 uk_rdmsr(i64 msr);
 extern i64 uk_wrmsr(i64 msr, i64 val);
@@ -141,8 +140,6 @@ extern u64 kglob[16];
 #define xsave_mode (kglob[3])
 #define xcr0_val (kglob[4])
 #define pcid_on (kglob[5])
-#define cr4_prot_bits (kglob[6])
-#define capstone_mode (kglob[7])
 #define g_max_vcpu_tsc_skew_us (kglob[11])
 #define g_max_vcpu_tsc_rtt_us (kglob[12])
 #define boot_tsc (kglob[10])
@@ -206,12 +203,8 @@ int syscall_dispatch(u64 *f);
 u64 kpool_op(int is_dma, int is_free, u8 own, u64 pa, int fl);
 i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload);
 #define frame_alloc(own) kpool_op(0, 0, (own), 0, 2)
-#define frame_alloc_raw(own) kpool_op(0, 0, (own), 0, 1)
-#define dma_alloc(d) kpool_op(1, 0, (u8)((d) + 1), 0, 2)
 #define frame_free_locked(pa) ((void)kpool_op(0, 1, 0, (pa), 0))
-#define dma_free_locked(pa) ((void)kpool_op(1, 1, 0, (pa), 0))
 #define frame_free(pa) ((void)kpool_op(0, 1, 0, (pa), 1))
-#define dma_free(pa) ((void)kpool_op(1, 1, 0, (pa), 1))
 #define dom_map_fresh(d, va, fl) kdom_dir(2, (d), (va), (u64)(fl), 0, 0)
 #define dom_copy_from_user(d, dst, va, ln) kdom_dir(4, (d), (va), (ln), 0, (u64)(uintptr_t)(dst))
 #define dom_copy_to_user(d, va, src, ln) kdom_dir(4, (d), (va), (ln), 1, (u64)(uintptr_t)(src))
@@ -235,8 +228,6 @@ i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 r
 #define blk_kernel_read(s, b) blk_xfer((s), (b), 0, 0, 0, 0, 0)
 #define blk_kernel_read_timeout(s, b, ms) blk_xfer((s), (b), 0, 0, 0, (ms), 1)
 #define blk_kernel_rw4k_timeout(s, buf, wr, ms) blk_xfer((s), 4096, (buf), (wr), 1, (ms), 1)
-#define irq_take(w, d) kdev_dir(9, 6u | ((u64)(w) << 8), (d), 3, 0, 0, 0)
-#define capstone_gpu_boot_init() kdev_dir(17, 1, 0, 500, 0, 0, 0)
 #define capstone_gpu_emergency_takeover(ms) kdev_dir(17, 3, 0, (ms), (ms), 0, 0)
 #define capstone_display_quarantined() kdev_dir(12, 0, 0, 0, 0, 0, 0)
 #define capstone_blk_reset_sync(ms) kdev_dir(16, 1, 0, (ms), 0, 0, 0)
@@ -276,6 +267,20 @@ extern i64 kc7_kdev_step(u8 *kd, i64 klen, u8 *ctx, i64 clen, u8 *aux, i64 alen)
 extern i64 kc7_dom_step(u8 *doms, i64 dlen, u8 *st, i64 slen, u8 *vm, i64 vlen);
 extern i64 kc7_kern_step(u8 *pc, i64 plen, u8 *ctx, i64 clen, u8 *aux, i64 alen);
 extern i64 kc7_shell_kern(u8 *doms, i64 dlen, u8 *st, i64 slen, u8 *ctx, i64 clen);
+
+/* ---- Batch 1 --lib --freestanding -Os C-ABI helpers (capstone_fs_cabi.aln) ---- */
+extern i64 fs_copy_ptrs15_32(void *dst, const void *p0, const void *p1, const void *p2,
+                             const void *p3, const void *p4, const void *p5, const void *p6,
+                             const void *p7, const void *p8, const void *p9, const void *p10,
+                             const void *p11, const void *p12, const void *p13, const void *p14);
+extern i64 fs_snap_copy_frames(void *dst, const void *frames, i64 nframes, i64 total);
+extern i64 fs_kern_init_ctx(void *ctx, u64 mode, u64 a0, u64 a1, i64 sh, i64 f_pres, u64 cap,
+                            u64 p_pml4, u64 p_sys, u64 pt0, u64 p_pt0, u64 p_pdmmio, u64 pml4_0,
+                            u64 pdpt_3, u64 p_tss, u64 p_pc);
+extern i64 fs_kern_init_kpa(void *ctx, const void *kglob, u64 p0, u64 p1, u64 p2, u64 p3, u64 p4,
+                            u64 p5, u64 p6, u64 p7);
+extern i64 fs_copy_2page(void *kb, void *p0, i64 off0, i64 n0, void *p1, i64 n1, i64 to_u);
+extern i64 fs_cstr_len(const void *s, i64 mx);
 
 /* ---- kshell.c ---- */
 _Noreturn void shell_loop(void);

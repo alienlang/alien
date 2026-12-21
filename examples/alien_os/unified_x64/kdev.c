@@ -1,13 +1,9 @@
 /* AlienOS unified x86-64 kernel: VirtIO-MMIO v2 block, network, GPU and input device trampoline.
  * MMIO sequences, IOAPIC pin gating, virtqueue dataplanes, reset, wait loops, GPU/Input and
  * lifecycle FSMs live in MIR-verified Typed Alien-S leaves (kernel_emit.aln +
- * capstone_kcore{,2,3,4,5,6}_leaves.aln). */
+ * capstone_kcore{,2,3,4,5,6,7}_leaves.aln). */
 #include "capstone_ipc.h"
 #include "kernel.h"
-
-#define VBLK ((u8 *)(uintptr_t)G_VBLK_MMIO)
-#define BLKQ ((u8 *)(uintptr_t)G_DMA_BLKQ)
-#define VDEV_LEN ((i64)G_VDEV_MMIO_SIZE)
 
 struct irqline {
   u32 pin, vec;
@@ -49,7 +45,6 @@ static _Alignas(8) struct kdev_priv kd = {
               {GSI_GPU, VEC_GPU, -1, 0, 0},
               {GSI_INP, VEC_INP, -1, 0, 0}},
 };
-#define ks (kd.ks)
 static volatile u32 dev_lock, io_lock, inp_lock;
 
 static inline u8 *kd_bp(u8 *const *base, u64 b, u64 off) {
@@ -88,10 +83,8 @@ i64 kdev_exec(u64 mode, u64 ctx_in[64], u8 *buf4k, unsigned d, u64 buf_va, u64 m
       else
         act == 1 ? spin_lock(lks[c[0]]) : spin_unlock(lks[c[0]]);
     } else if (act == 3) {
-      if (c[0] == 0)
-        c[6] = rdtsc();
-      else if (c[0] == 1)
-        c[6] = clock_ns();
+      if (c[0] <= 1)
+        c[6] = c[0] ? clock_ns() : rdtsc();
       else if (c[0] == 2)
         __asm__ volatile("pause" ::: "memory");
       else if (c[0] == 3)
@@ -121,10 +114,10 @@ i64 kdev_exec(u64 mode, u64 ctx_in[64], u8 *buf4k, unsigned d, u64 buf_va, u64 m
            *pc = kd_bp(base, ctx[75], ctx[76]);
         c[6] = (u64)(ctx[67] ? kc6_leaf_call(pa, (i64)ctx[71], pb, (i64)ctx[74], pc, (i64)ctx[77])
                              : kc6_tri_call(pa, (i64)ctx[71], pb, (i64)ctx[74], pc, (i64)ctx[77]));
-      } else if (ctx[67] == 2)
-        c[6] = (u64)blk_done(BLKQ, VQ_LEN);
-      else
-        (void)vdev_reset(VBLK, VDEV_LEN);
+      } else
+        c[6] =
+            (u64)(ctx[67] == 2 ? blk_done((u8 *)(uintptr_t)G_DMA_BLKQ, VQ_LEN)
+                               : vdev_reset((u8 *)(uintptr_t)G_VBLK_MMIO, (i64)G_VDEV_MMIO_SIZE));
     } else if (act == 6) {
       if (c[0] == 0)
         capstone_afs_dev_complete_locked(ctx[32], ctx[33], c[3], c[4], (int)c[1], (int)c[2]);
@@ -134,10 +127,8 @@ i64 kdev_exec(u64 mode, u64 ctx_in[64], u8 *buf4k, unsigned d, u64 buf_va, u64 m
         ctx[34] = (u64)rl;
       } else if (c[0] == 2)
         capstone_afs_resv_authority_lost_framelocked();
-      else if (c[0] == 3)
-        c[6] = (u64)netbroker_ctl(1, c[1], 0, 0);
-      else if (c[0] == 4)
-        (void)netbroker_ctl(7, 0, 0, 0);
+      else if (c[0] == 3 || c[0] == 4)
+        c[6] = (u64)netbroker_ctl(c[0] == 3 ? 1 : 7, c[0] == 3 ? c[1] : 0, 0, 0);
       else if (c[0] == 5)
         kick_cpu((unsigned)c[1]);
       else if (c[0] == 6)
@@ -149,38 +140,14 @@ i64 kdev_exec(u64 mode, u64 ctx_in[64], u8 *buf4k, unsigned d, u64 buf_va, u64 m
                 1 &&
             c[2])
           sched_set(st, ST_LEN, (i64)c[1], DS_BLOCKED);
-      } else if (c[0] == 9) {
-        if (c[1] == 0)
-          emit_fmt(0, percpu, sizeof percpu, ctx, 56, 0, 0);
-        else
-          emit_fmt(2, ctx + 16, 240, (void *)(uintptr_t)G_DMA_INP_EVT, 16, 0, 0);
-      } else if (c[0] == 10)
+      } else if (c[0] == 9)
+        emit_fmt(c[1] ? 2 : 0, c[1] ? (void *)(ctx + 16) : (void *)percpu,
+                 c[1] ? 240 : (i64)sizeof percpu, c[1] ? (void *)(uintptr_t)G_DMA_INP_EVT : ctx,
+                 c[1] ? 16 : 56, 0, 0);
+      else if (c[0] == 10)
         print("gpuinput result=fail reason=devices-down\n");
       else
         panic(c[1] ? "ioapic_route" : "block request never completed");
     }
   }
-}
-
-i64 kdev_dir(u64 mode, u64 a0, u64 a1, u64 x0, u64 x1, u8 *buf, u64 *srf) {
-  if (mode >= 16) {
-    u64 ctx[64] = {a0, 0, 0, 0, 0, 0, 0, a1, x1};
-    return kdev_exec(mode - 16, ctx, 0, 0, 0, x0, 0);
-  }
-  u64 ctx[64] = {0, 0, 0, 0, x0, x1};
-  ctx[56] = a0;
-  ctx[57] = a1;
-  return kdev_exec(mode, ctx, buf, 0, 0, 0, srf);
-}
-i64 blk_xfer(u64 s, u64 b, u8 *buf, int wr, int ai, u64 ms, int cap) {
-  u64 ctx[64] = {0, 0, 0, 0, 0, 0, 0, s, b, buf != 0, (u64)wr, (u64)ai, ms, (u64)cap};
-  return kdev_exec(0, ctx, buf, 0, 0, 0, 0);
-}
-i64 capstone_gpu_commit_user(unsigned d, u32 b, u32 rx, u32 ry, u32 rw, u32 rh, u64 va, u64 ms) {
-  u64 ctx[64] = {2, 0, 0, 0, 0, 0, 0, b, rx, ry, rw, rh};
-  return kdev_exec(1, ctx, 0, d, va, ms, 0);
-}
-i64 capstone_blk_io(unsigned d, u64 gen, u64 op, u64 sec, u64 phys, u64 rtok) {
-  u64 ctx[64] = {3, 0, 0, 0, 0, 0, 0, d, gen, op, sec, phys, rtok};
-  return kdev_exec(0, ctx, 0, 0, 0, 0, 0);
 }

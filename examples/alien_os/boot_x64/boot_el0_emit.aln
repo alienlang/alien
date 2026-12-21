@@ -1,0 +1,400 @@
+;;; examples/alien_os/boot_x64/boot_el0_emit.aln -- Pure-Alien EM_X86_64 relocatable object
+;;; emitter for Ring-3 user programs (kv-svc.o, mover-worker.o, rogue-fault.o) and the
+;;; Ring-0 AlienFS volume wrapper (alienfs.o), with 0 SIMD/x87/SSE instructions.
+
+(module boot_el0_emit
+  (import boot_x64_asm :as a)
+  (export emit-kv-svc-obj emit-mover-obj emit-rogue-obj emit-alienfs-obj)
+
+  ;; Emit exit_user((unsigned)out[1]) via SYS_EXIT(11) + ud2.
+  (def- emit-exit-out1 () -> (list any)
+    (list (a/x-mov-imm32 184 11)               ;; mov $11, %eax
+          (a/bs (list 49 255))                 ;; xor %edi, %edi
+          (a/bs (list 139 115 8))              ;; mov 8(%rbx), %esi (32-bit zero-ext)
+          (a/bs (list 49 210 69 49 210))       ;; xor %edx,%edx; xor %r10d,%r10d
+          (a/bs (list 15 5 15 11))))           ;; syscall; ud2
+
+  ;; Emit zeroing of n qwords at [rbx + 0 .. 8*(n-1)] assuming rax == 0.
+  (def- emit-zero-rbx-qwords ((i i64) (n i64) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc)
+      (emit-zero-rbx-qwords (fx+ i 1) n
+        (cons (a/bs (list 72 137 67 (fx* i 8))) acc))))
+
+  ;; Emit kv-svc.o (USER_KIND == 0): Ring-3 KV service main loop + 320 B .bss.request.
+  (def emit-kv-svc-obj ((out-path str)) -> bool !fs
+    ;; Syms: 0=null, 1=.rodata(sec 2), 2=.bss.request(sec 4),
+    ;;       3=uex_kv_step(UND), 4=user_key(UND), 5=user_main(GLB sec 1), 6=request(GLB sec 4)
+    (let* ((ro "kv-svc: ready\n\x00")
+           (insns (append
+                    (list (a/bs (list 83 85 65 84 72 131 236 64))     ;; push rbx,rbp,r12; sub $64,%rsp
+                          (a/bs (list 72 137 227 69 49 228 49 192))   ;; mov rsp,rbx; xor r12d,r12d; xor eax,eax
+                          (a/x-lea-rip-sym 72 45 2))                  ;; lea request(%rip), %rbp
+                    (emit-zero-rbx-qwords 0 8 nil)
+                    (list (a/bs (list 72 137 123 32 72 137 107 40))   ;; mov rdi,32(rbx); mov rbp,40(rbx)
+                          (a/lbl "loop")
+                          (a/bs (list 72 137 239))                    ;; mov rbp, rdi
+                          (a/x-mov-imm32 190 320)                     ;; mov $320, %esi
+                          (a/bs (list 72 137 218))                    ;; mov rbx, rdx
+                          (a/x-mov-imm32 185 64)                      ;; mov $64, %ecx
+                          (a/bs (list 77 137 224))                    ;; mov r12, r8
+                          (a/x-call-sym 3)                            ;; call uex_kv_step
+                          (a/bs (list 72 139 3))                      ;; mov (%rbx), %rax
+                          (a/bs (list 72 133 192))                    ;; test %rax, %rax
+                          (a/x-jne "c1")
+                          ;; out[0] == 0: syscall(out[1], 0, out[2], out[3], 0)
+                          (a/bs (list 72 139 67 8 49 255 72 139 115 16 72 139 83 24 69 49 210 15 5))
+                          (a/bs (list 73 137 196))                    ;; mov rax, r12
+                          (a/x-jmp "loop")
+                          (a/lbl "c1")
+                          (a/x-cmp-r64-i8 72 248 1)                   ;; cmp $1, %rax
+                          (a/x-jne "c2")
+                          ;; out[0] == 1: SYS_CONSOLE_WRITE(0, hello, 14, 0)
+                          (a/x-mov-imm32 184 1)                       ;; mov $1, %eax
+                          (a/bs (list 49 255))                        ;; xor %edi, %edi
+                          (a/x-lea-rip-sym 72 53 1)                   ;; lea hello(%rip), %rsi
+                          (a/x-mov-imm32 186 14)                      ;; mov $14, %edx
+                          (a/bs (list 69 49 210 15 5 73 137 196))     ;; xor r10d; syscall; mov rax,r12
+                          (a/x-jmp "loop")
+                          (a/lbl "c2")
+                          (a/x-cmp-r64-i8 72 248 2)                   ;; cmp $2, %rax
+                          (a/x-jne "exit")
+                          ;; out[0] == 2: user_key(request.key, out[1])
+                          (a/bs (list 72 141 125 32 72 139 115 8))    ;; lea 32(rbp),rdi; mov 8(rbx),rsi
+                          (a/x-call-sym 4)                            ;; call user_key
+                          (a/bs (list 73 137 196))                    ;; mov rax, r12
+                          (a/x-jmp "loop")
+                          (a/lbl "exit"))
+                    (emit-exit-out1)))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "" 0 3 2 0 0)
+                       (vec "" 0 3 4 0 0)
+                       (vec "uex_kv_step" 1 0 0 0 0)
+                       (vec "user_key" 1 0 0 0 0)
+                       (vec "user_main" 1 2 1 0 (len tx))
+                       (vec "request" 1 1 4 0 320))))
+      (a/write-elf-obj out-path tx ro 0 1 ".bss.request" 320 8 rt syms 3)))
+
+  ;; Build mover-worker.o instruction stream (USER_KIND == 1).
+  (def- mover-insns () -> (list any)
+    (append
+      (list (a/bs (list 83 85 65 84 72 131 236 80))           ;; push rbx,rbp,r12; sub $80,%rsp
+            (a/bs (list 72 137 253 72 137 227 69 49 228 49 192))) ;; rbp=rdi; rbx=rsp; r12=0; eax=0
+      (emit-zero-rbx-qwords 0 9 nil)
+      (list (a/x-mov-imm64 72 184 749044062 3466277191)       ;; movabs $USER_TOKEN, %rax
+            (a/bs (list 72 137 67 72))                        ;; mov %rax, 72(%rbx)
+            (a/lbl "loop")
+            (a/x-mov-imm32 191 1073807360)                    ;; mov $0x40010000, %edi
+            (a/x-mov-imm32 190 4096)                          ;; mov $4096, %esi
+            (a/bs (list 72 137 218))                          ;; mov rbx, rdx
+            (a/x-mov-imm32 185 80)                            ;; mov $80, %ecx
+            (a/bs (list 77 137 224 73 137 233))               ;; mov r12,r8; mov rbp,r9
+            (a/x-call-sym 1)                                  ;; call uex_mover_step
+            (a/bs (list 72 139 3 72 133 192))                 ;; mov (%rbx),%rax; test %rax,%rax
+            (a/x-jne "c1")
+            ;; out[0] == 0: syscall(out[1], out[2], out[3], out[4], out[5])
+            (a/bs (list 72 139 67 8 72 139 123 16 72 139 115 24 72 139 83 32 76 139 83 40 15 5 73 137 196))
+            (a/x-jmp "loop")
+            (a/lbl "c1")
+            (a/x-cmp-r64-i8 72 248 1)
+            (a/x-jne "c2")
+            ;; out[0] == 1: user_pattern(USER_MOVE, 4096, USER_TOKEN, out[1])
+            (a/x-mov-imm32 191 1073807360)
+            (a/x-mov-imm32 190 4096)
+            (a/x-mov-imm64 72 186 749044062 3466277191)       ;; movabs $USER_TOKEN, %rdx
+            (a/bs (list 72 139 75 8))                         ;; mov 8(%rbx), %rcx
+            (a/x-call-sym 2)                                  ;; call user_pattern
+            (a/bs (list 73 137 196))
+            (a/x-jmp "loop")
+            (a/lbl "c2")
+            (a/x-cmp-r64-i8 72 248 2)
+            (a/x-jne "c4")
+            ;; out[0] == 2: user_word(USER_MOVE, 4096, out[1], out[2])
+            (a/x-mov-imm32 191 1073807360)
+            (a/x-mov-imm32 190 4096)
+            (a/bs (list 72 139 83 8 72 139 75 16))            ;; mov 8(rbx),rdx; mov 16(rbx),rcx
+            (a/x-call-sym 3)                                  ;; call user_word
+            (a/bs (list 73 137 196))
+            (a/x-jmp "loop")
+            (a/lbl "c4")
+            (a/x-cmp-r64-i8 72 248 4)
+            (a/x-jne "c5")
+            ;; out[0] == 4: load selector 0x2b into ds, es, fs, gs
+            (a/x-mov-imm32 184 43)
+            (a/bs (list 142 216 142 192 142 224 142 232))
+            (a/x-jmp "loop")
+            (a/lbl "c5")
+            (a/x-cmp-r64-i8 72 248 5)
+            (a/x-jne "exit")
+            ;; out[0] == 5: rc = (ds || es || fs || gs) != 0
+            (a/bs (list 49 192
+                        140 217 15 183 201 9 200
+                        140 193 15 183 201 9 200
+                        140 225 15 183 201 9 200
+                        140 233 15 183 201 9 200
+                        133 192 15 149 192 68 15 182 224))
+            (a/x-jmp "loop")
+            (a/lbl "exit"))
+      (emit-exit-out1)))
+
+  ;; Emit mover-worker.o (USER_KIND == 1).
+  (def emit-mover-obj ((out-path str)) -> bool !fs
+    ;; Syms: 0=null, 1=uex_mover_step, 2=user_pattern, 3=user_word, 4=user_main
+    (let* ((lnk (a/asm-link (mover-insns)))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "uex_mover_step" 1 0 0 0 0)
+                       (vec "user_pattern" 1 0 0 0 0)
+                       (vec "user_word" 1 0 0 0 0)
+                       (vec "user_main" 1 2 1 0 (len tx)))))
+      (a/write-elf-obj out-path tx "" 0 1 ".bss.cold" 0 1 rt syms 1)))
+
+  ;; Build rogue-fault.o fault-dispatch suffix (roles 6, 7, 8, 9, 11, 16, 17).
+  (def- rogue-fault-insns () -> (list any)
+    (list (a/lbl "fault")
+          (a/x-cmp-r64-i8 72 253 6)                           ;; ROGUE_KERNEL(6)
+          (a/x-jne "f7")
+          (a/x-mov-imm32 184 1048576)                         ;; mov $0x100000, %eax
+          (a/bs (list 72 139 0))                              ;; mov (%rax), %rax
+          (a/x-jmp "exit8")
+          (a/lbl "f7")
+          (a/x-cmp-r64-i8 72 253 7)                           ;; ROGUE_SIBLING(7)
+          (a/x-jne "f8")
+          (a/x-mov-imm32 184 1073774592)                      ;; mov $USER_PRIVATE, %eax
+          (a/bs (list 72 139 0))
+          (a/x-jmp "exit8")
+          (a/lbl "f8")
+          (a/x-cmp-r64-i8 72 253 8)                           ;; ROGUE_RX_WRITE(8)
+          (a/x-jne "f9")
+          (a/x-mov-imm32 184 1073741824)                      ;; mov $USER_BASE, %eax
+          (a/bs (list 198 0 0))                               ;; movb $0, (%rax)
+          (a/x-jmp "exit8")
+          (a/lbl "f9")
+          (a/x-cmp-r64-i8 72 253 9)                           ;; ROGUE_NX(9)
+          (a/x-jne "f11")
+          (a/x-mov-imm32 184 1073868800)                      ;; mov $USER_STACK, %eax
+          (a/bs (list 198 0 195 255 208))                     ;; movb $0xc3,(%rax); call *%rax
+          (a/x-jmp "exit8")
+          (a/lbl "f11")
+          (a/x-cmp-r64-i8 72 253 11)                          ;; ROGUE_DIVIDE(11)
+          (a/x-jne "f16")
+          (a/bs (list 49 192 49 210 49 201 72 247 241))       ;; xor eax,edx,ecx; div %rcx
+          (a/x-jmp "exit8")
+          (a/lbl "f16")
+          (a/x-cmp-r64-i8 72 253 16)                          ;; ROGUE_FLAGS(16)
+          (a/x-jne "f17")
+          (a/bs (list 156 72 129 12 36 0 4 4 0 157 15 11))    ;; pushfq; orq $0x40400,(%rsp); popfq; ud2
+          (a/lbl "f17")
+          (a/x-cmp-r64-i8 72 253 17)                          ;; ROGUE_UMIP(17)
+          (a/x-jne "exit8")
+          (a/bs (list 15 1 67 40))                            ;; sgdt 40(%rbx)
+          (a/lbl "exit8")
+          (a/x-mov-imm32 184 11)                              ;; exit_user(8)
+          (a/bs (list 49 255))
+          (a/x-mov-imm32 190 8)
+          (a/bs (list 49 210 69 49 210 15 5 15 11))))
+
+  ;; Emit rogue-fault.o (USER_KIND == 2).
+  (def emit-rogue-obj ((out-path str)) -> bool !fs
+    ;; Syms: 0=null, 1=.rodata(sec 2), 2=uex_rogue_step, 3=user_key, 4=user_main
+    (let* ((ro "rogue\x00")
+           (insns (append
+                    (list (a/bs (list 83 85 65 84 65 85 72 131 236 56))     ;; push rbx,rbp,r12,r13; sub $56,%rsp
+                          (a/bs (list 72 137 253 72 137 227 69 49 228 69 49 237 49 192)))
+                    (emit-zero-rbx-qwords 0 5 nil)
+                    (list (a/lbl "loop")
+                          (a/bs (list 72 137 223))                          ;; mov rbx, rdi
+                          (a/x-mov-imm32 190 40)                            ;; mov $40, %esi
+                          (a/bs (list 76 137 234 76 137 225 73 137 232))    ;; rdx=r13; rcx=r12; r8=rbp
+                          (a/x-call-sym 2)                                  ;; call uex_rogue_step
+                          (a/bs (list 72 139 3))                            ;; mov (%rbx), %rax
+                          (a/x-cmp-r64-i8 72 248 1)
+                          (a/x-je "exit")
+                          (a/x-cmp-r64-i8 72 248 2)
+                          (a/x-je "fault")
+                          (a/x-cmp-r64-i8 72 248 3)
+                          (a/x-jne "c4")
+                          (a/x-lea-rip-sym 72 61 1)                         ;; lea "rogue"(%rip), %rdi
+                          (a/x-mov-imm32 190 5)
+                          (a/x-call-sym 3)                                  ;; call user_key
+                          (a/bs (list 73 137 196))
+                          (a/x-jmp "next")
+                          (a/lbl "c4")
+                          (a/x-cmp-r64-i8 72 248 4)
+                          (a/x-jne "c0")
+                          ;; out[0] == 4: dirty AC+DF syscall + capture returned flags in out[4]
+                          (a/bs (list 72 139 67 8 49 255 49 246 49 210
+                                      156 72 129 12 36 0 4 4 0 157 15 5 156 89 252
+                                      72 137 75 32 73 137 196))
+                          (a/x-jmp "next")
+                          (a/lbl "c0")
+                          (a/bs (list 72 139 67 8 72 139 123 16 72 139 115 24 72 139 83 32
+                                      69 49 210 15 5 73 137 196))
+                          (a/lbl "next")
+                          (a/bs (list 73 255 197))                          ;; inc %r13
+                          (a/x-jmp "loop")
+                          (a/lbl "exit"))
+                    (emit-exit-out1)
+                    (rogue-fault-insns)))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "" 0 3 2 0 0)
+                       (vec "uex_rogue_step" 1 0 0 0 0)
+                       (vec "user_key" 1 0 0 0 0)
+                       (vec "user_main" 1 2 1 0 (len tx)))))
+      (a/write-elf-obj out-path tx ro 0 1 ".bss.cold" 0 1 rt syms 2)))
+
+  ;; Build afs_run + 4 AlienFS ABI wrapper instructions for alienfs.o.
+  (def- alienfs-insns () -> (list any)
+    ;; Syms: 1=.bss.cold(vol,39504), 2=os_blk_mmio, 3=memcpy, 4=afs4_step,
+    ;;       5=boot_blk_read8k, 6=boot_blk_request, 7=os_blk_disable, 8=boot_blk_ack_isr
+    (list (a/lbl "afs_run")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 56)) ;; push rbx,rbp,r12..r15; sub $56,%rsp
+          (a/bs (list 73 137 212 73 137 253 73 137 246))            ;; r12=rdx(r); r13=rdi(phase); r14=rsi(a0)
+          (a/x-lea-rip-sym 76 61 1)                                 ;; lea vol(%rip), %r15
+          (a/bs (list 72 199 68 36 32 0 0 0 0))                     ;; movq $0, 32(%rsp) (dma=NULL)
+          (a/bs (list 72 141 124 36 32))                            ;; lea 32(%rsp), %rdi
+          (a/x-call-sym 2)                                          ;; call os_blk_mmio
+          (a/bs (list 72 137 195))                                  ;; mov rax, rbx (mmio)
+          (a/bs (list 76 137 44 36                                  ;; mov r13, 0(%rsp) (a[0]=phase)
+                      72 199 68 36 8 0 0 0 0                        ;; movq $0, 8(%rsp) (a[1]=0)
+                      76 137 116 36 16                              ;; mov r14, 16(%rsp) (a[2]=a0)
+                      72 133 219 15 149 192 15 182 192              ;; test rbx,rbx; setne al; movzbl al,eax
+                      72 137 68 36 24))                             ;; mov rax, 24(%rsp) (a[3]=mmio!=0)
+          (a/bs (list 77 133 228))                                  ;; test r12, r12
+          (a/x-je "loop")
+          (cat (a/bs (list 73 141 191)) (a/u32le 2096))             ;; lea 2096(%r15), %rdi
+          (a/bs (list 76 137 230))                                  ;; mov r12, rsi
+          (a/x-mov-imm32 186 320)                                   ;; mov $320, %edx
+          (a/x-call-sym 3)                                          ;; call memcpy
+          (a/lbl "loop")
+          (a/bs (list 76 137 255))                                  ;; mov r15, rdi
+          (a/x-mov-imm32 190 39504)                                 ;; mov $39504, %esi
+          (a/bs (list 72 133 219))                                  ;; test rbx, rbx
+          (a/x-je "nommio")
+          (a/bs (list 72 139 84 36 32 72 129 194 0 2 0 0))          ;; mov 32(rsp),rdx; add $512,rdx
+          (a/x-mov-imm32 185 8192)                                  ;; mov $8192, %ecx
+          (a/x-jmp "step")
+          (a/lbl "nommio")
+          (a/bs (list 76 137 250))                                  ;; mov r15, rdx
+          (a/x-mov-imm32 185 1)                                     ;; mov $1, %ecx
+          (a/lbl "step")
+          (a/bs (list 73 137 224))                                  ;; mov rsp, r8
+          (a/bs (list 65 185 32 0 0 0))                             ;; mov $32, %r9d
+          (a/x-call-sym 4)                                          ;; call afs4_step
+          (a/bs (list 72 133 192))                                  ;; test rax, rax
+          (a/x-jne "a1")
+          ;; act == 0: copy out if r && a[3], return a[1]
+          (a/bs (list 77 133 228))
+          (a/x-je "ret0")
+          (a/bs (list 72 131 124 36 24 0))                          ;; cmpq $0, 24(%rsp)
+          (a/x-je "ret0")
+          (a/bs (list 76 137 231))                                  ;; mov r12, rdi
+          (cat (a/bs (list 73 141 183)) (a/u32le 2096))             ;; lea 2096(%r15), %rsi
+          (a/x-mov-imm32 186 320)
+          (a/x-call-sym 3)                                          ;; call memcpy
+          (a/lbl "ret0")
+          (a/bs (list 72 139 68 36 8 72 131 196 56
+                      65 95 65 94 65 93 65 92 93 91 195))           ;; mov 8(rsp),rax; add 56,rsp; pops; ret
+          (a/lbl "a1")
+          (a/x-cmp-r64-i8 72 248 1)
+          (a/x-jne "a2")
+          ;; act == 1: boot_blk_read8k(mmio, 512, dma, 8704, dma, a[2])
+          (a/bs (list 72 137 223))                                  ;; mov rbx, rdi
+          (a/x-mov-imm32 190 512)
+          (a/bs (list 72 139 84 36 32))                             ;; mov 32(rsp), rdx
+          (a/x-mov-imm32 185 8704)
+          (a/bs (list 73 137 208 76 139 76 36 16))                  ;; mov rdx,r8; mov 16(rsp),r9
+          (a/x-call-sym 5)                                          ;; call boot_blk_read8k
+          (a/bs (list 72 137 68 36 8))                              ;; mov rax, 8(rsp)
+          (a/x-jmp "loop")
+          (a/lbl "a2")
+          (a/x-cmp-r64-i8 72 248 2)
+          (a/x-jne "a3")
+          ;; act == 2: mmio=os_blk_mmio(&dma); rc = mmio ? boot_blk_request(..., (a[2]<<2)|1) : -1
+          (a/bs (list 72 141 124 36 32))
+          (a/x-call-sym 2)
+          (a/bs (list 72 137 195 72 133 219))                       ;; mov rax,rbx; test rbx,rbx
+          (a/x-jne "a2do")
+          (a/bs (list 72 199 192 255 255 255 255))                  ;; mov $-1, %rax
+          (a/x-jmp "a2chk")
+          (a/lbl "a2do")
+          (a/bs (list 72 137 223))
+          (a/x-mov-imm32 190 512)
+          (a/bs (list 72 139 84 36 32))
+          (a/x-mov-imm32 185 8704)
+          (a/bs (list 73 137 208 76 139 76 36 16 73 193 225 2 73 131 201 1))
+          (a/x-call-sym 6)                                          ;; call boot_blk_request
+          (a/lbl "a2chk")
+          (a/bs (list 72 137 197 72 131 253 254))                   ;; mov rax,rbp; cmp $-2,rbp
+          (a/x-je "a2dis")
+          (a/bs (list 72 131 253 253))                              ;; cmp $-3,rbp
+          (a/x-jne "a2res")
+          (a/lbl "a2dis")
+          (a/x-call-sym 7)                                          ;; call os_blk_disable
+          (a/lbl "a2res")
+          (a/bs (list 49 192 72 199 193 251 255 255 255             ;; xor eax,eax; mov $-5,rcx
+                      72 133 237 72 15 69 193 72 137 68 36 8))      ;; test rbp,rbp; cmovne rcx,rax; mov rax,8(rsp)
+          (a/x-jmp "loop")
+          (a/lbl "a3")
+          (a/x-cmp-r64-i8 72 248 3)
+          (a/x-jne "loop")
+          ;; act == 3: boot_blk_ack_isr(mmio, 512); if (a[3]) os_blk_disable();
+          (a/bs (list 72 137 223))
+          (a/x-mov-imm32 190 512)
+          (a/x-call-sym 8)                                          ;; call boot_blk_ack_isr
+          (a/bs (list 72 131 124 36 24 0))
+          (a/x-je "loop")
+          (a/x-call-sym 7)
+          (a/x-jmp "loop")
+          ;; alienfs_crc_selftest() -> afs_run(20, 0, NULL) == 1
+          (a/lbl "alienfs_crc_selftest")
+          (a/bs (list 72 131 236 8))                                ;; sub $8, %rsp (16B align)
+          (a/x-mov-imm32 191 20)
+          (a/bs (list 49 246 49 210))
+          (a/rel32 (list 232) "afs_run")
+          (a/bs (list 72 131 196 8 72 131 248 1 15 148 192 15 182 192 195))
+          ;; alienfs_mount(sectors) -> afs_run(0, sectors, NULL)
+          (a/lbl "alienfs_mount")
+          (a/bs (list 72 137 254 49 255 49 210))
+          (a/x-jmp "afs_run")
+          ;; alienfs_exec_req(op, r) -> afs_run(10, (unsigned)op, r)
+          (a/lbl "alienfs_exec_req")
+          (a/bs (list 72 137 242 137 254))                          ;; mov rsi,rdx; mov edi,esi (zero-ext u32)
+          (a/x-mov-imm32 191 10)
+          (a/x-jmp "afs_run")
+          ;; alienfs_status_word() -> afs_run(21, 0, NULL)
+          (a/lbl "alienfs_status_word")
+          (a/x-mov-imm32 191 21)
+          (a/bs (list 49 246 49 210))
+          (a/x-jmp "afs_run")))
+
+  ;; Emit alienfs.o: Ring-0 AlienFS volume (.bss.cold 39504 B) + afs_run + 4 ABI exports.
+  (def emit-alienfs-obj ((out-path str)) -> bool !fs
+    (let* ((lnk (a/asm-link (alienfs-insns)))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (lm (at lnk 2))
+           (o-crc (get lm "alienfs_crc_selftest"))
+           (o-mnt (get lm "alienfs_mount"))
+           (o-req (get lm "alienfs_exec_req"))
+           (o-stw (get lm "alienfs_status_word"))
+           (syms (list (vec "" 0 0 0 0 0)
+                       (vec "" 0 3 4 0 0)
+                       (vec "os_blk_mmio" 1 0 0 0 0)
+                       (vec "memcpy" 1 0 0 0 0)
+                       (vec "afs4_step" 1 0 0 0 0)
+                       (vec "boot_blk_read8k" 1 0 0 0 0)
+                       (vec "boot_blk_request" 1 0 0 0 0)
+                       (vec "os_blk_disable" 1 0 0 0 0)
+                       (vec "boot_blk_ack_isr" 1 0 0 0 0)
+                       (vec "alienfs_crc_selftest" 1 2 1 o-crc (fx- o-mnt o-crc))
+                       (vec "alienfs_mount" 1 2 1 o-mnt (fx- o-req o-mnt))
+                       (vec "alienfs_exec_req" 1 2 1 o-req (fx- o-stw o-req))
+                       (vec "alienfs_status_word" 1 2 1 o-stw (fx- (len tx) o-stw)))))
+      (a/write-elf-obj out-path tx "" 0 1 ".bss.cold" 39504 8 rt syms 2))))

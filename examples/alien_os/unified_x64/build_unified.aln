@@ -11,6 +11,10 @@
 (import sh :as sh)
 (import str :as s)
 (import x64_el0_emit :as el0)
+(import x64_kshim_emit :as kshim)
+(import x64_kcore_emit :as kcore)
+(import x64_kcap_emit :as kcap)
+(import x64_ktest_emit :as ktest)
 
 ;; Keeps source paths relative to the checkout, independent of the output directory.
 (def- src ((name str)) -> str
@@ -659,7 +663,9 @@
              (el0/emit-cap-svc-obj (car spec) (cdr spec) obj))
            (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
                                  "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
-                           (cond (files (list (cat work "/capstone-fs-leaves.o") (cat work "/capstone-fspol-leaves.o")
+                           (cond (files (list (cat work "/x64_uapp_rt.o") (cat work "/capstone-fs-cabi.o")
+                                              (cat work "/capstone-fs-leaves.o")
+                                              (cat work "/capstone-fspol-leaves.o")
                                               (cat work "/capstone-uapp-leaves.o") (cat work "/capstone-uapp-rt-leaves.o")))
                                  (disp (list (cat work "/x64_uapp_rt.o") (cat work "/capstone-disp-leaves.o")
                                              (cat work "/capstone-uapp-rt-leaves.o")))
@@ -705,6 +711,10 @@
         "capstone-uprog-leaves.x64.airdump" "capstone-uprog-leaves.a64.airdump" "capstone-uprog-leaves.o"
         "kvm-vmm-leaves.elf" "kvm-vmm-leaves.elf.map" "kvm-vmm-leaves.S"
         "kvm-vmm-leaves.x64.airdump" "kvm-vmm-leaves.a64.airdump" "kvm-vmm-leaves.o"
+        "capstone-fs-cabi.o" "x64_kcore_shims.o" "x64_kcap_shims.o"
+        "x64_kks_shims.o" "x64_kks_test_shims.o" "x64_kks_v21_test.o"
+        "x64_kcap_test_shims.o" "x64_knb_shims.o" "x64_knb_test_shims.o"
+        "x64_ktpm.o" "x64_ktpm_test.o" "x64_ktpm_pq_test.o"
         "k_knetbroker_c.o" "k_knetbroker_c_test.o" "k_ktpm_c.o" "k_ktpm_c_test.o"
         "k_ktpm_c_pq.o" "k_ktpm_c_pq_test.o" "k_kkeystore_c.o" "k_kkeystore_c_test.o"
         "k_kcapstone_c_test.o" "k_kcapstone_c_pq_test.o" "k_kdomain_c.o"))
@@ -944,7 +954,7 @@
         "knb4_fsm_rel_idx" "knb4_fsm_ipc_out" "knb4_fsm_reset" "knb4_fsm_ipc_in"
         "knb4_pack_cb" "knb4_fsm_admit" "knb4_fsm_bsp" "knb4_fsm_step"
         "knb5_op" "knb5_tab_desc" "knb5_emit3" "knb5_push_sub" "knb5_xlat_act3"
-        "knb5_sub_resume" "knb5_fsm_step"))
+        "knb5_sub_resume" "knb5_ctl_step" "knb5_fsm_step"))
 
 ;; Exact 35 test-only NetBroker leaf exports linked STRICTLY into *_test.elf (never release unified.elf).
 (def- expected-nb-test-exports () -> (list str)
@@ -1527,27 +1537,46 @@
          (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-kcap-test-leaves.o")
                        (cat work "/capstone-kcap-test-leaves.S"))
                  120)
+         (kcore/emit-kcore-shims-obj (cat work "/x64_kcore_shims.o"))
+         (kcap/emit-kcap-shims-obj (cat work "/x64_kcap_shims.o"))
+         (kcap/emit-kks-shims-obj (cat work "/x64_kks_shims.o") nil)
+         (kcap/emit-kks-shims-obj (cat work "/x64_kks_test_shims.o") t)
+         (kcap/emit-knb-shims-obj (cat work "/x64_knb_shims.o") nil)
+         (kcap/emit-knb-shims-obj (cat work "/x64_knb_test_shims.o") t)
          (build-unit-with-leaves work cc ld "kdomain" "k_kdomain_c.o"
-                                 (list "capstone-kcore-leaves.o" "capstone-kcap-leaves.o" "capstone-fspol-leaves.o")
+                                 (list "capstone-kcore-leaves.o" "capstone-kcap-leaves.o"
+                                       "capstone-fspol-leaves.o" "capstone-fs-cabi.o"
+                                       "x64_kcore_shims.o" "x64_kcap_shims.o")
                                  "k_kdomain.o" nil)
-         (build-unit-with-leaf work cc ld "knetbroker" "k_knetbroker_c.o" "capstone-nb-leaves.o" "k_knetbroker.o" nil)
-         (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c.o" "capstone-tpm-leaves.o" "k_ktpm.o" nil)
+         (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c.o"
+                                 (list "x64_knb_shims.o" "capstone-nb-leaves.o") "k_knetbroker.o" nil)
+         (kshim/emit-ktpm-obj (cat work "/x64_ktpm.o") nil 1)
+         (kshim/emit-ktpm-obj (cat work "/x64_ktpm_test.o") t 1)
+         (build-unit-with-leaves work cc ld "ktpm" "k_ktpm_c.o"
+                                 (list "x64_ktpm.o" "capstone-tpm-leaves.o") "k_ktpm.o" nil)
          (build-unit-with-leaves work cc ld "kkeystore" "k_kkeystore_c.o"
-                                 (list "capstone-ks-leaves.o" "capstone-ks-aead-leaves.o") "k_kkeystore.o" nil)
+                                 (list "x64_kks_shims.o" "capstone-ks-leaves.o" "capstone-ks-aead-leaves.o")
+                                 "k_kkeystore.o" nil)
          (run-ok (append (list cc) (kernel-flags)
                          (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kdev.c")
                                "-o" (cat work "/k_kdev_test.o")))
                  120)
-         (build-unit-with-leaf work cc ld "kcapstone" "k_kcapstone_c_test.o" "capstone-kcap-test-leaves.o"
-                               "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
+         (ktest/emit-kcap-test-shims-obj (cat work "/x64_kcap_test_shims.o"))
+         (ktest/emit-kks-v21-test-obj (cat work "/x64_kks_v21_test.o"))
+         (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_test.o"
+                                 (list "x64_kcap_test_shims.o" "capstone-kcap-test-leaves.o")
+                                 "k_kcapstone_test.o" (list "-DCAPSTONE_W1_TESTS"))
          (build-unit-with-leaves work cc ld "knetbroker" "k_knetbroker_c_test.o"
-                                 (list "capstone-nb-leaves.o" "capstone-nb-test-leaves.o") "k_knetbroker_test.o"
+                                 (list "x64_knb_test_shims.o" "capstone-nb-leaves.o" "capstone-nb-test-leaves.o")
+                                 "k_knetbroker_test.o"
                                  (list "-DCAPSTONE_W1_TESTS"))
          (build-unit-with-leaves work cc ld "ktpm" "k_ktpm_c_test.o"
-                                 (list "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o") "k_ktpm_test.o"
-                                 (list "-DCAPSTONE_W1_TESTS"))
+                                 (list "x64_ktpm_test.o" "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o")
+                                 "k_ktpm_test.o" (list "-DCAPSTONE_W1_TESTS"))
          (build-unit-with-leaves work cc ld "kkeystore" "k_kkeystore_c_test.o"
-                                 (list "capstone-ks-leaves.o" "capstone-ks-aead-leaves.o" "capstone-ks-test-leaves.o")
+                                 (list "x64_kks_test_shims.o" "x64_kks_v21_test.o"
+                                       "capstone-ks-leaves.o" "capstone-ks-aead-leaves.o"
+                                       "capstone-ks-test-leaves.o")
                                  "k_kkeystore_test.o"
                                  (list "-DCAPSTONE_W1_TESTS"))
          (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")) 120)
@@ -1966,13 +1995,16 @@
                          (list "-DCAPSTONE_PQ_STAGE1=1" "-I" work "-I" pdir "-c" (src "kcapstone.c")
                                "-o" (cat work "/k_kcapstone_pq.o")))
                  120)
-         (build-unit-with-leaf work cc ld "ktpm" "k_ktpm_c_pq.o" "capstone-tpm-leaves.o" "k_ktpm_pq.o"
-                               (list "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
-         (build-unit-with-leaf work cc ld "kcapstone" "k_kcapstone_c_pq_test.o" "capstone-kcap-test-leaves.o"
-                               "k_kcapstone_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
+         (kshim/emit-ktpm-obj (cat work "/x64_ktpm_pq_test.o") t 2)
+         (build-unit-with-leaves work cc ld "ktpm" "k_ktpm_c_pq.o"
+                                 (list "x64_ktpm.o" "capstone-tpm-leaves.o") "k_ktpm_pq.o"
+                                 (list "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
+         (build-unit-with-leaves work cc ld "kcapstone" "k_kcapstone_c_pq_test.o"
+                                 (list "x64_kcap_test_shims.o" "capstone-kcap-test-leaves.o")
+                                 "k_kcapstone_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (build-unit-with-leaves work cc ld "ktpm" "k_ktpm_c_pq_test.o"
-                                 (list "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o") "k_ktpm_pq_test.o"
-                                 (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
+                                 (list "x64_ktpm_pq_test.o" "capstone-tpm-leaves.o" "capstone-tpm-test-leaves.o")
+                                 "k_ktpm_pq_test.o" (list "-DCAPSTONE_W1_TESTS" "-DCAPSTONE_PQ_STAGE1=1" "-I" pdir))
          (check-pq-link-fail-closed work ld)
          (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
                                (src "kernel.ld") "-o" (cat work "/unified_pq.elf") (cat work "/entry.o"))
@@ -2146,6 +2178,11 @@
                     120)
             (build-user work ld (user-kinds) 0)
             (el0/emit-uapp-rt-obj (cat work "/x64_uapp_rt.o"))
+            (run-ok (list "build/alien" "--target" "x86-64-linux" "--lib" "--freestanding" "-Os"
+                          "--caps" "ffi" "--verify-ir" "--file" (src "capstone_fs_cabi.aln")
+                          "--out-obj" (cat work "/capstone-fs-cabi.o"))
+                    120)
+            (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)
             (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
                           "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
                     120)
