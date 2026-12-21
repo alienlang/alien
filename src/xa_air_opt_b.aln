@@ -2869,7 +2869,7 @@
   (let* ((f1a (xa-air-opt-l-shl-factor-core-ex (xa-air-opt-dce-fn fn) f60-seed))
          (f1 (if (eq f1a fn) f1a (xa-air-opt-sf-relax-m61-fn f1a))))
     (if (eq f1 fn) f1
-      (let* ((has-ipa (and (fx>= (vec-len (xa-air-fn-blocks f1)) 12) (not (null (xa-air-v-get-attr (xa-air-fn-attrs f1) "ipa-ub")))))
+      (let* ((has-ipa (and (fx>= (vec-len (xa-air-fn-blocks f1)) 12) (xa-air-fn-has-ipa-nonlge-p f1)))
              (f1b (if has-ipa (let ((fr (xa-air-opt-remat-exit-tag-fn f1))) (if (eq fr f1) f1 (xa-air-opt-dce-fn fr))) f1))
              (f2 (xa-air-opt-l-cold-sink-fn f1b))
              (b2 (xa-air-fn-blocks f2)) (hu2 (xa-air-opt-sf-has-u2s-p b2 0 (vec-len b2) (vec) 0 0))
@@ -2877,7 +2877,7 @@
                    (let* ((f2s (if hu2 (xa-air-opt-r1-sink-br-fn f2) f2))
                           (f3 (xa-air-opt-l-shl-factor-core-ex f2s f60-seed)))
                      (if (or (eq f3 f2s) (and (not has-ipa) (fx= (map-len f60-seed) 0))) f3 (xa-air-opt-l-shl-factor-core-ex f3 f60-seed))))))
-        (if (and (fx>= (vec-len (xa-air-fn-blocks f4)) 12) (not (null (xa-air-v-get-attr (xa-air-fn-attrs f4) "ipa-ub"))))
+        (if (and (fx>= (vec-len (xa-air-fn-blocks f4)) 12) (xa-air-fn-has-ipa-nonlge-p f4))
           (let ((f5 (xa-air-opt-remat-exit-tag-fn f4))) (if (eq f5 f4) f4 (xa-air-opt-dce-fn f5))) f4)))))
 ;; O(nb) pre-check: true when any `loop-header` block has an eligible `"val (fix)"` param at slot `p`.
 (def- xa-air-opt-sf-has-val-slot-p ((blocks vec) (b i64) (nb i64) (p i64) inv-only) -> bool
@@ -2893,7 +2893,7 @@
 ;; Try unboxing single param slots `p..np-1` greedily (2nd pass retries invariant `range` slots when `ipa-ub` + >= 2 slots unboxed), then joins.
 (def- xa-air-opt-sf-uiv-greedy (fn f60-m (p i64) (np i64) (best-c i64) (pass i64) (hits i64))
   (if (fx>= p np)
-    (if (and (fx>= hits 2) (fx= pass 0) (not (null (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-ub"))))
+    (if (and (fx>= hits 2) (fx= pass 0) (xa-air-fn-has-ipa-nonlge-p fn))
       (xa-air-opt-sf-uiv-greedy fn f60-m 0 np best-c 1 0)
       (let ((blks (xa-air-fn-blocks fn)))
         (if (not (xa-air-opt-sf-has-join-val-p blks 1 (vec-len blks))) fn

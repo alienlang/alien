@@ -659,7 +659,7 @@
            (f2m (let ((b (xa-air-opt-r3-drop-dup-bce-fn f2w))) (if (fx= (fxand m2 32) 0) b (xa-air-opt-r3-pred-st-fwd-fn b))))
            (f2 (let* ((s (if sz-p f2m (xa-air-opt-r2-slp2-fn f2m))) (mf (if (and (fx= (fxand m2 48) 0) (eq s f2m)) s (xa-air-opt-r2-memfwd-fn s))) (a (if (fx= (fxand m2 64) 0) mf (xa-air-opt-r3-dead-storex-fn mf)))) (if (or sz-p (fx= (fxand m2 8) 0)) a (xa-air-opt-r16-f64-divsqrt-slp-fn a))))
            (ev2 (if on-p (xa-on-e rbw on-p) nil)) (m2u (if (eq f2 f1c) m2 (xa-air-r2p-fn-mask f2))) (f2u (if (or sz-p (fx= (fxand m2u 256) 0)) f2 (xa-air-opt-r2-unswitch-leaf-fn f2)))
-           (f3u (xa-air-opt-r3-unbox-cbound-iv-fn (xa-air-opt-unbox-tag-iv-fn (xa-air-opt-r2-const-hoist-fn (xa-air-opt-r2-sched-sel-fn (xa-air-opt-r3-sink-dom-fn (xa-air-opt-r2-jthread-fn (if (eq f2u f2) f2u (xa-air-r2u-rounds f2u 4)))))))))
+           (f3u (xa-air-opt-r2-post-uiv-fn sz-p (xa-air-opt-r3-unbox-cbound-iv-fn (xa-air-opt-unbox-tag-iv-fn (xa-air-opt-r2-const-hoist-fn (xa-air-opt-r2-sched-sel-fn (xa-air-opt-r3-sink-dom-fn (xa-air-opt-r2-jthread-fn (if (eq f2u f2) f2u (xa-air-r2u-rounds f2u 4))))))))))
            (m3 (if (eq f3u f2) m2u (xa-air-r2p-fn-mask f3u))) (f4 (if (fx= (fxand m3 128) 0) f3u (xa-air-opt-r2-unroll2-strided-fn f3u)))
            (f5b (xa-air-opt-r4-post-fn (let ((f4s (if (eq f4 f3u) f4 (xa-air-opt-r1-sar3-fn-ex f4 t)))) (if sz-p f4s (xa-air-opt-r3-ml-loop-fn f4s)))))
            (m5 (if (eq f5b f3u) m3 (xa-air-r2p-fn-mask f5b))) (f6 (xa-air-r8-sink-call-addk-fn (let* ((l (if (or sz-p (fx= (fxand m5 16) 0)) f5b (xa-air-opt-dom-load-fwd-fn f5b))) (s (if (or sz-p (fx= (fxand m5 2) 0)) l (xa-air-opt-dom-stride-bce-fn l)))) (if (fx= (fxand m5 128) 0) s (xa-air-opt-r3-order-latch-fn s))))))

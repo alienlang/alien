@@ -2169,6 +2169,39 @@
                    (xa-air-r1-sar3-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
         (xa-air-print-mod m1)))))
 
+;; Direct AIR-L text wrapper applying `xa-air-opt-r2-urange-fold-fn` with input & output verification.
+(def- xa-air-r2-urange-fold-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-r2-urange-fold-map (cdr fns) (cons (xa-air-opt-r2-urange-fold-fn (car fns)) acc))))
+
+;; Returns the pre-cleanup `xa-air-urf-rpo` edit count on the first function in `txt` (tests guard before rollback).
+(def xa-air-opt-r2-urange-fold-edit-cnt ((txt str)) -> i64
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (fn (car (xa-air-mod-funcs m)))
+             (blks (xa-air-fn-blocks fn)) (nb (vec-len blks))
+             (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
+             (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
+             (uc (xa-air-urf-cnt-blks blks 0 nb (map)))
+             (ed (xa-air-urf-rpo (nth 1 pri) blks bi (nth 2 pri) pc uc (xa-air-fn-valtbl fn) (map) (map) (map) 0)))
+        (map-len ed)))))
+
+;; Parse AIR-L text `txt`, verify input & output via `xa-air-verify-mod`, run `xa-air-opt-r2-urange-fold-fn`, and print.
+(def xa-air-opt-r2-urange-fold-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (e0 (xa-air-verify-mod m))
+             (_ (if (car e0) nil (error (cat "input AIR verify failed: " (str e0)))))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-r2-urange-fold-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (e1 (xa-air-verify-mod m1))
+             (_ (if (car e1) nil (error (cat "output AIR verify failed: " (str e1))))))
+        (xa-air-print-mod m1)))))
+
 ;; Direct AIR-L text wrapper applying `xa-air-opt-r2-and-zext-fn` with input & output verification.
 (def- xa-air-r2-and-zext-map (fns acc)
   (if (null fns) (reverse acc)
