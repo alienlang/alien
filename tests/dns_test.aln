@@ -832,6 +832,87 @@
       (chk "dns_fast: valid-wire/caa/ci/txt/b64u guards reject bad bounds"
            (and (not v-bad) (not caa-bad) (not ci-bad) txt-ok b64-bad)))))
 
+;; Targeted regressions for non-nullable dec-name-exact/dec-soa-rdata, emit-soa-body, emit-opt-body, and valid-wire-full? edge cases.
+(def- test-netarch-fastpath-edges ((fails (list str))) -> (list str)
+  (let* ((hdr0 (unwrap-ok (dns/dns-header 77 t 0 t nil t t nil nil nil 0)))
+         (nm-q0 (unwrap-ok (dns/dns-name-parse "edge.example.invalid.")))
+         (nm-alt (unwrap-ok (dns/dns-name-parse "other.example.invalid.")))
+         (q0 (unwrap-ok (dns/dns-question nm-q0 255 1)))
+         (rr-a (unwrap-ok (dns/dns-rr nm-q0 1 1 60 (unwrap-ok (dns/dns-rdata-a "192.0.2.1")))))
+         (rr-a-glue (unwrap-ok (dns/dns-rr nm-alt 1 1 60 (unwrap-ok (dns/dns-rdata-a "192.0.2.9")))))
+         (rr-ns (unwrap-ok (dns/dns-rr nm-q0 2 1 60 (unwrap-ok (dns/dns-rdata-ns "ns1.edge.example.invalid.")))))
+         (rr-soa1 (unwrap-ok (dns/dns-rr nm-q0 6 1 60
+                               (unwrap-ok (dns/dns-rdata-soa "origin.edge.example.invalid." "admin.edge.example.invalid."
+                                            10 3600 600 604800 300)))))
+         (rr-soa-alt (unwrap-ok (dns/dns-rr nm-alt 6 1 60
+                                  (unwrap-ok (dns/dns-rdata-soa "origin.edge.example.invalid." "." 11 1 2 3 4)))))
+         (rr-soa-q0 (unwrap-ok (dns/dns-rr nm-q0 6 1 60
+                                 (unwrap-ok (dns/dns-rdata-soa nm-q0 "." 12 1 2 3 4)))))
+         (opt-4 (unwrap-ok (dns/dns-opt-rr 1232 0 0 t (list (unwrap-ok (dns/dns-opt-option 65001 "wxyz"))))))
+         ;; ns=2 with two SOAs exercises emit-soa-body non-last-rr continuation + avail accounting.
+         (m-ns2 (unwrap-ok (dns/dns-message hdr0 (list q0) (list rr-a) (list rr-soa1 rr-soa-alt) (list opt-4))))
+         ;; ns=1 non-SOA (NS record) + ar=1 non-OPT (A glue) exercise plain RR emission across authority/additional sections.
+         (m-alt1 (unwrap-ok (dns/dns-message hdr0 (list q0) (list rr-a) (list rr-ns) (list rr-a-glue))))
+         ;; ns=1 SOA with non-q0 owner exercises emit-soa-body with a non-q0 owner name.
+         (m-soa-alt (unwrap-ok (dns/dns-message hdr0 (list q0) nil (list rr-soa-alt) nil)))
+         ;; Compressed CNAME/SOA pointing directly to q0 (0xC00C) and root (0x00) exercise dec-name-exact & dec-soa-rdata q0/root arms.
+         (w-soa-q0 (unwrap-ok (dns/dns-encode-compressed (unwrap-ok (dns/dns-message hdr0 (list q0) nil (list rr-soa-q0) nil)))))
+         (w-cname-q0 (cat (octets (list 0 9 128 0 0 1 0 1 0 0 0 0) "")
+                          (dns/dns-name-wire nm-q0) (octets (list 0 5 0 1) "")
+                          (octets (list 192 12 0 5 0 1 0 0 0 60 0 2 192 12) "")))
+         (w-cname-root (cat (octets (list 0 10 128 0 0 1 0 1 0 0 0 0) "")
+                            (dns/dns-name-wire nm-q0) (octets (list 0 5 0 1) "")
+                            (octets (list 192 12 0 5 0 1 0 0 0 60 0 1 0) "")))
+         ;; Exact 256-byte compressed CNAME target (q0 = 193 B + 62-byte label + 1 len byte = 256 B) kills off-by-one 255->256 mutants.
+         (q193 (cat (bytes-byte 63) (rep "a" 63) (bytes-byte 63) (rep "b" 63) (bytes-byte 63) (rep "c" 63) (bytes-byte 0)))
+         (w-cname-256 (cat (octets (list 0 11 128 0 0 1 0 1 0 0 0 0) "") q193 (octets (list 0 5 0 1) "")
+                           (octets (list 192 12 0 5 0 1 0 0 0 60 0 65) "") (bytes-byte 62) (rep "z" 62) (octets (list 192 12) "")))
+         (w-cname-255 (cat (octets (list 0 12 128 0 0 1 0 1 0 0 0 0) "") q193 (octets (list 0 5 0 1) "")
+                           (octets (list 192 12 0 5 0 1 0 0 0 60 0 64) "") (bytes-byte 61) (rep "z" 61) (octets (list 192 12) "")))
+         ;; Forged ns=1 SOA with mismatched RDATA (DnsA inside rt=6) and forged ar=1 OPT with negative ttl must be rejected.
+         (m-ns1-bad-rd (vput (unwrap-ok (dns/dns-message hdr0 (list q0) nil (list rr-soa1) nil))
+                             4 (list (vput rr-soa1 4 (dns/dnsrr-rdata rr-a)))))
+         (m-ar1-bad-ttl (vput (unwrap-ok (dns/dns-message hdr0 (list q0) nil nil (list opt-4)))
+                              5 (list (vput opt-4 3 -1))))
+         ;; Forged DnsName with invalid wire ("\x03abc" missing NUL, "\xC0\x0C" pointer) inside DnsMessage must be rejected by dns-encode (valid-wire-full?).
+         (f-nm-bad (car (parse-lisp "#(__struct_dns/dnsname \"\x03abc\")")))
+         (m-bad-qname (vput (unwrap-ok (dns/dns-message hdr0 (list q0) nil nil nil)) 2 (list (vput q0 1 f-nm-bad))))
+         ;; Exact max-bytes cap on ns=1 SOA boundary: exact succeeds, -1 fails with max-bytes.
+         (m-soa1 (unwrap-ok (dns/dns-message hdr0 (list q0) nil (list rr-soa1) nil)))
+         (w-soa1 (unwrap-ok (dns/dns-encode m-soa1)))
+         (w-ns2 (unwrap-ok (dns/dns-encode m-ns2))))
+    (->> fails
+      (chk "netarch-edge: ns=2 multi-SOA + ar=1 OPT roundtrip matches exact wire"
+           (match (dns/dns-decode w-ns2)
+             ((res/Ok dm) (match (dns/dns-encode dm) ((res/Ok w2) (equal w2 w-ns2)) (_ nil)))
+             (_ nil)))
+      (chk "netarch-edge: ns=1 non-SOA + ar=1 non-OPT A glue roundtrip"
+           (match (dns/dns-encode m-alt1)
+             ((res/Ok w) (match (dns/dns-decode w) ((res/Ok dm) (dns/dns-message-exact-equal? dm m-alt1)) (_ nil)))
+             (_ nil)))
+      (chk "netarch-edge: ns=1 SOA with non-q0 owner roundtrip"
+           (match (dns/dns-encode m-soa-alt)
+             ((res/Ok w) (match (dns/dns-decode w) ((res/Ok dm) (dns/dns-message-exact-equal? dm m-soa-alt)) (_ nil)))
+             (_ nil)))
+      (chk "netarch-edge: compressed SOA mname=q0 + rname=root roundtrip"
+           (match (dns/dns-decode w-soa-q0)
+             ((res/Ok dm) (dns/dns-message-exact-equal? dm (unwrap-ok (dns/dns-message hdr0 (list q0) nil (list rr-soa-q0) nil))))
+             (_ nil)))
+      (chk "netarch-edge: compressed CNAME target=q0 (0xC00C) and target=root (0x00) decode + encode"
+           (and (match (dns/dns-decode w-cname-q0) ((res/Ok dm) (is-ok? (dns/dns-encode dm))) (_ nil))
+                (match (dns/dns-decode w-cname-root) ((res/Ok dm) (is-ok? (dns/dns-encode dm))) (_ nil))))
+      (chk "netarch-edge: compressed CNAME exact 255-byte target accepted and exact 256-byte target rejected"
+           (and (is-ok? (dns/dns-decode w-cname-255))
+                (not (is-ok? (dns/dns-decode w-cname-256)))))
+      (chk "netarch-edge: forged ns=1 rt=6 with DnsA and forged ar=1 OPT negative ttl rejected"
+           (and (not (is-ok? (dns/dns-encode m-ns1-bad-rd)))
+                (not (is-ok? (dns/dns-encode m-ar1-bad-ttl)))))
+      (chk "netarch-edge: forged DnsName with invalid wire in DnsMessage rejected by dns-encode (valid-wire-full?)"
+           (not (is-ok? (dns/dns-encode m-bad-qname))))
+      (chk "netarch-edge: ns=1 SOA exact max-bytes cap succeeds and -1 fails with max-bytes"
+           (and (is-ok? (dns/dns-encode-opts m-soa1 (dns/dnsopts-with-max-bytes (dns/dns-default-opts) (len w-soa1))))
+                (err-has? (dns/dns-encode-opts m-soa1 (dns/dnsopts-with-max-bytes (dns/dns-default-opts) (fx- (len w-soa1) 1))) "max-bytes"))))))
+
 ;; Runs all pure DNS conformance, security, RFC 3597, EDNS0, TCP, DoH, and M2/M3 regression tests.
 (def main () -> str
   (let ((fails (->> nil
@@ -846,7 +927,8 @@
                  (test-ptr-loops-maxname-and-seal)
                  (test-mutated-messages-and-limits)
                  (test-fastpath-boundaries-and-forged)
-                 (test-dns-fast-entry-guards))))
+                 (test-dns-fast-entry-guards)
+                 (test-netarch-fastpath-edges))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "dns_test failed: " (car fails))))))
