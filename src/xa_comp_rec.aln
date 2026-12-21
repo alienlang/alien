@@ -2464,7 +2464,7 @@
             (xa-air-v-has-attr-p at "sandbox") (xa-air-v-has-attr-p at "tgt-wasm")
             (xa-air-v-has-attr-p at "tgt-a64") (xa-air-v-has-attr-p at "noguard")
             (xa-air-v-has-attr-p at "no-tc") (xa-air-v-has-attr-p at "raw-mv")
-            (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "var-results")
+            (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "fs-stack") (xa-air-v-has-attr-p at "var-results")
             (xa-air-v-has-attr-p at "isr") (xa-air-opt-has-handler-p blks 0 nb))
       fn
       (let ((r (xa-air-opt-l-tcrt-blks blks 0 nb (xa-air-fn-valtbl fn) nil nil)))

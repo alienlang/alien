@@ -1452,3 +1452,73 @@
                                               (cons t (cat "validators PASS: " (cdr r1) " + " (cdr r2) " + " (cdr r3)
                                                            " + " (cdr r4) " + " (cdr r5) " + " (cdr r6) " + " (cdr r7)
                                                            " + " (cdr r8) " + " (cdr r9) " + " (cdr r10) " + " (cdr r11))))))))))))))))))))))))))
+
+;; Expected rejection reasons for `fs-stack` Tier-2 negative MIR cases.
+(def xav-air-neg-expected-fs-stack () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-x64-fs-stack-tailcall"
+      "xfn_caller: forbidden Tier-2 tailcall in AIR-L")
+    (cons "air-mir-neg-x64-fs-stack-bad-min"
+      "xfn_f7: tier2-v1 M-IN disagrees with recomputed layout")))
+
+;; Negative x86-64 MIR cases sealing `fs-stack` Tier-2 tailcall and forged `M-IN` bypasses.
+(def xav-air-neg-fs-stack-cases () -> list
+  (list
+    ;; Forbidden Tier-2 tailcall into a 7-GPR `fs-stack` callee MUST reject.
+    (cons "air-mir-neg-x64-fs-stack-tailcall"
+      '(xa-air-mir-dump-v2 "m4b" nil
+         (air-module "m"
+           (func "f7" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> (i64) (attrs fs-stack)
+             (block entry () (ret g)))
+           (func "caller" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> (i64) (attrs fs-stack)
+             (block entry ()
+               (tailcall (sym f7) a b c d e f g (attr abi ((fs-stack) (params i64 i64 i64 i64 i64 i64 i64) (rets i64)))))))
+         (("xfn_f7" 0 0 0
+           ((0 "xfn_f7") (18 5) (1 5 4) (2 0 5 16) (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "f7")
+             (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+               (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 tier2 0))
+               1 0 (entry-copy 3 4 (0 "g" 3 0)) (calls))))
+          ("xfn_caller" 0 0 0
+           ((0 "xfn_caller") (18 5) (1 5 4) (2 0 5 16) (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+               (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 tier2 0))
+               1 0 (entry-copy 3 4 (0 "g" 3 0)) (calls)))))))
+    ;; Forged `M-IN = 0` on a 7-GPR `fs-stack` callee MUST reject.
+    (cons "air-mir-neg-x64-fs-stack-bad-min"
+      '(xa-air-mir-dump-v2 "m4b" nil
+         (air-module "m"
+           (func "f7" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> (i64) (attrs fs-stack)
+             (block entry () (ret a))))
+         (("xfn_f7" 0 0 0
+           ((0 "xfn_f7") (18 5) (1 5 4) (1 0 7) (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "f7")
+             (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+               (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 tier2 0))
+               0 0 (entry-copy 0 0) (calls)))))))))
+
+;; Positive `fs-stack` Tier-2 MIR control (7-GPR x86-64 callee `[rbp+16]` + caller `[rsp+0]`).
+(def xav-pol-pos-fs-stack-cases () -> list
+  (list
+    (list "t2-pos-x64-fs-stack-7gpr-ctrl" nil
+      '(xa-air-mir-dump-v2 "m4b" nil
+         (air-module "m"
+           (func "f7" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> (i64) (attrs fs-stack)
+             (block entry () (ret g)))
+           (func "caller" ((a i64)) -> (i64)
+             (block entry ()
+               (= (r0 i64) (call (sym f7) a a a a a a a) (attr abi ((fs-stack) (params i64 i64 i64 i64 i64 i64 i64) (rets i64))))
+               (ret r0))))
+         (("xfn_f7" 0 0 0
+           ((0 "xfn_f7") (18 5) (1 5 4) (2 0 5 16) (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "f7")
+             (tier2-v1 (sig (params i64 i64 i64 i64 i64 i64 i64) (rets i64) (fs-stack))
+               (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4) (5 i64 gpr 5) (6 i64 tier2 0))
+               1 0 (entry-copy 3 4 (0 "g" 3 0)) (calls))))
+          ("xfn_caller" 0 32 0
+           ((0 "xfn_caller") (18 5) (1 5 4) (20 0) (12 4 24) (3 4 0 7) (1 6 7) (1 2 7) (1 1 7) (1 8 7) (1 9 7)
+            (9 "xfn_f7") (1 4 5) (19 5) (21)) ()
+           (ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params i64) (rets i64) legacy)
+               (layout (0 i64 gpr 0)) 0 16 (entry-copy 0 0) (calls (11 "xfn_f7" 1 (0 "a" 5)))))))))))

@@ -56,14 +56,15 @@
 
 ;; Independently recompute `(layout-rows . m-tier2)` for `arch`, convention `conv`, and parameter reps `preps`.
 (def xav-t2-recompute-layout ((arch str) conv preps)
-  (let* ((v2-p (and (xav-t2-conv-has-p conv "raw-f64-v2") (not (xav-t2-any-simd-p preps))))
+  (let* ((fstk-p (and (xav-t2-conv-has-p conv "fs-stack") (not (xav-t2-any-simd-p preps))))
+         (v2-p (and (not fstk-p) (xav-t2-conv-has-p conv "raw-f64-v2") (not (xav-t2-any-simd-p preps))))
          (a64-p (equal arch "a64"))
          (gcap (if a64-p 8 6))
          (fcap (cond ((not v2-p) 8) (a64-p 16) (t 15))))
-    (xav-t2-recompute-loop arch v2-p gcap fcap preps 0 0 0 0 0 nil)))
+    (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap preps 0 0 0 0 0 nil)))
 
 ;; Tail loop for xav-t2-recompute-layout building `(POS REP CLASS LOC)` entries.
-(def- xav-t2-recompute-loop ((arch str) (v2-p bool) (gcap i64) (fcap i64) reps (pos i64) (gi i64) (fi i64) (t2 i64)
+(def- xav-t2-recompute-loop ((arch str) (v2-p bool) (fstk-p bool) (gcap i64) (fcap i64) reps (pos i64) (gi i64) (fi i64) (t2 i64)
                              (ei i64) acc)
   (if (not (pairp reps))
     (cons (reverse acc) t2)
@@ -71,26 +72,35 @@
            (simd-p (xav-t2-rep-simd-p r))
            (fp-p (xav-t2-rep-fp-p r)))
       (cond
+        ((and fstk-p (or fp-p simd-p) (fx< fi fcap))
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
+           (cons (list pos r "fp" (xav-t2-fp-reg-name arch fi)) acc)))
+        ((and fstk-p (or fp-p simd-p))
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) (fx+ t2 1) ei
+           (cons (list pos r "tier2" t2) acc)))
         ((and v2-p fp-p (fx< fi fcap))
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
            (cons (list pos r "fp" (xav-t2-fp-reg-name arch fi)) acc)))
         ((and v2-p fp-p (fx< fi 32))
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) (fx+ t2 1) ei
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) (fx+ t2 1) ei
            (cons (list pos r "tier2" t2) acc)))
         ((and v2-p fp-p)
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
            (cons (list pos r "boxed" nil) acc)))
         ((and (not v2-p) (or fp-p simd-p) (fx< fi fcap))
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 ei
            (cons (list pos r "fp" (xav-t2-fp-reg-name arch fi)) acc)))
         ((and (not v2-p) (or fp-p simd-p))
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 (fx+ ei (if simd-p 2 1))
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) gi (fx+ fi 1) t2 (fx+ ei (if simd-p 2 1))
            (cons (list pos r "extra" (list ei (if simd-p "simd" "fp"))) acc)))
         ((fx< gi gcap)
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) (fx+ gi 1) fi t2 ei
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) (fx+ gi 1) fi t2 ei
            (cons (list pos r "gpr" gi) acc)))
+        (fstk-p
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) (fx+ gi 1) fi (fx+ t2 1) ei
+           (cons (list pos r "tier2" t2) acc)))
         (t
-         (xav-t2-recompute-loop arch v2-p gcap fcap (cdr reps) (fx+ pos 1) (fx+ gi 1) fi t2 (fx+ ei 1)
+         (xav-t2-recompute-loop arch v2-p fstk-p gcap fcap (cdr reps) (fx+ pos 1) (fx+ gi 1) fi t2 (fx+ ei 1)
            (cons (list pos r "extra" (list ei "gpr")) acc)))))))
 
 ;; Compare two representation S-expressions (handles atoms and `(vec ...)` lists).
@@ -228,16 +238,18 @@
     (let ((p (car ps)))
       (xav-t2-param-reps (cdr ps) (cons (if (and (pairp p) (pairp (cdr p))) (nth 1 p) "val") acc)))))
 
-;; Derive convention list (`(raw-f64-v2 raw-mv)` / `(raw-f64-v2)` / `(raw-mv)` / `'legacy`) from AIR-L function attrs.
+;; Derive convention list (`(fs-stack ...)` / `(raw-f64-v2 raw-mv)` / `(raw-f64-v2)` / `(raw-mv)` / `'legacy`) from AIR-L function attrs.
 (def- xav-t2-air-conv (attrs)
   (let* ((c0 (if (xav-t2-conv-has-p attrs "raw-mv") (list "raw-mv") nil))
-         (c1 (if (xav-t2-conv-has-p attrs "raw-f64-v2") (cons "raw-f64-v2" c0) c0)))
-    (if (null c1) "legacy" c1)))
+         (c1 (if (xav-t2-conv-has-p attrs "raw-f64-v2") (cons "raw-f64-v2" c0) c0))
+         (c2 (if (xav-t2-conv-has-p attrs "fs-stack") (cons "fs-stack" c1) c1)))
+    (if (null c2) "legacy" c2)))
 
-;; True when two convention descriptors represent the exact same subset of `{raw-f64-v2, raw-mv}`.
+;; True when two convention descriptors represent the exact same subset of `{fs-stack, raw-f64-v2, raw-mv}`.
 (def- xav-t2-conv-eq-p (a b) -> bool
   (and (eq (xav-t2-conv-has-p a "raw-f64-v2") (xav-t2-conv-has-p b "raw-f64-v2"))
-       (eq (xav-t2-conv-has-p a "raw-mv") (xav-t2-conv-has-p b "raw-mv"))))
+       (eq (xav-t2-conv-has-p a "raw-mv") (xav-t2-conv-has-p b "raw-mv"))
+       (eq (xav-t2-conv-has-p a "fs-stack") (xav-t2-conv-has-p b "fs-stack"))))
 
 ;; Extract destination binding rep types from an AIR-L `=` LHS: either `(v ty)` or `((v1 t1) (v2 t2) ...)`.
 (def- xav-t2-lhs-reps (lhs)
@@ -2425,6 +2437,7 @@
         (let* ((attrs (nth 2 parts))
                (acalls (xav-t2-scan-air-calls arch (nth 3 parts) nil 0 nil)))
           (or (xav-t2-conv-has-p attrs "raw-f64-v2")
+              (xav-t2-conv-has-p attrs "fs-stack")
               (xav-t2-conv-has-p attrs "raw-mv")
               (pairp (nth 0 acalls))
               (nth 2 acalls)))))))

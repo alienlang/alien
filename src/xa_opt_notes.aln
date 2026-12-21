@@ -385,7 +385,8 @@
 ;; Module AIR-H inline core with explicit `allow-priv-p` control (round 2 of `xa-air-opt-h-mod-opts` passes `nil`).
 (def xa-air-opt-h-inline-mod-opts-on (hmod allow-priv-p on-p) (if (not (and (pairp hmod) (eq (car hmod) 'air-mod))) (xa-on-ret hmod nil on-p)
     (let* ((funcs (xa-air-mod-funcs hmod)) (mattrs (xa-air-mod-attrs hmod)) (compact-p (xa-air-opt-h-any-compact-p funcs))
-           (dk (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))) (if compact-p
+           (dk0 (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
+           (dk (if (xa-air-v-has-attr-p mattrs "freestanding") (put dk0 'fs-cap32 t) dk0))) (if compact-p
         (let* ((sr (xa-air-sroa-clo-fns-on funcs dk on-p)) (nfuns (xa-air-opt-h-mv-stamp-fns-dk (xa-on-v sr on-p) dk))
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (if on-p (xa-on-cat (xa-on-e sr on-p) (xa-on-wasm-compact-ipa-notes funcs nil)) nil) on-p))
@@ -421,7 +422,7 @@
 (def xa-obj-prep-lmod-fpc-pre-on (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract cmod0-pre on-p) (!io !fs-ro !try !jit)
   (let* ((fs-p (and (pairp o2) (eq (car o2) 'fs))) (o2-real (if fs-p (cdr o2) o2)) (o0-p (eq o2-real 'o0))
          (cmod0a (if (not (null cmod0-pre)) cmod0-pre
-                   (let ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
+                   (let ((mt-opts (xa-mt-opts-mk-cli (if fs-p (xa-tgt-with-fs-flag td) td) t lib-p pfx minos sdk (xa-be-a64-cli-lse-p))))
                      (xa-xao-cmod-fp-contract-mode
                        (xa-air-prep-cmod-mt-otel forms caps-str shk (if o0-p nil o2-real) contracts tc-mode mt-opts allow-stash (xa-cli-otel-p))
                        fp-contract))))
