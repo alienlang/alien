@@ -1,9 +1,9 @@
-;;; lib/deflate_l1.aln -- Pure L2-hot 0-BCE L1 DEFLATE encoder with O(1) 2-instruction distance LUT & branchless unified tokens
+;;; lib/deflate_l1.aln -- Pure L2-hot 0-BCE L1 DEFLATE encoder with 32B inline u64-xor, O(1) distance LUT & branchless tokens
 ;;; Used internally by lib/deflate_enc.aln. 100% pure (--caps none --strict-types), O(1) Wasm32 stack.
 ;;;
 ;;; Sparse streams (l1-repeat-hits < 8): 18 KiB workspace (4608 i32s), direct 64 KiB raw-Huffman blocks (zero hash table!).
-;;; Compressible streams (l1-repeat-hits >= 8): 277 KiB workspace (70916 i32s, ALL table offsets K <= 65536 for lut-bce!):
-;;;   w[0..15]       : control (0=i, 1=ns)
+;;; Compressible streams (l1-repeat-hits >= 8): 277 KiB workspace (70916 i32s, ALL table offsets K <= 38148 <= 65536 for lut-bce!):
+;;;   w[0..15]       : control (0=i, 1=ns, 2=d)
 ;;;   w[16..4607]    : deflate_huff planner & code tables
 ;;;   w[4608..37375] : 32768 unified branchless tokens (128 KiB, K=4608)
 ;;;   w[37376..37634]: 259-entry len_tok LUT ((li-255)<<23 | lex<<18, K=37376)
@@ -101,13 +101,23 @@
            (tail (h/tvec->str o1 wr)))
       (if (null chunks) tail (bytes-concat (reverse (cons tail chunks))))))
 
-  ;; Emits trailing literals over the final < 16 bytes of a match block into w[4608..] in unified branchless format.
+  ;; Emits trailing literals over the final < 32 bytes of a match block into w[4608..] in unified branchless format.
   (def- scan-l1-tail ((s str) (n i64) (w !i32-vec) (i i64) (ns i64)) -> !i32-vec
     (if (or (fx>= ns 32766) (fx>= i n))
       (i32-vec-set (i32-vec-set w 0 i) 1 ns)
       (scan-l1-tail s n (i32-vec-set w (fx+ 4608 (fxand ns 32767)) (utok-lit (byte s i))) (fx+ i 1) (fx+ ns 1))))
 
-  ;; Ultra-compact 5-param call-free NOGC-leaf L1 scanner: 1-load u64-xor at offset 0 (4..15B inline), 32K 5B hash, 2-insn dist LUT.
+  ;; Inline emit + tail-recurse for 8..31B matches inside scan-l1-leaf (inserts i+1 and nx-2).
+  (defmacro emit-med-match (s w1 w64 i ns lim d bl-expr)
+    `(let* ((__bl ,bl-expr) (__nx (fx+ ,i __bl))
+            ((__w2 !i32-vec) (i32-vec-set ,w1 (fx+ 4608 (fxand ,ns 32767)) (pack-match-tok ,w1 __bl ,d)))
+            ((__w3 !i32-vec) (i32-vec-set __w2 (h5-idx (u64-shr ,w64 8)) (fxand (fx+ ,i 2) 134217727)))
+            ((__w4 !i32-vec) (if (fx< __nx ,lim)
+                               (i32-vec-set __w3 (h5-idx (bytes-u64-at ,s (fx- __nx 2))) (fxand (fx- __nx 1) 134217727))
+                               __w3)))
+       (scan-l1-leaf ,s __w4 __nx (fx+ ,ns 1) ,lim)))
+
+  ;; Ultra-compact 5-param call-free NOGC-leaf L1 scanner: 32K 5B hash (128 KiB L2-hot), 4..31B inline u64-xor.
   (def- scan-l1-leaf ((s str) (w !i32-vec) (i i64) (ns i64) (lim i64)) -> !i32-vec
     (if (or (fx< i 0) (fx>= i lim) (fx>= ns 32732))
       (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 0)
@@ -121,8 +131,7 @@
           (let ((x0 (u64-xor (bytes-u64-at s p) w64)))
             (if (u64= (u64-and x0 4294967295) 0)
               (if (not (u64= x0 0))
-                (let* ((bl (fxshr (i64-ctz x0) 3))
-                       (nx (fx+ i bl))
+                (let* ((bl (fxshr (i64-ctz x0) 3)) (nx (fx+ i bl))
                        ((w2 !i32-vec) (i32-vec-set w1 (fx+ 4608 (fxand ns 32767)) (pack-match-tok w1 bl d)))
                        ((w3 !i32-vec) (i32-vec-set w2 (h5-idx (u64-shr w64 8)) (fxand (fx+ i 2) 134217727)))
                        ((w4 !i32-vec) (if (and (fx>= bl 6) (fx< nx lim))
@@ -131,29 +140,28 @@
                   (scan-l1-leaf s w4 nx (fx+ ns 1) lim))
                 (let ((x1 (u64-xor (bytes-u64-at s (fx+ p 8)) (bytes-u64-at s (fx+ i 8)))))
                   (if (not (u64= x1 0))
-                    (let* ((bl (fx+ 8 (fxshr (i64-ctz x1) 3)))
-                           (nx (fx+ i bl))
-                           ((w2 !i32-vec) (i32-vec-set w1 (fx+ 4608 (fxand ns 32767)) (pack-match-tok w1 bl d)))
-                           ((w3 !i32-vec) (i32-vec-set w2 (h5-idx (u64-shr w64 8)) (fxand (fx+ i 2) 134217727)))
-                           ((w4 !i32-vec) (if (fx< nx lim)
-                                            (i32-vec-set w3 (h5-idx (bytes-u64-at s (fx- nx 2))) (fxand (fx- nx 1) 134217727))
-                                            w3)))
-                      (scan-l1-leaf s w4 nx (fx+ ns 1) lim))
-                    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w1 (h5-idx (u64-shr w64 8)) (fxand (fx+ i 2) 134217727)) 0 i) 1 ns) 2 d))))
+                    (emit-med-match s w1 w64 i ns lim d (fx+ 8 (fxshr (i64-ctz x1) 3)))
+                    (let ((x2 (u64-xor (bytes-u64-at s (fx+ p 16)) (bytes-u64-at s (fx+ i 16)))))
+                      (if (not (u64= x2 0))
+                        (emit-med-match s w1 w64 i ns lim d (fx+ 16 (fxshr (i64-ctz x2) 3)))
+                        (let ((x3 (u64-xor (bytes-u64-at s (fx+ p 24)) (bytes-u64-at s (fx+ i 24)))))
+                          (if (not (u64= x3 0))
+                            (emit-med-match s w1 w64 i ns lim d (fx+ 24 (fxshr (i64-ctz x3) 3)))
+                            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w1 (h5-idx (u64-shr w64 8)) (fxand (fx+ i 2) 134217727)) 0 i) 1 ns) 2 d))))))))
               (scan-l1-leaf s (i32-vec-set w1 (fx+ 4608 (fxand ns 32767)) (utok-lit (u64-fx w64 255))) (fx+ i 1) (fx+ ns 1) lim)))
           (scan-l1-leaf s (i32-vec-set w1 (fx+ 4608 (fxand ns 32767)) (utok-lit (u64-fx w64 255))) (fx+ i 1) (fx+ ns 1) lim)))))
 
-  ;; Drives call-free scan-l1-leaf across one block, extending >= 16B matches out of line via h/match-len.
+  ;; Drives call-free scan-l1-leaf across one block, extending >= 32B matches out of line via 0-BCE h/match-len.
   (def- scan-l1-match ((s str) (w !i32-vec) (i i64) (ns i64) (n i64)) -> !i32-vec
-    (let* ((lim (fx- (len s) 16))
+    (let* ((lim (fx- (len s) 32))
            ((w1 !i32-vec) (scan-l1-leaf s w i ns lim))
            (i1 (i32-vec-ref w1 0)) (ns1 (i32-vec-ref w1 1)) (d (i32-vec-ref w1 2)))
       (if (fx= d 0)
         (if (and (fx< ns1 32732) (fx< i1 n)) (scan-l1-tail s n w1 i1 ns1) w1)
-        (let* ((bl (h/match-len s (fx- i1 d) i1 16 (h/imin (fx- n i1) 258)))
+        (let* ((bl (h/match-len s (fx- i1 d) i1 32 (h/imin (fx- n i1) 258)))
                (nx (fx+ i1 bl))
                ((w2 !i32-vec) (i32-vec-set w1 (fx+ 4608 (fxand ns1 32767)) (pack-match-tok w1 bl d)))
-               ((w3 !i32-vec) (if (and (fx<= bl 28) (fx< (fx- nx 2) lim))
+               ((w3 !i32-vec) (if (fx< (fx- nx 2) lim)
                                 (i32-vec-set w2 (h5-idx (bytes-u64-at s (fx- nx 2))) (fxand (fx- nx 1) 134217727))
                                 w2)))
           (scan-l1-match s w3 nx (fx+ ns1 1) n)))))
