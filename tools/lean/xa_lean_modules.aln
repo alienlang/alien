@@ -1,3 +1,9 @@
+;; True for the 9 `i64`/`i32`/`u8` make/ref/set ops eligible for law-free partial-correctness AVal extraction (`--aval-partial-vecs`).
+(def- xal-partial-vec-op-p (hd)
+  (or (eq hd 'i64-vec-make) (eq hd 'i64-vec-ref) (eq hd 'i64-vec-set)
+      (eq hd 'i32-vec-make) (eq hd 'i32-vec-ref) (eq hd 'i32-vec-set)
+      (eq hd 'u8-vec-make) (eq hd 'u8-vec-ref) (eq hd 'u8-vec-set)))
+
 ;; Recursively verifies that every typed-vector op (`i64`/`i32`/`u8`/`f32`) has provable bounds, ranges, or matching lengths.
 (def xal-check-i64vec-expr (expr vt fn-name vmap)
   (cond
@@ -63,6 +69,8 @@
               ((null (car ra)) ra)
               ((and (xal-proper-list-p args) (xal-vec-safe-p hd args vt))
                (cons t nil))
+              ((and (get vt 20) (xal-partial-vec-op-p hd))
+               (cons t nil))
               (t
                (cons nil (cat "Lean verify error: unsafe " (str hd) " in " fn-name
                               " (missing provable bounds, range, or matching length guard)"))))))
@@ -126,7 +134,7 @@
       (cdr res))))
 
 ;; Runs the typed-vector soundness audit across every pure function's preconditions, body, postconditions, and measures.
-(def- xal-check-i64vec-defuns-loop (defuns smap dmap vmap fn-vlens)
+(def- xal-check-i64vec-defuns-loop (defuns smap dmap vmap fn-vlens partial-vecs)
   (if (null defuns)
     (cons t nil)
     (let* ((d (car defuns))
@@ -136,7 +144,7 @@
            (decs (at d 8))
            (stk (xal-rev-append reqs (xal-rev-append ens (xal-rev-append decs body)))))
       (if (not (xal-has-vec-safe-op-loop stk))
-        (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens)
+        (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens partial-vecs)
         (let* ((nm (str (at d 0)))
                (params (at d 1))
                (ptypes (at d 3))
@@ -149,14 +157,18 @@
                (vt0a (xal-bind-i64-params-only params ptypes (map) smap1 dmap1 allow-big))
                (vt0 (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens))))
           (xal-let-ok ((vt (xal-check-i64vec-reqs reqs vt0 nm vmap))
-                       (rb (xal-check-i64vec-list body vt nm vmap))
+                       (rb (xal-check-i64vec-list body (if partial-vecs (put vt 20 t) vt) nm vmap))
                        (re (xal-check-i64vec-list ens vt nm vmap))
                        (rd (xal-check-i64vec-list decs vt nm vmap)))
-            (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens)))))))
+            (xal-check-i64vec-defuns-loop (cdr defuns) smap dmap vmap fn-vlens partial-vecs)))))))
 
 ;; Entry point running the typed-vector soundness audit across all pure functions with verified return-length propagation.
+(def xal-check-i64vec-defuns-opts (defuns smap dmap vmap partial-vecs)
+  (xal-check-i64vec-defuns-loop defuns smap dmap vmap (xal-collect-defun-ret-vlens defuns smap dmap (map)) partial-vecs))
+
+;; Entry point running the typed-vector soundness audit across all pure functions (strict mode).
 (def xal-check-i64vec-defuns (defuns smap dmap vmap)
-  (xal-check-i64vec-defuns-loop defuns smap dmap vmap (xal-collect-defun-ret-vlens defuns smap dmap (map))))
+  (xal-check-i64vec-defuns-opts defuns smap dmap vmap nil))
 
 ;; Verify typed-vector safety across both sides of every parsed `law`, `bidi-law`, or `verify-theorem`.
 (def xal-check-i64vec-laws (laws vmap)
@@ -173,16 +185,23 @@
     (xal-let-ok ((r (xal-check-i64vec-expr (car top-other) (map) "top-level" vmap)))
       (xal-check-i64vec-top-other (cdr top-other) vmap))))
 
-;; Run typed-vector safety verification across pre-parsed defuns, laws, and (when vector-safe ops appear) other top-level expressions.
-(def xal-check-i64vec-parsed (defuns laws top-other tenv)
+;; Run typed-vector safety verification across pre-parsed defuns, laws, and top-level expressions.
+;; When `partial-vecs` is true and `laws` is empty, static bounds checks are waived only for the 9
+;; partial-correctness `i64`/`i32`/`u8` make/ref/set ops in defun bodies (`requires`/`ensures`/`decreases`, `vecx`, and all other ops remain audited).
+(def xal-check-i64vec-parsed-opts (defuns laws top-other tenv partial-vecs)
   (let* ((smap (xal-tenv-smap tenv))
          (dmap (xal-tenv-dmap tenv))
-         (vmap (xal-tenv-vmap tenv)))
-    (xal-let-ok ((rd (xal-check-i64vec-defuns defuns smap dmap vmap))
+         (vmap (xal-tenv-vmap tenv))
+         (allow-p (and partial-vecs (null laws))))
+    (xal-let-ok ((rd (xal-check-i64vec-defuns-opts defuns smap dmap vmap allow-p))
                  (rl (if (null laws) (cons t nil) (xal-check-i64vec-laws laws vmap))))
       (if (or (null top-other) (not (xal-has-vec-safe-op-loop top-other)))
         (cons t nil)
         (xal-check-i64vec-top-other top-other vmap)))))
+
+;; Run typed-vector safety verification in strict mode.
+(def xal-check-i64vec-parsed (defuns laws top-other tenv)
+  (xal-check-i64vec-parsed-opts defuns laws top-other tenv nil))
 
 ;;; Wave-T11 exact `int` / numeric `num` fail-closed audit.
 ;;; An `int` is an exact arbitrary-precision integer, so it carries NO fix61 range: the unboxed Int companion
