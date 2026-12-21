@@ -56,6 +56,7 @@
     uipowerlostnotice-cause uipowerlostnotice-terminal UiSpeakerMixOut make-uispeakermixout
     uispeakermixout-p uispeakermixout-broker uispeakermixout-period-id uispeakermixout-pcm
     os-media-permit-encode-aoscp1 os-media-permit-read-valid-p blank-permit os-media-broker-new
+    mb-set mb-upd ms-upd hw-upd
     find-sensor-session os-media-indicator-on-p os-media-required-indicators revoke-permit
     os-media-revoke-all-permits)
 
@@ -63,7 +64,6 @@
   (import os_access :as acc)
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
-  (import os_display :as disp)
   (import audio_pcm :as pcm)
 
   ;; Session states (Section 4.1).
@@ -386,14 +386,55 @@
                         0 (fx+ (capturepermit-revocation-gen p) 1) nil 0 (capturepermit-fence-gen p)
                         (fx+ (capturepermit-seqlock p) 2)))
 
+  ;; Single-source 12-field UiMediaBroker field patcher (tags 0..10) eliminating duplicate constructor codegen.
+  (def mb-set ((mb UiMediaBroker) (k i64) (v any)) -> UiMediaBroker
+    (make-uimediabroker
+      (uimediabroker-boot-id mb)
+      (if (fx= k 0) v (uimediabroker-display-epoch mb))
+      (if (fx= k 1) v (uimediabroker-next-sess-id mb))
+      (if (fx= k 2) v (uimediabroker-next-cmd-id mb))
+      (if (fx= k 3) v (uimediabroker-next-item-id mb))
+      (if (fx= k 4) v (uimediabroker-next-enable-ep mb))
+      (if (fx= k 5) v (uimediabroker-sessions mb))
+      (if (fx= k 6) v (uimediabroker-sensors mb))
+      (if (fx= k 7) v (uimediabroker-permits mb))
+      (if (fx= k 8) v (uimediabroker-queues mb))
+      (if (fx= k 9) v (uimediabroker-dma-frozen mb))
+      (if (fx= k 10) v (uimediabroker-speaker mb))))
+
+  ;; Shared broker updater replacing sessions/sensors/permits/queues maps cleanly.
+  (def mb-upd ((mb UiMediaBroker) (sm (map i64 MediaSession)) (sns (map i64 SensorHwState))
+               (pm (map i64 CapturePermit)) (qm (map i64 (list UiMediaSample)))) -> UiMediaBroker
+    (make-uimediabroker
+      (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
+      (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
+      (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
+      sm sns pm qm (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb)))
+
+  ;; Shared 28-field MediaSession state updater eliminating repeated immutable-field copies.
+  (def ms-upd ((s MediaSession) (dep i64) (st i64) (sst i64) (pe i64) (cid i64) (oam i64)
+               (resv (vec i64)) (prev i64) (deliv bool) (ero bool)) -> MediaSession
+    (make-mediasession
+      (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s) dep
+      (mediasession-owner-boot s) (mediasession-owner-dom s) (mediasession-owner-gen s)
+      (mediasession-cap-slot s) (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
+      (mediasession-egress-epoch s) (mediasession-sink-mask s) (mediasession-lease-exp s)
+      st sst pe cid (mediasession-ind-seq s) (mediasession-last-capture-ms s) oam
+      (mediasession-stills-reservable s) resv (mediasession-blocks-left s) prev deliv
+      (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) ero))
+
+  ;; Shared 16-field SensorHwState updater eliminating repeated immutable-field copies.
+  (def hw-upd ((hw SensorHwState) (st i64) (pe i64) (cid i64) (oam i64) (q bool) (bo bool)
+               (lseq i64) (lgap bool) (rgen i64) (lon bool)) -> SensorHwState
+    (make-sensorhwstate
+      (sensorhwstate-sensor hw) st pe cid (sensorhwstate-last-capture-ms hw) oam q bo
+      lseq lgap rgen (sensorhwstate-led-class hw) lon
+      (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
+      (sensorhwstate-pending-acqs hw)))
+
   ;; Revoke all capture permits synchronously under PermitLock (election, LOCKING, display restart).
   (def os-media-revoke-all-permits ((mb UiMediaBroker)) -> UiMediaBroker
     (let* ((pm (uimediabroker-permits mb))
            (pm1 (put pm (SENSOR-CAMERA) (revoke-permit (get pm (SENSOR-CAMERA)))))
            (pm2 (put pm1 (SENSOR-MIC) (revoke-permit (get pm1 (SENSOR-MIC))))))
-      (make-uimediabroker (uimediabroker-boot-id mb) (uimediabroker-display-epoch mb)
-                          (uimediabroker-next-sess-id mb) (uimediabroker-next-cmd-id mb)
-                          (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
-                          (uimediabroker-sessions mb) (uimediabroker-sensors mb) pm2
-                          (uimediabroker-queues mb) (uimediabroker-dma-frozen mb)
-                          (uimediabroker-speaker mb)))))
+      (mb-set mb 7 pm2))))

@@ -64,13 +64,13 @@
     uikernelstate-effects uikernelstate-pending-draw-id uikernelstate-pending-draw-written
     uikernelstate-pending-draw-settled uikernelstate-recompose-needed uikernelstate-is-hw
     uikernelstate-takeover-qual uikernelstate-fs-catalog
-    ep-key resv-key q-key st-upd st-upd-io st-upd-meta st-set-fs st-set-wm st-set-effects st-set-draw
+    ep-key resv-key q-key st-set-f st-set-clocks st-set-pub st-upd st-upd-io st-upd-meta st-set-fs st-set-wm st-set-effects st-set-draw
     st-set-media st-set-ledger st-set-resvs st-set-preps st-set-outbound st-set-display st-set-gestures
-    st-with-sa prep-with-state resv-with-flags clear-secure-mode-if-idle comm-err ok-out
-    m-i64 m-str vec4-i64-p pcm-typed-p decode-bool-arg sub-rev-handle-base
+    st-with-sa foc-bump foc-set-sec rev-list-to-vec prep-with-state resv-with-flags clear-secure-mode-if-idle comm-err ok-out
+    m-i64 m-str in-pipe-set-p args-fx-p vec4-i64-p pcm-typed-p decode-bool-arg sub-rev-handle-base
     pause-all-media reset-all-queues serialize-events count-outbound-loop
     supervised-tab-ok-p parent-input-mask live-cap-target check-live-cap check-live-egress
-    host-ingress-ops bg-delegated-op-p os-ui-svc-routing-inventory os-ui-svc-permanent-confinement-ok-p
+    host-ingress-ops host-ingress-op-p bg-delegated-op-p os-ui-svc-routing-inventory os-ui-svc-permanent-confinement-ok-p
     os-ui-svc-op-allowed-p os-ui-svc-interim-delegated-ok-p os-ui-svc-egress-gate-p
     os-ui-svc-resolve-principal-dom)
 
@@ -80,12 +80,14 @@
   (import os_ui_access :as ui)
   (import os_ui_caps :as caps)
   (import os_ui_profiles :as prof)
-  (import os_display :as disp)
+  (import os_display_scene :as disp)
+  (import os_display_commit :as dcm)
   (import os_input :as inp)
   (import os_wm :as wm)
   (import os_shell :as sh)
-  (import os_consent :as con)
-  (import os_media :as med)
+  (import os_consent_state :as con)
+  (import os_media_state :as med)
+  (import os_media_session :as mses)
   (import audio_pcm :as pcm)
 
   ;; Profile bits and outcome tags.
@@ -164,7 +166,7 @@
     (boot-id i64) (display-epoch i64) (now-ms i64) (watchdog-ms i64) (wall-ms i64) (watchdog-wall-ms i64)
     (page-visible bool) (pres-facts UiPresFacts)
     (rows (map i64 prof/UiDomRow)) (domains (map i64 acc/DomainState)) (egress-epochs (map i64 i64))
-    (caps caps/UiCapTable) (display disp/UiDisplay) (ring disp/UiSceneRing) (wm wm/UiWm) (shell sh/UiShell)
+    (caps caps/UiCapTable) (display disp/UiDisplay) (ring dcm/UiSceneRing) (wm wm/UiWm) (shell sh/UiShell)
     (ledger con/UiConsentLedger) (media med/UiMediaBroker) (focus KernelFocusRecord)
     (queues (map str inp/UiQueue)) (gestures inp/UiGestures)
     (pub-slots (map i64 DisplayCopySlot)) (pubs (map i64 SurfacePublication)) (pub-ver-seq (map i64 i64))
@@ -182,6 +184,47 @@
   (def resv-key ((dom i64) (gen i64) (h i64)) -> str (cat (str dom) ":" (str gen) ":" (str h)))
   ;; Input queue key "dom:gen:surface_id" (prevents respawned generation reading old instance's keys).
   (def q-key ((dom i64) (gen i64) (sid i64)) -> str (cat (str dom) ":" (str gen) ":" (str sid)))
+  ;; Single-source 43-field UiKernelState field patcher eliminating duplicate constructor codegen.
+  (def st-set-f ((st UiKernelState) (k i64) (v any)) -> UiKernelState
+    (make-uikernelstate
+      (uikernelstate-boot-id st) (uikernelstate-display-epoch st)
+      (if (fx= k 30) (vec-ref v 0) (uikernelstate-now-ms st))
+      (if (fx= k 30) (vec-ref v 1) (uikernelstate-watchdog-ms st))
+      (if (fx= k 30) (vec-ref v 2) (uikernelstate-wall-ms st))
+      (if (fx= k 30) (vec-ref v 3) (uikernelstate-watchdog-wall-ms st))
+      (if (fx= k 27) v (uikernelstate-page-visible st))
+      (if (fx= k 28) v (uikernelstate-pres-facts st))
+      (if (fx= k 9) v (uikernelstate-rows st)) (if (fx= k 10) v (uikernelstate-domains st))
+      (if (fx= k 26) v (uikernelstate-egress-epochs st)) (if (fx= k 0) v (uikernelstate-caps st))
+      (if (fx= k 1) v (uikernelstate-display st)) (uikernelstate-ring st)
+      (if (or (fx= k 2) (fx= k 15)) v (uikernelstate-wm st)) (uikernelstate-shell st)
+      (if (fx= k 3) v (uikernelstate-ledger st)) (if (fx= k 4) v (uikernelstate-media st))
+      (if (fx= k 5) v (uikernelstate-focus st)) (if (fx= k 19) v (uikernelstate-queues st))
+      (if (fx= k 6) v (uikernelstate-gestures st))
+      (if (fx= k 21) (vec-ref v 0) (uikernelstate-pub-slots st))
+      (if (fx= k 21) (vec-ref v 1) (uikernelstate-pubs st))
+      (if (fx= k 21) (vec-ref v 2) (uikernelstate-pub-ver-seq st))
+      (if (fx= k 17) v (uikernelstate-reservations st)) (if (fx= k 24) v (uikernelstate-next-ep-resv st))
+      (cond ((fx= k 21) (vec-ref v 3)) ((fx= k 18) v) (t (uikernelstate-outbound st)))
+      (if (fx= k 25) v (uikernelstate-preps st))
+      (if (fx= k 12) v (uikernelstate-tile-jobs st)) (if (fx= k 13) v (uikernelstate-tile-resident st))
+      (if (fx= k 7) v (uikernelstate-inspector-grants st))
+      (cond ((fx= k 21) (vec-ref v 4)) ((fx= k 20) v) (t (uikernelstate-next-id st)))
+      (if (fx= k 11) v (uikernelstate-dom-names st)) (uikernelstate-op-gens st)
+      (if (fx= k 29) v (uikernelstate-ref-state st)) (if (fx= k 16) v (uikernelstate-effects st))
+      (cond ((fx= k 34) (vec-ref v 0)) ((fx= k 8) v) (t (uikernelstate-pending-draw-id st)))
+      (cond ((fx= k 34) (vec-ref v 1)) ((fx= k 8) nil) (t (uikernelstate-pending-draw-written st)))
+      (cond ((fx= k 34) (vec-ref v 2)) ((fx= k 8) nil) (t (uikernelstate-pending-draw-settled st)))
+      (cond ((fx= k 34) (vec-ref v 3)) ((fx= k 15) t) (t (uikernelstate-recompose-needed st)))
+      (uikernelstate-is-hw st) (uikernelstate-takeover-qual st)
+      (if (fx= k 14) v (uikernelstate-fs-catalog st))))
+  ;; Grouped single-UiKernelState-allocation clock updater for the per-request watchdog prelude and set-time hot path.
+  (def st-set-clocks ((st UiKernelState) (now i64) (wd i64) (wall i64) (wdw i64)) -> UiKernelState
+    (st-set-f st 30 (vec now wd wall wdw)))
+  ;; Grouped single-UiKernelState-allocation publication updater for pub-init, pub-commit, and pub-destroy.
+  (def st-set-pub ((st UiKernelState) (ps (map i64 DisplayCopySlot)) (pubs (map i64 SurfacePublication))
+                   (pvs (map i64 i64)) (ob (map i64 UiOutboundMove)) (nid i64)) -> UiKernelState
+    (st-set-f st 21 (vec ps pubs pvs ob nid)))
   ;; Compact helper updating UiKernelState core maps/substates.
   (def st-upd ((st UiKernelState) (doms (map i64 acc/DomainState)) (ct caps/UiCapTable) (d disp/UiDisplay) (lg con/UiConsentLedger) (mb med/UiMediaBroker) (foc KernelFocusRecord) (qs (map str inp/UiQueue)) (gs inp/UiGestures) (nid i64)) -> UiKernelState
     (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) doms (uikernelstate-egress-epochs st) ct d (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) lg mb foc qs gs (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) nid (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
@@ -192,23 +235,18 @@
   (def st-upd-meta ((st UiKernelState) (now i64) (wd i64) (wall i64) (wdw i64) (vis bool) (pf UiPresFacts) (eg (map i64 i64)) (ig (map i64 UiInspectorGrant)) (nid i64) (rst any) (effs (list (map str any))) (pdid i64) (pdw bool) (pds bool) (rec bool)) -> UiKernelState
     (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) now wd wall wdw vis pf (uikernelstate-rows st) (uikernelstate-domains st) eg (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) ig nid (uikernelstate-dom-names st) (uikernelstate-op-gens st) rst effs pdid pdw pds rec (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
   ;; Helper replacing kernel-authoritative fs-catalog map.
-  (def st-set-fs ((st UiKernelState) (fm (map str any))) -> UiKernelState
-    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) (uikernelstate-domains st) (uikernelstate-egress-epochs st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) (uikernelstate-wm st) (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st) (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) fm))
+  (def st-set-fs ((st UiKernelState) (fm (map str any))) -> UiKernelState (st-set-f st 14 fm))
   ;; Helper replacing WM state on UiKernelState.
-  (def st-set-wm ((st UiKernelState) (w wm/UiWm)) -> UiKernelState
-    (make-uikernelstate (uikernelstate-boot-id st) (uikernelstate-display-epoch st) (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-rows st) (uikernelstate-domains st) (uikernelstate-egress-epochs st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ring st) w (uikernelstate-shell st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-dom-names st) (uikernelstate-op-gens st) (uikernelstate-ref-state st) (uikernelstate-effects st) (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) t (uikernelstate-is-hw st) (uikernelstate-takeover-qual st) (uikernelstate-fs-catalog st)))
+  (def st-set-wm ((st UiKernelState) (w wm/UiWm)) -> UiKernelState (st-set-f st 15 w))
   ;; One-line helper replacing effects list on UiKernelState.
-  (def st-set-effects ((st UiKernelState) (effs (list (map str any)))) -> UiKernelState
-    (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) effs (uikernelstate-pending-draw-id st) (uikernelstate-pending-draw-written st) (uikernelstate-pending-draw-settled st) (uikernelstate-recompose-needed st)))
-  ;; One-line helper replacing draw tracking flags on UiKernelState.
+  (def st-set-effects ((st UiKernelState) (effs (list (map str any)))) -> UiKernelState (st-set-f st 16 effs))
+  ;; Grouped single-UiKernelState-allocation helper replacing draw tracking flags (pdid, pdw, pds, rec).
   (def st-set-draw ((st UiKernelState) (pdid i64) (pdw bool) (pds bool) (rec bool)) -> UiKernelState
-    (st-upd-meta st (uikernelstate-now-ms st) (uikernelstate-watchdog-ms st) (uikernelstate-wall-ms st) (uikernelstate-watchdog-wall-ms st) (uikernelstate-page-visible st) (uikernelstate-pres-facts st) (uikernelstate-egress-epochs st) (uikernelstate-inspector-grants st) (uikernelstate-next-id st) (uikernelstate-ref-state st) (uikernelstate-effects st) pdid pdw pds rec))
+    (st-set-f st 34 (vec pdid pdw pds rec)))
   ;; One-line helper replacing media broker in UiKernelState.
-  (def st-set-media ((st UiKernelState) (mb med/UiMediaBroker)) -> UiKernelState
-    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ledger st) mb (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+  (def st-set-media ((st UiKernelState) (mb med/UiMediaBroker)) -> UiKernelState (st-set-f st 4 mb))
   ;; One-line helper replacing consent ledger in UiKernelState.
-  (def st-set-ledger ((st UiKernelState) (lg con/UiConsentLedger)) -> UiKernelState
-    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) lg (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+  (def st-set-ledger ((st UiKernelState) (lg con/UiConsentLedger)) -> UiKernelState (st-set-f st 3 lg))
   ;; Compact helper updating UiPreparedDerive state only.
   (def prep-with-state ((p UiPreparedDerive) (st i64)) -> UiPreparedDerive
     (make-uipreparedderive (uipreparedderive-prep-id p) st (uipreparedderive-sender-dom p) (uipreparedderive-sender-gen p) (uipreparedderive-recv-dom p) (uipreparedderive-recv-gen p) (uipreparedderive-parent-handle p) (uipreparedderive-surface-id p) (uipreparedderive-display-epoch p) (uipreparedderive-fence-gen p) (uipreparedderive-snd-hwm p) (uipreparedderive-snd-fhwm p) (uipreparedderive-snd-sinks p) (uipreparedderive-rect p) (uipreparedderive-rights p) (uipreparedderive-in-mask p) (uipreparedderive-lease-exp p) (uipreparedderive-ver-parent p) (uipreparedderive-ver-surface p) (uipreparedderive-ver-recv p)))
@@ -216,31 +254,35 @@
   (def resv-with-flags ((r UiReservation) (cust bool) (bytes str) (cons bool) (scrub bool)) -> UiReservation
     (make-uireservation (uireservation-handle r) (uireservation-move-id r) (uireservation-dom r) (uireservation-gen r) (uireservation-purpose r) (uireservation-cap-handle r) (uireservation-target-id r) (uireservation-target-ep r) (uireservation-seq r) (uireservation-len r) (uireservation-display-epoch r) (uireservation-created-ms r) cust bytes cons scrub (uireservation-cfg-seq r) (uireservation-w r) (uireservation-h r)))
   ;; One-line helper replacing reservations map in UiKernelState.
-  (def st-set-resvs ((st UiKernelState) (rm (map str UiReservation))) -> UiKernelState
-    (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) rm (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-next-id st)))
+  (def st-set-resvs ((st UiKernelState) (rm (map str UiReservation))) -> UiKernelState (st-set-f st 17 rm))
   ;; One-line helper replacing prepared derivations map and next-id in UiKernelState.
   (def st-set-preps ((st UiKernelState) (pm (map i64 UiPreparedDerive)) (nid i64)) -> UiKernelState
-    (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) (uikernelstate-outbound st) pm (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) nid))
+    (st-set-f (st-set-f st 25 pm) 20 nid))
   ;; One-line helper replacing outbound moves map in UiKernelState.
-  (def st-set-outbound ((st UiKernelState) (ob (map i64 UiOutboundMove))) -> UiKernelState
-    (st-upd-io st (uikernelstate-pub-slots st) (uikernelstate-pubs st) (uikernelstate-pub-ver-seq st) (uikernelstate-reservations st) (uikernelstate-next-ep-resv st) ob (uikernelstate-preps st) (uikernelstate-tile-jobs st) (uikernelstate-tile-resident st) (uikernelstate-next-id st)))
+  (def st-set-outbound ((st UiKernelState) (ob (map i64 UiOutboundMove))) -> UiKernelState (st-set-f st 18 ob))
   ;; One-line helper replacing display state in UiKernelState.
-  (def st-set-display ((st UiKernelState) (d disp/UiDisplay)) -> UiKernelState
-    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) d (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) (uikernelstate-gestures st) (uikernelstate-next-id st)))
+  (def st-set-display ((st UiKernelState) (d disp/UiDisplay)) -> UiKernelState (st-set-f st 1 d))
   ;; Helper replacing gestures ring on UiKernelState.
-  (def st-set-gestures ((st UiKernelState) (gs inp/UiGestures)) -> UiKernelState
-    (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st) (uikernelstate-ledger st) (uikernelstate-media st) (uikernelstate-focus st) (uikernelstate-queues st) gs (uikernelstate-next-id st)))
+  (def st-set-gestures ((st UiKernelState) (gs inp/UiGestures)) -> UiKernelState (st-set-f st 6 gs))
   ;; Update ScanoutAuthority inside UiKernelState cleanly.
   (def st-with-sa ((st UiKernelState) (sa con/ScanoutAuthority)) -> UiKernelState
-    (let* ((lg (uikernelstate-ledger st))
-           (lg1 (con/make-uiconsentledger (con/uiconsentledger-boot-id lg) (con/uiconsentledger-display-epoch lg)
-                  (con/uiconsentledger-cooldown-base-ms lg) (con/uiconsentledger-next-consent-id lg)
-                  (con/uiconsentledger-next-ticket-id lg) (con/uiconsentledger-next-receipt-id lg)
-                  (con/uiconsentledger-next-owner-handle lg) (con/uiconsentledger-next-ep-handles lg) (con/uiconsentledger-active lg) (con/uiconsentledger-tiles lg)
-                  (con/uiconsentledger-selected-tile lg) (con/uiconsentledger-tickets lg) (con/uiconsentledger-outcomes lg) (con/uiconsentledger-receipts lg)
-                  (con/uiconsentledger-history lg) (con/uiconsentledger-cooldowns lg) (con/uiconsentledger-streaks lg) (con/uiconsentledger-recent-admits lg)
-                  (con/uiconsentledger-owner-handles lg) (con/uiconsentledger-req-handles lg) sa)))
-      (st-set-ledger st lg1)))
+    (st-set-ledger st (con/lg-set (uikernelstate-ledger st) 4 sa)))
+  ;; Fill a pre-sized affine vector backwards from a reversed list in O(n) and O(1) stack.
+  (def- rev-list-to-vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-list-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+  ;; Materialize a reversed list into a forward-ordered flat vector in one allocation.
+  (def rev-list-to-vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec)
+      (let ((n (len xs)))
+        (rev-list-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
+  ;; Shared KernelFocusRecord updater advancing focus_epoch and route_ver in one place.
+  (def foc-bump ((foc KernelFocusRecord) (dom i64) (gen i64) (surf i64) (sep i64) (aeg i64) (sm i64)) -> KernelFocusRecord
+    (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc) (fx+ (kernelfocusrecord-focus-epoch foc) 1)
+                            dom gen surf sep (fx+ (kernelfocusrecord-route-ver foc) 1) aeg sm))
+  ;; Bump focus_epoch/route_ver while changing only secure-mode (preserving dom/gen/surface/aeg).
+  (def foc-set-sec ((foc KernelFocusRecord) (sm i64)) -> KernelFocusRecord
+    (foc-bump foc (kernelfocusrecord-dom foc) (kernelfocusrecord-gen foc) (kernelfocusrecord-surface foc)
+              (kernelfocusrecord-surf-epoch foc) (kernelfocusrecord-accepted-evidence-gen foc) sm))
   ;; Clear secure-mode to 0 (bumping focus-epoch and route-ver) when unlocked and no active consent remains.
   (def clear-secure-mode-if-idle ((st UiKernelState)) -> UiKernelState
     (let* ((lg (uikernelstate-ledger st))
@@ -249,15 +291,7 @@
       (if (and (fx= (kernelfocusrecord-secure-mode foc) 1)
                (fx= (con/scanoutauthority-lock-state sa) (inp/SESSION-UNLOCKED))
                (null (con/uiconsentledger-active lg)))
-        (let ((foc1 (make-kernelfocusrecord (kernelfocusrecord-display-epoch foc)
-                                            (fx+ (kernelfocusrecord-focus-epoch foc) 1)
-                                            (kernelfocusrecord-dom foc) (kernelfocusrecord-gen foc)
-                                            (kernelfocusrecord-surface foc) (kernelfocusrecord-surf-epoch foc)
-                                            (fx+ (kernelfocusrecord-route-ver foc) 1)
-                                            (kernelfocusrecord-accepted-evidence-gen foc) 0)))
-          (st-upd st (uikernelstate-domains st) (uikernelstate-caps st) (uikernelstate-display st)
-                  lg (uikernelstate-media st) foc1 (uikernelstate-queues st)
-                  (uikernelstate-gestures st) (uikernelstate-next-id st)))
+        (st-set-f st 5 (foc-set-sec foc 0))
         st)))
 
   ;; Build a committed error pair from an error string.
@@ -274,8 +308,7 @@
     (if (and (mapp m) (has m k) (stringp (get m k))) (get m k) d))
   ;; True when v is a 4-element vector of fixnums.
   (def vec4-i64-p ((v any)) -> bool
-    (and (vecp v) (fx= (vec-len v) 4) (fixnump (vec-ref v 0)) (fixnump (vec-ref v 1))
-         (fixnump (vec-ref v 2)) (fixnump (vec-ref v 3))))
+    (and (vecp v) (fx= (vec-len v) 4) (args-fx-p v 0 4)))
   ;; True when v is a Pcm struct with fixnum header fields and packed sample vectors.
   (def pcm-typed-p ((v any)) -> bool
     (and (pcm/pcm-p v) (fx= (vec-len v) 10)
@@ -294,7 +327,7 @@
   ;; Pause all active media sessions and collect OFF command effects.
   (def pause-all-media ((ks (list i64)) (mb med/UiMediaBroker) (effs (list (map str any)))) -> (pair med/UiMediaBroker (list (map str any)))
     (if (null ks) (cons mb effs)
-      (let* ((st (med/os-media-pause mb (car ks) nil))
+      (let* ((st (mses/os-media-pause mb (car ks) nil))
              (cid (med/uimediasessionstep-cmd-id st))
              (e1 (if (fx> cid 0) (cons (map "effect" "sensor_power_off" "sess_id" (car ks) "cmd_id" cid) effs) effs)))
         (pause-all-media (cdr ks) (med/uimediasessionstep-broker st) e1))))
@@ -337,58 +370,59 @@
                      (fx= (caps/uicaprecord-owner-gen r) gen))
               (caps/uicaprecord-rights r) 0))))))
 
+  ;; Loop verifying args[i..hi) are all fixnums.
+  (def- args-fx-loop ((args (vec any)) (i i64) (hi i64)) -> bool
+    (cond ((fx>= i hi) t) ((not (fixnump (vec-ref args i))) nil) (t (args-fx-loop args (fx+ i 1) hi))))
+  ;; True iff vec args has length >= hi and every element in [lo, hi) is a fixnum.
+  (def args-fx-p ((args (vec any)) (lo i64) (hi i64)) -> bool
+    (and (fx>= (vec-len args) hi) (args-fx-loop args lo hi)))
+  ;; True iff non-empty pipe-free string tok occurs in pipe-delimited set string "|a|b|...|"
+  ;; (O(1) length bound rejects oversized untrusted tokens before scanning or allocating).
+  (def in-pipe-set-p ((tok str) (set-s str)) -> bool
+    (let ((tl (len tok)))
+      (and (fx> tl 0) (fx<= tl 36) (fx<= (fx+ tl 2) (len set-s))
+           (fx< (string-find tok "|" 0) 0) (fx>= (string-find set-s (cat "|" tok "|") 0) 0))))
+  ;; Split pipe-delimited string "|a|b|...|" into a list of tokens without static cons-chain init code.
+  (def- split-pipe ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((p (string-find s "|" i)))
+        (if (fx< p 0) (reverse (if (fx> n i) (cons (sub s i n) acc) acc))
+          (split-pipe s (fx+ p 1) n (if (fx> p i) (cons (sub s i p) acc) acc))))))
+  ;; Pipe-delimited allowlist of app-facing operations (Section 3.2).
+  (def- ROUTING-INVENTORY-S () -> str
+    "|ui_surface_create|ui_buf_reserve|ui_commit|ui_surface_geometry|ui_surface_reserve_rects|ui_surface_derive|ui_surface_destroy|ui_surface_revoke|ui_configure_ack|ui_object_tile|ui_input_recv|ui_focus_request|ui_consent_request|ui_consent_poll|ui_result_read|ui_tile_export|ui_consent_complete|ui_media_place|ui_media_recv|ui_media_close|ui_audio_play|ui_inspect|ui_inspect_revoke|ui_sys_confirm_request|ui_decode_reply|ui_self_info|ui_clip_write|ui_clip_read|ui_clip_paste_prompt|ui_clip_grant_mint|fs_read|fs_stat|fs_write|fs_list|fs_create|fs_delete|net_request|net_open|net_flow_export|net_poll|net_recv|net_send|net_close|clock_now|sched_yield|")
+  ;; Pipe-delimited host-only ingress operations (Appendix C).
+  (def- HOST-INGRESS-OPS-S () -> str
+    "|ui_host_input|ui_host_input_watermark|ui_host_present|ui_host_sync_draw|ui_host_vblank|ui_host_visibility|ui_host_sensor|ui_host_speaker|ui_host_sak|ui_host_device|")
   ;; Complete closed allowlist of app-facing operations (Section 3.2).
   (def os-ui-svc-routing-inventory () -> (list str)
-    '("ui_surface_create" "ui_buf_reserve" "ui_commit" "ui_surface_geometry"
-      "ui_surface_reserve_rects" "ui_surface_derive" "ui_surface_destroy" "ui_surface_revoke"
-      "ui_configure_ack" "ui_object_tile" "ui_input_recv" "ui_focus_request"
-      "ui_consent_request" "ui_consent_poll" "ui_result_read" "ui_tile_export"
-      "ui_consent_complete" "ui_media_place" "ui_media_recv" "ui_media_close"
-      "ui_audio_play" "ui_inspect" "ui_inspect_revoke" "ui_sys_confirm_request"
-      "ui_decode_reply" "ui_self_info" "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_grant_mint"
-      "fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
-      "net_request" "net_open" "net_flow_export" "net_poll" "net_recv" "net_send" "net_close"
-      "clock_now" "sched_yield"))
+    (let ((s (ROUTING-INVENTORY-S))) (split-pipe s 0 (len s) nil)))
   ;; Host-only ingress operations bound strictly to the dedicated host endpoint (Appendix C).
   (def host-ingress-ops () -> (list str)
-    '("ui_host_input" "ui_host_input_watermark" "ui_host_present" "ui_host_sync_draw"
-      "ui_host_vblank" "ui_host_visibility" "ui_host_sensor" "ui_host_speaker"
-      "ui_host_sak" "ui_host_device"))
-  ;; Operations permanently forbidden for every desktop-bound principal in v1 (Section 3.2).
-  (def- v1-forbidden-ops () -> (list str)
-    '("checkpoint" "restore" "fork" "clock_ns" "yield" "mem_alloc_pages"
-      "net_derive" "net_revoke" "net_drop"))
+    (let ((s (HOST-INGRESS-OPS-S))) (split-pipe s 0 (len s) nil)))
+  ;; True iff op is a host-only ingress operation (zero-list-alloc O(|S|) lookup).
+  (def host-ingress-op-p ((op str)) -> bool (in-pipe-set-p op (HOST-INGRESS-OPS-S)))
   ;; Background delegated AlienFS/AlienNet ops unaffected by desktop lock fence (Section 7.7).
   (def bg-delegated-op-p ((op str)) -> bool
-    (not (null (member op '("fs_read" "fs_stat" "fs_write" "fs_list" "fs_create" "fs_delete"
-                            "net_request" "net_open" "net_flow_export" "net_poll" "net_recv" "net_send" "net_close")))))
+    (in-pipe-set-p op "|fs_read|fs_stat|fs_write|fs_list|fs_create|fs_delete|net_request|net_open|net_flow_export|net_poll|net_recv|net_send|net_close|"))
   ;; Verify permanent confinement of dom=11 (Inspector) and dom=17 (ui-decode: reply channel to dom=14 ONLY).
   (def os-ui-svc-permanent-confinement-ok-p ((dom-id i64) (op str)) -> bool
     (cond
       ((fx= dom-id 17) (equal op "ui_decode_reply"))
       ((fx= dom-id 11)
-       (not (null (member op '("ui_buf_reserve" "ui_commit" "ui_configure_ack" "ui_input_recv"
-                               "ui_focus_request" "ui_result_read" "ui_inspect"
-                               "ui_inspect_revoke" "clock_now" "sched_yield")))))
+       (in-pipe-set-p op "|ui_buf_reserve|ui_commit|ui_configure_ack|ui_input_recv|ui_focus_request|ui_result_read|ui_inspect|ui_inspect_revoke|clock_now|sched_yield|"))
       (t (not (equal op "ui_decode_reply")))))
-  ;; True when op is admitted for non-TCB domain dom-id under Section 3.2 allowlist & permanent confinement.
+  ;; True when op is admitted for non-TCB domain dom-id under Section 3.2 allowlist & permanent confinement
+  ;; (ROUTING-INVENTORY-S is strictly disjoint from all host-ingress, checkpoint/fork, and raw IPC/VFS/DMA ops).
   (def os-ui-svc-op-allowed-p ((dom-id i64) (op str)) -> bool
-    (cond
-      ((not (null (member op (v1-forbidden-ops)))) nil)
-      ((not (null (member op (host-ingress-ops)))) nil)
-      ((not (os-ui-svc-permanent-confinement-ok-p dom-id op)) nil)
-      ((and (or (fx= dom-id 3) (fx= dom-id 6) (fx>= dom-id 64))
-            (not (null (member op '("ipc_send_move" "ipc_reserve_move" "ipc_commit_detach"
-                                    "dma_alloc_pinned" "vfs_write" "cap_derive" "cap_revoke")))))
-       nil)
-      (t (not (null (member op (os-ui-svc-routing-inventory)))))))
+    (and (os-ui-svc-permanent-confinement-ok-p dom-id op)
+         (in-pipe-set-p op (ROUTING-INVENTORY-S))))
   ;; Interim provenance rule (Section 3.3) for delegated reference ops.
   (def os-ui-svc-interim-delegated-ok-p ((dom-st acc/DomainState) (op str)) -> bool
     (let ((did (acc/domainstate-dom-id dom-st)))
       (cond
         ((or (fx= did 3) (fx= did 6) (fx= did 11) (fx= did 17) (fx>= did 64)) nil)
-        ((not (null (member op '("ipc_send_move" "ipc_reserve_move" "ipc_commit_detach"
-                                 "dma_alloc_pinned" "fs_write" "vfs_write" "cap_derive" "cap_revoke"))))
+        ((in-pipe-set-p op "|ipc_send_move|ipc_reserve_move|ipc_commit_detach|dma_alloc_pinned|fs_write|vfs_write|cap_derive|cap_revoke|")
          (and (fx= (acc/domainstate-hwm-cls dom-st) 0)
               (fx= (acc/domainstate-foreign-hwm dom-st) 0)
               (fx= (acc/domainstate-sinks-ceil dom-st) 63)))

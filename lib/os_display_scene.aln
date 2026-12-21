@@ -5,7 +5,7 @@
 
 (module os_display_scene
   (export
-    UI-TITLE-H UI-MIN-WINDOW-W UI-MIN-WINDOW-H UI-MAX-SURFACES UI-TCB-SURFACES UI-MAX-RESERVED-RECTS UI-MIN-PREVIEW-W UI-MIN-PREVIEW-H UI-COMPACT-MAX-BYTES UI-MAX-VIEWPORT-PX Surface make-surface surface-p surface-surface-id surface-surf-epoch surface-owner-dom surface-owner-gen surface-display-epoch surface-kind surface-layer surface-parent-id surface-x surface-y surface-w surface-h surface-geom-ep surface-content-ep surface-stack-index surface-configure-seq surface-acked-seq surface-last-frame-seq surface-reserved-rects surface-mapped surface-minimized surface-tile-stable-since-us surface-content-stamp UiDrawCmd make-uidrawcmd uidrawcmd-p uidrawcmd-kind uidrawcmd-x uidrawcmd-y uidrawcmd-w uidrawcmd-h uidrawcmd-arg uidrawcmd-rgba uidrawcmd-text UiFrame make-uiframe uiframe-p uiframe-fmt uiframe-frame-seq uiframe-w uiframe-h uiframe-configure-seq uiframe-bg uiframe-cmds uiframe-draw-cmds uiframe-pixels uiframe-damage UiDisplay make-uidisplay uidisplay-p uidisplay-screen-w uidisplay-screen-h uidisplay-strip-h uidisplay-display-epoch uidisplay-next-surface uidisplay-next-stack uidisplay-surfaces uidisplay-dead-epochs uidisplay-dom-counts uidisplay-charges uidisplay-frames uidisplay-pending-cfg uidisplay-acked uidisplay-rates UiSurfaceMade make-uisurfacemade uisurfacemade-p uisurfacemade-display uisurfacemade-surface-id err e-comp max-i min-i next-id rect-safe-p root-owner os-display-new os-display-surface os-display-target os-display-rect-in-p os-display-rects-overlap-p os-display-window-geometry-ok-p os-display-create-window os-display-create-sub os-display-set-geometry os-display-reserve-rects os-display-raise os-display-restack-below os-display-set-minimized os-display-destroy os-display-children os-display-stack-order os-display-dom-surfaces os-display-epoch-bump)
+    UI-TITLE-H UI-MIN-WINDOW-W UI-MIN-WINDOW-H UI-MAX-SURFACES UI-TCB-SURFACES UI-MAX-RESERVED-RECTS UI-MIN-PREVIEW-W UI-MIN-PREVIEW-H UI-COMPACT-MAX-BYTES UI-MAX-VIEWPORT-PX Surface make-surface surface-p surface-surface-id surface-surf-epoch surface-owner-dom surface-owner-gen surface-display-epoch surface-kind surface-layer surface-parent-id surface-x surface-y surface-w surface-h surface-geom-ep surface-content-ep surface-stack-index surface-configure-seq surface-acked-seq surface-last-frame-seq surface-reserved-rects surface-mapped surface-minimized surface-tile-stable-since-us surface-content-stamp UiDrawCmd make-uidrawcmd uidrawcmd-p uidrawcmd-kind uidrawcmd-x uidrawcmd-y uidrawcmd-w uidrawcmd-h uidrawcmd-arg uidrawcmd-rgba uidrawcmd-text UiFrame make-uiframe uiframe-p uiframe-fmt uiframe-frame-seq uiframe-w uiframe-h uiframe-configure-seq uiframe-bg uiframe-cmds uiframe-draw-cmds uiframe-pixels uiframe-damage UiDisplay make-uidisplay uidisplay-p uidisplay-screen-w uidisplay-screen-h uidisplay-strip-h uidisplay-display-epoch uidisplay-next-surface uidisplay-next-stack uidisplay-surfaces uidisplay-dead-epochs uidisplay-dom-counts uidisplay-charges uidisplay-frames uidisplay-pending-cfg uidisplay-acked uidisplay-rates UiSurfaceMade make-uisurfacemade uisurfacemade-p uisurfacemade-display uisurfacemade-surface-id err e-comp max-i min-i next-id rect-safe-p root-owner os-display-new os-display-surface os-display-target os-display-rect-in-p os-display-rects-overlap-p os-display-window-geometry-ok-p os-display-create-window os-display-create-sub os-display-set-geometry os-display-reserve-rects os-display-raise os-display-restack-below os-display-set-minimized os-display-destroy os-display-children os-display-stack-order os-display-dom-surfaces os-display-epoch-bump os-display-with-size)
 
   (import result :as res)
   (import os_ui_access :as ui)
@@ -124,21 +124,22 @@
                    (rects (vec i64))) -> Surface
     (with-geom-cfg s x y w h stack mapped minimized rects (surface-configure-seq s)))
 
+  ;; Shared 14-field UiDisplay patcher (tags 0..4) eliminating duplicate constructor codegen in cold scene ops.
+  (def- disp-set ((d UiDisplay) (k i64) (v any)) -> UiDisplay
+    (make-uidisplay (uidisplay-screen-w d) (uidisplay-screen-h d) (uidisplay-strip-h d)
+                    (if (fx= k 4) v (uidisplay-display-epoch d)) (uidisplay-next-surface d)
+                    (if (fx= k 3) v (uidisplay-next-stack d))
+                    (if (fx= k 0) v (uidisplay-surfaces d)) (uidisplay-dead-epochs d)
+                    (uidisplay-dom-counts d) (uidisplay-charges d) (uidisplay-frames d)
+                    (if (fx= k 1) v (uidisplay-pending-cfg d)) (uidisplay-acked d) (uidisplay-rates d)))
+
   ;; The display with surface s stored.
   (def- put-surface ((d UiDisplay) (s Surface)) -> UiDisplay
-    (make-uidisplay (uidisplay-screen-w d) (uidisplay-screen-h d) (uidisplay-strip-h d) (uidisplay-display-epoch d)
-                    (uidisplay-next-surface d) (uidisplay-next-stack d)
-                    (put (uidisplay-surfaces d) (surface-surface-id s) s) (uidisplay-dead-epochs d)
-                    (uidisplay-dom-counts d) (uidisplay-charges d) (uidisplay-frames d) (uidisplay-pending-cfg d)
-                    (uidisplay-acked d) (uidisplay-rates d)))
+    (disp-set d 0 (put (uidisplay-surfaces d) (surface-surface-id s) s)))
 
   ;; The display with surface s and updated pending-cfg stored.
   (def- put-surface-cfg ((d UiDisplay) (s Surface) (pcfg (map i64 (vec i64)))) -> UiDisplay
-    (make-uidisplay (uidisplay-screen-w d) (uidisplay-screen-h d) (uidisplay-strip-h d) (uidisplay-display-epoch d)
-                    (uidisplay-next-surface d) (uidisplay-next-stack d)
-                    (put (uidisplay-surfaces d) (surface-surface-id s) s) (uidisplay-dead-epochs d)
-                    (uidisplay-dom-counts d) (uidisplay-charges d) (uidisplay-frames d) pcfg
-                    (uidisplay-acked d) (uidisplay-rates d)))
+    (disp-set (put-surface d s) 1 pcfg))
 
   ;; Tag each surface id in cs with traversal depth, prepending onto tail in order.
   (def- tag-depth-rev ((cs (list i64)) (depth i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -471,11 +472,7 @@
             (t (let* ((d1 (put-surface d (with-geom s (surface-x s) (surface-y s) (surface-w s) (surface-h s) k
                                                     (surface-mapped s) (surface-minimized s) (surface-reserved-rects s))))
                       (d2 (bump-descendants d1 (os-display-children d1 sid) 0)))
-                 (res/Ok (make-uidisplay (uidisplay-screen-w d2) (uidisplay-screen-h d2) (uidisplay-strip-h d2)
-                                         (uidisplay-display-epoch d2) (uidisplay-next-surface d2) (fx+ k 1)
-                                         (uidisplay-surfaces d2) (uidisplay-dead-epochs d2) (uidisplay-dom-counts d2)
-                                         (uidisplay-charges d2) (uidisplay-frames d2) (uidisplay-pending-cfg d2)
-                                         (uidisplay-acked d2) (uidisplay-rates d2))))))))))
+                 (res/Ok (disp-set d2 3 (fx+ k 1))))))))))
 
   ;; Rebuild surface s with a new stacking index only, preserving its geom_ep untouched.
   (def- with-stack-only ((s Surface) (stk i64)) -> Surface
@@ -528,11 +525,7 @@
                       (d2 (put-surface d1 (with-stack-only a (fx+ k 1))))
                       (d3 (restack-higher-loop d2 higher (fx+ k 2)))
                       (d4 (bump-descendants d3 (os-display-children d3 sid) 0)))
-                 (res/Ok (make-uidisplay (uidisplay-screen-w d4) (uidisplay-screen-h d4) (uidisplay-strip-h d4)
-                                         (uidisplay-display-epoch d4) (uidisplay-next-surface d4) (fx+ k need)
-                                         (uidisplay-surfaces d4) (uidisplay-dead-epochs d4) (uidisplay-dom-counts d4)
-                                         (uidisplay-charges d4) (uidisplay-frames d4) (uidisplay-pending-cfg d4)
-                                         (uidisplay-acked d4) (uidisplay-rates d4))))))))))
+                 (res/Ok (disp-set d4 3 (fx+ k need))))))))))
 
   ;; Minimize (m = t) or restore (m = nil) WINDOW sid; recursively bumps descendant geom_ep (Section 5.2).
   (def os-display-set-minimized ((d UiDisplay) (sid i64) (m bool)) -> (res/Result UiDisplay str)
@@ -649,11 +642,14 @@
   ;; Display death: display_epoch advances and every surface is destroyed.
   (def os-display-epoch-bump ((d UiDisplay)) -> UiDisplay
     (let ((d2 (destroy-work d (rev-prepend-pairs (tag-depth-rev (map-keys (uidisplay-surfaces d)) 0 nil) nil))))
-      (make-uidisplay (uidisplay-screen-w d2) (uidisplay-screen-h d2) (uidisplay-strip-h d2)
-                      (next-id (uidisplay-display-epoch d2)) (uidisplay-next-surface d2) (uidisplay-next-stack d2)
-                      (uidisplay-surfaces d2) (uidisplay-dead-epochs d2) (uidisplay-dom-counts d2)
-                      (uidisplay-charges d2) (uidisplay-frames d2) (uidisplay-pending-cfg d2)
-                      (uidisplay-acked d2) (uidisplay-rates d2))))
+      (disp-set d2 4 (next-id (uidisplay-display-epoch d2)))))
+
+  ;; Replace screen-w and screen-h on UiDisplay without duplicating the 14-field constructor.
+  (def os-display-with-size ((d UiDisplay) (w i64) (h i64)) -> UiDisplay
+    (make-uidisplay w h (uidisplay-strip-h d) (uidisplay-display-epoch d)
+                    (uidisplay-next-surface d) (uidisplay-next-stack d) (uidisplay-surfaces d)
+                    (uidisplay-dead-epochs d) (uidisplay-dom-counts d) (uidisplay-charges d)
+                    (uidisplay-frames d) (uidisplay-pending-cfg d) (uidisplay-acked d) (uidisplay-rates d)))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Configure handshake, compact command scanner and commit steps (Section 5.3)
