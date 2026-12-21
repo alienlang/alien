@@ -8,9 +8,11 @@
 ;;;      exemptions (ext/ml/, tools/, src/, lib/, tests/, examples/, bench/, other + net CUDA <= 0) and zero binary
 ;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths
 ;;;   3. Zero OSS leak patterns (generic internal/corp domains, standalone local /home/<user>/, case-sensitive
-;;;      /Users/<user>/, /data/repos/<repo>/, & /data/users/<user>/ paths, plus optional ALIEN_EXTRA_IP_TOKENS)
-;;;      across EVERY added line of BOTH the net diff
-;;;      AND every introduced commit (`--text`, immune to .gitattributes binary overrides & Git C-quoted filenames)
+;;;      /Users/<user>/, /data/repos/<repo>/, & /data/users/<user>/ paths, commit Author/Committer emails %ae/%ce,
+;;;      plus optional ALIEN_EXTRA_IP_TOKENS / ALIEN_BLOCKED_EMAIL_DOMAINS / ALIEN_ALLOWED_AUTHOR_EMAILS) across
+;;;      EVERY added line of BOTH the net diff AND every introduced commit (`--text`, immune to .gitattributes
+;;;      binary overrides & Git C-quoted filenames), plus strict fail-closed checks on staged & committed
+;;;      Author/Committer emails (never echoing raw email values into logs).
 ;;;   4. Zero prose em/en dashes (U+2014/U+2013) in changed *.md/*.aln and zero Markdown/HTML tables in changed *.md,
 ;;;      with exact-line 2-column `README-ICON-TABLE` layout validation (rejecting lookalike/unclosed/duplicate
 ;;;      markers, <th>/<thead>/colspan/rowspan, >2 <td> cells per row, and out-of-block <table>) in BOTH modes
@@ -237,9 +239,41 @@
 ;; Splits comma/newline-separated non-empty lowercase tokens from an optional env var string.
 (def- parse-extra-tokens-loop ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (let ((t0 (ascii-lower (s/trim (car xs)))))
       (parse-extra-tokens-loop (cdr xs) (if (fx> (len t0) 0) (cons t0 acc) acc)))))
+;; Parses a comma/newline-separated env var into lowercased trimmed non-empty tokens.
+(def- parse-env-list ((raw str)) -> (list str)
+  (if (fx> (len raw) 0) (parse-extra-tokens-loop (s/split-char (s/replace-all raw "\n" ",") 44) nil) nil))
+;; Finds first index in s[i..n) not equal to '@' (64) or '.' (46) in O(N) without intermediate slices.
+(def- skip-lead-dom-punct ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (at s i))) (or (fx= b 64) (fx= b 46)))) (skip-lead-dom-punct s (fx+ i 1) n) i))
+;; Finds exclusive end index in s[lo..hi) trimming trailing '.' (46) in O(N) without intermediate slices.
+(def- skip-trail-dom-dot ((s str) (lo i64) (hi i64)) -> i64
+  (if (and (fx> hi lo) (fx= (at s (fx- hi 1)) 46)) (skip-trail-dom-dot s lo (fx- hi 1)) hi))
+;; Strips leading '@' or '.' and trailing '.' bytes in O(N) with a single slice (so '@blocked.example.' -> 'blocked.example').
+(def- strip-dom-punct ((s str)) -> str
+  (let* ((n (len s)) (lo (skip-lead-dom-punct s 0 n)) (hi (skip-trail-dom-dot s lo n)))
+    (if (fx>= lo hi) "" (sub s lo hi))))
+;; Indexes normalized blocked email domains from ALIEN_BLOCKED_EMAIL_DOMAINS into an O(1) lookup set.
+(def- index-blocked-doms-loop ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc
+    (let ((d (strip-dom-punct (car xs))))
+      (index-blocked-doms-loop (cdr xs) (if (fx> (len d) 0) (put acc d t) acc)))))
+;; Indexes strictly validated ALIEN_ALLOWED_AUTHOR_EMAILS entries into #(exact-email-set exact-domain-set) for O(1) lookup (malformed entries like '@@example.org' are never granted).
+(def- index-allowed-emails-loop ((xs (list str)) (ex (map str bool)) (dm (map str bool))) -> (vec any)
+  (if (null xs) (vec ex dm)
+    (let ((ent (car xs)))
+      (if (and (fx> (len ent) 1) (fx= (at ent 0) 64))
+        (let ((d (sub ent 1 (len ent))))
+          (index-allowed-emails-loop (cdr xs) ex (if (and (fx<= (len d) 253) (email-dom-ok-p d 0 (len d) 0 0)) (put dm d t) dm)))
+        (index-allowed-emails-loop (cdr xs) (if (fx> (len (email-domain-only ent)) 0) (put ex ent t) ex) dm)))))
+;; Builds indexed email-guard config #(blocked-dom-set has-allow allow-exact-set allow-dom-set); any non-blank araw enables fail-closed allowlist mode even if entries are invalid.
+(def- build-email-guard-cfg ((braw str) (araw str)) -> (vec any)
+  (let* ((bset (index-blocked-doms-loop (parse-env-list braw) (make-map)))
+         (has-a (fx> (len (s/trim araw)) 0))
+         (al (index-allowed-emails-loop (parse-env-list araw) (make-map) (make-map))))
+    (vec bset has-a (at al 0) (at al 1))))
 ;; Builds the runtime OSS leak denylist: strictly generic OSS patterns plus optional ALIEN_EXTRA_IP_TOKENS env var.
-(def- build-ip-patterns ((extra-raw str)) -> (list str) (let ((base (list (cat "." "internal.") (cat "." "corp.") (cat "corp" ".local") (cat "intra" "net.")))
-        (extra (if (fx> (len extra-raw) 0) (parse-extra-tokens-loop (s/split-char (s/replace-all extra-raw "\n" ",") 44) nil) nil))) (append base extra)))
+(def- build-ip-patterns ((extra-raw str)) -> (list str)
+  (append (list (cat "." "internal.") (cat "." "corp.") (cat "corp" ".local") (cat "intra" "net.")) (parse-env-list extra-raw)))
 ;; Returns the first matching forbidden pattern in lo (lowercased line), or "".
 (def- match-any-sub ((lo str) (pats (list str))) -> str (cond ((null pats) "") ((s/contains lo (car pats)) (car pats)) (t (match-any-sub lo (cdr pats)))))
 ;; True when byte b is an ASCII path-component identifier char ([a-zA-Z0-9._-]).
@@ -279,6 +313,87 @@
       ((has-home-leak-loop ln (cat "/" "Users/") 7 0 (len ln)) (cat "/" "Users/<user>/"))
       ((has-home-leak-loop lo (cat "/" "data/repos/") 12 0 (len lo)) (cat "/" "data/repos/<repo>/"))
       ((has-home-leak-loop lo (cat "/" "data/users/") 12 0 (len lo)) (cat "/" "data/users/<user>/")) (t ""))))
+;; True when byte b is an RFC 5322 dot-atom `atext` character (lowercased: [a-z0-9!#$%&'*+/=?^_`{|}~-]).
+(def- email-atext-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+      (fx= b 33) (and (fx>= b 35) (fx<= b 39)) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 47)
+      (fx= b 61) (fx= b 63) (and (fx>= b 94) (fx<= b 96)) (and (fx>= b 123) (fx<= b 126))))
+;; True when lowercased local-part s[i..end) (<= 64 B) is a valid RFC 5322 dot-atom (atext + non-leading/trailing/consecutive '.').
+(def- email-local-ok-p ((s str) (i i64) (end i64) (prev i64)) -> bool
+  (cond ((fx>= i end) (not (fx= prev 46)))
+    ((fx= (at s i) 46) (if (or (fx= i 0) (fx= prev 46)) nil (email-local-ok-p s (fx+ i 1) end 46)))
+    ((email-atext-p (at s i)) (email-local-ok-p s (fx+ i 1) end (at s i)))
+    (t nil)))
+;; True when lowercased domain s[i..n) (<= 253 B) consists of valid RFC 1035 labels (1..63 B of [a-z0-9-], no leading/trailing '.' or '-').
+(def- email-dom-ok-p ((s str) (i i64) (n i64) (lbl-len i64) (prev i64)) -> bool
+  (cond ((fx>= i n) (and (fx> lbl-len 0) (fx<= lbl-len 63) (not (fx= prev 45))))
+    ((fx= (at s i) 46)
+     (if (or (fx= lbl-len 0) (fx> lbl-len 63) (fx= prev 45)) nil (email-dom-ok-p s (fx+ i 1) n 0 46)))
+    ((let ((b (at s i))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (and (fx= b 45) (fx> lbl-len 0))))
+     (if (fx>= lbl-len 63) nil (email-dom-ok-p s (fx+ i 1) n (fx+ lbl-len 1) (at s i))))
+    (t nil)))
+;; Validates strict email syntax (no raw whitespace, <=64 B local, <=253 B DNS domain, no leading/trailing/double '.') and returns lowercased domain, or "" if malformed.
+(def- email-domain-only ((lo str)) -> str
+  (let* ((n (len lo)) (atp (bytes-find-byte-in lo 0 n 64)) (dlen (if (fx>= atp 0) (fx- n (fx+ atp 1)) 0)))
+    (if (or (fx<= atp 0) (fx> atp 64) (fx<= dlen 0) (fx> dlen 253) (not (email-local-ok-p lo 0 atp 0))
+            (not (email-dom-ok-p lo (fx+ atp 1) n 0 0)))
+      "" (sub lo (fx+ atp 1) n))))
+;; True when email domain dom is a strictly generic internal/local host or TLD (.internal, .corp, .local, .intranet, .lan, localhost).
+(def- internal-email-domain-p ((dom str)) -> bool
+  (or (equal-any-p dom (list "localhost" "localhost.localdomain" "corp" "internal" "local" "intranet" "lan"))
+      (s/ends-with dom ".internal") (s/ends-with dom ".corp") (s/ends-with dom ".local")
+      (s/ends-with dom ".intranet") (s/ends-with dom ".lan")))
+;; Bounded O(1) (dom <= 253 B) suffix probe: true when dom or any parent domain suffix is in blocked-domain set bset.
+(def- domain-blocked-set-p ((dom str) (pos i64) (n i64) (bset (map str bool))) -> bool
+  (if (or (fx>= pos n) (fx= (map-len bset) 0)) nil
+    (let ((cand (if (fx= pos 0) dom (sub dom pos n))))
+      (if (has bset cand) t
+        (let ((dot (bytes-find-byte-in dom pos n 46)))
+          (if (fx< dot 0) nil (domain-blocked-set-p dom (fx+ dot 1) n bset)))))))
+;; Validates one raw commit email (never pre-trimming whitespace) against generic internal/IP patterns and indexed em-cfg; returns a redacted violation class or "".
+(def- email-hit-reason ((em str) (pats (list str)) (em-cfg (vec any))) -> str
+  (if (fx= (len em) 0)
+    "empty email"
+    (let* ((lo (ascii-lower em)) (dom (email-domain-only lo)))
+      (cond
+        ((fx= (len dom) 0) "malformed email")
+        ((fx> (len (match-any-sub lo pats)) 0) "forbidden OSS leak pattern")
+        ((internal-email-domain-p dom) "generic internal/local email domain")
+        ((domain-blocked-set-p dom 0 (len dom) (at em-cfg 0)) "blocked email domain")
+        ((and (at em-cfg 1) (not (or (has (at em-cfg 2) lo) (has (at em-cfg 3) dom)))) "email not in ALIEN_ALLOWED_AUTHOR_EMAILS")
+        (t "")))))
+;; Validates Author (%ae) and Committer (%ce) emails for one commit or staged change without echoing raw email addresses into logs.
+(def- check-commit-emails ((ctx str) (ae str) (ce str) (pats (list str)) (em-cfg (vec any)) (errs (list str))) -> (list str)
+  (let* ((ra (email-hit-reason ae pats em-cfg))
+         (e1 (if (fx> (len ra) 0) (cons (cat ctx ": rejected Author email (" ra ")") errs) errs))
+         (rc (email-hit-reason ce pats em-cfg)))
+    (if (fx> (len rc) 0) (cons (cat ctx ": rejected Committer email (" rc ")") e1) e1)))
+;; Reads optional ALIEN_BLOCKED_EMAIL_DOMAINS and ALIEN_ALLOWED_AUTHOR_EMAILS env hooks into indexed em-cfg.
+(def- load-email-guard-cfg () -> (vec any) (!io !exec !try)
+  (build-email-guard-cfg (sh/getenv-or "ALIEN_BLOCKED_EMAIL_DOMAINS" "") (sh/getenv-or "ALIEN_ALLOWED_AUTHOR_EMAILS" "")))
+;; Extracts the raw email inside '<...>' from `git var GIT_{AUTHOR,COMMITTER}_IDENT` output (preserving inner whitespace so malformed emails fail), or "" if missing.
+(def- parse-git-ident-email ((raw str)) -> str
+  (let* ((n (len raw)) (lt (bytes-find-byte-in raw 0 n 60))
+         (gt (if (fx>= lt 0) (bytes-find-byte-in raw (fx+ lt 1) n 62) -1)))
+    (if (and (fx>= lt 0) (fx> gt lt)) (sub raw (fx+ lt 1) gt) "")))
+;; Parses `%P%n%T%n%ae%n%ce%n%(trailers:...)` output lines into #(parents tree-sha author-email committer-email trailers-raw), preserving raw email bytes.
+(def- parse-commit-meta-lines ((meta-ls (list str))) -> (vec any)
+  (let ((n (len meta-ls)))
+    (vec (if (fx>= n 1) (split-parent-shas (car meta-ls)) nil)
+         (if (fx>= n 2) (s/trim (nth 1 meta-ls)) "")
+         (if (fx>= n 3) (nth 2 meta-ls) "")
+         (if (fx>= n 4) (nth 3 meta-ls) "")
+         (if (fx>= n 5) (string-join (cdr (cdr (cdr (cdr meta-ls)))) (s/hex-to-bytes "1e")) ""))))
+;; Fail-closed check of Git's effective staged Author & Committer identities via `git var GIT_{AUTHOR,COMMITTER}_IDENT` (rejecting unresolved lookup failures too).
+(def- check-staged-emails ((pats (list str)) (em-cfg (vec any)) (errs (list str))) -> (list str) (!io !exec !try)
+  (let* ((ra (sh/exec-cmd (list "git" "var" "GIT_AUTHOR_IDENT") ""))
+         (rc (sh/exec-cmd (list "git" "var" "GIT_COMMITTER_IDENT") ""))
+         (e1 (if (not (fx= (at ra 0) 0)) (cons "staged commit: rejected Author email (unresolved git identity)" errs)
+               (let ((ma (email-hit-reason (parse-git-ident-email (at ra 1)) pats em-cfg)))
+                 (if (fx> (len ma) 0) (cons (cat "staged commit: rejected Author email (" ma ")") errs) errs)))))
+    (if (not (fx= (at rc 0) 0)) (cons "staged commit: rejected Committer email (unresolved git identity)" e1)
+      (let ((mc (email-hit-reason (parse-git-ident-email (at rc 1)) pats em-cfg)))
+        (if (fx> (len mc) 0) (cons (cat "staged commit: rejected Committer email (" mc ")") e1) e1)))))
 ;; ===========================================================================
 ;; File LOC counting and strict per-trailer git Reviewed-By: validation
 ;; ===========================================================================
@@ -1130,20 +1245,20 @@
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
 (def- check-commits-history ((shas (list str)) (skip-review bool) (force-3 bool) (pol-by-sha (map str any))
                              (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
-                             (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
+                             (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats errs)
+        (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--raw" "--full-index" "-r" "-z" "--root" sha) "")) (r2 (sh/exec-cmd
                      (list "git" "show" "-s" "--format=%(trailers:key=Reviewed-By,separator=%x1e)" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
-                            "--format=%P%n%T%n%(trailers:key=Reviewed-By,key=Tradeoff,key=Tradeoff-Rationale,key=Perf-Exempt,key=Perf-Exempt-Confirmed,key=Perf-Policy-Change,key=Perf-Budget-Reconcile,key=Perf-Budget-Raise,key=Perf-Budget-Delete,key=Perf-Workload-Update,key=Perf-Profile-Rename,key=Maintainer-Approval,separator=%x1e)"
+                            "--format=%P%n%T%n%ae%n%ce%n%(trailers:key=Reviewed-By,key=Tradeoff,key=Tradeoff-Rationale,key=Perf-Exempt,key=Perf-Exempt-Confirmed,key=Perf-Policy-Change,key=Perf-Budget-Reconcile,key=Perf-Budget-Raise,key=Perf-Budget-Delete,key=Perf-Workload-Update,key=Perf-Profile-Rename,key=Maintainer-Approval,separator=%x1e)"
                             sha) "")) (r3 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent" "-p" "--text"
                            "--no-commit-id" "--no-ext-diff" "--no-textconv" "--no-renames"
                            "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" "--root" sha) ""))
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats (cons (cat "failed to inspect outgoing commit " sha) errs))
+            (check-commits-history (cdr shas) skip-review force-3 pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
             (let* ((rc (parse-raw-commit-z (split-nul (at r1 1)) nil nil nil nil)) (live (at rc 0)) (bpairs (at rc 3))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap (check-commit-blobs sha live errs)))
@@ -1151,12 +1266,13 @@
                    (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
                    (need-3 (or force-3 (at rc 2))) (any-code (or force-3 (at rc 1)))
                    (tmsg (if (and skip-review (not force-3)) "" (check-review-trailer sha (at r2 1) any-code need-3)))
-                   (e2 (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
+                   (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
                    (rev-ev (eval-review-trailers-loop (split-byte-loop (at r2 1) 30 0 (len (at r2 1)) nil) 0 0 0))
-                   (has-3llm (and (at rev-ev 0) (fx= (at rev-ev 3) 7))) (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0))) (meta-ls (s/split-lines (at r2b 1)))
-                   (parents (if (pairp meta-ls) (split-parent-shas (car meta-ls)) nil))
-                   (tree-s (if (and (pairp meta-ls) (pairp (cdr meta-ls))) (s/trim (car (cdr meta-ls))) ""))
-                   (tr-raw (if (and (pairp meta-ls) (pairp (cdr meta-ls))) (string-join (cdr (cdr meta-ls)) (s/hex-to-bytes "1e")) ""))
+                   (has-3llm (and (at rev-ev 0) (fx= (at rev-ev 3) 7))) (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
+                   (cm (parse-commit-meta-lines (split-byte-loop (at r2b 1) 10 0 (len (at r2b 1)) nil)))
+                   (parents (at cm 0)) (tree-s (at cm 1)) (ae-s (at cm 2)) (ce-s (at cm 3))
+                   (e2 (check-commit-emails (cat "commit " sha) ae-s ce-s pats em-cfg e2a))
+                   (tr-raw (at cm 4))
                    (tmap (parse-kv-trailers-loop (split-byte-loop tr-raw 30 0 (len tr-raw) nil) (make-map)))
                    (pc-r (pgt/parse-perf-policy-changes (if (has tmap "perf-policy-change") (get tmap "perf-policy-change") nil) (make-map)))
                    (pm0 (merge-parent-states parents pol-by-sha nil "" (map "error" "absent") (make-map))) (p-pol0 (at pm0 2))
@@ -1179,7 +1295,7 @@
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) skip-review force-3 pbs1 n-act valid-ids tr-meta1 pats e5))))))))
+              (check-commits-history (cdr shas) skip-review force-3 pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools")) p0)))
@@ -1363,16 +1479,19 @@
          (tr-sha (resolve-commit-sha tr-name))
          (verify-lean (or verify-lean-flag (equal (sh/getenv-or "ALIEN_PRE_PUSH_VERIFY_LEAN" "") "1")))) (if (fx= (len tr-sha) 0)
       (progn (print (cat "check_pre_push --staged: cannot resolve trusted validator ref '" tr-name "' (pass explicit --trusted-ref <rev>)")) 1)
-      (let* ((pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
+      (let* ((pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (em-cfg (load-email-guard-cfg)) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
              (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff" "--no-renames" "-z" "--name-status") ""))
              (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff" "--no-renames" "-z" "--numstat") ""))
              (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color") "")))
         (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0))) (progn (print "check_pre_push --staged: git diff --cached failed") 1)
-          (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0)) (del-paths (at ns 2)) (all-paths (at ns 3)))
-            (if (null all-paths) (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
+          (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0)) (del-paths (at ns 2)) (all-paths (at ns 3))
+                 (e-em (check-staged-emails pats em-cfg nil)))
+            (if (null all-paths)
+              (if (null e-em) (progn (print "[PASS] check_pre_push (--staged): 0 staged file(s)") 0)
+                (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len e-em)) " violation(s):")) (print-errs (reverse e-em))))
               (let* ((es (load-blob-entries "" live-paths)) (modes (at es 1)) (shas (at es 2))
                      (need-pairs (collect-needed-blob-pairs live-paths modes shas nil)) (blobs (read-git-blobs-batch need-pairs))
-                     (e00 (if (at es 0) nil (list "git ls-files --stage failed (fail-closed)")))
+                     (e00 (if (at es 0) e-em (cons "git ls-files --stage failed (fail-closed)" e-em)))
                      (e0 (if (and (contains-str-p all-paths "README.md") (not allow-readme))
                            (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
                            e00)) (e1 (check-blob-paths-loop "" live-paths modes blobs e0)) (e2 (check-numstat-z (split-nul (at r-st 1)) e1))
@@ -1400,7 +1519,7 @@
             (progn (print (cat "check_pre_push: --base (" base-rev ") is a descendant of --head (" head-rev "); refuse empty/reversed range")) 1))
            ((not (fx= (at r-mb 0) 0)) (progn (print (cat "check_pre_push: no common merge-base between " base-rev " and " head-rev)) 1))
            (t (let* ((mb-sha (s/trim (at r-mb 1))) (bud-base (if require-ff base0 mb-sha)) (rng (cat base0 ".." head-sha))
-                   (pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
+                   (pats (build-ip-patterns (sh/getenv-or "ALIEN_EXTRA_IP_TOKENS" ""))) (em-cfg (load-email-guard-cfg)) (allow-readme (equal (sh/getenv-or "ALIEN_ALLOW_README" "") "1"))
                    (r-ns (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-ext-diff" "--no-renames" "-z" "--name-status" mb-sha head-sha "--") ""))
                    (r-st (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--no-ext-diff" "--no-renames" "-z" "--numstat" mb-sha head-sha "--") ""))
                    (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color" mb-sha head-sha "--") ""))
@@ -1426,7 +1545,7 @@
                        (tr-meta (vec nil nil nil nil (make-map) "" (empty-cat-bkts) trusted-sha nil))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (hist-r (check-commits-history (s/split-lines (at r-lg 1)) skip-review force-3 pbs0 trusted-has-tf
-                                                      vids tr-meta pats e3b)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
+                                                      vids tr-meta pats em-cfg e3b)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
@@ -1579,6 +1698,58 @@
                           (equal (ip-hit-reason "src/a.aln" (cat "/" "data/users/user/cache") pats) "")
                           (equal (ip-hit-reason "src/a.aln" "/Users/Shared/cache" pats) ""))
                      "O(N) OSS leak detector scopes alien-ip-allow strictly to approved fixture paths & blocks non-fixture waivers" f3))
+         (em-open (build-email-guard-cfg "" ""))
+         (em-blk (build-email-guard-cfg "@blocked.example., .sub.org" ""))
+         (em-all (build-email-guard-cfg "@blocked.example., .sub.org" "@noreply.example, dev@open.example"))
+         (em-bad-al (build-email-guard-cfg "" "@., @@open.example, @open.example."))
+         (cm-root (parse-commit-meta-lines (split-byte-loop "\ntree1\ndev@open.example\n123+alice@noreply.example\n" 10 0 49 nil)))
+         (cm-cr-raw (cat "p1\ntree4\ndev@open.example" (s/hex-to-bytes "0d") "\ndev@open.example\n"))
+         (cm-cr (parse-commit-meta-lines (split-byte-loop cm-cr-raw 10 0 (len cm-cr-raw) nil)))
+         (cm-tr (parse-commit-meta-lines (split-byte-loop "p1 p2\ntree2\ndev@open.example\n\nReviewed-By: neon (0C/0H/0M)\nTradeoff: ok" 10 0 71 nil)))
+         (cm-trunc (parse-commit-meta-lines (list "p1" "tree3" "dev@open.example")))
+         (em-err1 (check-commit-emails "c" "dev@open.example" "bad@blocked.example" pats em-blk nil))
+         (f4b (st-chk (and (fx> (len (email-hit-reason "alice@eng.internal" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@acme.corp" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@dev.local" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@dev.local." pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@host.intranet" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@localhost" pats em-open)) 0)
+                           (fx> (len (email-hit-reason (cat "alice@svc." "internal.example") pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@secret-corp.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "alice@blocked.example" pats em-blk)) 0)
+                           (fx> (len (email-hit-reason "alice@blocked.example." pats em-blk)) 0)
+                           (fx> (len (email-hit-reason "alice@eng.blocked.example" pats em-blk)) 0)
+                           (fx> (len (email-hit-reason "alice@team.sub.org" pats em-blk)) 0)
+                           (equal (email-hit-reason "alice@notblocked.example" pats em-blk) "")
+                           (equal (email-hit-reason "123+alice@noreply.example" pats em-all) "")
+                           (equal (email-hit-reason "Dev@Open.Example" pats em-all) "")
+                           (fx> (len (email-hit-reason "alice@other.example" pats em-all)) 0)
+                           (fx> (len (email-hit-reason "alice@evil.noreply.example" pats em-all)) 0)
+                           (fx> (len (email-hit-reason "dev@open.example" pats em-bad-al)) 0)
+                           (fx> (len (email-hit-reason "" pats em-open)) 0)
+                           (fx> (len (email-hit-reason " dev@open.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "not-an-email" pats em-open)) 0)
+                           (fx> (len (email-hit-reason ".a@open.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a..b@open.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a,b@open.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a(b)@open.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason (at cm-cr 2) pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a b@open.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a@b..example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a@-bad.example" pats em-open)) 0)
+                           (fx> (len (email-hit-reason (cat "a@" (s/repeat "b" 64) ".example") pats em-open)) 0)
+                           (fx> (len (email-hit-reason "a@b@c.example" pats em-open)) 0)
+                           (fx= (len em-err1) 1) (not (s/contains (car em-err1) "blocked.example")) (not (s/contains (car em-err1) "bad@"))
+                           (fx= (len (check-commit-emails "c" "dev@open.example" "" pats em-open nil)) 1)
+                           (null (check-commit-emails "c" "dev@open.example" "123+alice@noreply.example" pats em-all nil))
+                           (equal (parse-git-ident-email "Jane Doe <dev@open.example> 1700000000 +0000") "dev@open.example")
+                           (equal (parse-git-ident-email "Jane Doe < dev@open.example> 1700000000 +0000") " dev@open.example")
+                           (equal (parse-git-ident-email "malformed") "")
+                           (null (at cm-root 0)) (equal (at cm-root 1) "tree1") (equal (at cm-root 2) "dev@open.example")
+                           (equal (at cm-root 3) "123+alice@noreply.example") (equal (at cm-root 4) "")
+                           (fx= (len (at cm-tr 0)) 2) (equal (at cm-tr 3) "") (s/contains (at cm-tr 4) "Tradeoff: ok")
+                           (equal (at cm-trunc 2) "dev@open.example") (equal (at cm-trunc 3) ""))
+                      "O(1) bounded %ae/%ce email guard enforces RFC syntax, fail-closed allowlists, git var ident, & redacted diagnostics" f4))
          (f5 (st-chk (and (has-unicode-dash-p (cat "a " em " b")) (has-unicode-dash-p (cat "a " en " b"))
                           (not (has-unicode-dash-p "a -- b")) (md-table-line-p "--- | ---" nil) (md-table-line-p "  <TABLE class='x'>" nil)
                           (null (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<!-- Note: don't use rowspan here -->" "<table>" "<tr><td data-url=/rowspan data-rowspan=\"x\" title=\"rowspan line1" "<td>line2\">a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>" "</table>" "<!-- README-ICON-TABLE:END -->") nil))
@@ -1590,7 +1761,7 @@
                           (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "<tr><td>1</td><td>2</td><td>3</td></tr><tr><td>4</td></tr>" "</table>" "<!-- README-ICON-TABLE:END -->") nil)) 0)
                           (fx> (len (check-readme-tables (list "<!-- README-ICON-TABLE:START -->" "<table>" "</table>" "<!-- README-ICON-TABLE:END -->" "<table>") nil)) 0)
                           (fx> (len (check-readme-tables (list "| a | b |" "| --- | --- |") nil)) 0))
-                     "dash & 2-col README-ICON-TABLE checks reject lookalikes, unclosed START, <th>, >2 <td> cells, out-of-block <table>, & pipe tables" f4))
+                     "dash & 2-col README-ICON-TABLE checks reject lookalikes, unclosed START, <th>, >2 <td> cells, out-of-block <table>, & pipe tables" f4b))
          (diff-lines (list "diff --git a/docs/my file.md b/docs/my file.md" "+++ b/docs/my file.md\t"
                            "@@ -0,0 +1,3 @@" "+++ b/fake.txt" "+++ secret-corp.example" "+--- | ---"
                            "diff --git \"a/docs/del\\177.md\" \"b/docs/del\\177.md\"" "+++ \"b/docs/del\\177.md\"" "@@ -0,0 +1,1 @@" "+| a | b |" "+--- | ---"))
