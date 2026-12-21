@@ -1,0 +1,421 @@
+;;; Pure-Alien multi-threaded VMM coroutine host-effect executor, vCPU KVM_RUN loop,
+;;; worker thread entry, VM bind, and VM shutdown for kvm_unified (--lib per-thread TC).
+;;; All Linux x86-64 POSIX/KVM/UAPI constants and VmAttach offsets are compile-time
+;;; _Static_assert verified in kvm_unified.c.
+
+(module kvm_unified_vmm_exec
+  (export vm-bind vm-finish vmm-exec worker-main vcpu-main)
+
+  (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i64)
+  (extern-c c-init-sig "ku_init_sig" () -> void)
+  (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
+  (extern-c c-sync-ptr "ku_sync_ptr" ((kind i32) (idx i32)) -> c-ptr)
+  (extern-c c-u16-atomic "ku_u16_atomic" ((p c-ptr) (store i32) (val u32)) -> u32)
+  (extern-c c-set-imex "ku_set_imex" ((run c-ptr)) -> void)
+  (extern-c c-vmm4-step "vmm4_step"
+    ((st c-ptr) (sl i64) (io c-ptr) (il i64) (mem c-ptr) (ml i64)) -> i64)
+  (extern-c c-vmm3-leaf "vmm3_leaf_call"
+    ((a c-ptr) (al i64) (b c-ptr) (bl i64) (c c-ptr) (cl i64)) -> i64)
+  (extern-c c-cond-sig "pthread_cond_signal" ((c c-ptr)) -> i32)
+  (extern-c c-cond-bcast "pthread_cond_broadcast" ((c c-ptr)) -> i32)
+  (extern-c c-cond-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+  (extern-c c-cond-timedwait "pthread_cond_timedwait" ((c c-ptr) (m c-ptr) (ts c-ptr)) -> i32)
+  (extern-c c-bar-wait "pthread_barrier_wait" ((b c-ptr)) -> i32)
+  (extern-c c-pthread-self "pthread_self" () -> u64)
+  (extern-c c-setaffinity "pthread_setaffinity_np" ((th u64) (sz u64) (mask c-ptr)) -> i32)
+  (extern-c c-pthread-kill "pthread_kill" ((th u64) (sig i32)) -> i32)
+  (extern-c c-sigmask "pthread_sigmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-sigtimedwait "sigtimedwait" ((set c-ptr) (info c-ptr) (ts c-ptr)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-fdatasync "fdatasync" ((fd i32)) -> i32)
+  (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
+  (extern-c c-poll "poll" ((fds c-ptr) (nfds u64) (to i32)) -> i32)
+  (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-rename "rename" ((oldp c-str) (newp c-str)) -> i32)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-strerror "strerror" ((e i32)) -> c-ptr)
+  (extern-c c-exit "exit" ((code i32)) -> void)
+
+  ;; Narrow a bounded exact int to fixnum i64.
+  (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Read current thread errno via glibc __errno_location().
+  (def- get-errno () -> i64 !ffi
+    (let ((p (c-errno-loc))) (if (= p 0) 0 (ffi-read-i32 p 0))))
+
+  ;; Format errno e via glibc strerror(e).
+  (def- errno-str ((e i64)) -> str !ffi
+    (let ((p (c-strerror e)))
+      (if (= p 0) "" (let ((s (ffi-read-cstr p 128))) (if (stringp s) s "")))))
+
+  ;; Write all n bytes from buf+off to fd, retrying EINTR(4).
+  (def- write-all ((fd i64) (buf int) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n) 0
+      (let ((w (as-fx (c-write fd (+ buf off) (fx- n off)))))
+        (cond
+          ((fx> w 0) (write-all fd buf (fx+ off w) n))
+          ((and (fx< w 0) (fx= (get-errno) 4)) (write-all fd buf off n))
+          (t -1)))))
+
+  ;; Bind VmAttach and VmmMem pointers, install SIGUSR1 kick handler, and block SIGUSR1 on caller thread.
+  (def vm-bind ((att-buf int) (mem-buf int)) -> i64 !ffi
+    (c-init-sig)
+    (let ((km (c-sync-ptr 9 0))
+          (gatt (c-sync-ptr 7 0))
+          (gmem (c-sync-ptr 8 0)))
+      (ffi-zeroize! km 128)
+      ;; SIGUSR1 = 10 -> bit 9 = 512; SIG_BLOCK = 0.
+      (ffi-write-u64 km 0 512)
+      (c-sigmask 0 km 0)
+      (c-memcpy gatt att-buf 160)
+      (let ((ncpu (ffi-read-i32 gatt 8)))
+        (if (or (fx< ncpu 1) (fx> ncpu 4) (= mem-buf 0))
+          1
+          (progn (ffi-write-u64 gmem 0 mem-buf) 0)))))
+
+  ;; Kick vCPUs 0..ncpu-1 with immediate_exit=1 and SIGUSR1.
+  (def- kick-vcpus ((att int) (i i64) (ncpu i64)) -> i64 !ffi
+    (if (fx>= i ncpu) 0
+      (let ((run (ffi-read-u64 att (fx+ 64 (fx* i 8))))
+            (th (ffi-read-u64 (c-sync-ptr 4 i) 0)))
+        (if (not (= run 0)) (c-set-imex run) nil)
+        (if (not (= th 0)) (c-pthread-kill th 10) nil)
+        (kick-vcpus att (fx+ i 1) ncpu))))
+
+  ;; First-writer-wins VM stop: records exit code and stop reason, kicks vCPUs, and signals stop eventfd.
+  (def vm-finish ((code i64) (why-id i64)) -> i64 !ffi
+    (if (not (fx= (c-sync-op 4 0 1) 0)) 0
+      (let ((att (c-sync-ptr 7 0))
+            (mem (ffi-read-u64 (c-sync-ptr 8 0) 0))
+            (io (ffi-alloc-buf 80)))
+        (c-sync-op 3 13 code)
+        (if (not (= io 0))
+          (progn
+            (ffi-zeroize! io 80)
+            (ffi-write-u64 io 0 14)
+            (ffi-write-i64 io 8 why-id)
+            (c-vmm3-leaf mem 3600 0 0 io 80)
+            (ffi-free-buf io 80))
+          nil)
+        (kick-vcpus att 0 (ffi-read-i32 att 8))
+        (c-sync-op 3 12 1)
+        (let ((sfd (ffi-read-i32 att 12)))
+          (if (fx>= sfd 0)
+            (let ((one (ffi-alloc-buf 8)))
+              (if (not (= one 0))
+                (progn (ffi-write-u64 one 0 1) (c-write sfd one 8) (ffi-free-buf one 8))
+                nil))
+            nil))
+        0)))
+
+  ;; Decode packed vmm4 slice tag ((off << 3) | base) into a host pointer (0 for tag 6 = NULL).
+  (def- vmm-ptr ((tag i64) (mem int) (st int) (io int) (ram int) (run int) (scr int)) -> int
+    (if (fx= tag 6) 0
+      (let ((base (fxand tag 7))
+            (off (fxshr tag 3)))
+        (cond
+          ((fx= base 0) (+ mem off))
+          ((fx= base 1) (+ st off))
+          ((fx= base 2) (+ io off))
+          ((fx= base 3) (+ ram off))
+          ((fx= base 4) (+ run off))
+          ((fx= base 5) (+ (if (= scr 0) mem scr) off))
+          (t 0)))))
+
+  ;; Handle act==2: pthread_cond signal/broadcast/wait/timedwait.
+  (def- exec-act2 ((io int) (aux int)) -> i64 !ffi
+    (let* ((c0 (as-fx (ffi-read-i64 io 96)))
+           (c1 (as-fx (ffi-read-i64 io 104)))
+           (cv (if (not (fx= c0 0)) (c-sync-ptr 1 (fx- c0 1)) (c-sync-ptr 2 0)))
+           (lk (c-sync-ptr 0 (if (not (fx= c0 0)) (fx- c0 1) 0))))
+      (cond
+        ((fx= c1 0) (c-cond-sig cv) 0)
+        ((fx= c1 1) (c-cond-bcast cv) 0)
+        ((fx= c1 2) (c-cond-wait cv lk) 0)
+        (t
+         (ffi-write-i64 aux 0 (ffi-read-i64 io 112))
+         (ffi-write-i64 aux 8 (ffi-read-i64 io 120))
+         (ffi-write-u64 io 144 (c-cond-timedwait cv lk aux))
+         0))))
+
+  ;; Handle act==3: vmm3_leaf_call dispatch, COM1 I/O leaf, or VirtIO-GPU PPM buffer alloc/free. Returns new ppm ptr.
+  (def- exec-act3 ((io int) (mem int) (st int) (ram int) (run int) (scr int) (ppm int)) -> int !ffi
+    (let ((c0 (as-fx (ffi-read-i64 io 96))))
+      (cond
+        ((and (fx>= c0 0) (fx< c0 21))
+         (let ((p0 (vmm-ptr (as-fx (ffi-read-i64 io 192)) mem st io ram run scr))
+               (l0 (as-fx (ffi-read-i64 io 200)))
+               (p1 (vmm-ptr (as-fx (ffi-read-i64 io 208)) mem st io ram run scr))
+               (l1 (as-fx (ffi-read-i64 io 216)))
+               (p2 (vmm-ptr (as-fx (ffi-read-i64 io 224)) mem st io ram run scr))
+               (l2 (as-fx (ffi-read-i64 io 232))))
+           (ffi-write-i64 io 144 (c-vmm3-leaf p0 l0 p1 l1 p2 l2))
+           ppm))
+        ((fx= c0 21)
+         (let* ((isz (ffi-read-u8 run 33))
+                (icnt (ffi-read-u32 run 36))
+                (doff (ffi-read-u64 run 40)))
+           (ffi-write-i64 io 144 (c-vmm3-leaf (+ mem 1600) 536 (+ run doff) (fx* isz icnt) (+ io 192) 48))
+           ppm))
+        ((fx= (as-fx (ffi-read-i64 io 104)) 0)
+         ;; VGPU_PPM_SIZE = 15 + 320 * 200 * 3 = 192015; VMM_GPU_OFF + 320 = 16128; FB = 256000.
+         (let ((p (c-malloc 192015)))
+           (if (not (= p 0)) (c-vmm3-leaf (+ mem 16128) 256000 p 192015 0 0) 0)
+           (ffi-write-u64 io 144 (if (= p 0) 0 1))
+           p))
+        (t
+         (if (not (= ppm 0)) (c-free ppm) nil)
+         0))))
+
+  ;; Drain all pending datagrams on net_fd with MSG_DONTWAIT(64).
+  (def- drain-net-fd ((nfd i64) (buf int)) -> i64 !ffi
+    (if (or (fx< nfd 0) (<= (c-recv nfd buf 2048 64) 0)) 0
+      (drain-net-fd nfd buf)))
+
+  ;; Handle act==7: host VirtIO-Net socket send, drain, poll(20ms), or recv + vmm3_leaf_call.
+  (def- exec-act7 ((io int) (att int) (mem int) (buf int) (aux int)) -> i64 !ffi
+    (let ((c0 (as-fx (ffi-read-i64 io 96)))
+          (nfd (ffi-read-i32 att 16)))
+      (cond
+        ((fx= c0 0)
+         (c-send nfd (+ mem (as-fx (ffi-read-i64 io 104))) (as-fx (ffi-read-i64 io 112)) 64) 0)
+        ((fx= c0 1) (drain-net-fd nfd buf))
+        ((fx= c0 2)
+         (ffi-write-i32 aux 0 nfd)
+         (ffi-write-i32 aux 4 1)
+         (ffi-write-i64 io 144 (c-poll aux 1 20))
+         0)
+        (t
+         (ffi-write-i64 aux 0 (c-recv nfd buf 2048 64))
+         (ffi-write-u64 aux 8 0)
+         (ffi-write-i64 io 144 (c-vmm3-leaf (+ mem 11584) 4224 buf 2048 aux 16))
+         0))))
+
+  ;; Handle act==8: atomic file ops (c0<=6), vtpm eventfd kick (10), stdin poll/read (11), or COM1 stdout flush (12).
+  (def- exec-act8 ((io int) (att int) (mem int) (ppm int) (aux int)) -> i64 !ffi
+    (let ((c0 (as-fx (ffi-read-i64 io 96))))
+      (cond
+        ((and (fx>= c0 0) (fx<= c0 6))
+         (let* ((dst-p (+ mem (as-fx (ffi-read-i64 io 144))))
+                (tmp-p (+ mem (as-fx (ffi-read-i64 io 152))))
+                (c2 (as-fx (ffi-read-i64 io 112)))
+                (fd (if (fx= c2 -2) (ffi-read-i32 att 132) c2))
+                (res (cond
+                       ((fx= c0 1)
+                        (let ((s (ffi-read-cstr tmp-p 1024))) (c-unlink (if (stringp s) s ""))))
+                       ((fx= c0 2)
+                        (let ((s (ffi-read-cstr tmp-p 1024))) (c-open (if (stringp s) s "") 655809 384)))
+                       ((fx= c0 3)
+                        (let ((base (if (fx= (as-fx (ffi-read-i64 io 104)) 0) mem ppm)))
+                          (c-write fd (+ base (as-fx (ffi-read-i64 io 120))) (as-fx (ffi-read-i64 io 128)))))
+                       ((fx= c0 4) (c-fsync fd))
+                       ((fx= c0 5) (c-close fd))
+                       (t
+                        (let ((stmp (ffi-read-cstr tmp-p 1024))
+                              (sdst (ffi-read-cstr dst-p 1024)))
+                          (c-rename (if (stringp stmp) stmp "") (if (stringp sdst) sdst ""))))))
+                (e (get-errno)))
+           (ffi-write-i64 io 144 res)
+           (ffi-write-u64 io 152 e)
+           0))
+        ((fx= c0 10)
+         (let ((efd (ffi-read-i32 att 144)))
+           (if (fx>= efd 0) (progn (ffi-write-u64 aux 0 1) (c-write efd aux 8) 0) 0)))
+        ((fx= c0 11)
+         (let ((inter (ffi-read-i32 att 128)))
+           (ffi-write-i32 aux 0 0)
+           (ffi-write-i32 aux 4 1)
+           (let ((n (if (and (not (fx= inter 0)) (fx> (c-poll aux 1 0) 0))
+                      (c-read 0 (+ mem 3344) 256)
+                      0)))
+             (ffi-write-i64 io 144 n)
+             0)))
+        ((fx= c0 12)
+         (let ((n (as-fx (ffi-read-i64 io 104))))
+           (if (fx> n 0)
+             (progn (c-sync-op 0 7 0) (write-all 1 (+ mem 1624) 0 n) (c-sync-op 1 7 0) 0)
+             0)))
+        (t 0))))
+
+  ;; Handle act==9: clock_gettime (0=MONOTONIC, 4=REALTIME), usleep (1), nanosleep (2), or vm-finish.
+  (def- exec-act9 ((io int) (aux int)) -> i64 !ffi
+    (let ((c0 (as-fx (ffi-read-i64 io 96))))
+      (cond
+        ((or (fx= c0 0) (fx= c0 4))
+         (c-clock-gettime (if (fx= c0 0) 1 0) aux)
+         (let ((sec (ffi-read-i64 aux 0))
+               (nsec (ffi-read-i64 aux 8)))
+           (ffi-write-u64 io 144 (if (fx= c0 0) (+ (* sec 1000000000) nsec) sec))
+           (ffi-write-u64 io 152 nsec)
+           0))
+        ((fx= c0 1) (c-usleep (as-fx (ffi-read-i64 io 104))) 0)
+        ((fx= c0 2)
+         (ffi-write-i64 aux 0 0)
+         (ffi-write-i64 aux 8 (ffi-read-i64 io 104))
+         (c-nanosleep aux 0)
+         0)
+        (t
+         (let ((dv (as-fx (ffi-read-i64 io 104))))
+           (if (fx>= dv 0) (c-sync-op 3 14 (fx+ dv 1)) 0)
+           (vm-finish (as-fx (ffi-read-i64 io 120)) (as-fx (ffi-read-i64 io 112))))))))
+
+  ;; Coroutine step loop for vmm4_step driving host effects act==1..9 over caller-owned workspace.
+  (def- vmm-exec-loop ((att int) (mem int) (ram int) (run int) (scr int)
+                       (st int) (io int) (buf int) (aux int) (ppm int)) -> i64 !ffi
+    (let* ((sel-tag (as-fx (ffi-read-i64 io 240)))
+           (sel-len (as-fx (ffi-read-i64 io 248)))
+           (act (as-fx (c-vmm4-step st 416 io 256 (vmm-ptr sel-tag mem st io ram run scr) sel-len))))
+      (cond
+        ((fx= act 0)
+         (if (not (= ppm 0)) (c-free ppm) nil)
+         (as-fx (ffi-read-i64 io 0)))
+        ((fx= act 15) (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 1)
+         (ffi-write-u64 io 144 (c-sync-op (as-fx (ffi-read-i64 io 96))
+                                          (as-fx (ffi-read-i64 io 104))
+                                          (as-fx (ffi-read-i64 io 112))))
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 2)
+         (exec-act2 io aux)
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 3)
+         (let ((nppm (exec-act3 io mem st ram run scr ppm)))
+           (vmm-exec-loop att mem ram run scr st io buf aux nppm)))
+        ((fx= act 4)
+         (let ((addr (+ ram (fx+ (as-fx (ffi-read-i64 io 104)) 2))))
+           (if (fx= (as-fx (ffi-read-i64 io 96)) 0)
+             (ffi-write-u64 io 144 (c-u16-atomic addr 0 0))
+             (c-u16-atomic addr 1 (fxand (as-fx (ffi-read-i64 io 112)) 65535))))
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 5)
+         (let ((vfd (ffi-read-i32 att 4))
+               (gsi (fx+ 16 (as-fx (ffi-read-i64 io 96)))))
+           (ffi-write-i32 aux 0 gsi)
+           (ffi-write-i32 aux 4 1)
+           (let ((b1 (not (= (c-ioctl vfd 1074310753 aux) 0))))
+             (ffi-write-i32 aux 4 0)
+             (let ((b2 (not (= (c-ioctl vfd 1074310753 aux) 0))))
+               (ffi-write-u64 io 144 (if (or b1 b2) 1 0)))))
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 6)
+         (let ((c0 (as-fx (ffi-read-i64 io 96)))
+               (dfd (ffi-read-i32 att 20)))
+           (ffi-write-i64 io 144
+             (cond
+               ((fx= c0 2) (c-fdatasync dfd))
+               ((fx= c0 0) (c-pread dfd (+ mem (as-fx (ffi-read-i64 io 104)))
+                                    (as-fx (ffi-read-i64 io 112)) (ffi-read-i64 io 120)))
+               (t (c-pwrite dfd (+ mem (as-fx (ffi-read-i64 io 104)))
+                            (as-fx (ffi-read-i64 io 112)) (ffi-read-i64 io 120))))))
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 7)
+         (exec-act7 io att mem buf aux)
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 8)
+         (exec-act8 io att mem ppm aux)
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        ((fx= act 9)
+         (exec-act9 io aux)
+         (vmm-exec-loop att mem ram run scr st io buf aux ppm))
+        (t (vmm-exec-loop att mem ram run scr st io buf aux ppm)))))
+
+  ;; Execute one vmm4 coroutine invocation using pre-allocated 2752-byte workspace ws.
+  (def- vmm-exec-ws ((kind i64) (a0 i64) (ws int)) -> i64 !ffi
+    (let* ((att (c-sync-ptr 7 0))
+           (mem (ffi-read-u64 (c-sync-ptr 8 0) 0))
+           (ram (ffi-read-u64 att 32))
+           (run (ffi-read-u64 att (fx+ 64 (fx* (if (and (fx>= a0 0) (fx< a0 4)) a0 0) 8))))
+           (scr (ffi-read-u64 att 104))
+           (st ws)
+           (io (+ ws 416))
+           (buf (+ ws 672))
+           (aux (+ ws 2720)))
+      (ffi-zeroize! st 672)
+      (ffi-write-u64 st 392 (ffi-read-u64 att 24))
+      (ffi-write-u64 st 400 (if (= scr 0) 0 (ffi-read-u64 att 112)))
+      (ffi-write-u64 io 0 kind)
+      (ffi-write-u64 io 8 a0)
+      (ffi-write-u64 io 240 1)
+      (vmm-exec-loop att mem ram run scr st io buf aux 0)))
+
+  ;; Execute one vmm4 coroutine invocation with a temporary workspace.
+  (def vmm-exec ((kind i64) (a0 i64)) -> i64 !ffi
+    (let ((ws (ffi-alloc-buf 2752)))
+      (if (= ws 0) -1
+        (let ((r (vmm-exec-ws kind a0 ws)))
+          (ffi-free-buf ws 2752)
+          r))))
+
+  ;; Worker thread entry point (kind=1 blk, 3 net, 5 gpu/timer).
+  (def worker-main ((kind i64)) -> i64 !ffi (vmm-exec kind 0))
+
+  ;; Pin current vCPU pthread to host core `pin` when non-negative; exits 1 on failure.
+  (def- pin-vcpu ((pin i64)) -> i64 (!io !ffi)
+    (if (fx< pin 0) 0
+      (let ((mask (ffi-alloc-buf 128)))
+        (if (= mask 0) (progn (c-exit 1) 1)
+          (progn
+            (ffi-zeroize! mask 128)
+            (if (fx< pin 1024)
+              (ffi-write-u8 mask (fxshr pin 3) (fxshl 1 (fxand pin 7)))
+              nil)
+            (let ((rc (c-setaffinity (c-pthread-self) 128 mask)))
+              (ffi-free-buf mask 128)
+              (if (fx= rc 0) 0
+                (progn (print-err (cat "kvm_unified: cannot pin to CPU " (str pin))) (c-exit 1) 1))))))))
+
+  ;; vCPU KVM_RUN execution loop reusing pre-allocated workspace ws and zero timespec ts0.
+  (def- vcpu-run-loop ((i i64) (vfd i64) (km int) (ts0 int) (ws int)) -> i64 (!io !ffi)
+    (cond
+      ((not (fx= (c-sync-op 2 0 0) 0)) 0)
+      ((< (c-ioctl vfd 44672 0) 0)
+       (let ((e (get-errno)))
+         (if (or (fx= e 4) (fx= e 11))
+           (progn
+             (if (and (fx= e 4) (fx= (c-sync-op 2 0 0) 0)) (c-sigtimedwait km 0 ts0) 0)
+             (vcpu-run-loop i vfd km ts0 ws))
+           (progn
+             (print-err (cat "kvm_unified: vcpu " (str i) " KVM_RUN: " (errno-str e)))
+             (vm-finish 1 10)
+             0))))
+      (t
+       (progn
+         (vmm-exec-ws 6 i ws)
+         (vcpu-run-loop i vfd km ts0 ws)))))
+
+  ;; vCPU pthread entry point: pins CPU, unblocks fallback SIGUSR1 if needed, waits barrier, and runs KVM_RUN loop.
+  (def vcpu-main ((i i64)) -> i64 (!io !ffi)
+    (let* ((att (c-sync-ptr 7 0))
+           (mem (ffi-read-u64 (c-sync-ptr 8 0) 0))
+           (km (c-sync-ptr 9 0))
+           (pin (ffi-read-i32 mem (fx+ 72 (fx* i 4)))))
+      (pin-vcpu pin)
+      (if (not (fx= (ffi-read-i32 att 156) 0)) (c-sigmask 1 km 0) 0)
+      (c-bar-wait (c-sync-ptr 3 0))
+      (let ((ws (ffi-alloc-buf 2752))
+            (ts0 (ffi-alloc-buf 16)))
+        (if (or (= ws 0) (= ts0 0))
+          (progn
+            (if (not (= ws 0)) (ffi-free-buf ws 2752) nil)
+            (if (not (= ts0 0)) (ffi-free-buf ts0 16) nil)
+            (vm-finish 1 10)
+            0)
+          (progn
+            (ffi-zeroize! ts0 16)
+            (vcpu-run-loop i (ffi-read-i32 att (fx+ 48 (fx* i 4))) km ts0 ws)
+            (ffi-free-buf ts0 16)
+            (ffi-free-buf ws 2752)
+            0))))))

@@ -37,7 +37,7 @@ static i64 pool_call(int is_dma, unsigned op, unsigned arg, u64 pa) {
                        is_dma ? dma_owner : frame_owner,
                        is_dma ? (i64)sizeof dma_owner : (i64)sizeof frame_owner, (u8 *)w, sizeof w);
 }
-static u64 pool_op(int is_dma, int is_free, u8 own, u64 pa, int fl) {
+u64 kpool_op(int is_dma, int is_free, u8 own, u64 pa, int fl) {
   if (is_free) {
     if (!is_dma && (pa < G_POOL || pa >= G_POOL + (u64)G_POOL_FRAMES * PG))
       panic("frame_free outside the pool");
@@ -58,83 +58,57 @@ static u64 pool_op(int is_dma, int is_free, u8 own, u64 pa, int fl) {
     memset(pa_ptr(out), 0, PG);
   return out;
 }
-u64 frame_alloc(u8 owner) { return pool_op(0, 0, owner, 0, 2); }
-u64 frame_alloc_raw(u8 owner) { return pool_op(0, 0, owner, 0, 1); }
-u64 dma_alloc(unsigned d) { return pool_op(1, 0, (u8)(d + 1), 0, 2); }
-void frame_free_locked(u64 pa) { (void)pool_op(0, 1, 0, pa, 0); }
-void dma_free_locked(u64 pa) { (void)pool_op(1, 1, 0, pa, 0); }
-void frame_free(u64 pa) { (void)pool_op(0, 1, 0, pa, 1); }
-void dma_free(u64 pa) { (void)pool_op(1, 1, 0, pa, 1); }
 
-static i64 kdom_run(u64 fid, u64 dm, u64 vm[160], u64 *f) {
+static inline u8 *kdom_bp(u8 *const *base, u64 b, u64 off) {
+  return b == 11 ? pa_ptr(off) : (b == 0 ? 0 : base[b] + off);
+}
+
+static i64 kdom_run(u64 fid, u64 dm, const u64 init[20], u64 p62, u64 p63, u64 p66, u64 p67,
+                    u64 p68, u64 p69, u64 *f) {
   static volatile u32 *const locks[3] = {&sched_lock, &frame_lock, &print_lock};
-  u64 lrf[4] = {0};
+  static u64 g_dom_vm[MAX_CPUS][4][340];
+  static volatile u32 g_dom_sp[MAX_CPUS];
+  unsigned c = cpu_id();
+  u32 sp = __atomic_fetch_add(&g_dom_sp[c], 1, __ATOMIC_ACQ_REL);
+  u64 *vm = g_dom_vm[c][sp & 3u];
+  memset(vm, 0, 340 * 8);
+  if (init)
+    memcpy(vm, init, 20 * 8);
   vm[0] = fid;
+  vm[62] = p62;
+  vm[63] = p63;
   vm[64] = dm;
+  vm[66] = p66;
+  vm[67] = p67;
+  vm[68] = p68;
+  vm[69] = p69;
+  vm[321] = pcid_on;
+  u8 *const base[11] = {0,         (u8 *)doms,   st,   caps_all, objs,    frame_owner,
+                        dma_owner, (u8 *)percpu, mbox, (u8 *)f,  (u8 *)vm};
+  u64 lrf[8] = {0};
   for (i64 act;
-       (act = kc5_dom_step((u8 *)doms, sizeof doms, st, ST_LEN, (u8 *)vm, 160 * 8)) != 0;) {
+       (act = kc7_dom_step((u8 *)doms, sizeof doms, st, ST_LEN, (u8 *)vm, 340 * 8)) != 0;) {
     if (act == 15)
       continue;
     u64 a0 = vm[4], a1 = vm[5], a2 = vm[6], a3 = vm[7], a4 = vm[8], a5 = vm[9];
-    if (act == 1) {
+    if (act == 1 || act == 2) {
       if (a1)
-        lrf[a2] = spin_lock_irqsave(locks[a0]);
+        act == 1 ? (void)(lrf[a2] = spin_lock_irqsave(locks[a0]))
+                 : spin_unlock_irqrestore(locks[a0], lrf[a2]);
       else
-        spin_lock(locks[a0]);
-    } else if (act == 2) {
-      if (a1)
-        spin_unlock_irqrestore(locks[a0], lrf[a2]);
-      else
-        spin_unlock(locks[a0]);
+        act == 1 ? spin_lock(locks[a0]) : spin_unlock(locks[a0]);
     } else if (act == 3) {
-      u8 *const tabs[17] = {0,
-                            (u8 *)doms,
-                            st,
-                            caps_all,
-                            objs,
-                            frame_owner,
-                            dma_owner,
-                            (u8 *)percpu,
-                            mbox,
-                            LAPIC,
-                            (u8 *)f,
-                            (a1 == 11 || a2 == 11) ? dom_pt((unsigned)(a5 & 255)) : 0,
-                            (a1 == 12 || a2 == 12) ? dom_pt((unsigned)(a5 >> 8)) : 0,
-                            (u8 *)(uintptr_t)vm[62],
-                            pa_ptr(a5),
-                            (u8 *)(vm + 72),
-                            (u8 *)(vm + 90)};
-      const i64 tl[17] = {0,
-                          sizeof doms,
-                          ST_LEN,
-                          sizeof caps_all,
-                          OBJS_LEN,
-                          sizeof frame_owner,
-                          sizeof dma_owner,
-                          sizeof percpu,
-                          MBOX_LEN,
-                          LAPIC_LEN,
-                          CTX_BYTES,
-                          PG,
-                          PG,
-                          (i64)vm[63],
-                          PG,
-                          64,
-                          520};
       u8 *pc = (u8 *)vm + a3;
-      vm[3] = (u64)(a0 == 0   ? kc6_leaf_call(tabs[a1], tl[a1], tabs[a2], tl[a2], pc, (i64)a4)
-                    : a0 == 4 ? pool_call((unsigned)g64(pc, 0), (unsigned)g64(pc, 8),
-                                          (unsigned)g64(pc, 16), g64(pc, 24))
-                              : -22);
+      vm[3] =
+          (u64)(a0 == 0   ? kc6_leaf_call(kdom_bp(base, vm[322], vm[323]), (i64)vm[324],
+                                          kdom_bp(base, vm[325], vm[326]), (i64)vm[327], pc, (i64)a4)
+                : a0 == 4 ? pool_call((unsigned)g64(pc, 0), (unsigned)g64(pc, 8),
+                                      (unsigned)g64(pc, 16), g64(pc, 24))
+                          : -22);
     } else if (act == 4) {
-      if (a0 == 0)
-        vm[3] = frame_alloc((u8)a1);
-      else if (a0 == 1)
-        frame_free(a1);
-      else if (a0 == 2)
-        vm[3] = dma_alloc((unsigned)a1);
-      else if (a0 == 3)
-        dma_free(a1);
+      if (a0 <= 3)
+        vm[3] = kpool_op((int)(a0 >> 1), (int)(a0 & 1), (u8)(a0 == 2 ? a1 + 1 : a1), a1,
+                         (a0 & 1) ? 1 : 2);
       else if (a0 == 4)
         vm[3] = (u64)upt_map(dom_pt((unsigned)a1), PG, (i64)a2, (i64)a3, (i64)a4);
       else if (a0 == 5)
@@ -146,7 +120,7 @@ static i64 kdom_run(u64 fid, u64 dm, u64 vm[160], u64 *f) {
         (void)kc6_leaf_call(pa_ptr(dm0->pml4), PG, pa_ptr(dm0->pdpt), PG, pa_ptr(dm0->pd), PG);
       } else if (a0 == 7)
         invlpg(a1);
-      else if (a0 == 8)
+      else
         vm[3] = (u64)dom_map_fresh((unsigned)a1, a2, (i64)a3);
     } else if (act == 5) {
       if (a0 == 0)
@@ -162,27 +136,21 @@ static i64 kdom_run(u64 fid, u64 dm, u64 vm[160], u64 *f) {
         vm[3] = clock_ns();
       else if (a0 == 7)
         uart_write((const char *)vm + a1, a2);
-      else if (a0 == 8)
-        panic(a1 == 3   ? "kernel object table"
-              : a1 == 2 ? "SYSCALL without a current domain"
-              : a1      ? "domain object retired"
-                        : "ipc ring");
-      else if (a0 == 9)
+      else if (a0 == 8) {
+        static const char *const errs[4] = {"ipc ring", "domain object retired",
+                                            "SYSCALL without a current domain",
+                                            "kernel object table"};
+        panic(errs[a1 & 3u]);
+      } else if (a0 == 9)
         vm[3] = (u64)dom_copy_from_user((unsigned)a1, (u8 *)vm + a2, a3, a4);
-      else if (a0 == 10 || a0 == 11) {
-        u64 v2[160] = {0, 0, a1};
-        v2[66] = pcid_on;
-        vm[3] = (u64)kdom_run(a0 == 11 ? 258u : 0u, a0 == 10 ? 1u : 0u, v2, 0);
-      } else if (a0 == 12) {
+      else if (a0 == 12) {
         u64 dx[64] = {4, 0, 0, 0, 0, 0, 0, a1, 2000ull * tsc_khz};
         (void)kdev_exec(0, dx, 0, 0, 0, 0, 0);
       } else if (a0 == 13)
         memset(caps_all + a1 * CAPS_DOM, 0, CAPS_DOM);
     } else if (act == 6) {
-      if (a0 == 0)
-        vm[3] = (u64)irq_take((unsigned)a1, (unsigned)a2);
-      else if (a0 == 1 || a0 == 2)
-        vm[3] = (u64)kdev_dir(9, (a0 == 1 ? 2u : 3u) | (a1 << 8), a2, a0 == 1 ? 1 : 0, 0, 0, 0);
+      if (a0 == 1)
+        vm[3] = (u64)kdev_dir(9, a1, a2, a3, 0, 0, 0);
       else if (a0 == 3) {
         u64 dx[64] = {2, 0, 0, 0, 0, 0, 0, a1, a2, a3, a4, a5};
         vm[3] = (u64)kdev_exec(0, dx, 0, 0, 0, 0, 0);
@@ -193,12 +161,7 @@ static i64 kdom_run(u64 fid, u64 dm, u64 vm[160], u64 *f) {
                               : stage_spawn(a2, a3, (int)a1, (u32)a4 & 0xff, 0, av, -1));
       } else if (a0 == 7)
         memcpy(a1 ? (u8 *)f : ((u8 *)vm + a2), a1 ? ((u8 *)vm + a2) : (u8 *)f, CTX_BYTES);
-      else if (a0 == 11 || a0 == 12 || a0 == 18) {
-        u64 v2[160] = {0, 0, a1, 0, 0, 0, 0, 0, 0, 0, a2, a3, a4};
-        v2[62] = vm[62];
-        v2[63] = vm[63];
-        vm[3] = (u64)kdom_run(a0 == 12 ? 256u : 0u, a0 == 18 ? 3u : 0u, v2, 0);
-      } else if (a0 == 13) {
+      else if (a0 == 13) {
         if (a2 == 0)
           f[F_RIP] -= 2;
         if (a2 <= 1)
@@ -222,21 +185,15 @@ static i64 kdom_run(u64 fid, u64 dm, u64 vm[160], u64 *f) {
         vm[3] = (u64)capstone_syscall_dispatch((unsigned)a1, (unsigned)a2, f);
     }
   }
-  return (i64)vm[3];
+  i64 res = (i64)vm[3];
+  __atomic_fetch_sub(&g_dom_sp[c], 1, __ATOMIC_ACQ_REL);
+  return res;
 }
 
 i64 kdom_dir(u64 dm, u64 d, u64 p0, u64 p1, u64 p2, u64 p3) {
-  u64 vm[160] = {0, 0, d};
-  vm[62] = p0;
-  vm[63] = p1;
-  vm[66] = p0;
-  vm[67] = p1;
-  vm[68] = p2;
-  vm[69] = p3;
-  return kdom_run(0, dm, vm, 0);
+  u64 init[20] = {0, 0, d};
+  return kdom_run(0, dm, init, p0, p1, p0, p1, p2, p3, 0);
 }
-int dom_as_create(unsigned d) { return (int)kdom_dir(1, d, pcid_on, 0, 0, 0); }
-i64 dom_map_fresh(unsigned d, u64 va, i64 flags) { return kdom_dir(2, d, va, (u64)flags, 0, 0); }
 i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload) {
   u64 used[4], op = 117;
   i64 nl = kc6_leaf_call((u8 *)img, (i64)n, (u8 *)used, sizeof used, (u8 *)&op, 8);
@@ -245,41 +202,21 @@ i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload) {
   *nload = (u64)nl;
   return 0;
 }
-i64 dom_elf_map(unsigned d, const u8 *img, u64 n) {
-  return kdom_dir(3, d, (u64)(uintptr_t)img, n, 0, 0);
-}
-int dom_copy_from_user(unsigned d, void *dst, u64 va, u64 len) {
-  return (int)kdom_dir(4, d, va, len, 0, (u64)(uintptr_t)dst);
-}
-int dom_copy_to_user(unsigned d, u64 va, const void *src, u64 len) {
-  return (int)kdom_dir(4, d, va, len, 1, (u64)(uintptr_t)src);
-}
 i64 dom_spawn(const u8 *img, u64 len, int parent, u32 capmask, u32 aff, const u64 arg[3],
               int peer) {
-  u64 hw = ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0);
-  u64 vm[160] = {0,
-                 0,
-                 0,
-                 0,
-                 0,
-                 0,
-                 0,
-                 0,
-                 0,
-                 0,
-                 (u64)(i64)parent,
-                 capmask,
-                 aff,
-                 arg[0],
-                 arg[1],
-                 arg[2],
-                 (u64)(i64)peer,
-                 (1u << ncpu) - 1u,
-                 hw,
-                 len >= 64 ? g64(img, 24) : 0};
-  vm[62] = (u64)(uintptr_t)img;
-  vm[63] = len;
-  return kdom_run(0, 5, vm, 0);
+  u64 init[20] = {0}, hw = ((xcr0_val & 4) ? AOS_HW_AVX : 0) | (xsave_mode ? AOS_HW_XSAVE : 0);
+  u64 a[10] = {(u64)(i64)parent,
+               capmask,
+               aff,
+               arg[0],
+               arg[1],
+               arg[2],
+               (u64)(i64)peer,
+               (1u << ncpu) - 1u,
+               hw,
+               len >= 64 ? g64(img, 24) : 0};
+  memcpy(init + 10, a, sizeof a);
+  return kdom_run(0, 5, init, (u64)(uintptr_t)img, len, 0, 0, 0, 0, 0);
 }
 i64 stage_spawn(u64 sector, u64 len, int parent, u32 capmask, u32 aff, const u64 arg[3], int peer) {
   static volatile u32 stage_busy;
@@ -303,13 +240,12 @@ void domain_fault(u64 *f, u64 vec) {
     capstone_cut1_fault(f, c, vec);
     return;
   }
-  u64 vm[160] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, c, vec, read_cr2(), f[F_RIP]};
-  (void)kdom_run(514u, 0, vm, f);
+  u64 init[20] = {[10] = c, [11] = vec, [12] = read_cr2(), [13] = f[F_RIP]};
+  (void)kdom_run(514u, 0, init, 0, 0, 0, 0, 0, 0, f);
 }
 int syscall_dispatch(u64 *f) {
   check_entry_flags();
-  u64 vm[160] = {0, 0,        0,        0,        0,        0,        0,        0,       0,
-                 0, cpu_id(), f[F_RAX], f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8], ncpu};
-  vm[66] = capstone_mode;
-  return (int)kdom_run(0, 6, vm, f);
+  u64 init[20] = {[10] = cpu_id(), [11] = f[F_RAX], [12] = f[F_RDI], [13] = f[F_RSI],
+                  [14] = f[F_RDX], [15] = f[F_R10], [16] = f[F_R8],  [17] = ncpu};
+  return (int)kdom_run(0, 6, init, 0, 0, capstone_mode, 0, 0, 0, f);
 }

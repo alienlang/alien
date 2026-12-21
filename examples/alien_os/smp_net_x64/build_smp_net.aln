@@ -349,9 +349,9 @@
          (base (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"))
          (sk-err (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves.x64.airdump") t 68 "sk x86-64"))
          (sk2x-err (if (fx> (len sk-err) 0) sk-err
-                     (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves-2.x64.airdump") t 5 "sk2 x86-64")))
+                     (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves-2.x64.airdump") t 7 "sk2 x86-64")))
          (sk2a-err (if (fx> (len sk2x-err) 0) sk2x-err
-                     (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves-2.a64.airdump") t 5 "sk2 AArch64")))
+                     (verify-dump "build/alien-ir-verify" (cat work "/smp-kernel-leaves-2.a64.airdump") t 7 "sk2 AArch64")))
          (hal-p (cat work "/smp-hal-isa.x64.airdump"))
          (hal-err (if (fx> (len sk2a-err) 0) sk2a-err
                     (let ((hp (verify-dump "build/alien-ir-verify" hal-p nil 8 "hal ISA x86-64")))

@@ -168,19 +168,7 @@ void os_rsp0(uintptr_t sp) {
 
 void os_rsp0_reset(void) { os_rsp0((uintptr_t)exception_stack_top); }
 
-/* Revokes a slot, then reads back its root and derived child capabilities for the caller. */
-static int64_t retire_slot(unsigned slot, int64_t *root, int64_t *child) {
-    int64_t epoch = boot_revoke(BUF_ARGS(kc.caps), BUF_ARGS(kc.objs), slot);
-    if (epoch < 2) os_panic("capability epoch");
-    *root = cap_check(BUF_ARGS(kc.caps), BUF_ARGS(kc.objs), slot, 1);
-    *child = cap_check(BUF_ARGS(kc.caps), BUF_ARGS(kc.objs), slot + SLOTS, 1);
-    uint32_t fr = gst.domains[slot].frame;
-    memset(frames[fr], 0, PAGE);
-    if (phys_free_frame(BUF_ARGS(gst.bitmap), fr) != 0) os_panic("frame free");
-    gst.domains[slot].active = 0;
-    --gst.active_count;
-    return epoch;
-}
+static void guest_run(char *line, size_t line_len, uint64_t phase, uint64_t init_rc);
 
 /* Verify the full exception table, IST stacks, TR, PTE guards, CRC KAT, and fault classifier. */
 int os_debug_gate_ok(void) {
@@ -214,13 +202,7 @@ int kernel_fault(uint64_t vector, uint64_t error, uint64_t cs, uintptr_t fault_a
     if (fc == 2) return os_user_debug_entry_fault();
     if (os_user_fault(vector, error, fault_addr, cs)) return 1;
     if ((int64_t)fa[6] != 1) os_panic((const char *)out);
-    int64_t root = 0, child = 0;
-    if (boot_pte_map(BUF_ARGS(user_pt), 0) != 0) os_panic("unmap");
-    __asm__ volatile("invlpg (%0)" :: "r"((uintptr_t)USER_VA) : "memory");
-    (void)retire_slot((unsigned)gst.probe_slot, &root, &child);
-    if (root != 0 || child != 0) os_panic("capability survived fault revoke");
-    gst.probe_running = 0;
-    if ((int64_t)out[15] > 0) os_write((const char *)out, (size_t)out[15]);
+    guest_run((char *)out, sizeof out, 210, out[15]);
     return 0;
 }
 
@@ -233,12 +215,12 @@ int os_fs_ensure(void) {
     return (int)gst.fs_status;
 }
 
-static void guest_run(char *line, uint64_t phase, uint64_t init_rc) {
+static void guest_run(char *line, size_t line_len, uint64_t phase, uint64_t init_rc) {
     uint64_t *a = cmd_ctx.act;
     cmd_ctx.st[0] = phase;
     a[1] = init_rc;
     for (;;) {
-        int64_t act = guest4_step((uint8_t *)&gst, sizeof gst, (uint8_t *)line, 256,
+        int64_t act = guest4_step((uint8_t *)&gst, sizeof gst, (uint8_t *)line, line_len,
                                   (uint8_t *)&cmd_ctx, sizeof cmd_ctx);
         if (act == 0 || act == 1 || act == 21) {
             if ((int64_t)a[1] > 0) os_write((const char *)cmd_ctx.out, (size_t)a[1]);
@@ -267,7 +249,15 @@ static void guest_run(char *line, uint64_t phase, uint64_t init_rc) {
             a[1] = (uint64_t)phys_alloc_frame(BUF_ARGS(gst.bitmap));
             if ((int64_t)a[1] >= 0 && a[1] < SLOTS) memset(frames[a[1]], 0, PAGE);
         } else if (act == 7) a[1] = (uint64_t)cap_check(BUF_ARGS(kc.caps), BUF_ARGS(kc.objs), a[2], 1);
-        else if (act == 10) a[1] = (uint64_t)retire_slot((unsigned)a[2], (int64_t *)&a[3], (int64_t *)&a[4]); else if (act == 12) {
+        else if (act == 9) a[1] = (uint64_t)boot_revoke(BUF_ARGS(kc.caps), BUF_ARGS(kc.objs), a[2]);
+        else if (act == 10) {
+            if (a[2] >= SLOTS) os_panic("guest frame index");
+            memset(frames[a[2]], 0, PAGE);
+            a[1] = (uint64_t)phys_free_frame(BUF_ARGS(gst.bitmap), a[2]);
+        } else if (act == 13) {
+            a[1] = (uint64_t)boot_pte_map(BUF_ARGS(user_pt), 0);
+            __asm__ volatile("invlpg (%0)" :: "r"((uintptr_t)USER_VA) : "memory");
+        } else if (act == 12) {
             a[5] = ((uint64_t)(probe_gp - probe_pf)) | ((uint64_t)(probe_ud - probe_pf) << 16) | (a[3] << 32);
             if (sys_op(frames[a[2]], PAGE, probe_pf, (uintptr_t)(probe_end - probe_pf), NULL, 7, 6) != 0)
                 os_panic("probe length");
@@ -295,7 +285,6 @@ _Noreturn void kernel_main(void) {
     (void)hal_uart_init();
     (void)boot_rdtsc();
     if (!os_bootstrap_flags_ok()) os_panic("bootstrap entry flags");
-    memset(&gst, 0, sizeof gst);
     uint64_t a[10] = {boot_magic, boot_info, (uintptr_t)__image_end};
     int64_t brc = sys_op((void *)(uintptr_t)1, BOOT_RAM_LIMIT - 1, &gst, sizeof gst, a, sizeof a, 4);
     if (brc < 0 && brc >= -3) os_panic((const char *)a);
@@ -314,9 +303,9 @@ _Noreturn void kernel_main(void) {
     os_user_init();
     if (boot_ipc(BUF_ARGS(kc.ring), 0, 0, 0) != 0) os_panic("boot IPC");
     /* Probe VirtIO-MMIO windows, mount AlienFS unless deferred, and share banner batch with prompt. */
-    guest_run(line, 200, 0);
+    guest_run(line, sizeof line, 200, 0);
     for (;;) {
-        guest_run(line, 205, (uint64_t)hal_uart_readline((uint8_t *)line, sizeof line));
+        guest_run(line, sizeof line, 205, (uint64_t)hal_uart_readline((uint8_t *)line, sizeof line));
         os_print("os> ");
     }
 }

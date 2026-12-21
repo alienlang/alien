@@ -179,12 +179,6 @@ static inline uint64_t cap_msg_blk_rep(uint16_t op, uint16_t err_code, uint32_t 
     return IPC_MSG_IS_REPLY | (uint64_t)op | ((uint64_t)err_code << 16) | ((uint64_t)(raw_flag & 1u) << 32) |
            ((uint64_t)(outcome & 0xfu) << 33);
 }
-static inline uint64_t cap_msg_blk_ping_req(uint32_t ping_word30) {
-    return (uint64_t)OP_BLK_PING | ((uint64_t)(ping_word30 & 0x3fffffffu) << 32);
-}
-static inline uint64_t cap_msg_blk_ping_rep(uint32_t ping_word30) {
-    return IPC_MSG_IS_REPLY | (uint64_t)OP_BLK_PING | ((uint64_t)(ping_word30 & 0x3fffffffu) << 32);
-}
 
 /* ---- SYS_DOM_IDENT (136 B) & SYS_SVC_READY (104 B) structs ---- */
 struct dom_ident_dep {
@@ -288,5 +282,29 @@ _Static_assert(sizeof(struct afs_policy_info) == 72, "afs_policy_info must be 72
 _Static_assert(sizeof(struct afs_mut_plan) == 176, "afs_mut_plan must be 176 bytes");
 _Static_assert(sizeof(struct egress_snapshot) == 32, "egress_snapshot must be 32 bytes");
 _Static_assert(sizeof(struct cap_inp_event) == 32, "cap_inp_event must be 32 bytes");
+
+/* V2.1 SYS_KEYSTORE_OP (27) opcodes, masks & OutcomeCode returned in RDX (Section 2.4). */
+#define KS_OP_COUNTER_READ      1u
+#define KS_OP_COUNTER_ADVANCE   2u
+#define KS_OP_CAP_MINT          3u
+#define KS_OP_CAP_REVOKE        4u
+#define KS_OP_AOSK_RECONCILE    5u
+#define KS_OP_AOSK_RESERVE      6u
+#define KS_OP_AOSK_SEAL_BLOCK   7u
+#define KS_OP_AOSK_UNSEAL_BLOCK 8u
+#define KS_OP_AOSK_STAGE_ROOT   9u
+#define KS_OP_AOSK_COMMIT       10u
+#define KS_OP_AOSK_ABORT        11u
+#define KS_OP_AOSK_GENESIS      12u
+#define KS_OP_AOSK_ATTACH_READ  13u
+#define KS_CAP_FLAG_ONESHOT     1u
+#define KS_OP_MASK_INIT  ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4))
+#define KS_OP_MASK_R3    ((1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) | \
+                          (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13))
+#define KS_OP_MASK_ALL   (KS_OP_MASK_INIT | KS_OP_MASK_R3)
+#define BOOT_OK                 0u
+#define BOOT_ERR_CLEAN          1u
+#define BOOT_ERR_INDET          2u
+#define BOOT_COMMITTED_REPAIR   3u
 
 #endif

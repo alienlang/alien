@@ -521,6 +521,14 @@
         (if (= op 32) (return (call-leaf kc4_dom_cap_op a b c)))
         (if (= op 33) (return (call-leaf kc4_dom_ipc_send a b c)))
         (if (= op 34) (return (call-leaf kc4_shell_shoot_op a b c)))
+        (if (= op 35) (return (call-leaf kcore_leaf_pt_detach_pool a b c)))
+        (if (= op 36) (return (call-leaf kcore_leaf_owner_detach_batch a b (load-u64 c 0) (load-u64 c 8))))
+        (if (= op 37) (return (call-leaf kcore_leaf_upt_range_ok a (load-u64 c 0) (load-u64 c 8) (load-u64 c 16))))
+        (if (= op 39)
+          (let ((idx i64 (load-u64 c 0)))
+            (if (and (u< idx 512) (>= (len a) 4096) (>= (len b) 4096))
+              (progn (put-u64! a (shl idx 3) (load-u64 c 8)) (put-u64! b (shl idx 3) (load-u64 c 16))))
+            (return 0)))
         (return -1)))))
 
 ;; Unified shoot_once, kdev xfer/reset/blk_io, and kdomain lifecycle/syscall FSM leaves.

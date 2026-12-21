@@ -29,14 +29,13 @@ static struct kv_request request __attribute__((section(".bss.request"), used));
 
 _Noreturn void user_main(uint64_t role) {
     static const char hello[] = "kv-svc: ready\n";
-    uint64_t out[6] = {0, 0, 0, 0, role, 0};
+    uint64_t out[8] = {0, 0, 0, 0, role, (uintptr_t)&request, 0, 0};
     int64_t rc = 0;
     for (;;) {
         uex_kv_step(&request, sizeof request, out, sizeof out, rc);
-        if (out[0] == 0) rc = call(out[1], 0, 0, 0, 0);
+        if (out[0] == 0) rc = call(out[1], 0, out[2], out[3], 0);
         else if (out[0] == 1) rc = call(SYS_CONSOLE_WRITE, 0, (uintptr_t)hello, sizeof(hello) - 1, 0);
         else if (out[0] == 2) rc = user_key(request.key, out[1]);
-        else if (out[0] == 3) rc = call(out[1], 0, (uintptr_t)&request, 0, 0);
         else exit_user((unsigned)out[1]);
     }
 }

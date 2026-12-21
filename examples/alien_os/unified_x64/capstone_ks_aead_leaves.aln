@@ -557,12 +557,38 @@
           (while (< i 2048) (put-u64! ws i 0) (set! i (+ i 8)))
           (return (if (= d 0) 0 -1)))))))
 
-;; Full Ring-0 AES-256-GCM-SIV + POLYVAL Typed Alien-S leaf module (21 leaves).
+;; Unified 2-step AES-256-GCM-SIV wrapper leaf for kkeystore.c.
+(def xa-ks-aead-run2-src ()
+  '(;; Unified 2-step AES-256-GCM-SIV runner over ws[2048] (mode at ws[2040]: 0=seal_init+tag, 1=open_init+ctr, 2=seal_ctr+wipe, 3=open_verify).
+    (def ks_aead_run2 ((ws (slice u8 mut)) (a (slice u8)) (b (slice u8 mut))) -> i64
+      (if (< (len ws) 2048) (return -1))
+      (let ((m i64 (load-u64 ws 2040)) (rc i64 0) (i i64 0))
+        (if (= m 0)
+          (progn
+            (set! rc (call-leaf ks_aead_init ws))
+            (if (!= rc 0) (return rc))
+            (return (call-leaf ks_aead_eval_tag ws a b))))
+        (if (= m 1)
+          (progn
+            (set! rc (call-leaf ks_aead_init ws))
+            (if (!= rc 0) (return rc))
+            (return (call-leaf ks_aead_ctr_run ws a b))))
+        (if (= m 2)
+          (progn
+            (set! rc (call-leaf ks_aead_ctr_run ws a b))
+            (put-u64! ws 2000 (load-u64 ws 1008))
+            (put-u64! ws 2008 (load-u64 ws 1016))
+            (while (< i 2000) (put-u64! ws i 0) (set! i (+ i 8)))
+            (return rc)))
+        (return (call-leaf ks_aead_open_verify ws a b))))))
+
+;; Full Ring-0 AES-256-GCM-SIV + POLYVAL Typed Alien-S leaf module (22 leaves).
 (def xa-ks-aead-mod-src ()
   (append (xa-ks-aead-bs-src)
           (append (xa-ks-aead-sbox-src)
                   (append (xa-ks-aead-aes-src)
-                          (append (xa-ks-aead-pv-src) (xa-ks-aead-top-src))))))
+                          (append (xa-ks-aead-pv-src)
+                                  (append (xa-ks-aead-top-src) (xa-ks-aead-run2-src)))))))
 
 ;; Emits the Ring-0 AES-256-GCM-SIV leaf blob (x86-64 ELF, .S wrapper in .alien.kern, .map, and x86-64 MIR dump).
 (def xa-ks-aead-emit (raw wrapper dump) !fs-rw

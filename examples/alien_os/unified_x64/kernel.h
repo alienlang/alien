@@ -1,5 +1,6 @@
-/* AlienOS unified x86-64 kernel: internal interfaces between the platform core (kernel.c), domains and
- * syscalls (kdomain.c), devices and IRQs (kdev.c), the shell tests (kshell.c) and the Alien-S leaves. */
+/* AlienOS unified x86-64 kernel: internal interfaces between the platform core (kernel.c), domains
+ * and syscalls (kdomain.c), devices and IRQs (kdev.c), the shell tests (kshell.c) and the Alien-S
+ * leaves. */
 #ifndef ALIENOS_UNIFIED_KERNEL_H
 #define ALIENOS_UNIFIED_KERNEL_H
 #include <stddef.h>
@@ -41,13 +42,17 @@ extern i64 cap32_check_consume(void *tbl, i64 tn, const void *objs, i64 on, i64 
 extern i64 cap32_revoke_slot(void *tbl, i64 tn, i64 slot);
 
 /* ---- Capstone Typed Alien-S leaves (capstone_leaves.aln) ---- */
-extern i64 cap_sha256(const void *msg, i64 mlen, void *out, i64 out_len, void *scratch, i64 scratch_len);
-extern i64 cap_ed25519_verify(const void *pksig, i64 pksig_len, const void *msg, i64 mlen, void *scratch, i64 scratch_len);
+extern i64 cap_sha256(const void *msg, i64 mlen, void *out, i64 out_len, void *scratch,
+                      i64 scratch_len);
+extern i64 cap_ed25519_verify(const void *pksig, i64 pksig_len, const void *msg, i64 mlen,
+                              void *scratch, i64 scratch_len);
 extern i64 cap_aosc_valid(const void *buf, i64 buf_len);
 extern i64 cap_aosc_check(const void *buf, i64 buf_len);
 extern i64 cap_aosslot1_frame_check(const void *hdr, i64 hdr_len, i64 slot_cap);
-extern i64 cap_aosb1_leaf(const void *chunk, i64 clen, void *out, i64 out_len, void *scratch, i64 scratch_len);
-extern i64 cap_aosb1_node(const void *children, i64 clen, void *out, i64 out_len, void *scratch, i64 scratch_len);
+extern i64 cap_aosb1_leaf(const void *chunk, i64 clen, void *out, i64 out_len, void *scratch,
+                          i64 scratch_len);
+extern i64 cap_aosb1_node(const void *children, i64 clen, void *out, i64 out_len, void *scratch,
+                          i64 scratch_len);
 extern i64 cap_ba_release_admit(const void *args, i64 args_len);
 extern i64 cap_egress_allowed(const void *args, i64 args_len);
 extern i64 capstone_consent_mint_admit(const void *args, i64 args_len);
@@ -60,7 +65,8 @@ extern i64 os_net_prov_ok(i64 dom_hwm, i64 dom_fhwm, i64 dom_sinks, i64 req_sink
 extern i64 os_net_dial_allowed_core(const void *args, i64 args_len);
 extern i64 os_net_tx_chunk_ok(const void *args, i64 args_len);
 extern i64 os_net_rx_chunk_ok(const void *args, i64 args_len);
-extern i64 capstone_export_admit(void *tbl, i64 tbl_len, const void *objs, i64 objs_len, const void *args, i64 args_len);
+extern i64 capstone_export_admit(void *tbl, i64 tbl_len, const void *objs, i64 objs_len,
+                                 const void *args, i64 args_len);
 
 /* ---- Privileged D4a x86-64 ISA leaves (kernel_emit.aln xa-uk-isa-src) ---- */
 extern i64 uk_in8(i64 port);
@@ -74,10 +80,10 @@ extern i64 uk_wrmsr(i64 msr, i64 val);
 #define LAPIC_LEN 4096
 #define PG 4096ull
 #define NX_BIT (1ull << 63)
-#define OBJS_LEN 1024       /* 64 x 16-byte ObjEntry */
-#define CAPS_DOM 1024       /* 32 x 32-byte CapSlot per domain */
+#define OBJS_LEN 1024 /* 64 x 16-byte ObjEntry */
+#define CAPS_DOM 1024 /* 32 x 32-byte CapSlot per domain */
 #define OBJ_DOM(d) (16 + (d))
-#define IPC_RING_LEN 208    /* 16-byte header + 8 x 24-byte descriptors */
+#define IPC_RING_LEN 208 /* 16-byte header + 8 x 24-byte descriptors */
 #define OBJ_CONSOLE 0
 #define OBJ_SPAWN 1
 #define OBJ_BLK 2
@@ -89,34 +95,37 @@ extern i64 uk_wrmsr(i64 msr, i64 val);
 #define OBJ_NETBROKER 8
 #define OBJ_KIND_NETBROKER 9
 
-/* GS_BASE points here: gs:0 self, gs:8 CPU index, gs:16 SYSCALL stack top, gs:24 user RSP scratch. */
+/* GS_BASE points here: gs:0 self, gs:8 CPU index, gs:16 SYSCALL stack top, gs:24 user RSP scratch.
+ */
 struct percpu {
-    struct percpu *self;
-    u64 cpu, kstack, uscratch;
-    u64 apic, cr3;
-    volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd, prot_gen, cr3_gen;
-    volatile u64 cr0, cr4, efer, xcr0, lstar, star, fmask;
-    u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow, dirty_faults;
+  struct percpu *self;
+  u64 cpu, kstack, uscratch;
+  u64 apic, cr3;
+  volatile u64 online, timer_on, stopped, gs_ok, prot_ok, seen_cmd, prot_gen, cr3_gen;
+  volatile u64 cr0, cr4, efer, xcr0, lstar, star, fmask;
+  u64 tick_cycles, ticks, shoot_ipis, faults, kicks, syscalls, sysret_fast, sysret_slow,
+      dirty_faults;
 } __attribute__((aligned(64)));
 
 enum dom_end { END_NONE, END_EXIT, END_FAULT, END_KILLED, END_GUARD };
 struct dom {
-    u64 pml4, pdpt, pd, pt, cr3, entry, arg[3];
-    int used, parent, end, exit_code, irq_wait, ipc_wait, moved;
-    u32 cpu_mask, loaded_cpu_mask, move_slots, move_pending, caps_granted;
-    u64 fvec, ferr, fcr2, frip, pages;
-    u8 ring[IPC_RING_LEN];
-    /* Capstone certified-mode metadata (untouched in legacy !capstone_mode). */
-    u32 dom_id, role_kind, untrusted, ipc_closed, ipc_in_flight, ring_reserved, svc_ready, quarantined;
-    u64 dom_gen, ready_ver, active_syscalls;
-    u32 dom_hwm, dom_fhwm, dom_sinks_ceil;
-    int inp_wait;
-    u8 inp_restarted;
-    u64 inp_deadline_ns;
-    u8 ring32[528];
-    u64 move_pa[16];
-    u8 move_slot_state[16];
-    u64 move_slot_owner_gen[16];
+  u64 pml4, pdpt, pd, pt, cr3, entry, arg[3];
+  int used, parent, end, exit_code, irq_wait, ipc_wait, moved;
+  u32 cpu_mask, loaded_cpu_mask, move_slots, move_pending, caps_granted;
+  u64 fvec, ferr, fcr2, frip, pages;
+  u8 ring[IPC_RING_LEN];
+  /* Capstone certified-mode metadata (untouched in legacy !capstone_mode). */
+  u32 dom_id, role_kind, untrusted, ipc_closed, ipc_in_flight, ring_reserved, svc_ready,
+      quarantined;
+  u64 dom_gen, ready_ver, active_syscalls;
+  u32 dom_hwm, dom_fhwm, dom_sinks_ceil;
+  int inp_wait;
+  u8 inp_restarted;
+  u64 inp_deadline_ns;
+  u8 ring32[528];
+  u64 move_pa[16];
+  u8 move_slot_state[16];
+  u64 move_slot_owner_gen[16];
 };
 
 /* ---- kernel.c ---- */
@@ -125,42 +134,60 @@ extern u8 st[ST_LEN];
 extern u8 mbox[MBOX_LEN];
 extern volatile u32 sched_lock, print_lock;
 extern volatile u64 flag_leaks;
-extern u64 tsc_khz, lapic_khz, ncpu, boot_tsc, xsave_mode, xcr0_val, pcid_on, cr4_prot_bits, capstone_mode;
-extern u64 g_max_vcpu_tsc_skew_us;
-extern u64 g_max_vcpu_tsc_rtt_us;
+extern u64 kglob[16];
+#define tsc_khz (kglob[0])
+#define lapic_khz (kglob[1])
+#define ncpu (kglob[2])
+#define xsave_mode (kglob[3])
+#define xcr0_val (kglob[4])
+#define pcid_on (kglob[5])
+#define cr4_prot_bits (kglob[6])
+#define capstone_mode (kglob[7])
+#define g_max_vcpu_tsc_skew_us (kglob[11])
+#define g_max_vcpu_tsc_rtt_us (kglob[12])
+#define boot_tsc (kglob[10])
 extern i64 g_ap_tsc_offset_cyc[MAX_CPUS];
 extern u64 kernel_pml4[512], kernel_pdpt[512];
 void *memset(void *dst, int byte, size_t len);
 void *memcpy(void *dst, const void *src, size_t len);
 void spin_lock(volatile u32 *l);
-void spin_unlock(volatile u32 *l);
+static inline void spin_unlock(volatile u32 *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
 u64 spin_lock_irqsave(volatile u32 *l);
 void spin_unlock_irqrestore(volatile u32 *l, u64 rf);
-u64 rdtsc(void);
+static inline u64 rdtsc(void) { return (u64)uk_rdtsc(); }
 void check_entry_flags(void);
 unsigned cpu_id(void);
-void invlpg(u64 va);
-u64 g64(const u8 *p, u64 off);
-u32 g32(const u8 *p, u64 off);
-void p64(u8 *p, u64 off, u64 v);
-void p32(u8 *p, u64 off, u32 v);
+static inline void invlpg(u64 va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory"); }
+static inline u64 g64(const u8 *p, u64 o) {
+  u64 v;
+  memcpy(&v, p + o, 8);
+  return v;
+}
+static inline u32 g32(const u8 *p, u64 o) {
+  u32 v;
+  memcpy(&v, p + o, 4);
+  return v;
+}
+static inline void p64(u8 *p, u64 o, u64 v) { memcpy(p + o, &v, 8); }
+static inline void p32(u8 *p, u64 o, u32 v) { memcpy(p + o, &v, 4); }
 void uart_write(const char *s, size_t n);
 void print(const char *s);
-void emit_fmt(i64 kind, const void *a, i64 alen, const void *b, i64 blen, const void *hdr, size_t hlen);
+void emit_fmt(i64 kind, const void *a, i64 alen, const void *b, i64 blen, const void *hdr,
+              size_t hlen);
 void num(u64 v);
 void kv(const char *k, u64 v);
 _Noreturn void panic(const char *why);
 void fpu_scrub(unsigned d);
-void resched_locked(u64 *f, unsigned c);
-void fault_resched_locked(u64 *f, unsigned c, u64 vec);
-int stop_if_idle_now(unsigned c);
 _Noreturn void poweroff(int failure);
-void kick_cpu(unsigned c);
-void sched_start_aps(u32 mask, u64 count);
-int sched_stop_aps(u32 mask);
 u64 clock_ns(void);
 void stage1_par_run(void (*fn)(unsigned cpu, void *ctx), void *ctx);
 i64 kern_exec(u64 mode, u64 a0, u64 a1, u64 *f, char *line, size_t cap, u64 *out_extra);
+#define kick_cpu(c) ((void)kern_exec(12, (c), cpu_id(), 0, 0, 0, 0))
+#define sched_start_aps(m, n) ((void)kern_exec(13, (m), (n), 0, 0, 0, 0))
+#define resched_locked(f, c) ((void)kern_exec(4, (c), 0, (f), 0, 0, 0))
+#define fault_resched_locked(f, c, v) ((void)kern_exec(5, (c), (v), (f), 0, 0, 0))
+#define stop_if_idle_now(c) kern_exec(6, (c), 0, 0, 0, 0, 0)
+#define sched_stop_aps(m) kern_exec(8, (m), 0, 0, 0, 0, 0)
 
 /* ---- kdomain.c ---- */
 extern struct dom doms[ST_ND];
@@ -176,58 +203,51 @@ u64 *dom_user_word(unsigned d, u64 va);
 u8 *dom_pt(unsigned d);
 void domain_fault(u64 *f, u64 vec);
 int syscall_dispatch(u64 *f);
-u64 frame_alloc(u8 owner);
-u64 frame_alloc_raw(u8 owner);
-void frame_free(u64 pa);
-void frame_free_locked(u64 pa);
-u64 dma_alloc(unsigned d);
-void dma_free(u64 pa);
-void dma_free_locked(u64 pa);
-int dom_as_create(unsigned d);
-i64 dom_map_fresh(unsigned d, u64 va, i64 flags);
+u64 kpool_op(int is_dma, int is_free, u8 own, u64 pa, int fl);
 i64 dom_elf_plan(const u8 *img, u64 n, u64 *nload);
-i64 dom_elf_map(unsigned d, const u8 *img, u64 n);
-int dom_copy_from_user(unsigned d, void *dst, u64 va, u64 len);
-int dom_copy_to_user(unsigned d, u64 va, const void *src, u64 len);
+#define frame_alloc(own) kpool_op(0, 0, (own), 0, 2)
+#define frame_alloc_raw(own) kpool_op(0, 0, (own), 0, 1)
+#define dma_alloc(d) kpool_op(1, 0, (u8)((d) + 1), 0, 2)
+#define frame_free_locked(pa) ((void)kpool_op(0, 1, 0, (pa), 0))
+#define dma_free_locked(pa) ((void)kpool_op(1, 1, 0, (pa), 0))
+#define frame_free(pa) ((void)kpool_op(0, 1, 0, (pa), 1))
+#define dma_free(pa) ((void)kpool_op(1, 1, 0, (pa), 1))
+#define dom_map_fresh(d, va, fl) kdom_dir(2, (d), (va), (u64)(fl), 0, 0)
+#define dom_copy_from_user(d, dst, va, ln) kdom_dir(4, (d), (va), (ln), 0, (u64)(uintptr_t)(dst))
+#define dom_copy_to_user(d, va, src, ln) kdom_dir(4, (d), (va), (ln), 1, (u64)(uintptr_t)(src))
 extern const u8 img_bench[], img_bench_end[];
 
 /* ---- kdev.c ---- */
 i64 kdev_dir(u64 mode, u64 a0, u64 a1, u64 x0, u64 x1, u8 *buf, u64 *srf);
 i64 kdev_exec(u64 mode, u64 ctx[64], u8 *buf4k, unsigned d, u64 buf_va, u64 ms, u64 *srf_out);
-i64 blk_kernel_read(u64 sector, u64 bytes);
-i64 blk_kernel_read_timeout(u64 sector, u64 bytes, u64 timeout_ms);
-i64 blk_kernel_rw4k_timeout(u64 sector, u8 *buf4k, int is_write, u64 timeout_ms);
-i64 irq_take(unsigned which, unsigned d);
-i64 capstone_blk_reset_sync(u64 timeout_ms);
-i64 capstone_blk_init(u64 caller_dom_gen);
+i64 blk_xfer(u64 s, u64 b, u8 *buf, int wr, int ai, u64 ms, int cap);
 i64 capstone_blk_io(unsigned d, u64 caller_dom_gen, u64 op, u64 sector, u64 phys, u64 rtok);
-int capstone_blk_idle_locked(u64 drv_gen);
-i64 capstone_afs_dev_submit_locked(u64 drv_gen, u64 bop, u64 sector, u64 rtok, u64 *out_tok, u64 *out_resv,
-                                   int *out_resv_lost);
+i64 capstone_afs_dev_submit_locked(u64 drv_gen, u64 bop, u64 sector, u64 rtok, u64 *out_tok,
+                                   u64 *out_resv, int *out_resv_lost);
 void capstone_afs_resv_authority_lost_framelocked(void);
-void capstone_afs_dev_complete_locked(u64 tok, u64 resv_id, u64 bop, u64 drv_gen, int ok, int reached_dev);
-i64 capstone_blk_irq_gate(unsigned which, unsigned d, u64 caller_dom_gen, int is_ack);
-i64 capstone_net_irq_gate(unsigned d, u64 caller_dom_gen, int is_ack);
-void capstone_net_clear_owner(unsigned d);
-void capstone_net_mask_pin(int masked);
-i64 capstone_net_reset_sync(u64 timeout_ms);
-int capstone_net_reinit_queues(void);
-void capstone_blk_close_locked(u64 dying_dom_gen);
-void capstone_blk_quarantine_latch_locked(void);
-int capstone_dma_quarantined(void);
-int capstone_blk_saw_needs_reset(void);
-int capstone_blk_saw_cfg_irq(void);
-void capstone_blk_clear_owner(unsigned d);
-int capstone_gpu_boot_init(void);
-void capstone_inp_boot_init(void);
-i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va, u64 timeout_ms);
-i64 capstone_gpu_emergency_takeover(u64 timeout_ms);
-int capstone_display_quarantined(void);
-int capstone_inp_try_pop(void *out32);
-int capstone_inp_arm_wait(unsigned d, void *out32, u64 *srf_out);
-void capstone_inp_clear_waiter(unsigned d);
+void capstone_afs_dev_complete_locked(u64 tok, u64 resv_id, u64 bop, u64 drv_gen, int ok,
+                                      int reached_dev);
+i64 capstone_gpu_commit_user(unsigned d, u32 band, u32 rx, u32 ry, u32 rw, u32 rh, u64 buf_va,
+                             u64 timeout_ms);
+#define capstone_dma_quarantined() kdev_dir(12, 1, 0, 0, 0, 0, 0)
+#define capstone_blk_saw_needs_reset() kdev_dir(12, 2, 0, 0, 0, 0, 0)
+#define capstone_blk_saw_cfg_irq() kdev_dir(12, 3, 0, 0, 0, 0, 0)
+#define blk_kernel_read(s, b) blk_xfer((s), (b), 0, 0, 0, 0, 0)
+#define blk_kernel_read_timeout(s, b, ms) blk_xfer((s), (b), 0, 0, 0, (ms), 1)
+#define blk_kernel_rw4k_timeout(s, buf, wr, ms) blk_xfer((s), 4096, (buf), (wr), 1, (ms), 1)
+#define irq_take(w, d) kdev_dir(9, 6u | ((u64)(w) << 8), (d), 3, 0, 0, 0)
+#define capstone_gpu_boot_init() kdev_dir(17, 1, 0, 500, 0, 0, 0)
+#define capstone_gpu_emergency_takeover(ms) kdev_dir(17, 3, 0, (ms), (ms), 0, 0)
+#define capstone_display_quarantined() kdev_dir(12, 0, 0, 0, 0, 0, 0)
+#define capstone_blk_reset_sync(ms) kdev_dir(16, 1, 0, (ms), 0, 0, 0)
+#define capstone_net_reset_sync(ms) kdev_dir(16, 1, 1, (ms), 0, 0, 0)
+#define capstone_blk_init(g) kdev_dir(3, (g), 0, 0, 0, 0, 0)
+#define capstone_blk_irq_gate(w, d, g, a) kdev_dir(4, (w) ? 2u : 0u, (d), (g), (u64)(a), 0, 0)
+#define capstone_net_irq_gate(d, g, a) kdev_dir(4, 1, (d), (g), (u64)(a), 0, 0)
+#define capstone_blk_idle_locked(g) kdev_dir(13, (g), 0, 0, 0, 0, 0)
+#define capstone_inp_arm_wait(d, o, srf) kdev_dir(6, (d), 0, 0, 0, (u8 *)(o), (srf))
 #ifdef CAPSTONE_W1_TESTS
-void capstone_inp_test_inject_overflow(void);
+#define capstone_inp_test_inject_overflow() ((void)kdev_dir(10, 5u, 1, 0, 0, 0, 0))
 #endif
 
 /* ---- kcapstone.c ---- */
@@ -239,32 +259,23 @@ int capstone_reaper_step(void);
 void capstone_inp_wake_slot(unsigned slot);
 
 /* ---- knetbroker.c ---- */
-void netbroker_boot_init(void);
-int netbroker_step(void);
-void netbroker_timer_tick(u64 now_ns);
-void netbroker_on_irq(void);
-int netbroker_nic_is_live_locked(u64 caller_dom_gen);
-void netbroker_nic_set_owner_locked(u64 new_dom_gen);
-void netbroker_nic_close_locked(u64 dying_dom_gen);
-void netbroker_nic_cut2_post(unsigned slot, u64 dying_dom_gen, int quiesced);
-void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 va);
-void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 rtok, int t_idx);
-i64 netbroker_sys_net_idx(unsigned d, u64 caller_dom_gen, u64 op, u64 arg);
+i64 netbroker_ctl(int op, u64 a0, u64 a1, u64 a2);
+void netbroker_ipc_in(int isf, unsigned d, u64 *f, u64 cap, u64 msg, u64 va, u64 rtok, int ti);
+#define netbroker_step() ((int)netbroker_ctl(6, 0, 0, 0))
+#define netbroker_sys_net_idx(d, g, op, a) netbroker_ctl(9, (g), (op), (a))
+#define netbroker_dom_tx_active_locked(d, g) ((int)netbroker_ctl(5, (d), (g), 0))
 
-/* ---- Shared Freestanding Typed Alien-S Kernel Core leaves (capstone_kcore{,2,3,4,5,6}_leaves.aln) ---- */
-extern i64 kcore_leaf_pt_detach_pool(const u8 *pt, i64 plen, u8 *owners, i64 olen, u8 *out, i64 outlen);
-extern i64 kcore_leaf_owner_detach_batch(u8 *owners, i64 olen, u8 *out, i64 outlen, i64 base_pa, i64 wn);
-extern i64 kcore_leaf_upt_range_ok(const u8 *pt, i64 plen, i64 va, i64 ln, i64 need_w);
+/* ---- Shared Freestanding Typed Alien-S Kernel Core leaves
+ * (capstone_kcore{,2,3,4,5,6,7}_leaves.aln) ---- */
 extern i64 kcore_leaf_dom_table_op(u8 *doms, i64 dlen, const u8 *st, i64 slen, i64 op, i64 arg);
 extern i64 kc3_kern_lapic_op(u8 *lapic, i64 llen, u8 *pc, i64 plen, i64 op_c, i64 arg);
 extern i64 kc4_core_op(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
-extern i64 kc5_kdev_step(u8 *kd, i64 klen, u8 *ctx, i64 clen, u8 *aux, i64 alen);
-extern i64 kc5_shell_kern(u8 *doms, i64 dlen, u8 *st, i64 slen, u8 *ctx, i64 clen);
-extern i64 kc5_dom_step(u8 *doms, i64 dlen, u8 *st, i64 slen, u8 *vm, i64 vlen);
-extern i64 kc6_kern_step(u8 *pc, i64 plen, u8 *ctx, i64 clen, u8 *aux, i64 alen);
 extern i64 kc6_leaf_call(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
-extern i64 kc6_pack_meta(const u8 *km, i64 klen, u8 *ctx, i64 clen, i64 ka);
 extern i64 kc6_tri_call(u8 *a, i64 alen, u8 *b, i64 blen, u8 *c, i64 clen);
+extern i64 kc7_kdev_step(u8 *kd, i64 klen, u8 *ctx, i64 clen, u8 *aux, i64 alen);
+extern i64 kc7_dom_step(u8 *doms, i64 dlen, u8 *st, i64 slen, u8 *vm, i64 vlen);
+extern i64 kc7_kern_step(u8 *pc, i64 plen, u8 *ctx, i64 clen, u8 *aux, i64 alen);
+extern i64 kc7_shell_kern(u8 *doms, i64 dlen, u8 *st, i64 slen, u8 *ctx, i64 clen);
 
 /* ---- kshell.c ---- */
 _Noreturn void shell_loop(void);
