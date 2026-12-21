@@ -404,6 +404,17 @@
                 (has-finding (at s-dyn 1) "new_step_regressions" "size.tests_non_aln.loc" "P1" "zero_cap_breach")
                 (not (has-finding (at s-dyn 1) "new_step_regressions" "size.compiler.bytes" "P1" "step_regression_ge_5pct")))))))
 
+;; Returns the trimmed 40-char HEAD SHA of git repo dir.
+(def- git-head-sha ((repo str) (dir str)) -> str (!exec !try)
+  (trim-ws (at (run-in repo dir (list "git" "rev-parse" "HEAD")) 1)))
+
+;; Builds a valid alien-perf-guard-report/v2 JSON string with required provenance fields.
+(def- mk-v2-prov ((gsha str) (extra str) (rows-json str)) -> str
+  (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" gsha
+       "\",\"status\":\"PASS\",\"mode\":\"full\",\"perf\":true"
+       (if (fx> (len extra) 0) (cat "," extra) "")
+       ",\"rows\":" rows-json "}"))
+
 ;; Tests Round-3 fixes: v2 rows[] parser, source separation, corrupt backfill, ts_utc/schema validation,
 ;; AWFY node / stdlib python P0 flips, missing trailing LF append, non-git --record, 1.0->2e306 overflow, --allow-dirty.
 (def- test-round3-fixes ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
@@ -417,11 +428,12 @@
                             "{\"host\":\"AMD EPYC-Genoa\",\"compile\":{\"alien_pure\":{\"med_ms\":10.0},\"alien_o2\":{\"med_ms\":20.0},\"go\":{\"med_ms\":150.0}}}"))
          (_ga (run-in repo r3-git (list "git" "add" ".")))
          (_gcm (run-in repo r3-git (list "git" "commit" "-q" "-m" "init")))
+         (r3-sha (git-head-sha repo r3-git))
          (v2-path (sh/path-join tmp "pg_v2.json"))
          (bad-v2-path (sh/path-join tmp "pg_v2_empty.json"))
          (_wv2 (write-file v2-path
-                           "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"status\":\"PASS\",\"rows\":[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":123456},{\"id\":\"size.compiler.bytes\",\"value\":35000000}]}"))
-         (_wbad (write-file bad-v2-path "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"status\":\"PASS\",\"rows\":[]}"))
+                           (mk-v2-prov r3-sha "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":123456},{\"id\":\"size.compiler.bytes\",\"value\":35000000}]")))
+         (_wbad (write-file bad-v2-path (mk-v2-prov r3-sha "" "[]")))
          (rec-v2 (run-in repo r3-git (list bin "--record" "--root" r3-git "--perf-guard-json" v2-path)))
          (rec-bad (run-in repo r3-git (list bin "--record" "--root" r3-git "--perf-guard-json" bad-v2-path)))
          (pg-txt (or (sh/read-file-or (sh/path-join r3-git "bench/history/perf_guard.jsonl") "") ""))
@@ -558,7 +570,7 @@
          ;; Real v2 report with mem.*.alloc_bytes + wall-time-only v2 report ingest; budgets.json rejected as --perf-guard-json
          (v2-alloc (sh/path-join tmp "r4_v2_alloc.json"))
          (_v1 (sh/write-atomic v2-alloc
-                               "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"rows\":[{\"id\":\"mem.awfy_deltablue.alloc_bytes\",\"value\":28042960}]}"
+                               (mk-v2-prov (git-head-sha repo d-pg) "" "[{\"id\":\"mem.awfy_deltablue.alloc_bytes\",\"value\":28042960}]")
                                420))
          (rec-v2a (run-in repo d-pg (list bin "--record" "--root" d-pg "--perf-guard-json" v2-alloc)))
          (pg-after-v2a (sh/read-file-or (sh/path-join d-pg "bench/history/perf_guard.jsonl") ""))
@@ -566,10 +578,6 @@
          (bf-pres (run-in repo d-pg (list bin "--backfill" "--root" d-pg)))
          (pg-after-pres (sh/read-file-or (sh/path-join d-pg "bench/history/perf_guard.jsonl") ""))
          ;; Wall-time-only v2 report ingests cleanly in a fresh repo
-         (v2-wall (sh/path-join tmp "r4_v2_wall.json"))
-         (_v2 (sh/write-atomic v2-wall
-                               "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"rows\":[{\"id\":\"compile.hello_o1_x64.wall_us\",\"value\":42000}]}"
-                               420))
          (d-wall (sh/path-join tmp "r4_wall"))
          (_w1 (sh/mkdir-p (sh/path-join d-wall "bench")))
          (_w2 (run-in repo d-wall (list "git" "init" "-q")))
@@ -579,6 +587,10 @@
                          "{\"alien_o1_ms\":50.0,\"alien_o2_ms\":100.0,\"go_ms\":200.0,\"host\":\"AMD EPYC-Genoa\"}"))
          (_w6 (run-in repo d-wall (list "git" "add" ".")))
          (_w7 (run-in repo d-wall (list "git" "commit" "-q" "-m" "w1")))
+         (v2-wall (sh/path-join tmp "r4_v2_wall.json"))
+         (_v2 (sh/write-atomic v2-wall
+                               (mk-v2-prov (git-head-sha repo d-wall) "" "[{\"id\":\"compile.hello_o1_x64.wall_us\",\"value\":42000}]")
+                               420))
          (rec-wall (run-in repo d-wall (list bin "--record" "--root" d-wall "--perf-guard-json" v2-wall)))
          (rec-bad-v2 (run-in repo d-wall (list bin "--record" "--root" d-wall "--perf-guard-json"
                                                (sh/path-join d-pg "bench/perf_guard/budgets.json"))))
@@ -958,13 +970,15 @@
          (_l0 (init-r5-repo repo l-dir))
          (lj-ok (sh/path-join tmp "r10_live_800.json"))
          (lj-bad (sh/path-join tmp "r10_live_2730.json"))
-         (_lw1 (sh/write-atomic lj-ok "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"rows\":[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":800}]}" 420))
-         (_lw2 (sh/write-atomic lj-bad "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"rows\":[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":2730}]}" 420))
          (_l1 (commit-r5-file repo l-dir "bench/perf_guard/budgets.json" c1 "2026-09-01T00:00:00Z" "c1"))
+         (l1-sha (git-head-sha repo l-dir))
+         (_lw1 (sh/write-atomic lj-ok (mk-v2-prov l1-sha "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":800}]") 420))
+         (_lw2 (sh/write-atomic lj-bad (mk-v2-prov l1-sha "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":2730}]") 420))
          (rec-l1 (run-in repo l-dir (list bin "--record" "--root" l-dir "--perf-guard-json" lj-ok)))
          (_l2 (sh/write-atomic (sh/path-join l-dir "bench/perf_guard/budgets.json") dc2 420))
          (rec-l2 (run-in repo l-dir (list bin "--record" "--allow-dirty" "--root" l-dir "--perf-guard-json" lj-bad)))
          (_l3 (commit-r5-file repo l-dir "bench/perf_guard/budgets.json" fc2-fmt "2026-09-02T00:00:00Z" "c2 fmt"))
+         (_lw3 (sh/write-atomic lj-ok (mk-v2-prov (git-head-sha repo l-dir) "" "[{\"id\":\"compile.mini_o1_x64.insns\",\"value\":800}]") 420))
          (rec-l3 (run-in repo l-dir (list bin "--record" "--root" l-dir "--perf-guard-json" lj-ok)))
          (chk-l3 (run-in repo l-dir (list bin "--check" "--strict" "--root" l-dir "--json"))))
     (->> fails
@@ -987,6 +1001,929 @@
            (and (fx= (at bf-f1 0) 0) (fx= (at rec-f3 0) 0) (fx= (at rec-f4 0) 0) (fx= (at chk-f4 0) 0)))
       (chk "R10-4: clean live_run supersedes stale dirty live_run preview even with unchanged metrics (PASS)"
            (and (fx= (at rec-l1 0) 0) (fx= (at rec-l2 0) 0) (fx= (at rec-l3 0) 0) (fx= (at chk-l3 0) 0))))))
+
+;; Returns true iff f64 value a is within tol of b.
+(def- f64-near-p ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f64- a b)))
+    (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))))
+
+;; Reads finite f64 from map m at key, defaulting to -1.0 when absent or non-numeric.
+(def- (jget-f64-or v) ((m v) (key str) (fallback f64)) -> f64
+  (if (not (mapp m))
+    fallback
+    (let ((val (get m key)))
+      (cond
+        ((f64p val) val)
+        ((numberp val) (f64 val))
+        (t fallback)))))
+
+;; Builds one synthetic schema-1 or schema-2 perf_guard JSONL line with optional extra JSON fields.
+(def- mk-db-row-ex ((schema i64) (ts str) (sha str) (src str) (host str) (wsha str) (dirty bool)
+                    (extra-json str) (ci-json str) (sz-json str) (mem-json str) (ab-json str)) -> str
+  (cat "{\"schema\":" (str schema) ",\"kind\":\"perf_guard\",\"ts_utc\":\"" ts
+       "\",\"sha\":\"" sha "\",\"commit\":\"" sha sha sha sha
+       "\",\"source\":\"" src "\",\"host_profile\":\"" host "\",\"host_full\":\"" host "\""
+       (if (fx> (len wsha) 0) (cat ",\"workload_sha\":\"" wsha "\"") "")
+       (if dirty ",\"dirty\":true" "")
+       (if (fx> (len extra-json) 0) (cat "," extra-json) "")
+       ",\"compile_insns\":" ci-json
+       ",\"compile_wall_us\":{},\"sizes\":" sz-json
+       ",\"mem\":" mem-json ",\"runtime_insns\":{},\"alloc_bytes\":" ab-json
+       ",\"best\":{},\"delta_vs_prev_pct\":{},\"delta_vs_best_pct\":{}}"))
+
+;; Writes raw report json to path and executes bench_history --record against dir.
+(def- rec-raw-at ((repo str) (dir str) (bin str) (p str) (body str)) -> (tuple i64 str str) (!fs !exec !try)
+  (let ((_w (sh/write-atomic p body 420)))
+    (run-in repo dir (list bin "--record" "--root" dir "--perf-guard-json" p))))
+
+;; Writes v2 report json to path and executes bench_history --record against dir.
+(def- rec-v2-at ((repo str) (dir str) (bin str) (p str) (extra str) (rows str)) -> (tuple i64 str str) (!fs !exec !try)
+  (rec-raw-at repo dir bin p (mk-v2-prov (git-head-sha repo dir) extra rows)))
+
+;; Builds a parent_shas JSON property string from 0 or 1 10-char short SHA (expanded to 40-char commit).
+(def- ps1 ((prev str)) -> str
+  (if (fx= (len prev) 0)
+    "\"parent_shas\":[]"
+    (cat "\"parent_shas\":[\"" prev prev prev prev "\"]")))
+
+;; Builds a complete 5-bucket reconciled pay_down_mode JSON object with o2_compile_time set to o2c-pd.
+(def- mk-pd5 ((o2c-pd bool)) -> str
+  (cat "{\"o2_compile_time\":" (if o2c-pd "true" "false")
+       ",\"compiler_size\":false,\"o2_emitted_size\":false,\"peak_rss\":false,\"gc_alloc\":false}"))
+
+;; Builds one synthetic schema-2 perf_guard JSONL line with explicit parent_shas from prev-sha ("" for root).
+(def- mk-db-row-p ((prev str) (ts str) (sha str) (src str) (host str) (wsha str) (dirty bool)
+                   (ci-json str) (sz-json str) (mem-json str) (ab-json str)) -> str
+  (mk-db-row-ex 2 ts sha src host wsha dirty (ps1 prev) ci-json sz-json mem-json ab-json))
+
+;; Returns the named bucket map from decoded --check --json output obj, or empty map if missing.
+(def- (get-db-bucket v) ((obj (? (map str v))) (bname str)) -> (map str v)
+  (if (null obj)
+    (map)
+    (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "buckets" (map)) bname (map))))
+
+;; Returns the named per-metric map from decoded --check --json output obj.debt_bank.metrics.
+(def- (get-db-metric v) ((obj (? (map str v))) (mname str)) -> (map str v)
+  (if (null obj)
+    (map)
+    (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "metrics" (map)) mname (map))))
+
+;; Counts metrics in obj.debt_bank.metrics belonging to bucket bname.
+(def- (count-db-bucket-loop v) ((mmap (map str v)) (ks (list str)) (bname str) (acc i64)) -> i64
+  (if (null ks)
+    acc
+    (let* ((ent (j/jget-map mmap (car ks) (map)))
+           (b (j/jget-str ent "bucket" "")))
+      (count-db-bucket-loop mmap (cdr ks) bname (if (equal b bname) (fx+ acc 1) acc)))))
+
+;; Tests Wave 3 R2 Debt-Bank: exact 5 buckets, exclusions, o2_emitted_size .bytes breach,
+;; gc_alloc zero_locked + peak_live_bytes, fallback source, and 1e-200->1e200 overflow-safe ln.
+(def- test-debt-bank-buckets-and-math ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) All 5 buckets + exclusions (-O0/-O1, .loc, .gc_count, par RSS) + steady_rss_kb/peak_live_bytes + o2_emitted_size .bytes
+         (r1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" "a1b2c3d4e5f6" nil
+               "\"parent_shas\":[],\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc01\""
+               "{\"mini_o2_x64\":1000000,\"mini_o1_x64\":500000,\"stage2_self\":5000000}"
+               "{\"size.compiler.text\":1000000,\"size.compiler.bytes\":2000000,\"size.rt_templates.bytes\":500000,\"size.src.loc\":500000,\"size.deltablue_o2_x64.text\":100000,\"size.mini_o2_x64.bytes\":50000,\"size.hello_o1_x64.bytes\":10000}"
+               "{\"mem.deltablue_o2_x64.max_rss_kb\":50000,\"mem.deltablue_o2_x64_par.max_rss_kb\":50000,\"mem.rss_arena_stream.steady_rss_kb\":20000,\"mem.rss_lib_trim.post_exit_rss_kb\":10000}"
+               "{\"awfy_deltablue\":1000000,\"mem.dom_jpeg.alloc_bytes\":2000000,\"mem.dom_jpeg.peak_live_bytes\":500000,\"mem.dom_jpeg.gc_count\":5}"))
+         (r2 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" "a1b2c3d4e5f6" nil
+               (cat (ps1 "1111111111") ",\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc01\"")
+               "{\"mini_o2_x64\":1040000,\"mini_o1_x64\":900000,\"stage2_self\":5000000}"
+               "{\"size.compiler.text\":1010000,\"size.compiler.bytes\":2000000,\"size.rt_templates.bytes\":510000,\"size.src.loc\":900000,\"size.deltablue_o2_x64.text\":100000,\"size.mini_o2_x64.bytes\":54500,\"size.hello_o1_x64.bytes\":20000}"
+               "{\"mem.deltablue_o2_x64.max_rss_kb\":50000,\"mem.deltablue_o2_x64_par.max_rss_kb\":300000,\"mem.rss_arena_stream.steady_rss_kb\":20400,\"mem.rss_lib_trim.post_exit_rss_kb\":10100}"
+               "{\"awfy_deltablue\":1050000,\"mem.dom_jpeg.alloc_bytes\":0,\"mem.dom_jpeg.peak_live_bytes\":515000,\"mem.dom_jpeg.gc_count\":99}"))
+         (sc (run-scenario repo bin tmp "w3_buckets" "" (cat r1 "\n" r2 "\n") ""))
+         (obj (at sc 1))
+         (db (if (null obj) (map) (j/jget-map obj "debt_bank" (map))))
+         (b-o2c (get-db-bucket obj "o2_compile_time"))
+         (b-csz (get-db-bucket obj "compiler_size"))
+         (b-o2s (get-db-bucket obj "o2_emitted_size"))
+         (b-rss (get-db-bucket obj "peak_rss"))
+         (b-gca (get-db-bucket obj "gc_alloc"))
+         (m-dj (get-db-metric obj "mem.dom_jpeg.alloc_bytes"))
+         (m-rt (get-db-metric obj "size.rt_templates.bytes"))
+         (m-loc (get-db-metric obj "size.src.loc"))
+         (m-o1 (get-db-metric obj "compile.mini_o1_x64.insns"))
+         (m-gcc (get-db-metric obj "mem.dom_jpeg.gc_count"))
+         (hres (run-in repo repo (list bin "--check" "--report-only" "--root" (sh/path-join tmp "w3_buckets"))))
+         ;; 2) budgets_backfill-only ledger yields debt_source="fallback" and empty metrics
+         (bf1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "budgets_backfill" "AMD EPYC-Genoa" "a1b2c3d4e5f6" nil
+                "{\"mini_o2_x64\":1000000}" "{\"size.compiler.bytes\":2000000}" "{}" "{}"))
+         (bf2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "budgets_backfill" "AMD EPYC-Genoa" "a1b2c3d4e5f6" nil
+                "{\"mini_o2_x64\":1200000}" "{\"size.compiler.bytes\":2500000}" "{}" "{}"))
+         (sc-bf (run-scenario repo bin tmp "w3_bf_only" "" (cat bf1 "\n" bf2 "\n") ""))
+         (db-bf (j/jget-map (at sc-bf 1) "debt_bank" (map)))
+         ;; 3) Overflow-safe log_drift on 1e-200 -> 1e200 equals ln(1e200) - ln(1e-200) = 921.0340371976183
+         (ov1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil "\"parent_shas\":[]"
+                "{\"mini_o2_x64\":1e-200}" "{}" "{}" "{}"))
+         (ov2 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "a1b2c3d4e5f6" nil (ps1 "1111111111")
+                "{\"mini_o2_x64\":1e200}" "{}" "{}" "{}"))
+         (sc-ov (run-scenario repo bin tmp "w3_overflow" "" (cat ov1 "\n" ov2 "\n") ""))
+         (b-ov (get-db-bucket (at sc-ov 1) "o2_compile_time")))
+    (->> fails
+      (chk "W3-1: debt_bank schema=1 envelope, 4-tuple cohort, metrics map, and exact 5 bucket names match spec"
+           (and (fx= (j/jget-int db "schema" -1) 1)
+                (equal (j/jget-str db "debt_source" "") "history_jsonl")
+                (equal (j/jget-str db "host_profile" "") "AMD EPYC-Genoa")
+                (equal (j/jget-str db "stage2_rss_mode" "") "solo")
+                (j/jget-bool db "pc_lib_os_rss_solo" nil)
+                (equal (j/jget-str db "host_toolchain_sha" "") "tc01")
+                (f64-near-p (jget-f64-or db "cap_pct" -1.0) 8.0 1e-9)
+                (f64-near-p (jget-f64-or db "pay_down_enter_pct" -1.0) 6.0 1e-9)
+                (f64-near-p (jget-f64-or db "pay_down_exit_pct" -1.0) 2.0 1e-9)
+                (equal (j/jget-str b-o2c "worst_metric" "") "compile.mini_o2_x64.insns")
+                (equal (j/jget-str b-csz "worst_metric" "") "size.rt_templates.bytes")
+                (equal (j/jget-str b-o2s "worst_metric" "") "size.mini_o2_x64.bytes")
+                (equal (j/jget-str b-rss "worst_metric" "") "mem.rss_arena_stream.steady_rss_kb")
+                (equal (j/jget-str b-gca "worst_metric" "") "mem.awfy_deltablue.alloc_bytes")))
+      (chk "W3-2: exclusions (.loc, -O1, .gc_count, par RSS) honored; o2_emitted_size .bytes +9% breaches cap; gc_alloc 0 sets zero_locked"
+           (and (fx= (len m-loc) 0) (fx= (len m-o1) 0) (fx= (len m-gcc) 0)
+                (j/jget-bool b-o2s "cap_breached" nil)
+                (j/jget-bool db "cap_breached" nil)
+                (f64-near-p (jget-f64-or b-rss "drift_pct" -1.0) 2.0 1e-6)
+                (j/jget-bool m-dj "zero_locked" nil)
+                (equal (j/jget-str m-rt "workload_sha" "") "self")))
+      (chk "W3-3: exact additive log-ratio math (eff_best, log_drift, drift_pct, utilization_pct) for +4.0% drift"
+           (and (f64-near-p (jget-f64-or b-o2c "eff_best" -1.0) 1000000.0 1e-6)
+                (f64-near-p (jget-f64-or b-o2c "current" -1.0) 1040000.0 1e-6)
+                (f64-near-p (jget-f64-or b-o2c "log_drift" -1.0) 0.03922071315328133 1e-9)
+                (f64-near-p (jget-f64-or b-o2c "drift_pct" -1.0) 4.0 1e-6)
+                (f64-near-p (jget-f64-or b-o2c "utilization_pct" -1.0) 50.96177568478556 1e-5)
+                (f64-near-p (jget-f64-or b-o2c "hurdle_multiplier" -1.0) 1.0 1e-9)))
+      (chk "W3-4: budgets_backfill-only ledger excluded from Debt-Bank (debt_source=fallback, 0 metrics)"
+           (and (equal (j/jget-str db-bf "debt_source" "") "fallback")
+                (fx= (len (j/jget-map db-bf "metrics" (map))) 0)
+                (not (j/jget-bool db-bf "cap_breached" t))))
+      (chk "W3-5: overflow-safe log_drift on 1e-200->1e200 yields exact 921.034037 and human output lists o2_emitted_size"
+           (and (f64-near-p (jget-f64-or b-ov "log_drift" -1.0) 921.0340371976183 1e-6)
+                (j/jget-bool b-ov "cap_breached" nil)
+                (fx= (at hres 0) 0)
+                (str-contains (at hres 1) "Shared Debt-Bank (schema=1, source=history_jsonl")
+                (str-contains (at hres 1) "o2_emitted_size:"))))))
+
+;; Tests Wave 3 R2 hysteresis, partial-row pay_down_mode retention, and stage2_rss_ratchet_ok=false filtering.
+(def- test-debt-bank-hysteresis-and-partial ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* ((h1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "{\"mini_o2_x64\":1000000,\"stage2_self\":5000000}" "{}" "{}" "{}"))
+         (h2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "{\"mini_o2_x64\":1059000,\"stage2_self\":5000000}" "{}" "{}" "{}"))
+         (h3 (mk-db-row-p "2222222222" "2026-10-03T00:00:00Z" "3333333333" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "{\"mini_o2_x64\":1061000,\"stage2_self\":5000000}" "{}" "{}" "{}"))
+         (h4 (mk-db-row-p "3333333333" "2026-10-04T00:00:00Z" "4444444444" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "{\"mini_o2_x64\":1030000,\"stage2_self\":5000000}" "{}" "{}" "{}"))
+         (h5 (mk-db-row-p "4444444444" "2026-10-05T00:00:00Z" "5555555555" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "{\"mini_o2_x64\":1019000,\"stage2_self\":5000000}" "{}" "{}" "{}"))
+         (hcap (mk-db-row-p "1111111111" "2026-10-06T00:00:00Z" "6666666666" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+                 "{\"mini_o2_x64\":1080000,\"stage2_self\":5000000}" "{}" "{}" "{}"))
+         (s-59 (run-scenario repo bin tmp "w3_hy_59" "" (cat h1 "\n" h2 "\n") ""))
+         (s-61 (run-scenario repo bin tmp "w3_hy_61" "" (cat h1 "\n" h2 "\n" h3 "\n") ""))
+         (s-30 (run-scenario repo bin tmp "w3_hy_30" "" (cat h1 "\n" h2 "\n" h3 "\n" h4 "\n") ""))
+         (s-19 (run-scenario repo bin tmp "w3_hy_19" "" (cat h1 "\n" h2 "\n" h3 "\n" h4 "\n" h5 "\n") ""))
+         (s-cap (run-scenario repo bin tmp "w3_cap8" "" (cat h1 "\n" hcap "\n") ""))
+         ;; Partial-row retention: stage2_self hits +6.5% -> partial --quick row omits stage2_self -> pay_down stays true!
+         (p2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "{\"mini_o2_x64\":1000000,\"stage2_self\":5325000}" "{}" "{}" "{}"))
+         (p3-quick (mk-db-row-p "2222222222" "2026-10-03T00:00:00Z" "3333333333" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+                     "{\"mini_o2_x64\":1000000}" "{}" "{}" "{}"))
+         (p4-paid (mk-db-row-p "3333333333" "2026-10-04T00:00:00Z" "4444444444" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+                    "{\"mini_o2_x64\":1000000,\"stage2_self\":5050000}" "{}" "{}" "{}"))
+         (s-pq (run-scenario repo bin tmp "w3_partial_hold" "" (cat h1 "\n" p2 "\n" p3-quick "\n") ""))
+         (s-pp (run-scenario repo bin tmp "w3_partial_exit" "" (cat h1 "\n" p2 "\n" p3-quick "\n" p4-paid "\n") ""))
+         (b-pq (get-db-bucket (at s-pq 1) "o2_compile_time"))
+         (b-pp (get-db-bucket (at s-pp 1) "o2_compile_time"))
+         ;; schema: 1 live_run AND stage2_rss_ratchet_ok=false rows are excluded from Debt-Bank baselines (passthrough keeps DAG unbroken)
+         (u0-s1 (mk-db-row-ex 1 "2026-09-30T00:00:00Z" "0000000000" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+                  "\"stage2_rss_mode\":\"solo\",\"stage2_rss_ratchet_ok\":true"
+                  "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":10000,\"mem.deltablue_o2_x64.max_rss_kb\":10000}" "{}"))
+         (u1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               "\"parent_shas\":[],\"stage2_rss_mode\":\"solo\",\"stage2_rss_ratchet_ok\":true"
+               "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":100000,\"mem.deltablue_o2_x64.max_rss_kb\":50000}" "{}"))
+         (u2 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               (cat (ps1 "1111111111") ",\"stage2_rss_mode\":\"solo\",\"stage2_rss_ratchet_ok\":false")
+               "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":130000,\"mem.deltablue_o2_x64.max_rss_kb\":51000}" "{}"))
+         (u3 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               (cat (ps1 "2222222222") ",\"stage2_rss_mode\":\"solo\",\"stage2_rss_ratchet_ok\":false")
+               "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":50000,\"mem.deltablue_o2_x64.max_rss_kb\":51000}" "{}"))
+         (u4 (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "4444444444" "live_run" "AMD EPYC-Genoa" "c0ffee112233" nil
+               (cat (ps1 "3333333333") ",\"stage2_rss_mode\":\"solo\",\"stage2_rss_ratchet_ok\":true")
+               "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":101000,\"mem.deltablue_o2_x64.max_rss_kb\":51000}" "{}"))
+         (s-u1only (run-scenario repo bin tmp "w3_s1_only" "" (cat u0-s1 "\n") ""))
+         (s-u2 (run-scenario repo bin tmp "w3_s2_uns" "" (cat u0-s1 "\n" u1 "\n" u2 "\n") ""))
+         (s-u4 (run-scenario repo bin tmp "w3_s2_cln" "" (cat u0-s1 "\n" u1 "\n" u2 "\n" u3 "\n" u4 "\n") ""))
+         (b-u2 (get-db-bucket (at s-u2 1) "peak_rss"))
+         (m-u4-s2 (get-db-metric (at s-u4 1) "mem.stage2_self.max_rss_kb")))
+    (->> fails
+      (chk "W3-6: hysteresis 0%->5.9%->6.1%->3.0%->1.9% and >=8.0% hard cap breach match exact thresholds"
+           (and (not (j/jget-bool (get-db-bucket (at s-59 1) "o2_compile_time") "pay_down_mode" t))
+                (j/jget-bool (get-db-bucket (at s-61 1) "o2_compile_time") "pay_down_mode" nil)
+                (f64-near-p (jget-f64-or (get-db-bucket (at s-61 1) "o2_compile_time") "hurdle_multiplier" -1.0) 2.0 1e-9)
+                (j/jget-bool (get-db-bucket (at s-30 1) "o2_compile_time") "pay_down_mode" nil)
+                (not (j/jget-bool (get-db-bucket (at s-19 1) "o2_compile_time") "pay_down_mode" t))
+                (j/jget-bool (get-db-bucket (at s-cap 1) "o2_compile_time") "cap_breached" nil)
+                (f64-near-p (jget-f64-or (get-db-bucket (at s-cap 1) "o2_compile_time") "utilization_pct" -1.0) 100.0 1e-5)))
+      (chk "W3-7: partial --quick row omitting regressed stage2_self retains pay_down_mode=true until stage2_self pays down"
+           (and (j/jget-bool b-pq "pay_down_mode" nil)
+                (equal (j/jget-str b-pq "worst_metric" "") "compile.stage2_self.insns")
+                (f64-near-p (jget-f64-or b-pq "drift_pct" -1.0) 6.5 1e-5)
+                (not (j/jget-bool b-pp "pay_down_mode" t))
+                (f64-near-p (jget-f64-or b-pp "drift_pct" -1.0) 1.0 1e-5)))
+      (chk "W3-8: schema 1 live_run and stage2_rss_ratchet_ok=false rows are excluded completely from Debt-Bank baselines"
+           (and (equal (j/jget-str (j/jget-map (at s-u1only 1) "debt_bank" (map)) "debt_source" "") "fallback")
+                (not (j/jget-bool b-u2 "cap_breached" t))
+                (f64-near-p (jget-f64-or b-u2 "drift_pct" -1.0) 0.0 1e-9)
+                (f64-near-p (jget-f64-or m-u4-s2 "eff_best" -1.0) 100000.0 1e-5)
+                (f64-near-p (jget-f64-or m-u4-s2 "drift_pct" -1.0) 1.0 1e-5))))))
+
+;; Tests Wave 3 R3 unauthenticated workload_sha rejection, unbridged cohort switch rejection,
+;; git_dirty propagation, report provenance rejection, and pre-append zero_locked guard.
+(def- test-debt-bank-cohorts-and-dirty ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) Unauthenticated workload_sha change on existing metric fails closed (never resets debt or clears zero_locked)
+         (pm1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "HostA" "aaaa11111111" nil
+                "\"parent_shas\":[],\"workload_shas\":{\"compile.deltablue_o2_x64.insns\":\"db_w1\"}"
+                "{\"mini_o2_x64\":1000000,\"deltablue_o2_x64\":2000000}"
+                "{\"size.compiler.bytes\":1000000}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (pm2-unauth (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "HostA" "bbbb22222222" nil
+                       (cat (ps1 "1111111111") ",\"workload_shas\":{\"compile.deltablue_o2_x64.insns\":\"db_w1\"}")
+                       "{\"mini_o2_x64\":1050000,\"deltablue_o2_x64\":2000000}"
+                       "{\"size.compiler.bytes\":1000000}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":16}"))
+         (s-pm-bad (run-scenario repo bin tmp "w3_pm_unauth" "" (cat pm1 "\n" pm2-unauth "\n") ""))
+         ;; 2) Unbridged cohort switch on stage2_rss_mode, pc_lib_os_rss_solo, or host_toolchain_sha fails closed
+         (co1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "HostA" "aaaa11111111" nil
+                "\"parent_shas\":[],\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\""
+                "{\"mini_o2_x64\":1000000}" "{}" "{}" "{}"))
+         (co-s2m (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "HostA" "aaaa11111111" nil
+                   (cat (ps1 "1111111111") ",\"stage2_rss_mode\":\"3-core\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\"")
+                   "{\"mini_o2_x64\":1050000}" "{}" "{}" "{}"))
+         (co-pcs (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "4444444444" "live_run" "HostA" "aaaa11111111" nil
+                   (cat (ps1 "1111111111") ",\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":false,\"host_toolchain_sha\":\"tc1\"")
+                   "{\"mini_o2_x64\":1050000}" "{}" "{}" "{}"))
+         (co-tc (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "5555555555" "live_run" "HostA" "aaaa11111111" nil
+                  (cat (ps1 "1111111111") ",\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc2\"")
+                  "{\"mini_o2_x64\":1050000}" "{}" "{}" "{}"))
+         (s-s2m (run-scenario repo bin tmp "w3_coh_s2m" "" (cat co1 "\n" co-s2m "\n") ""))
+         (s-pcs (run-scenario repo bin tmp "w3_coh_pcs" "" (cat co1 "\n" co-pcs "\n") ""))
+         (s-tc (run-scenario repo bin tmp "w3_coh_tc" "" (cat co1 "\n" co-tc "\n") ""))
+         ;; 3) git_dirty propagation + report provenance rejection (ERROR, quick, perf:false, wrong git_sha) + pre-append guard
+         (gd-dir (sh/path-join tmp "w3_git_dirty"))
+         (_g0 (init-r5-repo repo gd-dir))
+         (bg1 (cat "{\"workloads\":{\"bench/perf_guard/mini_alien.aln\":\"1111\",\"bench/perf_guard/awfy/DeltaBlue.aln\":\"2222\","
+                   "\"tools/scripts/perf_guard/catalog.aln\":\"9999\"},"
+                   "\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000000}}]}"))
+         (_g1 (commit-r5-file repo gd-dir "bench/perf_guard/budgets.json" bg1 "2026-10-01T00:00:00Z" "c1"))
+         (rec-g1 (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_cln.json") "\"git_dirty\":false" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000},{\"id\":\"mem.awfy_deltablue.alloc_bytes\",\"value\":0},{\"id\":\"size.compiler.bytes\",\"value\":2000000}]"))
+         (_g2 (commit-r5-file repo gd-dir "notes.txt" "a\n" "2026-10-02T00:00:00Z" "c2"))
+         (g2-sha (git-head-sha repo gd-dir))
+         (rec-g2 (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_drt.json") "\"git_dirty\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":500000}]"))
+         (pg-before-zlb (or (sh/read-file-or (sh/path-join gd-dir "bench/history/perf_guard.jsonl") "") ""))
+         (rec-err (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_err.json") (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" g2-sha "\",\"status\":\"ERROR\",\"mode\":\"full\",\"perf\":true,\"rows\":[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]}")))
+         (rec-qk (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_qk.json") (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" g2-sha "\",\"status\":\"PASS\",\"mode\":\"quick\",\"perf\":true,\"rows\":[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]}")))
+         (rec-np (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_np.json") (cat "{\"schema\":\"alien-perf-guard-report/v2\",\"host\":\"AMD EPYC-Genoa\",\"git_sha\":\"" g2-sha "\",\"status\":\"PASS\",\"mode\":\"full\",\"perf\":false,\"rows\":[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]}")))
+         (rec-sha (rec-raw-at repo gd-dir bin (sh/path-join tmp "w3_v2_sha.json") (mk-v2-prov "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]")))
+         (_g3 (commit-r5-file repo gd-dir "notes2.txt" "b\n" "2026-10-03T00:00:00Z" "c3"))
+         (rec-zlb (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_zlb.json") "\"git_dirty\":false" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000},{\"id\":\"mem.awfy_deltablue.alloc_bytes\",\"value\":64}]"))
+         (pg-gd (or (sh/read-file-or (sh/path-join gd-dir "bench/history/perf_guard.jsonl") "") ""))
+         (chk-gd (run-in repo gd-dir (list bin "--check" "--report-only" "--root" gd-dir "--json")))
+         (gd-obj (decode-stdout chk-gd))
+         (b-gd (get-db-bucket gd-obj "o2_compile_time"))
+         (m-gd-mini (get-db-metric gd-obj "compile.mini_o2_x64.insns"))
+         (m-gd-db (get-db-metric gd-obj "mem.awfy_deltablue.alloc_bytes"))
+         (m-gd-csz (get-db-metric gd-obj "size.compiler.bytes"))
+         (rec-emp (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_emp.json") "\"workload_sha\":\"\"" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]"))
+         (rec-ws (rec-v2-at repo gd-dir bin (sh/path-join tmp "w3_v2_ws.json") "\"workload_sha\":\"   \"" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000}]"))
+         (r-emp (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "HostA" "" nil
+                  "\"parent_shas\":[],\"workload_sha\":\"   \"" "{\"mini_o2_x64\":1000}" "{}" "{}" "{}"))
+         (sc-emp (run-scenario repo bin tmp "w3_empty_wsha" "" (cat r-emp "\n") "")))
+    (->> fails
+      (chk "W3-9: unauthenticated workload_sha change fails closed; --record scopes per-metric workload_shas (self for compiler_size, distinct mini vs deltablue)"
+           (and (fx= (at s-pm-bad 0) 2)
+                (equal (j/jget-str m-gd-csz "workload_sha" "") "self")
+                (fx= (len (j/jget-str m-gd-mini "workload_sha" "")) 12)
+                (fx= (len (j/jget-str m-gd-db "workload_sha" "")) 12)
+                (not (equal (j/jget-str m-gd-mini "workload_sha" "") (j/jget-str m-gd-db "workload_sha" "")))))
+      (chk "W3-10: unbridged stage2_rss_mode, pc_lib_os_rss_solo, and host_toolchain_sha switches fail closed (exit 2)"
+           (and (fx= (at s-s2m 0) 2) (fx= (at s-pcs 0) 2) (fx= (at s-tc 0) 2)))
+      (chk "W3-11: git_dirty=true sets dirty=true; --record rejects ERROR/quick/perf=false/wrong-git_sha and pre-append zero_locked without bricking ledger"
+           (and (fx= (at rec-g1 0) 0) (fx= (at rec-g2 0) 0)
+                (fx= (at rec-err 0) 2) (fx= (at rec-qk 0) 2) (fx= (at rec-np 0) 2) (fx= (at rec-sha 0) 2)
+                (fx= (at rec-zlb 0) 2) (equal pg-gd pg-before-zlb)
+                (fx= (at chk-gd 0) 0)
+                (str-contains pg-gd "\"dirty\":true")
+                (f64-near-p (jget-f64-or b-gd "eff_best" -1.0) 1000000.0 1e-5)
+                (f64-near-p (jget-f64-or b-gd "current" -1.0) 1000000.0 1e-5)))
+      (chk "W3-12: empty or whitespace-only workload_sha fails closed (exit 2) on both --record and --check"
+           (and (fx= (at rec-emp 0) 2) (fx= (at rec-ws 0) 2) (fx= (at sc-emp 0) 2))))))
+
+;; Tests Wave 3 R3 fail-closed integrity, non-bricking --report-only zero_locked, NaN/Inf probe,
+;; and schema: 2 transitions (multi-metric rebase + dedup + migrate) + cohort_bridge.
+(def- test-debt-bank-fail-closed-and-schema2 ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) Fail-closed CLI exit 2 on <=0, non-numeric, negative gc_alloc, >2 octopus parent_shas,
+         ;;    strict --check exit 2 on zero_locked vs non-bricking --report-only surfacing red_line_violation
+         (fc-zero (run-scenario repo bin tmp "w3_fc_zero" ""
+                    (cat (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil "{\"mini_o2_x64\":0}" "{}" "{}" "{}") "\n") ""))
+         (fc-neg (run-scenario repo bin tmp "w3_fc_neg" ""
+                   (cat (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil "{\"mini_o2_x64\":-5}" "{}" "{}" "{}") "\n") ""))
+         (fc-str (run-scenario repo bin tmp "w3_fc_str" ""
+                   (cat (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil "{\"mini_o2_x64\":\"bad\"}" "{}" "{}" "{}") "\n") ""))
+         (fc-gcn (run-scenario repo bin tmp "w3_fc_gcn" ""
+                   (cat (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":-1}") "\n") ""))
+         (zl1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (zl2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "a1b2c3d4e5f6" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":16}"))
+         (fc-zl-ro (run-scenario repo bin tmp "w3_fc_zl" "" (cat zl1 "\n" zl2 "\n") "--report-only"))
+         (fc-zl-strict (run-in repo repo (list bin "--check" "--root" (sh/path-join tmp "w3_fc_zl") "--json")))
+         (db-zl-ro (j/jget-map (at fc-zl-ro 1) "debt_bank" (map)))
+         (oct1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "a1b2c3d4e5f6" nil
+                 "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"cccccccccccccccccccccccccccccccccccccccc\"]"
+                 "{\"mini_o2_x64\":1000}" "{}" "{}" "{}"))
+         (fc-oct (run-scenario repo bin tmp "w3_fc_oct" "" (cat oct1 "\n") ""))
+         ;; 2) Direct IEEE-754 NaN / +Inf / -Inf fail-closed probe against bench_history_debt
+         (bhd-src (or (sh/read-file-or (sh/path-join repo "tools/scripts/bench_history_debt.aln") "") ""))
+         (_cp-bhd (write-file (sh/path-join tmp "bench_history_debt.aln") bhd-src))
+         (probe-aln (sh/path-join tmp "nan_inf_probe.aln"))
+         (_wp (write-file probe-aln
+                (cat "(import bench_history_debt :as bhd)\n"
+                     "(def- (jn a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))\n"
+                     "(def- (mk-rec v) ((x f64)) -> (map str v)\n"
+                     "  (put (put (put (put (put (put (map) \"schema\" (jn 2)) \"source\" (jn \"live_run\")) \"commit\" (jn \"1111111111111111111111111111111111111111\")) \"parent_shas\" (jn (vec))) \"host_profile\" (jn \"H\")) \"compile_insns\" (jn (put (map) \"mini_o2_x64\" x))))\n"
+                     "(def xa-cli-main () -> i64 !io\n"
+                     "  (let* ((r-nan (bhd/compute-debt-bank (list (mk-rec (f64/ 0.0 0.0)))))\n"
+                     "         (r-inf (bhd/compute-debt-bank (list (mk-rec (f64/ 1.0 0.0)))))\n"
+                     "         (r-ninf (bhd/compute-debt-bank (list (mk-rec (f64/ -1.0 0.0))))))\n"
+                     "    (if (and (eq (car r-nan) 'err) (eq (car r-inf) 'err) (eq (car r-ninf) 'err))\n"
+                     "      (progn (print \"NAN_INF_FAIL_CLOSED_OK\") 0)\n"
+                     "      1)))\n")))
+         (probe-bin (sh/path-join tmp "nan_inf_probe"))
+         (probe-b (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O1" "--lib-dir" "lib"
+                                          "--file" probe-aln "--bin" probe-bin)))
+         (probe-r (if (fx= (at probe-b 0) 0) (run-in repo repo (list probe-bin)) (vec 1 "" "")))
+         ;; 3) schema: 2 live_run + transitions (rebase dedup + migrate) + complete merge reconciled + tip-bound cohort_bridge
+         (s1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "HostA" "w11111111111" nil
+               "\"parent_shas\":[],\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\""
+               "{\"mini_o2_x64\":1000,\"deltablue_o2_x64\":1000}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (s2 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "HostA" "w11111111111" nil
+               (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\","
+                    "\"parent_shas\":[\"1111111111111111111111111111111111111111\"],"
+                    "\"workload_shas\":{\"compile.deltablue_o2_x64.insns\":\"w22222222222\"},"
+                    "\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"rb1\",\"ratio\":1.10},"
+                    "\"compile.deltablue_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":1000,\"new_base\":2000}}")
+               "{\"mini_o2_x64\":1166,\"deltablue_o2_x64\":2080}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (s2b (mk-db-row-ex 2 "2026-10-02T12:00:00Z" "2b2b2b2b2b" "live_run" "HostA" "w11111111111" nil
+                (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\","
+                     "\"parent_shas\":[\"1111111111111111111111111111111111111111\"],"
+                     "\"workload_shas\":{\"compile.deltablue_o2_x64.insns\":\"w22222222222\"},"
+                     "\"transitions\":{\"compile.deltablue_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":1000,\"new_base\":2000}}")
+                "{\"mini_o2_x64\":1000,\"deltablue_o2_x64\":2000}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (s3 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "HostA" "w11111111111" nil
+               (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\","
+                    "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b\"],"
+                    "\"workload_shas\":{\"compile.deltablue_o2_x64.insns\":\"w22222222222\"},"
+                    "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":1100.0,\"compile.deltablue_o2_x64.insns\":2000.0,\"mem.awfy_deltablue.alloc_bytes\":0.0},"
+                    "\"zero_locked\":{\"compile.mini_o2_x64.insns\":false,\"compile.deltablue_o2_x64.insns\":false,\"mem.awfy_deltablue.alloc_bytes\":true},"
+                    "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"w11111111111\",\"compile.deltablue_o2_x64.insns\":\"w22222222222\",\"mem.awfy_deltablue.alloc_bytes\":\"w11111111111\"},"
+                    "\"pay_down_mode\":" (mk-pd5 t) ",\"applied_rebase_ids\":[\"rb1\"]},"
+                    "\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"rb1\",\"ratio\":1.10}}")
+               "{\"mini_o2_x64\":1144,\"deltablue_o2_x64\":2080}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (s4 (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "3333333333" "cohort_bridge" "HostB" "w11111111111" nil
+               (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc2\","
+                    "\"from_cohort\":{\"host_profile\":\"HostA\",\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\"},"
+                    "\"workload_shas\":{\"compile.deltablue_o2_x64.insns\":\"w22222222222\"}")
+               "{\"mini_o2_x64\":2288,\"deltablue_o2_x64\":4160}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (sc-s2 (run-scenario repo bin tmp "w3_schema2_bridge" "" (cat s1 "\n" s2 "\n" s2b "\n" s3 "\n" s4 "\n") "--report-only"))
+         (db-s2 (j/jget-map (at sc-s2 1) "debt_bank" (map)))
+         (b-s2 (get-db-bucket (at sc-s2 1) "o2_compile_time"))
+         (m-s2-mini (get-db-metric (at sc-s2 1) "compile.mini_o2_x64.insns"))
+         (m-s2-db (get-db-metric (at sc-s2 1) "compile.deltablue_o2_x64.insns"))
+         (m-s2-zl (get-db-metric (at sc-s2 1) "mem.awfy_deltablue.alloc_bytes")))
+    (->> fails
+      (chk "W3-13: fail-closed exit 2 on <=0, non-numeric, negative gc_alloc, >2 octopus, strict zero_locked; --report-only surfaces red_line_violation"
+           (and (fx= (at fc-zero 0) 2) (fx= (at fc-neg 0) 2) (fx= (at fc-str 0) 2)
+                (fx= (at fc-gcn 0) 2) (fx= (at fc-oct 0) 2)
+                (fx= (at fc-zl-strict 0) 2)
+                (fx= (at fc-zl-ro 0) 0)
+                (j/jget-bool db-zl-ro "red_line_violation" nil)
+                (j/jget-bool db-zl-ro "cap_breached" nil)
+                (fx> (len (j/jget-str db-zl-ro "error" "")) 0)))
+      (chk "W3-14: direct IEEE-754 NaN / +Inf / -Inf fail closed in bench_history_debt"
+           (and (fx= (at probe-b 0) 0) (fx= (at probe-r 0) 0) (str-contains (at probe-r 1) "NAN_INF_FAIL_CLOSED_OK")))
+      (chk "W3-15: schema 2 transitions (rebase dedup + migrate) + validated merge reconciled + cohort_bridge preserve exact drift, pay_down, zero_locked"
+           (and (fx= (at sc-s2 0) 0)
+                (equal (j/jget-str db-s2 "host_profile" "") "HostB")
+                (equal (j/jget-str db-s2 "host_toolchain_sha" "") "tc2")
+                (f64-near-p (jget-f64-or m-s2-mini "eff_best" -1.0) 2200.0 1e-4)
+                (f64-near-p (jget-f64-or m-s2-mini "drift_pct" -1.0) 4.0 1e-4)
+                (f64-near-p (jget-f64-or m-s2-db "eff_best" -1.0) 4000.0 1e-4)
+                (f64-near-p (jget-f64-or m-s2-db "drift_pct" -1.0) 4.0 1e-4)
+                (j/jget-bool b-s2 "pay_down_mode" nil)
+                (f64-near-p (jget-f64-or b-s2 "hurdle_multiplier" -1.0) 2.0 1e-9)
+                (j/jget-bool m-s2-zl "zero_locked" nil))))))
+
+;; Tests Wave 3 R3 DAG parent-bound replay, monotone reconciled merge validation, complete log-space
+;; cohort_bridge, multi-metric same-commit rebase_id + ratio>1.0, and strict migrate validation.
+(def- test-debt-bank-r3-counterexamples ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; (c) DAG A=100, B(A)=98, C(A)=80, M(A,B)=100: missing snapshot fails; valid snapshot inherits 98 (not 80!)
+         (da (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "aaaaaaaaaa" "live_run" "H" "w111" nil
+               "\"parent_shas\":[]" "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (db (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "bbbbbbbbbb" "live_run" "H" "w111" nil
+               "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"
+               "{\"mini_o2_x64\":98}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (dc (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "cccccccccc" "live_run" "H" "w111" nil
+               "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"
+               "{\"mini_o2_x64\":80}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (dm-nosnap (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "dddddddddd" "live_run" "H" "w111" nil
+                      "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]"
+                      "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (dm-ok (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "dddddddddd" "live_run" "H" "w111" nil
+                  (cat "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],"
+                       "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":98.0,\"mem.awfy_deltablue.alloc_bytes\":0.0},"
+                       "\"zero_locked\":{\"compile.mini_o2_x64.insns\":false,\"mem.awfy_deltablue.alloc_bytes\":true},"
+                       "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"w111\",\"mem.awfy_deltablue.alloc_bytes\":\"w111\"},"
+                       "\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]}")
+                  "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (sc-dag-nosnap (run-scenario repo bin tmp "w3_dag_ns" "" (cat da "\n" db "\n" dc "\n" dm-nosnap "\n") ""))
+         (sc-dag-ok (run-scenario repo bin tmp "w3_dag_ok" "" (cat da "\n" db "\n" dc "\n" dm-ok "\n") "--report-only"))
+         (m-dag-ok (get-db-metric (at sc-dag-ok 1) "compile.mini_o2_x64.insns"))
+         ;; (d) reconciled cannot clear zero_locked, cannot raise eff_best (>98), and cannot appear on non-merge
+         (dm-clrzl (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "dddddddddd" "live_run" "H" "w111" nil
+                     (cat "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],"
+                          "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":98.0,\"mem.awfy_deltablue.alloc_bytes\":0.0},"
+                          "\"zero_locked\":{\"compile.mini_o2_x64.insns\":false,\"mem.awfy_deltablue.alloc_bytes\":false},"
+                          "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"w111\",\"mem.awfy_deltablue.alloc_bytes\":\"w111\"},"
+                          "\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]}")
+                     "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (dm-inf (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "dddddddddd" "live_run" "H" "w111" nil
+                   (cat "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"],"
+                        "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":99.5,\"mem.awfy_deltablue.alloc_bytes\":0.0},"
+                        "\"zero_locked\":{\"compile.mini_o2_x64.insns\":false,\"mem.awfy_deltablue.alloc_bytes\":true},"
+                        "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"w111\",\"mem.awfy_deltablue.alloc_bytes\":\"w111\"},"
+                        "\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]}")
+                   "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (dl-snap (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "bbbbbbbbbb" "live_run" "H" "w111" nil
+                    (cat "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"],"
+                         "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":100.0}}")
+                    "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (sc-clrzl (run-scenario repo bin tmp "w3_rec_clrzl" "" (cat da "\n" db "\n" dm-clrzl "\n") ""))
+         (sc-inf (run-scenario repo bin tmp "w3_rec_inf" "" (cat da "\n" db "\n" dm-inf "\n") ""))
+         (sc-lsnap (run-scenario repo bin tmp "w3_lin_snap" "" (cat da "\n" dl-snap "\n") ""))
+         ;; (g) cohort_bridge rejects wsha mismatch & omitted metric; succeeds in log-space on 1e-200 -> 1e200
+         (cb-wmis (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "aaaaaaaaaa" "cohort_bridge" "H2" "w999" nil
+                    "\"from_cohort\":{\"host_profile\":\"H\"}"
+                    "{\"mini_o2_x64\":100}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (cb-omit (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "aaaaaaaaaa" "cohort_bridge" "H2" "w111" nil
+                    "\"from_cohort\":{\"host_profile\":\"H\"}"
+                    "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sc-cb-wmis (run-scenario repo bin tmp "w3_cb_wmis" "" (cat da "\n" cb-wmis "\n") ""))
+         (sc-cb-omit (run-scenario repo bin tmp "w3_cb_omit" "" (cat da "\n" cb-omit "\n") ""))
+         (ex1 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "H1" "w111" nil "\"parent_shas\":[]" "{\"mini_o2_x64\":1e-200}" "{}" "{}" "{}"))
+         (ex2 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H1" "w111" nil (ps1 "1111111111") "{\"mini_o2_x64\":1e200}" "{}" "{}" "{}"))
+         (ex3 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "2222222222" "cohort_bridge" "H2" "w111" nil
+                "\"from_cohort\":{\"host_profile\":\"H1\"}" "{\"mini_o2_x64\":1e200}" "{}" "{}" "{}"))
+         (sc-cb-log (run-scenario repo bin tmp "w3_cb_log" "" (cat ex1 "\n" ex2 "\n" ex3 "\n") "--report-only"))
+         (m-cb-log (get-db-metric (at sc-cb-log 1) "compile.mini_o2_x64.insns"))
+         ;; (h) Single-commit 2-metric rebase with shared rebase_id rebases BOTH metrics; ratio <= 1.0 rejected
+         (rb0 (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "w111" nil "\"parent_shas\":[]"
+                "{\"mini_o2_x64\":1000,\"deltablue_o2_x64\":2000}" "{}" "{}" "{}"))
+         (rb2m (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w111" nil
+                 (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"shared_rb\",\"ratio\":1.10},\"compile.deltablue_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"shared_rb\",\"ratio\":1.20}}")
+                 "{\"mini_o2_x64\":1100,\"deltablue_o2_x64\":2400}" "{}" "{}" "{}"))
+         (rb-le1 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w111" nil
+                   (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"bad_rb\",\"ratio\":1.0}}")
+                   "{\"mini_o2_x64\":1000,\"deltablue_o2_x64\":2000}" "{}" "{}" "{}"))
+         (sc-rb2m (run-scenario repo bin tmp "w3_rb2m" "" (cat rb0 "\n" rb2m "\n") "--report-only"))
+         (sc-rble1 (run-scenario repo bin tmp "w3_rble1" "" (cat rb0 "\n" rb-le1 "\n") ""))
+         ;; (i) Ratio-only migrate and same-wsha migrate both fail closed
+         (mg-rat (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w222" nil
+                   (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"ratio\":2.0}}")
+                   "{\"mini_o2_x64\":2000}" "{}" "{}" "{}"))
+         (mg-same (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w111" nil
+                    (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":1000,\"new_base\":2000}}")
+                    "{\"mini_o2_x64\":2000}" "{}" "{}" "{}"))
+         (sc-mgr (run-scenario repo bin tmp "w3_mg_rat" "" (cat rb0 "\n" mg-rat "\n") ""))
+         (sc-mgs (run-scenario repo bin tmp "w3_mg_same" "" (cat rb0 "\n" mg-same "\n") "")))
+    (->> fails
+      (chk "W3-19: DAG A=100, B(A)=98, C(A)=80, M(A,B)=100 requires reconciled and inherits 98 (never C=80)"
+           (and (fx= (at sc-dag-nosnap 0) 2)
+                (fx= (at sc-dag-ok 0) 0)
+                (f64-near-p (jget-f64-or m-dag-ok "eff_best" -1.0) 98.0 1e-6)))
+      (chk "W3-20: reconciled cannot clear zero_locked, inflate eff_best above parent min, or appear on non-merge"
+           (and (fx= (at sc-clrzl 0) 2) (fx= (at sc-inf 0) 2) (fx= (at sc-lsnap 0) 2)))
+      (chk "W3-21: cohort_bridge rejects wsha mismatch and omitted tracked metric; bridges 1e-200->1e200 in log space"
+           (and (fx= (at sc-cb-wmis 0) 2) (fx= (at sc-cb-omit 0) 2)
+                (fx= (at sc-cb-log 0) 0)
+                (f64-near-p (jget-f64-or m-cb-log "log_drift" -1.0) 921.0340371976183 1e-5)))
+      (chk "W3-22: same-commit 2-metric shared rebase_id rebases both metrics; ratio<=1.0 and ratio-only/same-wsha migrate fail closed"
+           (and (fx= (at sc-rb2m 0) 0)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-rb2m 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 1100.0 1e-5)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-rb2m 1) "compile.deltablue_o2_x64.insns") "eff_best" -1.0) 2400.0 1e-5)
+                (fx= (at sc-rble1 0) 2) (fx= (at sc-mgr 0) 2) (fx= (at sc-mgs 0) 2))))))
+
+;; Tests Wave 3 R4 counterexamples: strict parent_shas/dup-commit, active-bound cohort_bridge,
+;; empty/conflicting rebase_id, complete reconciled + 2-parent migrate normalization, skipped passthrough,
+;; identical-metric --record + cap_breached guard, and 19 mem.* workload_shas fixture bindings.
+(def- test-debt-bank-r4-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) Omitted parent_shas, mid-ledger parent_shas:[], unknown parent on row 1, duplicate commit SHA
+         (r-nops (mk-db-row-ex 2 "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "w1" nil "" "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (r-ok1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "w1" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (r-mid0 (mk-db-row-p "" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w1" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (r-unk1 (mk-db-row-p "9999999999" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "w1" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (r-dup2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "1111111111" "live_run" "H" "w1" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sc-nops (run-scenario repo bin tmp "w3_r4_nops" "" (cat r-nops "\n") ""))
+         (sc-mid0 (run-scenario repo bin tmp "w3_r4_mid0" "" (cat r-ok1 "\n" r-mid0 "\n") ""))
+         (sc-unk1 (run-scenario repo bin tmp "w3_r4_unk1" "" (cat r-unk1 "\n") ""))
+         (sc-dup (run-scenario repo bin tmp "w3_r4_dup" "" (cat r-ok1 "\n" r-dup2 "\n") ""))
+         ;; 2) Stale-cohort and non-tip commit cohort_bridge rejected
+         (cb-y (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "1111111111" "cohort_bridge" "H2" "w1" nil
+                 "\"from_cohort\":{\"host_profile\":\"H\"}" "{\"mini_o2_x64\":109}" "{}" "{}" "{}"))
+         (cb-stale-c (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "1111111111" "cohort_bridge" "H3" "w1" nil
+                       "\"from_cohort\":{\"host_profile\":\"H\"}" "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (cb-stale-p (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "cohort_bridge" "H3" "w1" nil
+                       "\"from_cohort\":{\"host_profile\":\"H2\"}" "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sc-cb-sc (run-scenario repo bin tmp "w3_r4_cbsc" "" (cat r-ok1 "\n" cb-y "\n" cb-stale-c "\n") ""))
+         (sc-cb-sp (run-scenario repo bin tmp "w3_r4_cbsp" "" (cat r-ok1 "\n" cb-y "\n" cb-stale-p "\n") ""))
+         ;; 3) Empty rebase_id, conflicting duplicate (m, rebase_id), empty reconciled:{}, non-migrate merge mismatch, valid normalized merge migrate
+         (rb-emp (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w1" nil
+                   (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"  \",\"ratio\":1.1}}")
+                   "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (rb-a (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w1" nil
+                 (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"r1\",\"ratio\":1.1}}")
+                 "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (rb-conf (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "w1" nil
+                    (cat (ps1 "2222222222") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"r1\",\"ratio\":1.25}}")
+                    "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (m-emp (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "w1" nil
+                  "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"1111111111111111111111111111111111111111\"],\"reconciled\":{}"
+                  "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (p2-mig (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "w2" nil
+                   (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":100,\"new_base\":200}}")
+                   "{\"mini_o2_x64\":190}" "{}" "{}" "{}"))
+         (m-mig-bad (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "w2" nil
+                      (cat "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"],"
+                           "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":195.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},"
+                           "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"w2\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]},"
+                           "\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":100,\"new_base\":200}}")
+                      "{\"mini_o2_x64\":195}" "{}" "{}" "{}"))
+         (m-mig-ok (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "w2" nil
+                     (cat "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"],"
+                          "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":190.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},"
+                          "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"w2\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]},"
+                          "\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":100,\"new_base\":200}}")
+                     "{\"mini_o2_x64\":195}" "{}" "{}" "{}"))
+         (sc-rbemp (run-scenario repo bin tmp "w3_r4_rbemp" "" (cat r-ok1 "\n" rb-emp "\n") ""))
+         (sc-rbc (run-scenario repo bin tmp "w3_r4_rbc" "" (cat r-ok1 "\n" rb-a "\n" rb-conf "\n") ""))
+         (sc-memp (run-scenario repo bin tmp "w3_r4_memp" "" (cat r-ok1 "\n" rb-a "\n" m-emp "\n") ""))
+         (sc-mbad (run-scenario repo bin tmp "w3_r4_mbad" "" (cat r-ok1 "\n" p2-mig "\n" m-mig-bad "\n") ""))
+         (sc-mok (run-scenario repo bin tmp "w3_r4_mok" "" (cat r-ok1 "\n" p2-mig "\n" m-mig-ok "\n") "--report-only"))
+         ;; 4) --record: identical-value child commit kept, mismatched parent_shas rejected, cap_breached blocked unless waived, 19 mem.* workload_shas
+         (r4-dir (sh/path-join tmp "w3_r4_rec"))
+         (_r0 (init-r5-repo repo r4-dir))
+         (live-bg (or (sh/read-file-or (sh/path-join repo "bench/perf_guard/budgets.json") "") "{}"))
+         (_r1 (commit-r5-file repo r4-dir "bench/perf_guard/budgets.json" live-bg "2026-10-01T00:00:00Z" "c1"))
+         (mem-rows "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000},{\"id\":\"mem.dom_jpeg.alloc_bytes\",\"value\":100},{\"id\":\"mem.hot_json.alloc_bytes\",\"value\":100},{\"id\":\"mem.rss_arena_stream.steady_rss_kb\",\"value\":100},{\"id\":\"mem.rss_lib_trim.post_exit_rss_kb\",\"value\":100},{\"id\":\"mem.rss_jpeg_12mp.peak_hwm_kb\",\"value\":100},{\"id\":\"mem.pc_lib_os.max_rss_kb\",\"value\":100}]")
+         (rc1 (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j1.json") "" mem-rows))
+         (_r2 (commit-r5-file repo r4-dir "a.txt" "1\n" "2026-10-02T00:00:00Z" "c2"))
+         (rc2-badps (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j2b.json") "\"parent_shas\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (rc2-same (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j2s.json") "" mem-rows))
+         (_r3 (commit-r5-file repo r4-dir "b.txt" "2\n" "2026-10-03T00:00:00Z" "c3"))
+         (rc3-cap (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j3c.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
+         (rc3-waiv (rec-v2-at repo r4-dir bin (sh/path-join tmp "r4_j3w.json") "\"debt_cap_waived\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
+         (chk-r4 (run-in repo r4-dir (list bin "--check" "--report-only" "--root" r4-dir "--json")))
+         (r4-obj (decode-stdout chk-r4)))
+    (->> fails
+      (chk "W3-23: omitted parent_shas, mid-ledger [], unknown row-1 parent, dup commit, and bad --record parent_shas all fail closed"
+           (and (fx= (at sc-nops 0) 2) (fx= (at sc-mid0 0) 2) (fx= (at sc-unk1 0) 2)
+                (fx= (at sc-dup 0) 2) (fx= (at rc2-badps 0) 2)))
+      (chk "W3-24: cohort_bridge rejects stale non-active from_cohort and stale ancestor parent_shas"
+           (and (fx= (at sc-cb-sc 0) 2) (fx= (at sc-cb-sp 0) 2)))
+      (chk "W3-25: empty/conflicting rebase_id, empty reconciled:{}, and inflated 2-parent migrate fail closed; normalized migrate succeeds"
+           (and (fx= (at sc-rbemp 0) 2) (fx= (at sc-rbc 0) 2) (fx= (at sc-memp 0) 2)
+                (fx= (at sc-mbad 0) 2) (fx= (at sc-mok 0) 0)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-mok 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 190.0 1e-6)))
+      (chk "W3-26: --record keeps identical-metric child commits, blocks unwaived cap_breached, and binds all mem.* workload_shas (zero product fallback)"
+           (and (fx= (at rc1 0) 0) (fx= (at rc2-same 0) 0) (fx= (at rc3-cap 0) 2) (fx= (at rc3-waiv 0) 0)
+                (fx= (at chk-r4 0) 0)
+                (not (equal (j/jget-str (get-db-metric r4-obj "mem.dom_jpeg.alloc_bytes") "workload_sha" "product") "product"))
+                (not (equal (j/jget-str (get-db-metric r4-obj "mem.hot_json.alloc_bytes") "workload_sha" "product") "product"))
+                (not (equal (j/jget-str (get-db-metric r4-obj "mem.rss_arena_stream.steady_rss_kb") "workload_sha" "product") "product"))
+                (not (equal (j/jget-str (get-db-metric r4-obj "mem.rss_lib_trim.post_exit_rss_kb") "workload_sha" "product") "product"))
+                (not (equal (j/jget-str (get-db-metric r4-obj "mem.rss_jpeg_12mp.peak_hwm_kb") "workload_sha" "product") "product"))
+                (not (equal (j/jget-str (get-db-metric r4-obj "mem.pc_lib_os.max_rss_kb") "workload_sha" "product") "product")))))))
+
+;; Tests Wave 3 R5 counterexamples: same-tree cohort_bridge, skipped 2-parent zero_locked reconciliation,
+;; both-parents-at-A merge migrate->B, distinct dual-parent rebases requiring merge_bridge, and --record
+;; strict non-root parent_shas / nearest-ancestor resolution / parent-relative ESCALATE_DEBT_CAP / --allow-over-cap.
+(def- test-debt-bank-r5-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) Same-tree cohort_bridge -> child live_run ACCEPTED; child-commit cohort_bridge REJECTED
+         (b1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H1" "wA" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (b2-same (mk-db-row-ex 2 "2026-10-01T00:01:00Z" "1111111111" "cohort_bridge" "H2" "wA" nil
+                    "\"from_cohort\":{\"host_profile\":\"H1\"}" "{\"mini_o2_x64\":200}" "{}" "{}" "{}"))
+         (b3-child (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H2" "wA" nil "{\"mini_o2_x64\":210}" "{}" "{}" "{}"))
+         (b2-badc (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "cohort_bridge" "H2" "wA" nil
+                    "\"from_cohort\":{\"host_profile\":\"H1\"}" "{\"mini_o2_x64\":200}" "{}" "{}" "{}"))
+         (sc-cb-ok (run-scenario repo bin tmp "w3_r5_cb_ok" "" (cat b1 "\n" b2-same "\n" b3-child "\n") "--report-only"))
+         (sc-cb-bad (run-scenario repo bin tmp "w3_r5_cb_bad" "" (cat b1 "\n" b2-badc "\n") ""))
+         ;; 2) Skipped 2-parent dirty merge [P1=100, P2=0] propagates zero_locked to clean child=100 -> REJECTED
+         (zp1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":100}"))
+         (zp2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (zmd (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "wA" t
+                "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"]"
+                "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":50}"))
+         (zch (mk-db-row-p "3333333333" "2026-10-04T00:00:00Z" "4444444444" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":100}"))
+         (sc-zskip (run-scenario repo bin tmp "w3_r5_zskip" "" (cat zp1 "\n" zp2 "\n" zmd "\n" zch "\n") ""))
+         ;; 3) Both-parents-at-A (100, 90) merge introducing B (old_base=100, new_base=50, reconciled=45, val=44) -> ACCEPTED
+         (ma1 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (ma2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil "{\"mini_o2_x64\":90}" "{}" "{}" "{}"))
+         (mab (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "wB" nil
+                (cat "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"],"
+                     "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":45.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},"
+                     "\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wB\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]},"
+                     "\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":100,\"new_base\":50}}")
+                "{\"mini_o2_x64\":44}" "{}" "{}" "{}"))
+         (sc-mab (run-scenario repo bin tmp "w3_r5_mab" "" (cat ma1 "\n" ma2 "\n" mab "\n") "--report-only"))
+         ;; 4) Distinct rebases (a, 1.10) on P1 & (b, 1.20) on P2 require op=merge_bridge
+         (dr0 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (dr1 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"ra\",\"ratio\":1.10}}") "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (dr2 (mk-db-row-ex 2 "2026-10-02T12:00:00Z" "3333333333" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"rb\",\"ratio\":1.20}}") "{\"mini_o2_x64\":120}" "{}" "{}" "{}"))
+         (drp "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"3333333333333333333333333333333333333333\"],\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":")
+         (drs (cat "},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]}"))
+         (drm-no (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "4444444444" "live_run" "H" "wA" nil (cat drp "125.0" drs) "{\"mini_o2_x64\":125}" "{}" "{}" "{}"))
+         (drm-ok (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "4444444444" "live_run" "H" "wA" nil (cat drp "125.0" drs ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"merge_bridge\",\"base_val\":100,\"retained_val\":125}}") "{\"mini_o2_x64\":125}" "{}" "{}" "{}"))
+         (drm-hi (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "4444444444" "live_run" "H" "wA" nil (cat drp "130.0" drs ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"merge_bridge\",\"base_val\":100,\"retained_val\":125}}") "{\"mini_o2_x64\":130}" "{}" "{}" "{}"))
+         (sc-drno (run-scenario repo bin tmp "w3_r5_drno" "" (cat dr0 "\n" dr1 "\n" dr2 "\n" drm-no "\n") ""))
+         (sc-drok (run-scenario repo bin tmp "w3_r5_drok" "" (cat dr0 "\n" dr1 "\n" dr2 "\n" drm-ok "\n") "--report-only"))
+         (sc-drhi (run-scenario repo bin tmp "w3_r5_drhi" "" (cat dr0 "\n" dr1 "\n" dr2 "\n" drm-hi "\n") ""))
+         ;; 5) --record: non-root explicit [] rejected; unmeasured c2 & refused c4 never stall; 1000->1090(waived)->1090(ok)->1095(blocked / --allow-over-cap ok)
+         (r5-dir (sh/path-join tmp "w3_r5_rec"))
+         (_q0 (init-r5-repo repo r5-dir))
+         (_q1 (commit-r5-file repo r5-dir "r1.txt" "1\n" "2026-10-01T00:00:00Z" "c1"))
+         (_q2 (commit-r5-file repo r5-dir "r2.txt" "2\n" "2026-10-02T00:00:00Z" "c2"))
+         (rq-bad0 (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_bad0.json") "\"parent_shas\":[]" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (rq-c2 (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c2.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (_q3 (commit-r5-file repo r5-dir "docs.txt" "unmeasured\n" "2026-10-03T00:00:00Z" "c3 unmeasured"))
+         (_q4 (commit-r5-file repo r5-dir "r4.txt" "4\n" "2026-10-04T00:00:00Z" "c4"))
+         (rq-c4-ref (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c4r.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
+         (_q5 (commit-r5-file repo r5-dir "r5.txt" "5\n" "2026-10-05T00:00:00Z" "c5"))
+         (rq-c5 (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c5.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (_q6 (commit-r5-file repo r5-dir "r6.txt" "6\n" "2026-10-06T00:00:00Z" "c6"))
+         (rq-c6w (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c6w.json") "\"debt_cap_waived\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
+         (_q7 (commit-r5-file repo r5-dir "r7.txt" "7\n" "2026-10-07T00:00:00Z" "c7"))
+         (rq-c7f (rec-v2-at repo r5-dir bin (sh/path-join tmp "r5_c7f.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090}]"))
+         (_q8 (commit-r5-file repo r5-dir "r8.txt" "8\n" "2026-10-08T00:00:00Z" "c8"))
+         (qf-c8 (sh/path-join tmp "r5_c8.json"))
+         (rq-c8-blk (rec-v2-at repo r5-dir bin qf-c8 "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1095}]"))
+         (rq-c8-aoc (run-in repo r5-dir (list bin "--record" "--allow-over-cap" "--root" r5-dir "--perf-guard-json" qf-c8))))
+    (->> fails
+      (chk "W3-27: same-tree cohort_bridge anchors commit==last_active_commit and bridges child live_run; child-commit cohort_bridge fails closed"
+           (and (fx= (at sc-cb-ok 0) 0)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-cb-ok 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 200.0 1e-6)
+                (fx= (at sc-cb-bad 0) 2)))
+      (chk "W3-28: skipped 2-parent dirty merge reconciles both parents and preserves P2 zero_locked into clean child"
+           (fx= (at sc-zskip 0) 2))
+      (chk "W3-29: 2-parent merge both-at-A introducing B via op=migrate normalizes both parents independently (45 -> 44)"
+           (and (fx= (at sc-mab 0) 0)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-mab 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 44.0 1e-6)))
+      (chk "W3-30: distinct rebases on same metric across P1 and P2 fail closed without merge_bridge and obey merge_bridge bound"
+           (and (fx= (at sc-drno 0) 2) (fx= (at sc-drok 0) 0) (fx= (at sc-drhi 0) 2)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-drok 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 125.0 1e-6)))
+      (chk "W3-31: --record rejects non-root explicit [], resolves nearest recorded ancestor across unmeasured/refused commits, and enforces parent-relative ESCALATE_DEBT_CAP + --allow-over-cap"
+           (and (fx= (at rq-bad0 0) 2) (fx= (at rq-c2 0) 0)
+                (fx= (at rq-c4-ref 0) 2) (fx= (at rq-c5 0) 0)
+                (fx= (at rq-c6w 0) 0) (fx= (at rq-c7f 0) 0)
+                (fx= (at rq-c8-blk 0) 2) (fx= (at rq-c8-aoc 0) 0))))))
+
+;; Tests Wave 3 R6 counterexamples: full-DAG nearest recorded frontier + explicit parent_shas resolution +
+;; ancestor dedup, last-auth-commit vs dirty tip, merge_bridge net-effect persistence & zero_locked latch,
+;; 2-parent migrate->0, exact parent-relative cap (no deadband), and cached skipped-merge propagation.
+(def- test-debt-bank-r6-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) Full-DAG frontier: A(rec) -> F(unmeas) & Z(rec), unmeasured merge U(F,Z) -> C(U) w/ explicit parent_shas:[U] => resolves [Z]
+         (gdir (sh/path-join tmp "w3_r6_dag"))
+         (_g0 (init-r5-repo repo gdir))
+         (_ga (commit-r5-file repo gdir "a.txt" "a\n" "2026-10-01T00:00:00Z" "A"))
+         (ra (rec-v2-at repo gdir bin (sh/path-join tmp "r6_a.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (_gb1 (run-in repo gdir (list "git" "checkout" "-b" "brz")))
+         (_gz (commit-r5-file repo gdir "z.txt" "z\n" "2026-10-02T00:00:00Z" "Z"))
+         (sz (git-head-sha repo gdir))
+         (rz (rec-v2-at repo gdir bin (sh/path-join tmp "r6_z.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":900}]"))
+         (_gb2 (run-in repo gdir (list "git" "checkout" "main")))
+         (_gf (commit-r5-file repo gdir "f.txt" "f\n" "2026-10-03T00:00:00Z" "F unmeas"))
+         (_gu (run-in repo gdir (list "env" "GIT_AUTHOR_DATE=2026-10-04T00:00:00Z" "GIT_COMMITTER_DATE=2026-10-04T00:00:00Z"
+                                      "git" "merge" "--no-ff" "brz" "-m" "U unmeas")))
+         (su (git-head-sha repo gdir))
+         (_gc (commit-r5-file repo gdir "c.txt" "c\n" "2026-10-05T00:00:00Z" "C"))
+         (rc (rec-v2-at repo gdir bin (sh/path-join tmp "r6_c.json") (cat "\"parent_shas\":[\"" su "\"]") "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":950}]"))
+         (c-row (last-nonempty-line (split-lines (or (sh/read-file-or (sh/path-join gdir "bench/history/perf_guard.jsonl") "") "")) ""))
+         (r6-chk (run-in repo gdir (list bin "--check" "--report-only" "--root" gdir "--json")))
+         ;; 2) last-auth-commit ignores dirty B: bridge at B REJECTED, bridge at A ACCEPTED
+         (ha (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H1" "wA" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (hb (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H1" "wA" t "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (cb-b (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "2222222222" "cohort_bridge" "H2" "wA" nil "\"from_cohort\":{\"host_profile\":\"H1\"}" "{\"mini_o2_x64\":200}" "{}" "{}" "{}"))
+         (cb-a (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "1111111111" "cohort_bridge" "H2" "wA" nil "\"from_cohort\":{\"host_profile\":\"H1\"}" "{\"mini_o2_x64\":200}" "{}" "{}" "{}"))
+         (sc-cbb (run-scenario repo bin tmp "w3_r6_cbb" "" (cat ha "\n" hb "\n" cb-b "\n") ""))
+         (sc-cba (run-scenario repo bin tmp "w3_r6_cba" "" (cat ha "\n" hb "\n" cb-a "\n") "--report-only"))
+         ;; 3) merge_bridge net-effect persistence: M1(P1:+10%, P2:+20%) retained 100/100=0 -> M2(M1, S=90) keeps floor 90 & cap_breached=true
+         (ml (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (mp1 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"ra\",\"ratio\":1.10}}") "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (mp2 (mk-db-row-ex 2 "2026-10-02T12:00:00Z" "3333333333" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"rb\",\"ratio\":1.20}}") "{\"mini_o2_x64\":120}" "{}" "{}" "{}"))
+         (ms (mk-db-row-p "1111111111" "2026-10-02T18:00:00Z" "4444444444" "live_run" "H" "wA" nil "{\"mini_o2_x64\":90}" "{}" "{}" "{}"))
+         (mm1 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "5555555555" "live_run" "H" "wA" nil
+                (cat "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"3333333333333333333333333333333333333333\"],"
+                     "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":100.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]},"
+                     "\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"merge_bridge\",\"base_val\":100,\"retained_val\":100}}")
+                "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (mm2-bad (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "6666666666" "live_run" "H" "wA" nil
+                    (cat "\"parent_shas\":[\"5555555555555555555555555555555555555555\",\"4444444444444444444444444444444444444444\"],"
+                         "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":100.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]}")
+                    "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (mm2-ok (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "6666666666" "live_run" "H" "wA" nil
+                   (cat "\"parent_shas\":[\"5555555555555555555555555555555555555555\",\"4444444444444444444444444444444444444444\"],"
+                        "\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":90.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]}")
+                   "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sc-m2b (run-scenario repo bin tmp "w3_r6_m2b" "" (cat ml "\n" mp1 "\n" mp2 "\n" ms "\n" mm1 "\n" mm2-bad "\n") ""))
+         (sc-m2o (run-scenario repo bin tmp "w3_r6_m2o" "" (cat ml "\n" mp1 "\n" mp2 "\n" ms "\n" mm1 "\n" mm2-ok "\n") "--report-only"))
+         ;; 4) merge_bridge val==0 latches zero_locked; 2-parent migrate->new_base=0 succeeds
+         (gl (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":100}"))
+         (gp1 (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"mem.awfy_deltablue.alloc_bytes\":{\"op\":\"rebase\",\"rebase_id\":\"ga\",\"ratio\":1.10}}") "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":110}"))
+         (gp2 (mk-db-row-ex 2 "2026-10-02T12:00:00Z" "3333333333" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"mem.awfy_deltablue.alloc_bytes\":{\"op\":\"rebase\",\"rebase_id\":\"gb\",\"ratio\":1.20}}") "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":120}"))
+         (gmb0 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "4444444444" "live_run" "H" "wA" nil
+                 (cat "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"3333333333333333333333333333333333333333\"],"
+                      "\"reconciled\":{\"eff_best\":{\"mem.awfy_deltablue.alloc_bytes\":100.0},\"zero_locked\":{\"mem.awfy_deltablue.alloc_bytes\":false},\"workload_shas\":{\"mem.awfy_deltablue.alloc_bytes\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ga\",\"gb\"]},"
+                      "\"transitions\":{\"mem.awfy_deltablue.alloc_bytes\":{\"op\":\"merge_bridge\",\"base_val\":100,\"retained_val\":100}}")
+                 "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (gch1 (mk-db-row-p "4444444444" "2026-10-04T00:00:00Z" "5555555555" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":1}"))
+         (sc-gzl (run-scenario repo bin tmp "w3_r6_gzl" "" (cat gl "\n" gp1 "\n" gp2 "\n" gmb0 "\n" gch1 "\n") ""))
+         (gm2 (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":90}"))
+         (gmz (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "wB" nil
+                (cat "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"],"
+                     "\"reconciled\":{\"eff_best\":{\"mem.awfy_deltablue.alloc_bytes\":0.0},\"zero_locked\":{\"mem.awfy_deltablue.alloc_bytes\":true},\"workload_shas\":{\"mem.awfy_deltablue.alloc_bytes\":\"wB\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]},"
+                     "\"transitions\":{\"mem.awfy_deltablue.alloc_bytes\":{\"op\":\"migrate\",\"old_base\":100,\"new_base\":0}}")
+                "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (sc-gmz (run-scenario repo bin tmp "w3_r6_gmz" "" (cat gl "\n" gm2 "\n" gmz "\n") "--report-only"))
+         ;; 5) Exact parent-relative cap (no 1e-12 deadband): 1e15 -> 1.09e15 (waived) -> 1.09e15+100 REJECTED, 1.09e15 ACCEPTED
+         (ddir (sh/path-join tmp "w3_r6_deadb"))
+         (_d0 (init-r5-repo repo ddir))
+         (_d1 (commit-r5-file repo ddir "d1.txt" "1\n" "2026-10-01T00:00:00Z" "d1"))
+         (rd1 (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d1.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000000000000000}]"))
+         (_d2 (commit-r5-file repo ddir "d2.txt" "2\n" "2026-10-02T00:00:00Z" "d2"))
+         (rd2 (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d2.json") "\"debt_cap_waived\":true" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090000000000000}]"))
+         (_d3 (commit-r5-file repo ddir "d3.txt" "3\n" "2026-10-03T00:00:00Z" "d3"))
+         (rd3b (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d3b.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090000000000100}]"))
+         (rd3o (rec-v2-at repo ddir bin (sh/path-join tmp "r6_d3o.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1090000000000000}]")))
+    (->> fails
+      (chk "W3-32: full-DAG frontier resolves explicit parent_shas:[U] across unmeasured merge U(F,Z) to deduplicated [Z]"
+           (and (fx= (at ra 0) 0) (fx= (at rz 0) 0) (fx= (at rc 0) 0) (fx= (at r6-chk 0) 0)
+                (str-contains c-row (cat "\"parent_shas\":[\"" sz "\"]"))))
+      (chk "W3-33: last-auth-commit ignores dirty passthrough tip (bridge at dirty B rejected, bridge at clean A accepted)"
+           (and (fx= (at sc-cbb 0) 2) (fx= (at sc-cba 0) 0)))
+      (chk "W3-34: merge_bridge persists net retained effect (0.0) so subsequent merge with sibling S=90 preserves floor 90 and cap_breached=true"
+           (and (fx= (at sc-m2b 0) 2) (fx= (at sc-m2o 0) 0)
+                (j/jget-bool (j/jget-map (at sc-m2o 1) "debt_bank" (map)) "cap_breached" nil)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-m2o 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 90.0 1e-6)))
+      (chk "W3-35: merge_bridge val==0 latches zero_locked; 2-parent merge op=migrate to new_base=0 succeeds"
+           (and (fx= (at sc-gzl 0) 2) (fx= (at sc-gmz 0) 0)
+                (j/jget-bool (get-db-metric (at sc-gmz 1) "mem.awfy_deltablue.alloc_bytes") "zero_locked" nil)))
+      (chk "W3-36: exact parent-relative ESCALATE_DEBT_CAP rejects 1.09e15+100 (zero deadband) while accepting flat 1.09e15"
+           (and (fx= (at rd1 0) 0) (fx= (at rd2 0) 0) (fx= (at rd3b 0) 2) (fx= (at rd3o 0) 0))))))
+
+;; Tests Wave 3 R7 counterexamples: --record auto-synthesized reconciled on 2-parent frontier, signed negative
+;; merge_bridge compensation on sibling S(R)=108 -> floor 90 (+11.11%), zero_locked/old_base=0 -> new_base>0 rejection,
+;; and chained dirty merges D1(A,B)->D2(D1,B)->D3(D2,B) idempotent absorption.
+(def- test-debt-bank-r7-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) --record auto-synthesizes reconciled on 2-parent frontier: c1=1000 -> side s1=950 & main c2=1000 -> merge -> c3 -> c4
+         (mdir (sh/path-join tmp "w3_r7_syn"))
+         (_m0 (init-r5-repo repo mdir))
+         (_m1 (commit-r5-file repo mdir "c1.txt" "1\n" "2026-10-01T00:00:00Z" "c1"))
+         (rm1 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c1.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (_ms0 (run-in repo mdir (list "git" "checkout" "-b" "side")))
+         (_ms1 (commit-r5-file repo mdir "s1.txt" "s\n" "2026-10-02T00:00:00Z" "s1"))
+         (rms1 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_s1.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":950}]"))
+         (_mm0 (run-in repo mdir (list "git" "checkout" "main")))
+         (_mc2 (commit-r5-file repo mdir "c2.txt" "2\n" "2026-10-03T00:00:00Z" "c2"))
+         (rmc2 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c2.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (_mmg (run-in repo mdir (list "env" "GIT_AUTHOR_DATE=2026-10-04T00:00:00Z" "GIT_COMMITTER_DATE=2026-10-04T00:00:00Z" "git" "merge" "--no-ff" "side" "-m" "M")))
+         (_mc3 (commit-r5-file repo mdir "c3.txt" "3\n" "2026-10-05T00:00:00Z" "c3"))
+         (rmc3 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c3.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":960}]"))
+         (_mc4 (commit-r5-file repo mdir "c4.txt" "4\n" "2026-10-06T00:00:00Z" "c4"))
+         (rmc4 (rec-v2-at repo mdir bin (sh/path-join tmp "r7_c4.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":960}]"))
+         (chk-m (run-in repo mdir (list bin "--check" "--report-only" "--root" mdir "--json")))
+         ;; 2) Signed negative compensation: L=100 -> B(ra=1.10,110), R(rb=1.20,120) -> S(R,108) -> M1(B,R, bridge 100/100) -> M2(M1,S,100) => floor 90 (+11.11%)
+         (sl (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sb (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"ra\",\"ratio\":1.10}}") "{\"mini_o2_x64\":110}" "{}" "{}" "{}"))
+         (sr (mk-db-row-ex 2 "2026-10-02T12:00:00Z" "3333333333" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"rb\",\"ratio\":1.20}}") "{\"mini_o2_x64\":120}" "{}" "{}" "{}"))
+         (ss (mk-db-row-p "3333333333" "2026-10-02T18:00:00Z" "4444444444" "live_run" "H" "wA" nil "{\"mini_o2_x64\":108}" "{}" "{}" "{}"))
+         (sm1 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "5555555555" "live_run" "H" "wA" nil (cat "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"3333333333333333333333333333333333333333\"],\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":100.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]},\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"merge_bridge\",\"base_val\":100,\"retained_val\":100}}") "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sm2b (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "6666666666" "live_run" "H" "wA" nil (cat "\"parent_shas\":[\"5555555555555555555555555555555555555555\",\"4444444444444444444444444444444444444444\"],\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":100.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]}") "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sm2o (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "6666666666" "live_run" "H" "wA" nil (cat "\"parent_shas\":[\"5555555555555555555555555555555555555555\",\"4444444444444444444444444444444444444444\"],\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":90.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]}") "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (sc-sm2b (run-scenario repo bin tmp "w3_r7_sm2b" "" (cat sl "\n" sb "\n" sr "\n" ss "\n" sm1 "\n" sm2b "\n") ""))
+         (sc-sm2o (run-scenario repo bin tmp "w3_r7_sm2o" "" (cat sl "\n" sb "\n" sr "\n" ss "\n" sm1 "\n" sm2o "\n") "--report-only"))
+         ;; 3) zero_locked / old_base=0 migrating to new_base=100 REJECTED even with val=0 (linear + 2-parent merge)
+         (z0 (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (zlin (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wB" nil (cat (ps1 "1111111111") ",\"transitions\":{\"mem.awfy_deltablue.alloc_bytes\":{\"op\":\"migrate\",\"old_base\":0,\"new_base\":100}}") "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (z2p (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (zmrg (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "wB" nil (cat "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"],\"reconciled\":{\"eff_best\":{\"mem.awfy_deltablue.alloc_bytes\":0.0},\"zero_locked\":{\"mem.awfy_deltablue.alloc_bytes\":true},\"workload_shas\":{\"mem.awfy_deltablue.alloc_bytes\":\"wB\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[]},\"transitions\":{\"mem.awfy_deltablue.alloc_bytes\":{\"op\":\"migrate\",\"old_base\":0,\"new_base\":100}}") "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (sc-zlin (run-scenario repo bin tmp "w3_r7_zlin" "" (cat z0 "\n" zlin "\n") ""))
+         (sc-zmrg (run-scenario repo bin tmp "w3_r7_zmrg" "" (cat z0 "\n" z2p "\n" zmrg "\n") ""))
+         ;; 4) Chained dirty merges D1(A,B)->D2(D1,B)->D3(D2,B) propagate B's zero_locked via O(1) absorption
+         (ca (mk-db-row-p "" "2026-10-01T00:00:00Z" "1111111111" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":100}"))
+         (cb (mk-db-row-p "1111111111" "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":0}"))
+         (cd1 (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "3333333333" "live_run" "H" "wA" t "\"parent_shas\":[\"1111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222\"]" "{}" "{}" "{}" "{}"))
+         (cd2 (mk-db-row-ex 2 "2026-10-04T00:00:00Z" "4444444444" "live_run" "H" "wA" t "\"parent_shas\":[\"3333333333333333333333333333333333333333\",\"2222222222222222222222222222222222222222\"]" "{}" "{}" "{}" "{}"))
+         (cch (mk-db-row-p "4444444444" "2026-10-05T00:00:00Z" "5555555555" "live_run" "H" "wA" nil "{}" "{}" "{}" "{\"mem.awfy_deltablue.alloc_bytes\":1}"))
+         (sc-cd (run-scenario repo bin tmp "w3_r7_cd" "" (cat ca "\n" cb "\n" cd1 "\n" cd2 "\n" cch "\n") ""))
+         ;; 5) Tiny distinct user rebase ra=1.0000000000005 + rb=1.20 MUST still require op=merge_bridge (clean + dirty)
+         (tb (mk-db-row-ex 2 "2026-10-02T00:00:00Z" "2222222222" "live_run" "H" "wA" nil (cat (ps1 "1111111111") ",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"rebase\",\"rebase_id\":\"ra\",\"ratio\":1.0000000000005}}") "{\"mini_o2_x64\":100}" "{}" "{}" "{}"))
+         (tmc (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "5555555555" "live_run" "H" "wA" nil (cat "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"3333333333333333333333333333333333333333\"],\"reconciled\":{\"eff_best\":{\"compile.mini_o2_x64.insns\":120.0},\"zero_locked\":{\"compile.mini_o2_x64.insns\":false},\"workload_shas\":{\"compile.mini_o2_x64.insns\":\"wA\"},\"pay_down_mode\":" (mk-pd5 nil) ",\"applied_rebase_ids\":[\"ra\",\"rb\"]}") "{\"mini_o2_x64\":120}" "{}" "{}" "{}"))
+         (tmd (mk-db-row-ex 2 "2026-10-03T00:00:00Z" "5555555555" "live_run" "H" "wA" t "\"parent_shas\":[\"2222222222222222222222222222222222222222\",\"3333333333333333333333333333333333333333\"]" "{}" "{}" "{}" "{}"))
+         (sc-tmc (run-scenario repo bin tmp "w3_r8_tmc" "" (cat sl "\n" tb "\n" sr "\n" tmc "\n") ""))
+         (sc-tmd (run-scenario repo bin tmp "w3_r8_tmd" "" (cat sl "\n" tb "\n" sr "\n" tmd "\n") "")))
+    (->> fails
+      (chk "W3-37: --record auto-synthesizes reconciled snapshot on 2-parent recorded frontier preserving side-branch 950 floor"
+           (and (fx= (at rm1 0) 0) (fx= (at rms1 0) 0) (fx= (at rmc2 0) 0) (fx= (at rmc3 0) 0) (fx= (at rmc4 0) 0)
+                (fx= (at chk-m 0) 0)
+                (f64-near-p (jget-f64-or (get-db-metric (decode-stdout chk-m) "compile.mini_o2_x64.insns") "eff_best" -1.0) 950.0 1e-6)))
+      (chk "W3-38: signed negative merge_bridge compensation normalizes S(R)=108 to floor 90 (+11.11% cap_breached)"
+           (and (fx= (at sc-sm2b 0) 2) (fx= (at sc-sm2o 0) 0)
+                (j/jget-bool (j/jget-map (at sc-sm2o 1) "debt_bank" (map)) "cap_breached" nil)
+                (f64-near-p (jget-f64-or (get-db-metric (at sc-sm2o 1) "compile.mini_o2_x64.insns") "eff_best" -1.0) 90.0 1e-6)))
+      (chk "W3-39: zero_locked/old_base=0 migrating to new_base=100 fails closed even with val=0 on linear and 2-parent merge"
+           (and (fx= (at sc-zlin 0) 2) (fx= (at sc-zmrg 0) 2)))
+      (chk "W3-40: chained dirty merges D1(A,B)->D2(D1,B) preserve zero_locked via O(1) absorption"
+           (fx= (at sc-cd 0) 2))
+      (chk "W3-41: tiny distinct user rebase ra=1.0000000000005 + rb=1.20 fails closed without op=merge_bridge (clean & dirty)"
+           (and (fx= (at sc-tmc 0) 2) (fx= (at sc-tmd 0) 2))))))
+
+;; Tests Wave 3 R2 real budgets.json 5-bucket counts (57/3/37/21/8), workload_sha emission, and -O1 == -O2 == --gc-size 65536 parity.
+(def- test-debt-bank-coverage-and-parity ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; 1) Real budgets.json live_run row verifies exact 5-bucket coverage (57 / 3 / 37 / 21 / 8 = 126)
+         (pg-raw (or (sh/read-file-or (sh/path-join repo "bench/history/perf_guard.jsonl") "") ""))
+         (pg-lines (split-lines pg-raw))
+         (last-bf (last-nonempty-line pg-lines ""))
+         (dec-bf (j/decode last-bf))
+         (live-from-bf
+           (if (and (eq (car dec-bf) 'ok) (mapp (cdr dec-bf)))
+             (j/encode (put (put (put (cdr dec-bf) "schema" 2) "source" "live_run") "parent_shas" (vec)))
+             ""))
+         (sc-cov (run-scenario repo bin tmp "w3_cov126" "" (cat live-from-bf "\n") ""))
+         (cov-mm (j/jget-map (j/jget-map (at sc-cov 1) "debt_bank" (map)) "metrics" (map)))
+         (cov-ks (map-keys cov-mm))
+         ;; 2) Real workload_sha emission on --backfill (legacy vs workloads) and --record --perf-guard-json (schema 2)
+         (w-dir (sh/path-join tmp "w3_wsha_git"))
+         (_w0 (init-r5-repo repo w-dir))
+         (bg-leg "{\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000}}]}")
+         (bg-wl "{\"workloads\":{\"b.aln\":\"2222\",\"a.aln\":\"1111\"},\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000}}]}")
+         (_w1 (commit-r5-file repo w-dir "bench/perf_guard/budgets.json" bg-leg "2026-10-01T00:00:00Z" "c1 legacy"))
+         (_w2 (commit-r5-file repo w-dir "bench/perf_guard/budgets.json" bg-wl "2026-10-02T00:00:00Z" "c2 workloads"))
+         (bf-w (run-in repo w-dir (list bin "--backfill" "--force" "--root" w-dir)))
+         (rec-fb (rec-v2-at repo w-dir bin (sh/path-join tmp "w3_v2_fb.json") "" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1000}]"))
+         (_w5 (commit-r5-file repo w-dir "notes.txt" "x\n" "2026-10-03T00:00:00Z" "c3"))
+         (rec-ex (rec-v2-at repo w-dir bin (sh/path-join tmp "w3_v2_ex.json") "\"workload_sha\":\"deadbeef1234\",\"transitions\":{\"compile.mini_o2_x64.insns\":{\"op\":\"migrate\",\"old_base\":1000,\"new_base\":1000}}" "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":1020}]"))
+         (pg-wraw (or (sh/read-file-or (sh/path-join w-dir "bench/history/perf_guard.jsonl") "") ""))
+         (chk-wex (run-in repo w-dir (list bin "--check" "--report-only" "--root" w-dir "--json")))
+         (wex-m (get-db-metric (decode-stdout chk-wex) "compile.mini_o2_x64.insns"))
+         ;; 3) True -O1 == -O2 == --gc-size 65536 compiled binary parity on BOTH live repo and live_run Debt-Bank ledger
+         (bin-o2 (sh/path-join tmp "bench_history_o2"))
+         (bin-gc (sh/path-join tmp "bench_history_gc64k"))
+         (built-o2 (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O2" "--lib-dir" "lib"
+                                           "--file" "tools/scripts/bench_history.aln" "--bin" bin-o2)))
+         (built-gc (run-in repo repo (list "build/alien" "--strict-types" "--verify-ir" "-O1" "--gc-size" "65536"
+                                           "--lib-dir" "lib" "--file" "tools/scripts/bench_history.aln" "--bin" bin-gc)))
+         (j-o1 (run-in repo repo (list bin "--check" "--report-only" "--root" repo "--json")))
+         (j-o2 (run-in repo repo (list bin-o2 "--check" "--report-only" "--root" repo "--json")))
+         (j-gc (run-in repo repo (list bin-gc "--check" "--report-only" "--root" repo "--json")))
+         (cov-dir (sh/path-join tmp "w3_cov126"))
+         (c-o1 (run-in repo repo (list bin "--check" "--report-only" "--root" cov-dir "--json")))
+         (c-o2 (run-in repo repo (list bin-o2 "--check" "--report-only" "--root" cov-dir "--json")))
+         (c-gc (run-in repo repo (list bin-gc "--check" "--report-only" "--root" cov-dir "--json")))
+         (live-db (let ((o (decode-stdout j-o1))) (if (null o) (map) (j/jget-map o "debt_bank" (map))))))
+    (->> fails
+      (chk "W3-16: exact 5-bucket partition against real budgets.json covers 57/3/37/21/8 = 126 Debt-Bank metrics"
+           (and (fx= (at sc-cov 0) 0)
+                (fx= (count-db-bucket-loop cov-mm cov-ks "o2_compile_time" 0) 57)
+                (fx= (count-db-bucket-loop cov-mm cov-ks "compiler_size" 0) 3)
+                (fx= (count-db-bucket-loop cov-mm cov-ks "o2_emitted_size" 0) 37)
+                (fx= (count-db-bucket-loop cov-mm cov-ks "peak_rss" 0) 21)
+                (fx= (count-db-bucket-loop cov-mm cov-ks "gc_alloc" 0) 8)
+                (fx= (len cov-mm) 126)))
+      (chk "W3-17: --backfill and --record emit exact SHA-256 workload_sha and schema 2 live_run rows"
+           (and (fx= (at bf-w 0) 0) (fx= (at rec-fb 0) 0) (fx= (at rec-ex 0) 0)
+                (str-contains pg-wraw "\"workload_sha\":\"legacy\"")
+                (str-contains pg-wraw "\"source\":\"budgets_backfill\",\"ts_utc\":\"2026-10-02T00:00:00Z\",\"workload_sha\":\"0bb1f1a16cbd\"")
+                (str-contains pg-wraw "\"schema\":2")
+                (str-contains pg-wraw "\"source\":\"live_run\",\"ts_utc\":\"2026-10-02T00:00:00Z\",\"workload_sha\":\"0bb1f1a16cbd\"")
+                (equal (j/jget-str wex-m "workload_sha" "") "deadbeef1234")))
+      (chk "W3-18: true -O1 == -O2 == --gc-size 65536 compiled binary parity on live repo and 126-metric live_run Debt-Bank"
+           (and (fx= (at built-o2 0) 0) (fx= (at built-gc 0) 0)
+                (fx= (at j-o1 0) 0) (fx= (at j-o2 0) 0) (fx= (at j-gc 0) 0)
+                (fx= (at c-o1 0) 0) (fx= (at c-o2 0) 0) (fx= (at c-gc 0) 0)
+                (fx= (j/jget-int live-db "schema" -1) 1)
+                (equal (j/jget-str live-db "debt_source" "") "fallback")
+                (equal (at j-o1 1) (at j-o2 1))
+                (equal (at j-o1 1) (at j-gc 1))
+                (equal (at c-o1 1) (at c-o2 1))
+                (equal (at c-o1 1) (at c-gc 1)))))))
+
+;; Returns the last non-empty trimmed line in xs, or acc if none.
+(def- last-nonempty-line ((xs (list str)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((tr (trim-ws (car xs))))
+      (last-nonempty-line (cdr xs) (if (fx> (len tr) 0) tr acc)))))
 
 ;; Runs all bench_history checks inside scratch dir tmp and returns failure list.
 (def- run-all-checks ((repo str) (tmp str)) -> (list str) (!fs !exec !try)
@@ -1022,7 +1959,17 @@
       (test-round6-fixes repo bin tmp)
       (test-round7-fixes repo bin tmp)
       (test-round8-fixes repo bin tmp)
-      (test-round9-fixes repo bin tmp))))
+      (test-round9-fixes repo bin tmp)
+      (test-debt-bank-buckets-and-math repo bin tmp)
+      (test-debt-bank-hysteresis-and-partial repo bin tmp)
+      (test-debt-bank-cohorts-and-dirty repo bin tmp)
+      (test-debt-bank-fail-closed-and-schema2 repo bin tmp)
+      (test-debt-bank-r3-counterexamples repo bin tmp)
+      (test-debt-bank-r4-seal repo bin tmp)
+      (test-debt-bank-r5-seal repo bin tmp)
+      (test-debt-bank-r6-seal repo bin tmp)
+      (test-debt-bank-r7-seal repo bin tmp)
+      (test-debt-bank-coverage-and-parity repo bin tmp))))
 
 ;; Entry point executing all bench_history verification checks inside an isolated temp directory.
 (def main () -> str (!io !fs !exec !try)
@@ -1032,7 +1979,7 @@
                     (run-all-checks repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 63 checks")
+        (print "BENCH_HISTORY_TESTS_PASSED 104 checks")
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
         (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))
