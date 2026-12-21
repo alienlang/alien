@@ -180,6 +180,7 @@
 
 ;; Update jump-table register tracking state across one non-terminating AArch64 instruction,
 ;; matching xa-be-a64-emit-switch-jtbl (`adr-lbl r xjtbl_*` -> `ldr-rx r r idx 1` -> `br r`).
+;; Requiring `(fx= rd rn)` ensures `ldr-rx` overwrites the table-base register before `br`.
 (def- xa-acr-a64-step-jtbl (op ins jst)
   (cond
     ((eq op 'adr-lbl)
@@ -187,7 +188,7 @@
        (if (and (stringp lbl) (xa-acr-a64-starts-with-p lbl "xjtbl_")) (list 'base rd lbl) nil)))
     ((eq op 'ldr-rx)
      (let ((rd (nth 1 ins)) (rn (nth 2 ins)))
-       (if (and (pairp jst) (eq (nth 0 jst) 'base) (fx= rn (nth 1 jst)))
+       (if (and (pairp jst) (eq (nth 0 jst) 'base) (fx= rd (nth 1 jst)) (fx= rn (nth 1 jst)))
          (list 'loaded rd (nth 2 jst))
          nil)))
     (t nil)))
@@ -197,13 +198,36 @@
 (def- xa-acr-a64-mk-raw (bid icnt poll-p tkind targ fall-p lbls-rev)
   (list bid icnt poll-p tkind targ fall-p lbls-rev))
 
-;; Record any address-taken label operand from one non-terminating AArch64 instruction into refs.
-(def- xa-acr-a64-add-addr-ref (op ins refs)
+;; Increment integer reference/dispatch count for label key `k` in map `m`.
+(def- xa-acr-a64-inc-cnt (k m)
+  (let ((c (xa-sb-get-val k m)))
+    (xa-sb-put k (if (numberp c) (fx+ c 1) 1) m)))
+
+;; Increment reference counts in `refs` for every string operand in `ops`.
+(def- xa-acr-a64-str-ops-inc (ops refs)
   (cond
-    ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x)) (xa-sb-put (nth 2 ins) t refs))
-    ((eq op 'adr-str-x) (xa-sb-put (nth 3 ins) t refs))
-    ((or (eq op 'u64-lbl) (eq op 'addr)) (xa-sb-put (nth 1 ins) t refs))
-    (t refs)))
+    ((null ops) refs)
+    ((stringp (car ops)) (xa-acr-a64-str-ops-inc (cdr ops) (xa-acr-a64-inc-cnt (car ops) refs)))
+    (t (xa-acr-a64-str-ops-inc (cdr ops) refs))))
+
+;; Record any address-taken label operand count from one non-terminating AArch64 instruction into refs.
+;; Non-branch ops fall closed by counting every string operand (matching x86-64 `xa-acr-cfg-addr-refs`).
+(def- xa-acr-a64-add-addr-ref (op ins refs)
+  (case op
+    ((lbl b b-far bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
+      bytes csel csinc csinv csneg cset ccmp-i fcsel-d)
+     refs)
+    ((adr-lbl adrp-lbl adr-lbl-add adrp-add-lbl
+      adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b adrp-ldr-lbl)
+     (xa-acr-a64-inc-cnt (nth 2 ins) refs))
+    ((adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl)
+     (xa-acr-a64-inc-cnt (nth 3 ins) refs))
+    ((u64-lbl addr) (xa-acr-a64-inc-cnt (nth 1 ins) refs))
+    (rel32-lbl
+     (let* ((r1 (xa-acr-a64-inc-cnt (nth 1 ins) refs))
+            (m (xa-nth-safe 2 ins)))
+       (if (or (stringp m) (numberp m)) (xa-acr-a64-inc-cnt m r1) r1)))
+    (else (if (pairp ins) (xa-acr-a64-str-ops-inc (cdr ins) refs) refs))))
 
 ;; Pre-scan AArch64 IR for exact cold poll stubs: (lbl .L...) (bl "rt_acr_poll_slow") (b|b-far resume-lbl).
 ;; Duplicate or malformed label definitions are marked 'bad so no spoofed stub can ever validate a poll site.
@@ -232,7 +256,7 @@
     refs
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
       (xa-acr-a64-scan-addr-refs (cdr xs)
-        (if (eq op 'bl) (xa-sb-put (nth 1 ins) t refs) (xa-acr-a64-add-addr-ref op ins refs))))))
+        (if (eq op 'bl) (xa-acr-a64-inc-cnt (nth 1 ins) refs) (xa-acr-a64-add-addr-ref op ins refs))))))
 
 ;; Match an exact verified AArch64 inline poll sequence starting at ins/rest:
 ;; (add-i12 16 28 30) (ldr-x 17 16 0) (subs-i 17 17 1) (str-x 17 16 0) (bcond|bcond-far "le" cold) (lbl resume)
@@ -283,7 +307,7 @@
                (xa-acr-a64-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) refs cold-map addr-refs))
              (xa-acr-a64-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc refs cold-map addr-refs))))
         ((eq op 'bl)
-         (let ((tgt (nth 1 ins)) (nic (fx+ icnt 1)) (refs1 (xa-sb-put (nth 1 ins) t refs)))
+         (let ((tgt (nth 1 ins)) (nic (fx+ icnt 1)) (refs1 (xa-acr-a64-inc-cnt (nth 1 ins) refs)))
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-a64-mk-raw bid nic t 'poll nil nil lbls-rev)))
@@ -394,6 +418,8 @@
                   (cond
                     ((not (null hit)) (cons (list (cdr hit)) nil))
                     ((xa-acr-a64-known-trap-p targ) (cons nil nil))
+                    ((xa-acr-jtbl-any-sym-p targ)
+                     (error (xa-cat4 "acr-cfg-a64: external branch to jump-table label " (str targ) " in " fn-name)))
                     (t (cons nil targ)))))
                ;; Exact .data targets when jtbl-map is supplied (a table missing from it fails closed, as on x86-64),
                ;; else the local xjta_..xjtd_ fallback of the map-free selftests.
@@ -458,8 +484,50 @@
             (xa-acr-a64-check-entry-tail (xa-append-fast (at succs-v u) rest)
               (xa-sb-put u t seen) succs-v ext-v fn-name)))))))
 
+;; Build `(jtbl-in . claimed-tbl-counts)`: block IDs targeted by verified `'jtbl` edges and per-table dispatch counts.
+(def- xa-acr-a64-collect-jtbl-in (raw-vec succs-v i nb jtbl-in claimed)
+  (if (fx>= i nb)
+    (cons jtbl-in claimed)
+    (let* ((rb (at raw-vec i))
+           (is-jt (eq (nth 3 rb) 'jtbl))
+           (j1 (if is-jt (xa-air-l-rcc-name-set (at succs-v i) jtbl-in) jtbl-in))
+           (c1 (if (and is-jt (stringp (nth 4 rb))) (xa-acr-a64-inc-cnt (nth 4 rb) claimed) claimed)))
+      (xa-acr-a64-collect-jtbl-in raw-vec succs-v (fx+ i 1) nb j1 c1))))
+
+;; Fail closed if any `xjta_`/`xjtb_`/`xjtd_` jump-table target block was not claimed by a verified `'jtbl` edge.
+(def- xa-acr-a64-check-jtbl-covered (raw-vec i nb jtbl-in fn-name)
+  (if (fx>= i nb)
+    t
+    (let ((lbls (nth 6 (at raw-vec i))))
+      (if (and (or (xa-acr-a64-lbls-has-pfx-p lbls "xjta_")
+                   (xa-acr-a64-lbls-has-pfx-p lbls "xjtb_")
+                   (xa-acr-a64-lbls-has-pfx-p lbls "xjtd_"))
+               (not (xa-sb-has-p i jtbl-in)))
+        (error (xa-cat4 "acr-cfg-a64: unclaimed jump-table target in " fn-name " at block " (str i)))
+        (xa-acr-a64-check-jtbl-covered raw-vec (fx+ i 1) nb jtbl-in fn-name)))))
+
+;; Fail closed if any `xjtbl_*` address-taken reference lacks a 1:1 verified `'jtbl` dispatch,
+;; or if any non-local jump-table label is address-taken. Uses O(U) unordered `map-fold`.
+(def- xa-acr-a64-check-tbl-refs (addr-refs claimed lbl-map fn-name)
+  (if (or (null addr-refs) (fx= (map-len addr-refs) 0))
+    t
+    (map-fold
+      (lambda (_acc k rc)
+        (cond
+          ((and (stringp k) (xa-acr-a64-starts-with-p k "xjtbl_"))
+           (let ((cc (xa-sb-get-val k claimed)))
+             (if (and (numberp cc) (fx= rc cc))
+               t
+               (error
+                 (xa-cat4 "acr-cfg-a64: unclaimed jump-table reference " k " in " fn-name)))))
+          ((and (stringp k) (not (xa-sb-has-p k lbl-map)) (xa-acr-jtbl-any-sym-p k))
+           (error (xa-cat4 "acr-cfg-a64: unclaimed jump-table reference " k " in " fn-name)))
+          (t t)))
+      t
+      addr-refs)))
+
 ;; Verify post-RA AArch64 machine CFG of one user function using optional jump-table map jtbl-map:
-;; reject any poll-free cycle or unpolled external tail-jump, returning (cons t max-nonpoll-insts).
+;; reject any poll-free cycle, unclaimed jump-table target/ref, or unpolled external tail-jump.
 (def- xa-acr-verify-post-ra-cfg-a64-opts (fn-name ir-list jtbl-map)
   (if (null ir-list)
     (error (cat "acr-cfg-a64: empty IR for " fn-name))
@@ -477,8 +545,11 @@
                (icnt-v (nth 0 rr))
                (succs-v (nth 1 rr))
                (ext-v (nth 2 rr))
+               (jt-cov (xa-acr-a64-collect-jtbl-in raw-vec succs-v 0 nb (map) (map)))
+               (_jcov (xa-acr-a64-check-jtbl-covered raw-vec 0 nb (car jt-cov) fn-name))
                (roots (xa-acr-a64-collect-roots raw-vec 0 nb addr-refs nil))
                (_e (xa-acr-a64-check-entry-tail roots (map) succs-v ext-v fn-name))
+               (_tcov (xa-acr-a64-check-tbl-refs addr-refs (cdr jt-cov) lbl-map fn-name))
                (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                      "acr-cfg-a64: poll-free cycle detected in ")))
           (if (fx> mx 100000)
@@ -1368,18 +1439,216 @@
                         (list 'lbl 90000039) (list 'b 90000040)
                         (list 'lbl 90000042) (list 'b "other_fn")
                         (list 'lbl 90000040) (list 'bl "rt_b_map_get_raw") (list 'b 90000042))))
+         ;; Mutant 6: a broken br dispatch after a poll must fail closed on unclaimed jump-table targets and table refs
+         ;; (blocking poll-free cycles even when another normal edge enters xjtb_*).
+         (_m6a (xa-acr-a64-st-expect-cfg-err-jt "jtbl-broken-br-unclaimed-target" "f_jt_broken"
+                 (list (list 'lbl "f_jt_broken") (list 'bl "rt_acr_poll")
+                       (list 'lbl ".Ldisp") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                       (list 'mov-r 0 1) (list 'br 16)
+                       (list 'lbl "xjta_1") (list 'ret)
+                       (list 'lbl "xjtb_2") (list 'b ".Ldisp"))
+                 (xa-sb-put "xjtbl_9" (list "xjta_1" "xjtb_2") (map)) "unclaimed jump-table target"))
+         (_m6b (xa-acr-a64-st-expect-cfg-err-jt "jtbl-broken-br-shared-edge-ref" "f_jt_sh"
+                 (list (list 'lbl "f_jt_sh") (list 'bl "rt_acr_poll")
+                       (list 'bcond "eq" "xjtb_2")
+                       (list 'lbl ".Ldisp") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                       (list 'mov-r 0 1) (list 'br 16)
+                       (list 'lbl "xjtb_2") (list 'b ".Ldisp"))
+                 (xa-sb-put "xjtbl_9" (list "xjtb_2") (map)) "unclaimed jump-table target"))
+         (_m6c (xa-acr-a64-st-expect-cfg-err-jt "jtbl-broken-br-unclaimed-tbl-ref" "f_jt_ref"
+                 (list (list 'lbl "f_jt_ref") (list 'bl "rt_acr_poll")
+                       (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                       (list 'mov-r 0 1) (list 'br 16) (list 'ret))
+                 (map) "unclaimed jump-table reference"))
          ;; Positive: a direct xjtb_ jump-table target tail-calling after the poll is reached only through
-         ;; the exact table edge, so it is not an entry root.
+         ;; the exact table edge, so it is not an entry root; a gapped default xjtd_ in the table also verifies.
          (jt-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_jt"
                   (list (list 'lbl "f_jt") (list 'bl "rt_acr_poll")
+                        (list 'bcond "cs" "xjtd_4")
                         (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
                         (list 'lbl "xjtb_2") (list 'b "other_fn")
-                        (list 'lbl "xjtb_3") (list 'ret))
-                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map))))
+                        (list 'lbl "xjtb_3") (list 'ret)
+                        (list 'lbl "xjtd_4") (list 'ret))
+                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3" "xjtd_4") (map))))
+         (jtx-ok (xa-acr-a64-st-jtbl-extra-cases))
          (dbg-ok (xa-acr-a64-st-dbg-cfg-cases)))
-    (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok) dbg-ok))
+    (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok) jtx-ok dbg-ok))
       (error "acr-a64-selftest: positive CFG check failed")
       t)))
+
+;; Additional AArch64 jump-table CFG checks: 1:1 pairing, ldr-rx rd=rn, xjta_/xjtd_ coverage, and external targets.
+(def- xa-acr-a64-st-jtbl-extra-cases () !try
+  (let* ((jm (xa-sb-put "xjtbl_9" (list "xjtb_2") (map)))
+         ;; Unclaimed xjta_7 / xjtd_7 blocks reached only via normal branch fail closed even when xjtb_2 is claimed.
+         (_ua (xa-acr-a64-st-expect-cfg-err-jt "jtbl-unclaimed-xjta" "f_jt_ua"
+                (list (list 'lbl "f_jt_ua") (list 'bl "rt_acr_poll") (list 'bcond "eq" "xjta_7")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjtb_2") (list 'ret) (list 'lbl "xjta_7") (list 'ret))
+                jm "unclaimed jump-table target"))
+         (_ud (xa-acr-a64-st-expect-cfg-err-jt "jtbl-unclaimed-xjtd" "f_jt_ud"
+                (list (list 'lbl "f_jt_ud") (list 'bl "rt_acr_poll") (list 'bcond "eq" "xjtd_7")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjtb_2") (list 'ret) (list 'lbl "xjtd_7") (list 'ret))
+                jm "unclaimed jump-table target"))
+         ;; Same table shared by one valid 'jtbl dispatch and one broken 2nd dispatch (mov-r / adr-ldr-x): must reject.
+         (_d1 (xa-acr-a64-st-expect-cfg-err-jt "jtbl-dup-same-tbl-broken-mov" "f_jt_d1"
+                (list (list 'lbl "f_jt_d1") (list 'bl "rt_acr_poll")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjtb_2") (list 'b ".Lnext")
+                      (list 'lbl ".Lnext") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1)
+                      (list 'mov-r 1 2) (list 'br 16))
+                jm "unclaimed jump-table reference"))
+         (_d2 (xa-acr-a64-st-expect-cfg-err-jt "jtbl-dup-same-tbl-adr-ldr" "f_jt_d2"
+                (list (list 'lbl "f_jt_d2") (list 'bl "rt_acr_poll")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjtb_2") (list 'adr-ldr-x 17 "xjtbl_9") (list 'br 17))
+                jm "unclaimed jump-table reference"))
+         ;; Single adr-lbl with ldr-rx rd != rn must fail closed so x16 cannot stay live across br into a loop.
+         (_rd (xa-acr-a64-st-expect-cfg-err-jt "jtbl-ldr-rx-rd-ne-rn" "f_jt_rd"
+                (list (list 'lbl "f_jt_rd") (list 'bl "rt_acr_poll")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 17 16 0 1) (list 'br 17)
+                      (list 'lbl "xjtb_2") (list 'ldr-rx 17 16 0 1) (list 'br 17))
+                jm "unclaimed jump-table target"))
+         ;; Cross-function external branch into another function's jump-table target fails closed.
+         (_ex (xa-acr-a64-st-expect-cfg-err-jt "jtbl-ext-branch-xjtb" "f_jt_ex"
+                (list (list 'lbl "f_jt_ex") (list 'bl "rt_acr_poll") (list 'b "xjtb_other"))
+                (map) "external branch to jump-table label"))
+         ;; Positive: two valid verified 'jtbl dispatches sharing the same table without cycles pass 1:1 pairing.
+         (d-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_jt_dok"
+                 (list (list 'lbl "f_jt_dok") (list 'bl "rt_acr_poll") (list 'bcond "eq" ".Lsecond")
+                       (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                       (list 'lbl ".Lsecond") (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                       (list 'lbl "xjtb_2") (list 'ret))
+                 jm))
+         (refs-ok (xa-acr-a64-st-jtbl-ref-and-foreign-cases)))
+    (and (pairp d-ok) (car d-ok) refs-ok)))
+
+;; Run table-driven AArch64 shared-table extra-ref checks: one valid dispatch + one extra ref must fail closed.
+(def- xa-acr-a64-st-jtbl-ref-loop (cases jm) !try
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (_ (xa-acr-a64-st-expect-cfg-err-jt (car c) "f_jt_ref"
+                (list (list 'lbl "f_jt_ref") (list 'bl "rt_acr_poll")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjtb_2") (cdr c) (list 'ret))
+                jm "unclaimed jump-table reference")))
+      (xa-acr-a64-st-jtbl-ref-loop (cdr cases) jm))))
+
+;; Run table-driven AArch64 numeric-label address-taken root checks across every explicit label-taking op.
+(def- xa-acr-a64-st-num-ref-loop (cases) !try
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (_ (xa-acr-a64-st-expect-cfg-err-jt (car c) "f_num_ref"
+                (list (list 'lbl "f_num_ref") (list 'bl "rt_acr_poll") (cdr c) (list 'ret)
+                      (list 'lbl 90000040) (list 'b "other_fn"))
+                (map) "unpolled external tail-jump")))
+      (xa-acr-a64-st-num-ref-loop (cdr cases)))))
+
+;; Pin every AArch64 address-ref spelling (string + numeric), adrp-lbl/adrp-add-lbl loops, and foreign jump-table labels.
+(def- xa-acr-a64-st-jtbl-ref-and-foreign-cases () !try
+  (let* ((jm (xa-sb-put "xjtbl_9" (list "xjtb_2") (map)))
+         (_r1 (xa-acr-a64-st-jtbl-ref-loop
+                (list (cons "adrp-lbl" (list 'adrp-lbl 16 "xjtbl_9"))
+                      (cons "adr-lbl-add" (list 'adr-lbl-add 16 "xjtbl_9" 0))
+                      (cons "adrp-add-lbl" (list 'adrp-add-lbl 16 "xjtbl_9" 0))
+                      (cons "adr-ldr-w" (list 'adr-ldr-w 17 "xjtbl_9"))
+                      (cons "adr-ldr-h" (list 'adr-ldr-h 17 "xjtbl_9"))
+                      (cons "adr-ldr-b" (list 'adr-ldr-b 17 "xjtbl_9"))
+                      (cons "adrp-ldr-lbl" (list 'adrp-ldr-lbl 17 "xjtbl_9"))
+                      (cons "adr-str-x" (list 'adr-str-x 17 16 "xjtbl_9"))
+                      (cons "adr-str-w" (list 'adr-str-w 17 16 "xjtbl_9"))
+                      (cons "adr-str-h" (list 'adr-str-h 17 16 "xjtbl_9"))
+                      (cons "adr-str-b" (list 'adr-str-b 17 16 "xjtbl_9"))
+                      (cons "adrp-str-lbl" (list 'adrp-str-lbl 17 16 "xjtbl_9"))
+                      (cons "u64-lbl" (list 'u64-lbl "xjtbl_9"))
+                      (cons "addr" (list 'addr "xjtbl_9"))
+                      (cons "u64-str" (list 'u64 "xjtbl_9"))
+                      (cons "rel32-1" (list 'rel32-lbl "xjtbl_9" 'rel32))
+                      (cons "rel32-2" (list 'rel32-lbl ".Lbase" "xjtbl_9"))
+                      (cons "bl-tbl" (list 'bl "xjtbl_9"))
+                      (cons "generic-str" (list 'custom-op 16 "xjtbl_9"))
+                      (cons "generic-str-2nd" (list 'custom-op "foo" "xjtbl_9")))
+                jm))
+         (_r2 (xa-acr-a64-st-num-ref-loop
+                (list (cons "n-adr-lbl" (list 'adr-lbl 16 90000040))
+                      (cons "n-adrp-lbl" (list 'adrp-lbl 16 90000040))
+                      (cons "n-adr-lbl-add" (list 'adr-lbl-add 16 90000040 0))
+                      (cons "n-adrp-add-lbl" (list 'adrp-add-lbl 16 90000040 0))
+                      (cons "n-adr-ldr-x" (list 'adr-ldr-x 17 90000040))
+                      (cons "n-adr-ldr-w" (list 'adr-ldr-w 17 90000040))
+                      (cons "n-adr-ldr-h" (list 'adr-ldr-h 17 90000040))
+                      (cons "n-adr-ldr-b" (list 'adr-ldr-b 17 90000040))
+                      (cons "n-adrp-ldr-lbl" (list 'adrp-ldr-lbl 17 90000040))
+                      (cons "n-adr-str-x" (list 'adr-str-x 17 16 90000040))
+                      (cons "n-adr-str-w" (list 'adr-str-w 17 16 90000040))
+                      (cons "n-adr-str-h" (list 'adr-str-h 17 16 90000040))
+                      (cons "n-adr-str-b" (list 'adr-str-b 17 16 90000040))
+                      (cons "n-adrp-str-lbl" (list 'adrp-str-lbl 17 16 90000040))
+                      (cons "n-u64-lbl" (list 'u64-lbl 90000040))
+                      (cons "n-addr" (list 'addr 90000040))
+                      (cons "n-rel32-1" (list 'rel32-lbl 90000040 'rel32))
+                      (cons "n-rel32-2" (list 'rel32-lbl ".Lbase" 90000040))
+                      (cons "n-bl" (list 'bl 90000040)))))
+         ;; Shared-table 2nd dispatch loop using adrp-lbl and lone unclaimed adrp-lbl must fail closed.
+         (_al (xa-acr-a64-st-expect-cfg-err-jt "adrp-lbl-dup-loop" "f_al"
+                (list (list 'lbl "f_al") (list 'bl "rt_acr_poll")
+                      (list 'adr-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                      (list 'lbl "xjtb_2") (list 'adrp-lbl 16 "xjtbl_9") (list 'ldr-rx 16 16 0 1) (list 'br 16))
+                jm "unclaimed jump-table reference"))
+         (_au (xa-acr-a64-st-expect-cfg-err-jt "adrp-lbl-unclaimed" "f_au"
+                (list (list 'lbl "f_au") (list 'bl "rt_acr_poll") (list 'adrp-lbl 16 "xjtbl_9") (list 'br 16))
+                (map) "unclaimed jump-table reference"))
+         (_ac (xa-acr-a64-st-expect-cfg-err-jt "adrp-lbl-cold-stub-spoof" "f_ac"
+                (list (list 'lbl "f_ac") (list 'adrp-lbl 16 ".Lc_spoof")
+                      (list 'lbl ".Llp") (list 'add-i12 16 28 30) (list 'ldr-x 17 16 0)
+                      (list 'subs-i 17 17 1) (list 'str-x 17 16 0) (list 'bcond "le" ".Lc_spoof")
+                      (list 'lbl ".Lres") (list 'b ".Llp")
+                      (list 'lbl ".Lc_spoof") (list 'bl "rt_acr_poll_slow") (list 'b ".Lres"))
+                (map) "poll-free cycle"))
+         (_bc (xa-acr-a64-st-expect-cfg-err-jt "bl-cold-stub-spoof" "f_bc"
+                (list (list 'lbl "f_bc") (list 'bl ".Lc_spoof")
+                      (list 'lbl ".Llp") (list 'add-i12 16 28 30) (list 'ldr-x 17 16 0)
+                      (list 'subs-i 17 17 1) (list 'str-x 17 16 0)
+                      (list 'bcond "le" ".Lc_spoof")
+                      (list 'lbl ".Lres") (list 'b ".Llp")
+                      (list 'lbl ".Lc_spoof") (list 'bl "rt_acr_poll_slow")
+                      (list 'b ".Lres"))
+                (map) "poll-free cycle"))
+         ;; Foreign jump-table branches and address-refs (unprefixed + foreign XAO unit u8_/o99999999_).
+         (_b1 (xa-acr-a64-st-expect-cfg-err-jt "ext-b-xjta" "f_b1"
+                (list (list 'lbl "f_b1") (list 'bl "rt_acr_poll") (list 'b "xjta_99"))
+                (map) "external branch to jump-table label"))
+         (_b2 (xa-acr-a64-st-expect-cfg-err-jt "ext-b-xjtd" "f_b2"
+                (list (list 'lbl "f_b2") (list 'bl "rt_acr_poll") (list 'b "xjtd_99"))
+                (map) "external branch to jump-table label"))
+         (_b3 (xa-acr-a64-st-expect-cfg-err-jt "ext-b-xjtbl" "f_b3"
+                (list (list 'lbl "f_b3") (list 'bl "rt_acr_poll") (list 'b "xjtbl_99"))
+                (map) "external branch to jump-table label"))
+         (_b4 (xa-acr-a64-st-expect-cfg-err-jt "ext-b-u8-xjtb" "f_b4"
+                (list (list 'lbl "f_b4") (list 'bl "rt_acr_poll") (list 'b "u8_xjtb_1"))
+                (map) "external branch to jump-table label"))
+         (_f1 (xa-acr-a64-st-expect-cfg-err-jt "ext-ref-xjtb" "f_f1"
+                (list (list 'lbl "f_f1") (list 'bl "rt_acr_poll") (list 'adr-lbl 17 "xjtb_99") (list 'br 17))
+                (map) "unclaimed jump-table reference"))
+         (_f2 (xa-acr-a64-st-expect-cfg-err-jt "ext-ref-bl-xjtb" "f_f2"
+                (list (list 'lbl "f_f2") (list 'bl "rt_acr_poll") (list 'bl "xjtb_77") (list 'ret))
+                (map) "unclaimed jump-table reference"))
+         (_f3 (xa-acr-a64-st-expect-cfg-err-jt "ext-ref-adrp-xjtb" "f_f3"
+                (list (list 'lbl "f_f3") (list 'bl "rt_acr_poll") (list 'adrp-lbl 16 "xjtb_other") (list 'br 16))
+                (map) "unclaimed jump-table reference"))
+         (_f4 (xa-acr-a64-st-expect-cfg-err-jt "ext-ref-u8-xjtbl" "f_f4"
+                (list (list 'lbl "f_f4") (list 'bl "rt_acr_poll") (list 'adr-lbl 16 "u8_xjtbl_3") (list 'br 16))
+                (map) "unclaimed jump-table reference"))
+         (_f5 (xa-acr-a64-st-expect-cfg-err-jt "ext-ref-o9-xjtbl" "f_f5"
+                (list (list 'lbl "f_f5") (list 'bl "rt_acr_poll") (list 'adrp-lbl 16 "o99999999_xjtbl_7") (list 'br 16))
+                (map) "unclaimed jump-table reference"))
+         ;; Positive: user function labels containing `_xjtb_`/`_xjtbl_` remain valid after a poll.
+         (u-ok (xa-acr-verify-post-ra-cfg-a64-opts "f_uok"
+                 (list (list 'lbl "f_uok") (list 'bl "rt_acr_poll") (list 'bl "o1_xfn_my_xjtbl_3") (list 'b "xfn_u8_xjtb_1"))
+                 (map))))
+    (and (pairp u-ok) (car u-ok))))
 
 ;; Assert that thunk `fn` raises an error whose text contains `want`.
 (def- xa-acr-a64-st-expect-err-sub (label want fn) !try

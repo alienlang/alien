@@ -721,8 +721,21 @@
   (let* ((d1-typed (xa-gtyp-typed-pids-p d1)) (typed (if d1-typed d1 d2)) (bare (if d1-typed d2 d1)))
     (if (pairp bare) (xa-gtyp-mk-opt-k typed t) typed)))
 
-;; Resolve a literal slot read `(vec-ref|at target idx)` (`idx >= 1`) against struct/ADT metadata or match-narrowed
-;; variant field types, falling back to `xa-gtyp-eval-vecref-prim` for primitive containers.
+;; Widen raw user `(vec-ref s i)` on a struct/ADT's direct record field so raw indexing cannot
+;; bypass the accessor's deep record guard (`__xa_sv`, `__xa_sx`, and `__xa_uniq` stay typed).
+(def- xa-gtyp-struct-vref-ty (arg0 ft state dyn1)
+  (if (and (xa-gtrec-top-rec-p ft (car dyn1))
+           (not (eq arg0 '__xa_sv))
+           (not (eq arg0 '__xa_sx))
+           (not (and (pairp arg0) (eq (car arg0) '__xa_uniq))))
+    (cons (if (or (vec-ref state 10) (xa-gtyp-any-typed-pid-p (list ft) (car dyn1)))
+            "__unk__"
+            nil)
+          dyn1)
+    (cons ft dyn1)))
+
+;; Resolve a literal slot read `(vec-ref|at target idx)` (`idx >= 1`) against struct/ADT
+;; metadata or match-narrowed variant fields, falling back to `xa-gtyp-eval-vecref-prim`.
 (def xa-gtyp-eval-vecref-slot (hn arg0 idx t0 args_orig arg_vals env st0 state dyn)
   (let* ((dyn1 (xa-gtyp-chk-arg1 hn (nth 1 arg_vals) "i64" state dyn))
          (vhit (if (and (symbolp arg0) (not (null (cdr env)))) (xa-avl-get (str arg0) (cdr env)) nil)))
@@ -736,18 +749,24 @@
             (let ((rawfields (nth 2 tm)))
               (if (<= idx (xa-list-len rawfields))
                 (let ((tmap (xa-ta-bind-submap (nth 1 tm) (nth 2 t0) nil)))
-                  (cons (xa-gtyp-raw-eval (nth (- idx 1) rawfields) tmap st0 nil) dyn1))
+                  (xa-gtyp-struct-vref-ty arg0
+                    (xa-gtyp-raw-eval (nth (- idx 1) rawfields) tmap st0 nil) state dyn1))
                 (cons (if (vec-ref state 10) "__unk__" nil) dyn1))))
            (t
-            (let ((tmap (xa-ta-bind-submap (nth 1 tm) (nth 2 t0) nil)))
-              (xa-gtyp-adt-const-slot (nth 2 tm) idx tmap st0 state dyn1))))))
+            (let* ((tmap (xa-ta-bind-submap (nth 1 tm) (nth 2 t0) nil))
+                   (ar (xa-gtyp-adt-const-slot (nth 2 tm) idx tmap st0 state dyn1)))
+              (xa-gtyp-struct-vref-ty arg0 (car ar) state (cdr ar)))))))
       ((and (stringp t0) (xa-typ-is-struct-p t0))
        (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub t0 7 (len t0))) st0)))
          (cond
            ((and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
-            (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil) dyn1))
+            (xa-gtyp-struct-vref-ty arg0
+              (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil)
+              state dyn1))
            ((and (not (null tm)) (nth 3 tm))
-            (xa-gtyp-adt-const-slot (nth 2 tm) idx (xa-gtyp-tm-own-tmap tm) st0 state dyn1))
+            (let ((ar (xa-gtyp-adt-const-slot
+                        (nth 2 tm) idx (xa-gtyp-tm-own-tmap tm) st0 state dyn1)))
+              (xa-gtyp-struct-vref-ty arg0 (car ar) state (cdr ar))))
            ((and (not (null tm)) (vec-ref state 10)) (cons "__unk__" dyn1))
            (t (xa-gtyp-nom-at-type t0 idx tm st0 dyn1)))))
       ((xa-gtyp-or-p t0) (xa-gtyp-eval-vecref-or hn (nth 1 t0) t0 idx args_orig arg_vals env state dyn1))

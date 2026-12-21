@@ -1680,6 +1680,49 @@
     (let ((cl0 (car cls)))
       (xa-strip-la-list (cdr cl0) (cons (list 4 nil (cdr cls) (car cl0)) kstk) st0 tpset))))
 
+;; Explicit-stack test that a normalized mono type code on `stk` contains a `"rec:"` code.
+(def- xa-rec-code-has-rec-loop (stk)
+  (if (null stk)
+    nil
+    (let ((pt (car stk)) (rem (cdr stk)))
+      (cond
+        ((xa-typ-rec-code-p pt) t)
+        ((and (stringp pt) (fx>= (len pt) 8) (string-eq-at pt 0 "opt:rec:")) t)
+        ((and (pairp pt) (eq (car pt) 'opt)) (xa-rec-code-has-rec-loop (cons (cdr pt) rem)))
+        ((and (pairp pt) (or (eq (car pt) 'or) (eq (car pt) 'or-inf)) (pairp (cdr pt)))
+         (xa-rec-code-has-rec-loop (xa-rev-prepend (cdr pt) rem)))
+        (t (xa-rec-code-has-rec-loop rem))))))
+
+;; Resolve the normalized mono field type of a match field-read marker (`xa-gtyp-mfld-spec`
+;; or Wave-T18 `(__xa_many acc tname [hint])` / `(__xa_many nil struct-name idx)`), or nil.
+(def- xa-strip-la-mfld-type (args st0 tpset)
+  (let* ((mf (xa-gtyp-mfld-spec args))
+         (ms (if (null mf) (xa-mty-marker-spec args) nil))
+         (many-p (and (pairp ms) (equal (str (car ms)) "__xa_many") (pairp (cdr ms))))
+         (spec (cond ((not (null mf)) mf) (many-p (cdr ms)) (t nil))))
+    (cond
+      ((null spec) nil)
+      ((and (null (car spec)) (pairp (cdr spec)) (stringp (nth 1 spec))
+            (pairp (cdr (cdr spec))) (numberp (nth 2 spec)))
+       (let ((srec (if (null st0) nil (xa-sb-get-val (cat "struct:" (nth 1 spec)) st0))))
+         (if (and (pairp srec) (numberp (car srec)) (>= (car srec) 0))
+           (xa-nth-safe (- (nth 2 spec) 1) (cdr srec))
+           nil)))
+      ((pairp (cdr (cdr spec))) (xa-inline-norm-lam-type (nth 2 spec) st0 tpset))
+      ((symbolp (car spec))
+       (let* ((ft (if (null st0) nil (xa-sb-get-val " ?la_ft" st0)))
+              (hit (if (null ft) nil (xa-sb-get-val (str (car spec)) ft))))
+         (if (pairp hit) (cdr hit) nil)))
+      (t nil))))
+
+;; Inline shadow-proof runtime guard predicate for a match field-read marker whose field
+;; holds a record (`xa-rec-code-has-rec-loop`), or nil when no record guard is needed.
+(def- xa-strip-la-mfld-guard-pred (args st0 tpset)
+  (let ((pt (xa-strip-la-mfld-type args st0 tpset)))
+    (if (and (not (null pt)) (xa-rec-code-has-rec-loop (list pt)))
+      (xa-inline-type-guard-core '__xa_mf pt st0)
+      nil)))
+
 ;; Strips 3-arg `(__xa_uniq ...)` wrappers, typed `mv-let` binders, and typed `lambda` headers after type checking,
 ;; injecting shadow-proof `__xa_b_*` runtime parameter/return guards on typed lambdas. A contract's non-copying `!T`
 ;; rebind of a `cc-borrow` read (xa-cc-borrow-read-p) loses its cast too, so AIR lowering grants the rebound name no
@@ -1692,11 +1735,17 @@
         (xa-strip-la-list expr kstk st0 tpset)
         (let ((hn (str hd)))
           (cond
-            ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-strip-la-cont expr kstk st0 tpset))
+            ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+             (xa-strip-la-cont expr kstk st0 tpset))
             ((equal hn "__xa_uniq")
              (cond
                ((null (pairp (cdr args))) (xa-strip-la-cont expr kstk st0 tpset))
-               ((or (null (car args)) (xa-cc-borrow-read-p (nth 1 args))) (xa-strip-la-eval (nth 1 args) kstk st0 tpset))
+               ((null (car args))
+                (let ((gp (xa-strip-la-mfld-guard-pred args st0 tpset)))
+                  (xa-strip-la-eval (nth 1 args)
+                    (if (null gp) kstk (cons (list 9 gp) kstk)) st0 tpset)))
+               ((xa-cc-borrow-read-p (nth 1 args))
+                (xa-strip-la-eval (nth 1 args) kstk st0 tpset))
                (t (xa-strip-la-eval (nth 1 args) (cons (list 5 hd (car args)) kstk) st0 tpset))))
             ((or (equal hn "let") (equal hn "let*"))
              (let* ((bnds (car args)) (body (cdr args)))
@@ -1770,6 +1819,11 @@
          (xa-strip-la-clauses (nth 2 fr) (cons (list 1 (list (nth 1 fr) val)) rem) st0 tpset))
         ((equal kind 7)
          (xa-strip-la-list (nth 3 fr) (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem) st0 tpset))
+        ((equal kind 9)
+         (xa-strip-la-cont
+           (list 'let (list (list '__xa_mf val))
+             (list 'if (nth 1 fr) '__xa_mf '(__xa_b_error "Runtime type error\n")))
+           rem st0 tpset))
         (t
          (let* ((hd (nth 1 fr))
                 (rawps (nth 2 fr))
@@ -1868,9 +1922,12 @@
       (let* ((names (if (xa-sb-has-p " ?let_ann_fns" st)
                       (xa-sb-get-val " ?let_ann_fns" st)
                       (xa-cmod-xcmfunord mod)))
-             (nfuns (xa-strip-la-defuns names (xa-cmod-xcmfuns mod) st))
+             (st1 (xa-sb-put " ?la_ft" (xa-xif-merge-extft (car tt) st) st))
+             (nfuns (xa-strip-la-defuns names (xa-cmod-xcmfuns mod) st1))
              (ntops (let ((ts (xa-cmod-xcmtops mod)))
-                      (if (or (null ts) (null (xa-rw-need-loop 0 ts nil 0))) ts (xa-strip-la-list ts nil st nil))))
+                      (if (or (null ts) (null (xa-rw-need-loop 0 ts nil 0)))
+                        ts
+                        (xa-strip-la-list ts nil st1 nil))))
              (v (cdr (cdr (cdr mod))))
              (mod1 (xa-cmod-with-v mod (put (put v 0 nfuns) 4 ntops)))
              (nst (xa-sb-put " ?has_let_ann" nil (if (xa-sb-has-p " ?let_ann_fns" st) (del st " ?let_ann_fns") st))))

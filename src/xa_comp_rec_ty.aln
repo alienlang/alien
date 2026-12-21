@@ -351,39 +351,112 @@
     ((not (equal (null (nth 1 (car as))) (null (nth 1 (car bs))))) nil)
     (t (xa-gtrec-req-eq-p (cdr as) (cdr bs)))))
 
-;; Explicit-stack test that a type holds a record somewhere an unchecked value would forge it: a record with a
-;; named row (at any depth, even directly at a guarded boundary), or any record nested inside a container (whose
-;; shallow guard never checks elements, length-indexed vectors included) or returned by a function type (a `functionp`
-;; guard never checks results). `(? record)` at the top keeps the boundary guard and is allowed, and a `(pid M)` holds
-;; no message value (its senders are checked), so it is not a container here.
+;; Flip 2-bit polarity mask (`1` = positive, `2` = negative, `3` = both).
+(def- xa-gtrec-pol-flip (pm) (if (fx= pm 3) 3 (fx- 3 pm)))
+
+;; True when nominal `t0` carries a claim in `subst` for any polarity bit present in `pm`
+;; (`" ?rclaims"` fires only when `inside` is true, matching direct guarded records).
+(def- xa-gtrec-nom-bad-p (t0 pm inside subst)
+  (or (and (not (fx= (fxand pm 1) 0))
+           (or (xa-gtyp-nom-claim-p t0 subst)
+               (and inside (xa-gtyp-nom-recclaim-p t0 subst))))
+      (and (not (fx= (fxand pm 2) 0)) (xa-gtyp-nom-negclaim-p t0 subst))))
+
+;; Push each term of `xs` onto `xa-gtrec-cast-bad-loop`'s worklist with mask `pm` and `inside`.
+(def- xa-gtrec-cb-push (xs pm inside rem)
+  (if (null (pairp xs)) rem
+    (xa-gtrec-cb-push (cdr xs) pm inside (cons (list (car xs) pm inside) rem))))
+
+;; Push generic arguments `args` in parallel with `vs` (`O(N)`), skipping phantom `'none`.
+(def- xa-gtrec-cb-push-v (args vs pm rem)
+  (if (null (pairp args))
+    rem
+    (let* ((v (if (pairp vs) (car vs) nil)) (nvs (if (pairp vs) (cdr vs) nil)))
+      (if (eq v 'none)
+        (xa-gtrec-cb-push-v (cdr args) nvs pm rem)
+        (let ((pm1 (cond ((eq v 'contra) (xa-gtrec-pol-flip pm)) ((eq v 'cov) pm) (t 3))))
+          (xa-gtrec-cb-push-v (cdr args) nvs pm (cons (list (car args) pm1 t) rem)))))))
+
+;; Push generic arguments onto `xa-gtrec-cast-bad-loop`'s worklist in O(N) honoring variance.
+(def- xa-gtrec-cb-push-g (name args pm subst rem)
+  (if (or (null (pairp args)) (xa-gtrec-name-p name)
+          (xa-str-in name "list" "vec" "pvec" "map" "pair" "tuple" "future"))
+    (xa-gtrec-cb-push args pm t rem)
+    (let* ((tvtbl (if (null subst) nil (xa-sb-get-val " ?tvar" subst)))
+           (vs (if (null tvtbl) nil (xa-sb-get-val name tvtbl))))
+      (if (null vs)
+        (xa-gtrec-cb-push args pm t rem)
+        (xa-gtrec-cb-push-v args vs pm rem)))))
+
+;; Explicit-stack test using a 2-bit polarity mask (`1`=pos, `2`=neg, `3`=both) that a type
+;; holds a record an unchecked value could forge; step overflow fails closed.
 (def- xa-gtrec-cast-bad-loop (stk subst n)
-  (if (or (null stk) (> n 4096))
-    nil
-    (let* ((t0 (xa-gtyp-deref (car (car stk)) subst)) (inside (cdr (car stk))) (rem (cdr stk)))
-      (cond
-        ((xa-gtrec-term-p t0)
-         (let ((fv (xa-gtrec-flat t0 subst)))
-           (if (or inside (xa-gtrec-row-var-p (nth 2 (xa-gtrec-view t0))) (not (null (xa-gtrec-f-row fv))))
-             t
-             (xa-gtrec-cast-bad-loop (xa-nt-gref-push-pol (xa-gtrec-field-types (xa-gtrec-f-fields fv) nil) nil rem) subst (+ n 1)))))
-        ((and (pairp t0) (equal (car t0) "?")) (xa-gtrec-cast-bad-loop (cons (cons (nth 1 t0) inside) rem) subst (+ n 1)))
-        ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pid")) (xa-gtrec-cast-bad-loop rem subst (+ n 1)))
-        ((and (pairp t0) (equal (car t0) "vn")) (xa-gtrec-cast-bad-loop (cons (cons (nth 2 t0) t) rem) subst (+ n 1)))
-        ((and (pairp t0) (equal (car t0) "fn")) (xa-gtrec-cast-bad-loop (cons (cons (nth 2 t0) t) rem) subst (+ n 1)))
-        ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m") (equal (car t0) "h")))
-         (xa-gtrec-cast-bad-loop (xa-nt-gref-push-pol (if (equal (car t0) "h") (xa-gtyp-het-elems t0) (nth 2 t0)) t rem)
-           subst (+ n 1)))
-        ((and (pairp t0) (or (equal (car t0) "or") (equal (car t0) "values")))
-         (xa-gtrec-cast-bad-loop (xa-nt-gref-push-pol (nth 1 t0) inside rem) subst (+ n 1)))
-        (t (xa-gtrec-cast-bad-loop rem subst (+ n 1)))))))
+  (cond
+    ((null stk) nil)
+    ((> n (* 4 (xa-gtyp-size-lim))) t)
+    (t
+     (let* ((it (car stk)) (t0 (xa-gtyp-deref (nth 0 it) subst))
+            (pm (nth 1 it)) (inside (nth 2 it)) (rem (cdr stk)))
+       (cond
+         ((null (pairp t0))
+          (if (and (stringp t0) (xa-gtrec-nom-bad-p t0 pm inside subst))
+            t
+            (xa-gtrec-cast-bad-loop rem subst (+ n 1))))
+         ((xa-gtrec-term-p t0)
+          (let ((fv (xa-gtrec-flat t0 subst)))
+            (if (and (not (fx= (fxand pm 1) 0))
+                     (or inside (xa-gtrec-row-var-p (nth 2 (xa-gtrec-view t0)))
+                         (not (null (xa-gtrec-f-row fv)))))
+              t
+              (xa-gtrec-cast-bad-loop
+                (xa-gtrec-cb-push (xa-gtrec-field-types (xa-gtrec-f-fields fv) nil) pm inside rem)
+                subst (+ n 1)))))
+         ((equal (car t0) "?")
+          (xa-gtrec-cast-bad-loop (cons (list (nth 1 t0) pm inside) rem) subst (+ n 1)))
+         ((and (equal (car t0) "g") (equal (nth 1 t0) "pid"))
+          (xa-gtrec-cast-bad-loop rem subst (+ n 1)))
+         ((equal (car t0) "vn")
+          (xa-gtrec-cast-bad-loop (cons (list (nth 2 t0) pm t) rem) subst (+ n 1)))
+         ((equal (car t0) "fn")
+          (xa-gtrec-cast-bad-loop
+            (cons (list (nth 2 t0) pm t)
+              (xa-gtrec-cb-push (nth 1 t0) (xa-gtrec-pol-flip pm) nil rem))
+            subst (+ n 1)))
+         ((equal (car t0) "u")
+          (xa-gtrec-cast-bad-loop
+            (cons (list (nth 1 t0) pm inside) (cons (list (nth 2 t0) pm inside) rem))
+            subst (+ n 1)))
+         ((or (equal (car t0) "g") (equal (car t0) "m"))
+          (if (xa-gtrec-nom-bad-p t0 pm inside subst)
+            t
+            (let* ((lits (xa-nth-safe 3 t0))
+                   (rem1 (if (pairp lits) (xa-gtrec-cb-push lits pm t rem) rem)))
+              (xa-gtrec-cast-bad-loop
+                (xa-gtrec-cb-push-g (nth 1 t0) (nth 2 t0) pm subst rem1) subst (+ n 1)))))
+         ((equal (car t0) "h")
+          (xa-gtrec-cast-bad-loop
+            (xa-gtrec-cb-push (xa-gtyp-het-obl t0) pm t
+              (xa-gtrec-cb-push (xa-gtyp-het-elems t0) pm t rem))
+            subst (+ n 1)))
+         ((or (equal (car t0) "or") (equal (car t0) "values"))
+          (xa-gtrec-cast-bad-loop (xa-gtrec-cb-push (nth 1 t0) pm inside rem) subst (+ n 1)))
+         (t (xa-gtrec-cast-bad-loop rem subst (+ n 1))))))))
 
 ;; True when a record's row slot holds a row variable term (instantiated or rigid), whatever it is bound to: the
 ;; cast checks run after an unknown actual already bound open variables to `any`.
 (def- xa-gtrec-row-var-p (row) (and (pairp row) (or (equal (car row) "uv") (equal (car row) "tp"))))
 
-;; True when no unknown value may be cast to `t2` even at a guarded boundary (a named row, or a record nested in
-;; a container); joined into `xa-gtyp-eff-cast-bad-p`.
-(def xa-gtrec-cast-bad-p (t2 subst) (xa-gtrec-cast-bad-loop (list (cons t2 nil)) subst 0))
+;; True when no unknown value may be cast to `t2` even at a guarded boundary (a named row, or a
+;; record in a container or positive callback position); joined into `xa-gtyp-eff-cast-bad-p`.
+(def xa-gtrec-cast-bad-p (t2 subst) (xa-gtrec-cast-bad-loop (list (list t2 1 nil)) subst 0))
+
+;; True when `t0` owes a negative record obligation (callback taking a record or nominal
+;; wrapping one) and must not widen to `any` or `fn`; joined into `xa-gtyp-eff-claim-neg-p`.
+(def xa-gtrec-neg-bad-p (t0 subst) (xa-gtrec-cast-bad-loop (list (list t0 2 t)) subst 0))
+
+;; True when any field in `fts` makes a record claim in polarity mask `pm` at `inside`.
+(def xa-gtrec-fields-bad-p (fts pm inside subst)
+  (xa-gtrec-cast-bad-loop (xa-gtrec-cb-push fts pm inside nil) subst 0))
 
 ;; True when a declared type holds a record at the top (directly, nullable, or as a union member), the binder
 ;; positions that reject an implicit cast.
