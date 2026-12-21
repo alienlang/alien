@@ -1,0 +1,24 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/train/emit_train_ptx.aln -- Build-time CLI emitting AlienTrain PTX 7.8 & 8.5 modules.
+
+(import train_ptx_all :as tptx)
+
+;; Emits selected AlienTrain PTX module: emit_train_ptx.aln (core|fa2|fp8|fa3_sm90) <out-path>.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (sys-argv)))
+    (if (fx< (len args) 3)
+      (progn (print "usage: emit_train_ptx.aln (core|fa2|fp8|fa3_sm90) <out-path>") 1)
+      (let* ((mode (at args 1))
+             (out (at args 2))
+             (ptx (cond
+                    ((equal mode "core") (tptx/train-core-ptx-str))
+                    ((equal mode "fa2") (tptx/train-fa2-ptx-str))
+                    ((equal mode "fp8") (tptx/train-fp8-ptx-str))
+                    ((equal mode "fa3_sm90") (tptx/train-fa3-sm90-ptx-str))
+                    (t ""))))
+        (if (fx= (len ptx) 0)
+          (progn (print (cat "unknown mode: " mode)) 1)
+          (progn
+            (write-file out ptx)
+            (print (cat "EMITTED " mode " -> " out " (" (str (len ptx)) " B)"))
+            0))))))

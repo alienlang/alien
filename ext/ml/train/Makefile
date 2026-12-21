@@ -1,34 +1,44 @@
-# AlienTrain-GPU: Native Pure-Alien and Direct CUDA Transformer Training Engine
+# AlienTrain-GPU: 100% Pure-Alien PTX 7.8/8.5 + Pure-Alien Host Engine (CUDA Driver API only)
 CUDA_ROOT ?= /usr/local/cuda
-NVCC ?= $(CUDA_ROOT)/bin/nvcc
-CUDA_INC ?= $(CUDA_ROOT)/include
 CUDA_LIB ?= $(CUDA_ROOT)/lib64
-CUDA_LIBS ?= -lcublasLt -lcudart
+CUDA_STUBS ?= $(CUDA_LIB)/stubs
+CUDA_RPATH_FLAGS ?=
+PTXAS ?= $(CUDA_ROOT)/bin/ptxas
+CUDA_LIBS ?= -lcuda -lcublasLt
 SANITIZER ?= $(CUDA_ROOT)/compute-sanitizer/compute-sanitizer
+EXTRA_LDFLAGS ?=
 
 ALIEN ?= ../../../build/alien
 ALIEN_RUN ?= ../../../build/alien-run
 ALIEN_IR_VERIFY ?= ../../../build/alien-ir-verify
 ALIEN_LIB_DIR ?= ../../../lib
 LEAF_BUILDER ?= ../kernels/build_fs_leaf_obj.aln
-CC ?= gcc
-CXX ?= g++
+CC ?= cc
 AR ?= ar
 
-GENCODE_FLAGS := -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a
-NVCC_FLAGS := -std=c++17 -O3 $(GENCODE_FLAGS) -I$(CUDA_INC) -I. -Xcompiler -fPIC,-Wall,-Wextra
+AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ae_ptx_common.aln \
+               $(ALIEN_LIB_DIR)/ml/cuda_ptx_util.aln \
+               $(ALIEN_LIB_DIR)/train_ptx_core.aln $(ALIEN_LIB_DIR)/train_ptx_norm.aln \
+               $(ALIEN_LIB_DIR)/train_ptx_loss_opt.aln $(ALIEN_LIB_DIR)/train_ptx_fa2_fwd.aln \
+               $(ALIEN_LIB_DIR)/train_ptx_fa2_bwd.aln $(ALIEN_LIB_DIR)/train_ptx_fp8.aln \
+               $(ALIEN_LIB_DIR)/train_ptx_fa3_sm90.aln $(ALIEN_LIB_DIR)/train_ptx_all.aln
 
-HEADERS := alien_train_cuda.h at_arena_manifest.h at_train_guards.h at_flash_attn.cuh at_kernels.cuh \
-           at_fp8.cuh at_engine_gemm.cuh at_engine_step.cuh at_engine_ffi.cuh
+AT_ENG_SRCS := at_cuda_ffi.aln at_state.aln at_gemm.aln at_step_setup.aln \
+               at_step.aln at_ops.aln at_engine.aln
+
+LEAF_LIB_DEPS := $(ALIEN_LIB_DIR)/sh.aln $(ALIEN_LIB_DIR)/str.aln
+
+HEADERS := alien_train_cuda.h at_arena_manifest.h at_train_guards.h
 
 ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
+ALIEN_RUN_DEP := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),))
 VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_IR_VERIFY)" ] && [ -x "$$d/$(ALIEN_IR_VERIFY)" ]; then printf '%s' "$$d/$(ALIEN_IR_VERIFY)"; break; fi; done),$(ALIEN_IR_VERIFY)))
-LEAF_TOOL_KEY := $(ALIEN_DEP)|$(VERIFIER_DEP)
+LEAF_TOOL_KEY := $(ALIEN_DEP)|$(or $(ALIEN_RUN_DEP),$(ALIEN_RUN))|$(VERIFIER_DEP)
 LEAF_TOOL_STAMP := .at_arena_leaves.tools
 
 .PHONY: all c11-check host-whitebox test-pure-aln test-host spill-gate smoke sanitize aln clean force-leaf-tools
 
-all: c11-check libalien_train_cuda.a libalien_train_cuda.so test_at_smoke
+all: c11-check spill-gate libalien_train_cuda.a libalien_train_cuda.so test_at_smoke
 
 force-leaf-tools:
 
@@ -36,7 +46,7 @@ $(LEAF_TOOL_STAMP): force-leaf-tools
 	@set -eu; cur=$$(cat "$@" 2>/dev/null || true); \
 	if [ "$$cur" != "$(LEAF_TOOL_KEY)" ]; then printf '%s' "$(LEAF_TOOL_KEY)" > "$@"; fi
 
-at_arena_leaves.o: at_arena_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER_DEP) $(LEAF_TOOL_STAMP)
+at_arena_leaves.o: at_arena_leaves.aln $(LEAF_BUILDER) $(LEAF_LIB_DEPS) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) $(LEAF_TOOL_STAMP)
 	@set -eu; \
 	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" "$(LEAF_BUILDER)" \
 	  --src at_arena_leaves.aln --quoted-def xa-at-arena-leaves-src --out "$@" \
@@ -48,7 +58,7 @@ c11-check: alien_train_cuda.h at_arena_manifest.h at_train_guards.h
 	@rm -f .c11_check_bin
 	@echo "[PASS] C11 -Wall -Wextra -Werror -pedantic header check"
 
-host-whitebox: test_at_host_whitebox.c at_arena_leaves.aln $(LEAF_BUILDER) $(ALIEN_DEP) $(VERIFIER_DEP) alien_train_cuda.h at_arena_manifest.h at_train_guards.h
+host-whitebox: test_at_host_whitebox.c at_arena_leaves.aln $(LEAF_BUILDER) $(LEAF_LIB_DEPS) $(ALIEN_DEP) $(ALIEN_RUN_DEP) $(VERIFIER_DEP) alien_train_cuda.h at_arena_manifest.h at_train_guards.h
 	@set -eu; \
 	trap 'rm -f .host_whitebox_bin .host_leaves.o' EXIT; \
 	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" "$(LEAF_BUILDER)" \
@@ -62,43 +72,72 @@ test-pure-aln:
 
 test-host: c11-check host-whitebox test-pure-aln
 
-at_engine.o: at_engine.cu $(HEADERS)
-	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v -c at_engine.cu -o $@ 2> .ptxas.log
-	@cat .ptxas.log
-	@bad=$$(grep "bytes stack frame" .ptxas.log | grep -v "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" || true); \
-	if [ -n "$$bad" ]; then \
-	  echo "[FAIL] Non-zero stack/spill detected:"; echo "$$bad"; rm -f $@; exit 1; \
+at_engine.o: $(AT_ENG_SRCS) $(AT_PTX_SRCS) $(ALIEN_DEP)
+	"$(ALIEN)" --lib -O2 --strict-c-abi --lib-prefix at_ --lib-dir . --lib-dir "$(ALIEN_LIB_DIR)" \
+	  --out-obj "$@" --file at_engine.aln
+
+at_cu_drv.o: ../hopper/h100_cu_driver.c
+	$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+	  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o "$@"
+
+spill-gate: emit_train_ptx.aln $(AT_PTX_SRCS) $(ALIEN_RUN_DEP)
+	@set -eu; \
+	if [ ! -x "$(PTXAS)" ] && ! command -v "$(PTXAS)" >/dev/null 2>&1; then \
+	  echo "FAIL: ptxas not found at $(PTXAS); set PTXAS=/path/to/ptxas" >&2; exit 1; \
 	fi; \
-	cnt=$$(grep -c "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" .ptxas.log || true); \
-	echo "[PASS] Spill gate: $$cnt kernel-arch builds verified (0 stack, 0 spill stores, 0 spill loads on sm_80 & sm_90a)"
+	trap 'rm -f .tr_m1.ptx .tr_m2.ptx .tr_m3.ptx .tr_m4.ptx .tr_*.cubin .tr_*.log' EXIT; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_train_ptx.aln core .tr_m1.ptx; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_train_ptx.aln fa2 .tr_m2.ptx; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_train_ptx.aln fp8 .tr_m3.ptx; \
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" emit_train_ptx.aln fa3_sm90 .tr_m4.ptx; \
+	check_one() { \
+	  "$(PTXAS)" -O3 -arch="$$1" -v "$$2" -o "$$3" > "$$4" 2>&1; \
+	  zs=$$(grep -Ec '(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads' "$$4"); \
+	  sf=$$(grep -Ec 'bytes stack frame' "$$4"); \
+	  nw=$$(grep -Eci 'ptxas warning|warning :' "$$4" || true); \
+	  if [ "$$zs" -ne "$$5" ] || [ "$$sf" -ne "$$5" ] || [ "$$nw" -ne 0 ]; then \
+	    echo "FAIL: spill-gate $$1 $$2 got $$zs/$$sf warn=$$nw want $$5/$$5 warn=0" >&2; cat "$$4" >&2; exit 1; \
+	  fi; \
+	}; \
+	check_one sm_80 .tr_m1.ptx .tr_m1_80.cubin .tr_m1_80.log 30; \
+	check_one sm_90a .tr_m1.ptx .tr_m1_90a.cubin .tr_m1_90a.log 30; \
+	check_one sm_80 .tr_m2.ptx .tr_m2_80.cubin .tr_m2_80.log 9; \
+	check_one sm_90a .tr_m2.ptx .tr_m2_90a.cubin .tr_m2_90a.log 9; \
+	check_one sm_90a .tr_m3.ptx .tr_m3_90a.cubin .tr_m3_90a.log 11; \
+	check_one sm_90a .tr_m4.ptx .tr_m4_90a.cubin .tr_m4_90a.log 7; \
+	echo "[PASS] Spill gate: 96/96 kernel-arch builds verified (0 stack, 0 spill stores, 0 spill loads across 57 Pure-Alien kernels on sm_80 & sm_90a)"
 
-spill-gate: at_engine.o
+libalien_train_cuda.a: at_engine.o at_cu_drv.o at_arena_leaves.o
+	$(AR) rcs $@ at_engine.o at_cu_drv.o at_arena_leaves.o
 
-libalien_train_cuda.a: at_engine.o at_arena_leaves.o
-	$(AR) rcs $@ at_engine.o at_arena_leaves.o
-
-libalien_train_cuda.so: at_engine.o at_arena_leaves.o
-	$(NVCC) $(GENCODE_FLAGS) -shared -o $@ at_engine.o at_arena_leaves.o -L$(CUDA_LIB) -Xlinker -rpath,$(CUDA_LIB) $(addprefix -Xlinker ,$(CUDA_LIBS)) -lpthread
+libalien_train_cuda.so: at_engine.o at_cu_drv.o at_arena_leaves.o at_exports.map
+	$(CC) -shared -Wl,-z,nodelete -Wl,-soname,libalien_train_cuda.so \
+	  -Wl,--version-script=at_exports.map \
+	  at_engine.o at_cu_drv.o at_arena_leaves.o \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -L$(CUDA_STUBS) $(CUDA_RPATH_FLAGS) $(CUDA_LIBS) -lpthread -ldl -lm -o $@
 
 test_at_smoke: test_at_smoke.c libalien_train_cuda.so $(HEADERS)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -pedantic -I. test_at_smoke.c \
-	  -L. -lalien_train_cuda -Wl,-rpath,. -Wl,-rpath,$(CUDA_LIB) -lm -lpthread -o $@
+	  -L. -lalien_train_cuda $(EXTRA_LDFLAGS) -Wl,-rpath,'$$ORIGIN' \
+	  -Wl,-rpath-link,$(CUDA_LIB) -Wl,--allow-shlib-undefined $(CUDA_RPATH_FLAGS) -lm -lpthread -o $@
 
 smoke: test_at_smoke
-	./test_at_smoke
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./test_at_smoke
 
 sanitize: test_at_smoke
-	$(SANITIZER) --tool memcheck --error-exitcode=1 ./test_at_smoke
-	$(SANITIZER) --tool racecheck --error-exitcode=1 ./test_at_smoke
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool memcheck --error-exitcode=1 ./test_at_smoke
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool racecheck --error-exitcode=1 ./test_at_smoke
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool synccheck --error-exitcode=1 ./test_at_smoke
+	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool initcheck --error-exitcode=1 ./test_at_smoke
 
 aln: libalien_train_cuda.a
-	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file alien_train.aln --out-obj alien_train.o
-	$(CXX) -O2 alien_train.o libalien_train_cuda.a \
-	  -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) $(CUDA_LIBS) -lm -lpthread -o alien-train
+	"$(ALIEN)" --lib-dir "$(ALIEN_LIB_DIR)" --file alien_train.aln --out-obj alien_train.o
+	$(CC) -O2 alien_train.o libalien_train_cuda.a \
+	  $(EXTRA_LDFLAGS) -L$(CUDA_LIB) -L$(CUDA_STUBS) $(CUDA_RPATH_FLAGS) $(CUDA_LIBS) -lm -lpthread -ldl -o alien-train
 	rm -f alien_train.o
 	cp -f alien-train alien-train-stripped
 	strip --strip-unneeded alien-train-stripped || true
 
 clean:
-	rm -f at_engine.o at_arena_leaves.o alien_train.o libalien_train_cuda.a libalien_train_cuda.so test_at_smoke \
+	rm -f at_engine.o at_cu_drv.o at_arena_leaves.o alien_train.o libalien_train_cuda.a libalien_train_cuda.so test_at_smoke \
 	      alien-train alien-train-stripped .ptxas.log .c11_check_bin .host_whitebox_bin .at_arena_leaves.mir $(LEAF_TOOL_STAMP)
