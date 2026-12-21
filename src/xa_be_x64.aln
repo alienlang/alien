@@ -2671,27 +2671,6 @@
 (def- xa-be-x64-bmi2-param-ops (ps acc)
   (if (null ps) (reverse acc) (xa-be-x64-bmi2-param-ops (cdr ps) (cons (xa-air-vop (xa-air-v-param-name (car ps))) acc))))
 
-;; Collect SSA vars proven in `[0, 63]` across `iv[i..n)` (`(l.and _ K)` with `0<=K<=63`, or `(l.shr _ S)` with `58<=S<=63`).
-(def- xa-be-x64-bmi2-u63-iv (iv (i i64) (n i64) u63)
-  (if (fx>= i n) u63
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
-           (ok (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "i64")
-                    (pairp as) (pairp (cdr as)) (null (cdr (cdr as)))
-                    (cond
-                      ((equal op "l.and")
-                       (let ((c0 (xa-air-opt-loop-imm (car as))) (c1 (xa-air-opt-loop-imm (cadr as))))
-                         (or (and (numberp c0) (fx>= c0 0) (fx<= c0 63)) (and (numberp c1) (fx>= c1 0) (fx<= c1 63)))))
-                      ((equal op "l.shr")
-                       (let ((c1 (xa-air-opt-loop-imm (cadr as)))) (and (numberp c1) (fx>= c1 58) (fx<= c1 63))))
-                      (t nil)))))
-      (xa-be-x64-bmi2-u63-iv iv (fx+ i 1) n (if ok (put u63 (xa-air-v-dst-name (car ds)) t) u63)))))
-
-;; Collect SSA vars proven in `[0, 63]` across all cloned blocks `blks[b..nb)`.
-(def- xa-be-x64-bmi2-u63-blks (blks (b i64) (nb i64) u63)
-  (if (fx>= b nb) u63
-    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
-      (xa-be-x64-bmi2-u63-blks blks (fx+ b 1) nb (xa-be-x64-bmi2-u63-iv iv 0 (vec-len iv) u63)))))
-
 ;; Scan one BMI2-cloned block `iv[i..n)` for single-use `(l.and x (l.sub/add (l.shl 1 n) 1/-1))` with `n in u63`.
 (def- xa-be-x64-bmi2-bzhi-scan (iv (i i64) (n i64) u63 uses sh1 sub1 bz dead)
   (if (fx>= i n) (cons bz dead)
@@ -2740,21 +2719,24 @@
         (t (xa-be-x64-bmi2-bzhi-rw iv (fx+ i 1) n bz dead (cons ins acc)))))))
 
 ;; Fuse `(l.and x (l.sub/add (l.shl 1 n) 1/-1))` (`n in [0, 63]`) into `(l.bzhi x n)` across BMI2-cloned blocks `cln`.
-(def- xa-be-x64-bmi2-fuse-bzhi-loop (blks (b i64) (nb i64) u63 uses acc)
+(def- xa-be-x64-bmi2-fuse-bzhi-loop (blks (b i64) (nb i64) u63 em uses acc)
   (if (fx>= b nb) (reverse acc)
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
-           (r (xa-be-x64-bmi2-bzhi-scan iv 0 ni u63 uses (map) (map) (map) (map)))
+           (u0 (let ((eu (get em b))) (if (null eu) u63 eu)))
+           (ub (xa-be-x64-bmi2-u63-iv-mx iv 0 ni u0))
+           (r (xa-be-x64-bmi2-bzhi-scan iv 0 ni ub uses (map) (map) (map) (map)))
            (nblk (if (fx= (map-len (car r)) 0) blk
                    (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
                      (xa-be-x64-bmi2-bzhi-rw iv 0 ni (car r) (cdr r) nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
-      (xa-be-x64-bmi2-fuse-bzhi-loop blks (fx+ b 1) nb u63 uses (cons nblk acc)))))
+      (xa-be-x64-bmi2-fuse-bzhi-loop blks (fx+ b 1) nb u63 em uses (cons nblk acc)))))
 
 ;; Fuse eligible low-bit masks in BMI2-cloned block list `cln` into BMI2 `l.bzhi`.
 (def- xa-be-x64-bmi2-fuse-bzhi (cln)
   (let* ((bv (xa-air-list-to-vec cln)) (nb (vec-len bv))
-         (u63 (xa-be-x64-bmi2-u63-blks bv 0 nb (map))))
-    (if (fx= (map-len u63) 0) cln
-      (xa-be-x64-bmi2-fuse-bzhi-loop bv 0 nb u63 (xa-air-opt-count-uses-blks bv 0 nb (map)) nil))))
+         (u63 (xa-be-x64-bmi2-u63-blks-mx bv 0 nb (map)))
+         (em (xa-be-x64-bm2x-build-em bv nb u63)))
+    (if (and (fx= (map-len u63) 0) (fx= (map-len em) 0)) cln
+      (xa-be-x64-bmi2-fuse-bzhi-loop bv 0 nb u63 em (xa-air-opt-count-uses-blks bv 0 nb (map)) nil))))
 
 ;; Clone original blocks `0..nb-1` with renamed block-0 params (`osfx`) & substituted facts starting at index `base`.
 (def- xa-be-x64-bmi2-orig-blks (blks (b i64) (nb i64) (base i64) sfx vsub acc)
