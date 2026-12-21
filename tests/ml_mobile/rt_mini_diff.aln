@@ -4,7 +4,8 @@
 (module rt_mini_diff
   (import rt_ffi_common :as fc)
   (export k-view-tensor k-dt-f32 k-dt-f16 k-dt-q8-0 k-a8-32-bytes k-kind-vision k-err-arg
-          mini-new mini-free mini-init mini-meta32 mini-add-buf mini-add-ten mini-add-view mini-write-op mini-set-role
+          u32-p wr-u32 mini-new mini-free mini-init mini-model mini-meta32 mini-add-buf mini-add-ten mini-add-view
+          mini-write-op mini-set-role model-meta32 model-role model-role-size ip-enabled ip-arm ip-total
           mini-builder-selftest bview tview ok-p check-rc bad-bounds fill-bytes
           slurp-seekable-fd tok-eof-p tok-next-word tok-next-u32 tok-next-i32 tok-next-hex32 tok-next-hex8
           read-hex-u32s read-hex-u8s read-i32s read-u32s check-u32-bits check-u8-exact
@@ -16,7 +17,14 @@
   (extern-c c-mini-new "ampk_wb_mini_new" () -> c-ptr)
   (extern-c c-mini-free "ampk_wb_mini_free" ((e c-ptr)) -> void)
   (extern-c c-mini-init "ampk_wb_mini_init" ((e c-ptr)) -> void)
+  (extern-c c-mini-model "ampk_wb_mini_model" ((e c-ptr)) -> c-ptr)
   (extern-c c-mini-set-role "ampk_wb_mini_set_role" ((e c-ptr) (role u32) (ptr c-ptr) (sz u64)) -> i32)
+  (extern-c c-model-meta32 "ampk_wb_model_meta32" ((m c-ptr) (key u32)) -> u32)
+  (extern-c c-model-role "ampk_wb_model_role" ((m c-ptr) (role u32)) -> c-ptr)
+  (extern-c c-model-role-size "ampk_wb_model_role_size" ((m c-ptr) (role u32)) -> u64)
+  (extern-c c-ip-enabled "ampk_wb_interpose_enabled" () -> i32)
+  (extern-c c-ip-arm "ampk_wb_interpose_arm" ((on i32)) -> void)
+  (extern-c c-ip-total "ampk_wb_interpose_total" ((ca c-ptr) (cm c-ptr) (ct c-ptr)) -> u64)
 
   ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/ampk_plan.h.
   (def k-view-tensor () -> i64 2147483648)
@@ -75,7 +83,7 @@
   (def- u16-p ((v i64)) -> bool (and (>= v 0) (<= v (k-u16-max))))
 
   ;; Return true iff v lies in the unsigned 32-bit integer domain [0, 4294967295].
-  (def- u32-p ((v i64)) -> bool (and (>= v 0) (<= v (k-u32-max))))
+  (def u32-p ((v i64)) -> bool (and (>= v 0) (<= v (k-u32-max))))
 
   ;; Round non-negative byte offset/size up to a 64-byte alignment boundary.
   (def- align64 ((n i64)) -> i64
@@ -88,7 +96,7 @@
     0)
 
   ;; Write the low 32 bits of v in little-endian byte order at p + off (unsigned-safe across 0..2^32-1).
-  (def- wr-u32 ((p int) (off i64) (v i64)) -> i64 (!ffi)
+  (def wr-u32 ((p int) (off i64) (v i64)) -> i64 (!ffi)
     (ffi-write-u8 p off (fxand v 255))
     (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
     (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
@@ -116,9 +124,9 @@
         (wr-u32 (ffi-read-ptr e (k-hdr-plan)) 0 1)
         0)))
 
-  ;; Write a little-endian u32 META field into mini_env->meta[0..256); returns 1 on success, else 0.
+  ;; Write a little-endian u32 META field into mini_env->meta[0..512); returns 1 on success, else 0.
   (def mini-meta32 ((e int) (off i64) (v i64)) -> i64 (!ffi)
-    (if (or (= e 0) (< off 0) (> off 252) (not (u32-p v)))
+    (if (or (= e 0) (< off 0) (> off 508) (not (u32-p v)))
       0
       (let ((mp (ffi-read-ptr e (k-hdr-meta))))
         (if (= mp 0) 0 (progn (wr-u32 mp off v) 1)))))
@@ -286,6 +294,10 @@
               (wr-u32 vs 0 0)
               (let* ((rej-ok
                        (and (fx= m0 1) (fx= b0 0) (fx= t0 0) (fx= v0 0)
+                            (fx= (mini-meta32 e 508 19088743) 1)
+                            (fx= (model-meta32 (mini-model e) 508) 19088743)
+                            (fx= (mini-meta32 e 509 1) 0)
+                            (fx= (model-meta32 (mini-model e) 509) 0)
                             (fx= (mini-meta32 e 0 -1) 0)
                             (fx= (mini-meta32 e 0 4294967296) 0)
                             (fx= (mini-add-ten e -1 4 1 16 0) -1)
@@ -310,9 +322,33 @@
                 (mini-init e)
                 cur-ok)))))))
 
+  ;; Return pointer to the embedded ampk_model inside mini_env, or 0 if e is NULL.
+  (def mini-model ((e int)) -> int (!ffi) (if (= e 0) 0 (c-mini-model e)))
+
   ;; Bind a role slot pointer and byte extent inside mini_env; returns non-zero on success.
   (def mini-set-role ((e int) (role i64) (ptr int) (sz i64)) -> i64 (!ffi)
     (c-mini-set-role e role ptr sz))
+
+  ;; Read a u32 META prefix field at byte offset key from an ampk_model, or 0 on NULL/OOB.
+  (def model-meta32 ((m int) (key i64)) -> i64 (!ffi)
+    (if (or (< key 0) (> key 508)) 0 (c-model-meta32 m key)))
+
+  ;; Return role_ptr[role] from an ampk_model, or 0 on NULL/OOB.
+  (def model-role ((m int) (role i64)) -> int (!ffi)
+    (if (or (< role 0) (> role 13)) 0 (c-model-role m role)))
+
+  ;; Return role_size[role] in bytes from an ampk_model, or 0 on NULL/OOB.
+  (def model-role-size ((m int) (role i64)) -> int (!ffi)
+    (if (or (< role 0) (> role 13)) 0 (c-model-role-size m role)))
+
+  ;; Return 1 when alloc_interpose is compiled into the harness binary, else 0.
+  (def ip-enabled () -> i64 (!ffi) (c-ip-enabled))
+
+  ;; Arm (on=1) or disarm (on=0) the hot-interval allocation interposer.
+  (def ip-arm ((on i64)) -> i64 (!ffi) (progn (c-ip-arm on) 0))
+
+  ;; Return total interposed hot-interval events and store per-kind counts in ca/cm/ct.
+  (def ip-total ((ca int) (cm int) (ct int)) -> int (!ffi) (c-ip-total ca cm ct))
 
   ;; Read exactly want bytes from fd starting at off via pread(2); returns true iff all bytes were read.
   (def- pread-all-loop ((fd i64) (buf int) (off i64) (rem i64)) -> bool (!ffi)
