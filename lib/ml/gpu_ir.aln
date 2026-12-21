@@ -30,12 +30,19 @@
           e-shfl-sync e-vote-sync e-redux-sync
           e-reg-array-get e-cvt-fp8x2 e-e2m1-decode4 e-e2m1-decode4-lane
           e-ld-mem e-atom-mem
+          e-wgmma-desc e-elect-sync e-mapa-cluster gir-sm90a-expr-tag-p
           expr-tag expr-ty expr-pure-non-trapping-p
           s-let s-set s-store-global s-store-shared s-atomic-add-void
           s-cp-async s-cp-async-commit s-cp-async-wait s-mma-m16n8k16
           s-mma-sync s-ldmatrix s-cp-async-v2 s-cp-async-wait-all
           s-reg-array s-reg-array-set s-extern-smem
           s-st-mem s-fence-mem s-e2m1-decode4 gir-v2-stmt-tag-p
+          s-wgmma-fence s-wgmma-mma-async s-wgmma-commit s-wgmma-wait
+          s-tma-param s-tma-load s-tma-store s-tma-commit s-tma-wait-read s-tma-wait
+          s-fence-proxy-async s-mbar-init s-mbar-fence-init s-mbar-expect-tx
+          s-mbar-arrive s-mbar-try-wait s-mbar-inval s-setmaxnreg
+          s-bar-cta-sync s-bar-cta-arrive s-cluster-arrive s-cluster-wait
+          s-st-async-cluster s-nanosleep s-sm90a-hints gir-sm90a-stmt-tag-p
           s-sync s-if s-while s-return stmt-tag
           gir-format)
 
@@ -311,6 +318,22 @@
   (def e-atom-mem ((ty sym) (sem sym) (scope sym) (op sym) (slice-name str) (idx-e any) (val-e any)) -> (list any)
     (list 'e-atom-mem ty sem scope op slice-name idx-e val-e))
 
+  ;; Constructs a 64-bit Hopper GMMA shared-memory matrix descriptor expression node.
+  (def e-wgmma-desc ((smem-name str) (byte-off-e any) (lbo i64) (sbo i64) (swizzle sym)) -> (list any)
+    (list 'e-wgmma-desc 'u64 smem-name byte-off-e lbo sbo swizzle))
+
+  ;; Constructs a Hopper elect.sync predicate expression electing one active lane in mask-e.
+  (def e-elect-sync ((mask-e any)) -> (list any)
+    (list 'e-elect-sync 'bool mask-e))
+
+  ;; Constructs a Hopper mapa.shared::cluster.u32 expression mapping a declared CTA smem symbol+byte-offset to a peer CTA rank.
+  (def e-mapa-cluster ((smem-name str) (off-e any) (cta-rank-e any)) -> (list any)
+    (list 'e-mapa-cluster 'u32 smem-name off-e cta-rank-e))
+
+  ;; Identifies expression tags requiring the Hopper sm_90a lowering path.
+  (def gir-sm90a-expr-tag-p ((tag sym)) -> bool
+    (or (eq tag 'e-wgmma-desc) (eq tag 'e-elect-sync) (eq tag 'e-mapa-cluster)))
+
   ;; Returns the leading tag symbol of an IR expression node.
   (def expr-tag ((e any)) -> sym
     (car e))
@@ -396,11 +419,108 @@
   (def s-e2m1-decode4 ((d0 str) (d1 str) (d2 str) (d3 str) (packed any)) -> any
     (list 's-e2m1-decode4 d0 d1 d2 d3 packed))
 
+  ;; Identifies statements that require the Hopper sm_90a code generation path.
+  (def gir-sm90a-stmt-tag-p ((tag sym)) -> bool
+    (or (eq tag 's-wgmma-fence) (eq tag 's-wgmma-mma-async) (eq tag 's-wgmma-commit) (eq tag 's-wgmma-wait)
+        (eq tag 's-tma-param) (eq tag 's-tma-load) (eq tag 's-tma-store) (eq tag 's-tma-commit)
+        (eq tag 's-tma-wait-read) (eq tag 's-tma-wait) (eq tag 's-fence-proxy-async)
+        (eq tag 's-mbar-init) (eq tag 's-mbar-fence-init) (eq tag 's-mbar-expect-tx)
+        (eq tag 's-mbar-arrive) (eq tag 's-mbar-try-wait) (eq tag 's-mbar-inval) (eq tag 's-setmaxnreg)
+        (eq tag 's-bar-cta-sync) (eq tag 's-bar-cta-arrive) (eq tag 's-cluster-arrive) (eq tag 's-cluster-wait)
+        (eq tag 's-st-async-cluster) (eq tag 's-nanosleep) (eq tag 's-sm90a-hints)))
+
   ;; Identifies statements that require the GIR v2 code generation path.
   (def gir-v2-stmt-tag-p ((tag sym)) -> bool
     (or (eq tag 's-mma-sync) (eq tag 's-ldmatrix) (eq tag 's-cp-async-v2) (eq tag 's-cp-async-wait-all)
         (eq tag 's-reg-array) (eq tag 's-reg-array-set) (eq tag 's-extern-smem) (eq tag 's-st-mem)
-        (eq tag 's-fence-mem) (eq tag 's-e2m1-decode4)))
+        (eq tag 's-fence-mem) (eq tag 's-e2m1-decode4) (gir-sm90a-stmt-tag-p tag)))
+
+  ;; Constructs a Hopper wgmma.fence.sync.aligned statement node.
+  (def s-wgmma-fence () -> (list any) (list 's-wgmma-fence))
+
+  ;; Constructs a Hopper wgmma.mma_async.sync.aligned statement node (mode 'ss or 'rs).
+  (def s-wgmma-mma-async ((mode sym) (shape sym) (d-ty sym) (a-ty sym) (b-ty sym) (acc-vars (list str))
+                          (a-op any) (b-desc any) (scale-d i64) (scale-a i64) (scale-b i64)
+                          (trans-a i64) (trans-b i64)) -> (list any)
+    (list 's-wgmma-mma-async mode shape d-ty a-ty b-ty acc-vars a-op b-desc
+          scale-d scale-a scale-b trans-a trans-b))
+
+  ;; Constructs a Hopper wgmma.commit_group.sync.aligned statement node.
+  (def s-wgmma-commit () -> (list any) (list 's-wgmma-commit))
+
+  ;; Constructs a Hopper wgmma.wait_group.sync.aligned statement node draining to at most n groups.
+  (def s-wgmma-wait ((n i64)) -> (list any) (list 's-wgmma-wait n))
+
+  ;; Declares a 64B-aligned 128B CUtensorMap kernel parameter (.param .align 64 .b8 p_<id>[128]).
+  (def s-tma-param ((name str)) -> (list any) (list 's-tma-param name))
+
+  ;; Constructs a 1D-5D TMA global-to-shared::cluster bulk tensor load statement node.
+  (def s-tma-load ((rank i64) (smem-name str) (smem-off-e any) (tmap-name str) (coords (list any))
+                   (mbar-name str) (mbar-off-e any) (expect-bytes i64) (mcast-mask-e any)) -> (list any)
+    (list 's-tma-load rank smem-name smem-off-e tmap-name coords mbar-name mbar-off-e expect-bytes mcast-mask-e))
+
+  ;; Constructs a 1D-5D TMA shared::cta-to-global bulk tensor store statement node.
+  (def s-tma-store ((rank i64) (tmap-name str) (coords (list any)) (smem-name str) (smem-off-e any)) -> (list any)
+    (list 's-tma-store rank tmap-name coords smem-name smem-off-e))
+
+  ;; Constructs a TMA cp.async.bulk.commit_group statement node.
+  (def s-tma-commit () -> (list any) (list 's-tma-commit))
+
+  ;; Constructs a TMA cp.async.bulk.wait_group.read statement node (drains SMEM source reads only).
+  (def s-tma-wait-read ((n i64)) -> (list any) (list 's-tma-wait-read n))
+
+  ;; Constructs a TMA cp.async.bulk.wait_group statement node (drains bulk store completion for waiting thread).
+  (def s-tma-wait ((n i64)) -> (list any) (list 's-tma-wait n))
+
+  ;; Constructs a fence.proxy.async.shared::{cta,cluster} proxy ordering fence statement node.
+  (def s-fence-proxy-async ((scope sym)) -> (list any) (list 's-fence-proxy-async scope))
+
+  ;; Constructs an mbarrier.init.shared::cta.b64 statement node.
+  (def s-mbar-init ((mbar-name str) (off-e any) (count i64)) -> (list any) (list 's-mbar-init mbar-name off-e count))
+
+  ;; Constructs a fence.mbarrier_init.release.cluster statement node.
+  (def s-mbar-fence-init () -> (list any) (list 's-mbar-fence-init))
+
+  ;; Constructs an mbarrier.arrive.expect_tx.shared::cta.b64 statement node.
+  (def s-mbar-expect-tx ((mbar-name str) (off-e any) (tx-bytes i64)) -> (list any)
+    (list 's-mbar-expect-tx mbar-name off-e tx-bytes))
+
+  ;; Constructs an mbarrier.arrive.shared::cta.b64 statement node.
+  (def s-mbar-arrive ((mbar-name str) (off-e any)) -> (list any) (list 's-mbar-arrive mbar-name off-e))
+
+  ;; Constructs an mbarrier.try_wait.parity.shared::cta.b64 wait-loop statement node.
+  (def s-mbar-try-wait ((mbar-name str) (off-e any) (parity-e any)) -> (list any)
+    (list 's-mbar-try-wait mbar-name off-e parity-e))
+
+  ;; Constructs an mbarrier.inval.shared::cta.b64 invalidation statement node.
+  (def s-mbar-inval ((mbar-name str) (off-e any)) -> (list any) (list 's-mbar-inval mbar-name off-e))
+
+  ;; Constructs a Hopper setmaxnreg.{inc,dec}.sync.aligned.u32 warpgroup register reallocation statement node.
+  (def s-setmaxnreg ((dir sym) (regcount i64) (role-threads i64)) -> (list any)
+    (list 's-setmaxnreg dir regcount role-threads))
+
+  ;; Constructs a non-aligned barrier.cta.sync <id>, <threads> named barrier statement node.
+  (def s-bar-cta-sync ((id i64) (threads i64)) -> (list any) (list 's-bar-cta-sync id threads))
+
+  ;; Constructs a non-aligned barrier.cta.arrive <id>, <threads> named barrier statement node.
+  (def s-bar-cta-arrive ((id i64) (threads i64)) -> (list any) (list 's-bar-cta-arrive id threads))
+
+  ;; Constructs a barrier.cluster.arrive statement node.
+  (def s-cluster-arrive () -> (list any) (list 's-cluster-arrive))
+
+  ;; Constructs a barrier.cluster.wait statement node.
+  (def s-cluster-wait () -> (list any) (list 's-cluster-wait))
+
+  ;; Constructs a remote DSM st.async.shared::cluster.mbarrier::complete_tx::bytes.u32 statement node.
+  (def s-st-async-cluster ((remote-addr-e any) (val-e any) (mbar-remote-e any) (tx-bytes i64)) -> (list any)
+    (list 's-st-async-cluster remote-addr-e val-e mbar-remote-e tx-bytes))
+
+  ;; Constructs a Hopper nanosleep.u32 statement node.
+  (def s-nanosleep ((ns-e any)) -> (list any) (list 's-nanosleep ns-e))
+
+  ;; Declares optional Hopper launch hints (.minnctapersm and .maxclusterrank; never .maxnreg).
+  (def s-sm90a-hints ((min-ctas-per-sm i64) (max-cluster-rank i64)) -> (list any)
+    (list 's-sm90a-hints min-ctas-per-sm max-cluster-rank))
 
   ;; Constructs a general GIR v2 dense or 2:4 sparse mma.sync statement node.
   (def s-mma-sync ((shape sym) (a-ty sym) (b-ty sym) (c-ty sym) (d-ty sym)
@@ -499,6 +619,13 @@
       ((eq tag 'e-atom-mem)
         (cat "(atom-mem:" (str ty) " " (str (nth 2 e)) " " (str (nth 3 e)) " " (str (nth 4 e))
              " " (nth 5 e) " " (fmt-expr (nth 6 e)) " " (fmt-expr (nth 7 e)) ")"))
+      ((eq tag 'e-wgmma-desc)
+        (cat "(wgmma-desc " (nth 2 e) " " (fmt-expr (nth 3 e)) " " (str (nth 4 e)) " "
+             (str (nth 5 e)) " " (str (nth 6 e)) ")"))
+      ((eq tag 'e-elect-sync)
+        (cat "(elect-sync " (fmt-expr (nth 2 e)) ")"))
+      ((eq tag 'e-mapa-cluster)
+        (cat "(mapa-cluster " (nth 2 e) " " (fmt-expr (nth 3 e)) " " (fmt-expr (nth 4 e)) ")"))
       (t (cat "(unknown-expr " (str tag) ")"))))
 
   ;; Formats an IR expression node into canonical S-expression text.
@@ -592,6 +719,48 @@
         (cat pad "(fence-mem " (str (nth 1 s)) " " (str (nth 2 s)) ")"))
       (t (cat pad "(unknown-stmt " (str tag) ")"))))
 
+  ;; Formats Hopper sm_90a statements with all distinguishing operands so canonical formatting never collapses distinct ops.
+  (def- fmt-stmt-sm90a ((tag sym) (s any) (pad str)) -> str
+    (cond
+      ((eq tag 's-wgmma-fence) (cat pad "(wgmma-fence)"))
+      ((eq tag 's-wgmma-commit) (cat pad "(wgmma-commit)"))
+      ((eq tag 's-wgmma-wait) (cat pad "(wgmma-wait " (str (nth 1 s)) ")"))
+      ((eq tag 's-wgmma-mma-async)
+       (cat pad "(wgmma-mma-async " (str (nth 1 s)) " " (str (nth 2 s)) " " (str (nth 3 s)) " " (str (nth 4 s)) " "
+            (str (nth 5 s)) " (" (string-join (nth 6 s) " ") ") "
+            (if (eq (nth 1 s) 'rs) (cat "(" (string-join (nth 7 s) " ") ")") (fmt-expr (nth 7 s)))
+            " " (fmt-expr (nth 8 s)) " " (str (nth 9 s)) " " (str (nth 10 s)) " " (str (nth 11 s))
+            " " (str (nth 12 s)) " " (str (nth 13 s)) ")"))
+      ((eq tag 's-tma-param) (cat pad "(tma-param " (nth 1 s) ")"))
+      ((eq tag 's-tma-load)
+       (cat pad "(tma-load " (str (nth 1 s)) " " (nth 2 s) " " (fmt-expr (nth 3 s)) " " (nth 4 s) " ("
+            (fmt-expr-list (nth 5 s) nil) ") " (nth 6 s) " " (fmt-expr (nth 7 s)) " " (str (nth 8 s))
+            (if (null (nth 9 s)) "" (cat " " (fmt-expr (nth 9 s)))) ")"))
+      ((eq tag 's-tma-store)
+       (cat pad "(tma-store " (str (nth 1 s)) " " (nth 2 s) " (" (fmt-expr-list (nth 3 s) nil) ") "
+            (nth 4 s) " " (fmt-expr (nth 5 s)) ")"))
+      ((eq tag 's-tma-commit) (cat pad "(tma-commit)"))
+      ((eq tag 's-tma-wait-read) (cat pad "(tma-wait-read " (str (nth 1 s)) ")"))
+      ((eq tag 's-tma-wait) (cat pad "(tma-wait " (str (nth 1 s)) ")"))
+      ((eq tag 's-fence-proxy-async) (cat pad "(fence-proxy-async " (str (nth 1 s)) ")"))
+      ((eq tag 's-mbar-init) (cat pad "(mbar-init " (nth 1 s) " " (fmt-expr (nth 2 s)) " " (str (nth 3 s)) ")"))
+      ((eq tag 's-mbar-fence-init) (cat pad "(mbar-fence-init)"))
+      ((eq tag 's-mbar-expect-tx) (cat pad "(mbar-expect-tx " (nth 1 s) " " (fmt-expr (nth 2 s)) " " (str (nth 3 s)) ")"))
+      ((eq tag 's-mbar-arrive) (cat pad "(mbar-arrive " (nth 1 s) " " (fmt-expr (nth 2 s)) ")"))
+      ((eq tag 's-mbar-try-wait) (cat pad "(mbar-try-wait " (nth 1 s) " " (fmt-expr (nth 2 s)) " " (fmt-expr (nth 3 s)) ")"))
+      ((eq tag 's-mbar-inval) (cat pad "(mbar-inval " (nth 1 s) " " (fmt-expr (nth 2 s)) ")"))
+      ((eq tag 's-setmaxnreg) (cat pad "(setmaxnreg " (str (nth 1 s)) " " (str (nth 2 s)) " " (str (nth 3 s)) ")"))
+      ((eq tag 's-bar-cta-sync) (cat pad "(bar-cta-sync " (str (nth 1 s)) " " (str (nth 2 s)) ")"))
+      ((eq tag 's-bar-cta-arrive) (cat pad "(bar-cta-arrive " (str (nth 1 s)) " " (str (nth 2 s)) ")"))
+      ((eq tag 's-cluster-arrive) (cat pad "(cluster-arrive)"))
+      ((eq tag 's-cluster-wait) (cat pad "(cluster-wait)"))
+      ((eq tag 's-st-async-cluster)
+       (cat pad "(st-async-cluster " (fmt-expr (nth 1 s)) " " (fmt-expr (nth 2 s)) " "
+            (fmt-expr (nth 3 s)) " " (str (nth 4 s)) ")"))
+      ((eq tag 's-nanosleep) (cat pad "(nanosleep " (fmt-expr (nth 1 s)) ")"))
+      ((eq tag 's-sm90a-hints) (cat pad "(sm90a-hints " (str (nth 1 s)) " " (str (nth 2 s)) ")"))
+      (t (fmt-stmt-v2 tag s pad))))
+
   ;; Formats a single IR statement node at the given indentation depth.
   (def- fmt-stmt ((s any) (indent i64)) -> str
     (let ((pad (make-indent indent ""))
@@ -637,7 +806,7 @@
                  (unif (if (nth 3 s) ":uniform" ":divergent"))
                  (body-s (if (null b-ss) "" (cat "\n" (fmt-stmts b-ss (fx+ indent 2) nil)))))
             (cat pad "(while " unif " " cond-s body-s ")")))
-        (t (fmt-stmt-v2 tag s pad)))))
+        (t (fmt-stmt-sm90a tag s pad)))))
 
   ;; Formats a list of GirParam declarations into canonical S-expression text.
   (def- fmt-params ((ps (list any)) (acc (list str))) -> str

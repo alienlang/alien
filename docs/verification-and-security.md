@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **306** Lean 4 proof files prove **12,635 public / 17,215 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **307** Lean 4 proof files prove **12,732 public / 17,312 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 90 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`, `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode` enforcement in `make check-pre-push` and CI; the 5 runtime-profile `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by `make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel `lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into `.github/workflows/multi-target.yml`).
 
@@ -553,11 +553,11 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 1,167
   - **Make Target / Notes:** `make verify-web-core`, `make verify-wave6`, `make verify-wave7`, `make verify-wave75`, `make verify-wave8` (via `verify-domains`)
 - **Alien-ML:**
-  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `PureAlnGpuProofs`)
-  - **Files:** 6
-  - **Public Theorems:** 503
-  - **Total Theorems:** 503
-  - **Make Target / Notes:** `make verify-ml` (also run by `make verify`; includes pure Lean + Alien [`tests/ml/pure_aln_gpu_bridge_test.aln`](../tests/ml/pure_aln_gpu_bridge_test.aln) Oracle 1 & 2 bridge)
+  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
+  - **Files:** 7
+  - **Public Theorems:** 600
+  - **Total Theorems:** 600
+  - **Make Target / Notes:** `make verify-ml` (also run by `make verify`; includes pure Lean + Alien [`tests/ml/pure_aln_gpu_bridge_test.aln`](../tests/ml/pure_aln_gpu_bridge_test.aln) and [`tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`](../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln) Oracle 1 & 2 bridges)
 - **AlienMVC Safety:**
   - **Directory / Files:** [`bench/verify/mvc/AlienMvcSafety.lean`](../bench/verify/mvc/AlienMvcSafety.lean)
   - **Files:** 1
@@ -881,9 +881,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; Tier-1 mechanically extracted constant and behavioral refinement proofs `NHE1..NHE4`, `WSME1..WSME4`, `WSM4E1..WSM4E4` connecting live extracted `.aln` helpers from `lib/os_net_{quic_reasm,h2,tcp_srv,tcp_srv_access,wl_abi,wpan,wl_abi_v4,ble_v4,wl_failover}.aln` directly to `OsNet{Hardening,WlSm,WlV4Sm}Safety.lean` model definitions; `0 sorry`, `0` custom axioms)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **306**
-  - **Public Theorems:** **12,635**
-  - **Total Theorems:** **17,215**
+  - **Files:** **307**
+  - **Public Theorems:** **12,732**
+  - **Total Theorems:** **17,312**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
