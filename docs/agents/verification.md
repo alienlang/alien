@@ -1,0 +1,38 @@
+# Formal Verification, Provenance & Verified Wire Codecs Playbook
+
+Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this playbook for all Lean 4 proofs, `alien-lean` / `alien-verify` / `alien-tv` work, security-critical wire codecs, and hardware-leaf verification.
+
+## 1. Zero-Unwired Init-Only Lean 4 Standard
+
+- **Init-Only, Zero Escape Hatches:** Every `.lean` proof across `bench/verify/**/*.lean` and `lib/**/*.lean` MUST compile against its domain's pinned Lean 4 `Init` library only (zero Mathlib, zero external deps; Lean `4.36.0` for checked codecs, Translation Validation, and core proof suites, while OpenTelemetry proofs under `bench/verify/otel/` target Lean `4.37.1` with `verify-otel` resolving `lean` from `PATH`), with `0 sorry`, `0 admit`, `0 sorryAx`, `0` custom axioms, and zero warnings under `lean -DwarningAsError=true`.
+- **100% `#print axioms` & Wiring Gate:** Every proof file MUST pass [`bench/verify/run_verify.aln`](../../bench/verify/run_verify.aln) `--verify-acr-file` (auditing `#print axioms` on every public theorem) and be wired into both a dedicated `Makefile` `verify-*` target and top-level `make verify`. Never double-list overlapping proof targets in `verify:` (for example, `verify-crypto` already executes all crypto Lean proofs).
+- **Accurate Public vs Total Counts:** Always state whether a theorem count is **public (non-private)** or **total (incl. private helpers)** and explain `0 sorry` accurately as *zero skipped proof steps inside Lean* (never implying hand-written models verify emitted machine code). Sync [`docs/verification-and-security.md`](../verification-and-security.md) and run `./tools/scripts/sync-doc-links.aln --check` (`[LEAN-INVENTORY]`, `[VERIFY-TARGET-DOC]`).
+
+## 2. Three-Tier Lean Proof Provenance & Extraction Ratchet
+
+Every Lean proof file must fit one of three provenance tiers (preferring Tier 1 whenever pure `.aln` or Typed Alien-S extraction applies; see [`docs/verification-and-security.md`](../verification-and-security.md)):
+
+- **Tier 1 (`extracted`, `@alien-proof: extracted`):** Mechanically extracted straight from the live `.aln` or Typed Alien-S source via `build/alien-lean` / `alien --lean`, guarded by a deterministic freshness script (`check-*-extraction.aln`, `make verify-alien-s-extract`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-codec`, `make verify-*-checked`) so any drift between production `.aln` code and checked `.lean` fails CI immediately.
+- **Tier 2 (`pinned-model`):** Hand-written Lean 4 model paired with a whole-prefix SHA-256 `.pins` manifest (for example [`bench/verify/web/AlienWebWave7Safety.pins`](../../bench/verify/web/AlienWebWave7Safety.pins), [`bench/verify/web/AlienWebWave8Safety.pins`](../../bench/verify/web/AlienWebWave8Safety.pins), or static GPU VRAM arena pins) PLUS executable differential vectors and negative/mutant tests proving lockstep parity with the runtime implementation.
+- **Tier 3 (`design-spec`):** Abstract protocol, concurrency, or state-machine model explicitly labeled as proving design-level safety invariants rather than directly extracted executable code.
+
+## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
+
+- **Reuse All 10 Verified Checked Wire Codecs First:** Before authoring any network, wire, binary, or auth parser/validator, reuse Alien's Lean-4.36.0-extracted checked codecs (and any newly landed `lib/*_checked.aln`), preferring allocation-free APIs such as `-into` where provided at untrusted boundaries:
+  - `lib/wasm_checked.aln` & `lib/hpack_checked.aln` (`make verify-wire-checked`, [`bench/verify/wire_checked/`](../../bench/verify/wire_checked/))
+  - `lib/dns_checked.aln` (`make verify-dns-checked`, [`bench/verify/dns_checked/`](../../bench/verify/dns_checked/))
+  - `lib/ws_checked.aln` (`make verify-ws-checked`, [`bench/verify/ws_checked/`](../../bench/verify/ws_checked/))
+  - `lib/asn1_checked.aln` (`make verify-asn1-checked`, [`bench/verify/asn1_checked/`](../../bench/verify/asn1_checked/))
+  - `lib/quic_checked.aln` (`make verify-quic-checked`, [`bench/verify/quic_checked/`](../../bench/verify/quic_checked/))
+  - `lib/tls13_checked.aln` (`make verify-tls13-checked`, [`bench/verify/tls13_checked/`](../../bench/verify/tls13_checked/))
+  - `lib/http2_checked.aln` (`make verify-http2-checked`, [`bench/verify/http2_checked/`](../../bench/verify/http2_checked/))
+  - `lib/cbor_checked.aln` (`make verify-cbor-checked`, [`bench/verify/cbor_checked/`](../../bench/verify/cbor_checked/))
+  - `lib/proto_checked.aln` (`make verify-proto-checked`, [`bench/verify/proto_checked/`](../../bench/verify/proto_checked/))
+- **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln), [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow [`docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md`](../ALIEN-VEC-TAILS-ALIAS-DESIGN.md) when designing new verified wire or compression encoders. `bench/verify/codec/` proves the full LZ4 block round-trip and Zstd repeat-offset invariants over extracted `lib/codec_emit.aln`, while checked wire modules (`dns_checked`, `tls13_checked`, `ws_checked`) reuse its checked span helper (`codec_emit/check-lit-span`). Pair every new security-critical wire validator with mechanical `alien-lean` extraction (`@alien-proof: extracted`), exact error-code / round-trip theorems, and a real-production planted-fault mutant suite (`test-*-mutants.aln`).
+
+## 4. Hardware Leaves, Translation Validation, Crypto CT & Trust Oracles
+
+- **Dual-Body Verified Hardware Leaves ([`docs/VERIFIED-HARDWARE-LEAVES.md`](../VERIFIED-HARDWARE-LEAVES.md)):** Pair every fast SIMD/hardware leaf across Crypto, Audio RT, Mobile Media, ML/ML Mobile, and Typed Alien-S with an extractable pure reference body under [`bench/verify/alien_s/DualBodyLeafContract.lean`](../../bench/verify/alien_s/DualBodyLeafContract.lean) and run `make verify-hw-leaves` ([`tools/scripts/verify_hw_leaves.aln`](../../tools/scripts/verify_hw_leaves.aln)).
+- **Per-Compile Translation Validation (`--verify-compile`, [`docs/TRANSLATION-VALIDATION.md`](../TRANSLATION-VALIDATION.md)):** Backed by `build/alien-tv`, `make verify-tv`, `make test-tv`, `make verify-tv-x86`, `make test-tv-x86`, and `make verify-tv-validators` (Lean 4.36.0 x86-64 ELF64 Stage-3 binder + proved Rideau-Leroy `check_alloc` and origin-map `check_reshape` validators; [`docs/ALIEN-TV-X86-VALIDATORS-DESIGN.md`](../ALIEN-TV-X86-VALIDATORS-DESIGN.md)).
+- **Constant-Time Crypto & Security Gates:** Validate constant-time invariants via `build/alien-ir-verify --ct-check` / `--ct-leaf` and `make verify-crypto` (31 crypto proof files under `bench/verify/crypto/` plus shared `AlienPrelude.lean` = 32 files, OpenSSL/Wycheproof-style differential checks, CT-taint audits, leaf audits), preserve external-audit honesty disclaimers ([`docs/CRYPTO-AUDIT-SCOPE.md`](../CRYPTO-AUDIT-SCOPE.md)), and coordinate edits to `docs/CRYPTOGRAPHY.md` with the crypto owner.
+- **Trust Hardening & Fast Parallel Runs:** Follow [`docs/ALIEN-TRUST-ORACLE-DESIGN.md`](../ALIEN-TRUST-ORACLE-DESIGN.md) for incremental cache soundness, verdict sidecars, and planted-fault mutation gates across `tools/{verify,lean,ir_verify}/`. Run full proofs in parallel with `make verify VERIFY_JOBS=16` and confirm zero unwired proofs with `make check-test-hygiene`.

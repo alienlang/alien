@@ -1,0 +1,25 @@
+# Machine Learning, Pure-Alien GPU & Serving Playbook
+
+Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this playbook for all `lib/ml/`, `ext/ml/`, GPU kernel, training, RecSys, GBDT, and LLM/VLM/Diffusion/MoE serving work.
+
+## 1. Native Alien-ML Only Rule (No PyTorch Interop)
+
+- **Zero PyTorch Runtime Bridges:** Do NOT build, expand, or optimize PyTorch runtime interoperability bridges (`torch.compile(..., backend="alien")`, Python/ATen dispatch wrappers, or PyTorch host-runtime bindings). Execute Alien-ML training, serving, distributed collectives, and GPU kernel pipelines natively in compiled Alien (`.aln`) plus minimal native driver shims.
+- **Baselines & Parity Oracles Only:** PyTorch, vLLM, SGLang, Triton, JAX, ONNX Runtime, and `llama.cpp` belong strictly in `bench/ml/` and `tests/ml/` as external comparison baselines and numerical parity references, never as execution hosts.
+
+## 2. Pure-Alien `.aln -> GPU` Stack & `ext/ml/` Diet
+
+- **No New Hand-Written CUDA or PTX Dumps ([`docs/ALIEN-PURE-ALN-GPU-DESIGN.md`](../ALIEN-PURE-ALN-GPU-DESIGN.md), [`docs/ALIEN-P1B-PURE-ALN-DESIGN.md`](../ALIEN-P1B-PURE-ALN-DESIGN.md)):** Never add new hand-written `.cu`/`.cuh` files, new checked-in generated PTX `.h` string dumps, or avoidable host C/Python ML glue. Whenever a kernel needs an ISA feature not yet emitted by Alien's native `.aln -> PTX` / Metal / Vulkan compiler (`sm_80` `mma.sync`/`cp.async`, `sm_90a` `wgmma`/TMA/`mbarrier`/FP8, `sm_103` NVFP4/MXFP4, ROCm/Metal intrinsics), upgrade `lib/ml/`'s GPU compiler backend first so the kernel lives purely in `.aln`.
+- **Enforced Anti-Bloat & Scan Gates:** Run `make check-pure-aln-gpu` and `make check-perf-guard-quick` (zero-net-growth policy backed by a tight 1-line mechanical ceiling `abs_limit_bytes = 1` on `size.ext_ml_{h,cu,c}.loc` and downward-only `size.ext_ml.tu_bytes`; ratchet downward as legacy files retire).
+
+## 3. Kernel Hygiene, Quantization & Zero-Spill Standards
+
+- **Zero-Spill Multi-Arch `ptxas` Gate:** Every GPU kernel across `sm_80` (A100), `sm_90a` (H100), and `sm_103` (Blackwell) must compile cleanly under `ptxas -v` with **`0` register spills, `0` stack bytes, and `0` warnings**.
+- **Memory Safety & Zero-Alloc Graph Replay:** Pass all 4 `compute-sanitizer` tools (`memcheck`, `racecheck`, `initcheck`, `synccheck` = `0/0/0/0`), confirm zero leaked device handles, and verify zero runtime allocations during CUDA Graph replay (CUPTI / `LD_PRELOAD` zero-alloc replay checks).
+- **Numerical Parity & Quantized Formats:** Verify strict float64 / BF16 / FP8 (`E4M3`/`E5M2`) / AWQ `W4A16` / NVFP4 / MXFP4 / GGUF `Q4_0`/`Q8_0` numerical parity (cosine similarity, max ULP/abs/rel error, or PSNR for diffusion/vision) against live reference outputs before claiming any speedup.
+
+## 4. Serving Latency, Memory & Proof Guardrails
+
+- **Track End-to-End Serving Metrics:** Across [`AlienServe`](../ALIEN-SERVE.md), [`AlienServe-Scale`](../ALIEN-SERVE-SCALE-DESIGN.md), [`AlienEmbed`](../ALIEN-EMBED.md), [`AlienFSM`](../ALIEN-FSM.md), [`AlienVLM`](../ALIEN-VLM.md), [`AlienDiffusion`](../ALIEN-DIFFUSION.md), [`AlienMoE`](../ALIEN-MOE-DESIGN.md), [`AlienTrain-GPU`](../ALIEN-TRAIN-GPU-DESIGN.md), and [`AlienDW-GPU`](../ALIEN-DW-GPU-DESIGN.md), measure and protect steady-state throughput, TTFT p50, ITL p99 tail latency, cold-start time, host peak RSS, and strict per-process NVML VRAM.
+- **Static VRAM Arenas & Lean 4 Proof Pins:** Keep single-slab zero-aliasing VRAM arena layouts, tile geometry, and KV/prefix-cache invariants verified byte-for-byte across runtime code and Init-only Lean 4 proofs (`make verify-ml`, `make verify-train`, `make verify-moe`, `make verify-vlm`, `make verify-diffusion`, `make verify-fsm`, `make verify-dw-gpu`, plus `make test-ml-cpu`, `make test-ml-serve`, `make test-ml-train`, `make test-moe`, `make check-diffusion`).
+- **Matched Benchmarking & Honest Provenance:** Refresh CPU ML benchmarks with matched threads (`./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer`), use interleaved A-B-B-A sampling on GPU benchmarks, declare `execution_mode` honestly in JSON metadata, mark trailing cells `Active WIP (optimization in progress)`, and regenerate charts with `make update-bench-docs`.
