@@ -53,6 +53,13 @@
   (def- mc-gray-bit ((n i64) (acc i64)) -> i64
     (if (fx= (fxand n 1) 1) (mc-gray-bit (fxshr n 1) (fx+ acc 1)) acc))
 
+  ;; Converts Sobol directions [dim x 32] into row-major signed i32-vec [dim x 32] for register-kept dim-major stepping.
+  (def- dirs-to-i32 ((dirs i64-vec) (out !i32-vec) (k i64) (tot i64)) -> i32-vec
+    (if (fx>= k tot) out
+      (let* ((v (i64-vec-ref dirs k))
+             (vs (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+        (dirs-to-i32 dirs (i32-vec-set out k vs) (fx+ k 1) tot))))
+
   ;; Transposes Sobol directions [dim x 32] into signed i32-vec [32 x dim] for overflow-check-free XOR.
   (def- transpose-dirs-i32 ((dirs i64-vec) (out !i32-vec) (c i64) (j i64) (dim i64)) -> i32-vec
     (cond
@@ -246,9 +253,9 @@
   ;; Asian: n-dimensional Sobol points, bridge construction, arithmetic average of the n monitored prices
   ;; ---------------------------------------------------------------------------------------------------------------
 
-  ;; Per-call constants with pre-offset i64 bridge indices (#505 multi-affine BCE) and transposed signed i32 Sobol directions.
+  ;; Per-call constants with pre-offset i64 bridge indices (#505 multi-affine BCE) and row/col signed i32 Sobol directions.
   (struct AsianCtx (call bool) (anti bool) (geo bool) (n i64) (s f64) (k f64) (mdt f64) (vdt f64) (half i64)
-    (dirs i64-vec) (dirst i32-vec) (boff i64-vec) (breals f64-vec))
+    (dirs i64-vec) (dirst i32-vec) (dirsi i32-vec) (boff i64-vec) (breals f64-vec))
 
   ;; Runs one Asian path: Phase A (sobol-normals-fill), Phase B (bridge), Phase C (path payoff), then advances Sobol
   ;; via self-tail-recursion (O(1) stack on Wasm32 --wasm-no-tail-call).
@@ -323,7 +330,7 @@
           (asian-geo ws cx (fx+ j 1) nx ny (f64+ ax nx) (f64+ ay ny) w)))))
 
   ;; ---------------------------------------------------------------------------------------------------------------
-  ;; 8-wide AVX-512 (%zmm) batched arithmetic Asian engine (64 paths/batch, bit-exact to scalar Sobol + Acklam + Halley)
+  ;; 8-wide AVX-512 (%zmm) zero-bucket batched arithmetic Asian engine (128 paths/batch, ~2 ULP quantiles matching scalar)
   ;; ---------------------------------------------------------------------------------------------------------------
 
   ;; Inline literal-constant fdlibm exp kernel for unit-stride %zmm SLP (ibc inline constant broadcasts, bit-exact).
@@ -334,7 +341,7 @@
             (zk-c (f64- zk-r (f64* zk-t2 zk-p))))
        (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* zk-r zk-c) (f64- 2.0 zk-c))) ,hi))))
 
-  ;; Inline literal-constant fdlibm erf small ratio for unit-stride %zmm SLP (bit-exact to erf-small-ratio-t).
+  ;; Inline literal-constant fdlibm erf small ratio for unit-stride %zmm SLP (bit-exact to sobol/qk-erf-small-ratio).
   (defmacro zmm-erf-small (z)
     `(let ((zs-z ,z))
        (f64/ (horner-ip zs-z -2.37630166566501626084e-05 -5.77027029648944159157e-03
@@ -342,17 +349,15 @@
              (horner-ip zs-z -3.96022827877536812320e-06 1.32494738004321644526e-04
                5.08130628187576562776e-03 6.50222499887672944485e-02 3.97917223959155352819e-01 1.0))))
 
-  ;; Inline literal-constant fdlibm erf mid ratio for unit-stride %zmm SLP (bit-exact to erf-mid-ratio-t).
+  ;; Inline zero-vdivpd degree-14 Chebyshev minimax for 0.5*erfc(t) on [0.84375, 1.40] (max_abs=2.8e-17, max_rel=6.9e-16).
+  ;; Covers Acklam's full certified central domain q >= 0.02425 (|x|/sqrt(2) <= 1.3951), ~2 ULP matching scalar mc-norm-inv.
   (defmacro zmm-erf-mid (s)
-    `(let ((zm-s ,s))
-       (f64/ (horner-ip zm-s -2.16637559486879084300e-03 3.54783043256182359371e-02
-               -1.10894694282396677476e-01 3.18346619901161753674e-01 -3.72207876035701323847e-01
-               4.14856118683748331666e-01 -2.36211856075265944077e-03)
-             (horner-ip zm-s 1.19844998467991074170e-02 1.36370839120290507362e-02
-               1.26171219808761642112e-01 7.18286544141962662868e-02 5.40397917702171048937e-01
-               1.06420880400844228286e-01 1.0))))
+    `(horner-ip ,s -5.5078844744973265e-06 -2.3391426898726174e-05 7.177508787404925e-05 8.567797657465098e-05
+       -0.0005796290275988009 0.0001981702981134195 0.0030103113887182936 -0.004878772680004316
+       -0.0076625182059503055 0.030806509405610832 -0.01446687264615396 -0.08104833433945367
+       0.17978976806902516 -0.1602582890865962 0.056304938017857305))
 
-  ;; 8-wide %zmm Acklam central rational guess for all q in [0.02425, 0.5] (95.15% of draws, bit-exact).
+  ;; 8-wide %zmm Acklam central rational guess directly on qall[0..m) (certified for q in [0.02425, 0.5]).
   (def- zmm-acklam! ((dst !f64-vec) (qs &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst
       (let* ((q (f64-vec-ref qs i)) (u0 (f64- q 0.5)) (r (f64* u0 u0))
@@ -362,308 +367,246 @@
                     6.680131188771972e+01 -1.328068155288572e+01 1.0)))
         (zmm-acklam! (f64-vec-set dst i (f64/ (f64* num u0) den)) qs (fx+ i 1) n))))
 
-  ;; 8-wide %zmm fdlibm erf small ratio over t0^2 where t0 = (-x) * inv_sqrt2 (single copy shared by hi/a1/s).
+  ;; 4-wide %ymm/8-wide %zmm pass 1 of branchless normal PDF (1 store): 2^(-kf) * inv_sqrt2pi * exp_kern(ax + kf*ln2).
+  ;; Covers kf in {0, 1, 2, 3} (exact range reduction for |x| <= 2.20, keeping hi in [-0.3466, 0.3466] on all central draws).
+  (def- zmm-pdf-exp! ((dst !f64-vec) (xs &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((a (f64- 0.0 (f64-vec-ref xs i)))
+             (ah (vhi-v a))
+             (ax (if (f64< a 1.0) (f64* (f64* -0.5 a) a) (f64* (f64* -0.5 ah) ah)))
+             (u (f64* 1.4426950408889634 ax))
+             (kf
+               (cond
+                 ((f64< u -1.5) (if (f64< u -2.5) 3.0 2.0))
+                 ((f64< u -0.5) 1.0)
+                 (t 0.0)))
+             (p2
+               (cond
+                 ((f64< u -1.5) (if (f64< u -2.5) 0.125 0.25))
+                 ((f64< u -0.5) 0.5)
+                 (t 1.0)))
+             (hi (f64+ ax (f64* kf 6.93147180369123816490e-01)))
+             (lo (f64* kf -1.90821492927058770002e-10))
+             (p0 (f64* (f64* 0.3989422804014327 p2) (zmm-exp-kern hi lo))))
+        (zmm-pdf-exp! (f64-vec-set dst i p0) xs (fx+ i 1) n))))
+
+  ;; 4-wide %ymm/8-wide %zmm pass 2 of branchless normal PDF (1 store): multiplies by Veltkamp eb(a) for a >= 1.0.
+  (def- zmm-pdf-eb! ((dst !f64-vec) (p0v &f64-vec) (xs &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst
+      (let* ((a (f64- 0.0 (f64-vec-ref xs i)))
+             (p0 (f64-vec-ref p0v i))
+             (ah (vhi-v a)) (al (f64- a ah))
+             (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
+             (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
+             (pdf (if (f64< a 1.0) p0 (f64* p0 eb))))
+        (zmm-pdf-eb! (f64-vec-set dst i pdf) p0v xs (fx+ i 1) n))))
+
+  ;; 8-wide %zmm fdlibm erf small ratio over t0^2 where t0 = (-x) * inv_sqrt2.
   (def- zmm-erf-small! ((dst !f64-vec) (xs &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst
       (let* ((t0 (f64* (f64- 0.0 (f64-vec-ref xs i)) 0.7071067811865476))
              (r (zmm-erf-small (f64* t0 t0))))
         (zmm-erf-small! (f64-vec-set dst i r) xs (fx+ i 1) n))))
 
-  ;; 8-wide %zmm fdlibm erf mid ratio over t0 - 1.0 where t0 = (-x) * inv_sqrt2 (single copy for mid bucket).
+  ;; 8-wide %zmm zero-vdivpd direct 0.5*erfc(t0) polynomial on t0 in [0.84375, 1.40] centered at 1.121875.
   (def- zmm-erf-mid! ((dst !f64-vec) (xs &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst
       (let* ((t0 (f64* (f64- 0.0 (f64-vec-ref xs i)) 0.7071067811865476))
-             (r (zmm-erf-mid (f64- t0 1.0))))
+             (r (zmm-erf-mid (f64- t0 1.121875))))
         (zmm-erf-mid! (f64-vec-set dst i r) xs (fx+ i 1) n))))
 
-  ;; 8-wide %zmm fdlibm Remez exp kernel: dst[i] = exp_kern(hi[i], lo) (only 1 non-constant param -> full 8-wide %zmm).
-  (def- zmm-exp-lo! ((dst !f64-vec) (hi &f64-vec) (lo f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (zmm-exp-lo! (f64-vec-set dst i (zmm-exp-kern (f64-vec-ref hi i) lo)) hi lo (fx+ i 1) n)))
-
-  ;; 8-wide %zmm plain quadratic argument hi[i] = ((-0.5 * (-x)) * (-x)) + chi for a < 1.0.
-  (def- zmm-ax-plain! ((dst !f64-vec) (xs &f64-vec) (chi f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let ((a (f64- 0.0 (f64-vec-ref xs i))))
-        (zmm-ax-plain! (f64-vec-set dst i (f64+ (f64* (f64* -0.5 a) a) chi)) xs chi (fx+ i 1) n))))
-
-  ;; 8-wide %zmm Veltkamp-split quadratic argument hi[i] = ((-0.5 * ah) * ah) + chi for a >= 1.0.
-  (def- zmm-ax-vhi! ((dst !f64-vec) (xs &f64-vec) (chi f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((a (f64- 0.0 (f64-vec-ref xs i))) (ah (vhi-v a)))
-        (zmm-ax-vhi! (f64-vec-set dst i (f64+ (f64* (f64* -0.5 ah) ah) chi)) xs chi (fx+ i 1) n))))
-
-  ;; 8-wide %zmm plain normal PDF scaling: pdf[i] = sc * ex[i] (sc = inv_sqrt2pi * 2^k, exact power-of-2 bit-parity).
-  (def- zmm-pdf-plain! ((dst !f64-vec) (ex &f64-vec) (sc f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (zmm-pdf-plain! (f64-vec-set dst i (f64* sc (f64-vec-ref ex i))) ex sc (fx+ i 1) n)))
-
-  ;; 8-wide %zmm Veltkamp-corrected normal PDF: pdf[i] = (sc * ex[i]) * eb(a).
-  (def- zmm-pdf-vhi! ((dst !f64-vec) (ex &f64-vec) (xs &f64-vec) (sc f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((a (f64- 0.0 (f64-vec-ref xs i))) (ah (vhi-v a)) (al (f64- a ah))
-             (b (f64- 0.0 (f64* al (f64+ ah (f64* 0.5 al)))))
-             (eb (f64+ 1.0 (f64* b (f64+ 1.0 (f64* b (f64+ 0.5 (f64* b 0.16666666666666666)))))))
-             (pdf (f64* (f64* sc (f64-vec-ref ex i)) eb)))
-        (zmm-pdf-vhi! (f64-vec-set dst i pdf) ex xs sc (fx+ i 1) n))))
-
-  ;; 8-wide %zmm Halley finish for q >= 0.25 from precomputed erf-small ratio er and pdf (bit-exact).
-  (def- zmm-fin-hi! ((dst !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (pdf &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((u0 (f64- (f64-vec-ref qs i) 0.5)) (x (f64-vec-ref xs i))
+  ;; 8-wide %zmm branchless Halley polish + sign multiply directly into zall[0..m) (qs[0..m)=q, qs[m..2m)=sgn).
+  (def- zmm-halley-sign! ((zall !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (em &f64-vec)
+                          (pdf &f64-vec) (m i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      zall
+      (let* ((q (f64-vec-ref qs i))
+             (x (f64-vec-ref xs i))
+             (pv (f64-vec-ref pdf i))
              (t0 (f64* (f64- 0.0 x) 0.7071067811865476))
-             (e (f64- (f64* -0.5 (f64+ t0 (f64* t0 (f64-vec-ref er i)))) u0))
-             (u (f64/ e (f64-vec-ref pdf i)))
-             (z (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
-        (zmm-fin-hi! (f64-vec-set dst i z) qs xs er pdf (fx+ i 1) n))))
+             (es (f64-vec-ref er i))
+             (emv (f64-vec-ref em i))
+             (e-hi (f64- (f64* -0.5 (f64+ t0 (f64* t0 es))) (f64- q 0.5)))
+             (e-s (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 es) (f64- t0 0.5)))) q))
+             (e-m (f64- emv q))
+             (e
+               (cond
+                 ((not (f64< q 0.25)) e-hi)
+                 ((f64< t0 0.84375) e-s)
+                 (t e-m)))
+             (u (f64/ e pv))
+             (z0 (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5)))))
+             (z (f64* z0 (f64-vec-ref qs (fx+ m i)))))
+        (zmm-halley-sign! (f64-vec-set zall i z) qs xs er em pdf m (fx+ i 1) n))))
 
-  ;; 8-wide %zmm Halley finish for q < 0.25, t0 < 0.84375 from precomputed erf-small er and pdf (bit-exact).
-  (def- zmm-fin-s! ((dst !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (pdf &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((q (f64-vec-ref qs i)) (x (f64-vec-ref xs i))
-             (t0 (f64* (f64- 0.0 x) 0.7071067811865476))
-             (e (f64- (f64* 0.5 (f64- 0.5 (f64+ (f64* t0 (f64-vec-ref er i)) (f64- t0 0.5)))) q))
-             (u (f64/ e (f64-vec-ref pdf i)))
-             (z (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
-        (zmm-fin-s! (f64-vec-set dst i z) qs xs er pdf (fx+ i 1) n))))
+  ;; Patches the ~4.85% cold draws outside Acklam's central domain (q < 0.02425 or q > 0.49996) via scalar mc-norm-inv.
+  (def- patch-cold! ((zall !f64-vec) (qs &f64-vec) (m i64) (k i64)) -> !f64-vec
+    (if (fx>= k m) zall
+      (let* ((q (f64-vec-ref qs k)) (d (f64- q 0.262105)))
+        (if (f64> (f64* d d) 0.056575001025)
+          (let ((z (f64* (mc-norm-inv q) (f64-vec-ref qs (fx+ m k)))))
+            (patch-cold! (f64-vec-set zall k z) qs m (fx+ k 1)))
+          (patch-cold! zall qs m (fx+ k 1))))))
 
-  ;; 8-wide %zmm Halley finish for 1.19324 <= a < 1.76777 from precomputed erf-mid er and pdf (bit-exact).
-  (def- zmm-fin-m! ((dst !f64-vec) (qs &f64-vec) (xs &f64-vec) (er &f64-vec) (pdf &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst
-      (let* ((q (f64-vec-ref qs i)) (x (f64-vec-ref xs i))
-             (e (f64- (f64* 0.5 (f64- 0.15493708848953247 (f64-vec-ref er i))) q))
-             (u (f64/ e (f64-vec-ref pdf i)))
-             (z (f64- x (f64/ u (f64+ 1.0 (f64* (f64* x u) 0.5))))))
-        (zmm-fin-m! (f64-vec-set dst i z) qs xs er pdf (fx+ i 1) n))))
-
-  ;; 8-wide %zmm bridge step into scratch row tmp (disjoint from wflat & zall; step 0 passes lw=rw=0 with wflat[0..64)=0).
-  (def- zmm-bridge! ((tmp !f64-vec) (wflat &f64-vec) (zall &f64-vec)
+  ;; 8-wide %zmm bridge step into pbuf[0..128) (disjoint from wflat & zall).
+  (def- zmm-bridge! ((pbuf !f64-vec) (wflat &f64-vec) (zall &f64-vec)
                      (loff i64) (roff i64) (zoff i64) (lw f64) (rw f64) (sd f64) (p i64)) -> !f64-vec
-    (if (fx>= p 64) tmp
+    (if (fx>= p 128) pbuf
       (let ((w (f64+ (f64+ (f64* lw (f64-vec-ref wflat (fx+ loff p)))
                            (f64* rw (f64-vec-ref wflat (fx+ roff p))))
                      (f64* sd (f64-vec-ref zall (fx+ zoff p))))))
-        (zmm-bridge! (f64-vec-set tmp p w) wflat zall loff roff zoff lw rw sd (fx+ p 1)))))
+        (zmm-bridge! (f64-vec-set pbuf p w) wflat zall loff roff zoff lw rw sd (fx+ p 1)))))
 
-  ;; 8-wide %zmm row copy tmp[0..64) -> wflat[doff..doff+64) (disjoint vectors, zero allocation).
-  (def- zmm-copy-row! ((wflat !f64-vec) (tmp &f64-vec) (doff i64) (p i64)) -> !f64-vec
-    (if (fx>= p 64) wflat
-      (zmm-copy-row! (f64-vec-set wflat (fx+ doff p) (f64-vec-ref tmp p)) tmp doff (fx+ p 1))))
+  ;; 8-wide %zmm row copy pbuf[0..128) -> wflat[doff..doff+128) (disjoint vectors, zero allocation).
+  (def- zmm-copy-row! ((wflat !f64-vec) (pbuf &f64-vec) (doff i64) (p i64)) -> !f64-vec
+    (if (fx>= p 128) wflat
+      (zmm-copy-row! (f64-vec-set wflat (fx+ doff p) (f64-vec-ref pbuf p)) pbuf doff (fx+ p 1))))
 
-  ;; 8-wide %zmm path log-increment: dx[p] = (wflat[coff + p] - wflat[poff + p]) * vdt + mdt.
-  (def- zmm-path-dx! ((dx !f64-vec) (wflat &f64-vec) (coff i64) (poff i64) (vdt f64) (mdt f64) (p i64)) -> !f64-vec
-    (if (fx>= p 64) dx
-      (let ((v (f64+ (f64* (f64- (f64-vec-ref wflat (fx+ coff p)) (f64-vec-ref wflat (fx+ poff p))) vdt) mdt)))
-        (zmm-path-dx! (f64-vec-set dx p v) wflat coff poff vdt mdt (fx+ p 1)))))
+  ;; Fused 8-wide %zmm path log-increment + exp(dx, 0) into pbuf[384..512) (dx) and pbuf[512..640) (ex).
+  (def- zmm-path-dx-exp! ((pbuf !f64-vec) (wflat &f64-vec) (coff i64) (poff i64) (vdt f64) (mdt f64) (p i64)) -> !f64-vec
+    (if (fx>= p 128) pbuf
+      (let* ((dx (f64+ (f64* (f64- (f64-vec-ref wflat (fx+ coff p)) (f64-vec-ref wflat (fx+ poff p))) vdt) mdt))
+             (ex (zmm-exp-kern dx 0.0))
+             ((d1 !f64-vec) (f64-vec-set pbuf (fx+ p 384) dx)))
+        (zmm-path-dx-exp! (f64-vec-set d1 (fx+ p 512) ex) wflat coff poff vdt mdt (fx+ p 1)))))
 
-  ;; Cold patch for rare path increments with dx^2 >= 0.12006225 or dx^2 < 1.3877787807814457e-17 (<0.1% of steps).
-  (def- patch-exp0! ((ex !f64-vec) (dx &f64-vec) (p i64)) -> !f64-vec
-    (if (fx>= p 64) ex
-      (let* ((d (f64-vec-ref dx p)) (d2 (f64* d d)))
+  ;; Cold patch for rare path increments with dx^2 >= 0.12006225 or dx^2 < 1.3877787807814457e-17 into pbuf[512..640).
+  (def- patch-exp0! ((pbuf !f64-vec) (p i64)) -> !f64-vec
+    (if (fx>= p 128) pbuf
+      (let* ((d (f64-vec-ref pbuf (fx+ p 384))) (d2 (f64* d d)))
         (if (or (not (f64< d2 0.12006225)) (f64< d2 1.3877787807814457e-17))
-          (patch-exp0! (f64-vec-set ex p (if (not (f64< d2 0.12006225)) (mc-exp d) (f64+ 1.0 d))) dx (fx+ p 1))
-          (patch-exp0! ex dx (fx+ p 1))))))
+          (patch-exp0! (f64-vec-set pbuf (fx+ p 512) (if (not (f64< d2 0.12006225)) (mc-exp d) (f64+ 1.0 d))) (fx+ p 1))
+          (patch-exp0! pbuf (fx+ p 1))))))
 
-  ;; 8-wide %zmm path scale: x[p] *= ex[p] over 64 contiguous paths.
-  (def- zmm-path-mul! ((x !f64-vec) (ex &f64-vec) (p i64)) -> !f64-vec
-    (if (fx>= p 64) x
-      (zmm-path-mul! (f64-vec-set x p (f64* (f64-vec-ref x p) (f64-vec-ref ex p))) ex (fx+ p 1))))
+  ;; Fused 8-wide %zmm path update: pbuf[128+p] = x*ex, pbuf[256+p] = ax + x*ex over 128 contiguous paths.
+  (def- zmm-path-step! ((pbuf !f64-vec) (p i64)) -> !f64-vec
+    (if (fx>= p 128) pbuf
+      (let* ((nx (f64* (f64-vec-ref pbuf (fx+ p 128)) (f64-vec-ref pbuf (fx+ p 512))))
+             ((x1 !f64-vec) (f64-vec-set pbuf (fx+ p 128) nx)))
+        (zmm-path-step! (f64-vec-set x1 (fx+ p 256) (f64+ (f64-vec-ref x1 (fx+ p 256)) nx)) (fx+ p 1)))))
 
-  ;; 8-wide %zmm path sum: ax[p] += x[p] over 64 contiguous paths.
-  (def- zmm-path-add! ((ax !f64-vec) (x &f64-vec) (p i64)) -> !f64-vec
-    (if (fx>= p 64) ax
-      (zmm-path-add! (f64-vec-set ax p (f64+ (f64-vec-ref ax p) (f64-vec-ref x p))) x (fx+ p 1))))
+  ;; Fused 8-wide %zmm init: pbuf[128..256) = s, pbuf[256..384) = 0.0.
+  (def- zmm-init-xax! ((pbuf !f64-vec) (s f64) (p i64)) -> !f64-vec
+    (if (fx>= p 128) pbuf
+      (let (((x1 !f64-vec) (f64-vec-set pbuf (fx+ p 128) s)))
+        (zmm-init-xax! (f64-vec-set x1 (fx+ p 256) 0.0) s (fx+ p 1)))))
 
-  ;; 8-wide %zmm fill dst[0..64) = val.
-  (def- zmm-fill64! ((dst !f64-vec) (val f64) (p i64)) -> !f64-vec
-    (if (fx>= p 64) dst (zmm-fill64! (f64-vec-set dst p val) val (fx+ p 1))))
-
-  ;; Copies initial Sobol i32 state st[0..n) into the tail of raw[m..m+n) (single !i32-vec for 64-path Sobol generation).
-  (def- init-raw-st! ((raw !i32-vec) (st &i32-vec) (m i64) (j i64) (n i64)) -> !i32-vec
-    (if (fx>= j n) raw
-      (init-raw-st! (i32-vec-set raw (fx+ m j) (i32-vec-ref st j)) st m (fx+ j 1) n)))
-
-  ;; Copies Sobol state out of raw[m..m+n) back into st[0..n) for the <64 scalar tail at end of slice.
-  (def- extract-raw-st! ((st !i32-vec) (raw &i32-vec) (m i64) (j i64) (n i64)) -> !i32-vec
-    (if (fx>= j n) st
-      (extract-raw-st! (i32-vec-set st j (i32-vec-ref raw (fx+ m j))) raw m (fx+ j 1) n)))
-
-  ;; Records one path p's n Sobol coordinates in SoA layout raw[j*64+p] and advances running state in raw[m..m+n).
-  (def- sobol-step-raw! ((raw !i32-vec) (dirst i32-vec) (dbase i64) (m i64) (p i64) (j i64) (n i64)) -> !i32-vec
-    (if (fx>= j n) raw
-      (let* ((stj (i32-vec-ref raw (fx+ m j)))
-             ((r1 !i32-vec) (i32-vec-set raw (fx+ (fxshl j 6) p) stj))
-             (nv (fxxor stj (i32-vec-ref dirst (fx+ dbase j)))))
-        (sobol-step-raw! (i32-vec-set r1 (fx+ m j) nv) dirst dbase m p (fx+ j 1) n))))
-
-  ;; Generates 64 consecutive Sobol paths [idx, idx+64) into SoA raw[0..64*n) using single linear !i32-vec raw.
-  (def- sobol-batch-raw! ((raw !i32-vec) (dirst i32-vec) (m i64) (n i64) (idx i64) (p i64)) -> !i32-vec
-    (if (fx>= p 64) raw
+  ;; Precomputes all 128 Gray bits gb[p] for a 128-path batch starting at idx (shared across all n dimensions).
+  (def- fill-gb128! ((gb !i32-vec) (idx i64) (p i64)) -> !i32-vec
+    (if (fx>= p 128) gb
       (let* ((pid (fx+ idx p))
-             (gb (if (fx= (fxand pid 1) 0) 0 (mc-gray-bit (fxshr pid 1) 1)))
-             ((r1 !i32-vec) (sobol-step-raw! raw dirst (fx* gb n) m p 0 n)))
-        (sobol-batch-raw! r1 dirst m n idx (fx+ p 1)))))
+             (g (if (fx= (fxand pid 1) 0) 0 (mc-gray-bit (fxshr pid 1) 1))))
+        (fill-gb128! (i32-vec-set gb p g) idx (fx+ p 1)))))
 
-  ;; Converts all m biased signed i32 Sobol draws in raw[0..m) into folded q in (0, 0.5] in qall[0..m).
-  (def- fill-qall! ((qall !f64-vec) (raw &i32-vec) (half i64) (k i64) (m i64)) -> !f64-vec
-    (if (fx>= k m) qall
-      (let* ((d (fx+ (i32-vec-ref raw k) half))
-             (mk (fxshr (fx- 0 d) 60))
-             (q (f64* (f64 (fx+ 2147483648 (fx- (fxxor d mk) mk))) 2.3283064365386963e-10)))
-        (fill-qall! (f64-vec-set qall k q) raw half (fx+ k 1) m))))
+  ;; Single-pass dimension-major 2-unrolled Sobol -> qs[base+p] (q), qs[m+base+p] (sgn), and final state in qs[2m+j]
+  ;; (signed 32-bit stj is exact in f64; eliminates sobol-adv-128! & sobol-dim-adv completely!).
+  (def- sobol-dim-qs! ((qs !f64-vec) (dirsi i32-vec) (gb &i32-vec) (db i64) (half i64)
+                       (base i64) (m i64) (st-slot i64) (stj i64) (p i64)) -> !f64-vec
+    (if (fx>= p 128) (f64-vec-set qs st-slot (f64 stj))
+      (let* ((s1 (fxxor stj (i32-vec-ref dirsi (fx+ db (i32-vec-ref gb p)))))
+             (s2 (fxxor s1 (i32-vec-ref dirsi (fx+ db (i32-vec-ref gb (fx+ p 1))))))
+             (x0 (fx+ stj half)) (m0 (fxshr (fx- 0 x0) 60))
+             (x1 (fx+ s1 half)) (m1 (fxshr (fx- 0 x1) 60))
+             (bp (fx+ base p)) (pm (fx+ m bp))
+             ((a0 !f64-vec) (f64-vec-set qs bp (f64* (f64 (fx+ 2147483648 (fx- (fxxor x0 m0) m0))) 2.3283064365386963e-10)))
+             ((a1 !f64-vec) (f64-vec-set a0 pm (f64 (fx+ 1 (fxshl m0 1)))))
+             ((a2 !f64-vec) (f64-vec-set a1 (fx+ bp 1) (f64* (f64 (fx+ 2147483648 (fx- (fxxor x1 m1) m1))) 2.3283064365386963e-10))))
+        (sobol-dim-qs! (f64-vec-set a2 (fx+ pm 1) (f64 (fx+ 1 (fxshl m1 1)))) dirsi gb db half base m st-slot s2 (fx+ p 2)))))
 
-  ;; Converts all m biased signed i32 Sobol draws in raw[0..m) into symmetry signs (+1/-1) in sall[0..m).
-  (def- fill-sall! ((sall !f64-vec) (raw &i32-vec) (half i64) (k i64) (m i64)) -> !f64-vec
-    (if (fx>= k m) sall
-      (let* ((d (fx+ (i32-vec-ref raw k) half))
-             (mk (fxshr (fx- 0 d) 60))
-             (sgn (f64 (fx+ 1 (fxshl mk 1)))))
-        (fill-sall! (f64-vec-set sall k sgn) raw half (fx+ k 1) m))))
+  ;; Fills packed qs[0..m) (q), qs[m..2m) (sgn), and updates exact Sobol state in qs[2m..2m+n) in one pass!
+  (def- sobol-fill-qs! ((qs !f64-vec) (dirsi i32-vec) (gb &i32-vec) (half i64)
+                        (m i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) qs
+      (let* ((db (fxshl j 5)) (base (fxshl j 7)) (sl (fx+ (fxshl m 1) j))
+             (stj (f64->int (f64-vec-ref qs sl)))
+             ((q1 !f64-vec) (sobol-dim-qs! qs dirsi gb db half base m sl stj 0)))
+        (sobol-fill-qs! q1 dirsi gb half m (fx+ j 1) n))))
 
-  ;; Maps folded q in (0, 0.5] directly to its exact monotonic %zmm bucket 0..5 (or 6 = cold far/tail < 0.03855).
-  (def- q-bucket-id ((q f64)) -> i64
-    (cond
-      ((not (f64< q 0.25)) 0)
-      ((not (f64< q 0.20254798296808013)) 1)
-      ((not (f64< q 0.15865525415586587)) 2)
-      ((not (f64< q 0.1163871692558524)) 3)
-      ((not (f64< q 0.07464739301754746)) 4)
-      ((not (f64< q 0.0385499360348652)) 5)
-      (t 6)))
+  ;; Copies initial Sobol i32 state st[0..n) into qs[2m..2m+n) (exact in f64).
+  (def- init-qs-st! ((qs !f64-vec) (st &i32-vec) (off i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) qs (init-qs-st! (f64-vec-set qs (fx+ off j) (f64 (i32-vec-ref st j))) st off (fx+ j 1) n)))
 
-  ;; Counts bucket sizes cnt[0..5] across qall[0..m) in one pass.
-  (def- q-count! ((cnt !i64-vec) (qall &f64-vec) (k i64) (m i64)) -> !i64-vec
-    (if (fx>= k m) cnt
-      (let ((b (q-bucket-id (f64-vec-ref qall k))))
-        (q-count! (if (fx< b 6) (i64-vec-set cnt b (fx+ (i64-vec-ref cnt b) 1)) cnt) qall (fx+ k 1) m))))
+  ;; Copies final Sobol state out of qs[2m..2m+n) into !i32-vec for <128 scalar tail.
+  (def- extract-qs-st! ((st !i32-vec) (qs &f64-vec) (off i64) (j i64) (n i64)) -> !i32-vec
+    (if (fx>= j n) st (extract-qs-st! (i32-vec-set st j (f64->int (f64-vec-ref qs (fx+ off j)))) qs off (fx+ j 1) n)))
 
-  ;; Builds single contiguous permutation perm[0..o6) for all 6 vector buckets (cursors in perm[m..m+6)).
-  (def- q-build-perm! ((perm !i64-vec) (qall &f64-vec) (m i64) (k i64) (end i64)) -> !i64-vec
-    (if (fx>= k end) perm
-      (let ((b (q-bucket-id (f64-vec-ref qall k))))
-        (if (fx>= b 6) (q-build-perm! perm qall m (fx+ k 1) end)
-          (let* ((pos (i64-vec-ref perm (fx+ m b)))
-                 ((p1 !i64-vec) (i64-vec-set perm pos k)))
-            (q-build-perm! (i64-vec-set p1 (fx+ m b) (fx+ pos 1)) qall m (fx+ k 1) end))))))
+  ;; Folds the 128 path payoffs from pbuf[256..384) into pbuf[638] (sum) and pbuf[639] (sq) in exact path order (0-alloc, no rmv trampoline).
+  (def- batch-fold128! ((pbuf !f64-vec) (call bool) (nf f64) (k f64) (p i64) (sum f64) (sq f64)) -> !f64-vec
+    (if (fx>= p 128) (f64-vec-set (f64-vec-set pbuf 638 sum) 639 sq)
+      (let ((val (pay-m call (f64/ (f64-vec-ref pbuf (fx+ p 256)) nf) k)))
+        (batch-fold128! pbuf call nf k (fx+ p 1) (f64+ sum val) (f64+ sq (f64* val val))))))
 
-  ;; Gathers dst[i] = src[idx[i]] for i in [0, cnt).
-  (def- gather-f64! ((dst !f64-vec) (src &f64-vec) (idx &i64-vec) (i i64) (cnt i64)) -> !f64-vec
-    (if (fx>= i cnt) dst
-      (gather-f64! (f64-vec-set dst i (f64-vec-ref src (i64-vec-ref idx i))) src idx (fx+ i 1) cnt)))
+  ;; Zero-allocation phase-tagged 128-path Asian engine (8-wide %zmm math, zero buckets, ~2 ULP quantiles matching scalar):
+  ;; phase 0 = Sobol + 8-wide %zmm Acklam/PDF/Erf/Halley + scalar cold tail outside [0.02425, 0.49996];
+  ;; phase 1 = Brownian bridge step step-i in [0, n);
+  ;; phase 2 = monitoring date step-i in [0, n) + exact path-order fold.
+  (def- asian-batch-loop ((gb !i32-vec) (cx AsianCtx) (bints i64-vec) (idx i64) (end i64)
+                          (sum f64) (sq f64) (phase i64) (step-i i64)
+                          (qs !f64-vec) (zall !f64-vec) (px !f64-vec) (er !f64-vec) (em !f64-vec)
+                          (pdf !f64-vec) (wflat !f64-vec) (pbuf !f64-vec)) -> (pair f64 f64)
+    (let* ((n (asianctx-n cx)) (m (fxshl n 7)))
+      (cond
+        ((fx= phase 0)
+         (if (fx< (fx- end idx) 128)
+           (if (fx>= idx end) (cons sum sq)
+             (asian-normals-leaf (extract-qs-st! (i32-vec-make n 0) qs (fxshl m 1) 0 n)
+                                 (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx idx end sum sq))
+           (let* ((dirsi (asianctx-dirsi cx)) (half (asianctx-half cx))
+                  ((gb1 !i32-vec) (fill-gb128! gb idx 0))
+                  ((qs1 !f64-vec) (sobol-fill-qs! qs dirsi gb1 half m 0 n))
+                  ((px1 !f64-vec) (zmm-acklam! px qs1 0 m))
+                  ((er0 !f64-vec) (zmm-pdf-exp! er px1 0 m))
+                  ((pdf1 !f64-vec) (zmm-pdf-eb! pdf er0 px1 0 m))
+                  ((er1 !f64-vec) (zmm-erf-small! er0 px1 0 m))
+                  ((em1 !f64-vec) (zmm-erf-mid! em px1 0 m))
+                  ((zall1 !f64-vec) (zmm-halley-sign! zall qs1 px1 er1 em1 pdf1 m 0 m))
+                  ((zall2 !f64-vec) (patch-cold! zall1 qs1 m 0)))
+             (asian-batch-loop gb1 cx bints idx end sum sq 1 0
+               qs1 zall2 px1 er1 em1 pdf1 wflat pbuf))))
+        ((fx= phase 1)
+         (if (fx>= step-i n)
+           (asian-batch-loop gb cx bints idx end sum sq 2 0
+             qs zall px er em pdf wflat (zmm-init-xax! pbuf (asianctx-s cx) 0))
+           (let* ((i3 (fx* step-i 3))
+                  (doff (fxshl (fx+ (i64-vec-ref bints i3) 1) 7))
+                  (loff (fxshl (i64-vec-ref bints (fx+ i3 1)) 7))
+                  (roff (fxshl (fx+ (i64-vec-ref bints (fx+ i3 2)) 1) 7))
+                  (zoff (fxshl step-i 7))
+                  (reals (asianctx-breals cx))
+                  (lw (f64-vec-ref reals i3)) (rw (f64-vec-ref reals (fx+ i3 1))) (sd (f64-vec-ref reals (fx+ i3 2)))
+                  ((p1 !f64-vec) (if (fx= step-i 0)
+                                   (zmm-bridge! pbuf wflat zall 0 0 zoff 0.0 0.0 sd 0)
+                                   (zmm-bridge! pbuf wflat zall loff roff zoff lw rw sd 0)))
+                  ((w1 !f64-vec) (zmm-copy-row! wflat p1 doff 0)))
+             (asian-batch-loop gb cx bints idx end sum sq 1 (fx+ step-i 1)
+               qs zall px er em pdf w1 p1))))
+        (t
+         (if (fx>= step-i n)
+           (let* (((p4 !f64-vec) (batch-fold128! pbuf (asianctx-call cx) (f64 n) (asianctx-k cx) 0 sum sq))
+                  (nsum (f64-vec-ref p4 638)) (nsq (f64-vec-ref p4 639)))
+             (asian-batch-loop gb cx bints (fx+ idx 128) end nsum nsq 0 0
+               qs zall px er em pdf wflat p4))
+           (let* (((p1 !f64-vec) (zmm-path-dx-exp! pbuf wflat (fxshl (fx+ step-i 1) 7) (fxshl step-i 7)
+                                   (asianctx-vdt cx) (asianctx-mdt cx) 0))
+                  ((p2 !f64-vec) (patch-exp0! p1 0))
+                  ((p3 !f64-vec) (zmm-path-step! p2 0)))
+             (asian-batch-loop gb cx bints idx end sum sq 2 (fx+ step-i 1)
+               qs zall px er em pdf wflat p3)))))))
 
-  ;; Scatters all 6 vector buckets zh[0..o6) * sign into zall, patching rare q > 0.49996 bit-exactly.
-  (def- scatter-all! ((zall !f64-vec) (sall &f64-vec) (zh &f64-vec) (pq &f64-vec) (perm &i64-vec) (k i64) (o6 i64)) -> !f64-vec
-    (if (fx>= k o6) zall
-      (let* ((slot (i64-vec-ref perm k)) (q (f64-vec-ref pq k))
-             (z0 (if (f64> q 0.49996) (mc-norm-inv q) (f64-vec-ref zh k))))
-        (scatter-all! (f64-vec-set zall slot (f64* z0 (f64-vec-ref sall slot))) sall zh pq perm (fx+ k 1) o6))))
-
-  ;; Handles cold draws (q < 0.0385499360348652, ~7.6% of draws) directly into zall via sobol/norm-inv-cdf.
-  (def- fill-cold! ((zall !f64-vec) (qall &f64-vec) (sall &f64-vec) (k i64) (m i64)) -> !f64-vec
-    (if (fx>= k m) zall
-      (let ((q (f64-vec-ref qall k)))
-        (if (f64< q 0.0385499360348652)
-          (fill-cold! (f64-vec-set zall k (f64* (mc-norm-inv q) (f64-vec-ref sall k))) qall sall (fx+ k 1) m)
-          (fill-cold! zall qall sall (fx+ k 1) m)))))
-
-  ;; Builds all n Brownian-bridge 64-path SoA rows inside wflat[64..(n+1)*64) (wflat[0..64) = 0.0) via 8-wide %zmm.
-  (def- batch-bridge-flat! ((wflat !f64-vec) (tmp !f64-vec) (zall &f64-vec)
-                            (bints i64-vec) (reals f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) wflat
-      (let* ((i3 (fx* i 3))
-             (doff (fxshl (fx+ (i64-vec-ref bints i3) 1) 6))
-             (loff (fxshl (i64-vec-ref bints (fx+ i3 1)) 6))
-             (roff (fxshl (fx+ (i64-vec-ref bints (fx+ i3 2)) 1) 6))
-             (zoff (fxshl i 6))
-             (lw (f64-vec-ref reals i3)) (rw (f64-vec-ref reals (fx+ i3 1))) (sd (f64-vec-ref reals (fx+ i3 2)))
-             ((t1 !f64-vec) (if (fx= i 0)
-                              (zmm-bridge! tmp wflat zall 0 0 zoff 0.0 0.0 sd 0)
-                              (zmm-bridge! tmp wflat zall loff roff zoff lw rw sd 0)))
-             ((w1 !f64-vec) (zmm-copy-row! wflat t1 doff 0)))
-        (batch-bridge-flat! w1 t1 zall bints reals (fx+ i 1) n))))
-
-  ;; Steps all n monitoring dates for 64 paths in parallel using 8-wide %zmm dx, shared zmm-exp-lo!, mul, and add.
-  (def- batch-path-dates! ((ax !f64-vec) (x !f64-vec) (dx !f64-vec) (ex !f64-vec)
-                           (wflat &f64-vec) (j i64) (n i64) (vdt f64) (mdt f64)) -> !f64-vec
-    (if (fx>= j n) ax
-      (let* (((dx1 !f64-vec) (zmm-path-dx! dx wflat (fxshl (fx+ j 1) 6) (fxshl j 6) vdt mdt 0))
-             ((ex1 !f64-vec) (zmm-exp-lo! ex dx1 0.0 0 64))
-             ((ex2 !f64-vec) (patch-exp0! ex1 dx1 0))
-             ((x1 !f64-vec) (zmm-path-mul! x ex2 0))
-             ((ax1 !f64-vec) (zmm-path-add! ax x1 0)))
-        (batch-path-dates! ax1 x1 dx1 ex2 wflat (fx+ j 1) n vdt mdt))))
-
-  ;; Folds the 64 path payoffs in exact path order p = 0..63 so (sum, sq) is bit-identical to the scalar loop.
-  (def- batch-fold64 ((ax &f64-vec) (call bool) (nf f64) (k f64) (p i64) (sum f64) (sq f64)) -> (values f64 f64)
-    (if (fx>= p 64) (values (f64+ sum 0.0) (f64+ sq 0.0))
-      (let ((val (pay-m call (f64/ (f64-vec-ref ax p) nf) k)))
-        (batch-fold64 ax call nf k (fx+ p 1) (f64+ sum val) (f64+ sq (f64* val val))))))
-
-  ;; Runs batches of 64 arithmetic Asian paths using single-pass q-bucketing + 8-wide %zmm Acklam/Erf/Exp/Halley/Bridge/Path.
-  (def- asian-batch-loop ((raw !i32-vec) (cx AsianCtx) (bints i64-vec) (idx i64) (end i64) (sum f64) (sq f64)
-                          (qall !f64-vec) (sall !f64-vec) (zall !f64-vec)
-                          (pq !f64-vec) (px !f64-vec) (zh !f64-vec) (er !f64-vec) (axv !f64-vec) (exv !f64-vec)
-                          (perm !i64-vec) (wflat !f64-vec) (tmp !f64-vec)
-                          (xb !f64-vec) (axb !f64-vec) (dxb !f64-vec) (exb !f64-vec))
-    -> (pair f64 f64)
-    (let* ((n (asianctx-n cx)) (m (fxshl n 6)))
-      (if (fx< (fx- end idx) 64)
-        (if (fx>= idx end) (cons sum sq)
-          (let (((st !i32-vec) (extract-raw-st! (i32-vec-make n 0) raw m 0 n)))
-            (asian-normals-leaf st (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx idx end sum sq)))
-        (let* (((raw1 !i32-vec) (sobol-batch-raw! raw (asianctx-dirst cx) m n idx 0))
-               ((qall1 !f64-vec) (fill-qall! qall raw1 (asianctx-half cx) 0 m))
-               ((sall1 !f64-vec) (fill-sall! sall raw1 (asianctx-half cx) 0 m))
-               ((cnt !i64-vec) (q-count! (i64-vec-make 6 0) qall1 0 m))
-               (o0 0) (o1 (i64-vec-ref cnt 0)) (o2 (fx+ o1 (i64-vec-ref cnt 1)))
-               (o3 (fx+ o2 (i64-vec-ref cnt 2))) (o4 (fx+ o3 (i64-vec-ref cnt 3)))
-               (o5 (fx+ o4 (i64-vec-ref cnt 4))) (o6 (fx+ o5 (i64-vec-ref cnt 5)))
-               ((perm0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set perm m o0) (fx+ m 1) o1) (fx+ m 2) o2) (fx+ m 3) o3) (fx+ m 4) o4) (fx+ m 5) o5))
-               ((perm1 !i64-vec) (q-build-perm! perm0 qall1 m 0 m))
-               ((pq1 !f64-vec) (gather-f64! pq qall1 perm1 0 o6))
-               ((px1 !f64-vec) (zmm-acklam! px pq1 0 o6))
-               ((er1 !f64-vec) (zmm-erf-small! er px1 o0 o4))
-               ((er2 !f64-vec) (zmm-erf-mid! er1 px1 o4 o6))
-               ((axv1 !f64-vec) (zmm-ax-plain! axv px1 0.0 o0 o2))
-               ((axv2 !f64-vec) (zmm-ax-plain! axv1 px1 6.93147180369123816490e-01 o2 o3))
-               ((axv3 !f64-vec) (zmm-ax-vhi! axv2 px1 6.93147180369123816490e-01 o3 o5))
-               ((axv4 !f64-vec) (zmm-ax-vhi! axv3 px1 1.38629436073824763298e+00 o5 o6))
-               ((exv1 !f64-vec) (zmm-exp-lo! exv axv4 0.0 o0 o2))
-               ((exv2 !f64-vec) (zmm-exp-lo! exv1 axv4 -1.90821492927058770002e-10 o2 o5))
-               ((exv3 !f64-vec) (zmm-exp-lo! exv2 axv4 -3.81642985854117540004e-10 o5 o6))
-               ((pdf1 !f64-vec) (zmm-pdf-plain! axv4 exv3 0.3989422804014327 o0 o2))
-               ((pdf2 !f64-vec) (zmm-pdf-plain! pdf1 exv3 0.19947114020071635 o2 o3))
-               ((pdf3 !f64-vec) (zmm-pdf-vhi! pdf2 exv3 px1 0.19947114020071635 o3 o5))
-               ((pdf4 !f64-vec) (zmm-pdf-vhi! pdf3 exv3 px1 0.09973557010035818 o5 o6))
-               ((zh1 !f64-vec) (zmm-fin-hi! zh pq1 px1 er2 pdf4 o0 o1))
-               ((zh2 !f64-vec) (zmm-fin-s! zh1 pq1 px1 er2 pdf4 o1 o4))
-               ((zh3 !f64-vec) (zmm-fin-m! zh2 pq1 px1 er2 pdf4 o4 o6))
-               ((zall1 !f64-vec) (scatter-all! zall sall1 zh3 pq1 perm1 0 o6))
-               ((zall2 !f64-vec) (fill-cold! zall1 qall1 sall1 0 m))
-               ((wflat1 !f64-vec) (batch-bridge-flat! wflat tmp zall2 bints (asianctx-breals cx) 0 n))
-               ((xb1 !f64-vec) (zmm-fill64! xb (asianctx-s cx) 0))
-               ((axb1 !f64-vec) (zmm-fill64! axb 0.0 0))
-               ((axb2 !f64-vec) (batch-path-dates! axb1 xb1 dxb exb wflat1 0 n (asianctx-vdt cx) (asianctx-mdt cx))))
-          (bind (nsum nsq) (batch-fold64 axb2 (asianctx-call cx) (f64 n) (asianctx-k cx) 0 sum sq)
-            (asian-batch-loop raw1 cx bints (fx+ idx 64) end nsum nsq
-              qall1 sall1 zall2 pq1 px1 zh3 er2 pdf4 exv3 perm1
-              wflat1 (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) axb2 (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)))))))
-
-  ;; Prices paths [a, b) of the Asian: uses 8-wide %zmm 64-path batching for plain arithmetic >= 64 paths, else scalar leaf.
+  ;; Prices paths [a, b) of the Asian: uses 8-wide %zmm 128-path batching for plain arithmetic >= 128 paths, else scalar leaf.
   (def- asian-slice ((cx AsianCtx) (bints i64-vec) (a i64) (b i64)) -> (pair f64 f64)
     (let ((n (asianctx-n cx)))
       (if (fx>= a b) (cons 0.0 0.0)
         (let* ((raw0 (sb/sobol-state-at (asianctx-dirs cx) n a (i64-vec-make n 0)))
                ((st !i32-vec) (init-st-i32 raw0 (i32-vec-make n 0) 0 n)))
-          (if (and (not (asianctx-geo cx)) (not (asianctx-anti cx)) (fx>= (fx- b a) 64))
-            (let* ((m (fxshl n 6))
-                   ((raw !i32-vec) (init-raw-st! (i32-vec-make (fx+ m n) 0) st m 0 n)))
-              (asian-batch-loop raw cx bints a b 0.0 0.0
+          (if (and (not (asianctx-geo cx)) (not (asianctx-anti cx)) (fx>= (fx- b a) 128))
+            (let* ((m (fxshl n 7))
+                   ((qs0 !f64-vec) (init-qs-st! (f64-vec-make (fx+ (fxshl m 1) n) 0.0) st (fxshl m 1) 0 n)))
+              (asian-batch-loop (i32-vec-make 128 0) cx bints a b 0.0 0.0 0 0
+                qs0 (f64-vec-make m 0.0) (f64-vec-make m 0.0)
                 (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
-                (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
-                (f64-vec-make m 0.0) (f64-vec-make m 0.0) (f64-vec-make m 0.0)
-                (i64-vec-make (fx+ m 6) 0) (f64-vec-make (fxshl (fx+ n 1) 6) 0.0) (f64-vec-make 64 0.0)
-                (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) (f64-vec-make 64 0.0)))
+                (f64-vec-make (fxshl (fx+ n 1) 7) 0.0) (f64-vec-make 640 0.0)))
             (asian-normals-leaf st (f64-vec-make (fx+ (fx* 2 n) 1) 0.0) cx a b 0.0 0.0))))))
 
   ;; Fixed-strike Asian price (arithmetic or geometric average) by Sobol QMC: `steps` equally spaced monitoring dates
@@ -686,10 +629,11 @@
                   (match (bridge-plan steps)
                     ((res/Ok plan)
                      (let* ((dirst (transpose-dirs-i32 dirs (i32-vec-make (fx* 32 steps) 0) 0 0 steps))
+                            (dirsi (dirs-to-i32 dirs (i32-vec-make (fx* 32 steps) 0) 0 (fx* 32 steps)))
                             (bints (bridge-ints plan))
                             (boff (build-bridge-off bints (i64-vec-make (fx* 3 steps) 0) 0 steps))
                             (cx (make-asianctx (eq kind 'call) antithetic (eq avg 'geometric) steps s k
-                                  mdt vdt (half-cell paths 0 1) dirs dirst boff (bridge-reals plan))))
+                                  mdt vdt (half-cell paths 0 1) dirs dirst dirsi boff (bridge-reals plan))))
                        (finish (run-slices paths (lambda ((a i64) (b i64)) -> (pair f64 f64) (asian-slice cx bints a b)))
                          paths disc)))
                     ((res/Err m) (res/Err m))))
