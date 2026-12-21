@@ -1,0 +1,717 @@
+;;; ext/ml/train/at_step.aln -- Transformer layer forward/backward (BF16, Hopper FP8, LoRA, GRPO),
+;;; microbatch pipeline & 4-launch atomic all-or-nothing Flat AdamW for AlienTrain.
+
+(module at_step
+  (import at_cuda_ffi :as cu)
+  (import at_state :as st)
+  (import at_gemm :as gm)
+  (import at_step_setup :as su)
+  (export at-emit-microbatch at-emit-optimizer)
+
+  (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Small kernel launch wrappers for mod1 & mod3
+  (def- launch-rmsnorm ((eng int) (x int) (g int) (y int) (ir int) (stp int) (M i64) (H i64) (eps f64) (cnf i64) (s int)) -> i64 !ffi
+    (st/at-karg-u64 eng 0 x) (st/at-karg-u64 eng 1 g) (st/at-karg-u64 eng 2 y)
+    (st/at-karg-u64 eng 3 ir) (st/at-karg-u64 eng 4 stp) (st/at-karg-u32 eng 5 M)
+    (st/at-karg-u32 eng 6 H) (st/at-karg-f32 eng 7 eps) (st/at-karg-u32 eng 8 cnf)
+    (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_rmsnorm_fwd" M 1 1 256 1 1 0 s))
+
+  (def- launch-fp8-rmsnorm ((eng int) (x int) (g int) (y int) (ir int) (am int) (M i64) (H i64) (eps f64) (s int)) -> i64 !ffi
+    (let ((r0 (su/at-fp8-zero-f32 eng am 1 s)))
+      (if (not (fx= r0 0)) r0
+        (progn
+          (st/at-karg-u64 eng 0 x) (st/at-karg-u64 eng 1 g) (st/at-karg-u64 eng 2 y)
+          (st/at-karg-u64 eng 3 ir) (st/at-karg-u64 eng 4 am)
+          (st/at-karg-u32 eng 5 M) (st/at-karg-u32 eng 6 H) (st/at-karg-f32 eng 7 eps)
+          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "k_fp8_rmsnorm_fwd_amax" M 1 1 256 1 1 0 s)))))
+
+  (def- launch-add-rmsnorm ((eng int) (a int) (b int) (g int) (xm int) (xn int) (ir int) (M i64) (H i64) (eps f64) (s int)) -> i64 !ffi
+    (st/at-karg-u64 eng 0 a) (st/at-karg-u64 eng 1 b) (st/at-karg-u64 eng 2 g)
+    (st/at-karg-u64 eng 3 xm) (st/at-karg-u64 eng 4 xn) (st/at-karg-u64 eng 5 ir)
+    (st/at-karg-u32 eng 6 M) (st/at-karg-u32 eng 7 H) (st/at-karg-f32 eng 8 eps)
+    (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_add_rmsnorm_fwd" M 1 1 256 1 1 0 s))
+
+  (def- launch-fp8-add-rmsnorm ((eng int) (a int) (b int) (g int) (xm int) (xn int) (ir int) (am int) (M i64) (H i64) (eps f64) (s int)) -> i64 !ffi
+    (let ((r0 (su/at-fp8-zero-f32 eng am 1 s)))
+      (if (not (fx= r0 0)) r0
+        (progn
+          (st/at-karg-u64 eng 0 a) (st/at-karg-u64 eng 1 b) (st/at-karg-u64 eng 2 g)
+          (st/at-karg-u64 eng 3 xm) (st/at-karg-u64 eng 4 xn) (st/at-karg-u64 eng 5 ir)
+          (st/at-karg-u64 eng 6 am) (st/at-karg-u32 eng 7 M) (st/at-karg-u32 eng 8 H) (st/at-karg-f32 eng 9 eps)
+          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "k_fp8_add_rmsnorm_fwd_amax" M 1 1 256 1 1 0 s)))))
+
+  (def- launch-rmsnorm-bwd ((eng int) (pretrain bool) (dy int) (dres int) (x int) (ir int) (g int)
+                            (dx int) (rp int) (xno int) (dg int) (M i64) (H i64) (first-mb i64) (s int)) -> i64 !ffi
+    (let ((m1 (ffi-read-i64 eng (st/ENG_MOD1))))
+      (if pretrain
+        (progn
+          (st/at-karg-u64 eng 0 dy) (st/at-karg-u64 eng 1 dres) (st/at-karg-u64 eng 2 x)
+          (st/at-karg-u64 eng 3 ir) (st/at-karg-u64 eng 4 g) (st/at-karg-u64 eng 5 dx)
+          (st/at-karg-u64 eng 6 rp) (st/at-karg-u64 eng 7 xno)
+          (st/at-karg-u32 eng 8 M) (st/at-karg-u32 eng 9 H)
+          (let ((r0 (st/at-klaunch eng m1 "k_rmsnorm_bwd_add" (cu/AT_RMS_BWD_CTAS) 1 1 512 1 1 0 s)))
+            (if (not (fx= r0 0)) r0
+              (progn
+                (st/at-karg-u64 eng 0 rp) (st/at-karg-u64 eng 1 dg)
+                (st/at-karg-u32 eng 2 (cu/AT_RMS_BWD_CTAS)) (st/at-karg-u32 eng 3 H) (st/at-karg-u32 eng 4 first-mb)
+                (st/at-klaunch eng m1 "k_rmsnorm_bwd_reduce_gamma" (fx/ (fx+ H 255) 256) 1 1 256 1 1 0 s)))))
+        (progn
+          (st/at-karg-u64 eng 0 dy) (st/at-karg-u64 eng 1 dres) (st/at-karg-u64 eng 2 x)
+          (st/at-karg-u64 eng 3 ir) (st/at-karg-u64 eng 4 g) (st/at-karg-u64 eng 5 dx)
+          (st/at-karg-u64 eng 6 xno) (st/at-karg-u32 eng 7 M) (st/at-karg-u32 eng 8 H)
+          (st/at-klaunch eng m1 "k_rmsnorm_bwd_add_nogamma" M 1 1 256 1 1 0 s)))))
+
+  (def- launch-qkn-bwd ((eng int) (dq int) (dk int) (dv int) (qr int) (kr int) (iq int) (ik int)
+                        (gq int) (gk int) (qp int) (kp int) (dqkv int) (s int)) -> i64 !ffi
+    (st/at-karg-u64 eng 0 dq) (st/at-karg-u64 eng 1 dk) (st/at-karg-u64 eng 2 dv)
+    (st/at-karg-u64 eng 3 (st/at-persist-ptr eng (st/at-pl-u64 eng 64)))
+    (st/at-karg-u64 eng 4 (st/at-persist-ptr eng (st/at-pl-u64 eng 72)))
+    (st/at-karg-u64 eng 5 qr) (st/at-karg-u64 eng 6 kr) (st/at-karg-u64 eng 7 iq) (st/at-karg-u64 eng 8 ik)
+    (st/at-karg-u64 eng 9 gq) (st/at-karg-u64 eng 10 gk) (st/at-karg-u64 eng 11 qp) (st/at-karg-u64 eng 12 kp)
+    (st/at-karg-u32 eng 13 (st/at-cfg-i32 eng 44)) (st/at-karg-u64 eng 14 dqkv)
+    (st/at-karg-u32 eng 15 (st/at-cfg-i32 eng 56)) (st/at-karg-u32 eng 16 (st/at-cfg-i32 eng 60))
+    (st/at-karg-u32 eng 17 (st/at-cfg-i32 eng 28)) (st/at-karg-u32 eng 18 (st/at-cfg-i32 eng 32))
+    (st/at-karg-u32 eng 19 (st/at-cfg-i32 eng 36))
+    (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_rope_bwd_qknorm_pack" (cu/AT_RMS_BWD_CTAS) 1 1 128 1 1 0 s))
+
+  ;; Helper: run either FP8 or BF16 forward linear Y[M,N] = X[M,K] @ W[N,K]^T.
+  (def- fwd-linear ((eng int) (fp8 bool) (l i64) (pidx i64) (fp8-off i64) (slot i64) (red-amax bool)
+                    (X int) (W int) (Y int) (M i64) (N i64) (K i64) (s int)) -> i64 !ffi
+    (if (not fp8)
+      (gm/at-lt-run-rowmajor eng M N K 0 X K 1 W K Y N 0 1.0 0.0 s)
+      (let* ((fa (st/at-fp8-work-buf eng 0))
+             (am (st/at-fp8-scratch-amax eng slot))
+             (iv (st/at-fp8-scratch-inv-scale eng slot))
+             (r0 (if red-amax (su/at-fp8-reduce-amax eng X am (fx* M K) s) 0))
+             (r1 (if (fx= r0 0) (su/at-fp8-quant-1d eng nil X fa am iv (st/at-optim-state-ptr eng) (fx* M K) s) r0)))
+        (if (not (fx= r1 0)) r1
+          (gm/at-lt-run-fp8-tn eng M N K 0 fa iv (st/at-w-fp8-layer eng l fp8-off) (st/at-fp8-w-inv-scale eng l pidx)
+                               Y 0 1.0 0.0 1 s)))))
+
+  ;; ============================================================================
+  ;; Single Transformer Layer Forward
+  ;; ============================================================================
+  (def- emit-layer-fwd ((eng int) (l i64) (xin int) (xout int) (lora bool) (save-c bool)
+                        (skip-n1 bool) (ng1 int) (nxn1 int) (ninv1 int) (s int)) -> i64 !ffi
+    (let* ((M (st/at-mo-u64 eng 216))
+           (H (st/at-cfg-i32 eng 20))
+           (I (st/at-cfg-i32 eng 24))
+           (nh (st/at-cfg-i32 eng 28))
+           (nkv (st/at-cfg-i32 eng 32))
+           (Dh (st/at-cfg-i32 eng 36))
+           (qd (st/at-mo-u64 eng 224))
+           (kvd (st/at-mo-u64 eng 232))
+           (qkvd (st/at-mo-u64 eng 240))
+           (r (st/at-cfg-i32 eng 80))
+           (lsc (if (fx> r 0) (/ (st/at-cfg-f32 eng 108) (f64 r)) 0.0))
+           (eps (st/at-cfg-f32 eng 112))
+           (qkn (not (fx= (st/at-cfg-i32 eng 44) 0)))
+           (fp8 (not (fx= (st/at-cfg-i32 eng 96) 0)))
+           (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+           (m3 (ffi-read-i64 eng (st/ENG_MOD3)))
+           (wm (st/at-w-model-bf16 eng))
+           (l2b (fx+ (st/at-mo-u64 eng 56) (fx* l (st/at-mo-u64 eng 48))))
+           (l1b (fx+ (st/at-mo-u64 eng 64) (fx* l (st/at-mo-u64 eng 104))))
+           (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2)))
+           (wo (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 2)))
+           (wgu (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 2)))
+           (wdown (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 40)) 2)))
+           (g1 (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 72)) 2)))
+           (g2 (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 80)) 2)))
+           (gqn (if qkn (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 88)) 2)) 0))
+           (gkn (if qkn (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 96)) 2)) 0))
+           (wl (if lora (st/at-w-train-bf16 eng) 0))
+           (llb (fx* l (st/at-mo-u64 eng 120)))
+           (cb (if save-c (st/at-ckpt-layer-base eng l) 0))
+           (xn1 (st/at-lw-ptr eng (cu/AT_LW_X_NORM1)))
+           (xmid (if save-c (+ cb (st/at-cl-u64 eng 8)) (st/at-lw-ptr eng (cu/AT_LW_X_MID))))
+           (xn2 (st/at-lw-ptr eng (cu/AT_LW_X_NORM2)))
+           (inv1 (if save-c (+ cb (st/at-cl-u64 eng 16)) (st/at-lw-ptr eng (cu/AT_LW_INV_RMS1))))
+           (inv2 (if save-c (+ cb (st/at-cl-u64 eng 24)) (st/at-lw-ptr eng (cu/AT_LW_INV_RMS2))))
+           (qkv (if save-c (+ cb (st/at-cl-u64 eng 32)) (st/at-lw-ptr eng (cu/AT_LW_QKV))))
+           (ao (if save-c (+ cb (st/at-cl-u64 eng 40)) (st/at-lw-ptr eng (cu/AT_LW_ATTN_O))))
+           (fam (if save-c (+ cb (st/at-cl-u64 eng 48)) (st/at-lw-ptr eng (cu/AT_LW_FA_M))))
+           (fal (if save-c (+ cb (st/at-cl-u64 eng 56)) (st/at-lw-ptr eng (cu/AT_LW_FA_LOGL))))
+           (gu (if save-c (+ cb (st/at-cl-u64 eng 64)) (st/at-lw-ptr eng (cu/AT_LW_GU))))
+           (act (st/at-lw-ptr eng (cu/AT_LW_ACT)))
+           (ap (st/at-lw-ptr eng (cu/AT_LW_ATTN_PROJ)))
+           (mp (st/at-lw-ptr eng (cu/AT_LW_MLP_PROJ)))
+           (qraw (if qkn (if save-c (+ cb (st/at-cl-u64 eng 72)) (st/at-lw-ptr eng (cu/AT_LW_Q_RAW))) 0))
+           (kraw (if qkn (if save-c (+ cb (st/at-cl-u64 eng 80)) (st/at-lw-ptr eng (cu/AT_LW_K_RAW))) 0))
+           (invq (if qkn (if save-c (+ cb (st/at-cl-u64 eng 88)) (st/at-lw-ptr eng (cu/AT_LW_INV_Q))) 0))
+           (invk (if qkn (if save-c (+ cb (st/at-cl-u64 eng 96)) (st/at-lw-ptr eng (cu/AT_LW_INV_K))) 0))
+           (uqkv (if lora (if save-c (+ cb (st/at-cl-u64 eng 104)) (st/at-lw-ptr eng (cu/AT_LW_U_QKV))) 0))
+           (uo (if lora (if save-c (+ cb (st/at-cl-u64 eng 112)) (st/at-lw-ptr eng (cu/AT_LW_U_O))) 0))
+           (ugu (if lora (if save-c (+ cb (st/at-cl-u64 eng 120)) (st/at-lw-ptr eng (cu/AT_LW_U_GU))) 0))
+           (udn (if lora (if save-c (+ cb (st/at-cl-u64 eng 128)) (st/at-lw-ptr eng (cu/AT_LW_U_DOWN))) 0))
+           (xn1-sl (if (fx= (fxand l 1) 1) (cu/AT_FP8_SLOT_XNORM1_1) (cu/AT_FP8_SLOT_XNORM1_0)))
+           (nxn1-sl (if (fx= (fxand (fx+ l 1) 1) 1) (cu/AT_FP8_SLOT_XNORM1_1) (cu/AT_FP8_SLOT_XNORM1_0)))
+           ;; 1. RMSNorm 1
+           (e0
+             (cond
+               (skip-n1 0)
+               (fp8
+                (launch-fp8-rmsnorm eng xin g1 xn1 inv1 (st/at-fp8-scratch-amax eng xn1-sl) M H eps s))
+               (t (launch-rmsnorm eng xin g1 xn1 inv1 0 M H eps 0 s))))
+           ;; 2. QKV base + LoRA
+           (e1 (if (fx= e0 0) (fwd-linear eng fp8 l 0 (st/at-mo-u64 eng 264) xn1-sl nil xn1 wqkv qkv M qkvd H s) e0))
+           (e2 (if (and (fx= e1 0) lora)
+                 (let* ((a0 (gm/at-lt-run-rowmajor eng M (fx* 3 r) H 0 xn1 H 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 128)) 2)) H uqkv (fx* 3 r) 0 1.0 0.0 s))
+                        (a1 (if (fx= a0 0) (gm/at-lt-run-rowmajor eng M qd r 0 uqkv (fx* 3 r) 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 136)) 2)) r qkv qkvd 0 lsc 1.0 s) a0))
+                        (a2 (if (fx= a1 0) (gm/at-lt-run-rowmajor eng M kvd r 0 (+ uqkv (fx* r 2)) (fx* 3 r) 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 144)) 2)) r (+ qkv (fx* qd 2)) qkvd 0 lsc 1.0 s) a1)))
+                   (if (fx= a2 0) (gm/at-lt-run-rowmajor eng M kvd r 0 (+ uqkv (fx* (fx* 2 r) 2)) (fx* 3 r) 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 152)) 2)) r (+ qkv (fx* (fx+ qd kvd) 2)) qkvd 0 lsc 1.0 s) a2))
+                 e1))
+           ;; 3. Optional QK-Norm
+           (e3 (if (and (fx= e2 0) qkn)
+                 (progn
+                   (st/at-karg-u64 eng 0 qkv) (st/at-karg-u64 eng 1 gqn) (st/at-karg-u64 eng 2 gkn)
+                   (st/at-karg-u64 eng 3 qraw) (st/at-karg-u64 eng 4 kraw) (st/at-karg-u64 eng 5 invq) (st/at-karg-u64 eng 6 invk)
+                   (st/at-karg-u32 eng 7 M) (st/at-karg-u32 eng 8 nh) (st/at-karg-u32 eng 9 nkv) (st/at-karg-u32 eng 10 Dh) (st/at-karg-f32 eng 11 eps)
+                   (st/at-klaunch eng m1 "k_qknorm_fwd" (fx* M (fx+ nh nkv)) 1 1 128 1 1 0 s))
+                 e2))
+           ;; 4. RoPE in-place
+           (e4 (if (fx= e3 0)
+                 (progn
+                   (st/at-karg-u64 eng 0 qkv)
+                   (st/at-karg-u64 eng 1 (st/at-persist-ptr eng (st/at-pl-u64 eng 64)))
+                   (st/at-karg-u64 eng 2 (st/at-persist-ptr eng (st/at-pl-u64 eng 72)))
+                   (st/at-karg-u32 eng 3 (st/at-cfg-i32 eng 56)) (st/at-karg-u32 eng 4 (st/at-cfg-i32 eng 60))
+                   (st/at-karg-u32 eng 5 nh) (st/at-karg-u32 eng 6 nkv) (st/at-karg-u32 eng 7 Dh)
+                   (st/at-klaunch eng m1 "k_rope_inplace" M 1 1 256 1 1 0 s))
+                 e3))
+           ;; 5. FlashAttention-2/3 Forward
+           (e5 (if (fx= e4 0) (su/at-fa-launch-fwd eng qkv ao fam fal (st/at-cfg-i32 eng 56) (st/at-cfg-i32 eng 60) nh nkv Dh s) e4))
+           ;; 6. O proj base + LoRA
+           (e6 (if (fx= e5 0) (fwd-linear eng fp8 l 1 (st/at-mo-u64 eng 272) (cu/AT_FP8_SLOT_ATTN_O) t ao wo ap M H qd s) e5))
+           (e7 (if (and (fx= e6 0) lora)
+                 (let ((a0 (gm/at-lt-run-rowmajor eng M r qd 0 ao qd 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 160)) 2)) qd uo r 0 1.0 0.0 s)))
+                   (if (fx= a0 0) (gm/at-lt-run-rowmajor eng M H r 0 uo r 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 168)) 2)) r ap H 0 lsc 1.0 s) a0))
+                 e6))
+           ;; 7. Residual + RMSNorm 2
+           (e8 (if (fx= e7 0)
+                 (if fp8 (launch-fp8-add-rmsnorm eng xin ap g2 xmid xn2 inv2 (st/at-fp8-scratch-amax eng (cu/AT_FP8_SLOT_XNORM2)) M H eps s)
+                   (launch-add-rmsnorm eng xin ap g2 xmid xn2 inv2 M H eps s))
+                 e7))
+           ;; 8. Gate/Up proj base + LoRA
+           (e9 (if (fx= e8 0) (fwd-linear eng fp8 l 2 (st/at-mo-u64 eng 280) (cu/AT_FP8_SLOT_XNORM2) nil xn2 wgu gu M (fx* 2 I) H s) e8))
+           (e10 (if (and (fx= e9 0) lora)
+                  (let* ((a0 (gm/at-lt-run-rowmajor eng M (fx* 2 r) H 0 xn2 H 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 176)) 2)) H ugu (fx* 2 r) 0 1.0 0.0 s))
+                         (a1 (if (fx= a0 0) (gm/at-lt-run-rowmajor eng M I r 0 ugu (fx* 2 r) 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 184)) 2)) r gu (fx* 2 I) 0 lsc 1.0 s) a0)))
+                    (if (fx= a1 0) (gm/at-lt-run-rowmajor eng M I r 0 (+ ugu (fx* r 2)) (fx* 2 r) 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 192)) 2)) r (+ gu (fx* I 2)) (fx* 2 I) 0 lsc 1.0 s) a1))
+                  e9))
+           ;; 9. SwiGLU
+           (sw-gy (fx/ (fx+ (fx/ I 8) 255) 256))
+           (e11 (if (and (fx= e10 0) (or (not (= xout 0)) lora))
+                  (if (and fp8 (not (= xout 0)))
+                    (let* ((am (st/at-fp8-scratch-amax eng (cu/AT_FP8_SLOT_ACT)))
+                           (z0 (su/at-fp8-zero-f32 eng am 1 s)))
+                      (if (not (fx= z0 0)) z0
+                        (progn
+                          (st/at-karg-u64 eng 0 gu) (st/at-karg-u64 eng 1 act) (st/at-karg-u64 eng 2 am)
+                          (st/at-karg-u32 eng 3 M) (st/at-karg-u32 eng 4 I)
+                          (st/at-klaunch eng m3 "k_fp8_swiglu_fwd_amax" M sw-gy 1 256 1 1 0 s))))
+                    (progn
+                      (st/at-karg-u64 eng 0 gu) (st/at-karg-u64 eng 1 act)
+                      (st/at-karg-u32 eng 2 M) (st/at-karg-u32 eng 3 I)
+                      (st/at-klaunch eng m1 "k_swiglu_fwd" M sw-gy 1 256 1 1 0 s)))
+                  e10)))
+      ;; 10 & 11. Down proj + Residual (or recompute LoRA u_down only)
+      (cond
+        ((not (fx= e11 0)) e11)
+        ((not (= xout 0))
+         (let* ((e12 (fwd-linear eng fp8 l 3 (st/at-mo-u64 eng 288) (cu/AT_FP8_SLOT_ACT) nil act wdown mp M H I s))
+                (e13 (if (and (fx= e12 0) lora)
+                       (let ((a0 (gm/at-lt-run-rowmajor eng M r I 0 act I 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 200)) 2)) I udn r 0 1.0 0.0 s)))
+                         (if (fx= a0 0) (gm/at-lt-run-rowmajor eng M H r 0 udn r 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 208)) 2)) r mp H 0 lsc 1.0 s) a0))
+                       e12)))
+           (cond
+             ((not (fx= e13 0)) e13)
+             ((not (= ng1 0))
+              (if fp8 (launch-fp8-add-rmsnorm eng xmid mp ng1 xout nxn1 ninv1 (st/at-fp8-scratch-amax eng nxn1-sl) M H eps s)
+                (launch-add-rmsnorm eng xmid mp ng1 xout nxn1 ninv1 M H eps s)))
+             (t
+              (let ((mh (fx* M H)))
+                (st/at-karg-u64 eng 0 xmid) (st/at-karg-u64 eng 1 mp) (st/at-karg-u64 eng 2 xout) (st/at-karg-u64 eng 3 mh)
+                (st/at-klaunch eng m1 "k_add_bf16" (fx/ (fx+ (fx/ (fx+ mh 7) 8) 255) 256) 1 1 256 1 1 0 s))))))
+        (lora
+         (gm/at-lt-run-rowmajor eng M r I 0 act I 1 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 200)) 2)) I udn r 0 1.0 0.0 s))
+        (t 0))))
+
+  ;; Helper: FP8/BF16 backward dX for linear (prepares fp8_b transposed E5M2 if pretrain & fp8).
+  (def- bwd-linear-dx ((eng int) (fp8 bool) (pretrain bool) (l i64) (pidx i64) (fp8-off i64)
+                       (slot i64) (red-amax bool) (dY int) (W int) (dX int) (M i64) (N i64) (K i64) (s int)) -> i64 !ffi
+    (if (not fp8)
+      (gm/at-lt-run-rowmajor eng M K N 0 dY N 0 W K dX K 0 1.0 0.0 s)
+      (let* ((fa (st/at-fp8-work-buf eng 0)) (fb (st/at-fp8-work-buf eng 1))
+             (am (st/at-fp8-scratch-amax eng slot)) (iv (st/at-fp8-scratch-inv-scale eng slot))
+             (stp (st/at-optim-state-ptr eng))
+             (r0 (if red-amax (su/at-fp8-reduce-amax eng dY am (fx* M N) s) 0))
+             (r1 (if (fx= r0 0)
+                   (if pretrain (su/at-fp8-transpose-quant eng t t dY fa fb am iv stp M N s)
+                     (su/at-fp8-quant-1d eng t dY fa am iv stp (fx* M N) s))
+                   r0)))
+        (if (not (fx= r1 0)) r1
+          (gm/at-lt-run-fp8-tn eng M K N 1 fa iv (st/at-w-fp8-t-layer eng l fp8-off) (st/at-fp8-w-inv-scale eng l pidx)
+                               dX 0 1.0 0.0 0 s)))))
+
+  ;; Helper: FP8/BF16 backward dW for pretrain linear dW[N,K] += dY[M,N]^T @ X[M,K] (fp8_b already holds dY^T).
+  (def- bwd-linear-dw ((eng int) (fp8 bool) (dy-slot i64) (x-slot i64) (red-x bool)
+                       (dY int) (X int) (dW int) (M i64) (N i64) (K i64) (beta f64) (s int)) -> i64 !ffi
+    (if (not fp8)
+      (gm/at-lt-run-rowmajor eng N K M 1 dY N 0 X K dW K 1 1.0 beta s)
+      (let* ((fb (st/at-fp8-work-buf eng 1)) (fc (st/at-fp8-work-buf eng 2))
+             (amx (st/at-fp8-scratch-amax eng x-slot)) (ivx (st/at-fp8-scratch-inv-scale eng x-slot))
+             (ivy (st/at-fp8-scratch-inv-scale eng dy-slot))
+             (r0 (if red-x (su/at-fp8-reduce-amax eng X amx (fx* M K) s) 0))
+             (r1 (if (fx= r0 0) (su/at-fp8-transpose-quant eng nil nil X 0 fc amx ivx (st/at-optim-state-ptr eng) M K s) r0)))
+        (if (not (fx= r1 0)) r1
+          (gm/at-lt-run-fp8-tn eng N K M 1 fb ivy fc ivx dW 1 1.0 beta 0 s)))))
+
+  ;; ============================================================================
+  ;; Single Transformer Layer Backward (split cleanly into MLP + Attention phases)
+  ;; ============================================================================
+  (def- emit-layer-bwd-mlp ((eng int) (l i64) (first-mb i64) (s int)) -> i64 !ffi
+    (let* ((M (st/at-mo-u64 eng 216)) (H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
+           (r (st/at-cfg-i32 eng 80)) (lsc (if (fx> r 0) (/ (st/at-cfg-f32 eng 108) (f64 r)) 0.0))
+           (pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))) (lora (not pretrain))
+           (ckpt-f (fx= (st/at-cfg-i32 eng 84) (cu/AT_CKPT_FULL_LAYER)))
+           (fp8 (not (fx= (st/at-cfg-i32 eng 96) 0))) (dwb (if (not (fx= first-mb 0)) 0.0 1.0))
+           (m1 (ffi-read-i64 eng (st/ENG_MOD1))) (m3 (ffi-read-i64 eng (st/ENG_MOD3)))
+           (wm (st/at-w-model-bf16 eng)) (grad (st/at-grad-f32 eng))
+           (l2b (fx+ (st/at-mo-u64 eng 56) (fx* l (st/at-mo-u64 eng 48))))
+           (l1b (fx+ (st/at-mo-u64 eng 64) (fx* l (st/at-mo-u64 eng 104))))
+           (wgu (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 2)))
+           (wdown (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 40)) 2)))
+           (g2 (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 80)) 2)))
+           (wl (if lora (st/at-w-train-bf16 eng) 0)) (llb (fx* l (st/at-mo-u64 eng 120)))
+           (cb (st/at-ckpt-layer-base eng l))
+           (xmid (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_X_MID)) (+ cb (st/at-cl-u64 eng 8))))
+           (inv2 (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_INV_RMS2)) (+ cb (st/at-cl-u64 eng 24))))
+           (gu (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_GU)) (+ cb (st/at-cl-u64 eng 64))))
+           (ugu (if lora (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_U_GU)) (+ cb (st/at-cl-u64 eng 120))) 0))
+           (udn (if lora (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_U_DOWN)) (+ cb (st/at-cl-u64 eng 128))) 0))
+           (dxa (st/at-persist-ptr eng (st/at-pl-u64 eng 24))) (dxb (st/at-persist-ptr eng (st/at-pl-u64 eng 32)))
+           (xn2 (st/at-lw-ptr eng (cu/AT_LW_X_NORM2))) (act (st/at-lw-ptr eng (cu/AT_LW_ACT)))
+           (dact (st/at-lw-ptr eng (cu/AT_LW_D_ACT))) (dgu (st/at-lw-ptr eng (cu/AT_LW_DGU)))
+           (dxn (st/at-lw-ptr eng (cu/AT_LW_D_XNORM))) (ldu (if lora (st/at-lw-ptr eng (cu/AT_LW_LORA_DU)) 0))
+           (rp (st/at-lw-ptr eng (cu/AT_LW_RMS_PART))) (sw-gy (fx/ (fx+ (fx/ I 8) 255) 256))
+           ;; B1a: W_down dX + LoRA
+           (e0 (bwd-linear-dx eng fp8 pretrain l 3 (st/at-mo-u64 eng 288) (cu/AT_FP8_SLOT_DY_DOWN) t dxa wdown dact M H I s))
+           (e1 (if (and (fx= e0 0) lora)
+                 (let* ((a0 (gm/at-lt-run-rowmajor eng H r M 1 dxa H 0 udn r (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 208)) 4)) r 1 lsc dwb s))
+                        (a1 (if (fx= a0 0) (gm/at-lt-run-rowmajor eng M r H 0 dxa H 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 208)) 2)) r ldu r 0 lsc 0.0 s) a0)))
+                   (if (fx= a1 0) (gm/at-lt-run-rowmajor eng M I r 0 ldu r 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 200)) 2)) I dact I 0 1.0 1.0 s) a1))
+                 e0))
+           ;; B2: SwiGLU bwd + optional act reconstruction
+           (need-act (or (not ckpt-f) pretrain))
+           (e2 (if (fx= e1 0)
+                 (if fp8
+                   (let* ((z0 (su/at-fp8-zero-f32 eng (st/at-fp8-scratch-amax eng (cu/AT_FP8_SLOT_DY_GU)) 1 s))
+                          (z1 (if (and (fx= z0 0) pretrain) (su/at-fp8-zero-f32 eng (st/at-fp8-scratch-amax eng (cu/AT_FP8_SLOT_ACT)) 1 s) z0)))
+                     (if (not (fx= z1 0)) z1
+                       (progn
+                         (st/at-karg-u64 eng 0 gu) (st/at-karg-u64 eng 1 dact) (st/at-karg-u64 eng 2 dgu)
+                         (st/at-karg-u64 eng 3 (if need-act act 0))
+                         (st/at-karg-u64 eng 4 (st/at-fp8-scratch-amax eng (cu/AT_FP8_SLOT_DY_GU)))
+                         (st/at-karg-u64 eng 5 (if pretrain (st/at-fp8-scratch-amax eng (cu/AT_FP8_SLOT_ACT)) 0))
+                         (st/at-karg-u32 eng 6 M) (st/at-karg-u32 eng 7 I)
+                         (st/at-klaunch eng m3 "k_fp8_swiglu_bwd_amax" M sw-gy 1 256 1 1 0 s))))
+                   (progn
+                     (st/at-karg-u64 eng 0 gu) (st/at-karg-u64 eng 1 dact) (st/at-karg-u64 eng 2 dgu)
+                     (st/at-karg-u64 eng 3 (if need-act act 0)) (st/at-karg-u32 eng 4 M) (st/at-karg-u32 eng 5 I)
+                     (st/at-klaunch eng m1 "k_swiglu_bwd" M sw-gy 1 256 1 1 0 s)))
+                 e1))
+           ;; B1b: W_down / LoRA A_down dW
+           (e3 (if (fx= e2 0)
+                 (if pretrain
+                   (bwd-linear-dw eng fp8 (cu/AT_FP8_SLOT_DY_DOWN) (cu/AT_FP8_SLOT_ACT) nil dxa act (+ grad (fx* (fx+ l2b (st/at-mo-u64 eng 40)) 4)) M H I dwb s)
+                   (gm/at-lt-run-rowmajor eng r I M 1 ldu r 0 act I (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 200)) 4)) I 1 1.0 dwb s))
+                 e2))
+           ;; B3a: W_gu dX + LoRA
+           (e4 (if (fx= e3 0) (bwd-linear-dx eng fp8 pretrain l 2 (st/at-mo-u64 eng 280) (cu/AT_FP8_SLOT_DY_GU) nil dgu wgu dxn M (fx* 2 I) H s) e3))
+           (e5 (if (and (fx= e4 0) lora)
+                 (let* ((a0 (gm/at-lt-run-rowmajor eng I r M 1 dgu (fx* 2 I) 0 ugu (fx* 2 r) (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 184)) 4)) r 1 lsc dwb s))
+                        (a1 (if (fx= a0 0) (gm/at-lt-run-rowmajor eng I r M 1 (+ dgu (fx* I 2)) (fx* 2 I) 0 (+ ugu (fx* r 2)) (fx* 2 r) (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 192)) 4)) r 1 lsc dwb s) a0))
+                        (a2 (if (fx= a1 0) (gm/at-lt-run-rowmajor eng M r I 0 dgu (fx* 2 I) 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 184)) 2)) r ldu (fx* 2 r) 0 lsc 0.0 s) a1))
+                        (a3 (if (fx= a2 0) (gm/at-lt-run-rowmajor eng M r I 0 (+ dgu (fx* I 2)) (fx* 2 I) 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 192)) 2)) r (+ ldu (fx* r 2)) (fx* 2 r) 0 lsc 0.0 s) a2)))
+                   (if (fx= a3 0) (gm/at-lt-run-rowmajor eng M H (fx* 2 r) 0 ldu (fx* 2 r) 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 176)) 2)) H dxn H 0 1.0 1.0 s) a3))
+                 e4))
+           ;; B4: RMSNorm 2 bwd + Residual Fork 2 -> dx_buf_b
+           (e6 (if (fx= e5 0) (launch-rmsnorm-bwd eng pretrain dxn dxa xmid inv2 g2 dxb rp (if ckpt-f 0 xn2) (+ grad (fx* (fx+ l1b (st/at-mo-u64 eng 80)) 4)) M H first-mb s) e5)))
+      ;; B3b: W_gu / LoRA A_gu dW
+      (cond
+        ((not (fx= e6 0)) e6)
+        (pretrain
+         (bwd-linear-dw eng fp8 (cu/AT_FP8_SLOT_DY_GU) (cu/AT_FP8_SLOT_XNORM2) (not ckpt-f) dgu xn2 (+ grad (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 4)) M (fx* 2 I) H dwb s))
+        (t
+         (gm/at-lt-run-rowmajor eng (fx* 2 r) H M 1 ldu (fx* 2 r) 0 xn2 H (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 176)) 4)) H 1 1.0 dwb s)))))
+
+  (def- emit-layer-bwd-attn ((eng int) (l i64) (first-mb i64) (s int)) -> i64 !ffi
+    (let* ((M (st/at-mo-u64 eng 216)) (H (st/at-cfg-i32 eng 20))
+           (nh (st/at-cfg-i32 eng 28)) (nkv (st/at-cfg-i32 eng 32)) (Dh (st/at-cfg-i32 eng 36))
+           (qd (st/at-mo-u64 eng 224)) (kvd (st/at-mo-u64 eng 232)) (qkvd (st/at-mo-u64 eng 240))
+           (r (st/at-cfg-i32 eng 80)) (lsc (if (fx> r 0) (/ (st/at-cfg-f32 eng 108) (f64 r)) 0.0))
+           (pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))) (lora (not pretrain))
+           (qkn (not (fx= (st/at-cfg-i32 eng 44) 0))) (ckpt-f (fx= (st/at-cfg-i32 eng 84) (cu/AT_CKPT_FULL_LAYER)))
+           (fp8 (not (fx= (st/at-cfg-i32 eng 96) 0))) (dwb (if (not (fx= first-mb 0)) 0.0 1.0))
+           (m1 (ffi-read-i64 eng (st/ENG_MOD1))) (wm (st/at-w-model-bf16 eng)) (grad (st/at-grad-f32 eng))
+           (l2b (fx+ (st/at-mo-u64 eng 56) (fx* l (st/at-mo-u64 eng 48))))
+           (l1b (fx+ (st/at-mo-u64 eng 64) (fx* l (st/at-mo-u64 eng 104))))
+           (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2))) (wo (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 2)))
+           (g1 (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 72)) 2)))
+           (gqn (if qkn (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 88)) 2)) 0))
+           (gkn (if qkn (+ wm (fx* (fx+ l1b (st/at-mo-u64 eng 96)) 2)) 0))
+           (wl (if lora (st/at-w-train-bf16 eng) 0)) (llb (fx* l (st/at-mo-u64 eng 120)))
+           (cb (st/at-ckpt-layer-base eng l)) (xin (+ cb (st/at-cl-u64 eng 0)))
+           (inv1 (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_INV_RMS1)) (+ cb (st/at-cl-u64 eng 16))))
+           (qkv (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_QKV)) (+ cb (st/at-cl-u64 eng 32))))
+           (ao (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_ATTN_O)) (+ cb (st/at-cl-u64 eng 40))))
+           (fam (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_FA_M)) (+ cb (st/at-cl-u64 eng 48))))
+           (fal (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_FA_LOGL)) (+ cb (st/at-cl-u64 eng 56))))
+           (qraw (if qkn (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_Q_RAW)) (+ cb (st/at-cl-u64 eng 72))) 0))
+           (kraw (if qkn (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_K_RAW)) (+ cb (st/at-cl-u64 eng 80))) 0))
+           (invq (if qkn (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_INV_Q)) (+ cb (st/at-cl-u64 eng 88))) 0))
+           (invk (if qkn (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_INV_K)) (+ cb (st/at-cl-u64 eng 96))) 0))
+           (uqkv (if lora (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_U_QKV)) (+ cb (st/at-cl-u64 eng 104))) 0))
+           (uo (if lora (if ckpt-f (st/at-lw-ptr eng (cu/AT_LW_U_O)) (+ cb (st/at-cl-u64 eng 112))) 0))
+           (dxa (st/at-persist-ptr eng (st/at-pl-u64 eng 24))) (dxb (st/at-persist-ptr eng (st/at-pl-u64 eng 32)))
+           (xn1 (st/at-lw-ptr eng (cu/AT_LW_X_NORM1))) (dxn (st/at-lw-ptr eng (cu/AT_LW_D_XNORM)))
+           (dao (st/at-lw-ptr eng (cu/AT_LW_D_ATTN_O))) (dqkv (st/at-lw-ptr eng (cu/AT_LW_DQKV)))
+           (ldu (if lora (st/at-lw-ptr eng (cu/AT_LW_LORA_DU)) 0))
+           (fad (st/at-lw-ptr eng (cu/AT_LW_FA_DELTA))) (dqa (st/at-lw-ptr eng (cu/AT_LW_DQ_ACC)))
+           (dka (st/at-lw-ptr eng (cu/AT_LW_DK_ACC))) (dva (st/at-lw-ptr eng (cu/AT_LW_DV_ACC)))
+           (rp (st/at-lw-ptr eng (cu/AT_LW_RMS_PART)))
+           (xn1-sl (if (fx= (fxand l 1) 1) (cu/AT_FP8_SLOT_XNORM1_1) (cu/AT_FP8_SLOT_XNORM1_0)))
+           ;; B5: W_o bwd (dx_buf_b -> d_attn_o)
+           (e8 (bwd-linear-dx eng fp8 pretrain l 1 (st/at-mo-u64 eng 272) (cu/AT_FP8_SLOT_DY_O) t dxb wo dao M H qd s))
+           (e9 (if (fx= e8 0)
+                 (if pretrain
+                   (bwd-linear-dw eng fp8 (cu/AT_FP8_SLOT_DY_O) (cu/AT_FP8_SLOT_ATTN_O) (not ckpt-f) dxb ao (+ grad (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 4)) M H qd dwb s)
+                   (let* ((a0 (gm/at-lt-run-rowmajor eng H r M 1 dxb H 0 uo r (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 168)) 4)) r 1 lsc dwb s))
+                          (a1 (if (fx= a0 0) (gm/at-lt-run-rowmajor eng M r H 0 dxb H 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 168)) 2)) r ldu r 0 lsc 0.0 s) a0))
+                          (a2 (if (fx= a1 0) (gm/at-lt-run-rowmajor eng r qd M 1 ldu r 0 ao qd (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 160)) 4)) qd 1 1.0 dwb s) a1)))
+                     (if (fx= a2 0) (gm/at-lt-run-rowmajor eng M qd r 0 ldu r 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 160)) 2)) qd dao qd 0 1.0 1.0 s) a2)))
+                 e8))
+           ;; B6: FlashAttention-2/3 Backward
+           (e10 (if (fx= e9 0) (su/at-fa-launch-bwd eng qkv ao dao fam fal fad dqa dka dva (st/at-cfg-i32 eng 56) (st/at-cfg-i32 eng 60) nh nkv Dh (st/at-cfg-i32 eng 92) s) e9))
+           ;; B7: RoPE bwd + optional QK-Norm bwd + dQKV pack
+           (e11
+             (if (fx= e10 0)
+               (if (not qkn)
+                 (progn
+                   (st/at-karg-u64 eng 0 dqa) (st/at-karg-u64 eng 1 dka) (st/at-karg-u64 eng 2 dva)
+                   (st/at-karg-u64 eng 3 (st/at-persist-ptr eng (st/at-pl-u64 eng 64)))
+                   (st/at-karg-u64 eng 4 (st/at-persist-ptr eng (st/at-pl-u64 eng 72)))
+                   (st/at-karg-u64 eng 5 dqkv)
+                   (st/at-karg-u32 eng 6 (st/at-cfg-i32 eng 56)) (st/at-karg-u32 eng 7 (st/at-cfg-i32 eng 60))
+                   (st/at-karg-u32 eng 8 nh) (st/at-karg-u32 eng 9 nkv) (st/at-karg-u32 eng 10 Dh)
+                   (st/at-klaunch eng m1 "k_rope_bwd_pack_fast" M 1 1 256 1 1 0 s))
+                 (let* ((koff (fx* (fx* (cu/AT_RMS_BWD_CTAS) Dh) 4))
+                        (fit-both (fx<= (fx* 2 Dh) H))
+                        (qnp (if pretrain rp 0)) (knp (if (and pretrain fit-both) (+ rp koff) 0))
+                        (r0 (launch-qkn-bwd eng dqa dka dva qraw kraw invq invk gqn gkn qnp knp dqkv s)))
+                   (if (or (not (fx= r0 0)) (not pretrain)) r0
+                     (progn
+                       (st/at-karg-u64 eng 0 rp) (st/at-karg-u64 eng 1 (+ grad (fx* (fx+ l1b (st/at-mo-u64 eng 88)) 4)))
+                       (st/at-karg-u32 eng 2 (cu/AT_RMS_BWD_CTAS)) (st/at-karg-u32 eng 3 Dh) (st/at-karg-u32 eng 4 first-mb)
+                       (let ((r1 (st/at-klaunch eng m1 "k_rmsnorm_bwd_reduce_gamma" (fx/ (fx+ Dh 255) 256) 1 1 256 1 1 0 s)))
+                         (cond
+                           ((not (fx= r1 0)) r1)
+                           (fit-both
+                            (progn
+                              (st/at-karg-u64 eng 0 (+ rp koff)) (st/at-karg-u64 eng 1 (+ grad (fx* (fx+ l1b (st/at-mo-u64 eng 96)) 4)))
+                              (st/at-karg-u32 eng 2 (cu/AT_RMS_BWD_CTAS)) (st/at-karg-u32 eng 3 Dh) (st/at-karg-u32 eng 4 first-mb)
+                              (st/at-klaunch eng m1 "k_rmsnorm_bwd_reduce_gamma" (fx/ (fx+ Dh 255) 256) 1 1 256 1 1 0 s)))
+                           (t
+                            (let ((r2 (launch-qkn-bwd eng dqa dka dva qraw kraw invq invk gqn gkn 0 rp dqkv s)))
+                              (if (not (fx= r2 0)) r2
+                                (progn
+                                  (st/at-karg-u64 eng 0 rp) (st/at-karg-u64 eng 1 (+ grad (fx* (fx+ l1b (st/at-mo-u64 eng 96)) 4)))
+                                  (st/at-karg-u32 eng 2 (cu/AT_RMS_BWD_CTAS)) (st/at-karg-u32 eng 3 Dh) (st/at-karg-u32 eng 4 first-mb)
+                                  (st/at-klaunch eng m1 "k_rmsnorm_bwd_reduce_gamma" (fx/ (fx+ Dh 255) 256) 1 1 256 1 1 0 s)))))))))))
+               e10))
+           ;; B8a: W_qkv dX + LoRA
+           (e12 (if (fx= e11 0) (bwd-linear-dx eng fp8 pretrain l 0 (st/at-mo-u64 eng 264) (cu/AT_FP8_SLOT_DY_QKV) t dqkv wqkv dxn M qkvd H s) e11))
+           (e13 (if (and (fx= e12 0) lora)
+                  (let* ((a0 (gm/at-lt-run-rowmajor eng qd r M 1 dqkv qkvd 0 uqkv (fx* 3 r) (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 136)) 4)) r 1 lsc dwb s))
+                         (a1 (if (fx= a0 0) (gm/at-lt-run-rowmajor eng kvd r M 1 (+ dqkv (fx* qd 2)) qkvd 0 (+ uqkv (fx* r 2)) (fx* 3 r) (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 144)) 4)) r 1 lsc dwb s) a0))
+                         (a2 (if (fx= a1 0) (gm/at-lt-run-rowmajor eng kvd r M 1 (+ dqkv (fx* (fx+ qd kvd) 2)) qkvd 0 (+ uqkv (fx* (fx* 2 r) 2)) (fx* 3 r) (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 152)) 4)) r 1 lsc dwb s) a1))
+                         (a3 (if (fx= a2 0) (gm/at-lt-run-rowmajor eng M r qd 0 dqkv qkvd 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 136)) 2)) r ldu (fx* 3 r) 0 lsc 0.0 s) a2))
+                         (a4 (if (fx= a3 0) (gm/at-lt-run-rowmajor eng M r kvd 0 (+ dqkv (fx* qd 2)) qkvd 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 144)) 2)) r (+ ldu (fx* r 2)) (fx* 3 r) 0 lsc 0.0 s) a3))
+                         (a5 (if (fx= a4 0) (gm/at-lt-run-rowmajor eng M r kvd 0 (+ dqkv (fx* (fx+ qd kvd) 2)) qkvd 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 152)) 2)) r (+ ldu (fx* (fx* 2 r) 2)) (fx* 3 r) 0 lsc 0.0 s) a4)))
+                    (if (fx= a5 0) (gm/at-lt-run-rowmajor eng M H (fx* 3 r) 0 ldu (fx* 3 r) 0 (+ wl (fx* (fx+ llb (st/at-mo-u64 eng 128)) 2)) H dxn H 0 1.0 1.0 s) a5))
+                  e12))
+           ;; B9: RMSNorm 1 bwd + Residual Fork 1 -> dx_buf_a
+           (e14 (if (fx= e13 0) (launch-rmsnorm-bwd eng pretrain dxn dxb xin inv1 g1 dxa rp (if ckpt-f 0 xn1) (+ grad (fx* (fx+ l1b (st/at-mo-u64 eng 72)) 4)) M H first-mb s) e13)))
+      ;; B8b: W_qkv / LoRA A_qkv dW
+      (cond
+        ((not (fx= e14 0)) e14)
+        (pretrain
+         (bwd-linear-dw eng fp8 (cu/AT_FP8_SLOT_DY_QKV) xn1-sl (not ckpt-f) dqkv xn1 (+ grad (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 4)) M qkvd H dwb s))
+        (t
+         (gm/at-lt-run-rowmajor eng (fx* 3 r) H M 1 ldu (fx* 3 r) 0 xn1 H (+ grad (fx* (fx+ llb (st/at-mo-u64 eng 128)) 4)) H 1 1.0 dwb s)))))
+
+  (def- emit-layer-bwd ((eng int) (l i64) (first-mb i64) (s int)) -> i64 !ffi
+    (let* ((pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)))
+           (ckpt-f (fx= (st/at-cfg-i32 eng 84) (cu/AT_CKPT_FULL_LAYER)))
+           (xin (+ (st/at-ckpt-layer-base eng l) (st/at-cl-u64 eng 0)))
+           (rc0 (if ckpt-f (emit-layer-fwd eng l xin 0 (not pretrain) nil nil 0 0 0 s) 0)))
+      (if (not (fx= rc0 0)) rc0
+        (let ((rc1 (emit-layer-bwd-mlp eng l first-mb s)))
+          (if (not (fx= rc1 0)) rc1 (emit-layer-bwd-attn eng l first-mb s))))))
+
+  ;; ============================================================================
+  ;; Microbatch Forward + Chunked Loss + Backward Loops
+  ;; ============================================================================
+  (def- ref-layers-loop ((eng int) (li i64) (nL i64) (s int)) -> i64 !ffi
+    (if (fx>= li nL)
+      0
+      (let* ((dxa (st/at-persist-ptr eng (st/at-pl-u64 eng 24)))
+             (dxb (st/at-persist-ptr eng (st/at-pl-u64 eng 32)))
+             (hL (st/at-persist-ptr eng (st/at-pl-u64 eng 0)))
+             (even (fx= (fxand li 1) 0))
+             (xin (if even dxa dxb))
+             (xout
+               (cond
+                 ((fx= li (fx- nL 1)) hL)
+                 (even dxb)
+                 (t dxa)))
+             (wm (st/at-w-model-bf16 eng))
+             (ng1 (if (fx< (fx+ li 1) nL)
+                    (+ wm (fx* (fx+ (fx+ (st/at-mo-u64 eng 64) (fx* (fx+ li 1) (st/at-mo-u64 eng 104))) (st/at-mo-u64 eng 72)) 2))
+                    0))
+             (rc (emit-layer-fwd eng li xin xout nil nil (fx> li 0) ng1
+                                 (if (= ng1 0) 0 (st/at-lw-ptr eng (cu/AT_LW_X_NORM1)))
+                                 (if (= ng1 0) 0 (st/at-lw-ptr eng (cu/AT_LW_INV_RMS1))) s)))
+        (if (not (fx= rc 0)) rc (ref-layers-loop eng (fx+ li 1) nL s)))))
+
+  (def- ref-chunks-loop ((eng int) (r0 i64) (M i64) (C i64) (dtgts int) (s int)) -> i64 !ffi
+    (if (fx>= r0 M) 0
+      (let* ((cur (min-i64 C (fx- M r0))) (H (st/at-cfg-i32 eng 20)) (V (st/at-cfg-i32 eng 40))
+             (vpad (st/at-mo-u64 eng 248))
+             (hf (+ (st/at-persist-ptr eng (st/at-pl-u64 eng 8)) (fx* (fx* r0 H) 2)))
+             (wlm (+ (st/at-w-model-bf16 eng) (fx* (st/at-mo-u64 eng 8) 2)))
+             (lf32 (st/at-hw-ptr eng (cu/AT_HW_LOGITS_C)))
+             (r1 (gm/at-lt-run-rowmajor eng cur V H 0 hf H 1 wlm H lf32 vpad 1 1.0 0.0 s)))
+        (if (not (fx= r1 0)) r1
+          (progn
+            (st/at-karg-u64 eng 0 lf32) (st/at-karg-u64 eng 1 dtgts)
+            (st/at-karg-u64 eng 2 (st/at-persist-ptr eng (st/at-pl-u64 eng 48)))
+            (st/at-karg-u64 eng 3 (st/at-optim-state-ptr eng))
+            (st/at-karg-u32 eng 4 r0) (st/at-karg-u32 eng 5 cur) (st/at-karg-u32 eng 6 V)
+            (st/at-karg-u32 eng 7 vpad) (st/at-karg-u32 eng 8 (st/at-cfg-i32 eng 52))
+            (let ((r2 (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_chunked_logprob_only" cur 1 1 512 1 1 0 s)))
+              (if (not (fx= r2 0)) r2 (ref-chunks-loop eng (fx+ r0 C) M C dtgts s))))))))
+
+  (def- fwd-layers-loop ((eng int) (li i64) (nL i64) (lora bool) (save-c bool) (s int)) -> i64 !ffi
+    (if (fx>= li nL)
+      0
+      (let* ((xin (+ (st/at-ckpt-layer-base eng li) (st/at-cl-u64 eng 0)))
+             (xout (if (fx= li (fx- nL 1)) (st/at-persist-ptr eng (st/at-pl-u64 eng 0))
+                     (+ (st/at-ckpt-layer-base eng (fx+ li 1)) (st/at-cl-u64 eng 0))))
+             (wm (st/at-w-model-bf16 eng))
+             (ng1 (if (fx< (fx+ li 1) nL)
+                    (+ wm (fx* (fx+ (fx+ (st/at-mo-u64 eng 64) (fx* (fx+ li 1) (st/at-mo-u64 eng 104))) (st/at-mo-u64 eng 72)) 2))
+                    0))
+             (ninv1
+               (cond
+                 ((= ng1 0) 0)
+                 (save-c
+                  (+ (st/at-ckpt-layer-base eng (fx+ li 1)) (st/at-cl-u64 eng 16)))
+                 (t (st/at-lw-ptr eng (cu/AT_LW_INV_RMS1)))))
+             (rc (emit-layer-fwd eng li xin xout lora save-c (fx> li 0) ng1
+                                 (if (= ng1 0) 0 (st/at-lw-ptr eng (cu/AT_LW_X_NORM1))) ninv1 s)))
+        (if (not (fx= rc 0)) rc (fwd-layers-loop eng (fx+ li 1) nL lora save-c s)))))
+
+  (def- loss-chunks-loop ((eng int) (r0 i64) (M i64) (C i64) (dtgts int) (dlpo int) (dadv int)
+                          (dinsc int) (reset-w i64) (s int)) -> i64 !ffi
+    (if (fx>= r0 M) 0
+      (let* ((cur (min-i64 C (fx- M r0))) (H (st/at-cfg-i32 eng 20)) (V (st/at-cfg-i32 eng 40))
+             (vpad (st/at-mo-u64 eng 248))
+             (pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)))
+             (grpo (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_GRPO)))
+             (hf (+ (st/at-persist-ptr eng (st/at-pl-u64 eng 8)) (fx* (fx* r0 H) 2)))
+             (dhf (+ (st/at-persist-ptr eng (st/at-pl-u64 eng 16)) (fx* (fx* r0 H) 2)))
+             (wlm (+ (st/at-w-model-bf16 eng) (fx* (st/at-mo-u64 eng 8) 2)))
+             (rmet (st/at-persist-ptr eng (st/at-pl-u64 eng 56)))
+             (stp (st/at-optim-state-ptr eng))
+             (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+             (dlog (if grpo (st/at-hw-ptr eng (cu/AT_HW_DLOGITS_C)) (st/at-hw-ptr eng (cu/AT_HW_LOGITS_C))))
+             (e0 (if grpo
+                   (let* ((lf32 (st/at-hw-ptr eng (cu/AT_HW_LOGITS_C)))
+                          (g0 (gm/at-lt-run-rowmajor eng cur V H 0 hf H 1 wlm H lf32 vpad 1 1.0 0.0 s)))
+                     (if (not (fx= g0 0)) g0
+                       (progn
+                         (st/at-karg-u64 eng 0 lf32) (st/at-karg-u64 eng 1 dlog) (st/at-karg-u64 eng 2 dtgts)
+                         (st/at-karg-u64 eng 3 dlpo) (st/at-karg-u64 eng 4 dadv)
+                         (st/at-karg-u64 eng 5 (if (f64> (st/at-cfg-f32 eng 140) 0.0) (st/at-persist-ptr eng (st/at-pl-u64 eng 48)) 0))
+                         (st/at-karg-u64 eng 6 dinsc) (st/at-karg-u64 eng 7 rmet) (st/at-karg-u64 eng 8 stp)
+                         (st/at-karg-u32 eng 9 r0) (st/at-karg-u32 eng 10 cur) (st/at-karg-u32 eng 11 V)
+                         (st/at-karg-u32 eng 12 vpad) (st/at-karg-u32 eng 13 (st/at-cfg-i32 eng 52))
+                         (st/at-karg-f32 eng 14 (st/at-cfg-f32 eng 136)) (st/at-karg-f32 eng 15 (st/at-cfg-f32 eng 140))
+                         (st/at-klaunch eng m1 "k_chunked_grpo_fwd_bwd" cur 1 1 512 1 1 0 s))))
+                   (let ((g0 (gm/at-lt-run-rowmajor eng cur V H 0 hf H 1 wlm H dlog vpad 0 1.0 0.0 s)))
+                     (if (not (fx= g0 0)) g0
+                       (progn
+                         (st/at-karg-u64 eng 0 dlog) (st/at-karg-u64 eng 1 dtgts) (st/at-karg-u64 eng 2 dinsc)
+                         (st/at-karg-u64 eng 3 rmet) (st/at-karg-u64 eng 4 stp)
+                         (st/at-karg-u32 eng 5 r0) (st/at-karg-u32 eng 6 cur) (st/at-karg-u32 eng 7 V)
+                         (st/at-karg-u32 eng 8 vpad) (st/at-karg-u32 eng 9 (st/at-cfg-i32 eng 52))
+                         (st/at-karg-f32 eng 10 (st/at-cfg-f32 eng 132))
+                         (st/at-klaunch eng m1 "k_chunked_xent_zloss_fwd_bwd" cur 1 1 512 1 1 0 s))))))
+             (e1 (if (fx= e0 0) (gm/at-lt-run-rowmajor eng cur H V 0 dlog vpad 0 wlm H dhf H 0 1.0 0.0 s) e0))
+             (e2 (if (and (fx= e1 0) pretrain)
+                   (let ((lmb (if (and (not (fx= reset-w 0)) (fx= r0 0)) 0.0 1.0)))
+                     (gm/at-lt-run-rowmajor eng V H cur 1 dlog vpad 0 hf H (+ (st/at-grad-f32 eng) (fx* (st/at-mo-u64 eng 8) 4)) H 1 1.0 lmb s))
+                   e1)))
+        (if (not (fx= e2 0)) e2 (loss-chunks-loop eng (fx+ r0 C) M C dtgts dlpo dadv dinsc reset-w s)))))
+
+  (def- bwd-layers-loop ((eng int) (l i64) (reset-w i64) (s int)) -> i64 !ffi
+    (if (fx< l 0) 0
+      (let ((rc (emit-layer-bwd eng l reset-w s)))
+        (if (not (fx= rc 0)) rc (bwd-layers-loop eng (fx- l 1) reset-w s)))))
+
+  ;; Full microbatch forward + chunked loss + backward into stream. Returns 0 on OK, non-zero on error.
+  (def at-emit-microbatch ((eng int) (in-slot i64) (reset-w i64) (s int)) -> i64 !ffi
+    (let* ((L (st/at-cfg-i32 eng 16))
+           (M (st/at-mo-u64 eng 216))
+           (H (st/at-cfg-i32 eng 20))
+           (V (st/at-cfg-i32 eng 40))
+           (C (st/at-mo-u64 eng 256))
+           (eps (st/at-cfg-f32 eng 112))
+           (pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)))
+           (grpo (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_GRPO)))
+           (lora (not pretrain))
+           (save-c (fx= (st/at-cfg-i32 eng 84) (cu/AT_CKPT_NONE)))
+           (inb (st/at-in-slot-base eng in-slot))
+           (dids (+ inb (st/at-il-u64 eng 0)))
+           (dtgts (+ inb (st/at-il-u64 eng 8)))
+           (dlpo (if grpo (+ inb (st/at-il-u64 eng 16)) 0))
+           (dadv (if grpo (+ inb (st/at-il-u64 eng 24)) 0))
+           (druns (+ inb (st/at-il-u64 eng 32)))
+           (dinsc (+ inb (st/at-il-u64 eng 40)))
+           (wm (st/at-w-model-bf16 eng))
+           (wemb (+ wm (fx* (st/at-mo-u64 eng 0) 2)))
+           (gf (+ wm (fx* (st/at-mo-u64 eng 112) 2)))
+           (hL (st/at-persist-ptr eng (st/at-pl-u64 eng 0)))
+           (hf (st/at-persist-ptr eng (st/at-pl-u64 eng 8)))
+           (dhf (st/at-persist-ptr eng (st/at-pl-u64 eng 16)))
+           (dxa (st/at-persist-ptr eng (st/at-pl-u64 eng 24)))
+           (irf (st/at-persist-ptr eng (st/at-pl-u64 eng 40)))
+           (rmet (st/at-persist-ptr eng (st/at-pl-u64 eng 56)))
+           (wacc (st/at-persist-ptr eng (st/at-pl-u64 eng 80)))
+           (stp (st/at-optim-state-ptr eng))
+           (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+           ;; Window reset
+           (e0 (if (not (fx= reset-w 0))
+                 (progn
+                   (st/at-karg-u64 eng 0 wacc) (st/at-karg-u64 eng 1 stp)
+                   (let ((r0 (st/at-klaunch eng m1 "k_reset_window_state" 1 1 1 32 1 1 0 s)))
+                     (if (and (fx= r0 0) pretrain (fx= (st/at-cfg-i32 eng 48) 0))
+                       (cu/cu-memset-async (+ (st/at-grad-f32 eng) (fx* (st/at-mo-u64 eng 0) 4)) 0 (fx* (fx* V H) 4) s)
+                       r0)))
+                 0))
+           ;; GRPO pi_ref pass (when beta_kl > 0)
+           (e1 (if (and (fx= e0 0) grpo (f64> (st/at-cfg-f32 eng 140) 0.0))
+                 (progn
+                   (st/at-karg-u64 eng 0 dids) (st/at-karg-u64 eng 1 wemb) (st/at-karg-u64 eng 2 dxa)
+                   (st/at-karg-u32 eng 3 M) (st/at-karg-u32 eng 4 H)
+                   (let* ((r0 (st/at-klaunch eng m1 "k_embed_fwd" M 1 1 256 1 1 0 s))
+                          (r1 (if (fx= r0 0) (ref-layers-loop eng 0 L s) r0))
+                          (r2 (if (fx= r1 0) (launch-rmsnorm eng hL gf hf irf stp M H eps 1 s) r1)))
+                     (if (fx= r2 0) (ref-chunks-loop eng 0 M C dtgts s) r2)))
+                 e0))
+           ;; Policy forward
+           (h0 (+ (st/at-ckpt-layer-base eng 0) (st/at-cl-u64 eng 0)))
+           (e2 (if (fx= e1 0)
+                 (progn
+                   (st/at-karg-u64 eng 0 dids) (st/at-karg-u64 eng 1 wemb) (st/at-karg-u64 eng 2 h0)
+                   (st/at-karg-u32 eng 3 M) (st/at-karg-u32 eng 4 H)
+                   (let* ((r0 (st/at-klaunch eng m1 "k_embed_fwd" M 1 1 256 1 1 0 s))
+                          (r1 (if (fx= r0 0) (fwd-layers-loop eng 0 L lora save-c s) r0)))
+                     (if (fx= r1 0) (launch-rmsnorm eng hL gf hf irf stp M H eps 1 s) r1)))
+                 e1))
+           ;; Chunked LM head + loss + backward
+           (e3 (if (fx= e2 0) (loss-chunks-loop eng 0 M C dtgts dlpo dadv dinsc reset-w s) e2))
+           ;; Fixed-order FP64 window metrics reduction
+           (e4 (if (fx= e3 0)
+                 (progn
+                   (st/at-karg-u64 eng 0 rmet) (st/at-karg-u64 eng 1 wacc) (st/at-karg-u32 eng 2 M)
+                   (st/at-klaunch eng m1 "k_reduce_row_metrics" 1 1 1 256 1 1 0 s))
+                 e3))
+           ;; Final RMSNorm backward -> dx_buf_a
+           (e5 (if (fx= e4 0)
+                 (launch-rmsnorm-bwd eng pretrain dhf 0 hL irf gf dxa (st/at-lw-ptr eng (cu/AT_LW_RMS_PART)) 0
+                                     (+ (st/at-grad-f32 eng) (fx* (st/at-mo-u64 eng 112) 4)) M H reset-w s)
+                 e4))
+           ;; Reverse layer loop L-1 .. 0
+           (e6 (if (fx= e5 0) (bwd-layers-loop eng (fx- L 1) reset-w s) e5)))
+      ;; Embedding backward (PRETRAIN only)
+      (cond
+        ((or (not (fx= e6 0)) (not pretrain)) e6)
+        ((not (fx= (st/at-cfg-i32 eng 92) 0))
+         (progn
+           (st/at-karg-u64 eng 0 druns) (st/at-karg-u64 eng 1 dxa)
+           (st/at-karg-u64 eng 2 (+ (st/at-grad-f32 eng) (fx* (st/at-mo-u64 eng 0) 4)))
+           (st/at-karg-u32 eng 3 H)
+           (st/at-klaunch eng m1 "k_embed_bwd_sorted" (cu/AT_EMBED_BWD_CTAS) 1 1 256 1 1 0 s)))
+        (t
+         (progn
+           (st/at-karg-u64 eng 0 dids) (st/at-karg-u64 eng 1 dxa)
+           (st/at-karg-u64 eng 2 (+ (st/at-grad-f32 eng) (fx* (st/at-mo-u64 eng 0) 4)))
+           (st/at-karg-u32 eng 3 M) (st/at-karg-u32 eng 4 H)
+           (st/at-klaunch eng m1 "k_embed_bwd_atomic" M 1 1 256 1 1 0 s))))))
+
+  ;; ============================================================================
+  ;; 4-Launch Atomic All-or-Nothing Flat AdamW + FP8 Weight Refresh + Async D2H
+  ;; ============================================================================
+  (def at-emit-optimizer ((eng int) (out-slot i64) (d-opt-sc int) (s int)) -> i64 !ffi
+    (let* ((n-dec (st/at-plan-u64 eng 8)) (n-tr (st/at-plan-u64 eng 24))
+           (n4 (fxshr n-tr 2)) (gn (min-i64 (fx/ (fx+ n4 255) 256) 4096))
+           (np (st/at-persist-ptr eng (st/at-pl-u64 eng 112)))
+           (wacc (st/at-persist-ptr eng (st/at-pl-u64 eng 80)))
+           (stp (st/at-optim-state-ptr eng))
+           (dout (st/at-out-slot-ptr eng out-slot))
+           (pout (ffi-read-u64 eng (if (fx= out-slot 0) (st/ENG_PIN_OUT0) (st/ENG_PIN_OUT1))))
+           (m1 (ffi-read-i64 eng (st/ENG_MOD1)))
+           (wd (st/at-cfg-f32 eng 144)) (b1 (st/at-cfg-f32 eng 148))
+           (b2 (st/at-cfg-f32 eng 152)) (aeps (st/at-cfg-f32 eng 156)) (mgn (st/at-cfg-f32 eng 160))
+           ;; Launch 1: k_flat_grad_norm_part
+           (_ (progn (st/at-karg-u64 eng 0 (st/at-grad-f32 eng)) (st/at-karg-u64 eng 1 np)
+                     (st/at-karg-u64 eng 2 stp) (st/at-karg-u64 eng 3 n-tr)))
+           (e0 (st/at-klaunch eng m1 "k_flat_grad_norm_part" (cu/AT_NORM_PART_CTAS) 1 1 512 1 1 0 s))
+           ;; Launch 2: k_flat_grad_norm_finish
+           (e1 (if (fx= e0 0)
+                 (progn
+                   (st/at-karg-u64 eng 0 np) (st/at-karg-u64 eng 1 wacc) (st/at-karg-u64 eng 2 d-opt-sc)
+                   (st/at-karg-u64 eng 3 stp) (st/at-karg-u64 eng 4 dout)
+                   (st/at-karg-u32 eng 5 (st/at-cfg-i32 eng 8)) (st/at-karg-f32 eng 6 mgn)
+                   (st/at-karg-f32 eng 7 wd) (st/at-karg-f32 eng 8 b1) (st/at-karg-f32 eng 9 b2) (st/at-karg-f32 eng 10 aeps)
+                   (st/at-klaunch eng m1 "k_flat_grad_norm_finish" 1 1 1 32 1 1 0 s))
+                 e0))
+           ;; Launch 3: k_flat_adamw_validate
+           (e2 (if (fx= e1 0)
+                 (progn
+                   (st/at-karg-u64 eng 0 (st/at-w-master-f32 eng)) (st/at-karg-u64 eng 1 (st/at-grad-f32 eng))
+                   (st/at-karg-u64 eng 2 (st/at-adam-m-f32 eng)) (st/at-karg-u64 eng 3 (st/at-adam-v-f32 eng))
+                   (st/at-karg-u64 eng 4 d-opt-sc) (st/at-karg-u64 eng 5 stp)
+                   (st/at-karg-u64 eng 6 n-dec) (st/at-karg-u64 eng 7 n-tr)
+                   (st/at-karg-f32 eng 8 wd) (st/at-karg-f32 eng 9 b1) (st/at-karg-f32 eng 10 b2) (st/at-karg-f32 eng 11 aeps)
+                   (st/at-klaunch eng m1 "k_flat_adamw_validate" gn 1 1 256 1 1 0 s))
+                 e1))
+           ;; Launch 4: k_flat_adamw_commit
+           (e3 (if (fx= e2 0)
+                 (progn
+                   (st/at-karg-u64 eng 0 (st/at-w-train-bf16 eng)) (st/at-karg-u64 eng 1 (st/at-w-master-f32 eng))
+                   (st/at-karg-u64 eng 2 (st/at-grad-f32 eng)) (st/at-karg-u64 eng 3 (st/at-adam-m-f32 eng))
+                   (st/at-karg-u64 eng 4 (st/at-adam-v-f32 eng)) (st/at-karg-u64 eng 5 d-opt-sc)
+                   (st/at-karg-u64 eng 6 stp) (st/at-karg-u64 eng 7 dout)
+                   (st/at-karg-u64 eng 8 n-dec) (st/at-karg-u64 eng 9 n-tr)
+                   (st/at-karg-f32 eng 10 wd) (st/at-karg-f32 eng 11 b1) (st/at-karg-f32 eng 12 b2) (st/at-karg-f32 eng 13 aeps)
+                   (st/at-klaunch eng m1 "k_flat_adamw_commit" gn 1 1 256 1 1 0 s))
+                 e2))
+           ;; Refresh pre-quantized FP8 weights in Pretrain mode
+           (e4 (if (and (fx= e3 0) (not (fx= (st/at-cfg-i32 eng 96) 0)) (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)))
+                 (su/at-refresh-fp8-weights eng s) e3)))
+      (if (not (fx= e4 0)) e4 (cu/cu-dtoh-async pout dout 80 s)))))

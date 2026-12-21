@@ -1,0 +1,410 @@
+;;; ext/ml/train/at_step_setup.aln -- Tensor tables, arena verification, RoPE init, O(M) LSD radix sort,
+;;; FP8 weight refresh, and FA2/FA3 launchers for AlienTrain.
+
+(module at_step_setup
+  (import at_cuda_ffi :as cu)
+  (import at_state :as st)
+  (export
+    at-build-tensor-tables at-verify-arena-spans at-init-rope-tables at-build-embed-runs
+    at-fp8-zero-f32 at-fp8-reduce-amax at-fp8-reduce-amax-nozero at-fp8-quant-1d at-fp8-transpose-quant
+    at-refresh-fp8-weights at-fa-launch-fwd at-fa-launch-bwd at-populate-metrics-from-slot)
+
+  (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Appends one (padded_elem_off, numel) 16-byte entry to flat table buffer.
+  (def- tab-add ((tab int) (pos i64) (off i64) (nel i64)) -> i64 !ffi
+    (let ((p (+ tab (fx* pos 16))))
+      (ffi-write-i64 p 0 off) (ffi-write-i64 p 8 nel) (fx+ pos 1)))
+
+  (def- add-base-decay-layers ((eng int) (tab int) (pos i64) (li i64) (nL i64) (acc i64)) -> (pair i64 i64) !ffi
+    (if (fx>= li nL) (cons pos acc)
+      (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
+             (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
+             (lb (fx+ (st/at-mo-u64 eng 56) (fx* li (st/at-mo-u64 eng 48))))
+             (n0 (fx* qkvd H)) (n1 (fx* H qd)) (n2 (fx* (fx* 2 I) H)) (n3 (fx* H I))
+             (p1 (tab-add tab pos (fx+ lb (st/at-mo-u64 eng 16)) n0))
+             (p2 (tab-add tab p1 (fx+ lb (st/at-mo-u64 eng 24)) n1))
+             (p3 (tab-add tab p2 (fx+ lb (st/at-mo-u64 eng 32)) n2))
+             (p4 (tab-add tab p3 (fx+ lb (st/at-mo-u64 eng 40)) n3)))
+        (add-base-decay-layers eng tab p4 (fx+ li 1) nL (fx+ acc (fx+ n0 (fx+ n1 (fx+ n2 n3))))))))
+
+  (def- add-base-nodecay-layers ((eng int) (tab int) (pos i64) (li i64) (nL i64) (acc i64)) -> (pair i64 i64) !ffi
+    (if (fx>= li nL) (cons pos acc)
+      (let* ((H (st/at-cfg-i32 eng 20)) (Dh (st/at-cfg-i32 eng 36))
+             (qkn (not (fx= (st/at-cfg-i32 eng 44) 0)))
+             (nb (fx+ (st/at-mo-u64 eng 64) (fx* li (st/at-mo-u64 eng 104))))
+             (p1 (tab-add tab pos (fx+ nb (st/at-mo-u64 eng 72)) H))
+             (p2 (tab-add tab p1 (fx+ nb (st/at-mo-u64 eng 80)) H))
+             (a2 (fx+ acc (fx* 2 H))))
+        (if qkn
+          (let* ((p3 (tab-add tab p2 (fx+ nb (st/at-mo-u64 eng 88)) Dh))
+                 (p4 (tab-add tab p3 (fx+ nb (st/at-mo-u64 eng 96)) Dh)))
+            (add-base-nodecay-layers eng tab p4 (fx+ li 1) nL (fx+ a2 (fx* 2 Dh))))
+          (add-base-nodecay-layers eng tab p2 (fx+ li 1) nL a2)))))
+
+  (def- add-lora-layers ((eng int) (tab int) (pos i64) (li i64) (nL i64) (acc i64)) -> (pair i64 i64) !ffi
+    (if (fx>= li nL) (cons pos acc)
+      (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24)) (r (st/at-cfg-i32 eng 80))
+             (qd (st/at-mo-u64 eng 224)) (kvd (st/at-mo-u64 eng 232))
+             (lb (fx* li (st/at-mo-u64 eng 120)))
+             (n0 (fx* (fx* 3 r) H)) (n1 (fx* qd r)) (n2 (fx* kvd r)) (n3 (fx* kvd r))
+             (n4 (fx* r qd)) (n5 (fx* H r)) (n6 (fx* (fx* 2 r) H))
+             (n7 (fx* I r)) (n8 (fx* I r)) (n9 (fx* r I)) (n10 (fx* H r))
+             (p1 (tab-add tab pos (fx+ lb (st/at-mo-u64 eng 128)) n0))
+             (p2 (tab-add tab p1 (fx+ lb (st/at-mo-u64 eng 136)) n1))
+             (p3 (tab-add tab p2 (fx+ lb (st/at-mo-u64 eng 144)) n2))
+             (p4 (tab-add tab p3 (fx+ lb (st/at-mo-u64 eng 152)) n3))
+             (p5 (tab-add tab p4 (fx+ lb (st/at-mo-u64 eng 160)) n4))
+             (p6 (tab-add tab p5 (fx+ lb (st/at-mo-u64 eng 168)) n5))
+             (p7 (tab-add tab p6 (fx+ lb (st/at-mo-u64 eng 176)) n6))
+             (p8 (tab-add tab p7 (fx+ lb (st/at-mo-u64 eng 184)) n7))
+             (p9 (tab-add tab p8 (fx+ lb (st/at-mo-u64 eng 192)) n8))
+             (p10 (tab-add tab p9 (fx+ lb (st/at-mo-u64 eng 200)) n9))
+             (p11 (tab-add tab p10 (fx+ lb (st/at-mo-u64 eng 208)) n10))
+             (sum (fx+ n0 (fx+ n1 (fx+ n2 (fx+ n3 (fx+ n4 (fx+ n5 (fx+ n6 (fx+ n7 (fx+ n8 (fx+ n9 n10))))))))))))
+        (add-lora-layers eng tab p11 (fx+ li 1) nL (fx+ acc sum)))))
+
+  ;; Builds flat base_tensors and lora_tensors tables inside eng; returns AT_OK or AT_ERR_OOM_HOST.
+  (def at-build-tensor-tables ((eng int)) -> i64 !ffi
+    (let* ((L (st/at-cfg-i32 eng 16)) (H (st/at-cfg-i32 eng 20)) (V (st/at-cfg-i32 eng 40))
+           (tie (not (fx= (st/at-cfg-i32 eng 48) 0))) (qkn (not (fx= (st/at-cfg-i32 eng 44) 0)))
+           (r (st/at-cfg-i32 eng 80))
+           (max-b (fx+ 3 (fx* L (if qkn 8 6))))
+           (btab (cu/c-calloc max-b 16)))
+      (if (= btab 0) (cu/AT_ERR_OOM_HOST)
+        (let* ((vh (fx* V H))
+               (p0 (tab-add btab 0 (st/at-mo-u64 eng 0) vh))
+               (p1 (if tie p0 (tab-add btab p0 (st/at-mo-u64 eng 8) vh)))
+               (a1 (if tie vh (fx* 2 vh)))
+               (r1 (add-base-decay-layers eng btab p1 0 L a1))
+               (r2 (add-base-nodecay-layers eng btab (car r1) 0 L (cdr r1)))
+               (pf (tab-add btab (car r2) (st/at-mo-u64 eng 112) H))
+               (af (fx+ (cdr r2) H)))
+          (ffi-write-u64 eng (st/ENG_BASE_TABS) btab)
+          (ffi-write-i64 eng (st/ENG_BASE_NTAB) pf)
+          (ffi-write-i64 eng (st/ENG_BASE_LEL) af)
+          (if (fx<= r 0) (cu/AT_OK)
+            (let ((ltab (cu/c-calloc (fx* L 11) 16)))
+              (if (= ltab 0) (cu/AT_ERR_OOM_HOST)
+                (let ((rl (add-lora-layers eng ltab 0 0 L 0)))
+                  (ffi-write-u64 eng (st/ENG_LORA_TABS) ltab)
+                  (ffi-write-i64 eng (st/ENG_LORA_NTAB) (car rl))
+                  (ffi-write-i64 eng (st/ENG_LORA_LEL) (cdr rl))
+                  (cu/AT_OK)))))))))
+
+  ;; Verifies all 17 top-level arena spans plus pairwise disjointness of layer_bufs[32] & head_bufs[2].
+  (def- span-ok? ((off i64) (sz i64) (total i64)) -> bool
+    (and (fx= (fxand off 255) 0) (fx>= off 0) (fx>= sz 0) (fx<= off total) (fx<= sz (fx- total off))))
+
+  (def- check-sub-spans ((eng int) (base-off i64) (i i64) (n i64) (prev-end i64) (sz-work i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let* ((so (st/at-plan-u64 eng (fx+ base-off (fx* i 24))))
+             (ss (st/at-plan-u64 eng (fx+ base-off (fx+ (fx* i 24) 8)))))
+        (if (or (fx< so prev-end) (fx< ss 0) (fx> so sz-work) (fx> ss (fx- sz-work so))) nil
+          (check-sub-spans eng base-off (fx+ i 1) n (fx+ so ss) sz-work)))))
+
+  (def- check-top-spans ((eng int) (offs (list i64)) (total i64)) -> bool !ffi
+    (if (null offs) t
+      (let ((o (car offs)))
+        (if (span-ok? (st/at-plan-u64 eng o) (st/at-plan-u64 eng (fx+ o 8)) total)
+          (check-top-spans eng (cdr offs) total)
+          nil))))
+
+  (def at-verify-arena-spans ((eng int)) -> i64 !ffi
+    (let ((tot (st/at-plan-u64 eng 1128)) (szw (st/at-plan-u64 eng 240)))
+      (if (and (check-top-spans eng (list 40 56 72 88 104 120 136 152 168 184 200 216 232 1064 1080 1096 1112) tot)
+               (check-sub-spans eng 248 0 (cu/AT_LAYER_WORK_BUFS) 0 szw)
+               (check-sub-spans eng 1016 0 (cu/AT_HEAD_WORK_BUFS) 0 szw))
+        (cu/AT_OK) (cu/AT_ERR_PLAN_INVALID))))
+
+  ;; Builds & uploads NeoX or Llama3-Smooth RoPE cos/sin FP32 tables [T, Dh/2].
+  (def- fill-inv-freq ((eng int) (invf int) (j i64) (half i64)) -> i64 !ffi
+    (if (fx>= j half) 0
+      (let* ((Dh (st/at-cfg-i32 eng 36))
+             (theta (st/at-cfg-f32 eng 116))
+             (rst (st/at-cfg-i32 eng 100))
+             (f0 (/ 1.0 (cu/c-pow theta (/ (* 2.0 (f64 j)) (f64 Dh)))))
+             (f1 (if (not (fx= rst (cu/AT_ROPE_LLAMA3_SMOOTH))) f0
+                   (let* ((omp (f64 (st/at-cfg-i32 eng 104)))
+                          (rfac (st/at-cfg-f32 eng 120))
+                          (lfac (st/at-cfg-f32 eng 124))
+                          (hfac (st/at-cfg-f32 eng 128))
+                          (lwl (/ omp lfac)) (hwl (/ omp hfac))
+                          (wl (/ (* 2.0 3.14159265358979323846) f0)))
+                     (cond
+                       ((f64> wl lwl) (/ f0 rfac))
+                       ((not (f64< wl hwl))
+                        (let ((sm (/ (- (/ omp wl) lfac) (- hfac lfac))))
+                          (+ (* (- 1.0 sm) (/ f0 rfac)) (* sm f0))))
+                       (t f0))))))
+        (ffi-write-f64 invf (fx* j 8) f1)
+        (fill-inv-freq eng invf (fx+ j 1) half))))
+
+  (def- fill-rope-row ((hcos int) (hsin int) (invf int) (t-i i64) (j i64) (half i64)) -> i64 !ffi
+    (if (fx>= j half) 0
+      (let* ((ang (* (f64 t-i) (ffi-read-f64 invf (fx* j 8))))
+             (off (fx* (fx+ (fx* t-i half) j) 4)))
+        (ffi-write-f32 hcos off (cu/c-cos ang))
+        (ffi-write-f32 hsin off (cu/c-sin ang))
+        (fill-rope-row hcos hsin invf t-i (fx+ j 1) half))))
+
+  (def- fill-rope-all ((hcos int) (hsin int) (invf int) (t-i i64) (T i64) (half i64)) -> i64 !ffi
+    (if (fx>= t-i T) 0
+      (progn (fill-rope-row hcos hsin invf t-i 0 half)
+             (fill-rope-all hcos hsin invf (fx+ t-i 1) T half))))
+
+  (def at-init-rope-tables ((eng int)) -> i64 !ffi
+    (let* ((T (st/at-cfg-i32 eng 60)) (Dh (st/at-cfg-i32 eng 36)) (half (fx/ Dh 2))
+           (nb (fx* (fx* T half) 4))
+           (invf (cu/c-calloc half 8)) (hcos (cu/c-calloc (fx* T half) 4)) (hsin (cu/c-calloc (fx* T half) 4)))
+      (if (or (= invf 0) (= hcos 0) (= hsin 0))
+        (progn (cu/c-free invf) (cu/c-free hcos) (cu/c-free hsin) (cu/AT_ERR_OOM_HOST))
+        (let* ((_ (fill-inv-freq eng invf 0 half))
+               (_ (fill-rope-all hcos hsin invf 0 T half))
+               (st-c (ffi-read-u64 eng (st/ENG_S_COMP)))
+               (r0 (cu/cu-htod-async (st/at-persist-ptr eng (st/at-pl-u64 eng 64)) hcos nb st-c))
+               (r1 (if (fx= r0 0) (cu/cu-htod-async (st/at-persist-ptr eng (st/at-pl-u64 eng 72)) hsin nb st-c) r0))
+               (rs (cu/cu-stream-sync st-c)))
+          (cu/c-free invf)
+          ;; Never free DMA-staged hcos/hsin if stream drain failed (quarantine active DMA buffers).
+          (if (fx= rs 0)
+            (progn (cu/c-free hcos) (cu/c-free hsin))
+            (st/at-poison-and-drain eng))
+          (if (and (fx= r1 0) (fx= rs 0)) (cu/AT_OK) (cu/AT_ERR_CUDA))))))
+
+  ;; ============================================================================
+  ;; O(M) 2-pass 16-bit LSD radix sort for deterministic embedding backward runs
+  ;; Stores pairs as two 32-bit fields (pos at +0, tok at +4) to preserve full
+  ;; 32-bit unsigned token IDs without 61-bit fixnum shift narrowing.
+  ;; ============================================================================
+  (def- rdx-pack ((ids int) (a int) (i i64) (M i64)) -> i64 !ffi
+    (if (fx>= i M) 0
+      (let ((tok (ffi-read-i32 ids (fx* i 4))) (off (fx* i 8)))
+        (ffi-write-i32 a off i)
+        (ffi-write-i32 a (fx+ off 4) tok)
+        (rdx-pack ids a (fx+ i 1) M))))
+
+  (def- rdx-hist ((src int) (cnt int) (i i64) (M i64) (sh i64)) -> i64 !ffi
+    (if (fx>= i M) 0
+      (let* ((tk (fxand (ffi-read-i32 src (fx+ (fx* i 8) 4)) 4294967295))
+             (k (fxand (fxshr tk sh) 65535))
+             (off (fx* k 4)))
+        (ffi-write-i32 cnt off (fx+ (ffi-read-i32 cnt off) 1))
+        (rdx-hist src cnt (fx+ i 1) M sh))))
+
+  (def- rdx-prefix ((cnt int) (k i64) (sum i64)) -> i64 !ffi
+    (if (fx>= k 65536) 0
+      (let* ((off (fx* k 4)) (c (ffi-read-i32 cnt off)))
+        (ffi-write-i32 cnt off sum)
+        (rdx-prefix cnt (fx+ k 1) (fx+ sum c)))))
+
+  (def- rdx-scatter ((src int) (dst int) (cnt int) (i i64) (M i64) (sh i64)) -> i64 !ffi
+    (if (fx>= i M) 0
+      (let* ((soff (fx* i 8))
+             (ps (ffi-read-i32 src soff))
+             (tk (fxand (ffi-read-i32 src (fx+ soff 4)) 4294967295))
+             (k (fxand (fxshr tk sh) 65535))
+             (coff (fx* k 4))
+             (pos (ffi-read-i32 cnt coff))
+             (doff (fx* pos 8)))
+        (ffi-write-i32 cnt coff (fx+ pos 1))
+        (ffi-write-i32 dst doff ps)
+        (ffi-write-i32 dst (fx+ doff 4) tk)
+        (rdx-scatter src dst cnt (fx+ i 1) M sh))))
+
+  (def- rdx-count-uniq ((a int) (i i64) (M i64) (prev i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i M) acc
+      (let ((tk (fxand (ffi-read-i32 a (fx+ (fx* i 8) 4)) 4294967295)))
+        (if (or (fx= i 0) (not (fx= tk prev)))
+          (rdx-count-uniq a (fx+ i 1) M tk (fx+ acc 1))
+          (rdx-count-uniq a (fx+ i 1) M prev acc)))))
+
+  (def- rdx-emit-runs ((a int) (ut int) (ro int) (sp int) (i i64) (M i64) (prev i64) (u i64)) -> i64 !ffi
+    (if (fx>= i M) (progn (ffi-write-i32 ro (fx* u 4) M) 0)
+      (let* ((off (fx* i 8))
+             (ps (ffi-read-i32 a off))
+             (tk (fxand (ffi-read-i32 a (fx+ off 4)) 4294967295))
+             (nu (if (or (fx= i 0) (not (fx= tk prev)))
+                   (progn (ffi-write-i32 ut (fx* u 4) tk) (ffi-write-i32 ro (fx* u 4) i) (fx+ u 1))
+                   u)))
+        (ffi-write-i32 sp (fx* i 4) ps)
+        (rdx-emit-runs a ut ro sp (fx+ i 1) M tk nu))))
+
+  (def at-build-embed-runs ((eng int) (ids int) (M i64) (out-runs int)) -> i64 !ffi
+    (let ((a (ffi-read-u64 eng (st/ENG_RADIX_A)))
+          (b (ffi-read-u64 eng (st/ENG_RADIX_B)))
+          (cnt (ffi-read-u64 eng (st/ENG_RADIX_CNT))))
+      (rdx-pack ids a 0 M)
+      (cu/c-memset cnt 0 (fx* 65536 4)) (rdx-hist a cnt 0 M 0) (rdx-prefix cnt 0 0) (rdx-scatter a b cnt 0 M 0)
+      (cu/c-memset cnt 0 (fx* 65536 4)) (rdx-hist b cnt 0 M 16) (rdx-prefix cnt 0 0) (rdx-scatter b a cnt 0 M 16)
+      (let* ((nu (rdx-count-uniq a 0 M -1 0))
+             (ut (+ out-runs 4))
+             (ro (+ out-runs (fx* (fx+ 1 nu) 4)))
+             (sp (+ out-runs (fx* (fx+ 2 (fx* 2 nu)) 4))))
+        (ffi-write-i32 out-runs 0 nu)
+        (rdx-emit-runs a ut ro sp 0 M -1 0))))
+
+  ;; ============================================================================
+  ;; Hopper FP8 Launch Helpers (mod3)
+  ;; ============================================================================
+  (def at-fp8-zero-f32 ((eng int) (dst int) (cnt i64) (stream int)) -> i64 !ffi
+    (st/at-karg-u64 eng 0 dst) (st/at-karg-u32 eng 1 cnt)
+    (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "k_fp8_zero_f32" 1 1 1 32 1 1 0 stream))
+
+  (def at-fp8-reduce-amax-nozero ((eng int) (src int) (damax int) (numel i64) (stream int)) -> i64 !ffi
+    (let* ((bl (fx/ (fx+ (fxshr numel 3) 255) 256))
+           (g (max-i64 1 (min-i64 bl 528))))
+      (st/at-karg-u64 eng 0 src) (st/at-karg-u64 eng 1 damax) (st/at-karg-u64 eng 2 numel)
+      (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) "k_fp8_reduce_amax_bf16" g 1 1 256 1 1 0 stream)))
+
+  (def at-fp8-reduce-amax ((eng int) (src int) (damax int) (numel i64) (stream int)) -> i64 !ffi
+    (let ((r0 (at-fp8-zero-f32 eng damax 1 stream)))
+      (if (not (fx= r0 0)) r0 (at-fp8-reduce-amax-nozero eng src damax numel stream))))
+
+  (def at-fp8-quant-1d ((eng int) (is-e5m2 bool) (src int) (dst int) (damax int) (dinv int)
+                        (state-p int) (numel i64) (stream int)) -> i64 !ffi
+    (let* ((bl (fx/ (fx+ (fxshr numel 3) 255) 256))
+           (g (max-i64 1 (min-i64 bl 1056)))
+           (fn (if is-e5m2 "k_fp8_quant_1d_e5m2" "k_fp8_quant_1d_e4m3")))
+      (st/at-karg-u64 eng 0 src) (st/at-karg-u64 eng 1 dst) (st/at-karg-u64 eng 2 damax)
+      (st/at-karg-u64 eng 3 dinv) (st/at-karg-u64 eng 4 state-p) (st/at-karg-u64 eng 5 numel)
+      (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) fn g 1 1 256 1 1 0 stream)))
+
+  (def at-fp8-transpose-quant ((eng int) (is-e5m2 bool) (write-rm bool) (src int) (drm int) (dt int)
+                               (damax int) (dinv int) (state-p int) (rows i64) (cols i64) (stream int)) -> i64 !ffi
+    (let* ((tx (fx/ (fx+ cols 63) 64)) (ty (fx/ (fx+ rows 63) 64))
+           (g (max-i64 1 (min-i64 (fx* tx ty) 1056)))
+           (fn (cond ((and is-e5m2 write-rm) "k_fp8_transpose_quant_e5m2_rm1")
+                     (write-rm "k_fp8_transpose_quant_e4m3_rm1")
+                     (t "k_fp8_transpose_quant_e4m3_rm0"))))
+      (st/at-karg-u64 eng 0 src) (st/at-karg-u64 eng 1 drm) (st/at-karg-u64 eng 2 dt)
+      (st/at-karg-u64 eng 3 damax) (st/at-karg-u64 eng 4 dinv) (st/at-karg-u64 eng 5 state-p)
+      (st/at-karg-u32 eng 6 rows) (st/at-karg-u32 eng 7 cols)
+      (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD3)) fn g 1 1 256 1 1 0 stream)))
+
+  (def- refresh-fp8-layer ((eng int) (li i64) (nL i64) (stream int)) -> i64 !ffi
+    (if (fx>= li nL) 0
+      (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
+             (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
+             (wm (st/at-w-model-bf16 eng))
+             (l2b (fx+ (st/at-mo-u64 eng 56) (fx* li (st/at-mo-u64 eng 48))))
+             (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2)))
+             (wo (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 2)))
+             (wgu (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 2)))
+             (wdown (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 40)) 2)))
+             (r0 (at-fp8-reduce-amax-nozero eng wqkv (st/at-fp8-w-amax eng li 0) (fx* qkvd H) stream))
+             (r1 (if (fx= r0 0)
+                   (at-fp8-transpose-quant eng nil t wqkv (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 264))
+                     (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 264)) (st/at-fp8-w-amax eng li 0)
+                     (st/at-fp8-w-inv-scale eng li 0) 0 qkvd H stream) r0))
+             (r2 (if (fx= r1 0) (at-fp8-reduce-amax-nozero eng wo (st/at-fp8-w-amax eng li 1) (fx* H qd) stream) r1))
+             (r3 (if (fx= r2 0)
+                   (at-fp8-transpose-quant eng nil t wo (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 272))
+                     (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 272)) (st/at-fp8-w-amax eng li 1)
+                     (st/at-fp8-w-inv-scale eng li 1) 0 H qd stream) r2))
+             (r4 (if (fx= r3 0) (at-fp8-reduce-amax-nozero eng wgu (st/at-fp8-w-amax eng li 2) (fx* (fx* 2 I) H) stream) r3))
+             (r5 (if (fx= r4 0)
+                   (at-fp8-transpose-quant eng nil t wgu (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 280))
+                     (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 280)) (st/at-fp8-w-amax eng li 2)
+                     (st/at-fp8-w-inv-scale eng li 2) 0 (fx* 2 I) H stream) r4))
+             (r6 (if (fx= r5 0) (at-fp8-reduce-amax-nozero eng wdown (st/at-fp8-w-amax eng li 3) (fx* H I) stream) r5))
+             (r7 (if (fx= r6 0)
+                   (at-fp8-transpose-quant eng nil t wdown (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 288))
+                     (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 288)) (st/at-fp8-w-amax eng li 3)
+                     (st/at-fp8-w-inv-scale eng li 3) 0 H I stream) r6)))
+        (if (not (fx= r7 0)) r7 (refresh-fp8-layer eng (fx+ li 1) nL stream)))))
+
+  (def at-refresh-fp8-weights ((eng int) (stream int)) -> i64 !ffi
+    (if (fx= (st/at-cfg-i32 eng 96) 0) 0
+      (let* ((L (st/at-cfg-i32 eng 16))
+             (r0 (at-fp8-zero-f32 eng (st/at-fp8-w-amax eng 0 0) (fx* 4 L) stream)))
+        (if (not (fx= r0 0)) r0 (refresh-fp8-layer eng 0 L stream)))))
+
+  ;; ============================================================================
+  ;; FlashAttention-2 (mod2) & Hopper FA3 (mod4) Launchers
+  ;; ============================================================================
+  (def at-fa-launch-fwd ((eng int) (qkv int) (out-o int) (fa-m int) (fa-l int)
+                         (B i64) (seq-t i64) (nh i64) (nkv i64) (Dh i64) (stream int)) -> i64 !ffi
+    (let* ((scale (/ 1.0 (cu/c-sqrt (f64 Dh))))
+           (use-fa3 (not (fx= (fxand (ffi-read-i32 eng (st/ENG_USE_FA3)) 1) 0)))
+           (gx (fx* B nh)))
+      (st/at-karg-u64 eng 0 qkv) (st/at-karg-u64 eng 1 out-o)
+      (st/at-karg-u64 eng 2 fa-m) (st/at-karg-u64 eng 3 fa-l)
+      (st/at-karg-u32 eng 4 seq-t) (st/at-karg-u32 eng 5 nh) (st/at-karg-u32 eng 6 nkv) (st/at-karg-f32 eng 7 scale)
+      (cond
+        ((and use-fa3 (fx= Dh 64))
+         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD4)) "k_fa3_fwd_d64_sm90"
+                        gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 49152 stream))
+        (use-fa3
+         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD4)) "k_fa3_fwd_d128_sm90"
+                        gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 98304 stream))
+        ((fx= Dh 64)
+         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d64"
+                        gx (fx/ (fx+ seq-t 127) 128) 1 256 1 1 49152 stream))
+        (t
+         (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD2)) "k_fa2_fwd_d128"
+                        gx (fx/ (fx+ seq-t 63) 64) 1 128 1 1 81920 stream)))))
+
+  (def at-fa-launch-bwd ((eng int) (qkv int) (ao int) (dao int) (fa-m int) (fa-l int) (fa-d int)
+                         (dq int) (dk int) (dv int) (B i64) (seq-t i64) (nh i64) (nkv i64) (Dh i64)
+                         (det i64) (stream int)) -> i64 !ffi
+    (let* ((scale (/ 1.0 (cu/c-sqrt (f64 Dh))))
+           (use-fa3 (not (fx= (fxand (ffi-read-i32 eng (st/ENG_USE_FA3)) 2) 0)))
+           (hpc (if (fx= Dh 64) 16 8))
+           (pgrid (fx/ (fx+ (fx* (fx* B nh) seq-t) (fx- hpc 1)) hpc))
+           (m2 (ffi-read-i64 eng (st/ENG_MOD2)))
+           (m4 (ffi-read-i64 eng (st/ENG_MOD4))))
+      (st/at-karg-u64 eng 0 ao) (st/at-karg-u64 eng 1 dao) (st/at-karg-u64 eng 2 fa-d)
+      (st/at-karg-u64 eng 3 (if (fx= det 0) dq 0))
+      (st/at-karg-u32 eng 4 B) (st/at-karg-u32 eng 5 seq-t) (st/at-karg-u32 eng 6 nh) (st/at-karg-u32 eng 7 Dh)
+      (let ((r0 (st/at-klaunch eng m2 "k_fa2_bwd_preprocess" pgrid 1 1 128 1 1 0 stream)))
+        (if (not (fx= r0 0)) r0
+          (let ((gkv-x (fx* B nkv)) (gkv-y (fx/ (fx+ seq-t 127) 128)))
+            (st/at-karg-u64 eng 0 qkv) (st/at-karg-u64 eng 1 dao)
+            (st/at-karg-u64 eng 2 fa-m) (st/at-karg-u64 eng 3 fa-l) (st/at-karg-u64 eng 4 fa-d)
+            (st/at-karg-u64 eng 5 dq) (st/at-karg-u64 eng 6 dk) (st/at-karg-u64 eng 7 dv)
+            (st/at-karg-u32 eng 8 seq-t) (st/at-karg-u32 eng 9 nh) (st/at-karg-u32 eng 10 nkv) (st/at-karg-f32 eng 11 scale)
+            (if (fx= det 0)
+              (cond
+                ((and use-fa3 (fx= Dh 64))
+                 (st/at-klaunch eng m4 "k_fa3_bwd_dkv_dq_d64_sm90" gkv-x gkv-y 1 256 1 1 83456 stream))
+                (use-fa3
+                 (st/at-klaunch eng m4 "k_fa3_bwd_dkv_dq_d128_sm90" gkv-x gkv-y 1 256 1 1 148992 stream))
+                ((fx= Dh 64)
+                 (st/at-klaunch eng m2 "k_fa2_bwd_dkv_dq_d64" gkv-x gkv-y 1 256 1 1 84480 stream))
+                (t
+                 (st/at-klaunch eng m2 "k_fa2_bwd_dkv_dq_d128" gkv-x gkv-y 1 256 1 1 133632 stream)))
+              (let ((r1 (cond
+                          ((and use-fa3 (fx= Dh 64))
+                           (st/at-klaunch eng m4 "k_fa3_bwd_dkv_d64_sm90" gkv-x gkv-y 1 256 1 1 67072 stream))
+                          (use-fa3
+                           (st/at-klaunch eng m4 "k_fa3_bwd_dkv_d128_sm90" gkv-x gkv-y 1 256 1 1 132608 stream))
+                          ((fx= Dh 64)
+                           (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d64" gkv-x gkv-y 1 256 1 1 68096 stream))
+                          (t
+                           (st/at-klaunch eng m2 "k_fa2_bwd_dkv_d128" gkv-x gkv-y 1 256 1 1 133632 stream)))))
+                (if (not (fx= r1 0)) r1
+                  (progn
+                    (st/at-karg-u64 eng 0 qkv) (st/at-karg-u64 eng 1 dao)
+                    (st/at-karg-u64 eng 2 fa-m) (st/at-karg-u64 eng 3 fa-l) (st/at-karg-u64 eng 4 fa-d)
+                    (st/at-karg-u64 eng 5 dq)
+                    (st/at-karg-u32 eng 6 seq-t) (st/at-karg-u32 eng 7 nh) (st/at-karg-u32 eng 8 nkv) (st/at-karg-f32 eng 9 scale)
+                    (if (fx= Dh 64)
+                      (st/at-klaunch eng m2 "k_fa2_bwd_dq_d64" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 33536 stream)
+                      (st/at-klaunch eng m2 "k_fa2_bwd_dq_d128" (fx* B nh) (fx/ (fx+ seq-t 63) 64) 1 128 1 1 66304 stream)))))))))))
+
+  ;; Copies AtDeviceOutputSlot (80 B) into AtStepMetrics (104 B) leaving wall/gpu/submit timing slots intact.
+  (def at-populate-metrics-from-slot ((slot int) (dst int)) -> i64 !ffi
+    (ffi-write-f64 dst 0 (ffi-read-f64 slot 0))
+    (ffi-write-f64 dst 8 (ffi-read-f64 slot 8))
+    (ffi-write-f64 dst 16 (ffi-read-f64 slot 16))
+    (ffi-write-f64 dst 24 (ffi-read-f64 slot 24))
+    (ffi-write-f64 dst 32 (ffi-read-f64 slot 32))
+    (ffi-write-i64 dst 64 (ffi-read-i64 slot 40))
+    (ffi-write-i64 dst 72 (ffi-read-i64 slot 48))
+    (ffi-write-i64 dst 80 (ffi-read-i64 slot 56))
+    (ffi-write-i32 dst 88 (ffi-read-i32 slot 64))
+    (ffi-write-i32 dst 92 (ffi-read-i32 slot 68))
+    (ffi-write-i32 dst 96 (ffi-read-i32 slot 72))
+    (ffi-write-i32 dst 100 0) 0))

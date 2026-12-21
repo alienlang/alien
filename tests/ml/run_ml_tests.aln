@@ -2765,9 +2765,15 @@
                nil
                "[ALL PASS] AlienTrain-GPU host whitebox"
                t1))
-         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2))))
-    (run-modes-entry repo-dir alien "test_pure_aln" "ext/ml/train/test_pure_aln.aln"
-      (list "--strict-types") "xa-cli-main" "[ALL PASS]" modes t2)))
+         (modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2)))
+         (t3 (run-modes-entry repo-dir alien "test_pure_aln" "ext/ml/train/test_pure_aln.aln"
+               (list "--strict-types") "xa-cli-main" "[ALL PASS]" modes t2)))
+    (run-marker-check repo-dir
+      "m37_train_cuda_pure_aln_test (Pure-Alien PTX 7.8/8.5 + 32-export C11 ABI)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m37_train_cuda_pure_aln_test.aln")
+      nil
+      "M37_TRAIN_CUDA_PURE_ALN_OK"
+      t3)))
 
 ;; Run AlienServe CPU host C++ test (self-contained mock CUDA + verbatim k_sample_rows) and real-engine ACR E2E suite.
 (def- run-serve ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
