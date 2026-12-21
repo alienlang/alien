@@ -1,0 +1,622 @@
+;;; HTTP/1.1 server of the pure Typed Alien-S web unikernel: request framing (CRLFCRLF with a resumable scan),
+;;; RFC 9112 request-line and header-field validation (token methods, origin-form and absolute-form targets,
+;;; HTTP/1.0 and 1.1, leading empty lines ignored, bare CR/LF and obs-fold rejection, exactly one valid Host,
+;;; Content-Length/Transfer-Encoding smuggling guards, comma-separated Connection tokens), routing, and the W1
+;;; dynamic JSON API and W8a 10k in-memory KV handlers with exact bench/web body bytes.
+
+;; Number formatting and byte classes.
+(def uk-fmt-src () -> list
+  '(;; Decimal digit count of 0 <= v < 10^18.
+    (def dec_len ((v i64)) -> i64
+      (let ((n i64 1)
+            (x i64 v))
+        (while (>= x 10)
+          (set! x (shr (umulh x -3689348814741910323) 3))
+          (set! n (+ n 1)))
+        (return n)))
+
+    ;; Writes the decimal digits of 0 <= v < 10^18 at q[off..]; returns the digit count.
+    (def put_dec ((q (slice u8 mut)) (off i64) (v i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let* ((n i64 (call-leaf dec_len v))
+             (i i64 (+ off n))
+             (x i64 v))
+        (if (or (< off 0) (> off (- K-QLEN n))) (return (at q -1)))
+        (while (> i off)
+          (let ((d i64 (shr (umulh x -3689348814741910323) 3)))
+            (set! i (- i 1))
+            (put! q i (+ 48 (- x (* d 10))))
+            (set! x d)))
+        (return n)))
+
+    ;; 1 when byte c is an RFC 9110 tchar, else 0 (two 64-bit class masks).
+    (def tchar_p ((c i64)) -> i64
+      (if (< c 64) (return (bit-and (shr 288068722172624896 c) 1)))
+      (if (< c 128) (return (bit-and (shr 6341068274398134270 (- c 64)) 1)))
+      (return 0))
+
+    ;; 1 when byte c may appear in a Host authority (unreserved, sub-delims, ':', '[', ']', '%'), else 0.
+    (def host_char_p ((c i64)) -> i64
+      (if (< c 64) (return (bit-and (shr 3458623716202643456 c) 1)))
+      (if (< c 128) (return (bit-and (shr 5188146765093666814 (- c 64)) 1)))
+      (return 0))
+
+    ;; Length of the leading ASCII digit run of q[o, o+n).
+    (def digits_len ((q (slice u8)) (o i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< o 0) (< n 0) (> o (- K-QLEN n))) (return (at q -1)))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((c i64 (at q (+ o i))))
+            (if (or (< c 48) (> c 57)) (break)))
+          (set! i (+ i 1)))
+        (return i)))
+
+    ;; Value of the n-digit decimal run at q[o..] (n <= 18).
+    (def digits_val ((q (slice u8)) (o i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< o 0) (< n 0) (> n 18) (> o (- K-QLEN n))) (return (at q -1)))
+      (let ((i i64 0)
+            (v i64 0))
+        (while (< i n)
+          (set! v (+ (* v 10) (- (at q (+ o i)) 48)))
+          (set! i (+ i 1)))
+        (return v)))
+
+    ;; JSON-escaped length of q[o, o+n) ('"' and '\' gain a backslash).
+    (def jesc_len ((q (slice u8)) (o i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< o 0) (< n 0) (> o (- K-QLEN n))) (return (at q -1)))
+      (let ((i i64 0)
+            (m i64 n))
+        (while (< i n)
+          (let ((c i64 (at q (+ o i))))
+            (if (or (= c 34) (= c 92)) (set! m (+ m 1))))
+          (set! i (+ i 1)))
+        (return m)))
+
+    ;; Copies q[src, src+n) to q[dst..] JSON-escaped (non-overlapping ranges); returns the bytes written.
+    (def jesc_copy ((q (slice u8 mut)) (dst i64) (src i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< src 0) (< n 0) (> n 4096) (> src (- K-QLEN n)) (< dst 0) (> dst (- K-QLEN (* 2 n))))
+        (return (at q -1)))
+      (let ((i i64 0)
+            (w i64 dst))
+        (while (< i n)
+          (let ((c i64 (at q (+ src i))))
+            (if (or (= c 34) (= c 92))
+              (progn (put! q w 92) (set! w (+ w 1))))
+            (put! q w c)
+            (set! w (+ w 1)))
+          (set! i (+ i 1)))
+        (return (- w dst))))
+
+    ;; Index just past the first CRLFCRLF in q[o, o+n), scanning from `from` (bytes already known to hold no
+    ;; terminator, so a request split over many segments is scanned once), or -1.
+    (def find_hdr_end ((q (slice u8)) (o i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< o 0) (< n 0) (> o (- K-QLEN n))) (return (at q -1)))
+      (let ((i i64 3))
+        (while (< i n)
+          (if (= (at q (+ o i)) 10)
+            (if (and (= (at q (+ o (- i 1))) 13) (= (load-u16 q (+ o (- i 3))) 2573))
+              (return (+ i 1))))
+          (set! i (+ i 1)))
+        (return -1)))))
+
+;; Request-line and header-field validation.
+(def uk-parse-src () -> list
+  '(;; Records Connection tokens of the value q[v, vend): comma-separated, OWS-trimmed, case-insensitive
+    ;; "close" (K-P-CLOSE) and "keep-alive" (K-P-KA).
+    (def http_conn_tokens ((q (slice u8 mut)) (v i64) (vend i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< v 0) (> vend K-QLEN) (> v vend)) (return (at q -1)))
+      (let ((a i64 v))
+        (while (< a vend)
+          (let ((b i64 a))
+            (while (and (< b vend) (!= (at q b) 44))
+              (set! b (+ b 1)))
+            (let ((s0 i64 a)
+                  (e0 i64 b))
+              (while (and (< s0 e0) (or (= (at q s0) 32) (= (at q s0) 9)))
+                (set! s0 (+ s0 1)))
+              (while (and (> e0 s0) (or (= (at q (- e0 1)) 32) (= (at q (- e0 1)) 9)))
+                (set! e0 (- e0 1)))
+              (if (and (= (- e0 s0) 5) (= (bit-or (load-u32 q s0) 538976288) (lit-word "clos"))
+                       (= (bit-or (at q (+ s0 4)) 32) 101))
+                (put-u64! q K-P-CLOSE 1))
+              (if (and (= (- e0 s0) 10) (= (bit-or (load-u64 q s0) 2314885530818453536) (lit-word "keep-ali"))
+                       (= (bit-or (load-u16 q (+ s0 8)) 8224) (lit-word "ve")))
+                (put-u64! q K-P-KA 1)))
+            (set! a (+ b 1))))
+        (return 0)))
+
+    ;; 1 when byte c is an ASCII hex digit, else 0.
+    (def hex_p ((c i64)) -> i64
+      (return (if (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 70)) (and (>= c 97) (<= c 102))) 1 0)))
+
+    ;; 1 when q[a, b) is an RFC 3986 dec-octet IPv4 address (four 0..255 fields, no leading zeros), else 0.
+    (def ipv4_ok ((q (slice u8)) (a i64) (b i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< a 0) (> b K-QLEN) (>= a b)) (return 0))
+      (let ((i i64 a)
+            (fields i64 0))
+        (while (< i b)
+          (let* ((n i64 (call-leaf digits_len q i (- b i)))
+                 (v i64 (if (and (>= n 1) (<= n 3)) (call-leaf digits_val q i n) 256)))
+            (if (or (> v 255) (and (> n 1) (= (at q i) 48))) (return 0))
+            (set! fields (+ fields 1))
+            (set! i (+ i n))
+            (if (< i b)
+              (progn
+                (if (or (!= (at q i) 46) (= (+ i 1) b)) (return 0))
+                (set! i (+ i 1))))))
+        (return (if (= fields 4) 1 0))))
+
+    ;; 1 when q[a, b) is an RFC 3986 IP-literal body, else 0: IPvFuture ("v" HEXDIG+ "." then unreserved /
+    ;; sub-delims / ":"), or an IPv6address: hex groups of 1..4 digits separated by ':', at most one "::", an
+    ;; optional dotted IPv4 tail as the last two groups, exactly 8 groups without "::" and at most 7 with it.
+    (def ip_literal_ok ((q (slice u8)) (a i64) (b i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< a 0) (> b K-QLEN) (>= a b)) (return 0))
+      (if (= (bit-or (at q a) 32) 118)
+        (let ((i i64 (+ a 1)))
+          (while (and (< i b) (= (call-leaf hex_p (at q i)) 1))
+            (set! i (+ i 1)))
+          (if (or (= i (+ a 1)) (>= (+ i 1) b) (!= (at q i) 46)) (return 0))
+          (set! i (+ i 1))
+          (while (< i b)
+            (let ((c i64 (at q i)))
+              (if (or (= (call-leaf host_char_p c) 0) (= c 91) (= c 93) (= c 37)) (return 0)))
+            (set! i (+ i 1)))
+          (return 1)))
+      (let ((i i64 a)
+            (groups i64 0)
+            (dbl i64 0))
+        (if (= (at q i) 58)
+          (progn
+            (if (or (>= (+ i 1) b) (!= (at q (+ i 1)) 58)) (return 0))
+            (set! dbl 1)
+            (set! i (+ i 2))))
+        (while (< i b)
+          (let ((j i64 i))
+            (while (and (< j b) (= (call-leaf hex_p (at q j)) 1))
+              (set! j (+ j 1)))
+            (if (and (< j b) (= (at q j) 46))
+              ;; Dotted IPv4 tail: the rest of the literal, counted as two groups.
+              (progn
+                (if (= (call-leaf ipv4_ok q i b) 0) (return 0))
+                (set! groups (+ groups 2))
+                (set! i b)
+                (break)))
+            (if (or (= j i) (> (- j i) 4)) (return 0))
+            (set! groups (+ groups 1))
+            (set! i j)
+            (if (< i b)
+              (progn
+                (if (!= (at q i) 58) (return 0))
+                (set! i (+ i 1))
+                (if (and (< i b) (= (at q i) 58))
+                  (progn
+                    (if (= dbl 1) (return 0))
+                    (set! dbl 1)
+                    (set! i (+ i 1)))
+                  (if (= i b) (return 0)))))))
+        (if (> groups 8) (return 0))
+        (return (if (= dbl 1) (if (<= groups 7) 1 0) (if (= groups 8) 1 0)))))
+
+    ;; Authority q[v, vend) shared by Host and absolute-form targets: 0 malformed, 1 well-formed with an empty host,
+    ;; 2 well-formed with a non-empty host. Host is a reg-name or IPv4 address (unreserved / sub-delims / valid %XX
+    ;; triplets) or a bracketed IP literal, optionally followed by ":" and decimal port digits.
+    (def http_host_ok ((q (slice u8)) (v i64) (vend i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< v 0) (> vend K-QLEN) (> v vend)) (return (at q -1)))
+      (let ((i i64 v))
+        (if (and (< i vend) (= (at q i) 91))
+          (progn
+            (set! i (+ i 1))
+            (while (and (< i vend) (!= (at q i) 93))
+              (set! i (+ i 1)))
+            (if (or (>= i vend) (= (call-leaf ip_literal_ok q (+ v 1) i) 0)) (return 0))
+            (set! i (+ i 1)))
+          (while (and (< i vend) (!= (at q i) 58))
+            (let ((c i64 (at q i)))
+              (if (= c 37)
+                (progn
+                  (if (or (> (+ i 3) vend) (= (call-leaf hex_p (at q (+ i 1))) 0) (= (call-leaf hex_p (at q (+ i 2))) 0))
+                    (return 0))
+                  (set! i (+ i 2)))
+                (if (or (= (call-leaf host_char_p c) 0) (= c 91) (= c 93)) (return 0))))
+            (set! i (+ i 1))))
+        (let ((host-end i64 i))
+          (if (< i vend)
+            (progn
+              (if (!= (at q i) 58) (return 0))
+              (set! i (+ i 1))
+              (if (!= (call-leaf digits_len q i (- vend i)) (- vend i)) (return 0))))
+          (return (if (> host-end v) 2 1)))))))
+
+;; Header-field validation.
+(def uk-field-src () -> list
+  '(;; Validates one header field line q[p, end) (end = index of its LF, CR before it) and records Host,
+    ;; Content-Length, Transfer-Encoding and Connection facts in the parse scratch. Returns 0 or 1 (bad request).
+    (def http_field ((q (slice u8 mut)) (p i64) (end i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< p 0) (> end K-QLEN) (< (- end p) 3) (!= (at q (- end 1)) 13)) (return 1))
+      (let ((i i64 p)
+            (vend i64 (- end 1)))
+        (while (and (< i vend) (= (call-leaf tchar_p (at q i)) 1))
+          (set! i (+ i 1)))
+        (if (or (= i p) (>= i vend) (!= (at q i) 58)) (return 1))
+        (let ((nl i64 (- i p))
+              (v i64 (+ i 1)))
+          (while (and (< v vend) (or (= (at q v) 32) (= (at q v) 9)))
+            (set! v (+ v 1)))
+          (let ((k i64 v))
+            (while (< k vend)
+              (let ((c i64 (at q k)))
+                (if (or (and (< c 32) (!= c 9)) (= c 127)) (return 1)))
+              (set! k (+ k 1))))
+          (while (and (> vend v) (or (= (at q (- vend 1)) 32) (= (at q (- vend 1)) 9)))
+            (set! vend (- vend 1)))
+          (if (and (= nl 4) (= (bit-or (load-u32 q p) 538976288) (lit-word "host")))
+            (progn
+              (if (= (call-leaf http_host_ok q v vend) 0) (return 1))
+              (put-u64! q K-P-HOST (+ (load-u64 q K-P-HOST) 1))))
+          (if (and (= nl 14) (= (bit-or (load-u64 q p) 2314885530818453536) (lit-word "content-"))
+                   (= (bit-or (load-u32 q (+ p 8)) 538976288) (lit-word "leng"))
+                   (= (bit-or (load-u16 q (+ p 12)) 8224) (lit-word "th")))
+            (let ((dl i64 (call-leaf digits_len q v (- vend v))))
+              (if (or (= dl 0) (!= dl (- vend v)) (> dl 18) (>= (load-u64 q K-P-CL) 0)) (return 1))
+              (put-u64! q K-P-CL (call-leaf digits_val q v dl))))
+          (if (and (= nl 17) (= (bit-or (load-u64 q p) 2314885530818453536) (lit-word "transfer"))
+                   (= (bit-or (load-u64 q (+ p 8)) 2314885530818453536) (lit-word "-encodin"))
+                   (= (bit-or (at q (+ p 16)) 32) 103))
+            (return 1))
+          (if (and (= nl 10) (= (bit-or (load-u64 q p) 2314885530818453536) (lit-word "connecti"))
+                   (= (bit-or (load-u16 q (+ p 8)) 8224) (lit-word "on")))
+            (call-leaf http_conn_tokens q v vend))
+          (return 0))))))
+
+;; Request target and request line.
+(def uk-target-src () -> list
+  '(;; Narrows an absolute-form target (http:// or https://, RFC 9112 3.2.2) in K-P-A/K-P-B to its path: the
+    ;; authority (non-empty, validated by http_host_ok) ends at the first '/' or '?'; without a '/' the path is
+    ;; empty and no route matches. A malformed URI leaves K-P-A unchanged so the caller answers 400.
+    (def http_abs_target ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((tg i64 (load-u64 q K-P-A))
+            (tl i64 (load-u64 q K-P-B)))
+        (if (or (< tg 0) (< tl 0) (> tg (- K-QLEN tl))) (return (at q -1)))
+        (if (< tl 8) (return 0))
+        (let* ((w i64 (bit-or (load-u64 q tg) 2314885530818453536))
+               (skip i64 (if (= (bit-and w 72057594037927935) (lit-word "http://")) 7
+                           (if (= w (lit-word "https://")) 8 0)))
+               (i i64 skip))
+          (if (= skip 0) (return 0))
+          (while (and (< i tl) (!= (at q (+ tg i)) 47) (!= (at q (+ tg i)) 63))
+            (set! i (+ i 1)))
+          ;; An http(s) URI needs a non-empty host (RFC 9110 4.2.1).
+          (if (!= (call-leaf http_host_ok q (+ tg skip) (+ tg i)) 2) (return 0))
+          (put-u64! q K-P-A (+ tg i))
+          (put-u64! q K-P-B (if (and (< i tl) (= (at q (+ tg i)) 47)) (- tl i) 0))
+          (return 0))))
+
+    ;; Parses the request at q[r, r+e) (e ends after CRLFCRLF): leading empty lines, method token, target
+    ;; (origin-form or absolute-form), version and every header field. Scratch: K-P-A/B target offset/length,
+    ;; K-P-HEAD, K-P-CLOSE (close after reply). Returns 0 (GET/HEAD), 1 (400 Bad Request) or 2 (other method).
+    (def http_parse ((q (slice u8 mut)) (r i64) (e i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (put-u64! q K-P-HOST 0)
+      (put-u64! q K-P-CLOSE 0)
+      (put-u64! q K-P-KA 0)
+      (put-u64! q K-P-HEAD 0)
+      (put-u64! q K-P-V10 0)
+      (put-u64! q K-P-CL -1)
+      (if (or (< r 0) (< e 16) (> r (- K-QLEN e))) (return 1))
+      (let* ((end i64 (+ r e))
+             (r0 i64 r))
+        (while (and (<= (+ r0 2) end) (= (load-u16 q r0) 2573))
+          (set! r0 (+ r0 2)))
+        (let ((i i64 r0))
+          (while (and (< i end) (= (call-leaf tchar_p (at q i)) 1))
+            (set! i (+ i 1)))
+          (if (or (= i r0) (>= (+ i 12) end) (!= (at q i) 32)) (return 1))
+          (let* ((ml i64 (- i r0))
+                 (get i64 (if (and (= ml 3) (= (bit-and (load-u32 q r0) 16777215) (lit-word "GET"))) 1 0))
+                 (head i64 (if (and (= ml 4) (= (load-u32 q r0) (lit-word "HEAD"))) 1 0))
+                 (tg i64 (+ i 1))
+                 (k i64 (+ i 1)))
+            ;; A recognized HEAD suppresses the body of any response, including a 400 for later errors.
+            (put-u64! q K-P-HEAD head)
+            (while (and (< k end) (> (at q k) 32) (< (at q k) 127))
+              (set! k (+ k 1)))
+            (if (or (= k tg) (>= (+ k 10) end) (!= (at q k) 32)) (return 1))
+            ;; A request-target never carries a fragment (RFC 9112 3.2).
+            (let ((f i64 tg))
+              (while (< f k)
+                (if (= (at q f) 35) (return 1))
+                (set! f (+ f 1))))
+            (let ((ver i64 (load-u64 q (+ k 1))))
+              (if (or (!= (load-u16 q (+ k 9)) 2573)
+                      (and (!= ver (lit-word "HTTP/1.1")) (!= ver (lit-word "HTTP/1.0"))))
+                (return 1))
+              (put-u64! q K-P-A tg)
+              (put-u64! q K-P-B (- k tg))
+              (put-u64! q K-P-V10 (if (= ver (lit-word "HTTP/1.0")) 1 0)))
+            (if (!= (at q tg) 47)
+              (progn
+                (call-leaf http_abs_target q)
+                (if (= (load-u64 q K-P-A) tg) (return 1))))
+            (let ((p i64 (+ k 11)))
+              (while (< p (- end 2))
+                (let ((lf i64 p))
+                  (while (and (< lf end) (!= (at q lf) 10))
+                    (set! lf (+ lf 1)))
+                  (if (or (>= lf end) (= (at q p) 32) (= (at q p) 9)) (return 1))
+                  (if (!= (call-leaf http_field q p lf) 0) (return 1))
+                  (set! p (+ lf 1))))
+              (if (!= p (- end 2)) (return 1)))
+            (if (> (load-u64 q K-P-HOST) 1) (return 1))
+            (if (and (= (load-u64 q K-P-V10) 0) (!= (load-u64 q K-P-HOST) 1)) (return 1))
+            (if (> (load-u64 q K-P-CL) 0) (return 1))
+            (if (and (= (load-u64 q K-P-V10) 1) (= (load-u64 q K-P-KA) 0)) (put-u64! q K-P-CLOSE 1))
+            (return (if (= (+ get head) 0) 2 0))))))))
+
+;; Response headers and fixed error responses.
+(def uk-resp-src () -> list
+  '(;; Writes the 200 header of `kind` (1 = W1 JSON with security headers, 8 = KV JSON, 4 = HTML) with
+    ;; content-length `clen` and the connection disposition at q[o..]; returns its length.
+    (def http_hdr ((q (slice u8 mut)) (o i64) (kind i64) (clen i64) (close i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q o 256)
+      (let ((w i64 0))
+        (if (= kind 1)
+          (progn
+            (put-lit! q o "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncontent-length: ")
+            (set! w (lit-len "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\nx-content-type-options: nosniff\r\nx-frame-options: DENY\r\ncontent-length: "))))
+        (if (= kind 8)
+          (progn
+            (put-lit! q o "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: ")
+            (set! w (lit-len "HTTP/1.1 200 OK\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: "))))
+        (if (= kind 4)
+          (progn
+            (put-lit! q o "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: ")
+            (set! w (lit-len "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: "))))
+        (set! w (+ w (call-leaf put_dec q (+ o w) clen)))
+        (win! q (+ o w) 32)
+        (if (= close 0)
+          (progn
+            (put-lit! q (+ o w) "\r\nconnection: keep-alive\r\n\r\n")
+            (return (+ w (lit-len "\r\nconnection: keep-alive\r\n\r\n")))))
+        (put-lit! q (+ o w) "\r\nconnection: close\r\n\r\n")
+        (return (+ w (lit-len "\r\nconnection: close\r\n\r\n")))))
+
+    ;; Appends an error response to `c`: 400 and 431 always close; 404 and 405 honor the request's connection
+    ;; disposition; a recognized HEAD request gets no body. Returns the bytes appended or -2 without room.
+    (def http_err ((q (slice u8 mut)) (c i64) (code i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((o i64 (call-leaf tx_reserve q c 256))
+             (close i64 (if (or (= code 400) (= code 431) (= (load-u64 q K-P-CLOSE) 1)) 1 0))
+             (head i64 (load-u64 q K-P-HEAD))
+             (w i64 o)
+             (blen i64 (if (= code 400) 11 (if (= code 431) 31 (if (= code 404) 9 18)))))
+        (if (< o 0) (return -2))
+        (win! q o 256)
+        (if (= code 400) (progn (put-lit! q o "HTTP/1.1 400 Bad Request\r\n") (set! w (+ o (lit-len "HTTP/1.1 400 Bad Request\r\n")))))
+        (if (= code 431)
+          (progn (put-lit! q o "HTTP/1.1 431 Request Header Fields Too Large\r\n") (set! w (+ o (lit-len "HTTP/1.1 431 Request Header Fields Too Large\r\n")))))
+        (if (= code 404) (progn (put-lit! q o "HTTP/1.1 404 Not Found\r\n") (set! w (+ o (lit-len "HTTP/1.1 404 Not Found\r\n")))))
+        (if (= code 405)
+          (progn (put-lit! q o "HTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD\r\n") (set! w (+ o (lit-len "HTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD\r\n")))))
+        (if (= w o) (return (at q -1)))
+        (win! q w 128)
+        (put-lit! q w "content-type: text/plain; charset=utf-8\r\ncontent-length: ")
+        (set! w (+ w (lit-len "content-type: text/plain; charset=utf-8\r\ncontent-length: ")))
+        (set! w (+ w (call-leaf put_dec q w blen)))
+        (win! q w 64)
+        (if (= close 1)
+          (progn (put-lit! q w "\r\nconnection: close\r\n\r\n") (set! w (+ w (lit-len "\r\nconnection: close\r\n\r\n"))))
+          (progn (put-lit! q w "\r\nconnection: keep-alive\r\n\r\n") (set! w (+ w (lit-len "\r\nconnection: keep-alive\r\n\r\n")))))
+        (if (= head 0)
+          (progn
+            (win! q w 32)
+            (if (= code 400) (put-lit! q w "Bad Request"))
+            (if (= code 431) (put-lit! q w "Request Header Fields Too Large"))
+            (if (= code 404) (put-lit! q w "Not Found"))
+            (if (= code 405) (put-lit! q w "Method Not Allowed"))
+            (set! w (+ w blen))))
+        (call-leaf tx_commit q c w)
+        (if (= close 1)
+          (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ)))
+        (if (= code 404) (cnt! q K-S-H404) (cnt! q K-S-HBAD))
+        (return (- w o))))))
+
+;; W1 dynamic JSON API and W8a KV handlers.
+(def uk-app-src () -> list
+  '(;; W1 `GET /users/:id/posts/:slug?fmt=X`: matches the target in K-P-A/K-P-B and appends
+    ;; {"id":ID,"slug":"SLUG","fmt":"FMT","ok":true} (ID canonical decimal, fmt = the first fmt= parameter,
+    ;; default "full"). Returns bytes appended, -1 when the route does not match, or -2 without room.
+    (def w1_render ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((tg i64 (load-u64 q K-P-A))
+             (tl i64 (load-u64 q K-P-B)))
+        (if (or (< tg 0) (< tl 0) (> tg (- K-QLEN tl))) (return (at q -1)))
+        (if (or (< tl 16) (!= (bit-and (load-u64 q tg) 72057594037927935) (lit-word "/users/"))) (return -1))
+        (let* ((idl i64 (call-leaf digits_len q (+ tg 7) (- tl 7)))
+               (ps i64 (+ (+ tg 7) idl))
+               (pend i64 (+ tg tl)))
+          (if (or (= idl 0) (> idl 18) (> (+ ps 8) pend)
+                  (!= (bit-and (load-u64 q ps) 72057594037927935) (lit-word "/posts/")))
+            (return -1))
+          (let* ((ss i64 (+ ps 7))
+                 (se i64 ss))
+            (while (and (< se pend) (!= (at q se) 63))
+              (if (= (at q se) 47) (return -1))
+              (set! se (+ se 1)))
+            (if (= se ss) (return -1))
+            (let ((fo i64 0)
+                  (fl i64 0))
+              (if (< se pend)
+                (let ((a i64 (+ se 1)))
+                  (while (< a pend)
+                    (let ((b i64 a))
+                      (while (and (< b pend) (!= (at q b) 38))
+                        (set! b (+ b 1)))
+                      (if (and (= fo 0) (>= (- b a) 4) (= (load-u32 q a) (lit-word "fmt=")))
+                        (progn (set! fo (+ a 4)) (set! fl (- b (+ a 4)))))
+                      (set! a (+ b 1))))))
+              (let* ((id i64 (call-leaf digits_val q (+ tg 7) idl))
+                     (sl i64 (call-leaf jesc_len q ss (- se ss)))
+                     (fe i64 (if (= fo 0) 4 (call-leaf jesc_len q fo fl)))
+                     (blen i64 (+ (+ 36 (call-leaf dec_len id)) (+ sl fe)))
+                     (o i64 (call-leaf tx_reserve q c (+ blen 256))))
+                (if (< o 0) (return -2))
+                (let* ((h i64 (call-leaf http_hdr q o 1 blen (load-u64 q K-P-CLOSE)))
+                       (w i64 (+ o h)))
+                  (win! q w 64)
+                  (put-lit! q w "{\"id\":")
+                  (set! w (+ w 6))
+                  (set! w (+ w (call-leaf put_dec q w id)))
+                  (win! q w 16)
+                  (put-lit! q w ",\"slug\":\"")
+                  (set! w (+ w 9))
+                  (set! w (+ w (call-leaf jesc_copy q w ss (- se ss))))
+                  (win! q w 16)
+                  (put-lit! q w "\",\"fmt\":\"")
+                  (set! w (+ w 9))
+                  (if (= fo 0)
+                    (progn (win! q w 8) (put-lit! q w "full") (set! w (+ w 4)))
+                    (set! w (+ w (call-leaf jesc_copy q w fo fl))))
+                  (win! q w 16)
+                  (put-lit! q w "\",\"ok\":true}")
+                  (set! w (+ w 12))
+                  (call-leaf tx_commit q c (if (= (load-u64 q K-P-HEAD) 1) (+ o h) w))
+                  (return (- w o)))))))))
+
+    ;; W8a `GET /kv/:id`: appends {"k":ID,"v":"VALUE"} from the shared 10k-entry table (ID canonical decimal,
+    ;; "missing" outside [0, 10000)). Returns bytes appended, -1 when the route does not match, or -2 without room.
+    (def kv_render ((q (slice u8 mut)) (s (slice u8)) (c i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< (len s) K-SLEN)) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((tg i64 (load-u64 q K-P-A))
+             (tl i64 (load-u64 q K-P-B))
+             (pe i64 4))
+        (if (or (< tg 0) (< tl 0) (> tg (- K-QLEN tl))) (return (at q -1)))
+        (if (or (< tl 5) (!= (load-u32 q tg) (lit-word "/kv/"))) (return -1))
+        (while (and (< pe tl) (!= (at q (+ tg pe)) 63))
+          (set! pe (+ pe 1)))
+        (let ((idl i64 (call-leaf digits_len q (+ tg 4) (- pe 4))))
+          (if (or (= idl 0) (> idl 18) (!= idl (- pe 4))) (return -1))
+          (let* ((id i64 (call-leaf digits_val q (+ tg 4) idl))
+                 (slot i64 (+ K-KV (shl (if (< id K-KVN) id 0) 5)))
+                 (vl i64 (if (< id K-KVN) (at s slot) 7))
+                 (blen i64 (+ (+ 13 (call-leaf dec_len id)) vl))
+                 (o i64 (call-leaf tx_reserve q c (+ blen 256))))
+            (if (< o 0) (return -2))
+            (let* ((h i64 (call-leaf http_hdr q o 8 blen (load-u64 q K-P-CLOSE)))
+                   (w i64 (+ o h)))
+              (win! q w 64)
+              (put-lit! q w "{\"k\":")
+              (set! w (+ w 5))
+              (set! w (+ w (call-leaf put_dec q w id)))
+              (win! q w 64)
+              (put-lit! q w ",\"v\":\"")
+              (set! w (+ w 6))
+              (if (< id K-KVN)
+                (set! w (+ w (call-leaf copy_s2q q s w (bit-or (shl (+ slot 1) 16) vl))))
+                (progn (win! q w 8) (put-lit! q w "missing") (set! w (+ w 7))))
+              (win! q w 8)
+              (put-lit! q w "\"}")
+              (set! w (+ w 2))
+              (call-leaf tx_commit q c (if (= (load-u64 q K-P-HEAD) 1) (+ o h) w))
+              (return (- w o)))))))
+
+    ;; Builds the 10,000-entry KV store "val-<i>-tier<i&7>" as length-prefixed 32-byte slots in `s`.
+    (def kv_init ((s (slice u8 mut))) -> i64
+      (if (< (len s) K-SLEN) (return (at s -1)))
+      (let ((i i64 0))
+        (while (< i K-KVN)
+          (let* ((o i64 (+ K-KV (shl i 5)))
+                 (n i64 (call-leaf dec_len i))
+                 (w i64 (+ o 5)))
+            (swin! s o 32)
+            (put-u32! s (+ o 1) (lit-word "val-"))
+            (let ((x i64 i)
+                  (k i64 (+ w n)))
+              (while (> k w)
+                (let ((d i64 (shr (umulh x -3689348814741910323) 3)))
+                  (set! k (- k 1))
+                  (put! s k (+ 48 (- x (* d 10))))
+                  (set! x d))))
+            (set! w (+ w n))
+            (swin! s w 8)
+            (put-u32! s w (lit-word "-tie"))
+            (put! s (+ w 4) 114)
+            (put! s (+ w 5) (+ 48 (bit-and i 7)))
+            (put! s o (+ 10 n)))
+          (set! i (+ i 1)))
+        (return K-KVN)))))
+
+;; Per-connection request loop.
+(def uk-serve-src () -> list
+  '(;; Routes one parsed request and appends its response; returns bytes appended or -2 without room.
+    (def http_route ((q (slice u8 mut)) (s (slice u8)) (c i64) (pr i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((hit i64 -1))
+        (if (= pr 1) (return (call-leaf http_err q c 400)))
+        (if (= pr 0)
+          (progn
+            (set! hit (call-leaf w1_render q c))
+            (if (= hit -1) (set! hit (call-leaf kv_render q s c)))
+            (if (= hit -1) (set! hit (call-leaf w4_render q c)))
+            (if (!= hit -1) (return hit))
+            (return (call-leaf http_err q c 404))))
+        (return (call-leaf http_err q c 405))))
+
+    ;; Serves every complete request buffered on `c` in order (pipelining) with a read cursor, compacting the
+    ;; request buffer once at the end; stops when the response stream is full (resumed by later ACKs) or after
+    ;; a closing response. The CRLFCRLF scan resumes where the previous one stopped.
+    (def http_process ((q (slice u8 mut)) (s (slice u8)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((served i64 0)
+            (rb i64 (+ c K-CF-RXB))
+            (rd i64 0)
+            (rxlen i64 (load-u64 q (+ c K-CF-RXLEN))))
+        (if (or (< rxlen 0) (> rxlen K-CF-RXCAP)) (return (at q -1)))
+        (while (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0)
+          ;; Empty lines before a request line are skipped (RFC 9112 2.2), never framed as a request.
+          (while (and (<= (+ rd 2) rxlen) (= (load-u16 q (+ rb rd)) 2573))
+            (set! rd (+ rd 2))
+            (put-u64! q (+ c K-CF-SCAN) 0))
+          (let* ((scan i64 (if (= rd 0) (load-u64 q (+ c K-CF-SCAN)) 0))
+                 (from i64 (if (> scan 3) (- scan 3) 0))
+                 (e0 i64 (call-leaf find_hdr_end q (+ (+ rb rd) from) (- (- rxlen rd) from)))
+                 (e i64 (if (< e0 0) -1 (+ e0 from))))
+            (if (< e 0)
+              (progn
+                (put-u64! q (+ c K-CF-SCAN) (- rxlen rd))
+                (if (>= (- rxlen rd) K-CF-RXCAP)
+                  (progn
+                    (put-u64! q K-P-CLOSE 1)
+                    (put-u64! q K-P-HEAD (if (= (bit-and (load-u64 q (+ rb rd)) 1099511627775) (lit-word "HEAD ")) 1 0))
+                    (if (>= (call-leaf http_err q c 431) 0) (set! rd rxlen))))
+                (break)))
+            (let* ((t0 i64 (x64-rdtsc))
+                   (pr i64 (call-leaf http_parse q (+ rb rd) e))
+                   (n i64 (call-leaf http_route q s c pr)))
+              (if (= n -2) (break))
+              (cnt! q K-S-HTTP)
+              (cnt+! q K-S-CYCHTTP (- (x64-rdtsc) t0))
+              (if (and (!= pr 1) (= (load-u64 q K-P-CLOSE) 1))
+                (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ)))
+              (put-u64! q (+ c K-CF-SCAN) 0)
+              (set! rd (+ rd e))
+              (set! served (+ served 1)))))
+        (if (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0) (set! rd rxlen))
+        (if (and (> rd 0) (< rd rxlen)) (call-leaf copy_fwd q rb (+ rb rd) (- rxlen rd)))
+        (put-u64! q (+ c K-CF-RXLEN) (- rxlen rd))
+        (return served)))))
