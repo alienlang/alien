@@ -602,7 +602,10 @@
              (ok i64 (if (and (!= scrub_ok 0) (!= crb_ret 0) (!= ho_ok 0) (!= pcr12 0)
                               (u>= peak 131072) (u<= peak 458752)) 1 0))
              (p i64 0))
-        ;; "BPK_KVM_STAGE1 status="
+        ;; "KERNEL_ENTERED=1 BPK_KVM_STAGE1 status="
+        (set! p (call-leaf s1_fmt_w out p 4998797971955008843 8))
+        (set! p (call-leaf s1_fmt_w out p 3548067145961526350 8))
+        (set! p (call-leaf s1_fmt_w out p 32 1))
         (set! p (call-leaf s1_fmt_w out p 6867239888531181634 8))
         (set! p (call-leaf s1_fmt_w out p 8295684687234421843 8))
         (set! p (call-leaf s1_fmt_w out p 67566101094772 6))
@@ -664,6 +667,19 @@
         (while (< j 65536) (put! arena (+ 17712 j) (bit-and (* j 131) 255)) (set! j (+ j 1))))
       (if (< (call-leaf s1_crc32c arena 83248) 0) (return -2))
       (return 83328))
+
+    ;; Initializes Stage-1 workspace (stack guard paint + arena staging + CRC) and snapshots BootMedia
+    ;; from media[0..560) into private Stage-1 RAM arena[83328..83888) (no TOCTOU); stack limit in arena[83912].
+    (def s1_guest_init_and_snap ((arena (slice u8 mut)) (stk (slice u8 mut)) (media (slice u8))) -> i64
+      (if (or (< (len arena) 83968) (< (len media) 560)) (return -1))
+      (let* ((lim i64 (load-u64 arena 83912))
+             (pk i64 (call-leaf s1_guest_init_workspace arena stk lim)))
+        (if (< pk 0) (return pk))
+        (let ((i i64 0))
+          (while (< i 560)
+            (put! arena (+ 83328 i) (at media i))
+            (set! i (+ i 1))))
+        (return pk)))
 
     ;; Packs Root-6 choice_args from winning AOSC record at bm[0..256) (mirror 1=0, 2=128) and runs
     ;; s1_ba_slot_choice + Phase 0 TPM CRB MMIO + Root 3 release admit.
@@ -818,11 +834,134 @@
           (set! i (+ i 8)))
         (return 0)))))
 
-;; Combines the 13 core K10 leaves with guest TPM/boot/handoff leaves for live KVM builds.
+;; Build `(set! p (call-leaf s1_fmt_w out p val len))` list for one fail-tag chunk sequence.
+(def xa-bpk-s1-fail-calls (cs acc)
+  (if (null cs) (reverse acc)
+    (xa-bpk-s1-fail-calls (cdr cs)
+      (cons (list 'set! 'p (list 'call-leaf 's1_fmt_w 'out 'p (car (car cs)) (cadr (car cs)))) acc))))
+
+;; Emit one `(if (= code k) ...)` arm for s1_fmt_fail appending little-endian 8-byte ASCII chunks.
+(def xa-bpk-s1-fail-arm (k chunks)
+  (list 'if (list '= 'code k) (cons 'progn (xa-bpk-s1-fail-calls chunks nil))))
+
+;; Emit all 22 fail-tag branches of s1_fmt_fail from compact (code . chunks) descriptors.
+(def xa-bpk-s1-fail-arms (specs acc)
+  (if (null specs) (reverse acc)
+    (xa-bpk-s1-fail-arms (cdr specs) (cons (xa-bpk-s1-fail-arm (car (car specs)) (cdr (car specs))) acc))))
+
+;; Guest fail-status formatter and Stage-1 step orchestrator leaves (<= 150 LOC def).
+(def xa-bpk-s1-guest-orch-src ()
+  (let ((arms (xa-bpk-s1-fail-arms
+                '((1  (6864683498010007118 8) (1279869254 4))
+                  (2  (6865542272642797652 8) (1279869254 4))
+                  (3  (6865542272642797652 8) (1330791770 4))
+                  (4  (6868626394168774740 8) (5278577613235897682 8) (76 1))
+                  (5  (3553977068424089684 8) (6864984807043194674 8) (1279869254 4))
+                  (6  (6868626394168774740 8) (5070869863855179094 8) (4999489 3))
+                  (7  (5714609646360216400 8) (4919429768019140436 8))
+                  (8  (5498704239516337476 8) (323250897484 5))
+                  (9  (5283924482900251203 8) (21472642932360530 7))
+                  (10 (1414283592 4))
+                  (11 (6866947435401262413 8) (5496996590684423502 8))
+                  (12 (6866947435401262413 8) (5496996590685279555 8))
+                  (13 (6866947435401262413 8) (5278577613253529412 8) (76 1))
+                  (14 (5070845670456243533 8) (4999489 3))
+                  (15 (5575249910785062221 8) (5282520342127264847 8) (5784103252565902659 8) (4474196 3))
+                  (16 (6001411916324162625 8) (4705226168449589076 8) (80 1))
+                  (17 (6865251988235239752 8) (19220890278841929 7))
+                  (18 (5066575 3))
+                  (19 (5927686285702550611 8) (83877511454531 6))
+                  (20 (6071777314571439939 8) (4427723920995085600 8) (48 1))
+                  (21 (6436283054465172818 8) (4427723920995085600 8) (48 1))
+                  (22 (4923914744769107535 8) (5522759 3)))
+                nil)))
+    (list
+      ;; Formats "BPK_KVM_STAGE1 status=<TAG>\n" into out[0..len) for fail code 1..22; returns byte count.
+      (list 'def 's1_fmt_fail '((out (slice u8 mut)) (code i64)) '-> 'i64
+            '(if (< (len out) 256) (return 0))
+            (append '(let ((p i64 0))
+                       (set! p (call-leaf s1_fmt_w out p 6867239888531181634 8))
+                       (set! p (call-leaf s1_fmt_w out p 8295684687234421843 8))
+                       (set! p (call-leaf s1_fmt_w out p 67566101094772 6)))
+                    arms
+                    '((put! out p 10)
+                      (return (+ p 1)))))
+
+      ;; Drives the 8-step Stage-1 bare-metal boot state machine over arena[0..131072).
+      ;; Control slots at arena[83904..83944): step, arena_peak, kentry, static_used, base_used.
+      ;; Returns 1..8 next action, 0 ready to scrub+enter kernel, or -(n | (retire_crb << 16)) with
+      ;; formatted COM1 error message at arena[0..n).
+      '(def s1_guest_step ((arena (slice u8 mut)) (prev_rc i64)) -> i64
+         (if (< (len arena) 83968) (return 0))
+         (let ((st i64 (load-u64 arena 83904)))
+           (if (= st 0) (progn (put-u64! arena 83904 1) (return 1)))
+           (if (= st 1)
+             (if (< prev_rc 0)
+               (let ((n i64 (call-leaf s1_fmt_fail arena (if (= prev_rc -1) 18 19))))
+                 (return (- 0 (bit-or n 65536))))
+               (progn (put-u64! arena 83912 prev_rc) (put-u64! arena 83904 2) (return 2))))
+           (if (= st 2)
+             (if (<= prev_rc 0)
+               (let ((n i64 (call-leaf s1_fmt_fail arena (if (< prev_rc 0) 20 21))))
+                 (return (- 0 (bit-or n 65536))))
+               (progn (put-u64! arena 1136 prev_rc) (put-u64! arena 83904 3) (return 3))))
+           (if (= st 3)
+             (if (!= prev_rc 0)
+               (let* ((idx i64 (- 0 prev_rc))
+                      (c i64 (if (and (>= idx 1) (<= idx 17)) idx 1))
+                      (n i64 (call-leaf s1_fmt_fail arena c)))
+                 (return (- 0 n)))
+               (progn (put-u64! arena 83904 4) (return 4))))
+           (if (= st 4)
+             (let ((m5m i64 (load-u32 arena 83752))
+                   (ch i64 (load-u64 arena 1144)))
+               (if (or (< prev_rc 0) (and (= m5m 1) (!= ch 2)))
+                 (let* ((c i64 (if (and (>= prev_rc -3) (<= prev_rc -1)) (- 10 prev_rc) 14))
+                        (n i64 (call-leaf s1_fmt_fail arena c)))
+                   (return (- 0 (bit-or n 65536))))
+                 (progn (put-u64! arena 1152 prev_rc) (put-u64! arena 83904 5) (return 5)))))
+           (if (= st 5)
+             (if (!= prev_rc 0)
+               (let* ((idx i64 (- 0 prev_rc))
+                      (c i64 (if (and (>= idx 1) (<= idx 17)) idx 1))
+                      (n i64 (call-leaf s1_fmt_fail arena c)))
+                 (return (- 0 n)))
+               (let* ((mode i64 (load-u32 arena 83736))
+                      (tho i64 (if (!= (load-u32 arena 83744) 0) 1 0))
+                      (tdup i64 (if (!= (load-u32 arena 83748) 0) 1 0))
+                      (mword i64 (bit-or mode (bit-or (shl tho 32) (shl tdup 33)))))
+                 (put-u64! arena 1168 (load-u64 arena 83920))
+                 (put-u64! arena 1176 (load-u64 arena 83728))
+                 (put-u64! arena 1184 mword)
+                 (put-u64! arena 1192 (load-u32 arena 83752))
+                 (put-u64! arena 83904 6)
+                 (return 6))))
+           (if (= st 6)
+             (if (or (!= prev_rc 0) (< (load-u64 arena 1160) 40))
+               (let* ((c i64 (if (= prev_rc -1) 15 (if (= prev_rc -2) 16 17)))
+                      (ret i64 (if (= prev_rc -1) 65536 0))
+                      (n i64 (call-leaf s1_fmt_fail arena c)))
+                 (return (- 0 (bit-or n ret))))
+               (progn (put-u64! arena 83904 7) (return 7))))
+           (if (= st 7)
+             (if (!= prev_rc 1)
+               (let ((n i64 (call-leaf s1_fmt_fail arena 17)))
+                 (return (- 0 n)))
+               (progn
+                 (put-u64! arena 83936 (+ (+ (+ (load-u64 arena 83928) 65536) (load-u64 arena 83912)) 560))
+                 (put-u64! arena 83904 8)
+                 (return 8))))
+           (if (!= prev_rc 1)
+             (let ((n i64 (call-leaf s1_fmt_fail arena 22)))
+               (return (- 0 n))))
+           (return 0))))))
+
+;; Combines the 13 core K10 leaves with guest TPM/boot/handoff/orchestrator leaves for live KVM builds.
 (def xa-bpk-s1-all-src ()
   (append (xa-bpk-s1-mod-src) (xa-bpk-s1-guest-tpm-src) (xa-bpk-s1-guest-tpm-fsm-src)
           (xa-bpk-s1-guest-boot-src) (xa-bpk-s1-guest-ho-src)
-          (xa-bpk-s1-guest-ho-ops-src) (xa-bpk-s1-guest-mem-src)))
+          (xa-bpk-s1-guest-ho-ops-src) (xa-bpk-s1-guest-mem-src)
+          (xa-bpk-s1-guest-orch-src)))
 
 (def xa-bpk-s1-names (routines acc)
   (if (null routines) (reverse acc)

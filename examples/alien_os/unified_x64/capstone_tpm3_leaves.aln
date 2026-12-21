@@ -1,0 +1,226 @@
+;;; AlienOS Capstone V2.1 Ring-0 TPM 2.0 Wave-22C Driver Leaves (capstone_tpm3_leaves.aln).
+;;; Combined with capstone_tpm{,2}_leaves.aln via xa-tpm3-all-emit into .alien.kern and linked into
+;;; k_ktpm*.o; pure Typed Alien-S with checked MMIO/atomics (no heap, no FP/SIMD/x87, <= 6 ABI words),
+;;; verified --strict-unpriv on x86-64 and AArch64 and exact RX-byte audited in unified*.elf.
+
+;; Generates put! statements writing ASCII bytes of s + trailing NUL into dst starting at base.
+(def xa-tpm3-put-str-loop (dst base s i n acc)
+  (if (fx>= i n) (reverse (cons (list 'put! dst (list '+ base n) 0) acc))
+    (xa-tpm3-put-str-loop dst base s (fx+ i 1) n
+      (cons (list 'put! dst (list '+ base i) (byte s i)) acc))))
+
+;; Generates a single `(if (= var val) (progn ... (return len)))` arm for a string table leaf.
+(def xa-tpm3-str-arm (var val dst base s)
+  (list 'if (list '= var val)
+    (cons 'progn (append (xa-tpm3-put-str-loop dst base s 0 (len s) nil)
+                         (list (list 'return (len s)))))))
+
+;; Generates indexed string-table arms for strs[idx..].
+(def xa-tpm3-str-arms (var dst base strs idx acc)
+  (if (null strs) (reverse acc)
+    (xa-tpm3-str-arms var dst base (cdr strs) (fx+ idx 1)
+      (cons (xa-tpm3-str-arm var idx dst base (car strs)) acc))))
+
+;; Generates put! statements writing ASCII bytes of s (without trailing NUL) into dst starting at base.
+(def xa-tpm3-put-raw-loop (dst base s i n acc)
+  (if (fx>= i n) (reverse acc)
+    (xa-tpm3-put-raw-loop dst base s (fx+ i 1) n
+      (cons (list 'put! dst (list '+ base i) (byte s i)) acc))))
+
+;; Stage-1 error tag and reason string-table leaves.
+(def xa-tpm3-str-src ()
+  (list
+    (append
+      '(def ktpm3_put_tag ((dst (slice u8 mut)) (base i64) (idx i64)) -> i64
+        (if (< (len dst) (+ base 32)) (return -1)))
+      (xa-tpm3-str-arms 'idx 'dst 'base
+        '("ERR_TPM_FAULT" "ERR_TPM_TAMPERED" "ERR_ROLLBACK") 0 nil)
+      '((return -1)))
+    (append
+      '(def ktpm3_put_reason_a ((dst (slice u8 mut)) (base i64) (idx i64)) -> i64
+        (if (< (len dst) (+ base 48)) (return -1)))
+      (xa-tpm3-str-arms 'idx 'dst 'base
+        '("tpm_init" "startup" "start_session" "probe_fault" "non_prefix" "srk_tmpl" "seed_tmpl"
+          "ctr_tmpl" "fresh_tmpl" "marker_tmpl" "s4_ctr_unwritten" "s5_unwritten" "s6_marker_unwritten"
+          "s4_fresh_read" "s4_fresh_noninit" "ctr_read" "s5_fresh_noninit") 0 nil)
+      '((return -1)))
+    (append
+      '(def ktpm3_put_reason_b ((dst (slice u8 mut)) (base i64) (idx i64)) -> i64
+        (if (< (len dst) (+ base 48)) (return -1)))
+      (xa-tpm3-str-arms 'idx 'dst 'base
+        '("s5_marker_mismatch" "s6_marker_read" "s6_marker_invalid" "cleanup_marker" "cleanup_fresh"
+          "cleanup_ctr" "cleanup_seed" "cleanup_srk" "provision" "post_prov_probe" "post_prov_read"
+          "post_prov_marker_invalid" "svn_below_tpm" "unseal_seed" "pcr12_close" "pcr13_measure") 17 nil)
+      '((return -1)))))
+
+;; Helper emitting the body of ktpm3_hkdf_seed (HKDF-SHA256 from sctx[1144..1176) for dom 0=dsk, 1=kek-root).
+(def xa-tpm3-hkdf-seed-def ()
+  (list 'def 'ktpm3_hkdf_seed '((sctx (slice u8)) (sc (slice u8 mut)) (dom_id i64)) '-> 'i64
+    (append
+      '(let ((_ i64 0))
+        (if (or (< (len sctx) 1176) (< (len sc) 1024)) (return -1))
+        (put-u64! sc 736 8242482794700827745)
+        (put-u64! sc 744 7377304518338572409)
+        (put-u32! sc 752 829828709)
+        (let ((i i64 0))
+          (while (< i 64)
+            (let ((b i64 (if (< i 20) (at sc (+ 736 i)) 0)))
+              (put! sc (+ 512 i) (bit-xor b 54)) (put! sc (+ 576 i) (bit-xor b 92)))
+            (set! i (+ i 1))))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 512 64))
+        (set! _ (call-leaf tpm_sha_feed sctx 1144 32 sc))
+        (set! _ (call-leaf tpm_sha_fin_self sc 640))
+        (set! _ (call-leaf tpm_sha256_init sc))
+        (set! _ (call-leaf tpm_sha_feed_self sc 576 64))
+        (set! _ (call-leaf tpm_sha_feed_self sc 640 32))
+        (set! _ (call-leaf tpm_sha_fin_self sc 768))
+        (put-u64! sc 800 3636209692552553319)
+        (put-u16! sc 808 13877) (put! sc 810 0))
+      (list
+        (list 'if '(= dom_id 0)
+          (cons 'progn (append (xa-tpm3-put-raw-loop 'sc 811 "bpk-kdf-dom-dsk" 0 15 nil)
+                               '((put! sc 826 1)
+                                 (set! _ (call-leaf tpm_hmac_self sc (bit-or (shl 768 16) 32)
+                                                    (bit-or (shl 800 16) 27) 960)))))
+          (cons 'progn (append (xa-tpm3-put-raw-loop 'sc 811 "bpk-kdf-dom-kek-root" 0 20 nil)
+                               '((put! sc 831 1)
+                                 (set! _ (call-leaf tpm_hmac_self sc (bit-or (shl 768 16) 32)
+                                                    (bit-or (shl 800 16) 32) 960))))))
+        '(let ((i i64 0)) (while (< i 32) (put! sc i (at sc (+ 960 i))) (set! i (+ i 1))))
+        '(set! _ (call-leaf tpm_zero_range sc 32 992))
+        '(return 0)))))
+
+;; Helper emitting ktpm3_fmt_s1_ok (formats CAPSTONE_V21_TPM_OK summary line into sc[64..256)).
+(def xa-tpm3-fmt-s1-ok-def ()
+  (list 'def 'ktpm3_fmt_s1_ok '((sc (slice u8 mut)) (svn_base i64) (eff_svn i64) (prov_cln i64)) '-> 'i64
+    (append
+      '(let ((p i64 64))
+        (if (< (len sc) 256) (return 0)))
+      (list
+        (cons 'progn (append (xa-tpm3-put-raw-loop 'sc 'p "CAPSTONE_V21_TPM_OK svn_base=" 0 29 nil)
+                             '((set! p (call-leaf ktpm3_put_u64 sc (+ p 29) svn_base)))))
+        (cons 'progn (append (xa-tpm3-put-raw-loop 'sc 'p " eff_svn=" 0 9 nil)
+                             '((set! p (call-leaf ktpm3_put_u64 sc (+ p 9) eff_svn)))))
+        (cons 'progn (append (xa-tpm3-put-raw-loop 'sc 'p " provisioned=" 0 13 nil)
+                             '((set! p (call-leaf ktpm3_put_u64 sc (+ p 13) (bit-and prov_cln 1))))))
+        (cons 'progn (append (xa-tpm3-put-raw-loop 'sc 'p " cleaned=" 0 9 nil)
+                             '((set! p (call-leaf ktpm3_put_u64 sc (+ p 9) (bit-and (shr prov_cln 1) 1))))))
+        '(put! sc p 10)
+        '(return (- (+ p 1) 64))))))
+
+;; Decimal formatter, inline HKDF from slice offset, and Stage-1 finish/error formatting leaves.
+(def xa-tpm3-s1-src ()
+  (list
+    '(def ktpm3_put_u64 ((dst (slice u8 mut)) (pos i64) (val i64)) -> i64
+      (if (< (len dst) (+ pos 24)) (return pos))
+      (if (= val 0) (progn (put! dst pos 48) (return (+ pos 1))))
+      (let ((v i64 val) (n i64 0))
+        (while (!= v 0)
+          (let* ((q i64 (shr (umulh v -3689348814741910323) 3)) (rem i64 (- v (* q 10))))
+            (put! dst (+ pos n) (+ 48 rem))
+            (set! n (+ n 1)) (set! v q)))
+        (let ((l i64 0) (r i64 (- n 1)))
+          (while (< l r)
+            (let ((tl i64 (at dst (+ pos l))))
+              (put! dst (+ pos l) (at dst (+ pos r))) (put! dst (+ pos r) tl))
+            (set! l (+ l 1)) (set! r (- r 1))))
+        (return (+ pos n))))
+    (xa-tpm3-hkdf-seed-def)
+    (xa-tpm3-fmt-s1-ok-def)
+    ;; Finalizes Stage-1 sctx[2048] + fctx[1024] + sc[1024] (res_ok stored at sctx[1976]).
+    ;; res_ok != 0: derives cdi_auth@sc[0..32) + kek_root@sc[32..64), formats log@sc[64..64+len),
+    ;; caches fresh/session into fctx, zeroes sctx, stores [svn_base,eff_svn,pcr12,log_len]@sctx[0..32), returns 0.
+    ;; res_ok == 0: writes NUL tag@sctx[1856) + reason@sctx[1888), zeroes sctx[0..1856), stores [pcr12,scrub]@sctx[1952..1968), returns err<0.
+    '(def ktpm3_s1_finish ((sctx (slice u8 mut)) (fctx (slice u8 mut)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len sctx) 2048) (< (len fctx) 1024) (< (len sc) 1024)) (return -119))
+        (let ((pcr12 i64 (load-u32 sctx 1100)) (res_ok i64 (load-u64 sctx 1976)))
+          (if (= res_ok 0)
+            (let* ((ti i64 (load-u32 sctx 1040)) (ri i64 (load-u32 sctx 1044))
+                   (erc i64 (load-u64 sctx 1032)) (scr i64 (load-u32 sctx 1096))
+                   (ti2 i64 (if (u< ti 3) ti 0)) (ri2 i64 (if (u< ri 33) ri 0)))
+              (set! _ (call-leaf ktpm3_put_tag sctx 1856 ti2))
+              (if (< ri2 17)
+                (set! _ (call-leaf ktpm3_put_reason_a sctx 1888 ri2))
+                (set! _ (call-leaf ktpm3_put_reason_b sctx 1888 ri2)))
+              (set! _ (call-leaf tpm_zero_range sctx 0 1856))
+              (put-u64! sctx 1952 pcr12) (put-u64! sctx 1960 scr)
+              (return (if (< erc 0) erc -119))))
+          (let* ((sb i64 (load-u64 sctx 1056)) (eff i64 (- (load-u64 sctx 1064) sb))
+                 (pr i64 (if (!= (load-u32 sctx 1092) 0) 1 0))
+                 (cl i64 (if (!= (load-u32 sctx 1088) 0) 1 0)))
+            (set! _ (call-leaf ktpm3_hkdf_seed sctx sc 0))
+            (set! _ (call-leaf tpm_copy_range sctx sc (shl 1856 24) 32))
+            (set! _ (call-leaf ktpm3_hkdf_seed sctx sc 1))
+            (set! _ (call-leaf tpm_copy_range sctx sc (shl 1888 24) 32))
+            (set! _ (call-leaf tpm_copy_range sc sctx 1856 64))
+            (let ((ll i64 (call-leaf ktpm3_fmt_s1_ok sc sb eff (bit-or pr (shl cl 1)))))
+              (set! _ (call-leaf ktpm2_stage1_post sctx fctx))
+              (put-u64! sctx 0 sb) (put-u64! sctx 8 eff) (put-u64! sctx 16 pcr12) (put-u64! sctx 24 ll)
+              (return 0))))))))
+
+;; Unified Ring-0 CRB + FSM driver step (eliminates C bounce between ktpm_crb_run and ktpm_run_fsm).
+(def xa-tpm3-drv-src ()
+  '(;; Advances one FSM operation over ctx, KtpmIo io[8024], sc[1024].
+    ;; Meta in io[8000]: (op=0..4)|(step<<8)|(frozen<<16)|(crb_rc_ok<<24); io[8008]=crb_rc; io[8016]=fresh_fl.
+    (def ktpm3_fsm_step ((ctx (slice u8 mut)) (io (slice u8 mut)) (sc (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (or (< (len io) 8024) (< (len sc) 1024)) (return -119))
+        (let* ((m i64 (load-u64 io 8000)) (op i64 (bit-and m 15))
+               (ph i64 (bit-and (shr m 8) 15)) (frz i64 (bit-and (shr m 16) 1))
+               (tok i64 (bit-and (shr m 24) 1)))
+          (if (= op 4)
+            (progn
+              (if (= ph 0)
+                (let ((cl i64 (call-leaf ktpm2_quiesce_cmd io ctx frz)))
+                  (if (> cl 0)
+                    (progn (put-u64! io 8000 (bit-or op (bit-or (shl 1 8) (shl frz 16))))
+                           (put-u64! io 7936 2) (put-u64! io 7952 frz) (put-u64! io 7960 cl) (put-u64! io 7984 0)
+                           (return 2)))))
+              (if (<= ph 1)
+                (progn (put-u64! io 8000 (bit-or op (bit-or (shl 2 8) (shl frz 16))))
+                       (put-u64! io 7936 0) (put-u64! io 7952 frz) (put-u64! io 7960 0) (put-u64! io 7984 0)
+                       (return 1)))
+              (return (load-u64 io 8008))))
+          (let* ((roff i64 (if (= op 0) 1028 (if (= op 1) 196 4)))
+                 (htr i64 (if (= ph 0) 0 1)))
+            (if (and (= op 0) (= ph 0)) (set! _ (call-leaf ktpm2_stage1_prep ctx io sc)))
+            (if (and (= op 1) (= ph 0)) (set! _ (call-leaf ktpm2_fresh_prep_post ctx sc (load-u64 io 8016))))
+            (if (and (or (= op 2) (= op 3)) (= ph 0)) (set! _ (call-leaf tpm_zero_range ctx 0 64)))
+            (put-u64! io 7952 frz)
+            (put-u64! io 7984 (bit-or op (bit-or (shl roff 8) (bit-or (shl htr 24) (shl tok 25)))))
+            (let ((clen i64 (call-leaf ktpm2_fsm_dispatch ctx io sc)))
+              (if (<= clen 0)
+                (progn
+                  (if (= op 1)
+                    (set! _ (call-leaf ktpm2_fresh_prep_post ctx sc
+                                       (bit-or (load-u64 io 8016) (bit-or 1 (if (= clen 0) 16 0))))))
+                  (return clen)))
+              (put-u64! io 8000 (bit-or op (bit-or (shl 1 8) (shl frz 16))))
+              (put-u64! io 7936 2) (put-u64! io 7952 frz) (put-u64! io 7960 clen) (put-u64! io 7984 0)
+              (return 2))))))
+
+    ;; Wraps ktpm_leaf_hkdf_sha256 (len(c)==1024; scans NUL-terminated dom len <=115) or tpm_zero_range (len(c)==0).
+    (def ktpm3_util ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+      (let ((_ i64 0))
+        (if (= (len c) 16)
+          (return (call-leaf ktpm2_fresh_prep_post a b (load-u64 c 0))))
+        (if (= (len c) 1024)
+          (let ((r i64 (call-leaf ktpm_leaf_hkdf_sha256 a b c)))
+            (if (!= r 0) (set! _ (call-leaf tpm_zero_range c 0 32)))
+            (return r)))
+        (return (call-leaf tpm_zero_range a 0 (len a)))))))
+
+;; Combined Wave-22C TPM driver leaves (8 leaves).
+(def xa-tpm3-src ()
+  (append (xa-tpm3-str-src) (xa-tpm3-s1-src) (xa-tpm3-drv-src)))
+
+;; Emits combined Ring-0 TPM 2.0 leaf blob (capstone_tpm + capstone_tpm2 + capstone_tpm3).
+(def xa-tpm3-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob (xa-air-rt-s-expand-mod (append (xa-tpm-mod-src) (xa-tpm2-src) (xa-tpm3-src)))
+                        "capstone_tpm_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits combined Ring-0 TPM 2.0 AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-tpm3-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump (xa-air-rt-s-expand-mod (append (xa-tpm-mod-src) (xa-tpm2-src) (xa-tpm3-src))) out))
