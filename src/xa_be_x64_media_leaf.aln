@@ -2179,6 +2179,8 @@
                   (error (cat "xa-md-intern-local-lbls: RIP-relative ref to internal label " (cat (nth 2 ins) (cat " in " fname)))))
                  ((and (or (fx= op 17) (fx= op 47)) (stringp (nth 1 ins)) (has lmap (nth 1 ins)))
                   (error (cat "xa-md-intern-local-lbls: RIP-relative/quad ref to internal label " (cat (nth 1 ins) (cat " in " fname)))))
+                 ((and (fx= op 47) (pairp (cdr (cdr ins))) (stringp (nth 2 ins)) (has lmap (nth 2 ins)))
+                  (error (cat "xa-md-intern-local-lbls: RIP-relative/quad ref to internal label " (cat (nth 2 ins) (cat " in " fname)))))
                  (t ins))))
       (xa-md-intern-rw (cdr ir) lmap fname (cons ni acc)))))
 
@@ -2190,6 +2192,36 @@
     (if (null rev)
       ir
       (xa-md-intern-rw ir (xa-md-intern-assign (reverse rev) (fx+ (car sc) 1) (map)) fname nil))))
+
+;; True when `ins` is a RIP-relative/quad op (15/16/17/47/180) carrying a numeric local label ID (including op 47 base label).
+(def xa-md-rip-num-lbl-p (ins op)
+  (or (and (or (fx= op 15) (fx= op 16) (fx= op 180)) (numberp (nth 2 ins)))
+      (and (or (fx= op 17) (fx= op 47)) (numberp (nth 1 ins)))
+      (and (fx= op 47) (pairp (cdr (cdr ins))) (numberp (nth 2 ins)))))
+
+;; Fail closed when a media leaf carries an unsupported numeric RIP-relative/quad label in op `op`.
+(def xa-md-rip-num-err (op fname)
+  (error (cat "xa-x64-compile-media-leaf: unsupported RIP-relative/quad numeric label in op "
+              (cat (str op) (cat " of " fname)))))
+
+;; Return `(fx+ max-numeric-lbl 1)` across ops 0/5/6/7/8/9 in `ir` (0 when none exist), failing closed on negative,
+;; oversized (`>= 1048576`), or unsupported RIP-relative/quad numeric label IDs (ops 15/16/17/47/180).
+(def xa-md-max-local-lbl-lim (ir fname cur)
+  (if (null ir)
+    cur
+    (let* ((ins (car ir))
+           (op (car ins)))
+      (if (xa-md-rip-num-lbl-p ins op)
+        (xa-md-rip-num-err op fname)
+        (let ((lbl (cond
+                     ((and (or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 9)) (numberp (nth 1 ins))) (nth 1 ins))
+                     ((and (or (fx= op 5) (fx= op 6)) (numberp (nth 2 ins))) (nth 2 ins))
+                     (t nil))))
+          (cond
+            ((null lbl) (xa-md-max-local-lbl-lim (cdr ir) fname cur))
+            ((or (not (xa-air-s3-fixnum-p lbl)) (fx< lbl 0) (fx>= lbl 1048576))
+             (error (cat "xa-x64-compile-media-leaf: label " (cat (str lbl) (cat " out of reserved range in " fname)))))
+            (t (xa-md-max-local-lbl-lim (cdr ir) fname (if (fx>= lbl cur) (fx+ lbl 1) cur)))))))))
 
 ;; True when every byte in `s[i..end)` is in `0..15` or `128..255` (so raw SSSE3 `pshufb` needs no `0x70` bias).
 (def- xa-be-x64-pshufb-bytes-clean-p (s (i i64) (end i64)) -> bool
