@@ -465,7 +465,10 @@
         (if (!= (and alt_s 1) 0) (call-void "rt_w1s_ring_leave" 0 0)
           (if (and (!= alt_s 0) (u> alt_e alt_s))
             (progn (sys-void munmap alt_s (- alt_e alt_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0)))))
-      (let ((m i64 (sys mmap 0 isz 3 34 -1 0))) (if (<= m 0) (ret 0))
+      (let ((m i64 0))
+        (impl (linux-kernel (set! m (call "rt_w1s_mmap_or_drain" isz)))
+          (portable (set! m (sys mmap 0 isz 3 34 -1 0))))
+        (if (<= m 0) (ret 0))
         (call-void "rt_w1s_thp_hint" m isz 2097152) (tc-store old-start m) (tc-store old-bump m)
         (tc-store old-end (+ m isz)) (store i64 (i64->ptr (+ (tc-load base) 184)) 0 0)
         (if (== (tc-load semi-size) 0) (tc-store semi-size isz)) (ret 1)))
@@ -906,6 +909,19 @@
              (impl (wasm32 (progn))
                (portable (let ((mcp ptr (i64->ptr (+ tc 77384)))) (store i64 mcp 0 (+ (load i64 mcp 0) 1)))))
              (hp-set saved_hp) (ret v)))))
+     ;; Map `sz` anonymous RW bytes; on Linux ENOMEM for a valid size (1 B..8 GiB), drain rt_slab_pool once and retry.
+     (routine "rt_w1s_mmap_or_drain" ((sz i64)) -> (i64)
+       (attrs noguard no-tc)
+       (impl
+         (linux-kernel
+           (let ((m i64 0) (did i64 0))
+             (while (== 1 1)
+               (set! m (sys mmap 0 sz 3 34 -1 0))
+               (if (or (!= m -12) (!= (shr (- sz 1) 33) 0) (!= did 0) (== (call "rt_w1s_slab_pool_op" 2 0 0) 0))
+                 (break))
+               (set! did 1))
+             (ret m)))
+         (portable (ret (sys mmap 0 sz 3 34 -1 0)))))
      ;; Keep future finalization separate from the shared slab table.
      )))
 
@@ -991,9 +1007,10 @@
       ($x10 ev_h hd hd nxt cnt (- cnt 1) tot (- tot eb)))) ($x3 (i64->ptr a) 0 hd 8 b)
       ($x3 p 8 (+ cnt 1) 16 (+ tot b) 24 a)))) (progn (set! ev_h hd) ($x3 p 8 0 16 0 24 0))))) (store-rel i64 p 0 0)))
       ($x11 (!= res 0) ($x3 (i64->ptr res) 0 0 8 0) (break)) (while (!= ev_h 0) ($x9
-      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (sys-void munmap ev_h eb) (set! ev_h nxt)))
+      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (sys-void munmap ev_h eb) (set! res (+ res eb)) (set! ev_h nxt)))
       (if (or (== op 1) (== b 0)) (break)) (set! res (sys mmap 0 a 3 34 -1 0))
-      (if (and (> res 0) (u<= res -4096)) (progn (set! res (or res (shr b 1))) (break))) (set! res 0) (if (or (!= op 0) (== (load-acq i64 p 8) 0)) (break))
+      (if (> res 0) (progn (set! res (or res (shr b 1))) (break)))
+      (let ((er i64 res)) (set! res 0) (if (or (!= op 0) (!= er -12) (!= (shr (- a 1) 33) 0) (== (load-acq i64 p 8) 0)) (break)))
       (set! op 2)) (ret res))) (apple
       (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
       (if (== op 1) (call-void \"rt_pal_munmap_raw\" a b)) (ret 0)) (portable
@@ -1031,9 +1048,9 @@
     ;; regular threads with 64-byte element alignment (`m[16]=0`, `obj = m + 48`, element 0 at `m + 64`, 0 mod 64 for
     ;; zero-split AVX-512/AVX2 loads and stores), object-bounded interior 2 MiB THP hints, exact-object
     ;; MADV_POPULATE_WRITE on fresh <=68 MiB x86-64 regular-thread vecs, header bit 1 exclusive-LOS tag for regular
-    ;; packed vecs, and adaptive LOS GC pressure max(24 MiB, old_live/2)). Opts out ACR green actors (TC+122888), ACR
-    ;; workers (TC+122904), and ACR native main (TC+123000) so linear-send mremap stays zero-copy. Returns (m+48)|fresh,
-    ;; or 0.
+    ;; packed vecs, adaptive LOS GC pressure max(24 MiB, (old_live + surviving_los)/2), and one non-fatal zero-mmap
+    ;; LOS sweep retry on mmap OOM when slabs are held). Opts out ACR green actors (TC+122888), ACR workers (TC+122904),
+    ;; and ACR native main (TC+123000) so linear-send mremap stays zero-copy. Returns (m+48)|fresh, or 0.
     (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
       ->
       (i64)
@@ -1044,7 +1061,8 @@
                  (tc i64 (tc-load base))
                  (sb i64 (tc-load sandbox))
                  (w2 b1 (== (tc-load non-main) 2))
-                 (ta ptr (i64->ptr (+ tc 122880))))
+                 (ta ptr (i64->ptr (+ tc 122880)))
+                 (did_gc i64 0))
             (if
               (and (u<= (- totb (select w2 1048576 12582912)) (select w2 15728656 524288000)) (u>= (- sb 1) 2)
                 (== (or (tc-load arena-base) (or (tc-load arena-depth)
@@ -1054,17 +1072,27 @@
                 (if (or (not w2) (u< (load i64 tp 0) 16777216))
                   (progn
                     (if (not w2)
-                      ($x8 (ho (shr (tc-load gc-bytes-live) 1) thr (select (u> ho 25165824) ho 25165824))
-                        (if (or (u>= (load i64 tp 8) 128) (u>= (load i64 tp 0) thr))
-                          (progn (tc-store is-major 1) (call-void "rt_gc_entry") (set! tc (tc-load base))))))
+                      ($x8 (sbb (load i64 tp 0)
+                            lcur (load i64 (i64->ptr (+ tc 69992)) 0)
+                            llive (if (u> lcur sbb) (- lcur sbb) 0)
+                            ho (shr (+ (tc-load gc-bytes-live) llive) 1))
+                        (if (or (u>= (load i64 tp 8) 128) (u>= sbb (select (u> ho 25165824) ho 25165824)))
+                          (set! did_gc 1))))
                     ($x8
                       (need (+ totb 56)
                        bytes (if w2 (call "rt_w1s_slab_leaf_bytes" need) (call "rt_w1s_los_map_bytes" need))
-                       raw (call "rt_w1s_slab_pool_op" 0 bytes 2)
-                       fresh (and raw 1)
-                       m (and raw -2))
+                       raw 0
+                       m 0)
+                      (while (== 1 1)
+                        (if (and (!= did_gc 0) (!= did_gc 2))
+                          (progn (tc-store is-major did_gc) (set! did_gc 2) (call-void "rt_gc_entry") (set! tc (tc-load base))))
+                        (set! raw (call "rt_w1s_slab_pool_op" 0 bytes 2))
+                        (set! m (and raw -2))
+                        (if (!= m 0) (break))
+                        (if (or (!= did_gc 0) (== (load i64 (i64->ptr (+ tc 69648)) 0) 0)) (break))
+                        (set! did_gc -1))
                       (if (!= m 0)
-                        (progn
+                        (let ((fresh i64 (and raw 1)))
                           (if (!= fresh 0)
                             (progn
                               (call-void "rt_w1s_thp_hint" m (and (+ totb 48) -2097152) 0)
@@ -1100,7 +1128,10 @@
          (if (!= tab 0) (progn (set! cap (load i64 (i64->ptr tab) 0)) (set! len (load i64 (i64->ptr tab) 8))))
          (if (or (== tab 0) (>= len cap))
            (let* ((ncap i64 (if (== cap 0) 128 (shl cap 1)))
-                  (ntab i64 (sys mmap 0 (call "rt_w1s_sbin_bytes" ncap) 3 34 -1 0)))
+                  (nbytes i64 (call "rt_w1s_sbin_bytes" ncap))
+                  (ntab i64 0))
+             (impl (linux-kernel (set! ntab (call "rt_w1s_mmap_or_drain" nbytes)))
+               (portable (set! ntab (sys mmap 0 nbytes 3 34 -1 0))))
              (if (<= ntab 0) (progn (call-void "rt_w1s_slab_drop_tc" 0 m) (ret 0)))
              ($x3 (i64->ptr ntab) 0 ncap 8 len)
              (if (!= tab 0)
@@ -1172,20 +1203,22 @@
   '(
     (routine "rt_w1s_old_init_sz" (($x7 sz nsz)) i64
       ($x8
-        (pgmask (if (== (arch-id) 1) 16383 4095) need_sz (and (+ sz pgmask) (xor pgmask -1)) mcap
+        (pgmask 4095)
+        (impl (aarch64 (set! pgmask 16383)) (portable (progn)))
+        ($x8 (need_sz (and (+ sz pgmask) (xor pgmask -1)) mcap
           (call "rt_w1s_max_heap_cap") tc (tc-load base))
-        ($x13 (load i64 (i64->ptr (+ tc 122888)) 0)
+          ($x13 (load i64 (i64->ptr (+ tc 122888)) 0)
+            ($x8
+              (base0 (if (u> nsz 1048576) nsz 1048576) base_sz (if (and (> mcap 0) (u> base0 mcap)) mcap base0))
+              (ret (if (u< base_sz need_sz) need_sz base_sz))))
+          ($x14 (== (tc-load sandbox) 2) (if (u< need_sz 65536) 65536 need_sz))
+          ($x14 (u> need_sz 2097152) need_sz)
           ($x8
-            (base0 (if (u> nsz 1048576) nsz 1048576) base_sz (if (and (> mcap 0) (u> base0 mcap)) mcap base0))
-            (ret (if (u< base_sz need_sz) need_sz base_sz))))
-        ($x14 (== (tc-load sandbox) 2) (if (u< need_sz 65536) 65536 need_sz))
-        ($x14 (u> need_sz 2097152) need_sz)
-        ($x8
-          (want0 ($x40 (shl sz 2) nsz 4096)
-            want
-            (if (and (> mcap 0) (u> want0 mcap)) (if (u> need_sz mcap) need_sz mcap) want0))
-          (if (u<= want 65536) (ret 65536)) ($x14 (u<= want 131072) 131072) ($x14 (u<= want 262144) 262144)
-          ($x14 (u<= want 524288) 524288) ($x14 (u<= want 1048576) 1048576) (ret 2097152))))
+            (want0 ($x40 (shl sz 2) nsz 4096)
+              want
+              (if (and (> mcap 0) (u> want0 mcap)) (if (u> need_sz mcap) need_sz mcap) want0))
+            (if (u<= want 65536) (ret 65536)) ($x14 (u<= want 131072) 131072) ($x14 (u<= want 262144) 262144)
+            ($x14 (u<= want 524288) 524288) ($x14 (u<= want 1048576) 1048576) (ret 2097152)))))
     (routine "rt_w1s_old_soft_oe" (($x7 tc os oe ob sz)) i64
       (let ((mcap i64 (call "rt_w1s_max_heap_cap"))) ($x15 (and (> mcap 0) (u> (- oe os) mcap)) oe (+ os mcap)))
       (if
@@ -1579,7 +1612,8 @@
       (if (or (< ch 48) (> ch 57)) (progn (set! ndig 0) (break))) (set! ndig (+ ndig 1)) (if (u< v 4294967296)
       (let ((nv i64 (+ (+ (shl v 3) (shl v 1)) (- ch 48)))) (set! v (if (u> nv 4294967296) 4294967296 nv))))
       (set! k (+ k 1)))) (if (> ndig 0) (if (== v 0) (ret 0) ($x8
-      (v0 (if (u< v 65536) 65536 v) v1 (if (== (arch-id) 1) (and (+ v0 16383) -16384) (and (+ v0 4095) -4096)))
+      (v0 (if (u< v 65536) 65536 v) v1 (and (+ v0 4095) -4096))
+      (impl (aarch64 (set! v1 (and (+ v0 16383) -16384))) (portable (progn)))
       (ret (if (u> v1 4294967296) 4294967296 v1)))))))) (set! idx (+ idx 1)))) (ret -1)))")
     (routine "rt_w1s_max_heap_cap_tc" ((tc i64))
       ->
