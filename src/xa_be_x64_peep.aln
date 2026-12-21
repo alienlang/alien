@@ -581,6 +581,10 @@
       (cond ((equal cc "a") (cons nil ng)) ((equal cc "be") (cons ng nil)) (t (cons nil nil))))
     (cons nil last-flags)))
 
+;; Upper `[rbp+off]` bound of real `'x64-frame` scratch slots (`tmp0..tmp3`), or -10^9 when nil/absent (mock/frameless).
+(def- xa-be-x64-peep-cfg-tmp-hi (back-m)
+  (if (and (vecp back-m) (fx> (vec-len back-m) 6) (numberp (vec-ref back-m 6))) (vec-ref back-m 6) -1000000000))
+
 ;; Record `(list copy-m slot-m const-m lf)` along a forward local edge to `tgt` into `edge-cm` (intersecting on join).
 (def- xa-be-x64-peep-record-edge-lf (tgt copy-m slot-m const-m lf back-m edge-cm)
   (let ((bm (xa-be-x64-peep-cfg-bm back-m)))
@@ -759,13 +763,14 @@
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m km1 last-flags back-m edge-cm (xa-cl4 142 base off rc acc))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m km1 last-flags back-m edge-cm (cons ins acc)))))
          ((and (fx< off 0) (fx>= off safe-slot-min))
-          (let ((cached (if (null slot-m) nil (xa-air-ra-alist-get-int off slot-m))))
+          (let* ((track-p (fx> off (xa-be-x64-peep-cfg-tmp-hi back-m)))
+                 (cached (if (or (not track-p) (null slot-m)) nil (xa-air-ra-alist-get-int off slot-m))))
             (if (and (not (null cached)) (fx= cached r))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
               (let* ((sm0 (if (null slot-m) nil (xa-be-x64-peep-al-del-slot-overlap off 8 slot-m nil)))
                      (stk11-block (and (fx= r 11) (xa-be-x64-peep-stk-r11-p acc 5)
                                        (not (and (vecp back-m) (fx> (vec-len back-m) 5) (fx= off (vec-ref back-m 5))))))
-                     (sm1 (if (or (fx= r 5) stk11-block) sm0 (cons (cons off r) sm0))))
+                     (sm1 (if (or (not track-p) (fx= r 5) stk11-block) sm0 (cons (cons off r) sm0))))
                 (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m sm1 const-m last-flags back-m edge-cm (cons ins acc))))))
          (t (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m nil const-m last-flags back-m edge-cm (cons ins acc))))))
     (4
@@ -1329,7 +1334,7 @@
              (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p (car k) nil (cdr k) nil nil back-m edge-cm (cons ins acc1)))
            (let* ((ps (if (and (pairp fact) (eq (car fact) 'slot)) (cdr fact) nil))
                   (sm-in
-                    (if (and (pairp ps) (fx>= (car ps) safe-slot-min)
+                    (if (and (pairp ps) (fx>= (car ps) safe-slot-min) (fx> (car ps) (xa-be-x64-peep-cfg-tmp-hi back-m))
                              (or (not fall-p)
                                  (let ((h (xa-air-ra-alist-get-int (car ps) slot-m)))
                                    (and (not (null h)) (fx= h (cdr ps))))))
@@ -1457,7 +1462,7 @@
 ;; `(2 r base off)` load arm.
 (def- xa-be-x64-peep-arm-2 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((r (cadr ins)) (base (nth 2 ins)) (off (nth 3 ins))
-         (sp-p (and (fx= base 5) (fx< off 0) (fx>= off safe-slot-min)))
+         (sp-p (and (fx= base 5) (fx< off 0) (fx>= off safe-slot-min) (fx> off (xa-be-x64-peep-cfg-tmp-hi back-m))))
          (cached (if (and sp-p (not (null slot-m))) (xa-air-ra-alist-get-int off slot-m) nil)))
     (cond
       ((and (not (null cached)) (fx= cached r))
@@ -2353,9 +2358,9 @@
          ;; general noreturn traps conservatively keep SysV arg regs (`rcx/rdx/rsi/rdi/r8/r9`) live.
          ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt-p (nth 1 ins)))
           (cond
-            ((or (fx= r 4) (fx= r 5) (fx= r 12) (fx= r 13) (fx= r 15)) nil)
+            ((or (fx= r 3) (fx= r 4) (fx= r 5) (fx>= r 12)) nil)
             ((and (not (xa-be-x64-noreturn-rt0-p (nth 1 ins)))
-                  (or (fx= r 1) (fx= r 2) (fx= r 3) (fx= r 6) (fx= r 7) (fx= r 8) (fx= r 9) (fx= r 14)))
+                  (or (fx= r 1) (fx= r 2) (fx= r 6) (fx= r 7) (fx= r 8) (fx= r 9)))
              nil)
             ((null wl) t)
             (t (xa-be-x64-pp-r2-dead-wl r (car wl) (cdr wl) seen lt-m single-ret-p (fx- fuel 1)))))

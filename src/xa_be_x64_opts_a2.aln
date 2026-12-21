@@ -2179,7 +2179,7 @@
 
 ;; Return the GPR read/write bitmask of an explicit-operand instruction safe for emergency-scratch register renaming
 ;; away from `[rbp+off]`, or -1 if disallowed. Excludes `op 15` (`lea rip`) to preserve MIR label-escape invariants.
-(def- xa-be-x64-lv-emg-rw-mask (ins off)
+(def xa-be-x64-lv-emg-rw-mask (ins off)
   (let ((op (car ins)))
     (case op
       ((1 22 23 24 25 26 27 28 263 37 56 77 163 189) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
@@ -2207,6 +2207,12 @@
        (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5))
          -1
          (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))))))
+      ((95 114)
+       (if (and (fx= (nth 2 ins) 5) (fx<= (nth 3 ins) (fx+ off 7)) (fx>= (nth 3 ins) (fx- off 7)))
+         -1 (fxshl 1 (nth 2 ins))))
+      ((96 115)
+       (if (and (fx= (nth 1 ins) 5) (fx<= (nth 2 ins) (fx+ off 7)) (fx>= (nth 2 ins) (fx- off 7)))
+         -1 (fxshl 1 (nth 1 ins))))
       (else -1))))
 
 ;; Substitute GPR `r` with caller-saved GPR `f` in an instruction approved by `xa-be-x64-lv-emg-rw-mask`.
@@ -2241,6 +2247,8 @@
          (if (or (fx= a r) (fx= b r) (fx= c r))
            (list 148 (if (fx= a r) f a) (if (fx= b r) f b) (if (fx= c r) f c) (nth 4 ins) (nth 5 ins))
            ins)))
+      ((95 114) (if (fx= (nth 2 ins) r) (list op (nth 1 ins) f (nth 3 ins)) ins))
+      ((96 115) (if (fx= (nth 1 ins) r) (list op f (nth 2 ins) (nth 3 ins)) ins))
       (else ins))))
 
 ;; Map `xa-be-x64-lv-emg-sub-ins` across forward list `xs`, building reversed `acc`.
