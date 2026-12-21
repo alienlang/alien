@@ -1301,7 +1301,6 @@
                                   "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
                                   "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
                                   "examples/alienpic/studio/studio_db_v10_parity.c"
-                                  "ext/db_mobile/core/adm_crc32c_simd.c"
                                   "ext/db_mobile/core/adm_core.c"
                                   "ext/db_mobile/core/adm_store_posix.c"
                                   hc-obj

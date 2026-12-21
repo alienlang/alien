@@ -44,8 +44,7 @@
                 rc2)))
     (if (not (fx= (at rc3 0) 0))
       (progn (print-err (cat "[FAIL] seal_sdk_e2e_test native obj compile: " (at rc3 2))) 1)
-      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
                          core-obj seal-obj hc-obj))
@@ -62,8 +61,7 @@
               (progn
                 (print (s/rstrip-nl (at rr 1)))
                 (let* ((wb-exe (sh/path-join wd "c_core_seal_whitebox_test"))
-                       (wb-srcs (list (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
-                                      (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                       (wb-srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                       (sh/path-join root "tests/db_mobile/c_core_seal_whitebox_test.c")
                                       core-obj seal-obj hc-obj))
                        (wb-cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
@@ -197,7 +195,6 @@
             (write-file js-file (interop-js-src root))
             (let ((crc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
                                           (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-                                          (sh/path-join root "ext/db_mobile/core/adm_crc32c_simd.c")
                                           c-file hc-obj seal-obj "-pthread" "-lm" "-o" exe) "")))
               (if (not (fx= (at crc 0) 0))
                 (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop C link: " (at crc 2))) 1)

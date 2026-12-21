@@ -130,8 +130,8 @@
                nil))
          (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.aln"
                (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "Info.plist"
-                     "xcodebuild" "-create-xcframework" "[SKIP]" "host_codec_native.aln" "adm_crc32c_simd.c")
-               nil))
+                     "xcodebuild" "-create-xcframework" "[SKIP]" "host_codec_native.aln")
+               (list "adm_crc32c_simd.c")))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
          (xcf-aln (sh/path-join root "ext/db_mobile/ios/build_xcframework.aln"))
@@ -202,8 +202,8 @@
                (list ".getNoBackupFilesDir(" "MutableSharedFlow")))
          (f3 (audit-file root "ext/db_mobile/android/build_android_so.aln"
                (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384" "-Wl,--version-script="
-                     "libaliendb_mobile.so" "[SKIP]" "host_codec_native.aln" "adm_crc32c_simd.c")
-               nil))
+                     "libaliendb_mobile.so" "[SKIP]" "host_codec_native.aln")
+               (list "adm_crc32c_simd.c")))
          (alien-run (sh/path-join root "build/alien-run"))
          (lib-dir (sh/path-join root "lib"))
          (so-aln (sh/path-join root "ext/db_mobile/android/build_android_so.aln"))

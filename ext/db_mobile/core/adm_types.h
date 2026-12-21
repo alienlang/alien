@@ -209,9 +209,17 @@ static inline void adm_put_le64(uint8_t *p, uint64_t v) {
     adm_put_le32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFu));
 }
 
-/* Castagnoli CRC32C (polynomial 0x82F63B78 reflected). */
-uint32_t adm_crc32c_update(uint32_t crc, const uint8_t *data, size_t len);
-uint32_t adm_crc32c(const uint8_t *data, size_t len);
+/* Castagnoli CRC32C (0x82F63B78), backed by Pure-Alien HW ffi-crc32c-update (host_codec_native.aln). */
+uint32_t adm_hc_crc32c_update_hw(uint32_t crc, const uint8_t *data, int64_t len);
+uint32_t adm_hc_crc32c_hw(const uint8_t *data, int64_t len);
+static inline uint32_t adm_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
+    if (len == 0u || data == NULL) return crc;
+    while (len > 268435456u) { crc = adm_hc_crc32c_update_hw(crc, data, 268435456); data += 268435456u; len -= 268435456u; }
+    return adm_hc_crc32c_update_hw(crc, data, (int64_t)len);
+}
+static inline uint32_t adm_crc32c(const uint8_t *data, size_t len) {
+    return (len == 0u || data == NULL) ? 0u : (len <= 268435456u ? adm_hc_crc32c_hw(data, (int64_t)len) : adm_crc32c_update(0u, data, len));
+}
 
 /* Validators and name encoding (Storage Design sections 3.2, 6.4, 6.6, 10). */
 bool adm_durability_valid(uint8_t mode, uint8_t cls);
