@@ -183,12 +183,168 @@
         (write-file out (mh-eval-cat (mh-eval-shards) ""))
         out))))
 
-;; Names in `names` missing from the dispatcher source (each must appear as a quoted table entry).
-(def mh-missing ((names (list str)) (disp str) (acc (list str))) -> (list str)
+;; Collect `(cons "<nm>" ...)` registration names from the parsed `(def- xacm-entries ...)` AST into `m`.
+(def- mh-xacm-reg-set ((xs any) (m (map str bool))) -> (map str bool)
+  (cond
+    ((not (pairp xs)) m)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'cons) (pairp (cdr (car xs))) (stringp (cadr (car xs))))
+     (mh-xacm-reg-set (cdr xs) (put m (cadr (car xs)) t)))
+    (t (mh-xacm-reg-set (cdr xs) m))))
+
+;; Collect `((equal name "<nm>") ...)` dispatch arm names from the parsed `(def- xacm-invoke ...)` `cond` clauses into `m`.
+(def- mh-xacm-inv-set ((cs any) (m (map str bool))) -> (map str bool)
+  (if (not (pairp cs))
+    m
+    (let* ((cl (car cs))
+           (tst (if (pairp cl) (car cl) nil))
+           (ok (and (pairp tst) (eq (car tst) 'equal) (pairp (cdr tst)) (eq (cadr tst) 'name)
+                    (pairp (cddr tst)) (stringp (car (cddr tst))))))
+      (mh-xacm-inv-set (cdr cs) (if ok (put m (car (cddr tst)) t) m)))))
+
+;; Parse `disp` with `parse-lisp` (ignoring comments) and return `(cons reg-map inv-map)` for `xacm-entries`/`xacm-invoke`.
+(def- mh-xacm-sets ((forms any) (reg (map str bool)) (inv (map str bool))) -> (pair (map str bool) (map str bool))
+  (if (not (pairp forms))
+    (cons reg inv)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'def-) (pairp (cdr f)) (eq (cadr f) 'xacm-entries))
+         (let ((body (car (reverse f))))
+           (mh-xacm-sets (cdr forms) (if (and (pairp body) (eq (car body) 'list)) (mh-xacm-reg-set (cdr body) reg) reg) inv)))
+        ((and (pairp f) (eq (car f) 'def-) (pairp (cdr f)) (eq (cadr f) 'xacm-invoke))
+         (let ((body (car (reverse f))))
+           (mh-xacm-sets (cdr forms) reg (if (and (pairp body) (eq (car body) 'cond)) (mh-xacm-inv-set (cdr body) inv) inv))))
+        (t (mh-xacm-sets (cdr forms) reg inv))))))
+
+;; Filter `names` to entries missing from either `reg` (`xacm-entries`) or `inv` (`xacm-invoke`) in O(N).
+(def- mh-missing-sets ((names (list str)) (reg (map str bool)) (inv (map str bool)) (acc (list str))) -> (list str)
   (cond
     ((null names) acc)
-    ((mh-has-p disp (cat "(cons \"" (car names) "\" ")) (mh-missing (cdr names) disp acc))
-    (t (mh-missing (cdr names) disp (cons (car names) acc)))))
+    ((and (has reg (car names)) (has inv (car names))) (mh-missing-sets (cdr names) reg inv acc))
+    (t (mh-missing-sets (cdr names) reg inv (cons (car names) acc)))))
+
+;; Names in `names` missing either an `xacm-entries` registration or an `xacm-invoke` arm in parsed `disp`.
+(def mh-missing ((names (list str)) (disp str) (acc (list str))) -> (list str)
+  (let ((sets (mh-xacm-sets (parse-lisp disp) (make-map) (make-map))))
+    (mh-missing-sets names (car sets) (cdr sets) acc)))
+
+;; True when ASCII byte `c` is space, tab, CR, or LF.
+(def- mh-ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10)))
+
+;; First index at or after `i` in `s` (length `n`) that is whitespace (or `n`).
+(def- mh-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (mh-ws-byte-p (char-code-at s i)))) (mh-tok-end s (fx+ i 1) n) i))
+
+;; First index at or after `i` in `s` (length `n`) that is non-whitespace (or `n`).
+(def- mh-tok-start ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (mh-ws-byte-p (char-code-at s i))) (mh-tok-start s (fx+ i 1) n) i))
+
+;; Single-pass O(len) whitespace-token extractor for `tests/multi_target/*_test.aln` on one recipe line `ln`
+;; (caller filters `[N/A]` lines once before calling; deduplicates in O(1) via `seen`).
+(def- mh-darwin-mt-line ((ln str) (pos i64) (n i64) (acc (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
+  (if (fx>= pos n)
+    (cons acc seen)
+    (let ((b (mh-tok-start ln pos n)))
+      (if (fx>= b n)
+        (cons acc seen)
+        (let* ((e (mh-tok-end ln b n))
+               (tok (sub ln b e))
+               (tlen (len tok))
+               (ok (and (fx> tlen 28) (equal (sub tok 0 19) "tests/multi_target/")
+                        (equal (sub tok (fx- tlen 9) tlen) "_test.aln") (not (has seen tok)))))
+          (mh-darwin-mt-line ln e n (if ok (cons tok acc) acc) (if ok (put seen tok t) seen)))))))
+
+;; First index at or after `i` in `s` (length `n`) that is not ASCII space (never skips leading TAB recipe markers).
+(def- mh-skip-sp ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (char-code-at s i) 32)) (mh-skip-sp s (fx+ i 1) n) i))
+
+;; True when `s` starting at `b` begins with `kw` followed by a GNU Make directive delimiter (space, tab, `(` if `lp`,
+;; or `#`/end-of-line if `eol-ok`).
+(def- mh-mk-kw-p ((s str) (b i64) (n i64) (kw str) (lp bool) (eol-ok bool)) -> bool
+  (let* ((klen (len kw))
+         (e (fx+ b klen)))
+    (and (fx<= e n) (equal (sub s b e) kw)
+         (if (fx= e n)
+           eol-ok
+           (let ((c (char-code-at s e)))
+             (or (fx= c 32) (fx= c 9) (and lp (fx= c 40)) (and eol-ok (fx= c 35))))))))
+
+;; True when Makefile line `ln` opens any conditional (`ifdef`/`ifndef`/`ifeq`/`ifneq`) after optional leading spaces.
+(def- mh-mk-if-p ((ln str)) -> bool
+  (let* ((n (len ln)) (b (mh-skip-sp ln 0 n)))
+    (or (mh-mk-kw-p ln b n "ifdef" nil nil) (mh-mk-kw-p ln b n "ifndef" nil nil)
+        (mh-mk-kw-p ln b n "ifeq" t nil) (mh-mk-kw-p ln b n "ifneq" t nil))))
+
+;; True when Makefile line `ln` is `else` (optionally followed by whitespace) after optional leading spaces.
+(def- mh-mk-else-p ((ln str)) -> bool
+  (let* ((n (len ln)) (b (mh-skip-sp ln 0 n)))
+    (mh-mk-kw-p ln b n "else" nil t)))
+
+;; True when Makefile line `ln` is `endif` (optionally followed by whitespace) after optional leading spaces.
+(def- mh-mk-endif-p ((ln str)) -> bool
+  (let* ((n (len ln)) (b (mh-skip-sp ln 0 n)))
+    (mh-mk-kw-p ln b n "endif" nil t)))
+
+;; Walk `mk` line by line tracking conditional depth inside `ifdef DARWIN_HOST` (`d-depth`: 0 outside, 1 in Darwin
+;; branch, >1 in nested inner conditional), collecting `tests/multi_target/*_test.aln` from Darwin's `test-mt:` recipe.
+(def- mh-darwin-mt-walk ((mk str) (pos i64) (n i64) (d-depth i64) (in-mt bool) (acc (list str)) (seen (map str bool))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((nl (string-find mk "\n" pos))
+           (eol (if (fx< nl 0) n nl))
+           (ln (sub mk pos eol))
+           (nxt (if (fx< nl 0) n (fx+ eol 1))))
+      (cond
+        ((and (fx= d-depth 0) (equal ln "ifdef DARWIN_HOST"))
+         (mh-darwin-mt-walk mk nxt n 1 nil acc seen))
+        ((fx= d-depth 0)
+         (mh-darwin-mt-walk mk nxt n 0 nil acc seen))
+        ((mh-mk-if-p ln)
+         (mh-darwin-mt-walk mk nxt n (fx+ d-depth 1) in-mt acc seen))
+        ((mh-mk-else-p ln)
+         (mh-darwin-mt-walk mk nxt n (if (fx= d-depth 1) 0 d-depth) (if (fx= d-depth 1) nil in-mt) acc seen))
+        ((mh-mk-endif-p ln)
+         (mh-darwin-mt-walk mk nxt n (fx- d-depth 1) (if (fx= d-depth 1) nil in-mt) acc seen))
+        ((and (fx= d-depth 1) (fx>= (len ln) 8) (equal (sub ln 0 8) "test-mt:"))
+         (mh-darwin-mt-walk mk nxt n 1 t acc seen))
+        ((and in-mt (fx= d-depth 1) (fx> (len ln) 0) (fx= (char-code-at ln 0) 9))
+         (if (mh-has-p ln "[N/A]")
+           (mh-darwin-mt-walk mk nxt n 1 t acc seen)
+           (let ((st (mh-darwin-mt-line ln 0 (len ln) acc seen)))
+             (mh-darwin-mt-walk mk nxt n 1 t (car st) (cdr st)))))
+        ((and in-mt (fx> d-depth 1) (fx> (len ln) 0) (fx= (char-code-at ln 0) 9))
+         (mh-darwin-mt-walk mk nxt n d-depth t acc seen))
+        ((and in-mt (or (equal ln "") (fx= (char-code-at ln 0) 35)))
+         (mh-darwin-mt-walk mk nxt n d-depth t acc seen))
+        (t
+         (mh-darwin-mt-walk mk nxt n d-depth nil acc seen))))))
+
+;; Every `tests/multi_target/*_test.aln` suite executed under `ifdef DARWIN_HOST` `test-mt:` in `Makefile`.
+(def- mh-darwin-mt-files () -> (list str) !fs-ro
+  (let ((mk (read-file "Makefile")))
+    (mh-darwin-mt-walk mk 0 (len mk) 0 nil nil (make-map))))
+
+;; Every distinct `"xa-*"` literal directly following `"build/alien-compiler" "--call"` (or `"./build/alien-compiler"
+;; "--call"`) across whitespace in `src` (skips Linux-only `alien-compiler-selftest` invocations; O(1) map dedup).
+(def- mh-compiler-call-names ((src str) (pos i64) (acc (list str)) (seen (map str bool))) -> (pair (list str) (map str bool))
+  (let ((k (string-find src "build/alien-compiler\"" pos)))
+    (if (fx< k 0)
+      (cons acc seen)
+      (let* ((b1 (mh-skip-ws src (fx+ k 21)))
+             (is-call (and (fx<= (fx+ b1 8) (len src)) (equal (sub src b1 (fx+ b1 8)) "\"--call\"")))
+             (b2 (if is-call (mh-skip-ws src (fx+ b1 8)) -1))
+             (q (and is-call (fx< (fx+ b2 4) (len src)) (equal (sub src b2 (fx+ b2 4)) "\"xa-")))
+             (e (if q (string-find src "\"" (fx+ b2 1)) -1))
+             (nm (if (fx< e 0) "" (sub src (fx+ b2 1) e)))
+             (keep (and (fx> (len nm) 0) (mh-ident-p nm 0) (not (has seen nm)))))
+        (mh-compiler-call-names src (fx+ k 21) (if keep (cons nm acc) acc) (if keep (put seen nm t) seen))))))
+
+;; Collect `build/alien-compiler --call xa-*` targets across Darwin `test-mt:` suites in O(N).
+(def- mh-scan-darwin-mt ((files (list str)) (acc (list str)) (seen (map str bool))) -> (list str) !fs-ro
+  (if (null files)
+    (reverse acc)
+    (let ((st (mh-compiler-call-names (read-file (car files)) 0 acc seen)))
+      (mh-scan-darwin-mt (cdr files) (car st) (cdr st)))))
 
 ;; A Darwin-capable fake C driver for link argv checks: logs its argv to <dir>/argv.log and creates the -o output.
 (def mh-fake-cc-src () -> str
@@ -269,8 +425,21 @@
          (disp (read-file "tools/cli/xa_compiler_main.aln"))
          (miss (mh-missing (cons "xa-compile-air-obj-cli" names) disp nil))
          (_m (if (null miss) nil (print-err (cat "  [MISSING] " (str miss)))))
-         (st1 (mh-check st0 (cat "dispatcher covers all " (str (len names)) " compiler entries tools/**/*.aln pass to --call")
-                (null miss)))
+         (st1a (mh-check st0 (cat "dispatcher covers all " (str (len names)) " compiler entries tools/**/*.aln pass to --call")
+                 (null miss)))
+         (dmt-fs (mh-darwin-mt-files))
+         (dmt-names (mh-scan-darwin-mt dmt-fs nil (make-map)))
+         (dmt-miss (mh-missing dmt-names disp nil))
+         (mk-imm "ifdef DARWIN_HOST\ntest-mt:\n\t@run tests/multi_target/a_test.aln\n\t@printf '[N/A] tests/multi_target/skip_test.aln'\n\t@run tests/multi_target/not-a-suite\tother_test.aln\n  ifdef\tNEVER_SET\n\t@run tests/multi_target/hidden_test.aln\n  endif# inner\n\t@run tests/multi_target/b_test.aln\nelse# non-Darwin\ntest-mt:\n\t@run tests/multi_target/linux_only_test.aln\nendif\n")
+         (mk-out "ifdef DARWIN_HOST\nendif\ntest-mt:\n\t@run tests/multi_target/uncond_test.aln\n")
+         (pin-imm (mh-darwin-mt-walk mk-imm 0 (len mk-imm) 0 nil nil (make-map)))
+         (pin-out (mh-darwin-mt-walk mk-out 0 (len mk-out) 0 nil nil (make-map)))
+         (pin-cmt (mh-missing (list "xa-fake") "(def- xacm-entries () (list (cons \"xa-fake\" 0)))\n(def- xacm-invoke (name xs) (cond ;; ((equal name \"xa-fake\") (xa-fake))\n (t nil)))\n" nil))
+         (_dm (if (null dmt-miss) nil (print-err (cat "  [MISSING-DARWIN-MT] " (str dmt-miss)))))
+         (st1 (mh-check st1a (cat "dispatcher AST registers & invokes all " (str (len dmt-names)) " build/alien-compiler --call entries in " (str (len dmt-fs)) " Darwin test-mt suites")
+                (and (fx> (len dmt-fs) 0) (fx> (len dmt-names) 0) (null dmt-miss)
+                     (equal pin-imm (list "tests/multi_target/a_test.aln" "tests/multi_target/b_test.aln"))
+                     (null pin-out) (equal pin-cmt (list "xa-fake")))))
          (eobj (cat tmp "/eval_host.o"))
          (eobj2 (cat tmp "/eval_nohost.o"))
          (eval-src (mh-eval-unit tmp))
@@ -367,11 +536,16 @@
              (r-ok (mh-run (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0)")))
              (r-bad1 (mh-run (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) . 0)")))
              (r-bad2 (mh-run (list disp "--call" "xa-peep-op-modifies-reg-p" "--args" "((145 32 0 2) 0) (1)")))
-             (msg "invalid --args: expected exactly one proper list"))
-        (mh-check st4 "--args unwraps one proper list and fails closed on an improper list or several forms"
-          (and (fx= (nth 0 r-ok) 0) (mh-has-p (nth 1 r-ok) "t")
-               (not (fx= (nth 0 r-bad1) 0)) (mh-has-p (nth 2 r-bad1) msg)
-               (not (fx= (nth 0 r-bad2) 0)) (mh-has-p (nth 2 r-bad2) msg)))))))
+             (msg "invalid --args: expected exactly one proper list")
+             (st5 (mh-check st4 "--args unwraps one proper list and fails closed on an improper list or several forms"
+                    (and (fx= (nth 0 r-ok) 0) (mh-has-p (nth 1 r-ok) "t")
+                         (not (fx= (nth 0 r-bad1) 0)) (mh-has-p (nth 2 r-bad1) msg)
+                         (not (fx= (nth 0 r-bad2) 0)) (mh-has-p (nth 2 r-bad2) msg))))
+             (r-ob1 (mh-run (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_b_fd_write_append\")")))
+             (r-ob2 (mh-run (list disp "--call" "xa-be-wasm-rt-uses-outbuf-p" "--args" "(\"rt_add2\")"))))
+        (mh-check st5 "dispatcher invokes xa-be-wasm-rt-uses-outbuf-p (t for outbuf rt, nil for rt_add2)"
+          (and (fx= (nth 0 r-ob1) 0) (equal (nth 1 r-ob1) "t\n")
+               (fx= (nth 0 r-ob2) 0) (equal (nth 1 r-ob2) "nil\n")))))))
 
 ;; `build/alien --compiler <dispatcher> <flag> --file src` succeeds with an AIR module (identical to the default
 ;; compiler's output off macOS).
