@@ -121,11 +121,26 @@
          (e6 (write-res (cat "emit-c11-header(" nm ")") (sh/path-join dir (cat nm ".h")) (c11/emit-c11-header p))))
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
 
-;; Emit all 5 certification kernels and write `refs_fused.txt` + `w3_proc_size.txt`.
-(def- emit-all-kernels ((dir str)) -> i64 (!io !fs)
+;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
+(def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec)
+  (let* ((ab (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
+         (run1 (lambda ((tgt str) (extra (list str)) (out str)) -> i64
+                 (let ((r (sh/exec-cmd (append (list ab "--alien-s" "-O2" "--verify-ir" "--target" tgt)
+                                               (append extra (list "--file" src "--out-obj" out))) "")))
+                   (if (fx= (at r 0) 0) 0
+                     (progn (print-err (cat "[FAIL] adsp_native_leaf_s (" tgt "):\n" (at r 1) (at r 2))) 1)))))
+         (e1 (run1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o")))
+         (e2 (run1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o")))
+         (e3 (run1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o")))
+         (e4 (run1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o"))))
+    (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
+
+;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
+(def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !exec)
   (let* ((w3 (kw2/w3-synth64 t))
          (ks (list (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) w3 (kw2/w6-comp-lim t)))
-         (errs (emit-kernel-list dir ks 0))
+         (errs (fx+ (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir)))
          (w3-sz (match (ea/emit-a64-parts w3)
                   ((res/Ok pts) (find-sym-size (ea/a64parts-syms pts) "adsp_w3_synth64_process"))
                   ((res/Err _) 0))))
@@ -178,6 +193,7 @@
                                  (cat "-I" inc) (cat "-I" dir)
                                  (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
                                  (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                 (sh/path-join dir "adsp_native_leaf_s_android.o")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
                                  (sh/path-join dir "adsp_w1_gain_mix_android.o")
@@ -202,6 +218,7 @@
                                "-std=c11" "-O2" "-dynamiclib" "-install_name" "@rpath/libadsp_ios_cert.dylib"
                                (cat "-I" inc) (cat "-I" dir)
                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                               (sh/path-join dir "adsp_native_leaf_s_ios.o")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_w1_gain_mix_ios.o")
@@ -223,6 +240,7 @@
                                (cat "-I" inc) (cat "-I" dir)
                                (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                               (sh/path-join dir "adsp_native_leaf_s_iossim.o")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_w1_gain_mix_iossim.o")
@@ -250,6 +268,7 @@
                                    "-std=c11" "-O2" (cat "-I" inc) (cat "-I" dir)
                                    (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
                                    (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                   (sh/path-join dir "adsp_native_leaf_s_macos.o")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                    (sh/path-join dir "adsp_w1_gain_mix_macos.o")
@@ -284,7 +303,7 @@
                  (sh/mktemp-dir "adsp_pcert"))))
     (if (equal work "")
       (progn (print-err "[FAIL] mktemp-dir failed") 1)
-      (let* ((r-emit (emit-all-kernels work))
+      (let* ((r-emit (emit-all-kernels root work))
              (re (or (find-tool "llvm-readelf") (find-tool "readelf")))
              (r-elf (if-some (re-p re)
                       (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w1_gain_mix_android.o"))
