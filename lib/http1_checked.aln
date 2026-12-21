@@ -1,0 +1,1130 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 9110 / RFC 9112 HTTP/1.1 request/response
+;;; framing, chunked transfer-coding, anti-request-smuggling validator, and 4 canonical
+;;; checked encoders (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; 100% self-tail-recursive iterative (`O(1)` stack, Wasm32 `--wasm-no-tail-call` safe,
+;;; zero GC allocations on steady-state `-into` reuse via caller-owned 8-slot `!i64-vec`).
+;;; Flags (strictly 0..3): bit 0 (1) = allow HTTP/1.0 (exempts HTTP/1.0 req from Host,
+;;; while still rejecting duplicate/invalid Host and forbidding Transfer-Encoding),
+;;; bit 1 (2) = allow RFC 9110 obs-text (0x80..0xff); CTLs always hard-rejected.
+;;; Framing note: `http1-validate-request-into` and `http1-validate-response-into` validate
+;;; HTTP/1.x message-head framing; callers handling `HEAD` or successful `CONNECT` responses
+;;; apply RFC 9112 Section 6.3 rule 1 (no response body on the wire regardless of headers).
+;;; Meta slots [0..7]: [0]=rc/next_pos, [1]=hdr/trailer_cnt,
+;;; [2]=body_mode (0=none, 1=content-length, 2=chunked, 3=close-delimited),
+;;; [3]=content_length/chunk_total, [4]=status/method_len/chunks, [5]=target_start,
+;;; [6]=target_end, [7]=body_start.
+;;; Errors (-1..-15): -1 bounds/config/flags/meta, -2 EOF (incl. trailing CR at end-1),
+;;; -3 bad CRLF, -4 bad version, -5 bad start-line (incl. `#` in request-target),
+;;; -6 bad header/colon/value, -7 obs-fold, -8 bad/overflow/forbidden(1xx/204) CL,
+;;; -9 dup CL, -10 bad/dup/HTTP1.0/forbidden(1xx/204) TE, -11 CL+TE smuggling,
+;;; -12 bad/missing/dup Host, -13 max-headers/max-head-bytes/max-trailers cap,
+;;; -14 bad chunked framing/overflow/chunk-ext, -15 forbidden CL/TE/Host trailer.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module http1_checked
+  (import result :as res)
+  (export http1-flag-allow-http10 http1-flag-allow-obs-text
+          http1-body-none http1-body-cl http1-body-chunked http1-body-close
+          http1-meta-len http1-meta-new http1-meta-rc
+          http1-meta-hdr-count http1-meta-body-mode http1-meta-content-length
+          http1-meta-status-or-mlen http1-meta-target-start http1-meta-target-end
+          http1-meta-body-start
+          http1-tchar? http1-vchar? http1-field-val-byte? http1-hex-val
+          http1-validate-request-into http1-validate-response-into http1-validate-chunked-into
+          http1-validate-request http1-validate-response http1-validate-chunked
+          http1-validate-request-checked http1-validate-response-checked http1-validate-chunked-checked
+          http1-hex-digits-len http1-request-line-size http1-status-line-size
+          http1-header-size http1-chunk-size
+          http1-encode-request-line-into http1-encode-status-line-into
+          http1-encode-header-into http1-encode-chunk-into)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Buffer Primitives, Flags & Reusable Metadata Helpers
+  ;; ==========================================================================
+
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (>= blen 0) (>= pos 0) (<= pos blen) (>= n 0) (<= n (- blen pos))))
+
+  (def- check-range ((blen i64) (pos i64) (end i64)) -> bool
+    (and (>= blen 0) (>= pos 0) (>= end 0) (<= pos end) (<= end blen)))
+
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  (def- get-i64 ((meta &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len meta))) (i64-vec-ref meta i) 0))
+
+  (def- put-i64 ((meta !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len meta))) (i64-vec-set meta i v) meta))
+
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  (def http1-flag-allow-http10 () -> i64 1)
+  (def http1-flag-allow-obs-text () -> i64 2)
+  (def http1-body-none () -> i64 0)
+  (def http1-body-cl () -> i64 1)
+  (def http1-body-chunked () -> i64 2)
+  (def http1-body-close () -> i64 3)
+  (def- flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 3)))
+  (def- flag-http10? ((flags i64)) -> bool (= (mod flags 2) 1))
+  (def- flag-obs-text? ((flags i64)) -> bool (= (mod (/ flags 2) 2) 1))
+
+  (def http1-meta-len () -> i64 8)
+  (def http1-meta-new () -> !i64-vec (i64-vec-make 8 0))
+  (def http1-meta-rc ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0)))
+  (def http1-meta-hdr-count ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 1)))
+  (def http1-meta-body-mode ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 2)))
+  (def http1-meta-content-length ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 3)))
+  (def http1-meta-status-or-mlen ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 4)))
+  (def http1-meta-target-start ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 5)))
+  (def http1-meta-target-end ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 6)))
+  (def http1-meta-body-start ((meta &i64-vec)) -> i64 (if (< (i64-vec-len meta) 8) 0 (get-i64 meta 7)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      (if (>= (i64-vec-len meta) 1) (put-i64 meta 0 -1) meta)
+      (let* (((m0 !i64-vec) (put-i64 meta 0 s0))
+             ((m1 !i64-vec) (put-i64 m0 1 s1))
+             ((m2 !i64-vec) (put-i64 m1 2 s2))
+             ((m3 !i64-vec) (put-i64 m2 3 s3))
+             ((m4 !i64-vec) (put-i64 m3 4 s4))
+             ((m5 !i64-vec) (put-i64 m4 5 s5))
+             ((m6 !i64-vec) (put-i64 m5 6 s6)))
+        (put-i64 m6 7 s7))))
+
+  (def- meta-err ((meta !i64-vec) (rc i64)) -> !i64-vec
+    (meta-write meta rc 0 0 0 0 0 0 0))
+
+  ;; ==========================================================================
+  ;; 2. RFC 9110 / 9112 Token, Field-Value, Hex & Strict CRLF Scanning
+  ;; ==========================================================================
+
+  ;; RFC 9110 Section 5.6.2 `tchar`: `0x21..0x7e` minus `"(),/:;<=>?@[\]{}`.
+  (def http1-tchar? ((b i64)) -> bool
+    (if (or (< b 33) (> b 126))
+      nil
+      (not (or (= b 34) (= b 40) (= b 41) (= b 44) (= b 47)
+               (and (>= b 58) (<= b 64)) (and (>= b 91) (<= b 93))
+               (= b 123) (= b 125)))))
+
+  ;; Visible ASCII `VCHAR` (`0x21..0x7e`).
+  (def http1-vchar? ((b i64)) -> bool (and (>= b 33) (<= b 126)))
+
+  ;; RFC 9110 `field-value` byte: HTAB, SP, VCHAR, or optional `obs-text`; CTLs always rejected.
+  (def http1-field-val-byte? ((b i64) (allow-obs-text bool)) -> bool
+    (or (= b 9) (and (>= b 32) (<= b 126)) (and allow-obs-text (>= b 128) (<= b 255))))
+
+  ;; ASCII hex digit value (`0..15`), or `-1`.
+  (def http1-hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  (def- ascii-lower ((b i64)) -> i64 (if (and (>= b 65) (<= b 90)) (+ b 32) b))
+  (def- ows? ((b i64)) -> bool (or (= b 32) (= b 9)))
+  (def- eq-ci? ((buf &u8-vec) (i i64) (ch i64)) -> bool (= (ascii-lower (get-u8 buf i)) ch))
+
+  ;; Scan `buf[i..scan-end)` for exact `\r\n` within `buf[0..end)`.
+  ;; Returns `\r` index (`>= i`), `-3` on bare CR+non-LF or bare LF, `-13` if capped, or `-2` on EOF
+  ;; (including a TCP-split trailing `\r` at `end - 1`).
+  (def- find-crlf-loop ((buf &u8-vec) (i i64) (scan-end i64) (end i64) (capped bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (if capped -13 -2))
+      ((>= i scan-end) (if capped -13 -2))
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 10) -3)
+           ((= b 13)
+            (cond
+              ((>= (+ i 1) end) -2)
+              ((= (get-u8 buf (+ i 1)) 10) (if (> (+ i 2) scan-end) -13 i))
+              (t -3)))
+           (t (find-crlf-loop buf (+ i 1) scan-end end capped (- rem 1))))))))
+
+  (def- find-crlf ((buf &u8-vec) (pos i64) (scan-end i64) (end i64) (capped bool)) -> i64
+    (if (>= pos scan-end)
+      (if capped -13 -2)
+      (find-crlf-loop buf pos scan-end end capped (- scan-end pos))))
+
+  (def- all-tchar-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) nil)
+      ((not (http1-tchar? (get-u8 buf i))) nil)
+      (t (all-tchar-loop buf (+ i 1) end (- rem 1)))))
+
+  (def- all-tchar? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (> pos end) nil (all-tchar-loop buf pos end (- end pos))))
+
+  ;; Request-target byte: visible ASCII `VCHAR` excluding `#` (`0x23`, RFC 9112 Section 3.2).
+  (def- target-byte? ((b i64)) -> bool (and (http1-vchar? b) (not (= b 35))))
+
+  (def- all-target-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) nil)
+      ((not (target-byte? (get-u8 buf i))) nil)
+      (t (all-target-loop buf (+ i 1) end (- rem 1)))))
+
+  (def- all-target? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (> pos end) nil (all-target-loop buf pos end (- end pos))))
+
+  (def- all-fval-loop ((buf &u8-vec) (i i64) (end i64) (allow-obs bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) nil)
+      ((not (http1-field-val-byte? (get-u8 buf i) allow-obs)) nil)
+      (t (all-fval-loop buf (+ i 1) end allow-obs (- rem 1)))))
+
+  (def- all-fval? ((buf &u8-vec) (pos i64) (end i64) (allow-obs bool)) -> bool
+    (if (> pos end) nil (all-fval-loop buf pos end allow-obs (- end pos))))
+
+  ;; ==========================================================================
+  ;; 3. Start-Line Validators (Request-Line & Status-Line)
+  ;; ==========================================================================
+
+  ;; Validate exact `HTTP/1.1` (11) or `HTTP/1.0` when bit 0 set (10); else `-4`.
+  (def- validate-http-version ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> i64
+    (if (and (= (- end pos) 8)
+             (= (get-u8 buf pos) 72) (= (get-u8 buf (+ pos 1)) 84)
+             (= (get-u8 buf (+ pos 2)) 84) (= (get-u8 buf (+ pos 3)) 80)
+             (= (get-u8 buf (+ pos 4)) 47) (= (get-u8 buf (+ pos 5)) 49)
+             (= (get-u8 buf (+ pos 6)) 46))
+      (let ((minor (get-u8 buf (+ pos 7))))
+        (cond
+          ((= minor 49) 11)
+          ((and (= minor 48) (flag-http10? flags)) 10)
+          (t -4)))
+      -4))
+
+  ;; Scan request `METHOD` (`1..64` `tchar`s) up to first SP; returns SP index or `-5`.
+  (def- scan-method-loop ((buf &u8-vec) (pos i64) (i i64) (cr i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -5)
+      ((>= i cr) -5)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 32) (if (> i pos) i -5))
+           ((not (http1-tchar? b)) -5)
+           ((>= (- i pos) 64) -5)
+           (t (scan-method-loop buf pos (+ i 1) cr (- rem 1))))))))
+
+  ;; Scan `request-target` (`1..max-target` `VCHAR`s excluding `#`) up to second SP; returns SP index or `-5`.
+  (def- scan-target-loop ((buf &u8-vec) (start i64) (i i64) (cr i64) (max-target i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -5)
+      ((>= i cr) -5)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 32) (if (> i start) i -5))
+           ((not (target-byte? b)) -5)
+           ((>= (- i start) max-target) -5)
+           (t (scan-target-loop buf start (+ i 1) cr max-target (- rem 1))))))))
+
+  ;; Validate `HTTP/1.x SP 3DIGIT SP reason-phrase`; returns `ver * 1000 + status`, `-4`, or `-5`.
+  (def- validate-status-line ((buf &u8-vec) (pos i64) (cr i64) (flags i64)) -> i64
+    (if (< (- cr pos) 8)
+      -4
+      (let ((ver (validate-http-version buf pos (+ pos 8) flags)))
+        (cond
+          ((< ver 0) -4)
+          ((< (- cr pos) 13) -5)
+          ((or (not (= (get-u8 buf (+ pos 8)) 32)) (not (= (get-u8 buf (+ pos 12)) 32))) -5)
+          (t
+           (let ((d0 (get-u8 buf (+ pos 9)))
+                 (d1 (get-u8 buf (+ pos 10)))
+                 (d2 (get-u8 buf (+ pos 11))))
+             (if (or (< d0 49) (> d0 53) (< d1 48) (> d1 57) (< d2 48) (> d2 57))
+               -5
+               (let ((code (+ (+ (* (- d0 48) 100) (* (- d1 48) 10)) (- d2 48)))
+                     (rstart (+ pos 13)))
+                 (if (all-fval? buf rstart cr (flag-obs-text? flags))
+                   (+ (* ver 1000) code)
+                   -5)))))))))
+
+  ;; ==========================================================================
+  ;; 4. Zero-Alloc Header Classification, OWS Trimming & Anti-Smuggling Rules
+  ;; ==========================================================================
+
+  ;; Scan header `field-name` (`1*tchar`) up to `:`; rejects empty names and whitespace before `:`.
+  (def- scan-hdr-colon-loop ((buf &u8-vec) (pos i64) (i i64) (cr i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -6)
+      ((>= i cr) -6)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 58) (if (> i pos) i -6))
+           ((not (http1-tchar? b)) -6)
+           (t (scan-hdr-colon-loop buf pos (+ i 1) cr (- rem 1))))))))
+
+  (def- scan-hdr-colon ((buf &u8-vec) (pos i64) (cr i64)) -> i64
+    (if (>= pos cr) -6 (scan-hdr-colon-loop buf pos pos cr (- cr pos))))
+
+  (def- trim-ows-left-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) i)
+      ((>= i end) i)
+      ((ows? (get-u8 buf i)) (trim-ows-left-loop buf (+ i 1) end (- rem 1)))
+      (t i)))
+
+  (def- trim-ows-left ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (if (>= pos end) pos (trim-ows-left-loop buf pos end (- end pos))))
+
+  (def- trim-ows-right-loop ((buf &u8-vec) (start i64) (j i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) j)
+      ((<= j start) j)
+      ((ows? (get-u8 buf (- j 1))) (trim-ows-right-loop buf start (- j 1) (- rem 1)))
+      (t j)))
+
+  (def- trim-ows-right ((buf &u8-vec) (start i64) (end i64)) -> i64
+    (if (<= end start) end (trim-ows-right-loop buf start end (- end start))))
+
+  (def- match-cl-name? ((buf &u8-vec) (p i64)) -> bool
+    (and (eq-ci? buf p 99) (eq-ci? buf (+ p 1) 111) (eq-ci? buf (+ p 2) 110)
+         (eq-ci? buf (+ p 3) 116) (eq-ci? buf (+ p 4) 101) (eq-ci? buf (+ p 5) 110)
+         (eq-ci? buf (+ p 6) 116) (= (get-u8 buf (+ p 7)) 45) (eq-ci? buf (+ p 8) 108)
+         (eq-ci? buf (+ p 9) 101) (eq-ci? buf (+ p 10) 110) (eq-ci? buf (+ p 11) 103)
+         (eq-ci? buf (+ p 12) 116) (eq-ci? buf (+ p 13) 104)))
+
+  (def- match-te-name? ((buf &u8-vec) (p i64)) -> bool
+    (and (eq-ci? buf p 116) (eq-ci? buf (+ p 1) 114) (eq-ci? buf (+ p 2) 97)
+         (eq-ci? buf (+ p 3) 110) (eq-ci? buf (+ p 4) 115) (eq-ci? buf (+ p 5) 102)
+         (eq-ci? buf (+ p 6) 101) (eq-ci? buf (+ p 7) 114) (= (get-u8 buf (+ p 8)) 45)
+         (eq-ci? buf (+ p 9) 101) (eq-ci? buf (+ p 10) 110) (eq-ci? buf (+ p 11) 99)
+         (eq-ci? buf (+ p 12) 111) (eq-ci? buf (+ p 13) 100) (eq-ci? buf (+ p 14) 105)
+         (eq-ci? buf (+ p 15) 110) (eq-ci? buf (+ p 16) 103)))
+
+  (def- match-host-name? ((buf &u8-vec) (p i64)) -> bool
+    (and (eq-ci? buf p 104) (eq-ci? buf (+ p 1) 111)
+         (eq-ci? buf (+ p 2) 115) (eq-ci? buf (+ p 3) 116)))
+
+  ;; Classify `buf[pos..colon)`: `1` = Content-Length, `2` = Transfer-Encoding, `3` = Host, `0` = other.
+  (def- classify-hdr-name ((buf &u8-vec) (pos i64) (colon i64)) -> i64
+    (let ((nlen (- colon pos)))
+      (cond
+        ((= nlen 4) (if (match-host-name? buf pos) 3 0))
+        ((= nlen 14) (if (match-cl-name? buf pos) 1 0))
+        ((= nlen 17) (if (match-te-name? buf pos) 2 0))
+        (t 0))))
+
+  (def- match-chunked-val? ((buf &u8-vec) (vs i64) (ve i64)) -> bool
+    (and (= (- ve vs) 7)
+         (eq-ci? buf vs 99) (eq-ci? buf (+ vs 1) 104) (eq-ci? buf (+ vs 2) 117)
+         (eq-ci? buf (+ vs 3) 110) (eq-ci? buf (+ vs 4) 107) (eq-ci? buf (+ vs 5) 101)
+         (eq-ci? buf (+ vs 6) 100)))
+
+  ;; Parse strict `1*DIGIT` `Content-Length` capped at `cap <= max-fixnum`; returns `>= 0` or `-8`.
+  (def- parse-cl-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (cap i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i ve) acc)
+      ((<= rem 0) -8)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (or (< b 48) (> b 57))
+           -8
+           (let ((d (- b 48))
+                 (q (/ cap 10))
+                 (r (mod cap 10)))
+             (if (or (> acc q) (and (= acc q) (> d r)))
+               -8
+               (parse-cl-loop buf (+ i 1) ve (+ (* acc 10) d) cap (- rem 1)))))))))
+
+  (def- parse-cl ((buf &u8-vec) (vs i64) (ve i64) (cap i64)) -> i64
+    (if (or (>= vs ve) (< cap 0)) -8 (parse-cl-loop buf vs ve 0 cap (- ve vs))))
+
+  ;; RFC 9110 Section 7.2 `Host` header value validator (`uri-host [ ":" port ]`).
+  (def- host-reg-char? ((b i64)) -> bool
+    (or (and (>= b 97) (<= b 122))
+        (and (>= b 65) (<= b 90))
+        (and (>= b 48) (<= b 57))
+        (= b 45) (= b 46) (= b 95) (= b 126)
+        (= b 33) (= b 36) (and (>= b 38) (<= b 44))
+        (= b 59) (= b 61)))
+
+  (def- ascii-digit? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+
+  (def- all-digit-loop ((buf &u8-vec) (i i64) (end i64) (allow-dot bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) nil)
+      ((let ((b (get-u8 buf i))) (or (ascii-digit? b) (and allow-dot (= b 46))))
+       (all-digit-loop buf (+ i 1) end allow-dot (- rem 1)))
+      (t nil)))
+
+  ;; Scan end of contiguous ASCII hex digits starting at `buf[i..cr)`.
+  (def- scan-chunk-hex-end ((buf &u8-vec) (i i64) (cr i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) i)
+      ((>= i cr) i)
+      ((>= (http1-hex-val (get-u8 buf i)) 0) (scan-chunk-hex-end buf (+ i 1) cr (- rem 1)))
+      (t i)))
+
+  (def- find-rb-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -1)
+      ((<= rem 0) -1)
+      ((= (get-u8 buf i) 93) i)
+      (t (find-rb-loop buf (+ i 1) end (- rem 1)))))
+
+  ;; Strict RFC 3986 IPv4 dotted-quad (`0..255`, no leading zeros) and IPv6 literal validators.
+  (def- ipv4-step ((b i64) (octs i64) (dlen i64) (val i64)) -> i64
+    (cond
+      ((= b 46)
+       (if (and (>= dlen 1) (<= val 255) (< octs 3)) (* (+ octs 1) 1024) -1))
+      ((ascii-digit? b)
+       (if (or (and (= dlen 1) (= val 0)) (>= dlen 3))
+         -1
+         (let ((nv (+ (* val 10) (- b 48))))
+           (if (> nv 255) -1 (+ (* (+ (* octs 4) (+ dlen 1)) 256) nv)))))
+      (t -1)))
+
+  (def- ipv4-loop ((buf &u8-vec) (i i64) (end i64) (octs i64) (dlen i64) (val i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (and (= octs 3) (>= dlen 1) (<= val 255)))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (ipv4-step (get-u8 buf i) octs dlen val)))
+         (if (< st 0)
+           nil
+           (ipv4-loop buf (+ i 1) end (/ st 1024) (mod (/ st 256) 4) (mod st 256) (- rem 1)))))))
+
+  (def- host-ipv4-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf))
+            (< (- end pos) 7) (> (- end pos) 15))
+      nil
+      (ipv4-loop buf pos end 0 0 0 (- end pos))))
+
+  (def- ipv6-step ((buf &u8-vec) (base i64) (i i64) (end i64) (groups i64) (has-dc bool)) -> i64
+    (if (or (>= i end) (>= groups 8))
+      -1
+      (let* ((j (scan-chunk-hex-end buf i end (- end i)))
+             (hlen (- j i)))
+        (cond
+          ((and (< j end) (= (get-u8 buf j) 46))
+           (if (and (host-ipv4-valid? buf i end)
+                    (if has-dc (< (+ groups 2) 8) (= (+ groups 2) 8)))
+             -2
+             -1))
+          ((or (< hlen 1) (> hlen 4)) -1)
+          (t
+           (let ((ng (+ groups 1)))
+             (cond
+               ((>= j end) (if (if has-dc (< ng 8) (= ng 8)) -2 -1))
+               ((not (= (get-u8 buf j) 58)) -1)
+               ((>= (+ j 1) end) -1)
+               ((= (get-u8 buf (+ j 1)) 58)
+                (cond
+                  (has-dc -1)
+                  ((>= (+ j 2) end) (if (< ng 8) -2 -1))
+                  ((= (get-u8 buf (+ j 2)) 58) -1)
+                  (t (+ (* (- (+ j 2) base) 32) (+ (* ng 2) 1)))))
+               (t (+ (* (- (+ j 1) base) 32) (+ (* ng 2) (if has-dc 1 0)))))))))))
+
+  (def- ipv6-loop ((buf &u8-vec) (base i64) (i i64) (end i64) (groups i64) (has-dc bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (if has-dc (< groups 8) (= groups 8)))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (ipv6-step buf base i end groups has-dc)))
+         (cond
+           ((= st -2) t)
+           ((< st 0) nil)
+           (t (ipv6-loop buf base (+ base (/ st 32)) end (mod (/ st 2) 16) (= (mod st 2) 1) (- rem 1))))))))
+
+  (def- host-ipv6-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (cond
+      ((or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf)) (> (- end pos) 45)) nil)
+      ((= (get-u8 buf pos) 58)
+       (cond
+         ((or (>= (+ pos 1) end) (not (= (get-u8 buf (+ pos 1)) 58))) nil)
+         ((= (+ pos 2) end) t)
+         ((= (get-u8 buf (+ pos 2)) 58) nil)
+         (t (ipv6-loop buf pos (+ pos 2) end 0 t 9))))
+      (t (ipv6-loop buf pos pos end 0 nil 9))))
+
+  (def- last-label-start-loop ((buf &u8-vec) (i i64) (end i64) (ls i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) ls)
+      ((<= rem 0) ls)
+      ((= (get-u8 buf i) 46) (last-label-start-loop buf (+ i 1) end (+ i 1) (- rem 1)))
+      (t (last-label-start-loop buf (+ i 1) end ls (- rem 1)))))
+
+  (def- label-is-numeric? ((buf &u8-vec) (ls i64) (le i64)) -> bool
+    (cond
+      ((or (< ls 0) (>= ls le) (> le (u8-vec-len buf))) nil)
+      ((all-digit-loop buf ls le nil (- le ls)) t)
+      ((and (>= (- le ls) 2)
+            (= (get-u8 buf ls) 48)
+            (let ((b1 (get-u8 buf (+ ls 1)))) (or (= b1 120) (= b1 88)))
+            (= (scan-chunk-hex-end buf (+ ls 2) le (- (- le ls) 2)) le))
+       t)
+      (t nil)))
+
+  ;; True iff the last dot-separated label (skipping a single trailing `.`) is numeric/hex (`inet_aton` ambiguity).
+  (def- host-last-label-numeric? ((buf &u8-vec) (hs i64) (he i64)) -> bool
+    (if (or (< hs 0) (>= hs he) (> he (u8-vec-len buf)))
+      nil
+      (let* ((eff-end (if (= (get-u8 buf (- he 1)) 46) (- he 1) he))
+             (ls (if (< hs eff-end)
+                   (last-label-start-loop buf hs eff-end hs (- eff-end hs))
+                   eff-end)))
+        (label-is-numeric? buf ls eff-end))))
+
+  (def- parse-port-loop ((buf &u8-vec) (i i64) (pe i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i pe) acc)
+      ((<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (or (< b 48) (> b 57))
+           -1
+           (parse-port-loop buf (+ i 1) pe (+ (* acc 10) (- b 48)) (- rem 1)))))))
+
+  (def- validate-port? ((buf &u8-vec) (ps i64) (pe i64)) -> bool
+    (cond
+      ((>= ps pe) nil)
+      ((> (- pe ps) 5) nil)
+      ((= (get-u8 buf ps) 48) nil)
+      (t
+       (let ((p (parse-port-loop buf ps pe 0 (- pe ps))))
+         (and (>= p 1) (<= p 65535))))))
+
+  (def- scan-reg-host-loop ((buf &u8-vec) (i i64) (vs i64) (ve i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i ve) ve)
+      ((<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 58) (if (> i vs) i -1))
+           ((host-reg-char? b) (scan-reg-host-loop buf (+ i 1) vs ve (- rem 1)))
+           (t -1))))))
+
+  (def- validate-reg-host? ((buf &u8-vec) (hs i64) (he i64)) -> bool
+    (cond
+      ((>= hs he) nil)
+      ((host-ipv4-valid? buf hs he) t)
+      ((all-digit-loop buf hs he t (- he hs)) nil)
+      ((host-last-label-numeric? buf hs he) nil)
+      (t t)))
+
+  (def- validate-host-val? ((buf &u8-vec) (vs i64) (ve i64)) -> bool
+    (cond
+      ((>= vs ve) nil)
+      ((= (get-u8 buf vs) 91)
+       (let ((rb (find-rb-loop buf (+ vs 1) ve (- ve (+ vs 1)))))
+         (cond
+           ((< rb 0) nil)
+           ((not (host-ipv6-valid? buf (+ vs 1) rb)) nil)
+           ((= (+ rb 1) ve) t)
+           ((= (get-u8 buf (+ rb 1)) 58) (validate-port? buf (+ rb 2) ve))
+           (t nil))))
+      (t
+       (let ((cp (scan-reg-host-loop buf vs vs ve (- ve vs))))
+         (cond
+           ((< cp 0) nil)
+           ((not (validate-reg-host? buf vs cp)) nil)
+           ((= cp ve) t)
+           (t (validate-port? buf (+ cp 1) ve)))))))
+
+  (def- status-forbids-cl? ((st i64)) -> bool (or (< st 200) (= st 204)))
+  (def- status-no-body? ((st i64)) -> bool (or (< st 200) (= st 204) (= st 304)))
+
+  ;; Validate one non-empty header or trailer line `buf[pos..cr)` for syntax & anti-smuggling.
+  ;; Returns `cv >= 0` directly for valid Content-Length (zero 61-bit overflow),
+  ;; `-16` normal valid header/trailer, `-17` valid Host, `-18` valid TE:chunked,
+  ;; or `-6..-15` for error codes.
+  (def- validate-field-line ((buf &u8-vec) (pos i64) (cr i64) (is-trailer bool)
+                             (is-req bool) (ver i64) (status i64) (allow-obs bool)
+                             (max-body i64) (has-cl bool) (has-te bool) (host-cnt i64)) -> i64
+    (let ((colon (scan-hdr-colon buf pos cr)))
+      (cond
+        ((< colon 0) -6)
+        ((>= colon cr) -6)
+        ((not (all-fval? buf (+ colon 1) cr allow-obs)) -6)
+        (t
+         (let ((kind (classify-hdr-name buf pos colon)))
+           (cond
+             ((= kind 0) -16)
+             (is-trailer -15)
+             (t
+              (let* ((vs (trim-ows-left buf (+ colon 1) cr))
+                     (ve (trim-ows-right buf vs cr)))
+                (cond
+                  ((= kind 1)
+                   (cond
+                     (has-te -11)
+                     (has-cl -9)
+                     ((and (not is-req) (status-forbids-cl? status)) -8)
+                     (t (parse-cl buf vs ve (if (and (not is-req) (= status 304)) (max-fixnum) max-body)))))
+                  ((= kind 2)
+                   (cond
+                     ((= ver 10) -10)
+                     (has-cl -11)
+                     (has-te -10)
+                     ((and (not is-req) (status-forbids-cl? status)) -10)
+                     ((not (match-chunked-val? buf vs ve)) -10)
+                     (t -18)))
+                  (t
+                   (if (and is-req (or (>= host-cnt 1) (not (validate-host-val? buf vs ve))))
+                     -12
+                     -17)))))))))))
+
+  ;; Strictly self-tail-recursive header-block validator enforcing anti-smuggling & caps.
+  (def- validate-headers-loop ((buf &u8-vec) (pos i64) (scan-end i64) (end i64) (capped bool)
+                               (is-req bool) (ver i64) (allow-obs bool)
+                               (max-headers i64) (max-body i64)
+                               (hdr-cnt i64) (has-cl bool) (cl-val i64) (has-te bool) (host-cnt i64)
+                               (s4 i64) (s5 i64) (s6 i64) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (meta-err meta (if capped -13 -2))
+      (let ((cr (find-crlf buf pos scan-end end capped)))
+        (cond
+          ((< cr 0) (meta-err meta cr))
+          ((< cr pos) (meta-err meta -2))
+          ((= cr pos)
+           (if (and is-req (= ver 11) (not (= host-cnt 1)))
+             (meta-err meta -12)
+             (let ((bstart (+ cr 2))
+                   (bmode (cond
+                            (is-req (cond (has-te 2) (has-cl 1) (t 0)))
+                            ((status-no-body? s4) 0)
+                            (has-te 2)
+                            (has-cl 1)
+                            (t 3))))
+               (meta-write meta bstart hdr-cnt bmode (if has-cl cl-val 0) s4 s5 s6 bstart))))
+          ((ows? (get-u8 buf pos)) (meta-err meta -7))
+          ((>= hdr-cnt max-headers) (meta-err meta -13))
+          (t
+           (let ((hl (validate-field-line buf pos cr nil is-req ver (if is-req 0 s4)
+                                          allow-obs max-body has-cl has-te host-cnt))
+                 (nxt (+ cr 2)))
+             (cond
+               ((>= hl 0)
+                (validate-headers-loop
+                  buf nxt scan-end end capped is-req ver allow-obs max-headers max-body
+                  (+ hdr-cnt 1) t hl has-te host-cnt s4 s5 s6 (- rem 1) meta))
+               ((= hl -18)
+                (validate-headers-loop
+                  buf nxt scan-end end capped is-req ver allow-obs max-headers max-body
+                  (+ hdr-cnt 1) has-cl cl-val t host-cnt s4 s5 s6 (- rem 1) meta))
+               ((= hl -17)
+                (validate-headers-loop
+                  buf nxt scan-end end capped is-req ver allow-obs max-headers max-body
+                  (+ hdr-cnt 1) has-cl cl-val has-te (+ host-cnt 1) s4 s5 s6 (- rem 1) meta))
+               ((= hl -16)
+                (validate-headers-loop
+                  buf nxt scan-end end capped is-req ver allow-obs max-headers max-body
+                  (+ hdr-cnt 1) has-cl cl-val has-te host-cnt s4 s5 s6 (- rem 1) meta))
+               (t (meta-err meta hl)))))))))
+
+  ;; ==========================================================================
+  ;; 5. RFC 9112 Section 7.1 Chunked Transfer-Coding & Trailer Validator
+  ;; ==========================================================================
+
+  ;; Parse verified hex digits `buf[i..hend)` capped at `max-chunk`; returns `>= 0` or `-14`.
+  (def- parse-chunk-hex-loop ((buf &u8-vec) (i i64) (hend i64) (acc i64) (max-chunk i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i hend) acc)
+      ((<= rem 0) -14)
+      (t
+       (let ((hv (http1-hex-val (get-u8 buf i)))
+             (q (/ max-chunk 16))
+             (r (mod max-chunk 16)))
+         (if (or (< hv 0) (> acc q) (and (= acc q) (> hv r)))
+           -14
+           (parse-chunk-hex-loop buf (+ i 1) hend (+ (* acc 16) hv) max-chunk (- rem 1)))))))
+
+  ;; Strict RFC 9112 Section 7.1.1 chunk-ext validator:
+  ;; `*( BWS ";" BWS 1*tchar [ BWS "=" BWS ( 1*tchar / quoted-string ) ] )`.
+  (def- qdtext? ((b i64) (allow-obs bool)) -> bool
+    (and (http1-field-val-byte? b allow-obs) (not (= b 34)) (not (= b 92))))
+
+  (def- scan-tchar-end-loop ((buf &u8-vec) (i i64) (cr i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) i)
+      ((>= i cr) i)
+      ((http1-tchar? (get-u8 buf i)) (scan-tchar-end-loop buf (+ i 1) cr (- rem 1)))
+      (t i)))
+
+  (def- scan-qstr-end-loop ((buf &u8-vec) (i i64) (cr i64) (allow-obs bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((>= i cr) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 34) (+ i 1))
+           ((= b 92)
+            (if (or (>= (+ i 1) cr) (not (http1-field-val-byte? (get-u8 buf (+ i 1)) allow-obs)))
+              -1
+              (scan-qstr-end-loop buf (+ i 2) cr allow-obs (- rem 1))))
+           ((qdtext? b allow-obs) (scan-qstr-end-loop buf (+ i 1) cr allow-obs (- rem 1)))
+           (t -1))))))
+
+  (def- scan-one-chunk-ext ((buf &u8-vec) (i i64) (cr i64) (allow-obs bool)) -> i64
+    (let ((s (trim-ows-left buf i cr)))
+      (if (or (>= s cr) (not (= (get-u8 buf s) 59)))
+        -1
+        (let ((ns (trim-ows-left buf (+ s 1) cr)))
+          (if (>= ns cr)
+            -1
+            (let ((ne (scan-tchar-end-loop buf ns cr (- cr ns))))
+              (cond
+                ((<= ne ns) -1)
+                ((= ne cr) cr)
+                (t
+                 (let ((an (trim-ows-left buf ne cr)))
+                   (if (>= an cr)
+                     -1
+                     (let ((sep (get-u8 buf an)))
+                       (cond
+                         ((= sep 59) an)
+                         ((= sep 61)
+                          (let ((vs (trim-ows-left buf (+ an 1) cr)))
+                            (cond
+                              ((>= vs cr) -1)
+                              ((= (get-u8 buf vs) 34)
+                               (scan-qstr-end-loop buf (+ vs 1) cr allow-obs (- cr (+ vs 1))))
+                              (t
+                               (let ((ve (scan-tchar-end-loop buf vs cr (- cr vs))))
+                                 (if (<= ve vs) -1 ve))))))
+                         (t -1)))))))))))))
+
+  (def- validate-chunk-ext-loop ((buf &u8-vec) (i i64) (cr i64) (allow-obs bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= i cr) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((nxt (scan-one-chunk-ext buf i cr allow-obs)))
+         (if (< nxt 0) nil (validate-chunk-ext-loop buf nxt cr allow-obs (- rem 1)))))))
+
+  ;; Parse `1*HEXDIG` + optional bounded RFC 9112 Section 7.1.1 chunk-ext (<= 1024 B) in `buf[cur..cr)`.
+  (def- parse-chunk-size ((buf &u8-vec) (cur i64) (cr i64) (max-chunk i64) (allow-obs bool)) -> i64
+    (if (or (>= cur cr) (< max-chunk 0))
+      -14
+      (let ((hend (scan-chunk-hex-end buf cur cr (- cr cur))))
+        (cond
+          ((<= hend cur) -14)
+          ((> hend cr) -14)
+          ((and (< hend cr)
+                (or (> (- cr hend) 1024)
+                    (not (validate-chunk-ext-loop buf hend cr allow-obs (- cr hend)))))
+           -14)
+          (t (parse-chunk-hex-loop buf cur hend 0 max-chunk (- hend cur)))))))
+
+  ;; Validate trailer section after `0\r\n`; rejects CL/TE/Host trailers with `-15`.
+  (def- validate-trailers-loop ((buf &u8-vec) (pos i64) (end i64) (allow-obs bool)
+                                (max-trailers i64) (tcnt i64) (total i64) (chunks i64)
+                                (start-pos i64) (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (meta-err meta -2)
+      (let ((cr (find-crlf buf pos end end nil)))
+        (cond
+          ((< cr 0) (meta-err meta cr))
+          ((< cr pos) (meta-err meta -2))
+          ((= cr pos) (meta-write meta (+ cr 2) tcnt 2 total chunks 0 0 start-pos))
+          ((ows? (get-u8 buf pos)) (meta-err meta -7))
+          ((>= tcnt max-trailers) (meta-err meta -13))
+          (t
+           (let ((tl (validate-field-line buf pos cr t nil 11 0 allow-obs 0 nil nil 0)))
+             (if (= tl -16)
+               (validate-trailers-loop buf (+ cr 2) end allow-obs max-trailers
+                                       (+ tcnt 1) total chunks start-pos (- rem 1) meta)
+               (meta-err meta tl))))))))
+
+  ;; Strictly self-tail-recursive chunked body loop over `buf[cur..end)`.
+  (def- validate-chunked-loop ((buf &u8-vec) (cur i64) (end i64) (allow-obs bool)
+                               (max-chunk i64) (max-total i64) (max-trailers i64)
+                               (total i64) (chunks i64) (start-pos i64)
+                               (rem i64) (meta !i64-vec)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (meta-err meta -2)
+      (let ((cr (find-crlf buf cur end end nil)))
+        (cond
+          ((< cr 0) (meta-err meta cr))
+          ((< cr cur) (meta-err meta -2))
+          ((> (+ cr 2) end) (meta-err meta -2))
+          (t
+           (let ((csz (parse-chunk-size buf cur cr max-chunk allow-obs)))
+             (cond
+               ((< csz 0) (meta-err meta -14))
+               ((= csz 0)
+                (let ((tpos (+ cr 2)))
+                  (validate-trailers-loop buf tpos end allow-obs max-trailers
+                                          0 total chunks start-pos (+ (- end tpos) 1) meta)))
+               ((> csz (- max-total total)) (meta-err meta -14))
+               (t
+                (let ((dstart (+ cr 2)))
+                  (if (> csz (- end dstart))
+                    (meta-err meta -2)
+                    (let ((dend (+ dstart csz)))
+                      (cond
+                        ((>= dend end) (meta-err meta -2))
+                        ((= (get-u8 buf dend) 10) (meta-err meta -3))
+                        ((not (= (get-u8 buf dend) 13)) (meta-err meta -14))
+                        ((>= (+ dend 1) end) (meta-err meta -2))
+                        ((not (= (get-u8 buf (+ dend 1)) 10)) (meta-err meta -3))
+                        (t
+                         (validate-chunked-loop buf (+ dend 2) end allow-obs max-chunk max-total
+                                                max-trailers (+ total csz) (+ chunks 1)
+                                                start-pos (- rem 1) meta))))))))))))))
+
+  ;; ==========================================================================
+  ;; 6. Public Zero-Alloc `-into` Validators & Convenience Wrappers
+  ;; ==========================================================================
+
+  (def http1-validate-request-into ((buf &u8-vec) (off i64) (n i64) (flags i64)
+                                    (max-target i64) (max-headers i64)
+                                    (max-head-bytes i64) (max-body i64)
+                                    (meta !i64-vec)) -> !i64-vec
+    (let ((lim (max-fixnum)))
+      (if (or (< (i64-vec-len meta) 8)
+              (not (check-span (u8-vec-len buf) off n))
+              (not (flags-valid? flags))
+              (< max-target 1) (< max-headers 0) (< max-head-bytes 1)
+              (< max-body 0) (> max-body lim))
+        (meta-err meta -1)
+        (let* ((end (+ off n))
+               (capped (> n max-head-bytes))
+               (scan-end (if capped (+ off max-head-bytes) end))
+               (cr (find-crlf buf off scan-end end capped)))
+          (cond
+            ((< cr 0) (meta-err meta cr))
+            ((< cr off) (meta-err meta -2))
+            ((> (+ cr 2) scan-end) (meta-err meta -2))
+            (t
+             (let ((sp1 (scan-method-loop buf off off cr (- cr off))))
+               (cond
+                 ((< sp1 0) (meta-err meta -5))
+                 ((>= sp1 cr) (meta-err meta -5))
+                 (t
+                  (let* ((tstart (+ sp1 1))
+                         (sp2 (scan-target-loop buf tstart tstart cr max-target (- cr tstart))))
+                    (cond
+                      ((< sp2 0) (meta-err meta -5))
+                      ((>= sp2 cr) (meta-err meta -5))
+                      (t
+                       (let ((ver (validate-http-version buf (+ sp2 1) cr flags)))
+                         (if (< ver 0)
+                           (meta-err meta -4)
+                           (let ((hpos (+ cr 2)))
+                             (validate-headers-loop
+                               buf hpos scan-end end capped t ver (flag-obs-text? flags)
+                               max-headers max-body 0 nil 0 nil 0 (- sp1 off) tstart sp2
+                               (+ (- scan-end hpos) 1) meta))))))))))))))))
+
+  (def http1-validate-response-into ((buf &u8-vec) (off i64) (n i64) (flags i64)
+                                     (max-headers i64) (max-head-bytes i64) (max-body i64)
+                                     (meta !i64-vec)) -> !i64-vec
+    (let ((lim (max-fixnum)))
+      (if (or (< (i64-vec-len meta) 8)
+              (not (check-span (u8-vec-len buf) off n))
+              (not (flags-valid? flags))
+              (< max-headers 0) (< max-head-bytes 1)
+              (< max-body 0) (> max-body lim))
+        (meta-err meta -1)
+        (let* ((end (+ off n))
+               (capped (> n max-head-bytes))
+               (scan-end (if capped (+ off max-head-bytes) end))
+               (cr (find-crlf buf off scan-end end capped)))
+          (cond
+            ((< cr 0) (meta-err meta cr))
+            ((< cr off) (meta-err meta -2))
+            ((> (+ cr 2) scan-end) (meta-err meta -2))
+            (t
+             (let ((sv (validate-status-line buf off cr flags)))
+               (if (< sv 0)
+                 (meta-err meta sv)
+                 (let ((ver (/ sv 1000))
+                       (code (mod sv 1000))
+                       (hpos (+ cr 2)))
+                   (validate-headers-loop
+                     buf hpos scan-end end capped nil ver (flag-obs-text? flags)
+                     max-headers max-body 0 nil 0 nil 0 code 0 0
+                     (+ (- scan-end hpos) 1) meta))))))))))
+
+  (def http1-validate-chunked-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                    (max-chunk-size i64) (max-total-body i64) (max-trailers i64)
+                                    (meta !i64-vec)) -> !i64-vec
+    (let ((lim (max-fixnum)))
+      (if (or (< (i64-vec-len meta) 8)
+              (not (check-range (u8-vec-len buf) pos end))
+              (not (flags-valid? flags))
+              (< max-chunk-size 0) (> max-chunk-size lim)
+              (< max-total-body 0) (> max-total-body lim)
+              (< max-trailers 0))
+        (meta-err meta -1)
+        (validate-chunked-loop buf pos end (flag-obs-text? flags)
+                               max-chunk-size max-total-body max-trailers
+                               0 0 pos (+ (- end pos) 1) meta))))
+
+  (def http1-validate-request ((buf &u8-vec) (off i64) (n i64) (flags i64)
+                               (max-target i64) (max-headers i64)
+                               (max-head-bytes i64) (max-body i64)) -> i64
+    (let (((m !i64-vec) (http1-validate-request-into buf off n flags max-target max-headers
+                                                     max-head-bytes max-body (http1-meta-new))))
+      (http1-meta-rc m)))
+
+  (def http1-validate-response ((buf &u8-vec) (off i64) (n i64) (flags i64)
+                                (max-headers i64) (max-head-bytes i64) (max-body i64)) -> i64
+    (let (((m !i64-vec) (http1-validate-response-into buf off n flags max-headers
+                                                      max-head-bytes max-body (http1-meta-new))))
+      (http1-meta-rc m)))
+
+  (def http1-validate-chunked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                               (max-chunk-size i64) (max-total-body i64) (max-trailers i64)) -> i64
+    (let (((m !i64-vec) (http1-validate-chunked-into buf pos end flags max-chunk-size
+                                                     max-total-body max-trailers (http1-meta-new))))
+      (http1-meta-rc m)))
+
+  (def- err-message ((rc i64)) -> str
+    (case rc
+      (-1 "http1_checked: invalid bounds, flags, meta buffer, or validator configuration")
+      (-2 "http1_checked: unexpected EOF before complete start-line, headers, or chunked body")
+      (-3 "http1_checked: invalid line ending (bare CR or bare LF; strict CRLF required)")
+      (-4 "http1_checked: unsupported or malformed HTTP version")
+      (-5 "http1_checked: malformed start-line (method, target, status code, or reason-phrase)")
+      (-6 "http1_checked: malformed header/trailer field-name, whitespace before colon, or illegal field-value")
+      (-7 "http1_checked: forbidden obs-fold header continuation")
+      (-8 "http1_checked: invalid, overflowing, or forbidden (1xx/204) Content-Length header")
+      (-9 "http1_checked: duplicate Content-Length header")
+      (-10 "http1_checked: invalid, duplicate, HTTP/1.0, or forbidden (1xx/204) Transfer-Encoding header")
+      (-11 "http1_checked: forbidden Content-Length and Transfer-Encoding combination (request smuggling)")
+      (-12 "http1_checked: missing, duplicate, or invalid RFC 9110 Host header")
+      (-13 "http1_checked: header/trailer count or header-block byte cap exceeded")
+      (-14 "http1_checked: malformed chunked framing, chunk size overflow, or bad chunk extension")
+      (-15 "http1_checked: forbidden Content-Length, Transfer-Encoding, or Host in chunked trailer")
+      (else "http1_checked: malformed HTTP/1.1 message")))
+
+  (def http1-validate-request-checked ((buf &u8-vec) (off i64) (n i64) (flags i64)
+                                       (max-target i64) (max-headers i64)
+                                       (max-head-bytes i64) (max-body i64)) -> (res/Result i64 str)
+    (let ((rc (http1-validate-request buf off n flags max-target max-headers max-head-bytes max-body)))
+      (if (>= rc 0) (res/Ok rc) (res/Err (err-message rc)))))
+
+  (def http1-validate-response-checked ((buf &u8-vec) (off i64) (n i64) (flags i64)
+                                        (max-headers i64) (max-head-bytes i64) (max-body i64))
+      -> (res/Result i64 str)
+    (let ((rc (http1-validate-response buf off n flags max-headers max-head-bytes max-body)))
+      (if (>= rc 0) (res/Ok rc) (res/Err (err-message rc)))))
+
+  (def http1-validate-chunked-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                       (max-chunk-size i64) (max-total-body i64) (max-trailers i64))
+      -> (res/Result i64 str)
+    (let ((rc (http1-validate-chunked buf pos end flags max-chunk-size max-total-body max-trailers)))
+      (if (>= rc 0) (res/Ok rc) (res/Err (err-message rc)))))
+
+  ;; ==========================================================================
+  ;; 7. Overflow-Safe 61-Bit Size Helpers & Canonical Checked `-into` Encoders
+  ;; ==========================================================================
+
+  (def- hex-len-loop ((v i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) acc)
+      ((< v 16) acc)
+      (t (hex-len-loop (/ v 16) (+ acc 1) (- rem 1)))))
+
+  (def http1-hex-digits-len ((n i64)) -> i64
+    (if (or (< n 0) (> n (max-fixnum))) -1 (hex-len-loop n 1 16)))
+
+  (def http1-request-line-size ((method-len i64) (target-len i64)) -> i64
+    (let ((lim (max-fixnum)))
+      (if (or (< method-len 1) (> method-len 64)
+              (< target-len 1) (> target-len (- (- lim 12) method-len)))
+        -1
+        (+ (+ method-len target-len) 12))))
+
+  (def http1-status-line-size ((reason-len i64)) -> i64
+    (let ((lim (max-fixnum)))
+      (if (or (< reason-len 0) (> reason-len (- lim 15))) -1 (+ reason-len 15))))
+
+  (def http1-header-size ((name-len i64) (val-len i64)) -> i64
+    (let ((lim (max-fixnum)))
+      (if (or (< name-len 1) (< val-len 0) (> name-len (- lim 4)) (> val-len (- (- lim 4) name-len)))
+        -1
+        (+ (+ name-len val-len) 4))))
+
+  (def http1-chunk-size ((data-len i64)) -> i64
+    (let ((lim (max-fixnum)))
+      (cond
+        ((or (< data-len 0) (> data-len lim)) -1)
+        ((= data-len 0) 5)
+        (t
+         (let ((hlen (http1-hex-digits-len data-len)))
+           (if (or (< hlen 0) (> data-len (- (- lim 4) hlen))) -1 (+ (+ hlen data-len) 4)))))))
+
+  (def- write-http11 ((out !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((o0 !u8-vec) (put-u8 out wp 72))
+           ((o1 !u8-vec) (put-u8 o0 (+ wp 1) 84))
+           ((o2 !u8-vec) (put-u8 o1 (+ wp 2) 84))
+           ((o3 !u8-vec) (put-u8 o2 (+ wp 3) 80))
+           ((o4 !u8-vec) (put-u8 o3 (+ wp 4) 47))
+           ((o5 !u8-vec) (put-u8 o4 (+ wp 5) 49))
+           ((o6 !u8-vec) (put-u8 o5 (+ wp 6) 46)))
+      (put-u8 o6 (+ wp 7) 49)))
+
+  (def- write-crlf ((out !u8-vec) (wp i64)) -> !u8-vec
+    (let (((o0 !u8-vec) (put-u8 out wp 13)))
+      (put-u8 o0 (+ wp 1) 10)))
+
+  (def- hex-digit-char ((d i64)) -> i64 (if (< d 10) (+ 48 d) (+ 87 d)))
+
+  (def- write-hex-loop ((out !u8-vec) (wp i64) (v i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (write-hex-loop (put-u8 out wp (hex-digit-char (mod v 16))) (- wp 1) (/ v 16) (- rem 1))))
+
+  (def http1-encode-request-line-into ((method &u8-vec) (target &u8-vec)
+                                       (out !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((mlen (u8-vec-len method))
+           (tlen (u8-vec-len target))
+           (need (http1-request-line-size mlen tlen)))
+      (if (or (< need 0)
+              (not (check-span (u8-vec-len out) wp need))
+              (not (all-tchar? method 0 mlen))
+              (not (all-target? target 0 tlen)))
+        out
+        (let* (((o0 !u8-vec) (copy-u8-span out wp method 0 mlen))
+               (p1 (+ wp mlen))
+               ((o1 !u8-vec) (put-u8 o0 p1 32))
+               (p2 (+ p1 1))
+               ((o2 !u8-vec) (copy-u8-span o1 p2 target 0 tlen))
+               (p3 (+ p2 tlen))
+               ((o3 !u8-vec) (put-u8 o2 p3 32))
+               ((o4 !u8-vec) (write-http11 o3 (+ p3 1))))
+          (write-crlf o4 (+ p3 9))))))
+
+  (def http1-encode-status-line-into ((status i64) (reason &u8-vec) (flags i64)
+                                      (out !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((rlen (u8-vec-len reason))
+           (need (http1-status-line-size rlen)))
+      (if (or (not (flags-valid? flags))
+              (< status 100) (> status 599)
+              (< need 0)
+              (not (check-span (u8-vec-len out) wp need))
+              (not (all-fval? reason 0 rlen (flag-obs-text? flags))))
+        out
+        (let* (((o0 !u8-vec) (write-http11 out wp))
+               ((o1 !u8-vec) (put-u8 o0 (+ wp 8) 32))
+               ((o2 !u8-vec) (put-u8 o1 (+ wp 9) (+ 48 (/ status 100))))
+               ((o3 !u8-vec) (put-u8 o2 (+ wp 10) (+ 48 (mod (/ status 10) 10))))
+               ((o4 !u8-vec) (put-u8 o3 (+ wp 11) (+ 48 (mod status 10))))
+               ((o5 !u8-vec) (put-u8 o4 (+ wp 12) 32))
+               ((o6 !u8-vec) (copy-u8-span o5 (+ wp 13) reason 0 rlen)))
+          (write-crlf o6 (+ (+ wp 13) rlen))))))
+
+  (def http1-encode-header-into ((name &u8-vec) (val &u8-vec) (flags i64)
+                                 (out !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((nlen (u8-vec-len name))
+           (vlen (u8-vec-len val))
+           (need (http1-header-size nlen vlen)))
+      (if (or (not (flags-valid? flags))
+              (< need 0)
+              (not (check-span (u8-vec-len out) wp need))
+              (not (all-tchar? name 0 nlen))
+              (not (all-fval? val 0 vlen (flag-obs-text? flags))))
+        out
+        (let* (((o0 !u8-vec) (copy-u8-span out wp name 0 nlen))
+               (p1 (+ wp nlen))
+               ((o1 !u8-vec) (put-u8 o0 p1 58))
+               ((o2 !u8-vec) (put-u8 o1 (+ p1 1) 32))
+               ((o3 !u8-vec) (copy-u8-span o2 (+ p1 2) val 0 vlen)))
+          (write-crlf o3 (+ (+ p1 2) vlen))))))
+
+  (def http1-encode-chunk-into ((data &u8-vec) (off i64) (dlen i64)
+                                (out !u8-vec) (wp i64)) -> !u8-vec
+    (let ((need (http1-chunk-size dlen)))
+      (cond
+        ((or (< need 0)
+             (not (check-span (u8-vec-len data) off dlen))
+             (not (check-span (u8-vec-len out) wp need)))
+         out)
+        ((= dlen 0)
+         (let* (((o0 !u8-vec) (put-u8 out wp 48))
+                ((o1 !u8-vec) (write-crlf o0 (+ wp 1))))
+           (write-crlf o1 (+ wp 3))))
+        (t
+         (let* ((hlen (http1-hex-digits-len dlen))
+                ((o0 !u8-vec) (write-hex-loop out (+ wp (- hlen 1)) dlen hlen))
+                (p1 (+ wp hlen))
+                ((o1 !u8-vec) (write-crlf o0 p1))
+                (p2 (+ p1 2))
+                ((o2 !u8-vec) (copy-u8-span o1 p2 data off dlen)))
+           (write-crlf o2 (+ p2 dlen))))))))
