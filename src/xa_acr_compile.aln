@@ -587,7 +587,9 @@
                (let ((next i64 (load i64 (i64->ptr oa_p) 0)))
                  (if (!= next 0)
                    (if (and (!= next act) (== (load-acq i64 (i64->ptr act) 216) 0)
-                            (!= (load i64 (i64->ptr next) 24) 0) (!= (load i64 (i64->ptr next) 32) 0))
+                            (!= (load i64 (i64->ptr next) 24) 0) (!= (load i64 (i64->ptr next) 32) 0)
+                            (or (== (load i64 (i64->ptr (+ (load i64 (i64->ptr next) 32) 122896)) 0) 0)
+                                (== (load i64 (i64->ptr (+ (load i64 (i64->ptr next) 32) 122896)) 0) w)))
                      (progn
                        (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
                        (if (!= (load-acq i64 (i64->ptr act) 216) 0)
@@ -613,7 +615,9 @@
                (progn (store-rel i64 (i64->ptr w) 0 0) (continue)))
              (let ((next i64 (load i64 (i64->ptr w) 8)))
                (if (and (!= next 0) (!= next act)
-                        (!= (load i64 (i64->ptr next) 24) 0) (!= (load i64 (i64->ptr next) 32) 0))
+                        (!= (load i64 (i64->ptr next) 24) 0) (!= (load i64 (i64->ptr next) 32) 0)
+                        (or (== (load i64 (i64->ptr (+ (load i64 (i64->ptr next) 32) 122896)) 0) 0)
+                            (== (load i64 (i64->ptr (+ (load i64 (i64->ptr next) 32) 122896)) 0) w)))
                  (let ((nxt i64 (load i64 (i64->ptr next) 56))
                        (ql_d i64 (- (load i64 (i64->ptr w) 152) 1)))
                    (store i64 (i64->ptr next) 56 0) (store i64 (i64->ptr w) 8 nxt) (store i64 (i64->ptr w) 152 ql_d)
@@ -631,7 +635,9 @@
            (let ((next i64 0))
              ,(xa-acr-cl-pop-top-form 'w 'next)
              (if (!= next 0)
-               (if (and (!= next act) (!= (load i64 (i64->ptr next) 24) 0) (!= (load i64 (i64->ptr next) 32) 0))
+               (if (and (!= next act) (!= (load i64 (i64->ptr next) 24) 0) (!= (load i64 (i64->ptr next) 32) 0)
+                        (or (== (load i64 (i64->ptr (+ (load i64 (i64->ptr next) 32) 122896)) 0) 0)
+                            (== (load i64 (i64->ptr (+ (load i64 (i64->ptr next) 32) 122896)) 0) w)))
                  (progn
                    (if (!= (xchg i64 (i64->ptr w) 0 1) 0) (call-void "rt_spin_lock" w))
                    (if (!= (load-acq i64 (i64->ptr act) 216) 0)
@@ -1009,7 +1015,9 @@ call-void\"rt_acr_lib_zero_words\"(sym-addr\"acr_dimg_hints\")64)(call-void\"rt_
 sym-addr\"acr_sleep_bits\")32)($x48(sym-addr\"acr_lib_thr_tab\")0 0)($x48(sym-addr\"acr_lib_thr_n\")0 0)(
 $x48(sym-addr\"acr_lib_map_tab\")0 0)($x48(sym-addr\"acr_workers_ptr\")0 0)($x48(sym-addr\"acr_nworkers\")
 0 0)($x48(sym-addr\"acr_allowed_cpus\")0 0)($x48(sym-addr\"acr_w_asleep\")0 0)($x48(sym-addr
-\"acr_main_spin_ns\")0 0)($x48(sym-addr\"acr_main_spin_streak\")0 0)($x48(sym-addr\"acr_tbl_ptr\")0 0)(
+\"acr_main_spin_ns\")0 0)($x48(sym-addr\"acr_main_spin_streak\")0 0)($x48(sym-addr\"acr_mlane_bmap\")0 0)($x48(sym-addr\"acr_main_sleep\")0 0)(
+$x48(sym-addr\"acr_mlane_bulk\")0 0)($x48(sym-addr\"acr_mlane_single\")0 0)($x48(sym-addr\"acr_mlane_rr\")0
+0)($x48(sym-addr\"acr_tbl_ptr\")0 0)(
 $x48(sym-addr\"acr_desc_ptr\")0 0)($x48(sym-addr\"acr_desc_end\")0 0)($x48(sym-addr\"acr_desc_free\")0 0)(
 $x48(sym-addr\"acr_desc_batches\")0 0)($x48(sym-addr\"acr_main_act\")0 0)($x48(sym-addr\"acr_max_mbox\")0
 1000000)($x48(sym-addr\"acr_max_mbox_inited\")0 0)($x48(sym-addr\"acr_slab_free\")0
