@@ -1,0 +1,250 @@
+;;; Gate S: Portable + fail-closed dual-toolchain (ptxas 12.8 & 13.0 -O3) zero-spill PTX test
+;;; covering every emitted kernel in dw_gpu_ptx_rel_scan, dw_gpu_ptx_rel_agg, and dw_gpu_ptx_vec
+;;; across both A100 ('sm_80) and Hopper H100 ('sm_90).
+;;;
+;;; Default mode (portable CI / `make test-dw`): verifies PTX structure/headers on all hosts and
+;;; runs any locally available ptxas without failing on CPU-only hosts.
+;;; `--strict-dual-ptxas`: fails closed unless BOTH cuda-12.8/bin/ptxas and cuda-13.0/bin/ptxas
+;;; exist, pass `ptxas --version` (release 12.8 & 13.0), and compile every kernel x arch with
+;;; exit 0, 0 warnings, and an explicit 0-stack / 0-spill report for every `.entry` declaration.
+
+(import str :as s)
+(import sh :as sh)
+(import dw_gpu_ptx_rel_scan :as rscan)
+(import dw_gpu_ptx_rel_agg :as ragg)
+(import dw_gpu_ptx_vec :as rvec)
+
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag (cdr args) flag))))
+
+;; Collects all (kernel-name . ptx-text) pairs for one architecture ('sm_80 or 'sm_90).
+(def- emit-all-for-arch ((arch sym)) -> (list (pair str str))
+  (list
+    ;; R1 Filter (8 kernels)
+    (cons "dw_ptx_r1_mask_count_i32" (rscan/dw-ptx-r1-mask-count arch 'i32 nil))
+    (cons "dw_ptx_r1_mask_count_i32_null" (rscan/dw-ptx-r1-mask-count arch 'i32 t))
+    (cons "dw_ptx_r1_mask_count_f32" (rscan/dw-ptx-r1-mask-count arch 'f32 nil))
+    (cons "dw_ptx_r1_mask_count_f32_null" (rscan/dw-ptx-r1-mask-count arch 'f32 t))
+    (cons "dw_ptx_r1_mask_count_f64" (rscan/dw-ptx-r1-mask-count arch 'f64 nil))
+    (cons "dw_ptx_r1_mask_count_f64_null" (rscan/dw-ptx-r1-mask-count arch 'f64 t))
+    (cons "dw_ptx_r1_scan_tiles" (rscan/dw-ptx-r1-scan-tiles arch))
+    (cons "dw_ptx_r1_scatter_mask" (rscan/dw-ptx-r1-scatter-mask arch))
+    ;; R2 8-bit Onesweep Radix Sort + R2d Top-K (9 kernels)
+    (cons "dw_ptx_r2_hist_all_u32" (rscan/dw-ptx-r2-hist-all arch 'u32))
+    (cons "dw_ptx_r2_hist_all_u64" (rscan/dw-ptx-r2-hist-all arch 'u64))
+    (cons "dw_ptx_r2_hist_all_f32" (rscan/dw-ptx-r2-hist-all arch 'f32))
+    (cons "dw_ptx_r2_hist_scan" (rscan/dw-ptx-r2-hist-scan arch))
+    (cons "dw_ptx_r2_onesweep_u32" (rscan/dw-ptx-r2-onesweep arch 'u32))
+    (cons "dw_ptx_r2_onesweep_u64" (rscan/dw-ptx-r2-onesweep arch 'u64))
+    (cons "dw_ptx_r2_onesweep_f32" (rscan/dw-ptx-r2-onesweep arch 'f32))
+    (cons "dw_ptx_r2d_topk_split" (rscan/dw-ptx-r2d-topk-split arch))
+    (cons "dw_ptx_r2d_topk_merge" (rscan/dw-ptx-r2d-topk-merge arch))
+    ;; R5d Jagged CSR validation + multi-entry write pipeline (2 PTX modules / 7 entries)
+    (cons "dw_ptx_r5d_validate_offsets" (rscan/dw-ptx-r5d-validate-offsets arch))
+    (cons "dw_ptx_r5d_jagged_pipe" (rscan/dw-ptx-r5d-jagged-pipe arch))
+    ;; R3 Hash Join (28 kernels)
+    (cons "dw_ptx_r3_build_dedup" (ragg/dw-ptx-r3-build-dedup arch))
+    (cons "dw_ptx_r3_build_csr" (ragg/dw-ptx-r3-build-csr arch))
+    (cons "dw_ptx_r3_probe_count_inner" (ragg/dw-ptx-r3-probe-count arch 'inner))
+    (cons "dw_ptx_r3_probe_count_left" (ragg/dw-ptx-r3-probe-count arch 'left))
+    (cons "dw_ptx_r3_probe_count_semi" (ragg/dw-ptx-r3-probe-count arch 'semi))
+    (cons "dw_ptx_r3_probe_count_slot_inner" (ragg/dw-ptx-r3-probe-count-slot arch 'inner))
+    (cons "dw_ptx_r3_probe_count_slot_left" (ragg/dw-ptx-r3-probe-count-slot arch 'left))
+    (cons "dw_ptx_r3_probe_count_slot_semi" (ragg/dw-ptx-r3-probe-count-slot arch 'semi))
+    (cons "dw_ptx_r3_probe_count_slot_inner_koff" (ragg/dw-ptx-r3-probe-count-slot arch 'inner_koff))
+    (cons "dw_ptx_r3_probe_count_slot_left_koff" (ragg/dw-ptx-r3-probe-count-slot arch 'left_koff))
+    (cons "dw_ptx_r3_probe_count_slot_inner_1to1" (ragg/dw-ptx-r3-probe-count-slot arch 'inner_1to1))
+    (cons "dw_ptx_r3_probe_count_slot_left_1to1" (ragg/dw-ptx-r3-probe-count-slot arch 'left_1to1))
+    (cons "dw_ptx_r3_scan_u64" (ragg/dw-ptx-r3-scan-u64 arch))
+    (cons "dw_ptx_r3_scan_tile_u64" (ragg/dw-ptx-r3-scan-tile-u64 arch))
+    (cons "dw_ptx_r3_scan_tbase_u64" (ragg/dw-ptx-r3-scan-tbase-u64 arch))
+    (cons "dw_ptx_r3_scan_add_u64" (ragg/dw-ptx-r3-scan-add-u64 arch))
+    (cons "dw_ptx_r3_probe_emit_inner" (ragg/dw-ptx-r3-probe-emit arch 'inner))
+    (cons "dw_ptx_r3_probe_emit_left" (ragg/dw-ptx-r3-probe-emit arch 'left))
+    (cons "dw_ptx_r3_probe_emit_semi" (ragg/dw-ptx-r3-probe-emit arch 'semi))
+    (cons "dw_ptx_r3_probe_emit_slot_inner" (ragg/dw-ptx-r3-probe-emit-slot arch 'inner))
+    (cons "dw_ptx_r3_probe_emit_slot_left" (ragg/dw-ptx-r3-probe-emit-slot arch 'left))
+    (cons "dw_ptx_r3_probe_emit_slot_semi" (ragg/dw-ptx-r3-probe-emit-slot arch 'semi))
+    (cons "dw_ptx_r3_probe_emit_slot_inner_koff" (ragg/dw-ptx-r3-probe-emit-slot arch 'inner_koff))
+    (cons "dw_ptx_r3_probe_emit_slot_left_koff" (ragg/dw-ptx-r3-probe-emit-slot arch 'left_koff))
+    (cons "dw_ptx_r3_probe_emit_slot_inner_1to1" (ragg/dw-ptx-r3-probe-emit-slot arch 'inner_1to1))
+    (cons "dw_ptx_r3_probe_emit_slot_left_1to1" (ragg/dw-ptx-r3-probe-emit-slot arch 'left_1to1))
+    (cons "dw_ptx_r3_part_hist" (ragg/dw-ptx-r3-part-hist arch))
+    (cons "dw_ptx_r3_part_scatter" (ragg/dw-ptx-r3-part-scatter arch))
+    ;; R4 Group-By (8 kernels)
+    (cons "dw_ptx_r4a_lowcard_f64" (ragg/dw-ptx-r4a-lowcard-f64 arch))
+    (cons "dw_ptx_r4a_finalize_f64" (ragg/dw-ptx-r4a-finalize-f64 arch))
+    (cons "dw_ptx_r4_superacc_scatter" (ragg/dw-ptx-r4-superacc-scatter arch))
+    (cons "dw_ptx_r4_superacc_fin" (ragg/dw-ptx-r4-superacc-fin arch))
+    (cons "dw_ptx_r4d_multiagg_i64" (ragg/dw-ptx-r4d-multiagg-i64 arch))
+    (cons "dw_ptx_r4d_finalize_i64" (ragg/dw-ptx-r4d-finalize-i64 arch))
+    (cons "dw_ptx_r4b_zipf_f64" (ragg/dw-ptx-r4b-zipf-f64 arch))
+    ;; R5 Analytical + DLPack (4 kernels)
+    (cons "dw_ptx_r5a_tpch_q6" (ragg/dw-ptx-r5a-tpch-q6 arch))
+    (cons "dw_ptx_r5b_tpch_q1" (ragg/dw-ptx-r5b-tpch-q1 arch))
+    (cons "dw_ptx_r5c_tpch_q9" (ragg/dw-ptx-r5c-tpch-q9 arch))
+    (cons "dw_ptx_r5e_feat_norm" (ragg/dw-ptx-r5e-feat-norm arch))
+    ;; V1/V2/V3 Vector Search (10 kernels)
+    (cons "dw_ptx_v1_norm2_f32" (rvec/dw-ptx-v1-norm2-f32 arch))
+    (cons "dw_ptx_v1_l2_split_f32" (rvec/dw-ptx-v1-l2-split-f32 arch))
+    (cons "dw_ptx_v1_l2_tc_fp16" (rvec/dw-ptx-v1-l2-tc-fp16 arch))
+    (cons "dw_ptx_v1_cos_tc_bf16" (rvec/dw-ptx-v1-cos-tc-bf16 arch))
+    (cons "dw_ptx_v1_topk_merge_f64" (rvec/dw-ptx-v1-topk-merge-f64 arch))
+    (cons "dw_ptx_v2_coarse_l2" (rvec/dw-ptx-v2-coarse-l2 arch))
+    (cons "dw_ptx_v2_coarse_ip" (rvec/dw-ptx-v2-coarse-ip arch))
+    (cons "dw_ptx_v2a_adc_lut" (rvec/dw-ptx-v2a-adc-lut arch))
+    (cons "dw_ptx_v2a_scan_topk" (rvec/dw-ptx-v2a-scan-topk arch))
+    (cons "dw_ptx_v2b_opq_scan_topk" (rvec/dw-ptx-v2b-opq-scan-topk arch))
+    (cons "dw_ptx_v3a_cagra_search" (rvec/dw-ptx-v3a-cagra-search arch))))
+
+;; Counts `.entry` declarations across non-comment lines in an emitted PTX module.
+(def- count-ptx-entries-go ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((tl (s/trim (car lines))))
+      (if (or (s/starts-with tl ".visible .entry ")
+              (s/starts-with tl ".entry "))
+        (count-ptx-entries-go (cdr lines) (fx+ acc 1))
+        (count-ptx-entries-go (cdr lines) acc)))))
+
+(def- count-ptx-entries ((ptx str)) -> i64
+  (count-ptx-entries-go (s/split-lines ptx) 0))
+
+;; Structural check required on every host (portable lane); returns (mods . entries).
+(def- check-structure ((items (list (pair str str))) (arch-s str) (mods i64) (entries i64)) -> (pair i64 i64)
+  (if (null items)
+    (cons mods entries)
+    (let* ((nm (car (car items)))
+           (ptx (cdr (car items)))
+           (hdr (cat ".target " arch-s))
+           (ec (count-ptx-entries ptx)))
+      (cond
+        ((not (s/contains ptx ".version 8.0")) (error (cat "missing .version 8.0 in " nm)))
+        ((not (s/contains ptx hdr)) (error (cat "missing " hdr " in " nm)))
+        ((not (s/contains ptx ".address_size 64")) (error (cat "missing .address_size 64 in " nm)))
+        ((fx<= ec 0) (error (cat "missing .entry declaration in " nm)))
+        (t (check-structure (cdr items) arch-s (fx+ mods 1) (fx+ entries ec)))))))
+
+;; Verifies `ptxas --version` exits 0 and matches the expected release string.
+(def- verify-ptxas-version! ((bin str) (exp-rel str)) -> str !exec
+  (let* ((res (sh/exec-cmd (list bin "--version") nil))
+         (rc (at res 0))
+         (out (cat (at res 1) "\n" (at res 2))))
+    (cond
+      ((not (fx= rc 0))
+       (error (cat "GATE_S_FAIL: " bin " --version failed rc=" (str rc) "\n" out)))
+      ((and (fx> (len exp-rel) 0) (not (s/contains out exp-rel)))
+       (error (cat "GATE_S_FAIL: " bin " --version missing '" exp-rel "'\n" out)))
+      (t exp-rel))))
+
+;; Rejects any warning or non-zero stack/spill line and counts verified 0-spill entry reports.
+(def- count-zero-spill-lines ((lines (list str)) (tag str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (low (string-downcase ln)))
+      (cond
+        ((s/contains low "warning")
+         (error (cat tag ": ptxas warning: " ln)))
+        ((equal (s/trim low) "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+         (count-zero-spill-lines (cdr lines) tag (fx+ acc 1)))
+        ((or (s/contains low "bytes stack frame") (s/contains low "bytes spill"))
+         (error (cat tag ": non-zero stack/spill: " ln)))
+        (t
+         (count-zero-spill-lines (cdr lines) tag acc))))))
+
+;; Compiles one PTX module with ptxas -O3 -v; fails closed unless exit 0, 0 warnings, and
+;; EVERY `.entry` in the module has a matching `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` line.
+(def- run-ptxas-one ((ptxas-bin str) (arch-s str) (tmp-dir str) (nm str) (ptx str)) -> i64 (!fs !exec)
+  (let* ((exp-entries (count-ptx-entries ptx))
+         (pfile (cat tmp-dir "/" nm "_" arch-s ".ptx"))
+         (ofile (cat tmp-dir "/" nm "_" arch-s ".cubin"))
+         (_w (write-file pfile ptx))
+         (res (sh/exec-cmd (list ptxas-bin "-O3" (cat "--gpu-name=" arch-s) "-v" pfile "-o" ofile) nil))
+         (rc (at res 0))
+         (out (cat (at res 1) "\n" (at res 2)))
+         (tag (cat ptxas-bin " " arch-s " " nm)))
+    (cond
+      ((fx<= exp-entries 0)
+       (error (cat tag ": emitted module has 0 .entry declarations")))
+      ((not (fx= rc 0))
+       (error (cat tag ": ptxas failed rc=" (str rc) "\n" out)))
+      (t
+       (let ((got-entries (count-zero-spill-lines (s/split-lines out) tag 0)))
+         (if (not (fx= got-entries exp-entries))
+           (error (cat tag ": expected " (str exp-entries)
+                       " zero-spill entry reports, got " (str got-entries) "\n" out))
+           exp-entries))))))
+
+;; Compiles all modules for one arch; returns (mods . entries).
+(def- run-ptxas-list ((ptxas-bin str) (arch-s str) (tmp-dir str)
+                      (items (list (pair str str))) (mods i64) (entries i64)) -> (pair i64 i64) (!fs !exec)
+  (if (null items)
+    (cons mods entries)
+    (let* ((it (car items))
+           (ec (run-ptxas-one ptxas-bin arch-s tmp-dir (car it) (cdr it))))
+      (run-ptxas-list ptxas-bin arch-s tmp-dir (cdr items) (fx+ mods 1) (fx+ entries ec)))))
+
+;; Runs all discovered toolchains, returning total (mods . entries).
+(def- run-toolchains ((specs (list (pair str str))) (tmp-dir str)
+                      (k80 (list (pair str str))) (k90 (list (pair str str)))
+                      (mods i64) (entries i64)) -> (pair i64 i64) (!io !fs !exec)
+  (if (null specs)
+    (cons mods entries)
+    (let* ((sp (car specs))
+           (b (car sp))
+           (rel (verify-ptxas-version! b (cdr sp)))
+           (r80 (run-ptxas-list b "sm_80" tmp-dir k80 0 0))
+           (r90 (run-ptxas-list b "sm_90" tmp-dir k90 0 0)))
+      (print (cat "GATE_S_TOOLCHAIN_PASS: " b " (" rel ")"
+                  " sm_80=" (str (car r80)) "mods/" (str (cdr r80)) "entries"
+                  " sm_90=" (str (car r90)) "mods/" (str (cdr r90)) "entries"
+                  " spills=0 warnings=0\n"))
+      (run-toolchains (cdr specs) tmp-dir k80 k90
+                      (fx+ mods (fx+ (car r80) (car r90)))
+                      (fx+ entries (fx+ (cdr r80) (cdr r90)))))))
+
+(def- existing-specs ((cands (list (pair str str)))) -> (list (pair str str)) !fs
+  (cond
+    ((null cands) nil)
+    ((sh/file-p (car (car cands)))
+     (cons (car cands) (existing-specs (cdr cands))))
+    (t (existing-specs (cdr cands)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((sa (sys-argv))
+         (ca (cli-args))
+         (args
+           (cond
+             ((not (null ca)) ca)
+             ((not (null sa)) (cdr sa))
+             (t nil)))
+         (strict? (has-flag args "--strict-dual-ptxas"))
+         (k80 (emit-all-for-arch 'sm_80))
+         (k90 (emit-all-for-arch 'sm_90))
+         (s80 (check-structure k80 "sm_80" 0 0))
+         (s90 (check-structure k90 "sm_90" 0 0))
+         (dual (list (cons "/usr/local/cuda-12.8/bin/ptxas" "release 12.8")
+                     (cons "/usr/local/cuda-13.0/bin/ptxas" "release 13.0")))
+         (found (existing-specs dual)))
+    (print (cat "GATE_S_STRUCTURE_PASS: sm_80=" (str (car s80)) "mods/" (str (cdr s80)) "entries"
+                " sm_90=" (str (car s90)) "mods/" (str (cdr s90)) "entries\n"))
+    (cond
+      ((and strict? (not (fx= (length found) 2)))
+       (error (cat "GATE_S_FAIL: --strict-dual-ptxas requires both cuda-12.8 and cuda-13.0 ptxas (found " (str (length found)) ")")))
+      ((null found)
+       (progn
+         (print "GATE_S_PORTABLE_SKIP: no local ptxas found (structure verified)\n")
+         0))
+      (t
+       (let ((tot (sh/with-temp-dir "alien_dw_gate_s_ptxas"
+                    (lambda ((tmp-dir str))
+                      (run-toolchains found tmp-dir k80 k90 0 0)))))
+         (print (cat "GATE_S_ALL_PASS: builds=" (str (car tot))
+                     " entries=" (str (cdr tot))
+                     " strict=" (if strict? "true" "false")
+                     " spills=0 warnings=0\n"))
+         0)))))
