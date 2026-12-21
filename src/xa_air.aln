@@ -1925,6 +1925,7 @@
                (def-op (str (nth 5 ve)))
                (ok
                  (cond
+                   ((or (not (numberp def-blk)) (f64p def-blk) (not (numberp def-idx)) (f64p def-idx)) nil)
                    ((fx= def-blk b) (or (fx< def-idx 0) (fx< def-idx idx) (equal def-op "param")))
                    ((null reachable-p) t)
                    (t (xa-air-v-dom-p def-blk b idom)))))

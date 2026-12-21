@@ -1044,6 +1044,39 @@
                (cons (list "list-form-p1-reject" r-bad) acc))))
     (if (and (pairp r-ok) (car r-ok)) e1 (cons (list "list-form-p1-accept" r-ok) e1))))
 
+;; Wave 65 pin: `xa-xao-acr-stub-fn` builds canonical 6-tuple `valtbl` entries that pass `xa-air-verify-mod-ext-opts`
+;; across 0-arg, multi-arg, and var-results stubs, while legacy 2-tuple, non-integer, or contradictory `valtbl` entries
+;; on block params or dsts fail closed with `"valtbl metadata mismatch"` instead of throwing `LispError: Expected integer`.
+(def xa-air-m4a-xao-stub-valtbl-stage (errs)
+  (let* ((s0 (xa-xao-acr-stub-fn "ext_z" (list 0 1 0)))
+         (s2 (xa-xao-acr-stub-fn "ext_two" (list 2 1 0)))
+         (sv (xa-xao-acr-stub-fn "ext_var" (list 3 -1 1)))
+         (v-ok (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list s0 s2 sv) nil) nil nil))
+         (bp-blk (xa-air-mk-blk 0 "entry" (list (list "xp0" "val" nil)) (vec) (xa-air-mk-term "ret" (list (list 'imm-nil)) nil nil) nil))
+         (bp-fn (xa-air-mk-fn "bad_p" (list (list "xp0" "val" nil)) (list "val") 0 0 (vec bp-blk)
+                  (put (map) "xp0" (list "val" "param")) (list "xp0") (put (map) "entry" 0) nil))
+         (v-bp (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list bp-fn) nil) nil nil))
+         (bpi-fn (xa-air-mk-fn "bad_pi" (list (list "xp0" "val" nil)) (list "val") 0 0 (vec bp-blk)
+                   (put (map) "xp0" (list 0 "val" nil 0 7 "param")) (list "xp0") (put (map) "entry" 0) nil))
+         (v-bpi (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list bpi-fn) nil) nil nil))
+         (bpo-fn (xa-air-mk-fn "bad_po" (list (list "xp0" "val" nil)) (list "val") 0 0 (vec bp-blk)
+                   (put (map) "xp0" (list 0 "val" nil 0 -1 "l.const")) (list "xp0") (put (map) "entry" 0) nil))
+         (v-bpo (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list bpo-fn) nil) nil nil))
+         (bd-ins (xa-air-mk-inst (list (list "r0" "i64")) "l.const" (list (list 'imm-i64 1)) nil nil nil))
+         (bd-blk (xa-air-mk-blk 0 "entry" nil (vec bd-ins) (xa-air-mk-term "ret" (list (list 'var "r0")) nil nil) nil))
+         (bd-fn (xa-air-mk-fn "bad_d" nil (list "i64") 0 0 (vec bd-blk)
+                  (put (map) "r0" (list "i64" "l.const")) (list "r0") (put (map) "entry" 0) nil))
+         (v-bd (xa-air-verify-mod-ext-opts (xa-air-mk-mod "m" nil (list bd-fn) nil) nil nil))
+         (e1 (if (car v-ok) errs (cons (cat "xao-acr-stub-verify: " (str (nth 1 v-ok))) errs)))
+         (e2 (if (and (not (car v-bp)) (xa-air-m4a-errs-have-p (nth 1 v-bp) "valtbl metadata mismatch for block param xp0"))
+               e1 (cons (cat "bad-param-valtbl: " (str v-bp)) e1)))
+         (e3 (if (and (not (car v-bpi)) (xa-air-m4a-errs-have-p (nth 1 v-bpi) "valtbl metadata mismatch for block param xp0"))
+               e2 (cons (cat "bad-param-idx-valtbl: " (str v-bpi)) e2)))
+         (e4 (if (and (not (car v-bpo)) (xa-air-m4a-errs-have-p (nth 1 v-bpo) "valtbl metadata mismatch for block param xp0"))
+               e3 (cons (cat "bad-param-op-valtbl: " (str v-bpo)) e3))))
+    (if (and (not (car v-bd)) (xa-air-m4a-errs-have-p (nth 1 v-bd) "valtbl metadata mismatch for dst r0"))
+      e4 (cons (cat "bad-dst-valtbl: " (str v-bd)) e4))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 ;; and tail-call return signatures.
 (def xa-air-m4a-selftest ()
@@ -1056,8 +1089,8 @@
                      (list "efw" 66560))
                nil))
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
-         (e9 (xa-air-m4a-list-p1-stage (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
-               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8)))))))
+         (e9 (xa-air-m4a-xao-stub-valtbl-stage (xa-air-m4a-list-p1-stage (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
+               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))))))
          (lv-tr-bad (xa-air-lv-tr-selftest))
          (e10 (if (null lv-tr-bad) e9 (cons (list "lv-tr-guards" lv-tr-bad) e9))))
     (if (null e10) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e10)))))
