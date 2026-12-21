@@ -306,7 +306,7 @@
                       (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 iref-m (xa-air-r22-s61-blks blks0 0 nb0 vt (xa-air-r22-seed-s61-ps (xa-air-fn-params fn) (map))))))
                       (r (xa-air-r22-rpo rpo blks0 bi (nth 0 pri1) (nth 2 pri1) vt dm1 (if (not need-st) (map) (xa-air-r18-href-blks blks0 0 nb0 (map))) iref-m s61-m nb0 (map) (map) (map) nil)))
                  (if (not (nth 2 r)) fn (->> (if (fx= (map-len (nth 1 r)) 0) (nth 0 r) (xa-air-opt-apply-subst-blks (nth 0 r) 0 nb0 (nth 1 r) nil)) (xa-air-opt-rebuild-fn fn) xa-air-opt-l-fn-core xa-air-opt-l-cfg-dce)))))
-         (f2 (if (or (fx< nb0 3) (fx= (fxand fl 2) 0)) f1 (xa-air-r22-za-rounds f1 2)))) (if (eq f2 fn) (list f2 pri1 dm1) (list f2 nil nil))))
+         (f2 (if (or (fx< nb0 3) (fx= (fxand fl 2) 0) (xa-air-v-has-attr-p (xa-air-fn-attrs f1) "tgt-wasm")) f1 (xa-air-r22-za-rounds f1 2)))) (if (eq f2 fn) (list f2 pri1 dm1) (list f2 nil nil))))
 ;; Entry wrapper for R22 combined pass (`xa-air-opt-r22-fn-cx`) without shared context.
 (def xa-air-opt-r22-fn (fn) (nth 0 (xa-air-opt-r22-fn-cx fn nil nil)))
 ;; Tail-recursive worklist walk over `br` condition conjuncts (`l.ne _ 0`, `l.and`, `l.zext`), recording
