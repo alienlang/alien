@@ -107,15 +107,17 @@
 
 ;; Parse validated Section-26 `dspan` bytes for section `want-sec` (`1=.cdata, 2=.gdata, 3=.mdata`).
 (def- xal-xaoa-parse-dspan-sec ((bin str) (pos i64) (n i64) (want-sec i64) os ls as x0 xc fl) -> vec
-  (if (fx>= pos n)
-    (vec (i64-vec-from-list (reverse os)) (i64-vec-from-list (reverse ls)) (i64-vec-from-list (reverse as))
-         (i64-vec-from-list (reverse x0)) (i64-vec-from-list (reverse xc)) (i64-vec-from-list (reverse fl)))
-    (if (fx= (at bin pos) want-sec)
-      (xal-xaoa-parse-dspan-sec bin (fx+ pos 25) n want-sec (cons (bytes-u32-at bin (fx+ pos 1)) os)
-        (cons (bytes-u32-at bin (fx+ pos 5)) ls) (cons (bytes-u32-at bin (fx+ pos 9)) as)
-        (cons (bytes-u32-at bin (fx+ pos 13)) x0) (cons (bytes-u32-at bin (fx+ pos 17)) xc)
-        (cons (bytes-u32-at bin (fx+ pos 21)) fl))
-      (xal-xaoa-parse-dspan-sec bin (fx+ pos 25) n want-sec os ls as x0 xc fl))))
+  (cond
+    ((fx>= pos n)
+     (vec (i64-vec-from-list (reverse os)) (i64-vec-from-list (reverse ls)) (i64-vec-from-list (reverse as))
+          (i64-vec-from-list (reverse x0)) (i64-vec-from-list (reverse xc)) (i64-vec-from-list (reverse fl))))
+    ((fx= (at bin pos) want-sec)
+     (xal-xaoa-parse-dspan-sec bin (fx+ pos 25) n want-sec (cons (bytes-u32-at bin (fx+ pos 1)) os)
+       (cons (bytes-u32-at bin (fx+ pos 5)) ls) (cons (bytes-u32-at bin (fx+ pos 9)) as)
+       (cons (bytes-u32-at bin (fx+ pos 13)) x0) (cons (bytes-u32-at bin (fx+ pos 17)) xc)
+       (cons (bytes-u32-at bin (fx+ pos 21)) fl)))
+    (t
+     (xal-xaoa-parse-dspan-sec bin (fx+ pos 25) n want-sec os ls as x0 xc fl))))
 
 ;; Parse one object's spans and `rel_syms` table (`nil` spans for legacy objects); returns `#(sp0 sp1 sp2 sp3 sv256 is-xaoa)`.
 (def- xal-xaoa-parse-obj-meta ((obj vec)) -> vec
@@ -278,9 +280,11 @@
                 (xal-xaoa-p1-check-objs (cdr iobjs) metas sym-owner comdat-prov mm1 mr1)))))))))
 
 (def- xal-xaoa-split-rt ((iobjs (list xal-IdxObjPair)) rt nonrt)
-  (if (null iobjs) (cons (reverse rt) (reverse nonrt))
-    (if (at (cdr (car iobjs)) 2) (xal-xaoa-split-rt (cdr iobjs) (cons (car iobjs) rt) nonrt)
-      (xal-xaoa-split-rt (cdr iobjs) rt (cons (car iobjs) nonrt)))))
+  (cond
+    ((null iobjs) (cons (reverse rt) (reverse nonrt)))
+    ((at (cdr (car iobjs)) 2)
+     (xal-xaoa-split-rt (cdr iobjs) (cons (car iobjs) rt) nonrt))
+    (t (xal-xaoa-split-rt (cdr iobjs) rt (cons (car iobjs) nonrt)))))
 
 ;; Run full Phase 1 pure symbolic validation across ALL original objects BEFORE compaction.
 (def xal-xaoa-phase1-validate ((iobjs (list xal-IdxObjPair)) (is-a64 bool))
@@ -485,24 +489,51 @@
         (8192 "rt_b_slice_ref" "rt_err_type") (8192 "rt_b_slice_to_string" "rt_err_type") (8192 "rt_b_slice_to_symbol" "rt_err_type"))
       fam so (map))))
 
+;; Collect `.cdata` span offsets in `_runtime` whose EVERY defined symbol is an immutable compiler-emitted `_rt_xbx_dr_*` table.
+(def- xal-rt-dr-off-set ((bin str) (pos i64) (n i64) (good (map i64 bool)) (bad (map i64 bool))) -> (map i64 bool)
+  (if (fx>= pos n)
+    good
+    (let* ((off (bytes-u32-at bin pos)) (slen (bytes-u32-at bin (fx+ pos 4)))
+           (s0 (fx+ pos 8)) (sym (sub bin s0 (fx+ s0 slen))) (nxt (fx+ s0 slen))
+           (is-dr (and (fx>= slen 11) (string-eq-at sym 0 "_rt_xbx_dr_"))))
+      (if is-dr
+        (xal-rt-dr-off-set bin nxt n (if (has bad off) good (put good off t)) bad)
+        (xal-rt-dr-off-set bin nxt n (del good off) (put bad off t))))))
+
 ;; Compact one section `(oi, sec)` keeping only visited atoms in original order with power-of-two alignment.
+;; When `dr-offs` is non-nil (`_runtime` `.cdata`), deduplicates byte-identical pure `xrc==0, fl==0` `_rt_xbx_dr_*` constant tables.
 ;; Returns `#(new-bytes atom-new-off-vec kept-cnt total-cnt)`.
 (def- xal-compact-sec-loop ((raw str) (oi i64) (sec i64) (sp vec) (is-a64 bool) (vis (map i64 bool))
-                            (i i64) (k i64) (cur i64) (noffs !i64-vec) (chunks xal-StrList) (kept i64)) -> vec
-  (if (fx>= i k)
-    (vec (if (null chunks) "" (bytes-concat (reverse chunks))) noffs kept k)
-    (if (not (has vis (xal-bfs-key oi sec i)))
-      (xal-compact-sec-loop raw oi sec sp is-a64 vis (fx+ i 1) k cur (i64-vec-set noffs i -1) chunks kept)
-      (let* ((so (i64-vec-ref (at sp 0) i)) (sl (i64-vec-ref (at sp 1) i))
-             (aln (i64-vec-ref (at sp 2) i))
-             (pad (xal-align-pad cur (if (fx> aln 0) aln 1)))
-             (pchunk (if (fx<= pad 0) nil
-                       (if (fx= sec 0) (if is-a64 (xal-a64-nops pad) (xal-nops pad)) (xal-zeros pad))))
-             (c1 (if pchunk (cons pchunk chunks) chunks))
-             (nbase (fx+ cur pad))
-             (c2 (cons (sub raw so (fx+ so sl)) c1)))
-        (xal-compact-sec-loop raw oi sec sp is-a64 vis (fx+ i 1) k (fx+ nbase sl)
-          (i64-vec-set noffs i nbase) c2 (fx+ kept 1))))))
+                            (i i64) (k i64) (cur i64) (noffs !i64-vec) (chunks xal-StrList) (kept i64)
+                            (dr-offs any) (dr-seen (map str i64))) -> vec
+  (cond
+    ((fx>= i k)
+     (vec (if (null chunks) "" (bytes-concat (reverse chunks))) noffs kept k))
+    ((not (has vis (xal-bfs-key oi sec i)))
+     (xal-compact-sec-loop raw oi sec sp is-a64 vis (fx+ i 1) k cur (i64-vec-set noffs i -1) chunks kept dr-offs dr-seen))
+    (t
+     (let* ((so (i64-vec-ref (at sp 0) i))
+            (sl (i64-vec-ref (at sp 1) i))
+            (aln0 (i64-vec-ref (at sp 2) i))
+            (aln (if (fx> aln0 0) aln0 1))
+            (can-dedup (and (not (null dr-offs)) (has dr-offs so)
+                            (fx= (i64-vec-ref (at sp 4) i) 0) (fx= (i64-vec-ref (at sp 5) i) 0)))
+            (blob (sub raw so (fx+ so sl)))
+            (prev (if can-dedup (get dr-seen blob) nil)))
+       (if (and (not (null prev)) (fx= (fxand prev (fx- aln 1)) 0))
+         (xal-compact-sec-loop raw oi sec sp is-a64 vis (fx+ i 1) k cur (i64-vec-set noffs i prev) chunks kept dr-offs dr-seen)
+         (let* ((pad (xal-align-pad cur aln))
+                (pchunk
+                  (cond
+                    ((fx<= pad 0) nil)
+                    ((fx= sec 0) (if is-a64 (xal-a64-nops pad) (xal-nops pad)))
+                    (t (xal-zeros pad))))
+                (c1 (if pchunk (cons pchunk chunks) chunks))
+                (nbase (fx+ cur pad))
+                (c2 (cons blob c1))
+                (ds2 (if can-dedup (put dr-seen blob nbase) dr-seen)))
+           (xal-compact-sec-loop raw oi sec sp is-a64 vis (fx+ i 1) k (fx+ nbase sl)
+             (i64-vec-set noffs i nbase) c2 (fx+ kept 1) dr-offs ds2)))))))
 
 ;; Map an old byte offset `old-off` in `(sp, noffs)` to its compacted offset, or `-1` if dropped.
 ;; For end-marker symbols (`end-m = t`), binds to the exact end `new_off + span_len` of the preceding atom!
@@ -513,10 +544,10 @@
     (if (fx< ai 0)
       -1
       (let ((nb (i64-vec-ref noffs ai)))
-        (if (fx< nb 0) -1
-          (if (and end-m (fx> old-off 0))
-            (fx+ nb (i64-vec-ref (at sp 1) ai))
-            (fx+ nb (fx- old-off (i64-vec-ref (at sp 0) ai)))))))))
+        (cond
+          ((fx< nb 0) -1)
+          ((and end-m (fx> old-off 0)) (fx+ nb (i64-vec-ref (at sp 1) ai)))
+          (t (fx+ nb (fx- old-off (i64-vec-ref (at sp 0) ai)))))))))
 
 ;; Rebase a packed `[u32 off, u32 slen, sym]*` definition table to compacted offsets, dropping dead atoms' defs.
 (def- xal-rebase-defs-bin ((bin str) (pos i64) (n i64) (sp vec) (noffs i64-vec) (acc xal-StrList)) -> str
@@ -608,10 +639,11 @@
 (def- xal-compact-one-obj ((oi i64) (obj vec) (mt vec) (vis (map i64 bool)) (rt-am (map str str))) -> vec
   (let* ((is-a64 (vec-get-or obj 22 nil))
          (sp0 (at mt 0)) (sp1 (at mt 1)) (sp2 (at mt 2)) (sp3 (at mt 3))
-         (c0 (xal-compact-sec-loop (at obj 3) oi 0 sp0 is-a64 vis 0 (i64-vec-len (at sp0 0)) 0 (i64-vec-make (i64-vec-len (at sp0 0)) -1) nil 0))
-         (c1 (xal-compact-sec-loop (at obj 6) oi 1 sp1 is-a64 vis 0 (i64-vec-len (at sp1 0)) 0 (i64-vec-make (i64-vec-len (at sp1 0)) -1) nil 0))
-         (c2 (xal-compact-sec-loop (at obj 4) oi 2 sp2 is-a64 vis 0 (i64-vec-len (at sp2 0)) 0 (i64-vec-make (i64-vec-len (at sp2 0)) -1) nil 0))
-         (c3 (xal-compact-sec-loop (at obj 5) oi 3 sp3 is-a64 vis 0 (i64-vec-len (at sp3 0)) 0 (i64-vec-make (i64-vec-len (at sp3 0)) -1) nil 0))
+         (rt-dr (if (at obj 2) (xal-rt-dr-off-set (at obj 10) 0 (len (at obj 10)) (map) (map)) nil))
+         (c0 (xal-compact-sec-loop (at obj 3) oi 0 sp0 is-a64 vis 0 (i64-vec-len (at sp0 0)) 0 (i64-vec-make (i64-vec-len (at sp0 0)) -1) nil 0 nil (map)))
+         (c1 (xal-compact-sec-loop (at obj 6) oi 1 sp1 is-a64 vis 0 (i64-vec-len (at sp1 0)) 0 (i64-vec-make (i64-vec-len (at sp1 0)) -1) nil 0 rt-dr (map)))
+         (c2 (xal-compact-sec-loop (at obj 4) oi 2 sp2 is-a64 vis 0 (i64-vec-len (at sp2 0)) 0 (i64-vec-make (i64-vec-len (at sp2 0)) -1) nil 0 nil (map)))
+         (c3 (xal-compact-sec-loop (at obj 5) oi 3 sp3 is-a64 vis 0 (i64-vec-len (at sp3 0)) 0 (i64-vec-make (i64-vec-len (at sp3 0)) -1) nil 0 nil (map)))
          (noffs-v (vec (at c0 1) (at c1 1) (at c2 1) (at c3 1)))
          (td2 (xal-rebase-defs-bin (at obj 7) 0 (len (at obj 7)) sp0 (at c0 1) nil))
          (gd2 (xal-rebase-defs-bin (at obj 8) 0 (len (at obj 8)) sp2 (at c2 1) nil))
@@ -698,11 +730,11 @@
 
 ;; Collect all XREL2 records targeting section `want-sec` as `(poff . rec-pos)` pairs sorted ascending by `poff`.
 (def- xal-xaoa-sec-xrels ((xr str) (pos i64) (n i64) (want-sec i64) acc)
-  (if (fx>= pos n)
-    (xal-sort-by-car-fx (reverse acc))
-    (if (fx= (at xr pos) want-sec)
-      (xal-xaoa-sec-xrels xr (fx+ pos 16) n want-sec (cons (cons (bytes-u32-at xr (fx+ pos 4)) pos) acc))
-      (xal-xaoa-sec-xrels xr (fx+ pos 16) n want-sec acc))))
+  (cond
+    ((fx>= pos n) (xal-sort-by-car-fx (reverse acc)))
+    ((fx= (at xr pos) want-sec)
+     (xal-xaoa-sec-xrels xr (fx+ pos 16) n want-sec (cons (cons (bytes-u32-at xr (fx+ pos 4)) pos) acc)))
+    (t (xal-xaoa-sec-xrels xr (fx+ pos 16) n want-sec acc))))
 
 ;; Apply sorted Section-28 `xrel2` patches to one section buffer `sbytes` (supporting ALL 6 kinds `0..5` + signed addends + AArch64 veneers).
 (def- xal-xaoa-patch-sec-loop ((sbytes str) (slen i64) (sec-va i64) (xr str) (recs list)

@@ -2368,26 +2368,28 @@
     (and (at ua 8) p1-ok p2-ok p3-ok p4-ok)))
 
 (def- xal-sc-agg-outside ((i i64) (n i64) (cset xal-IdxSet) (u-anals vec) (macs xal-StrSet) (impls xal-StrSet) (tys xal-StrSet)) -> vec
-  (if (fx>= i n)
-    (vec macs impls tys)
-    (if (has cset i)
-      (xal-sc-agg-outside (fx+ i 1) n cset u-anals macs impls tys)
-      (let ((a (at u-anals i)))
-        (xal-sc-agg-outside (fx+ i 1) n cset u-anals
-          (xal-sc-merge-set (at a 0) macs)
-          (xal-sc-merge-set (at a 3) impls)
-          (xal-sc-merge-set (at a 4) tys))))))
+  (cond
+    ((fx>= i n) (vec macs impls tys))
+    ((has cset i)
+     (xal-sc-agg-outside (fx+ i 1) n cset u-anals macs impls tys))
+    (t
+     (let ((a (at u-anals i)))
+       (xal-sc-agg-outside (fx+ i 1) n cset u-anals
+         (xal-sc-merge-set (at a 0) macs)
+         (xal-sc-merge-set (at a 3) impls)
+         (xal-sc-merge-set (at a 4) tys))))))
 
 (def- xal-sc-agg-closure ((i i64) (n i64) (cset xal-IdxSet) (u-anals vec) (rsyms xal-StrSet) (dtys xal-StrSet) (dtrs xal-StrSet)) -> vec
-  (if (fx>= i n)
-    (vec rsyms dtys dtrs)
-    (if (not (has cset i))
-      (xal-sc-agg-closure (fx+ i 1) n cset u-anals rsyms dtys dtrs)
-      (let ((a (at u-anals i)))
-        (xal-sc-agg-closure (fx+ i 1) n cset u-anals
-          (xal-sc-merge-set (at a 6) rsyms)
-          (xal-sc-merge-set (at a 4) dtys)
-          (xal-sc-merge-set (at a 7) dtrs))))))
+  (cond
+    ((fx>= i n) (vec rsyms dtys dtrs))
+    ((not (has cset i))
+     (xal-sc-agg-closure (fx+ i 1) n cset u-anals rsyms dtys dtrs))
+    (t
+     (let ((a (at u-anals i)))
+       (xal-sc-agg-closure (fx+ i 1) n cset u-anals
+         (xal-sc-merge-set (at a 6) rsyms)
+         (xal-sc-merge-set (at a 4) dtys)
+         (xal-sc-merge-set (at a 7) dtrs))))))
 
 (def- xal-sc-outside-type-ref-p ((oks xal-StrList) (c-dtypes xal-StrSet) (u-syms xal-StrSet)) -> bool
   (cond

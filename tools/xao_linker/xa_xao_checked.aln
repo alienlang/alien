@@ -309,9 +309,11 @@
 ;; - Address-only end-marker sentinels (`is-end-sentinel = t`) require `addend == 0` AND address-taking kind `{1, 2, 5}` (else `-48`).
 ;; - All ordinary / executable / dereference targets require strictly half-open `0 <= addend < atom-len` (else `-49`).
 (def xaoa-chk-sym-target-rc ((pkind i64) (addend i64) (atom-len i64) (is-end-sentinel bool)) -> i64
-  (if is-end-sentinel
-    (if (and (= addend 0) (or (= pkind 1) (= pkind 2) (= pkind 5))) 0 -48)
-    (if (and (> atom-len 0) (>= addend 0) (< addend atom-len)) 0 -49)))
+  (cond
+    (is-end-sentinel
+     (if (and (= addend 0) (or (= pkind 1) (= pkind 2) (= pkind 5))) 0 -48))
+    ((and (> atom-len 0) (>= addend 0) (< addend atom-len)) 0)
+    (t -49)))
 
 ;; ============================================================================
 ;; 5. Production Linker Adapter (O(R log S) Binary-Search Atom Lookup)
@@ -406,11 +408,10 @@
 
 ;; Mark XREL2 record indices `[j, end)` as owned in `!u8-vec` `used`, setting sentinel byte `n` to 1 on overlap.
 (def- xal-xaoa-mark-xr-used ((j i64) (end i64) (n i64) (used !u8-vec)) -> !u8-vec
-  (if (fx>= j end)
-    used
-    (if (not (fx= (u8-vec-ref used j) 0))
-      (u8-vec-set used n 1)
-      (xal-xaoa-mark-xr-used (fx+ j 1) end n (u8-vec-set used j 1)))))
+  (cond
+    ((fx>= j end) used)
+    ((not (fx= (u8-vec-ref used j) 0)) (u8-vec-set used n 1))
+    (t (xal-xaoa-mark-xr-used (fx+ j 1) end n (u8-vec-set used j 1)))))
 
 ;; Verify span ownership of XREL2 records across spans `si..ns-1` of section `span-sec`, setting `used[n]=1` on error.
 (def- xal-xaoa-chk-sec-sites-loop ((raw str) (xr-base i64) (span-sec i64) (sp vec) (si i64) (ns i64) (n i64) (used !u8-vec)) -> !u8-vec

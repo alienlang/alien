@@ -476877,9 +476877,12 @@ AJ U2 ^ !AJ0 xA8w
          (xaoa-p (and xao7-p (xa-cli-xaoa-p)))
          (jit-p (if xaoa-p (xa-cli-xaoa-jit-p) t))
          (cm-p (and xaoa-p (not jit-p) (xa-cli-xaoa-climain-p)))
-         (tmask (if (and xaoa-p (not jit-p))
-                  (fxor (if cm-p 1 0) (if otel-p 260846 195310))
-                  (if otel-p 261118 195582)))
+         (tmask
+           (cond
+             ((and xaoa-p (not jit-p))
+              (fxor (if cm-p 1 0) (if otel-p 260846 195310)))
+             (otel-p 261118)
+             (t 195582)))
          (tramp-base (xa-air-m4b-trampoline-ir-mask tmask))
          (tramp-code (xa-append-fast tramp-base (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs rt-irs cmod2 (xa-rev-prepend tramp-code nil)))

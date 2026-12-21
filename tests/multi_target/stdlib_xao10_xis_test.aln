@@ -124,6 +124,37 @@
   (let ((pv (xaoa-sec-offs raw)))
     (if (null pv) -1 (xaoa-find-fspan-meta-loop raw (at pv 24) (at pv 25) want-low))))
 
+;; Find exact `[atom_off, atom_end)` covering `(sec, raw_off)` in Section 25 (`fspan`) or Section 26 (`dspan`), or -1.
+(def- xaoa-find-fspan-end-loop ((raw str) (pos i64) (end i64) (raw-off i64)) -> i64
+  (if (fx>= pos end)
+    -1
+    (let* ((sl (bytes-u32-at raw pos)) (hp (fx+ pos (fx+ 4 sl)))
+           (off (bytes-u32-at raw hp)) (tlen (bytes-u32-at raw (fx+ hp 4))))
+      (if (and (fx>= raw-off off) (fx< raw-off (fx+ off tlen)))
+        (fx+ off tlen)
+        (xaoa-find-fspan-end-loop raw (fx+ hp 84) end raw-off)))))
+
+(def- xaoa-find-dspan-end-loop ((raw str) (pos i64) (end i64) (sec i64) (raw-off i64)) -> i64
+  (if (fx>= pos end)
+    -1
+    (let* ((s (at raw pos)) (off (bytes-u32-at raw (fx+ pos 1))) (dlen (bytes-u32-at raw (fx+ pos 5))))
+      (if (and (fx= s sec) (fx>= raw-off off) (fx< raw-off (fx+ off dlen)))
+        (fx+ off dlen)
+        (xaoa-find-dspan-end-loop raw (fx+ pos 25) end sec raw-off)))))
+
+;; Find first local raw XREL2 record (`tid >= 2^31`) in Section 28 and return `#(rec-off raw-off atom-end)`, or nil.
+(def- xaoa-find-local-xrel2-loop ((raw str) (pv vec) (pos i64) (end i64)) -> any
+  (if (fx>= pos end)
+    nil
+    (let ((tid (bytes-u32-at raw (fx+ pos 8))))
+      (if (fx>= tid 2147483648)
+        (let* ((tsec (fxand (fxshr tid 29) 3)) (raw-off (fxand tid 536870911))
+               (aend (if (fx= tsec 0)
+                       (xaoa-find-fspan-end-loop raw (at pv 24) (at pv 25) raw-off)
+                       (xaoa-find-dspan-end-loop raw (at pv 25) (at pv 26) tsec raw-off))))
+          (if (fx> aend 0) (vec pos raw-off aend) (xaoa-find-local-xrel2-loop raw pv (fx+ pos 16) end)))
+        (xaoa-find-local-xrel2-loop raw pv (fx+ pos 16) end)))))
+
 ;; ============================================================================
 ;; Group A: Positive Hit, Shaking, Total .xis, GC Witness, Golden & AArch64
 ;; ============================================================================
@@ -169,9 +200,10 @@
                (cat "A1d: XAOA compaction shakes >50% of fspans (" (str (jint jm "fspans_kept")) "/" (str (jint jm "fspans_total")) ") & dspans")
                (at rw 1) f3))
          (f5 (chk (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
-                       (equal (sha256-file c-elf) (sha256-file w-elf)))
-               "A1e: cold==warm byte-identical ELF SHA-256 & exact runtime stdout parity vs direct -O2"
-               (cat "direct=" (s/trim (at od 1)) " sc=" (s/trim (at ow 1))) f4))
+                       (equal (sha256-file c-elf) (sha256-file w-elf))
+                       (fx<= (fx* (sh/file-size w-elf) 100) (fx* (sh/file-size d-elf) 102)))
+               (cat "A1e: cold==warm byte-identical ELF SHA-256, exact stdout parity & <=1.02x size (" (str (sh/file-size w-elf)) " B vs " (str (sh/file-size d-elf)) " B)")
+               (cat "direct=" (s/trim (at od 1)) " sc=" (s/trim (at ow 1)) " sz=" (str (sh/file-size w-elf)) "/" (str (sh/file-size d-elf))) f4))
          ;; Also verify <= 1.02x ELF size parity on real multi-lib json_web workload (sjson + crypto + webauth + jwt + ...).
          (jwd (cat tmp "/a1_jw_direct.elf")) (jww (cat tmp "/a1_jw_warm.elf"))
          (rj1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" "bench/json_web/driver.aln" "-O2" "--bin" jwd) ""))
@@ -310,16 +342,18 @@
                        (fx= (at r-lk 0) 0) (fx= (at o-ok 0) 0) (equal (s/trim (at o-ok 1)) "99"))
                "A7a: XAOA golden bytes pin slots 11/12==0 (offsets 48/52), preserve slots 16..24 & link cleanly"
                (cat "z11=" (str z11) " z12=" (str z12) " lk=" (str (at r-lk 0)) " err=" (at r-lk 2)) fail))
-         ;; Adjacent-atom boundary rejection: mutate an XREL2 local target or symbolic addend so eff == atom_end!
-         (xr-off (if pv (at pv 27) -1)) (xr-end (if pv (at pv 28) -1))
-         ;; Set signed_addend of first XREL2 record in xao to +1000000 (past atom_end -> must fail closed in checked codec / Phase 1!)
-         (bad-raw (if (and (fx>= xr-off 0) (fx<= (fx+ xr-off 16) xr-end)) (patch-u32-at raw (fx+ xr-off 12) 1000000) raw))
+         ;; Adjacent-atom EXACT boundary rejection: set signed_addend = atom_end - raw_off so eff == atom_end literally!
+         (loc-rec (if pv (xaoa-find-local-xrel2-loop raw pv (at pv 27) (at pv 28)) nil))
+         (bad-raw (if loc-rec
+                    (patch-u32-at raw (fx+ (at loc-rec 0) 12) (fx- (at loc-rec 2) (at loc-rec 1)))
+                    raw))
          (bad-xao (cat tmp "/a7_bad_adj.xao10"))
          (_wb (write-txt bad-xao bad-raw))
          (r-bad (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," bad-xao) "--out-elf" (cat tmp "/a7_bad.elf")) "")))
-    (chk (not (fx= (at r-bad 0) 0))
-      "A7b: out-of-atom / eff>=atom_end XREL2 mutation rejected fail-closed"
-      (cat "rc=" (str (at r-bad 0)) " err=" (at r-bad 2)) f1)))
+    (chk (and (not (null loc-rec)) (not (fx= (at r-bad 0) 0))
+              (fx>= (string-find (cat (at r-bad 1) (at r-bad 2)) "-47" 0) 0))
+      "A7b: exact eff == atom_end local XREL2 boundary mutation rejected fail-closed (-47)"
+      (cat "loc=" (if loc-rec "found" "nil") " rc=" (str (at r-bad 0)) " err=" (at r-bad 2)) f1)))
 
 ;; A8: AArch64 XAOA compaction witnesses BOTH a >=4 KiB ADRP page-offset shift AND widened cross-atom b.cond under qemu-aarch64.
 (def- gen-pad-body ((n i64) (acc (list str))) -> str
@@ -455,8 +489,20 @@
                   (vec "-O0" nil (list "-O0"))
                   (vec "--profile" nil (list "--profile"))
                   (vec "-g" nil (list "-g"))
-                  (vec "--verify-ir" nil (list "--verify-ir")))))
-    (test-b4-cases cases alien tiny tmp 0 f1)))
+                  (vec "--verify-ir" nil (list "--verify-ir"))))
+         (f2 (test-b4-cases cases alien tiny tmp 0 f1))
+         ;; Non-Linux targets (wasm32-wasi, aarch64-apple-darwin, x86-64-pc-windows-msvc) must bypass --stdlib-cache cleanly!
+         (wnodir (cat tmp "/b4_untouched_wasm"))
+         (mnodir (cat tmp "/b4_untouched_macho"))
+         (cnodir (cat tmp "/b4_untouched_coff"))
+         (rwasm (sh/exec-cmd (list alien "--file" tiny "--target" "wasm32-wasi" "--stdlib-cache" wnodir "--out-obj" (cat tmp "/b4_wasi.wasm")) ""))
+         (rmacho (sh/exec-cmd (list alien "--file" tiny "--target" "aarch64-apple-darwin" "--stdlib-cache" mnodir "--out-obj" (cat tmp "/b4_mac.o")) ""))
+         (rcoff (sh/exec-cmd (list alien "--file" tiny "--target" "x86-64-pc-windows-msvc" "--stdlib-cache" cnodir "--out-obj" (cat tmp "/b4_win.obj")) "")))
+    (chk (and (fx= (at rwasm 0) 0) (not (sh/dir-p wnodir))
+              (fx= (at rmacho 0) 0) (not (sh/dir-p mnodir))
+              (fx= (at rcoff 0) 0) (not (sh/dir-p cnodir)))
+      "B4: non-Linux targets [wasm32-wasi, aarch64-apple-darwin, x86-64-pc-windows-msvc] bypass --stdlib-cache with 0 reads/creates"
+      (cat "wasm=" (str (at rwasm 0)) " macho=" (str (at rmacho 0)) " coff=" (str (at rcoff 0)) " err=" (at rwasm 2)) f2)))
 
 (def- test-b4-cases ((cs (list vec)) (alien str) (tiny str) (tmp str) (idx i64) (fail i64)) -> i64 (!io !fs !exec)
   (if (null cs)
@@ -535,10 +581,31 @@
          (_w3 (write-txt ls "(module c2_mod (export val) (def val () -> i64 222))\n"))
          (r3 (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e3) ""))
          (jm3 (parse-json-obj (at r3 1)))
+         (o3 (if (fx= (at r3 0) 0) (sh/exec-cmd (list e3) "") (vec 1 "" "")))
+         (f3 (chk (and (fx= (at r3 0) 0) (fx= (jint jm3 "stdlib_units_hit") 0) (equal (s/trim (at o3 1)) "222"))
+               "C3a: 1-byte source replacement invalidates content-addressed digest immediately (111 -> 222)"
+               (cat "json=" (at r3 1) " out=" (at o3 1)) f2)))
+    (test-c3-exec-replace alien ld as st tmp f3)))
+
+;; C3b: Compiler executable replacement invalidates pinned real-SHA-256 snapshot digest immediately!
+(def- test-c3-exec-replace ((alien str) (ld str) (as str) (st str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((cbin (cat tmp "/c3_compiler"))
+         (_cp (sh/exec-cmd (list "/bin/sh" "-c" "cp -p build/alien-compiler \"$1\" && chmod 0755 \"$1\"" "_" cbin) ""))
+         (e1 (cat tmp "/c3_ex1.elf")) (e2 (cat tmp "/c3_ex2.elf")) (e3 (cat tmp "/c3_ex3.elf"))
+         (r1 (sh/exec-cmd (list alien "--compiler" cbin "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e1) ""))
+         (r2 (sh/exec-cmd (list alien "--compiler" cbin "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e2) ""))
+         (jm2 (parse-json-obj (at r2 1)))
+         ;; Mutate compiler binary in-place (append 1 trailing byte -> real SHA-256 changes while remaining valid ELF64!).
+         (_mut (sh/exec-cmd (list "/bin/sh" "-c" "printf '\\0' >> \"$1\"" "_" cbin) ""))
+         (r3 (sh/exec-cmd (list alien "--compiler" cbin "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e3) ""))
+         (jm3 (parse-json-obj (at r3 1)))
          (o3 (if (fx= (at r3 0) 0) (sh/exec-cmd (list e3) "") (vec 1 "" ""))))
-    (chk (and (fx= (at r3 0) 0) (fx= (jint jm3 "stdlib_units_hit") 0) (equal (s/trim (at o3 1)) "222"))
-      "C3: 1-byte source replacement invalidates content-addressed digest immediately (111 -> 222)"
-      (cat "json=" (at r3 1) " out=" (at o3 1)) f2)))
+    (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+              (fx= (jint jm2 "stdlib_units_hit") 1)
+              (fx= (jint jm3 "stdlib_units_hit") 0) (fx= (jint jm3 "stdlib_units_miss") 1)
+              (equal (s/trim (at o3 1)) "222"))
+      "C3b: compiler executable replacement invalidates pinned real-SHA-256 snapshot digest immediately"
+      (cat "jm2=" (at r2 1) " jm3=" (at r3 1) " err=" (at r3 2)) fail)))
 
 ;; C4 & C5: Dead-atom errors BEFORE compaction, mixed legacy XAO9+XAOA clean bypass, & checked-codec XAOA mutants.
 (def- test-c4-c5-dead-mixed-mutants ((tmp str) (fail i64)) -> i64 (!io !fs !exec)

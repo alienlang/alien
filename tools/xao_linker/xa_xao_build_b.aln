@@ -2326,8 +2326,11 @@
   (let* ((outp (xal-path-join bdir (cat "xif_" (xal-sc-rand-tag) ".xif1")))
          (ip (if (fx> (len items-txt) 0) (xal-path-join bdir (cat "xm_" (xal-sc-rand-tag) ".sexp")) nil))
          (_wi (if ip (xal-sc-fd-atomic-write bdir ip items-txt 384) nil))
-         (fn-nm (if ip (if is-xme "xa-xao-iface-with-xme" "xa-xao-iface-with")
-                  (if is-xme "xa-xao-iface-xme" "xa-xao-iface")))
+         (fn-nm
+           (cond
+             (ip (if is-xme "xa-xao-iface-with-xme" "xa-xao-iface-with"))
+             (is-xme "xa-xao-iface-xme")
+             (t "xa-xao-iface")))
          (base (if ip (list comp-snap "--call" fn-nm "--aln-file-arg" snap "--aln-file-arg" ip "--raw" "--out" outp)
                  (list comp-snap "--call" fn-nm "--aln-file-arg" snap "--raw" "--out" outp)))
          (cmd (if otel-p (append base (list "--" "--otel")) base))
@@ -2480,28 +2483,30 @@
     (if (not any-mac)
       (values (at u 2) nil (at ua 6) nil)
       (let ((srcs (xal-sc-collect-closure-srcs closure-ord urecs nil)))
-        (bind (pre-txt perr) (xal-extract-macro-prelude srcs comp-snap bdir (xal-sc-rand-tag))
-          (if perr
-            (values nil nil nil perr)
-            (if (and (fx= (len pre-txt) 0) (not (at ua 5)))
-              (values (at u 2) nil (at ua 6) nil)
-              (let* ((pp (xal-path-join bdir (cat "cpre_" (xal-sc-rand-tag) ".xmp")))
-                     (outp (xal-path-join bdir (cat "cexp_" (str (at u 0)) "_" (xal-sc-rand-tag) ".aln")))
-                     (_wp (xal-sc-fd-atomic-write bdir pp pre-txt 384))
-                     (ex (sys-exec (list comp-snap "--call" "xa-xao-expand-unit-xme"
-                                         "--aln-file-arg" (at u 2) "--aln-file-arg" pp
-                                         "--arg" (str u-pos)
-                                         "--raw" "--out" outp) "")))
-                (xa-try (lambda () (sys-unlink pp)))
-                (if (not (fx= (car ex) 0))
-                  (progn (xa-try (lambda () (sys-unlink outp)))
-                         (values nil nil nil (cat "Canonical macro expansion failed for " (at u 3) ": " (nth 2 ex) (cadr ex))))
-                  (let ((etxt (xal-sc-fd-read-bounded outp 67108864 nil)))
-                    (if (null etxt)
-                      (values nil nil nil (cat "Missing canonical expanded output for " (at u 3)))
-                      (let* ((pr (xal-dup-parse etxt))
-                             (psyms (if (car pr) (xal-sc-collect-syms-loop (cdr pr) (at ua 6)) (at ua 6))))
-                        (values outp t psyms nil)))))))))))))
+        (bind (pre-txt perr)
+          (xal-extract-macro-prelude srcs comp-snap bdir (xal-sc-rand-tag))
+          (cond
+            (perr (values nil nil nil perr))
+            ((and (fx= (len pre-txt) 0) (not (at ua 5)))
+             (values (at u 2) nil (at ua 6) nil))
+            (t
+             (let* ((pp (xal-path-join bdir (cat "cpre_" (xal-sc-rand-tag) ".xmp")))
+                    (outp (xal-path-join bdir (cat "cexp_" (str (at u 0)) "_" (xal-sc-rand-tag) ".aln")))
+                    (_wp (xal-sc-fd-atomic-write bdir pp pre-txt 384))
+                    (ex (sys-exec (list comp-snap "--call" "xa-xao-expand-unit-xme"
+                                        "--aln-file-arg" (at u 2) "--aln-file-arg" pp
+                                        "--arg" (str u-pos)
+                                        "--raw" "--out" outp) "")))
+               (xa-try (lambda () (sys-unlink pp)))
+               (if (not (fx= (car ex) 0))
+                 (progn (xa-try (lambda () (sys-unlink outp)))
+                        (values nil nil nil (cat "Canonical macro expansion failed for " (at u 3) ": " (nth 2 ex) (cadr ex))))
+                 (let ((etxt (xal-sc-fd-read-bounded outp 67108864 nil)))
+                   (if (null etxt)
+                     (values nil nil nil (cat "Missing canonical expanded output for " (at u 3)))
+                     (let* ((pr (xal-dup-parse etxt))
+                            (psyms (if (car pr) (xal-sc-collect-syms-loop (cdr pr) (at ua 6)) (at ua 6))))
+                       (values outp t psyms nil)))))))))))))
 
 ;; Derive phase-1 XIF1 for every unit in `urecs` (reusing authenticated cached XIF1 on stdlib hit, and canonically
 ;; expanding stdlib units whose closure exports macros BEFORE running `xa-xao-iface`!).
@@ -2621,19 +2626,20 @@
 (def- xal-sc-compile-remaining ((i i64) (n i64) (urecs vec) (eff-snaps vec) (is-xme-v vec) (all-set xal-IdxSet)
                                 (sum-v vec) (imap xal-IdxVecMap) (pins-v (vec str)) (g0 xal-IntMap) (u0 xal-IntMap) (c0 xal-IntMap)
                                 (cfg vec) (all-xis-path str) (xao-m xal-IdxStrMap)) (!io !fs !exec !try)
-  (if (fx>= i n)
-    (values xao-m nil)
-    (if (has xao-m i)
-      (xal-sc-compile-remaining (fx+ i 1) n urecs eff-snaps is-xme-v all-set sum-v imap pins-v g0 u0 c0 cfg all-xis-path xao-m)
-      (let* ((u (at urecs i)) (snap (at eff-snaps i)) (xme-p (at is-xme-v i))
-             (ext-txt (xal-sc-build-ext-txt i all-set sum-v imap n g0 u0 c0 pins-v))
-             (comp-snap (at cfg 0)) (bdir (at cfg 1)) (target (at cfg 4)) (tc-mode (at cfg 5)) (ver-ir (at cfg 6)))
-        (bind (xb _sb cerr)
-            (xal-sc-compile-unit-xaoa comp-snap bdir snap (at u 4) ext-txt target tc-mode xme-p (at u 7) (at u 3) all-xis-path ver-ir)
-          (if cerr
-            (values nil cerr)
-            (xal-sc-compile-remaining (fx+ i 1) n urecs eff-snaps is-xme-v all-set sum-v imap pins-v g0 u0 c0 cfg all-xis-path
-              (put xao-m i xb))))))))
+  (cond
+    ((fx>= i n) (values xao-m nil))
+    ((has xao-m i)
+     (xal-sc-compile-remaining (fx+ i 1) n urecs eff-snaps is-xme-v all-set sum-v imap pins-v g0 u0 c0 cfg all-xis-path xao-m))
+    (t
+     (let* ((u (at urecs i)) (snap (at eff-snaps i)) (xme-p (at is-xme-v i))
+            (ext-txt (xal-sc-build-ext-txt i all-set sum-v imap n g0 u0 c0 pins-v))
+            (comp-snap (at cfg 0)) (bdir (at cfg 1)) (target (at cfg 4)) (tc-mode (at cfg 5)) (ver-ir (at cfg 6)))
+       (bind (xb _sb cerr)
+           (xal-sc-compile-unit-xaoa comp-snap bdir snap (at u 4) ext-txt target tc-mode xme-p (at u 7) (at u 3) all-xis-path ver-ir)
+         (if cerr
+           (values nil cerr)
+           (xal-sc-compile-remaining (fx+ i 1) n urecs eff-snaps is-xme-v all-set sum-v imap pins-v g0 u0 c0 cfg all-xis-path
+             (put xao-m i xb))))))))
 
 ;; If any unit has top-level macros AND any remaining unit needs expansion, expand remaining units against full prelude in `bdir`.
 ;; Reuse already-expanded `csnaps`/`cxmes` for remaining units; only extract full prelude when any remaining unit is still unexpanded.
@@ -2657,15 +2663,16 @@
     (if (not need-xme)
       (values snaps0 xme0 nil)
       (let ((srcs (xal-sc-collect-all-srcs urecs 0 n nil)))
-        (bind (pre-txt perr) (xal-extract-macro-prelude srcs comp-snap bdir (xal-sc-rand-tag))
-          (if perr
-            (values nil nil perr)
-            (if (fx= (len pre-txt) 0)
-              (values snaps0 xme0 nil)
-              (let ((pp (xal-path-join bdir (cat "fullpre_" (xal-sc-rand-tag) ".xmp"))))
-                (if (not (xal-sc-fd-atomic-write bdir pp pre-txt 384))
-                  (values nil nil "Cannot write private macro prelude")
-                  (xal-sc-expand-rem-loop 0 n urecs xao-m csnaps cxmes pp comp-snap bdir nil nil))))))))))
+        (bind (pre-txt perr)
+          (xal-extract-macro-prelude srcs comp-snap bdir (xal-sc-rand-tag))
+          (cond
+            (perr (values nil nil perr))
+            ((fx= (len pre-txt) 0) (values snaps0 xme0 nil))
+            (t
+             (let ((pp (xal-path-join bdir (cat "fullpre_" (xal-sc-rand-tag) ".xmp"))))
+               (if (not (xal-sc-fd-atomic-write bdir pp pre-txt 384))
+                 (values nil nil "Cannot write private macro prelude")
+                 (xal-sc-expand-rem-loop 0 n urecs xao-m csnaps cxmes pp comp-snap bdir nil nil))))))))))
 
 (def- xal-sc-expand-rem-loop ((i i64) (n i64) (urecs vec) (xao-m xal-IdxStrMap) (csnaps xal-IdxStrMap) (cxmes xal-IdxSet)
                               (pp str) (comp-snap str) (bdir str) s-acc x-acc) (!io !fs !exec !try)
