@@ -45,7 +45,7 @@ their original permissive licenses and attribution notices, including:
 - [`lib/sketch_bias.aln`](lib/sketch_bias.aln) (Google ZetaSketch, Apache-2.0)
 - [`lib/brotli_dict.aln`](lib/brotli_dict.aln) and [`lib/brotli_xform.aln`](lib/brotli_xform.aln) (RFC 7932 / Brotli, MIT)
 - [`lib/pdf_afm.aln`](lib/pdf_afm.aln) (Adobe Core 14 AFM glyph metrics, Adobe Systems, Inc. permissive AFM ReadMe notice)
-- [`lib/FDLIBM-NOTICE.txt`](lib/FDLIBM-NOTICE.txt) (FDLIBM argument reductions and minimax coefficients across 34 `lib/*.aln` math/science modules, Sun Microsystems, Inc. 1993 permissive notice)
+- [`lib/FDLIBM-NOTICE.txt`](lib/FDLIBM-NOTICE.txt) (FDLIBM argument reductions and minimax coefficients across 73 `lib/` math/science modules plus `lib/math_tabs.aln` importers, Sun Microsystems, Inc. 1993 permissive notice)
 - [`tests/data/unicode/LICENSE`](tests/data/unicode/LICENSE) (Unicode License v3)
 - [`tests/data/image/LICENSE`](tests/data/image/LICENSE) (PngSuite)
 
@@ -54,7 +54,7 @@ their original permissive licenses and attribution notices, including:
 Modules written from scratch in Alien with zero verbatim third-party code,
 inspired by published open-source designs:
 
-- [`lib/codec_emit.aln`](lib/codec_emit.aln), [`lib/f32_math.aln`](lib/f32_math.aln), [`lib/swiss_map.aln`](lib/swiss_map.aln), and `lib/*_checked.aln` (clean-room designs inspired by `anthropics/rattle`)
+- [`lib/codec_emit.aln`](lib/codec_emit.aln), [`lib/f32_math.aln`](lib/f32_math.aln), [`lib/swiss_map.aln`](lib/swiss_map.aln), `lib/*_checked.aln`, [`src/xa_air_opt_vec_alias.aln`](src/xa_air_opt_vec_alias.aln), [`src/xa_opt_notes.aln`](src/xa_opt_notes.aln), [`tools/alien_cli/xa_cli_opt_notes.aln`](tools/alien_cli/xa_cli_opt_notes.aln), [`tools/ir_verify/xa_irv_validators.aln`](tools/ir_verify/xa_irv_validators.aln), [`tools/scripts/verify_hw_leaves.aln`](tools/scripts/verify_hw_leaves.aln), and their companion proofs/tests under `bench/verify/` and `tests/` (clean-room designs inspired by `anthropics/rattle`)
 
 ## Open-Source Scope
 
