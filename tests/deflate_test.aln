@@ -3388,6 +3388,189 @@
       (check "fused-inf w5 mode2 fill-lit10! & w5f-e5 2048-rec burst" ok-m2)
       (check "fused-inf w5 truncated mode0/1/2 fail closed" ok-tr))))
 
+;; Applies a list of (index . value) pairs into affine !u8-vec v.
+(def- w6-u8-sets ((v !u8-vec) (ps (list (pair i64 i64)))) -> !u8-vec
+  (if (null ps) v (w6-u8-sets (u8-vec-set v (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+;; Builds canonical Huffman code table (code<<4)|len for lens[off..off+n).
+(def- w6-canon-cnt ((lens &u8-vec) (off i64) (i i64) (n i64) (cnt !i32-vec)) -> !i32-vec
+  (if (fx>= i n) cnt
+    (let ((l (u8-vec-ref lens (fx+ off i))))
+      (w6-canon-cnt lens off (fx+ i 1) n (if (fx> l 0) (i32-vec-set cnt l (fx+ (i32-vec-ref cnt l) 1)) cnt)))))
+
+;; Computes first canonical code per bit length 1..15 into nxt[1..15].
+(def- w6-canon-nxt ((cnt &i32-vec) (l i64) (code i64) (nxt !i32-vec)) -> !i32-vec
+  (if (fx> l 15) nxt
+    (let ((cd (fxshl (fx+ code (if (fx= l 1) 0 (i32-vec-ref cnt (fx- l 1)))) 1)))
+      (w6-canon-nxt cnt (fx+ l 1) cd (i32-vec-set nxt l cd)))))
+
+;; Assigns (code<<4)|len into tbl[0..n) from canonical next codes.
+(def- w6-canon-fill ((lens &u8-vec) (off i64) (i i64) (n i64) (nxt !i32-vec) (tbl !i32-vec)) -> !i32-vec
+  (if (fx>= i n) tbl
+    (let ((l (u8-vec-ref lens (fx+ off i))))
+      (if (fx= l 0) (w6-canon-fill lens off (fx+ i 1) n nxt tbl)
+        (let ((cd (i32-vec-ref nxt l)))
+          (w6-canon-fill lens off (fx+ i 1) n (i32-vec-set nxt l (fx+ cd 1))
+                         (i32-vec-set tbl i (fxor (fxshl cd 4) l))))))))
+
+;; Returns canonical (code<<4)|len table for lens[off..off+n).
+(def- w6-canon-tbl ((lens &u8-vec) (off i64) (n i64)) -> !i32-vec
+  (let* (((cnt !i32-vec) (w6-canon-cnt lens off 0 n (i32-vec-make 16 0)))
+         ((nxt !i32-vec) (w6-canon-nxt cnt 1 0 (i32-vec-make 16 0))))
+    (w6-canon-fill lens off 0 n nxt (i32-vec-make n 0))))
+
+;; Emits one Huffman symbol from a canonical (code<<4)|len table.
+(def- w6-put-sym ((w Bw) (tbl &i32-vec) (sym i64)) -> Bw
+  (let ((e (i32-vec-ref tbl sym))) (bcode w (fxshr e 4) (fxand e 15))))
+
+;; Emits 19 code-length-alphabet 3-bit lengths (0..15 => 4 bits; 16..18 => 0 bits) and raw 4-bit symbol lengths.
+(def- w6-put-cl4 ((w Bw) (i i64)) -> Bw
+  (if (fx>= i 19) w (w6-put-cl4 (bput w (if (fx< i 3) 0 4) 3) (fx+ i 1))))
+
+;; Emits lens[0..tot) using the fixed 4-bit canonical code-length table (code(l) = l).
+(def- w6-put-lens ((w Bw) (lens &u8-vec) (i i64) (tot i64)) -> Bw
+  (if (fx>= i tot) w (w6-put-lens (bcode w (u8-vec-ref lens i) 4) lens (fx+ i 1) tot)))
+
+;; Emits a dynamic DEFLATE block header for lens[0..nlen+ndist).
+(def- w6-put-dyn-hdr ((w Bw) (bfinal i64) (lens &u8-vec) (nlen i64) (ndist i64)) -> Bw
+  (let* ((w1 (bput (bput (bput (bput (bput w bfinal 1) 2 2) (fx- nlen 257) 5) (fx- ndist 1) 5) 15 4))
+         (w2 (w6-put-cl4 w1 0)))
+    (w6-put-lens w2 lens 0 (fx+ nlen ndist))))
+
+;; Appends a match copy of length ln at distance dist to reference output buffer ref[rpos..).
+(def- w6-ref-copy ((ref u8-vec) (rpos i64) (dist i64) (rem i64)) -> u8-vec
+  (if (fx<= rem 0) ref
+    (w6-ref-copy (u8-vec-set ref rpos (u8-vec-ref ref (fx- rpos dist))) (fx+ rpos 1) dist (fx- rem 1))))
+
+;; Bitstream + reference output state for deterministic multi-block RFC 1951 test fixtures.
+(struct W6S (w Bw) (r u8-vec) (p i64))
+
+;; Emits a match token into Bw and mirrors its decoded bytes into ref[rpos..rpos+ln).
+(def- w6-emit-mat ((st W6S) (ll &i32-vec) (dt &i32-vec) (lsym i64) (leb i64) (lex i64)
+                   (dsym i64) (deb i64) (dex i64) (ln i64) (dist i64)) -> W6S
+  (let* ((w1 (w6-put-sym (w6s-w st) ll lsym))
+         (w2 (if (fx> leb 0) (bput w1 lex leb) w1))
+         (w3 (w6-put-sym w2 dt dsym))
+         (w4 (if (fx> deb 0) (bput w3 dex deb) w3)))
+    (make-w6s w4 (w6-ref-copy (w6s-r st) (w6s-p st) dist ln) (fx+ (w6s-p st) ln))))
+
+;; Emits n literals mod m into Bw and appends them to ref[rpos..).
+(def- w6-emit-lits ((st W6S) (ll &i32-vec) (i i64) (n i64) (m i64)) -> W6S
+  (if (fx>= i n) st
+    (let ((b (fxmod i m)) (p (w6s-p st)))
+      (w6-emit-lits (make-w6s (w6-put-sym (w6s-w st) ll b) (u8-vec-set (w6s-r st) p b) (fx+ p 1)) ll (fx+ i 1) n m))))
+
+;; Fills u8-vec range [i..end) with val.
+(def- w6-u8-fill ((v !u8-vec) (i i64) (end i64) (val i64)) -> !u8-vec
+  (if (fx>= i end) v (w6-u8-fill (u8-vec-set v i val) (fx+ i 1) end val)))
+
+;; Emits k rounds of Mode-0 boundary matches (dist=16,17,23,31,32 x ln=18,31,32,33,34; sym 272 has base 31, eb 2).
+(def- w6-m0-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (let* ((s1 (w6-emit-mat st ll dt 272 2 0 8 3 0 31 17))
+           (s2 (w6-emit-mat s1 ll dt 272 2 1 8 3 6 32 23))
+           (s3 (w6-emit-mat s2 ll dt 272 2 2 9 3 6 33 31))
+           (s4 (w6-emit-mat s3 ll dt 272 2 3 9 3 7 34 32))
+           (s5 (w6-emit-mat s4 ll dt 268 1 1 7 2 3 18 16)))
+      (w6-m0-mats s5 ll dt (fx- k 1)))))
+
+;; Emits k rounds of Mode-1 12-bit secondary literals (0..3) + dist=17/31/75 + ln=31/32/130 matches.
+(def- w6-m1-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (let* ((p (w6s-p st))
+           (w0 (w6-put-sym (w6-put-sym (w6-put-sym (w6-put-sym (w6s-w st) ll 0) ll 1) ll 2) ll 3))
+           (r0 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (w6s-r st) p 0) (fx+ p 1) 1) (fx+ p 2) 2) (fx+ p 3) 3))
+           (s1 (w6-emit-mat (make-w6s w0 r0 (fx+ p 4)) ll dt 272 2 1 8 3 0 32 17))
+           (s2 (w6-emit-mat s1 ll dt 272 2 0 9 3 6 31 31))
+           (s3 (w6-emit-mat s2 ll dt 280 4 15 12 5 10 130 75)))
+      (w6-m1-mats s3 ll dt (fx- k 1)))))
+
+;; Emits k rounds of Mode-2 mixed 6/7/8/9/10/12-bit literals + dist=8 ln=3/4 matches.
+(def- w6-m2-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
+  (if (fx<= k 0) st
+    (let* ((p (w6s-p st))
+           (w0 (w6-put-sym (w6-put-sym (w6-put-sym (w6-put-sym (w6-put-sym (w6-put-sym (w6s-w st) ll 0) ll 1) ll 65) ll 247) ll 253) ll 255))
+           (r0 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (w6s-r st) p 0)
+                                                                           (fx+ p 1) 1)
+                                                               (fx+ p 2) 65)
+                                                   (fx+ p 3) 247)
+                                       (fx+ p 4) 253)
+                           (fx+ p 5) 255))
+           (s1 (w6-emit-mat (make-w6s w0 r0 (fx+ p 6)) ll dt 257 0 0 5 1 1 3 8))
+           (s2 (w6-emit-mat s1 ll dt 258 0 0 5 1 1 4 8)))
+      (w6-m2-mats s2 ll dt (fx- k 1)))))
+
+;; Built deterministic 3-block dynamic DEFLATE fixture plus expected output and header assertions.
+(struct W6Blk (raw str) (exp str) (ok bool))
+
+;; Builds a deterministic 3-block dynamic DEFLATE stream exercising Mode 0 -> Mode 1 -> Mode 2 consecutively on one tab.
+;; Verifies dinf/has-long-match? and dinf/has-short-dist? on all 3 block headers and returns W6Blk.
+(def- w6-build-3blk () -> W6Blk
+  (let* (((l0 !u8-vec) (w6-u8-fill (w6-u8-fill (w6-u8-fill (w6-u8-fill (w6-u8-fill (u8-vec-make 316 0) 0 256 9) 256 258 5) 258 286 6) 286 288 4) 288 316 5))
+         ((l1a !u8-vec) (w6-u8-fill (w6-u8-fill (w6-u8-fill (u8-vec-make 302 0) 0 4 12) 7 241 8) 286 302 4))
+         ((l1 !u8-vec) (w6-u8-sets l1a (list (cons 4 10) (cons 5 9) (cons 6 9) (cons 241 9)
+                                             (cons 256 8) (cons 265 8) (cons 269 8) (cons 272 8) (cons 280 4))))
+         ((l2a !u8-vec) (w6-u8-fill (w6-u8-fill (u8-vec-make 268 0) 2 246 8) 246 253 9))
+         ((l2 !u8-vec) (w6-u8-sets l2a (list (cons 0 6) (cons 1 7) (cons 253 10) (cons 254 10) (cons 255 12)
+                                             (cons 256 12) (cons 257 9) (cons 258 9) (cons 259 9) (cons 260 10)
+                                             (cons 261 11) (cons 262 2) (cons 263 2) (cons 264 2) (cons 267 2))))
+         (m0-ok (and (not (dinf/has-long-match? l0 286)) (not (dinf/has-short-dist? l0 286 30))))
+         (m1-ok (and (dinf/has-long-match? l1 286) (fx= (u8-vec-ref l1 0) 12)))
+         (m2-ok (and (not (dinf/has-long-match? l2 262)) (dinf/has-short-dist? l2 262 6) (fx= (u8-vec-ref l2 255) 12)))
+         ((ll0 !i32-vec) (w6-canon-tbl l0 0 286)) ((dt0 !i32-vec) (w6-canon-tbl l0 286 30))
+         ((ll1 !i32-vec) (w6-canon-tbl l1 0 286)) ((dt1 !i32-vec) (w6-canon-tbl l1 286 16))
+         ((ll2 !i32-vec) (w6-canon-tbl l2 0 262)) ((dt2 !i32-vec) (w6-canon-tbl l2 262 6))
+         (s0 (make-w6s (w6-put-dyn-hdr (bw0) 0 l0 286 30) (u8-vec-make 16384 0) 0))
+         (s1 (w6-m0-mats (w6-emit-lits s0 ll0 0 600 256) ll0 dt0 20))
+         (s2 (make-w6s (w6-put-dyn-hdr (w6-put-sym (w6s-w s1) ll0 256) 0 l1 286 16) (w6s-r s1) (w6s-p s1)))
+         (s3 (w6-m1-mats (w6-emit-lits s2 ll1 0 650 242) ll1 dt1 15))
+         (s4 (make-w6s (w6-put-dyn-hdr (w6-put-sym (w6s-w s3) ll1 256) 1 l2 262 6) (w6s-r s3) (w6s-p s3)))
+         (s5 (w6-m2-mats (w6-emit-lits s4 ll2 0 900 256) ll2 dt2 40))
+         (raw (bdone (w6-put-sym (w6s-w s5) ll2 256)))
+         (exp (bytes-from-tvec (w6s-r s5) 0 (w6s-p s5))))
+    (make-w6blk raw exp (and m0-ok m1-ok m2-ok (fx>= (len raw) 3000) (fx= (w6s-p s5) 8585)))))
+
+;; Builds deterministic 22-char hex pseudo-random buffer of n bytes for L1 regime-transition compression ratio regression.
+(def- w6-hex-lcg ((i i64) (n i64) (st i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n) out
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (idx (fxmod (fxshr s1 16) 22))
+           (ch (byte "ABCDEFabcdef0123456789" idx)))
+      (w6-hex-lcg (fx+ i 1) n s1 (u8-vec-set out i ch)))))
+
+;; Wave-6 regressions: deterministic 3-block Mode 0 -> Mode 1 -> Mode 2 inflate stream (exact mode/width assertions,
+;; dist=16..32 x ln=31..34 boundary, 12b secondary lits, multi-block tab reuse, small caller bufs, trailing rejection)
+;; plus L1 regime-transition compression ratio guard (900K A + 2.2M hex-random + 900K A <= 1,400,000 B).
+(def- t-fused-inf-w6-regress ((tl Tally)) -> Tally
+  (let* ((b3 (w6-build-3blk))
+         (raw (w6blk-raw b3))
+         (exp (w6blk-exp b3))
+         (hdr-ok (w6blk-ok b3))
+         ((o0 !u8-vec) (z/deflate-decompress-into! raw (u8-vec-make 0 0) 2000000))
+         (n0 (z/deflate-into-len o0))
+         (s0 (dh/tvec->str o0 n0))
+         ((o1 !u8-vec) (z/deflate-decompress-into! raw (u8-vec-make 328 0) 2000000))
+         (n1 (z/deflate-into-len o1))
+         (s1 (dh/tvec->str o1 n1))
+         ((otr !u8-vec) (z/deflate-decompress-into! (cat raw "X") (u8-vec-make 512 0) 2000000))
+         (ok-3blk (and hdr-ok (fx= n0 (len exp)) (equal s0 exp)
+                       (fx= n1 (len exp)) (equal s1 exp)
+                       (fx< (z/deflate-into-len otr) 0)))
+         ;; L1 regime-shift ratio regression: 900K A + 2.2M hex-random + 900K A with tiny 40B initial buffer
+         (a900 (rep "A" 900000))
+         ((hv !u8-vec) (w6-hex-lcg 0 2200000 12 (u8-vec-make 2200000 0)))
+         (reg-s (cat a900 (dh/tvec->str hv 2200000) a900))
+         ((reg-c !u8-vec) (z/zlib-compress-into! reg-s 1 (u8-vec-make 40 0)))
+         (reg-cn (z/deflate-into-len reg-c))
+         (reg-cs (dh/tvec->str reg-c reg-cn))
+         ((reg-d !u8-vec) (z/zlib-decompress-into! reg-cs (u8-vec-make 0 0) 5000000))
+         (reg-dn (z/deflate-into-len reg-d))
+         (ok-l1-reg (and (fx> reg-cn 0) (fx<= reg-cn 1400000)
+                         (fx= reg-dn (len reg-s)) (equal (dh/tvec->str reg-d reg-dn) reg-s))))
+    (->> tl
+      (check "fused-inf w6 3-block Mode0->Mode1->Mode2 exact headers, 12b lits, dist=16..32 ln=31..34 & reuse" ok-3blk)
+      (check "deflate l1 w6 regime-transition (900K A + 2.2M hex + 900K A) ratio <= 1.4MB & roundtrip" ok-l1-reg))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -3432,7 +3615,8 @@
               (t-fused-inf-modes-regress)
               (t-fused-inf-w4-regress)
               (t-match-len-regress)
-              (t-fused-inf-w5-regress))))
+              (t-fused-inf-w5-regress)
+              (t-fused-inf-w6-regress))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
