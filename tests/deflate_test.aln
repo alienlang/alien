@@ -3063,7 +3063,22 @@
            (seg (sub base off (fx+ off ln))))
       (mk-longmatch-buf (fx+ i 1) n s1 base (strbuf-push-str! sb seg)))))
 
-;; Regression coverage for Wave 2 adaptive 10/11/12-bit inflate regimes (mode 0 general, mode 1 zmm, mode 2 short-dist) and encoder audit fixes.
+;; Builds an 8-byte periodic short-dist buffer alternating 5-lit+3B-match and 4-lit+4B-match at dist==8 (mode 2 2x-burst).
+(def- mk-m2-burst8-buf ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
+           (b0 (fxand (fxshr s1 16) 255))
+           (b1 (fxand (fxshr s1 8) 255))
+           (b2 (fxand (fxshr s2 16) 255))
+           (b3 (fxand (fxshr s2 8) 255))
+           (b4 (if (fx= (fxand i 1) 0) (fxand (fxshr s3 16) 255) 170))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb b0) b1) b2) b3))
+           ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb1 b4) 85) 170) 85)))
+      (mk-m2-burst8-buf (fx+ i 1) n s3 sb2))))
+
+;; Regression coverage for adaptive 10/11/12-bit inflate regimes (mode 0 general, mode 1 zmm, mode 2 short-dist 2x-burst).
 (def- t-fused-inf-modes-regress ((tl Tally)) -> Tally
   (let* ((m0-src (mk-mode0-buf 0 3200 1337 (strbuf-new 65536)))
          (c-m0-r (z/deflate-compress-level m0-src 6))
@@ -3089,6 +3104,15 @@
          ((dm1 !u8-vec) (z/zlib-decompress-into! c-mix-z (u8-vec-make 1024 0) 67108864))
          (lm1 (z/deflate-into-len dm1))
          (ok-m2-z (and (fx= lm1 (len mixed)) (equal (bytes-from-tvec dm1 0 lm1) mixed)))
+         (b8 (mk-m2-burst8-buf 0 8192 99 (strbuf-new 65536)))
+         (c-b8-r (z/deflate-compress-level b8 6))
+         (c-b8-z (z/zlib-compress-level b8 1))
+         ((db8r !u8-vec) (z/deflate-decompress-into! c-b8-r (u8-vec-make (fx+ (len b8) 328) 0) 67108864))
+         (lb8r (z/deflate-into-len db8r))
+         ((db8z !u8-vec) (z/zlib-decompress-into! c-b8-z (u8-vec-make 0 0) 67108864))
+         (lb8z (z/deflate-into-len db8z))
+         (ok-b8 (and (fx= lb8r (len b8)) (equal (bytes-from-tvec db8r 0 lb8r) b8)
+                     (fx= lb8z (len b8)) (equal (bytes-from-tvec db8z 0 lb8z) b8)))
          (ln258 (cat (rep "A" 5000) (rep "AB" 5000) (rep "ABC" 5000) (rep "ABCD" 5000)))
          (c-258 (z/deflate-compress-level ln258 6))
          ((d258 !u8-vec) (z/deflate-decompress-into! c-258 (u8-vec-make 0 0) 67108864))
@@ -3116,6 +3140,7 @@
       (check "fused-inf mode0 fused-build-tab! selects mode 0" ok-m0-sel)
       (check "fused-inf mode2 10-bit short-dist raw-l6 -into! roundtrip" ok-m2-r)
       (check "fused-inf mode2 10-bit short-dist zlib-l6 -into! roundtrip" ok-m2-z)
+      (check "fused-inf mode2 dist=8 2x-burst raw-l6 & zlib-l1 roundtrip" ok-b8)
       (check "fused-inf dist=1..4 ln=258 overlap -into! roundtrip" ok-258)
       (check "fused-inf has-short-dist? predicate" ok-sd)
       (check "l1 sampled raw-lit 39B periodic input falls back to stored" ok-p39)
