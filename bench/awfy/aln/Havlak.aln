@@ -512,13 +512,12 @@
                ((l1 !i32-vec) (lsg-put-bb lsg b-bb bi bb)))
           (set-loop-attrs-lsg f l1 loop1 (fx+ pi 1) pl-end (fx+ bi 1)))))))
 
-;; Scan downward in stride-8 steps from `w` for the next reachable node with `bph != 0` (`0` if none).
+;; Scan downward in stride-8 steps from `w` for the next node with `bph != 0` (`0` if none).
+;; Unreachable nodes (`bb == 0`) have no edges scanned by `identify-edges` so `bph != 0` implies `bb != 0`.
 (def- find-next-bph ((f &i32-vec) (w i64)) -> i64
   (cond
     ((fx< w 16) 0)
-    ((and (not (fx= (i32-vec-ref f (fx+ w 6)) 0))
-          (not (fx= (i32-vec-ref f (fx+ w 5)) 0)))
-     w)
+    ((not (fx= (i32-vec-ref f (fx+ w 6)) 0)) w)
     (t (find-next-bph f (fx- w 8)))))
 
 ;; Zero-alloc 3-arg __pwf Step c loop: processes all headers with zero wr_probes; sets `lsg[6]` on cold grow.
@@ -735,7 +734,7 @@
   (if (fx>= i outer)
     (values ts ok)
     (let* ((t0 (sys-time-ns))
-           (r (run-inner inner))
+           (r (with-arena (run-inner inner)))
            (t1 (sys-time-ns)))
       (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
 
@@ -744,9 +743,9 @@
   (let* ((args (sys-argv))
          (outer (if (fx> (len args) 1) (int (at args 1)) 7))
          (inner (if (fx> (len args) 2) (int (at args 2)) 1500))
-         (_w1 (run-inner inner))
-         (_w2 (run-inner inner))
-         (_w3 (run-inner inner)))
+         (_w1 (with-arena (run-inner inner)))
+         (_w2 (with-arena (run-inner inner)))
+         (_w3 (with-arena (run-inner inner))))
     (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
       (let* ((s (sort-vec ts 1 outer))
              (med (i64-vec-ref s (fx/ outer 2)))
