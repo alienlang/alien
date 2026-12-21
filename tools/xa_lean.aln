@@ -67,6 +67,7 @@
     (print "  --roots <a,b,...>                Extract only these definitions and their callees")
     (print "  --emit-prelude                   Emit standalone shared prelude module")
     (print "  --import-prelude                 Import shared prelude instead of inlining it")
+    (print "  --aval-partial-vecs              Allow unguarded typed-vector ops in law-free AVal extraction")
     (print "  --alien-s                        Extract Typed Alien-S (freestanding / runtime leaves)")
     (print "  --source <path[:defs]>           Repeatable Typed Alien-S source file or quoted-def spec")
     (print "  --quoted-def <d1,d2,...>         Repeatable quoted-def list for --alien-s --file")
@@ -143,6 +144,7 @@
         ((equal a "--roots") (xal-take-str a rest opts "roots"))
         ((equal a "--emit-prelude") (xal-parse-args-loop rest (put opts "emit-prelude" t)))
         ((equal a "--import-prelude") (xal-parse-args-loop rest (put opts "import-prelude" t)))
+        ((equal a "--aval-partial-vecs") (xal-parse-args-loop rest (put opts "aval-partial-vecs" t)))
         ((equal a "--alien-s") (xal-parse-args-loop rest (put opts "alien-s" t)))
         ((equal a "--source") (xal-take-list a rest opts "sources"))
         ((equal a "--quoted-def") (xal-take-list a rest opts "quoted-defs"))
@@ -367,6 +369,8 @@
        (xal-err (cat "invalid --mmio-model (expected trace or ram): " mmio-model)))
       ((and (not (null isa-oracle)) (not (or (equal isa-oracle "x86-64") (equal isa-oracle "aarch64"))))
        (xal-err (cat "invalid --isa-oracle (expected x86-64 or aarch64): " isa-oracle)))
+      ((get-or opts "aval-partial-vecs" nil)
+       (xal-err "--aval-partial-vecs cannot be combined with --alien-s"))
       (emit-pre
        (if (or (not (null in-file)) (not (null sources)) import-pre
                (not (null (get-or opts "roots" nil)))
@@ -427,6 +431,7 @@
 (def- xal-check-self-test-conflicts ((opts (map str any))) -> (? str)
   (if (or (get-or opts "file" nil) (get-or opts "out" nil) (get-or opts "module-set" nil)
           (get-or opts "roots" nil) (get-or opts "emit-prelude" nil) (get-or opts "import-prelude" nil)
+          (get-or opts "aval-partial-vecs" nil)
           (get-or opts "alien-s" nil) (get-or opts "stats" nil) (xal-check-no-alien-s-flags opts))
     "--self-test cannot be combined with extraction options (only --lean and --jobs are allowed)"
     nil))
@@ -579,8 +584,8 @@
                  (if (not (xal-as-valid-lean-mod-p mod-name))
                    (xal-err (cat "invalid Lean --module name: " mod-name))
                    (bind (ok res dcnt lcnt)
-                     (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
-                       (if (get opts "import-prelude") 'open nil) roots)
+                     (xal-translate-program-roots-opts (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                       (if (get opts "import-prelude") 'open nil) roots (get opts "aval-partial-vecs"))
                      (if (null ok)
                        (xal-err res)
                        (let* ((ms (xal-ms-since t0))
@@ -599,10 +604,11 @@
 (def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs !exec !try)
   (if (or (not (null (get-or opts "file" nil)))
           (get-or opts "import-prelude" nil)
+          (get-or opts "aval-partial-vecs" nil)
           (not (null (get-or opts "roots" nil)))
           (get-or opts "module-set" nil)
           (get-or opts "stats" nil))
-    (xal-err "--emit-prelude cannot be combined with --file, --import-prelude, --roots, --module, or --stats")
+    (xal-err "--emit-prelude cannot be combined with --file, --import-prelude, --aval-partial-vecs, --roots, --module, or --stats")
     (let ((out-path (get-or opts "out" nil))
           (res (xal-emit-prelude-standalone)))
       (if (not (null out-path))

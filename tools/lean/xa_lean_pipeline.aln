@@ -496,7 +496,9 @@
       (xal-collect-stk-from-laws (cdr laws) (cons (nth 3 f) (cons (nth 4 f) acc))))))
 
 ;; Runs all static soundness and hygiene gates (duplicates, collisions, matches, div0, typed-vecs, type topo-sort).
-(def xal-translate-validate (tdecls defuns laws top-other tenv)
+;; Run all pre-emission validation checks on parsed forms, optionally waiving static bounds only for
+;; the 9 partial-correctness `i64`/`i32`/`u8` make/ref/set ops in law-free AVal extraction (`aval-partial-vecs`).
+(def xal-translate-validate-opts (tdecls defuns laws top-other tenv aval-partial-vecs)
   (let* ((stk0 (xal-rev-append top-other nil))
          (stk1 (xal-collect-stk-from-laws laws stk0))
          (stk2 (xal-collect-stk-from-defuns defuns stk1)))
@@ -505,9 +507,13 @@
          (_col (xal-check-lean-collisions tdecls defuns laws tenv))
          (_mat (xal-check-match-dups-loop stk2 tenv))
          (_dz (xal-check-div0-loop stk2))
-         (_iv (xal-check-i64vec-parsed defuns laws top-other tenv))
+         (_iv (xal-check-i64vec-parsed-opts defuns laws top-other tenv aval-partial-vecs))
          (_in (xal-check-intnum-parsed defuns laws top-other tenv)))
       (xal-topo-sort-tdecls tdecls))))
+
+;; Strict pre-emission validation wrapper enforcing static typed-vector bounds everywhere.
+(def xal-translate-validate (tdecls defuns laws top-other tenv)
+  (xal-translate-validate-opts tdecls defuns laws top-other tenv nil))
 
 ;; PROOF-2: a function with `requires` carries a proof obligation at every call site, which only the
 ;; typed extraction generates (_h_req).  An untyped function (extracted to the AVal model) that calls
@@ -748,6 +754,10 @@
 ;; Pipeline core: `roots` (a list of definition names, or nil for the whole program) slices the flattened program
 ;; before the purity audit, so only the named definitions and their callees must have a Lean model.
 (def xal-translate-program-roots (forms0 mod-name use-pre roots)
+  (xal-translate-program-roots-opts forms0 mod-name use-pre roots nil))
+
+;; Pipeline core with `aval-partial-vecs` option for law-free partial-correctness AVal extraction of `i64`/`i32`/`u8` make/ref/set ops.
+(def xal-translate-program-roots-opts (forms0 mod-name use-pre roots aval-partial-vecs)
   (xal-let-ok-or xal-fail-mv4
       ((_internal (cond
                     ((xal-has-sym-loop (list forms0) '__xat_match_field)
@@ -776,7 +786,7 @@
         (xal-collect-parsed-loop parsed nil nil nil nil (map) (map) (map) (map) (map))
         (bind (tdecls tenv0) (xal-t21a-resolve-tenv tdecls0 tenv00)
           (let* ((tenv (xal-tenv-with-rmap tenv0 (at t15 2)))
-                 (vres (with-arena (xal-translate-validate tdecls defuns laws top-other tenv))))
+                 (vres (with-arena (xal-translate-validate-opts tdecls defuns laws top-other tenv aval-partial-vecs))))
             (if (null (car vres))
               (values nil (cdr vres) 0 0)
              (let ((t14 (xal-t14-check-unextracted parsed top-other defuns tenv (xal-t12-ctor-ref-names forms))))
