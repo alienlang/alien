@@ -762,13 +762,7 @@
              "    (block entry ((x val))\n"
              "      (= (hi val) (h.const (i 1152921504606846975)))\n"
              "      (= (one val) (h.const (i 1)))\n"
-             "      (= (w val) (h.fx.add hi one))\n"
-             "      (= (big val) (h.add hi one))\n"
-             "      (= (c0 b1) (h.fx.lt w one))\n"
-             "      (br c0 yes_b no_b))\n"
-             "    (block yes_b ()\n"
-             "      (= (s val) (h.fx.add w big))\n"
-             "      (ret s))\n"
+             "      (= (w val) (h.fx.add hi one))\n      (= (big val) (h.add hi one))\n      (= (ne0 b1) (h.num.eq one one))\n      (= (c0 b1) (h.fx.lt w one))\n      (br c0 yes_b no_b))\n    (block yes_b () (br ne0 yes_b2 no_b))\n    (block yes_b2 ()\n      (= (s val) (h.fx.add w big))\n      (ret s))\n"
              "    (block no_b ()\n"
              "      (ret big)))\n"
              "  (func h_catch_keep () -> (val)\n"
@@ -1373,7 +1367,7 @@
              (xa-air-opt-st-check (and (not (null fn-hn)) (fx= (xa-air-opt-st-count-op fn-hn "h.check") 1)) "h-no-hoist-refine")
              (xa-air-opt-st-check (and (not (null fn-hc)) (xa-air-opt-st-has-const-i-p fn-hc -1152921504606846976)) "h-fx-wrap-fold")
              (xa-air-opt-st-check (and (not (null fn-hc)) (fx= (xa-air-opt-st-count-op fn-hc "h.add") 1)) "h-bigint-kept")
-             (xa-air-opt-st-check (and (not (null fn-hc)) (fx= (vec-len (xa-air-fn-blocks fn-hc)) 2)) "h-br-folded")
+             (xa-air-opt-st-check (and (not (null fn-hc)) (fx= (vec-len (xa-air-fn-blocks fn-hc)) 2) (fx= (xa-air-opt-st-count-op fn-hc "h.num.eq") 0)) "h-br-folded")
              (xa-air-opt-st-check (and (not (null fn-hk)) (fx= (vec-len (xa-air-fn-blocks fn-hk)) 3)) "h-catch-kept")
              (xa-air-opt-st-check (and (not (null fn-cl)) cl-hnd-chk-kept
                                        (fx= (xa-air-opt-st-count-op fn-cl "h.check") 2)) "h-catch-no-leak")

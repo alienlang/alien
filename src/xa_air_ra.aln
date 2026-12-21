@@ -165,27 +165,22 @@
         -1
         (xa-air-ra-bm-from-list-loop (cdr xs) (fxor acc (fxshl 1 x)))))))
 
-;; Extracts set bit indices from a bitmask into an ascending integer list, skipping 8 zero bits at a time.
-(def- xa-air-ra-bm-to-list-loop ((m i64) (v i64) (acc xa-air-ra-iset)) -> xa-air-ra-iset
-  (cond
-    ((fx= m 0) (reverse acc))
-    ((fx= (fxand m 255) 0) (xa-air-ra-bm-to-list-loop (fxshr m 8) (fx+ v 8) acc))
-    ((fx= (fxand m 15) 0) (xa-air-ra-bm-to-list-loop (fxshr m 4) (fx+ v 4) acc))
-    (t (xa-air-ra-bm-to-list-loop (fxshr m 1) (fx+ v 1)
-         (if (not (fx= (fxand m 1) 0)) (cons v acc) acc)))))
-
-;; Conses the set bit indices of bitmask `m`, biased by the current bit offset `v`, onto `acc` and returns it
-;; unreversed (descending order), for callers that already hold a reversed accumulator.
+;; Conses set bit indices of `m`, biased by `v`, onto `acc` (descending order), skipping 16/8/4 zeros and unrolling 4 bits.
 (def xa-air-ra-bm-to-list-rev ((m i64) (v i64) (acc xa-air-ra-iset)) -> xa-air-ra-iset
   (cond
     ((fx= m 0) acc)
+    ((fx= (fxand m 65535) 0) (xa-air-ra-bm-to-list-rev (fxshr m 16) (fx+ v 16) acc))
     ((fx= (fxand m 255) 0) (xa-air-ra-bm-to-list-rev (fxshr m 8) (fx+ v 8) acc))
     ((fx= (fxand m 15) 0) (xa-air-ra-bm-to-list-rev (fxshr m 4) (fx+ v 4) acc))
-    (t (xa-air-ra-bm-to-list-rev (fxshr m 1) (fx+ v 1) (if (not (fx= (fxand m 1) 0)) (cons v acc) acc)))))
+    (t (let* ((a0 (if (fx= (fxand m 1) 0) acc (cons v acc)))
+              (a1 (if (fx= (fxand m 2) 0) a0 (cons (fx+ v 1) a0)))
+              (a2 (if (fx= (fxand m 4) 0) a1 (cons (fx+ v 2) a1)))
+              (a3 (if (fx= (fxand m 8) 0) a2 (cons (fx+ v 3) a2))))
+         (xa-air-ra-bm-to-list-rev (fxshr m 4) (fx+ v 4) a3)))))
 
 ;; Converts a 60-bit liveness bitmask back into the canonical sorted integer-set list.
 (def xa-air-ra-bm-to-list (m) -> xa-air-ra-iset
-  (if (or (null m) (fx= m 0)) nil (xa-air-ra-bm-to-list-loop m 0 nil)))
+  (if (or (null m) (fx= m 0)) nil (reverse (xa-air-ra-bm-to-list-rev m 0 nil))))
 
 ;; Tail-recursive bottom-up natural merge sorts (specialized for pair-car and interval-start order)
 ;; Collects an ascending run of pairs by integer `car` from `xs` after car `prev`, reversed in `acc`;
@@ -374,13 +369,15 @@
 (def- xa-air-ra-isort-outer (runs)
   (if (null (cdr runs)) (car runs) (xa-air-ra-isort-outer (xa-air-ra-isort-pass runs nil))))
 
-;; Canonicalizes an arbitrary integer list into a sorted, deduplicated integer set.
+;; Converts a list of integers to a canonical sorted deduplicated integer set, fast-pathing 0/1/2-element lists.
 (def xa-air-ra-iset-from-list ((xs xa-air-ra-iset)) -> xa-air-ra-iset
-  (if (null xs)
-    nil
-    (xa-air-ra-dedup-sorted-int-loop
-      (if (null (cdr xs)) xs (xa-air-ra-isort-outer (xa-air-ra-isort-runs xs nil)))
-      0 nil nil)))
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) xs)
+    ((null (cdr (cdr xs)))
+     (let ((a (car xs)) (b (car (cdr xs))))
+       (cond ((fx< a b) xs) ((fx> a b) (list b a)) (t (list a)))))
+    (t (xa-air-ra-dedup-sorted-int-loop (xa-air-ra-isort-outer (xa-air-ra-isort-runs xs nil)) 0 nil nil))))
 
 ;; Iterative tail-recursive skew min-heap: node = (vec key val left right)
 ;; Min-heap ordering comparator breaking key ties deterministically on numeric values.
@@ -791,8 +788,13 @@
 
 ;; Maps a normalized rep string into the allocator's four register/spill classes: `val`, `fp`, `simd`, or `raw-int`.
 (def xa-air-ra-rep-kind (rep)
-  (let ((nr (xa-air-ra-norm-rep rep)))
-    (cond ((equal nr "val") 'val) ((equal nr "f64") 'fp) ((equal nr "simd") 'simd) (t 'raw-int))))
+  (cond
+    ((equal rep "val") 'val)
+    ((or (equal rep "i64") (equal rep "ptr") (equal rep "b1")) 'raw-int)
+    ((equal rep "f64") 'fp)
+    ((equal rep "simd") 'simd)
+    (t (let ((nr (xa-air-ra-norm-rep rep)))
+         (cond ((equal nr "val") 'val) ((equal nr "f64") 'fp) ((equal nr "simd") 'simd) (t 'raw-int))))))
 
 ;; Vreg id of AIR variable `nm` in a name table: a name -> id map, or a function value table whose `(vid ty ...)` entries
 ;; carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
@@ -804,10 +806,10 @@
     (if (and (numberp vid) (fx>= vid 0) (fx< vid (vec-len vrep))) (vec-ref vrep vid) nil)
     (get vrep vid)))
 
-;; Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)` with the same
-;; ids as `xa-air-ra-bridge-vregs-loop`, where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself
-;; when its entries already carry every variable's position as their id (a freshly rebuilt table holding exactly the
-;; variables), else a name -> id map. Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
+;; Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)`,
+;; where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself when its entries already carry every
+;; variable's position as their id (a freshly rebuilt table holding exactly the variables), else a name -> id map.
+;; Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
 (def xa-air-ra-bridge-vregs-v (vars valtbl)
   (let ((r (xa-air-ra-bridge-vregs-scan vars valtbl 0 t nil nil)))
     (list (if (and (vec-ref r 0) (not (null valtbl)) (fx= (map-len valtbl) (vec-ref r 1)))
@@ -817,14 +819,21 @@
           (xa-air-list-to-vec (reverse (vec-ref r 3))))))
 
 ;; One pass of `xa-air-ra-bridge-vregs-v`: `(vec ok n reps-rev vregs-rev)`, `ok` while each variable's value-table
-;; entry holds its own position as the id.
-(def- xa-air-ra-bridge-vregs-scan (vars valtbl vid ok reps acc)
+;; entry holds its own position as the id. Inlines common canonical type reps to skip `xa-air-ra-norm-rep` calls.
+(def- xa-air-ra-bridge-vregs-scan (vars valtbl (vid i64) ok reps acc)
   (if (null vars)
     (vec ok vid reps acc)
     (let* ((nm (car vars))
            (ent (if (null valtbl) nil (get valtbl nm)))
-           (ty (nth 1 ent))
-           (rep (xa-air-ra-norm-rep (if (null ty) "val" ty))))
+           (ty (if (and (pairp ent) (pairp (cdr ent))) (car (cdr ent)) nil))
+           (rep (cond
+                  ((null ty) "val")
+                  ((equal ty "val") "val")
+                  ((equal ty "i64") "i64")
+                  ((equal ty "ptr") "ptr")
+                  ((equal ty "f64") "f64")
+                  ((equal ty "b1") "b1")
+                  (t (xa-air-ra-norm-rep ty)))))
       (xa-air-ra-bridge-vregs-scan (cdr vars) valtbl (fx+ vid 1)
         (and ok (pairp ent) (eq (car ent) vid))
         (cons rep reps)
@@ -880,11 +889,10 @@
     (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-dst-name (car dsts)))))
       (xa-air-ra-bridge-dst-vids (cdr dsts) vmap (if (null vid) acc (cons vid acc))))))
 
-;; Build uses preserving raw argument positions!
-;; For calls: handles closure arg0 (`clo-reg`) + separate GPR vs FP arg register indices.
+;; Build uses preserving raw argument positions (handles closure arg0, call ABI regs, and x86-64 fixed div/mul/shift).
 (def xa-air-ra-bridge-build-uses-raw (raw-args raw-idx vmap vrep-m opstr target call-p clo-call-p x64-p gidx fidx acc)
   (if (null raw-args)
-    (reverse acc)
+    (if (or (null acc) (null (cdr acc))) acc (reverse acc))
     (let ((a (car raw-args)))
       (if (not (eq (xa-air-v-op-tag a) 'var))
         (xa-air-ra-bridge-build-uses-raw (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m opstr target call-p clo-call-p x64-p gidx fidx acc)
@@ -892,29 +900,32 @@
           (if (null vid)
             (xa-air-ra-bridge-build-uses-raw (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m opstr target call-p clo-call-p x64-p gidx fidx acc)
             (let* ((rep0 (xa-air-ra-vrep-get vrep-m vid))
-                   (rep (if (null rep0) "val" rep0))
-                   (rk (xa-air-ra-rep-kind rep))
-                   (targs (xa-air-ra-tgt-args target))
-                   (tfp (xa-air-ra-tgt-fp target))
-                   (clo-reg (if x64-p "r10" "x9"))
-                   (sdiv-p (or (equal opstr "l.sdiv") (equal opstr "l.udiv")
-                               (equal opstr "l.srem") (equal opstr "l.urem")))
-                   (mulh-p (or (equal opstr "l.mulh") (equal opstr "l.umulh")))
-                   (shift-p (or (equal opstr "l.shl") (equal opstr "l.shr") (equal opstr "l.sar")))
+                   (rk (if (null rep0) 'val (xa-air-ra-rep-kind rep0)))
                    (con
                      (cond
-                       ((and clo-call-p (fx= raw-idx 0)) (list 'fixed clo-reg))
+                       ((and clo-call-p (fx= raw-idx 0)) (list 'fixed (if x64-p "r10" "x9")))
                        (call-p
                         (cond
                           ((eq rk 'fp)
-                           (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp)))
-                             (list 'fixed (nth fidx tfp))
-                             'fp))
+                           (let ((tfp (xa-air-ra-tgt-fp target)))
+                             (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp))) (list 'fixed (nth fidx tfp)) 'fp)))
                           ((eq rk 'simd) 'fp)
-                          (t (if (fx< gidx (xa-list-len targs)) (list 'fixed (nth gidx targs)) 'any))))
-                       ((and x64-p (or sdiv-p mulh-p) (fx= raw-idx 0)) (list 'fixed "rax"))
-                       ((and x64-p sdiv-p (fx= raw-idx 1)) 'scratch)
-                       ((and x64-p shift-p (fx= raw-idx 1)) (list 'fixed "rcx"))
+                          (t (let ((targs (xa-air-ra-tgt-args target)))
+                               (if (fx< gidx (xa-list-len targs)) (list 'fixed (nth gidx targs)) 'any)))))
+                       ((and x64-p (fx<= raw-idx 1) (fx>= (len opstr) 5) (fx= (char-code-at opstr 0) 108) (fx= (char-code-at opstr 1) 46))
+                        (let ((c2 (char-code-at opstr 2)))
+                          (cond
+                            ((and (fx= raw-idx 0)
+                                  (or (and (fx= c2 115) (or (equal opstr "l.sdiv") (equal opstr "l.srem")))
+                                      (and (fx= c2 117) (or (equal opstr "l.udiv") (equal opstr "l.urem") (equal opstr "l.umulh")))
+                                      (and (fx= c2 109) (equal opstr "l.mulh"))))
+                             (list 'fixed "rax"))
+                            ((and (fx= raw-idx 1) (fx= c2 115) (or (equal opstr "l.sdiv") (equal opstr "l.srem"))) 'scratch)
+                            ((and (fx= raw-idx 1) (fx= c2 117) (or (equal opstr "l.udiv") (equal opstr "l.urem"))) 'scratch)
+                            ((and (fx= raw-idx 1) (fx= c2 115) (or (equal opstr "l.shl") (equal opstr "l.shr") (equal opstr "l.sar")))
+                             (list 'fixed "rcx"))
+                            ((or (eq rk 'fp) (eq rk 'simd)) 'fp)
+                            (t 'any))))
                        ((or (eq rk 'fp) (eq rk 'simd)) 'fp)
                        (t 'any)))
                    (gidx1 (if (and call-p (not (and clo-call-p (fx= raw-idx 0)))
@@ -928,31 +939,32 @@
 ;; Build defs separating GPR vs FP return regs and checking raw arg0 for tied0
 (def xa-air-ra-bridge-build-defs (dvids idx vrep-m opstr target call-p ret-p tied0-ok x64-p gidx fidx acc)
   (if (null dvids)
-    (reverse acc)
+    (if (or (null acc) (null (cdr acc))) acc (reverse acc))
     (let* ((vid (car dvids))
            (rep0 (xa-air-ra-vrep-get vrep-m vid))
-           (rep (if (null rep0) "val" rep0))
-           (rk (xa-air-ra-rep-kind rep))
-           (trets (xa-air-ra-tgt-rets target))
-           (tfp (xa-air-ra-tgt-fp target))
-           (sdiv-p (or (equal opstr "l.sdiv") (equal opstr "l.udiv")))
-           (srem-p (or (equal opstr "l.srem") (equal opstr "l.urem")))
-           (mulh-p (or (equal opstr "l.mulh") (equal opstr "l.umulh")))
+           (rk (if (null rep0) 'val (xa-air-ra-rep-kind rep0)))
+           (cr-p (or call-p ret-p))
            (con
              (cond
-               ((and (fx= idx 0) x64-p sdiv-p) (list 'fixed "rax"))
-               ((and (fx= idx 0) x64-p (or srem-p mulh-p)) (list 'fixed "rdx"))
+               ((and (fx= idx 0) x64-p (not cr-p) (fx>= (len opstr) 6) (fx= (char-code-at opstr 0) 108) (fx= (char-code-at opstr 1) 46)
+                     (or (equal opstr "l.sdiv") (equal opstr "l.udiv")))
+                (list 'fixed "rax"))
+               ((and (fx= idx 0) x64-p (not cr-p) (fx>= (len opstr) 6) (fx= (char-code-at opstr 0) 108) (fx= (char-code-at opstr 1) 46)
+                     (or (equal opstr "l.srem") (equal opstr "l.urem") (equal opstr "l.mulh") (equal opstr "l.umulh")))
+                (list 'fixed "rdx"))
                ((and (fx= idx 0) tied0-ok) (list 'tied 0))
-               ((or call-p ret-p)
+               (cr-p
                 (cond
                   ((eq rk 'fp)
-                   (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp))) (list 'fixed (nth fidx tfp)) 'fp))
+                   (let ((tfp (xa-air-ra-tgt-fp target)))
+                     (if (and (fx< fidx 8) (fx< fidx (xa-list-len tfp))) (list 'fixed (nth fidx tfp)) 'fp)))
                   ((eq rk 'simd) 'fp)
-                  (t (if (fx< gidx (xa-list-len trets)) (list 'fixed (nth gidx trets)) 'any))))
+                  (t (let ((trets (xa-air-ra-tgt-rets target)))
+                       (if (fx< gidx (xa-list-len trets)) (list 'fixed (nth gidx trets)) 'any)))))
                ((or (eq rk 'fp) (eq rk 'simd)) 'fp)
                (t 'any)))
-           (gidx1 (if (and (or call-p ret-p) (not (eq rk 'fp)) (not (eq rk 'simd))) (fx+ gidx 1) gidx))
-           (fidx1 (if (and (or call-p ret-p) (eq rk 'fp)) (fx+ fidx 1) fidx)))
+           (gidx1 (if (and cr-p (not (eq rk 'fp)) (not (eq rk 'simd))) (fx+ gidx 1) gidx))
+           (fidx1 (if (and cr-p (eq rk 'fp)) (fx+ fidx 1) fidx)))
       (xa-air-ra-bridge-build-defs
         (cdr dvids) (fx+ idx 1) vrep-m opstr target call-p ret-p tied0-ok x64-p gidx1 fidx1
         (cons (xa-air-ra-mk-def vid con) acc)))))
@@ -1063,11 +1075,12 @@
 ;; Extracts successor block IDs and edge-copy lists from branch/switch target operands.
 (def xa-air-ra-bridge-blk-refs-loop (xs bmap bpvids vmap succs-acc ec-acc)
   (if (null xs)
-    (cons (reverse succs-acc) (reverse ec-acc))
+    (cons (if (or (null succs-acc) (null (cdr succs-acc))) succs-acc (reverse succs-acc))
+          (if (or (null ec-acc) (null (cdr ec-acc))) ec-acc (reverse ec-acc)))
     (let* ((it (car xs)) (t0 (if (pairp it) (car it) nil))
-           (bref (if (eq t0 'sw-arm) (nth 2 it) it)))
+           (bref (if (eq t0 'sw-arm) (car (cdr (cdr it))) it)))
       (if (and (pairp bref) (eq (car bref) 'blk-ref))
-        (let* ((bname (cadr bref)) (bargs (nth 2 bref)) (sbid (get bmap bname)))
+        (let* ((bname (car (cdr bref))) (bargs (car (cdr (cdr bref)))) (sbid (get bmap bname)))
           (if (null sbid)
             (xa-air-ra-bridge-blk-refs-loop (cdr xs) bmap bpvids vmap succs-acc ec-acc)
             (let* ((sparams (if (and (vecp bpvids) (fx< sbid (vec-len bpvids))) (vec-ref bpvids sbid) nil))
@@ -1263,7 +1276,7 @@
          (nblks (xa-air-v-nblks blocks))
          (valtbl (xa-air-fn-valtbl air-fn))
          (vars (xa-air-v-ordered-vars air-fn))
-         (vr (xa-air-ra-bridge-vregs-loop vars valtbl 0 (map) (map) nil))
+         (vr (xa-air-ra-bridge-vregs-v vars valtbl))
          (vmap (nth 0 vr))
          (vrep-m (nth 1 vr))
          (vregs (nth 2 vr))
