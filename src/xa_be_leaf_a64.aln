@@ -812,7 +812,7 @@
          ((not (null (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s)))
           (xa-be-a64-leaf-wwalk code preds (fx- p 1) (xa-be-a64-leaf-priv-off ins 'ldur-x 'ldr-x ra-s) sar-p w zin ra-s seen (fx- fuel 1)))
          ((and (eq op 'sbfm) (equal (nth 3 ins) 3) (equal (nth 4 ins) 63) (not sar-p) (xa-be-leaf-sar-ok-p w) (xa-be-a64-leaf-gpr-p (nth 2 ins))
-               (xa-be-a64-leaf-zwalk code preds (fx- p 1) (nth 2 ins) zin (map) 256))
+               (xa-be-a64-leaf-zwalk code preds (fx- p 1) (nth 2 ins) zin (map) (xa-be-leaf-walk-fuel code)))
           (xa-be-a64-leaf-wwalk code preds (fx- p 1) (nth 2 ins) t w zin ra-s seen (fx- fuel 1)))
          (sar-p nil)
          ((xa-be-x64-leaf-in-p op '(movz movn movk orr-bm orr-bm0)) (xa-be-leaf-w1-word-ok-p (xa-be-a64-leaf-imm-word code p cur nil) w))
@@ -937,7 +937,7 @@
   (and (pairp loc) (xa-be-x64-leaf-in-p (car loc) '(imm gpr mem)) (numberp (cdr loc))
        (or (not (eq (car loc) 'mem)) (fx< (cdr loc) 0))
        (xa-be-a64-leaf-gpr-p r)
-       (xa-be-a64-leaf-bwalk code preds p (cons 'gpr r) loc ra-s nil (map) 512)))
+       (xa-be-a64-leaf-bwalk code preds p (cons 'gpr r) loc ra-s nil (map) (xa-be-leaf-walk-fuel code))))
 
 ;; Backward CFG walk verifying that chain location cur holds bound location loc without intervening clobber.
 (def- xa-be-a64-leaf-bwalk (code preds p cur loc ra-s dirty seen fuel)
@@ -989,7 +989,7 @@
            (and w (xa-be-a64-leaf-gpr-p (nth 2 ins)) (xa-be-a64-leaf-gpr-p (nth 3 ins))
                 (xa-be-a64-leaf-bind-s-p code preds (fx- i 1) (nth 2 ins) (nth 2 tag) ra-s)
                 (xa-be-a64-leaf-bind-s-p code preds (fx- i 1) (nth 3 ins) (nth 3 tag) ra-s)
-                (xa-be-a64-leaf-wwalk code preds (fx- i 1) (nth 3 ins) nil w zin ra-s (map) 512)
+                (xa-be-a64-leaf-wwalk code preds (fx- i 1) (nth 3 ins) nil w zin ra-s (map) (xa-be-leaf-walk-fuel code))
                 (xa-be-a64-leaf-div-scan code preds (fx+ i 1) wits zin ra-s (put done nm t)))))
         (t (xa-be-a64-leaf-div-scan code preds (fx+ i 1) wits zin ra-s done))))))
 

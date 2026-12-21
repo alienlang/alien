@@ -1072,13 +1072,27 @@
     (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i)))))
       (if (or (equal op "l.store") (equal op "l.storex")) t (xa-air-sink-has-store-is iv (fx+ i 1) n)))))
 
-;; True when the dominator chain strictly between `tgt` and `src` spans `<= 2` hops, `<= 16` insts, and zero stores.
+;; True when terminator `tm` has a direct CFG edge to block name `bnm`.
+(def- xa-air-sink-direct-edge-p (tm (bnm str)) -> bool
+  (if (null tm) nil
+    (let ((as (xa-air-term-args tm)) (op (xa-air-opt-licm-opstr (xa-air-term-op tm))))
+      (cond
+        ((and (equal op "jump") (pairp as) (eq (xa-air-v-op-tag (car as)) 'blk-ref))
+         (equal (str (xa-air-v-op-arg1 (car as))) bnm))
+        ((and (equal op "br") (fx= (xa-list-len as) 3))
+         (or (and (eq (xa-air-v-op-tag (nth 1 as)) 'blk-ref) (equal (str (xa-air-v-op-arg1 (nth 1 as))) bnm))
+             (and (eq (xa-air-v-op-tag (nth 2 as)) 'blk-ref) (equal (str (xa-air-v-op-arg1 (nth 2 as))) bnm))))
+        (t nil)))))
+
+;; True when the dominator chain strictly between `tgt` and `src` spans `<= 2` direct guard hops, `<= 16` insts, and zero stores.
 (def- xa-air-sink-gap-small-p ((cur i64) (src i64) (blocks vec) idom (hops i64) (icnt i64))
   (cond
     ((fx= cur src) t)
     ((or (fx<= cur 0) (fx> hops 2) (fx> icnt 16)) nil)
     (t (let ((p (xa-air-opt-dp-idom-at (if (pairp idom) (cdr idom) idom) cur)))
-         (if (or (null p) (fx= p cur)) nil
+         (if (or (null p) (fx= p cur)
+                 (not (xa-air-sink-direct-edge-p (xa-air-blk-term (vec-ref blocks p)) (str (xa-air-blk-name (vec-ref blocks cur))))))
+           nil
            (let ((piv (if (fx= p src) nil (xa-air-blk-insts (vec-ref blocks p)))))
              (if (and (not (null piv)) (xa-air-sink-has-store-is piv 0 (vec-len piv))) nil
                (xa-air-sink-gap-small-p p src blocks idom (fx+ hops 1)
@@ -2005,7 +2019,7 @@
       (let* ((op (car cd)) (as (cdr cd)) (mv (xa-air-dsb-ge0-var op pol as)))
         (cond
           ((stringp mv)
-           (xa-air-dsb-edge-ge0-wl (list (cons mv 4)) def-m len-m fit-m span-m sub-m vt 32))
+           (xa-air-dsb-edge-ge0-wl (list (cons mv 8)) def-m len-m fit-m span-m sub-m vt 64))
           ((and (or (and pol (equal op "l.ult")) (and (not pol) (equal op "l.uge")))
                 (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var))
            (let* ((dm1 (get def-m (xa-air-v-op-arg1 (car as)))) (dst (xa-air-v-op-arg1 (cadr as))))
@@ -2087,15 +2101,10 @@
            (ult-hit (or (and ult-ub (xa-air-dsb-idx-ge0-p (xa-air-v-op-arg1 (car as)) def-m len-m fit-m span-m))
                         (and (null srw) (equal op "l.ult") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
                              (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
-                             (let* ((ix (xa-air-v-op-arg1 (car as))) (hl (xa-air-dsb-hi-len (xa-air-v-op-arg1 (cadr as)) def-m len-m))
-                                    (ub (if (pairp hl) (xa-air-dsb-ub-get ix def-m len-m span-m) nil)))
-                               (and (pairp hl) (pairp ub) (equal (car ub) (car hl)) (fx>= (cdr ub) (fx+ (cdr hl) 1))
-                                    (xa-air-dsb-idx-ge0-p ix def-m len-m fit-m span-m))))
-                        (and (null srw) (equal op "l.ult") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
-                             (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
-                             (let ((bl (xa-air-dsb-bpl-len (xa-air-v-op-arg1 (cadr as)) def-m len-m)))
-                               (and (pairp bl)
-                                    (xa-air-dsb-sub-base-ok-p (xa-air-v-op-arg1 (car as)) 0 (car bl) (fx+ (cdr bl) 1) def-m len-m fit-m span-m sub-m vt t0-m))))))
+                             (or (xa-air-dsb-ult-hi-ok-p (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (cadr as)) def-m len-m fit-m span-m)
+                                 (let ((bl (xa-air-dsb-bpl-len (xa-air-v-op-arg1 (cadr as)) def-m len-m)))
+                                   (and (pairp bl)
+                                        (xa-air-dsb-sub-base-ok-p (xa-air-v-op-arg1 (car as)) 0 (car bl) (fx+ (cdr bl) 1) def-m len-m fit-m span-m sub-m vt t0-m)))))))
            (le-hit (and (null srw) (not ult-ub) (or (equal op "l.le") (equal op "l.ule")) (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
                         (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
                         (xa-air-dsb-proved-p (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (cadr as)) def-m len-m fit-m span-m)))
@@ -2285,12 +2294,15 @@
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-dsb-has-len-p blks 0 nb))) fn
       (let* ((vt (xa-air-fn-valtbl fn)) (sc (xa-air-dsb-scan-blks blks 0 nb vt (map) (map) (map) (map))))
         (if (fx= (map-len (nth 1 sc)) 0) fn
-          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
+          (let* ((bi (xa-air-fn-blkidx fn))
+                 (has-ipa (not (null (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-ub"))))
+                 (len-m (if has-ipa (xa-air-dsb-canon-len-m blks nb bi (nth 1 sc)) (nth 1 sc)))
+                 (pri (xa-air-opt-blks-pri-iv blks bi))
                  (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
-                 (sd (xa-air-dsb-seed-entry fn blks (nth 0 sc) (nth 1 sc)))
+                 (sd (xa-air-dsb-seed-entry fn blks (nth 0 sc) len-m))
                  (em0 (put (map) 0 (cons (car sd) (map))))
-                 (ed (xa-air-dsb-rpo rpo blks bi preds-m idom pc (nth 0 sc) (nth 1 sc) (nth 2 sc) vt (nth 3 sc) (cdr sd) (map) em0 (map))))
+                 (ed (xa-air-dsb-rpo rpo blks bi preds-m idom pc (nth 0 sc) len-m (nth 2 sc) vt (nth 3 sc) (cdr sd) (map) em0 (map))))
             (if (fx= (map-len ed) 0) fn
               (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (xa-air-r2-apply-edits blks 0 nb ed nil))))))))))
 
