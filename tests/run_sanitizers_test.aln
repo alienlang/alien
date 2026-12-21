@@ -49,11 +49,11 @@
         (list "test_r79_vnode_admission" "0 mismatches")
         (list "test_wave3_amev_validation" "[PASS]")))
 
-;; The ml_mobile executor units plus the FP-environment test that drives them (docs/ALIEN-ML-MOBILE-DESIGN.md); the
+;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
 (def- mlm-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
-        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"))
+        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c"))
 
 ;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
 (def- mlm-isa ((feat str)) -> (list str) (!io !exec)
@@ -180,6 +180,14 @@
        (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs-ro,actors"
              "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_runtime_alien.aln"
              "--out-obj" (sh/path-join wd "mlm_rt_runtime_alien.o"))
+       nil nil 300))
+
+;; Compile job for the pure-Alien ml_mobile rt_fenv_test.o (shared across sanitizer tiers).
+(def- mlm-rt-fenv-spec ((wd str)) -> any !exec
+  (vec "ml_mobile rt_fenv_test.o build"
+       (list "build/alien" "--target" (dbm-host-target) "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+             "--lib-dir" "lib" "--file" "tests/ml_mobile/rt_fenv_test.aln"
+             "--out-obj" (sh/path-join wd "mlm_rt_fenv_test.o"))
        nil nil 300))
 
 ;; Compile job for the pure-Alien ml_mobile rt_runtime_state.o (shared across sanitizer tiers).
@@ -670,10 +678,11 @@
                                       (list (sh/path-join wd "mlm_rt_vision_e2e.o") (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-lm" "-o" (art wd t0 "ampk_rt_vision_e2e")))))))))
                               nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (sh/path-join wd "mlm_rt_fenv_test.o")
+                                                                                                  (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
-                                                                                                  "-o" (art wd t0 "ampk_fenv_test"))))))
+                                                                                                  "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
                          (link-specs wd t0 (touch-harnesses) nil)))))))))))))
                   (t (run-checks wd t0))))))))
@@ -688,7 +697,7 @@
 
 ;; Build every available tier, then run all checks in parallel; returns the failure count.
 (def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str))) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cbad (run-phase (cons (at-arena-leaves-spec wd) (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (cons (mlm-rt-vision-spec wd) (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil))))))))))))
+  (let ((cbad (run-phase (cons (at-arena-leaves-spec wd) (cons (dbm-host-codec-spec wd) (cons (mlm-rt-ffi-spec wd) (cons (mlm-rt-unit-spec wd) (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd) (cons (mlm-rt-fenv-spec wd) (cons (mlm-rt-vision-spec wd) (cons (mlm-rt-speech-spec wd) (tier-jobs wd tiers 'compile nil)))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

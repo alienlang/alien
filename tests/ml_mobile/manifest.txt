@@ -13,6 +13,7 @@ tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/kernels_harness.c kernels,size
 tests/ml_mobile/kernels_pack.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/fenv_test.c builds,size
+tests/ml_mobile/rt_fenv_test.aln builds,fmt,size
 tests/ml_mobile/dispatch_test.c builds,size
 tests/ml_mobile/guard_test.c builds,size
 tests/ml_mobile/rt_guard_common.aln builds,fmt,size
