@@ -379,8 +379,7 @@
          (alien-run (resolve-tool "ALIEN_RUN" (list "./build/alien-run" "build/alien-run")))
          (verifier (resolve-tool "ALIEN_IR_VERIFY" (list "./build/alien-ir-verify" "build/alien-ir-verify")))
          (cc (resolve-tool "CXX" (list "clang++" "g++" "c++")))
-         (ptxas (resolve-tool "PTXAS" (list "/data/repos/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas"
-                                            "/usr/local/cuda/bin/ptxas" "ptxas")))
+         (ptxas (resolve-tool "PTXAS" (list "/usr/local/cuda/bin/ptxas" "ptxas")))
          (dir (sh/mktemp-dir "m35_vlm_test")))
     ;; 1. Zero .cu/.cuh in ext/ml/vlm/ and zero nvcc in ext/ml/vlm/Makefile
     (let* ((fcu (sh/exec-timeout 30 nil (list "find" "ext/ml/vlm" "-name" "*.cu" "-o" "-name" "*.cuh") ""))
