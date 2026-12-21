@@ -1301,6 +1301,7 @@
          (out-txt (cat db-dir "/native_crc.txt"))
          (hc-obj (cat db-dir "/host_codec_native.o"))
          (leaf-obj (cat db-dir "/adm_core_leaf_s.o"))
+         (sleaf-obj (cat db-dir "/adm_store_leaf_s.o"))
          (nat-rc
            (if (null clang)
              (progn (print "[SKIP] AlienPic Studio v10 db_mobile native C11 shell smoke: clang not found") 0)
@@ -1314,7 +1315,12 @@
                              (list "build/alien" "--alien-s" "--target" tgt "-O2"
                                    "--file" "lib/db_mobile/adm_core_leaf_s.aln" "--out-obj" leaf-obj))
                            1))
-                    (c1 (if (= c0b 0)
+                    (c0c (if (= c0b 0)
+                           (run "Compile db_mobile Typed Alien-S adm_store_leaf_s.o"
+                             (list "build/alien" "--alien-s" "--target" tgt "-O2"
+                                   "--file" "lib/db_mobile/adm_store_leaf_s.aln" "--out-obj" sleaf-obj))
+                           1))
+                    (c1 (if (= c0c 0)
                           (run "Compile AlienPic Studio v10 db_mobile Native C11 shell smoke (UBSan-trap)"
                             (list clang "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
                                   "-fsanitize=undefined" "-fsanitize-trap=undefined" "-pthread"
@@ -1322,7 +1328,7 @@
                                   "examples/alienpic/studio/studio_db_v10_parity.c"
                                   "ext/db_mobile/core/adm_core.c"
                                   "ext/db_mobile/core/adm_store_posix.c"
-                                  hc-obj leaf-obj
+                                  hc-obj leaf-obj sleaf-obj
                                   "-o" bin))
                           1))
                     (r1 (if (= c1 0)
@@ -1331,7 +1337,7 @@
                               (progn (sh/write-atomic out-txt (at rr 1) 420) 0)
                               (progn (print-err (cat "[FAIL] studio_db_v10_parity rc=" (str (at rr 0)) ": " (at rr 2))) 1)))
                           1)))
-               (+ c0 (+ c0b (+ c1 r1))))))
+               (+ c0 (+ c0b (+ c0c (+ c1 r1)))))))
          (node-rc
            (cond
              ((null node)
