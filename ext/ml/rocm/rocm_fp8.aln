@@ -1,0 +1,122 @@
+;;; ext/ml/rocm/rocm_fp8.aln -- Pure-Alien bit-exact OCP <-> FNUZ FP8 codecs, IEEE F32 <-> BF16 RNE,
+;;; IEEE -Inf constants, and ROCm FP8 GEMM dtype/epilogue admission validation.
+;;; Compiles cleanly with `--caps none`.
+
+(module rocm_fp8
+  (export
+    FP32-NEG-INF FP16-NEG-INF BF16-NEG-INF
+    ocp-e4m3->fnuz-u8 fnuz-e4m3->ocp-u8
+    ocp-e5m2->fnuz-u8 fnuz-e5m2->ocp-u8
+    f32-bits->bf16-u16 bf16-u16->f32-bits
+    rocm-fp8-gemm-valid?)
+
+  ;; ---- IEEE -Inf bit-pattern constants ----
+
+  ;; IEEE binary32 -Inf bit pattern (0xFF800000).
+  (def FP32-NEG-INF () -> i64 4286578688)
+
+  ;; IEEE binary16 -Inf bit pattern (0xFC00).
+  (def FP16-NEG-INF () -> i64 64512)
+
+  ;; IEEE bfloat16 -Inf bit pattern (0xFF80).
+  (def BF16-NEG-INF () -> i64 65408)
+
+  ;; ---- Bit-exact OCP <-> FNUZ FP8 8-bit codecs ----
+
+  ;; Converts an OCP E4M3FN byte to CDNA3 E4M3FNUZ (0.5x value factor per operand; 2.0x alpha per transcoded operand, 4.0x when both A and B are transcoded).
+  ;; Maps +/-0 -> 0x00 and +/-NaN (0x7F/0xFF) -> 0x80; preserves all other bit patterns.
+  (def ocp-e4m3->fnuz-u8 ((b i64)) -> i64
+    (let* ((u (fxand b 255))
+           (mag (fxand u 127)))
+      (cond
+        ((fx= mag 0) 0)
+        ((fx= mag 127) 128)
+        (t u))))
+
+  ;; Converts a CDNA3 E4M3FNUZ byte to OCP E4M3FN (2.0x value factor).
+  ;; Maps FNUZ NaN (0x80) -> canonical OCP NaN (0x7F) and saturates FNUZ max (+/-0x7F) to +/-0x7E.
+  (def fnuz-e4m3->ocp-u8 ((b i64)) -> i64
+    (let* ((u (fxand b 255))
+           (mag (fxand u 127)))
+      (cond
+        ((fx= u 128) 127)
+        ((fx= mag 127) (fxor (fxand u 128) 126))
+        (t u))))
+
+  ;; Converts an OCP E5M2 byte to CDNA3 E5M2FNUZ (0.5x value factor, compensated by 2.0x alpha).
+  ;; Maps +/-0 -> 0x00 and Inf/NaN (exp == 31) -> 0x80; preserves all finite non-zero bit patterns.
+  (def ocp-e5m2->fnuz-u8 ((b i64)) -> i64
+    (let* ((u (fxand b 255))
+           (mag (fxand u 127)))
+      (cond
+        ((fx= mag 0) 0)
+        ((fx= (fxshr mag 2) 31) 128)
+        (t u))))
+
+  ;; Converts a CDNA3 E5M2FNUZ byte to OCP E5M2 (2.0x value factor).
+  ;; Maps FNUZ NaN (0x80) -> canonical OCP qNaN (0x7F) and saturates exp == 31 finite values to +/-0x7B.
+  (def fnuz-e5m2->ocp-u8 ((b i64)) -> i64
+    (let* ((u (fxand b 255))
+           (mag (fxand u 127)))
+      (cond
+        ((fx= u 128) 127)
+        ((fx= (fxshr mag 2) 31) (fxor (fxand u 128) 123))
+        (t u))))
+
+  ;; ---- IEEE F32 <-> BF16 bit-level codecs ----
+
+  ;; Rounds an IEEE binary32 bit pattern to BF16 u16 using round-to-nearest-even (canonical 0x7FFF NaN).
+  (def f32-bits->bf16-u16 ((bits i64)) -> i64
+    (let* ((u (fxand bits 4294967295))
+           (exp (fxand (fxshr u 23) 255))
+           (mant (fxand u 8388607)))
+      (if (and (fx= exp 255) (not (fx= mant 0)))
+        32767
+        (let* ((lsb (fxand (fxshr u 16) 1))
+               (rounded (fx+ u (fx+ 32767 lsb))))
+          (fxand (fxshr rounded 16) 65535)))))
+
+  ;; Widens a BF16 u16 bit pattern to an exact IEEE binary32 bit pattern (zero low 16 bits).
+  (def bf16-u16->f32-bits ((u16 i64)) -> i64
+    (fxshl (fxand u16 65535) 16))
+
+  ;; ---- FP8 GEMM dtype/epilogue admission validator ----
+
+  ;; Returns t iff dt is an OCP FP8 hipDataType (E4M3=28 or E5M2=29).
+  (def- ocp-fp8-dt? ((dt i64)) -> bool
+    (or (fx= dt 28) (fx= dt 29)))
+
+  ;; Returns t iff dt is a CDNA3 FNUZ FP8 hipDataType (E4M3_FNUZ=1000 or E5M2_FNUZ=1001).
+  (def- fnuz-fp8-dt? ((dt i64)) -> bool
+    (or (fx= dt 1000) (fx= dt 1001)))
+
+  ;; Returns t iff dt is any FP8 hipDataType (OCP or FNUZ).
+  (def- any-fp8-dt? ((dt i64)) -> bool
+    (or (ocp-fp8-dt? dt) (fnuz-fp8-dt? dt)))
+
+  ;; Returns t iff dt is an E5M2 FP8 hipDataType (OCP=29 or FNUZ=1001).
+  (def- e5m2-dt? ((dt i64)) -> bool
+    (or (fx= dt 29) (fx= dt 1001)))
+
+  ;; Returns t iff a-dt and b-dt form an admitted homogeneous FP8 pair (rejecting E5M2 x E5M2 and mixed families).
+  (def- fp8-pair-ok? ((a-dt i64) (b-dt i64)) -> bool
+    (and (or (and (ocp-fp8-dt? a-dt) (ocp-fp8-dt? b-dt))
+             (and (fnuz-fp8-dt? a-dt) (fnuz-fp8-dt? b-dt)))
+         (not (and (e5m2-dt? a-dt) (e5m2-dt? b-dt)))))
+
+  ;; Returns t iff alpha is finite and within the binary32 range (and <= FLT_MAX/4 on OCP->FNUZ transcode).
+  (def- fp8-alpha-ok? ((alpha f64) (transcode-ocp-to-fnuz bool)) -> bool
+    (if (not (f64= alpha alpha))
+      nil
+      (let ((amag (if (f64< alpha 0.0) (f64- 0.0 alpha) alpha))
+            (lim (if transcode-ocp-to-fnuz 8.5070586659632215e+37 3.4028234663852886e+38)))
+        (or (f64< amag lim) (f64= amag lim)))))
+
+  ;; Validates FP8 GEMM operand dtypes, bias dtype, epilogue code (0..5; rejects SILU 6/7), and alpha bound.
+  (def rocm-fp8-gemm-valid? ((a-dt i64) (b-dt i64) (bias-dt i64) (epi i64) (alpha f64)
+                             (transcode-ocp-to-fnuz bool)) -> bool
+    (and (fp8-pair-ok? a-dt b-dt)
+         (not (any-fp8-dt? bias-dt))
+         (fx>= epi 0)
+         (fx<= epi 5)
+         (fp8-alpha-ok? alpha transcode-ocp-to-fnuz))))
