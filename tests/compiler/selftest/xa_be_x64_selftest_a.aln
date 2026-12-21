@@ -373,7 +373,16 @@
                      (xa-be-x64-jit-rel32-safe-p (+ 134217728 2147483647) 134217728)
                      (not (xa-be-x64-jit-rel32-safe-p (+ 134217728 2147483648) 134217728))
                      (xa-be-x64-jit-rel32-safe-p (- (+ 134217728 33619968) 2147483648) 134217728)
-                     (not (xa-be-x64-jit-rel32-safe-p (- (+ 134217728 33619968) 2147483649) 134217728)))))
+                     (not (xa-be-x64-jit-rel32-safe-p (- (+ 134217728 33619968) 2147483649) 134217728))
+                     (let* ((l11 (list 148 11 1 2 2 11))
+                            (d17 (xa-be-x64-dedup-lea-r11 (list l11 (list 17 "rt_val_t" 2) l11)))
+                            (d180 (xa-be-x64-dedup-lea-r11 (list l11 (list 180 0 "rt_val_t") l11)))
+                            (f17 (nth 0 (xa-be-x64-jit-rw-loop d17 (list lcl ext 139637976727552) 0 (map) nil nil)))
+                            (f180 (nth 0 (xa-be-x64-jit-rw-loop d180 (list lcl ext 139637976727552) 0 (map) nil nil))))
+                       (and (equal d17 (list l11 (list 17 "rt_val_t" 2) l11))
+                            (equal d180 (list l11 (list 180 0 "rt_val_t") l11))
+                            (equal f17 (list l11 (list 4 11 4204096) (list 3 11 0 2) l11))
+                            (equal f180 (list l11 (list 4 11 4204096) (list 81 0 11 0) l11)))))))
     (if (and fuel-ok rw-ok)
       t
       (list 'fuel fuel-ok

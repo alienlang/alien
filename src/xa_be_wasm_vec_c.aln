@@ -1,0 +1,87 @@
+;;; src/xa_be_wasm_vec_c.aln -- Wasm32 SIMD128 fused load-splat (`v128.load32_splat` / `v128.load64_splat`) lowering.
+
+;; True when `ins0` (`l.load`/`l.loadx` `f32`/`f64`) and `ins1` (`v.broadcast` `(vec f32 4)`/`(vec f64 2)`) fuse into
+;; native Wasm32 SIMD128 `v128.load32_splat` / `v128.load64_splat` (`d0` single-use, non-shadow-rooted, non-slotted).
+(def xa-be-wasm-vpair-load-splat-p (ins0 ins1 uses srm slots)
+  (let ((op0 (str (xa-air-inst-op ins0))) (op1 (str (xa-air-inst-op ins1))))
+    (if (not (and (or (equal op0 "l.load") (equal op0 "l.loadx")) (equal op1 "v.broadcast"))) nil
+      (let* ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1))
+             (a1 (xa-air-inst-args ins1))
+             (src1 (if (and (pairp a1) (eq (xa-air-v-op-tag (car a1)) 'imm-type)) (nth 1 a1) (car a1)))
+             (d0 (if (and (pairp d0s) (null (cdr d0s))) (car d0s) nil))
+             (d1 (if (and (pairp d1s) (null (cdr d1s))) (car d1s) nil))
+             (d0nm (if (null d0) "" (xa-air-v-dst-name d0)))
+             (ety (if (null d0) "" (str (xa-air-v-param-type d0))))
+             (d1ty (if (null d1) nil (xa-air-v-param-type d1))))
+        (and (or (and (equal ety "f32") (equal d1ty '(vec "f32" 4)))
+                 (and (equal ety "f64") (equal d1ty '(vec "f64" 2))))
+             (pairp src1) (eq (xa-air-v-op-tag src1) 'var) (equal (xa-air-v-op-arg1 src1) d0nm)
+             (equal (get uses d0nm) 1) (null (get srm d0nm)) (null (get slots d0nm)))))))
+
+;; Lower address + memarg offset for fused `l.load` splat honoring `wasm-unchecked`, `mchk-skip`, `mchk-span`, and
+;; `xa-be-wasm-inline-mem-p` (matching `xa-be-wasm-emit-load-opt`), returning `(list bytes mc1 mo)`.
+(def- xa-be-wasm-splat-addr (base off (nb i64) bi ii fx mc acc)
+  (let ((key (fx+ (fx* bi 4294967296) ii)) (skip (get fx "mchk-skip")) (spans (get fx "mchk-span")))
+    (cond
+      ((get fx "wasm-unchecked")
+       (let ((r (xa-be-wasm-unchecked-addr-op base off fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-unchecked-moff-op off))))
+      ((and (not (null skip)) (not (null (get skip key))))
+       (let* ((k (xa-air-v-op-arg1 off)) (r (xa-be-wasm-unchecked-addr base k fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-unchecked-moff k))))
+      ((and (not (null spans)) (not (null (get spans key))))
+       (let* ((sp (get spans key)) (r (xa-be-wasm-span-addr base (car sp) (cdr sp) fx mc acc)))
+         (list (car r) (cdr r) (+ 4096 (- (xa-air-v-op-arg1 off) (car sp))))))
+      ((xa-be-wasm-inline-mem-p bi fx mc)
+       (let ((r (xa-be-wasm-addr-inline base off nb fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-moff off))))
+      (t
+       (let ((r (xa-be-wasm-addr-b base off nb fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-moff off)))))))
+
+;; Lower address + memarg offset for fused `l.loadx` splat honoring `wasm-unchecked`, `mchk-skip` (with index fold),
+;; `mchk-span`, and `xa-be-wasm-inline-mem-p` (matching `xa-be-wasm-emit-loadx-opt`), returning `(list bytes mc1 mo)`.
+(def- xa-be-wasm-splat-addrx (base idx sc off (nb i64) bi ii fx mc acc)
+  (let ((key (fx+ (fx* bi 4294967296) ii)) (skip (get fx "mchk-skip")) (spans (get fx "mchk-span")))
+    (cond
+      ((get fx "wasm-unchecked")
+       (let ((r (xa-be-wasm-unchecked-addrx-op base idx sc off fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-unchecked-moff-op off))))
+      ((and (not (null skip)) (not (null (get skip key))))
+       (let* ((fk (xa-be-wasm-unck-fold-idx idx sc (xa-air-v-op-arg1 off) fx))
+              (r (xa-be-wasm-unchecked-addrx base (car fk) sc (cdr fk) fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-unchecked-moff (cdr fk)))))
+      ((and (not (null spans)) (not (null (get spans key))))
+       (let* ((sp (get spans key)) (r (xa-be-wasm-span-addrx base idx sc (car sp) (cdr sp) fx mc acc)))
+         (list (car r) (cdr r) (+ 4096 (- (xa-air-v-op-arg1 off) (car sp))))))
+      ((xa-be-wasm-inline-mem-p bi fx mc)
+       (let ((r (xa-be-wasm-addrx-inline base idx sc off nb fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-moff off))))
+      (t
+       (let ((r (xa-be-wasm-addrx-b base idx sc off nb fx mc acc)))
+         (list (car r) (cdr r) (xa-be-wasm-moff off)))))))
+
+;; Emit fused Wasm32 SIMD128 `v128.load32_splat` (`0xfd 9`, align=2) or `v128.load64_splat` (`0xfd 10`, align=3),
+;; honoring `mchk-skip`/`mchk-span`/`wasm-unchecked`/`xa-be-wasm-inline-mem-p` at `(bi, ii)`.
+(def xa-be-wasm-emit-load-splat (ins0 ins1 bi ii fx mc acc)
+  (let* ((op0 (str (xa-air-inst-op ins0)))
+         (a0 (xa-air-inst-args ins0))
+         (d0 (car (xa-air-inst-dsts ins0)))
+         (d1 (car (xa-air-inst-dsts ins1)))
+         (ety (str (xa-air-v-param-type d0)))
+         (f64-p (equal ety "f64"))
+         (nb (if f64-p 8 4))
+         (sub-op (if f64-p 10 9))
+         (al (if f64-p 3 2))
+         (rest (if (and (pairp a0) (eq (xa-air-v-op-tag (car a0)) 'imm-type)) (cdr a0) a0))
+         (off
+           (cond
+             ((equal op0 "l.loadx")
+              (if (fx>= (xa-list-len rest) 4) (nth 3 rest) (list 'imm-i 0)))
+             ((fx>= (xa-list-len rest) 2) (nth 1 rest))
+             (t (list 'imm-i 0))))
+         (r (if (equal op0 "l.loadx")
+              (xa-be-wasm-splat-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) off nb bi ii fx mc acc)
+              (xa-be-wasm-splat-addr (nth 0 rest) off nb bi ii fx mc acc)))
+         (splat (xa-obj-wasm-uleb (nth 2 r) (xa-obj-wasm-uleb al (xa-obj-wasm-uleb sub-op (cons 253 (nth 0 r)))))))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name d1) 123 fx splat) (nth 1 r))))

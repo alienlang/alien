@@ -1381,10 +1381,6 @@
   (let ((hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0)))))
     (xa-air-opt-loop-sivs-loop hps 0 (vec-ref iv 0) (vec-ref lp 6) lp fx nil)))
 
-;; Try matching bounds/FFI index `i` over precomputed secondary IVs `sivs` (returns `(lin base sar)` or nil).
-(def xa-air-opt-loop-idx-siv-list (i lp sivs fx)
-  (if (null sivs) nil (xa-air-opt-loop-idx-siv-try i lp sivs fx)))
-
 ;; True when any non-header block of `lp` branches to a non-cold exit block outside `bset` (skip downward BCE on early-exit loops).
 (def xa-air-opt-loop-down-early-exit-p (bids h bset fx)
   (cond
@@ -1404,17 +1400,6 @@
        (and (numberp sid) (not (has bset sid))
             (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks sid)) "cold")))) t)
     (t (xa-air-opt-loop-succ-out-p (cdr refs) bset blkidx blocks))))
-
-;; Try each candidate secondary IV `(j pn pval dj rs)` in `sivs` via `xa-air-opt-loop-idx-one`.
-(def- xa-air-opt-loop-idx-siv-try (i lp sivs fx)
-  (if (null sivs)
-    nil
-    (let* ((sv (car sivs))
-           (miv (vec (nth 0 sv) (nth 1 sv) (nth 2 sv)))
-           (r (xa-air-opt-loop-idx-one i lp miv fx)))
-      (if (not (null r))
-        (list (nth 0 r) (list 'siv (nth 1 sv) (nth 1 r) (nth 0 sv) (nth 2 sv) (nth 3 sv) (nth 4 sv)) (nth 2 r))
-        (xa-air-opt-loop-idx-siv-try i lp (cdr sivs) fx)))))
 
 ;; Endpoint lo/hi lookup supporting both primary (`'x`/`'u`) and secondary (`('siv pname base-ux ...)`) IV bases.
 (def xa-air-opt-loop-ep-lo (base ep)
