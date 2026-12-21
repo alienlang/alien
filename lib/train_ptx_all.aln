@@ -1,0 +1,47 @@
+;;; lib/train_ptx_all.aln -- Pure-Alien PTX 7.8 (sm_80) & PTX 8.5 (sm_90a) Kernel Aggregators for AlienTrain.
+;;;
+;;; Aggregates all 57 zero-spill AlienTrain kernels into 4 PTX modules matching h100_cu_driver.c mod_id 1..4:
+;;;   mod1 (core):     30 sm_80 kernels (core + norm + loss_opt)
+;;;   mod2 (fa2):       9 sm_80 kernels (FA2 fwd d64/d128 + bwd preprocess/dkv/dq)
+;;;   mod3 (fp8):      11 sm_90a kernels (Hopper dynamic per-tensor FP8 quant/transpose/fused amax)
+;;;   mod4 (fa3_sm90):  7 sm_90a kernels (Hopper WGMMA probe + FA3 fwd/bwd d64/d128)
+
+(module train_ptx_all
+  (import train_ptx_core :as pcore)
+  (import train_ptx_norm :as pnorm)
+  (import train_ptx_loss_opt :as ploss)
+  (import train_ptx_fa2_fwd :as pfa2f)
+  (import train_ptx_fa2_bwd :as pfa2b)
+  (import train_ptx_fp8 :as pfp8)
+  (import train_ptx_fa3_sm90 :as pfa3)
+  (export train-core-ptx-str train-fa2-ptx-str train-fp8-ptx-str train-fa3-sm90-ptx-str)
+
+  (def- join-lines ((xs (list str))) -> str
+    (cat (string-join xs "\n") "\n"))
+
+  (def- sm80-hdr () -> (list str)
+    (list ".version 7.8" ".target sm_80" ".address_size 64" ""))
+
+  (def- sm90a-hdr () -> (list str)
+    (list ".version 8.5" ".target sm_90a" ".address_size 64" ""))
+
+  ;; Module 1: 30 sm_80 core, RMSNorm/RoPE/SwiGLU, loss/GRPO, and Flat AdamW kernels.
+  (def train-core-ptx-str () -> str
+    (join-lines (append (sm80-hdr)
+                        (append (pcore/emit-train-core-kernels)
+                                (append (pnorm/emit-train-norm-kernels)
+                                        (ploss/emit-train-loss-opt-kernels))))))
+
+  ;; Module 2: 9 sm_80 FlashAttention-2 forward & backward kernels.
+  (def train-fa2-ptx-str () -> str
+    (join-lines (append (sm80-hdr)
+                        (append (pfa2f/emit-train-fa2-fwd-kernels)
+                                (pfa2b/emit-train-fa2-bwd-kernels)))))
+
+  ;; Module 3: 11 sm_90a Hopper FP8 kernels.
+  (def train-fp8-ptx-str () -> str
+    (join-lines (append (sm90a-hdr) (pfp8/emit-train-fp8-kernels))))
+
+  ;; Module 4: 7 sm_90a Hopper WGMMA FA3 kernels + probe.
+  (def train-fa3-sm90-ptx-str () -> str
+    (join-lines (append (sm90a-hdr) (pfa3/emit-train-fa3-sm90-kernels)))))
