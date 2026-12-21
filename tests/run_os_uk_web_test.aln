@@ -1,0 +1,145 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_uk_web_test.aln -- Pure Typed Alien-S web unikernel: --verify-ir build and strict MIR gate, then live
+;;; /dev/kvm wire conformance (raw-frame probe through vhost-net and a TAP) in poll and halt modes with 1 and 4
+;;; vCPUs (multi-queue with eBPF flow steering, plus a load burst that must reach every vCPU), with the guest's own
+;;; drop/RST/retransmit counters cross-checked. The four live suites run in parallel, each in its own network
+;;; namespace with its own TAP and scratch files.
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_uk_web_test.aln [--require-kvm]
+;;; Runs inside a private user + network namespace (unshare -Urn); needs /dev/kvm, /dev/vhost-net, /dev/net/tun.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Value of `key=` in a whitespace-separated line, or -1 when absent or not a decimal.
+(def- field-int ((line str) (key str)) -> i64
+  (let* ((pat (cat " " key "="))
+         (padded (cat " " line))
+         (i (string-find padded pat 0)))
+    (if (< i 0) -1
+      (let* ((b (+ i (len pat)))
+             (e (string-find padded " " b))
+             (v (s/parse-uint (sub padded b (if (< e 0) (len padded) e)))))
+        (if (null v) -1 v)))))
+
+;; Lines of ls starting with prefix.
+(def- filter-prefix ((ls (list str)) (prefix str)) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((s/starts-with (car ls) prefix) (cons (car ls) (filter-prefix (cdr ls) prefix)))
+    (t (filter-prefix (cdr ls) prefix))))
+
+;; Sum of `key=` over lines (missing fields count as 0).
+(def- stat-sum ((ls (list str)) (key str) (acc i64)) -> i64
+  (if (null ls) acc
+    (stat-sum (cdr ls) key (+ acc (let ((v (field-int (car ls) key))) (if (< v 0) 0 v))))))
+
+;; True when every line reports at least `min` for `key`.
+(def- all-at-least ((ls (list str)) (key str) (min i64)) -> bool
+  (or (null ls) (and (>= (field-int (car ls) key) min) (all-at-least (cdr ls) key min))))
+
+;; True when the lines carry exactly the vCPU ids 0..n-1 in order.
+(def- vcpu-ids-p ((ls (list str)) (i i64) (n i64)) -> bool
+  (if (null ls) (= i n) (and (= (field-int (car ls) "vcpu") i) (vcpu-ids-p (cdr ls) (+ i 1) n))))
+
+;; Prints a check result and returns ok.
+(def- check ((name str) (ok bool) (why str)) -> bool !io
+  (print (if ok (cat "PASS " name) (cat "FAIL " name ": " why)))
+  ok)
+
+;; Shell body of one isolated live suite: own network namespace and TAP, VMM (60 s idle period shortened to 3 s
+;; so idle reclamation is testable), wait for UK_READY from every vCPU (distinct ids; fail after 10 s), raw-frame
+;; probe, then (multi-vCPU) a 64-connection x 200-request burst, VMM stop with
+;; its exit status folded in, and the VMM's UK_* records.
+(def- suite-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; "
+       "\"$1\" --kernel \"$2\" --entry-off \"$3\" --cpus \"$4\" --tap tap0 --ip 10.0.0.22 --port 18080 --mode \"$5\" "
+       "--idle-ms 3000 > \"$7\" & VP=$!; i=0; "
+       "while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$7\" 2>/dev/null | sort -u | wc -l) -lt \"$4\" ]; do i=$((i+1)); "
+       "[ $i -gt 400 ] && { kill $VP; echo NO_READY; exit 8; }; "
+       "sleep 0.025; done; "
+       "\"$6\" tap0 10.0.0.22 18080; R=$?; "
+       "if [ \"$4\" -gt 1 ]; then LOADGEN_HOST=10.0.0.22 \"$8\" w8 18080 64 200 || R=1; fi; "
+       "kill $VP; wait $VP || R=1; cat \"$7\"; exit $R"))
+
+;; run-parallel job vector `#(id argv env cwd timeout-secs)` of the suite (mode, cpus).
+(def- suite-job ((work str) (mode str) (cpus i64)) -> any !fs-ro
+  (vec (cat mode "-" (str cpus) "v")
+       (list "unshare" "-n" "/bin/sh" "-c" (suite-script) "sh" (cat work "/uk_vmm") (cat work "/uk_guest.bin")
+             (s/trim (read-file (cat work "/uk_guest.entry"))) (str cpus) mode (cat work "/uk_wire_probe")
+             (cat work "/vmm-" mode "-" (str cpus) ".out") (cat work "/loadgen"))
+       nil nil 300))
+
+;; Checks one suite result `#(id rc stdout stderr ms)`: every probe check passes, the guest counted the expected
+;; drops, RSTs, 400s, retransmissions and (halt) HLTs, and each vCPU reported ready and its counters exactly once
+;; and served burst traffic (the probe itself sends under 60 requests in total, so 400 per vCPU needs the burst).
+(def- suite-ok ((res any) (cpus i64) (mode str)) -> bool !io
+  (let* ((tag (at res 0))
+         (out (cat (at res 2) (at res 3)))
+         (ls (s/split-lines out))
+         (stats (filter-prefix ls "UK_STATS"))
+         (sum (let ((h (filter-prefix ls "WIRE-PROBE"))) (if (null h) "" (car h)))))
+    (print (string-join (filter-prefix ls "FAIL") "\n"))
+    (and (check (cat tag "/probe") (and (= (at res 1) 0) (= (field-int sum "fail") 0) (>= (field-int sum "pass") 76))
+                (cat "rc=" (str (at res 1)) " " sum (if (s/contains out "NO_READY") " (no UK_READY)" "")))
+         (check (cat tag "/one-record-per-vcpu") (and (vcpu-ids-p stats 0 cpus) (= (length (filter-prefix ls "UK_READY")) cpus))
+                (cat (str (length stats)) " stats, " (str (length (filter-prefix ls "UK_READY"))) " ready"))
+         (check (cat tag "/burst-reached-every-vcpu") (or (= cpus 1) (all-at-least stats "http" 400))
+                "a vCPU served fewer than 400 requests")
+         (check (cat tag "/guest-checksum-drops") (>= (stat-sum stats "drop_csum" 0) 2) "drop_csum < 2")
+         (check (cat tag "/guest-ip-drops") (>= (stat-sum stats "drop_ip" 0) 6) "drop_ip < 6")
+         (check (cat tag "/guest-eth-drops") (>= (stat-sum stats "drop_eth" 0) 1) "drop_eth < 1")
+         (check (cat tag "/guest-rst-sent") (>= (stat-sum stats "rst_tx" 0) 4) "rst_tx < 4")
+         (check (cat tag "/guest-400s") (>= (stat-sum stats "http_bad" 0) 14) "http_bad < 14")
+         (check (cat tag "/guest-retransmit") (>= (stat-sum stats "retx" 0) 1) "retx < 1")
+         (check (cat tag "/guest-halts") (or (not (equal mode "halt")) (> (stat-sum stats "halts" 0) 0))
+                "no HLT in halt mode"))))
+
+;; All four suite results in order.
+(def- suites-ok ((rs (list any)) (specs (list any))) -> bool !io
+  (if (null rs) t
+    (let ((ok (suite-ok (car rs) (nth 1 (car specs)) (nth 0 (car specs)))))
+      (and (suites-ok (cdr rs) (cdr specs)) ok))))
+
+;; Build (guest under --verify-ir, VMM, load generator, probe), strict MIR verification, then the parallel suites.
+(def- run-all ((work str)) -> bool (!fs-ro !fs !exec !io !actors !try)
+  (let* ((b (sh/exec-timeout 900 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_web_build.aln" work) nil))
+         (p (sh/exec-timeout 600 nil (list (sh/which "go") "build" "-o" (cat work "/uk_wire_probe")
+                                           "bench/alien_os/uk_web/uk_wire_probe.go") nil))
+         (img (if (sh/file-p (cat work "/uk_guest.bin")) (sh/file-size (cat work "/uk_guest.bin")) 0))
+         (v (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-priv-isa" "--target"
+                                           "x86-64-none" "--air-file" (cat work "/uk_guest.mir")) nil))
+         (specs (list (list "poll" 1) (list "halt" 1) (list "poll" 4) (list "halt" 4))))
+    (and (check "build/guest-vmm-loadgen" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
+         (check "build/probe" (= (at p 0) 0) (at p 2))
+         (check "build/image-under-64KiB" (and (> img 0) (< img 65536)) (str img))
+         (check "build/no-c-in-guest" (not (s/contains (read-file (cat work "/uk_guest.aln")) "#include")) "C in guest")
+         (check "build/strict-mir" (and (= (at v 0) 0) (s/starts-with (at v 1) "IR-VERIFY PASS (")
+                                        (>= (field-int (at v 1) "mir_fns") 80))
+                (cat (at v 1) (at v 2)))
+         (suites-ok (sh/run-parallel 4 (list (suite-job work "poll" 1) (suite-job work "halt" 1)
+                                             (suite-job work "poll" 4) (suite-job work "halt" 4)))
+                    specs))))
+
+;; Prints the verdict of a finished run.
+(def- verdict ((ok bool)) -> i64 !io
+  (if ok (progn (print "UK-WEB-TEST PASS") 0) (progn (print "UK-WEB-TEST FAIL") 1)))
+
+;; Entry: skip without KVM/vhost/TAP (fail with --require-kvm), else re-exec inside unshare -Urn and test.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (require (and (pairp args) (equal (car args) "--require-kvm")))
+         (have (and (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")
+                    (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip"))))
+    (cond
+      ((not have)
+       (print "[SKIP] uk_web: /dev/kvm, /dev/vhost-net, /dev/net/tun, go, gcc, unshare or ip unavailable")
+       (if require 1 0))
+      ((equal (sh/getenv "UK_WEB_IN_NS") "1") (verdict (sh/with-temp-dir "uk-web-test" run-all)))
+      (t
+       (let ((r (sh/exec-timeout 1800 (list (cons "UK_WEB_IN_NS" "1"))
+                  (list (sh/which "unshare") "-Urn" "build/alien-run" "--lib-dir" "lib" "tests/run_os_uk_web_test.aln")
+                  nil)))
+         (print (at r 1))
+         (if (> (len (at r 2)) 0) (print-err (at r 2)))
+         (if (and (= (at r 0) 0) (s/contains (at r 1) "UK-WEB-TEST PASS")) 0 1))))))

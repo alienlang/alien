@@ -12,13 +12,28 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+// serverPgid is the process group of a server started by bench mode (0 when none); fatal kills it so no
+// server process outlives a failed run.
+var serverPgid int
+
+// fatal prints a message, stops any bench-mode server group and exits with status 1.
+func fatal(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, format, args...)
+	if serverPgid > 0 {
+		_ = syscall.Kill(-serverPgid, syscall.SIGKILL)
+	}
+	os.Exit(1)
+}
 
 func mustAtoi(s string) int {
 	v, err := strconv.Atoi(s)
@@ -34,7 +49,7 @@ func readHTTPResp(rd *bufio.Reader, bodyBuf *[]byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(statusLine, "HTTP/1.1 200") {
+	if !strings.HasPrefix(statusLine, "HTTP/1.1 200 ") {
 		return nil, fmt.Errorf("bad status: %q", statusLine)
 	}
 	cl := -1
@@ -112,14 +127,33 @@ func makeReqPath(mode string, idx int) string {
 	}
 }
 
-func runHTTP(mode string, port, clients, reqsPerClient int) {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+// benchHost is the server address: 127.0.0.1 unless LOADGEN_HOST names another IPv4 host (for example a
+// TAP-attached unikernel guest or a veth peer).
+func benchHost() string {
+	if h := os.Getenv("LOADGEN_HOST"); h != "" {
+		return h
+	}
+	return "127.0.0.1"
+}
+
+// hostHeader is the Host header authority: LOADGEN_HOST_HEADER when set (so requests carry identical bytes
+// whatever address is dialed), else "<benchHost>:<port>".
+func hostHeader(port int) string {
+	if h := os.Getenv("LOADGEN_HOST_HEADER"); h != "" {
+		return h
+	}
+	return net.JoinHostPort(benchHost(), strconv.Itoa(port))
+}
+
+// runHTTP drives one closed-loop keep-alive workload. When srvPid > 0, the server's CPU time is sampled at
+// the same barriers as the throughput clock and reported as srv_cpu_ms.
+func runHTTP(mode string, port, clients, reqsPerClient, srvPid int) string {
+	addr := net.JoinHostPort(benchHost(), strconv.Itoa(port))
 	conns := make([]net.Conn, clients)
 	for i := 0; i < clients; i++ {
 		c, err := net.DialTimeout("tcp", addr, 5*time.Second)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "dial err: %v\n", err)
-			os.Exit(1)
+			fatal("dial err: %v\n", err)
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
@@ -134,17 +168,16 @@ func runHTTP(mode string, port, clients, reqsPerClient int) {
 
 	// Warmup across first connection
 	{
+		_ = conns[0].SetDeadline(time.Now().Add(30 * time.Second))
 		rd := bufio.NewReaderSize(conns[0], 32768)
 		bb := make([]byte, 32768)
 		for i := 0; i < 64; i++ {
-			wire := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: keep-alive\r\n\r\n", makeReqPath(mode, i), port)
+			wire := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", makeReqPath(mode, i), hostHeader(port))
 			if _, err := conns[0].Write([]byte(wire)); err != nil {
-				fmt.Fprintf(os.Stderr, "warmup write err: %v\n", err)
-				os.Exit(1)
+				fatal("warmup write err: %v\n", err)
 			}
 			if _, err := readHTTPResp(rd, &bb); err != nil {
-				fmt.Fprintf(os.Stderr, "warmup read err: %v\n", err)
-				os.Exit(1)
+				fatal("warmup read err: %v\n", err)
 			}
 		}
 	}
@@ -152,7 +185,13 @@ func runHTTP(mode string, port, clients, reqsPerClient int) {
 	total := clients * reqsPerClient
 	lats := make([]int64, total)
 	sums := make([]uint64, clients)
+	osums := make([]uint64, clients)
 	var wg sync.WaitGroup
+	cpuStart := selfCPUms()
+	srvStart := 0.0
+	if srvPid > 0 {
+		srvStart = procCPUms(srvPid)
+	}
 	start := time.Now()
 
 	for c := 0; c < clients; c++ {
@@ -164,40 +203,52 @@ func runHTTP(mode string, port, clients, reqsPerClient int) {
 			rd := bufio.NewReaderSize(conn, 32768)
 			bb := make([]byte, 32768)
 			base := cid * reqsPerClient
-			var localSum uint64
+			var localSum, localOrd uint64
 			for r := 0; r < reqsPerClient; r++ {
 				idx := base + r
-				wire := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: keep-alive\r\n\r\n", makeReqPath(mode, idx), port)
+				wire := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n", makeReqPath(mode, idx), hostHeader(port))
 				t0 := time.Now()
 				if _, err := conn.Write([]byte(wire)); err != nil {
-					fmt.Fprintf(os.Stderr, "write err: %v\n", err)
-					os.Exit(1)
+					fatal("write err: %v\n", err)
 				}
 				body, err := readHTTPResp(rd, &bb)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "read err: %v\n", err)
-					os.Exit(1)
+					fatal("read err: %v\n", err)
 				}
 				lats[idx] = time.Since(t0).Nanoseconds()
 				h := fnv.New64a()
 				h.Write(body)
 				localSum += h.Sum64()
+				// Order-binding digest: each body hash is tied to its global request index.
+				localOrd += h.Sum64() * (2*uint64(idx) + 1)
 			}
 			sums[cid] = localSum
+			osums[cid] = localOrd
 		}(c)
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
-	var checksum uint64
-	for _, s := range sums {
+	lgCPU := selfCPUms() - cpuStart
+	srvCPU := 0.0
+	if srvPid > 0 {
+		srvCPU = procCPUms(srvPid) - srvStart
+	}
+	var checksum, ordsum uint64
+	for i, s := range sums {
 		checksum += s
+		ordsum += osums[i]
 	}
 	sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
 	p50 := float64(lats[total/2]) / 1000.0
 	p99 := float64(lats[(total*99)/100]) / 1000.0
 	rps := float64(total) / elapsed.Seconds()
-	fmt.Printf("mode=%s total=%d rps=%.1f p50_us=%.1f p99_us=%.1f elapsed_ms=%.2f checksum=%x\n",
-		mode, total, rps, p50, p99, float64(elapsed.Nanoseconds())/1e6, checksum)
+	line := fmt.Sprintf("mode=%s total=%d rps=%.1f p50_us=%.1f p99_us=%.1f elapsed_ms=%.2f checksum=%x p95_us=%.1f p999_us=%.1f lg_cpu_ms=%.1f ordered_checksum=%x",
+		mode, total, rps, p50, p99, float64(elapsed.Nanoseconds())/1e6, checksum,
+		float64(lats[(total*95)/100])/1000.0, float64(lats[(total*999)/1000])/1000.0, lgCPU, ordsum)
+	if srvPid > 0 {
+		line += fmt.Sprintf(" srv_cpu_ms=%.1f", srvCPU)
+	}
+	return line
 }
 
 func makeAlnrReqFrame(sid uint32, svcID uint32, schemaHash uint64, val int64) []byte {
@@ -221,13 +272,12 @@ func makeAlnrReqFrame(sid uint32, svcID uint32, schemaHash uint64, val int64) []
 }
 
 func runAlnr(port, clients, reqsPerClient int, svcID uint32, schemaHash uint64) {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := net.JoinHostPort(benchHost(), strconv.Itoa(port))
 	conns := make([]net.Conn, clients)
 	for i := 0; i < clients; i++ {
 		c, err := net.DialTimeout("tcp", addr, 5*time.Second)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "alnr dial err: %v\n", err)
-			os.Exit(1)
+			fatal("alnr dial err: %v\n", err)
 		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
@@ -263,34 +313,28 @@ func runAlnr(port, clients, reqsPerClient int, svcID uint32, schemaHash uint64) 
 				fr := makeAlnrReqFrame(sid, svcID, schemaHash, int64(idx))
 				t0 := time.Now()
 				if _, err := conn.Write(fr); err != nil {
-					fmt.Fprintf(os.Stderr, "alnr write err: %v\n", err)
-					os.Exit(1)
+					fatal("alnr write err: %v\n", err)
 				}
 				if _, err := io.ReadFull(rd, hdr); err != nil {
-					fmt.Fprintf(os.Stderr, "alnr hdr err: %v\n", err)
-					os.Exit(1)
+					fatal("alnr hdr err: %v\n", err)
 				}
 				plen := int(binary.LittleEndian.Uint32(hdr[12:16]))
 				if plen < 22 || plen > 4*1024*1024 {
-					fmt.Fprintf(os.Stderr, "alnr invalid resp plen=%d\n", plen)
-					os.Exit(1)
+					fatal("alnr invalid resp plen=%d\n", plen)
 				}
 				if plen > len(plBuf) {
 					plBuf = make([]byte, plen)
 				}
 				if _, err := io.ReadFull(rd, plBuf[:plen]); err != nil {
-					fmt.Fprintf(os.Stderr, "alnr pl err: %v\n", err)
-					os.Exit(1)
+					fatal("alnr pl err: %v\n", err)
 				}
 				lats[idx] = time.Since(t0).Nanoseconds()
 				if hdr[5] != 2 || plen < 22 {
-					fmt.Fprintf(os.Stderr, "alnr bad resp kind=%d plen=%d\n", hdr[5], plen)
-					os.Exit(1)
+					fatal("alnr bad resp kind=%d plen=%d\n", hdr[5], plen)
 				}
 				val := int64(binary.LittleEndian.Uint64(plBuf[14:22]))
 				if val != int64(idx)*3+7 {
-					fmt.Fprintf(os.Stderr, "alnr wrong result idx=%d got=%d\n", idx, val)
-					os.Exit(1)
+					fatal("alnr wrong result idx=%d got=%d\n", idx, val)
 				}
 				localSum += uint64(val)
 			}
@@ -311,16 +355,199 @@ func runAlnr(port, clients, reqsPerClient int, svcID uint32, schemaHash uint64) 
 		total, rps, p50, p99, float64(elapsed.Nanoseconds())/1e6, checksum)
 }
 
+// selfCPUms is this process's user + system CPU time in milliseconds (client-side cost of the run).
+func selfCPUms() float64 {
+	var ru syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &ru) != nil {
+		return -1
+	}
+	return float64(ru.Utime.Nano()+ru.Stime.Nano()) / 1e6
+}
+
+// procCPUms is the user + system CPU time (ms) of process pid (all its threads, including in-process kernel
+// worker threads such as vhost tasks) plus every direct child process (Node.js cluster workers).
+func procCPUms(pid int) float64 {
+	tick := 100.0
+	total := 0.0
+	add := func(statPath string) {
+		b, err := os.ReadFile(statPath)
+		i := bytes.LastIndexByte(b, ')')
+		if err != nil || i < 0 {
+			return
+		}
+		f := strings.Fields(string(b[i+1:]))
+		if len(f) > 12 {
+			u, _ := strconv.ParseFloat(f[11], 64)
+			st, _ := strconv.ParseFloat(f[12], 64)
+			total += (u + st) * 1000.0 / tick
+		}
+	}
+	add(fmt.Sprintf("/proc/%d/stat", pid))
+	for _, c := range childPids(pid) {
+		add(fmt.Sprintf("/proc/%d/stat", c))
+	}
+	return total
+}
+
+// childPids lists the direct children of pid.
+func childPids(pid int) []int {
+	var out []int
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		c, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", c))
+		i := bytes.LastIndexByte(b, ')')
+		if err != nil || i < 0 {
+			continue
+		}
+		f := strings.Fields(string(b[i+1:]))
+		if len(f) > 1 && f[1] == strconv.Itoa(pid) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// procHWMkb sums VmHWM (KiB) over pid and its direct children.
+func procHWMkb(pid int) int {
+	total := 0
+	for _, p := range append([]int{pid}, childPids(pid)...) {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", p))
+		if err != nil {
+			continue
+		}
+		for _, ln := range strings.Split(string(b), "\n") {
+			if f := strings.Fields(ln); len(f) >= 2 && f[0] == "VmHWM:" {
+				kb, _ := strconv.Atoi(f[1])
+				total += kb
+			}
+		}
+	}
+	return total
+}
+
+// waitFirst200 polls GET path until HTTP 200 (1 ms connect timeout, 50 us between attempts, 10 s budget) and
+// returns the elapsed time since t0 in microseconds.
+func waitFirst200(port int, path string, t0 time.Time) float64 {
+	addr := net.JoinHostPort(benchHost(), strconv.Itoa(port))
+	wire := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, hostHeader(port))
+	bb := make([]byte, 32768)
+	for time.Since(t0) < 10*time.Second {
+		c, err := net.DialTimeout("tcp", addr, time.Millisecond)
+		if err == nil {
+			_ = c.SetDeadline(time.Now().Add(time.Second))
+			if _, err = c.Write([]byte(wire)); err == nil {
+				if _, err = readHTTPResp(bufio.NewReader(c), &bb); err == nil {
+					c.Close()
+					return float64(time.Since(t0).Nanoseconds()) / 1e3
+				}
+			}
+			c.Close()
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+	fatal("bench: no HTTP 200 within 10 s\n")
+	return 0
+}
+
+// runBench spawns the server command, measures spawn-to-first-complete-HTTP-200 response, runs one HTTP workload
+// (server CPU sampled at the throughput clock's barriers), and reports the server process tree's summed VmHWM; the
+// server's UK_* stdout lines are relayed after it stops, and a server that exits early fails the run.
+func runBench(mode string, port, clients, reqs int, path string, argv []string) {
+	// Leading --env=K=V arguments set the server's environment directly (no env(1) exec hop).
+	env := os.Environ()
+	for len(argv) > 0 && strings.HasPrefix(argv[0], "--env=") {
+		env = append(env, strings.TrimPrefix(argv[0], "--env="))
+		argv = argv[1:]
+	}
+	if len(argv) == 0 {
+		fmt.Fprintf(os.Stderr, "bench: missing server command\n")
+		os.Exit(2)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = env
+	cmd.Stderr = os.Stderr
+	// Own process group (so stop signals reach every server process) and parent-death kill.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true}
+	// os/exec copies the server's stdout into srvOut; WaitDelay bounds how long Wait drains it after exit.
+	var srvOut bytes.Buffer
+	cmd.Stdout = &srvOut
+	cmd.WaitDelay = 2 * time.Second
+	t0 := time.Now()
+	if err := cmd.Start(); err != nil {
+		fatal("bench: start: %v\n", err)
+	}
+	serverPgid = cmd.Process.Pid
+	exited := make(chan error, 1)
+	f200 := waitFirst200(port, path, t0)
+	line := runHTTP(mode, port, clients, reqs, cmd.Process.Pid)
+	hwm := procHWMkb(cmd.Process.Pid)
+	// The leader is not reaped yet, so a server that died during the run is still visible as a zombie.
+	if st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid)); err != nil ||
+		strings.HasPrefix(strings.TrimSpace(string(st[bytes.LastIndexByte(st, ')')+1:])), "Z") {
+		fatal("bench: server exited during the run\n")
+	}
+	go func() { exited <- cmd.Wait() }()
+	pgid := cmd.Process.Pid
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	var werr error
+	select {
+	case werr = <-exited:
+	case <-time.After(10 * time.Second):
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+		}
+		fatal("bench: server ignored SIGTERM for 10 s\n")
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL) // reap any straggler that kept the group alive
+	// A clean stop is exit 0 or death by our SIGTERM; anything else is a server failure.
+	if ee, ok := werr.(*exec.ExitError); ok {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); !ok || !(ws.Signaled() && ws.Signal() == syscall.SIGTERM) {
+			fatal("bench: server stopped abnormally: %v\n", werr)
+		}
+	} else if werr != nil {
+		fatal("bench: server wait: %v\n", werr)
+	}
+	for _, ln := range strings.Split(srvOut.String(), "\n") {
+		if strings.HasPrefix(ln, "UK_") {
+			fmt.Println(ln)
+		}
+	}
+	fmt.Printf("%s first200_us=%.1f srv_hwm_kb=%d\n", line, f200, hwm)
+}
+
 func main() {
 	if os.Getenv("GOMAXPROCS") == "" && runtime.NumCPU() > 8 {
 		runtime.GOMAXPROCS(8)
 	}
 	if len(os.Args) < 5 {
-		fmt.Fprintf(os.Stderr, "Usage: loadgen <w1|w3|w4|w8> <port> <clients> <reqs_per_client> [svc_id schema_hash]\n")
+		fmt.Fprintf(os.Stderr, "Usage: loadgen <w1|w3|w4|w8> <port> <clients> <reqs_per_client> [svc_id schema_hash]\n"+
+			"       loadgen bench <w1|w4|w8> <port> <clients> <reqs> <ready-path> [--env=K=V...] <server-cmd> [args...]\n")
 		os.Exit(2)
 	}
 	mode := os.Args[1]
+	if mode == "bench" {
+		if len(os.Args) >= 6 && (mustAtoi(os.Args[4]) <= 0 || mustAtoi(os.Args[5]) <= 0) {
+			fmt.Fprintf(os.Stderr, "bench: clients and reqs must be positive\n")
+			os.Exit(2)
+		}
+		if len(os.Args) < 8 {
+			fmt.Fprintf(os.Stderr, "Usage: loadgen bench <w1|w4|w8> <port> <clients> <reqs> <ready-path> [--env=K=V...] <server-cmd> [args...]\n")
+			os.Exit(2)
+		}
+		runBench(os.Args[2], mustAtoi(os.Args[3]), mustAtoi(os.Args[4]), mustAtoi(os.Args[5]), os.Args[6], os.Args[7:])
+		return
+	}
 	port := mustAtoi(os.Args[2])
+	if mustAtoi(os.Args[3]) <= 0 || mustAtoi(os.Args[4]) <= 0 {
+		fmt.Fprintf(os.Stderr, "clients and reqs_per_client must be positive\n")
+		os.Exit(2)
+	}
 	clients := mustAtoi(os.Args[3])
 	reqs := mustAtoi(os.Args[4])
 	if mode == "w3" {
@@ -328,6 +555,6 @@ func main() {
 		sh, _ := strconv.ParseUint(os.Args[6], 10, 64)
 		runAlnr(port, clients, reqs, uint32(svcID), sh)
 	} else {
-		runHTTP(mode, port, clients, reqs)
+		fmt.Println(runHTTP(mode, port, clients, reqs, 0))
 	}
 }

@@ -1,0 +1,723 @@
+;;; Passive-open TCP (RFC 9293) of the pure Typed Alien-S web unikernel: hashed connection table with free stack,
+;;; SYN/SYN-ACK handshake with MSS option and keyed ISNs, full checksum validation, segment acceptability against
+;;; RCV.NXT/RCV.WND before any state change, RFC 5961 RST/SYN/ACK hardening (challenge ACKs, ACK lower bound),
+;;; SND.WL1/WL2 window updates, in-order reassembly into a per-connection request buffer (out-of-order segments
+;;; are dropped with an immediate ACK), a per-connection response stream (retransmission source) with an SND.MAX
+;;; high-water mark, RFC 6298 RTT/RTO with Karn's rule, RFC 5681 slow start / congestion avoidance with byte
+;;; counting, zero-window persist probes, FIN in both directions (LAST_ACK, FIN_WAIT_1/2, CLOSING, TIME_WAIT with
+;;; RFC 1337 RST protection) and idle / orphaned FIN_WAIT_2 reclamation.
+
+;; Connection table and per-connection helpers.
+(def uk-conn-src () -> list
+  '(;; Signed 32-bit sequence-space difference a - b.
+    (def sdiff ((a i64) (b i64)) -> i64
+      (return (sar (shl (- a b) 32) 32)))
+
+    ;; a + b in 32-bit sequence space.
+    (def sadd ((a i64) (b i64)) -> i64
+      (return (bit-and (+ a b) 4294967295)))
+
+    ;; Hash bucket (0..1023) of a peer (IPv4 address, port) pair.
+    (def conn_bucket ((pip i64) (pport i64)) -> i64
+      (let ((h i64 (* (bit-xor pip (shl pport 32)) -7046029254386353131)))
+        (return (shr (bit-xor h (shr h 29)) 54))))
+
+    ;; Offset of the live connection record for (pip, pport), or -1.
+    (def conn_find ((q (slice u8)) (pip i64) (pport i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((i i64 (load-u16 q (+ K-HASH (shl (call-leaf conn_bucket pip pport) 1))))
+            (n i64 0))
+        (while (and (> i 0) (< n K-NCONN))
+          (if (> i K-NCONN) (return (at q -1)))
+          (let ((c i64 (+ K-CONN (* (- i 1) K-CS))))
+            (if (and (= (load-u64 q (+ c K-CF-PIP)) pip) (= (load-u64 q (+ c K-CF-PPORT)) pport))
+              (return c))
+            (set! i (load-u64 q (+ c K-CF-NEXT))))
+          (set! n (+ n 1)))
+        (return -1)))
+
+    ;; Takes a free record, links it at the head of its bucket and zeroes its header; returns its offset or -1.
+    (def conn_new ((q (slice u8 mut)) (pip i64) (pport i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((nfree i64 (load-u64 q K-H-CFREE)))
+        (if (or (<= nfree 0) (> nfree K-NCONN)) (progn (cnt! q K-S-CFULL) (return -1)))
+        (set! nfree (- nfree 1))
+        (put-u64! q K-H-CFREE nfree)
+        (let* ((i i64 (load-u16 q (+ K-CFREES (shl nfree 1))))
+               (c i64 (+ K-CONN (* i K-CS)))
+               (b i64 (call-leaf conn_bucket pip pport))
+               (bo i64 (+ K-HASH (shl b 1)))
+               (k i64 0))
+          (if (>= i K-NCONN) (return (at q -1)))
+          (win! q c K-CS)
+          (while (< k K-CF-HDR)
+            (put-u64! q (+ c k) 0)
+            (set! k (+ k 8)))
+          (put-u64! q (+ c K-CF-PIP) pip)
+          (put-u64! q (+ c K-CF-PPORT) pport)
+          (put-u64! q (+ c K-CF-BKT) b)
+          (put-u64! q (+ c K-CF-IDX) i)
+          (put-u64! q (+ c K-CF-NEXT) (load-u16 q bo))
+          (put-u16! q bo (+ i 1))
+          (cnt! q K-S-OPEN)
+          (return c))))
+
+    ;; Unlinks record `c` from its bucket chain and returns it to the free stack.
+    (def conn_free ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((idx i64 (+ (load-u64 q (+ c K-CF-IDX)) 1))
+             (bo i64 (+ K-HASH (shl (bit-and (load-u64 q (+ c K-CF-BKT)) K-HMASK) 1)))
+             (cur i64 (load-u16 q bo))
+             (nfree i64 (load-u64 q K-H-CFREE)))
+        (if (or (< idx 1) (> idx K-NCONN) (>= nfree K-NCONN) (!= c (+ K-CONN (* (- idx 1) K-CS))))
+          (return (at q -1)))
+        (if (= cur idx)
+          (put-u16! q bo (load-u64 q (+ c K-CF-NEXT)))
+          (let ((n i64 0))
+            (while (and (> cur 0) (< n K-NCONN))
+              (if (> cur K-NCONN) (return (at q -1)))
+              (let* ((p i64 (+ K-CONN (* (- cur 1) K-CS)))
+                     (nx i64 (load-u64 q (+ p K-CF-NEXT))))
+                (if (= nx idx)
+                  (progn (put-u64! q (+ p K-CF-NEXT) (load-u64 q (+ c K-CF-NEXT))) (break)))
+                (set! cur nx))
+              (set! n (+ n 1)))))
+        (put-u64! q (+ c K-CF-ST) K-ST-FREE)
+        (put-u16! q (+ K-CFREES (shl nfree 1)) (- idx 1))
+        (put-u64! q K-H-CFREE (+ nfree 1))
+        (cnt! q K-S-CLOSE)
+        (return 0)))
+
+    ;; RFC 6528-style ISN: a keyed mix of the 4-tuple plus a ~2.7 us TSC clock component.
+    (def isn_gen ((q (slice u8)) (pip i64) (pport i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let* ((k i64 (load-u64 q K-H-ISN))
+             (h i64 (* (bit-xor (bit-xor pip (shl pport 32)) k) -4658895280553007687)))
+        (set! h (* (bit-xor h (shr h 31)) -7723592293110705685))
+        (set! h (bit-xor h (shr h 30)))
+        (return (bit-and (+ h (shr (x64-rdtsc) 12)) 4294967295))))
+
+    ;; Receive window: free space of the request buffer (0..K-CF-RXCAP).
+    (def rcv_wnd ((q (slice u8)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((w i64 (- K-CF-RXCAP (load-u64 q (+ c K-CF-RXLEN)))))
+        (return (if (< w 0) 0 w))))
+
+    ;; RFC 9293 3.10.7.4 segment acceptability of SEG.SEQ/SEG.LEN against RCV.NXT and RCV.WND (1 or 0).
+    (def seq_ok ((q (slice u8)) (c i64) (seq i64) (slen i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((rnxt i64 (load-u64 q (+ c K-CF-RNXT)))
+             (wnd i64 (call-leaf rcv_wnd q c))
+             (d i64 (call-leaf sdiff seq rnxt)))
+        (if (= slen 0)
+          (return (if (= wnd 0) (if (= d 0) 1 0) (if (and (>= d 0) (< d wnd)) 1 0))))
+        (if (= wnd 0) (return 0))
+        (if (and (>= d 0) (< d wnd)) (return 1))
+        (let ((e i64 (+ d (- slen 1))))
+          (return (if (and (>= e 0) (< e wnd)) 1 0)))))
+
+    ;; RFC 6298 RTO from SRTT/RTTVAR (TSC cycles), clamped to [K-RTO-MIN-MS, K-RTO-MAX-MS].
+    (def rto_calc ((q (slice u8)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((tick i64 (load-u64 q K-H-TICK))
+             (r i64 (+ (load-u64 q (+ c K-CF-SRTT)) (shl (load-u64 q (+ c K-CF-RTTVAR)) 2))))
+        (if (< r (* K-RTO-MIN-MS tick)) (set! r (* K-RTO-MIN-MS tick)))
+        (if (> r (* K-RTO-MAX-MS tick)) (set! r (* K-RTO-MAX-MS tick)))
+        (return r)))
+
+    ;; Folds one RTT sample (cycles) into SRTT/RTTVAR (alpha 1/8, beta 1/4) and refreshes the base RTO.
+    (def rtt_sample ((q (slice u8 mut)) (c i64) (r i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((srtt i64 (load-u64 q (+ c K-CF-SRTT)))
+            (var i64 (load-u64 q (+ c K-CF-RTTVAR))))
+        (if (= srtt 0)
+          (progn (set! srtt r) (set! var (shr r 1)))
+          (let ((dv i64 (if (> srtt r) (- srtt r) (- r srtt))))
+            (set! var (+ (- var (shr var 2)) (shr dv 2)))
+            (set! srtt (+ (- srtt (shr srtt 3)) (shr r 3)))))
+        (put-u64! q (+ c K-CF-SRTT) srtt)
+        (put-u64! q (+ c K-CF-RTTVAR) var)
+        (put-u64! q (+ c K-CF-RTOCYC) (call-leaf rto_calc q c))
+        (return 0)))))
+
+;; Output path: response stream segmentation, FIN and pure ACKs.
+(def uk-tcp-out-src () -> list
+  '(;; Sends pending response bytes within min(peer window, cwnd) as MSS segments, then FIN once a close was
+    ;; requested, every byte is sent and the window has room; tracks SND.MAX, times one segment for RTT (Karn) and
+    ;; arms the RTO (also the persist timer). Returns the number of segments framed.
+    (def tcp_output ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((st i64 (load-u64 q (+ c K-CF-ST)))
+             (una i64 (load-u64 q (+ c K-CF-SUNA)))
+             (nxt i64 (load-u64 q (+ c K-CF-SNXT)))
+             (smax i64 (load-u64 q (+ c K-CF-SMAX)))
+             (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (mss i64 (load-u64 q (+ c K-CF-MSS)))
+             (finb i64 (if (= (bit-and fl K-FL-FINSENT) 0) 0 1))
+             (inflight i64 (call-leaf sdiff nxt una))
+             (sent i64 (- inflight finb))
+             (wnd i64 (load-u64 q (+ c K-CF-SWND)))
+             (cw i64 (load-u64 q (+ c K-CF-CWND)))
+             (segs i64 0))
+        (if (and (!= st K-ST-ESTAB) (!= st K-ST-FINWAIT1) (!= st K-ST-CLOSING) (!= st K-ST-LASTACK))
+          (return 0))
+        (if (< cw wnd) (set! wnd cw))
+        (if (or (< sent 0) (> sent txlen)) (return (at q -1)))
+        (while (and (< sent txlen) (< inflight wnd) (= finb 0))
+          (let ((n i64 (- txlen sent)))
+            (if (> n mss) (set! n mss))
+            (if (> n (- wnd inflight)) (set! n (- wnd inflight)))
+            (if (!= (call-leaf tcp_emit q c (bit-or (shl (if (= (+ sent n) txlen) (bit-or K-TF-ACK K-TF-PSH) K-TF-ACK) 32) nxt)
+                               sent n)
+                    0)
+              (progn (put-u64! q K-H-TXBLK 1) (break)))
+            (if (and (= (load-u64 q (+ c K-CF-RTTTS)) 0) (>= (call-leaf sdiff nxt smax) 0))
+              (progn
+                (put-u64! q (+ c K-CF-RTTSEQ) (call-leaf sadd nxt n))
+                (put-u64! q (+ c K-CF-RTTTS) (load-u64 q K-H-NOW))))
+            (set! nxt (call-leaf sadd nxt n))
+            (set! sent (+ sent n))
+            (set! inflight (+ inflight n))
+            (set! segs (+ segs 1))))
+        (if (and (!= (bit-and fl K-FL-CLOSEREQ) 0) (= finb 0) (= sent txlen) (< inflight wnd))
+          (if (!= (call-leaf tcp_emit q c (bit-or (shl (bit-or K-TF-FIN K-TF-ACK) 32) nxt) 0 0) 0)
+            (put-u64! q K-H-TXBLK 1)
+            (progn
+              (if (= (bit-and fl K-FL-FINEVER) 0)
+                (progn
+                  (put-u64! q (+ c K-CF-FINSEQ) nxt)
+                  (if (= st K-ST-ESTAB)
+                    (put-u64! q (+ c K-CF-ST) (if (= (bit-and fl K-FL-PEERFIN) 0) K-ST-FINWAIT1 K-ST-LASTACK)))))
+              (put-u64! q (+ c K-CF-FLAGS) (bit-or fl (bit-or K-FL-FINSENT K-FL-FINEVER)))
+              (set! nxt (call-leaf sadd nxt 1))
+              (set! segs (+ segs 1)))))
+        (put-u64! q (+ c K-CF-SNXT) nxt)
+        (if (> (call-leaf sdiff nxt smax) 0) (put-u64! q (+ c K-CF-SMAX) nxt))
+        ;; Leaving persist: the persist backoff is dropped (the loss RTO saved on entry is restored) and a fresh
+        ;; loss timer starts. A new flight after nothing was outstanding also starts a fresh timer, keeping a
+        ;; backed-off RTO (Karn).
+        (if (and (> segs 0) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PERSIST) 0))
+          (progn
+            (put-u64! q (+ c K-CF-FLAGS) (bit-and (load-u64 q (+ c K-CF-FLAGS)) (bit-not K-FL-PERSIST)))
+            (put-u64! q (+ c K-CF-RTOCYC) (load-u64 q (+ c K-CF-LOSSRTO)))
+            (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC)))))
+          (if (and (> segs 0) (= smax una))
+            (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC))))))
+        ;; RTO doubles as the persist timer when a zero window blocks unsent bytes or a pending FIN.
+        (if (and (= (load-u64 q (+ c K-CF-RTO)) 0)
+                 (or (> segs 0) (< sent txlen)
+                     (and (!= (bit-and fl K-FL-CLOSEREQ) 0) (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-FINSENT) 0))))
+          (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC)))))
+        (return segs)))
+
+    ;; Frames a pure ACK (also the challenge ACK of RFC 5961) at SND.MAX, the next new sequence number (after a
+    ;; go-back-N rewind SND.NXT lags behind what the peer has already seen).
+    (def tcp_ack_now ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (return (call-leaf tcp_emit q c (bit-or (shl K-TF-ACK 32) (load-u64 q (+ c K-CF-SMAX))) 0 0)))
+
+    ;; Drops `n` acknowledged bytes from the front of the response stream (offset bump, no copy).
+    (def tx_consume ((q (slice u8 mut)) (c i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+            (off i64 (load-u64 q (+ c K-CF-TXOFF))))
+        (if (or (< n 0) (> n txlen)) (return (at q -1)))
+        (put-u64! q (+ c K-CF-TXLEN) (- txlen n))
+        (put-u64! q (+ c K-CF-TXOFF) (if (= n txlen) 0 (+ off n)))
+        (return 0)))
+
+    ;; Absolute offset where `need` more response bytes can be appended (compacting the unacknowledged bytes to
+    ;; the buffer front only when the tail is too short: at most K-CF-TXCAP bytes per response), or -2 without room.
+    (def tx_reserve ((q (slice u8 mut)) (c i64) (need i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+            (off i64 (load-u64 q (+ c K-CF-TXOFF)))
+            (b i64 (+ c K-CF-TXB)))
+        (if (or (< need 0) (> (+ txlen need) K-CF-TXCAP)) (return -2))
+        (if (> (+ (+ off txlen) need) K-CF-TXCAP)
+          (progn
+            (if (> txlen 0) (call-leaf copy_fwd q b (+ b off) txlen))
+            (put-u64! q (+ c K-CF-TXOFF) 0)
+            (set! off 0)))
+        (return (+ (+ b off) txlen))))
+
+    ;; Commits response bytes appended at the reservation: TXLEN becomes `end - (TXB + TXOFF)`.
+    (def tx_commit ((q (slice u8 mut)) (c i64) (end i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((n i64 (- end (+ (+ c K-CF-TXB) (load-u64 q (+ c K-CF-TXOFF))))))
+        (if (or (< n 0) (> n K-CF-TXCAP)) (return (at q -1)))
+        (put-u64! q (+ c K-CF-TXLEN) n)
+        (return n)))
+
+    ;; After the TX ring filled up (K-H-TXBLK), resumes output on every sending connection of the fixed
+    ;; 256-entry table once at least 32 descriptors are free again; returns the segments framed.
+    (def tcp_resume ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (< (call-leaf tx_reclaim q) 32) (return 0))
+      (put-u64! q K-H-TXBLK 0)
+      (let ((i i64 0)
+            (segs i64 0))
+        (while (< i K-NCONN)
+          (let* ((c i64 (+ K-CONN (* i K-CS)))
+                 (st i64 (load-u64 q (+ c K-CF-ST))))
+            (if (or (= st K-ST-ESTAB) (= st K-ST-FINWAIT1) (= st K-ST-CLOSING) (= st K-ST-LASTACK))
+              (set! segs (+ segs (call-leaf tcp_output q c)))))
+          (set! i (+ i 1)))
+        (return segs)))))
+
+;; ACK processing and timers.
+(def uk-tcp-ack-src () -> list
+  '(;; Processes SEG.ACK / SEG.WND of an acceptable segment: RFC 5961 bounds (above SND.MAX or below
+    ;; SND.UNA - MAX.SND.WND: ACK and drop), SND.WL1/WL2-ordered window update, then new data acknowledged:
+    ;; stream consumption, RTT sample, RTO reset, cwnd growth, and FIN-acknowledged transitions.
+    ;; Returns 0, -1 (send an ACK and drop the segment) or 2 when the connection was freed.
+    (def tcp_ack_in ((q (slice u8 mut)) (c i64) (ack i64) (seq i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((una i64 (load-u64 q (+ c K-CF-SUNA)))
+             (maxw i64 (load-u64 q (+ c K-CF-MAXWND)))
+             (wnd i64 (load-u64 q K-P-D))
+             (d i64 (call-leaf sdiff ack una)))
+        (if (> (call-leaf sdiff ack (load-u64 q (+ c K-CF-SMAX))) 0) (return -1))
+        (if (< d (- 0 maxw)) (return -1))
+        (let ((wl1 i64 (load-u64 q (+ c K-CF-WL1))))
+          (if (and (>= d 0)
+                   (or (< (call-leaf sdiff wl1 seq) 0)
+                       (and (= wl1 seq) (<= (call-leaf sdiff (load-u64 q (+ c K-CF-WL2)) ack) 0))))
+            (progn
+              (put-u64! q (+ c K-CF-SWND) wnd)
+              (put-u64! q (+ c K-CF-WL1) seq)
+              (put-u64! q (+ c K-CF-WL2) ack)
+              (if (> wnd maxw) (put-u64! q (+ c K-CF-MAXWND) wnd)))))
+        (if (<= d 0) (return 0))
+        (return (call-leaf tcp_ack_new q c ack d))))
+
+    ;; New data acknowledged (`d` > 0 bytes of sequence space up to `ack`).
+    (def tcp_ack_new ((q (slice u8 mut)) (c i64) (ack i64) (d i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (fin-acked i64 (if (and (!= (bit-and fl K-FL-FINEVER) 0)
+                                     (> (call-leaf sdiff ack (load-u64 q (+ c K-CF-FINSEQ))) 0)) 1 0))
+             (dacked i64 (- d fin-acked))
+             (mss i64 (load-u64 q (+ c K-CF-MSS)))
+             (cw i64 (load-u64 q (+ c K-CF-CWND)))
+             (now i64 (load-u64 q K-H-NOW)))
+        (call-leaf tx_consume q c dacked)
+        (put-u64! q (+ c K-CF-SUNA) ack)
+        (if (and (!= (bit-and fl K-FL-INLOSS) 0) (>= (call-leaf sdiff ack (load-u64 q (+ c K-CF-RECOVER))) 0))
+          (progn
+            (set! fl (bit-and fl (bit-not K-FL-INLOSS)))
+            (put-u64! q (+ c K-CF-FLAGS) fl)))
+        (if (> (call-leaf sdiff ack (load-u64 q (+ c K-CF-SNXT))) 0) (put-u64! q (+ c K-CF-SNXT) ack))
+        ;; A fresh RTT sample recomputes the RTO; otherwise a backed-off RTO is kept (Karn's rule, RFC 6298 5.5).
+        (if (and (!= (load-u64 q (+ c K-CF-RTTTS)) 0) (>= (call-leaf sdiff ack (load-u64 q (+ c K-CF-RTTSEQ))) 0))
+          (progn
+            (call-leaf rtt_sample q c (- now (load-u64 q (+ c K-CF-RTTTS))))
+            (put-u64! q (+ c K-CF-RTTTS) 0)))
+        (put-u64! q (+ c K-CF-RETRY) 0)
+        (put-u64! q (+ c K-CF-RTO) (if (= ack (load-u64 q (+ c K-CF-SMAX))) 0 (+ now (load-u64 q (+ c K-CF-RTOCYC)))))
+        ;; RFC 5681 with byte counting (RFC 3465, L = 1 MSS): slow start below ssthresh, else +1 MSS per cwnd acked.
+        (if (< cw (load-u64 q (+ c K-CF-SSTH)))
+          (set! cw (+ cw (if (> dacked mss) mss dacked)))
+          (let ((acc i64 (+ (load-u64 q (+ c K-CF-CAACC)) dacked)))
+            (if (>= acc cw) (progn (set! acc (- acc cw)) (set! cw (+ cw mss))))
+            (put-u64! q (+ c K-CF-CAACC) acc)))
+        (put-u64! q (+ c K-CF-CWND) (if (> cw K-RWND) K-RWND cw))
+        (if (= fin-acked 1)
+          (let ((st i64 (load-u64 q (+ c K-CF-ST))))
+            (put-u64! q (+ c K-CF-FLAGS) (bit-or fl K-FL-FINSENT))
+            (if (= st K-ST-LASTACK) (progn (call-leaf conn_free q c) (return 2)))
+            (if (= st K-ST-FINWAIT1) (put-u64! q (+ c K-CF-ST) K-ST-FINWAIT2))
+            (if (= st K-ST-CLOSING)
+              (progn
+                (put-u64! q (+ c K-CF-ST) K-ST-TIMEWAIT)
+                (put-u64! q (+ c K-CF-TW) (+ now (* K-TW-MS (load-u64 q K-H-TICK))))))))
+        (return 0)))))
+
+;; Retransmission, persist and connection timers.
+(def uk-tcp-timer-src () -> list
+  '(;; RTO expiry for record `c`. SYN_RCVD resends SYN-ACK. A zero window with unsent bytes sends a persist probe
+    ;; (an ACK at SND.UNA - 1 that elicits the peer's current window, never counted toward abort). Otherwise
+    ;; with nothing in flight the send is retried without counting a loss. Otherwise go-back-N from SND.UNA
+    ;; (SND.MAX and the FIN sequence are kept), ssthresh = max(flight / 2, 2 MSS) once per loss episode,
+    ;; cwnd = 1 MSS, exponential backoff, Karn's rule; aborts with RST after K-MAXRETRY tries.
+    (def tcp_rto_fire ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((st i64 (load-u64 q (+ c K-CF-ST)))
+             (tick i64 (load-u64 q K-H-TICK))
+             (rc i64 (* 2 (load-u64 q (+ c K-CF-RTOCYC))))
+             (una i64 (load-u64 q (+ c K-CF-SUNA)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (mss i64 (load-u64 q (+ c K-CF-MSS)))
+             (pending i64 (if (or (> (load-u64 q (+ c K-CF-TXLEN)) 0) (!= (bit-and fl K-FL-CLOSEREQ) 0)) 1 0))
+             ;; Persist: a zero window with nothing in flight (SND.NXT == SND.UNA, also right after a go-back-N
+             ;; rewind) and bytes or a FIN still to send.
+             (persist i64 (if (and (= (load-u64 q (+ c K-CF-SNXT)) una) (= (load-u64 q (+ c K-CF-SWND)) 0) (= pending 1)
+                                   (!= st K-ST-SYNRCVD))
+                            1 0))
+             (outstanding i64 (call-leaf sdiff (load-u64 q (+ c K-CF-SMAX)) una)))
+        (put-u64! q (+ c K-CF-RTTTS) 0)
+        (if (= persist 1)
+          (progn
+            ;; Entering persist saves the loss RTO; probes back off on their own copy of the timer.
+            (if (= (bit-and fl K-FL-PERSIST) 0) (put-u64! q (+ c K-CF-LOSSRTO) (load-u64 q (+ c K-CF-RTOCYC))))
+            (if (> rc (* K-RTO-MAX-MS tick)) (set! rc (* K-RTO-MAX-MS tick)))
+            (put-u64! q (+ c K-CF-RTOCYC) rc)
+            (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) rc))
+            (put-u64! q (+ c K-CF-FLAGS) (bit-or fl K-FL-PERSIST))
+            (return (call-leaf tcp_emit q c (bit-or (shl K-TF-ACK 32) (call-leaf sadd una 4294967295)) 0 0))))
+        (if (and (= outstanding 0) (!= st K-ST-SYNRCVD))
+          ;; Nothing in flight (for example the TX ring was full when the window reopened): retry the send on a
+          ;; fresh timer without counting a loss.
+          (progn
+            (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) (load-u64 q (+ c K-CF-RTOCYC))))
+            (return (call-leaf tcp_output q c))))
+        (let ((tries i64 (+ (load-u64 q (+ c K-CF-RETRY)) 1)))
+          (if (> rc (* K-RTO-MAX-MS tick)) (set! rc (* K-RTO-MAX-MS tick)))
+          (put-u64! q (+ c K-CF-RTOCYC) rc)
+          (put-u64! q (+ c K-CF-RTO) (+ (load-u64 q K-H-NOW) rc))
+          (if (> tries K-MAXRETRY)
+            (progn
+              (call-leaf tcp_emit q c (bit-or (shl K-TF-RST 32) (load-u64 q (+ c K-CF-SMAX))) 0 0)
+              (cnt! q K-S-RSTTX)
+              (return (call-leaf conn_free q c))))
+          (cnt! q K-S-RETX)
+          (put-u64! q (+ c K-CF-RETRY) tries))
+        (if (= st K-ST-SYNRCVD)
+          (return (call-leaf tcp_emit q c (bit-or (shl (bit-or K-TF-SYN K-TF-ACK) 32) (load-u64 q (+ c K-CF-ISS))) 0 0)))
+        ;; ssthresh from the data actually outstanding, set once per loss episode (RFC 5681 3.1): an episode starts
+        ;; at a timeout outside one (K-FL-INLOSS clear), records SND.MAX, and ends when an ACK reaches it.
+        (if (= (bit-and fl K-FL-INLOSS) 0)
+          (let ((half i64 (shr outstanding 1)))
+            (put-u64! q (+ c K-CF-SSTH) (if (< half (* 2 mss)) (* 2 mss) half))
+            (put-u64! q (+ c K-CF-RECOVER) (load-u64 q (+ c K-CF-SMAX)))
+            (set! fl (bit-or fl K-FL-INLOSS))))
+        (put-u64! q (+ c K-CF-SNXT) una)
+        (put-u64! q (+ c K-CF-FLAGS) (bit-and fl (bit-not (bit-or K-FL-FINSENT K-FL-PERSIST))))
+        (put-u64! q (+ c K-CF-CWND) mss)
+        (put-u64! q (+ c K-CF-CAACC) 0)
+        (return (call-leaf tcp_output q c))))
+
+    ;; One timer step for record `c` at `now`: TIME_WAIT expiry, orphaned FIN_WAIT_2, abort of a connection whose
+    ;; output stayed stuck for the idle period (K-BP-IDLEMS, default K-IDLE-MS), RTO, and graceful close of an idle
+    ;; ESTABLISHED connection with nothing in flight. Returns 1 if fired.
+    (def tcp_timer_one ((q (slice u8 mut)) (c i64) (now i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((st i64 (load-u64 q (+ c K-CF-ST)))
+             (rto i64 (load-u64 q (+ c K-CF-RTO)))
+             (ims i64 (if (> (load-u64 q K-BP-IDLEMS) 0) (load-u64 q K-BP-IDLEMS) K-IDLE-MS))
+             (idle i64 (if (> (- now (load-u64 q (+ c K-CF-LASTRX))) (* ims (load-u64 q K-H-TICK))) 1 0))
+             (quiet i64 (if (and (= st K-ST-ESTAB) (= (load-u64 q (+ c K-CF-TXLEN)) 0)
+                                 (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0)) 1 0)))
+        (if (= st K-ST-FREE) (return 0))
+        (if (= st K-ST-TIMEWAIT)
+          (progn (if (> now (load-u64 q (+ c K-CF-TW))) (call-leaf conn_free q c)) (return 0)))
+        (if (and (= idle 1) (= st K-ST-FINWAIT2)) (progn (call-leaf conn_free q c) (return 0)))
+        ;; No acceptable segment for the idle period while output is stuck (persist, pending FIN, closing
+        ;; states): abort so a silent zero-window peer cannot hold the slot forever.
+        (if (and (= idle 1) (= quiet 0) (!= st K-ST-SYNRCVD))
+          (progn
+            (call-leaf tcp_emit q c (bit-or (shl K-TF-RST 32) (load-u64 q (+ c K-CF-SMAX))) 0 0)
+            (cnt! q K-S-RSTTX)
+            (call-leaf conn_free q c)
+            (return 1)))
+        (if (and (!= rto 0) (> now rto)) (progn (call-leaf tcp_rto_fire q c) (return 1)))
+        (if (and (= idle 1) (= st K-ST-ESTAB) (= (load-u64 q (+ c K-CF-TXLEN)) 0)
+                 (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0))
+          (progn
+            (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ))
+            (put-u64! q (+ c K-CF-RXLEN) 0)
+            ;; The idle-initiated close gets a fresh idle period for its FIN handshake (RTO retries first).
+            (put-u64! q (+ c K-CF-LASTRX) now)
+            (call-leaf tcp_output q c)
+            (return 1)))
+        (return 0)))
+
+    ;; Scans the (fixed, 256-entry) connection table for due timers about every 10 ms; returns timers fired.
+    (def tcp_timers ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((now i64 (load-u64 q K-H-NOW))
+            (i i64 0)
+            (fired i64 0))
+        (cnt! q K-S-TSCAN)
+        (while (< i K-NCONN)
+          (set! fired (+ fired (call-leaf tcp_timer_one q (+ K-CONN (* i K-CS)) now)))
+          (set! i (+ i 1)))
+        (return fired)))))
+
+;; Handshake and receive helpers.
+(def uk-tcp-rx-src () -> list
+  '(;; Peer MSS from the SYN options at q[o, o+n) (536 when absent), within [K-MINMSS, K-MSS] (a floor like
+    ;; Linux tcp_min_snd_mss, so a tiny offer cannot explode one response into thousands of frames).
+    (def tcp_opt_mss ((q (slice u8)) (o i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< o 0) (< n 0) (> n 40) (> (+ o n) K-QLEN)) (return (at q -1)))
+      (let ((i i64 0)
+            (mss i64 536))
+        (while (< i n)
+          (let ((kind i64 (at q (+ o i))))
+            (if (= kind 0) (break))
+            (if (= kind 1)
+              (set! i (+ i 1))
+              (progn
+                (if (>= (+ i 1) n) (break))
+                (let ((ol i64 (at q (+ (+ o i) 1))))
+                  (if (< ol 2) (break))
+                  (if (and (= kind 2) (= ol 4) (<= (+ i 4) n))
+                    (set! mss (bit-or (shl (at q (+ (+ o i) 2)) 8) (at q (+ (+ o i) 3)))))
+                  (set! i (+ i ol)))))))
+        (if (< mss K-MINMSS) (set! mss K-MINMSS))
+        (if (> mss K-MSS) (set! mss K-MSS))
+        (return mss)))
+
+    ;; LISTEN: a SYN for an unknown peer creates a SYN_RCVD record and answers SYN-ACK (MSS option).
+    (def tcp_listen_syn ((q (slice u8 mut)) (rb i64) (th i64) (doff i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (if (or (< th (+ rb 46)) (> th (+ rb 86)) (< doff 20) (> doff 60)) (return (at q -1)))
+      (let* ((pip i64 (load-u32 q (+ rb 38)))
+             (pport i64 (load-u16 q th))
+             (c i64 (call-leaf conn_new q pip pport)))
+        (if (< c 0) (return 0))
+        (let* ((seq i64 (call-leaf bswap32 (load-u32 q (+ th 4))))
+               (iss i64 (call-leaf isn_gen q pip pport))
+               (mss i64 (call-leaf tcp_opt_mss q (+ th 20) (- doff 20)))
+               (wnd i64 (call-leaf bswap16 (load-u16 q (+ th 14))))
+               (tick i64 (load-u64 q K-H-TICK))
+               (now i64 (load-u64 q K-H-NOW)))
+          (win! q c K-CS)
+          (put-u64! q (+ c K-CF-ST) K-ST-SYNRCVD)
+          (put-u64! q (+ c K-CF-PMAC) (bit-or (load-u32 q (+ rb 18)) (shl (load-u16 q (+ rb 22)) 32)))
+          (put-u64! q (+ c K-CF-RNXT) (call-leaf sadd seq 1))
+          (put-u64! q (+ c K-CF-ISS) iss)
+          (put-u64! q (+ c K-CF-SUNA) iss)
+          (put-u64! q (+ c K-CF-SNXT) (call-leaf sadd iss 1))
+          (put-u64! q (+ c K-CF-SMAX) (call-leaf sadd iss 1))
+          (put-u64! q (+ c K-CF-SWND) wnd)
+          (put-u64! q (+ c K-CF-MAXWND) wnd)
+          (put-u64! q (+ c K-CF-WL1) seq)
+          (put-u64! q (+ c K-CF-WL2) iss)
+          (put-u64! q (+ c K-CF-MSS) mss)
+          (put-u64! q (+ c K-CF-CWND) (* 10 mss))
+          (put-u64! q (+ c K-CF-SSTH) K-RWND)
+          (put-u64! q (+ c K-CF-LASTRX) now)
+          (put-u64! q (+ c K-CF-RTOCYC) (* K-RTO-SYN-MS tick))
+          (put-u64! q (+ c K-CF-RTO) (+ now (* K-RTO-SYN-MS tick)))
+          (return (call-leaf tcp_emit q c (bit-or (shl (bit-or K-TF-SYN K-TF-ACK) 32) iss) 0 0)))))
+
+    ;; Appends in-order payload q[po, po+n) to the request buffer of `c` (bounded by its free space, which is
+    ;; also the advertised window); returns the bytes accepted.
+    (def tcp_take ((q (slice u8 mut)) (c i64) (po i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((rxlen i64 (load-u64 q (+ c K-CF-RXLEN)))
+             (space i64 (- K-CF-RXCAP rxlen))
+             (take i64 (if (> n space) space n)))
+        (if (or (< rxlen 0) (> rxlen K-CF-RXCAP)) (return (at q -1)))
+        (if (<= take 0) (return 0))
+        (call-leaf copy_fwd q (+ (+ c K-CF-RXB) rxlen) po take)
+        (put-u64! q (+ c K-CF-RXLEN) (+ rxlen take))
+        (put-u64! q (+ c K-CF-RNXT) (call-leaf sadd (load-u64 q (+ c K-CF-RNXT)) take))
+        (cnt+! q K-S-RXB take)
+        (return take)))
+
+    ;; Peer FIN accepted at RCV.NXT: advance it and record it (the caller still serves complete requests that
+    ;; arrived before the FIN, then requests our FIN); FIN_WAIT_1 goes to CLOSING and FIN_WAIT_2 to TIME_WAIT.
+    (def tcp_peer_fin ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((st i64 (load-u64 q (+ c K-CF-ST)))
+            (fl i64 (load-u64 q (+ c K-CF-FLAGS))))
+        (if (!= (bit-and fl K-FL-PEERFIN) 0) (return 0))
+        (cnt! q K-S-FINRX)
+        (put-u64! q (+ c K-CF-RNXT) (call-leaf sadd (load-u64 q (+ c K-CF-RNXT)) 1))
+        (put-u64! q (+ c K-CF-FLAGS) (bit-or fl K-FL-PEERFIN))
+        (if (= st K-ST-FINWAIT1) (put-u64! q (+ c K-CF-ST) K-ST-CLOSING))
+        (if (= st K-ST-FINWAIT2)
+          (progn
+            (put-u64! q (+ c K-CF-ST) K-ST-TIMEWAIT)
+            (put-u64! q (+ c K-CF-TW) (+ (load-u64 q K-H-NOW) (* K-TW-MS (load-u64 q K-H-TICK))))))
+        (return 1)))))
+
+;; State-specific checks before the ACK field.
+(def uk-tcp-state-src () -> list
+  '(;; SYN_RCVD: RST at RCV.NXT frees; a retransmitted SYN gets the same SYN-ACK; an unacceptable segment gets an
+    ;; ACK; the ACK of our SYN establishes, any other ACK gets a RST. Returns 1 to continue with the segment.
+    (def tcp_synrcvd_rx ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((fl i64 (load-u64 q K-P-A))
+            (seq i64 (load-u64 q K-P-B))
+            (ack i64 (load-u64 q K-P-C))
+            (rnxt i64 (load-u64 q (+ c K-CF-RNXT))))
+        (if (!= (bit-and fl K-TF-RST) 0)
+          (progn (if (= seq rnxt) (progn (cnt! q K-S-RSTRX) (call-leaf conn_free q c))) (return 0)))
+        (if (!= (bit-and fl K-TF-SYN) 0)
+          (progn
+            (if (= (call-leaf sadd seq 1) rnxt)
+              (call-leaf tcp_emit q c (bit-or (shl (bit-or K-TF-SYN K-TF-ACK) 32) (load-u64 q (+ c K-CF-ISS))) 0 0))
+            (return 0)))
+        (if (= (call-leaf seq_ok q c seq (load-u64 q K-P-SEGLEN)) 0) (progn (call-leaf tcp_ack_now q c) (return 0)))
+        (if (= (bit-and fl K-TF-ACK) 0) (return 0))
+        (if (!= ack (load-u64 q (+ c K-CF-SNXT)))
+          (return (call-leaf tcp_rst_reply q (load-u64 q K-P-RB) (load-u64 q K-P-TH) (load-u64 q K-P-SEGLEN))))
+        (put-u64! q (+ c K-CF-ST) K-ST-ESTAB)
+        (put-u64! q (+ c K-CF-SUNA) ack)
+        (put-u64! q (+ c K-CF-RTO) 0)
+        (put-u64! q (+ c K-CF-RETRY) 0)
+        (put-u64! q (+ c K-CF-WL1) (call-leaf sadd seq 4294967295))
+        (put-u64! q (+ c K-CF-RTOCYC) (* K-RTO-MIN-MS (load-u64 q K-H-TICK)))
+        (return 1)))
+
+    ;; Synchronized states, before the ACK field: TIME_WAIT is handled here; unacceptable segments get an ACK
+    ;; (none for RST); RST at RCV.NXT frees, other in-window RSTs and every SYN get a challenge ACK (RFC 5961);
+    ;; segments without ACK are dropped. Returns 1 to continue with the segment.
+    (def tcp_sync_rx ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((fl i64 (load-u64 q K-P-A))
+            (seq i64 (load-u64 q K-P-B))
+            (st i64 (load-u64 q (+ c K-CF-ST))))
+        ;; TIME_WAIT: a retransmitted FIN is re-ACKed and restarts the timer, RST is ignored (RFC 1337), other
+        ;; segments with sequence space get an ACK and pure ACKs are dropped.
+        (if (= st K-ST-TIMEWAIT)
+          (progn
+            (if (!= (bit-and fl K-TF-RST) 0) (return 0))
+            (if (and (!= (bit-and fl K-TF-FIN) 0)
+                     (= (call-leaf sadd seq (load-u64 q K-P-SEGLEN)) (load-u64 q (+ c K-CF-RNXT))))
+              (put-u64! q (+ c K-CF-TW) (+ (load-u64 q K-H-NOW) (* K-TW-MS (load-u64 q K-H-TICK)))))
+            (if (> (load-u64 q K-P-SEGLEN) 0) (call-leaf tcp_ack_now q c))
+            (return 0)))
+        (if (= (call-leaf seq_ok q c seq (load-u64 q K-P-SEGLEN)) 0)
+          (progn (if (= (bit-and fl K-TF-RST) 0) (call-leaf tcp_ack_now q c)) (return 0)))
+        (if (!= (bit-and fl K-TF-RST) 0)
+          (progn
+            (if (= seq (load-u64 q (+ c K-CF-RNXT)))
+              (progn (cnt! q K-S-RSTRX) (call-leaf conn_free q c) (return 0)))
+            (call-leaf tcp_ack_now q c)
+            (return 0)))
+        (if (!= (bit-and fl K-TF-SYN) 0) (progn (call-leaf tcp_ack_now q c) (return 0)))
+        (if (= (bit-and fl K-TF-ACK) 0) (return 0))
+        (return 1)))))
+
+;; Segment processing of an existing connection and the TCP receive entry.
+(def uk-tcp-conn-src () -> list
+  '(;; Payload and FIN of an acceptable, ACK-processed segment: out-of-order data gets an immediate ACK;
+    ;; duplicates are trimmed at the left edge and clipped at the right edge of the receive window; after our
+    ;; close request (or the peer's FIN) further data is acknowledged and discarded. Returns 1 when an ACK is due.
+    (def tcp_data_rx ((q (slice u8 mut)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let* ((fl i64 (load-u64 q K-P-A))
+             (seq i64 (load-u64 q K-P-B))
+             (po i64 (load-u64 q K-P-E))
+             (plen i64 (load-u64 q K-P-F))
+             (fin i64 (bit-and fl K-TF-FIN))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (cf i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (d i64 (call-leaf sdiff seq (load-u64 q (+ c K-CF-RNXT)))))
+        (if (and (= plen 0) (= fin 0)) (return 0))
+        (if (> d 0) (progn (cnt! q K-S-OOO) (return 1)))
+        (if (< d 0)
+          (if (>= (- 0 d) (+ plen (if (= fin 0) 0 1)))
+            (progn (cnt! q K-S-DUPACK) (return 1))
+            (if (>= (- 0 d) plen)
+              (set! plen 0)
+              (progn (set! po (- po d)) (set! plen (+ plen d))))))
+        ;; Clip to the receive window: bytes past its right edge are not taken, and a FIN counts only when the
+        ;; window still has room for its sequence byte after the payload.
+        (let ((wnd i64 (call-leaf rcv_wnd q c)))
+          (if (> plen wnd) (progn (set! plen wnd) (set! fin 0)))
+          (if (>= plen wnd) (set! fin 0)))
+        (if (> plen 0)
+          (if (or (!= (bit-and cf K-FL-CLOSEREQ) 0) (!= (bit-and cf K-FL-PEERFIN) 0)
+                  (and (!= st K-ST-ESTAB) (!= st K-ST-FINWAIT1) (!= st K-ST-FINWAIT2)))
+            (if (= (bit-and cf K-FL-PEERFIN) 0)
+              (put-u64! q (+ c K-CF-RNXT) (call-leaf sadd (load-u64 q (+ c K-CF-RNXT)) plen))
+              (set! fin 0))
+            (if (< (call-leaf tcp_take q c po plen) plen) (set! fin 0))))
+        (if (!= fin 0) (call-leaf tcp_peer_fin q c))
+        (return 1)))
+
+    ;; Handles the segment of an existing record after header validation (SEG fields in the parse scratch):
+    ;; state-specific checks, acceptability, ACK processing, payload/FIN, HTTP serving, close after the peer's
+    ;; FIN once no complete request remains, then output (or a pure ACK when one is due).
+    (def tcp_conn_rx ((q (slice u8 mut)) (s (slice u8)) (c i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q c K-CS)
+      (let ((go i64 (if (= (load-u64 q (+ c K-CF-ST)) K-ST-SYNRCVD)
+                      (call-leaf tcp_synrcvd_rx q c)
+                      (call-leaf tcp_sync_rx q c))))
+        (if (= go 0) (return 0))
+        (let ((ar i64 (call-leaf tcp_ack_in q c (load-u64 q K-P-C) (load-u64 q K-P-B))))
+          (if (= ar 2) (return 0))
+          (if (< ar 0) (return (call-leaf tcp_ack_now q c))))
+        (put-u64! q (+ c K-CF-LASTRX) (load-u64 q K-H-NOW))
+        (let* ((need-ack i64 (call-leaf tcp_data_rx q c))
+               (st i64 (load-u64 q (+ c K-CF-ST))))
+          (if (and (> (load-u64 q (+ c K-CF-RXLEN)) 0) (or (= st K-ST-ESTAB) (= st K-ST-FINWAIT1)))
+            (call-leaf http_process q s c))
+          (let ((fl2 i64 (load-u64 q (+ c K-CF-FLAGS))))
+            (if (and (!= (bit-and fl2 K-FL-PEERFIN) 0) (= (bit-and fl2 K-FL-CLOSEREQ) 0)
+                     (< (call-leaf find_hdr_end q (+ c K-CF-RXB) (load-u64 q (+ c K-CF-RXLEN))) 0))
+              (progn
+                (put-u64! q (+ c K-CF-FLAGS) (bit-or fl2 K-FL-CLOSEREQ))
+                (put-u64! q (+ c K-CF-RXLEN) 0))))
+          (if (and (= (call-leaf tcp_output q c) 0) (= need-ack 1)) (call-leaf tcp_ack_now q c))
+          (return 0))))
+
+    ;; TCP receive: length, data offset and checksum validation, destination port (else RST), then LISTEN or the
+    ;; connection's state machine. `x` = (ip total length << 8) | IHL bytes from ip_rx.
+    (def tcp_rx ((q (slice u8 mut)) (s (slice u8)) (rb i64) (x i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (let* ((ihl i64 (bit-and x 255))
+             (tot i64 (shr x 8))
+             (th i64 (+ (+ rb 26) ihl))
+             (tl i64 (- tot ihl)))
+        (if (or (< ihl 20) (> ihl 60) (< tl 20) (> tot 1500)) (progn (cnt! q K-S-DTCP) (return 0)))
+        (let* ((doff i64 (shl (shr (at q (+ th 12)) 4) 2))
+               (pip i64 (load-u32 q (+ rb 38)))
+               (our-ip i64 (load-u64 q K-BP-IP))
+               (ph i64 (call-leaf tcp_pseudo our-ip pip tl)))
+          (if (or (< doff 20) (> doff tl)) (progn (cnt! q K-S-DTCP) (return 0)))
+          (if (!= (call-leaf csum_fold (call-leaf csum_add q th tl ph)) 65535)
+            (progn (cnt! q K-S-DCSUM) (return 0)))
+          (let* ((fl i64 (at q (+ th 13)))
+                 (plen i64 (- tl doff))
+                 (seglen i64 (+ (+ plen (if (= (bit-and fl K-TF-SYN) 0) 0 1)) (if (= (bit-and fl K-TF-FIN) 0) 0 1))))
+            (if (!= (load-u16 q (+ th 2)) (load-u64 q K-H-PORTBE))
+              (return (call-leaf tcp_rst_reply q rb th seglen)))
+            (let ((c i64 (call-leaf conn_find q pip (load-u16 q th))))
+              (if (< c 0)
+                (progn
+                  (if (!= (bit-and fl K-TF-RST) 0) (return 0))
+                  (if (and (!= (bit-and fl K-TF-SYN) 0) (= (bit-and fl K-TF-FIN) 0) (= (bit-and fl K-TF-ACK) 0))
+                    (return (call-leaf tcp_listen_syn q rb th doff)))
+                  (if (!= (bit-and fl K-TF-ACK) 0) (return (call-leaf tcp_rst_reply q rb th seglen)))
+                  (cnt! q K-S-DTCP)
+                  (return 0)))
+              (put-u64! q K-P-A fl)
+              (put-u64! q K-P-B (call-leaf bswap32 (load-u32 q (+ th 4))))
+              (put-u64! q K-P-C (call-leaf bswap32 (load-u32 q (+ th 8))))
+              (put-u64! q K-P-D (call-leaf bswap16 (load-u16 q (+ th 14))))
+              (put-u64! q K-P-E (+ th doff))
+              (put-u64! q K-P-F plen)
+              (put-u64! q K-P-RB rb)
+              (put-u64! q K-P-TH th)
+              (put-u64! q K-P-SEGLEN seglen)
+              (return (call-leaf tcp_conn_rx q s c)))))))))
