@@ -6,7 +6,8 @@
   (import ml.math_pure :as m)
   (import result :as r)
   (export BayesLimits bayes-limits bayes-default-limits BayesDiagnostics bayes-rhat-ess
-    NutsOptions NutsChain bayes-nuts-options bayes-nuts-sample bayes-nuts-chains bayes-leapfrog bayes-u-turn?)
+    NutsOptions NutsChain bayes-nuts-options bayes-nuts-sample bayes-nuts-chains bayes-leapfrog bayes-u-turn?
+    bayes-exp-neg)
   (type BayesLimits b/BayesLimits)
   (type BayesDiagnostics d/BayesDiagnostics)
 
@@ -57,11 +58,17 @@
                                 (f64* (f64+ (f64* 0.008333333333333333 r) 0.041666666666666664) r2)) r2) r)))
       (f64+ (f64* q sc) sc)))
 
+  ;; Cold subnormal exp(x) handler for x < -708 (keeps hot callers single-copy and compact!).
+  (def- exp-neg-sub ((x f64)) -> f64
+    (if (f64< x -746.0) 0.0 (f64* (exp-core (f64+ x 512.0)) 4.377491037053051e-223)))
+
   ;; 64-entry table ro-fn exp(x) for x <= 0 with subnormal scaling off the hot path (<= 2.0 ULP).
   (def- exp-neg-strict ((x f64)) -> f64
-    (if (f64< x -708.0)
-      (if (f64< x -746.0) 0.0 (f64* (exp-core (f64+ x 512.0)) 4.377491037053051e-223))
-      (exp-core x)))
+    (if (f64< x -708.0) (exp-neg-sub x) (exp-core x)))
+
+  ;; Fail-closed exported wrapper for exp(x) on finite x <= 0 (returns 0.0 on x > 0 or nonfinite).
+  (def bayes-exp-neg ((x f64)) -> f64
+    (if (and (fin? x) (not (f64> x 0.0))) (exp-neg-strict x) 0.0))
 
   ;; Stan's no-turn test over all three dot-product pairs: > 0 rejects NaN/-Inf/<=0, and one finite sum rejects +Inf.
   (defmacro turn3-ok? (a1 b1 a2 b2 a3 b3)
@@ -509,7 +516,11 @@
             (if (fx= mo mb) w1 (reject-to-root! w1 mo mb 4503599627370496.0 0.0 0.0))
             (merge-chain! w1 (fx- ob (fx* 5 n)) (fx- mo 6) mb n (fxor (fxshl (fx- rem 1) 1) back)))))))
 
-  ;; Straight-line n=8 __pwf half-kick + drift into fresh qnext with balanced tree finiteness sum (0 cold clones!).
+  ;; Cold finiteness fallback for leaf-drift-q8! (tail-called only when tree sum is non-finite -> keeps hot leaf frameless!).
+  (def- leaf-drift-q8-cold! ((qn !f64-vec)) -> !f64-vec
+    (if (fin-vec? qn 0 8) qn (f64-vec-set qn 0 (f64/ 0.0 0.0))))
+
+  ;; Straight-line frameless n=8 __pwf half-kick + drift into fresh qnext with balanced tree finiteness sum (0 cold clones!).
   (def- leaf-drift-q8! ((qnext !f64-vec) (ws &f64-vec) (src-p0 i64) (eq-off0 i64) (eps f64) (h f64)) -> !f64-vec
     (if (fx< src-p0 0)
       (leaf-drift-q8! qnext ws 0 eq-off0 eps h)
@@ -536,10 +547,7 @@
                        (f64-vec-ref ws (fx+ eq-off 6))))
              ((qn2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set qn1 3 q3) 4 q4) 5 q5) 6 q6))
              (s1 (f64+ (f64+ q3 q4) (f64+ q5 q6))))
-        (cond
-          ((fin? (f64+ s0 s1)) qn2)
-          ((fin-vec? qn2 0 8) qn2)
-          (t (f64-vec-set qn2 0 (f64/ 0.0 0.0)))))))
+        (if (fin? (f64+ s0 s1)) qn2 (leaf-drift-q8-cold! qn2)))))
 
   ;; Fused opening half-kick + drift into fresh nursery qnext (general n fallback).
   (def- leaf-drift-q! ((qnext !f64-vec) (ws &f64-vec) (src-p i64) (eq-off i64)
@@ -635,40 +643,43 @@
                                (mcnt (fxand (fxshr pk 5) 31))
                                (ms (fxand (fx+ mb (fx* 6 s)) 65535))
                                (w (f64+ (f64- lp (f64-vec-ref ws6 gb)) (f64- (f64-vec-ref ws6 (fx+ gb 1)) (f64* (f64+ ke6 ko5) 0.5)))))
-                          (if (not (fin? w))
+                          (if (or (not (fin? w)) (f64< w -1000.0))
                             (reject-to-root! ws6 (fx- ms 6) mb 4503599627370498.0 0.0 1.0)
-                            (if (f64< w -1000.0)
-                              (reject-to-root! ws6 (fx- ms 6) mb 4503599627370498.0 0.0 1.0)
-                              (let* ((a (if (not (f64< w 0.0)) 1.0 (exp-neg-strict w)))
-                                     (_m (f64-vec-ref ws6 (fx+ ms 5)))
-                                     ((w1 !f64-vec) (write-meta! ws6 ms w 1.0 a lp 1.0 4503599627370501.0)))
-                                (if (fx= mcnt 0)
-                                  (copy-qg16! w1 (fx+ dst-p 24) qnext g 0)
-                                  (let ((rl (f64->u32 (f64-vec-ref w1 (fx+ gb 5))))
-                                        (rh (f64->u32 (f64-vec-ref w1 (fx+ gb 4)))))
-                                    (merge-chain8-go! w1 (fx- dst-p 40) (fx- ms 6)
-                                      (fxor (fxshl mb 6) (fxor (fxshl mcnt 1) back)) rh rl))))))))))))))))))
+                            (let* ((a (if (not (f64< w 0.0)) 1.0 (exp-neg-strict w)))
+                                   (_m (f64-vec-ref ws6 (fx+ ms 5)))
+                                   ((w1 !f64-vec) (write-meta! ws6 ms w 1.0 a lp 1.0 4503599627370501.0)))
+                              (if (fx= mcnt 0)
+                                (copy-qg16! w1 (fx+ dst-p 24) qnext g 0)
+                                (let ((rl (f64->u32 (f64-vec-ref w1 (fx+ gb 5))))
+                                      (rh (f64->u32 (f64-vec-ref w1 (fx+ gb 4)))))
+                                  (merge-chain8-go! w1 (fx- dst-p 40) (fx- ms 6)
+                                    (fxor (fxshl mb 6) (fxor (fxshl mcnt 1) back)) rh rl)))))))))))))))))
 
-  ;; General-n 5-GPR + 3-XMM __pwf step-1 leaf finisher (unboxed lp, 0 TLS spills).
-  ;; pk = (mb << 12) | (src5 << 11) | (back << 10) | (mcnt << 5) | s.
+  ;; Tight 6-GPR + 3-XMM general-n inner leaf-fin loop with hoisted dst-p/src-p (dpsp = (dst-p << 26) | src-p, 0 muls/lane!).
+  (def- leaf-fin-loop! ((ws !f64-vec) (qnext &f64-vec) (g &f64-vec) (pk i64) (dpsp i64) (i i64)
+                        (h f64) (lp f64) (kin f64)) -> !f64-vec
+    (let* ((n (f64-vec-len qnext)) (back (fxand (fxshr pk 10) 1))
+           (dst-p (fxshr dpsp 26))
+           (eq (if (fx= back 1) (fxshl n 2) (fx+ (fxshl n 2) (fxshl n 1)))))
+      (if (fx>= i n)
+        (leaf-exit! ws dst-p n pk lp kin eq back)
+        (let* ((src-p (fxand dpsp 67108863))
+               (eg (fx+ eq n)) (gi (f64-vec-ref g i))
+               (pi (f64+ (f64+ (f64-vec-ref ws (fx+ src-p i)) (f64* h (f64-vec-ref ws (fx+ eg i)))) (f64* h gi)))
+               (wi (f64-vec-ref ws i))
+               ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst-p i) pi)
+                                             (fx+ eq i) (f64-vec-ref qnext i)) (fx+ eg i) gi)))
+          (leaf-fin-loop! w1 qnext g pk dpsp (fx+ i 1) h lp (f64+ kin (f64* pi (f64* pi wi))))))))
+
+  ;; General-n __pwf leaf finisher hoisting slot index multiplies outside the per-lane loop (pk = (mb<<12)|(src5<<11)|(back<<10)|(mcnt<<5)|s).
   (def- leaf-fin! ((ws !f64-vec) (qnext f64-vec) (g f64-vec) (pk i64) (i i64)
                    (h f64) (lp f64) (kin f64)) -> !f64-vec
-    (let* ((n (f64-vec-len qnext)) (back (fxand (fxshr pk 10) 1))
-           (s (fxand pk 31)) (mb (fxshr pk 12))
-           (dst-p (fx* (fx+ 8 (fx* 5 s)) n))
-           (eq (fx* (fx- 6 (fxshl back 1)) n)))
-      (cond
-        ((and (fx= i 0) (not (fin? lp)))
-         (reject-to-root! ws (fx+ mb (fx* 6 (fx- s 1))) mb 4503599627370498.0 0.0 1.0))
-        ((fx>= i n) (leaf-exit! ws dst-p n pk lp kin eq back))
-        (t
-         (let* ((src-p (fx- dst-p (fx* (fx+ 4 (fxand (fxshr pk 11) 1)) n)))
-                (eg (fx+ eq n)) (gi (f64-vec-ref g i))
-                (pi (f64+ (f64+ (f64-vec-ref ws (fx+ src-p i)) (f64* h (f64-vec-ref ws (fx+ eg i)))) (f64* h gi)))
-                (wi (f64-vec-ref ws i))
-                ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set ws (fx+ dst-p i) pi)
-                                              (fx+ eq i) (f64-vec-ref qnext i)) (fx+ eg i) gi)))
-           (leaf-fin! w1 qnext g pk (fx+ i 1) h lp (f64+ kin (f64* pi (f64* pi wi)))))))))
+    (let* ((n (f64-vec-len qnext)) (s (fxand pk 31)) (mb (fxshr pk 12)))
+      (if (not (fin? lp))
+        (reject-to-root! ws (fx+ mb (fx* 6 (fx- s 1))) mb 4503599627370498.0 0.0 1.0)
+        (let* ((dst-p (fx* (fx+ 8 (fx* 5 s)) n))
+               (src-p (fx- dst-p (fx* (fx+ 4 (fxand (fxshr pk 11) 1)) n))))
+          (leaf-fin-loop! ws qnext g pk (fxor (fxshl dst-p 26) src-p) i h lp kin)))))
 
   ;; Dedicated 4-GPR + 2-XMM n=8 iterative subtree loop (mlk = (mb << 17) | (lim << 1) | back; ks = (k << 5) | s).
   (def- sub-loop8! ((ws !f64-vec) (target b/GaussianTarget) (ks i64) (mlk i64) (seps f64) (h f64)) -> !f64-vec
