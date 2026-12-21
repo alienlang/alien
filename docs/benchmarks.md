@@ -1189,7 +1189,8 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   - **On-Device Mobile ML (`ml_mobile` AMPK, [`real_model_m4pro_vm_measurements.json`](../bench/ml_mobile/real_model_m4pro_vm_measurements.json) · [`w7_kernel_measurements.json`](../bench/ml_mobile/w7_kernel_measurements.json), non-headline diagnostic on virtualized Apple M4 Pro `VirtualMac2,1`, `device.physical=false`; `models.json` remains `status=proposed` pending bare-metal physical Apple Silicon qualification):**
     - Full runtime footprints (`< 200 KB` across all platforms):
       - Apple ARM64 stripped `-dead_strip`: **196.9 KB** (`196,852 B`) macOS and **197.9 KB** (`197,931 B`) iOS.
-      - Linux AArch64: **157.6 KB** (`157,584 B`) stripped landed runtime (`77.3 KB` kernels); **193.6 KB** (`193,560 B`) reserve-inclusive full runtime estimate (`+35,976 B` hosted+glue reserve).
+      - Linux AArch64: **157.8 KB** (`157,816 B`) stripped landed runtime (`68.1 KB` kernels incl. `4.0 KB` reserve);
+        **190.8 KB** (`190,844 B`) reserve-inclusive full runtime estimate (`+33,028 B` hosted+glue reserve).
       - Wasm32 SIMD128 browser stripped full runtime: **149.4 KB**.
     - Pure Alien `Q8_0` kernel harness ([`w7_kernel_measurements.json`](../bench/ml_mobile/w7_kernel_measurements.json), Linux x86-64 + Wasm32 Node/Bun):
       - Kernel-bearing footprints: **48.9 KB** (`48,945 B`) stripped `w7_lib.wasm` (`0` imports), **151.0 KB** (`151,008 B`) x86-64 `--lib`, **125.9 KB** (`125,880 B`) AArch64 `--a64-dotprod --lib`, and **90.9 KB** (`90,896 B`, `61.2 KB` `.text`) compiled `kernels_q8.aln` object (empty zero-`export-c` `--lib` runtime stubs: `3,312 B` x86-64, `3,720 B` AArch64, `2,794 B` Wasm32).

@@ -615,20 +615,28 @@
     (ffi-write-u64 out-sz 0 (ffi-read-u64 ctx 24))
     0))
 
-;; Direct boundary tests for freestanding Typed Alien-S ampk_open_parse_u64 and ampk_open_parse_meminfo.
+;; Direct boundary tests for freestanding Typed Alien-S ampk_open_parse_u64 (shared by ampk_open.c and
+;; ampk_pool.c read_cpu_sysfs_u64: accepts leading spaces/tabs and fails closed on u64 overflow) and
+;; ampk_open_parse_meminfo.
 (def- check-open-num-bounds ((sb int) (ob int)) -> bool !ffi
   (let* ((n0 (write-cstr sb " \t 0"))
          (ok0 (and (fx= (c-open-parse-u64 sb n0 0 0 ob 8) 1)
                    (fx= (ffi-read-u32 ob 0) 0) (fx= (ffi-read-u32 ob 4) 0)))
+         (ns0 (write-cstr sb " \t 2400000\n"))
+         (oks0 (and ok0 (fx= (c-open-parse-u64 sb ns0 0 0 ob 8) 1)
+                    (fx= (ffi-read-u32 ob 0) 2400000) (fx= (ffi-read-u32 ob 4) 0)))
          (n1 (write-cstr sb "18446744073709551615"))
-         (ok1 (and (fx= (c-open-parse-u64 sb n1 0 0 ob 8) 1)
+         (ok1 (and oks0 (fx= (c-open-parse-u64 sb n1 0 0 ob 8) 1)
                    (fx= (ffi-read-u32 ob 0) 4294967295) (fx= (ffi-read-u32 ob 4) 4294967295)))
          (_ (wr-u64-lh ob 0 3735928559 3405691582))
          (n2 (write-cstr sb "18446744073709551616"))
          (ok2 (and (fx= (c-open-parse-u64 sb n2 0 0 ob 8) 0)
                    (fx= (ffi-read-u32 ob 0) 3735928559) (fx= (ffi-read-u32 ob 4) 3405691582)))
+         (ns1 (write-cstr sb "99999999999999999999\n"))
+         (oks1 (and ok2 (fx= (c-open-parse-u64 sb ns1 0 0 ob 8) 0)
+                    (fx= (ffi-read-u32 ob 0) 3735928559) (fx= (ffi-read-u32 ob 4) 3405691582)))
          (n3 (write-cstr sb "   abc"))
-         (ok3 (and (fx= (c-open-parse-u64 sb n3 0 0 ob 8) 0)
+         (ok3 (and oks1 (fx= (c-open-parse-u64 sb n3 0 0 ob 8) 0)
                    (fx= (ffi-read-u32 ob 0) 3735928559) (fx= (ffi-read-u32 ob 4) 3405691582)))
          (n4 (write-cstr sb "MemTotal: 100 kB\nMemAvailable: 2048 kB\n"))
          (ok4 (and (fx= (c-open-parse-meminfo sb n4 ob 8) 1)

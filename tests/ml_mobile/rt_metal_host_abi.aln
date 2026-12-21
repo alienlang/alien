@@ -11,6 +11,9 @@
     metal-qual-table metal-qual-table-valid set-env-hook set-max-buf-hook set-cmd-err-hook set-create-cb
     set-footprint-hook set-avail-hook set-cgroup-hook ledger-totals
     wb-model-size wb-has-msl wb-is-darwin wb-sec-info wb-model-set wb-model-get
+    leaf-str-op leaf-str-copy leaf-ftz-valid leaf-entry-valid leaf-lookup-op
+    leaf-prefix-budget leaf-plan-meta leaf-plan-scan leaf-plan-env leaf-init-check-bufs
+    set-create-cb-maxbuf
     ;; Constants
     k-ok k-err-arg k-err-format k-err-memory k-err-unsup k-err-backend
     k-w-copy k-w-map k-be-auto k-be-cpu k-be-mtl-pref k-be-mtl-req
@@ -58,6 +61,18 @@
   (extern-c c-wb-sec-info "mh_wb_sec_info" ((m c-ptr) (sid u32) (op c-ptr) (os c-ptr)) -> i32)
   (extern-c c-wb-model-set "mh_wb_model_set" ((m c-ptr) (fld u32) (uv u64) (pv c-ptr)) -> void)
   (extern-c c-wb-model-get "mh_wb_model_get" ((m c-ptr) (fld u32)) -> u64)
+  (extern-c c-leaf-str-op "ampk_mtl_str_op" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (mode i64)) -> i64)
+  (extern-c c-leaf-str-copy "ampk_mtl_str_copy" ((d c-ptr) (cap i64) (s c-ptr) (sl i64)) -> i64)
+  (extern-c c-leaf-ftz-valid "ampk_mtl_ftz_valid" ((p c-ptr) (pl i64)) -> i64)
+  (extern-c c-leaf-entry-valid "ampk_mtl_entry_valid" ((d c-ptr) (dl i64) (e c-ptr) (el i64) (m i64)) -> i64)
+  (extern-c c-leaf-lookup-op "ampk_mtl_lookup_op" ((st c-ptr) (sl i64) (idx i64) (prof i64) (fl i64)) -> i64)
+  (extern-c c-leaf-prefix-budget "ampk_mtl_prefix_budget"
+            ((c c-ptr) (cl i64) (o c-ptr) (ol i64) (p c-ptr) (pl i64)) -> i64)
+  (extern-c c-leaf-plan-meta "ampk_mtl_plan_meta" ((m c-ptr) (ml i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-leaf-plan-scan "ampk_mtl_plan_scan" ((p c-ptr) (pl i64) (t c-ptr) (tl i64) (io c-ptr) (il i64)) -> i64)
+  (extern-c c-leaf-plan-env "ampk_mtl_plan_env" ((e c-ptr) (el i64) (io c-ptr) (il i64) (d c-ptr) (dl i64)) -> i64)
+  (extern-c c-leaf-init-check-bufs "ampk_mtl_init_check_bufs"
+            ((t c-ptr) (tl i64) (l c-ptr) (ll i64) (r5 i64) (mb i64)) -> i64)
 
   ;; AMPK_OK status code.
   (def k-ok () -> i64 0)
@@ -192,6 +207,22 @@
   (def wb-model-set ((m int) (fld i64) (uv int) (pv int)) -> i64 (!ffi) (c-wb-model-set m fld uv pv) 0)
   ;; Read one white-box field on an ampk_model (0=eff_ctx, 1=r5_off, 2=fallback_reason).
   (def wb-model-get ((m int) (fld i64)) -> int (!ffi) (c-wb-model-get m fld))
+  ;; Direct freestanding Typed Alien-S metal_native.aln leaf wrappers (Suite 12 boundary checks).
+  (def leaf-str-op ((a int) (al i64) (b int) (bl i64) (mode i64)) -> i64 (!ffi) (c-leaf-str-op a al b bl mode))
+  (def leaf-str-copy ((d int) (cap i64) (s int) (sl i64)) -> i64 (!ffi) (c-leaf-str-copy d cap s sl))
+  (def leaf-ftz-valid ((p int) (pl i64)) -> i64 (!ffi) (c-leaf-ftz-valid p pl))
+  (def leaf-entry-valid ((d int) (dl i64) (e int) (el i64) (m i64)) -> i64 (!ffi) (c-leaf-entry-valid d dl e el m))
+  (def leaf-lookup-op ((st int) (sl i64) (idx i64) (prof i64) (fl i64)) -> i64 (!ffi)
+    (c-leaf-lookup-op st sl idx prof fl))
+  (def leaf-prefix-budget ((c int) (cl i64) (o int) (ol i64) (p int) (pl i64)) -> i64 (!ffi)
+    (c-leaf-prefix-budget c cl o ol p pl))
+  (def leaf-plan-meta ((m int) (ml i64) (io int) (il i64)) -> i64 (!ffi) (c-leaf-plan-meta m ml io il))
+  (def leaf-plan-scan ((p int) (pl i64) (t int) (tl i64) (io int) (il i64)) -> i64 (!ffi)
+    (c-leaf-plan-scan p pl t tl io il))
+  (def leaf-plan-env ((e int) (el i64) (io int) (il i64) (d int) (dl i64)) -> i64 (!ffi)
+    (c-leaf-plan-env e el io il d dl))
+  (def leaf-init-check-bufs ((t int) (tl i64) (l int) (ll i64) (r5 int) (mb int)) -> i64 (!ffi)
+    (c-leaf-init-check-bufs t tl l ll r5 mb))
   ;; Return built-in Metal qualification table pointer and write entry count to out-cnt.
   (def metal-qual-table ((out-cnt int)) -> int (!ffi) (c-mtl-qual-table out-cnt))
   ;; Validate qualification table tab of cnt entries for prefix/profile invariants.
@@ -255,6 +286,16 @@
   ;; Callback invoked on Metal object creation; increments the i32 counter at ctx+0.
   (def- cb-metal-create ((ctx int)) -> i64 (!ffi)
     (if (= ctx 0) 0 (progn (ffi-write-i32 ctx 0 (fx+ (ffi-read-i32 ctx 0) 1)) 0)))
+
+  ;; Callback invoked on Metal object creation that also installs max_buf=1 (verifies post-create max_buf read).
+  (def- cb-metal-create-maxbuf ((ctx int)) -> i64 (!ffi)
+    (if (= ctx 0) 0 (ffi-write-i32 ctx 0 (fx+ (ffi-read-i32 ctx 0) 1)))
+    (set-max-buf-hook 1)
+    0)
+
+  ;; Install cb-metal-create-maxbuf as the active create callback.
+  (def set-create-cb-maxbuf ((cbox int)) -> i64 (!ffi)
+    (set-create-cb (ffi-callback cb-metal-create-maxbuf ((ctx c-ptr)) -> void) cbox))
 
   ;; Allocate a 4-byte i32 counter box for cb-metal-create.
   (def make-create-box () -> int (!ffi) (fc/xalloc 4))

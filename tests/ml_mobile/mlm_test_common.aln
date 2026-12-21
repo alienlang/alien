@@ -10,7 +10,8 @@
           skip-mark fails-of skips-of skip
           mk-assigns mk-flags prod-flags base-flags
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
-          opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair open-native-objs audit-freestanding-targets
+          opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair
+          build-metal-native-obj open-native-objs audit-freestanding-targets
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
           check-header-constants wasm-mem-grow-count)
@@ -449,16 +450,23 @@
                            "--platform" (nth 2 sp) "--minos" (nth 3 sp)
                            "--out" out) ""))))
 
-  ;; Return the two built object paths (open_native_fits.o, open_native_proc.o) inside dir.
+  ;; Return the three built freestanding native object paths (open_native_{fits,proc}.o + metal_meta_native.o) in dir.
   (def open-native-objs ((dir str)) -> (list str)
-    (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o")))
+    (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")))
 
-  ;; Compile both freestanding Typed Alien-S open_native objects (fits + proc) into dir for target tgt.
-  (def build-open-native-pair ((src str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o"))))
-      (if (not (fx= (at r1 0) 0))
-        r1
-        (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o")))))
+  ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
+  (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+    (build-open-leaf-one src "xa-mlm-metal-meta-src" tgt out))
+
+  ;; Compile all three freestanding Typed Alien-S native objects (fits + proc + metal_meta) into dir for target tgt.
+  (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
+    (let* ((r1 (build-open-leaf-one src "xa-mlm-open-fits-src" tgt (cat dir "/open_native_fits.o")))
+           (r2 (if (fx= (at r1 0) 0)
+                 (build-open-leaf-one src "xa-mlm-open-proc-src" tgt (cat dir "/open_native_proc.o"))
+                 r1)))
+      (if (fx= (at r2 0) 0)
+        (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o"))
+        r2)))
 
   ;; Locate an LLVM binutil via env-var override, PATH, system PATH, or /opt/llvm/bin; returns path or nil.
   (def- find-llvm-bin ((env-name str) (name str)) -> (? str) (!fs-ro !exec)
@@ -583,15 +591,25 @@
            (if ok (audit-ops-scan s0 q n is-x64) nil))))))
 
   ;; True iff token is a known scalar-integer/control-flow mnemonic for the target arch (fail-closed allowlist:
-  ;; any FP, SIMD, SVE, SME, x87, MXCSR, or unrecognized instruction is rejected by construction).
+  ;; any FP, SIMD, SVE, SME, x87, MXCSR, OOB trap (ud2/brk/udf), or unrecognized instruction is rejected).
   (def- scalar-int-mnem-p ((m str) (is-x64 bool)) -> bool
     (let ((pad (cat " " (cat (bytes-ascii-downcase m) " "))))
       (if is-x64
         (s/contains
-          " add addl addq and andl andq btq call callq cmovaq cmovaeq cmovbq cmovbeq cmoveq cmovgq cmovgeq cmovlq cmovleq cmovneq cmp cmpl cmpq decq incq ja jae jb jbe je jg jge jl jle jmp jne jns js lea leaq mov movabsq movb movl movq movsbl movsbq movslq movswl movswq movw movzbl movzbq movzwl movzwq mulq negq nop nopl nopw notq or orl orq popq pushq ret retq salq sarq setb setbe sete setg setge setl setle setne setns shl shlq shr shrq sub subl subq test testb testl testq ud2 xor xorl xorq "
+          (cat " add addl addq and andl andq btq call callq cmovaq cmovaeq cmovbq cmovbeq cmoveq cmovgq cmovgeq "
+               (cat "cmovlq cmovleq cmovneq cmovnsq cmovsq cmp cmpl cmpq decq imulq incq ja jae jb jbe je jg "
+                    (cat "jge jl jle jmp jne jns js lea leaq mov movabsq movb movl movq movsbl movsbq movslq "
+                         (cat "movswl movswq movw movzbl movzbq movzwl movzwq mulq negq nop nopl nopw notq or "
+                              (cat "orl orq popq pushq ret retq salq sarq setb setbe sete setg setge setl "
+                                   (cat "setle setne setns shl shlq shr shrq sub subl subq test testb "
+                                        "testl testq xor xorl xorq "))))))
           pad)
         (s/contains
-          " adc add adds adr adrp and ands asr b b.eq b.ge b.gt b.hi b.hs b.le b.lo b.ls b.lt b.mi b.ne b.pl bfc bfi bfxil bic bl brk cbnz cbz ccmp cinc cneg cmp csel cset csetm csinc csinv csneg eon eor extr ldp ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh lsl lsr madd mov movk movn movz msub mul mvn neg nop orr ret sbfx sdiv stp str strb strh stur sturb sturh sub subs sxtb sxth sxtw tbnz tbz ubfx udiv umaddl umulh uxth "
+          (cat " adc add adds adr adrp and ands asr b b.eq b.ge b.gt b.hi b.hs b.le b.lo b.ls b.lt b.mi b.ne "
+               (cat "b.pl bfc bfi bfxil bic bl cbnz cbz ccmp cinc cneg cmp csel cset csetm csinc csinv csneg "
+                    (cat "eon eor extr ldp ldr ldrb ldrh ldrsb ldrsh ldrsw ldur ldurb ldurh lsl lsr madd mov "
+                         (cat "movk movn movz msub mul mvn neg nop orr ret sbfx sdiv stp str strb strh stur "
+                              "sturb sturh sub subs sxtb sxth sxtw tbnz tbz tst ubfx udiv umaddl umulh uxth "))))
           pad))))
 
   ;; Skip non-whitespace characters from i in s0.
@@ -1074,39 +1092,43 @@
       (if macho-bad (print-err (cat "[FAIL] freestanding Mach-O platform/minos mismatch in " (cat src (cat " " tgt)))) nil)
       (cons f sk)))
 
-  ;; Recursive helper for audit-freestanding-targets: builds & audits both fits and proc objects per target.
-  (def- audit-fs-loop ((src str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
+  ;; Recursive helper for audit-freestanding-targets: builds & audits fits, proc, and metal_meta objects per target.
+  (def- audit-fs-loop ((src str) (msrc str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
                        (f-acc i64) (sk-acc i64)) -> (pair i64 i64) (!io !fs-ro !exec)
     (if (null tgts)
       (cons f-acc sk-acc)
       (let* ((t0 (car tgts))
              (o1 (cat dir (cat "/fs_fits_" (cat t0 ".o"))))
              (o2 (cat dir (cat "/fs_proc_" (cat t0 ".o"))))
+             (o3 (cat dir (cat "/fs_mtl_" (cat t0 ".o"))))
              (r1 (build-open-leaf-one src "xa-mlm-open-fits-src" t0 o1))
-             (r2 (if (fx= (at r1 0) 0) (build-open-leaf-one src "xa-mlm-open-proc-src" t0 o2) r1)))
-        (if (not (fx= (at r2 0) 0))
+             (r2 (if (fx= (at r1 0) 0) (build-open-leaf-one src "xa-mlm-open-proc-src" t0 o2) r1))
+             (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc t0 o3) r2)))
+        (if (not (fx= (at r3 0) 0))
           (progn
-            (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r2 2)))))))
-            (audit-fs-loop src (cdr tgts) dir lnm gnm lod (fx+ f-acc 1) sk-acc))
+            (print-err (cat "[FAIL] freestanding build " (cat src (cat " " (cat t0 (cat ": " (at r3 2)))))))
+            (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod (fx+ f-acc 1) sk-acc))
           (let* ((c1 (check-fs-obj src t0 o1 lnm gnm lod))
-                 (c2 (check-fs-obj src t0 o2 lnm gnm lod)))
-            (audit-fs-loop src (cdr tgts) dir lnm gnm lod
-                           (fx+ f-acc (fx+ (car c1) (car c2)))
-                           (fx+ sk-acc (fx+ (cdr c1) (cdr c2)))))))))
+                 (c2 (check-fs-obj src t0 o2 lnm gnm lod))
+                 (c3 (check-fs-obj msrc t0 o3 lnm gnm lod)))
+            (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod
+                           (fx+ f-acc (fx+ (car c1) (fx+ (car c2) (car c3))))
+                           (fx+ sk-acc (fx+ (cdr c1) (fx+ (cdr c2) (cdr c3))))))))))
 
-  ;; Verify freestanding Typed Alien-S open_native objects (fits + proc) across tgts:
-  ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 FP/SIMD/SVE (fail-closed scalar-int mnemonic+operand allowlist
-  ;; + live SVE negative canary), binary-verified hidden vis (ELF64 Elf64_Sym / Mach-O 64 nlist_64 + live default-vis,
-  ;; '.hidden'-named, and weak negative canaries), and exact Apple Mach-O LC_BUILD_VERSION (+ live 14.0.1 negative canary).
+  ;; Verify freestanding Typed Alien-S native objects (fits + proc + metal_meta) across tgts:
+  ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 OOB traps (ud2/brk rejected), 0 FP/SIMD/SVE
+  ;; (fail-closed scalar-int allowlist + live SVE negative canary), binary-verified hidden vis
+  ;; (ELF64 Elf64_Sym / Mach-O 64 nlist_64 + live negative canaries), and exact Apple Mach-O LC_BUILD_VERSION.
   ;; Missing inspection tools emit honest [SKIP] (never silent PASS). Returns (fails . skips).
-  (def audit-freestanding-targets ((src str) (tgts (list str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (def audit-freestanding-targets ((src str) (msrc str) (tgts (list str)) (dir str))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec)
     (if (not (fs-audit-canary-ok-p))
       (progn (print-err "[FAIL] freestanding audit: negative canary self-test failed") (cons 1 0))
       (let* ((lnm (find-llvm-bin "LLVM_NM" "llvm-nm"))
              (gnm (sh/sys-which "nm"))
              (lod (find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
              (lcan-ok (fs-live-canaries-ok-p src dir lnm gnm lod))
-             (res (if lcan-ok (audit-fs-loop src tgts dir lnm gnm lod 0 0) (cons 1 0)))
+             (res (if lcan-ok (audit-fs-loop src msrc tgts dir lnm gnm lod 0 0) (cons 1 0)))
              (f (car res))
              (sk (cdr res)))
         (if (not lcan-ok)
@@ -1120,7 +1142,7 @@
            (cons 0 1))
           (t
            (print (cat "[PASS] freestanding audit (" (cat (str (len tgts))
-                       " targets x2 objs): --strict-unpriv, 0 relocs, 0 UND, 0 FP/SIMD/SVE, hidden vis, Mach-O minos")))
+                       " targets x3 objs): --strict-unpriv, 0 relocs, 0 UND, 0 FP/SIMD/SVE, hidden vis, Mach-O minos")))
            (cons 0 0))))))
 
   ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or
