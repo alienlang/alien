@@ -3982,6 +3982,286 @@
          ((_o !u8-vec) (dh/emit-planned-utoks-split! "" (i32-vec-make 2 0) hw (u8-vec-make 64 0) 0 0 0)))
     "UNEXPECTED_OK"))
 
+;; Reverses the low n bits of code c (1 <= n <= 15) for canonical Huffman table verification.
+(def- w9i-rev-go ((c i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (w9i-rev-go (fxshr c 1) (fx- n 1) (fxor (fxshl acc 1) (fxand c 1)))))
+
+;; Wrapper reversing the low n bits of canonical code c.
+(def- w9i-rev ((c i64) (n i64)) -> i64 (w9i-rev-go c n 0))
+
+;; Appends nb LSB-first bits from val into byte-vec out starting at bit offset bp; returns updated !u8-vec.
+(def- w9-put-bits! ((out !u8-vec) (bp i64) (val i64) (nb i64)) -> !u8-vec
+  (if (fx<= nb 0) out
+    (let* ((bi (fxshr bp 3)) (sh (fxand bp 7))
+           (cur (u8-vec-ref out bi))
+           (nv (if (fx= (fxand val 1) 0) cur (fxor cur (fxshl 1 sh)))))
+      (w9-put-bits! (u8-vec-set out bi nv) (fx+ bp 1) (fxshr val 1) (fx- nb 1)))))
+
+;; Appends n copies of a 3-bit canonical literal symbol code (value c) into bitstream out at bit offset bp.
+(def- w9-put-rep3! ((out !u8-vec) (bp i64) (c i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) out (w9-put-rep3! (w9-put-bits! out bp c 3) (fx+ bp 3) c (fx- n 1))))
+
+;; Builds histogram cl[1..15] for lens[off..off+n).
+(def- w9-hist! ((lens &u8-vec) (off i64) (i i64) (n i64) (c !i32-vec)) -> !i32-vec
+  (if (fx>= i n) c
+    (let ((l (u8-vec-ref lens (fx+ off i))))
+      (w9-hist! lens off (fx+ i 1) n (if (and (fx>= l 1) (fx<= l 15)) (i32-vec-set c l (fx+ (i32-vec-ref c l) 1)) c)))))
+
+;; Canonical starting code table next[1..15] from bit-length histogram c.
+(def- w9-next! ((c &i32-vec) (l i64) (code i64) (nx !i32-vec)) -> !i32-vec
+  (if (fx> l 15) nx
+    (let ((nc (fxshl (fx+ code (i32-vec-ref c (fx- l 1))) 1)))
+      (w9-next! c (fx+ l 1) nc (i32-vec-set nx l nc)))))
+
+;; Reference RFC 1951 length base/eb and distance base/dex decoders matching lib/deflate_inf.aln pack-raw.
+(def- w9-ref-pack ((kind i64) (s i64) (l i64)) -> i64
+  (cond
+    ((fx= kind 1)
+     (cond
+       ((fx< s 4) (fxor (fxshl (fx+ s 1) 8) l))
+       ((fx< s 30)
+        (let* ((eb (fxshr (fx- s 2) 1)) (b (fx+ (fxshl (fx+ 2 (fxand s 1)) eb) 1)))
+          (fxor (fxshl b 8) (fxor (fxshl eb 4) l))))
+       (t (fxor 2080374784 l))))
+    ((fx< s 256) (if (fx= kind 2) (fxor (fxshl (fx+ 256 s) 16) (fxor 1024 l)) (fxor -2147483648 (fxor (fxshl s 8) l))))
+    ((fx= s 256) (fxor 2046820352 l))
+    ((fx< s 265) (fxor 1879048192 (fxor (fxshl (fx- s 254) 8) l)))
+    ((fx< s 285)
+     (let* ((k (fx- s 261)) (eb (fxshr k 2)) (b (fx+ (fxshl (fx+ 4 (fxand k 3)) eb) 3)))
+       (fxor 1879048192 (fxor (fxshl b 8) (fxor (fxshl eb 4) l)))))
+    ((fx= s 285) (fxor 1879048192 (fxor 66048 l)))
+    (t (fxor 2080374784 l))))
+
+;; Reference strided filler over ref[k, k+step, ...) < lim.
+(def- w9-ref-fill! ((tab !i32-vec) (k i64) (step i64) (lim i64) (e i64)) -> !i32-vec
+  (if (or (fx>= k lim) (fx<= step 0)) tab (w9-ref-fill! (i32-vec-set tab k e) (fx+ k step) step lim e)))
+
+;; Reference strided match+distance fuser for one (rev, ll, eb, lbase) across all distances d=0..ndist-1.
+(def- w9-ref-fuse-d! ((tab !i32-vec) (lens &u8-vec) (nlen i64) (d i64) (ndist i64) (dnx &i32-vec)
+                      (rev i64) (ll i64) (eb i64) (lbase i64) (mode i64) (pbits i64)) -> !i32-vec
+  (if (fx>= d ndist) tab
+    (let ((dl (u8-vec-ref lens (fx+ nlen d))))
+      (if (or (fx= dl 0) (fx>= d 30)) (w9-ref-fuse-d! tab lens nlen (fx+ d 1) ndist dnx rev ll eb lbase mode pbits)
+        (let* ((dcd (i32-vec-ref dnx d)) (dr (w9i-rev dcd dl))
+               (de (w9-ref-pack 1 d dl)) (db (fxand (fxshr de 8) 32767)) (dex (fxand (fxshr de 4) 15))
+               (lu (fx+ ll eb)) (tot (fx+ lu dl)) (td (fx+ tot dex))
+               (min-d (if (fx= mode 0) 2 8)) (ln-max (if (fx= mode 0) 31 255))
+               ((t1 !i32-vec)
+                (if (or (fx< d min-d) (fx> tot pbits)) tab
+                  (w9-ref-fuse-ex! tab 0 (fxshl 1 eb) rev ll lu lbase dr tot td db dex ln-max mode (fxshl 1 pbits)))))
+          (w9-ref-fuse-d! t1 lens nlen (fx+ d 1) ndist dnx rev ll eb lbase mode pbits))))))
+
+;; Reference strided fuser over length-extra values ex=0..exlim-1 for one (match, dist) pair.
+(def- w9-ref-fuse-ex! ((tab !i32-vec) (ex i64) (exlim i64) (rev i64) (ll i64) (lu i64) (lbase i64)
+                       (dr i64) (tot i64) (td i64) (db i64) (dex i64) (ln-max i64) (mode i64) (psz i64)) -> !i32-vec
+  (if (fx>= ex exlim) tab
+    (let* ((ln (fx+ lbase ex))
+           (skip (or (fx> ln ln-max)
+                     (if (fx= mode 0) (fx< db ln)
+                       (or (fx< db 17) (fx> td 22) (and (fx< db 65) (fx> ln (if (fx< db 32) db 32)))))))
+           ((t1 !i32-vec)
+            (if skip tab
+              (let ((k0 (fxor (fxor rev (fxshl ex ll)) (fxshl dr lu)))
+                    (fe (if (fx= mode 0)
+                          (fxand (fxor (fxshl db 16) (fxor 32768 (fxor (fxshl ln 10) (fxor (fxshl dex 6) td)))) 2147483647)
+                          (fxand (fxor (fxshl (fx- db 1) 15) (fxor (fxshl ln 10) (fxor (fxshl dex 6) td))) 2147483647))))
+                (w9-ref-fill! tab k0 (fxshl 1 tot) psz fe)))))
+      (w9-ref-fuse-ex! t1 (fx+ ex 1) exlim rev ll lu lbase dr tot td db dex ln-max mode psz))))
+
+;; Records per-symbol canonical codes code-by-sym[i] for lens[off..off+n).
+(def- w9-sym-codes! ((lens &u8-vec) (off i64) (i i64) (n i64) (nx !i32-vec) (out !i32-vec)) -> !i32-vec
+  (if (fx>= i n) out
+    (let ((l (u8-vec-ref lens (fx+ off i))))
+      (if (fx= l 0) (w9-sym-codes! lens off (fx+ i 1) n nx out)
+        (let ((cd (i32-vec-ref nx l)))
+          (w9-sym-codes! lens off (fx+ i 1) n (i32-vec-set nx l (fx+ cd 1)) (i32-vec-set out i cd)))))))
+
+;; Installs reference primary+secondary entries for litlen 0..nlen-1 and fuses Mode 0/1 match+dist pairs.
+(def- w9-ref-fill-ll! ((tab !i32-vec) (lens &u8-vec) (i i64) (nlen i64) (ndist i64)
+                       (lnx &i32-vec) (dnx &i32-vec) (mode i64) (pbits i64)) -> !i32-vec
+  (if (fx>= i nlen) tab
+    (let ((l (u8-vec-ref lens i)))
+      (if (fx= l 0) (w9-ref-fill-ll! tab lens (fx+ i 1) nlen ndist lnx dnx mode pbits)
+        (let* ((cd (i32-vec-ref lnx i)) (rev (w9i-rev cd l))
+               (e (w9-ref-pack (if (fx= mode 0) 2 0) i l)) (psz (fxshl 1 pbits)))
+          (if (fx> l pbits)
+            (let* ((lnk (i32-vec-ref tab (fxand rev (fx- psz 1))))
+                   (sb (fxand lnk 15)) (so (fxand (fxshr lnk 4) 16383)))
+              (w9-ref-fill-ll! (w9-ref-fill! tab (fx+ so (fxshr rev pbits)) (fxshl 1 (fx- l pbits)) (fx+ so (fxshl 1 sb)) e)
+                               lens (fx+ i 1) nlen ndist lnx dnx mode pbits))
+            (let* (((t1 !i32-vec) (w9-ref-fill! tab rev (fxshl 1 l) psz e))
+                   ((t2 !i32-vec)
+                    (if (and (fx>= i 257) (fx< i 286))
+                      (w9-ref-fuse-d! t1 lens nlen 0 ndist dnx rev l (fxand (fxshr e 4) 15) (fxand (fxshr e 8) 511) mode pbits)
+                      t1)))
+              (w9-ref-fill-ll! t2 lens (fx+ i 1) nlen ndist lnx dnx mode pbits))))))))
+
+;; Installs reference secondary link descriptors at primary slots for any litlen code length > pbits.
+(def- w9-ref-sec-links! ((tab !i32-vec) (lens &u8-vec) (nlen i64) (lnx &i32-vec) (pbits i64)) -> !i32-vec
+  (let* ((psz (fxshl 1 pbits))
+         ((warr !i32-vec) (w9-ref-sec-widths! (i32-vec-make psz 0) lens 0 nlen lnx pbits)))
+    (w9-ref-sec-emit! tab warr 0 psz psz pbits)))
+
+;; Computes max subtable width per canonical prefix q in [0..2^pbits).
+(def- w9-ref-sec-widths! ((warr !i32-vec) (lens &u8-vec) (i i64) (nlen i64) (lnx &i32-vec) (pbits i64)) -> !i32-vec
+  (if (fx>= i nlen) warr
+    (let ((l (u8-vec-ref lens i)))
+      (if (fx<= l pbits) (w9-ref-sec-widths! warr lens (fx+ i 1) nlen lnx pbits)
+        (let* ((q (fxshr (i32-vec-ref lnx i) (fx- l pbits))) (w (fx- l pbits))
+               (cur (i32-vec-ref warr q)))
+          (w9-ref-sec-widths! (if (fx> w cur) (i32-vec-set warr q w) warr) lens (fx+ i 1) nlen lnx pbits))))))
+
+;; Emits secondary link entries in ascending canonical prefix order q=0..psz-1 matching sec-links!.
+(def- w9-ref-sec-emit! ((tab !i32-vec) (warr &i32-vec) (q i64) (psz i64) (off i64) (pbits i64)) -> !i32-vec
+  (if (fx>= q psz) tab
+    (let ((w (i32-vec-ref warr q)))
+      (if (fx= w 0) (w9-ref-sec-emit! tab warr (fx+ q 1) psz off pbits)
+        (let ((p (w9i-rev q pbits)))
+          (w9-ref-sec-emit! (i32-vec-set tab p (fxor 2013265920 (fxor (fxshl off 4) w)))
+                            warr (fx+ q 1) psz (fx+ off (fxshl 1 w)) pbits))))))
+
+;; Returns true when a[i..lim) equals b[i..lim) element-for-element.
+(def- w9-ivec-eq? ((a &i32-vec) (b &i32-vec) (i i64) (lim i64)) -> bool
+  (cond
+    ((fx>= i lim) t)
+    ((fx= (i32-vec-ref a i) (i32-vec-ref b i))
+     (w9-ivec-eq? a b (fx+ i 1) lim))
+    (t nil)))
+
+;; Verifies dinf/fused-build-tab! matches the reference strided builder across [0..5120) and checks mode/has-d flags at 7133.
+(def- w9-tree-equiv? ((lens &u8-vec) (nlen i64) (ndist i64) (cl-left i64) (cd-left i64) (want-mode i64) (want-hasd i64)) -> bool
+  (let* (((cl !i32-vec) (w9-hist! lens 0 0 nlen (i32-vec-make 16 0)))
+         ((cd !i32-vec) (w9-hist! lens nlen 0 ndist (i32-vec-make 16 0)))
+         ((got !i32-vec) (dinf/fused-build-tab! lens nlen ndist cl cd cl-left cd-left (i32-vec-make 7850 0)))
+         (pbits (if (fx= want-mode 0) 12 10))
+         (psz (fxshl 1 pbits))
+         ((lnx !i32-vec) (w9-sym-codes! lens 0 0 nlen (w9-next! cl 1 0 (i32-vec-make 16 0)) (i32-vec-make 288 0)))
+         ((dnx !i32-vec) (w9-sym-codes! lens nlen 0 ndist (w9-next! cd 1 0 (i32-vec-make 16 0)) (i32-vec-make 32 0)))
+         ((r0 !i32-vec) (w9-ref-fill! (i32-vec-make 5120 0) 0 1 psz 2080374784))
+         ((r1 !i32-vec) (w9-ref-sec-links! r0 lens nlen lnx pbits))
+         ((ref !i32-vec) (w9-ref-fill-ll! r1 lens 0 nlen ndist lnx dnx want-mode pbits))
+         (fl (i32-vec-ref got 7133)))
+    (and (fx= (fxand (fxshr fl 2) 3) want-mode)
+         (fx= (fxand fl 1) want-hasd)
+         (w9-ivec-eq? got ref 0 5120))))
+
+;; Builds a deterministic >40 KiB Mode-0 stream placing an explicit dist=32768 match in the 2nd unrolled slot e1,
+;; and checks tab[7133] mode flags for both Mode 0 and Mode 1 fixtures.
+(def- w9-mode-and-d32768-ok? () -> bool
+  (let* (;; Mode 0 complete 8-symbol 3-bit tree: lits 65..69 (codes 0..4), EOB 256 (5), sym 265 ln=11..12 (6), sym 269 (7).
+         ;; Dist tree: d=2 (code 0, len 1, dist=3) and d=29 (code 1, len 1, db=24577, dex=13 -> max dist=32768).
+         ((l0 !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 316 0)
+              65 3) 66 3) 67 3) 68 3) 69 3) 256 3) 265 3) 269 3) (fx+ 286 2) 1) (fx+ 286 29) 1))
+         ((cl0 !i32-vec) (w9-hist! l0 0 0 286 (i32-vec-make 16 0)))
+         ((cd0 !i32-vec) (w9-hist! l0 286 0 30 (i32-vec-make 16 0)))
+         ((tab0 !i32-vec) (dinf/fused-build-tab! l0 286 30 cl0 cd0 0 0 (i32-vec-make 7850 0)))
+         ;; Mode 1 tree: short 3-bit code on sym 280 (>=35B) -> tab1[7133] mode bits == 1.
+         ((l1 !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 316 0)
+              65 3) 66 3) 67 3) 68 3) 69 3) 70 3) 256 3) 280 3) (fx+ 286 8) 1) (fx+ 286 12) 1))
+         ((cl1 !i32-vec) (w9-hist! l1 0 0 286 (i32-vec-make 16 0)))
+         ((cd1 !i32-vec) (w9-hist! l1 286 0 30 (i32-vec-make 16 0)))
+         ((tab1 !i32-vec) (dinf/fused-build-tab! l1 286 30 cl1 cd1 0 0 (i32-vec-make 7850 0)))
+         ;; Pack bitstream: e0 = lit 'A' (rev3(0)=0), e1 = sym 265 (rev3(6)=3) + eb=0 (1b) + d=29 (1b=1) + dex=8191 (13b),
+         ;; followed by 32x lit 'B' (rev3(1)=4) for ample input headroom, then EOB 256 (rev3(5)=5), padded to 64 bytes.
+         ((bs0 !u8-vec) (w9-put-bits! (u8-vec-make 64 0) 0 0 3))
+         ((bs1 !u8-vec) (w9-put-bits! (w9-put-bits! (w9-put-bits! (w9-put-bits! bs0 3 3 3) 6 0 1) 7 1 1) 8 8191 13))
+         ((bs2 !u8-vec) (w9-put-bits! (w9-put-rep3! bs1 21 4 32) 117 5 3))
+         (src (dh/tvec->str bs2 64))
+         ;; Seed 41,000-byte output prefix (>40 KiB) inside 45,000-byte buffer (lim=44,000) and run fused-run-block!.
+         ((o0 !u8-vec) (w8-fill-seed (u8-vec-make 45000 0) 0 41000 314159))
+         ((res !u8-vec) (dinf/fused-run-block! src 64 0 0 0 o0 41000 44000 tab0 (i32-vec-ref tab0 7133)))
+         (oc (fx- (u8-vec-len res) 40))
+         (st (u8-vec-u32-at res (fx+ oc 20)))
+         (olen (u8-vec-u32-at res (fx+ oc 16)))
+         (out-s (dh/tvec->str res olen))
+         (got-m (sub out-s 41001 41012))
+         (want-m (sub out-s (fx- 41001 32768) (fx- 41012 32768))))
+    (and (fx= (fxand (fxshr (i32-vec-ref tab0 7133) 2) 3) 0)
+         (fx= (fxand (fxshr (i32-vec-ref tab1 7133) 2) 3) 1)
+         (fx= st 0)
+         (fx= olen 41044)
+         (fx= (byte out-s 41000) 65)
+         (equal got-m want-m)
+         (equal (sub out-s 41012 41044) (rep "B" 32)))))
+
+;; Runs reference strided-vs-widen equivalence checks on 5 representative trees:
+;; Mode 0 general, Mode 1 long-match, Mode 0+1 15-bit secondary, single-symbol incomplete, and empty-distance.
+(def- w9-widen-equiv-ok? () -> bool
+  (let* (;; Tree 1 (Mode 0 general): lits 65..72 len 3..5, matches 257/265/270 len 4..5, EOB 256 len 4, dists 0/2/6/14/29 len 2..3.
+         ((t1 !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+              (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 316 0)
+                65 3) 66 3) 67 3) 68 3) 69 4) 70 4) 71 4) 256 4) 257 4) 265 4) 270 4)
+              (fx+ 286 0) 2) (fx+ 286 2) 2) (fx+ 286 6) 3) (fx+ 286 14) 3) (fx+ 286 29) 3))
+         ;; Tree 2 (Mode 1 long-match): short 3-bit sym 280 + 285, lits 65..69, EOB 256, dists 8(db=17), 12(db=65), 29(db=24577).
+         ((t2 !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 316 0)
+              65 3) 66 3) 67 3) 68 3) 69 4) 256 4) 265 4) 280 3) 285 4)
+              (fx+ 286 8) 2) (fx+ 286 12) 2) (fx+ 286 29) 2))
+         ;; Tree 3a (Mode 0 15-bit secondary): lits with len 1..15 plus matches & dists.
+         ((t3a !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+              (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 316 0)
+                65 1) 66 2) 67 3) 68 4) 69 5) 70 6) 256 7) 257 8) 265 9) 71 10) 72 11) 73 12) 74 13) 75 14) 76 15) 77 15))
+         ((t3a-d !u8-vec) (u8-vec-set (u8-vec-set t3a (fx+ 286 2) 1) (fx+ 286 10) 1))
+         ;; Tree 3b (Mode 1 15-bit secondary): short 3-bit sym 280 + 11..15-bit secondary lits.
+         ((t3b !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 316 0)
+              280 3) 65 2) 66 2) 256 3) 67 4) 68 11) 69 13) 70 15) (fx+ 286 8) 1) (fx+ 286 12) 1))
+         ;; Tree 4 (single-symbol incomplete): only EOB 256 len 1, cl-left > 0.
+         ((t4 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 316 0) 256 1) (fx+ 286 0) 1))
+         ;; Tree 5 (empty-distance): complete litlen tree, ndist=1 with all distance lengths == 0.
+         ((t5 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 287 0) 65 1) 256 1)))
+    (and (w9-tree-equiv? t1 286 30 0 0 0 1)
+         (w9-tree-equiv? t2 286 30 0 0 1 1)
+         (w9-tree-equiv? t3a-d 286 30 0 0 0 1)
+         (w9-tree-equiv? t3b 286 30 1 0 1 1)
+         (w9-tree-equiv? t4 286 30 1 1 0 1)
+         (w9-tree-equiv? t5 286 1 0 1 0 0))))
+
+;; Verifies Wave 9B-Inf level-by-level widen() Mode 0/1 builders, dist=32768 in 2nd slot e1, mode flags, and truncated tails.
+(def- t-fused-inf-w9-regress ((tl Tally)) -> Tally
+  (let* (;; Mode 0 stream spanning 40958..40961 transition boundary with ~32KiB backrefs and secondary codes.
+         (u40 (w8-edge-buf 32000 18 1400 29))
+         (s-40k (cat u40 (cat (sub u40 0 8000) (sub u40 500 9000))))
+         (ok-40k (w8-rt-ok? s-40k))
+         ;; Exact olen=40958/40959/40960/40961 tail lengths.
+         (ok-bnd (and (w8-rt-ok? (sub s-40k 0 40958)) (w8-rt-ok? (sub s-40k 0 40959))
+                      (w8-rt-ok? (sub s-40k 0 40960)) (w8-rt-ok? (sub s-40k 0 40961))))
+         ;; Mode 1 (>40KiB) long-match stream exercising level-by-level widen() builder + 144B/192B/256B zmm copies.
+         (s-m1 (cat (w8-edge-buf 200 144 450 3) (cat (w8-edge-buf 40 24 300 5) (w8-edge-buf 300 258 180 7))))
+         (ok-m1 (w8-rt-ok? s-m1))
+         ;; Truncated >40KiB Mode 0 and Mode 1 streams must fail cleanly (negative deflate-into-len).
+         (c0 (z/deflate-compress-level s-40k 6))
+         (c1 (z/deflate-compress-level s-m1 6))
+         ((t0 !u8-vec) (z/deflate-decompress-into! (sub c0 0 (fx- (len c0) 3)) (u8-vec-make (fx+ (len s-40k) 328) 0) 1048576))
+         ((t1 !u8-vec) (z/deflate-decompress-into! (sub c1 0 (fx- (len c1) 3)) (u8-vec-make (fx+ (len s-m1) 328) 0) 1048576))
+         (ok-trunc (and (fx< (z/deflate-into-len t0) 0) (fx< (z/deflate-into-len t1) 0)))
+         ;; Tight exact-capacity buffer (len + 328) & out-of-range limit check.
+         ((ex0 !u8-vec) (z/deflate-decompress-into! c0 (u8-vec-make (fx+ (len s-40k) 328) 0) (len s-40k)))
+         ((ov0 !u8-vec) (z/deflate-decompress-into! c0 (u8-vec-make 1024 0) 40960))
+         (ok-cap (and (fx= (z/deflate-into-len ex0) (len s-40k))
+                      (equal (dh/tvec->str ex0 (len s-40k)) s-40k)
+                      (fx< (z/deflate-into-len ov0) 0)))
+         (ok-d32k (w9-mode-and-d32768-ok?))
+         (ok-equiv (w9-widen-equiv-ok?)))
+    (->> tl
+      (check "fused-inf w9 Mode-0 >40KiB widen() + 32KiB max-dist roundtrip (str & into!)" ok-40k)
+      (check "fused-inf w9 Mode-0 olen=40958..40961 tail boundaries" ok-bnd)
+      (check "fused-inf w9 Mode-1 >40KiB widen() + 144B/258B zmm roundtrip (str & into!)" ok-m1)
+      (check "fused-inf w9 >40KiB truncated Mode-0 & Mode-1 streams rejected cleanly" ok-trunc)
+      (check "fused-inf w9 exact len+328 cap & 40960 output-limit enforcement" ok-cap)
+      (check "fused-inf w9 deterministic >40KiB Mode-0 dist=32768 in 2nd slot e1 & tab[7133] mode flags" ok-d32k)
+      (check "fused-inf w9 build-m01-tab! == strided ref on Mode0/Mode1/15b-sec/1-sym/empty-dist" ok-equiv))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -4030,7 +4310,8 @@
               (t-fused-inf-w6-regress)
               (t-fused-inf-w7-regress)
               (t-fused-inf-w8-regress)
-              (t-enc-w9b-regress))))
+              (t-enc-w9b-regress)
+              (t-fused-inf-w9-regress))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
