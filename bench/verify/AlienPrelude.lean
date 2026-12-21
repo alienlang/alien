@@ -1327,6 +1327,19 @@ def aAdler32Combine : AVal -> AVal -> AVal -> AVal
 @[simp] def aU8VecSetU16 (v o x : AVal) : AVal := aU8VecSetWord 2 v o x
 @[simp] def aU8VecSetU32 (v o x : AVal) : AVal := aU8VecSetWord 4 v o x
 @[simp] def aU8VecSetU56 (v o x : AVal) : AVal := aU8VecSetWord 7 v o x
+-- Little-endian 64-bit word store on u8-vec: checks fixnum offset bounds and stores low 8 bytes of any exact int.
+@[simp] def aU8VecSetU64 : AVal -> AVal -> AVal -> AVal
+  | AVal.u8vec xs, AVal.int o, AVal.int x =>
+    if !aIsFix o then AVal.err "oob"
+    else if o < 0 ∨ xs.length < o.toNat + 8 then AVal.err "oob"
+    else
+      let bs := (aLowBytes 8 x).map (fun b => Int.ofNat b.toNat)
+      AVal.u8vec (xs.take o.toNat ++ bs ++ xs.drop (o.toNat + 8))
+  | AVal.u8vec xs, AVal.int o, _ =>
+    if !aIsFix o ∨ o < 0 ∨ xs.length < o.toNat + 8 then AVal.err "oob"
+    else AVal.err "not-num"
+  | AVal.u8vec _, _, _ => AVal.err "oob"
+  | _, _, _ => AVal.err "type"
 -- Memmove-safe bulk copy between u8-vecs: reads src before updating dst, checking both spans first.
 @[simp] def aU8VecCopy : AVal -> AVal -> AVal -> AVal -> AVal -> AVal
   | AVal.u8vec ds, AVal.int doff, AVal.u8vec ss, AVal.int soff, AVal.int cnt =>
