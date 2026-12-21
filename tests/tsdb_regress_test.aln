@@ -12,6 +12,7 @@
 (import tsdb_gorilla :as g)
 (import tsdb_index :as ix)
 (import tsdb_query :as q)
+(import crypto :as sha)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -632,6 +633,278 @@
                        (same (tb/raw-hi-lo-f64 0 -4294967296) 0.0))))
     (and ok1 ok-e2e ok-diff ok-irate ok-40k ok-big-na ok-bits)))
 
+;; Builds a 24-byte TSG1 chunk header strbuf for comparing legacy gorilla-enc-{raw,vec}-fx against gorilla-encode*.
+(def- mk-ref-hdr ((n i64) (t0 int) (v0u int)) -> !strbuf
+  (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ 32 (fx* n 4))) "TSG1") n) t0) v0u))
+
+;; Checks byte-exact parity between gorilla-encode-bits (u8-vec fast path), gorilla-enc-raw-fx (strbuf ref), and decode.
+(def- check-raw-u8-parity ((ts i64-vec) (raw str)) -> bool
+  (let ((n (i64-vec-len ts)) (lim (g/default-limits)))
+    (match (g/gorilla-encode-bits ts raw lim)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let* ((t0 (i64-vec-ref ts 0))
+              (ref-ok (if (and (fx> n 0) (fixnump t0))
+                        (let ((ref (tb/gorilla-enc-raw-fx (mk-ref-hdr n t0 (bytes-u64-at raw 0)) ts raw 1 n 0 0 (fx+ t0 0) 0 -1)))
+                          (equal c ref))
+                        t)))
+         (and ref-ok
+              (match (g/gorilla-decode-bits c lim)
+                ((r/Err _) nil)
+                ((r/Ok bs)
+                 (and (equal (g/bitsamples-bits bs) raw)
+                      (iv-eq-loop ts (g/bitsamples-ts bs) 0 n))))))))))
+
+;; True when i64-vec a[i..n) equals b[i..n).
+(def- iv-eq-loop ((a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (i64-vec-ref a i) (i64-vec-ref b i)) (iv-eq-loop a b (fx+ i 1) n))
+    (t nil)))
+
+;; Checks byte-exact parity between gorilla-encode (u8-vec fast path), gorilla-enc-vec-fx (strbuf ref), and decode.
+(def- check-vec-u8-parity ((ts i64-vec) (vs f64-vec)) -> bool
+  (let ((n (i64-vec-len ts)) (lim (g/default-limits)))
+    (match (g/gorilla-encode ts vs lim)
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (let* ((t0 (i64-vec-ref ts 0))
+              (ref-ok (if (and (fx> n 0) (fixnump t0))
+                        (let ((ref (tb/gorilla-enc-vec-fx (mk-ref-hdr n t0 (g/f64->bits (f64-vec-ref vs 0))) ts vs 1 n 0 0 (fx+ t0 0) 0 -1)))
+                          (equal c ref))
+                        t)))
+         (and ref-ok
+              (match (g/gorilla-decode c lim)
+                ((r/Err _) nil)
+                ((r/Ok sm)
+                 (and (iv-eq-loop ts (g/samples-ts sm) 0 n)
+                      (fv-bits-eq vs (g/samples-vals sm) 0 n))))))))))
+
+;; True when f64-vec a[i..n) and b[i..n) have bit-identical canonicalized f64 bits.
+(def- fv-bits-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((= (g/f64->bits (f64-vec-ref a i)) (g/f64->bits (f64-vec-ref b i))) (fv-bits-eq a b (fx+ i 1) n))
+    (t nil)))
+
+;; Packs a list of 64-bit unsigned value words into little-endian raw bytes.
+(def- u64-list-bytes ((xs (list int)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (u64-list-bytes (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+;; Builds an incompressible n-sample stress series (huge random timestamps + full 64-bit value bits) exceeding 3*n+80 B.
+(def- mk-incomp ((i i64) (n i64) (s i64) (ts !i64-vec) (sb !strbuf)) -> (pair i64-vec str)
+  (if (fx>= i n) (cons ts (strbuf-to-str sb))
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655))
+           (tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
+           (vw (u64-or (u64-shl (u64 s1) 17) (u64 s2))))
+      (mk-incomp (fx+ i 1) n s2 (i64-vec-set ts i tv) (strbuf-push-u64! sb vw)))))
+
+;; Builds deterministic mixed telemetry covering all dd buckets, m<=28 & m=57 pairs, sig=61..64, and bc=0..63 tails.
+(def- mk-mixed-u8 ((i i64) (n i64) (tv i64) (pd i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (u (fxshr s1 16))
+           (dd (cond
+                 ((fx= (fxand u 31) 0) (fx- (fxand (fxshr u 5) 127) 63))
+                 ((fx= (fxand u 63) 1) (fx- (fxand (fxshr u 6) 511) 255))
+                 ((fx= (fxand u 127) 2) (fx- (fxand (fxshr u 7) 4095) 2047))
+                 ((fx= (fxand u 255) 3) (fx- (fxand (fxshr u 8) 65535) 32767))
+                 (t 0)))
+           (d2 (fx+ pd dd))
+           (t2 (fx+ tv d2))
+           (seg (fxand (fxshr i 4) 3))
+           (v (cond
+                ((fx= seg 0) (f64 (fxand u 7)))
+                ((fx= seg 1) (if (fx= (fxand u 1) 0) 12.34 (f64/ (f64 (fx+ 1000 (fxand u 511))) 100.0)))
+                ((fx= seg 2) (if (fx= (fxand u 3) 0) (f64/ (f64 (fx+ 200 (fxand u 255))) 10.0) 20.1))
+                (t (f64 (if (fx= (fxand u 2) 0) 42 (fx- 0 (fx+ 1 (fxand u 63)))))))))
+      (mk-mixed-u8 (fx+ i 1) n t2 d2 s1 (i64-vec-set ts i t2) (f64-vec-set vs i v)))))
+
+;; Runs length-sweep differential checks over n in {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 33, 64, 65, 129, 260}.
+(def- sweep-u8-lens ((ns (list i64)) (seed i64)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns))
+           (pr (mk-mixed-u8 0 n 1700000000000 10000 seed (i64-vec-make n 0) (f64-vec-make n 0.0)))
+           (ts (car pr)) (vs (cdr pr)) (raw (g/f64-vec-bits vs)))
+      (and (check-raw-u8-parity ts raw)
+           (check-vec-u8-parity ts vs)
+           (sweep-u8-lens (cdr ns) (fx+ seed 97))))))
+
+;; W8: branchless 2x-paired !u8-vec encoder regression & mutant-killing suite (guards, m<=28 & m=57 pairs,
+;; sig=61..64 fm=~0ULL cold path, all 6 dd bucket boundaries incl. 100-bit escape & INT64 wrap, 9b+m=57 split,
+;; capacity-overflow fallback, NaN payload preservation, and exact bc=0..63 tail lengths).
+(def- w8-u8-paired-encoder () -> bool
+  (let* ((zts (i64-vec-make 2 1000))
+         (zvs (f64-vec-make 2 1.0))
+         (zraw (u64-list-bytes (list 4607182418800017408 4607182418800017408) (strbuf-new 16)))
+         (ok-guards
+          (and (equal (tb/gorilla-enc-raw-u8 zts zraw 0) "")
+               (equal (tb/gorilla-enc-raw-u8 zts zraw -1) "")
+               (equal (tb/gorilla-enc-raw-u8 zts zraw 3) "")
+               (equal (tb/gorilla-enc-raw-u8 zts (sub zraw 0 8) 2) "")
+               (equal (tb/gorilla-enc-vec-u8 zts zvs 0) "")
+               (equal (tb/gorilla-enc-vec-u8 zts zvs -5) "")
+               (equal (tb/gorilla-enc-vec-u8 zts zvs 3) "")
+               (equal (tb/gorilla-enc-vec-u8 zts (f64-vec-make 1 1.0) 2) "")
+               (fx= (len (tb/gorilla-enc-raw-u8 (i64-vec-make 1 12345) (sub zraw 0 8) 1)) 24)
+               (fx= (len (tb/gorilla-enc-vec-u8 (i64-vec-make 1 12345) (f64-vec-make 1 1.5) 1)) 24)))
+         ;; sig=61, 62, 63, 64 (fm == ~0ULL sentinel -> rfm recomputation in cold on dd==0 AND dd!=0 AND x==0!)
+         (ts-sig (i64-vec-from-list (list 1000 2000 3000 4000 5000 6000 7000 8000 9001 10002 11003 12003 13003)))
+         (raw-sig (u64-list-bytes
+                    (list 0 9223372036854775809 0 18446744073709551615 18446744073709551615
+                          9223372036854775808 1 3 3 9223372036854775809 9223372036854775809
+                          4607182418800017408 13830554455654793217)
+                    (strbuf-new 104)))
+         (ok-sig (check-raw-u8-parity ts-sig raw-sig))
+         ;; All 6 dd boundaries: 0, -63, 64 (9b), -64, 65, -255, 256 (12b), -256, 257, -2047, 2048 (16b),
+         ;; -2048, 2049, -2147483647, 2147483648 (36b), -2147483648, 2147483649 (100b escape), plus 9b + m=57 (>63b split)!
+         (ts-dd (i64-vec-from-list
+                  (list 10000 20000 30000 39937 49938 59875 69877 79624 89627 99374 109378
+                        117335 127340 135297 145303 -2147338344 10000 -2147473648 10001 20001 30001)))
+         (vs-dd (f64-vec-from-list
+                  (list 10.01 10.02 10.02 10.03 10.04 10.04 10.05 10.06 10.07 10.07 10.08
+                        10.09 10.10 10.11 10.12 10.13 10.14 10.15 10.16 10.16 10.17)))
+         (ok-dd (and (check-vec-u8-parity ts-dd vs-dd)
+                     (check-raw-u8-parity ts-dd (g/f64-vec-bits vs-dd))))
+         ;; INT64_MIN / INT64_MAX 64-bit wraparound timestamps
+         (ts-wrap (i64-vec-from-list (list -9223372036854775808 9223372036854775807 -9223372036854775807 0 9223372036854775807)))
+         (vs-wrap (f64-vec-from-list (list 1.25 2.5 2.5 -3.75 0.0)))
+         (ok-wrap (and (check-vec-u8-parity ts-wrap vs-wrap)
+                       (check-raw-u8-parity ts-wrap (g/f64-vec-bits vs-wrap))))
+         ;; Non-canonical NaN payloads preserved bit-for-bit in gorilla-encode-bits
+         (ts-nan (i64-vec-from-list (list 100 200 300 400 500 600)))
+         (raw-nan (u64-list-bytes
+                    (list 9221120237041090561 9221120237041090561 9221120237041090562
+                          18444492273895866371 4607182418800017408 9221120237041090567)
+                    (strbuf-new 48)))
+         (ok-nan (check-raw-u8-parity ts-nan raw-nan))
+         ;; Multi-growth in-place !u8-vec expansion: n=300 (~6.3 KB), n=1200 incompressible (~25 KB),
+         ;; AND 1200-sample two-stage fixture (875 moderate gauge -> 325 incompressible, >10 KB -> 2nd grow past cap=3680!)
+         (inc300 (mk-incomp 0 300 13579 (i64-vec-make 300 0) (strbuf-new 2400)))
+         (inc1200 (mk-incomp 0 1200 24681 (i64-vec-make 1200 0) (strbuf-new 9600)))
+         (stg (mk-two-grow 0 1200 77777 (i64-vec-make 1200 0) (f64-vec-make 1200 0.0)))
+         (stg-raw (g/f64-vec-bits (cdr stg)))
+         (stg-v-enc (tb/gorilla-enc-vec-u8 (car stg) (cdr stg) 1200))
+         (stg-r-enc (tb/gorilla-enc-raw-u8 (car stg) stg-raw 1200))
+         (ok-grow (and (fx> (len (tb/gorilla-enc-raw-u8 (car inc300) (cdr inc300) 300)) 4000)
+                       (check-raw-u8-parity (car inc300) (cdr inc300))
+                       (fx> (len (tb/gorilla-enc-raw-u8 (car inc1200) (cdr inc1200) 1200)) 16000)
+                       (check-raw-u8-parity (car inc1200) (cdr inc1200))
+                       (fx> (len stg-v-enc) 9000)
+                       (equal stg-v-enc stg-r-enc)
+                       (check-vec-u8-parity (car stg) (cdr stg))
+                       (check-raw-u8-parity (car stg) stg-raw)))
+         ;; Repeated values under 64-bit window (m3 > 63 with 0/0, 0/nz, nz/0, nz/nz pairs and single tail)
+         (rep64 (mk-rep64-512 0 512 55555 0.0 (i64-vec-make 512 0) (f64-vec-make 512 0.0)))
+         (ok-rep64 (and (check-vec-u8-parity (car rep64) (cdr rep64))
+                        (check-raw-u8-parity (car rep64) (g/f64-vec-bits (cdr rep64)))))
+         ;; 512-sample >4 B/sample noisy-gauge chunks with verbatim golden SHA-256 hashes from base 7f79736200 / 4e51505c
+         (ok-noisy (check-noisy-golden))
+         ;; Sweep across odd/even lengths and all bc tail alignments
+         (ok-sweep (sweep-u8-lens (list 1 2 3 4 5 6 7 8 9 16 17 32 33 64 65 129 260) 20261221)))
+    (and ok-guards ok-sig ok-dd ok-wrap ok-nan ok-grow ok-rep64 ok-noisy ok-sweep)))
+
+;; Builds a 1,200-sample two-stage series: samples 0..874 are moderate noisy gauge (~4.1 B/s -> ~3,600 B), then
+;; 875..1199 switch to incompressible 100-bit timestamps + full-64-bit floats (>10 KB total, forcing a 2nd grow past cap=3680).
+(def- mk-two-grow ((i i64) (n i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655)))
+      (if (fx< i 875)
+        (let ((v (f64+ 50.0 (f64/ (f64 (fxand (fxshr s1 16) 1073741823)) 1073741824.0))))
+          (mk-two-grow (fx+ i 1) n s1 (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))
+        (let* ((tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
+               (vw (u64-or (u64-shl (u64 (fxand s1 1048575)) 32) (u64 (fxand s2 4294967295))))
+               (fv (tb/raw-bits-f64 (u64-or (u64 4607182418800017408) (u64-and vw 4503599627370495)))))
+          (mk-two-grow (fx+ i 1) n s2 (i64-vec-set ts i tv) (f64-vec-set vs i fv)))))))
+
+;; Builds a 512-sample series with a 64-bit XOR window (sig = 64 via sign+LSB flip) and dense repeated values (x == 0).
+(def- mk-rep64-512 ((i i64) (n i64) (s i64) (prev f64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (v (cond
+                ((fx= i 0) 0.0)
+                ((fx= i 1) (tb/raw-bits-f64 13830554455654793217))
+                ((fx= (fxand i 7) 0) (f64* (if (fx= (fxand (fxshr s1 16) 1) 0) 1.0 -1.0)
+                                           (f64+ 1.0 (f64/ (f64 (fxand (fxshr s1 17) 1023)) 1000001.0))))
+                ((fx= (fxand i 7) 3) (f64* (f64 (fx+ 1 (fxand (fxshr s1 16) 511))) 1.000001))
+                (t prev))))
+      (mk-rep64-512 (fx+ i 1) n s1 v (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))))
+
+;; Fills a 512-sample noisy gauge chunk of kind (1: 50+r/2^30, 2: (5000+r&255)/100, 3: (r&1023)*1.000001).
+(def- mk-noisy-512 ((kind i64) (i i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i 512) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (u (fxshr s1 16))
+           (v (cond
+                ((fx= kind 1) (f64+ 50.0 (f64/ (f64 (fxand u 1073741823)) 1073741824.0)))
+                ((fx= kind 2) (f64/ (f64 (fx+ 5000 (fxand u 255))) 100.0))
+                (t (f64* (f64 (fxand u 1023)) 1.000001)))))
+      (mk-noisy-512 kind (fx+ i 1) s1 (i64-vec-set ts i (fx+ 1700000000000 (fx* i 10000))) (f64-vec-set vs i v)))))
+
+;; Checks one 512-sample >4 B/sample noisy chunk against golden SHA-256 (captured from 7f79736200) and fx parity.
+(def- check-one-noisy ((kind i64) (seed i64) (want-len i64) (want-sha str)) -> bool
+  (let* ((pr (mk-noisy-512 kind 0 seed (i64-vec-make 512 0) (f64-vec-make 512 0.0)))
+         (ts (car pr)) (vs (cdr pr)))
+    (match (g/gorilla-encode ts vs (g/default-limits))
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (and (fx= (len c) want-len)
+            (equal (sha/sha256-hex c) want-sha)
+            (check-vec-u8-parity ts vs)
+            (check-raw-u8-parity ts (g/f64-vec-bits vs)))))))
+
+;; Verifies all 3 >4 B/sample noisy-gauge 512-sample chunks (4.18, 6.61, 8.29 B/s) against base golden SHA-256s.
+(def- check-noisy-golden () -> bool
+  (and (check-one-noisy 1 12345 2140 "cb11150e094c1f6875b0a7fc79637ce18ee9eefe9c5e64ebe126eaabd16af72c")
+       (check-one-noisy 2 23456 3386 "121d1cf234aeadf6a48a4a3f4bff53fea7cbd03dbcb422c1cef7b271f897923e")
+       (check-one-noisy 3 34567 4244 "58e9f9e14fea72d08d6c366c5068c46a3abac03d740c0e0d07d3dc99604412b3")))
+
+;; Fills ts[i] = i for i in [0..n) for wide-index reset testing.
+(def- fill-seq-ts ((i i64) (n i64) (ts !i64-vec)) -> i64-vec
+  (if (fx>= i n) ts (fill-seq-ts (fx+ i 1) n (i64-vec-set ts i i))))
+
+;; W9: rs-at index mask regression on 1,048,578 samples (resets at indices 1 and 1,048,577 > 2^20 - 1).
+;; Reset at index 1 forces steps-vec into adv-reset at rk=1 where rs[1]=1,048,577 would truncate under a 2^20-1 mask;
+;; verifies eval-steps == increase-at == 2.0 and kills any 1048575 truncation bug.
+(def- w9-rs-at-wide-index () -> bool
+  (let* ((n 1048578)
+         (ts (fill-seq-ts 0 n (i64-vec-make n 0)))
+         (vs0 (f64-vec-make n 0.0))
+         (vs1 (f64-vec-set vs0 0 1.0))
+         (vs2 (f64-vec-set vs1 1048576 2.0))
+         (sm (g/make-samples ts vs2)))
+    (bind ((ok-ref bool) (ref f64)) (q/increase-at sm 1048577 1048575)
+      (and ok-ref (same ref 2.0)
+           (match (q/eval-steps sm 1 1048577 1048576 1048575 1)
+             ((r/Err _) nil)
+             ((r/Ok rs)
+              (and (fx= (q/samples-len rs) 2)
+                   (= (i64-vec-ref (g/samples-ts rs) 1) 1048577)
+                   (same (f64-vec-ref (g/samples-vals rs) 1) ref))))))))
+
+;; Fills an incompressible series of n samples (~19.1 B/sample) to exercise > 64 MiB chunk encoding.
+(def- mk-gt64m ((i i64) (n i64) (s i64) (ts !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)
+  (if (fx>= i n) (cons ts vs)
+    (let* ((s1 (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+           (s2 (fxand (fx+ (fx* s1 25214903917) 11) 281474976710655))
+           (tv (fx* (if (fx= (fxand i 1) 0) 1 -1) (fx+ 5000000000 (fxshl (fxand s1 16777215) 16))))
+           (vw (u64-or (u64-shl (u64 (fxand s1 1048575)) 32) (u64 (fxand s2 4294967295))))
+           (fv (tb/raw-bits-f64 (u64-or (u64 4607182418800017408) (u64-and vw 4503599627370495)))))
+      (mk-gt64m (fx+ i 1) n s2 (i64-vec-set ts i tv) (f64-vec-set vs i fv)))))
+
+;; W10: > 64 MiB Gorilla chunk encoding regression (3,600,000 incompressible samples -> 68,850,008 B > 67,108,864 B).
+;; Exercises u8w-finish -> u8w-finish-large sliced freeze and pins golden SHA-256 captured from base 3fef2929.
+(def- w10-gt64m-encode () -> bool
+  (let* ((pr (mk-gt64m 0 3600000 12345 (i64-vec-make 3600000 0) (f64-vec-make 3600000 0.0)))
+         (ts (car pr)) (vs (cdr pr)))
+    (match (g/gorilla-encode ts vs (g/default-limits))
+      ((r/Err _) nil)
+      ((r/Ok c)
+       (and (fx= (len c) 68850008)
+            (equal (sha/sha256-hex c) "84e45f956654cbf820282edeb573b93e31b8447ebd3bfbdec32a2331030ad8b2"))))))
+
 ;; The checks by name.
 (def- checks () -> (list (pair str (fn () bool)))
   (list (cons "c1-step-cap" c1-step-cap) (cons "c1-eval-direct" c1-eval-direct) (cons "c2-big-chunk" c2-big-chunk)
@@ -642,7 +915,10 @@
         (cons "w4-labels-o1-stack" w4-labels-o1-stack)
         (cons "w5-roll-on-and-forged" w5-roll-on-and-forged)
         (cons "w6-gorilla-query-parity" w6-gorilla-query-parity)
-        (cons "w7-clamp-irate-bits" w7-clamp-irate-bits)))
+        (cons "w7-clamp-irate-bits" w7-clamp-irate-bits)
+        (cons "w8-u8-paired-encoder" w8-u8-paired-encoder)
+        (cons "w9-rs-at-wide-index" w9-rs-at-wide-index)
+        (cons "w10-gt64m-encode" w10-gt64m-encode)))
 
 ;; Runs every check (or only the one named only) and counts failures.
 (def- run-all ((cs (list (pair str (fn () bool)))) (only str) (fails i64) (ran i64)) -> (pair i64 i64) (!io !try)
