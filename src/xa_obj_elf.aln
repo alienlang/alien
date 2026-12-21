@@ -423,7 +423,7 @@
 
 ;; True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 (def- xa-obj-rt-bss-prunable-p (nm)
-  (xa-set-has nm " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_slab_pool rt_otel_bss xa_qs_cells "))
+  (xa-set-has nm " rt_actor_buckets rt_pool_l0_done rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_slab_pool rt_otel_bss xa_qs_cells "))
 
 ;; Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
 (def- xa-obj-bss-treloc-refs (trelocs m)
@@ -2015,7 +2015,7 @@
                       (vec "" 0 0 0 0 0 0 "")
                       (vec (if gc-p ".text" text-sec-name) 1 6 (if gc-p (if (fx> text-align 16) text-align 16) t0-al) 0 0 0 (if gc-p "" text-str))
                       (vec ".data" 1 3 16 0 0 0 (if (fx= d0-end data-sz) data-str (sub data-str 0 d0-end)))
-                      (vec ".bss" 8 3 16 0 0 0 bss-sz)
+                      (vec ".bss" 8 3 64 0 0 0 bss-sz)
                       (if has-ro (vec ".rodata" 1 2 16 0 0 0 ro-str) nil)) nil))
          (n-rela (if gc-p (fx+ (xa-obj-elf-gc-cnt-map 0 k-txt trel-m 0) (xa-obj-elf-gc-cnt-map 0 d-tot drel-m 0)) 2))
          (sh-sym (fx+ head-n n-rela)) (sh-str (fx+ sh-sym 1)) (sh-shstr (fx+ sh-sym 2))
