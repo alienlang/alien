@@ -94,14 +94,14 @@
 
     ;; Compute FIPS 180-4 SHA-256 of msg[off..off+n) into scr[0..32) using 640-byte scratch scr.
     (def dhw_aln_sha256_span ((msg (slice u8)) (scr (slice u8 mut)) (off i64) (n i64)) -> i64
-      (if (or (< (len scr) 640) (< off 0) (< n 0) (> (+ off n) (len msg))) (return -1))
+      (if (or (< (len scr) 640) (< off 0) (< n 0) (> off (len msg)) (> n (- (len msg) off))) (return -1))
       (let* ((dmy i64 (call-leaf dhw_aln_sha256_init_k scr))
              (pos i64 0))
         (put-u32! scr 544 1779033703) (put-u32! scr 548 3144134277)
         (put-u32! scr 552 1013904242) (put-u32! scr 556 2773480762)
         (put-u32! scr 560 1359893119) (put-u32! scr 564 2600822924)
         (put-u32! scr 568 528734635)  (put-u32! scr 572 1541459225)
-        (while (<= (+ pos 64) n)
+        (while (>= (- n pos) 64)
           (let* ((bi i64 0))
             (while (< bi 16)
               (let* ((p i64 (+ (+ off pos) (shl bi 2)))
@@ -185,7 +185,7 @@
 (def xa-dhw-guest-tpm-src ()
   '(;; Write big-endian u32 v at buf[pos..pos+4).
     (def dhw_aln_be32_put ((buf (slice u8 mut)) (pos i64) (v i64)) -> i64
-      (if (or (< pos 0) (> (+ pos 4) (len buf))) (return -1))
+      (if (or (< pos 0) (< (len buf) 4) (> pos (- (len buf) 4))) (return -1))
       (put! buf pos (bit-and (shr v 24) 255))
       (put! buf (+ pos 1) (bit-and (shr v 16) 255))
       (put! buf (+ pos 2) (bit-and (shr v 8) 255))
@@ -194,7 +194,7 @@
 
     ;; Append 13-byte empty-password TPM 2.0 PWAP authorization area at buf[pos..pos+13).
     (def dhw_aln_tpm_pwap ((buf (slice u8 mut)) (pos i64)) -> i64
-      (if (or (< pos 0) (> (+ pos 13) (len buf))) (return -1))
+      (if (or (< pos 0) (< (len buf) 13) (> pos (- (len buf) 13))) (return -1))
       (let* ((p i64 (call-leaf dhw_aln_be32_put buf pos 9)))
         (set! p (call-leaf dhw_aln_be32_put buf p 1073741833))
         (put! buf p 0) (put! buf (+ p 1) 0) (put! buf (+ p 2) 0)
@@ -899,7 +899,9 @@
                (nv_ep i64 (load-u64 st 520))
                (plen i64 (load-u32 st 528))
                (psec i64 (load-u32 st 532)))
-          (if (or (!= magic 1095713355) (!= ver 1) (!= plen 1024) (!= psec (+ slot_base 1))) (return 2))
+          (if (or (!= magic 1095713355) (!= ver 1) (!= plen 1024)
+                  (u>= slot_base 4294967295) (!= psec (+ slot_base 1)))
+            (return 2))
           (let* ((dmy i64 (call-leaf dhw_aln_sha256_span st scr 512 88))
                  (diff1 i64 0) (diff2 i64 0) (i i64 0))
             (while (< i 32) (set! diff1 (bit-or diff1 (bit-xor (at scr i) (at st (+ 600 i))))) (set! i (+ i 1)))
