@@ -1829,15 +1829,16 @@
           (nth 0 g) (nth 0 ps) (nth 1 ps) (nth 2 ps) cands (map))))))
 
 ;; Scalar-replace small fixed-size (`<= 16` lanes) non-escaping `f64-vec` allocations (`rt_b_f64_vec_make` +
-;; `rt_fbip_f64_vec_set`/`rt_b_f64_vec_set` + constant-index `rt_b_f64_vec_ref`/`rt_b_f64_vec_len`) at `-O2`.
+;; `rt_fbip_f64_vec_set`/`rt_b_f64_vec_set` + constant-index `rt_b_f64_vec_ref`/`rt_b_f64_vec_len`/`h.is`/`h.null?`)
+;; on `loop-opt` functions (including `-Os` and `--wasm-compact`); phi-lane splitting stays gated off under `-Os`/`--wasm-compact`.
 (def xa-air-sroa-f64v-fn (fn dk)
   (let* ((attrs (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
+         (nb (vec-len blocks))
+         (sz-p (or (xa-air-v-has-attr-p attrs "opt-size")
+                   (xa-air-v-has-attr-p attrs "wasm-compact"))))
     (if (or (and (mapp dk) (has dk 'no-f64v-make))
             (fx<= nb 0) (fx> nb 300)
-            (xa-air-v-has-attr-p attrs "opt-size")
-            (xa-air-v-has-attr-p attrs "wasm-compact")
             (not (xa-air-opt-licm-tag-p attrs "loop-opt"))
             (xa-air-opt-has-handler-p blocks 0 nb)
             (not (xa-f64v-gate-blks blocks 0 nb)))
@@ -1864,17 +1865,21 @@
                  (esc-em (cdr cm))
                  (gr (xa-f64v-good-roots rks bad (map) nil))
                  (good (car gr))
-                 (gks (cdr gr))
-                 (id-obs (xa-f64v-id-obs-blks blocks 0 nb (map))))
-            (if (fx> (map-len good) 0)
-              (let* ((used0 (xa-air-sroa-defnames blocks 0 nb (map)))
-                     (act0 (xa-f64v-plan-node-dels nks nodes good (map)))
-                     (pl (xa-f64v-plan-acts gks (nth 3 ck) id-obs act0 (map) nil used0 0))
-                     (subm (xa-f64v-flat-subm (reverse (nth 2 pl)) (nth 1 pl) (map)))
-                     (drop (xa-f64v-plan-drops pks pmap nodes good (map))))
-                (xa-air-opt-rebuild-fn fn (xa-f64v-rw-blks blocks 0 nb (nth 0 pl) subm drop nil)))
-              (let ((pf (xa-f64v-run-phi-sroa fn blocks nb blkidx (cdr cfg) pvecs ci kf64 nodes nks pmap pks esc-em (nth 3 ck) id-obs rks)))
-                (if (null pf) fn pf)))))))))
+                 (gks (cdr gr)))
+            (cond
+              ((fx> (map-len good) 0)
+               (let* ((id-obs (xa-f64v-id-obs-blks blocks 0 nb (map)))
+                      (used0 (xa-air-sroa-defnames blocks 0 nb (map)))
+                      (act0 (xa-f64v-plan-node-dels nks nodes good (map)))
+                      (pl (xa-f64v-plan-acts gks (nth 3 ck) id-obs act0 (map) nil used0 0))
+                      (subm (xa-f64v-flat-subm (reverse (nth 2 pl)) (nth 1 pl) (map)))
+                      (drop (xa-f64v-plan-drops pks pmap nodes good (map))))
+                 (xa-air-opt-rebuild-fn fn (xa-f64v-rw-blks blocks 0 nb (nth 0 pl) subm drop nil))))
+              (sz-p fn)
+              (t
+               (let* ((id-obs (xa-f64v-id-obs-blks blocks 0 nb (map)))
+                      (pf (xa-f64v-run-phi-sroa fn blocks nb blkidx (cdr cfg) pvecs ci kf64 nodes nks pmap pks esc-em (nth 3 ck) id-obs rks)))
+                 (if (null pf) fn pf))))))))))
 
 ;;; ============================================================================
 ;;; Constant-Tag Jump Threading: Dominated Region-Parameter Lifting (Part 2a)
@@ -2412,14 +2417,12 @@
         t
         (xa-f64v-has-make-blks blocks (fx+ b 1) nb)))))
 
-;; Single module-level zero-alloc scan: true iff any eligible non-`-Os` `-O2` function in `fns` calls `rt_b_f64_vec_make`.
+;; Single module-level zero-alloc scan: true iff any `-O2`/`-Os` (`loop-opt`) function in `fns` calls `rt_b_f64_vec_make`.
 (def xa-f64v-mod-has-make-p (fns)
   (if (null fns)
     nil
     (let* ((fn (car fns)) (attrs (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn)))
       (if (and (xa-air-opt-licm-tag-p attrs "loop-opt")
-               (not (xa-air-v-has-attr-p attrs "opt-size"))
-               (not (xa-air-v-has-attr-p attrs "wasm-compact"))
                (xa-f64v-has-make-blks bs 0 (vec-len bs)))
         t
         (xa-f64v-mod-has-make-p (cdr fns))))))
