@@ -1963,10 +1963,22 @@
          (err-eq? (png/png-decode-image p-lim) "png: deflate: output exceeds limit")
          (err-eq? (png/png-decode-image (mk-3chunk-rgba-z 1024 512 z-bad2m)) "png: deflate: invalid code length code lengths"))))
 
+;; Verifies png-encode-adaptive-raw matches png-encode-raw 'adaptive bit-for-bit at levels 0 (stored) and 6 (Z_FILTERED).
+(def- test-adaptive-raw-parity () -> bool
+  (let* ((w 17) (h 9) (buf (u8-vec-make (fx* w (fx* h 4)) 137))
+         (emp (vec-make 0 (u8-vec-make 0 0)))
+         (r0a (penc/png-encode-adaptive-raw w h 4 8 'rgba buf emp 0 0))
+         (r0b (penc/png-encode-raw w h 4 8 'rgba buf emp 0 0 'adaptive))
+         (r6a (penc/png-encode-adaptive-raw w h 4 8 'rgba buf emp 0 6))
+         (r6b (penc/png-encode-raw w h 4 8 'rgba buf emp 0 6 'adaptive)))
+    (and (match r0a ((res/Ok a) (match r0b ((res/Ok b) (equal a b)) (_ nil))) (_ nil))
+         (match r6a ((res/Ok a) (match r6b ((res/Ok b) (equal a b)) (_ nil))) (_ nil)))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
     ((not (test-encode-roundtrips)) "FAIL: test-encode-roundtrips")
+    ((not (test-adaptive-raw-parity)) "FAIL: test-adaptive-raw-parity")
     ((not (test-subbyte-trns-meta)) "FAIL: test-subbyte-trns-meta")
     ((not (test-adam7)) "FAIL: test-adam7")
     ((not (test-security-rejections)) "FAIL: test-security-rejections")

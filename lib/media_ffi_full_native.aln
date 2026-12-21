@@ -79,7 +79,7 @@
                        (dst-fmt i64) (quality i64) (wl mc/WireLimits)) -> (res/Result str str)
   (let ((emout (mc/clamp-emout (mc/wirelimits-moutb wl))))
     (if (fx= dst-fmt 1)
-      (penc/png-encode-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive)
+      (penc/png-encode-adaptive-raw w h ch 8 cs buf (vec-make 0 (u8-vec-make 0 0)) 0 6)
       (match (img/image-make-cs w h ch 8 cs buf)
         ((res/Err e) (res/Err e))
         ((res/Ok im)
