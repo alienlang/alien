@@ -5,6 +5,21 @@
 (defmacro xav-amir-neg (name fn-lbl meta-ngc noguard &rest insts)
   `(cons ,name (list 'xa-air-mir-dump "neg" nil nil (list (list ,fn-lbl ,meta-ngc 80 ,noguard (list ,@insts))))))
 
+;; Build an AIR negative MIR fixture from a quoted instruction body (automatically prepending `(0 fn-lbl)`).
+(def- xav-amir-neg-q ((name str) (fn-lbl str) meta-ngc (noguard bool) (body list)) -> pair
+  (cons name (list 'xa-air-mir-dump "neg" nil nil (list (list fn-lbl meta-ngc 80 noguard (cons (list 0 fn-lbl) body))))))
+
+;; Build a standard framed AIR negative MIR fixture wrapping `body` in prologue `(18 5)(1 5 4)(20 meta-ngc)` and epilogue `(1 4 5)(19 5)(21)`.
+(def- xav-amir-neg-f ((name str) (fn-lbl str) meta-ngc (noguard bool) (body list)) -> pair
+  (xav-amir-neg-q name fn-lbl meta-ngc noguard
+    (cons '(18 5) (cons '(1 5 4) (cons (list 20 meta-ngc) (append body '((1 4 5) (19 5) (21))))))))
+
+;; Build a standard R2-03 AIR negative MIR fixture (`ngc=2`, `noguard=t`) with the shared R2-03 6-inst prologue and 5-inst epilogue.
+(def- xav-r203-neg ((name str) (fn-lbl str) (body list)) -> pair
+  (xav-amir-neg-q name fn-lbl 2 t
+    (append '((18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64))
+      (append body '((0 9) (2 3 5 -16) (1 4 5) (19 5) (21))))))
+
 ;; Packed slot-13 (`cd`, 56 unsigned bits) R2-03 field accessors, kept outside `fpm` so empty-`fpm` fast paths survive.
 ;; Layout: bits 0..15 dead, 16..19 mv, 20 clob-spill, 21..36 adr (ex-k56), 37..52 ptr60 (ex-k60), 53..55 k57/k58/k59.
 (defmacro xav-cd-adr (cd) `(fxand (fxshr ,cd 21) 65535))
@@ -678,485 +693,209 @@
 ;; Negative MIR tests 673..691: R2-03 address re-tagging via shr/shl, imul, lea-sib scale 3, and -8/and-rr, sub/neg, and push/pop r12 stays raw.
 (def- xav-air-negative-tests-r2-03 ()
   (list
-    (xav-amir-neg "air-mir-neg-adr-shr3-shl3-imul1-rbp" "xfn_n3r49_673" 2 t
-      (list 0 "xfn_n3r49_673")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 3) (list 34 0 3) (list 4 11 1) (list 37 0 11) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-shr3-shl3-rbp" "xfn_n3r49_674" 2 t
-      (list 0 "xfn_n3r49_674")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-shr3-shl3-guard-rbp" "xfn_n3r49_675" 2 t
-      (list 0 "xfn_n3r49_675")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 3) (list 34 0 3) (list 13 0 7) (list 5 "ne" 9) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 4 0 8) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-shr3-imul8-tcbase" "xfn_n3r49_676" 2 t
-      (list 0 "xfn_n3r49_676")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 0 0) (list 35 0 3) (list 4 11 8) (list 37 0 11) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-shr3-imulrri8-rbp" "xfn_n3r49_677" 2 t
-      (list 0 "xfn_n3r49_677")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 3) (list 77 3 0 8) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-andri-rbp" "xfn_n3r49_678" 2 t
-      (list 0 "xfn_n3r49_678")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 31 0 -8) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-andri-retaddr" "xfn_n3r49_679" 2 t
-      (list 0 "xfn_n3r49_679")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 31 0 -8) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-andri-fresh-ptr" "xfn_n3r49_680" 2 t
-      (list 0 "xfn_n3r49_680")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 14 0 12 1) (list 31 0 -8) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sub-neg-shr-shl-rbp" "xfn_n3r49_681" 2 t
-      (list 0 "xfn_n3r49_681")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 4 1 0) (list 24 1 0) (list 61 1) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-push-pop-r12" "xfn_n3r49_682" 2 t
-      (list 0 "xfn_n3r49_682")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 12) (list 18 0) (list 19 1) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-leasib-scale3-rbp-shr" "xfn_n3r61_683" 2 t
-      (list 0 "xfn_n3r61_683")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 3) (list 24 1 1) (list 148 3 1 0 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-leasib-scale3-rbp" "xfn_n3r61_684" 2 t
-      (list 0 "xfn_n3r61_684")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 24 1 1) (list 148 3 1 0 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-leasib-scale3-rbp-d8" "xfn_n3r61_685" 2 t
-      (list 0 "xfn_n3r61_685")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 24 1 1) (list 148 3 1 0 3 8) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-leasib-scale3-r12" "xfn_n3r61_686" 2 t
-      (list 0 "xfn_n3r61_686")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 148 3 1 12 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-leasib-scale3-retaddr" "xfn_n3r61_687" 2 t
-      (list 0 "xfn_n3r61_687")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 24 1 1) (list 148 3 1 0 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-shr4-shl4-rbp" "xfn_n3r61_688" 2 t
-      (list 0 "xfn_n3r61_688")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 4) (list 34 0 4) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-shr3-imulrri16-rbp" "xfn_n3r61_689" 2 t
-      (list 0 "xfn_n3r61_689")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 35 0 3) (list 77 3 0 16) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-andrr-rbp" "xfn_n3r61_690" 2 t
-      (list 0 "xfn_n3r61_690")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 4 1 -8) (list 26 0 1) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-andrr-fresh-ptr" "xfn_n3r61_691" 2 t
-      (list 0 "xfn_n3r61_691")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 14 0 12 1) (list 4 1 -8) (list 26 0 1) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-r203-neg "air-mir-neg-adr-shr3-shl3-imul1-rbp" "xfn_n3r49_673"
+      '((1 0 5) (35 0 3) (34 0 3) (4 11 1) (37 0 11) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-shr3-shl3-rbp" "xfn_n3r49_674"
+      '((1 0 5) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-amir-neg-f "air-mir-neg-adr-shr3-shl3-guard-rbp" "xfn_n3r49_675" 2 t
+      '((18 3) (20 7) (12 4 64) (1 0 5) (35 0 3) (34 0 3) (13 0 7) (5 "ne" 9) (1 3 0) (9 "rt_b_cons") (0 9) (4 0 8)
+        (2 3 5 -16)))
+    (xav-r203-neg "air-mir-neg-adr-shr3-imul8-tcbase" "xfn_n3r49_676"
+      '((70 0 0) (35 0 3) (4 11 8) (37 0 11) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-shr3-imulrri8-rbp" "xfn_n3r49_677" '((1 0 5) (35 0 3) (77 3 0 8) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-andri-rbp" "xfn_n3r49_678" '((1 0 5) (31 0 -8) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-andri-retaddr" "xfn_n3r49_679" '((2 0 5 8) (31 0 -8) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-andri-fresh-ptr" "xfn_n3r49_680" '((14 0 12 1) (31 0 -8) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sub-neg-shr-shl-rbp" "xfn_n3r49_681"
+      '((1 0 5) (4 1 0) (24 1 0) (61 1) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-push-pop-r12" "xfn_n3r49_682"
+      '((1 0 12) (18 0) (19 1) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-leasib-scale3-rbp-shr" "xfn_n3r61_683"
+      '((1 0 5) (35 0 3) (24 1 1) (148 3 1 0 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-leasib-scale3-rbp" "xfn_n3r61_684"
+      '((1 0 5) (24 1 1) (148 3 1 0 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-leasib-scale3-rbp-d8" "xfn_n3r61_685"
+      '((1 0 5) (24 1 1) (148 3 1 0 3 8) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-leasib-scale3-r12" "xfn_n3r61_686" '((24 1 1) (148 3 1 12 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-leasib-scale3-retaddr" "xfn_n3r61_687"
+      '((2 0 5 8) (24 1 1) (148 3 1 0 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-shr4-shl4-rbp" "xfn_n3r61_688"
+      '((1 0 5) (35 0 4) (34 0 4) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-shr3-imulrri16-rbp" "xfn_n3r61_689"
+      '((1 0 5) (35 0 3) (77 3 0 16) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-andrr-rbp" "xfn_n3r61_690" '((1 0 5) (4 1 -8) (26 0 1) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-andrr-fresh-ptr" "xfn_n3r61_691"
+      '((14 0 12 1) (4 1 -8) (26 0 1) (1 3 0) (9 "rt_b_cons")))))
 
 ;; Negative MIR tests 692..712: R63 LOW-1 SIB-indexed load / XMM round-trip provenance bypasses and MED-1 k38 delivery.
 (def- xav-air-negative-tests-r2-03-sib-xmm ()
   (list
-    (xav-amir-neg "air-mir-neg-adr-sib44-retaddr-shr-shl" "xfn_n3r63_692" 2 t
-      (list 0 "xfn_n3r63_692")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 8) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-savedrbp-andri" "xfn_n3r63_693" 2 t
-      (list 0 "xfn_n3r63_693")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 0) (list 31 0 -8) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-savedrbp-andrr" "xfn_n3r63_694" 2 t
-      (list 0 "xfn_n3r63_694")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 0) (list 4 2 -8) (list 26 0 2) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-retaddr-leasib3" "xfn_n3r63_695" 2 t
-      (list 0 "xfn_n3r63_695")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 8) (list 35 0 3) (list 24 2 2) (list 148 3 2 0 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-retaddr-imul8" "xfn_n3r63_696" 2 t
-      (list 0 "xfn_n3r63_696")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 8) (list 35 0 3) (list 77 3 0 8) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-xmm95-retaddr-shr-shl" "xfn_n3r63_697" 2 t
-      (list 0 "xfn_n3r63_697")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 95 0 5 8) (list 80 0 0) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-adr-sib44-retaddr-shr-shl" "xfn_n3r63_692"
+      '((24 1 1) (44 0 5 1 8) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-savedrbp-andri" "xfn_n3r63_693"
+      '((24 1 1) (44 0 5 1 0) (31 0 -8) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-savedrbp-andrr" "xfn_n3r63_694"
+      '((24 1 1) (44 0 5 1 0) (4 2 -8) (26 0 2) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-retaddr-leasib3" "xfn_n3r63_695"
+      '((24 1 1) (44 0 5 1 8) (35 0 3) (24 2 2) (148 3 2 0 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-retaddr-imul8" "xfn_n3r63_696"
+      '((24 1 1) (44 0 5 1 8) (35 0 3) (77 3 0 8) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-xmm95-retaddr-shr-shl" "xfn_n3r63_697"
+      '((95 0 5 8) (80 0 0) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
     ;; The saved rbp is a frame link: its XMM load is refused at once (R141); R1 twin link-adr-xmm95-retaddr-andrr.
-    (xav-amir-neg "air-mir-neg-adr-xmm95-savedrbp-andrr" "xfn_n3r63_698" 2 t
-      (list 0 "xfn_n3r63_698")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 95 0 5 0) (list 80 0 0) (list 4 2 -8) (list 26 0 2) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-rspbase-retaddr" "xfn_n3r63_699" 2 t
-      (list 0 "xfn_n3r63_699")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 4 1 88) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-r12spill-sib44-shr-shl" "xfn_n3r63_700" 2 t
-      (list 0 "xfn_n3r63_700")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 3 5 -48 12) (list 24 1 1) (list 44 0 5 1 -48) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib120-retaddr-shl3" "xfn_n3r63_701" 2 t
-      (list 0 "xfn_n3r63_701")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 120 0 5 1 8) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-rbpcopy-retaddr" "xfn_n3r63_702" 2 t
-      (list 0 "xfn_n3r63_702")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 2 5) (list 24 1 1) (list 44 0 2 1 8) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-xmm79-r12-shr-shl" "xfn_n3r63_703" 2 t
-      (list 0 "xfn_n3r63_703")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 79 0 12) (list 80 0 0) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-retaddr-xmm79-shr-shl" "xfn_n3r63_704" 2 t
-      (list 0 "xfn_n3r63_704")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 80 0 0) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-freshptr-xmm79-andri" "xfn_n3r63_705" 2 t
-      (list 0 "xfn_n3r63_705")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 14 0 12 1) (list 79 0 0) (list 80 0 0) (list 31 0 -8) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib40-retaddr-2byte-or" "xfn_n3r63_706" 2 t
-      (list 0 "xfn_n3r63_706")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 40 0 5 1 8) (list 40 2 5 1 9) (list 34 2 8) (list 25 0 2) (list 34 0 3) (list 1 3 0)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib42-retaddr-2dword-or" "xfn_n3r63_707" 2 t
-      (list 0 "xfn_n3r63_707")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 42 0 5 1 8) (list 42 2 5 1 12) (list 34 2 32) (list 25 0 2) (list 35 0 3) (list 34 0 3)
-      (list 1 3 0) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-gcslot-andrr" "xfn_n3r63_708" 2 t
-      (list 0 "xfn_n3r63_708")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 -24) (list 4 2 -8) (list 26 0 2) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-adr-xmm95-savedrbp-andrr" "xfn_n3r63_698"
+      '((95 0 5 0) (80 0 0) (4 2 -8) (26 0 2) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-rspbase-retaddr" "xfn_n3r63_699"
+      '((24 1 1) (44 0 4 1 88) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-r12spill-sib44-shr-shl" "xfn_n3r63_700"
+      '((3 5 -48 12) (24 1 1) (44 0 5 1 -48) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib120-retaddr-shl3" "xfn_n3r63_701"
+      '((24 1 1) (120 0 5 1 8) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-rbpcopy-retaddr" "xfn_n3r63_702"
+      '((1 2 5) (24 1 1) (44 0 2 1 8) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-xmm79-r12-shr-shl" "xfn_n3r63_703"
+      '((79 0 12) (80 0 0) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-retaddr-xmm79-shr-shl" "xfn_n3r63_704"
+      '((2 0 5 8) (79 0 0) (80 0 0) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-freshptr-xmm79-andri" "xfn_n3r63_705"
+      '((14 0 12 1) (79 0 0) (80 0 0) (31 0 -8) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib40-retaddr-2byte-or" "xfn_n3r63_706"
+      '((24 1 1) (40 0 5 1 8) (40 2 5 1 9) (34 2 8) (25 0 2) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib42-retaddr-2dword-or" "xfn_n3r63_707"
+      '((24 1 1) (42 0 5 1 8) (42 2 5 1 12) (34 2 32) (25 0 2) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-gcslot-andrr" "xfn_n3r63_708"
+      '((24 1 1) (44 0 5 1 -24) (4 2 -8) (26 0 2) (1 3 0) (9 "rt_b_cons")))
     ;; The 16-byte load reaches the first caller word, a frame link (R141); R1 twin link-adr-xmm97-header-andrr.
-    (xav-amir-neg "air-mir-neg-adr-xmm97-retaddr-andrr" "xfn_n3r63_709" 2 t
-      (list 0 "xfn_n3r63_709")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 97 0 5 8) (list 80 0 0) (list 4 2 -8) (list 26 0 2) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-adr-xmm97-retaddr-andrr" "xfn_n3r63_709"
+      '((97 0 5 8) (80 0 0) (4 2 -8) (26 0 2) (1 3 0) (9 "rt_b_cons")))
     ;; Half of the saved rbp is a frame link too (R141); R1 twin link-adr-xmm114-retaddr-shl3.
-    (xav-amir-neg "air-mir-neg-adr-xmm114-savedrbp-shl3" "xfn_n3r63_710" 2 t
-      (list 0 "xfn_n3r63_710")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 114 0 5 0) (list 80 0 0) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-adr-sib44-retaddr-cmov-andrr" "xfn_n3r63_711" 2 t
-      (list 0 "xfn_n3r63_711")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 24 1 1) (list 44 0 5 1 8) (list 4 2 0) (list 13 1 7) (list 76 "e" 2 0) (list 4 6 -8) (list 26 2 6)
-      (list 1 3 2) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r63-deliver-adr-k38" "xfn_n3r63_712" 0 t
-      (list 0 "xfn_n3r63_712") (list 18 5) (list 1 5 4) (list 20 0)
-      (list 2 7 5 8) (list 7 "rt_unwind_return"))))
+    (xav-r203-neg "air-mir-neg-adr-xmm114-savedrbp-shl3" "xfn_n3r63_710"
+      '((114 0 5 0) (80 0 0) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-adr-sib44-retaddr-cmov-andrr" "xfn_n3r63_711"
+      '((24 1 1) (44 0 5 1 8) (4 2 0) (13 1 7) (76 "e" 2 0) (4 6 -8) (26 2 6) (1 3 2) (9 "rt_b_cons")))
+    (xav-amir-neg-q "air-mir-neg-r63-deliver-adr-k38" "xfn_n3r63_712" 0 t
+      '((18 5) (1 5 4) (20 0) (2 7 5 8) (7 "rt_unwind_return")))))
 
 ;; Negative MIR tests 713..730: R65 LOW-1 XMM taint routes (cvt, magic cvtt, pmovmskb, XMM spill, upper lanes, 'nfx GC slots) and key-39 join.
 (def- xav-air-negative-tests-r65-xmm ()
   (list
-    (xav-amir-neg "air-mir-neg-r65-cvt92-93-retaddr" "xfn_n3r65_713" 2 t
-      (list 0 "xfn_n3r65_713")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 92 0 0) (list 93 0 0) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-cvt92-93-r12" "xfn_n3r65_714" 2 t
-      (list 0 "xfn_n3r65_714")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 92 0 12) (list 93 0 0) (list 35 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-r65-cvt92-93-retaddr" "xfn_n3r65_713"
+      '((2 0 5 8) (92 0 0) (93 0 0) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-cvt92-93-r12" "xfn_n3r65_714"
+      '((92 0 12) (93 0 0) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
     ;; The loaded saved rbp is a frame link, refused at the cvtsi2sd (R141); R1 twin link-adr-cvt92-93-retaddr-andri.
-    (xav-amir-neg "air-mir-neg-r65-cvt92-93-savedrbp-andri" "xfn_n3r65_715" 2 t
-      (list 0 "xfn_n3r65_715")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 0) (list 92 1 0) (list 93 0 1) (list 31 0 -8) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-movq-magic-cvtt-retaddr" "xfn_n3r65_716" 2 t
-      (list 0 "xfn_n3r65_716")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 4 1 4841369599423283200) (list 79 1 1) (list 83 0 1) (list 87 0 1)
-      (list 93 2 0) (list 35 2 3) (list 34 2 3) (list 1 3 2) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-pmovmskb84-retaddr" "xfn_n3r65_717" 2 t
-      (list 0 "xfn_n3r65_717")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 84 1 0) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-vpmovmskb132-retaddr" "xfn_n3r65_718" 2 t
-      (list 0 "xfn_n3r65_718")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 132 1 0) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmmst96-scratch-reload" "xfn_n3r65_719" 2 t
-      (list 0 "xfn_n3r65_719")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 96 5 -48 0) (list 2 1 5 -48) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmmst151-scratch-reload" "xfn_n3r65_720" 2 t
-      (list 0 "xfn_n3r65_720")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 151 5 -48 0) (list 2 1 5 -48) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-r65-cvt92-93-savedrbp-andri" "xfn_n3r65_715"
+      '((2 0 5 0) (92 1 0) (93 0 1) (31 0 -8) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-movq-magic-cvtt-retaddr" "xfn_n3r65_716"
+      '((2 0 5 8) (79 0 0) (4 1 4841369599423283200) (79 1 1) (83 0 1) (87 0 1) (93 2 0) (35 2 3) (34 2 3) (1 3 2)
+        (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-pmovmskb84-retaddr" "xfn_n3r65_717"
+      '((2 0 5 8) (79 0 0) (84 1 0) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-vpmovmskb132-retaddr" "xfn_n3r65_718"
+      '((2 0 5 8) (79 0 0) (132 1 0) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmmst96-scratch-reload" "xfn_n3r65_719"
+      '((2 0 5 8) (79 0 0) (96 5 -48 0) (2 1 5 -48) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmmst151-scratch-reload" "xfn_n3r65_720"
+      '((2 0 5 8) (79 0 0) (151 5 -48 0) (2 1 5 -48) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
     ;; Both ymm spans cover the saved rbp, a frame link (R141); R1 twins link-adr-ymm127-header-span-hi / -ymm106-header-lane3.
-    (xav-amir-neg "air-mir-neg-r65-ymm127-hdr-span-hi" "xfn_n3r65_721" 2 t
-      (list 0 "xfn_n3r65_721")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 127 0 5 -16) (list 112 1 0 1) (list 80 2 1) (list 35 2 3) (list 34 2 3) (list 1 3 2) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-ymm106-hdr-span-lane3" "xfn_n3r65_722" 2 t
-      (list 0 "xfn_n3r65_722")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 106 0 5 -24) (list 112 1 0 1) (list 153 1 1) (list 80 2 1) (list 35 2 3) (list 34 2 3) (list 1 3 2)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmm81-adr-upper-lane" "xfn_n3r65_723" 2 t
-      (list 0 "xfn_n3r65_723")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 3 5 -48 0) (list 81 1 5 -56) (list 153 1 1) (list 80 2 1) (list 35 2 3) (list 34 2 3)
-      (list 1 3 2) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-cvt92-93-freshptr-andri" "xfn_n3r65_724" 2 t
-      (list 0 "xfn_n3r65_724")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 14 0 12 1) (list 92 0 0) (list 93 1 0) (list 31 1 -8) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmmst115-ss-reload" "xfn_n3r65_725" 2 t
-      (list 0 "xfn_n3r65_725")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 115 5 -48 0) (list 2 1 5 -48) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-ymmst128-scratch-reload" "xfn_n3r65_726" 2 t
-      (list 0 "xfn_n3r65_726")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 79 0 0) (list 128 5 -80 0) (list 2 1 5 -80) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmm95-nfxslot-andri" "xfn_n3r65_727" 2 t
-      (list 0 "xfn_n3r65_727")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 0 50) (list 3 5 -24 0) (list 95 0 5 -24) (list 80 1 0)
-      (list 31 1 -8) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmm95-nfxslot-shrshl" "xfn_n3r65_728" 2 t
-      (list 0 "xfn_n3r65_728")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 0 50) (list 3 5 -24 0) (list 95 0 5 -24) (list 80 1 0)
-      (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5)
-      (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xmm81-nfxslot-lane-andri" "xfn_n3r65_729" 2 t
-      (list 0 "xfn_n3r65_729")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 0 50) (list 3 5 -24 0) (list 81 0 5 -32) (list 153 0 0)
-      (list 80 1 0) (list 31 1 -8) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5)
-      (list 21))
-    (xav-amir-neg "air-mir-neg-r65-join-xmm-taint-one-arm" "xfn_n3r65_730" 2 t
-      (list 0 "xfn_n3r65_730")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 28 2 2) (list 5 "e" 77) (list 79 0 0) (list 0 77) (list 80 1 0) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-r203-neg "air-mir-neg-r65-ymm127-hdr-span-hi" "xfn_n3r65_721"
+      '((127 0 5 -16) (112 1 0 1) (80 2 1) (35 2 3) (34 2 3) (1 3 2) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-ymm106-hdr-span-lane3" "xfn_n3r65_722"
+      '((106 0 5 -24) (112 1 0 1) (153 1 1) (80 2 1) (35 2 3) (34 2 3) (1 3 2) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmm81-adr-upper-lane" "xfn_n3r65_723"
+      '((2 0 5 8) (3 5 -48 0) (81 1 5 -56) (153 1 1) (80 2 1) (35 2 3) (34 2 3) (1 3 2) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-cvt92-93-freshptr-andri" "xfn_n3r65_724"
+      '((14 0 12 1) (92 0 0) (93 1 0) (31 1 -8) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmmst115-ss-reload" "xfn_n3r65_725"
+      '((2 0 5 8) (79 0 0) (115 5 -48 0) (2 1 5 -48) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-ymmst128-scratch-reload" "xfn_n3r65_726"
+      '((2 0 5 8) (79 0 0) (128 5 -80 0) (2 1 5 -80) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmm95-nfxslot-andri" "xfn_n3r65_727"
+      '((4 7 7) (4 6 7) (9 "rt_b_cons") (0 50) (3 5 -24 0) (95 0 5 -24) (80 1 0) (31 1 -8) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmm95-nfxslot-shrshl" "xfn_n3r65_728"
+      '((4 7 7) (4 6 7) (9 "rt_b_cons") (0 50) (3 5 -24 0) (95 0 5 -24) (80 1 0) (35 1 3) (34 1 3) (1 3 1)
+        (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xmm81-nfxslot-lane-andri" "xfn_n3r65_729"
+      '((4 7 7) (4 6 7) (9 "rt_b_cons") (0 50) (3 5 -24 0) (81 0 5 -32) (153 0 0) (80 1 0) (31 1 -8) (1 3 1)
+        (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-join-xmm-taint-one-arm" "xfn_n3r65_730"
+      '((2 0 5 8) (28 2 2) (5 "e" 77) (79 0 0) (0 77) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))))
 
 ;; Negative MIR tests 731..742: R65 LOW-2 profiling-counter and writable TC-word round trips, plus MED-1 real-pointer controls.
 (def- xav-air-negative-tests-r65-xpc-tc ()
   (list
-    (xav-amir-neg "air-mir-neg-r65-xpc-retaddr-retag" "xfn_n3r65_731" 2 t
-      (list 0 "xfn_n3r65_731")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 17 "xpc_0" 0) (list 16 1 "xpc_0") (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xpc-r12-retag" "xfn_n3r65_732" 2 t
-      (list 0 "xfn_n3r65_732")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 17 "xpc_0" 12) (list 16 1 "xpc_0") (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xpc-join-one-arm" "xfn_n3r65_733" 2 t
-      (list 0 "xfn_n3r65_733")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 28 2 2) (list 5 "e" 77) (list 17 "xpc_0" 0) (list 0 77) (list 16 1 "xpc_0") (list 35 1 3)
-      (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-xpc-freshptr-andri" "xfn_n3r65_734" 2 t
-      (list 0 "xfn_n3r65_734")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 14 0 12 1) (list 17 "xpc_0" 0) (list 16 1 "xpc_0") (list 31 1 -8) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-gs328-fuel-retaddr" "xfn_n3r65_735" 2 t
-      (list 0 "xfn_n3r65_735")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 71 328 0) (list 70 1 328) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-gs216-mvcnt-retaddr" "xfn_n3r65_736" 2 t
-      (list 0 "xfn_n3r65_736")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 71 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-gs328-fuel-r12-andri" "xfn_n3r65_737" 2 t
-      (list 0 "xfn_n3r65_737")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 71 328 12) (list 70 1 328) (list 31 1 -8) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-tcb-fuel-store-reload" "xfn_n3r65_738" 2 t
-      (list 0 "xfn_n3r65_738")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 3 2 328 0) (list 2 1 2 328) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-gs-store-tcb-reload" "xfn_n3r65_739" 2 t
-      (list 0 "xfn_n3r65_739")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 2 1 2 328) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-tcb-store-gs-reload-mvcnt" "xfn_n3r65_740" 2 t
-      (list 0 "xfn_n3r65_740")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 3 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-ptr-path-fxand" "xfn_n3r65_741" 2 t
-      (list 0 "xfn_n3r65_741")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 0 50) (list 1 1 0) (list 28 2 2) (list 5 "e" 77)
-      (list 4 1 8) (list 0 77) (list 31 1 1073741816) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r65-ptr-spill-fxand" "xfn_n3r65_742" 2 t
-      (list 0 "xfn_n3r65_742")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 0 50) (list 3 5 -24 0) (list 28 2 2) (list 5 "e" 77)
-      (list 142 5 -24 7) (list 0 77) (list 2 1 5 -24) (list 31 1 1073741816) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-r203-neg "air-mir-neg-r65-xpc-retaddr-retag" "xfn_n3r65_731"
+      '((2 0 5 8) (17 "xpc_0" 0) (16 1 "xpc_0") (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xpc-r12-retag" "xfn_n3r65_732"
+      '((17 "xpc_0" 12) (16 1 "xpc_0") (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xpc-join-one-arm" "xfn_n3r65_733"
+      '((2 0 5 8) (28 2 2) (5 "e" 77) (17 "xpc_0" 0) (0 77) (16 1 "xpc_0") (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-xpc-freshptr-andri" "xfn_n3r65_734"
+      '((14 0 12 1) (17 "xpc_0" 0) (16 1 "xpc_0") (31 1 -8) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-gs328-fuel-retaddr" "xfn_n3r65_735"
+      '((2 0 5 8) (71 328 0) (70 1 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-gs216-mvcnt-retaddr" "xfn_n3r65_736"
+      '((2 0 5 8) (71 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-gs328-fuel-r12-andri" "xfn_n3r65_737"
+      '((71 328 12) (70 1 328) (31 1 -8) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-tcb-fuel-store-reload" "xfn_n3r65_738"
+      '((70 2 0) (2 0 5 8) (3 2 328 0) (2 1 2 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-gs-store-tcb-reload" "xfn_n3r65_739"
+      '((70 2 0) (2 0 5 8) (71 328 0) (2 1 2 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-tcb-store-gs-reload-mvcnt" "xfn_n3r65_740"
+      '((70 2 0) (2 0 5 8) (3 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-ptr-path-fxand" "xfn_n3r65_741"
+      '((4 7 7) (4 6 7) (9 "rt_b_cons") (0 50) (1 1 0) (28 2 2) (5 "e" 77) (4 1 8) (0 77) (31 1 1073741816)
+        (3 5 -24 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r65-ptr-spill-fxand" "xfn_n3r65_742"
+      '((4 7 7) (4 6 7) (9 "rt_b_cons") (0 50) (3 5 -24 0) (28 2 2) (5 "e" 77) (142 5 -24 7) (0 77) (2 1 5 -24)
+        (31 1 1073741816) (3 5 -24 1) (9 "rt_b_cons")))))
 
 ;; Negative MIR tests 743..763: R67 LOW-2 thread-context return-address leaks via lock RMW and XMM loads/stores through 'tcb.
 (def- xav-air-negative-tests-r67-tc ()
   (list
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xadd72" "xfn_n3r67_743" 2 t
-      (list 0 "xfn_n3r67_743")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 4 1 0) (list 72 2 328 1) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xchg73" "xfn_n3r67_744" 2 t
-      (list 0 "xfn_n3r67_744")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 4 1 0) (list 73 2 328 1) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-cmpxchg74" "xfn_n3r67_745" 2 t
-      (list 0 "xfn_n3r67_745")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 1 5 8) (list 71 328 1) (list 4 0 0) (list 4 1 0) (list 74 2 328 1) (list 35 0 3)
-      (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-mvcnt-xchg73" "xfn_n3r67_746" 2 t
-      (list 0 "xfn_n3r67_746")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 216 0) (list 4 1 0) (list 73 2 216 1) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-xadd72-store-gs-reload" "xfn_n3r67_747" 2 t
-      (list 0 "xfn_n3r67_747")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 72 2 328 0) (list 70 1 328) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-xchg73-store-gs-reload" "xfn_n3r67_748" 2 t
-      (list 0 "xfn_n3r67_748")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 73 2 328 0) (list 70 1 328) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-cmpxchg74-store-gs-reload" "xfn_n3r67_749" 2 t
-      (list 0 "xfn_n3r67_749")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 1 5 8) (list 4 0 0) (list 74 2 328 1) (list 70 1 328) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm95-movq" "xfn_n3r67_750" 2 t
-      (list 0 "xfn_n3r67_750")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 95 0 2 328) (list 80 1 0) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-mvcnt-xmm111-movq" "xfn_n3r67_751" 2 t
-      (list 0 "xfn_n3r67_751")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 216 0) (list 111 0 2 216) (list 80 1 0) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm114-shl3" "xfn_n3r67_752" 2 t
-      (list 0 "xfn_n3r67_752")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 114 0 2 328) (list 80 1 0) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-mvcnt-xmm126-shl3" "xfn_n3r67_753" 2 t
-      (list 0 "xfn_n3r67_753")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 216 0) (list 126 0 2 216) (list 80 1 0) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm81-span16" "xfn_n3r67_754" 2 t
-      (list 0 "xfn_n3r67_754")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 81 0 2 320) (list 153 0 0) (list 80 1 0) (list 35 1 3)
-      (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm97-span16" "xfn_n3r67_755" 2 t
-      (list 0 "xfn_n3r67_755")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 97 0 2 320) (list 153 0 0) (list 80 1 0) (list 35 1 3)
-      (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm134-span16" "xfn_n3r67_756" 2 t
-      (list 0 "xfn_n3r67_756")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 134 0 2 320) (list 153 0 0) (list 80 1 0) (list 35 1 3)
-      (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm171-span16" "xfn_n3r67_757" 2 t
-      (list 0 "xfn_n3r67_757")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 171 0 2 320) (list 153 0 0) (list 80 1 0) (list 35 1 3)
-      (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm95-cvtt93" "xfn_n3r67_758" 2 t
-      (list 0 "xfn_n3r67_758")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 95 0 2 328) (list 93 1 0) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-tcb-fuel-xmm95-pmovmskb84" "xfn_n3r67_759" 2 t
-      (list 0 "xfn_n3r67_759")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 328 0) (list 95 0 2 328) (list 84 1 0) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-xmm-st96-tcb-fuel-reload" "xfn_n3r67_760" 2 t
-      (list 0 "xfn_n3r67_760")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 79 0 0) (list 96 2 328 0) (list 70 1 328) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-xmm-st115-tcb-fuel-reload" "xfn_n3r67_761" 2 t
-      (list 0 "xfn_n3r67_761")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 79 0 0) (list 115 2 328 0) (list 70 1 328) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload" "xfn_n3r67_762" 2 t
-      (list 0 "xfn_n3r67_762")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 79 0 0) (list 98 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload" "xfn_n3r67_763" 2 t
-      (list 0 "xfn_n3r67_763")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 79 0 0) (list 151 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xadd72" "xfn_n3r67_743"
+      '((70 2 0) (2 0 5 8) (71 328 0) (4 1 0) (72 2 328 1) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xchg73" "xfn_n3r67_744"
+      '((70 2 0) (2 0 5 8) (71 328 0) (4 1 0) (73 2 328 1) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-cmpxchg74" "xfn_n3r67_745"
+      '((70 2 0) (2 1 5 8) (71 328 1) (4 0 0) (4 1 0) (74 2 328 1) (35 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-mvcnt-xchg73" "xfn_n3r67_746"
+      '((70 2 0) (2 0 5 8) (71 216 0) (4 1 0) (73 2 216 1) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-xadd72-store-gs-reload" "xfn_n3r67_747"
+      '((70 2 0) (2 0 5 8) (72 2 328 0) (70 1 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-xchg73-store-gs-reload" "xfn_n3r67_748"
+      '((70 2 0) (2 0 5 8) (73 2 328 0) (70 1 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-cmpxchg74-store-gs-reload" "xfn_n3r67_749"
+      '((70 2 0) (2 1 5 8) (4 0 0) (74 2 328 1) (70 1 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm95-movq" "xfn_n3r67_750"
+      '((70 2 0) (2 0 5 8) (71 328 0) (95 0 2 328) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-mvcnt-xmm111-movq" "xfn_n3r67_751"
+      '((70 2 0) (2 0 5 8) (71 216 0) (111 0 2 216) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm114-shl3" "xfn_n3r67_752"
+      '((70 2 0) (2 0 5 8) (71 328 0) (114 0 2 328) (80 1 0) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-mvcnt-xmm126-shl3" "xfn_n3r67_753"
+      '((70 2 0) (2 0 5 8) (71 216 0) (126 0 2 216) (80 1 0) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm81-span16" "xfn_n3r67_754"
+      '((70 2 0) (2 0 5 8) (71 328 0) (81 0 2 320) (153 0 0) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm97-span16" "xfn_n3r67_755"
+      '((70 2 0) (2 0 5 8) (71 328 0) (97 0 2 320) (153 0 0) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm134-span16" "xfn_n3r67_756"
+      '((70 2 0) (2 0 5 8) (71 328 0) (134 0 2 320) (153 0 0) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm171-span16" "xfn_n3r67_757"
+      '((70 2 0) (2 0 5 8) (71 328 0) (171 0 2 320) (153 0 0) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm95-cvtt93" "xfn_n3r67_758"
+      '((70 2 0) (2 0 5 8) (71 328 0) (95 0 2 328) (93 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-tcb-fuel-xmm95-pmovmskb84" "xfn_n3r67_759"
+      '((70 2 0) (2 0 5 8) (71 328 0) (95 0 2 328) (84 1 0) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-xmm-st96-tcb-fuel-reload" "xfn_n3r67_760"
+      '((70 2 0) (2 0 5 8) (79 0 0) (96 2 328 0) (70 1 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-xmm-st115-tcb-fuel-reload" "xfn_n3r67_761"
+      '((70 2 0) (2 0 5 8) (79 0 0) (115 2 328 0) (70 1 328) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload" "xfn_n3r67_762"
+      '((70 2 0) (2 0 5 8) (79 0 0) (98 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload" "xfn_n3r67_763"
+      '((70 2 0) (2 0 5 8) (79 0 0) (151 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))))
 
 ;; Negative MIR tests 978..985 (W8-7): the mv-count twins of R65/R67 thread-context return-address round trips
 ;; 738/739/747..750/760/761, whose fuel-slot fixtures W7-4's fuel integrity rule now refuses at the gs:[328] store
@@ -1164,228 +903,137 @@
 ;; mov, lock xadd / xchg / cmpxchg or an XMM store reloads raw, so it never becomes a GC root.
 (def- xav-air-negative-tests-r67-tc216 ()
   (list
-    (xav-amir-neg "air-mir-neg-w87-tcb-mvcnt-store-reload" "xfn_w87t_975" 2 t
-      (list 0 "xfn_w87t_975")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 3 2 216 0) (list 2 1 2 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-gs-mvcnt-store-tcb-reload" "xfn_w87t_976" 2 t
-      (list 0 "xfn_w87t_976")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 71 216 0) (list 2 1 2 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-tcb-mvcnt-xadd72-gs-reload" "xfn_w87t_977" 2 t
-      (list 0 "xfn_w87t_977")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 72 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-tcb-mvcnt-xchg73-gs-reload" "xfn_w87t_978" 2 t
-      (list 0 "xfn_w87t_978")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 73 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-tcb-mvcnt-cmpxchg74-gs-reload" "xfn_w87t_979" 2 t
-      (list 0 "xfn_w87t_979")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 1 5 8) (list 4 0 0) (list 74 2 216 1) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-xmm-st96-tcb-mvcnt-reload" "xfn_w87t_980" 2 t
-      (list 0 "xfn_w87t_980")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 79 0 0) (list 96 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload" "xfn_w87t_981" 2 t
-      (list 0 "xfn_w87t_981")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 79 0 0) (list 115 2 216 0) (list 70 1 216) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-w87-tcb-mvcnt-xmm95-movq" "xfn_w87t_982" 2 t
-      (list 0 "xfn_w87t_982")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 70 2 0) (list 2 0 5 8) (list 3 2 216 0) (list 95 0 2 216) (list 80 1 0) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-      (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-r203-neg "air-mir-neg-w87-tcb-mvcnt-store-reload" "xfn_w87t_975"
+      '((70 2 0) (2 0 5 8) (3 2 216 0) (2 1 2 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-gs-mvcnt-store-tcb-reload" "xfn_w87t_976"
+      '((70 2 0) (2 0 5 8) (71 216 0) (2 1 2 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-tcb-mvcnt-xadd72-gs-reload" "xfn_w87t_977"
+      '((70 2 0) (2 0 5 8) (72 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-tcb-mvcnt-xchg73-gs-reload" "xfn_w87t_978"
+      '((70 2 0) (2 0 5 8) (73 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-tcb-mvcnt-cmpxchg74-gs-reload" "xfn_w87t_979"
+      '((70 2 0) (2 1 5 8) (4 0 0) (74 2 216 1) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-xmm-st96-tcb-mvcnt-reload" "xfn_w87t_980"
+      '((70 2 0) (2 0 5 8) (79 0 0) (96 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload" "xfn_w87t_981"
+      '((70 2 0) (2 0 5 8) (79 0 0) (115 2 216 0) (70 1 216) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-w87-tcb-mvcnt-xmm95-movq" "xfn_w87t_982"
+      '((70 2 0) (2 0 5 8) (3 2 216 0) (95 0 2 216) (80 1 0) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))))
 
 ;; Negative MIR tests: R69 MED-1 op 183 (`ror r64`) provenance propagation and Wave-10 no-heap-regs r12/r13 laundering.
 (def- xav-air-negative-tests-r69-w10-ror ()
   (list
     ;; op 183 (`ror r64, imm8`) propagates R2-03 address provenance so a following `shl 3` stays raw
-    (xav-amir-neg "air-mir-neg-r69-adr-ror183-shl3-rbp" "xfn_n3r69_764" 2 t
-      (list 0 "xfn_n3r69_764")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 0 5) (list 183 0 3) (list 34 0 3) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-r69-adr-ror183-shl3-rbp" "xfn_n3r69_764"
+      '((1 0 5) (183 0 3) (34 0 3) (1 3 0) (9 "rt_b_cons")))
     ;; nhr r12 still holds nursery pointer hp right after saving to its declared slot before overwrite
-    (xav-amir-neg "air-mir-neg-r69-nhr-r12-before-overwrite" "xfn_n3r69_765" 0 t
-      (list 0 "xfn_n3r69_765")
-      (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
-      (list 1 7 12) (list 35 7 3) (list 34 7 3) (list 7 "rt_unwind_return"))
+    (xav-amir-neg-q "air-mir-neg-r69-nhr-r12-before-overwrite" "xfn_n3r69_765" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (1 7 12) (35 7 3) (34 7 3) (7 "rt_unwind_return")))
     ;; nhr r13 still holds nursery limit hl right after saving to its declared slot before overwrite
-    (xav-amir-neg "air-mir-neg-r69-nhr-r13-before-overwrite" "xfn_n3r69_766" 0 t
-      (list 0 "xfn_n3r69_766")
-      (list 18 5) (list 1 5 4) (list 20 1515870722) (list 12 4 24) (list 3 5 -16 13)
-      (list 1 7 13) (list 31 7 -8) (list 7 "rt_unwind_return"))
+    (xav-amir-neg-q "air-mir-neg-r69-nhr-r13-before-overwrite" "xfn_n3r69_766" 0 t
+      '((18 5) (1 5 4) (20 1515870722) (12 4 24) (3 5 -16 13) (1 7 13) (31 7 -8) (7 "rt_unwind_return")))
     ;; one-arm branch (clean target visits join first, then hp fallthrough merges in) keeps key-56 provenance at join
-    (xav-amir-neg "air-mir-neg-r69-nhr-r12-one-arm-launder" "xfn_n3r69_767" 0 t
-      (list 0 "xfn_n3r69_767")
-      (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
-      (list 28 7 7) (list 5 "e" 76) (list 7 77) (list 0 76) (list 4 12 40) (list 0 77)
-      (list 1 7 12) (list 35 7 3) (list 34 7 3) (list 7 "rt_unwind_return"))
+    (xav-amir-neg-q "air-mir-neg-r69-nhr-r12-one-arm-launder" "xfn_n3r69_767" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (28 7 7) (5 "e" 76) (7 77) (0 76) (4 12 40) (0 77)
+        (1 7 12) (35 7 3) (34 7 3) (7 "rt_unwind_return")))
     ;; reloading the saved r12 nursery pointer out of its declared save slot stays `'adr`
-    (xav-amir-neg "air-mir-neg-r69-nhr-r12-saved-slot-reload" "xfn_n3r69_768" 0 t
-      (list 0 "xfn_n3r69_768")
-      (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
-      (list 4 12 40) (list 2 7 5 -16) (list 35 7 3) (list 34 7 3) (list 7 "rt_unwind_return"))
+    (xav-amir-neg-q "air-mir-neg-r69-nhr-r12-saved-slot-reload" "xfn_n3r69_768" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (4 12 40) (2 7 5 -16) (35 7 3) (34 7 3)
+        (7 "rt_unwind_return")))
     ;; restoring r12 from its save slot re-marks r12 in key 56 as an address
-    (xav-amir-neg "air-mir-neg-r69-nhr-r12-after-restore" "xfn_n3r69_769" 0 t
-      (list 0 "xfn_n3r69_769")
-      (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
-      (list 4 12 40) (list 2 12 5 -16) (list 1 7 12) (list 35 7 3) (list 34 7 3) (list 7 "rt_unwind_return"))
+    (xav-amir-neg-q "air-mir-neg-r69-nhr-r12-after-restore" "xfn_n3r69_769" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (4 12 40) (2 12 5 -16) (1 7 12) (35 7 3) (34 7 3)
+        (7 "rt_unwind_return")))
     ;; fixnum guard (`test rax, 7; jne`) must not re-tag a return address marked only in fpm key 56
-    (xav-amir-neg "air-mir-neg-r69-adr-retaddr-fxguard" "xfn_n3r69_770" 2 t
-      (list 0 "xfn_n3r69_770")
-      (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 0 5 8) (list 13 0 7) (list 5 "ne" 9) (list 1 3 0) (list 9 "rt_b_cons")
-      (list 0 9) (list 4 0 8) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-r69-adr-retaddr-fxguard" "xfn_n3r69_770" 2 t
+      '((18 3) (20 7) (12 4 64) (2 0 5 8) (13 0 7) (5 "ne" 9) (1 3 0) (9 "rt_b_cons") (0 9) (4 0 8) (2 3 5 -16)))))
 
 ;; Negative MIR tests 771..792: R71 LOW-1 `'adr` spill-slot lock RMW / partial-overwrite / unaligned-store seals,
 ;; running-count key-57 `'uninit` reload seal, and LOW-2 borrowed-r12 `lea` (op 14) key-60 / forgery fixtures.
 (def- xav-air-negative-tests-r71-rmw-partial ()
   (list
-    (xav-amir-neg "air-mir-neg-r71-rmw-xchg-retaddr" "xfn_n3r71_771" 2 t
-      (list 0 "xfn_n3r71_771") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 4 0 40) (list 3 5 -40 0) (list 73 5 -40 1) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-rmw-xadd-retaddr" "xfn_n3r71_772" 2 t
-      (list 0 "xfn_n3r71_772") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 4 0 0) (list 3 5 -40 0) (list 72 5 -40 1) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-rmw-cmpxchg-retaddr" "xfn_n3r71_773" 2 t
-      (list 0 "xfn_n3r71_773") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 4 0 0) (list 3 5 -40 0) (list 74 5 -40 1) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-rmw-xchg-r12copy" "xfn_n3r71_774" 2 t
-      (list 0 "xfn_n3r71_774") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 1 12) (list 4 0 40) (list 3 5 -40 0) (list 73 5 -40 1) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-r203-neg "air-mir-neg-r71-rmw-xchg-retaddr" "xfn_n3r71_771"
+      '((2 1 5 8) (4 0 40) (3 5 -40 0) (73 5 -40 1) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-rmw-xadd-retaddr" "xfn_n3r71_772"
+      '((2 1 5 8) (4 0 0) (3 5 -40 0) (72 5 -40 1) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-rmw-cmpxchg-retaddr" "xfn_n3r71_773"
+      '((2 1 5 8) (4 0 0) (3 5 -40 0) (74 5 -40 1) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-rmw-xchg-r12copy" "xfn_n3r71_774"
+      '((1 1 12) (4 0 40) (3 5 -40 0) (73 5 -40 1) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
     ;; The saved rbp is a frame link, refused at the xchg store (R141); air-mir-neg-r71-rmw-xchg-retaddr is its R1 twin.
-    (xav-amir-neg "air-mir-neg-r71-rmw-xchg-savedrbp" "xfn_n3r71_775" 2 t
-      (list 0 "xfn_n3r71_775") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 0) (list 4 0 40) (list 3 5 -40 0) (list 73 5 -40 1) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-rmw-xadd-old-adr" "xfn_n3r71_776" 2 t
-      (list 0 "xfn_n3r71_776") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 3 5 -40 1) (list 4 0 0) (list 72 5 -40 0) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-rmw-cmpxchg-old-adr" "xfn_n3r71_777" 2 t
-      (list 0 "xfn_n3r71_777") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 3 5 -40 1) (list 4 0 0) (list 74 5 -40 0) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-partial8-over-adr" "xfn_n3r71_778" 2 t
-      (list 0 "xfn_n3r71_778") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 3 5 -40 1) (list 4 0 0) (list 39 5 -40 0) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-partial16-over-adr" "xfn_n3r71_779" 2 t
-      (list 0 "xfn_n3r71_779") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 3 5 -40 1) (list 4 0 0) (list 144 5 -34 0) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-partial32hi-over-adr" "xfn_n3r71_780" 2 t
-      (list 0 "xfn_n3r71_780") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 3 5 -40 1) (list 4 0 0) (list 136 5 -36 0) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-partial32hi-over-adr-r12" "xfn_n3r71_781" 2 t
-      (list 0 "xfn_n3r71_781") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 1 12) (list 3 5 -40 1) (list 4 0 0) (list 136 5 -36 0) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3)
-      (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-xmm-movss-over-adr" "xfn_n3r71_782" 2 t
-      (list 0 "xfn_n3r71_782") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 2 1 5 8) (list 3 5 -40 1) (list 4 0 0) (list 79 0 0) (list 115 5 -36 0) (list 2 1 5 -40) (list 35 1 3)
-      (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-nhr-xchg-hp" "xfn_n3r71_783" 0 t
-      (list 0 "xfn_n3r71_783") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 40) (list 3 5 -16 12)
-      (list 4 0 40) (list 3 5 -24 0) (list 73 5 -24 12) (list 2 7 5 -24) (list 35 7 3) (list 34 7 3)
-      (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-nhr-xadd-hp" "xfn_n3r71_784" 0 t
-      (list 0 "xfn_n3r71_784") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 40) (list 3 5 -16 12)
-      (list 4 0 0) (list 3 5 -24 0) (list 72 5 -24 12) (list 2 7 5 -24) (list 35 7 3) (list 34 7 3)
-      (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-nhr-cmpxchg-hpcopy" "xfn_n3r71_785" 0 t
-      (list 0 "xfn_n3r71_785") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 40) (list 3 5 -16 12)
-      (list 1 6 12) (list 4 0 0) (list 3 5 -24 0) (list 74 5 -24 6) (list 2 7 5 -24) (list 35 7 3) (list 34 7 3)
-      (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-nhr-partial32hi-hp" "xfn_n3r71_786" 0 t
-      (list 0 "xfn_n3r71_786") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 40) (list 3 5 -16 12)
-      (list 3 5 -24 12) (list 4 0 0) (list 136 5 -20 0) (list 2 7 5 -24) (list 35 7 3) (list 34 7 3)
-      (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-nhr-xchg-unsaved-r13" "xfn_n3r71_787" 0 t
-      (list 0 "xfn_n3r71_787") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 40) (list 3 5 -16 12)
-      (list 1 6 13) (list 4 0 40) (list 3 5 -24 0) (list 73 5 -24 6) (list 2 7 5 -24) (list 35 7 3) (list 34 7 3)
-      (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-unaligned-movmr-r12" "xfn_n3r71_788" 2 t
-      (list 0 "xfn_n3r71_788") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 3 5 -44 12) (list 2 1 5 -48) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-partial32-store-r12" "xfn_n3r71_789" 2 t
-      (list 0 "xfn_n3r71_789") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 136 5 -40 12) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri" "xfn_n3r71_790" 0 t
-      (list 0 "xfn_n3r71_790") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
-      (list 16 12 "xsym_0") (list 14 7 12 0) (list 31 7 -8) (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-nhr-r12-lea1-forge" "xfn_n3r71_791" 0 t
-      (list 0 "xfn_n3r71_791") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24) (list 3 5 -16 12)
-      (list 4 12 40) (list 14 7 12 1) (list 7 "rt_unwind_return"))
-    (xav-amir-neg "air-mir-neg-r71-rc-k57-uninit-root" "xfn_n3r71_792" 4 t
-      (list 0 "xfn_n3r71_792") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-      (list 12 4 48) (list 2 0 5 8) (list 79 0 0) (list 115 5 -64 0) (list 2 3 5 -64) (list 9 "rt_b_cons")
-      (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-r71-frameless-key56-right-merge" "xfn_n3r71_793" 0 t
-      (list 0 "xfn_n3r71_793") (list 28 7 7) (list 5 "e" 76)
-      (list 2 0 4 0) (list 7 77) (list 0 76) (list 4 0 40) (list 0 77)
-      (list 35 0 3) (list 34 0 3) (list 1 7 0) (list 7 "rt_unwind_return"))))
+    (xav-r203-neg "air-mir-neg-r71-rmw-xchg-savedrbp" "xfn_n3r71_775"
+      '((2 1 5 0) (4 0 40) (3 5 -40 0) (73 5 -40 1) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-rmw-xadd-old-adr" "xfn_n3r71_776"
+      '((2 1 5 8) (3 5 -40 1) (4 0 0) (72 5 -40 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-rmw-cmpxchg-old-adr" "xfn_n3r71_777"
+      '((2 1 5 8) (3 5 -40 1) (4 0 0) (74 5 -40 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-partial8-over-adr" "xfn_n3r71_778"
+      '((2 1 5 8) (3 5 -40 1) (4 0 0) (39 5 -40 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-partial16-over-adr" "xfn_n3r71_779"
+      '((2 1 5 8) (3 5 -40 1) (4 0 0) (144 5 -34 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-partial32hi-over-adr" "xfn_n3r71_780"
+      '((2 1 5 8) (3 5 -40 1) (4 0 0) (136 5 -36 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-partial32hi-over-adr-r12" "xfn_n3r71_781"
+      '((1 1 12) (3 5 -40 1) (4 0 0) (136 5 -36 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-xmm-movss-over-adr" "xfn_n3r71_782"
+      '((2 1 5 8) (3 5 -40 1) (4 0 0) (79 0 0) (115 5 -36 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-xchg-hp" "xfn_n3r71_783" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 40) (3 5 -16 12) (4 0 40) (3 5 -24 0) (73 5 -24 12) (2 7 5 -24)
+        (35 7 3) (34 7 3) (7 "rt_unwind_return")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-xadd-hp" "xfn_n3r71_784" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 40) (3 5 -16 12) (4 0 0) (3 5 -24 0) (72 5 -24 12) (2 7 5 -24) (35 7 3)
+        (34 7 3) (7 "rt_unwind_return")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-cmpxchg-hpcopy" "xfn_n3r71_785" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 40) (3 5 -16 12) (1 6 12) (4 0 0) (3 5 -24 0) (74 5 -24 6) (2 7 5 -24)
+        (35 7 3) (34 7 3) (7 "rt_unwind_return")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-partial32hi-hp" "xfn_n3r71_786" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 40) (3 5 -16 12) (3 5 -24 12) (4 0 0) (136 5 -20 0) (2 7 5 -24)
+        (35 7 3) (34 7 3) (7 "rt_unwind_return")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-xchg-unsaved-r13" "xfn_n3r71_787" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 40) (3 5 -16 12) (1 6 13) (4 0 40) (3 5 -24 0) (73 5 -24 6) (2 7 5 -24)
+        (35 7 3) (34 7 3) (7 "rt_unwind_return")))
+    (xav-r203-neg "air-mir-neg-r71-unaligned-movmr-r12" "xfn_n3r71_788"
+      '((3 5 -44 12) (2 1 5 -48) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-r203-neg "air-mir-neg-r71-partial32-store-r12" "xfn_n3r71_789"
+      '((136 5 -40 12) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri" "xfn_n3r71_790" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (16 12 "xsym_0") (14 7 12 0) (31 7 -8)
+        (7 "rt_unwind_return")))
+    (xav-amir-neg-q "air-mir-neg-r71-nhr-r12-lea1-forge" "xfn_n3r71_791" 0 t
+      '((18 5) (1 5 4) (20 1515870752) (12 4 24) (3 5 -16 12) (4 12 40) (14 7 12 1) (7 "rt_unwind_return")))
+    (xav-amir-neg-q "air-mir-neg-r71-rc-k57-uninit-root" "xfn_n3r71_792" 4 t
+      '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 0 5 8) (79 0 0) (115 5 -64 0) (2 3 5 -64)
+        (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21)))
+    (xav-amir-neg-q "air-mir-neg-r71-frameless-key56-right-merge" "xfn_n3r71_793" 0 t
+      '((28 7 7) (5 "e" 76) (2 0 4 0) (7 77) (0 76) (4 0 40) (0 77) (35 0 3) (34 0 3) (1 7 0) (7 "rt_unwind_return")))))
 
 ;; Negative MIR tests 794..806: R73 LOW-1 `'adr` spill survival across frame-slot reuse (`pop`, `add`/`sub rsp`,
 ;; teardown/reframe A1..A4/A6) and LOW-2 mutation-killing fixtures for N3, N5 (R1/R1b), N9 (K1), N19 (E1/E1b/E1c), N21 (J4).
 (def- xav-air-negative-tests-r73-low1-low2 ()
   (let ((callee (list "xfn_n3r73_callee" 0 80 t (list (list 0 "xfn_n3r73_callee") (list 4 0 8) (list 21)))))
     (list
-      (xav-amir-neg "air-mir-neg-r73-a1-push-add-sub-reload" "xfn_n3r73_794" 2 t
-        (list 0 "xfn_n3r73_794") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 18 1) (list 11 4 8) (list 12 4 8) (list 2 1 5 -96) (list 11 4 8) (list 35 1 3) (list 34 1 3)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-a2-push-pop-sub-reload" "xfn_n3r73_795" 2 t
-        (list 0 "xfn_n3r73_795") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 18 1) (list 19 2) (list 12 4 8) (list 2 1 5 -96) (list 11 4 8) (list 35 1 3) (list 34 1 3)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-a3-spill-add-sub-reload" "xfn_n3r73_796" 2 t
-        (list 0 "xfn_n3r73_796") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 3 5 -88 1) (list 11 4 8) (list 12 4 8) (list 2 1 5 -88) (list 11 4 8) (list 35 1 3)
-        (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-a4-push-add-sub-pop" "xfn_n3r73_797" 2 t
-        (list 0 "xfn_n3r73_797") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 18 1) (list 11 4 8) (list 12 4 8) (list 19 1) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-        (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-a6-teardown-reframe-reload" "xfn_n3r73_798" 2 t
-        (list 0 "xfn_n3r73_798") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 3 5 -40 1) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 18 5) (list 1 5 4) (list 20 2)
-        (list 18 3) (list 20 7) (list 12 4 64) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-        (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-n3-rmw-known-ptr-andm8" "xfn_n3r73_799" 2 t
-        (list 0 "xfn_n3r73_799") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 1 1 0) (list 4 0 40) (list 3 5 -40 0) (list 73 5 -40 1) (list 2 1 5 -40)
-        (list 31 1 -8) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-r1-rc-adr-across-gc-root" "xfn_n3r73_800" 4 t
-        (list 0 "xfn_n3r73_800") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-        (list 12 4 48) (list 2 0 5 8) (list 3 5 -64 0) (list 9 "rt_b_cons") (list 2 3 5 -64) (list 9 "rt_b_cons")
-        (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-r1b-rc-adr-across-gc-launder" "xfn_n3r73_801" 4 t
-        (list 0 "xfn_n3r73_801") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-        (list 12 4 48) (list 2 0 5 8) (list 3 5 -64 0) (list 9 "rt_b_cons") (list 2 3 5 -64) (list 35 3 3) (list 34 3 3)
-        (list 9 "rt_b_cons") (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5)
-        (list 21))
-      (xav-amir-neg "air-mir-neg-r73-k1-rc-k57-uninit-pop-root" "xfn_n3r73_802" 4 t
-        (list 0 "xfn_n3r73_802") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-        (list 12 4 48) (list 2 0 5 8) (list 79 0 0) (list 115 4 0 0) (list 19 3) (list 12 4 8) (list 9 "rt_b_cons")
-        (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (xav-r203-neg "air-mir-neg-r73-a1-push-add-sub-reload" "xfn_n3r73_794"
+        '((2 1 5 8) (18 1) (11 4 8) (12 4 8) (2 1 5 -96) (11 4 8) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r73-a2-push-pop-sub-reload" "xfn_n3r73_795"
+        '((2 1 5 8) (18 1) (19 2) (12 4 8) (2 1 5 -96) (11 4 8) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r73-a3-spill-add-sub-reload" "xfn_n3r73_796"
+        '((2 1 5 8) (3 5 -88 1) (11 4 8) (12 4 8) (2 1 5 -88) (11 4 8) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r73-a4-push-add-sub-pop" "xfn_n3r73_797"
+        '((2 1 5 8) (18 1) (11 4 8) (12 4 8) (19 1) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r73-a6-teardown-reframe-reload" "xfn_n3r73_798"
+        '((2 1 5 8) (3 5 -40 1) (2 3 5 -16) (1 4 5) (19 5) (18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (2 1 5 -40)
+          (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r73-n3-rmw-known-ptr-andm8" "xfn_n3r73_799"
+        '((9 "rt_b_cons") (1 1 0) (4 0 40) (3 5 -40 0) (73 5 -40 1) (2 1 5 -40) (31 1 -8) (1 3 1) (9 "rt_b_cons")))
+      (xav-amir-neg-q "air-mir-neg-r73-r1-rc-adr-across-gc-root" "xfn_n3r73_800" 4 t
+        '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 0 5 8) (3 5 -64 0) (9 "rt_b_cons") (2 3 5 -64)
+          (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21)))
+      (xav-amir-neg-q "air-mir-neg-r73-r1b-rc-adr-across-gc-launder" "xfn_n3r73_801" 4 t
+        '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 0 5 8) (3 5 -64 0) (9 "rt_b_cons") (2 3 5 -64)
+          (35 3 3) (34 3 3) (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21)))
+      (xav-amir-neg-q "air-mir-neg-r73-k1-rc-k57-uninit-pop-root" "xfn_n3r73_802" 4 t
+        '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 0 5 8) (79 0 0) (115 4 0 0) (19 3) (12 4 8)
+          (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21)))
       (cons "air-mir-neg-r73-e1-join-adr-clob-launder"
         (list 'xa-air-mir-dump "neg" nil nil
           (list (list "xfn_n3r73_803" 2 80 t
@@ -1412,34 +1060,23 @@
                         (list 31 1 -8) (list 4 7 8) (list 4 6 16) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9)
                         (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
                 callee)))
-      (xav-amir-neg "air-mir-neg-r73-j4-join-vdeep-adr-fallthrough" "xfn_n3r73_806" 2 t
-        (list 0 "xfn_n3r73_806") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 512)
-        (list 28 7 7) (list 5 "e" 76) (list 2 1 5 8) (list 3 5 -480 1) (list 0 76) (list 2 1 5 -480) (list 35 1 3)
-        (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5)
-        (list 21))
-      (xav-amir-neg "air-mir-neg-r73-n6-partial32-over-fx-r12" "xfn_n3r73_807" 2 t
-        (list 0 "xfn_n3r73_807") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 4 0 8) (list 3 5 -40 0) (list 136 5 -40 12) (list 2 1 5 -40) (list 35 1 3) (list 34 1 3) (list 1 3 1)
-        (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-n7-unaligned-over-fx-r12" "xfn_n3r73_808" 2 t
-        (list 0 "xfn_n3r73_808") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 4 0 8) (list 3 5 -48 0) (list 3 5 -40 0) (list 3 5 -44 12) (list 2 1 5 -48) (list 35 1 3) (list 34 1 3)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-l1-rc-push-pop-sub-reload" "xfn_n3r73_809" 4 t
-        (list 0 "xfn_n3r73_809") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-        (list 12 4 48) (list 2 1 5 8) (list 18 1) (list 19 2) (list 12 4 8) (list 2 1 5 -88) (list 11 4 8) (list 35 1 3)
-        (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24)
-        (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-l2-rc-spill-add-sub-reload" "xfn_n3r73_810" 4 t
-        (list 0 "xfn_n3r73_810") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-        (list 12 4 48) (list 2 1 5 8) (list 3 5 -80 1) (list 11 4 8) (list 12 4 8) (list 2 1 5 -80) (list 35 1 3)
-        (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24)
-        (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r73-n10-rc-k57-uninit-launder" "xfn_n3r73_811" 4 t
-        (list 0 "xfn_n3r73_811") (list 18 5) (list 1 5 4) (list 20 3) (list 18 3) (list 18 14) (list 18 15)
-        (list 12 4 48) (list 2 0 5 8) (list 79 0 0) (list 115 5 -64 0) (list 2 3 5 -64) (list 35 3 3) (list 34 3 3)
-        (list 9 "rt_b_cons") (list 0 9) (list 2 15 5 -32) (list 2 14 5 -24) (list 2 3 5 -16) (list 1 4 5)
-        (list 19 5) (list 21)))))
+      (xav-amir-neg-f "air-mir-neg-r73-j4-join-vdeep-adr-fallthrough" "xfn_n3r73_806" 2 t
+        '((18 3) (20 7) (12 4 512) (28 7 7) (5 "e" 76) (2 1 5 8) (3 5 -480 1) (0 76) (2 1 5 -480) (35 1 3) (34 1 3)
+          (1 3 1) (9 "rt_b_cons") (0 9) (2 3 5 -16)))
+      (xav-r203-neg "air-mir-neg-r73-n6-partial32-over-fx-r12" "xfn_n3r73_807"
+        '((4 0 8) (3 5 -40 0) (136 5 -40 12) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r73-n7-unaligned-over-fx-r12" "xfn_n3r73_808"
+        '((4 0 8) (3 5 -48 0) (3 5 -40 0) (3 5 -44 12) (2 1 5 -48) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-amir-neg-q "air-mir-neg-r73-l1-rc-push-pop-sub-reload" "xfn_n3r73_809" 4 t
+        '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 1 5 8) (18 1) (19 2) (12 4 8) (2 1 5 -88)
+          (11 4 8) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5)
+          (19 5) (21)))
+      (xav-amir-neg-q "air-mir-neg-r73-l2-rc-spill-add-sub-reload" "xfn_n3r73_810" 4 t
+        '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 1 5 8) (3 5 -80 1) (11 4 8) (12 4 8) (2 1 5 -80)
+          (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21)))
+      (xav-amir-neg-q "air-mir-neg-r73-n10-rc-k57-uninit-launder" "xfn_n3r73_811" 4 t
+        '((18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 48) (2 0 5 8) (79 0 0) (115 5 -64 0) (2 3 5 -64)
+          (35 3 3) (34 3 3) (9 "rt_b_cons") (0 9) (2 15 5 -32) (2 14 5 -24) (2 3 5 -16) (1 4 5) (19 5) (21))))))
 
 ;; Negative MIR tests 812..827: R75 LOW-2 mutation-killing fixtures for need-ptr60 gate entries (17, 70, 71, 72..74,
 ;; 79, 92), bit-56 preservation across cd-pack joins and clob-dead-step repacks, A6R/A6P non-rc `'uninit` RMW/pop,
@@ -1447,38 +1084,22 @@
 (def- xav-air-negative-tests-r75-low2 ()
   (let ((callee (list "xfn_n3r75_callee" 0 80 t (list (list 0 "xfn_n3r75_callee") (list 4 0 8) (list 21)))))
     (list
-      (xav-amir-neg "air-mir-neg-r75-k17-xpc-ptr-roundtrip" "xfn_n3r75_812" 2 t
-        (list 0 "xfn_n3r75_812") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 17 "xpc_r75" 0) (list 16 1 "xpc_r75") (list 13 1 7) (list 5 "ne" 9)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-k70-tcb-store-ptr-reload" "xfn_n3r75_813" 2 t
-        (list 0 "xfn_n3r75_813") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 70 11 0) (list 3 11 328 0) (list 70 1 328) (list 13 1 7) (list 5 "ne" 9)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-k71-gs328-ptr-roundtrip" "xfn_n3r75_814" 2 t
-        (list 0 "xfn_n3r75_814") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 71 328 0) (list 70 1 328) (list 13 1 7) (list 5 "ne" 9)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-k72-xadd-ptr-into-slot" "xfn_n3r75_815" 2 t
-        (list 0 "xfn_n3r75_815") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 4 2 8) (list 3 5 -40 2) (list 72 5 -40 0) (list 2 1 5 -40) (list 35 1 3)
-        (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-k73-xchg-ptr-into-slot" "xfn_n3r75_816" 2 t
-        (list 0 "xfn_n3r75_816") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 4 2 8) (list 3 5 -40 2) (list 73 5 -40 0) (list 2 1 5 -40) (list 35 1 3)
-        (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-k79-movq-ptr-roundtrip" "xfn_n3r75_817" 2 t
-        (list 0 "xfn_n3r75_817") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 79 0 0) (list 80 1 0) (list 13 1 7) (list 5 "ne" 9)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-k92-cvtsi2sd-ptr-cvttsd2si" "xfn_n3r75_818" 2 t
-        (list 0 "xfn_n3r75_818") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 9 "rt_b_cons") (list 92 0 0) (list 93 1 0) (list 13 1 7) (list 5 "ne" 9)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-b56j-join-cons-andm8" "xfn_n3r75_819" 2 t
-        (list 0 "xfn_n3r75_819") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 28 7 7) (list 5 "e" 76) (list 2 2 5 8) (list 0 76) (list 9 "rt_b_cons") (list 1 1 0) (list 31 1 -8)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+      (xav-r203-neg "air-mir-neg-r75-k17-xpc-ptr-roundtrip" "xfn_n3r75_812"
+        '((9 "rt_b_cons") (17 "xpc_r75" 0) (16 1 "xpc_r75") (13 1 7) (5 "ne" 9) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-k70-tcb-store-ptr-reload" "xfn_n3r75_813"
+        '((9 "rt_b_cons") (70 11 0) (3 11 328 0) (70 1 328) (13 1 7) (5 "ne" 9) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-k71-gs328-ptr-roundtrip" "xfn_n3r75_814"
+        '((9 "rt_b_cons") (71 328 0) (70 1 328) (13 1 7) (5 "ne" 9) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-k72-xadd-ptr-into-slot" "xfn_n3r75_815"
+        '((9 "rt_b_cons") (4 2 8) (3 5 -40 2) (72 5 -40 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-k73-xchg-ptr-into-slot" "xfn_n3r75_816"
+        '((9 "rt_b_cons") (4 2 8) (3 5 -40 2) (73 5 -40 0) (2 1 5 -40) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-k79-movq-ptr-roundtrip" "xfn_n3r75_817"
+        '((9 "rt_b_cons") (79 0 0) (80 1 0) (13 1 7) (5 "ne" 9) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-k92-cvtsi2sd-ptr-cvttsd2si" "xfn_n3r75_818"
+        '((9 "rt_b_cons") (92 0 0) (93 1 0) (13 1 7) (5 "ne" 9) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-b56j-join-cons-andm8" "xfn_n3r75_819"
+        '((28 7 7) (5 "e" 76) (2 2 5 8) (0 76) (9 "rt_b_cons") (1 1 0) (31 1 -8) (1 3 1) (9 "rt_b_cons")))
       (cons "air-mir-neg-r75-b56d-usercall-revive-cons-andm8"
         (list 'xa-air-mir-dump "neg" nil nil
           (list (list "xfn_n3r75_820" 2 80 t
@@ -1487,37 +1108,23 @@
                         (list 4 2 24) (list 9 "rt_b_cons") (list 1 1 0) (list 31 1 -8) (list 1 3 1)
                         (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
                 callee)))
-      (xav-amir-neg "air-mir-neg-r75-p2-rmw-nonrc-uninit" "xfn_n3r75_821" 2 t
-        (list 0 "xfn_n3r75_821") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 135 2 5 -48) (list 3 5 -48 2) (list 11 4 8) (list 12 4 8) (list 4 0 8) (list 73 5 -88 0)
-        (list 1 1 0) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16)
-        (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-p2b-xadd-nonrc-uninit" "xfn_n3r75_822" 2 t
-        (list 0 "xfn_n3r75_822") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 135 2 5 -48) (list 3 5 -48 2) (list 11 4 8) (list 12 4 8) (list 4 0 8) (list 72 5 -88 0)
-        (list 1 1 0) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16)
-        (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-t3-a6-pop-after-reframe" "xfn_n3r75_823" 2 t
-        (list 0 "xfn_n3r75_823") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 3 5 -88 1) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 18 5) (list 1 5 4)
-        (list 20 2) (list 18 3) (list 20 7) (list 12 4 64) (list 19 1) (list 12 4 8) (list 35 1 3) (list 34 1 3)
-        (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-f1-movrr-adr-empty-fpm" "xfn_n3r75_824" 2 t
-        (list 0 "xfn_n3r75_824") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 1 2 1) (list 1 1 2) (list 35 1 3) (list 34 1 3) (list 1 3 1) (list 9 "rt_b_cons")
-        (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-p3-bsr-retaddr-root" "xfn_n3r75_825" 2 t
-        (list 0 "xfn_n3r75_825") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 189 2 1) (list 13 2 7) (list 5 "ne" 9) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9)
-        (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-p3b-bsf-retaddr-root" "xfn_n3r75_826" 2 t
-        (list 0 "xfn_n3r75_826") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 78 2 1) (list 13 2 7) (list 5 "ne" 9) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9)
-        (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-      (xav-amir-neg "air-mir-neg-r75-p3c-popcnt-retaddr-root" "xfn_n3r75_827" 2 t
-        (list 0 "xfn_n3r75_827") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-        (list 2 1 5 8) (list 139 2 1) (list 13 2 7) (list 5 "ne" 9) (list 1 3 2) (list 9 "rt_b_cons") (list 0 9)
-        (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
+      (xav-r203-neg "air-mir-neg-r75-p2-rmw-nonrc-uninit" "xfn_n3r75_821"
+        '((135 2 5 -48) (3 5 -48 2) (11 4 8) (12 4 8) (4 0 8) (73 5 -88 0) (1 1 0) (35 1 3) (34 1 3) (1 3 1)
+          (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-p2b-xadd-nonrc-uninit" "xfn_n3r75_822"
+        '((135 2 5 -48) (3 5 -48 2) (11 4 8) (12 4 8) (4 0 8) (72 5 -88 0) (1 1 0) (35 1 3) (34 1 3) (1 3 1)
+          (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-t3-a6-pop-after-reframe" "xfn_n3r75_823"
+        '((2 1 5 8) (3 5 -88 1) (2 3 5 -16) (1 4 5) (19 5) (18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (19 1)
+          (12 4 8) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-f1-movrr-adr-empty-fpm" "xfn_n3r75_824"
+        '((2 1 5 8) (1 2 1) (1 1 2) (35 1 3) (34 1 3) (1 3 1) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-p3-bsr-retaddr-root" "xfn_n3r75_825"
+        '((2 1 5 8) (189 2 1) (13 2 7) (5 "ne" 9) (1 3 2) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-p3b-bsf-retaddr-root" "xfn_n3r75_826"
+        '((2 1 5 8) (78 2 1) (13 2 7) (5 "ne" 9) (1 3 2) (9 "rt_b_cons")))
+      (xav-r203-neg "air-mir-neg-r75-p3c-popcnt-retaddr-root" "xfn_n3r75_827"
+        '((2 1 5 8) (139 2 1) (13 2 7) (5 "ne" 9) (1 3 2) (9 "rt_b_cons"))))))
 
 ;; Positive MIR fixtures for MUST-constant-7 (`nilm`/`nilsm`): unboxed `-O2` loops starting at raw i64 7 (decremented
 ;; by 1 via `sub r, 1` or `lea d, [r-1]`) must NOT taint the counter as an untagged heap pointer (`aux.untag`).
@@ -1559,22 +1166,16 @@
 (def xav-air-neg-nilm-cases () -> list
   (list
     ;; Join of arbitrary `val` param `rdi` (maybe pair ptr) and `mov rdi, 7` MUST drop `nilm`, so `lea rcx, [rdi-1]; shl 3` stays raw.
-    (xav-amir-neg "air-mir-neg-nilm-merge-param-and-7" "xfn_nilm_neg_1" 2 t
-      (list 0 "xfn_nilm_neg_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 28 6 6) (list 5 "e" 77) (list 4 7 7) (list 0 77)
-      (list 14 1 7 -1) (list 34 1 3) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-nilm-merge-param-and-7" "xfn_nilm_neg_1" 2 t
+      '((18 3) (20 7) (12 4 64) (28 6 6) (5 "e" 77) (4 7 7) (0 77) (14 1 7 -1) (34 1 3) (3 5 -24 1) (9 "rt_b_cons")
+        (2 3 5 -16)))
     ;; Join of `[rbp-32] = rdi` (maybe pair ptr) and `[rbp-32] = 7` MUST drop `nilsm`, so reload + `sub 1; shl 3` stays raw.
-    (xav-amir-neg "air-mir-neg-nilm-slot-merge-param-and-7" "xfn_nilm_neg_2" 2 t
-      (list 0 "xfn_nilm_neg_2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 3 5 -32 7) (list 28 6 6) (list 5 "e" 78) (list 142 5 -32 7) (list 0 78)
-      (list 2 0 5 -32) (list 12 0 1) (list 34 0 3) (list 3 5 -24 0) (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-nilm-slot-merge-param-and-7" "xfn_nilm_neg_2" 2 t
+      '((18 3) (20 7) (12 4 64) (3 5 -32 7) (28 6 6) (5 "e" 78) (142 5 -32 7) (0 78) (2 0 5 -32) (12 0 1) (34 0 3)
+        (3 5 -24 0) (9 "rt_b_cons") (2 3 5 -16)))
     ;; Constant 7 (`mov rax, 7`) is NEVER a heap-object pointer base: `[rax - 1]; shr 8; sub 8` must NOT yield a fixnum.
-    (xav-amir-neg "air-mir-neg-nilm-const7-hdr-launder" "xfn_nilm_neg_3" 2 t
-      (list 0 "xfn_nilm_neg_3") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 0 7) (list 2 1 0 -1) (list 35 1 8) (list 12 1 8) (list 3 5 -24 1) (list 9 "rt_b_cons")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-nilm-const7-hdr-launder" "xfn_nilm_neg_3" 2 t
+      '((18 3) (20 7) (12 4 64) (4 0 7) (2 1 0 -1) (35 1 8) (12 1 8) (3 5 -24 1) (9 "rt_b_cons") (2 3 5 -16)))))
 
 ;; Expected rejection reasons for `xav-air-neg-nilm-cases`.
 (def xav-air-neg-nilm-expected () -> xai-str-pair-list
@@ -1587,18 +1188,12 @@
 ;; and treats `rt_b_str_eq` fail-closed as a GC safepoint (raw word live in a GC-root slot is rejected).
 (def xav-air-neg-str-eq-cases () -> list
   (list
-    (xav-amir-neg "air-mir-neg-rt-b-str-eq-raw-arg2" "xfn_streq_neg_1" 2 t
-      (list 0 "xfn_streq_neg_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 7) (list 4 6 2) (list 9 "rt_b_str_eq")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-rt-b-str-eq-raw-arg1" "xfn_streq_neg_2" 2 t
-      (list 0 "xfn_streq_neg_2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 7 2) (list 4 6 7) (list 9 "rt_b_str_eq")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
-    (xav-amir-neg "air-mir-neg-rt-b-str-eq-raw-gc-root" "xfn_streq_neg_3" 2 t
-      (list 0 "xfn_streq_neg_3") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 0 2) (list 3 5 -24 0) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_str_eq")
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+    (xav-amir-neg-f "air-mir-neg-rt-b-str-eq-raw-arg2" "xfn_streq_neg_1" 2 t
+      '((18 3) (20 7) (12 4 64) (4 7 7) (4 6 2) (9 "rt_b_str_eq") (2 3 5 -16)))
+    (xav-amir-neg-f "air-mir-neg-rt-b-str-eq-raw-arg1" "xfn_streq_neg_2" 2 t
+      '((18 3) (20 7) (12 4 64) (4 7 2) (4 6 7) (9 "rt_b_str_eq") (2 3 5 -16)))
+    (xav-amir-neg-f "air-mir-neg-rt-b-str-eq-raw-gc-root" "xfn_streq_neg_3" 2 t
+      '((18 3) (20 7) (12 4 64) (4 0 2) (3 5 -24 0) (4 7 7) (4 6 7) (9 "rt_b_str_eq") (2 3 5 -16)))))
 
 ;; Resolve an aligned 8-byte frame-slot offset for base `rbp` (5) or fixed-`rsp` (4) given exit `rsp-end <= 0` (`1` = unknown).
 (def xav-fx-frame-off (base disp (rsp-end i64)) -> i64
@@ -1770,28 +1365,19 @@
 (def- xav-air-neg-rsp-cases () -> list
   (list
     ;; `push 7; pop r10` inside guarded block before `[rsp+48]` store aliasing `[rbp-40]`: pins push/pop in `xav-fx-blk-out-rsp`.
-    (xav-amir-neg "air-mir-neg-or-spill-rsp-push-pop" "xfn_rspn_1" 2 t
-      (list 0 "xfn_rspn_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 20 7) (list 19 10)
-      (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-rsp-push-pop" "xfn_rspn_1" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (20 7) (19 10) (3 5 -40 11)
+        (25 11 2) (3 4 48 6) (13 11 7) (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7) (9 "rt_add2")
+        (0 20) (2 3 5 -16)))
     ;; `sub rsp, 16; add rsp, 16` inside guarded block before `[rsp+48]` (= `[rbp-40]`): pins `add rsp` in `xav-fx-blk-out-rsp`.
-    (xav-amir-neg "air-mir-neg-or-spill-rsp-sub-add" "xfn_rspn_2" 2 t
-      (list 0 "xfn_rspn_2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 12 4 16) (list 11 4 16)
-      (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-rsp-sub-add" "xfn_rspn_2" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (12 4 16) (11 4 16)
+        (3 5 -40 11) (25 11 2) (3 4 48 6) (13 11 7) (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7)
+        (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Multi-block entry (`st0[0] + 8` carries exact `rbp`-relative `rsp` into successor block without `mov rbp, rsp`).
-    (xav-amir-neg "air-mir-neg-or-spill-rsp-blk-entry" "xfn_rspn_3" 2 t
-      (list 0 "xfn_rspn_3") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 7 10)
-      (list 0 10) (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-rsp-blk-entry" "xfn_rspn_3" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (7 10) (0 10) (3 5 -40 11) (25 11 2) (3 4 48 6) (13 11 7)
+        (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7) (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Closure CFI: `push 7; pop r10`, store nil at `[rbp-168]`, store guarded closure `rdi` via `[rsp+32]` (= `[rbp-160]`);
     ;; Block 1 loads `[rbp-168]` (nil): must NOT match closure (pins `pop` tracking in `xav-eqi-step-rsp`).
     (cons "air-mir-neg-clo-slot-eq-rsp-push-pop-lo"
@@ -1847,20 +1433,14 @@
             (list 2 0 5 -176) (list 23 0 0) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
             (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))))
     ;; Materialized-flag slot guard with intervening `[rsp+48]` (= `[rbp-40]`) clobber: pins `xav-fx-flag-slot-find`.
-    (xav-amir-neg "air-mir-neg-flag-slot-rsp-clobber" "xfn_rspn_9" 2 t
-      (list 0 "xfn_rspn_9") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 3 5 -40 7) (list 2 11 5 -40) (list 13 11 7) (list 140 "e" 9) (list 141 9)
-      (list 3 4 48 6) (list 28 9 9) (list 5 "e" 20)
-      (list 2 0 5 -40) (list 23 0 0) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-flag-slot-rsp-clobber" "xfn_rspn_9" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (3 5 -40 7) (2 11 5 -40) (13 11 7) (140 "e" 9) (141 9) (3 4 48 6) (28 9 9)
+        (5 "e" 20) (2 0 5 -40) (23 0 0) (1 6 0) (4 7 7) (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; `sub rsp, 16` inside guarded block before `[rsp+64]` (= `[rbp-40]`) clobber: pins `sub rsp` in `xav-fx-blk-out-rsp`.
-    (xav-amir-neg "air-mir-neg-or-spill-rsp-sub-only" "xfn_rspn_10" 2 t
-      (list 0 "xfn_rspn_10") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 12 4 16) (list 3 5 -40 11) (list 25 11 2) (list 3 4 64 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 11 4 16) (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2")
-      (list 7 30) (list 0 20) (list 11 4 16) (list 0 30)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-rsp-sub-only" "xfn_rspn_10" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (12 4 16) (3 5 -40 11)
+        (25 11 2) (3 4 64 6) (13 11 7) (5 "ne" 20) (11 4 16) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7)
+        (9 "rt_add2") (7 30) (0 20) (11 4 16) (0 30) (2 3 5 -16)))
     ;; Closure CFI: `(142 4 32 7)` (`[rsp+32]` = `[rbp-160]`) overwrites guarded closure slot with nil: pins `op 142` kill.
     (cons "air-mir-neg-clo-slot-eq-rsp-kill-op142"
       (list 'xa-air-mir-dump "neg" nil nil
@@ -1963,65 +1543,44 @@
 (def xav-air-neg-or-spill-cases () -> list
   (append (list
     ;; Intervening op 3 store clobbers `[rbp-40]` with untested nil (`rsi=7`): must NOT refine `[rbp-40]`.
-    (xav-amir-neg "air-mir-neg-or-spill-clobber-slot-op3" "xfn_orsp_neg_1" 2 t
-      (list 0 "xfn_orsp_neg_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 3 5 -40 11) (list 25 11 2) (list 3 5 -40 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-clobber-slot-op3" "xfn_orsp_neg_1" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (3 5 -40 11) (25 11 2)
+        (3 5 -40 6) (13 11 7) (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7) (9 "rt_add2") (0 20)
+        (2 3 5 -16)))
     ;; Intervening op 142 store clobbers `[rbp-40]` with nil (`7`): must NOT refine `[rbp-40]`.
-    (xav-amir-neg "air-mir-neg-or-spill-clobber-slot-op142" "xfn_orsp_neg_2" 2 t
-      (list 0 "xfn_orsp_neg_2") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 3 5 -40 11) (list 25 11 2) (list 142 5 -40 7) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-clobber-slot-op142" "xfn_orsp_neg_2" 2 t
+      '((18 3) (20 7) (12 4 64) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (3 5 -40 11) (25 11 2) (142 5 -40 7)
+        (13 11 7) (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7) (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Intervening pure op overwrites `r2` (`rdx`) with nil (`7`) after `or`: `ekm` must block refining `rdx`.
-    (xav-amir-neg "air-mir-neg-or-spill-clobber-r2" "xfn_orsp_neg_3" 2 t
-      (list 0 "xfn_orsp_neg_3") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 11 7) (list 25 11 2) (list 4 2 7) (list 13 11 7) (list 5 "ne" 20)
-      (list 23 2 2) (list 1 6 2) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-clobber-r2" "xfn_orsp_neg_3" 2 t
+      '((18 3) (20 7) (12 4 64) (1 11 7) (25 11 2) (4 2 7) (13 11 7) (5 "ne" 20) (23 2 2) (1 6 2) (4 7 7)
+        (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Intervening pure op overwrites pre-`or` copy `r10` of `rdx` with nil (`7`): `ekm` must block refining `r10`.
-    (xav-amir-neg "air-mir-neg-or-spill-clobber-copy" "xfn_orsp_neg_4" 2 t
-      (list 0 "xfn_orsp_neg_4") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 1 10 2) (list 1 11 7) (list 25 11 2) (list 4 10 7) (list 13 11 7) (list 5 "ne" 20)
-      (list 23 10 10) (list 1 6 10) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-clobber-copy" "xfn_orsp_neg_4" 2 t
+      '((18 3) (20 7) (12 4 64) (1 10 2) (1 11 7) (25 11 2) (4 10 7) (13 11 7) (5 "ne" 20) (23 10 10) (1 6 10)
+        (4 7 7) (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Intervening write to `tr` (`r11 = 0`) breaks the `or` link: must NOT refine `rdx` (which holds nil `7`).
-    (xav-amir-neg "air-mir-neg-or-spill-clobber-tr" "xfn_orsp_neg_5" 2 t
-      (list 0 "xfn_orsp_neg_5") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 2 7) (list 1 11 7) (list 25 11 2) (list 4 11 0) (list 13 11 7) (list 5 "ne" 20)
-      (list 23 2 2) (list 1 6 2) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-clobber-tr" "xfn_orsp_neg_5" 2 t
+      '((18 3) (20 7) (12 4 64) (4 2 7) (1 11 7) (25 11 2) (4 11 0) (13 11 7) (5 "ne" 20) (23 2 2) (1 6 2) (4 7 7)
+        (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Intervening `rsp`-relative store `[rsp+48]` aliases `[rbp-40]` with nil (`rsi=7`): must fail closed.
-    (xav-amir-neg "air-mir-neg-or-spill-rsp-alias-store" "xfn_orsp_neg_6" 2 t
-      (list 0 "xfn_orsp_neg_6") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 3 5 -40 11) (list 25 11 2) (list 3 4 48 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-rsp-alias-store" "xfn_orsp_neg_6" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (3 5 -40 11) (25 11 2)
+        (3 4 48 6) (13 11 7) (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7) (9 "rt_add2") (0 20)
+        (2 3 5 -16)))
     ;; Intervening partial byte store `(39 5 -40 6)` clobbers `[rbp-40]`: must fail closed.
-    (xav-amir-neg "air-mir-neg-or-spill-partial-store" "xfn_orsp_neg_7" 2 t
-      (list 0 "xfn_orsp_neg_7") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 6 7) (list 4 11 7) (list 28 7 7) (list 5 "e" 10) (list 1 11 7) (list 0 10)
-      (list 3 5 -40 11) (list 25 11 2) (list 39 5 -40 6) (list 13 11 7) (list 5 "ne" 20)
-      (list 1 0 2) (list 2 11 5 -40) (list 23 0 11) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-partial-store" "xfn_orsp_neg_7" 2 t
+      '((18 3) (20 7) (12 4 64) (4 6 7) (4 11 7) (28 7 7) (5 "e" 10) (1 11 7) (0 10) (3 5 -40 11) (25 11 2)
+        (39 5 -40 6) (13 11 7) (5 "ne" 20) (1 0 2) (2 11 5 -40) (23 0 11) (1 6 0) (4 7 7) (9 "rt_add2") (0 20)
+        (2 3 5 -16)))
     ;; Intervening op 142 store clobbers pre-`or` `r2` slot `[rbp-40]` with nil (`7`): `killed` must block refining `s2`.
-    (xav-amir-neg "air-mir-neg-or-spill-clobber-r2-slot" "xfn_orsp_neg_8" 2 t
-      (list 0 "xfn_orsp_neg_8") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 2 7) (list 28 7 7) (list 5 "e" 10) (list 1 2 7) (list 0 10)
-      (list 3 5 -40 2) (list 1 11 6) (list 25 11 2) (list 142 5 -40 7) (list 13 11 7) (list 5 "ne" 20)
-      (list 2 0 5 -40) (list 23 0 0) (list 1 6 0) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg-f "air-mir-neg-or-spill-clobber-r2-slot" "xfn_orsp_neg_8" 2 t
+      '((18 3) (20 7) (12 4 64) (4 2 7) (28 7 7) (5 "e" 10) (1 2 7) (0 10) (3 5 -40 2) (1 11 6) (25 11 2)
+        (142 5 -40 7) (13 11 7) (5 "ne" 20) (2 0 5 -40) (23 0 0) (1 6 0) (4 7 7) (9 "rt_add2") (0 20) (2 3 5 -16)))
     ;; Preceding `or` writes `r9` instead of tested `tr` (`r11`): must NOT refine `rdx` (`r2`) from `(25 9 2)`.
-    (xav-amir-neg "air-mir-neg-or-spill-or-other-dst" "xfn_orsp_neg_9" 2 t
-      (list 0 "xfn_orsp_neg_9") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
-      (list 4 2 7) (list 28 7 7) (list 5 "e" 10) (list 1 2 7) (list 0 10)
-      (list 1 11 6) (list 25 9 2) (list 13 11 7) (list 5 "ne" 20)
-      (list 23 2 2) (list 1 6 2) (list 4 7 7) (list 9 "rt_add2") (list 0 20)
-      (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+    (xav-amir-neg-f "air-mir-neg-or-spill-or-other-dst" "xfn_orsp_neg_9" 2 t
+      '((18 3) (20 7) (12 4 64) (4 2 7) (28 7 7) (5 "e" 10) (1 2 7) (0 10) (1 11 6) (25 9 2) (13 11 7) (5 "ne" 20)
+        (23 2 2) (1 6 2) (4 7 7) (9 "rt_add2") (0 20) (2 3 5 -16))))
     (append (xav-air-neg-rsp-cases) (xav-air-neg-t2-rsp-cases))))
 
 ;; Expected rejection reasons for `xav-air-neg-or-spill-cases`.
