@@ -3,11 +3,9 @@
 ;;; Shard of the wasm32 backend: src/xa_be_wasm.aln holds the model overview, layout, runtime routines, analysis,
 ;;; generated functions, static data and the module driver, plus the `xa-be-wasm-asm` / `xa-be-wasm-str-case`
 ;;; macros used here.
-
 ;;; ============================================================================
 ;;; 4. Operands, constants and memory access
 ;;; ============================================================================
-
 ;; Local index of an SSA value in the current function (error when unknown).
 (def xa-be-wasm-loc (name fx)
   (let ((i (get (get fx "loc") name)))
@@ -394,11 +392,9 @@
   (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type))
     (xa-be-wasm-tyname (xa-air-v-op-arg1 (car args)))
     nil))
-
 ;;; ============================================================================
 ;;; 5. Instruction lowering
 ;;; ============================================================================
-
 ;; Look up a callable function's record (idx param-air-types ret-air-types var-results-p) by AIR name.
 (def xa-be-wasm-fn-info (name mc) (get (get mc "fns") name))
 ;; Allocate (or reuse) the table slot of the closure thunk for function `name`, returning (slot . mc).
@@ -1777,11 +1773,9 @@
                   acc)))
         (xa-be-wasm-asm a0
           (gget (xa-be-wasm-g-act)) (i32 3) (op 115) (ltee (get fx "ti")) (gset (xa-be-wasm-g-act)))))))
-
 ;;; ============================================================================
 ;;; 6. Compact Outlined Slot/Memory Stubs & Extended Bytecode Peepholes
 ;;; ============================================================================
-
 ;; Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.
 (def xa-be-wasm-wslot-id (sk fx)
   (if (null sk)
@@ -2062,64 +2056,72 @@
                                     (xa-obj-wasm-local-set b)
                                     (cons (if inv (cdr r8) (cdr r7)))))
                                 nil))))))))))))))))
-;; Pre-pp pass rewriting compact signed-load, void-prologue, tag-check (outside loops/rt), shl3-ovf, and vec-writable stubs.
-(def- xa-be-wasm-peep-stub-loop (xs stub-m outl-p cstk ldepth acc)
+;; Pre-pp pass rewriting compact signed-load, void-pro, tag/sub (outside loops/rt), shl3-ovf, and vec-writable stubs.
+;; Hoists `t0n` out of the byte loop so non-compact compiles pay zero map lookups.
+(def- xa-be-wasm-peep-stub-loop (xs stub-m outl-p t0n cstk ldepth acc)
   (cond
     ((null xs) (reverse acc))
-    ((pairp (car xs)) (xa-be-wasm-peep-stub-loop (cdr xs) stub-m outl-p cstk ldepth (cons (car xs) acc)))
+    ((pairp (car xs)) (xa-be-wasm-peep-stub-loop (cdr xs) stub-m outl-p t0n cstk ldepth (cons (car xs) acc)))
     ((fx= (car xs) 16)
      (let* ((ul (xa-obj-wasm-pp-uleb (cdr xs) 0 1)) (ent (get stub-m (car ul))))
        (cond
-         ((and (not (null ent)) (or (eq (car ent) 'ld8) (eq (car ent) 'ld32)))
+         ((null ent)
+          (let ((cp (xa-obj-wasm-pp-copy-imm 16 (cdr xs) (cons 16 acc))))
+            (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p t0n cstk ldepth (cdr cp))))
+         ((or (eq (car ent) 'ld8) (eq (car ent) 'ld32))
           (let ((m (xa-be-wasm-peep-stub-call (car ul) ent (cdr ul) acc)))
-            (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))))
-         ((and (not (null ent)) (eq (car ent) 'rpair))
-          (let ((m (xa-be-wasm-peep-rslot-pair ent (cdr ul) acc)))
+            (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p t0n cstk ldepth (cdr m))))
+         ((and (eq (car ent) 'ldm5) (not (null outl-p)))
+          (let* ((sk1 (xa-obj-wasm-pp-skip-dbg (cdr ul) nil)) (r1 (car sk1))
+                 (sk2 (if (and (pairp r1) (not (pairp (car r1))) (fx= (car r1) 66) (pairp (cdr r1))
+                               (not (pairp (cadr r1))) (fx= (cadr r1) 248) (pairp (cdr (cdr r1)))
+                               (not (pairp (cadr (cdr r1)))) (fx= (cadr (cdr r1)) 1))
+                        (xa-obj-wasm-pp-skip-dbg (cdr (cdr (cdr r1))) (cdr sk1)) nil))
+                 (r2 (if (null sk2) nil (car sk2))))
+            (if (and (pairp r2) (not (pairp (car r2))) (fx= (car r2) 131))
+              (xa-be-wasm-peep-stub-loop (cdr r2) stub-m outl-p t0n cstk ldepth (xa-obj-wasm-call (cdr ent) (xa-obj-wasm-bs (reverse (cdr sk2)) acc)))
+              (xa-be-wasm-peep-stub-loop (cdr ul) stub-m outl-p t0n cstk ldepth (xa-obj-wasm-call (car ul) acc)))))
+         ((or (eq (car ent) 'rpair) (eq (car ent) 'wpair))
+          (let ((m (if (eq (car ent) 'rpair) (xa-be-wasm-peep-rslot-pair ent (cdr ul) acc) (xa-be-wasm-peep-wslot-pair ent (cdr ul) acc))))
             (if (not (null m))
-              (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))
-              (xa-be-wasm-peep-stub-loop (cdr ul) stub-m outl-p cstk ldepth (xa-obj-wasm-call (car ul) acc)))))
-         ((and (not (null ent)) (eq (car ent) 'wpair))
-          (let ((m (xa-be-wasm-peep-wslot-pair ent (cdr ul) acc)))
-            (if (not (null m))
-              (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))
-              (xa-be-wasm-peep-stub-loop (cdr ul) stub-m outl-p cstk ldepth (xa-obj-wasm-call (car ul) acc)))))
-         ((and (not (null ent)) (eq (car ent) 'pro) (not (null (cdr ent))))
+              (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p t0n cstk ldepth (cdr m))
+              (xa-be-wasm-peep-stub-loop (cdr ul) stub-m outl-p t0n cstk ldepth (xa-obj-wasm-call (car ul) acc)))))
+         ((and (eq (car ent) 'pro) (not (null (cdr ent))))
           (let* ((sk (xa-obj-wasm-pp-skip-dbg (cdr ul) nil)) (r1 (car sk)))
             (if (and (pairp r1) (not (pairp (car r1))) (fx= (car r1) 26))
-              (xa-be-wasm-peep-stub-loop (cdr r1) stub-m outl-p cstk ldepth
+              (xa-be-wasm-peep-stub-loop (cdr r1) stub-m outl-p t0n cstk ldepth
                 (xa-obj-wasm-bs (reverse (cdr sk)) (xa-obj-wasm-call (cdr ent) acc)))
-              (xa-be-wasm-peep-stub-loop (cdr ul) stub-m outl-p cstk ldepth (xa-obj-wasm-call (car ul) acc)))))
+              (xa-be-wasm-peep-stub-loop (cdr ul) stub-m outl-p t0n cstk ldepth (xa-obj-wasm-call (car ul) acc)))))
          (t (let ((cp (xa-obj-wasm-pp-copy-imm 16 (cdr xs) (cons 16 acc))))
-              (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p cstk ldepth (cdr cp)))))))
+              (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p t0n cstk ldepth (cdr cp)))))))
     ((or (fx= (car xs) 33) (fx= (car xs) 34))
      (let* ((ta (if (and (eq outl-p t) (fx= ldepth 0)) (xa-be-wasm-match-tee xs) nil))
             (m (if (null ta) nil (xa-be-wasm-peep-shl3-chk (nth 0 ta) (nth 1 ta) (nth 2 ta) stub-m acc))))
        (if (not (null m))
-         (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))
+         (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p t0n cstk ldepth (cdr m))
          (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
-           (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p cstk ldepth (cdr cp))))))
+           (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p t0n cstk ldepth (cdr cp))))))
+    ((and (not (null t0n)) (fx= (car xs) 167))
+     (let ((m (if (and (eq outl-p t) (fx= ldepth 0)) (xa-be-wasm-peep-tag0-ne (cdr xs) t0n acc) nil)))
+       (if (not (null m))
+         (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p t0n cstk ldepth (cdr m))
+         (xa-be-wasm-peep-stub-loop (cdr xs) stub-m outl-p t0n cstk ldepth (cons 167 acc)))))
     ((fx= (car xs) 66)
      (let ((m (or (if (and (eq outl-p t) (fx= ldepth 0)) (xa-be-wasm-peep-tag-chk (cdr xs) stub-m acc) nil)
                   (if (not (null outl-p)) (xa-be-wasm-peep-vec-wr (cdr xs) stub-m acc) nil))))
        (if (not (null m))
-         (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p cstk ldepth (cdr m))
+         (xa-be-wasm-peep-stub-loop (car m) stub-m outl-p t0n cstk ldepth (cdr m))
          (let ((cp (xa-obj-wasm-pp-copy-imm 66 (cdr xs) (cons 66 acc))))
-           (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p cstk ldepth (cdr cp))))))
-    (t (let* ((op (car xs))
-              (cp (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc)))
-              (cstk2 (cond
-                       ((fx= op 3) (cons t cstk))
-                       ((or (fx= op 2) (fx= op 4) (fx= op 6)) (cons nil cstk))
-                       ((or (fx= op 11) (fx= op 24)) (if (pairp cstk) (cdr cstk) nil))
-                       (t cstk)))
-              (ld2 (cond
-                     ((fx= op 3) (fx+ ldepth 1))
-                     ((and (or (fx= op 11) (fx= op 24)) (pairp cstk) (car cstk)) (fx- ldepth 1))
-                     (t ldepth))))
-         (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p cstk2 ld2 (cdr cp))))))
-;; Run compact narrow-load / void-pro / tag-check / shl3 stub peephole on resolved forward body `xs`.
+           (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p t0n cstk ldepth (cdr cp))))))
+    (t (let* ((op (car xs)) (cp (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op acc)))
+              (cstk2 (cond ((fx= op 3) (cons t cstk)) ((or (fx= op 2) (fx= op 4) (fx= op 6)) (cons nil cstk))
+                           ((or (fx= op 11) (fx= op 24)) (if (pairp cstk) (cdr cstk) nil)) (t cstk)))
+              (ld2 (cond ((fx= op 3) (fx+ ldepth 1)) ((and (or (fx= op 11) (fx= op 24)) (pairp cstk) (car cstk)) (fx- ldepth 1)) (t ldepth))))
+         (xa-be-wasm-peep-stub-loop (car cp) stub-m outl-p t0n cstk2 ld2 (cdr cp))))))
+;; Run compact narrow-load / void-pro / tag-check / sub / shl3 stub peephole on resolved forward body `xs`.
 (def xa-be-wasm-peep-stub-loads (xs stub-m outl-p)
-  (if (or (null stub-m) (fx= (map-len stub-m) 0)) xs (xa-be-wasm-peep-stub-loop xs stub-m outl-p nil 0 nil)))
+  (if (or (null stub-m) (fx= (map-len stub-m) 0)) xs
+    (xa-be-wasm-peep-stub-loop xs stub-m outl-p (get stub-m 'tag0n) nil 0 nil)))
 ;; Drop pure-push + non-trapping unary op + `drop` (preserving `(dbg src)` markers), or return nil.
 (def xa-be-wasm-peep-push-drop (after acc)
   (let* ((sk1 (xa-obj-wasm-pp-skip-dbg after acc)) (r1 (car sk1)))
@@ -2611,11 +2613,9 @@
           (let ((kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
             (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr) remap0))
           (list (xa-obj-wasm-pp-hot-keep ordered remap nil) remap nil nil remap0))))))
-
 ;;; ============================================================================
 ;;; 7. Intra-Block Effective-Address (`ea32`) CSE & Narrow i32 Loads
 ;;; ============================================================================
-
 ;; True when `ins` is a GC safepoint, call, atomic, bulk memory, or syscall barrier that invalidates cached `ea32`.
 (def- xa-be-wasm-ea-barrier-p (ins nogc)
   (or (xa-be-wasm-safepoint-p ins nogc)
@@ -2693,11 +2693,9 @@
                    (let ((rv (xa-be-wasm-op (nth (fx- (xa-list-len rest) 1) rest) (xa-be-wasm-mem-vt mty) nil fx (cadr ar) (car ar))))
                      (cons (xa-be-wasm-store-ty-o mty (nth 3 ar) (car rv)) (cdr rv))))))
         (list (car rf) (cdr rf) (nth 2 ar))))))
-
 ;;; ============================================================================
 ;;; 8. Wasm32 Switch Tail Unfolding, Ret-Diamond If-Conversion, Sinking & Select Flip
 ;;; ============================================================================
-
 ;; True when `opnd` equals switch scrutinee `scrut` (or `l.val.bits(scrut)` when `valp` is true).
 (def- xa-be-wasm-sw-scrut-p (opnd scrut valp fdef)
   (and (eq (xa-air-v-op-tag opnd) 'var)
@@ -2990,4 +2988,3 @@
         (let ((a1 (xa-be-wasm-asm acc (lget i) (i64 3) (op 134) (i64 3) (op 135) (lget i) (op 82))))
           (xa-be-wasm-leaf-inline-chk-min (cdr ps) (fx+ i 1) t (if seen (cons 114 a1) a1)))
         (xa-be-wasm-leaf-inline-chk-min (cdr ps) (fx+ i 1) seen acc)))))
-
