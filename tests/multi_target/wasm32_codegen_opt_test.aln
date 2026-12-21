@@ -2303,6 +2303,158 @@
                               "|eh=" (vec-ref r3 1) (vec-ref r3 2)))))))
     (fx+ f-churn (fx+ f-ora (fx+ f0 (fx+ f1 f2))))))
 
+;; Fixture source exercising Wasm32 bulk-memory fill/copy/blit-2d, partial DSE (disjoint + aliasing + OOB), f64-vec-axpy FMA3, and static symbols/maps.
+(def- bulk-dse-diet-src () -> str
+  (string-join
+    (list
+      "(def- fnv-u8 ((v u8-vec) (i i64) (n i64) (h i64)) -> i64"
+      "  (if (fx>= i n) h"
+      "    (fnv-u8 v (fx+ i 1) n (fxand (fx* (fxxor h (u8-vec-ref v i)) 1099511628211) 4503599627370495))))"
+      "(def- init-ramp ((v !u8-vec) (i i64) (n i64)) -> !u8-vec"
+      "  (if (fx>= i n) v (init-ramp (u8-vec-set v i (fxand (fx+ (fx* i 13) 7) 255)) (fx+ i 1) n)))"
+      "(def- test-fill-one ((n i64) (off i64) (cnt i64) (b i64)) -> i64"
+      "  (let* (((v0 !u8-vec) (init-ramp (u8-vec-make n 0) 0 n))"
+      "         ((v1 !u8-vec) (u8-vec-fill v0 off cnt b)))"
+      "    (fnv-u8 v1 0 n 2166136261)))"
+      "(def- test-fills () -> i64"
+      "  (fxxor (test-fill-one 0 0 0 17)"
+      "    (fxxor (test-fill-one 1 0 1 255)"
+      "      (fxxor (test-fill-one 17 1 15 170)"
+      "        (fxxor (test-fill-one 65 0 65 85)"
+      "          (fxxor (test-fill-one 131 13 111 204)"
+      "            (test-fill-one 4099 7 4085 19)))))))"
+      "(def- test-copy-ov ((n i64) (doff i64) (soff i64) (cnt i64)) -> i64"
+      "  (let* (((v0 !u8-vec) (init-ramp (u8-vec-make n 0) 0 n))"
+      "         ((v1 !u8-vec) (u8-vec-copy v0 doff v0 soff cnt)))"
+      "    (fnv-u8 v1 0 n 2166136261)))"
+      "(def- test-copies () -> i64"
+      "  (let* (((d0 !u8-vec) (init-ramp (u8-vec-make 1500 0) 0 1500))"
+      "         (s0 (init-ramp (u8-vec-make 1500 0) 0 1500))"
+      "         ((d1 !u8-vec) (u8-vec-copy d0 17 s0 31 1200))"
+      "         (hd (fnv-u8 d1 0 1500 2166136261)))"
+      "    (fxxor hd"
+      "      (fxxor (test-copy-ov 256 17 16 180)"
+      "        (fxxor (test-copy-ov 256 16 17 180)"
+      "          (fxxor (test-copy-ov 2048 100 37 1500)"
+      "            (fxxor (test-copy-ov 2048 37 100 1500)"
+      "              (test-copy-ov 64 10 10 32))))))))"
+      "(def- test-blits () -> i64"
+      "  (let* (((d0 !u8-vec) (init-ramp (u8-vec-make 4096 0) 0 4096))"
+      "         (s0 (init-ramp (u8-vec-make 2048 0) 0 2048))"
+      "         ((d1 !u8-vec) (u8-vec-blit-2d d0 16 64 s0 8 64 64 12))"
+      "         ((d2 !u8-vec) (u8-vec-blit-2d d1 3 128 s0 5 80 48 16))"
+      "         ((d3 !u8-vec) (u8-vec-blit-2d d2 10 12 s0 0 32 24 8))"
+      "         ((d4 !u8-vec) (u8-vec-blit-2d d3 200 0 s0 0 40 32 6))"
+      "         ((d5 !u8-vec) (u8-vec-blit-2d d4 64 96 d4 32 96 48 10))"
+      "         ((d6 !u8-vec) (u8-vec-blit-2d d5 32 96 d5 64 96 48 10))"
+      "         ((d7 !u8-vec) (u8-vec-blit-2d d6 0 16 s0 0 16 0 4))"
+      "         ((d8 !u8-vec) (u8-vec-blit-2d d7 0 24 s0 5 40 24 6))"
+      "         ((d9 !u8-vec) (u8-vec-blit-2d d8 0 40 s0 5 24 24 6)))"
+      "    (fnv-u8 d9 0 4096 2166136261)))"
+      "(def- comp-dse-loop ((dst !u8-vec) (src u8-vec) (strip u8-vec) (i i64) (n i64)) -> i64"
+      "  (if (fx>= i n) (fnv-u8 dst 0 1024 2166136261)"
+      "    (let* (((d1 !u8-vec) (u8-vec-fill dst 0 1024 17))"
+      "           ((d2 !u8-vec) (u8-vec-copy d1 128 src 0 800))"
+      "           ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 128)))"
+      "      (comp-dse-loop d3 src strip (fx+ i 1) n))))"
+      "(struct RawPair (x f64) (y f64))"
+      "(def- mk-list ((n i64)) -> (list i64) (cons n (cons n nil)))"
+      "(def- test-c1-a ((dst !u8-vec) (k i64)) -> i64"
+      "  (let* (((d1 !u8-vec) (u8-vec-fill dst 0 64 150))) (u8-vec-ref d1 k)))"
+      "(def- test-c1-b () -> str"
+      "  (let* ((rp (make-rawpair 1.5 2.25)) (a (rawpair-x rp)) (b (rawpair-y rp))"
+      "         ((v !u8-vec) (u8-vec-make 256 0)) ((v2 !u8-vec) (u8-vec-fill v 0 200 7))"
+      "         (q (mk-list 5)) (s (f64+ a b)))"
+      "    (cat (str s) \":\" (str (u8-vec-ref v2 3)) \":\" (str (car q)))))"
+      "(def- test-c1-c ((dst !u8-vec) (s u8-vec)) -> i64"
+      "  (let* (((d1 !u8-vec) (u8-vec-fill dst 0 64 80))"
+      "         ((d2 !u8-vec) (u8-vec-copy d1 8 s 0 32)))"
+      "    (u8-vec-ref d2 9)))"
+      "(def- test-dse-c1 ((dst !u8-vec) (src u8-vec) (strip u8-vec) (k i64) (rp RawPair)) -> str"
+      "  (let* ((a (rawpair-x rp))"
+      "         ((d1 !u8-vec) (u8-vec-fill dst 0 1024 200))"
+      "         ((d2 !u8-vec) (u8-vec-copy d1 128 src 0 800))"
+      "         ((d3 !u8-vec) (u8-vec-copy d2 0 strip 0 128))"
+      "         (q (cons k nil))"
+      "         (b (rawpair-y rp)))"
+      "    (cat (str (u8-vec-ref d3 k)) \":\" (str (u8-vec-ref d3 (fx+ k 1))) \":\" (str (f64+ a b)) \":\" (str (car q)))))"
+      "(def- comp-dse-dyn (dst src strip i n)"
+      "  (if (fx>= i n) (fnv-u8 dst 0 1024 2166136261)"
+      "    (let* ((d1 (u8-vec-fill dst 0 1024 17))"
+      "           (d2 (u8-vec-copy d1 128 src 0 800))"
+      "           (d3 (u8-vec-copy d2 0 strip 0 128)))"
+      "      (comp-dse-dyn d3 src strip (fx+ i 1) n))))"
+      "(def- test-dse () -> i64 (!try)"
+      "  (let* (((d0 !u8-vec) (init-ramp (u8-vec-make 1024 0) 0 1024))"
+      "         (s0 (init-ramp (u8-vec-make 800 0) 0 800))"
+      "         (st0 (u8-vec-make 128 34))"
+      "         (h-disj (comp-dse-loop d0 s0 st0 0 3))"
+      "         (d1 (init-ramp (u8-vec-make 1024 0) 0 1024))"
+      "         (h-alias1 (comp-dse-dyn d1 d1 st0 0 2))"
+      "         (d2 (init-ramp (u8-vec-make 1024 0) 0 1024))"
+      "         (h-alias2 (comp-dse-dyn d2 s0 d2 0 2))"
+      "         (d3 (u8-vec-make 1024 9))"
+      "         (er (xa-try (lambda () (comp-dse-dyn d3 (u8-vec-make 100 1) st0 0 1))))"
+      "         (pre-oob (if (eq (vec-ref er 0) 'err) (u8-vec-ref d3 200) -1)))"
+      "    (fxxor h-disj (fxxor h-alias1 (fxxor h-alias2 pre-oob)))))"
+      "(def- test-axpy () -> i64"
+      "  (let* (((x0 !f64-vec) (f64-vec-make 73 1.5))"
+      "         ((y0 !f64-vec) (f64-vec-make 73 2.25))"
+      "         ((y1 !f64-vec) (f64-vec-axpy 0.5 x0 y0))"
+      "         (y2 (f64-vec-axpy 2.0 x0 y1))"
+      "         (s0 (f64-vec-sum y2))"
+      "         (a (f64+ 1.0 (f64/ 1.0 134217728.0)))"
+      "         (c (f64- 0.0 (f64+ 1.0 (f64/ 1.0 67108864.0))))"
+      "         (fx (f64-vec-make 5 a))"
+      "         (fy (f64-vec-make 5 c))"
+      "         (fr (f64-vec-axpy a fx fy)))"
+      "    (fx+ (int (f64* s0 16.0)) (fx+ (if (= (f64->bits (f64-vec-ref fr 0)) 4363988038922010624) 100000 0) (if (= (f64->bits (f64-vec-ref fr 4)) 0) 200000 0)))))"
+      "(def- test-sym-map () -> i64"
+      "  (let* ((m0 (put (put (put (map) 'alpha 11) 'beta 22) 't 33)))"
+      "    (fx+ (get m0 'alpha) (fx+ (get m0 'beta) (get m0 't)))))"
+      "(def- test-oob-traps () -> i64 !try"
+      "  (let* ((b (u8-vec-make 64 5))"
+      "         (t1 (if (eq (vec-ref (xa-try (lambda () (u8-vec-fill b -1 4 9))) 0) 'err) 1 0))"
+      "         (t2 (if (eq (vec-ref (xa-try (lambda () (u8-vec-fill b 60 8 9))) 0) 'err) 1 0))"
+      "         (t3 (if (eq (vec-ref (xa-try (lambda () (u8-vec-copy b 60 b 0 8))) 0) 'err) 1 0))"
+      "         (t4 (if (eq (vec-ref (xa-try (lambda () (u8-vec-blit-2d b 0 10000000000 b 0 8 4 1000000))) 0) 'err) 1 0))"
+      "         (t5 (if (eq (vec-ref (xa-try (lambda () (comp-dse-loop (u8-vec-make 1024 9) (u8-vec-make 100 1) (u8-vec-make 128 2) 0 1))) 0) 'err) 1 0)))"
+      "    (fx+ t1 (fx+ t2 (fx+ t3 (fx+ t4 t5))))))"
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (print (cat \"BULK:\" (str (test-fills)) \":\" (str (test-copies)) \":\" (str (test-blits)) \":\" (str (test-dse)) \":\" (str (test-axpy)) \":\" (str (test-sym-map)) \":\" (str (test-c1-a (u8-vec-make 64 0) 3)) \":\" (test-c1-b) \":\" (str (test-c1-c (u8-vec-make 64 0) (u8-vec-make 64 200))) \":\" (test-dse-c1 (u8-vec-make 1024 0) (u8-vec-make 800 3) (u8-vec-make 128 4) (fx+ 1000 (len (cli-args))) (make-rawpair 1.5 2.25)) \":\" (str (test-oob-traps))))"
+      "  0)")
+    "\n"))
+
+;; Verify Wasm32 bulk-memory fill/copy/blit-2d, partial DSE (disjoint/aliasing/OOB), f64-vec-axpy FMA3, and static-sym maps across flag matrix.
+(def- run-bulk-dse-diet-suite ((alien str) (js str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/path-join tdir "bulk_dse.aln"))
+         (nbin (sh/path-join tdir "bulk_dse_nat"))
+         (_w (write-file src (cat (bulk-dse-diet-src) "\n")))
+         (nc (sh/exec-cmd (list alien "-O2" "--file" src "--bin" nbin) ""))
+         (nr (if (fx= (vec-ref nc 0) 0) (sh/exec-cmd (list nbin) "") (vec 1 "" (vec-ref nc 2))))
+         (expect-nat (s/trim (vec-ref nr 1)))
+         (p207 (string-find expect-nat ":207008:" 0))
+         (expect-wasm (if (fx>= p207 0) (cat (sub expect-nat 0 p207) ":307008:" (sub expect-nat (fx+ p207 8) (len expect-nat))) expect-nat))
+         (f0 (report (and (fx= (vec-ref nr 0) 0) (s/starts-with expect-nat "BULK:")
+                          (s/contains expect-wasm ":307008:")
+                          (s/contains expect-nat ":200:200:3.75:1000:5"))
+                     (cat "bulk-dse native x86-64 oracle: " expect-nat) (vec-ref nr 2)))
+         (f1 (run-wasi-variant alien src js tdir "bulk_O1" (list "-O1") expect-wasm node bun))
+         (f2 (run-wasi-variant alien src js tdir "bulk_O2" (list "-O2") expect-wasm node bun))
+         (f3 (run-wasi-variant alien src js tdir "bulk_cmp" (list "-O2" "--wasm-strip" "--wasm-compact") expect-wasm node bun))
+         (f4 (run-wasi-variant alien src js tdir "bulk_nosimd" (list "-O2" "--wasm-no-simd") expect-wasm node bun))
+         (f5 (run-wasi-variant alien src js tdir "bulk_notc" (list "-O2" "--wasm-no-tail-call" "--wasm-compact") expect-wasm node bun))
+         (f6 (run-wasi-variant alien src js tdir "bulk_noeh" (list "-O2" "--wasm-no-eh") expect-wasm node bun))
+         (f7 (run-wasi-variant alien src js tdir "bulk_emb" (list "-O1" "--wasm-embedded") expect-wasm node bun))
+         (msrc (sh/path-join tdir "intmap_nosym.aln"))
+         (mwasm (sh/path-join tdir "intmap_nosym.wasm"))
+         (_wm (write-file msrc "(def xa-cli-main () -> i64 (!io) (let* ((n (len (cli-args))) (m (put (put (map) 1 10) (fx+ 2 n) 20))) (print (str (get m 1))) 0))\n"))
+         (mc (sh/exec-cmd (list alien "--target" "wasm32-wasip1" "-O2" "--file" msrc "--out-obj" mwasm) ""))
+         (mb (if (fx= (vec-ref mc 0) 0) (read-file mwasm) ""))
+         (f8 (report (and (fx= (vec-ref mc 0) 0) (fx< (string-find mb "rt_wasm_sym_hash" 0) 0))
+                     "int-key map without symbols omits rt_wasm_sym_hash" (vec-ref mc 2))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f8))))))))))
+
 ;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -2343,7 +2495,8 @@
          (f20 (run-wave8-suite alien tdir node bun))
          (f21 (run-wave8-audit-fixes alien tdir node bun))
          (f22 (run-wave8-tight-page-guards alien tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 (fx+ f20 (fx+ f21 f22)))))))))))))))))))))))
+         (f23 (run-bulk-dse-diet-suite alien js tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 (fx+ f20 (fx+ f21 (fx+ f22 f23))))))))))))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))
