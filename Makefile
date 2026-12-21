@@ -2735,7 +2735,7 @@ air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 # Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
 # runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
 # lean/ir-verify logs, in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), the AlienDB
-# Mobile suites, then the domain Lean proof gates.
+# Mobile suites, the domain Lean proof gates, `test-tv`, and `test-tv-x86` (on Linux x86_64 hosts).
 check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
@@ -2750,6 +2750,12 @@ check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 		UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory test-tv; \
 	else \
 		echo "[SKIP] check: skipping test-tv runtime-oracle matrix (missing optional tool(s):$$_miss); verify-tv Lean proof gate ran above"; \
+	fi
+	@set -eu; \
+	if [ "$$(uname -s)" = "Linux" ] && [ "$$(uname -m)" = "x86_64" ]; then \
+		UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory test-tv-x86; \
+	else \
+		echo "[SKIP] check: skipping test-tv-x86 real-ELF & silicon parity gate (requires Linux x86_64 host; verify-tv-x86 Lean proof gate ran above)"; \
 	fi
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle

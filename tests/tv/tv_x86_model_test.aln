@@ -114,54 +114,63 @@
     "  , .nop (Fin.mk 3 (by decide)), .nop (Fin.mk 4 (by decide)), .nop (Fin.mk 5 (by decide))\n"
     "  , .nop (Fin.mk 6 (by decide)), .nop (Fin.mk 7 (by decide)), .nop (Fin.mk 8 (by decide))\n"
     "  , .nop (Fin.mk 9 (by decide)) ]\n"
-    "def hexByte (b : UInt8) : String :=\n"
-    "  let digits := #['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']\n"
-    "  String.ofList [digits[b.toNat / 16]!, digits[b.toNat % 16]!]\n"
-    "def main : IO Unit := do\n"
-    "  let mut allHex := \"\"\n"
+    "def main (args : List String) : IO Unit := do\n"
+    "  let mut allBytes : ByteArray := ByteArray.empty\n"
     "  for ins in edgeCases do\n"
     "    if !ins.wfInst then throw (IO.userError s!\"wfInst failed: {repr ins}\")\n"
     "    let bs := encodeInstRaw ins\n"
     "    match decodeBytes bs with\n"
     "    | some (ins', n) =>\n"
     "      if ins' != ins || n != bs.length then throw (IO.userError s!\"roundtrip mismatch: {repr ins}\")\n"
-    "      for b in bs do allHex := allHex ++ hexByte b\n"
+    "      for b in bs do allBytes := allBytes.push b\n"
     "    | none => throw (IO.userError s!\"decode failed: {repr ins}\")\n"
-    "  IO.println s!\"OK_EDGE_CASES={edgeCases.length}\"\n"
-    "  IO.println s!\"HEX={allHex}\"\n"))
+    "  match args with\n"
+    "  | outPath :: _ => IO.FS.writeBinFile outPath allBytes\n"
+    "  | [] => pure ()\n"
+    "  IO.println s!\"OK_EDGE_CASES={edgeCases.length}\"\n"))
+
+;; Forward any `[SKIP]` lines from an optional child tool; returns `t` if any skip line was emitted.
+(def- emit-skip-lines ((ls (list str)) (seen bool)) -> bool !io
+  (if (null ls)
+    seen
+    (let* ((ln (s/trim (car ls)))
+           (hit (s/contains ln "[SKIP]")))
+      (progn
+        (if hit (print ln) nil)
+        (emit-skip-lines (cdr ls) (or seen hit))))))
 
 ;; Leg 2: Live `alien-ir-verify --check-encoder` + Lean REX/ModR/M/SIB edge matrix + optional `objdump`.
-(def- leg2-codec-parity ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+;; Returns 0 on failure, 1 on full pass, 2 on pass with optional-tool skips.
+(def- leg2-codec-parity ((lean-bin str) (olean-dir str) (tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((eres (sh/exec-cmd (list "build/alien-ir-verify" "--check-encoder") ""))
          (eok (fx= (at eres 0) 0)))
     (if (not eok)
-      (progn (print-err (cat "[FAIL] leg2 alien-ir-verify --check-encoder: " (at eres 1) (at eres 2))) nil)
-      (let* ((probe (sh/path-join tmp "edge_probe.lean"))
+      (progn (print-err (cat "[FAIL] leg2 alien-ir-verify --check-encoder: " (at eres 1) (at eres 2))) 0)
+      (let* ((enc-skip (emit-skip-lines (s/split-str (cat (at eres 1) "\n" (at eres 2)) "\n") nil))
+             (probe (sh/path-join tmp "edge_probe.lean"))
+             (bin-f (sh/path-join tmp "edge_cases.bin"))
              (_ (sh/write-atomic probe (leg2-lean-probe-src) 420))
-             (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe) ""))
+             (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe bin-f) ""))
              (lout (at lres 1)))
         (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=45")))
-          (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) nil)
+          (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) 0)
           (let ((objdump (find-opt-tool "objdump")))
             (if (equal objdump "")
               (progn
                 (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB Lean edge cases")
                 (print "[SKIP] leg2: optional disassembler (objdump) not installed on host")
-                t)
-              (let* ((hex-line (s/trim (cadr (s/split-str lout "HEX="))))
-                     (bin-f (sh/path-join tmp "edge_cases.bin"))
-                     (mk-sh (cat "printf '%s' '" hex-line "' | xxd -r -p > '" bin-f "' 2>/dev/null || "
-                                 "python3 -c \"open('" bin-f "','wb').write(bytes.fromhex('" hex-line "'))\""))
-                     (wres (sh/exec-cmd (list "sh" "-c" mk-sh) ""))
-                     (dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
+                2)
+              (let* ((dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
                      (dout (at dres 1)))
-                (if (and (fx= (at wres 0) 0) (fx= (at dres 0) 0)
+                (if (and (fx= (at dres 0) 0)
                          (not (s/contains dout "(bad)"))
                          (s/contains dout "shlx")
                          (s/contains dout "tzcnt")
                          (s/contains dout "leave"))
-                  (progn (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)") t)
-                  (progn (print-err (cat "[FAIL] leg2 objdump parity: " dout (at dres 2))) nil))))))))))
+                  (progn
+                    (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)")
+                    (if enc-skip 2 1))
+                  (progn (print-err (cat "[FAIL] leg2 objdump parity: " dout (at dres 2))) 0))))))))))
 
 ;; Compile an unmodified Alien source snippet to a real ELF64 binary (`-O2`), parse via Lean `parseElf64Packed`
 ;; + `checkInterSegmentZeroPad`, and decode+re-encode its live compiled `.text` bytes through `X64Decode`/`X64Encode`.
@@ -463,35 +472,65 @@
     "  }\n"
     "  int st = 0; waitpid(pid, &st, 0);\n"
     "  if (!WIFSIGNALED(st) || WTERMSIG(st) != 8) return 41;\n"
-    "  printf(\"HOST_X86_SILICON_OK checked=%d skipped=%d eflags=%d bsf_tzcnt_bt_ctrl=1 sigfpe=1\\n\", checked, skipped, eflags_ok);\n"
+    "  int has_popcnt = __builtin_cpu_supports(\"popcnt\") ? 1 : 0;\n"
+    "  int has_bmi    = __builtin_cpu_supports(\"bmi\")    ? 1 : 0;\n"
+    "  int has_bmi2   = __builtin_cpu_supports(\"bmi2\")   ? 1 : 0;\n"
+    "  int exp_skip = (has_popcnt ? 0 : 1) + (has_bmi ? 0 : 4) + (has_bmi2 ? 0 : 3);\n"
+    "  int exp_efl  = 26 - (has_popcnt ? 0 : 1) - (has_bmi ? 0 : 5);\n"
+    "  if (checked + skipped != 40 || skipped != exp_skip || eflags_ok != exp_efl) return 42;\n"
+    "  printf(\"HOST_X86_SILICON_OK checked=%d skipped=%d eflags=%d bsf_tzcnt_bt_ctrl=%d sigfpe=1\\n\", checked, skipped, eflags_ok, has_bmi);\n"
     "  return 0;\n}\n"))
 
+;; Extract unsigned integer after `key=` token in a space-delimited summary line (`-1` if missing).
+(def- parse-kv-uint ((txt str) (key str)) -> i64
+  (if (not (s/contains txt key))
+    -1
+    (let* ((tail (cadr (s/split-str txt key)))
+           (tok (car (s/split-str (s/trim tail) " "))))
+      (or (s/parse-uint tok) -1))))
+
 ;; Leg 4: Concrete 40-vector Lean `stepX64` + live physical x86-64 silicon parity (`v01..v40`, EFLAGS, bsf/tzcnt+bt, `SIGFPE`).
-(def- leg4-silicon-parity ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+;; Returns 0 on failure, 1 on full 40/40 pass, 2 on pass with optional host skips.
+(def- leg4-silicon-parity ((lean-bin str) (olean-dir str) (tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((lf (sh/path-join tmp "silicon_vectors.lean"))
          (_ (sh/write-atomic lf (leg4-lean-silicon-src) 420))
          (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" lf) "")))
     (if (or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "SILICON_VECTORS_OK=40")))
-      (progn (print-err (cat "[FAIL] leg4 Lean 40 silicon vectors: " (at lres 1) (at lres 2))) nil)
+      (progn (print-err (cat "[FAIL] leg4 Lean 40 silicon vectors: " (at lres 1) (at lres 2))) 0)
       (let ((cc (find-opt-tool "cc")))
         (if (equal cc "")
           (progn
             (print "[PASS] leg4: 40/40 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
             (print "[SKIP] leg4: host C compiler (cc) not installed for native silicon leg")
-            t)
+            2)
           (let* ((cf (sh/path-join tmp "host_silicon.c"))
                  (bf (sh/path-join tmp "host_silicon"))
                  (_ (sh/write-atomic cf (cat (leg4-c-silicon-src-part1) (leg4-c-silicon-src-part2)) 420))
                  (cres (sh/exec-cmd (list cc "-O2" cf "-o" bf) ""))
                  (rres (if (fx= (at cres 0) 0) (sh/exec-cmd (list bf) "") (vec 1 "" "cc failed")))
-                 (out (at rres 1)))
+                 (out (s/trim (at rres 1)))
+                 (chk (parse-kv-uint out "checked="))
+                 (skp (parse-kv-uint out "skipped="))
+                 (efl (parse-kv-uint out "eflags="))
+                 (full-ok (or (not (fx= skp 0))
+                              (and (fx= chk 40) (fx= efl 26) (s/contains out "bsf_tzcnt_bt_ctrl=1")))))
             (if (and (fx= (at rres 0) 0)
-                     (s/contains out "HOST_X86_SILICON_OK checked=40 skipped=0")
-                     (s/contains out "eflags=26")
-                     (s/contains out "bsf_tzcnt_bt_ctrl=1")
-                     (s/contains out "sigfpe=1"))
-              (progn (print (cat "[PASS] leg4: 40/40 Lean stepX64 + physical x86-64 CPU (" (s/trim out) ")")) t)
-              (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out (at rres 2))) nil))))))))
+                     (s/contains out "HOST_X86_SILICON_OK ")
+                     (s/contains out "sigfpe=1")
+                     (fx>= chk 32)
+                     (fx>= skp 0)
+                     (fx<= skp 8)
+                     (fx= (fx+ chk skp) 40)
+                     (fx>= efl 20)
+                     full-ok)
+              (progn
+                (print (cat "[PASS] leg4: 40/40 Lean stepX64 + " (str chk) "/40 physical x86-64 CPU (" out ")"))
+                (if (fx> skp 0)
+                  (progn
+                    (print (cat "[SKIP] leg4: host x86_64 CPU lacks optional ISA extension(s) (checked=" (str chk) "/40 skipped=" (str skp) "/40; all 40 Lean vectors verified)"))
+                    2)
+                  1))
+              (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out (at rres 2))) 0))))))))
 
 ;; Lean 4.36.0 dynamic MIR lifter + real RW-partition Stage-3A checker helpers (pure ASCII).
 (def- leg3c-lean-helpers-src () -> str
@@ -1099,12 +1138,17 @@
       (sh/with-temp-dir "tv-x86-model"
         (lambda ((tmp str)) -> i64
           (let* ((olean-dir (sh/path-join tmp "olean"))
-                 (_ (sh/exec-cmd (list "mkdir" "-p" olean-dir) "")))
-            (if (and (leg1-scan-and-build lean-bin olean-dir)
-                     (leg2-codec-parity lean-bin olean-dir tmp)
-                     (leg3a-real-elf-launcher lean-bin olean-dir tmp)
-                     (leg3b-gc-fbip-provenance lean-bin olean-dir tmp)
-                     (leg3c-real-elf-stage3 lean-bin olean-dir tmp)
-                     (leg4-silicon-parity lean-bin olean-dir tmp))
-              (progn (print "[PASS] tv_x86_model_test: all 4 Wave 2A legs + real-ELF Stage-3 gate green") 0)
+                 (_ (sh/exec-cmd (list "mkdir" "-p" olean-dir) ""))
+                 (l1 (leg1-scan-and-build lean-bin olean-dir))
+                 (r2 (if l1 (leg2-codec-parity lean-bin olean-dir tmp) 0))
+                 (l3a (if (fx> r2 0) (leg3a-real-elf-launcher lean-bin olean-dir tmp) nil))
+                 (l3b (if l3a (leg3b-gc-fbip-provenance lean-bin olean-dir tmp) nil))
+                 (l3c (if l3b (leg3c-real-elf-stage3 lean-bin olean-dir tmp) nil))
+                 (r4 (if l3c (leg4-silicon-parity lean-bin olean-dir tmp) 0)))
+            (if (fx> r4 0)
+              (progn
+                (if (or (fx= r2 2) (fx= r4 2))
+                  (print "[PASS] tv_x86_model_test: PASSED-WITH-SKIPS (see [SKIP] lines above)")
+                  (print "[PASS] tv_x86_model_test: all 4 Wave 2A legs + real-ELF Stage-3 gate green"))
+                0)
               1)))))))
