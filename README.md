@@ -157,7 +157,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11), cutting Lean 4 proof effort by **5.1x** fewer handwritten lines and **53x** fewer manual hypotheses than C11 ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification))
   - **245-module** compiler (**225** core + **20** ACR) targeting **[12 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,253 modules across 147+ benchmark suites):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,280 modules across 147+ benchmark suites):**
   - **Overall ([`stdlib_summary.json`](bench/stdlib_summary.json)):** **2.19x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`), **2.32x** C `-O3`, **2.45x** Rust `-O`, **3.83x** Go, **8.09x** Node V8, and **36.7x** Python / NumPy / SciPy.
   - **Cryptography ([Guide](docs/CRYPTOGRAPHY.md) · [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs and **1,446** public Lean 4 proofs (**1.56x** geomean over OpenSSL `3.5.9`, **2.00x** over Go `1.27`; *not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
   - **Media & Image Codecs ([Guide](docs/MEDIA-GUIDE.md) · [Live Studio](https://alienlang.github.io/alien/media/)):** Pure PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera stages (`192.8 KiB` gz Wasm32, **128** public Lean 4 proofs), sweeping **`28/28 #1`** at **1.23x-1.88x** over `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`.
@@ -1211,7 +1211,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienBrowser](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser ([Design](docs/ALIEN-BROWSER-DESIGN.md)).
 
 **Verification, Security & Internals**
-- **[Translation Validation (`--verify-compile`)](docs/TRANSLATION-VALIDATION.md):** Per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (`build/alien-tv`, `make verify-tv` **134** public / **321** total + `make verify-tv-x86` **67** public / **244** total = **201** public / **565** total Init-only theorems, `make test-tv`, `0 sorry`).
+- **[Translation Validation (`--verify-compile`)](docs/TRANSLATION-VALIDATION.md):** Per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (`build/alien-tv`, `make verify-tv` **139** public / **355** total + `make verify-tv-x86` **331** public / **809** total + `make verify-tv-validators` **367** public / **464** total = **837** public / **1,628** total Init-only theorems, `make test-tv`, `0 sorry`, zero skipped proof steps inside Lean).
 - **[Verification & Security](docs/verification-and-security.md):** Plain-English formal verification, caught bugs, `--verify-native`, Lean 4 extraction, and sandboxes.
 - **[Verified Privacy](docs/ALIEN-PRIVACY-GUIDE.md):** Progressive L0-L4 privacy policies, durable erasure, and Lean 4 certificates.
 - **[Cryptography](docs/CRYPTOGRAPHY.md):** FIPS 203/204/205 PQC, TLS 1.3, `SecretSlot`, and `crypto_safe` (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*).

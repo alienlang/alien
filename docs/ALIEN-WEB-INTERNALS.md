@@ -45,7 +45,7 @@ PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln --verify-acr-file bench/ve
 
 The gate checks the file, runs Lean with warnings treated as errors, and audits axiom reports. A missing Lean binary is not a pass.
 
-Additional Lean 4 proof suites across `bench/verify/web/` bring the total to **925 public / 1,167 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
+Additional Lean 4 proof suites across [`bench/verify/web/`](../bench/verify/web/) bring the total to **925 public / 1,167 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
 
 - **Production-battery models ([`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `make verify-wave6`):** **194** public theorems covering SSRF classification, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination, and unified nonce allocation ([design](ALIEN-WEB-WAVE6-DESIGN.md)).
 - **Compression, cache & rate-limit models ([`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean), `make verify-wave7`):** **235** public (**381** total) theorems covering BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion ([design](ALIEN-WEB-WAVE7-DESIGN.md)).
@@ -166,7 +166,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Covers:** Seeded hostile inputs (5,000+ checks with reproducible seeds) across `mvc.auth_cbor` (with `lib/cbor` differential), Brotli/DEFLATE/`inflate_stream` bombs and chunk splits, AlienLive slot/event/replay/diff budgets, `web.client_core` SSRF/header/redirect checks, `mvc.admin_core` allowlists, and `AW8E`/OIDC framing
   - **Command:** `./build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/web/fuzz_w8_hostile_test.aln --run main` (`--run report` prints per-family counts; also `-O1` and `--gc-size 65536`)
 - **[`w8_static_gates_test`](../tests/web/w8_static_gates_test.aln)**
-  - **Covers:** Source hygiene gates: `web.compress` never imports `brotli`, `zstd`, or `compress_req`; browser asset byte caps and forbidden sinks; every `lib/web` and `lib/mvc` file within 2,000 lines with no `static` forms or retired-directory imports; zero `monitor` calls in bounded client/live/auth/admin modules; zero `U+2014`
+  - **Covers:** Source hygiene gates: `web.compress` never imports `brotli`, `zstd`, or `compress_req`; browser asset byte caps and forbidden sinks; every [`lib/web`](../lib/web/) and [`lib/mvc`](../lib/mvc/) file within 2,000 lines with no `static` forms or retired-directory imports; zero `monitor` calls in bounded client/live/auth/admin modules; zero `U+2014`
   - **Command:** `./build/alien --caps fs-ro --strict-types -O2 --lib-dir lib --file tests/web/w8_static_gates_test.aln --run main`
 
 The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.aln`](../tests/web/fuzz_http_diff_test.aln) sends the same 551 adversarial wire requests to an in-process AlienWeb echo server and a Go `net/http` echo server.
