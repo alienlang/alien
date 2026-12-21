@@ -3,9 +3,9 @@
 
 (module rt_mini_diff
   (import rt_ffi_common :as fc)
-  (export k-view-tensor k-dt-f32 k-dt-f16 k-dt-q8-0 k-a8-32-bytes k-kind-vision
-          mini-new mini-free mini-init mini-meta32 mini-add-buf mini-add-ten mini-add-view mini-set-role
-          bview tview ok-p check-rc bad-bounds fill-bytes
+  (export k-view-tensor k-dt-f32 k-dt-f16 k-dt-q8-0 k-a8-32-bytes k-kind-vision k-err-arg
+          mini-new mini-free mini-init mini-meta32 mini-add-buf mini-add-ten mini-add-view mini-write-op mini-set-role
+          mini-builder-selftest bview tview ok-p check-rc bad-bounds fill-bytes
           slurp-seekable-fd tok-eof-p tok-next-word tok-next-u32 tok-next-i32 tok-next-hex32 tok-next-hex8
           read-hex-u32s read-hex-u8s read-i32s read-u32s check-u32-bits check-u8-exact
           write-u32-2 write-u32-3 write-u32-4 write-u32-6)
@@ -16,10 +16,6 @@
   (extern-c c-mini-new "ampk_wb_mini_new" () -> c-ptr)
   (extern-c c-mini-free "ampk_wb_mini_free" ((e c-ptr)) -> void)
   (extern-c c-mini-init "ampk_wb_mini_init" ((e c-ptr)) -> void)
-  (extern-c c-mini-meta32 "ampk_wb_mini_meta32" ((e c-ptr) (off u32) (v u32)) -> i32)
-  (extern-c c-mini-add-buf "ampk_wb_mini_add_buf" ((e c-ptr) (bytes u64) (out-ptr c-ptr)) -> i32)
-  (extern-c c-mini-add-ten "ampk_wb_mini_add_ten" ((e c-ptr) (dt u32) (d0 u32) (rows u32) (bytes u64) (out-ptr c-ptr)) -> i32)
-  (extern-c c-mini-add-view "ampk_wb_mini_add_view" ((e c-ptr) (target u32) (rows u32) (stride u32) (rb u32)) -> i32)
   (extern-c c-mini-set-role "ampk_wb_mini_set_role" ((e c-ptr) (role u32) (ptr c-ptr) (sz u64)) -> i32)
 
   ;; AMPK_VIEW_TENSOR flag bit (0x80000000u) from ext/ml_mobile/ampk_plan.h.
@@ -35,28 +31,284 @@
   ;; AMPK_KIND_VISION model kind (4) from ext/ml_mobile/ampk_format.h.
   (def k-kind-vision () -> i64 4)
 
+  ;; Return AMPK_ERR_ARG constant pinned in tests/ml_mobile/mlm_mini_env.h.
+  (def k-err-arg () -> i64 1)
+
+  ;; Byte offset of hdr[0] (meta pointer) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-meta () -> i64 0)
+  ;; Byte offset of hdr[1] (tensors pointer) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-tensors () -> i64 8)
+  ;; Byte offset of hdr[2] (plan pointer) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-plan () -> i64 16)
+  ;; Byte offset of hdr[3] (memplan pointer) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-memplan () -> i64 24)
+  ;; Byte offset of hdr[4] (r2 static slab pointer) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-r2 () -> i64 32)
+  ;; Byte offset of hdr[5] (weights slab pointer) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-weights () -> i64 40)
+  ;; Byte offset of hdr[6] (tensor count) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-nten () -> i64 48)
+  ;; Byte offset of hdr[7] (buffer count) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-nbuf () -> i64 56)
+  ;; Byte offset of hdr[8] (view count) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-nview () -> i64 64)
+  ;; Byte offset of hdr[9] (r2 bump cursor) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-r2cur () -> i64 72)
+  ;; Byte offset of hdr[10] (weights bump cursor) in mini_env, pinned in mlm_mini_env.h.
+  (def- k-hdr-wcur () -> i64 80)
+  ;; Byte extent of mini_env r2 and weights slabs (1 MiB), pinned in mlm_mini_env.h.
+  (def- k-slab-bytes () -> i64 1048576)
+  ;; Maximum tensor table entries in mini_env (MLM_MINI_MAX_TEN), pinned in mlm_mini_env.h.
+  (def- k-max-ten () -> i64 8)
+  ;; Maximum buffer table entries in mini_env (MLM_MINI_MAX_BUF), pinned in mlm_mini_env.h.
+  (def- k-max-buf () -> i64 8)
+  ;; Maximum plan view entries in mini_env (MLM_MINI_MAX_VIEW), pinned in mlm_mini_env.h.
+  (def- k-max-view () -> i64 16)
+  ;; Maximum valid PLAN opcode id (AMPK_OP_MAX), pinned in mlm_mini_env.h.
+  (def- k-op-max () -> i64 34)
+  ;; Upper bound of unsigned 16-bit integer domain.
+  (def- k-u16-max () -> i64 65535)
+  ;; Upper bound of unsigned 32-bit integer domain.
+  (def- k-u32-max () -> i64 4294967295)
+
+  ;; Return true iff v lies in the unsigned 16-bit integer domain [0, 65535].
+  (def- u16-p ((v i64)) -> bool (and (>= v 0) (<= v (k-u16-max))))
+
+  ;; Return true iff v lies in the unsigned 32-bit integer domain [0, 4294967295].
+  (def- u32-p ((v i64)) -> bool (and (>= v 0) (<= v (k-u32-max))))
+
+  ;; Round non-negative byte offset/size up to a 64-byte alignment boundary.
+  (def- align64 ((n i64)) -> i64
+    (fxshl (fxshr (fx+ n 63) 6) 6))
+
+  ;; Write the low 16 bits of v in little-endian byte order at p + off.
+  (def- wr-u16 ((p int) (off i64) (v i64)) -> i64 (!ffi)
+    (ffi-write-u8 p off (fxand v 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+    0)
+
+  ;; Write the low 32 bits of v in little-endian byte order at p + off (unsigned-safe across 0..2^32-1).
+  (def- wr-u32 ((p int) (off i64) (v i64)) -> i64 (!ffi)
+    (ffi-write-u8 p off (fxand v 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+    (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+    (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255))
+    0)
+
+  ;; Write a non-negative 64-bit integer v in explicit little-endian byte order at p + off.
+  (def- wr-u64 ((p int) (off i64) (v i64)) -> i64 (!ffi)
+    (wr-u32 p off (fxand v 4294967295))
+    (wr-u32 p (fx+ off 4) (fxand (fxshr v 32) 4294967295))
+    0)
+
   ;; Allocate a fresh zeroed white-box mini_env on the C heap.
   (def mini-new () -> int (!ffi) (c-mini-new))
 
   ;; Release a white-box mini_env allocated by mini-new.
   (def mini-free ((e int)) -> i64 (!ffi) (if (= e 0) 0 (progn (c-mini-free e) 0)))
 
-  ;; Reset mini_env fields and wire internal pointers for a new single-op test case.
-  (def mini-init ((e int)) -> i64 (!ffi) (progn (c-mini-init e) 0))
+  ;; Reset mini_env fields, wire internal pointers, and set plan.programs = 1 for a new single-op test case.
+  (def mini-init ((e int)) -> i64 (!ffi)
+    (if (= e 0)
+      0
+      (progn
+        (c-mini-init e)
+        (wr-u32 (ffi-read-ptr e (k-hdr-plan)) 0 1)
+        0)))
 
-  ;; Write a little-endian u32 META field into mini_env; returns non-zero on success.
-  (def mini-meta32 ((e int) (off i64) (v i64)) -> i64 (!ffi) (c-mini-meta32 e off v))
+  ;; Write a little-endian u32 META field into mini_env->meta[0..256); returns 1 on success, else 0.
+  (def mini-meta32 ((e int) (off i64) (v i64)) -> i64 (!ffi)
+    (if (or (= e 0) (< off 0) (> off 252) (not (u32-p v)))
+      0
+      (let ((mp (ffi-read-ptr e (k-hdr-meta))))
+        (if (= mp 0) 0 (progn (wr-u32 mp off v) 1)))))
 
-  ;; Allocate an aligned static-region buffer in mini_env; stores native data ptr at *out-ptr and returns bid or -1.
-  (def mini-add-buf ((e int) (bytes i64) (out-ptr int)) -> i64 (!ffi) (c-mini-add-buf e bytes out-ptr))
+  ;; Allocate a 64B-aligned static-region buffer in mini_env->r2 (0xA5 poisoned); stores data ptr at *out-ptr.
+  (def mini-add-buf ((e int) (bytes i64) (out-ptr int)) -> i64 (!ffi)
+    (if (or (= e 0) (< bytes 0) (> bytes (k-slab-bytes)))
+      -1
+      (let ((mp (ffi-read-ptr e (k-hdr-memplan)))
+            (r2 (ffi-read-ptr e (k-hdr-r2)))
+            (nb (ffi-read-i64 e (k-hdr-nbuf)))
+            (cur (ffi-read-i64 e (k-hdr-r2cur))))
+        (if (or (= mp 0) (= r2 0) (< nb 0) (>= nb (k-max-buf)) (< cur 0) (> cur (k-slab-bytes)))
+          -1
+          (let ((off (align64 cur))
+                (sz (align64 bytes)))
+            (if (or (fx> off (k-slab-bytes)) (fx> sz (fx- (k-slab-bytes) off)))
+              -1
+              (let ((b (ffi-ptr-add mp (fx+ 16 (fx* 32 nb))))
+                    (r2p (ffi-ptr-add r2 off)))
+                (ffi-write-i64 e (k-hdr-nbuf) (fx+ nb 1))
+                (ffi-write-i64 e (k-hdr-r2cur) (fx+ off sz))
+                (wr-u64 b 8 off)
+                (wr-u64 b 16 sz)
+                (if (fx> sz 0) (ffi-memset r2p 165 sz) 0)
+                (if (not (= out-ptr 0)) (ffi-write-ptr out-ptr 0 r2p) 0)
+                nb)))))))
 
-  ;; Register an aligned tensor in mini_env weights; stores native data ptr at *out-ptr and returns tid or -1.
+  ;; Register a 64B-aligned tensor in mini_env->weights; stores data ptr at *out-ptr and returns tid or -1.
   (def mini-add-ten ((e int) (dt i64) (d0 i64) (rows i64) (bytes i64) (out-ptr int)) -> i64 (!ffi)
-    (c-mini-add-ten e dt d0 rows bytes out-ptr))
+    (if (or (= e 0) (not (u16-p dt)) (not (u32-p d0)) (not (u32-p rows)) (< bytes 0) (> bytes (k-slab-bytes)))
+      -1
+      (let ((ts (ffi-read-ptr e (k-hdr-tensors)))
+            (wt (ffi-read-ptr e (k-hdr-weights)))
+            (nt (ffi-read-i64 e (k-hdr-nten)))
+            (cur (ffi-read-i64 e (k-hdr-wcur))))
+        (if (or (= ts 0) (= wt 0) (< nt 0) (>= nt (k-max-ten)) (< cur 0) (> cur (k-slab-bytes)))
+          -1
+          (let ((off (align64 cur))
+                (sz (align64 bytes)))
+            (if (or (fx> off (k-slab-bytes)) (fx> sz (fx- (k-slab-bytes) off)))
+              -1
+              (let ((tp (ffi-ptr-add ts (fx+ 16 (fx* 64 nt))))
+                    (wp (ffi-ptr-add wt off)))
+                (ffi-write-i64 e (k-hdr-nten) (fx+ nt 1))
+                (ffi-write-i64 e (k-hdr-wcur) (fx+ off sz))
+                (wr-u32 tp 0 nt)
+                (wr-u16 tp 4 dt)
+                (wr-u16 tp 6 0)
+                (wr-u16 tp 8 (if (fx> rows 1) 2 1))
+                (wr-u32 tp 16 d0)
+                (wr-u32 tp 20 rows)
+                (wr-u64 tp 32 off)
+                (wr-u64 tp 40 bytes)
+                (if (not (= out-ptr 0)) (ffi-write-ptr out-ptr 0 wp) 0)
+                nt)))))))
 
-  ;; Append a plan view record in mini_env; returns vid or -1 on table overflow.
+  ;; Append a plan view record in mini_env->plan; returns vid or -1 on table/target/domain overflow.
   (def mini-add-view ((e int) (target i64) (rows i64) (stride i64) (rb i64)) -> i64 (!ffi)
-    (c-mini-add-view e target rows stride rb))
+    (if (or (= e 0) (not (u32-p target)) (not (u32-p rows)) (not (u32-p stride)) (not (u32-p rb)))
+      -1
+      (let* ((plan (ffi-read-ptr e (k-hdr-plan)))
+             (nv (ffi-read-i64 e (k-hdr-nview)))
+             (nt (ffi-read-i64 e (k-hdr-nten)))
+             (nb (ffi-read-i64 e (k-hdr-nbuf)))
+             (is-ten (not (fx= (fxand target 2147483648) 0)))
+             (tid (fxand target 2147483647)))
+        (if (or (= plan 0) (< nv 0) (>= nv (k-max-view)) (< nt 0) (< nb 0) (if is-ten (>= tid nt) (>= tid nb)))
+          -1
+          (let ((vp (ffi-ptr-add plan (fx+ 32 (fx* 32 nv)))))
+            (ffi-write-i64 e (k-hdr-nview) (fx+ nv 1))
+            (wr-u32 vp 0 target)
+            (wr-u32 vp 4 (if (and (fx= rows 1) (not is-ten)) 2 0))
+            (wr-u64 vp 8 0)
+            (wr-u32 vp 16 stride)
+            (wr-u32 vp 20 rb)
+            (wr-u32 vp 24 rows)
+            nv)))))
+
+  ;; Verify all n-ops view ids in vs[0..n-ops) are < nv.
+  (def- check-op-views-loop ((vs int) (k i64) (n-ops i64) (nv i64)) -> bool (!ffi)
+    (if (fx>= k n-ops)
+      t
+      (let ((vid (ffi-read-u32 vs (fx* k 4))))
+        (if (or (fx< vid 0) (fx>= vid nv))
+          nil
+          (check-op-views-loop vs (fx+ k 1) n-ops nv)))))
+
+  ;; Copy cnt u32 words from src[0..cnt*4) into dst[off..off+cnt*4).
+  (def- copy-u32s-loop ((dst int) (off i64) (src int) (k i64) (cnt i64)) -> i64 (!ffi)
+    (if (fx>= k cnt)
+      0
+      (progn
+        (wr-u32 dst (fx+ off (fx* k 4)) (ffi-read-u32 src (fx* k 4)))
+        (copy-u32s-loop dst off src (fx+ k 1) cnt))))
+
+  ;; Pack one 64-byte PLAN op record in mini_env->plan with bounds validation; returns 1 on success, else 0.
+  (def mini-write-op ((e int) (op i64) (fl i64) (n-ops i64) (vs int) (ints int) (f0-bits i64)) -> i64 (!ffi)
+    (if (or (= e 0) (< op 0) (> op (k-op-max)) (not (u16-p fl)) (< n-ops 0) (> n-ops 6)
+            (not (u32-p f0-bits)) (and (> n-ops 0) (= vs 0)))
+      0
+      (let ((plan (ffi-read-ptr e (k-hdr-plan)))
+            (nv (ffi-read-i64 e (k-hdr-nview))))
+        (if (or (= plan 0) (< nv 0) (> nv (k-max-view)) (not (check-op-views-loop vs 0 n-ops nv)))
+          0
+          (let ((o (ffi-ptr-add plan (fx+ 32 (fx* 32 nv)))))
+            (wr-u32 plan 8 nv)
+            (wr-u32 plan 4 1)
+            (ffi-memset o 0 64)
+            (wr-u16 o 0 op)
+            (wr-u16 o 2 fl)
+            (ffi-write-u8 o 4 n-ops)
+            (copy-u32s-loop o 8 vs 0 n-ops)
+            (if (not (= ints 0)) (copy-u32s-loop o 32 ints 0 6) 0)
+            (wr-u32 o 56 f0-bits)
+            1)))))
+
+  ;; Write INT64_MAX (0x7FFFFFFFFFFFFFFF) in little-endian bytes at e + off for corrupt-cursor testing.
+  (def- write-i64-max ((e int) (off i64)) -> i64 (!ffi)
+    (ffi-write-u8 e off 255)
+    (ffi-write-u8 e (fx+ off 1) 255)
+    (ffi-write-u8 e (fx+ off 2) 255)
+    (ffi-write-u8 e (fx+ off 3) 255)
+    (ffi-write-u8 e (fx+ off 4) 255)
+    (ffi-write-u8 e (fx+ off 5) 255)
+    (ffi-write-u8 e (fx+ off 6) 255)
+    (ffi-write-u8 e (fx+ off 7) 127)
+    0)
+
+  ;; Verify mini_env counters and untouched section bytes remain unchanged after rejected calls.
+  (def- selftest-state-ok-p ((e int)) -> bool (!ffi)
+    (let ((meta (ffi-read-ptr e (k-hdr-meta)))
+          (ten (ffi-read-ptr e (k-hdr-tensors)))
+          (plan (ffi-read-ptr e (k-hdr-plan)))
+          (mp (ffi-read-ptr e (k-hdr-memplan))))
+      (and (= (ffi-read-i64 e (k-hdr-nten)) 1)
+           (= (ffi-read-i64 e (k-hdr-nbuf)) 1)
+           (= (ffi-read-i64 e (k-hdr-nview)) 1)
+           (= (ffi-read-i64 e (k-hdr-r2cur)) 64)
+           (= (ffi-read-i64 e (k-hdr-wcur)) 64)
+           (fx= (ffi-read-u32 meta 0) 305419896)
+           (fx= (ffi-read-u32 ten 80) 0)
+           (fx= (ffi-read-u32 plan 4) 0)
+           (fx= (ffi-read-u32 plan 64) 0)
+           (fx= (ffi-read-u32 mp 48) 0))))
+
+  ;; Self-test uninitialized, u16/u32 domain, and corrupt INT64_MAX cursor rejection without mutating mini_env.
+  (def mini-builder-selftest ((e int) (vs int)) -> bool (!ffi)
+    (if (or (= e 0) (= vs 0))
+      nil
+      (let ((pre-ok
+              (and (fx= (mini-meta32 e 0 1) 0)
+                   (fx= (mini-add-buf e 4 0) -1)
+                   (fx= (mini-add-ten e 0 4 1 16 0) -1)
+                   (fx= (mini-add-view e 0 1 4 4) -1)
+                   (fx= (mini-write-op e 0 0 0 vs 0 0) 0))))
+        (if (not pre-ok)
+          nil
+          (progn
+            (mini-init e)
+            (let ((m0 (mini-meta32 e 0 305419896))
+                  (b0 (mini-add-buf e 4 0))
+                  (t0 (mini-add-ten e 0 4 1 16 0))
+                  (v0 (mini-add-view e 0 1 4 4)))
+              (wr-u32 vs 0 0)
+              (let* ((rej-ok
+                       (and (fx= m0 1) (fx= b0 0) (fx= t0 0) (fx= v0 0)
+                            (fx= (mini-meta32 e 0 -1) 0)
+                            (fx= (mini-meta32 e 0 4294967296) 0)
+                            (fx= (mini-add-ten e -1 4 1 16 0) -1)
+                            (fx= (mini-add-ten e 65536 4 1 16 0) -1)
+                            (fx= (mini-add-ten e 0 -1 1 16 0) -1)
+                            (fx= (mini-add-ten e 0 4 4294967297 16 0) -1)
+                            (fx= (mini-add-view e 0 4294967297 4 4) -1)
+                            (fx= (mini-add-view e 0 1 -1 4) -1)
+                            (fx= (mini-add-view e 0 1 4 -1) -1)
+                            (fx= (mini-add-view e 4294967296 1 4 4) -1)
+                            (fx= (mini-write-op e 0 0 1 vs 0 -1) 0)
+                            (fx= (mini-write-op e 0 0 1 vs 0 4294967296) 0)
+                            (selftest-state-ok-p e)))
+                     (cur-ok
+                       (if (not rej-ok)
+                         nil
+                         (progn
+                           (write-i64-max e (k-hdr-r2cur))
+                           (write-i64-max e (k-hdr-wcur))
+                           (and (fx= (mini-add-buf e 4 0) -1)
+                                (fx= (mini-add-ten e 0 4 1 16 0) -1))))))
+                (mini-init e)
+                cur-ok)))))))
 
   ;; Bind a role slot pointer and byte extent inside mini_env; returns non-zero on success.
   (def mini-set-role ((e int) (role i64) (ptr int) (sz i64)) -> i64 (!ffi)
@@ -71,11 +323,11 @@
 
   ;; Add a buffer-backed view to mini_env with row stride equal to row bytes.
   (def bview ((e int) (bid i64) (rows i64) (rb i64)) -> i64 (!ffi)
-    (c-mini-add-view e bid rows rb rb))
+    (mini-add-view e bid rows rb rb))
 
   ;; Add a tensor-backed view to mini_env with row stride equal to row bytes.
   (def tview ((e int) (tid i64) (rows i64) (rb i64)) -> i64 (!ffi)
-    (c-mini-add-view e (fxor tid (k-view-tensor)) rows rb rb))
+    (mini-add-view e (fxor tid (k-view-tensor)) rows rb rb))
 
   ;; True when the last token-parse call stored a non-zero success flag at okp.
   (def ok-p ((okp int)) -> bool (!ffi)
