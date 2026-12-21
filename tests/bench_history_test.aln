@@ -1848,6 +1848,182 @@
       (chk "W3-41: tiny distinct user rebase ra=1.0000000000005 + rb=1.20 fails closed without op=merge_bridge (clean & dirty)"
            (and (fx= (at sc-tmc 0) 2) (fx= (at sc-tmd 0) 2))))))
 
+;; Builds one synthetic schema-2 perf_guard JSONL line with configurable compile_wall_us and runtime_insns.
+(def- mk-pg-w32-row ((prev str) (ts str) (sha str) (src str) (host str) (extra str)
+                     (ci str) (cw str) (sz str) (mm str) (rt str) (ab str)) -> str
+  (cat "{\"schema\":2,\"kind\":\"perf_guard\",\"ts_utc\":\"" ts
+       "\",\"sha\":\"" sha "\",\"commit\":\"" sha sha sha sha
+       "\",\"source\":\"" src "\",\"host_profile\":\"" host "\",\"host_full\":\"" host "\""
+       ",\"workload_sha\":\"w32test\""
+       (if (fx> (len extra) 0) (cat "," extra) (cat "," (ps1 prev)))
+       ",\"compile_insns\":" ci
+       ",\"compile_wall_us\":" cw
+       ",\"sizes\":" sz
+       ",\"mem\":" mm
+       ",\"runtime_insns\":" rt
+       ",\"alloc_bytes\":" ab
+       ",\"best\":{},\"delta_vs_prev_pct\":{},\"delta_vs_best_pct\":{}}"))
+
+;; Tests Wave 3.2 deterministic vs volatile Perf-Guard classification (W3-57..W3-60).
+(def- test-w32-volatile-filter ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; W3-57: +50% compile_wall_us.deltablue_o1_a64 spike with flat compile_insns -> [INFO], exit 0 (--check, --strict, --summary)
+         (v0 (mk-pg-w32-row "" "2026-12-20T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" ""
+                            "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":200000}" "{}" "{}" "{}" "{}"))
+         (v1 (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                            "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":300000}" "{}" "{}" "{}" "{}"))
+         (sc-w57 (run-scenario repo bin tmp "w32_57_wall" "" (cat v0 "\n" v1 "\n") ""))
+         (sc-w57s (run-scenario repo bin tmp "w32_57_strict" "" (cat v0 "\n" v1 "\n") "--strict"))
+         (w57-sum (run-in repo repo (list bin "--summary" "--root" (sh/path-join tmp "w32_57_wall"))))
+         ;; W3-58: real +11% compile_insns.app_scicomp_x64 (P1), +11% compile_insns.deltablue_o1_a64 (P0), +3.5% size.app_scicomp_x64.text (P1)
+         (d0 (mk-pg-w32-row "" "2026-12-20T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" ""
+                            "{\"app_scicomp_x64\":1000000,\"deltablue_o1_a64\":1000000}" "{}"
+                            "{\"size.app_scicomp_x64.text\":866000}" "{}" "{}" "{}"))
+         (d-sci (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                               "{\"app_scicomp_x64\":1110000,\"deltablue_o1_a64\":1000000}" "{}"
+                               "{\"size.app_scicomp_x64.text\":866000}" "{}" "{}" "{}"))
+         (d-o1 (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                              "{\"app_scicomp_x64\":1000000,\"deltablue_o1_a64\":1110000}" "{}"
+                              "{\"size.app_scicomp_x64.text\":866000}" "{}" "{}" "{}"))
+         (d-sz (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                              "{\"app_scicomp_x64\":1000000,\"deltablue_o1_a64\":1000000}" "{}"
+                              "{\"size.app_scicomp_x64.text\":896310}" "{}" "{}" "{}"))
+         (sc-sci (run-scenario repo bin tmp "w32_58_sci" "" (cat d0 "\n" d-sci "\n") ""))
+         (sc-o1 (run-scenario repo bin tmp "w32_58_o1" "" (cat d0 "\n" d-o1 "\n") ""))
+         (sc-sz (run-scenario repo bin tmp "w32_58_sz" "" (cat d0 "\n" d-sz "\n") ""))
+         ;; W3-59: all volatile PMU/wall suffixes -> [INFO] exit 0; deterministic branches/tools/mem/gc_count/http_ps -> P1 exit 1
+         (p0 (mk-pg-w32-row "" "2026-12-20T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" ""
+                            "{\"http_ps\":1000}" "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":100000}"
+                            "{\"compile.foo.wall_us\":100,\"runtime.a.median_us\":100,\"runtime.a.cycles\":100,\"runtime.a.branch_misses\":100,\"runtime.leaf.add1_ps\":100,\"runtime.leaf.ps_per_call\":100,\"runtime.leaf.x_ps_per_call\":100,\"compile.a.branches\":1000,\"tools.fmt.insns\":1000,\"runtime.a.insns\":1000}"
+                            "{\"mem.hot_json.alloc_bytes\":1000,\"mem.hot_json.peak_live_bytes\":1000,\"mem.hot_json.gc_count\":100}"))
+         (p-vol (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                               "{\"http_ps\":1000}" "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":100000}"
+                               "{\"compile.foo.wall_us\":150,\"runtime.a.median_us\":150,\"runtime.a.cycles\":150,\"runtime.a.branch_misses\":150,\"runtime.leaf.add1_ps\":150,\"runtime.leaf.ps_per_call\":150,\"runtime.leaf.x_ps_per_call\":150,\"compile.a.branches\":1000,\"tools.fmt.insns\":1000,\"runtime.a.insns\":1000}"
+                               "{\"mem.hot_json.alloc_bytes\":1000,\"mem.hot_json.peak_live_bytes\":1000,\"mem.hot_json.gc_count\":100}"))
+         (p-det (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                               "{\"http_ps\":1060}" "{}" "{}" "{\"mem.stage2_self.max_rss_kb\":104000}"
+                               "{\"compile.a.branches\":1060,\"tools.fmt.insns\":1060,\"runtime.a.insns\":1060}"
+                               "{\"mem.hot_json.alloc_bytes\":1040,\"mem.hot_json.peak_live_bytes\":1040,\"mem.hot_json.gc_count\":104}"))
+         (sc-pvol (run-scenario repo bin tmp "w32_59_vol" "" (cat p0 "\n" p-vol "\n") "--strict"))
+         (sc-pdet (run-scenario repo bin tmp "w32_59_det" "" (cat p0 "\n" p-det "\n") ""))
+         ;; W3-60: core_compile & suites_summary unchanged (P0 exit 1); cohort_bridge + live_run volatile spike -> [INFO] exit 0
+         (c0 (mk-core-line "2026-12-20T00:00:00Z" "1111111111" "AMD EPYC-Genoa" "40.0" "80.0" "1.50"))
+         (c1 (mk-core-line "2026-12-21T00:00:00Z" "2222222222" "AMD EPYC-Genoa" "46.0" "80.0" "1.50"))
+         (a0 (mk-awfy-line "2026-12-20T00:00:00Z" "1111111111" "AMD EPYC-Genoa" "1.50" "{\"Richards\":1.20}"))
+         (a1 (mk-awfy-line "2026-12-21T00:00:00Z" "2222222222" "AMD EPYC-Genoa" "1.30" "{\"Richards\":1.20}"))
+         (sc-cs (run-scenario-full repo bin tmp "w32_60_cs" (cat c0 "\n" c1 "\n") (cat a0 "\n" a1 "\n") "" ""))
+         (cb0 (mk-pg-w32-row "" "2026-12-20T00:00:00Z" "1111111111" "live_run" "H1" ""
+                             "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":200000}" "{}" "{}" "{}" "{}"))
+         (cb1 (mk-pg-w32-row "" "2026-12-20T01:00:00Z" "1111111111" "cohort_bridge" "H2" "\"from_cohort\":{\"host_profile\":\"H1\"}"
+                             "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":200000}" "{}" "{}" "{}" "{}"))
+         (cb2 (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "H2" ""
+                             "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":300000}" "{}" "{}" "{}" "{}"))
+         (sc-cb (run-scenario repo bin tmp "w32_60_cb" "" (cat cb0 "\n" cb1 "\n" cb2 "\n") "--strict")))
+    (->> fails
+      (chk "W3-57: +50% compile_wall_us.deltablue_o1_a64 spike with flat insns emits [INFO] and exits 0 under --check, --strict, and --summary"
+           (and (fx= (at sc-w57 0) 0) (fx= (at sc-w57s 0) 0) (fx= (at w57-sum 0) 0)
+                (equal (j/jget-str (at sc-w57 1) "status" "") "PASS")
+                (equal (j/jget-str (at sc-w57s 1) "status" "") "PASS")
+                (fx= (j/jget-int (at sc-w57 1) "new_step_p0" -1) 0)
+                (fx= (j/jget-int (at sc-w57 1) "new_step_p1" -1) 0)
+                (fx= (j/jget-int (at sc-w57 1) "new_step_info" -1) 1)
+                (fx= (j/jget-int (at sc-w57 1) "open_best_p0" -1) 0)
+                (fx= (j/jget-int (at sc-w57 1) "open_best_p1" -1) 0)
+                (fx= (j/jget-int (at sc-w57 1) "open_best_info" -1) 1)
+                (has-finding (at sc-w57 1) "new_step_regressions" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-w57 1) "open_all_time_drifts" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_best_drift_ge_8pct")
+                (str-contains (at w57-sum 1) "[INFO]")
+                (str-contains (at w57-sum 1) "compile_wall_us.deltablue_o1_a64")
+                (not (str-contains (at w57-sum 1) "[P0]"))
+                (not (str-contains (at w57-sum 1) "[P1]"))))
+      (chk "W3-58: real +11% compile.app_scicomp_x64.insns (P1), +11% compile.deltablue_o1_a64.insns (P0), and +3.5% size.app_scicomp_x64.text (P1) fail closed (exit 1)"
+           (and (fx= (at sc-sci 0) 1) (fx= (at sc-o1 0) 1) (fx= (at sc-sz 0) 1)
+                (equal (j/jget-str (at sc-sci 1) "status" "") "FAIL_P1")
+                (equal (j/jget-str (at sc-o1 1) "status" "") "FAIL_P0")
+                (equal (j/jget-str (at sc-sz 1) "status" "") "FAIL_P1")
+                (has-finding (at sc-sci 1) "new_step_regressions" "compile_insns.app_scicomp_x64" "P1" "step_regression_ge_5pct")
+                (has-finding (at sc-o1 1) "new_step_regressions" "compile_insns.deltablue_o1_a64" "P0" "headline_or_o01_ge_10pct")
+                (has-finding (at sc-sz 1) "new_step_regressions" "size.app_scicomp_x64.text" "P1" "strict_size_or_rss_ge_3pct")))
+      (chk "W3-59: all volatile PMU/wall suffixes emit [INFO] exit 0; deterministic branches/tools/runtime/mem/gc_count/http_ps stay strict P1 exit 1"
+           (and (fx= (at sc-pvol 0) 0) (fx= (at sc-pdet 0) 1)
+                (fx= (j/jget-int (at sc-pvol 1) "new_step_p0" -1) 0)
+                (fx= (j/jget-int (at sc-pvol 1) "new_step_p1" -1) 0)
+                (fx= (j/jget-int (at sc-pvol 1) "new_step_info" -1) 7)
+                (has-finding (at sc-pvol 1) "new_step_regressions" "compile.foo.wall_us" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-pvol 1) "new_step_regressions" "runtime.a.median_us" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-pvol 1) "new_step_regressions" "runtime.a.cycles" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-pvol 1) "new_step_regressions" "runtime.a.branch_misses" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-pvol 1) "new_step_regressions" "runtime.leaf.add1_ps" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-pvol 1) "new_step_regressions" "runtime.leaf.ps_per_call" "INFO" "volatile_step_jitter_ge_5pct")
+                (has-finding (at sc-pvol 1) "new_step_regressions" "runtime.leaf.x_ps_per_call" "INFO" "volatile_step_jitter_ge_5pct")
+                (fx= (j/jget-int (at sc-pdet 1) "new_step_p1" -1) 8)
+                (has-finding (at sc-pdet 1) "new_step_regressions" "compile_insns.http_ps" "P1" "step_regression_ge_5pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "compile.a.branches" "P1" "step_regression_ge_5pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "tools.fmt.insns" "P1" "step_regression_ge_5pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "runtime.a.insns" "P1" "step_regression_ge_5pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "mem.stage2_self.max_rss_kb" "P1" "strict_size_or_rss_ge_3pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "mem.hot_json.alloc_bytes" "P1" "strict_size_or_rss_ge_3pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "mem.hot_json.peak_live_bytes" "P1" "strict_size_or_rss_ge_3pct")
+                (has-finding (at sc-pdet 1) "new_step_regressions" "mem.hot_json.gc_count" "P1" "strict_size_or_rss_ge_3pct")))
+      (chk "W3-60: core_compile & suites_summary remain strict P0 (exit 1); cohort_bridge + live_run volatile spike emits [INFO] exit 0"
+           (and (fx= (at sc-cs 0) 1) (fx= (at sc-cb 0) 0)
+                (equal (j/jget-str (at sc-cs 1) "status" "") "FAIL_P0")
+                (has-finding (at sc-cs 1) "new_step_regressions" "alien_o1_ms" "P0" "headline_or_o01_ge_10pct")
+                (has-finding (at sc-cs 1) "new_step_regressions" "geomean_vs_clang" "P0" "headline_or_o01_ge_10pct")
+                (equal (j/jget-str (at sc-cb 1) "status" "") "PASS")
+                (has-finding (at sc-cb 1) "new_step_regressions" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_step_jitter_ge_5pct"))))))
+
+;; Tests Wave 3.2 R2 seal: bare alloc_bytes/mem *_ps keys remain strict P1 and INFO step/best threshold boundaries (W3-61..W3-62).
+(def- test-w32-r2-seal ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+  (let* (;; W3-61: bare alloc_bytes {"http_ps": 1000->1100 and 1000->1040} and bare mem {"foo_ps": 1000->1040} stay strict P1 exit 1
+         (a0 (mk-pg-w32-row "" "2026-12-20T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" ""
+                            "{}" "{}" "{}" "{\"foo_ps\":1000}" "{}" "{\"http_ps\":1000}"))
+         (a110 (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                              "{}" "{}" "{}" "{\"foo_ps\":1000}" "{}" "{\"http_ps\":1100}"))
+         (a104 (mk-pg-w32-row "1111111111" "2026-12-21T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                              "{}" "{}" "{}" "{\"foo_ps\":1040}" "{}" "{\"http_ps\":1040}"))
+         (sc-a110 (run-scenario repo bin tmp "w32_61_a110" "" (cat a0 "\n" a110 "\n") "--strict"))
+         (sc-a104 (run-scenario repo bin tmp "w32_61_a104" "" (cat a0 "\n" a104 "\n") "--strict"))
+         ;; W3-62: INFO threshold boundaries (+4.99% vs +5.05% step; +7.9% vs +8.1% best-only)
+         (b0 (mk-pg-w32-row "" "2026-12-19T00:00:00Z" "1111111111" "live_run" "AMD EPYC-Genoa" ""
+                            "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":100000}" "{}" "{}" "{}" "{}"))
+         (b-s499 (mk-pg-w32-row "1111111111" "2026-12-20T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                                "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":104990}" "{}" "{}" "{}" "{}"))
+         (b-s505 (mk-pg-w32-row "1111111111" "2026-12-20T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                                "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":105050}" "{}" "{}" "{}" "{}"))
+         (b-mid (mk-pg-w32-row "1111111111" "2026-12-20T00:00:00Z" "2222222222" "live_run" "AMD EPYC-Genoa" ""
+                               "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":104000}" "{}" "{}" "{}" "{}"))
+         (b-79 (mk-pg-w32-row "2222222222" "2026-12-21T00:00:00Z" "3333333333" "live_run" "AMD EPYC-Genoa" ""
+                              "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":107900}" "{}" "{}" "{}" "{}"))
+         (b-81 (mk-pg-w32-row "2222222222" "2026-12-21T00:00:00Z" "3333333333" "live_run" "AMD EPYC-Genoa" ""
+                              "{\"deltablue_o1_a64\":1000000}" "{\"deltablue_o1_a64\":108100}" "{}" "{}" "{}" "{}"))
+         (sc-499 (run-scenario repo bin tmp "w32_62_499" "" (cat b0 "\n" b-s499 "\n") "--strict"))
+         (sc-505 (run-scenario repo bin tmp "w32_62_505" "" (cat b0 "\n" b-s505 "\n") "--strict"))
+         (sc-79 (run-scenario repo bin tmp "w32_62_79" "" (cat b0 "\n" b-mid "\n" b-79 "\n") "--strict"))
+         (sc-81 (run-scenario repo bin tmp "w32_62_81" "" (cat b0 "\n" b-mid "\n" b-81 "\n") "--strict")))
+    (->> fails
+      (chk "W3-61: bare alloc_bytes http_ps (1000->1100 and 1000->1040) and bare mem foo_ps fail closed with P1 exit 1 (zero INFO downgrade)"
+           (and (fx= (at sc-a110 0) 1) (fx= (at sc-a104 0) 1)
+                (equal (j/jget-str (at sc-a110 1) "status" "") "FAIL_P1")
+                (fx= (j/jget-int (at sc-a110 1) "new_step_p1" -1) 1)
+                (fx= (j/jget-int (at sc-a110 1) "new_step_info" -1) 0)
+                (has-finding (at sc-a110 1) "new_step_regressions" "http_ps" "P1" "strict_size_or_rss_ge_3pct")
+                (fx= (j/jget-int (at sc-a104 1) "new_step_p1" -1) 2)
+                (fx= (j/jget-int (at sc-a104 1) "new_step_info" -1) 0)
+                (has-finding (at sc-a104 1) "new_step_regressions" "http_ps" "P1" "strict_size_or_rss_ge_3pct")
+                (has-finding (at sc-a104 1) "new_step_regressions" "foo_ps" "P1" "strict_size_or_rss_ge_3pct")))
+      (chk "W3-62: INFO threshold boundaries (+4.99%->0, +5.05%->1 step; +7.9%->0, +8.1%->1 best-only) all exit 0 under --strict"
+           (and (fx= (at sc-499 0) 0) (fx= (at sc-505 0) 0) (fx= (at sc-79 0) 0) (fx= (at sc-81 0) 0)
+                (fx= (j/jget-int (at sc-499 1) "new_step_info" -1) 0)
+                (fx= (j/jget-int (at sc-499 1) "open_best_info" -1) 0)
+                (fx= (j/jget-int (at sc-505 1) "new_step_info" -1) 1)
+                (fx= (j/jget-int (at sc-505 1) "open_best_info" -1) 0)
+                (has-finding (at sc-505 1) "new_step_regressions" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_step_jitter_ge_5pct")
+                (fx= (j/jget-int (at sc-79 1) "new_step_info" -1) 0)
+                (fx= (j/jget-int (at sc-79 1) "open_best_info" -1) 0)
+                (fx= (j/jget-int (at sc-81 1) "new_step_info" -1) 0)
+                (fx= (j/jget-int (at sc-81 1) "open_best_info" -1) 1)
+                (has-finding (at sc-81 1) "open_all_time_drifts" "compile_wall_us.deltablue_o1_a64" "INFO" "volatile_best_drift_ge_8pct"))))))
+
 ;; Returns the last non-empty trimmed line in xs, or acc if none.
 (def- last-nonempty-line ((xs (list str)) (acc str)) -> str
   (if (null xs)
@@ -1900,6 +2076,8 @@
       (test-debt-bank-r5-seal repo bin tmp)
       (test-debt-bank-r6-seal repo bin tmp)
       (test-debt-bank-r7-seal repo bin tmp)
+      (test-w32-volatile-filter repo bin tmp)
+      (test-w32-r2-seal repo bin tmp)
       (bhc/test-debt-bank-coverage-and-parity repo bin tmp)
       (bhc/test-cohort-bridge-cli repo bin tmp))))
 
@@ -1911,7 +2089,7 @@
                     (run-all-checks repo tmp)))))
     (if (null fails)
       (progn
-        (print "BENCH_HISTORY_TESTS_PASSED 119 checks")
+        (print "BENCH_HISTORY_TESTS_PASSED 125 checks")
         "BENCH_HISTORY_TESTS_PASSED")
       (progn
         (print-err (cat "BENCH_HISTORY_TESTS_FAILED: " (join-semi-loop (reverse fails) t (strbuf-new 256))))

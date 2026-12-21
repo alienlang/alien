@@ -1356,7 +1356,7 @@
 ;; ===========================================================================
 
 ;; Metric spec tuple: #(metric_id section key higher_better kind host_independent)
-;; Kinds: 'headline-ratio | 'ratio | 'headline-o01 | 'perf | 'strict-size | 'compiler-size.
+;; Kinds: 'headline-ratio | 'ratio | 'headline-o01 | 'perf | 'strict-size | 'compiler-size | 'volatile.
 
 ;; Returns tracked metrics for core_compile.jsonl.
 (def- core-metric-specs () -> (list MetricSpec)
@@ -1422,35 +1422,16 @@
        (vec "self_compile_ratio" "" "self_compile_ratio" t 'ratio nil)))
     (t nil)))
 
-;; True iff Perf-Guard size key k uses strict 3% rules (-Os, non--O2 *_a64, *_wasm32, app_*, hello_*, size.tests_non_aln.loc).
-(def- pg-strict-size-key-p ((k str)) -> bool
-  (and (not (bh-contains? k "_o2_"))
-       (or (equal k "size.tests_non_aln.loc")
-           (bh-contains? k "_os_")
-           (bh-contains? k "_os.")
-           (bh-contains? k "_a64")
-           (bh-contains? k "_wasm32")
-           (bh-starts-with? k "size.app_")
-           (bh-starts-with? k "size.hello_"))))
-
-;; True iff Perf-Guard compile stem is a fast-dev -O0/-O1 workload (10% P0 threshold).
-(def- pg-o01-stem-p ((k str)) -> bool
-  (or (bh-contains? k "_o0_") (bh-contains? k "_o1_")))
-
 ;; Builds metric spec tuples for a list of Perf-Guard keys in a nested section.
 (def- pg-specs-for-keys ((section str) (prefix str) (keys (list str)) (kind sym) (host-ind bool)
                          (acc (list MetricSpec))) -> (list MetricSpec)
   (if (null keys)
     (reverse acc)
     (let* ((k (car keys))
-           (knd (cond
-                  ((equal section "sizes") (if (pg-strict-size-key-p k) 'strict-size 'compiler-size))
-                  ((and (or (equal section "compile_insns") (equal section "compile_wall_us"))
-                        (pg-o01-stem-p k))
-                   'headline-o01)
-                  (t kind))))
+           (mid (cat prefix k))
+           (knd (bhd/pg-metric-kind section k mid kind)))
       (pg-specs-for-keys section prefix (cdr keys) kind host-ind
-                         (cons (vec (cat prefix k) section k nil knd host-ind) acc)))))
+                         (cons (vec mid section k nil knd host-ind) acc)))))
 
 ;; Builds metric specs for ONLY the keys present in one perf_guard record in O(|keys(rec)|).
 (def- (pg-record-specs v) ((rec (map str v))) -> (list MetricSpec)
@@ -1498,21 +1479,7 @@
          (rp0 (if zero-breach 100.0 (regression-pct cur ref hi)))
          (has-rp (f64p rp0))
          (rp (if (f64p rp0) rp0 0.0))
-         (sev-reason
-           (cond
-             (flip-no1 (cons "P0" "no1_rival_flip"))
-             (cross-host nil)
-             (zero-breach (cons "P1" "zero_cap_breach"))
-             ((not has-rp) nil)
-             ((and (or (eq kind 'headline-ratio) (eq kind 'headline-o01)) (f64-ge rp 10.0))
-              (cons "P0" "headline_or_o01_ge_10pct"))
-             ((and (eq kind 'strict-size) (f64-ge rp 3.0))
-              (cons "P1" "strict_size_or_rss_ge_3pct"))
-             ((and (eq mode 'step) (f64-ge rp 5.0))
-              (cons "P1" "step_regression_ge_5pct"))
-             ((and (eq mode 'best) (f64-ge rp 8.0))
-              (cons "P1" "all_time_best_drift_ge_8pct"))
-             (t nil))))
+         (sev-reason (bhd/classify-finding-sev kind mode flip-no1 cross-host zero-breach has-rp rp)))
     (if (null sev-reason)
       nil
       (->> (map)
@@ -1673,7 +1640,7 @@
                       nil)))
         (vec (car res) (cdr res) notes)))))
 
-;; Scans every chronological transition in one series for historical P0/P1 single-step regressions.
+;; Scans every chronological transition in one series for historical P0/P1/INFO single-step findings.
 (def- (scan-history-step-specs v) ((series str) (cur (map str v)) (pr-set (map str bool)) (prev-same (? (map str v)))
                                (prev-any (? (map str v))) (specs (list MetricSpec))
                                (acc (list (map str v)))) -> (list (map str v))
@@ -1709,7 +1676,7 @@
                (acc2 (if (null fc) acc1 (cons fc acc1))))
           (scan-history-step-specs series cur pr-set prev-same prev-any (cdr specs) acc2))))))
 
-;; Walks records in O(sum |keys(row)|) collecting every historical P0/P1 step regression across the series.
+;; Walks records in O(sum |keys(row)|) collecting every historical P0/P1/INFO step finding across the series.
 (def- (scan-series-history-loop v) ((series str) (series-kind str) (recs (list (map str v)))
                                 (last-by-host (map str (map str v))) (prev-any (? (map str v)))
                                 (acc (list (map str v)))) -> (list (map str v))
@@ -2634,7 +2601,7 @@
 ;; Reporting for --check and --summary
 ;; ===========================================================================
 
-;; Counts findings matching a severity string ("P0" or "P1").
+;; Counts findings matching a severity string ("P0", "P1", or "INFO").
 (def- (count-sev v) ((fs (list (map str v))) (sev str) (acc i64)) -> i64
   (if (null fs)
     acc
@@ -2663,7 +2630,8 @@
 (def- (print-findings-section v) ((title str) (fs (list (map str v)))) -> i64 !io
   (progn
     (print (cat title " (" (str (length fs)) " total: P0=" (str (count-sev fs "P0" 0))
-                ", P1=" (str (count-sev fs "P1" 0)) "):"))
+                ", P1=" (str (count-sev fs "P1" 0))
+                ", INFO=" (str (count-sev fs "INFO" 0)) "):"))
     (if (null fs)
       (progn (print "  (none)") 0)
       (print-finding-lines fs))))
@@ -2737,10 +2705,16 @@
         (if (not (eq (car db-res) 'ok))
           (progn (print-err (cat "ERROR: debt_bank integrity error: " (cdr db-res))) 2)
           (let* ((debt-bank (cdr db-res))
-                 (has-step (pairp step-fs))
-                 (has-best (pairp best-fs))
+                 (step-p0 (count-sev step-fs "P0" 0))
+                 (step-p1 (count-sev step-fs "P1" 0))
+                 (step-info (count-sev step-fs "INFO" 0))
+                 (best-p0 (count-sev best-fs "P0" 0))
+                 (best-p1 (count-sev best-fs "P1" 0))
+                 (best-info (count-sev best-fs "INFO" 0))
+                 (has-step (fx> (fx+ step-p0 step-p1) 0))
+                 (has-best (fx> (fx+ best-p0 best-p1) 0))
                  (status (cond
-                           ((or (fx> (count-sev step-fs "P0" 0) 0) (and fail-best (fx> (count-sev best-fs "P0" 0) 0))) "FAIL_P0")
+                           ((or (fx> step-p0 0) (and fail-best (fx> best-p0 0))) "FAIL_P0")
                            ((or has-step (and fail-best has-best)) "FAIL_P1")
                            (has-best "PASS_WITH_OPEN_DRIFT")
                            (t "PASS")))
@@ -2753,10 +2727,12 @@
               (let ((out (->> (map)
                            (tput "schema" "alien-bench-regression-check/1")
                            (tput "status" status)
-                           (tput "new_step_p0" (count-sev step-fs "P0" 0))
-                           (tput "new_step_p1" (count-sev step-fs "P1" 0))
-                           (tput "open_best_p0" (count-sev best-fs "P0" 0))
-                           (tput "open_best_p1" (count-sev best-fs "P1" 0))
+                           (tput "new_step_p0" step-p0)
+                           (tput "new_step_p1" step-p1)
+                           (tput "new_step_info" step-info)
+                           (tput "open_best_p0" best-p0)
+                           (tput "open_best_p1" best-p1)
+                           (tput "open_best_info" best-info)
                            (tput "new_step_regressions" (list->vec step-fs))
                            (tput "open_all_time_drifts" (list->vec best-fs))
                            (tput "host_profile_changes" (list->vec notes))
@@ -2828,7 +2804,7 @@
     (let ((err (bhd/validate-cb-provenance (car recs))))
       (if (stringp err) err (first-cb-prov-err (cdr recs))))))
 
-;; Executes --summary printing full trajectory highlights and every historical P0/P1 regression (fail-closed).
+;; Executes --summary printing full trajectory highlights and every historical P0/P1/INFO step finding (fail-closed).
 (def- run-summary ((root str)) -> i64 (!io !fs-ro !try)
   (if (not (sh/dir-p root))
     (progn (print-err (cat "ERROR: root directory does not exist: " root)) 2)
