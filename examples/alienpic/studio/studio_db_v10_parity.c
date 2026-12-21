@@ -1,6 +1,6 @@
 /* examples/alienpic/studio/studio_db_v10_parity.c -- Opt-in AlienPic Studio v10
  * native C11 shell smoke & cross-language CRC32C/ADMF wire parity harness
- * linking directly against ext/db_mobile/core/ (adm_core.c, adm_store_posix.c, adm_crc32c_simd.c)
+ * linking directly against ext/db_mobile/core/ (adm_core.c, adm_store_posix.c)
  * plus pure-Alien lib/db_mobile/host_codec_native.aln (host_codec_native.o).
  *
  * Certifies:
