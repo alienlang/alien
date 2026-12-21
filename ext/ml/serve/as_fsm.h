@@ -59,6 +59,27 @@ struct AsFsmGpuTable {
     int32_t         _pad;
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Freestanding Typed Alien-S leaves (ext/ml/serve/as_fsm_leaves.aln -> as_fsm_leaves.o). */
+int64_t as_fsm_valid_utf8(const uint8_t* s, int64_t n);
+int64_t as_fsm_put_utf8(uint8_t* out, int64_t cap, int64_t pos, int64_t cp);
+int64_t as_fsm_parse_str(const uint8_t* src, int64_t n, uint8_t* out, int64_t cap, int64_t strict);
+int64_t as_fsm_scan_num(const uint8_t* src, int64_t n, int64_t strict);
+int64_t as_fsm_exact_int(const uint8_t* src, int64_t n, uint8_t* out_val, int64_t out_bytes);
+int64_t as_fsm_json_escape(const uint8_t* src, int64_t n, uint8_t* out, int64_t cap);
+int64_t as_fsm_build_u2b(uint8_t* u2b, int64_t bytes);
+int64_t as_fsm_decode_bpe_tok(const uint8_t* src, int64_t n, const uint8_t* u2b, int64_t u2b_bytes, uint8_t* out, int64_t cap);
+int64_t as_fsm_prune_dfa(const uint8_t* raw_trans, int64_t tbytes, uint8_t* work, int64_t wbytes, uint8_t* out_remap, int64_t rbytes);
+int64_t as_fsm_compact_dfa(const uint8_t* raw_trans, int64_t tbytes, const uint8_t* remap, int64_t rbytes, uint8_t* out_trans, int64_t obytes);
+int64_t as_fsm_compact_tok_next(uint8_t* h_next, int64_t hbytes, const uint8_t* meta_remap, int64_t mbytes);
+int64_t as_fsm_build_tok_mask(const uint8_t* c_next, int64_t nbytes, uint8_t* c_mask, int64_t mbytes, int64_t v_cnt, int64_t mw);
+int64_t as_fsm_replay(const uint8_t* h_next, int64_t hbytes, const uint8_t* toks, int64_t tbytes, const uint8_t* meta, int64_t mbytes);
+#ifdef __cplusplus
+}
+#endif
+
 namespace as_fsm {
 
 /* Minimal JSON value parser for schema + tokenizer.json (independent, zero deps) */
@@ -94,128 +115,42 @@ struct JParser {
     int depth = 0;
     bool strict_json = false;
     static bool is_valid_utf8(const std::string& s) {
-        const uint8_t* b = reinterpret_cast<const uint8_t*>(s.data());
-        size_t n = s.size(), i = 0;
-        while (i < n) {
-            uint8_t c0 = b[i];
-            if (c0 < 0x80) { ++i; }
-            else if (c0 >= 0xC2 && c0 <= 0xDF) {
-                if (i + 1 >= n || (b[i + 1] & 0xC0) != 0x80) return false;
-                i += 2;
-            } else if (c0 == 0xE0) {
-                if (i + 2 >= n || b[i + 1] < 0xA0 || b[i + 1] > 0xBF || (b[i + 2] & 0xC0) != 0x80) return false;
-                i += 3;
-            } else if ((c0 >= 0xE1 && c0 <= 0xEC) || (c0 >= 0xEE && c0 <= 0xEF)) {
-                if (i + 2 >= n || (b[i + 1] & 0xC0) != 0x80 || (b[i + 2] & 0xC0) != 0x80) return false;
-                i += 3;
-            } else if (c0 == 0xED) {
-                if (i + 2 >= n || b[i + 1] < 0x80 || b[i + 1] > 0x9F || (b[i + 2] & 0xC0) != 0x80) return false;
-                i += 3;
-            } else if (c0 == 0xF0) {
-                if (i + 3 >= n || b[i + 1] < 0x90 || b[i + 1] > 0xBF || (b[i + 2] & 0xC0) != 0x80 || (b[i + 3] & 0xC0) != 0x80) return false;
-                i += 4;
-            } else if (c0 >= 0xF1 && c0 <= 0xF3) {
-                if (i + 3 >= n || (b[i + 1] & 0xC0) != 0x80 || (b[i + 2] & 0xC0) != 0x80 || (b[i + 3] & 0xC0) != 0x80) return false;
-                i += 4;
-            } else if (c0 == 0xF4) {
-                if (i + 3 >= n || b[i + 1] < 0x80 || b[i + 1] > 0x8F || (b[i + 2] & 0xC0) != 0x80 || (b[i + 3] & 0xC0) != 0x80) return false;
-                i += 4;
-            } else {
-                return false;
-            }
-        }
-        return true;
+        static const uint8_t z = 0;
+        return as_fsm_valid_utf8(s.empty() ? &z : reinterpret_cast<const uint8_t*>(s.data()), (int64_t)s.size()) != 0;
     }
     void skip_ws() {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
     }
     static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp <= 0x7F) { out.push_back((char)cp); }
-        else if (cp <= 0x7FF) {
-            out.push_back((char)(0xC0 | (cp >> 6)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0xFFFF) {
-            out.push_back((char)(0xE0 | (cp >> 12)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0x10FFFF) {
-            out.push_back((char)(0xF0 | (cp >> 18)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (cp & 0x3F)));
-        }
-    }
-    static int hex_val(char c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
+        uint8_t buf[4];
+        int64_t n = as_fsm_put_utf8(buf, 4, 0, (int64_t)cp);
+        if (n > 0) out.append(reinterpret_cast<const char*>(buf), (size_t)n);
     }
     bool parse_str(std::string& out) {
         if (p >= end || *p != '"') return false;
-        ++p;
-        out.clear();
-        while (p < end && *p != '"') {
-            unsigned char uc = (unsigned char)*p++;
-            if (strict_json && uc < 0x20) return false;
-            if (uc == '\\') {
-                if (p >= end) return false;
-                char e = *p++;
-                switch (e) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        if (end - p < 4) return false;
-                        uint32_t cp = 0;
-                        for (int j = 0; j < 4; ++j) {
-                            int h = hex_val(p[j]);
-                            if (h < 0) return false;
-                            cp = (cp << 4) | (uint32_t)h;
-                        }
-                        p += 4;
-                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                            if (strict_json) return false;
-                        } else if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
-                                uint32_t lo = 0;
-                                bool ok = true;
-                                for (int j = 0; j < 4; ++j) {
-                                    int h = hex_val(p[2 + j]);
-                                    if (h < 0) { ok = false; break; }
-                                    lo = (lo << 4) | (uint32_t)h;
-                                }
-                                if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
-                                    p += 6;
-                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                                } else if (strict_json) {
-                                    return false;
-                                }
-                            } else if (strict_json) {
-                                return false;
-                            }
-                        }
-                        append_utf8(out, cp);
-                        break;
-                    }
-                    default:
-                        if (strict_json) return false;
-                        out.push_back(e);
-                        break;
-                }
-            } else {
-                out.push_back((char)uc);
-            }
+        size_t rem = (size_t)(end - p);
+        uint8_t stack_buf[256];
+        int64_t r = as_fsm_parse_str(reinterpret_cast<const uint8_t*>(p), (int64_t)rem, stack_buf, 256, strict_json ? 1 : 0);
+        if (r >= 0) {
+            out.assign(reinterpret_cast<const char*>(stack_buf), (size_t)(r & 0xFFFFFFFFULL));
+            p += (size_t)((uint64_t)r >> 32);
+            return !strict_json || is_valid_utf8(out);
         }
-        if (p >= end || *p != '"') return false;
-        ++p;
-        if (strict_json && !is_valid_utf8(out)) return false;
-        return true;
+        if (r != -2) return false;
+        size_t cap = 512;
+        while (true) {
+            if (cap > rem) cap = rem;
+            out.resize(cap);
+            r = as_fsm_parse_str(reinterpret_cast<const uint8_t*>(p), (int64_t)rem,
+                                 reinterpret_cast<uint8_t*>(out.data()), (int64_t)cap, strict_json ? 1 : 0);
+            if (r >= 0) {
+                out.resize((size_t)(r & 0xFFFFFFFFULL));
+                p += (size_t)((uint64_t)r >> 32);
+                return !strict_json || is_valid_utf8(out);
+            }
+            if (r != -2 || cap >= rem) return false;
+            cap = (cap > rem / 2) ? rem : cap * 2;
+        }
     }
     bool parse_val(JVal& v) {
         if (++depth > 64) return false;
@@ -273,42 +208,18 @@ struct JParser {
         } else if (c == 'n' && end - p >= 4 && memcmp(p, "null", 4) == 0) {
             v.type = JVal::J_NULL; p += 4; ok = true;
         } else if (c == '-' || (c >= '0' && c <= '9')) {
-            const char* st = p;
-            if (*p == '-') ++p;
-            if (p >= end || *p < '0' || *p > '9') { ok = false; }
-            else {
-                bool has_frac = false, has_exp = false;
-                if (*p == '0') {
-                    ++p;
-                    if (strict_json && p < end && *p >= '0' && *p <= '9') { ok = false; goto num_done; }
-                } else {
-                    while (p < end && *p >= '0' && *p <= '9') ++p;
-                }
-                if (p < end && *p == '.') {
-                    has_frac = true; ++p;
-                    if (p >= end || *p < '0' || *p > '9') { ok = false; goto num_done; }
-                    while (p < end && *p >= '0' && *p <= '9') ++p;
-                }
-                if (p < end && (*p == 'e' || *p == 'E')) {
-                    has_exp = true; ++p;
-                    if (p < end && (*p == '+' || *p == '-')) ++p;
-                    if (p >= end || *p < '0' || *p > '9') { ok = false; goto num_done; }
-                    while (p < end && *p >= '0' && *p <= '9') ++p;
-                }
-                {
-                    std::string ns(st, p - st);
-                    if (strict_json && ns.size() > 64) { ok = false; goto num_done; }
-                    char* ep = nullptr;
-                    double dv = strtod(ns.c_str(), &ep);
-                    if (strict_json && (!std::isfinite(dv) || ep != ns.c_str() + ns.size())) {
-                        ok = false; goto num_done;
-                    }
-                    v.type = JVal::J_NUM;
-                    v.raw_num = ns;
-                    v.d = dv;
-                    if (!has_frac && !has_exp) {
-                        char* iep = nullptr;
-                        errno = 0;
+            int64_t nr = as_fsm_scan_num(reinterpret_cast<const uint8_t*>(p), (int64_t)(end - p), strict_json ? 1 : 0);
+            if (nr > 0) {
+                size_t nlen = (size_t)(nr & 0xFFFFFFFFULL);
+                bool has_fe = ((uint64_t)nr >> 32) != 0;
+                std::string ns(p, nlen);
+                p += nlen;
+                char* ep = nullptr;
+                double dv = strtod(ns.c_str(), &ep);
+                if (!strict_json || (std::isfinite(dv) && ep == ns.c_str() + ns.size())) {
+                    v.type = JVal::J_NUM; v.raw_num = ns; v.d = dv;
+                    if (!has_fe) {
+                        char* iep = nullptr; errno = 0;
                         long long iv = strtoll(ns.c_str(), &iep, 10);
                         v.i = (int64_t)iv;
                         v.is_int_lit = (errno == 0 && iep == ns.c_str() + ns.size());
@@ -319,7 +230,6 @@ struct JParser {
                     ok = true;
                 }
             }
-            num_done:;
         }
         --depth;
         return ok;
@@ -349,52 +259,18 @@ struct VocabTrie {
     int32_t num_eos = 0;
 
     static void build_unicode_to_byte(int16_t u2b[512]) {
-        for (int i = 0; i < 512; ++i) u2b[i] = -1;
-        bool direct[256] = {};
-        for (int b = 33; b <= 126; ++b) direct[b] = true;
-        for (int b = 161; b <= 172; ++b) direct[b] = true;
-        for (int b = 174; b <= 255; ++b) direct[b] = true;
-        for (int b = 0; b < 256; ++b) {
-            if (direct[b]) u2b[b] = (int16_t)b;
-        }
-        int n = 0;
-        for (int b = 0; b < 256; ++b) {
-            if (!direct[b]) {
-                u2b[256 + n] = (int16_t)b;
-                ++n;
-            }
-        }
+        (void)as_fsm_build_u2b(reinterpret_cast<uint8_t*>(u2b), 1024);
     }
 
     static bool decode_byte_level_token(const std::string& utf8_tok, const int16_t u2b[512], std::string& out) {
-        out.clear();
-        const uint8_t* s = reinterpret_cast<const uint8_t*>(utf8_tok.data());
-        size_t n = utf8_tok.size(), i = 0;
-        while (i < n) {
-            uint32_t cp = 0;
-            if ((s[i] & 0x80) == 0) {
-                cp = s[i++];
-            } else if ((s[i] & 0xE0) == 0xC0 && i + 1 < n) {
-                cp = ((uint32_t)(s[i] & 0x1F) << 6) | (uint32_t)(s[i + 1] & 0x3F);
-                i += 2;
-            } else if ((s[i] & 0xF0) == 0xE0 && i + 2 < n) {
-                cp = ((uint32_t)(s[i] & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (uint32_t)(s[i + 2] & 0x3F);
-                i += 3;
-            } else if ((s[i] & 0xF8) == 0xF0 && i + 3 < n) {
-                cp = ((uint32_t)(s[i] & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) |
-                     ((uint32_t)(s[i + 2] & 0x3F) << 6) | (uint32_t)(s[i + 3] & 0x3F);
-                i += 4;
-            } else {
-                return false;
-            }
-            if (cp < 512 && u2b[cp] >= 0) {
-                out.push_back((char)u2b[cp]);
-            } else {
-                /* Fallback: emit raw UTF-8 bytes */
-                JParser::append_utf8(out, cp);
-            }
-        }
-        return !out.empty();
+        if (utf8_tok.empty()) { out.clear(); return false; }
+        out.resize(utf8_tok.size() * 4u);
+        int64_t n = as_fsm_decode_bpe_tok(reinterpret_cast<const uint8_t*>(utf8_tok.data()), (int64_t)utf8_tok.size(),
+                                          reinterpret_cast<const uint8_t*>(u2b), 1024,
+                                          reinterpret_cast<uint8_t*>(out.data()), (int64_t)out.size());
+        if (n <= 0) { out.clear(); return false; }
+        out.resize((size_t)n);
+        return true;
     }
 
     bool load_from_tokenizer_json(const std::string& model_dir, int32_t V, const int32_t* eos, int32_t n_eos) {
@@ -659,24 +535,15 @@ struct NfaBuilder {
         add_literal(u, "null", v);
     }
     static std::string json_escape_str(const std::string& raw) {
-        std::string out = "\"";
-        for (unsigned char c : raw) {
-            if (c == '"') out += "\\\"";
-            else if (c == '\\') out += "\\\\";
-            else if (c == '\b') out += "\\b";
-            else if (c == '\f') out += "\\f";
-            else if (c == '\n') out += "\\n";
-            else if (c == '\r') out += "\\r";
-            else if (c == '\t') out += "\\t";
-            else if (c < 0x20) {
-                char buf[8];
-                snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
-                out += buf;
-            } else {
-                out.push_back((char)c);
-            }
-        }
-        out.push_back('"');
+        static const uint8_t z = 0;
+        std::string out(raw.size() * 6u + 2u, '\0');
+        out[0] = '"';
+        int64_t n = as_fsm_json_escape(raw.empty() ? &z : reinterpret_cast<const uint8_t*>(raw.data()),
+                                       (int64_t)raw.size(), reinterpret_cast<uint8_t*>(out.data() + 1),
+                                       (int64_t)(raw.size() * 6u));
+        if (n < 0) return "\"\"";
+        out[(size_t)n + 1u] = '"';
+        out.resize((size_t)n + 2u);
         return out;
     }
     bool add_const_jval(int32_t u, const JVal& val, int32_t v) {
@@ -739,49 +606,14 @@ struct NfaBuilder {
         add_ws(s_next, s_k0); /* after ',', MUST emit another key:val pair, never '}'! */
     }
 
-    /* Exact decimal-lexeme integer check: NEVER relies on rounded IEEE-754 double!
-     * Rejects fractional literals like 1.0000000000000001 that round to 1.0 in double. */
+    /* Exact decimal-lexeme integer check via freestanding Typed Alien-S as_fsm_exact_int. */
     static bool is_exact_int(const JVal& jv, int64_t& out) {
         if (jv.type != JVal::J_NUM || jv.raw_num.empty()) return false;
         if (jv.is_int_lit) { out = jv.i; return true; }
-        const std::string& s = jv.raw_num;
-        size_t i = 0, n = s.size();
-        bool neg = false;
-        if (i < n && s[i] == '-') { neg = true; ++i; }
-        std::string digits;
-        while (i < n && s[i] >= '0' && s[i] <= '9') digits.push_back(s[i++]);
-        int64_t frac_len = 0;
-        if (i < n && s[i] == '.') {
-            ++i;
-            while (i < n && s[i] >= '0' && s[i] <= '9') { digits.push_back(s[i++]); ++frac_len; }
-        }
-        int64_t exp10 = 0;
-        if (i < n && (s[i] == 'e' || s[i] == 'E')) {
-            ++i;
-            bool eneg = false;
-            if (i < n && (s[i] == '+' || s[i] == '-')) { eneg = (s[i] == '-'); ++i; }
-            while (i < n && s[i] >= '0' && s[i] <= '9') {
-                if (exp10 < 1000000) exp10 = exp10 * 10 + (s[i] - '0');
-                ++i;
-            }
-            if (eneg) exp10 = -exp10;
-        }
-        if (i != n || digits.empty()) return false;
-        /* Strip leading zeros and trailing zeros to get canonical significant integer scale. */
-        size_t first_nz = 0;
-        while (first_nz < digits.size() && digits[first_nz] == '0') ++first_nz;
-        if (first_nz == digits.size()) { out = 0; return true; }
-        size_t last_nz = digits.size();
-        while (last_nz > first_nz && digits[last_nz - 1] == '0') --last_nz;
-        int64_t trailing_z = (int64_t)(digits.size() - last_nz);
-        int64_t scale = exp10 - frac_len + trailing_z;
-        if (scale < 0) return false; /* non-zero fractional digit remains! */
-        if ((int64_t)(last_nz - first_nz) + scale > 18) return false;
-        uint64_t mag = 0;
-        for (size_t k = first_nz; k < last_nz; ++k) mag = mag * 10ULL + (uint64_t)(digits[k] - '0');
-        for (int64_t z = 0; z < scale; ++z) mag *= 10ULL;
-        if (mag > 9007199254740992ULL) return false;
-        out = neg ? -(int64_t)mag : (int64_t)mag;
+        int64_t val = 0;
+        if (as_fsm_exact_int(reinterpret_cast<const uint8_t*>(jv.raw_num.data()), (int64_t)jv.raw_num.size(),
+                             reinterpret_cast<uint8_t*>(&val), 8) == 0) return false;
+        out = val;
         return true;
     }
 
@@ -1174,47 +1006,30 @@ struct NfaBuilder {
             }
         }
 
-        /* Backward reachability pruning: keep ONLY states that can reach an accepting state! */
+        /* Backward reachability pruning & compaction via freestanding Typed Alien-S O(S*256) CSR BFS leaves. */
         int32_t S = (int32_t)states.size();
-        std::vector<std::vector<int32_t>> rev_adj(S);
-        for (int32_t s = 0; s < S; ++s) {
-            for (int c = 0; c < 256; ++c) {
-                int16_t t = raw_trans[(size_t)s * 256 + c];
-                if (t >= 0) rev_adj[t].push_back(s);
-            }
-        }
-        std::vector<uint8_t> live(S, 0);
-        std::queue<int32_t> q;
-        for (int32_t s = 0; s < S; ++s) {
-            if (raw_acc[s]) { live[s] = 1; q.push(s); }
-        }
-        while (!q.empty()) {
-            int32_t u = q.front(); q.pop();
-            for (int32_t p : rev_adj[u]) {
-                if (!live[p]) { live[p] = 1; q.push(p); }
-            }
-        }
-        if (!live[0]) return false;
-
-        std::vector<int16_t> remap(S, (int16_t)-1);
-        int32_t live_cnt = 0;
-        for (int32_t s = 0; s < S; ++s) {
-            if (live[s]) remap[s] = (int16_t)(live_cnt++);
-        }
+        std::vector<int16_t> remap((size_t)S, (int16_t)0);
+        for (int32_t s = 0; s < S; ++s) remap[s] = raw_acc[s] ? (int16_t)1 : (int16_t)0;
+        std::vector<uint32_t> prune_work((size_t)S * 259u + 1u);
+        int32_t live_cnt = (int32_t)as_fsm_prune_dfa(reinterpret_cast<const uint8_t*>(raw_trans.data()),
+                                                     (int64_t)(raw_trans.size() * sizeof(int16_t)),
+                                                     reinterpret_cast<uint8_t*>(prune_work.data()),
+                                                     (int64_t)(prune_work.size() * sizeof(uint32_t)),
+                                                     reinterpret_cast<uint8_t*>(remap.data()),
+                                                     (int64_t)(remap.size() * sizeof(int16_t)));
+        if (live_cnt <= 0) return false;
         out.num_states = live_cnt;
         out.start_state = remap[0];
         out.trans.assign((size_t)live_cnt * 256, (int16_t)-1);
         out.accept.assign(live_cnt, 0);
-        for (int32_t s = 0; s < S; ++s) {
-            if (remap[s] < 0) continue;
-            int32_t ns = remap[s];
-            out.accept[ns] = raw_acc[s];
-            for (int c = 0; c < 256; ++c) {
-                int16_t t = raw_trans[(size_t)s * 256 + c];
-                if (t >= 0 && remap[t] >= 0) out.trans[(size_t)ns * 256 + c] = remap[t];
-            }
-        }
-        return live_cnt > 0;
+        for (int32_t s = 0; s < S; ++s) { if (remap[s] >= 0) out.accept[remap[s]] = raw_acc[s]; }
+        (void)as_fsm_compact_dfa(reinterpret_cast<const uint8_t*>(raw_trans.data()),
+                                 (int64_t)(raw_trans.size() * sizeof(int16_t)),
+                                 reinterpret_cast<const uint8_t*>(remap.data()),
+                                 (int64_t)(remap.size() * sizeof(int16_t)),
+                                 reinterpret_cast<uint8_t*>(out.trans.data()),
+                                 (int64_t)(out.trans.size() * sizeof(int16_t)));
+        return true;
     }
 };
 
@@ -1447,7 +1262,6 @@ struct FsmManager {
                 return -5;
             }
 
-            std::vector<uint32_t> h_mask((size_t)S * mw, 0u);
             std::vector<int16_t>  h_next((size_t)S * V, AS_FSM_STATE_DEAD);
 
             /* Exception-safe parallel byte-trie DFS across DFA states */
@@ -1461,7 +1275,6 @@ struct FsmManager {
                     std::vector<std::pair<int32_t, int32_t>> stk;
                     stk.reserve(256);
                     for (int32_t s = start_s; s < S; s += step) {
-                        uint32_t* mrow = h_mask.data() + (size_t)s * mw;
                         int16_t*  nrow = h_next.data() + (size_t)s * V;
                         stk.clear();
                         stk.emplace_back(0, s);
@@ -1470,7 +1283,6 @@ struct FsmManager {
                             stk.pop_back();
                             const auto& node = trie.nodes[tn];
                             if (node.tok_id >= 0) {
-                                mrow[node.tok_id >> 5] |= (1u << (node.tok_id & 31));
                                 nrow[node.tok_id] = (int16_t)ds;
                             }
                             const int16_t* drow = dfa.trans.data() + (size_t)ds * 256;
@@ -1483,7 +1295,6 @@ struct FsmManager {
                             for (int ei = 0; ei < trie.num_eos; ++ei) {
                                 int32_t eid = trie.eos_ids[ei];
                                 if (eid >= 0 && eid < V) {
-                                    mrow[eid >> 5] |= (1u << (eid & 31));
                                     nrow[eid] = AS_FSM_STATE_DONE;
                                 }
                             }
@@ -1542,33 +1353,31 @@ struct FsmManager {
                 record_neg_locked(cache_key);
                 return -5;
             }
-            /* Compact table to ONLY token-live states so zero all-dead bitmask rows ever exist on GPU! */
-            std::vector<int16_t> tok_remap(S, AS_FSM_STATE_DEAD);
+            /* Compact h_next IN-PLACE and build c_mask directly via freestanding Typed Alien-S leaves (zero temp copy). */
+            std::vector<uint8_t> mr(12u + (size_t)S * 2u, 0xFFu);
             int32_t live_S = 0;
             for (int32_t s = 0; s < S; ++s) {
-                if (tok_live[s]) tok_remap[s] = (int16_t)(live_S++);
+                if (tok_live[s]) { int16_t v = (int16_t)(live_S++); memcpy(mr.data() + 12u + (size_t)s * 2u, &v, 2u); }
             }
-            int32_t live_start = tok_remap[dfa.start_state];
-            std::vector<uint32_t> c_mask((size_t)live_S * mw, 0u);
-            std::vector<int16_t>  c_next((size_t)live_S * V, AS_FSM_STATE_DEAD);
-            for (int32_t s = 0; s < S; ++s) {
-                int16_t ns_id = tok_remap[s];
-                if (ns_id < 0) continue;
-                uint32_t* dst_m = c_mask.data() + (size_t)ns_id * mw;
-                int16_t*  dst_n = c_next.data() + (size_t)ns_id * V;
-                const int16_t* src_n = h_next.data() + (size_t)s * V;
-                for (int32_t t = 0; t < V; ++t) {
-                    int16_t dst_st = src_n[t];
-                    if (dst_st == AS_FSM_STATE_DONE) {
-                        dst_n[t] = AS_FSM_STATE_DONE;
-                        dst_m[t >> 5] |= (1u << (t & 31));
-                    } else if (dst_st >= 0 && dst_st < S && tok_remap[dst_st] >= 0) {
-                        dst_n[t] = tok_remap[dst_st];
-                        dst_m[t >> 5] |= (1u << (t & 31));
-                    }
-                }
+            uint32_t hdr3[3] = {(uint32_t)S, (uint32_t)V, (uint32_t)live_S};
+            memcpy(mr.data(), hdr3, 12u);
+            int16_t live_start_16 = AS_FSM_STATE_DEAD;
+            memcpy(&live_start_16, mr.data() + 12u + (size_t)dfa.start_state * 2u, 2u);
+            int32_t live_start = live_start_16;
+            if (!as_fsm_compact_tok_next(reinterpret_cast<uint8_t*>(h_next.data()),
+                                         (int64_t)(h_next.size() * sizeof(int16_t)),
+                                         mr.data(), (int64_t)mr.size())) return -8;
+            h_next.resize((size_t)live_S * (size_t)V);
+            if (h_next.capacity() > h_next.size()) {
+                std::vector<int16_t>(h_next.begin(), h_next.end()).swap(h_next);
             }
-            size_t live_bytes = (size_t)live_S * mw * sizeof(uint32_t) + (size_t)live_S * V * sizeof(int16_t);
+            std::vector<uint32_t> c_mask((size_t)live_S * (size_t)mw, 0u);
+            if (!as_fsm_build_tok_mask(reinterpret_cast<const uint8_t*>(h_next.data()),
+                                       (int64_t)(h_next.size() * sizeof(int16_t)),
+                                       reinterpret_cast<uint8_t*>(c_mask.data()),
+                                       (int64_t)(c_mask.size() * sizeof(uint32_t)),
+                                       (int64_t)V, (int64_t)mw)) return -8;
+            size_t live_bytes = c_mask.size() * sizeof(uint32_t) + h_next.size() * sizeof(int16_t);
 
             /* Lock to install into cache with LRU slot & GPU byte budget enforcement */
             std::lock_guard<std::mutex> lk(mu);
@@ -1597,7 +1406,7 @@ struct FsmManager {
                 cudaFree(d_bm); return -6;
             }
             if (cudaMemcpy(d_bm, c_mask.data(), (size_t)live_S * mw * sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-                cudaMemcpy(d_nx, c_next.data(), (size_t)live_S * V * sizeof(int16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaMemcpy(d_nx, h_next.data(), (size_t)live_S * V * sizeof(int16_t), cudaMemcpyHostToDevice) != cudaSuccess) {
                 cudaFree(d_bm); cudaFree(d_nx); return -7;
             }
             AsFsmGpuTable gt{d_bm, d_nx, live_S, mw, live_start, 0};
@@ -1617,7 +1426,7 @@ struct FsmManager {
             cs.refcount = add_ref ? 1 : 0;
             cs.last_used = ++clock_tick;
             cs.gpu_bytes = live_bytes;
-            cs.h_next_state = std::move(c_next);
+            cs.h_next_state = std::move(h_next);
             total_gpu_bytes += live_bytes;
             cache[cache_key] = sid;
             return sid;
@@ -1629,16 +1438,15 @@ struct FsmManager {
     int32_t replay_state(int32_t sid, const int32_t* toks, int32_t n_toks) {
         std::lock_guard<std::mutex> lk(mu);
         if (sid < 0 || sid >= AS_FSM_MAX_SCHEMAS || !slots[sid].valid) return AS_FSM_STATE_DEAD;
+        if (n_toks > 0 && !toks) return AS_FSM_STATE_DEAD;
         const auto& cs = slots[sid];
-        int32_t st = cs.start_state;
-        int32_t V = trie.vocab_size;
-        for (int32_t i = 0; i < n_toks; ++i) {
-            if (st < 0 || st >= cs.num_states) return st;
-            int32_t tk = toks[i];
-            if (tk < 0 || tk >= V) return AS_FSM_STATE_DEAD;
-            st = cs.h_next_state[(size_t)st * V + tk];
-        }
-        return st;
+        static const uint8_t z = 0;
+        uint32_t meta[3] = {(uint32_t)cs.num_states, (uint32_t)trie.vocab_size, (uint32_t)cs.start_state};
+        return (int32_t)as_fsm_replay(reinterpret_cast<const uint8_t*>(cs.h_next_state.data()),
+                                      (int64_t)(cs.h_next_state.size() * 2u),
+                                      (toks && n_toks > 0) ? reinterpret_cast<const uint8_t*>(toks) : &z,
+                                      (n_toks > 0) ? (int64_t)n_toks * 4 : 0,
+                                      reinterpret_cast<const uint8_t*>(meta), 12);
     }
 };
 

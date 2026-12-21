@@ -924,6 +924,9 @@ ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
 ML_GEN_SPIRV_HEADER := $(ML_RT_BUILD)/rt_vulkan_spirv_gen.h
+ML_SPV_LEAVES_O := $(ML_RT_BUILD)/vulkan_spirv_leaves.o
+ML_MSL_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_metal_msl.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
+ML_GEN_MSL_HEADER := $(ML_RT_BUILD)/rt_metal_msl_gen.h
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
 ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC
@@ -941,6 +944,7 @@ ML_RT_PACK_PTX ?= 1
 ML_HSOC_GEN_PTX ?= $(ML_RT_PACK_PTX)
 ML_GEN_PTX ?= 1
 ML_GEN_SPIRV ?= 1
+ML_GEN_MSL ?= 1
 ML_PTXZ_DIR := $(ML_RT_BUILD)/ptx_z
 ML_PTXZ_STAMP := $(ML_PTXZ_DIR)/.stamp
 ifeq ($(ML_HSOC_GEN_PTX),1)
@@ -957,18 +961,31 @@ ML_GEN_PTX_DEP :=
 endif
 ifeq ($(ML_GEN_SPIRV),1)
 ML_RT_FLAGS += -DALIEN_ML_HAVE_GENERATED_SPIRV
-ML_GEN_SPIRV_DEP := $(ML_GEN_SPIRV_HEADER)
+ML_GEN_SPIRV_DEP := $(ML_GEN_SPIRV_HEADER) $(ML_SPV_LEAVES_O)
+ML_GEN_SPIRV_OBJ := $(ML_SPV_LEAVES_O)
 else
 ML_GEN_SPIRV_DEP :=
+ML_GEN_SPIRV_OBJ :=
+endif
+ifeq ($(ML_GEN_MSL),1)
+ML_RT_FLAGS += -DALIEN_ML_HAVE_GENERATED_MSL
+ML_GEN_MSL_DEP := $(ML_GEN_MSL_HEADER)
+else
+ML_RT_FLAGS += -DALIEN_ML_NO_GEN_MSL=1
+ML_GEN_MSL_DEP :=
 endif
 ifeq ($(ML_RT_PACK_PTX),1)
 ML_RT_SRC_DIR := $(ML_PTXZ_DIR)
-ML_RT_PACK_DEP := $(ML_PTXZ_STAMP)
+ML_PTX_CODEC_LEAVES_O := $(ML_RT_BUILD)/rt_ptx_codec_leaves.o
+ML_RT_PACK_DEP := $(ML_PTXZ_STAMP) $(ML_PTX_CODEC_LEAVES_O)
 ML_RT_PACK_INC := -include $(ML_RT_DIR)/rt_ptx_codec.h -DRT_PTXZ_HAVE_POOL
+ML_RT_PACK_OBJ := $(ML_PTX_CODEC_LEAVES_O)
 else
 ML_RT_SRC_DIR := $(ML_RT_DIR)
+ML_PTX_CODEC_LEAVES_O :=
 ML_RT_PACK_DEP :=
 ML_RT_PACK_INC :=
+ML_RT_PACK_OBJ :=
 endif
 ML_RT_VULKAN_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_VULKAN_SRCS))
 ML_RT_HOPPER_SOC_BUILD_SRCS = $(patsubst $(ML_RT_DIR)/%,$(ML_RT_SRC_DIR)/%,$(ML_HOPPER_SOC_SRCS))
@@ -982,9 +999,12 @@ ML_RT_SHARED := -dynamiclib -install_name @rpath/libalien_ml_rt.so
 ML_DW_LINK = $(ML_RT_BUILD)/libalien_ml_rt.so -Wl,-rpath,@loader_path
 ML_RT_FLAGS += -arch arm64 -mmacosx-version-min=$(MACOS_MINOS)
 
-$(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) Makefile
+$(ML_RT_BUILD)/rt_metal_ops.o: $(ML_RT_DIR)/rt_metal_ops.m $(ML_RT_HEADERS) $(ML_GEN_MSL_DEP) $(ML_RT_PACK_MODE) Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ "$(ML_GEN_MSL)" = "1" ]; then if [ -L "$(ML_GEN_MSL_HEADER)" ] || [ ! -f "$(ML_GEN_MSL_HEADER)" ]; then echo "ERROR: generated Metal MSL header missing or symlinked: $(ML_GEN_MSL_HEADER)" >&2; exit 1; fi; fi; \
+	if [ -L "$@" ]; then echo "ERROR: symlinked Metal object refused: $@" >&2; exit 1; fi
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) $(ML_RT_FLAGS) -fPIC -fobjc-arc -c $< -o $@
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) -fPIC -fobjc-arc -c $< -o $@
 endif
 
 .PHONY: ml-runtime test-ml-vulkan test-dw-stream ptx-check alien-serve
@@ -1019,7 +1039,7 @@ alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
-test-ml-serve: build/alien
+test-ml-serve: build/alien build/alien-run build/alien-ir-verify
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
@@ -1045,9 +1065,9 @@ test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify
 # or generated header BEFORE staging, writing, or consuming (never resolves symlinks through `cd -P`).
 ML_RT_BUILD_ABS := $(abspath $(ML_RT_BUILD))
 ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then echo "ERROR: symlinked source path refused: $$p" >&2; exit 1; fi; done; for _b in "$(ML_RT_BUILD)" "$(ML_PTXZ_DIR)"; do if [ "$${_b\#/}" != "$$_b" ]; then _acc=""; _rest="$${_b\#/}"; else _acc="."; _rest="$$_b"; fi; while [ -n "$$_rest" ]; do _seg="$${_rest%%/*}"; if [ "$$_seg" = "$$_rest" ]; then _rest=""; else _rest="$${_rest\#*/}"; fi; [ -z "$$_seg" ] && continue; if [ "$$_acc" = "." ]; then _acc="$$_seg"; else _acc="$$_acc/$$_seg"; fi; if [ -L "$$_acc" ]; then echo "ERROR: symlinked build path refused: $$_acc" >&2; exit 1; fi; done; done
-ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi
+ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi; if [ "$(ML_GEN_MSL)" = 1 ]; then if [ -L "$(ML_GEN_MSL_HEADER)" ] || [ ! -f "$(ML_GEN_MSL_HEADER)" ]; then echo "ERROR: generated MSL header missing or symlinked: $(ML_GEN_MSL_HEADER)" >&2; exit 1; fi; fi
 ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
-ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
+ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
 
 # Emits Hopper sm_90a PTX from Pure-Alien emitters (zero checked-in PTX dumps, zero nvcc).
 $(ML_HSOC_PTX_C): $(ML_HSOC_ALN_SRCS) Makefile | build/alien build/alien-run
@@ -1090,15 +1110,27 @@ $(ML_GEN_SPIRV_HEADER): $(ML_SPIRV_ALN_SRCS) Makefile | build/alien build/alien-
 		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only vulkan-spirv; \
 	touch "$@"
 
+# Emits Pure-Alien Metal Shading Language (MSL) library overlay independently of CUDA PTX overlays.
+$(ML_GEN_MSL_HEADER): $(ML_MSL_ALN_SRCS) Makefile | build/alien build/alien-run
+	@set -eu; \
+	$(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$@" ]; then echo "ERROR: symlinked generated MSL header refused: $@" >&2; exit 1; fi; \
+	mkdir -p "$(ML_RT_BUILD_ABS)"; \
+	d="$(ML_RT_BUILD_ABS)"; \
+	$(SCRIPT_CACHE_SH); TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+		$(ML_RT_DIR)/kernels/emit_ml_ptx.aln --out-dir "$$d" --only metal-msl; \
+	touch "$@"
+
 # Preprocesses both runtime translation units with the exact build flags and packs their PTX literals into the
 # overlay (tools/scripts/pack-ptx.aln writes ext/ml/build/ptx_z/*.{h,c,m} and MANIFEST.txt).
-$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
+$(ML_PTXZ_STAMP): $(ML_RT_HEADERS) $(wildcard $(ML_RT_DIR)/*.c) $(wildcard $(ML_RT_DIR)/*.m) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_PACK_MODE) tools/scripts/pack-ptx.aln Makefile | build/alien build/alien-run
 	@set -eu; $(ML_CHECK_STAGE_INPUTS_SH); mkdir -p $(ML_PTXZ_DIR); \
 	stage=$$(mktemp -d $(ML_RT_BUILD_ABS)/ptx_stage.XXXXXX); trap 'rm -rf -- "$$stage"' EXIT; \
 	cp $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m "$$stage"/; \
 	if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then cp $(ML_HSOC_PTX_C) "$$stage/rt_cuda_hopper_soc_ptx.c"; fi; \
 	if [ "$(ML_GEN_PTX)" = 1 ]; then cp $(ML_GEN_PTX_HEADERS) "$$stage"/; fi; \
 	if [ "$(ML_GEN_SPIRV)" = 1 ]; then cp $(ML_GEN_SPIRV_HEADER) "$$stage"/; fi; \
+	if [ "$(ML_GEN_MSL)" = 1 ]; then cp $(ML_GEN_MSL_HEADER) "$$stage"/; fi; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -E "$$stage/alien_ml_rt.c" -o "$$stage/rt.i"; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/alien_ml_rt_lib.c" -o "$$stage/lib.i"; \
 	$(CC) $(ML_RT_FLAGS) -I"$$stage" -fPIC -fvisibility=hidden -E "$$stage/rt_cuda_hopper_soc.c" -o "$$stage/hsoc.i"; \
@@ -1113,21 +1145,54 @@ $(ML_RT_PACK_MODE): ml-rt-pack-mode-force
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
 	if [ -L "$@" ]; then echo "ERROR: symlinked pack-mode file refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD); \
-	if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)-$(ML_GEN_SPIRV)" ]; then \
-		rm -f $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_PTXZ_STAMP); \
-		printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)-$(ML_GEN_SPIRV)' > $@; \
+	if [ "$$(cat $@ 2>/dev/null)" != "$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)-$(ML_GEN_SPIRV)-$(ML_GEN_MSL)" ]; then \
+		rm -f $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_RT_BUILD)/rt_metal_ops.o $(ML_RT_BUILD)/libml_fs_leaves.a $(ML_PTXZ_STAMP); \
+		printf '%s\n' '$(ML_RT_PACK_PTX)-$(ML_HSOC_GEN_PTX)-$(ML_GEN_PTX)-$(ML_GEN_SPIRV)-$(ML_GEN_MSL)' > $@; \
 	fi
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+# Freestanding Typed Alien-S SPIR-V 1.0 structural & semantic verifier leaves for ext/ml/rt_vulkan_spirv.h.
+$(ML_SPV_LEAVES_O): $(ML_RT_DIR)/kernels/vulkan_spirv_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien build/alien-run build/alien-ir-verify Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
+		--src $(ML_RT_DIR)/kernels/vulkan_spirv_leaves.aln --quoted-def xa-vulkan-spirv-leaves-src \
+		--out $@ --alien build/alien --verifier build/alien-ir-verify
+
+# Freestanding Typed Alien-S CRC-32 + LZMA-Alone leaves for ext/ml/rt_ptx_codec.h.
+$(ML_RT_BUILD)/rt_ptx_codec_leaves.o: $(ML_RT_DIR)/rt_ptx_codec_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien build/alien-run build/alien-ir-verify Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$@" ]; then echo "ERROR: symlinked leaf object refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib \
+		$(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
+		--src $(ML_RT_DIR)/rt_ptx_codec_leaves.aln --quoted-def xa-ptx-codec-leaves-src \
+		--out $@ --alien build/alien --verifier build/alien-ir-verify
+
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
-	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
-	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
-	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
+	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH); \
+	leaf_objs="$(strip $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ))"; \
+	if [ -n "$$leaf_objs" ]; then \
+		if [ "$(DARWIN_HOST)" != "" ]; then \
+			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -o $@ $(ML_RT_LIBS); \
+		else \
+			leaf_a="$(ML_RT_BUILD)/libml_fs_leaves.a"; \
+			if [ -L "$$leaf_a" ]; then echo "ERROR: symlinked leaf archive refused: $$leaf_a" >&2; exit 1; fi; \
+			rm -f "$$leaf_a"; \
+			ar rcs "$$leaf_a" $$leaf_objs; \
+			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) "$$leaf_a" -Wl,--exclude-libs,libml_fs_leaves.a -o $@ $(ML_RT_LIBS); \
+		fi; \
+	else \
+		$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS); \
+	fi
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path

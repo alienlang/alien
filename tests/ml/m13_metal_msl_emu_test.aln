@@ -7,6 +7,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.runtime_build :as rtb)
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec
@@ -78,14 +79,14 @@
     ((s/contains emu (cat "mslk::" (car ks) "(")) (unemulated emu (cdr ks) acc))
     (t (unemulated emu (cdr ks) (cons (car ks) acc)))))
 
-;; Requires the emulator to dispatch every kernel of the embedded MSL library (a new kernel fails here).
-(def- check-kernel-coverage! () -> bool (!io !fs-ro)
-  (let* ((ks (msl-kernels (read-file "ext/ml/rt_metal_ops.h") 0 nil))
+;; Requires the emulator to dispatch every kernel of the generated MSL library (a new kernel fails here).
+(def- check-kernel-coverage! ((msl-hdr str)) -> bool (!io !fs-ro)
+  (let* ((ks (msl-kernels (read-file msl-hdr) 0 nil))
          (missing (unemulated (read-file "tests/ml/fixtures/m13_msl_cpu_emu.cpp") ks nil)))
     (cond
-      ((not (fx= (length ks) 18)) (error (cat "expected 18 MSL kernels in ext/ml/rt_metal_ops.h, found " (str (length ks)))))
+      ((not (fx= (length ks) 18)) (error (cat "expected 18 MSL kernels in rt_metal_msl_gen.h, found " (str (length ks)))))
       ((not (null missing)) (error (cat "MSL kernels without an emulator dispatch: " (string-join missing " "))))
-      (t (print "[PASS] Emulator dispatches all 18 MSL kernels of ext/ml/rt_metal_ops.h") t))))
+      (t (print "[PASS] Emulator dispatches all 18 MSL kernels of Pure-Alien emit_metal_msl.aln") t))))
 
 ;; Returns the first C++ compiler found among c++, g++ and clang++, or nil.
 (def- find-cxx ((names (list str))) -> (? str) (!fs-ro !exec)
@@ -122,7 +123,7 @@
 
 ;; Dumps rt_metal_msl_source(), compiles it as C++ against the emulator shim (with trapping UBSan when the
 ;; compiler supports it), and runs both FP modes.
-(def- run-emulator! ((dir str) (cxx str) (timer str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-emulator! ((dir str) (cxx str) (timer str) (msl-flags (list str))) -> bool (!io !fs !fs-ro !exec)
   (let ((src "tests/ml/fixtures/m13_msl_cpu_emu.cpp")
         (dump (sh/path-join dir "m13-msl-dump"))
         (emu (sh/path-join dir "m13-msl-emu"))
@@ -131,7 +132,9 @@
     (write-file (sh/path-join dir "metal_stdlib") "/* empty stand-in for <metal_stdlib> */\n")
     (write-file (sh/path-join dir "metal_simdgroup_matrix") "")
     (write-file probe "int main() { return 0; }\n")
-    (checked! timer "120" (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DM13_EMU_DUMP" "-I." src "-o" dump))
+    (checked! timer "120"
+      (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-DM13_EMU_DUMP" "-I.")
+              msl-flags (list src "-o" dump)))
     (checked! timer "30" (list dump msl))
     (let ((ub (ubsan-trap-flags cxx timer probe (sh/path-join dir "ubsan_probe") (ubsan-trap-sets))))
       (print (if (null ub)
@@ -140,7 +143,7 @@
       (checked! timer "300"
         (append (list cxx "-std=c++17" "-O1" "-fsigned-char" "-fno-strict-aliasing" "-ffp-contract=off" "-fno-fast-math"
                       "-pthread")
-                ub
+                ub msl-flags
                 (list "-Wall" "-Wextra" "-Werror" "-Wno-attributes" (cat "-I" dir) (cat "-DMSL_FILE=\"" msl "\"") src
                       "-o" emu)))
       (let ((out (run-emu! timer emu ub)))
@@ -151,15 +154,25 @@
 
 ;; Entrypoint: static geometry and coverage pins, then the emulator build and run when a C++ compiler is present.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let ((cxx (find-cxx (list "c++" "g++" "clang++")))
-        (timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1))))
-    (check-dispatch-geometry!)
-    (check-kernel-coverage!)
-    (cond
-      ((null timer) (print "[SKIP] MSL CPU emulator: timeout not found"))
-      ((null cxx) (print "[SKIP] MSL CPU emulator: c++ / g++ / clang++ not found"))
-      (t
-       (sh/with-temp-dir "m13-msl-emu" (lambda ((dir str)) (run-emulator! dir (str cxx) (str timer))))
-       (print "[PASS] MSL CPU emulator: 18 kernels vs FP64 / bit-exact references, IEEE and flush-to-zero")
-       (print "M13_METAL_MSL_EMU_PASSED")))
-    0))
+  (let* ((cxx (find-cxx (list "c++" "g++" "clang++")))
+         (timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1)))
+         (ov (rtb/emit-ptx-overlays "." "metal-msl")))
+    (if (not (eq (car ov) 'ok))
+      (error (cat "emit-ptx-overlays metal-msl failed: " (str (cdr ov))))
+      (let* ((msl-dir (car (cdr ov)))
+             (msl-flags (cdr (cdr ov)))
+             (tr (xa-try
+                   (lambda ()
+                     (check-dispatch-geometry!)
+                     (check-kernel-coverage! (sh/path-join msl-dir "rt_metal_msl_gen.h"))
+                     (cond
+                       ((null timer) (print "[SKIP] MSL CPU emulator: timeout not found"))
+                       ((null cxx) (print "[SKIP] MSL CPU emulator: c++ / g++ / clang++ not found"))
+                       (t
+                        (sh/with-temp-dir "m13-msl-emu"
+                          (lambda ((dir str)) (run-emulator! dir (str cxx) (str timer) msl-flags)))
+                        (print "[PASS] MSL CPU emulator: 18 kernels vs FP64 / bit-exact references, IEEE and flush-to-zero")
+                        (print "M13_METAL_MSL_EMU_PASSED")))
+                     0))))
+        (sh/rm-rf msl-dir)
+        (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))))

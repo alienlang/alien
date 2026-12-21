@@ -7,7 +7,7 @@
  *
  * Written in plain C11 (valid Objective-C) so the same file builds as:
  *   macOS:  clang -fobjc-arc -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror \
- *             -I. -Iext/ml tests/ml/fixtures/m13_metal_full_driver.m ext/ml/rt_metal_ops.m \
+ *             -DALIEN_ML_HAVE_GENERATED_MSL -I. -Iext/ml -Iext/ml/build tests/ml/fixtures/m13_metal_full_driver.m ext/ml/rt_metal_ops.m \
  *             -framework Metal -framework Foundation -lm
  *   Linux:  cc -x c -std=c11 -O2 -Wall -Wextra -Werror -I. -Iext/ml \
  *             tests/ml/fixtures/m13_metal_full_driver.m -lm
