@@ -512,9 +512,15 @@
             (send srv 'stop)
             (check (cat "pong-backpressure slowest call < 800ms (max=" (str max-ms) "ms)")
               (fx< max-ms 800))
-            (drain-until-stopped conn 20)
-            (ws/acr-ws-close conn 1000 "")
-            (net/acr-tcp-close lfd)
+            (let* ((drained (drain-until-stopped conn 20))
+                   (_ (ws/acr-ws-close conn 1000 ""))
+                   (stopped-ok (if drained
+                                 t
+                                 (recv-match
+                                   ('stopped t)
+                                   ((:after 5000) nil)))))
+              (net/acr-tcp-close lfd)
+              (check "pong-backpressure server stopped after close" stopped-ok))
             t))))))
 
 ;; Send one raw Upgrade request with Host h to a live WS server and return its first response line.
@@ -681,7 +687,7 @@
   (let* ((me (self))
          (srv (ws/acr-ws-serve 0 (lambda ((c ws/WsConn))
                                    (let ((m (ws/acr-ws-recv-timeout c 5000)))
-                                     (send me (if (null m) -1 (len (ws/wsmessage-data m))))
+                                     (send me (list 'ws-linear-got (if (null m) -1 (len (ws/wsmessage-data m)))))
                                      (ws/acr-ws-close c 1000 "")
                                      t)))))
     (check "ws-linear: server started" (not (null srv)))
@@ -702,7 +708,9 @@
                  (burst (cat f0 (repeat-bytes fc (fx* 3998 (len fc))) fl))
                  (tb0 (sys-time-ns))
                  (_wb (net/acr-tcp-write-opt fd burst 5000))
-                 (got (recv-match (n n) ((:after 5000) -2)))
+                 (got (recv-match
+                        ((list 'ws-linear-got n) n)
+                        ((:after 5000) -2)))
                  (tb1 (sys-time-ns))
                  (bms (fx/ (fx- tb1 tb0) 1000000)))
             (net/acr-tcp-close fd)
