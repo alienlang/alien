@@ -8,12 +8,9 @@
   (import result :as res)
   (import common_util :as _cu)
   (import ttf :as ttf)
-  (import wav :as wav)
-  (import flac :as flac)
-  (import flac_meta :as fm)
-  (import audio_pcm :as pcm)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
+  (import browser.media_strict :as ms)
   (import browser.sec_url :as u)
   (import browser.glyph_atlas :as ga)
   (import browser.pdf_view :as pv)
@@ -23,7 +20,8 @@
   (import browser.web_media :as wm)
   (import browser.web_engine_core :as we)
   (import browser.web_v12 :as w12)
-  (import browser.web_v13 :as w13) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
+  (import browser.web_v13 :as w13)
+  (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; --- Pure-Alien Zero-Cap PDF Viewer (`web-load-pdf-page-v10`) ---
 
@@ -31,16 +29,9 @@
   (def- pdf-url-policy () -> u/UrlPolicy
     (u/make-urlpolicy t nil nil 524288))
 
-  ;; Split extracted PDF page text into bounded lines of at most max-cols chars (at most max-lines lines).
+  ;; Split extracted PDF page text into bounded lines via shared `browser.media_strict`.
   (def- wrap-pdf-lines ((s str) (pos i64) (n i64) (max-cols i64) (max-lines i64) (acc (list str))) -> (list str)
-    (if (or (fx>= pos n) (fx>= (len acc) max-lines))
-      (reverse acc)
-      (let* ((lim-end (let ((e (fx+ pos max-cols))) (if (fx< e n) e n)))
-             (nl (_cu/find-sse-eol s pos lim-end)))
-        (if (fx>= nl 0)
-          (let ((nxt (if (and (fx= (byte s nl) 13) (fx< (fx+ nl 1) n) (fx= (byte s (fx+ nl 1)) 10)) (fx+ nl 2) (fx+ nl 1))))
-            (wrap-pdf-lines s nxt n max-cols max-lines (cons (sub s pos nl) acc)))
-          (wrap-pdf-lines s lim-end n max-cols max-lines (cons (sub s pos lim-end) acc))))))
+    (ms/wrap-pdf-lines s pos n max-cols max-lines acc))
 
   ;; Emit text line WebBoxes for one PDF page card.
   (def- emit-pdf-text-boxes ((ls (list str)) (x i64) (y i64) (w i64) (fg i64) (id i64) (acc (list we/WebBox)))
@@ -150,161 +141,17 @@
                      (we/make-webpage-v9 url title bg (ws/imax vh1 (fx+ (at r-fin 1) 24)) vw vh1
                                          (apply vec (reverse (at r-fin 0))) 0 0 0 nil (map) "" (vec) (vec)))))))))))))
 
-  ;; --- Pure-Alien `<audio>` WAV Decoder (`web-decode-audio-wav-json` & `web-decode-audio-wav-pcm`) ---
+  ;; --- Pure-Alien `<audio>` WAV/FLAC Decoder (delegated to shared `browser.media_strict`) ---
 
-  ;; Strict V10 WAV AudioLimits: <= 2 channels, <= 4,800,000 frames, <= 9,600,000 samples.
-  (def- wav-v10-limits () -> pcm/AudioLimits
-    (pcm/make-audiolimits 2 4800000 9600000 65535))
-
-  ;; True when raw-bytes begins with the 4-byte RFC 9639 FLAC magic `"fLaC"`.
-  (def- flac-magic? ((raw-bytes str)) -> bool
-    (and (fx>= (len raw-bytes) 4) (se? (sub raw-bytes 0 4) "fLaC")))
-
-  ;; Inspect and decode untrusted WAV or RFC 9639 FLAC bytes under strict V10 limits
-  ;; (<= 8 MiB, rate 8000..96000 Hz, <= 2 ch, <= 4.8M frames, gated by Lean `sec-audio-pcm-ok`).
-  (def- decode-wav-strict ((raw-bytes str)) -> (res/Result pcm/Pcm str)
-    (if (fx> (len raw-bytes) 8388608)
-      (res/Err "ERR_AUDIO_LIMIT: audio input exceeds 8 MiB")
-      (let ((lim (wav-v10-limits)))
-        (if (flac-magic? raw-bytes)
-          (match (flac/flac-inspect raw-bytes)
-            ((res/Err e) (res/Err (cat "ERR_AUDIO_FLAC: " e)))
-            ((res/Ok meta)
-             (let* ((si (fm/flacmeta-info meta))
-                    (rate (fm/streaminfo-rate si))
-                    (ch (fm/streaminfo-channels si))
-                    (fr (fm/streaminfo-total si)))
-               (cond
-                 ((or (fx< rate 8000) (fx> rate 96000))
-                  (res/Err "ERR_AUDIO_LIMIT: FLAC sample rate must be 8000..96000 Hz"))
-                 ((or (fx< ch 1) (fx> ch 2))
-                  (res/Err "ERR_AUDIO_LIMIT: FLAC channel count must be 1..2"))
-                 ((or (fx< fr 0) (fx> fr 4800000)
-                      (not (fx= (vs/sec-audio-pcm-ok rate ch fr 4800000) 1)))
-                  (res/Err "ERR_AUDIO_LIMIT: FLAC PCM exceeds Lean budget"))
-                 (t (match (flac/flac-decode-opts raw-bytes (flac/flac-opts lim t 1))
-                      ((res/Err e) (res/Err (cat "ERR_AUDIO_FLAC: " e)))
-                      ((res/Ok p)
-                       (let ((pr (pcm/pcm-rate p)) (pc (pcm/pcm-channels p)) (pf (pcm/pcm-frames p)))
-                         (if (or (fx< pr 8000) (fx> pr 96000) (fx< pc 1) (fx> pc 2) (fx< pf 0) (fx> pf 4800000)
-                                 (not (fx= (vs/sec-audio-pcm-ok pr pc pf 4800000) 1)))
-                           (res/Err "ERR_AUDIO_LIMIT: FLAC decoded PCM exceeds Lean budget")
-                           (res/Ok p))))))))))
-          (match (wav/wav-inspect-limits raw-bytes lim)
-            ((res/Err e) (res/Err (cat "ERR_AUDIO_WAV: " e)))
-            ((res/Ok wi)
-             (let ((rate (wav/wavinfo-rate wi)) (ch (wav/wavinfo-channels wi)) (fr (wav/wavinfo-frames wi)))
-               (cond
-                 ((or (fx< rate 8000) (fx> rate 96000))
-                  (res/Err "ERR_AUDIO_LIMIT: sample rate must be 8000..96000 Hz"))
-                 ((or (fx< ch 1) (fx> ch 2))
-                  (res/Err "ERR_AUDIO_LIMIT: channel count must be 1..2"))
-                 ((or (fx< fr 0) (fx> fr 4800000)
-                      (not (fx= (vs/sec-audio-pcm-ok rate ch fr 4800000) 1)))
-                  (res/Err "ERR_AUDIO_LIMIT: audio PCM exceeds Lean budget"))
-                 (t (match (wav/wav-decode-limits raw-bytes lim)
-                      ((res/Err e) (res/Err (cat "ERR_AUDIO_WAV: " e)))
-                      ((res/Ok p) (res/Ok p))))))))))))
-
-  ;; Scale one integer PCM sample of bit-depth bits to signed 16-bit [-32768, 32767].
-  (def- int-to-s16 ((v i64) (bits i64)) -> i64
-    (let ((s (cond ((fx= bits 16) v)
-                   ((fx< bits 16) (fxshl v (fx- 16 bits)))
-                   (t (fxshr v (fx- bits 16))))))
-      (ws/clampi s -32768 32767)))
-
-  ;; Scale one float PCM sample in [-1.0, 1.0] to signed 16-bit [-32768, 32767] (NaN -> 0).
-  (def- float-to-s16 ((x f64)) -> i64
-    (if (not (f64= x x))
-      0
-      (let* ((c (cond ((f64< x -1.0) -1.0) ((f64> x 1.0) 1.0) (t x)))
-             (vi (f64->int (f64* c 32767.0))))
-        (if (fixnump vi) (ws/clampi vi -32768 32767) 0))))
-
-  ;; Pack integer PCM samples into contiguous little-endian signed 16-bit interleaved bytes.
-  (def- pack-int-s16-go ((vs i64-vec) (i i64) (n i64) (bits i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (pack-int-s16-go vs (fx+ i 1) n bits (strbuf-push-u16! sb (fxand (int-to-s16 (i64-vec-ref vs i) bits) 65535)))))
-
-  ;; Pack float PCM samples into contiguous little-endian signed 16-bit interleaved bytes.
-  (def- pack-float-s16-go ((fs f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (pack-float-s16-go fs (fx+ i 1) n (strbuf-push-u16! sb (fxand (float-to-s16 (f64-vec-ref fs i)) 65535)))))
-
-  ;; Peak absolute integer sample amplitude normalized to [0.0, 1.0].
-  (def- peak-int-go ((vs i64-vec) (i i64) (n i64) (bits i64) (mx i64)) -> f64
-    (if (fx>= i n)
-      (f64/ (f64 mx) 32768.0)
-      (let* ((s (int-to-s16 (i64-vec-ref vs i) bits))
-             (a (if (fx< s 0) (fx- 0 s) s)))
-        (peak-int-go vs (fx+ i 1) n bits (if (fx> a mx) a mx)))))
-
-  ;; Peak absolute float sample amplitude clamped to [0.0, 1.0].
-  (def- peak-float-go ((fs f64-vec) (i i64) (n i64) (mx f64)) -> f64
-    (if (fx>= i n)
-      (if (f64> mx 1.0) 1.0 mx)
-      (let* ((x (f64-vec-ref fs i))
-             (a
-               (cond
-                 ((not (f64= x x)) 0.0)
-                 ((f64< x 0.0) (f64* x -1.0))
-                 (t x))))
-        (peak-float-go fs (fx+ i 1) n (if (f64> a mx) a mx)))))
-
-  ;; Pure range-reduced ln(x) for x in (0, 1] using halving/doubling + atanh series (no external libm needed).
-  (def- ln-reduce ((x f64) (k i64)) -> (pair f64 i64)
-    (if (or (not (f64< x 0.5)) (fx>= k 64)) (cons x k) (ln-reduce (f64* x 2.0) (fx+ k 1))))
-
-  ;; Convert normalized peak amplitude in [0.0, 1.0] to dBFS (clamped to [-120.0, 0.0]).
-  (def- peak-to-dbfs ((pk f64)) -> f64
-    (if (not (f64> pk 0.000001))
-      -120.0
-      (let* ((rk (ln-reduce pk 0)) (u (car rk)) (k (cdr rk))
-             (t1 (f64/ (f64- u 1.0) (f64+ u 1.0)))
-             (t2 (f64* t1 t1))
-             (t3 (f64* t1 t2))
-             (t5 (f64* t3 t2))
-             (t7 (f64* t5 t2))
-             (ln-u (f64* 2.0 (f64+ t1 (f64+ (f64/ t3 3.0) (f64+ (f64/ t5 5.0) (f64/ t7 7.0))))))
-             (ln-x (f64- ln-u (f64* (f64 k) 0.6931471805599453)))
-             (db (f64* 8.685889638065037 ln-x)))
-        (cond ((f64> db 0.0) 0.0) ((f64< db -120.0) -120.0) (t db)))))
-
-  ;; Format a dBFS value in [-120.0, 0.0] to 1 decimal place as valid JSON number text.
-  (def- fmt-dbfs ((db f64)) -> str
-    (let* ((t10 (let ((vi (f64->int (f64* db 10.0)))) (if (fixnump vi) vi -1200)))
-           (neg (fx< t10 0))
-           (a (if neg (fx- 0 t10) t10)))
-      (cat (cat (cat (if neg "-" "") (str (fx/ a 10))) ".") (str (fxmod a 10)))))
-
-  ;; Decode untrusted WAV bytes under strict V10 AudioLimits and return metadata JSON:
+  ;; Decode untrusted WAV/FLAC bytes under strict V10 AudioLimits and return metadata JSON:
   ;; `{"ok":true,"format":"wav","rate":...,"channels":...,"frames":...,"duration_ms":...,"peak_dbfs":...}`.
   (def web-decode-audio-wav-json ((raw-bytes str)) -> str
-    (match (decode-wav-strict raw-bytes)
-      ((res/Err e) (cat (cat "{\"ok\":false,\"error\":\"" (wm/web-json-escape e)) "\"}"))
-      ((res/Ok p)
-       (let* ((rate (pcm/pcm-rate p)) (ch (pcm/pcm-channels p)) (fr (pcm/pcm-frames p))
-              (n (pcm/pcm-count p))
-              (dur-ms (fx/ (fx* fr 1000) rate))
-              (pk (if (pcm/pcm-float p)
-                    (peak-float-go (pcm/pcm-fsamples p) 0 n 0.0)
-                    (peak-int-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) 0)))
-              (dbfs (fmt-dbfs (peak-to-dbfs pk))))
-         (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"format\":\"" (if (flac-magic? raw-bytes) "flac" "wav")) "\",\"rate\":") (str rate)) ",\"channels\":") (str ch)) ",\"frames\":") (str fr)) ",\"duration_ms\":") (str dur-ms)) ",\"peak_dbfs\":") dbfs) "}")))))
+    (ms/decode-audio-json-strict raw-bytes))
 
-  ;; Decode untrusted WAV bytes under strict V10 AudioLimits into contiguous little-endian signed 16-bit
+  ;; Decode untrusted WAV/FLAC bytes under strict V10 AudioLimits into contiguous little-endian signed 16-bit
   ;; interleaved PCM bytes (ready for a browser AudioWorklet with zero browser codec parsing).
   (def web-decode-audio-wav-pcm ((raw-bytes str)) -> (res/Result str str)
-    (match (decode-wav-strict raw-bytes)
-      ((res/Err e) (res/Err e))
-      ((res/Ok p)
-       (let* ((n (pcm/pcm-count p))
-              (out (if (pcm/pcm-float p)
-                     (pack-float-s16-go (pcm/pcm-fsamples p) 0 n (strbuf-new (fx* n 2)))
-                     (pack-int-s16-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) (strbuf-new (fx* n 2))))))
-         (res/Ok out)))))
+    (ms/decode-audio-pcm-strict raw-bytes))
 
   ;; --- Live Hover Hit-Testing (`web-hover-info-json`) ---
 
@@ -323,24 +170,27 @@
 
   ;; Hit-test controls and display boxes at viewport coords (x-px, y-vp) + scroll-y honoring PaintClip, projection, occlusion, and stacking order.
   (def web-hover-info-json-vp ((pg we/WebPage) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
-    (let* ((bi (we/hit-hover-viewport pg x-px y-vp scroll-y)) (dy (fx+ y-vp scroll-y))
-           (cs (we/webpage-controls pg)) (ci (hit-ctl-rev cs (fx- (len cs) 1) bi x-px dy)))
-      (if (fx>= ci 0)
-        (let* ((c (at cs ci)) (kd (we/webcontrol-kind c))
-               (cur (if (or (se? kd "input") (se? kd "textarea") (se? kd "password")) "text" "pointer")))
-          (hover-json cur "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd))
-        (if (fx< bi 0)
-          (hover-json "default" "" "" "" "none")
-          (let* ((b (at (we/webpage-boxes pg) bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b)))
-            (cond
-              ((fx> (len href) 0) (hover-json "pointer" href (we/webbox-text b) "" "link"))
-              ((and (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did)))
-               (hover-json "pointer" "" (we/webbox-text b) did "js"))
-              ((fx= k 3) (hover-json "pointer" "" (we/webbox-text b) did "button"))
-              ((fx= k 4) (hover-json "text" "" "" did "input"))
-              ((or (fx= k 1) (fx= k 2)) (hover-json "text" "" "" "" "text"))
-              ((fx= k 7) (hover-json "default" "" "" "" "image"))
-              (t (hover-json "default" "" "" "" "box"))))))))
+    (let* ((bi (we/hit-hover-viewport pg x-px y-vp scroll-y))
+           (dy (fx+ y-vp scroll-y))
+           (cs (we/webpage-controls pg))
+           (ci (hit-ctl-rev cs (fx- (len cs) 1) bi x-px dy)))
+      (cond
+        ((fx>= ci 0)
+         (let* ((c (at cs ci)) (kd (we/webcontrol-kind c))
+                (cur (if (or (se? kd "input") (se? kd "textarea") (se? kd "password")) "text" "pointer")))
+           (hover-json cur "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd)))
+        ((fx< bi 0) (hover-json "default" "" "" "" "none"))
+        (t
+         (let* ((b (at (we/webpage-boxes pg) bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b)))
+           (cond
+             ((fx> (len href) 0) (hover-json "pointer" href (we/webbox-text b) "" "link"))
+             ((and (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did)))
+              (hover-json "pointer" "" (we/webbox-text b) did "js"))
+             ((fx= k 3) (hover-json "pointer" "" (we/webbox-text b) did "button"))
+             ((fx= k 4) (hover-json "text" "" "" did "input"))
+             ((or (fx= k 1) (fx= k 2)) (hover-json "text" "" "" "" "text"))
+             ((fx= k 7) (hover-json "default" "" "" "" "image"))
+             (t (hover-json "default" "" "" "" "box"))))))))
 
   ;; Hit-test controls and display boxes at document coords (x-px, y-px) with scroll-y = 0.
   (def web-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str

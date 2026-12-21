@@ -189,28 +189,44 @@
            (b0 (cat (cat b b) b)))
       (fill-pat64-loop p8 b0 b 0 nil)))
 
-  ;; Emit 5 rows of a 2-char pair `(m0, m1)` (when `pair?=t`) or 1-char tail (`m0`, `pair?=nil`) from `pat64`.
-  (def- pat64-5rows! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (pat64 (vec str)) (m0 i64) (m1 i64) (pair? bool) (sh i64)) -> !u8-vec
-    (if (fx< sh 0) buf
-      (let* ((p0 (fxand (fxshr m0 sh) 7))
-             (k (if pair? (fxor (fxshl p0 3) (fxand (fxshr m1 sh) 7)) p0))
-             ((b1 !u8-vec) (if (fx= k 0) buf (pat-row! buf base stride pat64 (if pair? k (fx+ 64 k)) (if pair? 56 24)))))
-        (pat64-5rows! b1 (fx+ base s2) stride s2 pat64 m0 m1 pair? (fx- sh 3)))))
-
-  ;; 2-character-per-step 5-row sc=2 interior text blitter using L1-resident 72-entry pair table `pat64`.
+  ;; Emit 5 unrolled rows of a 2-char pair `(m0, m1)` from `pat64` (direct `u8-vec-copy-str-2d`, zero loop overhead).
   (def- draw-str-pat64-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (ro str)
                                   (pat64 (vec str)) (txt str) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n)
-      buf
-      (let* ((c0 (lim/lim-b-at txt i))
-             (m0 (if (fx< c0 128) (bytes-u32-at ro (fxshl c0 2)) 11114)))
-        (cond
-          ((fx< (fx+ i 1) n)
-           (let* ((c1 (lim/lim-b-at txt (fx+ i 1))) (m1 (if (fx< c1 128) (bytes-u32-at ro (fxshl c1 2)) 11114))
-                  ((b1 !u8-vec) (if (fx= (fxor m0 m1) 0) buf (pat64-5rows! buf base stride s2 pat64 m0 m1 t 12))))
-             (draw-str-pat64-sc2-loop! b1 (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)))
-          ((fx= m0 0) buf)
-          (t (pat64-5rows! buf base stride s2 pat64 m0 0 nil 12))))))
+    (cond
+      ((fx>= i n) buf)
+      ((fx< (fx+ i 1) n)
+       (let* ((c0 (byte txt i))
+              (c1 (byte txt (fx+ i 1)))
+              (m0 (if (fx< c0 128) (bytes-u32-at ro (fxshl c0 2)) 11114))
+              (m1 (if (fx< c1 128) (bytes-u32-at ro (fxshl c1 2)) 11114)))
+         (if (fx= (fxor m0 m1) 0)
+           (draw-str-pat64-sc2-loop! buf (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)
+           (let* ((k0 (fxor (fxshl (fxand (fxshr m0 12) 7) 3) (fxand (fxshr m1 12) 7)))
+                  (k1 (fxor (fxshl (fxand (fxshr m0 9) 7) 3) (fxand (fxshr m1 9) 7)))
+                  (k2 (fxor (fxshl (fxand (fxshr m0 6) 7) 3) (fxand (fxshr m1 6) 7)))
+                  (k3 (fxor (fxshl (fxand (fxshr m0 3) 7) 3) (fxand (fxshr m1 3) 7)))
+                  (k4 (fxor (fxshl (fxand m0 7) 3) (fxand m1 7)))
+                  ((b0 !u8-vec) (if (fx= k0 0) buf (let ((s (at pat64 k0))) (if (fx= (len s) 56) (u8-vec-copy-str-2d buf base stride 2 s) buf))))
+                  (y1 (fx+ base s2))
+                  ((b1 !u8-vec) (if (fx= k1 0) b0 (let ((s (at pat64 k1))) (if (fx= (len s) 56) (u8-vec-copy-str-2d b0 y1 stride 2 s) b0))))
+                  (y2 (fx+ y1 s2))
+                  ((b2 !u8-vec) (if (fx= k2 0) b1 (let ((s (at pat64 k2))) (if (fx= (len s) 56) (u8-vec-copy-str-2d b1 y2 stride 2 s) b1))))
+                  (y3 (fx+ y2 s2))
+                  ((b3 !u8-vec) (if (fx= k3 0) b2 (let ((s (at pat64 k3))) (if (fx= (len s) 56) (u8-vec-copy-str-2d b2 y3 stride 2 s) b2))))
+                  (y4 (fx+ y3 s2))
+                  ((b4 !u8-vec) (if (fx= k4 0) b3 (let ((s (at pat64 k4))) (if (fx= (len s) 56) (u8-vec-copy-str-2d b3 y4 stride 2 s) b3)))))
+             (draw-str-pat64-sc2-loop! b4 (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)))))
+      (t
+       (let* ((c0 (byte txt i))
+              (m0 (if (fx< c0 128) (bytes-u32-at ro (fxshl c0 2)) 11114)))
+         (if (fx= m0 0) buf (pat64-tail-5rows! buf base stride s2 pat64 m0 12))))))
+
+  ;; Rare odd-length final character 5-row emitter (keeps the 2-char pair hot loop unrolled while compacting Wasm32).
+  (def- pat64-tail-5rows! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (pat64 (vec str)) (m0 i64) (sh i64)) -> !u8-vec
+    (if (fx< sh 0) buf
+      (let* ((p (fxand (fxshr m0 sh) 7))
+             ((b1 !u8-vec) (if (fx= p 0) buf (pat-row! buf base stride pat64 (fx+ 64 p) 24))))
+        (pat64-tail-5rows! b1 (fx+ base s2) stride s2 pat64 m0 (fx- sh 3)))))
 
   ;; Fast 2-char-paired sc=2 opaque text blitter for `[i0 .. i1)` strictly inside clip & known solid opaque bg.
   (def draw-text-pat64-sc2-range! ((buf !u8-vec) (w i64) (lut i64-vec) (pat64 (vec str))
@@ -277,13 +293,63 @@
                              (draw-glyph-clipped! buf w cx0 cy0 cx1 cy1 mask x y sc 0 0 rr gg bb aa))))
         (draw-str-mixed! b1 w cx0 cy0 cx1 cy1 sc gw adv ro txt (fx+ i 1) n (fx+ x adv) y rr gg bb aa))))
 
-  ;; Clipped 3x5 bitmap string renderer reusing pre-built `(sp1 sp2 sp3)` span length checks (`sc` in `[1, 64]`).
+  ;; Blit one 3-bit glyph row (`pat` in 1..7) across `sc` scanlines via native `u8-vec-copy-str-2d`.
+  (def- blit-3bit-2d! ((buf !u8-vec) (base i64) (stride i64) (sc i64) (scb i64) (pat i64)
+                       (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
+    (cond
+      ((fx= pat 7) (u8-vec-copy-str-2d buf base stride sc sp3))
+      ((fx= pat 6) (u8-vec-copy-str-2d buf base stride sc sp2))
+      ((fx= pat 3) (u8-vec-copy-str-2d buf (fx+ base scb) stride sc sp2))
+      ((fx= pat 5) (u8-vec-copy-str-2d (u8-vec-copy-str-2d buf base stride sc sp1) (fx+ base (fxshl scb 1)) stride sc sp1))
+      ((fx= pat 4) (u8-vec-copy-str-2d buf base stride sc sp1))
+      ((fx= pat 2) (u8-vec-copy-str-2d buf (fx+ base scb) stride sc sp1))
+      ((fx= pat 1) (u8-vec-copy-str-2d buf (fx+ base (fxshl scb 1)) stride sc sp1))
+      (t buf)))
+
+  ;; Fast interior opaque string blitter for arbitrary `sc` (`1..64`) using `u8-vec-copy-str-2d` over pre-built `sp1/sp2/sp3`.
+  (def- draw-str-spans-int! ((buf !u8-vec) (base i64) (stride i64) (rstep i64) (advb i64) (sc i64) (scb i64)
+                             (ro str) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
+    (if (fx>= i n) buf
+      (let* ((ch (byte txt i))
+             (mask (if (fx< ch 128) (bytes-u32-at ro (fxshl ch 2)) 11114)))
+        (if (fx= mask 0)
+          (draw-str-spans-int! buf (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3)
+          (let* ((p0 (fxand (fxshr mask 12) 7)) (p1 (fxand (fxshr mask 9) 7))
+                 (p2 (fxand (fxshr mask 6) 7)) (p3 (fxand (fxshr mask 3) 7)) (p4 (fxand mask 7))
+                 ((b0 !u8-vec) (if (fx= p0 0) buf (blit-3bit-2d! buf base stride sc scb p0 sp1 sp2 sp3))) (y1 (fx+ base rstep))
+                 ((b1 !u8-vec) (if (fx= p1 0) b0 (blit-3bit-2d! b0 y1 stride sc scb p1 sp1 sp2 sp3))) (y2 (fx+ y1 rstep))
+                 ((b2 !u8-vec) (if (fx= p2 0) b1 (blit-3bit-2d! b1 y2 stride sc scb p2 sp1 sp2 sp3))) (y3 (fx+ y2 rstep))
+                 ((b3 !u8-vec) (if (fx= p3 0) b2 (blit-3bit-2d! b2 y3 stride sc scb p3 sp1 sp2 sp3))) (y4 (fx+ y3 rstep))
+                 ((b4 !u8-vec) (if (fx= p4 0) b3 (blit-3bit-2d! b3 y4 stride sc scb p4 sp1 sp2 sp3))))
+            (draw-str-spans-int! b4 (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3))))))
+
+  ;; Clipped 3x5 bitmap string renderer reusing pre-built `(sp1 sp2 sp3)` spans (`sc` in `[1, 64]`).
   (def draw-text-fast-spans-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (lut i64-vec)
                                   (txt str) (x i64) (y i64) (sc i64) (rgba i64)
                                   (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
-    (let ((scb (fxshl sc 2)))
-      (if (and (fx= (fxand rgba 255) 255) (not (and (fx= (len sp1) scb) (fx= (len sp2) (fxshl scb 1)) (fx= (len sp3) (fx* scb 3)))))
-        buf (draw-text-fast-buf! buf w h clip lut txt x y sc rgba))))
+    (let* ((n (len txt))
+           (scb (fxshl sc 2))
+           (cpk (if (or (fx<= sc 0) (fx> sc 64)) -1 (fb-clip-pk (u8-vec-len buf) w h clip rgba n))))
+      (cond
+        ((fx< cpk 0) buf)
+        ((fx= (fxand rgba 255) 255)
+         (if (not (and (fx= (len sp1) scb) (fx= (len sp2) (fxshl scb 1)) (fx= (len sp3) (fx* scb 3))))
+           buf
+           (let ((cx0 (fxand cpk 32767)) (cy0 (fxand (fxshr cpk 15) 32767))
+                 (cx1 (fxand (fxshr cpk 30) 32767)) (cy1 (fxshr cpk 45))
+                 (gw (fx* sc 3)) (gh (fx* sc 5)) (adv (fx* sc 4)))
+             (cond
+               ((or (fx< x -1000000000) (fx>= x cx1) (fx<= (fx+ x (if (fx> n 16777216) 4294967296 (fx* n adv))) cx0)
+                    (fx< y -1000000000) (fx>= y cy1) (fx<= (fx+ y gh) cy0))
+                buf)
+               ((and (fx>= x cx0) (fx>= y cy0) (fx<= (fx+ y gh) cy1)
+                     (fx<= n 16384) (fx<= (fx- (fx+ x (fx* n adv)) sc) cx1))
+                (let ((stride (fxshl w 2)))
+                  (draw-str-spans-int! buf (fxshl (fx+ (fx* y w) x) 2) stride (fx* stride sc) (fxshl adv 2)
+                    sc scb (g3x5-ro) txt 0 n sp1 sp2 sp3)))
+               (t (draw-str-mixed! buf w cx0 cy0 cx1 cy1 sc gw adv (g3x5-ro) txt 0 n x y
+                    (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) 255))))))
+        (t (draw-text-fast-buf! buf w h clip lut txt x y sc rgba)))))
 
   ;; Validate framebuffer dimensions + clip rect; returns packed `cx0 | (cy0<<15) | (cx1<<30) | (cy1<<45)` or `-1`.
   (def- fb-clip-pk ((blen i64) (w i64) (h i64) (clip r/ClipRect) (rgba i64) (tlen i64)) -> i64
