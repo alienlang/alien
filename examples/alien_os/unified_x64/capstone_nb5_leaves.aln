@@ -1,0 +1,237 @@
+;; Freestanding Typed Alien-S NetBroker Wave-23C Shards (capstone_nb5_leaves.aln).
+;; Combined with capstone_nb{,2,3,4}_leaves.aln via xa-nb5-all-emit into .alien.kern and linked
+;; into k_knetbroker.o / k_knetbroker_test.o; verified --strict-unpriv on x86-64 and AArch64.
+;;
+;; NbFsm5Vm (2240 B, 280 x u64):
+;;   0..560: active knb4 frame
+;;   560..1120: saved frame depth 0
+;;   1120..1680: saved frame depth 1
+;;   1680:depth (0..2) 1688:ext_pa 1696:wb_off 1704:wb_len 1712:sub_stage 1720:sub_save0
+;;   1728..2112: wb[384] scratch
+;;   2112..2168: act3 resolved (b0@2112, o0@2120, l0@2128, b1@2136, o1@2144, l1@2152, b2@2160, o2@2168, l2@2176)
+;;   2184..2200: sub_save1@2184, sub_save2@2192
+
+;; Wave-23C unified NetBroker leaf dispatcher and 3-level nested FSM orchestrator.
+(def xa-nb5-src ()
+  '(;; Unified NetBroker leaf dispatcher combining knb4_op + knb3_{admit,bsp,tx,rx,irq} + knb_leaf_*.
+    (def knb5_op ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+      (let ((la i64 (len a)) (lb i64 (len b)) (lc i64 (len c)) (_ i64 0))
+        (if (and (= la 22264) (= lb 6) (= lc 8))
+          (progn
+            (set! _ (call-leaf knb3_st_op a 0 0 0 0))
+            (atomic-store-rel-u64! a 22232 0) (atomic-store-rel-u64! a 22240 0)
+            (put-u64! a 22248 0) (put-u64! a 22256 0)
+            (return (call-leaf knb4_op a b c))))
+        (if (and (= la 17752) (= lb 1024) (= lc 1024)) (return (call-leaf knb3_on_irq a b c)))
+        (if (and (= la 17752) (= lb 20096) (= lc 2432)) (return (call-leaf knb3_admit_fsm a b c)))
+        (if (and (= la 17752) (= lb 20096) (= lc 2048)) (return (call-leaf knb3_bsp_fsm a b c)))
+        (if (and (= la 17752) (= lb 4096) (= lc 2432)) (return (call-leaf knb3_admit_tx_commit a b c)))
+        (if (and (= la 17752) (= lb 4096) (= lc 2048)) (return (call-leaf knb3_rx_take_copy a b c)))
+        (if (and (= la 17752) (= lb 13312) (or (= lc 4096) (= lc 0)))
+          (return (call-leaf knb_leaf_files_done_apply a b c)))
+        (if (and (= la 1880) (= lb 13312) (= lc 512)) (return (call-leaf knb_leaf_free_fetch_ticket a b c)))
+        (if (and (>= lc 24) (= (load-u64 c (- lc 8)) 33))
+          (return (call-leaf knb_leaf_sys_net_idx_commit a b (load-u64 c 0) (load-u64 c 8))))
+        (return (call-leaf knb4_op a b c))))
+
+    ;; Resolves table index t (0..17) + pa + lc into (base_id, byte_off, byte_len) at vm[out..out+24).
+    ;; Base IDs: 0=g_nb 1=doms 2=tickets 3=eps 4=frame_owner 5=cb 6=cap32 7=caps_all 8=objs 9=vm 10=phys.
+    (def knb5_tab_desc ((vm (slice u8 mut)) (ti i64) (pa i64) (lc i64) (out i64)) -> i64
+      (let ((b i64 0) (o i64 0) (l i64 0))
+        (if (= ti 0) (progn (set! b 0) (set! o 0) (set! l 17752)))
+        (if (= ti 1) (progn (set! b 1) (set! o 0) (set! l 20096)))
+        (if (= ti 2) (progn (set! b 2) (set! o 0) (set! l 13312)))
+        (if (= ti 3) (progn (set! b 3) (set! o 0) (set! l 512)))
+        (if (= ti 4) (progn (set! b 4) (set! o 0) (set! l 4096)))
+        (if (= ti 5) (progn (set! b 5) (set! o 0) (set! l 3584)))
+        (if (= ti 6) (progn (set! b 6) (set! o 0) (set! l 1024)))
+        (if (= ti 7) (progn (set! b 0) (set! o 17752) (set! l 2432)))
+        (if (= ti 8) (progn (set! b 0) (set! o 20184) (set! l 2048)))
+        (if (= ti 9) (progn (set! b 10) (set! o 36978688) (set! l 1024)))
+        (if (= ti 10) (progn (set! b 10) (set! o 36979712) (set! l 1024)))
+        (if (= ti 11) (progn (set! b 10) (set! o 3489660928) (set! l 512)))
+        (if (= ti 12) (progn (set! b 7) (set! o 0) (set! l 16384)))
+        (if (= ti 13) (progn (set! b 8) (set! o 0) (set! l 1024)))
+        (if (= ti 14) (progn (set! b 10) (set! o pa) (set! l 4096)))
+        (if (= ti 15) (progn (set! b 0) (set! o 0) (set! l 0)))
+        (if (= ti 16) (progn (set! b 0) (set! o (+ 2560 (* (bit-and pa 7) 1880))) (set! l 1880)))
+        (if (= ti 17) (progn (set! b 9) (set! o 1728) (set! l lc)))
+        (put-u64! vm out b) (put-u64! vm (+ out 8) o) (put-u64! vm (+ out 16) l)
+        (return 0)))
+
+    ;; Emits act=3 descriptor for ts=(t0 | (t1<<8) | (t2<<16)), pa, lc into vm[2112..2184).
+    (def knb5_emit3 ((vm (slice u8 mut)) (ts i64) (pa i64) (lc i64)) -> i64
+      (let ((_ i64 0))
+        (set! _ (call-leaf knb5_tab_desc vm (bit-and ts 255) pa lc 2112))
+        (set! _ (call-leaf knb5_tab_desc vm (bit-and (shr ts 8) 255) pa lc 2136))
+        (set! _ (call-leaf knb5_tab_desc vm (bit-and (shr ts 16) 255) pa lc 2160))
+        (return 3)))))
+
+;; Wave-23C NetBroker 3-level nested FSM orchestrator and act=3/5 translator.
+(def xa-nb5-src-p2 ()
+  '(;; Pushes active frame [0..560) onto save slot at 560*(depth+1) and initializes nested sub-FSM.
+    (def knb5_push_sub ((st (slice u8)) (vm (slice u8 mut))) -> i64
+      (let* ((dep i64 (load-u64 vm 1680))
+             (a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48))
+             (a3 i64 (load-u64 vm 56)) (a4 i64 (load-u64 vm 64)) (a5 i64 (load-u64 vm 72))
+             (dst i64 (if (= dep 0) 560 1120)) (i i64 0))
+        (if (>= dep 2) (return 0))
+        (while (< i 560)
+          (put-u64! vm (+ dst i) (load-u64 vm i))
+          (put-u64! vm i 0)
+          (set! i (+ i 8)))
+        (put-u64! vm 0 (if (= a0 0) 2 (if (= a0 1) 1 (if (= a0 3) 5 3))))
+        (put-u64! vm 80 (if (= a0 4) 0 a1))
+        (put-u64! vm 88 (if (= a0 4) 0 a2))
+        (put-u64! vm 96 (if (= a0 3) a4 a3))
+        (put-u64! vm 104 a4)
+        (put-u64! vm 112 a5)
+        (put-u64! vm 120 (if (and (= a0 1) (!= a5 0)) 1 0))
+        (if (and (= a0 1) (= a1 0) (u<= a5 56))
+          (let ((_ i64 (call-leaf knb4_copy vm st (bit-or (shl 392 16) 20384) a5))) (set! _ 0)))
+        (put-u64! vm 1680 (+ dep 1))
+        (if (= a0 3) (put-u64! vm 1688 a3))
+        (return 99)))
+
+    ;; Translates knb4 act=3 into unified knb5_op descriptor in vm[2112..2184).
+    (def knb5_xlat_act3 ((st (slice u8)) (vm (slice u8 mut))) -> i64
+      (let* ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48))
+             (a3 i64 (load-u64 vm 56)) (a5 i64 (load-u64 vm 72))
+             (off i64 (bit-and a2 65535)) (ln i64 (shr a2 16)))
+        (if (= ln 0)
+          (progn
+            (if (= a3 32)
+              (let ((rti i64 (load-u32 st (+ (+ 2560 (* (bit-and a5 7) 1880)) 56))))
+                (put-u64! vm 1712 1) (put-u64! vm 1720 a5)
+                (if (and (>= rti 0) (< rti 56))
+                  (progn
+                    (put-u64! vm 1728 rti) (put-u64! vm 1736 29)
+                    (return (call-leaf knb5_emit3 vm (bit-or 3 (bit-or (shl 15 8) (shl 17 16))) 0 16))))
+                (put-u64! vm 16 0) (return 99)))
+            (let ((t0 i64 (if (= a3 31) 16 0))
+                  (t1 i64 (if (or (= a3 13) (= a3 20)) 1 (if (or (= a3 30) (= a3 31)) 2 14)))
+                  (t2 i64 (if (or (= a3 13) (= a3 12)) 7
+                            (if (or (= a3 20) (= a3 11)) 8
+                              (if (= a3 31) 3 (if (!= a5 0) 14 15))))))
+              (return (call-leaf knb5_emit3 vm (bit-or t0 (bit-or (shl t1 8) (shl t2 16))) a5 0)))))
+        (let ((i i64 0))
+          (while (< i ln) (put! vm (+ 1728 i) (at vm (+ off i))) (set! i (+ i 1))))
+        (put-u64! vm (+ 1728 ln) a3)
+        (put-u64! vm 1696 off) (put-u64! vm 1704 ln)
+        (let ((t0 i64 (if (u< a0 12) a0 (if (!= a5 0) 14 15)))
+              (t1 i64 (if (u< a1 12) a1 (if (!= a5 0) 14 15))))
+          (return (call-leaf knb5_emit3 vm (bit-or t0 (bit-or (shl t1 8) (shl 17 16))) a5 (+ ln 8))))))
+
+    ;; Handles multi-step internal translations (wb copyback, a3==32 commit, act5/a0==2 cap_check,
+    ;; act6/a0==2/3/5 grant/zone/prov/rx writebacks).
+    (def knb5_sub_resume ((st (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (let ((wbo i64 (load-u64 vm 1696)) (wbl i64 (load-u64 vm 1704)) (ss i64 (load-u64 vm 1712)))
+        (if (!= wbo 0)
+          (let ((i i64 0))
+            (while (< i wbl) (put! vm (+ wbo i) (at vm (+ 1728 i))) (set! i (+ i 1)))
+            (put-u64! vm 1696 0) (put-u64! vm 1704 0)))
+        (if (= ss 1)
+          (progn
+            (put-u64! vm 1712 2)
+            (put-u64! vm 1728 (load-u64 vm 1720)) (put-u64! vm 1736 (load-u64 vm 16))
+            (put-u64! vm 1744 33)
+            (return (call-leaf knb5_emit3 vm (bit-or 0 (bit-or (shl 2 8) (shl 17 16))) 0 24))))
+        (if (= ss 2) (progn (put-u64! vm 1712 0) (return 0)))
+        (if (= ss 3)
+          (progn
+            (put-u64! vm 1712 4)
+            (put-u64! vm 1728 (load-u64 vm 2184)) (put-u64! vm 1736 (load-u64 vm 2192))
+            (put-u64! vm 1744 (load-u64 vm 16)) (put-u64! vm 1752 31)
+            (return (call-leaf knb5_emit3 vm (bit-or 12 (bit-or (shl 13 8) (shl 17 16))) 0 32))))
+        (if (= ss 4)
+          (progn
+            (put-u64! vm 1712 0)
+            (put-u64! vm 48 (load-u64 vm 1728)) (put-u64! vm 56 (load-u64 vm 1736))
+            (put-u64! vm 64 (load-u64 vm 1744)) (return 0)))
+        (if (= ss 5)
+          (let ((gi i64 (load-u64 vm 16)))
+            (put-u64! vm 1720 (if (>= gi 0) 1 0))
+            (put-u64! vm 32 2) (put-u64! vm 40 (load-u64 vm 2184))
+            (put-u64! vm 48 gi) (put-u64! vm 56 (load-u64 vm 2192))
+            (put-u64! vm 1712 6) (return 6)))
+        (if (= ss 6)
+          (progn
+            (put-u64! st 18640 (load-u64 vm 16))
+            (put-u64! st 20144 (bit-or (shl (load-u64 vm 1720) 1) (if (!= (load-u64 vm 48) 0) 1 0)))
+            (put-u64! vm 1712 0) (return 0)))
+        (if (= ss 7)
+          (progn (put-u64! st 20144 (if (!= (load-u64 vm 16) 0) 1 0)) (put-u64! vm 1712 0) (return 0)))
+        (if (= ss 8)
+          (progn (put-u64! st 22112 (load-u64 vm 16)) (put-u64! vm 1712 0) (return 0)))
+        (return 0)))))
+
+;; Wave-23C NetBroker top-level FSM step (knb5_fsm_step).
+(def xa-nb5-src-p3 ()
+  '(;; Top-level Wave-23C NetBroker FSM step over st[22264], kcs[336], vm[2240].
+    ;; Absorbs 3-level sub-FSM nesting, slice descriptor resolution, wb copyback, a3==32,
+    ;; act5/a0==2/8/10, and act6/a0==2/3/5 grant/zone/prov/rx state marshaling.
+    (def knb5_fsm_step ((st (slice u8 mut)) (kcs (slice u8 mut)) (vm (slice u8 mut))) -> i64
+      (if (or (< (len st) 22264) (< (len kcs) 336) (< (len vm) 2240)) (return 0))
+      (let ((sr i64 (call-leaf knb5_sub_resume st vm)))
+        (if (!= sr 0) (return sr)))
+      (let ((act i64 (call-leaf knb4_fsm_step st kcs vm)))
+        (if (= act 0)
+          (let ((dep i64 (load-u64 vm 1680)))
+            (if (= dep 0) (return 0))
+            (let ((res i64 (load-u64 vm 24)) (src i64 (if (= dep 1) 560 1120)) (i i64 0))
+              (while (< i 560) (put-u64! vm i (load-u64 vm (+ src i))) (set! i (+ i 8)))
+              (put-u64! vm 16 res)
+              (put-u64! vm 1680 (- dep 1))
+              (if (= dep 1) (put-u64! vm 1688 0))
+              (return 99))))
+        (if (or (= act 1) (= act 2))
+          (progn (put-u64! vm 40 (load-u64 vm 1680)) (return act)))
+        (if (= act 3) (return (call-leaf knb5_xlat_act3 st vm)))
+        (if (= act 7) (return (call-leaf knb5_push_sub st vm)))
+        (if (= act 5)
+          (let ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48)))
+            (if (= a0 2)
+              (progn (put-u64! vm 1712 3) (put-u64! vm 2184 a1) (put-u64! vm 2192 a2) (return 5)))
+            (if (= a0 8) (progn (atomic-store-rel-u64! st 22232 1) (return 5)))
+            (if (and (= a0 10) (!= a1 1))
+              (progn
+                (put-u64! vm 32 (if (= a1 2) 8 9))
+                (put-u64! vm 40 (if (= a1 0) 260 (if (= a1 2) 0 10)))
+                (put-u64! vm 48 (if (= a1 0) a2 0))
+                (put-u64! vm 56 (if (= a1 0) 2 0)) (return 8)))))
+        (if (= act 6)
+          (let ((a0 i64 (load-u64 vm 32)) (a1 i64 (load-u64 vm 40)) (a2 i64 (load-u64 vm 48)))
+            (if (= a0 2)
+              (let* ((to i64 (+ 2560 (* (bit-and a1 7) 1880)))
+                     (dip i64 (load-u32 st (+ to 136))))
+                (put-u64! vm 1728 1)
+                (put-u64! vm 1736 (bit-or (shl (load-u32 st 22248) 32) (load-u32 st (+ to 16))))
+                (put-u64! vm 1744 (bit-or (shl dip 16) (load-u16 st (+ to 140))))
+                (put-u64! vm 1752 (load-u16 st 22252))
+                (put-u64! vm 1760 4)
+                (put-u64! vm 2112 11) (put-u64! vm 2120 0) (put-u64! vm 2128 52)
+                (put-u64! vm 2136 0) (put-u64! vm 2144 17752) (put-u64! vm 2152 2432)
+                (put-u64! vm 2160 9) (put-u64! vm 2168 1728) (put-u64! vm 2176 40)
+                (put-u64! vm 2184 dip) (put-u64! vm 2192 a2) (put-u64! vm 1712 5) (return 3)))
+            (if (= a0 3)
+              (progn
+                (put-u64! vm 48 (if (= (load-u64 st 18640) 1) 8 16))
+                (put-u64! vm 1712 7) (return 6)))
+            (if (= a0 5) (progn (put-u64! vm 1712 8) (return 6)))))
+        (return act)))))
+
+;; Emits combined NetBroker release leaves (nb + nb2 + nb3 + nb4 + nb5).
+(def xa-nb5-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob
+    (xa-air-rt-s-expand-mod
+      (append (xa-nb-mod-src) (xa-nb2-src) (xa-nb3-src) (xa-nb4-src)
+              (xa-nb5-src) (xa-nb5-src-p2) (xa-nb5-src-p3)))
+    "capstone_nb_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits combined NetBroker AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-nb5-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump
+    (xa-air-rt-s-expand-mod
+      (append (xa-nb-mod-src) (xa-nb2-src) (xa-nb3-src) (xa-nb4-src)
+              (xa-nb5-src) (xa-nb5-src-p2) (xa-nb5-src-p3)))
+    out))

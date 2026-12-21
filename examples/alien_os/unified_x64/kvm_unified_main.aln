@@ -10,6 +10,10 @@
 (import kvm_unified_wire :as wire)
 (import kvm_unified_tpm_state :as tpmst)
 (import kvm_unified_tpm :as tpm)
+(import kvm_unified_vmm_exec :as vexec)
+
+(export-c "ku_aln_main" aln-main ((argc i32) (argv c-ptr)) -> i32)
+(export-c "ku_aln_thr_entry" aln-thr-entry ((tag i64)) -> i64)
 
 (extern-c c-sync-op "ku_sync_op" ((op i32) (idx i32) (val u32)) -> u32)
 (extern-c c-sync-ptr "ku_sync_ptr" ((kind i32) (idx i32)) -> c-ptr)
@@ -510,10 +514,20 @@
                   (ffi-free-buf tbuf 4096)
                   (finish-and-report cfg vh att stop-fd hnet-fd ctrl stf))))))))))
 
-;; Entry point for kvm_unified (CPU_SETSIZE=1024 _Static_assert locked in kvm_unified.c).
-(def main () -> i64 (!io !ffi)
-  (let* ((argv (sys-argv))
-         (args (if (pairp argv) (cdr argv) nil))
+;; Build argument list from C argv[i..argc-1].
+(def- argv-to-list ((argv int) (i i64) (argc i64) (acc (list str))) -> (list str) !ffi
+  (if (fx>= i argc) (reverse acc)
+    (let* ((p (ffi-read-u64 argv (fx* i 8)))
+           (s (if (= p 0) "" (ffi-read-cstr p 65536))))
+      (argv-to-list argv (fx+ i 1) argc (cons (if (stringp s) s "") acc)))))
+
+;; Unified pthread entry point dispatched from C trampoline (tag < 16 = worker, tag >= 16 = vCPU tag-16).
+(def aln-thr-entry ((tag i64)) -> i64 (!io !ffi)
+  (if (fx< tag 16) (vexec/worker-main tag) (vexec/vcpu-main (fx- tag 16))))
+
+;; Entry point for kvm_unified invoked from thin C main() after alien_lib_init() (CPU_SETSIZE=1024 locked in C).
+(def aln-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let* ((args (if (fx> argc 1) (argv-to-list argv 1 argc nil) nil))
          (cfg (cli/parse-unified-args args 1023)))
     (if (not (cli/UniCfg-ok cfg))
       (progn (cli/print-usage) 2)

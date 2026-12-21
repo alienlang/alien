@@ -17,7 +17,7 @@
           ht-setup-topology ht-set-rel-disk ht-floor-disk-ptr ht-set-boot-info ht-set-blk-reply
           ht-set-mock-ctrl ht-call-svc ht-call-svc-x1 ht-call-svc-ex ht-call-svc-gen
           ht-floor-read-dual ht-dom-get ht-dom-set ht-global-get ht-cap-permit ht-mmu-classify
-          ht-cut1-end ht-el0-fault-redirect ht-fatal-fault-reentrant ht-get-snapshot
+          ht-cut1-end ht-el0-fault-redirect ht-fatal-fault-reentrant ht-get-snapshot ht-poison-snaps
           ht-pq-scratch-ptr ht-pq-scratch-sz ht-ml-pk-ptr ht-plat-key-id-ptr
           ht-sigblk-next-ordinal ht-pa-to-kva ht-boot-info-gpa ht-ram-pa-base ht-dma-pa-base)
 
@@ -26,12 +26,12 @@
     ((op u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (xbuf c-ptr)) -> i64)
   (extern-c c-leaf-vio-ctl "aos_a64_vio_ctl"
     ((ks c-ptr) (kl u64) (vio c-ptr) (vl u64) (op i64) (arg i64)) -> i64)
-  (extern-c c-k-stage1-verify "a64_capstone_stage1_verify" () -> i32)
-  (extern-c c-k-boot-or-halt "a64_boot_or_halt" () -> i32)
+  (extern-c c-k-s1-run "a64_s1_run" ((op u64) (aux0 u64) (aux-out c-ptr)) -> i64)
+  (extern-c c-k-kern-run "a64_kern_run"
+    ((op u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (esr u64) (out3 c-ptr)) -> i64)
   (extern-c c-k-kernel-main "a64_kernel_main" ((dtb-pa u64)) -> void)
-  (extern-c c-k-reap-cut2 "a64_domain_reap_cut2" ((slot u32)) -> i32)
-  (extern-c c-k-verify-hpq "a64_stage1_verify_hybrid_pq"
-    ((hash c-ptr) (sb c-ptr) (sblen u64) (out-nv c-ptr)) -> i64)
+  (extern-c c-leaf-cap-perm "aos_a64_cap_permit_locked"
+    ((ks c-ptr) (kl u64) (dom c-ptr) (dl u64) (ch i64) (req i64)) -> i64)
   (extern-c c-leaf-reset-pc "aos_a64_reset_percpu" ((pc c-ptr) (plen u64)) -> i64)
   (extern-c c-leaf-buf-zero "aos_a64_buf_is_zero" ((buf c-ptr) (blen u64)) -> i64)
   (extern-c c-leaf-snap-find "aos_a64_snap_find" ((snaps c-ptr) (slen u64) (did i64)) -> i64)
@@ -51,20 +51,19 @@
     ((sec c-ptr) (slen u64) (fgen i64) (exact i64) (out c-ptr) (olen u64)) -> i64)
   (extern-c c-files-init "aos_a64_files_state_init" ((st c-ptr) (slen u64)) -> i64)
   (extern-c c-zero-page "aos_a64_zero_page" ((buf c-ptr) (blen u64)) -> i64)
-  (extern-c c-files-buf "a64_files_buf" ((which i32)) -> u64)
-  (extern-c c-files-req "a64_files_handle_req"
-    ((src u32) (gen u64) (msg u64) (sec c-ptr) (slen u32) (orep c-ptr) (osinks c-ptr)) -> u32)
+  (extern-c c-files-ctl "aos_a64_files_handle_ctl"
+    ((st c-ptr) (slen u64) (sec c-ptr) (seclen u64) (hdr i64) (arg i64)) -> i64)
+  (extern-c c-el0-files-req "aos_a64_el0_files_req_step"
+    ((st c-ptr) (slen u64) (io c-ptr) (ilen u64) (cmd c-ptr) (clen u64)) -> i64)
+  (extern-c c-mock-svc "aos_a64_mock_svc_hook"
+    ((ctl c-ptr) (clen u64) (dst c-ptr) (dlen u64) (bsec c-ptr) (blen u64)) -> i64)
 
   (extern-c c-leaf-vio-clr "aos_a64_vio_clear_state" ((vio c-ptr) (vl u64) (mode i64)) -> i64)
-  (extern-c c-k-set-bi "a64_host_set_boot_info" ((bi c-ptr)) -> void)
-  (extern-c c-ht-hook "ht_set_hook" ((which u32) (val i64)) -> void)
   (extern-c c-ht-addr "ht_addr" ((which u32)) -> u64)
   (extern-c c-k-el0-sync "a64_handle_el0_sync" ((tf c-ptr) (esr u64)) -> void)
   (extern-c c-leaf-cut1 "aos_a64_cut1_end_locked"
     ((ks c-ptr) (kl u64) (doms c-ptr) (dl u64) (slot i64) (gen i64)) -> i64)
   (extern-c c-k-fatal-flt "a64_el1_fatal_fault" ((esr u64) (far u64) (elr u64)) -> void)
-  (extern-c c-k-flr-read "a64_floor_read_dual" ((out c-ptr)) -> i32)
-  (extern-c c-k-cap-perm "a64_cap_permit" ((dom c-ptr) (ch u64) (obj u32) (perm u32)) -> i32)
   (extern-c c-k-mmu-pte "a64_mmu_pte_op"
     ((l3 c-ptr) (op u64) (va u64) (asid u32) (phys u64) (fl i64)) -> i64)
   (extern-c c-sb-ord "aos_a64_sigblk_next_ord" ((sb c-ptr) (n u64) (idx i64) (prev i64)) -> i64)
@@ -191,41 +190,116 @@
     (ht-setup-topology shifted)
     t)
 
+  ;; Lazily allocate floor_disk, boot_info, g_fs, io_sec, and g_sctl in Pure Alien into g_mc[24..29].
+  (def- ensure-host-arena! () -> int !ffi
+    (let ((mc (c-ht-addr 2)))
+      (if (not (= (rd64 mc 232) 5787481475617353777))
+        (let ((flr (ffi-alloc-buf 8192))
+              (bi (ffi-alloc-buf 56))
+              (fs (ffi-alloc-buf 2424))
+              (io (ffi-alloc-buf 4096))
+              (sc (ffi-alloc-buf 96)))
+          (ffi-memset flr 0 8192)
+          (ffi-memset bi 0 56)
+          (ffi-memset fs 0 2424)
+          (wr32 fs 36 1)
+          (wr32 fs 40 1)
+          (ffi-memset io 0 4096)
+          (ffi-memset sc 0 96)
+          (wr32 sc 24 1024)
+          (wr64 mc 192 flr)
+          (wr64 mc 200 bi)
+          (wr64 mc 208 fs)
+          (wr64 mc 216 io)
+          (wr64 mc 224 sc)
+          (wr64 mc 232 5787481475617353777))
+        nil)
+      mc))
+
+  ;; Return pointer to Files state (0), 4 KiB io_sec (1), or 96 B mock SVC ctl (2).
+  (def- host-files-buf ((which i64)) -> int !ffi
+    (let ((mc (ensure-host-arena!)))
+      (cond ((fx= which 0) (rd64 mc 208))
+            ((fx= which 1) (rd64 mc 216))
+            (t (rd64 mc 224)))))
+
+  ;; Invoke aos_a64_mock_svc_hook for a Pure-Alien host EL0 SVC command in cmd[192].
+  (def- host-mock-svc ((cmd int) (dummy int)) -> bool !ffi
+    (let* ((sctl (host-files-buf 2))
+           (nr (rd64 cmd 8))
+           (a0 (rd64 cmd 16))
+           (a1 (rd64 cmd 24))
+           (a2 (rd64 cmd 32))
+           (a3 (rd64 cmd 40))
+           (bsec (rd64 sctl 16))
+           (has-dst (and (= nr 6) (= a0 40) (not (= a2 0))))
+           (dst (if has-dst a2 dummy))
+           (dlen (if has-dst 4096 0))
+           (bp (if (not (= bsec 0)) bsec dummy))
+           (blen (if (not (= bsec 0)) 4096 0)))
+      (wr64 sctl 40 nr)
+      (wr64 sctl 48 a0)
+      (wr64 sctl 56 a1)
+      (wr64 sctl 64 a2)
+      (wr64 sctl 72 a3)
+      (let ((rc (c-mock-svc sctl 96 dst dlen bp blen)))
+        (wr64 cmd 48 (if (< rc 0) (+ rc 18446744073709551616) rc))
+        (wr64 cmd 56 (rd64 sctl 80))
+        (wr64 cmd 64 (rd64 sctl 88))
+        t)))
+
+  ;; Drive aos_a64_el0_files_req_step to completion in Pure Alien with mock SVC dispatch.
+  (def- host-files-req-loop ((fs int) (io-sec int) (cmd int) (sec int) (slen i64) (dummy int)) -> i64 !ffi
+    (c-el0-files-req fs 2424 io-sec 4096 cmd 192)
+    (let ((act (rd64 cmd 0)))
+      (cond
+        ((= act 0) (as-i64 (rd64 cmd 8)))
+        ((= act 5)
+         (let ((sp (if (not (= sec 0)) sec dummy))
+               (sl (if (not (= sec 0)) slen 0)))
+           (c-files-ctl fs 2424 sp sl (as-i64 (rd64 cmd 8)) (as-i64 (rd64 cmd 16)))))
+        (t
+         (cond
+           ((= act 1) (host-mock-svc cmd dummy))
+           ((and (= act 3) (not (= (rd64 cmd 8) 0))) (progn (c-zero-page (rd64 cmd 8) 4096) t))
+           (t t))
+         (host-files-req-loop fs io-sec cmd sec slen dummy)))))
+
   ;; Reset kernel host-test globals directly in Pure Alien using verified ht_addr addresses.
   (def k-reset () -> bool !ffi
-    (let ((ks (c-ht-addr 9)))
+    (ensure-host-arena!)
+    (let ((ks (c-ht-addr 7)))
       (ffi-memset (c-ht-addr 0) 0 20864)
-      (c-leaf-reset-pc (c-ht-addr 10) 96)
-      (ffi-memset (c-ht-addr 13) 0 1048640)
-      (ffi-memset (c-ht-addr 14) 0 1097728)
-      (ffi-memset (c-ht-addr 5) 0 65536)
+      (c-leaf-reset-pc (c-ht-addr 8) 96)
+      (ffi-memset (c-ht-addr 10) 0 1048640)
+      (ffi-memset (c-ht-addr 11) 0 1097728)
+      (ffi-memset (c-ht-addr 3) 0 65536)
       (ffi-memset (c-ht-addr 1) 0 64)
-      (ffi-memset (c-ht-addr 8) 0 32)
+      (ffi-memset (c-ht-addr 6) 0 32)
       (ffi-memset ks 0 208)
       (wr64 ks 32 1)
       (wr64 ks 48 1)
       (wr64 ks 56 1)
       (wr64 ks 192 1)
-      (c-ht-hook 18 0)
       t))
   ;; Initialize GICv3 distributor and CPU interface.
-  (def k-gic-init () -> i64 !ffi (c-k-gic-init))
+  (def k-gic-init () -> i64 !ffi (as-i64 (c-k-gic-init)))
   ;; Probe mock VirtIO-MMIO slots.
   (def k-virtio-probe () -> i64 !ffi (c-k-vio-run 1 0 0 0 0 0 0 0))
   ;; Bind release/net/floor VirtIO roles.
   (def k-virtio-bind () -> i64 !ffi (c-k-vio-run 2 0 0 0 0 0 0 0))
   ;; Execute CAPSTONE-A64-V1 Stage-1 verification.
-  (def k-stage1-verify () -> i64 !ffi (c-k-stage1-verify))
-  ;; Execute fail-closed a64_boot_or_halt().
-  (def k-boot-or-halt () -> i64 !ffi (c-k-boot-or-halt))
+  (def k-stage1-verify () -> i64 !ffi (c-k-s1-run 4 0 0))
+  ;; Execute fail-closed boot_or_halt().
+  (def k-boot-or-halt () -> i64 !ffi (c-k-kern-run 8 0 0 0 0 0 0 0))
   ;; Execute a64_kernel_main(dtb_pa).
   (def k-kernel-main ((dtb int)) -> bool !ffi (c-k-kernel-main dtb) t)
   ;; Execute Cut-2 domain reclamation on slot.
-  (def k-reap-cut2 ((slot i64)) -> i64 !ffi (c-k-reap-cut2 slot))
+  (def k-reap-cut2 ((slot i64)) -> i64 !ffi (c-k-kern-run 2 slot 0 0 0 0 0 0))
   ;; Return 1 when backing RAM for snap-idx (67 * 4096 B) is all zero.
   (def k-dom-ram-zero ((snap-idx i64)) -> i64 !ffi
     (if (or (fx< snap-idx 0) (fx>= snap-idx 4)) 0
-      (c-leaf-buf-zero (ffi-ptr-add (c-ht-addr 14) (fx* snap-idx 274432)) 274432)))
+      (c-leaf-buf-zero (ffi-ptr-add (c-ht-addr 11) (fx* snap-idx 274432)) 274432)))
   ;; Perform EL1 VirtIO-Blk read.
   (def k-blk-read ((slot i64) (sec int) (buf int) (n i64)) -> i64 !ffi (c-k-vio-run 5 slot 0 sec n 0 0 buf))
   ;; Perform EL1 VirtIO-Blk write.
@@ -233,20 +307,26 @@
   ;; Perform EL1 VirtIO-Blk flush.
   (def k-blk-flush ((slot i64)) -> i64 !ffi (c-k-vio-run 5 slot 4 0 0 0 0 0))
   ;; Return 1 when VirtIO slot is quarantined directly via aos_a64_vio_ctl.
-  (def k-slot-quarantined ((slot i64)) -> i64 !ffi (c-leaf-vio-ctl (c-ht-addr 9) 208 (c-ht-addr 16) 4376 2 slot))
+  (def k-slot-quarantined ((slot i64)) -> i64 !ffi (c-leaf-vio-ctl (c-ht-addr 7) 208 (c-ht-addr 13) 4376 2 slot))
   ;; Return 1 when AOSH1 VirtIO topology latch is valid directly via aos_a64_vio_ctl.
-  (def k-topology-valid () -> i64 !ffi (c-leaf-vio-ctl (c-ht-addr 9) 208 (c-ht-addr 16) 4376 4 0))
+  (def k-topology-valid () -> i64 !ffi (c-leaf-vio-ctl (c-ht-addr 7) 208 (c-ht-addr 13) 4376 4 0))
   ;; Return 1 when Stage-1 DMA aperture is quarantined directly via aos_a64_vio_ctl.
-  (def k-stage1-dma-quarantined () -> i64 !ffi (c-leaf-vio-ctl (c-ht-addr 9) 208 (c-ht-addr 16) 4376 3 0))
+  (def k-stage1-dma-quarantined () -> i64 !ffi (c-leaf-vio-ctl (c-ht-addr 7) 208 (c-ht-addr 13) 4376 3 0))
   ;; Enable or disable mock VirtIO slot reset failure injection directly in g_kstate.host_inject_reset_fail.
   (def k-inject-reset-fail ((fail i64)) -> bool !ffi
-    (wr64 (c-ht-addr 9) 152 (if (fx= fail 0) 0 1)))
+    (wr64 (c-ht-addr 7) 152 (if (fx= fail 0) 0 1)))
   ;; Invoke direct EL1-mediated SYS_BLK_IO admission/execution via a64_vio_run(6, ...).
   (def k-sys-blk-io ((slot i64) (dom i64) (gen int) (op int) (a1 int) (a2 int)) -> int !ffi
     (c-k-vio-run 6 slot dom gen op a1 a2 0))
-  ;; Invoke direct a64_stage1_verify_hybrid_pq.
+  ;; Invoke Stage-1 C-PQ1 hybrid PQ verification directly via g_s1 + a64_s1_run(3, ...).
   (def k-verify-hybrid-pq ((h int) (sb int) (sblen i64) (onv int)) -> int !ffi
-    (c-k-verify-hpq h sb sblen onv))
+    (if (not (= onv 0)) (wr64 onv 0 0) nil)
+    (if (or (= h 0) (= sb 0) (fx< sblen 0) (fx> sblen 55296))
+      -14
+      (let ((s1 (c-ht-addr 14)))
+        (ffi-memcpy (ffi-ptr-add s1 1344) h 32)
+        (ffi-memcpy (ffi-ptr-add s1 94392) sb sblen)
+        (c-k-s1-run 3 sblen onv))))
 
   ;; Compute SHA-256 via compiled Alien-S cap_sha256 leaf.
   (def leaf-sha256 ((msg int) (mlen i64) (out int) (olen i64) (scr int) (slen i64)) -> int !ffi
@@ -297,27 +377,41 @@
           err))))
   ;; Reset Files service metadata and per-domain IFC state directly via Alien-S leaves.
   (def files-state-init () -> bool !ffi
-    (c-files-init (c-files-buf 0) 2424)
-    (c-zero-page (c-files-buf 1) 4096)
+    (c-files-init (host-files-buf 0) 2424)
+    (c-zero-page (host-files-buf 1) 4096)
     t)
   ;; Read Files per-domain high-water mark from g_fs.dom_hwm (@ 888).
   (def files-get-hwm ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 888 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (host-files-buf 0) (fx+ 888 (fx* dom 4))) 0))
   ;; Read Files per-domain effective sink mask from g_fs.dom_eff_sinks (@ 1912).
   (def files-get-eff-sinks ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 1912 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (host-files-buf 0) (fx+ 1912 (fx* dom 4))) 0))
   ;; Read Files per-domain last-granted sink mask from g_fs.dom_last_sinks (@ 2168).
   (def files-get-last-sinks ((dom i64)) -> i64 !ffi
-    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (c-files-buf 0) (fx+ 2168 (fx* dom 4))) 0))
+    (if (and (fx>= dom 0) (fx< dom 64)) (rd32 (host-files-buf 0) (fx+ 2168 (fx* dom 4))) 0))
   ;; Return pointer to Files host sector I/O buffer.
-  (def files-io-sec-buf () -> int !ffi (c-files-buf 1))
+  (def files-io-sec-buf () -> int !ffi (host-files-buf 1))
   ;; Return 1 when Files store fence is latched (g_fs.store_fenced @ 36).
-  (def files-get-fenced () -> i64 !ffi (rd32 (c-files-buf 0) 36))
+  (def files-get-fenced () -> i64 !ffi (rd32 (host-files-buf 0) 36))
   ;; Return 1 when Files store is mount-sealed (g_fs.mounted @ 32).
-  (def files-get-mounted () -> i64 !ffi (rd32 (c-files-buf 0) 32))
-  ;; Dispatch one live request through a64_files_handle_req.
+  (def files-get-mounted () -> i64 !ffi (rd32 (host-files-buf 0) 32))
+  ;; Dispatch one live request through aos_a64_el0_files_req_step & aos_a64_files_handle_ctl.
   (def files-handle-req ((src i64) (gen int) (msg int) (sec int) (slen i64) (orep int) (osinks int)) -> i64 !ffi
-    (c-files-req src gen msg sec slen orep osinks))
+    (let* ((fs (host-files-buf 0))
+           (io-sec (host-files-buf 1))
+           (cmd (ffi-alloc-buf 200))
+           (dummy (ffi-ptr-add cmd 192)))
+      (ffi-memset cmd 0 200)
+      (wr64 cmd 80 (if (not (= sec 0)) 1 0))
+      (wr64 cmd 88 io-sec)
+      (wr64 cmd 96 src)
+      (wr64 cmd 104 gen)
+      (wr64 cmd 112 msg)
+      (let ((err (host-files-req-loop fs io-sec cmd sec slen dummy)))
+        (if (not (= orep 0)) (wr64 orep 0 (rd64 fs 24)) nil)
+        (if (not (= osinks 0)) (wr32 osinks 0 (rd32 fs 44)) nil)
+        (ffi-free-buf cmd 200)
+        err)))
 
   ;; Write VirtIO-MMIO v2 identification registers (magic, version=2, dev_id) into slot idx of g_mmio.
   (def- write-mmio-slot ((mmio int) (slot i64) (dev-id i64)) -> bool !ffi
@@ -340,8 +434,8 @@
 
   ;; Populate g_host_mmio_slots and reset mock VirtIO host state in Pure Alien (0=normal, 1=shifted).
   (def ht-setup-topology ((shifted i64)) -> bool !ffi
-    (let ((mmio (c-ht-addr 15))
-          (ks (c-ht-addr 9))
+    (let ((mmio (c-ht-addr 12))
+          (ks (c-ht-addr 7))
           (nslots (if (fx= shifted 0) 3 4)))
       (ffi-memset mmio 0 16384)
       (if (fx= shifted 0)
@@ -353,44 +447,46 @@
           (write-mmio-slot mmio 1 1)
           (write-mmio-slot mmio 2 2)
           (write-mmio-slot mmio 3 2)))
-      (c-ht-hook 0 1)
+      (wr64 ks 200 (fxand (as-i64 (rd64 ks 200)) -5))
       (wr64 ks 24 0)
-      (ffi-memset (c-ht-addr 16) 0 4096)
+      (ffi-memset (c-ht-addr 13) 0 4096)
       (wr64 ks 160 nslots)
       (wr64 ks 144 0)
       (wr64 ks 152 0)
       (wr64 ks 80 0)
       (wr64 ks 72 0)
-      (c-leaf-vio-clr (c-ht-addr 16) 4376 1)
+      (c-leaf-vio-clr (c-ht-addr 13) 4376 1)
       (wr64 ks 112 0)
       t))
   ;; Bind mock release disk buffer and byte length directly in g_mc[22..23].
   (def ht-set-rel-disk ((ptr int) (sz i64)) -> bool !ffi
-    (let ((mc (c-ht-addr 2)))
+    (let ((mc (ensure-host-arena!)))
       (wr64 mc 176 ptr)
       (wr64 mc 184 sz)))
-  ;; Return address of 8 KiB mock floor disk buffer.
-  (def ht-floor-disk-ptr () -> int !ffi (c-ht-addr 3))
+  ;; Return address of 8 KiB mock floor disk buffer allocated in Pure Alien.
+  (def ht-floor-disk-ptr () -> int !ffi (rd64 (ensure-host-arena!) 192))
   ;; Populate AOSBI1 boot info in Pure Alien with the 32-byte kernel SHA-256 and install it.
   (def ht-set-boot-info ((ksha int)) -> bool !ffi
-    (let ((bi (c-ht-addr 4)))
+    (let ((bi (rd64 (ensure-host-arena!) 200)))
       (ffi-memset bi 0 56)
       (ffi-write-bytes bi 6 "AOSBI1")
       (wr32 bi 8 1)
       (wr64 bi 16 1)
       (ffi-memcpy (ffi-ptr-add bi 24) ksha 32)
-      (c-k-set-bi bi)
       t))
   ;; Configure mock blk_drv reply sector and error code directly in g_sctl.
   (def ht-set-blk-reply ((sec int) (err i64)) -> bool !ffi
-    (let ((sc (c-ht-addr 11)))
+    (let ((sc (host-files-buf 2)))
       (wr64 sc 16 sec)
       (wr32 sc 4 err)))
-  ;; Set one mock counter/injector directly in g_mc[0..17] or install C hook (18..20).
+  ;; Set one mock counter/injector in g_mc[0..17] or hook flag bits 0..2 in g_kstate._reserved (@200).
   (def ht-set-mock-ctrl ((which i64) (val int)) -> bool !ffi
     (if (and (fx>= which 0) (fx< which 18))
       (wr64 (c-ht-addr 2) (fx* which 8) (if (< val 0) (+ val 18446744073709551616) val))
-      (progn (c-ht-hook which (as-i64 val)) t)))
+      (let* ((ks (c-ht-addr 7))
+             (cur (as-i64 (rd64 ks 200)))
+             (bit (fxshl 1 (fx- which 18))))
+        (wr64 ks 200 (if (= val 0) (fxand cur (fxxor bit -1)) (fxor cur bit))))))
   ;; Invoke EL0 SVC syscall discarding x1/x2 outputs.
   (def ht-call-svc ((slot i64) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int)) -> int !ffi
     (ht-call-svc-ex slot nr a0 a1 a2 a3 0))
@@ -406,7 +502,7 @@
       (ht-call-svc-gen slot lgen nr a0 a1 a2 a3 out16)))
   ;; Invoke EL0 SVC syscall with explicit per-CPU loaded_gen directly via a64_handle_el0_sync.
   (def ht-call-svc-gen ((slot i64) (gen int) (nr i64) (a0 int) (a1 int) (a2 int) (a3 int) (out16 int)) -> int !ffi
-    (let ((pc (c-ht-addr 10))
+    (let ((pc (c-ht-addr 8))
           (tf (ffi-alloc-buf 272)))
       (wr32 pc 0 slot)
       (wr64 pc 8 gen)
@@ -424,11 +520,11 @@
              (ret (if (>= raw 9223372036854775808) (- raw 18446744073709551616) raw)))
         (ffi-free-buf tf 272)
         ret)))
-  ;; Read dual-mirror AOSFLR1 state into out32 (4 x u64) via direct a64_floor_read_dual call.
+  ;; Read dual-mirror AOSFLR1 state into out32 (4 x u64) via direct a64_s1_run(1, ...) call.
   (def ht-floor-read-dual ((out32 int)) -> i64 !ffi
     (let* ((fb (ffi-alloc-buf 24))
            (_ (ffi-memset fb 0 24))
-           (rc (c-k-flr-read fb)))
+           (rc (c-k-s1-run 1 0 fb)))
       (if (not (= out32 0))
         (progn
           (wr64 out32 0 (rd32 fb 0))
@@ -478,7 +574,7 @@
           (t t)))))
   ;; Read one kernel or host-mock global counter/state value in Pure Alien.
   (def ht-global-get ((which i64)) -> int !ffi
-    (let ((ks (c-ht-addr 9)))
+    (let ((ks (c-ht-addr 7)))
       (cond
         ((fx= which 0) (rd64 ks 64))
         ((fx= which 1) (rd64 ks 48))
@@ -489,11 +585,11 @@
         ((fx= which 6) (rd64 ks 16))
         ((fx= which 7) (rd64 ks 0))
         ((fx= which 8) (rd64 ks 8))
-        ((fx= which 9) (rd32 (c-ht-addr 8) 0))
-        ((fx= which 10) (rd32 (c-ht-addr 8) 4))
-        ((fx= which 11) (rd64 (c-ht-addr 8) 8))
-        ((fx= which 12) (rd64 (c-ht-addr 8) 16))
-        ((fx= which 13) (rd64 (c-ht-addr 8) 24))
+        ((fx= which 9) (rd32 (c-ht-addr 6) 0))
+        ((fx= which 10) (rd32 (c-ht-addr 6) 4))
+        ((fx= which 11) (rd64 (c-ht-addr 6) 8))
+        ((fx= which 12) (rd64 (c-ht-addr 6) 16))
+        ((fx= which 13) (rd64 (c-ht-addr 6) 24))
         ((fx= which 14) (count-active-doms 0 0))
         ((fx= which 15) (rd64 ks 144))
         ((fx= which 16) (rd64 (c-ht-addr 2) 72))
@@ -507,9 +603,12 @@
         ((fx= which 24) (rd64 (c-ht-addr 2) 104))
         ((fx= which 25) (rd64 (c-ht-addr 2) 136))
         (t 0))))
-  ;; Check seeded capability permission on g_doms[slot] via direct a64_cap_permit call.
+  ;; Check seeded capability permission on g_doms[slot] directly via aos_a64_cap_permit_locked.
   (def ht-cap-permit ((slot i64) (ch int) (obj i64) (perm i64)) -> i64 !ffi
-    (if (and (fx>= slot 0) (fx< slot 16)) (c-k-cap-perm (dom-ptr slot) ch obj perm) 0))
+    (if (and (fx>= slot 0) (fx< slot 16))
+      (c-leaf-cap-perm (c-ht-addr 7) 208 (dom-ptr slot) 1304 (as-i64 ch)
+                       (fxor (fxand obj 4294967295) (fxshl perm 32)))
+      0))
   ;; Classify L3 PTE state for VA in g_doms[slot] via a64_mmu_pte_op(l3, 2, va, ...).
   (def ht-mmu-classify ((slot i64) (va int)) -> i64 !ffi
     (if (and (fx>= slot 0) (fx< slot 16))
@@ -519,7 +618,7 @@
   ;; Acquire g_kstate.sched_lock and run aos_a64_cut1_end_locked directly from Pure Alien.
   (def ht-cut1-end ((slot i64) (gen int)) -> i64 !ffi
     (if (or (fx< slot 0) (fx>= slot 16)) -1
-      (let ((ks (c-ht-addr 9)))
+      (let ((ks (c-ht-addr 7)))
         (wr64 ks 0 1)
         (let ((rc (c-leaf-cut1 ks 208 (c-ht-addr 0) 20864 slot (as-i64 gen))))
           (wr64 ks 0 0)
@@ -527,7 +626,7 @@
   ;; Trigger EL0 Data Abort on slot and return 1 when ELR targets idle trampoline, writing SPSR to ospsr.
   (def ht-el0-fault-redirect ((slot i64) (gen int) (ospsr int)) -> i64 !ffi
     (if (or (fx< slot 0) (fx>= slot 16)) 0
-      (let ((pc (c-ht-addr 10))
+      (let ((pc (c-ht-addr 8))
             (d (dom-ptr slot))
             (ftf (ffi-alloc-buf 272)))
         (wr32 pc 0 slot)
@@ -537,13 +636,13 @@
         (ffi-memset ftf 0 272)
         (c-k-el0-sync ftf 2415919104)
         (if (not (= ospsr 0)) (wr64 ospsr 0 (rd64 ftf 264)) nil)
-        (let ((ok (if (= (rd64 ftf 256) (c-ht-addr 12)) 1 0)))
+        (let ((ok (if (= (rd64 ftf 256) (c-ht-addr 9)) 1 0)))
           (ffi-free-buf ftf 272)
           ok))))
   ;; Exercise lock-free re-entrant a64_el1_fatal_fault across CPU 0 and CPU 2 while spinlocks are held.
   (def ht-fatal-fault-reentrant ((e0 int) (f0 int) (r0 int) (e2 int) (f2 int) (r2 int)) -> bool !ffi
     (let ((mc (c-ht-addr 2))
-          (ks (c-ht-addr 9)))
+          (ks (c-ht-addr 7)))
       (wr64 mc 72 0)
       (wr64 mc 80 0)
       (wr64 ks 128 0)
@@ -558,9 +657,15 @@
       (wr64 ks 8 0)
       (wr64 ks 16 0)
       t))
+  ;; Poison g_snaps[0] with a bogus dom_id=99 entry to verify Stage-1 scrubs stale snapshots.
+  (def ht-poison-snaps () -> bool !ffi
+    (let ((snaps (c-ht-addr 10)))
+      (wr64 snaps 0 425201762305)
+      (wr64 snaps 8 4096)
+      t))
   ;; Retrieve Stage-1 verified EL0 snapshot (ptr, len) into out16 directly via aos_a64_snap_find.
   (def ht-get-snapshot ((dom i64) (out16 int)) -> i64 !ffi
-    (let* ((snaps (c-ht-addr 13))
+    (let* ((snaps (c-ht-addr 10))
            (idx (c-leaf-snap-find snaps 1048640 dom)))
       (if (fx< idx 0) 0
         (let ((base (ffi-ptr-add snaps (fx* idx 262160))))
@@ -569,13 +674,13 @@
             nil)
           1))))
   ;; Return address of kernel a64_pq_scratch buffer.
-  (def ht-pq-scratch-ptr () -> int !ffi (c-ht-addr 5))
+  (def ht-pq-scratch-ptr () -> int !ffi (c-ht-addr 3))
   ;; Return byte size of kernel a64_pq_scratch buffer (_Static_assert == 65536).
   (def ht-pq-scratch-sz () -> i64 65536)
   ;; Return address of pinned ML-DSA-65 release public key.
-  (def ht-ml-pk-ptr () -> int !ffi (c-ht-addr 6))
+  (def ht-ml-pk-ptr () -> int !ffi (c-ht-addr 4))
   ;; Return address of pinned platform role key_id.
-  (def ht-plat-key-id-ptr () -> int !ffi (c-ht-addr 7))
+  (def ht-plat-key-id-ptr () -> int !ffi (c-ht-addr 5))
   ;; Compute next SigBlock key_id ordinal directly via aos_a64_sigblk_next_ord leaf.
   (def ht-sigblk-next-ordinal ((sb int) (idx i64) (prev int)) -> int !ffi
     (if (= sb 0) 0 (c-sb-ord sb (fx+ 1 (fx* (fx+ idx 1) 3405)) idx (as-i64 prev))))

@@ -1,0 +1,96 @@
+;;; AlienOS Capstone V2.1 Ring-0 TPM 2.0 Wave-23C Wrapper Leaves (capstone_tpm4_leaves.aln).
+;;; Combined with capstone_tpm{,2,3}_leaves.aln via xa-tpm4-all-emit into .alien.kern and linked
+;;; into k_ktpm.o / k_ktpm_test.o; verified --strict-unpriv on x86-64 and AArch64.
+
+;; Wave-23C TPM driver wrapper normalizing CRB poll post-cleanup and fresh/simple/stage1 state sync.
+(def xa-tpm4-src ()
+  '(;; Runs ktpm2_crb_step(mmio, io, now_ns), resets last_rc for cmd tx, scrubs fresh, and syncs frozen@io[8120].
+    ;; Returns >0 (pause count), or <=0 (CRB done/err, stored at io[8008] and frozen flag at io[7952]).
+    (def ktpm4_crb_poll ((mmio (slice u8 mut)) (io (slice u8 mut)) (fctx (slice u8 mut))) -> i64
+      (if (or (< (len mmio) 4096) (< (len io) 8160) (< (len fctx) 1024)) (return -119))
+      (if (= (load-u64 io 7936) 2) (put-u32! io 8128 0))
+      (let ((r i64 (call-leaf ktpm2_crb_step mmio io (load-u64 io 8024))) (_ i64 0))
+        (if (> r 0) (return r))
+        (if (or (= (load-u64 io 7936) 0) (!= (load-u64 io 7968) 0))
+          (set! _ (call-leaf ktpm2_fresh_prep_post fctx io 64)))
+        (put-u64! io 8008 r)
+        (put-u32! io 8120 (load-u64 io 7952))
+        (put-u64! io 8000 (bit-or (bit-and (load-u64 io 8000) -16842753)
+                                  (bit-or (shl (if (!= (load-u64 io 7952) 0) 1 0) 16)
+                                          (shl (if (= r 0) 1 0) 24))))
+        (return r)))
+
+    ;; Unified TPM util & FSM step driver:
+    ;;   len(b)==8160 && len(c)==1024: op@b[8136] 0..3=ktpm3_fsm_step+pub sync, 10=stage1 pub sync+scrub
+    ;;   len(a)==2048 && len(b)==1024 && len(c)==1024: ktpm3_s1_finish
+    ;;   len(c)==1024: hkdf(a,b->c[0..32))
+    ;;   else: zero a.
+    (def ktpm4_util ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+      (let ((la i64 (len a)) (lb i64 (len b)) (lc i64 (len c)) (_ i64 0))
+        (if (and (= lb 8160) (= lc 1024))
+          (let ((m i64 (load-u64 b 8136)))
+            (if (= m 10)
+              (let ((rc i64 (load-u64 b 8152)))
+                (if (!= rc 0)
+                  (progn
+                    (put-u32! b 8124 (load-u64 a 1952))
+                    (if (!= (load-u64 a 1960) 0) (set! _ (call-leaf tpm_zero_range b 8032 64)))
+                    (return rc)))
+                (put-u64! b 8096 (load-u64 a 0))
+                (put-u64! b 8104 (load-u64 a 8))
+                (put-u32! b 8124 (load-u64 a 16))
+                (set! _ (call-leaf tpm_copy_range b c (shl 8032 24) 64))
+                (set! _ (call-leaf tpm_zero_range c 0 64))
+                (return 0)))
+            (if (= m 11) (return (call-leaf ktpm_leaf_build_cmd_hmac b a c)))
+            (if (= (load-u64 b 8144) 0)
+              (let ((frz i64 (if (!= (load-u32 b 8120) 0) 1 0)))
+                (put-u64! b 8144 1)
+                (put-u64! b 8000 (bit-or m (shl frz 16)))
+                (if (= m 1)
+                  (progn
+                    (put-u64! a 144 (load-u64 b 8112))
+                    (put-u64! b 8016 (bit-or (load-u64 b 8152) (if (!= frz 0) 32 0)))))))
+            (let ((act i64 (call-leaf ktpm3_fsm_step a b c)))
+              (if (> act 0) (return act))
+              (put-u64! b 8144 0)
+              (if (= m 0)
+                (progn (put-u64! a 1976 (if (= act 0) 1 0)) (return 0)))
+              (if (= m 1)
+                (progn
+                  (put-u32! b 8120 (load-u32 a 160))
+                  (put-u64! b 8112 (load-u64 a 144))
+                  (put-u32! b 8128 (load-u32 a 168))
+                  (put-u32! b 8132 (load-u32 a 200))
+                  (put-u64! b 8152 (if (= act 0) 0 (load-u64 a 208)))
+                  (return 0)))
+              (if (= m 3)
+                (progn
+                  (if (= act 0) (put-u64! b 8112 (+ (load-u64 b 8112) 1)))
+                  (put-u64! b 8152 (if (= act 0) 0 -119))
+                  (return 0)))
+              (put-u64! b 8152 (if (= act 0) 0 (load-u64 a 16)))
+              (return 0))))
+        (if (and (= la 3968) (= lb 96) (= lc 1024))
+          (return (call-leaf ktpm_leaf_verify_rsp_hmac a b c)))
+        (if (and (= la 32) (= lb 64) (= lc 1024))
+          (return (call-leaf ktpm_leaf_pcr_expected a b c)))
+        (if (and (= la 2048) (= lb 1024) (= lc 1024))
+          (return (call-leaf ktpm3_s1_finish a b c)))
+        (if (= lc 1024)
+          (let ((r i64 (call-leaf ktpm_leaf_hkdf_sha256 a b c)))
+            (if (!= r 0) (set! _ (call-leaf tpm_zero_range c 0 32)))
+            (return r)))
+        (return (call-leaf tpm_zero_range a 0 la))))))
+
+;; Emits combined Ring-0 TPM 2.0 leaf blob (capstone_tpm + tpm2 + tpm3 + tpm4).
+(def xa-tpm4-all-emit (raw wrapper dump) !fs-rw
+  (xa-os-emit-leaf-blob
+    (xa-air-rt-s-expand-mod (append (xa-tpm-mod-src) (xa-tpm2-src) (xa-tpm3-src) (xa-tpm4-src)))
+    "capstone_tpm_leaves" ".alien.kern" raw wrapper dump))
+
+;; Emits combined Ring-0 TPM 2.0 AArch64 MIR dump for dual-arch --strict-unpriv verification.
+(def xa-tpm4-all-emit-a64-dump (out) (!fs-rw !jit !io !try)
+  (xa-os-emit-leaf-a64-dump
+    (xa-air-rt-s-expand-mod (append (xa-tpm-mod-src) (xa-tpm2-src) (xa-tpm3-src) (xa-tpm4-src)))
+    out))

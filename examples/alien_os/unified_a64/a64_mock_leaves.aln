@@ -46,6 +46,27 @@
           (return rep))))
     (return 0)))
 
+;; Resolves MC_SWAP, records (eff, op, sec, len) in mc[144..175], and writes selected
+;; (disk_ptr, disk_len) to mc[240..255] for host_test_a64_shim.c mock_blk_xfer.
+(def aos_a64_mock_blk_prep ((mc (slice u8 mut)) (slot_op i64) (sec i64) (blen i64)) -> i64
+  (if (< (len mc) 256) (return -1))
+  (let* ((slot i64 (bit-and slot_op 4294967295))
+         (op i64 (shr slot_op 32))
+         (sw i64 (load-u64 mc 64))
+         (eff i64 (if (and (!= sw 0) (or (= slot 0) (= slot 2))) (if (= slot 0) 2 0) slot)))
+    (put-u64! mc 144 eff)
+    (put-u64! mc 152 op)
+    (put-u64! mc 160 sec)
+    (put-u64! mc 168 blen)
+    (if (= eff 2)
+      (let ((fp i64 (load-u64 mc 192)))
+        (put-u64! mc 240 fp)
+        (put-u64! mc 248 (if (!= fp 0) 8192 0)))
+      (let ((rp i64 (load-u64 mc 176)))
+        (put-u64! mc 240 rp)
+        (put-u64! mc 248 (if (!= rp 0) (load-u64 mc 184) 0))))
+    (return 0)))
+
 ;; Host mock VirtIO block transfer for host_test_a64_shim.c (mc[176]: g_mc[0..17] + args@144).
 ;; Returns 0 ok, 1 ok-and-run-floor-flush-hook, or negative mock error (-1/-3/ffail).
 (def aos_a64_mock_blk_xfer ((mc (slice u8 mut)) (disk (slice u8 mut)) (buf (slice u8 mut))) -> i64

@@ -7,6 +7,7 @@
           kvm-create-and-start)
 
   (import kvm_unified_host :as host)
+  (import kvm_unified_vmm_exec :as vexec)
 
   (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
   (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
@@ -34,7 +35,6 @@
     ((vr c-ptr) (vl i64) (ram c-ptr) (rl i64) (ic c-ptr) (il i64)) -> i64)
   (extern-c c-vmm2-attach-init "vmm2_attach_init"
     ((ctrl c-ptr) (cl i64) (att c-ptr) (al i64) (has-ppm i64)) -> i64)
-  (extern-c c-vm-bind "ku_vm_bind" ((att c-ptr) (ctrl c-ptr)) -> i32)
   (extern-c c-sync-ptr "ku_sync_ptr" ((kind i32) (idx i32)) -> c-ptr)
   (extern-c c-mtx-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
   (extern-c c-cond-init "pthread_cond_init" ((c c-ptr) (attr c-ptr)) -> i32)
@@ -244,31 +244,30 @@
         (if (fx< k 4) (c-cond-init (c-sync-ptr 1 k) 0) 0)
         (init-sync-objs (fx+ k 1)))))
 
-  ;; Spawn vCPU pthreads 0..ncpu-1; returns t on success.
-  (def- spawn-vcpus ((i i64) (ncpu i64) (vfn int)) -> bool !ffi
+  ;; Spawn vCPU pthreads 0..ncpu-1 (tags 16..16+ncpu-1); returns t on success.
+  (def- spawn-vcpus ((i i64) (ncpu i64) (tfn int)) -> bool !ffi
     (cond
       ((fx>= i ncpu) t)
-      ((fx= (c-th-create (c-sync-ptr 4 i) 0 vfn i) 0)
-       (spawn-vcpus (fx+ i 1) ncpu vfn))
+      ((fx= (c-th-create (c-sync-ptr 4 i) 0 tfn (fx+ 16 i)) 0)
+       (spawn-vcpus (fx+ i 1) ncpu tfn))
       (t nil)))
 
-  ;; Bind VmAttach + VmmMem in C, initialize pthread sync primitives, and spawn worker + vCPU threads.
+  ;; Bind VmAttach + VmmMem, initialize pthread sync primitives, and spawn worker + vCPU threads.
   (def- attach-and-spawn ((att int) (ctrl int)) -> i64 (!io !ffi)
     (ffi-write-u64 ctrl 2400 (sys-time-ns))
-    (if (not (fx= (c-vm-bind att ctrl) 0))
+    (if (not (fx= (vexec/vm-bind att ctrl) 0))
       1
       (let ((ncpu (ffi-read-i32 att 8))
             (disk-fd (ffi-read-i32 att 20))
             (cap (ffi-read-i32 ctrl 28))
-            (wfn (c-sync-ptr 6 0))
-            (vfn (c-sync-ptr 6 1)))
+            (tfn (c-sync-ptr 6 0)))
         (init-sync-objs 0)
         (if (fx>= disk-fd 0) (c-cond-init (c-sync-ptr 2 0) 0) 0)
-        (if (or (and (fx>= disk-fd 0) (not (fx= (c-th-create (c-sync-ptr 5 0) 0 wfn 1) 0)))
-                (not (fx= (c-th-create (c-sync-ptr 5 1) 0 wfn 3) 0))
-                (and (not (fx= cap 0)) (not (fx= (c-th-create (c-sync-ptr 5 2) 0 wfn 5) 0)))
+        (if (or (and (fx>= disk-fd 0) (not (fx= (c-th-create (c-sync-ptr 5 0) 0 tfn 1) 0)))
+                (not (fx= (c-th-create (c-sync-ptr 5 1) 0 tfn 3) 0))
+                (and (not (fx= cap 0)) (not (fx= (c-th-create (c-sync-ptr 5 2) 0 tfn 5) 0)))
                 (not (fx= (c-bar-init (c-sync-ptr 3 0) 0 (fx+ ncpu 1)) 0))
-                (not (spawn-vcpus 0 ncpu vfn)))
+                (not (spawn-vcpus 0 ncpu tfn)))
           (progn (print-err "kvm_unified: vmm_spawn failed") 1)
           (progn (c-bar-wait (c-sync-ptr 3 0)) 0)))))
 

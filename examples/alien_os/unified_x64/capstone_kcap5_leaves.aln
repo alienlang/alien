@@ -43,6 +43,8 @@
     ;; 106: floor_exec(mmio,kcs,f); 107: sys_route(doms,st,f,percpu); 108: find_live(doms,st,did);
     ;; 109: read f regs; 110: free ticket+bump ep; 111: clear doms[s].used; 112: snap frame read.
     (def kcap5_misc_op ((a (slice u8 mut)) (b (slice u8 mut)) (c (slice u8 mut))) -> i64
+      (if (and (= (len a) 1024) (= (len b) 3584) (= (len c) 2560))
+        (return (call-leaf kcap2_stage1_reset_tables a b c)))
       (if (< (len c) 8) (return -1))
       (let ((op i64 (load-u64 c (- (len c) 8))))
         (if (< op 100) (return (call-leaf kcap4_misc_op a b c)))
