@@ -143,7 +143,7 @@
                  (print-err (cat "[FAIL] build_android_so: rename failed for " out-so))
                  1)))))))))
 
-;; Compile Alien objects, C core/SIMD/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
+;; Compile Alien objects, C core/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
 (def- build-in-workdir ((root str) (wd str) (ndk-clang str) (profile str) (api str)
                         (with-seal bool) (out-so str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
@@ -156,7 +156,6 @@
          (eng-obj (sh/path-join wd "adm_engine.o"))
          (hc-obj (sh/path-join wd "adm_host_codec.o"))
          (seal-obj (sh/path-join wd "adm_seal.o"))
-         (crc-obj (sh/path-join wd "adm_crc32c_simd.o"))
          (sp-obj (sh/path-join wd "adm_store_posix.o"))
          (core-obj (sh/path-join wd "adm_core.o"))
          (jni-obj (sh/path-join wd "adm_jni.o"))
@@ -182,26 +181,22 @@
                         "-Wpedantic" "-fvisibility=hidden" (cat "-I" core-dir)))
          (cflags (if with-seal (append base-cf (list "-DADM_HAS_SEAL")) base-cf))
          (r4 (if (fx= r3 0)
-               (run-step "compile adm_crc32c_simd.c"
-                 (append cflags (list "-c" (sh/path-join core-dir "adm_crc32c_simd.c") "-o" crc-obj)))
-               r3))
-         (r5 (if (fx= r4 0)
                (run-step "compile adm_store_posix.c"
                  (append cflags (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-obj)))
-               r4))
-         (r6 (if (fx= r5 0)
+               r3))
+         (r5 (if (fx= r4 0)
                (run-step "compile adm_core.c"
                  (append cflags (list "-c" (sh/path-join core-dir "adm_core.c") "-o" core-obj)))
-               r5))
-         (r7 (if (fx= r6 0)
+               r4))
+         (r6 (if (fx= r5 0)
                (run-step "compile adm_jni.c"
                  (append cflags (list "-c" (sh/path-join android-dir "adm_jni.c") "-o" jni-obj)))
-               r6)))
-    (if (not (fx= r7 0))
-      r7
+               r5)))
+    (if (not (fx= r6 0))
+      r6
       (let ((objs (append (list eng-obj hc-obj)
                           (append (if with-seal (list seal-obj) nil)
-                                  (list crc-obj sp-obj core-obj jni-obj)))))
+                                  (list sp-obj core-obj jni-obj)))))
         (link-android-so wd ndk-clang profile api with-seal out-so objs)))))
 
 ;; CLI entrypoint: validate flags, preflight Android NDK and repo tools, then build libaliendb_mobile.so.
