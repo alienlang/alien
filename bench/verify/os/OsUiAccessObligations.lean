@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiAccessObligations: independent elaborated statement-type obligations for the desktop safety theorems
   U0..U16 of OsUiAccessSafety and all 34 Appendix D witnesses (UW1..UW11). Each obligation restates the

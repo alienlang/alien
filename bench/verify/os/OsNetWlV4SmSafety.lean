@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Protocol-level wireless v4 multi-peripheral BLE, vault bond, and failover state-machine specs (WSM4_1..WSM4_10); extracted runtime constant/helper correspondence is proved in OsNetWlV4SmExtractionProofs.lean.
 /-
   OsNetWlV4SmSafety: Init-only Lean 4.36.0 stateful transition proofs (WSM4_1..WSM4_10)
   for AlienOS Wireless Networking v4:
@@ -641,3 +643,14 @@ theorem WSM4_10_unauth_backup_non_escalation (b : FailoverBroker) (zone tlsMode 
     exact ⟨h1, h2, h3, h4, h5, h6⟩
 
 end OsNetWlV4SmSafety
+
+#print axioms OsNetWlV4SmSafety.WSM4_1_zero_stale_out_and_no_early_realloc
+#print axioms OsNetWlV4SmSafety.WSM4_2_path1_holds_slot_and_cmd_status_incarnation
+#print axioms OsNetWlV4SmSafety.WSM4_3_path2_4slot_preclose_and_reset_ack_required
+#print axioms OsNetWlV4SmSafety.WSM4_4_usb_drain_token_single_use_and_attempt_bound
+#print axioms OsNetWlV4SmSafety.WSM4_5_save_then_queued_revoke_preserves_confirmed_save
+#print axioms OsNetWlV4SmSafety.WSM4_6_sticky_uncertain_lockout_and_revoke_commit
+#print axioms OsNetWlV4SmSafety.WSM4_7_vault_lock_cut_and_cold_boot
+#print axioms OsNetWlV4SmSafety.WSM4_8_caseA_switch_fences_departing_flows
+#print axioms OsNetWlV4SmSafety.WSM4_9_caseB1_and_caseB2_revalidation
+#print axioms OsNetWlV4SmSafety.WSM4_10_unauth_backup_non_escalation

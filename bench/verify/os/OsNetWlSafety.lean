@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetWlSafety: universal Lean 4 safety theorems (WL1..WL12 + WL5 first-accept companions)
   of the AlienOS Wireless decision kernel, proved directly over the `_typed` companions of

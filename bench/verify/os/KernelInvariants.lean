@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Abstract whole-kernel inductive safety, partition isolation, and runtime invariant specs (T3, T15..T38) over AlienOSModel.
 /-
   KernelInvariants.lean -- Machine-Checked Proofs for T3 (Capability-Mediated Non-Escalation,
   Partition Integrity & Domain Isolation) and Master Inductive Layer-0 Microkernel Safety

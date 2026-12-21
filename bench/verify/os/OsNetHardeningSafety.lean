@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Protocol-level QUIC OOO reassembly, HPACK Huffman/header/dynamic-table, and SYN-cookie state-machine specs (NH1..NH18); extracted runtime constant/helper correspondence is proved in OsNetHardeningExtractionProofs.lean.
 /-
   OsNetHardeningSafety: Init-only Lean 4.36.0 universal safety proofs (NH1..NH18) for
   AlienNet post-v3 security hardening and pure RFC codecs:

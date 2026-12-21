@@ -3771,17 +3771,63 @@
     (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/OsNetBrowserTabExtracted.lean"
          "lib/browser/net_tab_access.aln" (rv-os-net-browser-tab-access-roots))
     (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/OsNetBrowserTabSafety.lean" nil nil)
+    (vec "OsNetHardeningExtracted" 'extracted "bench/verify/os_net_extract/OsNetHardeningExtracted.lean"
+         "lib/os_net_quic_reasm.aln,lib/os_net_h2.aln,lib/os_net_tcp_srv.aln,lib/os_net_tcp_srv_access.aln"
+         (cat "quic-reasm-max-segs,os-net-quic-compute-pto-from-rtt,"
+              "h2-max-header-table-size,h2-max-header-list-size,h2-max-headers,"
+              "hpack-entry-size,os-net-h2-hpack-dyn-new,"
+              "srv-cookie-rotate-ms,srv-max-consumed-cookies")
+         (list "  (def QUIC-REASM-MAX-SEGS " "  (def os-net-quic-compute-pto-from-rtt "
+               "  (def H2-MAX-HEADER-TABLE-SIZE " "  (def H2-MAX-HEADER-LIST-SIZE " "  (def H2-MAX-HEADERS "
+               "  (struct H2DynTable" "  (def- hpack-entry-size " "  (def os-net-h2-hpack-dyn-new "
+               "  (def SRV-COOKIE-ROTATE-MS " "  (def SRV-MAX-CONSUMED-COOKIES "))
     (vec "OsNetHardeningSafety" 'proof "bench/verify/os/OsNetHardeningSafety.lean" nil nil)
+    (vec "OsNetHardeningExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetHardeningExtractionProofs.lean" nil nil)
     (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
     (vec "OsNetWlObligations" 'proof "bench/verify/os/OsNetWlObligations.lean" nil nil)
+    (vec "OsNetWlSmExtracted" 'extracted "bench/verify/os_net_extract/OsNetWlSmExtracted.lean"
+         "lib/os_net_wl_abi.aln,lib/os_net_wpan.aln"
+         (cat "wl-radio-active,wl-radio-rfkill-reserved,wl-radio-requalifying,wl-radio-dead,"
+              "wl-pub-seq-max,wl-gate-epoch-max,wl-pending-closes-max,wl-handle-epoch-max,wl-tx-gate-epoch-max,"
+              "wl-pub-word-exhausted-p,wl-radio-state-project,wl-ble-handle-encrypted-p,wl-ble-live-sec-gen,"
+              "wpan-tx-fc-max,wpan-rx-fc-max,wpan-tx-block-stride")
+         (list "  (def WL-RADIO-ACTIVE " "  (def WL-RADIO-RFKILL-RESERVED "
+               "  (def WL-RADIO-REQUALIFYING " "  (def WL-RADIO-DEAD "
+               "  (def WL-PUB-SEQ-MAX " "  (def WL-GATE-EPOCH-MAX " "  (def WL-PENDING-CLOSES-MAX "
+               "  (def WL-HANDLE-EPOCH-MAX " "  (def WL-TX-GATE-EPOCH-MAX "
+               "  (struct ScanPubCommit" "  (struct RadioGateWord" "  (struct BleHandleWord"
+               "  (def wl-pub-word-exhausted-p " "  (def wl-radio-state-project "
+               "  (def wl-ble-handle-encrypted-p " "  (def wl-ble-live-sec-gen "
+               "  (def WPAN-TX-FC-MAX " "  (def WPAN-RX-FC-MAX " "  (def WPAN-TX-BLOCK-STRIDE "))
     (vec "OsNetWlSmSafety" 'proof "bench/verify/os/OsNetWlSmSafety.lean" nil nil)
+    (vec "OsNetWlSmExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean" nil nil)
     (vec "AlienOsWlCert" 'proof "bench/verify/os/AlienOsWlCert.lean" nil nil)
     (vec "OsNetWlV4Extracted" 'extracted "bench/verify/os/OsNetWlV4Extracted.lean" "lib/os_net_wl_v4_access.aln"
          (rv-os-net-wl-v4-access-roots))
     (vec "OsNetWlV4Safety" 'proof "bench/verify/os/OsNetWlV4Safety.lean" nil nil)
+    (vec "OsNetWlV4SmExtracted" 'extracted "bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean"
+         "lib/os_net_wl_abi_v4.aln,lib/os_net_ble_v4.aln,lib/os_net_wl_failover.aln"
+         (cat "aoswl1-version-v2,max-ble-conns-v4,vlt-kind-os-ble-bond,"
+              "ble-v4-slot-free,ble-v4-slot-active,ble-v4-slot-retiring,"
+              "vlt-lock-unlocked,vlt-lock-locking,vlt-lock-locked,vlt-lock-terminal,"
+              "bond-owner-none,bond-owner-save,bond-owner-revoke,"
+              "bond-dur-empty,bond-dur-active,bond-dur-revoked,"
+              "fo-ifc-up,fo-ifc-fencing,fo-ifc-down,fo-ifc-starting,fo-ifc-dead,"
+              "valid-transition-p,compute-active-id,ctx-is-unauth-p")
+         (list "  (def AOSWL1-VERSION-V2 " "  (def MAX-BLE-CONNS-V4 " "  (def VLT-KIND-OS-BLE-BOND "
+               "  (def BLE-V4-SLOT-FREE " "  (def BLE-V4-SLOT-ACTIVE " "  (def BLE-V4-SLOT-RETIRING "
+               "  (def VLT-LOCK-UNLOCKED " "  (def VLT-LOCK-LOCKING "
+               "  (def VLT-LOCK-LOCKED " "  (def VLT-LOCK-TERMINAL "
+               "  (def BOND-OWNER-NONE " "  (def BOND-OWNER-SAVE " "  (def BOND-OWNER-REVOKE "
+               "  (def BOND-DUR-EMPTY " "  (def BOND-DUR-ACTIVE " "  (def BOND-DUR-REVOKED "
+               "  (def FO-IFC-UP " "  (def FO-IFC-FENCING " "  (def FO-IFC-DOWN "
+               "  (def FO-IFC-STARTING " "  (def FO-IFC-DEAD "
+               "  (struct DualStackIfcCtx"
+               "  (def- valid-transition-p " "  (def- compute-active-id " "  (def- ctx-is-unauth-p "))
     (vec "OsNetWlV4SmSafety" 'proof "bench/verify/os/OsNetWlV4SmSafety.lean" nil nil)
+    (vec "OsNetWlV4SmExtractionProofs" 'proof "bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean" nil nil)
     (vec "OsNetWlV4CompExtracted" 'extracted "bench/verify/os/OsNetWlV4CompExtracted.lean" "lib/os_whole_wl_v4_access.aln"
          (rv-os-net-wl-v4-comp-roots))
     (vec "OsNetWlV4CompSafety" 'proof "bench/verify/os/OsNetWlV4CompSafety.lean" nil nil)
@@ -10676,15 +10722,24 @@
     ((equal label "OsNetH3Safety.lean") (list "Init" "AlienPrelude" "OsNetH3Extracted"))
     ((equal label "OsNetBrowserTabExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetBrowserTabSafety.lean") (list "Init" "AlienPrelude" "OsNetBrowserTabExtracted"))
+    ((equal label "OsNetHardeningExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetHardeningSafety.lean") (list "Init"))
+    ((equal label "OsNetHardeningExtractionProofs.lean")
+     (list "Init" "AlienPrelude" "OsNetHardeningExtracted" "OsNetHardeningSafety"))
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
+    ((equal label "OsNetWlSmExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSmSafety.lean") (list "Init"))
+    ((equal label "OsNetWlSmExtractionProofs.lean")
+     (list "Init" "AlienPrelude" "OsNetWlSmExtracted" "OsNetWlSmSafety"))
     ((equal label "AlienOsWlCert.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlV4Extracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlV4Safety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlV4Extracted"))
+    ((equal label "OsNetWlV4SmExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlV4SmSafety.lean") (list "Init"))
+    ((equal label "OsNetWlV4SmExtractionProofs.lean")
+     (list "Init" "AlienPrelude" "OsNetWlV4SmExtracted" "OsNetWlV4SmSafety"))
     ((equal label "OsNetWlV4CompExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlV4CompSafety.lean") (list "Init" "AlienPrelude" "OsNetWlV4CompExtracted"))
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
@@ -12162,6 +12217,24 @@
     ((equal label "GameProofs.lean") (rv-game-required-theorems))
     ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
     ((equal label "DbMobileExtractedProof.lean") (rv-db-mobile-extracted-required-theorems))
+    ((equal label "OsNetHardeningExtractionProofs.lean")
+     (rv-prefix-names "OsNetHardeningExtractionProofs."
+       (list "NHE1_extracted_constants_match_model"
+             "NHE2_extracted_hpack_entry_size_refines_model"
+             "NHE3_extracted_hpack_dyn_new_well_formed"
+             "NHE4_extracted_quic_pto_refines_model")))
+    ((equal label "OsNetWlSmExtractionProofs.lean")
+     (rv-prefix-names "OsNetWlSmExtractionProofs."
+       (list "WSME1_extracted_constants_match_model"
+             "WSME2_extracted_ble_handle_encrypted_exact"
+             "WSME3_extracted_ble_live_sec_gen_refines_model"
+             "WSME4_extracted_radio_state_project_partition")))
+    ((equal label "OsNetWlV4SmExtractionProofs.lean")
+     (rv-prefix-names "OsNetWlV4SmExtractionProofs."
+       (list "WSM4E1_extracted_constants_exact"
+             "WSM4E2_extracted_valid_transition_complete"
+             "WSM4E3_extracted_compute_active_id_refines_model"
+             "WSM4E4_extracted_ctx_is_unauth_exact")))
     ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
     ((equal label "ZstdFseHuffProof.lean")
      (rv-prefix-names "ZstdFseHuffProof."
@@ -12821,6 +12894,11 @@
           (cons 'ok roots)
           (cons 'err (cat mod ": missing manifest entry in " rel)))))))
 
+;; True when repo-relative Lean path p belongs to the AlienOS extraction set regenerated by --alienfs-extract.
+(def rv-os-extract-path-p (p)
+  (or (s/starts-with p "bench/verify/os/")
+      (s/starts-with p "bench/verify/os_net_extract/")))
+
 ;; Fails closed unless raw (the checked-in bytes of an 'extracted or 'prelude module) equals a fresh regeneration exactly.
 (def rv-crypto-regen-check (root entry raw work-dir) (!fs !exec !try)
   (let ((r (rv-crypto-regen root entry work-dir)))
@@ -12829,7 +12907,7 @@
       ((not (equal (cdr r) raw))
        (let ((cmd (cond
                     ((s/starts-with (at entry 2) "bench/verify/os/OsDev") "./bench/verify/run_verify.aln --alienhal-extract")
-                    ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
+                    ((rv-os-extract-path-p (at entry 2)) "./bench/verify/run_verify.aln --alienfs-extract")
                     ((s/starts-with (at entry 2) "bench/verify/media/") "./bench/verify/run_verify.aln --media-extract")
                     ((s/starts-with (at entry 2) "bench/verify/touch/") "./bench/verify/run_verify.aln --touch-extract")
                     ((s/starts-with (at entry 2) "bench/verify/touch_kit/") "./bench/verify/run_verify.aln --touch-kit-extract")
@@ -12867,15 +12945,18 @@
   (cond
     ((null entries) 0)
     ((or (not (rv-crypto-generated-p (at (car entries) 1)))
-         (if (equal pfx "")
-           (or (s/starts-with (at (car entries) 2) "bench/verify/os/")
-               (s/starts-with (at (car entries) 2) "bench/verify/media/")
-               (s/starts-with (at (car entries) 2) "bench/verify/db/")
-               (s/starts-with (at (car entries) 2) "bench/verify/db_mobile/")
-               (s/starts-with (at (car entries) 2) "bench/verify/zstd/")
-               (s/starts-with (at (car entries) 2) "bench/verify/touch_kit/")
-               (s/starts-with (at (car entries) 2) "bench/verify/alien_s/"))
-           (not (s/starts-with (at (car entries) 2) pfx))))
+       (cond
+         ((equal pfx "")
+          (or (rv-os-extract-path-p (at (car entries) 2))
+              (s/starts-with (at (car entries) 2) "bench/verify/media/")
+              (s/starts-with (at (car entries) 2) "bench/verify/db/")
+              (s/starts-with (at (car entries) 2) "bench/verify/db_mobile/")
+              (s/starts-with (at (car entries) 2) "bench/verify/zstd/")
+              (s/starts-with (at (car entries) 2) "bench/verify/touch_kit/")
+              (s/starts-with (at (car entries) 2) "bench/verify/alien_s/")))
+         ((equal pfx "bench/verify/os/")
+          (not (rv-os-extract-path-p (at (car entries) 2))))
+         (t (not (s/starts-with (at (car entries) 2) pfx)))))
      (rv-run-extract-prefix root (cdr entries) pfx))
     (t
      (let* ((entry (car entries))

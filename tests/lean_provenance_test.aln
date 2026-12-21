@@ -128,9 +128,9 @@
          (f0 (check-cmd "check-lean-pins --self-test passes (137/137)"
                (run-aln root root "bench/verify/check-lean-pins.aln" (list "--self-test")) 0 "137/137"))
          (f1 (fx+ f0 (if has-lean
-                       (check-cmd "check-lean-pins --all --require-lean passes on all 6 repo .pins (db_mobile + ml_mobile + Wave 7/8)"
-                         (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all" "--require-lean")) 0 "DbMobileProofs.pins")
-                       (check-cmd "check-lean-pins --all passes with [SKIP] on Lean-free host (6/6 .pins)"
+                       (check-cmd "check-lean-pins --all --require-lean passes on all 8 repo .pins (db_mobile + ml_mobile + os + touch + Wave 7/8)"
+                         (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all" "--require-lean")) 0 "AlienOSModel.pins")
+                       (check-cmd "check-lean-pins --all passes with [SKIP] on Lean-free host (8/8 .pins)"
                          (run-aln root root "bench/verify/check-lean-pins.aln" (list "--all")) 0 "[SKIP]"))))
          (tmp (sh/mktemp-dir "lean_pins_r5")))
     (if (null tmp)
@@ -234,9 +234,13 @@
                       (fx= prf (fx+ (fx+ (fx+ ext pin) dsn) ul))
                       (fx= ul (fx+ (fx+ lext lpin) lunp))
                       (fx= inv 0)
-                      (fx>= prf 200))))
-        (check "live PROVENANCE_AUDIT_JSON structural invariants hold (total==gen+neg+proofs, proofs>=200, invalid==0)"
-          ok (cat "tot=" (str tot) " gen=" (str gen) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))))
+                      (fx>= prf 200)))
+             (ratchet-ok (and (fx<= ul 127) (fx<= lunp 83) (fx>= ext 62)
+                              (fx>= (fx+ ext pin) 68) (fx>= (fx+ (fx+ ext pin) dsn) 83)))
+             (f0 (check "live PROVENANCE_AUDIT_JSON structural invariants hold (total==gen+neg+proofs, proofs>=200, invalid==0)"
+                   ok (cat "tot=" (str tot) " gen=" (str gen) " neg=" (str neg) " prf=" (str prf) " inv=" (str inv)))))
+        (fx+ f0 (check "OS/Vault/Browser/Mobile provenance ratchet ceilings hold (untagged<=127, unpinned<=83, ext>=62, ext+pin>=68, tagged>=83)"
+                  ratchet-ok (cat "ul=" (str ul) " lunp=" (str lunp) " ext=" (str ext) " pin=" (str pin) " dsn=" (str dsn))))))))
 
 ;; Verify exact counts on a fixed disposable /tmp fixture repository via lib/sjson.
 (def- verify-fixture-audit-exact ((stdout str)) -> i64 !io
