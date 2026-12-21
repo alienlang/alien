@@ -2642,6 +2642,473 @@
         '(("xjtbl_crc_sw" "xjta_crc_sw" "xjtd_crc_sw")
           ("xjtbl_crc_hw" "xjta_crc_hw" "xjtd_crc_hw"))))))
 
+;; Negative AArch64 `vec-base` shift-laundering & soundness seal suite (18 pins: `k2`, `k5`, `k8`, `k9`, `a64_exp1`,
+;; `a64_exp2b`, `a64_exp5` HOF fold/pfold, `a64_exp6` direct-`bl` TC shift, TC->TC shift, `stp-pre` / atomic `xav-i2`
+;; TC stores, tag-2/tag-4 shifted bases, unguarded `ldur-x +3`, CFG merge with shifted arm, `xba_df64_*`, and `dtv` pin).
+(def- xav-a64-vb-gd-sink () -> list
+  '((and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le")
+    (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le")
+    (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0)
+    (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+
+;; Build an AArch64 multi-function dump helper wrapping `(name insts)` pairs for `vec-base` seal negative pins.
+(def- xav-a64-vb-mdump ((fns list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil
+    (xav-a64-csp-lmap (lambda (p) (list (car p) 0 64 t (cdr p))) fns)))
+
+;; First batch (9 pins): `k2`, `a64_exp1` `rt_call_clo`, `k5` direct/indirect CS shift, `k8`/`a64_exp6`/TC->TC shift, `k9`, HOF `fold`.
+(def- xav-a64-neg-vb-seal-a () -> list
+  (let* ((err "forbidden store through static code/data label address")
+         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (snk (xav-a64-vb-gd-sink))
+         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
+         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
+         (f-id (cons "xfn_id" '((lbl "xfn_id") (ret))))
+         (f-sh (cons "xfn_sh" '((lbl "xfn_sh") (add-i 0 0 16) (ret))))
+         (f-cs (cons "xfn_cs" '((lbl "xfn_cs") (add-i 0 19 16) (ret))))
+         (f-tcs (cons "xfn_tcs" '((lbl "xfn_tcs") (add-i 1 0 16) (str-x 1 28 512) (movz 0 7 0) (ret))))
+         (f-tcs2 (cons "xfn_tcs2" '((lbl "xfn_tcs2") (ldr-x 1 28 512) (add-i 1 1 16) (str-x 1 28 512) (movz 0 7 0) (ret))))
+         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
+         (f-oc (cons "xfn_oc" (append '((lbl "xfn_oc") (stp-pre 29 30 31 -2) (mov-rr 29 31)) snk))))
+    (list
+      (list "a64-neg-vb-k2-ind-shift-ret" nil
+        (xav-a64-vb-mdump (list f-vb f-sh
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 9 "xclo_sh" 4) (adr-lbl-add 0 "xbx_df64_0" 5)
+                                       (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                                       (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
+                                       (ldur-x 16 9 4) (blr 16))))))
+        err)
+      (list "a64-neg-vb-exp1-callclo-staged" nil
+        (xav-a64-vb-mdump (list f-vb f-id
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (stur-x 3 29 -32)
+                                       (movz 3 7 0) (adr-lbl-add 0 "xclo_id" 4) (movz 1 1 0)
+                                       (sub-i 2 29 32) (bl "rt_call_clo"))))))
+        err)
+      (list "a64-neg-vb-k5-dir-cs-shift" nil
+        (xav-a64-vb-mdump (list f-cs
+          (cons "xfn_d" (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                  (stur-x 19 29 -16) (adr-lbl-add 19 "xbx_df64_0" 5) (bl "xfn_cs")
+                                  (ldur-x 19 29 -16)) snk))))
+        err)
+      (list "a64-neg-vb-exp2b-ind-cs-shift" nil
+        (xav-a64-vb-mdump (list f-vb f-cs
+          (cons "xfn_d" (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                  (stur-x 19 29 -16) (adr-lbl-add 19 "xbx_df64_0" 5)
+                                  (adr-lbl-add 9 "xclo_cs" 4) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                                  (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
+                                  (ldur-x 16 9 4) (blr 16) (ldur-x 19 29 -16)) snk))))
+        err)
+      (list "a64-neg-vb-k8-ind-tc-shift" nil
+        (xav-a64-vb-mdump (list f-vb f-tcs f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 9 "xclo_tcs" 4) (adr-lbl-add 0 "xbx_df64_0" 5)
+                                       (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                                       (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Le")
+                                       (ldur-x 16 9 4) (blr 16) (bl "xfn_tcr"))))))
+        err)
+      (list "a64-neg-vb-exp6-dir-tc-shift" nil
+        (xav-a64-vb-mdump (list f-tcs f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_tcs") (bl "xfn_tcr"))))))
+        err)
+      (list "a64-neg-vb-dir-tc-to-tc-shift" nil
+        (xav-a64-vb-mdump (list f-tcs2 f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (str-x 0 28 512)
+                                       (bl "xfn_tcs2") (bl "xfn_tcr"))))))
+        err)
+      (list "a64-neg-vb-k9-oc-loop-sh-gen" nil
+        (xav-a64-vb-mdump (list f-oc
+          (cons "xfn_d" '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                          (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (bl "xfn_oc")
+                          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_oc")
+      (list "a64-neg-vb-exp5-hof-map-fold" nil
+        (xav-a64-vb-mdump (list f-sh
+          (cons "xfn_hw" '((lbl "xfn_hw") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                           (adr-lbl-add 0 "xclo_sh" 4) (adr-lbl-add 1 "xbx_df64_0" 5) (movz 2 7 0)
+                           (bl "rt_b_map_fold") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((bl "xfn_hw"))))))
+        err))))
+
+;; Second batch (9 pins): HOF `pfold`, `stp-pre` r2 / `stp-off` r2 / 3-reg atomic `ldaddal-x` TC stores, tag-2/tag-4
+;; shifted bases, unguarded `ldur-x +3`, CFG diamond with shifted arm, `xba_df64_*` shifted, and `xbx_dtv_*` no-cleanse.
+(def- xav-a64-neg-vb-seal-b () -> list
+  (let* ((err "forbidden store through static code/data label address")
+         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (snk (xav-a64-vb-gd-sink))
+         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
+         (f-sh (cons "xfn_sh" '((lbl "xfn_sh") (add-i 0 0 16) (ret))))
+         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
+         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret)))))
+    (list
+      (list "a64-neg-vb-exp5-hof-pfold" nil
+        (xav-a64-vb-mdump (list f-sh
+          (cons "xfn_hw" '((lbl "xfn_hw") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                           (adr-lbl-add 0 "xclo_sh" 4) (adr-lbl-add 1 "xclo_sh" 4)
+                           (adr-lbl-add 2 "xbx_df64_0" 5) (movz 3 7 0)
+                           (bl "rt_b_pfold") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((bl "xfn_hw"))))))
+        err)
+      (list "a64-neg-vb-stppre-r2-tc" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((movz 1 7 0) (adr-lbl-add 2 "xbx_df64_0" 5) (add-i 2 2 16)
+                                       (stp-pre 1 2 28 8) (bl "xfn_tcr"))))))
+        "forbidden stp-pre writeback on non-sp base x28")
+      (list "a64-neg-vb-stpoff-r2-tc-shift" nil
+        (xav-a64-vb-mdump (list (cons "xfn_tcr2" '((lbl "xfn_tcr2") (ldr-x 0 28 520) (ret)))
+          (cons "xfn_d" (funcall mkd '((movz 1 7 0) (adr-lbl-add 2 "xbx_df64_0" 5) (add-i 2 2 16)
+                                       (add-i 3 28 512) (stp-off 1 2 3 0) (bl "xfn_tcr2"))))))
+        err)
+      (list "a64-neg-vb-atomic-ldaddal-rs-tc" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
+                                       (add-i 2 28 512) (ldaddal-x 1 0 2) (bl "xfn_tcr"))))))
+        "forbidden indexed/atomic store through frame/stack/TC base")
+      (list "a64-neg-vb-tag2-shifted" nil
+        (xav-a64-vb-mdump (list (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_db_0" 2) (add-i 0 0 16))))))
+        err)
+      (list "a64-neg-vb-tag4-shifted" nil
+        (xav-a64-vb-mdump (list f-vb (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xclo_vb" 4) (add-i 0 0 16))))))
+        err)
+      (list "a64-neg-vb-unguarded-ldur3" nil
+        (xav-a64-vb-mdump (list (cons "xfn_d"
+          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+            (adr-lbl-add 0 "xbx_df64_0" 5) (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0)
+            (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        err)
+      (list "a64-neg-vb-cfg-merge-shifted-arm" nil
+        (xav-a64-vb-mdump (list (cons "xfn_d"
+          (funcall mkd '((cbz 1 ".Ls") (adr-lbl-add 0 "xbx_df64_0" 5) (b ".Lj")
+                         (lbl ".Ls") (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (lbl ".Lj"))))))
+        err)
+      (list "a64-neg-vb-xba-df64-shifted" nil
+        (xav-a64-vb-mdump (list (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xba_df64_0" 5) (add-i 0 0 16))))))
+        err)
+      (list "a64-neg-vb-dtv-no-cleanse" nil
+        (xav-a64-vb-mdump (list (cons "xfn_d"
+          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+            (adr-lbl-add 0 "xbx_dtv_0" 5)
+            (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le")
+            (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le")
+            (movz 5 7 0) (str-x 5 0 0)
+            (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        err))))
+
+;; Third batch (8 pins): back-edge TC non-`vec-base` store, indirect TC `oc-ret`, 5 FP/SIMD TC store variants,
+;; and indirect TC-to-`x0` shift (`b55`) independent of `sv[8]` bit 40.
+(def- xav-a64-neg-vb-seal-c () -> list
+  (let* ((err "forbidden store through static code/data label address")
+         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)))
+         (snk (xav-a64-vb-gd-sink))
+         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
+         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
+         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
+         (f-tcr2 (cons "xfn_tcr2" '((lbl "xfn_tcr2") (ldr-x 0 28 520) (ret)))))
+    (list
+      ;; Back-edge loop body writes unshifted non-`vec-base` static addr to TC after header already called `xfn_tcr`.
+      (list "a64-neg-vb-loop-backedge-tc-nonvb" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_loop"
+            '((lbl "xfn_loop") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 512)
+              (lbl ".Lh") (bl "xfn_tcr") (cbz 1 ".Lx")
+              (adr-lbl 2 "xbx_df64_0") (str-x 2 28 512) (b ".Lh")
+              (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((bl "xfn_loop"))))))
+        err)
+      ;; Indirect call to address-taken `xfn_oc_tc` reading TC and returning `oc`-elided `(ldur-x 0 0 3)`.
+      (list "a64-neg-vb-ind-tc-oc-ret" nil
+        (xav-a64-vb-mdump (list f-vb
+          (cons "xfn_oc_tc"
+            '((lbl "xfn_oc_tc") (ldr-x 0 28 512)
+              (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
+              (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
+              (ldur-x 0 0 3) (ret)
+              (lbl ".Lz") (movz 0 7 0) (ret)))
+          (cons "xfn_mk"
+            '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (adr-lbl 0 "xfn_vb") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+              (adr-lbl 0 "xfn_oc_tc") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((bl "xfn_mk") (mov-rr 9 0)
+                                       (adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 512)
+                                       (movz 0 7 0) (movz 1 7 0) (movz 2 7 0)
+                                       (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                                       (ldur-x 17 9 12) (cmp-i 17 0) (bcond "ne" ".Le")
+                                       (ldur-x 16 9 4) (blr 16))))))
+        err)
+      ;; FP/SIMD TC store variant 1: direct `str-d` into `[x28 + 512]`.
+      (list "a64-neg-vb-fp-tc-str-d" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
+                                       (fmov-dx 0 1) (str-d 0 28 512) (bl "xfn_tcr"))))))
+        err)
+      ;; FP/SIMD TC store variant 2: `stp-d-off` via base reg `x10 = x28 + 512`.
+      (list "a64-neg-vb-fp-tc-stp-d-off" nil
+        (xav-a64-vb-mdump (list f-tcr2
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
+                                       (fmov-dx 1 1) (fmov-di 0 0) (add-i 10 28 512)
+                                       (stp-d-off 0 1 10 0) (bl "xfn_tcr2"))))))
+        err)
+      ;; FP/SIMD TC store variant 3: `v-dup-gpr` + `str-q` into `[x28 + 512]`.
+      (list "a64-neg-vb-fp-tc-vdup-str-q" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
+                                       (v-dup-gpr d2 0 1) (str-q 0 28 512) (bl "xfn_tcr"))))))
+        err)
+      ;; FP/SIMD TC store variant 4: stack spill -> `ldur-d` -> `str-d` into `[x28 + 512]`.
+      (list "a64-neg-vb-fp-tc-spill-ldur-d-str-d" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
+                                       (stur-x 1 29 -16) (ldur-d 2 29 -16)
+                                       (str-d 2 28 512) (bl "xfn_tcr"))))))
+        err)
+      ;; FP/SIMD TC store variant 5: `str-d` into `[x28 + 512]` alongside clean `vec-base` in `[x28 + 520]`.
+      (list "a64-neg-vb-fp-tc-str-d-with-clean-slot" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 2 "xbx_df64_0" 5) (str-x 2 28 520)
+                                       (adr-lbl-add 1 "xbx_df64_0" 5) (add-i 1 1 16)
+                                       (fmov-dx 0 1) (str-d 0 28 512) (bl "xfn_tcr"))))))
+        err)
+      ;; Indirect TC-to-`x0` shift (`b55`) must stay active even when GPR `nt5` probe clears `sv[8]` bit 40.
+      (list "a64-neg-vb-ind-tc-b55-nt5-probe" nil
+        (xav-a64-vb-mdump (list
+          (cons "xfn_tc_sh" '((lbl "xfn_tc_sh") (ldr-x 0 28 512) (add-i 0 0 16) (ret)))
+          (cons "xfn_mid"
+            (append
+              '((lbl "xfn_mid") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                (and-bm 16 0 0 2) (cmp-i 16 2) (bcond "ne" ".Le")
+                (str-x 0 28 512) (movz 0 7 0)
+                (adr-lbl-add 9 "xclo_tc_sh" 4)
+                (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Le")
+                (ldur-x 17 9 12) (cmp-i 17 0) (bcond "ne" ".Le")
+                (ldur-x 16 9 4) (blr 16))
+              snk))
+          (cons "xfn_d"
+            '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (adr-lbl-add 0 "xstr_0" 2) (bl "xfn_mid")
+              (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_mid"))))
+
+;; Build a valid framed catch-handler function for `vec-base` catch-unwind tests (free scratch `[x29 - 24]`, `[x29 - 32]`).
+(def- xav-a64-vb-catch-fn ((fname str) (mid list) (hnd list)) -> (pair str list)
+  (cons fname
+    (append (list (list 'lbl fname))
+      (append
+        '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 176)
+          (stp-off 20 19 29 -7) (stp-off 22 21 29 -9) (stp-off 24 23 29 -11) (stur-x 25 29 -104)
+          (stp-d-off 9 8 29 -15) (stp-d-off 11 10 29 -17) (stp-d-off 13 12 29 -19) (stp-d-off 15 14 29 -21)
+          (ldr-x 1 28 208) (cbz 1 ".Li") (add-i 2 1 32) (add-i12 0 28 15) (add-i 0 0 1952) (cmp-r 2 0)
+          (bcond "cs" ".Lf") (b ".Lg") (lbl ".Li") (add-i12 2 28 2) (add-i 2 2 512)
+          (lbl ".Lg") (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lh") (str-x 0 2 24)
+          (str-x 2 28 208))
+        (append mid
+          (append '((ldr-x 16 28 208) (ldr-x 16 16 0) (str-x 16 28 208) (b ".Lj") (lbl ".Lh"))
+            (append hnd
+              '((lbl ".Le") (movz 0 7 0)
+                (ldp-off 20 19 29 -7) (ldp-off 22 21 29 -9) (ldp-off 24 23 29 -11) (ldur-x 25 29 -104)
+                (ldp-d-off 9 8 29 -15) (ldp-d-off 11 10 29 -17) (ldp-d-off 13 12 29 -19) (ldp-d-off 15 14 29 -21)
+                (lbl ".Lj") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                (lbl ".Lf") (bl "rt_err_catch_depth") (brk 0)))))))))
+
+;; Build a clean heap-closure + spilled `vec-base` dump parameterized by optional `corrupt` store and `call-seq`.
+(def- xav-a64-vb-stk-clean-dump ((corrupt list) (call-seq list)) -> list
+  (let ((f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
+        (f-mk (cons "xfn_mk"
+                '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                  (adr-lbl 0 "xfn_vb") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+    (xav-a64-vb-mdump (list f-vb f-mk
+      (cons "xfn_d"
+        (append '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                  (bl "xfn_mk") (stur-x 0 29 -32)
+                  (adr-lbl-add 3 "xbx_df64_0" 5) (stur-x 3 29 -48) (movz 3 7 0) (movz 5 16 0))
+          (append corrupt (append call-seq (xav-a64-vb-gd-sink)))))))))
+
+;; Positive twins for `a64-neg-vb-stk-clean-*` proving removing the corrupting store makes both `callclo` and `apply` PASS.
+(def xav-a64-pos-vb-stk-clean-cases () -> list
+  (let ((cs-cc '((ldur-x 0 29 -32) (movz 1 1 0) (sub-i 2 29 48) (bl "rt_call_clo")))
+        (cs-ap '((movz 4 7 0) (stur-x 4 29 -24) (stur-x 4 29 -16)
+                 (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le")
+                 (sub-i 1 29 32) (bl "rt_b_apply"))))
+    (list
+      (list "a64-pos-vb-stk-clean-callclo" nil (xav-a64-vb-stk-clean-dump nil cs-cc))
+      (list "a64-pos-vb-stk-clean-apply" nil (xav-a64-vb-stk-clean-dump nil cs-ap)))))
+
+;; Catch-unwind throw-site TC-write pins: no-return throw and cleanup-after-throw before `ret`.
+(def- xav-a64-neg-vb-seal-d-catch ((err str) (f-tcr (pair str list)) (csnk list)) -> list
+  (list
+    ;; Callee writes shifted `vec-base` to TC `[x28 + 512]` and throws via no-return `rt_unwind_return` (no `ret` summary).
+    (list "a64-neg-vb-catch-noreturn-tc-write" nil
+      (xav-a64-vb-mdump (list f-tcr
+        (cons "xfn_tcw_nr"
+          '((lbl "xfn_tcw_nr") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+            (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512)
+            (movz 3 7 0) (movz 0 7 0) (bl "rt_unwind_return") (brk 0)))
+        (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw_nr")) (cons '(bl "xfn_tcr") csnk))))
+      err)
+    ;; Callee writes shifted TC, calls throwing `xfn_thr`, then overwrites TC with clean `7` before `ret`.
+    (list "a64-neg-vb-catch-cleanup-after-throw" nil
+      (xav-a64-vb-mdump (list f-tcr
+        (cons "xfn_thr"
+          '((lbl "xfn_thr") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+            (movz 0 7 0) (bl "rt_unwind_return") (brk 0)))
+        (cons "xfn_tcw_cln"
+          '((lbl "xfn_tcw_cln") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+            (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512)
+            (movz 3 7 0) (bl "xfn_thr")
+            (movz 3 7 0) (str-x 3 28 512)
+            (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw_cln")) (cons '(bl "xfn_tcr") csnk))))
+      err)))
+
+;; Fourth batch (15 pins): direct/indirect `oc`/`rno` TC writes, clean-register TC & stack subword/unaligned corruption
+;; (with positive twins), catch-unwind `consts[901]`/`consts[902]` & throw-site TC-write `tcf` preservation, direct `oc`
+;; param-shift forwarding (TC, ret, callee-saved), and no-closure module with static typed vector (`xbx_dtv_*`) `vlen`.
+(def- xav-a64-neg-vb-seal-d () -> list
+  (let* ((err "forbidden store through static code/data label address")
+         (pro '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)))
+         (snk (xav-a64-vb-gd-sink))
+         (csnk '((and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Le")
+                 (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Le")
+                 (ldur-x 0 0 3) (movz 5 7 0) (str-x 5 0 0)))
+         (mkd (lambda (body) (append (cons '(lbl "xfn_d") pro) (append body snk))))
+         (f-tcr (cons "xfn_tcr" '((lbl "xfn_tcr") (ldr-x 0 28 512) (ret))))
+         (f-noop (cons "xfn_noop" '((lbl "xfn_noop") (movz 0 7 0) (ret))))
+         (f-vb (cons "xfn_vb" '((lbl "xfn_vb") (adr-lbl-add 0 "xbx_df64_0" 5) (ret))))
+         (f-mk (cons "xfn_mk"
+                 '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                   (adr-lbl 0 "xfn_vb") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                   (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+         (f-oc-tc-wr (cons "xfn_oc_tc_wr"
+                       '((lbl "xfn_oc_tc_wr")
+                         (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
+                         (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
+                         (ldur-x 1 0 3) (str-x 1 28 512)
+                         (lbl ".Lz") (movz 0 7 0) (ret))))
+         (f-oc-ret (cons "xfn_oc_ret"
+                     '((lbl "xfn_oc_ret")
+                       (and-bm 16 0 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
+                       (ldur-x 16 0 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
+                       (ldur-x 0 0 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret))))
+         (f-oc-cs (cons "xfn_oc_cs"
+                    '((lbl "xfn_oc_cs")
+                      (and-bm 16 19 0 2) (cmp-i 16 5) (bcond "ne" ".Lz")
+                      (ldur-x 16 19 -5) (and-bm 16 16 61 4) (cmp-i 16 56) (bcond "ne" ".Lz")
+                      (ldur-x 0 19 3) (ret) (lbl ".Lz") (movz 0 7 0) (ret))))
+         (cs-cc '((ldur-x 0 29 -32) (movz 1 1 0) (sub-i 2 29 48) (bl "rt_call_clo")))
+         (cs-ap '((movz 4 7 0) (stur-x 4 29 -24) (stur-x 4 29 -16)
+                  (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le")
+                  (sub-i 1 29 32) (bl "rt_b_apply"))))
+    (append (xav-a64-neg-vb-seal-d-catch err f-tcr csnk)
+      (list
+        ;; Direct `bl` to `oc`-cleansed TC-writer `xfn_oc_tc_wr` via `xfn_wrap` passing shifted `vec-base`.
+      (list "a64-neg-vb-dir-oc-tc-wr" nil
+        (xav-a64-vb-mdump (list f-oc-tc-wr f-tcr
+          (cons "xfn_wrap"
+            '((lbl "xfn_wrap") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16) (bl "xfn_oc_tc_wr")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((bl "xfn_wrap") (bl "xfn_tcr"))))))
+        err)
+      ;; Indirect `blr` to address-taken `xfn_oc_tc_wr` (`rt_alloc_clo`) passing shifted `vec-base`.
+      (list "a64-neg-vb-ind-oc-tc-wr" nil
+        (xav-a64-vb-mdump (list f-oc-tc-wr f-tcr
+          (cons "xfn_mk"
+            '((lbl "xfn_mk") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (adr-lbl 0 "xfn_oc_tc_wr") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_wrap"
+            '((lbl "xfn_wrap") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (bl "xfn_mk") (mov-rr 9 0)
+              (adr-lbl-add 0 "xbx_df64_0" 5) (add-i 0 0 16)
+              (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" ".Lw")
+              (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" ".Lw")
+              (ldur-x 16 9 4) (blr 16)
+              (lbl ".Lw") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((bl "xfn_wrap") (bl "xfn_tcr"))))))
+        err)
+      ;; Clean-register subword TC store `(str-b 5 28 512)` corrupting spilled `vec-base` in `[x28 + 512]`.
+      (list "a64-neg-vb-tc-clean-subword-strb" nil
+        (xav-a64-vb-mdump (list f-tcr
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 3 "xbx_df64_0" 5) (str-x 3 28 512)
+                                       (movz 3 7 0) (movz 5 16 0) (str-b 5 28 512) (bl "xfn_tcr"))))))
+        err)
+      ;; Clean-register unaligned 64-bit stack store `(stur-x 5 29 -47)` corrupting spilled `vec-base` before `rt_b_apply`.
+      (list "a64-neg-vb-stk-clean-unaligned-sturx" nil
+        (xav-a64-vb-stk-clean-dump '((stur-x 5 29 -47)) cs-ap) err)
+      ;; Clean-register subword stack store `(stur-b 5 29 -48)` corrupting spilled `vec-base` before bounded `rt_call_clo`.
+      (list "a64-neg-vb-stk-clean-subword-callclo" nil
+        (xav-a64-vb-stk-clean-dump '((stur-b 5 29 -48)) cs-cc) err)
+      ;; Clean-register subword stack store `(stur-b 5 29 -48)` corrupting spilled `vec-base` before fallback `rt_b_apply`.
+      (list "a64-neg-vb-stk-clean-subword-apply" nil
+        (xav-a64-vb-stk-clean-dump '((stur-b 5 29 -48)) cs-ap) err)
+      ;; Catch unwind must propagate post-call `tcf` (`nst[24]`) when the throwing callee itself writes shifted TC.
+      (list "a64-neg-vb-catch-callee-tc-write" nil
+        (xav-a64-vb-mdump (list f-tcr f-noop
+          (cons "xfn_tcw"
+            '((lbl "xfn_tcw") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512)
+              (movz 3 7 0) (bl "xfn_noop")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (xav-a64-vb-catch-fn "xfn_d" '((bl "xfn_tcw")) (cons '(bl "xfn_tcr") csnk))))
+        err)
+      ;; Catch unwind must preserve `consts[901]` fail-closed so shifted TC spill before throw cannot pass `xfn_tcr`.
+      (list "a64-neg-vb-catch-wipe-901" nil
+        (xav-a64-vb-mdump (list f-tcr f-noop
+          (xav-a64-vb-catch-fn "xfn_d"
+            '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (str-x 3 28 512) (movz 3 7 0) (bl "xfn_noop"))
+            (cons '(bl "xfn_tcr") csnk))))
+        err)
+      ;; Catch unwind must preserve `consts[902]` fail-closed so shifted stack spill before throw cannot pass `rt_b_apply`.
+      (list "a64-neg-vb-catch-wipe-902" nil
+        (xav-a64-vb-mdump (list f-vb f-mk f-noop
+          (xav-a64-vb-catch-fn "xfn_d"
+            '((adr-lbl-add 3 "xbx_df64_0" 5) (add-i 3 3 16) (stur-x 3 29 -24) (movz 3 7 0) (bl "xfn_noop"))
+            (append '((bl "xfn_mk") (stur-x 0 29 -32) (movz 4 7 0) (stur-x 4 29 -16)
+                      (ldr-x 0 28 200) (cmp-i 0 3) (bcond "cs" ".Le")
+                      (sub-i 1 29 32) (bl "rt_b_apply")) csnk))))
+        err)
+      ;; Direct param-shift wrapper `xfn_mid` forwarding shifted `x0` into `oc`-cleansed TC-writer `xfn_oc_tc_wr`.
+      (list "a64-neg-vb-dir-oc-tc-param-sh" nil
+        (xav-a64-vb-mdump (list f-oc-tc-wr f-tcr
+          (cons "xfn_mid"
+            '((lbl "xfn_mid") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (add-i 0 0 16) (bl "xfn_oc_tc_wr")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid") (bl "xfn_tcr"))))))
+        err)
+      ;; Direct param-shift wrapper `xfn_mid_ret` forwarding shifted `x0` into `oc`-cleansed returner `xfn_oc_ret`.
+      (list "a64-neg-vb-dir-oc-ret-param-sh" nil
+        (xav-a64-vb-mdump (list f-oc-ret
+          (cons "xfn_mid_ret"
+            '((lbl "xfn_mid_ret") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+              (add-i 0 0 16) (bl "xfn_oc_ret")
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid_ret"))))))
+        err)
+      ;; Direct param-shift wrapper `xfn_mid_cs` forwarding shifted `x0` via `x19` into `oc`-cleansed `xfn_oc_cs`.
+      (list "a64-neg-vb-dir-oc-cs-param-sh" nil
+        (xav-a64-vb-mdump (list f-oc-cs
+          (cons "xfn_mid_cs"
+            '((lbl "xfn_mid_cs") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+              (stur-x 19 29 -16) (add-i 19 0 16) (bl "xfn_oc_cs") (ldur-x 19 29 -16)
+              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+          (cons "xfn_d" (funcall mkd '((adr-lbl-add 0 "xbx_df64_0" 5) (bl "xfn_mid_cs"))))))
+        err)
+      ;; No-closure module with static typed vector `xbx_dtv_*` calling `rt_b_f64_vec_len` must keep `no-dtv = nil`.
+      (list "a64-neg-vb-noclo-dtv-vlen-no-cleanse" nil
+        (xav-a64-vb-mdump (list (cons "xfn_d"
+          '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+            (stur-x 19 29 -16) (adr-lbl-add 19 "xbx_dtv_0" 5)
+            (mov-rr 0 19) (bl "rt_b_f64_vec_len")
+            (movz 5 7 0) (str-x 5 19 0)
+            (ldur-x 19 29 -16) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        err)))))
+
+;; Combined 42 AArch64 `vec-base` shift-laundering & soundness seal negative pins.
+(def xav-a64-neg-vb-seal-cases () -> list
+  (append (xav-a64-neg-vb-seal-a)
+    (append (xav-a64-neg-vb-seal-b) (append (xav-a64-neg-vb-seal-c) (xav-a64-neg-vb-seal-d)))))
+
 ;; Negative AArch64 `crc32c*` & `rt_has_sse42` fixtures: unguarded, unmasked, numeric-label bypass, catch-handler bypass, and raw GC root.
 (def xav-a64-neg-crc32-cases () -> list
   (list

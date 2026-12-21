@@ -406,8 +406,9 @@
 ;; unknown offset, so no stale record pointer proves the chain empty, fills a record or becomes gs:[208] again.
 (def xav-fpm-catch-changed ((fpm xai-fp-map)) -> xai-fp-map
   (let* ((f0 (if (has fpm 42) (del fpm 42) fpm))
-         (f1 (if (has f0 43) (del f0 43) f0)))
-    (if (xav-fpm-bare-p f1) f1 (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts f1) 0))))
+         (f1 (if (has f0 43) (del f0 43) f0))
+         (f2 (if (has f1 45) (del f1 45) f1)))
+    (if (xav-fpm-bare-p f2) f2 (xav-fpm-catch-changed-loop (xav-fpm-drop-catch-facts f2) 0))))
 
 ;; Turn the catch-record provenance ('ctop, 'cslot, 'cprev) of every register from `r` up to 15 into 'raw.
 (def xav-fpm-catch-changed-loop ((fpm xai-fp-map) (r i64)) -> xai-fp-map
@@ -430,15 +431,15 @@
     (t fpm)))
 
 ;; True when `fpm` holds at most the unwritten stack byte set (key 40), nursery headroom state (key 41), must-nonzero
-;; GPR bitmask (key 42), and incoming proven-fixnum TC extra-arg bitmask (key 43), keeping empty-fpm fast paths exact.
+;; GPR bitmask (key 42), proven-fixnum TC extra-arg mask (key 43), and tag-2 string GPR mask (key 45).
 (def xav-fpm-bare-p ((fpm xai-fp-map)) -> bool
   (let ((n (map-len fpm)))
     (cond
       ((fx= n 0) t)
-      ((fx> n 4) nil)
+      ((fx> n 5) nil)
       (t
        (fx= n (fx+ (fx+ (if (has fpm 40) 1 0) (if (has fpm 41) 1 0))
-                   (fx+ (if (has fpm 42) 1 0) (if (has fpm 43) 1 0))))))))
+                   (fx+ (if (has fpm 42) 1 0) (fx+ (if (has fpm 43) 1 0) (if (has fpm 45) 1 0)))))))))
 
 ;; Must-nonzero GPR bitmask (fpm key 42): bit `r` is 1 when GPR `r` is proven nonzero on every path to this point.
 (def xav-fpm-nz ((fpm xai-fp-map)) -> i64
@@ -765,7 +766,7 @@
         ((fx= k 41)
          (let ((m (xav-hp-join va (get-or b k nil))))
            (cond ((null m) (del a k)) ((equal m va) a) (t (put a k m)))))
-        ((or (fx= k 42) (fx= k 43))
+        ((or (fx= k 42) (fx= k 43) (fx= k 45))
          (let ((m (fxand va (get-or b k 0))))
            (cond ((fx= m va) a) ((fx= m 0) (del a k)) (t (put a k m)))))
         ((and (has b k) (equal va (get b k))) a)

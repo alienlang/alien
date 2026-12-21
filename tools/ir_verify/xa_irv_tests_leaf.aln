@@ -2935,10 +2935,11 @@
 ;; and `(rt_has_sse42 & 1) != 0`-guarded `crc32cb/h/w/x` passes.
 (def xav-a64-csp-pos-ffi-fx-cases () -> list
   (append (xav-a64-pos-crc32-cases)
-    (cons (list "a64-r14-pos-noalloc-write-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_wb" "rt_ffi_write_bytes"))
-      (xav-a64-csp-lmap
-        (lambda (nm) (list (cat "a64-r14-pos-ffi-fx-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afp_" nm) nm)))
-        (xav-ffi-fx-ret-27-names)))))
+    (append (xav-a64-pos-vb-stk-clean-cases)
+      (cons (list "a64-r14-pos-noalloc-write-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_wb" "rt_ffi_write_bytes"))
+        (xav-a64-csp-lmap
+          (lambda (nm) (list (cat "a64-r14-pos-ffi-fx-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afp_" nm) nm)))
+          (xav-ffi-fx-ret-27-names))))))
 
 ;; Negative AArch64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `add-i 0 0 8` in GC slot, `rt_ffi_read_bytes` rejects noalloc,
 ;; and unguarded/unmasked `crc32c*` and raw `rt_has_sse42` GC-root spills all fail closed.
@@ -2946,10 +2947,11 @@
   (let ((fx-msg "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons")
         (na-msg "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot at call rt_ffi_read_bytes"))
     (append (xav-a64-neg-crc32-cases)
-      (cons (list "a64-r14-neg-noalloc-read-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_rb" "rt_ffi_read_bytes") na-msg)
-        (xav-a64-csp-lmap
-          (lambda (nm) (list (cat "a64-r14-neg-ffi-not-fixnum-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afn_" nm) nm) fx-msg))
-          (xav-ffi-non-fx-14-names))))))
+      (append (xav-a64-neg-vb-seal-cases)
+        (cons (list "a64-r14-neg-noalloc-read-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_rb" "rt_ffi_read_bytes") na-msg)
+          (xav-a64-csp-lmap
+            (lambda (nm) (list (cat "a64-r14-neg-ffi-not-fixnum-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afn_" nm) nm) fx-msg))
+            (xav-ffi-non-fx-14-names)))))))
 
 ;; Real-dump AArch64 -O2 kernel exercising 12-byte nogc `ffi-memeq`/`ffi-crc32` and `ffi-write-bytes` under [A-CSP].
 (def xav-a64-csp-ffi-nogc-src () -> str
