@@ -1,0 +1,873 @@
+;;; Pure, zero-alloc, single-pass O(n) RFC 7468 Strict PEM Armor (strict uppercase ASCII
+;;; RFC 7468 §3 label profile: `A-Z`, `0-9`, and single interior SP `0x20` or `-` `0x2d`,
+;;; `1..64` bytes), Non-Malleable RFC 4648 Section 4 Standard Base64, Streaming DER Decoder
+;;; & Canonical 64-Column LF PEM Encoder
+;;; (`--caps none --strict-types`, Wasm32 `--wasm-no-tail-call` safe).
+;;; Error codes: -1 bad bounds/flags/caps/meta/dst, -2 unexpected EOF / missing BEGIN or END,
+;;; -3 disallowed pre-encapsulation text (no FLAG-ALLOW-PRE-TEXT=1) or non-printable pre-text,
+;;; -4 invalid line ending (bare CR, CRLF under FLAG-REQUIRE-LF-ONLY=4) or NUL/CTL byte,
+;;; -5 malformed `-----BEGIN <LABEL>-----` boundary or invalid RFC 7468 label,
+;;; -6 malformed `-----END <LABEL>-----` boundary, -7 BEGIN/END label mismatch,
+;;; -8 label ID disallowed by caller's `allowed-label-mask`, -9 invalid Base64 char/framing/pad/empty,
+;;; -10 non-malleable Base64 non-zero trailing pad bits (`c2 mod 4 != 0` or `c1 mod 16 != 0`),
+;;; -11 non-canonical Base64 line length under FLAG-REQUIRE-CANONICAL-64=8,
+;;; -12 disallowed trailing bytes after `-----END <LABEL>-----` (+ optional EOL) without FLAG-ALLOW-POST-TEXT=2,
+;;; -13 exceeds `max-pem` or `max-der` cap.
+;;; Flags (strictly 0..15): 1=ALLOW-PRE-TEXT, 2=ALLOW-POST-TEXT, 4=REQUIRE-LF-ONLY, 8=REQUIRE-CANONICAL-64.
+;;; Label IDs (1..9): 1=CERTIFICATE, 2=PRIVATE KEY, 3=PUBLIC KEY, 4=CERTIFICATE REQUEST,
+;;; 5=X509 CRL, 6=ENCRYPTED PRIVATE KEY, 7=RSA PRIVATE KEY, 8=EC PRIVATE KEY, 9=OTHER.
+;;; Meta `!i64-vec` layout (length 10): [0]=rc/next_pos, [1]=label_id, [2]=label_start,
+;;; [3]=label_end, [4]=body_start, [5]=body_end, [6]=der_len, [7]=b64_lines,
+;;; [8]=block_start, [9]=end_line_end.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module pem_checked
+  (import result :as res)
+  (export pem-flags-valid? pem-label-mask pem-label-allowed?
+          pem-label-valid? pem-classify-label
+          b64-std-val b64-std-char b64-pad-bits-ok? b64-decoded-len
+          pem-meta-new pem-meta-rc
+          pem-validate-into pem-validate pem-valid? pem-validate-checked
+          pem-decode-check pem-decode-into pem-decode-checked
+          pem-encode-size pem-encode-check pem-encode-into pem-encode-checked)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags, Labels & Metadata Helpers
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  (def- max-fixnum () -> i64 1152921504606846975)
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (< a 0) (< b 0) (> a (- (max-fixnum) b))) -1 (+ a b)))
+
+  ;; True when `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def pem-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 15)))
+
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (else nil)))
+
+  ;; Canonical allowlist bitmask for RFC 7468 label enum `1..9` (`0` otherwise).
+  (def pem-label-mask ((lid i64)) -> i64
+    (case lid
+      (1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (else 0)))
+
+  ;; True iff `lid` (`1..9`) is permitted by caller's non-negative `allowed-label-mask`.
+  (def pem-label-allowed? ((mask i64) (lid i64)) -> bool
+    (if (< mask 0)
+      nil
+      (case lid
+        (1 (= (mod mask 2) 1))
+        (2 (= (mod (/ mask 2) 2) 1))
+        (3 (= (mod (/ mask 4) 2) 1))
+        (4 (= (mod (/ mask 8) 2) 1))
+        (5 (= (mod (/ mask 16) 2) 1))
+        (6 (= (mod (/ mask 32) 2) 1))
+        (7 (= (mod (/ mask 64) 2) 1))
+        (8 (= (mod (/ mask 128) 2) 1))
+        (9 (= (mod (/ mask 256) 2) 1))
+        (else nil))))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer for `pem-validate-into`.
+  (def pem-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def pem-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. RFC 4648 Section 4 Standard Base64 Primitives & Non-Malleability
+  ;; Map one standard Base64 ASCII byte (`A-Za-z0-9+/`) to `0..63`, or `-1` on any illegal byte.
+  (def b64-std-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 65) (<= b 90)) (- b 65))
+      ((and (>= b 97) (<= b 122)) (- b 71))
+      ((and (>= b 48) (<= b 57)) (+ b 4))
+      ((= b 43) 62)
+      ((= b 47) 63)
+      (t -1)))
+
+  ;; Map one 6-bit sextet (`0..63`) to its canonical RFC 4648 standard Base64 ASCII byte (`0` out of range).
+  (def b64-std-char ((v i64)) -> i64
+    (cond
+      ((and (>= v 0) (<= v 25)) (+ v 65))
+      ((and (>= v 26) (<= v 51)) (+ v 71))
+      ((and (>= v 52) (<= v 61)) (- v 4))
+      ((= v 62) 43)
+      ((= v 63) 47)
+      (t 0)))
+
+  ;; Non-malleable RFC 4648 trailing-bit guard:
+  ;; 1 `=` pad requires low 2 bits of `c2` == 0; 2 `=` pads require low 4 bits of `c1` == 0.
+  (def b64-pad-bits-ok? ((pad-count i64) (prev-val i64)) -> bool
+    (cond
+      ((or (< prev-val 0) (> prev-val 63)) nil)
+      ((= pad-count 1) (= (mod prev-val 4) 0))
+      ((= pad-count 2) (= (mod prev-val 16) 0))
+      (t nil)))
+
+  ;; Exact decoded DER byte length for `b64-len` Base64 chars (including `pad` in `0..2` `=` chars).
+  ;; 61-bit fixnum safe: returns `-1` if `b64-len < 4`, `b64-len > max-fixnum`, `b64-len % 4 != 0`, or `pad` not in `0..2`.
+  (def b64-decoded-len ((b64-len i64) (pad i64)) -> i64
+    (if (or (< b64-len 4) (> b64-len (max-fixnum))
+            (not (= (mod b64-len 4) 0)) (< pad 0) (> pad 2))
+      -1
+      (- (* 3 (/ b64-len 4)) pad)))
+
+  ;; Single-character streaming transition for RFC 4648 standard Base64 with strict padding & non-malleability.
+  ;; `pad` state: 0=none, 1=saw first `=` at qpos=2 (must see second `=`), 2=finished `==`, 3=finished `=`.
+  ;; Returns packed `qpos + pad*4 + prev*16` (`>= 0`), `-9` syntax/pad error, or `-10` non-zero trailing pad bits.
+  (def- b64-step-pad ((qpos i64) (pad i64) (prev i64)) -> i64
+    (cond
+      ((and (= pad 0) (= qpos 2))
+       (if (b64-pad-bits-ok? 2 prev) 7 -10))
+      ((and (= pad 1) (= qpos 3)) 8)
+      ((and (= pad 0) (= qpos 3))
+       (if (b64-pad-bits-ok? 1 prev) 12 -10))
+      (t -9)))
+
+  ;; Unified non-`@[simp]` byte classifier keeping Lean extraction fast (`<= 10s`):
+  ;; 0=b64char, 1=labelchar, 2=pretext-printable, 3=ctl, 4=eol, 5=labelsep.
+  (def- pem-byte-class? ((cls i64) (b i64)) -> bool
+    (case cls
+      (0 (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))
+             (and (>= b 48) (<= b 57)) (= b 43) (= b 47)))
+      (1 (or (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57))))
+      (2 (and (>= b 32) (<= b 126)))
+      (3 (or (< b 0) (<= b 8) (= b 11) (= b 12) (and (>= b 14) (<= b 31)) (= b 127)))
+      (4 (or (= b 10) (= b 13)))
+      (5 (or (= b 32) (= b 45)))
+      (else nil)))
+
+  ;; 3. Strict Line-Ending, Control-Byte & RFC 7468 Label Validators
+  ;; True for NUL/CTL bytes (`0x00..0x08`, `0x0b..0x0c`, `0x0e..0x1f`, `0x7f`) hard-rejected with `-4` everywhere.
+  (def- pem-ctl-byte? ((b i64)) -> bool
+    (pem-byte-class? 3 b))
+
+  (def- pem-label-char? ((b i64)) -> bool
+    (pem-byte-class? 1 b))
+
+  (def- pem-label-valid-loop ((buf &u8-vec) (i i64) (end i64) (prev-sep bool) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (not prev-sep))
+      ((<= rem 0) (not prev-sep))
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((pem-byte-class? 5 b)
+            (if prev-sep nil (pem-label-valid-loop buf (+ i 1) end t (- rem 1))))
+           ((pem-label-char? b) (pem-label-valid-loop buf (+ i 1) end nil (- rem 1)))
+           (t nil))))))
+
+  ;; True iff `buf[pos..end)` satisfies the strict uppercase ASCII RFC 7468 §3 label profile
+  ;; (`1..64` bytes of `A-Z`, `0-9`, and single non-edge interior SP `0x20` or `-` `0x2d`).
+  (def pem-label-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (>= pos end) (> end (u8-vec-len buf))
+            (> (- end pos) 64) (= (get-u8 buf pos) 32) (= (get-u8 buf pos) 45))
+      nil
+      (pem-label-valid-loop buf pos end nil (- end pos))))
+
+  (def- bytes-eq-loop ((buf &u8-vec) (p1 i64) (p2 i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) t)
+      ((not (= (get-u8 buf p1) (get-u8 buf p2))) nil)
+      (t (bytes-eq-loop buf (+ p1 1) (+ p2 1) (- rem 1)))))
+
+  (def- pem-bytes-eq? ((buf &u8-vec) (s1 i64) (e1 i64) (s2 i64) (e2 i64)) -> bool
+    (if (or (< s1 0) (< s2 0) (> s1 e1) (> s2 e2)
+            (> e1 (u8-vec-len buf)) (> e2 (u8-vec-len buf))
+            (not (= (- e1 s1) (- e2 s2))))
+      nil
+      (bytes-eq-loop buf s1 s2 (- e1 s1))))
+
+  (def- match-cert? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 67) (= (get-u8 buf (+ p 1)) 69) (= (get-u8 buf (+ p 2)) 82)
+         (= (get-u8 buf (+ p 3)) 84) (= (get-u8 buf (+ p 4)) 73) (= (get-u8 buf (+ p 5)) 70)
+         (= (get-u8 buf (+ p 6)) 73) (= (get-u8 buf (+ p 7)) 67) (= (get-u8 buf (+ p 8)) 65)
+         (= (get-u8 buf (+ p 9)) 84) (= (get-u8 buf (+ p 10)) 69)))
+
+  (def- match-priv-key? ((buf &u8-vec) (p i64)) -> bool
+    (and (= (get-u8 buf p) 80) (= (get-u8 buf (+ p 1)) 82) (= (get-u8 buf (+ p 2)) 73)
+         (= (get-u8 buf (+ p 3)) 86) (= (get-u8 buf (+ p 4)) 65) (= (get-u8 buf (+ p 5)) 84)
+         (= (get-u8 buf (+ p 6)) 69) (= (get-u8 buf (+ p 7)) 32) (= (get-u8 buf (+ p 8)) 75)
+         (= (get-u8 buf (+ p 9)) 69) (= (get-u8 buf (+ p 10)) 89)))
+
+  ;; Classify strict RFC 7468 label `buf[ls..le)` into canonical ID `1..9`, or `-5` if invalid syntax.
+  (def pem-classify-label ((buf &u8-vec) (ls i64) (le i64)) -> i64
+    (if (not (pem-label-valid? buf ls le))
+      -5
+      (let ((n (- le ls)))
+        (cond
+          ((and (= n 11) (match-cert? buf ls)) 1)
+          ((and (= n 11) (match-priv-key? buf ls)) 2)
+          ((and (= n 10) (= (get-u8 buf ls) 80) (= (get-u8 buf (+ ls 1)) 85)
+                (= (get-u8 buf (+ ls 2)) 66) (= (get-u8 buf (+ ls 3)) 76)
+                (= (get-u8 buf (+ ls 4)) 73) (= (get-u8 buf (+ ls 5)) 67)
+                (= (get-u8 buf (+ ls 6)) 32) (= (get-u8 buf (+ ls 7)) 75)
+                (= (get-u8 buf (+ ls 8)) 69) (= (get-u8 buf (+ ls 9)) 89))
+           3)
+          ((and (= n 19) (match-cert? buf ls) (= (get-u8 buf (+ ls 11)) 32)
+                (= (get-u8 buf (+ ls 12)) 82) (= (get-u8 buf (+ ls 13)) 69)
+                (= (get-u8 buf (+ ls 14)) 81) (= (get-u8 buf (+ ls 15)) 85)
+                (= (get-u8 buf (+ ls 16)) 69) (= (get-u8 buf (+ ls 17)) 83)
+                (= (get-u8 buf (+ ls 18)) 84))
+           4)
+          ((and (= n 8) (= (get-u8 buf ls) 88) (= (get-u8 buf (+ ls 1)) 53)
+                (= (get-u8 buf (+ ls 2)) 48) (= (get-u8 buf (+ ls 3)) 57)
+                (= (get-u8 buf (+ ls 4)) 32) (= (get-u8 buf (+ ls 5)) 67)
+                (= (get-u8 buf (+ ls 6)) 82) (= (get-u8 buf (+ ls 7)) 76))
+           5)
+          ((and (= n 21) (= (get-u8 buf ls) 69) (= (get-u8 buf (+ ls 1)) 78)
+                (= (get-u8 buf (+ ls 2)) 67) (= (get-u8 buf (+ ls 3)) 82)
+                (= (get-u8 buf (+ ls 4)) 89) (= (get-u8 buf (+ ls 5)) 80)
+                (= (get-u8 buf (+ ls 6)) 84) (= (get-u8 buf (+ ls 7)) 69)
+                (= (get-u8 buf (+ ls 8)) 68) (= (get-u8 buf (+ ls 9)) 32)
+                (match-priv-key? buf (+ ls 10)))
+           6)
+          ((and (= n 15) (= (get-u8 buf ls) 82) (= (get-u8 buf (+ ls 1)) 83)
+                (= (get-u8 buf (+ ls 2)) 65) (= (get-u8 buf (+ ls 3)) 32)
+                (match-priv-key? buf (+ ls 4)))
+           7)
+          ((and (= n 14) (= (get-u8 buf ls) 69) (= (get-u8 buf (+ ls 1)) 67)
+                (= (get-u8 buf (+ ls 2)) 32) (match-priv-key? buf (+ ls 3)))
+           8)
+          (t 9)))))
+
+  (def- has-5-hyphens? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (and (>= p 0) (<= (+ p 5) end)
+         (= (get-u8 buf p) 45) (= (get-u8 buf (+ p 1)) 45) (= (get-u8 buf (+ p 2)) 45)
+         (= (get-u8 buf (+ p 3)) 45) (= (get-u8 buf (+ p 4)) 45)))
+
+  (def- has-begin-prefix? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (and (<= (+ p 11) end) (has-5-hyphens? buf p end)
+         (= (get-u8 buf (+ p 5)) 66) (= (get-u8 buf (+ p 6)) 69)
+         (= (get-u8 buf (+ p 7)) 71) (= (get-u8 buf (+ p 8)) 73)
+         (= (get-u8 buf (+ p 9)) 78) (= (get-u8 buf (+ p 10)) 32)))
+
+  (def- has-end-prefix? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (and (<= (+ p 9) end) (has-5-hyphens? buf p end)
+         (= (get-u8 buf (+ p 5)) 69) (= (get-u8 buf (+ p 6)) 78)
+         (= (get-u8 buf (+ p 7)) 68) (= (get-u8 buf (+ p 8)) 32)))
+
+  ;; Single-byte step for `scan-line-end-loop`: `1` continue, `0` valid EOL at `i`, `-4`/`-13` error.
+  (def- line-end-step ((buf &u8-vec) (i i64) (end i64) (cap-end i64) (flags i64)) -> i64
+    (let ((b (get-u8 buf i)))
+      (cond
+        ((pem-ctl-byte? b) -4)
+        ((= b 10) 0)
+        ((= b 13)
+         (cond
+           ((flag-set? flags 4) -4)
+           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+            (if (> (+ i 2) cap-end) (if (< cap-end end) -13 -4) 0))
+           (t -4)))
+        (t 1))))
+
+  ;; Scan one line from `i` up to `cap-end` (within true buffer `end`), enforcing strict EOL & CTL guards.
+  ;; Returns `line_end` (`>= i`), `-4` on NUL/CTL/bare-CR/CRLF-when-LF-only, or `-13` on `max-pem` cap exceeded.
+  (def- scan-line-end-loop ((buf &u8-vec) (i i64) (end i64) (cap-end i64) (flags i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cap-end) (if (< cap-end end) -13 i))
+      ((<= rem 0) (if (< cap-end end) -13 i))
+      (t
+       (let ((st (line-end-step buf i end cap-end flags)))
+         (cond
+           ((= st 0) i)
+           ((< st 0) st)
+           (t (scan-line-end-loop buf (+ i 1) end cap-end flags (- rem 1))))))))
+
+  (def- scan-line-end ((buf &u8-vec) (i i64) (end i64) (cap-end i64) (flags i64)) -> i64
+    (if (or (< i 0) (> i cap-end)) -1 (scan-line-end-loop buf i end cap-end flags (- cap-end i))))
+
+  ;; Advance past validated EOL at `le` (`\n` -> `le+1`, `\r\n` -> `le+2`, EOF -> `end`).
+  (def- line-next ((buf &u8-vec) (le i64) (end i64)) -> i64
+    (cond
+      ((>= le end) end)
+      ((= (get-u8 buf le) 10) (+ le 1))
+      ((= (get-u8 buf le) 13) (+ le 2))
+      (t le)))
+
+  ;; True iff every byte in pre-encapsulation line `buf[i..end)` is printable ASCII (`0x20..0x7e`).
+  (def- pretext-ascii-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) t)
+      ((<= rem 0) t)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (pem-byte-class? 2 b)
+           (pretext-ascii-loop buf (+ i 1) end (- rem 1))
+           nil)))))
+
+  (def- pretext-ascii? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (> pos end)) nil (pretext-ascii-loop buf pos end (- end pos))))
+
+  ;; 4. Pre-Text, BEGIN, Single-Pass Streaming Base64 Body & END Validation
+  ;; Single-line step for `find-begin-loop`: `-1` found BEGIN at `cur`, `>= 0` next line offset, else error.
+  (def- find-begin-step ((buf &u8-vec) (cur i64) (end i64) (cap-end i64) (flags i64)) -> i64
+    (let ((le (scan-line-end buf cur end cap-end flags)))
+      (cond
+        ((< le 0) le)
+        ((has-begin-prefix? buf cur le) -1)
+        ((not (flag-set? flags 1))
+         (if (has-5-hyphens? buf cur le) -5 -3))
+        ((not (pretext-ascii? buf cur le)) -3)
+        (t
+         (let ((nxt (line-next buf le end)))
+           (if (>= nxt end) -2 nxt))))))
+
+  ;; Scan from `cur` to find `-----BEGIN ` line; returns `block_start >= 0`, or `-2/-3/-4/-5/-13`.
+  (def- find-begin-loop ((buf &u8-vec) (cur i64) (end i64) (cap-end i64) (flags i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur cap-end) (if (< cap-end end) -13 -2))
+      ((<= rem 0) (if (< cap-end end) -13 -2))
+      (t
+       (let ((st (find-begin-step buf cur end cap-end flags)))
+         (cond
+           ((= st -1) cur)
+           ((< st 0) st)
+           (t (find-begin-loop buf st end cap-end flags (- rem 1))))))))
+
+  ;; Single-byte step for `scan-b64-line-loop`:
+  ;; returns `>= 0` (next packed state `qpos + pad*4 + prev*16`) to continue line,
+  ;; `-1` when valid line-end (`\n` or `\r\n`) is reached at `i`, or `-4/-9/-10/-13` on error.
+  (def- b64-line-step ((buf &u8-vec) (i i64) (end i64) (cap-end i64) (flags i64) (st i64)) -> i64
+    (let* ((b (get-u8 buf i))
+           (v (b64-std-val b))
+           (qpos (mod st 4))
+           (pad (mod (/ st 4) 4)))
+      (cond
+        ((>= v 0)
+         (if (not (= pad 0))
+           -9
+           (+ (if (= qpos 3) 0 (+ qpos 1)) (* v 16))))
+        ((= b 10) (if (> i 1125899906842623) -13 -1))
+        ((= b 13)
+         (cond
+           ((flag-set? flags 4) -4)
+           ((and (< (+ i 1) end) (= (get-u8 buf (+ i 1)) 10))
+            (cond
+              ((> (+ i 2) cap-end) (if (< cap-end end) -13 -4))
+              ((> i 1125899906842623) -13)
+              (t -1)))
+           (t -4)))
+        ((= b 61) (b64-step-pad qpos pad (/ st 16)))
+        ((pem-ctl-byte? b) -4)
+        (t -9))))
+
+  ;; Single-pass Base64 line scanner fusing Base64 validation, trailing-bit check, CTL & EOL check.
+  ;; Returns `le * 1024 + st` on valid line end, or `-2/-4/-9/-10/-13`.
+  (def- scan-b64-line-loop ((buf &u8-vec) (i i64) (end i64) (cap-end i64) (flags i64)
+                            (st i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cap-end) (if (< cap-end end) -13 -2))
+      ((<= rem 0) (if (< cap-end end) -13 -2))
+      (t
+       (let ((ns (b64-line-step buf i end cap-end flags st)))
+         (cond
+           ((= ns -1) (+ (* i 1024) st))
+           ((< ns 0) ns)
+           (t (scan-b64-line-loop buf (+ i 1) end cap-end flags ns (- rem 1))))))))
+
+  ;; Fast tight loop skipping contiguous valid Base64 chars `[A-Za-z0-9+/]` (zero div/mod per byte).
+  (def- scan-b64-fast-loop ((buf &u8-vec) (i i64) (cap-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i cap-end) i)
+      ((<= rem 0) i)
+      ((pem-byte-class? 0 (get-u8 buf i)) (scan-b64-fast-loop buf (+ i 1) cap-end (- rem 1)))
+      (t i)))
+
+  (def- scan-b64-line ((buf &u8-vec) (cur i64) (end i64) (cap-end i64) (flags i64) (st i64)) -> i64
+    (cond
+      ((or (< cur 0) (> cur cap-end)) -1)
+      ((= (mod (/ st 4) 4) 0)
+       (let* ((j (scan-b64-fast-loop buf cur cap-end (- cap-end cur)))
+              (run (- j cur))
+              (nq (mod (+ (mod st 4) run) 4))
+              (nprev (if (> run 0) (b64-std-val (get-u8 buf (- j 1))) (/ st 16)))
+              (nst (+ nq (* nprev 16))))
+         (cond
+           ((and (< j cap-end) (= (get-u8 buf j) 10))
+            (if (> j 1125899906842623) -13 (+ (* j 1024) nst)))
+           ((<= j cap-end)
+            (scan-b64-line-loop buf j end cap-end flags nst (- cap-end j)))
+           (t -1))))
+      (t (scan-b64-line-loop buf cur end cap-end flags st (- cap-end cur)))))
+
+  ;; Validate `-----END <LABEL>-----`, exact label match, body completeness, `max-der` & post-text.
+  ;; Returns `der_len >= 1` on success, or exact error `-6/-7/-9/-12/-13`.
+  (def- validate-end-line ((buf &u8-vec) (cur i64) (le i64) (end i64) (ls i64) (label-end i64)
+                           (st i64) (b64-cnt i64) (flags i64) (max-der i64)) -> i64
+    (let ((llen (- le cur)))
+      (cond
+        ((or (< llen 15) (not (has-end-prefix? buf cur le))
+             (not (has-5-hyphens? buf (- le 5) le))
+             (not (pem-label-valid? buf (+ cur 9) (- le 5))))
+         -6)
+        ((not (pem-bytes-eq? buf ls label-end (+ cur 9) (- le 5))) -7)
+        ((or (<= b64-cnt 0) (not (= (mod st 4) 0))) -9)
+        (t
+         (let* ((ps (mod (/ st 4) 4))
+                (rpad (case ps (0 0) (3 1) (2 2) (else -1)))
+                (dlen (b64-decoded-len b64-cnt rpad)))
+           (cond
+             ((< dlen 1) -9)
+             ((> dlen max-der) -13)
+             (t
+              (let ((ele (line-next buf le end)))
+                (if (and (not (flag-set? flags 2)) (< ele end)) -12 dlen)))))))))
+
+  ;; Body scan loop for `pem-validate-into`, writing all 10 metadata slots into caller's `meta` (0 allocs).
+  (def- scan-body-into ((buf &u8-vec) (cur i64) (end i64) (cap-end i64) (flags i64) (max-der i64)
+                        (block-start i64) (lid i64) (ls i64) (label-end i64) (body-start i64)
+                        (st i64) (b64-cnt i64) (lines i64) (prev-len i64)
+                        (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur cap-end) (meta-fail meta (if (< cap-end end) -13 -2)))
+      ((<= rem 0) (meta-fail meta (if (< cap-end end) -13 -2)))
+      ((has-5-hyphens? buf cur cap-end)
+       (let ((le (scan-line-end buf cur end cap-end flags)))
+         (if (< le 0)
+           (meta-fail meta le)
+           (let ((dlen (validate-end-line buf cur le end ls label-end st b64-cnt flags max-der)))
+             (if (< dlen 0)
+               (meta-fail meta dlen)
+               (let ((ele (line-next buf le end)))
+                 (meta-write meta ele lid ls label-end body-start cur dlen lines block-start ele)))))))
+      ((and (< cap-end end) (has-5-hyphens? buf cur end))
+       (meta-fail meta -13))
+      (t
+       (let ((ps (mod (/ st 4) 4)))
+         (cond
+           ((not (= ps 0)) (meta-fail meta -9))
+           ((and (flag-set? flags 8) (>= prev-len 0) (not (= prev-len 64))) (meta-fail meta -11))
+           (t
+            (let ((pk (scan-b64-line buf cur end cap-end flags st)))
+              (if (< pk 0)
+                (meta-fail meta pk)
+                (let* ((le (/ pk 1024))
+                       (nst (mod pk 1024))
+                       (llen (- le cur)))
+                  (cond
+                    ((<= llen 0) (meta-fail meta -9))
+                    ((and (flag-set? flags 8) (> llen 64)) (meta-fail meta -11))
+                    (t
+                     (let ((nb64 (+ b64-cnt llen)))
+                       (if (> (- (* 3 (/ nb64 4)) 2) max-der)
+                         (meta-fail meta -13)
+                         (scan-body-into buf (line-next buf le end) end cap-end flags max-der
+                                         block-start lid ls label-end body-start
+                                         nst nb64 (+ lines 1) llen meta (- rem 1)))))))))))))))
+
+  (def- find-begin ((buf &u8-vec) (pos i64) (end i64) (cap-end i64) (flags i64)) -> i64
+    (if (or (< pos 0) (> pos cap-end)) -1 (find-begin-loop buf pos end cap-end flags (+ (- cap-end pos) 1))))
+
+  (def- scan-body-meta ((buf &u8-vec) (body-start i64) (end i64) (cap-end i64) (flags i64) (max-der i64)
+                        (bs i64) (lid i64) (ls i64) (label-end i64) (meta !i64-vec)) -> !i64-vec
+    (if (> body-start cap-end)
+      (meta-fail meta (if (< cap-end end) -13 -2))
+      (scan-body-into buf body-start end cap-end flags max-der
+                      bs lid ls label-end body-start
+                      0 0 0 -1 meta (+ (- cap-end body-start) 1))))
+
+  ;; Zero-alloc RFC 7468 strict PEM validator writing all 10 span/status slots into caller-owned `meta`.
+  ;; Steady-state reuse performs `0` GC allocations.
+  (def pem-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                          (allowed-label-mask i64) (max-pem i64) (max-der i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (pem-flags-valid? flags))
+           (< max-pem 0) (< max-der 0))
+       (meta-fail meta -1))
+      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) (meta-fail meta -13))
+      ((= pos end) (meta-fail meta -2))
+      (t
+       (let ((cap-end (if (> (- end pos) max-pem) (+ pos max-pem) end)))
+         (if (= pos cap-end)
+           (meta-fail meta -13)
+           (let ((bs (find-begin buf pos end cap-end flags)))
+             (if (< bs 0)
+               (meta-fail meta bs)
+               (let ((ble (scan-line-end buf bs end cap-end flags)))
+                 (cond
+                   ((< ble 0) (meta-fail meta ble))
+                   ((or (< (- ble bs) 17) (not (has-5-hyphens? buf (- ble 5) ble)))
+                    (meta-fail meta -5))
+                   (t
+                    (let* ((ls (+ bs 11))
+                           (label-end (- ble 5))
+                           (lid (pem-classify-label buf ls label-end)))
+                      (cond
+                        ((< lid 0) (meta-fail meta lid))
+                        ((not (pem-label-allowed? allowed-label-mask lid)) (meta-fail meta -8))
+                        (t
+                         (scan-body-meta buf (line-next buf ble end) end cap-end flags max-der
+                                         bs lid ls label-end meta))))))))))))))
+
+  ;; Convenience RFC 7468 PEM validator returning `next_pos > 0` or exact error `-1..-13`.
+  (def pem-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                     (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> i64
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (pem-flags-valid? flags))
+           (< max-pem 0) (< max-der 0))
+       -1)
+      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) -13)
+      (t (pem-meta-rc (pem-validate-into buf pos end flags allowed-label-mask max-pem max-der (pem-meta-new))))))
+
+  ;; Boolean convenience predicate returning true iff `buf[pos..end)` begins with a valid RFC 7468 PEM block.
+  (def pem-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                   (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> bool
+    (> (pem-validate buf pos end flags allowed-label-mask max-pem max-der) 0))
+
+  (def- pem-err-msg ((r i64)) -> str
+    (case r
+      (-1 "pem: bad bounds/flags/caps")
+      (-2 "pem: unexpected EOF / missing boundary")
+      (-3 "pem: disallowed pre-encapsulation text")
+      (-4 "pem: invalid line ending or NUL/CTL byte")
+      (-5 "pem: malformed BEGIN boundary or label")
+      (-6 "pem: malformed END boundary")
+      (-7 "pem: BEGIN/END label mismatch")
+      (-8 "pem: label disallowed by mask")
+      (-9 "pem: invalid Base64 syntax or padding")
+      (-10 "pem: non-zero Base64 trailing pad bits")
+      (-11 "pem: non-canonical Base64 line length")
+      (-12 "pem: disallowed post-encapsulation text")
+      (-13 "pem: max-pem or max-der cap exceeded")
+      (else "pem: malformed")))
+
+  ;; Checked Result-returning RFC 7468 PEM validator with human-readable error strings.
+  (def pem-validate-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                             (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> (res/Result i64 str)
+    (let ((r (pem-validate buf pos end flags allowed-label-mask max-pem max-der)))
+      (if (> r 0) (res/Ok r) (res/Err (pem-err-msg r)))))
+
+  ;; 5. Zero-Alloc Streaming DER Decoder (`pem-decode-check`, `pem-decode-into`, `pem-decode-checked`)
+  ;; Stream-decode already-validated Base64 body `buf[i..end)` directly into `dst[dp..)` (0 allocs).
+  (def- decode-body-loop ((buf &u8-vec) (i i64) (end i64) (dst !u8-vec) (dp i64)
+                          (qpos i64) (v0 i64) (v1 i64) (v2 i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) dst)
+      ((<= rem 0) dst)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (= b 61)
+           (cond
+             ((= qpos 2) (put-u8 dst dp (+ (* v0 4) (/ v1 16))))
+             ((= qpos 3)
+              (let (((d0 !u8-vec) (put-u8 dst dp (+ (* v0 4) (/ v1 16)))))
+                (put-u8 d0 (+ dp 1) (+ (* (mod v1 16) 16) (/ v2 4)))))
+             (t dst))
+           (let* ((is-eol (pem-byte-class? 4 b))
+                  (v (if is-eol 0 (b64-std-val b)))
+                  (emit (and (not is-eol) (= qpos 3)))
+                  ((ndst !u8-vec)
+                   (if emit
+                     (let* (((d0 !u8-vec) (put-u8 dst dp (+ (* v0 4) (/ v1 16))))
+                            ((d1 !u8-vec) (put-u8 d0 (+ dp 1) (+ (* (mod v1 16) 16) (/ v2 4)))))
+                       (put-u8 d1 (+ dp 2) (+ (* (mod v2 4) 64) v)))
+                     dst))
+                  (ndp (if emit (+ dp 3) dp))
+                  (nq (cond (is-eol qpos) (emit 0) (t (+ qpos 1))))
+                  (nv0 (cond (is-eol v0) ((= qpos 0) v) (emit 0) (t v0)))
+                  (nv1 (cond (is-eol v1) ((= qpos 1) v) (emit 0) (t v1)))
+                  (nv2 (cond (is-eol v2) ((= qpos 2) v) (emit 0) (t v2))))
+             (decode-body-loop buf (+ i 1) end ndst ndp nq nv0 nv1 nv2 (- rem 1))))))))
+
+  (def- decode-body ((buf &u8-vec) (pos i64) (end i64) (dst !u8-vec) (dp i64)) -> !u8-vec
+    (if (or (< pos 0) (> pos end)) dst (decode-body-loop buf pos end dst dp 0 0 0 0 (- end pos))))
+
+  ;; Zero-alloc validate-then-decode body loop; leaves `dst` untouched on ANY validation or capacity error.
+  (def- scan-body-decode ((buf &u8-vec) (cur i64) (end i64) (cap-end i64) (flags i64) (max-der i64)
+                          (ls i64) (label-end i64) (body-start i64)
+                          (st i64) (b64-cnt i64) (prev-len i64)
+                          (dst !u8-vec) (dst-off i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur cap-end) dst)
+      ((<= rem 0) dst)
+      ((has-5-hyphens? buf cur cap-end)
+       (let ((le (scan-line-end buf cur end cap-end flags)))
+         (if (< le 0)
+           dst
+           (let ((dlen (validate-end-line buf cur le end ls label-end st b64-cnt flags max-der)))
+             (if (or (< dlen 1) (< dst-off 0) (> dst-off (u8-vec-len dst))
+                     (> dlen (- (u8-vec-len dst) dst-off)))
+               dst
+               (decode-body buf body-start cur dst dst-off))))))
+      ((and (< cap-end end) (has-5-hyphens? buf cur end)) dst)
+      (t
+       (let ((ps (mod (/ st 4) 4)))
+         (cond
+           ((not (= ps 0)) dst)
+           ((and (flag-set? flags 8) (>= prev-len 0) (not (= prev-len 64))) dst)
+           (t
+            (let ((pk (scan-b64-line buf cur end cap-end flags st)))
+              (if (< pk 0)
+                dst
+                (let* ((le (/ pk 1024))
+                       (nst (mod pk 1024))
+                       (llen (- le cur)))
+                  (cond
+                    ((<= llen 0) dst)
+                    ((and (flag-set? flags 8) (> llen 64)) dst)
+                    (t
+                     (let ((nb64 (+ b64-cnt llen)))
+                       (if (> (- (* 3 (/ nb64 4)) 2) max-der)
+                         dst
+                         (scan-body-decode buf (line-next buf le end) end cap-end flags max-der
+                                           ls label-end body-start
+                                           nst nb64 llen dst dst-off (- rem 1)))))))))))))))
+
+  (def- scan-body-decode-start ((buf &u8-vec) (body-start i64) (end i64) (cap-end i64) (flags i64)
+                                (max-der i64) (ls i64) (label-end i64)
+                                (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (if (> body-start cap-end)
+      dst
+      (scan-body-decode buf body-start end cap-end flags max-der
+                        ls label-end body-start
+                        0 0 -1 dst dst-off (+ (- cap-end body-start) 1))))
+
+  ;; Validate PEM block and verify `dst[dst-off..)` capacity; returns `der_len >= 1` or exact error `-1..-13`.
+  (def pem-decode-check ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                         (allowed-label-mask i64) (max-pem i64) (max-der i64)
+                         (dst-len i64) (dst-off i64)) -> i64
+    (if (or (< dst-len 0) (< dst-off 0) (> dst-off dst-len))
+      -1
+      (let* (((m !i64-vec) (pem-validate-into buf pos end flags allowed-label-mask max-pem max-der (pem-meta-new)))
+             (rc (pem-meta-rc m)))
+        (if (< rc 0)
+          rc
+          (let ((dlen (get-i64 m 6)))
+            (if (> dlen (- dst-len dst-off)) -1 dlen))))))
+
+  ;; Zero-alloc streaming PEM validator + Base64-to-DER decoder into caller-owned `dst[dst-off..)`.
+  ;; Validates the entire block and capacity BEFORE writing; leaves `dst` completely untouched on error.
+  (def pem-decode-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                        (allowed-label-mask i64) (max-pem i64) (max-der i64)
+                        (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (pem-flags-valid? flags))
+           (< max-pem 0) (< max-der 0)
+           (< dst-off 0) (> dst-off (u8-vec-len dst)))
+       dst)
+      ((and (not (flag-set? flags 2)) (> (- end pos) max-pem)) dst)
+      ((= pos end) dst)
+      (t
+       (let ((cap-end (if (> (- end pos) max-pem) (+ pos max-pem) end)))
+         (if (= pos cap-end)
+           dst
+           (let ((bs (find-begin buf pos end cap-end flags)))
+             (if (< bs 0)
+               dst
+               (let ((ble (scan-line-end buf bs end cap-end flags)))
+                 (cond
+                   ((< ble 0) dst)
+                   ((or (< (- ble bs) 17) (not (has-5-hyphens? buf (- ble 5) ble))) dst)
+                   (t
+                    (let* ((ls (+ bs 11))
+                           (label-end (- ble 5))
+                           (lid (pem-classify-label buf ls label-end)))
+                      (if (or (< lid 0) (not (pem-label-allowed? allowed-label-mask lid)))
+                        dst
+                        (scan-body-decode-start buf (line-next buf ble end) end cap-end flags max-der
+                                                ls label-end dst dst-off)))))))))))))
+
+  ;; Checked Result-returning PEM-to-DER decoder (`Ok der-bytes` or `Err msg`, 16 MiB cap).
+  (def pem-decode-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                           (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> (res/Result u8-vec str)
+    (let ((dlen (pem-decode-check buf pos end flags allowed-label-mask max-pem max-der (max-fixnum) 0)))
+      (cond
+        ((< dlen 0) (res/Err (pem-err-msg dlen)))
+        ((> dlen 16777216) (res/Err "pem: decoded DER exceeds 16 MiB cap"))
+        (t (res/Ok (pem-decode-into buf pos end flags allowed-label-mask max-pem max-der
+                                    (u8-vec-make dlen 0) 0))))))
+
+  ;; 6. Canonical 64-Column LF PEM Encoder (`pem-encode-size`, `pem-encode-check`, `pem-encode-into`)
+  ;; 61-bit overflow-safe byte length for canonical RFC 7468 64-col LF PEM (`>= 39` or `-1` on invalid/overflow).
+  (def pem-encode-size ((label-len i64) (der-len i64)) -> i64
+    (if (or (< label-len 1) (> label-len 64) (< der-len 1) (> der-len (max-fixnum)))
+      -1
+      (let* ((q (/ der-len 3))
+             (r (mod der-len 3))
+             (groups (if (= r 0) q (+ q 1))))
+        (if (> groups (/ (max-fixnum) 4))
+          -1
+          (let* ((b64-chars (* 4 groups))
+                 (fl (/ groups 16))
+                 (rg (mod groups 16))
+                 (lines (if (= rg 0) fl (+ fl 1)))
+                 (hdr-ftr (+ 32 (* 2 label-len))))
+            (add-bounded (add-bounded b64-chars lines) hdr-ftr))))))
+
+  ;; Validate label, DER span and `dst` capacity BEFORE encoding; returns exact encoded len `>= 39` or `-1`/`-5`.
+  (def pem-encode-check ((label &u8-vec) (der &u8-vec) (der-pos i64) (der-len i64)
+                         (dst-len i64) (dst-off i64)) -> i64
+    (let ((ll (u8-vec-len label)))
+      (cond
+        ((not (pem-label-valid? label 0 ll)) -5)
+        ((or (not (check-span (u8-vec-len der) der-pos der-len)) (< der-len 1)) -1)
+        (t
+         (let ((total (pem-encode-size ll der-len)))
+           (if (or (< total 0) (< dst-len 0) (< dst-off 0)
+                   (> dst-off dst-len) (> total (- dst-len dst-off)))
+             -1
+             total))))))
+
+  (def- copy-u8-loop ((src &u8-vec) (i i64) (n i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t (copy-u8-loop src (+ i 1) n (put-u8 dst wp (get-u8 src i)) (+ wp 1) (- rem 1)))))
+
+  (def- copy-u8 ((src &u8-vec) (n i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (< n 0) dst (copy-u8-loop src 0 n dst wp n)))
+
+  (def- write-5-hyphens ((dst !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 45) (+ wp 1) 45) (+ wp 2) 45) (+ wp 3) 45) (+ wp 4) 45))
+
+  (def- write-begin-line ((label &u8-vec) (ll i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (write-5-hyphens dst wp))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ wp 5) 66)
+                                                                  (+ wp 6) 69) (+ wp 7) 71)
+                                                  (+ wp 8) 73) (+ wp 9) 78) (+ wp 10) 32))
+           ((d2 !u8-vec) (copy-u8 label ll d1 (+ wp 11)))
+           (p (+ (+ wp 11) ll))
+           ((d3 !u8-vec) (write-5-hyphens d2 p)))
+      (put-u8 d3 (+ p 5) 10)))
+
+  (def- write-end-line ((label &u8-vec) (ll i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (write-5-hyphens dst wp))
+           ((d1 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 d0 (+ wp 5) 69) (+ wp 6) 78)
+                                          (+ wp 7) 68) (+ wp 8) 32))
+           ((d2 !u8-vec) (copy-u8 label ll d1 (+ wp 9)))
+           (p (+ (+ wp 9) ll))
+           ((d3 !u8-vec) (write-5-hyphens d2 p)))
+      (put-u8 d3 (+ p 5) 10)))
+
+  (def- encode-b64-tail ((der &u8-vec) (sp i64) (tail i64) (dst !u8-vec) (dp i64) (col i64)) -> !u8-vec
+    (cond
+      ((= tail 1)
+       (let* ((b0 (get-u8 der sp))
+              ((d0 !u8-vec) (put-u8 dst dp (b64-std-char (/ b0 4))))
+              ((d1 !u8-vec) (put-u8 d0 (+ dp 1) (b64-std-char (* (mod b0 4) 16))))
+              ((d2 !u8-vec) (put-u8 (put-u8 d1 (+ dp 2) 61) (+ dp 3) 61)))
+         (put-u8 d2 (+ dp 4) 10)))
+      ((= tail 2)
+       (let* ((b0 (get-u8 der sp))
+              (b1 (get-u8 der (+ sp 1)))
+              ((d0 !u8-vec) (put-u8 dst dp (b64-std-char (/ b0 4))))
+              ((d1 !u8-vec) (put-u8 d0 (+ dp 1) (b64-std-char (+ (* (mod b0 4) 16) (/ b1 16)))))
+              ((d2 !u8-vec) (put-u8 d1 (+ dp 2) (b64-std-char (* (mod b1 16) 4))))
+              ((d3 !u8-vec) (put-u8 d2 (+ dp 3) 61)))
+         (put-u8 d3 (+ dp 4) 10)))
+      ((> col 0) (put-u8 dst dp 10))
+      (t dst)))
+
+  (def- encode-b64-64-loop ((der &u8-vec) (sp i64) (se i64) (dst !u8-vec) (dp i64)
+                            (col i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (encode-b64-tail der sp (- se sp) dst dp col))
+      ((< (- se sp) 3) (encode-b64-tail der sp (- se sp) dst dp col))
+      (t
+       (let* ((b0 (get-u8 der sp))
+              (b1 (get-u8 der (+ sp 1)))
+              (b2 (get-u8 der (+ sp 2)))
+              ((d0 !u8-vec) (put-u8 dst dp (b64-std-char (/ b0 4))))
+              ((d1 !u8-vec) (put-u8 d0 (+ dp 1) (b64-std-char (+ (* (mod b0 4) 16) (/ b1 16)))))
+              ((d2 !u8-vec) (put-u8 d1 (+ dp 2) (b64-std-char (+ (* (mod b1 16) 4) (/ b2 64)))))
+              ((d3 !u8-vec) (put-u8 d2 (+ dp 3) (b64-std-char (mod b2 64))))
+              (ncol (+ col 4))
+              (ndp (+ dp 4))
+              (is64 (= ncol 64))
+              ((d4 !u8-vec) (if is64 (put-u8 d3 ndp 10) d3)))
+         (encode-b64-64-loop der (+ sp 3) se d4 (if is64 (+ ndp 1) ndp) (if is64 0 ncol) (- rem 1))))))
+
+  (def- encode-b64-64 ((der &u8-vec) (der-pos i64) (der-len i64) (dst !u8-vec) (body-off i64)) -> !u8-vec
+    (if (< der-len 0)
+      dst
+      (encode-b64-64-loop der der-pos (+ der-pos der-len) dst body-off 0 (+ (/ der-len 3) 1))))
+
+  ;; Zero-alloc canonical RFC 7468 64-col LF PEM encoder into caller-owned `dst[dst-off..)`.
+  ;; Validates label, `der` span and `dst` capacity BEFORE writing; leaves `dst` unchanged on error.
+  (def pem-encode-into ((label &u8-vec) (der &u8-vec) (der-pos i64) (der-len i64)
+                        (dst !u8-vec) (dst-off i64)) -> !u8-vec
+    (let ((total (pem-encode-check label der der-pos der-len (u8-vec-len dst) dst-off)))
+      (if (< total 0)
+        dst
+        (let* ((ll (u8-vec-len label))
+               ((d0 !u8-vec) (write-begin-line label ll dst dst-off))
+               (body-off (+ (+ dst-off 17) ll))
+               ((d1 !u8-vec) (encode-b64-64 der der-pos der-len d0 body-off))
+               (end-off (- (+ dst-off total) (+ 15 ll))))
+          (write-end-line label ll d1 end-off)))))
+
+  ;; Checked Result-returning canonical RFC 7468 64-col LF PEM encoder (`Ok pem` or `Err msg`, 16 MiB cap).
+  (def pem-encode-checked ((label &u8-vec) (der &u8-vec) (der-pos i64) (der-len i64)) -> (res/Result u8-vec str)
+    (let ((total (pem-encode-check label der der-pos der-len (max-fixnum) 0)))
+      (cond
+        ((< total 0) (res/Err (pem-err-msg total)))
+        ((> total 16777216) (res/Err "pem: encoded PEM exceeds 16 MiB cap"))
+        (t (res/Ok (pem-encode-into label der der-pos der-len (u8-vec-make total 0) 0)))))))
