@@ -995,33 +995,42 @@
       (list (nth 1 e) (xa-air-sroa-tt-args (nth 2 e) env nil) (not (equal op "jump")))
       nil)))
 
-;; Follows the edge into block `name` carrying `args` (`cx` = `(blocks blkidx inc badt cvm)`). The first block (the
+;; True when `insts[0]` (if any) and `term` of `blk` can possibly be skipped by `xa-air-sroa-tt-walk` (zero-alloc prefilter).
+(def- xa-air-sroa-tt-blk-skippable-p (blk insts)
+  (let* ((term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term)))))
+    (and (or (equal top "jump") (equal top "br"))
+         (or (fx= (vec-len insts) 0)
+             (let ((op (str (xa-air-inst-op (vec-ref insts 0))))) (or (equal op "h.const") (equal op "h.eq") (equal op "h.ne")))))))
+
+;; Follows the edge into block `name` carrying `args` (`cx` = `(blocks blkidx inc badt cvm allow-lift)`). The first block (the
 ;; join) may have any number of predecessors; each later one is skipped only when the previous block is its sole
-;; predecessor and it holds nothing but constants and tests. Returns `(target targs decided region)` for the first block
-;; the walk cannot skip, or nil to abort (a loop header, a special block, an arity mismatch, a cycle, or too long a
+;; predecessor and it holds nothing but constants and tests. Returns `(target targs decided region env prev reg-ks)` for the
+;; first block the walk cannot skip, or nil to abort (a loop header, a special block, an arity mismatch, a cycle, or too long a
 ;; chain). A loop header is never walked through: the retargeted edge would enter its loop below the header, leaving a
 ;; cycle without one.
-(def- xa-air-sroa-tt-walk (name args env cx (steps i64) decided region)
+(def- xa-air-sroa-tt-walk (name args env cx (steps i64) decided region reg-ks prev)
   (let* ((bi (get (nth 1 cx) name))
          (blk (if (null bi) nil (vec-ref (nth 0 cx) bi)))
-         (first (fx= (map-len region) 0)))
-    (if (or (null blk) (has (nth 3 cx) name) (has region name) (fx<= steps 0)
+         (first (null region)))
+    (if (or (null blk) (has (nth 3 cx) name) (and (not first) (has region name)) (fx<= steps 0)
             (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
             (not (fx= (xa-list-len (xa-air-blk-params blk)) (xa-list-len args))))
       nil
       (let* ((single (or first (fx= (xa-list-len (get (nth 2 cx) name)) 1)))
              (insts (xa-air-blk-insts blk))
-             (env1 (xa-air-r2j-bind-params (xa-air-blk-params blk) args env))
-             (env2 (if single (xa-air-sroa-tt-insts insts 0 (vec-len insts) env1 (nth 4 cx)) nil))
+             (can-skip (and single (xa-air-sroa-tt-blk-skippable-p blk insts)))
+             (env1 (if can-skip (xa-air-r2j-bind-params (xa-air-blk-params blk) args (if (null env) (map) env)) nil))
+             (env2 (if (null env1) nil (xa-air-sroa-tt-insts insts 0 (vec-len insts) env1 (nth 4 cx))))
              (nx (if (null env2) nil (xa-air-sroa-tt-next (xa-air-blk-term blk) env2))))
         (cond
           ((not (null nx))
-           (xa-air-sroa-tt-walk (nth 0 nx) (nth 1 nx) env2 cx (fx- steps 1) (or decided (nth 2 nx)) (put region name t)))
+           (xa-air-sroa-tt-walk (nth 0 nx) (nth 1 nx) env2 cx (fx- steps 1) (or decided (nth 2 nx))
+             (put (if first (map) region) name t) (cons name reg-ks) name))
           (first nil)
-          (t (list name args decided region)))))))
+          (t (list name args decided region env prev (reverse reg-ks))))))))
 
 ;; Adds the parameters and destinations of the region blocks `names` to the set `s`.
-(def- xa-air-sroa-tt-defs (names cx s)
+(def xa-air-sroa-tt-defs (names cx s)
   (if (null names)
     s
     (let ((blk (vec-ref (nth 0 cx) (get (nth 1 cx) (car names)))))
@@ -1040,98 +1049,85 @@
         ((eq tag 'sw-arm) (xa-air-sroa-tt-ops-use-p (cons (nth 2 op) (cdr ops)) rn))
         (t (xa-air-sroa-tt-ops-use-p (cdr ops) rn))))))
 
-;; True when a `len-of` fact of `facts` names a member of `rn`.
-(def- xa-air-sroa-tt-facts-use-p (facts rn)
-  (cond
-    ((null facts) nil)
-    ((and (pairp (car facts)) (equal (car (car facts)) "len-of") (has rn (nth 1 (car facts)))) t)
-    (t (xa-air-sroa-tt-facts-use-p (cdr facts) rn))))
-
-;; True when an instruction of `insts` from `i` reads a member of `rn`.
-(def- xa-air-sroa-tt-insts-use-p ((insts vec) i n rn)
-  (cond
-    ((fx>= i n) nil)
-    ((or (xa-air-sroa-tt-ops-use-p (xa-air-inst-args (vec-ref insts i)) rn)
-         (xa-air-sroa-tt-facts-use-p (xa-air-inst-facts (vec-ref insts i)) rn))
-     t)
-    (t (xa-air-sroa-tt-insts-use-p insts (fx+ i 1) n rn))))
-
-;; True when the facts of a block parameter of `ps` name a member of `rn` (a `len-of` fact).
-(def- xa-air-sroa-tt-params-use-p (ps rn)
-  (cond
-    ((null ps) nil)
-    ((xa-air-sroa-tt-facts-use-p (if (and (pairp (cdr (car ps))) (pairp (cdr (cdr (car ps))))) (nth 2 (car ps)) nil) rn) t)
-    (t (xa-air-sroa-tt-params-use-p (cdr ps) rn))))
-
-;; Worklist search from the thread target: true when a block reachable without entering the region reads a region
-;; name in an instruction, a terminator or a parameter fact (the retargeted edge would bypass its definition).
-(def- xa-air-sroa-tt-unsafe-p (work cx region rn seen)
-  (if (null work)
-    nil
-    (let* ((nm (car work)) (bi (get (nth 1 cx) nm)))
-      (if (or (has seen nm) (has region nm) (null bi))
-        (xa-air-sroa-tt-unsafe-p (cdr work) cx region rn seen)
-        (let* ((blk (vec-ref (nth 0 cx) bi)) (insts (xa-air-blk-insts blk)))
-          (if (or (xa-air-sroa-tt-insts-use-p insts 0 (vec-len insts) rn)
-                  (xa-air-sroa-tt-params-use-p (xa-air-blk-params blk) rn)
-                  (xa-air-sroa-tt-ops-use-p (xa-air-term-args (xa-air-blk-term blk)) rn))
-            t
-            (xa-air-sroa-tt-unsafe-p (xa-append-fast (xa-air-sroa-succ-names blk (map)) (cdr work)) cx region rn
-              (put seen nm t))))))))
-
-;; Threaded replacement of the edge `e` leaving block `pname`, or nil: the walk must decide a branch, end at an
-;; ordinary block other than `pname` that is not a loop header, pass it only values defined outside the region, and no
-;; block it reaches without re-entering the region may read a region name.
-(def- xa-air-sroa-tt-edge (e pname cx)
-  (let ((w (if (eq (xa-air-v-op-tag e) 'blk-ref) (xa-air-sroa-tt-walk (nth 1 e) (nth 2 e) (map) cx 12 nil (map)) nil)))
+;; Threaded replacement of edge `e` from `pname` with memoized per-`(join, last-blk, target)` analysis `cache`.
+;; Returns nil on zero-alloc unchanged misses, or `(result . cache1)` where `result` is nil, a `blk-ref`, or `(lift w info)`.
+(def- xa-air-sroa-tt-edge (e pname cx cache)
+  (let ((w (if (eq (xa-air-v-op-tag e) 'blk-ref) (xa-air-sroa-tt-walk (nth 1 e) (nth 2 e) nil cx 12 nil nil nil nil) nil)))
     (if (or (null w) (not (nth 2 w)) (equal (nth 0 w) pname) (has (nth 3 w) pname))
       nil
-      (let* ((tb (vec-ref (nth 0 cx) (get (nth 1 cx) (nth 0 w))))
-             (rn (xa-air-sroa-tt-defs (map-keys (nth 3 w)) cx (map))))
-        (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "loop-header") (xa-air-sroa-tt-ops-use-p (nth 1 w) rn)
-                (xa-air-sroa-tt-unsafe-p (list (nth 0 w)) cx (nth 3 w) rn (map)))
+      (let ((tb (vec-ref (nth 0 cx) (get (nth 1 cx) (nth 0 w)))))
+        (if (xa-air-v-has-attr-p (xa-air-blk-attrs tb) "loop-header")
           nil
-          (xa-air-bref (nth 0 w) (nth 1 w)))))))
-
-;; Terminator arguments `ops` with the first threadable block reference replaced. Returns `(ops . changed)`.
-(def- xa-air-sroa-tt-term-ops (ops pname cx acc)
+          (let* ((jnm (nth 1 e))
+                 (pnm (nth 5 w))
+                 (tnm (nth 0 w))
+                 (hit (xa-tt-cache-get cache jnm pnm tnm))
+                 (ar (if (null hit) (xa-tt-analyze-target jnm tnm (nth 3 w) (nth 6 w) cx cache) nil))
+                 (info (if (null hit) (car ar) hit))
+                 (cache1 (if (null hit) (xa-tt-cache-put (cdr ar) jnm pnm tnm info) cache)))
+            (cond
+              ((eq info 'reject) (if (eq cache1 cache) nil (cons nil cache1)))
+              ((xa-air-sroa-tt-ops-use-p (nth 1 w) (nth 1 info)) (if (eq cache1 cache) nil (cons nil cache1)))
+              ((eq (car info) 'direct) (cons (xa-air-bref (nth 0 w) (nth 1 w)) cache1))
+              (t (cons (list 'lift w info) cache1)))))))))
+;; Scan terminator args `ops` for the first threadable block reference (zero alloc on misses).
+;; Returns updated `cache` (non-pair) when nothing threads, `(cons 'lifted blocks)`, or `(cons 'rewritten new-ops)`.
+(def- xa-air-sroa-tt-term-ops (blocks b op term all-ops ops ei pname cx cache)
   (if (null ops)
-    (cons (reverse acc) nil)
-    (let ((ne (xa-air-sroa-tt-edge (car ops) pname cx)))
-      (if (null ne)
-        (xa-air-sroa-tt-term-ops (cdr ops) pname cx (cons (car ops) acc))
-        (cons (xa-append-fast (reverse acc) (cons ne (cdr ops))) t)))))
-
+    cache
+    (let* ((er (xa-air-sroa-tt-edge (car ops) pname cx cache))
+           (ne (if (null er) nil (car er)))
+           (c1 (if (null er) cache (cdr er))))
+      (cond ((null ne) (xa-air-sroa-tt-term-ops blocks b op term all-ops (cdr ops) (fx+ ei 1) pname cx c1))
+            ((eq (car ne) 'lift)
+             (let ((lb (xa-air-sroa-tt-try-lift blocks b op term ei (car ops) pname cx (nth 1 ne) (nth 2 ne))))
+               (if (null lb) (xa-air-sroa-tt-term-ops blocks b op term all-ops (cdr ops) (fx+ ei 1) pname cx c1)
+                 (cons 'lifted lb))))
+            (t (cons 'rewritten (xa-tt-replace-at all-ops 0 ei ne nil)))))))
 ;; Blocks with the first threadable `jump` / `br` edge (from block `b`) retargeted, or nil when no edge threads.
-(def- xa-air-sroa-tt-scan (blocks (b i64) (nb i64) cx)
-  (if (fx>= b nb)
-    nil
-    (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (op (str (xa-air-term-op term)))
-           (r (if (or (equal op "jump") (equal op "br")) (xa-air-sroa-tt-term-ops (xa-air-term-args term) (xa-air-blk-name blk) cx nil) nil)))
-      (if (or (null r) (not (cdr r)))
-        (xa-air-sroa-tt-scan blocks (fx+ b 1) nb cx)
-        (xa-air-opt-h-merge-blks blocks 0 nb
-          (put (map) b
-            (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
-              (xa-air-mk-term op (car r) (xa-air-term-src term) (xa-air-term-attrs term)) (xa-air-blk-attrs blk)))
-          nil)))))
+(def- xa-air-sroa-tt-scan (blocks (b i64) (nb i64) cx cache)
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (op (str (xa-air-term-op term))))
+      (if (not (or (equal op "jump") (equal op "br")))
+        (xa-air-sroa-tt-scan blocks (fx+ b 1) nb cx cache)
+        (let* ((targs (xa-air-term-args term))
+               (r (xa-air-sroa-tt-term-ops blocks b op term targs targs 0 (xa-air-blk-name blk) cx cache)))
+          (cond ((not (pairp r)) (xa-air-sroa-tt-scan blocks (fx+ b 1) nb cx r))
+                ((eq (car r) 'lifted) (cdr r))
+                (t (xa-air-opt-h-merge-blks blocks 0 nb
+                     (put (map) b (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
+                       (xa-air-mk-term op (cdr r) (xa-air-term-src term) (xa-air-term-attrs term)) (xa-air-blk-attrs blk))) nil))))))))
 
 ;; Threads up to `fuel` edges, one per round over a freshly indexed CFG. Returns the new blocks, or nil if none threads.
-(def- xa-air-sroa-tt-loop (blocks (nb i64) blkidx cvm (fuel i64) chg)
+(def- xa-air-sroa-tt-loop (blocks (nb i64) blkidx cvm allow-lift (fuel i64) chg)
   (if (fx<= fuel 0)
     (if chg blocks nil)
     (let* ((cfg (xa-air-sroa-cfg-loop blocks 0 nb (map) (map)))
-           (r (xa-air-sroa-tt-scan blocks 0 nb (list blocks blkidx (car cfg) (cdr cfg) cvm))))
-      (if (null r) (if chg blocks nil) (xa-air-sroa-tt-loop r nb blkidx cvm (fx- fuel 1) t)))))
+           (r (xa-air-sroa-tt-scan blocks 0 nb (list blocks blkidx (car cfg) (cdr cfg) cvm allow-lift) nil)))
+      (if (null r) (if chg blocks nil) (xa-air-sroa-tt-loop r nb blkidx cvm allow-lift (fx- fuel 1) t)))))
 
+;; Zero-alloc check that every instruction in `insts[i..n)` is `h.const`, `h.eq`, or `h.ne`.
+(def- xa-air-sroa-tt-all-ce-p (insts (i i64) (n i64))
+  (if (fx>= i n) t
+    (let ((op (str (xa-air-inst-op (vec-ref insts i)))))
+      (and (or (equal op "h.const") (equal op "h.eq") (equal op "h.ne")) (xa-air-sroa-tt-all-ce-p insts (fx+ i 1) n)))))
+;; Zero-alloc prescan: `xa-air-sroa-tt-walk` can only decide a branch if at least one non-loop-header `br` block
+;; contains exclusively `h.const`/`h.eq`/`h.ne` instructions; skip building `blkidx`/`cvm`/`cfg` otherwise.
+(def- xa-air-sroa-tt-has-decider-p (blocks (b i64) (nb i64))
+  (if (fx>= b nb) nil
+    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)))
+      (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")
+               (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
+               (let ((iv (xa-air-blk-insts blk))) (xa-air-sroa-tt-all-ce-p iv 0 (vec-len iv))))
+        t (xa-air-sroa-tt-has-decider-p blocks (fx+ b 1) nb)))))
 ;; Constant-tag jump threading of a handler-free function of at most 600 blocks (`fn` itself when nothing threads).
 (def- xa-air-sroa-tt-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
-    (if (or (fx< nb 3) (fx> nb 600) (xa-air-opt-has-handler-p blocks 0 nb))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (attrs (xa-air-fn-attrs fn)))
+    (if (or (fx< nb 3) (fx> nb 600) (not (xa-air-sroa-tt-has-decider-p blocks 0 nb)) (xa-air-opt-has-handler-p blocks 0 nb))
       fn
-      (let ((r (xa-air-sroa-tt-loop blocks nb (xa-air-sroa-blkidx blocks 0 nb (map)) (xa-air-sroa-cv-scan blocks 0 nb (map)) 8 nil)))
+      (let* ((allow-lift (and (fx<= nb 80) (not (xa-air-v-has-attr-p attrs "opt-size")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))))
+             (r (xa-air-sroa-tt-loop blocks nb (xa-air-sroa-blkidx blocks 0 nb (map))
+                  (xa-air-sroa-cv-scan blocks 0 nb (map)) allow-lift 8 nil)))
         (if (null r) fn (xa-air-opt-rebuild-fn fn r))))))
 
 ;; Adds, for each fact-free parameter of `ps` whose argument is a variable, `param -> argument` to `subst` and its index

@@ -2141,10 +2141,14 @@
     (fast-p (let ((hlr (xa-air-h2l-mod hmod))) (if (xa-air-err-p hlr) (error (cdr hlr)) (xa-on-ret (cdr hlr) nil on-p))))
     ((not (and (pairp hmod) (eq (car hmod) 'air-mod))) (error "xa-air-opt-h-mod: expected air-mod record"))
     (t (let* ((hmod0 (if (and cw-p (not no-inline-p)) (xa-air-cwclo-mod hmod) hmod))
+              (f64v-fl (if (xa-f64v-mod-has-make-p (xa-air-mod-funcs hmod0)) 'yes 'no))
               (rh1 (cond (no-inline-p (xa-on-ret hmod0 nil on-p))
-                         ((xa-pgo-active-p pgo) (xa-on-ret (xa-air-opt-h-inline-mod-pgo hmod0 pgo) nil on-p))
-                         (t (xa-air-opt-h-inline-mod-on hmod0 on-p))))
-              (hmod1 (xa-on-v rh1 on-p)) (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
+                         ((xa-pgo-active-p pgo)
+                          (xa-on-ret (car (xa-air-opt-h-inline-mod-pgo-r hmod0 t f64v-fl pgo
+                                            (if (xa-pgo-replay-p pgo) (xa-pgo-airh-init-room (xa-air-mod-funcs hmod0)) 0))) nil on-p))
+                         (t (xa-air-opt-h-inline-mod-opts-on hmod0 t f64v-fl on-p))))
+              (hmod1 (xa-on-v rh1 on-p))
+              (data-kinds (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
               (rhl (xa-air-opt-hl-fns-opts-on-sb (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
                      (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding")))
               (lfns (xa-air-l-fix-effects-opts (xa-on-v rhl on-p) (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))

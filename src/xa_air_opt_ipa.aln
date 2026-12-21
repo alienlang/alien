@@ -1458,18 +1458,18 @@
         t
         (xa-air-opt-par-has-tc-site-p blocks (fx+ b 1) nb cand-map self)))))
 ;; Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses).
-(def- xa-air-opt-par-tcd-fast-loop (fns orig cand-map acc chg)
+(def- xa-air-opt-par-tcd-fast-loop (fns orig cand-map fac-m acc chg)
   (if (null fns)
     (if chg (reverse acc) orig)
     (let* ((fn (car fns))
            (blks (xa-air-fn-blocks fn))
            (nfn (if (xa-air-opt-par-has-tc-site-p blks 0 (vec-len blks) cand-map (xa-air-fn-name fn))
-                  (xa-air-opt-h-tc-devirt-fn fn cand-map)
+                  (xa-air-opt-h-tc-devirt-fn fn cand-map fac-m)
                   fn)))
-      (xa-air-opt-par-tcd-fast-loop (cdr fns) orig cand-map (cons nfn acc) (or chg (not (eq nfn fn)))))))
+      (xa-air-opt-par-tcd-fast-loop (cdr fns) orig cand-map fac-m (cons nfn acc) (or chg (not (eq nfn fn)))))))
 ;; Fast sparse tailcall-devirt driver preserving list identity when unchanged.
-(def xa-air-opt-par-tc-devirt-fns (fns orig cand-map)
-  (xa-air-opt-par-tcd-fast-loop fns orig cand-map nil nil))
+(def xa-air-opt-par-tc-devirt-fns (fns orig cand-map fac-m)
+  (xa-air-opt-par-tcd-fast-loop fns orig cand-map fac-m nil nil))
 ;; Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site.
 (def- xa-air-opt-par-has-kclo-insts-p (insts (i i64) (n i64))
   (if (fx>= i n)
