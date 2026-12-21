@@ -2437,7 +2437,8 @@
                 (cdr r1) (cons ins (xa-be-x64-br-flush pending xs acc)) t))
              (t (xa-be-x64-pp-dm120-rw orig r1 lt-m ref-m has-ind no-mv-ret-p lv-ctx pending acc chg)))))
         (120
-         (let ((hit (xa-be-x64-pp-i32-dec-try xs lt-m no-mv-ret-p)))
+         (let* ((d0 (xa-be-x64-pp-i32-dec-try xs lt-m no-mv-ret-p))
+                (hit (if (not (null d0)) d0 (xa-be-x64-pp-i32-inc-idx-try xs lt-m ref-m has-ind no-mv-ret-p lv-ctx))))
            (cond
              ((not (null hit))
               (xa-be-x64-pp-dm120-rw orig (cdr hit) lt-m ref-m has-ind no-mv-ret-p lv-ctx

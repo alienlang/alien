@@ -1,0 +1,242 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression: cross-target i32 range-check elision & 1-branch fold, indexed add32+jo overflow
+;; (positive +8 and negative -8, plus implicit rax/rdx div guard), AIR-L descending-IV range BCE
+;; (step 1, step 8, non-divisible c0, 0/-1/INT64_MIN trip, negative base, chained shl3 guard,
+;; OOB trap, pair-offset f64-vec-ref, non-zero min-sp), ZMM i32/f32/i64 vec-make fills & traps,
+;; and leaf-loop single-read ro-spill-r10 promotion.
+
+;; Store dynamic integer `v` into `dst[idx]` to exercise the 1-branch `sext(trunc(x)) == x` i32 range guard.
+(def- store-i32-dyn ((dst !i32-vec) (idx i64) (v i64)) -> !i32-vec
+  (i32-vec-set dst idx v))
+
+;; Exercise statically elided i32 range checks: `sext i32`, `and 0x7fff`, `sar` of `sext i32`, `or`/`xor`/`select`.
+(def- store-i32-elided ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n)
+    dst
+    (let* ((a (i32-vec-ref src i))
+           (b (fxand (fx+ i 1234567) 32767))
+           (c (fxshr a 3))
+           (d (fxor a (fxxor b c)))
+           (e (if (fx= (fxand i 1) 0) d c))
+           ((d1 !i32-vec) (i32-vec-set dst i e)))
+      (store-i32-elided src d1 (fx+ i 1) n))))
+
+;; Exercise unsigned right shift by 32 (4294967295, must trap) into `i32-vec-set`.
+(def- store-ushr32 ((dst !i32-vec) (x i64)) -> !i32-vec
+  (let ((v (u64->i64 (u64-shr (u64 x) (u64 32)))))
+    (if (fixnump v) (i32-vec-set dst 0 v) dst)))
+
+;; Exercise unsigned right shift by 33 (`<= 2^31 - 1`, fits cleanly in i32 range).
+(def- store-ushr33 ((dst !i32-vec) (x i64)) -> !i32-vec
+  (let ((v (u64->i64 (u64-shr (u64 x) (u64 33)))))
+    (if (fixnump v) (i32-vec-set dst 0 v) dst)))
+
+;; Exercise indexed `i32` load + `+8` overflow guard (x86-64 `movl + addl $8 + jo`).
+(def- inc8-indexed-lp ((buf !i32-vec) (i i64) (n i64) (tag i64)) -> !i32-vec
+  (if (fx>= i n)
+    buf
+    (let* (((b1 !i32-vec) (i32-vec-set buf i tag))
+           ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) tag))
+           (cur (i32-vec-ref b2 (fx+ i 2)))
+           ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) (fx+ cur 8))))
+      (inc8-indexed-lp b3 (fx+ i 3) n tag))))
+
+;; Allocate an `i32-vec`, seed 3 entries, and run `inc8-indexed-lp` so x86-64 emits `movl + addl $8 + jo`.
+(def- run-inc8-indexed ((n i64) (v2 i64) (v44 i64) (v47 i64)) -> i32-vec
+  (let* (((b0 !i32-vec) (i32-vec-make n 0))
+         ((b1 !i32-vec) (i32-vec-set b0 2 v2))
+         ((b2 !i32-vec) (i32-vec-set b1 44 v44))
+         ((b3 !i32-vec) (i32-vec-set b2 47 v47))
+         (tag (i32-vec-ref b3 0)))
+    (inc8-indexed-lp b3 0 n tag)))
+
+;; Exercise indexed `i32` load + `-8` underflow guard (x86-64 `movl + addl $-8 + jo`).
+(def- dec8-indexed-lp ((buf !i32-vec) (i i64) (n i64) (tag i64)) -> !i32-vec
+  (if (fx>= i n)
+    buf
+    (let* (((b1 !i32-vec) (i32-vec-set buf i tag))
+           ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) tag))
+           (cur (i32-vec-ref b2 (fx+ i 2)))
+           ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) (fx- cur 8))))
+      (dec8-indexed-lp b3 (fx+ i 3) n tag))))
+
+;; Allocate an `i32-vec`, seed 3 entries, and run `dec8-indexed-lp` so x86-64 emits `movl + addl $-8 + jo`.
+(def- run-dec8-indexed ((n i64) (v2 i64) (v44 i64) (v47 i64)) -> i32-vec
+  (let* (((b0 !i32-vec) (i32-vec-make n 0))
+         ((b1 !i32-vec) (i32-vec-set b0 2 v2))
+         ((b2 !i32-vec) (i32-vec-set b1 44 v44))
+         ((b3 !i32-vec) (i32-vec-set b2 47 v47))
+         (tag (i32-vec-ref b3 0)))
+    (dec8-indexed-lp b3 0 n tag)))
+
+;; Exercise `i32-vec-ref` followed by runtime `fx/` (`cqo`/`idiv` clobbering implicit `rax`/`rdx`) before `+8` store.
+(def div-inc-i32 ((buf !i32-vec) (i i64) (n i64) (num i64) (den i64)) -> !i32-vec
+  (if (fx>= i n)
+    buf
+    (let* ((cur (i32-vec-ref buf (fx+ i 2)))
+           (q (fx/ (fx+ num i) den))
+           ((b1 !i32-vec) (i32-vec-set buf i q))
+           ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 2) (fx+ cur 8))))
+      (div-inc-i32 b2 (fx+ i 3) n num den))))
+
+;; Descending-IV pair-offset `f64-vec-ref` loop (`step = 1`, `soff = base + 2*(sp - 1)`, `soff` and `soff + 1`).
+(def- desc-pair-sum ((fmem &f64-vec) (base i64) (sp i64) (acc f64)) -> f64
+  (if (fx<= sp 0)
+    acc
+    (let* ((nsp (fx- sp 1))
+           (soff (fx+ base (fxshl nsp 1)))
+           (vx (f64-vec-ref fmem soff))
+           (vy (f64-vec-ref fmem (fx+ soff 1))))
+      (desc-pair-sum fmem base nsp (f64+ acc (f64+ vx vy))))))
+
+;; Descending-IV loop with `step = 8` (`c > 0`, `c' = c - 8`) testing exact mod-8 divisibility guard.
+(def- desc-step8-sum ((v &i64-vec) (base i64) (c i64) (acc i64)) -> i64
+  (if (fx<= c 0)
+    acc
+    (let* ((nc (fx- c 8))
+           (x (i64-vec-ref v (fx+ base nc))))
+      (desc-step8-sum v base nc (fx+ acc x)))))
+
+;; Descending-IV loop with non-zero lower bound `min-sp` (`sp > min-sp`).
+(def- desc-minsp-sum ((fmem &f64-vec) (base i64) (sp i64) (min-sp i64) (acc f64)) -> f64
+  (if (fx<= sp min-sp)
+    acc
+    (let* ((nsp (fx- sp 1))
+           (soff (fx+ base (fxshl nsp 1)))
+           (vx (f64-vec-ref fmem soff))
+           (vy (f64-vec-ref fmem (fx+ soff 1))))
+      (desc-minsp-sum fmem base nsp min-sp (f64+ acc (f64+ vx vy))))))
+
+;; Helper for chained `(l.shl _ 3)` + clamped-sub limit test (regression against transitive `lm` shift overflow).
+(def- clamp-shl3 ((x any)) -> any
+  (let ((s (u64-shl x (u64 3))))
+    (if (u64>= s (u64 1)) (u64- s (u64 1)) (u64 0))))
+
+;; Build a 2^63-scale limit from `(u8-vec-len v)` via 20 clamped `shl 3` steps inside the same function as the loop.
+;; LICM hoists `lim` into the loop preheader so `xa-air-r2hb-ext-lm-iv` sees the full chained `l.shl` def chain directly.
+(def- desc-chained-shl3-go ((v &u8-vec) (i i64) (bd i64) (a i64)) -> i64
+  (if (fx<= i bd)
+    a
+    (let* ((l0 (u64 (u8-vec-len v)))
+           (x1 (clamp-shl3 l0)) (x2 (clamp-shl3 x1)) (x3 (clamp-shl3 x2)) (x4 (clamp-shl3 x3))
+           (x5 (clamp-shl3 x4)) (x6 (clamp-shl3 x5)) (x7 (clamp-shl3 x6)) (x8 (clamp-shl3 x7))
+           (x9 (clamp-shl3 x8)) (x10 (clamp-shl3 x9)) (x11 (clamp-shl3 x10)) (x12 (clamp-shl3 x11))
+           (x13 (clamp-shl3 x12)) (x14 (clamp-shl3 x13)) (x15 (clamp-shl3 x14)) (x16 (clamp-shl3 x15))
+           (x17 (clamp-shl3 x16)) (x18 (clamp-shl3 x17)) (x19 (clamp-shl3 x18)) (x20 (clamp-shl3 x19))
+           (lim (u64-shl x20 (u64 3)))
+           (s (u64-shl (u64 i) (u64 3)))
+           (hit (if (u64< s lim) 1 0)))
+      (desc-chained-shl3-go v (fx- i 1) bd (fx+ a hit)))))
+
+;; Invoke `desc-chained-shl3-go` at max 61-bit fixnum `c0` for 2 descending iterations.
+(def- desc-chained-shl3-test ((v &u8-vec)) -> i64
+  (let ((c0 1152921504606846975))
+    (desc-chained-shl3-go v c0 (fx- c0 2) 0)))
+
+;; Descending loop with narrowed 8-bit shift (`64 << 1` wraps to `-128` in signed i8) guarding bounds check.
+(def- desc-narrow-shl-lp ((i i64) (lim i64) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* ((raw (fxand (fxshl i 1) 255))
+           (s8 (if (fx>= raw 128) (fx- raw 256) raw))
+           (hit (if (and (fx>= s8 0) (fx< s8 lim)) 1 0)))
+      (desc-narrow-shl-lp (fx- i 1) lim (fx+ acc hit)))))
+
+;; Wrapper calling `desc-narrow-shl-lp` from `n` down to `1`.
+(def- desc-narrow-shl-test ((n i64) (lim i64)) -> i64
+  (desc-narrow-shl-lp n lim 0))
+
+;; Leaf loop with high register pressure so an entry-block constant spills and is read once per iteration.
+(def- leaf-ro-spill ((v &i32-vec) (a i64) (b i64) (c i64) (d i64) (e i64) (lim i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i lim)
+    (fx+ acc (fx+ a (fx+ b (fx+ c (fx+ d e)))))
+    (let* ((x (i32-vec-ref v i))
+           (t1 (fx+ x (fxxor a b)))
+           (t2 (fx+ t1 (fxxor c d)))
+           (t3 (fx+ t2 (fx+ e (fxshl i 1)))))
+      (leaf-ro-spill v (fx+ a 1) (fx+ b 2) (fx+ c 3) (fx+ d 4) (fx+ e 5) lim (fx+ i 1) (fx+ acc t3)))))
+
+;; Build a 10-element f64-vec `(1.0 2.0 ... 10.0)`.
+(def- make-f10 () -> f64-vec
+  (let* (((v0 !f64-vec) (f64-vec-make 10 0.0))
+         ((v1 !f64-vec) (f64-vec-set v0 0 1.0))
+         ((v2 !f64-vec) (f64-vec-set v1 1 2.0))
+         ((v3 !f64-vec) (f64-vec-set v2 2 3.0))
+         ((v4 !f64-vec) (f64-vec-set v3 3 4.0))
+         ((v5 !f64-vec) (f64-vec-set v4 4 5.0))
+         ((v6 !f64-vec) (f64-vec-set v5 5 6.0))
+         ((v7 !f64-vec) (f64-vec-set v6 6 7.0))
+         ((v8 !f64-vec) (f64-vec-set v7 7 8.0))
+         ((v9 !f64-vec) (f64-vec-set v8 8 9.0)))
+    (f64-vec-set v9 9 10.0)))
+
+;; Verify i32/f32/i64 vec-make lengths and boundary values across small, medium, and ZMM-threshold sizes.
+(def- check-vec-make-edges () -> any !try
+  (let* ((a0 (i32-vec-make 0 7))
+         (a1 (i32-vec-make 1 -9))
+         (a15 (i32-vec-make 15 11))
+         (a16 (i32-vec-make 16 -13))
+         (a127 (i32-vec-make 127 17))
+         (a128 (i32-vec-make 128 -19))
+         (f0 (f32-vec-make 0 1.5))
+         (f128 (f32-vec-make 128 2.5))
+         (l0 (i64-vec-make 0 9))
+         (l128 (i64-vec-make 128 -555))
+         (neg32 (at (xa-try (lambda () (i32-vec-make -1 0))) 0))
+         (negf32 (at (xa-try (lambda () (f32-vec-make -1 0.0))) 0))
+         (neg64 (at (xa-try (lambda () (i64-vec-make -1 0))) 0)))
+    (list (i32-vec-len a0) (i32-vec-ref a1 0) (i32-vec-ref a15 14) (i32-vec-ref a16 15)
+      (i32-vec-ref a127 126) (i32-vec-ref a128 127)
+      (f32-vec-len f0) (f32-vec-ref f128 127) (i64-vec-len l0) (i64-vec-ref l128 127)
+      neg32 negf32 neg64)))
+
+;; Verify i32 boundaries/elision/overflow, descending-IV BCE + traps, ZMM vec-make fills, and leaf ro-spill.
+(def main () -> any !try
+  (let* (((iv0 !i32-vec) (i32-vec-make 4 0))
+         ((iv1 !i32-vec) (store-i32-dyn iv0 0 -2147483648))
+         (iv2 (store-i32-dyn iv1 1 2147483647))
+         (r-min (i32-vec-ref iv2 0))
+         (r-max (i32-vec-ref iv2 1))
+         (r-ovf-hi (at (xa-try (lambda () (store-i32-dyn (i32-vec-make 2 0) 0 2147483648))) 0))
+         (r-ovf-lo (at (xa-try (lambda () (store-i32-dyn (i32-vec-make 2 0) 0 -2147483649))) 0))
+         (r-ushr32 (at (xa-try (lambda () (store-ushr32 (i32-vec-make 2 0) -1))) 0))
+         (r-ushr33 (i32-vec-ref (store-ushr33 (i32-vec-make 2 0) -1) 0))
+         (el-out (store-i32-elided iv2 (i32-vec-make 4 0) 0 4))
+         (r-el (list (i32-vec-ref el-out 0) (i32-vec-ref el-out 1)))
+         (ib-ok (run-inc8-indexed 48 2147483639 100 -50))
+         (r-inc-ok (list (i32-vec-ref ib-ok 2) (i32-vec-ref ib-ok 44) (i32-vec-ref ib-ok 47)))
+         (r-inc-ovf (at (xa-try (lambda () (run-inc8-indexed 48 0 2147483640 0))) 0))
+         (db-ok (run-dec8-indexed 48 -2147483640 0 100))
+         (r-dec-ok (list (i32-vec-ref db-ok 2) (i32-vec-ref db-ok 47)))
+         (r-dec-ovf (at (xa-try (lambda () (run-dec8-indexed 48 0 -2147483641 0))) 0))
+         (div-out (div-inc-i32 (i32-vec-make 12 -10) 0 12 37 (fx+ 3 (i32-vec-ref iv2 3))))
+         (r-div (list (i32-vec-ref div-out 0) (i32-vec-ref div-out 2) (i32-vec-ref div-out 9) (i32-vec-ref div-out 11)))
+         (f10 (make-f10))
+         (r-d1 (desc-pair-sum f10 0 5 0.0))
+         (r-d1-off (desc-pair-sum f10 2 4 0.0))
+         (r-d0 (desc-pair-sum f10 0 0 0.0))
+         (r-dneg (desc-pair-sum f10 0 -1 0.0))
+         (r-di64min (desc-pair-sum f10 0 -1152921504606846976 0.0))
+         (r-dmin (desc-minsp-sum f10 0 5 2 0.0))
+         (r-doob-base (at (xa-try (lambda () (desc-pair-sum f10 -20 2 0.0))) 0))
+         (r-doob-hi (at (xa-try (lambda () (desc-pair-sum f10 2 5 0.0))) 0))
+         (r-doob-ovf (at (xa-try (lambda () (desc-pair-sum f10 0 576460752303423488 0.0))) 0))
+         (r-shl3-chain (desc-chained-shl3-test (u8-vec-make (fx+ 1 (i32-vec-ref iv2 3)) 0)))
+         (r-narrow-shl (desc-narrow-shl-test 64 129))
+         ((v24a !i64-vec) (i64-vec-make 24 7))
+         (v24 (i64-vec-set v24a 19 999))
+         (r-s8-ok (desc-step8-sum v24 0 24 0))
+         (r-s8-nondiv (desc-step8-sum v24 0 3 0))
+         (r-s8-oob (at (xa-try (lambda () (desc-step8-sum v24 -25 3 0))) 0))
+         (z32a (i32-vec-make 129 -123456))
+         (z32b (i32-vec-make 256 2147483647))
+         (z64 (i64-vec-make 130 -999999999999))
+         (zf32 (f32-vec-make 131 3.5))
+         (r-zmm (list (i32-vec-ref z32a 0) (i32-vec-ref z32a 128) (i32-vec-ref z32b 255)
+                  (i64-vec-ref z64 0) (i64-vec-ref z64 129) (f32-vec-ref zf32 0) (f32-vec-ref zf32 130)))
+         (r-edges (check-vec-make-edges))
+         (r-leaf (leaf-ro-spill z32b 1 2 3 4 5 8 0 0)))
+    (list r-min r-max r-ovf-hi r-ovf-lo r-ushr32 r-ushr33 r-el
+      r-inc-ok r-inc-ovf r-dec-ok r-dec-ovf r-div
+      r-d1 r-d1-off r-d0 r-dneg r-di64min r-dmin r-doob-base r-doob-hi r-doob-ovf r-shl3-chain r-narrow-shl
+      r-s8-ok r-s8-nondiv r-s8-oob r-zmm r-edges r-leaf)))

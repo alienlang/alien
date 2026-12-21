@@ -2483,7 +2483,7 @@
 ;; BFS from entry finding the frame-free hot region `hot-m` and its cold entry boundary `bdry-m`.
 (def- xa-be-x64-swhr-bfs (wl blk-m fall-m flag-m hot-m bdry-m has-ex (nblks i64) (nins i64))
   (cond
-    ((or (fx> nblks 24) (fx> nins 120)) nil)
+    ((or (fx> nblks 40) (fx> nins 160)) nil)
     ((null wl) (list hot-m bdry-m has-ex nins))
     (t
       (let ((l (car wl)))
@@ -2959,9 +2959,10 @@
             (xa-be-x64-pp-reaches-rt0-p d (cons (cons (cdr t1) fok) (cdr wl)) lt-m (fx- k 1)))
            (t nil))))))
 
-;; True when `d` and RFLAGS are dead at jump target `tl` (or `tl` reaches only 0-arg noreturn traps without reading `d` or flags).
+;; True when non-pinned `d` and RFLAGS are dead at jump target `tl` (or `tl` reaches only 0-arg noreturn traps without reading `d` or flags).
 (def xa-be-x64-pp-i32-trap-dead-p ((d i64) tl lt-m no-mv-ret-p) -> bool
   (and (not (null tl))
+       (not (or (fx= d 4) (fx= d 5) (fx= d 12) (fx= d 13) (fx= d 15)))
        (or (xa-be-x64-pp-reaches-rt0-p d (list (cons tl nil)) lt-m 8)
            (and (xa-be-x64-pp-r2-dead-sr-p d tl lt-m no-mv-ret-p 96)
                 (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16)))))
