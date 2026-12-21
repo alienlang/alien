@@ -8926,17 +8926,17 @@
 (def xa-macho-align-up (n align)
   (let ((rem (fxand n (fx- align 1)))) (if (fx= rem 0) n (fx+ n (fx- align rem)))))
 
-;; Map an Apple OS string ("darwin", "ios", "ios-sim") to its Mach-O LC_BUILD_VERSION platform id.
+;; Map an Apple OS string ("darwin", "ios", "ios-sim", "none") to its Mach-O LC_BUILD_VERSION platform id.
 (def xa-macho-platform-id (os)
   (cond
-    ((equal os "darwin") 1)
+    ((or (equal os "darwin") (equal os "none")) 1)
     ((equal os "ios") 2)
     ((equal os "ios-sim") 7)
     (t (error (cat "xa-obj-macho-emit: unsupported Apple OS: " (str os))))))
 
-;; Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
+;; Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS/none, 16.0.0 iOS/iOS-sim).
 (def- xa-macho-default-minos (os)
-  (if (equal os "darwin") (xa-macho-pack-ver 14 0 0) (xa-macho-pack-ver 16 0 0)))
+  (if (or (equal os "darwin") (equal os "none")) (xa-macho-pack-ver 14 0 0) (xa-macho-pack-ver 16 0 0)))
 
 ;; Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
 (def- xa-macho-sec-ord (sec has-ro)
@@ -9784,11 +9784,12 @@
      3)
     (t 4)))
 
-;; Compute Mach-O 64 `LC_SEGMENT_64.fileoff` (480 base + 80/optional section), rounded up to 32 B when `__text` or
-;; `__data` requires `2^5` alignment so both `section_64.addr` and `section_64.offset` stay `0 mod 32`.
+;; Compute Mach-O 64 `LC_SEGMENT_64.fileoff` (480 base + 80/optional section), rounded up to `2^max(text-al,data-al)`
+;; when `text-al >= 5` or `data-al >= 5` so both `section_64.addr` and `section_64.offset` honor alignment.
 (def- xa-macho-hdr-fileoff (nsects text-al data-al)
-  (let ((fo0 (fx+ 240 (fx* nsects 80))))
-    (if (or (fx>= text-al 5) (fx>= data-al 5)) (xa-macho-align-up fo0 32) fo0)))
+  (let ((fo0 (fx+ 240 (fx* nsects 80)))
+        (mx (if (fx> text-al data-al) text-al data-al)))
+    (if (fx>= mx 5) (xa-macho-align-up fo0 (fxshl 1 mx)) fo0)))
 
 ;; Parse optional Mach-O `--function-sections` / text-alignment metadata from `bundle` into `#(mgc-p text-al text-alv dal-info allow-m)`.
 (def- xa-macho-gc-meta (bundle)
@@ -9799,7 +9800,7 @@
                        ((and mgc-p (numberp (cdr gr0))) (cdr gr0))
                        (t 4)))
          (text-al (cond ((and mgc-p (fx>= al-raw 2) (fx<= al-raw 5)) al-raw)
-                        ((and mal-p (fx>= al-raw 4) (fx<= al-raw 5)) al-raw)
+                        ((and mal-p (fx>= al-raw 2) (fx<= al-raw 6)) al-raw)
                         (t 4)))
          (text-alv (if (and (or mgc-p mal-p) (pairp (cdr gr0)) (pairp (cddr gr0))) (nth 2 gr0) nil))
          (dal-info (if (and (or mgc-p mal-p) (fx> (xa-list-len gr0) 3)) (nth 3 gr0) nil))
@@ -9970,6 +9971,480 @@
 ;; Emit Mach-O 64 `.o` from `bundle` to `path` (CLI helper for synthetic Mach-O tests).
 (def xa-obj-macho-emit-file (bundle path) !fs-rw
   (progn (xa-obj-write-file path (xa-obj-macho-emit bundle)) 0))
+
+;;; ============================================================================
+;;; Typed Alien-S Native ARM64 Mach-O64 Relocatable Object Builder & Verifier
+;;; ============================================================================
+
+;; Validate dotted Apple version string `<major>[.<minor>[.<patch>]]` (major 1..999, minor/patch 0..255).
+(def- xa-fs-parse-ver-comp (s i n cur dig mx)
+  (cond
+    ((or (fx>= i n) (fx= (char-code-at s i) 46)) (if (and (fx> dig 0) (fx<= cur mx)) (cons cur i) nil))
+    ((and (fx>= (char-code-at s i) 48) (fx<= (char-code-at s i) 57))
+     (let ((v (fx+ (fx* cur 10) (fx- (char-code-at s i) 48))))
+       (if (fx> v mx) nil (xa-fs-parse-ver-comp s (fx+ i 1) n v (fx+ dig 1) mx))))
+    (t nil)))
+
+;; Validate optional Apple version string for `--minos`/`--sdk-version`, returning packed Mach-O u32 or 0.
+(def xa-fs-validate-apple-ver (raw flag)
+  (if (null raw)
+    0
+    (let* ((n (if (stringp raw) (len raw) 0))
+           (c0 (if (fx> n 0) (xa-fs-parse-ver-comp raw 0 n 0 0 999) nil))
+           (maj (if (and (pairp c0) (fx>= (car c0) 1)) (car c0) -1))
+           (p1 (if (pairp c0) (cdr c0) -1))
+           (r1 (cond
+                 ((fx< maj 1) nil)
+                 ((fx= p1 n) (list maj 0 0))
+                 (t (let ((c1 (xa-fs-parse-ver-comp raw (fx+ p1 1) n 0 0 255)))
+                      (cond
+                        ((null c1) nil)
+                        ((fx= (cdr c1) n) (list maj (car c1) 0))
+                        (t (let ((c2 (xa-fs-parse-ver-comp raw (fx+ (cdr c1) 1) n 0 0 255)))
+                             (if (and (not (null c2)) (fx= (cdr c2) n)) (list maj (car c1) (car c2)) nil)))))))))
+      (if (null r1)
+        (error (cat "invalid " (cat flag (cat " version (expected <major>[.<minor>[.<patch>]], major 1..999, minor/patch 0..255): " (str raw)))))
+        (xa-macho-pack-ver (nth 0 r1) (nth 1 r1) (nth 2 r1))))))
+
+;; Validate optional `--android-api <N>` (integer in 21..99), returning integer or 0 when unset.
+(def xa-fs-validate-android-api (raw)
+  (if (null raw)
+    0
+    (let* ((n (if (stringp raw) (len raw) 0))
+           (c0 (if (fx> n 0) (xa-fs-parse-ver-comp raw 0 n 0 0 99) nil)))
+      (if (and (pairp c0) (fx= (cdr c0) n) (fx>= (car c0) 21))
+        (car c0)
+        (error (cat "freestanding: invalid --android-api (expected 21..99): " (str raw)))))))
+
+;; Map AArch64 `--leaf-align` (4|16|32|64) to Mach-O `__text` log2 section alignment.
+(def- xa-fs-macho-align-log2 (la)
+  (cond ((= la 4) 2) ((= la 16) 4) ((= la 32) 5) ((= la 64) 6) (t 5)))
+
+;; Read NUL-terminated ASCII string from binary string `s` starting at `off`.
+(def- xa-fs-macho-cstr-end (s i n)
+  (if (or (fx>= i n) (fx= (char-code-at s i) 0)) i (xa-fs-macho-cstr-end s (fx+ i 1) n)))
+
+;; Walk Mach-O64 `LC_SEGMENT_64` sections locating `__TEXT,__text` as `#(off size align reloff nreloc)`.
+(def- xa-fs-macho-find-text-sec (bs pos rem)
+  (cond
+    ((fx<= rem 0) nil)
+    ((and (equal (sub bs pos (xa-fs-macho-cstr-end bs pos (fx+ pos 16))) "__text")
+          (equal (sub bs (fx+ pos 16) (xa-fs-macho-cstr-end bs (fx+ pos 16) (fx+ pos 32))) "__TEXT"))
+     (vec (xa-macho-u32-at bs (fx+ pos 48)) (xa-macho-u32-at bs (fx+ pos 40))
+          (xa-macho-u32-at bs (fx+ pos 52)) (xa-macho-u32-at bs (fx+ pos 56))
+          (xa-macho-u32-at bs (fx+ pos 60))))
+    (t (xa-fs-macho-find-text-sec bs (fx+ pos 80) (fx- rem 1)))))
+
+;; Walk Mach-O64 load commands collecting `#(tsec seg-fo bv-v sym-v)`.
+(def- xa-fs-macho-walk-lcs (bs pos rem tsec seg-fo bv sym-v)
+  (if (fx<= rem 0)
+    (vec tsec seg-fo bv sym-v)
+    (let ((cmd (xa-macho-u32-at bs pos)) (csz (xa-macho-u32-at bs (fx+ pos 4))))
+      (cond
+        ((fx= cmd 25)
+         (let ((ts (xa-fs-macho-find-text-sec bs (fx+ pos 72) (xa-macho-u32-at bs (fx+ pos 64))))
+               (fo (xa-macho-u32-at bs (fx+ pos 40))))
+           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) (if (null ts) tsec ts) fo bv sym-v)))
+        ((fx= cmd 50)
+         (let ((bvv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
+                         (xa-macho-u32-at bs (fx+ pos 16)))))
+           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bvv sym-v)))
+        ((fx= cmd 2)
+         (let ((sv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
+                        (xa-macho-u32-at bs (fx+ pos 16)) (xa-macho-u32-at bs (fx+ pos 20)))))
+           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bv sv)))
+        (t (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bv sym-v))))))
+
+;; Scan Mach-O64 `nlist_64` table verifying `_`-prefixed external defs and exact undefined symbol list.
+(def- xa-fs-macho-scan-syms (bs symoff stroff strend i n undefs idx-m)
+  (if (fx>= i n)
+    (cons (reverse undefs) idx-m)
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (stx (xa-macho-u32-at bs e))
+           (nty (char-code-at bs (fx+ e 4)))
+           (nsc (char-code-at bs (fx+ e 5)))
+           (nm (sub bs (fx+ stroff stx) (xa-fs-macho-cstr-end bs (fx+ stroff stx) strend)))
+           (ext-p (fx= (fxand nty 1) 1))
+           (und-p (and ext-p (fx= (fxand nty 14) 0) (fx= nsc 0)))
+           (_pfx (if (and ext-p (or (fx= (len nm) 0) (not (fx= (char-code-at nm 0) 95))))
+                   (error (cat "freestanding Mach-O audit: external symbol missing '_' prefix: " nm)) t)))
+      (xa-fs-macho-scan-syms bs symoff stroff strend (fx+ i 1) n
+        (if und-p (cons nm undefs) undefs) (put idx-m i nm)))))
+
+;; Collect all external `ARM64_RELOC_BRANCH26` relocations targeting `want-sym` into map `r_address -> t`.
+(def- xa-fs-macho-ext-reloc-map (bs reloff i n idx-m want-sym m)
+  (if (fx>= i n)
+    m
+    (let* ((p (fx+ reloff (fx* i 8)))
+           (ra (xa-macho-u32-at bs p))
+           (w1 (xa-macho-u32-at bs (fx+ p 4)))
+           (sidx (fxand w1 16777215))
+           (pcrel (fxand (fxshr w1 24) 1))
+           (rlen (fxand (fxshr w1 25) 3))
+           (ext (fxand (fxshr w1 27) 1))
+           (rtype (fxand (fxshr w1 28) 15))
+           (snm (get idx-m sidx)))
+      (if (and (fx= rtype 2) (fx= ext 1) (fx= pcrel 1) (fx= rlen 2) (equal snm want-sym))
+        (xa-fs-macho-ext-reloc-map bs reloff (fx+ i 1) n idx-m want-sym (put m ra t))
+        (xa-fs-macho-ext-reloc-map bs reloff (fx+ i 1) n idx-m want-sym m)))))
+
+;; Verify every expected external trap relocation in `r4s` appears in `rmap` with exact `bl #0` + `brk #0` bytes.
+(def- xa-fs-macho-chk-trap-r4s (r4s rmap code)
+  (if (null r4s)
+    t
+    (let* ((r (car r4s)) (off (nth 0 r)))
+      (if (and (has rmap off) (fx<= (fx+ off 8) (len code))
+               (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
+               (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
+        (xa-fs-macho-chk-trap-r4s (cdr r4s) rmap code)
+        (error "freestanding Mach-O audit: external trap BRANCH26 relocation binding failed")))))
+
+;; Decode all Mach-O64 `__TEXT,__text` `relocation_info` entries (descending file order) into ascending 4-tuples
+;; `(r_offset r_type target_sym r_addend)` for `--emit-symmap` parity with the emitted `.o`.
+(def- xa-fs-macho-parse-all-relocs (bs reloff i n idx-m pend-add acc)
+  (if (fx>= i n)
+    acc
+    (let* ((p (fx+ reloff (fx* i 8)))
+           (ra (xa-macho-u32-at bs p))
+           (w1 (xa-macho-u32-at bs (fx+ p 4)))
+           (sidx (fxand w1 16777215))
+           (ext (fxand (fxshr w1 27) 1))
+           (rtype (fxand (fxshr w1 28) 15)))
+      (if (and (fx= rtype 10) (fx= ext 0))
+        (let ((a24 (if (fx>= sidx 8388608) (fx- sidx 16777216) sidx)))
+          (xa-fs-macho-parse-all-relocs bs reloff (fx+ i 1) n idx-m a24 acc))
+        (let ((tnm
+                (cond
+                  ((fx= ext 1) (get idx-m sidx))
+                  ((fx= sidx 1) "__TEXT,__text")
+                  (t (cat "sect#" (str sidx))))))
+          (xa-fs-macho-parse-all-relocs bs reloff (fx+ i 1) n idx-m 0
+            (xa-cl4 ra rtype (if (stringp tnm) tnm "") pend-add acc)))))))
+
+;; Extract `(cons text-bytes reloc-r4s)` directly from an emitted Mach-O64 `.o` so `--emit-symmap` matches `.o` bytes and relocs.
+(def xa-fs-macho-extract-symmap-info (obj-bytes)
+  (let* ((lc (xa-fs-macho-walk-lcs obj-bytes 32 (xa-macho-u32-at obj-bytes 16) nil -1 nil nil))
+         (tsec (at lc 0)) (sv (at lc 3))
+         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil (map)))
+         (idx-m (cdr sr))
+         (tbytes (sub obj-bytes (at tsec 0) (fx+ (at tsec 0) (at tsec 1))))
+         (r4s (xa-fs-macho-parse-all-relocs obj-bytes (at tsec 3) 0 (at tsec 4) idx-m 0 nil)))
+    (cons tbytes r4s)))
+
+;; True when any parameter in `ps` is a Typed Alien-S `(ptr ...)` spec.
+(def- xa-fs-params-have-ptr-p (ps)
+  (cond ((null ps) nil)
+        ((let ((k (nth 1 (car ps)))) (and (pairp k) (eq (car k) 'ptr))) t)
+        (t (xa-fs-params-have-ptr-p (cdr ps)))))
+
+;; Return a concise C header comment documenting `(ptr T [mut])` semantics when any exported leaf uses `(ptr ...)`, else `""`.
+(def xa-fs-ptr-hdr-note (leaves)
+  (cond
+    ((null leaves) "")
+    ((xa-fs-params-have-ptr-p (nth 2 (car leaves)))
+     (cat "/* Typed Alien-S (ptr T [mut]) parameters are null-checked (NULL traps),\n"
+          " * strictly element-width matched, and element-indexed: p[idx] accesses\n"
+          " * base + idx * sizeof(T) for non-negative idx (negative/overflowing idx traps). */\n\n"))
+    (t (xa-fs-ptr-hdr-note (cdr leaves)))))
+
+;; Parse ACTUAL emitted Mach-O64 `.o` bytes and verify header, alignment, LC_BUILD_VERSION, `_` symbols, UND, and trap relocs.
+(def- xa-fs-verify-emitted-macho-obj (obj-bytes r4s has-oob trap-mode trap-sym leaf-align os minos-v sdk-v)
+  (let* ((_hdr (if (and (fx>= (len obj-bytes) 32)
+                        (fx= (xa-macho-u32-at obj-bytes 0) 4277009103)
+                        (fx= (xa-macho-u32-at obj-bytes 4) 16777228)
+                        (fx= (xa-macho-u32-at obj-bytes 12) 1))
+                 t
+                 (error "freestanding Mach-O audit: invalid ARM64 MH_OBJECT header")))
+         (lc (xa-fs-macho-walk-lcs obj-bytes 32 (xa-macho-u32-at obj-bytes 16) nil -1 nil nil))
+         (tsec (at lc 0)) (seg-fo (at lc 1)) (bv (at lc 2)) (sv (at lc 3))
+         (_lcs (if (and (vecp tsec) (fx>= seg-fo 0) (vecp bv) (vecp sv)) t
+                 (error "freestanding Mach-O audit: missing LC_SEGMENT_64 __TEXT,__text, LC_BUILD_VERSION, or LC_SYMTAB")))
+         (want-plat (xa-macho-platform-id os))
+         (want-minos (if (and (numberp minos-v) (fx> minos-v 0)) minos-v (xa-macho-default-minos os)))
+         (want-sdk (if (and (numberp sdk-v) (fx> sdk-v 0)) sdk-v 0))
+         (_bvc (if (and (fx= (at bv 0) want-plat) (fx= (at bv 1) want-minos) (fx= (at bv 2) want-sdk)) t
+                 (error "freestanding Mach-O audit: LC_BUILD_VERSION platform/minos/sdk mismatch")))
+         (want-al (xa-fs-macho-align-log2 leaf-align))
+         (toff (at tsec 0))
+         (_alc (if (and (fx= (at tsec 2) want-al) (fx= toff seg-fo)
+                        (fx= (mod toff leaf-align) 0) (fx= (mod seg-fo leaf-align) 0))
+                 t
+                 (error "freestanding Mach-O audit: __text alignment or fileoff violates --leaf-align")))
+         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil (map)))
+         (undefs (car sr)) (idx-m (cdr sr))
+         (ext-p (and has-oob (not (eq trap-mode 'inline))))
+         (want-und (if ext-p (list (cat "_" trap-sym)) nil))
+         (_und (if (equal undefs want-und) t
+                 (error (cat "freestanding Mach-O audit: unexpected undefined symbols: " (str undefs))))))
+    (if (not ext-p)
+      obj-bytes
+      (let* ((tbytes (sub obj-bytes toff (fx+ toff (at tsec 1))))
+             (rmap (xa-fs-macho-ext-reloc-map obj-bytes (at tsec 3) 0 (at tsec 4) idx-m (cat "_" trap-sym) (map)))
+             (_cnt (if (fx= (map-len rmap) (xa-list-len r4s)) t
+                     (error "freestanding Mach-O audit: external trap relocation count mismatch")))
+             (_v (xa-fs-macho-chk-trap-r4s r4s rmap tbytes)))
+        obj-bytes))))
+
+;; Emit and verify an ARM64 Mach-O64 relocatable `.o` for Typed Alien-S (`aarch64-apple-{none,darwin,ios,ios-sim}`).
+(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym gdefs leaf-align minos-v sdk-v)
+  (let* ((ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func))))
+         (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
+         (b0 (xa-obj-mk-bundle "aarch64" (xa-tgt-os td) "macho64" nil "" minos-v sdk-v
+               code-bytes "" 0 trelocs nil ldefs gdefs exts))
+         (bundle (xa-obj-set-gc-roots b0 (cons (list 'macho-al (xa-fs-macho-align-log2 leaf-align)) nil)))
+         (obj-bytes (xa-obj-macho-emit bundle)))
+    (xa-fs-verify-emitted-macho-obj obj-bytes r4s has-oob trap-mode trap-sym leaf-align (xa-tgt-os td) minos-v sdk-v)))
+
+;; Format a Typed Alien-S `(ptr elem mut)` parameter spec as its C99/C++20 pointer type prefix.
+(def xa-fs-hdr-ptr-ctype (pk)
+  (let* ((elem (nth 1 pk))
+         (mut-p (nth 2 pk))
+         (base (cond ((eq elem 'u8) "uint8_t *") ((eq elem 'u16) "uint16_t *")
+                     ((eq elem 'u32) "uint32_t *") ((eq elem 'u64) "uint64_t *") (t "int64_t *"))))
+    (if mut-p base (cat "const " base))))
+
+;; Parse Typed Alien-S `(def name (params...) -> i64 ...)` parameter list into `(cons param-specs abi-words)`.
+(def xa-fs-parse-params-meta (ps acc words)
+  (if (null ps)
+    (cons (reverse acc) words)
+    (let* ((p (car ps)) (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p))
+           (pi (xa-air-rt-s-ptr-ty-info ty)))
+      (cond
+        ((eq ty 'i64) (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm 'i64 acc) (fx+ words 1)))
+        ((and (pairp ty) (eq (car ty) 'slice) (pairp (cdr ty)) (eq (nth 1 ty) 'u8))
+         (let ((mut-p (and (pairp (cdr (cdr ty))) (eq (nth 2 ty) 'mut))))
+           (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (if mut-p 'slice-mut 'slice-ro) acc) (fx+ words 2))))
+        ((not (null pi))
+         (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (list 'ptr (car pi) (cdr pi)) acc) (fx+ words 1)))
+        (t (error (cat "freestanding: unsupported parameter type in " pnm)))))))
+
+;;; ============================================================================
+;;; Freestanding `--lib --freestanding` Pure-Scalar Fixnum & Dead-Trap Helpers
+;;; ============================================================================
+
+;; Build bitmask of integer-typed export-c parameter indices guaranteed tagged-fixnum on trampoline entry.
+(def xa-obj-fs-params-fix-mask (ps idx mask)
+  (if (or (null ps) (fx>= idx 6))
+    mask
+    (let ((ok (xa-be-x64-leaf-int-fty-p (xa-be-x64-param-fty (car ps)))))
+      (xa-obj-fs-params-fix-mask (cdr ps) (fx+ idx 1) (if ok (fxor mask (fxshl 1 idx)) mask)))))
+
+;; Build map `{param-name -> t}` for formal AIR parameters whose bit is set in `fmask`.
+(def xa-obj-fs-fn-fix-vset (fps fmask idx m)
+  (if (null fps)
+    m
+    (let* ((nm (xa-air-v-param-name (car fps)))
+           (bit (if (fx< idx 6) (fxand fmask (fxshl 1 idx)) 0)))
+      (xa-obj-fs-fn-fix-vset (cdr fps) fmask (fx+ idx 1)
+        (if (and (stringp nm) (not (fx= bit 0))) (put m nm t) m)))))
+
+;; True when AIR-L operand `opnd` is provably a tagged fixnum under `vt` and entry fix-param set `fset`.
+(def xa-obj-fs-op-fix-p (opnd vt fset)
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tg 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)))
+      ((eq tg 'var)
+       (let* ((vn (xa-air-v-op-arg1 opnd))
+              (ve (xa-air-v-val-entry vn vt)))
+         (or (has fset vn)
+             (and (pairp ve)
+                  (or (xa-air-v-has-fact-p (nth 2 ve) "fix")
+                      (equal (str (nth 5 ve)) "l.fix.word"))))))
+      (t nil))))
+
+;; Compute callee parameter fix-mask from call argument operands `cargs`.
+(def xa-obj-fs-call-args-mask (cargs vt fset idx mask)
+  (if (or (null cargs) (fx>= idx 6))
+    mask
+    (xa-obj-fs-call-args-mask (cdr cargs) vt fset (fx+ idx 1)
+      (if (xa-obj-fs-op-fix-p (car cargs) vt fset) (fxor mask (fxshl 1 idx)) mask))))
+
+;; Fold one terminator's outgoing `(blk-ref target eargs)` edges into `{blk-name -> t | 'bad}` in O(deg).
+(def- xa-obj-fs-edge-fix-targs (targs vt fset m)
+  (if (null targs)
+    m
+    (let ((a (car targs)))
+      (if (eq (xa-air-v-op-tag a) 'blk-ref)
+        (let* ((bnm (str (xa-air-v-op-arg1 a)))
+               (eas (nth 2 a))
+               (ok (and (pairp eas) (null (cdr eas)) (xa-obj-fs-op-fix-p (car eas) vt fset)))
+               (m1 (cond ((not ok) (put m bnm 'bad)) ((has m bnm) m) (t (put m bnm t)))))
+          (xa-obj-fs-edge-fix-targs (cdr targs) vt fset m1))
+        (xa-obj-fs-edge-fix-targs (cdr targs) vt fset m)))))
+
+;; Single O(V + E) prepass building `{blk-name -> t | 'bad}` over all incoming CFG edges in `blks[0..nb)`.
+(def xa-obj-fs-edge-fix-map (blks i nb vt fset m)
+  (if (fx>= i nb)
+    m
+    (let* ((tm (xa-air-blk-term (vec-ref blks i)))
+           (ta (if (null tm) nil (xa-air-term-args tm))))
+      (xa-obj-fs-edge-fix-map blks (fx+ i 1) nb vt fset (xa-obj-fs-edge-fix-targs ta vt fset m)))))
+
+;; Check whether a 0-instruction `(trap (sym i64) (var tv))` block is provably dead under `fset`/`vt`.
+;; Lazily builds the O(V + E) incoming-edge map `edge-m` at most once per function and returns `(cons dead-p edge-m1)`.
+(def xa-obj-fs-trap-blk-dead-p (blk blks nb targs vt fset edge-m)
+  (if (not (and (fx= (vec-len (xa-air-blk-insts blk)) 0)
+                (pairp targs) (pairp (cdr targs)) (null (cdr (cdr targs)))
+                (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                (equal (str (xa-air-v-op-arg1 (car targs))) "i64")
+                (eq (xa-air-v-op-tag (nth 1 targs)) 'var)))
+    (cons nil edge-m)
+    (let ((bps (xa-air-blk-params blk))
+          (tv (xa-air-v-op-arg1 (nth 1 targs))))
+      (cond
+        ((null bps) (cons (xa-obj-fs-op-fix-p (nth 1 targs) vt fset) edge-m))
+        ((and (pairp bps) (null (cdr bps)) (equal (xa-air-v-param-name (car bps)) tv))
+         (let ((em (if (mapp edge-m) edge-m (xa-obj-fs-edge-fix-map blks 0 nb vt fset (map)))))
+           (cons (not (eq (get em (str (xa-air-blk-name blk))) 'bad)) em)))
+        (t (cons nil edge-m))))))
+
+;; Merge helper closure `cl` (`lbl -> (rfx . fmask)`) into `need` (`lbl -> intersected-fmask`).
+(def xa-obj-fs-merge-need (ks cl need)
+  (if (null ks)
+    need
+    (let* ((k (car ks)) (fm (cdr (get cl k)))
+           (old (get need k))
+           (nfm (if (numberp old) (fxand old fm) fm)))
+      (xa-obj-fs-merge-need (cdr ks) cl (put need k nfm)))))
+
+;; Map 6-bit parameter fix-mask to SysV x86-64 argument GPR bitmask (`rdi,rsi,rdx,rcx,r8,r9`).
+(def xa-obj-fs-x64-arg-fix-bits (fmask idx regs acc)
+  (if (or (null regs) (fx>= idx 6))
+    acc
+    (xa-obj-fs-x64-arg-fix-bits fmask (fx+ idx 1) (cdr regs)
+      (if (not (fx= (fxand fmask (fxshl 1 idx)) 0)) (fxor acc (fxshl 1 (car regs))) acc))))
+
+;; Push prefix elements from `xs` up to tail pointer `stop` onto `acc`.
+(def xa-obj-fs-push-prefix (xs stop acc)
+  (if (or (null xs) (eq xs stop)) acc (xa-obj-fs-push-prefix (cdr xs) stop (cons (car xs) acc))))
+
+;; Increment integer count for key `k` in map `m`.
+(def- xa-obj-fs-inc-cnt (m k) (put m k (fx+ (if (has m k) (get m k) 0) 1)))
+
+;; Accumulate control-flow target in-degrees for one block's instructions (`is-a64` selects x64 vs A64 opcodes).
+(def- xa-obj-fs-blk-indeg-insts (xs is-a64 m)
+  (if (null xs)
+    (cons t m)
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        (is-a64
+         (cond
+           ((eq op 'ret) (cons nil m))
+           ((eq op 'b) (cons nil (xa-obj-fs-inc-cnt m (nth 1 ins))))
+           ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
+            (xa-obj-fs-blk-indeg-insts (cdr xs) t (xa-obj-fs-inc-cnt m (nth 2 ins))))
+           ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
+            (xa-obj-fs-blk-indeg-insts (cdr xs) t (xa-obj-fs-inc-cnt m (nth 3 ins))))
+           (t (xa-obj-fs-blk-indeg-insts (cdr xs) t m))))
+        ((fx= op 21) (cons nil m))
+        ((or (fx= op 7) (fx= op 8)) (cons nil (xa-obj-fs-inc-cnt m (nth 1 ins))))
+        ((or (fx= op 5) (fx= op 6)) (xa-obj-fs-blk-indeg-insts (cdr xs) nil (xa-obj-fs-inc-cnt m (nth 2 ins))))
+        (t (xa-obj-fs-blk-indeg-insts (cdr xs) nil m))))))
+
+;; Build block in-degree map `{lbl -> count}` across all blocks in `blks` using layout fallthrough map `nmap`.
+(def xa-obj-fs-blks-indeg (blks nmap is-a64 m)
+  (if (null blks)
+    m
+    (let* ((b (car blks)) (lbl (car b))
+           (r (xa-obj-fs-blk-indeg-insts (cdr b) is-a64 m))
+           (m1 (cdr r))
+           (nxt (if (car r) (get nmap lbl) nil)))
+      (xa-obj-fs-blks-indeg (cdr blks) nmap is-a64 (if (null nxt) m1 (xa-obj-fs-inc-cnt m1 nxt))))))
+
+;; Propagate `fix-rm` into successor `tgt` ONLY when `tgt` is a unique-predecessor non-entry block.
+(def xa-obj-fs-succ-fix (tgt flbl indeg fix-rm)
+  (if (and (not (fx= fix-rm 0)) (not (equal tgt flbl)) (equal (get indeg tgt) 1)) fix-rm 0))
+
+;; Update x86-64 `fix-rm` after instruction `ins`, soundly clearing implicit writes (`cqo`, `mul`/`imul`/`div`/`idiv`,
+;; `push`/`pop`) and failing closed to `0` on any unrecognized opcode outside the explicit zero-GPR-write set.
+(def xa-obj-fs-x64-upd-fix (ins dst fix-rm)
+  (if (fx= fix-rm 0)
+    0
+    (let ((op (car ins)))
+      (cond
+        ((fx= op 9) 0)
+        ((fx= op 1)
+         (let ((d (nth 1 ins)) (s (nth 2 ins)))
+           (if (and (numberp d) (fx>= d 0) (fx< d 16) (numberp s) (fx>= s 0) (fx< s 16))
+             (let ((c (fxand fix-rm (fxxor 65535 (fxshl 1 d)))))
+               (if (not (fx= (fxand fix-rm (fxshl 1 s)) 0)) (fxor c (fxshl 1 d)) c))
+             0)))
+        ((fx= op 52) (fxand fix-rm (fxxor 65535 4)))
+        ((or (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66)) (fxand fix-rm (fxxor 65535 5)))
+        ((fx= op 19)
+         (let* ((r (nth 1 ins))
+                (rb (if (and (numberp r) (fx>= r 0) (fx< r 16)) (fxshl 1 r) 65535)))
+           (fxand fix-rm (fxxor 65535 (fxor rb 16)))))
+        ((or (fx= op 18) (fx= op 20)) (fxand fix-rm (fxxor 65535 16)))
+        ((and (numberp dst) (fx>= dst 0) (fx< dst 16))
+         (fxand fix-rm (fxxor 65535 (fxshl 1 dst))))
+        ((case op ((0 3 5 6 7 8 10 13 21 22 28 39 51 142 144 191 263 267) t) (otherwise nil)) fix-rm)
+        (t 0)))))
+
+;; Update AArch64 `(fix-rm . zero-rm)` across instruction `ins` (`mov-rr` propagates fix, `and-bm d r 0 2` sets zero).
+(def xa-obj-fs-a64-upd-fix (ins wr1 wr2 fz)
+  (let ((fm (car fz)) (zm (cdr fz)))
+    (if (and (fx= fm 0) (fx= zm 0))
+      fz
+      (let ((op (car ins)))
+        (cond
+          ((eq op 'bl) (cons 0 0))
+          ((eq op 'mov-rr)
+           (let* ((d (nth 1 ins)) (s (nth 2 ins))
+                  (db (if (and (numberp d) (fx>= d 0) (fx< d 31)) (fxshl 1 d) 0))
+                  (sb (if (and (numberp s) (fx>= s 0) (fx< s 31)) (fxshl 1 s) 0))
+                  (fm1 (fxand fm (fxxor 2147483647 db)))
+                  (zm1 (fxand zm (fxxor 2147483647 db))))
+             (cons (if (and (not (fx= db 0)) (not (fx= (fxand fm sb) 0))) (fxor fm1 db) fm1) zm1)))
+          ((and (eq op 'and-bm) (equal (nth 3 ins) 0) (equal (nth 4 ins) 2))
+           (let* ((d (nth 1 ins)) (s (nth 2 ins))
+                  (db (if (and (numberp d) (fx>= d 0) (fx< d 31)) (fxshl 1 d) 0))
+                  (sb (if (and (numberp s) (fx>= s 0) (fx< s 31)) (fxshl 1 s) 0))
+                  (fm1 (fxand fm (fxxor 2147483647 db)))
+                  (zm1 (fxand zm (fxxor 2147483647 db))))
+             (cons fm1 (if (and (not (fx= db 0)) (not (fx= (fxand fm sb) 0))) (fxor zm1 db) zm1))))
+          (t
+           (let* ((b1 (if (and (numberp wr1) (fx>= wr1 0) (fx< wr1 31)) (fxshl 1 wr1) 0))
+                  (b2 (if (and (numberp wr2) (fx>= wr2 0) (fx< wr2 31)) (fxshl 1 wr2) 0))
+                  (clr (fxxor 2147483647 (fxor b1 b2))))
+             (cons (fxand fm clr) (fxand zm clr)))))))))
+
+;; Verify every saved callee-saved register key in `ks` is restored from its exact prologue slot.
+(def xa-obj-fs-slots-match-p (ks slot-m rest-m)
+  (cond
+    ((null ks) t)
+    ((equal (get rest-m (car ks)) (get slot-m (car ks))) (xa-obj-fs-slots-match-p (cdr ks) slot-m rest-m))
+    (t nil)))
+
+;; Check overlap of an 8-byte slot `[off, off+8)` against accumulated saved slot offsets `offs`.
+(def xa-obj-fs-off-hits-slot-p (off offs)
+  (cond
+    ((null offs) nil)
+    ((and (fx< off (fx+ (car offs) 8)) (fx> (fx+ off 8) (car offs))) t)
+    (t (xa-obj-fs-off-hits-slot-p off (cdr offs)))))
+
+;; Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
+;; so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
+(def xa-obj-fs-trim-block (xs is-a64 acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))
+           (term-p (if is-a64 (or (eq op 'ret) (eq op 'b))
+                     (and (numberp op) (or (fx= op 21) (fx= op 7) (fx= op 8))))))
+      (if term-p (reverse (cons ins acc)) (xa-obj-fs-trim-block (cdr xs) is-a64 (cons ins acc))))))
+
+;; Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
+(def xa-obj-fs-keep-seen-blks (blks seen rw-m is-a64 acc)
+  (if (null blks)
+    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let* ((b (car blks)) (lbl (car b)))
+      (if (has seen lbl)
+        (let ((hdr (if is-a64 (list 'lbl lbl) (list 0 lbl)))
+              (body (if (and (mapp rw-m) (has rw-m lbl)) (get rw-m lbl) (cdr b))))
+          (xa-obj-fs-keep-seen-blks (cdr blks) seen rw-m is-a64
+            (cons (cons hdr (xa-obj-fs-trim-block body is-a64 nil)) acc)))
+        (xa-obj-fs-keep-seen-blks (cdr blks) seen rw-m is-a64 acc)))))
 
 ;;; src/xa_obj_coff.aln -- PE/COFF x86-64 Relocatable Object (.obj) Emitter with .pdata/.xdata SEH Unwind
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
@@ -17424,6 +17899,9 @@
              (equal s "aarch64-none-elf"))
          (list "aarch64-none" "aarch64" "none" "elf64" "" 0 (xa-tgt-cap-deny-freestanding)
                (list "aarch64-none" "freestanding" "aarch64" "portable")))
+        ((or (equal s "aarch64-apple-none") (equal s "arm64-apple-none") (equal s "aarch64-apple-none-macho"))
+         (list "aarch64-apple-none" "aarch64" "none" "macho64" "_" 1 (xa-tgt-cap-deny-freestanding)
+               (list "aarch64-apple-none" "freestanding" "apple" "aarch64" "portable")))
         (t nil)))))
 ;; Return the canonical triple name string of a target descriptor.
 (def xa-tgt-name (td) (nth 0 td))
@@ -59960,6 +60438,49 @@
       (let ((tval (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
         (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tval))) (cdr tval))))))
 
+;; Guard null base (`base == 0`), negative/overflowing element index (`idx < 0` or `idx * w > INT64_MAX`), and
+;; any `extra-specs`, then compute element-indexed byte address `ptr + idx * w` (matching C `p[idx]`).
+(def- xa-air-rt-s-ptr-elem-addr (w ptr base idx extra-specs st)
+  (let* ((sh (cond ((= w 1) 0) ((= w 2) 1) ((= w 4) 2) (t 3)))
+         (max-idx (cond ((= w 1) 9223372036854775807) ((= w 2) 4611686018427387903)
+                        ((= w 4) 2305843009213693951) (t 1152921504606846975)))
+         (imm-p (eq (xa-air-v-op-tag idx) 'imm-i))
+         (imm-k (if imm-p (xa-air-v-op-arg1 idx) 0))
+         (imm-ok (and imm-p (>= imm-k 0) (<= imm-k max-idx)))
+         (idx-specs (cond
+                      (imm-ok nil)
+                      (imm-p (list (list "l.eq" (xa-air-iop 0) (xa-air-iop 0))))
+                      ((= w 1) (list (list "l.lt" idx (xa-air-iop 0))))
+                      (t (list (list "l.ugt" idx (xa-air-iop max-idx))))))
+         (specs (cons (list "l.eq" base (xa-air-iop 0)) (xa-append-fast idx-specs extra-specs)))
+         (st1 (xa-air-rt-s-guarded specs st)))
+    (cond
+      (imm-p (xa-air-rt-s-addr ptr (xa-air-iop (if imm-ok (* imm-k w) 0)) 0 st1))
+      ((= sh 0) (xa-air-rt-s-addr ptr idx 0 st1))
+      (t (let ((po (xa-air-rt-emit1 "po_" "i64" "l.shl" (list idx (xa-air-iop sh)) st1)))
+           (xa-air-rt-s-addr ptr (car (car po)) 0 (cdr po)))))))
+
+;; Checked non-null, element-indexed multi-width little-endian load for typed Alien-S `(ptr T)` parameters.
+;; Fails closed with `trap bounds` on null base (`base == 0`) or negative/overflowing element index, and zero-extends sub-64-bit loads.
+(def- xa-air-rt-s-ptr-load-w (w ptr base idx st)
+  (let* ((ad (xa-air-rt-s-ptr-elem-addr w ptr base idx nil st))
+         (mty (xa-air-rt-s-width-ty w))
+         (ld (xa-air-rt-emit1 "ld_" mty "l.load" (list (xa-air-top mty) (car (car ad)) (cdr (car ad))) (cdr ad))))
+    (if (= w 8) ld (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (xa-air-top "i64") (car (car ld))) (cdr ld)))))
+
+;; Checked non-null, element-indexed multi-width little-endian store for typed Alien-S `(ptr T mut)` parameters.
+;; Fails closed with `trap bounds` on null base (`base == 0`), negative/overflowing element index, or sub-64-bit unsigned value overflow.
+(def- xa-air-rt-s-ptr-put-w (w ptr base idx val st)
+  (let* ((vmax (cond ((= w 1) 255) ((= w 2) 65535) ((= w 4) 4294967295) (t -1)))
+         (lit-p (and (>= vmax 0) (xa-air-rt-s-imm-fits-p val vmax)))
+         (vspecs (if (and (>= vmax 0) (not lit-p)) (list (list "l.ugt" val (xa-air-iop vmax))) nil))
+         (ad (xa-air-rt-s-ptr-elem-addr w ptr base idx vspecs st))
+         (mty (xa-air-rt-s-width-ty w)))
+    (if (= w 8)
+      (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) val) (cdr ad))
+      (let ((tval (xa-air-rt-emit1 "cv_" mty "l.trunc" (list (xa-air-top mty) val) (cdr ad))))
+        (xa-air-rt-emit0 "l.store" (list (xa-air-top mty) (car (car ad)) (cdr (car ad)) (car (car tval))) (cdr tval))))))
+
 ;; Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 ;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
 ;; offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
@@ -60123,6 +60644,8 @@
     ((equal kind 's-load-w)
      (xa-air-rt-s-load-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((equal kind 's-ptr-load-w)
+     (xa-air-rt-s-ptr-load-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((equal kind 's-mmio-load) (xa-air-rt-s-mmio-load extra vals st))
     ((equal kind 's-atomic-load) (xa-air-rt-s-atomic-load extra vals st))
     ((equal kind 's-atomic-cas) (xa-air-rt-s-atomic-cas extra vals st))
@@ -60224,6 +60747,8 @@
     ((equal kind 's-put-w)
      (xa-air-rt-s-put-w (nth 0 extra) (nth 1 extra) (nth 2 extra)
        (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((equal kind 's-ptr-put-w)
+     (xa-air-rt-s-ptr-put-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((equal kind 's-mmio-put) (xa-air-rt-s-mmio-put extra vals st))
     ((equal kind 's-atomic-store) (xa-air-rt-s-atomic-store extra vals st))
     ((equal kind 's-atomic-cas-void) (cdr (xa-air-rt-s-atomic-cas extra vals st)))
@@ -60869,6 +61394,8 @@
     ((equal hd "xa-s-load-w")
      (xa-air-rt-eval-args 's-load-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
        (cdr (cdr (cdr (cdr form)))) nil kstk st))
+    ((equal hd "xa-s-ptr-load-w")
+     (xa-air-rt-eval-args 's-ptr-load-w (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-mmio-load") (xa-air-rt-eval-args 's-mmio-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-load") (xa-air-rt-eval-args 's-atomic-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-atomic-cas") (xa-air-rt-eval-args 's-atomic-cas (nth 1 form) (cdr (cdr form)) nil kstk st))
@@ -61121,6 +61648,8 @@
     ((equal hd "xa-s-put-w")
      (xa-air-rt-eval-args 's-put-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form)))
        (cdr (cdr (cdr (cdr form)))) t kstk st))
+    ((equal hd "xa-s-ptr-put-w")
+     (xa-air-rt-eval-args 's-ptr-put-w (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-mmio-put") (xa-air-rt-eval-args 's-mmio-put (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-store") (xa-air-rt-eval-args 's-atomic-store (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-atomic-cas") (xa-air-rt-eval-args 's-atomic-cas-void (nth 1 form) (cdr (cdr form)) t kstk st))
@@ -61380,14 +61909,43 @@
 (def- xa-air-rt-s-binding (x env)
   (let* ((nm (xa-air-rt-s-name x)) (entry (xa-sb-get nm env)))
     (if (null entry) (error (cat "Alien-S: unbound name " nm)) (cdr entry))))
-;; Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals.
+;; Return `(cons elem-sym mut-p)` when `ty` is `(ptr u8|u16|u32|u64|i64 [mut])`, else `nil`.
+(def xa-air-rt-s-ptr-ty-info (ty)
+  (if (and (pairp ty) (xa-air-proper-list-p ty) (eq (car ty) 'ptr) (pairp (cdr ty))
+           (xa-air-rt-in-list-p (nth 1 ty) '(u8 u16 u32 u64 i64)))
+    (let ((n (xa-list-len ty)))
+      (cond
+        ((fx= n 2) (cons (nth 1 ty) nil))
+        ((and (fx= n 3) (eq (nth 2 ty) 'mut)) (cons (nth 1 ty) t))
+        (t nil)))
+    nil))
+;; True when lexical binding `b` is a borrowed slice `(ptr len mut base)` (not `'i64` or `'ptr`).
+(def- xa-air-rt-s-slice-b-p (b) (and (pairp b) (not (eq (car b) 'ptr))))
+;; True when lexical binding `b` is a borrowed pointer `('ptr ptr mut base elem)`.
+(def- xa-air-rt-s-ptr-b-p (b) (and (pairp b) (eq (car b) 'ptr)))
+;; Resolves a borrowed byte-slice parameter binding, rejecting scalar i64 locals and pointers.
 (def- xa-air-rt-s-slice (x env)
   (let ((b (xa-air-rt-s-binding x env)))
-    (if (pairp b) b (error "Alien-S: expected a (slice u8) parameter"))))
-;; Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices and scalars.
+    (if (xa-air-rt-s-slice-b-p b) b (error "Alien-S: expected a (slice u8) parameter"))))
+;; Resolve a writable (slice u8 mut) parameter binding, rejecting read-only slices, pointers, and scalars.
 (def- xa-air-rt-s-mut-slice (x env)
   (let ((b (xa-air-rt-s-binding x env)))
-    (if (and (pairp b) (nth 2 b)) b (error "Alien-S: put! requires a (slice u8 mut) parameter"))))
+    (if (and (xa-air-rt-s-slice-b-p b) (nth 2 b)) b (error "Alien-S: put! requires a (slice u8 mut) parameter"))))
+;; Resolve a borrowed `(ptr T)` or `(ptr T mut)` parameter binding, rejecting slices and scalars.
+(def- xa-air-rt-s-ptr (x env)
+  (let ((b (xa-air-rt-s-binding x env)))
+    (if (xa-air-rt-s-ptr-b-p b) b (error "Alien-S: expected a (ptr ...) parameter"))))
+;; Resolve a writable `(ptr T mut)` parameter binding.
+(def- xa-air-rt-s-mut-ptr (x env)
+  (let ((b (xa-air-rt-s-binding x env)))
+    (if (and (xa-air-rt-s-ptr-b-p b) (nth 2 b)) b (error "Alien-S: pointer store requires a (ptr ... mut) parameter"))))
+;; Verify pointer binding `pb`'s declared element type strictly matches `want-elem`, returning its byte width.
+(def- xa-air-rt-s-ptr-check-elem (pb want-elem op)
+  (let ((actual (nth 4 pb)))
+    (if (eq actual want-elem)
+      (cond ((eq want-elem 'u8) 1) ((eq want-elem 'u16) 2) ((eq want-elem 'u32) 4) (t 8))
+      (error (cat "Alien-S: " (symbol-to-string op) " requires (ptr " (symbol-to-string want-elem)
+                  "), got (ptr " (symbol-to-string actual) ")")))))
 ;; Parses typed Alien-S parameters into the lexical env, flattened 64-bit ABI params, and hoisted ptr binds.
 (def- xa-air-rt-s-params (ps env abi-rev ptr-rev)
   (if (null ps)
@@ -61395,7 +61953,8 @@
     (let* ((p (car ps))
            (valid (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter")))
            (nm (xa-air-rt-s-name (car p)))
-           (ty (nth 1 p)))
+           (ty (nth 1 p))
+           (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
         ((not (null (xa-sb-get nm env))) (error (cat "Alien-S: duplicate parameter " nm)))
         ((eq ty 'i64) (xa-air-rt-s-params (cdr ps) (xa-sb-put nm 'i64 env) (cons p abi-rev) ptr-rev))
@@ -61407,7 +61966,13 @@
            (xa-air-rt-s-params (cdr ps) (xa-sb-put nm (list ptr len mut base) env)
              (xa-cl2 len 'i64 (xa-cl2 base 'i64 abi-rev))
              (xa-cl3 ptr 'ptr (list 'i64->ptr base) ptr-rev))))
-        (t (error "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"))))))
+        ((not (null pi))
+         (let ((base (string-to-symbol (cat "xa-s-base-" nm)))
+               (ptr (string-to-symbol (cat "xa-s-ptr-" nm))))
+           (xa-air-rt-s-params (cdr ps) (xa-sb-put nm (list 'ptr ptr (cdr pi) base (car pi)) env)
+             (xa-cl2 base 'i64 abi-rev)
+             (xa-cl3 ptr 'ptr (list 'i64->ptr base) ptr-rev))))
+        (t (error "Alien-S: expected i64, (slice u8 [mut]), or (ptr u8|u16|u32|u64|i64 [mut]) parameter"))))))
 
 ;;; ---- Bounds facts: difference constraints over locals, slice lengths, and zero ----
 ;;; A fact (a b c) states a - b <= c over mathematical integers. Atoms are i64
@@ -61743,7 +62308,7 @@
 (def- xa-air-rt-s-slice-syms (ps acc)
   (cond
     ((not (pairp ps)) acc)
-    ((and (xa-air-rt-s-form-p (car ps) 2) (pairp (nth 1 (car ps))) (symbolp (car (car ps))))
+    ((and (xa-air-rt-s-form-p (car ps) 2) (pairp (nth 1 (car ps))) (eq (car (nth 1 (car ps))) 'slice) (symbolp (car (car ps))))
      (xa-air-rt-s-slice-syms (cdr ps) (cons (car (car ps)) acc)))
     (t (xa-air-rt-s-slice-syms (cdr ps) acc))))
 ;; Converts a symbol list into a name-string set.
@@ -61791,12 +62356,12 @@
          (if (and (not (null e)) (eq (cdr e) 'i64)) (cons (symbol-to-string x) 0) nil)))
       ((and (xa-air-rt-s-form-p x 2) (eq (car x) 'len) (symbolp (nth 1 x)))
        (let ((e (if (null (nth 1 x)) nil (xa-sb-get (symbol-to-string (nth 1 x)) env))))
-         (if (and (not (null e)) (pairp (cdr e))) (cons (symbol-to-string (nth 1 (cdr e))) 0) nil)))
+         (if (and (not (null e)) (xa-air-rt-s-slice-b-p (cdr e))) (cons (symbol-to-string (nth 1 (cdr e))) 0) nil)))
       ((and (xa-air-rt-s-form-p x 3) (eq (car x) 'sar)
             (xa-air-rt-s-form-p (nth 1 x) 2) (eq (car (nth 1 x)) 'len) (symbolp (nth 1 (nth 1 x))))
        (let ((sh (xa-air-rt-s-small-lit-env (nth 2 x) env))
              (e (if (null (nth 1 (nth 1 x))) nil (xa-sb-get (symbol-to-string (nth 1 (nth 1 x))) env))))
-         (if (and (not (null sh)) (>= sh 1) (<= sh 30) (not (null e)) (pairp (cdr e)))
+         (if (and (not (null sh)) (>= sh 1) (<= sh 30) (not (null e)) (xa-air-rt-s-slice-b-p (cdr e)))
            (cons (xa-air-rt-s-sar-atom sh (symbol-to-string (nth 1 (cdr e)))) 0)
            nil)))
       (t (xa-air-rt-s-lin-sum-atom x env)))))
@@ -62097,37 +62662,64 @@
        (error "Alien-S: i64 literal out of range")
        (cons 'i64 x)))
     ((symbolp x)
-     (if (eq (xa-air-rt-s-binding x env) 'i64) (cons 'i64 x)
-       (error "Alien-S: a slice isn't a scalar; use len or at")))
+     (let ((b (xa-air-rt-s-binding x env)))
+       (cond
+         ((eq b 'i64) (cons 'i64 x))
+         ((xa-air-rt-s-ptr-b-p b)
+          (error "Alien-S: a pointer isn't a scalar; use ptr-addr, ptr-null?, or ptr-load-*"))
+         (t (error "Alien-S: a slice isn't a scalar; use len or at")))))
     ((and (pairp x) (xa-air-proper-list-p x))
      (let ((op (car x)))
        (cond
          ((and (eq op 'len) (xa-air-rt-s-form-p x 2)) (cons 'i64 (nth 1 (xa-air-rt-s-slice (nth 1 x) env))))
-         ((and (eq op 'at) (xa-air-rt-s-form-p x 3))
-          (let* ((sl (xa-air-rt-s-slice (nth 1 x) env))
-                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-                 (mode (xa-air-rt-s-check-mode (nth 2 x) sl 1 env fs)))
-            (cons 'i64 (if (eq mode 'none)
-                         (xa-air-rt-s-emit-elided-load 1 0 sl (nth 2 x) idx env fs)
-                         (list 'xa-s-byte-at mode (car sl) (nth 1 sl) idx)))))
+         ((and (eq op 'ptr-null?) (xa-air-rt-s-form-p x 2))
+          (cons 'bool (list '== (nth 3 (xa-air-rt-s-ptr (nth 1 x) env)) 0)))
+         ((and (eq op 'ptr-addr) (xa-air-rt-s-form-p x 2))
+          (cons 'i64 (nth 3 (xa-air-rt-s-ptr (nth 1 x) env))))
+         ((and (xa-air-rt-in-list-p op '(ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64))
+               (xa-air-rt-s-form-p x 3))
+          (let* ((want (cond ((eq op 'ptr-load-u8) 'u8) ((eq op 'ptr-load-u16) 'u16)
+                             ((eq op 'ptr-load-u32) 'u32) ((eq op 'ptr-load-u64) 'u64) (t 'i64)))
+                 (pb (xa-air-rt-s-ptr (nth 1 x) env))
+                 (w (xa-air-rt-s-ptr-check-elem pb want op))
+                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+            (cons 'i64 (list 'xa-s-ptr-load-w w (nth 1 pb) (nth 3 pb) idx))))
+         ((and (or (eq op 'at) (eq op 'load-u8)) (xa-air-rt-s-form-p x 3))
+          (let* ((b (xa-air-rt-s-binding (nth 1 x) env))
+                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+            (if (xa-air-rt-s-ptr-b-p b)
+              (cons 'i64 (list 'xa-s-ptr-load-w (xa-air-rt-s-ptr-check-elem b 'u8 op) (nth 1 b) (nth 3 b) idx))
+              (let* ((sl (xa-air-rt-s-slice (nth 1 x) env))
+                     (mode (xa-air-rt-s-check-mode (nth 2 x) sl 1 env fs)))
+                (cons 'i64 (if (eq mode 'none)
+                             (xa-air-rt-s-emit-elided-load 1 0 sl (nth 2 x) idx env fs)
+                             (list 'xa-s-byte-at mode (car sl) (nth 1 sl) idx)))))))
          ((and (eq op 'at-unchecked) (xa-air-rt-s-form-p x 3))
           (let* ((sl (xa-air-rt-s-slice (nth 1 x) env)) (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
             (cons 'i64 (list 'zext 'i64 (list 'load 'i8 (car sl) idx)))))
-         ((and (eq op 'load-u64) (xa-air-rt-s-form-p x 3))
-          (let* ((sl (xa-air-rt-s-slice (nth 1 x) env))
-                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-                 (mode (xa-air-rt-s-check-mode (nth 2 x) sl 8 env fs)))
-            (cons 'i64 (if (eq mode 'none)
-                         (xa-air-rt-s-emit-elided-load 8 0 sl (nth 2 x) idx env fs)
-                         (list 'xa-s-load-u64 mode (car sl) (nth 1 sl) idx)))))
+         ((and (or (eq op 'load-u64) (eq op 'load-i64)) (xa-air-rt-s-form-p x 3))
+          (let* ((b (xa-air-rt-s-binding (nth 1 x) env))
+                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+            (if (xa-air-rt-s-ptr-b-p b)
+              (let ((w (xa-air-rt-s-ptr-check-elem b (if (eq op 'load-u64) 'u64 'i64) op)))
+                (cons 'i64 (list 'xa-s-ptr-load-w w (nth 1 b) (nth 3 b) idx)))
+              (let* ((sl (xa-air-rt-s-slice (nth 1 x) env))
+                     (mode (xa-air-rt-s-check-mode (nth 2 x) sl 8 env fs)))
+                (cons 'i64 (if (eq mode 'none)
+                             (xa-air-rt-s-emit-elided-load 8 0 sl (nth 2 x) idx env fs)
+                             (list 'xa-s-load-u64 mode (car sl) (nth 1 sl) idx)))))))
          ((and (or (eq op 'load-u16) (eq op 'load-u32)) (xa-air-rt-s-form-p x 3))
           (let* ((w (if (eq op 'load-u16) 2 4))
-                 (sl (xa-air-rt-s-slice (nth 1 x) env))
-                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-                 (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
-            (cons 'i64 (if (eq mode 'none)
-                         (xa-air-rt-s-emit-elided-load w 0 sl (nth 2 x) idx env fs)
-                         (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx)))))
+                 (b (xa-air-rt-s-binding (nth 1 x) env))
+                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+            (if (xa-air-rt-s-ptr-b-p b)
+              (let ((pw (xa-air-rt-s-ptr-check-elem b (if (eq op 'load-u16) 'u16 'u32) op)))
+                (cons 'i64 (list 'xa-s-ptr-load-w pw (nth 1 b) (nth 3 b) idx)))
+              (let* ((sl (xa-air-rt-s-slice (nth 1 x) env))
+                     (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs)))
+                (cons 'i64 (if (eq mode 'none)
+                             (xa-air-rt-s-emit-elided-load w 0 sl (nth 2 x) idx env fs)
+                             (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx)))))))
          ((and (xa-air-rt-in-list-p op '(mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64))
                (xa-air-rt-s-form-p x 3))
           (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)))
@@ -62354,18 +62946,20 @@
 (def- xa-air-rt-s-read-span (e env)
   (cond
     ((not (pairp e)) nil)
-    ((xa-air-rt-s-form-p e 3)
-     (let ((op (car e)))
-       (cond ((eq op 'at) (list (nth 1 e) (nth 2 e) 1 1))
-             ((eq op 'load-u16) (list (nth 1 e) (nth 2 e) 2 2))
-             ((eq op 'load-u32) (list (nth 1 e) (nth 2 e) 4 4))
-             ((eq op 'load-u64) (list (nth 1 e) (nth 2 e) 8 8))
-             ((eq op 'mmio-load-u8) (list (nth 1 e) (nth 2 e) 1 1))
-             ((eq op 'mmio-load-u16) (list (nth 1 e) (nth 2 e) 2 2))
-             ((eq op 'mmio-load-u32) (list (nth 1 e) (nth 2 e) 4 4))
-             ((eq op 'mmio-load-u64) (list (nth 1 e) (nth 2 e) 8 8))
-             ((eq op 'atomic-load-acq-u64) (list (nth 1 e) (nth 2 e) 8 8))
-             (t nil))))
+        ((and (xa-air-rt-s-form-p e 3)
+              (let ((b (if (symbolp (nth 1 e)) (xa-sb-get (symbol-to-string (nth 1 e)) env) nil)))
+                (and (not (null b)) (xa-air-rt-s-slice-b-p (cdr b)))))
+         (let ((op (car e)))
+           (cond ((or (eq op 'at) (eq op 'load-u8)) (list (nth 1 e) (nth 2 e) 1 1))
+                 ((eq op 'load-u16) (list (nth 1 e) (nth 2 e) 2 2))
+                 ((eq op 'load-u32) (list (nth 1 e) (nth 2 e) 4 4))
+                 ((or (eq op 'load-u64) (eq op 'load-i64)) (list (nth 1 e) (nth 2 e) 8 8))
+                 ((eq op 'mmio-load-u8) (list (nth 1 e) (nth 2 e) 1 1))
+                 ((eq op 'mmio-load-u16) (list (nth 1 e) (nth 2 e) 2 2))
+                 ((eq op 'mmio-load-u32) (list (nth 1 e) (nth 2 e) 4 4))
+                 ((eq op 'mmio-load-u64) (list (nth 1 e) (nth 2 e) 8 8))
+                 ((eq op 'atomic-load-acq-u64) (list (nth 1 e) (nth 2 e) 8 8))
+                 (t nil))))
     ((and (eq (car e) 'atomic-xadd-u64!) (xa-air-rt-s-form-p e 4)) (list (nth 1 e) (nth 2 e) 8 8))
     ((and (eq (car e) 'atomic-cas-u64!) (xa-air-rt-s-form-p e 5)) (list (nth 1 e) (nth 2 e) 8 8))
     ((and (eq (car e) 'field-get) (xa-air-rt-s-form-p e 5))
@@ -62492,7 +63086,7 @@
                       (symbol-to-string rhs))
                      ((and (xa-air-rt-s-form-p rhs 2) (eq (car rhs) 'len) (symbolp (nth 1 rhs)))
                       (let ((e (xa-sb-get (symbol-to-string (nth 1 rhs)) env)))
-                        (if (and (not (null e)) (pairp (cdr e))) (symbol-to-string (nth 1 (cdr e))) nil)))
+                        (if (and (not (null e)) (xa-air-rt-s-slice-b-p (cdr e))) (symbol-to-string (nth 1 (cdr e))) nil)))
                      (t nil))))
           (if (null bat) nil (list (car ik) (cdr ik) rhs bat)))))))
 ;; Rewrites `(<=|< (+ i K) bound)` to `(<=|< i (- bound K))` when `fs` proves neither `i + K` nor `bound - K` wraps.
@@ -62557,35 +63151,58 @@
       (cond
         ((and (eq op 'return) (fx= n 2)) (list (list 'ret (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)) fs t brk))
         ((and (eq op 'set!) (fx= n 3))
-         (let ((v (nth 1 x)))
-           (if (eq (xa-air-rt-s-binding v env) 'i64)
-             (list (list 'set! v (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
-                   (xa-air-rt-s-assign (xa-air-rt-s-after-read (nth 2 x) env fs fs) (symbol-to-string v) (nth 2 x) env)
-                   nil brk)
-             (error "Alien-S: slice parameters cannot be assigned"))))
-        ((and (eq op 'put!) (fx= n 4))
-         (let* ((sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+         (let* ((v (nth 1 x)) (b (xa-air-rt-s-binding v env)))
+           (cond
+             ((eq b 'i64)
+              (list (list 'set! v (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+                    (xa-air-rt-s-assign (xa-air-rt-s-after-read (nth 2 x) env fs fs) (symbol-to-string v) (nth 2 x) env)
+                    nil brk))
+             ((xa-air-rt-s-ptr-b-p b) (error "Alien-S: pointer parameters cannot be assigned"))
+             (t (error "Alien-S: slice parameters cannot be assigned")))))
+        ((and (xa-air-rt-in-list-p op '(ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!)) (fx= n 4))
+         (let* ((want (cond ((eq op 'ptr-put-u8!) 'u8) ((eq op 'ptr-put-u16!) 'u16)
+                            ((eq op 'ptr-put-u32!) 'u32) ((eq op 'ptr-put-u64!) 'u64) (t 'i64)))
+                (pb (xa-air-rt-s-mut-ptr (nth 1 x) env))
+                (w (xa-air-rt-s-ptr-check-elem pb want op))
                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
                 (fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs))
                 (val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs1))
-                (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1))
-                (mode (xa-air-rt-s-check-mode (nth 2 x) sl 1 env fs1)))
-           (list (if (eq mode 'none)
-                   (xa-air-rt-s-emit-elided-store 1 0 sl (nth 2 x) idx (nth 3 x) val env fs1)
-                   (list 'xa-s-byte-put mode (car sl) (nth 1 sl) idx val))
-                 (xa-air-rt-s-after-access sl (nth 2 x) 1 env fs2 fs2) nil brk)))
-        ((and (or (eq op 'put-u16!) (eq op 'put-u32!) (eq op 'put-u64!)) (fx= n 4))
+                (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1)))
+           (list (list 'xa-s-ptr-put-w w (nth 1 pb) (nth 3 pb) idx val) fs2 nil brk)))
+        ((and (or (eq op 'put!) (eq op 'put-u8!)) (fx= n 4))
+         (let* ((b (xa-air-rt-s-binding (nth 1 x) env))
+                (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+                (fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs))
+                (val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs1))
+                (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1)))
+           (if (xa-air-rt-s-ptr-b-p b)
+             (let* ((pb (xa-air-rt-s-mut-ptr (nth 1 x) env))
+                    (pw (xa-air-rt-s-ptr-check-elem pb 'u8 op)))
+               (list (list 'xa-s-ptr-put-w pw (nth 1 pb) (nth 3 pb) idx val) fs2 nil brk))
+             (let* ((sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+                    (mode (xa-air-rt-s-check-mode (nth 2 x) sl 1 env fs1)))
+               (list (if (eq mode 'none)
+                       (xa-air-rt-s-emit-elided-store 1 0 sl (nth 2 x) idx (nth 3 x) val env fs1)
+                       (list 'xa-s-byte-put mode (car sl) (nth 1 sl) idx val))
+                     (xa-air-rt-s-after-access sl (nth 2 x) 1 env fs2 fs2) nil brk)))))
+        ((and (or (eq op 'put-u16!) (eq op 'put-u32!) (eq op 'put-u64!) (eq op 'put-i64!)) (fx= n 4))
          (let* ((w (cond ((eq op 'put-u16!) 2) ((eq op 'put-u32!) 4) (t 8)))
-                (sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+                (b (xa-air-rt-s-binding (nth 1 x) env))
                 (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
                 (fs1 (xa-air-rt-s-after-read (nth 2 x) env fs fs))
                 (val (xa-air-rt-s-expr (nth 3 x) 'i64 env fs1))
-                (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1))
-                (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs1)))
-           (list (if (eq mode 'none)
-                   (xa-air-rt-s-emit-elided-store w 0 sl (nth 2 x) idx (nth 3 x) val env fs1)
-                   (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val))
-                 (xa-air-rt-s-after-access sl (nth 2 x) w env fs2 fs2) nil brk)))
+                (fs2 (xa-air-rt-s-after-read (nth 3 x) env fs1 fs1)))
+           (if (xa-air-rt-s-ptr-b-p b)
+             (let* ((pb (xa-air-rt-s-mut-ptr (nth 1 x) env))
+                    (want (cond ((eq op 'put-u16!) 'u16) ((eq op 'put-u32!) 'u32) ((eq op 'put-u64!) 'u64) (t 'i64)))
+                    (pw (xa-air-rt-s-ptr-check-elem pb want op)))
+               (list (list 'xa-s-ptr-put-w pw (nth 1 pb) (nth 3 pb) idx val) fs2 nil brk))
+             (let* ((sl (xa-air-rt-s-mut-slice (nth 1 x) env))
+                    (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs1)))
+               (list (if (eq mode 'none)
+                       (xa-air-rt-s-emit-elided-store w 0 sl (nth 2 x) idx (nth 3 x) val env fs1)
+                       (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val))
+                     (xa-air-rt-s-after-access sl (nth 2 x) w env fs2 fs2) nil brk)))))
         ((and (xa-air-rt-in-list-p op '(mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!)) (fx= n 4))
          (let* ((w (cond ((eq op 'mmio-put-u8!) 1) ((eq op 'mmio-put-u16!) 2) ((eq op 'mmio-put-u32!) 4) (t 8)))
                 (sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
@@ -62778,7 +63395,7 @@
   (if (null syms)
     acc
     (let* ((e (xa-sb-get (symbol-to-string (car syms)) env))
-           (ln (if (and (not (null e)) (pairp (cdr e))) (nth 1 (cdr e)) nil)))
+           (ln (if (and (not (null e)) (xa-air-rt-s-slice-b-p (cdr e))) (nth 1 (cdr e)) nil)))
       (xa-air-rt-s-loop-lens (cdr syms) env fs
         (if (or (null ln) (xa-air-rt-s-sym-eq-any-p ln acc fs) (xa-air-rt-s-len-in-range-p fs (symbol-to-string ln)))
           acc
@@ -62920,9 +63537,11 @@
               ((and (or (eq hd 'field-get) (eq hd 'field-put!)) (fx>= (xa-list-len f) 4)
                     (or (eq (nth 1 f) v) (eq (nth 2 f) v) (eq (nth 3 f) v)))
                nil)
-              ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len at at-unchecked load-u16 load-u32 load-u64
-                                              put! put-u16! put-u32! put-u64! atomic-load-acq-u64
-                                              atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!))
+              ((and (xa-air-rt-in-list-p hd '(sizeof offsetof len ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
+                                              ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
+                                              put! put-u8! put-u16! put-u32! put-u64! put-i64!
+                                              ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
+                                              atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!))
                     (pairp (cdr f)) (eq (nth 1 f) v))
                nil)
               ((pairp hd) (xa-air-rt-s-unroll-body-ok-p (cons hd (xa-append-fast (cdr f) (cdr wl))) v (fx- lim 1)))
@@ -62932,7 +63551,10 @@
   (cond
     ((or (eq hd 'field-get) (eq hd 'field-put!)) 4)
     ((eq hd 'set!) 2)
-    ((xa-air-rt-in-list-p hd '(len at at-unchecked load-u16 load-u32 load-u64 put! put-u16! put-u32! put-u64!
+    ((xa-air-rt-in-list-p hd '(len ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
+                               ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
+                               put! put-u8! put-u16! put-u32! put-u64! put-i64!
+                               ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!
                                atomic-load-acq-u64 atomic-store-rel-u64! atomic-xadd-u64! atomic-cas-u64!)) 2)
     (t 1)))
 ;; Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
@@ -63439,19 +64061,21 @@
             (xa-air-rt-s-pfx-p nm "alien_") (equal nm "main"))
       (error (cat "Alien-S: reserved leaf name " nm))
       nm)))
-;; Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`) and flattened ABI word count for a leaf signature.
+;; Extracts parameter kinds (`i64`, `slice-ro`, `slice-mut`, `(ptr elem mut)`) and flattened ABI word count for a leaf signature.
 (def- xa-air-rt-s-param-kinds (ps kinds-rev nwords)
   (if (null ps)
     (if (fx> nwords 6) (error "Alien-S: leaf exceeds 6 flattened ABI parameter words") (reverse kinds-rev))
     (let* ((p (car ps))
            (ok (if (xa-air-rt-s-form-p p 2) t (error "Alien-S: expected (name type) parameter")))
-           (ty (nth 1 p)))
+           (ty (nth 1 p))
+           (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
         ((eq ty 'i64) (xa-air-rt-s-param-kinds (cdr ps) (cons 'i64 kinds-rev) (fx+ nwords 1)))
         ((equal ty '(slice u8)) (xa-air-rt-s-param-kinds (cdr ps) (cons 'slice-ro kinds-rev) (fx+ nwords 2)))
         ((equal ty '(slice u8 mut)) (xa-air-rt-s-param-kinds (cdr ps) (cons 'slice-mut kinds-rev) (fx+ nwords 2)))
-        (t (error "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"))))))
-;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice mutability and double-mut lint.
+        ((not (null pi)) (xa-air-rt-s-param-kinds (cdr ps) (cons (list 'ptr (car pi) (cdr pi)) kinds-rev) (fx+ nwords 1)))
+        (t (error "Alien-S: expected i64, (slice u8 [mut]), or (ptr u8|u16|u32|u64|i64 [mut]) parameter"))))))
+;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice/ptr mutability and double-mut lint.
 (def- xa-air-rt-s-call-args (args kinds env fs seen-sl acc)
   (cond
     ((and (null args) (null kinds)) (reverse acc))
@@ -63471,6 +64095,16 @@
                              t))
                  (seen1 (xa-sb-put snm (or is-mut (and (not (null prev)) (cdr prev))) seen-sl)))
             (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (cons (nth 1 sl) (cons (nth 3 sl) acc)))))
+         ((and (pairp k) (eq (car k) 'ptr))
+          (let* ((is-mut (nth 2 k))
+                 (pb (if is-mut (xa-air-rt-s-mut-ptr a env) (xa-air-rt-s-ptr a env)))
+                 (_ety (if (eq (nth 4 pb) (nth 1 k)) t (error "Alien-S: call-leaf pointer element type mismatch")))
+                 (snm (xa-air-rt-s-name a))
+                 (prev (xa-sb-get snm seen-sl))
+                 (_al (if (and (not (null prev)) (or is-mut (cdr prev)))
+                        (error (cat "Alien-S: call-leaf passes same pointer twice with mutable access: " snm)) t))
+                 (seen1 (xa-sb-put snm (or is-mut (and (not (null prev)) (cdr prev))) seen-sl)))
+            (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (cons (nth 3 pb) acc))))
          (t (error "Alien-S: internal invalid call-leaf parameter kind")))))))
 ;; Parses optional `(attrs isr)` immediately after `-> i64` on a Typed Alien-S `def`, returning `(isr-p . body-stmts)`.
 (def xa-air-rt-s-parse-def-attrs (tail)
@@ -474701,34 +475335,35 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       (xa-fsc-a64-ext-refs (cdr insts) def-m
         (if (and (stringp lbl) (null (get def-m lbl))) (cons lbl acc) acc)))))
 
-;; True when any GPR register operand in AArch64 instruction `ins` references `x28` (strictly per-opcode GPR positions;
+;; True when any GPR register operand in AArch64 instruction `ins` references `reg` (strictly per-opcode GPR positions;
 ;; never inspects immediates/shifts/bit-indices, and fails closed `t` on any unknown opcode).
-(def xa-fsc-a64-uses-x28-p (ins)
+(def- xa-fsc-a64-uses-reg-p (ins reg)
   (let* ((op (if (pairp ins) (car ins) nil))
          (c (if (symbolp op)
               (xa-kv-code (str op)
                 " lbl:a align8:a align16:a align16-pad:a align32:a zeros:a nop:a ret:a b:a b-far:a bl:a bcond:a bcond-far:a brk:a dmb-oshld:a dmb-osh:a dmb-ishld:a dmb-ish:a dsb-ish:a dsb-ishst:a dsb-sy:a isb:a wfi:a yield:a clrex:a fadd-d:a fsub-d:a fmul-d:a fdiv-d:a fsqrt-d:a frintm-d:a frintp-d:a frintz-d:a fmadd-d:a fmsub-d:a fcmp-d:a fcsel-d:a fmov-dd:a fmov-di:a fadd-s:a fsub-s:a fmul-s:a fdiv-s:a fsqrt-s:a fmadd-s:a fmsub-s:a fcmp-s:a fmov-ss:a fcvt-ds:a fcvt-sd:a fcvt-sh:a fcvt-hs:a cnt-8b:a addv-8b:a v-add:a v-sub:a v-mul:a v-mla:a v-smin:a v-smax:a v-umin:a v-umax:a v-uabd:a v-cmeq:a v-fadd:a v-fsub:a v-fmul:a v-fmla:a v-fmls:a v-fcmeq:a v-cmgt:a v-fcmgt:a v-fdiv:a v-fsqrt:a v-orr:a v-and:a v-bsl:a v-eor:a v-mov:a v-fcvtl:a v-fcvtl2:a v-sxtl:a v-ushr:a v-usra:a v-addv:a v-sminv:a v-smaxv:a v-addp-d:a v-faddp-d:a v-dup-elt:a v-dup-s:a v-dup-d:a v-movi0:a v-movi-b16:a v-rev32:a v-sha1c:a v-sha1p:a v-sha1m:a v-sha1su0:a v-sha1h:a v-sha1su1:a v-sha256h:a v-sha256h2:a v-sha256su0:a v-sha256su1:a v-aese:a v-aesd:a v-aesmc:a v-aesimc:a v-pmull:a v-pmull2:a v-ext:a v-rbit:a v-zip1-d:a v-sha512h:a v-sha512h2:a v-sha512su1:a v-sha512su0:a v-rev64:a v-eor3:a v-bcax:a v-rax1:a v-xar:a v-rev32-h:a v-shl-s4:a v-sri-s4:a v-zip1-s4:a v-zip2-s4:a v-zip2-d:a v-uzp1-s4:a v-rev64-s4:a v-addp-s4:a v-sdot-s4:a v-umull-s2:a v-smull-s2:a v-smull-s4:a v-smull2-s4:a v-smull-h8:a v-smull2-h8:a v-saddlp-s4:a v-fcvtl-h:a v-fcvtl2-h:a v-fcvtn-h:a v-fcvtn2-h:a v-shll-s2:a v-sshr:a v-shl:a v-uaddlp-h8:a v-uaddlp-s4:a v-uaddlp-d2:a v-ins-b1-8:a v-shl-d2:a v-shl-s2:a movz:b movk:b movn:b cmp-i:b cmp-i12:b cmn-i:b cmn-i12:b ccmp-i:b tst-bm:b tst-bm0:b cset:b cbz:b cbnz:b cbz-far:b cbnz-far:b tbz:b tbnz:b tbz-far:b tbnz-far:b br:b blr:b adr-lbl:b adr-lbl-add:b adr-ldr-x:b fmov-xd:b fmov-xs:b fcvtzs-xd:b v-umov-b:b v-umov-h:b v-umov-s:b v-umov-d:b v-smov-b:b v-smov-h:b v-smov-s:b dc-cvau:b dc-cvac:b dc-civac:b dc-ivac:b ic-ivau:b mrs-ctr-el0:b mrs-cntvct:b fmov-dx:c fmov-sx:c scvtf-dx:c v-ins-s:c ldr-d:c str-d:c ldur-d:c stur-d:c ldr-s:c str-s:c ldur-s:c stur-s:c ldr-q:c str-q:c ldur-q:c stur-q:c v-dup-gpr:d stp-d-off:d ldp-d-off:d stp-q-off:d ldp-q-off:d ldr-rd:e str-rd:e ldr-rs:e str-rs:e ldr-rq:e str-rq:e mov-rr:f neg-r:f mvn-r:f clz:f rbit:f rev:f rev32:f add-i:f add-i12:f sub-i:f sub-i12:f adds-i:f adds-i12:f subs-i:f subs-i12:f and-bm:f orr-bm:f eor-bm:f and-bm0:f orr-bm0:f eor-bm0:f ubfm:f sbfm:f ror-i32:f ror-i64:f cmp-r:f cmp-sp:f cmp-r-asr63:f cmp-r-lsl:f cmp-r-lsr:f cmp-r-asr:f tst-r:f tst-r-lsl:f tst-r-lsr:f tst-r-asr:f ldr-x:f str-x:f ldur-x:f stur-x:f ldr-w:f str-w:f ldur-w:f stur-w:f ldrsw-x:f ldursw-x:f ldr-h:f str-h:f ldur-h:f stur-h:f ldrsh-x:f ldursh-x:f ldr-b:f str-b:f ldur-b:f stur-b:f ldrsb-x:f ldursb-x:f ldar-x:f stlr-x:f ldaxr-x:f ldar-w:f stlr-w:f ldaxr-w:f ldar-h:f stlr-h:f ldaxr-h:f ldar-b:f stlr-b:f ldaxr-b:f adr-str-x:f add-r:g adds-r:g sub-r:g subs-r:g add-r-lsl:g add-r-lsr:g add-r-asr:g sub-r-lsl:g sub-r-lsr:g sub-r-asr:g and-r-lsl:g and-r-lsr:g and-r-asr:g orr-r-lsl:g orr-r-lsr:g orr-r-asr:g eor-r-lsl:g eor-r-lsr:g eor-r-asr:g add-ext:g sub-ext:g and-r:g bic-r:g orr-r:g eor-r:g orn-r:g mul:g smulh:g umulh:g sdiv:g udiv:g udiv32:g adcs:g adc:g lslv:g lsrv:g asrv:g rorv:g rorv32:g csel:g csinc:g csinv:g csneg:g crc32cb:g crc32ch:g crc32cw:g crc32cx:g ldr-rx:g str-rx:g ldr-rw:g str-rw:g ldrsw-rx:g ldr-rh:g str-rh:g ldrsh-rx:g ldr-rb:g str-rb:g ldrsb-rx:g stp-pre:g ldp-post:g stp-off:g ldp-off:g stlxr-x:g stlxr-w:g stlxr-h:g stlxr-b:g casal-x:g casal-w:g casal-h:g casal-b:g ldaddal-x:g ldaddal-w:g ldaddal-h:g ldaddal-b:g swpal-x:g swpal-w:g swpal-h:g swpal-b:g ldsetal-x:g ldsetal-w:g ldclral-x:g ldclral-w:g madd:h msub:h ")
               0)))
     (case c
-      (97 nil)
-      (98 (equal (nth 1 ins) 28))
-      (99 (equal (nth 2 ins) 28))
-      (100 (equal (nth 3 ins) 28))
-      (101 (or (equal (nth 2 ins) 28) (equal (nth 3 ins) 28)))
-      (102 (or (equal (nth 1 ins) 28) (equal (nth 2 ins) 28)))
-      (103 (or (equal (nth 1 ins) 28) (equal (nth 2 ins) 28) (equal (nth 3 ins) 28)))
-      (104 (or (equal (nth 1 ins) 28) (equal (nth 2 ins) 28) (equal (nth 3 ins) 28) (equal (nth 4 ins) 28)))
+      (97 nil) (98 (equal (nth 1 ins) reg)) (99 (equal (nth 2 ins) reg)) (100 (equal (nth 3 ins) reg))
+      (101 (or (equal (nth 2 ins) reg) (equal (nth 3 ins) reg)))
+      (102 (or (equal (nth 1 ins) reg) (equal (nth 2 ins) reg)))
+      (103 (or (equal (nth 1 ins) reg) (equal (nth 2 ins) reg) (equal (nth 3 ins) reg)))
+      (104 (or (equal (nth 1 ins) reg) (equal (nth 2 ins) reg) (equal (nth 3 ins) reg) (equal (nth 4 ins) reg)))
       (else t))))
 
-;; Mandatory fail-closed AArch64 post-codegen audit: zero privileged/TC/syscall ops and zero `x28` across `insts`.
-(def- xa-fsc-a64-audit-ir (insts)
+;; True when any GPR register operand in AArch64 instruction `ins` references `x28`.
+(def xa-fsc-a64-uses-x28-p (ins) (xa-fsc-a64-uses-reg-p ins 28))
+
+;; Mandatory fail-closed AArch64 post-codegen audit: zero privileged/TC/syscall ops, zero `x28`, and zero `x18` on Apple/Android.
+(def- xa-fsc-a64-audit-ir (insts ban-x18-p)
   (if (null insts) t
     (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)))
       (cond
         ((and (symbolp op) (xa-set-has (str op) " svc hvc smc msr-tpidr mrs-tpidr msr-sysreg mrs-sysreg qs-chk raw-u32 "))
          (error (cat "--freestanding MIR audit: forbidden AArch64 privileged/TC opcode " (str op))))
-        ((xa-fsc-a64-uses-x28-p ins) (error (cat "--freestanding MIR audit: forbidden AArch64 TC reg x28 in " (str ins))))
-        (t (xa-fsc-a64-audit-ir (cdr insts)))))))
+        ((xa-fsc-a64-uses-reg-p ins 28) (error (cat "--freestanding MIR audit: forbidden AArch64 TC reg x28 in " (str ins))))
+        ((and ban-x18-p (xa-fsc-a64-uses-reg-p ins 18)) (error (cat "--freestanding MIR audit: forbidden platform reg x18 in " (str ins))))
+        (t (xa-fsc-a64-audit-ir (cdr insts) ban-x18-p))))))
 
 ;; Build verified zero-GC, zero-TC, zero-lifecycle, `0`-UND AArch64 IR payload (ELF64 & Apple Mach-O64).
 (def xa-fsc-build-a64-ir (lmod1 cmod0 cmod2 exps fn-lbl-map tgt-desc u-irs pa-exps align-p kept-fns kept-flbls)
@@ -474752,7 +475387,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
          (ext0 (xa-fsc-a64-ext-refs code0 def0 nil))
          (trap-ir (xa-fsc-trap-ir ext0 (map) 'lbl '(brk 0) nil))
          (code-all (if (null trap-ir) code0 (xa-append-fast code0 trap-ir)))
-         (_aud (xa-fsc-a64-audit-ir code-all))
+         (_aud (xa-fsc-a64-audit-ir code-all (and (not (null tgt-desc)) (or (xa-tgt-apple-p tgt-desc) (xa-tgt-android-p tgt-desc)))))
          (def1 (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (map))))
          (_pa-chk (xa-fsc-chk-pa-ext def1 has-pa tr-ir '(add-i 26 27 1024) pa-exps (xa-fsc-a64-ext-refs code-all def1 nil) "AArch64"))
          (gdefs (xa-obj-export-c-syms exps nil)))
@@ -481584,26 +482219,14 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
 ;;; Multi-Target Object (.o) Compiler Driver (x86-64/AArch64 ELF64 & Apple Mach-O)
 ;;; ============================================================================
 
-;; Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
-(def- xa-obj-parse-ver-parts (s i n cur parts)
-  (if (fx>= i n)
-    (reverse (cons cur parts))
-    (let ((c (char-code-at s i)))
-      (if (fx= c 46)
-        (xa-obj-parse-ver-parts s (fx+ i 1) n 0 (cons cur parts))
-        (xa-obj-parse-ver-parts s (fx+ i 1) n (fx+ (fx* cur 10) (fx- c 48)) parts)))))
-;; Convert an optional version string ("14.0" / "17.2.1") or integer into Mach-O packed u32 version.
+;; Convert an optional version string ("14.0" / "17.2.1") or integer into Mach-O packed u32 version,
+;; failing closed via `xa-fs-validate-apple-ver` on malformed non-empty strings.
 (def xa-obj-parse-ver (v)
   (cond
     ((null v) 0)
     ((numberp v) v)
-    ((or (not (stringp v)) (fx= (len v) 0)) 0)
-    (t
-     (let* ((ps (xa-obj-parse-ver-parts v 0 (len v) 0 nil))
-            (maj (if (pairp ps) (car ps) 0))
-            (min (if (and (pairp ps) (pairp (cdr ps))) (car (cdr ps)) 0))
-            (pat (if (and (pairp ps) (pairp (cdr ps)) (pairp (cdr (cdr ps)))) (car (cdr (cdr ps))) 0)))
-       (xa-macho-pack-ver maj min pat)))))
+    ((and (stringp v) (fx= (len v) 0)) 0)
+    (t (xa-fs-validate-apple-ver v "--minos/--sdk-version"))))
 ;; Extract lowercased alien-fn names from export-c declarations so tree-shaking retains all C-exported roots.
 (def xa-obj-export-fn-names (exps acc)
   (if (null exps)
@@ -483886,8 +484509,13 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
              ((not (null (get opts "opt-notes-debug-map"))) (error "opt-notes: duplicate flag --opt-notes-debug-map"))
              ((null rest) (error "opt-notes: missing value for --opt-notes-debug-map"))
              (t (xa-obj-cli-parse (cdr rest) (put opts "opt-notes-debug-map" (xa-on-check-val a (car rest)))))))
-          ((equal a "--minos") (xa-obj-cli-parse (cdr rest) (put opts "minos" (car rest))))
-          ((equal a "--sdk-version") (xa-obj-cli-parse (cdr rest) (put opts "sdk-version" (car rest))))
+          ((or (equal a "--minos") (equal a "--sdk-version"))
+           (let ((k (sub a 2 (len a))))
+             (cond
+               ((not (null (get opts k))) (error (cat "xa-compile-air-obj-cli: duplicate " a)))
+               ((null rest) (error (cat "xa-compile-air-obj-cli: missing " a " value")))
+               (t (let ((_ (xa-fs-validate-apple-ver (car rest) a)))
+                    (xa-obj-cli-parse (cdr rest) (put opts k (car rest))))))))
           ((equal a "-O0") (xa-obj-cli-parse rest (put opts "o2" 'o0)))
           ((equal a "-O1") (xa-obj-cli-parse rest (put opts "o2" nil)))
           ((equal a "-O2") (xa-obj-cli-parse rest (put opts "o2" t)))
@@ -484102,6 +484730,8 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
          (on-orig (get opts "opt-notes-origins"))
          (minos (get opts "minos"))
          (sdk (get opts "sdk-version"))
+         (_mchk2 (if (null minos) 0 (xa-fs-validate-apple-ver minos "--minos")))
+         (_schk2 (if (null sdk) 0 (xa-fs-validate-apple-ver sdk "--sdk-version")))
          (caps (get opts "caps"))
          (shk (not (null (get opts "shake"))))
          (o2 (if fs-p (cons 'fs (get opts "o2")) (get opts "o2")))
@@ -487567,16 +488197,18 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
 ;;; 1. Early Target Detection, String/Int Helpers, and Positive CLI Allowlist
 ;;; ============================================================================
 
-;; Return true when `av` names a freestanding target (`--target x86-64-none` / `aarch64-none` or alias).
+;; Return true when `av` names a freestanding `*-none` target OR explicit `--alien-s` mode.
 (def xa-fs-argv-freestanding-p (av)
   (if (not (pairp av))
     nil
     (let ((a (car av)) (rest (cdr av)))
       (cond
+        ((equal a "--alien-s") t)
         ((and (equal a "--target") (pairp rest))
          (let ((td (xa-tgt-lookup (car rest))))
            (if (and (pairp td) (xa-tgt-freestanding-p td)) t (xa-fs-argv-freestanding-p (cdr rest)))))
-        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-fs-argv-freestanding-p (cdr rest)) nil))
+        ((or (xa-ffi-cli-obj-val-flag-p a) (equal a "--minos") (equal a "--sdk-version") (equal a "--android-api"))
+         (if (pairp rest) (xa-fs-argv-freestanding-p (cdr rest)) nil))
         (t (xa-fs-argv-freestanding-p rest))))))
 
 ;; True when string `s` starts with prefix `pfx`.
@@ -487702,6 +488334,9 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
         ((equal a "--allow-priv-isa") (xa-fs-parse-cli rest (put opts "allow-priv-isa" t)))
         ((equal a "--allow-fp-simd") (xa-fs-parse-cli rest (put opts "allow-fp-simd" t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
+        ((equal a "--minos") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "minos" rest a)))
+        ((equal a "--sdk-version") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "sdk-version" rest a)))
+        ((equal a "--android-api") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "android-api" rest a)))
         (t (error (cat "freestanding: unsupported option or argument: " a)))))))
 
 ;; Validate `--section <name>` against ELF section naming and reserved-section rules.
@@ -487899,18 +488534,6 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
            (aoff (xa-air-rt-s-align-up off fa))
            (nmaxa (if (> fa maxa) fa maxa)))
       (xa-fs-parse-struct-meta-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-cl3 fnm aoff w acc)))))
-
-;; Parse `(def name (params...) -> i64 ...)` parameter list into `(cons param-specs abi-words)`.
-(def- xa-fs-parse-params-meta (ps acc words)
-  (if (null ps)
-    (cons (reverse acc) words)
-    (let* ((p (car ps)) (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p)))
-      (cond
-        ((eq ty 'i64) (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm 'i64 acc) (fx+ words 1)))
-        ((and (pairp ty) (eq (car ty) 'slice) (pairp (cdr ty)) (eq (nth 1 ty) 'u8))
-         (let ((mut-p (and (pairp (cdr (cdr ty))) (eq (nth 2 ty) 'mut))))
-           (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (if mut-p 'slice-mut 'slice-ro) acc) (fx+ words 2))))
-        (t (error (cat "freestanding: unsupported parameter type in " pnm)))))))
 
 ;; Scan Typed Alien-S module forms for popcnt policy, struct metadata, and leaf metadata (`(structs . leaves)`).
 (def- xa-fs-scan-src-meta (forms sym-pfx allow-fp-simd structs-acc leaves-acc)
@@ -488340,14 +488963,17 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       (else nil))))
 
 ;; Return list of GPR register numbers touched by AArch64 instruction `ins` (excluding immediates/labels/FP regs).
+;; Fails closed on any unrecognized opcode so no forbidden register slot can silently bypass auditing.
 (def- xa-fs-a64-gpr-ops (ins)
   (let ((op (car ins)))
     (case op
       ((lbl nop ret b b-far bl bcond bcond-far dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-sy dsb-ish dsb-ishst isb wfi clrex brk hvc smc cnt-8b addv-8b) nil)
-      ((cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far cset movz movk movn dc-cvac dc-civac dc-ivac ic-ivau mrs-sysreg msr-sysreg fmov-xd)
+      ((cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far cset movz movk movn
+        cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm tst-bm0
+        dc-cvac dc-civac dc-ivac ic-ivau mrs-sysreg msr-sysreg fmov-xd)
        (list (nth 1 ins)))
       (fmov-dx (list (nth 2 ins)))
-      ((mov-rr neg-r mvn-r clz rbit rev rev32 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i tst-bm tst-bm0
+      ((mov-rr neg-r mvn-r clz rbit rev rev32
         add-i add-i12 sub-i sub-i12 adds-i adds-i12 subs-i subs-i12
         and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 ubfm sbfm ror-i32 ror-i64
         ldur-x stur-x ldur-w stur-w ldursw-x ldur-h stur-h ldursh-x ldur-b stur-b ldursb-x
@@ -488365,7 +488991,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
         swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
        (list (nth 1 ins) (nth 2 ins) (nth 3 ins)))
       ((madd msub) (list (nth 1 ins) (nth 2 ins) (nth 3 ins) (nth 4 ins)))
-      (else nil))))
+      (else (error (cat "freestanding MIR audit: unrecognized AArch64 opcode in GPR audit: " (str op)))))))
 
 ;; Return list of destination GPRs written by AArch64 instruction `ins` (excluding stores/compares/branches).
 (def- xa-fs-a64-def-gprs (ins)
@@ -488491,7 +489117,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       (t t))))
 
 ;; Audit one AArch64 leaf's MIR against positive opcode allowlist, x28/x18 bans, sp/x29 red-zone, ISR slots, trap ABI, and targets.
-(def- xa-fs-audit-a64-fn-loop (xs fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed depth max-depth clob soff-m body-xs)
+(def- xa-fs-audit-a64-fn-loop (xs fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p apple-p framed depth max-depth clob soff-m body-xs)
   (if (null xs)
     clob
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs))
@@ -488510,8 +489136,12 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
            (gops (xa-fs-a64-gpr-ops ins))
            (_x28 (if (xa-tgt-impl-has-p gops 28)
                    (error (cat "freestanding MIR audit: TC register x28 forbidden in " fn-nm)) t))
-           (_x18 (if (and isr-p (xa-tgt-impl-has-p gops 18))
-                   (error (cat "freestanding MIR audit: x18 forbidden in (attrs isr) leaf " fn-nm)) t))
+           (_x18 (cond
+                   ((and apple-p (xa-tgt-impl-has-p gops 18))
+                    (error (cat "freestanding MIR audit: platform register x18 forbidden on Apple/Android target in " fn-nm)))
+                   ((and isr-p (xa-tgt-impl-has-p gops 18))
+                    (error (cat "freestanding MIR audit: x18 forbidden in (attrs isr) leaf " fn-nm)))
+                   (t t)))
            (framed1 (or framed (equal ins '(mov-rr 29 31))))
            (depth1 (cond
                      ((equal ins '(mov-rr 29 31)) 0)
@@ -488548,10 +489178,10 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                     (t t))))
                (else t)))
            (clob1 (xa-fs-add-reg-bits (xa-fs-a64-def-gprs ins) clob)))
-      (xa-fs-audit-a64-fn-loop r1 fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p framed1 depth1 md1 clob1 soff-m next-body))))
+      (xa-fs-audit-a64-fn-loop r1 fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p apple-p framed1 depth1 md1 clob1 soff-m next-body))))
 
 ;; Audit all AArch64 leaves in `irs` matching `leaves` metadata (enforcing exact length and entry-label pairing).
-(def- xa-fs-audit-a64-mir (irs leaves call-m allow-priv allow-fp ext-trap-p)
+(def- xa-fs-audit-a64-mir (irs leaves call-m allow-priv allow-fp ext-trap-p apple-p)
   (cond
     ((and (null irs) (null leaves)) t)
     ((or (null irs) (null leaves))
@@ -488565,15 +489195,19 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
             (saved-m (if isr-p (car pro) (map)))
             (soff-m (if isr-p (xa-obj-wasm-pp-aliased-srcs (map-keys saved-m) saved-m (map)) (map)))
             (body-xs (if isr-p (cdr pro) nil))
-            (clob (xa-fs-audit-a64-fn-loop ir fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p nil 0 0 0 soff-m body-xs))
+            (clob (xa-fs-audit-a64-fn-loop ir fn-nm loc-m call-m isr-p allow-priv allow-fp ext-trap-p apple-p nil 0 0 0 soff-m body-xs))
             (_isr (if (not isr-p) t (xa-fs-audit-a64-isr-rets ir fn-nm clob saved-m nil))))
-       (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m allow-priv allow-fp ext-trap-p)))))
+       (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m allow-priv allow-fp ext-trap-p apple-p)))))
+
+;; Mandatory strict positive final-MIR audit with optional Apple/Android `x18` platform-register enforcement.
+(def xa-fs-audit-mir-ex (irs leaves isa call-m allow-priv allow-fp ext-trap-p apple-p)
+  (if (equal isa "x86-64")
+    (xa-fs-audit-x64-mir irs leaves call-m allow-priv allow-fp ext-trap-p)
+    (xa-fs-audit-a64-mir irs leaves call-m allow-priv allow-fp ext-trap-p apple-p)))
 
 ;; Mandatory strict positive final-MIR audit for both x86-64 and AArch64 freestanding targets.
 (def xa-fs-audit-mir (irs leaves isa call-m allow-priv allow-fp ext-trap-p)
-  (if (equal isa "x86-64")
-    (xa-fs-audit-x64-mir irs leaves call-m allow-priv allow-fp ext-trap-p)
-    (xa-fs-audit-a64-mir irs leaves call-m allow-priv allow-fp ext-trap-p)))
+  (xa-fs-audit-mir-ex irs leaves isa call-m allow-priv allow-fp ext-trap-p nil))
 
 ;;; ============================================================================
 ;;; 5. Per-Leaf Normalization, Relaxation, Padding, Encoding, and Binding
@@ -489428,21 +490062,24 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
   (if (null ps)
     (if (null acc) "void" (xa-fs-join (reverse acc) ", " nil))
     (let* ((p (car ps)) (pnm (nth 0 p)) (pk (nth 1 p)))
-      (if (eq pk 'i64)
-        (let* ((_ok (xa-fs-check-c-ident pnm (cat "parameter of " fn-nm)))
-               (uk (xa-fs-upcase pnm))
-               (_dup (if (or (has seen-p uk) (has macro-m uk))
-                       (error (cat "freestanding --emit-header: parameter name collision: " pnm)) t)))
-          (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) (cons (cat "int64_t " pnm) acc)))
-        (let* ((bnm (cat pnm "_base")) (lnm (cat pnm "_len"))
-               (ub (xa-fs-upcase bnm)) (ul (xa-fs-upcase lnm))
-               (_ok1 (xa-fs-check-c-ident bnm (cat "slice base param of " fn-nm)))
-               (_ok2 (xa-fs-check-c-ident lnm (cat "slice len param of " fn-nm)))
-               (_d1 (if (or (has seen-p ub) (has macro-m ub) (has seen-p ul) (has macro-m ul) (equal ub ul))
-                      (error (cat "freestanding --emit-header: slice parameter collision for " pnm)) t))
-               (ptyp (if (eq pk 'slice-mut) "uint8_t *" "const uint8_t *")))
-          (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t)
-            (cons (cat "int64_t " lnm) (cons (cat ptyp bnm) acc))))))))
+      (cond
+        ((or (eq pk 'i64) (pairp pk))
+         (let* ((_ok (xa-fs-check-c-ident pnm (cat "parameter of " fn-nm)))
+                (uk (xa-fs-upcase pnm))
+                (_dup (if (or (has seen-p uk) (has macro-m uk))
+                        (error (cat "freestanding --emit-header: parameter name collision: " pnm)) t))
+                (cty (if (eq pk 'i64) "int64_t " (xa-fs-hdr-ptr-ctype pk))))
+           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put seen-p uk t) (cons (cat cty pnm) acc))))
+        (t
+         (let* ((bnm (cat pnm "_base")) (lnm (cat pnm "_len"))
+                (ub (xa-fs-upcase bnm)) (ul (xa-fs-upcase lnm))
+                (_ok1 (xa-fs-check-c-ident bnm (cat "slice base param of " fn-nm)))
+                (_ok2 (xa-fs-check-c-ident lnm (cat "slice len param of " fn-nm)))
+                (_d1 (if (or (has seen-p ub) (has macro-m ub) (has seen-p ul) (has macro-m ul) (equal ub ul))
+                       (error (cat "freestanding --emit-header: slice parameter collision for " pnm)) t))
+                (ptyp (if (eq pk 'slice-mut) "uint8_t *" "const uint8_t *")))
+           (xa-fs-hdr-params (cdr ps) fn-nm macro-m (put (put seen-p ub t) ul t)
+             (cons (cat "int64_t " lnm) (cons (cat ptyp bnm) acc)))))))))
 
 ;; Collect uppercased exported leaf function names into `m` for pairwise parameter-vs-function header collision checks.
 (def- xa-fs-hdr-fn-set (leaves m)
@@ -489472,7 +490109,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n\n"
-              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note leaves))
         (xa-append-fast struct-lines
           (xa-append-fast proto-lines
             (list "\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n")))))))
@@ -489535,31 +490172,26 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                 (cat ", \"r_addend\": " (cat (str (nth 3 r)) "}")))))))) acc)))))
 
 ;; Emit deterministic symbol/layout/relocation/SHA-256 manifest in S-expression or JSON (`.json`).
-(def- xa-fs-build-symmap (path tgt-name isa sec-name leaf-align code-bytes has-oob trap-mode trap-sym oob-off lay r4s)
+(def- xa-fs-build-symmap (path tgt-name isa sec-name leaf-align code-bytes has-oob trap-mode trap-sym oob-off lay r4s flat-sha)
   (let* ((code-sha (xa-xif-sha256-hex code-bytes))
          (tm-str (cond ((eq trap-mode 'inline) "inline") ((eq trap-mode 'extern) "extern") (t "sym")))
-         (tsym (if has-oob trap-sym nil)))
+         (tsym (if has-oob trap-sym nil))
+         (fjson (if (stringp flat-sha) (cat "  \"flat_bin_sha256\": " (cat (xa-ir-sexp-esc flat-sha) ",\n")) ""))
+         (fsexp (if (stringp flat-sha) (cat "  (flat-bin-sha256 " (cat (xa-ir-sexp-esc flat-sha) ")\n")) "")))
     (if (xa-fs-sfx-p path ".json")
       (bytes-concat (list
-        "{\n  \"target\": " (xa-ir-sexp-esc tgt-name) ",\n"
-        "  \"isa\": " (xa-ir-sexp-esc isa) ",\n"
-        "  \"section\": " (xa-ir-sexp-esc sec-name) ",\n"
-        "  \"leaf_align\": " (str leaf-align) ",\n"
-        "  \"code_size\": " (str (len code-bytes)) ",\n"
-        "  \"code_sha256\": " (xa-ir-sexp-esc code-sha) ",\n"
+        "{\n  \"target\": " (xa-ir-sexp-esc tgt-name) ",\n  \"isa\": " (xa-ir-sexp-esc isa) ",\n"
+        "  \"section\": " (xa-ir-sexp-esc sec-name) ",\n  \"leaf_align\": " (str leaf-align) ",\n"
+        "  \"code_size\": " (str (len code-bytes)) ",\n  \"code_sha256\": " (xa-ir-sexp-esc code-sha) ",\n" fjson
         "  \"trap_mode\": " (xa-ir-sexp-esc tm-str) ",\n"
         "  \"trap_symbol\": " (if (null tsym) "null" (xa-ir-sexp-esc tsym)) ",\n"
         "  \"trap_offset\": " (if (null oob-off) "null" (str oob-off)) ",\n"
         "  \"leaves\": [\n" (xa-fs-symmap-leaves-json lay code-bytes nil) "\n  ],\n"
         "  \"relocations\": [\n" (xa-fs-symmap-relocs-json r4s nil) "\n  ]\n}\n"))
       (bytes-concat (list
-        "(alien-s-symmap\n"
-        "  (target " (xa-ir-sexp-esc tgt-name) ")\n"
-        "  (isa " (xa-ir-sexp-esc isa) ")\n"
-        "  (section " (xa-ir-sexp-esc sec-name) ")\n"
-        "  (leaf-align " (str leaf-align) ")\n"
-        "  (code-size " (str (len code-bytes)) ")\n"
-        "  (code-sha256 " (xa-ir-sexp-esc code-sha) ")\n"
+        "(alien-s-symmap\n  (target " (xa-ir-sexp-esc tgt-name) ")\n  (isa " (xa-ir-sexp-esc isa) ")\n"
+        "  (section " (xa-ir-sexp-esc sec-name) ")\n  (leaf-align " (str leaf-align) ")\n"
+        "  (code-size " (str (len code-bytes)) ")\n  (code-sha256 " (xa-ir-sexp-esc code-sha) ")\n" fsexp
         "  (trap-mode " (xa-ir-sexp-esc tm-str) ")\n"
         "  (trap-symbol " (if (null tsym) "nil" (xa-ir-sexp-esc tsym)) ")\n"
         "  (trap-offset " (if (null oob-off) "nil" (str oob-off)) ")\n"
@@ -489666,13 +490298,18 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     (put m "rt_prim_oob" t)
     (xa-fs-build-call-set (cdr leaves) is-x64 (put m (nth 0 (car leaves)) t))))
 
-;; Validate all parsed freestanding options and return normalized configuration vector.
+;; Validate all parsed freestanding / `--alien-s` options and return normalized configuration vector.
 (def- xa-fs-validate-opts (opts) (!fs-ro !try)
   (let* ((td (xa-tgt-lookup (get opts "target")))
-         (_tchk (if (and (pairp td) (xa-tgt-freestanding-p td)) t
-                  (error (cat "freestanding: expected freestanding target, got: " (str (get opts "target"))))))
+         (fs-none-p (and (pairp td) (xa-tgt-freestanding-p td)))
+         (hosted-s-p (and (pairp td) (not fs-none-p) (not (null (get opts "alien-s")))
+                          (not (xa-tgt-wasm-p td)) (not (xa-tgt-coff-p td))))
+         (_tchk (if (or fs-none-p hosted-s-p) t
+                  (error (cat "freestanding: unsupported target for Typed Alien-S: " (str (get opts "target"))))))
          (isa (xa-tgt-isa td))
          (is-x64 (equal isa "x86-64"))
+         (apple-p (xa-tgt-apple-p td))
+         (android-p (xa-tgt-android-p td))
          (fpath (get opts "file"))
          (_fchk (if (and (stringp fpath) (fx> (len fpath) 0)) t (error "freestanding: missing required --file <path.aln>")))
          (out-obj (get opts "out-obj"))
@@ -489681,13 +490318,35 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
          (has-obj (and (stringp out-obj) (fx> (len out-obj) 0)))
          (has-elf (and (stringp out-elf) (fx> (len out-elf) 0)))
          (has-bin (and (stringp out-bin) (fx> (len out-bin) 0)))
-         (_pchk (if (or has-obj has-elf has-bin) t
-                  (error "freestanding: at least one primary output (--out-obj, --out-elf, or --out-bin) is required")))
+         (_pchk (cond
+                  ((and has-elf (or apple-p (not fs-none-p)))
+                   (error "freestanding: --out-elf is only supported on ELF64 *-none freestanding targets"))
+                  ((and has-bin (not fs-none-p))
+                   (error "freestanding: --out-bin requires a *-none freestanding target (use --out-obj on hosted --alien-s targets)"))
+                  ((not (or has-obj has-elf has-bin))
+                   (error "freestanding: at least one primary output (--out-obj, --out-elf, or --out-bin) is required"))
+                  (t t)))
          (_echk (if (and (not has-elf) (or (has opts "base-addr") (has opts "phys-addr") (has opts "entry")))
                   (error "freestanding: --base-addr, --phys-addr, and --entry require --out-elf") t))
-         (_schk (if (and (not has-obj) (has opts "section"))
-                  (error "freestanding: --section requires --out-obj") t))
-         (sec-name (if (has opts "section") (xa-fs-validate-section (get opts "section")) ".text"))
+         (_schk (cond
+                  ((and (not has-obj) (has opts "section")) (error "freestanding: --section requires --out-obj"))
+                  ((and apple-p (has opts "section")) (error "freestanding: --section is only supported on ELF64 targets"))
+                  ((and (not fs-none-p) (get opts "allow-priv-isa"))
+                   (error "freestanding: --allow-priv-isa requires a *-none freestanding target"))
+                  ((and (not apple-p) (or (has opts "minos") (has opts "sdk-version")))
+                   (error "freestanding: --minos/--sdk-version require an Apple AArch64 target"))
+                  ((and (not android-p) (has opts "android-api"))
+                   (error "freestanding: --android-api requires an Android target"))
+                  (t t)))
+         (minos-v (xa-fs-validate-apple-ver (get opts "minos") "--minos"))
+         (sdk-v (xa-fs-validate-apple-ver (get opts "sdk-version") "--sdk-version"))
+         (_aapi (xa-fs-validate-android-api (get opts "android-api")))
+         (sec-name
+           (cond
+             ((has opts "section")
+              (xa-fs-validate-section (get opts "section")))
+             (apple-p "__TEXT,__text")
+             (t ".text")))
          (sym-pfx (xa-fs-validate-sym-pfx (get opts "sym-prefix")))
          (leaf-align (xa-fs-validate-leaf-align (get opts "leaf-align") (not is-x64)))
          (tm (xa-fs-validate-trap-mode (get opts "trap-mode") has-obj has-elf has-bin))
@@ -489701,7 +490360,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
          (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm)
          (not (null (get opts "o2"))) (not (null (get opts "allow-priv-isa")))
          (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
-         (get opts "base-addr") (get opts "phys-addr") (get opts "entry"))))
+         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v)))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -489735,7 +490394,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                       (fx+ (xa-fs-x64-max-lbl-all raw-irs 1000) 1) nil)
                     (xa-fs-a64-prep-leaves raw-irs nil)))
          (audit-irs (xa-air-opt-par-strip-idx prepped nil))
-         (_ma (xa-fs-audit-mir audit-irs leaves isa call-m allow-priv allow-fp ext-trap-p))
+         (_ma (xa-fs-audit-mir-ex audit-irs leaves isa call-m allow-priv allow-fp ext-trap-p (or (xa-tgt-apple-p (vec-ref cfg 0)) (xa-tgt-android-p (vec-ref cfg 0)))))
          (has-oob (xa-fs-any-oob-p prepped is-x64))
          (lay-res (xa-fs-layout-leaves prepped leaves isa leaf-align priv-m 0 0 nil nil))
          (enc (xa-fs-encode-authoritative (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym)))
@@ -489749,17 +490408,26 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
          (sec-name (vec-ref cfg 10)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc))
+         (macho-obj (if (and (stringp out-obj) (xa-tgt-apple-p td))
+                      (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
+                        (xa-fs-layout-to-gdefs lay nil) leaf-align (vec-ref cfg 22) (vec-ref cfg 23))
+                      nil))
+         (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr)
-                 (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves)) outs) outs))
-         (outs (if (stringp emit-mir)
-                 (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
-         (outs (if (stringp emit-sym)
-                 (cons (cons emit-sym (xa-fs-build-symmap emit-sym (xa-tgt-name td) isa sec-name leaf-align
-                                        code-bytes has-oob trap-mode trap-sym oob-off lay r4s)) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves)) outs) outs))
+         (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
+         (outs (if want-sym
+                 (let* ((sym-pair (if (stringp macho-obj) (xa-fs-macho-extract-symmap-info macho-obj) (cons code-bytes r4s)))
+                        (flat-sha (if (and (stringp macho-obj) (stringp out-bin)) (xa-xif-sha256-hex code-bytes) nil)))
+                   (cons (cons emit-sym (xa-fs-build-symmap emit-sym (xa-tgt-name td) isa sec-name leaf-align
+                                          (car sym-pair) has-oob trap-mode trap-sym oob-off lay (cdr sym-pair) flat-sha)) outs))
+                 outs))
          (outs (if (stringp out-bin) (cons (cons out-bin code-bytes) outs) outs))
          (outs (if (stringp out-obj)
-                 (cons (cons out-obj (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align)) outs) outs))
+                 (cons (cons out-obj
+                         (if (stringp macho-obj) macho-obj
+                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align)))
+                       outs) outs))
          (outs (if (stringp out-elf)
                  (let* ((eoff (xa-fs-find-entry-off (vec-ref cfg 21) lay))
                         (ap (xa-fs-validate-elf-addrs (vec-ref cfg 19) (vec-ref cfg 20) (len code-bytes) is-x64)))
@@ -494540,7 +495208,8 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     (t (xa-obj-fs-x64-has-chk64-p (cdr ps)))))
 
 ;; Scan AIR-L instructions `i..n-1` of a freestanding pure-scalar helper; returns `(cons ok callees)`.
-(def- xa-obj-fs-air-insts-callees (insts i n fn-lbl-map acc)
+;; Each callee entry is `(list clbl nil arg-fix-mask)`.
+(def- xa-obj-fs-air-insts-callees (insts i n fn-lbl-map vt fset acc)
   (if (fx>= i n)
     (cons t acc)
     (let* ((ins (vec-ref insts i))
@@ -494550,24 +495219,26 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       (cond
         ((or (equal op "call") (equal op "call.u"))
          (let* ((cnm (xa-air-v-callee-name args))
-                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil)))
+                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil))
+                (cfm (if (stringp clbl) (xa-obj-fs-call-args-mask (cdr args) vt fset 0 0) 0)))
            (if (stringp clbl)
-             (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map (cons (cons clbl nil) acc))
+             (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map vt fset (xa-cl3 clbl nil cfm acc))
              (cons nil nil))))
         ((not (xa-be-x64-leaf-air-op-ok-p op)) (cons nil nil))
         ((and (equal op "h.const")
               (let ((a0 (if (pairp args) (car args) nil)))
                 (not (and (pairp a0) (or (eq (car a0) 'imm-i) (eq (car a0) 'imm-nil) (eq (car a0) 'imm-t))))))
          (cons nil nil))
-        (t (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map acc))))))
+        (t (xa-obj-fs-air-insts-callees insts (fx+ i 1) n fn-lbl-map vt fset acc))))))
 
-;; Scan AIR-L blocks `b..nb-1` of a freestanding pure-scalar helper; propagates `req-fix` along tailcall edges.
-(def- xa-obj-fs-air-blks-callees (blks b nb fn-lbl-map vt req-fix acc)
+;; Scan AIR-L blocks `b..nb-1` of a freestanding pure-scalar helper; propagates `req-fix` and proven-fixnum param masks,
+;; admitting provably-dead entry `(trap (sym i64) param)` guard blocks in O(V+E) while rejecting all other traps fail-closed.
+(def- xa-obj-fs-air-blks-callees (blks b nb fn-lbl-map vt fset req-fix edge-m acc)
   (if (fx>= b nb)
     (cons t acc)
     (let* ((blk (vec-ref blks b))
            (insts (xa-air-blk-insts blk))
-           (ir (xa-obj-fs-air-insts-callees insts 0 (vec-len insts) fn-lbl-map acc))
+           (ir (xa-obj-fs-air-insts-callees insts 0 (vec-len insts) fn-lbl-map vt fset acc))
            (tm (xa-air-blk-term blk))
            (top0 (if (null tm) "" (xa-air-term-op tm)))
            (top (if (stringp top0) top0 (str top0)))
@@ -494575,38 +495246,45 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       (cond
         ((null (car ir)) (cons nil nil))
         ((and (equal top "ret") (pairp targs) (null (cdr targs)))
-         (let* ((rv (car targs))
-                (rv-ok (or (null req-fix)
-                           (and (eq (xa-air-v-op-tag rv) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 rv)))
-                           (and (eq (xa-air-v-op-tag rv) 'var)
-                                (xa-air-v-has-fact-p (xa-air-v-val-facts (xa-air-v-op-arg1 rv) vt) "fix")))))
-           (if rv-ok (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)) (cons nil nil))))
+         (let ((rv-ok (or (null req-fix) (xa-obj-fs-op-fix-p (car targs) vt fset))))
+           (if rv-ok (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix edge-m (cdr ir)) (cons nil nil))))
         ((or (equal top "jump") (equal top "br"))
-         (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cdr ir)))
+         (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix edge-m (cdr ir)))
+        ((equal top "trap")
+         (let ((td (xa-obj-fs-trap-blk-dead-p blk blks nb targs vt fset edge-m)))
+           (if (car td)
+             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix (cdr td) (cdr ir))
+             (cons nil nil))))
         ((or (equal top "tailcall") (equal top "tailcall.u"))
          (let* ((cnm (xa-air-v-callee-name targs))
-                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil)))
+                (clbl (if (stringp cnm) (xa-obj-resolve-fn-lbl cnm fn-lbl-map) nil))
+                (cfm (if (stringp clbl) (xa-obj-fs-call-args-mask (cdr targs) vt fset 0 0) 0)))
            (if (stringp clbl)
-             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt req-fix (cons (cons clbl req-fix) (cdr ir)))
+             (xa-obj-fs-air-blks-callees blks (fx+ b 1) nb fn-lbl-map vt fset req-fix edge-m (xa-cl3 clbl req-fix cfm (cdr ir)))
              (cons nil nil))))
         (t (cons nil nil))))))
 
-;; Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl . req-fix)` pairs.
+;; Per-export transitive closure of zero-GC pure-scalar helpers; `todo` holds `(lbl req-fix fix-mask)` triples,
+;; and `vis` maps `lbl -> (req-fix . intersected-fix-mask)`.
 (def- xa-obj-fs-air-closure (todo idx fn-lbl-map vis)
   (if (null todo)
     vis
-    (let* ((item (car todo)) (lbl (car item)) (rfx (cdr item)) (prev (get vis lbl)))
-      (if (or (eq prev 'fix) (and (not (null prev)) (null rfx)))
+    (let* ((item (car todo)) (lbl (nth 0 item)) (rfx (nth 1 item)) (fm (nth 2 item))
+           (prev (get vis lbl))
+           (nrfx (if (null prev) rfx (or (car prev) rfx)))
+           (nfm (if (null prev) fm (fxand (cdr prev) fm))))
+      (if (and (not (null prev)) (eq nrfx (car prev)) (fx= nfm (cdr prev)))
         (xa-obj-fs-air-closure (cdr todo) idx fn-lbl-map vis)
         (let ((hit (get idx lbl)))
           (if (or (null hit) (not (fx= (xa-list-len (xa-air-fn-rets (car hit))) 1)))
             nil
             (let* ((fn (car hit)) (blks (xa-air-fn-blocks fn))
-                   (r (xa-obj-fs-air-blks-callees blks 0 (vec-len blks) fn-lbl-map (xa-air-fn-valtbl fn) rfx nil)))
+                   (fset (xa-obj-fs-fn-fix-vset (xa-air-fn-params fn) nfm 0 (map)))
+                   (r (xa-obj-fs-air-blks-callees blks 0 (vec-len blks) fn-lbl-map (xa-air-fn-valtbl fn) fset nrfx nil nil)))
               (if (null (car r))
                 nil
                 (xa-obj-fs-air-closure (xa-append-fast (cdr r) (cdr todo)) idx fn-lbl-map
-                  (put vis lbl (if rfx 'fix t)))))))))))
+                  (put vis lbl (cons nrfx nfm)))))))))))
 
 (def- xa-obj-fs-call-sig-ok-p (params ret-ty)
   (and (xa-be-x64-leaf-sig-ok-td-p params ret-ty nil 0 0) (not (xa-be-leaf-has-f64-p params))
@@ -494646,7 +495324,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
       ((or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 16) (fx= op 23)
            (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 29) (fx= op 30) (fx= op 31) (fx= op 32) (fx= op 33)
            (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38) (fx= op 56) (fx= op 57) (fx= op 58) (fx= op 61)
-           (fx= op 62) (fx= op 63) (fx= op 64) (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137)
+           (fx= op 62) (fx= op 67) (fx= op 69) (fx= op 77) (fx= op 78) (fx= op 137)
            (fx= op 138) (fx= op 139) (fx= op 141) (fx= op 143) (fx= op 148) (fx= op 163) (fx= op 183) (fx= op 189)
            (fx= op 207) (fx= op 261) (fx= op 266) (and (fx>= op 279) (fx<= op 288)))
        (nth 1 ins))
@@ -494662,7 +495340,8 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
       (cond
         ((and (not sub-seen) (fx= op 20) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
-         (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
+         (let ((so1 (if (or (fx= push-off -8) (not (equal (nth 1 ins) 7))) (cons push-off s-offs) s-offs)))
+           (xa-obj-fs-x64-parse-prol-saves (cdr xs) slot-m so1 (fx- push-off 8) nil (fx+ foff 8))))
         ((and (not sub-seen) (fx= op 18) (not (xa-obj-fs-off-hits-slot-p push-off s-offs)))
          (xa-obj-fs-x64-parse-prol-saves (cdr xs) (put slot-m (nth 1 ins) push-off)
            (cons push-off s-offs) (fx- push-off 8) nil (fx+ foff 8)))
@@ -494688,52 +495367,20 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
           (xa-obj-fs-x64-collect-restores (cdr rev-prev) (if (has m r) m (put m r (nth 3 ins)))))
         m))))
 
-(def- xa-obj-fs-slots-match-p (ks slot-m rest-m)
-  (cond
-    ((null ks) t)
-    ((equal (get rest-m (car ks)) (get slot-m (car ks))) (xa-obj-fs-slots-match-p (cdr ks) slot-m rest-m))
-    (t nil)))
-
-;; Check overlap of an 8-byte slot `[off, off+8)` against accumulated saved slot offsets `offs`.
-(def- xa-obj-fs-off-hits-slot-p (off offs)
-  (cond
-    ((null offs) nil)
-    ((and (fx< off (fx+ (car offs) 8)) (fx> (fx+ off 8) (car offs))) t)
-    (t (xa-obj-fs-off-hits-slot-p off (cdr offs)))))
-
-;; Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
-;; so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
-(def- xa-obj-fs-trim-block (xs is-a64 acc)
+;; 2-state CFG frame proof for x86-64 helpers (`'pre` vs `'framed`, `call` restricted to `need`, immutable saved slots,
+;; and sound single-predecessor dead entry fixnum tag-check folding via `fix-rm`).
+(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs (foff i64) fix-rm flbl indeg code-ok need prev out-rev succs)
   (if (null xs)
-    (reverse acc)
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))
-           (term-p (if is-a64 (or (eq op 'ret) (eq op 'b))
-                     (and (numberp op) (or (fx= op 21) (fx= op 7) (fx= op 8))))))
-      (if term-p (reverse (cons ins acc)) (xa-obj-fs-trim-block (cdr xs) is-a64 (cons ins acc))))))
-
-;; Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
-(def- xa-obj-fs-keep-seen-blks (blks seen is-a64 acc)
-  (if (null blks)
-    (xa-obj-flatten-irs-rev (reverse acc) nil)
-    (let* ((b (car blks)) (lbl (car b)))
-      (if (has seen lbl)
-        (let ((hdr (if is-a64 (list 'lbl lbl) (list 0 lbl))))
-          (xa-obj-fs-keep-seen-blks (cdr blks) seen is-a64
-            (cons (cons hdr (xa-obj-fs-trim-block (cdr b) is-a64 nil)) acc)))
-        (xa-obj-fs-keep-seen-blks (cdr blks) seen is-a64 acc)))))
-
-;; 2-state CFG frame proof for x86-64 helpers: every reachable block has a unique frame state (`'pre` or `'framed`).
-;; Pre-frame blocks may not write callee-saved GPRs or call; entering canonical prologue transitions `'pre -> 'framed`;
-;; framed blocks preserve `rbp` and saved `[rbp+off]` slots immutably, allow `call` only to `need`, and restore exact slots on exit.
-(def- xa-obj-fs-x64-blk-step (xs st slot-m s-offs (foff i64) code-ok need prev succs)
-  (if (null xs)
-    (list t st slot-m s-offs succs foff)
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) -1)))
+    (list t st slot-m s-offs succs foff (reverse out-rev) fix-rm)
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) -1)))
       (if (and (eq st 'pre) (equal ins (list 18 5)))
         (let ((pr (xa-obj-fs-x64-parse-prol xs)))
           (if (null pr)
             (list nil "non-canonical x86-64 prologue")
-            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) (nth 3 pr) code-ok need nil succs)))
+            (xa-obj-fs-x64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) (nth 3 pr)
+              (fxand fix-rm (fxxor 65535 48)) flbl indeg code-ok need nil
+              (xa-obj-fs-push-prefix xs (nth 2 pr) out-rev) succs)))
         (let* ((ctl (xa-obj-fs-x64-ctl-target ins))
                (dat (xa-obj-fs-x64-data-target ins))
                (dst (xa-obj-fs-x64-dst-reg ins))
@@ -494743,8 +495390,6 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                (is-tail (and is-jmp (stringp ctl) (has need ctl)))
                (is-exit (or (fx= op 21) is-tail))
                (is-store (or (fx= op 3) (fx= op 39) (fx= op 142) (fx= op 144)))
-               ;; Pure-scalar helpers may ONLY store to local `[rbp+off]` (`off <= -8`) or fixed-rsp `[rsp+disp]`
-               ;; (`0 <= disp`, resolved to `[rbp + disp - foff] <= -8`) spill slots disjoint from `s-offs`.
                (eff-off (if (and is-store (eq st 'framed) (numberp (nth 2 ins)))
                           (cond
                             ((equal (nth 1 ins) 5) (nth 2 ins))
@@ -494764,6 +495409,12 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                                (equal (car prev) (list 19 5)) (equal (nth 1 prev) (list 1 4 5))
                                (xa-obj-fs-slots-match-p (map-keys slot-m) slot-m
                                  (xa-obj-fs-x64-collect-restores (cdr (cdr prev)) (map))))))
+               (dead-chk (and (fx= op 13) (equal (nth 2 ins) 7) (numberp (nth 1 ins))
+                              (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 16)
+                              (not (fx= (fxand fix-rm (fxshl 1 (nth 1 ins))) 0))
+                              (pairp (cdr xs)) (pairp (cadr xs))
+                              (or (fx= (car (cadr xs)) 5) (fx= (car (cadr xs)) 6))
+                              (or (equal (nth 1 (cadr xs)) "ne") (equal (nth 1 (cadr xs)) "e"))))
                (err (cond
                       ((not (xa-obj-fs-x64-op-ok-p op)) (cat "disallowed opcode " (str op)))
                       ((and is-call (or (not (stringp ctl)) (not (has need ctl)))) "call target outside audited helpers")
@@ -494780,40 +495431,61 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                       ((and (eq st 'framed) (xa-obj-fs-x64-csave-p dst) (not (has slot-m dst)))
                        (cat "unsaved csave reg " (str dst)))
                       ((not epil-ok) "missing/mismatched epilogue restore")
-                      (t nil))))
+                      (t nil)))
+               (fix1 (xa-obj-fs-x64-upd-fix ins dst fix-rm)))
           (cond
             ((not (null err)) (list nil (cat err " in " (str ins))))
-            (is-exit (list t st slot-m s-offs succs foff))
-            ((and is-jmp (not (null ctl))) (list t st slot-m s-offs (xa-cl5 ctl st slot-m s-offs foff succs) foff))
+            (dead-chk
+             (let* ((nx (cadr xs))
+                    (cc (nth 1 nx))
+                    (tl (nth 2 nx)))
+               (cond
+                 ((equal cc "ne")
+                  (xa-obj-fs-x64-blk-step (cddr xs) st slot-m s-offs foff fix1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))
+                 ((and (stringp tl) (not (has code-ok tl)))
+                  (list nil (cat "disallowed ctl target " tl)))
+                 (t
+                  (list t st slot-m s-offs
+                    (cons (list tl st slot-m s-offs foff (xa-obj-fs-succ-fix tl flbl indeg fix1)) succs)
+                    foff (reverse (cons (list 7 tl) (cons ins out-rev))) fix1)))))
+            (is-exit (list t st slot-m s-offs succs foff (reverse (cons ins out-rev)) fix1))
+            ((and is-jmp (not (null ctl)))
+             (list t st slot-m s-offs
+               (cons (list ctl st slot-m s-offs foff (xa-obj-fs-succ-fix ctl flbl indeg fix1)) succs)
+               foff (reverse (cons ins out-rev)) fix1))
             ((and is-jcc (not (null ctl)))
-             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev)
-               (xa-cl5 ctl st slot-m s-offs foff succs)))
-            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff code-ok need (cons ins prev) succs))))))))
+             (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff fix1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev)
+               (cons (list ctl st slot-m s-offs foff (xa-obj-fs-succ-fix ctl flbl indeg fix1)) succs)))
+            (t (xa-obj-fs-x64-blk-step (cdr xs) st slot-m s-offs foff fix1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))))))))
 
-(def- xa-obj-fs-x64-cfg-audit (wl bmap nmap code-ok need seen)
+(def- xa-obj-fs-x64-cfg-audit (wl flbl indeg bmap nmap code-ok need seen rw-m)
   (if (null wl)
-    (cons t seen)
-    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fo (nth 4 it))
+    (list t seen rw-m)
+    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fo (nth 4 it)) (fm (nth 5 it))
            (prev (get seen lbl)))
       (cond
         ((not (null prev))
          (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so) (fx= (nth 3 prev) fo))
-           (xa-obj-fs-x64-cfg-audit (cdr wl) bmap nmap code-ok need seen)
-           (cons nil (cat "frame-state conflict at block " (str lbl)))))
-        ((not (has bmap lbl)) (cons nil (cat "missing local block " (str lbl))))
+           (xa-obj-fs-x64-cfg-audit (cdr wl) flbl indeg bmap nmap code-ok need seen rw-m)
+           (list nil (cat "frame-state conflict at block " (str lbl)))))
+        ((not (has bmap lbl)) (list nil (cat "missing local block " (str lbl))))
         (t
          (let* ((ins (get bmap lbl))
-                (r (xa-obj-fs-x64-blk-step ins st sm so fo code-ok need nil nil)))
+                (r (xa-obj-fs-x64-blk-step ins st sm so fo fm flbl indeg code-ok need nil nil nil)))
            (if (null (car r))
-             (cons nil (nth 1 r))
-             (let* ((ft-p (let ((rv (reverse ins)))
+             (list nil (nth 1 r))
+             (let* ((rw-ins (nth 6 r))
+                    (ft-p (let ((rv (reverse rw-ins)))
                             (or (null rv)
                                 (let ((op (if (pairp (car rv)) (car (car rv)) -1)))
                                   (and (not (fx= op 21)) (not (fx= op 7)) (not (fx= op 8)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (xa-cl5 nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r) (cdr wl)))))
-               (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
-                 (put seen lbl (list st sm so fo)))))))))))
+                    (wl1 (if (null nxt) (cdr wl)
+                           (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r) (nth 5 r)
+                                       (xa-obj-fs-succ-fix nxt flbl indeg (nth 7 r)))
+                                 (cdr wl)))))
+               (xa-obj-fs-x64-cfg-audit (xa-append-fast (nth 4 r) wl1) flbl indeg bmap nmap code-ok need
+                 (put seen lbl (list st sm so fo)) (put rw-m lbl rw-ins))))))))))
 
 (def- xa-obj-fs-x64-strip-loop (xs acc)
   (cond
@@ -494822,22 +495494,25 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     ((equal (car xs) (list 150 224 0)) (xa-obj-fs-x64-strip-loop (cdr xs) acc))
     (t (xa-obj-fs-x64-strip-loop (cdr xs) (cons (car xs) acc)))))
 
-(def- xa-obj-fs-x64-strip-fn (ir need)
+(def xa-obj-fs-x64-strip-fn (ir need fmask)
   (if (or (null ir) (not (pairp (car ir))) (not (equal (car (car ir)) 0)))
     (cons nil "missing entry label")
-    (let* ((hdr (car ir)) (flbl (nth 1 hdr))
+    (let* ((need-m (if (mapp need) need (map)))
+           (hdr (car ir)) (flbl (nth 1 hdr))
            (b0 (xa-be-x64-leaf-strip-dbg (cdr ir) nil))
            (b1 (xa-obj-fs-x64-strip-loop b0 nil))
-           (code-ok (xa-obj-fs-x64-local-defs ir need))
+           (code-ok (xa-obj-fs-x64-local-defs ir need-m))
            (blks (xa-be-x64-leaf-split b1 flbl nil nil))
            (bmap (xa-be-x64-leaf-blk-map blks (map)))
            (nmap (xa-be-x64-leaf-next-map blks (map)))
-           (ar (if (null b1) (cons nil "empty body")
-                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil 0)) bmap nmap code-ok need (map)))))
-      (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (cdr ar) nil nil)) ar))))
+           (indeg (xa-obj-fs-blks-indeg blks nmap nil (map)))
+           (init-fm (if (has indeg flbl) 0 (xa-obj-fs-x64-arg-fix-bits fmask 0 '(7 6 2 1 8 9) 0)))
+           (ar (if (null b1) (list nil "empty body")
+                 (xa-obj-fs-x64-cfg-audit (list (list flbl 'pre (map) nil 0 init-fm)) flbl indeg bmap nmap code-ok need-m (map) (map)))))
+      (if (car ar) (cons t (xa-obj-fs-keep-seen-blks blks (nth 1 ar) (nth 2 ar) nil nil)) (cons nil (nth 1 ar))))))
 
 ;; Public entry point for freestanding helper CFG/store audit tests on synthetic x86-64 MIR.
-(def xa-obj-fs-x64-audit-ir (ir) (car (xa-obj-fs-x64-strip-fn ir (map))))
+(def xa-obj-fs-x64-audit-ir (ir) (car (xa-obj-fs-x64-strip-fn ir (map) 0)))
 
 (def- xa-obj-fs-x64-ext-refs (insts def-m acc)
   (if (null insts)
@@ -494911,12 +495586,13 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
              ((not (xa-obj-fs-call-sig-ok-p params ret-ty)) nil)
              (t
               (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
-                     (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map))))
+                     (fm0 (xa-obj-fs-params-fix-mask params 0 0))
+                     (cl (xa-obj-fs-air-closure (list (list flbl req-fx fm0)) idx fn-lbl-map (map))))
                 (if (null cl)
                   nil
                   (cons (xa-append-fast (list (list 18 5) (list 9 flbl) (list 19 5))
                           (xa-append-fast (xa-be-x64-leaf-ret-conv ret-ty) (list (list 21))))
-                    (xa-obj-x64-str-set (map-keys cl) need))))))))
+                    (xa-obj-fs-merge-need (map-keys cl) cl need))))))))
     (if (null cl-res)
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body0 (car cl-res))
@@ -494997,7 +495673,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     (let* ((ir (car u-irs))
            (lbl (if (and (pairp ir) (pairp (car ir)) (equal (car (car ir)) 0)) (nth 1 (car ir)) nil)))
       (if (and (stringp lbl) (has need lbl))
-        (let ((st (xa-obj-fs-x64-strip-fn ir need)))
+        (let ((st (xa-obj-fs-x64-strip-fn ir need (get need lbl))))
           (if (null (car st))
             (error (cat "--freestanding rejected non-freestanding x86-64 helper " (cat lbl (cat ": " (cdr st)))))
             (xa-obj-fs-x64-emit-helpers (cdr u-irs) need (cons (cdr st) acc))))
@@ -495200,16 +495876,21 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
            (xa-obj-fs-a64-collect-restores (cdr rev-prev) (if (has m r) m (put m r (nth 3 ins))))))
         (t m)))))
 
-;; 2-state CFG frame proof for AArch64 helpers (`'pre` vs `'framed`, `bl` restricted to `need`, immutable saved slots, reachable-only emit).
-(def- xa-obj-fs-a64-blk-step (xs st slot-m s-offs code-ok need prev succs)
+;; 2-state CFG frame proof for AArch64 helpers (`'pre` vs `'framed`, `bl` restricted to `need`, immutable saved slots,
+;; and sound single-predecessor dead entry fixnum tag-check folding via `(fix-rm . zero-rm)`).
+(def- xa-obj-fs-a64-blk-step (xs st slot-m s-offs fz flbl indeg code-ok need prev out-rev succs)
   (if (null xs)
-    (list t st slot-m s-offs succs)
-    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
+    (list t st slot-m s-offs succs (reverse out-rev) (car fz))
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
       (if (and (eq st 'pre) (equal ins '(stp-pre 29 30 31 -2)))
         (let ((pr (xa-obj-fs-a64-parse-prol xs)))
           (if (null pr)
-            (list nil nil nil nil nil)
-            (xa-obj-fs-a64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) code-ok need nil succs)))
+            (list nil nil nil nil nil nil 0)
+            (let ((fz-p (cons (fxand (car fz) (fxxor 2147483647 65536))
+                              (fxand (cdr fz) (fxxor 2147483647 65536)))))
+              (xa-obj-fs-a64-blk-step (nth 2 pr) 'framed (nth 0 pr) (nth 1 pr) fz-p flbl indeg code-ok need nil
+                (xa-obj-fs-push-prefix xs (nth 2 pr) out-rev) succs))))
         (let* ((ctl (xa-obj-fs-a64-ctl-target ins))
                (dat (xa-obj-fs-a64-data-target ins))
                (wr1 (if (eq op 'ldp-off) (nth 1 ins) (xa-obj-fs-a64-wr-reg ins)))
@@ -495223,7 +495904,6 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                (is-stp (eq op 'stp-off))
                (is-str (or (eq op 'stur-x) (eq op 'str-x) (eq op 'stur-w) (eq op 'str-w)
                            (eq op 'stur-b) (eq op 'str-b)))
-               ;; Pure-scalar helpers may ONLY store to local `[x29 + off]` spill slots strictly below saved `x29`/`x30` (`off <= -8`) and disjoint from `s-offs`.
                (bad-store (or (and is-stp
                                    (or (not (eq st 'framed)) (not (equal (nth 3 ins) 29))
                                        (not (numberp (nth 4 ins))) (fx> (fx* (nth 4 ins) 8) -16)
@@ -495254,40 +495934,78 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                         (or (null dat) (and (eq op 'adr-ldr-x) (equal dat "rt_val_t")))
                         (or (eq st 'framed) (and (not is-bl) (not (eq op 'stp-pre)) (not (eq op 'ldp-post))))
                         (or (eq st 'pre) (and (not (eq op 'stp-pre)) (or (not (eq op 'ldp-post)) is-epil-ldp)))
-                        (not bad-store) wr-ok epil-ok)))
+                        (not bad-store) wr-ok epil-ok))
+               (fm (car fz))
+               (zm (cdr fz))
+               (dead-tst (and (eq op 'tst-bm) (equal (nth 2 ins) 0) (equal (nth 3 ins) 2)
+                              (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 31)
+                              (not (fx= (fxand fm (fxshl 1 (nth 1 ins))) 0))
+                              (pairp (cdr xs)) (pairp (cadr xs))
+                              (or (eq (car (cadr xs)) 'bcond) (eq (car (cadr xs)) 'bcond-far))
+                              (or (equal (nth 1 (cadr xs)) "ne") (equal (nth 1 (cadr xs)) "eq"))))
+               (dead-cbz (and (or (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far))
+                              (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx< (nth 1 ins) 31)
+                              (not (fx= (fxand zm (fxshl 1 (nth 1 ins))) 0))))
+               (fz1 (xa-obj-fs-a64-upd-fix ins wr1 wr2 fz)))
           (cond
-            ((not ok) (list nil nil nil nil nil))
-            (is-exit (list t st slot-m s-offs succs))
-            ((and is-b (not (null ctl))) (list t st slot-m s-offs (xa-cl4 ctl st slot-m s-offs succs)))
+            ((not ok) (list nil nil nil nil nil nil 0))
+            (dead-tst
+             (let* ((nx (cadr xs))
+                    (cc (nth 1 nx))
+                    (tl (nth 2 nx)))
+               (cond
+                 ((equal cc "ne")
+                  (xa-obj-fs-a64-blk-step (cddr xs) st slot-m s-offs fz1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))
+                 ((and (stringp tl) (not (has code-ok tl)))
+                  (list nil nil nil nil nil nil 0))
+                 (t
+                  (list t st slot-m s-offs
+                    (cons (list tl st slot-m s-offs (xa-obj-fs-succ-fix tl flbl indeg (car fz1))) succs)
+                    (reverse (cons (list 'b tl) (cons ins out-rev))) (car fz1))))))
+            (dead-cbz
+             (if (or (eq op 'cbnz) (eq op 'cbnz-far))
+               (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs fz1 flbl indeg code-ok need prev out-rev succs)
+               (list t st slot-m s-offs
+                 (cons (list ctl st slot-m s-offs (xa-obj-fs-succ-fix ctl flbl indeg (car fz1))) succs)
+                 (reverse (cons (list 'b ctl) out-rev)) (car fz1))))
+            (is-exit (list t st slot-m s-offs succs (reverse (cons ins out-rev)) (car fz1)))
+            ((and is-b (not (null ctl)))
+             (list t st slot-m s-offs
+               (cons (list ctl st slot-m s-offs (xa-obj-fs-succ-fix ctl flbl indeg (car fz1))) succs)
+               (reverse (cons ins out-rev)) (car fz1)))
             ((and is-cond (not (null ctl)))
-             (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev)
-               (xa-cl4 ctl st slot-m s-offs succs)))
-            (t (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs code-ok need (cons ins prev) succs))))))))
+             (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs fz1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev)
+               (cons (list ctl st slot-m s-offs (xa-obj-fs-succ-fix ctl flbl indeg (car fz1))) succs)))
+            (t (xa-obj-fs-a64-blk-step (cdr xs) st slot-m s-offs fz1 flbl indeg code-ok need (cons ins prev) (cons ins out-rev) succs))))))))
 
-(def- xa-obj-fs-a64-cfg-audit (wl bmap nmap code-ok need seen)
+(def- xa-obj-fs-a64-cfg-audit (wl flbl indeg bmap nmap code-ok need seen rw-m)
   (if (null wl)
-    seen
-    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it))
+    (cons seen rw-m)
+    (let* ((it (car wl)) (lbl (nth 0 it)) (st (nth 1 it)) (sm (nth 2 it)) (so (nth 3 it)) (fm (nth 4 it))
            (prev (get seen lbl)))
       (cond
         ((not (null prev))
          (if (and (eq (nth 0 prev) st) (equal (nth 1 prev) sm) (equal (nth 2 prev) so))
-           (xa-obj-fs-a64-cfg-audit (cdr wl) bmap nmap code-ok need seen)
+           (xa-obj-fs-a64-cfg-audit (cdr wl) flbl indeg bmap nmap code-ok need seen rw-m)
            nil))
         ((not (has bmap lbl)) nil)
         (t
          (let* ((ins (get bmap lbl))
-                (r (xa-obj-fs-a64-blk-step ins st sm so code-ok need nil nil)))
+                (r (xa-obj-fs-a64-blk-step ins st sm so (cons fm 0) flbl indeg code-ok need nil nil nil)))
            (if (null (car r))
              nil
-             (let* ((ft-p (let ((rv (reverse ins)))
+             (let* ((rw-ins (nth 5 r))
+                    (ft-p (let ((rv (reverse rw-ins)))
                             (or (null rv)
                                 (let ((op (if (pairp (car rv)) (car (car rv)) nil)))
                                   (and (not (eq op 'ret)) (not (eq op 'b)))))))
                     (nxt (if ft-p (get nmap lbl) nil))
-                    (wl1 (if (null nxt) (cdr wl) (xa-cl4 nxt (nth 1 r) (nth 2 r) (nth 3 r) (cdr wl)))))
-               (xa-obj-fs-a64-cfg-audit (xa-append-fast (nth 4 r) wl1) bmap nmap code-ok need
-                 (put seen lbl (list st sm so)))))))))))
+                    (wl1 (if (null nxt) (cdr wl)
+                           (cons (list nxt (nth 1 r) (nth 2 r) (nth 3 r)
+                                       (xa-obj-fs-succ-fix nxt flbl indeg (nth 6 r)))
+                                 (cdr wl)))))
+               (xa-obj-fs-a64-cfg-audit (xa-append-fast (nth 4 r) wl1) flbl indeg bmap nmap code-ok need
+                 (put seen lbl (list st sm so)) (put rw-m lbl rw-ins))))))))))
 
 (def- xa-obj-fs-a64-strip-loop (xs acc)
   (cond
@@ -495298,18 +496016,21 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     ((equal (car xs) '(str-x 31 28 224)) (xa-obj-fs-a64-strip-loop (cdr xs) acc))
     (t (xa-obj-fs-a64-strip-loop (cdr xs) (cons (car xs) acc)))))
 
-(def- xa-obj-fs-a64-strip-fn (ir need)
+(def xa-obj-fs-a64-strip-fn (ir need fmask)
   (if (or (null ir) (not (pairp (car ir))) (not (eq (car (car ir)) 'lbl)))
     nil
-    (let* ((flbl (nth 1 (car ir)))
+    (let* ((need-m (if (mapp need) need (map)))
+           (flbl (nth 1 (car ir)))
            (body (xa-obj-fs-a64-strip-loop (cdr ir) nil))
-           (code-ok (xa-obj-a64-label-set ir need))
+           (code-ok (xa-obj-a64-label-set ir need-m))
            (blks (xa-obj-fs-a64-split-blks body flbl nil nil))
            (bmap (xa-be-x64-leaf-blk-map blks (map)))
            (nmap (xa-be-x64-leaf-next-map blks (map)))
-           (seen (if (null body) nil
-                   (xa-obj-fs-a64-cfg-audit (list (list flbl 'pre (map) nil)) bmap nmap code-ok need (map)))))
-      (if (null seen) nil (xa-obj-fs-keep-seen-blks blks seen t nil)))))
+           (indeg (xa-obj-fs-blks-indeg blks nmap t (map)))
+           (init-fm (if (has indeg flbl) 0 (fxand fmask 63)))
+           (res (if (null body) nil
+                  (xa-obj-fs-a64-cfg-audit (list (list flbl 'pre (map) nil init-fm)) flbl indeg bmap nmap code-ok need-m (map) (map)))))
+      (if (null res) nil (xa-obj-fs-keep-seen-blks blks (car res) (cdr res) t nil)))))
 
 ;; Emit one AArch64 freestanding export trampoline: single acquire load fast path + linearizable single-word LL/SC CAS slow path.
 (def- xa-obj-fs-a64-tramp (d flbl idx fn-lbl-map need)
@@ -495331,7 +496052,8 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
              ((not (xa-obj-fs-call-sig-ok-p params ret-ty)) nil)
              (t
               (let* ((req-fx (or (equal ret-ty "i64") (equal ret-ty "int")))
-                     (cl (xa-obj-fs-air-closure (list (cons flbl req-fx)) idx fn-lbl-map (map)))
+                     (fm0 (xa-obj-fs-params-fix-mask params 0 0))
+                     (cl (xa-obj-fs-air-closure (list (list flbl req-fx fm0)) idx fn-lbl-map (map)))
                      (rc (cond
                            ((or (equal ret-ty "i64") (equal ret-ty "int")) '((sbfm 0 0 3 63) (ret)))
                            ((equal ret-ty "bool") '((cmp-i 0 7) (cset 0 "ne") (ret)))
@@ -495339,7 +496061,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
                 (if (null cl)
                   nil
                   (cons (xa-append-fast (list '(stp-pre 29 30 31 -2) (list 'bl flbl) '(ldp-post 29 30 31 2)) rc)
-                    (xa-obj-x64-str-set (map-keys cl) need))))))))
+                    (xa-obj-fs-merge-need (map-keys cl) cl need))))))))
     (if (null cl-res)
       (error (cat "--freestanding requires zero-GC pure-scalar exports (failed on " c-sym ")"))
       (let* ((body (car cl-res))
@@ -495383,7 +496105,7 @@ zI A30 ^wC !zI0 #KB JGNSDGvAIlAyIlA8oewDFCWAAAASB7/AIt4RGg0iKZAS5g8DMWUAAAASpgMS
     (let* ((ir (car u-irs))
            (lbl (if (and (pairp ir) (pairp (car ir)) (eq (car (car ir)) 'lbl)) (nth 1 (car ir)) nil)))
       (if (and (stringp lbl) (has need lbl))
-        (let ((st (xa-obj-fs-a64-strip-fn ir need)))
+        (let ((st (xa-obj-fs-a64-strip-fn ir need (get need lbl))))
           (if (null st)
             (error (cat "--freestanding rejected non-freestanding AArch64 helper " lbl))
             (xa-obj-fs-a64-emit-helpers (cdr u-irs) need (cons st acc))))

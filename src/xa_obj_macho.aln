@@ -9,17 +9,17 @@
 (def xa-macho-align-up (n align)
   (let ((rem (fxand n (fx- align 1)))) (if (fx= rem 0) n (fx+ n (fx- align rem)))))
 
-;; Map an Apple OS string ("darwin", "ios", "ios-sim") to its Mach-O LC_BUILD_VERSION platform id.
+;; Map an Apple OS string ("darwin", "ios", "ios-sim", "none") to its Mach-O LC_BUILD_VERSION platform id.
 (def xa-macho-platform-id (os)
   (cond
-    ((equal os "darwin") 1)
+    ((or (equal os "darwin") (equal os "none")) 1)
     ((equal os "ios") 2)
     ((equal os "ios-sim") 7)
     (t (error (cat "xa-obj-macho-emit: unsupported Apple OS: " (str os))))))
 
-;; Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
+;; Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS/none, 16.0.0 iOS/iOS-sim).
 (def- xa-macho-default-minos (os)
-  (if (equal os "darwin") (xa-macho-pack-ver 14 0 0) (xa-macho-pack-ver 16 0 0)))
+  (if (or (equal os "darwin") (equal os "none")) (xa-macho-pack-ver 14 0 0) (xa-macho-pack-ver 16 0 0)))
 
 ;; Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
 (def- xa-macho-sec-ord (sec has-ro)
@@ -867,11 +867,12 @@
      3)
     (t 4)))
 
-;; Compute Mach-O 64 `LC_SEGMENT_64.fileoff` (480 base + 80/optional section), rounded up to 32 B when `__text` or
-;; `__data` requires `2^5` alignment so both `section_64.addr` and `section_64.offset` stay `0 mod 32`.
+;; Compute Mach-O 64 `LC_SEGMENT_64.fileoff` (480 base + 80/optional section), rounded up to `2^max(text-al,data-al)`
+;; when `text-al >= 5` or `data-al >= 5` so both `section_64.addr` and `section_64.offset` honor alignment.
 (def- xa-macho-hdr-fileoff (nsects text-al data-al)
-  (let ((fo0 (fx+ 240 (fx* nsects 80))))
-    (if (or (fx>= text-al 5) (fx>= data-al 5)) (xa-macho-align-up fo0 32) fo0)))
+  (let ((fo0 (fx+ 240 (fx* nsects 80)))
+        (mx (if (fx> text-al data-al) text-al data-al)))
+    (if (fx>= mx 5) (xa-macho-align-up fo0 (fxshl 1 mx)) fo0)))
 
 ;; Parse optional Mach-O `--function-sections` / text-alignment metadata from `bundle` into `#(mgc-p text-al text-alv dal-info allow-m)`.
 (def- xa-macho-gc-meta (bundle)
@@ -882,7 +883,7 @@
                        ((and mgc-p (numberp (cdr gr0))) (cdr gr0))
                        (t 4)))
          (text-al (cond ((and mgc-p (fx>= al-raw 2) (fx<= al-raw 5)) al-raw)
-                        ((and mal-p (fx>= al-raw 4) (fx<= al-raw 5)) al-raw)
+                        ((and mal-p (fx>= al-raw 2) (fx<= al-raw 6)) al-raw)
                         (t 4)))
          (text-alv (if (and (or mgc-p mal-p) (pairp (cdr gr0)) (pairp (cddr gr0))) (nth 2 gr0) nil))
          (dal-info (if (and (or mgc-p mal-p) (fx> (xa-list-len gr0) 3)) (nth 3 gr0) nil))
@@ -1053,3 +1054,477 @@
 ;; Emit Mach-O 64 `.o` from `bundle` to `path` (CLI helper for synthetic Mach-O tests).
 (def xa-obj-macho-emit-file (bundle path) !fs-rw
   (progn (xa-obj-write-file path (xa-obj-macho-emit bundle)) 0))
+
+;;; ============================================================================
+;;; Typed Alien-S Native ARM64 Mach-O64 Relocatable Object Builder & Verifier
+;;; ============================================================================
+
+;; Validate dotted Apple version string `<major>[.<minor>[.<patch>]]` (major 1..999, minor/patch 0..255).
+(def- xa-fs-parse-ver-comp (s i n cur dig mx)
+  (cond
+    ((or (fx>= i n) (fx= (char-code-at s i) 46)) (if (and (fx> dig 0) (fx<= cur mx)) (cons cur i) nil))
+    ((and (fx>= (char-code-at s i) 48) (fx<= (char-code-at s i) 57))
+     (let ((v (fx+ (fx* cur 10) (fx- (char-code-at s i) 48))))
+       (if (fx> v mx) nil (xa-fs-parse-ver-comp s (fx+ i 1) n v (fx+ dig 1) mx))))
+    (t nil)))
+
+;; Validate optional Apple version string for `--minos`/`--sdk-version`, returning packed Mach-O u32 or 0.
+(def xa-fs-validate-apple-ver (raw flag)
+  (if (null raw)
+    0
+    (let* ((n (if (stringp raw) (len raw) 0))
+           (c0 (if (fx> n 0) (xa-fs-parse-ver-comp raw 0 n 0 0 999) nil))
+           (maj (if (and (pairp c0) (fx>= (car c0) 1)) (car c0) -1))
+           (p1 (if (pairp c0) (cdr c0) -1))
+           (r1 (cond
+                 ((fx< maj 1) nil)
+                 ((fx= p1 n) (list maj 0 0))
+                 (t (let ((c1 (xa-fs-parse-ver-comp raw (fx+ p1 1) n 0 0 255)))
+                      (cond
+                        ((null c1) nil)
+                        ((fx= (cdr c1) n) (list maj (car c1) 0))
+                        (t (let ((c2 (xa-fs-parse-ver-comp raw (fx+ (cdr c1) 1) n 0 0 255)))
+                             (if (and (not (null c2)) (fx= (cdr c2) n)) (list maj (car c1) (car c2)) nil)))))))))
+      (if (null r1)
+        (error (cat "invalid " (cat flag (cat " version (expected <major>[.<minor>[.<patch>]], major 1..999, minor/patch 0..255): " (str raw)))))
+        (xa-macho-pack-ver (nth 0 r1) (nth 1 r1) (nth 2 r1))))))
+
+;; Validate optional `--android-api <N>` (integer in 21..99), returning integer or 0 when unset.
+(def xa-fs-validate-android-api (raw)
+  (if (null raw)
+    0
+    (let* ((n (if (stringp raw) (len raw) 0))
+           (c0 (if (fx> n 0) (xa-fs-parse-ver-comp raw 0 n 0 0 99) nil)))
+      (if (and (pairp c0) (fx= (cdr c0) n) (fx>= (car c0) 21))
+        (car c0)
+        (error (cat "freestanding: invalid --android-api (expected 21..99): " (str raw)))))))
+
+;; Map AArch64 `--leaf-align` (4|16|32|64) to Mach-O `__text` log2 section alignment.
+(def- xa-fs-macho-align-log2 (la)
+  (cond ((= la 4) 2) ((= la 16) 4) ((= la 32) 5) ((= la 64) 6) (t 5)))
+
+;; Read NUL-terminated ASCII string from binary string `s` starting at `off`.
+(def- xa-fs-macho-cstr-end (s i n)
+  (if (or (fx>= i n) (fx= (char-code-at s i) 0)) i (xa-fs-macho-cstr-end s (fx+ i 1) n)))
+
+;; Walk Mach-O64 `LC_SEGMENT_64` sections locating `__TEXT,__text` as `#(off size align reloff nreloc)`.
+(def- xa-fs-macho-find-text-sec (bs pos rem)
+  (cond
+    ((fx<= rem 0) nil)
+    ((and (equal (sub bs pos (xa-fs-macho-cstr-end bs pos (fx+ pos 16))) "__text")
+          (equal (sub bs (fx+ pos 16) (xa-fs-macho-cstr-end bs (fx+ pos 16) (fx+ pos 32))) "__TEXT"))
+     (vec (xa-macho-u32-at bs (fx+ pos 48)) (xa-macho-u32-at bs (fx+ pos 40))
+          (xa-macho-u32-at bs (fx+ pos 52)) (xa-macho-u32-at bs (fx+ pos 56))
+          (xa-macho-u32-at bs (fx+ pos 60))))
+    (t (xa-fs-macho-find-text-sec bs (fx+ pos 80) (fx- rem 1)))))
+
+;; Walk Mach-O64 load commands collecting `#(tsec seg-fo bv-v sym-v)`.
+(def- xa-fs-macho-walk-lcs (bs pos rem tsec seg-fo bv sym-v)
+  (if (fx<= rem 0)
+    (vec tsec seg-fo bv sym-v)
+    (let ((cmd (xa-macho-u32-at bs pos)) (csz (xa-macho-u32-at bs (fx+ pos 4))))
+      (cond
+        ((fx= cmd 25)
+         (let ((ts (xa-fs-macho-find-text-sec bs (fx+ pos 72) (xa-macho-u32-at bs (fx+ pos 64))))
+               (fo (xa-macho-u32-at bs (fx+ pos 40))))
+           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) (if (null ts) tsec ts) fo bv sym-v)))
+        ((fx= cmd 50)
+         (let ((bvv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
+                         (xa-macho-u32-at bs (fx+ pos 16)))))
+           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bvv sym-v)))
+        ((fx= cmd 2)
+         (let ((sv (vec (xa-macho-u32-at bs (fx+ pos 8)) (xa-macho-u32-at bs (fx+ pos 12))
+                        (xa-macho-u32-at bs (fx+ pos 16)) (xa-macho-u32-at bs (fx+ pos 20)))))
+           (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bv sv)))
+        (t (xa-fs-macho-walk-lcs bs (fx+ pos csz) (fx- rem 1) tsec seg-fo bv sym-v))))))
+
+;; Scan Mach-O64 `nlist_64` table verifying `_`-prefixed external defs and exact undefined symbol list.
+(def- xa-fs-macho-scan-syms (bs symoff stroff strend i n undefs idx-m)
+  (if (fx>= i n)
+    (cons (reverse undefs) idx-m)
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (stx (xa-macho-u32-at bs e))
+           (nty (char-code-at bs (fx+ e 4)))
+           (nsc (char-code-at bs (fx+ e 5)))
+           (nm (sub bs (fx+ stroff stx) (xa-fs-macho-cstr-end bs (fx+ stroff stx) strend)))
+           (ext-p (fx= (fxand nty 1) 1))
+           (und-p (and ext-p (fx= (fxand nty 14) 0) (fx= nsc 0)))
+           (_pfx (if (and ext-p (or (fx= (len nm) 0) (not (fx= (char-code-at nm 0) 95))))
+                   (error (cat "freestanding Mach-O audit: external symbol missing '_' prefix: " nm)) t)))
+      (xa-fs-macho-scan-syms bs symoff stroff strend (fx+ i 1) n
+        (if und-p (cons nm undefs) undefs) (put idx-m i nm)))))
+
+;; Collect all external `ARM64_RELOC_BRANCH26` relocations targeting `want-sym` into map `r_address -> t`.
+(def- xa-fs-macho-ext-reloc-map (bs reloff i n idx-m want-sym m)
+  (if (fx>= i n)
+    m
+    (let* ((p (fx+ reloff (fx* i 8)))
+           (ra (xa-macho-u32-at bs p))
+           (w1 (xa-macho-u32-at bs (fx+ p 4)))
+           (sidx (fxand w1 16777215))
+           (pcrel (fxand (fxshr w1 24) 1))
+           (rlen (fxand (fxshr w1 25) 3))
+           (ext (fxand (fxshr w1 27) 1))
+           (rtype (fxand (fxshr w1 28) 15))
+           (snm (get idx-m sidx)))
+      (if (and (fx= rtype 2) (fx= ext 1) (fx= pcrel 1) (fx= rlen 2) (equal snm want-sym))
+        (xa-fs-macho-ext-reloc-map bs reloff (fx+ i 1) n idx-m want-sym (put m ra t))
+        (xa-fs-macho-ext-reloc-map bs reloff (fx+ i 1) n idx-m want-sym m)))))
+
+;; Verify every expected external trap relocation in `r4s` appears in `rmap` with exact `bl #0` + `brk #0` bytes.
+(def- xa-fs-macho-chk-trap-r4s (r4s rmap code)
+  (if (null r4s)
+    t
+    (let* ((r (car r4s)) (off (nth 0 r)))
+      (if (and (has rmap off) (fx<= (fx+ off 8) (len code))
+               (equal (sub code off (fx+ off 4)) (bytes-u32 2483027968))
+               (equal (sub code (fx+ off 4) (fx+ off 8)) (bytes-u32 3558866944)))
+        (xa-fs-macho-chk-trap-r4s (cdr r4s) rmap code)
+        (error "freestanding Mach-O audit: external trap BRANCH26 relocation binding failed")))))
+
+;; Decode all Mach-O64 `__TEXT,__text` `relocation_info` entries (descending file order) into ascending 4-tuples
+;; `(r_offset r_type target_sym r_addend)` for `--emit-symmap` parity with the emitted `.o`.
+(def- xa-fs-macho-parse-all-relocs (bs reloff i n idx-m pend-add acc)
+  (if (fx>= i n)
+    acc
+    (let* ((p (fx+ reloff (fx* i 8)))
+           (ra (xa-macho-u32-at bs p))
+           (w1 (xa-macho-u32-at bs (fx+ p 4)))
+           (sidx (fxand w1 16777215))
+           (ext (fxand (fxshr w1 27) 1))
+           (rtype (fxand (fxshr w1 28) 15)))
+      (if (and (fx= rtype 10) (fx= ext 0))
+        (let ((a24 (if (fx>= sidx 8388608) (fx- sidx 16777216) sidx)))
+          (xa-fs-macho-parse-all-relocs bs reloff (fx+ i 1) n idx-m a24 acc))
+        (let ((tnm
+                (cond
+                  ((fx= ext 1) (get idx-m sidx))
+                  ((fx= sidx 1) "__TEXT,__text")
+                  (t (cat "sect#" (str sidx))))))
+          (xa-fs-macho-parse-all-relocs bs reloff (fx+ i 1) n idx-m 0
+            (xa-cl4 ra rtype (if (stringp tnm) tnm "") pend-add acc)))))))
+
+;; Extract `(cons text-bytes reloc-r4s)` directly from an emitted Mach-O64 `.o` so `--emit-symmap` matches `.o` bytes and relocs.
+(def xa-fs-macho-extract-symmap-info (obj-bytes)
+  (let* ((lc (xa-fs-macho-walk-lcs obj-bytes 32 (xa-macho-u32-at obj-bytes 16) nil -1 nil nil))
+         (tsec (at lc 0)) (sv (at lc 3))
+         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil (map)))
+         (idx-m (cdr sr))
+         (tbytes (sub obj-bytes (at tsec 0) (fx+ (at tsec 0) (at tsec 1))))
+         (r4s (xa-fs-macho-parse-all-relocs obj-bytes (at tsec 3) 0 (at tsec 4) idx-m 0 nil)))
+    (cons tbytes r4s)))
+
+;; True when any parameter in `ps` is a Typed Alien-S `(ptr ...)` spec.
+(def- xa-fs-params-have-ptr-p (ps)
+  (cond ((null ps) nil)
+        ((let ((k (nth 1 (car ps)))) (and (pairp k) (eq (car k) 'ptr))) t)
+        (t (xa-fs-params-have-ptr-p (cdr ps)))))
+
+;; Return a concise C header comment documenting `(ptr T [mut])` semantics when any exported leaf uses `(ptr ...)`, else `""`.
+(def xa-fs-ptr-hdr-note (leaves)
+  (cond
+    ((null leaves) "")
+    ((xa-fs-params-have-ptr-p (nth 2 (car leaves)))
+     (cat "/* Typed Alien-S (ptr T [mut]) parameters are null-checked (NULL traps),\n"
+          " * strictly element-width matched, and element-indexed: p[idx] accesses\n"
+          " * base + idx * sizeof(T) for non-negative idx (negative/overflowing idx traps). */\n\n"))
+    (t (xa-fs-ptr-hdr-note (cdr leaves)))))
+
+;; Parse ACTUAL emitted Mach-O64 `.o` bytes and verify header, alignment, LC_BUILD_VERSION, `_` symbols, UND, and trap relocs.
+(def- xa-fs-verify-emitted-macho-obj (obj-bytes r4s has-oob trap-mode trap-sym leaf-align os minos-v sdk-v)
+  (let* ((_hdr (if (and (fx>= (len obj-bytes) 32)
+                        (fx= (xa-macho-u32-at obj-bytes 0) 4277009103)
+                        (fx= (xa-macho-u32-at obj-bytes 4) 16777228)
+                        (fx= (xa-macho-u32-at obj-bytes 12) 1))
+                 t
+                 (error "freestanding Mach-O audit: invalid ARM64 MH_OBJECT header")))
+         (lc (xa-fs-macho-walk-lcs obj-bytes 32 (xa-macho-u32-at obj-bytes 16) nil -1 nil nil))
+         (tsec (at lc 0)) (seg-fo (at lc 1)) (bv (at lc 2)) (sv (at lc 3))
+         (_lcs (if (and (vecp tsec) (fx>= seg-fo 0) (vecp bv) (vecp sv)) t
+                 (error "freestanding Mach-O audit: missing LC_SEGMENT_64 __TEXT,__text, LC_BUILD_VERSION, or LC_SYMTAB")))
+         (want-plat (xa-macho-platform-id os))
+         (want-minos (if (and (numberp minos-v) (fx> minos-v 0)) minos-v (xa-macho-default-minos os)))
+         (want-sdk (if (and (numberp sdk-v) (fx> sdk-v 0)) sdk-v 0))
+         (_bvc (if (and (fx= (at bv 0) want-plat) (fx= (at bv 1) want-minos) (fx= (at bv 2) want-sdk)) t
+                 (error "freestanding Mach-O audit: LC_BUILD_VERSION platform/minos/sdk mismatch")))
+         (want-al (xa-fs-macho-align-log2 leaf-align))
+         (toff (at tsec 0))
+         (_alc (if (and (fx= (at tsec 2) want-al) (fx= toff seg-fo)
+                        (fx= (mod toff leaf-align) 0) (fx= (mod seg-fo leaf-align) 0))
+                 t
+                 (error "freestanding Mach-O audit: __text alignment or fileoff violates --leaf-align")))
+         (sr (xa-fs-macho-scan-syms obj-bytes (at sv 0) (at sv 2) (fx+ (at sv 2) (at sv 3)) 0 (at sv 1) nil (map)))
+         (undefs (car sr)) (idx-m (cdr sr))
+         (ext-p (and has-oob (not (eq trap-mode 'inline))))
+         (want-und (if ext-p (list (cat "_" trap-sym)) nil))
+         (_und (if (equal undefs want-und) t
+                 (error (cat "freestanding Mach-O audit: unexpected undefined symbols: " (str undefs))))))
+    (if (not ext-p)
+      obj-bytes
+      (let* ((tbytes (sub obj-bytes toff (fx+ toff (at tsec 1))))
+             (rmap (xa-fs-macho-ext-reloc-map obj-bytes (at tsec 3) 0 (at tsec 4) idx-m (cat "_" trap-sym) (map)))
+             (_cnt (if (fx= (map-len rmap) (xa-list-len r4s)) t
+                     (error "freestanding Mach-O audit: external trap relocation count mismatch")))
+             (_v (xa-fs-macho-chk-trap-r4s r4s rmap tbytes)))
+        obj-bytes))))
+
+;; Emit and verify an ARM64 Mach-O64 relocatable `.o` for Typed Alien-S (`aarch64-apple-{none,darwin,ios,ios-sim}`).
+(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym gdefs leaf-align minos-v sdk-v)
+  (let* ((ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func))))
+         (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
+         (b0 (xa-obj-mk-bundle "aarch64" (xa-tgt-os td) "macho64" nil "" minos-v sdk-v
+               code-bytes "" 0 trelocs nil ldefs gdefs exts))
+         (bundle (xa-obj-set-gc-roots b0 (cons (list 'macho-al (xa-fs-macho-align-log2 leaf-align)) nil)))
+         (obj-bytes (xa-obj-macho-emit bundle)))
+    (xa-fs-verify-emitted-macho-obj obj-bytes r4s has-oob trap-mode trap-sym leaf-align (xa-tgt-os td) minos-v sdk-v)))
+
+;; Format a Typed Alien-S `(ptr elem mut)` parameter spec as its C99/C++20 pointer type prefix.
+(def xa-fs-hdr-ptr-ctype (pk)
+  (let* ((elem (nth 1 pk))
+         (mut-p (nth 2 pk))
+         (base (cond ((eq elem 'u8) "uint8_t *") ((eq elem 'u16) "uint16_t *")
+                     ((eq elem 'u32) "uint32_t *") ((eq elem 'u64) "uint64_t *") (t "int64_t *"))))
+    (if mut-p base (cat "const " base))))
+
+;; Parse Typed Alien-S `(def name (params...) -> i64 ...)` parameter list into `(cons param-specs abi-words)`.
+(def xa-fs-parse-params-meta (ps acc words)
+  (if (null ps)
+    (cons (reverse acc) words)
+    (let* ((p (car ps)) (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p))
+           (pi (xa-air-rt-s-ptr-ty-info ty)))
+      (cond
+        ((eq ty 'i64) (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm 'i64 acc) (fx+ words 1)))
+        ((and (pairp ty) (eq (car ty) 'slice) (pairp (cdr ty)) (eq (nth 1 ty) 'u8))
+         (let ((mut-p (and (pairp (cdr (cdr ty))) (eq (nth 2 ty) 'mut))))
+           (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (if mut-p 'slice-mut 'slice-ro) acc) (fx+ words 2))))
+        ((not (null pi))
+         (xa-fs-parse-params-meta (cdr ps) (xa-cl2 pnm (list 'ptr (car pi) (cdr pi)) acc) (fx+ words 1)))
+        (t (error (cat "freestanding: unsupported parameter type in " pnm)))))))
+
+;;; ============================================================================
+;;; Freestanding `--lib --freestanding` Pure-Scalar Fixnum & Dead-Trap Helpers
+;;; ============================================================================
+
+;; Build bitmask of integer-typed export-c parameter indices guaranteed tagged-fixnum on trampoline entry.
+(def xa-obj-fs-params-fix-mask (ps idx mask)
+  (if (or (null ps) (fx>= idx 6))
+    mask
+    (let ((ok (xa-be-x64-leaf-int-fty-p (xa-be-x64-param-fty (car ps)))))
+      (xa-obj-fs-params-fix-mask (cdr ps) (fx+ idx 1) (if ok (fxor mask (fxshl 1 idx)) mask)))))
+
+;; Build map `{param-name -> t}` for formal AIR parameters whose bit is set in `fmask`.
+(def xa-obj-fs-fn-fix-vset (fps fmask idx m)
+  (if (null fps)
+    m
+    (let* ((nm (xa-air-v-param-name (car fps)))
+           (bit (if (fx< idx 6) (fxand fmask (fxshl 1 idx)) 0)))
+      (xa-obj-fs-fn-fix-vset (cdr fps) fmask (fx+ idx 1)
+        (if (and (stringp nm) (not (fx= bit 0))) (put m nm t) m)))))
+
+;; True when AIR-L operand `opnd` is provably a tagged fixnum under `vt` and entry fix-param set `fset`.
+(def xa-obj-fs-op-fix-p (opnd vt fset)
+  (let ((tg (xa-air-v-op-tag opnd)))
+    (cond
+      ((eq tg 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)))
+      ((eq tg 'var)
+       (let* ((vn (xa-air-v-op-arg1 opnd))
+              (ve (xa-air-v-val-entry vn vt)))
+         (or (has fset vn)
+             (and (pairp ve)
+                  (or (xa-air-v-has-fact-p (nth 2 ve) "fix")
+                      (equal (str (nth 5 ve)) "l.fix.word"))))))
+      (t nil))))
+
+;; Compute callee parameter fix-mask from call argument operands `cargs`.
+(def xa-obj-fs-call-args-mask (cargs vt fset idx mask)
+  (if (or (null cargs) (fx>= idx 6))
+    mask
+    (xa-obj-fs-call-args-mask (cdr cargs) vt fset (fx+ idx 1)
+      (if (xa-obj-fs-op-fix-p (car cargs) vt fset) (fxor mask (fxshl 1 idx)) mask))))
+
+;; Fold one terminator's outgoing `(blk-ref target eargs)` edges into `{blk-name -> t | 'bad}` in O(deg).
+(def- xa-obj-fs-edge-fix-targs (targs vt fset m)
+  (if (null targs)
+    m
+    (let ((a (car targs)))
+      (if (eq (xa-air-v-op-tag a) 'blk-ref)
+        (let* ((bnm (str (xa-air-v-op-arg1 a)))
+               (eas (nth 2 a))
+               (ok (and (pairp eas) (null (cdr eas)) (xa-obj-fs-op-fix-p (car eas) vt fset)))
+               (m1 (cond ((not ok) (put m bnm 'bad)) ((has m bnm) m) (t (put m bnm t)))))
+          (xa-obj-fs-edge-fix-targs (cdr targs) vt fset m1))
+        (xa-obj-fs-edge-fix-targs (cdr targs) vt fset m)))))
+
+;; Single O(V + E) prepass building `{blk-name -> t | 'bad}` over all incoming CFG edges in `blks[0..nb)`.
+(def xa-obj-fs-edge-fix-map (blks i nb vt fset m)
+  (if (fx>= i nb)
+    m
+    (let* ((tm (xa-air-blk-term (vec-ref blks i)))
+           (ta (if (null tm) nil (xa-air-term-args tm))))
+      (xa-obj-fs-edge-fix-map blks (fx+ i 1) nb vt fset (xa-obj-fs-edge-fix-targs ta vt fset m)))))
+
+;; Check whether a 0-instruction `(trap (sym i64) (var tv))` block is provably dead under `fset`/`vt`.
+;; Lazily builds the O(V + E) incoming-edge map `edge-m` at most once per function and returns `(cons dead-p edge-m1)`.
+(def xa-obj-fs-trap-blk-dead-p (blk blks nb targs vt fset edge-m)
+  (if (not (and (fx= (vec-len (xa-air-blk-insts blk)) 0)
+                (pairp targs) (pairp (cdr targs)) (null (cdr (cdr targs)))
+                (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                (equal (str (xa-air-v-op-arg1 (car targs))) "i64")
+                (eq (xa-air-v-op-tag (nth 1 targs)) 'var)))
+    (cons nil edge-m)
+    (let ((bps (xa-air-blk-params blk))
+          (tv (xa-air-v-op-arg1 (nth 1 targs))))
+      (cond
+        ((null bps) (cons (xa-obj-fs-op-fix-p (nth 1 targs) vt fset) edge-m))
+        ((and (pairp bps) (null (cdr bps)) (equal (xa-air-v-param-name (car bps)) tv))
+         (let ((em (if (mapp edge-m) edge-m (xa-obj-fs-edge-fix-map blks 0 nb vt fset (map)))))
+           (cons (not (eq (get em (str (xa-air-blk-name blk))) 'bad)) em)))
+        (t (cons nil edge-m))))))
+
+;; Merge helper closure `cl` (`lbl -> (rfx . fmask)`) into `need` (`lbl -> intersected-fmask`).
+(def xa-obj-fs-merge-need (ks cl need)
+  (if (null ks)
+    need
+    (let* ((k (car ks)) (fm (cdr (get cl k)))
+           (old (get need k))
+           (nfm (if (numberp old) (fxand old fm) fm)))
+      (xa-obj-fs-merge-need (cdr ks) cl (put need k nfm)))))
+
+;; Map 6-bit parameter fix-mask to SysV x86-64 argument GPR bitmask (`rdi,rsi,rdx,rcx,r8,r9`).
+(def xa-obj-fs-x64-arg-fix-bits (fmask idx regs acc)
+  (if (or (null regs) (fx>= idx 6))
+    acc
+    (xa-obj-fs-x64-arg-fix-bits fmask (fx+ idx 1) (cdr regs)
+      (if (not (fx= (fxand fmask (fxshl 1 idx)) 0)) (fxor acc (fxshl 1 (car regs))) acc))))
+
+;; Push prefix elements from `xs` up to tail pointer `stop` onto `acc`.
+(def xa-obj-fs-push-prefix (xs stop acc)
+  (if (or (null xs) (eq xs stop)) acc (xa-obj-fs-push-prefix (cdr xs) stop (cons (car xs) acc))))
+
+;; Increment integer count for key `k` in map `m`.
+(def- xa-obj-fs-inc-cnt (m k) (put m k (fx+ (if (has m k) (get m k) 0) 1)))
+
+;; Accumulate control-flow target in-degrees for one block's instructions (`is-a64` selects x64 vs A64 opcodes).
+(def- xa-obj-fs-blk-indeg-insts (xs is-a64 m)
+  (if (null xs)
+    (cons t m)
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        (is-a64
+         (cond
+           ((eq op 'ret) (cons nil m))
+           ((eq op 'b) (cons nil (xa-obj-fs-inc-cnt m (nth 1 ins))))
+           ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far))
+            (xa-obj-fs-blk-indeg-insts (cdr xs) t (xa-obj-fs-inc-cnt m (nth 2 ins))))
+           ((or (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far))
+            (xa-obj-fs-blk-indeg-insts (cdr xs) t (xa-obj-fs-inc-cnt m (nth 3 ins))))
+           (t (xa-obj-fs-blk-indeg-insts (cdr xs) t m))))
+        ((fx= op 21) (cons nil m))
+        ((or (fx= op 7) (fx= op 8)) (cons nil (xa-obj-fs-inc-cnt m (nth 1 ins))))
+        ((or (fx= op 5) (fx= op 6)) (xa-obj-fs-blk-indeg-insts (cdr xs) nil (xa-obj-fs-inc-cnt m (nth 2 ins))))
+        (t (xa-obj-fs-blk-indeg-insts (cdr xs) nil m))))))
+
+;; Build block in-degree map `{lbl -> count}` across all blocks in `blks` using layout fallthrough map `nmap`.
+(def xa-obj-fs-blks-indeg (blks nmap is-a64 m)
+  (if (null blks)
+    m
+    (let* ((b (car blks)) (lbl (car b))
+           (r (xa-obj-fs-blk-indeg-insts (cdr b) is-a64 m))
+           (m1 (cdr r))
+           (nxt (if (car r) (get nmap lbl) nil)))
+      (xa-obj-fs-blks-indeg (cdr blks) nmap is-a64 (if (null nxt) m1 (xa-obj-fs-inc-cnt m1 nxt))))))
+
+;; Propagate `fix-rm` into successor `tgt` ONLY when `tgt` is a unique-predecessor non-entry block.
+(def xa-obj-fs-succ-fix (tgt flbl indeg fix-rm)
+  (if (and (not (fx= fix-rm 0)) (not (equal tgt flbl)) (equal (get indeg tgt) 1)) fix-rm 0))
+
+;; Update x86-64 `fix-rm` after instruction `ins`, soundly clearing implicit writes (`cqo`, `mul`/`imul`/`div`/`idiv`,
+;; `push`/`pop`) and failing closed to `0` on any unrecognized opcode outside the explicit zero-GPR-write set.
+(def xa-obj-fs-x64-upd-fix (ins dst fix-rm)
+  (if (fx= fix-rm 0)
+    0
+    (let ((op (car ins)))
+      (cond
+        ((fx= op 9) 0)
+        ((fx= op 1)
+         (let ((d (nth 1 ins)) (s (nth 2 ins)))
+           (if (and (numberp d) (fx>= d 0) (fx< d 16) (numberp s) (fx>= s 0) (fx< s 16))
+             (let ((c (fxand fix-rm (fxxor 65535 (fxshl 1 d)))))
+               (if (not (fx= (fxand fix-rm (fxshl 1 s)) 0)) (fxor c (fxshl 1 d)) c))
+             0)))
+        ((fx= op 52) (fxand fix-rm (fxxor 65535 4)))
+        ((or (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66)) (fxand fix-rm (fxxor 65535 5)))
+        ((fx= op 19)
+         (let* ((r (nth 1 ins))
+                (rb (if (and (numberp r) (fx>= r 0) (fx< r 16)) (fxshl 1 r) 65535)))
+           (fxand fix-rm (fxxor 65535 (fxor rb 16)))))
+        ((or (fx= op 18) (fx= op 20)) (fxand fix-rm (fxxor 65535 16)))
+        ((and (numberp dst) (fx>= dst 0) (fx< dst 16))
+         (fxand fix-rm (fxxor 65535 (fxshl 1 dst))))
+        ((case op ((0 3 5 6 7 8 10 13 21 22 28 39 51 142 144 191 263 267) t) (otherwise nil)) fix-rm)
+        (t 0)))))
+
+;; Update AArch64 `(fix-rm . zero-rm)` across instruction `ins` (`mov-rr` propagates fix, `and-bm d r 0 2` sets zero).
+(def xa-obj-fs-a64-upd-fix (ins wr1 wr2 fz)
+  (let ((fm (car fz)) (zm (cdr fz)))
+    (if (and (fx= fm 0) (fx= zm 0))
+      fz
+      (let ((op (car ins)))
+        (cond
+          ((eq op 'bl) (cons 0 0))
+          ((eq op 'mov-rr)
+           (let* ((d (nth 1 ins)) (s (nth 2 ins))
+                  (db (if (and (numberp d) (fx>= d 0) (fx< d 31)) (fxshl 1 d) 0))
+                  (sb (if (and (numberp s) (fx>= s 0) (fx< s 31)) (fxshl 1 s) 0))
+                  (fm1 (fxand fm (fxxor 2147483647 db)))
+                  (zm1 (fxand zm (fxxor 2147483647 db))))
+             (cons (if (and (not (fx= db 0)) (not (fx= (fxand fm sb) 0))) (fxor fm1 db) fm1) zm1)))
+          ((and (eq op 'and-bm) (equal (nth 3 ins) 0) (equal (nth 4 ins) 2))
+           (let* ((d (nth 1 ins)) (s (nth 2 ins))
+                  (db (if (and (numberp d) (fx>= d 0) (fx< d 31)) (fxshl 1 d) 0))
+                  (sb (if (and (numberp s) (fx>= s 0) (fx< s 31)) (fxshl 1 s) 0))
+                  (fm1 (fxand fm (fxxor 2147483647 db)))
+                  (zm1 (fxand zm (fxxor 2147483647 db))))
+             (cons fm1 (if (and (not (fx= db 0)) (not (fx= (fxand fm sb) 0))) (fxor zm1 db) zm1))))
+          (t
+           (let* ((b1 (if (and (numberp wr1) (fx>= wr1 0) (fx< wr1 31)) (fxshl 1 wr1) 0))
+                  (b2 (if (and (numberp wr2) (fx>= wr2 0) (fx< wr2 31)) (fxshl 1 wr2) 0))
+                  (clr (fxxor 2147483647 (fxor b1 b2))))
+             (cons (fxand fm clr) (fxand zm clr)))))))))
+
+;; Verify every saved callee-saved register key in `ks` is restored from its exact prologue slot.
+(def xa-obj-fs-slots-match-p (ks slot-m rest-m)
+  (cond
+    ((null ks) t)
+    ((equal (get rest-m (car ks)) (get slot-m (car ks))) (xa-obj-fs-slots-match-p (cdr ks) slot-m rest-m))
+    (t nil)))
+
+;; Check overlap of an 8-byte slot `[off, off+8)` against accumulated saved slot offsets `offs`.
+(def xa-obj-fs-off-hits-slot-p (off offs)
+  (cond
+    ((null offs) nil)
+    ((and (fx< off (fx+ (car offs) 8)) (fx> (fx+ off 8) (car offs))) t)
+    (t (xa-obj-fs-off-hits-slot-p off (cdr offs)))))
+
+;; Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
+;; so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
+(def xa-obj-fs-trim-block (xs is-a64 acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))
+           (term-p (if is-a64 (or (eq op 'ret) (eq op 'b))
+                     (and (numberp op) (or (fx= op 21) (fx= op 7) (fx= op 8))))))
+      (if term-p (reverse (cons ins acc)) (xa-obj-fs-trim-block (cdr xs) is-a64 (cons ins acc))))))
+
+;; Re-emit ONLY CFG-audited reachable blocks (trimmed at their audited terminator) in layout order.
+(def xa-obj-fs-keep-seen-blks (blks seen rw-m is-a64 acc)
+  (if (null blks)
+    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let* ((b (car blks)) (lbl (car b)))
+      (if (has seen lbl)
+        (let ((hdr (if is-a64 (list 'lbl lbl) (list 0 lbl)))
+              (body (if (and (mapp rw-m) (has rw-m lbl)) (get rw-m lbl) (cdr b))))
+          (xa-obj-fs-keep-seen-blks (cdr blks) seen rw-m is-a64
+            (cons (cons hdr (xa-obj-fs-trim-block body is-a64 nil)) acc)))
+        (xa-obj-fs-keep-seen-blks (cdr blks) seen rw-m is-a64 acc)))))
