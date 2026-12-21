@@ -2885,7 +2885,7 @@
 (def xa-air-dsb-idx-ge0-p (idx def-m len-m fit-m span-m) -> bool
   (cond
     ((has len-m idx) t)
-    ((and (has span-m (cat idx "@ge0")) (has fit-m idx)) t)
+    ((and (has span-m (cat idx "@ge0")) (or (has fit-m idx) (has span-m (cat "ub|" idx)))) t)
     (t (let ((di (get def-m idx)))
          (if (not (pairp di)) nil
            (let ((op (car di)) (as (cdr di)))

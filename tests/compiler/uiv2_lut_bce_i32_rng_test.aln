@@ -29,11 +29,90 @@
       0
       (fail (cat tag " unexpectedly succeeded with output: " (s/trim (at r 1)))))))
 
-;; Builds the pure guest module exercising uiv2+ipa-ub, Mode 3C >65536 LUT BCE, i32 bounds, wraparound, and (!i32-vec 7168).
+;; Builds Wave-5 regression helpers (align-refill uiv2_bc, m61 uivm_bc + wrap61 cmp, redundant/live mask60 shr, dsb u8-copy, select-vbits uiv2_i, fp0 k32 hoist).
+(def- guest-src-w5 () -> str
+  (cat
+    "  ;; 7. Bit-alignment refill loop: bc1 = bc + ((60 - bc) & -8) => uiv2_bc_lh0 unboxed ('f30).\n"
+    "  (def- align-bc-loop ((s str) (pos i64) (end8 i64) (bb i64) (bc i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< pos 0) (fx> pos end8)) (fxxor acc (fxand bc 65535))\n"
+    "      (let* ((w0 (u64-or (u64 bb) (u64-shl (bytes-u64-at s pos) (u64 bc))))\n"
+    "             (k (fxshr (fx- 60 bc) 3)) (bc1 (fx+ bc (fxshl k 3))) (nb (fx+ 1 (u64-fx-m w0 7))))\n"
+    "        (align-bc-loop s (fx+ pos (if (fx> k 0) k 1)) end8 (u64-fx-m (u64-shr w0 (u64 nb)) 1152921504606846975) (fx- bc1 nb) (fxxor acc (u64-fx-m w0 255))))))\n"
+    "  ;; 8. Positive-mask refill + wrap61 signed cmp parity (61-bit-demanded uivm_bc relaxation).\n"
+    "  (def- posmask-bc-loop ((s str) (pos i64) (end8 i64) (bb i64) (bc i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< pos 0) (fx> pos end8)) (fxxor acc (fxand bc 65535))\n"
+    "      (let* ((w0 (u64-or (u64 bb) (u64-shl (bytes-u64-at s pos) (u64 bc))))\n"
+    "             (k (fxand (fxshr (fx- 59 bc) 3) 7)) (bc1 (fx+ bc (fxshl k 3))) (nb (fx+ 1 (u64-fx-m w0 7)))\n"
+    "             (bc2 (fx- bc1 nb)) (b (if (fx>= bc2 10) 1 0)))\n"
+    "        (posmask-bc-loop s (fx+ pos (if (fx> k 0) k 1)) end8 (u64-fx-m (u64-shr w0 (u64 nb)) 1152921504606846975) bc2 (fxxor acc b)))))\n"
+    "  ;; 9. Redundant mask60 after shr of already-masked bb vs non-redundant mask60 on full 64-bit load.\n"
+    "  (def- red-mask60-loop ((s str) (i i64) (lim i64) (bb i64)) -> i64\n"
+    "    (if (fx>= i lim) (fxand bb 65535)\n"
+    "      (let* ((w (bytes-u64-at s i))\n"
+    "             (nb (fxand (u64-fx-m w 7) 7))\n"
+    "             (bb1 (u64-and (u64-shr (u64 bb) (u64 nb)) 1152921504606846975)))\n"
+    "        (red-mask60-loop s (fx+ i 1) lim (u64-fx-m (u64-xor bb1 (u64-and w 65535)) 1152921504606846975)))))\n"
+    "  (def- keep-mask60-64 ((s str) (i i64)) -> i64\n"
+    "    (u64-fx-m (u64-shr (u64-or (bytes-u64-at s i) (u64-shl (u64 15) 60)) (u64 1)) 1152921504606846975))\n"
+    "  ;; 10. Post-uiv2 dom-span-bce on u8-vec-copy/u8-vec-set-u64 + off-by-one OOB trap check.\n"
+    "  (def- dsb-copy! ((out !u8-vec) (olen i64) (ocap i64) (n i64)) -> !u8-vec\n"
+    "    (if (or (fx<= n 0) (fx< olen 32) (fx> olen ocap)) out\n"
+    "      (let ((so (fx- olen 32)))\n"
+    "        (if (or (fx< so 0) (fx> so ocap)) out\n"
+    "          (let (((o1 !u8-vec) (u8-vec-set-u64 (u8-vec-copy out olen out so 32) olen (u64 42))))\n"
+    "            (dsb-copy! o1 (fx+ olen 32) ocap (fx- n 1)))))))\n"
+    "  (def trap-dsb-oob () -> i64\n"
+    "    (let* (((o !u8-vec) (u8-vec-make 64 7))\n"
+    "           (oc (fx- (u8-vec-len o) 4))\n"
+    "           ((o1 !u8-vec) (dsb-copy! o 60 oc 4)))\n"
+    "      (u8-vec-ref o1 0)))\n"
+    "  ;; 11. Select-vbits pushdown unlocking uiv2_i_lh0 + non-header call + fp0 k32 hoisting.\n"
+    "  (def cold-tag-use ((x i64)) -> i64 (if (fx< x 0) 0 (fx+ x (fxand (fxshr x 2) 15))))\n"
+    "  (def- sel-vbits-loop ((s str) (w &i32-vec) (i i64) (lim i64) (k32 i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< i 0) (fx>= i lim)) acc\n"
+    "      (let* ((d (if (fx< i 32) i 32))\n"
+    "             (lo (fx- i d))\n"
+    "             (p (i32-vec-ref w (fxand i 15)))\n"
+    "             (p2 (i32-vec-ref w (fxand (fx+ i 1) 15)))\n"
+    "             (v (u64-fx-m (bytes-u64-at s i) 255))\n"
+    "             (ex (if (and (fx>= p lo) (fx= v k32)) (cold-tag-use i) p2)))\n"
+    "        (sel-vbits-loop s w (fx+ i 1) lim k32 (fxxor acc (fx+ p ex))))))\n"
+    "  ;; 12. Regression C1: negative mask fxshl wraparound in xa-air-uiv2-align-pair-p must not tag unbounded values as f30.\n"
+    "  (def- align-wrap-loop ((s str) (pos i64) (end8 i64) (bb i64) (bc i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< pos 0) (fx> pos end8)) acc\n"
+    "      (let* ((w0 (u64-or (u64 bb) (u64-shl (bytes-u64-at s pos) (u64 bc))))\n"
+    "             (k (fxand (fxshr (fx- 60 bc) 3) -36028797018963968))\n"
+    "             (bc1 (fx+ bc (fxshl k 3)))\n"
+    "             (neg (if (fx< (fxshl bc 3) 0) 1 0)))\n"
+    "        (align-wrap-loop s (fx+ pos 1) end8 (u64-fx-m w0 1152921504606846975) bc1 (fx+ (fxshl acc 1) neg)))))\n"
+    "  ;; 13. Regression C2: sel-vbits must not reuse stale pre-GC l.val.bits across allocating call under GC64K.\n"
+    "  (def- alloc-junk ((k i64) (acc (list i64))) -> (list i64)\n"
+    "    (if (fx<= k 0) acc (alloc-junk (fx- k 1) (cons k acc))))\n"
+    "  (def- sel-vbits-gc-loop ((n i64) (acc i64)) -> i64\n"
+    "    (if (fx<= n 0) acc\n"
+    "      (let* ((a (cons n 1)) (b (cons n 2))\n"
+    "             (sel (if (fx= (fxand n 1) 0) a b))\n"
+    "             (eq1 (if (eq a b) 1 0))\n"
+    "             (j (alloc-junk 4000 nil))\n"
+    "             (eq2 (if (eq sel a) 1 0))\n"
+    "             (jh (if (null j) 0 (car j))))\n"
+    "        (sel-vbits-gc-loop (fx- n 1) (fx+ acc (fx+ eq1 (fx+ eq2 (fxand jh 7))))))))\n"
+    "  ;; 14. Regression M3: chained l.shl 3 adjustments on alignment refill must not falsely satisfy f30 bound.\n"
+    "  (def- align-shl-chain ((s str) (pos i64) (end8 i64) (bb i64) (bc i64) (acc i64)) -> i64\n"
+    "    (if (or (fx< pos 0) (fx> pos end8)) acc\n"
+    "      (let* ((w0 (u64-or (u64 bb) (u64-shl (bytes-u64-at s pos) (u64 bc))))\n"
+    "             (a (fxand (u64-fx-m w0 511) 511))\n"
+    "             (s1 (fxshl a 3)) (s2 (fxshl s1 3)) (s3 (fxshl s2 3)) (s4 (fxshl s3 3))\n"
+    "             (k (fxand (fxshr (fx- 60 bc) 3) -1))\n"
+    "             (bc1 (fx+ (fx+ bc (fxshl k 3)) s4))\n"
+    "             (neg (if (fx< (fxshl bc 29) 0) 1 0)))\n"
+    "        (align-shl-chain s (fx+ pos 1) end8 (u64-fx-m w0 1152921504606846975) bc1 (fxxor (fx+ acc neg) (fxxor s1 (fxxor s2 s3)))))))\n"))
+
+;; Builds the pure guest module exercising uiv2+ipa-ub, Mode 3C >65536 LUT BCE, i32 bounds, wraparound, (!i32-vec 7168), and Wave-5 opts.
 (def- guest-src () -> str
   (cat
     "(module c2_opt_reg\n"
-    "  (export main run-inf trap-lut-oob trap-i32-hi trap-i32-lo trap-i32-add-ovf trap-i32-sub-ovf)\n"
+    "  (export main run-inf trap-lut-oob trap-i32-hi trap-i32-lo trap-i32-add-ovf trap-i32-sub-ovf trap-dsb-oob cold-tag-use)\n"
     "  (defmacro u64-fx-m (x m) `(let ((__v (u64-and ,x ,m))) (if (fixnump __v) __v 0)))\n"
     "  ;; 1. Multi-latch loop with ipa-ub (end8 <= len(src)-8, ocap <= len(out)-328) unboxing bp & olen.\n"
     "  (def- inf-like! ((src str) (bp i64) (end8 i64) (out !u8-vec) (olen i64) (ocap i64) (tab &i32-vec)) -> !u8-vec\n"
@@ -104,6 +183,7 @@
     "                    (u64-fx-m (u64-or (u64 bb) (u64-shl (u64-shr w 1) (fxand bc 31))) 1152921504606846975)))\n"
     "             (nb (fxand (fxshr bb1 3) 7)))\n"
     "        (bb-mask-loop s (fx+ i 1) lim (fxshr bb1 nb) (fxand (fx+ bc 11) 31)))))\n"
+    (guest-src-w5)
     "  (def main () -> i64\n"
     "    (let* ((s \"the quick brown fox jumps over the lazy dog 0123456789 the quick brown fox!\")\n"
     "           (r1 (run-inf s 512))\n"
@@ -115,24 +195,51 @@
     "           (r5 (fx+ (i32-vec-ref w7 0) (fx+ (i32-vec-ref w7 1234) (i32-vec-ref w7 7167))))\n"
     "           (r6 (fx+ (store-i32 2147483647) (store-i32 -2147483648)))\n"
     "           (r7 (wrap61-sub -1152921504606846976 1))\n"
-    "           (r8 (bb-mask-loop s 0 (fx- (len s) 8) 0 0)))\n"
-    "      (fxxor r1 (fxxor r2 (fxxor r3 (fxxor r4 (fxxor r5 (fxxor r6 (fxxor (fxand r7 65535) r8))))))))))\n"))
+    "           (r8 (bb-mask-loop s 0 (fx- (len s) 8) 0 0))\n"
+    "           (r9 (align-bc-loop s 0 (fx- (len s) 8) 0 49 0))\n"
+    "           (r10 (fxxor (posmask-bc-loop s 0 (fx- (len s) 8) 0 49 0)\n"
+    "                       (posmask-bc-loop s 0 (fx- (len s) 8) 0 -1152921504606846976 0)))\n"
+    "           (r11 (fxxor (red-mask60-loop s 0 (fx- (len s) 8) 12345) (keep-mask60-64 s 0)))\n"
+    "           ((od !u8-vec) (dsb-copy! (u8-vec-set (u8-vec-make 512 3) 0 42) 32 (fx- 512 328) 4))\n"
+    "           (r12 (fx+ (u8-vec-ref od 32) (u8-vec-ref od 64)))\n"
+    "           (r13 (sel-vbits-loop s w 0 (fx- (len s) 8) 113 0))\n"
+    "           (r14 (align-wrap-loop \"0123456789abcdef\" 0 8 0 61 0))\n"
+    "           (r15 (sel-vbits-gc-loop 10 0))\n"
+    "           (r16 (align-shl-chain \"0123456789abcdef\" 0 8 0 49 0)))\n"
+    "      (fxxor r1 (fxxor r2 (fxxor r3 (fxxor r4 (fxxor r5 (fxxor r6 (fxxor (fxand r7 65535)\n"
+    "        (fxxor r8 (fxxor r9 (fxxor r10 (fxxor r11 (fxxor r12 (fxxor r13 (fxxor r14 (fxxor (fxshl r15 8) r16))))))))))))))))))\n"))
 
-;; Checks AIR-L emission proves Mode 3C LUT BCE hoisted 31491 < len(w), uiv2 unboxed lut-scan!/fill-7168/bb-mask-loop, and PWF specialized (!i32-vec 7168).
+;; Extracts the AIR-L text slice for function `fn-name` from `txt`, or "" when absent.
+(def- airl-fn-slice ((txt str) (fn-name str)) -> str
+  (let ((st (string-find txt (cat "(func " fn-name " ") 0)))
+    (if (fx< st 0) ""
+      (let ((en (string-find txt "\n  (func " (fx+ st 1))))
+        (if (fx< en 0) (sub txt st (len txt)) (sub txt st en))))))
+
+;; Checks AIR-L emission proves Mode 3C LUT BCE, uiv2 unboxing (bc/i/bb), redundant mask60 elimination, dsb, and fp0 hoisting.
 (def- check-airl ((alien str) (src-path str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((airl (cat dir "/c2_opt_reg.airl"))
          (r (run-out (list alien "-O2" "--emit-air-l" "--file" src-path "--out" airl) "emit-air-l")))
     (if (not (car r))
       (fail (cdr r))
-      (let ((txt (read-file airl)))
+      (let* ((txt (read-file airl))
+             (f-al (airl-fn-slice txt "c2_opt_reg/align-bc-loop"))
+             (f-rm (airl-fn-slice txt "c2_opt_reg/red-mask60-loop"))
+             (f-sv (airl-fn-slice txt "c2_opt_reg/sel-vbits-loop")))
         (cond
           ((fx< (string-find txt "uiv2_i_lh0_r3l0_" 0) 0) (fail "AIR-L missing uiv2_i_lh0_r3l0_ in lut-scan!"))
           ((fx< (string-find txt "uiv2_bb_lh0" 0) 0) (fail "AIR-L missing uiv2_bb_lh0 in bb-mask-loop"))
           ((fx< (string-find txt "(l.ult (i 31491) " 0) 0) (fail "AIR-L missing Mode 3C LUT preheader guard 31491"))
           ((fx< (string-find txt "c2_opt_reg/fill-7168__pwf" 0) 0) (fail "AIR-L missing fill-7168__pwf for (!i32-vec 7168)"))
+          ((fx< (string-find f-al "uiv2_bc_lh0" 0) 0) (fail "AIR-L missing uiv2_bc_lh0 in align-bc-loop"))
+          ((fx>= (string-find f-rm "1152921504606846975" 0) 0) (fail "AIR-L did not eliminate redundant mask60 in red-mask60-loop"))
+          ((and (fx< (string-find f-sv "uiv2_i_lh0" 0) 0) (fx< (string-find f-sv "i_lh0_raw" 0) 0))
+           (fail "AIR-L did not unbox i_lh0 in sel-vbits-loop"))
+          ((fx>= (string-find f-sv "val) (l.select " 0) 0)
+           (fail "AIR-L did not push l.val.bits through val l.select in sel-vbits-loop"))
           (t 0))))))
 
-;; Verifies all 5 OOB/i32-overflow traps fire on both -O1 and -O2 binaries.
+;; Verifies all 6 OOB/i32-overflow traps fire on both -O1 and -O2 binaries.
 (def- check-traps ((b-o1 str) (b-o2 str)) -> i64 (!exec !io)
   (cond
     ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-lut-oob") "O1 trap-lut-oob") 0)) 1)
@@ -145,6 +252,8 @@
     ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-add-ovf") "O2 trap-i32-add-ovf") 0)) 1)
     ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-i32-sub-ovf") "O1 trap-i32-sub-ovf") 0)) 1)
     ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-i32-sub-ovf") "O2 trap-i32-sub-ovf") 0)) 1)
+    ((not (fx= (expect-trap (list b-o1 "--call" "c2_opt_reg/trap-dsb-oob") "O1 trap-dsb-oob") 0)) 1)
+    ((not (fx= (expect-trap (list b-o2 "--call" "c2_opt_reg/trap-dsb-oob") "O2 trap-dsb-oob") 0)) 1)
     (t 0)))
 
 ;; Verifies AArch64 -O2 execution parity under qemu-aarch64 (or prints [SKIP] if absent).

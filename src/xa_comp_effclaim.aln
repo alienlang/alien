@@ -2974,10 +2974,9 @@
                          (ltm (if (null pf0) (map) (xa-air-ple-collect-lt pb1 0 pnb pbi1 pc1 it1 dm1 db1 id1 vt1 nn1 (cdr sb) lv1 (map))))
                          (pf1
                            (cond
-                             ((null pf0) nil)
-                             ((fx= (map-len ltm) 0) pf0)
+                             ((or (null pf0) (fx= (map-len ltm) 0)) nil)
                              (t
-                              (let ((fr (xa-air-ple-fold-blks pb1 0 pnb ltm lv1 nil nil))) (if (cdr fr) (xa-air-opt-rebuild-fn pf0 (car fr)) pf0)))))
+                              (let ((fr (xa-air-ple-fold-blks pb1 0 pnb ltm lv1 nil nil))) (if (cdr fr) (xa-air-opt-rebuild-fn pf0 (car fr)) nil)))))
                          (npfn (if (null pf1) nil (xa-air-opt-r3-sink-dom-fn (xa-air-opt-r23-dom-bounds-fn (xa-air-opt-l-cfg-dce (xa-air-opt-l-fn-core-light pf1)))))))
                     (if (and (not (null npfn)) (xa-air-opt-loop-fn-ok-p npfn)) (cons nwfn npfn) nil)))))))))))
 ;; Public pass: hoist `n == len(s)` guards from sole-called `__pwf` twins into their PTW wrapper, collapsing duplicate bounds checks.

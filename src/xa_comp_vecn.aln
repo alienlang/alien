@@ -1595,9 +1595,11 @@
 
 ;; Resolve wrap-free `ub`/`ubt` across up to `d` chained `(l.sub a b)` (and `(l.shl u 3)` when `tagged-p`) where each `b` is `nn-f57`.
 (def- xa-air-dsb-sub-ub-wl (v def-m span-m (d i64) tagged-p)
-  (let ((u0 (get span-m (cat (if tagged-p "ubt|" "ub|") v))))
+  (let ((u0 (or (get span-m (cat (if tagged-p "ubt|" "ub|") v))
+                (if (not tagged-p) (xa-air-dsb-ub-add-rec v def-m span-m 0 5) nil))))
     (cond
-      ((and (pairp u0) (xa-air-dsb-nn-f57-p v span-m)) u0)
+      ((and (pairp u0) (or (if tagged-p (xa-air-dsb-nn-f57-p v span-m) (xa-air-dsb-nn-lo57-p v def-m span-m nil))
+                           (and (not tagged-p) (xa-air-dsb-nn-add-rec v def-m span-m 4)))) u0)
       ((fx<= d 0) nil)
       (t (let ((di (get def-m v)))
            (cond
@@ -1605,7 +1607,8 @@
                    (eq (xa-air-v-op-tag (nth 1 di)) 'var) (eq (xa-air-v-op-tag (nth 2 di)) 'var)
                    (if tagged-p
                      (xa-air-dsb-nn-f57-p (xa-air-v-op-arg1 (nth 2 di)) span-m)
-                     (xa-air-dsb-nn-f57u-p (xa-air-v-op-arg1 (nth 2 di)) span-m)))
+                     (or (xa-air-dsb-nn-lo57-p (xa-air-v-op-arg1 (nth 2 di)) def-m span-m nil)
+                         (xa-air-dsb-small-nonneg-p (xa-air-v-op-arg1 (nth 2 di)) def-m 3))))
               (xa-air-dsb-sub-ub-wl (xa-air-v-op-arg1 (nth 1 di)) def-m span-m (fx- d 1) tagged-p))
              ((and tagged-p (pairp di) (equal (car di) "l.shl") (fx= (xa-list-len (cdr di)) 2)
                    (eq (xa-air-v-op-tag (nth 1 di)) 'var) (equal (nth 2 di) '(imm-i 3)))
@@ -1640,7 +1643,7 @@
 
 ;; True when `a` is non-negative and strictly bounded (`<= 2^57 - 1` untagged, or `<= (2^57 - 1) << 3` when `tagged-p`).
 (def- xa-air-dsb-nn-lo57-p (a def-m span-m tagged-p) -> bool
-  (or (if tagged-p (xa-air-dsb-nn-f57-p a span-m) (xa-air-dsb-nn-f57u-p a span-m))
+  (or (if tagged-p (xa-air-dsb-nn-f57-p a span-m) (or (xa-air-dsb-nn-f57u-p a span-m) (and (has span-m (cat a "@ge0")) (has span-m (cat "ub|" a)))))
       (xa-air-dsb-nn-mask-le-p a def-m (if tagged-p 1152921504606846968 144115188075855871))
       (and tagged-p
            (let ((da (get def-m a)))
@@ -2465,7 +2468,8 @@
                                                         (and (fx= k 8)
                                                              (xa-air-uiv2-dom-guard-p (xa-air-v-op-arg1 (car ra)) bid hbid blocks idom pc valtbl fn nil 64)))))))))
                              (and (xa-air-uiv2-inc-vb-p raw pn blocks valtbl 1)
-                                  (xa-air-uiv2-dom-guard-p raw bid hbid blocks idom pc valtbl fn t 64))))))
+                                  (xa-air-uiv2-dom-guard-p raw bid hbid blocks idom pc valtbl fn t 64))
+                             (xa-air-uiv2-align-bounded-p raw blocks valtbl 8)))))
            (if ok (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn has-ent t) nil)))))))
 
 ;; Fast pre-check: true when every non-body entry edge in `eds` is a `'var` with `(range 0 <= 2^57 - 1)` (skips >99% of loops in O(1)).
