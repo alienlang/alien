@@ -383,8 +383,8 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Fused `.amlb` decode+audit (**50 us**) with macro-generated slicing-by-16 CRC-32; deterministic Q4 (`1/16 px`) layout with **1 us** incremental `AMLP1` patches.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**68 ns**).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
-  - Full-fidelity 720p paint: **126 us** (**1.79x** C11 `-O3`, **2.19x** Rust `-O3`, **12.7x** Node V8).
-  - Dirty-tile repaint: **8 us** (**3.63x** C11 full fidelity, **1.38x** flat C11/Rust).
+  - Full-fidelity 720p paint: **101 us** (**2.23x** C11 `-O3`, **2.73x** Rust `-O3`, **16.5x** Node V8).
+  - Dirty-tile repaint: **7 us** (**4.14x** C11 full fidelity, **1.57x** flat C11/Rust).
   - Apple M4 Pro 72-pair ABBA shootout vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**21.1x-23.2x** faster) and **72/72** warm wins (**1.80x-2.24x** faster, `4.55-5.14 ms` vs `8.60-10.53 ms`); physical Samsung Galaxy S23 (Snapdragon 8 Gen 2, Android 17 `arm64-v8a` 16 KiB-aligned Bionic PIE) renders all 6/6 720p pages in **0.369-0.930 ms** median, backed by **850 public / 871 total** Lean 4.36.0 proofs, **1,729** security assertions, **285/285** Gate 25 WPT/html5lib/Acid2/layout-snapshot checks (**25/25** unified gates), and `25.0M` fuzz trials.
 
 ### AlienTouch and AlienGames ([`TOUCH.md`](TOUCH.md), [`ALIEN-GAMES-GUIDE.md`](ALIEN-GAMES-GUIDE.md))

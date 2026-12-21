@@ -668,7 +668,7 @@
            (if (and (fx= ny0 y0) (fx= ny1 y1) (fx= nrad rad) (fx= rgba fill) (fx>= nx0 prev-x1) (fx< nx0 nx1))
              (let* ((st (match-card-stroke (cdr cmds) nx0 ny0 nx1 ny1))
                     (shas (car st)) (sbdr (car (cdr st))) (after-st (cdr (cdr st))))
-               (if (and (equal shas has-bdr) (or (not has-bdr) (fx= sbdr bdr)))
+               (if (and (if has-bdr shas (not shas)) (or (not has-bdr) (fx= sbdr bdr)))
                  (let ((tp (collect-card-texts after-st nx0 ny0 nx1 ny1 rad has-bdr texts)))
                    (scan-band-siblings (cdr tp) y0 y1 rad fill has-bdr bdr nx1
                      (cons (pb/make-bandspan nx0 nx1) spans) (car tp)))
@@ -711,15 +711,21 @@
   ;; Cached pre-rasterized sc=2 text run: 10 doubled RGBA scanlines (`rb * 10` bytes) for 1-call `u8-vec-blit-2d`.
   (struct RunEnt (txt str) (fg i64) (bg i64) (rb i64) (pix u8-vec))
 
-  ;; Find a cached text run matching exact text and colors, or nil.
-  (def- run-find ((rs (list RunEnt)) (txt str) (fg i64) (bg i64)) -> (? RunEnt)
+  ;; Find a cached text run matching exact text and colors, or nil (fast-rejects on length & first byte before `equal`).
+  (def- run-find-go ((rs (list RunEnt)) (txt str) (tl i64) (b0 i64) (fg i64) (bg i64)) -> (? RunEnt)
     (cond
       ((null rs) nil)
-      ((let ((e (car rs)))
+      ((let* ((e (car rs)) (et (runent-txt e)))
          (and (fx= (runent-fg e) fg) (fx= (runent-bg e) bg)
-              (fx= (len (runent-txt e)) (len txt)) (equal (runent-txt e) txt)))
+              (or (eq et txt)
+                  (and (fx= (len et) tl) (fx= (byte et 0) b0) (equal et txt)))))
        (car rs))
-      (t (run-find (cdr rs) txt fg bg))))
+      (t (run-find-go (cdr rs) txt tl b0 fg bg))))
+
+  ;; Look up a non-empty cached text run matching exact text and colors, or nil.
+  (def- run-find ((rs (list RunEnt)) (txt str) (fg i64) (bg i64)) -> (? RunEnt)
+    (let ((tl (len txt)))
+      (if (or (null rs) (fx<= tl 0)) nil (run-find-go rs txt tl (byte txt 0) fg bg))))
 
   ;; 3x5 glyph bitmask of byte ch (non-ASCII uses the same fallback glyph as the PAT64 blitters).
   (def- run-glyph-mask ((lut i64-vec) (ch i64)) -> i64
@@ -731,11 +737,11 @@
     (cond
       ((fx>= i n) v)
       ((fx< (fx+ i 1) n)
-       (let ((k (fxor (fxshl (fxand (fxshr (run-glyph-mask lut (lim/lim-b-at txt i)) sh) 7) 3)
-                      (fxand (fxshr (run-glyph-mask lut (lim/lim-b-at txt (fx+ i 1))) sh) 7))))
+       (let ((k (fxor (fxshl (fxand (fxshr (run-glyph-mask lut (byte txt i)) sh) 7) 3)
+                      (fxand (fxshr (run-glyph-mask lut (byte txt (fx+ i 1))) sh) 7))))
          (run-row-cells! (if (fx= k 0) v (u8-vec-copy-str-2d v base rb 2 (at pat64 k))) (fx+ base 64) rb sh lut pat64 txt (fx+ i 2) n)))
       (t
-       (let ((p (fxand (fxshr (run-glyph-mask lut (lim/lim-b-at txt i)) sh) 7)))
+       (let ((p (fxand (fxshr (run-glyph-mask lut (byte txt i)) sh) 7)))
          (if (fx= p 0) v (u8-vec-copy-str-2d v base rb 2 (at pat64 (fx+ 64 p))))))))
 
   ;; Rasterize all 5 glyph rows of txt directly as 10 sc=2 doubled scanlines into a contiguous `u8-vec`.
@@ -785,7 +791,7 @@
             (not (fx= (fxand p8fg 255) 255)))
       cache
       (let* ((bt (car ts)) (txt (bandtext-txt bt)) (tl (len txt)) (rgba (bandtext-rgba bt)))
-        (if (and (fx= rgba p8fg) (fx>= tl 8) (null (run-find cache txt rgba fill))
+        (if (and (fx= rgba p8fg) (fx>= tl 4) (null (run-find cache txt rgba fill))
                  (fx< (len cache) 8) (run-eligible? bt cx0 cy0 cx1 cy1)
                  (has-dup-text-n? (cdr ts) txt tl (byte txt (fx- tl 1)) rgba cx0 cy0 cx1 cy1 64))
           (let ((lut1 (if (fx= (i64-vec-len lut) 128) lut (ga/make-glyph3x5-lut))))
@@ -812,7 +818,7 @@
              (bx0 (bandtext-bx0 bt)) (bx1 (bandtext-bx1 bt))
              (cby0 (if (fx= bx0 last-bx0) card-by0 (bandtext-by0 bt))) (cby1 (bandtext-by1 bt))
              (rgba (bandtext-rgba bt))
-             (rhit (if (or (null runs) (fx< tlen 8) (not (fx= s1 2)) (not (fx= rgba p8fg)) (not (fx= fill p8bg)))
+             (rhit (if (or (null runs) (fx< tlen 4) (not (fx= s1 2)) (not (fx= rgba p8fg)) (not (fx= fill p8bg)))
                      nil (run-find runs txt rgba fill))))
         (cond
           ((or (fx= tlen 0) (fx>= xp cx1) (fx<= (fx+ xp tw) cx0) (fx>= y0 cy1) (fx<= yp cy0))
@@ -990,7 +996,7 @@
       buf
       (let* ((cw (fx- cx1 cx0))
              (bg1 (if (fx= (len cached-bg1) (fxshl cw 2)) cached-bg1 (pb/make-solid-span cw bg)))
-             (bg4 (if (and (fx= cx0 0) (fx= cx1 w)) (pb/make-row4 bg1) "")))
+             (bg4 ""))
         (paint-banded-loop! cmds buf w h max-px (r/clip-rect cx0 cy0 cx1 cy1) cx0 cy0 cx1 cy1 bg bg4 bg1
           cy0 cy0 cached-tpl lut bitmaps bp8fg bp8 init-pr init-runs))))
 
