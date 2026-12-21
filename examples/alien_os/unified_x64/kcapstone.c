@@ -364,7 +364,7 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
         return dom_elf_map(d, s1.verify_buf, sn->len);
     }
     it[7] = (u64)ph;
-    while (k4_misc(hdr, PG, it, sizeof it, &op29, 8) == 1) {
+    while ((ph = k4_misc(hdr, PG, it, sizeof it, &op29, 8)) == 1) {
         u64 pg = it[1] - PG, fl = it[2], lo = it[3], hi = it[4], fo = it[5], va = it[6];
         u64 pa = (hi > lo) ? frame_alloc_raw((u8)(d + 1)) : frame_alloc((u8)(d + 1));
         if (!pa) return -13;
@@ -379,7 +379,7 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
         }
         __atomic_add_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
     }
-    return 0;
+    return ph < 0 ? ph : 0;
 }
 
 static void kick_idle_cpus(void) {
@@ -535,7 +535,7 @@ static i64 def_files_lclocked(i64 op, u64 *rgen_out) {
     cap_lc_lock();
     i64 r = k4_misc2(&kcs, sizeof kcs, doms, sizeof doms, (u64)op, 0, 15);
     if (rgen_out) *rgen_out = __atomic_load_n(&kcs.deferred_files_requeue_gen, __ATOMIC_ACQUIRE);
-    if ((op & 15) == 1 && r >= 0) enqueue_reaper((unsigned)r, *rgen_out);
+    if ((op & 15) == 1 && r >= 0) enqueue_reaper((unsigned)(((u64)op >> 8) & 255u), (u64)r);
     if ((op & 15) == 2 && r >= 0) cap_free_slot_schedlocked((unsigned)r);
     cap_lc_unlock();
     return r;
@@ -545,7 +545,7 @@ static int capstone_try_finish_deferred_files(void) {
     i64 df = def_files_lclocked(0, &rgen);
     if (df >= 0)
         return cap_slot_is_quiescent((unsigned)df, doms[(unsigned)df].cr3, 1) &&
-                       def_files_lclocked(1 | (df << 8), &rgen) >= 0
+                       def_files_lclocked((i64)(1ull | ((u64)df << 8) | (rgen << 16)), 0) >= 0
                    ? 2
                    : 0;
     int ks_did = kkeystore_reap_step();
@@ -1465,7 +1465,14 @@ static void v21_run_post_tests(const u64 vt[13]) {
         if (act == 0) break;
         unsigned fs = (unsigned)fc[2];
         if (act == 1 || act == 5) {
-            if (act == 5) v21_post_exec(fc, 1);
+            if (act == 5) {
+                v21_post_exec(fc, 1);
+                u64 tl0 = kcs.reaper_tail & 31u;
+                int fin = capstone_try_finish_deferred_files();
+                if (fin != 2 || kcs.reaper_tail != ((tl0 + 1u) & 31u) ||
+                    g_reaper_q[tl0].slot != fs || g_reaper_q[tl0].dom_gen != doms[fs].dom_gen)
+                    fc[19] = 99;
+            }
             while (capstone_reaper_step()) {}
             if (act == 1) fc[18] = kcs.blk_inflight_r3_write;
         } else if (act == 2) (void)capstone_reaper_step();
