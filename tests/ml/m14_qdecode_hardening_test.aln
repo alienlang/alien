@@ -23,6 +23,7 @@
 (import ml.runtime :as rt)
 (import ml.gguf :as gg)
 (import ml.infer_model :as mdl)
+(import ml.quant :as quant)
 (import ml.spec_fast :as sf)
 (import ml.plan_opt_rt :as pr)
 
@@ -289,6 +290,121 @@
 (def- f32-zeros ((n i64)) -> str
   (s-zeros (fx* 4 n)))
 
+;; Deterministic nonzero f32 tensor bytes (values in [0.5, 2.0), distinct per element) in O(n).
+(def- f32-pattern-loop ((i i64) (n i64) (seed i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((bits (fx+ 1056964608 (fxand (fx* (fx+ i seed) 2654435761) 16777215))))
+      (f32-pattern-loop (fx+ i 1) n seed (cons (bytes-u32 bits) acc)))))
+
+;; Deterministic nonzero Q8_0 block bytes (fp16 scale 1.0 + 32 distinct nonzero int8 weights per block) in O(n).
+(def- q8-block-bytes ((blk i64) (j i64) (acc (list str))) -> str
+  (if (fx>= j 32) (bytes-concat (reverse acc))
+    (let ((v (fx+ 1 (fxmod (fx+ (fx* blk 37) (fx* j 13)) 120))))
+      (q8-block-bytes blk (fx+ j 1) (cons (bytes-byte v) acc)))))
+
+;; nblocks Q8_0 blocks as GGUF tensor bytes in O(nblocks).
+(def- q8-pattern-loop ((b i64) (nblocks i64) (acc (list str))) -> str
+  (if (fx>= b nblocks) (bytes-concat (reverse acc))
+    (q8-pattern-loop (fx+ b 1) nblocks
+                     (cons (cat (cat (bytes-byte 0) (bytes-byte 60)) (q8-block-bytes b 0 nil)) acc))))
+
+;; Asserts every fp key downloads to bit-identical bytes between mw-a and mw-b.
+(def- check-fp-parity! ((sess rt/RtSession) (mw-a mdl/ModelWeights) (mw-b mdl/ModelWeights) (ks (list str)))
+  -> bool (!io !fs-ro !net !try)
+  (if (null ks) t
+    (let* ((k (car ks))
+           (ba (ok! (cat "dl-a " k) (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-a) k))))
+           (bb (ok! (cat "dl-b " k) (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-b) k))))
+           (_eq (check (cat "pad4 vs 2-D bit-identical bytes for " k) (equal ba bb))))
+      (check-fp-parity! sess mw-a mw-b (cdr ks)))))
+
+;; Writes a hostile GGUF tensor list, loads via gguf-load-llama!, and checks error + message substring.
+(def- check-load-reject! ((sess rt/RtSession) (dir str) (fname str) (tensors (list (list any))) (label str) (needle str))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (sh/path-join dir fname))
+         (_w (bytes-write-file (gg/gguf-encode (llama-kvs) tensors) p 420))
+         (g (ok! (cat "gguf-open-rt " fname) (gg/gguf-open-rt sess p)))
+         (r (gg/gguf-load-llama! sess g)))
+    (check (cat label " (got " (format-sexp r) ")")
+           (and (eq (car r) 'err) (strx/contains (str (cdr r)) needle)))))
+
+;; Verifies GGML 4-D trailing-1 padded tensors match ordinary 2-D/1-D tensors bit-for-bit and malformed ranks/shapes fail closed.
+(def- padded-4d-load-cases! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((emb-raw (f32-pattern-loop 0 (fx* 64 96) 11 nil))
+         (q-raw (q8-pattern-loop 0 (fx/ (fx* 64 64) 32) nil))
+         (k-raw (f32-pattern-loop 0 (fx* 64 32) 23 nil))
+         (v-raw (f32-pattern-loop 0 (fx* 64 32) 37 nil))
+         (o-raw (f32-pattern-loop 0 (fx* 64 64) 53 nil))
+         (n-raw (f32-pattern-loop 0 64 71 nil))
+         (r-raw (f32-pattern-loop 0 8 89 nil))
+         (plain-path (sh/path-join dir "plain-nz.gguf"))
+         (pad4-path (sh/path-join dir "pad4-nz.gguf"))
+         (_wp (bytes-write-file
+                (gg/gguf-encode (llama-kvs)
+                  (list (list "token_embd.weight" 0 (list 64 96) emb-raw)
+                        (list "blk.0.attn_q.weight" 8 (list 64 64) q-raw)
+                        (list "blk.0.attn_k.weight" 0 (list 64 32) k-raw)
+                        (list "blk.0.attn_v.weight" 0 (list 64 32) v-raw)
+                        (list "blk.0.attn_output.weight" 0 (list 64 64) o-raw)
+                        (list "output_norm.weight" 0 (list 64) n-raw)
+                        (list "rope_freqs.weight" 0 (list 8) r-raw)))
+                plain-path 420))
+         (_w4 (bytes-write-file
+                (gg/gguf-encode (llama-kvs)
+                  (list (list "token_embd.weight" 0 (list 64 96 1 1) emb-raw)
+                        (list "blk.0.attn_q.weight" 8 (list 64 64 1 1) q-raw)
+                        (list "blk.0.attn_k.weight" 0 (list 64 32 1 1) k-raw)
+                        (list "blk.0.attn_v.weight" 0 (list 64 32 1 1) v-raw)
+                        (list "blk.0.attn_output.weight" 0 (list 64 64 1 1) o-raw)
+                        (list "output_norm.weight" 0 (list 64 1 1 1) n-raw)
+                        (list "rope_freqs.weight" 0 (list 8 1 1 1) r-raw)))
+                pad4-path 420))
+         (mw-p (ok! "gguf-load-llama! plain-nz" (gg/gguf-load-llama! sess (ok! "open plain" (gg/gguf-open-rt sess plain-path)))))
+         (mw-4 (ok! "gguf-load-llama! pad4-nz" (gg/gguf-load-llama! sess (ok! "open pad4" (gg/gguf-open-rt sess pad4-path)))))
+         (_qm (check "pad4-nz loaded as ggml_q8_0" (eq (mdl/modelweights-quant-mode mw-4) 'ggml_q8_0)))
+         (_fp (check-fp-parity! sess mw-p mw-4
+                                (list "model.embed_tokens.weight" "model.layers.0.self_attn.k_proj.weight"
+                                      "model.layers.0.self_attn.v_proj.weight" "model.layers.0.self_attn.o_proj.weight"
+                                      "model.norm.weight" "rope_freqs.weight")))
+         ;; Verify k_proj actually unpermuted nonzero rows while v_proj stayed identical to raw bytes.
+         (k-dl (ok! "dl k_proj" (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-4) "model.layers.0.self_attn.k_proj.weight"))))
+         (v-dl (ok! "dl v_proj" (rt/rt-download-bytes sess (get (mdl/modelweights-fp-handles mw-4) "model.layers.0.self_attn.v_proj.weight"))))
+         (_kp (check "pad4 k_proj unpermuted nonzero rows (differs from raw GGUF order)" (not (equal k-dl k-raw))))
+         (_vp (check "pad4 v_proj preserved raw GGUF bytes" (equal v-dl v-raw)))
+         ;; Verify Q8_0 packed weight & scale buffers match 2-D bit-for-bit and are nonzero.
+         (qp (get (mdl/modelweights-q-weights mw-p) "model.layers.0.self_attn.q_proj.weight"))
+         (q4 (get (mdl/modelweights-q-weights mw-4) "model.layers.0.self_attn.q_proj.weight"))
+         (qpw (ok! "dl qp w" (rt/rt-download-bytes sess (quant/quantweight-w-handle qp))))
+         (q4w (ok! "dl q4 w" (rt/rt-download-bytes sess (quant/quantweight-w-handle q4))))
+         (qps (ok! "dl qp s" (rt/rt-download-bytes sess (quant/quantweight-s-handle qp))))
+         (q4s (ok! "dl q4 s" (rt/rt-download-bytes sess (quant/quantweight-s-handle q4))))
+         (_qw (check "pad4 Q8_0 packed weights match 2-D bit-for-bit" (and (fx> (len q4w) 0) (equal qpw q4w))))
+         (_qs (check "pad4 Q8_0 packed scales match 2-D bit-for-bit" (and (fx> (len q4s) 0) (equal qps q4s))))
+         (_f1 (ok! "free plain-nz weights" (mdl/infer-free-weights! sess mw-p)))
+         (_f2 (ok! "free pad4-nz weights" (mdl/infer-free-weights! sess mw-4)))
+         (emb-t (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96)))))
+    (check-load-reject! sess dir "bad3d-q8.gguf"
+                        (list emb-t (list "blk.0.attn_q.weight" 8 (list 64 64 2 1) (s-zeros (fx* (fx/ (fx* 64 128) 32) 34))))
+                        "true 3-D Q8_0 tensor rejected" "must be 2-D")
+    (check-load-reject! sess dir "bad3d-q-f32.gguf"
+                        (list emb-t (list "blk.0.attn_q.weight" 0 (list 64 64 2 1) (f32-zeros (fx* 64 128))))
+                        "true 3-D permuted F32 tensor rejected" "whole even-width heads")
+    (check-load-reject! sess dir "bad3d-v-f32.gguf"
+                        (list emb-t (list "blk.0.attn_v.weight" 0 (list 64 32 2) (f32-zeros (fx* 64 64))))
+                        "true 3-D non-permuted V proj rejected" "unexpected tensor shape")
+    (check-load-reject! sess dir "bad4d-o-f32.gguf"
+                        (list emb-t (list "blk.0.attn_output.weight" 0 (list 64 64 1 2) (f32-zeros (fx* 64 128))))
+                        "true 4-D non-permuted O proj rejected" "unexpected tensor shape")
+    (check-load-reject! sess dir "bad-v-swap.gguf"
+                        (list emb-t (list "blk.0.attn_v.weight" 0 (list 32 64) (f32-zeros (fx* 32 64))))
+                        "swapped-dims non-permuted V proj rejected" "unexpected tensor shape")
+    (check-load-reject! sess dir "bad2d-norm.gguf"
+                        (list emb-t (list "output_norm.weight" 0 (list 64 2) (f32-zeros 128)))
+                        "true 2-D output_norm rejected" "unexpected tensor shape")
+    (check-load-reject! sess dir "bad-q8-norm.gguf"
+                        (list emb-t (list "output_norm.weight" 8 (list 64 1 1 1) (s-zeros (fx* 2 34))))
+                        "quantized 1-D norm rejected" "must be 2-D")))
+
 ;; Section 3 driver.
 (def- loader-cases! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((one-d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 96) (f32-zeros 96)))))
@@ -296,6 +412,21 @@
          (rc (xa-try (lambda () (gg/gguf-llama-config g1))))
          (_c (check (cat "1-D token_embd.weight gives (err ...) from gguf-llama-config, got " (format-sexp rc))
                     (and (eq (at rc 0) 'ok) (pairp (at rc 1)) (eq (car (at rc 1)) 'err))))
+         ;; GGML 1.2+ 4-D trailing-1 padded 2-D tensors accepted; non-unit 3-D/4-D tensors still rejected.
+         (pad4 (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96 1 1) (f32-zeros (fx* 64 96))))))
+         (g4 (gg/gguf-parse "pad4.gguf" pad4 (len pad4)))
+         (r4 (gg/gguf-llama-config g4))
+         (_p4 (check "GGML 4-D trailing-1 padded token_embd.weight accepted"
+                     (and (eq (car r4) 'ok) (fx= (mdl/infermodelconfig-vocab-size (cdr r4)) 96))))
+         (bad3d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96 2 1) (f32-zeros (fx* 64 192))))))
+         (r-b3 (gg/gguf-llama-config (gg/gguf-parse "bad3d.gguf" bad3d (len bad3d))))
+         (_b3 (check "true 3-D token_embd.weight rejected"
+                     (and (eq (car r-b3) 'err) (strx/contains (str (cdr r-b3)) "2-D"))))
+         (bad4d (gg/gguf-encode (llama-kvs) (list (list "token_embd.weight" 0 (list 64 96 1 2) (f32-zeros (fx* 64 192))))))
+         (r-b4 (gg/gguf-llama-config (gg/gguf-parse "bad4d.gguf" bad4d (len bad4d))))
+         (_b4 (check "true 4-D token_embd.weight rejected"
+                     (and (eq (car r-b4) 'err) (strx/contains (str (cdr r-b4)) "2-D"))))
+         (_q4 (padded-4d-load-cases! sess dir))
          (path (sh/path-join dir "bad-heads.gguf"))
          (_w (bytes-write-file (gg/gguf-encode (llama-kvs)
                                                (list (list "token_embd.weight" 0 (list 64 96) (f32-zeros (fx* 64 96)))
