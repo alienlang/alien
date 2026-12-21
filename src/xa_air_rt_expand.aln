@@ -2342,7 +2342,7 @@
          (error "Alien-S: expected (struct-layout ...) or (def ...) in module"))
         ((eq (car f) 'struct-layout)
          (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names))
-        ((and (eq (car f) 'def) (fx>= (xa-list-len f) 6)
+        ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (eq (nth 4 f) 'i64))
          (let* ((nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
                 (dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
@@ -2356,7 +2356,8 @@
         (t (error "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
 (def- xa-air-rt-s-expand-in (form stbl ftbl syncs)
-  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6) (eq (car form) 'def)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
+                (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (eq (nth 4 form) 'i64)))
     (error "Alien-S: expected (def name (params...) -> i64 statements...)")
     (let* ((name (xa-air-rt-s-name (nth 1 form)))

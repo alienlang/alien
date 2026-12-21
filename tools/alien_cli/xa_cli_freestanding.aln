@@ -29,6 +29,7 @@
     (print "  --phys-addr <addr>        Page-aligned physical load address for --out-elf (required for high-half VA)")
     (print "  --entry <leaf>            Entry leaf name for --out-elf e_entry (default: first leaf)")
     (print "  --section <name>          Executable section name for --out-obj (default: .text)")
+    (print "  --hidden                  Mark all defined global symbols STV_HIDDEN (ELF64) / N_PEXT (Mach-O64; --out-obj only)")
     (print "  --sym-prefix <pfx>        Optional symbol prefix for emitted ELF/C/symmap leaf names")
     (print "  --leaf-align <1|4|16|32|64> Per-leaf alignment in bytes (default: 32; 1 rejected on aarch64-none)")
     (print "  --trap-mode <inline|extern|sym:NAME> Bounds-trap lowering (default: inline; extern/sym: --out-obj only)")
@@ -69,6 +70,7 @@
     ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
     ((equal k "target-set") "--target")
     ((equal k "freestanding") "--freestanding")
+    ((equal k "hidden") "--hidden")
     (t (xac-flag-for-key opts k))))
 
 ;; True when CLI options select Typed Alien-S native compilation (`*-none` target or `--alien-s` without `--lean`).
@@ -91,6 +93,7 @@
       (equal k "emit-header") (equal k "emit-symmap") (equal k "emit-mir")
       (equal k "base-addr") (equal k "phys-addr") (equal k "entry")
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
+      (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
@@ -192,6 +195,7 @@
       ((and (not (null (get opts "phys-addr"))) (not has-elf)) "--phys-addr requires --out-elf")
       ((and (not (null (get opts "entry"))) (not has-elf)) "--entry requires --out-elf")
       ((and (not (null (get opts "section"))) (not has-obj)) "--section requires --out-obj")
+      ((and (get opts "hidden") (not has-obj)) "--hidden requires --out-obj")
       ((and apple-p (not (null (get opts "section")))) "--section is only supported on ELF64 targets")
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
       ((and (not apple-p) (not (null (get opts "minos")))) "--minos requires an Apple AArch64 target")
@@ -404,6 +408,7 @@
       (xac-fs-push-flags opts
         (list (cons "allow-priv-isa" "--allow-priv-isa")
               (cons "allow-fp-simd" "--allow-fp-simd")
+              (cons "hidden" "--hidden")
               (cons "verify-ir" "--verify-ir")))
       reverse)))
 

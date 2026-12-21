@@ -5484,7 +5484,7 @@
          (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
          (local-defs (append text-syms (append data-syms bss-syms)))
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
-         (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+         (gdefs-resolved (xa-obj-apply-hidden (xa-obj-x64-opt-get opts 'target nil) (xa-obj-x64-resolve-globals global-defs sym-m nil)))
          (cp2 (xa-obj-x64-pass2-code-gc ncode 0 text-m data-m bss-m ext-m nil nil nil nil roots-v))
          (text-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car cp2) flat-p) text-sz ".text"))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
@@ -5830,7 +5830,7 @@
              (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
              (local-defs (append text-syms (append data-syms bss-syms)))
              (sym-m (xa-obj-x64-sym-map local-defs (map)))
-             (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+             (gdefs-resolved (xa-obj-apply-hidden td (xa-obj-x64-resolve-globals global-defs sym-m nil)))
              (cp2 (xa-obj-x64-pass2-code-gc ncode 0 text-m data-m bss-m ext-m nil nil tc-r15-p win64-p roots-v))
              (text-bytes (xa-obj-x64-chk-sec-size (xa-obj-x64-section-payload (car cp2) flat-p) text-sz ".text"))
              (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
@@ -10204,9 +10204,48 @@
              (_v (xa-fs-macho-chk-trap-r4s r4s rmap tbytes)))
         obj-bytes))))
 
+;; True when target descriptor `td` has `--hidden` object symbol visibility enabled.
+(def- xa-tgt-hidden-p (td)
+  (and (pairp td) (xa-tgt-impl-has-p (nth 7 td) "hidden")))
+
+;; Return `td` tagged with `"hidden"` on its implementation chain so all defined globals emit hidden/private-extern.
+(def- xa-tgt-with-hidden (td)
+  (if (or (null td) (xa-tgt-hidden-p td))
+    td
+    (let* ((t1 (cdr td)) (t2 (cdr t1)) (t3 (cdr t2)) (t4 (cdr t3))
+           (t5 (cdr t4)) (t6 (cdr t5)) (t7 (cdr t6)))
+      (cons (car td) (cons (car t1) (cons (car t2) (cons (car t3)
+        (cons (car t4) (cons (car t5) (cons (car t6) (cons (cons "hidden" (car t7)) (cdr t7))))))))))))
+
+;; Validate `--hidden` against target descriptor `td` (rejecting COFF/Wasm32/--emit-lib-rt) and attach `"hidden"` when requested.
+(def- xa-obj-apply-hidden-td (td opts)
+  (cond
+    ((null (get opts "hidden")) td)
+    ((not (null (get opts "emit-lib-rt")))
+     (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)"))
+    ((or (null td) (xa-tgt-wasm-p td) (xa-tgt-coff-p td))
+     (error (cat "Target error: --hidden is only supported on ELF64 and Mach-O64 targets, got "
+                 (if (null td) (str (get opts "target")) (xa-tgt-name td)))))
+    (t (xa-tgt-with-hidden td))))
+
+;; Mark every resolved ObjBundle global symbol tuple `(nm sec off sz kind)` with `'hidden` visibility.
+(def- xa-obj-mark-hidden-gdefs (gdefs acc)
+  (if (null gdefs)
+    (reverse acc)
+    (let ((g (car gdefs)))
+      (xa-obj-mark-hidden-gdefs (cdr gdefs)
+        (cons (if (and (pairp g) (fx>= (xa-list-len g) 5) (not (and (fx> (xa-list-len g) 5) (eq (nth 5 g) 'hidden))))
+                (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 3 g) (nth 4 g) 'hidden)
+                g)
+              acc)))))
+
+;; Apply `'hidden` visibility to resolved global symbol records when `td` carries `"hidden"`.
+(def- xa-obj-apply-hidden (td gdefs)
+  (if (xa-tgt-hidden-p td) (xa-obj-mark-hidden-gdefs gdefs nil) gdefs))
+
 ;; Emit and verify an ARM64 Mach-O64 relocatable `.o` for Typed Alien-S (`aarch64-apple-{none,darwin,ios,ios-sim}`).
-(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym gdefs leaf-align minos-v sdk-v)
-  (let* ((ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func))))
+(def xa-fs-build-macho-obj (td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym ldefs0 gdefs leaf-align minos-v sdk-v)
+  (let* ((ldefs (if (null oob-off) ldefs0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off 4 'func) ldefs0)))
          (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
          (b0 (xa-obj-mk-bundle "aarch64" (xa-tgt-os td) "macho64" nil "" minos-v sdk-v
                code-bytes "" 0 trelocs nil ldefs gdefs exts))
@@ -58406,6 +58445,9 @@
       (let* ((guard (if (fx> (len pfx) 0)
                       (cat "ALIEN_FFI_HDR_" (cat (xa-ffi-hex-encode-loop pfx 0 (len pfx) nil) "_H"))
                       "ALIEN_FFI_EXPORTS_H"))
+             (hid-p (xa-tgt-hidden-p tgt-desc))
+             (vis-push (if hid-p "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n" ""))
+             (vis-pop (if hid-p "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n" ""))
              (export-names (xa-ffi-header-export-names exports (map)))
              (cb-r1 (xa-ffi-collect-cb-typedefs-decls externs pfx (map) (map) 0 nil export-names))
              (cb-r2 (xa-ffi-collect-cb-typedefs-decls exports pfx (nth 0 cb-r1) (nth 1 cb-r1) (nth 2 cb-r1) (nth 3 cb-r1) export-names))
@@ -58452,7 +58494,7 @@
                      (cat "/* User-exported Alien functions (export-c) */\n"
                        (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map cb-set pfx has-life nil) "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
-        (xa-ffi-join-strs (list hdr incs eb-reg cb-sec life body ftr) "")))))
+        (xa-ffi-join-strs (list hdr incs eb-reg cb-sec vis-push life body vis-pop ftr) "")))))
 ;; Target-aware C99/C++-compatible header emitter with explicit ext-bytes lifecycle toggle `has-eb`.
 (def xa-ffi-emit-header-for-tgt-opts (exports externs lib-pfx tgt-desc has-eb)
   (xa-ffi-emit-header-for-tgt-fs exports externs lib-pfx tgt-desc has-eb t))
@@ -64801,7 +64843,7 @@
          (error "Alien-S: expected (struct-layout ...) or (def ...) in module"))
         ((eq (car f) 'struct-layout)
          (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct f stbl) ftbl edges defs names))
-        ((and (eq (car f) 'def) (fx>= (xa-list-len f) 6)
+        ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (eq (nth 4 f) 'i64))
          (let* ((nm (xa-air-rt-s-mod-fn-name (nth 1 f)))
                 (dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def " nm))))
@@ -64815,7 +64857,8 @@
         (t (error "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout and sibling-leaf tables into a noguard routine form.
 (def- xa-air-rt-s-expand-in (form stbl ftbl syncs)
-  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6) (eq (car form) 'def)
+  (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
+                (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (eq (nth 4 form) 'i64)))
     (error "Alien-S: expected (def name (params...) -> i64 statements...)")
     (let* ((name (xa-air-rt-s-name (nth 1 form)))
@@ -277295,7 +277338,7 @@ AJ U2 ^ !AJ0 xA8w
   (let* ((cinfo (xa-be-a64-layout-code-fixpoint code-forms 0 0))
          (text-lbls (nth 1 cinfo))
          (wcode (nth 2 cinfo))
-         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (resolved-globals (xa-obj-apply-hidden tgt-desc (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil)))
          (root-offs (if (and gc-sec-p (not apple-p))
                       (i64-vec-from-list
                         (xa-macho-sort-ints-asc
@@ -314884,7 +314927,7 @@ AJ U2 ^ !AJ0 xA8w
                          (xa-append-fast d-defs
                            (xa-append-fast b-defs
                              (xa-append-fast (reverse (nth 1 dmap)) (reverse (nth 4 uc-res))))))))
-         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (resolved-globals (xa-obj-apply-hidden tgt-desc (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil)))
          (pad-ends (if apple-p (xa-be-a64-collect-pad-ends w-rt 0 nil) nil))
          (bundle (xa-obj-mk-bundle "aarch64" (xa-tgt-os tgt-desc) (xa-tgt-obj-fmt tgt-desc)
                    nil "" (xa-be-a64-obj-opt opts 'minos 0) (xa-be-a64-obj-opt opts 'sdk 0)
@@ -500172,7 +500215,7 @@ AJ U2 ^ !AJ0 xA8w
          (data-syms (xa-obj-x64-data-defs ndata data-m nil nil))
          (local-defs (append text-syms (append data-syms bss-syms)))
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
-         (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+         (gdefs-resolved (xa-obj-apply-hidden (xa-obj-x64-opt-get opts 'target nil) (xa-obj-x64-resolve-globals global-defs sym-m nil)))
          (cp2 (xa-obj-x64-pass2-code-gc ncode 0 text-m data-m bss-m ext-m nil nil nil nil roots-v))
          (up2 (if (fx> u-pos 0)
                 (xa-obj-x64-emit-stream-cacc (reverse u-cacc) u-base text-m data-m bss-m ext-m roots-v 0
@@ -501546,6 +501589,7 @@ AJ U2 ^ !AJ0 xA8w
              (xa-obj-cli-parse rest
                (put (put opts "rt-from-set" t) "rt-from-rev" (xa-lrt-split-commas v 0 0 (len v) (get opts "rt-from-rev"))))))
           ((equal a "--freestanding") (xa-obj-cli-parse rest (put opts "freestanding" t)))
+          ((equal a "--hidden") (xa-obj-cli-parse rest (put opts "hidden" t)))
           ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
           ((equal a "--lib-tc")
            (let ((v (if (null rest) "" (car rest))))
@@ -501779,7 +501823,7 @@ AJ U2 ^ !AJ0 xA8w
          (gc-sec-p (not (null (get opts "function-sections"))))
          (_gchk (if (and gc-sec-p (or (not lib-p) fs-p (xa-tgt-wasm-p td0a2) (xa-tgt-coff-p td0a2)))
                   (error (if fs-p "Target error: --function-sections is not supported with --freestanding" "Target error: --function-sections requires --lib on an ELF64 or Mach-O64 target")) t))
-         (td0a3 (if gc-sec-p (xa-tgt-with-gc-sec td0a2) td0a2))
+         (td0a3 (xa-obj-apply-hidden-td (if gc-sec-p (xa-tgt-with-gc-sec td0a2) td0a2) opts))
          (td0b (if (get opts "leaf-force-loopraw") (xa-tgt-with-leaf-force-loopraw td0a3) td0a3))
          (adbg (cond
                  ((null (get opts "debug-comp-dir")) nil)
@@ -504042,6 +504086,7 @@ AJ U2 ^ !AJ0 xA8w
                  "--emit-lib-rt does not support -g / --debug-* options")
                 ((and er (stringp mc) (fx> (len mc) 0)) "--emit-lib-rt does not support --mod-cache")
                 ((and er (stringp eh) (fx> (len eh) 0)) "--emit-lib-rt does not support --emit-header")
+                ((and er (not (null (get opts "hidden")))) "--emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
                 ((and er (stringp em) (fx> (len em) 0)) "--emit-lib-rt does not support --emit-modulemap")
                 ((and er (stringp fp) (fx> (len fp) 0)) "--emit-lib-rt does not accept --file")
                 ((and er (stringp mp) (fx> (len mp) 0)) "--emit-lib-rt does not accept --aln-manifest")
@@ -505427,6 +505472,7 @@ AJ U2 ^ !AJ0 xA8w
         ((equal a "--allow-priv-isa") (xa-fs-parse-cli rest (put opts "allow-priv-isa" t)))
         ((equal a "--allow-fp-simd") (xa-fs-parse-cli rest (put opts "allow-fp-simd" t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
+        ((equal a "--hidden") (xa-fs-parse-cli rest (put opts "hidden" t)))
         ((equal a "--minos") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "minos" rest a)))
         ((equal a "--sdk-version") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "sdk-version" rest a)))
         ((equal a "--android-api") (xa-fs-parse-cli (cdr rest) (xa-fs-put-once opts "android-api" rest a)))
@@ -505642,7 +505688,7 @@ AJ U2 ^ !AJ0 xA8w
                 (fm (xa-fs-parse-struct-meta-fields (cdr after) packed-p 0 1 nil)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd
              (xa-cl3 snm (car fm) (cdr fm) structs-acc) leaves-acc)))
-        ((and (pairp f) (eq (car f) 'def) (fx>= (xa-list-len f) 6))
+        ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6))
          (let* ((raw-nm (xa-air-rt-s-name (nth 1 f)))
                 (emit-nm (cat sym-pfx raw-nm))
                 (pm (xa-fs-parse-params-meta (nth 2 f) nil 0))
@@ -505650,7 +505696,7 @@ AJ U2 ^ !AJ0 xA8w
                 (isr-p (car ap))
                 (_pc (xa-fs-check-popcnt-stk (cdr ap) raw-nm isr-p allow-fp-simd)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd structs-acc
-             (xa-cl5 raw-nm emit-nm (car pm) (cdr pm) isr-p leaves-acc))))
+             (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p (eq (car f) 'def-)) leaves-acc))))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd structs-acc leaves-acc))))))
 
 ;; True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
@@ -506732,7 +506778,7 @@ AJ U2 ^ !AJ0 xA8w
                 (is-x64 (xa-cl2 48 (xa-obj-chunks-str (xa-push-nops-raw pad nil)) flat-rev))
                 (t (xa-fs-a64-nops (fxshr pad 2) flat-rev))))
             (flat2 (xa-rev-prepend ir flat1))
-            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw))))
+            (ent (list raw mir-nm emit start-off exact-sz (nth 3 lf) (nth 4 lf) (get priv-m raw) (nth 5 lf))))
        (xa-fs-layout-leaves (cdr prepped) (cdr leaves) isa leaf-align priv-m (fx+ idx 1)
          (fx+ start-off exact-sz) flat2 (cons ent lay-rev))))))
 
@@ -506946,12 +506992,13 @@ AJ U2 ^ !AJ0 xA8w
          obj-bytes)))))
 
 ;; Build `ET_REL` `.o` bytes via `xa-obj-elf-emit` and verify emitted `.rela<sec-name>` bytes 1-to-1 against `r4s`.
-(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align)
+(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout sec-name leaf-align hidden-p)
   (let* ((is-x64 (equal isa "x86-64"))
-         (gdefs (xa-fs-layout-to-gdefs layout nil))
+         (gdefs (xa-fs-layout-to-gdefs layout hidden-p nil))
          (ex-m (xa-fs-layout-to-szmap layout (map)))
          (oob-sz (if is-x64 2 4))
-         (ldefs (if (null oob-off) nil (list (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func))))
+         (ld0 (xa-fs-layout-to-ldefs layout nil))
+         (ldefs (if (null oob-off) ld0 (cons (xa-obj-mk-sym "rt_prim_oob" 'text oob-off oob-sz 'func) ld0)))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
          (exts (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil))
          (bundle (xa-append-fast
@@ -506960,12 +507007,22 @@ AJ U2 ^ !AJ0 xA8w
          (obj-bytes (xa-obj-elf-emit bundle)))
     (xa-fs-verify-emitted-obj-relas obj-bytes r4s sec-name is-x64 trap-sym)))
 
-;; Convert freestanding layout list into `xa-obj-mk-sym` global definitions.
-(def- xa-fs-layout-to-gdefs (lay acc)
+;; Convert public `def` entries in layout list into `xa-obj-mk-sym` global definitions (tagged `'hidden` when `hidden-p`).
+(def- xa-fs-layout-to-gdefs (lay hidden-p acc)
   (if (null lay)
     (reverse acc)
     (let ((e (car lay)))
-      (xa-fs-layout-to-gdefs (cdr lay) (cons (xa-obj-mk-sym (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func) acc)))))
+      (xa-fs-layout-to-gdefs (cdr lay) hidden-p
+        (if (nth 8 e) acc
+          (cons (if hidden-p (list (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func 'hidden)
+                  (xa-obj-mk-sym (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func)) acc))))))
+
+;; Convert private `def-` entries in layout list into `xa-obj-mk-sym` local definitions.
+(def- xa-fs-layout-to-ldefs (lay acc)
+  (if (null lay) (reverse acc)
+    (let ((e (car lay)))
+      (xa-fs-layout-to-ldefs (cdr lay)
+        (if (nth 8 e) (cons (xa-obj-mk-sym (nth 2 e) 'text (nth 3 e) (nth 4 e) 'func) acc) acc)))))
 
 ;; Convert freestanding layout list into `emitted-sym -> exact-size` map.
 (def- xa-fs-layout-to-szmap (lay m)
@@ -507018,14 +507075,16 @@ AJ U2 ^ !AJ0 xA8w
                       (xa-fs-u64-le sh-off) (xa-fs-u64-le sh-sz) (bytes-u32 sh-link) (bytes-u32 sh-info)
                       (xa-fs-u64-le sh-align) (xa-fs-u64-le sh-entsz))))
 
-;; Append global leaf symbols into `sym-acc` and `str-acc` for `--out-elf`.
-(def- xa-fs-elf-exec-globs (lay base str-off sym-acc str-acc)
-  (if (null lay)
-    (cons (bytes-concat (reverse sym-acc)) (bytes-concat (reverse str-acc)))
-    (let* ((e (car lay)) (nm (nth 2 e)) (va (+ base (nth 3 e))) (sz (nth 4 e)))
-      (xa-fs-elf-exec-globs (cdr lay) base (fx+ str-off (fx+ (len nm) 1))
-        (cons (xa-fs-elf-sym24 str-off 18 1 va sz) sym-acc)
-        (cons (cat nm (bytes-byte 0)) str-acc)))))
+;; Append local (`want-loc` true, `info=2`) or global (`want-loc` nil, `info=18`) leaf symbols for `--out-elf`.
+(def- xa-fs-elf-exec-syms (lay base want-loc str-off sym-acc str-acc cnt)
+  (if (null lay) (list str-off sym-acc str-acc cnt)
+    (let ((e (car lay)))
+      (if (not (eq (not (null (nth 8 e))) want-loc))
+        (xa-fs-elf-exec-syms (cdr lay) base want-loc str-off sym-acc str-acc cnt)
+        (let ((nm (nth 2 e)) (va (+ base (nth 3 e))) (sz (nth 4 e)))
+          (xa-fs-elf-exec-syms (cdr lay) base want-loc (fx+ str-off (fx+ (len nm) 1))
+            (cons (xa-fs-elf-sym24 str-off (if want-loc 2 18) 1 va sz) sym-acc)
+            (cons (cat nm (bytes-byte 0)) str-acc) (fx+ cnt 1)))))))
 
 ;; Emit standalone zero-libc strict-W^X 5-section `ET_EXEC` callable leaf container (`--out-elf`).
 (def- xa-fs-build-elf (is-x64 code-bytes layout oob-off leaf-align base phys entry-off)
@@ -507035,13 +507094,13 @@ AJ U2 ^ !AJ0 xA8w
          (oob-sz (if is-x64 2 4))
          (s0 (list (xa-fs-elf-sym24 0 0 0 0 0) (xa-fs-elf-sym24 0 3 1 base 0)))
          (has-lo (not (null oob-off)))
-         (first-glob (if has-lo 3 2))
          (str0 (if has-lo (list (cat "rt_prim_oob" (bytes-byte 0)) (bytes-byte 0)) (list (bytes-byte 0))))
          (s1 (if has-lo (cons (xa-fs-elf-sym24 1 2 1 (+ base oob-off) oob-sz) (reverse s0)) (reverse s0)))
-         (str-off0 (if has-lo 13 1))
-         (gs (xa-fs-elf-exec-globs layout base str-off0 s1 str0))
-         (sym-str (car gs))
-         (str-str (cdr gs))
+         (ls (xa-fs-elf-exec-syms layout base t (if has-lo 13 1) s1 str0 (if has-lo 3 2)))
+         (first-glob (nth 3 ls))
+         (gs (xa-fs-elf-exec-syms layout base nil (nth 0 ls) (nth 1 ls) (nth 2 ls) 0))
+         (sym-str (bytes-concat (reverse (nth 1 gs))))
+         (str-str (bytes-concat (reverse (nth 2 gs))))
          (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
                                     ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
          (text-off 4096)
@@ -507178,6 +507237,11 @@ AJ U2 ^ !AJ0 xA8w
 (def- xa-fs-hdr-fn-set (leaves m)
   (if (null leaves) m (xa-fs-hdr-fn-set (cdr leaves) (put m (xa-fs-upcase (nth 1 (car leaves))) t))))
 
+;; Filter Typed Alien-S leaf metadata to public `def` entries (excluding `def-` local helpers from C headers).
+(def- xa-fs-pub-leaves (leaves acc)
+  (if (null leaves) (reverse acc)
+    (xa-fs-pub-leaves (cdr leaves) (if (nth 5 (car leaves)) acc (cons (car leaves) acc)))))
+
 ;; Emit C prototypes for all exported leaves, enforcing pairwise collision rejection across macros, functions, and params.
 (def- xa-fs-hdr-protos (leaves macro-m all-fn-m glob-m lines-acc)
   (if (null leaves)
@@ -507192,20 +507256,28 @@ AJ U2 ^ !AJ0 xA8w
         (cons (bytes-concat (list "int64_t " emit "(" pstr ");\n")) lines-acc)))))
 
 ;; Build complete freestanding C99+C++20 `extern "C"` header text (`#include <stdint.h>` only).
-(def- xa-fs-build-header (hdr-path structs leaves)
-  (let* ((guard (xa-fs-check-c-ident (xa-fs-header-guard hdr-path) "header guard"))
+(def- xa-fs-build-header (hdr-path structs leaves hidden-p)
+  (let* ((pub (xa-fs-pub-leaves leaves nil))
+         (guard (xa-fs-check-c-ident (xa-fs-header-guard hdr-path) "header guard"))
          (sr (xa-fs-hdr-structs structs (put (map) (xa-fs-upcase guard) t) nil))
          (macro-m (car sr))
          (struct-lines (reverse (cdr sr)))
-         (all-fn-m (xa-fs-hdr-fn-set leaves macro-m))
-         (proto-lines (xa-fs-hdr-protos leaves macro-m all-fn-m macro-m nil)))
+         (all-fn-m (xa-fs-hdr-fn-set pub macro-m))
+         (vis-push (if hidden-p
+                     (list "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n")
+                     nil))
+         (vis-pop (if hidden-p
+                    "\n#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n"
+                    "\n"))
+         (proto-lines (xa-fs-hdr-protos pub macro-m all-fn-m macro-m nil)))
     (bytes-concat
       (xa-append-fast
         (list "#ifndef " guard "\n#define " guard "\n\n#include <stdint.h>\n\n"
-              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note leaves))
+              "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n" (xa-fs-ptr-hdr-note pub))
         (xa-append-fast struct-lines
-          (xa-append-fast proto-lines
-            (list "\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n")))))))
+          (xa-append-fast vis-push
+            (xa-append-fast proto-lines
+              (list vis-pop "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " guard " */\n"))))))))
 
 ;; Format leaf entries for S-expression `--emit-symmap`.
 (def- xa-fs-symmap-leaves-sexp (lay code-bytes acc)
@@ -507423,6 +507495,7 @@ AJ U2 ^ !AJ0 xA8w
                   (error "freestanding: --base-addr, --phys-addr, and --entry require --out-elf") t))
          (_schk (cond
                   ((and (not has-obj) (has opts "section")) (error "freestanding: --section requires --out-obj"))
+                  ((and (not has-obj) (get opts "hidden")) (error "freestanding: --hidden requires --out-obj"))
                   ((and apple-p (has opts "section")) (error "freestanding: --section is only supported on ELF64 targets"))
                   ((and (not fs-none-p) (get opts "allow-priv-isa"))
                    (error "freestanding: --allow-priv-isa requires a *-none freestanding target"))
@@ -507453,7 +507526,7 @@ AJ U2 ^ !AJ0 xA8w
          (get opts "emit-mir") sec-name sym-pfx leaf-align (car tm) (cdr tm)
          (not (null (get opts "o2"))) (not (null (get opts "allow-priv-isa")))
          (not (null (get opts "allow-fp-simd"))) (get opts "quoted-defs")
-         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v)))
+         (get opts "base-addr") (get opts "phys-addr") (get opts "entry") minos-v sdk-v (not (null (get opts "hidden"))))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -507501,13 +507574,15 @@ AJ U2 ^ !AJ0 xA8w
          (sec-name (vec-ref cfg 10)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (code-bytes (nth 0 enc)) (trelocs (nth 1 enc)) (r4s (nth 2 enc)) (oob-off (nth 3 enc))
+         (hidden-p (vec-ref cfg 24))
          (macho-obj (if (and (stringp out-obj) (xa-tgt-apple-p td))
                       (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
-                        (xa-fs-layout-to-gdefs lay nil) leaf-align (vec-ref cfg 22) (vec-ref cfg 23))
+                        (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs lay hidden-p nil)
+                        leaf-align (vec-ref cfg 22) (vec-ref cfg 23))
                       nil))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves)) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p)) outs) outs))
          (outs (if (stringp emit-mir) (cons (cons emit-mir (xa-fs-build-mir isa prepped leaves lfuncs)) outs) outs))
          (outs (if want-sym
                  (let* ((sym-pair (if (stringp macho-obj) (xa-fs-macho-extract-symmap-info macho-obj) (cons code-bytes r4s)))
@@ -507519,7 +507594,7 @@ AJ U2 ^ !AJ0 xA8w
          (outs (if (stringp out-obj)
                  (cons (cons out-obj
                          (if (stringp macho-obj) macho-obj
-                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align)))
+                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay sec-name leaf-align hidden-p)))
                        outs) outs))
          (outs (if (stringp out-elf)
                  (let* ((eoff (xa-fs-find-entry-off (vec-ref cfg 21) lay))
@@ -551903,14 +551978,15 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 
 ;; Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 (def xa-acr-lib-td (td lib-p)
-  (let ((td0 (cond
-               ((and (xa-tgt-linux-p td) (xa-tgt-x64-p td)) (xa-tgt-lookup "x86-64-linux-android"))
-               ((and lib-p (xa-tgt-linux-p td)) (xa-tgt-lookup "aarch64-linux-android"))
-               (t td))))
+  (let* ((td0 (cond
+                ((and (xa-tgt-linux-p td) (xa-tgt-x64-p td)) (xa-tgt-lookup "x86-64-linux-android"))
+                ((and lib-p (xa-tgt-linux-p td)) (xa-tgt-lookup "aarch64-linux-android"))
+                (t td)))
+         (td1 (if (xa-tgt-hidden-p td) (xa-tgt-with-hidden td0) td0)))
     (if (not lib-p)
-      td0
-      (list (nth 0 td0) (nth 1 td0) (nth 2 td0) (nth 3 td0) (nth 4 td0) (nth 5 td0) (nth 6 td0)
-            (cons "acr-lib" (xa-tgt-impl-chain td0))))))
+      td1
+      (list (nth 0 td1) (nth 1 td1) (nth 2 td1) (nth 3 td1) (nth 4 td1) (nth 5 td1) (nth 6 td1)
+            (cons "acr-lib" (xa-tgt-impl-chain td1))))))
 
 ;; Optional-routine shake roots of a library: the shutdown gate, the failed-init rollback and the joinable spawn wrapper.
 (def xa-acr-lib-user-refs (lib-p refs)
@@ -552009,9 +552085,10 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 
 ;; Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
 (def- xa-acr-x64-obj-td (td0 lib-p)
-  (let ((base (if (and (xa-tgt-linux-p td0) (xa-tgt-x64-p td0))
-                (xa-tgt-lookup "x86-64-linux-android")
-                td0)))
+  (let* ((base0 (if (and (xa-tgt-linux-p td0) (xa-tgt-x64-p td0))
+                  (xa-tgt-lookup "x86-64-linux-android")
+                  td0))
+         (base (if (xa-tgt-hidden-p td0) (xa-tgt-with-hidden base0) base0)))
     (xa-acr-lib-td base lib-p)))
 
 ;; Check symbol/extern/debug-marker invariants and emit an x86-64 tc-r15 ACR ELF64 `.o` byte string.
@@ -552202,6 +552279,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (o2 (get opts "o2"))
          (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
+         (_chk-elrt (if (and (get opts "hidden") (get opts "emit-lib-rt"))
+                      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
+                      t))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
          (_chk3 (if (not (null (get opts "lib-tc")))
@@ -552213,8 +552293,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (on-orig (get opts "opt-notes-origins"))
          (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
          (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off")))
-         (res0 (xa-acr-compile-x64-obj-td-fpc-on forms tgt o2 t lib-p lib-pfx
-                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt)) fpc on-p))
+         (td-arg (xa-obj-apply-hidden-td (xa-tgt-lookup tgt) opts))
+         (res0 (xa-acr-compile-x64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx
+                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg) fpc on-p))
          (res (if on-p (nth 0 res0) res0)))
     (xa-acr-obj-write-outputs opts out-obj res)
     (if on-p
@@ -552241,8 +552322,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (_mchk (if (and has-mm (not has-hdr))
                   (error "acr-compile-obj: --emit-modulemap requires --emit-header <path>")
                   t))
+         (hdr-td (if (get opts "hidden") (xa-tgt-with-hidden (xa-tgt-lookup (get opts "target"))) nil))
          (hdr-text (if has-hdr
-                     (xa-ffi-emit-header-ext (if (pairp ffi) (cdr ffi) nil) (if (pairp ffi) (car ffi) nil) pfx)
+                     (xa-ffi-emit-header-for-tgt-opts (if (pairp ffi) (cdr ffi) nil) (if (pairp ffi) (car ffi) nil) pfx hdr-td (xa-ffi-tgt-has-eb-host-p hdr-td))
                      nil))
          (mm-text (if has-mm
                     (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr)
@@ -553596,6 +553678,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (o2 (get opts "o2"))
          (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")))
+         (_chk-elrt (if (and (get opts "hidden") (get opts "emit-lib-rt"))
+                      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
+                      t))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
          (_chk-ltc (if (not (null (get opts "lib-tc")))
@@ -553608,8 +553693,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (on-orig (get opts "opt-notes-origins"))
          (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
          (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off")))
-         (res0 (xa-acr-compile-a64-obj-td-fpc-on forms _chk3 o2 t lib-p lib-pfx
-                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3) fpc on-p))
+         (td-arg (xa-obj-apply-hidden-td _chk3 opts))
+         (res0 (xa-acr-compile-a64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx
+                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg) fpc on-p))
          (res (if on-p (nth 0 res0) res0)))
     (xa-acr-obj-write-outputs opts out-obj res)
     (if on-p
