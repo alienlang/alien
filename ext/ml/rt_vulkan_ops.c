@@ -247,15 +247,14 @@ static RtVulkanStatus rt_vk_create_instance(RtVulkanCtx *ctx) {
     return RT_VULKAN_OK;
 }
 
-/* Ranks device types: discrete > integrated > virtual > cpu (Lavapipe) > other. */
+/* Ranks device types via freestanding Typed Alien-S (discrete > integrated > virtual > cpu > other). */
 static int rt_vk_type_rank(int32_t t) {
-    switch (t) {
-    case 2: return 5;
-    case 1: return 4;
-    case 3: return 3;
-    case 4: return 2;
-    default: return 1;
-    }
+#ifdef RT_SPV_HAVE_GENERATED
+    return (int)spv_as_vk_type_rank((int64_t)t);
+#else
+    (void)t;
+    return 1;
+#endif
 }
 
 /* Returns the first compute-capable queue family of `pd`, or UINT32_MAX. */
@@ -908,24 +907,33 @@ RtVulkanStatus rt_vulkan_q8_0_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w,
 /* ------------------------------------------------------------------------- */
 
 bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdKind kind) {
+    if (T == 0u) return true;
+    if (!ids) return false;
+#ifdef RT_SPV_HAVE_GENERATED
+    uint64_t es = (kind == RT_VULKAN_ID_I64) ? 8u : 4u;
+    if ((uint64_t)T > (uint64_t)SIZE_MAX / es) return false;
+    return spv_as_vk_embed_ids_ok((const uint8_t *)ids, (int64_t)((uint64_t)T * es),
+                                  (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
+#else
     const uint8_t *p = (const uint8_t *)ids;
-    if (T != 0 && !p) return false;
-    for (uint32_t t = 0; t < T; ++t) {
-        if (kind == RT_VULKAN_ID_I64) {
-            int64_t v;
-            memcpy(&v, p + (size_t)t * 8u, sizeof(v));
+    if (kind == RT_VULKAN_ID_I64) {
+        for (uint32_t i = 0; i < T; ++i) {
+            int64_t v = 0; memcpy(&v, p + (size_t)i * 8u, 8u);
             if (v < 0 || v >= (int64_t)V) return false;
-        } else if (kind == RT_VULKAN_ID_I32) {
-            int32_t v;
-            memcpy(&v, p + (size_t)t * 4u, sizeof(v));
+        }
+    } else if (kind == RT_VULKAN_ID_I32) {
+        for (uint32_t i = 0; i < T; ++i) {
+            int32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u);
             if (v < 0 || (uint32_t)v >= V) return false;
-        } else {
-            uint32_t v;
-            memcpy(&v, p + (size_t)t * 4u, sizeof(v));
+        }
+    } else {
+        for (uint32_t i = 0; i < T; ++i) {
+            uint32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u);
             if (v >= V) return false;
         }
     }
     return true;
+#endif
 }
 
 RtVulkanStatus rt_vulkan_embed_f32(RtVulkanCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
@@ -971,15 +979,21 @@ RtVulkanStatus rt_vulkan_q4_g32_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_
     return rt_vk_dispatch(ctx, RT_SPV_K_Q4_G32_GEMV, b, pc, rt_vk_groups(N, ctx->group_cap[0]), 1u);
 }
 
-/* Shape checks shared by rt_vulkan_sdpa_f32: fills rows = B*H*Sq and the Q/O and K/V element counts. */
+/* Shape checks shared by rt_vulkan_sdpa_f32 via freestanding Typed Alien-S. */
 static RtVulkanStatus rt_vk_sdpa_shape(uint32_t B, uint32_t H, uint32_t H_kv, uint32_t Sq, uint32_t Sk,
                                        uint32_t Sk_cap, uint32_t D, uint64_t *rows, uint64_t *qe, uint64_t *kve) {
-    if (H_kv == 0 || (H % H_kv) != 0u || Sk > Sk_cap) return RT_VULKAN_ERR_INVALID_ARG;
-    uint64_t bh = 0, bkv = 0, kvr = 0;
-    if (!rt_vk_elems(B, H, &bh) || !rt_vk_elems(bh, Sq, rows) || !rt_vk_elems(*rows, D, qe) ||
-        !rt_vk_elems(B, H_kv, &bkv) || !rt_vk_elems(bkv, Sk_cap, &kvr) || !rt_vk_elems(kvr, D, kve))
-        return RT_VULKAN_ERR_OVERFLOW;
+#ifdef RT_SPV_HAVE_GENERATED
+    uint32_t args[7] = { B, H, H_kv, Sq, Sk, Sk_cap, D };
+    uint64_t out[3] = { 0, 0, 0 };
+    int64_t rc = spv_as_vk_sdpa_shape((const uint8_t *)args, 28, (uint8_t *)out, 24);
+    if (rc != 0) return (RtVulkanStatus)rc;
+    *rows = out[0]; *qe = out[1]; *kve = out[2];
     return RT_VULKAN_OK;
+#else
+    (void)B; (void)H; (void)H_kv; (void)Sq; (void)Sk; (void)Sk_cap; (void)D;
+    (void)rows; (void)qe; (void)kve;
+    return RT_VULKAN_ERR_UNAVAILABLE;
+#endif
 }
 
 RtVulkanStatus rt_vulkan_sdpa_f32(RtVulkanCtx *ctx, uint64_t h_q, uint64_t h_k, uint64_t h_v,
@@ -1036,44 +1050,22 @@ RtVulkanStatus rt_vulkan_cast_f16_to_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_
     return rt_vk_cast_impl(ctx, RT_SPV_K_CAST_F16_F32, h_x, h_y, 2u, 4u, n);
 }
 
-/* Validates a 3D strided copy against src/dst f32 extents (exact rt_metal_copy3d_check parity + 32-bit index cap). */
+/* Validates a 3D strided copy against src/dst f32 extents via freestanding Typed Alien-S. */
 static RtVulkanStatus rt_vk_copy3d_check(const RtVulkanCopy3D *c, uint64_t src_elems, uint64_t dst_elems,
                                          uint64_t *out_total) {
     if (!c) return RT_VULKAN_ERR_INVALID_ARG;
-    if (c->n0 == 0u || c->n1 == 0u || c->n2 == 0u) {
-        *out_total = 0;
-        return RT_VULKAN_OK;
-    }
-    uint64_t n12 = 0, total = 0;
-    if (!rt_vk_elems(c->n1, c->n2, &n12) || !rt_vk_elems(c->n0, n12, &total)) return RT_VULKAN_ERR_OVERFLOW;
-    uint64_t a = 0, b = 0, last = 0;
-    if (__builtin_mul_overflow((uint64_t)(c->n0 - 1u), c->src_s0, &a) ||
-        __builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->src_s1, &b) ||
-        __builtin_add_overflow(c->src_off, a, &last) || __builtin_add_overflow(last, b, &last) ||
-        __builtin_add_overflow(last, (uint64_t)(c->n2 - 1u), &last)) {
-        return RT_VULKAN_ERR_OVERFLOW;
-    }
-    if (last > (uint64_t)RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW;
-    if (last >= src_elems) return RT_VULKAN_ERR_INVALID_ARG;
-    if (__builtin_mul_overflow((uint64_t)(c->n0 - 1u), c->dst_s0, &a) ||
-        __builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->dst_s1, &b) ||
-        __builtin_add_overflow(c->dst_off, a, &last) || __builtin_add_overflow(last, b, &last) ||
-        __builtin_add_overflow(last, (uint64_t)(c->n2 - 1u), &last)) {
-        return RT_VULKAN_ERR_OVERFLOW;
-    }
-    if (last > (uint64_t)RT_VULKAN_MAX_ELEMS) return RT_VULKAN_ERR_OVERFLOW;
-    if (last >= dst_elems) return RT_VULKAN_ERR_INVALID_ARG;
-    if (c->n1 > 1u && c->dst_s1 < (uint64_t)c->n2) return RT_VULKAN_ERR_INVALID_ARG;
-    if (c->n0 > 1u) {
-        uint64_t plane = 0;
-        if (__builtin_mul_overflow((uint64_t)(c->n1 - 1u), c->dst_s1, &plane) ||
-            __builtin_add_overflow(plane, (uint64_t)c->n2, &plane)) {
-            return RT_VULKAN_ERR_OVERFLOW;
-        }
-        if (c->dst_s0 < plane) return RT_VULKAN_ERR_INVALID_ARG;
-    }
+#ifdef RT_SPV_HAVE_GENERATED
+    uint64_t p[11] = { c->n0, c->n1, c->n2, c->src_off, c->src_s0, c->src_s1,
+                       c->dst_off, c->dst_s0, c->dst_s1, src_elems, dst_elems };
+    uint64_t total = 0;
+    int64_t rc = spv_as_vk_copy3d_check((const uint8_t *)p, 88, (uint8_t *)&total, 8);
+    if (rc != 0) return (RtVulkanStatus)rc;
     *out_total = total;
     return RT_VULKAN_OK;
+#else
+    (void)src_elems; (void)dst_elems; (void)out_total;
+    return RT_VULKAN_ERR_UNAVAILABLE;
+#endif
 }
 
 RtVulkanStatus rt_vulkan_copy_strided_f32(RtVulkanCtx *ctx, uint64_t h_src, uint64_t h_dst,

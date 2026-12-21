@@ -12,21 +12,8 @@
 #include <immintrin.h>
 #endif
 
-/* Shared error-reporting helper for distributed/CUDA runtime headers (exact strcpy + vsnprintf + return false). */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((format(printf, 5, 6)))
-#endif
-static bool rt_dist_errf(char *errcode, char *errbuf, size_t errsz,
-                         const char *code, const char *fmt, ...) {
-    if (errcode && code) strcpy(errcode, code);
-    if (errbuf && errsz > 0) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(errbuf, errsz, fmt, ap);
-        va_end(ap);
-    }
-    return false;
-}
+/* Alias onto shared -Wformat-checked rt_op_errf in rt_common.h. */
+#define rt_dist_errf rt_op_errf
 
 #define RT_MAX_DIST_GROUPS 16
 #define RT_DIST_MAGIC "AMLDIST1"
@@ -1293,17 +1280,9 @@ static bool rt_dist_group_foreign(int i) {
 }
 
 static RtDistGroup *rt_dist_get_group(int pg_id, char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_dist_group_live(pg_id)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
-        return NULL;
-    }
+    if (!rt_dist_group_live(pg_id)) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid or inactive pg_id %d", pg_id); return NULL; }
     RtDistGroup *pg = &g_dist_groups[pg_id];
-    if (pg->aborted) {
-        strcpy(errcode, "ERR_DIST_GROUP_ABORTED");
-        snprintf(errbuf, errsz, "process group %d is aborted", pg_id);
-        return NULL;
-    }
+    if (pg->aborted) { rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_GROUP_ABORTED", "process group %d is aborted", pg_id); return NULL; }
     return pg;
 }
 
