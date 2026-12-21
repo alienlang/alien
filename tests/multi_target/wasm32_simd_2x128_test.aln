@@ -454,7 +454,8 @@
          (f8 (check-vlh-nested work node))
          (f9 (check-unrolled-w256 alien js node bun work))
          (f10 (check-umulhs-tree-nodup alien js node bun work))
-         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) (fx+ f8 (fx+ f9 f10)))))))
+         (f11 (check-wasm-fma-fastpath alien js node bun work))
+         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) (fx+ (fx+ f8 f9) (fx+ f10 f11)))))))
     (print (if (fx= tot 0) "wasm32_simd_2x128_test: PASS" (cat "wasm32_simd_2x128_test: FAIL (" (str tot) " check(s))")))
     (if (fx= tot 0) 0 1)))
 
@@ -570,6 +571,120 @@
                (progn (print "[SKIP] umulhs nodup wasm32 bun run: bun not found") 0)
                (let ((r1 (sh/exec-cmd (list bun js "wasi" w1) "")))
                  (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) want)) "bun umulhs wasm32 -O2 == x86-64 -O1" (cat (vec-ref r1 1) (vec-ref r1 2)))))))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Build Alien test source exercising Dekker-Veltkamp + Knuth + Boldo-Melquiond RN-odd witnesses,
+;; cancellation, signed-zero, subnormal, slow-path boundary, axpy, and dot parity for f64 FMA/FMSUB.
+(def- wasm-fma-fastpath-src () -> str
+  (cat
+    "(def- b ((x f64)) -> any (f64->bits x))\n"
+    "(def- fmsub-k ((a f64) (b f64) (c f64)) -> f64 (f64- c (f64* a b)))\n"
+    "(def- fbip-ax ((a f64) (x f64-vec) (y !f64-vec)) -> f64-vec (f64-vec-axpy a x y))\n"
+    "(let* ((p27 (f64+ 1.0 (f64/ 1.0 134217728.0)))\n"
+    "       (m27 (f64- 1.0 (f64/ 1.0 134217728.0)))\n"
+    "       (p52 (bits->f64 4607182418800017409))\n"
+    "       (m53 (bits->f64 4607182418800017407))\n"
+    "       (nz2 (bits->f64 9223372036854775808))\n"
+    "       (sub1 (bits->f64 1))\n"
+    "       (tiny (bits->f64 157625986957967360))\n"
+    "       (huge (bits->f64 9187343239835811840))\n"
+    "       (sa (bits->f64 14334957613987397632))\n"
+    "       (nsa (bits->f64 5111585577132621824))\n"
+    "       (sb (bits->f64 4607182418833571840))\n"
+    "       (oa (bits->f64 4609434218613702658))\n"
+    "       (ob (bits->f64 4608308318706860033))\n"
+    "       (v1 (f64-vec-from-list (list 180.0 -90.0 p27 m53 0.0 1.5 -2.25 100.0)))\n"
+    "       (v2 (f64-vec-from-list (list 640.0 400.0 -1.0 p52 nz2 0.5 -0.25 1.0)))\n"
+    "       (ax (fbip-ax 0.016666666666666666 v1 (f64-vec-add v2 (f64-vec-make 8 0.0))))\n"
+    "       (ax0 (f64-vec-axpy 0.0 v1 v2))\n"
+    "       (dot (f64-vec-dot v1 v2))\n"
+    "       (w-sol-fma (b (f64-fma sa sb sub1)))\n"
+    "       (w-sol-fmsub (b (fmsub-k nsa sb sub1)))\n"
+    "       (w-op-p12 (b (f64-fma oa ob 12.0)))\n"
+    "       (w-op-sub (b (fmsub-k oa ob 12.0)))\n"
+    "       (w-op-m12 (b (f64-fma oa ob -12.0))))\n"
+    "  (print (list\n"
+    "    (b (f64-fma p52 m53 p52)) (b (f64-fma p52 p27 1.0)) (b (f64-fma p27 m27 -1.0))\n"
+    "    (b (f64-fma 1.0 (bits->f64 4368491638549381121) 1.0))\n"
+    "    (b (f64-fma 1.0 (bits->f64 13587359632018243584) 1.0))\n"
+    "    (b (f64-fma 3.0 7.0 -21.0)) (b (f64-fma nz2 1.0 nz2))\n"
+    "    (b (f64-fma 0.0 1.0 nz2)) (b (f64-fma nz2 -1.0 nz2))\n"
+    "    (b (f64-fma p52 m53 sub1)) (b (f64-fma tiny tiny 1.0))\n"
+    "    (b (f64-fma huge 1.0 (f64- 0.0 huge))) (b (fmsub-k p52 m53 p52))\n"
+    "    (b (fmsub-k p27 m27 1.0)) (b (fmsub-k 0.0 1.0 nz2)) (b (fmsub-k nz2 1.0 nz2))\n"
+    "    w-sol-fma w-sol-fmsub w-op-p12 w-op-sub w-op-m12\n"
+    "    (b (f64-vec-ref ax 0)) (b (f64-vec-ref ax 2)) (b (f64-vec-ref ax 4))\n"
+    "    (b (f64-vec-ref ax0 4)) (b dot))))\n"))
+
+;; Node script verifying presence (expect=1, frameless) or absence (expect=0) of Dekker-Veltkamp 134217729.0
+;; inside both rt_fma_soft_f64 and rt_fmsub_soft_f64 bytecode.
+(def- wasm-fma-bc-check-js () -> str
+  (cat
+    "const fs=require('fs'),b=fs.readFileSync(process.argv[1]),wantFast=process.argv[2]==='1';"
+    "const u=(buf,i)=>{let v=0,s=0;while(true){const x=buf[i++];v|=(x&127)<<s;if(!(x&128))return[v,i];s+=7;}};"
+    "let i=8,imp=0,bodies=[],names={};"
+    "while(i<b.length){const sid=b[i++];let sz;[sz,i]=u(b,i);const end=i+sz;"
+    "if(sid===2){let n,j;[n,j]=u(b,i);for(let k=0;k<n;k++){let l;[l,j]=u(b,j);j+=l;[l,j]=u(b,j);j+=l;const kd=b[j++];"
+    "if(kd===0){[,j]=u(b,j);imp++;}else if(kd===1){j++;const fl=b[j++];[,j]=u(b,j);if(fl&1)[,j]=u(b,j);}"
+    "else if(kd===2){const fl=b[j++];[,j]=u(b,j);if(fl&1)[,j]=u(b,j);}else j+=2;}}"
+    "else if(sid===10){let n,j;[n,j]=u(b,i);for(let k=0;k<n;k++){let l;[l,j]=u(b,j);bodies.push(b.subarray(j,j+l));j+=l;}}"
+    "else if(sid===0){let l,j;[l,j]=u(b,i);const cn=b.subarray(j,j+l).toString();j+=l;if(cn==='name'){while(j<end){const sb=b[j++];let ss;[ss,j]=u(b,j);const se=j+ss;if(sb===1){let cnt,k;[cnt,k]=u(b,j);for(let t=0;t<cnt;t++){let fid,fl;[fid,k]=u(b,k);[fl,k]=u(b,k);names[fid]=b.subarray(k,k+fl).toString();k+=fl;}}j=se;}}}"
+    "i=end;}"
+    "const bodyCode=(bd)=>{let p=0,nl;[nl,p]=u(bd,p);for(let k=0;k<nl;k++){[,p]=u(bd,p);p++;}return bd.subarray(p);};"
+    "const proFns=new Set();for(const[fid,nm]of Object.entries(names))if(nm.startsWith('__wasm_pro'))proFns.add(+fid);"
+    "const isFramed=(bd)=>{const c=bodyCode(bd);if(c[0]===0x23&&c[1]===0x03)return true;"
+    "let k=0;for(let n=0;n<2&&c[k]===0x41;n++){k++;while(c[k++]&128){}}if(c[k]===0x10){const[fid]=u(c,k+1);if(proFns.has(fid))return true;}return false;};"
+    "if(!isFramed(Buffer.from([1,2,0x7e,0x23,0x03,0x42,0x10,0x7d,0x24,0x03,0x0b]))){console.error('framed detector broken');process.exit(1);}"
+    "const velt=Buffer.from([0x44,0x00,0x00,0x00,0x02,0x00,0x00,0xa0,0x41]);"
+    "const fnIdx=(fn)=>{for(const[fid,nm]of Object.entries(names))if(nm===fn)return+fid;return-1;};"
+    "const coreIdx=fnIdx('rt_fmx_soft_core');if(coreIdx<0||!isFramed(bodies[coreIdx-imp])){console.error('expected framed rt_fmx_soft_core');process.exit(1);}"
+    "for(const fn of ['rt_fma_soft_f64','rt_fmsub_soft_f64']){"
+    "const idx=fnIdx(fn);if(idx<0){console.error('missing '+fn);process.exit(1);}"
+    "const bd=bodies[idx-imp],code=bodyCode(bd),hasVelt=code.indexOf(velt)>=0;"
+    "if(wantFast){if(!hasVelt){console.error('missing 134217729.0 in '+fn);process.exit(1);}"
+    "if(isFramed(bd)){console.error(fn+' must stay frameless');process.exit(1);}}"
+    "else if(hasVelt){console.error('unexpected 134217729.0 in compact/Os '+fn);process.exit(1);}}"
+    "console.log('OK:'+(wantFast?'fast':'compact'));"))
+
+;; Verify Wasm32 exact f64 FMA fast path parity, RN-odd mutant-killing witnesses, and -O2 vs -Os/compact scoping.
+(def- check-wasm-fma-fastpath ((alien str) (js str) (node str) (bun str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (jpath work "wasm_fma_fastpath.aln"))
+         (_ (write-file src (wasm-fma-fastpath-src)))
+         (rx (build-run alien src (jpath work "fma_x2") (list "-O2" "--fp-contract=fast" "--out-elf") nil))
+         (want (cdr rx))
+         (wit-sub "14334957614020952064 14334957614020952064 4624000548658479105 4621889486333149183 13845261523187924991")
+         (w1 (jpath work "fma_w2.wasm"))
+         (w2 (jpath work "fma_wns.wasm"))
+         (w3 (jpath work "fma_wos.wasm"))
+         (w4 (jpath work "fma_wcmp.wasm"))
+         (c1 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--fp-contract=fast" "--out-obj" w1) ""))
+         (c2 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--fp-contract=fast" "--wasm-no-simd" "--out-obj" w2) ""))
+         (c3 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-Os" "--fp-contract=fast" "--out-obj" w3) ""))
+         (c4 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--fp-contract=fast" "--out-obj" w4) ""))
+         (f0 (fx+ (ck (and (car rx) (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0) (fx= (vec-ref c4 0) 0))
+                    "wasm32 fma fastpath compile (-O2, no-simd, -Os, --wasm-compact)" (cat (vec-ref c1 2) (vec-ref c3 2) (vec-ref c4 2)))
+                  (ck (fx>= (string-find want wit-sub 0) 0) "x86-64 RN-odd 5 witness bit patterns exact" want)))
+         (chk-js (wasm-fma-bc-check-js))
+         (f1 (if (fx= (len node) 0)
+               (progn (print "[SKIP] wasm32 fma fastpath node run: node not found") 0)
+               (let ((r1 (sh/exec-cmd (list node js "wasi" w1) ""))
+                     (r2 (sh/exec-cmd (list node js "wasi" w2) ""))
+                     (r3 (sh/exec-cmd (list node js "wasi" w3) ""))
+                     (r4 (sh/exec-cmd (list node js "wasi" w4) ""))
+                     (i1 (sh/exec-cmd (list node "-e" chk-js w1 "1") ""))
+                     (i3 (sh/exec-cmd (list node "-e" chk-js w3 "0") ""))
+                     (i4 (sh/exec-cmd (list node "-e" chk-js w4 "0") "")))
+                 (fx+ (fx+ (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) want)) "node wasm32 fma fastpath -O2 == x86-64 -O2" (cat (vec-ref r1 1) (vec-ref r1 2)))
+                           (ck (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) want)) "node wasm32 fma fastpath --wasm-no-simd == x86-64 -O2" (cat (vec-ref r2 1) (vec-ref r2 2))))
+                      (fx+ (fx+ (ck (and (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) want)) "node wasm32 fma -Os == x86-64 -O2" (cat (vec-ref r3 1) (vec-ref r3 2)))
+                                (ck (and (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) want)) "node wasm32 fma --wasm-compact == x86-64 -O2" (cat (vec-ref r4 1) (vec-ref r4 2))))
+                           (fx+ (ck (fx= (vec-ref i1 0) 0) "wasm32 -O2 includes frameless 134217729.0 in rt_fma/fmsub_soft_f64" (cat (vec-ref i1 1) (vec-ref i1 2)))
+                                (fx+ (ck (fx= (vec-ref i3 0) 0) "wasm32 -Os omits 134217729.0 in rt_fma/fmsub_soft_f64" (cat (vec-ref i3 1) (vec-ref i3 2)))
+                                     (ck (fx= (vec-ref i4 0) 0) "wasm32 --wasm-compact omits 134217729.0 in rt_fma/fmsub_soft_f64" (cat (vec-ref i4 1) (vec-ref i4 2))))))))))
+         (f2 (if (fx= (len bun) 0)
+               (progn (print "[SKIP] wasm32 fma fastpath bun run: bun not found") 0)
+               (let ((r1 (sh/exec-cmd (list bun js "wasi" w1) "")))
+                 (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) want)) "bun wasm32 fma fastpath -O2 == x86-64 -O2" (cat (vec-ref r1 1) (vec-ref r1 2)))))))
     (fx+ f0 (fx+ f1 f2))))
 
 ;; Entry point: run suite in a user-provided or temporary scratch directory.

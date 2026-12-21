@@ -74704,6 +74704,44 @@
             (append (xa-air-rt-w1n-big-routines-lazy)
               (xa-air-rt-w1n-lazy-loop (xa-air-rt-w1n-grpc-all) 'w1n nvec nil))))))))
 
+;; Exact frameless Dekker-Veltkamp + Knuth TwoSum + Boldo-Melquiond RN-odd fast path
+;; for one Wasm32 non-compact/non-Os f64 FMA/FMSUB routine (neg=0 for FMA, 1 for FMSUB).
+(def- xa-air-rt-w1n-wasm-fma-fast-one (nm neg)
+  (let ((aa-expr (if (fx= neg 0) 'a '(bits->f64 (xor ba (shl 1 63))))))
+    (list 'routine nm '((a f64) (b f64) (c f64)) '-> '(f64) '(attrs noguard)
+      (list 'let*
+        '((ba i64 (f64->bits a)) (bb i64 (f64->bits b)) (bc i64 (f64->bits c))
+          (ea i64 (and (shr ba 52) 2047)) (eb i64 (and (shr bb 52) 2047))
+          (ec i64 (and (shr bc 52) 2047)))
+        (list 'if '(and (u<= (- ea 55) 1935) (u<= (- eb 55) 1935)
+                        (u<= (- (+ ea eb) 1135) 1905) (u<= ec 2040))
+          (list 'let*
+            (cons (list 'aa 'f64 aa-expr)
+              '((cf f64 (f 134217729.0))
+                (ta f64 (fmul cf aa)) (ah f64 (fsub ta (fsub ta aa))) (al f64 (fsub aa ah))
+                (tb f64 (fmul cf b)) (bh f64 (fsub tb (fsub tb b))) (bl f64 (fsub b bh))
+                (p f64 (fmul aa b))
+                (pe f64 (fadd (fadd (fadd (fsub (fmul ah bh) p) (fmul ah bl)) (fmul al bh)) (fmul al bl)))
+                (s f64 (fadd p c)) (v f64 (fsub s p))
+                (se f64 (fadd (fsub p (fsub s v)) (fsub c v)))
+                (tt f64 (fadd se pe)) (w f64 (fsub tt se))
+                (te f64 (fadd (fsub se (fsub tt w)) (fsub pe w)))))
+            '(if (f!= te (f 0.0))
+               (let ((tu i64 (f64->bits tt)))
+                 (if (== (and tu 1) 0)
+                   (set! tt (bits->f64 (+ tu (select (>= (xor tu (f64->bits te)) 0) 1 -1)))))))
+            '(ret (fadd s tt))))
+        (list 'if '(and (or (== (shl ba 1) 0) (== (shl bb 1) 0))
+                        (u< ea 2047) (u< eb 2047) (u< ec 2047))
+          (list 'let (list (list 'aa 'f64 aa-expr))
+            '(ret (fadd (fmul aa b) c))))
+        (list 'ret (list 'bits->f64 (list 'call "rt_fmx_soft_core" 'ba 'bb 'bc 52 neg 2)))))))
+
+;; Wasm32 non-compact/non-Os overrides for rt_fma_soft_f64 and rt_fmsub_soft_f64.
+(def xa-air-rt-w1n-wasm-fma-fast-routines ()
+  (list (xa-air-rt-w1n-wasm-fma-fast-one "rt_fma_soft_f64" 0)
+        (xa-air-rt-w1n-wasm-fma-fast-one "rt_fmsub_soft_f64" 1)))
+
 ;;; xa_air_rt_w1_num_big.aln -- M4b Wave 1 Numerics, BigInt half (BigInt core, generic arithmetic, comparisons,
 ;;; unchecked fixnum primitives and number/string conversions). Pure vanilla Stage-0 ALIEN Lisp (xa-air-rt-w1n- namespace).
 ;;; Exports:
@@ -318847,7 +318885,8 @@ zI U2 ^ !zI0 xA8w
          (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
          (o2-p (and (not (null wo)) (not (null (get wo "o2")))))
          (big-diet-p (or compact-p emb-p (and (not (null cmod)) (xa-cmod-opt-size-p cmod))))
-         (own-base1 (if big-diet-p (xa-append-fast (xa-be-wasm-diet-compact-bigint-routines) own-base) own-base))
+         (own-base1 (if big-diet-p (xa-append-fast (xa-be-wasm-diet-compact-bigint-routines) own-base)
+                      (xa-append-fast (xa-air-rt-w1n-wasm-fma-fast-routines) own-base)))
          (adapt-p (and emb-p (or (null wo) (null (get wo "gc-explicit")))))
          (imp-p (and (not (null wo)) (not (null (get wo "import-memory")))))
          (max-b (if (or (null wo) imp-p) 0 (let ((mp (get wo "max-pages"))) (fx* (if (null mp) (xa-be-wasm-max-pages) mp) 65536))))
