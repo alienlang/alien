@@ -425,19 +425,19 @@ public final class AndroidPulseFeedSmoke {
         int flags = AlienTouchHost.RELOAD_FLAG_DIFF | AlienTouchHost.RELOAD_FLAG_AUTO_MIGRATE;
         try (AlienTouchHost host = new AlienTouchHost(0, backend)) {
             mountCounter(host, counterBc, "tape");
-            HeadlessNode root = backend.getNode(backend.getRootId());
-            long label = root.children.get(0), button = root.children.get(1);
-            check(host.gestureTapeCount() == 0 && host.hotReloadReplayTape(counterBc, flags) < 0
-                && backend.simulateTap(button) && host.startGestureTape() == AM_OK, "tape start");
+            HeadlessNode root = backend.getNode(backend.getRootId()); long label = root.children.get(0), button = root.children.get(1);
+            check(host.gestureTapeCount() == 0 && host.hotReloadReplayTape(counterBc, flags) < 0 && backend.simulateTap(button)
+                && host.startGestureTape() == AM_OK && backend.simulateTap(button) && step(host.getHandle(), new byte[]{0, 1, 2}).status < 0
+                && backend.simulateTap(button) && host.gestureTapeCount() == 2 && host.startGestureTape() == AM_OK, "tape err + start");
             for (int i = 0; i < 4; i++) check(backend.simulateTap(button), "taped tap " + i);
             long ep = host.getActiveCodeEpoch();
-            check(host.gestureTapeCount() == 4 && "Count: 5".equals(backend.getNode(label).getText())
+            check(host.gestureTapeCount() == 4 && "Count: 7".equals(backend.getNode(label).getText())
                 && host.hotReloadReplayTape(counterBc, flags) == AM_OK && host.getActiveCodeEpoch() == ep + 1L
-                && "Count: 5".equals(backend.getNode(label).getText()) && host.gestureTapeCount() == 4
+                && "Count: 7".equals(backend.getNode(label).getText()) && host.gestureTapeCount() == 4
                 && backend.simulateTap(button) && host.gestureTapeCount() == 5 && host.stopGestureTape() == AM_OK
                 && backend.simulateTap(button) && host.gestureTapeCount() == 5
-                && "Count: 7".equals(backend.getNode(label).getText()) && host.hotReloadReplayTape(counterBc, flags) == AM_OK
-                && "Count: 6".equals(backend.getNode(label).getText()), "tape replay lifecycle");
+                && "Count: 9".equals(backend.getNode(label).getText()) && host.hotReloadReplayTape(counterBc, flags) == AM_OK
+                && "Count: 8".equals(backend.getNode(label).getText()), "tape replay lifecycle");
         }
         check(backend.getNodesView().isEmpty(), "tape host cleanup");
     }
