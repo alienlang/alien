@@ -1640,15 +1640,11 @@ static RtDmaChan *rt_dma_get_cp_chan(RtState *st, int pg_id, const char *verb, R
     RtDmaChan *c = &g_dma[pg_id];
     if (c->state != RT_DMA_READY || c->cp_state != RT_DMA_READY ||
         c->gen != g_dist_close_gen[pg_id] || c->st != st) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "%s: channel not prepared", verb);
-        return NULL;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "%s: channel not prepared", verb); return NULL;
     }
     if (atomic_load_explicit(&c->cp_fault, memory_order_acquire)) {
         rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_DIST_TIMEOUT");
-        snprintf(errbuf, errsz, "%s: channel faulted on prior collective", verb);
-        return NULL;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "%s: channel faulted on prior collective", verb); return NULL;
     }
     if (pg_out) *pg_out = pg;
     return c;
@@ -1900,9 +1896,7 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         uint64_t in_h = 0, out_h = 0;
         if (ntoks != 8 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) ||
             !rt_parse_u64(toks[5], &out_h) || !rt_parse_int(toks[6], &we) || !rt_parse_int(toks[7], &de)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_DMA_AG_ASYNC expects pg in_h out_h wait_eid done_eid");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_DMA_AG_ASYNC expects pg in_h out_h wait_eid done_eid"); return -1;
         }
         return rt_dma_ag_async(st, pg_id, in_h, out_h, we, de, errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -1911,9 +1905,7 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         uint64_t in_h = 0, out_h = 0;
         if (ntoks != 8 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) ||
             !rt_parse_u64(toks[5], &out_h) || !rt_parse_int(toks[6], &we) || !rt_parse_int(toks[7], &de)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_DMA_RS_ASYNC expects pg in_h out_h wait_eid done_eid");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_DMA_RS_ASYNC expects pg in_h out_h wait_eid done_eid"); return -1;
         }
         return rt_dma_rs_async(st, pg_id, in_h, out_h, we, de, errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -1925,65 +1917,39 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         if (ntoks == 9) {
             if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h) ||
                 !rt_parse_int(toks[7], &we) || !rt_parse_int(toks[8], &de)) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
-                return -1;
+                rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]"); return -1;
             }
         } else if (ntoks == 11) {
             has_slice = true;
             if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h) ||
                 !rt_parse_int(toks[7], &we) || !rt_parse_int(toks[8], &de) ||
                 !rt_parse_i64(toks[9], &elem_off) || !rt_parse_i64(toks[10], &slice_numel)) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
-                return -1;
+                rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]"); return -1;
             }
         } else {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]"); return -1;
         }
         return rt_dma_ar_async(st, pg_id, in_h, out_h, toks[6], has_slice, elem_off, slice_numel, we, de,
                                errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "SHM_DMA_SYNC") == 0) {
         int pg_id = 0;
-        if (st && st->is_cuda && st->cu.is_capturing) {
-            strcpy(errcode, "ERR_CAPTURE");
-            snprintf(errbuf, errsz, "SHM_DMA_SYNC cannot run during CUDA Graph capture");
-            return -1;
-        }
-        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id) || pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_DMA_SYNC expects pg_id");
-            return -1;
-        }
+        if (st && st->is_cuda && st->cu.is_capturing) { rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "SHM_DMA_SYNC cannot run during CUDA Graph capture"); return -1; }
+        if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id) || pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_DMA_SYNC expects pg_id"); return -1; }
         if ((g_dma[pg_id].st && g_dma[pg_id].st != st) ||
             (g_dist_groups[pg_id].active && g_dist_groups[pg_id].owner && g_dist_groups[pg_id].owner != st)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "SHM_DMA_SYNC: pg_id %d belongs to another session", pg_id);
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "SHM_DMA_SYNC: pg_id %d belongs to another session", pg_id); return -1;
         }
-        if (!rt_dma_sync_chan(st, &g_dma[pg_id])) {
-            strcpy(errcode, "ERR_DIST_TIMEOUT");
-            snprintf(errbuf, errsz, "SHM_DMA_SYNC detected peer fault or CUDA stream error");
-            return -1;
-        }
+        if (!rt_dma_sync_chan(st, &g_dma[pg_id])) { rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "SHM_DMA_SYNC detected peer fault or CUDA stream error"); return -1; }
         return 1;
     }
-    if (strncmp(verb, "SHM_CP_", 7) == 0 && st && st->is_cuda && st->cu.is_capturing) {
-        strcpy(errcode, "ERR_CAPTURE");
-        snprintf(errbuf, errsz, "%s cannot run during CUDA Graph capture", verb);
-        return -1;
-    }
+    if (strncmp(verb, "SHM_CP_", 7) == 0 && st && st->is_cuda && st->cu.is_capturing) { rt_op_errf(errcode, errbuf, errsz, "ERR_CAPTURE", "%s cannot run during CUDA Graph capture", verb); return -1; }
     if (strcmp(verb, "SHM_CP_PREPARE") == 0) {
         int pg_id = 0, ready = 0;
         uint64_t kv_b = 0, dkv_b = 0;
         if (ntoks != 6 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &kv_b) ||
             !rt_parse_u64(toks[5], &dkv_b)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_PREPARE expects pg kv_bytes dkv_bytes");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_PREPARE expects pg kv_bytes dkv_bytes"); return -1;
         }
         if (!rt_dma_cp_prepare(st, pg_id, (size_t)kv_b, (size_t)dkv_b, &ready, errcode, errbuf, errsz)) return -1;
         snprintf(payload, payload_sz, "%d", ready);
@@ -1995,16 +1961,10 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         if (ntoks < 9 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &slot) ||
             !rt_parse_int(toks[5], &we) || !rt_parse_int(toks[6], &de) || !rt_parse_int(toks[7], &n) ||
             n < 1 || n > 4 || ntoks != 8 + n) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_KV_PUT expects pg slot wait_eid done_eid n h0 ...");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_KV_PUT expects pg slot wait_eid done_eid n h0 ..."); return -1;
         }
         for (int i = 0; i < n; ++i) {
-            if (!rt_parse_u64(toks[8 + i], &hs[i])) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "SHM_CP_KV_PUT bad handle");
-                return -1;
-            }
+            if (!rt_parse_u64(toks[8 + i], &hs[i])) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_KV_PUT bad handle"); return -1; }
         }
         return rt_dma_cp_kv_put(st, pg_id, slot, we, de, n, hs, errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -2014,26 +1974,16 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         if (ntoks < 10 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &src) ||
             !rt_parse_int(toks[5], &slot) || !rt_parse_int(toks[6], &we) || !rt_parse_int(toks[7], &de) ||
             !rt_parse_int(toks[8], &n) || n < 1 || n > 4 || ntoks != 9 + n) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_KV_GET expects pg src slot wait_eid done_eid n h0 ...");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_KV_GET expects pg src slot wait_eid done_eid n h0 ..."); return -1;
         }
         for (int i = 0; i < n; ++i) {
-            if (!rt_parse_u64(toks[9 + i], &hs[i])) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "SHM_CP_KV_GET bad handle");
-                return -1;
-            }
+            if (!rt_parse_u64(toks[9 + i], &hs[i])) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_KV_GET bad handle"); return -1; }
         }
         return rt_dma_cp_kv_get(st, pg_id, src, slot, we, de, n, hs, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "SHM_CP_KV_DONE") == 0) {
         int pg_id = 0, slot = 0;
-        if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &slot)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_KV_DONE expects pg slot");
-            return -1;
-        }
+        if (ntoks != 5 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &slot)) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_KV_DONE expects pg slot"); return -1; }
         return rt_dma_cp_kv_done(st, pg_id, slot, errcode, errbuf, errsz) ? 1 : -1;
     }
     if (strcmp(verb, "SHM_CP_DKV_START") == 0) {
@@ -2041,9 +1991,7 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         uint64_t ue = 0;
         if (ntoks != 6 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &ns) ||
             !rt_parse_u64(toks[5], &ue)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_DKV_START expects pg n_steps unit_elems");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_DKV_START expects pg n_steps unit_elems"); return -1;
         }
         return rt_dma_cp_dkv_start(st, pg_id, ns, (size_t)ue, errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -2053,16 +2001,10 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         if (ntoks < 10 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &dst) ||
             !rt_parse_int(toks[5], &step) || !rt_parse_int(toks[6], &we) || !rt_parse_int(toks[7], &de) ||
             !rt_parse_int(toks[8], &n) || (n != 2 && n != 4) || ntoks != 9 + n) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_DKV_PUT expects pg dst step wait_eid done_eid n h0 ...");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_DKV_PUT expects pg dst step wait_eid done_eid n h0 ..."); return -1;
         }
         for (int i = 0; i < n; ++i) {
-            if (!rt_parse_u64(toks[9 + i], &hs[i])) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "SHM_CP_DKV_PUT bad handle");
-                return -1;
-            }
+            if (!rt_parse_u64(toks[9 + i], &hs[i])) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_DKV_PUT bad handle"); return -1; }
         }
         return rt_dma_cp_dkv_put(st, pg_id, dst, step, we, de, n, hs, errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -2072,16 +2014,10 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         if (ntoks < 8 || !rt_parse_int(toks[3], &pg_id) || !rt_parse_int(toks[4], &we) ||
             !rt_parse_int(toks[5], &de) || !rt_parse_int(toks[6], &n) ||
             (n != 2 && n != 4) || ntoks != 7 + n) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SHM_CP_DKV_GET expects pg wait_eid done_eid n h0 ...");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_DKV_GET expects pg wait_eid done_eid n h0 ..."); return -1;
         }
         for (int i = 0; i < n; ++i) {
-            if (!rt_parse_u64(toks[7 + i], &hs[i])) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, errsz, "SHM_CP_DKV_GET bad handle");
-                return -1;
-            }
+            if (!rt_parse_u64(toks[7 + i], &hs[i])) { rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "SHM_CP_DKV_GET bad handle"); return -1; }
         }
         return rt_dma_cp_dkv_get(st, pg_id, we, de, n, hs, errcode, errbuf, errsz) ? 1 : -1;
     }
@@ -3229,27 +3165,17 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
 
     if (__atomic_load_n(&rt_dma_cap_ctl(c)->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
         if (!st->cu.is_capturing) rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_DIST_TIMEOUT");
-        snprintf(errbuf, errsz, "SHM DMA cap channel faulted on prior collective");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "SHM DMA cap channel faulted on prior collective"); return -1;
     }
 
     /* Serialize concurrent eager streams / graph replays via ev_done, AND serialize intra-capture
      * same-group collectives across independent graph branches via ev_cap_order. */
     if (st->cu.is_capturing) {
         if (c->cap_has_prev && c->ev_cap_order) {
-            if (st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "SHM DMA cap ev_cap_order stream wait failed");
-                return -1;
-            }
+            if (st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_cap_order stream wait failed"); return -1; }
         }
     } else if (c->has_ev_done && c->ev_done) {
-        if (st->cu.cuStreamWaitEvent(stream, c->ev_done, 0u) != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "SHM DMA cap ev_done stream wait failed");
-            return -1;
-        }
+        if (st->cu.cuStreamWaitEvent(stream, c->ev_done, 0u) != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_done stream wait failed"); return -1; }
     }
 
     int64_t tmo_ms = (pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 60000;
@@ -3287,26 +3213,18 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
     }
     if (!ok) {
         __atomic_store_n(&rt_dma_cap_ctl(c)->abort_flag, 1u, __ATOMIC_RELEASE);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "SHM DMA cap collective kind=%d failed", kind);
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap collective kind=%d failed", kind); return -1;
     }
     if (st->cu.is_capturing) {
         if (c->ev_cap_order) {
-            if (st->cu.cuEventRecord(c->ev_cap_order, stream) != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "SHM DMA cap ev_cap_order event record failed");
-                return -1;
-            }
+            if (st->cu.cuEventRecord(c->ev_cap_order, stream) != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_cap_order event record failed"); return -1; }
             c->cap_has_prev = true;
         }
         rt_dma_cap_graph_note(st, pg->pg_id, c->dma_gen);
     } else if (c->ev_done) {
         if (st->cu.cuEventRecord(c->ev_done, stream) != CUDA_SUCCESS) {
             st->poisoned = true;
-            strcpy(errcode, "ERR_SESSION_POISONED");
-            snprintf(errbuf, errsz, "SHM DMA cap ev_done event record failed");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "SHM DMA cap ev_done event record failed"); return -1;
         }
         c->has_ev_done = true;
     }
@@ -3337,24 +3255,14 @@ static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in,
 
     if (__atomic_load_n(&rt_dma_cap_ctl(c)->abort_flag, __ATOMIC_ACQUIRE) != 0u) {
         if (!st->cu.is_capturing) rt_dist_abort_group(pg);
-        strcpy(errcode, "ERR_DIST_TIMEOUT");
-        snprintf(errbuf, errsz, "SHM DMA cap channel faulted on prior collective");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_TIMEOUT", "SHM DMA cap channel faulted on prior collective"); return -1;
     }
     if (st->cu.is_capturing) {
         if (c->cap_has_prev && c->ev_cap_order) {
-            if (st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "SHM DMA cap ev_cap_order stream wait failed");
-                return -1;
-            }
+            if (st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_cap_order stream wait failed"); return -1; }
         }
     } else if (c->has_ev_done && c->ev_done) {
-        if (st->cu.cuStreamWaitEvent(stream, c->ev_done, 0u) != CUDA_SUCCESS) {
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "SHM DMA cap ev_done stream wait failed");
-            return -1;
-        }
+        if (st->cu.cuStreamWaitEvent(stream, c->ev_done, 0u) != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_done stream wait failed"); return -1; }
     }
 
     int64_t tmo_ms = (pg->timeout_ms > 0) ? (int64_t)pg->timeout_ms : 60000;
@@ -3363,26 +3271,18 @@ static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in,
     if (!rt_dma_cap_launch_zc_ar_rmsnorm(st, c, in->dev_ptr, res_p, weight->dev_ptr, out->dev_ptr,
                                          rows, cols, eps, tmo_ns, stream)) {
         __atomic_store_n(&rt_dma_cap_ctl(c)->abort_flag, 1u, __ATOMIC_RELEASE);
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "SHM DMA cap fused AllReduce+RMSNorm launch failed");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap fused AllReduce+RMSNorm launch failed"); return -1;
     }
     if (st->cu.is_capturing) {
         if (c->ev_cap_order) {
-            if (st->cu.cuEventRecord(c->ev_cap_order, stream) != CUDA_SUCCESS) {
-                strcpy(errcode, "ERR_CUDA");
-                snprintf(errbuf, errsz, "SHM DMA cap ev_cap_order event record failed");
-                return -1;
-            }
+            if (st->cu.cuEventRecord(c->ev_cap_order, stream) != CUDA_SUCCESS) { rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "SHM DMA cap ev_cap_order event record failed"); return -1; }
             c->cap_has_prev = true;
         }
         rt_dma_cap_graph_note(st, pg->pg_id, c->dma_gen);
     } else if (c->ev_done) {
         if (st->cu.cuEventRecord(c->ev_done, stream) != CUDA_SUCCESS) {
             st->poisoned = true;
-            strcpy(errcode, "ERR_SESSION_POISONED");
-            snprintf(errbuf, errsz, "SHM DMA cap ev_done event record failed");
-            return -1;
+            rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "SHM DMA cap ev_done event record failed"); return -1;
         }
         c->has_ev_done = true;
     }

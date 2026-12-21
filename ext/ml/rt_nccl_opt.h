@@ -363,11 +363,7 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
                                   int n, RtSlot *const *ins, RtSlot *const *outs, RtDtype dt, ncclDataType_t ndt,
                                   int64_t flat_numel, size_t pad_bytes, int32_t meta3,
                                   char *errcode, char *errbuf, size_t errsz) {
-    if (!ins[0]->is_cuda) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "graph-captured DIST_ALLREDUCE_MULTI needs CUDA tensors");
-        return false;
-    }
+    if (!ins[0]->is_cuda) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "graph-captured DIST_ALLREDUCE_MULTI needs CUDA tensors");
     int gid = st->cu.capturing_gid;
     unsigned int nd = 0;
     size_t max_bytes = 0;
@@ -385,11 +381,7 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
      * pool size class so the block can be pooled once the graph is gone. */
     CUdeviceptr base = 0;
     size_t block_alloc = block > 0 ? rt_cuda_align_alloc(block) : 0;
-    if (block > 0 && (rt_cuda_mem_alloc_cap_safe(st, &base, block_alloc) != CUDA_SUCCESS || !base)) {
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        snprintf(errbuf, errsz, "graph-owned DIST_ALLREDUCE_MULTI staging (%zu bytes) allocation failed", block);
-        return false;
-    }
+    if (block > 0 && (rt_cuda_mem_alloc_cap_safe(st, &base, block_alloc) != CUDA_SUCCESS || !base)) return rt_op_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "graph-owned DIST_ALLREDUCE_MULTI staging (%zu bytes) allocation failed", block);
     CUdeviceptr fbase = base + (CUdeviceptr)table_round;
     unsigned int gx = 1u;
     if (use_kernel) {
@@ -418,9 +410,7 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
             if (up == 0) {
                 (void)rt_cgraph_pin(st, gid, base, block_alloc);
             }
-            strcpy(errcode, "ERR_CUDA");
-            snprintf(errbuf, errsz, "uploading the graph-owned DIST_ALLREDUCE_MULTI descriptor table failed");
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "uploading the graph-owned DIST_ALLREDUCE_MULTI descriptor table failed");
         }
         size_t per_block = (size_t)RT_NCCL_PACK_THREADS * RT_NCCL_PACK_ALIGN;
         size_t g = (max_bytes + per_block - 1u) / per_block;
@@ -435,11 +425,7 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
         (void)rt_cgraph_pin(st, gid, base, block_alloc);
     }
     CUevent pre = NULL, post = NULL;
-    if (!rt_dg_new_marks(st, dg, &pre, &post)) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "could not create the replay marks of a graph-captured collective");
-        return false;
-    }
+    if (!rt_dg_new_marks(st, dg, &pre, &post)) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "could not create the replay marks of a graph-captured collective");
     CUstream s = st->cu.stream;
     uint8_t *fptr = (uint8_t *)(uintptr_t)fbase;
     bool ok = rt_dg_mark(pre, s);
@@ -467,9 +453,7 @@ static bool rt_nccl_multi_capture(RtState *st, RtDistGraph *dg, RtDistGroup *pg,
     ok = ok && rt_dg_mark(post, s);
     if (!ok) {
         /* Nothing ran (capture only): the group stays healthy; the block goes with the discarded graph. */
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "enqueueing the fused multi all-reduce into the CUDA Graph capture failed");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "enqueueing the fused multi all-reduce into the CUDA Graph capture failed");
     }
     uint64_t sh = 1469598103934665603ULL;
     for (int i = 0; i < n; ++i) {
@@ -513,87 +497,49 @@ static bool rt_nccl_allreduce_multi(RtState *st, int pg_id, int64_t seq, const c
     RtDistGroup *pg = cap ? rt_dg_capture_prologue(st, pg_id, "DIST_ALLREDUCE_MULTI", &dg, errcode, errbuf, errsz)
                           : rt_dist_get_group(pg_id, errcode, errbuf, errsz);
     if (!pg) return false;
-    if (!pg->is_nccl || !pg->nccl_comm) {
-        strcpy(errcode, "ERR_UNSUPPORTED");
-        snprintf(errbuf, errsz, "DIST_ALLREDUCE_MULTI requires a live nccl process group");
-        return false;
-    }
+    if (!pg->is_nccl || !pg->nccl_comm) return rt_op_errf(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "DIST_ALLREDUCE_MULTI requires a live nccl process group");
     int red_op = -1;
     ncclRedOp_t nop = ncclSum;
     if (strcmp(op_str, "sum") == 0) { red_op = 0; nop = ncclSum; }
     else if (strcmp(op_str, "mean") == 0) { red_op = 1; nop = ncclAvg; }
     else if (strcmp(op_str, "max") == 0) { red_op = 2; nop = ncclMax; }
     else {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported allreduce op: %s", op_str);
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported allreduce op: %s", op_str);
     }
-    if (n < 1 || n > RT_NCCL_MULTI_MAX) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "tensor count %d out of range 1..%d", n, RT_NCCL_MULTI_MAX);
-        return false;
-    }
+    if (n < 1 || n > RT_NCCL_MULTI_MAX) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "tensor count %d out of range 1..%d", n, RT_NCCL_MULTI_MAX);
     RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
-    if (!ds) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "DIST_ALLREDUCE_MULTI scratch allocation failed");
-        return false;
-    }
+    if (!ds) return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "DIST_ALLREDUCE_MULTI scratch allocation failed");
     RtSlot **ins = ds->nccl_ins;
     RtSlot **outs = ds->nccl_outs;
     int64_t total = 0;
     for (int i = 0; i < n; ++i) {
         ins[i] = rt_lookup_handle(st, in_hs[i]);
         outs[i] = out_hs ? rt_lookup_handle(st, out_hs[i]) : ins[i];
-        if (!ins[i] || !outs[i]) {
-            strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "stale handle at multi index %d", i);
-            return false;
-        }
+        if (!ins[i] || !outs[i]) return rt_op_errf(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle at multi index %d", i);
         if (ins[i]->dtype != ins[0]->dtype || outs[i]->dtype != ins[0]->dtype || outs[i]->numel != ins[i]->numel ||
             ins[i]->is_cuda != ins[0]->is_cuda || outs[i]->is_cuda != ins[0]->is_cuda) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "multi index %d: every input/output must share one dtype, device and numel pairing", i);
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "multi index %d: every input/output must share one dtype, device and numel pairing", i);
         }
-        if (__builtin_add_overflow(total, ins[i]->numel, &total)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "total numel overflow");
-            return false;
-        }
+        if (__builtin_add_overflow(total, ins[i]->numel, &total)) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "total numel overflow");
     }
     /* Distinct destinations: two results written to one tensor would race on unpack. */
     for (int i = 0; i < n; ++i) {
         for (int j = i + 1; j < n; ++j) {
-            if (outs[i] == outs[j]) {
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "multi destinations %d and %d alias the same tensor", i, j);
-                return false;
-            }
+            if (outs[i] == outs[j]) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "multi destinations %d and %d alias the same tensor", i, j);
         }
     }
     RtDtype dt = ins[0]->dtype;
     ncclDataType_t ndt;
-    if (!rt_dtype_to_nccl(dt, &ndt)) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported NCCL dtype");
-        return false;
-    }
+    if (!rt_dtype_to_nccl(dt, &ndt)) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported NCCL dtype");
     size_t es = rt_dtype_size(dt);
-    if (es == 0 || RT_NCCL_PACK_ALIGN % es != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "unsupported element size %zu", es);
-        return false;
-    }
+    if (es == 0 || RT_NCCL_PACK_ALIGN % es != 0) return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "unsupported element size %zu", es);
     /* Flat layout: tensor i at a 16-byte aligned offset (a pure function of the sizes, so every rank
      * agrees). total is the user numel; flat_numel includes the padding. */
     size_t pad_bytes = 0;
     for (int i = 0; i < n; ++i) {
         if (__builtin_add_overflow(pad_bytes, rt_nccl_pack_round(ins[i]->nbytes), &pad_bytes) ||
             pad_bytes > RT_MAX_SLOT_BYTES) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "fused buffer too large");
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "fused buffer too large");
         }
     }
     int64_t flat_numel = (int64_t)(pad_bytes / es);
@@ -690,9 +636,7 @@ static bool rt_nccl_allreduce_multi(RtState *st, int pg_id, int64_t seq, const c
         CUresult sr = st->poisoned ? CUDA_SUCCESS : rt_cuda_sync(st);
         if (sr != CUDA_SUCCESS && sr != RT_CUDA_ERR_DIST_TIMEOUT) st->poisoned = true; /* bounded join: drained (R-5) */
         rt_free_slot_idx(st, fslot);
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "fused multi all-reduce launch failed");
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_NCCL", "fused multi all-reduce launch failed");
     }
     bool waited = dist_nccl_wait(st, pg, "fused multi all-reduce", errcode, errbuf, errsz);
     rt_free_slot_idx(st, fslot); /* stream-ordered: later users of the block queue behind the unpack */
@@ -722,21 +666,11 @@ RT_NOINLINE static int rt_nccl_opt_try_dispatch(RtState *st, const char *verb, c
     int64_t seq = 0;
     if ((ntoks != 8 && ntoks != 9) || !rt_parse_int(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq) ||
         !rt_parse_int(toks[6], &n)) {
-        strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "DIST_ALLREDUCE_MULTI expects pg seq op n in_csv [out_csv]");
-        return -1;
+        rt_op_errf(errcode, errbuf, errsz, "ERR_PARSE", "DIST_ALLREDUCE_MULTI expects pg seq op n in_csv [out_csv]"); return -1;
     }
-    if (n < 1 || n > RT_NCCL_MULTI_MAX) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "tensor count %d out of range 1..%d", n, RT_NCCL_MULTI_MAX);
-        return -1;
-    }
+    if (n < 1 || n > RT_NCCL_MULTI_MAX) { rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "tensor count %d out of range 1..%d", n, RT_NCCL_MULTI_MAX); return -1; }
     RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
-    if (!ds) {
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "DIST_ALLREDUCE_MULTI scratch allocation failed");
-        return -1;
-    }
+    if (!ds) { rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "DIST_ALLREDUCE_MULTI scratch allocation failed"); return -1; }
     uint64_t *in_hs = ds->nccl_in_hs;
     uint64_t *out_hs = ds->nccl_out_hs;
     if (!rt_streams_parse_handle_list(toks, ntoks, 7, n, true, in_hs, errcode, errbuf, errsz)) return -1;
