@@ -1489,10 +1489,20 @@
                 (not (assign-valid? (framerec-assign fr) channels))
                 (and (fx>= fe 0) (or (fx< fe (fx+ (fx+ off hl) 2)) (fx> fe slen)))
                 (fx< smp first) (fx> (fx- smp first) (fx/ out-len channels))
+                (fx< (fx- smp first) 0)
                 (fx> bs (fx- (fx/ out-len channels) (fx- smp first)))
                 (and (fx< fe 0) (fx<= out-len 0)))
           nil
           (recs-valid? s (cdr recs) channels first out-len)))))
+
+  ;; True when frame records are non-overlapping and in non-decreasing sample order from first.
+  (def- recs-nonoverlap? ((recs (list FrameRec)) (first i64) (min-off i64)) -> bool
+    (if (null recs)
+      t
+      (let* ((fr (car recs)) (off (fx- (framerec-sample fr) first)))
+        (if (fx< off min-off)
+          nil
+          (recs-nonoverlap? (cdr recs) first (fx+ off (framerec-bs fr)))))))
 
   ;; Decodes frames recs of s into out while folding L2-hot stereo frames (nb = 2) into MD5 immediately;
   ;; returns (cons Dres (cons md5-ctx lanes-absorbed)) so the caller finishes any unabsorbed tail lanes.
@@ -1503,7 +1513,7 @@
         (cons (DErr "flac: invalid frame record bounds") (cons (fc/md5-new) 0))
         (let* ((cap (let ((m (max-bs recs 0))) (if (fx<= m 4096) 4108 (fx+ m 12))))
                (luts (if (fx>= (len recs) 4) (build-rice-luts) (vec))))
-          (if (and (fx= channels 2) (fx= nb 2))
+          (if (and (fx= channels 2) (fx= nb 2) (recs-nonoverlap? recs first 0))
             (run-frames-stereo (make-dctx s channels first luts) recs out n (i64-vec-make (fx+ (fx* 2 cap) 2) 0)
                                (i64-vec-make cap 0) cap t nb (fc/md5-new) 0)
             (cons (run-frames (make-dctx s channels first luts) recs out n
