@@ -252,21 +252,11 @@
              (lb (fxor (fxshr le 9) (fxshl lex (fxand (fxshr le 5) 15)))))
         (build-emit-luts! (i32-vec-set w (fx+ 12800 (fxand k 255)) (fxor (fxshl lb 5) (fxand le 31))) (fx+ k 1)))))
 
-  ;; Appends framing suffix (Adler-32 or gzip trailer) onto an encoder !u8-vec and updates its trailer header.
-  (def- append-suffix-u8! ((out !u8-vec) (suffix str)) -> !u8-vec
-    (let ((sl (len suffix)))
-      (if (fx= sl 0) out
-        (let* ((op (h/u8-written out)) (bb (h/u8-next-bb out)) (bc (h/u8-next-bc out))
-               ((o1 !u8-vec) (h/ensure-u8-pad! out op sl 12))
-               ((o2 !u8-vec) (u8-vec-copy-str o1 op suffix)))
-          (h/u8-put-hdr! o2 (fx+ op sl) bb bc)))))
+  ;; Routes framing suffix append to shared deflate_huff helper.
+  (defmacro append-suffix-u8! (out suffix) `(h/append-suffix-u8! ,out ,suffix))
 
-  ;; Appends suffix to final chunk !u8-vec out, freezes via zero-copy FBIP tvec->str, and joins any prior chunks.
-  (def- finish-u8-chunks ((out !u8-vec) (chunks (list str)) (suffix str)) -> str
-    (let* (((o1 !u8-vec) (append-suffix-u8! out suffix))
-           (wr (h/u8-written o1))
-           (tail (h/tvec->str o1 wr)))
-      (if (null chunks) tail (bytes-concat (reverse (cons tail chunks))))))
+  ;; Routes chunk finalization to shared deflate_huff helper.
+  (defmacro finish-u8-chunks (out chunks suffix) `(h/finish-u8-chunks ,out ,chunks ,suffix))
 
   ;; Emits trailing literals over the final < 32 bytes into w[4608..] in unified format.
   (def- scan-train-tail ((s str) (n i64) (w !i32-vec) (i i64) (ns i64)) -> !i32-vec
