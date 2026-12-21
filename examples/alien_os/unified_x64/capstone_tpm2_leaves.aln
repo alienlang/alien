@@ -20,14 +20,17 @@
     (def ktpm2_crb_reg_op ((regs (slice u8 mut)) (op i64) (off i64) (arg i64)) -> i64
       (if (< (len regs) 4096) (return -1))
       (if (= op 0)
-        (return (bit-and (mmio-load-u32 regs off) arg)))
+        (if (or (!= (bit-and off 3) 0) (u> off 4092)) (return -1)
+          (return (bit-and (mmio-load-u32 regs off) arg))))
       (if (= op 1)
-        (progn
-          (fence-rel)
-          (mmio-put-u32! regs off arg)
-          (return 0)))
+        (if (or (!= (bit-and off 3) 0) (u> off 4092) (u> arg 4294967295)) (return -1)
+          (progn
+            (fence-rel)
+            (mmio-put-u32! regs off arg)
+            (return 0))))
       (if (= op 2)
-        (return (mmio-load-u8 regs off)))
+        (if (u> off 4095) (return -1)
+          (return (mmio-load-u8 regs off))))
       (return -1))
 
     ;; Streams cmd[0..len(cmd)) into CRB data buffer at 0x80 via 64-bit MMIO and triggers CTRL_START (0x4c).
@@ -62,7 +65,7 @@
               (let ((qi i64 (mmio-load-u64 regs (+ 128 (shl i 3)))))
                 (set! _ (call-leaf ktpm_leaf_qword_unpack rsp (shl i 3) rlen qi)))
               (set! i (+ i 1))))
-          (set! _ (call-leaf ktpm2_crb_scrub regs rlen))
+          (set! _ (call-leaf ktpm2_crb_scrub regs (if (> cmd_len rlen) cmd_len rlen)))
           (return rlen))))))
 
 ;; Shared HMAC command emitter, Unseal/SVN-inc FSMs, and Fresh NV I/O state machine.
@@ -261,7 +264,7 @@
           (if (= step 3)
             (let ((rc i64 0) (wr i64 (if (and (= in_rb 0) (!= (load-u32 fctx 176) 0)) 1 0)))
               (if (= rlen 4294967295)
-                (set! rc -119)
+                (progn (put-u32! fctx 168 0) (set! rc -119))
                 (progn
                   (put-u32! fctx 4 0) (put-u32! fctx 8 rlen) (put-u32! fctx 12 0)
                   (let ((vrc i64 (call-leaf ktpm_leaf_verify_rsp_hmac io fctx sc)))
