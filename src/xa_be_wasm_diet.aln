@@ -1156,7 +1156,7 @@
              "(let ((alt_s i64 (tc-load old-alt-start)) (alt_e i64 (tc-load old-alt-end))) (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s)) (if (and (!= ns 0) (u> (- alt_e alt_s) nsz)) (progn (sys-void munmap ns (- ne ns)) (set! ns alt_s) (set! ne alt_e) (tc-store nursery-start alt_s) (tc-store nursery-end alt_e) (tc-store nursery-size (- alt_e alt_s))) (sys-void munmap alt_s (- alt_e alt_s)))) (tc-store old-alt-start 0) (tc-store old-alt-end 0)) "))
          (sw1 (if uses-syms "(call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne os oe 1) " ""))
          (sa1 (if uses-arena "(call-void \"rt_w1s_sync_arenas\" tc ns)" "(progn)"))
-         (oom-m (if oom-surv-p "(tc-store is-major 1) " ""))
+         (oom-m (if oom-surv-p "(if (and (> maj_req 0) (!= os 0) (== (tc-load remset-buf) 0)) (tc-store is-major 1)) " ""))
          (pj (if peak-p
                (cat "(let ((tl i64 " (if cmem-p "live_o" "(+ live_o (load i64 (i64->ptr (+ tc 69992)) 0))")
                     ") (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl))) ")
@@ -1164,11 +1164,11 @@
     (xa-std-parse-lisp
       (if (not emb-p)
         (cat
-          "(let* ((old_used i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0)) (copy_sz i64 (+ old_used used_n)) (extra_need i64 (if (> maj_req 1) maj_req 0)) (min_sz i64 (and (+ (+ (+ copy_sz extra_need) 4096) 4095) -4096)) (s0 i64 (+ (tc-load semi-size) nsz)) (new_sz i64 (if (u< s0 65536) 65536 s0)) (new_old i64 0)) (while (and (u< new_sz min_sz) (u< new_sz 1073741824)) (set! new_sz (shl new_sz 1))) (if (u< new_sz min_sz) (set! new_sz min_sz)) (if (and (> extra_need 0) (u> new_sz (+ min_sz nsz))) (set! new_sz (and (+ (+ min_sz nsz) 4095) -4096))) (set! new_old (sys mmap 0 new_sz 3 34 -1 0)) (if (and (or (<= new_old 0) (u> new_old -4096)) (u< min_sz new_sz)) (progn (set! new_sz min_sz) (set! new_old (sys mmap 0 new_sz 3 34 -1 0)))) (if (or (<= new_old 0) (u> new_old -4096)) (progn "
+          "(let* ((old_used i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0)) (copy_sz i64 (+ old_used used_n)) (extra_need i64 (if (> maj_req 1) maj_req 0)) (min_sz i64 (and (+ (+ (+ copy_sz extra_need) 4096) 4095) -4096)) (s0 i64 (+ (tc-load semi-size) nsz)) (new_sz i64 (if (u< s0 65536) 65536 s0)) (new_old i64 0)) (while (and (u< new_sz min_sz) (u< new_sz 1073741824)) (set! new_sz (shl new_sz 1))) (if (u< new_sz min_sz) (set! new_sz min_sz)) (if (and (> extra_need 0) (u> new_sz (+ min_sz nsz))) (set! new_sz (and (+ (+ min_sz nsz) 4095) -4096))) (set! new_old (sys mmap 0 new_sz 3 34 -1 0)) (if (and (<= new_old 0) (u< min_sz new_sz)) (progn (set! new_sz min_sz) (set! new_old (sys mmap 0 new_sz 3 34 -1 0)))) (if (<= new_old 0) (progn "
           oom-m
-          "(call-void \"rt_gc_oom\") (ret))) (let* ((tmp ptr (alloca 8)) (to_slot i64 (ptr->i64 tmp)) (nsz_cur i64 (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0)) (osz_cur i64 (if (and (!= os 0) (u> oe os)) (- oe os) 0))) (store i64 tmp 0 new_old) (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne os oe to_slot 1 0) (let* ((final_to i64 (call \"rt_w1s_gc_scan_major_loop\" new_old (load i64 tmp 0) ns nsz_cur os osz_cur)) (live_o i64 (- final_to new_old)) (s_need i64 (shl live_o 1)) (s_cur i64 (if (u< nsz 65536) 65536 nsz))) "
+          "(call-void \"rt_gc_oom\") (ret))) (let* ((tmp ptr (alloca 8)) (to_slot i64 (ptr->i64 tmp)) (nsz_cur i64 (if (u> ne ns) (- ne ns) 0)) (osz_cur i64 (if (u> oe os) (- oe os) 0))) (store i64 tmp 0 new_old) (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne os oe to_slot 1 0) (let* ((final_to i64 (call \"rt_w1s_gc_scan_major_loop\" new_old (load i64 tmp 0) ns nsz_cur os osz_cur)) (live_o i64 (- final_to new_old)) (s_need i64 (shl live_o 1)) (s_cur i64 (if (u< nsz 65536) 65536 nsz))) "
           sw1
-          "(if (and (!= os 0) (u> oe os)) (sys-void munmap os (- oe os))) (tc-store old-start new_old) (tc-store old-end (+ new_old new_sz)) (tc-store old-bump final_to) (while (and (u<= s_cur s_need) (u< s_cur 1073741824)) (set! s_cur (shl s_cur 1))) (tc-store semi-size s_cur) (tc-store gc-bytes-live live_o) "
+          "(if (u> oe os) (sys-void munmap os (- oe os))) (tc-store old-start new_old) (tc-store old-end (+ new_old new_sz)) (tc-store old-bump final_to) (while (and (u<= s_cur s_need) (u< s_cur 1073741824)) (set! s_cur (shl s_cur 1))) (tc-store semi-size s_cur) (tc-store gc-bytes-live live_o) "
           pj
           "(tc-store remset-count 0) (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1)) "
           alt-swap
@@ -1201,7 +1201,9 @@
                      "(let ((alt_s i64 (tc-load old-alt-start)) (alt_e i64 (tc-load old-alt-end))) (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s)) (progn (if (u> (- alt_e alt_s) nsz) (progn (sys-void munmap ns (- ne ns)) (set! ns alt_s) (set! ne alt_e) (tc-store nursery-start alt_s) (tc-store nursery-end alt_e) (tc-store nursery-size (- alt_e alt_s))) (sys-void munmap alt_s (- alt_e alt_s))) (tc-store old-alt-start 0) (tc-store old-alt-end 0))))")))
         (init-ns0 (if emb-p nil
                     (xa-std-parse-lisp
-                      "(if (and (== os 0) (== ns 0)) (let ((to_s i64 (tc-load old-alt-start)) (to_e i64 (tc-load old-alt-end))) (if (or (== to_s 0) (u< (- to_e to_s) nsz)) (progn (tc-store old-alt-start 0) (tc-store old-alt-end 0) (if (and (!= to_s 0) (u> to_e to_s)) (sys-void munmap to_s (- to_e to_s))) (let ((m i64 (sys mmap 0 nsz 3 34 -1 0))) (if (or (<= m 0) (u> m -4096)) (progn (call-void \"rt_gc_oom\") (ret))) (set! to_s m) (set! to_e (+ m nsz))))) (tc-store nursery-start to_s) (tc-store nursery-end to_e) (tc-store nursery-size (- to_e to_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0) (tc-store old-bump 0) (tc-store remset-count 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1)) (tc-store gc-bytes-live 0) (hp-set to_s) (hl-set to_e) (call-void \"rt_w1s_sync_arenas\" tc to_s) (ret)))")))
+                      (cat "(if (and (== os 0) (== ns 0)) (let ((to_s i64 (tc-load old-alt-start)) (to_e i64 (tc-load old-alt-end))) (if (or (== to_s 0) (u< (- to_e to_s) nsz)) (progn (tc-store old-alt-start 0) (tc-store old-alt-end 0) (if (u> to_e to_s) (sys-void munmap to_s (- to_e to_s))) (let ((m i64 (sys mmap 0 nsz 3 34 -1 0))) (if (<= m 0) (progn (call-void \"rt_gc_oom\") (ret))) (set! to_s m) (set! to_e (+ m nsz))))) (tc-store nursery-start to_s) (tc-store nursery-end to_e) (tc-store nursery-size (- to_e to_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0) (tc-store old-bump 0) (tc-store remset-count 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1)) (tc-store gc-bytes-live 0) (hp-set to_s) (hl-set to_e) "
+                           (if uses-arena "(call-void \"rt_w1s_sync_arenas\" tc to_s) " "")
+                           "(ret)))"))))
         (pe (if peak-p
               (xa-std-parse-lisp
                 (if cmem-p
@@ -1379,8 +1381,9 @@
                            (xa-append-fast (xa-be-wasm-diet-f32-dot-routines)
                              (xa-be-wasm-diet-sym-routines t emb-p dyn-syms sym-hash))))))))))
          (uses-try (not (null (get caps "uses-try"))))
-         (oom-surv-p (or uses-try (not (null (get caps "oom-survive")))))
          (uses-arena (not (null (get caps "uses-arena"))))
+         (oom-surv-p (and (or uses-try (not (null (get caps "oom-survive"))))
+                          (or uses-arena (not (null (get caps "uses-rem-mut"))))))
          (r0a0 (if uses-arena r0
                  (xa-append-fast '((routine "rt_w1s_arena_grow" ((need i64)) -> (i64) (attrs noguard) (ret 0))
                                    (routine "rt_w1s_sync_arenas" ((tc i64) (base_hp i64)) -> () (attrs noguard) (ret))) r0)))
