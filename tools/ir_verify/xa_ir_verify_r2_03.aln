@@ -2516,3 +2516,68 @@
                 (adr-lbl 0 "xfn_mv1") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
                 (adr-lbl-add 1 "xstr_0" 2) (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0)
                 (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
+
+;; Helper building a framed AArch64 dump that clobbers x1..x17 via `rt_w1d_u64_to_val`, populates `x0..x(k-1)` with
+;; valid fixnums (0), then calls `tgt` (leaving `xk..x7` call-clobbered dead).
+(def- xav-a64-rt-arity-dump ((tgt str) (k i64)) -> list
+  (let ((fill (lambda ((r i64) (acc list) (self any)) -> list
+                (if (fx< r 0) acc (funcall self (fx- r 1) (cons (list 'movz r 0 0) acc) self)))))
+    (->> (funcall fill (fx- k 1) (list (list 'bl tgt) '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)) fill)
+      (append
+        '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (bl "rt_w1d_u64_to_val")))
+      (list "xfn_d")
+      list
+      xav-a64-v2-sa-mv-dump)))
+
+;; Positive AArch64 MIR tests pinning exact `xav-amir-rt-arity` for 3-arg `rt_fbip_u8_vec_set_u64` (repro of
+;; `lib/deflate_huff.aln` at `-O1`, dead `x3` allowed) and 7-arg `rt_fbip_u8_vec_deinterleave` (dead `x7` allowed).
+(def xav-a64-pos-rt-arity-cases () -> list
+  (list
+    (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
+    (list "a64-pos-rt-arity-deinterleave-dead-x7" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 7))))
+
+;; Negative AArch64 MIR tests pinning exact `xav-amir-rt-arity` across 3-arg `rt_fbip_u8_vec_set_u64`,
+;; multi-arg `rt_b_i32_vec_*` helpers (no unsound `-> 2` wildcard), 7/8/9-arg AAPCS64 helpers (`x6`/`x7`),
+;; and fail-closed 8-GPR checking for unknown `rt_*` targets.
+(def- xav-a64-neg-rt-arity-cases () -> list
+  (list
+    (list "a64-neg-rt-arity-u8-set-u64-dead-x2" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 2)
+      "call-clobbered dead register passed in x2 to rt_fbip_u8_vec_set_u64")
+    (list "a64-neg-rt-arity-cms3-sum-dead-x3" t (xav-a64-rt-arity-dump "rt_b_i32_vec_cms3_sum" 3)
+      "call-clobbered dead register passed in x3 to rt_b_i32_vec_cms3_sum")
+    (list "a64-neg-rt-arity-cms3-add-dead-x4" t (xav-a64-rt-arity-dump "rt_fbip_i32_vec_cms3_add" 4)
+      "call-clobbered dead register passed in x4 to rt_fbip_i32_vec_cms3_add")
+    (list "a64-neg-rt-arity-vp8l-xform-dead-x5" t (xav-a64-rt-arity-dump "rt_b_i32_vec_vp8l_xform" 5)
+      "call-clobbered dead register passed in x5 to rt_b_i32_vec_vp8l_xform")
+    (list "a64-neg-rt-arity-deinterleave-dead-x6" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 6)
+      "call-clobbered dead register passed in x6 to rt_fbip_u8_vec_deinterleave")
+    (list "a64-neg-rt-arity-byte-op-dead-x7" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_byte_op" 7)
+      "call-clobbered dead register passed in x7 to rt_fbip_u8_vec_byte_op")
+    (list "a64-neg-rt-arity-r5-png-dead-x7" t (xav-a64-rt-arity-dump "rt_b_r5_png_core" 7)
+      "call-clobbered dead register passed in x7 to rt_b_r5_png_core")
+    (list "a64-neg-rt-arity-unknown-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_unknown_future_helper" 7)
+      "call-clobbered dead register passed in x7 to rt_b_unknown_future_helper")
+    (list "a64-neg-rt-arity-unknown-i32v-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_i32_vec_unknown_future_helper" 7)
+      "call-clobbered dead register passed in x7 to rt_b_i32_vec_unknown_future_helper")
+    (list "a64-neg-rt-arity-unknown-f64-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_f64_unknown_future_helper" 7)
+      "call-clobbered dead register passed in x7 to rt_b_f64_unknown_future_helper")
+    (list "a64-neg-rt-arity-unknown-sb-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_strbuf_push_unknown_future" 7)
+      "call-clobbered dead register passed in x7 to rt_b_strbuf_push_unknown_future")
+    (list "a64-neg-rt-arity-unknown-err-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_err_unknown_future_helper" 7)
+      "call-clobbered dead register passed in x7 to rt_err_unknown_future_helper")
+    (list "a64-neg-rt-arity-space-forged-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_f64_add rt_b_f64_beam_pop" 7)
+      "call-clobbered dead register passed in x7 to rt_b_f64_add rt_b_f64_beam_pop")))
+
+;; Verifies `tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln` on real AArch64 `-O1` and `-O2` compiler dumps
+;; so any regression in `rt_w1d_u64_to_val` -> `rt_fbip_u8_vec_set_u64` IR verification fails `--self-test`.
+(def xav-a64-verify-u8-u64-real ((comp str) (td str) (rt-a list)) -> (values bool i64 i64 (? str)) (!fs !exec !try)
+  (let ((p "tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln"))
+    (if (not (xav-file-exists-p p))
+      (values nil 0 0 (cat "missing real AArch64 self-test source file: " p))
+      (bind (ok1 m1 _a1 f1 i1) (xav-a64-verify-lisp-rt comp p td "st_a64_u64_o1" nil rt-a)
+        (if (null ok1)
+          (values nil 0 0 (cat "A64 real dump a64_o1_u8_vec_set_u64_irv_test -O1 failed: " m1))
+          (bind (ok2 m2 _a2 f2 i2) (xav-a64-verify-lisp-rt comp p td "st_a64_u64_o2" t rt-a)
+            (if (null ok2)
+              (values nil 0 0 (cat "A64 real dump a64_o1_u8_vec_set_u64_irv_test -O2 failed: " m2))
+              (values t (fx+ f1 f2) (fx+ i1 i2) nil))))))))

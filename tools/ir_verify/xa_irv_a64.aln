@@ -403,12 +403,11 @@
         (xav-str-starts-with-p lbl "rt_clo_")
         (xav-str-starts-with-p lbl "rt_acr_clo_"))))
 
-;; Return true when `lbl` is a noreturn runtime trap or unwind label (never wildcarding `rt_sb_`, since
-;; `rt_sandbox_tick` and `rt_sb_chk_cap` return normally).
+;; Return true when `lbl` is a known noreturn runtime trap or unwind label (exact `rt_err_*` allowlist via
+;; `xav-trap-label-p`; never wildcarding `rt_sb_` or unknown `rt_err_*`).
 (def xav-a64-trap-lbl-p (lbl) -> bool
-  (and (stringp lbl) (not (equal lbl "rt_err_i64_msg"))
+  (and (stringp lbl)
        (or (xav-trap-label-p lbl)
-           (xav-str-starts-with-p lbl "rt_err_")
            (equal lbl "rt_sb_stack_err")
            (equal lbl "rt_sb_cap_err")
            (equal lbl "rt_sandbox_fuel_err")
