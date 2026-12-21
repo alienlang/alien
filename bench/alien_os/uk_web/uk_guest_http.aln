@@ -383,6 +383,12 @@
           (progn
             (put-lit! q o "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: ")
             (set! w (lit-len "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: "))))
+        ;; W4 pads the value to 6 bytes (spaces are OWS) so its header length does not depend on the body.
+        (if (= kind 4)
+          (let ((pad i64 (- 6 (call-leaf dec_len clen))))
+            (if (< pad 1) (return (at q -1)))
+            (put-u64! q (+ o (- w 1)) 2314885530818453536)
+            (set! w (+ (- w 1) pad))))
         (set! w (+ w (call-leaf put_dec q (+ o w) clen)))
         (win! q (+ o w) 32)
         (if (= close 0)
@@ -511,7 +517,7 @@
         (let ((idl i64 (call-leaf digits_len q (+ tg 4) (- pe 4))))
           (if (or (= idl 0) (> idl 18) (!= idl (- pe 4))) (return -1))
           (let* ((id i64 (call-leaf digits_val q (+ tg 4) idl))
-                 (slot i64 (+ K-KV (shl (if (< id K-KVN) id 0) 5)))
+                 (slot i64 (+ K-KV (shl (if (< id K-KVN) id 0) 4)))
                  (vl i64 (if (< id K-KVN) (at s slot) 7))
                  (blen i64 (+ (+ 13 (call-leaf dec_len id)) vl))
                  (o i64 (call-leaf tx_reserve q c (+ blen 256))))
@@ -534,15 +540,18 @@
               (call-leaf tx_commit q c (if (= (load-u64 q K-P-HEAD) 1) (+ o h) w))
               (return (- w o)))))))
 
-    ;; Builds the 10,000-entry KV store "val-<i>-tier<i&7>" as length-prefixed 32-byte slots in `s`.
+    ;; Builds the 10,000-entry KV store "val-<i>-tier<i&7>" (at most 14 bytes) as length-prefixed 16-byte slots
+    ;; in `s` (160 KiB: half the pages a 32-byte layout touches, and on a nested host every first touch is a
+    ;; nested page fault).
     (def kv_init ((s (slice u8 mut))) -> i64
       (if (< (len s) K-SLEN) (return (at s -1)))
       (let ((i i64 0))
         (while (< i K-KVN)
-          (let* ((o i64 (+ K-KV (shl i 5)))
+          (let* ((o i64 (+ K-KV (shl i 4)))
                  (n i64 (call-leaf dec_len i))
                  (w i64 (+ o 5)))
-            (swin! s o 32)
+            (if (> n 4) (return (at s -1)))
+            (swin! s o 16)
             (put-u32! s (+ o 1) (lit-word "val-"))
             (let ((x i64 i)
                   (k i64 (+ w n)))

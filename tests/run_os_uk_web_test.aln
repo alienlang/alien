@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_uk_web_test.aln -- Pure Typed Alien-S web unikernel: --verify-ir build and strict MIR gate, then live
 ;;; /dev/kvm wire conformance (raw-frame probe through vhost-net and a TAP) in poll and halt modes with 1 and 4
-;;; vCPUs (multi-queue with eBPF flow steering, plus a load burst that must reach every vCPU), with the guest's own
-;;; drop/RST/retransmit counters cross-checked. The four live suites run in parallel, each in its own network
-;;; namespace with its own TAP and scratch files.
+;;; vCPUs with the checksum/TSO offloads negotiated (multi-queue with round-robin eBPF flow steering, plus a load
+;;; burst that must reach every vCPU evenly), and one 1-vCPU suite without offloads (software checksums, MSS-sized
+;;; frames), with the guest's own drop/RST/retransmit/offload counters cross-checked. The five live suites run in
+;;; parallel, each in its own network namespace with its own TAP and scratch files.
 ;;; Usage: build/alien-run --lib-dir lib tests/run_os_uk_web_test.aln [--require-kvm]
 ;;; Runs inside a private user + network namespace (unshare -Urn); needs /dev/kvm, /dev/vhost-net, /dev/net/tun.
 
@@ -21,6 +22,14 @@
              (v (s/parse-uint (sub padded b (if (< e 0) (len padded) e)))))
         (if (null v) -1 v)))))
 
+;; Values of `key=` across the lines, as strings.
+(def- key-vals ((ls (list str)) (key str) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc) (key-vals (cdr ls) key (cons (str (field-int (car ls) key)) acc))))
+
+;; Lines of ls with `prefix` removed from the front (each line starts with it).
+(def- strip-prefix ((ls (list str)) (prefix str) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc) (strip-prefix (cdr ls) prefix (cons (sub (car ls) (len prefix) (len (car ls))) acc))))
+
 ;; Lines of ls starting with prefix.
 (def- filter-prefix ((ls (list str)) (prefix str)) -> (list str)
   (cond
@@ -37,6 +46,10 @@
 (def- all-at-least ((ls (list str)) (key str) (min i64)) -> bool
   (or (null ls) (and (>= (field-int (car ls) key) min) (all-at-least (cdr ls) key min))))
 
+;; True when every line reports at most `max` for `key`.
+(def- all-at-most ((ls (list str)) (key str) (max i64)) -> bool
+  (or (null ls) (and (<= (field-int (car ls) key) max) (all-at-most (cdr ls) key max))))
+
 ;; True when the lines carry exactly the vCPU ids 0..n-1 in order.
 (def- vcpu-ids-p ((ls (list str)) (i i64) (n i64)) -> bool
   (if (null ls) (= i n) (and (= (field-int (car ls) "vcpu") i) (vcpu-ids-p (cdr ls) (+ i 1) n))))
@@ -47,46 +60,71 @@
   ok)
 
 ;; Shell body of one isolated live suite: own network namespace and TAP, VMM (60 s idle period shortened to 3 s
-;; so idle reclamation is testable), wait for UK_READY from every vCPU (distinct ids; fail after 10 s), raw-frame
-;; probe, then (multi-vCPU) a 64-connection x 200-request burst, VMM stop with
-;; its exit status folded in, and the VMM's UK_* records.
+;; so idle reclamation is testable; $9 = offload 0|1), wait for UK_READY from every vCPU (distinct ids; fail after
+;; 10 s), raw-frame probe, an 8-connection x 20-page W4 run through the host TCP stack (TSO and checksum offload
+;; paths), VMM stop with its exit status folded in and its UK_* records. Multi-vCPU suites then boot a fresh VMM
+;; (fresh steering state) for a 64-connection x 200-request burst alone and print its records prefixed BURST_.
 (def- suite-script () -> str
   (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
        "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; "
-       "\"$1\" --kernel \"$2\" --entry-off \"$3\" --cpus \"$4\" --tap tap0 --ip 10.0.0.22 --port 18080 --mode \"$5\" "
-       "--idle-ms 3000 > \"$7\" & VP=$!; i=0; "
-       "while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$7\" 2>/dev/null | sort -u | wc -l) -lt \"$4\" ]; do i=$((i+1)); "
+       "boot() { \"$1\" --kernel \"$2\" --entry-off \"$3\" --cpus \"$4\" --tap tap0 --ip 10.0.0.22 --port 18080 "
+       "--mode \"$5\" --idle-ms 3000 --offload \"$9\" > \"$OUT\" & VP=$!; i=0; "
+       "while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$OUT\" 2>/dev/null | sort -u | wc -l) -lt \"$4\" ]; do i=$((i+1)); "
        "[ $i -gt 400 ] && { kill $VP; echo NO_READY; exit 8; }; "
-       "sleep 0.025; done; "
-       "\"$6\" tap0 10.0.0.22 18080; R=$?; "
-       "if [ \"$4\" -gt 1 ]; then LOADGEN_HOST=10.0.0.22 \"$8\" w8 18080 64 200 || R=1; fi; "
-       "kill $VP; wait $VP || R=1; cat \"$7\"; exit $R"))
+       "sleep 0.025; done; }; "
+       "OUT=\"$7\"; boot \"$@\"; "
+       "\"$6\" tap0 10.0.0.22 18080 offload=\"$9\"; R=$?; "
+       "LOADGEN_HOST=10.0.0.22 \"$8\" w4 18080 8 20 || R=1; "
+       "kill $VP; wait $VP || R=1; cat \"$7\"; "
+       "if [ \"$4\" -gt 1 ]; then OUT=\"$7.burst\"; boot \"$@\"; "
+       "LOADGEN_HOST=10.0.0.22 \"$8\" w8 18080 64 200 || R=1; "
+       "kill $VP; wait $VP || R=1; sed 's/^/BURST_/' \"$7.burst\"; fi; exit $R"))
 
-;; run-parallel job vector `#(id argv env cwd timeout-secs)` of the suite (mode, cpus).
-(def- suite-job ((work str) (mode str) (cpus i64)) -> any !fs-ro
-  (vec (cat mode "-" (str cpus) "v")
-       (list "unshare" "-n" "/bin/sh" "-c" (suite-script) "sh" (cat work "/uk_vmm") (cat work "/uk_guest.bin")
-             (s/trim (read-file (cat work "/uk_guest.entry"))) (str cpus) mode (cat work "/uk_wire_probe")
-             (cat work "/vmm-" mode "-" (str cpus) ".out") (cat work "/loadgen"))
-       nil nil 300))
+;; run-parallel job vector `#(id argv env cwd timeout-secs)` of the suite (mode, cpus, offload 0|1).
+(def- suite-job ((work str) (mode str) (cpus i64) (off i64)) -> any !fs-ro
+  (let ((id (cat (if (= off 1) "" "nooff-") mode "-" (str cpus) "v")))
+    (vec id
+         (list "unshare" "-n" "/bin/sh" "-c" (suite-script) "sh" (cat work "/uk_vmm") (cat work "/uk_guest.bin")
+               (s/trim (read-file (cat work "/uk_guest.entry"))) (str cpus) mode (cat work "/uk_wire_probe")
+               (cat work "/vmm-" id ".out") (cat work "/loadgen") (str off))
+         nil nil 300)))
 
 ;; Checks one suite result `#(id rc stdout stderr ms)`: every probe check passes, the guest counted the expected
 ;; drops, RSTs, 400s, retransmissions and (halt) HLTs, and each vCPU reported ready and its counters exactly once
-;; and served burst traffic (the probe itself sends under 60 requests in total, so 400 per vCPU needs the burst).
-(def- suite-ok ((res any) (cpus i64) (mode str)) -> bool !io
+;; and, in multi-vCPU suites, the fresh burst VMM reported each vCPU once and every vCPU served an even share of
+;; the burst: round-robin steering gives each of the 4 vCPUs 16 of the 64 burst connections (3,200 requests), or
+;; 15 or 17 when two burst flows share a steering slot and one falls back to the hash; the check accepts 3,000 to
+;; 3,464 per vCPU (17 connections of 200 requests, plus the load generator's 64 warmup requests, all sent on its
+;; first connection), which hash steering (Wave 1) meets in about 3% of runs (every vCPU 15 to 17 of 64 random
+;; connections). The offload counters must match the
+;; suite (offload: at least 160 TSO segments, one per page of the 160-page W4 run and more than the 128 large
+;; slots of a vCPU, so a 1-vCPU suite also proves that large slots are recycled; device-completed TX checksums and
+;; host-vouched RX checksums seen; no GSO frame received; no offload: none of them).
+(def- suite-ok ((res any) (cpus i64) (mode str) (off i64)) -> bool !io
   (let* ((tag (at res 0))
          (out (cat (at res 2) (at res 3)))
          (ls (s/split-lines out))
          (stats (filter-prefix ls "UK_STATS"))
+         (bstats (strip-prefix (filter-prefix ls "BURST_UK_STATS") "BURST_" nil))
          (sum (let ((h (filter-prefix ls "WIRE-PROBE"))) (if (null h) "" (car h)))))
     (print (string-join (filter-prefix ls "FAIL") "\n"))
-    (and (check (cat tag "/probe") (and (= (at res 1) 0) (= (field-int sum "fail") 0) (>= (field-int sum "pass") 76))
+    (and (check (cat tag "/probe") (and (= (at res 1) 0) (= (field-int sum "fail") 0) (>= (field-int sum "pass") 90))
                 (cat "rc=" (str (at res 1)) " " sum (if (s/contains out "NO_READY") " (no UK_READY)" "")))
          (check (cat tag "/one-record-per-vcpu") (and (vcpu-ids-p stats 0 cpus) (= (length (filter-prefix ls "UK_READY")) cpus))
                 (cat (str (length stats)) " stats, " (str (length (filter-prefix ls "UK_READY"))) " ready"))
-         (check (cat tag "/burst-reached-every-vcpu") (or (= cpus 1) (all-at-least stats "http" 400))
-                "a vCPU served fewer than 400 requests")
-         (check (cat tag "/guest-checksum-drops") (>= (stat-sum stats "drop_csum" 0) 2) "drop_csum < 2")
+         (check (cat tag "/burst-even-across-vcpus")
+                (or (= cpus 1) (and (vcpu-ids-p bstats 0 cpus) (all-at-least bstats "http" 3000)
+                                    (all-at-most bstats "http" 3464)))
+                (cat "burst requests per vCPU outside 3000..3464: " (string-join (key-vals bstats "http" nil) " ")))
+         (check (cat tag "/guest-offload-counters")
+                (if (= off 1)
+                  (and (>= (stat-sum stats "tso_segs" 0) 160) (> (stat-sum stats "tx_csum_off" 0) 0)
+                       (> (stat-sum stats "rx_csum_off" 0) 0) (= (stat-sum stats "gso_drop" 0) 0))
+                  (and (= (stat-sum stats "tso_segs" 0) 0) (= (stat-sum stats "tx_csum_off" 0) 0)
+                       (= (stat-sum stats "rx_csum_off" 0) 0) (= (stat-sum stats "gso_drop" 0) 0)))
+                (cat "tso=" (str (stat-sum stats "tso_segs" 0)) " tx_off=" (str (stat-sum stats "tx_csum_off" 0))
+                     " rx_off=" (str (stat-sum stats "rx_csum_off" 0)) " gso_drop=" (str (stat-sum stats "gso_drop" 0))))
+         (check (cat tag "/guest-checksum-drops") (>= (stat-sum stats "drop_csum" 0) 6) "drop_csum < 6")
          (check (cat tag "/guest-ip-drops") (>= (stat-sum stats "drop_ip" 0) 6) "drop_ip < 6")
          (check (cat tag "/guest-eth-drops") (>= (stat-sum stats "drop_eth" 0) 1) "drop_eth < 1")
          (check (cat tag "/guest-rst-sent") (>= (stat-sum stats "rst_tx" 0) 4) "rst_tx < 4")
@@ -95,10 +133,10 @@
          (check (cat tag "/guest-halts") (or (not (equal mode "halt")) (> (stat-sum stats "halts" 0) 0))
                 "no HLT in halt mode"))))
 
-;; All four suite results in order.
+;; All five suite results in order.
 (def- suites-ok ((rs (list any)) (specs (list any))) -> bool !io
   (if (null rs) t
-    (let ((ok (suite-ok (car rs) (nth 1 (car specs)) (nth 0 (car specs)))))
+    (let ((ok (suite-ok (car rs) (nth 1 (car specs)) (nth 0 (car specs)) (nth 2 (car specs)))))
       (and (suites-ok (cdr rs) (cdr specs)) ok))))
 
 ;; Build (guest under --verify-ir, VMM, load generator, probe), strict MIR verification, then the parallel suites.
@@ -109,7 +147,7 @@
          (img (if (sh/file-p (cat work "/uk_guest.bin")) (sh/file-size (cat work "/uk_guest.bin")) 0))
          (v (sh/exec-timeout 120 nil (list "build/alien-ir-verify" "--strict-unpriv" "--allow-priv-isa" "--target"
                                            "x86-64-none" "--air-file" (cat work "/uk_guest.mir")) nil))
-         (specs (list (list "poll" 1) (list "halt" 1) (list "poll" 4) (list "halt" 4))))
+         (specs (list (list "poll" 1 1) (list "halt" 1 1) (list "poll" 4 1) (list "halt" 4 1) (list "halt" 1 0))))
     (and (check "build/guest-vmm-loadgen" (and (= (at b 0) 0) (s/contains (at b 1) "UK-BUILD PASS")) (cat (at b 1) (at b 2)))
          (check "build/probe" (= (at p 0) 0) (at p 2))
          (check "build/image-under-64KiB" (and (> img 0) (< img 65536)) (str img))
@@ -117,8 +155,9 @@
          (check "build/strict-mir" (and (= (at v 0) 0) (s/starts-with (at v 1) "IR-VERIFY PASS (")
                                         (>= (field-int (at v 1) "mir_fns") 80))
                 (cat (at v 1) (at v 2)))
-         (suites-ok (sh/run-parallel 4 (list (suite-job work "poll" 1) (suite-job work "halt" 1)
-                                             (suite-job work "poll" 4) (suite-job work "halt" 4)))
+         (suites-ok (sh/run-parallel 5 (list (suite-job work "poll" 1 1) (suite-job work "halt" 1 1)
+                                             (suite-job work "poll" 4 1) (suite-job work "halt" 4 1)
+                                             (suite-job work "halt" 1 0)))
                     specs))))
 
 ;; Prints the verdict of a finished run.

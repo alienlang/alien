@@ -1,6 +1,8 @@
-;;; virtio-mmio v2 virtio-net driver of the pure Typed Alien-S web unikernel: device bring-up (VERSION_1 + MAC),
-;;; split-ring construction, RX buffer reposting, TX descriptor allocation and reclamation, and notification
-;;; (QueueNotify kicks honoring VIRTQ_USED_F_NO_NOTIFY). The device side is the host's in-kernel vhost-net.
+;;; virtio-mmio v2 virtio-net driver of the pure Typed Alien-S web unikernel: device bring-up (VERSION_1 + MAC,
+;;; plus the CSUM, GUEST_CSUM and HOST_TSO4 offloads when the device offers them), split-ring construction, RX
+;;; buffer reposting, TX descriptor allocation and reclamation (a descriptor may carry a large TSO slot instead of
+;;; its own 2 KiB slot), and notification (QueueNotify kicks honoring VIRTQ_USED_F_NO_NOTIFY). The device side is
+;;; the host's in-kernel vhost-net.
 
 ;; Device bring-up and ring construction.
 (def uk-virtio-src () -> list
@@ -73,8 +75,14 @@
             (field-put! VirtqDesc flags q td 0)
             (field-put! VirtqDesc next q td 0)
             (put-u16! q (+ (+ K-RXA 4) (shl i 1)) i)
-            (put-u16! q (+ K-TXFREES (shl i 1)) (- K-QM i)))
+            (put-u16! q (+ K-TXFREES (shl i 1)) (- K-QM i))
+            (put-u16! q (+ K-TXBIG (shl i 1)) 0))
           (set! i (+ i 1)))
+        (set! i 0)
+        (while (< i K-NBIG)
+          (put-u16! q (+ K-BIGFREES (shl i 1)) (- (- K-NBIG 1) i))
+          (set! i (+ i 1)))
+        (put-u64! q K-H-BIGN K-NBIG)
         ;; Ownership bitmaps: every RX buffer is posted to the device, no TX descriptor is in flight.
         (let ((w i64 0))
           (while (< w 32)
@@ -95,7 +103,8 @@
         (put-u32! q K-RXA (bit-or 1 (shl K-Q 16)))
         (return 0)))
 
-    ;; Device bring-up: identity, reset, ACK|DRIVER, VERSION_1 + MAC, FEATURES_OK, both queues, MAC, DRIVER_OK.
+    ;; Device bring-up: identity, reset, ACK|DRIVER, features (VERSION_1 + MAC required; CSUM, GUEST_CSUM and
+    ;; HOST_TSO4 taken when offered, TSO only with CSUM), FEATURES_OK, both queues, MAC, DRIVER_OK.
     (def vnet_init ((mmio (slice u8 mut)) (q (slice u8 mut))) -> i64
       (if (or (< (len mmio) 512) (< (len q) K-QLEN)) (return -1))
       (let* ((magic i64 (mmio-load-u32 mmio K-M-MAGIC))
@@ -113,9 +122,12 @@
         (fence-seq)
         (let ((f1 i64 (mmio-load-u32 mmio K-M-DFEAT)))
           ;; VIRTIO_NET_F_MAC (bit 5) and VIRTIO_F_VERSION_1 (bit 32).
-          (if (or (= (bit-and f0 32) 0) (= (bit-and f1 1) 0)) (return -4))))
+          (if (or (= (bit-and f0 K-F-MAC) 0) (= (bit-and f1 1) 0)) (return -4)))
+        (let* ((cs i64 (bit-and f0 (bit-or K-F-CSUM K-F-GCSUM)))
+               (tso i64 (if (= (bit-and cs K-F-CSUM) 0) 0 (bit-and f0 K-F-TSO4))))
+          (put-u64! q K-H-FEAT (bit-or K-F-MAC (bit-or cs tso)))))
       (mmio-put-u32! mmio K-M-GFSEL 0)
-      (mmio-put-u32! mmio K-M-GFEAT 32)
+      (mmio-put-u32! mmio K-M-GFEAT (load-u64 q K-H-FEAT))
       (mmio-put-u32! mmio K-M-GFSEL 1)
       (mmio-put-u32! mmio K-M-GFEAT 1)
       (mmio-put-u32! mmio K-M-STATUS 11)
@@ -165,6 +177,7 @@
             ;; More completions than published descriptors, or an unpublished id, is a device fault.
             (if (or (>= id K-Q) (>= nfree K-Q)) (return (at q -1)))
             (call-leaf own_flip q K-TXINFL id 1)
+            (call-leaf big_release q id)
             (set! n (- n 1))
             (put-u16! q (+ K-TXFREES (shl nfree 1)) id)
             (set! nfree (+ nfree 1))
@@ -172,6 +185,47 @@
         (put-u64! q K-H-TXLAST (bit-and last 65535))
         (put-u64! q K-H-TXNFREE nfree)
         (return nfree)))
+
+    ;; Returns the large slot held by completed TX descriptor `id` (if any) to the free stack and points the
+    ;; descriptor back at its own 2 KiB slot.
+    (def big_release ((q (slice u8 mut)) (id i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q)) (return (at q -1)))
+      (let* ((bo i64 (+ K-TXBIG (shl id 1)))
+             (b i64 (load-u16 q bo))
+             (nb i64 (load-u64 q K-H-BIGN)))
+        (if (= b 0) (return 0))
+        (if (or (> b K-NBIG) (>= nb K-NBIG)) (return (at q -1)))
+        (put-u16! q (+ K-BIGFREES (shl nb 1)) (- b 1))
+        (put-u64! q K-H-BIGN (+ nb 1))
+        (put-u16! q bo 0)
+        (field-put! VirtqDesc addr q (+ K-TXD (shl id 4)) (+ (load-u64 q K-BP-QGPA) (+ K-TXB (shl id K-BUFSH))))
+        (return 0)))
+
+    ;; Gives free TX descriptor `id` a large slot from the free stack; returns the slot's offset in q, or -1
+    ;; when every large slot is in flight.
+    (def big_attach ((q (slice u8 mut)) (id i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q) (!= (load-u16 q (+ K-TXBIG (shl id 1))) 0)) (return (at q -1)))
+      (let ((nb i64 (load-u64 q K-H-BIGN)))
+        (if (or (<= nb 0) (> nb K-NBIG)) (return -1))
+        (set! nb (- nb 1))
+        (put-u64! q K-H-BIGN nb)
+        (let* ((b i64 (load-u16 q (+ K-BIGFREES (shl nb 1))))
+               (off i64 (+ K-BIGB (* b K-BIGSZ))))
+          (if (>= b K-NBIG) (return (at q -1)))
+          (put-u16! q (+ K-TXBIG (shl id 1)) (+ b 1))
+          (field-put! VirtqDesc addr q (+ K-TXD (shl id 4)) (+ (load-u64 q K-BP-QGPA) off))
+          (return off))))
+
+    ;; Pushes an unused TX descriptor back onto the free stack (undoing tx_alloc).
+    (def tx_unalloc ((q (slice u8 mut)) (id i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let ((nfree i64 (load-u64 q K-H-TXNFREE)))
+        (if (or (< id 0) (>= id K-Q) (>= nfree K-Q)) (return (at q -1)))
+        (put-u16! q (+ K-TXFREES (shl nfree 1)) id)
+        (put-u64! q K-H-TXNFREE (+ nfree 1))
+        (return 0)))
 
     ;; Pops a free TX descriptor (reclaiming completions first); returns its id or -1 when the ring is full.
     (def tx_alloc ((q (slice u8 mut))) -> i64
@@ -184,11 +238,13 @@
         (put-u64! q K-H-TXNFREE nfree)
         (return (load-u16 q (+ K-TXFREES (shl nfree 1))))))
 
-    ;; Stages TX descriptor `id` carrying `n` bytes (header included) in the avail ring; ring_flush publishes it
-    ;; and only then marks it in flight.
+    ;; Stages TX descriptor `id` carrying `n` bytes (header included, at most its slot size) in the avail ring;
+    ;; ring_flush publishes it and only then marks it in flight.
     (def tx_queue ((q (slice u8 mut)) (id i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
-      (if (or (< id 0) (>= id K-Q) (< n 12) (> n K-BUF)) (return (at q -1)))
+      (if (or (< id 0) (>= id K-Q) (< n 12)
+              (> n (if (= (load-u16 q (+ K-TXBIG (shl id 1))) 0) K-BUF K-BIGSZ)))
+        (return (at q -1)))
       (let ((av i64 (load-u64 q K-H-TXAV)))
         (field-put! VirtqDesc len q (+ K-TXD (shl id 4)) n)
         (put-u16! q (+ (+ K-TXA 4) (shl (bit-and av K-QM) 1)) id)
