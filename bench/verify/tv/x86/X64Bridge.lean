@@ -248,6 +248,7 @@ private def isKnownTier2LeafSym (sym : String) : Bool :=
   | "rt_w1s_slab_pool_op" | "rt_w1s_ring_leave" | "rt_w1s_fstatat_out"
   | "rt_w1s_pl_err_suffix" | "rt_w1s_trunc_tail" | "rt_w1s_unpack_chunks"
   | "rt_w1s_str_join_rev" | "rt_w1s_spaces" | "rt_w1s_write_all_chk" | "rt_w1s_file_str_storage"
+  | "rt_w1s_mmap_or_drain" | "rt_w1s_old_map_to"
   | "rt_w2s_rem_push_obj" | "rt_w2s_thp_advise" | "rt_w2s_alloc_old_large"
   | "rt_w2s_nursery_soft_init" | "rt_w2p_sym_sweep_table" | "rt_w2p_sym_young_clear" => true
   | _ => false
@@ -945,7 +946,7 @@ private def sse2StoreStackOp (op rex : UInt8) : List UInt8 → StackOp
   | [] => .badRspWrite
 
 /-- Exact mandatory-prefix validation per SSE2 opcode (GPT M1):
-    - `0x66 0x0F`: `{0x2E, 0x6E, 0x6F, 0x70 (+imm8), 0x74, 0x7E, 0xD7 (mod == 3!), 0xEF}`
+    - `0x66 0x0F`: `{0x2E, 0x60, 0x6E, 0x6F, 0x70 (+imm8), 0x74, 0x7E, 0xD7 (mod == 3!), 0xEF}`
     - `0xF2 0x0F`: `{0x10, 0x11, 0x2A, 0x58, 0x59, 0x5C, 0x5E}`
     - `0xF3 0x0F`: `{0x6F, 0x7F, 0xBC}` -/
 private def isValidSse2PrefixOp (p op : UInt8) (r2 : List UInt8) : Bool :=
@@ -953,7 +954,7 @@ private def isValidSse2PrefixOp (p op : UInt8) (r2 : List UInt8) : Bool :=
     if op == 0xD7 then
       match r2 with | m :: _ => ((m >>> 6) &&& 3) == 3 | [] => false
     else
-      op == 0x2E || op == 0x6E || op == 0x6F || op == 0x70 ||
+      op == 0x2E || op == 0x60 || op == 0x6E || op == 0x6F || op == 0x70 ||
       op == 0x74 || op == 0x7E || op == 0xEF
   else if p == 0xF2 then
     op == 0x10 || op == 0x11 || op == 0x2A || op == 0x58 ||
