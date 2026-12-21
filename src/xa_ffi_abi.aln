@@ -1255,6 +1255,9 @@
       (let* ((guard (if (fx> (len pfx) 0)
                       (cat "ALIEN_FFI_HDR_" (cat (xa-ffi-hex-encode-loop pfx 0 (len pfx) nil) "_H"))
                       "ALIEN_FFI_EXPORTS_H"))
+             (hid-p (xa-tgt-hidden-p tgt-desc))
+             (vis-push (if hid-p "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility push(hidden)\n#endif\n\n" ""))
+             (vis-pop (if hid-p "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC visibility pop\n#endif\n\n" ""))
              (export-names (xa-ffi-header-export-names exports (map)))
              (cb-r1 (xa-ffi-collect-cb-typedefs-decls externs pfx (map) (map) 0 nil export-names))
              (cb-r2 (xa-ffi-collect-cb-typedefs-decls exports pfx (nth 0 cb-r1) (nth 1 cb-r1) (nth 2 cb-r1) (nth 3 cb-r1) export-names))
@@ -1301,7 +1304,7 @@
                      (cat "/* User-exported Alien functions (export-c) */\n"
                        (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map cb-set pfx has-life nil) "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
-        (xa-ffi-join-strs (list hdr incs eb-reg cb-sec life body ftr) "")))))
+        (xa-ffi-join-strs (list hdr incs eb-reg cb-sec vis-push life body vis-pop ftr) "")))))
 ;; Target-aware C99/C++-compatible header emitter with explicit ext-bytes lifecycle toggle `has-eb`.
 (def xa-ffi-emit-header-for-tgt-opts (exports externs lib-pfx tgt-desc has-eb)
   (xa-ffi-emit-header-for-tgt-fs exports externs lib-pfx tgt-desc has-eb t))

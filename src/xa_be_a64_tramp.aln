@@ -1350,7 +1350,7 @@
                          (xa-append-fast d-defs
                            (xa-append-fast b-defs
                              (xa-append-fast (reverse (nth 1 dmap)) (reverse (nth 4 uc-res))))))))
-         (resolved-globals (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil))
+         (resolved-globals (xa-obj-apply-hidden tgt-desc (xa-be-a64-obj-resolve-globals global-defs text-lbls data-lbls bss-lbls nil)))
          (pad-ends (if apple-p (xa-be-a64-collect-pad-ends w-rt 0 nil) nil))
          (bundle (xa-obj-mk-bundle "aarch64" (xa-tgt-os tgt-desc) (xa-tgt-obj-fmt tgt-desc)
                    nil "" (xa-be-a64-obj-opt opts 'minos 0) (xa-be-a64-obj-opt opts 'sdk 0)

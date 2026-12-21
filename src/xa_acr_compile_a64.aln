@@ -1299,6 +1299,9 @@
          (o2 (get opts "o2"))
          (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")))
+         (_chk-elrt (if (and (get opts "hidden") (get opts "emit-lib-rt"))
+                      (error "Target error: --emit-lib-rt does not accept --hidden (runtime exports are already hidden)")
+                      t))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
          (_chk-ltc (if (not (null (get opts "lib-tc")))
@@ -1311,8 +1314,9 @@
          (on-orig (get opts "opt-notes-origins"))
          (on-p (and (stringp on-raw) (fx> (len on-raw) 0)))
          (fpc (let ((f (get opts "fp-contract"))) (if (stringp f) f "off")))
-         (res0 (xa-acr-compile-a64-obj-td-fpc-on forms _chk3 o2 t lib-p lib-pfx
-                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3) fpc on-p))
+         (td-arg (xa-obj-apply-hidden-td _chk3 opts))
+         (res0 (xa-acr-compile-a64-obj-td-fpc-on forms td-arg o2 t lib-p lib-pfx
+                 (xa-obj-main-nursery-bytes-td (get opts "gc-size") td-arg) fpc on-p))
          (res (if on-p (nth 0 res0) res0)))
     (xa-acr-obj-write-outputs opts out-obj res)
     (if on-p
