@@ -788,6 +788,68 @@
     (fails (list (cons bad-ok "RICE2 forbidden residual -2147483648 (u=4294967295) must fail with residual exceeds 32 bits")
                  (cons good-ok "RICE2 max valid residual +2147483647 (u=4294967294) must decode cleanly")))))
 
+;; Builds a 16-sample 16-bit stereo PCM buffer with distinct deterministic samples keyed by base.
+(def- stereo16-blk ((base i64) (i i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i 16)
+    v
+    (let ((lv (fx+ base (fx* i 17))) (rv (fx- (fx* i 23) base)))
+      (stereo16-blk base (fx+ i 1) (i64-vec-set (i64-vec-set v (fxshl i 1) lv) (fx+ (fxshl i 1) 1) rv)))))
+
+;; Encodes one 16-sample 16-bit stereo PCM vector into a FLAC stream and returns (cons stream first-framerec).
+(def- encode-stereo16-one ((base i64)) -> (res/Result (pair str ff/FrameRec) str)
+  (match (pcm/pcm-int 44100 2 16 (stereo16-blk base 0 (i64-vec-make 32 0)))
+    ((res/Err e) (res/Err e))
+    ((res/Ok p)
+     (match (fe/flac-encode-opts p (fe/with-blocksize (fe/enc-level 5) 16))
+       ((res/Err e) (res/Err e))
+       ((res/Ok f)
+        (match (flac/flac-inspect f)
+          ((res/Err e) (res/Err e))
+          ((res/Ok m)
+           (match (flac/flac-scan f m)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rs) (res/Ok (cons f (car rs))))))))))))
+
+;; Runs decode-run-md5 on recs and checks final MD5 parity (plus optional expected inline-absorbed lane count).
+(def- run-md5-check ((comb str) (recs (list ff/FrameRec)) (first i64) (lanes i64) (want-inline i64)) -> bool
+  (let* ((rm (ff/decode-run-md5 comb recs 2 first (i64-vec-make lanes 0) 2))
+         (dr (car rm)) (md (cdr rm)))
+    (match dr
+      ((ff/DErr _) nil)
+      ((ff/DOk v)
+       (let ((got (fc/md5-final (pcm/md5-lanes (car md) v (cdr md) lanes 2)))
+             (exp (pcm/md5-samples v lanes 16)))
+         (and (equal got exp)
+              (or (fx< want-inline 0) (fx= (cdr md) want-inline))))))))
+
+;; Regression: decode-run-md5 must never return a stale MD5 when FrameRecs overlap (full, partial, 1-sample),
+;; while preserving full inline L2-hot MD5 folding on contiguous non-overlapping frames (including non-zero first).
+(def- check-flac-decode-run-md5-overlap () -> str
+  (match (encode-stereo16-one 100)
+    ((res/Err e) e)
+    ((res/Ok p1)
+     (match (encode-stereo16-one 5000)
+       ((res/Err e) e)
+       ((res/Ok p2)
+        (let* ((f1 (car p1)) (fr1 (cdr p1)) (f2 (car p2)) (fr2 (cdr p2))
+               (comb (cat f1 f2)) (sh (len f1))
+               (mk (lambda ((fr ff/FrameRec) (off-add i64) (smp i64)) -> ff/FrameRec
+                     (ff/make-framerec (fx+ (ff/framerec-offset fr) off-add) (ff/framerec-hlen fr)
+                                       (fx+ (ff/framerec-end fr) off-add) (ff/framerec-bs fr)
+                                       (ff/framerec-assign fr) (ff/framerec-bps fr) smp)))
+               (ov-full (run-md5-check comb (list (funcall mk fr1 0 0) (funcall mk fr2 sh 0)) 0 32 0))
+               (ov-half (run-md5-check comb (list (funcall mk fr1 0 0) (funcall mk fr2 sh 8)) 0 48 0))
+               (ov-one (run-md5-check comb (list (funcall mk fr1 0 0) (funcall mk fr2 sh 15)) 0 62 0))
+               (ov-nz (run-md5-check comb (list (funcall mk fr1 0 16) (funcall mk fr2 sh 16)) 16 32 0))
+               (contig0 (run-md5-check comb (list (funcall mk fr1 0 0) (funcall mk fr2 sh 16)) 0 64 64))
+               (contig-nz (run-md5-check comb (list (funcall mk fr1 0 16) (funcall mk fr2 sh 32)) 16 64 64)))
+          (fails (list (cons ov-full "decode-run-md5 full-overlap returned stale MD5")
+                       (cons ov-half "decode-run-md5 partial-overlap (smp=8) returned stale MD5")
+                       (cons ov-one "decode-run-md5 1-sample-overlap (smp=15) returned stale MD5")
+                       (cons ov-nz "decode-run-md5 non-zero-first overlap returned stale MD5")
+                       (cons contig0 "decode-run-md5 contiguous frames must fold all 64 lanes inline")
+                       (cons contig-nz "decode-run-md5 contiguous non-zero-first frames must fold inline")))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -806,12 +868,13 @@
                                          ((equal name "cuesheet-clamp") (check-cuesheet-clamp))
                                          ((equal name "rf64-and-varbs") (check-rf64-and-varbs))
                                          ((equal name "flac-rice-min32") (check-flac-rice-min32))
+                                         ((equal name "flac-md5-overlap") (check-flac-decode-run-md5-overlap))
                                          (t "unknown check"))))))
          (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (str (at r 1))))))))
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale" "flac-rice-min32"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale" "flac-rice-min32" "flac-md5-overlap"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
