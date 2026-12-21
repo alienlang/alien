@@ -639,7 +639,7 @@
 
 ;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 (def- xac-do-compile-st ((opts xac-Opts) (self-dir str) (t0 i64) (cached-file-st any)) -> i64 (!io !fs !net !exec !try)
-  (if (xac-freestanding-target-p opts)
+  (if (xac-alien-s-compile-p opts)
     (xac-dispatch-freestanding opts self-dir t0)
     (let* ((file-p (get opts "file"))
          (man-p (get opts "manifest"))

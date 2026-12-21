@@ -1984,7 +1984,7 @@
 (def xac-do-compile-with ((opts0 xac-Opts) (compiler str) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((opts (put opts0 "_self-dir" self-dir)))
   (cond
-    ((xac-freestanding-target-p opts)
+    ((xac-alien-s-compile-p opts)
      (xac-dispatch-freestanding opts self-dir t0))
     ((xac-obj-mode-p opts)
      (xac-do-compile-obj opts compiler t0))
