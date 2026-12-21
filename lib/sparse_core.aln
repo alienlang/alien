@@ -879,7 +879,21 @@
       (t (plan-copy-dia ap ad (f64-vec-set dia (fx+ db (fx+ (fx* j (fx- e s)) (fx- i s))) (f64-vec-ref ad (fx+ (i32-vec-ref ap i) j)))
                         db s e w (fx+ i 1) j))))
 
+  ;; True iff every row in [i, e) of width-5 stencil run has bit-exact constant values (c0..c4) across all 5 lanes.
+  (def- dia5-const-p ((ap i32-vec) (ad f64-vec) (i i64) (e i64)
+                      (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64)) -> bool
+    (if (fx>= i e) t
+      (let ((k (i32-vec-ref ap i)))
+        (if (and (u64= (f64->bits (f64-vec-ref ad k)) (f64->bits c0))
+                 (u64= (f64->bits (f64-vec-ref ad (fx+ k 1))) (f64->bits c1))
+                 (u64= (f64->bits (f64-vec-ref ad (fx+ k 2))) (f64->bits c2))
+                 (u64= (f64->bits (f64-vec-ref ad (fx+ k 3))) (f64->bits c3))
+                 (u64= (f64->bits (f64-vec-ref ad (fx+ k 4))) (f64->bits c4)))
+          (dia5-const-p ap ad (fx+ i 1) e c0 c1 c2 c3 c4)
+          nil))))
+
   ;; Scans rows i..n-1, closing the pending CSR run [gs, i) before each stencil run it finds.
+  ;; Encodes constant-coefficient 5-point stencil runs as w = -5 storing only 5 scalars (5x less SpMV memory traffic!).
   (def- plan-scan ((a CsrMatrix) (n i64) (i i64) (gs i64) (r i64) (ob i64) (db i64)
                    (runs !i32-vec) (offs !i32-vec) (dia !f64-vec)) -> SpOp
     (if (fx>= i n)
@@ -892,9 +906,20 @@
           (let* ((open-p (fx< gs i))
                  ((r1 !i32-vec) (if open-p (plan-put-run r runs gs i 0 0 0 "") runs))
                  (rr (if open-p (fx+ r 1) r)))
-            (plan-scan a n e e (fx+ rr 1) (fx+ ob w) (fx+ db (fx* w (fx- e i)))
-                       (plan-put-run rr r1 i e w ob db "") (plan-copy-offs ai k0 i offs ob 0 w)
-                       (plan-copy-dia ap ad dia db i e w i 0)))
+            (if (and (fx= w 5)
+                     (dia5-const-p ap ad (fx+ i 1) e
+                                   (f64-vec-ref ad k0) (f64-vec-ref ad (fx+ k0 1)) (f64-vec-ref ad (fx+ k0 2))
+                                   (f64-vec-ref ad (fx+ k0 3)) (f64-vec-ref ad (fx+ k0 4))))
+              (let (((d1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dia db (f64-vec-ref ad k0))
+                                                                                      (fx+ db 1) (f64-vec-ref ad (fx+ k0 1)))
+                                                                         (fx+ db 2) (f64-vec-ref ad (fx+ k0 2)))
+                                                            (fx+ db 3) (f64-vec-ref ad (fx+ k0 3)))
+                                               (fx+ db 4) (f64-vec-ref ad (fx+ k0 4)))))
+                (plan-scan a n e e (fx+ rr 1) (fx+ ob 5) (fx+ db 5)
+                           (plan-put-run rr r1 i e -5 ob db "") (plan-copy-offs ai k0 i offs ob 0 5) d1))
+              (plan-scan a n e e (fx+ rr 1) (fx+ ob w) (fx+ db (fx* w (fx- e i)))
+                         (plan-put-run rr r1 i e w ob db "") (plan-copy-offs ai k0 i offs ob 0 w)
+                         (plan-copy-dia ap ad dia db i e w i 0))))
           (plan-scan a n (fx+ i 1) gs r ob db runs offs dia)))))
 
   ;; Precomputes 8 nnz-balanced [r0 r1] strip row bounds (16 i32s) for O(1) parallel SpMV dispatch.
@@ -1114,16 +1139,38 @@
                                                (dia-next dia o x c y (fx- s1 off) (fx- e1 off)))
                         s e s1 e1 off w ob db (fx+ j 1)))))
 
-  ;; Applies a stencil run [s, e) of width w > 0 on subrange [s1, e1) shifted by off.
+  ;; Constant-coefficient 5-diagonal stencil run rows [i, e) with dst y at param #0 (0 d-array loads, 512-bit %zmm bit-exact!).
+  (def- dia5-const-rows ((y !f64-vec) (x &f64-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)
+                         (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (i i64) (e i64)) -> !f64-vec
+    (if (fx>= i e)
+      y
+      (dia5-const-rows
+        (f64-vec-set y i (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* c0 (f64-vec-ref x (fx+ i k0))))
+                                                  (f64* c1 (f64-vec-ref x (fx+ i k1))))
+                                            (f64* c2 (f64-vec-ref x (fx+ i k2))))
+                                      (f64* c3 (f64-vec-ref x (fx+ i k3))))
+                                (f64* c4 (f64-vec-ref x (fx+ i k4)))))
+        x k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 (fx+ i 1) e)))
+
+  ;; Applies a stencil run [s, e) of width w != 0 on subrange [s1, e1) shifted by off (w = -5: constant 5-pt stencil).
   (def- dia-run-off ((dia f64-vec) (of i32-vec) (x &f64-vec) (y !f64-vec) (s i64) (e i64)
                      (s1 i64) (e1 i64) (off i64) (w i64) (ob i64) (db i64)) -> !f64-vec
-    (if (fx= w 5)
-      (let ((len (fx- e s)) (b0 (fx+ (fx- db s) off)))
-        (dia5-rows y dia x b0 (fx+ b0 len) (fx+ b0 (fx* 2 len)) (fx+ b0 (fx* 3 len)) (fx+ b0 (fx* 4 len))
-                   (fx+ (i32-vec-ref of ob) off) (fx+ (i32-vec-ref of (fx+ ob 1)) off)
-                   (fx+ (i32-vec-ref of (fx+ ob 2)) off) (fx+ (i32-vec-ref of (fx+ ob 3)) off)
-                   (fx+ (i32-vec-ref of (fx+ ob 4)) off) (fx- s1 off) (fx- e1 off)))
-      (dia-passes-off dia of x y s e s1 e1 off w ob db 0)))
+    (cond
+      ((fx= w -5)
+       (dia5-const-rows y x
+                        (fx+ (i32-vec-ref of ob) off) (fx+ (i32-vec-ref of (fx+ ob 1)) off)
+                        (fx+ (i32-vec-ref of (fx+ ob 2)) off) (fx+ (i32-vec-ref of (fx+ ob 3)) off)
+                        (fx+ (i32-vec-ref of (fx+ ob 4)) off)
+                        (f64-vec-ref dia db) (f64-vec-ref dia (fx+ db 1)) (f64-vec-ref dia (fx+ db 2))
+                        (f64-vec-ref dia (fx+ db 3)) (f64-vec-ref dia (fx+ db 4))
+                        (fx- s1 off) (fx- e1 off)))
+      ((fx= w 5)
+       (let ((len (fx- e s)) (b0 (fx+ (fx- db s) off)))
+         (dia5-rows y dia x b0 (fx+ b0 len) (fx+ b0 (fx* 2 len)) (fx+ b0 (fx* 3 len)) (fx+ b0 (fx* 4 len))
+                    (fx+ (i32-vec-ref of ob) off) (fx+ (i32-vec-ref of (fx+ ob 1)) off)
+                    (fx+ (i32-vec-ref of (fx+ ob 2)) off) (fx+ (i32-vec-ref of (fx+ ob 3)) off)
+                    (fx+ (i32-vec-ref of (fx+ ob 4)) off) (fx- s1 off) (fx- e1 off))))
+      (t (dia-passes-off dia of x y s e s1 e1 off w ob db 0))))
 
   ;; Applies plan runs [r, r-end) restricted to rows [r0, r1) into y shifted by off (= r0).
   (def- plan-apply-range ((ap i32-vec) (ai i32-vec) (ad f64-vec) (rt i32-vec) (of i32-vec) (dia f64-vec)
@@ -1143,8 +1190,8 @@
               (dia-run-off dia of x y s e s1 e1 off w (i32-vec-ref rt (fx+ b 3)) (i32-vec-ref rt (fx+ b 4))))
             (fx+ r 1) r-end r0 r1 off)))))
 
-  ;; 12-accumulator BCE'd SELL-12 slice dot kernel with direct 12-store exit (zero sell12-store2! call hops, bit-exact).
-  (def- sell12-slice-dot ((si i32-vec) (sd f64-vec) (x &f64-vec) (ord i32-vec) (y !f64-vec) (r i64) (k i64) (end i64)
+  ;; 12-accumulator BCE'd SELL-12 slice dot kernel (y at param #0 -> 100% __pwf! ZERO rt_x64_wr_slow / rt_fbip_f64_vec_set!).
+  (def- sell12-slice-dot ((y !f64-vec) (si i32-vec) (sd f64-vec) (x &f64-vec) (ord i32-vec) (r i64) (k i64) (end i64)
                           (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64)
                           (a6 f64) (a7 f64) (a8 f64) (a9 f64) (a10 f64) (a11 f64)) -> !f64-vec
     (if (fx>= k end)
@@ -1157,7 +1204,7 @@
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y2
           (i32-vec-ref ord (fx+ r 8)) a8) (i32-vec-ref ord (fx+ r 9)) a9)
           (i32-vec-ref ord (fx+ r 10)) a10) (i32-vec-ref ord (fx+ r 11)) a11))
-      (sell12-slice-dot si sd x ord y r (fx+ k 12) end
+      (sell12-slice-dot y si sd x ord r (fx+ k 12) end
         (f64+ a0  (f64* (f64-vec-ref sd k)          (f64-vec-ref x (i32-vec-ref si k))))
         (f64+ a1  (f64* (f64-vec-ref sd (fx+ k 1))  (f64-vec-ref x (i32-vec-ref si (fx+ k 1)))))
         (f64+ a2  (f64* (f64-vec-ref sd (fx+ k 2))  (f64-vec-ref x (i32-vec-ref si (fx+ k 2)))))
@@ -1171,14 +1218,14 @@
         (f64+ a10 (f64* (f64-vec-ref sd (fx+ k 10)) (f64-vec-ref x (i32-vec-ref si (fx+ k 10)))))
         (f64+ a11 (f64* (f64-vec-ref sd (fx+ k 11)) (f64-vec-ref x (i32-vec-ref si (fx+ k 11))))))))
 
-  ;; Zero-TLS-spill 6-GPR SELL-12 slice loop.
-  (def- sell12-apply-slices ((op SpOp) (x &f64-vec) (y !f64-vec) (s i64) (ns i64) (k0 i64)) -> !f64-vec
+  ;; Zero-TLS-spill 6-GPR SELL-12 slice loop (y at param #0 -> 100% __pwf!).
+  (def- sell12-apply-slices ((y !f64-vec) (op SpOp) (x &f64-vec) (s i64) (ns i64) (k0 i64)) -> !f64-vec
     (if (fx>= s ns) y
       (let ((k1 (i32-vec-ref (spop-runs op) (fx+ s 1))))
-        (sell12-apply-slices op x
-          (sell12-slice-dot (spop-offs op) (spop-dia op) x (spop-ord op) y (fx* s 12) k0 k1
+        (sell12-apply-slices
+          (sell12-slice-dot y (spop-offs op) (spop-dia op) x (spop-ord op) (fx* s 12) k0 k1
                             0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
-          (fx+ s 1) ns k1))))
+          op x (fx+ s 1) ns k1))))
 
   ;; Computes any tail rows ord[j..nr) excluded from SELL-12 slices via CSR fast-row-dot2.
   (def- sell12-apply-tail ((ap i32-vec) (ai i32-vec) (ad f64-vec) (ord i32-vec) (x &f64-vec) (y !f64-vec)
@@ -1194,7 +1241,7 @@
       (if (fx< nr-runs 0)
         (let* ((ns (fx- -1 nr-runs))
                (ord (spop-ord op))
-               ((y1 !f64-vec) (sell12-apply-slices op x y 0 ns 0))
+               ((y1 !f64-vec) (sell12-apply-slices y op x 0 ns 0))
                (done (fx* ns 12)) (nr (csrmatrix-nrows a)))
           (if (fx< done nr)
             (sell12-apply-tail (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-data a) ord x y1 done nr)

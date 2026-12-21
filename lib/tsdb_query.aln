@@ -45,21 +45,6 @@
   (defmacro u64-ts-bias (ts i)
     `(u64+ (u64 (i64-vec-ref ,ts ,i)) 144115188075855872))
 
-  ;; 4x-unrolled bitwise check that every timestamp in ts[i..n) lies in [-2^57, 2^57-1] (0 BigInt calls!).
-  (def- ts-all-fx57? ((ts i64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((b0 (u64-ts-bias ts i))
-             (b1 (u64-ts-bias ts (fx+ i 1)))
-             (b2 (u64-ts-bias ts (fx+ i 2)))
-             (b3 (u64-ts-bias ts (fx+ i 3))))
-         (if (u64= (u64-shr (u64-or (u64-or b0 b1) (u64-or b2 b3)) 58) 0)
-           (ts-all-fx57? ts (fx+ i 4) n)
-           nil)))
-      ((fx< i n)
-       (if (u64= (u64-shr (u64-ts-bias ts i) 58) 0) (ts-all-fx57? ts (fx+ i 1) n) nil))
-      (t t)))
-
   ;; Unboxed fixnum binary search for lower-bound when x and ts[lo..hi) lie in [-2^57, 2^57-1] (zero BigInt calls!).
   (def- lb-loop-fx ((ts i64-vec) (xb f64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi) lo
@@ -159,11 +144,23 @@
   ;; rate, increase, irate
   ;; ---------------------------------------------------------------------------
 
-  ;; Collects the counter-reset indices j in [i, b) (vs[j] < prev, carrying prev in an XMM register).
+  ;; 4x-unrolled counter-reset scan over vs[i..b) (cuts branch overhead 4x on monotonic counters!).
   (def- resets-loop ((vs f64-vec) (i i64) (b i64) (prev f64) (acc (list i64))) -> (list i64)
-    (if (fx>= i b) (reverse acc)
-      (let ((x (f64-vec-ref vs i)))
-        (resets-loop vs (fx+ i 1) b x (if (f64< x prev) (cons i acc) acc)))))
+    (cond
+      ((fx<= (fx+ i 4) b)
+       (let ((x0 (f64-vec-ref vs i)) (x1 (f64-vec-ref vs (fx+ i 1)))
+             (x2 (f64-vec-ref vs (fx+ i 2))) (x3 (f64-vec-ref vs (fx+ i 3))))
+         (if (and (not (f64< x0 prev)) (not (f64< x1 x0)) (not (f64< x2 x1)) (not (f64< x3 x2)))
+           (resets-loop vs (fx+ i 4) b x3 acc)
+           (let* ((a0 (if (f64< x0 prev) (cons i acc) acc))
+                  (a1 (if (f64< x1 x0) (cons (fx+ i 1) a0) a0))
+                  (a2 (if (f64< x2 x1) (cons (fx+ i 2) a1) a1))
+                  (a3 (if (f64< x3 x2) (cons (fx+ i 3) a2) a2)))
+             (resets-loop vs (fx+ i 4) b x3 a3)))))
+      ((fx< i b)
+       (let ((x (f64-vec-ref vs i)))
+         (resets-loop vs (fx+ i 1) b x (if (f64< x prev) (cons i acc) acc))))
+      (t (reverse acc))))
 
   ;; The counter-reset indices of vs[a..b) (each j in (a, b) where the value drops), found once per series so
   ;; every window of a range query only visits its own resets. As in Prometheus without stale-marker filtering,
@@ -315,18 +312,26 @@
   (defmacro fx-at (v i)
     `(let ((x# (i64-vec-ref ,v ,i))) (if (fixnump x#) x# 0)))
 
-  ;; Advances index j past every fixnum timestamp <= x (exact sequential scan, zero BigInt comparisons).
-  (def- advance-fx ((ts i64-vec) (j i64) (n i64) (x i64)) -> i64
-    (if (and (fx< j n) (fx<= (fx-at ts j) x)) (advance-fx ts (fx+ j 1) n x) j))
+  ;; Raw u64 fixnum index read for validated small-index i64-vec rs (zero rt_b_i64_vec_ref!).
+  (defmacro rs-at (v i)
+    `(u64->fx (u64 (i64-vec-ref ,v ,i))))
 
-  ;; Advances monotone cursor k in sorted fixnum reset-index vector rs past every reset <= a.
+  ;; Raw u64 timestamp read for validated fx57 i64-vec ts (zero rt_b_i64_vec_ref!).
+  (defmacro ts-fx57 (v i)
+    `(bias-to-fx (u64-ts-bias ,v ,i)))
+
+  ;; Advances index j past every validated fx57 timestamp <= x (raw biased u64 compare, zero rt_b_i64_vec_ref!).
+  (def- advance-fx ((ts i64-vec) (j i64) (n i64) (xb f64)) -> i64
+    (if (and (fx< j n) (u64<= (u64-ts-bias ts j) (f64->bits xb))) (advance-fx ts (fx+ j 1) n xb) j))
+
+  ;; Advances monotone cursor k in sorted fixnum reset-index vector rs past every reset <= a (zero rt_b_i64_vec_ref!).
   (def- adv-reset ((rs i64-vec) (k i64) (nr i64) (a i64)) -> i64
-    (if (and (fx< k nr) (fx<= (fx-at rs k) a)) (adv-reset rs (fx+ k 1) nr a) k))
+    (if (and (fx< k nr) (fx<= (rs-at rs k) a)) (adv-reset rs (fx+ k 1) nr a) k))
 
-  ;; Fixnum reset sum over resets rs[k..nr) < b (O(1) when zero resets in window!).
+  ;; Fixnum reset sum over resets rs[k..nr) < b (O(1) when zero resets in window; zero rt_b_i64_vec_ref!).
   (def- reset-add-fx ((vs f64-vec) (rs i64-vec) (k i64) (nr i64) (b i64) (acc f64)) -> f64
     (if (fx>= k nr) acc
-      (let ((j (fx-at rs k)))
+      (let ((j (rs-at rs k)))
         (if (fx>= j b) acc (reset-add-fx vs rs (fx+ k 1) nr b (f64+ acc (f64-vec-ref vs (fx- j 1))))))))
 
   ;; Bit-exact injective 60-bit key for regular scrape spacing (dts<2^20, cnt1<2^10, dd0<2^15, dde<2^15), else -1.
@@ -336,52 +341,63 @@
        (fxor ,dts (fxor (fxshl ,cnt1 20) (fxor (fxshl ,dd0 30) (fxshl ,dde 45))))
        -1))
 
-  ;; Inline monotone cursor advance: fast 0/1-step path (1-2 loads, zero speculative j+3 probe),
-  ;; followed by stride-4 jump for 2..4-step advances and advance-fx fallback for >=5 steps.
-  (defmacro adv-inline-fast (ts j n x)
-    `(let* ((ts# ,ts) (n# ,n) (x# ,x) (j0# ,j))
-       (if (and (fx< j0# n#) (fx<= (fx-at ts# j0#) x#))
-         (let ((j1# (fx+ j0# 1)))
-           (if (and (fx< j1# n#) (fx<= (fx-at ts# j1#) x#))
-             (let ((j2# (fx+ j1# 1)))
-               (if (and (fx<= (fx+ j0# 4) n#) (fx<= (fx-at ts# (fx+ j0# 3)) x#))
-                 (let ((j4# (fx+ j0# 4)))
-                   (if (and (fx< j4# n#) (fx<= (fx-at ts# j4#) x#))
-                     (advance-fx ts# (fx+ j4# 1) n# x#)
-                     j4#))
-                 (if (and (fx< j2# n#) (fx<= (fx-at ts# j2#) x#))
-                   (fx+ j2# 1)
-                   j2#)))
-             j1#))
+  ;; Inline monotone cursor advance using raw biased u64 compare (0 rt_b_i64_vec_ref!):
+  ;; handles 0..8-step advances inline with stride-6 fast probe (0 advance-fx calls on 60s/10s scrape steps!).
+  (defmacro adv-inline-fast (ts j n xb)
+    `(let* ((ts# ,ts) (n# ,n) (xb# ,xb) (j0# ,j))
+       (if (and (fx< j0# n#) (u64<= (u64-ts-bias ts# j0#) xb#))
+         (if (and (fx<= (fx+ j0# 6) n#) (u64<= (u64-ts-bias ts# (fx+ j0# 5)) xb#))
+           (let ((j6# (fx+ j0# 6)))
+             (if (and (fx< j6# n#) (u64<= (u64-ts-bias ts# j6#) xb#))
+               (let ((j7# (fx+ j0# 7)))
+                 (if (and (fx< j7# n#) (u64<= (u64-ts-bias ts# j7#) xb#))
+                   (let ((j8# (fx+ j0# 8)))
+                     (if (and (fx< j8# n#) (u64<= (u64-ts-bias ts# j8#) xb#))
+                       (advance-fx ts# (fx+ j0# 9) n# (bits->f64 xb#))
+                       j8#))
+                   j7#))
+               j6#))
+           (let ((j1# (fx+ j0# 1)))
+             (if (and (fx< j1# n#) (u64<= (u64-ts-bias ts# j1#) xb#))
+               (let ((j2# (fx+ j0# 2)))
+                 (if (and (fx< j2# n#) (u64<= (u64-ts-bias ts# j2#) xb#))
+                   (let ((j3# (fx+ j0# 3)))
+                     (if (and (fx< j3# n#) (u64<= (u64-ts-bias ts# j3#) xb#))
+                       (let ((j4# (fx+ j0# 4)))
+                         (if (and (fx< j4# n#) (u64<= (u64-ts-bias ts# j4#) xb#))
+                           (fx+ j0# 5) j4#))
+                       j3#))
+                   j2#))
+               j1#)))
          j0#)))
 
-  ;; Fast zero-StepCfg fixnum eval-steps loop (handles BOTH with and without counter resets, rate & increase!):
-  ;; - Packs (a, b, rk) into 3x20 bits (n <= 1,048,575) and is-rate | (k << 1) | (rem << 22) into krem (no step/win cap!).
-  ;; - Fast 0/1-step + stride-4 inline advance eliminates advance-fx calls on 1..4-sample monotone steps.
-  ;; - Skips adv-reset & reset-add-fx calls whenever next reset is outside the window.
-  ;; - Caches regular-spacing geometry (c-fac, c-samp, c-thr, c-ds0, c-g2, c-havg) in XMM1..XMM6 so BOTH non-clamped
-  ;;   and counter-reset/clamped regular scrapes hit the O(1) inline fast path (100% IEEE-754 bit-exact).
-  (def- steps-fast-fx ((ts i64-vec) (vs f64-vec) (rs i64-vec) (tso !i64-vec) (vso !f64-vec)
+  ;; 100% call-free __pwf fixnum eval-steps loop (vso param 0, tso param 1 -> 0 rt_b_i64_vec_ref, 0 rt_fbip_*_vec_set!):
+  ;; - Raw u64 biased timestamp loads & comparisons throughout.
+  ;; - Caches regular-spacing geometry in XMM1..XMM6 (100% IEEE-754 bit-exact).
+  (def- steps-fast-fx ((vso !f64-vec) (tso !i64-vec) (ts i64-vec) (vs f64-vec) (rs i64-vec)
                        (te i64) (step i64) (win i64) (abk i64) (krem i64) (pkey i64)
-                       (win-sec f64) (c-fac f64) (c-samp f64) (c-thr f64) (c-ds0 f64) (c-g2 f64) (c-havg f64)) -> g/Samples
+                       (win-sec f64) (c-fac f64) (c-samp f64) (c-thr f64) (c-ds0 f64) (c-g2 f64) (c-havg f64))
+      -> (values i64 i64-vec f64-vec)
     (if (fx< krem 4194304)
-      (let ((k (fxshr krem 1))) (g/make-samples (iv-slice tso 0 k) (fv-slice vso 0 k)))
+      (values (fxshr krem 1) tso vso)
       (let* ((n (i64-vec-len ts)) (nr (i64-vec-len rs))
              (a0 (fxand abk 1048575)) (b0 (fxand (fxshr abk 20) 1048575)) (rk0 (fxshr abk 40))
-             (b2 (adv-inline-fast ts b0 n te))
-             (a2 (adv-inline-fast ts (if (fx< a0 b2) a0 b2) b2 (fx- te win)))
-             (rk2 (if (and (fx< rk0 nr) (fx<= (fx-at rs rk0) a2)) (adv-reset rs (fx+ rk0 1) nr a2) rk0))
+             (teb (u64+ (u64 te) 144115188075855872))
+             (twb (u64+ (u64 (fx- te win)) 144115188075855872))
+             (b2 (adv-inline-fast ts b0 n teb))
+             (a2 (adv-inline-fast ts (if (fx< a0 b2) a0 b2) b2 twb))
+             (rk2 (if (and (fx< rk0 nr) (fx<= (rs-at rs rk0) a2)) (adv-reset rs (fx+ rk0 1) nr a2) rk0))
              (abk2 (fxor a2 (fxor (fxshl b2 20) (fxshl rk2 40))))
              (te2 (fx+ te step)))
-        (if (or (fx< (fx- b2 a2) 2) (fx= (fx-at ts a2) (fx-at ts (fx- b2 1))))
-          (steps-fast-fx ts vs rs tso vso te2 step win abk2 (fx- krem 4194304) pkey
+        (if (or (fx< (fx- b2 a2) 2) (u64= (u64-ts-bias ts a2) (u64-ts-bias ts (fx- b2 1))))
+          (steps-fast-fx vso tso ts vs rs te2 step win abk2 (fx- krem 4194304) pkey
                          win-sec c-fac c-samp c-thr c-ds0 c-g2 c-havg)
           (let* ((k (fxand (fxshr krem 1) 2097151)) (is-rate (fx= (fxand krem 1) 1)) (krem2 (fx- krem 4194302))
                  (va (f64-vec-ref vs a2))
                  (r0 (f64- (f64-vec-ref vs (fx- b2 1)) va))
                  (r1 (if (f64< va 0.0) (f64+ r0 0.0) r0))
-                 (result (if (and (fx< rk2 nr) (fx< (fx-at rs rk2) b2)) (reset-add-fx vs rs rk2 nr b2 r1) r1))
-                 (first-t (fx-at ts a2)) (last-t (fx-at ts (fx- b2 1)))
+                 (result (if (and (fx< rk2 nr) (fx< (rs-at rs rk2) b2)) (reset-add-fx vs rs rk2 nr b2 r1) r1))
+                 (first-t (ts-fx57 ts a2)) (last-t (ts-fx57 ts (fx- b2 1)))
                  (dts (fx- last-t first-t)) (cnt1 (fx- (fx- b2 a2) 1))
                  (dd0 (fx- first-t (fx- te win))) (dde (fx- te last-t))
                  (key (step-geo-key dts cnt1 dd0 dde)))
@@ -395,7 +411,7 @@
                             (f64* result c-fac)))
                         (f64* result c-fac)))
                      (v (if is-rate (f64/ scaled win-sec) scaled)))
-                (steps-fast-fx ts vs rs (i64-vec-set tso k te) (f64-vec-set vso k v)
+                (steps-fast-fx (f64-vec-set vso k v) (i64-vec-set tso k te) ts vs rs
                                te2 step win abk2 krem2 pkey win-sec c-fac c-samp c-thr c-ds0 c-g2 c-havg))
               (let* ((dstart0 (f64/ (f64 dd0) 1000.0))
                      (dend (f64/ (f64 dde) 1000.0))
@@ -415,12 +431,12 @@
                             (f64* result fac0)))
                         (f64* result fac0)))
                      (v (if is-rate (f64/ scaled win-sec) scaled)))
-                (steps-fast-fx ts vs rs (i64-vec-set tso k te) (f64-vec-set vso k v)
+                (steps-fast-fx (f64-vec-set vso k v) (i64-vec-set tso k te) ts vs rs
                                te2 step win abk2 krem2 key win-sec fac0 sampled thr dstart0 g2 havg))))))))
 
   ;; The checked evaluation of eval-steps with q + 1 steps (q < max-steps): seeds initial (a0, b0) cursors via
   ;; O(log N) upper-bound, restricts reset discovery to [a0, b-end) (skipped for irate), and uses compact
-  ;; steps-fast-fx for fixnum series up to 1,048,575 samples, else steps-vec or the exact int steps-loop.
+  ;; steps-fast-fx for fixnum fx57 series up to 1,048,575 samples, else steps-vec or the exact int steps-loop.
   (def- steps-run ((sm g/Samples) (start int) (end int) (step int) (win int) (kind i64) (q int)) -> g/Samples
     (let* ((ts (g/samples-ts sm)) (vs (g/samples-vals sm)) (n (i64-vec-len ts))
            (b0 (upper-bound ts start 0 n))
@@ -431,15 +447,18 @@
         (let ((m (fx+ q 1)))
           (if (and (not (fx= kind 2)) (fixnump win) (>= win 0) (fixnump (- start win)) (fixnump (- end win))
                    (fx> n 0) (fx<= n 1048575)
-                   (fixnump (i64-vec-ref ts 0)) (fixnump (i64-vec-ref ts (fx- n 1)))
-                   (fixnump (- (i64-vec-ref ts (fx- n 1)) (- start win)))
-                   (fixnump (- end (i64-vec-ref ts 0))))
+                   (fx= (fxshr (fx+ (fx+ (- start win) 0) 144115188075855872) 58) 0)
+                   (fx= (fxshr (fx+ (fx+ end 0) 144115188075855872) 58) 0)
+                   (u64< (u64-ts-bias ts 0) 288230376151711744)
+                   (u64< (u64-ts-bias ts (fx- n 1)) 288230376151711744))
             (let ((wsec (f64/ (f64 (fx+ win 0)) 1000.0))
                   (abk0 (fxor a0 (fxshl b0 20)))
                   (krem0 (fxor (fxshl m 22) (if (fx= kind 0) 1 0))))
-              (steps-fast-fx ts vs rs (i64-vec-make m 0) (f64-vec-make m 0.0)
-                             (fx+ start 0) (fx+ step 0) (fx+ win 0) abk0 krem0 -1
-                             wsec 0.0 0.0 0.0 0.0 0.0 0.0))
+              (bind ((k i64) (tso i64-vec) (vso f64-vec))
+                (steps-fast-fx (f64-vec-make m 0.0) (i64-vec-make m 0) ts vs rs
+                               (fx+ start 0) (fx+ step 0) (fx+ win 0) abk0 krem0 -1
+                               wsec 0.0 0.0 0.0 0.0 0.0 0.0)
+                (g/make-samples (iv-slice tso 0 k) (fv-slice vso 0 k))))
             (steps-vec ts vs rs start end step win kind a0 b0 0 0 (i64-vec-make m 0) (f64-vec-make m 0.0))))
         (let ((ps (reverse (steps-loop ts vs rs start end step win kind a0 b0 0 nil))))
           (pairs-samples ps (length ps))))))
@@ -758,11 +777,11 @@
   (def- bkt-bail () -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (values -1 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
 
-  ;; Single-pass 100% call-free __pwf tumbling-bucket rollup over validated fx57 timestamps (zero tmp vec, zero call.rt!):
-  ;; uses 1-compare u64 biased bound (< limb, matching bucket-bounds) and packs (k, cnt) into kc.
-  (def- bkt-scan-fx! ((ts i64-vec) (vs f64-vec) (i i64) (size i64) (bt i64) (lim i64)
-                      (kc i64) (sum f64) (mx f64) (limb f64)
-                      (bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
+  ;; Single-pass 100% call-free __pwf tumbling-bucket rollup (bs/bc/ba/bm at params 0..3 -> 0 rt_fbip_*_vec_set!):
+  ;; u64< tb limb proves tb < 2^58 in 0 extra instructions; checks fx57 on bucket transitions only (0 pre-pass!).
+  (def- bkt-scan-fx! ((bs !i64-vec) (bc !i64-vec) (ba !f64-vec) (bm !f64-vec)
+                      (ts i64-vec) (vs f64-vec) (i i64) (size i64) (bt i64) (lim i64)
+                      (kc i64) (sum f64) (mx f64) (limb f64)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (let ((n (i64-vec-len ts))
           (cap (i64-vec-len bs))
           (k (fxand kc 268435455))
@@ -778,21 +797,27 @@
               (x (f64-vec-ref vs i)))
           (cond
             ((u64< tb (f64->bits limb))
-             (let ((mx2 (if (f64= mx mx) (if (f64> x mx) x mx) x)))
-               (bkt-scan-fx! ts vs (fx+ i 1) size bt lim (fx+ kc 268435456) (f64+ sum x) mx2 limb bs bc ba bm)))
-            ((fx>= k cap) (bkt-bail))
+             (let ((mx2
+                     (cond
+                       ((f64> x mx) x)
+                       ((f64= mx mx) mx)
+                       (t x))))
+               (bkt-scan-fx! bs bc ba bm ts vs (fx+ i 1) size bt lim (fx+ kc 268435456) (f64+ sum x) mx2 limb)))
+            ((or (fx>= k cap) (not (u64= (u64-shr tb 58) 0))) (bkt-bail))
             (t
              (let* ((tcur (bias-to-fx tb))
                     (mx-out (if (f64= mx mx) mx (bits->f64 9221120237041090560)))
                     (bt2 (if (fx< tcur (fx+ lim size)) lim (floor-to-fx tcur size)))
                     (lim2 (fx+ bt2 size)))
-               (bkt-scan-fx! ts vs (fx+ i 1) size bt2 lim2 (fxor (fx+ k 1) 268435456) (f64+ 0.0 x) x
-                             (bits->f64 (u64+ (u64 lim2) 144115188075855872))
-                             (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
-                             (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx-out)))))))))
+               (if (not (fx= (fxshr (fx+ lim2 144115188075855872) 58) 0))
+                 (bkt-bail)
+                 (bkt-scan-fx! (i64-vec-set bs k bt) (i64-vec-set bc k cnt)
+                               (f64-vec-set ba k (f64/ sum (f64 cnt))) (f64-vec-set bm k mx-out)
+                               ts vs (fx+ i 1) size bt2 lim2 (fxor (fx+ k 1) 268435456) (f64+ 0.0 x) x
+                               (bits->f64 (u64+ (u64 lim2) 144115188075855872)))))))))))
 
   ;; Single-pass tumbling-bucket rollup computing (values count starts counts avg max) in packed vectors
-  ;; with zero intermediate lists; uses call-free __pwf bkt-scan-fx! whenever all timestamps lie in [-2^57, 2^57-1].
+  ;; with zero intermediate lists and zero ts-all-fx57? pre-pass (inline bucket-transition range check + slow fallback).
   (def bucket-avg-max ((sm g/Samples) (size int)) -> (values i64 i64-vec i64-vec f64-vec f64-vec)
     (if (or (<= size 0) (not (samples-ok? sm)))
       (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
@@ -802,18 +827,23 @@
         (cond
           ((fx= n 0)
            (values 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-          ((and (fixnump size) (> size 0) (<= size 144115188075855872) (fx<= n 268435455) (ts-all-fx57? ts 0 n))
-           (let* ((sz (fx+ size 0)) (tf (fx-at ts 0)) (tl (fx-at ts (fx- n 1)))
+          ((and (fixnump size) (> size 0) (<= size 144115188075855872) (fx<= n 268435455)
+                (u64< (u64-ts-bias ts 0) 288230376151711744)
+                (u64< (u64-ts-bias ts (fx- n 1)) 288230376151711744))
+           (let* ((sz (fx+ size 0)) (tf (ts-fx57 ts 0)) (tl (ts-fx57 ts (fx- n 1)))
                   (t0 (floor-to-fx tf sz)) (t1 (floor-to-fx tl sz))
-                  (est (if (fx>= t1 t0) (fx+ (fx/ (fx- t1 t0) sz) 1) n))
-                  (cap (if (and (fx> est 0) (fx< est n)) est n))
-                  (lim0 (fx+ t0 sz)) (x0 (f64-vec-ref vs 0)))
-             (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
-               (bkt-scan-fx! ts vs 1 sz t0 lim0 268435456 (f64+ 0.0 x0) x0
-                             (bits->f64 (u64+ (u64 lim0) 144115188075855872))
-                             (i64-vec-make cap 0) (i64-vec-make cap 0)
-                             (f64-vec-make cap 0.0) (f64-vec-make cap 0.0))
-               (if (fx>= k 0) (values k bs bc ba bm) (bucket-avg-max-slow sm size)))))
+                  (lim0 (fx+ t0 sz)))
+             (if (not (fx= (fxshr (fx+ lim0 144115188075855872) 58) 0))
+               (bucket-avg-max-slow sm size)
+               (let* ((est (if (fx>= t1 t0) (fx+ (fx/ (fx- t1 t0) sz) 1) n))
+                      (cap (if (and (fx> est 0) (fx< est n)) est n))
+                      (x0 (f64-vec-ref vs 0)))
+                 (bind ((k i64) (bs i64-vec) (bc i64-vec) (ba f64-vec) (bm f64-vec))
+                   (bkt-scan-fx! (i64-vec-make cap 0) (i64-vec-make cap 0)
+                                 (f64-vec-make cap 0.0) (f64-vec-make cap 0.0)
+                                 ts vs 1 sz t0 lim0 268435456 (f64+ 0.0 x0) x0
+                                 (bits->f64 (u64+ (u64 lim0) 144115188075855872)))
+                   (if (fx>= k 0) (values k bs bc ba bm) (bucket-avg-max-slow sm size)))))))
           (t (bucket-avg-max-slow sm size))))))
 
   ;; Writes avg and max of each bucket of bs into ba/bm from lane k (avoids pulling quantile/introselect into bucket-avg-max).
