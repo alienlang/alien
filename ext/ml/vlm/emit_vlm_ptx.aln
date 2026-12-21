@@ -1,0 +1,22 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/vlm/emit_vlm_ptx.aln -- Build-time CLI emitting AlienVLM sm_80 and sm_90a PTX files.
+
+(import vlm_ptx_all :as ptx)
+
+;; Emits sm_80 or sm_90a AlienVLM PTX: emit_vlm_ptx.aln (sm80|sm90) <out-path>.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (sys-argv)))
+    (if (fx< (len args) 3)
+      (progn (print "usage: emit_vlm_ptx.aln (sm80|sm90) <out-path>") 1)
+      (let* ((mode (at args 1))
+             (out (at args 2))
+             (body (cond
+                     ((equal mode "sm80") (ptx/vlm-sm80-ptx-str))
+                     ((equal mode "sm90") (ptx/vlm-sm90-ptx-str))
+                     (t ""))))
+        (if (fx= (len body) 0)
+          (progn (print (cat "unknown mode: " mode)) 1)
+          (progn
+            (write-file out body)
+            (print (cat "EMITTED " mode " -> " out " (" (str (len body)) " B)"))
+            0))))))

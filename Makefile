@@ -3002,7 +3002,8 @@ verify-vlm: build/alien-compiler build/alien build/alien-run build/alien-ir-veri
 	else \
 	  echo "[SKIP] verify-vlm FFI import check: nm not found"; \
 	fi; \
-	build/alien-run --lib-dir lib bench/verify/vlm/run_vlm_host_gates.aln
+	build/alien-run --lib-dir lib bench/verify/vlm/run_vlm_host_gates.aln; \
+	build/alien-run --lib-dir lib tests/ml/m35_vlm_cuda_pure_aln_test.aln
 
 
 # Verify AlienDW-GPU Init-only Lean 4 proofs, 3-way C11/Alien/Lean planner parity, and FFI ABI check.

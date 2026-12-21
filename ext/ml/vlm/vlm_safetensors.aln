@@ -1,0 +1,588 @@
+;;; ext/ml/vlm/vlm_safetensors.aln -- Pure-Alien Single-FD Safetensors & Generation-Config Loader.
+
+(module vlm_safetensors
+  (import vlm_cuda_ffi :as cu)
+  (import vlm_state :as st)
+  (import vlm_json_strict :as js)
+  (export vlm-pread-exact vlm-parse-safetensors-hdr vlm-upload-tensor-bf16
+          vlm-upload-padded-2d vlm-parse-generation-config vlm-load-shards-locked)
+
+  ;; Checked non-negative i64 multiplication returning (pair ok product).
+  (def- mul-ok ((a i64) (b i64)) -> (pair bool i64)
+    (cond ((or (fx< a 0) (fx< b 0)) (cons nil 0))
+          ((or (fx= a 0) (fx= b 0)) (cons t 0))
+          ((fx> a (fx/ 1152921504606846975 b)) (cons nil 0))
+          (t (cons t (fx* a b)))))
+
+  ;; Checked product of a list of non-negative i64 dimensions.
+  (def- shape-prod ((shp (list i64)) (acc i64)) -> (pair bool i64)
+    (if (null shp) (cons t acc)
+      (let ((p (mul-ok acc (car shp)))) (if (not (car p)) p (shape-prod (cdr shp) (cdr p))))))
+
+  ;; Exact element-wise equality between two i64 shape lists.
+  (def- shape-eq? ((a (list i64)) (b (list i64))) -> bool
+    (cond ((and (null a) (null b)) t)
+          ((or (null a) (null b) (not (fx= (car a) (car b)))) nil)
+          (t (shape-eq? (cdr a) (cdr b)))))
+
+  ;; Reverses a generic list tail-recursively onto acc.
+  (def- rev-onto ((xs any) (acc any)) -> any
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Sets a VLM_DMA_DRAINED VlmError with code and msg, returning code.
+  (def- set-err ((err int) (code i64) (msg str)) -> i64 !ffi
+    (cu/vlm-set-err err code (cu/VLM_DMA_DRAINED) msg))
+
+  ;; Skips whitespace at i; returns next index after ch if s[i0] == ch, else -1.
+  (def- expect-ch ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (let ((i0 (js/vlm-skip-ws s i))) (if (and (fx< i0 n) (fx= (byte s i0) ch)) (fx+ i0 1) -1)))
+
+  ;; Checks fd via fstat is a regular file (fail-closed if host stat layout unknown); returns st_size or -1.
+  (def- fstat-reg ((fd i64)) -> i64 !ffi
+    (let ((moff (cu/c-stat-mode-off)))
+      (if (fx< moff 0) -1
+        (let ((b (cu/c-calloc 1 256)))
+          (if (= b 0) -1
+            (let* ((frc (cu/c-fstat fd b)) (mode (ffi-read-u32 b moff)) (sz (ffi-read-i64 b 48)))
+              (cu/c-free b)
+              (if (and (fx= frc 0) (fx= (fxand mode 61440) 32768) (fx>= sz 0)) sz -1)))))))
+
+  ;; Enqueues async H2D transfer on engine stream and drains via shared sticky-aware helper.
+  (def- htod-drain ((eng int) (dst int) (src int) (n i64) (tag str) (err int)) -> i64 !ffi
+    (st/vlm-htod-drain eng dst src n tag err))
+
+  ;; Reads exactly n bytes from fd at offset off into buf, retrying on EINTR (errno == 4).
+  (def- pread-go ((fd i64) (buf int) (n i64) (off i64) (done i64)) -> bool !ffi
+    (if (fx>= done n) t
+      (let ((r (cu/c-pread fd (+ buf done) (fx- n done) (fx+ off done))))
+        (cond ((and (fx< r 0) (fx= (cu/c-errno) 4)) (pread-go fd buf n off done))
+              ((fx<= r 0) nil)
+              (t (pread-go fd buf n off (fx+ done r)))))))
+
+  ;; Exact pread wrapper matching vlm_pread_exact in vlm_safetensors.cuh.
+  (def vlm-pread-exact ((fd i64) (buf int) (n i64) (off i64)) -> bool !ffi
+    (cond ((fx= n 0) t) ((or (fx< n 0) (= buf 0)) nil) (t (pread-go fd buf n off 0))))
+
+  ;; Maps safetensors dtype string to (pair dtype-code elem-bytes); elem-bytes == 0 if unknown.
+  (def- st-dtype-info ((dt str)) -> (pair i64 i64)
+    (cond ((equal dt "BF16") (cons 0 2)) ((equal dt "F32") (cons 1 4)) ((equal dt "F16") (cons 2 2))
+          ((or (equal dt "BOOL") (equal dt "U8") (equal dt "I8") (equal dt "F8_E4M3") (equal dt "F8_E5M2")) (cons 99 1))
+          ((or (equal dt "I16") (equal dt "U16")) (cons 99 2))
+          ((or (equal dt "I32") (equal dt "U32")) (cons 99 4))
+          ((or (equal dt "F64") (equal dt "I64") (equal dt "U64")) (cons 99 8))
+          (t (cons 99 0))))
+
+  ;; Splits a span list into two balanced halves in O(N).
+  (def- split-spans ((xs (list (pair i64 i64))) (a (list (pair i64 i64))) (b (list (pair i64 i64))))
+    -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
+    (if (null xs) (cons a b) (split-spans (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two sorted (o0 . o1) span lists tail-recursively.
+  (def- merge-spans ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (cond ((null a) (rev-onto acc b)) ((null b) (rev-onto acc a))
+          ((or (fx< (car (car a)) (car (car b)))
+               (and (fx= (car (car a)) (car (car b))) (fx<= (cdr (car a)) (cdr (car b)))))
+           (merge-spans (cdr a) b (cons (car a) acc)))
+          (t (merge-spans a (cdr b) (cons (car b) acc)))))
+
+  ;; O(N log N) merge sort for payload (o0 . o1) span lists.
+  (def- sort-spans ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-spans xs nil nil))) (merge-spans (sort-spans (car sp)) (sort-spans (cdr sp)) nil))))
+
+  ;; Verifies sorted spans cover [0, psz) contiguously; 0=ok, 1=gap/overlap, 2=trailing.
+  (def- verify-spans ((xs (list (pair i64 i64))) (cur i64) (psz i64)) -> i64
+    (cond ((null xs) (if (fx= cur psz) 0 2))
+          ((not (fx= (car (car xs)) cur)) 1)
+          (t (verify-spans (cdr xs) (cdr (car xs)) psz))))
+
+  ;; Inserts accumulated (key . entry) list into entries map.
+  (def- commit-entries ((xs any) (entries any)) -> any
+    (if (null xs) entries (commit-entries (cdr xs) (put entries (car (car xs)) (cdr (car xs))))))
+
+  ;; Parses non-empty u64 JSON array elements with optional exclusive upper bound lim and count cap.
+  (def- parse-u64-arr-go ((s str) (i i64) (n i64) (lim i64) (cap i64) (cnt i64) (acc (list i64))) -> (vec any)
+    (let ((ur (js/vlm-parse-json-u64 s i)))
+      (if (or (not (at ur 0)) (and (fx> lim 0) (fx>= (at ur 1) lim)) (and (fx> cap 0) (fx>= cnt cap)))
+        (vec nil nil 0 (at ur 2))
+        (let ((ia (js/vlm-skip-ws s (at ur 2))) (acc1 (cons (at ur 1) acc)) (cnt1 (fx+ cnt 1)))
+          (cond ((fx>= ia n) (vec nil nil 0 ia))
+                ((fx= (byte s ia) 93) (vec t (rev-onto acc1 nil) cnt1 (fx+ ia 1)))
+                ((fx= (byte s ia) 44) (parse-u64-arr-go s (fx+ ia 1) n lim cap cnt1 acc1))
+                (t (vec nil nil 0 ia)))))))
+
+  ;; Parses a strict JSON array of unsigned integers [v0, ...] at i; returns (vec ok list count next-i).
+  (def- parse-u64-arr ((s str) (i i64) (n i64) (lim i64) (cap i64)) -> (vec any)
+    (let ((i0 (expect-ch s i n 91)))
+      (if (fx< i0 0) (vec nil nil 0 i)
+        (let ((i1 (js/vlm-skip-ws s i0)))
+          (if (and (fx< i1 n) (fx= (byte s i1) 93)) (vec t nil 0 (fx+ i1 1))
+            (parse-u64-arr-go s i1 n lim cap 0 nil))))))
+
+  ;; Parses non-empty __metadata__ object body enforcing unique keys and string values.
+  (def- parse-meta-go ((s str) (i i64) (n i64) (seen (map str bool))) -> (pair bool i64)
+    (let* ((kr (js/vlm-parse-json-str s i))
+           (v0 (if (and (at kr 0) (not (map-has seen (at kr 1)))) (expect-ch s (at kr 2) n 58) -1))
+           (vr (if (fx< v0 0) (vec nil "" (at kr 2)) (js/vlm-parse-json-str s v0))))
+      (if (not (at vr 0)) (cons nil (at vr 2))
+        (let ((ia (js/vlm-skip-ws s (at vr 2))))
+          (cond ((fx>= ia n) (cons nil ia))
+                ((fx= (byte s ia) 125) (cons t (fx+ ia 1)))
+                ((fx= (byte s ia) 44) (parse-meta-go s (fx+ ia 1) n (put seen (at kr 1) t)))
+                (t (cons nil ia)))))))
+
+  ;; Parses tensor entry object fields (dtype, shape, data_offsets) with exact-3-key validation.
+  (def- parse-tensor-fields ((s str) (i i64) (n i64) (fseen (map str bool)) (mask i64)
+                             (dtc i64) (dtb i64) (shp (list i64)) (o0 i64) (o1 i64)) -> (vec any)
+    (let ((kr (js/vlm-parse-json-str s i)))
+      (if (or (not (at kr 0)) (map-has fseen (at kr 1))) (vec nil "bad or duplicate tensor field")
+        (let ((fk (at kr 1)) (v0 (expect-ch s (at kr 2) n 58)))
+          (if (fx< v0 0) (vec nil "expected ':' in tensor")
+            (let* ((fs1 (put fseen fk t))
+                   (res (cond
+                          ((equal fk "dtype")
+                           (let ((dr (js/vlm-parse-json-str s v0)))
+                             (if (not (at dr 0)) (vec nil "bad dtype")
+                               (let ((di (st-dtype-info (at dr 1))))
+                                 (if (fx= (cdr di) 0) (vec nil "unknown safetensors dtype")
+                                   (vec t (at dr 2) (fxor mask 1) (car di) (cdr di) shp o0 o1))))))
+                          ((equal fk "shape")
+                           (let ((sr (parse-u64-arr s v0 n 0 0)))
+                             (if (not (at sr 0)) (vec nil "bad shape")
+                               (vec t (at sr 3) (fxor mask 2) dtc dtb (at sr 1) o0 o1))))
+                          ((equal fk "data_offsets")
+                           (let ((or1 (parse-u64-arr s v0 n 0 2)))
+                             (if (or (not (at or1 0)) (not (fx= (at or1 2) 2))) (vec nil "bad data_offsets")
+                               (vec t (at or1 3) (fxor mask 4) dtc dtb shp (car (at or1 1)) (car (cdr (at or1 1)))))))
+                          (t (vec nil "unknown tensor metadata field")))))
+              (if (not (at res 0)) res
+                (let ((ia (js/vlm-skip-ws s (at res 1))))
+                  (cond ((fx>= ia n) (vec nil "unterminated tensor object"))
+                        ((fx= (byte s ia) 125)
+                         (if (not (fx= (at res 2) 7)) (vec nil "incomplete tensor entry")
+                           (vec t (fx+ ia 1) (at res 3) (at res 4) (at res 5) (at res 6) (at res 7))))
+                        ((fx= (byte s ia) 44)
+                         (parse-tensor-fields s (fx+ ia 1) n fs1 (at res 2) (at res 3) (at res 4)
+                                              (at res 5) (at res 6) (at res 7)))
+                        (t (vec nil "expected ',' in tensor")))))))))))
+
+  ;; Parses one tensor object starting at '{' and validates bounds, overflow, and uniqueness.
+  (def- parse-tensor-obj ((s str) (i i64) (n i64) (path str) (fsize i64) (dbase i64)
+                          (key str) (entries any)) -> (vec any)
+    (let ((i0 (expect-ch s i n 123)))
+      (if (fx< i0 0) (vec (cu/VLM_ERR_IO) "tensor entry must be object" 0 nil nil)
+        (let ((i1 (js/vlm-skip-ws s i0)))
+          (if (and (fx< i1 n) (fx= (byte s i1) 125)) (vec (cu/VLM_ERR_IO) "incomplete tensor entry" 0 nil nil)
+            (let ((fr (parse-tensor-fields s i1 n (map) 0 99 0 nil 0 0)))
+              (if (not (at fr 0)) (vec (cu/VLM_ERR_IO) (at fr 1) 0 nil nil)
+                (let* ((o0 (at fr 5)) (o1 (at fr 6))
+                       (ep (shape-prod (at fr 4) 1))
+                       (bp (if (car ep) (mul-ok (cdr ep) (at fr 3)) (cons nil 0))))
+                  (cond
+                    ((or (fx< o1 o0) (fx> dbase fsize) (fx> o1 (fx- fsize dbase)))
+                     (vec (cu/VLM_ERR_BOUNDS) "tensor out of file bounds" 0 nil nil))
+                    ((not (car ep)) (vec (cu/VLM_ERR_INVALID_ARG) "shape overflow" 0 nil nil))
+                    ((or (not (car bp)) (not (fx= (cdr bp) (fx- o1 o0))))
+                     (vec (cu/VLM_ERR_INVALID_ARG) "tensor shape/dtype byte length mismatch" 0 nil nil))
+                    ((map-has entries key) (vec (cu/VLM_ERR_INVALID_ARG) "duplicate tensor across shards" 0 nil nil))
+                    (t (vec (cu/VLM_OK) "" (at fr 1) (cons o0 o1)
+                            (vec path (at fr 2) (fx+ dbase o0) (fx- o1 o0) (at fr 4)))))))))))))
+
+  ;; Pure root-object parser for safetensors header; returns (vec rc msg next-i spans loc).
+  (def- parse-hdr-root ((s str) (i i64) (n i64) (path str) (fsize i64) (dbase i64)
+                        (entries any) (top-seen (map str bool)) (spans (list (pair i64 i64))) (loc any)) -> (vec any)
+    (let ((kr (js/vlm-parse-json-str s i)))
+      (if (or (not (at kr 0)) (map-has top-seen (at kr 1))) (vec (cu/VLM_ERR_IO) "bad or duplicate header key" 0 nil nil)
+        (let ((key (at kr 1)) (v0 (expect-ch s (at kr 2) n 58)))
+          (if (fx< v0 0) (vec (cu/VLM_ERR_IO) "expected ':'" 0 nil nil)
+            (let* ((ts1 (put top-seen key t))
+                   (step (if (equal key "__metadata__")
+                           (let ((m0 (expect-ch s v0 n 123)))
+                             (if (fx< m0 0) (vec (cu/VLM_ERR_IO) "__metadata__ must be object" 0 spans loc)
+                               (let ((m1 (js/vlm-skip-ws s m0)))
+                                 (if (and (fx< m1 n) (fx= (byte s m1) 125)) (vec (cu/VLM_OK) "" (fx+ m1 1) spans loc)
+                                   (let ((mr (parse-meta-go s m1 n (map))))
+                                     (if (not (car mr)) (vec (cu/VLM_ERR_IO) "malformed __metadata__" 0 spans loc)
+                                       (vec (cu/VLM_OK) "" (cdr mr) spans loc)))))))
+                           (let ((tr (parse-tensor-obj s v0 n path fsize dbase key entries)))
+                             (if (not (fx= (at tr 0) (cu/VLM_OK))) (vec (at tr 0) (at tr 1) 0 spans loc)
+                               (vec (cu/VLM_OK) "" (at tr 2) (cons (at tr 3) spans) (cons (cons key (at tr 4)) loc)))))))
+              (if (not (fx= (at step 0) (cu/VLM_OK))) step
+                (let ((ia (js/vlm-skip-ws s (at step 2))))
+                  (cond ((fx>= ia n) (vec (cu/VLM_ERR_IO) "unterminated header root" 0 nil nil))
+                        ((fx= (byte s ia) 125) (vec (cu/VLM_OK) "" (fx+ ia 1) (at step 3) (at step 4)))
+                        ((fx= (byte s ia) 44)
+                         (parse-hdr-root s (fx+ ia 1) n path fsize dbase entries ts1 (at step 3) (at step 4)))
+                        (t (vec (cu/VLM_ERR_IO) "expected ',' in root" 0 nil nil)))))))))))
+
+  ;; Parses and validates one safetensors shard header transactionally, returning (pair rc entries).
+  (def vlm-parse-safetensors-hdr ((path str) (fd i64) (fsize i64) (entries any) (err int)) -> (pair i64 any) !ffi
+    (let ((b8 (if (fx< fsize 8) 0 (cu/c-calloc 1 8))))
+      (if (= b8 0) (cons (set-err err (cu/VLM_ERR_IO) (cat "invalid safetensors header length (" path ")")) entries)
+        (let* ((ok8 (vlm-pread-exact fd b8 8 0)) (lo (ffi-read-u32 b8 0)) (hi (ffi-read-u32 b8 4)))
+          (cu/c-free b8)
+          (if (or (not ok8) (not (fx= hi 0)) (fx<= lo 0) (fx> lo 67108864) (fx> lo (fx- fsize 8)))
+            (cons (set-err err (cu/VLM_ERR_IO) (cat "invalid safetensors header length (" path ")")) entries)
+            (let ((hbuf (cu/c-calloc 1 lo)))
+              (if (or (= hbuf 0) (not (vlm-pread-exact fd hbuf lo 8)))
+                (progn (cu/c-free hbuf) (cons (set-err err (cu/VLM_ERR_IO) (cat "short read on header (" path ")")) entries))
+                (let ((hdr (ffi-read-str hbuf lo)) (dbase (fx+ 8 lo)))
+                  (cu/c-free hbuf)
+                  (let* ((i0 (if (js/vlm-valid-utf8 hdr) (expect-ch hdr 0 lo 123) -2))
+                         (rr (cond
+                               ((fx= i0 -2) (vec (cu/VLM_ERR_IO) "invalid UTF-8 in safetensors header" 0 nil nil))
+                               ((fx< i0 0) (vec (cu/VLM_ERR_IO) "malformed safetensors header root" 0 nil nil))
+                               (t (let ((i1 (js/vlm-skip-ws hdr i0)))
+                                    (if (and (fx< i1 lo) (fx= (byte hdr i1) 125)) (vec (cu/VLM_OK) "" (fx+ i1 1) nil nil)
+                                      (parse-hdr-root hdr i1 lo path fsize dbase entries (map) nil nil)))))))
+                    (cond
+                      ((not (fx= (at rr 0) (cu/VLM_OK)))
+                       (cons (set-err err (at rr 0) (cat (at rr 1) " (" path ")")) entries))
+                      ((not (fx= (js/vlm-skip-ws hdr (at rr 2)) lo))
+                       (cons (set-err err (cu/VLM_ERR_IO) (cat "malformed safetensors header JSON (" path ")")) entries))
+                      (t (let ((vc (verify-spans (sort-spans (at rr 3)) 0 (fx- fsize dbase))))
+                           (cond
+                             ((fx= vc 1) (cons (set-err err (cu/VLM_ERR_INVALID_ARG) (cat "overlapping or non-contiguous payload intervals (" path ")")) entries))
+                             ((fx= vc 2) (cons (set-err err (cu/VLM_ERR_INVALID_ARG) (cat "unindexed trailing payload bytes (" path ")")) entries))
+                             (t (cons (cu/VLM_OK) (commit-entries (at rr 4) entries))))))))))))))))
+
+  ;; Converts cnt F32 elements from src to BF16 RNE at dst; returns false on NaN/Inf/overflow.
+  (def- conv-f32-bf16 ((src int) (dst int) (k i64) (cnt i64)) -> bool !ffi
+    (if (fx>= k cnt) t
+      (let ((bf (cu/vlm-f32-bits->bf16-rne (ffi-read-u32 src (fx* k 4)))))
+        (if (fx< bf 0) nil (progn (ffi-write-u16 dst (fx* k 2) bf) (conv-f32-bf16 src dst (fx+ k 1) cnt))))))
+
+  ;; Streams chunks of a contiguous BF16 or F32 tensor through h_stage with finiteness checks.
+  (def- upload-bf16-go ((eng int) (fd i64) (dtype i64) (elem-sz i64) (data-off i64) (dst-gpu int)
+                        (total i64) (max-chunk i64) (done i64) (err int)) -> i64 !ffi
+    (if (fx>= done total)
+      (cu/VLM_OK)
+      (let* ((rem (fx- total done))
+             (cnt (if (fx< max-chunk rem) max-chunk rem))
+             (slot0 (ffi-read-u64 eng (st/ENG_HSTAGE)))
+             (slot1 (+ slot0 33554432)))
+        (cond
+          ((not (vlm-pread-exact fd slot0 (fx* cnt elem-sz) (fx+ data-off (fx* done elem-sz))))
+           (set-err err (cu/VLM_ERR_IO) "short pread during tensor upload"))
+          ((not (if (fx= dtype 0) (cu/vlm-bf16-finite-buf? slot0 cnt) (conv-f32-bf16 slot0 slot1 0 cnt)))
+           (set-err err (cu/VLM_ERR_NONFINITE) (if (fx= dtype 0) "nonfinite BF16 weight" "nonfinite F32 weight")))
+          (t
+           (let ((rc (htod-drain eng (+ dst-gpu (fx* done 2)) (if (fx= dtype 0) slot0 slot1)
+                                 (fx* cnt 2) "vlm_upload_tensor_bf16" err)))
+             (if (not (fx= rc (cu/VLM_OK))) rc
+               (upload-bf16-go eng fd dtype elem-sz data-off dst-gpu total max-chunk (fx+ done cnt) err))))))))
+
+  ;; Uploads a BF16 or F32 safetensors entry into dst-gpu verifying exact shape, dtype, and finiteness.
+  (def vlm-upload-tensor-bf16 ((eng int) (fd i64) (entry any) (dst-gpu int)
+                               (expect-shape (list i64)) (err int)) -> i64 !ffi
+    (let* ((dtype (at entry 1))
+           (elem-sz (if (or (fx= dtype 0) (fx= dtype 1)) (fxshl 2 dtype) 0))
+           (ep (shape-prod expect-shape 1))
+           (bp (if (car ep) (mul-ok (cdr ep) elem-sz) (cons nil 0))))
+      (cond ((not (car ep)) (cu/VLM_ERR_INVALID_ARG))
+            ((or (fx= elem-sz 0) (not (car bp)) (not (fx= (at entry 3) (cdr bp)))
+                 (not (shape-eq? (at entry 4) expect-shape)))
+             (set-err err (cu/VLM_ERR_INVALID_ARG) "tensor byte/dtype/shape mismatch"))
+            (t (upload-bf16-go eng fd dtype elem-sz (at entry 2) dst-gpu (cdr ep)
+                               (if (fx= dtype 0) 33554432 8388608) 0 err)))))
+
+  ;; Copies/converts rcnt rows from slot0 (src-cols) into zero-padded slot1 (dst-cols).
+  (def- pad-rows-go ((dtype i64) (slot0 int) (slot1 int) (src-cols i64) (src-rb i64)
+                     (dst-rb i64) (r i64) (rcnt i64) (err int)) -> i64 !ffi
+    (if (fx>= r rcnt) (cu/VLM_OK)
+      (let* ((sptr (+ slot0 (fx* r src-rb))) (dptr (+ slot1 (fx* r dst-rb)))
+             (ok (if (fx= dtype 0)
+                   (and (cu/vlm-bf16-finite-buf? sptr src-cols) (progn (cu/c-memcpy dptr sptr (fx* src-cols 2)) t))
+                   (conv-f32-bf16 sptr dptr 0 src-cols))))
+        (if (not ok)
+          (set-err err (cu/VLM_ERR_NONFINITE) (if (fx= dtype 0) "nonfinite padded BF16 weight" "nonfinite padded F32 weight"))
+          (pad-rows-go dtype slot0 slot1 src-cols src-rb dst-rb (fx+ r 1) rcnt err)))))
+
+  ;; Streams padded 2D row batches through h_stage to dst-gpu with drain per batch.
+  (def- upload-pad-go ((eng int) (fd i64) (dtype i64) (data-off i64) (dst-gpu int) (rows i64)
+                       (src-cols i64) (src-rb i64) (dst-rb i64) (max-rows i64) (rdone i64) (err int)) -> i64 !ffi
+    (if (fx>= rdone rows) (cu/VLM_OK)
+      (let* ((rem (fx- rows rdone)) (rcnt (if (fx< max-rows rem) max-rows rem))
+             (slot0 (ffi-read-u64 eng (st/ENG_HSTAGE))) (slot1 (+ slot0 33554432)))
+        (if (not (vlm-pread-exact fd slot0 (fx* rcnt src-rb) (fx+ data-off (fx* rdone src-rb))))
+          (set-err err (cu/VLM_ERR_IO) "short pread during padded upload")
+          (progn
+            (cu/c-memset slot1 0 (fx* rcnt dst-rb))
+            (let* ((prc (pad-rows-go dtype slot0 slot1 src-cols src-rb dst-rb 0 rcnt err))
+                   (drc (if (fx= prc (cu/VLM_OK))
+                          (htod-drain eng (+ dst-gpu (fx* rdone dst-rb)) slot1 (fx* rcnt dst-rb) "vlm_upload_padded_2d" err)
+                          prc)))
+              (if (not (fx= drc (cu/VLM_OK))) drc
+                (upload-pad-go eng fd dtype data-off dst-gpu rows src-cols src-rb dst-rb max-rows (fx+ rdone rcnt) err))))))))
+
+  ;; Uploads a 2D BF16/F32 tensor zero-padding each row from src-cols to dst-cols.
+  (def vlm-upload-padded-2d ((eng int) (fd i64) (entry any) (dst-gpu int) (rows i64)
+                             (src-cols i64) (dst-cols i64) (expect-shape (list i64)) (err int)) -> i64 !ffi
+    (let* ((dtype (at entry 1))
+           (elem-sz (if (or (fx= dtype 0) (fx= dtype 1)) (fxshl 2 dtype) 0))
+           (srp (mul-ok src-cols elem-sz)) (drp (mul-ok dst-cols 2))
+           (ebp (if (car srp) (mul-ok rows (cdr srp)) (cons nil 0))))
+      (if (or (fx= elem-sz 0) (fx<= rows 0) (fx<= src-cols 0) (fx< dst-cols src-cols)
+              (not (car srp)) (not (car drp)) (not (car ebp))
+              (not (fx= (at entry 3) (cdr ebp))) (not (shape-eq? (at entry 4) expect-shape)))
+        (set-err err (cu/VLM_ERR_INVALID_ARG) "padded tensor byte/dtype/shape mismatch")
+        (let* ((srb (cdr srp)) (drb (cdr drp))
+               (m1 (fx/ 33554432 srb)) (m2 (fx/ 16777216 drb))
+               (mr0 (if (fx< rows m1) rows m1)) (max-rows (if (fx< mr0 m2) mr0 m2)))
+          (if (fx= max-rows 0) (set-err err (cu/VLM_ERR_BOUNDS) "padded tensor row exceeds staging slot")
+            (upload-pad-go eng fd dtype (at entry 2) dst-gpu rows src-cols srb drb max-rows 0 err))))))
+
+  ;; Parses strict generation_config.json root object tracking eos_token_id and pad_token_id.
+  (def- parse-gcfg-obj ((s str) (i i64) (n i64) (vocab i64) (seen (map str bool))
+                        (eos (list i64)) (neos i64) (pad i64)) -> (vec any)
+    (let ((kr (js/vlm-parse-json-str s i)))
+      (if (or (not (at kr 0)) (map-has seen (at kr 1))) (vec nil "bad or duplicate key in generation_config.json" nil 0 -1)
+        (let ((k (at kr 1)) (v0 (expect-ch s (at kr 2) n 58)))
+          (if (fx< v0 0) (vec nil "expected ':' in generation_config.json" nil 0 -1)
+            (let* ((s1 (put seen k t))
+                   (step (cond
+                           ((equal k "eos_token_id")
+                            (let ((e0 (js/vlm-skip-ws s v0)))
+                              (if (and (fx< e0 n) (fx= (byte s e0) 91))
+                                (let ((er (parse-u64-arr s e0 n vocab 8)))
+                                  (if (not (at er 0)) (vec nil "bad eos_token_id") (vec t (at er 3) (at er 1) (at er 2) pad)))
+                                (let ((ur (js/vlm-parse-json-u64 s e0)))
+                                  (if (or (not (at ur 0)) (fx>= (at ur 1) vocab)) (vec nil "bad eos_token_id")
+                                    (vec t (at ur 2) (list (at ur 1)) 1 pad))))))
+                           ((equal k "pad_token_id")
+                            (let ((pr (js/vlm-parse-json-u64 s v0)))
+                              (if (or (not (at pr 0)) (fx>= (at pr 1) vocab)) (vec nil "bad pad_token_id")
+                                (vec t (at pr 2) eos neos (at pr 1)))))
+                           (t (let ((sr (js/vlm-skip-json-val s v0 0)))
+                                (if (not (car sr)) (vec nil "malformed value in generation_config.json")
+                                  (vec t (cdr sr) eos neos pad)))))))
+              (if (not (at step 0)) (vec nil (at step 1) nil 0 -1)
+                (let ((ia (js/vlm-skip-ws s (at step 1))))
+                  (cond ((fx>= ia n) (vec nil "unterminated generation_config.json" nil 0 -1))
+                        ((fx= (byte s ia) 125)
+                         (if (or (not (fx= (js/vlm-skip-ws s (fx+ ia 1)) n)) (fx<= (at step 3) 0) (fx< (at step 4) 0))
+                           (vec nil "generation_config.json incomplete" nil 0 -1)
+                           (vec t "" (at step 2) (at step 3) (at step 4))))
+                        ((fx= (byte s ia) 44)
+                         (parse-gcfg-obj s (fx+ ia 1) n vocab s1 (at step 2) (at step 3) (at step 4)))
+                        (t (vec nil "expected ',' in generation_config.json" nil 0 -1)))))))))))
+
+  ;; Writes parsed EOS token ids into eng->eos_ids[0..7] (zero-filling unused slots).
+  (def- write-eos-ids ((eng int) (eos (list i64)) (idx i64)) -> i64 !ffi
+    (if (fx>= idx 8) 0
+      (progn (ffi-write-i32 eng (fx+ (st/ENG_EOS_IDS) (fx* idx 4)) (if (null eos) 0 (car eos)))
+             (write-eos-ids eng (if (null eos) nil (cdr eos)) (fx+ idx 1)))))
+
+  ;; Opens, validates, and commits dir/generation_config.json EOS/pad tokens to eng.
+  (def vlm-parse-generation-config ((dir str) (eng int) (err int)) -> i64 !ffi
+    (let* ((fd (cu/c-open (cat dir "/generation_config.json") 2048))
+           (sz (if (fx< fd 0) -2 (fstat-reg fd))))
+      (cond
+        ((fx< fd 0) (set-err err (cu/VLM_ERR_INVALID_ARG) "required generation_config.json missing"))
+        ((or (fx<= sz 0) (fx> sz 1048576))
+         (progn (cu/c-close fd) (set-err err (cu/VLM_ERR_INVALID_ARG) "invalid generation_config.json file")))
+        (t
+         (let* ((buf (cu/c-calloc 1 sz)) (rok (and (not (= buf 0)) (vlm-pread-exact fd buf sz 0))))
+           (cu/c-close fd)
+           (if (not rok) (progn (cu/c-free buf) (set-err err (cu/VLM_ERR_IO) "failed to read generation_config.json"))
+             (let* ((s (ffi-read-str buf sz)) (_ (cu/c-free buf))
+                    (i0 (if (js/vlm-valid-utf8 s) (expect-ch s 0 sz 123) -2))
+                    (vocab (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_VOCAB)))
+                    (gr (cond ((fx= i0 -2) (vec nil "invalid UTF-8 in generation_config.json" nil 0 -1))
+                              ((fx< i0 0) (vec nil "malformed generation_config.json" nil 0 -1))
+                              (t (let ((i1 (js/vlm-skip-ws s i0)))
+                                   (if (and (fx< i1 sz) (fx= (byte s i1) 125))
+                                     (vec nil "generation_config.json incomplete" nil 0 -1)
+                                     (parse-gcfg-obj s i1 sz vocab (map) nil 0 -1)))))))
+               (if (not (at gr 0)) (set-err err (cu/VLM_ERR_INVALID_ARG) (at gr 1))
+                 (progn (ffi-write-i32 eng (st/ENG_NUM_EOS) (at gr 3))
+                        (write-eos-ids eng (at gr 2) 0)
+                        (ffi-write-i32 eng (st/ENG_PAD_ID) (at gr 4))
+                        (cu/VLM_OK))))))))))
+
+  ;; Closes every file descriptor in open-fds list.
+  (def- close-all-fds ((fds (list i64))) -> i64 !ffi
+    (if (null fds) 0 (progn (cu/c-close (car fds)) (close-all-fds (cdr fds)))))
+
+  ;; Opens each unique regular shard once and parses its safetensors header.
+  (def- open-shards-go ((paths (list str)) (fds (map str i64)) (ofds (list i64)) (entries any) (err int)) -> (vec any) !ffi
+    (if (null paths) (vec (cu/VLM_OK) fds ofds entries)
+      (let ((sp (car paths)))
+        (if (map-has fds sp)
+          (vec (set-err err (cu/VLM_ERR_INVALID_ARG) (cat "duplicate shard path " sp)) fds ofds entries)
+          (let ((fd (cu/c-open sp 2048)))
+            (if (fx< fd 0) (vec (set-err err (cu/VLM_ERR_IO) (cat "cannot open shard " sp)) fds ofds entries)
+              (let ((fsize (fstat-reg fd)))
+                (if (fx< fsize 0)
+                  (progn (cu/c-close fd) (vec (set-err err (cu/VLM_ERR_IO) (cat "non-regular shard " sp)) fds ofds entries))
+                  (let* ((fds1 (put fds sp fd)) (ofds1 (cons fd ofds))
+                         (pr (vlm-parse-safetensors-hdr sp fd fsize entries err)))
+                    (if (not (fx= (car pr) (cu/VLM_OK))) (vec (car pr) fds1 ofds1 (cdr pr))
+                      (open-shards-go (cdr paths) fds1 ofds1 (cdr pr) err)))))))))))
+
+  ;; Verifies tensor shape list matches VlmTensorSpec shape[0..ndim-1] at (ts + 36).
+  (def- manifest-shape-eq? ((shp (list i64)) (ts int) (d i64) (ndim i64)) -> bool !ffi
+    (cond ((fx>= d ndim) (null shp))
+          ((or (null shp) (not (fx= (car shp) (ffi-read-u32 ts (fx+ 36 (fx* d 4)))))) nil)
+          (t (manifest-shape-eq? (cdr shp) ts (fx+ d 1) ndim))))
+
+  ;; Builds a 0-indexed map from shard index -> shard path for O(1) manifest lookup.
+  (def- index-shards ((paths (list str)) (idx i64) (m (map i64 str))) -> (pair i64 (map i64 str))
+    (if (null paths) (cons idx m) (index-shards (cdr paths) (fx+ idx 1) (put m idx (car paths)))))
+
+  ;; Validates every VlmTensorSpec entry in manifest against parsed safetensors entries.
+  (def- check-manifest-go ((tensors int) (ti i64) (nt i64) (nshards i64) (smap (map i64 str))
+                           (entries any) (err int)) -> i64 !ffi
+    (if (fx>= ti nt) (cu/VLM_OK)
+      (let* ((ts (+ tensors (fx* ti 56))) (nptr (ffi-read-u64 ts 0))
+             (sidx (ffi-read-u32 ts 8)) (ndim (ffi-read-u32 ts 32)))
+        (if (or (= nptr 0) (fx< sidx 0) (fx>= sidx nshards) (fx<= ndim 0) (fx> ndim 5))
+          (set-err err (cu/VLM_ERR_INVALID_ARG) "invalid manifest tensor spec")
+          (let ((tname (cu/c-cstr->str nptr)))
+            (if (not (map-has entries tname))
+              (set-err err (cu/VLM_ERR_INVALID_ARG) (cat "manifest spec mismatch for " tname))
+              (let* ((ent (get entries tname)) (off (at ent 2)) (blen (at ent 3)))
+                (if (or (not (equal (at ent 0) (get smap sidx))) (not (fx= (at ent 1) (ffi-read-u32 ts 12)))
+                        (not (fx= (ffi-read-u32 ts 16) (fxand off 4294967295)))
+                        (not (fx= (ffi-read-u32 ts 20) (fxshr off 32)))
+                        (not (fx= (ffi-read-u32 ts 24) (fxand blen 4294967295)))
+                        (not (fx= (ffi-read-u32 ts 28) (fxshr blen 32)))
+                        (not (manifest-shape-eq? (at ent 4) ts 0 ndim)))
+                  (set-err err (cu/VLM_ERR_INVALID_ARG) (cat "manifest spec mismatch for " tname))
+                  (check-manifest-go tensors (fx+ ti 1) nt nshards smap entries err)))))))))
+
+  ;; Uploads prefixed tensor specs: (vec suf off ex shp) or padded (vec suf off rows sc dc shp).
+  (def- upload-specs ((eng int) (fds (map str i64)) (entries any) (pfx str) (base int) (specs any) (err int)) -> i64 !ffi
+    (if (null specs) (cu/VLM_OK)
+      (let* ((sp (car specs)) (nm (cat pfx (at sp 0))))
+        (if (not (map-has entries nm)) (set-err err (cu/VLM_ERR_INVALID_ARG) (cat "missing tensor " nm))
+          (let* ((ent (get entries nm)) (fd (get fds (at ent 0))) (ptr (ffi-read-u64 base (at sp 1)))
+                 (rc (if (fx= (len sp) 6)
+                       (vlm-upload-padded-2d eng fd ent ptr (at sp 2) (at sp 3) (at sp 4) (at sp 5) err)
+                       (vlm-upload-tensor-bf16 eng fd ent (+ ptr (at sp 2)) (at sp 3) err))))
+            (if (not (fx= rc (cu/VLM_OK))) rc (upload-specs eng fds entries pfx base (cdr specs) err)))))))
+
+  ;; Uploads all Qwen2.5-VL ViT block weights (layers 0..depth-1) with gu_w/gu_b zero-padding.
+  (def- load-qvit-loop ((eng int) (fds (map str i64)) (entries any) (l i64) (depth i64)
+                        (hv i64) (iv i64) (ivp i64) (err int)) -> i64 !ffi
+    (if (fx>= l depth) (cu/VLM_OK)
+      (let* ((p (cat "visual.blocks." (str l) ".")) (w (st/vlm-qvit-ptr eng l))
+             (st-h (ffi-read-u64 eng (st/ENG_STREAM)))
+             (h1 (list hv)) (hh (list hv hv)) (q3 (list (fx* 3 hv))) (ih (list iv hv)) (i1 (list iv))
+             (r0 (upload-specs eng fds entries p w
+                   (list (vec "norm1.weight" 0 0 h1) (vec "attn.qkv.weight" 8 0 (list (fx* 3 hv) hv))
+                         (vec "attn.qkv.bias" 16 0 q3) (vec "attn.proj.weight" 24 0 hh)
+                         (vec "attn.proj.bias" 32 0 h1) (vec "norm2.weight" 40 0 h1)) err)))
+        (if (not (fx= r0 (cu/VLM_OK))) r0
+          (let ((r1 (if (or (not (fx= (cu/cu-memset-async (ffi-read-u64 w 48) 0 (fx* (fx* 2 ivp) (fx* hv 2)) st-h) 0))
+                            (not (fx= (cu/cu-memset-async (ffi-read-u64 w 56) 0 (fx* (fx* 2 ivp) 2) st-h) 0)))
+                      (progn (ffi-write-i32 eng (st/ENG_POISON) 1)
+                             (let ((drc (st/vlm-drain-stream eng err "gu_zero_pad_abort")))
+                               (if (not (fx= drc (cu/VLM_OK))) drc
+                                 (set-err err (cu/VLM_ERR_CUDA) "gu_w/gu_b zero-pad memset failed"))))
+                      (st/vlm-drain-stream eng err "gu_zero_pad"))))
+            (if (not (fx= r1 (cu/VLM_OK))) r1
+              (let ((r2 (upload-specs eng fds entries p w
+                          (list (vec "mlp.gate_proj.weight" 48 0 ih)
+                                (vec "mlp.up_proj.weight" 48 (fx* (fx* ivp hv) 2) ih)
+                                (vec "mlp.gate_proj.bias" 56 0 i1) (vec "mlp.up_proj.bias" 56 (fx* ivp 2) i1)
+                                (vec "mlp.down_proj.weight" 64 hv iv ivp (list hv iv))
+                                (vec "mlp.down_proj.bias" 72 0 h1)) err)))
+                (if (not (fx= r2 (cu/VLM_OK))) r2 (load-qvit-loop eng fds entries (fx+ l 1) depth hv iv ivp err)))))))))
+
+  ;; Uploads all Qwen2.5-VL LLM layer weights (layers 0..layers-1).
+  (def- load-qllm-loop ((eng int) (fds (map str i64)) (entries any) (l i64) (layers i64)
+                        (hl i64) (il i64) (kvl i64) (err int)) -> i64 !ffi
+    (if (fx>= l layers) (cu/VLM_OK)
+      (let* ((p (cat "model.layers." (str l) ".")) (w (st/vlm-qllm-ptr eng l))
+             (h1 (list hl)) (hh (list hl hl)) (kh (list kvl hl)) (k1 (list kvl)) (ih (list il hl))
+             (rc (upload-specs eng fds entries p w
+                   (list (vec "input_layernorm.weight" 0 0 h1) (vec "self_attn.q_proj.weight" 8 0 hh)
+                         (vec "self_attn.k_proj.weight" 8 (fx* (fx* hl hl) 2) kh)
+                         (vec "self_attn.v_proj.weight" 8 (fx* (fx* (fx+ hl kvl) hl) 2) kh)
+                         (vec "self_attn.q_proj.bias" 16 0 h1) (vec "self_attn.k_proj.bias" 16 (fx* hl 2) k1)
+                         (vec "self_attn.v_proj.bias" 16 (fx* (fx+ hl kvl) 2) k1)
+                         (vec "self_attn.o_proj.weight" 24 0 hh) (vec "post_attention_layernorm.weight" 32 0 h1)
+                         (vec "mlp.gate_proj.weight" 40 0 ih) (vec "mlp.up_proj.weight" 40 (fx* (fx* il hl) 2) ih)
+                         (vec "mlp.down_proj.weight" 48 0 (list hl il))) err)))
+        (if (not (fx= rc (cu/VLM_OK))) rc (load-qllm-loop eng fds entries (fx+ l 1) layers hl il kvl err)))))
+
+  ;; Uploads all Qwen2.5-VL checkpoint tensors into carved engine slab pointers.
+  (def- load-qwen-weights ((eng int) (fds (map str i64)) (entries any) (err int)) -> i64 !ffi
+    (let* ((c (+ eng (st/ENG_CFG))) (hv (ffi-read-u32 c (st/CFG_VH))) (hl (ffi-read-u32 c (st/CFG_LH)))
+           (hm (fx* 4 hv)) (v (ffi-read-u32 c (st/CFG_VOCAB)))
+           (r0 (upload-specs eng fds entries "visual." eng
+                 (list (vec "patch_embed.proj.weight" (st/Q_PATCH_VID) 0 (list hv 3 2 14 14))
+                       (vec "merger.ln_q.weight" (st/Q_M_LN) 0 (list hv))
+                       (vec "merger.mlp.0.weight" (st/Q_M_W0) 0 (list hm hm))
+                       (vec "merger.mlp.0.bias" (st/Q_M_B0) 0 (list hm))
+                       (vec "merger.mlp.2.weight" (st/Q_M_W2) 0 (list hl hm))
+                       (vec "merger.mlp.2.bias" (st/Q_M_B2) 0 (list hl))) err)))
+      (if (not (fx= r0 (cu/VLM_OK))) r0
+        (let ((r1 (load-qvit-loop eng fds entries 0 (ffi-read-u32 c (st/CFG_VDEPTH))
+                                  hv (ffi-read-u32 c (st/CFG_VINT)) (ffi-read-u32 c (st/CFG_VINTP)) err)))
+          (if (not (fx= r1 (cu/VLM_OK))) r1
+            (let* ((top (list (vec "model.embed_tokens.weight" (st/Q_EMBED) 0 (list v hl))
+                              (vec "model.norm.weight" (st/Q_FINAL_NORM) 0 (list hl))))
+                   (top2 (if (fx= (ffi-read-u32 c (st/CFG_TIE)) 0)
+                           (cons (vec "lm_head.weight" (st/Q_LM_HEAD) 0 (list v hl)) top) top))
+                   (r2 (upload-specs eng fds entries "" eng top2 err)))
+              (if (not (fx= r2 (cu/VLM_OK))) r2
+                (load-qllm-loop eng fds entries 0 (ffi-read-u32 c (st/CFG_LLAYERS)) hl
+                                (ffi-read-u32 c (st/CFG_LINT))
+                                (fx* (ffi-read-u32 c (st/CFG_LKV)) (ffi-read-u32 c (st/CFG_LHDIM))) err))))))))
+
+  ;; Uploads all 27 SigLIP encoder layer weights.
+  (def- load-siglip-loop ((eng int) (fds (map str i64)) (entries any) (l i64) (err int)) -> i64 !ffi
+    (if (fx>= l 27) (cu/VLM_OK)
+      (let* ((p (cat "vision_model.encoder.layers." (str l) ".")) (w (st/vlm-slay-ptr eng l))
+             (h1 (list 1152)) (hh (list 1152 1152)) (ih (list 4304 1152)) (hi (list 1152 4304)) (i1 (list 4304))
+             (rc (upload-specs eng fds entries p w
+                   (list (vec "layer_norm1.weight" 0 0 h1) (vec "layer_norm1.bias" 8 0 h1)
+                         (vec "self_attn.q_proj.weight" 16 0 hh) (vec "self_attn.k_proj.weight" 16 2654208 hh)
+                         (vec "self_attn.v_proj.weight" 16 5308416 hh) (vec "self_attn.q_proj.bias" 24 0 h1)
+                         (vec "self_attn.k_proj.bias" 24 2304 h1) (vec "self_attn.v_proj.bias" 24 4608 h1)
+                         (vec "self_attn.out_proj.weight" 32 0 hh) (vec "self_attn.out_proj.bias" 40 0 h1)
+                         (vec "layer_norm2.weight" 48 0 h1) (vec "layer_norm2.bias" 56 0 h1)
+                         (vec "mlp.fc1.weight" 64 0 ih) (vec "mlp.fc1.bias" 72 0 i1)
+                         (vec "mlp.fc2.weight" 80 0 hi) (vec "mlp.fc2.bias" 88 0 h1)) err)))
+        (if (not (fx= rc (cu/VLM_OK))) rc (load-siglip-loop eng fds entries (fx+ l 1) err)))))
+
+  ;; Uploads all SigLIP-SO400M-384 checkpoint tensors into carved engine slab pointers.
+  (def- load-siglip-weights ((eng int) (fds (map str i64)) (entries any) (err int)) -> i64 !ffi
+    (let* ((h1 (list 1152)) (hh (list 1152 1152)) (ih (list 4304 1152)) (hi (list 1152 4304)) (i1 (list 4304))
+           (r0 (upload-specs eng fds entries "vision_model." eng
+                 (list (vec "embeddings.patch_embedding.weight" (st/S_PATCH_W) 1152 588 592 (list 1152 3 14 14))
+                       (vec "embeddings.patch_embedding.bias" (st/S_PATCH_B) 0 h1)
+                       (vec "embeddings.position_embedding.weight" (st/S_POS_EMB) 0 (list 729 1152))
+                       (vec "post_layernorm.weight" (st/S_POST_LN_W) 0 h1) (vec "post_layernorm.bias" (st/S_POST_LN_B) 0 h1)
+                       (vec "head.probe" (st/S_PROBE) 0 (list 1 1 1152))
+                       (vec "head.attention.in_proj_weight" (st/S_HEAD_IN_W) 0 (list 3456 1152))
+                       (vec "head.attention.in_proj_bias" (st/S_HEAD_IN_B) 0 (list 3456))
+                       (vec "head.attention.out_proj.weight" (st/S_HEAD_O_W) 0 hh)
+                       (vec "head.attention.out_proj.bias" (st/S_HEAD_O_B) 0 h1)
+                       (vec "head.layernorm.weight" (st/S_HEAD_LN_W) 0 h1) (vec "head.layernorm.bias" (st/S_HEAD_LN_B) 0 h1)
+                       (vec "head.mlp.fc1.weight" (st/S_HEAD_FC1_W) 0 ih) (vec "head.mlp.fc1.bias" (st/S_HEAD_FC1_B) 0 i1)
+                       (vec "head.mlp.fc2.weight" (st/S_HEAD_FC2_W) 0 hi) (vec "head.mlp.fc2.bias" (st/S_HEAD_FC2_B) 0 h1)) err)))
+      (if (not (fx= r0 (cu/VLM_OK))) r0 (load-siglip-loop eng fds entries 0 err))))
+
+  ;; Opens shards once, checks optional manifest, uploads all family weights, and closes all fds.
+  (def vlm-load-shards-locked ((eng int) (shard-paths (list str)) (manifest int) (err int)) -> i64 !ffi
+    (let* ((or1 (open-shards-go shard-paths (map) nil (map) err))
+           (rc0 (at or1 0)) (fds (at or1 1)) (entries (at or1 3))
+           (rc1 (if (or (not (fx= rc0 (cu/VLM_OK))) (= manifest 0)) rc0
+                  (let ((nt (ffi-read-u32 manifest 12)))
+                    (if (fx<= nt 0) (cu/VLM_OK)
+                      (let ((tptr (ffi-read-u64 manifest 24)))
+                        (if (= tptr 0) (set-err err (cu/VLM_ERR_INVALID_ARG) "null manifest tensors")
+                          (let ((si (index-shards shard-paths 0 (map))))
+                            (check-manifest-go tptr 0 nt (car si) (cdr si) entries err))))))))
+           (fam (ffi-read-u32 (+ eng (st/ENG_CFG)) (st/CFG_FAMILY)))
+           (rc2 (cond ((not (fx= rc1 (cu/VLM_OK))) rc1)
+                      ((fx= fam (cu/VLM_FAMILY_QWEN25_VL)) (load-qwen-weights eng fds entries err))
+                      ((fx= fam (cu/VLM_FAMILY_SIGLIP)) (load-siglip-weights eng fds entries err))
+                      (t rc1))))
+      (close-all-fds (at or1 2))
+      (if (fx= rc2 (cu/VLM_OK)) (ffi-write-i32 eng (st/ENG_LOADED) 1))
+      rc2)))

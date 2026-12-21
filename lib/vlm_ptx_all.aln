@@ -1,0 +1,39 @@
+;;; lib/vlm_ptx_all.aln -- Pure-Alien PTX 7.0 (sm_80) & PTX 8.5 (sm_90a) Kernel Aggregators for AlienVLM.
+
+(module vlm_ptx_all
+  (import vlm_ptx_preproc :as pre)
+  (import vlm_ptx_ops :as ops)
+  (import vlm_ptx_rope :as rope)
+  (import vlm_ptx_flash :as fl)
+  (import vlm_ptx_siglip_flash :as sfl)
+  (import vlm_ptx_decode :as dec)
+  (import vlm_ptx_sampler :as samp)
+  (import vlm_ptx_sm90 :as sm90)
+  (export vlm-sm80-ptx-lines vlm-sm80-ptx-str vlm-sm90-ptx-lines vlm-sm90-ptx-str)
+
+  ;; Joins a list of PTX lines into one newline-terminated PTX string.
+  (def- join-lines ((xs (list str))) -> str
+    (cat (string-join xs "\n") "\n"))
+
+  ;; Returns all 38 sm_80 (PTX 7.0) AlienVLM kernel lines with module header.
+  (def vlm-sm80-ptx-lines () -> (list str)
+    (append (list ".version 7.0" ".target sm_80" ".address_size 64" "")
+            (append (pre/emit-vlm-preproc-ptx)
+                    (append (ops/emit-vlm-ops-ptx)
+                            (append (rope/emit-vlm-rope-ptx)
+                                    (append (fl/emit-vlm-flash-ptx)
+                                            (append (sfl/emit-vlm-siglip-flash-ptx)
+                                                    (append (dec/emit-vlm-decode-ptx)
+                                                            (samp/emit-vlm-sampler-ptx)))))))))
+
+  ;; Returns the full PTX 7.0 (sm_80) module string for all 38 AlienVLM base kernels.
+  (def vlm-sm80-ptx-str () -> str
+    (join-lines (vlm-sm80-ptx-lines)))
+
+  ;; Returns all 3 sm_90a (PTX 8.5) Hopper AlienVLM kernel lines with module header.
+  (def vlm-sm90-ptx-lines () -> (list str)
+    (sm90/emit-vlm-sm90-ptx))
+
+  ;; Returns the full PTX 8.5 (sm_90a) module string for all 3 Hopper AlienVLM kernels.
+  (def vlm-sm90-ptx-str () -> str
+    (join-lines (vlm-sm90-ptx-lines))))
