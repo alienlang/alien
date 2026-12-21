@@ -1,0 +1,2214 @@
+;;; tools/scripts/bench_history_debt.aln -- Shared 5-bucket hysteretic Debt-Bank (schema: 1).
+;;; Pure-Alien module implementing Layer 4 Debt-Bank accounting from docs/TRADEOFF-FRAMEWORK.md:
+;;; per-metric workload_sha scoping, 4-tuple cohort keys (host_profile, stage2_rss_mode,
+;;; pc_lib_os_rss_solo, host_toolchain_sha), schema: 2 live_run/transitions/cohort_bridge/
+;;; post-merge snapshot replay, fail-closed positive/non-negative validation, partial-row
+;;; pay_down_mode retention, and overflow-safe additive log-ratio math in O(N).
+
+(module bench_history_debt
+  (export compute-workload-sha compute-metric-workload-shas
+          compute-debt-bank compute-debt-bank-ex validate-append-debt-bank
+          synthesize-merge-reconciled find-recorded-frontier format-debt-bank-lines
+          classify-debt-bucket validate-pg-record-fields validate-v2-report-fields)
+  (import sjson :as j)
+  (import ml.math_pure :as math)
+
+  ;; ===========================================================================
+  ;; Strict-typed local aliases
+  ;; ===========================================================================
+
+  ;; One rebase event in an immutable structural-sharing chain #(rid metric log-ratio).
+  (type RebaseEv (tuple str str f64))
+  ;; Per-metric Debt-Bank state #(bucket workload-sha eff-best zero-locked current log-drift).
+  (type MetricState (tuple str str f64 bool f64 f64))
+  ;; Per-commit/cohort Debt-Bank state:
+  ;; #(metrics-map pay-down-vec rb-set rf-map log-rb-tot rb-chain rb-depth cohort-key state-id absorbed-sids).
+  (type CohortState
+    (tuple (map str MetricState) (vec bool) (map str bool) (map str f64) (map str f64)
+           (list RebaseEv) i64 str i64 (map str bool)))
+  ;; Final evaluated bucket summary #(worst-metric eff-best current log-drift pay-down cap-breached).
+  (type BucketEval (tuple str f64 f64 f64 bool bool))
+  ;; Extracted metric item #(canonical-id bucket value).
+  (type MetricItem (tuple str str f64))
+  ;; Live-item accumulator #(metrics-map out-rb out-rf out-lrt out-chain out-depth rl-err).
+  (type LiveAcc
+    (tuple (map str MetricState) (map str bool) (map str f64) (map str f64) (list RebaseEv) i64 (? str)))
+  ;; Result of O(1)/O(|unshared|) merge rebase diff:
+  ;; #(err diff-for-p1 diff-for-p2 merged-rb merged-rf merged-lrt merged-chain merged-depth u1-set u2-set).
+  (type MergeRbDiff
+    (tuple (? str) (map str f64) (map str f64) (map str bool) (map str f64) (map str f64)
+           (list RebaseEv) i64 (map str bool) (map str bool)))
+  ;; Replay accumulator #(err cohorts by-commit auth-commits active-ck last-active-commit last-rec rl-err).
+  (type (ReplayAcc v)
+    (tuple (? str) (map str CohortState) (map str CohortState) (map str bool) str str (? (map str v)) (? str)))
+
+  ;; ===========================================================================
+  ;; Pure string, sorting, JSON, and IEEE-754 math helpers
+  ;; ===========================================================================
+
+  ;; Coerces a JSON-compatible value into the map's polymorphic value type.
+  (def- (jnode input output) ((value input)) -> output
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Inserts key -> val into map m (thread-last argument order for ->> pipelines).
+  (def- (tput a b) ((key str) (val a) (m (map str b))) -> (map str b)
+    (put m key (jnode val)))
+
+  ;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Finds first non-whitespace index in s starting at i.
+  (def- trim-l-loop ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((ws-byte-p (byte s i)) (trim-l-loop s (fx+ i 1) n))
+      (t i)))
+
+  ;; Finds one-past-last non-whitespace index in s scanning downward from j.
+  (def- trim-r-loop ((s str) (j i64) (lo i64)) -> i64
+    (cond
+      ((fx<= j lo) lo)
+      ((ws-byte-p (byte s (fx- j 1))) (trim-r-loop s (fx- j 1) lo))
+      (t j)))
+
+  ;; Trims leading and trailing ASCII whitespace from s.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (l (trim-l-loop s 0 n))
+           (r (trim-r-loop s n l)))
+      (sub s l r)))
+
+  ;; Compares prefix bytes of s against p from offset i.
+  (def- starts-with-loop ((s str) (p str) (i i64) (np i64)) -> bool
+    (cond
+      ((fx>= i np) t)
+      ((not (fx= (byte s i) (byte p i))) nil)
+      (t (starts-with-loop s p (fx+ i 1) np))))
+
+  ;; True iff s starts with prefix p.
+  (def- starts-with? ((s str) (p str)) -> bool
+    (let ((np (len p)))
+      (if (fx< (len s) np) nil (starts-with-loop s p 0 np))))
+
+  ;; Compares suffix bytes of s at offset off against suf from index i.
+  (def- ends-with-loop ((s str) (suf str) (off i64) (i i64) (ns i64)) -> bool
+    (cond
+      ((fx>= i ns) t)
+      ((not (fx= (byte s (fx+ off i)) (byte suf i))) nil)
+      (t (ends-with-loop s suf off (fx+ i 1) ns))))
+
+  ;; True iff s ends with suffix suf.
+  (def- ends-with? ((s str) (suf str)) -> bool
+    (let ((ns (len suf))
+          (n (len s)))
+      (if (fx< n ns) nil (ends-with-loop s suf (fx- n ns) 0 ns))))
+
+  ;; Matches needle nd at position pos of haystack s starting at j.
+  (def- match-at-loop ((s str) (nd str) (pos i64) (j i64) (nn i64)) -> bool
+    (cond
+      ((fx>= j nn) t)
+      ((not (fx= (byte s (fx+ pos j)) (byte nd j))) nil)
+      (t (match-at-loop s nd pos (fx+ j 1) nn))))
+
+  ;; Searches for needle nd inside s from index i up to lim.
+  (def- contains-loop ((s str) (nd str) (i i64) (lim i64) (nn i64)) -> bool
+    (cond
+      ((fx> i lim) nil)
+      ((match-at-loop s nd i 0 nn) t)
+      (t (contains-loop s nd (fx+ i 1) lim nn))))
+
+  ;; True iff string s contains substring nd.
+  (def- contains? ((s str) (nd str)) -> bool
+    (let ((ns (len s))
+          (nn (len nd)))
+      (cond
+        ((fx= nn 0) t)
+        ((fx< ns nn) nil)
+        (t (contains-loop s nd 0 (fx- ns nn) nn)))))
+
+  ;; Compares byte strings a and b lexicographically from offset i, returning t iff a <= b.
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-le-loop a b (fx+ i 1) na nb))))
+
+  ;; Returns t iff string a is lexicographically <= string b.
+  (def- str-le ((a str) (b str)) -> bool
+    (str-le-loop a b 0 (len a) (len b)))
+
+  ;; True iff string a is strictly lexicographically less than string b.
+  (def- str-lt ((a str) (b str)) -> bool
+    (and (not (equal a b)) (str-le a b)))
+
+  ;; Merges two sorted string lists in O(N).
+  (def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((str-le (car a) (car b)) (merge-strs (cdr a) b (cons (car a) acc)))
+      (t (merge-strs a (cdr b) (cons (car b) acc)))))
+
+  ;; Splits string list xs into two alternating halves for O(N log N) merge sort.
+  (def- split-strs ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (if (null xs)
+      (cons a b)
+      (split-strs (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts string list xs lexicographically ascending in O(N log N).
+  (def- sort-strs ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-strs xs nil nil)))
+        (merge-strs (sort-strs (car sp)) (sort-strs (cdr sp)) nil))))
+
+  ;; True iff byte b is a lowercase ASCII hexadecimal digit [0-9a-f].
+  (def- lower-hex-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Scans s[i..n) checking every byte is lowercase ASCII hex.
+  (def- lower-hex-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((lower-hex-byte-p (byte s i)) (lower-hex-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff s is a 40-char lowercase ASCII hexadecimal SHA string.
+  (def- hex40-p ((s str)) -> bool
+    (and (fx= (len s) 40) (lower-hex-loop s 0 40)))
+
+  ;; Tests whether an f64 value is finite (neither NaN nor +/-infinity).
+  (def- f64-finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Tests whether an f64 value is finite and strictly greater than 0.0.
+  (def- f64-pos-finite-p ((x f64)) -> bool
+    (and (f64-finite-p x) (f64> x 0.0)))
+
+  ;; True iff x >= y for finite f64 values.
+  (def- f64-ge ((x f64) (y f64)) -> bool
+    (or (f64> x y) (f64= x y)))
+
+  ;; Returns the larger of two finite f64 values.
+  (def- f64-max ((a f64) (b f64)) -> f64
+    (if (f64> a b) a b))
+
+  ;; Converts a JSON value to finite f64 if numeric (f64 or i64), else nil.
+  (def- (val->finite-f64 v) ((val v)) -> (? f64)
+    (cond
+      ((f64p val) (if (f64-finite-p val) val nil))
+      ((fixnump val) (let ((fv (f64 val))) (if (f64-finite-p fv) fv nil)))
+      (t nil)))
+
+  ;; Formats finite f64 x to 2 decimal places for human-readable Debt-Bank status lines.
+  (def- fmt-f64-2 ((x f64)) -> str
+    (if (not (f64-finite-p x))
+      "nan"
+      (let* ((neg (f64< x 0.0))
+             (ax (if neg (f64- 0.0 x) x))
+             (scaled (f64+ (f64* ax 100.0) 0.5)))
+        (if (or (not (f64-finite-p scaled)) (f64> scaled 9007199254740992.0))
+          (str x)
+          (let* ((c (f64->int (f64-floor scaled)))
+                 (whole (fx/ c 100))
+                 (frac (fx- c (fx* whole 100)))
+                 (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+            (cat (if (and neg (fx> c 0)) "-" "") (str whole) "." fstr))))))
+
+  ;; ===========================================================================
+  ;; Cohort workload_sha computation (Pure-Alien SHA-256, zero subprocesses)
+  ;; ===========================================================================
+
+  ;; Maps a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
+  (def- hex-nib ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Appends first n-bytes of raw digest dig as lowercase ASCII hex into sb.
+  (def- hex-prefix-loop ((dig str) (i i64) (n-bytes i64) (sb !strbuf)) -> str
+    (if (fx>= i n-bytes)
+      (strbuf-to-str sb)
+      (let* ((b (byte dig i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nib (fxand b 15)))))
+        (hex-prefix-loop dig (fx+ i 1) n-bytes sb2))))
+
+  ;; Filters keys of workloads map wmap to string-valued workload paths, excluding catalog.aln.
+  (def- (collect-str-keys v) ((wmap (map str v)) (keys (list str)) (acc (list str))) -> (list str)
+    (if (null keys)
+      acc
+      (let* ((k (car keys))
+             (val (get wmap k))
+             (keep (and (stringp val) (not (equal k "tools/scripts/perf_guard/catalog.aln")))))
+        (collect-str-keys wmap (cdr keys) (if keep (cons k acc) acc)))))
+
+  ;; Concatenates sorted key=val\n lines from wmap into sb in O(total bytes).
+  (def- (build-workload-payload v) ((wmap (map str v)) (keys (list str)) (sb !strbuf)) -> str
+    (if (null keys)
+      (strbuf-to-str sb)
+      (let* ((k (car keys))
+             (val (j/jget-str wmap k ""))
+             ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb k) 61) val) 10)))
+        (build-workload-payload wmap (cdr keys) sb1))))
+
+  ;; Computes deterministic 12-char lowercase hex SHA-256 over sorted key=val\n entries of
+  ;; doc.workloads (excluding catalog.aln), returning "legacy" when no workload entries exist.
+  (def (compute-workload-sha v) ((doc v)) -> str
+    (if (not (mapp doc))
+      "legacy"
+      (let ((wmap (j/jget-map doc "workloads" (map))))
+        (if (fx= (len wmap) 0)
+          "legacy"
+          (let ((skeys (collect-str-keys wmap (map-keys wmap) nil)))
+            (if (null skeys)
+              "legacy"
+              (let* ((sorted (sort-strs skeys))
+                     (payload (build-workload-payload wmap sorted (strbuf-new (fx* (length sorted) 96))))
+                     (dig (sha256 payload)))
+                (hex-prefix-loop dig 0 6 (strbuf-new 12)))))))))
+
+  ;; Extracts the workload stem from a canonical compile.*, size.*, or mem.* metric ID.
+  (def- metric-workload-stem ((mid str)) -> str
+    (cond
+      ((and (starts-with? mid "compile.") (ends-with? mid ".insns") (fx> (len mid) 14))
+       (sub mid 8 (fx- (len mid) 6)))
+      ((and (starts-with? mid "size.") (ends-with? mid ".bytes") (fx> (len mid) 11))
+       (sub mid 5 (fx- (len mid) 6)))
+      ((and (starts-with? mid "size.") (ends-with? mid ".text") (fx> (len mid) 10))
+       (sub mid 5 (fx- (len mid) 5)))
+      ((starts-with? mid "mem.")
+       (let ((rest (sub mid 4 (len mid))))
+         (cond
+           ((ends-with? rest ".max_rss_kb") (sub rest 0 (fx- (len rest) 11)))
+           ((ends-with? rest ".peak_hwm_kb") (sub rest 0 (fx- (len rest) 12)))
+           ((ends-with? rest ".steady_rss_kb") (sub rest 0 (fx- (len rest) 14)))
+           ((ends-with? rest ".private_dirty_kb") (sub rest 0 (fx- (len rest) 17)))
+           ((ends-with? rest ".post_exit_rss_kb") (sub rest 0 (fx- (len rest) 17)))
+           ((ends-with? rest ".idle_rss_kb") (sub rest 0 (fx- (len rest) 12)))
+           ((ends-with? rest ".mid_rss_kb") (sub rest 0 (fx- (len rest) 11)))
+           ((ends-with? rest ".alloc_bytes") (sub rest 0 (fx- (len rest) 12)))
+           ((ends-with? rest ".peak_live_bytes") (sub rest 0 (fx- (len rest) 16)))
+           (t rest))))
+      (t mid)))
+
+  ;; Maps a metric's workload stem to its own pinned workload fixture file path(s) (never catalog.aln).
+  (def- stem-workload-files ((stem str)) -> (list str)
+    (cond
+      ((or (equal stem "mini") (starts-with? stem "mini_")) (list "bench/perf_guard/mini_alien.aln"))
+      ((or (starts-with? stem "deltablue_") (equal stem "awfy_deltablue")) (list "bench/perf_guard/awfy/DeltaBlue.aln"))
+      ((or (starts-with? stem "richards_") (equal stem "awfy_richards")) (list "bench/perf_guard/awfy/Richards.aln"))
+      ((or (starts-with? stem "queens_") (equal stem "awfy_queens")) (list "bench/perf_guard/awfy/Queens.aln"))
+      ((equal stem "awfy_bounce") (list "bench/perf_guard/awfy/Bounce.aln"))
+      ((equal stem "awfy_list") (list "bench/perf_guard/awfy/List.aln"))
+      ((equal stem "awfy_mandelbrot") (list "bench/perf_guard/awfy/Mandelbrot.aln"))
+      ((equal stem "awfy_nbody") (list "bench/perf_guard/awfy/NBody.aln"))
+      ((equal stem "awfy_permute") (list "bench/perf_guard/awfy/Permute.aln"))
+      ((equal stem "awfy_sieve") (list "bench/perf_guard/awfy/Sieve.aln"))
+      ((equal stem "awfy_storage") (list "bench/perf_guard/awfy/Storage.aln"))
+      ((equal stem "awfy_storage_arena") (list "bench/perf_guard/awfy/StorageArena.aln"))
+      ((equal stem "awfy_towers") (list "bench/perf_guard/awfy/Towers.aln"))
+      ((starts-with? stem "symbolic_lisp") (list "bench/symbolic_lisp/symbolic_lisp.aln"))
+      ((starts-with? stem "pc_lib_os_rss")
+       (list "bench/perf_guard/lib_rss_host.c" "tests/multi_target/fixtures/leaf_cabi/pc.aln"))
+      ((starts-with? stem "pc_lib") (list "tests/multi_target/fixtures/leaf_cabi/pc.aln"))
+      ((starts-with? stem "leaf_cabi") (list "bench/leaf_cabi/kernels.aln"))
+      ((equal stem "actors") (list "bench/perf_guard/actors.aln"))
+      ((starts-with? stem "amdp") (list "bench/perf_guard/amdp_guard.aln"))
+      ((equal stem "copy_kern") (list "bench/perf_guard/copy_kern.aln"))
+      ((equal stem "dom_scicomp") (list "bench/perf_guard/scicomp.aln"))
+      ((or (equal stem "domain") (starts-with? stem "dom_")) (list "bench/perf_guard/domain.aln"))
+      ((or (equal stem "hot") (starts-with? stem "hot_")) (list "bench/perf_guard/hot.aln"))
+      ((equal stem "leaf_call") (list "bench/perf_guard/leaf_call.aln" "bench/perf_guard/leaf_call.c"))
+      ((equal stem "rss_lib_trim") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_trim_mod.aln"))
+      ((equal stem "rss_jpeg_12mp") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_rss_mod.aln"))
+      ((starts-with? stem "rss_") (list "bench/perf_guard/mem_rss.aln"))
+      ((starts-with? stem "lib_rss") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_rss_mod.aln"))
+      ((starts-with? stem "lib_trim") (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_trim_mod.aln"))
+      ((starts-with? stem "mem_rss") (list "bench/perf_guard/mem_rss.aln"))
+      ((starts-with? stem "scicomp") (list "bench/perf_guard/scicomp.aln"))
+      ((starts-with? stem "hello_") (list "examples/hello_pure.aln"))
+      ((starts-with? stem "codec_webp") (list "bench/perf_guard/codecs/webp_only.aln"))
+      ((starts-with? stem "codec_jpeg") (list "bench/perf_guard/codecs/jpeg_only.aln"))
+      ((starts-with? stem "codec_png") (list "bench/perf_guard/codecs/png_only.aln"))
+      ((starts-with? stem "codec_gif") (list "bench/perf_guard/codecs/gif_only.aln"))
+      ((starts-with? stem "codec_yuv") (list "bench/perf_guard/codecs/yuv_only.aln"))
+      (t nil)))
+
+  ;; Keeps only paths present as string entries in wmap.
+  (def- (filter-present-wfiles v) ((wmap (map str v)) (paths (list str)) (acc (list str))) -> (list str)
+    (if (null paths)
+      acc
+      (let ((p (car paths)))
+        (filter-present-wfiles wmap (cdr paths) (if (stringp (get wmap p)) (cons p acc) acc)))))
+
+  ;; Computes per-metric workload_sha for one canonical metric ID from budgets.json workloads map.
+  (def- (metric-wsha-one v) ((wmap (map str v)) (mid str) (fallback str)) -> str
+    (let ((b (classify-debt-bucket mid))
+          (stem (metric-workload-stem mid)))
+      (cond
+        ((or (equal b "compiler_size") (equal stem "stage2_self")) "self")
+        (t
+         (let* ((cand (stem-workload-files stem))
+                (found (filter-present-wfiles wmap cand nil)))
+           (cond
+             ((pairp found)
+              (let* ((sorted (sort-strs found))
+                     (payload (build-workload-payload wmap sorted (strbuf-new (fx* (length sorted) 96))))
+                     (dig (sha256 payload)))
+                (hex-prefix-loop dig 0 6 (strbuf-new 12))))
+             ((null cand) "product")
+             (t fallback)))))))
+
+  ;; Loops over metric IDs building the per-metric workload_shas map.
+  (def- (metric-wsha-map-loop v) ((wmap (map str v)) (mids (list str)) (fallback str)
+                                  (acc (map str v))) -> (map str v)
+    (if (null mids)
+      acc
+      (let ((m (car mids)))
+        (metric-wsha-map-loop wmap (cdr mids) fallback
+                              (tput m (metric-wsha-one wmap m fallback) acc)))))
+
+  ;; Computes per-metric workload_shas map for mids from budgets-doc.workloads (excluding catalog.aln).
+  (def (compute-metric-workload-shas v) ((budgets-doc v) (mids (list str))) -> (map str v)
+    (let* ((wmap (if (mapp budgets-doc) (j/jget-map budgets-doc "workloads" (map)) (map)))
+           (fb (compute-workload-sha budgets-doc)))
+      (metric-wsha-map-loop wmap mids fb (map))))
+
+  ;; ===========================================================================
+  ;; Frozen v1 5-Bucket Metric Classification (docs/TRADEOFF-FRAMEWORK.md)
+  ;; ===========================================================================
+
+  ;; True iff compile stem belongs to Rule 3 fast-dev -O0/-O1 compile red lines (23 IDs).
+  (def- rule3-fast-dev-stem-p ((stem str)) -> bool
+    (or (contains? stem "_o0_")
+        (contains? stem "_o1_")
+        (ends-with? stem "_o0")
+        (ends-with? stem "_o1")
+        (equal stem "hello_wasi")
+        (equal stem "app_alienpic_backend_wasm32")
+        (equal stem "app_alienpic_db_wasm32")
+        (equal stem "app_audio_opus_wasm32")
+        (equal stem "app_browser_full_wasm32")
+        (equal stem "app_browser_slim_wasm32")
+        (equal stem "app_dbm_wasm32")
+        (equal stem "app_games_hyperion_wasm32")
+        (equal stem "app_os_fs_wasm32")
+        (equal stem "browser_web_wasm32")
+        (equal stem "media_decode_wasm32")
+        (equal stem "media_full_wasm32")))
+
+  ;; True iff canonical size key belongs to compiler_size (strictly the 3 compiled artifacts).
+  (def- compiler-size-key-p ((k str)) -> bool
+    (or (equal k "size.compiler.bytes")
+        (equal k "size.compiler.text")
+        (equal k "size.rt_templates.bytes")))
+
+  ;; True iff canonical size.*.bytes key is a Rule 2b -Os / mobile / Wasm32 / hello_* / alienpic_* Red Line.
+  (def- rule2b-whole-bytes-p ((k str)) -> bool
+    (or (starts-with? k "size.hello_")
+        (contains? k "_a64")
+        (contains? k "_wasm32")
+        (contains? k "_wasi")
+        (ends-with? k "_os.bytes")
+        (equal k "size.app_media_full_x64.bytes")
+        (equal k "size.app_alienpic_ambc.bytes")
+        (equal k "size.app_alienpic_kotlin.bytes")
+        (equal k "size.app_alienpic_swift.bytes")
+        (equal k "size.app_alienpic_wasm.bytes")))
+
+  ;; True iff canonical size key belongs to o2_emitted_size (37 IDs in budgets.json).
+  (def- o2-emitted-size-key-p ((k str)) -> bool
+    (cond
+      ((compiler-size-key-p k) nil)
+      ((and (starts-with? k "size.") (ends-with? k ".bytes"))
+       (not (rule2b-whole-bytes-p k)))
+      ((and (starts-with? k "size.") (ends-with? k ".text"))
+       (or (equal k "size.deltablue_o2_x64.text")
+           (equal k "size.symbolic_lisp_o2_x64.text")
+           (and (starts-with? k "size.app_")
+                (ends-with? k "_x64.text")
+                (not (equal k "size.app_media_full_x64.text")))))
+      (t nil)))
+
+  ;; Classifies canonical metric ID mid into one of the 5 frozen Debt-Bank bucket names, or "" if excluded.
+  (def classify-debt-bucket ((mid str)) -> str
+    (cond
+      ((and (starts-with? mid "compile.") (ends-with? mid ".insns") (fx> (len mid) 14))
+       (let ((stem (sub mid 8 (fx- (len mid) 6))))
+         (if (rule3-fast-dev-stem-p stem) "" "o2_compile_time")))
+      ((compiler-size-key-p mid) "compiler_size")
+      ((o2-emitted-size-key-p mid) "o2_emitted_size")
+      ((and (starts-with? mid "mem.") (ends-with? mid "_kb")
+            (not (equal mid "mem.deltablue_o2_x64_par.max_rss_kb")))
+       "peak_rss")
+      ((and (starts-with? mid "mem.")
+            (or (ends-with? mid ".alloc_bytes") (ends-with? mid ".peak_live_bytes")))
+       "gc_alloc")
+      (t "")))
+
+  ;; Maps canonical bucket name to its index 0..4 (or -1 if unknown).
+  (def- bucket-index ((b str)) -> i64
+    (cond
+      ((equal b "o2_compile_time") 0)
+      ((equal b "compiler_size") 1)
+      ((equal b "o2_emitted_size") 2)
+      ((equal b "peak_rss") 3)
+      ((equal b "gc_alloc") 4)
+      (t -1)))
+
+  ;; ===========================================================================
+  ;; Schema & field validation for perf_guard records and v2 reports (fail-closed)
+  ;; ===========================================================================
+
+  ;; True iff s is a valid stage2_rss_mode string ("" | "solo" | "3-core" | "solo-confirm").
+  (def- valid-stage2-mode-p ((s str)) -> bool
+    (or (equal s "") (equal s "solo") (equal s "3-core") (equal s "solo-confirm")))
+
+  ;; Validates that every value in a workload_shas map is a non-empty trimmed string.
+  (def- (valid-wsha-map-loop v) ((m (map str v)) (keys (list str))) -> bool
+    (if (null keys)
+      t
+      (let ((val (get m (car keys))))
+        (if (and (stringp val) (fx> (len (trim-ws val)) 0))
+          (valid-wsha-map-loop m (cdr keys))
+          nil))))
+
+  ;; Validates that parent_shas vector has 0, 1, or 2 valid 40-char lowercase hex SHAs (rejects >2 octopus merges).
+  (def- (valid-parent-shas-loop v) ((pv (vec v)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((ent (at pv i)))
+        (if (and (stringp ent) (hex40-p ent))
+          (valid-parent-shas-loop pv (fx+ i 1) n)
+          nil))))
+
+  ;; Validates optional Debt-Bank cohort/workload/schema-2 fields on a perf_guard JSONL record.
+  ;; Returns nil when valid, or an error string on any violation.
+  (def (validate-pg-record-fields v) ((rec v)) -> (? str)
+    (cond
+      ((not (mapp rec)) "record must be a JSON object")
+      ((and (has rec "workload_sha")
+            (let ((ws (get rec "workload_sha")))
+              (or (not (stringp ws)) (fx= (len (trim-ws ws)) 0))))
+       "empty or invalid workload_sha")
+      ((and (has rec "workload_shas")
+            (or (not (mapp (get rec "workload_shas")))
+                (let ((wm (j/jget-map rec "workload_shas" (map))))
+                  (not (valid-wsha-map-loop wm (map-keys wm))))))
+       "invalid workload_shas map")
+      ((and (has rec "stage2_rss_mode")
+            (let ((sm (get rec "stage2_rss_mode")))
+              (or (not (stringp sm)) (not (valid-stage2-mode-p sm)))))
+       "invalid stage2_rss_mode")
+      ((and (has rec "pc_lib_os_rss_solo") (not (j/json-bool-p (get rec "pc_lib_os_rss_solo"))))
+       "invalid pc_lib_os_rss_solo")
+      ((and (has rec "stage2_rss_ratchet_ok") (not (j/json-bool-p (get rec "stage2_rss_ratchet_ok"))))
+       "invalid stage2_rss_ratchet_ok")
+      ((and (has rec "host_toolchain_sha")
+            (let ((ht (get rec "host_toolchain_sha")))
+              (or (not (stringp ht))
+                  (and (fx> (len ht) 0) (fx= (len (trim-ws ht)) 0)))))
+       "invalid host_toolchain_sha")
+      ((and (has rec "parent_shas")
+            (or (not (vecp (get rec "parent_shas")))
+                (let ((ps (j/jget-vec rec "parent_shas" (vec))))
+                  (or (fx> (len ps) 2)
+                      (not (valid-parent-shas-loop ps 0 (len ps)))))))
+       "invalid parent_shas (expected 0, 1, or 2 40-hex SHAs)")
+      ((and (has rec "transitions") (not (mapp (get rec "transitions"))))
+       "invalid transitions map")
+      ((and (has rec "reconciled") (not (mapp (get rec "reconciled"))))
+       "invalid reconciled snapshot (expected JSON object)")
+      ((and (has rec "post_merge_snapshot") (not (mapp (get rec "post_merge_snapshot"))))
+       "invalid post_merge_snapshot (expected JSON object)")
+      (t nil)))
+
+  ;; Validates v2 rows[] entries for Debt-Bank positive/non-negative integrity fail-closed.
+  (def- (validate-v2-rows-loop v) ((rows (vec v)) (i i64) (n i64) (s2-ok bool)) -> (? str)
+    (if (fx>= i n)
+      nil
+      (let ((ent (at rows i)))
+        (if (not (mapp ent))
+          (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)
+          (let* ((id0 (get ent "id"))
+                 (id (if (stringp id0) id0 ""))
+                 (b (if (fx> (len id) 0) (classify-debt-bucket id) "")))
+            (if (or (fx= (len b) 0)
+                    (and (equal id "mem.stage2_self.max_rss_kb") (not s2-ok)))
+              (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)
+              (let ((fv (val->finite-f64 (get ent "value"))))
+                (cond
+                  ((null fv) (cat "non-numeric or non-finite value on metric " id))
+                  ((equal b "gc_alloc")
+                   (if (f64< fv 0.0)
+                     (cat "negative value on non-negative metric " id)
+                     (validate-v2-rows-loop rows (fx+ i 1) n s2-ok)))
+                  ((not (f64> fv 0.0))
+                   (cat "non-positive value on positive-only metric " id))
+                  (t (validate-v2-rows-loop rows (fx+ i 1) n s2-ok))))))))))
+
+  ;; Validates an alien-perf-guard-report/v2 document before --record ingestion (fail-closed).
+  ;; Requires provenance (40-hex git_sha, status != ERROR, mode != quick, perf == true)
+  ;; and row value integrity. Returns nil when valid, or an error string on any violation.
+  (def (validate-v2-report-fields v) ((doc v)) -> (? str)
+    (if (not (mapp doc))
+      "report must be a JSON object"
+      (let ((fe (validate-pg-record-fields doc)))
+        (cond
+          ((stringp fe) fe)
+          ((or (not (has doc "status"))
+               (let ((st (get doc "status")))
+                 (or (not (stringp st)) (fx= (len (trim-ws st)) 0) (equal st "ERROR"))))
+           "perf_guard report missing valid status or status is ERROR")
+          ((or (not (has doc "mode"))
+               (let ((md (get doc "mode")))
+                 (or (not (stringp md)) (fx= (len (trim-ws md)) 0) (equal md "quick"))))
+           "perf_guard report missing valid non-quick mode")
+          ((or (not (has doc "perf"))
+               (let ((pf (get doc "perf")))
+                 (or (not (j/json-bool-p pf)) (not (j/jget-bool doc "perf" nil)))))
+           "perf_guard report missing perf=true provenance")
+          ((or (not (has doc "git_sha"))
+               (let ((gs (get doc "git_sha")))
+                 (or (not (stringp gs)) (not (hex40-p (trim-ws gs))))))
+           "perf_guard report missing valid 40-hex git_sha provenance")
+          ((and (has doc "git_dirty") (not (j/json-bool-p (get doc "git_dirty"))))
+           "invalid git_dirty boolean")
+          ((not (vecp (get doc "rows"))) "missing rows array")
+          (t
+           (let ((rows (j/jget-vec doc "rows" (vec)))
+                 (s2-ok (j/jget-bool doc "stage2_rss_ratchet_ok" t)))
+             (validate-v2-rows-loop rows 0 (len rows) s2-ok)))))))
+
+  ;; ===========================================================================
+  ;; Overflow-safe log-ratio math (ln(cur) - ln(eff_best))
+  ;; ===========================================================================
+
+  ;; Computes max(0.0, ln(cur / best)) without overflow on extreme ratios (e.g. 1e-200 -> 1e200)
+  ;; and without large-log subtraction cancellation on normal ratios (e.g. 1080000 / 1000000 == 1.08).
+  (def- safe-log-drift ((cur f64) (best f64)) -> f64
+    (if (and (f64-pos-finite-p cur) (f64-pos-finite-p best) (f64> cur best))
+      (let* ((q (f64/ cur best))
+             (ld (if (and (f64-finite-p q) (f64> q 1.0))
+                   (math/log q)
+                   (f64- (math/log cur) (math/log best)))))
+        (if (and (f64-finite-p ld) (f64> ld 0.0)) ld 0.0))
+      0.0))
+
+  ;; Converts non-negative log_drift into percentage drift (exp(log_drift) - 1.0) * 100.0 (clamped finite).
+  (def- log-drift->pct ((ld f64)) -> f64
+    (cond
+      ((not (and (f64-finite-p ld) (f64> ld 0.0))) 0.0)
+      ((f64> ld 700.0) 1.0e300)
+      (t
+       (let ((p (f64* (f64- (math/exp ld) 1.0) 100.0)))
+         (if (f64-finite-p p) p 1.0e300)))))
+
+  ;; Converts non-negative log_drift into cap utilization 100.0 * log_drift / log(1.08).
+  (def- log-drift->util ((ld f64) (log-cap f64)) -> f64
+    (if (not (and (f64-finite-p ld) (f64> ld 0.0)))
+      0.0
+      (let ((u (f64/ (f64* 100.0 ld) log-cap)))
+        (if (f64-finite-p u) u 1.0e300))))
+
+  ;; ===========================================================================
+  ;; Strict fail-closed extraction of Debt-Bank items from a ledger record (O(M))
+  ;; ===========================================================================
+
+  ;; Validates and appends one (canon-id, bucket, raw-val) item onto acc, returning (err-or-nil . list).
+  (def- (check-add-item v) ((cid str) (b str) (raw v) (acc (list MetricItem)))
+    -> (pair (? str) (list MetricItem))
+    (let ((fv (val->finite-f64 raw)))
+      (cond
+        ((null fv) (cons (cat "non-numeric or non-finite value on metric " cid) nil))
+        ((equal b "gc_alloc")
+         (if (f64< fv 0.0)
+           (cons (cat "negative value on non-negative metric " cid) nil)
+           (cons nil (cons (vec cid b fv) acc))))
+        ((not (f64> fv 0.0))
+         (cons (cat "non-positive value on positive-only metric " cid) nil))
+        (t (cons nil (cons (vec cid b fv) acc))))))
+
+  ;; Extracts Debt-Bank metrics from compile_insns map in O(M) without sorting.
+  (def- (extract-compile-items v) ((sec (map str v)) (keys (list str)) (acc (list MetricItem)))
+    -> (pair (? str) (list MetricItem))
+    (if (null keys)
+      (cons nil acc)
+      (let* ((k (car keys))
+             (cid (if (and (starts-with? k "compile.") (ends-with? k ".insns"))
+                    k
+                    (cat "compile." k ".insns")))
+             (b (classify-debt-bucket cid)))
+        (if (fx= (len b) 0)
+          (extract-compile-items sec (cdr keys) acc)
+          (let ((r (check-add-item cid b (get sec k) acc)))
+            (if (null (car r))
+              (extract-compile-items sec (cdr keys) (cdr r))
+              r))))))
+
+  ;; Extracts Debt-Bank metrics from sizes map in O(M) without sorting.
+  (def- (extract-size-items v) ((sec (map str v)) (keys (list str)) (acc (list MetricItem)))
+    -> (pair (? str) (list MetricItem))
+    (if (null keys)
+      (cons nil acc)
+      (let* ((k (car keys))
+             (b (classify-debt-bucket k)))
+        (if (fx= (len b) 0)
+          (extract-size-items sec (cdr keys) acc)
+          (let ((r (check-add-item k b (get sec k) acc)))
+            (if (null (car r))
+              (extract-size-items sec (cdr keys) (cdr r))
+              r))))))
+
+  ;; Extracts Debt-Bank metrics from mem map in O(M) without sorting (skipping unstable stage2 RSS when s2-ok is nil).
+  (def- (extract-mem-items v) ((sec (map str v)) (keys (list str)) (s2-ok bool)
+                               (seen-gc (map str bool)) (acc (list MetricItem)))
+    -> (pair (? str) (list MetricItem))
+    (if (null keys)
+      (cons nil acc)
+      (let* ((k (car keys))
+             (b (classify-debt-bucket k)))
+        (cond
+          ((fx= (len b) 0) (extract-mem-items sec (cdr keys) s2-ok seen-gc acc))
+          ((and (equal k "mem.stage2_self.max_rss_kb") (not s2-ok))
+           (extract-mem-items sec (cdr keys) s2-ok seen-gc acc))
+          ((and (equal b "gc_alloc") (not (null (get seen-gc k))))
+           (extract-mem-items sec (cdr keys) s2-ok seen-gc acc))
+          (t
+           (let ((r (check-add-item k b (get sec k) acc)))
+             (if (null (car r))
+               (extract-mem-items sec (cdr keys) s2-ok seen-gc (cdr r))
+               r)))))))
+
+  ;; Normalizes an alloc_bytes section key into canonical mem.<w>.alloc_bytes / mem.<w>.peak_live_bytes.
+  (def- normalize-alloc-key ((k str)) -> str
+    (cond
+      ((starts-with? k "mem.") k)
+      ((and (starts-with? k "alloc.") (ends-with? k ".bytes") (fx> (len k) 12))
+       (cat "mem." (sub k 6 (fx- (len k) 6)) ".alloc_bytes"))
+      ((not (contains? k ".")) (cat "mem." k ".alloc_bytes"))
+      (t k)))
+
+  ;; Extracts Debt-Bank gc_alloc metrics from alloc_bytes map in O(M), preferring canonical keys over short aliases.
+  (def- (extract-alloc-items v) ((sec (map str v)) (keys (list str))
+                                 (seen (map str bool)) (acc (list MetricItem)))
+    -> (pair (? str) (pair (map str bool) (list MetricItem)))
+    (if (null keys)
+      (cons nil (cons seen acc))
+      (let* ((k (car keys))
+             (cid (normalize-alloc-key k))
+             (b (classify-debt-bucket cid))
+             (is-alias (and (not (equal k cid)) (has sec cid))))
+        (if (or (fx= (len b) 0) is-alias)
+          (extract-alloc-items sec (cdr keys) seen acc)
+          (let ((r (check-add-item cid b (get sec k) acc)))
+            (if (null (car r))
+              (extract-alloc-items sec (cdr keys) (put seen cid t) (cdr r))
+              (cons (car r) (cons seen nil))))))))
+
+  ;; Extracts and validates all Debt-Bank metrics from one record in O(M) time.
+  (def- (extract-record-items v) ((rec (map str v))) -> (pair (? str) (list MetricItem))
+    (let* ((ci (j/jget-map rec "compile_insns" (map)))
+           (sz (j/jget-map rec "sizes" (map)))
+           (mm (j/jget-map rec "mem" (map)))
+           (ab (j/jget-map rec "alloc_bytes" (map)))
+           (s2-ok (j/jget-bool rec "stage2_rss_ratchet_ok" t))
+           (r1 (extract-compile-items ci (map-keys ci) nil)))
+      (if (stringp (car r1))
+        r1
+        (let ((r2 (extract-size-items sz (map-keys sz) (cdr r1))))
+          (if (stringp (car r2))
+            r2
+            (let ((r3 (extract-alloc-items ab (map-keys ab) (map) (cdr r2))))
+              (if (stringp (car r3))
+                (cons (car r3) nil)
+                (extract-mem-items mm (map-keys mm) s2-ok (car (cdr r3)) (cdr (cdr r3))))))))))
+
+  ;; ===========================================================================
+  ;; Cohort keys, per-metric workload_sha, transitions, snapshots, and hysteresis
+  ;; ===========================================================================
+
+  ;; Builds canonical string key for the 4-tuple cohort (host_profile, stage2_rss_mode, pc_lib_os_rss_solo, host_toolchain_sha).
+  (def- (cohort-key-of v) ((m (map str v))) -> str
+    (cat (j/jget-str m "host_profile" "unknown")
+         "|" (j/jget-str m "stage2_rss_mode" "")
+         "|" (if (j/jget-bool m "pc_lib_os_rss_solo" nil) "1" "0")
+         "|" (j/jget-str m "host_toolchain_sha" "")))
+
+  ;; Returns an empty initial CohortState for cohort key ck.
+  (def- empty-cohort-state ((ck str)) -> CohortState
+    (vec (map) (vec nil nil nil nil nil) (map) (map) (map) nil 0 ck 0 (map)))
+
+  ;; Resolves per-metric workload_sha (explicit workload_shas[m], else "self" for compiler_size, else default-wsha).
+  (def- (resolve-metric-wsha v) ((rec (map str v)) (m str) (b str) (default-wsha str)) -> str
+    (let* ((wsmap (j/jget-map rec "workload_shas" (map)))
+           (ex (get wsmap m)))
+      (cond
+        ((stringp ex) (trim-ws ex))
+        ((equal b "compiler_size") "self")
+        (t default-wsha))))
+
+  ;; Updates one element of a 5-bool pay_down vector functionally.
+  (def- set-pd-idx ((pv (vec bool)) (idx i64) (val bool)) -> (vec bool)
+    (vec (if (fx= idx 0) val (at pv 0))
+         (if (fx= idx 1) val (at pv 1))
+         (if (fx= idx 2) val (at pv 2))
+         (if (fx= idx 3) val (at pv 3))
+         (if (fx= idx 4) val (at pv 4))))
+
+  ;; Advances hysteretic pay_down_mode given prior state pd0 and current bucket max log_drift.
+  (def- next-pay-down ((pd0 bool) (has-any bool) (max-ld f64) (log-enter f64) (log-exit f64)) -> bool
+    (cond
+      ((not has-any) pd0)
+      ((f64-ge max-ld log-enter) t)
+      ((and pd0 (f64< max-ld log-exit)) nil)
+      (t pd0)))
+
+  ;; Scans all metrics in mstate belonging to bucket bname in O(|metrics|) with deterministic lexicographical tie-break.
+  (def- scan-bucket-loop ((mstate (map str MetricState)) (keys (list str)) (bname str)
+                          (has-any bool) (wm str) (wb f64) (wc f64) (mld f64))
+    -> (tuple bool str f64 f64 f64)
+    (if (null keys)
+      (vec has-any wm wb wc mld)
+      (let* ((m (car keys))
+             (ms (get mstate m)))
+        (if (or (null ms) (not (equal (at ms 0) bname)))
+          (scan-bucket-loop mstate (cdr keys) bname has-any wm wb wc mld)
+          (let* ((eb (at ms 2))
+                 (cur (at ms 4))
+                 (ld (at ms 5))
+                 (better (or (not has-any)
+                             (f64> ld mld)
+                             (and (f64= ld mld) (str-lt m wm)))))
+            (if better
+              (scan-bucket-loop mstate (cdr keys) bname t m eb cur ld)
+              (scan-bucket-loop mstate (cdr keys) bname has-any wm wb wc mld)))))))
+
+  ;; Recomputes 5-bucket pay_down vector from current retained mstate (preserving partial-row hysteresis).
+  (def- step-all-pay-down ((mstate (map str MetricState)) (pd0 (vec bool))
+                           (log-enter f64) (log-exit f64)) -> (vec bool)
+    (let* ((ks (map-keys mstate))
+           (w0 (scan-bucket-loop mstate ks "o2_compile_time" nil "" 0.0 0.0 0.0))
+           (w1 (scan-bucket-loop mstate ks "compiler_size" nil "" 0.0 0.0 0.0))
+           (w2 (scan-bucket-loop mstate ks "o2_emitted_size" nil "" 0.0 0.0 0.0))
+           (w3 (scan-bucket-loop mstate ks "peak_rss" nil "" 0.0 0.0 0.0))
+           (w4 (scan-bucket-loop mstate ks "gc_alloc" nil "" 0.0 0.0 0.0)))
+      (vec (next-pay-down (at pd0 0) (at w0 0) (at w0 4) log-enter log-exit)
+           (next-pay-down (at pd0 1) (at w1 0) (at w1 4) log-enter log-exit)
+           (next-pay-down (at pd0 2) (at w2 0) (at w2 4) log-enter log-exit)
+           (next-pay-down (at pd0 3) (at w3 0) (at w3 4) log-enter log-exit)
+           (next-pay-down (at pd0 4) (at w4 0) (at w4 4) log-enter log-exit))))
+
+  ;; Returns |x| for finite f64 x.
+  (def- f64-abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; True iff two rebase ratios conflict beyond floating-point tolerance.
+  (def- ratio-conflict-p ((a f64) (b f64)) -> bool
+    (f64> (f64-abs (f64- a b)) (f64* 1.0e-12 (f64-max 1.0 a))))
+
+  ;; Pops n events from chain c onto acc in O(n).
+  (def- pop-chain-loop ((c (list RebaseEv)) (n i64) (acc (list RebaseEv)))
+    -> (pair (list RebaseEv) (list RebaseEv))
+    (if (or (fx<= n 0) (null c))
+      (cons c acc)
+      (pop-chain-loop (cdr c) (fx- n 1) (cons (car c) acc))))
+
+  ;; Steps two equal-depth chains together until shared immutable tail (eq c1 c2), collecting unshared prefixes.
+  (def- find-chain-lca-loop ((c1 (list RebaseEv)) (c2 (list RebaseEv))
+                             (u1 (list RebaseEv)) (u2 (list RebaseEv)))
+    -> (pair (list RebaseEv) (list RebaseEv))
+    (if (or (eq c1 c2) (and (null c1) (null c2)))
+      (cons u1 u2)
+      (find-chain-lca-loop (if (null c1) nil (cdr c1))
+                           (if (null c2) nil (cdr c2))
+                           (if (null c1) u1 (cons (car c1) u1))
+                           (if (null c2) u2 (cons (car c2) u2)))))
+
+  ;; Builds per-metric unapplied log-ratio sum and non-"__mb:" user-rebase presence set from prefix events evs
+  ;; not in target-rb/rf, checking rf conflicts. Internal "__mb:..." nodes deduplicate strictly by target-rf.
+  (def- collect-unapplied-loop ((evs (list RebaseEv)) (target-rb (map str bool)) (target-rf (map str f64))
+                                (seen (map str bool)) (acc (map str f64))
+                                (uset (map str bool))) -> (tuple (? str) (map str f64) (map str bool))
+    (if (null evs)
+      (vec nil acc uset)
+      (let* ((ev (car evs))
+             (rid (at ev 0))
+             (m (at ev 1))
+             (lr (at ev 2))
+             (fk (cat m "|" rid))
+             (tf (get target-rf fk))
+             (is-mb (starts-with? rid "__mb:")))
+        (cond
+          ((and (f64p tf) (ratio-conflict-p tf (math/exp lr)))
+           (vec (cat "conflicting rebase ratio across merge parents for " fk) acc uset))
+          ((or (not (null (get target-rf fk)))
+               (and (not is-mb) (not (null (get target-rb rid))))
+               (not (null (get seen fk))))
+           (collect-unapplied-loop (cdr evs) target-rb target-rf seen acc uset))
+          (t
+           (let* ((prev (get acc m))
+                  (cur (if (f64p prev) prev 0.0))
+                  (uset1 (if is-mb uset (put uset m t))))
+             (collect-unapplied-loop (cdr evs) target-rb target-rf (put seen fk t)
+                                     (put acc m (f64+ cur lr)) uset1)))))))
+
+  ;; Merges unshared prefix events u2 into base parent P1's (rb-set, rf-map, log-rb-tot, rb-chain, rb-depth) in O(|u2|).
+  ;; Skips putting internal "__mb:..." compensating IDs into user applied_rebase_ids set rb.
+  (def- merge-prefix-into-p1 ((u2 (list RebaseEv)) (rb (map str bool)) (rf (map str f64))
+                              (lrt (map str f64)) (ch (list RebaseEv)) (dep i64))
+    -> (tuple (map str bool) (map str f64) (map str f64) (list RebaseEv) i64)
+    (if (null u2)
+      (vec rb rf lrt ch dep)
+      (let* ((ev (car u2))
+             (rid (at ev 0))
+             (m (at ev 1))
+             (lr (at ev 2))
+             (fk (cat m "|" rid))
+             (rb1 (if (starts-with? rid "__mb:") rb (put rb rid t))))
+        (if (not (null (get rf fk)))
+          (merge-prefix-into-p1 (cdr u2) rb1 rf lrt ch dep)
+          (let* ((prev (get lrt m))
+                 (nlrt (put lrt m (f64+ (if (f64p prev) prev 0.0) lr))))
+            (merge-prefix-into-p1 (cdr u2) rb1 (put rf fk (math/exp lr))
+                                  nlrt (cons ev ch) (fx+ dep 1)))))))
+
+  ;; Applies compensating merge_bridge events onto merged (rf, log-rb-tot, rb-chain, rb-depth) so later merges
+  ;; observe net retained effect ret_lr rather than naive combined d1 + d2.
+  (def- apply-mb-comps-loop ((comps (list RebaseEv)) (rf (map str f64)) (lrt (map str f64))
+                             (ch (list RebaseEv)) (dep i64))
+    -> (tuple (map str f64) (map str f64) (list RebaseEv) i64)
+    (if (null comps)
+      (vec rf lrt ch dep)
+      (let* ((ev (car comps))
+             (rid (at ev 0))
+             (m (at ev 1))
+             (clr (at ev 2))
+             (fk (cat m "|" rid))
+             (prev (get lrt m))
+             (nlrt (put lrt m (f64+ (if (f64p prev) prev 0.0) clr))))
+        (apply-mb-comps-loop (cdr comps) (put rf fk (math/exp clr)) nlrt (cons ev ch) (fx+ dep 1)))))
+
+  ;; Computes O(1)/O(|unshared|) merge rebase diffs, user-rebase presence sets, and merged structures for (p1, p2).
+  (def- compute-merge-rebase-diffs ((p1 CohortState) (p2 CohortState)) -> MergeRbDiff
+    (let ((c1 (at p1 5))
+          (c2 (at p2 5))
+          (d1 (at p1 6))
+          (d2 (at p2 6)))
+      (cond
+        ((eq c1 c2)
+         (vec nil (map) (map) (at p1 2) (at p1 3) (at p1 4) c1 d1 (map) (map)))
+        ((null c2)
+         (vec nil (map) (at p1 4) (at p1 2) (at p1 3) (at p1 4) c1 d1 (map) (map)))
+        ((null c1)
+         (vec nil (at p2 4) (map) (at p2 2) (at p2 3) (at p2 4) c2 d2 (map) (map)))
+        (t
+         (let* ((p1a (if (fx> d1 d2) (pop-chain-loop c1 (fx- d1 d2) nil) (cons c1 nil)))
+                (p2a (if (fx> d2 d1) (pop-chain-loop c2 (fx- d2 d1) nil) (cons c2 nil)))
+                (lca (find-chain-lca-loop (car p1a) (car p2a) (cdr p1a) (cdr p2a)))
+                (u1 (car lca))
+                (u2 (cdr lca))
+                (rd2 (collect-unapplied-loop u1 (at p2 2) (at p2 3) (map) (map) (map))))
+           (if (stringp (at rd2 0))
+             (vec (at rd2 0) (map) (map) (at p1 2) (at p1 3) (at p1 4) c1 d1 (map) (map))
+             (let ((rd1 (collect-unapplied-loop u2 (at p1 2) (at p1 3) (map) (map) (map))))
+               (if (stringp (at rd1 0))
+                 (vec (at rd1 0) (map) (map) (at p1 2) (at p1 3) (at p1 4) c1 d1 (map) (map))
+                 (let ((mg (merge-prefix-into-p1 u2 (at p1 2) (at p1 3) (at p1 4) c1 d1)))
+                   (vec nil (at rd1 1) (at rd2 1) (at mg 0) (at mg 1) (at mg 2) (at mg 3) (at mg 4)
+                        (at rd1 2) (at rd2 2)))))))))))
+
+  ;; Validates applied_rebase_ids vector against req-rb in O(|rv|) time (exact set equality via subset + size).
+  (def- (check-rebase-ids-loop v) ((rv (vec v)) (i i64) (n i64) (req-rb (map str bool))
+                                   (seen (map str bool))) -> (? str)
+    (if (fx>= i n)
+      (if (fx= (len seen) (len req-rb))
+        nil
+        "reconciled applied_rebase_ids omitted parent rebase ID(s)")
+      (let ((ent (at rv i)))
+        (if (or (not (stringp ent)) (fx= (len (trim-ws ent)) 0))
+          "invalid applied_rebase_ids entry"
+          (let ((rid (trim-ws ent)))
+            (if (null (get req-rb rid))
+              (cat "reconciled applied_rebase_ids contains unknown rebase_id " rid)
+              (check-rebase-ids-loop rv (fx+ i 1) n req-rb (put seen rid t))))))))
+
+  ;; Collects deduplicated union of string list ks preserving order.
+  (def- union-keys-loop ((ks (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (if (not (null (get seen k)))
+          (union-keys-loop (cdr ks) seen acc)
+          (union-keys-loop (cdr ks) (put seen k t) (cons k acc))))))
+
+  ;; Builds an O(1) lookup set of canonical metric IDs present in extracted items.
+  (def- items-id-set-loop ((items (list MetricItem)) (acc (map str bool))) -> (map str bool)
+    (if (null items)
+      acc
+      (items-id-set-loop (cdr items) (put acc (at (car items) 0) t))))
+
+  ;; Validates every key in transitions map (including keys omitted from items) fail-closed.
+  (def- (validate-transitions-keys-loop v) ((tr (map str v)) (ks (list str))
+                                            (item-set (map str bool))) -> (? str)
+    (if (null ks)
+      nil
+      (let* ((m (car ks))
+             (ent (get tr m))
+             (b (classify-debt-bucket m)))
+        (cond
+          ((fx= (len b) 0) (cat "transitions references non-debt metric " m))
+          ((not (mapp ent)) (cat "non-object transition entry on metric " m))
+          ((null (get item-set m)) (cat "transitions references unmeasured metric " m))
+          (t
+           (let ((op (j/jget-str ent "op" "")))
+             (if (or (equal op "rebase") (equal op "migrate") (equal op "merge_bridge"))
+               (validate-transitions-keys-loop tr (cdr ks) item-set)
+               (cat "unknown transition op '" op "' on metric " m))))))))
+
+  ;; Validates that reconciled.pay_down_mode covers all 5 canonical buckets and never clears active pay_down_mode.
+  (def- (validate-merge-pd-complete v) ((pm (map str v)) (req-pd (vec bool))) -> (pair (? str) (vec bool))
+    (let* ((bks (list "o2_compile_time" "compiler_size" "o2_emitted_size" "peak_rss" "gc_alloc"))
+           (chk-extra (validate-merge-pd-extra-loop pm (map-keys pm))))
+      (if (stringp chk-extra)
+        (cons chk-extra req-pd)
+        (validate-merge-pd-req-loop pm bks req-pd req-pd))))
+
+  ;; Rejects unknown bucket keys or non-boolean values in reconciled.pay_down_mode.
+  (def- (validate-merge-pd-extra-loop v) ((pm (map str v)) (keys (list str))) -> (? str)
+    (if (null keys)
+      nil
+      (let* ((k (car keys))
+             (idx (bucket-index k)))
+        (cond
+          ((fx< idx 0) (cat "unknown bucket in reconciled pay_down_mode: " k))
+          ((not (j/json-bool-p (get pm k))) (cat "non-boolean reconciled pay_down_mode for " k))
+          (t (validate-merge-pd-extra-loop pm (cdr keys)))))))
+
+  ;; Verifies every required bucket is present in reconciled.pay_down_mode and >= parent OR.
+  (def- (validate-merge-pd-req-loop v) ((pm (map str v)) (bks (list str)) (req-pd (vec bool))
+                                        (acc (vec bool))) -> (pair (? str) (vec bool))
+    (if (null bks)
+      (cons nil acc)
+      (let* ((k (car bks))
+             (idx (bucket-index k)))
+        (if (not (has pm k))
+          (cons (cat "reconciled pay_down_mode omitted required bucket " k) acc)
+          (let ((val (j/jget-bool pm k nil)))
+            (if (and (at req-pd idx) (not val))
+              (cons (cat "reconciled snapshot cannot clear active pay_down_mode on bucket " k) acc)
+              (validate-merge-pd-req-loop pm (cdr bks) req-pd (set-pd-idx acc idx (or (at req-pd idx) val)))))))))
+
+  ;; Computes overflow-safe base * (nb / ob) using log-space fallback when direct multiplication overflows.
+  (def- scale-floor-safe ((base f64) (ob f64) (nb f64)) -> f64
+    (let ((direct (f64* base (f64/ nb ob))))
+      (if (f64-pos-finite-p direct)
+        direct
+        (math/exp (f64+ (math/log base) (f64- (math/log nb) (math/log ob)))))))
+
+  ;; Scales floor eb by exp(delta-lr) safely using log-space fallback.
+  (def- apply-signed-log ((eb f64) (dlr f64)) -> f64
+    (let ((d (f64* eb (math/exp dlr))))
+      (if (f64-pos-finite-p d) d (math/exp (f64+ (math/log eb) dlr)))))
+
+  ;; Applies precomputed O(1) signed log-ratio diff for metric m onto floor eb (including negative merge_bridge compensations).
+  (def- apply-log-diff ((eb f64) (diff (map str f64)) (m str)) -> f64
+    (let ((lr (get diff m)))
+      (if (and (f64p lr) (not (f64= lr 0.0)))
+        (apply-signed-log eb lr)
+        eb)))
+
+  ;; Computes O(1) merge floor upper bound max-eb across parents (b1, b2) under MergeRbDiff md.
+  ;; When BOTH u1-set and u2-set contain m (distinct unapplied user rebases on m across P1 and P2, regardless of magnitude),
+  ;; fails closed unless transitions[m] supplies a valid op="merge_bridge" bounding retained effect <= prod(u1)*prod(u2),
+  ;; returning compensating log adjustment comp-lr = ret_lr - (d1 + d2) as tuple element 3.
+  (def- (apply-merge-rebase-bounds v) ((m str) (has1 bool) (b1 f64) (has2 bool) (b2 f64)
+                                       (md MergeRbDiff) (tr (map str v))
+                                       (item-set (map str bool))) -> (tuple (? str) f64 bool f64)
+    (let* ((diff1 (at md 1))
+           (diff2 (at md 2))
+           (d1v (get diff1 m))
+           (d2v (get diff2 m))
+           (d1 (if (f64p d1v) d1v 0.0))
+           (d2 (if (f64p d2v) d2v 0.0))
+           (both-rb (and has1 has2 (not (null (get (at md 8) m))) (not (null (get (at md 9) m))))))
+      (if (not both-rb)
+        (let* ((a1 (if has1 (apply-log-diff b1 diff1 m) 0.0))
+               (a2 (if has2 (apply-log-diff b2 diff2 m) 0.0))
+               (meb (cond ((and has1 has2) (if (f64< a1 a2) a1 a2)) (has1 a1) (t a2))))
+          (vec nil meb nil 0.0))
+        (let* ((te (get tr m))
+               (is-mb (and (mapp te) (equal (j/jget-str te "op" "") "merge_bridge")
+                           (not (null (get item-set m))))))
+          (if (not is-mb)
+            (vec (cat "distinct rebases on both merge parents for metric " m " require op=merge_bridge") 0.0 nil 0.0)
+            (let* ((has-bv (and (has te "base_val") (has te "retained_val")))
+                   (bv (if has-bv (val->finite-f64 (get te "base_val")) nil))
+                   (rv (if has-bv (val->finite-f64 (get te "retained_val")) nil))
+                   (rr (if (and (not has-bv) (has te "retained_ratio")) (val->finite-f64 (get te "retained_ratio")) nil))
+                   (ret-lr
+                     (cond
+                       ((and has-bv (not (null bv)) (not (null rv)) (f64> bv 0.0) (f64> rv 0.0))
+                        (f64- (math/log rv) (math/log bv)))
+                       ((and (not has-bv) (not (null rr)) (f64> rr 1.0))
+                        (math/log rr))
+                       (t -1.0e300))))
+              (cond
+                ((f64< ret-lr -1.0e200)
+                 (vec (cat "invalid merge_bridge base_val/retained_val or retained_ratio on metric " m) 0.0 nil 0.0))
+                ((f64> ret-lr (f64+ (f64+ d1 d2) 1.0e-12))
+                 (vec (cat "merge_bridge retained effect exceeds combined parent rebases on metric " m) 0.0 nil 0.0))
+                (t
+                 (let* ((a1 (apply-signed-log b1 (f64- ret-lr d2)))
+                        (a2 (apply-signed-log b2 (f64- ret-lr d1)))
+                        (comp-lr (f64- ret-lr (f64+ d1 d2))))
+                   (vec nil (if (f64< a1 a2) a1 a2) t comp-lr))))))))))
+
+  ;; Validates one metric m in a complete 2-parent reconciled snapshot against parents (p1, p2).
+  ;; Enforces complete eff_best, zero_locked, workload_sha coverage, independent per-parent op="migrate"
+  ;; unit normalization (including migration to new_base=0), and op="merge_bridge" on distinct dual-parent rebases.
+  (def- (reconcile-one-merge-metric v) ((m str) (cmk str) (rec (map str v)) (default-wsha str)
+                                        (p1 CohortState) (p2 CohortState) (md MergeRbDiff)
+                                        (ebm (map str v)) (zlm (map str v)) (wsm (map str v))
+                                        (tr (map str v)) (item-set (map str bool))
+                                        (acc (map str MetricState)) (norm-migs (map str bool))
+                                        (mb-comps (list RebaseEv))) -> (tuple (? str) (map str MetricState) (map str bool) (list RebaseEv))
+    (let* ((ms1 (get (at p1 0) m))
+           (ms2 (get (at p2 0) m))
+           (b (classify-debt-bucket m)))
+      (cond
+        ((and (null ms1) (null ms2))
+         (vec (cat "reconciled snapshot references unknown metric " m) acc norm-migs mb-comps))
+        ((fx= (len b) 0)
+         (vec (cat "reconciled snapshot references non-debt metric " m) acc norm-migs mb-comps))
+        ((not (has ebm m))
+         (vec (cat "reconciled eff_best omitted tracked metric " m) acc norm-migs mb-comps))
+        ((not (has zlm m))
+         (vec (cat "reconciled zero_locked omitted tracked metric " m) acc norm-migs mb-comps))
+        ((not (has wsm m))
+         (vec (cat "reconciled workload_sha omitted tracked metric " m) acc norm-migs mb-comps))
+        ((not (j/json-bool-p (get zlm m)))
+         (vec (cat "non-boolean zero_locked in reconciled snapshot for " m) acc norm-migs mb-comps))
+        ((or (not (stringp (get wsm m))) (fx= (len (trim-ws (j/jget-str wsm m ""))) 0))
+         (vec (cat "invalid reconciled workload_sha for " m) acc norm-migs mb-comps))
+        (t
+         (let* ((req-zl (or (and (not (null ms1)) (at ms1 3)) (and (not (null ms2)) (at ms2 3))))
+                (szl (j/jget-bool zlm m nil))
+                (seb (val->finite-f64 (get ebm m)))
+                (swsha (trim-ws (j/jget-str wsm m "")))
+                (m-wsha (resolve-metric-wsha rec m b default-wsha))
+                (te (get tr m))
+                (has-mig-tr (and (mapp te) (equal (j/jget-str te "op" "") "migrate")))
+                (in-items (not (null (get item-set m))))
+                (w-diff (and (not (null ms1)) (not (null ms2)) (not (equal (at ms1 1) (at ms2 1)))))
+                (p1-wdiff (and (not (null ms1)) (not (equal (at ms1 1) m-wsha))))
+                (p2-wdiff (and (not (null ms2)) (not (equal (at ms2 1) m-wsha))))
+                (need-mig (or has-mig-tr w-diff (and in-items (or p1-wdiff p2-wdiff)))))
+           (cond
+             ((and req-zl (not szl))
+              (vec (cat "reconciled snapshot cannot clear zero_locked on metric " m) acc norm-migs mb-comps))
+             (req-zl
+              (cond
+                ((or (null seb) (not (f64= seb 0.0)))
+                 (vec (cat "reconciled snapshot assigns non-zero eff_best to zero_locked metric " m) acc norm-migs mb-comps))
+                (need-mig
+                 (let* ((is-mig (and has-mig-tr in-items (has te "old_base") (has te "new_base")))
+                        (ob (if is-mig (val->finite-f64 (get te "old_base")) nil))
+                        (nb (if is-mig (val->finite-f64 (get te "new_base")) nil)))
+                   (cond
+                     ((not is-mig)
+                      (vec (cat "merge workload_sha change on zero_locked metric " m " requires valid op=migrate transition")
+                           acc norm-migs mb-comps))
+                     ((or (null ob) (null nb) (f64< ob 0.0) (f64< nb 0.0) (f64> nb 0.0))
+                      (vec (cat "disallowed zero_locked migrate to positive new_base on metric " m)
+                           acc norm-migs mb-comps))
+                     ((not (equal swsha m-wsha))
+                      (vec (cat "reconciled workload_sha mismatch on migrated metric " m) acc norm-migs mb-comps))
+                     ((and (not p1-wdiff) (not p2-wdiff))
+                      (vec (cat "merge migrate transition requires workload_sha change on metric " m) acc norm-migs mb-comps))
+                     (t (vec nil (put acc m (vec b m-wsha 0.0 t 0.0 0.0)) (put norm-migs m t) mb-comps)))))
+                (t
+                 (let ((pwsha (if (not (null ms1)) (at ms1 1) (at ms2 1))))
+                   (if (not (equal swsha pwsha))
+                     (vec (cat "reconciled workload_sha does not match parent on metric " m) acc norm-migs mb-comps)
+                     (vec nil (put acc m (vec b pwsha 0.0 t 0.0 0.0)) norm-migs mb-comps))))))
+             (szl
+              (cond
+                ((or (not (equal b "gc_alloc")) (null seb) (not (f64= seb 0.0)))
+                 (vec (cat "invalid reconciled zero_locked on metric " m) acc norm-migs mb-comps))
+                (need-mig
+                 (let* ((is-mig (and has-mig-tr in-items (has te "old_base") (has te "new_base")))
+                        (ob (if is-mig (val->finite-f64 (get te "old_base")) nil))
+                        (nb (if is-mig (val->finite-f64 (get te "new_base")) nil))
+                        (three-way (and p1-wdiff p2-wdiff (not (equal (at ms1 1) (at ms2 1))))))
+                   (cond
+                     ((not is-mig)
+                      (vec (cat "merge workload_sha change on metric " m " requires valid op=migrate transition")
+                           acc norm-migs mb-comps))
+                     ((and (not p1-wdiff) (not p2-wdiff))
+                      (vec (cat "merge migrate transition requires workload_sha change on metric " m)
+                           acc norm-migs mb-comps))
+                     (three-way
+                      (vec (cat "ambiguous 3-way workload_sha on merge metric " m) acc norm-migs mb-comps))
+                     ((or (null ob) (null nb) (not (f64> ob 0.0)) (not (f64= nb 0.0)))
+                      (vec (cat "invalid merge migrate-to-zero old_base/new_base on metric " m) acc norm-migs mb-comps))
+                     ((not (equal swsha m-wsha))
+                      (vec (cat "reconciled workload_sha mismatch on migrated metric " m) acc norm-migs mb-comps))
+                     (t (vec nil (put acc m (vec b m-wsha 0.0 t 0.0 0.0)) (put norm-migs m t) mb-comps)))))
+                (t
+                 (let ((pwsha (if (not (null ms1)) (at ms1 1) (at ms2 1))))
+                   (if (not (equal swsha pwsha))
+                     (vec (cat "reconciled workload_sha does not match parent on metric " m) acc norm-migs mb-comps)
+                     (vec nil (put acc m (vec b pwsha 0.0 t 0.0 0.0)) norm-migs mb-comps))))))
+             ((or (null seb) (not (f64> seb 0.0)))
+              (vec (cat "invalid non-positive reconciled eff_best on metric " m) acc norm-migs mb-comps))
+             (need-mig
+              (let* ((is-mig (and has-mig-tr in-items (has te "old_base") (has te "new_base")))
+                     (ob (if is-mig (val->finite-f64 (get te "old_base")) nil))
+                     (nb (if is-mig (val->finite-f64 (get te "new_base")) nil))
+                     (three-way (and p1-wdiff p2-wdiff (not (equal (at ms1 1) (at ms2 1))))))
+                (cond
+                  ((not is-mig)
+                   (vec (cat "merge workload_sha change on metric " m " requires valid op=migrate transition")
+                        acc norm-migs mb-comps))
+                  ((and (not p1-wdiff) (not p2-wdiff))
+                   (vec (cat "merge migrate transition requires workload_sha change on metric " m)
+                        acc norm-migs mb-comps))
+                  (three-way
+                   (vec (cat "ambiguous 3-way workload_sha on merge metric " m) acc norm-migs mb-comps))
+                  ((or (null ob) (null nb) (not (f64> ob 0.0)) (not (f64> nb 0.0)))
+                   (vec (cat "invalid merge migrate old_base/new_base on metric " m) acc norm-migs mb-comps))
+                  ((not (equal swsha m-wsha))
+                   (vec (cat "reconciled workload_sha mismatch on migrated metric " m) acc norm-migs mb-comps))
+                  (t
+                   (let* ((b1 (cond ((null ms1) 0.0) (p1-wdiff (scale-floor-safe (at ms1 2) ob nb)) (t (at ms1 2))))
+                          (b2 (cond ((null ms2) 0.0) (p2-wdiff (scale-floor-safe (at ms2 2) ob nb)) (t (at ms2 2))))
+                          (rb (apply-merge-rebase-bounds m (not (null ms1)) b1 (not (null ms2)) b2 md tr item-set)))
+                     (cond
+                       ((stringp (at rb 0)) (vec (at rb 0) acc norm-migs mb-comps))
+                       ((not (f64-pos-finite-p (at rb 1)))
+                        (vec (cat "reconciled parent eff_best overflow on metric " m) acc norm-migs mb-comps))
+                       ((f64> seb (f64* (at rb 1) 1.000000000001))
+                        (vec (cat "reconciled eff_best exceeds normalized parent minimum on metric " m) acc norm-migs mb-comps))
+                       (t
+                        (let ((mc1 (if (at rb 2) (cons (vec (cat "__mb:" cmk ":" m) m (at rb 3)) mb-comps) mb-comps)))
+                          (vec nil (put acc m (vec b m-wsha seb nil seb 0.0)) (put norm-migs m t) mc1)))))))))
+             (t
+              (let* ((pwsha (if (not (null ms1)) (at ms1 1) (at ms2 1)))
+                     (rb (apply-merge-rebase-bounds m (not (null ms1)) (if (null ms1) 0.0 (at ms1 2))
+                                                    (not (null ms2)) (if (null ms2) 0.0 (at ms2 2))
+                                                    md tr item-set)))
+                (cond
+                  ((not (equal swsha pwsha))
+                   (vec (cat "reconciled workload_sha does not match parent on metric " m) acc norm-migs mb-comps))
+                  ((stringp (at rb 0)) (vec (at rb 0) acc norm-migs mb-comps))
+                  ((not (f64-pos-finite-p (at rb 1)))
+                   (vec (cat "reconciled parent eff_best overflow on metric " m) acc norm-migs mb-comps))
+                  ((f64> seb (f64* (at rb 1) 1.000000000001))
+                   (vec (cat "reconciled eff_best exceeds parent minimum on metric " m) acc norm-migs mb-comps))
+                  (t
+                   (let* ((cur (cond
+                                 ((and (not (null ms1)) (not (null ms2))) (f64-max (at ms1 4) (at ms2 4)))
+                                 ((not (null ms1)) (at ms1 4))
+                                 (t (at ms2 4))))
+                          (ld (safe-log-drift cur seb))
+                          (nm1 (if (at rb 2) (put norm-migs m t) norm-migs))
+                          (mc1 (if (at rb 2) (cons (vec (cat "__mb:" cmk ":" m) m (at rb 3)) mb-comps) mb-comps)))
+                     (vec nil (put acc m (vec b pwsha seb nil cur ld)) nm1 mc1))))))))))))
+
+  ;; Iterates all union metric keys validating a complete 2-parent reconciled snapshot against (p1, p2).
+  (def- (reconcile-merge-metrics-loop v) ((ks (list str)) (cmk str) (rec (map str v)) (default-wsha str)
+                                          (p1 CohortState) (p2 CohortState) (md MergeRbDiff)
+                                          (ebm (map str v)) (zlm (map str v)) (wsm (map str v))
+                                          (tr (map str v)) (item-set (map str bool))
+                                          (acc (map str MetricState)) (norm-migs (map str bool))
+                                          (mb-comps (list RebaseEv)))
+    -> (tuple (? str) (map str MetricState) (map str bool) (list RebaseEv))
+    (if (null ks)
+      (vec nil acc norm-migs mb-comps)
+      (let ((r (reconcile-one-merge-metric (car ks) cmk rec default-wsha p1 p2 md
+                                           ebm zlm wsm tr item-set acc norm-migs mb-comps)))
+        (if (null (at r 0))
+          (reconcile-merge-metrics-loop (cdr ks) cmk rec default-wsha p1 p2 md
+                                        ebm zlm wsm tr item-set (at r 1) (at r 2) (at r 3))
+          r))))
+
+  ;; Validates and applies a required COMPLETE 2-parent merge reconciled snapshot against parents (p1, p2).
+  ;; Rejects empty/partial reconciled snapshots and persists net retained effects on op="merge_bridge".
+  (def- (reconcile-merge-snapshot v) ((rec (map str v)) (default-wsha str) (p1 CohortState)
+                                      (p2 CohortState) (item-set (map str bool)) (ck str))
+    -> (tuple (? str) CohortState (map str bool))
+    (let ((snap (cond
+                  ((mapp (get rec "reconciled")) (get rec "reconciled"))
+                  ((mapp (get rec "post_merge_snapshot")) (get rec "post_merge_snapshot"))
+                  (t nil))))
+      (cond
+        ((null snap)
+         (vec "2-parent merge record missing required reconciled snapshot" p1 (map)))
+        ((or (not (has snap "eff_best")) (not (mapp (get snap "eff_best"))))
+         (vec "reconciled snapshot missing required eff_best map" p1 (map)))
+        ((or (not (has snap "zero_locked")) (not (mapp (get snap "zero_locked"))))
+         (vec "reconciled snapshot missing required zero_locked map" p1 (map)))
+        ((not (or (and (has snap "workload_shas") (mapp (get snap "workload_shas")))
+                  (and (has snap "workload_sha") (mapp (get snap "workload_sha")))))
+         (vec "reconciled snapshot missing required workload_sha(s) map" p1 (map)))
+        ((or (not (has snap "pay_down_mode")) (not (mapp (get snap "pay_down_mode"))))
+         (vec "reconciled snapshot missing required pay_down_mode map" p1 (map)))
+        ((or (not (has snap "applied_rebase_ids")) (not (vecp (get snap "applied_rebase_ids"))))
+         (vec "reconciled snapshot missing required applied_rebase_ids array" p1 (map)))
+        (t
+         (let ((md (compute-merge-rebase-diffs p1 p2)))
+           (if (stringp (at md 0))
+             (vec (at md 0) p1 (map))
+             (let* ((rbv (j/jget-vec snap "applied_rebase_ids" (vec)))
+                    (rberr (check-rebase-ids-loop rbv 0 (len rbv) (at md 3) (map))))
+               (if (stringp rberr)
+                 (vec rberr p1 (map))
+                 (let* ((pd1 (at p1 1))
+                        (pd2 (at p2 1))
+                        (req-pd (vec (or (at pd1 0) (at pd2 0))
+                                     (or (at pd1 1) (at pd2 1))
+                                     (or (at pd1 2) (at pd2 2))
+                                     (or (at pd1 3) (at pd2 3))
+                                     (or (at pd1 4) (at pd2 4))))
+                        (pdm (j/jget-map snap "pay_down_mode" (map)))
+                        (r-pd (validate-merge-pd-complete pdm req-pd)))
+                   (if (stringp (car r-pd))
+                     (vec (car r-pd) p1 (map))
+                     (let* ((ebm (j/jget-map snap "eff_best" (map)))
+                            (zlm (j/jget-map snap "zero_locked" (map)))
+                            (wsm (if (mapp (get snap "workload_shas"))
+                                   (j/jget-map snap "workload_shas" (map))
+                                   (j/jget-map snap "workload_sha" (map))))
+                            (tr (j/jget-map rec "transitions" (map)))
+                            (cmk (record-commit-key rec))
+                            (all-ks (union-keys-loop
+                                      (append (map-keys (at p1 0))
+                                              (append (map-keys (at p2 0))
+                                                      (append (map-keys ebm)
+                                                              (append (map-keys zlm) (map-keys wsm)))))
+                                      (map) nil))
+                            (r-ms (reconcile-merge-metrics-loop all-ks cmk rec default-wsha p1 p2
+                                                                md ebm zlm wsm
+                                                                tr item-set (map) (map) nil)))
+                       (if (stringp (at r-ms 0))
+                         (vec (at r-ms 0) p1 (map))
+                         (let ((adj (apply-mb-comps-loop (at r-ms 3) (at md 4) (at md 5) (at md 6) (at md 7))))
+                           (vec nil
+                                (vec (at r-ms 1) (cdr r-pd) (at md 3) (at adj 0) (at adj 1) (at adj 2) (at adj 3) ck 0 (map))
+                                (at r-ms 2)))))))))))))))
+
+  ;; Handles a zero_locked 0->positive breach: fails closed unless allow-rl is t (--report-only),
+  ;; in which case it records the red-line message and marks the metric breached without crashing.
+  (def- handle-zl-breach ((m str) (b str) (wsha str) (val f64) (msg str) (allow-rl bool)
+                          (acc LiveAcc)) -> (pair (? str) LiveAcc)
+    (if allow-rl
+      (let* ((rl0 (at acc 6))
+             (rl1 (if (stringp rl0) rl0 msg))
+             (ns (vec b wsha 0.0 t val 1.0e300)))
+        (cons nil (vec (put (at acc 0) m ns) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) rl1)))
+      (cons msg acc)))
+
+  ;; Applies one "rebase" transition entry onto metric m, requiring non-empty trimmed rebase_id,
+  ;; immutable per-(metric, rebase_id) ratio > 1.0, and deduplicating against read-only pre-rb.
+  (def- (apply-rebase-trans v) ((m str) (b str) (wsha str) (val f64) (prev (? MetricState))
+                                (trans (map str v)) (pre-rb (map str bool)) (allow-rl bool)
+                                (acc LiveAcc)) -> (pair (? str) LiveAcc)
+    (let* ((mstate (at acc 0))
+           (out-rb (at acc 1))
+           (out-rf (at acc 2))
+           (out-lrt (at acc 3))
+           (out-ch (at acc 4))
+           (out-dep (at acc 5))
+           (rl-err (at acc 6))
+           (ratio (val->finite-f64 (get trans "ratio")))
+           (rid0 (get trans "rebase_id"))
+           (rid (if (stringp rid0) (trim-ws rid0) "")))
+      (cond
+        ((fx= (len rid) 0)
+         (cons (cat "rebase transition missing non-empty rebase_id on metric " m) acc))
+        ((or (null ratio) (not (f64> ratio 1.0)))
+         (cons (cat "invalid rebase ratio (must be finite and > 1.0) on metric " m) acc))
+        ((and (not (null prev)) (not (equal (at prev 1) wsha)))
+         (cons (cat "rebase transition cannot change workload_sha on metric " m) acc))
+        (t
+         (let* ((fk (cat m "|" rid))
+                (prev-f (get out-rf fk))
+                (already (not (null (get pre-rb rid)))))
+           (if (and (f64p prev-f) (ratio-conflict-p prev-f ratio))
+             (cons (cat "conflicting rebase ratio for existing (metric, rebase_id) " fk) acc)
+             (let* ((lr (math/log ratio))
+                    (rb1 (put out-rb rid t))
+                    (add-ev (and (not already) (null prev-f)))
+                    (rf1 (if (null prev-f) (put out-rf fk ratio) out-rf))
+                    (lrt1 (if add-ev
+                            (let ((old-l (get out-lrt m)))
+                              (put out-lrt m (f64+ (if (f64p old-l) old-l 0.0) lr)))
+                            out-lrt))
+                    (ch1 (if add-ev (cons (vec rid m lr) out-ch) out-ch))
+                    (dep1 (if add-ev (fx+ out-dep 1) out-dep)))
+               (cond
+                 ((and (not (null prev)) (at prev 3))
+                  (if (f64> val 0.0)
+                    (handle-zl-breach m b wsha val (cat "zero_locked 0->positive violation on metric " m)
+                                      allow-rl (vec mstate rb1 rf1 lrt1 ch1 dep1 rl-err))
+                    (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0)) rb1 rf1 lrt1 ch1 dep1 rl-err))))
+                 ((and (equal b "gc_alloc") (f64= val 0.0))
+                  (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0)) rb1 rf1 lrt1 ch1 dep1 rl-err)))
+                 ((null prev)
+                  (cons nil (vec (put mstate m (vec b wsha val nil val 0.0)) rb1 rf1 lrt1 ch1 dep1 rl-err)))
+                 (t
+                  (let ((eb1 (if already (at prev 2) (f64* (at prev 2) ratio))))
+                    (if (not (f64-pos-finite-p eb1))
+                      (cons (cat "rebase eff_best overflow/underflow on metric " m) acc)
+                      (cons nil (vec (put mstate m (vec b wsha eb1 nil val (safe-log-drift val eb1)))
+                                     rb1 rf1 lrt1 ch1 dep1 rl-err)))))))))))))
+
+  ;; Applies one "migrate" transition entry onto metric m, strictly requiring old_base, new_base,
+  ;; and a real workload_sha change (rejects ratio-only or same-wsha migrate).
+  ;; When already-norm is true (merge already unit-normalized both parents), avoids double-scaling.
+  (def- (apply-migrate-trans v) ((m str) (b str) (wsha str) (val f64) (prev (? MetricState))
+                                 (trans (map str v)) (already-norm bool) (allow-rl bool)
+                                 (acc LiveAcc)) -> (pair (? str) LiveAcc)
+    (let* ((mstate (at acc 0))
+           (has-bases (and (has trans "old_base") (has trans "new_base")))
+           (ob (if has-bases (val->finite-f64 (get trans "old_base")) nil))
+           (nb (if has-bases (val->finite-f64 (get trans "new_base")) nil))
+           (prev-zl (and (not (null prev)) (at prev 3))))
+      (cond
+        ((not has-bases)
+         (cons (cat "migrate transition requires explicit old_base and new_base on metric " m) acc))
+        ((and (not already-norm) (not (null prev)) (equal (at prev 1) wsha))
+         (cons (cat "migrate transition requires workload_sha change on metric " m) acc))
+        ((or (null ob) (null nb) (f64< ob 0.0) (f64< nb 0.0))
+         (cons (cat "invalid migrate old_base/new_base on metric " m) acc))
+        ((and (or prev-zl (f64= ob 0.0)) (f64> nb 0.0))
+         (cons (cat "disallowed zero_locked/zero-base migrate to positive new_base on metric " m) acc))
+        ((or prev-zl (f64= ob 0.0))
+         (if (f64> val 0.0)
+           (handle-zl-breach m b wsha val (cat "disallowed zero->positive migrate on metric " m) allow-rl acc)
+           (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                          (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6)))))
+        ((f64= nb 0.0)
+         (if (f64> val 0.0)
+           (cons (cat "migrate to zero baseline requires val==0 on metric " m) acc)
+           (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                          (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6)))))
+        ((and (equal b "gc_alloc") (f64= val 0.0))
+         (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                        (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))
+        (t
+         (let* ((p-eb (if (null prev) ob (at prev 2)))
+                (bridged (if already-norm p-eb (scale-floor-safe p-eb ob nb))))
+           (if (not (f64-pos-finite-p bridged))
+             (cons (cat "migrate bridged_floor overflow/underflow on metric " m) acc)
+             (let ((eb1 (if (f64< val bridged) val bridged)))
+               (cons nil (vec (put mstate m (vec b wsha eb1 nil val (safe-log-drift val eb1)))
+                              (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))))))))
+
+  ;; Applies one metric update (normal or explicit transition) into LiveAcc.
+  ;; Rejects unauthenticated workload_sha changes on existing metrics fail-closed.
+  (def- (step-one-live-item v) ((it MetricItem) (rec (map str v)) (default-wsha str)
+                                (transitions (map str v)) (pre-rb (map str bool))
+                                (norm-migs (map str bool)) (allow-rl bool) (acc LiveAcc)) -> (pair (? str) LiveAcc)
+    (let* ((mstate (at acc 0))
+           (m (at it 0))
+           (b (at it 1))
+           (val (at it 2))
+           (wsha (resolve-metric-wsha rec m b default-wsha))
+           (prev (get mstate m))
+           (has-tr (has transitions m))
+           (tr (if has-tr (get transitions m) nil)))
+      (cond
+        (has-tr
+         (if (not (mapp tr))
+           (cons (cat "non-object transition entry on metric " m) acc)
+           (let ((op (j/jget-str tr "op" "")))
+             (cond
+               ((equal op "rebase") (apply-rebase-trans m b wsha val prev tr pre-rb allow-rl acc))
+               ((equal op "migrate")
+                (apply-migrate-trans m b wsha val prev tr (not (null (get norm-migs m))) allow-rl acc))
+               ((equal op "merge_bridge")
+                (cond
+                  ((or (null prev) (null (get norm-migs m)))
+                   (cons (cat "merge_bridge transition is only valid on a 2-parent merge with distinct parent rebases on metric " m) acc))
+                  ((at prev 3)
+                   (if (f64> val 0.0)
+                     (handle-zl-breach m b wsha val (cat "zero_locked 0->positive violation on metric " m) allow-rl acc)
+                     (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                                    (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6)))))
+                  ((and (equal b "gc_alloc") (f64= val 0.0))
+                   (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                                  (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))
+                  (t
+                   (let* ((eb1 (if (f64< val (at prev 2)) val (at prev 2)))
+                          (ld (safe-log-drift val eb1)))
+                     (cons nil (vec (put mstate m (vec b wsha eb1 nil val ld))
+                                    (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6)))))))
+               (t (cons (cat "unknown transition op '" op "' on metric " m) acc))))))
+        ((null prev)
+         (let ((ns (if (and (equal b "gc_alloc") (f64= val 0.0))
+                     (vec b wsha 0.0 t 0.0 0.0)
+                     (vec b wsha val nil val 0.0))))
+           (cons nil (vec (put mstate m ns) (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6)))))
+        ((not (equal (at prev 1) wsha))
+         (cons (cat "unauthenticated workload_sha change on metric " m " (requires op: migrate)") acc))
+        ((at prev 3)
+         (if (f64> val 0.0)
+           (handle-zl-breach m b wsha val (cat "zero_locked 0->positive violation on metric " m) allow-rl acc)
+           (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                          (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6)))))
+        ((and (equal b "gc_alloc") (f64= val 0.0))
+         (cons nil (vec (put mstate m (vec b wsha 0.0 t 0.0 0.0))
+                        (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))
+        (t
+         (let* ((eb1 (if (f64< val (at prev 2)) val (at prev 2)))
+                (ld (safe-log-drift val eb1)))
+           (cons nil (vec (put mstate m (vec b wsha eb1 nil val ld))
+                          (at acc 1) (at acc 2) (at acc 3) (at acc 4) (at acc 5) (at acc 6))))))))
+
+  ;; Iterates all extracted items of one live_run record updating LiveAcc with read-only pre-rb.
+  (def- (step-live-items-loop v) ((items (list MetricItem)) (rec (map str v)) (default-wsha str)
+                                  (transitions (map str v)) (pre-rb (map str bool))
+                                  (norm-migs (map str bool)) (allow-rl bool) (acc LiveAcc)) -> (pair (? str) LiveAcc)
+    (if (null items)
+      (cons nil acc)
+      (let ((r (step-one-live-item (car items) rec default-wsha transitions pre-rb norm-migs allow-rl acc)))
+        (if (null (car r))
+          (step-live-items-loop (cdr items) rec default-wsha transitions pre-rb norm-migs allow-rl (cdr r))
+          r))))
+
+  ;; Verifies that a cohort_bridge record covered 100% of tracked metrics from old-mstate.
+  (def- check-bridge-complete-loop ((old-ks (list str)) (new-mstate (map str MetricState))) -> (? str)
+    (cond
+      ((null old-ks) nil)
+      ((null (get new-mstate (car old-ks)))
+       (cat "cohort_bridge omitted tracked metric " (car old-ks)))
+      (t (check-bridge-complete-loop (cdr old-ks) new-mstate))))
+
+  ;; Applies one cohort_bridge record against old-mstate in log space:
+  ;; eff_best_new = exp(ln(new_val) - pre_drift_old), verifying workload_sha equality on every metric.
+  (def- (step-bridge-items-loop v) ((items (list MetricItem)) (rec (map str v)) (default-wsha str)
+                                    (old-mstate (map str MetricState)) (allow-rl bool)
+                                    (acc (map str MetricState)) (rl-err (? str)))
+    -> (tuple (? str) (map str MetricState) (? str))
+    (if (null items)
+      (vec nil acc rl-err)
+      (let* ((it (car items))
+             (m (at it 0))
+             (b (at it 1))
+             (val (at it 2))
+             (wsha (resolve-metric-wsha rec m b default-wsha))
+             (old-ms (get old-mstate m)))
+        (cond
+          ((null old-ms)
+           (let ((ns (if (and (equal b "gc_alloc") (f64= val 0.0))
+                       (vec b wsha 0.0 t 0.0 0.0)
+                       (vec b wsha val nil val 0.0))))
+             (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl (put acc m ns) rl-err)))
+          ((not (equal (at old-ms 1) wsha))
+           (vec (cat "cohort_bridge workload_sha mismatch on metric " m) acc rl-err))
+          ((or (at old-ms 3) (f64= (at old-ms 4) 0.0))
+           (if (f64> val 0.0)
+             (let ((msg (cat "cohort_bridge zero_locked 0->positive violation on metric " m)))
+               (if allow-rl
+                 (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
+                                         (put acc m (vec b wsha 0.0 t val 1.0e300))
+                                         (if (stringp rl-err) rl-err msg))
+                 (vec msg acc rl-err)))
+             (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
+                                     (put acc m (vec b wsha 0.0 t 0.0 0.0)) rl-err)))
+          ((and (equal b "gc_alloc") (f64= val 0.0))
+           (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
+                                   (put acc m (vec b wsha 0.0 t 0.0 0.0)) rl-err))
+          (t
+           (let* ((pre-drift (safe-log-drift (at old-ms 4) (at old-ms 2)))
+                  (eb-new (if (f64= pre-drift 0.0)
+                            val
+                            (math/exp (f64- (math/log val) pre-drift)))))
+             (if (not (f64-pos-finite-p eb-new))
+               (vec (cat "cohort_bridge eff_best underflow/overflow on metric " m) acc rl-err)
+               (let ((ld (safe-log-drift val eb-new)))
+                 (step-bridge-items-loop (cdr items) rec default-wsha old-mstate allow-rl
+                                         (put acc m (vec b wsha eb-new nil val ld)) rl-err)))))))))
+
+  ;; Returns canonical commit key for DAG indexing (full 40-char commit SHA, else short sha).
+  (def- (record-commit-key v) ((rec (map str v))) -> str
+    (let ((cm (j/jget-str rec "commit" "")))
+      (if (fx> (len cm) 0) cm (j/jget-str rec "sha" ""))))
+
+  ;; Resolves starting CohortState for a schema: 2 live_run record under strict parent_shas DAG rules.
+  ;; Requires explicit parent_shas, allows [] ONLY on empty ledger, rejects unknown parents even on row 1.
+  (def- (resolve-live-start-state v) ((rec (map str v)) (default-wsha str) (ck str)
+                                      (by-commit (map str CohortState)) (item-set (map str bool)))
+    -> (tuple (? str) CohortState (map str bool))
+    (if (or (not (has rec "parent_shas")) (not (vecp (get rec "parent_shas"))))
+      (vec "schema 2 live_run record missing required parent_shas" (empty-cohort-state ck) (map))
+      (let* ((ps (j/jget-vec rec "parent_shas" (vec)))
+             (np (len ps))
+             (has-snap (or (has rec "reconciled") (has rec "post_merge_snapshot"))))
+        (cond
+          ((fx= np 0)
+           (cond
+             (has-snap
+              (vec "reconciled snapshot is only allowed on 2-parent merge records" (empty-cohort-state ck) (map)))
+             ((fx> (len by-commit) 0)
+              (vec "empty parent_shas[] forbidden on non-empty ledger" (empty-cohort-state ck) (map)))
+             (t (vec nil (empty-cohort-state ck) (map)))))
+          ((fx= np 1)
+           (if has-snap
+             (vec "reconciled snapshot is only allowed on 2-parent merge records" (empty-cohort-state ck) (map))
+             (let* ((p1-sha (j/jget-str (put (map) "p" (at ps 0)) "p" ""))
+                    (p1 (get by-commit p1-sha)))
+               (cond
+                 ((null p1)
+                  (vec (cat "unknown parent_shas[0] not found in Debt-Bank ledger: " p1-sha)
+                       (empty-cohort-state ck) (map)))
+                 ((not (equal (at p1 7) ck))
+                  (vec (cat "parent_shas[0] belongs to different cohort: " p1-sha) p1 (map)))
+                 (t (vec nil p1 (map)))))))
+          ((fx= np 2)
+           (let* ((p1-sha (j/jget-str (put (map) "p" (at ps 0)) "p" ""))
+                  (p2-sha (j/jget-str (put (map) "p" (at ps 1)) "p" ""))
+                  (p1 (get by-commit p1-sha))
+                  (p2 (get by-commit p2-sha)))
+             (cond
+               ((or (null p1) (null p2))
+                (vec "merge parent_shas references unknown parent commit" (empty-cohort-state ck) (map)))
+               ((or (not (equal (at p1 7) ck)) (not (equal (at p2 7) ck)))
+                (vec "merge parent belongs to different cohort" (empty-cohort-state ck) (map)))
+               (t (reconcile-merge-snapshot rec default-wsha p1 p2 item-set ck)))))
+          (t (vec "invalid parent_shas count (octopus merge >2 parents forbidden)" (empty-cohort-state ck) (map)))))))
+
+  ;; Processes one eligible clean schema: 2 record (live_run or cohort_bridge) updating DAG/cohort state.
+  ;; Anchors cohort_bridge strictly on commit == last_active_commit with from_cohort == active_cohort.
+  (def- (replay-one-record v) ((rec (map str v)) (cohorts (map str CohortState))
+                               (by-commit (map str CohortState)) (auth-commits (map str bool))
+                               (active-ck str) (last-cm str) (next-sid i64)
+                               (log-enter f64) (log-exit f64)
+                               (allow-rl bool) (rl-err (? str))) -> (ReplayAcc v)
+    (let* ((ferr (validate-pg-record-fields rec))
+           (cmk (record-commit-key rec))
+           (src (j/jget-str rec "source" "budgets_backfill"))
+           (ck (cohort-key-of rec))
+           (is-cb (equal src "cohort_bridge"))
+           (dup-key (if is-cb (cat "bridge|" cmk "|" ck) cmk)))
+      (cond
+        ((stringp ferr)
+         (vec ferr cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+        ((fx= (len cmk) 0)
+         (vec "schema 2 Debt-Bank record missing commit SHA" cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+        ((not (null (get auth-commits dup-key)))
+         (vec (cat "duplicate authoritative commit SHA in Debt-Bank ledger: " cmk)
+              cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+        (t
+         (let ((ex (extract-record-items rec)))
+           (if (stringp (car ex))
+             (vec (car ex) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+             (let* ((items (cdr ex))
+                    (item-set (items-id-set-loop items (map)))
+                    (tr (j/jget-map rec "transitions" (map)))
+                    (terr (validate-transitions-keys-loop tr (map-keys tr) item-set)))
+               (if (stringp terr)
+                 (vec terr cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                 (let ((default-wsha (trim-ws (j/jget-str rec "workload_sha" "legacy"))))
+                   (cond
+                     (is-cb
+                      (let* ((fc (j/jget-map rec "from_cohort" (map)))
+                             (has-fc (fx> (len fc) 0))
+                             (old-st (if (fx> (len last-cm) 0) (get by-commit last-cm) nil)))
+                        (cond
+                          ((or (fx= (len active-ck) 0) (fx= (len last-cm) 0) (null old-st))
+                           (vec "cohort_bridge requires an existing active cohort"
+                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                          ((or (not has-fc) (not (equal (cohort-key-of fc) active-ck)))
+                           (vec "cohort_bridge from_cohort must match active cohort"
+                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                          ((equal ck active-ck)
+                           (vec "cohort_bridge must target a distinct cohort from active cohort"
+                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                          ((not (equal cmk last-cm))
+                           (vec "cohort_bridge commit must equal last_active_commit (same tree required)"
+                                cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                          (t
+                           (let ((rb (step-bridge-items-loop items rec default-wsha (at old-st 0) allow-rl (map) rl-err)))
+                             (if (stringp (at rb 0))
+                               (vec (at rb 0) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                               (let* ((nm (at rb 1))
+                                      (cerr (check-bridge-complete-loop (map-keys (at old-st 0)) nm)))
+                                 (if (stringp cerr)
+                                   (vec cerr cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                                   (let* ((npd (step-all-pay-down nm (at old-st 1) log-enter log-exit))
+                                          (st1 (vec nm npd (at old-st 2) (at old-st 3) (at old-st 4)
+                                                    (at old-st 5) (at old-st 6) ck next-sid (put (map) (str next-sid) t))))
+                                     (vec nil (put cohorts ck st1) (put by-commit cmk st1)
+                                          (put auth-commits dup-key t) ck cmk rec (at rb 2)))))))))))
+                     ((and (fx> (len active-ck) 0) (not (equal ck active-ck)))
+                      (vec (cat "unbridged cohort switch from " active-ck " to " ck " (requires source: cohort_bridge)")
+                           cohorts by-commit auth-commits active-ck last-cm nil rl-err))
+                     (t
+                      (let ((r-st0 (resolve-live-start-state rec default-wsha ck by-commit item-set)))
+                        (if (stringp (at r-st0 0))
+                          (vec (at r-st0 0) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                          (let* ((st-s (at r-st0 1))
+                                 (norm-migs (at r-st0 2))
+                                 (pre-rb (at st-s 2))
+                                 (init-acc (vec (at st-s 0) pre-rb (at st-s 3) (at st-s 4)
+                                                (at st-s 5) (at st-s 6) rl-err))
+                                 (r-it (step-live-items-loop items rec default-wsha tr pre-rb norm-migs allow-rl init-acc)))
+                            (if (stringp (car r-it))
+                              (vec (car r-it) cohorts by-commit auth-commits active-ck last-cm nil rl-err)
+                              (let* ((acc1 (cdr r-it))
+                                     (nm (at acc1 0))
+                                     (npd (step-all-pay-down nm (at st-s 1) log-enter log-exit))
+                                     (st1 (vec nm npd (at acc1 1) (at acc1 2) (at acc1 3)
+                                               (at acc1 4) (at acc1 5) ck next-sid (put (map) (str next-sid) t))))
+                                (vec nil (put cohorts ck st1) (put by-commit cmk st1)
+                                     (put auth-commits dup-key t) ck cmk rec (at acc1 6))))))))))))))))))
+
+  ;; True iff record r is an eligible clean schema: 2 Debt-Bank record:
+  ;; schema == 2, source in ("live_run", "cohort_bridge"), dirty != true, stage2_rss_ratchet_ok != false.
+  (def- (eligible-debt-rec-p v) ((r (map str v))) -> bool
+    (let* ((sc (get r "schema"))
+           (is-s2 (and (fixnump sc) (fx= sc 2)))
+           (src (j/jget-str r "source" "budgets_backfill"))
+           (is-src (or (equal src "live_run") (equal src "cohort_bridge")))
+           (is-dirty (j/jget-bool r "dirty" nil))
+           (s2-ok (j/jget-bool r "stage2_rss_ratchet_ok" t)))
+      (and is-s2 is-src (not is-dirty) s2-ok)))
+
+  ;; Inserts all keys from src-keys into dst map (small-to-large absorbed state-id union).
+  (def- union-bool-map-loop ((ks (list str)) (dst (map str bool))) -> (map str bool)
+    (if (null ks) dst (union-bool-map-loop (cdr ks) (put dst (car ks) t))))
+
+  ;; Builds merged absorbed state-id set using small-to-large insertion plus new-sid, s1, and s2.
+  (def- merge-absorbed-sids ((a1 (map str bool)) (a2 (map str bool)) (s1 i64) (s2 i64) (nsid i64)) -> (map str bool)
+    (let ((base (if (fx>= (len a1) (len a2))
+                  (union-bool-map-loop (map-keys a2) a1)
+                  (union-bool-map-loop (map-keys a1) a2))))
+      (put (put (put base (str s1) t) (str s2) t) (str nsid) t)))
+
+  ;; Conservatively reconciles metrics from both parents (p1, p2) for a skipped 2-parent merge or auto-synthesis.
+  ;; Preserves zero_locked OR, min eff_best (with signed compensation), and fails closed on workload_sha mismatch or dual distinct user rebases.
+  (def- reconcile-skipped-metrics-loop ((ks (list str)) (p1 CohortState) (p2 CohortState)
+                                        (md MergeRbDiff)
+                                        (acc (map str MetricState))) -> (pair (? str) (map str MetricState))
+    (if (null ks)
+      (cons nil acc)
+      (let* ((m (car ks))
+             (ms1 (get (at p1 0) m))
+             (ms2 (get (at p2 0) m))
+             (both-rb (and (not (null ms1)) (not (null ms2))
+                           (not (null (get (at md 8) m))) (not (null (get (at md 9) m))))))
+        (cond
+          (both-rb
+           (cons (cat "2-parent merge has distinct rebases on both parents for metric " m " (requires op=merge_bridge)") acc))
+          ((and (not (null ms1)) (not (null ms2)) (not (equal (at ms1 1) (at ms2 1))))
+           (cons (cat "2-parent merge has mismatched workload_sha on metric " m " (requires op=migrate)") acc))
+          (t
+           (let* ((b (if (not (null ms1)) (at ms1 0) (at ms2 0)))
+                  (wsha (if (not (null ms1)) (at ms1 1) (at ms2 1)))
+                  (zl (or (and (not (null ms1)) (at ms1 3)) (and (not (null ms2)) (at ms2 3)))))
+             (if zl
+               (reconcile-skipped-metrics-loop (cdr ks) p1 p2 md (put acc m (vec b wsha 0.0 t 0.0 0.0)))
+               (let* ((a1 (if (not (null ms1)) (apply-log-diff (at ms1 2) (at md 1) m) 0.0))
+                      (a2 (if (not (null ms2)) (apply-log-diff (at ms2 2) (at md 2) m) 0.0))
+                      (eb (cond ((and (not (null ms1)) (not (null ms2))) (if (f64< a1 a2) a1 a2))
+                                ((not (null ms1)) a1)
+                                (t a2)))
+                      (cur (cond ((and (not (null ms1)) (not (null ms2))) (f64-max (at ms1 4) (at ms2 4)))
+                                 ((not (null ms1)) (at ms1 4))
+                                 (t (at ms2 4))))
+                      (ld (safe-log-drift cur eb)))
+                 (reconcile-skipped-metrics-loop (cdr ks) p1 p2 md (put acc m (vec b wsha eb nil cur ld)))))))))))
+
+  ;; Conservatively reconciles both parents (p1, p2) assigning new state-id nsid and merged absorbed set.
+  (def- reconcile-skipped-merge ((p1 CohortState) (p2 CohortState) (nsid i64)) -> (pair (? str) CohortState)
+    (let ((md (compute-merge-rebase-diffs p1 p2)))
+      (if (stringp (at md 0))
+        (cons (at md 0) p1)
+        (let* ((all-ks (union-keys-loop (append (map-keys (at p1 0)) (map-keys (at p2 0))) (map) nil))
+               (rms (reconcile-skipped-metrics-loop all-ks p1 p2 md (map))))
+          (if (stringp (car rms))
+            (cons (car rms) p1)
+            (let* ((pd1 (at p1 1))
+                   (pd2 (at p2 1))
+                   (pd (vec (or (at pd1 0) (at pd2 0)) (or (at pd1 1) (at pd2 1))
+                            (or (at pd1 2) (at pd2 2)) (or (at pd1 3) (at pd2 3))
+                            (or (at pd1 4) (at pd2 4))))
+                   (abs1 (merge-absorbed-sids (at p1 9) (at p2 9) (at p1 8) (at p2 8) nsid)))
+              (cons nil (vec (cdr rms) pd (at md 3) (at md 4) (at md 5) (at md 6) (at md 7) (at p1 7) nsid abs1))))))))
+
+  ;; Preserves DAG continuity across skipped schema: 2 live_run rows (dirty or stage2_rss_ratchet_ok=false)
+  ;; WITHOUT overwriting last-auth-cm. Uses O(1) idempotent state-id absorption + state-id pair caching so
+  ;; chained dirty merges D_k(D_{k-1}, B) run in strictly O(input size).
+  (def- (register-skipped-passthrough v) ((r (map str v)) (by-commit (map str CohortState))
+                                          (auth-commits (map str bool)) (last-auth-cm str)
+                                          (skip-cache (map str CohortState)) (next-sid i64))
+    -> (tuple (? str) (map str CohortState) (map str CohortState) i64)
+    (let* ((sc (get r "schema"))
+           (is-s2 (and (fixnump sc) (fx= sc 2)))
+           (src (j/jget-str r "source" "budgets_backfill"))
+           (cmk (record-commit-key r)))
+      (if (or (not is-s2) (not (equal src "live_run")) (fx= (len cmk) 0)
+              (not (null (get auth-commits cmk))) (not (null (get by-commit cmk))))
+        (vec nil by-commit skip-cache next-sid)
+        (let* ((ps (if (and (has r "parent_shas") (vecp (get r "parent_shas")))
+                     (j/jget-vec r "parent_shas" (vec))
+                     (vec)))
+               (np (len ps)))
+          (cond
+            ((fx= np 0)
+             (let ((pst (if (fx> (len last-auth-cm) 0) (get by-commit last-auth-cm) nil)))
+               (if (null pst) (vec nil by-commit skip-cache next-sid) (vec nil (put by-commit cmk pst) skip-cache next-sid))))
+            ((fx= np 1)
+             (let* ((p0-sha (j/jget-str (put (map) "p" (at ps 0)) "p" ""))
+                    (pst (get by-commit p0-sha)))
+               (if (null pst) (vec nil by-commit skip-cache next-sid) (vec nil (put by-commit cmk pst) skip-cache next-sid))))
+            ((fx= np 2)
+             (let* ((p1-sha (j/jget-str (put (map) "p" (at ps 0)) "p" ""))
+                    (p2-sha (j/jget-str (put (map) "p" (at ps 1)) "p" ""))
+                    (p1 (get by-commit p1-sha))
+                    (p2 (get by-commit p2-sha)))
+               (cond
+                 ((and (null p1) (null p2)) (vec nil by-commit skip-cache next-sid))
+                 ((or (null p1) (null p2))
+                  (vec "skipped 2-parent merge references unknown parent commit" by-commit skip-cache next-sid))
+                 ((not (equal (at p1 7) (at p2 7)))
+                  (vec "skipped 2-parent merge combines different cohorts" by-commit skip-cache next-sid))
+                 ((or (fx= (at p1 8) (at p2 8)) (not (null (get (at p1 9) (str (at p2 8))))))
+                  (vec nil (put by-commit cmk p1) skip-cache next-sid))
+                 ((not (null (get (at p2 9) (str (at p1 8)))))
+                  (vec nil (put by-commit cmk p2) skip-cache next-sid))
+                 (t
+                  (let* ((ckey (cat (at p1 7) "|" (str (at p1 8)) "|" (str (at p2 8))))
+                         (cached (get skip-cache ckey)))
+                    (if (not (null cached))
+                      (vec nil (put by-commit cmk cached) skip-cache next-sid)
+                      (let ((rm (reconcile-skipped-merge p1 p2 next-sid)))
+                        (if (stringp (car rm))
+                          (vec (car rm) by-commit skip-cache next-sid)
+                          (vec nil (put by-commit cmk (cdr rm)) (put skip-cache ckey (cdr rm)) (fx+ next-sid 1))))))))))
+            (t (vec "skipped octopus merge (>2 parents) forbidden" by-commit skip-cache next-sid)))))))
+
+  ;; Replays all eligible clean schema: 2 records chronologically in O(input size), preserving DAG continuity across skipped rows.
+  (def- (replay-all-loop v) ((recs (list (map str v))) (cohorts (map str CohortState))
+                             (by-commit (map str CohortState)) (auth-commits (map str bool))
+                             (active-ck str) (last-auth-cm str) (last-rec (? (map str v)))
+                             (skip-cache (map str CohortState)) (next-sid i64)
+                             (log-enter f64) (log-exit f64) (allow-rl bool) (rl-err (? str))) -> (ReplayAcc v)
+    (if (null recs)
+      (vec nil cohorts by-commit auth-commits active-ck last-auth-cm last-rec rl-err)
+      (let ((r (car recs)))
+        (if (not (eligible-debt-rec-p r))
+          (let ((pt (register-skipped-passthrough r by-commit auth-commits last-auth-cm skip-cache next-sid)))
+            (if (stringp (at pt 0))
+              (vec (at pt 0) cohorts by-commit auth-commits active-ck last-auth-cm nil rl-err)
+              (replay-all-loop (cdr recs) cohorts (at pt 1) auth-commits active-ck last-auth-cm last-rec
+                               (at pt 2) (at pt 3) log-enter log-exit allow-rl rl-err)))
+          (let ((step (replay-one-record r cohorts by-commit auth-commits active-ck last-auth-cm next-sid
+                                         log-enter log-exit allow-rl rl-err)))
+            (if (null (at step 0))
+              (replay-all-loop (cdr recs) (at step 1) (at step 2) (at step 3) (at step 4)
+                               (at step 5) (at step 6) skip-cache (fx+ next-sid 1) log-enter log-exit allow-rl (at step 7))
+              step))))))
+
+  ;; ===========================================================================
+  ;; Schema: 1 JSON encoding & human-readable formatting
+  ;; ===========================================================================
+
+  ;; Encodes one evaluated BucketEval into the canonical schema: 1 per-bucket JSON object map.
+  (def- (encode-bucket-map v) ((ev BucketEval) (log-cap f64)) -> (map str v)
+    (let* ((ld (at ev 3))
+           (pd (at ev 4))
+           (br (at ev 5))
+           (dp (log-drift->pct ld))
+           (up (log-drift->util ld log-cap)))
+      (->> (map)
+        (tput "worst_metric" (at ev 0))
+        (tput "eff_best" (at ev 1))
+        (tput "current" (at ev 2))
+        (tput "log_drift" ld)
+        (tput "drift_pct" dp)
+        (tput "utilization_pct" up)
+        (tput "hurdle_multiplier" (if pd 2.0 1.0))
+        (tput "pay_down_mode" (j/json-bool pd))
+        (tput "cap_breached" (j/json-bool br)))))
+
+  ;; Encodes all retained MetricState entries into the schema: 1 top-level "metrics" JSON map.
+  (def- (encode-metrics-loop v) ((mstate (map str MetricState)) (keys (list str))
+                                 (acc (map str v))) -> (map str v)
+    (if (null keys)
+      acc
+      (let* ((m (car keys))
+             (ms (get mstate m)))
+        (if (null ms)
+          (encode-metrics-loop mstate (cdr keys) acc)
+          (let* ((ld (at ms 5))
+                 (ent (->> (map)
+                        (tput "bucket" (at ms 0))
+                        (tput "workload_sha" (at ms 1))
+                        (tput "eff_best" (at ms 2))
+                        (tput "zero_locked" (j/json-bool (at ms 3)))
+                        (tput "current" (at ms 4))
+                        (tput "log_drift" ld)
+                        (tput "drift_pct" (log-drift->pct ld)))))
+            (encode-metrics-loop mstate (cdr keys) (tput m ent acc)))))))
+
+  ;; Evaluates final BucketEval for one named bucket from final CohortState.
+  (def- eval-final-bucket ((mstate (map str MetricState)) (keys (list str)) (bname str)
+                           (pd bool) (log-cap f64)) -> BucketEval
+    (let* ((w (scan-bucket-loop mstate keys bname nil "" 0.0 0.0 0.0))
+           (has-any (at w 0))
+           (ld (at w 4))
+           (br (and has-any (f64-ge ld log-cap))))
+      (vec (at w 1) (at w 2) (at w 3) ld pd br)))
+
+  ;; Builds an empty fallback schema: 1 Debt-Bank JSON object when no eligible live records exist.
+  (def- (build-fallback-debt-bank v) ((log-cap f64)) -> (map str v)
+    (let* ((eb (encode-bucket-map (vec "" 0.0 0.0 0.0 nil nil) log-cap))
+           (bmap (->> (map)
+                   (tput "o2_compile_time" eb)
+                   (tput "compiler_size" eb)
+                   (tput "o2_emitted_size" eb)
+                   (tput "peak_rss" eb)
+                   (tput "gc_alloc" eb))))
+      (->> (map)
+        (tput "schema" 1)
+        (tput "debt_source" "fallback")
+        (tput "host_profile" "")
+        (tput "stage2_rss_mode" "")
+        (tput "pc_lib_os_rss_solo" (j/json-bool nil))
+        (tput "host_toolchain_sha" "")
+        (tput "cap_pct" 8.0)
+        (tput "pay_down_enter_pct" 6.0)
+        (tput "pay_down_exit_pct" 2.0)
+        (tput "pay_down_mode" (j/json-bool nil))
+        (tput "cap_breached" (j/json-bool nil))
+        (tput "max_drift_pct" 0.0)
+        (tput "metrics" (map))
+        (tput "buckets" bmap))))
+
+  ;; Computes the shared 5-bucket hysteretic Debt-Bank (schema: 1) object over perf_guard.jsonl
+  ;; records in O(N) time. When allow-rl-report is true (--report-only), historical zero_locked
+  ;; red-line violations are surfaced inside .debt_bank rather than returning (err . msg);
+  ;; all strict integrity/tampering errors still fail closed with (err . msg).
+  (def (compute-debt-bank-ex v) ((recs (list (map str v))) (allow-rl-report bool)) -> (pair sym v)
+    (let* ((log-cap (math/log 1.08))
+           (log-enter (math/log 1.06))
+           (log-exit (math/log 1.02))
+           (rep (replay-all-loop recs (map) (map) (map) "" "" nil (map) 1 log-enter log-exit allow-rl-report nil))
+           (rerr (at rep 0)))
+      (if (stringp rerr)
+        (cons 'err (jnode rerr))
+        (let* ((cohorts (at rep 1))
+               (last-ck (at rep 4))
+               (last-rec (at rep 6))
+               (rl-err (at rep 7)))
+          (if (null last-rec)
+            (cons 'ok (jnode (build-fallback-debt-bank log-cap)))
+            (let* ((st (or (get cohorts last-ck) (empty-cohort-state last-ck)))
+                   (mstate (at st 0))
+                   (pdv (at st 1))
+                   (mks (map-keys mstate))
+                   (e0 (eval-final-bucket mstate mks "o2_compile_time" (at pdv 0) log-cap))
+                   (e1 (eval-final-bucket mstate mks "compiler_size" (at pdv 1) log-cap))
+                   (e2 (eval-final-bucket mstate mks "o2_emitted_size" (at pdv 2) log-cap))
+                   (e3 (eval-final-bucket mstate mks "peak_rss" (at pdv 3) log-cap))
+                   (e4 (eval-final-bucket mstate mks "gc_alloc" (at pdv 4) log-cap))
+                   (has-rl (stringp rl-err))
+                   (any-pd (or has-rl (at e0 4) (at e1 4) (at e2 4) (at e3 4) (at e4 4)))
+                   (any-br (or has-rl (at e0 5) (at e1 5) (at e2 5) (at e3 5) (at e4 5)))
+                   (max-dp (f64-max (log-drift->pct (at e0 3))
+                             (f64-max (log-drift->pct (at e1 3))
+                               (f64-max (log-drift->pct (at e2 3))
+                                 (f64-max (log-drift->pct (at e3 3)) (log-drift->pct (at e4 3)))))))
+                   (bmap (->> (map)
+                           (tput "o2_compile_time" (encode-bucket-map e0 log-cap))
+                           (tput "compiler_size" (encode-bucket-map e1 log-cap))
+                           (tput "o2_emitted_size" (encode-bucket-map e2 log-cap))
+                           (tput "peak_rss" (encode-bucket-map e3 log-cap))
+                           (tput "gc_alloc" (encode-bucket-map e4 log-cap))))
+                   (mmap (encode-metrics-loop mstate mks (map)))
+                   (base (->> (map)
+                           (tput "schema" 1)
+                           (tput "debt_source" "history_jsonl")
+                           (tput "host_profile" (j/jget-str last-rec "host_profile" "unknown"))
+                           (tput "stage2_rss_mode" (j/jget-str last-rec "stage2_rss_mode" ""))
+                           (tput "pc_lib_os_rss_solo" (j/json-bool (j/jget-bool last-rec "pc_lib_os_rss_solo" nil)))
+                           (tput "host_toolchain_sha" (j/jget-str last-rec "host_toolchain_sha" ""))
+                           (tput "cap_pct" 8.0)
+                           (tput "pay_down_enter_pct" 6.0)
+                           (tput "pay_down_exit_pct" 2.0)
+                           (tput "pay_down_mode" (j/json-bool any-pd))
+                           (tput "cap_breached" (j/json-bool any-br))
+                           (tput "max_drift_pct" max-dp)
+                           (tput "metrics" mmap)
+                           (tput "buckets" bmap)))
+                   (final (if has-rl
+                            (tput "error" rl-err (tput "red_line_violation" (j/json-bool t) base))
+                            base)))
+              (cons 'ok (jnode final))))))))
+
+  ;; Computes the shared 5-bucket hysteretic Debt-Bank (schema: 1) object strictly fail-closed
+  ;; (including zero_locked red-line breaches).
+  (def (compute-debt-bank v) ((recs (list (map str v)))) -> (pair sym v)
+    (compute-debt-bank-ex recs nil))
+
+  ;; Scans metrics of cand-st checking the exact Layer 4 ESCALATE_DEBT_CAP predicate:
+  ;; returns first metric ID where proj_drift >= ln(1.08) AND proj_drift > max_parent_pre_drift.
+  (def- scan-cap-escalation-loop ((ks (list str)) (cand-ms (map str MetricState))
+                                  (p1 (? CohortState)) (p2 (? CohortState)) (log-cap f64)) -> (? str)
+    (if (null ks)
+      nil
+      (let* ((m (car ks))
+             (ms (get cand-ms m)))
+        (if (null ms)
+          (scan-cap-escalation-loop (cdr ks) cand-ms p1 p2 log-cap)
+          (let* ((proj (at ms 5))
+                 (ms1 (if (null p1) nil (get (at p1 0) m)))
+                 (ms2 (if (null p2) nil (get (at p2 0) m)))
+                 (d1 (if (null ms1) 0.0 (at ms1 5)))
+                 (d2 (if (null ms2) 0.0 (at ms2 5)))
+                 (max-par (f64-max d1 d2)))
+            (if (and (f64-ge proj log-cap) (f64> proj max-par))
+              m
+              (scan-cap-escalation-loop (cdr ks) cand-ms p1 p2 log-cap)))))))
+
+  ;; Validates candidate append rows (cand-recs) onto ex-recs in a single O(input size) pass, checking both
+  ;; strict Debt-Bank integrity and exact parent-relative ESCALATE_DEBT_CAP
+  ;; (proj_drift >= ln(1.08) AND proj_drift > max_parent_pre_drift) unless allow-over-cap is true.
+  (def (validate-append-debt-bank v) ((ex-recs (list (map str v))) (cand-recs (list (map str v)))
+                                      (allow-over-cap bool)) -> (pair sym v)
+    (let* ((log-cap (math/log 1.08))
+           (log-enter (math/log 1.06))
+           (log-exit (math/log 1.02))
+           (rep (replay-all-loop (append ex-recs cand-recs) (map) (map) (map) "" "" nil (map) 1
+                                 log-enter log-exit nil nil))
+           (rerr (at rep 0)))
+      (cond
+        ((stringp rerr) (cons 'err (jnode rerr)))
+        ((or allow-over-cap (null cand-recs)) (cons 'ok (jnode t)))
+        (t
+         (let* ((by-cm (at rep 2))
+                (cand (car cand-recs)))
+           (if (not (eligible-debt-rec-p cand))
+             (cons 'ok (jnode t))
+             (let* ((cmk (record-commit-key cand))
+                    (cst (get by-cm cmk))
+                    (ps (if (and (has cand "parent_shas") (vecp (get cand "parent_shas")))
+                          (j/jget-vec cand "parent_shas" (vec))
+                          (vec)))
+                    (p1 (if (fx>= (len ps) 1) (get by-cm (j/jget-str (put (map) "p" (at ps 0)) "p" "")) nil))
+                    (p2 (if (fx>= (len ps) 2) (get by-cm (j/jget-str (put (map) "p" (at ps 1)) "p" "")) nil))
+                    (esc (if (null cst) nil (scan-cap-escalation-loop (map-keys (at cst 0)) (at cst 0) p1 p2 log-cap))))
+               (if (stringp esc)
+                 (cons 'err (jnode (cat "ESCALATE_DEBT_CAP on metric " esc
+                                        " (proj_drift >= 8.0% and worse than parent; requires debt_cap_waived=true or --allow-over-cap)")))
+                 (cons 'ok (jnode t))))))))))
+
+  ;; Encodes eff_best, zero_locked, and workload_shas maps of a reconciled CohortState for --record auto-synthesis.
+  (def- (encode-reconciled-metrics-loop v) ((mstate (map str MetricState)) (ks (list str))
+                                            (ebm (map str v)) (zlm (map str v)) (wsm (map str v)))
+    -> (tuple (map str v) (map str v) (map str v))
+    (if (null ks)
+      (vec ebm zlm wsm)
+      (let* ((m (car ks))
+             (ms (get mstate m)))
+        (if (null ms)
+          (encode-reconciled-metrics-loop mstate (cdr ks) ebm zlm wsm)
+          (encode-reconciled-metrics-loop mstate (cdr ks)
+                                          (tput m (at ms 2) ebm)
+                                          (tput m (j/json-bool (at ms 3)) zlm)
+                                          (tput m (at ms 1) wsm))))))
+
+  ;; Builds a JSON vector of sorted strings from a list of rebase IDs.
+  (def- (str-list->jvec-loop v) ((xs (list str)) (acc (vec v))) -> (vec v)
+    (if (null xs) acc (str-list->jvec-loop (cdr xs) (vec-push acc (jnode (car xs))))))
+
+  ;; Synthesizes a complete monotone reconciled snapshot for a 2-parent --record frontier (p1-sha, p2-sha)
+  ;; when the v2 report does not supply one. Fails closed if parents diverge in cohort/workload_sha or have dual rebases.
+  (def (synthesize-merge-reconciled v) ((ex-recs (list (map str v))) (p1-sha str) (p2-sha str)) -> (pair sym v)
+    (let* ((log-enter (math/log 1.06))
+           (log-exit (math/log 1.02))
+           (rep (replay-all-loop ex-recs (map) (map) (map) "" "" nil (map) 1 log-enter log-exit nil nil))
+           (rerr (at rep 0)))
+      (if (stringp rerr)
+        (cons 'err (jnode rerr))
+        (let* ((by-cm (at rep 2))
+               (p1 (get by-cm p1-sha))
+               (p2 (get by-cm p2-sha)))
+          (cond
+            ((or (null p1) (null p2))
+             (cons 'err (jnode "2-parent frontier references unknown parent commit")))
+            ((not (equal (at p1 7) (at p2 7)))
+             (cons 'err (jnode "2-parent frontier combines different cohorts")))
+            (t
+             (let ((rm (reconcile-skipped-merge p1 p2 0)))
+               (if (stringp (car rm))
+                 (cons 'err (jnode (car rm)))
+                 (let* ((st (cdr rm))
+                        (mm (at st 0))
+                        (pd (at st 1))
+                        (enc (encode-reconciled-metrics-loop mm (sort-strs (map-keys mm)) (map) (map) (map)))
+                        (pdm (->> (map)
+                               (tput "o2_compile_time" (j/json-bool (at pd 0)))
+                               (tput "compiler_size" (j/json-bool (at pd 1)))
+                               (tput "o2_emitted_size" (j/json-bool (at pd 2)))
+                               (tput "peak_rss" (j/json-bool (at pd 3)))
+                               (tput "gc_alloc" (j/json-bool (at pd 4)))))
+                        (rbv (str-list->jvec-loop (sort-strs (map-keys (at st 2))) (vec)))
+                        (snap (->> (map)
+                                (tput "eff_best" (at enc 0))
+                                (tput "zero_locked" (at enc 1))
+                                (tput "workload_shas" (at enc 2))
+                                (tput "pay_down_mode" pdm)
+                                (tput "applied_rebase_ids" rbv))))
+                   (cons 'ok (jnode snap)))))))))))
+
+  ;; ===========================================================================
+  ;; Full-DAG nearest-recorded-ancestor frontier & ancestor deduplication
+  ;; ===========================================================================
+
+  ;; Splits one space-delimited git rev-list --parents line into non-empty commit SHA tokens.
+  (def- split-ws-tokens-loop ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (if (fx> i st) (cons (sub s st i) acc) acc)))
+      ((fx= (byte s i) 32)
+       (split-ws-tokens-loop s (fx+ i 1) n (fx+ i 1) (if (fx> i st) (cons (sub s st i) acc) acc)))
+      (t (split-ws-tokens-loop s (fx+ i 1) n st acc))))
+
+  ;; Builds commit -> parent-list adjacency map from git rev-list --parents output lines.
+  (def- parse-rev-parents-loop ((lines (list str)) (adj (map str (list str)))) -> (map str (list str))
+    (if (null lines)
+      adj
+      (let* ((l (trim-ws (car lines)))
+             (toks (if (fx> (len l) 0) (split-ws-tokens-loop l 0 (len l) 0 nil) nil)))
+        (if (null toks)
+          (parse-rev-parents-loop (cdr lines) adj)
+          (parse-rev-parents-loop (cdr lines) (put adj (car toks) (cdr toks)))))))
+
+  ;; Appends all items of xs onto the back-queue list bq in O(|xs|).
+  (def- push-all-rev ((xs (list str)) (bq (list str))) -> (list str)
+    (if (null xs) bq (push-all-rev (cdr xs) (cons (car xs) bq))))
+
+  ;; Converts string vector into initial BFS front queue preserving exact order.
+  (def- vec->str-list-loop ((v (vec str)) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (vec->str-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+  ;; BFS over full git ancestor DAG starting from front-q/back-q, stopping below any commit in rec-set.
+  (def- frontier-bfs-loop ((fq (list str)) (bq (list str)) (adj (map str (list str)))
+                           (rec-set (map str bool)) (vis (map str bool)) (found (list str))) -> (list str)
+    (cond
+      ((and (null fq) (null bq)) (reverse found))
+      ((null fq) (frontier-bfs-loop (reverse bq) nil adj rec-set vis found))
+      (t
+       (let ((u (car fq))
+             (rfq (cdr fq)))
+         (if (not (null (get vis u)))
+           (frontier-bfs-loop rfq bq adj rec-set vis found)
+           (let ((vis1 (put vis u t)))
+             (if (not (null (get rec-set u)))
+               (frontier-bfs-loop rfq bq adj rec-set vis1 (cons u found))
+               (let ((ps (or (get adj u) nil)))
+                 (frontier-bfs-loop rfq (push-all-rev ps bq) adj rec-set vis1 found)))))))))
+
+  ;; Collects immediate Git parents of all commits in ks as seed queue for strict-ancestor marking.
+  (def- seed-strict-anc-loop ((ks (list str)) (adj (map str (list str))) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (seed-strict-anc-loop (cdr ks) adj (push-all-rev (or (get adj (car ks)) nil) acc))))
+
+  ;; BFS marking every commit reachable from seed queue as a strict ancestor in anc-set.
+  (def- mark-anc-bfs-loop ((fq (list str)) (bq (list str)) (adj (map str (list str)))
+                           (anc (map str bool))) -> (map str bool)
+    (cond
+      ((and (null fq) (null bq)) anc)
+      ((null fq) (mark-anc-bfs-loop (reverse bq) nil adj anc))
+      (t
+       (let ((u (car fq))
+             (rfq (cdr fq)))
+         (if (not (null (get anc u)))
+           (mark-anc-bfs-loop rfq bq adj anc)
+           (let ((ps (or (get adj u) nil)))
+             (mark-anc-bfs-loop rfq (push-all-rev ps bq) adj (put anc u t))))))))
+
+  ;; Filters frontier commits dropping any commit a that is a strict ancestor of another commit b in frontier.
+  (def- filter-non-anc-loop ((ks (list str)) (anc (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (not (null (get anc k)))
+          (filter-non-anc-loop (cdr ks) anc acc)
+          (filter-non-anc-loop (cdr ks) anc (cons k acc))))))
+
+  ;; Resolves full-DAG nearest recorded ancestor frontier from git rev-list --parents lines in O(|V|+|E|),
+  ;; stopping below any commit in rec-set and removing commits that are ancestors of another frontier commit.
+  (def find-recorded-frontier ((rev-lines (list str)) (start-ps (vec str))
+                               (rec-set (map str bool))) -> (list str)
+    (if (or (fx= (len rec-set) 0) (fx= (len start-ps) 0))
+      nil
+      (let* ((adj (parse-rev-parents-loop rev-lines (map)))
+             (init-q (vec->str-list-loop start-ps (fx- (len start-ps) 1) nil))
+             (found (frontier-bfs-loop init-q nil adj rec-set (map) nil)))
+        (if (or (null found) (null (cdr found)))
+          found
+          (let* ((seeds (seed-strict-anc-loop found adj nil))
+                 (strict-anc (mark-anc-bfs-loop seeds nil adj (map))))
+            (filter-non-anc-loop found strict-anc nil))))))
+
+  ;; ===========================================================================
+  ;; Human-readable Debt-Bank status summary lines
+  ;; ===========================================================================
+
+  ;; Reads finite f64 at key from map m, defaulting to fallback.
+  (def- (jget-f64 v) ((m v) (key str) (fallback f64)) -> f64
+    (if (not (mapp m))
+      fallback
+      (let ((val (get m key)))
+        (cond
+          ((f64p val) (if (f64-finite-p val) val fallback))
+          ((fixnump val) (let ((fv (f64 val))) (if (f64-finite-p fv) fv fallback)))
+          (t fallback)))))
+
+  ;; Formats one bucket status line for human --check output.
+  (def- (format-one-bucket v) ((bname str) (bmap v)) -> str
+    (let* ((b (j/jget-map bmap bname (map)))
+           (wm (j/jget-str b "worst_metric" ""))
+           (dp (jget-f64 b "drift_pct" 0.0))
+           (up (jget-f64 b "utilization_pct" 0.0))
+           (hm (jget-f64 b "hurdle_multiplier" 1.0))
+           (pd (j/jget-bool b "pay_down_mode" nil))
+           (br (j/jget-bool b "cap_breached" nil)))
+      (cat "  " bname ": drift=+" (fmt-f64-2 dp) "% (util=" (fmt-f64-2 up)
+           "%, hurdle=" (if (f64> hm 1.5) "2.0x" "1.0x")
+           ", pay_down=" (if pd "true" "false")
+           ", cap_breached=" (if br "true" "false")
+           ", worst=" (if (fx> (len wm) 0) wm "(none)") ")")))
+
+  ;; Formats a concise 1-section plain-ASCII Debt-Bank summary for human --check output.
+  (def (format-debt-bank-lines v) ((db (map str v))) -> (list str)
+    (let* ((ds (j/jget-str db "debt_source" "fallback"))
+           (hp (j/jget-str db "host_profile" ""))
+           (s2m (j/jget-str db "stage2_rss_mode" ""))
+           (pd (j/jget-bool db "pay_down_mode" nil))
+           (br (j/jget-bool db "cap_breached" nil))
+           (rl (j/jget-bool db "red_line_violation" nil))
+           (rerr (j/jget-str db "error" ""))
+           (md (jget-f64 db "max_drift_pct" 0.0))
+           (bm (j/jget-map db "buckets" (map))))
+      (list (cat "Shared Debt-Bank (schema=1, source=" ds
+                 ", host=" (if (fx> (len hp) 0) hp "(none)")
+                 (if (fx> (len s2m) 0) (cat ", stage2_rss_mode=" s2m) "")
+                 ", pay_down_mode=" (if pd "true" "false")
+                 ", cap_breached=" (if br "true" "false")
+                 (if rl (cat ", red_line_violation=true (" rerr ")") "")
+                 ", max_drift_pct=" (fmt-f64-2 md) "%):")
+            (format-one-bucket "o2_compile_time" bm)
+            (format-one-bucket "compiler_size" bm)
+            (format-one-bucket "o2_emitted_size" bm)
+            (format-one-bucket "peak_rss" bm)
+            (format-one-bucket "gc_alloc" bm)))))
