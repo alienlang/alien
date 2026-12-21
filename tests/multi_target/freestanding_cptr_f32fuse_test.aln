@@ -228,7 +228,7 @@
     "extern void *nested_step(void*, int64_t);\n"
     "extern float f16_dir(int64_t);\n"
     "extern int64_t cmp28(int64_t);\n"
-    "void _start(void) {\n"
+    "void bare_main(void) {\n"
     "  uint8_t w[256], a[256], buf[128], src[32];\n"
     "  for (int i = 0; i < 256; i++) { w[i] = 0; a[i] = 0; }\n"
     "  for (int i = 0; i < 128; i++) buf[i] = 0;\n"
@@ -294,9 +294,11 @@
          (f2 (if (stringp cc)
                (let* ((cs (cat wd "/bare_x64.c")) (ex (cat wd "/bare_x64"))
                       (hdr (cat "static inline void sys_exit(int c){register int rdi __asm__(\"rdi\")=c;"
-                                "register int rax __asm__(\"rax\")=60;__asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\");__builtin_unreachable();}\n"))
+                                "register int rax __asm__(\"rax\")=60;__asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\");__builtin_unreachable();}\n"
+                                "extern void bare_main(void);\n"
+                                "__asm__(\".text\\n.globl _start\\n.type _start,@function\\n_start:\\n  andq $-16, %rsp\\n  call bare_main\\n  ud2\\n\");\n"))
                       (_wc (write-file cs (cat hdr (fs-cptr-bare-c))))
-                      (lr (sh/exec-cmd (list cc "-O2" "-ffreestanding" "-nostdlib" "-fno-builtin" "-static"
+                      (lr (sh/exec-cmd (list cc "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-fno-builtin" "-static"
                                              cs (cat wd "/fs_cptr_x86-64-linux.o") "-o" ex) ""))
                       (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lr 2)))))
                  (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
@@ -307,9 +309,10 @@
          (f3 (if (and (stringp clang) (stringp lld) (stringp qa))
                (let* ((cs (cat wd "/bare_a64.c")) (ex (cat wd "/bare_a64"))
                       (hdr (cat "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;"
-                                "register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"))
+                                "register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
+                                "extern void bare_main(void);\nvoid _start(void) { bare_main(); }\n"))
                       (_wc (write-file cs (cat hdr (fs-cptr-bare-c))))
-                      (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld)
+                      (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld)
                                              "-O2" "-nostdlib" "-fno-builtin" "-static"
                                              cs (cat wd "/fs_cptr_aarch64-linux.o") "-o" ex) ""))
                       (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
@@ -449,7 +452,7 @@
     "extern void *f_a(void*); extern void *f_b(void*); extern void *g_c(void*);\n"
     "extern void *mut_step(void*, int64_t); extern void *rec_step(void*, int64_t);\n"
     "extern int64_t sgn(double); extern double relu(double);\n"
-    "void _start(void) {\n"
+    "void bare_main(void) {\n"
     "  uint8_t buf[1024] __attribute__((aligned(16)));\n"
     "  for (int i = 0; i < 1024; i++) buf[i] = 0;\n"
     "  buf[0] = 42; buf[1] = 77; buf[2] = 88; buf[3] = 99;\n"
@@ -557,9 +560,11 @@
          (f2 (if (and ok-x (stringp cc))
                (let* ((cs (cat wd "/seals_x64.c")) (ex (cat wd "/seals_x64"))
                       (hdr (cat "static inline void sys_exit(int c){register int rdi __asm__(\"rdi\")=c;"
-                                "register int rax __asm__(\"rax\")=60;__asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\");__builtin_unreachable();}\n"))
+                                "register int rax __asm__(\"rax\")=60;__asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi):\"rcx\",\"r11\",\"memory\");__builtin_unreachable();}\n"
+                                "extern void bare_main(void);\n"
+                                "__asm__(\".text\\n.globl _start\\n.type _start,@function\\n_start:\\n  andq $-16, %rsp\\n  call bare_main\\n  ud2\\n\");\n"))
                       (_wc (write-file cs (cat hdr (fs-cptr-seals-bare-c))))
-                      (lr (sh/exec-cmd (append (list cc "-O2" "-ffreestanding" "-nostdlib" "-fno-builtin" "-static" cs) (append objs-x (list "-o" ex))) ""))
+                      (lr (sh/exec-cmd (append (list cc "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-fno-builtin" "-static" cs) (append objs-x (list "-o" ex))) ""))
                       (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list ex) "") (vec 1 "" (at lr 2)))))
                  (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
                    "x86-64 -nostdlib live exec: user fixnump, bad_tc+step_ptr, fill_void, dup export-c, mut_step/rec_step TBI, sgn/relu (23/23)"
@@ -569,9 +574,10 @@
          (f3 (if (and ok-a (stringp clang) (stringp lld) (stringp qa))
                (let* ((cs (cat wd "/seals_a64.c")) (ex (cat wd "/seals_a64"))
                       (hdr (cat "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;"
-                                "register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"))
+                                "register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
+                                "extern void bare_main(void);\nvoid _start(void) { bare_main(); }\n"))
                       (_wc (write-file cs (cat hdr (fs-cptr-seals-bare-c))))
-                      (lr (sh/exec-cmd (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld)
+                      (lr (sh/exec-cmd (append (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld)
                                                      "-O2" "-nostdlib" "-fno-builtin" "-static" cs) (append objs-a (list "-o" ex))) ""))
                       (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
                  (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
@@ -678,7 +684,7 @@
 (def- check-a64-traps ((clang str) (lld str) (qa str) (cs str) (o2a str) (wd str) (w i64) (hi i64)) -> bool (!fs-ro !exec)
   (if (fx> w hi) t
     (let* ((ex (cat wd "/fs_rtrap_a64_" (str w)))
-           (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld)
+           (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld)
                                   "-O2" "-nostdlib" "-fno-builtin" "-static" (cat "-DW=" (str w)) cs o2a "-o" ex) ""))
            (rr (if (fx= (at lr 0) 0)
                  (sh/exec-in-dir wd nil (list "sh" "-c" "ulimit -c 0; exec timeout 30 \"$1\" \"$2\"" "_" qa ex) "")
@@ -1212,7 +1218,7 @@
                                   "  union { double d; uint64_t u; } z; z.d = dot_ptr(0, 0, 0); if (z.u != 0ULL) sys_exit(6);\n"
                                   "  if (get1(0, 3.5) != 3.5 || get1(hi, 3.5) != 4.5 || get2(0, 2.25) != 2.25 || get2(hi, 2.25) != 3.25) sys_exit(7);\n"
                                   "  sys_exit(0);\n}\n")))
-                      (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld)
+                      (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld)
                                              "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
                       (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
                  (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
@@ -1301,9 +1307,9 @@
                          "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
                          "extern int64_t repro_read(void*);\n"
                          "void _start(void) { uint8_t buf[16]; buf[8] = 99; (void)repro_read(buf); sys_exit(0); }\n")))
-             (l1 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs1 oaf oac "-o" ex1) ""))
+             (l1 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs1 oaf oac "-o" ex1) ""))
              (r1 (if (fx= (at l1 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex1) "") (vec 1 "" (at l1 2))))
-             (l2 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs2 oaf "-o" ex2) ""))
+             (l2 (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs2 oaf "-o" ex2) ""))
              (r2 (if (fx= (at l2 0) 0)
                    (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec timeout 60 \"$1\" \"$2\"" "_" qa ex2) "")
                    (vec 0 "" (at l2 2)))))
@@ -1415,7 +1421,7 @@
                          "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
                          "extern double bump(double); extern double bump_twice(double); extern int64_t bump_int(int64_t);\n"
                          "void _start(void) { sys_exit((bump(2.5) == 3.5 && bump_twice(2.5) == 4.5 && bump_int(41) == 42) ? 0 : 1); }\n")))
-             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
+             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
              (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
         (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
           "AArch64 qemu-aarch64 mixed fp-call bump/bump_twice/bump_int -nostdlib live exec"
@@ -1462,7 +1468,7 @@
                          "  if (entry_r2us5(hi, 40, 0) != (void*)(0xB400007A12345600ULL + 80ULL)) sys_exit(1);\n"
                          "  if (entry_r2us5(hi, 40, 5) != (void*)(0xB400007A12345600ULL + 5ULL)) sys_exit(2);\n"
                          "  sys_exit(0);\n}\n")))
-             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
+             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
              (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
         (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
           (cat "AArch64 qemu-aarch64 live exec entry_r2us5 (n=40 TBI 0xB400007A12345600ULL, mode 0 & 5) at " opt)
@@ -1535,7 +1541,7 @@
                          "  if (step_let(hi, 1000) != (void*)(0xB400007A12345600ULL + 1000ULL)) sys_exit(9);\n"
                          "  if (step_let_b(hi, 1000) != (void*)(0xB400007A12345600ULL + 1000ULL)) sys_exit(10);\n"
                          "  sys_exit(0);\n}\n")))
-             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
+             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
              (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
         (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
           (cat "AArch64 qemu-aarch64 live exec at " opt ": up-counting write + 1000 TBI counter-stride & step_np/step_let loops OK")
@@ -1659,7 +1665,7 @@
                     (cat "typedef unsigned char uint8_t; typedef unsigned long long uint64_t; typedef long long int64_t; typedef int int32_t;\n"
                          "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
                          (cptr-phi-split-decls) "void _start(void) {\n" (cptr-phi-split-checks "sys_exit") "  sys_exit(0);\n}\n")))
-             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
+             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
              (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
         (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
           (cat "AArch64 qemu-aarch64 live exec at " opt ": scalar isolation + TBI if/phi selects + 4 split-edge/if-offset loops OK")
@@ -1703,7 +1709,7 @@
                     (cat "typedef long long int64_t;\n"
                          "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
                          decls "#define EXIT_FN(c) sys_exit(c)\nvoid _start(void) {\n" checks "  sys_exit(0);\n}\n")))
-             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
+             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
              (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
         (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
           (cat "AArch64 qemu-aarch64 live exec at " opt ": pure -> void tailcall + p_wrap + 1000-step TBI 0xB4 OK")
@@ -1835,7 +1841,7 @@
                     (cat "typedef int int32_t; typedef long long int64_t;\n"
                          "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
                          decls "#define EXIT_FN(c) sys_exit(c)\nvoid _start(void) {\n" checks "  sys_exit(0);\n}\n")))
-             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
+             (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs oa "-o" ex) ""))
              (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
         (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
           (cat "AArch64 qemu-aarch64 live exec at " opt ": f(1.5,2)==4.5, d(2,3)==5, overflow==-7 + last_error")
@@ -1970,7 +1976,7 @@
                            "static inline void sys_exit(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"
                            decls "#define EXIT_FN(c) sys_exit(c)\nvoid _start(void) {\n"))
                  (_wc (write-file cs (cat hdr checks "  sys_exit(0);\n}\n")))
-                 (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs obj "-o" ex) ""))
+                 (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" (cat "-fuse-ld=" lld) "-O2" "-nostdlib" "-fno-builtin" "-static" cs obj "-o" ex) ""))
                  (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "timeout" "60" qa ex) "") (vec 1 "" (at lr 2)))))
             (chk (and (fx= (at lr 0) 0) (fx= (at rr 0) 0))
               (cat "AArch64 qemu-aarch64 live exec (" tag ") at " opt ": f1(1.5)==" f1-exp ", f2(-0.5)==" f2-exp ", d(ovf)==-7")
