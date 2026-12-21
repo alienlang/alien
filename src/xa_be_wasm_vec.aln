@@ -194,14 +194,15 @@
       (xa-be-wasm-init-sym-slab-bytes (cdr xsyms) (fx+ acc (fx+ 32 (fxand (fx+ n 24) -8)))))))
 ;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
 ;; the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
-;; uses-syms), and the page-rounded startup permanent symbol slab.
+;; uses-dyn-syms), and the page-rounded startup permanent symbol slab.
 (def- xa-be-wasm-init-heap-pages (mc)
   (let* ((caps (get mc "caps"))
          (use-h (or (null caps) (not (null (get caps "uses-heap")))))
          (use-s (or (null caps) (not (null (get caps "uses-syms")))))
+         (use-ds (or (null caps) (not (null (get caps "uses-dyn-syms")))))
          (nb (xa-be-wasm-mg mc "nursery"))
          (h-b (if use-h (if (numberp nb) nb 4194304) 0))
-         (s-b (if use-s (if (xa-be-wasm-embedded-p mc) 4096 135168) 0))
+         (s-b (if use-ds (if (xa-be-wasm-embedded-p mc) 4096 135168) 0))
          (cm (get mc "cmod"))
          (syms
            (cond
@@ -220,7 +221,6 @@
     ((null imps) nil)
     ((and (equal (nth 0 (car imps)) "env") (equal (nth 1 (car imps)) field)) t)
     (t (xa-be-wasm-env-import-p (cdr imps) field))))
-
 ;;; ============================================================================
 ;;; Wasm32 Joint Function + Data Reachability Shaking (Phase 2)
 ;;; ============================================================================
@@ -540,7 +540,6 @@
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3b nil))
          (segs (xa-be-wasm-segments (reverse (car p2)) base)))
     (list segs amap ffi-base ffi-limit mmap-base (if (null tv-p) (cdr p2) (put (cdr p2) "tv-wasm-data" (cons data-all daliases))) live-seen)))
-
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
 ;;; ============================================================================
@@ -662,6 +661,7 @@
     (xa-be-wasm-mput "has-i32v" t) (xa-be-wasm-mput "has-i64v" t) (xa-be-wasm-mput "has-u8v" t) (xa-be-wasm-mput "has-f64s" t)
     (xa-be-wasm-mput "has-i64s" t) (xa-be-wasm-mput "has-slice" t) (xa-be-wasm-mput "has-map" t) (xa-be-wasm-mput "has-vec" t)
     (xa-be-wasm-mput "has-big" t) (xa-be-wasm-mput "has-pid" t) (xa-be-wasm-mput "has-ptr" t)
+    (xa-be-wasm-mput "uses-syms" t) (xa-be-wasm-mput "uses-dyn-syms" t)
     (xa-be-wasm-mput "has-ext-bytes" t) (xa-be-wasm-mput "has-mut-bytes" t)))
 ;; Update capability flags from an immediate `l.alloc` / `l.alloc.fill` header word.
 (def- xa-be-wasm-caps-alloc-hdr (op-h m)
@@ -670,7 +670,7 @@
     (let* ((sub (fxand (xa-air-v-op-arg1 op-h) 248))
            (m0 (if (not (fx= (fxand (fxshr 577282362 (fxshr sub 3)) 1) 0)) (put m "has-ptr" t) m)))
       (cond
-        ((fx= sub 24) (put (put m0 "uses-heap" t) "uses-syms" t))
+        ((fx= sub 24) (put (put (put m0 "uses-heap" t) "uses-syms" t) "uses-dyn-syms" t))
         ((fx= sub 48) (put (put m0 "uses-heap" t) "has-big" t))
         ((fx= sub 56) (put (put m0 "uses-heap" t) "has-f64v" t))
         ((fx= sub 72) (put (put m0 "uses-heap" t) "has-pid" t))
@@ -712,6 +712,7 @@
            (m1b (if (xa-be-wasm-rt-uses-outbuf-p nm) (put m1 "uses-outbuf" t) m1))
            (m2 (xa-be-wasm-caps-rt-rules nm
                  '(("uses-syms" ("parse_lisp" "wire_dec") " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_b_sym rt_str_range_to_sym rt_b_slice_to_symbol rt_b_xa_try rt_b_format_program ")
+                   ("uses-dyn-syms" ("parse_lisp" "wire_dec") " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_b_sym rt_str_range_to_sym rt_b_slice_to_symbol rt_b_xa_try rt_b_format_program ")
                    ("uses-arena" nil " rt_b_pmap_vec rt_b_pfold rt_b_par_run rt_b_future rt_b_force ")
                    ("uses-ffi-cleanup" ("ffi_cleanup" "val_to_cstr") nil)
                    ("has-f64" ("f64" "f32" "f16" "parse_lisp" "wire_dec") " rt_b_sys_wall_seconds ")
@@ -1017,7 +1018,6 @@
     (let ((p (car ps)))
       (xa-be-wasm-emit-promo-inits (cdr ps)
         (xa-obj-wasm-global-set (cdr p) (xa-obj-wasm-mem 41 3 0 (xa-be-wasm-addr32 (car p) 0 acc)))))))
-
 (def xa-be-wasm-gen-init-program-diet (top-fn recs mc0)
   (let* ((ref0 (xa-be-wasm-recs-data-lbls recs (map)))
          (cm0 (get mc0 "cmod"))
@@ -1082,7 +1082,6 @@
         (xa-cl5 "xa_init_program" nil nil (if need-q (xa-be-wasm-gen-locals) nil) a5 (->> mc3 (xa-be-wasm-mput "live-syms" lsyms) (xa-be-wasm-mput "live-bigs" lbigs)
             (xa-be-wasm-mput "live-quos" lquos) (xa-be-wasm-mput "qs-bss" qbss)
             (xa-be-wasm-mput "qs-data" qdata) (xa-be-wasm-mput "has-init" t)))))))
-
 ;;; ============================================================================
 ;;; Wave 2: Zero-Sandbox AIR Pruning, Expression Treeing, Peepholes & Diet Stubs
 ;;; ============================================================================
@@ -1551,7 +1550,6 @@
                                   (cons key (nth 5 prev)) (or (nth 6 prev) is-body) (nth 7 prev)))))
                 (put cands ck ent))
               nil)))))))
-
 ;;; ============================================================================
 ;;; Wasm32 1-Page MCU Zero-GC / Zero-Pointer-FFI Layout & Proof Helpers
 ;;; ============================================================================
@@ -1709,11 +1707,9 @@
              (a1b (xa-be-wasm-acc-append call a1))
              (a2 (xa-be-wasm-leave (if rf64 a1b (xa-be-wasm-mcu-ffi-out-fast ret rloc tb fixret-p o2-p mc a1b)))))
         (list csym pvts (if (null rvt) nil (list rvt)) locs a2)))))
-
 ;;; ============================================================================
 ;;; Wasm32 Decision-Tree -> `switch` (`br_table`) & Pure-Leaf Direct Exports
 ;;; ============================================================================
-
 ;; Match one pure 1-inst `l.lt`/`l.eq`/`l.ne` decision node on `scrut` (`i64`) in `blk`.
 ;; Returns `(list kind scrut key tref eref)` where `kind` is `'lt` or `'eq`, or nil.
 (def- xa-be-wasm-dt-match-blk (blk b scrut fdef valtbl single-p)
