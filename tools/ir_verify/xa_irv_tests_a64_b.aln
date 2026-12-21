@@ -1313,8 +1313,8 @@
     (bytes-concat (reverse acc))
     (xav-a64-forms-to-src-loop (cdr xs) (cons "\n" (cons (format-sexp (car xs)) acc)))))
 
-;; Verify real compiled AArch64 MIR dumps of `examples/hello_pure.aln`, `examples/alien_os/os_kernel.aln`
-;; (Tier B), `tests/alien_s_os_selftest.aln` (Tier B), and `tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln` (-O1/-O2).
+;; Verify real compiled AArch64 MIR dumps of `examples/hello_pure.aln`, `examples/alien_os/os_kernel.aln` (Tier B),
+;; `tests/alien_s_os_selftest.aln` (Tier B), and `a64_o1_u8_vec_set_u64`/`a64_o2_acsp_fixvec_rt_arity` regress (-O1/-O2).
 (def- xav-a64-run-real-dumps ((comp str) (td str) (rt-a list) (rt-b list) verbose)
   -> (values bool i64 i64 list (? str)) (!fs !exec !try)
   (let* ((os-path "examples/alien_os/os_kernel.aln")
