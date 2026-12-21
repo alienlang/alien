@@ -23,8 +23,7 @@
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
   ;; Minimal freestanding slab / ABI helpers in tests/ml_mobile/mlm_a64_bridge.c.
-  (extern-c x-tier-valid "a64_tier_valid" ((tr c-ptr) (want c-str)) -> i32)
-  (extern-c x-tier-self-check "a64_tier_self_check" () -> i32)
+  (extern-c x-tier-canon "a64_tier_canon" ((idx u32)) -> c-ptr)
   (extern-c x-fpcr-get "a64_fpcr_get" () -> u32)
   (extern-c x-fpcr-set "a64_fpcr_set" ((v u32)) -> void)
   (extern-c x-scale-f32 "a64_scale_f32" ((v i32) (scale-bits u32)) -> u32)
@@ -37,10 +36,125 @@
   (def c-guarded ((n int)) -> int !ffi (x-guarded n))
   ;; Resolve an AMPK CPU tier by name.
   (def c-find-tier ((name str)) -> int !ffi (x-find-tier name))
+
+  ;; Return true iff all mandatory ampk_tier function-pointer slots (pinned in mlm_a64_bridge.c) are non-NULL.
+  (def- tier-slots-nonnull-p ((tr int) (offs (list i64))) -> bool !ffi
+    (cond
+      ((null offs) t)
+      ((= (ffi-read-ptr tr (car offs)) 0) nil)
+      (t (tier-slots-nonnull-p tr (cdr offs)))))
+
+  ;; Return true iff every slot in offs differs between ampk_tier pointers a and b.
+  (def- tier-slots-diff-p ((a int) (b int) (offs (list i64))) -> bool !ffi
+    (cond
+      ((null offs) t)
+      ((= (ffi-read-ptr a (car offs)) (ffi-read-ptr b (car offs))) nil)
+      (t (tier-slots-diff-p a b (cdr offs)))))
+
+  ;; Return true iff tr != lo and all 14 L0/L1/L2/L3/MT dot slots differ from lower tier lo.
+  (def- tier-diff-l12-p ((tr int) (lo int)) -> bool !ffi
+    (and (not (= tr lo))
+         (tier-slots-diff-p tr lo (list 24 40 48 56 64 72 80 96 104 112 120 128 136 144))))
+
+  ;; Copy 22 LP64 pointer slots (176 bytes) of ampk_tier from src to dst.
+  (def- copy-tier-loop ((src int) (dst int) (off i64)) -> i64 !ffi
+    (if (fx>= off 176)
+      0
+      (progn
+        (ffi-write-ptr dst off (ffi-read-ptr src off))
+        (copy-tier-loop src dst (fx+ off 8)))))
+
+  ;; Return true iff NUL-terminated C string at ptr equals Alien string want (zero alloc, no length cap).
+  (def- cstr-eq-loop ((ptr int) (want str) (n i64) (i i64)) -> bool !ffi
+    (let ((b (ffi-read-u8 ptr i)))
+      (cond
+        ((fx= i n) (fx= b 0))
+        ((fx= b 0) nil)
+        ((fx= b (char-code-at want i)) (cstr-eq-loop ptr want n (fx+ i 1)))
+        (t nil))))
+
+  ;; Fill dst[i..n) with byte value v.
+  (def- fill-u8-loop ((dst int) (i i64) (n i64) (v i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 dst i v) (fill-u8-loop dst (fx+ i 1) n v))))
+
   ;; Verify tier vtable has exact name, non-NULL mandatory slots, and strict ISA distinctness.
-  (def c-tier-valid ((tr int) (want str)) -> bool !ffi (not (fx= (x-tier-valid tr want) 0)))
-  ;; Run partial-fallback negative self-checks on a64_tier_valid; returns true on pass.
-  (def c-tier-self-check () -> bool !ffi (not (fx= (x-tier-self-check) 0)))
+  (def c-tier-valid ((tr int) (want str)) -> bool !ffi
+    (let ((np (if (= tr 0) 0 (ffi-read-ptr tr 0)))
+          (wn (len want)))
+      (cond
+        ((or (= np 0) (fx= wn 0) (not (cstr-eq-loop np want wn 0))) nil)
+        ((not (tier-slots-nonnull-p tr (list 8 16 24 40 48 56 64 72 80 96 104 112 120 128 136 144 168))) nil)
+        ((equal want "scalar") t)
+        (t
+         (let ((sc (x-tier-canon 0)))
+           (cond
+             ((or (= sc 0) (not (tier-slots-diff-p tr sc (list 8 16 168))) (not (tier-diff-l12-p tr sc))) nil)
+             ((and (or (equal want "dotprod") (equal want "i8mm"))
+                   (let ((ne (x-tier-canon 1)))
+                     (or (= ne 0) (= (ffi-read-ptr tr 32) 0) (not (tier-diff-l12-p tr ne)))))
+              nil)
+             ((equal want "i8mm")
+              (let ((dp (x-tier-canon 2)))
+                (and (not (= dp 0)) (not (= tr dp))
+                     (not (= (ffi-read-ptr tr 88) 0))
+                     (not (= (ffi-read-ptr tr 152) 0))
+                     (not (= (ffi-read-ptr tr 160) 0))
+                     (tier-slots-diff-p tr dp (list 80 88 96 152 160)))))
+             (t t)))))))
+
+  ;; Copy src tier into tmp, splice slot off from donor, and return true iff c-tier-valid rejects it for want.
+  (def- tier-reject-splice-1 ((tmp int) (src int) (donor int) (off i64) (want str)) -> bool !ffi
+    (copy-tier-loop src tmp 0)
+    (ffi-write-ptr tmp off (ffi-read-ptr donor off))
+    (not (c-tier-valid tmp want)))
+
+  ;; Run name negative-path & partial-fallback self-checks on c-tier-valid (fails closed if any AArch64 tier is absent).
+  (def c-tier-self-check () -> bool !ffi
+    (let ((sc (x-tier-canon 0))
+          (ne (x-tier-canon 1))
+          (dp (x-tier-canon 2))
+          (i8 (x-tier-canon 3)))
+      (if (or (= sc 0) (= ne 0) (= dp 0) (= i8 0)
+              (not (c-tier-valid sc "scalar")) (not (c-tier-valid ne "neon"))
+              (not (c-tier-valid dp "dotprod")) (not (c-tier-valid i8 "i8mm")))
+        nil
+        (let ((tmp (x-guarded 176))
+              (nm65 (x-guarded 65))
+              (s64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+          (and (not (= tmp 0)) (not (= nm65 0))
+               (not (c-tier-valid 0 "scalar"))
+               (not (c-tier-valid ne "neo"))
+               (progn
+                 (copy-tier-loop ne tmp 0)
+                 (ffi-write-ptr tmp 0 0)
+                 (not (c-tier-valid tmp "neon")))
+               (progn
+                 (ffi-write-u8 nm65 0 110)
+                 (ffi-write-u8 nm65 1 101)
+                 (ffi-write-u8 nm65 2 120)
+                 (ffi-write-u8 nm65 3 110)
+                 (ffi-write-u8 nm65 4 0)
+                 (copy-tier-loop ne tmp 0)
+                 (ffi-write-ptr tmp 0 nm65)
+                 (not (c-tier-valid tmp "neon")))
+               (progn
+                 (fill-u8-loop nm65 0 64 97)
+                 (ffi-write-u8 nm65 64 0)
+                 (copy-tier-loop ne tmp 0)
+                 (ffi-write-ptr tmp 0 nm65)
+                 (and (not (c-tier-valid tmp "neon")) (c-tier-valid tmp s64)))
+               (tier-reject-splice-1 tmp ne sc 56 "neon")
+               (progn
+                 (copy-tier-loop dp tmp 0)
+                 (ffi-write-ptr tmp 72 (ffi-read-ptr sc 72))
+                 (ffi-write-ptr tmp 56 (ffi-read-ptr sc 56))
+                 (not (c-tier-valid tmp "dotprod")))
+               (tier-reject-splice-1 tmp i8 ne 80 "i8mm")
+               (tier-reject-splice-1 tmp i8 dp 88 "i8mm")
+               (tier-reject-splice-1 tmp i8 dp 96 "i8mm"))))))
+
   ;; Read raw AArch64 FPCR bits (0 on non-AArch64).
   (def c-fpcr-get () -> i64 !ffi (x-fpcr-get))
   ;; Write raw AArch64 FPCR bits.
@@ -55,7 +169,7 @@
   (def c-xxh-init ((st int)) -> void !ffi (x-xxh-init st))
   ;; Feed n raw bytes at pointer p into ampk_xxh64_state st.
   (def c-xxh-update ((st int) (p int) (n i64)) -> void !ffi (x-xxh-update st p n))
-  ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8.
+  ;; Finalize ampk_xxh64_state st into 8-byte little-endian buffer out8 (zero Alien heap allocation).
   (def c-xxh-final ((st int) (out8 int)) -> void !ffi (x-xxh-final st out8))
   ;; Run ampk_prefill over n int32 tokens at toks.
   (def c-prefill ((m int) (toks int) (n i64)) -> i64 !ffi (x-prefill m toks n 0))
@@ -85,9 +199,9 @@
         (progn
           (x-xxh-init st128)
           (x-xxh-update st128 lg (fx* v 4))
-          (x-xxh-final st128 out8)
+          (c-xxh-final st128 out8)
           0))))
-  ;; Store ampk_test_model_kv_hash(m) into 8-byte little-endian buffer out8.
+  ;; Store ampk_test_model_kv_hash(m) into 8-byte little-endian buffer out8 (zero Alien heap allocation).
   (def c-kv-hash ((m int) (out8 int)) -> void !ffi (x-kv-hash m out8))
 
   ;; Advance unsigned 32-bit LCG state (s * 1664525 + 1013904223) mod 2^32.
@@ -116,7 +230,7 @@
   (def hash-buf-hex ((st128 int) (out8 int) (buf int) (n i64)) -> str !ffi
     (x-xxh-init st128)
     (x-xxh-update st128 buf n)
-    (x-xxh-final st128 out8)
+    (c-xxh-final st128 out8)
     (hex64-buf out8))
 
   ;; Return true iff two 8-byte little-endian uint64 buffers are identical.
