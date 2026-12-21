@@ -388,7 +388,8 @@
     (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-l-fix-effects-opts fns1 t) (xa-air-mod-attrs m))))
 
 ;; Verifies each module, emits x86-64 leaves with symbols, and dumps x86-64 + AArch64 MIR for --strict-unpriv.
-(def xa-boot-emit-module (src raw wrapper mir-x64 mir-a64 name section exports kernel) !fs-rw
+(def xa-boot-emit-module
+  (src raw wrapper mir-x64 mir-a64 name section exports kernel) (!fs-rw !io !try)
   (let* ((routines (xa-air-rt-s-expand-mod src))
          (m0 (xa-os-s-lower-and-verify routines "x86-64"))
          (m (if kernel (xa-boot-inline-cap m0) m0))
@@ -478,7 +479,8 @@
     "ok"))
 
 ;; Keep trusted Layer-0/MMIO leaves separate from position-independent user instructions.
-(def xa-boot-emit (raw wrapper mir-kx mir-ka user-raw user-wrapper mir-ux mir-ua) !fs-rw
+(def xa-boot-emit
+  (raw wrapper mir-kx mir-ka user-raw user-wrapper mir-ux mir-ua) (!fs-rw !io !try)
   (xa-boot-emit-module
     (append (xa-os-s-kernel-mod-src) (xa-boot-layer0-src) (xa-boot-virtio-src))
     raw wrapper mir-kx mir-ka "kernel-leaves.elf" ".alien.leaves"
