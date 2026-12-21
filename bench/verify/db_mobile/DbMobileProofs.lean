@@ -1,6 +1,9 @@
+-- @alien-proof: pinned-model
 /-
   Formal safety and convergence proofs for AlienDB Mobile
   (`docs/ALIEN-DB-MOBILE-DESIGN.md` Section 13.4, obligations P1 to P6).
+  Pinned by `bench/verify/db_mobile/DbMobileProofs.pins` and cross-checked live
+  against `lib/db_mobile/*.aln` by `bench/verify/db_mobile/check-db-mobile-vectors.aln`.
 
   Model-theorem suite (Init-only, zero `sorry`, zero custom axioms; `#print axioms`
   audited on every public theorem; verified with `lean -DwarningAsError=true`).

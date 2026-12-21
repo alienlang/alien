@@ -1924,12 +1924,27 @@ verify-db: build/alien-compiler build/alien build/alien-lean build/alien-verify 
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbSafety.lean; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db/AlienDbExtractedProof.lean
 
-# Verify AlienDB Mobile formal safety & convergence proofs (bench/verify/db_mobile/DbMobileProofs.lean, P1-P6).
-verify-db-mobile: build/alien-compiler build/alien build/alien-run
+# AlienDB Mobile Lean 4 files (generated extraction, extracted proofs, and pinned model proofs; referenced by verify-db-mobile, verify-domains, and check-test-hygiene).
+DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileExtracted.lean bench/verify/db_mobile/DbMobileExtractedProof.lean bench/verify/db_mobile/DbMobileProofs.lean
+
+# Verify AlienDB Mobile formal safety & convergence proofs (DbMobileExtracted + DbMobileExtractedProof + DbMobileProofs P1-P6,
+# extraction 0-drift + contract check, model prefix SHA-256 + constants pin, and live P1-P6 differential vectors).
+verify-db-mobile: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	[ -f bench/verify/db_mobile/DbMobileProofs.lean ] || { echo "ERROR: missing bench/verify/db_mobile/DbMobileProofs.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file bench/verify/db_mobile/DbMobileProofs.lean
+	LEAN_BIN="$${LEAN_BIN:-}"; \
+	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
+		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
+	fi; \
+	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
+	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	for req in $(DB_MOBILE_LEAN_FILES) bench/verify/db_mobile/DbMobileExtractedContract.txt bench/verify/db_mobile/DbMobileProofs.pins bench/verify/db_mobile/check-db-mobile-extraction.aln bench/verify/db_mobile/check-db-mobile-vectors.aln; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
+	./bench/verify/db_mobile/check-db-mobile-extraction.aln --self-test; \
+	./bench/verify/db_mobile/check-db-mobile-vectors.aln --check --lean "$$LEAN_BIN"; \
+	./bench/verify/db_mobile/check-db-mobile-vectors.aln --self-test --lean "$$LEAN_BIN"; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/db_mobile/DbMobileExtractedProof.lean; \
+	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/db_mobile/DbMobileProofs.lean
 
 # Mobile media Lean 4 files (generated extraction + proofs; referenced by verify-domains and check-test-hygiene).
 MEDIA_LEAN_FILES := bench/verify/media/MediaExtracted.lean bench/verify/media/MediaProofs.lean
@@ -2027,7 +2042,7 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
 	bench/verify/web/AlienWebWave8Safety.lean \
 	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
-	bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
+	bench/verify/db_mobile/DbMobileExtractedProof.lean bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
 	bench/verify/touch/TouchExtractedProof.lean bench/verify/touch_kit/TouchKitExtractedProof.lean \
@@ -2037,14 +2052,23 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
 verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) $(TOUCH_LEAN_FILES) $(TOUCH_KIT_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/touch/TouchExtractedContract.txt bench/verify/touch_kit/TouchKitExtractedContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
+	LEAN_BIN="$${LEAN_BIN:-}"; \
+	if [ -z "$$LEAN_BIN" ] && [ -x "$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" ]; then \
+		LEAN_BIN="$$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"; \
+	fi; \
+	[ -n "$$LEAN_BIN" ] || LEAN_BIN="$$(command -v lean || true)"; \
+	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	export PATH="$$(dirname "$$LEAN_BIN"):$$PATH"; \
+	for req in $(VERIFY_DOMAIN_FILES) $(DB_MOBILE_LEAN_FILES) $(MEDIA_LEAN_FILES) $(TOUCH_LEAN_FILES) $(TOUCH_KIT_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/db_mobile/DbMobileExtractedContract.txt bench/verify/db_mobile/DbMobileProofs.pins bench/verify/db_mobile/check-db-mobile-extraction.aln bench/verify/db_mobile/check-db-mobile-vectors.aln bench/verify/media/MediaContract.txt bench/verify/touch/TouchExtractedContract.txt bench/verify/touch_kit/TouchKitExtractedContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	$(CONTRACTS_FRESH_SH); \
-	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only; \
-	printf '%s\n' $(VERIFY_DOMAIN_FILES) | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
+	./bench/verify/db_mobile/check-db-mobile-extraction.aln --self-test; \
+	./bench/verify/db_mobile/check-db-mobile-vectors.aln --check --lean "$$LEAN_BIN"; \
+	./bench/verify/db_mobile/check-db-mobile-vectors.aln --self-test --lean "$$LEAN_BIN"; \
+	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only --lean "$$LEAN_BIN"; \
+	printf '%s\n' $(VERIFY_DOMAIN_FILES) | LEAN_BIN="$$LEAN_BIN" xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
 # 0 custom axioms, 100% #print axioms audited) and the pure-Alien --verify extraction of os_spec_extract.aln.
