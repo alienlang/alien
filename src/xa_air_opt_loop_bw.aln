@@ -2957,7 +2957,20 @@
            (nblk (if (or (nth 2 r) (and (fx= b 0) (pairp prep0)))
                    (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) iv1 (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
       (xa-air-ho-rw-blks blks (fx+ b 1) nb ep-m cm b0 prep0 (nth 1 r) (cons nblk acc)))))
-;; Public AIR-L pass: hoist & CSE immutable entry-param packed-vec (`+3`) and string (`+6`) length loads into block 0.
+;; True iff no block terminator operand in `ops` targets block-0 name `b0nm`.
+(def- xa-air-ho-no-b0-ops (ops b0nm) -> bool
+  (cond ((null ops) t)
+        ((and (eq (xa-air-v-op-tag (car ops)) 'blk-ref) (equal (str (xa-air-v-op-arg1 (car ops))) b0nm)) nil)
+        ((and (eq (xa-air-v-op-tag (car ops)) 'sw-arm) (equal (str (xa-air-v-op-arg1 (nth 2 (car ops)))) b0nm)) nil)
+        (t (xa-air-ho-no-b0-ops (cdr ops) b0nm))))
+;; True iff no block terminator in `blks[b..nb)` targets block-0 name `b0nm`.
+(def- xa-air-ho-no-b0-p ((blks vec) (b i64) (nb i64) b0nm) -> bool
+  (if (fx>= b nb) t
+    (let ((tm (xa-air-blk-term (vec-ref blks b))))
+      (if (and (not (null tm)) (not (xa-air-ho-no-b0-ops (xa-air-term-args tm) b0nm))) nil
+        (xa-air-ho-no-b0-p blks (fx+ b 1) nb b0nm)))))
+;; Public AIR-L pass: hoist & CSE immutable entry-param packed-vec (`+3`) and string (`+6`) length loads into block 0
+;; only when block 0 has no backedges and every write/call in `fn` is proven header-safe (`xa-air-r8hl-*`).
 (def xa-air-opt-hoist-objlen-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (fx< nb 2)) fn
@@ -2966,9 +2979,17 @@
           (let* ((sc (xa-air-ho-scan-blks blks 0 nb ep-m (map) (map) (map) (map))) (cnt (nth 0 sc)))
             (if (fx= (map-len cnt) 0) fn
               (let* ((sel (xa-air-ho-select (map-keys cnt) cnt (nth 1 sc) (nth 2 sc) (nth 3 sc) (map) nil))
-                     (cm (car sel)) (prep0 (cdr sel)))
-                (if (fx= (map-len cm) 0) fn
-                  (let* ((rw (xa-air-ho-rw-blks blks 0 nb ep-m cm (nth 2 sc) prep0 (map) nil))
-                         (bv (if (fx= (map-len (cdr rw)) 0) (car rw) (xa-air-opt-apply-subst-blks (car rw) 0 nb (cdr rw) nil)))
-                         (nfn (xa-air-opt-rebuild-fn fn bv)))
-                    (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))))
+                     (cm (car sel)) (prep0 (cdr sel))
+                     (b0nm (str (xa-air-blk-name (vec-ref blks 0)))))
+                (if (or (fx= (map-len cm) 0)
+                        (not (xa-air-ho-no-b0-p blks 0 nb b0nm))
+                        (has (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) b0nm))
+                  fn
+                  (let ((hr (xa-air-r8hl-blks-ok blks 0 nb (xa-air-fn-valtbl fn) nil nil nil)))
+                    (if (not (and (nth 0 hr) (null (nth 2 hr))
+                                  (or (not (nth 1 hr)) (xa-air-r8hl-sx-ok-p fn blks nb))))
+                      fn
+                      (let* ((rw (xa-air-ho-rw-blks blks 0 nb ep-m cm (nth 2 sc) prep0 (map) nil))
+                             (bv (if (fx= (map-len (cdr rw)) 0) (car rw) (xa-air-opt-apply-subst-blks (car rw) 0 nb (cdr rw) nil)))
+                             (nfn (xa-air-opt-rebuild-fn fn bv)))
+                        (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))))))

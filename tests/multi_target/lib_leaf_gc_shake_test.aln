@@ -1061,6 +1061,43 @@
   (let ((m (dis-mnem l)))
     (or (equal m "mov") (equal m "movq") (equal m "movl") (equal m "lea") (equal m "leaq"))))
 
+;; Compact whitespace-stripped operand substring of disassembly line `l` after mnemonic `m`, or "".
+(def- dis-compact-ops ((l str) (m str)) -> str
+  (let ((i (s/index-of l m)))
+    (if (fx< i 0) ""
+      (s/replace-all (s/replace-all (sub l (fx+ i (len m)) (len l)) " " "") "\t" ""))))
+
+;; True when `lines` starts with the exact ordered 6-insn zero-CS call-wrap mini-frame followed by `call <sym>`:
+;; `cmp %gs:...,%rsp` -> `jbe <rt_sb_stack_err>` -> `push %rbp` -> `mov %rsp,%rbp` -> `push $0[x0]` -> `sub $0x8|$8,%rsp` -> `call <sym>`.
+(def- dis-zero-cs-call-p ((lines (list str)) (sym str)) -> bool
+  (if (not (and (pairp lines) (pairp (cdr lines)) (pairp (cdr (cdr lines)))
+                (pairp (cdr (cdr (cdr lines)))) (pairp (cdr (cdr (cdr (cdr lines)))))
+                (pairp (cdr (cdr (cdr (cdr (cdr lines)))))) (pairp (cdr (cdr (cdr (cdr (cdr (cdr lines)))))))))
+    nil
+    (let* ((l0 (nth 0 lines)) (m0 (dis-mnem l0)) (o0 (dis-compact-ops l0 m0))
+           (l1 (nth 1 lines)) (m1 (dis-mnem l1))
+           (l2 (nth 2 lines)) (m2 (dis-mnem l2)) (o2 (dis-compact-ops l2 m2))
+           (l3 (nth 3 lines)) (m3 (dis-mnem l3)) (o3 (dis-compact-ops l3 m3))
+           (l4 (nth 4 lines)) (m4 (dis-mnem l4)) (o4 (dis-compact-ops l4 m4))
+           (l5 (nth 5 lines)) (m5 (dis-mnem l5)) (o5 (dis-compact-ops l5 m5))
+           (l6 (nth 6 lines)))
+      (and (or (equal m0 "cmp") (equal m0 "cmpq")) (s/starts-with o0 "%gs:") (s/ends-with o0 ",%rsp")
+           (equal m1 "jbe") (s/contains l1 "<rt_sb_stack_err>")
+           (or (equal m2 "push") (equal m2 "pushq")) (equal o2 "%rbp")
+           (or (equal m3 "mov") (equal m3 "movq")) (equal o3 "%rsp,%rbp")
+           (or (equal m4 "push") (equal m4 "pushq")) (or (equal o4 "$0x0") (equal o4 "$0"))
+           (or (equal m5 "sub") (equal m5 "subq")) (or (equal o5 "$0x8,%rsp") (equal o5 "$8,%rsp"))
+           (dis-call-sym-p l6 sym)))))
+
+;; True when `lines` reaches `call <sym>` (directly or via exact ordered zero-CS mini-frame) after at most `fuel` `dis-fallthru-p` moves.
+(def- dis-scan-call-sym ((lines (list str)) (sym str) (fuel i64)) -> bool
+  (cond
+    ((null lines) nil)
+    ((dis-call-sym-p (car lines) sym) t)
+    ((dis-zero-cs-call-p lines sym) t)
+    ((and (fx> fuel 0) (dis-fallthru-p (car lines))) (dis-scan-call-sym (cdr lines) sym (fx- fuel 1)))
+    (t nil)))
+
 ;; Extract target hex token (without leading `0x`) after `jne` on a disassembly line, or "".
 (def- dis-jne-tgt ((l str)) -> str
   (if (not (equal (dis-mnem l) "jne")) ""
@@ -1102,16 +1139,12 @@
             (n1-cmp (if (pairp n1-ls) (car n1-ls) ""))
             (n1-jne (if (and (pairp n1-ls) (pairp (cdr n1-ls))) (car (cdr n1-ls)) ""))
             (tr-addr (dis-jne-tgt n1-jne))
-            (c-l1 (if (and (pairp n1-ls) (pairp (cdr n1-ls)) (pairp (cdr (cdr n1-ls)))) (car (cdr (cdr n1-ls))) ""))
-            (c-l2 (if (and (pairp n1-ls) (pairp (cdr n1-ls)) (pairp (cdr (cdr n1-ls))) (pairp (cdr (cdr (cdr n1-ls)))))
-                    (car (cdr (cdr (cdr n1-ls)))) ""))
-            (tr-ls (if (equal tr-addr "") nil (dis-at-addr all tr-addr)))
-            (tr-call (if (pairp tr-ls) (car tr-ls) "")))
+            (c-ls (if (and (pairp n1-ls) (pairp (cdr n1-ls))) (cdr (cdr n1-ls)) nil))
+            (tr-ls (if (equal tr-addr "") nil (dis-at-addr all tr-addr))))
        (and (s/starts-with (dis-mnem sar-line) "sar") (s/contains sar-line "$0x3")
             (s/starts-with (dis-mnem n1-cmp) "cmp") (s/contains n1-cmp "$0x6")
-            (or (dis-call-sym-p c-l1 "rt_w1d_val_to_low_u64")
-                (and (dis-fallthru-p c-l1) (dis-call-sym-p c-l2 "rt_w1d_val_to_low_u64")))
-            (dis-call-sym-p tr-call "rt_err_type"))))
+            (dis-scan-call-sym c-ls "rt_w1d_val_to_low_u64" 2)
+            (dis-scan-call-sym tr-ls "rt_err_type" 0))))
     ((dis-fallthru-p (car cur)) (dis-scan-and7 (cdr cur) all (fx- fuel 1)))
     (t nil)))
 ;; Extract disassembly lines of function `<fname>:` from `objdump -d` output.
@@ -1184,12 +1217,28 @@
                            (bad-gap (cat "  10: cmoveq %rsi, %rax\n  12: jmp 0x50\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
                                          "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
                                          "  26: movq %rax, %rdi\n  28: callq 0x99 <rt_w1d_val_to_low_u64>\n"
-                                         "  30: callq 0x88 <rt_err_type>\n")))
+                                         "  30: callq 0x88 <rt_err_type>\n"))
+                           (bad-jbe (cat "  10: cmoveq %rsi, %rax\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
+                                         "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
+                                         "  26: jbe 0x40\n  28: callq 0x99 <rt_w1d_val_to_low_u64>\n"
+                                         "  30: callq 0x88 <rt_err_type>\n"))
+                           (bad-jbe-err (cat "  10: cmoveq %rsi, %rax\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
+                                             "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
+                                             "  26: jbe 0x40 <rt_sb_stack_err>\n  28: callq 0x99 <rt_w1d_val_to_low_u64>\n"
+                                             "  30: callq 0x88 <rt_err_type>\n"))
+                           (bad-sub-dir (cat "  10: cmoveq %rsi, %rax\n  14: andq $0x7, %rcx\n  18: jne 0x20\n"
+                                             "  1a: sarq $0x3, %rax\n  20: cmpq $0x6, %rcx\n  24: jne 0x30\n"
+                                             "  26: cmpq %gs:0x1f8, %rsp\n  27: jbe 0x40 <rt_sb_stack_err>\n  28: pushq %rbp\n"
+                                             "  29: movq %rsp, %rbp\n  2a: pushq $0x0\n  2b: subq %rsp, %rax\n"
+                                             "  2c: callq 0x99 <rt_w1d_val_to_low_u64>\n  30: callq 0x88 <rt_err_type>\n")))
                       (chk (and (fx= (at cl 0) 0) (fx= (at ldis-r 0) 0)
                                 (neg-u64-lib-fused-dis-p lbody)
                                 (not (neg-u64-lib-fused-dis-p bad-jmp))
                                 (not (neg-u64-lib-fused-dis-p bad-loop))
-                                (not (neg-u64-lib-fused-dis-p bad-gap)))
+                                (not (neg-u64-lib-fused-dis-p bad-gap))
+                                (not (neg-u64-lib-fused-dis-p bad-jbe))
+                                (not (neg-u64-lib-fused-dis-p bad-jbe-err))
+                                (not (neg-u64-lib-fused-dis-p bad-sub-dir)))
                         "x86-64 --lib object <neg-u64> keeps connected fused cmove -> and$7/jne -> cmp$6/jne -> rt_w1d_val_to_low_u64 & rt_err_type"
                         (cat (at cl 2) (at ldis-r 2) lbody) f3))
                     (progn
