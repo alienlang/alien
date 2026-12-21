@@ -3669,6 +3669,12 @@
     (vec "JwtCheckedExtracted" 'extracted "bench/verify/jwt_checked/JwtCheckedExtracted.lean"
          "lib/jwt_checked.aln"
          "@manifest:bench/verify/jwt_checked/jwt_roots.txt")
+    (vec "Http1CheckedExtracted" 'extracted "bench/verify/http1_checked/Http1CheckedExtracted.lean"
+         "lib/http1_checked.aln"
+         "@manifest:bench/verify/http1_checked/http1_roots.txt")
+    (vec "UriCheckedExtracted" 'extracted "bench/verify/uri_checked/UriCheckedExtracted.lean"
+         "lib/uri_checked.aln"
+         "@manifest:bench/verify/uri_checked/uri_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11007,6 +11013,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict jwt_checked Init-only allowlist")))
          ((null (member "JwtCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import JwtCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "Http1CheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "Http1CheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict http1_checked Init-only allowlist")))
+         ((null (member "Http1CheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import Http1CheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "UriCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "UriCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict uri_checked Init-only allowlist")))
+         ((null (member "UriCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import UriCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
