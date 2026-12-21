@@ -78,13 +78,17 @@
   (def hmm-posteriors ((h Hmm) (obs HmmObservations) (l p/ProbLimits)) -> (r/Result HmmPosterior str)
     (match (model/prepare h obs l) ((r/Ok x) (lat/posterior x l t)) ((r/Err s) (r/Err s))))
 
-  ;; Computes smoothed state marginals without allocating the pair lattice.
+  ;; Computes smoothed state marginals without allocating the pair lattice or categorical emission grid.
   (def hmm-state-posteriors ((h Hmm) (obs HmmObservations) (l p/ProbLimits)) -> (r/Result HmmPosterior str)
-    (match (model/prepare h obs l) ((r/Ok x) (lat/state-posterior x h obs l)) ((r/Err s) (r/Err s))))
+    (match (lat/state-posterior-cat h obs l)
+      ((r/Some p) (r/Ok p))
+      ((r/None) (match (model/prepare h obs l) ((r/Ok x) (lat/posterior x l nil)) ((r/Err s) (r/Err s))))))
 
   ;; Returns the most probable state path, breaking ties from the end toward the beginning.
   (def hmm-viterbi ((h Hmm) (obs HmmObservations) (l p/ProbLimits)) -> (r/Result HmmPath str)
-    (match (model/prepare h obs l) ((r/Ok x) (lat/viterbi x)) ((r/Err s) (r/Err s))))
+    (match (model/hmm-emission h)
+      ((model/Categorical _ _) (lat/viterbi-cat h obs l))
+      (_ (match (model/prepare h obs l) ((r/Ok x) (lat/viterbi x)) ((r/Err s) (r/Err s))))))
 
   ;; Fits one observation sequence and discards any proposal that reduces its likelihood.
   (def hmm-baum-welch ((h Hmm) (obs HmmObservations) (iters i64) (laplace f64) (variance-floor f64)

@@ -6,7 +6,7 @@
   (export HmmEmission Categorical DiagonalGaussian HmmObservations Symbols GaussianRows
           Hmm make-Hmm hmm-initial hmm-transition hmm-emission HmmInput
           hmminput-frames hmminput-states hmminput-emissions hmminput-log-initial hmminput-log-transition
-          hmminput-transition prepare log-table)
+          hmminput-transition prepare validate-model log-table)
 
   ;; Parameter rows are indexed by latent state; Gaussian entries are variances, not deviations.
   (data HmmEmission (Categorical (symbols i64) (probabilities f64-vec))
@@ -135,8 +135,8 @@
             (gaussian-grid xs mu (car sc) (cdr sc) d k count 0 (f64-vec-make count 0.0))))
          (_ (f64-vec-make 0 0.0))))))
 
-  ;; Rejects malformed inputs and preflights all products used by the lattice algorithms.
-  (def prepare ((model Hmm) (obs HmmObservations) (l p/ProbLimits)) -> (r/Result HmmInput str)
+  ;; Validates model, observations, and limits without materializing the n*k emission lattice.
+  (def validate-model ((model Hmm) (obs HmmObservations) (l p/ProbLimits)) -> (r/Result i64 str)
     (let* ((a (hmm-transition model)) (pi (hmm-initial model)) (em (hmm-emission model))
            (k (f64-vec-len pi)) (n (frames em obs)) (cap (p/problimits-max-cells l)))
       (cond
@@ -146,4 +146,13 @@
         ((or (not (fx= (f64-vec-len a) (fx* k k))) (not (p/probability-rows? pi k))
              (not (p/probability-rows? a k)) (not (emissions? em obs n k l)))
          (r/Err "hmm: invalid probability table or observations"))
-        (t (r/Ok (make-HmmInput n k (emission-grid em obs k (fx* n k)) (log-table pi) (log-table a) a)))))))
+        (t (r/Ok n)))))
+
+  ;; Rejects malformed inputs and preflights all products used by the lattice algorithms.
+  (def prepare ((model Hmm) (obs HmmObservations) (l p/ProbLimits)) -> (r/Result HmmInput str)
+    (match (validate-model model obs l)
+      ((r/Err s) (r/Err s))
+      ((r/Ok n)
+       (let* ((a (hmm-transition model)) (pi (hmm-initial model)) (em (hmm-emission model))
+              (k (f64-vec-len pi)))
+         (r/Ok (make-HmmInput n k (emission-grid em obs k (fx* n k)) (log-table pi) (log-table a) a)))))))
