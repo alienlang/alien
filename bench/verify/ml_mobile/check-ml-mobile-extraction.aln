@@ -1,0 +1,150 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/ml_mobile/check-ml-mobile-extraction.aln -- Zero-lean byte-exact extraction freshness gate
+;;; for the three mechanically extracted ml_mobile Lean 4 contract files:
+;;;   - lib/ml_mobile/verify_quant.aln  -> bench/verify/ml_mobile/MlMobileQuantContracts.lean
+;;;   - lib/ml_mobile/verify_layout.aln -> bench/verify/ml_mobile/MlMobileLayoutContracts.lean
+;;;   - lib/ml_mobile/verify_plan.aln   -> bench/verify/ml_mobile/MlMobilePlanContracts.lean
+;;;
+;;; Requires only build/alien-lean (zero `lean` binary) so standalone extraction checks
+;;; (`./bench/verify/ml_mobile/check-ml-mobile-extraction.aln --check`) and `make verify-ml-mobile`
+;;; can verify byte-exact freshness without invoking the Lean 4 toolchain.
+;;;
+;;; Usage: check-ml-mobile-extraction.aln [--check | --self-test]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Expected generated banner at line 1 of every alien-lean extracted contract file.
+(def- generated-banner () -> str
+  "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)")
+
+;; Canonical contract extraction pairs: (alien-src, committed-lean, lean-module).
+(def- contract-pairs () -> (list (list str))
+  (list
+    (list "lib/ml_mobile/verify_quant.aln"
+          "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
+          "MlMobileQuantContracts")
+    (list "lib/ml_mobile/verify_layout.aln"
+          "bench/verify/ml_mobile/MlMobileLayoutContracts.lean"
+          "MlMobileLayoutContracts")
+    (list "lib/ml_mobile/verify_plan.aln"
+          "bench/verify/ml_mobile/MlMobilePlanContracts.lean"
+          "MlMobilePlanContracts")))
+
+;; Check whether a single committed Lean file matches a fresh alien-lean run on src byte for byte.
+(def- verify-one-pair ((alien-lean str) (src str) (committed str) (mod str) (dir str) (tag str))
+  -> (pair bool str) (!fs !fs-ro !exec !try)
+  (cond
+    ((not (sh/file-p src))
+     (cons nil (cat "missing Alien contract source: " src)))
+    ((not (sh/file-p committed))
+     (cons nil (cat "missing committed Lean contract: " committed)))
+    (t
+     (let* ((snap (read-file committed))
+            (out (sh/path-join dir (cat tag "_" mod ".lean")))
+            (res (sh/exec-cmd (list alien-lean "--file" src "--module" mod "--out" out) "")))
+       (cond
+         ((not (s/starts-with snap (generated-banner)))
+          (cons nil (cat committed " missing alien-lean generated banner")))
+         ((not (fx= (at res 0) 0))
+          (cons nil (cat "alien-lean extraction failed for " src ": " (s/trim (at res 2)))))
+         ((not (sh/file-p out))
+          (cons nil (cat "alien-lean produced no output for " src)))
+         ((not (equal (read-file out) snap))
+          (cons nil (cat committed " differs from fresh alien-lean extraction of " src)))
+         (t (cons t (cat "extraction fresh: " committed))))))))
+
+;; Verify all contract pairs in order, printing per-pair diagnostics and returning failure count.
+(def- check-all-pairs ((alien-lean str) (pairs (list (list str))) (dir str) (idx i64)) -> i64
+  (!io !fs !fs-ro !exec !try)
+  (if (null pairs)
+    0
+    (let* ((pr (car pairs))
+           (src (car pr))
+           (committed (cadr pr))
+           (mod (car (cdr (cdr pr))))
+           (r (verify-one-pair alien-lean src committed mod dir (cat "p" (str idx)))))
+      (if (car r)
+        (progn
+          (print (cat "[PASS] " (cdr r)))
+          (check-all-pairs alien-lean (cdr pairs) dir (fx+ idx 1)))
+        (progn
+          (print-err (cat "[FAIL] " (cdr r)))
+          (fx+ 1 (check-all-pairs alien-lean (cdr pairs) dir (fx+ idx 1))))))))
+
+;; Assert that a negative self-test fixture fails closed with the expected diagnostic substring.
+(def- expect-fail ((label str) (res (pair bool str)) (want str)) -> i64 !io
+  (cond
+    ((car res)
+     (progn (print-err (cat "[FAIL] self-test " label ": unexpectedly passed")) 1))
+    ((not (s/contains (cdr res) want))
+     (progn
+       (print-err (cat "[FAIL] self-test " label ": expected '" want "', got '" (cdr res) "'"))
+       1))
+    (t 0)))
+
+;; Run positive and fail-closed negative extraction self-tests without invoking the Lean binary.
+(def- run-self-tests ((alien-lean str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ok-all (check-all-pairs alien-lean (contract-pairs) dir 0))
+         (q-raw (read-file "bench/verify/ml_mobile/MlMobileQuantContracts.lean"))
+         (drift-p (sh/path-join dir "drifted_quant.lean"))
+         (_w1 (write-file drift-p (cat q-raw "\n-- tampered\n")))
+         (f1 (expect-fail "1 (drifted committed lean)"
+               (verify-one-pair alien-lean "lib/ml_mobile/verify_quant.aln" drift-p "MlMobileQuantContracts" dir "st1")
+               "differs from fresh alien-lean extraction"))
+         (f2 (expect-fail "2 (missing committed lean)"
+               (verify-one-pair alien-lean "lib/ml_mobile/verify_quant.aln" (sh/path-join dir "nope.lean")
+                                "MlMobileQuantContracts" dir "st2")
+               "missing committed Lean contract"))
+         (f3 (expect-fail "3 (missing source aln)"
+               (verify-one-pair alien-lean (sh/path-join dir "nope.aln")
+                                "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
+                                "MlMobileQuantContracts" dir "st3")
+               "missing Alien contract source"))
+         (bad-hdr-p (sh/path-join dir "bad_banner.lean"))
+         (_w2 (write-file bad-hdr-p (cat "-- hand-edited\n" q-raw)))
+         (f4 (expect-fail "4 (missing generated banner)"
+               (verify-one-pair alien-lean "lib/ml_mobile/verify_quant.aln" bad-hdr-p "MlMobileQuantContracts" dir "st4")
+               "missing alien-lean generated banner"))
+         (q-src (read-file "lib/ml_mobile/verify_quant.aln"))
+         (q-weak (s/replace-all q-src "(<= (+ result kv-row-bytes) region3-bytes)" "(>= result 0)"))
+         (weak-p (sh/path-join dir "weak_quant.aln"))
+         (_w3 (write-file weak-p q-weak))
+         (f5 (if (equal q-src q-weak)
+               (progn (print-err "[FAIL] self-test 5 setup: replace-all did not modify verify_quant.aln") 1)
+               (expect-fail "5 (weakened Alien ensures contract)"
+                 (verify-one-pair alien-lean weak-p "bench/verify/ml_mobile/MlMobileQuantContracts.lean"
+                                  "MlMobileQuantContracts" dir "st5")
+                 "differs from fresh alien-lean extraction")))
+         (bad (fx+ ok-all (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+    (if (fx= bad 0)
+      (print "[PASS] check-ml-mobile-extraction self-test: 3 live pairs + 5 negative fixtures passed (zero lean)")
+      nil)
+    bad))
+
+;; Standalone CLI entry point (`--check` or `--self-test`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (self-t (equal args (list "--self-test")))
+         (check-p (or (null args) (equal args (list "--check"))))
+         (alien-lean (sh/abs-path "build/alien-lean")))
+    (cond
+      ((equal args (list "--help"))
+       (progn (print "usage: check-ml-mobile-extraction.aln [--check | --self-test]") 0))
+      ((not (or check-p self-t))
+       (progn (print-err "usage: check-ml-mobile-extraction.aln [--check | --self-test]") 2))
+      ((not (sh/exec-p alien-lean))
+       (progn (print-err "[FAIL] ml_mobile extraction: build/alien-lean not found") 1))
+      (t
+       (let ((bad (sh/with-temp-dir "mlm-extract"
+                    (lambda ((dir str))
+                      (if self-t
+                        (run-self-tests alien-lean dir)
+                        (check-all-pairs alien-lean (contract-pairs) dir 0))))))
+         (if (fx= bad 0)
+           (progn
+             (if (not self-t)
+               (print "[PASS] ml_mobile extraction: all 3 contract files byte-identical to fresh alien-lean (zero lean)")
+               nil)
+             0)
+           1))))))
