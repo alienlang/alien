@@ -203,7 +203,7 @@
 
     ;; Virtqueue descriptor-to-slot map ops over i32[n]: op=0 reset all to -1, op=1 find first < 0.
     (def knb_leaf_desc_map_op ((maps (slice u8 mut)) (op i64) (n i64)) -> i64
-      (if (or (< n 0) (> (shl n 2) (len maps))) (return -1))
+      (if (or (< n 0) (> n (shr (len maps) 2))) (return -1))
       (if (= op 0)
         (let ((i i64 0))
           (while (< i n) (put-u32! maps (shl i 2) 4294967295) (set! i (+ i 1)))
@@ -221,10 +221,9 @@
     (def knb_leaf_check_net_idx_slot ((slots (slice u8)) (meta (slice u8))) -> i64
       (if (or (< (len slots) 2560) (< (len meta) 32)) (return -1))
       (let* ((op i64 (load-u64 meta 0)) (arg i64 (load-u64 meta 8))
-             (si i64 (bit-and arg 255)) (agen i64 (bit-and (shr arg 8) 16777215))
-             (expect i64 (if (= op 7) 1 4)))
-        (if (or (!= (shr arg 32) 0) (>= si 64) (= agen 0) (>= agen 8388607)) (return -1))
-        (let ((o i64 (* si 40)))
+             (si i64 (bit-and arg 255)) (agen i64 (bit-and (shr arg 8) 16777215)))
+        (if (or (and (!= op 7) (!= op 8)) (!= (shr arg 32) 0) (>= si 64) (= agen 0) (>= agen 8388607)) (return -1))
+        (let ((expect i64 (if (= op 7) 1 4)) (o i64 (* si 40)))
           (if (or (!= (at slots o) expect) (!= (load-u32 slots (+ o 8)) agen)
                   (!= (load-u64 slots (+ o 16)) (load-u64 meta 16))
                   (!= (load-u64 slots (+ o 24)) (load-u64 meta 24)))
@@ -336,13 +335,12 @@
       (let* ((did i64 (bit-and u 255)) (ulen i64 (shr u 8)))
         (if (or (>= did 8) (and (!= is_rx 0) (u> ulen 4096))) (return -1))
         (let ((si i64 (load-u32 dmap (shl did 2))))
-          (if (>= si 2147483648) (return -1))
+          (if (>= si 64) (return -1))
           (put-u32! dmap (shl did 2) 4294967295)
-          (if (< si 64)
-            (let ((o i64 (* si 40)))
-              (if (= is_rx 0)
-                (if (= (at slots o) 2) (progn (put! slots o 3) (return 1)))
-                (if (= (at slots o) 5) (progn (put-u16! slots (+ o 4) (bit-and ulen 65535)) (put! slots o 6) (return 1))))))
+          (let ((o i64 (* si 40)))
+            (if (= is_rx 0)
+              (if (= (at slots o) 2) (progn (put! slots o 3) (return 1)))
+              (if (= (at slots o) 5) (progn (put-u16! slots (+ o 4) (bit-and ulen 65535)) (put! slots o 6) (return 1)))))
           (return 0))))))
 
 ;; NetBroker release TX state-machine, ticket, grant, drain, and export-arg leaves.
