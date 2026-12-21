@@ -1,3 +1,5 @@
+-- @alien-proof: pinned-model
+-- @alien-pins: bench/verify/ml_mobile/MlMobileQuantProofs.pins
 /-
   MlMobileQuantProofs.lean -- Wave 1 + Wave 2 + Wave 3 quantization integer-arithmetic bounds,
   Q4_0 XOR identity, Q4_K scale decoding, smmla lane bounds, and relaxed-SIMD dot correction
