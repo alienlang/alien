@@ -2598,7 +2598,8 @@
 ;; `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
 (def- xa-gtyp-chk-apply-each-claim (hn ets tk (state vec) dyn)
   (let ((_bs (xa-gtyp-chk-apply-sinks hn ets tk state dyn)) (sp (vec-ref state 10)))
-    (if (or (xa-gtyp-eff-claim-p (list tk) (car dyn) 0) (xa-gtyp-type-has-nt-p tk (vec-ref state 3) (car dyn))
+    (if (or (xa-gtyp-eff-claim-p (list tk) (car dyn) 0) (xa-gtrec-cast-bad-p tk (car dyn))
+            (xa-gtyp-type-has-nt-p tk (vec-ref state 3) (car dyn))
             (and sp (or (xa-gtyp-type-has-typed-pid-p tk (car dyn)) (xa-gtyp-type-has-fn-p tk (car dyn)))))
       (xa-gtyp-chk-apply-hard-loop hn ets tk state dyn)
       (let* ((neg (xa-gtyp-apply-neg-ets ets (car dyn) t nil))

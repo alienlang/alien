@@ -437,8 +437,9 @@
                  (xa-avl-put " ?eclaims" ptbl (if (null tvtbl) nil (xa-avl-put " ?tvar" tvtbl nil)))))
            (p0 (not (null (xa-sb-get-val nm ptbl))))
            (n0 (not (null (xa-sb-get-val nm ntbl))))
-           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0)))
-           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)))
+           (p1 (or p0 (xa-gtyp-eff-claim-p (cdr d) s0 0) (xa-gtrec-fields-bad-p (cdr d) 1 s0)))
+           (n1 (or n0 (xa-gtyp-eff-claim-pol-p (xa-gtyp-claim-push-pol (cdr d) nil nil) s0 0)
+                   (xa-gtrec-fields-bad-p (cdr d) 2 s0)))
            (moved1 (or moved (and p1 (not p0)) (and n1 (not n0)))))
       (xa-gtyp-claim-pass (cdr decls)
         (if (and p1 (not p0)) (xa-avl-put nm t ptbl) ptbl)
@@ -457,7 +458,8 @@
     acc
     (let* ((hit (xa-avl-get (car tps) tmap))
            (hot (and (not (null hit)) (not (null (cdr hit)))
-                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst) (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0)))))
+                     (if neg (xa-gtyp-eff-claim-neg-p (cdr hit) subst)
+                       (or (xa-gtyp-eff-claim-p (list (cdr hit)) subst 0) (xa-gtrec-cast-bad-p (cdr hit) subst))))))
       (xa-gtyp-eff-tp-bound (cdr tps) tmap subst (if hot (cons (car tps) acc) acc) neg))))
 
 ;; Type parameters among `tps` through which a value can flow from the generic back to its caller, judged on the
@@ -1765,6 +1767,31 @@
     (cons (cons 'xa-gtyp-inv-recheck (list name mode as bs)) rem)
     rem))
 
+;; Wrap `(a . b)` pairs into `(a b mode)` worklist items for `xa-gtyp-any-claim-pair-bad-p`.
+(def xa-gtyp-any-claim-wrap-prs (ps mode rem)
+  (if (null ps) rem (xa-gtyp-any-claim-wrap-prs (cdr ps) mode (cons (list (car (car ps)) (cdr (car ps)) mode) rem))))
+
+;; Push generic args `(as, bs)` in O(N) parallel with nominal variance list `vs` for `xa-gtyp-any-claim-pair-bad-p`.
+(def- xa-gtyp-any-claim-push-v (as bs vs mode rem)
+  (if (or (null as) (null bs))
+    rem
+    (let* ((v (if (pairp vs) (car vs) nil))
+           (it (cond
+                 ((eq v 'contra) (list (car bs) (car as) mode))
+                 ((eq v 'cov) (list (car as) (car bs) mode))
+                 (t (list (car as) (car bs) 'strict)))))
+      (xa-gtyp-any-claim-push-v (cdr as) (cdr bs) (if (pairp vs) (cdr vs) nil) mode (cons it rem)))))
+
+;; Push matching `("g"/"m" nm args)` argument pairs onto `xa-gtyp-any-claim-pair-bad-p`'s worklist in O(N).
+(def xa-gtyp-any-claim-push-g (nm as bs mode subst rem)
+  (if (or (xa-gtrec-name-p nm) (xa-str-in nm "list" "vec" "pvec"))
+    (xa-gtyp-any-claim-wrap-prs (xa-gtyp-push-pairs as bs nil) mode rem)
+    (let* ((tvtbl (if (null subst) nil (xa-sb-get-val " ?tvar" subst)))
+           (vs (if (null tvtbl) nil (xa-sb-get-val nm tvtbl))))
+      (if (null vs)
+        (xa-gtyp-any-claim-wrap-prs (xa-gtyp-push-pairs as bs nil) 'strict rem)
+        (xa-gtyp-any-claim-push-v as bs vs mode rem)))))
+
 ;; True when any invariant (`'strict`) or contravariant (`'contra`) argument position of two same-head generic
 ;; applications disagrees structurally (or pairs gradual `any` with an effect-claiming type), excluding nominal
 ;; `("eff" ...)` arguments so `xa-gtyp-join-eval` keeps raising the direct invariant-effect error on them.
@@ -1778,7 +1805,7 @@
       (if (and (or (eq m 'strict) (eq m 'contra))
                (null effp)
                (or (null (xa-gtyp-inv-eq-loop (list (cons a b)) subst))
-                   (xa-gtyp-any-claim-pair-bad-p (list (cons a b)) subst 0)))
+                   (xa-gtyp-any-claim-pair-bad-p (list (list a b 'strict)) subst 0)))
         t
         (xa-gtyp-args-split-p name mode (cdr as) (cdr bs) subst (+ idx 1))))))
 
