@@ -4,38 +4,27 @@
 ;;;   rt_r5_png_unfilter_hw, rt_r5_vp8l_xform_hw, rt_r5_idct8x8_hw,
 ;;;   rt_r5_fdct8x8_hw, rt_r5_vp8_lpf_hw.
 ;;; Never called when `--wasm-no-simd` is active (zero 0xFD ops emitted under `--wasm-no-simd`).
-
 ;; Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg.
 (def- xa-r5w-vmem (sub align off acc)
   (xa-obj-wasm-uleb off (xa-obj-wasm-uleb align (xa-obj-wasm-simd sub acc))))
-
 ;; Emit v128.load align=0 offset=off.
 (def- xa-r5w-vld (off acc) (xa-r5w-vmem 0 0 off acc))
-
 ;; Emit v128.store align=0 offset=off.
 (def- xa-r5w-vst (off acc) (xa-r5w-vmem 11 0 off acc))
-
 ;; Emit v128.load32_zero align=0 offset=off (sub=92).
 (def- xa-r5w-vld32z (off acc) (xa-r5w-vmem 92 0 off acc))
-
 ;; Emit v128.load64_zero align=0 offset=off (sub=93).
 (def- xa-r5w-vld64z (off acc) (xa-r5w-vmem 93 0 off acc))
-
 ;; Emit v128.store16/32/64_lane (sub=89/90/91) align=0 offset=off lane=lane.
 (def- xa-r5w-vst-lane (sub off lane acc) (cons lane (xa-r5w-vmem sub 0 off acc)))
-
 ;; Emit i8x16.shuffle (sub=13) with 16 lane bytes.
 (def- xa-r5w-shuf (lanes acc) (xa-obj-wasm-simd-bytes 13 lanes acc))
-
 ;; Emit v128.const with 16 raw immediate bytes.
 (def- xa-r5w-vconst (bs acc) (xa-obj-wasm-simd-bytes 12 bs acc))
-
 ;; Emit local.set dst (i32.wrap_i64 (local.get src)).
 (def- xa-r5w-wrap (src dst acc) (xa-be-wasm-asm acc (lget src) (op 167) (lset dst)))
-
 ;; Emit local.set loc (i32.add (local.get loc) (i32.const imm)).
 (def- xa-r5w-add32 (loc imm acc) (xa-be-wasm-asm acc (lget loc) (i32 imm) (op 106) (lset loc)))
-
 ;; Emit exact 2-byte (bpp==2), 3-byte (bpp==3), or 4-byte (bpp==4) store of i32 local `vloc` to [dp=local 6].
 ;; Params/locals: 6=dp, 7=rp, 8=pp, 9=rb, 10=bpp, 11=done, vloc=pixel i32.
 (def- xa-r5w-png-st-px (vloc acc)
@@ -53,7 +42,6 @@
     (lget 8) (lget 10) (op 106) (lset 8)
     (lget 11) (lget 10) (op 106) (ltee 11)
     (i32 4) (op 106) (lget 9) (op 77) (xa-obj-wasm-br-if 0)))
-
 ;; Emit tight Wasm32 bpp=1 PNG unfilter loops for Sub/FirstPaeth (1/6), Avg (3), FirstRowAvg (5, no pp load), Paeth (4).
 ;; Uses i32 locals: 5=flt, 6=dp, 7=rp, 8=pp, 9=rb, 11=done, 12=cnt, 22=a, 23=c, 24=b, 25=pa/min, 26=pb, 27=pc, 28=pr.
 (def- xa-r5w-png-bpp1 (acc)
@@ -110,7 +98,6 @@
         (end)
       (end)
     (end)))
-
 ;; Emit SIMD128 `rt_r5_png_unfilter_hw(fbm, dp, rp, pp, rb) -> done`.
 ;; Accelerates Up (16B/iter across all bpp), bpp=1 tight loops, and bpp in {2, 3, 4} SIMD loops.
 (def- xa-r5w-png-unfilter-rec ()
@@ -195,7 +182,6 @@
     ;; Params: 5 i64 (0..4); Locals: 8 i32 (5..12) + 9 v128 (13..21) + 7 i32 (22..28).
     (list "rt_r5_png_unfilter_hw" (xa-air-opt-h-mkbs 5 126 nil) (list 126)
       (xa-air-opt-h-mkbs 8 127 (xa-air-opt-h-mkbs 9 123 (xa-air-opt-h-mkbs 7 127 nil))) body)))
-
 ;; Emit SIMD128 VP8L serial modes 5, 6, 10 (exact floor ~avgr_u(~a,~b)) and 12, 13 (exact ClampAddSubtract Full/Half).
 ;; Locals: 4=op, 5=dp, 6=pp, 7=px, 8=done, 9=cnt, 10=v_ff/v_L, 11=v_L/v_TL, 12=v_T, 13=v_TR/v_df, 14=v_tmp.
 (def- xa-r5w-vp8l-ext (acc)
@@ -290,7 +276,6 @@
         (end)
       (end)
     (end)))
-
 ;; Emit SIMD128 `rt_r5_vp8l_xform_hw(opm, dp, pp, px) -> done`.
 ;; Accelerates op 0, parallel ops 2/3/4/8/9 (4px/iter), and serial ops 5/6/10/12/13.
 (def- xa-r5w-vp8l-xform-rec ()
@@ -378,11 +363,9 @@
     ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 7 v128 (10..16).
     (list "rt_r5_vp8l_xform_hw" (xa-air-opt-h-mkbs 4 126 nil) (list 126)
       (xa-air-opt-h-mkbs 6 127 (xa-air-opt-h-mkbs 7 123 nil)) body)))
-
 ;; ---------------------------------------------------------------------------
 ;; 3. Shared Wasm32 SIMD128 8x8 Transpose + IDCT/FDCT Helpers
 ;; ---------------------------------------------------------------------------
-
 ;; Emit 8x8 i16 in-register transpose on v128 locals [base..base+7] using scratch [tmp..tmp+7].
 (def- xa-r5w-tr8x8-i16 (base tmp acc)
   (let* ((lo16 '(0 1 16 17 2 3 18 19 4 5 20 21 6 7 22 23))
@@ -413,7 +396,6 @@
       (lget r3) (lget r7) (xa-r5w-shuf lo64) (lset t6) (lget r3) (lget r7) (xa-r5w-shuf hi64) (lset t7)
       (lget t0) (lset r0) (lget t1) (lset r1) (lget t2) (lset r2) (lget t3) (lset r3)
       (lget t4) (lset r4) (lget t5) (lset r5) (lget t6) (lset r6) (lget t7) (lset r7))))
-
 ;; Push i32x4.dot_i16x8_s(pA, splat(cA)) + i32x4.dot_i16x8_s(pB, splat(cB)) onto Wasm stack.
 (def- xa-r5w-dot4 (pA cA pB cB acc)
   (xa-be-wasm-asm acc
@@ -1927,7 +1909,7 @@
               (gget (xa-be-wasm-g-tsb)) (lget 1) (mem 55 3 (fx* 8 b))
               (gget (xa-be-wasm-g-tsb)) (lget 2) (mem 55 3 (fx* 8 c)))))
 
-;; Register paired reload/spill stub targets into `stub-m` when `--wasm-compact` is active.
+;; Register paired reload/spill and compact tag/sub stub targets into `stub-m` when `--wasm-compact` is active.
 (def xa-be-wasm-stub-peep-map-ext (mc m)
   (if (not (xa-be-wasm-o mc "compact"))
     m
@@ -1949,8 +1931,21 @@
            (m6 (if r012 (put m5 'r012 (nth 0 r012)) m5))
            (m7 (if r23 (put m6 'r23 (nth 0 r23)) m6))
            (m8 (if w01 (put m7 'w01 (nth 0 w01)) m7))
-           (m9 (if w012 (put m8 'w012 (nth 0 w012)) m8)))
-      (if w23 (put m9 'w23 (nth 0 w23)) m9))))
+           (m9 (if w012 (put m8 'w012 (nth 0 w012)) m8))
+           (m10 (if w23 (put m9 'w23 (nth 0 w23)) m9))
+           (lm5 (xa-be-wasm-fn-info "__wasm_ld64_m5" mc)) (subf (xa-be-wasm-fn-info "__wasm_sub" mc))
+           (m11 (if (and lm5 subf) (put (put m10 (nth 0 lm5) (cons 'ldm5 (nth 0 subf))) 'sub (nth 0 subf)) m10))
+           (t0n (xa-be-wasm-fn-info "__wasm_tag0_ne" mc)))
+      (if t0n (put m11 'tag0n (nth 0 t0n)) m11))))
+;; Match `i32.wrap_i64; i32.const 7; i32.and` -> `call __wasm_tag0_ne` (saves 2 B/site).
+(def xa-be-wasm-peep-tag0-ne (after fi acc)
+  (let* ((sk1 (xa-obj-wasm-pp-skip-dbg after nil)) (r1 (car sk1)))
+    (if (and (pairp r1) (not (pairp (car r1))) (fx= (car r1) 65) (pairp (cdr r1)) (not (pairp (cadr r1))) (fx= (cadr r1) 7))
+      (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr (cdr r1)) (cdr sk1))) (r2 (car sk2)))
+        (if (and (pairp r2) (not (pairp (car r2))) (fx= (car r2) 113))
+          (cons (cdr r2) (xa-obj-wasm-call fi (xa-obj-wasm-bs (reverse (cdr sk2)) acc)))
+          nil))
+      nil)))
 
 ;; Match `local.set L` at head of forward byte stream `xs`, returning `(list L rest dbg-rev)` or nil.
 (def- xa-be-wasm-match-lset (xs d0)
