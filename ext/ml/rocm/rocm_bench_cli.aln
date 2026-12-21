@@ -1,0 +1,1076 @@
+;;; rocm_bench_cli.aln -- Pure-Alien ROCm 7.0 Gate B Parity & Event-Timed Benchmark CLI.
+;;;
+;;; Probes ROCm 7.0 device (gfx942/gfx950), asserts warpSize == 64, compiles all 4 Wave64
+;;; HIP kernel modules via hipRTC with localSizeBytes == 0 verification, runs Gate B
+;;; full-element GPU-vs-CPU parity checks with output-buffer poisoning and non-constant
+;;; ramp inputs (Tier-1, AlienFSM, AlienEmbed, AlienServe, hipGraph replay), and reports
+;;; hipEventElapsedTime GPU latency benchmarks using zero-alloc kernel launches.
+
+(import rocm_abi :as rabi)
+(import rocm_fp8 :as fp8)
+(import rocm_drv :as drv)
+(import rocm_c_abi :as cabi)
+
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+
+;; ---- Pure Scalar Helpers (BF16 / FP16 / Tolerance / Formatting) ----
+
+;; Converts f64 to BF16 u16 bit pattern (round-to-nearest-even, canonical 0x7FFF NaN).
+(def- f64-to-bf16 ((x f64)) -> i64
+  (let* ((u (f64->f32-bits x))
+         (mag (fxand u 2147483647)))
+    (if (fx> mag 2139095040)
+      32767
+      (let ((lsb (fxand (fxshr u 16) 1)))
+        (fxand (fxshr (fx+ u (fx+ 32767 lsb)) 16) 65535)))))
+
+;; Converts BF16 u16 bit pattern to f64.
+(def- bf16-to-f64 ((h i64)) -> f64
+  (f32-bits->f64 (fxshl (fxand h 65535) 16)))
+
+;; Converts a finite f32-representable value to IEEE FP16 bits (normals/zero).
+(def- f64-to-fp16-simple ((x f64)) -> i64
+  (let* ((u (f64->f32-bits x))
+         (s (fxshl (fxand (fxshr u 31) 1) 15))
+         (e (fxand (fxshr u 23) 255))
+         (m (fxand u 8388607)))
+    (cond
+      ((fx<= e 112) s)
+      ((fx>= e 143) (fxor s 31744))
+      (t (fxor s (fxor (fxshl (fx- e 112) 10) (fxshr m 13)))))))
+
+;; Returns absolute difference |a - b| in f64.
+(def- abs-diff ((a f64) (b f64)) -> f64
+  (let ((d (- a b)))
+    (if (< d 0.0) (- 0.0 d) d)))
+
+;; Returns t iff got and ref are non-NaN and |got - ref| < tol.
+(def- within-tol? ((got f64) (ref f64) (tol f64)) -> bool
+  (and (f64= got got) (f64= ref ref) (< (abs-diff got ref) tol)))
+
+;; Formats an f64 with 3 decimal places for clean machine-readable output.
+(def- fmt-f3 ((x f64)) -> str
+  (let* ((scaled (int (+ (* x 1000.0) (if (< x 0.0) -0.5 0.5))))
+         (neg (fx< scaled 0))
+         (a (if neg (fx- 0 scaled) scaled))
+         (wh (fx/ a 1000))
+         (fr (fxmod a 1000))
+         (fp (cond
+               ((fx< fr 10) (cat "00" (str fr)))
+               ((fx< fr 100) (cat "0" (str fr)))
+               (t (str fr)))))
+    (cat (if neg "-" "") (str wh) "." fp)))
+
+;; Writes n non-constant f32 ramp test values into off-heap buffer p.
+(def- fill-f32-ramp ((p i64) (i i64) (n i64) (scale f64) (bias f64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    0
+    (let ((v (+ (* (f64 (fx- (fxmod (fx* i 17) 31) 15)) scale) bias)))
+      (drv/mem-w32 p (fx* i 4) (f64->f32-bits v))
+      (fill-f32-ramp p (fx+ i 1) n scale bias))))
+
+;; Writes n non-constant BF16 ramp test values into off-heap buffer p.
+(def- fill-bf16-ramp ((p i64) (i i64) (n i64) (scale f64) (bias f64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    0
+    (let ((v (+ (* (f64 (fx- (fxmod (fx* i 13) 23) 11)) scale) bias)))
+      (drv/mem-w16 p (fx* i 2) (f64-to-bf16 v))
+      (fill-bf16-ramp p (fx+ i 1) n scale bias))))
+
+;; Writes n non-constant FP16 ramp test values into off-heap buffer p.
+(def- fill-fp16-ramp ((p i64) (i i64) (n i64) (scale f64) (bias f64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    0
+    (let ((v (+ (* (f64 (fx- (fxmod (fx* i 11) 19) 9)) scale) bias)))
+      (drv/mem-w16 p (fx* i 2) (f64-to-fp16-simple v))
+      (fill-fp16-ramp p (fx+ i 1) n scale bias))))
+
+;; Writes sequential byte values 0..n-1 (mod 256) into off-heap buffer p.
+(def- fill-u8-seq ((p i64) (i i64) (n i64)) -> i64 (!ffi)
+  (if (fx>= i n)
+    0
+    (progn (drv/mem-w8 p i (fxand i 255)) (fill-u8-seq p (fx+ i 1) n))))
+
+;; ---- Checked Zero-Alloc Launch Helpers ----
+
+;; Returns first non-OK status among two status codes.
+(def- k-err2 ((a i64) (b i64)) -> i64
+  (if (fx= a (rabi/ROCM-OK)) b a))
+
+;; Returns first non-OK status among three status codes.
+(def- k-err3 ((a i64) (b i64) (c i64)) -> i64
+  (k-err2 (k-err2 a b) c))
+
+;; Returns first non-OK status among five status codes.
+(def- k-err5 ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64
+  (k-err2 (k-err3 a b c) (k-err2 d e)))
+
+;; Poisons a device buffer with 0xFF (NaN in FP32/BF16/FP16) and syncs default stream; returns t iff both succeed.
+(def- poison-dev-buf! ((dptr i64) (nbytes i64)) -> bool (!ffi)
+  (and (fx= (drv/rocm-hip-memset dptr 255 nbytes) 0)
+       (fx= (drv/rocm-hip-device-sync) 0)))
+
+;; Allocates a device buffer via rocm-hip-malloc; returns pointer (> 0) or 0 on failure.
+(def- checked-dmalloc ((nbytes i64)) -> i64 (!ffi)
+  (let ((r (drv/rocm-hip-malloc nbytes)))
+    (if (fx= (car r) 0) (cdr r) 0)))
+
+;; Frees a device buffer if non-zero; returns t iff rocm-hip-free succeeds (or p == 0).
+(def- free-dev-ok? ((p i64)) -> bool (!ffi)
+  (if (fx= p 0) t (fx= (drv/rocm-hip-free p) 0)))
+
+;; Destroys a HIP event if non-zero; returns t iff rocm-hip-event-destroy succeeds (or e == 0).
+(def- destroy-ev-ok? ((e i64)) -> bool (!ffi)
+  (if (fx= e 0) t (fx= (drv/rocm-hip-event-destroy e) 0)))
+
+;; Destroys a HIP stream if non-zero; returns t iff rocm-hip-stream-destroy succeeds (or s == 0).
+(def- destroy-stream-ok? ((s i64)) -> bool (!ffi)
+  (if (fx= s 0) t (fx= (drv/rocm-hip-stream-destroy s) 0)))
+
+;; Destroys a HIP graph if non-zero; returns t iff rocm-hip-graph-destroy succeeds (or g == 0).
+(def- destroy-graph-ok? ((g i64)) -> bool (!ffi)
+  (if (fx= g 0) t (fx= (drv/rocm-hip-graph-destroy g) 0)))
+
+;; Destroys a HIP graph exec if non-zero; returns t iff rocm-hip-graph-exec-destroy succeeds (or ex == 0).
+(def- destroy-graph-exec-ok? ((ex i64)) -> bool (!ffi)
+  (if (fx= ex 0) t (fx= (drv/rocm-hip-graph-exec-destroy ex) 0)))
+
+;; Launches Tier-1 RMSNorm f32 (slot 0) via zero-alloc launch path.
+(def- launch-rmsnorm-f32 ((dx i64) (dw i64) (dy i64) (rows i64) (cols i64)
+                          (eps f64) (stream i64)) -> i64 (!ffi)
+  (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-TIER1) 0 stream)))
+    (if (fx<= gs 0)
+      gs
+      (let ((krc (k-err2 (k-err3 (drv/rocm-kp-u64! gs 0 0 dx)
+                                 (drv/rocm-kp-u64! gs 1 8 dw)
+                                 (drv/rocm-kp-u64! gs 2 16 dy))
+                         (k-err3 (drv/rocm-kp-u32! gs 3 24 rows)
+                                 (drv/rocm-kp-u32! gs 4 32 cols)
+                                 (drv/rocm-kp-u32! gs 5 40 (f64->f32-bits eps))))))
+        (if (not (fx= krc (rabi/ROCM-OK)))
+          (drv/rocm-launch-abort! gs krc)
+          (drv/rocm-launch-commit! gs 0 0 rows 1 1 256 1 1 0 stream))))))
+
+;; Launches Tier-1 Softmax f32 (slot 1) via zero-alloc launch path.
+(def- launch-softmax-f32 ((dx i64) (dy i64) (rows i64) (cols i64) (stream i64)) -> i64 (!ffi)
+  (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-TIER1) 1 stream)))
+    (if (fx<= gs 0)
+      gs
+      (let ((krc (k-err2 (k-err2 (drv/rocm-kp-u64! gs 0 0 dx)
+                                 (drv/rocm-kp-u64! gs 1 8 dy))
+                         (k-err2 (drv/rocm-kp-u32! gs 2 16 rows)
+                                 (drv/rocm-kp-u32! gs 3 24 cols)))))
+        (if (not (fx= krc (rabi/ROCM-OK)))
+          (drv/rocm-launch-abort! gs krc)
+          (drv/rocm-launch-commit! gs 0 1 rows 1 1 256 1 1 0 stream))))))
+
+;; Launches Tier-1 SwiGLU f32 (slot 2) via zero-alloc launch path.
+(def- launch-swiglu-f32 ((dg i64) (du i64) (do i64) (n i64) (stream i64)) -> i64 (!ffi)
+  (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-TIER1) 2 stream)))
+    (if (fx<= gs 0)
+      gs
+      (let ((krc (k-err2 (k-err2 (drv/rocm-kp-u64! gs 0 0 dg)
+                                 (drv/rocm-kp-u64! gs 1 8 du))
+                         (k-err2 (drv/rocm-kp-u64! gs 2 16 do)
+                                 (drv/rocm-kp-u64! gs 3 24 n))))
+            (gx (fx/ (fx+ n 255) 256)))
+        (if (not (fx= krc (rabi/ROCM-OK)))
+          (drv/rocm-launch-abort! gs krc)
+          (drv/rocm-launch-commit! gs 0 2 gx 1 1 256 1 1 0 stream))))))
+
+;; Launches Tier-1 RoPE f32 (slot 3) with per-row [rows * half] cos/sin tables.
+(def- launch-rope-f32 ((dx i64) (dc i64) (ds i64) (rows i64) (half i64) (stream i64)) -> i64 (!ffi)
+  (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-TIER1) 3 stream)))
+    (if (fx<= gs 0)
+      gs
+      (let ((krc (k-err5 (drv/rocm-kp-u64! gs 0 0 dx)
+                         (drv/rocm-kp-u64! gs 1 8 dc)
+                         (drv/rocm-kp-u64! gs 2 16 ds)
+                         (drv/rocm-kp-u32! gs 3 24 rows)
+                         (drv/rocm-kp-u32! gs 4 32 half)))
+            (gx (fx/ (fx+ (fx* rows half) 255) 256)))
+        (if (not (fx= krc (rabi/ROCM-OK)))
+          (drv/rocm-launch-abort! gs krc)
+          (drv/rocm-launch-commit! gs 0 3 gx 1 1 256 1 1 0 stream))))))
+
+;; Launches a 3-arg Tier-1 unary transform (slot 4=f32->bf16, 5=bf16->f32, 6=fp8 e4m3->fnuz, 7=fp8 e5m2->fnuz).
+(def- launch-tier1-unary ((slot i64) (src i64) (dst i64) (n i64) (stream i64)) -> i64 (!ffi)
+  (let ((gs (drv/rocm-launch-begin! (drv/ROCM-MOD-TIER1) slot stream)))
+    (if (fx<= gs 0)
+      gs
+      (let ((krc (k-err3 (drv/rocm-kp-u64! gs 0 0 src)
+                         (drv/rocm-kp-u64! gs 1 8 dst)
+                         (drv/rocm-kp-u64! gs 2 16 n)))
+            (gx (fx/ (fx+ n 255) 256)))
+        (if (not (fx= krc (rabi/ROCM-OK)))
+          (drv/rocm-launch-abort! gs krc)
+          (drv/rocm-launch-commit! gs 0 slot gx 1 1 256 1 1 0 stream))))))
+
+;; ---- Full-Element CPU Reference Verifiers ----
+
+;; Sums squared f32 values over row r of hx[rows, cols].
+(def- f32-row-ss ((hx i64) (base i64) (c i64) (cols i64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= c cols)
+    acc
+    (let ((v (drv/rocm-mem-read-f32 hx (fx* (fx+ base c) 4))))
+      (f32-row-ss hx base (fx+ c 1) cols (+ acc (* v v))))))
+
+;; Verifies all elements of row r for f32 RMSNorm against CPU reference.
+(def- verify-rmsnorm-row ((hx i64) (hw i64) (hy i64) (base i64) (c i64) (cols i64) (inv f64)) -> bool (!ffi)
+  (if (fx>= c cols)
+    t
+    (let* ((got (drv/rocm-mem-read-f32 hy (fx* (fx+ base c) 4)))
+           (ref (* (* (drv/rocm-mem-read-f32 hx (fx* (fx+ base c) 4)) inv)
+                   (drv/rocm-mem-read-f32 hw (fx* c 4)))))
+      (if (within-tol? got ref 1.0e-3)
+        (verify-rmsnorm-row hx hw hy base (fx+ c 1) cols inv)
+        nil))))
+
+;; Verifies all rows * cols elements of f32 RMSNorm.
+(def- verify-rmsnorm-f32-all ((hx i64) (hw i64) (hy i64) (r i64) (rows i64) (cols i64) (eps f64)) -> bool (!ffi)
+  (if (fx>= r rows)
+    t
+    (let* ((base (fx* r cols))
+           (ss (f32-row-ss hx base 0 cols 0.0))
+           (inv (/ 1.0 (c-sqrt (+ (/ ss (f64 cols)) eps)))))
+      (if (verify-rmsnorm-row hx hw hy base 0 cols inv)
+        (verify-rmsnorm-f32-all hx hw hy (fx+ r 1) rows cols eps)
+        nil))))
+
+;; Computes maximum f32 value over row at base.
+(def- f32-row-max ((hx i64) (base i64) (c i64) (cols i64) (mx f64)) -> f64 (!ffi)
+  (if (fx>= c cols)
+    mx
+    (let ((v (drv/rocm-mem-read-f32 hx (fx* (fx+ base c) 4))))
+      (f32-row-max hx base (fx+ c 1) cols (if (> v mx) v mx)))))
+
+;; Computes sum of exp(x[c] - rm) over row at base.
+(def- f32-row-expsum ((hx i64) (base i64) (c i64) (cols i64) (rm f64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= c cols)
+    acc
+    (let ((v (drv/rocm-mem-read-f32 hx (fx* (fx+ base c) 4))))
+      (f32-row-expsum hx base (fx+ c 1) cols rm (+ acc (c-exp (- v rm)))))))
+
+;; Verifies all elements of one Softmax f32 row.
+(def- verify-softmax-row ((hx i64) (hy i64) (base i64) (c i64) (cols i64) (rm f64) (inv f64)) -> bool (!ffi)
+  (if (fx>= c cols)
+    t
+    (let* ((got (drv/rocm-mem-read-f32 hy (fx* (fx+ base c) 4)))
+           (ref (* (c-exp (- (drv/rocm-mem-read-f32 hx (fx* (fx+ base c) 4)) rm)) inv)))
+      (if (within-tol? got ref 1.0e-5)
+        (verify-softmax-row hx hy base (fx+ c 1) cols rm inv)
+        nil))))
+
+;; Verifies all rows * cols elements of f32 Softmax.
+(def- verify-softmax-f32-all ((hx i64) (hy i64) (r i64) (rows i64) (cols i64)) -> bool (!ffi)
+  (if (fx>= r rows)
+    t
+    (let* ((base (fx* r cols))
+           (rm (f32-row-max hx base 1 cols (drv/rocm-mem-read-f32 hx (fx* base 4))))
+           (sm (f32-row-expsum hx base 0 cols rm 0.0)))
+      (if (verify-softmax-row hx hy base 0 cols rm (/ 1.0 sm))
+        (verify-softmax-f32-all hx hy (fx+ r 1) rows cols)
+        nil))))
+
+;; Verifies all n elements of f32 SwiGLU against CPU reference.
+(def- verify-swiglu-f32-all ((hg i64) (hu i64) (ho i64) (i i64) (n i64)) -> bool (!ffi)
+  (if (fx>= i n)
+    t
+    (let* ((g (drv/rocm-mem-read-f32 hg (fx* i 4)))
+           (u (drv/rocm-mem-read-f32 hu (fx* i 4)))
+           (ref (* (/ g (+ 1.0 (c-exp (- 0.0 g)))) u))
+           (got (drv/rocm-mem-read-f32 ho (fx* i 4))))
+      (if (within-tol? got ref 1.0e-3)
+        (verify-swiglu-f32-all hg hu ho (fx+ i 1) n)
+        nil))))
+
+;; Verifies all rows * 2 * half elements of per-row f32 RoPE against CPU reference.
+(def- verify-rope-f32-all ((hx0 i64) (hxg i64) (hc i64) (hs i64) (idx i64) (tot i64) (half i64)) -> bool (!ffi)
+  (if (fx>= idx tot)
+    t
+    (let* ((r (fx/ idx half))
+           (d (fx- idx (fx* r half)))
+           (base (fx* r (fx* 2 half)))
+           (x0 (drv/rocm-mem-read-f32 hx0 (fx* (fx+ base d) 4)))
+           (x1 (drv/rocm-mem-read-f32 hx0 (fx* (fx+ base (fx+ d half)) 4)))
+           (c (drv/rocm-mem-read-f32 hc (fx* idx 4)))
+           (s (drv/rocm-mem-read-f32 hs (fx* idx 4)))
+           (g0 (drv/rocm-mem-read-f32 hxg (fx* (fx+ base d) 4)))
+           (g1 (drv/rocm-mem-read-f32 hxg (fx* (fx+ base (fx+ d half)) 4))))
+      (if (and (within-tol? g0 (- (* x0 c) (* x1 s)) 1.0e-4)
+               (within-tol? g1 (+ (* x0 s) (* x1 c)) 1.0e-4))
+        (verify-rope-f32-all hx0 hxg hc hs (fx+ idx 1) tot half)
+        nil))))
+
+;; Verifies all n elements of f32->bf16->f32 roundtrip against CPU BF16 rounding.
+(def- verify-cast-bf16-all ((hx i64) (hy i64) (i i64) (n i64)) -> bool (!ffi)
+  (if (fx>= i n)
+    t
+    (let* ((ref (bf16-to-f64 (f64-to-bf16 (drv/rocm-mem-read-f32 hx (fx* i 4)))))
+           (got (drv/rocm-mem-read-f32 hy (fx* i 4))))
+      (if (within-tol? got ref 1.0e-6)
+        (verify-cast-bf16-all hx hy (fx+ i 1) n)
+        nil))))
+
+;; Verifies all 256 byte values of OCP E4M3 -> CDNA3 FNUZ transcode against rocm_fp8.
+(def- verify-fp8-e4m3-all ((hu i64) (i i64)) -> bool (!ffi)
+  (if (fx>= i 256)
+    t
+    (let ((ref (fp8/ocp-e4m3->fnuz-u8 i))
+          (got (drv/mem-u8 hu i)))
+      (if (fx= got ref) (verify-fp8-e4m3-all hu (fx+ i 1)) nil))))
+
+;; Verifies all 256 byte values of OCP E5M2 -> CDNA3 FNUZ transcode against rocm_fp8.
+(def- verify-fp8-e5m2-all ((hu i64) (i i64)) -> bool (!ffi)
+  (if (fx>= i 256)
+    t
+    (let ((ref (fp8/ocp-e5m2->fnuz-u8 i))
+          (got (drv/mem-u8 hu i)))
+      (if (fx= got ref) (verify-fp8-e5m2-all hu (fx+ i 1)) nil))))
+
+;; Returns t iff bit idx is set in bitmask buffer hm.
+(def- mask-bit? ((hm i64) (idx i64)) -> bool (!ffi)
+  (let ((w (drv/mem-u32 hm (fx* (fxshr idx 5) 4))))
+    (not (fx= (fxand (fxshr w (fxand idx 31)) 1) 0))))
+
+;; Verifies all v elements of FP32 FSM bitmask output against original input and mask.
+(def- verify-fsm-fp32-all ((hin i64) (hout i64) (hm i64) (i i64) (v i64)) -> bool (!ffi)
+  (if (fx>= i v)
+    t
+    (let ((ref (if (mask-bit? hm i) (drv/mem-u32 hin (fx* i 4)) 4286578688))
+          (got (drv/mem-u32 hout (fx* i 4))))
+      (if (fx= got ref) (verify-fsm-fp32-all hin hout hm (fx+ i 1) v) nil))))
+
+;; Verifies all v elements of 16-bit (FP16/BF16) FSM bitmask output against original input and mask.
+(def- verify-fsm-u16-all ((hin i64) (hout i64) (hm i64) (ninf i64) (i i64) (v i64)) -> bool (!ffi)
+  (if (fx>= i v)
+    t
+    (let ((ref (if (mask-bit? hm i) (drv/mem-u16 hin (fx* i 2)) ninf))
+          (got (drv/mem-u16 hout (fx* i 2))))
+      (if (fx= got ref) (verify-fsm-u16-all hin hout hm ninf (fx+ i 1) v) nil))))
+
+;; Sums squared BF16 values over row at base.
+(def- bf16-row-ss ((hx i64) (base i64) (c i64) (cols i64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= c cols)
+    acc
+    (let ((v (bf16-to-f64 (drv/mem-u16 hx (fx* (fx+ base c) 2)))))
+      (bf16-row-ss hx base (fx+ c 1) cols (+ acc (* v v))))))
+
+;; Verifies all elements of one BF16 RMSNorm row.
+(def- verify-bf16-rms-row ((hx i64) (hw i64) (hy i64) (base i64) (c i64) (cols i64) (inv f64)) -> bool (!ffi)
+  (if (fx>= c cols)
+    t
+    (let* ((got (bf16-to-f64 (drv/mem-u16 hy (fx* (fx+ base c) 2))))
+           (ref (* (* (bf16-to-f64 (drv/mem-u16 hx (fx* (fx+ base c) 2))) inv)
+                   (bf16-to-f64 (drv/mem-u16 hw (fx* c 2))))))
+      (if (within-tol? got ref 2.5e-2)
+        (verify-bf16-rms-row hx hw hy base (fx+ c 1) cols inv)
+        nil))))
+
+;; Verifies all rows * cols elements of BF16 RMSNorm.
+(def- verify-bf16-rms-all ((hx i64) (hw i64) (hy i64) (r i64) (rows i64) (cols i64) (eps f64)) -> bool (!ffi)
+  (if (fx>= r rows)
+    t
+    (let* ((base (fx* r cols))
+           (ss (bf16-row-ss hx base 0 cols 0.0))
+           (inv (/ 1.0 (c-sqrt (+ (/ ss (f64 cols)) eps)))))
+      (if (verify-bf16-rms-row hx hw hy base 0 cols inv)
+        (verify-bf16-rms-all hx hw hy (fx+ r 1) rows cols eps)
+        nil))))
+
+;; Computes dot product of two BF16 vectors of length d.
+(def- bf16-dot ((pa i64) (oa i64) (pb i64) (ob i64) (c i64) (d i64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= c d)
+    acc
+    (let ((va (bf16-to-f64 (drv/mem-u16 pa (fx* (fx+ oa c) 2))))
+          (vb (bf16-to-f64 (drv/mem-u16 pb (fx* (fx+ ob c) 2)))))
+      (bf16-dot pa oa pb ob (fx+ c 1) d (+ acc (* va vb))))))
+
+;; Pass 1 (O(seq * d)): fills off-heap wbuf[0..seq-1] with scaled QK dots and returns max-score.
+(def- attn-fill-scores ((hq i64) (q-off i64) (hk i64) (kv-base i64) (k i64) (seq i64)
+                        (d i64) (scale f64) (wbuf i64) (mx f64)) -> f64 (!ffi)
+  (if (fx>= k seq)
+    mx
+    (let ((sc (* (bf16-dot hq q-off hk (fx+ kv-base (fx* k d)) 0 d 0.0) scale)))
+      (ffi-write-f64 wbuf (fx* k 8) sc)
+      (attn-fill-scores hq q-off hk kv-base (fx+ k 1) seq d scale wbuf (if (> sc mx) sc mx)))))
+
+;; Pass 2 (O(seq)): replaces wbuf[k] with exp(wbuf[k] - mx) in-place and returns sum.
+(def- attn-exp-sum ((wbuf i64) (k i64) (seq i64) (mx f64) (den f64)) -> f64 (!ffi)
+  (if (fx>= k seq)
+    den
+    (let ((p (c-exp (- (ffi-read-f64 wbuf (fx* k 8)) mx))))
+      (ffi-write-f64 wbuf (fx* k 8) p)
+      (attn-exp-sum wbuf (fx+ k 1) seq mx (+ den p)))))
+
+;; Pass 3 helper (O(seq)): accumulates sum_k wbuf[k] * V[kv-base + k*d + col].
+(def- attn-weighted-v ((wbuf i64) (hv i64) (kv-base i64) (k i64) (seq i64)
+                       (d i64) (col i64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= k seq)
+    acc
+    (let ((vv (bf16-to-f64 (drv/mem-u16 hv (fx* (fx+ (fx+ kv-base (fx* k d)) col) 2)))))
+      (attn-weighted-v wbuf hv kv-base (fx+ k 1) seq d col (+ acc (* (ffi-read-f64 wbuf (fx* k 8)) vv))))))
+
+;; Pass 3 (O(seq * d)): verifies all d output elements using precomputed weights wbuf[0..seq-1].
+(def- verify-attn-cols ((wbuf i64) (hv i64) (ho i64) (o-off i64) (kv-base i64)
+                        (seq i64) (d i64) (col i64) (inv-den f64)) -> bool (!ffi)
+  (if (fx>= col d)
+    t
+    (let* ((ref (* (attn-weighted-v wbuf hv kv-base 0 seq d col 0.0) inv-den))
+           (got (bf16-to-f64 (drv/mem-u16 ho (fx* (fx+ o-off col) 2)))))
+      (if (within-tol? got ref 3.0e-2)
+        (verify-attn-cols wbuf hv ho o-off kv-base seq d (fx+ col 1) inv-den)
+        nil))))
+
+;; Verifies all d elements of one BF16 attention output row in O(seq * d) time and O(seq) zero-copy space.
+(def- verify-attn-row ((hq i64) (q-off i64) (hk i64) (hv i64) (ho i64) (o-off i64) (kv-base i64)
+                       (seq i64) (d i64) (scale f64)) -> bool (!ffi)
+  (let ((wbuf (drv/rocm-alloc-zero (fx* seq 8))))
+    (if (fx= wbuf 0)
+      nil
+      (let* ((mx (attn-fill-scores hq q-off hk kv-base 0 seq d scale wbuf -1.0e30))
+             (den (attn-exp-sum wbuf 0 seq mx 0.0))
+             (ok (if (and (f64= den den) (> den 0.0))
+                   (verify-attn-cols wbuf hv ho o-off kv-base seq d 0 (/ 1.0 den))
+                   nil)))
+        (drv/rocm-free wbuf)
+        ok))))
+
+;; Verifies all toks * d elements of single-head FlashAttention BF16.
+(def- verify-embed-flash-all ((hx i64) (ho i64) (t-idx i64) (toks i64) (d i64) (scale f64)) -> bool (!ffi)
+  (if (fx>= t-idx toks)
+    t
+    (let ((off (fx* t-idx d)))
+      (if (verify-attn-row hx off hx hx ho off 0 toks d scale)
+        (verify-embed-flash-all hx ho (fx+ t-idx 1) toks d scale)
+        nil))))
+
+;; Computes CPU mean over toks tokens at dim col of BF16 hidden[toks, d].
+(def- pool-mean-col ((hx i64) (t-idx i64) (toks i64) (d i64) (col i64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= t-idx toks)
+    (/ acc (f64 toks))
+    (pool-mean-col hx (fx+ t-idx 1) toks d col
+                   (+ acc (bf16-to-f64 (drv/mem-u16 hx (fx* (fx+ (fx* t-idx d) col) 2)))))))
+
+;; Computes L2 sum of squared mean-pooled values across 0..d-1.
+(def- pool-l2-ss ((hx i64) (toks i64) (d i64) (col i64) (acc f64)) -> f64 (!ffi)
+  (if (fx>= col d)
+    acc
+    (let ((m (pool-mean-col hx 0 toks d col 0.0)))
+      (pool-l2-ss hx toks d (fx+ col 1) (+ acc (* m m))))))
+
+;; Verifies all d elements of mean + L2-normalized pooling output.
+(def- verify-embed-pool-all ((hx i64) (hp i64) (toks i64) (d i64) (col i64) (inv f64)) -> bool (!ffi)
+  (if (fx>= col d)
+    t
+    (let* ((ref (* (pool-mean-col hx 0 toks d col 0.0) inv))
+           (got (drv/rocm-mem-read-f32 hp (fx* col 4))))
+      (if (within-tol? got ref 2.0e-3)
+        (verify-embed-pool-all hx hp toks d (fx+ col 1) inv)
+        nil))))
+
+;; Verifies all 2 * d elements of embed lookup (token 0 = row 1, token 1 = OOB -> 0).
+(def- verify-serve-embed-all ((he i64) (ho i64) (d i64) (c i64)) -> bool (!ffi)
+  (if (fx>= c d)
+    t
+    (let ((g0 (drv/mem-u16 ho (fx* c 2)))
+          (r0 (drv/mem-u16 he (fx* (fx+ d c) 2)))
+          (g1 (drv/mem-u16 ho (fx* (fx+ d c) 2))))
+      (if (and (fx= g0 r0) (fx= g1 0))
+        (verify-serve-embed-all he ho d (fx+ c 1))
+        nil))))
+
+;; Verifies all n elements of BF16 GEMV Y[n] = X[k] @ W[n, k]^T.
+(def- verify-serve-gemv-all ((hx i64) (hw i64) (hy i64) (r i64) (n i64) (k i64)) -> bool (!ffi)
+  (if (fx>= r n)
+    t
+    (let* ((ref (bf16-dot hx 0 hw (fx* r k) 0 k 0.0))
+           (got (bf16-to-f64 (drv/mem-u16 hy (fx* r 2)))))
+      (if (within-tol? got ref 0.25)
+        (verify-serve-gemv-all hx hw hy (fx+ r 1) n k)
+        nil))))
+
+;; Verifies all Hq * d elements of GQA decode attention (B=1, Hq=2, Hkv=1, Sk=4, D=64).
+(def- verify-serve-decode-all ((hq i64) (hkv-buf i64) (ho i64) (h i64) (hq-cnt i64)
+                               (sk i64) (d i64) (scale f64)) -> bool (!ffi)
+  (if (fx>= h hq-cnt)
+    t
+    (let ((q-off (fx* h d)))
+      (if (verify-attn-row hq q-off hkv-buf hkv-buf ho q-off 0 sk d scale)
+        (verify-serve-decode-all hq hkv-buf ho (fx+ h 1) hq-cnt sk d scale)
+        nil))))
+
+;; ---- Gate B Parity Suites ----
+
+;; Runs Gate B Tier-1 RMSNorm, Softmax, and SwiGLU parity with ramp inputs and poisoned outputs.
+(def- gate-b-tier1-norm ((stream i64)) -> bool (!ffi)
+  (let* ((rows 2)
+         (cols 256)
+         (n (fx* rows cols))
+         (nb (fx* n 4))
+         (hx (drv/mem-alloc-zero nb))
+         (hw (drv/mem-alloc-zero nb))
+         (hy (drv/mem-alloc-zero nb))
+         (dx (checked-dmalloc nb))
+         (dw (checked-dmalloc nb))
+         (dy (checked-dmalloc nb)))
+    (if (or (fx= hx 0) (fx= hw 0) (fx= hy 0) (fx= dx 0) (fx= dw 0) (fx= dy 0))
+      (progn (drv/rocm-hip-free dx) (drv/rocm-hip-free dw) (drv/rocm-hip-free dy)
+             (drv/mem-free hx) (drv/mem-free hw) (drv/mem-free hy) nil)
+      (progn
+        (fill-f32-ramp hx 0 n 0.125 0.5)
+        (fill-f32-ramp hw 0 n 0.0625 1.0)
+        (let* ((h2d (and (fx= (drv/rocm-hip-memcpy dx hx nb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy dw hw nb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-device-sync) 0)))
+               (rms-ok (and h2d (poison-dev-buf! dy nb)
+                            (fx= (launch-rmsnorm-f32 dx dw dy rows cols 1.0e-6 stream) 0)
+                            (fx= (drv/rocm-hip-stream-sync stream) 0)
+                            (fx= (drv/rocm-hip-memcpy hy dy nb (drv/HIP-MEMCPY-D2H)) 0)
+                            (verify-rmsnorm-f32-all hx hw hy 0 rows cols 1.0e-6)))
+               (sm-ok (and rms-ok (poison-dev-buf! dy nb)
+                           (fx= (launch-softmax-f32 dx dy rows cols stream) 0)
+                           (fx= (drv/rocm-hip-stream-sync stream) 0)
+                           (fx= (drv/rocm-hip-memcpy hy dy nb (drv/HIP-MEMCPY-D2H)) 0)
+                           (verify-softmax-f32-all hx hy 0 rows cols)))
+               (sw-ok (and sm-ok (poison-dev-buf! dy nb)
+                           (fx= (launch-swiglu-f32 dx dw dy n stream) 0)
+                           (fx= (drv/rocm-hip-stream-sync stream) 0)
+                           (fx= (drv/rocm-hip-memcpy hy dy nb (drv/HIP-MEMCPY-D2H)) 0)
+                           (verify-swiglu-f32-all hx hw hy 0 n)))
+               (f0 (free-dev-ok? dx))
+               (f1 (free-dev-ok? dw))
+               (f2 (free-dev-ok? dy)))
+          (drv/mem-free hx) (drv/mem-free hw) (drv/mem-free hy)
+          (and sw-ok f0 f1 f2))))))
+
+;; Runs Gate B Tier-1 per-row RoPE, f32<->bf16 cast, and OCP->FNUZ E4M3/E5M2 FP8 parity over all elements.
+(def- gate-b-tier1-rope-cast-fp8 ((stream i64)) -> bool (!ffi)
+  (let* ((rows 4)
+         (half 32)
+         (n (fx* rows (fx* 2 half)))
+         (rh (fx* rows half))
+         (nb (fx* n 4))
+         (cb (fx* rh 4))
+         (hx0 (drv/mem-alloc-zero nb))
+         (hy (drv/mem-alloc-zero nb))
+         (hc (drv/mem-alloc-zero cb))
+         (hs (drv/mem-alloc-zero cb))
+         (hu (drv/mem-alloc-zero 256))
+         (dx (checked-dmalloc nb))
+         (dc (checked-dmalloc cb))
+         (ds (checked-dmalloc cb))
+         (db (checked-dmalloc (fx* n 2)))
+         (dy (checked-dmalloc nb))
+         (du (checked-dmalloc 256))
+         (dv (checked-dmalloc 256)))
+    (if (or (fx= hx0 0) (fx= hy 0) (fx= hc 0) (fx= hs 0) (fx= hu 0)
+            (fx= dx 0) (fx= dc 0) (fx= ds 0) (fx= db 0) (fx= dy 0) (fx= du 0) (fx= dv 0))
+      (progn (drv/rocm-hip-free dx) (drv/rocm-hip-free dc) (drv/rocm-hip-free ds)
+             (drv/rocm-hip-free db) (drv/rocm-hip-free dy) (drv/rocm-hip-free du) (drv/rocm-hip-free dv)
+             (drv/mem-free hx0) (drv/mem-free hy) (drv/mem-free hc) (drv/mem-free hs) (drv/mem-free hu) nil)
+      (progn
+        (fill-f32-ramp hx0 0 n 0.1 0.25)
+        (fill-f32-ramp hc 0 rh 0.04 0.8)
+        (fill-f32-ramp hs 0 rh 0.03 0.2)
+        (fill-u8-seq hu 0 256)
+        (let* ((h2d (and (fx= (drv/rocm-hip-memcpy dx hx0 nb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy dc hc cb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy ds hs cb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy du hu 256 (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-device-sync) 0)))
+               (rope-ok (and h2d (fx= (launch-rope-f32 dx dc ds rows half stream) 0)
+                             (fx= (drv/rocm-hip-stream-sync stream) 0)
+                             (fx= (drv/rocm-hip-memcpy hy dx nb (drv/HIP-MEMCPY-D2H)) 0)
+                             (verify-rope-f32-all hx0 hy hc hs 0 rh half)))
+               (cast-ok (and rope-ok (fx= (drv/rocm-hip-memcpy dx hx0 nb (drv/HIP-MEMCPY-H2D)) 0)
+                             (poison-dev-buf! db (fx* n 2))
+                             (poison-dev-buf! dy nb)
+                             (fx= (launch-tier1-unary 4 dx db n stream) 0)
+                             (fx= (launch-tier1-unary 5 db dy n stream) 0)
+                             (fx= (drv/rocm-hip-stream-sync stream) 0)
+                             (fx= (drv/rocm-hip-memcpy hy dy nb (drv/HIP-MEMCPY-D2H)) 0)
+                             (verify-cast-bf16-all hx0 hy 0 n)))
+               (fp8-e4-ok (and cast-ok (poison-dev-buf! dv 256)
+                               (fx= (launch-tier1-unary 6 du dv 256 stream) 0)
+                               (fx= (drv/rocm-hip-stream-sync stream) 0)
+                               (fx= (drv/rocm-hip-memcpy hu dv 256 (drv/HIP-MEMCPY-D2H)) 0)
+                               (verify-fp8-e4m3-all hu 0)))
+               (fp8-e5-ok (and fp8-e4-ok (poison-dev-buf! dv 256)
+                               (fx= (launch-tier1-unary 7 du dv 256 stream) 0)
+                               (fx= (drv/rocm-hip-stream-sync stream) 0)
+                               (fx= (drv/rocm-hip-memcpy hu dv 256 (drv/HIP-MEMCPY-D2H)) 0)
+                               (verify-fp8-e5m2-all hu 0)))
+               (f0 (free-dev-ok? dx))
+               (f1 (free-dev-ok? dc))
+               (f2 (free-dev-ok? ds))
+               (f3 (free-dev-ok? db))
+               (f4 (free-dev-ok? dy))
+               (f5 (free-dev-ok? du))
+               (f6 (free-dev-ok? dv)))
+          (drv/mem-free hx0) (drv/mem-free hy) (drv/mem-free hc) (drv/mem-free hs) (drv/mem-free hu)
+          (and fp8-e5-ok f0 f1 f2 f3 f4 f5 f6))))))
+
+;; Verifies Gate B Tier-1 suite and prints [GATE_B] status.
+(def- gate-b-tier1 ((stream i64)) -> bool (!ffi !io)
+  (let ((ok (and (gate-b-tier1-norm stream) (gate-b-tier1-rope-cast-fp8 stream))))
+    (print (cat "[GATE_B] tier1=" (if ok "PASS" "FAIL")))
+    ok))
+
+;; Verifies Gate B AlienFSM fp32/fp16/bf16 bitmask apply and fp16 argmax via checked rocm_c_abi.
+(def- gate-b-fsm ((stream i64)) -> bool (!ffi !io)
+  (let* ((v 512)
+         (mw 16)
+         (hi32 (drv/mem-alloc-zero (fx* v 4)))
+         (ho32 (drv/mem-alloc-zero (fx* v 4)))
+         (hi16 (drv/mem-alloc-zero (fx* v 2)))
+         (ho16 (drv/mem-alloc-zero (fx* v 2)))
+         (hm (drv/mem-alloc-zero (fx* mw 4)))
+         (ho (drv/mem-alloc-zero 8))
+         (dl32 (checked-dmalloc (fx* v 4)))
+         (dl16 (checked-dmalloc (fx* v 2)))
+         (dm (checked-dmalloc (fx* mw 4)))
+         (do (checked-dmalloc 8)))
+    (if (or (fx= hi32 0) (fx= ho32 0) (fx= hi16 0) (fx= ho16 0) (fx= hm 0) (fx= ho 0)
+            (fx= dl32 0) (fx= dl16 0) (fx= dm 0) (fx= do 0))
+      (progn (drv/rocm-hip-free dl32) (drv/rocm-hip-free dl16) (drv/rocm-hip-free dm) (drv/rocm-hip-free do)
+             (drv/mem-free hi32) (drv/mem-free ho32) (drv/mem-free hi16) (drv/mem-free ho16)
+             (drv/mem-free hm) (drv/mem-free ho) (print "[GATE_B] fsm=FAIL") nil)
+      (progn
+        ;; Allow token 3 and token 17 in word 0, plus token 35 in word 1
+        (drv/mem-w32 hm 0 131080)
+        (drv/mem-w32 hm 4 8)
+        (fill-f32-ramp hi32 0 v 0.25 1.0)
+        (let* ((ok32 (and (fx= (drv/rocm-hip-memcpy dm hm (fx* mw 4) (drv/HIP-MEMCPY-H2D)) 0)
+                          (fx= (drv/rocm-hip-memcpy dl32 hi32 (fx* v 4) (drv/HIP-MEMCPY-H2D)) 0)
+                          (fx= (drv/rocm-hip-device-sync) 0)
+                          (fx= (cabi/rocm-fsm-apply-mask-fp32 dl32 v dm mw 1 v mw stream) 0)
+                          (fx= (drv/rocm-hip-stream-sync stream) 0)
+                          (fx= (drv/rocm-hip-memcpy ho32 dl32 (fx* v 4) (drv/HIP-MEMCPY-D2H)) 0)
+                          (verify-fsm-fp32-all hi32 ho32 hm 0 v))))
+          ;; FP16 ramp + tie-break: set tokens 3 and 17 to 4.0 -> lowest index 3 must win
+          (fill-fp16-ramp hi16 0 v 0.125 0.5)
+          (drv/mem-w16 hi16 6 (f64-to-fp16-simple 4.0))
+          (drv/mem-w16 hi16 34 (f64-to-fp16-simple 4.0))
+          (let* ((ok16 (and ok32
+                            (fx= (drv/rocm-hip-memcpy dl16 hi16 (fx* v 2) (drv/HIP-MEMCPY-H2D)) 0)
+                            (poison-dev-buf! do 8)
+                            (fx= (cabi/rocm-fsm-apply-mask-fp16 dl16 v dm mw 1 v mw stream) 0)
+                            (fx= (cabi/rocm-fsm-argmax-fp16 dl16 v do 1 1 v stream) 0)
+                            (fx= (drv/rocm-hip-stream-sync stream) 0)
+                            (fx= (drv/rocm-hip-memcpy ho16 dl16 (fx* v 2) (drv/HIP-MEMCPY-D2H)) 0)
+                            (fx= (drv/rocm-hip-memcpy ho do 8 (drv/HIP-MEMCPY-D2H)) 0)
+                            (verify-fsm-u16-all hi16 ho16 hm 64512 0 v)
+                            (fx= (drv/mem-i32 ho 0) 3))))
+            ;; BF16 ramp mask
+            (fill-bf16-ramp hi16 0 v 0.25 1.0)
+            (let* ((okbf (and ok16
+                              (fx= (drv/rocm-hip-memcpy dl16 hi16 (fx* v 2) (drv/HIP-MEMCPY-H2D)) 0)
+                              (fx= (drv/rocm-hip-device-sync) 0)
+                              (fx= (cabi/rocm-fsm-apply-mask-bf16 dl16 v dm mw 1 v mw stream) 0)
+                              (fx= (drv/rocm-hip-stream-sync stream) 0)
+                              (fx= (drv/rocm-hip-memcpy ho16 dl16 (fx* v 2) (drv/HIP-MEMCPY-D2H)) 0)
+                              (verify-fsm-u16-all hi16 ho16 hm 65408 0 v)))
+                   (f0 (free-dev-ok? dl32))
+                   (f1 (free-dev-ok? dl16))
+                   (f2 (free-dev-ok? dm))
+                   (f3 (free-dev-ok? do))
+                   (ok-all (and okbf f0 f1 f2 f3)))
+              (drv/mem-free hi32) (drv/mem-free ho32) (drv/mem-free hi16) (drv/mem-free ho16)
+              (drv/mem-free hm) (drv/mem-free ho)
+              (print (cat "[GATE_B] fsm=" (if ok-all "PASS" "FAIL")))
+              ok-all)))))))
+
+;; Verifies Gate B AlienEmbed RMSNorm, FlashAttention, and Pool via checked rocm_c_abi.
+(def- gate-b-embed ((stream i64)) -> bool (!ffi !io)
+  (let* ((toks 8)
+         (d 64)
+         (elems (fx* toks d))
+         (nb (fx* elems 2))
+         (hx (drv/mem-alloc-zero nb))
+         (hg (drv/mem-alloc-zero (fx* d 2)))
+         (ho (drv/mem-alloc-zero nb))
+         (hp (drv/mem-alloc-zero (fx* d 4)))
+         (hc (drv/mem-alloc-zero 16))
+         (herr (drv/mem-alloc-zero 4))
+         (dx (checked-dmalloc nb))
+         (dg (checked-dmalloc (fx* d 2)))
+         (d-rms-o (checked-dmalloc nb))
+         (d-fa-o (checked-dmalloc nb))
+         (dp (checked-dmalloc (fx* d 4)))
+         (dc (checked-dmalloc 16))
+         (d-err-flag (checked-dmalloc 4)))
+    (if (or (fx= hx 0) (fx= hg 0) (fx= ho 0) (fx= hp 0) (fx= hc 0) (fx= herr 0)
+            (fx= dx 0) (fx= dg 0) (fx= d-rms-o 0) (fx= d-fa-o 0) (fx= dp 0)
+            (fx= dc 0) (fx= d-err-flag 0))
+      (progn (drv/rocm-hip-free dx) (drv/rocm-hip-free dg) (drv/rocm-hip-free d-rms-o)
+             (drv/rocm-hip-free d-fa-o) (drv/rocm-hip-free dp) (drv/rocm-hip-free dc)
+             (drv/rocm-hip-free d-err-flag)
+             (drv/mem-free hx) (drv/mem-free hg) (drv/mem-free ho) (drv/mem-free hp)
+             (drv/mem-free hc) (drv/mem-free herr)
+             (print "[GATE_B] embed=FAIL") nil)
+      (progn
+        (fill-bf16-ramp hx 0 elems 0.0625 0.5)
+        (fill-bf16-ramp hg 0 d 0.0625 1.0)
+        (drv/mem-w32 hc 0 0)
+        (drv/mem-w32 hc 4 toks)
+        (drv/mem-w32 herr 0 1)
+        (let* ((h2d (and (fx= (drv/rocm-hip-memcpy dx hx nb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy dg hg (fx* d 2) (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy dc hc 16 (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-device-sync) 0)))
+               (ok-rms (and h2d (poison-dev-buf! d-rms-o nb)
+                            (fx= (cabi/rocm-embed-rmsnorm-bf16 dx elems dg d d-rms-o elems toks d 1.0e-6 stream) 0)
+                            (fx= (drv/rocm-hip-stream-sync stream) 0)
+                            (fx= (drv/rocm-hip-memcpy ho d-rms-o nb (drv/HIP-MEMCPY-D2H)) 0)
+                            (verify-bf16-rms-all hx hg ho 0 toks d 1.0e-6)))
+               (ok-fa (and ok-rms (poison-dev-buf! d-fa-o nb)
+                           (fx= (cabi/rocm-embed-flash-varlen-bf16 dx dx dx elems d-fa-o elems dc 2
+                                                                   d-err-flag 1 1 toks toks d 0.125 0 stream) 0)
+                           (fx= (drv/rocm-hip-stream-sync stream) 0)
+                           (fx= (drv/rocm-hip-memcpy herr d-err-flag 4 (drv/HIP-MEMCPY-D2H)) 0)
+                           (fx= (drv/mem-i32 herr 0) 0)
+                           (fx= (drv/rocm-hip-memcpy ho d-fa-o nb (drv/HIP-MEMCPY-D2H)) 0)
+                           (verify-embed-flash-all hx ho 0 toks d 0.125)))
+               (l2-ss (pool-l2-ss hx toks d 0 0.0))
+               (l2-inv (/ 1.0 (c-sqrt l2-ss)))
+               (ok-pool (and ok-fa (poison-dev-buf! dp (fx* d 4))
+                             (fx= (cabi/rocm-embed-pool-bf16 dx elems dc 2 dp d toks 1 d 0 1 stream) 0)
+                             (fx= (drv/rocm-hip-stream-sync stream) 0)
+                             (fx= (drv/rocm-hip-memcpy hp dp (fx* d 4) (drv/HIP-MEMCPY-D2H)) 0)
+                             (verify-embed-pool-all hx hp toks d 0 l2-inv)))
+               (f0 (free-dev-ok? dx))
+               (f1 (free-dev-ok? dg))
+               (f2 (free-dev-ok? d-rms-o))
+               (f3 (free-dev-ok? d-fa-o))
+               (f4 (free-dev-ok? dp))
+               (f5 (free-dev-ok? dc))
+               (f6 (free-dev-ok? d-err-flag))
+               (ok-all (and ok-pool f0 f1 f2 f3 f4 f5 f6)))
+          (drv/mem-free hx) (drv/mem-free hg) (drv/mem-free ho) (drv/mem-free hp)
+          (drv/mem-free hc) (drv/mem-free herr)
+          (print (cat "[GATE_B] embed=" (if ok-all "PASS" "FAIL")))
+          ok-all)))))
+
+;; Captures and replays AlienServe BF16 GEMV via hipGraph through checked rocm_c_abi with strict cleanup checks.
+(def- run-gemv-graph ((dx i64) (dw i64) (dy i64) (n i64) (k i64) (stream i64)) -> bool (!ffi)
+  (if (not (and (poison-dev-buf! dy (fx* n 2))
+                (fx= (drv/rocm-hip-stream-begin-capture stream 0) 0)))
+    nil
+    (let* ((lrc (cabi/rocm-serve-gemv-bf16 dx k dw (fx* n k) dy n n k stream))
+           (eg (drv/rocm-hip-stream-end-capture stream))
+           (gr (cdr eg)))
+      (if (or (not (fx= lrc 0)) (not (fx= (car eg) 0)) (fx= gr 0))
+        (progn (destroy-graph-ok? gr) nil)
+        (let* ((ix (drv/rocm-hip-graph-instantiate gr))
+               (ex (cdr ix))
+               (ok (and (fx= (car ix) 0) (not (fx= ex 0))
+                        (fx= (drv/rocm-hip-graph-launch ex stream) 0)
+                        (fx= (drv/rocm-hip-stream-sync stream) 0)))
+               (d0 (destroy-graph-exec-ok? ex))
+               (d1 (destroy-graph-ok? gr)))
+          (and ok d0 d1))))))
+
+;; Verifies Gate B AlienServe embed lookup, RMSNorm, hipGraph GEMV, and GQA decode attn via checked rocm_c_abi.
+(def- gate-b-serve-and-graph ((stream i64)) -> bool (!ffi !io)
+  (let* ((d 64)
+         (k 64)
+         (n 16)
+         (eb (fx* (fx* 4 d) 2))
+         (ob (fx* (fx* 2 d) 2))
+         (ht (drv/mem-alloc-zero 16))
+         (he (drv/mem-alloc-zero eb))
+         (ho (drv/mem-alloc-zero ob))
+         (hx (drv/mem-alloc-zero (fx* k 2)))
+         (hw (drv/mem-alloc-zero (fx* (fx* n k) 2)))
+         (hy (drv/mem-alloc-zero (fx* n 2)))
+         (dt (checked-dmalloc 16))
+         (de (checked-dmalloc eb))
+         (d-emb-o (checked-dmalloc ob))
+         (d-rms-o (checked-dmalloc ob))
+         (d-dec-o (checked-dmalloc ob))
+         (dx (checked-dmalloc (fx* k 2)))
+         (dw (checked-dmalloc (fx* (fx* n k) 2)))
+         (dy (checked-dmalloc (fx* n 2))))
+    (if (or (fx= ht 0) (fx= he 0) (fx= ho 0) (fx= hx 0) (fx= hw 0) (fx= hy 0)
+            (fx= dt 0) (fx= de 0) (fx= d-emb-o 0) (fx= d-rms-o 0) (fx= d-dec-o 0)
+            (fx= dx 0) (fx= dw 0) (fx= dy 0))
+      (progn (drv/rocm-hip-free dt) (drv/rocm-hip-free de) (drv/rocm-hip-free d-emb-o)
+             (drv/rocm-hip-free d-rms-o) (drv/rocm-hip-free d-dec-o)
+             (drv/rocm-hip-free dx) (drv/rocm-hip-free dw) (drv/rocm-hip-free dy)
+             (drv/mem-free ht) (drv/mem-free he) (drv/mem-free ho)
+             (drv/mem-free hx) (drv/mem-free hw) (drv/mem-free hy)
+             (print "[GATE_B] serve_and_graph=FAIL") nil)
+      (progn
+        (drv/mem-w32 ht 0 1)
+        (drv/mem-w32 ht 4 99)
+        (fill-bf16-ramp he 0 (fx* 4 d) 0.0625 0.5)
+        (fill-bf16-ramp hx 0 k 0.0625 0.5)
+        (fill-bf16-ramp hw 0 (fx* n k) 0.03125 0.25)
+        (let* ((h2d (and (fx= (drv/rocm-hip-memcpy dt ht 16 (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy de he eb (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy dx hx (fx* k 2) (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-memcpy dw hw (fx* (fx* n k) 2) (drv/HIP-MEMCPY-H2D)) 0)
+                         (fx= (drv/rocm-hip-device-sync) 0)))
+               (ok-emb (and h2d (poison-dev-buf! d-emb-o ob)
+                            (fx= (cabi/rocm-serve-embed-lookup dt 2 de (fx* 4 d) d-emb-o (fx* 2 d) 2 d 4 stream) 0)
+                            (fx= (drv/rocm-hip-stream-sync stream) 0)
+                            (fx= (drv/rocm-hip-memcpy ho d-emb-o ob (drv/HIP-MEMCPY-D2H)) 0)
+                            (verify-serve-embed-all he ho d 0)))
+               (ok-rms (and ok-emb (poison-dev-buf! d-rms-o ob)
+                            (fx= (cabi/rocm-serve-rmsnorm de (fx* 4 d) dx d d-rms-o (fx* 2 d) 2 d 1.0e-6 stream) 0)
+                            (fx= (drv/rocm-hip-stream-sync stream) 0)
+                            (fx= (drv/rocm-hip-memcpy ho d-rms-o ob (drv/HIP-MEMCPY-D2H)) 0)
+                            (verify-bf16-rms-all he hx ho 0 2 d 1.0e-6)))
+               (ok-gemv (and ok-rms (run-gemv-graph dx dw dy n k stream)
+                             (fx= (drv/rocm-hip-memcpy hy dy (fx* n 2) (drv/HIP-MEMCPY-D2H)) 0)
+                             (verify-serve-gemv-all hx hw hy 0 n k)))
+               ;; Decode Attention (B=1, Hq=2, Hkv=1, Sk=4, D=64)
+               (ok-dec (and ok-gemv (poison-dev-buf! d-dec-o ob)
+                            (fx= (cabi/rocm-serve-decode-attn-bf16 de (fx* 2 d) de de (fx* 4 d)
+                                                                   d-dec-o (fx* 2 d) 1 2 1 4 d 0.125 stream) 0)
+                            (fx= (drv/rocm-hip-stream-sync stream) 0)
+                            (fx= (drv/rocm-hip-memcpy ho d-dec-o ob (drv/HIP-MEMCPY-D2H)) 0)
+                            (verify-serve-decode-all he he ho 0 2 4 d 0.125)))
+               (f0 (free-dev-ok? dt))
+               (f1 (free-dev-ok? de))
+               (f2 (free-dev-ok? d-emb-o))
+               (f3 (free-dev-ok? d-rms-o))
+               (f4 (free-dev-ok? d-dec-o))
+               (f5 (free-dev-ok? dx))
+               (f6 (free-dev-ok? dw))
+               (f7 (free-dev-ok? dy))
+               (ok-all (and ok-dec f0 f1 f2 f3 f4 f5 f6 f7)))
+          (drv/mem-free ht) (drv/mem-free he) (drv/mem-free ho)
+          (drv/mem-free hx) (drv/mem-free hw) (drv/mem-free hy)
+          (print (cat "[GATE_B] serve_and_graph=" (if ok-all "PASS" "FAIL")))
+          ok-all)))))
+
+;; ---- GPU Event-Timed Latency Benchmarks (Checked rocm_c_abi, Deterministic Inputs) ----
+
+;; Launches FSM FP16 mask iters times via checked rocm_c_abi; returns t iff all launches succeed.
+(def- bench-fsm-loop ((dl i64) (dm i64) (b i64) (v i64) (mw i64)
+                      (stream i64) (i i64) (iters i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i iters) t)
+    ((fx= (cabi/rocm-fsm-apply-mask-fp16 dl (fx* b v) dm (fx* b mw) b v mw stream) 0)
+     (bench-fsm-loop dl dm b v mw stream (fx+ i 1) iters))
+    (t nil)))
+
+;; Launches Embed varlen FlashAttention iters times via checked rocm_c_abi; returns t iff all launches succeed.
+(def- bench-embed-loop ((dq i64) (dk i64) (dv i64) (do i64) (dc i64) (d-err-flag i64)
+                        (stream i64) (i i64) (iters i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i iters) t)
+    ((fx= (cabi/rocm-embed-flash-varlen-bf16 dq dk dv 262144 do 262144 dc 5 d-err-flag
+                                             4 8 128 512 64 0.125 0 stream) 0)
+     (bench-embed-loop dq dk dv do dc d-err-flag stream (fx+ i 1) iters))
+    (t nil)))
+
+;; Launches Serve BF16 GEMV 4096x4096 iters times via checked rocm_c_abi; returns t iff all launches succeed.
+(def- bench-gemv-loop ((dx i64) (dw i64) (dy i64) (stream i64) (i i64) (iters i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i iters) t)
+    ((fx= (cabi/rocm-serve-gemv-bf16 dx 4096 dw 16777216 dy 4096 4096 4096 stream) 0)
+     (bench-gemv-loop dx dw dy stream (fx+ i 1) iters))
+    (t nil)))
+
+;; Launches Serve GQA decode attention iters times via checked rocm_c_abi; returns t iff all launches succeed.
+(def- bench-decode-loop ((dq i64) (dk i64) (dv i64) (do i64) (stream i64) (i i64) (iters i64)) -> bool (!ffi)
+  (cond
+    ((fx>= i iters) t)
+    ((fx= (cabi/rocm-serve-decode-attn-bf16 dq 4096 dk dv 524288 do 4096 1 32 8 512 128 0.0883883476 stream) 0)
+     (bench-decode-loop dq dk dv do stream (fx+ i 1) iters))
+    (t nil)))
+
+;; Finishes event timing between ev0 and ev1, printing [BENCH] line; checks event destroy return codes.
+(def- finish-event-bench ((label str) (ev0 i64) (ev1 i64) (stream i64) (iters i64) (run-ok bool)) -> bool (!ffi !io)
+  (let* ((ok1 (and run-ok
+                   (fx= (drv/rocm-hip-event-record ev1 stream) 0)
+                   (fx= (drv/rocm-hip-event-sync ev1) 0)))
+         (el (if ok1 (drv/rocm-hip-event-elapsed-ms ev0 ev1) (cons -1 0)))
+         (d0 (destroy-ev-ok? ev0))
+         (d1 (destroy-ev-ok? ev1))
+         (ok2 (and ok1 (fx= (car el) 0) d0 d1)))
+    (if ok2
+      (let ((us (/ (* (f32-bits->f64 (cdr el)) 1000.0) (f64 iters))))
+        (print (cat "[BENCH] " label " us=" (fmt-f3 us)))
+        t)
+      (progn (print (cat "[BENCH] " label " FAIL")) nil))))
+
+;; Benchmarks FSM B=1 and B=8 with deterministic buffer initialization and strict cleanup checks.
+(def- bench-fsm ((stream i64)) -> bool (!ffi !io)
+  (let* ((v 151936)
+         (mw 4748)
+         (lb (fx* (fx* 8 v) 2))
+         (mb (fx* (fx* 8 mw) 4))
+         (dl (checked-dmalloc lb))
+         (dm (checked-dmalloc mb)))
+    (if (or (fx= dl 0) (fx= dm 0))
+      (progn (free-dev-ok? dl) (free-dev-ok? dm) nil)
+      (let* ((init-ok (and (fx= (drv/rocm-hip-memset dl 60 lb) 0)
+                           (fx= (drv/rocm-hip-memset dm 85 mb) 0)
+                           (fx= (drv/rocm-hip-device-sync) 0)))
+             (e0 (drv/rocm-hip-event-create 0))
+             (e1 (drv/rocm-hip-event-create 0))
+             (b1-ok (if (and init-ok (fx= (car e0) 0) (fx= (car e1) 0))
+                      (let ((r (and (bench-fsm-loop dl dm 1 v mw stream 0 10)
+                                    (fx= (drv/rocm-hip-event-record (cdr e0) stream) 0)
+                                    (bench-fsm-loop dl dm 1 v mw stream 0 100))))
+                        (finish-event-bench "fsm_mask_fp16_b1" (cdr e0) (cdr e1) stream 100 r))
+                      (progn (destroy-ev-ok? (cdr e0)) (destroy-ev-ok? (cdr e1)) nil)))
+             (e2 (drv/rocm-hip-event-create 0))
+             (e3 (drv/rocm-hip-event-create 0))
+             (b8-ok (if (and b1-ok (fx= (car e2) 0) (fx= (car e3) 0))
+                      (let ((r (and (bench-fsm-loop dl dm 8 v mw stream 0 10)
+                                    (fx= (drv/rocm-hip-event-record (cdr e2) stream) 0)
+                                    (bench-fsm-loop dl dm 8 v mw stream 0 100))))
+                        (finish-event-bench "fsm_mask_fp16_b8" (cdr e2) (cdr e3) stream 100 r))
+                      (progn (destroy-ev-ok? (cdr e2)) (destroy-ev-ok? (cdr e3)) nil)))
+             (f0 (free-dev-ok? dl))
+             (f1 (free-dev-ok? dm)))
+        (and b8-ok f0 f1)))))
+
+;; Benchmarks Embed varlen FlashAttention (B=4, H=8, S=128, D=64) with deterministic initialization and cleanup checks.
+(def- bench-embed ((stream i64)) -> bool (!ffi !io)
+  (let* ((eb (fx* (fx* (fx* 512 8) 64) 2))
+         (dq (checked-dmalloc eb))
+         (dk (checked-dmalloc eb))
+         (dv (checked-dmalloc eb))
+         (do (checked-dmalloc eb))
+         (hc (drv/mem-alloc-zero 20))
+         (dc (checked-dmalloc 20))
+         (d-err-flag (checked-dmalloc 4))
+         (e0 (drv/rocm-hip-event-create 0))
+         (e1 (drv/rocm-hip-event-create 0)))
+    (if (or (fx= dq 0) (fx= dk 0) (fx= dv 0) (fx= do 0) (fx= hc 0) (fx= dc 0) (fx= d-err-flag 0)
+            (not (fx= (car e0) 0)) (not (fx= (car e1) 0)))
+      (progn (destroy-ev-ok? (cdr e0)) (destroy-ev-ok? (cdr e1))
+             (free-dev-ok? dq) (free-dev-ok? dk) (free-dev-ok? dv)
+             (free-dev-ok? do) (free-dev-ok? dc) (free-dev-ok? d-err-flag)
+             (drv/mem-free hc) nil)
+      (progn
+        (drv/mem-w32 hc 0 0) (drv/mem-w32 hc 4 128) (drv/mem-w32 hc 8 256)
+        (drv/mem-w32 hc 12 384) (drv/mem-w32 hc 16 512)
+        (let* ((init-ok (and (fx= (drv/rocm-hip-memset dq 63 eb) 0)
+                             (fx= (drv/rocm-hip-memset dk 63 eb) 0)
+                             (fx= (drv/rocm-hip-memset dv 63 eb) 0)
+                             (fx= (drv/rocm-hip-memset do 0 eb) 0)
+                             (fx= (drv/rocm-hip-memset d-err-flag 0 4) 0)
+                             (fx= (drv/rocm-hip-memcpy dc hc 20 (drv/HIP-MEMCPY-H2D)) 0)
+                             (fx= (drv/rocm-hip-device-sync) 0)))
+               (r (and init-ok
+                       (bench-embed-loop dq dk dv do dc d-err-flag stream 0 5)
+                       (fx= (drv/rocm-hip-event-record (cdr e0) stream) 0)
+                       (bench-embed-loop dq dk dv do dc d-err-flag stream 0 50)))
+               (ok (finish-event-bench "embed_flash_varlen_bf16" (cdr e0) (cdr e1) stream 50 r))
+               (f0 (free-dev-ok? dq))
+               (f1 (free-dev-ok? dk))
+               (f2 (free-dev-ok? dv))
+               (f3 (free-dev-ok? do))
+               (f4 (free-dev-ok? dc))
+               (f5 (free-dev-ok? d-err-flag)))
+          (drv/mem-free hc)
+          (and ok f0 f1 f2 f3 f4 f5))))))
+
+;; Benchmarks Serve BF16 GEMV (4096x4096) and GQA decode attention with deterministic init and cleanup checks.
+(def- bench-serve ((stream i64)) -> bool (!ffi !io)
+  (let* ((dx (checked-dmalloc 8192))
+         (dw (checked-dmalloc 33554432))
+         (dy (checked-dmalloc 8192))
+         (e0 (drv/rocm-hip-event-create 0))
+         (e1 (drv/rocm-hip-event-create 0))
+         (ok-gemv (if (and (not (fx= dx 0)) (not (fx= dw 0)) (not (fx= dy 0))
+                           (fx= (car e0) 0) (fx= (car e1) 0))
+                    (let ((r (and (fx= (drv/rocm-hip-memset dx 63 8192) 0)
+                                  (fx= (drv/rocm-hip-memset dw 63 33554432) 0)
+                                  (fx= (drv/rocm-hip-memset dy 0 8192) 0)
+                                  (fx= (drv/rocm-hip-device-sync) 0)
+                                  (bench-gemv-loop dx dw dy stream 0 10)
+                                  (fx= (drv/rocm-hip-event-record (cdr e0) stream) 0)
+                                  (bench-gemv-loop dx dw dy stream 0 100))))
+                      (finish-event-bench "serve_gemv_bf16_4096x4096" (cdr e0) (cdr e1) stream 100 r))
+                    (progn (destroy-ev-ok? (cdr e0)) (destroy-ev-ok? (cdr e1)) nil)))
+         (fg0 (free-dev-ok? dx))
+         (fg1 (free-dev-ok? dw))
+         (fg2 (free-dev-ok? dy)))
+    (if (not (and ok-gemv fg0 fg1 fg2))
+      nil
+      (let* ((dq (checked-dmalloc 8192))
+             (dk (checked-dmalloc 1048576))
+             (dv (checked-dmalloc 1048576))
+             (do (checked-dmalloc 8192))
+             (e2 (drv/rocm-hip-event-create 0))
+             (e3 (drv/rocm-hip-event-create 0))
+             (ok-dec (if (and (not (fx= dq 0)) (not (fx= dk 0)) (not (fx= dv 0)) (not (fx= do 0))
+                              (fx= (car e2) 0) (fx= (car e3) 0))
+                       (let ((r (and (fx= (drv/rocm-hip-memset dq 63 8192) 0)
+                                     (fx= (drv/rocm-hip-memset dk 63 1048576) 0)
+                                     (fx= (drv/rocm-hip-memset dv 63 1048576) 0)
+                                     (fx= (drv/rocm-hip-memset do 0 8192) 0)
+                                     (fx= (drv/rocm-hip-device-sync) 0)
+                                     (bench-decode-loop dq dk dv do stream 0 5)
+                                     (fx= (drv/rocm-hip-event-record (cdr e2) stream) 0)
+                                     (bench-decode-loop dq dk dv do stream 0 50))))
+                         (finish-event-bench "serve_decode_attn_bf16" (cdr e2) (cdr e3) stream 50 r))
+                       (progn (destroy-ev-ok? (cdr e2)) (destroy-ev-ok? (cdr e3)) nil)))
+             (fd0 (free-dev-ok? dq))
+             (fd1 (free-dev-ok? dk))
+             (fd2 (free-dev-ok? dv))
+             (fd3 (free-dev-ok? do)))
+        (and ok-dec fd0 fd1 fd2 fd3)))))
+
+;; Standalone CLI entrypoint: probes ROCm 7.0 + hipBLASLt, verifies 0-spill modules, runs Gate B and benchmarks.
+(def main () -> i64 (!io !ffi)
+  (let ((irc (drv/rocm-init-device! 0)))
+    (if (not (fx= irc (rabi/ROCM-OK)))
+      (progn (print (cat "[GATE_B] init=FAIL rc=" (str irc))) 1)
+      (let* ((arch (drv/rocm-dev-arch 0))
+             (ws (drv/rocm-dev-warp-size 0))
+             (rtv-p (drv/rocm-hip-runtime-version))
+             (rtp (drv/rocm-hiprtc-version))
+             (lt (drv/rocm-hlt-create))
+             (lt-h (cdr lt))
+             (ltv-p (if (and (fx= (car lt) 0) (not (fx= lt-h 0)))
+                      (drv/rocm-hlt-get-version lt-h)
+                      (cons -1 0)))
+             (lt-drc (if (and (fx= (car lt) 0) (not (fx= lt-h 0)))
+                       (drv/rocm-hlt-destroy lt-h)
+                       -1))
+             (lt-ok (and (fx= (car lt) 0) (not (fx= lt-h 0))
+                         (fx= (car ltv-p) 0)
+                         (rabi/rocm-hipblaslt-ver-ok? (cdr ltv-p))
+                         (fx= lt-drc 0)))
+             (sr (drv/rocm-hip-stream-create))
+             (stream (cdr sr)))
+        (if (or (not (fx= (car rtv-p) 0))
+                (not (rabi/rocm-hip-ver-ok? (cdr rtv-p)))
+                (not (fx= (car rtp) 0))
+                (not (rabi/rocm-hiprtc-ver-ok? (cadr rtp) (car (cddr rtp))))
+                (not lt-ok) (not (fx= (car sr) 0)) (fx= stream 0))
+          (progn (destroy-stream-ok? stream) (print "[GATE_B] probe_or_stream=FAIL") 1)
+          (progn
+            (print (cat "[PROBE] arch=" arch " warpSize=" (str ws)
+                        " hipRuntime=" (str (cdr rtv-p))
+                        " hipRTC=" (str (cadr rtp)) "." (str (car (cddr rtp)))
+                        " hipBLASLt=" (str (cdr ltv-p))))
+            (let* ((m0 (drv/rocm-ensure-module-loaded! 0 (drv/ROCM-MOD-TIER1) stream))
+                   (m1 (drv/rocm-ensure-module-loaded! 0 (drv/ROCM-MOD-FSM) stream))
+                   (m2 (drv/rocm-ensure-module-loaded! 0 (drv/ROCM-MOD-EMBED) stream))
+                   (m3 (drv/rocm-ensure-module-loaded! 0 (drv/ROCM-MOD-SERVE) stream))
+                   (mods-ok (and (fx= m0 0) (fx= m1 0) (fx= m2 0) (fx= m3 0))))
+              (print (cat "[GATE_B] zero_spill_compile=" (if mods-ok "PASS" "FAIL")))
+              (if (not mods-ok)
+                (progn (destroy-stream-ok? stream) 1)
+                (let* ((g1 (gate-b-tier1 stream))
+                       (g2 (gate-b-fsm stream))
+                       (g3 (gate-b-embed stream))
+                       (g4 (gate-b-serve-and-graph stream))
+                       (b-ok (and g1 g2 g3 g4
+                                  (bench-fsm stream)
+                                  (bench-embed stream)
+                                  (bench-serve stream)
+                                  (fx= (drv/rocm-hip-device-sync) 0)))
+                       (sd-ok (destroy-stream-ok? stream)))
+                  (if (and b-ok sd-ok) 0 1))))))))))
