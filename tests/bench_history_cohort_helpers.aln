@@ -756,6 +756,63 @@
                   (fx= (at rw4 0) 0) (fx= (at rw5 0) 0)
                   (fx= (at chk-w 0) 0))))))
 
+  ;; Tests W3-56: --record --cohort-bridge scopes monotonicity and writes strictly to perf_guard.jsonl.
+  (def- test-cohort-bridge-scoping ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
+    (let* ((bg-wl "{\"workloads\":{\"bench/perf_guard/mini_alien.aln\":\"1111\",\"bench/perf_guard/awfy/DeltaBlue.aln\":\"2222\"},\"profiles\":[{\"host\":\"AMD EPYC-Genoa\",\"metrics\":{\"compile.mini_o2_x64.insns\":1000}}]}")
+           (meta-a "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc1\"")
+           (meta-b "\"stage2_rss_mode\":\"3-core\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc2\"")
+           (meta-c "\"stage2_rss_mode\":\"3-core\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"tc3\"")
+           (dir (sh/path-join tmp "w31_cb_scoping"))
+           (_0 (init-pg-repo repo dir))
+           (_z (commit-pg-file repo dir "bench/perf_guard/budgets.json" bg-wl "2026-10-01T00:00:00Z" "commit-Z"))
+           (sha-z (git-head-sha repo dir))
+           (_a (commit-pg-file repo dir "notes.txt" "commit-A\n" "2026-10-02T00:00:00Z" "commit-A"))
+           (sha-a (git-head-sha repo dir))
+           (ra (rec-v2-opts repo dir bin (sh/path-join tmp "sc_a.json") meta-a
+                 "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":10000},{\"id\":\"size.compiler.bytes\",\"value\":2000000}]" nil))
+           (pg-path (sh/path-join dir "bench/history/perf_guard.jsonl"))
+           (c-path (sh/path-join dir "bench/history/core_compile.jsonl"))
+           (s-path (sh/path-join dir "bench/history/suites_summary.jsonl"))
+           (pg-at-a (or (sh/read-file-or pg-path "") ""))
+           (_b1 (write-rel dir "bench/results.json"
+                           "{\"compile\":{\"alien_pure\":{\"med_ms\":39.0,\"bin_bytes\":300000},\"alien_o2\":{\"med_ms\":79.0,\"bin_bytes\":310000},\"go\":{\"med_ms\":70.0}}}"))
+           (_b2 (write-rel dir "bench/awfy/results.json"
+                           "{\"schema\":\"alien-awfy-bench/2\",\"arch\":\"x86_64\",\"geomean_vs_alien\":{\"c\":1.50,\"cpp\":1.55,\"rust\":1.85,\"go\":2.2},\"benchmarks\":[{\"id\":\"Richards\",\"vs_c\":1.08}]}"))
+           (_b3 (run-in repo dir (list "git" "add" "bench/results.json" "bench/awfy/results.json")))
+           (_b4 (run-in repo dir (list "env" "GIT_COMMITTER_DATE=2026-10-03T00:00:00Z" "git" "commit" "-q" "--date=2026-10-03T00:00:00Z" "-m" "commit-B")))
+           (rb (run-in repo dir (list bin "--record" "--root" dir)))
+           (_rp (sh/write-atomic pg-path pg-at-a 420))
+           (c-before (cat (last-nonempty-line (split-lines (or (sh/read-file-or c-path "") "")) "") "\n"))
+           (s-before (cat (last-nonempty-line (split-lines (or (sh/read-file-or s-path "") "")) "") "\n"))
+           (_wc (sh/write-atomic c-path c-before 420))
+           (_ws (sh/write-atomic s-path s-before 420))
+           (_coa (run-in repo dir (list "git" "checkout" "-q" sha-a)))
+           (rbr (rec-v2-opts repo dir bin (sh/path-join tmp "sc_br.json") meta-b
+                  "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":20000},{\"id\":\"size.compiler.bytes\",\"value\":2400000}]" t))
+           (c-after (or (sh/read-file-or c-path "") ""))
+           (s-after (or (sh/read-file-or s-path "") ""))
+           (pg-after (or (sh/read-file-or pg-path "") ""))
+           (chk-br (run-in repo dir (list bin "--check" "--strict" "--root" dir "--json")))
+           (_coz (run-in repo dir (list "git" "checkout" "-q" sha-z)))
+           (rneg (rec-v2-opts repo dir bin (sh/path-join tmp "sc_neg.json") meta-c
+                   "[{\"id\":\"compile.mini_o2_x64.insns\",\"value\":21000},{\"id\":\"size.compiler.bytes\",\"value\":2450000}]" t))
+           (pg-neg (or (sh/read-file-or pg-path "") "")))
+      (->> fails
+        (chk "W3-56: --record --cohort-bridge scopes monotonicity & writes strictly to perf_guard.jsonl (succeeds when core/suites are newer; fails closed when ts < max-ts-p)"
+             (and (fx= (at ra 0) 0) (fx= (at rb 0) 0)
+                  (fx= (at _coa 0) 0)
+                  (fx= (at rbr 0) 0)
+                  (str-contains (at rbr 1) "appended=1 (core=0 suites=0 perf_guard=1)")
+                  (equal c-before c-after)
+                  (equal s-before s-after)
+                  (not (equal pg-at-a pg-after))
+                  (str-contains pg-after "\"source\":\"cohort_bridge\"")
+                  (fx= (at chk-br 0) 0)
+                  (fx= (at _coz 0) 0)
+                  (fx= (at rneg 0) 2)
+                  (str-contains (at rneg 2) "non-monotonic ts_utc")
+                  (equal pg-after pg-neg))))))
+
   ;; Tests all Wave 3.1 --cohort-bridge CLI guardrails, bridging semantics, and R2..R8 hardening invariants.
   (def test-cohort-bridge-cli ((repo str) (bin str) (tmp str) (fails (list str))) -> (list str) (!fs !exec !try)
     (->> fails
@@ -763,4 +820,5 @@
       (test-cohort-bridge-hardening repo bin tmp)
       (test-cohort-bridge-r3-seals repo bin tmp)
       (test-cohort-bridge-r4-seals repo bin tmp)
-      (test-cohort-bridge-r8-seals repo bin tmp))))
+      (test-cohort-bridge-r8-seals repo bin tmp)
+      (test-cohort-bridge-scoping repo bin tmp))))
