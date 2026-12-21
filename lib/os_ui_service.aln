@@ -42,8 +42,9 @@
   (import result :as res)
   (import os_ui_json_lite :as json)
   (import os_sys :as y)
-  (import os_consent :as con)
-  (import os_ui_svc :as svc)
+  (import os_consent_state :as con)
+  (import os_ui_svc_state :as svc)
+  (import os_ui_svc_ops :as svop)
 
   ;; Desktop service ABI version (Section 3.4).
   (def UI-SERVICE-VERSION () -> i64 1)
@@ -152,76 +153,56 @@
                                        (dom-id i64) (dom-gen i64) (max-surfaces i64)) -> (res/Result UiServiceState str)
     (os-ui-service-bind-endpoint sv endpoint-id new-incarnation dom-id dom-gen max-surfaces))
 
+  ;; Shared 14-field UiEndpointState updater eliminating duplicate constructor codegen.
+  (def- ep-upd ((ep UiEndpointState) (hwm i64) (rgen i64) (rm (map i64 UiRespRecord)) (ro (list i64)) (rb i64)
+                (cm (map i64 UiRespRecord)) (co (list i64)) (resm (map i64 UiRespRecord)) (nrh i64)) -> UiEndpointState
+    (make-uiendpointstate (uiendpointstate-endpoint-id ep) (uiendpointstate-incarnation ep)
+                          (uiendpointstate-dom-id ep) (uiendpointstate-dom-gen ep)
+                          hwm rgen (uiendpointstate-credit-limit ep) rm ro rb cm co resm nrh))
+
   ;; Bump an endpoint's reset generation (invalidates non-cursor deferred reads; cursor records exempt).
   (def os-ui-service-bump-reset-gen ((sv UiServiceState) (endpoint-id str)) -> UiServiceState
     (if (not (has (uiservicestate-endpoints sv) endpoint-id)) sv
       (let* ((ep (get (uiservicestate-endpoints sv) endpoint-id))
-             (ep1 (make-uiendpointstate
-                    (uiendpointstate-endpoint-id ep) (uiendpointstate-incarnation ep)
-                    (uiendpointstate-dom-id ep) (uiendpointstate-dom-gen ep) (uiendpointstate-hwm-req-id ep)
-                    (fx+ (uiendpointstate-reset-gen ep) 1) (uiendpointstate-credit-limit ep)
-                    (uiendpointstate-records ep) (uiendpointstate-record-order ep)
-                    (uiendpointstate-retained-bytes ep) (uiendpointstate-cursor-records ep)
-                    (uiendpointstate-cursor-order ep) (uiendpointstate-results ep)
-                    (uiendpointstate-next-res-handle ep))))
+             (ep1 (ep-upd ep (uiendpointstate-hwm-req-id ep) (fx+ (uiendpointstate-reset-gen ep) 1)
+                          (uiendpointstate-records ep) (uiendpointstate-record-order ep)
+                          (uiendpointstate-retained-bytes ep) (uiendpointstate-cursor-records ep)
+                          (uiendpointstate-cursor-order ep) (uiendpointstate-results ep)
+                          (uiendpointstate-next-res-handle ep))))
         (make-uiservicestate (uiservicestate-booted sv) (uiservicestate-kst sv)
                              (put (uiservicestate-endpoints sv) endpoint-id ep1)
                              (uiservicestate-dom-credits sv) (uiservicestate-host-counts sv)
                              (uiservicestate-host-window-ms sv) (uiservicestate-last-resp-id sv)))))
 
-  ;; Explicit frame for O(1)-stack iterative JSON payload conversion.
-  (data UiJsonFrame
-    (UjfList (rem (list any)) (acc (list any)))
-    (UjfMap (src (map str any)) (ks (list str)) (key str) (acc (map str any))))
+  ;; Convert list elements to a JSON vector in O(n) via single-pass reverse + rev-list-to-vec (bounded depth).
+  (def- list-to-jvec ((xs (list any)) (d i64) (acc (list any))) -> (vec any)
+    (if (null xs) (svc/rev-list-to-vec acc) (list-to-jvec (cdr xs) d (cons (val-to-json-d (car xs) d) acc))))
 
-  ;; Fill an affine !vec backward from reversed element list xs starting at idx.
-  (def- fill-rev-vec! ((xs (list any)) (idx i64) (out (!vec any))) -> (vec any)
-    (if (null xs)
-      out
-      (fill-rev-vec! (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+  ;; Convert map entries to a JSON map (bounded depth).
+  (def- map-to-jmap ((ks (list str)) (src (map str any)) (d i64) (acc (map str any))) -> (map str any)
+    (if (null ks) acc
+      (let ((k (car ks))) (map-to-jmap (cdr ks) src d (put acc k (val-to-json-d (get src k) d))))))
 
-  ;; Build a forward vector from a non-empty reversed list in O(1) stack without apply.
-  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
-    (let ((n (len xs)))
-      (fill-rev-vec! xs (fx- n 1) (vec-make n (car xs)))))
-
-  ;; Strictly self-tail-recursive O(1)-stack value converter behind val-to-json (mode 0 = enter, 1 = reduce).
-  (def- val-to-json-iter ((mode i64) (cur any) (stk (list UiJsonFrame))) -> any
+  ;; Convert arbitrary response value to JSON-compatible form matching os_ui_json_lite's exact 128-level
+  ;; container depth cap (never silently truncating delegated replies to null).
+  (def- val-to-json-d ((cur any) (d i64)) -> any
     (cond
-      ((fx= mode 0)
-       (cond
-         ((null cur) (val-to-json-iter 1 (json/json-null) stk))
-         ((eq cur t) (val-to-json-iter 1 (json/json-true) stk))
-         ((mapp cur)
-          (let ((ks (map-keys cur)))
-            (if (null ks)
-              (val-to-json-iter 1 (map) stk)
-              (val-to-json-iter 0 (get cur (car ks)) (cons (UjfMap cur (cdr ks) (car ks) (map)) stk)))))
-         ((pairp cur) (val-to-json-iter 0 (car cur) (cons (UjfList (cdr cur) nil) stk)))
-         ((vecp cur)
-          (let ((xs (y/os-vec-list cur)))
-            (if (null xs)
-              (val-to-json-iter 1 (vec) stk)
-              (val-to-json-iter 0 (car xs) (cons (UjfList (cdr xs) nil) stk)))))
-         (t (val-to-json-iter 1 cur stk))))
-      ((null stk) cur)
-      (t
-       (let ((rest (cdr stk)))
-         (match (car stk)
-           ((UjfList rem acc)
-            (let ((acc1 (cons cur acc)))
-              (if (null rem)
-                (val-to-json-iter 1 (rev-list-to-vec acc1) rest)
-                (val-to-json-iter 0 (car rem) (cons (UjfList (cdr rem) acc1) rest)))))
-           ((UjfMap src ks k acc)
-            (let ((acc1 (put acc k cur)))
-              (if (null ks)
-                (val-to-json-iter 1 acc1 rest)
-                (val-to-json-iter 0 (get src (car ks)) (cons (UjfMap src (cdr ks) (car ks) acc1) rest))))))))))
+      ((null cur) (json/json-null))
+      ((eq cur t) (json/json-true))
+      ((mapp cur)
+       (if (fx<= d 0) (error "json/stringify: nesting depth exceeds 128")
+         (map-to-jmap (map-keys cur) cur (fx- d 1) (map))))
+      ((pairp cur)
+       (if (fx<= d 0) (error "json/stringify: nesting depth exceeds 128")
+         (list-to-jvec cur (fx- d 1) nil)))
+      ((vecp cur)
+       (if (fx<= d 0) (error "json/stringify: nesting depth exceeds 128")
+         (list-to-jvec (y/os-vec-list cur) (fx- d 1) nil)))
+      (t cur)))
 
-  ;; Convert arbitrary value to JSON-compatible form in O(1) stack.
+  ;; Convert arbitrary response payload to JSON-compatible form (127 levels inside the 1-level response envelope).
   (def- val-to-json ((x any)) -> any
-    (val-to-json-iter 0 x nil))
+    (val-to-json-d x 127))
 
   ;; Build JSON string for a response envelope.
   (def- encode-resp ((req-id i64) (status str) (committed bool) (payload any)) -> str
@@ -281,7 +262,7 @@
         ((uiresprecord-is-cursor rec) t)
         ((not (fx= (uiresprecord-reset-gen rec) (uiendpointstate-reset-gen ep))) nil)
         ((fx= (uiresprecord-dep-kind rec) 1)
-         (let ((rp (svc/os-ui-svc-dispatch kst p "ui_consent_poll" (vec (uiresprecord-dep-handle rec)))))
+         (let ((rp (svop/os-ui-svc-dispatch kst p "ui_consent_poll" (vec (uiresprecord-dep-handle rec)))))
            (fx= (svc/uioutcome-kind (cdr rp)) (svc/UI-OUT-OK))))
         (t t))))
 
@@ -334,12 +315,9 @@
       (let* ((ev (evict-cursors (uiendpointstate-cursor-records ep) (uiendpointstate-cursor-order ep)))
              (cm (put (car ev) (uiresprecord-req-id rec) rec))
              (co (append (cdr ev) (list (uiresprecord-req-id rec)))))
-        (make-uiendpointstate
-          (uiendpointstate-endpoint-id ep) (uiendpointstate-incarnation ep)
-          (uiendpointstate-dom-id ep) (uiendpointstate-dom-gen ep) hwm (uiendpointstate-reset-gen ep)
-          (uiendpointstate-credit-limit ep) (uiendpointstate-records ep)
-          (uiendpointstate-record-order ep) (uiendpointstate-retained-bytes ep)
-          cm co (uiendpointstate-results ep) (uiendpointstate-next-res-handle ep)))
+        (ep-upd ep hwm (uiendpointstate-reset-gen ep) (uiendpointstate-records ep)
+                (uiendpointstate-record-order ep) (uiendpointstate-retained-bytes ep)
+                cm co (uiendpointstate-results ep) (uiendpointstate-next-res-handle ep)))
       (let* ((ev (evict-ep-records (uiendpointstate-records ep) (uiendpointstate-record-order ep)
                                    (uiendpointstate-retained-bytes ep) (uiendpointstate-results ep)
                                    (uiresprecord-byte-len rec)))
@@ -349,11 +327,24 @@
              (rh (uiresprecord-result-handle rec))
              (resm (if (fx> rh 0) (put (vec-ref ev 3) rh rec) (vec-ref ev 3)))
              (nrh (if (fx> rh 0) (fx+ rh 1) (uiendpointstate-next-res-handle ep))))
-        (make-uiendpointstate
-          (uiendpointstate-endpoint-id ep) (uiendpointstate-incarnation ep)
-          (uiendpointstate-dom-id ep) (uiendpointstate-dom-gen ep) hwm (uiendpointstate-reset-gen ep)
-          (uiendpointstate-credit-limit ep) rm ro rb
-          (uiendpointstate-cursor-records ep) (uiendpointstate-cursor-order ep) resm nrh))))
+        (ep-upd ep hwm (uiendpointstate-reset-gen ep) rm ro rb
+                (uiendpointstate-cursor-records ep) (uiendpointstate-cursor-order ep) resm nrh))))
+
+  ;; Build a clean (uncommitted) error UiExecOut with zero state mutation.
+  (def- clean-exec-err ((sv UiServiceState) (req-id i64) (code str)) -> UiExecOut
+    (make-uiexecout sv 0 t (encode-resp req-id code nil (map "code" code))))
+
+  ;; Commit a single non-minimal response record into endpoint ep0 and return its UiExecOut.
+  (def- commit-exec-rec ((sv-gap UiServiceState) (kst svc/UiKernelState) (ep0 UiEndpointState)
+                         (epid str) (req-id i64) (bdig str) (mid i64) (st-str str) (js str)
+                         (dk i64) (dh i64) (dcs1 (map str (vec i64))) (hcs1 (map str i64)) (hwin1 i64)) -> UiExecOut
+    (let* ((rec (make-uiresprecord req-id bdig mid st-str t js "" 0 "" nil dk dh
+                                   (svc/uikernelstate-display-epoch kst)
+                                   (uiendpointstate-reset-gen ep0) (len js)))
+           (ep2 (store-ep-record ep0 rec req-id))
+           (sv1 (make-uiservicestate t kst (put (uiservicestate-endpoints sv-gap) epid ep2)
+                                     dcs1 hcs1 hwin1 req-id)))
+      (make-uiexecout sv1 req-id nil js)))
 
   ;; Handle ui_result_read inside os_k_exec with permanent confinement gate and dependency preservation.
   (def- exec-result-read ((sv-gap UiServiceState) (kst0 svc/UiKernelState) (ep0 UiEndpointState)
@@ -361,14 +352,9 @@
                           (bdig str) (args (vec any))) -> UiExecOut
     (let ((epid (uienvelope-endpoint-id env)) (req-id (uienvelope-req-id env)) (mid (uienvelope-move-id env)))
       (if (not (svc/os-ui-svc-op-allowed-p (uiendpointstate-dom-id ep0) "ui_result_read"))
-        (let* ((js (encode-resp req-id "ERR_RIGHTS" t (map "code" "ERR_RIGHTS" "detail" "ui_result_read refused by confinement")))
-               (rec (make-uiresprecord req-id bdig mid "ERR_RIGHTS" t js "" 0 "" nil 0 0
-                                       (svc/uikernelstate-display-epoch kst0)
-                                       (uiendpointstate-reset-gen ep0) (len js)))
-               (ep2 (store-ep-record ep0 rec req-id))
-               (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
-                                         dcs1 hcs1 hwin1 req-id)))
-          (make-uiexecout sv1 req-id nil js))
+        (commit-exec-rec sv-gap kst0 ep0 epid req-id bdig mid "ERR_RIGHTS"
+                         (encode-resp req-id "ERR_RIGHTS" t (map "code" "ERR_RIGHTS" "detail" "ui_result_read refused by confinement"))
+                         0 0 dcs1 hcs1 hwin1)
         (let* ((rh (if (and (fx> (vec-len args) 0) (fixnump (vec-ref args 0))) (vec-ref args 0) 0))
                (has-r (has (uiendpointstate-results ep0) rh))
                (rrec (if has-r (get (uiendpointstate-results ep0) rh) nil))
@@ -376,14 +362,8 @@
                (st-str (if valid "OK" "ERR_STATE"))
                (dk (if (null rrec) 0 (uiresprecord-dep-kind rrec)))
                (dh (if (null rrec) 0 (uiresprecord-dep-handle rrec)))
-               (js (if valid (uiresprecord-result-json rrec) (canonical-err-state req-id)))
-               (rec (make-uiresprecord req-id bdig mid st-str t js "" 0 "" nil dk dh
-                                       (svc/uikernelstate-display-epoch kst0)
-                                       (uiendpointstate-reset-gen ep0) (len js)))
-               (ep2 (store-ep-record ep0 rec req-id))
-               (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
-                                         dcs1 hcs1 hwin1 req-id)))
-          (make-uiexecout sv1 req-id nil js)))))
+               (js (if valid (uiresprecord-result-json rrec) (canonical-err-state req-id))))
+          (commit-exec-rec sv-gap kst0 ep0 epid req-id bdig mid st-str js dk dh dcs1 hcs1 hwin1)))))
 
   ;; os_k_exec: runs scheduling-gap prelude FIRST, authenticates endpoint & principal BEFORE hashing,
   ;; enforces UI-HOST-MAX-HZ on ep == "host" and per-domain-instance credit BEFORE JSON parse,
@@ -392,10 +372,10 @@
     (let ((kst-raw (uiservicestate-kst sv)))
       (cond
         ((or (not (uiservicestate-booted sv)) (null kst-raw))
-         (make-uiexecout sv 0 t (encode-resp (uienvelope-req-id env) "ERR_STATE" nil (map "code" "ERR_STATE"))))
+         (clean-exec-err sv (uienvelope-req-id env) "ERR_STATE"))
         (t
          ;; Scheduling-gap prelude commits BEFORE rollback snapshot of any request (even clean failures!).
-         (let* ((gp (svc/os-ui-svc-check-watchdog-gap kst-raw (svc/uikernelstate-now-ms kst-raw)
+         (let* ((gp (svop/os-ui-svc-check-watchdog-gap kst-raw (svc/uikernelstate-now-ms kst-raw)
                                                       (svc/uikernelstate-wall-ms kst-raw) 1000))
                 (kst0 (car gp))
                 (sv-gap (os-ui-service-update-kst sv kst0))
@@ -404,15 +384,15 @@
                 (body (uienvelope-body env))
                 (mid (uienvelope-move-id env)))
            (if (not (has (uiservicestate-endpoints sv-gap) epid))
-             (make-uiexecout sv-gap 0 t (encode-resp req-id "ERR_PRINCIPAL" nil (map "code" "ERR_PRINCIPAL")))
+             (clean-exec-err sv-gap req-id "ERR_PRINCIPAL")
              (let ((ep0 (get (uiservicestate-endpoints sv-gap) epid)))
                (cond
                  ;; Authenticate incarnation, principal<->endpoint binding and size BEFORE hashing!
                  ((or (not (fx= (uiendpointstate-incarnation ep0) (uienvelope-incarnation env)))
                       (not (principal-matches-ep-p kst0 ep0 (uienvelope-principal env))))
-                  (make-uiexecout sv-gap 0 t (encode-resp req-id "ERR_PRINCIPAL" nil (map "code" "ERR_PRINCIPAL"))))
+                  (clean-exec-err sv-gap req-id "ERR_PRINCIPAL"))
                  ((or (fx< req-id 1) (fx> (len body) (UI-MAX-REQ-BYTES)))
-                  (make-uiexecout sv-gap 0 t (encode-resp req-id "ERR_ARG" nil (map "code" "ERR_ARG"))))
+                  (clean-exec-err sv-gap req-id "ERR_ARG"))
                  (t
                   (let* ((now (svc/uikernelstate-now-ms kst0))
                          (hr (debit-host-rate (uiservicestate-host-counts sv-gap)
@@ -421,7 +401,7 @@
                                (cons (vec-ref hr 0) (uiservicestate-dom-credits sv-gap))
                                (debit-dom-credit (uiservicestate-dom-credits sv-gap) ep0 now))))
                     (if (not (car dc))
-                      (make-uiexecout sv-gap 0 t (encode-resp req-id "ERR_LIMIT" nil (map "code" "ERR_LIMIT")))
+                      (clean-exec-err sv-gap req-id "ERR_LIMIT")
                       (let ((dcs1 (cdr dc)) (hcs1 (vec-ref hr 1)) (hwin1 (vec-ref hr 2)) (bdig (sha256 body)))
                         (if (fx<= req-id (uiendpointstate-hwm-req-id ep0))
                           ;; Replay path (credit debited above so replay spam is bounded; Codex #18).
@@ -439,19 +419,14 @@
                           (let* ((jp (json/parse-unique-capped body 16)))
                             (if (or (null (car jp)) (not (mapp (cdr jp))) (not (has (cdr jp) "op"))
                                     (not (stringp (get (cdr jp) "op"))))
-                              (let* ((js (encode-resp req-id "ERR_ARG" t (map "code" "ERR_ARG" "detail" "malformed request JSON")))
-                                     (rec (make-uiresprecord req-id bdig mid "ERR_ARG" t js "" 0 "" nil 0 0
-                                                             (svc/uikernelstate-display-epoch kst0)
-                                                             (uiendpointstate-reset-gen ep0) (len js)))
-                                     (ep2 (store-ep-record ep0 rec req-id))
-                                     (sv1 (make-uiservicestate t kst0 (put (uiservicestate-endpoints sv-gap) epid ep2)
-                                                               dcs1 hcs1 hwin1 req-id)))
-                                (make-uiexecout sv1 req-id nil js))
+                              (commit-exec-rec sv-gap kst0 ep0 epid req-id bdig mid "ERR_ARG"
+                                               (encode-resp req-id "ERR_ARG" t (map "code" "ERR_ARG" "detail" "malformed request JSON"))
+                                               0 0 dcs1 hcs1 hwin1)
                               (let* ((obj (cdr jp)) (op (get obj "op")) (args (parse-args obj)))
                                 (if (equal op "ui_result_read")
                                   (exec-result-read sv-gap kst0 ep0 env dcs1 hcs1 hwin1 bdig args)
                                   ;; Ordinary call: post-debit failures are ALWAYS committed denials (Opus M6b/Neon #5)!
-                                  (let* ((dr (svc/os-ui-svc-dispatch kst0 (uienvelope-principal env) op args))
+                                  (let* ((dr (svop/os-ui-svc-dispatch kst0 (uienvelope-principal env) op args))
                                          (kst1 (car dr)) (out (cdr dr))
                                          (is-clean (fx= (svc/uioutcome-kind out) (svc/UI-OUT-ERR-CLEAN)))
                                          (is-cur (equal op "ui_input_recv"))
