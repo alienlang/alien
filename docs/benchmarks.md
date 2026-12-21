@@ -1641,7 +1641,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 #### Static Verification-Surface Audit (`bench/mini_alien.*`, All 7 Languages)
 
 - **Total LOC / Functions:**
-  - **Alien:** **1,318 / 79**
+  - **Alien:** **1,414 / 81**
   - **Erlang/OTP:** 1,642 / 83
   - **Python:** 1,641 / 95
   - **Rust:** 2,458 / 44
@@ -1721,7 +1721,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
   - **Node.js:** no
   - **C11:** no
 - **Direct 1-to-1 Lean 4 extraction:**
-  - **Alien:** **YES (`3.81 ms`)**
+  - **Alien:** **YES (`8.07 ms`)**
   - **Erlang/OTP:** no
   - **Python:** no
   - **Rust:** no *(Charon/Aeneas)*
@@ -1734,7 +1734,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 #### Live Lean 4.36.0 Kernel Proof Comparison (7/7 Universal Theorems)
 
 - **Mechanical AST -> Lean 4 extraction:**
-  - **Alien:** **3.81 ms** *(2,125 LOC auto)*
+  - **Alien:** **8.07 ms** *(2,430 LOC auto)*
   - **C11 Machine Model:** manual
   - **Ratio (C11 / Alien):** automated
 - **Handwritten Lean 4 proof/model LOC:**
@@ -1742,9 +1742,9 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
   - **C11 Machine Model:** 524 LOC *(433 code LOC)*
   - **Ratio (C11 / Alien):** **5.09x** *(5.62x code)*
 - **Total Lean LOC (auto + handwritten):**
-  - **Alien:** 2,228 LOC
+  - **Alien:** 2,533 LOC
   - **C11 Machine Model:** 524 LOC
-  - **Ratio (C11 / Alien):** 0.24x
+  - **Ratio (C11 / Alien):** 0.21x
 - **Side-condition hypotheses (7 thms):**
   - **Alien:** **1** *(`k1 != k2` only)*
   - **C11 Machine Model:** 53 *(ptr/alias/frame/UB)*
@@ -1754,7 +1754,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
   - **C11 Machine Model:** 7/7 PASS (`0 sorry`)
   - **Ratio (C11 / Alien):** exact parity
 
-In addition to the 7 benchmark theorems, `make verify` kernel-checks **512 formal theorems** across 6 compiler/security/GC/actor/macro suites (including **53/53** certified E-graph optimizer laws) with **0 `sorry`** and **0 `sorryAx`**.
+In addition to the 7 benchmark theorems, `make verify` kernel-checks **518 formal theorems** across 6 compiler/security/GC/actor/macro suites (including **53/53** certified E-graph optimizer laws) with **0 `sorry`** and **0 `sorryAx`**.
 <!-- BENCH:VERIF_TABLE:END -->
 
 </details>

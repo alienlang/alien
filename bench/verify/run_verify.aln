@@ -5341,28 +5341,140 @@
       (let ((v (rv-parse-nat-auto (sub str i ed))))
         (if (null v) nil (cons v ed))))))
 
-;; Return the comment-stripped source of the portable runtime's `rt_build_seccomp_bpf` routine (up to the next
-;; `(routine ` form), or nil when it is missing.
+;; Scan a double-quoted string literal starting right after the opening '"' at pos, skipping \" escapes.
+;; Returns the byte index right after the closing '"', or n if unterminated.
+(def rv-bpf-scan-str (text pos n)
+  (cond
+    ((fx>= pos n) n)
+    ((fx= (byte text pos) 92) (rv-bpf-scan-str text (fx+ pos 2) n))
+    ((fx= (byte text pos) 34) (fx+ pos 1))
+    (t (rv-bpf-scan-str text (fx+ pos 1) n))))
+
+;; Single-pass O(n) string-escape decoder (`\\`, `\"`, `\n`, `\t`, `\r`) for compacted `(parse-s ...)` payloads.
+(def rv-unescape-str-loop (s span pos n acc)
+  (cond
+    ((fx>= pos n)
+     (bytes-concat (reverse (if (fx> pos span) (cons (sub s span pos) acc) acc))))
+    ((not (fx= (byte s pos) 92))
+     (rv-unescape-str-loop s span (fx+ pos 1) n acc))
+    (t
+     (let ((acc1 (if (fx> pos span) (cons (sub s span pos) acc) acc)))
+       (if (fx>= (fx+ pos 1) n)
+         (bytes-concat (reverse (cons "\\" acc1)))
+         (let* ((nx (byte s (fx+ pos 1)))
+                (ch (cond
+                      ((fx= nx 92) "\\")
+                      ((fx= nx 34) "\"")
+                      ((fx= nx 110) "\n")
+                      ((fx= nx 116) "\t")
+                      ((fx= nx 114) "\r")
+                      (t (sub s (fx+ pos 1) (fx+ pos 2))))))
+           (rv-unescape-str-loop s (fx+ pos 2) (fx+ pos 2) n (cons ch acc1))))))))
+
+;; Decode Lisp string escapes in s in a single pass.
+(def rv-unescape-str (s)
+  (rv-unescape-str-loop s 0 0 (len s) nil))
+
+;; Return the comment-stripped source of the portable runtime's `rt_build_seccomp_bpf` routine (either plain
+;; `(routine "rt_build_seccomp_bpf" ...)` or compacted `(parse-s ... "(routine\"rt_build_seccomp_bpf\"...")`), or nil.
 (def rv-rt-bpf-routine-text (code)
   (let ((st (string-find code "(routine \"rt_build_seccomp_bpf\"" 0)))
-    (if (fx< st 0)
-      nil
+    (if (fx>= st 0)
       (let ((nx (string-find code "(routine " (fx+ st 9))))
-        (sub code st (if (fx< nx 0) (len code) nx))))))
+        (sub code st (if (fx< nx 0) (len code) nx)))
+      (let ((ps (string-find code "(routine\\\"rt_build_seccomp_bpf\\\"" 0)))
+        (if (fx< ps 0)
+          nil
+          (let* ((n (len code))
+                 (ed (rv-bpf-scan-str code ps n))
+                 (raw-end (if (and (fx> ed ps) (fx= (byte code (fx- ed 1)) 34)) (fx- ed 1) ed)))
+            (rv-unescape-str (sub code ps raw-end))))))))
 
-;; Split routine text into paren and word tokens.
+;; Scan one bare BPF token starting at pos up to whitespace, '(', ')', or '"'.
+(def rv-bpf-scan-word (text pos n)
+  (if (fx>= pos n)
+    n
+    (let ((c (byte text pos)))
+      (if (or (rv-ws-p c) (fx= c 40) (fx= c 41) (fx= c 34))
+        pos
+        (rv-bpf-scan-word text (fx+ pos 1) n)))))
+
+;; Single-pass tokenizer for BPF routine text that keeps "..." string literals intact as single tokens.
+(def rv-bpf-tok-scan (text pos n acc)
+  (let ((p (rv-skip-ws text pos n)))
+    (if (fx>= p n)
+      (reverse acc)
+      (let ((c (byte text p)))
+        (cond
+          ((fx= c 40) (rv-bpf-tok-scan text (fx+ p 1) n (cons "(" acc)))
+          ((fx= c 41) (rv-bpf-tok-scan text (fx+ p 1) n (cons ")" acc)))
+          ((fx= c 34)
+           (let ((ed (rv-bpf-scan-str text (fx+ p 1) n)))
+             (rv-bpf-tok-scan text ed n (cons (sub text p ed) acc))))
+          (t
+           (let ((ed (rv-bpf-scan-word text p n)))
+             (rv-bpf-tok-scan text ed n (cons (sub text p ed) acc)))))))))
+
+;; Split routine text into paren, intact quoted-string, and word tokens.
 (def rv-bpf-tokens (text)
-  (s/split-ws (s/replace-all (s/replace-all text "(" " ( ") ")" " ) ")))
+  (rv-bpf-tok-scan text 0 (len text) nil))
 
-;; Collect the x86-64 arm of every `(NAME i64 (if a64 A64 X64))` binding into name -> value.
+;; Drop up to n tokens from the front of toks.
+(def rv-bpf-drop-toks (toks n)
+  (if (or (fx<= n 0) (null toks)) toks (rv-bpf-drop-toks (cdr toks) (fx- n 1))))
+
+;; Skip one balanced parenthesized token sequence starting at "(" and return the tokens right after its matching ")".
+(def rv-bpf-skip-sexp (toks depth)
+  (cond
+    ((null toks) nil)
+    ((equal (car toks) "(") (rv-bpf-skip-sexp (cdr toks) (fx+ depth 1)))
+    ((equal (car toks) ")")
+     (if (fx<= depth 1) (cdr toks) (rv-bpf-skip-sexp (cdr toks) (fx- depth 1))))
+    (t (rv-bpf-skip-sexp (cdr toks) depth))))
+
+;; Scan inside a compacted `($x2 NAME (if a64 A64 X64) ...)` binding form up to its closing ")".
+;; Returns `(cons env rest-toks)`.
+(def rv-bpf-x64-scan-x2 (toks env)
+  (cond
+    ((null toks) (cons env nil))
+    ((equal (car toks) ")") (cons env (cdr toks)))
+    ((equal (car toks) "(") (rv-bpf-x64-scan-x2 (rv-bpf-skip-sexp toks 0) env))
+    ((and (equal (nth 1 toks) "(") (equal (nth 2 toks) "if")
+          (equal (nth 3 toks) "a64") (equal (nth 6 toks) ")"))
+     (let ((v (rv-parse-nat-auto (nth 5 toks))))
+       (rv-bpf-x64-scan-x2 (rv-bpf-drop-toks toks 7) (if (null v) env (put env (car toks) v)))))
+    (t (rv-bpf-x64-scan-x2 (cdr toks) env))))
+
+;; Scan inside a `(let (...) ...)` or `(let* (...) ...)` binding list up to its closing ")".
+;; Returns `(cons env rest-toks)`.
+(def rv-bpf-x64-scan-let-list (toks env)
+  (cond
+    ((null toks) (cons env nil))
+    ((equal (car toks) ")") (cons env (cdr toks)))
+    ((equal (car toks) "(")
+     (cond
+       ((equal (nth 1 toks) "$x2")
+        (let ((r (rv-bpf-x64-scan-x2 (cddr toks) env)))
+          (rv-bpf-x64-scan-let-list (cdr r) (car r))))
+       ((and (not (equal (nth 1 toks) "(")) (not (equal (nth 1 toks) ")"))
+             (equal (nth 2 toks) "i64") (equal (nth 3 toks) "(") (equal (nth 4 toks) "if")
+             (equal (nth 5 toks) "a64") (equal (nth 8 toks) ")") (equal (nth 9 toks) ")"))
+        (let ((v (rv-parse-nat-auto (nth 7 toks))))
+          (rv-bpf-x64-scan-let-list (rv-bpf-skip-sexp toks 0)
+            (if (null v) env (put env (nth 1 toks) v)))))
+       (t (rv-bpf-x64-scan-let-list (rv-bpf-skip-sexp toks 0) env))))
+    (t (rv-bpf-x64-scan-let-list (cdr toks) env))))
+
+;; Collect the x86-64 arm of `(NAME i64 (if a64 A64 X64))` and `($x2 ... NAME (if a64 A64 X64) ...)` bindings
+;; strictly inside `let` / `let*` binding lists (never from expression bodies).
 (def rv-bpf-x64-bindings (toks env)
   (cond
     ((null toks) env)
-    ((and (equal (car toks) "(") (pairp (cdr toks)) (pairp (cddr toks))
-          (equal (nth 2 toks) "i64") (equal (nth 3 toks) "(") (equal (nth 4 toks) "if")
-          (equal (nth 5 toks) "a64") (equal (nth 8 toks) ")"))
-     (let ((v (rv-parse-nat-auto (nth 7 toks))))
-       (rv-bpf-x64-bindings (cdr toks) (if (null v) env (put env (nth 1 toks) v)))))
+    ((and (equal (car toks) "(")
+          (or (equal (nth 1 toks) "let") (equal (nth 1 toks) "let*"))
+          (equal (nth 2 toks) "("))
+     (let ((r (rv-bpf-x64-scan-let-list (cdr (cddr toks)) env)))
+       (rv-bpf-x64-bindings (cdr r) (car r))))
     (t (rv-bpf-x64-bindings (cdr toks) env))))
 
 ;; Resolve one emitted BPF operand: a numeric literal or an x86-64-bound variable (nil when unresolvable).
@@ -5544,27 +5656,67 @@
     (if (fx< hit 0)
       -1
       (let ((after (fx+ hit nl)))
-        (if (and (fx< after n) (rv-ws-p (byte code after)))
+        (if (and (fx< after n) (or (rv-ws-p (byte code after)) (fx= (byte code after) 40)))
           hit
           (rv-find-def-header code (fx+ hit 1) n needle nl))))))
 
-;; Extract a `(def <fn-name> ...)` block up to the next `\n(def ` boundary, or nil if absent.
-(def rv-extract-def-block (code fn-name)
-  (let* ((needle (cat "(def " fn-name))
-         (st (rv-find-def-header code 0 (len code) needle (len needle))))
-    (if (fx< st 0)
-      nil
-      (let ((nx (string-find code "\n(def " (fx+ st (len needle)))))
-        (if (fx< nx 0) (sub code st (len code)) (sub code st nx))))))
+;; Return t iff byte c starts a token boundary before a `|...|` bar-quoted symbol (matching `parse-lisp`).
+(def rv-bar-delim-p (c)
+  (or (rv-ws-p c) (fx= c 40) (fx= c 41) (fx= c 34) (fx= c 59) (fx= c 39) (fx= c 96) (fx= c 44)))
 
-;; Extract the single line containing `(def <fn-name><ws>`, or nil if absent.
-(def rv-extract-def-line (code fn-name)
-  (let* ((needle (cat "(def " fn-name))
-         (st (rv-find-def-header code 0 (len code) needle (len needle))))
+;; Scan from pos inside an open S-expression (depth >= 1) to the byte index right after its matching ")".
+;; Handles normal "..." strings (in-str=1), escaped embedded \"...\" strings (in-str=2), |...| bar-quoted symbols
+;; when tok-start is true (in-str=3, matching `parse-lisp` including adjacent `|a||)|` and `,@|)|`), and ";" comments.
+;; Returns -1 when unbalanced or truncated.
+(def rv-scan-balanced-sexp-end (code pos n depth in-str tok-start)
+  (if (fx>= pos n)
+    -1
+    (let ((c (byte code pos)))
+      (cond
+        ((fx= in-str 1)
+         (cond
+           ((fx= c 92) (rv-scan-balanced-sexp-end code (fx+ pos 2) n depth 1 nil))
+           ((fx= c 34) (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 0 t))
+           (t (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 1 nil))))
+        ((fx= in-str 2)
+         (cond
+           ((and (fx= c 92) (fx< (fx+ pos 1) n) (fx= (byte code (fx+ pos 1)) 34))
+            (rv-scan-balanced-sexp-end code (fx+ pos 2) n depth 0 t))
+           ((fx= c 92) (rv-scan-balanced-sexp-end code (fx+ pos 2) n depth 2 nil))
+           ((fx= c 34) -1)
+           (t (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 2 nil))))
+        ((fx= in-str 3)
+         (cond
+           ((fx= c 92) (rv-scan-balanced-sexp-end code (fx+ pos 2) n depth 3 nil))
+           ((fx= c 124) (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 0 t))
+           (t (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 3 nil))))
+        ((fx= c 59)
+         (let ((nl (bytes-find-byte code (fx+ pos 1) 10)))
+           (if (fx< nl 0) -1 (rv-scan-balanced-sexp-end code (fx+ nl 1) n depth 0 t))))
+        ((fx= c 34) (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 1 nil))
+        ((and (fx= c 124) tok-start)
+         (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 3 nil))
+        ((and (fx= c 92) (fx< (fx+ pos 1) n) (fx= (byte code (fx+ pos 1)) 34))
+         (rv-scan-balanced-sexp-end code (fx+ pos 2) n depth 2 nil))
+        ((fx= c 40) (rv-scan-balanced-sexp-end code (fx+ pos 1) n (fx+ depth 1) 0 t))
+        ((fx= c 41)
+         (if (fx= depth 1)
+           (fx+ pos 1)
+           (rv-scan-balanced-sexp-end code (fx+ pos 1) n (fx- depth 1) 0 t)))
+        ((and (fx= c 44) (fx< (fx+ pos 1) n) (fx= (byte code (fx+ pos 1)) 64))
+         (rv-scan-balanced-sexp-end code (fx+ pos 2) n depth 0 t))
+        (t (rv-scan-balanced-sexp-end code (fx+ pos 1) n depth 0 (rv-bar-delim-p c)))))))
+
+;; Extract the exact balanced S-expression `(def <fn-name> ...)` or `(def- <fn-name> ...)`, or nil if absent/unbalanced.
+(def rv-extract-def-block (code fn-name)
+  (let* ((n1 (cat "(def " fn-name))
+         (s1 (rv-find-def-header code 0 (len code) n1 (len n1)))
+         (n2 (cat "(def- " fn-name))
+         (st (if (fx>= s1 0) s1 (rv-find-def-header code 0 (len code) n2 (len n2)))))
     (if (fx< st 0)
       nil
-      (let ((nl (bytes-find-byte code st 10)))
-        (if (fx< nl 0) (sub code st (len code)) (sub code st nl))))))
+      (let ((ed (rv-scan-balanced-sexp-end code (fx+ st 1) (len code) 1 0 t)))
+        (if (fx< ed 0) nil (sub code st ed))))))
 
 ;; Verify that every required substring in reqs occurs inside code, returning nil on success or first missing token.
 (def rv-first-missing-substr (code reqs)
@@ -5610,7 +5762,8 @@
               (cmap (rv-extract-lean-nat-consts (s/split-lines macro-proofs-stripped) (map)))
               (parse-mg (rv-extract-def-block comp-mod-code "xa-umac-parse-mg-id-loop"))
               (max-mg (rv-extract-def-block comp-mod-code "xa-umac-max-mg-loop"))
-              (chk-out (rv-extract-def-line comp-mod-code "__xam_chk_out_l"))
+              (max-mg-spine (rv-extract-def-block comp-mod-code "xa-umac-max-mg-spine"))
+              (chk-out (rv-extract-def-block comp-mod-code "__xam_chk_out_l"))
               (miss-cm (rv-first-missing-substr comp-mod-code
                          (list "(def xa-umac-xam-pre-digits-p "
                                "(def xa-xao-macro-prelude-srcs "
@@ -5635,7 +5788,12 @@
             (cons 'err "Live macro parity gate: missing (fx>= (car tot) 200000) expansion cap in src/xa_comp_mod*.aln!"))
            ((or (null parse-mg) (s/contains parse-mg "100000000000000"))
             (cons 'err "Live macro parity gate: xa-umac-parse-mg-id-loop still has 10^14 cutoff (diverges from Lean unbounded Nat)!"))
-           ((or (null max-mg) (not (s/contains max-mg "(vecp x)")))
+           ((or (null max-mg)
+                (not (or (s/contains max-mg "(vecp x)")
+                         (and (s/contains max-mg "xa-umac-max-mg-spine")
+                              (not (null max-mg-spine))
+                              (s/contains max-mg-spine "(vecp x)")
+                              (s/contains max-mg-spine "(vecp a)")))))
             (cons 'err "Live macro parity gate: xa-umac-max-mg-loop missing (vecp x) scanning!"))
            ((or (null chk-out) (not (s/contains chk-out "(vecp x)")) (not (s/contains chk-out "__xam_push_vec")))
             (cons 'err "Live macro parity gate: __xam_chk_out_l missing (vecp x) / __xam_push_vec scanning!"))
@@ -5790,6 +5948,62 @@
                        (str (at r-p8 1)) "):\n" (at r-p8 2) (at r-p8 3))))
       (t (cons 'ok t)))))
 
+;; Return t iff byte c is allowed inside a validator summary item (`[A-Za-z0-9_.,:=()+-]`).
+(def rv-ir-val-char-p (c)
+  (or (rv-word-p c) (fx= c 45) (fx= c 43) (fx= c 61) (fx= c 40) (fx= c 41)
+      (fx= c 46) (fx= c 44) (fx= c 58)))
+
+;; Scan one validator summary item verifying allowed chars, balanced '('/ ')' depth, and a non-empty key before
+;; and non-empty value after the final top-level '=' (rejecting "alloc-cases=", "=PASS", "==x", "scaling(x=0ms=PASS").
+(def rv-ir-val-item-scan (s i n depth last-eq)
+  (if (fx>= i n)
+    (and (fx= depth 0)
+         (fx> last-eq 0)
+         (fx< (fx+ last-eq 1) n)
+         (not (fx= (byte s 0) 61))
+         (not (fx= (byte s (fx- last-eq 1)) 61)))
+    (let ((c (byte s i)))
+      (cond
+        ((not (rv-ir-val-char-p c)) nil)
+        ((fx= c 40) (rv-ir-val-item-scan s (fx+ i 1) n (fx+ depth 1) last-eq))
+        ((fx= c 41) (if (fx<= depth 0) nil (rv-ir-val-item-scan s (fx+ i 1) n (fx- depth 1) last-eq)))
+        ((and (fx= c 61) (fx= depth 0)) (rv-ir-val-item-scan s (fx+ i 1) n depth i))
+        (t (rv-ir-val-item-scan s (fx+ i 1) n depth last-eq))))))
+
+;; Return t iff toks alternates non-empty balanced `key=val` validator items separated by literal "+" tokens.
+(def rv-ir-val-items-ok-p (toks expect-plus)
+  (if (null toks)
+    expect-plus
+    (let ((tok (car toks)))
+      (cond
+        (expect-plus
+         (if (and (equal tok "+") (not (null (cdr toks))))
+           (rv-ir-val-items-ok-p (cdr toks) nil)
+           nil))
+        ((and (fx> (len tok) 2) (rv-ir-val-item-scan tok 0 (len tok) 0 -1))
+         (rv-ir-val-items-ok-p (cdr toks) t))
+        (t nil)))))
+
+;; Strictly validate the optional `; validators PASS: <item> + <item> ...` suffix on an IR-VERIFY PASS line.
+;; Rejects empty bodies, chained ";" clauses, malformed items, or any FAIL/ERROR/SKIP/contradictory token.
+(def rv-ir-validators-suffix-ok-p (sfx)
+  (if (not (s/starts-with sfx "; validators PASS: "))
+    nil
+    (let* ((body (s/trim (sub sfx 19 (len sfx))))
+           (low (string-downcase body)))
+      (and (fx> (len body) 0)
+           (not (s/contains body ";"))
+           (not (s/contains low "fail"))
+           (not (s/contains low "error"))
+           (not (s/contains low "skip"))
+           (not (s/contains low "abort"))
+           (not (s/contains low "panic"))
+           (not (s/contains low "mismatch"))
+           (not (s/contains low "false"))
+           (not (s/contains low "invalid"))
+           (not (s/contains low "reject"))
+           (rv-ir-val-items-ok-p (s/split-ws body) nil)))))
+
 ;; Parse a strict IR-VERIFY PASS summary line matching IR_VERIFY_RE.
 ;; Returns #(summary neg-pass neg-tot sz-cnt skipped-p eg-pass eg-tot skip-reason) or nil.
 (def rv-parse-ir-verify-line (ln)
@@ -5831,9 +6045,12 @@
                                              (tail (sub tr es n)))
                                         (cond
                                           ((and (s/starts-with tail "SKIPPED(")
-                                                (s/ends-with tail ")")
-                                                (fx> (len tail) 9))
-                                           (vec tr neg-p neg-t sz-c t 0 0 (sub tail 8 (fx- (len tail) 1))))
+                                                (let ((rp (bytes-find-byte tail 8 41)))
+                                                  (and (fx> rp 8)
+                                                       (or (fx= (fx+ rp 1) (len tail))
+                                                           (rv-ir-validators-suffix-ok-p (sub tail (fx+ rp 1) (len tail)))))))
+                                           (let ((rp (bytes-find-byte tail 8 41)))
+                                             (vec tr neg-p neg-t sz-c t 0 0 (sub tail 8 rp))))
                                           (t
                                            (let* ((tn (len tail))
                                                   (e1 (rv-scan-digits tail 0 tn)))
@@ -5841,9 +6058,13 @@
                                                nil
                                                (let ((e2 (rv-scan-digits tail (fx+ e1 1) tn)))
                                                  (if (and (fx> e2 (fx+ e1 1))
-                                                          (or (equal (sub tail e2 tn) " exact_match=100%")
-                                                              ;; ir-verify 9b45c5893+ appends its strict ELF-to-MIR binding verdict.
-                                                              (equal (sub tail e2 tn) " exact_match=100% elf_mir_binding=OK")))
+                                                          (let ((rem (sub tail e2 tn)))
+                                                            (or (equal rem " exact_match=100%")
+                                                                ;; ir-verify 9b45c5893+ appends its strict ELF-to-MIR binding verdict
+                                                                ;; and optionally its "; validators PASS: ..." summary.
+                                                                (equal rem " exact_match=100% elf_mir_binding=OK")
+                                                                (and (s/starts-with rem " exact_match=100% elf_mir_binding=OK; ")
+                                                                     (rv-ir-validators-suffix-ok-p (sub rem 36 (len rem)))))))
                                                    (vec tr neg-p neg-t sz-c nil
                                                         (s/parse-uint (sub tail 0 e1))
                                                         (s/parse-uint (sub tail (fx+ e1 1) e2))
@@ -6489,6 +6710,86 @@
                "static gate must reject declaring into the reserved _ContractCheck namespace"))
          (ok (rv-st-check ok (and (eq (car cc-def) 'err) (s/contains (cdr cc-def) "_ContractCheck"))
                "static gate must reject _root_._ContractCheck.* declarations")))
+    ok))
+
+;; Fail-closed parser regressions for BPF binding scope, IR validator suffix validation, and balanced def extraction.
+(def rv-st-check-parser-regressions (ok) (!io)
+  (let* (;; 1. BPF binding-scope: extract let/let*/$x2 bindings only; ignore expression bodies outside binding lists.
+         (bpf-src (cat "(routine \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) i64 "
+                       "(let* ((bi i64 (ptr->i64 buf)) (a64 b1 (!= is_a64 0)) "
+                       "(arch_c i64 (if a64 3221225655 3221225534)) "
+                       "($x2 nr_rd (if a64 63 0) nr_ex (if a64 93 60) x (if a64 1 2))) "
+                       "(foo nr_rd (if a64 99 88)) "
+                       "(bar (nr_wr i64 (if a64 77 66))) "
+                       "(baz \"(let ((x i64 (if a64 1 4))) 0)\")))"))
+         (benv (rv-bpf-x64-bindings (rv-bpf-tokens bpf-src) (map)))
+         (ok (rv-st-check ok (and (equal (get benv "arch_c") 3221225534)
+                                  (equal (get benv "nr_rd") 0)
+                                  (equal (get benv "nr_ex") 60)
+                                  (equal (get benv "x") 2)
+                                  (not (has benv "nr_wr")))
+               "BPF binding parser must extract let*/$x2 bindings and ignore body expressions and quoted strings"))
+         (bpf-ps (cat "(parse-s \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) (i64) nil "
+                      "\"(routine\\\"rt_build_seccomp_bpf\\\"((buf ptr)(is_a64 i64))i64"
+                      "(let*(($x2 x(if a64 1 2)))(baz \\\"a \\\\\\\" (let ((x i64 (if a64 1 4))) 0)\\\")))\")"))
+         (benv-ps (rv-bpf-x64-bindings (rv-bpf-tokens (rv-rt-bpf-routine-text bpf-ps)) (map)))
+         (ok (rv-st-check ok (equal (get benv-ps "x") 2)
+               "compacted parse-s BPF extraction must unescape \\\\\" before tokenizing quoted strings"))
+         ;; 2. IR verifier '; validators PASS: ...' suffix: accept clean PASS items, reject FAIL/ERROR/chained/empty.
+         (ir-base "IR-VERIFY PASS (5 ms): targets=5x2+6xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=3384/3384 exact_match=100% elf_mir_binding=OK")
+         (ir-sk "IR-VERIFY PASS (5 ms): targets=5x2+6xO2 air_fns=2 mir_fns=1 mir_insts=1 neg_rejected=40/40 gcd_units=9/9 sizes=\"OK:3412\" elf_vs_gas=SKIPPED(objdump not found)")
+         (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20 + scaling(dbl30+rsh500=0ms)=PASS"))))
+               "IR verifier line with valid validators PASS suffix must pass"))
+         (ok (rv-st-check ok (not (null (rv-parse-ir-verify-line (cat ir-sk "; validators PASS: alloc-cases=20"))))
+               "IR verifier SKIPPED line with valid validators PASS suffix must pass"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20; validators FAIL: boom")))
+               "IR verifier line with chained validators FAIL clause must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20 + scaling(x)=FAIL")))
+               "IR verifier line with FAIL item inside validators suffix must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=20 + ERROR=1")))
+               "IR verifier line with ERROR token inside validators suffix must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: ")))
+               "IR verifier line with empty validators PASS suffix must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: junk_no_eq")))
+               "IR verifier line with malformed validator item must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: alloc-cases=")))
+               "IR verifier line with empty validator value must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: ==x")))
+               "IR verifier line with empty validator key ==x must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: =PASS")))
+               "IR verifier line with empty validator key =PASS must be rejected"))
+         (ok (rv-st-check ok (null (rv-parse-ir-verify-line (cat ir-base "; validators PASS: scaling(x=0ms=PASS")))
+               "IR verifier line with unbalanced parens in validator item must be rejected"))
+         ;; 3. Balanced S-expression def extraction: stops at exact closing ')' on single-line compacted sources.
+         (compact-ok "\"(def __xam_chk_out_l(x)(cond((symbolp x)\\\"err ) ok\\\")((vecp x)(__xam_push_vec x))))(def __xam_other(x)1)\"")
+         (compact-bad "\"(def __xam_chk_out_l(x)(cond((symbolp x)\\\"err ) ok\\\")(t x)))(def __xam_other(x)((vecp x)(__xam_push_vec x)))\"")
+         (blk-ok (rv-extract-def-block compact-ok "__xam_chk_out_l"))
+         (blk-bad (rv-extract-def-block compact-bad "__xam_chk_out_l"))
+         (blk-priv (rv-extract-def-block "(def- xa-umac-max-mg-spine (x) (if (vecp x) 1 0))(def next (x) 2)" "xa-umac-max-mg-spine"))
+         (blk-bar (rv-extract-def-block "(def f () (let ((|)| 1)) (vecp x)))(def g () 2)" "f"))
+         (blk-bar-open (rv-extract-def-block "(def f () (let ((|(| 1)) (vecp x)))(def g () 2)" "f"))
+         (blk-bar-adj (rv-extract-def-block "(def f () (list |a||)|))(def g () 2)" "f"))
+         (blk-bar-spl (rv-extract-def-block "(def f () `(list ,@|)|))(def g () 2)" "f"))
+         (blk-mid-bar (rv-extract-def-block "(def f () a|b)(def g () 2)" "f"))
+         (blk-unbal (rv-extract-def-block "(def broken (x) (+ x 1)" "broken"))
+         (ok (rv-st-check ok (and (not (null blk-ok)) (s/contains blk-ok "(vecp x)") (not (s/contains blk-ok "__xam_other")))
+               "balanced def extraction must stop at exact closing ')' even with parens inside escaped strings"))
+         (ok (rv-st-check ok (and (not (null blk-bad)) (not (s/contains blk-bad "(vecp x)")) (not (s/contains blk-bad "__xam_push_vec")))
+               "removing (vecp x) from compacted __xam_chk_out_l must not bleed into adjacent sibling def"))
+         (ok (rv-st-check ok (and (not (null blk-priv)) (s/contains blk-priv "(vecp x)") (not (s/contains blk-priv "next")))
+               "balanced def extraction must support (def- ...) and stop before adjacent def"))
+         (ok (rv-st-check ok (equal blk-bar "(def f () (let ((|)| 1)) (vecp x)))")
+               "balanced def extraction must match exact form skipping ')' inside |)|"))
+         (ok (rv-st-check ok (equal blk-bar-open "(def f () (let ((|(| 1)) (vecp x)))")
+               "balanced def extraction must match exact form skipping '(' inside |(|"))
+         (ok (rv-st-check ok (equal blk-bar-adj "(def f () (list |a||)|))")
+               "balanced def extraction must handle adjacent bar-quoted symbols |a||)|"))
+         (ok (rv-st-check ok (equal blk-bar-spl "(def f () `(list ,@|)|))")
+               "balanced def extraction must handle unquote-splicing ,@|)|"))
+         (ok (rv-st-check ok (equal blk-mid-bar "(def f () a|b)")
+               "balanced def extraction must not treat mid-symbol '|' in a|b as bar-quoted"))
+         (ok (rv-st-check ok (null blk-unbal)
+               "unbalanced def block must fail closed returning nil")))
     ok))
 
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
@@ -7941,6 +8242,7 @@
              ;; Pattern-def explicit-binder contract renderer unit + live Lean kernel self-tests, plus completeness/protected audits.
              (pat-r (rv-st-pattern-def-contract-units tdir ok))
              (ok (rv-st-contract-completeness-and-protected tdir (car pat-r)))
+             (ok (rv-st-check-parser-regressions ok))
              (had-skip (cdr pat-r))
              (_rm (sh/rm-rf tdir)))
         (if ok
