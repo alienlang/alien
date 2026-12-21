@@ -1684,15 +1684,18 @@
         (mngc (if (fixnump meta-ngc) meta-ngc 0)))
     (fx* -8 (fx+ (if (fx> mngc nhi) mngc nhi) 1))))
 
-;; Build function entry MIR state `in0` seeded with MIR-verified fixnum GPR (`aux.fx`) and TC extra-arg (`fpm[43]`) bits.
+;; Build function entry MIR state `in0` seeded with MIR-verified fixnum GPR (`aux.fx`), TC extra-arg (`fpm[43]`), and tag-2 string GPR (`fpm[45]`) bits.
 (def xav-amir-fxpar-in0 ((ftbls vec) (fn-name str) (am0 i64) (cd0 i64) (cfi-p bool) (reader-p bool)) -> xai-amir-st
   (let* ((fxp (xav-rt-tbl ftbls 26 nil))
          (fp0 (if (and (not (null fxp)) (has fxp fn-name)) (get fxp fn-name) 0))
          (gp0 (fxand fp0 966))
          (ep0 (fxand (fxshr fp0 16) 4294967295))
+         (strp (xav-rt-tbl ftbls 28 nil))
+         (sp0 (if (and (not (null strp)) (has strp fn-name)) (fxand (get strp fn-name) 63308742) 0))
          (vk0 (if (fx= gp0 0) 1515543125 (xav-vk-fx-mask-loop 1515543125 gp0 0)))
          (ax0 (if (fx= gp0 0) 0 (xav-amir-pack-aux 0 gp0 0)))
-         (fm0 (if (fx= ep0 0) (map) (put (map) 43 ep0)))
+         (fm0a (if (fx= ep0 0) (map) (put (map) 43 ep0)))
+         (fm0 (if (fx= sp0 0) fm0a (put fm0a 45 sp0)))
          (st0 (xav-amir-mk-st 0 0 0 am0 0 vk0 0 nil ax0 0 fm0 (map) 0 cd0)))
     (if cfi-p
       (xav-amir-st-cfie st0 2049 1024 nil (if reader-p 4294967296 0))
@@ -2648,3 +2651,107 @@
                      (if (null ok4)
                        (values nil 0 0 (cat "A64 real dump a64_o2_acsp_fixvec_rt_arity_test -O2 failed: " m4))
                        (values t (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ i1 i2) (fx+ i3 i4)) nil)))))))))))))
+
+;; Raw 60-bit `fpm[45]` word: bits `0..15` = tag-2 string GPRs (`t2`), bits `16..31` = unshifted tagged-val GPRs (`utv`),
+;; bits `32..59` = unshifted tagged-val aligned frame slots `[rbp - 16 - 8*k]` (`k = 0..27`).
+(def xav-fpm-t2-raw ((fpm xai-fp-map)) -> i64
+  (if (fx= (map-len fpm) 0) 0 (get-or fpm 45 0)))
+
+;; Must-be-tag-2-string GPR bitmask (low 16 bits of `fpm[45]`): bit `r` is 1 iff GPR `r` is proven tag-2 string on every path.
+(def xav-fpm-t2 ((fpm xai-fp-map)) -> i64
+  (fxand (xav-fpm-t2-raw fpm) 65535))
+
+;; `fpm` with its packed `fpm[45]` (`t2 | (utv << 16) | (utv_slots << 32)`) replaced by `m`; key 45 is omitted when `m == 0`.
+(def xav-fpm-t2-put ((fpm xai-fp-map) (m i64)) -> xai-fp-map
+  (cond
+    ((not (fx= m 0)) (put fpm 45 m))
+    ((has fpm 45) (del fpm 45))
+    (t fpm)))
+
+;; True when `prev-ins` is `(15 r lbl)` loading a static tag-2 string/bytes literal (`xstr_*` / `xbx_db_*`).
+(def xav-t2-static-src-p (prev-ins (r i64) (code-lbls xai-str-set)) -> bool
+  (and (not (null prev-ins)) (fx= (car prev-ins) 15) (equal (xav-i1 prev-ins) r)
+       (xav-static-data-tag-p (xav-i2 prev-ins) 2 code-lbls)))
+
+;; Match a tag-2 string branch guard ending at jcc `i0` in `[s, i0]`: `(288/14 tmp base -2); (13 tmp 7); (5/6 e/ne)`
+;; or `(1 tmp base); (31 tmp 7); (10 tmp 2); (5/6 e/ne)` with `tmp != base`, returning `(values base pol tmp pre-idx)`.
+(def- xav-t2-guard-shape ((imap xai-inst-vec) (s i64) (i0 i64)) -> (values i64 str i64 i64)
+  (let ((cc0 (nth 1 (at imap i0))))
+    (if (or (not (or (equal cc0 "e") (equal cc0 "ne"))) (fx< (fx- i0 2) s))
+      (values -1 "" -1 -1)
+      (let* ((i1 (at imap (fx- i0 1))) (op1 (car i1))
+             (i2 (at imap (fx- i0 2))) (op2 (car i2)))
+        (cond
+          ((and (fx= op1 13) (equal (xav-i2 i1) 7) (xav-reg-ok-p (xav-i1 i1))
+                (or (fx= op2 288) (fx= op2 14))
+                (equal (xav-i1 i2) (xav-i1 i1)) (equal (xav-i3 i2) -2)
+                (xav-reg-ok-p (xav-i2 i2)) (not (fx= (xav-i1 i2) (xav-i2 i2))))
+           (values (xav-i2 i2) cc0 (xav-i1 i2) (fx- i0 2)))
+          ((and (fx>= (fx- i0 3) s) (fx= op1 10) (equal (xav-i2 i1) 2) (xav-reg-ok-p (xav-i1 i1))
+                (fx= op2 31) (equal (xav-i1 i2) (xav-i1 i1)) (equal (xav-i2 i2) 7)
+                (let ((i3 (at imap (fx- i0 3))))
+                  (and (fx= (car i3) 1) (equal (xav-i1 i3) (xav-i1 i1))
+                       (xav-reg-ok-p (xav-i2 i3)) (not (fx= (xav-i1 i3) (xav-i2 i3))))))
+           (values (xav-i2 (at imap (fx- i0 3))) cc0 (xav-i1 i1) (fx- i0 3)))
+          (t (values -1 "" -1 -1)))))))
+
+;; Target block and GPR bitmask `(values blk mask)` proven `(r & 7) == 2` on the `ZF=1` edge leaving `[s, e)`.
+(def xav-t2-guard-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0)
+  -> (values i64 i64)
+  (let ((i0 (fx- e 1)))
+    (if (or (fx< (fx- i0 2) s) (let ((op0 (car (at imap i0)))) (not (or (fx= op0 5) (fx= op0 6)))))
+      (values -1 0)
+      (bind (r pol tmp pre-i) (xav-t2-guard-shape imap s i0)
+        (if (fx< r 0)
+          (values -1 0)
+          (let* ((tgt (nth 2 (at imap i0)))
+                 (tk (xav-lbl-key tgt))
+                 (blk (cond
+                        ((equal pol "ne")
+                         (if (or (xav-trap-label-p tgt) (and (has l2b tk) (not (fx= (get l2b tk) fall-blk))))
+                           fall-blk -1))
+                        ((equal pol "e")
+                         (if (and (has l2b tk) (not (fx= (get l2b tk) fall-blk))) (get l2b tk) -1))
+                        (t -1))))
+            (if (fx< blk 0)
+              (values -1 0)
+              (let ((mask (if (null eq0)
+                            (xav-bitm r)
+                            (let* ((vids (xav-vid-sim-loop imap s pre-i (xav-eq-to-vids eq0 0 (map)) 16))
+                                   (vr (get-or vids r r)))
+                              (fxand (fxor (xav-vid-match-mask-loop vids vr vr 0 0) (xav-bitm r))
+                                     (fxand (fxxor (xav-bitm tmp) 65535) 65535))))))
+                (values blk mask)))))))))
+
+;; Filter tag-2 candidate bitmask `m` to registers carrying positive unshifted tagged-`val` provenance (`utv`),
+;; non-raw tagged-pointer base kind, and non-address provenance in `st`.
+(def- xav-amir-t2-filter-loop ((r i64) (m i64) (st xai-amir-st) (utv i64) (acc i64)) -> i64
+  (cond
+    ((fx>= r 16) acc)
+    ((fx= (fxand m (xav-bitm r)) 0) (xav-amir-t2-filter-loop (fx+ r 1) m st utv acc))
+    ((and (not (fx= (fxand utv (xav-bitm r)) 0))
+          (xav-amir-tag-ptr-base-p r (at st 5) (at st 3) (at st 8) (at st 9))
+          (not (xav-amir-adr-reg-p r (at st 3) (at st 8) (at st 10) (at st 13))))
+     (xav-amir-t2-filter-loop (fx+ r 1) m st utv (fxor acc (xav-bitm r))))
+    (t (xav-amir-t2-filter-loop (fx+ r 1) m st utv acc))))
+
+;; Set path-valid tag-2 string GPR bits `t2-m` inside `fpm[45]` (preserving `utv` + `utv-slots`) on every edge entering `t2-blk`.
+(def xav-amir-mark-t2-edges ((edges xai-edge-list) (t2-blk i64) (t2-m i64) (acc xai-edge-list)) -> xai-edge-list
+  (if (null edges)
+    (reverse acc)
+    (let* ((ed (car edges))
+           (st (cdr ed)))
+      (if (not (fx= (car ed) t2-blk))
+        (xav-amir-mark-t2-edges (cdr edges) t2-blk t2-m (cons ed acc))
+        (let* ((fpm (at st 10))
+               (w0 (xav-fpm-t2-raw fpm))
+               (gm (xav-amir-t2-filter-loop 0 t2-m st (fxand (fxshr w0 16) 65535) 0))
+               (w1 (fxor w0 gm)))
+          (if (fx= w1 w0)
+            (xav-amir-mark-t2-edges (cdr edges) t2-blk t2-m (cons ed acc))
+            (let* ((nfpm (xav-fpm-t2-put fpm w1))
+                   (nst (xav-amir-st-cfi-of
+                          (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
+                            (at st 7) (at st 8) (at st 9) nfpm (at st 11) (at st 12) (at st 13))
+                          st)))
+              (xav-amir-mark-t2-edges (cdr edges) t2-blk t2-m (cons (cons (car ed) nst) acc)))))))))
