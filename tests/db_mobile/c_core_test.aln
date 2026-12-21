@@ -36,18 +36,25 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Compile lib/db_mobile/host_codec_native.aln into wd/host_codec_native.o once for all C11 test links.
+;; Compile host_codec_native.aln and Typed Alien-S adm_core_leaf_s.aln into wd once for all C11 test links.
 (def- build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
+         (tgt (host-alien-target))
          (hc-obj (sh/path-join wd "host_codec_native.o"))
+         (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
          (hc-src (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
-         (rc (sh/exec-cmd (list alien-bin "--target" (host-alien-target) "--strict-types" "--strict-c-abi"
+         (leaf-src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
+         (rc (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "--strict-c-abi"
                                 "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
-                                "--file" hc-src "--out-obj" hc-obj) "")))
-    (if (fx= (at rc 0) 0)
+                                "--file" hc-src "--out-obj" hc-obj) ""))
+         (rc2 (if (fx= (at rc 0) 0)
+                (sh/exec-cmd (list alien-bin "--alien-s" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" leaf-src "--out-obj" leaf-obj) "")
+                rc)))
+    (if (fx= (at rc2 0) 0)
       hc-obj
-      (progn (print-err (cat "[FAIL] host_codec_native.o compile: " (at rc 2))) nil))))
+      (progn (print-err (cat "[FAIL] host_codec/adm_core_leaf_s compile: " (at rc2 2))) nil))))
 
 ;; Build and run one C11 no-engine test binary with strict warnings and best available sanitizer.
 (def- run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (src-rel str) (extra-defs (list str))
@@ -70,7 +77,7 @@
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      (sh/path-join root "ext/db_mobile/core/adm_core.c")
                      (sh/path-join root src-rel)
-                     hc-obj))
+                     hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
          (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append init-fl extra-defs)))
@@ -103,7 +110,7 @@
       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_test.c")
-                         obj hc-obj))
+                         obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -126,7 +133,7 @@
          (exe (sh/path-join wd "r2_mmap_whitebox_test"))
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                      (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_test.c")
-                     obj hc-obj))
+                     obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
          (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                       (append srcs (list "-pthread" "-lm" "-o" exe))))
@@ -158,7 +165,7 @@
       (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/posix_fault_test.c")
-                         core-obj seal-obj hc-obj))
+                         core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-DADM_TEST_WRAP_SYNC"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))))
@@ -292,7 +299,7 @@
              (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                         drv-obj hc-obj))
+                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -439,7 +446,7 @@
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         drv-obj core-obj hc-obj))
+                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -614,7 +621,7 @@
          (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
          (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                     probe-c full-obj seal-obj hc-obj))
+                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")))
          (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))
@@ -728,6 +735,356 @@
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] hc_crc32c_drv run: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
+;; Read little-endian unsigned 16/32/64-bit integers from binary string b at byte offset p.
+(def- obj-u16 ((b str) (p i64)) -> i64
+  (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+(def- obj-u32 ((b str) (p i64)) -> i64
+  (fxor (obj-u16 b p) (fxshl (obj-u16 b (fx+ p 2)) 16)))
+(def- obj-u64 ((b str) (p i64)) -> i64
+  (+ (obj-u32 b p) (* (obj-u32 b (fx+ p 4)) 4294967296)))
+
+;; Return true when raw 32-bit AArch64 instruction word w reads or writes forbidden GPR r (18 or 28).
+(def- a64-uses-reg-p ((w i64) (r i64)) -> bool
+  (let* ((rd (fxand w 31))
+         (rn (fxand (fxshr w 5) 31))
+         (rm (fxand (fxshr w 16) 31))
+         (ra (fxand (fxshr w 10) 31))
+         (op4 (fxand (fxshr w 25) 15))
+         (op0 (fxand (fxshr w 24) 255)))
+    (cond
+      ((or (fx= w 3573751839) (fx= w 3596551104)
+           (fx= (fxand w 4292870175) 3558866944)
+           (fx= (fxand w 4227858432) 335544320)
+           (fx= (fxand w 4227858432) 2483027968)
+           (fx= (fxand w 4278190096) 1409286144)
+           (fx= (fxand w 4294963231) 3573755935)) nil)
+      ((or (fx= (fxand w 2113929216) 872415232)
+           (fx= (fxand w 2113929216) 905969664)
+           (fx= (fxand w 528482304) 310378496)
+           (fx= op0 213)) (fx= rd r))
+      ((fx= op0 214) (fx= rn r))
+      ((or (fx= (fxand op4 14) 8) (fx= (fxand w 2130706432) 285212672)) (or (fx= rd r) (fx= rn r)))
+      ((fx= (fxand op4 7) 5)
+       (if (fx= (fxand w 2130706432) 452984832)
+         (or (fx= rd r) (fx= rn r) (fx= rm r) (fx= ra r))
+         (or (fx= rd r) (fx= rn r) (fx= rm r))))
+      ((fx= (fxand w 989855744) 687865856) (or (fx= rd r) (fx= rn r) (fx= ra r)))
+      ((fx= (fxand op4 5) 4)
+       (if (fx= (fxand w 991952896) 941621248)
+         (or (fx= rd r) (fx= rn r) (fx= rm r))
+         (or (fx= rd r) (fx= rn r))))
+      (t (or (fx= rd r) (fx= rn r))))))
+
+;; Count 32-bit AArch64 instructions referencing GPR r in code[pos..end).
+(def- a64-reg-hits ((code str) (pos i64) (end i64) (r i64) (acc i64)) -> i64
+  (if (fx> (fx+ pos 4) end)
+    acc
+    (a64-reg-hits code (fx+ pos 4) end r (if (a64-uses-reg-p (obj-u32 code pos) r) (fx+ acc 1) acc))))
+
+;; Count undefined global ELF64 `.symtab` entries in b starting at so (entry size es, count n).
+(def- elf-undef-cnt ((b str) (so i64) (es i64) (i i64) (n i64) (uc i64)) -> i64
+  (if (fx>= i n)
+    uc
+    (let* ((e (fx+ so (fx* i es)))
+           (no (obj-u32 b e))
+           (bind (fxshr (byte b (fx+ e 4)) 4))
+           (shndx (obj-u16 b (fx+ e 6)))
+           (und (and (fx> no 0) (or (fx= bind 1) (fx= bind 2)) (fx= shndx 0))))
+      (elf-undef-cnt b so es (fx+ i 1) n (if und (fx+ uc 1) uc)))))
+
+;; Find ELF64 section header index by type wty (>0) or `.text` flags (wty==0: SHT_PROGBITS + SHF_EXECINSTR).
+(def- elf-find-sec ((b str) (shoff i64) (shnum i64) (wty i64) (i i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((h (fx+ shoff (fx* i 64)))
+           (ty (obj-u32 b (fx+ h 4)))
+           (fl (obj-u64 b (fx+ h 8))))
+      (if (if (fx> wty 0) (fx= ty wty) (and (fx= ty 1) (not (fx= (fxand fl 4) 0))))
+        i
+        (elf-find-sec b shoff shnum wty (fx+ i 1))))))
+
+;; Verify ELF64 Typed Alien-S object has valid header, matching e_machine, 0 UND, and (for AArch64) 0 x18/0 x28.
+(def- verify-leaf-elf ((path str) (want-mach i64)) -> bool !fs-ro
+  (let* ((b (read-file path))
+         (ok-h (and (fx>= (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 1) 69)
+                    (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+                    (fx= (obj-u16 b 16) 1) (fx= (obj-u16 b 18) want-mach))))
+    (if (not ok-h)
+      nil
+      (let* ((shoff (obj-u64 b 40)) (shnum (obj-u16 b 60))
+             (ti (elf-find-sec b shoff shnum 0 0))
+             (si (elf-find-sec b shoff shnum 2 0)))
+        (if (or (fx< ti 0) (fx< si 0))
+          nil
+          (let* ((th (fx+ shoff (fx* ti 64))) (toff (obj-u64 b (fx+ th 24))) (tsz (obj-u64 b (fx+ th 32)))
+                 (sh (fx+ shoff (fx* si 64))) (so (obj-u64 b (fx+ sh 24)))
+                 (ss (obj-u64 b (fx+ sh 32))) (es (obj-u64 b (fx+ sh 56)))
+                 (uc (elf-undef-cnt b so es 0 (/ ss es) 0))
+                 (a64-ok (or (not (fx= want-mach 183))
+                             (and (fx= (a64-reg-hits b toff (fx+ toff tsz) 18 0) 0)
+                                  (fx= (a64-reg-hits b toff (fx+ toff tsz) 28 0) 0)))))
+            (and (fx> tsz 0) (fx= uc 0) a64-ok)))))))
+
+;; Count undefined external nlist_64 symbols in Mach-O64 object b.
+(def- macho-undef-cnt ((b str) (so i64) (i i64) (n i64) (uc i64)) -> i64
+  (if (fx>= i n)
+    uc
+    (let* ((e (fx+ so (fx* i 16)))
+           (nty (byte b (fx+ e 4)))
+           (nsc (byte b (fx+ e 5)))
+           (und (and (fx= (fxand nty 1) 1) (fx= (fxand nty 14) 0) (fx= nsc 0))))
+      (macho-undef-cnt b so (fx+ i 1) n (if und (fx+ uc 1) uc)))))
+
+;; Walk Mach-O64 load commands extracting `#(text-off text-sz bv-plat bv-minos sym-off nsyms)`.
+(def- macho-lc-info ((b str) (pos i64) (rem i64) (to i64) (ts i64) (bp i64) (bm i64) (so i64) (ns i64)) -> (vec i64)
+  (if (fx<= rem 0)
+    (vec to ts bp bm so ns)
+    (let ((cmd (obj-u32 b pos)) (csz (obj-u32 b (fx+ pos 4))))
+      (cond
+        ((fx= cmd 25)
+         (macho-lc-info b (fx+ pos csz) (fx- rem 1) (obj-u32 b (fx+ pos 120)) (obj-u64 b (fx+ pos 112)) bp bm so ns))
+        ((fx= cmd 50)
+         (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts (obj-u32 b (fx+ pos 8)) (obj-u32 b (fx+ pos 12)) so ns))
+        ((fx= cmd 2)
+         (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts bp bm (obj-u32 b (fx+ pos 8)) (obj-u32 b (fx+ pos 12))))
+        (t (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts bp bm so ns))))))
+
+;; Verify ARM64 Mach-O64 Typed Alien-S object: MH_MAGIC_64, ARM64, LC_BUILD_VERSION, 0 UND, 0 x18, 0 x28.
+(def- verify-leaf-macho ((path str) (want-plat i64) (want-minos i64)) -> bool !fs-ro
+  (let* ((b (read-file path))
+         (ok-h (and (fx>= (len b) 64) (fx= (obj-u32 b 0) 4277009103)
+                    (fx= (obj-u32 b 4) 16777228) (fx= (obj-u32 b 12) 1))))
+    (if (not ok-h)
+      nil
+      (let* ((info (macho-lc-info b 32 (obj-u32 b 16) -1 0 -1 -1 -1 0))
+             (to (at info 0)) (ts (at info 1)) (bp (at info 2)) (bm (at info 3))
+             (so (at info 4)) (ns (at info 5)))
+        (and (fx> ts 0) (fx= bp want-plat) (fx= bm want-minos) (fx>= so 0) (fx> ns 0)
+             (fx= (macho-undef-cnt b so 0 ns 0) 0)
+             (fx= (a64-reg-hits b to (fx+ to ts) 18 0) 0)
+             (fx= (a64-reg-hits b to (fx+ to ts) 28 0) 0))))))
+
+;; Build part 1 of self-contained C11 unit/edge-case parity driver for adm_core_leaf_s.o.
+(def- leaf-s-unit-src-a ((hdr str)) -> str
+  (cat "#include <limits.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"adm_types.h\"\n"
+       "static void wr32(uint8_t *p, uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}\n"
+       "static void wr64(uint8_t *p, uint64_t v){wr32(p,(uint32_t)v);wr32(p+4,(uint32_t)(v>>32));}\n"
+       "static int run_suspect_hw(const uint8_t *buf, int64_t len, uint8_t *hok){\n"
+       "  if(!hok || len<0) return 0;\n"
+       "  *hok=0;\n"
+       "  if(len<36) return 1;\n"
+       "  *hok=(uint8_t)(adm_s_suspect_log_hdr_ok(buf,len,(int64_t)adm_crc32c(buf,32u))!=0);\n"
+       "  uint32_t sc=adm_crc32c(buf+16u,8u); uint64_t bud=((uint64_t)len*4u>65536u)?(uint64_t)len*4u:65536u;\n"
+       "  uint32_t cl=1024u; int64_t off=36, c[4]={0};\n"
+       "  for(;;){\n"
+       "    int64_t r=adm_s_suspect_log_next_cand(buf,len,off,c);\n"
+       "    if(r<0) return 0;\n"
+       "    if(r==0) return 1;\n"
+       "    uint32_t hc=adm_crc32c_update(sc,buf+(size_t)c[0],16u);\n"
+       "    if(hc==(uint32_t)c[2]){\n"
+       "      if(cl==0u || (uint64_t)c[1]>bud) return 0;\n"
+       "      cl--; bud-=(uint64_t)c[1];\n"
+       "      if(adm_crc32c_update(hc,buf+(size_t)c[0]+20u,(size_t)c[1])==(uint32_t)c[3]) return 0;\n"
+       "    }\n"
+       "    off=c[0]+1;\n"
+       "  }\n"
+       "}\n"
+       "static int chk_suspect(void){\n"
+       "  uint8_t hok=9; uint8_t s[128]; memset(s,0,sizeof(s)); int64_t c[4]={0};\n"
+       "  if(adm_s_suspect_log_hdr_ok(s,-1,0)!=0) return 1;\n"
+       "  if(adm_s_suspect_log_next_cand(s,-1,36,c)!=-1) return 2;\n"
+       "  if(adm_s_suspect_log_next_cand(s,64,-1,c)!=-1) return 3;\n"
+       "  if(adm_s_suspect_log_next_cand(s,64,36,NULL)!=-1) return 4;\n"
+       "  if(run_suspect_hw(s,0,&hok)!=1 || hok!=0) return 5;\n"
+       "  if(run_suspect_hw(s,35,&hok)!=1 || hok!=0) return 6;\n"
+       "  wr32(s,0x4C4D4441u); wr32(s+4,1u); wr64(s+16,0x1122334455667788ULL);\n"
+       "  wr32(s+32,adm_crc32c(s,32u));\n"
+       "  if(run_suspect_hw(s,64,&hok)!=1 || hok!=1) return 7;\n"
+       "  wr32(s+36,4u); wr32(s+40,1u); wr64(s+44,7ULL);\n"
+       "  uint32_t sc=adm_crc32c(s+16u,8u); uint32_t hc=adm_crc32c_update(sc,s+36u,16u);\n"
+       "  wr32(s+52,hc); s[56]=1; s[57]=2; s[58]=3; s[59]=4;\n"
+       "  wr32(s+60,adm_crc32c_update(hc,s+56u,4u));\n"
+       "  if(run_suspect_hw(s,64,&hok)!=0 || hok!=1) return 8;\n"
+       "  s[60]^=1; if(run_suspect_hw(s,64,&hok)!=1 || hok!=1) return 9;\n"
+       "  s[0]=0; if(run_suspect_hw(s,64,&hok)!=1 || hok!=0) return 10;\n"
+       "  uint8_t adme[100]; memset(adme,0,sizeof(adme));\n"
+       "  wr32(adme,0x454D4441u); adme[4]=1; adme[5]=2; adme[6]=1; wr32(adme+96,adm_crc32c(adme,96u));\n"
+       "  if(adm_s_adme_log_hdr_valid(adme,100,(int64_t)adm_crc32c(adme,96u))!=1) return 11;\n"
+       "  if(adm_s_adme_log_hdr_valid(adme,100,(int64_t)(adm_crc32c(adme,96u)^1u))!=0) return 12;\n"
+       "  size_t bn=36u+1030u*24u; uint8_t *bg=(uint8_t*)calloc(1u,bn); if(!bg) return 13;\n"
+       "  wr32(bg,0x4C4D4441u); wr32(bg+4,1u); wr32(bg+32,adm_crc32c(bg,32u));\n"
+       "  uint32_t bsc=adm_crc32c(bg+16u,8u);\n"
+       "  for(size_t i=0;i<1026u;i++){size_t o=36u+i*24u; wr32(bg+o,0u); wr32(bg+o+4,1u); wr64(bg+o+8,1ULL);\n"
+       "    uint32_t bh=adm_crc32c_update(bsc,bg+o,16u); wr32(bg+o+16,bh); wr32(bg+o+20,bh^1u);}\n"
+       "  int br=run_suspect_hw(bg,(int64_t)bn,&hok); free(bg);\n"
+       "  if(br!=0) return 14;\n"
+       "  return 0;\n"
+       "}\n"
+       "static int chk_destroy_and_tables(void){\n"
+       "  if(adm_s_destroy_compute_ed_req(1,0x30,0,0,2)!=0x0300) return 20;\n"
+       "  if(adm_s_destroy_compute_ed_req(1,0x32,0,0,2)!=0x10302) return 21;\n"
+       "  if(adm_s_destroy_compute_ed_req(0,0,0,0,2)!=65794) return 22;\n"
+       "  if(adm_s_destroy_compute_ed_req(1<<5,0,0,0,2)!=0) return 23;\n"
+       "  if(adm_s_destroy_compute_ed_req(1<<3,0,0,0,3)!=((1<<16)|(3<<8)|2)) return 24;\n"
+       "  int64_t mc=(1LL<<8)|(2LL<<12)|(2LL<<16)|(3LL<<20);\n"
+       "  if(adm_s_destroy_compute_ed_req((1<<1)|(1<<2),mc,5,9,3)!=((1<<16)|(3<<8)|2)) return 25;\n"
+       "  uint8_t *ef=(uint8_t*)calloc(448u,80u); if(!ef) return 26;\n"
+       "  for(int i=0;i<448;i++){char nm[32]; snprintf(nm,sizeof(nm),\"seg-%d.adms\",i);\n"
+       "    if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)nm,(int64_t)strlen(nm),100+i,0)!=1){free(ef);return 27;}}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"seg-new.adms\",12,999,0)!=1){free(ef);return 28;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"seg-0.adms\",10,0,1)!=0){free(ef);return 29;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"seg-new.adms\",12,0,1)!=1){free(ef);return 30;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"seg-new.adms\",12,0,1)!=0){free(ef);return 31;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"\",0,1000,0)!=1){free(ef);return 36;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"\",0,0,1)!=1){free(ef);return 37;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)\"\",0,0,1)!=0){free(ef);return 38;}\n"
+       "  char big65[66]; memset(big65,'x',65u); big65[65]=0;\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)big65,65,1001,0)!=1){free(ef);return 39;}\n"
+       "  if(adm_s_early_flush_op(ef,448*80,(const uint8_t*)big65,65,0,1)!=0){free(ef);return 74;}\n"
+       "  free(ef);\n"
+       "  uint8_t lg[16*40]; memset(lg,0,sizeof(lg));\n"
+       "  if(adm_s_log_ledger_op(lg,sizeof(lg),7,7,0,0)!=-1) return 32;\n"
+       "  for(int i=0;i<16;i++) if(adm_s_log_ledger_op(lg,sizeof(lg),10+i,10,36,1)!=i) return 33;\n"
+       "  for(int i=0;i<16;i++) wr64(lg+i*40+24,100ULL);\n"
+       "  if(adm_s_log_ledger_op(lg,sizeof(lg),99,10,36,1)!=-1) return 34;\n"
+       "  wr64(lg+3*40+32,100ULL);\n"
+       "  if(adm_s_log_ledger_op(lg,sizeof(lg),99,10,36,1)!=3) return 35;\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Build part 2 of self-contained C11 unit/edge-case parity driver (HT, sync MvInt, late-fail mgen, hostile cnt).
+(def- leaf-s-unit-src-b () -> str
+  (cat "static int chk_ht_and_parsers(void){\n"
+       "  uint8_t it64[4*64]; memset(it64,0,sizeof(it64));\n"
+       "  memcpy(it64+0,\"alpha\",5); memcpy(it64+64,\"beta\",4); memcpy(it64+128,\"gamma\",5);\n"
+       "  uint32_t ht[8]; memset(ht,0,sizeof(ht));\n"
+       "  if(adm_s_cstr64_ht_reindex(it64,sizeof(it64),3,64,ht,6)!=0) return 40;\n"
+       "  if(adm_s_cstr64_ht_reindex(it64,sizeof(it64),3,63,ht,8)!=0) return 41;\n"
+       "  if(adm_s_cstr64_ht_reindex(it64,sizeof(it64),3,64,ht,8)!=1) return 42;\n"
+       "  int64_t cfg0=((int64_t)64<<32)|8, cfg1=((int64_t)1<<48)|((int64_t)64<<32)|8;\n"
+       "  if(adm_s_cstr64_ht_probe(it64,sizeof(it64),ht,(const uint8_t*)\"beta\",4,cfg0)!=-1) return 43;\n"
+       "  if(adm_s_cstr64_ht_probe(it64,sizeof(it64),ht,(const uint8_t*)\"delta\",5,cfg0)<0) return 44;\n"
+       "  if(adm_s_cstr64_ht_probe(it64,sizeof(it64),ht,(const uint8_t*)\"gamma\",5,cfg1)!=2) return 45;\n"
+       "  if(adm_s_cstr64_ht_probe(it64,sizeof(it64),ht,(const uint8_t*)\"delta\",5,cfg1)!=-1) return 46;\n"
+       "  if(adm_s_cstr64_ht_probe(it64,sizeof(it64),ht,(const uint8_t*)\"beta\",4,((int64_t)64<<32)|6)!=-1) return 47;\n"
+       "  uint8_t it80[3*80]; memset(it80,0,sizeof(it80));\n"
+       "  memcpy(it80+0,\"seg-1.adms\",10); memcpy(it80+80,\"seg-2.adms\",10); memcpy(it80+160,\"seg-1.adms\",10);\n"
+       "  if(adm_s_cstr64_ht_reindex(it80,sizeof(it80),3,80,ht,8)!=1) return 48;\n"
+       "  int64_t cfg80=((int64_t)1<<48)|((int64_t)80<<32)|8;\n"
+       "  if(adm_s_cstr64_ht_probe(it80,sizeof(it80),ht,(const uint8_t*)\"seg-1.adms\",10,cfg80)!=0) return 49;\n"
+       "  if(adm_s_cstr64_ht_probe(it80,sizeof(it80),ht,(const uint8_t*)\"seg-2.adms\",10,cfg80)!=1) return 50;\n"
+       "  ht[0]=99u; ht[1]=99u; ht[2]=99u; ht[3]=99u; ht[4]=99u; ht[5]=99u; ht[6]=99u; ht[7]=99u;\n"
+       "  if(adm_s_cstr64_ht_probe(it80,sizeof(it80),ht,(const uint8_t*)\"seg-1.adms\",10,cfg80)!=-1) return 59;\n"
+       "  uint8_t sb_null[32]={7,4,0,0,0, 0, 3,1,0,0,0,0,0,0,0, 6,0,0,0,0, 1};\n"
+       "  int64_t out[10]={0};\n"
+       "  if(adm_s_parse_sync_resp(sb_null,21,0,out)!=0) return 51;\n"
+       "  uint8_t sb_ok[32]={7,4,0,0,0, 3,9,0,0,0,0,0,0,0, 3,42,0,0,0,0,0,0,0, 6,0,0,0,0, 2};\n"
+       "  if(adm_s_parse_sync_resp(sb_ok,29,0,out)!=1 || out[0]!=42 || out[3]!=1) return 52;\n"
+       "  uint8_t oe[32]={7,8,0,0,0, 2, 2, 3,1,0,0,0,0,0,0,0, 6,4,0,0,0, 11,22,33,44, 99};\n"
+       "  if(adm_s_parse_open_end_resp(oe,26,out)!=0) return 53;\n"
+       "  if(out[0]!=1 || out[1]!=1 || out[2]!=1 || out[3]!=21 || out[4]!=4) return 54;\n"
+       "  uint8_t rot_late[64]={7,5,0,0,0, 5,5,0,0,0,'l','o','g','-','2', 6,0,0,0,0, 3,1,0,0,0,0,0,0,0, 3,77,0,0,0,0,0,0,0, 99};\n"
+       "  if(adm_s_parse_rotate_resp(rot_late,39,out)!=-2 || out[5]!=77) return 55;\n"
+       "  uint8_t rot_early[32]={7,5,0,0,0, 99};\n"
+       "  if(adm_s_parse_rotate_resp(rot_early,6,out)!=-1 || out[5]!=0) return 56;\n"
+       "  uint8_t rot_bad_ln[64]={7,5,0,0,0, 5,0,0,0,0, 6,0,0,0,0, 3,1,0,0,0,0,0,0,0, 3,77,0,0,0,0,0,0,0, 6,0,0,0,0};\n"
+       "  if(adm_s_parse_rotate_resp(rot_bad_ln,38,out)!=-1 || out[5]!=0) return 57;\n"
+       "  uint8_t rot_bad_ts[64]={7,5,0,0,0, 5,5,0,0,0,'l','o','g','-','2', 6,0,0,0,0, 3,2,0,0,0,0,0,0,0, 3,77,0,0,0,0,0,0,0, 6,0,0,0,0};\n"
+       "  if(adm_s_parse_rotate_resp(rot_bad_ts,43,out)!=-1 || out[5]!=0) return 58;\n"
+       "  uint8_t rlh_p[16]={7,5,0,0,0, 5,5,0,0,0,'l','o','g','-','2', 6};\n"
+       "  uint8_t *rlh=(uint8_t*)calloc(1u,300u+65536u); if(!rlh) return 75;\n"
+       "  memcpy(rlh,rlh_p,16u); wr32(rlh+16,256u); rlh[276]=3; rlh[277]=1;\n"
+       "  rlh[285]=3; rlh[286]=99; rlh[294]=6; wr32(rlh+295,65536u);\n"
+       "  int64_t r256=adm_s_parse_rotate_resp(rlh,299+65536,out);\n"
+       "  if(r256!=1 || out[5]!=99 || out[7]!=65536){free(rlh); return 76;}\n"
+       "  memset(rlh,0,300u); memcpy(rlh,rlh_p,16u); wr32(rlh+16,257u); rlh[277]=3; rlh[278]=1;\n"
+       "  rlh[286]=3; rlh[287]=99; rlh[295]=6; wr32(rlh+296,65536u);\n"
+       "  int64_t r257=adm_s_parse_rotate_resp(rlh,300+65536,out); free(rlh);\n"
+       "  if(r257!=-1 || out[5]!=0) return 75;\n"
+       "  uint8_t rot_mgen0[64]={7,5,0,0,0, 5,5,0,0,0,'l','o','g','-','2', 6,0,0,0,0, 3,1,0,0,0,0,0,0,0, 3,0,0,0,0,0,0,0,0, 6,0,0,0,0};\n"
+       "  if(adm_s_parse_rotate_resp(rot_mgen0,43,out)!=-2 || out[5]!=0) return 71;\n"
+       "  uint8_t *rot_ok=(uint8_t*)calloc(1u,43u+65536u); if(!rot_ok) return 72;\n"
+       "  memcpy(rot_ok,rot_late,38u); rot_ok[38]=6; wr32(rot_ok+39,65536u);\n"
+       "  int64_t rok=adm_s_parse_rotate_resp(rot_ok,43+65536,out); free(rot_ok);\n"
+       "  if(rok!=1 || out[5]!=77 || out[7]!=65536) return 73;\n"
+       "  uint8_t tiny[16]={0}; uint64_t uo=0;\n"
+       "  if(adm_s_cstr64_ht_reindex(tiny,16,INT64_MAX,64,ht,8)!=0) return 60;\n"
+       "  if(adm_s_vec_heap_op(tiny,16,INT64_MAX,1,0,&uo)!=0) return 61;\n"
+       "  if(adm_s_vec_heap_op(tiny,16,INT64_MAX,1,1,&uo)!=-1) return 62;\n"
+       "  if(adm_s_mapped_find_name(tiny,16,INT64_MAX,(const uint8_t*)\"a\",1)!=-1) return 63;\n"
+       "  if(adm_s_mapped_find_sid(tiny,16,INT64_MAX,1,0)!=-1) return 64;\n"
+       "  if(adm_s_mapped_find_sid(tiny,16,INT64_MAX,1,1)!=0) return 65;\n"
+       "  if(adm_s_quar_mark(tiny,-1,(const uint8_t*)\"a\",1,(const uint8_t*)\"b\",1)!=1) return 66;\n"
+       "  if(adm_s_quar_has(tiny,-1,(const uint8_t*)\"a\",1,(const uint8_t*)\"b\",1)!=1) return 67;\n"
+       "  if(adm_s_inproc_lock_op(tiny,-1,(const uint8_t*)\"a\",1,0)!=-11) return 68;\n"
+       "  if(adm_s_early_flush_op(tiny,-1,(const uint8_t*)\"a\",1,1,0)!=0) return 69;\n"
+       "  if(adm_s_log_ledger_op(tiny,-1,1,1,0,1)!=-1) return 70;\n"
+       "  return 0;\n"
+       "}\n"
+       "int main(void){\n"
+       "  int r=chk_suspect(); if(r){fprintf(stderr,\"suspect fail %d\\n\",r); return r;}\n"
+       "  r=chk_destroy_and_tables(); if(r){fprintf(stderr,\"tables fail %d\\n\",r); return r;}\n"
+       "  r=chk_ht_and_parsers(); if(r){fprintf(stderr,\"parsers fail %d\\n\",r); return r;}\n"
+       "  printf(\"[PASS] adm_core_leaf_s unit+edge+ABI parity (47 checks)\\n\"); return 0;\n"
+       "}\n"))
+
+;; Compile and run C11 unit/edge-case parity driver against adm_core_leaf_s.o, --emit-header, and adm_leaf_s.h.
+(def- run-leaf-s-unit-check ((root str) (wd str) (cc str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+         (hc-obj (sh/path-join wd "host_codec_native.o"))
+         (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
+         (drv-c (sh/path-join wd "leaf_s_unit_drv.c"))
+         (drv-exe (sh/path-join wd "leaf_s_unit_drv"))
+         (_ (write-file drv-c (cat (leaf-s-unit-src-a hdr) (leaf-s-unit-src-b))))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                (cat "-I" core-dir) drv-c leaf-obj hc-obj "-o" drv-exe) "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] adm_core_leaf_s unit build: " (at rc 2))) 1)
+      (let ((rr (sh/exec-cmd (list drv-exe) "")))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_core_leaf_s unit"))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] adm_core_leaf_s unit run: " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; Compile and audit lib/db_mobile/adm_core_leaf_s.aln across all 6 native ELF64 + Apple Mach-O64 targets.
+(def- run-leaf-s-6target-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
+         (hdr (sh/path-join wd "adm_core_leaf_s.h"))
+         (specs (list (vec "x86-64-linux" nil 62 0)
+                      (vec "aarch64-linux-android" (list "--android-api" "28") 183 0)
+                      (vec "x86-64-linux-android" (list "--android-api" "28") 62 0)
+                      (vec "aarch64-apple-ios" (list "--minos" "17.0") 2 1114112)
+                      (vec "aarch64-apple-ios-sim" (list "--minos" "17.0") 7 1114112)
+                      (vec "aarch64-apple-darwin" (list "--minos" "14.0") 1 917504)))
+         (r1 (run-leaf-s-specs alien-bin src wd hdr specs t))
+         (r2 (if (fx= r1 0)
+               (let ((rc (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) "")))
+                 (if (fx= (at rc 0) 0) 0 (progn (print-err (cat "[FAIL] adm_core_leaf_s --emit-header: " (at rc 2))) 1)))
+               r1))
+         (r3 (if (fx= r2 0) (run-leaf-s-unit-check root wd cc hdr) r2)))
+    (if (fx= r3 0)
+      (progn (print "[PASS] adm_core_leaf_s 6-target ELF64+Mach-O64 (--verify-ir, 0 UND, 0 x18/x28, C99+C11 1:1 header)") 0)
+      1)))
+
+;; Iterate over 6-target spec list compiling and verifying each object file.
+(def- run-leaf-s-specs ((alien str) (src str) (wd str) (hdr str) (xs (list (vec any))) (emit-h bool)) -> i64
+      (!io !fs-ro !exec)
+  (if (null xs)
+    0
+    (let* ((sp (car xs))
+           (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
+           (obj (sh/path-join wd (cat "leaf6_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (rc (sh/exec-cmd cmd ""))
+           (ok (and (fx= (at rc 0) 0)
+                    (if (fx> mver 0) (verify-leaf-macho obj kind mver) (verify-leaf-elf obj kind)))))
+      (if ok
+        (run-leaf-s-specs alien src wd hdr (cdr xs) nil)
+        (progn (print-err (cat "[FAIL] adm_core_leaf_s target " tgt ": " (at rc 2))) 1)))))
+
 ;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -742,7 +1099,8 @@
                  (hc-obj (build-host-codec-obj root wd))
                  (r3 (if (null hc-obj)
                        1
-                       (let* ((r0 (run-hc-adrs-step-check root wd cc hc-obj))
+                       (let* ((r-s6 (run-leaf-s-6target-check root wd cc))
+                              (r0 (if (fx= r-s6 0) (run-hc-adrs-step-check root wd cc hc-obj) r-s6))
                               (r0a (if (fx= r0 0) (run-hc-crc32c-check root wd cc hc-obj) r0))
                               (r0b (if (fx= r0a 0) (run-wave5a-store-check root wd cc hc-obj) r0a))
                               (r1 (if (fx= r0b 0)
