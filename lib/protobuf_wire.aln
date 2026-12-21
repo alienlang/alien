@@ -4,7 +4,8 @@
   (export vsize32 vsize64 put-varint put-v32 put-v64 put-tag-fast put-len-fast put-u32 rd-varint rd-len rd-tag code-msg skip-wire skip-group utf8-ok?
           clip perr kind-wire kind-width packable? scalar-kind kind-name sat+ len-c be32 unlen tag-size put-tag
           quoted hex-pad esc-len cesc-loop put-len-str map-list stamp-nums push-all pvec-to-list pvec-rev kind64?
-          small-nth small-set tx-fail-code tx-room tx-line tx-open tx-close tx-quoted)
+          small-nth small-set tx-fail-code tx-room tx-line tx-open tx-close tx-empty-block tx-empty-repeat
+          tx-quoted-slice tx-quoted)
   (import result :as res)
   (import json_scan :as scan)
 
@@ -403,9 +404,32 @@
       (if (fx= (strbuf-len r) 1) r
         (strbuf-push-str! (strbuf-push-str! r ind) "}\n"))))
 
+  ;; Appends `ind label {\nind }\n` in one capacity check (empty submessage fast path).
+  (def- tx-empty-block ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (fxshl (len ind) 1) (len label)) 5))))
+      (if (fx= (strbuf-len r) 1) r
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) " {\n") ind) "}\n"))))
+
+  ;; Appends k copies of prebuilt block blk into sb (O(1) stack).
+  (def- tx-empty-repeat-loop ((sb !strbuf) (blk str) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (tx-empty-repeat-loop (strbuf-push-str! sb blk) blk (fx- k 1))))
+
+  ;; Appends k empty `ind label {\nind }\n` blocks after one overflow-free upfront capacity check.
+  (def- tx-empty-repeat ((cap i64) (sb !strbuf) (ind str) (label str) (k i64)) -> !strbuf
+    (let ((n0 (strbuf-len sb)))
+      (if (or (fx<= k 0) (fx= n0 1)) sb
+        (let ((unit (fx+ (fx+ (fxshl (len ind) 1) (len label)) 5)) (rem (fx- cap n0)))
+          (if (fx> k (fx/ rem unit))
+            (tx-fail-code sb 1)
+            (tx-empty-repeat-loop sb (cat ind label " {\n" ind "}\n") k))))))
+
+  ;; Appends `ind label: "escaped x[off..end)"`, checking escaped size against cap first.
+  (def- tx-quoted-slice ((cap i64) (sb !strbuf) (ind str) (label str) (x str) (off i64) (end i64)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x off end 0) 5)))))
+      (if (fx= (strbuf-len r) 1) r
+        (let (((q !strbuf) (cesc-loop x off end (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") 34))))
+          (strbuf-push-byte! (strbuf-push-byte! q 34) 10)))))
+
   ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking escaped size against cap first.
   (def- tx-quoted ((cap i64) (sb !strbuf) (ind str) (label str) (x str)) -> !strbuf
-    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x 0 (len x) 0) 5)))))
-      (if (fx= (strbuf-len r) 1) r
-        (let (((q !strbuf) (cesc-loop x 0 (len x) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") 34))))
-          (strbuf-push-byte! (strbuf-push-byte! q 34) 10))))))
+    (tx-quoted-slice cap sb ind label x 0 (len x))))

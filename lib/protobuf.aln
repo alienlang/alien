@@ -41,8 +41,8 @@
   (import protobuf_num)
   (import protobuf_fast)
   (import protobuf_grammar :as pg)
-  (import protobuf_grammar :only (parse-raw build-schema PbMsgDef pbmsgdef-name pbmsgdef-fields pbmsgdef-names
-          pbmsgdef-order pbmsgdef-oneofs pbmsgdef-index PbEnumDef pbenumdef-values pbenumdef-names
+  (import protobuf_grammar :only (parse-raw build-schema pb-tape-to-text PbMsgDef pbmsgdef-name pbmsgdef-fields
+          pbmsgdef-names pbmsgdef-order pbmsgdef-oneofs pbmsgdef-index PbEnumDef pbenumdef-values pbenumdef-names
           pbschema-msgs pbschema-enums pbschema-fast))
 
   ;; --- Data model ---
@@ -885,6 +885,10 @@
                           ((fx< b 0) (DecErr (code-msg b)))
                           ((null smd) (DecErr (cat "protobuf: unknown message type " (clip (pbfielddef-type-name fd)))))
                           ((fx> (fx+ depth 1) (deccx-maxd cx)) (DecErr (code-msg -6)))
+                          ((and (fx= a b) (fx= (pbfielddef-label fd) 2))
+                           (let ((em (make-pbmsg (pbmsgdef-name smd) nil nil nil 0 0 (map) smd 0)))
+                             (bind ((nvok bool) (nvd i64)) (seal-sub vok vd fast em)
+                               (dec-msg-loop cx s md b end depth b1 (list-append fd msg (PbMsgV em)) nvok nvd ks))))
                           (t (let* ((base (merge-base fd msg)) (ok0 (or (fx= (pbmsg-seq base) 0) (eq (pbmsg-vmd base) smd))))
                                (dec-msg-loop cx s smd a b (fx+ depth 1) b1 base ok0 (if ok0 (pbmsg-vdepth base) 0)
                                              (cons (DKMsg md fd b end depth msg vok vd fast) ks))))))))
@@ -1750,9 +1754,7 @@
               (if (null i) (res/None) (res/Some (pbentry-val (entry-nth d i))))))))))
 
   ;; Repeated value of the items of a list; a non-PbVal item or an improper tail becomes an item pb-set rejects.
-  (def (pb-list a) ((xs a)) -> PbVal
-    (PbList (list-to-pvec xs (pvec-empty) 0)))
-
+  (def (pb-list a) ((xs a)) -> PbVal (PbList (list-to-pvec xs (pvec-empty) 0)))
   ;; Pushes list items onto acc in order (at most 2^28 items), marking a bad item or tail with an empty PbMapV.
   (def- (list-to-pvec a) ((xs a) (acc (pvec PbVal)) (n i64)) -> (pvec PbVal)
     (cond
@@ -1760,49 +1762,26 @@
       ((or (not (pairp xs)) (fx>= n 268435456)) (pvec-push acc (bad-item)))
       (t (let* (((p (pair a a)) (pb-cast xs)) (x (car p)))
            (if (pbval-p x) (list-to-pvec (cdr p) (pvec-push acc (pb-cast x)) (fx+ n 1)) (pvec-push acc (bad-item)))))))
-
   ;; A value no list element kind accepts (pb-set and pb-add reject it).
-  (def- bad-item () -> PbVal
-    (PbMapV (empty-mapdata)))
-
+  (def- bad-item () -> PbVal (PbMapV (empty-mapdata)))
   ;; Items of a repeated value (nil for other values).
-  (def pb-list-items ((v PbVal)) -> (list PbVal)
-    (let ((xs (items-of v))) (pvec-to-list xs (fx- (pvec-len xs) 1) nil)))
-
+  (def pb-list-items ((v PbVal)) -> (list PbVal) (let ((xs (items-of v))) (pvec-to-list xs (fx- (pvec-len xs) 1) nil)))
   ;; Entries of a map value as (key . value) pairs in insertion order.
-  (def pb-map-entries ((v PbVal)) -> (list (pair PbVal PbVal))
-    (let ((d (mapdata-of v)))
-      (entry-pairs (entries-in-order d) nil)))
-
+  (def pb-map-entries ((v PbVal)) -> (list (pair PbVal PbVal)) (entry-pairs (entries-in-order (mapdata-of v)) nil))
   ;; (key . value) pairs of the entries es, in order.
   (def- entry-pairs ((es (list PbEntry)) (acc (list (pair PbVal PbVal)))) -> (list (pair PbVal PbVal))
-    (if (null es)
-      (reverse acc)
-      (entry-pairs (cdr es) (cons (cons (pbentry-key (car es)) (pbentry-val (car es))) acc))))
-
+    (if (null es) (reverse acc) (entry-pairs (cdr es) (cons (cons (pbentry-key (car es)) (pbentry-val (car es))) acc))))
   ;; Signed 64-bit value from the low 64 bits of any exact integer (BigInts wrap as in C; non-integers give 0).
-  (def (pb-int64 a) ((n a)) -> PbVal
-    (PbLong (pb-u64-from-i64 n)))
-
+  (def (pb-int64 a) ((n a)) -> PbVal (PbLong (pb-u64-from-i64 n)))
   ;; Float value (an f64 rounded to binary32; exact integers are converted first, anything else is 0.0).
-  (def (pb-float a) ((x a)) -> PbVal
-    (PbFloat (pb-f32-bits (any-f64 x))))
-
+  (def (pb-float a) ((x a)) -> PbVal (PbFloat (pb-f32-bits (any-f64 x))))
   ;; Double value (exact integers are converted first, anything else is 0.0).
-  (def (pb-double a) ((x a)) -> PbVal
-    (PbDouble (pb-f64-bits (any-f64 x))))
-
+  (def (pb-double a) ((x a)) -> PbVal (PbDouble (pb-f64-bits (any-f64 x))))
   ;; Native f64 of a float or double value (0.0 for other values).
   (def pb-val-f64 ((v PbVal)) -> f64
-    (match v
-      ((PbFloat b) (f32-of-bits b))
-      ((PbDouble u) (pb-f64-from-bits u))
-      (_ 0.0)))
+    (match v ((PbFloat b) (f32-of-bits b)) ((PbDouble u) (pb-f64-from-bits u)) (_ 0.0)))
 
   ;; --- Text format ---
-  ;; Text of binary64 bits: shortest round-trip decimal, "inf", "-inf" or "nan".
-  (def- double-text ((u PbU64)) -> str (double-text-limbs (pbu64-hi u) (pbu64-lo u)))
-
   ;; Text of a non-message value of kind (enum names from the schema when known).
   (def- scalar-text ((schema PbSchema) (kind i64) (tn str) (v PbVal)) -> str
     (case kind
@@ -1810,13 +1789,19 @@
       ((4 6) (pb-u64-to-udec (val-u64 v)))
       (8 (if (val-bool v) "true" "false"))
       (2 (float-text (val-i64 v)))
-      (1 (double-text (val-u64 v)))
+      (1 (let ((u (val-u64 v))) (double-text-limbs (pbu64-hi u) (pbu64-lo u))))
       ((9 12) (quoted (val-str v)))
       (14 (let ((ed (map-get (pbschema-enums schema) tn)))
-            (if (null ed)
-              (str (val-i64 v))
-              (map-get-or (pbenumdef-values ed) (val-i64 v) (str (val-i64 v))))))
+            (if (null ed) (str (val-i64 v)) (map-get-or (pbenumdef-values ed) (val-i64 v) (str (val-i64 v))))))
       (else (str (val-i64 v)))))
+
+  ;; True when every item in xs is an empty PbMsgV whose type exists in schema.
+  (def- tx-empty-only? ((sc PbSchema) (xs (list PbVal))) -> bool
+    (if (null xs) t
+      (match (car xs)
+        ((PbMsgV sm) (and (null (pbmsg-slots sm)) (null (pbmsg-unknown sm)) (not (null (find-msg sc (pbmsg-type sm))))
+                          (tx-empty-only? sc (cdr xs))))
+        (_ nil))))
 
   ;; Text printer context: schema and the output byte and nesting limits.
   (struct TxCx (schema PbSchema) (maxd i64) (cap i64))
@@ -1854,7 +1839,12 @@
              (let ((lab (pbfielddef-label fd)) (v (pbslot-val sl)))
                (cond
                  ((not (fits? fd v)) (tx-fail-code sb 3))
-                 ((null v) (tx-work cx (TWItems fd (reverse (pbslot-items sl)) ind depth) (cons next stk) sb))
+                 ((null v)
+                  (if (and (fx= (pbfielddef-kind fd) 11) (fx<= (fx+ depth 1) (txcx-maxd cx))
+                           (tx-empty-only? (txcx-schema cx) (pbslot-items sl)))
+                    (let (((s1 !strbuf) (tx-empty-repeat (txcx-cap cx) sb ind (pbfielddef-name fd) (pbslot-n sl))))
+                      (if (fx= (strbuf-len s1) 1) s1 (tx-work cx next stk s1)))
+                    (tx-work cx (TWItems fd (reverse (pbslot-items sl)) ind depth) (cons next stk) sb)))
                  ((fx= lab 3) (tx-work cx (TWEnts fd (entry-order t (mapdata-of v)) ind depth) (cons next stk) sb))
                  ((and (fx= lab 0) (default-val? v)) (tx-work cx next stk sb))
                  (t (tx-work cx (TWVal fd (pbfielddef-name fd) v ind depth) (cons next stk) sb))))))))
@@ -1886,10 +1876,6 @@
                      ((PbBytes x) (tx-quoted (txcx-cap cx) sb ind label x))
                      (_ (tx-line (txcx-cap cx) sb ind label (scalar-text (txcx-schema cx) (pbfielddef-kind fd) (pbfielddef-type-name fd) v))))))
               (if (or (fx= (strbuf-len s1) 1) (null stk)) s1 (tx-work cx (car stk) (cdr stk) s1))))))))
-
-  ;; Prints the fields of m (ascending numbers, sorted map keys) and then its unknown records in O(1) stack.
-  (def- tx-msg ((cx TxCx) (md PbMsgDef) (m PbMsg) (ind str) (depth i64) (sb !strbuf)) -> !strbuf
-    (tx-work cx (TWMsg md m ind depth) nil sb))
 
   ;; Prints the unknown records us in order as `number: value` (varint decimal, fixed hex, length-delimited quoted).
   (def- tx-unknown ((cx TxCx) (us (list PbField)) (ind str) (sb !strbuf)) -> !strbuf
@@ -1944,27 +1930,28 @@
                                        (tx-sem-work cx (TSWFields smd sm (slots-keys (pbmsg-slots sm)) (fx+ depth 1)) (cons next stk)))))
                       (_ (tx-sem-work cx next stk))))))))))))
 
-  ;; Walks fields of m on the cold semantic-error path in O(1) stack, matching tx-msg traversal order.
-  (def- tx-sem-msg ((cx TxCx) (md PbMsgDef) (m PbMsg) (nums (list i64)) (depth i64)) -> str
-    (tx-sem-work cx (TSWFields md m nums depth) nil))
-
   ;; Text format of msg under opts (max-bytes caps the output, max-depth the nesting), written into one growing buffer;
   ;; a message whose binary size passes 4 x max-bytes fails at once (its text is always longer than binary size / 3.2).
   (def pb-to-text-opts ((schema PbSchema) (msg PbMsg) (o PbOpts)) -> (res/Result str str)
-    (let ((md (find-msg schema (pbmsg-type msg))) (cx (make-txcx schema (pbopts-lim-depth o) (pbopts-lim-bytes o))))
+    (let ((md (find-msg schema (pbmsg-type msg))) (tp (msg-tape msg)))
       (cond
         ((null md) (perr (cat "unknown message type " (clip (pbmsg-type msg)))))
         ((fx> (msg-size msg) (fx* 4 (pbopts-lim-bytes o))) (perr "text output exceeds max-bytes"))
-        (t (let* ((m (ensure-mat msg)) (out (strbuf-to-str (tx-msg cx md m "" 0 (strbuf-new 256)))))
-             (if (fx= (len out) 1)
-               (case (byte out 0)
-                 (1 (res/Err "protobuf: text output exceeds max-bytes")) (2 (res/Err (code-msg -6)))
-                 (else (res/Err (tx-sem-msg cx md m (slots-keys (pbmsg-slots m)) 0))))
-               (res/Ok out)))))))
+        (t (let ((fast (if (and (not (null tp)) (equal (pbmsg-type msg) (pbmsgdef-name md))
+                                (plan-same? (pbtape-plan tp) (pbschema-fast schema))
+                                (fx<= (pbtape-maxd tp) (pbopts-lim-depth o)))
+                         (pb-tape-to-text schema md tp (pbopts-lim-bytes o)) nil)))
+             (if (not (null fast)) fast
+               (let* ((cx (make-txcx schema (pbopts-lim-depth o) (pbopts-lim-bytes o)))
+                      (m (ensure-mat msg)) (out (strbuf-to-str (tx-work cx (TWMsg md m "" 0) nil (strbuf-new 256)))))
+                 (if (fx= (len out) 1)
+                   (case (byte out 0)
+                     (1 (res/Err "protobuf: text output exceeds max-bytes")) (2 (res/Err (code-msg -6)))
+                     (else (res/Err (tx-sem-work cx (TSWFields md m (slots-keys (pbmsg-slots m)) 0) nil))))
+                   (res/Ok out)))))))))
 
   ;; Protobuf text format of msg: fields by number, sorted map entries, unknown records last, 2-space indent.
-  (def pb-to-text ((schema PbSchema) (msg PbMsg)) -> (res/Result str str)
-    (pb-to-text-opts schema msg (pb-default-opts)))
+  (def pb-to-text ((schema PbSchema) (msg PbMsg)) -> (res/Result str str) (pb-to-text-opts schema msg (pb-default-opts)))
 
   ;; ---------------------------------------------------------------------------
   ;; Schema: a proto3 subset of the .proto language (resolution lives in protobuf_grammar)

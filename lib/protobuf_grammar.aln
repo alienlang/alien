@@ -1,4 +1,4 @@
-;;; lib/protobuf_grammar.aln -- Raw proto3 grammar and name resolution, independent of the public protobuf types.
+;;; lib/protobuf_grammar.aln -- Raw proto3 grammar, name resolution, and direct PbTape streaming text formatting.
 
 (module protobuf_grammar
   (export parse-raw PState pstate-msgs pstate-enums pstate-pkg
@@ -11,10 +11,13 @@
           pbfielddef-packed pbfielddef-type-name pbfielddef-key-kind pbfielddef-oneof
           PbMsgDef make-pbmsgdef pbmsgdef-p pbmsgdef-name pbmsgdef-fields pbmsgdef-names pbmsgdef-order
           pbmsgdef-oneofs pbmsgdef-index
-          PbSchema make-pbschema pbschema-p pbschema-msgs pbschema-enums pbschema-fast build-schema)
+          PbSchema make-pbschema pbschema-p pbschema-msgs pbschema-enums pbschema-fast build-schema pb-tape-to-text)
   (import result :as res)
-  (import protobuf_wire :only (clip perr scalar-kind packable? kind-wire))
-  (import protobuf_fast :only (dense-fields PbFastPlan make-pbfastplan pack-field-meta))
+  (import protobuf_wire :only (clip perr scalar-kind packable? kind-wire rd-varint tx-fail-code tx-line tx-open
+                                tx-close tx-empty-block tx-quoted-slice))
+  (import protobuf_num :only (float-text s32))
+  (import protobuf_fast :only (dense-fields dense-get double-text-limbs PbFastPlan make-pbfastplan pack-field-meta
+                                PbTape pbtape-src pbtape-tv pbtape-tstart pbtape-tlen))
 
   ;; Lexical token: kind 0 identifier, 1 number, 2 string, 3 punctuation, 4 end of input; its text (a string's
   ;; contents) and its byte offset.
@@ -828,4 +831,140 @@
                                  ((res/Err e) (res/Err e))
                                  ((res/Ok msgs) (match (build-enums (pstate-enums st) (map))
                                                   ((res/Err e) (res/Err e))
-                                                  ((res/Ok enums) (res/Ok (make-pbschema msgs enums (build-fast-plan msgs)))))))))))))
+                                                  ((res/Ok enums) (res/Ok (make-pbschema msgs enums (build-fast-plan msgs))))))))))))
+
+  ;; Explicit parent frame for O(1)-stack direct PbTape text formatting on Wasm32 --wasm-no-tail-call.
+  (struct TxFrame (md PbMsgDef) (end-i i64) (ind str))
+
+  ;; Formats a packed uint32 wire slice src[p..end) directly into text lines without allocating a list or vector.
+  (def- tx-tape-pack-u32 ((cap i64) (sb !strbuf) (ind str) (label str) (src str) (p i64) (end i64)) -> !strbuf
+    (if (fx>= p end) sb
+      (let ((b (byte src p)))
+        (if (fx< b 128)
+          (let (((s1 !strbuf) (tx-line cap sb ind label (str b))))
+            (if (fx= (strbuf-len s1) 1) s1 (tx-tape-pack-u32 cap s1 ind label src (fx+ p 1) end)))
+          (bind ((hi i64) (lo i64) (q i64)) (rd-varint src p end)
+            (if (or (fx< q 0) (not (fx= hi 0))) (tx-fail-code sb 3)
+              (let (((s1 !strbuf) (tx-line cap sb ind label (str lo))))
+                (if (fx= (strbuf-len s1) 1) s1 (tx-tape-pack-u32 cap s1 ind label src q end)))))))))
+
+  ;; Formats one non-recursive scalar tape entry (k in {1, 2, 3, 5, 6}) directly into sb; returns 1-byte sentinel on error.
+  (def- tx-tape-scalar ((sc PbSchema) (tv i64-vec) (md PbMsgDef) (i i64) (end-i i64) (ind str) (cap i64)
+                        (w i64) (k i64) (sb !strbuf)) -> !strbuf
+    (case k
+      (1 (let* ((fnum (fxshr w 39)) (v (fxand (fxshr w 4) 4294967295))
+                (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+           (if (or (not (fx= (fxand (fxshr w 36) 7) 0)) (null fd) (and (fx= (pbfielddef-label fd) 0) (fx= v 0)))
+             (tx-fail-code sb 3)
+             (let ((txt (case (pbfielddef-kind fd)
+                          (8 (if (fx= v 0) "false" "true"))
+                          (5 (str (s32 v)))
+                          ((3 4 13) (str v))
+                          (14 (let* ((iv (s32 v)) (ed (map-get (pbschema-enums sc) (pbfielddef-type-name fd))))
+                                (if (null ed) (str iv) (map-get-or (pbenumdef-values ed) iv (str iv)))))
+                          (else nil))))
+               (if (null txt) (tx-fail-code sb 3) (tx-line cap sb ind (pbfielddef-name fd) txt))))))
+      (2 (if (or (fx>= (fx+ i 1) end-i) (not (fx= (fxand (fxshr w 4) 7) 0))) (tx-fail-code sb 3)
+           (let* ((fnum (fxshr w 7)) (sv (i64-vec-ref tv (fx+ i 1)))
+                  (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+             (if (or (null fd) (and (fx= (pbfielddef-label fd) 0) (fx= sv 0))) (tx-fail-code sb 3)
+               (let ((kind (pbfielddef-kind fd)))
+                 (if (or (and (fx= kind 17) (fx>= sv -2147483648) (fx<= sv 2147483647))
+                         (and (fx= kind 18) (fx>= sv -36028797018963968) (fx<= sv 36028797018963967)))
+                   (tx-line cap sb ind (pbfielddef-name fd) (str sv))
+                   (tx-fail-code sb 3)))))))
+      (3 (if (or (fx>= (fx+ i 1) end-i) (not (fx= (fxand (fxshr w 4) 7) 0))) (tx-fail-code sb 3)
+           (let* ((fnum (fxshr w 7)) (u (i64-vec-ref tv (fx+ i 1)))
+                  (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+             (if (or (null fd) (fx< u 0) (fx> u 72057594037927935) (and (fx= (pbfielddef-label fd) 0) (fx= u 0))
+                     (not (or (fx= (pbfielddef-kind fd) 3) (fx= (pbfielddef-kind fd) 4))))
+               (tx-fail-code sb 3)
+               (tx-line cap sb ind (pbfielddef-name fd) (str u))))))
+      (5 (let* ((fnum (fxshr w 39)) (v (fxand (fxshr w 4) 4294967295))
+                (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+           (if (or (not (fx= (fxand (fxshr w 36) 7) 5)) (null fd) (and (fx= (pbfielddef-label fd) 0) (fx= v 0)))
+             (tx-fail-code sb 3)
+             (case (pbfielddef-kind fd)
+               (2 (tx-line cap sb ind (pbfielddef-name fd) (float-text v)))
+               (7 (tx-line cap sb ind (pbfielddef-name fd) (str v)))
+               (15 (tx-line cap sb ind (pbfielddef-name fd) (str (s32 v))))
+               (else (tx-fail-code sb 3))))))
+      (else (if (or (fx>= (fx+ i 1) end-i) (not (fx= (fxand (fxshr w 36) 7) 1))) (tx-fail-code sb 3)
+              (let* ((fnum (fxshr w 39)) (hi (fxand (fxshr w 4) 4294967295)) (lo (i64-vec-ref tv (fx+ i 1)))
+                     (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+                (if (or (null fd) (fx< lo 0) (fx> lo 4294967295) (and (fx= (pbfielddef-label fd) 0) (fx= hi 0) (fx= lo 0)))
+                  (tx-fail-code sb 3)
+                  (case (pbfielddef-kind fd)
+                    (1 (tx-line cap sb ind (pbfielddef-name fd) (double-text-limbs hi lo)))
+                    (6 (tx-line cap sb ind (pbfielddef-name fd) (str (+ (* hi 4294967296) lo))))
+                    (16 (let ((u (+ (* hi 4294967296) lo)))
+                          (tx-line cap sb ind (pbfielddef-name fd)
+                                   (if (fx>= hi 2147483648) (str (- u 18446744073709551616)) (str u)))))
+                    (else (tx-fail-code sb 3)))))))))
+
+  ;; Formats one length-delimited tape entry (string, bytes, or packed uint32 slice) directly into sb.
+  (def- tx-tape-len ((src str) (md PbMsgDef) (fnum i64) (off i64) (n i64) (ind str) (cap i64) (sb !strbuf)) -> !strbuf
+    (let ((slen (len src)) (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+      (if (or (null fd) (fx< off 0) (fx> off slen) (fx> n (fx- slen off))) (tx-fail-code sb 3)
+        (let ((kind (pbfielddef-kind fd)) (lab (pbfielddef-label fd)))
+          (cond
+            ((or (fx= kind 9) (fx= kind 12))
+             (if (and (fx= lab 0) (fx= n 0)) (tx-fail-code sb 3)
+               (tx-quoted-slice cap sb ind (pbfielddef-name fd) src off (fx+ off n))))
+            ((and (fx= lab 2) (fx= kind 13) (pbfielddef-packed fd))
+             (tx-tape-pack-u32 cap sb ind (pbfielddef-name fd) src off (fx+ off n)))
+            (t (tx-fail-code sb 3)))))))
+
+  ;; Strictly self-tail-recursive direct PbTape text formatter (zero PbMsg materialization, O(1) stack on Wasm32).
+  (def- tx-tape-loop ((sc PbSchema) (src str) (tv i64-vec) (md PbMsgDef) (i i64) (end-i i64) (ind str)
+                      (cap i64) (stk (list TxFrame)) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end-i)
+      (if (null stk) sb
+        (let* ((fr (car stk)) ((s1 !strbuf) (tx-close cap sb (txframe-ind fr))))
+          (if (fx= (strbuf-len s1) 1) s1
+            (tx-tape-loop sc src tv (txframe-md fr) i (txframe-end-i fr) (txframe-ind fr) cap (cdr stk) s1))))
+      (let* ((w (i64-vec-ref tv i)) (k (fxand w 15)))
+        (cond
+          ((fx= k 0)
+           (if (fx>= (fx+ i 1) end-i) (tx-fail-code sb 3)
+             (let* ((tag (fxshr w 31)) (fnum (fxshr w 34)) (nxt (fxand (i64-vec-ref tv (fx+ i 1)) 67108863))
+                    (fd (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) fnum)))
+               (if (or (fx= tag 0) (not (fx= (fxand tag 7) 2)) (fx< nxt (fx+ i 2)) (fx> nxt end-i)
+                       (null fd) (not (fx= (pbfielddef-kind fd) 11)))
+                 (tx-fail-code sb 3)
+                 (let ((smd (map-get (pbschema-msgs sc) (pbfielddef-type-name fd))))
+                   (cond
+                     ((null smd) (tx-fail-code sb 3))
+                     ((fx= nxt (fx+ i 2))
+                      (let (((s1 !strbuf) (tx-empty-block cap sb ind (pbfielddef-name fd))))
+                        (if (fx= (strbuf-len s1) 1) s1
+                          (tx-tape-loop sc src tv md nxt end-i ind cap stk s1))))
+                     (t (let (((s1 !strbuf) (tx-open cap sb ind (pbfielddef-name fd))))
+                          (if (fx= (strbuf-len s1) 1) s1
+                            (tx-tape-loop sc src tv smd (fx+ i 2) nxt (cat ind "  ") cap
+                                          (cons (make-txframe md end-i ind) stk) s1))))))))))
+          ((or (fx= k 1) (fx= k 5))
+           (let (((s1 !strbuf) (tx-tape-scalar sc tv md i end-i ind cap w k sb)))
+             (if (fx= (strbuf-len s1) 1) s1 (tx-tape-loop sc src tv md (fx+ i 1) end-i ind cap stk s1))))
+          ((or (fx= k 2) (fx= k 3) (fx= k 6))
+           (let (((s1 !strbuf) (tx-tape-scalar sc tv md i end-i ind cap w k sb)))
+             (if (fx= (strbuf-len s1) 1) s1 (tx-tape-loop sc src tv md (fx+ i 2) end-i ind cap stk s1))))
+          ((fx= k 7)
+           (if (not (fx= (fxand (fxshr w 4) 7) 2)) (tx-fail-code sb 3)
+             (let (((s1 !strbuf) (tx-tape-len src md (fxand (fxshr w 7) 15) (fxshr w 35) (fxand (fxshr w 11) 16777215) ind cap sb)))
+               (if (fx= (strbuf-len s1) 1) s1 (tx-tape-loop sc src tv md (fx+ i 1) end-i ind cap stk s1)))))
+          ((fx= k 8)
+           (if (or (fx>= (fx+ i 1) end-i) (not (fx= (fxand (fxshr w 31) 7) 2))) (tx-fail-code sb 3)
+             (let (((s1 !strbuf) (tx-tape-len src md (fxshr w 34) (i64-vec-ref tv (fx+ i 1)) (fxand (fxshr w 4) 134217727) ind cap sb)))
+               (if (fx= (strbuf-len s1) 1) s1 (tx-tape-loop sc src tv md (fx+ i 2) end-i ind cap stk s1)))))
+          (t (tx-fail-code sb 3))))))
+
+  ;; Formats a schema-validated PbTape directly to protobuf text; returns nil on forged/unsupported tape entries.
+  (def pb-tape-to-text ((sc PbSchema) (md PbMsgDef) (tp PbTape) (cap i64)) -> (? (res/Result str str))
+    (let* ((tv (pbtape-tv tp)) (ts (pbtape-tstart tp)) (tlen (pbtape-tlen tp)) (n (i64-vec-len tv)))
+      (if (or (fx< ts 0) (fx< tlen ts) (fx> tlen n))
+        nil
+        (let ((out (strbuf-to-str (tx-tape-loop sc (pbtape-src tp) tv md ts tlen "" cap nil (strbuf-new 256)))))
+          (if (fx= (len out) 1)
+            (if (fx= (byte out 0) 1) (res/Err "protobuf: text output exceeds max-bytes") nil)
+            (res/Ok out)))))))
