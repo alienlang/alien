@@ -195,7 +195,17 @@
       (list "bench/verify/jwt_checked/JwtCheckedExtracted.lean")
       (list "lib/jwt_checked.aln" "bench/verify/jwt_checked/jwt_roots.txt")
       (list "bench/verify/jwt_checked/JwtCheckedProof.lean")
-      "./bench/verify/jwt_checked/check-jwt-extraction.aln --update")))
+      "./bench/verify/jwt_checked/check-jwt-extraction.aln --update")
+    (script-entry "http1-checked" "bench/verify/http1_checked/check-http1-extraction.aln" (list "--check")
+      (list "bench/verify/http1_checked/Http1CheckedExtracted.lean")
+      (list "lib/http1_checked.aln" "bench/verify/http1_checked/http1_roots.txt")
+      (list "bench/verify/http1_checked/Http1CheckedProof.lean")
+      "./bench/verify/http1_checked/check-http1-extraction.aln --update")
+    (script-entry "uri-checked" "bench/verify/uri_checked/check-uri-extraction.aln" (list "--check")
+      (list "bench/verify/uri_checked/UriCheckedExtracted.lean")
+      (list "lib/uri_checked.aln" "bench/verify/uri_checked/uri_roots.txt")
+      (list "bench/verify/uri_checked/UriCheckedProof.lean")
+      "./bench/verify/uri_checked/check-uri-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
