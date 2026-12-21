@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetWlV4Safety: universal Lean 4 safety theorems (WL4_S1..WL4_S13), refinement theorems
   against frozen v3 OsNetWlExtracted (WL4_REF_R11, WL4_REF_R12, WL4_REF_R13, WL4_REF_R15),

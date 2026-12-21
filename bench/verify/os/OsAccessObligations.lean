@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsAccessObligations: Independent elaborated statement-type obligation checker for
   AlienFS Proven Access safety theorems (A1..A16, incl. A10b, A13e universal list proofs,

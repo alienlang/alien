@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetAccessBridge: theorem N17_prov_rule_matches_os_access (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.4).
   Proves, over the _typed companions only (without mixing AlienFS and AlienNet AVal models), that for all

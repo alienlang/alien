@@ -21,19 +21,24 @@
 
 (import str :as s)
 (import sh :as sh)
+(import os_sys :as osys)
+(import os_ref :as osref)
 
 ;; Ordered list of AlienOS Lean 4 proof modules (dependency order: model -> subsystem proofs -> master invariants).
 (def- os-lean-modules () -> (list str)
   (list "AlienOSModel" "CapProofs" "FrameProofs" "IpcProofs" "MovePageProofs" "KernelInvariants"))
 
-;; AlienFS Proven Access Lean 4 modules audited separately by `make verify-alienfs` (tests/run_os_access_test.aln).
+;; AlienFS Proven Access & Flash Journal Lean 4 modules audited separately by `make verify-alienfs`.
 (def- alienfs-lean-modules () -> (list str)
-  (list "OsAccessExtracted" "OsAccessSafety" "OsAccessObligations" "AlienOsAccessCert"))
+  (list "OsAccessExtracted" "OsAccessSafety" "OsAccessObligations" "AlienOsAccessCert"
+        "OsFsFlashJournalSafety"))
 
 ;; AlienOS boot, package and keystore Lean 4 modules audited separately by `make verify-alienboot`
 ;; (tests/run_os_boot_access_test.aln).
 (def- alienboot-lean-modules () -> (list str)
-  (list "OsBootAccessExtracted" "OsBootAccessSafety" "OsBootAccessObligations" "AlienOsBootCert"))
+  (list "OsBootAccessExtracted" "OsBootAccessSafety" "OsBootAccessObligations" "AlienOsBootCert"
+        "OsBootSmExtracted" "OsBootCtlSafety" "OsBootCommitSafety" "OsKeystoreSafety" "OsInitSafety"
+        "OsBootM5SmExtracted" "OsBootM5Safety"))
 
 ;; HW-HAL Proven Device Access Lean 4 modules audited separately by `make verify-alienhal`
 ;; (tests/run_os_dev_access_test.aln).
@@ -56,7 +61,12 @@
         "OsNetTcpExtracted" "OsNetTcpSafety" "OsNetIpv6Extracted" "OsNetIpv6Safety"
         "OsNetTcpSrvExtracted" "OsNetTcpSrvSafety" "OsNetTlsNativeExtracted" "OsNetTlsNativeSafety"
         "OsNetQuicExtracted" "OsNetQuicSafety" "OsNetH3Extracted" "OsNetH3Safety"
-        "OsNetBrowserTabExtracted" "OsNetBrowserTabSafety" "OsNetHardeningSafety"
+        "OsNetBrowserTabExtracted" "OsNetBrowserTabSafety"
+        "OsNetHardeningSafety"
+        "OsNetWlExtracted" "OsNetWlSafety" "OsNetWlObligations" "AlienOsWlCert"
+        "OsNetWlSmSafety"
+        "OsNetWlV4Extracted" "OsNetWlV4Safety" "OsNetWlV4SmSafety"
+        "OsNetWlV4CompExtracted" "OsNetWlV4CompSafety"
         "OsNetFreestandingBridge"))
 
 ;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`
@@ -725,7 +735,8 @@
     (if (and ok4
              (run-axioms-audit lean olean-dir pubs)
              (check-canonical-gate m4)
-             (check-lean-spec m4))
+             (check-lean-spec m4)
+             (run-alien-os-lean-differential lean src-dir olean-dir))
       0
       1)))
 
@@ -769,14 +780,13 @@
           (vec "docs/cli-and-tooling.md" (cat m " modules, **" p " public / " tot " total** theorems"))
           (vec "docs/verification-and-security.md"
             (cat "  - **Files:** " m "\n  - **Public Theorems:** " p "\n  - **Total Theorems:** " tot "\n  - **Make Target / Notes:** `make verify-os`"))
-          (vec "README.md" (cat "**" p "** public (**" tot "** total) Layer-0 microkernel proofs"))
-          (vec "README.md" (cat "[" p " Lean proofs](docs/ALIEN-OS-FORMAL.md)"))
+          (vec "README.md" (cat "**" p "** public (**" tot "** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))"))
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
           (vec "docs/benchmarks.md" (cat "**" p "** public (`" tot "` total) Init-only Lean 4.36.0 microkernel proofs")))))
 
-;; Extract the AlienOS pillar icon-table row (`7. Operating System (AlienOS)` .. `</tr>`) from `readme`, or "".
+;; Extract the AlienOS pillar icon-table row (`Operating System (AlienOS)` .. `</tr>`) from `readme`, or "".
 (def- readme-os-tile ((readme str)) -> str
-  (let ((i (string-find readme "7. Operating System (AlienOS)" 0)))
+  (let ((i (string-find readme "Operating System (AlienOS)" 0)))
     (if (fx< i 0)
       ""
       (let ((j (string-find readme "</tr>" i)))
@@ -1287,15 +1297,16 @@
           (vec wasm "(boot-p (json/json-null-p st))")
           (vec wasm "(t (with-arena (step-request (ffi-read-str in-ptr in-len) out-buf out-cap)))")
           (vec wasm "(sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd)")
-          (vec "examples/alien_os/os_shell.aln" "((and (equal cmd \"reset\") (fx= na 0)) (let ((st0 (k/os-boot))) (cap/os-cap-carry-reset st st0)))")
+          (vec "examples/alien_os/os_shell.aln" "((and (equal cmd \"reset\") (fx= na 0)) (cap/os-cap-carry-reset st (k/os-boot)))")
           (vec demo "const req = state === null ? { cmd } : { state, cmd };")
           (vec demo "alien_wasm_reset(); recovered = true; } } catch { recovered = false; } if (!recovered) { freeOk = false; poisoned.add(exp); } throw new WasmTrapError(err, recovered);")
           (vec live "(let ((st (ffi-state-get))) (if (null st) (svc/os-service-new) st))")
           (vec live "(if (fx>= st 0) (progn (ffi-state-set (at r 0)) st) st)")
           (vec "lib/os_service.aln" "((os-service-booted-p svc) (vec svc -6 \"\"))")
           (vec be "(list \"alien_wasm_reset\" nil nil nil (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-imp-rec)) (call-fn \"rt_wasm_reset_state\" mc)))")
-          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp)) (i64 0) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to zero mc) (xa-be-wasm-unwind-ffi-to zero mc) (xa-be-wasm-set-cstr-top zero) (else) (xa-be-wasm-restore-imp-rec mc) (end) (xa-be-wasm-poison-busy-handles mc) (i32 0) (gset (xa-be-wasm-g-act))")
-          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 167) (lset 0) (lget 0) (op 173) (gset (xa-be-wasm-g-ssp)) (lget 0) (mem 41 3 8) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc) (xa-be-wasm-unwind-ffi-to (xa-obj-wasm-mem 41 3 24 rec) mc) (xa-be-wasm-set-cstr-top (xa-obj-wasm-mem 41 3 32 rec))")
+          (vec be "(i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp)) (i64 0) (gset (xa-be-wasm-g-fp)) (i32 0) (gset (xa-be-wasm-g-tsb)) (xa-be-wasm-unwind-arena-to zero mc) (xa-be-wasm-unwind-ffi-to zero mc) (xa-be-wasm-set-cstr-top zero mc)")
+          (vec be "(core (if (xa-be-wasm-has-imp-p mc) (xa-be-wasm-asm nil (gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (xa-be-wasm-acc-append idle) (else) (xa-be-wasm-restore-imp-rec mc) (end)) idle))) (xa-be-wasm-asm core (xa-be-wasm-clear-tg mc) (xa-be-wasm-acc-append try-clr) (xa-be-wasm-poison-busy-handles mc) (i32 0) (gset (xa-be-wasm-g-act)))))")
+          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 167) (lset lrec) (lget lrec) (op 173) (gset (xa-be-wasm-g-ssp)) (lget lrec) (mem 41 3 8) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-sync-tsb-from-fp ltmp) (xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc) (xa-be-wasm-unwind-ffi-to (xa-obj-wasm-mem 41 3 24 rec) mc) (xa-be-wasm-set-cstr-top (xa-obj-wasm-mem 41 3 32 rec) mc)")
           (vec be "(xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82) (xa-obj-wasm-if 64) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1) (xa-obj-wasm-call (xa-be-wasm-fidx \"rt_arena_unwind_to_depth\" mc))")
           (vec be "(xa-obj-wasm-i32-const (xa-be-wasm-tc-ffi-top)) (xa-obj-wasm-mem 41 3 0) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82) (xa-obj-wasm-if 64) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-call (xa-be-wasm-fidx \"rt_ffi_cleanup_unwind\" mc))"))))
 
@@ -1335,7 +1346,7 @@
 ;; Require all pins; accept reflowed fixtures and reject absent or weakened guards.
 (def- anchor-self-test () -> bool
   (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
-    (and (fx= (len as) 344)
+    (and (fx= (len as) 345)
          (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as))
          (rejects-anchor-mutation-p as texts "examples/alien_os/boot_x64/kvm_boot_elf.h"
@@ -1358,6 +1369,180 @@
            "(xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc)" "nil")
          (rejects-anchor-mutation-p as texts "lib/os_ref_ipc.aln"
            "(held-state-p (get fr \"state\"))" "t"))))
+
+;; Deterministic differential test matrix `#(mode parent-rights mask)` shared identically by live
+;; `lib/os_ref.aln` (`ref-cap-derive`/`ref-cap-revoke`) and Lean 4 `AlienOSModel.lean` (`cap_derive`/
+;; `cap_revoke_slot`/`cap_revoke_epoch`): mode 0=active, 1=slot-revoked, 2=obj-epoch-revoked.
+(def- alien-os-diff-cases () -> (list (vec i64))
+  (list
+    ;; Active parents holding GRANT (32): full rights attenuation across single-bit & composite masks.
+    (vec 0 32 0) (vec 0 32 32) (vec 0 32 255) (vec 0 33 1) (vec 0 33 2) (vec 0 33 35)
+    (vec 0 35 1) (vec 0 35 2) (vec 0 35 3) (vec 0 35 96) (vec 0 39 7) (vec 0 39 4)
+    (vec 0 99 1) (vec 0 99 3) (vec 0 99 35) (vec 0 99 64) (vec 0 99 255)
+    (vec 0 127 63) (vec 0 127 128) (vec 0 255 0) (vec 0 255 1) (vec 0 255 2)
+    (vec 0 255 4) (vec 0 255 8) (vec 0 255 16) (vec 0 255 32) (vec 0 255 64) (vec 0 255 128)
+    ;; Active parents lacking GRANT (32): must be denied (-1) even when mask <= parent.
+    (vec 0 0 0) (vec 0 1 1) (vec 0 3 1) (vec 0 64 64) (vec 0 159 159) (vec 0 223 255)
+    ;; Slot-revoked parents (mode 1): must be denied (-1).
+    (vec 1 35 1) (vec 1 99 35) (vec 1 255 255)
+    ;; Object-epoch-revoked parents (mode 2, parent holds RIGHT_K=64): must be denied (-1).
+    (vec 2 99 1) (vec 2 127 35) (vec 2 255 255)))
+
+;; Execute one `#(mode pr mask)` case on the live AlienOS reference kernel (`lib/os_ref.aln`),
+;; returning derived child rights in 0..255 on success or -1 on denial (and -2 on setup failure).
+(def- run-live-os-ref-case ((st0 (map str any)) (p osys/Principal) (c (vec i64))) -> i64
+  (let* ((mode (at c 0)) (pr (at c 1)) (mask (at c 2))
+         (ms (osref/ref-mint-slot st0 "o1" "shell" pr "/")))
+    (if (null ms) -2
+      (let* ((st1 (at ms 0)) (cid (at ms 1))
+             (rev (cond
+                    ((fx= mode 1) (osref/ref-cap-revoke st1 p (vec cid "slot")))
+                    ((fx= mode 2) (osref/ref-cap-revoke st1 p (vec cid "obj")))
+                    (t (vec st1 t "")))))
+        (if (not (at rev 1)) -2
+          (let* ((st2 (at rev 0))
+                 (dr (osref/ref-cap-derive st2 p (vec cid "shell" mask 0 "" ""))))
+            (if (not (at dr 1)) -1
+              (let ((child (get-or (get (at dr 0) "caps") (at dr 2) nil)))
+                (if (mapp child) (get child "rights") -2)))))))))
+
+;; Run every case in `cs` against the live `lib/os_ref.aln` kernel and return comma-separated outcomes in O(N).
+(def- live-os-ref-results ((st0 (map str any)) (p osys/Principal) (cs (list (vec i64))) (acc (list str))) -> str
+  (if (null cs)
+    (string-join (reverse acc) ",")
+    (let ((v (run-live-os-ref-case st0 p (car cs))))
+      (live-os-ref-results st0 p (cdr cs) (cons (str v) acc)))))
+
+;; Format `cs` as a Lean `List (Nat × Nat × Nat)` literal in O(N) for `#eval` against `AlienOSModel.lean`.
+(def- lean-diff-cases-lit ((cs (list (vec i64))) (acc (list str))) -> str
+  (if (null cs)
+    (cat "[" (string-join (reverse acc) ", ") "]")
+    (let* ((c (car cs))
+           (item (cat "(" (str (at c 0)) ", " (str (at c 1)) ", " (str (at c 2)) ")")))
+      (lean-diff-cases-lit (cdr cs) (cons item acc)))))
+
+;; Build a Lean 4 driver that directly executes `AlienOS.cap_derive`, `AlienOS.cap_revoke_slot`, and
+;; `AlienOS.cap_revoke_epoch` from `bench/verify/os/AlienOSModel.lean` over every case in `cs`.
+(def- lean-diff-driver-src ((cs (list (vec i64)))) -> str
+  (cat "import AlienOSModel\n"
+       "open AlienOS\n"
+       "def evalCase (mode pr mask : Nat) : Int :=\n"
+       "  let oid : ObjId := 1#24\n"
+       "  let objs0 : ObjTable := fun k =>\n"
+       "    if k == oid then { emptyObjRecord with obj_epoch := 1#31, retired := false }\n"
+       "    else emptyObjRecord\n"
+       "  let w0 : CapWord := cap_pack oid (BitVec.ofNat 8 pr) 1#31 true\n"
+       "  let (objs1, w1) :=\n"
+       "    if mode == 1 then (objs0, cap_revoke_slot w0)\n"
+       "    else if mode == 2 then (cap_revoke_epoch objs0 oid, w0)\n"
+       "    else (objs0, w0)\n"
+       "  match cap_derive objs1 w1 (BitVec.ofNat 8 mask) with\n"
+       "  | none => -1\n"
+       "  | some w2 => Int.ofNat (cap_rights w2).toNat\n"
+       "def cases : List (Nat × Nat × Nat) := " (lean-diff-cases-lit cs nil) "\n"
+       "def out : String := String.intercalate \",\" (cases.map fun (m, p, k) => toString (evalCase m p k))\n"
+       "#eval IO.println (\"DIFF_OUT=\" ++ out)\n"))
+
+;; Extract the payload following `DIFF_OUT=` from Lean `#eval` stdout, or "" when absent.
+(def- parse-diff-out ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (s/trim (car lines)) "DIFF_OUT=")
+     (let ((ln (s/trim (car lines)))) (sub ln 9 (len ln))))
+    (t (parse-diff-out (cdr lines)))))
+
+;; Boot `lib/os_ref.aln` and return `#(ok csv-results)` over all 40 live kernel capability cases.
+(def- compute-live-os-ref-csv () -> (vec any)
+  (let ((boot (osref/ref-boot 1 0 nil)))
+    (if (not (at boot 0)) (vec nil "")
+      (let* ((st0 (at boot 1))
+             (dom (get-or (get st0 "doms") "shell" nil))
+             (gen (if (mapp dom) (get dom "gen") 0))
+             (p (osys/make-principal 1 "shell" gen))
+             (csv (live-os-ref-results st0 p (alien-os-diff-cases) nil)))
+        (if (or (equal csv "") (s/contains csv "-2")) (vec nil csv) (vec t csv))))))
+
+;; Live runtime sanity + `AlienOSModel.pins` gate (runs even without `lean` on PATH).
+(def- check-alien-os-model-differential ((runner str) (req-lean bool)) -> bool (!io !fs-ro !exec)
+  (let* ((all-mask (fxor (osys/os-right-r)
+                     (fxor (osys/os-right-w)
+                       (fxor (osys/os-right-x)
+                         (fxor (osys/os-right-s)
+                           (fxor (osys/os-right-v)
+                             (fxor (osys/os-right-g)
+                               (fxor (osys/os-right-k) (osys/os-right-i)))))))))
+         (bits-ok (and (fx= (osys/os-right-r) 1) (fx= (osys/os-right-w) 2)
+                       (fx= (osys/os-right-x) 4) (fx= (osys/os-right-s) 8)
+                       (fx= (osys/os-right-v) 16) (fx= (osys/os-right-g) 32)
+                       (fx= (osys/os-right-k) 64) (fx= (osys/os-right-i) 128)
+                       (fx= all-mask 255)
+                       (osys/os-rights-p 0) (osys/os-rights-p 255)
+                       (not (osys/os-rights-p -1)) (not (osys/os-rights-p 256))
+                       (fx= (osys/os-ctr-max) 4503599627370495)
+                       (fx= (osys/os-ctr-next (osys/os-ctr-max)) -1)))
+         (live (compute-live-os-ref-csv))
+         (pin-cmd (if req-lean
+                    (list runner "--lib-dir" "lib" "bench/verify/check-lean-pins.aln"
+                          "bench/verify/os/AlienOSModel.pins" "--require-lean")
+                    (list runner "--lib-dir" "lib" "bench/verify/check-lean-pins.aln"
+                          "bench/verify/os/AlienOSModel.pins")))
+         (pin-res (sh/exec-cmd pin-cmd "")))
+    (cond
+      ((not bits-ok) (progn (print-err "[FAIL] AlienOSModel pins/runtime: os_sys rights/counter bits mismatch") nil))
+      ((not (at live 0)) (progn (print-err "[FAIL] AlienOSModel runtime: lib/os_ref.aln cap_derive/cap_revoke setup failed") nil))
+      ((not (fx= (at pin-res 0) 0))
+       (progn (print-err (cat "[FAIL] AlienOSModel pins failed: " (at pin-res 2))) nil))
+      (t
+       (print "[PASS] AlienOSModel pins & runtime: 8 os_sys rights masks, whole-prefix SHA-256 & 40 live os_ref cases OK")
+       t))))
+
+;; Real Lean 4 vs live `lib/os_ref.aln` differential parity + real `AlienOSModel.lean` escalation mutant kill.
+(def- run-alien-os-lean-differential ((lean str) (src-dir str) (olean-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((cs (alien-os-diff-cases))
+         (live (compute-live-os-ref-csv))
+         (live-csv (at live 1))
+         (drv (sh/path-join src-dir "AlienOSDiffCheck.lean"))
+         (_ (write-file drv (lean-diff-driver-src cs)))
+         (r-lean (sh/exec-timeout 60 (list (cons "LEAN_PATH" olean-dir)) (list lean drv) ""))
+         (lean-csv (if (fx= (at r-lean 0) 0) (parse-diff-out (s/split-lines (at r-lean 1))) "")))
+    (cond
+      ((not (at live 0)) (progn (print-err "[FAIL] AlienOSModel Lean differential: live os_ref oracle failed") nil))
+      ((not (fx= (at r-lean 0) 0))
+       (progn (print-err (cat "[FAIL] AlienOSModel Lean differential: lean #eval failed: " (at r-lean 1) (at r-lean 2))) nil))
+      ((not (equal lean-csv live-csv))
+       (progn (print-err (cat "[FAIL] AlienOSModel Lean differential mismatch:\n  live=" live-csv "\n  lean=" lean-csv)) nil))
+      (t
+       ;; Real source-mutation test: mutate `cap_derive` attenuation `&&&` -> `|||` in an isolated copy of
+       ;; AlienOSModel.lean, recompile with Lean 4, and assert the differential oracle kills the mutant.
+       (let* ((mut-dir (sh/path-join src-dir "mut_model"))
+              (orig-src (read-file (sh/path-join src-dir "AlienOSModel.lean")))
+              (needle "some (cap_pack (cap_obj_id parent) (cap_rights parent &&& mask) (cap_epoch parent) true)")
+              (mut-line "some (cap_pack (cap_obj_id parent) (cap_rights parent ||| mask) (cap_epoch parent) true)")
+              (pos (string-find orig-src needle 0))
+              (mut-src (if (fx>= pos 0)
+                         (cat (sub orig-src 0 pos) mut-line (sub orig-src (fx+ pos (len needle)) (len orig-src)))
+                         orig-src)))
+         (if (or (not (sh/mkdir-p mut-dir)) (equal mut-src orig-src))
+           (progn (print-err "[FAIL] AlienOSModel mutant kill: failed to synthesize cap_derive escalation mutant") nil)
+           (let* ((mut-lean (sh/path-join mut-dir "AlienOSModel.lean"))
+                  (mut-oln (sh/path-join mut-dir "AlienOSModel.olean"))
+                  (_ (write-file mut-lean mut-src))
+                  (rc-b (sh/exec-timeout 120 nil (list lean "-o" mut-oln "-R" mut-dir mut-lean) ""))
+                  (rc-e (if (fx= (at rc-b 0) 0)
+                          (sh/exec-timeout 60 (list (cons "LEAN_PATH" mut-dir)) (list lean drv) "")
+                          (vec 1 "" "")))
+                  (mut-csv (if (fx= (at rc-e 0) 0) (parse-diff-out (s/split-lines (at rc-e 1))) "")))
+             (cond
+               ((not (fx= (at rc-b 0) 0))
+                (progn (print-err (cat "[FAIL] AlienOSModel mutant kill: mutant compile failed: " (at rc-b 1) (at rc-b 2))) nil))
+               ((not (fx= (at rc-e 0) 0))
+                (progn (print-err (cat "[FAIL] AlienOSModel mutant kill: mutant #eval failed: " (at rc-e 1) (at rc-e 2))) nil))
+               ((or (equal mut-csv "") (equal mut-csv live-csv))
+                (progn (print-err "[FAIL] AlienOSModel mutant kill: escalation mutant escaped differential check") nil))
+               (t
+                (print (cat "[PASS] AlienOSModel Lean differential: " (str (length cs)) "/" (str (length cs))
+                            " live os_ref <-> Lean AlienOS.cap_derive/cap_revoke cases match & cap_derive escalation mutant killed"))
+                t)))))))))
 
 ;; Fail if any of the implementation fragments modeled by T19..T38 has drifted.
 (def- check-model-anchors () -> bool (!io !fs-ro !try)
@@ -1392,7 +1577,8 @@
          (alien (sh/abs-path "build/alien"))
          (runner (sh/abs-path "build/alien-run"))
          (scan-ok (run-scanner-self-tests))
-         (covered (if scan-ok (check-all-lean-covered) nil))
+         (model-ok (sh/file-p "bench/verify/os/AlienOSModel.lean"))
+         (covered (if (and scan-ok model-ok) (check-all-lean-covered) nil))
          (snap-err (if covered (snapshot-modules src-dir (os-lean-modules)) "pre-check failed"))
          (st (if (equal snap-err "")
                (audit-all-static src-dir (os-lean-modules) nil 0)
@@ -1420,6 +1606,7 @@
       ((not (check-model-anchors)) 1)
       ((not (sh/exec-p alien)) (progn (print-err "[FAIL] build/alien not found") 1))
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
+      ((not (check-alien-os-model-differential runner require-lean)) 1)
       ((not (run-canonical-scan runner src-dir)) 1)
       ((not (check-native-spec alien)) 1)
       (t

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsBootAccessSafety: Lean 4 safety theorems B0..B22 of the AlienOS boot, package and keystore design
   (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.3), every Appendix D witness tuple, and the root 6

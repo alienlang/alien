@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetAccessSafety: universal Lean 4 safety theorems (N1..N16, N18) and the Appendix A.8 witnesses
   (NW1..NW19) of the AlienNet decision kernel, proved directly over the `_typed` companions of the

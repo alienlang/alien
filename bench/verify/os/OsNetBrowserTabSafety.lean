@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetBrowserTabSafety: universal Lean 4 safety theorems BT1..BT8 for the
   zero-import AlienBrowser TabPolicy & IPC scalar decision kernel

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   bench/verify/vault/OsVaultV2StateSafety.lean -- Multi-step inductive stateful safety proofs
   for AlienKey v2 over mechanically extracted `lib/os_vault_v2_sm.aln` (`OsVaultV2SmExtracted`).

@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetTcpSrvSafety: universal Lean 4 safety theorems NS1..NS8 for the zero-import
   AlienNet v3 scalar TCP server decision kernel

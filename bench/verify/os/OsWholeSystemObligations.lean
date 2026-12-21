@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsWholeSystemObligations: independent restatements of every W1a..W6d theorem of OsWholeSystemSafety (and the
   inFix61 pin), each proved only by the corresponding OsWholeSystemSafety theorem. The linear-form definitions are

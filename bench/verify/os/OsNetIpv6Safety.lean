@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetIpv6Safety: universal Lean 4 safety theorems V6_1..V6_6 for the zero-import
   AlienNet v3 scalar IPv6 & NDP decision kernel

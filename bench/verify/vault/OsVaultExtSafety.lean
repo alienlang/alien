@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsVaultExtSafety: universal Lean 4.36.0 safety theorems (EXT1..EXT15) for the AlienKey Extended
   Surfaces (`lib/os_vault_ext_access.aln`, strictly additive with zero edits to frozen AOSW2/AOSW3/AOSW4

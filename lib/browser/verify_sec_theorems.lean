@@ -1,3 +1,5 @@
+-- @alien-proof: design-spec
+-- Companion model-level security proofs for AlienBrowser capability lattice, pixel budget, BIPC stream bounds, and V12 admission invariants.
 import Init
 
 /-! Mechanized model-level security proofs (bitwise capability lattice, nonlinear pixel-budget,

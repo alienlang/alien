@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetQuicSafety: universal Lean 4 safety theorems Q1..Q8 for the zero-import
   AlienNet v3 scalar QUIC v1 client decision kernel

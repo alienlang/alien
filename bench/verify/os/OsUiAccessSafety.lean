@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsUiAccessSafety: universal Lean 4 safety theorems (U0..U16) and literal witnesses (UW1..UW11) proved
   directly over the mechanically extracted desktop decision kernel OsUiAccessExtracted (generated from

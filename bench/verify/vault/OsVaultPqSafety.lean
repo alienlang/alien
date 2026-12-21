@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsVaultPqSafety: universal Lean 4.36.0 safety theorems (PQ1..PQ11) for the AlienKey v2.1
   Post-Quantum Hybrid Amendment (`lib/os_vault_pq_access.aln`, Approved v9.1), proved directly

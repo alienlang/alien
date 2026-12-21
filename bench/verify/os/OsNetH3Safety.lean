@@ -1,3 +1,4 @@
+-- @alien-proof: extracted
 /-
   OsNetH3Safety: universal Lean 4 safety theorems H3_1..H3_6 for the zero-import
   AlienNet v3 scalar HTTP/3 & QPACK decision kernel
