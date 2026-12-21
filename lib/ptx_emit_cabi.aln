@@ -15,20 +15,23 @@
           CabiSmem make-cabismem cabismem-p
           cabismem-name cabismem-kind cabismem-align cabismem-bytes
           csmem-static csmem-extern
-          CabiKernel make-cabikernel cabikernel-p with-minnctapersm
+          CabiKernel make-cabikernel cabikernel-p with-minnctapersm with-maxnreg
           cabikernel-name cabikernel-params cabikernel-maxntid cabikernel-reqntid
           cabikernel-smem cabikernel-body
           c-lit c-var c-coord c-unop c-binop c-fma c-bf16x2-fma c-mad c-mul-wide
           c-cast c-bitcast c-select c-cmp c-cmp-u c-math
-          c-pack-bf16x2 c-bf16-to-f32 c-f32-to-bf16 c-tf32-rna c-prmt c-e2m1-lane
+          c-pack-bf16x2 c-bf16-to-f32 c-f32-to-bf16 c-f16-to-f32 c-f32-to-f16
+          c-pack-e4m3x2 c-e4m3x2-to-f16x2 c-tf32-rna c-prmt c-dp4a c-popc c-math-f64 c-e2m1-lane
           c-ld c-param-ld c-param-ld-dyn c-smem-base c-ra-get
           c-shfl c-vote c-redux
           c-let c-set c-st c-ldv c-stv c-pred-ld c-pred-st c-pred-ldv c-pred-stv
           c-cp-async c-cp-commit c-cp-wait c-cp-wait-all
-          c-ldmatrix c-mma c-mma-3x-tf32 c-red c-atom c-sync c-trap c-pred-trap
+          c-ldmatrix c-mma c-mma-3x-tf32 c-red c-red-scoped c-atom c-sync c-sync-warp
+          c-membar c-fence c-trap c-pred-trap
           c-reg-array c-ra-set c-ra-slot c-if c-while c-for c-return c-seq
           c-ptr-add c-idx-u64 c-bf16x2-lo-f32 c-bf16x2-hi-f32
-          c-expf-fast c-expf-ieee c-logf-ieee c-erff-fast c-silu-fast c-gelu-tanh-fast c-gelu-erf-fast
+          c-expf-fast c-expf-ieee c-logf-ieee c-erff-fast c-silu-fast
+          c-tanhf-ieee c-gelu-tanh-fast c-gelu-tanh-ieee c-gelu-erf-fast
           c-warp-sum-f32 c-warp-max-f32
           emit-cabi-module emit-cabi-module-ver verify-cabi-ptx)
 
@@ -86,8 +89,20 @@
     (if (fx<= minn 0)
       k
       (let* ((mx (cabikernel-maxntid k))
-             (base (if (and (pairp mx) (eq (car mx) 'bounds)) (nth 1 mx) mx)))
-        (cabikernel-with-maxntid k (list 'bounds base minn)))))
+             (has-b (and (pairp mx) (eq (car mx) 'bounds)))
+             (base (if has-b (nth 1 mx) mx))
+             (mxr (if (and has-b (fx>= (length mx) 4)) (nth 3 mx) 0)))
+        (cabikernel-with-maxntid k (list 'bounds base minn mxr)))))
+
+  ;; Attaches a .maxnreg register-cap directive to an existing CabiKernel.
+  (def with-maxnreg ((k CabiKernel) (maxnreg i64)) -> CabiKernel
+    (if (fx<= maxnreg 0)
+      k
+      (let* ((mx (cabikernel-maxntid k))
+             (has-b (and (pairp mx) (eq (car mx) 'bounds)))
+             (base (if has-b (nth 1 mx) mx))
+             (minn (if has-b (nth 2 mx) 0)))
+        (cabikernel-with-maxntid k (list 'bounds base minn maxnreg)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Structured GIR expression constructors
@@ -129,10 +144,24 @@
   (def c-bf16-to-f32 ((h-e any)) -> (list any) (list 'c-bf16-to-f32 'f32 h-e))
   ;; Converts an f32 value to u16 bf16 via cvt.rn.bf16.f32.
   (def c-f32-to-bf16 ((f-e any)) -> (list any) (list 'c-f32-to-bf16 'u16 f-e))
+  ;; Converts a u16/b16 IEEE fp16 value to f32 via cvt.f32.f16.
+  (def c-f16-to-f32 ((h-e any)) -> (list any) (list 'c-f16-to-f32 'f32 h-e))
+  ;; Converts an f32 value to u16 IEEE fp16 via cvt.rn.f16.f32.
+  (def c-f32-to-f16 ((f-e any)) -> (list any) (list 'c-f32-to-f16 'u16 f-e))
+  ;; Packs two f32 values (lo, hi) into one u16 containing e4m3x2 via cvt.rn.satfinite.e4m3x2.f32 (sm_89+).
+  (def c-pack-e4m3x2 ((lo-e any) (hi-e any)) -> (list any) (list 'c-pack-e4m3x2 'u16 lo-e hi-e))
+  ;; Unpacks a u16 e4m3x2 value into packed u32 f16x2 via cvt.rn.f16x2.e4m3x2 (sm_89+).
+  (def c-e4m3x2-to-f16x2 ((h-e any)) -> (list any) (list 'c-e4m3x2-to-f16x2 'u32 h-e))
   ;; Rounds f32 to tf32 bit representation in u32 via cvt.rna.tf32.f32.
   (def c-tf32-rna ((f-e any)) -> (list any) (list 'c-tf32-rna 'u32 f-e))
   ;; Byte permute prmt.b32 a, b, sel.
   (def c-prmt ((a any) (b any) (sel any)) -> (list any) (list 'c-prmt 'u32 a b sel))
+  ;; Signed 4-way int8 dot-product accumulate dp4a.s32.s32 a, b, c.
+  (def c-dp4a ((a any) (b any) (c any)) -> (list any) (list 'c-dp4a 'i32 a b c))
+  ;; Population count popc.b32 a returning u32.
+  (def c-popc ((a any)) -> (list any) (list 'c-popc 'u32 a))
+  ;; IEEE f64 single-instruction math op (sqrt-rn, rcp-rn).
+  (def c-math-f64 ((op sym) (a any)) -> (list any) (list 'c-math-f64 'f64 op a))
   ;; Pure software FP4 E2M1 nibble decode (lane in 0..7) from packed u32 to f32.
   (def c-e2m1-lane ((packed-e any) (lane i64)) -> (list any) (list 'c-e2m1-lane 'f32 packed-e lane))
   ;; Loads scalar of type ty from address space ('global, 'global-nc, 'shared, 'param) at addr-e.
@@ -205,11 +234,20 @@
     (list 'c-mma-3x-tf32 ahi alo bhi blo c-es d-vars key-first))
   ;; Emits global reduction red.global.<op>.<ty> [addr], val;.
   (def c-red ((op sym) (ty sym) (addr-e any) (val-e any)) -> (list any) (list 'c-red op ty addr-e val-e))
+  ;; Emits scoped global reduction red.<scope>.<op>.<ty> [addr], val; (scope: release-gpu or release-cta).
+  (def c-red-scoped ((scope sym) (op sym) (ty sym) (addr-e any) (val-e any)) -> (list any)
+    (list 'c-red-scoped scope op ty addr-e val-e))
   ;; Emits atomic op atom.<space>.<op>.<ty> dst-var, [addr], val; (dst-var may be "" to discard).
   (def c-atom ((dst-var any) (space sym) (op sym) (ty sym) (addr-e any) (val-e any)) -> (list any)
     (list 'c-atom dst-var space op ty addr-e val-e))
   ;; Emits CTA barrier synchronization bar.sync <id>;.
   (def c-sync ((id i64)) -> (list any) (list 'c-sync id))
+  ;; Emits warp barrier synchronization bar.warp.sync <mask-e>;.
+  (def c-sync-warp ((mask-e any)) -> (list any) (list 'c-sync-warp mask-e))
+  ;; Emits memory barrier membar.<level>; (level: gl, cta, sys).
+  (def c-membar ((level sym)) -> (list any) (list 'c-membar level))
+  ;; Emits PTX 7.0+ memory fence fence.<sem>.<scope>; (sem: acq-rel; scope: gpu, cta, sys).
+  (def c-fence ((sem sym) (scope sym)) -> (list any) (list 'c-fence sem scope))
   ;; Emits an unconditional PTX hardware trap;.
   (def c-trap () -> (list any) (list 'c-trap))
   ;; Emits a predicated PTX hardware @pred trap;.
@@ -319,6 +357,43 @@
              (c-math 'rcp-ftz (c-binop 'f32 'add (c-lit 'f32 1.0)
                                        (c-expf-fast (c-unop 'f32 'neg x))))))
 
+  ;; IEEE-accurate tanhf(x) (< 1.5e-7 max abs err; preserves -0.0, +-Inf, NaN) writing into dst-var.
+  (def c-tanhf-ieee ((dst-var str) (x-e any)) -> (list any)
+    (let ((xv (c-var 'f32 "__th_x"))
+          (ax (c-var 'f32 "__th_ax"))
+          (zv (c-var 'f32 "__th_z"))
+          (pv (c-var 'f32 "__th_p"))
+          (ev (c-var 'f32 "__th_e"))
+          (tv (c-var 'f32 "__th_t")))
+      (c-seq
+        (list
+          (c-let "__th_x" 'f32 x-e)
+          (c-let "__th_ax" 'f32 (c-unop 'f32 'abs xv))
+          (c-if (c-cmp 'lt 'f32 ax (c-lit 'f32 0.5))
+            (list
+              (c-if (c-cmp 'eq 'f32 xv (c-lit 'f32 0.0))
+                (list (c-set dst-var 'f32 xv))
+                (list
+                  (c-let "__th_z" 'f32 (c-binop 'f32 'mul xv xv))
+                  (c-let "__th_p" 'f32 (c-fma 'f32 (c-lit 'f32 -0.006942941807) zv (c-lit 'f32 0.0214706827)))
+                  (c-set "__th_p" 'f32 (c-fma 'f32 pv zv (c-lit 'f32 -0.05393346772)))
+                  (c-set "__th_p" 'f32 (c-fma 'f32 pv zv (c-lit 'f32 0.1333322525)))
+                  (c-set "__th_p" 'f32 (c-fma 'f32 pv zv (c-lit 'f32 -0.3333333135)))
+                  (c-set dst-var 'f32 (c-fma 'f32 (c-binop 'f32 'mul xv zv) pv xv)))))
+            (list
+              (c-if (c-cmp 'lt 'f32 ax (c-lit 'f32 9.1))
+                (list
+                  (c-let "__th_e" 'f32 (c-expf-ieee (c-binop 'f32 'mul (c-lit 'f32 -2.0) ax)))
+                  (c-let "__th_t" 'f32 (c-binop 'f32 'div (c-binop 'f32 'sub (c-lit 'f32 1.0) ev)
+                                                (c-binop 'f32 'add (c-lit 'f32 1.0) ev)))
+                  (c-set dst-var 'f32 (c-select 'f32 (c-cmp 'lt 'f32 xv (c-lit 'f32 0.0))
+                                                (c-unop 'f32 'neg tv) tv)))
+                (list
+                  (c-set dst-var 'f32
+                         (c-select 'f32 (c-cmp-u 'nan 'f32 xv xv) xv
+                                   (c-select 'f32 (c-cmp 'lt 'f32 xv (c-lit 'f32 0.0))
+                                             (c-lit 'f32 -1.0) (c-lit 'f32 1.0))))))))))))
+
   ;; Fast GELU tanh approximation: (0.5 * x) * (1 + tanh(0.7978845608 * fma(x, x * (x * 0.044715), x))).
   ;; Preserves exact legacy inner FMA order and halves x before (1 + tanh) so x = 2^127 stays finite.
   (def c-gelu-tanh-fast ((x any)) -> any
@@ -326,6 +401,20 @@
                            (c-fma 'f32 x (c-binop 'f32 'mul x (c-binop 'f32 'mul x (c-lit 'f32 0.044715))) x)))
            (th (c-math 'tanh-approx inner)))
       (c-binop 'f32 'mul (c-binop 'f32 'mul (c-lit 'f32 0.5) x) (c-binop 'f32 'add (c-lit 'f32 1.0) th))))
+
+  ;; IEEE-accurate GELU tanh approximation writing into dst-var (matches CUDA libdevice tanhf).
+  (def c-gelu-tanh-ieee ((dst-var str) (x-e any)) -> (list any)
+    (let ((xv (c-var 'f32 "__gt_x")) (tv (c-var 'f32 "__gt_t")))
+      (c-seq
+        (list
+          (c-let "__gt_x" 'f32 x-e)
+          (c-let "__gt_t" 'f32 (c-lit 'f32 0.0))
+          (c-tanhf-ieee "__gt_t"
+                        (c-binop 'f32 'mul (c-lit 'f32 0.7978845608028654)
+                                 (c-fma 'f32 xv (c-binop 'f32 'mul xv (c-binop 'f32 'mul xv (c-lit 'f32 0.044715))) xv)))
+          (c-set dst-var 'f32
+                 (c-binop 'f32 'mul (c-binop 'f32 'mul (c-lit 'f32 0.5) xv)
+                          (c-binop 'f32 'add (c-lit 'f32 1.0) tv)))))))
 
   ;; Abramowitz-Stegun 7.1.26 erff(x) accurate to 1.5e-7 in GIR (stores result into dst-var).
   (def c-erff-fast ((dst-var str) (x-e any)) -> (list any)
@@ -524,13 +613,26 @@
     (cond
       ((eq space 'global) "global")
       ((eq space 'global-nc) "global.nc")
+      ((eq space 'global-acquire) "acquire.gpu")
       ((eq space 'shared) "shared")
       ((eq space 'param) "param")
       (t "")))
 
   ;; Returns the PTX store space modifier string for space symbol.
   (def- st-space-str ((space sym)) -> str
-    (cond ((eq space 'global) "global") ((eq space 'shared) "shared") (t "")))
+    (cond
+      ((eq space 'global) "global")
+      ((eq space 'global-relaxed) "relaxed.gpu")
+      ((eq space 'shared) "shared")
+      (t "")))
+
+  ;; Returns the PTX atomic space/scope modifier string for space symbol.
+  (def- atom-space-str ((space sym)) -> str
+    (cond
+      ((eq space 'global) "global")
+      ((eq space 'shared) "shared")
+      ((eq space 'acq-rel-gpu) "acq_rel.gpu")
+      (t "")))
 
   ;; ---------------------------------------------------------------------------
   ;; Expression code generation
@@ -647,9 +749,12 @@
            (opc (tbl-get op '((ex2-ftz . "ex2.approx.ftz.f32")
                               (ex2-approx . "ex2.approx.f32")
                               (lg2-ftz . "lg2.approx.ftz.f32")
+                              (lg2-approx . "lg2.approx.f32")
                               (rcp-ftz . "rcp.approx.ftz.f32")
+                              (rcp-approx . "rcp.approx.f32")
                               (rcp-rn . "rcp.rn.f32")
                               (rsqrt-ftz . "rsqrt.approx.ftz.f32")
+                              (rsqrt-approx . "rsqrt.approx.f32")
                               (sqrt-rn . "sqrt.rn.f32")
                               (tanh-approx . "tanh.approx.f32")
                               (sin-approx . "sin.approx.f32")
@@ -694,6 +799,19 @@
   (def- binop-imm-ok-p ((ty sym) (op sym)) -> bool
     (and (not (eq ty 'bool))
          (mem-sym-p op '(add sub mul bit-and bit-or bit-xor shl shr min max max-nan))))
+
+  ;; Resolves the true declared PTX type of an expression (checking bound vars and reg-arrays, not just annotations).
+  (def- resolved-expr-ty ((st CabiState) (e any)) -> any
+    (if (not (pairp e)) nil
+      (let ((tag (car e)))
+        (cond
+          ((eq tag 'c-var)
+           (let ((vi (map-get-or (cabistate-vars st) (nth 2 e) nil)))
+             (if (null vi) nil (car vi))))
+          ((eq tag 'c-ra-get)
+           (let* ((idx (nth 3 e)) (ri (map-get-or (cabistate-reg-arrays st) (nth 2 e) nil)))
+             (if (or (null ri) (fx< idx 0) (fx>= idx (cdr ri))) nil (car ri))))
+          (t (nth 1 e))))))
 
   ;; Emits one structured GIR expression, returning (ok (reg . st2)).
   (def- emit-expr ((st CabiState) (e any)) -> (pair sym any)
@@ -767,12 +885,29 @@
              (ok (cons (car d) (emit-ln (cdr d) (cat "mad.lo." (ptx-ty ty) " " (car d) ", "
                                                      (car ra) ", " (car rb) ", " (car rc) ";")))))))
         ((eq tag 'c-mul-wide)
-         (with-ok ((ra (emit-atom st (nth 3 e))) (rb (emit-atom (cdr ra) (nth 4 e))))
-           (let ((d (alloc-treg (cdr rb) (ty-cls ty))))
-             (ok (cons (car d) (emit-ln (cdr d) (cat "mul.wide." (ptx-ty (nth 2 e)) " " (car d) ", "
-                                                     (car ra) ", " (car rb) ";")))))))
+         (let* ((sty (nth 2 e)) (ea (nth 3 e)) (eb (nth 4 e))
+                (at (if (pairp ea) (nth 1 ea) nil)) (bt (if (pairp eb) (nth 1 eb) nil))
+                (rt-a (resolved-expr-ty st ea)) (rt-b (resolved-expr-ty st eb))
+                (pair-ok (or (and (eq ty 'u64) (eq sty 'u32))
+                             (and (mem-sym-p ty '(i64 s64)) (mem-sym-p sty '(i32 s32)))
+                             (and (eq ty 'u32) (eq sty 'u16))
+                             (and (mem-sym-p ty '(i32 s32)) (mem-sym-p sty '(i16 s16)))))
+                (a-ok (and (not (null at)) (not (null rt-a))
+                           (equal (ptx-ty at) (ptx-ty sty)) (equal (ptx-ty rt-a) (ptx-ty sty))))
+                (b-ok (and (not (null bt)) (not (null rt-b))
+                           (equal (ptx-ty bt) (ptx-ty sty)) (equal (ptx-ty rt-b) (ptx-ty sty)))))
+           (if (not (and pair-ok a-ok b-ok))
+             (err (cat "illegal c-mul-wide types: " (str ty) " <- " (str sty)
+                       " (" (str rt-a) ", " (str rt-b) ")"))
+             (with-ok ((ra (emit-atom st ea)) (rb (emit-atom (cdr ra) eb)))
+               (let ((d (alloc-treg (cdr rb) (ty-cls ty))))
+                 (ok (cons (car d) (emit-ln (cdr d) (cat "mul.wide." (ptx-ty sty) " " (car d) ", "
+                                                         (car ra) ", " (car rb) ";")))))))))
         ((eq tag 'c-cast)
-         (with-ok ((ra (emit-expr st (nth 3 e)))) (emit-cast (cdr ra) ty (nth 2 e) (car ra))))
+         (let* ((sty (nth 2 e)) (inner (nth 3 e)) (rty (resolved-expr-ty st inner)))
+           (if (and (equal (ptx-ty ty) (ptx-ty sty)) (not (null rty)) (not (equal (ptx-ty rty) (ptx-ty sty))))
+             (err (cat "c-cast elided source type mismatch: " (str sty) " vs " (str rty)))
+             (with-ok ((ra (emit-expr st inner))) (emit-cast (cdr ra) ty sty (car ra))))))
         ((eq tag 'c-bitcast)
          (let ((inner (nth 3 e)))
            (if (and (eq ty 'f32) (eq (nth 2 e) 'u32) (pairp inner) (eq (car inner) 'c-lit) (integerp (nth 2 inner)))
@@ -811,6 +946,11 @@
                        (emit-lns (cdr d)
                                  (list (cat "cvt.rn.bf16x2.f32 " (car db) ", " (car rhi) ", " (car rlo) ";")
                                        (cat "mov.b32 " (car d) ", " (car db) ";"))))))))
+        (t (emit-expr-pack st tag ty e)))))
+
+  ;; Emits packed conversion, bit-op, dp4a, popc, f64 math, and e2m1 GIR expressions.
+  (def- emit-expr-pack ((st CabiState) (tag sym) (ty sym) (e any)) -> (pair sym any)
+    (cond
         ((eq tag 'c-bf16-to-f32)
          (with-ok ((rh (emit-expr st (nth 2 e))))
            (let* ((u (alloc-treg (cdr rh) 'ru)) (b (alloc-treg (cdr u) 'rb)) (df (alloc-treg (cdr b) 'f)))
@@ -826,6 +966,35 @@
                        (emit-lns (cdr d)
                                  (list (cat "cvt.rn.bf16.f32 " (car db) ", " (car rf) ";")
                                        (cat "mov.b16 " (car d) ", " (car db) ";"))))))))
+        ((eq tag 'c-f16-to-f32)
+         (with-ok ((rh (emit-expr st (nth 2 e))))
+           (let* ((hb (alloc-treg (cdr rh) 'rhb)) (df (alloc-treg (cdr hb) 'f)))
+             (ok (cons (car df)
+                       (emit-lns (cdr df)
+                                 (list (cat "mov.b16 " (car hb) ", " (car rh) ";")
+                                       (cat "cvt.f32.f16 " (car df) ", " (car hb) ";"))))))))
+        ((eq tag 'c-f32-to-f16)
+         (with-ok ((rf (emit-expr st (nth 2 e))))
+           (let* ((db (alloc-treg (cdr rf) 'rhb)) (d (alloc-treg (cdr db) 'rhu)))
+             (ok (cons (car d)
+                       (emit-lns (cdr d)
+                                 (list (cat "cvt.rn.f16.f32 " (car db) ", " (car rf) ";")
+                                       (cat "mov.b16 " (car d) ", " (car db) ";"))))))))
+        ((eq tag 'c-pack-e4m3x2)
+         (with-ok ((rlo (emit-expr st (nth 2 e))) (rhi (emit-expr (cdr rlo) (nth 3 e))))
+           (let* ((db (alloc-treg (cdr rhi) 'rhb)) (d (alloc-treg (cdr db) 'rhu)))
+             (ok (cons (car d)
+                       (emit-lns (cdr d)
+                                 (list (cat "cvt.rn.satfinite.e4m3x2.f32 " (car db) ", " (car rhi) ", " (car rlo) ";")
+                                       (cat "mov.b16 " (car d) ", " (car db) ";"))))))))
+        ((eq tag 'c-e4m3x2-to-f16x2)
+         (with-ok ((rh (emit-expr st (nth 2 e))))
+           (let* ((hb (alloc-treg (cdr rh) 'rhb)) (db (alloc-treg (cdr hb) 'rb)) (d (alloc-treg (cdr db) 'ru)))
+             (ok (cons (car d)
+                       (emit-lns (cdr d)
+                                 (list (cat "mov.b16 " (car hb) ", " (car rh) ";")
+                                       (cat "cvt.rn.f16x2.e4m3x2 " (car db) ", " (car hb) ";")
+                                       (cat "mov.b32 " (car d) ", " (car db) ";"))))))))
         ((eq tag 'c-tf32-rna)
          (with-ok ((rf (emit-expr st (nth 2 e))))
            (let* ((db (alloc-treg (cdr rf) 'rb)) (d (alloc-treg (cdr db) 'ru)))
@@ -841,9 +1010,35 @@
                        (emit-lns (cdr d)
                                  (list (cat "prmt.b32 " (car db) ", " (car ra) ", " (car rb) ", " (car rs) ";")
                                        (cat "mov.b32 " (car d) ", " (car db) ";"))))))))
+        ((eq tag 'c-dp4a)
+         (with-ok ((ra (emit-expr st (nth 2 e))) (rb (emit-expr (cdr ra) (nth 3 e)))
+                   (rc (emit-expr (cdr rb) (nth 4 e))))
+           (let* ((ba (alloc-treg (cdr rc) 'rb)) (bb (alloc-treg (cdr ba) 'rb))
+                  (sc (alloc-treg (cdr bb) 'r)) (d (alloc-treg (cdr sc) 'r)))
+             (ok (cons (car d)
+                       (emit-lns (cdr d)
+                                 (list (cat "mov.b32 " (car ba) ", " (car ra) ";")
+                                       (cat "mov.b32 " (car bb) ", " (car rb) ";")
+                                       (cat "mov.b32 " (car sc) ", " (car rc) ";")
+                                       (cat "dp4a.s32.s32 " (car d) ", " (car ba) ", " (car bb) ", " (car sc) ";"))))))))
+        ((eq tag 'c-popc)
+         (with-ok ((ra (emit-expr st (nth 2 e))))
+           (let* ((rb (alloc-treg (cdr ra) 'rb)) (d (alloc-treg (cdr rb) 'ru)))
+             (ok (cons (car d)
+                       (emit-lns (cdr d)
+                                 (list (cat "mov.b32 " (car rb) ", " (car ra) ";")
+                                       (cat "popc.b32 " (car d) ", " (car rb) ";"))))))))
+        ((eq tag 'c-math-f64)
+         (with-ok ((ra (emit-expr st (nth 3 e))))
+           (let* ((op (nth 2 e))
+                  (opc (tbl-get op '((sqrt-rn . "sqrt.rn.f64") (rcp-rn . "rcp.rn.f64")) "")))
+             (if (fx= (len opc) 0)
+               (err (cat "unsupported f64 math op: " (str op)))
+               (let ((d (alloc-treg (cdr ra) 'fd)))
+                 (ok (cons (car d) (emit-ln (cdr d) (cat opc " " (car d) ", " (car ra) ";")))))))))
         ((eq tag 'c-e2m1-lane)
          (with-ok ((rp (emit-expr st (nth 2 e)))) (emit-e2m1-lane (cdr rp) (car rp) (nth 3 e))))
-        (t (emit-expr-mem-warp st tag ty e)))))
+        (t (emit-expr-mem-warp st tag ty e))))
 
   ;; Emits memory, parameter, shared-memory, reg-array, and warp-collective GIR expressions.
   (def- emit-expr-mem-warp ((st CabiState) (tag sym) (ty sym) (e any)) -> (pair sym any)
@@ -999,15 +1194,15 @@
                (ok (reset-temps (emit-ln (cdr rv) (cat "st." sp "." (mem-ty (nth 2 s))
                                                        " [" (car ra) "], " (car rv) ";"))))))))
         ((eq tag 'c-ldv)
-         (let ((sp (ld-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)))
-           (if (or (fx= (len sp) 0) (not (or (fx= w 2) (fx= w 4))))
+         (let ((sk (nth 1 s)) (sp (ld-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)))
+           (if (or (fx= (len sp) 0) (eq sk 'global-acquire) (not (or (fx= w 2) (fx= w 4))))
              (err "illegal vector load space or width")
              (with-ok ((drs (resolve-vars st (nth 4 s) nil)) (ra (emit-expr st (nth 5 s))))
                (ok (reset-temps (emit-ln (cdr ra) (cat "ld." sp ".v" (str w) "." (mem-ty ty)
                                                        " {" (string-join drs ", ") "}, [" (car ra) "];"))))))))
         ((eq tag 'c-stv)
-         (let ((sp (st-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)))
-           (if (or (fx= (len sp) 0) (not (or (fx= w 2) (fx= w 4))))
+         (let ((sk (nth 1 s)) (sp (st-space-str (nth 1 s))) (ty (nth 2 s)) (w (nth 3 s)))
+           (if (or (fx= (len sp) 0) (eq sk 'global-relaxed) (not (or (fx= w 2) (fx= w 4))))
              (err "illegal vector store space or width")
              (with-ok ((ra (emit-expr st (nth 4 s))) (rvs (emit-exprs (cdr ra) (nth 5 s) nil)))
                (ok (reset-temps (emit-ln (cdr rvs) (cat "st." sp ".v" (str w) "." (mem-ty ty)
@@ -1034,8 +1229,8 @@
                (ok (reset-temps (emit-ln (cdr rv) (cat "@" (car rp) " st." sp "." (mem-ty ty)
                                                        " [" (car ra) "], " (car rv) ";"))))))))
         ((eq tag 'c-pred-ldv)
-         (let ((sp (ld-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)))
-           (if (or (fx= (len sp) 0) (not (or (fx= w 2) (fx= w 4))))
+         (let ((sk (nth 2 s)) (sp (ld-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)))
+           (if (or (fx= (len sp) 0) (eq sk 'global-acquire) (not (or (fx= w 2) (fx= w 4))))
              (err "illegal predicated vector load space or width")
              (with-ok ((drs (resolve-vars st (nth 5 s) nil))
                        (rp (emit-expr st (nth 1 s)))
@@ -1045,8 +1240,8 @@
                       (s2 (emit-pred-zeros s1 (car rp) ty drs)))
                  (ok (reset-temps s2)))))))
         ((eq tag 'c-pred-stv)
-         (let ((sp (st-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)))
-           (if (or (fx= (len sp) 0) (not (or (fx= w 2) (fx= w 4))))
+         (let ((sk (nth 2 s)) (sp (st-space-str (nth 2 s))) (ty (nth 3 s)) (w (nth 4 s)))
+           (if (or (fx= (len sp) 0) (eq sk 'global-relaxed) (not (or (fx= w 2) (fx= w 4))))
              (err "illegal predicated vector store space or width")
              (with-ok ((rp (emit-expr st (nth 1 s)))
                        (ra (emit-expr (cdr rp) (nth 5 s)))
@@ -1112,8 +1307,15 @@
        (with-ok ((ra (emit-expr st (nth 3 s))) (rv (emit-expr (cdr ra) (nth 4 s))))
          (ok (reset-temps (emit-ln (cdr rv) (cat "red.global." (str (nth 1 s)) "." (ptx-ty (nth 2 s))
                                                  " [" (car ra) "], " (car rv) ";"))))))
+      ((eq tag 'c-red-scoped)
+       (let ((sc (tbl-get (nth 1 s) '((release-gpu . "release.gpu") (release-cta . "release.cta")) "")))
+         (if (fx= (len sc) 0)
+           (err (cat "illegal reduction scope: " (str (nth 1 s))))
+           (with-ok ((ra (emit-expr st (nth 4 s))) (rv (emit-expr (cdr ra) (nth 5 s))))
+             (ok (reset-temps (emit-ln (cdr rv) (cat "red." sc "." (str (nth 2 s)) "." (ptx-ty (nth 3 s))
+                                                     " [" (car ra) "], " (car rv) ";"))))))))
       ((eq tag 'c-atom)
-       (let ((dname (nth 1 s)) (sp (st-space-str (nth 2 s))) (op (nth 3 s)) (ty (nth 4 s)))
+       (let ((dname (nth 1 s)) (sp (atom-space-str (nth 2 s))) (op (nth 3 s)) (ty (nth 4 s)))
          (if (fx= (len sp) 0)
            (err (cat "illegal atomic space: " (str (nth 2 s))))
            (with-ok ((ra (emit-expr st (nth 5 s))) (rv (emit-expr (cdr ra) (nth 6 s))))
@@ -1125,6 +1327,25 @@
                  (ok (reset-temps (emit-ln (cdr rv) (cat "atom." sp "." (str op) "." (ptx-ty ty) " "
                                                          (car drs) ", [" (car ra) "], " (car rv) ";"))))))))))
       ((eq tag 'c-sync) (ok (reset-temps (emit-ln st (cat "bar.sync " (str (nth 1 s)) ";")))))
+      ((eq tag 'c-sync-warp)
+       (with-ok ((rm (emit-atom st (nth 1 s))))
+         (ok (reset-temps (emit-ln (cdr rm) (cat "bar.warp.sync " (car rm) ";"))))))
+      ((eq tag 'c-membar)
+       (let ((lv (tbl-get (nth 1 s) '((gl . "gl") (cta . "cta") (sys . "sys")) "")))
+         (if (fx= (len lv) 0)
+           (err (cat "illegal membar level: " (str (nth 1 s))))
+           (ok (reset-temps (emit-ln st (cat "membar." lv ";")))))))
+      ((eq tag 'c-fence)
+       (let ((sm (tbl-get (nth 1 s) '((acq-rel . "acq_rel")) ""))
+             (sc (tbl-get (nth 2 s) '((gpu . "gpu") (cta . "cta") (sys . "sys")) "")))
+         (if (or (fx= (len sm) 0) (fx= (len sc) 0))
+           (err (cat "illegal fence modifier: " (str (nth 1 s)) " " (str (nth 2 s))))
+           (ok (reset-temps (emit-ln st (cat "fence." sm "." sc ";")))))))
+      (t (emit-stmt-cf st tag s))))
+
+  ;; Emits trap, return, conditional, and loop control-flow GIR statements.
+  (def- emit-stmt-cf ((st CabiState) (tag sym) (s any)) -> (pair sym any)
+    (cond
       ((eq tag 'c-trap) (ok (reset-temps (emit-ln st "trap;"))))
       ((eq tag 'c-pred-trap)
        (with-ok ((rp (emit-expr st (nth 1 s))))
@@ -1298,13 +1519,14 @@
              (a2 (if (fx> tc 0) (cons (cat "    .reg ." pty " %t" (str cls) "<" (str tc) ">;") a1) a1)))
         (fmt-reg-decls vm tm (cdr specs) a2))))
 
-  ;; Formats optional .reqntid / .maxntid and .minnctapersm directive string for kernel k.
+  ;; Formats optional .reqntid / .maxntid, .minnctapersm, and .maxnreg directives for kernel k.
   (def- fmt-ntid-dir ((k CabiKernel)) -> str
     (let* ((rq (cabikernel-reqntid k))
            (raw-mx (cabikernel-maxntid k))
            (has-b (and (pairp raw-mx) (eq (car raw-mx) 'bounds)))
            (mx (if has-b (nth 1 raw-mx) raw-mx))
            (minn (if has-b (nth 2 raw-mx) 0))
+           (mxr (if (and has-b (fx>= (length raw-mx) 4)) (nth 3 raw-mx) 0))
            (base (cond
                    ((pairp rq)
                     (cat "\n.reqntid " (str (nth 0 rq)) ", " (str (nth 1 rq)) ", " (str (nth 2 rq))))
@@ -1312,8 +1534,9 @@
                    ((pairp mx)
                     (cat "\n.maxntid " (str (nth 0 mx)) ", " (str (nth 1 mx)) ", " (str (nth 2 mx))))
                    ((fixnump mx) (cat "\n.maxntid " (str mx) ", 1, 1"))
-                   (t ""))))
-      (if (fx> minn 0) (cat base "\n.minnctapersm " (str minn)) base)))
+                   (t "")))
+           (b1 (if (fx> minn 0) (cat base "\n.minnctapersm " (str minn)) base)))
+      (if (fx> mxr 0) (cat b1 "\n.maxnreg " (str mxr)) b1)))
 
   ;; Compiles one CabiKernel into its .visible .entry PTX block.
   (def- emit-one-kernel ((k CabiKernel) (target sym)) -> (pair sym any)
@@ -1403,10 +1626,10 @@
   ;; Strict allowlist of legal PTX instruction opcode roots emitted by ptx_emit_cabi.
   (def- cabi-valid-op-map () -> any
     (let ((ops '("mov" "add" "sub" "mul" "mad" "fma" "div" "rem" "min" "max" "abs" "neg"
-                 "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "prmt"
+                 "and" "or" "xor" "not" "shl" "shr" "setp" "selp" "cvt" "prmt" "dp4a" "popc"
                  "ex2" "lg2" "rcp" "rsqrt" "sqrt" "tanh" "sin" "cos"
                  "ld" "st" "ldmatrix" "mma" "cp" "shfl" "vote" "redux" "red" "atom"
-                 "bar" "bra" "ret" "trap" "exit")))
+                 "bar" "membar" "fence" "bra" "ret" "trap" "exit")))
       (build-op-map ops (map))))
 
   ;; Inserts list of string keys into a map for O(1) opcode validation.
@@ -1596,7 +1819,8 @@
            ((fx< (string-find clean ".target " 0) 0) (err "missing .target directive"))
            ((fx< (string-find clean ".address_size 64" 0) 0) (err "missing .address_size 64 directive"))
            (t
-            (with-ok ((ents (verify-ptx-lines clean 0 (len clean) 0 0 nil (map) (cabi-valid-op-map) (map) nil)))
+            (with-ok ((ents (verify-ptx-lines clean 0 (len clean) 0 0 nil (map) (cabi-valid-op-map) (map) nil))
+                      (_ (o2/verify-lowered-ptx-isa ptx)))
               (if (and (fx= ents 1) (fx< (string-find clean ".param .align " 0) 0))
                 (with-ok ((_ (o2/verify-lowered-ptx-structure ptx))) (ok ents))
                 (ok ents))))))))))

@@ -2158,43 +2158,34 @@ static void pretrain_optim_safetensors_cases(RtState *st) {
 
     /* 1. PTX whitelist oracles: alien_pt_xent_smem overflow-free (v - M) * l2e & min.NaN.f32 clip */
     {
+        CHECK(!entry_has(RT_CUDA_PRETRAIN_PTX, "alien_pt_xent_smem", "fma.rn.f32", "0f3FB8AA3B"));
         const char *xs = strstr(RT_CUDA_PRETRAIN_PTX, ".visible .entry alien_pt_xent_smem(");
         const char *xe = xs ? strstr(xs + 1, ".visible .entry ") : NULL;
-        CHECK(xs && xe);
-        if (xs && xe) {
-            size_t len = (size_t)(xe - xs);
-            char *fn = malloc(len + 1);
-            CHECK(fn != NULL);
-            if (fn) {
-                memcpy(fn, xs, len);
-                fn[len] = '\0';
-                CHECK(strstr(fn, "%f15, %f12, 0f3FB8AA3B;") == NULL);
-                CHECK(strstr(fn, ", %f15;") == NULL);
-                unsigned pairs = 0;
-                for (const char *p = fn; (p = strstr(p, ", %f12;\n\tmul.f32 \t")) != NULL; p += 16) pairs++;
-                CHECK(pairs == 48u);
-                free(fn);
+        unsigned sub_mul = 0, total_l2e = 0;
+        for (const char *p = xs; p && xe && (p = strstr(p, "mul.rn.f32 ")) && p < xe; p += 11) {
+            const char *nl = strchr(p, '\n'), *l2e = strstr(p, "0f3FB8AA3B;");
+            if (!nl || !l2e || l2e > nl) continue;
+            total_l2e++;
+            const char *c1 = strchr(p, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+            if (!c1 || !c2 || c2 > l2e) continue;
+            const char *src = c1 + 1;
+            while (src < c2 && *src == ' ') src++;
+            size_t slen = (size_t)(c2 - src);
+            const char *prev = p;
+            while (prev > xs && prev[-1] != '\n') prev--;
+            if (prev > xs) {
+                const char *pe = --prev;
+                while (prev > xs && prev[-1] != '\n') prev--;
+                const char *sb = strstr(prev, "sub.rn.f32 ");
+                if (sb && sb < pe && strncmp(sb + 11, src, slen) == 0 && sb[11 + slen] == ',') sub_mul++;
             }
         }
-        const char *ls = strstr(RT_CUDA_PRETRAIN_PTX, ".visible .entry alien_pt_emb_lazy_step(");
-        const char *le = ls ? strstr(ls + 1, ".visible .entry ") : NULL;
-        CHECK(ls && le);
-        if (ls && le) {
-            size_t len = (size_t)(le - ls);
-            char *fn = malloc(len + 1);
-            CHECK(fn != NULL);
-            if (fn) {
-                memcpy(fn, ls, len);
-                fn[len] = '\0';
-                CHECK(strstr(fn, "min.NaN.f32 \t%f51, %f15, 0f3F800000;") != NULL);
-                CHECK(strstr(fn, "min.f32 \t%f51, %f15, 0f3F800000;") == NULL);
-                free(fn);
-            }
-        }
+        CHECK(total_l2e >= 2u && sub_mul == total_l2e);
+        CHECK(entry_has(RT_CUDA_PRETRAIN_PTX, "alien_pt_emb_lazy_step", "min.NaN.f32", NULL));
+        CHECK(!entry_has(RT_CUDA_PRETRAIN_PTX, "alien_pt_emb_lazy_step", "min.f32 ", NULL));
         CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.NaN.f32  %f132, %f47, 0f3F800000;") != NULL);
         CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.f32  %f132, %f47, 0f3F800000;") == NULL);
-        CHECK(strstr(RT_CUDA_XFORM_PTX, "min.NaN.f32   %f206, %f19, 0f3F800000;") != NULL);
-        CHECK(strstr(RT_CUDA_XFORM_PTX, "min.f32   %f206, %f19, 0f3F800000;") == NULL);
+        CHECK(strstr(RT_CUDA_XFORM_PTX, "min.NaN.f32 ") != NULL && strstr(RT_CUDA_XFORM_PTX, "min.f32 ") == NULL);
         /* Two-stage multi-tensor grad-norm (f32 + bf16) must also propagate NaN in clip_coef. */
         {
             const char *gn_names[2] = {

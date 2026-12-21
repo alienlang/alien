@@ -1,0 +1,270 @@
+;;; ext/ml/kernels/emit_flux_util.aln -- Shared Pure-Alien GIR helpers for FLUX.1 MMDiT and VAE kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage). Provides compact typed GIR
+;;; constructors, BF16x8 vectorized load/store/unpack/pack, BF16 rounding (fx-rbf), SiLU, warp and
+;;; CTA reductions, and unrolling helpers shared across emit_flux_*.aln modules.
+
+(module emit_flux_util
+  (import ptx_emit_cabi :as cg)
+  (export u32-lit u64-lit i32-lit f32-lit f64-lit
+          v-u32 v-u64 v-i32 v-f32 v-f64 v-u16 v-bool
+          u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-xor u32-shl u32-shr
+          u64-add u64-sub u64-mul u64-div u64-rem u64-and u64-shl
+          f32-add f32-sub f32-mul f32-div f32-fma f32-max f32-min
+          f64-add f64-sub f64-mul f64-div
+          u32-to-u64 u64-to-u32 u32-to-f32 f32-to-f64 f64-to-f32
+          ptr-off smem-f32-addr smem-f64-addr
+          fx-rbf fx-silu fx-rsqrt fx-ex2 fx-rni-u8
+          fx-shfl-xor fx-warp-sum fx-warp-max fx-subwarp-sum fx-block128-sum
+          fx-ld8-bf16 fx-st8-bf16 fx-pack-ra8
+          unroll-range unroll-range-step flat-stmts)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compact typed literal and variable constructors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Creates a u32 literal expression.
+  (def u32-lit ((n i64)) -> any (cg/c-lit 'u32 n))
+  ;; Creates a u64 literal expression.
+  (def u64-lit ((n i64)) -> any (cg/c-lit 'u64 n))
+  ;; Creates an i32 literal expression.
+  (def i32-lit ((n i64)) -> any (cg/c-lit 'i32 n))
+  ;; Creates an f32 literal expression.
+  (def f32-lit ((x f64)) -> any (cg/c-lit 'f32 x))
+  ;; Creates an f64 literal expression.
+  (def f64-lit ((x f64)) -> any (cg/c-lit 'f64 x))
+
+  ;; References a named u32 variable.
+  (def v-u32 ((nm str)) -> any (cg/c-var 'u32 nm))
+  ;; References a named u64 variable.
+  (def v-u64 ((nm str)) -> any (cg/c-var 'u64 nm))
+  ;; References a named i32 variable.
+  (def v-i32 ((nm str)) -> any (cg/c-var 'i32 nm))
+  ;; References a named f32 variable.
+  (def v-f32 ((nm str)) -> any (cg/c-var 'f32 nm))
+  ;; References a named f64 variable.
+  (def v-f64 ((nm str)) -> any (cg/c-var 'f64 nm))
+  ;; References a named u16 variable.
+  (def v-u16 ((nm str)) -> any (cg/c-var 'u16 nm))
+  ;; References a named bool predicate variable.
+  (def v-bool ((nm str)) -> any (cg/c-var 'bool nm))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Arithmetic, bitwise, cast, and address helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits u32 addition.
+  (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Emits u32 subtraction.
+  (def u32-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Emits u32 low multiplication.
+  (def u32-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Emits u32 unsigned division.
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  ;; Emits u32 unsigned remainder.
+  (def u32-rem ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  ;; Emits u32 bitwise AND.
+  (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Emits u32 bitwise OR.
+  (def u32-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Emits u32 bitwise XOR.
+  (def u32-xor ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Emits u32 left shift.
+  (def u32-shl ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  ;; Emits u32 logical right shift.
+  (def u32-shr ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Emits u64 addition.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Emits u64 subtraction.
+  (def u64-sub ((a any) (b any)) -> any (cg/c-binop 'u64 'sub a b))
+  ;; Emits u64 low multiplication.
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Emits u64 unsigned division.
+  (def u64-div ((a any) (b any)) -> any (cg/c-binop 'u64 'div a b))
+  ;; Emits u64 unsigned remainder.
+  (def u64-rem ((a any) (b any)) -> any (cg/c-binop 'u64 'rem a b))
+  ;; Emits u64 bitwise AND.
+  (def u64-and ((a any) (b any)) -> any (cg/c-binop 'u64 'bit-and a b))
+  ;; Emits u64 left shift.
+  (def u64-shl ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+
+  ;; Emits f32 round-to-nearest addition.
+  (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Emits f32 round-to-nearest subtraction.
+  (def f32-sub ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Emits f32 round-to-nearest multiplication.
+  (def f32-mul ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Emits f32 round-to-nearest division.
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; Emits f32 fused multiply-add (a * b + c).
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+  ;; Emits PTX hardware max.f32.
+  (def f32-max ((a any) (b any)) -> any (cg/c-binop 'f32 'max a b))
+  ;; Emits PTX hardware min.f32.
+  (def f32-min ((a any) (b any)) -> any (cg/c-binop 'f32 'min a b))
+
+  ;; Emits f64 round-to-nearest addition.
+  (def f64-add ((a any) (b any)) -> any (cg/c-binop 'f64 'add a b))
+  ;; Emits f64 round-to-nearest subtraction.
+  (def f64-sub ((a any) (b any)) -> any (cg/c-binop 'f64 'sub a b))
+  ;; Emits f64 round-to-nearest multiplication.
+  (def f64-mul ((a any) (b any)) -> any (cg/c-binop 'f64 'mul a b))
+  ;; Emits f64 round-to-nearest division.
+  (def f64-div ((a any) (b any)) -> any (cg/c-binop 'f64 'div a b))
+
+  ;; Converts u32 to u64.
+  (def u32-to-u64 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
+  ;; Converts u64 to u32.
+  (def u64-to-u32 ((a any)) -> any (cg/c-cast 'u32 'u64 a))
+  ;; Converts u32 to f32.
+  (def u32-to-f32 ((a any)) -> any (cg/c-cast 'f32 'u32 a))
+  ;; Converts f32 to f64.
+  (def f32-to-f64 ((a any)) -> any (cg/c-cast 'f64 'f32 a))
+  ;; Converts f64 to f32 with round-to-nearest-even.
+  (def f64-to-f32 ((a any)) -> any (cg/c-cast 'f32 'f64 a))
+
+  ;; Computes global byte pointer base + elem-idx * elem-bytes.
+  (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u64-add base idx-u64))
+      ((fx= elem-bytes 2) (u64-add base (u64-shl idx-u64 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u64-add base (u64-shl idx-u64 (u32-lit 2))))
+      ((fx= elem-bytes 8) (u64-add base (u64-shl idx-u64 (u32-lit 3))))
+      (t (u64-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+
+  ;; Computes shared-memory byte address for f32 element index idx inside smem symbol sname.
+  (def smem-f32-addr ((sname str) (idx-u32 any)) -> any
+    (u32-add (cg/c-smem-base sname) (u32-shl idx-u32 (u32-lit 2))))
+
+  ;; Computes shared-memory byte address for f64 element index idx inside smem symbol sname.
+  (def smem-f64-addr ((sname str) (idx-u32 any)) -> any
+    (u32-add (cg/c-smem-base sname) (u32-shl idx-u32 (u32-lit 3))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact FLUX.1 math & BF16 rounding helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rounds f32 to BF16 and widens back to f32 (exact eager BF16 rounding).
+  (def fx-rbf ((x any)) -> any (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 x)))
+
+  ;; Emits non-FTZ rsqrt.approx.f32.
+  (def fx-rsqrt ((x any)) -> any (cg/c-math 'rsqrt-approx x))
+
+  ;; Emits non-FTZ ex2.approx.f32.
+  (def fx-ex2 ((x any)) -> any (cg/c-math 'ex2-approx x))
+
+  ;; Exact FLUX.1 SiLU(x) = div.rn.f32(x, 1.0 + ex2.approx.f32(-x * LOG2E)).
+  (def fx-silu ((x any)) -> any
+    (f32-div x (f32-add (f32-lit 1.0)
+                        (fx-ex2 (f32-mul (cg/c-unop 'f32 'neg x) (f32-lit 1.4426950408889634))))))
+
+  ;; Bit-exact round-to-nearest-even of f32 x in [0.0, 255.0] to u8 via IEEE 2^23 magic addition.
+  (def fx-rni-u8 ((x any)) -> any
+    (let ((r (f32-sub (f32-add x (f32-lit 8388608.0)) (f32-lit 8388608.0))))
+      (cg/c-cast 'u8 'u32 (cg/c-cast 'u32 'f32 r))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Warp and CTA reductions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 32-lane butterfly shuffle xor on f32 expression.
+  (def fx-shfl-xor ((v any) (mask-lane i64)) -> any
+    (cg/c-shfl 'f32 'bfly v (u32-lit mask-lane) (u32-lit 31) (u32-lit 4294967295)))
+
+  ;; Emits full 32-lane warp sum into f32 variable vname.
+  (def fx-warp-sum ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)))
+      (list
+        (cg/c-set vname 'f32 (f32-add v (fx-shfl-xor v 16)))
+        (cg/c-set vname 'f32 (f32-add v (fx-shfl-xor v 8)))
+        (cg/c-set vname 'f32 (f32-add v (fx-shfl-xor v 4)))
+        (cg/c-set vname 'f32 (f32-add v (fx-shfl-xor v 2)))
+        (cg/c-set vname 'f32 (f32-add v (fx-shfl-xor v 1))))))
+
+  ;; Emits sub-warp butterfly sum starting at offset start-off (e.g., 8 for 16-lane, 4 for 8-lane).
+  (def fx-subwarp-sum ((vname str) (start-off i64)) -> (list any)
+    (if (fx<= start-off 0)
+      nil
+      (cons (cg/c-set vname 'f32 (f32-add (v-f32 vname) (fx-shfl-xor (v-f32 vname) start-off)))
+            (fx-subwarp-sum vname (fxshr start-off 1)))))
+
+  ;; Emits full 32-lane warp max (max.f32) into f32 variable vname.
+  (def fx-warp-max ((vname str)) -> (list any)
+    (let ((v (v-f32 vname)))
+      (list
+        (cg/c-set vname 'f32 (f32-max v (fx-shfl-xor v 16)))
+        (cg/c-set vname 'f32 (f32-max v (fx-shfl-xor v 8)))
+        (cg/c-set vname 'f32 (f32-max v (fx-shfl-xor v 4)))
+        (cg/c-set vname 'f32 (f32-max v (fx-shfl-xor v 2)))
+        (cg/c-set vname 'f32 (f32-max v (fx-shfl-xor v 1))))))
+
+  ;; Reduces f32 variable vname across a 128-thread CTA using 4-float shared array sname into dst-var.
+  (def fx-block128-sum ((vname str) (tid-var str) (sname str) (dst-var str)) -> (list any)
+    (append
+      (fx-warp-sum vname)
+      (list
+        (cg/c-sync 0)
+        (cg/c-if (cg/c-cmp 'eq 'u32 (u32-and (v-u32 tid-var) (u32-lit 31)) (u32-lit 0))
+          (list (cg/c-st 'shared 'f32 (smem-f32-addr sname (u32-shr (v-u32 tid-var) (u32-lit 5))) (v-f32 vname)))
+          nil)
+        (cg/c-sync 0)
+        (cg/c-set dst-var 'f32
+                  (f32-add (f32-add (cg/c-ld 'f32 'shared (smem-f32-addr sname (u32-lit 0)))
+                                    (cg/c-ld 'f32 'shared (smem-f32-addr sname (u32-lit 1))))
+                           (f32-add (cg/c-ld 'f32 'shared (smem-f32-addr sname (u32-lit 2)))
+                                    (cg/c-ld 'f32 'shared (smem-f32-addr sname (u32-lit 3)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; BF16x8 vectorized 128-bit load/store helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads 8 contiguous bf16s (u32x4) from global addr-e into reg-array ra-name[base-idx..base-idx+7].
+  ;; Uses existing u32 scratch variables q0..q3.
+  (def fx-ld8-bf16 ((addr-e any) (ra-name str) (base-idx i64)
+                    (q0 str) (q1 str) (q2 str) (q3 str)) -> (list any)
+    (list
+      (cg/c-ldv 'global 'u32 4 (list q0 q1 q2 q3) addr-e)
+      (cg/c-ra-set ra-name 'f32 base-idx (cg/c-bf16x2-lo-f32 (v-u32 q0)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 1) (cg/c-bf16x2-hi-f32 (v-u32 q0)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 2) (cg/c-bf16x2-lo-f32 (v-u32 q1)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 3) (cg/c-bf16x2-hi-f32 (v-u32 q1)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 4) (cg/c-bf16x2-lo-f32 (v-u32 q2)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 5) (cg/c-bf16x2-hi-f32 (v-u32 q2)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 6) (cg/c-bf16x2-lo-f32 (v-u32 q3)))
+      (cg/c-ra-set ra-name 'f32 (fx+ base-idx 7) (cg/c-bf16x2-hi-f32 (v-u32 q3)))))
+
+  ;; Packs 8 f32 elements from reg-array ra-name[base-idx..base-idx+7] into u32 variables q0..q3.
+  (def fx-pack-ra8 ((ra-name str) (base-idx i64) (q0 str) (q1 str) (q2 str) (q3 str)) -> (list any)
+    (list
+      (cg/c-set q0 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name base-idx)
+                                          (cg/c-ra-get 'f32 ra-name (fx+ base-idx 1))))
+      (cg/c-set q1 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name (fx+ base-idx 2))
+                                          (cg/c-ra-get 'f32 ra-name (fx+ base-idx 3))))
+      (cg/c-set q2 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name (fx+ base-idx 4))
+                                          (cg/c-ra-get 'f32 ra-name (fx+ base-idx 5))))
+      (cg/c-set q3 'u32 (cg/c-pack-bf16x2 (cg/c-ra-get 'f32 ra-name (fx+ base-idx 6))
+                                          (cg/c-ra-get 'f32 ra-name (fx+ base-idx 7))))))
+
+  ;; Packs and stores 8 f32 elements from reg-array ra-name[base-idx..base-idx+7] as u32x4 to global addr-e.
+  (def fx-st8-bf16 ((addr-e any) (ra-name str) (base-idx i64)
+                    (q0 str) (q1 str) (q2 str) (q3 str)) -> (list any)
+    (append
+      (fx-pack-ra8 ra-name base-idx q0 q1 q2 q3)
+      (list (cg/c-stv 'global 'u32 4 addr-e (list (v-u32 q0) (v-u32 q1) (v-u32 q2) (v-u32 q3))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Statement list flattening and unrolling helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flattens a list of statement lists into one flat statement list.
+  (def flat-stmts ((xss (list any))) -> (list any)
+    (if (null xss) nil (append (car xss) (flat-stmts (cdr xss)))))
+
+  ;; Unrolls f(i) for i = lo, lo+step, ... < hi into a flat statement list.
+  (def unroll-range-step ((lo i64) (hi i64) (step i64) (f any)) -> (list any)
+    (if (fx>= lo hi) nil (append (f lo) (unroll-range-step (fx+ lo step) hi step f))))
+
+  ;; Unrolls f(i) for i = lo .. hi-1 into a flat statement list.
+  (def unroll-range ((lo i64) (hi i64) (f any)) -> (list any)
+    (unroll-range-step lo hi 1 f)))

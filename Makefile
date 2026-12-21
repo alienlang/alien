@@ -921,7 +921,10 @@ ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln l
 ML_GEN_PTX_NAMES := rt_cuda_gemm_sym_ptx.h rt_cublaslt_fp8_ptx.h rt_cuda_swish_ln_ptx.h rt_cuda_jagged_bmm_attn_ptx.h rt_cuda_sm90a_wgmma_ptx.h \
 	rt_nccl_p2p_ptx.h rt_dist_shm_dma_ptx.h rt_cublaslt_silu_ptx.h rt_dist_oneshot_mm_ptx.h rt_cuda_8gpu_scale_ptx.h \
 	rt_cuda_kernels_ptx.h rt_cuda_recsys_v2_ptx.h rt_cuda_recsys_ptx.h rt_cuda_lora_ptx.h rt_cuda_paged_attn_ptx.h \
-	rt_cuda_plan_ops_ptx.h rt_cuda_conv1d_direct_ptx.h rt_cuda_nvfp4_ptx.h rt_cuda_flash_attn_ptx.h rt_cuda_jagged_attn_ptx.h
+	rt_cuda_plan_ops_ptx.h rt_cuda_conv1d_direct_ptx.h rt_cuda_nvfp4_ptx.h rt_cuda_flash_attn_ptx.h rt_cuda_jagged_attn_ptx.h \
+	rt_cuda_serve_ext_ptx.h rt_cuda_tts_ptx.h rt_cuda_pretrain_ptx.h rt_cuda_vit_fused_ptx.h rt_cuda_xform_ops_ptx.h \
+	rt_cuda_video_dit_ptx.h rt_cuda_vision_vit_ptx.h rt_cuda_qwen3_moe_ptx.h rt_cuda_flux_ptx.h rt_cuda_flash_b128_ptx.h \
+	rt_cuda_flash_det_ptx.h rt_cuda_ann_ptx.h
 ML_GEN_PTX_HEADERS := $(addprefix $(ML_RT_BUILD)/,$(ML_GEN_PTX_NAMES))
 ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
@@ -940,7 +943,8 @@ ML_RT_SHARED := -shared
 # unpacked sources directly while keeping Pure-.aln PTX overlays enabled (ML_GEN_PTX ?= 1). Pass ML_GEN_PTX=0
 # (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal plain-C build
 # (sym-GEMM, FP8 cuBLASLt, Swish-LN, jagged BMM/attn, sm_90a WGMMA, NCCL P2P, SHM DMA, one-shot multimem,
-# 8-GPU scale, vec/half kernels, RecSys v1/v2, LoRA, paged-attn, and plan-ops/RecSys CUDA paths fail closed
+# 8-GPU scale, vec/half kernels, RecSys v1/v2, LoRA, paged-attn, serve-ext, TTS, pretrain, ViT fused/vision,
+# xform-ops, video-DiT, Qwen3-MoE, Flux, Flash-B128/det, ANN, and plan-ops/RecSys CUDA paths fail closed
 # with ERR_NO_CUDA, and cuBLASLt SiLU falls back to standard cuBLASLt).
 ML_RT_PACK_PTX ?= 1
 ML_HSOC_GEN_PTX ?= $(ML_RT_PACK_PTX)
