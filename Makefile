@@ -1019,9 +1019,18 @@ ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 # Optional C ABI gate, built against the same shared library used by callers.
 ALIEN_DW_TEST_COMPILER ?= $(CURDIR)/build/alien
 test-dw-stream:
-	@if ! command -v $(firstword $(CC)) >/dev/null 2>&1; then \
-		printf '[SKIP] test-dw-stream: %s not found\n' '$(firstword $(CC))'; \
-	else $(MAKE) $(ML_RT_BUILD)/test_rt_dw_stream && $(ML_RT_BUILD)/test_rt_dw_stream; fi
+	@set -eu; \
+	if ! command -v $(firstword $(CC)) >/dev/null 2>&1 || ! test -x "$(ALIEN_DW_TEST_COMPILER)" || ! test -x build/alien-run; then \
+		if [ "$${RT_DW_REQUIRE_CUDA:-}" = "1" ]; then \
+			printf '[FAIL] test-dw-stream: RT_DW_REQUIRE_CUDA=1 requires %s, %s, and build/alien-run\n' '$(firstword $(CC))' '$(ALIEN_DW_TEST_COMPILER)' >&2; \
+			exit 1; \
+		fi; \
+		printf '[SKIP] test-dw-stream: requires %s, build/alien, and build/alien-run\n' '$(firstword $(CC))'; \
+	else \
+		$(MAKE) $(ML_RT_BUILD)/libalien_ml_rt.so; \
+		CC="$(CC)" ALIEN_BIN="$(ALIEN_DW_TEST_COMPILER)" ALIEN_ML_RT_LIBDIR="$(abspath $(ML_RT_BUILD))" \
+			build/alien-run --lib-dir lib tests/ml/m15_dw_stream_ffi_test.aln; \
+	fi
 	@set -eu; \
 	if ! command -v $(firstword $(CC)) >/dev/null 2>&1 || ! test -x "$(ALIEN_DW_TEST_COMPILER)"; then \
 		printf '[SKIP] test-dw-stream wrappers: requires CC and a prebuilt Alien compiler\n'; \
@@ -1037,9 +1046,6 @@ test-dw-stream:
 
 $(ML_RT_BUILD)/test_rt_dw_ffi_fork: tests/ml/dw_stream_ffi_fork_test.c $(ML_RT_BUILD)/libalien_ml_rt.so
 	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_DIR) $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
-
-$(ML_RT_BUILD)/test_rt_dw_stream: $(ML_RT_DIR)/test_rt_dw_stream.c $(ML_RT_BUILD)/libalien_ml_rt.so
-	$(CC) $(ML_RT_FLAGS) -DRT_DW_TEST_LINKED $< $(ML_DW_LINK) -o $@ $(ML_RT_LIBS)
 
 alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
