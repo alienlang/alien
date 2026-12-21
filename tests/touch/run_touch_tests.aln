@@ -72,25 +72,37 @@
         (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0)
         (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
 
-;; Wave 1C exits 77 (and prints its own Lean [SKIP] line, echoed and counted once) when only optional Lean is
-;; unavailable; any other nonzero status, including 1 next to that [SKIP] line, is a failure.
+;; Wave 1C verifies lib/touch/verify_touch_theorems.pins (positional manifest arg) and runs
+;; test_wave1c_verify.aln (exit 77 + explicit [SKIP] line only when optional Lean is absent).
 (def- run-wave1c () -> i64 (!io !exec)
   (let* ((label "Wave 1C native proof and mutation checks")
          (_ (print (cat "\n=== " label " ===")))
-         (r (sh/exec-cmd
-              (list "build/alien-run" "--no-cache"
-                    "tests/touch/test_wave1c_verify.aln") ""))
-         (rc (at r 0))
-         (out (at r 1))
-         (err (at r 2))
-         (lean-skip (s/contains out "[SKIP] Wave 1C Lean theorem audit: lean not found")))
-    (if (> (len out) 0) (print out) nil)
-    (if (> (len err) 0) (print-err err) nil)
-    (if (or (= rc 0) (and (= rc 77) lean-skip))
-      (progn
-        (print (cat "[PASS] " label))
-        0)
-      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))
+         (pr (sh/exec-cmd
+               (list "build/alien-run" "--lib-dir" "lib"
+                     "bench/verify/check-lean-pins.aln"
+                     "--expect-lean-file" "lib/touch/verify_touch_theorems.lean"
+                     "lib/touch/verify_touch_theorems.pins") ""))
+         (prc (at pr 0))
+         (pout (at pr 1))
+         (perr (at pr 2)))
+    (if (> (len pout) 0) (print pout) nil)
+    (if (> (len perr) 0) (print-err perr) nil)
+    (if (not (= prc 0))
+      (progn (print-err (cat "[FAIL] " label " pin check (rc=" (str prc) ")")) 1)
+      (let* ((r (sh/exec-cmd
+                  (list "build/alien-run" "--no-cache"
+                        "tests/touch/test_wave1c_verify.aln") ""))
+             (rc (at r 0))
+             (out (at r 1))
+             (err (at r 2))
+             (lean-skip (s/contains out "[SKIP] Wave 1C Lean theorem audit: lean not found")))
+        (if (> (len out) 0) (print out) nil)
+        (if (> (len err) 0) (print-err err) nil)
+        (if (or (= rc 0) (and (= rc 77) lean-skip))
+          (progn
+            (print (cat "[PASS] " label))
+            0)
+          (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))))
 
 ;; Run a binary under Valgrind, or report the optional host tool explicitly.
 (def- valgrind ((label str) (argv (list str))) -> i64 (!io !exec !fs-ro)

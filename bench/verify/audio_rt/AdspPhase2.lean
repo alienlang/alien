@@ -1,3 +1,4 @@
+-- @alien-proof: design-spec
 /-
   AdspPhase2.lean -- Machine-checked Lean 4.36.0 transition-system and bounds proofs for Alien Audio DSP
   Phase 2 (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md sections 1-6).
