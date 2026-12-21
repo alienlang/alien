@@ -1481,6 +1481,10 @@
               (lf1 (xa-be-x64-peep-flags-on-def last-flags r)))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
 
+;; True when `lf` is a plain integer comparison/test RFLAGS fact (`cmp-rr`/`cmp-ri`/`test-rr`/`test-ri`) safe to forward across a `jcc`.
+(def- xa-be-x64-peep-base-cmp-p (lf) -> bool
+  (and (pairp lf) (let ((t0 (car lf))) (or (eq t0 'cmp-rr) (eq t0 'cmp-ri) (eq t0 'test-rr) (eq t0 'test-ri)))))
+
 ;; `(5 cc tgt)` jcc arm.
 (def- xa-be-x64-peep-arm-5 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((cc (cadr ins))
@@ -1519,7 +1523,8 @@
                    (drop-inv (xa-be-x64-peep-leading-lbl-p (cdr r1s) tgt2))
                    (is-uc (and (not drop-inv) (pairp last-flags) (eq (car last-flags) 'ucomisd)))
                    (ub (if is-uc (xa-be-x64-peep-ucom-br icc last-flags) nil))
-                   (ecm1 (if drop-inv edge-cm (xa-be-x64-peep-record-edge-lf tgt2 copy-m slot-m fl-km (if is-uc (car ub) nil) back-m edge-cm))))
+                   (tk-lf (cond (is-uc (car ub)) ((xa-be-x64-peep-base-cmp-p last-flags) last-flags) (t nil)))
+                   (ecm1 (if drop-inv edge-cm (xa-be-x64-peep-record-edge-lf tgt2 copy-m slot-m fl-km tk-lf back-m edge-cm))))
               (xa-be-x64-peep-run-ex (cdr r1s)
                 ref-m
                 safe-slot-min
@@ -1537,7 +1542,8 @@
                    (tk-km (car bc)) (fl-km (cdr bc))
                    (is-uc (and (pairp last-flags) (eq (car last-flags) 'ucomisd)))
                    (ub (if is-uc (xa-be-x64-peep-ucom-br cc last-flags) nil))
-                   (ecm1 (xa-be-x64-peep-record-edge-lf tgt copy-m slot-m tk-km (if is-uc (car ub) nil) back-m edge-cm)))
+                   (tk-lf (cond (is-uc (car ub)) ((xa-be-x64-peep-base-cmp-p last-flags) last-flags) (t nil)))
+                   (ecm1 (xa-be-x64-peep-record-edge-lf tgt copy-m slot-m tk-km tk-lf back-m edge-cm)))
               (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m fl-km (if is-uc (cdr ub) last-flags) back-m ecm1
                 (cons ins acc))))))))))
 
