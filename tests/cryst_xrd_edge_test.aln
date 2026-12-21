@@ -214,10 +214,43 @@
              (reject (l/cryst-min-image (car cs) 0.1 0.2 1e17) 602)) t
       (error "min-image oracle / field-forgery regression failed"))))
 
+;; Verifies min-image-val (-1.0 sentinel) never conflates exact 0.0 distances with Err, checks fast/cold boundary
+;; continuity around dx^2+dy^2+dz^2 = 2.25, and verifies recip-slow / min-image cold duality on extreme valid scales.
+(def- fast-cold-sentinel-ok () -> bool
+  (let* ((tri (ok (l/cryst-cell 4.1 5.3 6.7 1.02 1.28 1.39)))
+         (z0 (ok (l/cryst-min-image tri 0.0 0.0 0.0)))
+         (z1 (ok (l/cryst-min-image tri 1.0 -2.0 3.0)))
+         (z2 (ok (l/cryst-min-image tri -0.0 0.0 -0.0)))
+         (lo (ok (l/cryst-min-image tri 0.866 0.866 0.866)))
+         (hi (ok (l/cryst-min-image tri 0.867 0.867 0.867)))
+         (eq15 (ok (l/cryst-min-image tri 1.5 0.0 0.0)))
+         (b-lo (brute27 tri (f64- 0.866 (near 0.866)) (f64- 0.866 (near 0.866)) (f64- 0.866 (near 0.866)) 0 1e300))
+         (b-hi (brute27 tri (f64- 0.867 (near 0.867)) (f64- 0.867 (near 0.867)) (f64- 0.867 (near 0.867)) 0 1e300))
+         (b-eq (brute27 tri 0.5 0.0 0.0 0 1e300))
+         (sml (ok (l/cryst-bravais 'cubic 1e-12 0.0 0.0 0.0 0.0 0.0)))
+         (big (ok (l/cryst-bravais 'cubic 1e12 0.0 0.0 0.0 0.0 0.0)))
+         (rs (ok (l/cryst-reciprocal sml)))
+         (rb (ok (l/cryst-reciprocal big)))
+         (ms (ok (l/cryst-min-image sml 0.25 -0.25 0.0)))
+         (mb (ok (l/cryst-min-image big 0.25 -0.25 0.0)))
+         (e-lo (f64- lo b-lo)) (e-hi (f64- hi b-hi)) (e-eq (f64- eq15 b-eq))
+         (du-s (f64- (f64* 1e-12 (f64-vec-ref rs 0)) 6.283185307179586))
+         (du-b (f64- (f64* 1e12 (f64-vec-ref rb 0)) 6.283185307179586))
+         (bad-n (and (reject (l/cryst-min-image tri (f64/ 0.0 0.0) 0.1 0.2) 700)
+                     (reject (l/cryst-min-image tri 0.1 (f64/ 1.0 0.0) 0.2) 701)
+                     (reject (l/cryst-min-image (make-other 4.1 0.0 5.3 0.0 0.0 6.7) 0.1 0.2 0.3) 702)
+                     (reject (l/cryst-reciprocal (make-other 4.1 0.0 5.3 0.0 0.0 6.7)) 703))))
+    (if (and (f64= z0 0.0) (f64= z1 0.0) (f64= z2 0.0)
+             (f64< (f64* e-lo e-lo) 1e-24) (f64< (f64* e-hi e-hi) 1e-24) (f64< (f64* e-eq e-eq) 1e-24)
+             (f64< (f64* du-s du-s) 1e-26) (f64< (f64* du-b du-b) 1e-26)
+             (q/finite? ms) (f64> ms 0.0) (q/finite? mb) (f64> mb 0.0) bad-n) t
+      (error "fast-cold-sentinel regression failed"))))
+
 ;; Creates the reference cell and range policies once before fuzzing.
 (def main () -> str
   (dual-basis-and-forge-ok)
   (oracle-and-fields-ok)
+  (fast-cold-sentinel-ok)
   (let* ((c (ok (l/cryst-cell 4.1 5.3 6.7 1.02 1.28 1.39))) (lim (l/cryst-default-limits))
          (s (ok (x/cryst-site 'Si 0.0 0.0 0.0 0.0 1.0))) (p (ok (x/cryst-xrd-peaks c (list s) 1.54 0.0 65.0 lim))))
     (sweep 0 123456789 (make-inputs c s p lim (ok (l/cryst-limits 2 2 1))))))
