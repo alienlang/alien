@@ -1,0 +1,49 @@
+;;; bench/verify/db_mobile/DbMobileProofs.pins -- Whole-prefix model & constants pin for AlienDB Mobile Lean 4 proofs
+;;; Pins the exact Lean 4 toolchain version, the SHA-256 of the normalized model prefix of
+;;; `bench/verify/db_mobile/DbMobileProofs.lean` before `-- Axiom audits`, 24 live runtime constants
+;;; verified against `lib/db_mobile/*.aln`, and 13 Lean `def NAME : Nat := VAL` model constants
+;;; verified strictly against non-comment Lean definitions by `bench/verify/db_mobile/check-db-mobile-vectors.aln`.
+;;; Update only in a reviewed diff when changing model code.
+
+(db-mobile-pin
+  (lean-version "4.36.0")
+  (prefix-sha256 "ade530b5e17ba79ad6017824c8a3a123e61aaafe99a11ea0702a383f289b3a98")
+  (constants
+    (hlc-ceiling-ms 17523466567680)
+    (hlc-max-counter 65535)
+    (hlc-default-max-skew-ms 86400000)
+    (fpt-leaf-max 64)
+    (fpt-merge-max 32)
+    (fpt-max-depth 16)
+    (sync-max-fp-keys 4096)
+    (sync-max-slice-keys 64)
+    (sync-max-tables 256)
+    (sync-max-msg-rows 10000)
+    (sync-max-row-bytes 2621440)
+    (adml-header-bytes 36)
+    (adml-frame-overhead 24)
+    (adml-max-frame-bytes 3670016)
+    (adml-max-log-bytes 16777216)
+    (admp-min-bytes 21)
+    (admq-max-bytes 16777216)
+    (admr-max-bytes 4194304)
+    (admp-max-list-items 65536)
+    (admp-wasm-total-cap 12582912)
+    (admit-max-op-logs 12)
+    (admit-max-total-logs 16)
+    (admit-max-segs 448)
+    (admit-manifest-slot-bytes 65536))
+  (model-constants
+    (HLC_CEILING_MS 17523466567680)
+    (HLC_MAX_COUNTER 65535)
+    (ADML_HEADER_BYTES 36)
+    (ADML_FRAME_HDR_BYTES 20)
+    (ADML_FRAME_TRL_BYTES 4)
+    (ADMN_SLOT_BYTES 65536)
+    (ADMN_MAX_SEGS 448)
+    (ADMN_MAX_LOGS 16)
+    (OP_MAX_LISTED_LOGS 12)
+    (ADMN_MAX_LISTED_LOGS 16)
+    (ADMQ_MIN_BYTES 21)
+    (ADMQ_MAX_LIST_ITEMS 65536)
+    (ADMC_MAX_ITEMS 4096)))
